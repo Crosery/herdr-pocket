@@ -1370,6 +1370,11 @@ export interface RpcMethods {
      */
     result: { name: string; platform: string; sources: AgentSource[]; version: string; hcVersion?: string; tools?: HostTools; files?: boolean };
   };
+  /** Host-wide OAuth subscription quotas across all configured CLIs (non-blocking SWR). */
+  "host.quotas": {
+    params: { forceRefresh?: boolean };
+    result: HostQuotasResult;
+  };
   /**
    * The person looked at this agent: a finished turn stops counting as "done"
    * here and in the desktop app (herdr keeps this on the terminal for every client).
@@ -2652,6 +2657,8 @@ export interface AgentQuotaBar {
   usedPct: number;
   resetAt?: number;
   note?: string;
+  windowMinutes?: number;
+  source?: string; // e.g. "agy" | "codex" | "claude" | "omp" | "pi" | "gemini"
 }
 
 export interface UsageTokenBreakdown {
@@ -2699,6 +2706,12 @@ export interface AgentUsageReport {
   day24h: { harness?: UsageRow; total: UsageRow } | null;
   day7d: { harness?: UsageRow; total: UsageRow } | null;
   quotas: AgentQuotaBar[];
+}
+
+export interface HostQuotasResult {
+  quotas: AgentQuotaBar[];
+  updatedAt: number;
+  sources: string[];
 }
 
 export interface AgentModelOption {
@@ -3035,6 +3048,7 @@ export type RpcResult<M extends RpcMethod> = RpcMethods[M]["result"];
  */
 export const SAFE_IDEMPOTENT_READ_RPCS: ReadonlySet<RpcMethod> = new Set<RpcMethod>([
   "host.info",
+  "host.quotas",
   "agents.list",
   "spaces.list",
   "terminal.read",
@@ -7166,3 +7180,4 @@ export * from "./terminalChat.ts";
 export * from "./slashPresentation.ts";
 export * from "./fileIconThemes.ts";
 export * from "./todoProjection.ts";
+export * from "./quotaSummary.ts";

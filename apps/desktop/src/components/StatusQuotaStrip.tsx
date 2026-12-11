@@ -1,0 +1,956 @@
+import {
+  memo,
+  useCallback,
+  useEffect,
+  useLayoutEffect,
+  useMemo,
+  useRef,
+  useState,
+  type CSSProperties,
+} from "react";
+import { createPortal } from "react-dom";
+import { AlertTriangle, Gauge, RefreshCw, X } from "lucide-react";
+import {
+  QUOTA_ALERT_THRESHOLD_OPTIONS,
+  evaluateQuotaAlerts,
+  groupHostQuotasForStatusBar,
+  type HostQuotaGroupBar,
+  type HostQuotaProviderGroup,
+  type InlineQuotaTone,
+  type QuotaAlertItem,
+  type QuotaAlertSeverity,
+} from "@herdr-pocket/protocol";
+import { ModelBrandIcon } from "./ModelBrandIcon";
+import {
+  PocketButton,
+  PocketIconButton,
+  PocketSelect,
+  PocketSwitch,
+  overlayStore,
+  useToast,
+} from "./PocketUI";
+import {
+  HOST_QUOTAS_POLL_MS,
+  fetchHostQuotas,
+  getHostQuotasSnapshot,
+  quotaAlertPrefsStore,
+  setQuotaAlertWarnPct,
+  setQuotaAlertsEnabled,
+  subscribeQuotaAlertToast,
+  useHostQuotas,
+  type QuotaAlertWarnPct,
+} from "../lib/hostQuotasStore";
+import { popL3Surface, pushL3Surface } from "../lib/pageTelemetry";
+import { relTime } from "../lib/store";
+import { fmtPctClean, normalizeQuotaWindowLabel } from "../lib/turnTelemetry";
+import { shellStore } from "../shell/shellStore";
+
+const useIsomorphicLayoutEffect = typeof document !== "undefined" ? useLayoutEffect : useEffect;
+
+/** One-shot follow-up delay (ms) when initial host.quotas returns empty so cold hostd SWR warms automatically. */
+export const COLD_QUOTA_RETRY_DELAY_MS = 4_000;
+/** Follow-up read delay (ms) after manual forceRefresh so background SWR probe results land in UI. */
+export const MANUAL_REFRESH_FOLLOWUP_MS = 3_500;
+/** Shared window event for mutual exclusion between quota popovers (`status-popover` vs `agent-usage-card`). */
+export const QUOTA_OVERLAY_OPEN_EVENT = "pocket:quota-overlay-open";
+
+/** Strictly below `.v3-chord-hud` (60) / `.v3-palette` (81) / `.v3-ovis-popover` (80) / `.pk-select-content` (2200), above `.v3-status` (30) & PiP (44). */
+const QUOTA_POPOVER_Z_INDEX = 56;
+const QUOTA_POPOVER_MARGIN_PX = 12;
+const QUOTA_POPOVER_GAP_PX = 8;
+const QUOTA_POPOVER_MAX_WIDTH_PX = 420;
+const QUOTA_POPOVER_MIN_WIDTH_PX = 280;
+const QUOTA_POPOVER_NARROW_MIN_WIDTH_PX = 220;
+const QUOTA_POPOVER_MAX_HEIGHT_PX = 540;
+const QUOTA_POPOVER_MIN_ABOVE_HEIGHT_PX = 140;
+/** Anchors below this Y coordinate are treated as top-edge anchors; bottom-bar anchors stay above `.v3-status` even on ultra-short screens. */
+const QUOTA_POPOVER_TOP_EDGE_THRESHOLD_PX = 120;
+const QUOTA_POPOVER_ULTRA_SHORT_MIN_HEIGHT_PX = 80;
+const QUOTA_STATUS_BAR_FALLBACK_HEIGHT_PX = 28;
+const QUOTA_SYNTHETIC_ANCHOR_WIDTH_PX = 120;
+
+const QUOTA_CHIP_ESTIMATED_WIDTH_PX = 152;
+const QUOTA_OVERFLOW_PILL_WIDTH_PX = 40;
+const QUOTA_CHIP_GAP_PX = 6;
+const QUOTA_STRIP_SAFETY_PAD_PX = 4;
+const RESIZE_EPSILON_PX = 2;
+
+const BAR_TONE_BAD_BELOW_PCT = 20;
+const BAR_TONE_WARN_BELOW_PCT = 50;
+
+const TONE_RANK: Record<InlineQuotaTone, number> = {
+  ok: 0,
+  warn: 1,
+  bad: 2,
+};
+
+const ALERT_RANK: Record<QuotaAlertSeverity, number> = {
+  warn: 1,
+  critical: 2,
+  exhausted: 3,
+};
+
+export interface QuotaPopoverAnchorRect {
+  left: number;
+  top: number;
+  right: number;
+  bottom: number;
+  width: number;
+  height: number;
+}
+
+export interface QuotaPopoverPlacement {
+  left: number;
+  top?: number;
+  bottom?: number;
+  width: number;
+  maxHeight: number;
+}
+
+/**
+ * Computes how many provider chips fit cleanly on a single line inside `.v3-quota-strip`
+ * without wrapping or overflowing, reserving room for the `+{overflow}` pill when needed.
+ * Returns `0` when the container cannot fit even a single chip so the strip renders one compact
+ * aggregate `额度 (N)` pill with zero horizontal clipping.
+ */
+export function computeVisibleQuotaChipCount(containerWidthPx: number, totalCount: number): number {
+  if (totalCount <= 0) return 0;
+  if (!Number.isFinite(containerWidthPx) || containerWidthPx <= 0) return totalCount;
+  const fullNeeded =
+    totalCount * QUOTA_CHIP_ESTIMATED_WIDTH_PX +
+    Math.max(0, totalCount - 1) * QUOTA_CHIP_GAP_PX +
+    QUOTA_STRIP_SAFETY_PAD_PX;
+  if (fullNeeded <= containerWidthPx) return totalCount;
+
+  if (totalCount === 1) {
+    return containerWidthPx < QUOTA_CHIP_ESTIMATED_WIDTH_PX ? 0 : 1;
+  }
+
+  const minForOneChipWithOverflow =
+    QUOTA_CHIP_ESTIMATED_WIDTH_PX + QUOTA_CHIP_GAP_PX + QUOTA_OVERFLOW_PILL_WIDTH_PX;
+  if (containerWidthPx < minForOneChipWithOverflow) return 0;
+
+  const availForChips =
+    containerWidthPx - QUOTA_OVERFLOW_PILL_WIDTH_PX - QUOTA_CHIP_GAP_PX - QUOTA_STRIP_SAFETY_PAD_PX;
+  const fit = Math.floor(
+    (availForChips + QUOTA_CHIP_GAP_PX) / (QUOTA_CHIP_ESTIMATED_WIDTH_PX + QUOTA_CHIP_GAP_PX),
+  );
+  return Math.max(0, Math.min(totalCount - 1, fit));
+}
+
+function toLiveRect(el: Element | null | undefined): QuotaPopoverAnchorRect | null {
+  if (!el || !el.isConnected) return null;
+  const r = el.getBoundingClientRect();
+  if (!Number.isFinite(r.width) || !Number.isFinite(r.height) || r.width <= 0 || r.height <= 0) {
+    return null;
+  }
+  return {
+    left: r.left,
+    top: r.top,
+    right: r.right,
+    bottom: r.bottom,
+    width: r.width,
+    height: r.height,
+  };
+}
+
+function escapeCssAttrValue(value: string): string {
+  if (typeof CSS !== "undefined" && typeof CSS.escape === "function") {
+    return CSS.escape(value);
+  }
+  return value.replace(/["\\]/g, "\\$&");
+}
+
+/**
+ * Resolves a live, connected, non-zero anchor rect for `QuotaOverviewPopover` so dynamic
+ * viewport resizes (unmounting/remounting chips) and sidebar collapses (`Cmd+B`) never anchor
+ * to a detached `{0, 0, 0, 0}` element.
+ */
+export function resolveLiveQuotaAnchorRect(
+  stripEl: HTMLElement | null,
+  focusedGroupId: string | null,
+  anchorEl: HTMLElement | null,
+  viewportH?: number,
+): QuotaPopoverAnchorRect | null {
+  if (stripEl?.isConnected && focusedGroupId && focusedGroupId !== "__overflow__") {
+    const chip = stripEl.querySelector(
+      `[data-provider="${escapeCssAttrValue(focusedGroupId)}"]`,
+    );
+    const chipRect = toLiveRect(chip);
+    if (chipRect) return chipRect;
+  }
+
+  if (stripEl?.isConnected) {
+    const fallbackTrigger = stripEl.querySelector(
+      '[data-testid="status-quota-overflow"], [data-testid="status-quota-empty"]',
+    );
+    const triggerRect = toLiveRect(fallbackTrigger);
+    if (triggerRect) return triggerRect;
+  }
+
+  const anchorRect = toLiveRect(anchorEl);
+  if (anchorRect) return anchorRect;
+
+  const stripRect = toLiveRect(stripEl);
+  if (stripRect) return stripRect;
+
+  if (typeof document !== "undefined") {
+    const statusRect = toLiveRect(document.querySelector(".v3-status"));
+    if (statusRect) return statusRect;
+  }
+
+  const vh =
+    typeof viewportH === "number" && Number.isFinite(viewportH) && viewportH > 0
+      ? viewportH
+      : typeof window !== "undefined"
+        ? window.innerHeight
+        : 0;
+  if (vh <= 0) return null;
+  const top = Math.max(QUOTA_POPOVER_MARGIN_PX, vh - QUOTA_STATUS_BAR_FALLBACK_HEIGHT_PX);
+  return {
+    left: QUOTA_POPOVER_MARGIN_PX,
+    top,
+    right: QUOTA_POPOVER_MARGIN_PX + QUOTA_SYNTHETIC_ANCHOR_WIDTH_PX,
+    bottom: vh,
+    width: QUOTA_SYNTHETIC_ANCHOR_WIDTH_PX,
+    height: Math.max(1, vh - top),
+  };
+}
+
+/**
+ * Computes viewport-clamped fixed placement for `QuotaOverviewPopover` anchored above the
+ * bottom `.v3-status` strip (`top >= 12px`, `left >= 12px`, `right >= 12px`).
+ */
+export function computeQuotaPopoverPlacement(
+  rect: QuotaPopoverAnchorRect,
+  viewportW: number,
+  viewportH: number,
+): QuotaPopoverPlacement {
+  const maxAllowedW = Math.max(
+    QUOTA_POPOVER_NARROW_MIN_WIDTH_PX,
+    viewportW - QUOTA_POPOVER_MARGIN_PX * 2,
+  );
+  const desiredW = Math.min(
+    QUOTA_POPOVER_MAX_WIDTH_PX,
+    Math.max(QUOTA_POPOVER_MIN_WIDTH_PX, maxAllowedW),
+  );
+  const width = Math.min(desiredW, maxAllowedW);
+  const maxLeft = Math.max(
+    QUOTA_POPOVER_MARGIN_PX,
+    viewportW - width - QUOTA_POPOVER_MARGIN_PX,
+  );
+  const left = Math.max(QUOTA_POPOVER_MARGIN_PX, Math.min(Math.round(rect.left), maxLeft));
+
+  const availAbove = Math.floor(rect.top - QUOTA_POPOVER_GAP_PX - QUOTA_POPOVER_MARGIN_PX);
+  if (availAbove >= QUOTA_POPOVER_MIN_ABOVE_HEIGHT_PX) {
+    return {
+      left,
+      bottom: Math.max(
+        QUOTA_POPOVER_MARGIN_PX,
+        Math.round(viewportH - rect.top + QUOTA_POPOVER_GAP_PX),
+      ),
+      width,
+      maxHeight: Math.min(QUOTA_POPOVER_MAX_HEIGHT_PX, availAbove),
+    };
+  }
+  if (rect.top > QUOTA_POPOVER_TOP_EDGE_THRESHOLD_PX) {
+    return {
+      left,
+      bottom: Math.max(
+        QUOTA_POPOVER_MARGIN_PX,
+        Math.round(viewportH - rect.top + QUOTA_POPOVER_GAP_PX),
+      ),
+      width,
+      maxHeight: Math.max(QUOTA_POPOVER_ULTRA_SHORT_MIN_HEIGHT_PX, availAbove),
+    };
+  }
+  return {
+    left,
+    top: QUOTA_POPOVER_MARGIN_PX,
+    width,
+    maxHeight: Math.max(
+      QUOTA_POPOVER_MIN_ABOVE_HEIGHT_PX,
+      Math.min(QUOTA_POPOVER_MAX_HEIGHT_PX, viewportH - QUOTA_POPOVER_MARGIN_PX * 2),
+    ),
+  };
+}
+
+function resolveWorstQuotaStatus(groups: readonly HostQuotaProviderGroup[]): {
+  worstTone: InlineQuotaTone;
+  worstAlert: QuotaAlertSeverity | null;
+} {
+  let worstTone: InlineQuotaTone = "ok";
+  let worstAlert: QuotaAlertSeverity | null = null;
+  for (const g of groups) {
+    if (TONE_RANK[g.tone] > TONE_RANK[worstTone]) {
+      worstTone = g.tone;
+    }
+    if (g.alertSeverity && (!worstAlert || ALERT_RANK[g.alertSeverity] > ALERT_RANK[worstAlert])) {
+      worstAlert = g.alertSeverity;
+    }
+  }
+  return { worstTone, worstAlert };
+}
+
+function formatOverviewWindowLabel(rawLabel: string): string {
+  const clean = rawLabel.trim();
+  if (!clean) return "窗口";
+  if (clean.includes("·")) return clean;
+  return normalizeQuotaWindowLabel(clean);
+}
+
+function formatResetCountdownText(resetText: string): string {
+  if (!resetText) return "";
+  return resetText === "即将重置" ? "即将重置" : `${resetText} 后重置`;
+}
+
+function resolveBarTone(bar: HostQuotaGroupBar): "ok" | "warn" | "bad" {
+  if (
+    bar.alertSeverity === "exhausted" ||
+    bar.alertSeverity === "critical" ||
+    bar.remainPct < BAR_TONE_BAD_BELOW_PCT
+  ) {
+    return "bad";
+  }
+  if (bar.alertSeverity === "warn" || bar.remainPct < BAR_TONE_WARN_BELOW_PCT) {
+    return "warn";
+  }
+  return "ok";
+}
+
+const THRESHOLD_SELECT_OPTIONS = QUOTA_ALERT_THRESHOLD_OPTIONS.map((pct) => ({
+  value: String(pct),
+  label: `剩 ${pct}%`,
+}));
+
+interface QuotaOverviewPopoverProps {
+  hostId: string | undefined;
+  anchorEl: HTMLElement | null;
+  stripEl: HTMLElement | null;
+  stripWidth: number;
+  groupCount: number;
+  groups: readonly HostQuotaProviderGroup[];
+  alerts: readonly QuotaAlertItem[];
+  updatedAt: number;
+  loading: boolean;
+  alertsEnabled: boolean;
+  warnRemainingPct: QuotaAlertWarnPct;
+  focusedGroupId: string | null;
+  onClose: () => void;
+}
+
+function QuotaOverviewPopover({
+  hostId,
+  anchorEl,
+  stripEl,
+  stripWidth,
+  groupCount,
+  groups,
+  alerts,
+  updatedAt,
+  loading,
+  alertsEnabled,
+  warnRemainingPct,
+  focusedGroupId,
+  onClose,
+}: QuotaOverviewPopoverProps) {
+  const popoverRef = useRef<HTMLDivElement | null>(null);
+  const followupTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const [refreshing, setRefreshing] = useState(false);
+
+  const measurePlacement = useCallback((): QuotaPopoverPlacement | null => {
+    if (typeof window === "undefined") return null;
+    const rect = resolveLiveQuotaAnchorRect(
+      stripEl,
+      focusedGroupId,
+      anchorEl,
+      window.innerHeight,
+    );
+    if (!rect) return null;
+    return computeQuotaPopoverPlacement(rect, window.innerWidth, window.innerHeight);
+  }, [anchorEl, focusedGroupId, stripEl]);
+
+  const [placement, setPlacement] = useState<QuotaPopoverPlacement | null>(() => measurePlacement());
+
+  useIsomorphicLayoutEffect(() => {
+    const update = () => {
+      const next = measurePlacement();
+      setPlacement((prev) => {
+        if (!prev && !next) return prev;
+        if (
+          prev &&
+          next &&
+          prev.left === next.left &&
+          prev.top === next.top &&
+          prev.bottom === next.bottom &&
+          prev.width === next.width &&
+          prev.maxHeight === next.maxHeight
+        ) {
+          return prev;
+        }
+        return next;
+      });
+    };
+    update();
+    if (typeof window === "undefined") return;
+
+    let rafId: number | null = null;
+    const scheduleUpdate = () => {
+      update();
+      if (typeof requestAnimationFrame === "function") {
+        if (rafId !== null) cancelAnimationFrame(rafId);
+        rafId = requestAnimationFrame(() => {
+          rafId = null;
+          update();
+        });
+      }
+    };
+
+    if (typeof requestAnimationFrame === "function") {
+      rafId = requestAnimationFrame(() => {
+        rafId = null;
+        update();
+      });
+    }
+
+    window.addEventListener("resize", scheduleUpdate);
+    window.addEventListener("scroll", update, true);
+
+    let ro: ResizeObserver | null = null;
+    if (typeof ResizeObserver !== "undefined") {
+      ro = new ResizeObserver(scheduleUpdate);
+      if (stripEl) ro.observe(stripEl);
+      const statusEl = stripEl?.closest(".v3-status") ?? null;
+      if (statusEl && statusEl !== stripEl) {
+        ro.observe(statusEl);
+      }
+    }
+
+    return () => {
+      if (rafId !== null && typeof cancelAnimationFrame === "function") {
+        cancelAnimationFrame(rafId);
+      }
+      window.removeEventListener("resize", scheduleUpdate);
+      window.removeEventListener("scroll", update, true);
+      ro?.disconnect();
+    };
+  }, [measurePlacement, stripEl, stripWidth, focusedGroupId, groupCount]);
+
+  useEffect(() => {
+    overlayStore.set((p) => ({ open: p.open + 1 }));
+    pushL3Surface("popover:quota-overview");
+    return () => {
+      popL3Surface("popover:quota-overview");
+      overlayStore.set((p) => ({ open: Math.max(0, p.open - 1) }));
+    };
+  }, []);
+
+  useEffect(() => {
+    return () => {
+      if (followupTimerRef.current !== null) {
+        clearTimeout(followupTimerRef.current);
+        followupTimerRef.current = null;
+      }
+    };
+  }, []);
+
+  useEffect(() => {
+    if (typeof window === "undefined") return;
+    const onPointerDown = (e: PointerEvent) => {
+      const target = e.target as Node | null;
+      if (!target) return;
+      if (popoverRef.current?.contains(target)) return;
+      if (
+        target instanceof Element &&
+        (target.closest(".v3-quota-strip") ||
+          target.closest("[data-radix-popper-content-wrapper]") ||
+          target.closest(".pk-select-content"))
+      ) {
+        return;
+      }
+      onClose();
+    };
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key !== "Escape" || e.defaultPrevented) return;
+      if (typeof document !== "undefined" && document.querySelector("[data-radix-popper-content-wrapper]")) {
+        return;
+      }
+      onClose();
+    };
+    window.addEventListener("pointerdown", onPointerDown, true);
+    window.addEventListener("keydown", onKeyDown);
+    return () => {
+      window.removeEventListener("pointerdown", onPointerDown, true);
+      window.removeEventListener("keydown", onKeyDown);
+    };
+  }, [onClose]);
+
+  const handleManualRefresh = useCallback(() => {
+    if (!hostId) return;
+    setRefreshing(true);
+    if (followupTimerRef.current !== null) {
+      clearTimeout(followupTimerRef.current);
+      followupTimerRef.current = null;
+    }
+    void fetchHostQuotas(hostId, { forceRefresh: true }).finally(() => {
+      setRefreshing(false);
+    });
+    followupTimerRef.current = setTimeout(() => {
+      followupTimerRef.current = null;
+      if (typeof document !== "undefined" && document.hidden) return;
+      void fetchHostQuotas(hostId);
+    }, MANUAL_REFRESH_FOLLOWUP_MS);
+  }, [hostId]);
+
+  if (typeof document === "undefined" || !placement) return null;
+
+  const topAlert = alerts[0] ?? null;
+  const topPaceHint = topAlert?.pace?.projectedExhaustText || topAlert?.pace?.label || "";
+
+  const popoverStyle: CSSProperties = {
+    position: "fixed",
+    zIndex: QUOTA_POPOVER_Z_INDEX,
+    left: placement.left,
+    width: placement.width,
+    maxHeight: placement.maxHeight,
+    ...(placement.top !== undefined
+      ? { top: placement.top, bottom: "auto" }
+      : { top: "auto", bottom: placement.bottom }),
+  };
+
+  return createPortal(
+    <div
+      ref={popoverRef}
+      className="qov-popover"
+      role="dialog"
+      aria-label="OAuth 订阅额度"
+      data-testid="quota-overview-popover"
+      style={popoverStyle}
+    >
+      <div className="qov-head">
+        <div className="qov-head-top">
+          <div className="qov-head-title">
+            <Gauge size={14} className="qov-head-ic" aria-hidden="true" />
+            <span>OAuth 订阅额度</span>
+            {updatedAt > 0 ? <span className="qov-head-time">{relTime(updatedAt)}</span> : null}
+          </div>
+          <div className="qov-head-actions">
+            <PocketIconButton
+              size="sm"
+              aria-label="刷新 OAuth 额度"
+              title="强制刷新已配置 CLI 订阅额度"
+              disabled={!hostId || refreshing || loading}
+              onClick={handleManualRefresh}
+            >
+              <RefreshCw size={13} className={refreshing || loading ? "spin" : ""} />
+            </PocketIconButton>
+            <PocketIconButton size="sm" aria-label="关闭额度总览" title="关闭" onClick={onClose}>
+              <X size={13} />
+            </PocketIconButton>
+          </div>
+        </div>
+
+        <div className="qov-prefs-row">
+          <div className="qov-pref-switch">
+            <PocketSwitch
+              checked={alertsEnabled}
+              onCheckedChange={setQuotaAlertsEnabled}
+              label="低额度提醒"
+            />
+            <span className="qov-pref-label">低额度提醒</span>
+          </div>
+          <div className="qov-pref-select">
+            <span className="qov-pref-label">预警阈值</span>
+            <PocketSelect
+              size="sm"
+              ariaLabel="预警阈值"
+              value={String(warnRemainingPct)}
+              options={THRESHOLD_SELECT_OPTIONS}
+              onValueChange={(v) => setQuotaAlertWarnPct(Number(v) as QuotaAlertWarnPct)}
+            />
+          </div>
+        </div>
+      </div>
+
+      <div className="qov-body">
+        {topAlert ? (
+          <div
+            className={`quota-alert-banner sev-${topAlert.severity}`}
+            data-testid="qov-alert-banner"
+            role="status"
+          >
+            <AlertTriangle size={13} className="quota-alert-ic" aria-hidden="true" />
+            <div className="quota-alert-copy">
+              <span className="quota-alert-headline">{topAlert.headline}</span>
+              {topPaceHint ? <span className="quota-alert-pace mono">{topPaceHint}</span> : null}
+            </div>
+            {alerts.length > 1 ? (
+              <span className="quota-alert-more mono">+{alerts.length - 1}</span>
+            ) : null}
+          </div>
+        ) : null}
+
+        {groups.length === 0 ? (
+          <div className="qov-empty" data-testid="qov-empty-state">
+            <Gauge size={22} className="qov-empty-ic" aria-hidden="true" />
+            <div className="qov-empty-title">暂未检测到 OAuth 订阅额度</div>
+            <div className="qov-empty-desc">
+              当前主机尚未读取到 Claude、Codex、Antigravity、Gemini 或 OMP/Pi 的 OAuth 额度快照。完成对应 CLI 登录或点击下方刷新即可检测。
+            </div>
+            <PocketButton
+              size="sm"
+              variant="soft"
+              disabled={!hostId || refreshing || loading}
+              onClick={handleManualRefresh}
+            >
+              <RefreshCw size={12} className={refreshing || loading ? "spin" : ""} />
+              <span>立即刷新</span>
+            </PocketButton>
+          </div>
+        ) : (
+          <div className="qov-cards">
+            {groups.map((group) => (
+              <section
+                key={group.id}
+                className={`qov-card${group.alertSeverity ? ` alert-${group.alertSeverity}` : ""}${focusedGroupId === group.id ? " is-focused" : ""}`}
+                data-testid="qov-provider-card"
+                data-provider={group.id}
+              >
+                <div className="qov-card-head">
+                  <div className="qov-card-brand">
+                    <ModelBrandIcon provider={group.brandProvider} label={group.title} size={15} />
+                    <span className="qov-card-title truncate">{group.title}</span>
+                  </div>
+                  <div className="qov-card-badges">
+                    {group.account ? (
+                      <span className="qov-meta-pill mono truncate" title={group.account}>
+                        {group.account}
+                      </span>
+                    ) : null}
+                    {group.source ? (
+                      <span className="qov-source-pill mono">{group.source}</span>
+                    ) : null}
+                  </div>
+                </div>
+
+                <div className="qov-bar-list">
+                  {group.bars.map((bar, idx) => {
+                    const barTone = resolveBarTone(bar);
+                    const winLabel = formatOverviewWindowLabel(bar.label);
+                    const resetLabel = formatResetCountdownText(bar.resetText);
+                    const fillWidth = bar.usedPct > 0 ? Math.max(2, Math.min(100, bar.usedPct)) : 0;
+                    return (
+                      <div key={`${group.id}-${bar.label}-${idx}`} className="qov-bar-item">
+                        <div className="qov-bar-top">
+                          <span className="qov-bar-win truncate">{winLabel}</span>
+                          <span className="qov-bar-top-right mono num">
+                            <span className={`qov-bar-remain tone-${barTone}`}>
+                              剩 {bar.remainText}
+                            </span>
+                            {resetLabel ? <span className="qov-bar-reset">· {resetLabel}</span> : null}
+                          </span>
+                        </div>
+
+                        <div
+                          className="qov-bar-track"
+                          title={
+                            bar.pace
+                              ? `已用 ${fmtPctClean(bar.usedPct)} · 时间进度 ${fmtPctClean(bar.pace.elapsedPct)} · ${bar.pace.label}`
+                              : `已用 ${fmtPctClean(bar.usedPct)} · 剩余 ${bar.remainText}`
+                          }
+                        >
+                          <div className="qov-bar-fill-clip">
+                            <span
+                              className={`qov-bar-fill tone-${barTone}`}
+                              style={{ width: `${fillWidth}%` }}
+                            />
+                          </div>
+                          {bar.pace ? (
+                            <span
+                              className={`qov-pace-tick status-${bar.pace.status}`}
+                              style={{ left: `${Math.max(0, Math.min(100, bar.pace.elapsedPct))}%` }}
+                              aria-hidden="true"
+                            />
+                          ) : null}
+                        </div>
+
+                        <div className="qov-bar-foot">
+                          <span className="qov-bar-used mono num">
+                            已用 {fmtPctClean(bar.usedPct)}
+                            {bar.note ? ` · ${bar.note}` : ""}
+                          </span>
+                          {bar.pace ? (
+                            <span className="qov-pace-group">
+                              <span className={`qov-pace-badge status-${bar.pace.status} mono`}>
+                                {bar.pace.label}
+                              </span>
+                              {bar.pace.projectedExhaustText ? (
+                                <span className="qov-pace-proj mono">
+                                  {bar.pace.projectedExhaustText}
+                                </span>
+                              ) : null}
+                            </span>
+                          ) : null}
+                        </div>
+                      </div>
+                    );
+                  })}
+                </div>
+              </section>
+            ))}
+          </div>
+        )}
+      </div>
+    </div>,
+    document.body,
+  );
+}
+
+export const StatusQuotaStrip = memo(function StatusQuotaStrip({
+  hostId,
+}: {
+  hostId: string | undefined;
+}) {
+  const toast = useToast();
+  const { quotas, updatedAt, loading } = useHostQuotas(hostId);
+  const alertsEnabled = quotaAlertPrefsStore.use((s) => s.alertsEnabled);
+  const warnRemainingPct = quotaAlertPrefsStore.use((s) => s.warnRemainingPct);
+  const shellModalOpen = shellStore.use((s) =>
+    Boolean(s.palette || s.settings || s.browserHubOpen || s.recoveryOpen),
+  );
+
+  const stripRef = useRef<HTMLDivElement | null>(null);
+  const [stripWidth, setStripWidth] = useState(0);
+  const [popoverOpen, setPopoverOpen] = useState(false);
+  const [anchorEl, setAnchorEl] = useState<HTMLElement | null>(null);
+  const [focusedGroupId, setFocusedGroupId] = useState<string | null>(null);
+
+  useEffect(() => {
+    if (shellModalOpen) {
+      setPopoverOpen(false);
+    }
+  }, [shellModalOpen]);
+
+  useEffect(() => {
+    if (!popoverOpen || typeof window === "undefined") return;
+    window.dispatchEvent(
+      new CustomEvent(QUOTA_OVERLAY_OPEN_EVENT, {
+        detail: { source: "status-popover" },
+      }),
+    );
+  }, [popoverOpen]);
+
+  useEffect(() => {
+    if (typeof window === "undefined") return;
+    const onOtherQuotaOverlayOpen = (event: Event) => {
+      const detail = (event as CustomEvent<{ source?: string }>).detail;
+      if (detail?.source !== "status-popover") {
+        setPopoverOpen(false);
+      }
+    };
+    window.addEventListener(QUOTA_OVERLAY_OPEN_EVENT, onOtherQuotaOverlayOpen);
+    return () => window.removeEventListener(QUOTA_OVERLAY_OPEN_EVENT, onOtherQuotaOverlayOpen);
+  }, []);
+
+  useEffect(() => {
+    return subscribeQuotaAlertToast((alert) => {
+      toast(alert.headline, alert.severity === "exhausted");
+    });
+  }, [toast]);
+
+  useEffect(() => {
+    if (!hostId) return;
+    let cancelled = false;
+    let coldRetryTimer: ReturnType<typeof setTimeout> | null = null;
+
+    const pollIfVisible = () => {
+      if (cancelled) return;
+      if (typeof document !== "undefined" && document.hidden) return;
+      void fetchHostQuotas(hostId);
+    };
+
+    pollIfVisible();
+
+    if (getHostQuotasSnapshot(hostId).quotas.length === 0) {
+      coldRetryTimer = setTimeout(() => {
+        coldRetryTimer = null;
+        if (cancelled) return;
+        if (typeof document !== "undefined" && document.hidden) return;
+        if (getHostQuotasSnapshot(hostId).quotas.length === 0) {
+          void fetchHostQuotas(hostId);
+        }
+      }, COLD_QUOTA_RETRY_DELAY_MS);
+    }
+
+    const interval = setInterval(pollIfVisible, HOST_QUOTAS_POLL_MS);
+
+    const onVisibilityChange = () => {
+      if (cancelled || typeof document === "undefined" || document.hidden) return;
+      const snap = getHostQuotasSnapshot(hostId);
+      if (snap.quotas.length === 0 || Date.now() - snap.updatedAt >= HOST_QUOTAS_POLL_MS) {
+        void fetchHostQuotas(hostId);
+      }
+    };
+    if (typeof document !== "undefined") {
+      document.addEventListener("visibilitychange", onVisibilityChange);
+    }
+
+    return () => {
+      cancelled = true;
+      clearInterval(interval);
+      if (coldRetryTimer !== null) clearTimeout(coldRetryTimer);
+      if (typeof document !== "undefined") {
+        document.removeEventListener("visibilitychange", onVisibilityChange);
+      }
+    };
+  }, [hostId]);
+
+  useIsomorphicLayoutEffect(() => {
+    const el = stripRef.current;
+    if (!el || typeof ResizeObserver === "undefined") return;
+    const measure = () => {
+      const nextW = Math.floor(el.clientWidth);
+      setStripWidth((prev) => (Math.abs(prev - nextW) >= RESIZE_EPSILON_PX ? nextW : prev));
+    };
+    measure();
+    const ro = new ResizeObserver(measure);
+    ro.observe(el);
+    return () => ro.disconnect();
+  }, []);
+
+  const groups = useMemo(
+    () => groupHostQuotasForStatusBar(quotas, { warnRemainingPct }),
+    [quotas, warnRemainingPct],
+  );
+  const alerts = useMemo(
+    () => evaluateQuotaAlerts(quotas, { warnRemainingPct }),
+    [quotas, warnRemainingPct],
+  );
+
+  const visibleCount = useMemo(
+    () => computeVisibleQuotaChipCount(stripWidth, groups.length),
+    [stripWidth, groups.length],
+  );
+  const visibleGroups = useMemo(
+    () => (visibleCount >= groups.length ? groups : groups.slice(0, visibleCount)),
+    [groups, visibleCount],
+  );
+  const overflowCount = Math.max(0, groups.length - visibleGroups.length);
+  const { worstTone, worstAlert } = useMemo(() => resolveWorstQuotaStatus(groups), [groups]);
+
+  const togglePopover = useCallback(
+    (trigger: HTMLElement, groupId: string | null) => {
+      if (popoverOpen && focusedGroupId === groupId) {
+        setPopoverOpen(false);
+        return;
+      }
+      setAnchorEl(trigger);
+      setFocusedGroupId(groupId);
+      setPopoverOpen(true);
+    },
+    [focusedGroupId, popoverOpen],
+  );
+
+  const closePopover = useCallback(() => {
+    setPopoverOpen(false);
+  }, []);
+
+  return (
+    <div
+      ref={stripRef}
+      className={`v3-quota-strip${groups.length === 0 ? " is-empty" : ""}`}
+      data-testid="status-quota-strip"
+    >
+      {groups.length === 0 ? (
+        <button
+          type="button"
+          className={`v3-status-btn v3-quota-empty-btn${popoverOpen ? " is-active" : ""}`}
+          data-testid="status-quota-empty"
+          title="查看 OAuth 订阅额度"
+          aria-expanded={popoverOpen}
+          onClick={(e) => togglePopover(e.currentTarget, null)}
+        >
+          <Gauge size={12} aria-hidden="true" />
+          <span>额度</span>
+        </button>
+      ) : visibleGroups.length === 0 ? (
+        <button
+          type="button"
+          className={`v3-status-btn v3-quota-overflow-btn v3-quota-aggregate-btn mono tone-${worstTone}${worstAlert ? ` alert-${worstAlert}` : ""}${popoverOpen && focusedGroupId === "__overflow__" ? " is-active" : ""}`}
+          data-testid="status-quota-overflow"
+          title={`查看全部 ${groups.length} 个已配置 OAuth 订阅额度`}
+          aria-expanded={popoverOpen && focusedGroupId === "__overflow__"}
+          onClick={(e) => togglePopover(e.currentTarget, "__overflow__")}
+        >
+          <Gauge size={12} aria-hidden="true" />
+          <span>额度 ({groups.length})</span>
+          {worstAlert ? (
+            <AlertTriangle size={11} className="v3-quota-alert-ic" aria-hidden="true" />
+          ) : null}
+        </button>
+      ) : (
+        <>
+          {visibleGroups.map((g) => {
+            const remainRounded = Math.round(g.minRemainPct);
+            const resetNote = g.primaryResetText ? ` · ${formatResetCountdownText(g.primaryResetText)}` : "";
+            return (
+              <button
+                key={g.id}
+                type="button"
+                className={`v3-status-btn v3-quota-chip mono tone-${g.tone}${g.alertSeverity ? ` alert-${g.alertSeverity}` : ""}${popoverOpen && focusedGroupId === g.id ? " is-active" : ""}`}
+                data-testid="status-quota-chip"
+                data-provider={g.id}
+                aria-expanded={popoverOpen && focusedGroupId === g.id}
+                title={`${g.title} · 最低剩 ${remainRounded}%${resetNote}\n点击展开 OAuth 订阅额度总览`}
+                onClick={(e) => togglePopover(e.currentTarget, g.id)}
+              >
+                <ModelBrandIcon provider={g.brandProvider} label={g.title} size={13} />
+                <span className="v3-quota-chip-name">{g.shortLabel}</span>
+                <span className="v3-quota-mini-bar" aria-hidden="true">
+                  <span
+                    className={`v3-quota-mini-fill tone-${g.tone}`}
+                    style={{ width: `${remainRounded > 0 ? Math.max(4, Math.min(100, remainRounded)) : 0}%` }}
+                  />
+                </span>
+                <span className="v3-quota-chip-pct num">剩 {remainRounded}%</span>
+                {g.alertSeverity ? (
+                  <AlertTriangle size={11} className="v3-quota-alert-ic" aria-hidden="true" />
+                ) : null}
+              </button>
+            );
+          })}
+          {overflowCount > 0 ? (
+            <button
+              type="button"
+              className={`v3-status-btn v3-quota-overflow-btn mono${popoverOpen && focusedGroupId === "__overflow__" ? " is-active" : ""}`}
+              data-testid="status-quota-overflow"
+              title={`还有 ${overflowCount} 个已配置 OAuth 额度，点击查看全部`}
+              aria-expanded={popoverOpen && focusedGroupId === "__overflow__"}
+              onClick={(e) => togglePopover(e.currentTarget, "__overflow__")}
+            >
+              +{overflowCount}
+            </button>
+          ) : null}
+        </>
+      )}
+
+      {popoverOpen ? (
+        <QuotaOverviewPopover
+          hostId={hostId}
+          anchorEl={anchorEl}
+          stripEl={stripRef.current}
+          stripWidth={stripWidth}
+          groupCount={groups.length}
+          groups={groups}
+          alerts={alerts}
+          updatedAt={updatedAt}
+          loading={loading}
+          alertsEnabled={alertsEnabled}
+          warnRemainingPct={warnRemainingPct}
+          focusedGroupId={focusedGroupId}
+          onClose={closePopover}
+        />
+      ) : null}
+    </div>
+  );
+});

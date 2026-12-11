@@ -8,6 +8,7 @@ import { MaterialCommunityIcons } from "@expo/vector-icons";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { router } from "expo-router";
 import {
+  DEFAULT_QUOTA_WARN_REMAINING_PCT,
   OMP_MODEL_ROLES,
   OMP_QUICK_ROLE_CHIPS,
   PUT_LIMITS,
@@ -16,26 +17,39 @@ import {
   buildHarnessSwitchCommands,
   buildRewindReplayPrompt,
   clampThinkingLevel,
+  computeQuotaPace,
+  evaluateQuotaAlerts,
   extractRewindTurns,
   findModelOptionForModel,
+  formatQuotaResetCountdown,
   getRewindCapabilityInfo,
   inferAgentModelAndThinking,
+  inferQuotaWindowMinutes,
   isNonReasoningModelName,
+  normalizeQuotaProviderKey,
   normalizeSwitchHarness,
   parseModelSwitchText,
   parseQuickResumeCommand,
   parseQuickRewindCommand,
+  pickInlineQuotaSummary,
+  quotaProviderTitle,
   resolveRewindTurnTarget,
   resolveThinkingLevelsForModel,
   restoreComposerDraftWithRewind,
   sameMessage,
+  sortQuotasForAgent,
   stripModelEffortSuffix,
   synthesizeFallbackAgentModels,
   type Agent,
   type AgentModelsResult,
   type AgentUsageReport,
   type ConvEvent,
+  type InlineQuotaSummary,
+  type InlineQuotaTone,
   type OmpModelRole,
+  type QuotaAlertSeverity,
+  type QuotaPaceStatus,
+  type QuotaPaceSummary,
   type RestorableSession,
   type RewindMode,
   type SlashCommandItem,
@@ -157,7 +171,7 @@ function mobileSlashGlyph(kind: SlashIconKind): keyof typeof MaterialCommunityIc
   }
 }
 import { usePalette } from "../theme/theme";
-import { agentStatusLabel, fonts, radius, space, statusColors } from "../theme/tokens";
+import { agentStatusLabel, fonts, radius, space, statusColors, type Palette } from "../theme/tokens";
 import { computeComposerBarMetrics, computePopupMaxHeight, horizontalPad } from "../lib/layoutMetrics";
 import { bumpKeyboardShowSeq, useKeyboardState } from "../lib/useKeyboardState";
 import { TermKeyboard } from "./TermKeyboard";
@@ -180,6 +194,23 @@ const WAITING_CARD_MAX_HEIGHT_COMPACT = 236;
 const WAITING_CARD_HEIGHT_RATIO_OPEN = 0.45;
 const WAITING_CARD_HEIGHT_RATIO_KEYBOARD = 0.48;
 const ANDROID_ADJUST_RESIZE_RATIO = 0.65;
+/** Debounce delay after a turn completes (`working` -> `idle`/`done`) before issuing a background `agent.usage` (`lite: true`) refresh. */
+const INLINE_QUOTA_POST_TURN_DEBOUNCE_MS = 600;
+/** Single follow-up `lite: true` fetch delay when hostd's OAuth SWR cache starts cold (aligned with hostd's 3.5s CLI probe timeout). */
+const INLINE_QUOTA_COLD_RETRY_MS = 4_000;
+/** Maximum cached per-agent usage reports kept in module memory across Chat/Terminal tab switches. */
+const MAX_CACHED_USAGE_REPORTS = 48;
+/** Viewport width thresholds and pill max widths keeping inline OAuth quota pills legible without crushing phone headers. */
+const NARROW_TERMINAL_HEADER_WIDTH = 380;
+const TERMINAL_QUOTA_PILL_MAX_W_NARROW = 108;
+const TERMINAL_QUOTA_PILL_MAX_W = 148;
+const CHAT_QUOTA_COMPACT_MIN_WIDTH = 390;
+/** Remaining-percentage thresholds and rounding constants for quota card health/progress indicators (matching protocol `quotaSummary.ts`). */
+const QUOTA_HEALTH_OK_MIN_PCT = 50;
+const QUOTA_HEALTH_WARN_MIN_PCT = DEFAULT_QUOTA_WARN_REMAINING_PCT;
+const QUOTA_PCT_ROUND_SCALE = 10;
+const QUOTA_PCT_MIN = 0;
+const QUOTA_PCT_MAX = 100;
 
 interface MobileModelSwitchGuard {
   key: string;
@@ -560,6 +591,202 @@ function onQueue(agentKey: string, fn: (event: any) => void): () => void {
   };
 }
 
+/** Shared per-agent usage cache & toggle bridge so TerminalView and Composer stay in sync with zero duplicate RPCs. */
+const usageReportCache = new Map<string, AgentUsageReport>();
+const usageReportListeners = new Map<string, Set<() => void>>();
+const usageOpenStateByAgent = new Map<string, boolean>();
+const usageOpenStateListeners = new Map<string, Set<() => void>>();
+const usageCardToggleListeners = new Map<string, Set<() => void>>();
+
+function publishUsageReport(agentKey: string, report: AgentUsageReport | null): void {
+  if (report) {
+    usageReportCache.delete(agentKey);
+    usageReportCache.set(agentKey, report);
+    if (usageReportCache.size > MAX_CACHED_USAGE_REPORTS) {
+      const oldest = usageReportCache.keys().next().value;
+      if (oldest) usageReportCache.delete(oldest);
+    }
+  } else {
+    usageReportCache.delete(agentKey);
+  }
+  usageReportListeners.get(agentKey)?.forEach((fn) => fn());
+}
+
+function publishUsageOpenState(agentKey: string, open: boolean): void {
+  if (open) usageOpenStateByAgent.set(agentKey, true);
+  else usageOpenStateByAgent.delete(agentKey);
+  usageOpenStateListeners.get(agentKey)?.forEach((fn) => fn());
+}
+
+function useSharedUsageReport(agentKey: string): AgentUsageReport | null {
+  return useSyncExternalStore(
+    useCallback(
+      (onStoreChange) => {
+        const set = usageReportListeners.get(agentKey) ?? new Set();
+        set.add(onStoreChange);
+        usageReportListeners.set(agentKey, set);
+        return () => {
+          set.delete(onStoreChange);
+          if (!set.size) usageReportListeners.delete(agentKey);
+        };
+      },
+      [agentKey],
+    ),
+    () => usageReportCache.get(agentKey) ?? null,
+    () => null,
+  );
+}
+
+function useSharedUsageOpen(agentKey: string): boolean {
+  return useSyncExternalStore(
+    useCallback(
+      (onStoreChange) => {
+        const set = usageOpenStateListeners.get(agentKey) ?? new Set();
+        set.add(onStoreChange);
+        usageOpenStateListeners.set(agentKey, set);
+        return () => {
+          set.delete(onStoreChange);
+          if (!set.size) usageOpenStateListeners.delete(agentKey);
+        };
+      },
+      [agentKey],
+    ),
+    () => usageOpenStateByAgent.get(agentKey) === true,
+    () => false,
+  );
+}
+
+function onUsageCardToggleRequest(agentKey: string, fn: () => void): () => void {
+  const set = usageCardToggleListeners.get(agentKey) ?? new Set();
+  set.add(fn);
+  usageCardToggleListeners.set(agentKey, set);
+  return () => {
+    set.delete(fn);
+    if (!set.size) usageCardToggleListeners.delete(agentKey);
+  };
+}
+
+function requestUsageCardToggle(agentKey: string): void {
+  usageCardToggleListeners.get(agentKey)?.forEach((fn) => fn());
+}
+
+function mergeLiteUsageReport(prev: AgentUsageReport | null, next: AgentUsageReport): AgentUsageReport {
+  if (!prev) return next;
+  return {
+    ...next,
+    model: next.model ?? prev.model,
+    sessionKey: next.sessionKey ?? prev.sessionKey,
+    session: next.session ?? prev.session,
+    models: next.models.length > 0 ? next.models : prev.models,
+    day24h: next.day24h ?? prev.day24h,
+    day7d: next.day7d ?? prev.day7d,
+    quotas: next.quotas,
+  };
+}
+
+function inlineQuotaToneStyle(
+  tone: InlineQuotaTone,
+  p: Palette,
+): { fg: string; bg: string; border: string } {
+  if (tone === "bad") {
+    const pair = statusColors("blocked", p);
+    return { fg: pair.fg, bg: pair.bg, border: p.errorBorder };
+  }
+  if (tone === "warn") {
+    return { fg: p.warn, bg: p.warnContainer, border: p.divider };
+  }
+  const pair = statusColors("working", p);
+  return { fg: pair.fg, bg: pair.bg, border: p.divider };
+}
+
+function quotaAlertBannerStyle(
+  severity: QuotaAlertSeverity,
+  p: Palette,
+): { fg: string; bg: string; border: string } {
+  if (severity === "exhausted" || severity === "critical") {
+    const pair = statusColors("blocked", p);
+    return { fg: pair.fg, bg: pair.bg, border: p.errorBorder };
+  }
+  return { fg: p.warn, bg: p.warnContainer, border: p.divider };
+}
+
+function quotaPaceToneStyle(
+  status: QuotaPaceStatus,
+  p: Palette,
+): { fg: string; bg: string } {
+  if (status === "exhausted") return statusColors("blocked", p);
+  if (status === "fast") return { fg: p.warn, bg: p.warnContainer };
+  if (status === "relaxed") return statusColors("working", p);
+  return { fg: p.muted, bg: p.surface2 };
+}
+
+const InlineQuotaPill = memo(function InlineQuotaPill({
+  summary,
+  label,
+  active = false,
+  compact = false,
+  maxWidth,
+  onPress,
+}: {
+  summary: InlineQuotaSummary;
+  label?: string;
+  active?: boolean;
+  compact?: boolean;
+  maxWidth?: number;
+  onPress: () => void;
+}) {
+  const p = usePalette();
+  const tone = inlineQuotaToneStyle(summary.tone, p);
+  const text = label ?? summary.shortText;
+  const a11yLabel = summary.tooltip.replace(/\n+/g, "；");
+  const isLowQuota = summary.tone === "warn" || summary.tone === "bad";
+  return (
+    <Pressable
+      accessibilityRole="button"
+      accessibilityLabel={`${isLowQuota ? "低额度提醒，" : ""}${a11yLabel}，点按查看完整用量`}
+      accessibilityState={{ expanded: active }}
+      onPress={onPress}
+      hitSlop={4}
+      style={({ pressed }) => ({
+        flexShrink: 1,
+        minWidth: 0,
+        ...(maxWidth !== undefined ? { maxWidth } : {}),
+        flexDirection: "row",
+        alignItems: "center",
+        gap: compact ? 3 : 4,
+        minHeight: compact ? 26 : 28,
+        paddingHorizontal: compact ? 7 : 9,
+        paddingVertical: compact ? 3 : 4,
+        borderRadius: radius.pill,
+        backgroundColor: pressed ? p.surface3 : tone.bg,
+        borderWidth: 1,
+        borderColor: active ? p.primary : tone.border,
+        opacity: pressed ? 0.85 : 1,
+      })}
+    >
+      <MaterialCommunityIcons
+        name={isLowQuota ? "alert-outline" : "gauge"}
+        size={compact ? 12 : 13}
+        color={tone.fg}
+        style={{ flexShrink: 0 }}
+      />
+      <Text
+        numberOfLines={1}
+        ellipsizeMode="tail"
+        style={{
+          flexShrink: 1,
+          minWidth: 0,
+          fontFamily: fonts.monoBold,
+          fontSize: compact ? 10.5 : 11,
+          color: tone.fg,
+        }}
+      >
+        {text}
+      </Text>
+    </Pressable>
+  );
+});
+
 /** One terminal line. Rendered again only when its own content (or the font) changes. */
 const TermRow = memo(function TermRow({ row, style, wideGap }: { row: ShownRow; style: TextStyle; wideGap: number }) {
   return (
@@ -655,6 +882,19 @@ export function TerminalView({ agent, active }: { agent: Agent; active: boolean 
   const scroller = useRef<ComponentRef<typeof ScrollView>>(null);
   const hScroller = useRef<ComponentRef<typeof ScrollView>>(null);
   const hostOnline = useLive((s) => s.devices[agent.deviceId]?.online !== false);
+  const usageReport = useSharedUsageReport(agent.key);
+  const usageCardOpen = useSharedUsageOpen(agent.key);
+  const inlineQuota = useMemo(
+    () =>
+      agent.isShell
+        ? null
+        : pickInlineQuotaSummary(
+            usageReport?.quotas,
+            agent.harness,
+            usageReport?.model ?? agent.model,
+          ),
+    [agent.isShell, usageReport?.quotas, agent.harness, usageReport?.model, agent.model],
+  );
   const [follow, setFollow] = useState(true);
   const [copied, setCopied] = useState(false);
   const [width, setWidth] = useState(0);
@@ -869,6 +1109,20 @@ export function TerminalView({ agent, active }: { agent: Agent; active: boolean 
           {agent.localId} · {agent.where ?? agent.harness}
           {view.cols ? `  ${view.cols}×${view.height ?? view.rows.length}` : ""}
         </Text>
+        {inlineQuota ? (
+          <InlineQuotaPill
+            summary={inlineQuota}
+            label={inlineQuota.shortText}
+            active={usageCardOpen}
+            compact
+            maxWidth={
+              winWidth < NARROW_TERMINAL_HEADER_WIDTH
+                ? TERMINAL_QUOTA_PILL_MAX_W_NARROW
+                : TERMINAL_QUOTA_PILL_MAX_W
+            }
+            onPress={() => requestUsageCardToggle(agent.key)}
+          />
+        ) : null}
         <View style={{ flexShrink: 0, flexDirection: "row", alignItems: "center" }}>
           <View style={{ flexDirection: "row", alignItems: "center", gap: 4, marginRight: 4 }}>
             <View style={{ width: 7, height: 7, borderRadius: 4, backgroundColor: shown === "live" ? p.mint : shown === "stale" ? p.warn : p.error }} />
@@ -1815,8 +2069,18 @@ export function Composer({
   const [tuning, setTuning] = useState(false);
   const [usageOpen, setUsageOpen] = useState(false);
   const [usageLoading, setUsageLoading] = useState(false);
-  const [usageData, setUsageData] = useState<AgentUsageReport | null>(null);
+  const [usageData, setUsageData] = useState<AgentUsageReport | null>(() => usageReportCache.get(agent.key) ?? null);
   const [usageError, setUsageError] = useState<string | null>(null);
+  const usageReqSeqRef = useRef(0);
+  const usageFullSeqRef = useRef(0);
+  const usageInFlightKeyRef = useRef<string | null>(null);
+  const usageColdRetryTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const usagePostTurnTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const prevQuotaTurnRef = useRef<{ key: string; status: Agent["status"]; turn?: number }>({
+    key: agent.key,
+    status: agent.status,
+    turn: agent.turn,
+  });
   const [resumeOpen, setResumeOpen] = useState(false);
   const [resumeQuery, setResumeQuery] = useState("");
   const [resumeScopeCwd, setResumeScopeCwd] = useState(true);
@@ -1878,8 +2142,9 @@ export function Composer({
     setPicturesState(d.pictures);
     setSlashDismissedFor(null);
     setUsageOpen(false);
-    setUsageData(null);
+    setUsageData(usageReportCache.get(agent.key) ?? null);
     setUsageError(null);
+    setQuotaTab("");
     setModelOpen(false);
     setModelData(null);
     setModelError(null);
@@ -2113,15 +2378,136 @@ export function Composer({
     }, 650);
   }
 
+  const clearUsageTimers = useCallback(() => {
+    if (usageColdRetryTimerRef.current !== null) {
+      clearTimeout(usageColdRetryTimerRef.current);
+      usageColdRetryTimerRef.current = null;
+    }
+    if (usagePostTurnTimerRef.current !== null) {
+      clearTimeout(usagePostTurnTimerRef.current);
+      usagePostTurnTimerRef.current = null;
+    }
+  }, []);
+
+  const fetchLiteUsageInBackground = useCallback(
+    (opts?: { allowColdRetry?: boolean }) => {
+      if (!online || agent.isShell) return;
+      const reqAgentKey = agent.key;
+      if (usageInFlightKeyRef.current === reqAgentKey) return;
+      const reqDeviceId = agent.deviceId;
+      const reqSeq = ++usageReqSeqRef.current;
+      usageInFlightKeyRef.current = reqAgentKey;
+      void call(reqDeviceId, "agent.usage", { agent: reqAgentKey, lite: true })
+        .then((res) => {
+          if (draftKeyRef.current !== reqAgentKey) return;
+          if (reqSeq < usageFullSeqRef.current) return;
+          const merged = mergeLiteUsageReport(usageReportCache.get(reqAgentKey) ?? null, res);
+          publishUsageReport(reqAgentKey, merged);
+          setUsageData(merged);
+          if (opts?.allowColdRetry && res.quotas.length === 0) {
+            if (usageColdRetryTimerRef.current !== null) clearTimeout(usageColdRetryTimerRef.current);
+            usageColdRetryTimerRef.current = setTimeout(() => {
+              usageColdRetryTimerRef.current = null;
+              if (draftKeyRef.current !== reqAgentKey) return;
+              fetchLiteUsageRef.current({ allowColdRetry: false });
+            }, INLINE_QUOTA_COLD_RETRY_MS);
+          }
+        })
+        .catch(() => {
+          // Silent background probe: keep UI clean when hostd is unreachable or warming.
+        })
+        .finally(() => {
+          if (usageInFlightKeyRef.current === reqAgentKey) usageInFlightKeyRef.current = null;
+        });
+    },
+    [online, agent.isShell, agent.key, agent.deviceId],
+  );
+  const fetchLiteUsageRef = useRef(fetchLiteUsageInBackground);
+  fetchLiteUsageRef.current = fetchLiteUsageInBackground;
+
+  useEffect(() => {
+    clearUsageTimers();
+    if (!online || agent.isShell) return;
+    fetchLiteUsageRef.current({ allowColdRetry: true });
+    return () => {
+      clearUsageTimers();
+    };
+  }, [online, agent.deviceId, agent.key, agent.isShell, clearUsageTimers]);
+
+  useEffect(() => {
+    const prev = prevQuotaTurnRef.current;
+    prevQuotaTurnRef.current = { key: agent.key, status: agent.status, turn: agent.turn };
+    if (prev.key !== agent.key || !online || agent.isShell) return;
+    const finishedFromWorking =
+      prev.status === "working" && (agent.status === "idle" || agent.status === "done");
+    const advancedTurn =
+      typeof prev.turn === "number" &&
+      typeof agent.turn === "number" &&
+      agent.turn > prev.turn &&
+      (agent.status === "idle" || agent.status === "done");
+    if (!finishedFromWorking && !advancedTurn) return;
+    if (usagePostTurnTimerRef.current !== null) clearTimeout(usagePostTurnTimerRef.current);
+    const reqAgentKey = agent.key;
+    usagePostTurnTimerRef.current = setTimeout(() => {
+      usagePostTurnTimerRef.current = null;
+      if (draftKeyRef.current !== reqAgentKey) return;
+      fetchLiteUsageRef.current({ allowColdRetry: false });
+    }, INLINE_QUOTA_POST_TURN_DEBOUNCE_MS);
+  }, [agent.key, agent.status, agent.turn, agent.isShell, online]);
+
   const openUsageCard = useCallback(() => {
     setUsageOpen(true);
     setUsageLoading(true);
     setUsageError(null);
-    void call(agent.deviceId, "agent.usage", { agent: agent.key })
-      .then((res) => setUsageData(res))
-      .catch((e) => setUsageError((e as Error).message || "读取用量失败"))
-      .finally(() => setUsageLoading(false));
+    const reqAgentKey = agent.key;
+    const reqSeq = ++usageReqSeqRef.current;
+    void call(agent.deviceId, "agent.usage", { agent: reqAgentKey })
+      .then((res) => {
+        if (draftKeyRef.current !== reqAgentKey) return;
+        usageFullSeqRef.current = Math.max(usageFullSeqRef.current, reqSeq);
+        publishUsageReport(reqAgentKey, res);
+        setUsageData(res);
+      })
+      .catch((e) => {
+        if (draftKeyRef.current !== reqAgentKey) return;
+        setUsageError((e as Error).message || "读取用量失败");
+      })
+      .finally(() => {
+        if (draftKeyRef.current === reqAgentKey) setUsageLoading(false);
+      });
   }, [agent.deviceId, agent.key]);
+
+  const toggleUsageCard = useCallback(() => {
+    if (usageOpen) setUsageOpen(false);
+    else openUsageCard();
+  }, [usageOpen, openUsageCard]);
+
+  const toggleUsageCardRef = useRef(toggleUsageCard);
+  toggleUsageCardRef.current = toggleUsageCard;
+
+  useEffect(() => {
+    publishUsageOpenState(agent.key, usageOpen);
+    return () => {
+      publishUsageOpenState(agent.key, false);
+    };
+  }, [agent.key, usageOpen]);
+
+  useEffect(
+    () => onUsageCardToggleRequest(agent.key, () => toggleUsageCardRef.current()),
+    [agent.key],
+  );
+
+  const inlineQuota = useMemo(
+    () =>
+      agent.isShell
+        ? null
+        : pickInlineQuotaSummary(
+            usageData?.quotas,
+            agent.harness,
+            usageData?.model ?? agent.model,
+          ),
+    [agent.isShell, usageData?.quotas, agent.harness, usageData?.model, agent.model],
+  );
 
   const openModelPicker = useCallback(
     (panelMode: "model" | "thinking" = "model", nextOmpTab: "session" | "roles" = "session") => {
@@ -3132,6 +3518,448 @@ export function Composer({
   const padLeft = horizontalPad(metrics.outerMargin, insets.left);
   const padRight = horizontalPad(metrics.outerMargin, insets.right);
 
+  const usageCardNode = usageOpen ? (
+    <View
+      accessibilityLabel="用量与上下文"
+      style={{
+        marginLeft: padLeft,
+        marginRight: padRight,
+        marginBottom: space.xs,
+        padding: space.md,
+        borderRadius: radius.card,
+        backgroundColor: p.surface,
+        borderWidth: 1,
+        borderColor: p.divider,
+        maxHeight: popupMaxHeight,
+        overflow: "hidden",
+        gap: space.sm,
+      }}
+    >
+      <View style={{ flexDirection: "row", alignItems: "center", gap: 6 }}>
+        <MaterialCommunityIcons name="gauge" size={16} color={p.accentText} />
+        <Text numberOfLines={1} style={{ fontFamily: fonts.bodyBold, fontSize: 13.5, color: p.ink, flex: 1, minWidth: 0 }}>
+          用量与上下文 · {usageData?.harness || agent.harness}
+        </Text>
+        <Pressable accessibilityRole="button" accessibilityLabel="刷新用量" onPress={openUsageCard} hitSlop={8} style={{ flexShrink: 0, padding: 4 }}>
+          <MaterialCommunityIcons name="refresh" size={16} color={p.muted} />
+        </Pressable>
+        <Pressable accessibilityRole="button" accessibilityLabel="关闭用量卡片" onPress={() => setUsageOpen(false)} hitSlop={8} style={{ flexShrink: 0, padding: 4 }}>
+          <MaterialCommunityIcons name="close" size={16} color={p.muted} />
+        </Pressable>
+      </View>
+      <ScrollView nestedScrollEnabled keyboardShouldPersistTaps="always" contentContainerStyle={{ gap: space.sm }}>
+        {usageError ? <Text style={{ fontSize: 12, color: p.error }}>{usageError}</Text> : null}
+        {usageLoading && !usageData ? (
+          <View style={{ paddingVertical: 8, alignItems: "center" }}>
+            <PocketSpinner size={18} />
+          </View>
+        ) : usageData ? (() => {
+          const quotaNowMs = Date.now();
+          const sortedQuotas =
+            usageData.quotas.length > 0
+              ? sortQuotasForAgent(
+                  usageData.quotas,
+                  agent.harness,
+                  usageData.model ?? agent.model,
+                )
+              : [];
+          const quotaAlerts = evaluateQuotaAlerts(sortedQuotas, {
+            warnRemainingPct: DEFAULT_QUOTA_WARN_REMAINING_PCT,
+            nowMs: quotaNowMs,
+          });
+          const primaryAlert = quotaAlerts[0] ?? null;
+          return (
+          <>
+            {primaryAlert ? (() => {
+              const alertStyle = quotaAlertBannerStyle(primaryAlert.severity, p);
+              const extraCount = quotaAlerts.length - 1;
+              return (
+                <View
+                  accessibilityRole="alert"
+                  accessibilityLabel={`低额度预警：${primaryAlert.headline}`}
+                  style={{
+                    flexDirection: "row",
+                    alignItems: "center",
+                    gap: 6,
+                    paddingHorizontal: 10,
+                    paddingVertical: 7,
+                    borderRadius: radius.sm,
+                    backgroundColor: alertStyle.bg,
+                    borderWidth: 1,
+                    borderColor: alertStyle.border,
+                  }}
+                >
+                  <MaterialCommunityIcons
+                    name="alert-outline"
+                    size={15}
+                    color={alertStyle.fg}
+                    style={{ flexShrink: 0 }}
+                  />
+                  <Text
+                    numberOfLines={2}
+                    style={{
+                      flex: 1,
+                      minWidth: 0,
+                      fontFamily: fonts.bodyBold,
+                      fontSize: 11.5,
+                      lineHeight: 16,
+                      color: alertStyle.fg,
+                    }}
+                  >
+                    {extraCount > 0
+                      ? `${primaryAlert.headline} · 另有 ${extraCount} 项预警`
+                      : primaryAlert.headline}
+                  </Text>
+                </View>
+              );
+            })() : null}
+            {(usageData.session?.contextTokens ?? agent.contextTokens) !== undefined ? (() => {
+              const ct = usageData.session?.contextTokens ?? agent.contextTokens ?? 0;
+              const rawCl = usageData.session?.contextLimit ?? agent.contextLimit ?? 0;
+              const inferredCl =
+                rawCl === 0 && ct > 0
+                  ? inferMobileFallbackContextLimit(usageData.model || agent.model, usageData.harness || agent.harness, ct)
+                  : 0;
+              const cl = rawCl > 0 ? rawCl : inferredCl > 0 ? inferredCl : undefined;
+              const usedPct =
+                inferredCl > 0 && cl
+                  ? Math.min(QUOTA_PCT_MAX, (ct / cl) * QUOTA_PCT_MAX)
+                  : (usageData.session?.contextPct ?? (cl && cl > 0 ? Math.min(QUOTA_PCT_MAX, (ct / cl) * QUOTA_PCT_MAX) : undefined));
+              const remainPct = usedPct !== undefined ? Math.max(QUOTA_PCT_MIN, QUOTA_PCT_MAX - usedPct) : undefined;
+              const cacheDenom = usageData.session
+                ? usageData.session.input + usageData.session.cacheRead + usageData.session.cacheWrite
+                : 0;
+              const cacheHitPctNum =
+                usageData.session && usageData.session.cacheRead > 0 && cacheDenom > 0
+                  ? Math.round((usageData.session.cacheRead / cacheDenom) * (QUOTA_PCT_MAX * QUOTA_PCT_ROUND_SCALE)) / QUOTA_PCT_ROUND_SCALE
+                  : typeof agent.cacheHitPct === "number" && agent.cacheHitPct > 0
+                    ? Math.round(agent.cacheHitPct * QUOTA_PCT_ROUND_SCALE) / QUOTA_PCT_ROUND_SCALE
+                    : null;
+              return (
+                <View style={{ gap: 5 }}>
+                  <View style={{ flexDirection: "row", justifyContent: "space-between", alignItems: "center", gap: 8 }}>
+                    <Text style={{ fontFamily: fonts.monoBold, fontSize: 12.5, color: p.ink }}>
+                      {usedPct !== undefined
+                        ? `${usedPct.toFixed(1)}% 已用 · ${remainPct!.toFixed(1)}% 剩余`
+                        : `${compactNum(ct)} tokens`}
+                    </Text>
+                    <Text style={{ fontFamily: fonts.mono, fontSize: 11.5, color: p.muted }}>
+                      {cl ? `${compactNum(ct)} / ${inferredCl > 0 ? "~" : ""}${compactNum(cl)}` : `${compactNum(ct)} tok`}
+                    </Text>
+                  </View>
+                  {usedPct !== undefined ? (
+                    <PocketProgress
+                      progress={usedPct / QUOTA_PCT_MAX}
+                      color={usedPct >= 85 ? p.error : usedPct >= 65 ? p.warn : p.primary}
+                      height={6}
+                    />
+                  ) : null}
+                  {cacheHitPctNum !== null ? (
+                    <View
+                      style={{
+                        flexDirection: "row",
+                        alignItems: "center",
+                        alignSelf: "flex-start",
+                        gap: 6,
+                        paddingHorizontal: 8,
+                        paddingVertical: 3,
+                        borderRadius: radius.pill,
+                        backgroundColor: p.surface2,
+                        borderWidth: 1,
+                        borderColor: p.divider,
+                      }}
+                    >
+                      <MaterialCommunityIcons name="lightning-bolt" size={12} color={p.sky} />
+                      <Text style={{ fontFamily: fonts.mono, fontSize: 11, color: p.muted }}>缓存</Text>
+                      <View
+                        style={{
+                          width: 34,
+                          height: 5,
+                          borderRadius: radius.pill,
+                          backgroundColor: p.surface3,
+                          overflow: "hidden",
+                        }}
+                      >
+                        <View
+                          style={{
+                            width: `${Math.max(8, Math.min(QUOTA_PCT_MAX, cacheHitPctNum))}%`,
+                            height: "100%",
+                            borderRadius: radius.pill,
+                            backgroundColor: p.sky,
+                          }}
+                        />
+                      </View>
+                      <Text style={{ fontFamily: fonts.monoBold, fontSize: 11, color: p.ink }}>
+                        {`${cacheHitPctNum.toFixed(1)}%`}
+                      </Text>
+                    </View>
+                  ) : null}
+                </View>
+              );
+            })() : null}
+            {(usageData.model || effectiveCurrentModel) ? (
+              <View
+                style={{
+                  flexDirection: "row",
+                  alignItems: "center",
+                  justifyContent: "space-between",
+                  gap: 8,
+                  paddingHorizontal: 10,
+                  paddingVertical: 7,
+                  borderRadius: radius.sm,
+                  backgroundColor: p.surface2,
+                  borderWidth: 1,
+                  borderColor: p.divider,
+                }}
+              >
+                <Text style={{ fontSize: 11.5, color: p.muted }}>当前模型</Text>
+                <View style={{ flex: 1, minWidth: 0, flexDirection: "row", alignItems: "center", justifyContent: "flex-end", gap: 6 }}>
+                  <ModelBrandIcon model={usageData.model || effectiveCurrentModel} size={13} color={p.accentText} />
+                  <Text numberOfLines={1} style={{ fontFamily: fonts.monoBold, fontSize: 11.5, color: p.ink, flexShrink: 1 }}>
+                    {(usageData.model || effectiveCurrentModel || "").split("/").pop()}
+                  </Text>
+                </View>
+              </View>
+            ) : null}
+            {sortedQuotas.length > 0 ? (() => {
+              const groups = new Map<
+                string,
+                {
+                  title: string;
+                  bars: Array<{
+                    win: string;
+                    remain: number;
+                    reset: string;
+                    pace: QuotaPaceSummary | null;
+                  }>;
+                }
+              >();
+              for (const q of sortedQuotas) {
+                const key = normalizeQuotaProviderKey(q.provider) || q.provider.trim().toLowerCase();
+                const title = quotaProviderTitle(q.provider);
+                const win = /5\s*(?:小时|h)/i.test(q.label)
+                  ? "5h窗口"
+                  : /7\s*天|周/i.test(q.label)
+                    ? "周额度"
+                    : /24\s*(?:小时|h)|1\s*天|日/i.test(q.label)
+                      ? "日额度"
+                      : q.label;
+                const remain = Math.max(
+                  QUOTA_PCT_MIN,
+                  Math.min(
+                    QUOTA_PCT_MAX,
+                    Math.round((QUOTA_PCT_MAX - q.usedPct) * QUOTA_PCT_ROUND_SCALE) / QUOTA_PCT_ROUND_SCALE,
+                  ),
+                );
+                const pace = computeQuotaPace(
+                  q.usedPct,
+                  q.resetAt,
+                  inferQuotaWindowMinutes(q),
+                  quotaNowMs,
+                );
+                const g = groups.get(key) ?? { title, bars: [] };
+                g.bars.push({
+                  win,
+                  remain,
+                  reset: formatQuotaResetCountdown(q.resetAt, quotaNowMs),
+                  pace,
+                });
+                groups.set(key, g);
+              }
+              const list = [...groups.entries()];
+              const current = list.find(([k]) => k === quotaTab)?.[1] ?? list[0]![1];
+              const minRemain = current.bars.reduce((acc, b) => Math.min(acc, b.remain), QUOTA_PCT_MAX);
+              const health =
+                minRemain >= QUOTA_HEALTH_OK_MIN_PCT
+                  ? "充裕"
+                  : minRemain >= QUOTA_HEALTH_WARN_MIN_PCT
+                    ? "适中"
+                    : "紧张";
+              const healthColor =
+                minRemain >= QUOTA_HEALTH_OK_MIN_PCT
+                  ? p.mint
+                  : minRemain >= QUOTA_HEALTH_WARN_MIN_PCT
+                    ? p.warn
+                    : p.error;
+              return (
+                <View style={{ gap: 6, paddingTop: 6, borderTopWidth: 1, borderTopColor: p.divider }}>
+                  <View style={{ flexDirection: "row", alignItems: "center", justifyContent: "space-between", gap: 8 }}>
+                    <View style={{ flexDirection: "row", alignItems: "center", gap: 6, flexShrink: 0 }}>
+                      <ModelBrandIcon model={current.title} size={13} color={p.ink} />
+                      <Text style={{ fontFamily: fonts.bodyBold, fontSize: 12, color: p.ink }}>{current.title}</Text>
+                      <Text style={{ fontSize: 10.5, fontFamily: fonts.bodyBold, color: healthColor }}>{health}</Text>
+                    </View>
+                    {list.length > 1 ? (
+                      <ScrollView
+                        horizontal
+                        showsHorizontalScrollIndicator={false}
+                        style={{ flexShrink: 1, minWidth: 0 }}
+                        contentContainerStyle={{
+                          flexDirection: "row",
+                          backgroundColor: p.surface2,
+                          borderRadius: radius.pill,
+                          padding: 2,
+                          gap: 2,
+                        }}
+                      >
+                        {list.map(([k, g]) => {
+                          const on = g.title === current.title;
+                          return (
+                            <Pressable
+                              key={k}
+                              onPress={() => setQuotaTab(k)}
+                              style={{
+                                paddingHorizontal: 8,
+                                paddingVertical: 2,
+                                borderRadius: radius.pill,
+                                backgroundColor: on ? p.surface3 : "transparent",
+                              }}
+                            >
+                              <Text style={{ fontSize: 10.5, fontFamily: on ? fonts.bodyBold : fonts.body, color: on ? p.ink : p.muted }}>
+                                {g.title}
+                              </Text>
+                            </Pressable>
+                          );
+                        })}
+                      </ScrollView>
+                    ) : null}
+                  </View>
+                  {current.bars.map((b, bi) => {
+                    const paceStyle = b.pace ? quotaPaceToneStyle(b.pace.status, p) : null;
+                    return (
+                      <View key={bi} style={{ gap: 3 }}>
+                        <View style={{ flexDirection: "row", alignItems: "center", gap: 8 }}>
+                          <Text numberOfLines={1} style={{ minWidth: 46, maxWidth: 112, flexShrink: 1, fontSize: 11, color: p.muted }}>
+                            {b.win}
+                          </Text>
+                          <View style={{ flex: 1 }}>
+                            <PocketProgress
+                              progress={b.remain / QUOTA_PCT_MAX}
+                              color={b.remain < QUOTA_HEALTH_WARN_MIN_PCT ? p.error : b.remain < QUOTA_HEALTH_OK_MIN_PCT ? p.warn : p.sky}
+                              height={5}
+                            />
+                          </View>
+                          <Text style={{ fontFamily: fonts.mono, fontSize: 11, color: p.ink }}>
+                            {`${Number.isInteger(b.remain) ? b.remain : b.remain.toFixed(1)}%${b.reset ? ` · ${b.reset}` : ""}`}
+                          </Text>
+                        </View>
+                        {b.pace && paceStyle ? (
+                          <View
+                            style={{
+                              flexDirection: "row",
+                              alignItems: "center",
+                              justifyContent: "flex-end",
+                              flexWrap: "wrap",
+                              gap: 6,
+                            }}
+                          >
+                            <View
+                              style={{
+                                paddingHorizontal: 6,
+                                paddingVertical: 1.5,
+                                borderRadius: radius.pill,
+                                backgroundColor: paceStyle.bg,
+                              }}
+                            >
+                              <Text
+                                numberOfLines={1}
+                                style={{
+                                  fontFamily: fonts.monoBold,
+                                  fontSize: 10,
+                                  color: paceStyle.fg,
+                                }}
+                              >
+                                {b.pace.label}
+                              </Text>
+                            </View>
+                            {b.pace.projectedExhaustText ? (
+                              <Text
+                                numberOfLines={1}
+                                style={{
+                                  flexShrink: 1,
+                                  minWidth: 0,
+                                  fontFamily: fonts.mono,
+                                  fontSize: 10,
+                                  color: p.warn,
+                                }}
+                              >
+                                {b.pace.projectedExhaustText}
+                              </Text>
+                            ) : null}
+                          </View>
+                        ) : null}
+                      </View>
+                    );
+                  })}
+                </View>
+              );
+            })() : null}
+            {usageData.session ? (() => {
+              const s = usageData.session;
+              const subCount = s.subagentCount ?? 0;
+              const todayTotalCost = (s.todayCostUsd ?? s.costUsd) + (s.todaySubagentCostUsd ?? 0);
+              const todaySteps = (s.todaySteps ?? s.steps) + (s.todaySubagentSteps ?? 0);
+              const totalCost = s.costUsd + (s.subagentCostUsd ?? 0);
+              const totalSteps = s.steps + (s.subagentSteps ?? 0);
+              const totalIn = s.input + (s.subagentTokens?.input ?? 0);
+              const totalOut = s.output + (s.subagentTokens?.output ?? 0);
+              const totalCache = s.cacheRead + (s.subagentTokens?.cacheRead ?? 0);
+              return (
+                <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 6 }}>
+                  <View style={{ flexGrow: 1, minWidth: "46%", padding: 8, borderRadius: radius.sm, backgroundColor: p.accentContainer }}>
+                    <Text style={{ fontSize: 11, color: p.accentText }}>今日花费{subCount > 0 ? "（含子）" : ""}</Text>
+                    <Text style={{ fontFamily: fonts.monoBold, fontSize: 12.5, color: p.accentText }}>
+                      {todaySteps > 0 && (s.todayUnpricedSteps ?? s.unpricedSteps) >= todaySteps && todayTotalCost === 0
+                        ? "未计价"
+                        : money(todayTotalCost) ?? "$0.00"}
+                    </Text>
+                  </View>
+                  <View style={{ flexGrow: 1, minWidth: "46%", padding: 8, borderRadius: radius.sm, backgroundColor: p.surface2 }}>
+                    <Text style={{ fontSize: 11, color: p.faint }}>会话累计{subCount > 0 ? `（含${subCount}子）` : ""}</Text>
+                    <Text style={{ fontFamily: fonts.monoBold, fontSize: 12.5, color: p.ink }}>
+                      {totalSteps > 0 && (s.unpricedSteps + (s.subagentUnpricedSteps ?? 0)) >= totalSteps && totalCost === 0
+                        ? "未计价"
+                        : money(totalCost) ?? "$0.00"}
+                    </Text>
+                  </View>
+                  <View style={{ flexGrow: 1, minWidth: "46%", padding: 8, borderRadius: radius.sm, backgroundColor: p.surface2 }}>
+                    <Text style={{ fontSize: 11, color: p.faint }}>轮次与步数</Text>
+                    <Text style={{ fontFamily: fonts.monoBold, fontSize: 12.5, color: p.ink }}>
+                      {`${s.turns} 轮 · ${totalSteps} 步`}
+                    </Text>
+                  </View>
+                  <View style={{ flexGrow: 1, minWidth: "46%", padding: 8, borderRadius: radius.sm, backgroundColor: p.surface2 }}>
+                    <Text style={{ fontSize: 11, color: p.faint }}>Token（入/出/缓存）</Text>
+                    <Text style={{ fontFamily: fonts.monoBold, fontSize: 11.5, color: p.ink }}>
+                      {`${compactNum(totalIn)} / ${compactNum(totalOut)}${totalCache > 0 ? ` · ${compactNum(totalCache)}` : ""}`}
+                    </Text>
+                  </View>
+                </View>
+              );
+            })() : (
+              <Text style={{ fontSize: 12, color: p.faint }}>暂无详细会话统计</Text>
+            )}
+            {usageData.models.length > 0 ? (
+              <View style={{ gap: 3 }}>
+                {usageData.models.slice(0, 4).map((m) => (
+                  <View key={m.model} style={{ flexDirection: "row", alignItems: "center", gap: 8 }}>
+                    <ModelBrandIcon model={m.model} size={13} color={p.muted} />
+                    <Text numberOfLines={1} style={{ flex: 1, minWidth: 0, fontFamily: fonts.mono, fontSize: 11.5, color: p.ink }}>{m.model}</Text>
+                    <Text style={{ fontFamily: fonts.mono, fontSize: 11, color: p.muted }}>{m.steps} 步</Text>
+                    <Text style={{ fontFamily: fonts.monoBold, fontSize: 11.5, color: p.accentText }}>
+                      {m.steps > 0 && m.unpricedSteps >= m.steps && m.costUsd === 0 ? "未计价" : money(m.costUsd) ?? "$0.00"}
+                    </Text>
+                  </View>
+                ))}
+              </View>
+            ) : null}
+          </>
+          );
+        })() : null}
+      </ScrollView>
+    </View>
+  ) : null;
+
   return (
     <View style={{ flexShrink: 0, paddingBottom: (keyboardOpen ? 0 : bottomInset) + space.xs, paddingTop: space.xs }}>
       {mode === "terminal" && !boxOnly ? direct.input : null}
@@ -3215,6 +4043,7 @@ export function Composer({
           marginRight={padRight}
         />
       ) : null}
+      {mode === "terminal" ? usageCardNode : null}
       {showKeys ? (
       <View style={{ flexDirection: "row", alignItems: "center" }}>
       <ScrollView horizontal style={{ flex: 1 }} showsHorizontalScrollIndicator={false} contentContainerStyle={{ gap: space.sm, paddingLeft: padLeft, paddingRight: space.xs, paddingVertical: space.xs }} keyboardShouldPersistTaps="always">
@@ -3774,300 +4603,7 @@ export function Composer({
           </View>
         );
       })() : null}
-      {mode === "chat" && usageOpen ? (
-        <View
-          accessibilityLabel="用量与上下文"
-          style={{
-            marginLeft: padLeft,
-            marginRight: padRight,
-            marginBottom: space.xs,
-            padding: space.md,
-            borderRadius: radius.card,
-            backgroundColor: p.surface,
-            borderWidth: 1,
-            borderColor: p.divider,
-            maxHeight: popupMaxHeight,
-            overflow: "hidden",
-            gap: space.sm,
-          }}
-        >
-          <View style={{ flexDirection: "row", alignItems: "center", gap: 6 }}>
-            <MaterialCommunityIcons name="gauge" size={16} color={p.accentText} />
-            <Text numberOfLines={1} style={{ fontFamily: fonts.bodyBold, fontSize: 13.5, color: p.ink, flex: 1, minWidth: 0 }}>
-              用量与上下文 · {usageData?.harness || agent.harness}
-            </Text>
-            <Pressable accessibilityRole="button" accessibilityLabel="刷新用量" onPress={openUsageCard} hitSlop={8} style={{ flexShrink: 0, padding: 4 }}>
-              <MaterialCommunityIcons name="refresh" size={16} color={p.muted} />
-            </Pressable>
-            <Pressable accessibilityRole="button" accessibilityLabel="关闭用量卡片" onPress={() => setUsageOpen(false)} hitSlop={8} style={{ flexShrink: 0, padding: 4 }}>
-              <MaterialCommunityIcons name="close" size={16} color={p.muted} />
-            </Pressable>
-          </View>
-          <ScrollView nestedScrollEnabled keyboardShouldPersistTaps="always" contentContainerStyle={{ gap: space.sm }}>
-            {usageError ? <Text style={{ fontSize: 12, color: p.error }}>{usageError}</Text> : null}
-            {usageLoading && !usageData ? (
-              <View style={{ paddingVertical: 8, alignItems: "center" }}>
-                <PocketSpinner size={18} />
-              </View>
-            ) : usageData ? (
-              <>
-                {(usageData.session?.contextTokens ?? agent.contextTokens) !== undefined ? (() => {
-                  const ct = usageData.session?.contextTokens ?? agent.contextTokens ?? 0;
-                  const rawCl = usageData.session?.contextLimit ?? agent.contextLimit ?? 0;
-                  const inferredCl =
-                    rawCl === 0 && ct > 0
-                      ? inferMobileFallbackContextLimit(usageData.model || agent.model, usageData.harness || agent.harness, ct)
-                      : 0;
-                  const cl = rawCl > 0 ? rawCl : inferredCl > 0 ? inferredCl : undefined;
-                  const usedPct =
-                    inferredCl > 0 && cl
-                      ? Math.min(100, (ct / cl) * 100)
-                      : (usageData.session?.contextPct ?? (cl && cl > 0 ? Math.min(100, (ct / cl) * 100) : undefined));
-                  const remainPct = usedPct !== undefined ? Math.max(0, 100 - usedPct) : undefined;
-                  const cacheDenom = usageData.session
-                    ? usageData.session.input + usageData.session.cacheRead + usageData.session.cacheWrite
-                    : 0;
-                  const cacheHitPctNum =
-                    usageData.session && usageData.session.cacheRead > 0 && cacheDenom > 0
-                      ? Math.round((usageData.session.cacheRead / cacheDenom) * 1000) / 10
-                      : typeof agent.cacheHitPct === "number" && agent.cacheHitPct > 0
-                        ? Math.round(agent.cacheHitPct * 10) / 10
-                        : null;
-                  return (
-                    <View style={{ gap: 5 }}>
-                      <View style={{ flexDirection: "row", justifyContent: "space-between", alignItems: "center", gap: 8 }}>
-                        <Text style={{ fontFamily: fonts.monoBold, fontSize: 12.5, color: p.ink }}>
-                          {usedPct !== undefined
-                            ? `${usedPct.toFixed(1)}% 已用 · ${remainPct!.toFixed(1)}% 剩余`
-                            : `${compactNum(ct)} tokens`}
-                        </Text>
-                        <Text style={{ fontFamily: fonts.mono, fontSize: 11.5, color: p.muted }}>
-                          {cl ? `${compactNum(ct)} / ${inferredCl > 0 ? "~" : ""}${compactNum(cl)}` : `${compactNum(ct)} tok`}
-                        </Text>
-                      </View>
-                      {usedPct !== undefined ? (
-                        <PocketProgress
-                          progress={usedPct / 100}
-                          color={usedPct >= 85 ? p.error : usedPct >= 65 ? p.warn : p.primary}
-                          height={6}
-                        />
-                      ) : null}
-                      {cacheHitPctNum !== null ? (
-                        <View
-                          style={{
-                            flexDirection: "row",
-                            alignItems: "center",
-                            alignSelf: "flex-start",
-                            gap: 6,
-                            paddingHorizontal: 8,
-                            paddingVertical: 3,
-                            borderRadius: 999,
-                            backgroundColor: p.surface2,
-                            borderWidth: 1,
-                            borderColor: p.divider,
-                          }}
-                        >
-                          <MaterialCommunityIcons name="lightning-bolt" size={12} color={p.sky} />
-                          <Text style={{ fontFamily: fonts.mono, fontSize: 11, color: p.muted }}>缓存</Text>
-                          <View
-                            style={{
-                              width: 34,
-                              height: 5,
-                              borderRadius: 999,
-                              backgroundColor: p.surface3,
-                              overflow: "hidden",
-                            }}
-                          >
-                            <View
-                              style={{
-                                width: `${Math.max(8, Math.min(100, cacheHitPctNum))}%`,
-                                height: "100%",
-                                borderRadius: 999,
-                                backgroundColor: p.sky,
-                              }}
-                            />
-                          </View>
-                          <Text style={{ fontFamily: fonts.monoBold, fontSize: 11, color: p.ink }}>
-                            {`${cacheHitPctNum.toFixed(1)}%`}
-                          </Text>
-                        </View>
-                      ) : null}
-                    </View>
-                  );
-                })() : null}
-                {(usageData.model || effectiveCurrentModel) ? (
-                  <View
-                    style={{
-                      flexDirection: "row",
-                      alignItems: "center",
-                      justifyContent: "space-between",
-                      gap: 8,
-                      paddingHorizontal: 10,
-                      paddingVertical: 7,
-                      borderRadius: radius.sm,
-                      backgroundColor: p.surface2,
-                      borderWidth: 1,
-                      borderColor: p.divider,
-                    }}
-                  >
-                    <Text style={{ fontSize: 11.5, color: p.muted }}>当前模型</Text>
-                    <View style={{ flex: 1, minWidth: 0, flexDirection: "row", alignItems: "center", justifyContent: "flex-end", gap: 6 }}>
-                      <ModelBrandIcon model={usageData.model || effectiveCurrentModel} size={13} color={p.accentText} />
-                      <Text numberOfLines={1} style={{ fontFamily: fonts.monoBold, fontSize: 11.5, color: p.ink, flexShrink: 1 }}>
-                        {(usageData.model || effectiveCurrentModel || "").split("/").pop()}
-                      </Text>
-                    </View>
-                  </View>
-                ) : null}
-                {usageData.quotas.length > 0 ? (() => {
-                  const fmtResetShort = (resetAt?: number) => {
-                    if (!resetAt) return "";
-                    const mins = Math.max(1, Math.round((resetAt - Date.now()) / 60_000));
-                    if (mins < 60) return `${mins}m`;
-                    const hrs = Math.floor(mins / 60);
-                    const remM = mins % 60;
-                    if (hrs < 24) return remM > 0 ? `${hrs}h${remM}m` : `${hrs}h`;
-                    const d = Math.floor(hrs / 24);
-                    const remH = hrs % 24;
-                    return remH > 0 ? `${d}d${remH}h` : `${d}d`;
-                  };
-                  const groups = new Map<string, { title: string; bars: Array<{ win: string; remain: number; reset: string }> }>();
-                  for (const q of usageData.quotas) {
-                    const low = q.provider.trim().toLowerCase();
-                    const title =
-                      low === "google" || low === "gemini"
-                        ? "Gemini"
-                        : low === "anthropic" || low === "claude"
-                          ? "Claude"
-                          : low === "openai" || low === "codex"
-                            ? "OpenAI"
-                            : q.provider;
-                    const key = title.toLowerCase();
-                    const win = /5\s*(?:小时|h)/i.test(q.label) ? "5h窗口" : /7\s*天|周/i.test(q.label) ? "周额度" : q.label;
-                    const remain = Math.max(0, Math.min(100, Math.round((100 - q.usedPct) * 10) / 10));
-                    const g = groups.get(key) ?? { title, bars: [] };
-                    g.bars.push({ win, remain, reset: fmtResetShort(q.resetAt) });
-                    groups.set(key, g);
-                  }
-                  const list = [...groups.entries()];
-                  const current = list.find(([k]) => k === quotaTab)?.[1] ?? list[0]![1];
-                  const minRemain = current.bars.reduce((acc, b) => Math.min(acc, b.remain), 100);
-                  const health = minRemain >= 50 ? "充裕" : minRemain >= 20 ? "适中" : "紧张";
-                  const healthColor = minRemain >= 50 ? p.mint : minRemain >= 20 ? p.warn : p.error;
-                  return (
-                    <View style={{ gap: 6, paddingTop: 6, borderTopWidth: 1, borderTopColor: p.divider }}>
-                      <View style={{ flexDirection: "row", alignItems: "center", justifyContent: "space-between", gap: 8 }}>
-                        <View style={{ flexDirection: "row", alignItems: "center", gap: 6 }}>
-                          <ModelBrandIcon model={current.title} size={13} color={p.ink} />
-                          <Text style={{ fontFamily: fonts.bodyBold, fontSize: 12, color: p.ink }}>{current.title}</Text>
-                          <Text style={{ fontSize: 10.5, fontFamily: fonts.bodyBold, color: healthColor }}>{health}</Text>
-                        </View>
-                        {list.length > 1 ? (
-                          <View style={{ flexDirection: "row", backgroundColor: p.surface2, borderRadius: radius.pill, padding: 2, gap: 2 }}>
-                            {list.map(([k, g]) => {
-                              const on = g.title === current.title;
-                              return (
-                                <Pressable
-                                  key={k}
-                                  onPress={() => setQuotaTab(k)}
-                                  style={{
-                                    paddingHorizontal: 8,
-                                    paddingVertical: 2,
-                                    borderRadius: radius.pill,
-                                    backgroundColor: on ? p.surface3 : "transparent",
-                                  }}
-                                >
-                                  <Text style={{ fontSize: 10.5, fontFamily: on ? fonts.bodyBold : fonts.body, color: on ? p.ink : p.muted }}>
-                                    {g.title}
-                                  </Text>
-                                </Pressable>
-                              );
-                            })}
-                          </View>
-                        ) : null}
-                      </View>
-                      {current.bars.map((b, bi) => (
-                        <View key={bi} style={{ flexDirection: "row", alignItems: "center", gap: 8 }}>
-                          <Text style={{ width: 46, fontSize: 11, color: p.muted }}>{b.win}</Text>
-                          <View style={{ flex: 1 }}>
-                            <PocketProgress
-                              progress={b.remain / 100}
-                              color={b.remain < 20 ? p.error : b.remain < 50 ? p.warn : p.sky}
-                              height={5}
-                            />
-                          </View>
-                          <Text style={{ fontFamily: fonts.mono, fontSize: 11, color: p.ink }}>
-                            {`${Number.isInteger(b.remain) ? b.remain : b.remain.toFixed(1)}%${b.reset ? ` · ${b.reset}` : ""}`}
-                          </Text>
-                        </View>
-                      ))}
-                    </View>
-                  );
-                })() : null}
-                {usageData.session ? (() => {
-                  const s = usageData.session;
-                  const subCount = s.subagentCount ?? 0;
-                  const todayTotalCost = (s.todayCostUsd ?? s.costUsd) + (s.todaySubagentCostUsd ?? 0);
-                  const todaySteps = (s.todaySteps ?? s.steps) + (s.todaySubagentSteps ?? 0);
-                  const totalCost = s.costUsd + (s.subagentCostUsd ?? 0);
-                  const totalSteps = s.steps + (s.subagentSteps ?? 0);
-                  const totalIn = s.input + (s.subagentTokens?.input ?? 0);
-                  const totalOut = s.output + (s.subagentTokens?.output ?? 0);
-                  const totalCache = s.cacheRead + (s.subagentTokens?.cacheRead ?? 0);
-                  return (
-                    <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 6 }}>
-                      <View style={{ flexGrow: 1, minWidth: "46%", padding: 8, borderRadius: radius.sm, backgroundColor: p.accentContainer }}>
-                        <Text style={{ fontSize: 11, color: p.accentText }}>今日花费{subCount > 0 ? "（含子）" : ""}</Text>
-                        <Text style={{ fontFamily: fonts.monoBold, fontSize: 12.5, color: p.accentText }}>
-                          {todaySteps > 0 && (s.todayUnpricedSteps ?? s.unpricedSteps) >= todaySteps && todayTotalCost === 0
-                            ? "未计价"
-                            : money(todayTotalCost) ?? "$0.00"}
-                        </Text>
-                      </View>
-                      <View style={{ flexGrow: 1, minWidth: "46%", padding: 8, borderRadius: radius.sm, backgroundColor: p.surface2 }}>
-                        <Text style={{ fontSize: 11, color: p.faint }}>会话累计{subCount > 0 ? `（含${subCount}子）` : ""}</Text>
-                        <Text style={{ fontFamily: fonts.monoBold, fontSize: 12.5, color: p.ink }}>
-                          {totalSteps > 0 && (s.unpricedSteps + (s.subagentUnpricedSteps ?? 0)) >= totalSteps && totalCost === 0
-                            ? "未计价"
-                            : money(totalCost) ?? "$0.00"}
-                        </Text>
-                      </View>
-                      <View style={{ flexGrow: 1, minWidth: "46%", padding: 8, borderRadius: radius.sm, backgroundColor: p.surface2 }}>
-                        <Text style={{ fontSize: 11, color: p.faint }}>轮次与步数</Text>
-                        <Text style={{ fontFamily: fonts.monoBold, fontSize: 12.5, color: p.ink }}>
-                          {`${s.turns} 轮 · ${totalSteps} 步`}
-                        </Text>
-                      </View>
-                      <View style={{ flexGrow: 1, minWidth: "46%", padding: 8, borderRadius: radius.sm, backgroundColor: p.surface2 }}>
-                        <Text style={{ fontSize: 11, color: p.faint }}>Token（入/出/缓存）</Text>
-                        <Text style={{ fontFamily: fonts.monoBold, fontSize: 11.5, color: p.ink }}>
-                          {`${compactNum(totalIn)} / ${compactNum(totalOut)}${totalCache > 0 ? ` · ${compactNum(totalCache)}` : ""}`}
-                        </Text>
-                      </View>
-                    </View>
-                  );
-                })() : (
-                  <Text style={{ fontSize: 12, color: p.faint }}>暂无详细会话统计</Text>
-                )}
-                {usageData.models.length > 0 ? (
-                  <View style={{ gap: 3 }}>
-                    {usageData.models.slice(0, 4).map((m) => (
-                      <View key={m.model} style={{ flexDirection: "row", alignItems: "center", gap: 8 }}>
-                        <ModelBrandIcon model={m.model} size={13} color={p.muted} />
-                        <Text numberOfLines={1} style={{ flex: 1, minWidth: 0, fontFamily: fonts.mono, fontSize: 11.5, color: p.ink }}>{m.model}</Text>
-                        <Text style={{ fontFamily: fonts.mono, fontSize: 11, color: p.muted }}>{m.steps} 步</Text>
-                        <Text style={{ fontFamily: fonts.monoBold, fontSize: 11.5, color: p.accentText }}>
-                          {m.steps > 0 && m.unpricedSteps >= m.steps && m.costUsd === 0 ? "未计价" : money(m.costUsd) ?? "$0.00"}
-                        </Text>
-                      </View>
-                    ))}
-                  </View>
-                ) : null}
-              </>
-            ) : null}
-          </ScrollView>
-        </View>
-      ) : null}
+      {mode === "chat" ? usageCardNode : null}
       {mode === "chat" && slashQuery !== null && slashMatches.length > 0 && slashDismissedFor !== text ? (
         <View
           accessibilityLabel="斜杠命令推荐"
@@ -4833,6 +5369,26 @@ export function Composer({
           </View>
         );
       })() : null}
+      {mode === "chat" && inlineQuota ? (
+        <View
+          style={{
+            marginLeft: padLeft,
+            marginRight: padRight,
+            marginBottom: space.xs,
+            flexDirection: "row",
+            alignItems: "center",
+            justifyContent: "flex-end",
+          }}
+        >
+          <InlineQuotaPill
+            summary={inlineQuota}
+            label={width >= CHAT_QUOTA_COMPACT_MIN_WIDTH ? inlineQuota.compactText : inlineQuota.shortText}
+            active={usageOpen}
+            compact={width < CHAT_QUOTA_COMPACT_MIN_WIDTH}
+            onPress={toggleUsageCard}
+          />
+        </View>
+      ) : null}
       {showInput ? (
       mobileUiV3 && mode === "chat" ? (() => {
         const ct = usageData?.session?.contextTokens ?? agent.contextTokens;
@@ -4905,7 +5461,7 @@ export function Composer({
                 {
                   key: "usage",
                   label: "用量与上下文",
-                  sub: ctxSub,
+                  sub: inlineQuota ? `${ctxSub} · ${inlineQuota.shortText}` : ctxSub,
                   icon: "gauge" as const,
                   onPress: () => openUsageCard(),
                 },

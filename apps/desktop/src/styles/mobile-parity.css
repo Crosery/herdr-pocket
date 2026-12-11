@@ -458,6 +458,144 @@ html[data-kb-open="true"] .mp-shell.no-tabs .composer-card {
   align-items: center;
   gap: 8px;
   min-width: 0;
+  overflow: hidden;
+}
+
+.mp-detail-top > .grow {
+  min-width: 0;
+  overflow: hidden;
+}
+
+.mp-quota-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  height: 24px;
+  padding: 0 7px;
+  border-radius: 999px;
+  border: 1px solid var(--mp-divider);
+  background: var(--mp-surface-2);
+  color: var(--mp-ink);
+  font: inherit;
+  font-size: calc(10.5px * var(--ts, 1));
+  font-weight: 700;
+  font-variant-numeric: tabular-nums;
+  line-height: 1;
+  white-space: nowrap;
+  flex: 0 1 auto;
+  min-width: 0;
+  max-width: 112px;
+  cursor: pointer;
+  transition: border-color 0.14s ease, background 0.14s ease, color 0.14s ease, box-shadow 0.14s ease;
+}
+
+.mp-quota-ic {
+  flex: none;
+}
+
+.mp-quota-chip.tone-ok {
+  border-color: color-mix(in srgb, var(--mint-text) 28%, var(--mp-divider));
+  background: color-mix(in srgb, var(--mint-soft) 72%, var(--mp-surface-2));
+  color: var(--mint-text);
+}
+
+.mp-quota-chip.tone-warn {
+  border-color: color-mix(in srgb, var(--warn-text) 34%, var(--mp-divider));
+  background: color-mix(in srgb, var(--warn-soft) 78%, var(--mp-surface-2));
+  color: var(--warn-text);
+}
+
+.mp-quota-chip.tone-bad {
+  border-color: color-mix(in srgb, var(--blush-text) 38%, var(--mp-divider));
+  background: color-mix(in srgb, var(--blush-soft) 80%, var(--mp-surface-2));
+  color: var(--blush-text);
+}
+
+.mp-quota-chip:hover,
+.mp-quota-chip:active {
+  border-color: var(--line-pink);
+  background: var(--mp-accent-container);
+  color: var(--mp-accent-text);
+}
+
+.mp-quota-chip:focus-visible {
+  outline: none;
+  box-shadow: var(--ring-focus);
+}
+
+.mp-quota-alert-banner {
+  width: 100%;
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  margin-top: 6px;
+  padding: 5px 9px;
+  border-radius: 10px;
+  border: 1px solid var(--mp-divider);
+  font: inherit;
+  font-size: calc(11.5px * var(--ts, 1));
+  font-weight: 700;
+  line-height: 1.25;
+  text-align: left;
+  min-width: 0;
+  cursor: pointer;
+  transition: border-color 0.14s ease, filter 0.14s ease, box-shadow 0.14s ease;
+}
+
+.mp-quota-alert-banner.sev-warn {
+  background: var(--warn-soft);
+  border-color: color-mix(in srgb, var(--warn-text) 38%, var(--mp-divider));
+  color: var(--warn-text);
+}
+
+.mp-quota-alert-banner.sev-critical,
+.mp-quota-alert-banner.sev-exhausted {
+  background: var(--blush-soft);
+  border-color: color-mix(in srgb, var(--blush-text) 46%, var(--mp-divider));
+  color: var(--blush-text);
+}
+
+.mp-quota-alert-banner:hover,
+.mp-quota-alert-banner:active {
+  filter: brightness(0.97);
+}
+
+.mp-quota-alert-banner:focus-visible {
+  outline: none;
+  box-shadow: var(--ring-focus);
+}
+
+.mp-quota-alert-ic,
+.mp-quota-alert-arrow {
+  flex: none;
+}
+
+.mp-quota-alert-pace {
+  flex: none;
+  font-size: calc(10.5px * var(--ts, 1));
+  font-weight: 600;
+  opacity: 0.9;
+  white-space: nowrap;
+}
+
+.mp-quota-alert-arrow {
+  margin-left: auto;
+  opacity: 0.78;
+}
+
+@media (max-width: 420px) {
+  .mp-detail-top {
+    gap: 6px;
+  }
+  .mp-detail-top .v3-port-chip {
+    display: none;
+  }
+  .mp-quota-chip {
+    padding: 0 6px;
+    max-width: 84px;
+    flex-shrink: 0;
+    overflow: hidden;
+  }
 }
 
 .mp-detail-body {

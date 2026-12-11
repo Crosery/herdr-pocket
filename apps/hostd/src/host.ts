@@ -132,7 +132,7 @@ import { HotRead } from "./hotRead.ts";
 import { binding, ObservedModels, reconcilePostSwitchObservedModel } from "./observedModels.ts";
 import { defaultListProcessParents } from "./ports.ts";
 import { getAgentModels, setAgentModelAndThinking } from "./models.ts";
-import { getAgentUsageReport } from "./usage.ts";
+import { getAgentUsageReport, getHostOAuthQuotas, warmOmpQuotasInBackground } from "./usage.ts";
 import { scanAgentListeningPorts, stopAgentListeningPort } from "./ports.ts";
 import { runPaletteSearch, type PaletteSearchLiveTranscript, type PaletteSearchRoot } from "./paletteSearch.ts";
 import { mergeHerdrWorkspacesIntoSpaces, syncCoreAgentsToHerdr, syncSpacesBidirectional } from "./spaceBridge.ts";
@@ -1185,6 +1185,7 @@ export class Host {
     for (const p of cfg.problems.filter((x) => x.level === "error")) this.note("warn", "config", `config.json ${p.key || "file"}: ${p.message}`);
     this.upstream = readUpstreamCache()?.latest;
     void this.lookUpTools();
+    if (!process.env.NODE_TEST_CONTEXT) warmOmpQuotasInBackground();
     await this.findSources();
     if (!this.sources.includes("hc") && !this.sources.includes("herdr")) {
       this.log("no herdr runtime found: start the herdr app (hc) or `herdr` first. Waiting anyway.");
@@ -5712,6 +5713,9 @@ export class Host {
           lite: p.lite === true,
         }),
       );
+    },
+    "host.quotas": async (p) => {
+      return getHostOAuthQuotas({ forceRefresh: p?.forceRefresh === true });
     },
     "agent.peerMessage": async (p, device) => {
       this.writable();

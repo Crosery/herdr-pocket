@@ -6671,7 +6671,13 @@ html[data-app-focused="false"] .usage-vial-bubble,
 .usage-quota-list {
   display: flex;
   flex-direction: column;
-  gap: 6px;
+  gap: 8px;
+}
+
+.usage-quota-item {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
 }
 
 .usage-quota-row {
@@ -6688,9 +6694,17 @@ html[data-app-focused="false"] .usage-vial-bubble,
 }
 
 .usage-quota-bar {
-  height: 5px;
+  position: relative;
+  height: 6px;
   border-radius: 999px;
   background: var(--surface-3);
+  overflow: visible;
+}
+
+.usage-quota-bar-clip {
+  position: absolute;
+  inset: 0;
+  border-radius: 999px;
   overflow: hidden;
 }
 
@@ -6702,11 +6716,11 @@ html[data-app-focused="false"] .usage-vial-bubble,
 }
 
 .usage-quota-bar-fill.ok {
-  background: linear-gradient(90deg, #1d5cff, #3898ff);
+  background: var(--mint-text);
 }
 
 .usage-quota-bar-fill.warn {
-  background: #f59e0b;
+  background: var(--warn-text);
 }
 
 .usage-quota-bar-fill.bad {
@@ -6718,6 +6732,131 @@ html[data-app-focused="false"] .usage-vial-bubble,
   font-weight: 600;
   color: var(--ink);
   white-space: nowrap;
+}
+
+.usage-quota-pace-row {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 6px;
+}
+
+.qov-pace-tick {
+  position: absolute;
+  top: -2px;
+  bottom: -2px;
+  width: 2px;
+  border-radius: 2px;
+  transform: translateX(-1px);
+  background: var(--ink);
+  box-shadow: 0 0 0 1px var(--surface);
+  pointer-events: none;
+  z-index: 2;
+}
+
+.qov-pace-tick.status-fast,
+.qov-pace-tick.status-exhausted {
+  background: var(--blush-text);
+}
+
+.qov-pace-tick.status-relaxed {
+  background: var(--mint-text);
+}
+
+.qov-pace-badge {
+  display: inline-flex;
+  align-items: center;
+  padding: 1px 6px;
+  border-radius: var(--r-pill);
+  font-size: calc(10px * var(--ts, 1));
+  font-weight: 700;
+  line-height: 1.35;
+  white-space: nowrap;
+}
+
+.qov-pace-badge.status-relaxed {
+  background: var(--mint-soft);
+  color: var(--mint-text);
+}
+
+.qov-pace-badge.status-on_track {
+  background: var(--surface-3);
+  color: var(--muted);
+}
+
+.qov-pace-badge.status-fast {
+  background: var(--warn-soft);
+  color: var(--warn-text);
+}
+
+.qov-pace-badge.status-exhausted {
+  background: var(--blush-soft);
+  color: var(--blush-text);
+}
+
+.qov-pace-proj {
+  font-size: calc(10.5px * var(--ts, 1));
+  font-weight: 600;
+  color: var(--warn-text);
+  white-space: nowrap;
+}
+
+.quota-alert-banner {
+  display: flex;
+  align-items: flex-start;
+  gap: 7px;
+  padding: 7px 10px;
+  border-radius: var(--r-xs);
+  border: 1px solid var(--divider);
+  font-size: calc(11.5px * var(--ts, 1));
+  line-height: 1.4;
+}
+
+.quota-alert-banner.sev-warn {
+  background: var(--warn-soft);
+  border-color: color-mix(in srgb, var(--warn-text) 38%, var(--divider));
+  color: var(--warn-text);
+}
+
+.quota-alert-banner.sev-critical,
+.quota-alert-banner.sev-exhausted {
+  background: var(--blush-soft);
+  border-color: color-mix(in srgb, var(--blush-text) 44%, var(--divider));
+  color: var(--blush-text);
+}
+
+.quota-alert-ic {
+  flex: none;
+  margin-top: 2px;
+}
+
+.quota-alert-copy {
+  flex: 1 1 auto;
+  min-width: 0;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: 2px 6px;
+}
+
+.quota-alert-headline {
+  font-weight: 700;
+}
+
+.quota-alert-pace {
+  font-size: calc(10.5px * var(--ts, 1));
+  font-weight: 600;
+  opacity: 0.92;
+}
+
+.quota-alert-more {
+  flex: none;
+  padding: 0 5px;
+  border-radius: var(--r-pill);
+  border: 1px solid currentColor;
+  font-size: calc(10px * var(--ts, 1));
+  font-weight: 700;
+  line-height: 1.5;
 }
 
 .usage-kpi-grid {
@@ -6805,8 +6944,85 @@ html[data-app-focused="false"] .usage-vial-bubble,
 .composer-telemetry-group {
   display: inline-flex;
   align-items: center;
+  gap: 5px;
   flex: none;
   min-width: 0;
+}
+
+.composer-quota-pill,
+.v3-pane-quota-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  border-radius: 999px;
+  border: 1px solid var(--divider);
+  background: var(--surface-2);
+  color: var(--ink);
+  font: inherit;
+  font-size: calc(11px * var(--ts, 1));
+  font-weight: 700;
+  font-variant-numeric: tabular-nums;
+  line-height: 1;
+  cursor: pointer;
+  white-space: nowrap;
+  flex: none;
+  transition: border-color 0.14s ease, background 0.14s ease, color 0.14s ease, box-shadow 0.14s ease;
+}
+
+.composer-quota-pill {
+  height: 26px;
+  padding: 0 8px 0 7px;
+}
+
+.v3-pane-quota-chip {
+  height: 22px;
+  padding: 0 7px;
+}
+
+.composer-quota-ic,
+.v3-pane-quota-ic {
+  flex: none;
+}
+
+.composer-quota-text,
+.v3-pane-quota-text {
+  line-height: 1;
+}
+
+.composer-quota-pill.tone-ok,
+.v3-pane-quota-chip.tone-ok {
+  border-color: color-mix(in srgb, var(--mint-text) 28%, var(--divider));
+  background: color-mix(in srgb, var(--mint-soft) 72%, var(--surface-2));
+  color: var(--mint-text);
+}
+
+.composer-quota-pill.tone-warn,
+.v3-pane-quota-chip.tone-warn {
+  border-color: color-mix(in srgb, var(--warn-text) 34%, var(--divider));
+  background: color-mix(in srgb, var(--warn-soft) 78%, var(--surface-2));
+  color: var(--warn-text);
+}
+
+.composer-quota-pill.tone-bad,
+.v3-pane-quota-chip.tone-bad {
+  border-color: color-mix(in srgb, var(--blush-text) 38%, var(--divider));
+  background: color-mix(in srgb, var(--blush-soft) 80%, var(--surface-2));
+  color: var(--blush-text);
+}
+
+.composer-quota-pill:hover,
+.composer-quota-pill.open,
+.v3-pane-quota-chip:hover,
+.v3-pane-quota-chip.open {
+  border-color: var(--line-pink);
+  background: var(--accent-soft);
+  color: var(--accent-text);
+}
+
+.composer-quota-pill:focus-visible,
+.v3-pane-quota-chip:focus-visible {
+  outline: none;
+  box-shadow: var(--ring-focus);
 }
 
 .composer-hud-pill {
@@ -7125,6 +7341,10 @@ html[data-app-focused="false"] .usage-vial-bubble,
   .composer-hud-cache {
     display: none;
   }
+  .composer-quota-pill {
+    padding: 0 6px;
+    gap: 3px;
+  }
   .composer-card {
     margin: 4px 6px 6px;
     padding: 7px 8px 6px;
@@ -7165,6 +7385,9 @@ html[data-app-focused="false"] .usage-vial-bubble,
   .composer-hud-pill {
     padding: 0 6px;
     gap: 3px;
+  }
+  .composer-quota-pill {
+    display: none;
   }
 }
 

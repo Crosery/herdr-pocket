@@ -1,4 +1,4 @@
-import { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type CSSProperties, type DragEvent } from "react";
+import { memo, useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState, type CSSProperties, type DragEvent } from "react";
 import {
   ArrowDown,
   ArrowLeft,
@@ -13,6 +13,7 @@ import {
   FolderGit2,
   FolderOpen,
   FolderTree,
+  Gauge,
   GitBranch,
   Laptop,
   Menu,
@@ -37,6 +38,7 @@ import {
   buildHarnessSwitchCommands,
   normalizeSwitchHarness,
   parseModelSwitchText,
+  pickInlineQuotaSummary,
   sameMessage,
   stripModelEffortSuffix,
   textWithFiles,
@@ -67,7 +69,8 @@ import {
   overlayStore,
   useToast,
 } from "../components/PocketUI";
-import { AgentUsageCard } from "../components/AgentUsageCard";
+import { AgentUsageCard, type UsageAnchorRect } from "../components/AgentUsageCard";
+import { getAgentUsageSnapshot, setAgentUsageSnapshot } from "../lib/agentUsageStore";
 import { BtwSideDrawer, executeAgentBtw, type BtwTurn } from "../components/BtwSideDrawer";
 import {
   ChatRuntimePinBar,
@@ -303,26 +306,24 @@ function clip(s: string, max: number): string {
   return chars.length > max ? `${chars.slice(0, max - 1).join("")}…` : s;
 }
 
-const MAX_USAGE_REPORT_CACHE = 80;
-const usageReportByAgentKey = new Map<string, AgentUsageReport>();
+const USAGE_POLL_SETTLE_DELAY_MS = 150;
+const USAGE_POLL_STEADY_DELAY_MS = 500;
+const USAGE_POLL_MIN_INTERVAL_MS = 2_500;
+const USAGE_POLL_COALESCE_WINDOW_MS = 120;
+/** One-shot follow-up delay when hostd's OAuth quota SWR cache is still warming on cold start. */
+const USAGE_QUOTA_WARMUP_RETRY_MS = 4_000;
+/** Gentle foreground background refresh cadence for OAuth quotas in Chat and Terminal modes. */
+const USAGE_QUOTA_REFRESH_INTERVAL_MS = 60_000;
+const TERMINAL_USAGE_FALLBACK_ANCHOR_WIDTH_PX = 120;
+const TERMINAL_USAGE_FALLBACK_ANCHOR_INSET_PX = 12;
+const TERMINAL_USAGE_FALLBACK_ANCHOR_HEIGHT_PX = 4;
 
 function getCachedUsageReport(key: string): AgentUsageReport | null {
-  const hit = usageReportByAgentKey.get(key) ?? null;
-  if (hit) {
-    usageReportByAgentKey.delete(key);
-    usageReportByAgentKey.set(key, hit);
-  }
-  return hit;
+  return getAgentUsageSnapshot(key);
 }
 
 function setCachedUsageReport(key: string, report: AgentUsageReport): void {
-  if (usageReportByAgentKey.has(key)) {
-    usageReportByAgentKey.delete(key);
-  } else if (usageReportByAgentKey.size >= MAX_USAGE_REPORT_CACHE) {
-    const oldest = usageReportByAgentKey.keys().next().value;
-    if (oldest !== undefined) usageReportByAgentKey.delete(oldest);
-  }
-  usageReportByAgentKey.set(key, report);
+  setAgentUsageSnapshot(key, report);
 }
 
 function mergeUsageReport(
@@ -334,7 +335,7 @@ function mergeUsageReport(
   return {
     ...next,
     models: next.models.length > 0 ? next.models : prev.models,
-    quotas: next.quotas.length > 0 ? next.quotas : prev.quotas,
+    quotas: Array.isArray(next.quotas) ? next.quotas : prev.quotas,
     day24h: next.day24h ?? prev.day24h,
     day7d: next.day7d ?? prev.day7d,
   };
@@ -1009,10 +1010,15 @@ export const AgentDetailPanel = memo(function AgentDetailPanel({
   const [rewindInitialQuery, setRewindInitialQuery] = useState("");
   const [dismissingSubscreen, setDismissingSubscreen] = useState(false);
   const [subOptimisticNotices, setSubOptimisticNotices] = useState<SubagentOptimisticNotice[]>([]);
+  const usageOverlayOwnerId = useId();
   const [usageOpen, setUsageOpen] = useState(false);
+  const [usageAnchorEl, setUsageAnchorEl] = useState<HTMLElement | null>(null);
+  const [usageAnchorRect, setUsageAnchorRect] = useState<UsageAnchorRect | null>(null);
   const [usageLoading, setUsageLoading] = useState(false);
   const [usageReport, setUsageReport] = useState<AgentUsageReport | null>(() => getCachedUsageReport(agent.key));
   const [usageError, setUsageError] = useState<string | null>(null);
+  const usageOpenRef = useRef(usageOpen);
+  usageOpenRef.current = usageOpen;
   const [findOpen, setFindOpen] = useState(false);
   const [findQuery, setFindQuery] = useState("");
   const [findOpts, setFindOpts] = useState<PaneFindOptions>(DEFAULT_PANE_FIND_OPTIONS);
@@ -1037,6 +1043,8 @@ export const AgentDetailPanel = memo(function AgentDetailPanel({
   activeAgentKeyRef.current = agent.key;
   const usageInFlightRef = useRef<string | null>(null);
   const usageTimerRef = useRef<{ key: string; id: number; targetAt: number } | null>(null);
+  const usageWarmupTimerRef = useRef<number | null>(null);
+  const usageWarmupRetriedKeyRef = useRef<string | null>(null);
   const [modelMenuMode, setModelMenuMode] = useState<"model" | "thinking" | null>(null);
   const [modelMenuOmpTab, setModelMenuOmpTab] = useState<"session" | "roles">("session");
   const hasReasoningEvents = useMemo(() => events.some((e) => e.kind === "reasoning"), [events]);
@@ -1092,6 +1100,8 @@ export const AgentDetailPanel = memo(function AgentDetailPanel({
     setTextState(draft.text);
     setAttachmentsState(draft.attachments);
     setUsageOpen(false);
+    setUsageAnchorEl(null);
+    setUsageAnchorRect(null);
     setUsageReport(getCachedUsageReport(agent.key));
     setUsageError(null);
     setModelMenuMode(null);
@@ -1155,6 +1165,9 @@ export const AgentDetailPanel = memo(function AgentDetailPanel({
   const overlayOpenCount = overlayStore.use((s) => (visible ? s.open : 0));
   const settingsOpen = shellStore.use((s) => (visible ? Boolean(s.settings) : false));
   const paletteOpen = shellStore.use((s) => (visible ? Boolean(s.palette) : false));
+  const shellOverlayBlocksUsage = shellStore.use((s) =>
+    usageOpen ? Boolean(s.palette || s.settings || s.browserHubOpen || s.recoveryOpen) : false,
+  );
   const [unreadCount, setUnreadCount] = useState(0);
   const lastTrackedRowIdRef = useRef<string | null>(null);
   const [chatDomHibernated, setChatDomHibernated] = useState(false);
@@ -2474,6 +2487,18 @@ export const AgentDetailPanel = memo(function AgentDetailPanel({
     () => computeTurnTelemetry(displayedEvents, usageReport, agent),
     [agent, displayedEvents, usageReport],
   );
+  const effectiveModel = modelMeta.currentModel || agent.model;
+  const inlineQuota = useMemo(
+    () =>
+      agent.isShell
+        ? null
+        : pickInlineQuotaSummary(
+            usageReport?.quotas,
+            agent.harness,
+            effectiveModel ?? usageReport?.model,
+          ),
+    [agent.harness, agent.isShell, effectiveModel, usageReport?.model, usageReport?.quotas],
+  );
   const commitUsageReport = useCallback((targetKey: string, next: AgentUsageReport, isLite: boolean) => {
     const merged = mergeUsageReport(getCachedUsageReport(targetKey), next, isLite);
     setCachedUsageReport(targetKey, merged);
@@ -2483,16 +2508,31 @@ export const AgentDetailPanel = memo(function AgentDetailPanel({
   }, []);
   const usageRefreshMetaRef = useRef<{ key: string; at: number; prevStatus?: string }>({ key: agent.key, at: 0 });
   useEffect(() => {
+    if (!visible && usageOpen) {
+      setUsageOpen(false);
+      setUsageAnchorEl(null);
+      setUsageAnchorRect(null);
+    }
+  }, [usageOpen, visible]);
+  useEffect(() => {
+    setUsageOpen(false);
+    setUsageAnchorEl(null);
+    setUsageAnchorRect(null);
+  }, [activeMode]);
+  useEffect(() => {
     return () => {
       if (usageTimerRef.current) {
         window.clearTimeout(usageTimerRef.current.id);
         usageTimerRef.current = null;
       }
+      if (usageWarmupTimerRef.current !== null) {
+        window.clearTimeout(usageWarmupTimerRef.current);
+        usageWarmupTimerRef.current = null;
+      }
     };
-  }, [agent.isShell, agent.key, chatVisited, visible]);
+  }, [agent.isShell, agent.key, visible]);
   useEffect(() => {
     const canFetch =
-      chatVisited &&
       visible &&
       !agent.isShell &&
       (Boolean(agent.sessionKey) || displayedEvents.length > 0 || agent.source === "hc" || agent.source === "herdr");
@@ -2502,12 +2542,17 @@ export const AgentDetailPanel = memo(function AgentDetailPanel({
     usageRefreshMetaRef.current.prevStatus = agent.status;
     if (usageInFlightRef.current === agent.key && !statusLeftWorking) return;
     const elapsed = Date.now() - (prev.key === agent.key ? prev.at : 0);
-    const delay = statusLeftWorking || prev.key !== agent.key ? 150 : elapsed >= 2500 ? 500 : 2500 - elapsed;
+    const delay =
+      statusLeftWorking || prev.key !== agent.key
+        ? USAGE_POLL_SETTLE_DELAY_MS
+        : elapsed >= USAGE_POLL_MIN_INTERVAL_MS
+          ? USAGE_POLL_STEADY_DELAY_MS
+          : USAGE_POLL_MIN_INTERVAL_MS - elapsed;
     const targetAt = Date.now() + delay;
     if (
       usageTimerRef.current &&
       usageTimerRef.current.key === agent.key &&
-      usageTimerRef.current.targetAt <= targetAt + 120
+      usageTimerRef.current.targetAt <= targetAt + USAGE_POLL_COALESCE_WINDOW_MS
     ) {
       return;
     }
@@ -2523,7 +2568,38 @@ export const AgentDetailPanel = memo(function AgentDetailPanel({
       usageRefreshMetaRef.current = { key: reqKey, at: Date.now(), prevStatus: reqStatus };
       usageInFlightRef.current = reqKey;
       void rpcCall(reqDevice, "agent.usage", { agent: reqKey, lite: true })
-        .then((res) => commitUsageReport(reqKey, res, true))
+        .then((res) => {
+          commitUsageReport(reqKey, res, true);
+          if (
+            Array.isArray(res.quotas) &&
+            res.quotas.length === 0 &&
+            usageWarmupRetriedKeyRef.current !== reqKey &&
+            activeAgentKeyRef.current === reqKey &&
+            visibleRef.current &&
+            (typeof document === "undefined" || !document.hidden)
+          ) {
+            usageWarmupRetriedKeyRef.current = reqKey;
+            if (usageWarmupTimerRef.current !== null) {
+              window.clearTimeout(usageWarmupTimerRef.current);
+            }
+            usageWarmupTimerRef.current = window.setTimeout(() => {
+              usageWarmupTimerRef.current = null;
+              if (activeAgentKeyRef.current !== reqKey || !visibleRef.current) return;
+              if (typeof document !== "undefined" && document.hidden) return;
+              if (usageInFlightRef.current === reqKey) return;
+              usageRefreshMetaRef.current = { key: reqKey, at: Date.now(), prevStatus: usageRefreshMetaRef.current.prevStatus };
+              usageInFlightRef.current = reqKey;
+              void rpcCall(reqDevice, "agent.usage", { agent: reqKey, lite: true })
+                .then((retryRes) => commitUsageReport(reqKey, retryRes, true))
+                .catch(() => {})
+                .finally(() => {
+                  if (usageInFlightRef.current === reqKey) {
+                    usageInFlightRef.current = null;
+                  }
+                });
+            }, USAGE_QUOTA_WARMUP_RETRY_MS);
+          }
+        })
         .catch(() => {})
         .finally(() => {
           if (usageInFlightRef.current === reqKey) {
@@ -2532,7 +2608,28 @@ export const AgentDetailPanel = memo(function AgentDetailPanel({
         });
     }, delay);
     usageTimerRef.current = { key: reqKey, id, targetAt };
-  }, [agent.cacheHitPct, agent.contextTokens, agent.deviceId, agent.isShell, agent.key, agent.sessionKey, agent.source, agent.status, agent.updatedAt, chatVisited, commitUsageReport, displayedEvents.length, visible]);
+  }, [agent.cacheHitPct, agent.contextTokens, agent.deviceId, agent.isShell, agent.key, agent.sessionKey, agent.source, agent.status, agent.updatedAt, commitUsageReport, displayedEvents.length, visible]);
+  useEffect(() => {
+    if (!visible || agent.isShell) return;
+    const reqKey = agent.key;
+    const reqDevice = agent.deviceId;
+    const intervalId = window.setInterval(() => {
+      if (activeAgentKeyRef.current !== reqKey || !visibleRef.current) return;
+      if (typeof document !== "undefined" && document.hidden) return;
+      if (usageInFlightRef.current === reqKey) return;
+      usageRefreshMetaRef.current = { key: reqKey, at: Date.now(), prevStatus: usageRefreshMetaRef.current.prevStatus };
+      usageInFlightRef.current = reqKey;
+      void rpcCall(reqDevice, "agent.usage", { agent: reqKey, lite: true })
+        .then((res) => commitUsageReport(reqKey, res, true))
+        .catch(() => {})
+        .finally(() => {
+          if (usageInFlightRef.current === reqKey) {
+            usageInFlightRef.current = null;
+          }
+        });
+    }, USAGE_QUOTA_REFRESH_INTERVAL_MS);
+    return () => window.clearInterval(intervalId);
+  }, [agent.deviceId, agent.isShell, agent.key, commitUsageReport, visible]);
   const hostClockOffsetMs = hostClockOffsetMsRef.current;
   const convReconciled = useMemo(
     () => reconcileOutgoingGated(outgoing, foldedRows, agent.status, outgoingNowTick, isTurnBusy, hostClockOffsetMs),
@@ -3300,24 +3397,100 @@ export const AgentDetailPanel = memo(function AgentDetailPanel({
     };
   }, []);
 
-  const openUsageView = useCallback(() => {
-    const reqKey = agent.key;
-    setUsageOpen(true);
-    setUsageLoading(true);
-    setUsageError(null);
-    void rpcCall(agent.deviceId, "agent.usage", { agent: reqKey })
-      .then((res) => commitUsageReport(reqKey, res, false))
-      .catch((e) => {
-        if (activeAgentKeyRef.current === reqKey) {
-          setUsageError((e as Error).message || "读取用量统计失败");
+  const closeUsageView = useCallback(() => {
+    setUsageOpen(false);
+    setUsageAnchorEl(null);
+    setUsageAnchorRect(null);
+  }, []);
+
+  useEffect(() => {
+    if (usageOpen && shellOverlayBlocksUsage) {
+      closeUsageView();
+    }
+  }, [closeUsageView, shellOverlayBlocksUsage, usageOpen]);
+
+  useEffect(() => {
+    if (!usageOpen || typeof window === "undefined") return;
+    const onQuotaOverlayOpen = (ev: Event) => {
+      const detail = (ev as CustomEvent<{ source?: string; ownerId?: string } | undefined>).detail;
+      if (detail?.source !== "usage-card" || (detail.ownerId && detail.ownerId !== usageOverlayOwnerId)) {
+        closeUsageView();
+      }
+    };
+    window.addEventListener("pocket:quota-overlay-open", onQuotaOverlayOpen);
+    return () => window.removeEventListener("pocket:quota-overlay-open", onQuotaOverlayOpen);
+  }, [closeUsageView, usageOpen, usageOverlayOwnerId]);
+
+  const resolvePaneTopAnchorRect = useCallback((): UsageAnchorRect | null => {
+    const r = panelRef.current?.getBoundingClientRect();
+    if (!r || r.width <= 0 || r.height <= 0) return null;
+    const right = Math.max(r.left + TERMINAL_USAGE_FALLBACK_ANCHOR_INSET_PX, r.right - TERMINAL_USAGE_FALLBACK_ANCHOR_INSET_PX);
+    const width = Math.min(TERMINAL_USAGE_FALLBACK_ANCHOR_WIDTH_PX, Math.max(1, right - r.left));
+    return {
+      left: right - width,
+      top: r.top,
+      right,
+      bottom: r.top + TERMINAL_USAGE_FALLBACK_ANCHOR_HEIGHT_PX,
+      width,
+      height: TERMINAL_USAGE_FALLBACK_ANCHOR_HEIGHT_PX,
+    };
+  }, []);
+
+  const openUsageView = useCallback(
+    (anchor?: { anchorEl?: HTMLElement | null; anchorRect?: UsageAnchorRect | null } | null) => {
+      const reqKey = agent.key;
+      const isTermMode = activeModeRef.current === "term";
+      let resolvedAnchorEl: HTMLElement | null = anchor?.anchorEl ?? null;
+      if (!resolvedAnchorEl && isTermMode && panelRef.current) {
+        resolvedAnchorEl =
+          panelRef.current.closest(".v3-pane")?.querySelector<HTMLElement>('[data-testid="pane-head-quota-chip"]') ??
+          panelRef.current.querySelector<HTMLElement>('[data-testid="standalone-header-quota-chip"]') ??
+          null;
+      }
+      let resolvedAnchorRect: UsageAnchorRect | null = anchor?.anchorRect ?? null;
+      if (!resolvedAnchorRect && resolvedAnchorEl?.isConnected) {
+        const r = resolvedAnchorEl.getBoundingClientRect();
+        if (r.width > 0 && r.height > 0) {
+          resolvedAnchorRect = {
+            left: r.left,
+            top: r.top,
+            right: r.right,
+            bottom: r.bottom,
+            width: r.width,
+            height: r.height,
+          };
         }
-      })
-      .finally(() => {
-        if (activeAgentKeyRef.current === reqKey) {
-          setUsageLoading(false);
-        }
-      });
-  }, [agent.deviceId, agent.key, commitUsageReport]);
+      }
+      if (!resolvedAnchorRect && isTermMode) {
+        resolvedAnchorRect = resolvePaneTopAnchorRect();
+      }
+      if (typeof window !== "undefined") {
+        window.dispatchEvent(
+          new CustomEvent("pocket:quota-overlay-open", {
+            detail: { source: "usage-card", ownerId: usageOverlayOwnerId },
+          }),
+        );
+      }
+      setUsageAnchorEl(resolvedAnchorEl);
+      setUsageAnchorRect(resolvedAnchorRect);
+      setUsageOpen(true);
+      setUsageLoading(true);
+      setUsageError(null);
+      void rpcCall(agent.deviceId, "agent.usage", { agent: reqKey })
+        .then((res) => commitUsageReport(reqKey, res, false))
+        .catch((e) => {
+          if (activeAgentKeyRef.current === reqKey) {
+            setUsageError((e as Error).message || "读取用量统计失败");
+          }
+        })
+        .finally(() => {
+          if (activeAgentKeyRef.current === reqKey) {
+            setUsageLoading(false);
+          }
+        });
+    },
+    [agent.deviceId, agent.key, commitUsageReport, resolvePaneTopAnchorRect, usageOverlayOwnerId],
+  );
 
   const runModelOrThinkingSwitch = useCallback(
     async (opts: { modelId?: string; thinkingLevel?: string }) => {
@@ -3904,7 +4077,13 @@ export const AgentDetailPanel = memo(function AgentDetailPanel({
   useEffect(() => {
     if (!visible) return;
     const onAgentAction = (ev: Event) => {
-      const detail = (ev as CustomEvent<{ agentKey?: string; action?: string }>).detail;
+      const detail = (ev as CustomEvent<{
+        agentKey?: string;
+        action?: string;
+        toggle?: boolean;
+        anchorEl?: HTMLElement | null;
+        anchorRect?: UsageAnchorRect;
+      }>).detail;
       if (!detail || detail.agentKey !== agent.key || !visibleRef.current) return;
       if (embedded && !focused) return;
       switch (detail.action) {
@@ -3922,8 +4101,14 @@ export const AgentDetailPanel = memo(function AgentDetailPanel({
           setModelMenuMode(effectiveThinkingLevels.length > 0 ? "thinking" : "model");
           break;
         case "openUsageCard":
-          if (activeMode !== "chat") selectMode("chat");
-          openUsageView();
+          if (detail.toggle && usageOpenRef.current) {
+            closeUsageView();
+          } else {
+            openUsageView({
+              anchorEl: detail.anchorEl ?? null,
+              anchorRect: detail.anchorRect ?? null,
+            });
+          }
           break;
         case "interruptAgent":
           interruptTurn();
@@ -4910,6 +5095,38 @@ export const AgentDetailPanel = memo(function AgentDetailPanel({
                 onRefresh={refreshRootSubs}
               />
             ) : null}
+            {!agent.isShell && inlineQuota && (activeMode === "term" || mobile) ? (
+              <button
+                type="button"
+                className={`v3-pane-quota-chip mono tone-${inlineQuota.tone}${usageOpen ? " open" : ""}`}
+                data-testid="standalone-header-quota-chip"
+                aria-expanded={usageOpen}
+                aria-label={`OAuth 额度 ${inlineQuota.compactText}`}
+                title={`${inlineQuota.tooltip}\n点击查看用量与额度详情（${shortcutText("openUsageCard")}）`}
+                onClick={(e) => {
+                  if (usageOpen) {
+                    closeUsageView();
+                    return;
+                  }
+                  const targetEl = e.currentTarget;
+                  const r = targetEl.getBoundingClientRect();
+                  openUsageView({
+                    anchorEl: targetEl,
+                    anchorRect: {
+                      left: r.left,
+                      top: r.top,
+                      right: r.right,
+                      bottom: r.bottom,
+                      width: r.width,
+                      height: r.height,
+                    },
+                  });
+                }}
+              >
+                <Gauge size={11} className="v3-pane-quota-ic" aria-hidden="true" />
+                <span className="v3-pane-quota-text">{mobile ? inlineQuota.shortText : inlineQuota.compactText}</span>
+              </button>
+            ) : null}
             {canUseChatUi(agent) ? (
               <div className="segmented has-hint" title={`切换对话 / 终端视图（${shortcutText("togglePaneMode")}）`}>
                 <button
@@ -5674,23 +5891,6 @@ export const AgentDetailPanel = memo(function AgentDetailPanel({
             }}
           />
         ) : null}
-        {usageOpen && visible && activeMode === "chat" ? (
-          <AgentUsageCard
-            agent={agent}
-            report={usageReport}
-            events={displayedEvents}
-            loading={usageLoading}
-            error={usageError}
-            anchorRef={composerShellRef}
-            onRefresh={openUsageView}
-            onClose={() => setUsageOpen(false)}
-            onRunInTerminal={() => {
-              setUsageOpen(false);
-              if (agent.status === "working") enqueuePrompt(agent, "/usage", []);
-              else void sendPromptNow(agent, "/usage", []);
-            }}
-          />
-        ) : null}
         {questionDeck ? (
           <AskQuestionDeck
             deck={questionDeck}
@@ -6104,7 +6304,7 @@ export const AgentDetailPanel = memo(function AgentDetailPanel({
                   return;
                 } else if (usageOpen && e.key === "Escape") {
                   e.preventDefault();
-                  setUsageOpen(false);
+                  closeUsageView();
                   return;
                 }
                 if (
@@ -6356,7 +6556,7 @@ export const AgentDetailPanel = memo(function AgentDetailPanel({
                     aria-label={titleText}
                     title={titleText}
                     onClick={() => {
-                      if (usageOpen) setUsageOpen(false);
+                      if (usageOpen) closeUsageView();
                       else openUsageView();
                     }}
                   >
@@ -6403,6 +6603,23 @@ export const AgentDetailPanel = memo(function AgentDetailPanel({
                       </>
                     ) : null}
                   </button>
+                  {!mobile && inlineQuota ? (
+                    <button
+                      type="button"
+                      className={`composer-quota-pill mono tone-${inlineQuota.tone}${usageOpen ? " open" : ""}`}
+                      data-testid="composer-quota-pill"
+                      aria-expanded={usageOpen}
+                      aria-label={`OAuth 额度 ${inlineQuota.compactText}`}
+                      title={`${inlineQuota.tooltip}\n点击查看用量与额度详情（${shortcutText("openUsageCard")}）`}
+                      onClick={() => {
+                        if (usageOpen) closeUsageView();
+                        else openUsageView();
+                      }}
+                    >
+                      <Gauge size={11} className="composer-quota-ic" aria-hidden="true" />
+                      <span className="composer-quota-text">{inlineQuota.compactText}</span>
+                    </button>
+                  ) : null}
                 </div>
               );
             })() : null}
@@ -6492,6 +6709,32 @@ export const AgentDetailPanel = memo(function AgentDetailPanel({
         onSelectRoleModel={(slot, id) => void applyRoleModelSwitch(slot, id)}
         onLoaded={onModelsLoaded}
       />
+
+      {usageOpen && visible ? (
+        <AgentUsageCard
+          agent={agent}
+          report={usageReport}
+          events={displayedEvents}
+          loading={usageLoading}
+          error={usageError}
+          anchorRef={
+            activeMode === "chat"
+              ? !usageAnchorEl && !usageAnchorRect
+                ? composerShellRef
+                : undefined
+              : panelRef
+          }
+          anchorEl={usageAnchorEl}
+          anchorRect={usageAnchorRect}
+          onRefresh={() => openUsageView({ anchorEl: usageAnchorEl, anchorRect: usageAnchorRect })}
+          onClose={closeUsageView}
+          onRunInTerminal={() => {
+            closeUsageView();
+            if (agent.status === "working") enqueuePrompt(agent, "/usage", []);
+            else void sendPromptNow(agent, "/usage", []);
+          }}
+        />
+      ) : null}
 
       <PocketModal
         open={killConfirmOpen}

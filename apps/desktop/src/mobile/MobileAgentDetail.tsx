@@ -1,12 +1,21 @@
-import { Suspense, lazy, useEffect, useRef, useState } from "react";
-import { Activity, Bot, CheckCircle2, ChevronLeft, ChevronRight, Circle, Copy, FolderOpen, Keyboard, Laptop, ListChecks, Loader2, Power, Radio, ScreenShare, Search, Square, XCircle } from "lucide-react";
-import type { Agent, AgentListeningPort, SubSession } from "@herdr-pocket/protocol";
+import { Suspense, lazy, useEffect, useMemo, useRef, useState } from "react";
+import { Activity, AlertTriangle, Bot, CheckCircle2, ChevronLeft, ChevronRight, Circle, Copy, FolderOpen, Gauge, Keyboard, Laptop, ListChecks, Loader2, Power, Radio, ScreenShare, Search, Square, XCircle } from "lucide-react";
+import {
+  evaluateQuotaAlerts,
+  normalizeQuotaProviderKey,
+  sortQuotasForAgent,
+  type Agent,
+  type AgentListeningPort,
+  type SubSession,
+} from "@herdr-pocket/protocol";
 import { VendorAvatar, XiaoyangOrb, statusTone } from "../components/MascotAndVendor";
 import { ModelBrandIcon } from "../components/ModelBrandIcon";
 import { EmptyState, PocketBadge, PocketButton, PocketIconButton, PocketModal, fs, useToast } from "../components/PocketUI";
 import { ProcessDetailModalHost, requestOpenProcessDetail } from "../components/ProcessDetailModal";
 import { parseSubagentDisplay } from "../components/SubagentNav";
 import { copyToClipboard } from "../lib/bridge";
+import { useAgentInlineQuota, useAgentUsageSnapshot } from "../lib/agentUsageStore";
+import { quotaAlertPrefsStore } from "../lib/hostQuotasStore";
 import { dispatchPaneFind, extractSingleLineSelection } from "../lib/paneFind";
 import { openPortalSurface } from "../lib/portalClient";
 import { rpcCall } from "../lib/relay";
@@ -164,6 +173,54 @@ export function MobileAgentDetail({
 
   const title = agentTitle(agent);
   const costText = money(agent.costUsd);
+  const usageReport = useAgentUsageSnapshot(!agent.isShell ? agent.key : undefined);
+  const warnRemainingPct = quotaAlertPrefsStore.use((s) => s.warnRemainingPct);
+  const inlineQuota = useAgentInlineQuota(
+    !agent.isShell ? agent.key : undefined,
+    agent.harness,
+    agent.model,
+  );
+  const activeQuotaAlerts = useMemo(() => {
+    if (agent.isShell || !usageReport?.quotas?.length) return [];
+    const matchingProviders = new Set<string>();
+    if (inlineQuota) {
+      if (inlineQuota.providerKey) matchingProviders.add(inlineQuota.providerKey);
+      for (const item of inlineQuota.items) {
+        const key = normalizeQuotaProviderKey(item.provider);
+        if (key) matchingProviders.add(key);
+      }
+    }
+    const scopedBars =
+      matchingProviders.size > 0
+        ? usageReport.quotas.filter((q) => matchingProviders.has(normalizeQuotaProviderKey(q.provider)))
+        : sortQuotasForAgent(usageReport.quotas, agent.harness, agent.model || usageReport.model);
+    return evaluateQuotaAlerts(scopedBars, { warnRemainingPct });
+  }, [agent.harness, agent.isShell, agent.model, inlineQuota, usageReport, warnRemainingPct]);
+  const topQuotaAlert = activeQuotaAlerts[0] ?? null;
+
+  const openUsageCardFromElement = (el: HTMLElement) => {
+    const r = el.getBoundingClientRect();
+    if (typeof window !== "undefined") {
+      window.dispatchEvent(
+        new CustomEvent("pocket:agent-action", {
+          detail: {
+            agentKey: agent.key,
+            action: "openUsageCard",
+            toggle: true,
+            anchorEl: el,
+            anchorRect: {
+              left: r.left,
+              top: r.top,
+              right: r.right,
+              bottom: r.bottom,
+              width: r.width,
+              height: r.height,
+            },
+          },
+        }),
+      );
+    }
+  };
 
   return (
     <div className="mp-detail-root" style={{ position: "relative" }}>
@@ -173,10 +230,10 @@ export function MobileAgentDetail({
             <ChevronLeft size={19} />
           </PocketIconButton>
           <VendorAvatar harness={agent.harness} isShell={agent.isShell} dark={dark} size={34} />
-          <div className="grow" style={{ minWidth: 0 }}>
+          <div className="grow" style={{ minWidth: 0, overflow: "hidden" }}>
             <div className="truncate" style={{ fontWeight: 800, fontSize: fs(15) }}>{title}</div>
-            <div className="row" style={{ gap: 5, fontSize: fs(11.5), color: "var(--mp-muted)", minWidth: 0 }}>
-              <Laptop size={12} />
+            <div className="row" style={{ gap: 5, fontSize: fs(11.5), color: "var(--mp-muted)", minWidth: 0, overflow: "hidden" }}>
+              <Laptop size={12} style={{ flexShrink: 0 }} />
               <span className="truncate">{device?.name ?? agent.deviceId}</span>
               <span
                 style={{
@@ -195,6 +252,19 @@ export function MobileAgentDetail({
               ) : null}
             </div>
           </div>
+          {(seg === "chat" || seg === "term") && !agent.isShell && inlineQuota ? (
+            <button
+              type="button"
+              className={`mp-quota-chip mono tone-${inlineQuota.tone}`}
+              data-testid="mobile-quota-chip"
+              aria-label={`OAuth 额度 ${inlineQuota.compactText}`}
+              title={`${inlineQuota.tooltip}\n点击查看用量与额度详情`}
+              onClick={(e) => openUsageCardFromElement(e.currentTarget)}
+            >
+              <Gauge size={11} className="mp-quota-ic" aria-hidden="true" />
+              <span className="truncate">{inlineQuota.shortText}</span>
+            </button>
+          ) : null}
           {seg === "chat" || seg === "term" || seg === "files" ? (
             <PocketIconButton
               size="sm"
@@ -257,6 +327,23 @@ export function MobileAgentDetail({
             </button>
           ))}
         </div>
+
+        {topQuotaAlert ? (
+          <button
+            type="button"
+            className={`mp-quota-alert-banner sev-${topQuotaAlert.severity}`}
+            data-testid="mobile-quota-alert-banner"
+            title={`${topQuotaAlert.headline} · 点击查看用量与额度详情`}
+            onClick={(e) => openUsageCardFromElement(e.currentTarget)}
+          >
+            <AlertTriangle size={12} className="mp-quota-alert-ic" aria-hidden="true" />
+            <span className="truncate">{topQuotaAlert.headline}</span>
+            {topQuotaAlert.pace?.projectedExhaustText ? (
+              <span className="mp-quota-alert-pace mono">{topQuotaAlert.pace.projectedExhaustText}</span>
+            ) : null}
+            <ChevronRight size={12} className="mp-quota-alert-arrow" aria-hidden="true" />
+          </button>
+        ) : null}
       </div>
 
       <div className="mp-detail-body" style={{ position: "relative" }}>

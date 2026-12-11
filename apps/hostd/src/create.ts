@@ -60,11 +60,12 @@ export const LAUNCHERS: Array<LaunchOption & { argv: string[] }> = [
 const programPaths = new Map<string, string>();
 
 /** Folders that installers add to PATH in shell rc files, which a login-only shell never reads. */
-function commonBins(): string[] {
-  const h = homedir();
+export function commonBins(home = homedir()): string[] {
+  const h = home;
   return [
     `${h}/.bun/bin`,
     `${h}/.local/bin`,
+    `${h}/.gemini/bin`,
     `${h}/.minimax-code/bin`,
     `${h}/.mimocode/bin`,
     `${h}/.kimi-code/bin`,
