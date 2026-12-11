@@ -24,6 +24,8 @@ import {
   type FileEntry,
   type HerdrDoc,
   type HostPortalCapabilities,
+  type HostQuotasResult,
+  type HostSubscriptionAccount,
   type HostToolId,
   type HostTools,
   type PairCode,
@@ -1969,9 +1971,181 @@ export const mockApi = {
       const HOUR_MS = 3_600_000;
       const DAY_MS = 86_400_000;
       const MIN_MS = 60_000;
+      const WINDOW_5H_MIN = 300;
+      const WINDOW_7D_MIN = 10_080;
+      const WINDOW_30D_MIN = 43_200;
+
+      if (to === "dev-linux") {
+        const hostId = "dev-linux";
+        const hostName = "buildbox";
+        const accounts: HostSubscriptionAccount[] = [
+          {
+            id: "claude:cl***@example.com",
+            provider: "anthropic",
+            source: "claude",
+            account: "cl***@example.com",
+            plan: "Max",
+            status: "ok",
+            quotaCount: 2,
+            hostId,
+            hostName,
+          },
+          {
+            id: "copilot:gh***@example.com",
+            provider: "copilot",
+            source: "copilot",
+            account: "gh***@example.com",
+            plan: "Pro",
+            status: "ok",
+            balanceText: "234/300 次高级请求",
+            quotaCount: 1,
+            hostId,
+            hostName,
+          },
+          {
+            id: "kimi:ki***@example.com",
+            provider: "kimi",
+            source: "kimi",
+            account: "ki***@example.com",
+            plan: "Code",
+            status: "expired",
+            statusNote: "登录凭证已过期，请重新登录",
+            quotaCount: 0,
+            hostId,
+            hostName,
+          },
+          {
+            id: "openrouter:or***@example.com",
+            provider: "openrouter",
+            source: "openrouter",
+            account: "or***@example.com",
+            plan: "Credits",
+            status: "ok",
+            balanceText: "剩余 $18.40",
+            quotaCount: 0,
+            hostId,
+            hostName,
+          },
+        ];
+        return {
+          updatedAt: ts,
+          sources: ["claude", "copilot", "kimi", "openrouter"],
+          accounts,
+          quotas: [
+            {
+              provider: "anthropic",
+              source: "claude",
+              account: "us***@example.com",
+              label: "5 小时滑动窗口",
+              usedPct: 35.0,
+              windowMinutes: WINDOW_5H_MIN,
+              resetAt: ts + 2 * HOUR_MS + 18 * MIN_MS,
+              hostId,
+              hostName,
+            },
+            {
+              provider: "anthropic",
+              source: "claude",
+              account: "us***@example.com",
+              label: "7 天周额度",
+              usedPct: 18.0,
+              windowMinutes: WINDOW_7D_MIN,
+              resetAt: ts + 4 * DAY_MS + 6 * HOUR_MS,
+              hostId,
+              hostName,
+            },
+            {
+              provider: "copilot",
+              source: "copilot",
+              account: "gh***@example.com",
+              label: "30 天月度额度",
+              usedPct: 22.0,
+              windowMinutes: WINDOW_30D_MIN,
+              resetAt: ts + 18 * DAY_MS,
+              hostId,
+              hostName,
+            },
+          ],
+        } satisfies HostQuotasResult;
+      }
+
+      const hostId = to || "dev-mac";
+      const hostName = DEMO_DEVICES.find((d) => d.id === hostId)?.name ?? "workstation";
+      const accounts: HostSubscriptionAccount[] = [
+        {
+          id: "claude:cl***@example.com",
+          provider: "anthropic",
+          source: "claude",
+          account: "cl***@example.com",
+          plan: "Max",
+          status: "ok",
+          quotaCount: 2,
+          hostId,
+          hostName,
+        },
+        {
+          id: "codex:co***@example.com",
+          provider: "openai",
+          source: "codex",
+          account: "co***@example.com",
+          plan: "Plus",
+          status: "ok",
+          quotaCount: 2,
+          hostId,
+          hostName,
+        },
+        {
+          id: "agy:ag***@example.com",
+          provider: "google",
+          source: "agy",
+          account: "ag***@example.com",
+          plan: "Pro",
+          status: "ok",
+          quotaCount: 3,
+          hostId,
+          hostName,
+        },
+        {
+          id: "copilot:gh***@example.com",
+          provider: "copilot",
+          source: "copilot",
+          account: "gh***@example.com",
+          plan: "Pro",
+          status: "ok",
+          balanceText: "234/300 次高级请求",
+          quotaCount: 0,
+          hostId,
+          hostName,
+        },
+        {
+          id: "kimi:ki***@example.com",
+          provider: "kimi",
+          source: "kimi",
+          account: "ki***@example.com",
+          plan: "Code",
+          status: "expired",
+          statusNote: "登录凭证已过期，请重新登录",
+          quotaCount: 0,
+          hostId,
+          hostName,
+        },
+        {
+          id: "gemini:ge***@example.com",
+          provider: "google",
+          source: "gemini",
+          account: "ge***@example.com",
+          plan: "OAuth",
+          status: "no_quota_api",
+          statusNote: "已登录，暂无官方公开额度接口",
+          quotaCount: 0,
+          hostId,
+          hostName,
+        },
+      ];
       return {
         updatedAt: ts,
-        sources: ["claude", "codex", "agy"],
+        sources: ["claude", "codex", "agy", "copilot", "kimi", "gemini"],
+        accounts,
         quotas: [
           {
             provider: "anthropic",
@@ -1979,8 +2153,10 @@ export const mockApi = {
             account: "us***@example.com",
             label: "5 小时滑动窗口",
             usedPct: 35.0,
-            windowMinutes: 300,
+            windowMinutes: WINDOW_5H_MIN,
             resetAt: ts + 2 * HOUR_MS + 18 * MIN_MS,
+            hostId,
+            hostName,
           },
           {
             provider: "anthropic",
@@ -1988,8 +2164,10 @@ export const mockApi = {
             account: "us***@example.com",
             label: "7 天周额度",
             usedPct: 18.0,
-            windowMinutes: 10_080,
+            windowMinutes: WINDOW_7D_MIN,
             resetAt: ts + 4 * DAY_MS + 6 * HOUR_MS,
+            hostId,
+            hostName,
           },
           {
             provider: "openai",
@@ -1997,8 +2175,10 @@ export const mockApi = {
             account: "us***@example.com",
             label: "5 小时滑动窗口",
             usedPct: 84.0,
-            windowMinutes: 300,
+            windowMinutes: WINDOW_5H_MIN,
             resetAt: ts + 1 * HOUR_MS + 42 * MIN_MS,
+            hostId,
+            hostName,
           },
           {
             provider: "openai",
@@ -2006,8 +2186,10 @@ export const mockApi = {
             account: "us***@example.com",
             label: "7 天周额度",
             usedPct: 24.0,
-            windowMinutes: 10_080,
+            windowMinutes: WINDOW_7D_MIN,
             resetAt: ts + 5 * DAY_MS + 3 * HOUR_MS,
+            hostId,
+            hostName,
           },
           {
             provider: "google",
@@ -2015,8 +2197,10 @@ export const mockApi = {
             account: "us***@example.com",
             label: "5h · Gemini",
             usedPct: 5.0,
-            windowMinutes: 300,
+            windowMinutes: WINDOW_5H_MIN,
             resetAt: ts + 4 * HOUR_MS + 49 * MIN_MS,
+            hostId,
+            hostName,
           },
           {
             provider: "google",
@@ -2024,8 +2208,10 @@ export const mockApi = {
             account: "us***@example.com",
             label: "7d · Gemini",
             usedPct: 3.0,
-            windowMinutes: 10_080,
+            windowMinutes: WINDOW_7D_MIN,
             resetAt: ts + 6 * DAY_MS + 20 * HOUR_MS,
+            hostId,
+            hostName,
           },
           {
             provider: "anthropic",
@@ -2033,11 +2219,13 @@ export const mockApi = {
             account: "us***@example.com",
             label: "5h · Claude/GPT",
             usedPct: 0.0,
-            windowMinutes: 300,
+            windowMinutes: WINDOW_5H_MIN,
             resetAt: ts + 4 * HOUR_MS + 55 * MIN_MS,
+            hostId,
+            hostName,
           },
         ],
-      };
+      } satisfies HostQuotasResult;
     }
     if (method === "agent.models") {
       const a = DEMO_AGENTS.find((x) => x.key === params.agent);

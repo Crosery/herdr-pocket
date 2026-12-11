@@ -6,6 +6,7 @@ import {
   Blocks,
   Cpu,
   FileDown,
+  Gauge,
   GraduationCap,
   Info,
   Keyboard,
@@ -33,6 +34,7 @@ import { AboutPane, BrowserPane, NotificationsPane, PerformancePane, UpdatesPane
 import { PluginsPane, type MarketplaceTab } from "./PluginsPane";
 import { KeyboardPane, LookPane, MachinesPane, PrivacyPane } from "./FramePanes";
 import { LogsPane } from "./LogsPane";
+import { QuotasPane } from "./QuotasPane";
 import { PaneTitle } from "./rows";
 import type { AssistantTab } from "./AssistantSettings";
 import "../../styles/settings-frame.css";
@@ -56,6 +58,7 @@ const NAV_GROUPS: Array<{ label: string; items: Item[] }> = [
       { id: "look", title: "外观", subtitle: "主题、图标、字号与布局", keys: "主题 浅色 暗色 图标 文件图标 字号 字体 终端 侧边栏 小窗 theme icon font", icon: Palette },
       { id: "keyboard", title: "键盘", subtitle: "全局快捷键与操作热键", keys: "快捷键 热键 shortcut keybind", icon: Keyboard },
       { id: "machines", title: "电脑与中继", subtitle: "本机服务、远程桌面、手机配对与空间同步", keys: "主机 设备 扫码 空间同步 迁移 中转 服务器 relay host cli hrp skill 命令行 技能", icon: Server },
+      { id: "quotas", title: "订阅与额度", subtitle: "多设备 OAuth 订阅、实时额度、余额与低额度预警", keys: "订阅 额度 用量 余额 预警 配额 quota usage oauth claude codex copilot agy kimi minimax openrouter deepseek gemini", icon: Gauge },
       { id: "alerts", title: "提醒", subtitle: "桌面通知与任务完成提示音", keys: "通知 提示音 静音 alert sound", icon: Bell },
       { id: "updates", title: "更新", subtitle: "桌面端与本机工具版本检查", keys: "版本 镜像 组件 升级 update", icon: RefreshCw },
       { id: "privacy", title: "隐私", subtitle: "系统权限与本地数据边界", keys: "权限 脱敏 隐私 privacy", icon: Shield },
@@ -183,8 +186,10 @@ export function SettingsFrame({ onPairPhone, onConnectRelay, onAddComputer, onRe
         return <KeyboardPane />;
       case "machines":
         return <MachinesPane onConnectRelay={onConnectRelay} onPairPhone={onPairPhone} onAddComputer={onAddComputer} />;
+      case "quotas":
+        return <QuotasPane />;
       case "alerts":
-        return <NotificationsPane />;
+        return <NotificationsPane onOpenQuotas={() => openSettingsFrame("quotas")} />;
       case "updates":
         return <UpdatesPane />;
       case "privacy":

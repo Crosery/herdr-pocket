@@ -88,6 +88,7 @@ export type FrameSection =
   | "look"
   | "keyboard"
   | "machines"
+  | "quotas"
   | "alerts"
   | "updates"
   | "privacy"
@@ -103,6 +104,7 @@ export type FrameSection =
 export const FRAME_SECTION_OF: Record<SettingsSection, FrameSection> = {
   general: "look",
   connection: "machines",
+  quotas: "quotas",
   voice: "voice",
   notifications: "alerts",
   assistant: "assistant",

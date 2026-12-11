@@ -3,7 +3,6 @@ import { AppState, Image, Modal, Pressable, ScrollView, useWindowDimensions, Vie
 import { Text } from "react-native-paper";
 import { router, type Href } from "expo-router";
 import { useSafeAreaInsets } from "react-native-safe-area-context";
-import { LinearGradient } from "expo-linear-gradient";
 import { MaterialCommunityIcons } from "@expo/vector-icons";
 import { PROTOCOL_VERSION, isPrereleaseVersion, type PortalDisplayMode } from "@herdr-pocket/protocol";
 import { Card, PageBackground, PageTitle, SectionHeader } from "../../components/ui";
@@ -11,8 +10,11 @@ import { Row, RowDivider as Divider, Toggle, type RowIcon as IconName } from "..
 import { ConfigSnackbar } from "../../components/configParts";
 import { PocketDialog, PocketProgress, PocketSpinner } from "../../components/pocket";
 import { HostToolsSheet } from "../../components/HostToolsSheet";
-import { Bow, Mascot } from "../../components/Mascot";
+import { MobileQuotasModal, useMobileMultiHostQuotas } from "../../components/MobileQuotasModal";
+import { Mascot } from "../../components/Mascot";
 import { useLive, useSettings, type ThemeMode } from "../../lib/store";
+import { useMobileQuotaPrefs } from "../../lib/mobileQuotaPrefs";
+import { classifyMobileServerMode } from "../../lib/mobileUiHelpers";
 import { getActiveMobileThemePack, getAvailableMobileThemes, useExtensions } from "../../lib/extensions";
 import { signOut } from "../../lib/session";
 import { isMockServer } from "../../lib/mock";
@@ -26,6 +28,8 @@ import { computeV3TabBarMetrics, horizontalPad } from "../../lib/layoutMetrics";
 import { PocketNative } from "../../../modules/pocket-native";
 import { usePalette } from "../../theme/theme";
 import { fonts, makePalette, radius, space } from "../../theme/tokens";
+
+export { classifyMobileServerMode };
 
 const LINK_TEXT = { idle: "未连接", connecting: "连接中…", online: "已连接", offline: "断开了，重连中", unauthorized: "授权失效" } as const;
 const SCALE_LABEL: Record<number, string> = { 0.85: "小", 1: "标准", 1.15: "大", 1.3: "特大" };
@@ -48,8 +52,13 @@ export default function SettingsScreen() {
   const mobileUiV3 = useSettings((x) => x.mobileUiV3);
   const link = useLive((x) => x.link);
   const rtt = useLive((x) => x.rttMs);
+  const onlineHostsCount = useLive((x) => Object.values(x.devices).filter((d) => d.kind === "host" && d.online).length);
   const [confirm, setConfirm] = useState(false);
   const [hostToolsOpen, setHostToolsOpen] = useState(false);
+  const [quotasOpen, setQuotasOpen] = useState(false);
+  const quotasState = useMobileMultiHostQuotas(true);
+  const quotaAlertsEnabled = useMobileQuotaPrefs((x) => x.alertsEnabled);
+  const quotaWarnPct = useMobileQuotaPrefs((x) => x.warnRemainingPct);
   const askFirst = useAssistant((x) => x.confirm);
   const assistantLoaded = useAssistant((x) => x.loaded);
   const [askError, setAskError] = useState<string | null>(null);
@@ -68,7 +77,8 @@ export default function SettingsScreen() {
   }, []);
 
   const demo = isMockServer(server);
-  const linkColor = link === "online" ? p.mint : link === "connecting" ? p.lavender : p.error;
+  const serverMode = classifyMobileServerMode(server);
+  const linkColor = link === "online" ? p.mint : link === "connecting" ? p.warn : p.error;
   const padLeft = horizontalPad(space.lg, insets.left);
   const padRight = horizontalPad(space.lg, insets.right);
 
@@ -80,6 +90,25 @@ export default function SettingsScreen() {
 
   const v3Bar = computeV3TabBarMetrics(insets.bottom);
   const scrollBottomPad = mobileUiV3 ? v3Bar.scrollBottomPadding + space.lg : space.xxxl;
+  const quotaGroupCount = quotasState.aggregated.groups.length;
+  const quotaAccountCount = quotasState.aggregated.accounts.length;
+  const quotaAlertCount = quotaAlertsEnabled ? quotasState.aggregated.alerts.length : 0;
+  const quotaSummaryParts = [
+    quotaGroupCount > 0
+      ? `${quotaGroupCount} 组实时额度`
+      : quotaAccountCount > 0
+        ? `${quotaAccountCount} 个 OAuth 账号`
+        : quotasState.onlineHosts.length > 0
+          ? `${quotasState.onlineHosts.length} 台在线电脑`
+          : "暂无在线电脑",
+    quotaAlertsEnabled ? `低额度预警 ≤ ${quotaWarnPct}%` : "预警已关闭",
+  ];
+  const quotaSummaryLine = quotaSummaryParts.join(" · ");
+  const statusLineParts = [
+    LINK_TEXT[link],
+    link === "online" && rtt != null ? `延迟 ${rtt} ms` : null,
+    onlineHostsCount > 0 ? `${onlineHostsCount} 台在线` : null,
+  ].filter(Boolean);
 
   return (
     <PageBackground>
@@ -89,62 +118,90 @@ export default function SettingsScreen() {
       >
         <PageTitle sub="让小羊更合你心意">设置</PageTitle>
 
-        {/* This phone: who it is, where it is connected, how the line is. */}
-        <View
-          style={{
+        {/* Crisp flat device & connection card (semantic mode, zero raw domain or heavy chrome). */}
+        <Pressable
+          accessibilityRole="button"
+          accessibilityLabel={`${deviceName ?? "这台手机"}，${serverMode.label}，${statusLineParts.join("，")}，点按管理连接`}
+          onPress={() => setConfirm(true)}
+          style={({ pressed }) => ({
             marginTop: space.lg,
-            borderRadius: radius.xl,
-            shadowColor: p.shadow,
-            shadowOpacity: p.dark ? 0.3 : 0.16,
-            shadowRadius: 18,
-            shadowOffset: { width: 0, height: 8 },
-            elevation: p.dark ? 0 : 3,
-            backgroundColor: p.surface,
-          }}
+            borderRadius: radius.card,
+            borderWidth: 1,
+            borderColor: p.divider,
+            backgroundColor: pressed ? p.surface3 : p.surface,
+            padding: space.md,
+            flexDirection: "row",
+            alignItems: "center",
+            gap: space.md,
+          })}
         >
-          <LinearGradient
-            colors={[p.accentContainer, p.lavenderContainer]}
-            start={{ x: 0, y: 0 }}
-            end={{ x: 1, y: 1 }}
-            style={{ borderRadius: radius.xl, padding: space.lg, flexDirection: "row", alignItems: "center", gap: space.lg, overflow: "hidden" }}
+          <View
+            style={{
+              width: 56,
+              height: 56,
+              flexShrink: 0,
+              borderRadius: 28,
+              backgroundColor: p.surface2,
+              borderWidth: 1,
+              borderColor: p.divider,
+              alignItems: "center",
+              justifyContent: "center",
+              overflow: "hidden",
+            }}
           >
-            <View style={{ width: 84, height: 84, flexShrink: 0, borderRadius: 42, backgroundColor: p.surface, padding: 3 }}>
-              {link === "online" || demo ? (
-                <Image source={PORTRAIT} style={{ width: 78, height: 78, borderRadius: 39 }} accessibilityLabel="小羊" />
-              ) : (
-                <View style={{ width: 78, height: 78, borderRadius: 39, alignItems: "center", justifyContent: "center", backgroundColor: p.surface2 }}>
-                  <Mascot mood="sleepy" size={62} />
-                </View>
-              )}
-            </View>
-            <View style={{ flex: 1, minWidth: 0, gap: 5, paddingRight: 34 }}>
-              <Text numberOfLines={1} style={{ fontFamily: fonts.cute, fontSize: 21, lineHeight: 28, color: p.ink }}>
-                {deviceName ?? "这台手机"}
-              </Text>
-              <Text numberOfLines={1} style={{ color: p.muted, fontSize: 12.5, fontFamily: demo ? fonts.body : fonts.mono }}>
-                {demo ? "演示模式" : (server ?? "").replace(/^https?:\/\//, "")}
-              </Text>
+            {link === "online" || demo ? (
+              <Image source={PORTRAIT} style={{ width: 54, height: 54, borderRadius: 27 }} accessibilityLabel="小羊" />
+            ) : (
+              <Mascot mood="sleepy" size={44} />
+            )}
+          </View>
+          <View style={{ flex: 1, minWidth: 0, gap: 6 }}>
+            <Text numberOfLines={1} style={{ fontFamily: fonts.bodyBold, fontSize: 17, lineHeight: 22, color: p.ink }}>
+              {deviceName ?? "这台手机"}
+            </Text>
+            <View style={{ flexDirection: "row", alignItems: "center", flexWrap: "wrap", gap: 6 }}>
+              <View
+                style={{
+                  flexDirection: "row",
+                  alignItems: "center",
+                  gap: 4,
+                  backgroundColor: p.surface2,
+                  borderWidth: 1,
+                  borderColor: p.divider,
+                  borderRadius: radius.pill,
+                  paddingHorizontal: 8,
+                  paddingVertical: 3,
+                }}
+              >
+                <MaterialCommunityIcons name={serverMode.icon} size={12.5} color={p.accentText} />
+                <Text style={{ color: p.ink, fontSize: 11.5, fontFamily: fonts.bodySemi }}>{serverMode.label}</Text>
+              </View>
               <View
                 accessibilityLabel={`连接状态：${LINK_TEXT[link]}`}
-                style={{ alignSelf: "flex-start", marginTop: 3, flexDirection: "row", alignItems: "center", gap: 6, backgroundColor: p.surface, borderRadius: radius.pill, paddingHorizontal: 11, paddingVertical: 5 }}
+                style={{
+                  flexDirection: "row",
+                  alignItems: "center",
+                  gap: 5,
+                  backgroundColor: p.surface2,
+                  borderWidth: 1,
+                  borderColor: p.divider,
+                  borderRadius: radius.pill,
+                  paddingHorizontal: 8,
+                  paddingVertical: 3,
+                }}
               >
-                <View style={{ width: 8, height: 8, borderRadius: 4, backgroundColor: linkColor }} />
-                <Text style={{ color: p.ink, fontSize: 12.5, fontFamily: fonts.bodySemi }}>
-                  {LINK_TEXT[link]}
-                  {link === "online" && rtt != null ? ` · 延迟 ${rtt} ms` : ""}
+                <View style={{ width: 7, height: 7, borderRadius: 4, backgroundColor: linkColor }} />
+                <Text numberOfLines={1} style={{ color: p.muted, fontSize: 11.5, fontFamily: fonts.mono }}>
+                  {statusLineParts.join(" · ")}
                 </Text>
               </View>
             </View>
-            <View pointerEvents="none" style={{ position: "absolute", right: 16, top: 12, transform: [{ rotate: "16deg" }] }}>
-              <Bow size={46} />
-            </View>
-          </LinearGradient>
-        </View>
+          </View>
+          <MaterialCommunityIcons name="chevron-right" size={20} color={p.faint} />
+        </Pressable>
 
         <SectionHeader title="外观" />
         <Card style={{ paddingVertical: space.xs }}>
-          <MobileUiV3Row />
-          <Divider />
           <Row icon="theme-light-dark" title="明暗模式" sub="浅色、深色，或跟随系统（不改字体）">
             <ThemeChoice />
           </Row>
@@ -152,6 +209,37 @@ export default function SettingsScreen() {
           <ColorThemePickerRow />
           <Divider />
           <DisplaySettingsEntryRow />
+        </Card>
+
+        <SectionHeader title="订阅与额度" />
+        <Card style={{ paddingVertical: space.xs }}>
+          <Row
+            icon="gauge"
+            title="订阅与额度"
+            sub={quotaSummaryLine}
+            right={
+              quotaAlertCount > 0 ? (
+                <View style={{ flexDirection: "row", alignItems: "center", gap: 6 }}>
+                  <View
+                    style={{
+                      backgroundColor: p.errorContainer,
+                      borderWidth: 1,
+                      borderColor: p.errorBorder,
+                      borderRadius: radius.pill,
+                      paddingHorizontal: 8,
+                      paddingVertical: 2,
+                    }}
+                  >
+                    <Text style={{ fontFamily: fonts.bodyBold, fontSize: 11, color: p.error }}>
+                      {quotaAlertCount} 项预警
+                    </Text>
+                  </View>
+                  <MaterialCommunityIcons name="chevron-right" size={22} color={p.faint} />
+                </View>
+              ) : undefined
+            }
+            onPress={() => setQuotasOpen(true)}
+          />
         </Card>
 
         <SectionHeader title="助理提醒" />
@@ -234,15 +322,19 @@ export default function SettingsScreen() {
           />
         </Card>
 
-        <View style={{ alignItems: "center", gap: 6, paddingTop: space.xxxl }}>
-          <Bow size={24} />
+        <SectionHeader title="实验室" />
+        <Card style={{ paddingVertical: space.xs }}>
+          <MobileUiV3Row />
+        </Card>
+
+        <View style={{ alignItems: "center", gap: 6, paddingTop: space.xxl }}>
           <View style={{ flexDirection: "row", alignItems: "center", gap: space.md }}>
-            <View style={{ width: 44, height: 1, backgroundColor: p.divider }} />
-            <Text style={{ fontFamily: fonts.cute, fontSize: 18, color: p.accentText }}>Herdr Pocket</Text>
-            <View style={{ width: 44, height: 1, backgroundColor: p.divider }} />
+            <View style={{ width: 36, height: 1, backgroundColor: p.divider }} />
+            <Text style={{ fontFamily: fonts.bodyBold, fontSize: 14, color: p.muted }}>Herdr Pocket</Text>
+            <View style={{ width: 36, height: 1, backgroundColor: p.divider }} />
           </View>
-          <Text style={{ color: p.faint, fontSize: 12.5 }}>
-            版本 {currentVersion()} · 协议 v{PROTOCOL_VERSION}
+          <Text style={{ color: p.faint, fontSize: 12, fontFamily: fonts.mono }}>
+            v{currentVersion()} · 协议 v{PROTOCOL_VERSION}
           </Text>
         </View>
       </ScrollView>
@@ -260,6 +352,7 @@ export default function SettingsScreen() {
       {/* A save made on a config screen just closed, or another phone's change. */}
       <ConfigSnackbar message={null} onDismiss={() => undefined} />
       <HostToolsSheet visible={hostToolsOpen} onDismiss={() => setHostToolsOpen(false)} />
+      <MobileQuotasModal visible={quotasOpen} onDismiss={() => setQuotasOpen(false)} state={quotasState} />
     </PageBackground>
   );
 }
@@ -753,15 +846,23 @@ function ThemeTile({ mode, label, selected, onPress }: { mode: ThemeMode; label:
   const dark = { bg: dp.page, bar: dp.primary, line: dp.divider, icon: dp.accentText };
   const half = (c: typeof light, icon: IconName | null) => (
     <View style={{ flex: 1, backgroundColor: c.bg, padding: 5, gap: 4, alignItems: "center" }}>
-      <View style={{ alignSelf: "stretch", height: 5, borderRadius: 3, backgroundColor: c.bar }} />
-      <View style={{ alignSelf: "stretch", height: 4, borderRadius: 2, backgroundColor: c.line }} />
-      <View style={{ flex: 1, justifyContent: "center" }}>{icon ? <MaterialCommunityIcons name={icon} size={16} color={c.icon} /> : null}</View>
+      <View style={{ alignSelf: "stretch", height: 4, borderRadius: 2, backgroundColor: c.bar }} />
+      <View style={{ alignSelf: "stretch", height: 3, borderRadius: 2, backgroundColor: c.line }} />
+      <View style={{ flex: 1, justifyContent: "center" }}>{icon ? <MaterialCommunityIcons name={icon} size={15} color={c.icon} /> : null}</View>
     </View>
   );
   return (
     <Pressable accessibilityRole="radio" accessibilityState={{ checked: selected }} accessibilityLabel={`主题：${label}`} onPress={onPress} style={{ alignItems: "center", gap: 6 }}>
-      <View style={{ padding: 3, borderRadius: 15, borderWidth: 2, borderColor: selected ? p.primary : "transparent" }}>
-        <View style={{ width: 50, height: 72, borderRadius: 10, overflow: "hidden", flexDirection: "row", borderWidth: 1, borderColor: p.divider }}>
+      <View
+        style={{
+          padding: 3,
+          borderRadius: 14,
+          borderWidth: 1.5,
+          borderColor: selected ? p.primary : p.divider,
+          backgroundColor: selected ? p.accentContainer : p.surface2,
+        }}
+      >
+        <View style={{ width: 52, height: 70, borderRadius: 10, overflow: "hidden", flexDirection: "row", borderWidth: 1, borderColor: p.lineSoft }}>
           {mode === "system" ? (
             <>
               {half(light, "white-balance-sunny")}
@@ -774,12 +875,26 @@ function ThemeTile({ mode, label, selected, onPress }: { mode: ThemeMode; label:
           )}
         </View>
         {selected ? (
-          <View style={{ position: "absolute", right: -5, bottom: -5, width: 20, height: 20, borderRadius: 10, backgroundColor: p.primary, alignItems: "center", justifyContent: "center", borderWidth: 2, borderColor: p.surface }}>
-            <MaterialCommunityIcons name="check" size={12} color={p.onPrimary} />
+          <View
+            style={{
+              position: "absolute",
+              right: -4,
+              bottom: -4,
+              width: 16,
+              height: 16,
+              borderRadius: 8,
+              backgroundColor: p.primary,
+              alignItems: "center",
+              justifyContent: "center",
+              borderWidth: 1.5,
+              borderColor: p.surface,
+            }}
+          >
+            <MaterialCommunityIcons name="check" size={10} color={p.onPrimary} />
           </View>
         ) : null}
       </View>
-      <Text style={{ fontSize: 12.5, fontFamily: selected ? fonts.bodyBold : fonts.body, color: selected ? p.ink : p.muted }}>{label}</Text>
+      <Text style={{ fontSize: 12, fontFamily: selected ? fonts.bodyBold : fonts.body, color: selected ? p.ink : p.muted }}>{label}</Text>
     </Pressable>
   );
 }

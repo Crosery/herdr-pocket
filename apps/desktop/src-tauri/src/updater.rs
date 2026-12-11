@@ -441,6 +441,344 @@ log "done"
 "#
 }
 
+/// Detached Linux updater helper script (POSIX `/bin/sh` & `dash` compatible).
+///
+/// Mirrors the macOS #24 updater rigor for Linux AppImage and non-AppImage launches (#44):
+/// 1. Persistent UTC-timestamped log file (`updates/apply-update-linux.log`) capturing all phases
+///    and early-exit child stderr/stdout (never silently discarded to `/dev/null`).
+/// 2. Atomic single-flight lockdir (`mkdir`) with stale dead-PID/empty-lock recovery and `trap`
+///    cleanup of lockdir and temp files.
+/// 3. Wait for `OLD_PID` graceful exit with `SIGTERM` -> `SIGKILL` escalation; hard-abort with
+///    `FATAL` if `OLD_PID` survives `SIGKILL` without overwriting `DST_IMG`.
+/// 4. Atomic AppImage replacement (`mv -f`) with cross-filesystem sibling temp copy + `chmod +x`
+///    + atomic rename fallback; non-AppImage mode (`DST_IMG=""`) skips overwrite and launches
+///    `NEW_IMG` only after `OLD_PID` exits.
+/// 5. Early-exit launch probe with automatic one-shot `APPIMAGE_EXTRACT_AND_RUN=1` FUSE fallback
+///    retry when direct AppImage launch exits rapidly with non-zero status.
+/// 6. Injection-safe custom `HERDR_POCKET_DESKTOP_LAUNCHER` support (regular executable file
+///    check + direct quoted exec, never `eval` or `sh -c`).
+pub fn linux_apply_update_script() -> &'static str {
+    r#"#!/bin/sh
+# Detached Linux updater helper script (POSIX sh / dash compatible).
+#
+# Positional arguments:
+#   $1 = OLD_PID   - PID of the exiting Herdr Pocket process
+#   $2 = NEW_IMG   - path to the verified newly downloaded AppImage / executable
+#   $3 = DST_IMG   - target AppImage path to replace atomically (empty for non-AppImage mode)
+#   $4 = LOG_FILE  - persistent UTC log path (default: <script_dir>/apply-update-linux.log)
+#   $5 = LOCK_DIR  - exclusive single-flight lockdir path (default: <script_dir>/apply-update-linux.lock)
+#
+# Optional environment variables:
+#   HERDR_POCKET_DESKTOP_LAUNCHER   - custom executable launcher file path (quoted direct exec, never eval)
+#   HERDR_UPDATE_GRACE_TICKS        - 0.1s ticks to wait for graceful OLD_PID exit (default: 100 = 10s)
+#   HERDR_UPDATE_TERM_TICKS         - 0.1s ticks to wait after SIGTERM (default: 50 = 5s)
+#   HERDR_UPDATE_KILL_TICKS         - 0.1s ticks to wait after SIGKILL (default: 30 = 3s)
+#   HERDR_UPDATE_SETTLE_SECS        - brief post-exit settle delay before replace/launch (default: 0.2)
+#   HERDR_POCKET_LAUNCH_PROBE_TICKS - 0.1s ticks to probe child for immediate non-zero exit (default: 15 = 1.5s)
+#   HERDR_POCKET_LAUNCH_PROBE_MS    - alternative probe duration in milliseconds when *_TICKS is unset
+#   HERDR_UPDATE_MV_BIN             - override mv command (for cross-filesystem fallback testing)
+set -u
+
+OLD_PID="${1:-}"
+NEW_IMG="${2:-}"
+DST_IMG="${3:-}"
+LOG_FILE="${4:-}"
+LOCK_DIR="${5:-}"
+
+SCRIPT_DIR=$(dirname "$0")
+[ -z "$LOG_FILE" ] && LOG_FILE="${SCRIPT_DIR}/apply-update-linux.log"
+[ -z "$LOCK_DIR" ] && LOCK_DIR="${SCRIPT_DIR}/apply-update-linux.lock"
+
+mkdir -p "$(dirname "$LOG_FILE")" "$(dirname "$LOCK_DIR")" 2>/dev/null || true
+
+MV_BIN="${HERDR_UPDATE_MV_BIN:-mv}"
+GRACE_TICKS="${HERDR_UPDATE_GRACE_TICKS:-100}"
+TERM_TICKS="${HERDR_UPDATE_TERM_TICKS:-50}"
+KILL_TICKS="${HERDR_UPDATE_KILL_TICKS:-30}"
+SETTLE_SECS="${HERDR_UPDATE_SETTLE_SECS:-0.2}"
+
+if [ -n "${HERDR_POCKET_LAUNCH_PROBE_TICKS:-}" ]; then
+  PROBE_TICKS="$HERDR_POCKET_LAUNCH_PROBE_TICKS"
+elif [ -n "${HERDR_POCKET_LAUNCH_PROBE_MS:-}" ]; then
+  case "$HERDR_POCKET_LAUNCH_PROBE_MS" in
+    ''|*[!0-9]*) PROBE_TICKS=15 ;;
+    *) PROBE_TICKS=$(( (HERDR_POCKET_LAUNCH_PROBE_MS + 99) / 100 )) ;;
+  esac
+else
+  PROBE_TICKS=15
+fi
+
+case "$GRACE_TICKS" in ''|*[!0-9]*) GRACE_TICKS=100 ;; esac
+case "$TERM_TICKS" in ''|*[!0-9]*) TERM_TICKS=50 ;; esac
+case "$KILL_TICKS" in ''|*[!0-9]*) KILL_TICKS=30 ;; esac
+case "$PROBE_TICKS" in ''|*[!0-9]*) PROBE_TICKS=15 ;; esac
+
+SELF_PID="$$"
+DST_TMP=""
+PROBE_LOG=""
+LAST_CHILD_RC=0
+HOLDER=""
+
+log() {
+  printf '%s [apply-update-linux pid=%s] %s\n' \
+    "$(date -u '+%Y-%m-%dT%H:%M:%SZ' 2>/dev/null || echo now)" \
+    "$SELF_PID" \
+    "$*" >> "$LOG_FILE" 2>/dev/null || true
+}
+
+is_positive_pid() {
+  case "${1:-}" in
+    ''|*[!0-9]*|0*) return 1 ;;
+  esac
+  [ "${#1}" -le 10 ] && [ "$1" -gt 1 ]
+}
+
+acquire_lock() {
+  if mkdir "$LOCK_DIR" 2>/dev/null; then
+    printf '%s\n' "$SELF_PID" > "${LOCK_DIR}/pid" 2>/dev/null || true
+    return 0
+  fi
+
+  HOLDER=""
+  if [ -f "${LOCK_DIR}/pid" ]; then
+    HOLDER=$(tr -d '[:space:]' < "${LOCK_DIR}/pid" 2>/dev/null || true)
+  fi
+  if [ -z "$HOLDER" ]; then
+    sleep 0.1
+    if [ -f "${LOCK_DIR}/pid" ]; then
+      HOLDER=$(tr -d '[:space:]' < "${LOCK_DIR}/pid" 2>/dev/null || true)
+    fi
+  fi
+
+  if is_positive_pid "$HOLDER" && kill -0 "$HOLDER" 2>/dev/null; then
+    return 1
+  fi
+
+  log "lock: reclaiming stale lock (holder=${HOLDER:-empty})"
+  rm -rf "$LOCK_DIR" 2>/dev/null || true
+  if mkdir "$LOCK_DIR" 2>/dev/null; then
+    printf '%s\n' "$SELF_PID" > "${LOCK_DIR}/pid" 2>/dev/null || true
+    return 0
+  fi
+  if [ -f "${LOCK_DIR}/pid" ]; then
+    HOLDER=$(tr -d '[:space:]' < "${LOCK_DIR}/pid" 2>/dev/null || true)
+  fi
+  return 1
+}
+
+if ! acquire_lock; then
+  log "another updater instance is active (holder=${HOLDER:-unknown}); exiting cleanly"
+  exit 0
+fi
+
+cleanup() {
+  [ -n "$PROBE_LOG" ] && rm -f "$PROBE_LOG" 2>/dev/null || true
+  [ -n "$DST_TMP" ] && rm -f "$DST_TMP" 2>/dev/null || true
+  rm -rf "$LOCK_DIR" 2>/dev/null || true
+}
+trap cleanup EXIT
+trap 'cleanup; exit 130' INT
+trap 'cleanup; exit 143' TERM
+trap 'cleanup; exit 129' HUP
+
+log "start old_pid=${OLD_PID} new_img=${NEW_IMG} dst_img=${DST_IMG:-<none>}"
+log "lock acquired dir=${LOCK_DIR}"
+
+pid_alive() {
+  _p="${1:-}"
+  is_positive_pid "$_p" && [ "$_p" -ne "$SELF_PID" ] && kill -0 "$_p" 2>/dev/null
+}
+
+wait_for_pid_exit() {
+  _max_ticks="$1"
+  _p="$2"
+  _i=0
+  while [ "$_i" -lt "$_max_ticks" ]; do
+    pid_alive "$_p" || return 0
+    sleep 0.1
+    _i=$((_i + 1))
+  done
+  pid_alive "$_p" && return 1
+  return 0
+}
+
+if pid_alive "$OLD_PID"; then
+  log "waiting old pid=${OLD_PID} graceful exit (ticks=${GRACE_TICKS})"
+  if ! wait_for_pid_exit "$GRACE_TICKS" "$OLD_PID"; then
+    log "waiting old pid=${OLD_PID} still alive after grace window; sending SIGTERM"
+    kill -TERM "$OLD_PID" 2>/dev/null || true
+    if ! wait_for_pid_exit "$TERM_TICKS" "$OLD_PID"; then
+      log "waiting old pid=${OLD_PID} ignored SIGTERM; sending SIGKILL"
+      kill -KILL "$OLD_PID" 2>/dev/null || true
+      wait_for_pid_exit "$KILL_TICKS" "$OLD_PID" || true
+    fi
+  fi
+fi
+
+if pid_alive "$OLD_PID"; then
+  log "FATAL: old_pid=${OLD_PID} survived SIGKILL; aborting without overwriting target"
+  exit 1
+fi
+
+sleep "$SETTLE_SECS"
+
+if [ -z "$NEW_IMG" ] || [ ! -f "$NEW_IMG" ]; then
+  log "FATAL: staged image missing at ${NEW_IMG:-<empty>}"
+  exit 1
+fi
+
+LAUNCH_TARGET="$NEW_IMG"
+if [ -n "$DST_IMG" ]; then
+  DST_DIR=$(dirname "$DST_IMG")
+  mkdir -p "$DST_DIR" 2>>"$LOG_FILE" || true
+  NEW_REAL="$(cd "$(dirname "$NEW_IMG")" 2>/dev/null && pwd -P)/$(basename "$NEW_IMG")"
+  DST_REAL="$(cd "$DST_DIR" 2>/dev/null && pwd -P)/$(basename "$DST_IMG")"
+  if [ "$NEW_IMG" = "$DST_IMG" ] || [ "$NEW_REAL" = "$DST_REAL" ]; then
+    log "replace: new_img equals dst_img (${DST_IMG}); skipping move"
+    chmod +x "$DST_IMG" 2>>"$LOG_FILE" || true
+    log "chmod: ensured +x on ${DST_IMG}"
+    LAUNCH_TARGET="$DST_IMG"
+  elif "$MV_BIN" -f "$NEW_IMG" "$DST_IMG" 2>>"$LOG_FILE"; then
+    log "replace: atomic mv ${NEW_IMG} -> ${DST_IMG} succeeded"
+    chmod +x "$DST_IMG" 2>>"$LOG_FILE" || true
+    log "chmod: ensured +x on ${DST_IMG}"
+    LAUNCH_TARGET="$DST_IMG"
+  else
+    log "replace: direct mv failed; copying to sibling temp file for atomic swap"
+    DST_TMP="${DST_IMG}.updating.${SELF_PID}"
+    rm -f "$DST_TMP" 2>/dev/null || true
+    if (cp -p "$NEW_IMG" "$DST_TMP" 2>>"$LOG_FILE" || cp "$NEW_IMG" "$DST_TMP" 2>>"$LOG_FILE") \
+      && chmod +x "$DST_TMP" 2>>"$LOG_FILE" \
+      && "$MV_BIN" -f "$DST_TMP" "$DST_IMG" 2>>"$LOG_FILE"; then
+      DST_TMP=""
+      rm -f "$NEW_IMG" 2>/dev/null || true
+      chmod +x "$DST_IMG" 2>>"$LOG_FILE" || true
+      log "replace: cross-filesystem sibling copy + atomic mv -> ${DST_IMG} succeeded"
+      log "chmod: ensured +x on ${DST_IMG}"
+      LAUNCH_TARGET="$DST_IMG"
+    else
+      rm -f "$DST_TMP" 2>/dev/null || true
+      DST_TMP=""
+      log "replace: sibling fallback failed for ${DST_IMG}; preserving ${NEW_IMG} and falling back to staged image"
+      chmod +x "$NEW_IMG" 2>>"$LOG_FILE" || true
+      log "chmod: ensured +x on ${NEW_IMG}"
+      LAUNCH_TARGET="$NEW_IMG"
+    fi
+  fi
+else
+  log "replace: skipped (non-AppImage mode)"
+  chmod +x "$NEW_IMG" 2>>"$LOG_FILE" || true
+  log "chmod: ensured +x on ${NEW_IMG}"
+  LAUNCH_TARGET="$NEW_IMG"
+fi
+
+child_is_zombie() {
+  _stat=$(ps -o stat= -p "$1" 2>/dev/null | tr -d '[:space:]')
+  case "$_stat" in
+    Z*) return 0 ;;
+    *) return 1 ;;
+  esac
+}
+
+dump_probe_output() {
+  _rc="$1"
+  if [ -s "$PROBE_LOG" ]; then
+    log "probe: child output (rc=${_rc}):"
+    sed -n '1,200p' "$PROBE_LOG" >> "$LOG_FILE" 2>/dev/null || true
+  fi
+}
+
+launch_and_probe() {
+  _mode="$1"
+  shift
+  LAST_CHILD_RC=0
+  PROBE_LOG="${LOG_FILE}.probe.${SELF_PID}.${_mode}"
+  rm -f "$PROBE_LOG" 2>/dev/null || true
+
+  if [ "$_mode" = "fuse-fallback" ]; then
+    log "fuse-fallback: retrying with APPIMAGE_EXTRACT_AND_RUN=1 target=$1"
+    APPIMAGE_EXTRACT_AND_RUN=1 "$@" </dev/null >"$PROBE_LOG" 2>&1 &
+  else
+    log "launch: starting $1"
+    "$@" </dev/null >"$PROBE_LOG" 2>&1 &
+  fi
+  _child_pid=$!
+  log "probe: monitoring child pid=${_child_pid} (mode=${_mode} ticks=${PROBE_TICKS})"
+
+  _tick=0
+  _exited=0
+  while [ "$_tick" -lt "$PROBE_TICKS" ]; do
+    if ! kill -0 "$_child_pid" 2>/dev/null || child_is_zombie "$_child_pid"; then
+      _exited=1
+      break
+    fi
+    sleep 0.1
+    _tick=$((_tick + 1))
+  done
+
+  if [ "$_exited" -eq 0 ]; then
+    if ! kill -0 "$_child_pid" 2>/dev/null || child_is_zombie "$_child_pid"; then
+      _exited=1
+    fi
+  fi
+
+  if [ "$_exited" -eq 1 ]; then
+    _rc=0
+    wait "$_child_pid" 2>/dev/null || _rc=$?
+    LAST_CHILD_RC="$_rc"
+    if [ "$_rc" -eq 0 ]; then
+      log "probe: child pid=${_child_pid} exited cleanly (rc=0 mode=${_mode})"
+      rm -f "$PROBE_LOG" 2>/dev/null || true
+      PROBE_LOG=""
+      return 0
+    fi
+    log "probe: child pid=${_child_pid} exited early with rc=${_rc} (mode=${_mode})"
+    dump_probe_output "$_rc"
+    rm -f "$PROBE_LOG" 2>/dev/null || true
+    PROBE_LOG=""
+    return 1
+  fi
+
+  log "probe: child pid=${_child_pid} alive after probe window (mode=${_mode})"
+  rm -f "$PROBE_LOG" 2>/dev/null || true
+  PROBE_LOG=""
+  return 0
+}
+
+USE_LAUNCHER=0
+LAUNCHER="${HERDR_POCKET_DESKTOP_LAUNCHER:-}"
+if [ -n "$LAUNCHER" ]; then
+  if [ -f "$LAUNCHER" ] && [ -x "$LAUNCHER" ]; then
+    USE_LAUNCHER=1
+    log "launch: custom HERDR_POCKET_DESKTOP_LAUNCHER=${LAUNCHER} accepted"
+  else
+    log "WARN: ignoring invalid/non-executable HERDR_POCKET_DESKTOP_LAUNCHER=${LAUNCHER}; falling back to direct launch"
+  fi
+fi
+
+if [ "$USE_LAUNCHER" -eq 1 ]; then
+  if ! launch_and_probe direct "$LAUNCHER" "$LAUNCH_TARGET"; then
+    log "FATAL: custom launcher exited early with rc=${LAST_CHILD_RC}"
+    exit 1
+  fi
+else
+  if ! launch_and_probe direct "$LAUNCH_TARGET"; then
+    if [ "${APPIMAGE_EXTRACT_AND_RUN:-0}" != "1" ]; then
+      if ! launch_and_probe fuse-fallback "$LAUNCH_TARGET"; then
+        log "FATAL: launch failed even after APPIMAGE_EXTRACT_AND_RUN=1 fallback (rc=${LAST_CHILD_RC})"
+        exit 1
+      fi
+    else
+      log "FATAL: launch failed with APPIMAGE_EXTRACT_AND_RUN already enabled (rc=${LAST_CHILD_RC})"
+      exit 1
+    fi
+  fi
+fi
+
+log "done"
+"#
+}
+
 #[cfg(unix)]
 pub fn spawn_detached_shell_script(
     script_path: &Path,
@@ -1526,48 +1864,31 @@ pub fn update_restart_and_apply(app: AppHandle) -> Result<(), String> {
     #[cfg(all(not(target_os = "macos"), not(windows)))]
     {
         use std::os::unix::fs::PermissionsExt;
-        if let Some(current_appimage) = std::env::var_os("APPIMAGE").filter(|v| !v.is_empty()) {
-            let dir = updates_dir()?;
-            fs::create_dir_all(&dir).map_err(|e| format!("创建更新目录失败: {e}"))?;
-            let script_path = dir.join("apply-update-linux.sh");
-            let script = r#"#!/bin/sh
-OLD_PID="$1"
-NEW_IMG="$2"
-DST_IMG="$3"
-i=0
-while kill -0 "$OLD_PID" 2>/dev/null && [ "$i" -lt 120 ]; do
-  sleep 0.1
-  i=$((i + 1))
-done
-if mv -f "$NEW_IMG" "$DST_IMG" 2>/dev/null; then
-  chmod +x "$DST_IMG" 2>/dev/null || true
-  exec "$DST_IMG"
-fi
-exec "$NEW_IMG"
-"#;
-            fs::write(&script_path, script).map_err(|e| format!("写入更新脚本失败: {e}"))?;
-            fs::set_permissions(&script_path, fs::Permissions::from_mode(0o700))
-                .map_err(|e| format!("设置更新脚本权限失败: {e}"))?;
-            crate::mark_force_exit();
-            crate::on_quit(&app, "update");
-            let args = vec![
-                std::process::id().to_string(),
-                staged.staged_path.to_string_lossy().into_owned(),
-                PathBuf::from(current_appimage)
-                    .to_string_lossy()
-                    .into_owned(),
-            ];
-            spawn_detached_shell_script(&script_path, &args)?;
-        } else {
-            crate::mark_force_exit();
-            crate::on_quit(&app, "update");
-            Command::new(&staged.staged_path)
-                .stdin(Stdio::null())
-                .stdout(Stdio::null())
-                .stderr(Stdio::null())
-                .spawn()
-                .map_err(|e| format!("启动新版本 AppImage 失败: {e}"))?;
-        }
+        let dir = updates_dir()?;
+        fs::create_dir_all(&dir).map_err(|e| format!("创建更新目录失败: {e}"))?;
+        let script_path = dir.join("apply-update-linux.sh");
+        let log_path = dir.join("apply-update-linux.log");
+        let lock_path = dir.join("apply-update-linux.lock");
+        fs::write(&script_path, linux_apply_update_script())
+            .map_err(|e| format!("写入更新脚本失败: {e}"))?;
+        fs::set_permissions(&script_path, fs::Permissions::from_mode(0o700))
+            .map_err(|e| format!("设置更新脚本权限失败: {e}"))?;
+
+        crate::mark_force_exit();
+        crate::on_quit(&app, "update");
+
+        let dst_img = std::env::var_os("APPIMAGE")
+            .filter(|v| !v.is_empty())
+            .map(|v| PathBuf::from(v).to_string_lossy().into_owned())
+            .unwrap_or_default();
+        let args = vec![
+            std::process::id().to_string(),
+            staged.staged_path.to_string_lossy().into_owned(),
+            dst_img,
+            log_path.to_string_lossy().into_owned(),
+            lock_path.to_string_lossy().into_owned(),
+        ];
+        spawn_detached_shell_script(&script_path, &args)?;
     }
 
     apply_guard.disarm();
@@ -2194,5 +2515,776 @@ mod tests {
             &format!("https://pocket.example.com/v1/releases/download/v0.3.12-beta.10/{beta_asset}"),
             beta_asset
         ));
+    }
+
+    #[test]
+    fn linux_apply_update_script_enforces_hardening_invariants() {
+        let script = super::linux_apply_update_script();
+        assert!(script.starts_with("#!/bin/sh\n"));
+        assert!(script.contains("mkdir \"$LOCK_DIR\""));
+        assert!(script.contains("kill -TERM \"$OLD_PID\""));
+        assert!(script.contains("kill -KILL \"$OLD_PID\""));
+        assert!(script.contains("survived SIGKILL"));
+        assert!(script.contains("APPIMAGE_EXTRACT_AND_RUN=1"));
+        assert!(script.contains("HERDR_POCKET_DESKTOP_LAUNCHER"));
+        assert!(script.contains("date -u '+%Y-%m-%dT%H:%M:%SZ'"));
+        assert!(script.contains(".updating."));
+        assert!(script.contains("trap cleanup EXIT"));
+        assert!(
+            !script.contains("\neval ") && !script.contains(" eval "),
+            "linux updater script must NEVER use eval"
+        );
+        assert!(
+            !script.contains("sh -c"),
+            "linux updater script must NEVER shell out via sh -c"
+        );
+    }
+
+    #[cfg(unix)]
+    mod linux_updater_script_tests {
+        use super::super::linux_apply_update_script;
+        use std::fs;
+        use std::os::unix::fs::PermissionsExt;
+        use std::path::{Path, PathBuf};
+        use std::process::{Child, Command, Stdio};
+        use std::sync::atomic::{AtomicU64, Ordering};
+        use std::time::{Duration, Instant};
+
+        struct TempDir(PathBuf);
+        impl TempDir {
+            fn new(tag: &str) -> Self {
+                static SEQ: AtomicU64 = AtomicU64::new(1);
+                let n = SEQ.fetch_add(1, Ordering::Relaxed);
+                let dir = std::env::temp_dir().join(format!(
+                    "hp-linux-updater-test-{}-{}-{}",
+                    tag,
+                    std::process::id(),
+                    n
+                ));
+                let _ = fs::remove_dir_all(&dir);
+                fs::create_dir_all(&dir).expect("create temp dir");
+                Self(dir)
+            }
+            fn path(&self) -> &Path {
+                &self.0
+            }
+        }
+        impl Drop for TempDir {
+            fn drop(&mut self) {
+                let _ = fs::remove_dir_all(&self.0);
+            }
+        }
+
+        struct ChildGuard(Option<Child>);
+        impl ChildGuard {
+            fn new(c: Child) -> Self {
+                Self(Some(c))
+            }
+            fn pid(&self) -> u32 {
+                self.0.as_ref().map(|c| c.id()).unwrap_or(0)
+            }
+            fn reap_if_dead(&mut self) -> bool {
+                match self.0.as_mut() {
+                    Some(c) => matches!(c.try_wait(), Ok(Some(_))),
+                    None => true,
+                }
+            }
+        }
+        impl Drop for ChildGuard {
+            fn drop(&mut self) {
+                if let Some(mut c) = self.0.take() {
+                    let _ = c.kill();
+                    let _ = c.wait();
+                }
+            }
+        }
+
+        struct PidFileGuard(PathBuf);
+        impl Drop for PidFileGuard {
+            fn drop(&mut self) {
+                if let Ok(text) = fs::read_to_string(&self.0) {
+                    for line in text.lines() {
+                        if let Ok(pid) = line.trim().parse::<i32>() {
+                            if pid > 1 {
+                                unsafe {
+                                    libc::kill(pid, libc::SIGKILL);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        fn write_file(path: &Path, content: &str, mode: u32) {
+            if let Some(parent) = path.parent() {
+                fs::create_dir_all(parent).expect("create parent dirs");
+            }
+            fs::write(path, content).expect("write file");
+            fs::set_permissions(path, fs::Permissions::from_mode(mode)).expect("chmod");
+        }
+
+        fn wait_until(timeout: Duration, mut pred: impl FnMut() -> bool) -> bool {
+            let deadline = Instant::now() + timeout;
+            while Instant::now() < deadline {
+                if pred() {
+                    return true;
+                }
+                std::thread::sleep(Duration::from_millis(25));
+            }
+            pred()
+        }
+
+        #[test]
+        fn linux_updater_appimage_atomic_replace_writes_utc_log_and_cleans_lock() {
+            let tmp = TempDir::new("atomic-replace");
+            let script = tmp.path().join("apply-update-linux.sh");
+            let log = tmp.path().join("apply-update-linux.log");
+            let lock = tmp.path().join("apply-update-linux.lock");
+            let new_img = tmp.path().join("updates/herdr-pocket-0.3.19.AppImage");
+            let dst_img = tmp.path().join("apps/HerdrPocket.AppImage");
+            let events = tmp.path().join("events.log");
+            let child_pids = tmp.path().join("child.pids");
+            let _pid_guard = PidFileGuard(child_pids.clone());
+
+            write_file(&script, linux_apply_update_script(), 0o700);
+            write_file(&dst_img, "#!/bin/sh\necho OLD_VERSION\n", 0o755);
+            write_file(
+                &new_img,
+                &format!(
+                    "#!/bin/sh\necho \"$$\" >> \"{pids}\"\necho \"LAUNCHED_NEW $0\" >> \"{ev}\"\nsleep 5\n",
+                    pids = child_pids.display(),
+                    ev = events.display(),
+                ),
+                0o644,
+            );
+
+            let status = Command::new("/bin/sh")
+                .arg(&script)
+                .arg("999999")
+                .arg(&new_img)
+                .arg(&dst_img)
+                .arg(&log)
+                .arg(&lock)
+                .env_remove("HERDR_POCKET_DESKTOP_LAUNCHER")
+                .env_remove("APPIMAGE_EXTRACT_AND_RUN")
+                .env("HERDR_UPDATE_SETTLE_SECS", "0.02")
+                .env("HERDR_POCKET_LAUNCH_PROBE_TICKS", "3")
+                .status()
+                .expect("run linux updater");
+
+            let log_body = fs::read_to_string(&log).unwrap_or_default();
+            assert!(status.success(), "script failed: {status}\nlog:\n{log_body}");
+            assert!(!new_img.exists(), "staged image should be moved into dst");
+            assert!(dst_img.exists(), "dst AppImage must exist");
+            let dst_mode = fs::metadata(&dst_img).unwrap().permissions().mode();
+            assert_ne!(dst_mode & 0o111, 0, "dst AppImage must be executable");
+            let dst_body = fs::read_to_string(&dst_img).unwrap();
+            assert!(dst_body.contains("LAUNCHED_NEW"), "dst must contain new image");
+
+            let ev = fs::read_to_string(&events).unwrap_or_default();
+            assert!(
+                ev.contains(&format!("LAUNCHED_NEW {}", dst_img.display())),
+                "must launch replaced DST_IMG, got: {ev}"
+            );
+            assert!(!lock.exists(), "lockdir must be removed on exit");
+
+            // Check UTC timestamp format and required phase markers.
+            assert!(
+                log_body.lines().any(|l| {
+                    l.len() >= 20
+                        && &l[4..5] == "-"
+                        && &l[7..8] == "-"
+                        && &l[10..11] == "T"
+                        && &l[19..20] == "Z"
+                }),
+                "log must contain UTC ISO-8601 timestamps:\n{log_body}"
+            );
+            for phase in ["start ", "lock acquired", "replace:", "chmod:", "launch:", "probe:", "done"] {
+                assert!(
+                    log_body.contains(phase),
+                    "log missing phase `{phase}`:\n{log_body}"
+                );
+            }
+        }
+
+        #[test]
+        fn linux_updater_cross_fs_fallback_copies_to_sibling_preserves_exec_and_replaces_atomically() {
+            let tmp = TempDir::new("cross-fs");
+            let script = tmp.path().join("apply-update-linux.sh");
+            let log = tmp.path().join("apply-update-linux.log");
+            let lock = tmp.path().join("apply-update-linux.lock");
+            let new_img = tmp.path().join("stage_fs/herdr-pocket-new.AppImage");
+            let dst_img = tmp.path().join("target_fs/HerdrPocket.AppImage");
+            let events = tmp.path().join("events.log");
+            let mock_mv = tmp.path().join("mock-exdev-mv.sh");
+
+            // Simulate EXDEV whenever src and dst live in different directories,
+            // while allowing same-directory atomic rename (sibling .updating.<pid> -> dst).
+            write_file(
+                &mock_mv,
+                r#"#!/bin/sh
+if [ "$1" = "-f" ]; then shift; fi
+SRC_DIR=$(dirname "$1")
+DST_DIR=$(dirname "$2")
+if [ "$SRC_DIR" != "$DST_DIR" ]; then
+  echo "mv: cannot move '$1' to '$2': Invalid cross-device link" >&2
+  exit 1
+fi
+exec /bin/mv -f "$1" "$2"
+"#,
+                0o755,
+            );
+            write_file(&script, linux_apply_update_script(), 0o700);
+            write_file(&dst_img, "#!/bin/sh\necho OLD\n", 0o755);
+            write_file(
+                &new_img,
+                &format!(
+                    "#!/bin/sh\necho \"CROSS_FS_OK $0\" >> \"{}\"\nexit 0\n",
+                    events.display()
+                ),
+                0o644,
+            );
+
+            let status = Command::new("/bin/sh")
+                .arg(&script)
+                .arg("999999")
+                .arg(&new_img)
+                .arg(&dst_img)
+                .arg(&log)
+                .arg(&lock)
+                .env_remove("HERDR_POCKET_DESKTOP_LAUNCHER")
+                .env_remove("APPIMAGE_EXTRACT_AND_RUN")
+                .env("HERDR_UPDATE_MV_BIN", &mock_mv)
+                .env("HERDR_UPDATE_SETTLE_SECS", "0.02")
+                .env("HERDR_POCKET_LAUNCH_PROBE_TICKS", "3")
+                .status()
+                .expect("run cross-fs updater");
+
+            let log_body = fs::read_to_string(&log).unwrap_or_default();
+            assert!(status.success(), "cross-fs fallback failed:\n{log_body}");
+            assert!(!new_img.exists(), "staged NEW_IMG must be removed after atomic sibling rename");
+            assert!(dst_img.exists());
+            let mode = fs::metadata(&dst_img).unwrap().permissions().mode();
+            assert_ne!(mode & 0o111, 0, "executable bit must be set on replaced AppImage");
+            let dst_content = fs::read_to_string(&dst_img).unwrap();
+            assert!(dst_content.contains("CROSS_FS_OK"));
+            assert!(log_body.contains("cross-filesystem sibling copy + atomic mv"));
+
+            let leftover_tmp = fs::read_dir(dst_img.parent().unwrap())
+                .unwrap()
+                .flatten()
+                .any(|e| e.file_name().to_string_lossy().contains(".updating."));
+            assert!(!leftover_tmp, "no .updating temp files may remain");
+            assert!(!lock.exists());
+        }
+
+        #[test]
+        fn linux_updater_fuse_early_failure_triggers_extract_and_run_retry_and_logs_stderr() {
+            let tmp = TempDir::new("fuse-fallback");
+            let script = tmp.path().join("apply-update-linux.sh");
+            let log = tmp.path().join("apply-update-linux.log");
+            let lock = tmp.path().join("apply-update-linux.lock");
+            let new_img = tmp.path().join("updates/new.AppImage");
+            let dst_img = tmp.path().join("apps/HerdrPocket.AppImage");
+            let attempts = tmp.path().join("attempts.log");
+            let child_pids = tmp.path().join("child.pids");
+            let _pid_guard = PidFileGuard(child_pids.clone());
+
+            write_file(&script, linux_apply_update_script(), 0o700);
+            write_file(
+                &new_img,
+                &format!(
+                    r#"#!/bin/sh
+echo "ATTEMPT extract=${{APPIMAGE_EXTRACT_AND_RUN:-unset}}" >> "{attempts}"
+if [ "${{APPIMAGE_EXTRACT_AND_RUN:-0}}" != "1" ]; then
+  echo "dlopen(): error loading libfuse.so.2" >&2
+  echo "AppImages require FUSE to run." >&2
+  exit 127
+fi
+echo "$$" >> "{pids}"
+sleep 5
+"#,
+                    attempts = attempts.display(),
+                    pids = child_pids.display(),
+                ),
+                0o755,
+            );
+
+            let status = Command::new("/bin/sh")
+                .arg(&script)
+                .arg("999999")
+                .arg(&new_img)
+                .arg(&dst_img)
+                .arg(&log)
+                .arg(&lock)
+                .env_remove("HERDR_POCKET_DESKTOP_LAUNCHER")
+                .env_remove("APPIMAGE_EXTRACT_AND_RUN")
+                .env("HERDR_UPDATE_SETTLE_SECS", "0.02")
+                .env("HERDR_POCKET_LAUNCH_PROBE_TICKS", "4")
+                .status()
+                .expect("run fuse fallback test");
+
+            let log_body = fs::read_to_string(&log).unwrap_or_default();
+            assert!(status.success(), "FUSE fallback should succeed:\n{log_body}");
+            let att = fs::read_to_string(&attempts).unwrap_or_default();
+            let lines: Vec<&str> = att.lines().collect();
+            assert_eq!(
+                lines,
+                vec!["ATTEMPT extract=unset", "ATTEMPT extract=1"],
+                "must try direct first, then retry ONCE with APPIMAGE_EXTRACT_AND_RUN=1"
+            );
+            assert!(
+                log_body.contains("dlopen(): error loading libfuse.so.2"),
+                "captured child stderr must be written to log:\n{log_body}"
+            );
+            assert!(
+                log_body.contains("rc=127") && log_body.contains("fuse-fallback") && log_body.contains("done"),
+                "log must record rc=127, fuse-fallback retry, and done:\n{log_body}"
+            );
+            assert!(!lock.exists());
+        }
+
+        #[test]
+        fn linux_updater_fuse_fallback_failure_logs_fatal_and_exits_nonzero() {
+            let tmp = TempDir::new("fuse-both-fail");
+            let script = tmp.path().join("apply-update-linux.sh");
+            let log = tmp.path().join("apply-update-linux.log");
+            let lock = tmp.path().join("apply-update-linux.lock");
+            let new_img = tmp.path().join("new.AppImage");
+            let attempts = tmp.path().join("attempts.log");
+
+            write_file(&script, linux_apply_update_script(), 0o700);
+            write_file(
+                &new_img,
+                &format!(
+                    "#!/bin/sh\necho TRY >> \"{}\"\necho \"version GLIBC_2.38 not found\" >&2\nexit 1\n",
+                    attempts.display()
+                ),
+                0o755,
+            );
+
+            let status = Command::new("/bin/sh")
+                .arg(&script)
+                .arg("999999")
+                .arg(&new_img)
+                .arg("")
+                .arg(&log)
+                .arg(&lock)
+                .env_remove("HERDR_POCKET_DESKTOP_LAUNCHER")
+                .env_remove("APPIMAGE_EXTRACT_AND_RUN")
+                .env("HERDR_UPDATE_SETTLE_SECS", "0.02")
+                .env("HERDR_POCKET_LAUNCH_PROBE_TICKS", "4")
+                .status()
+                .expect("run double-fail test");
+
+            let log_body = fs::read_to_string(&log).unwrap_or_default();
+            assert!(!status.success(), "must fail non-zero when fallback also crashes");
+            assert_eq!(
+                fs::read_to_string(&attempts).unwrap_or_default().lines().count(),
+                2
+            );
+            assert!(log_body.contains("version GLIBC_2.38 not found"));
+            assert!(log_body.contains("FATAL:"));
+            assert!(!lock.exists());
+        }
+
+        #[test]
+        fn linux_updater_custom_launcher_executes_safely_and_rejects_shell_injection() {
+            let tmp = TempDir::new("custom-launcher");
+            let script = tmp.path().join("apply-update-linux.sh");
+            write_file(&script, linux_apply_update_script(), 0o700);
+
+            // (1) Valid executable launcher inside a directory with spaces.
+            let launcher = tmp.path().join("my launcher dir/custom-launch.sh");
+            let launcher_events = tmp.path().join("launcher-events.log");
+            let direct_events = tmp.path().join("direct-events.log");
+            let new_img_1 = tmp.path().join("img1.AppImage");
+            let log_1 = tmp.path().join("log1.log");
+            let lock_1 = tmp.path().join("lock1.lock");
+
+            write_file(
+                &launcher,
+                &format!(
+                    "#!/bin/sh\necho \"CUSTOM_LAUNCHER arg1=$1\" >> \"{}\"\nexit 0\n",
+                    launcher_events.display()
+                ),
+                0o755,
+            );
+            write_file(
+                &new_img_1,
+                &format!(
+                    "#!/bin/sh\necho \"DIRECT_CALLED\" >> \"{}\"\nexit 0\n",
+                    direct_events.display()
+                ),
+                0o755,
+            );
+
+            let st1 = Command::new("/bin/sh")
+                .arg(&script)
+                .arg("999999")
+                .arg(&new_img_1)
+                .arg("")
+                .arg(&log_1)
+                .arg(&lock_1)
+                .env("HERDR_POCKET_DESKTOP_LAUNCHER", &launcher)
+                .env("HERDR_UPDATE_SETTLE_SECS", "0.02")
+                .env("HERDR_POCKET_LAUNCH_PROBE_TICKS", "3")
+                .status()
+                .expect("run custom launcher");
+            assert!(st1.success(), "valid custom launcher failed");
+            let lev = fs::read_to_string(&launcher_events).unwrap_or_default();
+            assert!(
+                lev.contains(&format!("CUSTOM_LAUNCHER arg1={}", new_img_1.display())),
+                "custom launcher must receive target path safely, got: {lev}"
+            );
+            assert!(
+                !direct_events.exists(),
+                "direct target must not be separately executed when custom launcher succeeds"
+            );
+
+            // (2) Injection payloads must NEVER be executed and must safely fall back to direct launch.
+            let pwn_marker = tmp.path().join("pwned-marker");
+            let payloads = [
+                format!("; touch {} #", pwn_marker.display()),
+                format!("$(touch {})", pwn_marker.display()),
+                tmp.path().join("non-executable-file").to_string_lossy().into_owned(),
+            ];
+            write_file(&tmp.path().join("non-executable-file"), "#!/bin/sh\nexit 0\n", 0o644);
+
+            for (idx, payload) in payloads.iter().enumerate() {
+                let fallback_ev = tmp.path().join(format!("fallback-{idx}.log"));
+                let img = tmp.path().join(format!("img-inj-{idx}.AppImage"));
+                let log_i = tmp.path().join(format!("log-inj-{idx}.log"));
+                let lock_i = tmp.path().join(format!("lock-inj-{idx}.lock"));
+                write_file(
+                    &img,
+                    &format!("#!/bin/sh\necho FALLBACK_OK >> \"{}\"\nexit 0\n", fallback_ev.display()),
+                    0o755,
+                );
+                let st = Command::new("/bin/sh")
+                    .arg(&script)
+                    .arg("999999")
+                    .arg(&img)
+                    .arg("")
+                    .arg(&log_i)
+                    .arg(&lock_i)
+                    .env("HERDR_POCKET_DESKTOP_LAUNCHER", payload)
+                    .env("HERDR_UPDATE_SETTLE_SECS", "0.02")
+                    .env("HERDR_POCKET_LAUNCH_PROBE_TICKS", "3")
+                    .status()
+                    .expect("run injection test");
+                let lbody = fs::read_to_string(&log_i).unwrap_or_default();
+                assert!(st.success(), "safe fallback should succeed for payload `{payload}`:\n{lbody}");
+                assert!(
+                    !pwn_marker.exists(),
+                    "SECURITY VIOLATION: shell injection payload executed: `{payload}`"
+                );
+                assert!(
+                    lbody.contains("WARN: ignoring invalid/non-executable HERDR_POCKET_DESKTOP_LAUNCHER"),
+                    "log must warn about rejected launcher:\n{lbody}"
+                );
+                assert!(fs::read_to_string(&fallback_ev).unwrap_or_default().contains("FALLBACK_OK"));
+            }
+        }
+
+        #[test]
+        fn linux_updater_single_flight_lock_blocks_concurrent_storm_and_reclaims_stale_locks() {
+            let tmp = TempDir::new("lock-storm-stale");
+            let script = tmp.path().join("apply-update-linux.sh");
+            write_file(&script, linux_apply_update_script(), 0o700);
+
+            // (1) 6-way concurrent storm while a short-lived OLD_PID keeps the winner holding the lock.
+            let log = tmp.path().join("storm.log");
+            let lock = tmp.path().join("storm.lock");
+            let new_img = tmp.path().join("storm-new.AppImage");
+            let dst_img = tmp.path().join("storm-dst.AppImage");
+            let launches = tmp.path().join("storm-launches.log");
+
+            write_file(&dst_img, "#!/bin/sh\necho OLD\n", 0o755);
+            write_file(
+                &new_img,
+                &format!("#!/bin/sh\necho LAUNCH >> \"{}\"\nexit 0\n", launches.display()),
+                0o755,
+            );
+
+            let mut short_old = Command::new("/bin/sh")
+                .args(["-c", "sleep 0.35"])
+                .spawn()
+                .expect("spawn short old pid");
+            let old_pid = short_old.id();
+            let reaper = std::thread::spawn(move || {
+                let _ = short_old.wait();
+            });
+
+            let mut contenders = Vec::new();
+            for _ in 0..6 {
+                contenders.push(
+                    Command::new("/bin/sh")
+                        .arg(&script)
+                        .arg(old_pid.to_string())
+                        .arg(&new_img)
+                        .arg(&dst_img)
+                        .arg(&log)
+                        .arg(&lock)
+                        .env_remove("HERDR_POCKET_DESKTOP_LAUNCHER")
+                        .env("HERDR_UPDATE_GRACE_TICKS", "20")
+                        .env("HERDR_UPDATE_SETTLE_SECS", "0.05")
+                        .env("HERDR_POCKET_LAUNCH_PROBE_TICKS", "2")
+                        .spawn()
+                        .expect("spawn contender"),
+                );
+            }
+            for mut c in contenders {
+                let st = c.wait().expect("wait contender");
+                assert!(st.success(), "every contender must exit 0 cleanly");
+            }
+            reaper.join().unwrap();
+
+            let launch_count = fs::read_to_string(&launches)
+                .unwrap_or_default()
+                .lines()
+                .filter(|l| *l == "LAUNCH")
+                .count();
+            assert_eq!(launch_count, 1, "concurrent storm must launch EXACTLY ONCE");
+            assert!(!lock.exists());
+
+            // (2) Stale lock with dead PID is reclaimed cleanly.
+            let stale_log = tmp.path().join("stale.log");
+            let stale_lock = tmp.path().join("stale.lock");
+            let stale_img = tmp.path().join("stale-img.AppImage");
+            let stale_ev = tmp.path().join("stale-ev.log");
+            fs::create_dir_all(&stale_lock).unwrap();
+            fs::write(stale_lock.join("pid"), "999999\n").unwrap();
+            write_file(
+                &stale_img,
+                &format!("#!/bin/sh\necho STALE_RECLAIMED >> \"{}\"\nexit 0\n", stale_ev.display()),
+                0o755,
+            );
+            let st_dead = Command::new("/bin/sh")
+                .arg(&script)
+                .arg("999998")
+                .arg(&stale_img)
+                .arg("")
+                .arg(&stale_log)
+                .arg(&stale_lock)
+                .env_remove("HERDR_POCKET_DESKTOP_LAUNCHER")
+                .env("HERDR_UPDATE_SETTLE_SECS", "0.02")
+                .env("HERDR_POCKET_LAUNCH_PROBE_TICKS", "2")
+                .status()
+                .expect("run stale dead-pid reclaim");
+            let stale_body = fs::read_to_string(&stale_log).unwrap_or_default();
+            assert!(st_dead.success(), "stale dead-PID lock reclaim failed:\n{stale_body}");
+            assert!(stale_body.contains("reclaiming stale lock"));
+            assert!(fs::read_to_string(&stale_ev).unwrap_or_default().contains("STALE_RECLAIMED"));
+            assert!(!stale_lock.exists());
+
+            // (3) Live lock held by an active PID causes second instance to exit cleanly without launching.
+            let live_log = tmp.path().join("live.log");
+            let live_lock = tmp.path().join("live.lock");
+            let live_img = tmp.path().join("live-img.AppImage");
+            let live_ev = tmp.path().join("live-ev.log");
+            fs::create_dir_all(&live_lock).unwrap();
+            fs::write(live_lock.join("pid"), format!("{}\n", std::process::id())).unwrap();
+            write_file(
+                &live_img,
+                &format!("#!/bin/sh\necho SHOULD_NOT_RUN >> \"{}\"\nexit 0\n", live_ev.display()),
+                0o755,
+            );
+            let st_live = Command::new("/bin/sh")
+                .arg(&script)
+                .arg("999998")
+                .arg(&live_img)
+                .arg("")
+                .arg(&live_log)
+                .arg(&live_lock)
+                .env_remove("HERDR_POCKET_DESKTOP_LAUNCHER")
+                .env("HERDR_UPDATE_SETTLE_SECS", "0.02")
+                .env("HERDR_POCKET_LAUNCH_PROBE_TICKS", "2")
+                .status()
+                .expect("run live-lock contention");
+            assert!(st_live.success());
+            assert!(!live_ev.exists(), "contender must NOT launch while live lock is held");
+            assert!(live_lock.exists(), "contender must NOT delete active holder's lockdir");
+            assert!(
+                fs::read_to_string(&live_log)
+                    .unwrap_or_default()
+                    .contains("another updater instance is active")
+            );
+        }
+
+        #[test]
+        fn linux_updater_escalates_stubborn_old_pid_sigterm_to_sigkill_and_aborts_if_alive() {
+            let tmp = TempDir::new("sigterm-sigkill");
+            let script = tmp.path().join("apply-update-linux.sh");
+            write_file(&script, linux_apply_update_script(), 0o700);
+
+            // (1) Stubborn OLD_PID ignoring SIGTERM is killed via SIGKILL before replacement.
+            let log = tmp.path().join("stubborn.log");
+            let lock = tmp.path().join("stubborn.lock");
+            let new_img = tmp.path().join("new.AppImage");
+            let dst_img = tmp.path().join("dst.AppImage");
+            let events = tmp.path().join("events.log");
+
+            let old_proc = ChildGuard::new(
+                Command::new("/bin/sh")
+                    .args(["-c", "trap '' TERM; while true; do sleep 1; done"])
+                    .stdin(Stdio::null())
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null())
+                    .spawn()
+                    .expect("spawn stubborn old pid"),
+            );
+            std::thread::sleep(Duration::from_millis(120));
+            let old_pid = old_proc.pid();
+            let old_reaper = std::thread::spawn(move || {
+                let mut g = old_proc;
+                wait_until(Duration::from_secs(10), || g.reap_if_dead())
+            });
+
+            write_file(&dst_img, "#!/bin/sh\necho OLD_VER\n", 0o755);
+            write_file(
+                &new_img,
+                &format!(
+                    "#!/bin/sh\nif kill -0 \"{old_pid}\" 2>/dev/null; then echo ERR_OLD_ALIVE >> \"{ev}\"; exit 99; fi\necho NEW_OK >> \"{ev}\"\nexit 0\n",
+                    old_pid = old_pid,
+                    ev = events.display(),
+                ),
+                0o755,
+            );
+
+            let status = Command::new("/bin/sh")
+                .arg(&script)
+                .arg(old_pid.to_string())
+                .arg(&new_img)
+                .arg(&dst_img)
+                .arg(&log)
+                .arg(&lock)
+                .env_remove("HERDR_POCKET_DESKTOP_LAUNCHER")
+                .env("HERDR_UPDATE_GRACE_TICKS", "2")
+                .env("HERDR_UPDATE_TERM_TICKS", "3")
+                .env("HERDR_UPDATE_KILL_TICKS", "20")
+                .env("HERDR_UPDATE_SETTLE_SECS", "0.02")
+                .env("HERDR_POCKET_LAUNCH_PROBE_TICKS", "2")
+                .status()
+                .expect("run stubborn pid test");
+
+            let log_body = fs::read_to_string(&log).unwrap_or_default();
+            assert!(status.success(), "stubborn pid test failed:\n{log_body}");
+            assert!(old_reaper.join().unwrap(), "stubborn OLD_PID must be killed");
+            assert!(log_body.contains("sending SIGTERM") && log_body.contains("sending SIGKILL"));
+            let ev = fs::read_to_string(&events).unwrap_or_default();
+            assert!(ev.contains("NEW_OK") && !ev.contains("ERR_OLD_ALIVE"));
+            assert!(!lock.exists());
+
+            // (2) If OLD_PID still responds to `kill -0` after SIGKILL (simulated via unreaped child),
+            // script must log FATAL and abort non-zero WITHOUT overwriting DST_IMG!
+            let log2 = tmp.path().join("survive.log");
+            let lock2 = tmp.path().join("survive.lock");
+            let new_img2 = tmp.path().join("new2.AppImage");
+            let dst_img2 = tmp.path().join("dst2.AppImage");
+            let ev2 = tmp.path().join("ev2.log");
+            write_file(&dst_img2, "#!/bin/sh\necho ORIGINAL_UNTOUCHED\n", 0o755);
+            write_file(
+                &new_img2,
+                &format!("#!/bin/sh\necho SHOULD_NOT_LAUNCH >> \"{}\"\nexit 0\n", ev2.display()),
+                0o755,
+            );
+            let unreaped = ChildGuard::new(
+                Command::new("/bin/sh")
+                    .args(["-c", "sleep 30"])
+                    .stdin(Stdio::null())
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null())
+                    .spawn()
+                    .expect("spawn unreaped child"),
+            );
+            let unreaped_pid = unreaped.pid();
+            let st2 = Command::new("/bin/sh")
+                .arg(&script)
+                .arg(unreaped_pid.to_string())
+                .arg(&new_img2)
+                .arg(&dst_img2)
+                .arg(&log2)
+                .arg(&lock2)
+                .env_remove("HERDR_POCKET_DESKTOP_LAUNCHER")
+                .env("HERDR_UPDATE_GRACE_TICKS", "1")
+                .env("HERDR_UPDATE_TERM_TICKS", "1")
+                .env("HERDR_UPDATE_KILL_TICKS", "2")
+                .env("HERDR_UPDATE_SETTLE_SECS", "0.02")
+                .status()
+                .expect("run survive sigkill test");
+            drop(unreaped);
+
+            let log2_body = fs::read_to_string(&log2).unwrap_or_default();
+            assert!(!st2.success(), "must abort non-zero when OLD_PID survives SIGKILL");
+            assert!(log2_body.contains("FATAL:") && log2_body.contains("survived SIGKILL"));
+            assert!(
+                fs::read_to_string(&dst_img2).unwrap().contains("ORIGINAL_UNTOUCHED"),
+                "DST_IMG must NOT be overwritten when OLD_PID survives SIGKILL"
+            );
+            assert!(new_img2.exists(), "NEW_IMG must remain intact on abort");
+            assert!(!ev2.exists(), "must NOT launch when aborting");
+            assert!(!lock2.exists());
+        }
+
+        #[test]
+        fn linux_updater_non_appimage_mode_waits_for_old_pid_and_launches_without_overwrite() {
+            let tmp = TempDir::new("non-appimage");
+            let script = tmp.path().join("apply-update-linux.sh");
+            let log = tmp.path().join("non-appimage.log");
+            let lock = tmp.path().join("non-appimage.lock");
+            let new_img = tmp.path().join("updates/herdr-pocket-0.3.19.AppImage");
+            let events = tmp.path().join("events.log");
+
+            write_file(&script, linux_apply_update_script(), 0o700);
+
+            let mut old_proc = Command::new("/bin/sh")
+                .args(["-c", "sleep 0.25"])
+                .spawn()
+                .expect("spawn exiting old pid");
+            let old_pid = old_proc.id();
+            let reaper = std::thread::spawn(move || {
+                let _ = old_proc.wait();
+            });
+
+            write_file(
+                &new_img,
+                &format!(
+                    "#!/bin/sh\nif kill -0 \"{old_pid}\" 2>/dev/null; then echo ERR_RACED_BEFORE_EXIT >> \"{ev}\"; exit 98; fi\necho NON_APPIMAGE_LAUNCHED >> \"{ev}\"\nexit 0\n",
+                    old_pid = old_pid,
+                    ev = events.display(),
+                ),
+                0o644,
+            );
+
+            let status = Command::new("/bin/sh")
+                .arg(&script)
+                .arg(old_pid.to_string())
+                .arg(&new_img)
+                .arg("")
+                .arg(&log)
+                .arg(&lock)
+                .env_remove("HERDR_POCKET_DESKTOP_LAUNCHER")
+                .env("HERDR_UPDATE_GRACE_TICKS", "20")
+                .env("HERDR_UPDATE_SETTLE_SECS", "0.02")
+                .env("HERDR_POCKET_LAUNCH_PROBE_TICKS", "2")
+                .status()
+                .expect("run non-appimage mode");
+            reaper.join().unwrap();
+
+            let log_body = fs::read_to_string(&log).unwrap_or_default();
+            assert!(status.success(), "non-AppImage mode failed:\n{log_body}");
+            assert!(new_img.exists(), "NEW_IMG must NOT be deleted in non-AppImage mode");
+            let mode = fs::metadata(&new_img).unwrap().permissions().mode();
+            assert_ne!(mode & 0o111, 0, "NEW_IMG must be chmod +x in non-AppImage mode");
+            let ev = fs::read_to_string(&events).unwrap_or_default();
+            assert!(
+                ev.contains("NON_APPIMAGE_LAUNCHED") && !ev.contains("ERR_RACED_BEFORE_EXIT"),
+                "non-AppImage launch must wait for OLD_PID exit, got: {ev}"
+            );
+            assert!(log_body.contains("non-AppImage mode"));
+            assert!(!lock.exists());
+        }
     }
 }

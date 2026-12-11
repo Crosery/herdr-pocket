@@ -2659,6 +2659,29 @@ export interface AgentQuotaBar {
   note?: string;
   windowMinutes?: number;
   source?: string; // e.g. "agy" | "codex" | "claude" | "omp" | "pi" | "gemini"
+  hostId?: string;
+  hostName?: string;
+}
+
+export type HostSubscriptionAccountStatus =
+  | "ok"
+  | "no_quota_api"
+  | "needs_cli_upgrade"
+  | "expired"
+  | "error";
+
+export interface HostSubscriptionAccount {
+  id: string;
+  provider: string;
+  source: string;
+  account?: string;
+  plan?: string;
+  status: HostSubscriptionAccountStatus;
+  statusNote?: string;
+  balanceText?: string;
+  quotaCount: number;
+  hostId?: string;
+  hostName?: string;
 }
 
 export interface UsageTokenBreakdown {
@@ -2710,6 +2733,7 @@ export interface AgentUsageReport {
 
 export interface HostQuotasResult {
   quotas: AgentQuotaBar[];
+  accounts?: HostSubscriptionAccount[];
   updatedAt: number;
   sources: string[];
 }

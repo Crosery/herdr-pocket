@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { Activity, ArrowUpCircle, Check, Copy, Laptop, Monitor, Plus, QrCode, Radio, RefreshCw, Server, Smartphone, Trash2, Upload, X, Zap } from "lucide-react";
+import { Activity, ArrowUpCircle, Check, Cloud, Copy, Laptop, Monitor, Plus, QrCode, Radio, RefreshCw, Server, Smartphone, Trash2, Upload, Wifi, X, Zap } from "lucide-react";
 import { configKeySpec, type Device } from "@herdr-pocket/protocol";
 import { VendorIcon } from "../../components/MascotAndVendor";
 import { PocketBadge, PocketButton, PocketInput, PocketSelect, PocketSwitch, useToast } from "../../components/PocketUI";
@@ -40,7 +40,7 @@ import {
   type SidebarAgentGrouping,
   type SidebarStyleScheme,
 } from "../../lib/store";
-import { SidebarDeviceChip, SplitMatrixGlyph } from "../../shell/ShellSidebar";
+import { classifyServerMode, SidebarDeviceChip, SplitMatrixGlyph } from "../../shell/ShellSidebar";
 import type { AgentTopologyPlacement } from "../../shell/sidebarTopology";
 import { IS_MAC, SHORTCUTS, keyChips } from "../../shell/shortcuts";
 import { openSettingsFrame } from "../../shell/shellStore";
@@ -1190,6 +1190,14 @@ function DeviceRow({
   );
 }
 
+const RELAY_INSTALL_SCRIPT_URL =
+  "https://raw.githubusercontent.com/Crosery/herdr-pocket/main/scripts/install-relay.sh";
+const LAN_RELAY_CMD = `curl -fsSL ${RELAY_INSTALL_SCRIPT_URL} | sudo bash -s -- --port 7420`;
+const CF_QUICK_TUNNEL_CMD = `curl -fsSL ${RELAY_INSTALL_SCRIPT_URL} | sudo bash -s -- --tunnel quick`;
+const CF_FIXED_TUNNEL_CMD = `curl -fsSL ${RELAY_INSTALL_SCRIPT_URL} | sudo bash -s -- --tunnel <token> --domain pocket.example.com`;
+const SELF_HOSTED_RELAY_CMD = `curl -fsSL ${RELAY_INSTALL_SCRIPT_URL} | sudo bash -s -- --domain pocket.example.com`;
+const ACCESS_COPY_FEEDBACK_MS = 1_500;
+
 export function MachinesPane({
   onConnectRelay,
   onPairPhone,
@@ -1218,10 +1226,41 @@ export function MachinesPane({
   const [syncingSpaces, setSyncingSpaces] = useState<"sync" | "migrate" | null>(null);
   const [probingAll, setProbingAll] = useState(false);
   const [probingHostId, setProbingHostId] = useState<string | null>(null);
+  const [copiedAccessId, setCopiedAccessId] = useState<string | null>(null);
+  const copyTimerRef = useRef<number | null>(null);
   const hostUpgrades = hostUpgradeStore.use((s) => s.byHost);
   hostUpgradeStore.use((s) => s.tick);
   const status = linkLabel(link);
   const real = Boolean(server && !isMockServer(server));
+  const serverModeInfo = useMemo(() => classifyServerMode(server), [server]);
+
+  useEffect(() => {
+    return () => {
+      if (copyTimerRef.current !== null) {
+        window.clearTimeout(copyTimerRef.current);
+      }
+    };
+  }, []);
+
+  const copyAccessCommand = useCallback(
+    async (id: string, command: string, okText: string) => {
+      const ok = await copyToClipboard(command);
+      if (ok) {
+        setCopiedAccessId(id);
+        toast(okText);
+        if (copyTimerRef.current !== null) {
+          window.clearTimeout(copyTimerRef.current);
+        }
+        copyTimerRef.current = window.setTimeout(() => {
+          copyTimerRef.current = null;
+          setCopiedAccessId((cur) => (cur === id ? null : cur));
+        }, ACCESS_COPY_FEEDBACK_MS);
+      } else {
+        toast("复制失败，请手动复制", true);
+      }
+    },
+    [toast],
+  );
   const { desktop, mobile, desktopOnlineCount, mobileOnlineCount } = useMemo(
     () => partitionDevices(devices, { myId, localHostId }),
     [devices, myId, localHostId],
@@ -1497,13 +1536,177 @@ export function MachinesPane({
       <SetHeading>命令行与索引 Skill（可选）</SetHeading>
       <HrpCliSection />
 
+      <SetHeading>服务接入模式</SetHeading>
+      <div className="sf-access-modes" data-active-mode={serverModeInfo.mode}>
+        <div
+          className={`sf-access-card${serverModeInfo.mode === "lan" ? " is-active" : ""}`}
+          data-access-mode="lan"
+        >
+          <div className="sf-access-card-head">
+            <div className="sf-access-card-title">
+              <span className="sf-access-icon is-lan" aria-hidden>
+                <Wifi size={15} />
+              </span>
+              <span className="truncate">局域网当服务器</span>
+            </div>
+            {serverModeInfo.mode === "lan" ? <PocketBadge tone="mint">当前模式</PocketBadge> : null}
+          </div>
+          <p className="sf-access-desc">
+            本机或局域网电脑直接运行中继，低延迟零公网依赖（默认端口 <span className="mono">7420</span>）。
+          </p>
+          <div className="sf-access-cmd-list">
+            <div className="sf-access-cmd" title={LAN_RELAY_CMD}>
+              <div className="sf-access-cmd-text">
+                <span className="sf-access-cmd-label">纯 HTTP 局域网启动</span>
+                <code className="mono">install-relay.sh --port 7420</code>
+              </div>
+              <button
+                type="button"
+                className={`sf-access-cmd-copy${copiedAccessId === "lan-cmd" ? " is-copied" : ""}`}
+                aria-label="复制局域网中继启动命令"
+                title="复制完整启动命令"
+                onClick={() => void copyAccessCommand("lan-cmd", LAN_RELAY_CMD, "局域网中继启动命令已复制")}
+              >
+                {copiedAccessId === "lan-cmd" ? <Check size={12} /> : <Copy size={12} />}
+              </button>
+            </div>
+          </div>
+          <div className="sf-access-hint mono truncate" title="http://<本机局域网IP>:7420">
+            地址格式：http://&lt;本机局域网IP&gt;:7420
+          </div>
+          <div className="sf-access-actions">
+            <PocketButton
+              size="sm"
+              variant="soft"
+              onClick={() => void copyAccessCommand("lan-btn", LAN_RELAY_CMD, "局域网中继启动命令已复制")}
+            >
+              {copiedAccessId === "lan-btn" ? <Check size={13} /> : <Copy size={13} />}
+              <span>{copiedAccessId === "lan-btn" ? "已复制" : "复制启动命令"}</span>
+            </PocketButton>
+            <PocketButton size="sm" variant="ghost" onClick={onConnectRelay}>
+              <span>切换局域网地址</span>
+            </PocketButton>
+          </div>
+        </div>
+
+        <div
+          className={`sf-access-card${serverModeInfo.mode === "cloudflare" ? " is-active" : ""}`}
+          data-access-mode="cloudflare"
+        >
+          <div className="sf-access-card-head">
+            <div className="sf-access-card-title">
+              <span className="sf-access-icon is-cloudflare" aria-hidden>
+                <Cloud size={15} />
+              </span>
+              <span className="truncate">Cloudflare 快速公网</span>
+            </div>
+            {serverModeInfo.mode === "cloudflare" ? <PocketBadge tone="mint">当前模式</PocketBadge> : null}
+          </div>
+          <p className="sf-access-desc">
+            无需公网 IP 与路由器端口映射，穿透外网随时连回电脑。
+          </p>
+          <div className="sf-access-cmd-list">
+            <div className="sf-access-cmd" title={CF_QUICK_TUNNEL_CMD}>
+              <div className="sf-access-cmd-text">
+                <span className="sf-access-cmd-label">临时公网隧道</span>
+                <code className="mono">--tunnel quick</code>
+              </div>
+              <button
+                type="button"
+                className={`sf-access-cmd-copy${copiedAccessId === "cf-quick" ? " is-copied" : ""}`}
+                aria-label="复制 Cloudflare 临时公网隧道命令"
+                title="复制临时公网隧道命令"
+                onClick={() => void copyAccessCommand("cf-quick", CF_QUICK_TUNNEL_CMD, "临时公网隧道命令已复制")}
+              >
+                {copiedAccessId === "cf-quick" ? <Check size={12} /> : <Copy size={12} />}
+              </button>
+            </div>
+            <div className="sf-access-cmd" title={CF_FIXED_TUNNEL_CMD}>
+              <div className="sf-access-cmd-text">
+                <span className="sf-access-cmd-label">固定域名隧道</span>
+                <code className="mono">--tunnel &lt;token&gt; --domain pocket.example.com</code>
+              </div>
+              <button
+                type="button"
+                className={`sf-access-cmd-copy${copiedAccessId === "cf-fixed" ? " is-copied" : ""}`}
+                aria-label="复制 Cloudflare 固定域名隧道命令"
+                title="复制固定域名隧道命令"
+                onClick={() => void copyAccessCommand("cf-fixed", CF_FIXED_TUNNEL_CMD, "固定域名隧道命令已复制")}
+              >
+                {copiedAccessId === "cf-fixed" ? <Check size={12} /> : <Copy size={12} />}
+              </button>
+            </div>
+          </div>
+          <div className="sf-access-actions">
+            <PocketButton size="sm" variant="ghost" onClick={onConnectRelay}>
+              <span>切换连接地址</span>
+            </PocketButton>
+          </div>
+        </div>
+
+        <div
+          className={`sf-access-card${serverModeInfo.mode === "relay" ? " is-active" : ""}`}
+          data-access-mode="relay"
+        >
+          <div className="sf-access-card-head">
+            <div className="sf-access-card-title">
+              <span className="sf-access-icon is-relay" aria-hidden>
+                <Server size={15} />
+              </span>
+              <span className="truncate">自建云端中继</span>
+            </div>
+            {serverModeInfo.mode === "relay" ? <PocketBadge tone="mint">当前模式</PocketBadge> : null}
+          </div>
+          <p className="sf-access-desc">
+            独立 VPS / Docker 稳定公网中继，支持多台电脑与手机 24/7 在线互联。
+          </p>
+          <div className="sf-access-cmd-list">
+            <div className="sf-access-cmd" title={SELF_HOSTED_RELAY_CMD}>
+              <div className="sf-access-cmd-text">
+                <span className="sf-access-cmd-label">Docker + Caddy 自动 HTTPS</span>
+                <code className="mono">--domain pocket.example.com</code>
+              </div>
+              <button
+                type="button"
+                className={`sf-access-cmd-copy${copiedAccessId === "relay-cmd" ? " is-copied" : ""}`}
+                aria-label="复制自建云端中继部署命令"
+                title="复制完整部署命令"
+                onClick={() => void copyAccessCommand("relay-cmd", SELF_HOSTED_RELAY_CMD, "云端中继部署命令已复制")}
+              >
+                {copiedAccessId === "relay-cmd" ? <Check size={12} /> : <Copy size={12} />}
+              </button>
+            </div>
+          </div>
+          <div className="sf-access-actions">
+            <PocketButton
+              size="sm"
+              variant="soft"
+              onClick={() => void copyAccessCommand("relay-btn", SELF_HOSTED_RELAY_CMD, "云端中继部署命令已复制")}
+            >
+              {copiedAccessId === "relay-btn" ? <Check size={13} /> : <Copy size={13} />}
+              <span>{copiedAccessId === "relay-btn" ? "已复制" : "复制部署命令"}</span>
+            </PocketButton>
+            <PocketButton size="sm" variant="ghost" onClick={onConnectRelay}>
+              <span>切换中继地址</span>
+            </PocketButton>
+          </div>
+        </div>
+      </div>
+
       <SetHeading>中转服务器</SetHeading>
       <div className="sf-net-card">
         <div className="sf-net-card-top">
           <div className="sf-net-card-main">
             <div className="sf-net-card-title">
-              <Server size={15} />
+              {serverModeInfo.mode === "lan" ? (
+                <Wifi size={15} />
+              ) : serverModeInfo.mode === "cloudflare" ? (
+                <Cloud size={15} />
+              ) : (
+                <Server size={15} />
+              )}
               <span className="mono truncate">{serverLabel(server)}</span>
+              {real ? <PocketBadge tone="sky">{serverModeInfo.label}</PocketBadge> : null}
               <PocketBadge tone={link === "online" ? "mint" : link === "connecting" ? "lav" : "pink"}>
                 {status.text}
               </PocketBadge>

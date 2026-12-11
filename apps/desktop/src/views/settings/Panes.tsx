@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useState } from "react";
-import { ArrowRight, Bell, Copy, Download, ExternalLink, FileText, Fingerprint, FlaskConical, FolderOpen, LogOut, QrCode, RefreshCw, RotateCcw, Server, Terminal, Trash2 } from "lucide-react";
+import { ArrowRight, Bell, Copy, Download, ExternalLink, FileText, Fingerprint, FlaskConical, FolderOpen, Gauge, LogOut, QrCode, RefreshCw, RotateCcw, Server, Terminal, Trash2 } from "lucide-react";
 import {
   DIRECT_SOURCE,
   RELEASES_PAGE,
@@ -44,6 +44,7 @@ import {
 } from "../../lib/updates";
 import { RichMarkdown } from "../../lib/markdown";
 import { triggerDemoAttentionPreview } from "../../lib/attentionCenter";
+import { quotaAlertPrefsStore } from "../../lib/hostQuotasStore";
 import { isMockServer } from "../../lib/mock";
 import { getActiveToken, refreshNotifyChannel, signOut } from "../../lib/relay";
 import { liveStore, relTime, settingsStore, updateSettings, type H5LayoutMode } from "../../lib/store";
@@ -446,13 +447,15 @@ function permissionBadgeMeta(
   }
 }
 
-export function NotificationsPane() {
+export function NotificationsPane({ onOpenQuotas }: { onOpenQuotas?: () => void } = {}) {
   const toast = useToast();
   const denoise = settingsStore.use((s) => s.denoise);
   const notificationsOn = settingsStore.use((s) => s.notifications);
   const notifySuppressWhenFocused = settingsStore.use((s) => s.notifySuppressWhenFocused);
   const alertSound = settingsStore.use((s) => s.alertSound);
   const alertChimeOnlyLongTasks = settingsStore.use((s) => s.alertChimeOnlyLongTasks);
+  const quotaAlertsEnabled = quotaAlertPrefsStore.use((s) => s.alertsEnabled);
+  const quotaWarnRemainingPct = quotaAlertPrefsStore.use((s) => s.warnRemainingPct);
 
   const [catalog, setCatalog] = useState<SoundCatalog | null>(() => getCachedSoundCatalog());
   const [permStatus, setPermStatus] = useState<NotificationStatus | null>(() =>
@@ -627,6 +630,34 @@ export function NotificationsPane() {
         >
           <Bell size={13} />
           <span>{testing ? "发送中…" : "发一条试试"}</span>
+        </PocketButton>
+      </SetRow>
+
+      <SetHeading>订阅额度提醒</SetHeading>
+      <SetRow
+        title={
+          <span className="sf-quotas-jump-title">
+            <Gauge size={14} className="sf-quotas-jump-ic" aria-hidden="true" />
+            <span>低额度预警与阈值</span>
+            <PocketBadge tone={quotaAlertsEnabled ? "mint" : "neutral"}>
+              {quotaAlertsEnabled ? `已开启 · 剩 ${quotaWarnRemainingPct}%` : "已关闭"}
+            </PocketBadge>
+          </span>
+        }
+        about={
+          quotaAlertsEnabled
+            ? `已开启多设备 OAuth 订阅低额度预警（剩余 <= ${quotaWarnRemainingPct}% 提醒），可在「订阅与额度」统一查看实时额度、账号余额并调整阈值`
+            : "当前未开启低额度预警；前往「订阅与额度」可开启预警提醒并查看多设备实时订阅用量"
+        }
+      >
+        <PocketButton
+          size="sm"
+          variant="soft"
+          data-testid="notifications-open-quotas-btn"
+          onClick={() => (onOpenQuotas ? onOpenQuotas() : openSettingsFrame("quotas"))}
+        >
+          <span>前往订阅与额度</span>
+          <ArrowRight size={13} />
         </PocketButton>
       </SetRow>
 

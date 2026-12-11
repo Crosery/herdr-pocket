@@ -5,7 +5,11 @@
  */
 
 import { canonicalUnifloHarnessId } from "./harnessRegistry.ts";
-import type { AgentQuotaBar } from "./index.ts";
+import type {
+  AgentQuotaBar,
+  HostSubscriptionAccount,
+  HostSubscriptionAccountStatus,
+} from "./index.ts";
 
 export const DEFAULT_QUOTA_WARN_REMAINING_PCT = 20;
 export const DEFAULT_QUOTA_CRITICAL_REMAINING_PCT = 10;
@@ -44,6 +48,9 @@ export interface QuotaAlertItem {
   providerTitle: string;
   source?: string;
   account?: string;
+  hostId?: string;
+  hostName?: string;
+  hostNames?: string[];
   windowLabel: string;
   remainPct: number;
   usedPct: number;
@@ -65,6 +72,9 @@ export interface HostQuotaGroupBar {
   account?: string;
   note?: string;
   windowMinutes?: number;
+  hostId?: string;
+  hostName?: string;
+  hostNames?: string[];
   pace: QuotaPaceSummary | null;
   alertSeverity: QuotaAlertSeverity | null;
 }
@@ -77,12 +87,48 @@ export interface HostQuotaProviderGroup {
   title: string;
   source?: string;
   account?: string;
+  hostId?: string;
+  hostName?: string;
+  hostNames?: string[];
   minRemainPct: number;
   maxUsedPct: number;
   tone: InlineQuotaTone;
   alertSeverity: QuotaAlertSeverity | null;
   primaryResetText: string;
   bars: HostQuotaGroupBar[];
+}
+
+export interface MultiHostQuotaInput {
+  hostId: string;
+  hostName: string;
+  quotas: readonly AgentQuotaBar[];
+  accounts?: readonly HostSubscriptionAccount[];
+  updatedAt?: number;
+  sources?: readonly string[];
+}
+
+export interface AggregatedSubscriptionAccount extends HostSubscriptionAccount {
+  providerKey: string;
+  providerTitle: string;
+  brandProvider: string;
+  hostIds: string[];
+  hostNames: string[];
+}
+
+export interface AggregatedMultiHostQuotas {
+  hosts: Array<{
+    hostId: string;
+    hostName: string;
+    updatedAt: number;
+    quotaCount: number;
+    accountCount: number;
+  }>;
+  bars: AgentQuotaBar[];
+  groups: HostQuotaProviderGroup[];
+  accounts: AggregatedSubscriptionAccount[];
+  alerts: QuotaAlertItem[];
+  updatedAt: number;
+  sources: string[];
 }
 
 export interface InlineQuotaWindowPill {
@@ -119,6 +165,12 @@ const SHORT_TEXT_MAX_CHARS = 12;
 const SHORT_WINDOW_LABEL_MAX_CHARS = 8;
 const ACCOUNT_LABEL_MAX_CHARS = 32;
 const ACCOUNT_VISIBLE_PREFIX_CHARS = 2;
+const ACCOUNT_MASK_SUFFIX = "***";
+const ACCOUNT_TOKEN_MIN_HEX_CHARS = 32;
+const ACCOUNT_TOKEN_MIN_B64_CHARS = 24;
+const ACCOUNT_TOKEN_MIN_MIXED_CHARS = 32;
+const ACCOUNT_TOKEN_MIN_UNBROKEN_CHARS = 48;
+const REDACTED_TOKEN_PLACEHOLDER = "[redacted]";
 
 const MS_PER_MINUTE = 60_000;
 const MINUTES_PER_HOUR = 60;
@@ -149,12 +201,30 @@ const ALERT_SEVERITY_RANK: Readonly<Record<QuotaAlertSeverity, number>> = {
   warn: 2,
 };
 
+const SUBSCRIPTION_ACCOUNT_STATUS_RANK: Readonly<Record<HostSubscriptionAccountStatus, number>> = {
+  ok: 0,
+  expired: 1,
+  needs_cli_upgrade: 2,
+  no_quota_api: 3,
+  error: 4,
+};
+
 const STATUS_BAR_GROUP_PRIORITY: Readonly<Record<string, number>> = {
   claude: 0,
   openai: 1,
   agy: 2,
   google: 3,
   copilot: 4,
+  cursor: 5,
+  kimi: 6,
+  minimax: 7,
+  deepseek: 8,
+  openrouter: 9,
+  opencode: 10,
+  qwen: 11,
+  zhipu: 12,
+  mimo: 13,
+  grok: 14,
 };
 const STATUS_BAR_GROUP_FALLBACK_PRIORITY = 100;
 const AGGREGATOR_QUOTA_SOURCES = new Set(["omp", "pi"]);
@@ -248,12 +318,42 @@ const PROVIDER_EXACT_ALIASES: Readonly<Record<string, string>> = {
   grok: "grok",
   xai: "grok",
   "x.ai": "grok",
+
+  openrouter: "openrouter",
+  "open-router": "openrouter",
+  "openrouter-ai": "openrouter",
+
+  opencode: "opencode",
+  "open-code": "opencode",
+  "opencode-zen": "opencode",
+
+  cursor: "cursor",
+  "cursor-cli": "cursor",
+  "cursor-agent": "cursor",
+  cursorcli: "cursor",
 };
 
 const PROVIDER_TITLES: Readonly<Record<string, string>> = {
   google: "Gemini",
   claude: "Claude",
   openai: "OpenAI",
+  copilot: "GitHub Copilot",
+  deepseek: "DeepSeek",
+  qwen: "Qwen",
+  kimi: "Kimi Code",
+  minimax: "MiniMax",
+  zhipu: "Zhipu",
+  mimo: "MiMo",
+  grok: "Grok",
+  openrouter: "OpenRouter",
+  opencode: "OpenCode",
+  cursor: "Cursor",
+};
+
+const PROVIDER_SHORT_LABELS: Readonly<Record<string, string>> = {
+  google: "Gemini",
+  claude: "Claude",
+  openai: "Codex",
   copilot: "Copilot",
   deepseek: "DeepSeek",
   qwen: "Qwen",
@@ -262,6 +362,9 @@ const PROVIDER_TITLES: Readonly<Record<string, string>> = {
   zhipu: "Zhipu",
   mimo: "MiMo",
   grok: "Grok",
+  openrouter: "OpenRouter",
+  opencode: "OpenCode",
+  cursor: "Cursor",
 };
 
 const ROUTING_PREFIXES = new Set([
@@ -356,19 +459,120 @@ function formatPctClean(pct: number): string {
   return Number.isInteger(clean) ? `${clean}%` : `${clean.toFixed(1)}%`;
 }
 
-function sanitizeAccountLabel(raw?: string): string | undefined {
+const SECRET_TOKEN_PREFIX_RE =
+  /^(?:Bearer\s+|Basic\s+|eyJ[A-Za-z0-9_-]{4,}\.[A-Za-z0-9_-]{4,}|sk-[A-Za-z0-9_-]{8,}|gh[opurs]_[A-Za-z0-9_]{8,}|github_pat_[A-Za-z0-9_]{8,}|AIza[A-Za-z0-9_-]{12,}|ya29\.[A-Za-z0-9_.-]{8,}|xox[baprs]-[A-Za-z0-9_-]{8,})/i;
+const PURE_HEX_TOKEN_RE = /^[0-9a-fA-F]+$/;
+const STANDARD_B64_TOKEN_RE = /^[A-Za-z0-9+/]+={0,2}$/;
+const URLSAFE_TOKEN_RE = /^[A-Za-z0-9_-]+$/;
+const UNBROKEN_ALNUM_UNDERSCORE_RE = /^[A-Za-z0-9_]+$/;
+const INLINE_AUTH_HEADER_RE = /\b(?:Bearer|Basic)\s+[A-Za-z0-9._~+/=-]{4,}/gi;
+const INLINE_SECRET_TOKEN_RE =
+  /(?:eyJ[A-Za-z0-9_-]{4,}\.[A-Za-z0-9_-]{4,}(?:\.[A-Za-z0-9_-]+)?|\b(?:sk-[A-Za-z0-9_-]{8,}|gh[opurs]_[A-Za-z0-9_]{8,}|github_pat_[A-Za-z0-9_]{8,}|AIza[A-Za-z0-9_-]{12,}|ya29\.[A-Za-z0-9_.-]{8,}|xox[baprs]-[A-Za-z0-9_-]{8,}))/g;
+const INLINE_EMAIL_RE = /([A-Za-z0-9._%*+-]+)@([A-Za-z0-9.-]+\.[A-Za-z]{2,})/g;
+
+function isRandomTokenShape(word: string): boolean {
+  if (!word || word.includes("@")) return false;
+  if (word.length >= ACCOUNT_TOKEN_MIN_HEX_CHARS && PURE_HEX_TOKEN_RE.test(word)) {
+    return true;
+  }
+  if (word.length >= ACCOUNT_TOKEN_MIN_B64_CHARS && STANDARD_B64_TOKEN_RE.test(word)) {
+    const hasMixedClasses = /[A-Z]/.test(word) && /[a-z]/.test(word) && /[0-9]/.test(word);
+    if (word.endsWith("=") || word.includes("+") || (word.includes("/") && hasMixedClasses)) {
+      return true;
+    }
+  }
+  if (
+    word.length >= ACCOUNT_TOKEN_MIN_UNBROKEN_CHARS &&
+    UNBROKEN_ALNUM_UNDERSCORE_RE.test(word)
+  ) {
+    return true;
+  }
+  if (
+    word.length >= ACCOUNT_TOKEN_MIN_MIXED_CHARS &&
+    URLSAFE_TOKEN_RE.test(word) &&
+    /[A-Z]/.test(word) &&
+    /[a-z]/.test(word) &&
+    /[0-9]/.test(word)
+  ) {
+    return true;
+  }
+  return false;
+}
+
+function maskEmailParts(local: string, domain: string): string {
+  if (
+    local.endsWith(ACCOUNT_MASK_SUFFIX) &&
+    local.length <= ACCOUNT_VISIBLE_PREFIX_CHARS + ACCOUNT_MASK_SUFFIX.length
+  ) {
+    return domain ? `${local}@${domain}` : local;
+  }
+  const masked =
+    local.length > ACCOUNT_VISIBLE_PREFIX_CHARS
+      ? `${local.slice(0, ACCOUNT_VISIBLE_PREFIX_CHARS)}${ACCOUNT_MASK_SUFFIX}`
+      : ACCOUNT_MASK_SUFFIX;
+  return domain ? `${masked}@${domain}` : masked;
+}
+
+/**
+ * Masks raw email addresses (`alice.smith@corp.example` -> `al***@corp.example`) and rejects
+ * token/credential-shaped strings (`Bearer ...`, `sk-...`, `gho_...`, `ghu_...`, `ghp_...`,
+ * `eyJ...`, long random hex/base64 strings).
+ */
+export function sanitizeAccountLabel(raw?: unknown): string | undefined {
   if (typeof raw !== "string") return undefined;
   const trimmed = raw.trim();
   if (!trimmed) return undefined;
-  if (trimmed.includes("@") && !trimmed.includes("*")) {
-    const [local, domain] = trimmed.split("@");
-    const masked =
-      local && local.length > ACCOUNT_VISIBLE_PREFIX_CHARS
-        ? `${local.slice(0, ACCOUNT_VISIBLE_PREFIX_CHARS)}***`
-        : "***";
-    return domain ? `${masked}@${domain}` : masked;
+  if (SECRET_TOKEN_PREFIX_RE.test(trimmed)) return undefined;
+  if (!/\s/.test(trimmed) && isRandomTokenShape(trimmed)) return undefined;
+  if (trimmed.includes("@")) {
+    const atIdx = trimmed.indexOf("@");
+    const local = trimmed.slice(0, atIdx);
+    const domain = trimmed.slice(atIdx + 1);
+    return maskEmailParts(local, domain);
   }
+  INLINE_SECRET_TOKEN_RE.lastIndex = 0;
+  if (INLINE_SECRET_TOKEN_RE.test(trimmed)) return undefined;
   return trimmed.slice(0, ACCOUNT_LABEL_MAX_CHARS);
+}
+
+function sanitizeQuotaText(raw?: unknown): string | undefined {
+  if (typeof raw !== "string") return undefined;
+  const trimmed = raw.trim();
+  if (!trimmed) return undefined;
+  let cleaned = trimmed.replace(INLINE_AUTH_HEADER_RE, REDACTED_TOKEN_PLACEHOLDER);
+  cleaned = cleaned.replace(INLINE_SECRET_TOKEN_RE, REDACTED_TOKEN_PLACEHOLDER);
+  cleaned = cleaned.replace(INLINE_EMAIL_RE, (_m, local: string, domain: string) =>
+    maskEmailParts(local, domain),
+  );
+  cleaned = cleaned.replace(/[A-Za-z0-9+/=_-]{24,}/g, (token) =>
+    isRandomTokenShape(token) ? REDACTED_TOKEN_PLACEHOLDER : token,
+  );
+  cleaned = cleaned.replace(/\s+/g, " ").trim();
+  return cleaned || undefined;
+}
+
+function normalizeHostField(raw?: unknown): string | undefined {
+  if (typeof raw !== "string") return undefined;
+  const trimmed = raw.trim();
+  return trimmed || undefined;
+}
+
+function mergeUniqueStrings(
+  first?: readonly string[],
+  second?: readonly string[],
+): string[] {
+  const seen = new Set<string>();
+  const out: string[] = [];
+  for (const list of [first, second]) {
+    if (!list) continue;
+    for (const raw of list) {
+      const clean = typeof raw === "string" ? raw.trim() : "";
+      if (!clean || seen.has(clean)) continue;
+      seen.add(clean);
+      out.push(clean);
+    }
+  }
+  return out;
 }
 
 /**
@@ -390,6 +594,9 @@ export function normalizeQuotaProviderKey(provider: string): string {
   if (slug.includes("claude") || slug.includes("anthropic")) return "claude";
   if (slug.includes("codex") || slug.includes("chatgpt") || slug.includes("openai")) return "openai";
   if (slug.includes("copilot")) return "copilot";
+  if (slug.includes("openrouter") || slug.includes("open-router")) return "openrouter";
+  if (slug.includes("opencode") || slug.includes("open-code")) return "opencode";
+  if (slug.includes("cursor")) return "cursor";
   if (slug.includes("gemini") || slug.includes("antigravity") || slug.startsWith("google-")) return "google";
   if (slug.includes("deepseek")) return "deepseek";
   if (slug.includes("qwen") || slug.includes("dashscope") || slug.includes("bailian")) return "qwen";
@@ -1240,6 +1447,9 @@ export function evaluateQuotaAlerts(
     const source =
       typeof bar.source === "string" && bar.source.trim() ? bar.source.trim() : undefined;
     const account = sanitizeAccountLabel(bar.account);
+    const hostId = normalizeHostField(bar.hostId);
+    const hostName = normalizeHostField(bar.hostName);
+    const hostNames = hostName ? [hostName] : undefined;
     const win = classifyQuotaWindow(bar.label);
     const windowLabel = resolveAlertWindowLabel(bar.label, win);
     const resetAt =
@@ -1257,6 +1467,9 @@ export function evaluateQuotaAlerts(
       providerTitle,
       ...(source ? { source } : {}),
       ...(account ? { account } : {}),
+      ...(hostId ? { hostId } : {}),
+      ...(hostName ? { hostName } : {}),
+      ...(hostNames ? { hostNames } : {}),
       windowLabel,
       remainPct,
       usedPct,
@@ -1268,8 +1481,18 @@ export function evaluateQuotaAlerts(
     };
 
     const existing = deduped.get(alertKey);
-    if (!existing || item.remainPct < existing.item.remainPct) {
-      deduped.set(alertKey, { item, index: existing ? existing.index : index });
+    if (!existing) {
+      deduped.set(alertKey, { item, index });
+    } else {
+      const mergedHostNames = mergeUniqueStrings(existing.item.hostNames, item.hostNames);
+      const winner = item.remainPct < existing.item.remainPct ? item : existing.item;
+      deduped.set(alertKey, {
+        item: {
+          ...winner,
+          ...(mergedHostNames.length > 0 ? { hostNames: mergedHostNames } : {}),
+        },
+        index: existing.index,
+      });
     }
   }
 
@@ -1339,11 +1562,14 @@ function resolveStatusBarGroupDescriptor(bar: AgentQuotaBar): StatusBarGroupDesc
     };
   }
   const title = quotaProviderTitle(providerKey || bar.provider);
+  const shortLabel = Object.hasOwn(PROVIDER_SHORT_LABELS, providerKey)
+    ? PROVIDER_SHORT_LABELS[providerKey]!
+    : title;
   return {
     id: providerKey,
     providerKey,
     brandProvider: providerKey,
-    shortLabel: title,
+    shortLabel,
     title,
   };
 }
@@ -1457,6 +1683,9 @@ export function groupHostQuotasForStatusBar(
           ? entry.bar.note.trim()
           : undefined;
       const windowMinutes = inferQuotaWindowMinutes(entry.bar);
+      const hostId = normalizeHostField(entry.bar.hostId);
+      const hostName = normalizeHostField(entry.bar.hostName);
+      const hostNames = hostName ? [hostName] : undefined;
       const pace = computeQuotaPace(usedPct, resetAt, windowMinutes, effectiveNow);
       const alertSeverity = classifyQuotaAlertSeverity(remainPct, thresholds);
       const cleanLabel = (entry.bar.label ?? "").trim() || entry.win.tooltipLabel;
@@ -1478,6 +1707,9 @@ export function groupHostQuotasForStatusBar(
         ...(account ? { account } : {}),
         ...(note ? { note } : {}),
         ...(windowMinutes !== undefined ? { windowMinutes } : {}),
+        ...(hostId ? { hostId } : {}),
+        ...(hostName ? { hostName } : {}),
+        ...(hostNames ? { hostNames } : {}),
         pace,
         alertSeverity,
       };
@@ -1485,12 +1717,15 @@ export function groupHostQuotasForStatusBar(
       const existingPos = seenIndexByKey.get(dedupKey);
       if (existingPos !== undefined) {
         const existing = dedupedBars[existingPos]!;
+        const mergedHostNames = mergeUniqueStrings(existing.hostNames, groupBar.hostNames);
         const shouldUpgrade =
           (existing.resetAt === undefined && groupBar.resetAt !== undefined) ||
           (existing.windowMinutes === undefined && groupBar.windowMinutes !== undefined);
-        if (shouldUpgrade) {
-          dedupedBars[existingPos] = groupBar;
-        }
+        const nextBar = shouldUpgrade ? groupBar : existing;
+        dedupedBars[existingPos] = {
+          ...nextBar,
+          ...(mergedHostNames.length > 0 ? { hostNames: mergedHostNames } : {}),
+        };
         continue;
       }
 
@@ -1506,6 +1741,9 @@ export function groupHostQuotasForStatusBar(
     let lowestRemainBar: HostQuotaGroupBar = dedupedBars[0]!;
     let firstResetText = "";
     let firstAccount: string | undefined;
+    let firstHostId: string | undefined;
+    let firstHostName: string | undefined;
+    let groupHostNames: string[] = [];
 
     for (const item of dedupedBars) {
       if (item.remainPct < minRemainPct) {
@@ -1518,6 +1756,11 @@ export function groupHostQuotasForStatusBar(
       groupAlertSeverity = worstAlertSeverity(groupAlertSeverity, item.alertSeverity);
       if (!firstResetText && item.resetText) firstResetText = item.resetText;
       if (!firstAccount && item.account) firstAccount = item.account;
+      if (!firstHostId && item.hostId) firstHostId = item.hostId;
+      if (!firstHostName && item.hostName) firstHostName = item.hostName;
+      if (item.hostNames && item.hostNames.length > 0) {
+        groupHostNames = mergeUniqueStrings(groupHostNames, item.hostNames);
+      }
     }
 
     const primaryResetText = lowestRemainBar.resetText || firstResetText;
@@ -1537,6 +1780,9 @@ export function groupHostQuotasForStatusBar(
         title: bucket.descriptor.title,
         ...(preferredSource ? { source: preferredSource } : {}),
         ...(firstAccount ? { account: firstAccount } : {}),
+        ...(firstHostId ? { hostId: firstHostId } : {}),
+        ...(firstHostName ? { hostName: firstHostName } : {}),
+        ...(groupHostNames.length > 0 ? { hostNames: groupHostNames } : {}),
         minRemainPct,
         maxUsedPct,
         tone: toneForMinRemain(minRemainPct),
@@ -1550,4 +1796,760 @@ export function groupHostQuotasForStatusBar(
   return groups
     .sort((a, b) => a.priority - b.priority || a.firstSeen - b.firstSeen)
     .map((entry) => entry.group);
+}
+
+// ---------------------------------------------------------------------------
+// Multi-host subscription & quota aggregation
+// ---------------------------------------------------------------------------
+
+function normalizeSubscriptionAccountStatus(raw: unknown): HostSubscriptionAccountStatus {
+  if (
+    raw === "ok" ||
+    raw === "no_quota_api" ||
+    raw === "needs_cli_upgrade" ||
+    raw === "expired" ||
+    raw === "error"
+  ) {
+    return raw;
+  }
+  return "error";
+}
+
+function normalizeMultiHostWindowKey(bar: AgentQuotaBar, win: ClassifiedWindow): string {
+  const clean = typeof bar.label === "string" ? bar.label.trim() : "";
+  const dotIdx = clean.indexOf("·");
+  const qualifier = dotIdx >= 0 ? clean.slice(dotIdx + 1).trim().toLowerCase() : "";
+
+  let base = win.dedupKey;
+  if (win.isGeneric || win.dedupKey.startsWith("custom:")) {
+    const inferred = inferQuotaWindowMinutes(bar);
+    if (inferred !== undefined) {
+      if (inferred === WINDOW_MINUTES_5H) {
+        base = "5h";
+      } else if (inferred === WINDOW_MINUTES_WEEK) {
+        base = "week";
+      } else if (inferred === WINDOW_MINUTES_DAY) {
+        base = "day";
+      } else if (inferred === WINDOW_MINUTES_MONTH) {
+        base = "month";
+      } else if (inferred % WINDOW_MINUTES_DAY === 0) {
+        base = `days:${inferred / WINDOW_MINUTES_DAY}`;
+      } else if (inferred % MINUTES_PER_HOUR === 0) {
+        base = `hours:${inferred / MINUTES_PER_HOUR}`;
+      } else {
+        base = `mins:${Math.round(inferred)}`;
+      }
+    }
+  }
+
+  return qualifier ? `${base}|${qualifier}` : base;
+}
+
+interface NormalizedHostQuotaInput {
+  hostId: string;
+  hostName: string;
+  updatedAt: number;
+  quotas: AgentQuotaBar[];
+  accounts: HostSubscriptionAccount[];
+  sources: string[];
+}
+
+interface MergedMultiHostBarRecord {
+  bar: AgentQuotaBar;
+  descriptor: StatusBarGroupDescriptor;
+  barProviderKey: string;
+  win: ClassifiedWindow;
+  updatedAt: number;
+  remainPct: number;
+  hostId: string;
+  hostName: string;
+  hostIds: string[];
+  hostNames: string[];
+  sources: string[];
+  firstSeen: number;
+}
+
+function shouldReplaceMergedBar(
+  cur: MergedMultiHostBarRecord,
+  cand: MergedMultiHostBarRecord,
+): boolean {
+  if (cand.updatedAt !== cur.updatedAt) {
+    return cand.updatedAt > cur.updatedAt;
+  }
+  if (cand.remainPct !== cur.remainPct) {
+    return cand.remainPct < cur.remainPct;
+  }
+  if (cand.hostId !== cur.hostId) {
+    return cand.hostId.localeCompare(cur.hostId) < 0;
+  }
+  const curIsAgg = AGGREGATOR_QUOTA_SOURCES.has(normalizeSourceKey(cur.bar.source));
+  const candIsAgg = AGGREGATOR_QUOTA_SOURCES.has(normalizeSourceKey(cand.bar.source));
+  if (curIsAgg !== candIsAgg) {
+    return !candIsAgg;
+  }
+  if (cur.bar.resetAt === undefined && cand.bar.resetAt !== undefined) return true;
+  if (cur.bar.windowMinutes === undefined && cand.bar.windowMinutes !== undefined) return true;
+  return false;
+}
+
+interface MergedAccountRecord {
+  account: AggregatedSubscriptionAccount;
+  groupId: string;
+  updatedAt: number;
+  firstSeen: number;
+}
+
+function shouldReplaceMergedAccount(
+  cur: MergedAccountRecord,
+  cand: MergedAccountRecord,
+): boolean {
+  const curRank = SUBSCRIPTION_ACCOUNT_STATUS_RANK[cur.account.status];
+  const candRank = SUBSCRIPTION_ACCOUNT_STATUS_RANK[cand.account.status];
+  if (candRank !== curRank) {
+    return candRank < curRank;
+  }
+  if (cand.updatedAt !== cur.updatedAt) {
+    return cand.updatedAt > cur.updatedAt;
+  }
+  const curHostId = cur.account.hostId ?? "";
+  const candHostId = cand.account.hostId ?? "";
+  if (candHostId !== curHostId) {
+    return candHostId.localeCompare(curHostId) < 0;
+  }
+  return false;
+}
+
+/**
+ * Pure deterministic multi-host quota & subscription account aggregator:
+ * - Injects host provenance (`hostId`, `hostName`) and strictly sanitizes accounts, notes, and text fields.
+ * - Deduplicates shared `(provider, account, window)` bars across hosts while preserving every distinct
+ *   account or unmerged device subscription with explicit `hostNames` attribution.
+ * - Deduplicates cross-host subscription account ledgers with status ranking
+ *   (`ok` > `expired` > `needs_cli_upgrade` > `no_quota_api` > `error`).
+ * - Produces zero-emoji status-bar groups and threshold alerts without magic time windows.
+ */
+export function aggregateMultiHostQuotas(
+  inputs: readonly MultiHostQuotaInput[] | undefined,
+  opts?: QuotaAlertOptions,
+): AggregatedMultiHostQuotas {
+  if (!inputs || inputs.length === 0) {
+    return {
+      hosts: [],
+      bars: [],
+      groups: [],
+      accounts: [],
+      alerts: [],
+      updatedAt: 0,
+      sources: [],
+    };
+  }
+
+  const thresholds = resolveQuotaAlertThresholds(opts);
+  const effectiveNow =
+    typeof opts?.nowMs === "number" && Number.isFinite(opts.nowMs) ? opts.nowMs : Date.now();
+
+  // 1. Normalize and coalesce inputs per unique hostId.
+  const hostMap = new Map<string, NormalizedHostQuotaInput>();
+  const globalSources: string[] = [];
+  let globalUpdatedAt = 0;
+
+  for (const rawInput of inputs) {
+    if (!rawInput || typeof rawInput !== "object") continue;
+    const hostId = normalizeHostField(rawInput.hostId);
+    if (!hostId) continue;
+    const hostName = normalizeHostField(rawInput.hostName) ?? hostId;
+    const inputUpdatedAt =
+      typeof rawInput.updatedAt === "number" &&
+      Number.isFinite(rawInput.updatedAt) &&
+      rawInput.updatedAt > 0
+        ? rawInput.updatedAt
+        : 0;
+    if (inputUpdatedAt > globalUpdatedAt) {
+      globalUpdatedAt = inputUpdatedAt;
+    }
+
+    let hostEntry = hostMap.get(hostId);
+    if (!hostEntry) {
+      hostEntry = {
+        hostId,
+        hostName,
+        updatedAt: inputUpdatedAt,
+        quotas: [],
+        accounts: [],
+        sources: [],
+      };
+      hostMap.set(hostId, hostEntry);
+    } else {
+      if (hostEntry.hostName === hostEntry.hostId && hostName !== hostId) {
+        hostEntry.hostName = hostName;
+      }
+      if (inputUpdatedAt > hostEntry.updatedAt) {
+        hostEntry.updatedAt = inputUpdatedAt;
+      }
+    }
+
+    if (Array.isArray(rawInput.sources)) {
+      for (const s of rawInput.sources) {
+        const clean = normalizeHostField(s);
+        if (clean) {
+          hostEntry.sources.push(clean);
+          globalSources.push(clean);
+        }
+      }
+    }
+
+    if (Array.isArray(rawInput.quotas)) {
+      for (const rawBar of rawInput.quotas) {
+        if (!isValidQuotaBar(rawBar)) continue;
+        const usedPct = roundTenths(clampPct(rawBar.usedPct));
+        const account = sanitizeAccountLabel(rawBar.account);
+        const note = sanitizeQuotaText(rawBar.note);
+        const source = normalizeHostField(rawBar.source);
+        const resetAt =
+          typeof rawBar.resetAt === "number" &&
+          Number.isFinite(rawBar.resetAt) &&
+          rawBar.resetAt > 0
+            ? rawBar.resetAt
+            : undefined;
+        const windowMinutes =
+          typeof rawBar.windowMinutes === "number" &&
+          Number.isFinite(rawBar.windowMinutes) &&
+          rawBar.windowMinutes > 0
+            ? rawBar.windowMinutes
+            : undefined;
+
+        if (source) {
+          hostEntry.sources.push(source);
+          globalSources.push(source);
+        }
+
+        hostEntry.quotas.push({
+          provider: rawBar.provider.trim(),
+          label: typeof rawBar.label === "string" ? rawBar.label.trim() : "",
+          usedPct,
+          ...(account ? { account } : {}),
+          ...(resetAt !== undefined ? { resetAt } : {}),
+          ...(note ? { note } : {}),
+          ...(windowMinutes !== undefined ? { windowMinutes } : {}),
+          ...(source ? { source } : {}),
+          hostId: hostEntry.hostId,
+          hostName: hostEntry.hostName,
+        });
+      }
+    }
+
+    if (Array.isArray(rawInput.accounts)) {
+      for (const rawAcc of rawInput.accounts) {
+        if (!rawAcc || typeof rawAcc !== "object") continue;
+        const providerRaw = normalizeHostField(rawAcc.provider);
+        const sourceRaw = normalizeHostField(rawAcc.source);
+        if (!providerRaw && !sourceRaw) continue;
+        const provider = providerRaw ?? sourceRaw!;
+        const source = sourceRaw ?? providerRaw!;
+        const account = sanitizeAccountLabel(rawAcc.account);
+        const plan = sanitizeQuotaText(rawAcc.plan);
+        const statusNote = sanitizeQuotaText(rawAcc.statusNote);
+        const balanceText = sanitizeQuotaText(rawAcc.balanceText);
+        const status = normalizeSubscriptionAccountStatus(rawAcc.status);
+        const quotaCount =
+          typeof rawAcc.quotaCount === "number" &&
+          Number.isFinite(rawAcc.quotaCount) &&
+          rawAcc.quotaCount >= 0
+            ? Math.floor(rawAcc.quotaCount)
+            : 0;
+        const sanitizedId =
+          sanitizeQuotaText(rawAcc.id) ??
+          `${normalizeQuotaProviderKey(provider) || provider.toLowerCase()}:${normalizeSourceKey(source)}:${account ?? hostEntry.hostId}`;
+
+        hostEntry.sources.push(source);
+        globalSources.push(source);
+
+        hostEntry.accounts.push({
+          id: sanitizedId,
+          provider,
+          source,
+          ...(account ? { account } : {}),
+          ...(plan ? { plan } : {}),
+          status,
+          ...(statusNote ? { statusNote } : {}),
+          ...(balanceText ? { balanceText } : {}),
+          quotaCount,
+          hostId: hostEntry.hostId,
+          hostName: hostEntry.hostName,
+        });
+      }
+    }
+  }
+
+  const normalizedHosts = [...hostMap.values()];
+  if (normalizedHosts.length === 0) {
+    return {
+      hosts: [],
+      bars: [],
+      groups: [],
+      accounts: [],
+      alerts: [],
+      updatedAt: 0,
+      sources: [],
+    };
+  }
+
+  const hostsSummary = normalizedHosts.map((h) => ({
+    hostId: h.hostId,
+    hostName: h.hostName,
+    updatedAt: h.updatedAt,
+    quotaCount: h.quotas.length,
+    accountCount: h.accounts.length,
+  }));
+
+  // 2. Cross-host bar deduplication & attribution (zero magic time windows).
+  const mergedBarMap = new Map<string, MergedMultiHostBarRecord>();
+  let barSeq = 0;
+
+  for (const host of normalizedHosts) {
+    for (const bar of host.quotas) {
+      const firstSeen = barSeq;
+      barSeq += 1;
+
+      const descriptor = resolveStatusBarGroupDescriptor(bar);
+      const barProviderKey =
+        normalizeQuotaProviderKey(bar.provider) || bar.provider.trim().toLowerCase();
+      const win = classifyQuotaWindow(bar.label);
+      const winKey = normalizeMultiHostWindowKey(bar, win);
+      const remainPct = roundTenths(clampPct(PCT_MAX - bar.usedPct));
+      const accountKey = bar.account ? bar.account.toLowerCase() : "";
+      const hasExactReset =
+        typeof bar.resetAt === "number" && Number.isFinite(bar.resetAt) && bar.resetAt > 0;
+
+      const dedupKey = accountKey
+        ? `${descriptor.id}|${barProviderKey}|acct:${accountKey}|${winKey}`
+        : hasExactReset
+          ? `${descriptor.id}|${barProviderKey}|exact:${bar.usedPct}|${bar.resetAt}|${winKey}`
+          : `${descriptor.id}|${barProviderKey}|host:${host.hostId}|${winKey}`;
+
+      const candidate: MergedMultiHostBarRecord = {
+        bar,
+        descriptor,
+        barProviderKey,
+        win,
+        updatedAt: host.updatedAt,
+        remainPct,
+        hostId: host.hostId,
+        hostName: host.hostName,
+        hostIds: [host.hostId],
+        hostNames: [host.hostName],
+        sources: bar.source ? [bar.source] : [],
+        firstSeen,
+      };
+
+      const existing = mergedBarMap.get(dedupKey);
+      if (!existing) {
+        mergedBarMap.set(dedupKey, candidate);
+        continue;
+      }
+
+      const replace = shouldReplaceMergedBar(existing, candidate);
+      const winner = replace ? candidate : existing;
+      const loser = replace ? existing : candidate;
+
+      const nextBar: AgentQuotaBar =
+        winner.bar.windowMinutes === undefined && loser.bar.windowMinutes !== undefined
+          ? { ...winner.bar, windowMinutes: loser.bar.windowMinutes }
+          : winner.bar;
+
+      mergedBarMap.set(dedupKey, {
+        ...winner,
+        bar: nextBar,
+        hostIds: mergeUniqueStrings(existing.hostIds, candidate.hostIds),
+        hostNames: mergeUniqueStrings(existing.hostNames, candidate.hostNames),
+        sources: mergeUniqueStrings(existing.sources, candidate.sources),
+        firstSeen: existing.firstSeen,
+      });
+    }
+  }
+
+  const mergedRecords = [...mergedBarMap.values()];
+  const mergedBars: AgentQuotaBar[] = mergedRecords.map((rec) => rec.bar);
+
+  // 3. Build status-bar groups preserving distinct accounts / unmerged hosts with unique IDs.
+  const recordsByBaseId = new Map<string, MergedMultiHostBarRecord[]>();
+  for (const rec of mergedRecords) {
+    const list = recordsByBaseId.get(rec.descriptor.id);
+    if (list) list.push(rec);
+    else recordsByBaseId.set(rec.descriptor.id, [rec]);
+  }
+
+  const builtGroups: Array<{
+    group: HostQuotaProviderGroup;
+    priority: number;
+    firstSeen: number;
+  }> = [];
+
+  for (const [baseId, records] of recordsByBaseId.entries()) {
+    // Identify single-host explicit accounts within this provider group so an unlabelled sibling bar
+    // on the exact same single host attaches cleanly instead of fragmenting single-host groups (e.g. AGY).
+    const accountsBySingleHost = new Map<string, Set<string>>();
+    for (const rec of records) {
+      if (rec.hostIds.length === 1 && rec.bar.account) {
+        const hid = rec.hostIds[0]!;
+        let set = accountsBySingleHost.get(hid);
+        if (!set) {
+          set = new Set();
+          accountsBySingleHost.set(hid, set);
+        }
+        set.add(rec.bar.account.toLowerCase());
+      }
+    }
+
+    interface MultiHostSubBucket {
+      subKey: string;
+      descriptor: StatusBarGroupDescriptor;
+      firstSeen: number;
+      sources: string[];
+      records: MergedMultiHostBarRecord[];
+    }
+
+    const subBuckets = new Map<string, MultiHostSubBucket>();
+    for (const rec of records) {
+      let subKey: string;
+      if (rec.bar.account) {
+        subKey = `acct:${rec.bar.account.toLowerCase()}`;
+      } else if (rec.hostIds.length === 1) {
+        const hid = rec.hostIds[0]!;
+        const singleAccounts = accountsBySingleHost.get(hid);
+        subKey =
+          singleAccounts && singleAccounts.size === 1
+            ? `acct:${[...singleAccounts][0]!}`
+            : `hosts:${hid}`;
+      } else {
+        subKey = `hosts:${rec.hostIds.join(",")}`;
+      }
+
+      let sub = subBuckets.get(subKey);
+      if (!sub) {
+        sub = {
+          subKey,
+          descriptor: rec.descriptor,
+          firstSeen: rec.firstSeen,
+          sources: [],
+          records: [],
+        };
+        subBuckets.set(subKey, sub);
+      }
+      if (rec.sources.length > 0) {
+        sub.sources = mergeUniqueStrings(sub.sources, rec.sources);
+      }
+      sub.records.push(rec);
+    }
+
+    const orderedSubBuckets = [...subBuckets.values()].sort(
+      (a, b) => a.firstSeen - b.firstSeen,
+    );
+    const usedGroupIds = new Set<string>();
+    const priority = Object.hasOwn(STATUS_BAR_GROUP_PRIORITY, baseId)
+      ? STATUS_BAR_GROUP_PRIORITY[baseId]!
+      : STATUS_BAR_GROUP_FALLBACK_PRIORITY;
+
+    for (let subIdx = 0; subIdx < orderedSubBuckets.length; subIdx += 1) {
+      const sub = orderedSubBuckets[subIdx]!;
+      const ranked = [...sub.records].sort(
+        (a, b) => a.win.priority - b.win.priority || a.firstSeen - b.firstSeen,
+      );
+
+      const groupBars: HostQuotaGroupBar[] = [];
+      let minRemainPct = PCT_MAX;
+      let maxUsedPct = PCT_MIN;
+      let groupAlertSeverity: QuotaAlertSeverity | null = null;
+      let lowestRemainBar: HostQuotaGroupBar | undefined;
+      let firstResetText = "";
+      let firstAccount: string | undefined;
+      let firstHostId: string | undefined;
+      let firstHostName: string | undefined;
+      let groupHostNames: string[] = [];
+
+      for (const rec of ranked) {
+        const usedPct = rec.bar.usedPct;
+        const remainPct = rec.remainPct;
+        const resetAt = rec.bar.resetAt;
+        const resetText = formatQuotaResetCountdown(resetAt, effectiveNow);
+        const windowMinutes = inferQuotaWindowMinutes(rec.bar);
+        const pace = computeQuotaPace(usedPct, resetAt, windowMinutes, effectiveNow);
+        const alertSeverity = classifyQuotaAlertSeverity(remainPct, thresholds);
+        const cleanLabel = (rec.bar.label ?? "").trim() || rec.win.tooltipLabel;
+        const windowShort = resolveGroupBarWindowShort(
+          baseId,
+          rec.barProviderKey,
+          cleanLabel,
+          rec.win,
+        );
+
+        const groupBar: HostQuotaGroupBar = {
+          label: cleanLabel,
+          windowShort,
+          remainPct,
+          usedPct,
+          remainText: formatPctClean(remainPct),
+          ...(resetAt !== undefined ? { resetAt } : {}),
+          resetText,
+          ...(rec.bar.account ? { account: rec.bar.account } : {}),
+          ...(rec.bar.note ? { note: rec.bar.note } : {}),
+          ...(windowMinutes !== undefined ? { windowMinutes } : {}),
+          hostId: rec.hostId,
+          hostName: rec.hostName,
+          hostNames: [...rec.hostNames],
+          pace,
+          alertSeverity,
+        };
+        groupBars.push(groupBar);
+
+        if (!lowestRemainBar || groupBar.remainPct < minRemainPct) {
+          minRemainPct = groupBar.remainPct;
+          lowestRemainBar = groupBar;
+        }
+        if (groupBar.usedPct > maxUsedPct) {
+          maxUsedPct = groupBar.usedPct;
+        }
+        groupAlertSeverity = worstAlertSeverity(groupAlertSeverity, groupBar.alertSeverity);
+        if (!firstResetText && groupBar.resetText) firstResetText = groupBar.resetText;
+        if (!firstAccount && groupBar.account) firstAccount = groupBar.account;
+        if (!firstHostId && groupBar.hostId) firstHostId = groupBar.hostId;
+        if (!firstHostName && groupBar.hostName) firstHostName = groupBar.hostName;
+        groupHostNames = mergeUniqueStrings(groupHostNames, rec.hostNames);
+      }
+
+      if (groupBars.length === 0) continue;
+
+      let groupId: string;
+      if (subIdx === 0 && !usedGroupIds.has(baseId)) {
+        groupId = baseId;
+      } else {
+        const suffix = firstHostId || String(subIdx);
+        const candidateId = `${baseId}:${suffix}`;
+        groupId = usedGroupIds.has(candidateId) ? `${candidateId}:${subIdx}` : candidateId;
+      }
+      usedGroupIds.add(groupId);
+
+      const primaryResetText = lowestRemainBar?.resetText || firstResetText;
+      const preferredSource = pickPreferredGroupSource(sub.sources);
+
+      builtGroups.push({
+        priority,
+        firstSeen: sub.firstSeen,
+        group: {
+          id: groupId,
+          providerKey: sub.descriptor.providerKey,
+          brandProvider: sub.descriptor.brandProvider,
+          shortLabel: sub.descriptor.shortLabel,
+          title: sub.descriptor.title,
+          ...(preferredSource ? { source: preferredSource } : {}),
+          ...(firstAccount ? { account: firstAccount } : {}),
+          ...(firstHostId ? { hostId: firstHostId } : {}),
+          ...(firstHostName ? { hostName: firstHostName } : {}),
+          ...(groupHostNames.length > 0 ? { hostNames: groupHostNames } : {}),
+          minRemainPct,
+          maxUsedPct,
+          tone: toneForMinRemain(minRemainPct),
+          alertSeverity: groupAlertSeverity,
+          primaryResetText,
+          bars: groupBars,
+        },
+      });
+    }
+  }
+
+  const groups = builtGroups
+    .sort((a, b) => a.priority - b.priority || a.firstSeen - b.firstSeen)
+    .map((entry) => entry.group);
+
+  // 4. Evaluate deterministic alerts on merged bars preserving full hostNames attribution.
+  const alertMap = new Map<string, { item: QuotaAlertItem; index: number }>();
+  for (let idx = 0; idx < mergedRecords.length; idx += 1) {
+    const rec = mergedRecords[idx]!;
+    const severity = classifyQuotaAlertSeverity(rec.remainPct, thresholds);
+    if (!severity) continue;
+
+    const providerKey = rec.barProviderKey;
+    const providerTitle = quotaProviderTitle(providerKey || rec.bar.provider);
+    const source = rec.bar.source;
+    const account = rec.bar.account;
+    const windowLabel = resolveAlertWindowLabel(rec.bar.label, rec.win);
+    const resetAt = rec.bar.resetAt;
+    const resetText = formatQuotaResetCountdown(resetAt, effectiveNow);
+    const windowMinutes = inferQuotaWindowMinutes(rec.bar);
+    const pace = computeQuotaPace(rec.bar.usedPct, resetAt, windowMinutes, effectiveNow);
+    const alertKey = `${providerKey}|${account ?? ""}|${windowLabel}|${resetAt ?? 0}|${severity}`;
+
+    const item: QuotaAlertItem = {
+      alertKey,
+      providerKey,
+      providerTitle,
+      ...(source ? { source } : {}),
+      ...(account ? { account } : {}),
+      hostId: rec.hostId,
+      hostName: rec.hostName,
+      hostNames: [...rec.hostNames],
+      windowLabel,
+      remainPct: rec.remainPct,
+      usedPct: rec.bar.usedPct,
+      ...(resetAt !== undefined ? { resetAt } : {}),
+      resetText,
+      severity,
+      pace,
+      headline: formatAlertHeadline(providerTitle, windowLabel, rec.remainPct, severity, resetText),
+    };
+
+    const existing = alertMap.get(alertKey);
+    if (!existing) {
+      alertMap.set(alertKey, { item, index: idx });
+    } else {
+      const mergedHostNames = mergeUniqueStrings(existing.item.hostNames, item.hostNames);
+      const winner = item.remainPct < existing.item.remainPct ? item : existing.item;
+      alertMap.set(alertKey, {
+        item: {
+          ...winner,
+          ...(mergedHostNames.length > 0 ? { hostNames: mergedHostNames } : {}),
+        },
+        index: existing.index,
+      });
+    }
+  }
+
+  const alerts = [...alertMap.values()]
+    .sort(
+      (a, b) =>
+        ALERT_SEVERITY_RANK[a.item.severity] - ALERT_SEVERITY_RANK[b.item.severity] ||
+        a.item.remainPct - b.item.remainPct ||
+        a.index - b.index,
+    )
+    .map((entry) => entry.item);
+
+  // 5. Deduplicate cross-host subscription account ledgers.
+  const accountMap = new Map<string, MergedAccountRecord>();
+  let accountSeq = 0;
+
+  for (const host of normalizedHosts) {
+    for (const acc of host.accounts) {
+      const firstSeen = accountSeq;
+      accountSeq += 1;
+
+      const descriptor = resolveStatusBarGroupDescriptor({
+        provider: acc.provider,
+        source: acc.source,
+        label: "",
+        usedPct: 0,
+      });
+      const providerKey =
+        descriptor.providerKey ||
+        normalizeQuotaProviderKey(acc.provider) ||
+        acc.provider.trim().toLowerCase();
+      const sourceNorm = normalizeSourceKey(acc.source) || providerKey;
+      const dedupKey = `${providerKey}|${sourceNorm}|${
+        acc.account ? acc.account.toLowerCase() : `host:${host.hostId}`
+      }`;
+
+      const candidate: MergedAccountRecord = {
+        groupId: descriptor.id,
+        updatedAt: host.updatedAt,
+        firstSeen,
+        account: {
+          ...acc,
+          providerKey,
+          providerTitle: descriptor.title,
+          brandProvider: descriptor.brandProvider,
+          hostId: host.hostId,
+          hostName: host.hostName,
+          hostIds: [host.hostId],
+          hostNames: [host.hostName],
+        },
+      };
+
+      const existing = accountMap.get(dedupKey);
+      if (!existing) {
+        accountMap.set(dedupKey, candidate);
+        continue;
+      }
+
+      const replace = shouldReplaceMergedAccount(existing, candidate);
+      const winner = replace ? candidate : existing;
+      const loser = replace ? existing : candidate;
+      const mergedHostIds = mergeUniqueStrings(existing.account.hostIds, candidate.account.hostIds);
+      const mergedHostNames = mergeUniqueStrings(
+        existing.account.hostNames,
+        candidate.account.hostNames,
+      );
+      const plan = winner.account.plan || loser.account.plan;
+      const balanceText = winner.account.balanceText || loser.account.balanceText;
+      const statusNote = winner.account.statusNote || loser.account.statusNote;
+
+      accountMap.set(dedupKey, {
+        groupId: winner.groupId,
+        updatedAt: Math.max(existing.updatedAt, candidate.updatedAt),
+        firstSeen: existing.firstSeen,
+        account: {
+          id: winner.account.id || loser.account.id,
+          provider: winner.account.provider,
+          source: winner.account.source,
+          ...(winner.account.account ? { account: winner.account.account } : {}),
+          ...(plan ? { plan } : {}),
+          status: winner.account.status,
+          ...(statusNote ? { statusNote } : {}),
+          ...(balanceText ? { balanceText } : {}),
+          quotaCount: Math.max(existing.account.quotaCount, candidate.account.quotaCount),
+          hostId: winner.account.hostId,
+          hostName: winner.account.hostName,
+          providerKey: winner.account.providerKey,
+          providerTitle: winner.account.providerTitle,
+          brandProvider: winner.account.brandProvider,
+          hostIds: mergedHostIds,
+          hostNames: mergedHostNames,
+        },
+      });
+    }
+  }
+
+  const accounts = [...accountMap.values()]
+    .sort((a, b) => {
+      const pa = Object.hasOwn(STATUS_BAR_GROUP_PRIORITY, a.groupId)
+        ? STATUS_BAR_GROUP_PRIORITY[a.groupId]!
+        : STATUS_BAR_GROUP_FALLBACK_PRIORITY;
+      const pb = Object.hasOwn(STATUS_BAR_GROUP_PRIORITY, b.groupId)
+        ? STATUS_BAR_GROUP_PRIORITY[b.groupId]!
+        : STATUS_BAR_GROUP_FALLBACK_PRIORITY;
+      return (
+        pa - pb ||
+        SUBSCRIPTION_ACCOUNT_STATUS_RANK[a.account.status] -
+          SUBSCRIPTION_ACCOUNT_STATUS_RANK[b.account.status] ||
+        a.firstSeen - b.firstSeen
+      );
+    })
+    .map((entry) => entry.account);
+
+  return {
+    hosts: hostsSummary,
+    bars: mergedBars,
+    groups,
+    accounts,
+    alerts,
+    updatedAt: globalUpdatedAt,
+    sources: mergeUniqueStrings(globalSources),
+  };
+}
+
+/**
+ * Filters multi-host quota inputs to a single `selectedHostId` (or aggregates all hosts when
+ * `selectedHostId` is omitted, empty, or `"all"`).
+ */
+export function filterMultiHostQuotasByHost(
+  inputs: readonly MultiHostQuotaInput[] | undefined,
+  selectedHostId?: string | null,
+  opts?: QuotaAlertOptions,
+): AggregatedMultiHostQuotas {
+  const cleanHostId = typeof selectedHostId === "string" ? selectedHostId.trim() : "";
+  if (!cleanHostId || cleanHostId === "all") {
+    return aggregateMultiHostQuotas(inputs, opts);
+  }
+  const filtered = (inputs ?? []).filter(
+    (entry) => entry && typeof entry.hostId === "string" && entry.hostId.trim() === cleanHostId,
+  );
+  return aggregateMultiHostQuotas(filtered, opts);
 }

@@ -323,35 +323,25 @@ function MainDetail({ agent, initialTab }: { agent: Agent; initialTab?: Tab }) {
             </Pressable>
             <Pressable
               accessibilityRole="button"
-              accessibilityLabel={`切换会话，当前共 ${switcherAgents.length} 个`}
+              accessibilityLabel={`切换 Agent（共 ${switcherAgents.length} 个）`}
               onPress={() => setV3SwitcherOpen(true)}
               style={({ pressed }) => ({
-                width: 38,
-                height: 38,
-                borderRadius: 19,
+                height: 36,
+                paddingHorizontal: 10,
+                borderRadius: radius.pill,
+                flexDirection: "row",
                 alignItems: "center",
                 justifyContent: "center",
+                gap: 5,
                 backgroundColor: pressed ? p.surface3 : p.surface,
                 borderWidth: 1,
                 borderColor: p.divider,
               })}
             >
-              <View
-                style={{
-                  minWidth: 20,
-                  height: 20,
-                  paddingHorizontal: 4,
-                  borderRadius: 6,
-                  borderWidth: 1.5,
-                  borderColor: p.ink,
-                  alignItems: "center",
-                  justifyContent: "center",
-                }}
-              >
-                <Text style={{ fontFamily: fonts.monoBold, fontSize: 11, color: p.ink, lineHeight: 14 }}>
-                  {switcherAgents.length}
-                </Text>
-              </View>
+              <MaterialCommunityIcons name="layers-outline" size={15} color={p.muted} />
+              <Text style={{ fontFamily: fonts.monoBold, fontSize: 12.5, color: p.ink, lineHeight: 16 }}>
+                {switcherAgents.length}
+              </Text>
             </Pressable>
           </View>
         </View>
