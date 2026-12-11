@@ -1952,11 +1952,90 @@ export const mockApi = {
           harness: { key: "claude", label: a?.harness ?? "claude-code", sessions: 28, steps: 512, prompts: 109, input: 1_840_000, output: 310_000, cacheRead: 9_600_000, cacheWrite: 220_000, costUsd: 26.4 },
           total: { key: "total", label: "total", sessions: 44, steps: 890, prompts: 192, input: 3_120_000, output: 495_000, cacheRead: 14_200_000, cacheWrite: 310_000, costUsd: 41.8 },
         },
+        quotas: a?.isShell
+          ? []
+          : [
+              { provider: "google", source: "agy", account: "us***@example.com", label: "5 小时滑动窗口", usedPct: 5.0, windowMinutes: 300, resetAt: Date.now() + 4 * 3_600_000 + 49 * 60_000 },
+              { provider: "google", source: "agy", account: "us***@example.com", label: "7 天周额度", usedPct: 3.0, windowMinutes: 10_080, resetAt: Date.now() + 6 * 86_400_000 + 23 * 3_600_000 },
+              { provider: "anthropic", source: "claude", account: "us***@example.com", label: "5 小时滑动窗口", usedPct: 34.5, windowMinutes: 300, resetAt: Date.now() + 2 * 3_600_000 + 18 * 60_000 },
+              { provider: "anthropic", source: "claude", account: "us***@example.com", label: "7 天周额度", usedPct: 18.0, windowMinutes: 10_080, resetAt: Date.now() + 4 * 86_400_000 },
+              { provider: "openai", source: "codex", account: "us***@example.com", label: "5 小时滑动窗口", usedPct: 84.0, windowMinutes: 300, resetAt: Date.now() + 1 * 3_600_000 + 42 * 60_000 },
+              { provider: "openai", source: "codex", account: "us***@example.com", label: "7 天周额度", usedPct: 24.0, windowMinutes: 10_080, resetAt: Date.now() + 5 * 86_400_000 },
+            ],
+      };
+    }
+    if (method === "host.quotas") {
+      const ts = Date.now();
+      const HOUR_MS = 3_600_000;
+      const DAY_MS = 86_400_000;
+      const MIN_MS = 60_000;
+      return {
+        updatedAt: ts,
+        sources: ["claude", "codex", "agy"],
         quotas: [
-          { provider: "google", account: "us***@example.com", label: "5 小时滑动窗口", usedPct: 1.0, resetAt: Date.now() + 4 * 3_600_000 + 49 * 60_000 },
-          { provider: "google", account: "us***@example.com", label: "7 天周额度", usedPct: 0.0, resetAt: Date.now() + 6 * 86_400_000 + 23 * 3_600_000 },
-          { provider: "anthropic", account: "us***@example.com", label: "5 小时滑动窗口", usedPct: 34.5, resetAt: Date.now() + 2 * 3_600_000 + 18 * 60_000 },
-          { provider: "anthropic", account: "us***@example.com", label: "7 天周额度", usedPct: 18.0, resetAt: Date.now() + 4 * 86_400_000 },
+          {
+            provider: "anthropic",
+            source: "claude",
+            account: "us***@example.com",
+            label: "5 小时滑动窗口",
+            usedPct: 35.0,
+            windowMinutes: 300,
+            resetAt: ts + 2 * HOUR_MS + 18 * MIN_MS,
+          },
+          {
+            provider: "anthropic",
+            source: "claude",
+            account: "us***@example.com",
+            label: "7 天周额度",
+            usedPct: 18.0,
+            windowMinutes: 10_080,
+            resetAt: ts + 4 * DAY_MS + 6 * HOUR_MS,
+          },
+          {
+            provider: "openai",
+            source: "codex",
+            account: "us***@example.com",
+            label: "5 小时滑动窗口",
+            usedPct: 84.0,
+            windowMinutes: 300,
+            resetAt: ts + 1 * HOUR_MS + 42 * MIN_MS,
+          },
+          {
+            provider: "openai",
+            source: "codex",
+            account: "us***@example.com",
+            label: "7 天周额度",
+            usedPct: 24.0,
+            windowMinutes: 10_080,
+            resetAt: ts + 5 * DAY_MS + 3 * HOUR_MS,
+          },
+          {
+            provider: "google",
+            source: "agy",
+            account: "us***@example.com",
+            label: "5h · Gemini",
+            usedPct: 5.0,
+            windowMinutes: 300,
+            resetAt: ts + 4 * HOUR_MS + 49 * MIN_MS,
+          },
+          {
+            provider: "google",
+            source: "agy",
+            account: "us***@example.com",
+            label: "7d · Gemini",
+            usedPct: 3.0,
+            windowMinutes: 10_080,
+            resetAt: ts + 6 * DAY_MS + 20 * HOUR_MS,
+          },
+          {
+            provider: "anthropic",
+            source: "agy",
+            account: "us***@example.com",
+            label: "5h · Claude/GPT",
+            usedPct: 0.0,
+            windowMinutes: 300,
+            resetAt: ts + 4 * HOUR_MS + 55 * MIN_MS,
+          },
         ],
       };
     }

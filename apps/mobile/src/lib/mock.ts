@@ -5,11 +5,14 @@
 import {
   PUT_LIMITS,
   agentKey,
+  canonicalUnifloHarnessId,
   getRewindCapabilityInfo,
   pairLink,
   parseConvPos,
   rowsChange,
+  sortQuotasForAgent,
   type Agent,
+  type AgentQuotaBar,
   type AssistantConfirm,
   type AssistantItem,
   type AssistantSettings,
@@ -21,6 +24,7 @@ import {
   type DeviceKind,
   type FileEntry,
   type HostPortalCapabilities,
+  type HostQuotasResult,
   type HostToolId,
   type HostTools,
   type JoinRequest,
@@ -63,6 +67,119 @@ export const MOCK_PUBLIC_URL = "https://pocket.example.com";
 
 const now = () => Date.now();
 const MIN = 60_000;
+const HOUR = 3_600_000;
+const DAY = 86_400_000;
+const QUOTA_WINDOW_5H_MINUTES = 5 * 60;
+const QUOTA_WINDOW_7D_MINUTES = 7 * 24 * 60;
+const API_KEY_MODEL_RE = /(?:deepseek|glm|qwen|kimi|moonshot|minimax|mimo|grok|ollama)/i;
+
+function buildMockQuotaSets(nowMs: number): {
+  googleBars: AgentQuotaBar[];
+  anthropicBars: AgentQuotaBar[];
+  openaiBars: AgentQuotaBar[];
+  antigravityBars: AgentQuotaBar[];
+} {
+  const googleBars: AgentQuotaBar[] = [
+    {
+      provider: "google",
+      account: "us***@example.com",
+      label: "5 小时滑动窗口",
+      usedPct: 5.0,
+      resetAt: nowMs + 4 * HOUR + 49 * MIN,
+      windowMinutes: QUOTA_WINDOW_5H_MINUTES,
+      source: "omp",
+    },
+    {
+      provider: "google",
+      account: "us***@example.com",
+      label: "7 天周额度",
+      usedPct: 3.0,
+      resetAt: nowMs + 6 * DAY + 23 * HOUR,
+      windowMinutes: QUOTA_WINDOW_7D_MINUTES,
+      source: "omp",
+    },
+  ];
+  const anthropicBars: AgentQuotaBar[] = [
+    {
+      provider: "anthropic",
+      account: "us***@example.com",
+      label: "5 小时滑动窗口",
+      usedPct: 34.5,
+      resetAt: nowMs + 2 * HOUR + 18 * MIN,
+      windowMinutes: QUOTA_WINDOW_5H_MINUTES,
+      source: "claude",
+    },
+    {
+      provider: "anthropic",
+      account: "us***@example.com",
+      label: "7 天周额度",
+      usedPct: 18.0,
+      resetAt: nowMs + 4 * DAY,
+      windowMinutes: QUOTA_WINDOW_7D_MINUTES,
+      source: "claude",
+    },
+  ];
+  const openaiBars: AgentQuotaBar[] = [
+    {
+      provider: "openai",
+      account: "us***@example.com",
+      label: "5 小时滑动窗口",
+      usedPct: 12.0,
+      resetAt: nowMs + 3 * HOUR + 25 * MIN,
+      windowMinutes: QUOTA_WINDOW_5H_MINUTES,
+      source: "codex",
+    },
+    {
+      provider: "openai",
+      account: "us***@example.com",
+      label: "7 天周额度",
+      usedPct: 24.5,
+      resetAt: nowMs + 5 * DAY + 11 * HOUR,
+      windowMinutes: QUOTA_WINDOW_7D_MINUTES,
+      source: "codex",
+    },
+  ];
+  const antigravityBars: AgentQuotaBar[] = [
+    {
+      provider: "google-antigravity",
+      account: "us***@example.com",
+      label: "Gemini Models",
+      usedPct: 5.0,
+      resetAt: nowMs + 4 * HOUR + 42 * MIN,
+      note: "Antigravity OAuth",
+      windowMinutes: QUOTA_WINDOW_5H_MINUTES,
+      source: "agy",
+    },
+    {
+      provider: "antigravity-claude",
+      account: "us***@example.com",
+      label: "Claude and GPT Models",
+      usedPct: 28.0,
+      resetAt: nowMs + 3 * HOUR + 15 * MIN,
+      note: "Antigravity OAuth",
+      windowMinutes: QUOTA_WINDOW_5H_MINUTES,
+      source: "agy",
+    },
+  ];
+  return { googleBars, anthropicBars, openaiBars, antigravityBars };
+}
+
+function buildMockQuotasForAgent(agent: Agent | undefined, nowMs: number): AgentQuotaBar[] {
+  if (!agent || agent.isShell) return [];
+  const model = agent.model?.trim() ?? "";
+  if (model && API_KEY_MODEL_RE.test(model)) return [];
+  const canonical = canonicalUnifloHarnessId(agent.harness) ?? agent.harness.trim().toLowerCase();
+  const { googleBars, anthropicBars, openaiBars, antigravityBars } = buildMockQuotaSets(nowMs);
+
+  if (canonical === "antigravity") return sortQuotasForAgent(antigravityBars, agent.harness, model || undefined);
+  if (canonical === "codex") return sortQuotasForAgent(openaiBars, agent.harness, model || undefined);
+  if (canonical === "claude") return sortQuotasForAgent(anthropicBars, agent.harness, model || undefined);
+  if (canonical === "gemini") return sortQuotasForAgent(googleBars, agent.harness, model || undefined);
+  if (canonical === "omp" || canonical === "pi") {
+    return sortQuotasForAgent([...googleBars, ...anthropicBars, ...openaiBars], agent.harness, model || undefined);
+  }
+  return [];
+}
 
 const HOST_A = "dev_macbook";
 const HOST_B = "dev_cloud_vps";
@@ -807,7 +924,7 @@ export function mockLink(): Link {
   return {
     async call(_to: string, method: RpcMethod, params: unknown) {
       await new Promise((r) => setTimeout(r, 180));
-      const p = (params ?? {}) as { agent?: string; sub?: string; text?: string; keys?: string[]; before?: string; limit?: number; space?: string; spaceName?: string; spaceId?: string; folder?: string; launcher?: string; task?: string; modelId?: string; thinkingLevel?: string; question?: string };
+      const p = (params ?? {}) as { agent?: string; sub?: string; text?: string; keys?: string[]; before?: string; limit?: number; lite?: boolean; space?: string; spaceName?: string; spaceId?: string; folder?: string; launcher?: string; task?: string; modelId?: string; thinkingLevel?: string; question?: string };
       switch (method) {
         case "agents.list":
           return { agents };
@@ -881,6 +998,15 @@ export function mockLink(): Link {
             portal: capsForHost(_to),
           };
         }
+        case "host.quotas": {
+          const t = now();
+          const { antigravityBars, anthropicBars, openaiBars } = buildMockQuotaSets(t);
+          return {
+            quotas: [...antigravityBars, ...anthropicBars, ...openaiBars],
+            updatedAt: t,
+            sources: ["agy", "claude", "codex"],
+          } satisfies HostQuotasResult;
+        }
         case "harness.icons": {
           // Placeholder shapes standing in for what a computer's Uniflo would send (not the real marks).
           const ids = (params as { ids?: string[] }).ids ?? [];
@@ -900,44 +1026,79 @@ export function mockLink(): Link {
         }
         case "agent.usage": {
           const a = agents.find((x) => x.key === p.agent);
-          const activeModel = a?.model ?? "claude-opus-5-5";
+          const t = now();
+          if (a?.isShell) {
+            return {
+              harness: a.harness,
+              sessionKey: a.sessionKey,
+              session: null,
+              models: [],
+              day24h: null,
+              day7d: null,
+              quotas: [],
+            };
+          }
+          const canonicalHarness =
+            canonicalUnifloHarnessId(a?.harness) ?? a?.harness?.trim().toLowerCase() ?? "claude";
+          const activeModel =
+            a?.model ??
+            (canonicalHarness === "codex"
+              ? "gpt-5.4"
+              : canonicalHarness === "gemini" || canonicalHarness === "antigravity"
+                ? "gemini-2.5-pro"
+                : canonicalHarness === "claude"
+                  ? "claude-opus-5-5"
+                  : undefined);
+          const breakdownModel = activeModel ?? "claude-opus-5-5";
+          const quotas = buildMockQuotasForAgent(a, t);
+          const session = {
+            turns: 4,
+            steps: 18,
+            prompts: 4,
+            input: 141_017,
+            output: 26_551,
+            cacheRead: 530_620,
+            cacheWrite: 12_400,
+            reasoning: 1_840,
+            costUsd: 1.42,
+            unpricedSteps: 0,
+            contextTokens: a?.contextTokens ?? 73_266,
+            contextLimit: a?.contextLimit ?? 200_000,
+            contextPct:
+              a?.contextTokens && a?.contextLimit
+                ? Math.round((a.contextTokens / a.contextLimit) * 10_000) / 100
+                : 36.63,
+          };
+          if (p.lite === true) {
+            return {
+              harness: a?.harness ?? "claude-code",
+              sessionKey: a?.sessionKey,
+              ...(activeModel ? { model: activeModel } : {}),
+              session,
+              models: [],
+              day24h: null,
+              day7d: null,
+              quotas,
+            };
+          }
           return {
             harness: a?.harness ?? "claude-code",
             sessionKey: a?.sessionKey,
-            model: activeModel,
-            session: {
-              turns: 4,
-              steps: 18,
-              prompts: 4,
-              input: 141_017,
-              output: 26_551,
-              cacheRead: 530_620,
-              cacheWrite: 12_400,
-              reasoning: 1_840,
-              costUsd: 1.42,
-              unpricedSteps: 0,
-              contextTokens: 73_266,
-              contextLimit: 200_000,
-              contextPct: 36.63,
-            },
+            ...(activeModel ? { model: activeModel } : {}),
+            session,
             models: [
-              { model: activeModel, steps: 14, input: 118_000, output: 22_100, cacheRead: 490_000, cacheWrite: 12_400, costUsd: 1.31, unpricedSteps: 0 },
+              { model: breakdownModel, steps: 14, input: 118_000, output: 22_100, cacheRead: 490_000, cacheWrite: 12_400, costUsd: 1.31, unpricedSteps: 0 },
               { model: "claude-haiku-5-5", steps: 4, input: 23_017, output: 4_451, cacheRead: 40_620, cacheWrite: 0, costUsd: 0.11, unpricedSteps: 0 },
             ],
             day24h: {
-              harness: { key: "claude", label: a?.harness ?? "claude-code", sessions: 6, steps: 84, prompts: 18, input: 320_000, output: 54_000, cacheRead: 1_900_000, cacheWrite: 45_000, costUsd: 4.86 },
+              harness: { key: canonicalUnifloHarnessId(a?.harness) ?? "claude", label: a?.harness ?? "claude-code", sessions: 6, steps: 84, prompts: 18, input: 320_000, output: 54_000, cacheRead: 1_900_000, cacheWrite: 45_000, costUsd: 4.86 },
               total: { key: "total", label: "total", sessions: 11, steps: 142, prompts: 31, input: 580_000, output: 88_000, cacheRead: 2_840_000, cacheWrite: 62_000, costUsd: 8.15 },
             },
             day7d: {
-              harness: { key: "claude", label: a?.harness ?? "claude-code", sessions: 28, steps: 512, prompts: 109, input: 1_840_000, output: 310_000, cacheRead: 9_600_000, cacheWrite: 220_000, costUsd: 26.4 },
+              harness: { key: canonicalUnifloHarnessId(a?.harness) ?? "claude", label: a?.harness ?? "claude-code", sessions: 28, steps: 512, prompts: 109, input: 1_840_000, output: 310_000, cacheRead: 9_600_000, cacheWrite: 220_000, costUsd: 26.4 },
               total: { key: "total", label: "total", sessions: 44, steps: 890, prompts: 192, input: 3_120_000, output: 495_000, cacheRead: 14_200_000, cacheWrite: 310_000, costUsd: 41.8 },
             },
-            quotas: [
-              { provider: "google", account: "us***@example.com", label: "5 小时滑动窗口", usedPct: 1.0, resetAt: Date.now() + 4 * 3_600_000 + 49 * 60_000 },
-              { provider: "google", account: "us***@example.com", label: "7 天周额度", usedPct: 0.0, resetAt: Date.now() + 6 * 86_400_000 + 23 * 3_600_000 },
-              { provider: "anthropic", account: "us***@example.com", label: "5 小时滑动窗口", usedPct: 34.5, resetAt: Date.now() + 2 * 3_600_000 + 18 * 60_000 },
-              { provider: "anthropic", account: "us***@example.com", label: "7 天周额度", usedPct: 18.0, resetAt: Date.now() + 4 * 86_400_000 },
-            ],
+            quotas,
           };
         }
         case "agent.models": {

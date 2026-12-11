@@ -1,6 +1,6 @@
 import { Suspense, lazy, memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore, type DragEvent as ReactDragEvent, type MouseEvent as ReactMouseEvent, type PointerEvent as ReactPointerEvent } from "react";
 import { createPortal } from "react-dom";
-import { AlertTriangle, Bell, Check, ChevronDown, ChevronRight, Columns2, Copy, Equal, ExternalLink, EyeOff, File, FileText, FolderInput, FolderOpen, FolderTree, GitBranch, Globe, GripHorizontal, HelpCircle, Keyboard, Laptop, Layers, LayoutGrid, Maximize2, MessageSquare, Minimize2, MoreHorizontal, PanelTop, Pencil, Pin, PinOff, Plus, RotateCcw, Rows2, Save, ScreenShare, Search, ShieldAlert, Sparkles, SquareArrowOutUpRight, Terminal, Trash2, X } from "lucide-react";
+import { AlertTriangle, Bell, Check, ChevronDown, ChevronRight, Columns2, Copy, Equal, ExternalLink, EyeOff, File, FileText, FolderInput, FolderOpen, FolderTree, Gauge, GitBranch, Globe, GripHorizontal, HelpCircle, Keyboard, LayoutGrid, Maximize2, MessageSquare, Minimize2, MoreHorizontal, PanelTop, Pencil, Pin, PinOff, Plus, RotateCcw, Rows2, Save, ScreenShare, Search, ShieldAlert, Sparkles, SquareArrowOutUpRight, Terminal, Trash2, X } from "lucide-react";
 import type { Agent, ConvEvent, SpaceInfo, SubSession } from "@herdr-pocket/protocol";
 import { PocketButton, PocketErrorBoundary, PocketInput, PocketModal, PocketSelect, overlayStore, useToast } from "../components/PocketUI";
 import { InstanceRuntimePopover } from "../components/InstanceRuntimePopover";
@@ -28,7 +28,7 @@ import {
   selectTrackedLostKey,
 } from "../components/SessionRecoveryModal";
 import { PortalViewerModal } from "../components/PortalViewerModal";
-import { serverLabel } from "../components/Sidebar";
+import { StatusQuotaStrip } from "../components/StatusQuotaStrip";
 import {
   SubagentComposerBar,
   SubagentHeaderLineage,
@@ -37,6 +37,7 @@ import {
 } from "../components/SubagentNav";
 import { prettyHotkey } from "../components/VoiceInput";
 import { AgentDetailPanel, type SubagentHeadInfo } from "../views/AgentsView";
+import { useAgentInlineQuota } from "../lib/agentUsageStore";
 import { FileTree, FileViewer, WebPane, matchesDeletedFilePath, type FileViewerHeadState } from "../views/WorkbenchView";
 import { assistantStore, loadAssistant } from "../lib/assistant";
 import {
@@ -1920,6 +1921,11 @@ const PaneHead = memo(function PaneHead({
   const aiBrowserHostName = liveStore.use((s) =>
     content.kind === "ai-browser" ? (s.devices[content.hostId]?.name ?? "") : "",
   );
+  const inlineQuota = useAgentInlineQuota(
+    content.kind === "agent" && agent && !agent.isShell ? agent.key : undefined,
+    agent?.harness,
+    agent?.model,
+  );
   const homePage = useClientConfig().browser.homePage;
   const localHostId = useLocalHostDeviceId();
   const [paneMenu, setPaneMenu] = useState<{ x: number; y: number } | null>(null);
@@ -2215,6 +2221,51 @@ const PaneHead = memo(function PaneHead({
           >
             <Globe size={12} />
             <span>内置浏览器</span>
+          </button>
+        ) : null}
+        {content.kind === "agent" && agent && !agent.isShell && !inSubView && mode === "term" && inlineQuota ? (
+          <button
+            type="button"
+            className={`v3-pane-quota-chip mono tone-${inlineQuota.tone}`}
+            data-testid="pane-head-quota-chip"
+            aria-label={`OAuth 额度 ${inlineQuota.compactText}`}
+            title={`${inlineQuota.tooltip}\n点击查看用量与额度详情（${shortcutText("openUsageCard")}）`}
+            onClick={(e) => {
+              const targetEl = e.currentTarget;
+              const r = targetEl.getBoundingClientRect();
+              const anchorRect = {
+                left: r.left,
+                top: r.top,
+                right: r.right,
+                bottom: r.bottom,
+                width: r.width,
+                height: r.height,
+              };
+              if (!isFocused) focusTabPane(tabId, paneId);
+              const emit = () => {
+                if (typeof window !== "undefined") {
+                  window.dispatchEvent(
+                    new CustomEvent("pocket:agent-action", {
+                      detail: {
+                        agentKey: agent.key,
+                        action: "openUsageCard",
+                        toggle: true,
+                        anchorEl: targetEl,
+                        anchorRect,
+                      },
+                    }),
+                  );
+                }
+              };
+              if (!isFocused && typeof requestAnimationFrame === "function") {
+                requestAnimationFrame(emit);
+              } else {
+                emit();
+              }
+            }}
+          >
+            <Gauge size={11} className="v3-pane-quota-ic" aria-hidden="true" />
+            <span className="v3-pane-quota-text">{inlineQuota.shortText}</span>
           </button>
         ) : null}
         <div className="v3-pane-actions">
@@ -4865,7 +4916,6 @@ export const ShellStatus = memo(function ShellStatus({ onConnectRelay }: { onCon
         : null;
     const ag = focusedAgentKey ? byKey.get(focusedAgentKey) : undefined;
 
-    let totalCount = 0;
     let blockedCount = 0;
     const [selDevice, selSpace] = selectedSpace ? (selectedSpace.split("\u0000") as [string, string]) : [null, null];
     let hasSpaceAgent = false;
@@ -4873,7 +4923,6 @@ export const ShellStatus = memo(function ShellStatus({ onConnectRelay }: { onCon
       for (let i = 0; i < list.length; i += 1) {
         const a = list[i]!;
         if (!showShells && a.isShell) continue;
-        totalCount += 1;
         if (listGroup(a, s.devices) === "blocked") blockedCount += 1;
         if (!hasSpaceAgent && selDevice && a.deviceId === selDevice && (agentSpace(a) ?? "") === selSpace) {
           hasSpaceAgent = true;
@@ -4891,13 +4940,11 @@ export const ShellStatus = memo(function ShellStatus({ onConnectRelay }: { onCon
         ? s.devices[selDevice]
         : (localHostId && s.devices[localHostId]?.online ? s.devices[localHostId] : undefined) ??
           Object.values(s.devices).find((d) => d.kind === "host" && d.online);
-    const spaceName = ag ? (agentSpace(ag) ?? "") : validSpace ? (selSpace || "未分空间") : "";
-    return `${totalCount}\u0000${blockedCount}\u0000${host?.id ?? ""}\u0000${host?.name ?? ""}\u0000${host?.online ? 1 : 0}\u0000${spaceName}`;
+    return `${blockedCount}\u0000${host?.id ?? ""}`;
   });
-  const [totalAgentsStr, blockedStr, hostId, hostName, hostOnlineStr, spaceStr] = statusSummarySig.split("\u0000");
-  const totalAgents = Number(totalAgentsStr) || 0;
+  const [blockedStr, hostId] = statusSummarySig.split("\u0000");
   const blocked = Number(blockedStr) || 0;
-  const hostOnline = hostOnlineStr === "1";
+  const effectiveQuotaHostId = hostId || localHostId || undefined;
   const voice = useClientConfig().voiceInput;
   const callStatus = voiceCallStore.use((s) => s.status);
   const callAssistant = voiceCallStore.use((s) => s.assistant);
@@ -4941,22 +4988,15 @@ export const ShellStatus = memo(function ShellStatus({ onConnectRelay }: { onCon
     () => (ovisFilter === "all" ? attentionItems : attentionItems.filter((i) => i.category === ovisFilter)),
     [attentionItems, ovisFilter],
   );
-  const hostLabel = hostId ? (localHostId && hostId === localHostId ? `本机 · ${hostName}` : hostName) : "还没有电脑";
-  const space = spaceStr || undefined;
-  const demo = isMockServer(server);
-
+  const showRelayAlert = !server || link !== "online";
   const linkText = !server
-    ? "未连接中转服务器"
-    : link === "online"
-      ? demo
-        ? "演示模式"
-        : `已连接 ${serverLabel(server)}`
-      : link === "connecting"
-        ? "正在连接…"
-        : link === "unauthorized"
-          ? "授权失效，点这里重新连接"
-          : "已断开，点这里重连";
-  const linkTone = link === "online" ? "ok" : link === "connecting" ? "warn" : "off";
+    ? "未连接中转"
+    : link === "connecting"
+      ? "正在连接…"
+      : link === "unauthorized"
+        ? "授权失效，点这里重连"
+        : "已断开，点这里重连";
+  const linkTone = link === "connecting" ? "warn" : "off";
 
   const liveCallActive = callStatus === "connecting" || callStatus === "ready";
   const callMood = resolveCallMascotMood({
@@ -4964,11 +5004,7 @@ export const ShellStatus = memo(function ShellStatus({ onConnectRelay }: { onCon
     assistant: callAssistant,
     muted: callMuted,
   });
-  const voiceButtonLabel = liveCallActive
-    ? "小羊通话中 · 点此挂断"
-    : voice.enabled
-      ? `快速说话 · ${prettyHotkey(voice.hotkey)}`
-      : "快速说话";
+  const voiceButtonLabel = liveCallActive ? "小羊通话中 · 点此挂断" : "快速说话";
   const voiceButtonTitle = liveCallActive
     ? "小羊实时语音通话中，点击挂断"
     : voice.enabled
@@ -5002,26 +5038,7 @@ export const ShellStatus = memo(function ShellStatus({ onConnectRelay }: { onCon
 
   return (
     <footer className="v3-status">
-      <span
-        className="v3-status-item"
-        title={
-          hostId
-            ? `${localHostId && hostId === localHostId ? "本机运行载体 · " : ""}${hostName} ${hostOnline ? "在线" : "离线"}`
-            : undefined
-        }
-      >
-        <Laptop size={13} />
-        <span className="truncate">{hostLabel}</span>
-      </span>
-      {space ? (
-        <span className="v3-status-item" title="空间">
-          <Layers size={13} />
-          <span className="truncate">{space}</span>
-        </span>
-      ) : null}
-      <span className="v3-status-item">
-        <span className="v3-dot dim" />
-        <span className="truncate">{totalAgents} 个 Agent</span>
+      <div className="v3-status-left">
         <div ref={ovisAnchorRef} className="v3-ovis-anchor">
           <button
             type="button"
@@ -5143,96 +5160,109 @@ export const ShellStatus = memo(function ShellStatus({ onConnectRelay }: { onCon
             </div>
           ) : null}
         </div>
-      </span>
-      <span className="grow" />
-      <UpdateStatusSegment />
-      <button
-        className="v3-status-item v3-status-btn"
-        onClick={() => (!server || link === "unauthorized" ? onConnectRelay() : link === "online" ? undefined : pingRelay())}
-        title={link === "online" ? undefined : "点这里处理连接"}
-      >
-        <span className={`v3-dot ${linkTone}`} />
-        <span className="truncate">{linkText}</span>
-      </button>
-      <div className="voice-wake-anchor">
-        <button
-          type="button"
-          data-voice-trigger="true"
-          className={`v3-status-item v3-status-btn${liveCallActive ? " on" : ""}`}
-          title={voiceButtonTitle}
-          onMouseDown={(e) => e.preventDefault()}
-          onClick={() => void handleVoiceTrigger()}
-        >
-          <img
-            className={`status-xiaoyang-avatar${callMood === "muted" ? " is-muted" : ""}`}
-            src={assetUrl(mascotAssetPath(callMood))}
-            alt=""
-          />
-          <span className="truncate">{voiceButtonLabel}</span>
-        </button>
-        {voiceSetupHint ? (
-          <div className="voice-wake-pop" role="dialog" aria-label="小羊语音尚未就绪">
-            <div className="voice-wake-pop-head">
-              <span className="row" style={{ gap: 6 }}>
-                <Sparkles size={14} style={{ color: "var(--accent-text)" }} />
-                <span>小羊语音尚未就绪</span>
-              </span>
-              <button
-                type="button"
-                className="btw-icon-btn"
-                aria-label="关闭语音配置提示"
-                onClick={() => setVoiceSetupHint(null)}
-              >
-                <X size={13} />
-              </button>
-            </div>
-            <div className="voice-wake-pop-desc">{voiceSetupHint}</div>
-            <div className="row wrap" style={{ gap: 6, justifyContent: "flex-end" }}>
-              {native.voiceSupported() ? (
-                <PocketButton
-                  size="sm"
-                  variant="soft"
-                  onClick={() => {
-                    setVoiceSetupHint(null);
-                    openSettingsFrame("voice");
-                  }}
-                >
-                  语音唤醒设置
-                </PocketButton>
-              ) : null}
-              <PocketButton
-                size="sm"
-                variant="primary"
-                onClick={() => {
-                  setVoiceSetupHint(null);
-                  openSettingsFrame("assistant");
-                }}
-              >
-                去配置小羊语音模型
-              </PocketButton>
-            </div>
-          </div>
+        {showRelayAlert ? (
+          <button
+            type="button"
+            className="v3-status-item v3-status-btn v3-status-link-alert"
+            onClick={() => (!server || link === "unauthorized" ? onConnectRelay() : pingRelay())}
+            title="点这里处理连接"
+          >
+            <span className={`v3-dot ${linkTone}`} />
+            <span className="truncate">{linkText}</span>
+          </button>
         ) : null}
       </div>
-      <button
-        type="button"
-        className="v3-status-item v3-status-btn"
-        style={{ flex: "none" }}
-        onClick={() => {
-          if (typeof window !== "undefined") {
-            window.dispatchEvent(new CustomEvent("pocket:toggle-shortcut-help"));
-          }
-        }}
-        title={`快捷键指南（${shortcutText("shortcutHelp")}）`}
-      >
-        <Keyboard size={13} />
-        <span className="v3-keys-text" data-inline-chord="Mod">{shortcutText("shortcutHelp")}</span>
-        <span>快捷键</span>
-      </button>
-      <button className="v3-status-item v3-status-btn" style={{ flex: "none" }} onClick={() => setPalette("command")} title="打开命令面板">
-        <span className="v3-keys-text" data-inline-chord="Mod">{shortcutText("palette")}</span>
-        <span>命令</span>
-      </button>
+
+      <StatusQuotaStrip hostId={effectiveQuotaHostId} />
+
+      <div className="v3-status-right">
+        <UpdateStatusSegment />
+        <div className="voice-wake-anchor">
+          <button
+            type="button"
+            data-voice-trigger="true"
+            className={`v3-status-item v3-status-btn${liveCallActive ? " on" : ""}`}
+            title={voiceButtonTitle}
+            onMouseDown={(e) => e.preventDefault()}
+            onClick={() => void handleVoiceTrigger()}
+          >
+            <img
+              className={`status-xiaoyang-avatar${callMood === "muted" ? " is-muted" : ""}`}
+              src={assetUrl(mascotAssetPath(callMood))}
+              alt=""
+            />
+            <span className="truncate">{voiceButtonLabel}</span>
+          </button>
+          {voiceSetupHint ? (
+            <div className="voice-wake-pop" role="dialog" aria-label="小羊语音尚未就绪">
+              <div className="voice-wake-pop-head">
+                <span className="row" style={{ gap: 6 }}>
+                  <Sparkles size={14} style={{ color: "var(--accent-text)" }} />
+                  <span>小羊语音尚未就绪</span>
+                </span>
+                <button
+                  type="button"
+                  className="btw-icon-btn"
+                  aria-label="关闭语音配置提示"
+                  onClick={() => setVoiceSetupHint(null)}
+                >
+                  <X size={13} />
+                </button>
+              </div>
+              <div className="voice-wake-pop-desc">{voiceSetupHint}</div>
+              <div className="row wrap" style={{ gap: 6, justifyContent: "flex-end" }}>
+                {native.voiceSupported() ? (
+                  <PocketButton
+                    size="sm"
+                    variant="soft"
+                    onClick={() => {
+                      setVoiceSetupHint(null);
+                      openSettingsFrame("voice");
+                    }}
+                  >
+                    语音唤醒设置
+                  </PocketButton>
+                ) : null}
+                <PocketButton
+                  size="sm"
+                  variant="primary"
+                  onClick={() => {
+                    setVoiceSetupHint(null);
+                    openSettingsFrame("assistant");
+                  }}
+                >
+                  去配置小羊语音模型
+                </PocketButton>
+              </div>
+            </div>
+          ) : null}
+        </div>
+        <button
+          type="button"
+          className="v3-status-item v3-status-btn v3-status-compact-key"
+          style={{ flex: "none" }}
+          onClick={() => {
+            if (typeof window !== "undefined") {
+              window.dispatchEvent(new CustomEvent("pocket:toggle-shortcut-help"));
+            }
+          }}
+          title={`快捷键指南（${shortcutText("shortcutHelp")}）`}
+          aria-label="快捷键指南"
+        >
+          <Keyboard size={13} />
+          <span className="v3-keys-text" data-inline-chord="Mod">{shortcutText("shortcutHelp")}</span>
+        </button>
+        <button
+          type="button"
+          className="v3-status-item v3-status-btn v3-status-compact-key"
+          style={{ flex: "none" }}
+          onClick={() => setPalette("command")}
+          title={`打开命令面板（${shortcutText("palette")}）`}
+          aria-label="打开命令面板"
+        >
+          <span className="v3-keys-text" data-inline-chord="Mod">{shortcutText("palette")}</span>
+        </button>
+      </div>
     </footer>
   );
 });

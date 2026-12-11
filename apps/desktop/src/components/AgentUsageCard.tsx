@@ -1,26 +1,51 @@
 import { useEffect, useId, useLayoutEffect, useMemo, useRef, useState, type RefObject } from "react";
 import { createPortal } from "react-dom";
-import { Gauge, RefreshCw, Terminal, Timer, X, Zap } from "lucide-react";
-import { resolveModelBrand, type Agent, type AgentUsageReport, type ConvEvent } from "@herdr-pocket/protocol";
+import { AlertTriangle, Gauge, RefreshCw, Terminal, Timer, X, Zap } from "lucide-react";
+import {
+  computeQuotaPace,
+  evaluateQuotaAlerts,
+  inferQuotaWindowMinutes,
+  sortQuotasForAgent,
+  type Agent,
+  type AgentQuotaBar,
+  type AgentUsageReport,
+  type ConvEvent,
+} from "@herdr-pocket/protocol";
+import { quotaAlertPrefsStore } from "../lib/hostQuotasStore";
 import {
   computeTurnTelemetry,
   fmtLatencyClean,
   fmtPctClean,
   formatContextScaleMark,
   groupQuotasByProvider,
+  providerDisplayName,
 } from "../lib/turnTelemetry";
 import { ModelBrandIcon } from "./ModelBrandIcon";
 import { PocketIconButton } from "./PocketUI";
 
-const USAGE_PORTAL_Z_INDEX = 60;
+const USAGE_PORTAL_Z_INDEX = 56;
 const USAGE_PORTAL_VIEWPORT_MARGIN_PX = 12;
 const USAGE_PORTAL_ANCHOR_GAP_PX = 8;
 const USAGE_PORTAL_MIN_WIDTH_PX = 280;
+const USAGE_PORTAL_NARROW_MIN_WIDTH_PX = 200;
+const USAGE_PORTAL_COMPACT_ANCHOR_WIDTH_PX = 440;
 const USAGE_PORTAL_MAX_WIDTH_PX = 560;
 const USAGE_PORTAL_WIDTH_INSET_PX = 12;
 const USAGE_PORTAL_MIN_HEIGHT_PX = 180;
+const USAGE_PORTAL_FALLBACK_ANCHOR_WIDTH_PX = 28;
+const USAGE_PORTAL_FALLBACK_ANCHOR_RIGHT_INSET_PX = 8;
+const USAGE_PORTAL_FALLBACK_PANE_HEAD_HEIGHT_PX = 32;
 
 const useIsomorphicLayoutEffect = typeof document !== "undefined" ? useLayoutEffect : useEffect;
+
+export interface UsageAnchorRect {
+  left: number;
+  top: number;
+  right: number;
+  bottom: number;
+  width: number;
+  height: number;
+}
 
 interface UsagePortalPlacement {
   left: number;
@@ -30,12 +55,211 @@ interface UsagePortalPlacement {
   maxHeight: number;
 }
 
-function computeUsagePortalPlacement(anchor: HTMLElement | null | undefined): UsagePortalPlacement | null {
-  if (!anchor || typeof window === "undefined") return null;
-  const rect = anchor.getBoundingClientRect();
-  if (rect.width <= 0 || rect.height <= 0) return null;
+function toUsageAnchorRect(r: DOMRectReadOnly | UsageAnchorRect): UsageAnchorRect {
+  return {
+    left: r.left,
+    top: r.top,
+    right: r.right,
+    bottom: r.bottom,
+    width: r.width,
+    height: r.height,
+  };
+}
+
+function resolveLiveTopAnchor(
+  anchorEl: HTMLElement | null | undefined,
+  anchorRef: RefObject<HTMLElement | null> | undefined,
+  fallbackRect: UsageAnchorRect | null | undefined,
+): { rect: UsageAnchorRect | null; paneBounds: UsageAnchorRect | null } {
+  const paneHead = anchorEl?.isConnected ? anchorEl.closest(".v3-pane-head") : null;
+  const rawHeadRect = paneHead ? paneHead.getBoundingClientRect() : null;
+  const validPaneHeadRect =
+    rawHeadRect && rawHeadRect.width > 0 && rawHeadRect.height > 0 ? toUsageAnchorRect(rawHeadRect) : null;
+
+  const paneRoot = anchorRef?.current?.isConnected ? anchorRef.current : null;
+  const rawRootRect = paneRoot ? paneRoot.getBoundingClientRect() : null;
+  const validPaneRootRect =
+    rawRootRect && rawRootRect.width > 0 && rawRootRect.height > 0 ? toUsageAnchorRect(rawRootRect) : null;
+
+  const paneBounds = validPaneHeadRect ?? validPaneRootRect;
+
+  if (anchorEl?.isConnected) {
+    const r = anchorEl.getBoundingClientRect();
+    if (r.width > 0 && r.height > 0) {
+      return { rect: toUsageAnchorRect(r), paneBounds };
+    }
+    if (validPaneHeadRect) {
+      const right = Math.max(
+        validPaneHeadRect.left + USAGE_PORTAL_FALLBACK_ANCHOR_WIDTH_PX,
+        validPaneHeadRect.right - USAGE_PORTAL_FALLBACK_ANCHOR_RIGHT_INSET_PX,
+      );
+      return {
+        rect: {
+          left: right - USAGE_PORTAL_FALLBACK_ANCHOR_WIDTH_PX,
+          right,
+          top: validPaneHeadRect.top,
+          bottom: validPaneHeadRect.bottom,
+          width: USAGE_PORTAL_FALLBACK_ANCHOR_WIDTH_PX,
+          height: validPaneHeadRect.height,
+        },
+        paneBounds: validPaneHeadRect,
+      };
+    }
+  }
+
+  if (validPaneRootRect) {
+    const right = Math.max(
+      validPaneRootRect.left + USAGE_PORTAL_FALLBACK_ANCHOR_WIDTH_PX,
+      validPaneRootRect.right - USAGE_PORTAL_FALLBACK_ANCHOR_RIGHT_INSET_PX,
+    );
+    return {
+      rect: {
+        left: right - USAGE_PORTAL_FALLBACK_ANCHOR_WIDTH_PX,
+        right,
+        top: validPaneRootRect.top,
+        bottom: validPaneRootRect.top + USAGE_PORTAL_FALLBACK_PANE_HEAD_HEIGHT_PX,
+        width: USAGE_PORTAL_FALLBACK_ANCHOR_WIDTH_PX,
+        height: USAGE_PORTAL_FALLBACK_PANE_HEAD_HEIGHT_PX,
+      },
+      paneBounds: validPaneRootRect,
+    };
+  }
+
+  if (fallbackRect && fallbackRect.width > 0 && fallbackRect.height > 0) {
+    if (typeof window !== "undefined") {
+      const vw = window.innerWidth;
+      const vh = window.innerHeight;
+      const maxW = Math.max(1, vw - USAGE_PORTAL_VIEWPORT_MARGIN_PX * 2);
+      const maxH = Math.max(1, vh - USAGE_PORTAL_VIEWPORT_MARGIN_PX * 2);
+      const w = Math.min(fallbackRect.width, maxW);
+      const h = Math.min(fallbackRect.height, maxH);
+      const maxL = Math.max(
+        USAGE_PORTAL_VIEWPORT_MARGIN_PX,
+        vw - w - USAGE_PORTAL_VIEWPORT_MARGIN_PX,
+      );
+      const maxT = Math.max(
+        USAGE_PORTAL_VIEWPORT_MARGIN_PX,
+        vh - h - USAGE_PORTAL_VIEWPORT_MARGIN_PX,
+      );
+      const left = Math.max(USAGE_PORTAL_VIEWPORT_MARGIN_PX, Math.min(fallbackRect.left, maxL));
+      const top = Math.max(USAGE_PORTAL_VIEWPORT_MARGIN_PX, Math.min(fallbackRect.top, maxT));
+      return {
+        rect: { left, top, right: left + w, bottom: top + h, width: w, height: h },
+        paneBounds: null,
+      };
+    }
+    return { rect: fallbackRect, paneBounds: null };
+  }
+
+  return { rect: null, paneBounds: null };
+}
+
+function computeUsagePortalPlacement(
+  anchor: HTMLElement | null | undefined,
+  anchorRect?: UsageAnchorRect | null,
+  paneBounds?: UsageAnchorRect | null,
+): UsagePortalPlacement | null {
+  if (typeof window === "undefined") return null;
   const viewportW = window.innerWidth;
   const viewportH = window.innerHeight;
+  const viewportInnerW = Math.max(1, viewportW - USAGE_PORTAL_VIEWPORT_MARGIN_PX * 2);
+  const viewportInnerH = Math.max(1, viewportH - USAGE_PORTAL_VIEWPORT_MARGIN_PX * 2);
+  const maxViewportH = Math.max(USAGE_PORTAL_MIN_HEIGHT_PX, viewportInnerH);
+
+  if (anchorRect) {
+    const rect = anchorRect;
+    if (rect.width <= 0 || rect.height <= 0) return null;
+    const maxAllowedW = viewportInnerW;
+    const hasPaneBounds = Boolean(paneBounds && paneBounds.width > 0 && paneBounds.height > 0);
+    const effectivePaneLeft = hasPaneBounds
+      ? Math.max(
+          USAGE_PORTAL_VIEWPORT_MARGIN_PX,
+          Math.round(paneBounds!.left + USAGE_PORTAL_ANCHOR_GAP_PX),
+        )
+      : USAGE_PORTAL_VIEWPORT_MARGIN_PX;
+    const effectivePaneRight = hasPaneBounds
+      ? Math.min(
+          viewportW - USAGE_PORTAL_VIEWPORT_MARGIN_PX,
+          Math.round(paneBounds!.right - USAGE_PORTAL_ANCHOR_GAP_PX),
+        )
+      : viewportW - USAGE_PORTAL_VIEWPORT_MARGIN_PX;
+    const effectivePaneAvailW = effectivePaneRight - effectivePaneLeft;
+    const paneMaxW = hasPaneBounds
+      ? Math.max(USAGE_PORTAL_NARROW_MIN_WIDTH_PX, effectivePaneAvailW)
+      : maxAllowedW;
+    const desiredW = Math.min(
+      Math.max(
+        USAGE_PORTAL_COMPACT_ANCHOR_WIDTH_PX,
+        Math.round(rect.width - USAGE_PORTAL_WIDTH_INSET_PX),
+      ),
+      USAGE_PORTAL_MAX_WIDTH_PX,
+    );
+    const width = Math.min(desiredW, maxAllowedW, paneMaxW);
+    const preferredLeft =
+      rect.width < USAGE_PORTAL_COMPACT_ANCHOR_WIDTH_PX
+        ? Math.round(rect.right - width)
+        : Math.round(rect.left + (rect.width - width) / 2);
+    const viewportMinLeft = USAGE_PORTAL_VIEWPORT_MARGIN_PX;
+    const viewportMaxLeft = Math.max(
+      viewportMinLeft,
+      viewportW - width - USAGE_PORTAL_VIEWPORT_MARGIN_PX,
+    );
+    let minLeft = viewportMinLeft;
+    let maxLeft = viewportMaxLeft;
+    if (hasPaneBounds && effectivePaneAvailW >= width) {
+      const paneMinLeft = Math.max(viewportMinLeft, effectivePaneLeft);
+      const paneMaxLeft = Math.min(viewportMaxLeft, effectivePaneRight - width);
+      if (paneMinLeft <= paneMaxLeft) {
+        minLeft = paneMinLeft;
+        maxLeft = paneMaxLeft;
+      }
+    }
+    const left = Math.max(minLeft, Math.min(preferredLeft, maxLeft));
+
+    const availAbove = Math.floor(rect.top - USAGE_PORTAL_ANCHOR_GAP_PX - USAGE_PORTAL_VIEWPORT_MARGIN_PX);
+    if (availAbove >= USAGE_PORTAL_MIN_HEIGHT_PX) {
+      const bottom = Math.max(
+        USAGE_PORTAL_VIEWPORT_MARGIN_PX,
+        Math.round(viewportH - (rect.top - USAGE_PORTAL_ANCHOR_GAP_PX)),
+      );
+      const maxAboveHeight = Math.min(
+        viewportInnerH,
+        availAbove,
+        Math.max(1, viewportH - bottom - USAGE_PORTAL_VIEWPORT_MARGIN_PX),
+      );
+      return {
+        left,
+        bottom,
+        width,
+        maxHeight: maxAboveHeight,
+      };
+    }
+
+    const belowTop = Math.max(
+      USAGE_PORTAL_VIEWPORT_MARGIN_PX,
+      Math.round(rect.bottom + USAGE_PORTAL_ANCHOR_GAP_PX),
+    );
+    const availBelow = Math.floor(viewportH - belowTop - USAGE_PORTAL_VIEWPORT_MARGIN_PX);
+    if (availBelow >= USAGE_PORTAL_MIN_HEIGHT_PX) {
+      return {
+        left,
+        top: belowTop,
+        width,
+        maxHeight: Math.min(viewportInnerH, availBelow),
+      };
+    }
+
+    return {
+      left,
+      top: USAGE_PORTAL_VIEWPORT_MARGIN_PX,
+      width,
+      maxHeight: viewportInnerH,
+    };
+  }
+
+  if (!anchor) return null;
+  const rect = anchor.getBoundingClientRect();
+  if (rect.width <= 0 || rect.height <= 0) return null;
   const maxAllowedW = Math.max(USAGE_PORTAL_MIN_WIDTH_PX, viewportW - USAGE_PORTAL_VIEWPORT_MARGIN_PX * 2);
   const desiredW = Math.min(
     Math.max(USAGE_PORTAL_MIN_WIDTH_PX, Math.round(rect.width - USAGE_PORTAL_WIDTH_INSET_PX)),
@@ -48,7 +272,6 @@ function computeUsagePortalPlacement(anchor: HTMLElement | null | undefined): Us
     Math.min(centeredLeft, viewportW - width - USAGE_PORTAL_VIEWPORT_MARGIN_PX),
   );
   const availAbove = Math.floor(rect.top - USAGE_PORTAL_ANCHOR_GAP_PX - USAGE_PORTAL_VIEWPORT_MARGIN_PX);
-  const maxViewportH = Math.max(USAGE_PORTAL_MIN_HEIGHT_PX, viewportH - USAGE_PORTAL_VIEWPORT_MARGIN_PX * 2);
   if (availAbove >= USAGE_PORTAL_MIN_HEIGHT_PX) {
     return {
       left,
@@ -289,6 +512,8 @@ export function AgentUsageCard({
   onClose,
   onRunInTerminal,
   anchorRef,
+  anchorEl,
+  anchorRect,
 }: {
   agent: Agent;
   report: AgentUsageReport | null;
@@ -299,6 +524,8 @@ export function AgentUsageCard({
   onClose: () => void;
   onRunInTerminal?: () => void;
   anchorRef?: RefObject<HTMLElement | null>;
+  anchorEl?: HTMLElement | null;
+  anchorRect?: UsageAnchorRect | null;
 }) {
   const uid = useId().replace(/:/g, "");
   const s = report?.session ?? null;
@@ -307,21 +534,32 @@ export function AgentUsageCard({
     () => computeTurnTelemetry(events, report, agent),
     [agent, events, report],
   );
-  const quotaGroups = useMemo(
-    () => groupQuotasByProvider(report?.quotas),
-    [report?.quotas],
-  );
-
   const activeModelId = report?.model || agent.model || "";
-  const activeBrand = resolveModelBrand(activeModelId);
-  const defaultProviderKey = useMemo(() => {
-    if (quotaGroups.length === 0) return "";
-    if (activeBrand) {
-      const matched = quotaGroups.find((g) => g.providerKey === activeBrand);
-      if (matched) return matched.providerKey;
+  const warnRemainingPct = quotaAlertPrefsStore.use((st) => st.warnRemainingPct);
+  const sortedQuotas = useMemo(
+    () => sortQuotasForAgent(report?.quotas ?? [], agent.harness, activeModelId || undefined),
+    [activeModelId, agent.harness, report?.quotas],
+  );
+  const quotaAlerts = useMemo(
+    () => evaluateQuotaAlerts(sortedQuotas, { warnRemainingPct }),
+    [sortedQuotas, warnRemainingPct],
+  );
+  const quotaGroups = useMemo(
+    () => groupQuotasByProvider(sortedQuotas),
+    [sortedQuotas],
+  );
+  const rawBarsByProvider = useMemo(() => {
+    const map = new Map<string, AgentQuotaBar[]>();
+    for (const q of sortedQuotas) {
+      const key = providerDisplayName(q.provider).toLowerCase();
+      const list = map.get(key);
+      if (list) list.push(q);
+      else map.set(key, [q]);
     }
-    return quotaGroups[0]!.providerKey;
-  }, [activeBrand, quotaGroups]);
+    return map;
+  }, [sortedQuotas]);
+
+  const defaultProviderKey = quotaGroups[0]?.providerKey ?? "";
 
   const [selectedProviderKey, setSelectedProviderKey] = useState<string>("");
   useEffect(() => {
@@ -362,17 +600,28 @@ export function AgentUsageCard({
 
   const showVialColumn = hasContext;
   const cardRef = useRef<HTMLElement | null>(null);
-  const [portalPos, setPortalPos] = useState<UsagePortalPlacement | null>(() =>
-    typeof document !== "undefined" ? computeUsagePortalPlacement(anchorRef?.current) : null,
-  );
+  const [portalPos, setPortalPos] = useState<UsagePortalPlacement | null>(() => {
+    if (typeof document === "undefined") return null;
+    if (anchorEl || anchorRect) {
+      const { rect, paneBounds } = resolveLiveTopAnchor(anchorEl, anchorRef, anchorRect);
+      return computeUsagePortalPlacement(anchorRef?.current, rect, paneBounds);
+    }
+    return computeUsagePortalPlacement(anchorRef?.current);
+  });
 
   useIsomorphicLayoutEffect(() => {
-    if (!anchorRef || typeof window === "undefined" || typeof document === "undefined") {
+    if ((!anchorRef && !anchorEl && !anchorRect) || typeof window === "undefined" || typeof document === "undefined") {
       setPortalPos(null);
       return;
     }
-    const update = () => {
-      const next = computeUsagePortalPlacement(anchorRef.current);
+    const measure = () => {
+      const next =
+        anchorEl || anchorRect
+          ? (() => {
+              const { rect, paneBounds } = resolveLiveTopAnchor(anchorEl, anchorRef, anchorRect);
+              return computeUsagePortalPlacement(anchorRef?.current, rect, paneBounds);
+            })()
+          : computeUsagePortalPlacement(anchorRef?.current);
       setPortalPos((prev) => {
         if (!prev && !next) return prev;
         if (
@@ -389,20 +638,31 @@ export function AgentUsageCard({
         return next;
       });
     };
-    update();
-    window.addEventListener("resize", update);
-    window.addEventListener("scroll", update, true);
+    measure();
+    window.addEventListener("resize", measure);
+    window.addEventListener("scroll", measure, true);
     let ro: ResizeObserver | null = null;
-    if (typeof ResizeObserver !== "undefined" && anchorRef.current) {
-      ro = new ResizeObserver(update);
-      ro.observe(anchorRef.current);
+    if (typeof ResizeObserver !== "undefined") {
+      const targets = new Set<Element>();
+      if (anchorEl?.isConnected) {
+        targets.add(anchorEl);
+        const head = anchorEl.closest(".v3-pane-head");
+        if (head) targets.add(head);
+      }
+      if (anchorRef?.current) {
+        targets.add(anchorRef.current);
+      }
+      if (targets.size > 0) {
+        ro = new ResizeObserver(measure);
+        for (const el of targets) ro.observe(el);
+      }
     }
     return () => {
-      window.removeEventListener("resize", update);
-      window.removeEventListener("scroll", update, true);
+      window.removeEventListener("resize", measure);
+      window.removeEventListener("scroll", measure, true);
       ro?.disconnect();
     };
-  }, [anchorRef]);
+  }, [anchorEl, anchorRef, anchorRect]);
 
   useEffect(() => {
     if (typeof window === "undefined") return;
@@ -410,7 +670,14 @@ export function AgentUsageCard({
       const target = e.target as Node | null;
       if (!target) return;
       if (cardRef.current?.contains(target)) return;
-      if (target instanceof Element && target.closest(".composer-hud-pill")) return;
+      if (
+        target instanceof Element &&
+        target.closest(
+          ".composer-hud-pill, .composer-quota-pill, .v3-pane-quota-chip, .mp-quota-chip, .mp-quota-alert-banner",
+        )
+      ) {
+        return;
+      }
       onClose();
     };
     const onKeyDown = (e: KeyboardEvent) => {
@@ -424,7 +691,7 @@ export function AgentUsageCard({
     };
   }, [onClose]);
 
-  const usePortal = Boolean(anchorRef && portalPos && typeof document !== "undefined");
+  const usePortal = Boolean((anchorRef || anchorEl || anchorRect) && portalPos && typeof document !== "undefined");
   const cardNode = (
     <section
       ref={cardRef}
@@ -492,6 +759,26 @@ export function AgentUsageCard({
         <div className="usage-empty">正在统计本地会话与模型额度…</div>
       ) : (
         <div className="usage-card-body">
+          {quotaAlerts.length > 0 ? (() => {
+            const topAlert = quotaAlerts[0]!;
+            const paceHint = topAlert.pace?.projectedExhaustText || topAlert.pace?.label || "";
+            return (
+              <div
+                className={`quota-alert-banner sev-${topAlert.severity}`}
+                data-testid="usage-quota-alert-banner"
+                role="status"
+              >
+                <AlertTriangle size={13} className="quota-alert-ic" aria-hidden="true" />
+                <div className="quota-alert-copy">
+                  <span className="quota-alert-headline">{topAlert.headline}</span>
+                  {paceHint ? <span className="quota-alert-pace mono">{paceHint}</span> : null}
+                </div>
+                {quotaAlerts.length > 1 ? (
+                  <span className="quota-alert-more mono">+{quotaAlerts.length - 1}</span>
+                ) : null}
+              </div>
+            );
+          })() : null}
           <div className={`usage-hud-grid${showVialColumn ? " with-vial" : ""}`}>
             {showVialColumn ? (
               <ContextTestTube
@@ -616,21 +903,56 @@ export function AgentUsageCard({
                     ) : null}
                   </div>
                   <div className="usage-quota-list">
-                    {activeQuotaGroup.bars.map((q, idx) => (
-                      <div key={`${activeQuotaGroup.providerKey}-${idx}`} className="usage-quota-row">
-                        <span className="usage-quota-win">{q.windowLabel}</span>
-                        <div className="usage-quota-bar">
-                          <span
-                            className={`usage-quota-bar-fill ${q.remainPct < 20 ? "bad" : q.remainPct < 50 ? "warn" : "ok"}`}
-                            style={{ width: `${Math.max(2, Math.min(100, q.remainPct))}%` }}
-                          />
+                    {activeQuotaGroup.bars.map((q, idx) => {
+                      const rawBar = rawBarsByProvider.get(activeQuotaGroup.providerKey)?.[idx];
+                      const windowMinutes = rawBar ? inferQuotaWindowMinutes(rawBar) : undefined;
+                      const pace = rawBar ? computeQuotaPace(q.usedPct, rawBar.resetAt, windowMinutes) : null;
+                      const barTone = q.remainPct < 20 ? "bad" : q.remainPct < 50 ? "warn" : "ok";
+                      const fillWidth = q.usedPct > 0 ? Math.max(2, Math.min(100, q.usedPct)) : 0;
+                      return (
+                        <div key={`${activeQuotaGroup.providerKey}-${idx}`} className="usage-quota-item">
+                          <div className="usage-quota-row">
+                            <span className="usage-quota-win">{q.windowLabel}</span>
+                            <div
+                              className="usage-quota-bar"
+                              title={
+                                pace
+                                  ? `已用 ${fmtPctClean(q.usedPct)} · 时间进度 ${fmtPctClean(pace.elapsedPct)} · ${pace.label}`
+                                  : `已用 ${fmtPctClean(q.usedPct)} · 剩余 ${fmtPctClean(q.remainPct)}`
+                              }
+                            >
+                              <div className="usage-quota-bar-clip">
+                                <span
+                                  className={`usage-quota-bar-fill ${barTone}`}
+                                  style={{ width: `${fillWidth}%` }}
+                                />
+                              </div>
+                              {pace ? (
+                                <span
+                                  className={`qov-pace-tick status-${pace.status}`}
+                                  style={{ left: `${Math.max(0, Math.min(100, pace.elapsedPct))}%` }}
+                                  aria-hidden="true"
+                                />
+                              ) : null}
+                            </div>
+                            <span className="usage-quota-meta mono">
+                              剩 {fmtPctClean(q.remainPct)}
+                              {q.resetText ? ` · ${q.resetText}` : ""}
+                            </span>
+                          </div>
+                          {pace ? (
+                            <div className="usage-quota-pace-row">
+                              <span className={`qov-pace-badge status-${pace.status} mono`}>
+                                {pace.label}
+                              </span>
+                              {pace.projectedExhaustText ? (
+                                <span className="qov-pace-proj mono">{pace.projectedExhaustText}</span>
+                              ) : null}
+                            </div>
+                          ) : null}
                         </div>
-                        <span className="usage-quota-meta mono">
-                          {fmtPctClean(q.remainPct)}
-                          {q.resetText ? ` · ${q.resetText}` : ""}
-                        </span>
-                      </div>
-                    ))}
+                      );
+                    })}
                   </div>
                 </div>
               ) : null}

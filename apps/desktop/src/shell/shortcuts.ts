@@ -206,7 +206,7 @@ export const SHORTCUTS: Shortcut[] = [
   { id: "focusComposer", category: "agent", label: "聚焦对话输入框", when: "对话模式", keys: ["Mod", "L"] },
   { id: "openModelPicker", category: "agent", label: "切换模型", when: "对话模式", keys: ["Mod", "Alt", "M"] },
   { id: "openThinkingPicker", category: "agent", label: "调整思考强度", when: "对话模式", keys: ["Mod", "Alt", "T"] },
-  { id: "openUsageCard", category: "agent", label: "查看会话用量统计", when: "对话模式", keys: ["Mod", "Alt", "U"] },
+  { id: "openUsageCard", category: "agent", label: "查看会话用量统计", when: "对话 / 终端", keys: ["Mod", "Alt", "U"] },
   { id: "interruptAgent", category: "agent", label: "中断当前 Agent 回复", when: "运行中", keys: ["Mod", "."] },
 ];
 
