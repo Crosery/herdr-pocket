@@ -5715,7 +5715,25 @@ export class Host {
       );
     },
     "host.quotas": async (p) => {
-      return getHostOAuthQuotas({ forceRefresh: p?.forceRefresh === true });
+      const res = getHostOAuthQuotas({ forceRefresh: p?.forceRefresh === true });
+      const hostId = this.deviceId || undefined;
+      const hostName = this.opts.config.name || hostname() || undefined;
+      if (!hostId && !hostName) return res;
+      const quotas = res.quotas.map((bar) => ({
+        ...bar,
+        ...(hostId && !bar.hostId ? { hostId } : {}),
+        ...(hostName && !bar.hostName ? { hostName } : {}),
+      }));
+      const accounts = res.accounts?.map((acc) => ({
+        ...acc,
+        ...(hostId && !acc.hostId ? { hostId } : {}),
+        ...(hostName && !acc.hostName ? { hostName } : {}),
+      }));
+      return {
+        ...res,
+        quotas,
+        ...(accounts ? { accounts } : {}),
+      };
     },
     "agent.peerMessage": async (p, device) => {
       this.writable();

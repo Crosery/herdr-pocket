@@ -545,7 +545,13 @@ function compiledStyleFor(style: StyleMap): StyleMap {
   if (compiled) return compiled;
   const merged: StyleMap = {};
   for (const k of Object.keys(style)) merged[k] = { ...StyleSheet.flatten(style[k]) };
-  for (const k of Object.keys(lib.styles)) merged[k] = { ...lib.styles[k], ...StyleSheet.flatten(style[k]) };
+  for (const k of Object.keys(lib.styles)) {
+    const baseRule =
+      k === "code_inline"
+        ? { ...lib.styles[k], borderWidth: 0, borderColor: "transparent", padding: 0 }
+        : lib.styles[k];
+    merged[k] = { ...baseRule, ...StyleSheet.flatten(style[k]) };
+  }
   for (const k of Object.keys(merged)) merged[`_VIEW_SAFE_${k}`] = lib.removeTextStyleProps(merged[k]!);
   compiled = StyleSheet.create(merged);
   compiledStyles.set(style, compiled);

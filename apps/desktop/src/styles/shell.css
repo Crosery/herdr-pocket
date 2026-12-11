@@ -3242,44 +3242,98 @@
 
 .v3-quota-chip {
   height: 20px;
-  padding: 0 7px;
+  padding: 0 6px;
   border-radius: var(--r-pill);
   border: 1px solid var(--divider);
   background: var(--surface-2);
   color: var(--ink);
   font-size: calc(11px * var(--ts, 1));
   font-weight: 600;
-  gap: 5px;
+  gap: 4px;
   flex: 0 0 auto;
   transition: border-color 0.14s ease, background 0.14s ease, color 0.14s ease, box-shadow 0.14s ease;
-}
-
-.v3-quota-chip.tone-ok {
-  border-color: color-mix(in srgb, var(--mint-text) 24%, var(--divider));
-  background: color-mix(in srgb, var(--mint-soft) 36%, var(--surface-2));
-  color: var(--ink);
-}
-
-.v3-quota-chip.tone-warn,
-.v3-quota-chip.alert-warn {
-  border-color: color-mix(in srgb, var(--warn-text) 42%, var(--divider));
-  background: color-mix(in srgb, var(--warn-soft) 72%, var(--surface-2));
-  color: var(--warn-text);
-}
-
-.v3-quota-chip.tone-bad,
-.v3-quota-chip.alert-critical,
-.v3-quota-chip.alert-exhausted {
-  border-color: color-mix(in srgb, var(--blush-text) 48%, var(--divider));
-  background: color-mix(in srgb, var(--blush-soft) 78%, var(--surface-2));
-  color: var(--blush-text);
 }
 
 .v3-quota-chip:hover,
 .v3-quota-chip.is-active {
   border-color: var(--line-pink);
-  background: var(--accent-soft);
-  color: var(--accent-text);
+  background: var(--surface-3);
+  color: var(--ink);
+}
+
+.v3-quota-chip.tone-ok,
+.v3-quota-chip.is-ok {
+  border-color: color-mix(in srgb, var(--mint-text) 28%, var(--divider));
+  background: color-mix(in srgb, var(--mint-soft) 44%, var(--surface-2));
+  color: var(--ink);
+}
+
+.v3-quota-chip.tone-ok:hover,
+.v3-quota-chip.is-ok:hover {
+  border-color: color-mix(in srgb, var(--mint-text) 56%, var(--divider));
+  background: color-mix(in srgb, var(--mint-soft) 68%, var(--surface-2));
+  color: var(--ink);
+}
+
+.v3-quota-chip.tone-ok.is-active,
+.v3-quota-chip.is-ok.is-active {
+  border-color: var(--mint-text);
+  background: color-mix(in srgb, var(--mint-soft) 84%, var(--surface));
+  color: var(--mint-text);
+  box-shadow: 0 0 0 1px color-mix(in srgb, var(--mint-text) 32%, transparent), 0 1px 4px color-mix(in srgb, var(--mint-text) 16%, transparent);
+}
+
+.v3-quota-chip.tone-warn,
+.v3-quota-chip.is-warn,
+.v3-quota-chip.alert-warn {
+  border-color: color-mix(in srgb, var(--warn-text) 44%, var(--divider));
+  background: color-mix(in srgb, var(--warn-soft) 72%, var(--surface-2));
+  color: var(--warn-text);
+}
+
+.v3-quota-chip.tone-warn:hover,
+.v3-quota-chip.is-warn:hover,
+.v3-quota-chip.alert-warn:hover {
+  border-color: color-mix(in srgb, var(--warn-text) 68%, var(--divider));
+  background: color-mix(in srgb, var(--warn-soft) 86%, var(--surface));
+  color: var(--warn-text);
+}
+
+.v3-quota-chip.tone-warn.is-active,
+.v3-quota-chip.is-warn.is-active,
+.v3-quota-chip.alert-warn.is-active {
+  border-color: var(--warn-text);
+  background: color-mix(in srgb, var(--warn-soft) 94%, var(--surface));
+  color: var(--warn-text);
+  box-shadow: 0 0 0 1px color-mix(in srgb, var(--warn-text) 34%, transparent), 0 1px 4px color-mix(in srgb, var(--warn-text) 18%, transparent);
+}
+
+.v3-quota-chip.tone-bad,
+.v3-quota-chip.is-bad,
+.v3-quota-chip.alert-critical,
+.v3-quota-chip.alert-exhausted {
+  border-color: color-mix(in srgb, var(--blush-text) 50%, var(--divider));
+  background: color-mix(in srgb, var(--blush-soft) 78%, var(--surface-2));
+  color: var(--blush-text);
+}
+
+.v3-quota-chip.tone-bad:hover,
+.v3-quota-chip.is-bad:hover,
+.v3-quota-chip.alert-critical:hover,
+.v3-quota-chip.alert-exhausted:hover {
+  border-color: color-mix(in srgb, var(--blush-text) 74%, var(--divider));
+  background: color-mix(in srgb, var(--blush-soft) 90%, var(--surface));
+  color: var(--blush-text);
+}
+
+.v3-quota-chip.tone-bad.is-active,
+.v3-quota-chip.is-bad.is-active,
+.v3-quota-chip.alert-critical.is-active,
+.v3-quota-chip.alert-exhausted.is-active {
+  border-color: var(--blush-text);
+  background: color-mix(in srgb, var(--blush-soft) 96%, var(--surface));
+  color: var(--blush-text);
+  box-shadow: 0 0 0 1px color-mix(in srgb, var(--blush-text) 38%, transparent), 0 1px 5px color-mix(in srgb, var(--blush-text) 20%, transparent);
 }
 
 .v3-quota-chip:focus-visible,
@@ -3287,6 +3341,40 @@
 .v3-quota-empty-btn:focus-visible {
   outline: none;
   box-shadow: var(--ring-focus);
+}
+
+.v3-quota-micro-ring {
+  flex: none;
+  display: block;
+  overflow: visible;
+}
+
+.v3-quota-ring-track {
+  stroke: color-mix(in srgb, currentColor 18%, transparent);
+}
+
+.v3-quota-ring-arc {
+  transition: stroke-dashoffset 0.2s ease;
+}
+
+.v3-quota-ring-arc.tone-ok {
+  stroke: var(--mint-text);
+}
+
+.v3-quota-ring-arc.tone-warn {
+  stroke: var(--warn-text);
+}
+
+.v3-quota-ring-arc.tone-bad {
+  stroke: var(--bad, var(--blush-text));
+}
+
+.v3-quota-ring-exhausted-fill {
+  fill: color-mix(in srgb, var(--blush-soft) 88%, transparent);
+}
+
+.v3-quota-ring-exhausted-stroke {
+  stroke: var(--bad, var(--blush-text));
 }
 
 .v3-quota-chip-name {
@@ -3300,34 +3388,23 @@
   font-weight: 700;
 }
 
-.v3-quota-mini-bar {
-  width: 28px;
-  height: 4px;
-  border-radius: var(--r-pill);
-  background: var(--surface-3);
-  overflow: hidden;
+.v3-quota-host-tag {
   display: inline-flex;
   align-items: center;
-  flex: none;
-}
-
-.v3-quota-mini-fill {
-  display: block;
-  height: 100%;
+  max-width: 48px;
+  height: 14px;
+  padding: 0 4px;
   border-radius: var(--r-pill);
-  transition: width 0.2s ease;
-}
-
-.v3-quota-mini-fill.tone-ok {
-  background: var(--mint-text);
-}
-
-.v3-quota-mini-fill.tone-warn {
-  background: var(--warn-text);
-}
-
-.v3-quota-mini-fill.tone-bad {
-  background: var(--blush-text);
+  background: color-mix(in srgb, currentColor 11%, transparent);
+  color: inherit;
+  opacity: 0.86;
+  font-size: calc(9.5px * var(--ts, 1));
+  font-weight: 600;
+  line-height: 1;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  flex: 0 1 auto;
 }
 
 .v3-quota-alert-ic {
@@ -3344,33 +3421,7 @@
   font-size: calc(11px * var(--ts, 1));
   font-weight: 700;
   flex: none;
-  transition: border-color 0.14s ease, background 0.14s ease, color 0.14s ease;
-}
-
-.v3-quota-aggregate-btn {
-  gap: 4px;
-  color: var(--ink);
-}
-
-.v3-quota-aggregate-btn.tone-ok {
-  border-color: color-mix(in srgb, var(--mint-text) 24%, var(--divider));
-  background: color-mix(in srgb, var(--mint-soft) 36%, var(--surface-2));
-  color: var(--ink);
-}
-
-.v3-quota-aggregate-btn.tone-warn,
-.v3-quota-aggregate-btn.alert-warn {
-  border-color: color-mix(in srgb, var(--warn-text) 42%, var(--divider));
-  background: color-mix(in srgb, var(--warn-soft) 72%, var(--surface-2));
-  color: var(--warn-text);
-}
-
-.v3-quota-aggregate-btn.tone-bad,
-.v3-quota-aggregate-btn.alert-critical,
-.v3-quota-aggregate-btn.alert-exhausted {
-  border-color: color-mix(in srgb, var(--blush-text) 48%, var(--divider));
-  background: color-mix(in srgb, var(--blush-soft) 78%, var(--surface-2));
-  color: var(--blush-text);
+  transition: border-color 0.14s ease, background 0.14s ease, color 0.14s ease, box-shadow 0.14s ease;
 }
 
 .v3-quota-overflow-btn:hover,
@@ -3378,6 +3429,86 @@
   border-color: var(--line-pink);
   background: var(--accent-soft);
   color: var(--accent-text);
+}
+
+.v3-quota-aggregate-btn {
+  gap: 4px;
+  color: var(--ink);
+}
+
+.v3-quota-aggregate-btn.tone-ok,
+.v3-quota-aggregate-btn.is-ok {
+  border-color: color-mix(in srgb, var(--mint-text) 28%, var(--divider));
+  background: color-mix(in srgb, var(--mint-soft) 44%, var(--surface-2));
+  color: var(--ink);
+}
+
+.v3-quota-aggregate-btn.tone-ok:hover,
+.v3-quota-aggregate-btn.is-ok:hover {
+  border-color: color-mix(in srgb, var(--mint-text) 56%, var(--divider));
+  background: color-mix(in srgb, var(--mint-soft) 68%, var(--surface-2));
+  color: var(--ink);
+}
+
+.v3-quota-aggregate-btn.tone-ok.is-active,
+.v3-quota-aggregate-btn.is-ok.is-active {
+  border-color: var(--mint-text);
+  background: color-mix(in srgb, var(--mint-soft) 84%, var(--surface));
+  color: var(--mint-text);
+  box-shadow: 0 0 0 1px color-mix(in srgb, var(--mint-text) 32%, transparent);
+}
+
+.v3-quota-aggregate-btn.tone-warn,
+.v3-quota-aggregate-btn.is-warn,
+.v3-quota-aggregate-btn.alert-warn {
+  border-color: color-mix(in srgb, var(--warn-text) 44%, var(--divider));
+  background: color-mix(in srgb, var(--warn-soft) 72%, var(--surface-2));
+  color: var(--warn-text);
+}
+
+.v3-quota-aggregate-btn.tone-warn:hover,
+.v3-quota-aggregate-btn.is-warn:hover,
+.v3-quota-aggregate-btn.alert-warn:hover {
+  border-color: color-mix(in srgb, var(--warn-text) 68%, var(--divider));
+  background: color-mix(in srgb, var(--warn-soft) 86%, var(--surface));
+  color: var(--warn-text);
+}
+
+.v3-quota-aggregate-btn.tone-warn.is-active,
+.v3-quota-aggregate-btn.is-warn.is-active,
+.v3-quota-aggregate-btn.alert-warn.is-active {
+  border-color: var(--warn-text);
+  background: color-mix(in srgb, var(--warn-soft) 94%, var(--surface));
+  color: var(--warn-text);
+  box-shadow: 0 0 0 1px color-mix(in srgb, var(--warn-text) 34%, transparent);
+}
+
+.v3-quota-aggregate-btn.tone-bad,
+.v3-quota-aggregate-btn.is-bad,
+.v3-quota-aggregate-btn.alert-critical,
+.v3-quota-aggregate-btn.alert-exhausted {
+  border-color: color-mix(in srgb, var(--blush-text) 50%, var(--divider));
+  background: color-mix(in srgb, var(--blush-soft) 78%, var(--surface-2));
+  color: var(--blush-text);
+}
+
+.v3-quota-aggregate-btn.tone-bad:hover,
+.v3-quota-aggregate-btn.is-bad:hover,
+.v3-quota-aggregate-btn.alert-critical:hover,
+.v3-quota-aggregate-btn.alert-exhausted:hover {
+  border-color: color-mix(in srgb, var(--blush-text) 74%, var(--divider));
+  background: color-mix(in srgb, var(--blush-soft) 90%, var(--surface));
+  color: var(--blush-text);
+}
+
+.v3-quota-aggregate-btn.tone-bad.is-active,
+.v3-quota-aggregate-btn.is-bad.is-active,
+.v3-quota-aggregate-btn.alert-critical.is-active,
+.v3-quota-aggregate-btn.alert-exhausted.is-active {
+  border-color: var(--blush-text);
+  background: color-mix(in srgb, var(--blush-soft) 96%, var(--surface));
+  color: var(--blush-text);
+  box-shadow: 0 0 0 1px color-mix(in srgb, var(--blush-text) 38%, transparent);
 }
 
 /* CodexBar-style OAuth quota overview popover */
@@ -3442,6 +3573,50 @@
   flex: none;
 }
 
+.qov-host-filters {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  flex-wrap: wrap;
+  min-width: 0;
+}
+
+.qov-host-pill {
+  display: inline-flex;
+  align-items: center;
+  max-width: 152px;
+  height: 22px;
+  padding: 0 8px;
+  border-radius: var(--r-pill);
+  border: 1px solid var(--divider);
+  background: var(--surface-2);
+  color: var(--muted);
+  font-size: calc(11px * var(--ts, 1));
+  font-weight: 600;
+  font-family: inherit;
+  cursor: pointer;
+  min-width: 0;
+  transition: border-color 0.14s ease, background 0.14s ease, color 0.14s ease;
+}
+
+.qov-host-pill:hover {
+  border-color: var(--line-pink);
+  background: var(--surface-3);
+  color: var(--ink);
+}
+
+.qov-host-pill.is-active {
+  border-color: var(--line-pink);
+  background: var(--accent-soft);
+  color: var(--accent-text);
+  font-weight: 700;
+}
+
+.qov-host-pill:focus-visible {
+  outline: none;
+  box-shadow: var(--ring-focus);
+}
+
 .qov-prefs-row {
   display: flex;
   align-items: center;
@@ -3489,6 +3664,16 @@
   border-radius: var(--r-xs);
   border: 1px dashed var(--divider);
   background: var(--surface-2);
+}
+
+.qov-empty-inline {
+  padding: 8px 10px;
+  border-radius: var(--r-xs);
+  border: 1px dashed var(--divider);
+  background: var(--surface-2);
+  color: var(--muted);
+  font-size: calc(11px * var(--ts, 1));
+  line-height: 1.45;
 }
 
 .qov-empty-ic {
@@ -3542,7 +3727,8 @@
   display: flex;
   align-items: center;
   justify-content: space-between;
-  gap: 8px;
+  gap: 6px;
+  flex-wrap: wrap;
   min-width: 0;
 }
 
@@ -3563,8 +3749,20 @@
   display: inline-flex;
   align-items: center;
   gap: 5px;
+  flex-wrap: wrap;
   min-width: 0;
   flex: 0 1 auto;
+}
+
+.qov-host-pill-mini {
+  max-width: 120px;
+  padding: 1px 6px;
+  border-radius: var(--r-pill);
+  border: 1px solid var(--divider);
+  background: var(--surface);
+  color: var(--muted);
+  font-size: calc(10px * var(--ts, 1));
+  font-weight: 600;
 }
 
 .qov-meta-pill {
@@ -3697,6 +3895,154 @@
   align-items: center;
   gap: 6px;
   flex: none;
+}
+
+.qov-accounts-section {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.qov-accounts-toggle {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  width: 100%;
+  padding: 7px 9px;
+  border-radius: var(--r-xs);
+  border: 1px solid var(--divider);
+  background: var(--surface-2);
+  color: var(--ink);
+  font-size: calc(11.5px * var(--ts, 1));
+  font-weight: 700;
+  font-family: inherit;
+  cursor: pointer;
+  min-width: 0;
+  transition: border-color 0.14s ease, background 0.14s ease;
+}
+
+.qov-accounts-toggle:hover {
+  border-color: var(--line-pink);
+  background: var(--surface-3);
+}
+
+.qov-accounts-toggle:focus-visible {
+  outline: none;
+  box-shadow: var(--ring-focus);
+}
+
+.qov-accounts-toggle-left {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  min-width: 0;
+}
+
+.qov-accounts-warn-badge {
+  padding: 1px 6px;
+  border-radius: var(--r-pill);
+  background: var(--warn-soft);
+  color: var(--warn-text);
+  font-size: calc(10px * var(--ts, 1));
+  font-weight: 700;
+  flex: none;
+}
+
+.qov-accounts-list {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.qov-account-row {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  padding: 8px 10px;
+  border-radius: var(--r-xs);
+  border: 1px solid var(--divider);
+  background: var(--surface-2);
+}
+
+.qov-account-top {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  min-width: 0;
+}
+
+.qov-account-brand {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+}
+
+.qov-account-title {
+  font-size: calc(12px * var(--ts, 1));
+  font-weight: 700;
+  color: var(--ink);
+}
+
+.qov-account-plan {
+  padding: 0 5px;
+  border-radius: var(--r-pill);
+  background: var(--surface-3);
+  color: var(--muted);
+  font-size: calc(10px * var(--ts, 1));
+  font-weight: 600;
+  flex: none;
+}
+
+.qov-account-status {
+  padding: 1px 6px;
+  border-radius: var(--r-pill);
+  font-size: calc(10px * var(--ts, 1));
+  font-weight: 700;
+  flex: none;
+}
+
+.qov-account-status.status-ok {
+  background: var(--mint-soft);
+  color: var(--mint-text);
+}
+
+.qov-account-status.status-warn {
+  background: var(--warn-soft);
+  color: var(--warn-text);
+}
+
+.qov-account-status.status-bad {
+  background: var(--blush-soft);
+  color: var(--blush-text);
+}
+
+.qov-account-status.status-muted {
+  background: var(--surface-3);
+  color: var(--muted);
+}
+
+.qov-account-meta {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  flex-wrap: wrap;
+  min-width: 0;
+}
+
+.qov-account-balance {
+  font-size: calc(10.5px * var(--ts, 1));
+  font-weight: 700;
+  color: var(--ink);
+}
+
+.qov-account-note {
+  font-size: calc(10.5px * var(--ts, 1));
+  line-height: 1.4;
+  color: var(--muted);
+  overflow-wrap: anywhere;
 }
 
 @media (max-width: 1080px) {

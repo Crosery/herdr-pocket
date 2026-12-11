@@ -1,5 +1,5 @@
 import { useEffect, useState, type ComponentType } from "react";
-import { AppWindow, Bell, Blocks, ChevronLeft, ChevronRight, Cpu, Info, Link2, Mic, RefreshCw, ScrollText, Settings2, Sparkles } from "lucide-react";
+import { AppWindow, Bell, Blocks, ChevronLeft, ChevronRight, Cpu, Gauge, Info, Link2, Mic, RefreshCw, ScrollText, Settings2, Sparkles } from "lucide-react";
 import { XiaoyangOrb } from "../components/MascotAndVendor";
 import { PocketBadge } from "../components/PocketUI";
 import { serverLabel } from "../components/Sidebar";
@@ -12,11 +12,13 @@ import { AssistantSettings, type AssistantTab } from "./settings/AssistantSettin
 import { AboutPane, BrowserPane, ConnectionPane, GeneralPane, NotificationsPane, PerformancePane, UpdatesPane, linkLabel } from "./settings/Panes";
 import { PluginsPane } from "./settings/PluginsPane";
 import { LogsPane } from "./settings/LogsPane";
+import { QuotasPane } from "./settings/QuotasPane";
 import { PaneTitle } from "./settings/rows";
 
 export type SettingsSection =
   | "general"
   | "connection"
+  | "quotas"
   | "voice"
   | "notifications"
   | "assistant"
@@ -30,6 +32,7 @@ export type SettingsSection =
 const SECTIONS: Array<{ id: SettingsSection; title: string; icon: ComponentType<{ size?: number }> }> = [
   { id: "general", title: "通用", icon: Settings2 },
   { id: "connection", title: "连接", icon: Link2 },
+  { id: "quotas", title: "订阅与额度", icon: Gauge },
   { id: "voice", title: "语音唤醒与声纹", icon: Mic },
   { id: "notifications", title: "通知", icon: Bell },
   { id: "assistant", title: "小羊助理", icon: Sparkles },
@@ -94,6 +97,8 @@ export function SettingsView({
         return <GeneralPane onReopenGuide={onReopenGuide} />;
       case "connection":
         return <ConnectionPane onConnectRelay={onConnectRelay} onPairPhone={onPairPhone} />;
+      case "quotas":
+        return <QuotasPane onOpenMachines={() => onSection("connection")} />;
       case "voice":
         return (
           <div className="pane">
@@ -102,7 +107,7 @@ export function SettingsView({
           </div>
         );
       case "notifications":
-        return <NotificationsPane />;
+        return <NotificationsPane onOpenQuotas={() => onSection("quotas")} />;
       case "assistant":
         return (
           <div className="pane">

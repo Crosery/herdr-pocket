@@ -13,9 +13,12 @@ import { CreateAgentSheet, type CreateTarget } from "./CreateAgentSheet";
 import { allAgents, useLive, useSettings } from "../lib/store";
 import { agentSpace, agentTitle, canUseMobileChatUi, relTime } from "../lib/format";
 import { computeV3TabBarMetrics, horizontalPad } from "../lib/layoutMetrics";
+import { resolveMobileAgentStatusKey, resolveMobileAgentStatusStyle } from "../lib/mobileUiHelpers";
 import { pingNow } from "../lib/relay";
 import { usePalette } from "../theme/theme";
 import { agentStatusLabel, effectiveAgentStatus, fonts, radius, space } from "../theme/tokens";
+
+export { resolveMobileAgentStatusStyle };
 
 type ViewMode = "active" | "space";
 
@@ -159,19 +162,20 @@ export function AgentsHubV3() {
 
   const renderTaskRow = (agent: Agent, idx: number, showSpaceName: boolean) => {
     const online = isOnline(agent);
-    const st = effectiveAgentStatus(agent);
-    const dotColor = !online ? p.faint : st === "blocked" ? p.primary : st === "working" ? p.lavender : st === "done" ? p.mint : p.faint;
-    const subParts = [
+    const statusKey = resolveMobileAgentStatusKey(agent, online);
+    const statusStyle = resolveMobileAgentStatusStyle(statusKey, p);
+    const statusText = online ? agentStatusLabel(agent) : "离线";
+    const originParts = [
       !hostFilter && hosts.length > 1 ? devices[agent.deviceId]?.name : null,
       showSpaceName ? agentSpace(agent) : null,
-      online ? agentStatusLabel(agent) : "离线",
-      agent.listeningPorts?.length ? `:${agent.listeningPorts[0]!.port}` : null,
-      agent.subagents
-        ? agent.subagentsWorking
-          ? `子任务 ${agent.subagentsWorking}/${agent.subagents}`
-          : `${agent.subagents} 子任务`
-        : null,
     ].filter(Boolean);
+    const originText = originParts.length > 0 ? originParts.join(" · ") : (agent.where || agent.harness || "");
+    const primaryPort = agent.listeningPorts?.length ? `:${agent.listeningPorts[0]!.port}` : null;
+    const subagentBadge = agent.subagents
+      ? agent.subagentsWorking
+        ? `${agent.subagentsWorking}/${agent.subagents}`
+        : `${agent.subagents}子`
+      : null;
 
     return (
       <Pressable
@@ -202,13 +206,14 @@ export function AgentsHubV3() {
               width: 11,
               height: 11,
               borderRadius: 6,
-              backgroundColor: dotColor,
+              backgroundColor: statusStyle.dot,
               borderWidth: 2,
               borderColor: p.surface,
             }}
           />
         </View>
-        <View style={{ flex: 1, minWidth: 0, gap: 2, overflow: "hidden" }}>
+        <View style={{ flex: 1, minWidth: 0, gap: 5, overflow: "hidden" }}>
+          {/* Row 1: crisp agent title + compact relative timestamp */}
           <View style={{ flexDirection: "row", alignItems: "center", gap: 8, minWidth: 0 }}>
             <Text numberOfLines={1} style={{ flex: 1, minWidth: 0, fontFamily: fonts.bodyBold, fontSize: 14.5, color: online ? p.ink : p.muted }}>
               {agentTitle(agent)}
@@ -217,16 +222,79 @@ export function AgentsHubV3() {
               {relTime(agent.statusSince ?? agent.updatedAt)}
             </Text>
           </View>
-          <Text
-            numberOfLines={1}
-            style={{
-              fontSize: 12,
-              fontFamily: online && st === "blocked" ? fonts.bodySemi : fonts.body,
-              color: online && st === "blocked" ? p.accentText : p.muted,
-            }}
-          >
-            {subParts.join(" · ")}
-          </Text>
+          {/* Row 2: muted host · space on left + compact semantic pill cluster on right */}
+          <View style={{ flexDirection: "row", alignItems: "center", gap: 8, minWidth: 0 }}>
+            <Text numberOfLines={1} style={{ flex: 1, minWidth: 0, fontSize: 12, fontFamily: fonts.body, color: p.muted }}>
+              {originText}
+            </Text>
+            <View style={{ flexShrink: 0, flexDirection: "row", alignItems: "center", gap: 5 }}>
+              <View
+                style={{
+                  flexDirection: "row",
+                  alignItems: "center",
+                  gap: 4,
+                  paddingHorizontal: 7,
+                  paddingVertical: 2,
+                  borderRadius: radius.pill,
+                  backgroundColor: statusStyle.bg,
+                  borderWidth: 1,
+                  borderColor: statusStyle.border,
+                }}
+              >
+                <View style={{ width: 5, height: 5, borderRadius: 3, backgroundColor: statusStyle.dot }} />
+                <Text numberOfLines={1} style={{ fontSize: 11, fontFamily: fonts.bodySemi, color: statusStyle.fg }}>
+                  {statusText}
+                </Text>
+              </View>
+              {primaryPort ? (
+                <View
+                  style={{
+                    paddingHorizontal: 6,
+                    paddingVertical: 2,
+                    borderRadius: radius.pill,
+                    backgroundColor: p.surface2,
+                    borderWidth: 1,
+                    borderColor: p.divider,
+                  }}
+                >
+                  <Text numberOfLines={1} style={{ fontSize: 10.5, fontFamily: fonts.mono, color: p.muted }}>
+                    {primaryPort}
+                  </Text>
+                </View>
+              ) : null}
+              {subagentBadge ? (
+                <View
+                  style={{
+                    flexDirection: "row",
+                    alignItems: "center",
+                    gap: 3,
+                    paddingHorizontal: 6,
+                    paddingVertical: 2,
+                    borderRadius: radius.pill,
+                    backgroundColor: agent.subagentsWorking ? p.skyContainer : p.surface2,
+                    borderWidth: 1,
+                    borderColor: p.divider,
+                  }}
+                >
+                  <MaterialCommunityIcons
+                    name="source-branch"
+                    size={10.5}
+                    color={agent.subagentsWorking ? p.sky : p.muted}
+                  />
+                  <Text
+                    numberOfLines={1}
+                    style={{
+                      fontSize: 10.5,
+                      fontFamily: fonts.mono,
+                      color: agent.subagentsWorking ? p.sky : p.muted,
+                    }}
+                  >
+                    {subagentBadge}
+                  </Text>
+                </View>
+              ) : null}
+            </View>
+          </View>
         </View>
       </Pressable>
     );
@@ -364,9 +432,9 @@ export function AgentsHubV3() {
                 {(
                   [
                     { key: null, label: "全部", count: 0, tone: p.ink },
-                    { key: "blocked" as const, label: "需要你", count: counts.blocked, tone: p.primary },
-                    { key: "working" as const, label: "工作中", count: counts.working, tone: p.lavender },
-                    { key: "done" as const, label: "已完成", count: counts.done, tone: p.muted },
+                    { key: "blocked" as const, label: "需要你", count: counts.blocked, tone: p.warn },
+                    { key: "working" as const, label: "工作中", count: counts.working, tone: p.sky },
+                    { key: "done" as const, label: "已完成", count: counts.done, tone: p.mint },
                   ] as const
                 ).map((item) => {
                   const on = statusFilter === item.key;

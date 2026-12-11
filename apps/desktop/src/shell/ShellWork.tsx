@@ -29,6 +29,7 @@ import {
 } from "../components/SessionRecoveryModal";
 import { PortalViewerModal } from "../components/PortalViewerModal";
 import { StatusQuotaStrip } from "../components/StatusQuotaStrip";
+import type { HostQuotaTarget } from "../lib/hostQuotasStore";
 import {
   SubagentComposerBar,
   SubagentHeaderLineage,
@@ -4945,6 +4946,29 @@ export const ShellStatus = memo(function ShellStatus({ onConnectRelay }: { onCon
   const [blockedStr, hostId] = statusSummarySig.split("\u0000");
   const blocked = Number(blockedStr) || 0;
   const effectiveQuotaHostId = hostId || localHostId || undefined;
+  const onlineHostsSig = liveStore.use((s) =>
+    Object.values(s.devices)
+      .filter((d) => d.kind === "host" && d.online)
+      .map((d) => `${d.id}\u0000${d.name}`)
+      .sort()
+      .join("\u0001"),
+  );
+  const onlineQuotaHosts = useMemo<HostQuotaTarget[]>(() => {
+    const list: HostQuotaTarget[] = [];
+    if (onlineHostsSig) {
+      for (const part of onlineHostsSig.split("\u0001")) {
+        if (!part) continue;
+        const sep = part.indexOf("\u0000");
+        const id = sep >= 0 ? part.slice(0, sep) : part;
+        const name = sep >= 0 ? part.slice(sep + 1) : "";
+        if (id) list.push({ id, name: name || id });
+      }
+    }
+    if (effectiveQuotaHostId && !list.some((h) => h.id === effectiveQuotaHostId)) {
+      list.push({ id: effectiveQuotaHostId, name: effectiveQuotaHostId });
+    }
+    return list;
+  }, [effectiveQuotaHostId, onlineHostsSig]);
   const voice = useClientConfig().voiceInput;
   const callStatus = voiceCallStore.use((s) => s.status);
   const callAssistant = voiceCallStore.use((s) => s.assistant);
@@ -5173,7 +5197,7 @@ export const ShellStatus = memo(function ShellStatus({ onConnectRelay }: { onCon
         ) : null}
       </div>
 
-      <StatusQuotaStrip hostId={effectiveQuotaHostId} />
+      <StatusQuotaStrip hostId={effectiveQuotaHostId} hosts={onlineQuotaHosts} />
 
       <div className="v3-status-right">
         <UpdateStatusSegment />

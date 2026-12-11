@@ -1,5 +1,5 @@
 import { useState } from "react";
-import { Blocks, ChevronLeft, ChevronRight, GraduationCap, Link2, LogOut, Mic, QrCode, RefreshCw, ScrollText, Sliders, Sparkles } from "lucide-react";
+import { Blocks, ChevronLeft, ChevronRight, Gauge, GraduationCap, Link2, LogOut, Mic, QrCode, RefreshCw, ScrollText, Sliders, Sparkles } from "lucide-react";
 import type { PortalDisplayMode } from "@herdr-pocket/protocol";
 import { PROTOCOL_VERSION } from "@herdr-pocket/protocol";
 import { H5InstallAppCard } from "../components/H5InstallAppCard";
@@ -15,12 +15,14 @@ import { signOut } from "../lib/relay";
 import { liveStore, settingsStore, updateSettings, type ThemeChoice } from "../lib/store";
 import { availableThemes, getThemePack, themeStore } from "../lib/themes";
 import { isDesktopUpdateBadgeVisible, updateStore } from "../lib/updates";
+import { classifyServerMode } from "../shell/ShellSidebar";
 import { AssistantSettings, type AssistantTab } from "../views/settings/AssistantSettings";
 import { LogsPane } from "../views/settings/LogsPane";
 import { UpdatesPane } from "../views/settings/Panes";
 import { PluginsPane, type MarketplaceTab } from "../views/settings/PluginsPane";
+import { QuotasPane } from "../views/settings/QuotasPane";
 
-type SubPane = "assistant" | "extensions" | "display" | "voice" | "updates" | "logs" | null;
+type SubPane = "quotas" | "assistant" | "extensions" | "display" | "voice" | "updates" | "logs" | null;
 
 const LINK_LABELS: Record<string, string> = {
   idle: "未连接",
@@ -87,17 +89,19 @@ export function MobileSettingsTab({
 
   if (subPane) {
     const title =
-      subPane === "assistant"
-        ? "小羊助理设置"
-        : subPane === "extensions"
-          ? "扩展市场"
-          : subPane === "display"
-            ? "显示与排版"
-            : subPane === "voice"
-              ? "降噪、声纹与试听"
-              : subPane === "updates"
-                ? "组件与版本更新"
-                : "运行日志与诊断";
+      subPane === "quotas"
+        ? "订阅与额度"
+        : subPane === "assistant"
+          ? "小羊助理设置"
+          : subPane === "extensions"
+            ? "扩展市场"
+            : subPane === "display"
+              ? "显示与排版"
+              : subPane === "voice"
+                ? "降噪、声纹与试听"
+                : subPane === "updates"
+                  ? "组件与版本更新"
+                  : "运行日志与诊断";
     return (
       <div className="mp-detail-root">
         <div className="mp-detail-header">
@@ -109,6 +113,7 @@ export function MobileSettingsTab({
           </div>
         </div>
         <div className="mp-scroll">
+          {subPane === "quotas" ? <QuotasPane /> : null}
           {subPane === "assistant" ? <AssistantSettings subTab={assistantTab} onSubTab={setAssistantTab} /> : null}
           {subPane === "extensions" ? <PluginsPane embedded initialTab={extTab} /> : null}
           {subPane === "voice" ? <VoiceInputSetup audioOnly /> : null}
@@ -173,6 +178,7 @@ export function MobileSettingsTab({
   }
 
   const dotColor = link === "online" ? "#3FB68B" : link === "connecting" ? "var(--mp-lavender)" : "var(--mp-error)";
+  const serverMode = classifyServerMode(server);
   const scaleLabel = SCALES.find((sc) => Math.abs(textScale - sc.value) < 0.04)?.label ?? "标准";
   const portalLabel = PORTAL_MODES.find((m) => m.value === portalDisplayMode)?.label ?? "默认收起";
 
@@ -187,7 +193,14 @@ export function MobileSettingsTab({
           <XiaoyangOrb mood={link === "online" ? "hello" : "waiting"} size={52} />
           <div className="grow" style={{ minWidth: 0 }}>
             <div className="truncate" style={{ fontWeight: 800, fontSize: fs(17) }}>{deviceName}</div>
-            <div className="faint truncate" style={{ fontSize: fs(12.5) }}>{serverLabel(server)}</div>
+            <div
+              className="faint truncate"
+              style={{ fontSize: fs(12.5) }}
+              title={server ? serverLabel(server) : undefined}
+              data-server-mode={serverMode.mode}
+            >
+              {serverMode.label}
+            </div>
             <div className="row" style={{ gap: 6, marginTop: 4, fontSize: fs(12.5) }}>
               <span style={{ width: 8, height: 8, borderRadius: 4, background: dotColor, display: "inline-block" }} />
               <span style={{ fontWeight: 700 }}>{LINK_LABELS[link] ?? link}</span>
@@ -207,6 +220,26 @@ export function MobileSettingsTab({
             切换服务器
           </PocketButton>
         </div>
+      </div>
+
+      {/* Multi-host subscriptions & quotas */}
+      <div className="mp-section-head"><span>订阅与额度</span></div>
+      <div className="mp-card-list">
+        <button
+          type="button"
+          className="mp-setting-row"
+          data-testid="mobile-settings-quotas"
+          onClick={() => openSubPane("quotas")}
+        >
+          <div className="row" style={{ gap: 10, minWidth: 0 }}>
+            <Gauge size={17} style={{ color: "var(--mp-accent-text)", flexShrink: 0 }} />
+            <div style={{ minWidth: 0 }}>
+              <div style={{ fontWeight: 700, fontSize: fs(14) }}>订阅与额度</div>
+              <div className="faint truncate" style={{ fontSize: fs(12) }}>多设备 OAuth 订阅、余额与低额度预警</div>
+            </div>
+          </div>
+          <ChevronRight size={16} className="faint" />
+        </button>
       </div>
 
       {/* Appearance & Display (streamlined: Theme stays inline, typography & portal live in subpage) */}

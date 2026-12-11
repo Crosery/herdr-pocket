@@ -93,6 +93,11 @@ import { useLive, usePending, useSettings, type PendingSend } from "../lib/store
 import { useKeyboardState } from "../lib/useKeyboardState";
 import { parseClickableFileTarget, type ParsedFileTarget } from "../lib/fileLinks";
 import { fixCjkEmphasis } from "../lib/markdown";
+import {
+  MOBILE_CHAT_BOTTOM_CLEARANCE_PX,
+  MOBILE_SCROLL_OVERFLOW_EPSILON_PX,
+  resolveMobileScrollFabVisibility,
+} from "../lib/mobileUiHelpers";
 import { openSub, SUB_STATUS, type Crumb } from "../lib/subnav";
 import { parseTerminalChatTranscript } from "../lib/terminalChat";
 import { usePalette } from "../theme/theme";
@@ -105,7 +110,16 @@ import { ReplyDots, SendMark } from "./outbox";
 import { CuteIcon } from "./icons";
 import { ModelBrandIcon } from "./ModelBrandIcon";
 
-export { MOBILE_PARTIAL_JSON_KEY_RE, foldEvents, mergeEvents, prettyMaybeJson, pushModelSwitch, toolSummary, type Row };
+export {
+  MOBILE_PARTIAL_JSON_KEY_RE,
+  foldEvents,
+  mergeEvents,
+  prettyMaybeJson,
+  pushModelSwitch,
+  resolveMobileScrollFabVisibility,
+  toolSummary,
+  type Row,
+};
 
 const clock = (ts: number) => {
   const d = new Date(ts);
@@ -250,11 +264,15 @@ function makeMdStyles(p: Palette, scale: number) {
     ordered_list_icon: { color: p.accentText },
     code_inline: {
       fontFamily: fonts.mono,
-      fontSize: base * 0.86,
-      backgroundColor: p.surface3,
+      fontSize: base * 0.85,
+      backgroundColor: p.lineSoft,
       color: p.ink,
-      borderRadius: radius.xs,
+      borderWidth: 0,
+      borderColor: "transparent",
+      borderRadius: 5,
+      padding: 0,
       paddingHorizontal: 4,
+      paddingVertical: 1,
     },
     fence: {
       fontFamily: fonts.mono,
@@ -302,10 +320,13 @@ function makeThinkingMdStyles(p: Palette, scale: number) {
     ordered_list_icon: { color: p.faint },
     code_inline: {
       fontFamily: fonts.mono,
-      fontSize: base * 0.92,
-      backgroundColor: p.surface2,
+      fontSize: base * 0.9,
+      backgroundColor: p.lineSoft,
       color: p.ink,
-      borderRadius: radius.xs,
+      borderWidth: 0,
+      borderColor: "transparent",
+      borderRadius: 4,
+      padding: 0,
       paddingHorizontal: 4,
     },
     fence: {
@@ -533,67 +554,157 @@ const MobileInlineImageThumb = memo(function MobileInlineImageThumb({
   );
 });
 
-/** PC-aligned TodoWrite progress checklist card. */
+/** PC-aligned collapsible TodoWrite progress checklist card (full-width, 3px progress bar, zero strikethrough). */
 const MobileTodoChecklistCard = memo(function MobileTodoChecklistCard({ items }: { items: MobileParsedTodoEntry[] }) {
   const p = usePalette();
+  const [collapsed, setCollapsed] = useState(false);
   if (!items.length) return null;
   const doneCount = items.filter((i) => i.done).length;
+  const allDone = doneCount === items.length;
+  const progressPct = Math.max(0, Math.min(100, Math.round((doneCount / items.length) * 100)));
+  const visibleItems = items.slice(0, 12);
   return (
     <View
       style={{
-        marginLeft: 26,
-        marginTop: 4,
-        marginBottom: 4,
+        alignSelf: "stretch",
+        marginTop: 6,
+        marginBottom: 6,
         borderRadius: radius.md,
         borderWidth: 1,
         borderColor: p.divider,
-        backgroundColor: p.surface2,
-        paddingHorizontal: space.md,
-        paddingVertical: space.sm,
-        gap: 6,
+        backgroundColor: p.surface,
+        overflow: "hidden",
       }}
     >
-      <View style={{ flexDirection: "row", alignItems: "center", gap: 6 }}>
-        <MaterialCommunityIcons name="format-list-checks" size={14} color={p.accentText} />
-        <Text style={{ fontFamily: fonts.bodyBold, fontSize: 12, color: p.ink }}>任务清单</Text>
+      <Pressable
+        accessibilityRole="button"
+        accessibilityState={{ expanded: !collapsed }}
+        accessibilityLabel={`任务清单，已完成 ${doneCount}/${items.length}，${collapsed ? "点按展开" : "点按收起"}`}
+        onPress={() => setCollapsed((v) => !v)}
+        style={({ pressed }) => ({
+          flexDirection: "row",
+          alignItems: "center",
+          gap: 7,
+          paddingHorizontal: space.md,
+          paddingVertical: 9,
+          backgroundColor: pressed ? p.surface2 : p.surface,
+        })}
+      >
+        <MaterialCommunityIcons
+          name="format-list-checks"
+          size={15}
+          color={allDone ? p.mint : p.accentText}
+        />
+        <Text style={{ fontFamily: fonts.bodyBold, fontSize: 12.5, color: p.ink }}>任务清单</Text>
         <View
           style={{
             marginLeft: "auto",
             paddingHorizontal: 7,
-            paddingVertical: 1,
+            paddingVertical: 1.5,
             borderRadius: radius.pill,
-            backgroundColor: p.accentContainer,
+            backgroundColor: allDone ? p.mintContainer : p.surface2,
+            borderWidth: 1,
+            borderColor: p.divider,
           }}
         >
-          <Text style={{ fontFamily: fonts.monoBold, fontSize: 11, color: p.accentText }}>
+          <Text style={{ fontFamily: fonts.monoBold, fontSize: 11, color: allDone ? p.mint : p.muted }}>
             {doneCount}/{items.length}
           </Text>
         </View>
+        <MaterialCommunityIcons
+          name={collapsed ? "chevron-down" : "chevron-up"}
+          size={16}
+          color={p.muted}
+        />
+      </Pressable>
+
+      {/* Sleek 3px progress bar */}
+      <View style={{ height: 3, backgroundColor: p.surface3, overflow: "hidden" }}>
+        <View
+          style={{
+            height: 3,
+            width: `${progressPct}%`,
+            backgroundColor: allDone ? p.mint : p.accentText,
+          }}
+        />
       </View>
-      <View style={{ gap: 4 }}>
-        {items.slice(0, 12).map((item, idx) => (
-          <View key={`${idx}-${item.text.slice(0, 20)}`} style={{ flexDirection: "row", alignItems: "flex-start", gap: 6 }}>
-            <MaterialCommunityIcons
-              name={item.done ? "check-circle" : item.active ? "progress-clock" : "circle-outline"}
-              size={14}
-              color={item.done ? statusColors("working", p).fg : item.active ? p.accentText : p.faint}
-              style={{ marginTop: 2 }}
-            />
-            <Text
+
+      {!collapsed ? (
+        <View style={{ paddingVertical: 4 }}>
+          {visibleItems.map((item, idx) => (
+            <View
+              key={`${idx}-${item.text.slice(0, 20)}`}
               style={{
-                flex: 1,
-                fontSize: 12.5,
-                lineHeight: 18,
-                color: item.done ? p.faint : p.ink,
-                textDecorationLine: item.done ? "line-through" : "none",
-                fontFamily: item.active ? fonts.bodySemi : fonts.body,
+                flexDirection: "row",
+                alignItems: "flex-start",
+                gap: 9,
+                paddingHorizontal: space.md,
+                paddingVertical: 7,
+                backgroundColor: item.active ? p.accentContainer : "transparent",
+                borderLeftWidth: item.active ? 2.5 : 0,
+                borderLeftColor: item.active ? p.accentText : "transparent",
               }}
             >
-              {item.text}
-            </Text>
-          </View>
-        ))}
-      </View>
+              {item.done ? (
+                <View
+                  style={{
+                    width: 16,
+                    height: 16,
+                    borderRadius: 8,
+                    backgroundColor: p.mintContainer,
+                    alignItems: "center",
+                    justifyContent: "center",
+                    marginTop: 1,
+                    flexShrink: 0,
+                  }}
+                >
+                  <MaterialCommunityIcons name="check" size={11} color={p.mint} />
+                </View>
+              ) : item.active ? (
+                <View
+                  style={{
+                    width: 16,
+                    height: 16,
+                    borderRadius: 8,
+                    borderWidth: 1.5,
+                    borderColor: p.accentText,
+                    alignItems: "center",
+                    justifyContent: "center",
+                    marginTop: 1,
+                    flexShrink: 0,
+                  }}
+                >
+                  <View style={{ width: 6, height: 6, borderRadius: 3, backgroundColor: p.accentText }} />
+                </View>
+              ) : (
+                <View
+                  style={{
+                    width: 16,
+                    height: 16,
+                    borderRadius: 8,
+                    borderWidth: 1.5,
+                    borderColor: p.faint,
+                    marginTop: 1,
+                    flexShrink: 0,
+                  }}
+                />
+              )}
+              <Text
+                style={{
+                  flex: 1,
+                  minWidth: 0,
+                  fontSize: 12.5,
+                  lineHeight: 18,
+                  color: item.active ? p.ink : p.muted,
+                  fontFamily: item.active ? fonts.bodySemi : fonts.body,
+                }}
+              >
+                {item.text}
+              </Text>
+            </View>
+          ))}
+        </View>
+      ) : null}
     </View>
   );
 });
@@ -2309,7 +2420,7 @@ function ShellChatView({ agent, active, bottomInset }: { agent: Agent; active: b
       contentContainerStyle={{
         paddingHorizontal: space.lg,
         paddingTop: space.md,
-        paddingBottom: bottomInset + space.xxl,
+        paddingBottom: bottomInset + MOBILE_CHAT_BOTTOM_CLEARANCE_PX + space.lg,
         gap: space.md,
         flexGrow: 1,
       }}
@@ -2971,7 +3082,7 @@ function SessionChatView({
       working,
       since: agent.statusSince,
       awaiting: !working && !!sends.awaiting,
-      inset: bottomInset + space.md,
+      inset: bottomInset + MOBILE_CHAT_BOTTOM_CLEARANCE_PX,
       onStop: !sub ? stopTurn : undefined,
       stopping,
     }),
@@ -2986,9 +3097,9 @@ function SessionChatView({
   const [jumping, setJumping] = useState<{ loaded: number } | null>(null);
   const [capped, setCapped] = useState(false);
   // Inverted list: offset 0 is the newest message. The offset lives in a ref and only crossing
-  // an edge re-renders, so scrolling does not re-render the whole conversation every 64 ms.
+  // an edge or overflow state re-renders, so scrolling stays smooth without per-frame React updates.
   const view = useRef({ y: 0, h: 0, content: 0 });
-  const [edges, setEdges] = useState({ bottom: true, top: false });
+  const [edges, setEdges] = useState({ bottom: true, top: true, contentHeight: 0, viewportHeight: 0 });
   /**
    * At the newest message: the list stays there when it grows (new rows, the working badge) or
    * shrinks (keyboard, the choice card). Only the user's own scrolling leaves it; the list's own
@@ -3030,9 +3141,14 @@ function SessionChatView({
   const measureEdges = useCallback(() => {
     const { y, h, content } = view.current;
     const bottom = y < 48;
-    const top = content > 0 && y + h >= content - 48;
+    const top = content <= 0 || h <= 0 || y + h >= content - 48;
+    const nextCanScroll = h > 0 && content > h + MOBILE_SCROLL_OVERFLOW_EPSILON_PX;
     if (dragging.current) stick.current = bottom;
-    setEdges((e) => (e.bottom === bottom && e.top === top ? e : { bottom, top }));
+    setEdges((e) => {
+      const prevCanScroll = e.viewportHeight > 0 && e.contentHeight > e.viewportHeight + MOBILE_SCROLL_OVERFLOW_EPSILON_PX;
+      if (e.bottom === bottom && e.top === top && prevCanScroll === nextCanScroll) return e;
+      return { bottom, top, contentHeight: content, viewportHeight: h };
+    });
   }, []);
   /**
    * Away from the newest message, the row at the top of the screen holds its place while rows under it
@@ -3096,6 +3212,14 @@ function SessionChatView({
   }, [measureEdges]);
   const atBottom = edges.bottom;
   const atTop = !more && edges.top;
+  const scrollFab = resolveMobileScrollFabVisibility({
+    isAtTop: atTop,
+    isAtBottom: atBottom,
+    contentHeight: more
+      ? Math.max(edges.contentHeight, edges.viewportHeight + MOBILE_SCROLL_OVERFLOW_EPSILON_PX + 1)
+      : edges.contentHeight,
+    viewportHeight: edges.viewportHeight,
+  });
   // Unread: the newest row id when the user left the bottom; rows before it (newer) are new.
   // CLI-P2-04: migrate anchorId if a standalone tool row (`t1`) folds into a `tools` group (`g-t1`).
   const [anchorId, setAnchorId] = useState<string | null>(null);
@@ -3274,7 +3398,7 @@ function SessionChatView({
           CellRendererComponent={Cell}
           maintainVisibleContentPosition={NO_MVCP}
           onCommitLayoutEffect={keepReading}
-          contentContainerStyle={{ paddingHorizontal: space.lg, paddingBottom: space.lg }}
+          contentContainerStyle={{ paddingHorizontal: space.lg, paddingTop: space.md, paddingBottom: space.xxl }}
           // Inverted: the list "end" is the top of the conversation. Older pages append there,
           // so what is on screen keeps its place.
           onEndReached={loadOlder}
@@ -3353,17 +3477,17 @@ function SessionChatView({
             />
           </View>
         ) : null}
-        <View pointerEvents="box-none" style={{ position: "absolute", right: 10, bottom: bottomInset + space.md, alignItems: "flex-end", gap: 6 }}>
+        <View pointerEvents="box-none" style={{ position: "absolute", right: 6, bottom: bottomInset + space.sm, alignItems: "flex-end", gap: 6 }}>
           {jumping ? (
-            <View style={{ flexDirection: "row", alignItems: "center", gap: 6, backgroundColor: p.surface, borderRadius: radius.pill, paddingHorizontal: space.md, minHeight: 36, borderWidth: 1, borderColor: p.divider }}>
+            <View style={{ flexDirection: "row", alignItems: "center", gap: 6, backgroundColor: p.surface, borderRadius: radius.pill, paddingHorizontal: space.md, minHeight: 32, borderWidth: 1, borderColor: p.divider }}>
               <PocketSpinner size={12} />
-              <Text style={{ color: p.muted, fontSize: 12.5 }}>正在往前翻，已载入 {jumping.loaded} 条</Text>
+              <Text style={{ color: p.muted, fontSize: 12 }}>正在往前翻，已载入 {jumping.loaded} 条</Text>
             </View>
           ) : null}
-          {!atBottom && !atTop && !jumping ? (
+          {scrollFab.showTop && !jumping ? (
             <JumpButton icon="arrow-collapse-up" label="到开头" onPress={jumpToStart} />
           ) : null}
-          {!atBottom ? (
+          {scrollFab.showBottom ? (
             <JumpButton
               icon="arrow-collapse-down"
               label={unread ? `到最新，${unread} 条新消息` : "到最新"}
@@ -3550,7 +3674,7 @@ const WorkingBadge = memo(function WorkingBadge({
   );
 });
 
-/** Small translucent round floating button for the chat's "到开头 / 到最新" jumps. */
+/** Compact 32x32 translucent edge-hugging scroll capsule for chat "到开头 / 到最新" jumps. */
 function JumpButton({ icon, label, badge, onPress }: { icon: "arrow-collapse-up" | "arrow-collapse-down"; label: string; badge?: number; onPress: () => void }) {
   const p = usePalette();
   return (
@@ -3558,28 +3682,28 @@ function JumpButton({ icon, label, badge, onPress }: { icon: "arrow-collapse-up"
       accessibilityRole="button"
       accessibilityLabel={label}
       onPress={onPress}
-      hitSlop={4}
+      hitSlop={6}
       style={({ pressed }) => ({
-        width: 34,
-        height: 34,
-        borderRadius: 17,
+        width: 32,
+        height: 32,
+        borderRadius: 16,
         alignItems: "center",
         justifyContent: "center",
         backgroundColor: pressed ? p.surface3 : p.surface,
         borderWidth: 1,
-        borderColor: p.divider,
-        opacity: 0.94,
+        borderColor: p.lineSoft,
+        opacity: pressed ? 0.96 : 0.84,
         shadowColor: p.shadow,
-        shadowOpacity: p.dark ? 0 : 0.14,
-        shadowRadius: 6,
-        shadowOffset: { width: 0, height: 2 },
-        elevation: p.dark ? 0 : 2,
+        shadowOpacity: p.dark ? 0 : 0.1,
+        shadowRadius: 4,
+        shadowOffset: { width: 0, height: 1 },
+        elevation: p.dark ? 0 : 1,
       })}
     >
-      <MaterialCommunityIcons name={icon} size={17} color={p.ink} />
+      <MaterialCommunityIcons name={icon} size={15} color={p.muted} />
       {badge ? (
-        <View style={{ position: "absolute", top: -5, right: -5, minWidth: 18, height: 18, borderRadius: 9, paddingHorizontal: 4, alignItems: "center", justifyContent: "center", backgroundColor: p.primary }}>
-          <Text style={{ color: p.onPrimary, fontFamily: fonts.bodyBold, fontSize: 10 }}>{badge > 99 ? "99+" : badge}</Text>
+        <View style={{ position: "absolute", top: -4, right: -4, minWidth: 16, height: 16, borderRadius: 8, paddingHorizontal: 4, alignItems: "center", justifyContent: "center", backgroundColor: p.primary, borderWidth: 1.5, borderColor: p.surface }}>
+          <Text style={{ color: p.onPrimary, fontFamily: fonts.monoBold, fontSize: 9.5 }}>{badge > 99 ? "99+" : badge}</Text>
         </View>
       ) : null}
     </Pressable>

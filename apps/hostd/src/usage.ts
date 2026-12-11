@@ -11,6 +11,8 @@ import {
   type AgentUsageModelRow,
   type AgentUsageReport,
   type HostQuotasResult,
+  type HostSubscriptionAccount,
+  type HostSubscriptionAccountStatus,
   type UsageRow,
 } from "@herdr-pocket/protocol";
 import { commonBins, findPrograms } from "./create.ts";
@@ -28,9 +30,9 @@ export const HOST_QUOTAS_CACHE_MS = 60_000;
 export const AGY_UNSUPPORTED_TTL_MS = 10 * 60_000;
 /** Negative cache TTL when a quota source has no OAuth credentials or CLI configured (60s). */
 const QUOTA_UNCONFIGURED_TTL_MS = 60_000;
-/** Cache TTL for resolved CLI binary paths (`omp`, `agy`). */
+/** Cache TTL for resolved CLI binary paths (`omp`, `agy`, `gh`). */
 const BIN_PATH_CACHE_MS = 5 * 60_000;
-/** Timeout for CLI quota subprocess probes (`omp usage`, `agy usage`). */
+/** Timeout for CLI quota subprocess probes (`omp usage`, `agy usage`, `gh auth token`). */
 const QUOTA_CLI_TIMEOUT_MS = 3_500;
 /** Max stdout buffer for CLI quota subprocesses (512 KiB). */
 const QUOTA_CLI_MAX_BUFFER_BYTES = 512 * 1024;
@@ -42,18 +44,28 @@ export const CLAUDE_KEYCHAIN_TIMEOUT_MS = 1_500;
 const CLAUDE_KEYCHAIN_MAX_BUFFER_BYTES = 64 * 1024;
 /** macOS system binary for non-interactive Keychain generic password reads. */
 const MACOS_SECURITY_BIN = "/usr/bin/security";
-/** Timeout for optional OAuth usage HTTPS probes (`wham/usage`, `api/oauth/usage`). */
-export const QUOTA_HTTP_TIMEOUT_MS = 3_000;
+/** Timeout for optional OAuth/subscription usage HTTPS probes (`wham/usage`, `api/oauth/usage`, Copilot, Kimi, MiniMax, OpenRouter, DeepSeek). */
+export const QUOTA_HTTP_TIMEOUT_MS = 4_000;
 /** Max quota bars returned per agent report/parser to keep payloads bounded. */
 const MAX_QUOTA_BARS = 12;
 /** Max deduplicated quota bars returned in host-wide `host.quotas` overview. */
 const MAX_HOST_QUOTA_BARS = 24;
+/** Max deduplicated subscription accounts returned in host-wide `host.quotas` overview. */
+const MAX_HOST_SUBSCRIPTION_ACCOUNTS = 48;
 /** Max characters retained for sanitized account label. */
 const MAX_ACCOUNT_LABEL_LEN = 32;
+/** Max characters retained for account plan badge. */
+const MAX_ACCOUNT_PLAN_LEN = 32;
+/** Max characters retained for account status note. */
+const MAX_ACCOUNT_STATUS_NOTE_LEN = 120;
+/** Max characters retained for account balance summary. */
+const MAX_ACCOUNT_BALANCE_LEN = 48;
 /** Max characters retained for quota bar label. */
 const MAX_QUOTA_LABEL_LEN = 40;
 /** Max characters retained for quota bar note. */
 const MAX_QUOTA_NOTE_LEN = 80;
+/** Max characters retained for model name suffix in quota bar label. */
+const MAX_MODEL_TAG_LEN = 24;
 /** Threshold distinguishing epoch milliseconds (> 1e12) from epoch seconds. */
 const EPOCH_MS_THRESHOLD = 1e12;
 /** Milliseconds per second. */
@@ -66,12 +78,21 @@ const MINUTES_PER_HOUR = 60;
 const FIVE_HOUR_WINDOW_MINUTES = 5 * MINUTES_PER_HOUR;
 /** Minutes per day (24h). */
 const MINUTES_PER_DAY = 24 * MINUTES_PER_HOUR;
+/** Seconds per day (24h), also used as threshold distinguishing ms vs s in relative durations. */
+const SECONDS_PER_DAY = MINUTES_PER_DAY * SECONDS_PER_MINUTE;
 /** Minutes per week (7d). */
 const MINUTES_PER_WEEK = 7 * MINUTES_PER_DAY;
+/** Days in standard monthly quota window (30d). */
+const DAYS_PER_MONTH = 30;
+/** Minutes per month (30d = 43,200 min). */
+const MINUTES_PER_MONTH = DAYS_PER_MONTH * MINUTES_PER_DAY;
 /** Percentage scaling/rounding constants. */
 const PCT_MIN = 0;
 const PCT_MAX = 100;
 const PCT_ROUND_SCALE = 10;
+/** HTTP auth failure status codes indicating expired/invalid subscription credentials. */
+const HTTP_STATUS_UNAUTHORIZED = 401;
+const HTTP_STATUS_FORBIDDEN = 403;
 /** Default max Codex rollout files scanned for recent `rate_limits`. */
 const DEFAULT_CODEX_ROLLOUT_MAX_FILES = 5;
 /** Hard upper bound on Codex rollout files scanned per call. */
@@ -99,15 +120,72 @@ const ANTHROPIC_OAUTH_USAGE_URL = "https://api.anthropic.com/api/oauth/usage";
 const ANTHROPIC_OAUTH_BETA_HEADER = "oauth-2025-04-20";
 /** Official ChatGPT/Codex OAuth usage endpoint (fallback when local rollout has no rate_limits). */
 const CODEX_WHAM_USAGE_URL = "https://chatgpt.com/backend-api/wham/usage";
+/** Official GitHub Copilot internal user/quota endpoint. */
+const COPILOT_USAGE_URL = "https://api.github.com/copilot_internal/user";
+/** GitHub Copilot editor metadata headers expected by `copilot_internal/user`. */
+const COPILOT_EDITOR_VERSION = "vscode/1.99.0";
+const COPILOT_USER_AGENT = "GitHubCopilotChat/0.26.7";
+/** Official Kimi Code usage endpoint. */
+const KIMI_CODE_USAGE_URL = "https://api.kimi.com/coding/v1/usages";
+/** Official MiniMax Coding Plan remaining quota endpoint. */
+const MINIMAX_CODING_PLAN_URL = "https://www.minimaxi.com/v1/api/openplatform/coding_plan/remains";
+/** Strictly required API key prefix for MiniMax Coding Plan token-plan keys. */
+const MINIMAX_CODING_PLAN_KEY_PREFIX = "sk-cp-";
+/** Official OpenRouter API key metadata/usage endpoint. */
+const OPENROUTER_KEY_USAGE_URL = "https://openrouter.ai/api/v1/key";
+/** Official DeepSeek account balance endpoint. */
+const DEEPSEEK_BALANCE_URL = "https://api.deepseek.com/user/balance";
+/** Known MiniMax auth error status codes returned in `base_resp.status_code`. */
+const MINIMAX_AUTH_ERROR_CODES = new Set<number>([
+  HTTP_STATUS_UNAUTHORIZED,
+  HTTP_STATUS_FORBIDDEN,
+  1004,
+  2049,
+]);
 
 const AGY_UNSUPPORTED_USAGE_RE =
   /(?:unexpected\s+argument|unrecognized\s+(?:sub)?command|unknown\s+(?:sub)?command)\s*:?\s*['"`]?usage['"`]?/i;
-const SECRET_LIKE_ACCOUNT_RE =
-  /^(?:eyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+|Bearer\s+|sk-[A-Za-z0-9_-]{8,}|AIza[A-Za-z0-9_-]{12,}|ya29\.[A-Za-z0-9_-]+)/i;
+const SECRET_LIKE_ACCOUNT_CASE_SENSITIVE_RE =
+  /^(?:eyJ[A-Za-z0-9_-]{3,}(?:\.[A-Za-z0-9_-]+)*|gh[pousr]_[A-Za-z0-9_-]{3,}|github_pat_[A-Za-z0-9_-]{3,}|AIza[A-Za-z0-9_-]{12,}|ya29\.[A-Za-z0-9_-]+)/;
+const SECRET_LIKE_ACCOUNT_CASE_INSENSITIVE_RE = /^(?:Bearer\s+|sk-[A-Za-z0-9_-]{3,})/i;
+const EMBEDDED_SECRET_TOKEN_CASE_SENSITIVE_RE =
+  /(?:^|[\s:=,"'(])(?:eyJ[A-Za-z0-9_-]{6,}(?:\.[A-Za-z0-9_-]+)*|gh[pousr]_[A-Za-z0-9_-]{4,}|github_pat_[A-Za-z0-9_-]{4,}|AIza[A-Za-z0-9_-]{12,}|ya29\.[A-Za-z0-9_-]+)/;
+const EMBEDDED_SECRET_TOKEN_CASE_INSENSITIVE_RE = /(?:^|[\s:=,"'(])(?:Bearer\s+\S+|sk-[A-Za-z0-9_-]{4,})/i;
+const INLINE_EMAIL_RE = /\b([A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,})\b/g;
+const PHONE_LIKE_LABEL_RE = /^\+?(?:\d[\s-]?){10,15}$/;
+const PHONE_VISIBLE_PREFIX_CHARS = 3;
+const PHONE_VISIBLE_SUFFIX_CHARS = 4;
 
-type QuotaSourceId = "agy" | "codex" | "claude" | "omp" | "pi" | "gemini";
+export type { HostSubscriptionAccount, HostSubscriptionAccountStatus };
 
-const ALL_QUOTA_SOURCES: readonly QuotaSourceId[] = ["agy", "codex", "claude", "omp", "pi", "gemini"];
+export type QuotaSourceId =
+  | "agy"
+  | "codex"
+  | "claude"
+  | "omp"
+  | "pi"
+  | "gemini"
+  | "copilot"
+  | "kimi"
+  | "minimax"
+  | "openrouter"
+  | "deepseek"
+  | "local_accounts";
+
+const ALL_QUOTA_SOURCES: readonly QuotaSourceId[] = [
+  "agy",
+  "codex",
+  "claude",
+  "omp",
+  "pi",
+  "gemini",
+  "copilot",
+  "kimi",
+  "minimax",
+  "openrouter",
+  "deepseek",
+  "local_accounts",
+];
 
 const AGGREGATOR_QUOTA_SOURCES = new Set<string>(["omp", "pi"]);
 
@@ -122,6 +200,7 @@ interface SourceQuotaCacheEntry {
   at: number;
   ttlMs: number;
   bars: AgentQuotaBar[];
+  accounts: HostSubscriptionAccount[];
 }
 
 export interface CodexOAuthDetection {
@@ -129,6 +208,7 @@ export interface CodexOAuthDetection {
   accountLabel?: string;
   accessToken?: string;
   accountId?: string;
+  plan?: string;
 }
 
 export interface PiOAuthProvider {
@@ -142,11 +222,30 @@ export interface ClaudeOAuthDetection {
   isOAuth: boolean;
   accessToken?: string;
   account?: string;
+  plan?: string;
 }
 
 export interface GeminiOAuthDetection {
   isOAuth: boolean;
   account?: string;
+  expired?: boolean;
+}
+
+export interface KimiOAuthDetection {
+  isOAuth: boolean;
+  accessToken?: string;
+  refreshToken?: string;
+  expiresAt?: number;
+  expired?: boolean;
+  account?: string;
+  plan?: string;
+}
+
+export interface OpenCodeAuthKeys {
+  openrouterKey?: string;
+  deepseekKey?: string;
+  minimaxCodingPlanKey?: string;
+  otherProviders: Array<{ provider: string; authType: string; account?: string }>;
 }
 
 export type ClaudeKeychainExec = (
@@ -236,21 +335,67 @@ function defaultClaudeHome(homeDir = homedir()): string {
   return process.env.CLAUDE_CONFIG_DIR?.trim() || join(homeDir, ".claude");
 }
 
+function parseFiniteNumber(raw: unknown): number | undefined {
+  if (typeof raw === "number" && Number.isFinite(raw)) return raw;
+  if (typeof raw === "string") {
+    const trimmed = raw.trim();
+    if (!trimmed) return undefined;
+    const parsed = Number(trimmed);
+    if (Number.isFinite(parsed)) return parsed;
+  }
+  return undefined;
+}
+
+function isSecretLikeString(trimmed: string): boolean {
+  return (
+    SECRET_LIKE_ACCOUNT_CASE_SENSITIVE_RE.test(trimmed) ||
+    SECRET_LIKE_ACCOUNT_CASE_INSENSITIVE_RE.test(trimmed)
+  );
+}
+
+function hasEmbeddedSecretToken(text: string): boolean {
+  return (
+    EMBEDDED_SECRET_TOKEN_CASE_SENSITIVE_RE.test(text) ||
+    EMBEDDED_SECRET_TOKEN_CASE_INSENSITIVE_RE.test(text)
+  );
+}
+
 /**
- * Redacts email addresses (`us***@example.com`) and rejects secret/token-shaped strings so
- * OAuth credentials and raw emails never leave `hostd`.
+ * Redacts email addresses (`us***@example.com`) and phone numbers (`138****5678`), and
+ * rejects secret/token-shaped strings (`Bearer `, `sk-`, `gho_`, `ghu_`, `ghp_`, `eyJ`, `AIza`, `ya29.`)
+ * so OAuth credentials and raw PII never leave `hostd`.
  */
 export function sanitizeAccountLabel(raw: unknown): string | undefined {
   if (typeof raw !== "string") return undefined;
   const trimmed = raw.trim();
   if (!trimmed) return undefined;
-  if (SECRET_LIKE_ACCOUNT_RE.test(trimmed)) return undefined;
+  if (isSecretLikeString(trimmed)) return undefined;
   if (trimmed.includes("@")) {
     const [local, domain] = trimmed.split("@");
     const masked = local && local.length > 2 ? `${local.slice(0, 2)}***` : "***";
     return domain ? `${masked}@${domain}` : masked;
   }
+  if (PHONE_LIKE_LABEL_RE.test(trimmed)) {
+    const compact = trimmed.replace(/[\s-]+/g, "");
+    const prefix = compact.slice(0, PHONE_VISIBLE_PREFIX_CHARS);
+    const suffix = compact.slice(-PHONE_VISIBLE_SUFFIX_CHARS);
+    return `${prefix}****${suffix}`;
+  }
   return trimmed.slice(0, MAX_ACCOUNT_LABEL_LEN);
+}
+
+/**
+ * Sanitizes free-form metadata text (`plan`, `statusNote`, `balanceText`, `note`):
+ * drops strings containing secret/token patterns, redacts inline email addresses, and bounds length.
+ */
+function sanitizeSafeText(raw: unknown, maxLen: number): string | undefined {
+  if (typeof raw !== "string") return undefined;
+  const trimmed = raw.trim();
+  if (!trimmed) return undefined;
+  if (isSecretLikeString(trimmed) || hasEmbeddedSecretToken(trimmed)) return undefined;
+  const redacted = trimmed.replace(INLINE_EMAIL_RE, (email) => sanitizeAccountLabel(email) ?? "***");
+  const clean = redacted.replace(/\s+/g, " ").trim();
+  return clean ? clean.slice(0, maxLen) : undefined;
 }
 
 function decodeJwtPayload(token: unknown): Record<string, unknown> | null {
@@ -336,78 +481,152 @@ function extractExplicitWindowMinutes(item: Record<string, unknown>): number | u
   );
 }
 
-/** Parses `omp usage --json --redact` output defensively without forwarding secrets or emails. */
-export function parseOmpUsageJson(raw: string): AgentQuotaBar[] {
+function inferOmpSpecialPlan(rawProvider: string): string | undefined {
+  const slug = rawProvider.trim().toLowerCase();
+  if (slug === "google-ai-ultra") return "Google AI Ultra";
+  if (slug === "google-antigravity") return "Antigravity";
+  return undefined;
+}
+
+/**
+ * Parses `omp usage --json --redact` output into both normalized `AgentQuotaBar[]` and
+ * `HostSubscriptionAccount[]` (including `accountsWithoutUsage` entries such as `google-ai-ultra`).
+ * Never forwards secrets or raw emails.
+ */
+export function parseOmpUsageReport(raw: string): {
+  bars: AgentQuotaBar[];
+  accounts: HostSubscriptionAccount[];
+} {
   let parsed: unknown;
   try {
     parsed = JSON.parse(raw);
   } catch {
-    return [];
+    return { bars: [], accounts: [] };
   }
-  if (!parsed || typeof parsed !== "object") return [];
-  const reports = (parsed as { reports?: unknown }).reports;
-  if (!Array.isArray(reports)) return [];
+  if (!isRecord(parsed)) return { bars: [], accounts: [] };
 
   const bars: AgentQuotaBar[] = [];
-  for (const r of reports) {
-    if (!r || typeof r !== "object") continue;
-    const rec = r as Record<string, unknown>;
-    const provider = String(rec.provider ?? rec.providerId ?? rec.id ?? "").trim();
-    if (!provider) continue;
-    const account = sanitizeAccountLabel(rec.account ?? rec.label ?? rec.credentialId ?? rec.redactedAccount);
+  const accounts: HostSubscriptionAccount[] = [];
 
-    const bucketList = Array.isArray(rec.windows)
-      ? rec.windows
-      : Array.isArray(rec.buckets)
-        ? rec.buckets
-        : Array.isArray(rec.limits)
-          ? rec.limits
-          : [rec];
+  const reports = parsed.reports;
+  if (Array.isArray(reports)) {
+    for (const r of reports) {
+      if (!r || typeof r !== "object") continue;
+      const rec = r as Record<string, unknown>;
+      const provider = String(rec.provider ?? rec.providerId ?? rec.id ?? "").trim();
+      if (!provider) continue;
+      const account = sanitizeAccountLabel(rec.account ?? rec.label ?? rec.credentialId ?? rec.redactedAccount);
+      const plan = sanitizeSafeText(rec.plan ?? rec.tier ?? rec.planName ?? inferOmpSpecialPlan(provider), MAX_ACCOUNT_PLAN_LEN);
 
-    for (const b of bucketList) {
-      if (!b || typeof b !== "object") continue;
-      const item = b as Record<string, unknown>;
-      const rawPct =
-        typeof item.usedPct === "number"
-          ? item.usedPct
-          : typeof item.usedPercent === "number"
-            ? item.usedPercent
-            : typeof item.percent === "number"
-              ? item.percent
-              : typeof item.used_pct === "number"
-                ? item.used_pct
-                : typeof item.utilization === "number"
-                  ? item.utilization * (item.utilization <= 1 ? PCT_MAX : 1)
-                  : undefined;
-      if (rawPct === undefined || !Number.isFinite(rawPct)) continue;
-      const clamped = clampUsedPct(rawPct);
-      const label =
-        String(item.label ?? item.window ?? item.name ?? "额度占用")
-          .trim()
-          .slice(0, MAX_QUOTA_LABEL_LEN) || "额度占用";
-      const resetAt = parseTimestampMs(item.resetAt ?? item.reset_at ?? item.resetsAt ?? item.resets_at);
-      const note =
-        typeof item.note === "string" && item.note.trim()
-          ? item.note.trim().slice(0, MAX_QUOTA_NOTE_LEN)
-          : undefined;
-      const windowMinutes =
-        extractExplicitWindowMinutes(item) ??
-        inferQuotaWindowMinutes({ label }) ??
-        (typeof item.window === "string" ? inferQuotaWindowMinutes({ label: item.window }) : undefined);
-      bars.push({
-        provider,
-        ...(account ? { account } : {}),
-        label,
-        usedPct: clamped,
-        ...(resetAt ? { resetAt } : {}),
-        ...(note ? { note } : {}),
-        ...(windowMinutes !== undefined ? { windowMinutes } : {}),
+      const bucketList = Array.isArray(rec.windows)
+        ? rec.windows
+        : Array.isArray(rec.buckets)
+          ? rec.buckets
+          : Array.isArray(rec.limits)
+            ? rec.limits
+            : [rec];
+
+      let reportBarCount = 0;
+      for (const b of bucketList) {
+        if (!b || typeof b !== "object") continue;
+        const item = b as Record<string, unknown>;
+        const rawPct =
+          typeof item.usedPct === "number"
+            ? item.usedPct
+            : typeof item.usedPercent === "number"
+              ? item.usedPercent
+              : typeof item.percent === "number"
+                ? item.percent
+                : typeof item.used_pct === "number"
+                  ? item.used_pct
+                  : typeof item.utilization === "number"
+                    ? item.utilization * (item.utilization <= 1 ? PCT_MAX : 1)
+                    : undefined;
+        if (rawPct === undefined || !Number.isFinite(rawPct)) continue;
+        const clamped = clampUsedPct(rawPct);
+        const label =
+          String(item.label ?? item.window ?? item.name ?? "额度占用")
+            .trim()
+            .slice(0, MAX_QUOTA_LABEL_LEN) || "额度占用";
+        const resetAt = parseTimestampMs(item.resetAt ?? item.reset_at ?? item.resetsAt ?? item.resets_at);
+        const note = sanitizeSafeText(item.note, MAX_QUOTA_NOTE_LEN);
+        const windowMinutes =
+          extractExplicitWindowMinutes(item) ??
+          inferQuotaWindowMinutes({ label }) ??
+          (typeof item.window === "string" ? inferQuotaWindowMinutes({ label: item.window }) : undefined);
+        if (bars.length < MAX_QUOTA_BARS) {
+          bars.push({
+            provider,
+            ...(account ? { account } : {}),
+            label,
+            usedPct: clamped,
+            ...(resetAt ? { resetAt } : {}),
+            ...(note ? { note } : {}),
+            ...(windowMinutes !== undefined ? { windowMinutes } : {}),
+            source: "omp",
+          });
+          reportBarCount += 1;
+        }
+      }
+
+      const canonProvider = canonicalQuotaProvider(provider);
+      accounts.push({
+        id: `omp:${provider.toLowerCase()}${account ? `:${account}` : ""}`,
+        provider: canonProvider,
         source: "omp",
+        ...(account ? { account } : {}),
+        ...(plan ? { plan } : {}),
+        status: reportBarCount > 0 ? "ok" : "no_quota_api",
+        ...(reportBarCount === 0 ? { statusNote: "OMP 已登记账号，暂无实时百分比接口" } : {}),
+        quotaCount: reportBarCount,
       });
-      if (bars.length >= MAX_QUOTA_BARS) return bars;
     }
   }
-  return bars;
+
+  const withoutUsage = parsed.accountsWithoutUsage;
+  if (Array.isArray(withoutUsage)) {
+    for (const entry of withoutUsage) {
+      let rawProvider = "";
+      let account: string | undefined;
+      let plan: string | undefined;
+      let reason: string | undefined;
+
+      if (typeof entry === "string") {
+        rawProvider = entry.trim();
+        plan = inferOmpSpecialPlan(rawProvider);
+      } else if (isRecord(entry)) {
+        rawProvider = String(entry.provider ?? entry.providerId ?? entry.id ?? "").trim();
+        account = sanitizeAccountLabel(
+          entry.account ?? entry.email ?? entry.label ?? entry.credentialId ?? entry.redactedAccount,
+        );
+        plan = sanitizeSafeText(
+          entry.plan ?? entry.tier ?? entry.planName ?? inferOmpSpecialPlan(rawProvider),
+          MAX_ACCOUNT_PLAN_LEN,
+        );
+        reason = sanitizeSafeText(entry.reason ?? entry.statusNote ?? entry.note, MAX_ACCOUNT_STATUS_NOTE_LEN);
+      }
+
+      if (!rawProvider || isSecretLikeString(rawProvider)) continue;
+      const canonProvider = canonicalQuotaProvider(rawProvider);
+      accounts.push({
+        id: `omp:${rawProvider.toLowerCase()}${account ? `:${account}` : ""}`,
+        provider: canonProvider,
+        source: "omp",
+        ...(account ? { account } : {}),
+        ...(plan ? { plan } : {}),
+        status: "no_quota_api",
+        statusNote: reason ?? "OMP 已登记账号，暂无实时百分比接口",
+        quotaCount: 0,
+      });
+    }
+  }
+
+  return { bars, accounts };
+}
+
+/** Parses `omp usage --json --redact` output defensively without forwarding secrets or emails. */
+export function parseOmpUsageJson(raw: string): AgentQuotaBar[] {
+  return parseOmpUsageReport(raw).bars;
 }
 
 /** Detects older `agy` CLI (<1.5.22) errors where the `usage` subcommand does not exist. */
@@ -518,11 +737,13 @@ export function hasAntigravityOAuth(homeDir = homedir()): boolean {
 }
 
 /**
- * Detects whether Gemini CLI has valid non-empty OAuth credentials at `~/.gemini/oauth_creds.json`.
- * Never leaks raw tokens or emails and never triggers any network probe.
+ * Detects whether Gemini CLI has valid non-empty OAuth credentials at `~/.gemini/oauth_creds.json`
+ * and enriches the sanitized account from `~/.gemini/google_accounts.json` (`active`) plus expiry
+ * status from `expiry_date`. Never leaks raw tokens or emails and never triggers any network probe.
  */
-export function detectGeminiCliOAuth(homeDir = homedir()): GeminiOAuthDetection {
-  const parsed = readSmallJsonFile(join(homeDir, ".gemini", "oauth_creds.json"));
+export function detectGeminiCliOAuth(homeDir = homedir(), nowMs = Date.now()): GeminiOAuthDetection {
+  const geminiDir = join(homeDir, ".gemini");
+  const parsed = readSmallJsonFile(join(geminiDir, "oauth_creds.json"));
   if (!parsed) return { isOAuth: false };
 
   const accessToken = nonEmptyString(parsed.access_token ?? parsed.accessToken);
@@ -532,11 +753,18 @@ export function detectGeminiCliOAuth(homeDir = homedir()): GeminiOAuthDetection 
     return { isOAuth: false };
   }
 
+  const accountsFile = readSmallJsonFile(join(geminiDir, "google_accounts.json"));
+  const activeAccount = accountsFile ? sanitizeAccountLabel(accountsFile.active) : undefined;
   const idClaims = extractJwtClaims(idToken);
-  const account = idClaims.accountLabel ?? findOptionalSanitizedAccount(parsed);
+  const account = activeAccount ?? idClaims.accountLabel ?? findOptionalSanitizedAccount(parsed);
+  const expiryMs = parseTimestampMs(
+    parsed.expiry_date ?? parsed.expiryDate ?? parsed.expires_at ?? parsed.expiresAt,
+  );
+  const expired = expiryMs !== undefined ? expiryMs <= nowMs : undefined;
   return {
     isOAuth: true,
     ...(account ? { account } : {}),
+    ...(expired !== undefined ? { expired } : {}),
   };
 }
 
@@ -569,6 +797,7 @@ export function detectCodexOAuth(codexHome = defaultCodexHome()): CodexOAuthDete
     idClaims.accountId ??
     accessClaims.accountId;
   const planType = idClaims.planType ?? accessClaims.planType ?? nonEmptyString(parsed.plan_type);
+  const plan = sanitizeSafeText(planType, MAX_ACCOUNT_PLAN_LEN);
   const accountLabel =
     idClaims.accountLabel ??
     accessClaims.accountLabel ??
@@ -580,6 +809,7 @@ export function detectCodexOAuth(codexHome = defaultCodexHome()): CodexOAuthDete
     ...(accountLabel ? { accountLabel } : {}),
     ...(accessToken ? { accessToken } : {}),
     ...(accountId ? { accountId } : {}),
+    ...(plan ? { plan } : {}),
   };
 }
 
@@ -590,9 +820,11 @@ function formatWindowMinutesLabel(windowMinutes: number | undefined, fallback: s
   const rounded = Math.round(windowMinutes);
   if (rounded === FIVE_HOUR_WINDOW_MINUTES) return "5h窗口";
   if (rounded === MINUTES_PER_WEEK) return "周额度";
+  if (rounded === MINUTES_PER_MONTH) return "月额度";
   if (rounded % MINUTES_PER_DAY === 0) {
     const days = rounded / MINUTES_PER_DAY;
     if (days === 7) return "周额度";
+    if (days === DAYS_PER_MONTH) return "月额度";
     if (days === 1) return "24h窗口";
     return `${days}天窗口`;
   }
@@ -902,22 +1134,18 @@ function linkTimeoutAbort(timeoutMs: number, externalSignal?: AbortSignal): {
   };
 }
 
-/**
- * Optional safe HTTP fallback for Codex OAuth quotas (`chatgpt.com/backend-api/wham/usage`),
- * strictly bounded by `QUOTA_HTTP_TIMEOUT_MS` and never logging tokens or headers.
- */
-export async function fetchCodexWhamQuotas(opts: {
+async function fetchCodexWhamQuotasWithStatus(opts: {
   accessToken: string;
   accountId?: string;
   accountLabel?: string;
   fetchImpl?: typeof fetch;
   timeoutMs?: number;
   signal?: AbortSignal;
-}): Promise<AgentQuotaBar[]> {
+}): Promise<{ bars: AgentQuotaBar[]; expired: boolean }> {
   const token = opts.accessToken.trim();
-  if (!token) return [];
+  if (!token) return { bars: [], expired: false };
   const fetchFn = opts.fetchImpl ?? globalThis.fetch;
-  if (typeof fetchFn !== "function") return [];
+  if (typeof fetchFn !== "function") return { bars: [], expired: false };
 
   const { controller, cleanup } = linkTimeoutAbort(opts.timeoutMs ?? QUOTA_HTTP_TIMEOUT_MS, opts.signal);
   try {
@@ -934,15 +1162,33 @@ export async function fetchCodexWhamQuotas(opts: {
       headers,
       signal: controller.signal,
     });
-    if (!res.ok) return [];
+    if (res.status === HTTP_STATUS_UNAUTHORIZED || res.status === HTTP_STATUS_FORBIDDEN) {
+      return { bars: [], expired: true };
+    }
+    if (!res.ok) return { bars: [], expired: false };
     const text = await readBoundedResponseText(res);
-    if (!text) return [];
-    return parseCodexWhamUsageJson(text, opts.accountLabel);
+    if (!text) return { bars: [], expired: false };
+    return { bars: parseCodexWhamUsageJson(text, opts.accountLabel), expired: false };
   } catch {
-    return [];
+    return { bars: [], expired: false };
   } finally {
     cleanup();
   }
+}
+
+/**
+ * Optional safe HTTP fallback for Codex OAuth quotas (`chatgpt.com/backend-api/wham/usage`),
+ * strictly bounded by `QUOTA_HTTP_TIMEOUT_MS` and never logging tokens or headers.
+ */
+export async function fetchCodexWhamQuotas(opts: {
+  accessToken: string;
+  accountId?: string;
+  accountLabel?: string;
+  fetchImpl?: typeof fetch;
+  timeoutMs?: number;
+  signal?: AbortSignal;
+}): Promise<AgentQuotaBar[]> {
+  return (await fetchCodexWhamQuotasWithStatus(opts)).bars;
 }
 
 /**
@@ -988,13 +1234,18 @@ function isOfficialAnthropicBaseUrl(rawUrl: string): boolean {
   }
 }
 
-function isClaudeApiKeyOrThirdPartyEnv(env: NodeJS.ProcessEnv): boolean {
+function isClaudeApiKeyOrThirdPartyEnv(
+  env: NodeJS.ProcessEnv,
+  ignoreThirdPartyBaseUrl = false,
+): boolean {
   if (nonEmptyString(env.ANTHROPIC_API_KEY)) {
     return true;
   }
-  const baseUrl = nonEmptyString(env.ANTHROPIC_BASE_URL);
-  if (baseUrl && !isOfficialAnthropicBaseUrl(baseUrl)) {
-    return true;
+  if (!ignoreThirdPartyBaseUrl) {
+    const baseUrl = nonEmptyString(env.ANTHROPIC_BASE_URL);
+    if (baseUrl && !isOfficialAnthropicBaseUrl(baseUrl)) {
+      return true;
+    }
   }
   return false;
 }
@@ -1016,11 +1267,13 @@ function extractClaudeOAuthFromObject(
   const account = sanitizeAccountLabel(
     oauth.email ?? oauth.account ?? parsed.email ?? parsed.account ?? oauth.subscriptionType ?? oauth.rateLimitTier,
   );
+  const plan = sanitizeSafeText(oauth.subscriptionType ?? oauth.rateLimitTier, MAX_ACCOUNT_PLAN_LEN);
 
   return {
     isOAuth: true,
     accessToken,
     ...(account ? { account } : {}),
+    ...(plan ? { plan } : {}),
   };
 }
 
@@ -1054,9 +1307,9 @@ export function parseClaudeKeychainCredentialsJson(raw: string): ClaudeOAuthDete
 
 /**
  * Non-interactive macOS Keychain fallback for Claude Code OAuth credentials.
- * Only runs on `darwin` when `<claudeHome>` exists and neither `ANTHROPIC_API_KEY` nor a
- * third-party `ANTHROPIC_BASE_URL` is configured. Strictly bounded by `CLAUDE_KEYCHAIN_TIMEOUT_MS`
- * and swallows all errors silently (no prompt, no log, no throw).
+ * Only runs on `darwin` when `<claudeHome>` exists and neither `ANTHROPIC_API_KEY` nor
+ * (unless `ignoreThirdPartyBaseUrl: true`) a third-party `ANTHROPIC_BASE_URL` is configured.
+ * Strictly bounded by `CLAUDE_KEYCHAIN_TIMEOUT_MS` and swallows all errors silently.
  */
 export async function readClaudeOAuthFromMacosKeychain(opts?: {
   claudeHome?: string;
@@ -1064,12 +1317,13 @@ export async function readClaudeOAuthFromMacosKeychain(opts?: {
   platform?: NodeJS.Platform;
   signal?: AbortSignal;
   execSecurity?: ClaudeKeychainExec;
+  ignoreThirdPartyBaseUrl?: boolean;
 }): Promise<ClaudeOAuthDetection> {
   const plat = opts?.platform ?? process.platform;
   if (plat !== "darwin") return { isOAuth: false };
 
   const env = opts?.env ?? process.env;
-  if (isClaudeApiKeyOrThirdPartyEnv(env)) {
+  if (isClaudeApiKeyOrThirdPartyEnv(env, opts?.ignoreThirdPartyBaseUrl === true)) {
     return { isOAuth: false };
   }
   if (opts?.signal?.aborted) return { isOAuth: false };
@@ -1105,14 +1359,16 @@ export async function readClaudeOAuthFromMacosKeychain(opts?: {
 
 /**
  * Detects whether Claude Code is using official Anthropic OAuth (`~/.claude/.credentials.json`).
- * Returns `{ isOAuth: false }` immediately when `ANTHROPIC_API_KEY` or a third-party
- * `ANTHROPIC_BASE_URL` is configured.
+ * By default returns `{ isOAuth: false }` when `ANTHROPIC_API_KEY` or a third-party
+ * `ANTHROPIC_BASE_URL` is configured. When `opts.ignoreThirdPartyBaseUrl` is `true`, still reads
+ * ONLY official `claudeAiOauth` from `.credentials.json` without rejecting third-party proxy URLs.
  */
 export function detectClaudeOAuth(
   claudeHome = defaultClaudeHome(),
   env: NodeJS.ProcessEnv = process.env,
+  opts?: { ignoreThirdPartyBaseUrl?: boolean },
 ): ClaudeOAuthDetection {
-  if (isClaudeApiKeyOrThirdPartyEnv(env)) {
+  if (opts?.ignoreThirdPartyBaseUrl !== true && isClaudeApiKeyOrThirdPartyEnv(env, false)) {
     return { isOAuth: false };
   }
 
@@ -1180,21 +1436,17 @@ export function parseClaudeOAuthUsageJson(raw: string, account?: string): AgentQ
   });
 }
 
-/**
- * Fetches Claude Code OAuth usage from `https://api.anthropic.com/api/oauth/usage` with strict
- * timeout, `anthropic-beta: oauth-2025-04-20`, and silent error handling (never logs tokens).
- */
-export async function fetchClaudeOAuthQuotas(opts: {
+async function fetchClaudeOAuthQuotasWithStatus(opts: {
   accessToken: string;
   account?: string;
   fetchImpl?: typeof fetch;
   timeoutMs?: number;
   signal?: AbortSignal;
-}): Promise<AgentQuotaBar[]> {
+}): Promise<{ bars: AgentQuotaBar[]; status: HostSubscriptionAccountStatus; statusNote?: string }> {
   const token = opts.accessToken.trim();
-  if (!token) return [];
+  if (!token) return { bars: [], status: "no_quota_api" };
   const fetchFn = opts.fetchImpl ?? globalThis.fetch;
-  if (typeof fetchFn !== "function") return [];
+  if (typeof fetchFn !== "function") return { bars: [], status: "no_quota_api" };
 
   const { controller, cleanup } = linkTimeoutAbort(opts.timeoutMs ?? QUOTA_HTTP_TIMEOUT_MS, opts.signal);
   try {
@@ -1208,15 +1460,1164 @@ export async function fetchClaudeOAuthQuotas(opts: {
       },
       signal: controller.signal,
     });
-    if (!res.ok) return [];
+    if (res.status === HTTP_STATUS_UNAUTHORIZED || res.status === HTTP_STATUS_FORBIDDEN) {
+      return {
+        bars: [],
+        status: "expired",
+        statusNote: "Claude OAuth 登录已过期，请重新运行 claude login",
+      };
+    }
+    if (!res.ok) {
+      return {
+        bars: [],
+        status: "no_quota_api",
+        statusNote: "已登录 Claude OAuth，额度接口暂不可用",
+      };
+    }
     const text = await readBoundedResponseText(res);
-    if (!text) return [];
-    return parseClaudeOAuthUsageJson(text, opts.account);
+    if (!text) {
+      return {
+        bars: [],
+        status: "no_quota_api",
+        statusNote: "已登录 Claude OAuth，暂无实时额度数据",
+      };
+    }
+    const bars = parseClaudeOAuthUsageJson(text, opts.account);
+    if (bars.length > 0) return { bars, status: "ok" };
+    return {
+      bars: [],
+      status: "no_quota_api",
+      statusNote: "已登录 Claude OAuth，暂无实时额度数据",
+    };
   } catch {
-    return [];
+    return {
+      bars: [],
+      status: "no_quota_api",
+      statusNote: "已登录 Claude OAuth，额度接口暂不可用",
+    };
   } finally {
     cleanup();
   }
+}
+
+/**
+ * Fetches Claude Code OAuth usage from `https://api.anthropic.com/api/oauth/usage` with strict
+ * timeout, `anthropic-beta: oauth-2025-04-20`, and silent error handling (never logs tokens).
+ */
+export async function fetchClaudeOAuthQuotas(opts: {
+  accessToken: string;
+  account?: string;
+  fetchImpl?: typeof fetch;
+  timeoutMs?: number;
+  signal?: AbortSignal;
+}): Promise<AgentQuotaBar[]> {
+  return (await fetchClaudeOAuthQuotasWithStatus(opts)).bars;
+}
+
+// ============================================================================
+// GitHub Copilot Subscription Collector
+// ============================================================================
+
+const COPILOT_PLAN_LABELS: Readonly<Record<string, string>> = {
+  free: "Free",
+  individual_free: "Free",
+  individual: "Individual",
+  individual_pro: "Pro",
+  pro: "Pro",
+  pro_plus: "Pro+",
+  individual_pro_plus: "Pro+",
+  business: "Business",
+  enterprise: "Enterprise",
+};
+
+function formatCopilotPlan(raw: unknown): string | undefined {
+  const clean = nonEmptyString(raw);
+  if (!clean) return undefined;
+  const mapped = COPILOT_PLAN_LABELS[clean.toLowerCase()];
+  if (mapped) return mapped;
+  return sanitizeSafeText(clean, MAX_ACCOUNT_PLAN_LEN);
+}
+
+/**
+ * Fallback detector reading GitHub Copilot local OAuth tokens from
+ * `~/.config/github-copilot/hosts.json` or `~/.config/github-copilot/apps.json`.
+ */
+export function detectCopilotLocalToken(homeDir = homedir()): { token?: string; account?: string } {
+  const copilotDir = join(homeDir, ".config", "github-copilot");
+  for (const fileName of ["hosts.json", "apps.json"] as const) {
+    const parsed = readSmallJsonFile(join(copilotDir, fileName));
+    if (!parsed) continue;
+    for (const entry of Object.values(parsed)) {
+      if (!isRecord(entry)) continue;
+      const token = nonEmptyString(entry.oauth_token ?? entry.oauthToken ?? entry.token);
+      if (!token) continue;
+      const account = sanitizeAccountLabel(entry.user ?? entry.login ?? entry.email);
+      return { token, ...(account ? { account } : {}) };
+    }
+  }
+  return {};
+}
+
+/**
+ * Pure parser for GitHub `GET https://api.github.com/copilot_internal/user`.
+ * Emits Premium Requests bar when metered (never fakes 0% for unlimited tiers) and a
+ * `HostSubscriptionAccount` entry with sanitized login, plan, and unlimited chat/completions note.
+ */
+export function parseCopilotUsageJson(raw: string): {
+  bars: AgentQuotaBar[];
+  account?: HostSubscriptionAccount;
+} {
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(raw.trim());
+  } catch {
+    return { bars: [] };
+  }
+  if (!isRecord(parsed)) return { bars: [] };
+
+  const hasCopilotFields =
+    parsed.copilot_plan !== undefined ||
+    parsed.quota_snapshots !== undefined ||
+    parsed.quota_reset_date_utc !== undefined ||
+    parsed.quota_reset_date !== undefined ||
+    parsed.login !== undefined;
+  if (!hasCopilotFields) return { bars: [] };
+
+  const accountLabel = sanitizeAccountLabel(parsed.login ?? parsed.email ?? parsed.user);
+  const planLabel = formatCopilotPlan(parsed.copilot_plan ?? parsed.plan);
+  const resetAt = parseTimestampMs(parsed.quota_reset_date_utc ?? parsed.quota_reset_date);
+  const snapshots = isRecord(parsed.quota_snapshots) ? parsed.quota_snapshots : null;
+  const chatSnap = snapshots && isRecord(snapshots.chat) ? snapshots.chat : null;
+  const completionsSnap = snapshots && isRecord(snapshots.completions) ? snapshots.completions : null;
+  const premiumSnap = snapshots && isRecord(snapshots.premium_interactions) ? snapshots.premium_interactions : null;
+
+  const chatUnlimited = chatSnap?.unlimited === true;
+  const completionsUnlimited = completionsSnap?.unlimited === true;
+  const premiumUnlimited = premiumSnap?.unlimited === true;
+
+  let unlimitedSummary: string | undefined;
+  if (premiumUnlimited && chatUnlimited && completionsUnlimited) {
+    unlimitedSummary = "不限量套餐";
+  } else if (chatUnlimited && completionsUnlimited) {
+    unlimitedSummary = "对话与补全不限量";
+  } else if (chatUnlimited) {
+    unlimitedSummary = "对话不限量";
+  } else if (completionsUnlimited) {
+    unlimitedSummary = "补全不限量";
+  } else if (premiumUnlimited) {
+    unlimitedSummary = "Premium 请求不限量";
+  }
+
+  const bars: AgentQuotaBar[] = [];
+  if (premiumSnap && !premiumUnlimited) {
+    const pctRemaining = parseFiniteNumber(premiumSnap.percent_remaining);
+    const remaining = parseFiniteNumber(premiumSnap.remaining);
+    const entitlement = parseFiniteNumber(premiumSnap.entitlement);
+    let usedPct: number | undefined;
+    if (pctRemaining !== undefined) {
+      usedPct = clampUsedPct(PCT_MAX - pctRemaining);
+    } else if (remaining !== undefined && entitlement !== undefined && entitlement > 0) {
+      usedPct = clampUsedPct(((entitlement - remaining) / entitlement) * PCT_MAX);
+    }
+    if (usedPct !== undefined) {
+      const ratioPart =
+        remaining !== undefined && entitlement !== undefined && entitlement > 0
+          ? `${Math.max(0, Math.round(remaining))}/${Math.round(entitlement)}`
+          : undefined;
+      const noteParts = [ratioPart, unlimitedSummary].filter((s): s is string => Boolean(s));
+      const note =
+        noteParts.length > 0 ? sanitizeSafeText(noteParts.join(" · "), MAX_QUOTA_NOTE_LEN) : undefined;
+      bars.push({
+        provider: "copilot",
+        source: "copilot",
+        ...(accountLabel ? { account: accountLabel } : {}),
+        label: "Premium 请求",
+        usedPct,
+        ...(resetAt ? { resetAt } : {}),
+        windowMinutes: MINUTES_PER_MONTH,
+        ...(note ? { note } : {}),
+      });
+    }
+  }
+
+  const account: HostSubscriptionAccount = {
+    id: "copilot:github",
+    provider: "copilot",
+    source: "copilot",
+    ...(accountLabel ? { account: accountLabel } : {}),
+    ...(planLabel ? { plan: planLabel } : {}),
+    status: "ok",
+    ...(unlimitedSummary ? { statusNote: unlimitedSummary } : {}),
+    quotaCount: bars.length,
+  };
+
+  return { bars, account };
+}
+
+/**
+ * Fetches GitHub Copilot usage from hardcoded `https://api.github.com/copilot_internal/user`.
+ * Returns an `"expired"` account on HTTP 401/403 without emitting any fake 0% bar.
+ */
+export async function fetchCopilotQuotas(opts: {
+  token: string;
+  fetchImpl?: typeof fetch;
+  timeoutMs?: number;
+  signal?: AbortSignal;
+}): Promise<{ bars: AgentQuotaBar[]; account?: HostSubscriptionAccount }> {
+  const token = opts.token.trim();
+  if (!token) return { bars: [] };
+  const fetchFn = opts.fetchImpl ?? globalThis.fetch;
+  if (typeof fetchFn !== "function") return { bars: [] };
+
+  const { controller, cleanup } = linkTimeoutAbort(opts.timeoutMs ?? QUOTA_HTTP_TIMEOUT_MS, opts.signal);
+  try {
+    const res = await fetchFn(COPILOT_USAGE_URL, {
+      method: "GET",
+      headers: {
+        Authorization: `token ${token}`,
+        Accept: "application/json",
+        "Editor-Version": COPILOT_EDITOR_VERSION,
+        "User-Agent": COPILOT_USER_AGENT,
+      },
+      signal: controller.signal,
+    });
+    if (res.status === HTTP_STATUS_UNAUTHORIZED || res.status === HTTP_STATUS_FORBIDDEN) {
+      return {
+        bars: [],
+        account: {
+          id: "copilot:github",
+          provider: "copilot",
+          source: "copilot",
+          status: "expired",
+          statusNote: "GitHub 登录已过期或无 Copilot 权限，请重新运行 gh auth login",
+          quotaCount: 0,
+        },
+      };
+    }
+    if (!res.ok) return { bars: [] };
+    const text = await readBoundedResponseText(res);
+    if (!text) return { bars: [] };
+    return parseCopilotUsageJson(text);
+  } catch {
+    return { bars: [] };
+  } finally {
+    cleanup();
+  }
+}
+
+// ============================================================================
+// Kimi Code OAuth & Usage Collector
+// ============================================================================
+
+/**
+ * Reads `~/.kimi-code/credentials/kimi-code.json` ONLY if present and extracts OAuth token,
+ * expiry timestamp, sanitized account label (email/username/phone), and plan.
+ */
+export function detectKimiCodeOAuth(homeDir = homedir(), nowMs = Date.now()): KimiOAuthDetection {
+  const parsed = readSmallJsonFile(join(homeDir, ".kimi-code", "credentials", "kimi-code.json"));
+  if (!parsed) return { isOAuth: false };
+
+  const nested = isRecord(parsed.oauth)
+    ? parsed.oauth
+    : isRecord(parsed.credentials)
+      ? parsed.credentials
+      : parsed;
+
+  const accessToken = nonEmptyString(
+    nested.access_token ?? nested.accessToken ?? nested.token ?? parsed.access_token ?? parsed.accessToken ?? parsed.token,
+  );
+  const refreshToken = nonEmptyString(
+    nested.refresh_token ?? nested.refreshToken ?? parsed.refresh_token ?? parsed.refreshToken,
+  );
+  if (!accessToken && !refreshToken) return { isOAuth: false };
+
+  const expiresAt = parseTimestampMs(
+    nested.expires_at ??
+      nested.expiresAt ??
+      nested.expiry_date ??
+      nested.expiryDate ??
+      parsed.expires_at ??
+      parsed.expiresAt,
+  );
+  const expired = expiresAt !== undefined ? expiresAt <= nowMs : undefined;
+  const jwtClaims = extractJwtClaims(accessToken);
+  const account =
+    sanitizeAccountLabel(
+      nested.email ??
+        nested.username ??
+        nested.user_name ??
+        nested.phone ??
+        nested.mobile ??
+        nested.account ??
+        parsed.email ??
+        parsed.username ??
+        parsed.phone ??
+        parsed.account,
+    ) ??
+    findOptionalSanitizedAccount(nested) ??
+    findOptionalSanitizedAccount(parsed) ??
+    jwtClaims.accountLabel;
+  const plan = sanitizeSafeText(
+    nested.plan ?? nested.plan_name ?? nested.planName ?? nested.tier ?? parsed.plan ?? parsed.plan_name ?? parsed.tier,
+    MAX_ACCOUNT_PLAN_LEN,
+  );
+
+  return {
+    isOAuth: true,
+    ...(accessToken ? { accessToken } : {}),
+    ...(refreshToken ? { refreshToken } : {}),
+    ...(expiresAt !== undefined ? { expiresAt } : {}),
+    ...(expired !== undefined ? { expired } : {}),
+    ...(account ? { account } : {}),
+    ...(plan ? { plan } : {}),
+  };
+}
+
+function parseKimiWindowObjectMinutes(rawWindow: unknown): number | undefined {
+  if (!isRecord(rawWindow)) return undefined;
+  const duration = parseFiniteNumber(rawWindow.duration ?? rawWindow.value ?? rawWindow.length);
+  if (duration === undefined || duration <= 0) return undefined;
+  const unit = nonEmptyString(rawWindow.timeUnit ?? rawWindow.time_unit ?? rawWindow.unit)?.toUpperCase() ?? "";
+  if (unit.includes("SECOND")) return Math.max(1, Math.round(duration / SECONDS_PER_MINUTE));
+  if (unit.includes("MINUTE")) return Math.max(1, Math.round(duration));
+  if (unit.includes("HOUR")) return Math.max(1, Math.round(duration * MINUTES_PER_HOUR));
+  if (unit.includes("DAY")) return Math.max(1, Math.round(duration * MINUTES_PER_DAY));
+  if (unit.includes("WEEK")) return Math.max(1, Math.round(duration * MINUTES_PER_WEEK));
+  if (unit.includes("MONTH")) return Math.max(1, Math.round(duration * MINUTES_PER_MONTH));
+  return undefined;
+}
+
+function inferKimiNamedWindow(keyOrLabel: string): { label: string; windowMinutes?: number } {
+  const k = keyOrLabel.trim().toLowerCase();
+  if (/^(?:5h|five[_\s-]?hour|5[_\s-]?hours?)$/.test(k)) {
+    return { label: "5h窗口", windowMinutes: FIVE_HOUR_WINDOW_MINUTES };
+  }
+  if (/^(?:7d|week(?:ly)?|seven[_\s-]?day)$/.test(k)) {
+    return { label: "周额度", windowMinutes: MINUTES_PER_WEEK };
+  }
+  if (/^(?:24h|1d|daily|day)$/.test(k)) {
+    return { label: "日额度", windowMinutes: MINUTES_PER_DAY };
+  }
+  if (/^(?:30d|month(?:ly)?)$/.test(k)) {
+    return { label: "月额度", windowMinutes: MINUTES_PER_MONTH };
+  }
+  const inferred = inferQuotaWindowMinutes({ label: keyOrLabel });
+  const cleanLabel = sanitizeSafeText(keyOrLabel, MAX_QUOTA_LABEL_LEN) ?? "额度占用";
+  return { label: cleanLabel, ...(inferred !== undefined ? { windowMinutes: inferred } : {}) };
+}
+
+function parseKimiSingleQuotaEntry(
+  rawEntry: Record<string, unknown>,
+  fallbackKey: string | undefined,
+  safeAccount: string | undefined,
+): AgentQuotaBar | null {
+  const detail = isRecord(rawEntry.detail) ? rawEntry.detail : rawEntry;
+
+  const usedPctExplicit = parseFiniteNumber(
+    detail.used_percent ?? detail.usedPercent ?? detail.used_pct ?? detail.usedPct ?? rawEntry.used_percent ?? rawEntry.usedPercent,
+  );
+  const remainPctExplicit = parseFiniteNumber(
+    detail.remaining_percent ??
+      detail.remainingPercent ??
+      detail.remaining_pct ??
+      detail.remainingPct ??
+      rawEntry.remaining_percent ??
+      rawEntry.remainingPercent,
+  );
+  const utilization = parseFiniteNumber(detail.utilization ?? rawEntry.utilization);
+  const usedCount = parseFiniteNumber(detail.used ?? detail.used_count ?? rawEntry.used);
+  const remainingCount = parseFiniteNumber(detail.remaining ?? detail.remain ?? rawEntry.remaining);
+  const totalCount = parseFiniteNumber(detail.limit ?? detail.total ?? detail.quota ?? detail.max ?? rawEntry.limit ?? rawEntry.total);
+
+  let usedPct: number | undefined;
+  let countNote: string | undefined;
+
+  if (usedPctExplicit !== undefined) {
+    usedPct = clampUsedPct(usedPctExplicit);
+  } else if (remainPctExplicit !== undefined) {
+    usedPct = clampUsedPct(PCT_MAX - remainPctExplicit);
+  } else if (utilization !== undefined) {
+    const scaled = utilization > 0 && utilization <= 1 ? utilization * PCT_MAX : utilization;
+    usedPct = clampUsedPct(scaled);
+  } else if (usedCount !== undefined && totalCount !== undefined && totalCount > 0) {
+    usedPct = clampUsedPct((usedCount / totalCount) * PCT_MAX);
+    countNote = `${Math.max(0, Math.round(usedCount))}/${Math.round(totalCount)}`;
+  } else if (remainingCount !== undefined && totalCount !== undefined && totalCount > 0) {
+    usedPct = clampUsedPct(((totalCount - remainingCount) / totalCount) * PCT_MAX);
+    countNote = `${Math.max(0, Math.round(totalCount - remainingCount))}/${Math.round(totalCount)}`;
+  }
+
+  if (usedPct === undefined) return null;
+
+  const explicitWindowMin =
+    extractExplicitWindowMinutes(rawEntry) ??
+    extractExplicitWindowMinutes(detail) ??
+    parseKimiWindowObjectMinutes(rawEntry.window) ??
+    parseKimiWindowObjectMinutes(detail.window);
+
+  const rawLabelCandidate =
+    nonEmptyString(rawEntry.label ?? rawEntry.name ?? rawEntry.title ?? detail.label ?? detail.name) ??
+    (typeof rawEntry.window === "string" ? nonEmptyString(rawEntry.window) : undefined) ??
+    (typeof detail.window === "string" ? nonEmptyString(detail.window) : undefined) ??
+    nonEmptyString(rawEntry.scope ?? detail.scope) ??
+    fallbackKey;
+
+  let label: string;
+  let windowMinutes = explicitWindowMin;
+  if (rawLabelCandidate) {
+    const named = inferKimiNamedWindow(rawLabelCandidate);
+    label = named.label;
+    if (windowMinutes === undefined) windowMinutes = named.windowMinutes;
+  } else {
+    label = formatWindowMinutesLabel(windowMinutes, "周期额度");
+  }
+  label = label.slice(0, MAX_QUOTA_LABEL_LEN) || "额度占用";
+
+  const resetAt = parseTimestampMs(
+    detail.reset_at ??
+      detail.resetAt ??
+      detail.next_reset_at ??
+      detail.nextResetAt ??
+      detail.reset_time ??
+      detail.resetTime ??
+      detail.resets_at ??
+      detail.resetsAt ??
+      rawEntry.reset_at ??
+      rawEntry.resetAt ??
+      rawEntry.next_reset_at ??
+      rawEntry.nextResetAt ??
+      rawEntry.reset_time ??
+      rawEntry.resetTime,
+  );
+  const note = sanitizeSafeText(detail.note ?? rawEntry.note ?? countNote, MAX_QUOTA_NOTE_LEN);
+
+  return {
+    provider: "kimi",
+    source: "kimi",
+    ...(safeAccount ? { account: safeAccount } : {}),
+    label,
+    usedPct,
+    ...(resetAt ? { resetAt } : {}),
+    ...(note ? { note } : {}),
+    ...(windowMinutes !== undefined ? { windowMinutes } : {}),
+  };
+}
+
+const KIMI_NAMED_WINDOW_KEYS = ["5h", "five_hour", "daily", "24h", "7d", "weekly", "monthly", "30d"] as const;
+
+/**
+ * Pure parser for Kimi Code `GET https://api.kimi.com/coding/v1/usages`.
+ * Supports flexible payload layouts (`data.usages`, `usages`, `limits`, `windows`, `usage`
+ * single or keyed objects) and emits both `AgentQuotaBar[]` and a `HostSubscriptionAccount`.
+ */
+export function parseKimiUsageJson(
+  raw: string,
+  opts?: { account?: string; plan?: string },
+): { bars: AgentQuotaBar[]; account?: HostSubscriptionAccount } {
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(raw.trim());
+  } catch {
+    return { bars: [] };
+  }
+  if (!isRecord(parsed)) return { bars: [] };
+
+  const root = isRecord(parsed.data) ? parsed.data : parsed;
+  const safeAccount =
+    sanitizeAccountLabel(opts?.account) ??
+    findOptionalSanitizedAccount(root) ??
+    findOptionalSanitizedAccount(parsed);
+  const plan = sanitizeSafeText(
+    opts?.plan ?? root.plan ?? root.plan_name ?? root.planName ?? root.tier ?? parsed.plan,
+    MAX_ACCOUNT_PLAN_LEN,
+  );
+
+  const bars: AgentQuotaBar[] = [];
+  const pushBar = (bar: AgentQuotaBar | null) => {
+    if (bar && bars.length < MAX_QUOTA_BARS) bars.push(bar);
+  };
+
+  for (const listKey of ["usages", "limits", "windows"] as const) {
+    const arr = Array.isArray(root[listKey])
+      ? root[listKey]
+      : Array.isArray(parsed[listKey])
+        ? parsed[listKey]
+        : null;
+    if (!arr) continue;
+    for (const item of arr) {
+      if (!isRecord(item)) continue;
+      pushBar(parseKimiSingleQuotaEntry(item, undefined, safeAccount));
+    }
+  }
+
+  const usageObj = isRecord(root.usage) ? root.usage : isRecord(parsed.usage) ? parsed.usage : null;
+  if (usageObj) {
+    let matchedNamedChild = false;
+    for (const winKey of KIMI_NAMED_WINDOW_KEYS) {
+      const child = usageObj[winKey];
+      if (!isRecord(child)) continue;
+      matchedNamedChild = true;
+      pushBar(parseKimiSingleQuotaEntry(child, winKey, safeAccount));
+    }
+    if (!matchedNamedChild) {
+      pushBar(parseKimiSingleQuotaEntry(usageObj, "周期额度", safeAccount));
+    }
+  }
+
+  for (const winKey of KIMI_NAMED_WINDOW_KEYS) {
+    const child = root[winKey];
+    if (!isRecord(child)) continue;
+    pushBar(parseKimiSingleQuotaEntry(child, winKey, safeAccount));
+  }
+
+  const accountId = safeAccount ? `kimi:${safeAccount}` : "kimi:code";
+  const account: HostSubscriptionAccount = {
+    id: accountId,
+    provider: "kimi",
+    source: "kimi",
+    ...(safeAccount ? { account: safeAccount } : {}),
+    ...(plan ? { plan } : {}),
+    status: bars.length > 0 ? "ok" : "no_quota_api",
+    ...(bars.length === 0 ? { statusNote: "已连接 Kimi Code，暂无可用额度明细" } : {}),
+    quotaCount: bars.length,
+  };
+
+  return { bars, account };
+}
+
+/**
+ * Fetches Kimi Code usage from hardcoded `https://api.kimi.com/coding/v1/usages`.
+ * Returns an `"expired"` account on HTTP 401/403 or pre-detected expired token without refresh.
+ */
+export async function fetchKimiCodeQuotas(opts: {
+  accessToken: string;
+  account?: string;
+  plan?: string;
+  expiresAt?: number;
+  hasRefreshToken?: boolean;
+  fetchImpl?: typeof fetch;
+  timeoutMs?: number;
+  signal?: AbortSignal;
+}): Promise<{ bars: AgentQuotaBar[]; account?: HostSubscriptionAccount }> {
+  const safeAccount = sanitizeAccountLabel(opts.account);
+  const safePlan = sanitizeSafeText(opts.plan, MAX_ACCOUNT_PLAN_LEN);
+  const accountId = safeAccount ? `kimi:${safeAccount}` : "kimi:code";
+  const expiredResult = {
+    bars: [] as AgentQuotaBar[],
+    account: {
+      id: accountId,
+      provider: "kimi",
+      source: "kimi",
+      ...(safeAccount ? { account: safeAccount } : {}),
+      ...(safePlan ? { plan: safePlan } : {}),
+      status: "expired" as const,
+      statusNote: "Kimi Code 登录已过期，请重新登录",
+      quotaCount: 0,
+    },
+  };
+
+  if (opts.expiresAt !== undefined && opts.expiresAt <= Date.now() && !opts.hasRefreshToken) {
+    return expiredResult;
+  }
+
+  const token = opts.accessToken.trim();
+  if (!token) return { bars: [] };
+  const fetchFn = opts.fetchImpl ?? globalThis.fetch;
+  if (typeof fetchFn !== "function") return { bars: [] };
+
+  const { controller, cleanup } = linkTimeoutAbort(opts.timeoutMs ?? QUOTA_HTTP_TIMEOUT_MS, opts.signal);
+  try {
+    const res = await fetchFn(KIMI_CODE_USAGE_URL, {
+      method: "GET",
+      headers: {
+        Authorization: `Bearer ${token}`,
+        Accept: "application/json",
+        "User-Agent": "herdr-pocket",
+      },
+      signal: controller.signal,
+    });
+    if (res.status === HTTP_STATUS_UNAUTHORIZED || res.status === HTTP_STATUS_FORBIDDEN) {
+      return expiredResult;
+    }
+    if (!res.ok) return { bars: [] };
+    const text = await readBoundedResponseText(res);
+    if (!text) return { bars: [] };
+    return parseKimiUsageJson(text, { account: safeAccount, plan: safePlan });
+  } catch {
+    return { bars: [] };
+  } finally {
+    cleanup();
+  }
+}
+
+// ============================================================================
+// OpenCode Auth Key Reader, MiniMax Coding Plan, OpenRouter & DeepSeek
+// ============================================================================
+
+/**
+ * Reads `~/.local/share/opencode/auth.json` and relevant environment variables
+ * (`OPENROUTER_API_KEY`, `DEEPSEEK_API_KEY`, `MINIMAX_CODING_PLAN_API_KEY`, `MINIMAX_API_KEY`)
+ * internally for hostd probes without exposing any secret keys in `otherProviders`.
+ */
+export function detectOpenCodeAuthKeys(
+  homeDir = homedir(),
+  env: NodeJS.ProcessEnv = process.env,
+): OpenCodeAuthKeys {
+  let openrouterKey = nonEmptyString(env.OPENROUTER_API_KEY);
+  let deepseekKey = nonEmptyString(env.DEEPSEEK_API_KEY);
+
+  let minimaxCodingPlanKey: string | undefined;
+  for (const envCandidate of [env.MINIMAX_CODING_PLAN_API_KEY, env.MINIMAX_API_KEY]) {
+    const trimmed = nonEmptyString(envCandidate);
+    if (trimmed && trimmed.startsWith(MINIMAX_CODING_PLAN_KEY_PREFIX)) {
+      minimaxCodingPlanKey = trimmed;
+      break;
+    }
+  }
+
+  const otherProviders: OpenCodeAuthKeys["otherProviders"] = [];
+  const parsed = readSmallJsonFile(join(homeDir, ".local", "share", "opencode", "auth.json"));
+  if (parsed) {
+    for (const [rawProvider, entry] of Object.entries(parsed)) {
+      const providerSlug = rawProvider.trim().toLowerCase();
+      if (!providerSlug || isSecretLikeString(providerSlug)) continue;
+      if (!isRecord(entry)) continue;
+
+      const key = nonEmptyString(entry.key ?? entry.apiKey ?? entry.api_key ?? entry.token);
+      const access = nonEmptyString(entry.access ?? entry.access_token ?? entry.accessToken);
+      const rawType = nonEmptyString(entry.type)?.toLowerCase();
+      if (!key && !access && !rawType) continue;
+
+      if (providerSlug.includes("openrouter")) {
+        if (!openrouterKey && key) openrouterKey = key;
+        continue;
+      }
+      if (providerSlug.includes("deepseek")) {
+        if (!deepseekKey && key) deepseekKey = key;
+        continue;
+      }
+      if (providerSlug.includes("minimax")) {
+        const candidate = key ?? access;
+        if (!minimaxCodingPlanKey && candidate && candidate.startsWith(MINIMAX_CODING_PLAN_KEY_PREFIX)) {
+          minimaxCodingPlanKey = candidate;
+        }
+        continue;
+      }
+
+      const authType = rawType ?? (access ? "oauth" : "api");
+      const account =
+        sanitizeAccountLabel(entry.email ?? entry.account ?? entry.label) ??
+        extractJwtClaims(access).accountLabel;
+      otherProviders.push({
+        provider: providerSlug,
+        authType,
+        ...(account ? { account } : {}),
+      });
+    }
+  }
+
+  return {
+    ...(openrouterKey ? { openrouterKey } : {}),
+    ...(deepseekKey ? { deepseekKey } : {}),
+    ...(minimaxCodingPlanKey ? { minimaxCodingPlanKey } : {}),
+    otherProviders,
+  };
+}
+
+/**
+ * Detects a MiniMax Coding Plan key strictly matching the `"sk-cp-"` prefix from
+ * `MINIMAX_CODING_PLAN_API_KEY`, `MINIMAX_API_KEY`, or `~/.local/share/opencode/auth.json`.
+ */
+export function detectMiniMaxCodingPlanKey(
+  homeDir = homedir(),
+  env: NodeJS.ProcessEnv = process.env,
+): { apiKey?: string; source?: string } {
+  for (const envCandidate of [env.MINIMAX_CODING_PLAN_API_KEY, env.MINIMAX_API_KEY]) {
+    const trimmed = nonEmptyString(envCandidate);
+    if (trimmed && trimmed.startsWith(MINIMAX_CODING_PLAN_KEY_PREFIX)) {
+      return { apiKey: trimmed, source: "env" };
+    }
+  }
+  const oc = detectOpenCodeAuthKeys(homeDir, {});
+  if (oc.minimaxCodingPlanKey) {
+    return { apiKey: oc.minimaxCodingPlanKey, source: "opencode" };
+  }
+  return {};
+}
+
+/**
+ * Pure parser for MiniMax Coding Plan `GET https://www.minimaxi.com/v1/api/openplatform/coding_plan/remains`.
+ * Checks `base_resp.status_code` for auth/plan errors and normalizes `model_remains` into bars.
+ */
+export function parseMiniMaxCodingPlanJson(
+  raw: string,
+  nowMs = Date.now(),
+): { bars: AgentQuotaBar[]; account?: HostSubscriptionAccount } {
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(raw.trim());
+  } catch {
+    return { bars: [] };
+  }
+  if (!isRecord(parsed)) return { bars: [] };
+
+  const baseResp = isRecord(parsed.base_resp) ? parsed.base_resp : null;
+  const statusCode = parseFiniteNumber(baseResp?.status_code) ?? 0;
+  const statusMsg = nonEmptyString(baseResp?.status_msg) ?? "";
+
+  if (statusCode !== 0) {
+    const isAuthFailure =
+      MINIMAX_AUTH_ERROR_CODES.has(statusCode) ||
+      /(?:auth|token|api[\s_-]*key|expired|unauthoriz|invalid[\s_-]*key|认证|鉴权|过期|无效)/i.test(statusMsg);
+    return {
+      bars: [],
+      account: {
+        id: "minimax:coding-plan",
+        provider: "minimax",
+        source: "minimax",
+        plan: "Coding Plan",
+        status: isAuthFailure ? "expired" : "no_quota_api",
+        statusNote: isAuthFailure
+          ? "MiniMax Coding Plan 密钥已失效或过期"
+          : "当前账号暂无有效 Coding Plan 套餐",
+        quotaCount: 0,
+      },
+    };
+  }
+
+  const items = Array.isArray(parsed.model_remains) ? parsed.model_remains : null;
+  if (!items) {
+    if (!baseResp) return { bars: [] };
+    return {
+      bars: [],
+      account: {
+        id: "minimax:coding-plan",
+        provider: "minimax",
+        source: "minimax",
+        plan: "Coding Plan",
+        status: "no_quota_api",
+        statusNote: "当前账号暂无有效 Coding Plan 套餐",
+        quotaCount: 0,
+      },
+    };
+  }
+
+  const bars: AgentQuotaBar[] = [];
+  for (const rawItem of items) {
+    if (!isRecord(rawItem)) continue;
+    const total = parseFiniteNumber(rawItem.current_interval_total_count ?? rawItem.total_count);
+    if (total === undefined || total <= 0) continue;
+
+    let used: number | undefined;
+    if (typeof rawItem.current_interval_remaining_count === "number" && Number.isFinite(rawItem.current_interval_remaining_count)) {
+      const remaining = Math.max(0, Math.min(total, rawItem.current_interval_remaining_count));
+      used = Math.max(0, total - remaining);
+    } else if (typeof rawItem.used_count === "number" && Number.isFinite(rawItem.used_count)) {
+      used = Math.max(0, rawItem.used_count);
+    } else if (
+      typeof rawItem.current_interval_usage_count === "number" &&
+      Number.isFinite(rawItem.current_interval_usage_count)
+    ) {
+      used = Math.max(0, rawItem.current_interval_usage_count);
+    }
+    if (used === undefined) continue;
+
+    const usedPct = clampUsedPct((used / total) * PCT_MAX);
+    const note = `${Math.round(used)}/${Math.round(total)}`;
+
+    const startMs = parseTimestampMs(rawItem.start_time);
+    const endMs = parseTimestampMs(rawItem.end_time);
+    let windowMinutes = FIVE_HOUR_WINDOW_MINUTES;
+    if (startMs !== undefined && endMs !== undefined && endMs > startMs) {
+      windowMinutes = Math.max(1, Math.round((endMs - startMs) / (SECONDS_PER_MINUTE * MS_PER_SECOND)));
+    }
+
+    let resetAt = endMs;
+    if (resetAt === undefined) {
+      const remainsRaw = parseFiniteNumber(rawItem.remains_time);
+      if (remainsRaw !== undefined && remainsRaw > 0) {
+        const remainsMs = remainsRaw > SECONDS_PER_DAY ? Math.round(remainsRaw) : Math.round(remainsRaw * MS_PER_SECOND);
+        resetAt = nowMs + remainsMs;
+      }
+    }
+
+    const modelName = sanitizeSafeText(rawItem.model_name, MAX_MODEL_TAG_LEN);
+    const windowTag = formatWindowMinutesLabel(windowMinutes, "5h窗口");
+    const label = (modelName ? `${windowTag} · ${modelName}` : windowTag).slice(0, MAX_QUOTA_LABEL_LEN);
+
+    bars.push({
+      provider: "minimax",
+      source: "minimax",
+      label,
+      usedPct,
+      ...(resetAt ? { resetAt } : {}),
+      note,
+      windowMinutes,
+    });
+    if (bars.length >= MAX_QUOTA_BARS) break;
+  }
+
+  return {
+    bars,
+    account: {
+      id: "minimax:coding-plan",
+      provider: "minimax",
+      source: "minimax",
+      plan: "Coding Plan",
+      status: bars.length > 0 ? "ok" : "no_quota_api",
+      ...(bars.length === 0 ? { statusNote: "当前账号暂无有效 Coding Plan 套餐" } : {}),
+      quotaCount: bars.length,
+    },
+  };
+}
+
+/**
+ * Fetches MiniMax Coding Plan remaining quota from hardcoded
+ * `https://www.minimaxi.com/v1/api/openplatform/coding_plan/remains`.
+ * Returns `"expired"` on HTTP 401/403 without emitting any fake 0% bar.
+ */
+export async function fetchMiniMaxCodingPlanQuotas(opts: {
+  apiKey: string;
+  fetchImpl?: typeof fetch;
+  timeoutMs?: number;
+  signal?: AbortSignal;
+}): Promise<{ bars: AgentQuotaBar[]; account?: HostSubscriptionAccount }> {
+  const key = opts.apiKey.trim();
+  if (!key) return { bars: [] };
+  const fetchFn = opts.fetchImpl ?? globalThis.fetch;
+  if (typeof fetchFn !== "function") return { bars: [] };
+
+  const { controller, cleanup } = linkTimeoutAbort(opts.timeoutMs ?? QUOTA_HTTP_TIMEOUT_MS, opts.signal);
+  try {
+    const res = await fetchFn(MINIMAX_CODING_PLAN_URL, {
+      method: "GET",
+      headers: {
+        Authorization: `Bearer ${key}`,
+        Accept: "application/json",
+        "User-Agent": "herdr-pocket",
+      },
+      signal: controller.signal,
+    });
+    if (res.status === HTTP_STATUS_UNAUTHORIZED || res.status === HTTP_STATUS_FORBIDDEN) {
+      return {
+        bars: [],
+        account: {
+          id: "minimax:coding-plan",
+          provider: "minimax",
+          source: "minimax",
+          plan: "Coding Plan",
+          status: "expired",
+          statusNote: "MiniMax Coding Plan 密钥已失效或过期",
+          quotaCount: 0,
+        },
+      };
+    }
+    if (!res.ok) return { bars: [] };
+    const text = await readBoundedResponseText(res);
+    if (!text) return { bars: [] };
+    return parseMiniMaxCodingPlanJson(text);
+  } catch {
+    return { bars: [] };
+  } finally {
+    cleanup();
+  }
+}
+
+function formatUsdAmount(amount: number): string {
+  return `$${Math.max(0, amount).toFixed(2)}`;
+}
+
+/**
+ * Pure parser for OpenRouter `GET https://openrouter.ai/api/v1/key`.
+ * Emits a quota bar ONLY when `data.limit` is finite and `> 0`; unlimited pay-as-you-go keys emit
+ * an account balance summary with zero fake 0% bars.
+ */
+export function parseOpenRouterKeyJson(raw: string): {
+  bars: AgentQuotaBar[];
+  account?: HostSubscriptionAccount;
+} {
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(raw.trim());
+  } catch {
+    return { bars: [] };
+  }
+  if (!isRecord(parsed)) return { bars: [] };
+
+  const data = isRecord(parsed.data) ? parsed.data : parsed;
+  const hasKeyFields =
+    data.usage !== undefined ||
+    data.limit !== undefined ||
+    data.limit_remaining !== undefined ||
+    data.is_free_tier !== undefined ||
+    data.label !== undefined;
+  if (!hasKeyFields) return { bars: [] };
+
+  const usage = Math.max(0, parseFiniteNumber(data.usage) ?? 0);
+  const limit = parseFiniteNumber(data.limit);
+  const limitRemaining = parseFiniteNumber(data.limit_remaining);
+  const isFreeTier = data.is_free_tier === true;
+  const plan = isFreeTier ? "Free" : "Pay-as-you-go";
+  // OpenRouter `data.label` often starts with `sk-or-v1-...`; sanitizeAccountLabel rejects token shapes.
+  const accountLabel = sanitizeAccountLabel(data.label);
+
+  if (limit !== undefined && limit > 0) {
+    const remaining = limitRemaining !== undefined ? Math.max(0, limitRemaining) : Math.max(0, limit - usage);
+    const usedPct = clampUsedPct((usage / limit) * PCT_MAX);
+    const balanceText = `剩 ${formatUsdAmount(remaining)} / ${formatUsdAmount(limit)}`.slice(0, MAX_ACCOUNT_BALANCE_LEN);
+    const bar: AgentQuotaBar = {
+      provider: "openrouter",
+      source: "openrouter",
+      ...(accountLabel ? { account: accountLabel } : {}),
+      label: "额度上限",
+      usedPct,
+      note: balanceText,
+    };
+    const account: HostSubscriptionAccount = {
+      id: "openrouter:key",
+      provider: "openrouter",
+      source: "openrouter",
+      ...(accountLabel ? { account: accountLabel } : {}),
+      plan,
+      status: "ok",
+      balanceText,
+      quotaCount: 1,
+    };
+    return { bars: [bar], account };
+  }
+
+  const balanceText = `已用 ${formatUsdAmount(usage)}`.slice(0, MAX_ACCOUNT_BALANCE_LEN);
+  const account: HostSubscriptionAccount = {
+    id: "openrouter:key",
+    provider: "openrouter",
+    source: "openrouter",
+    ...(accountLabel ? { account: accountLabel } : {}),
+    plan,
+    status: "ok",
+    balanceText,
+    statusNote: "按量计费（无硬上限）",
+    quotaCount: 0,
+  };
+  return { bars: [], account };
+}
+
+/**
+ * Fetches OpenRouter key usage/limit from hardcoded `https://openrouter.ai/api/v1/key`.
+ * Returns `"expired"` on HTTP 401/403 without emitting any fake 0% bar.
+ */
+export async function fetchOpenRouterQuotas(opts: {
+  apiKey: string;
+  fetchImpl?: typeof fetch;
+  timeoutMs?: number;
+  signal?: AbortSignal;
+}): Promise<{ bars: AgentQuotaBar[]; account?: HostSubscriptionAccount }> {
+  const key = opts.apiKey.trim();
+  if (!key) return { bars: [] };
+  const fetchFn = opts.fetchImpl ?? globalThis.fetch;
+  if (typeof fetchFn !== "function") return { bars: [] };
+
+  const { controller, cleanup } = linkTimeoutAbort(opts.timeoutMs ?? QUOTA_HTTP_TIMEOUT_MS, opts.signal);
+  try {
+    const res = await fetchFn(OPENROUTER_KEY_USAGE_URL, {
+      method: "GET",
+      headers: {
+        Authorization: `Bearer ${key}`,
+        Accept: "application/json",
+        "User-Agent": "herdr-pocket",
+      },
+      signal: controller.signal,
+    });
+    if (res.status === HTTP_STATUS_UNAUTHORIZED || res.status === HTTP_STATUS_FORBIDDEN) {
+      return {
+        bars: [],
+        account: {
+          id: "openrouter:key",
+          provider: "openrouter",
+          source: "openrouter",
+          status: "expired",
+          statusNote: "OpenRouter API Key 已失效或过期",
+          quotaCount: 0,
+        },
+      };
+    }
+    if (!res.ok) return { bars: [] };
+    const text = await readBoundedResponseText(res);
+    if (!text) return { bars: [] };
+    return parseOpenRouterKeyJson(text);
+  } catch {
+    return { bars: [] };
+  } finally {
+    cleanup();
+  }
+}
+
+function formatCurrencyBalance(currencyRaw: unknown, amountRaw: unknown): string | undefined {
+  const amount = parseFiniteNumber(amountRaw);
+  if (amount === undefined) return undefined;
+  const currency = (nonEmptyString(currencyRaw) ?? "CNY").toUpperCase();
+  const formatted = amount.toFixed(2);
+  if (currency === "CNY" || currency === "RMB") return `¥${formatted}`;
+  if (currency === "USD") return `$${formatted}`;
+  if (currency === "EUR") return `€${formatted}`;
+  return `${currency} ${formatted}`;
+}
+
+/**
+ * Pure parser for DeepSeek `GET https://api.deepseek.com/user/balance`.
+ * Emits a `HostSubscriptionAccount` with formatted currency balance (`¥` / `$`) and availability status.
+ */
+export function parseDeepSeekBalanceJson(raw: string): {
+  bars: AgentQuotaBar[];
+  account?: HostSubscriptionAccount;
+} {
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(raw.trim());
+  } catch {
+    return { bars: [] };
+  }
+  if (!isRecord(parsed)) return { bars: [] };
+
+  const hasDeepSeekFields =
+    typeof parsed.is_available === "boolean" || Array.isArray(parsed.balance_infos);
+  if (!hasDeepSeekFields) return { bars: [] };
+
+  const isAvailable = parsed.is_available === true;
+  const infos = Array.isArray(parsed.balance_infos) ? parsed.balance_infos : [];
+  const parts: string[] = [];
+  for (const item of infos) {
+    if (!isRecord(item)) continue;
+    const text = formatCurrencyBalance(
+      item.currency,
+      item.total_balance ?? item.topped_up_balance ?? item.granted_balance,
+    );
+    if (text) parts.push(text);
+  }
+  const balanceText =
+    parts.length > 0 ? sanitizeSafeText(parts.join(" / "), MAX_ACCOUNT_BALANCE_LEN) : undefined;
+
+  return {
+    bars: [],
+    account: {
+      id: "deepseek:balance",
+      provider: "deepseek",
+      source: "deepseek",
+      plan: "API Balance",
+      status: isAvailable ? "ok" : "error",
+      ...(balanceText ? { balanceText } : {}),
+      statusNote: isAvailable ? "按量余额可用" : "余额不足",
+      quotaCount: 0,
+    },
+  };
+}
+
+/**
+ * Fetches DeepSeek pay-as-you-go balance from hardcoded `https://api.deepseek.com/user/balance`.
+ * Returns `"expired"` on HTTP 401/403 without emitting any fake 0% bar.
+ */
+export async function fetchDeepSeekBalance(opts: {
+  apiKey: string;
+  fetchImpl?: typeof fetch;
+  timeoutMs?: number;
+  signal?: AbortSignal;
+}): Promise<{ bars: AgentQuotaBar[]; account?: HostSubscriptionAccount }> {
+  const key = opts.apiKey.trim();
+  if (!key) return { bars: [] };
+  const fetchFn = opts.fetchImpl ?? globalThis.fetch;
+  if (typeof fetchFn !== "function") return { bars: [] };
+
+  const { controller, cleanup } = linkTimeoutAbort(opts.timeoutMs ?? QUOTA_HTTP_TIMEOUT_MS, opts.signal);
+  try {
+    const res = await fetchFn(DEEPSEEK_BALANCE_URL, {
+      method: "GET",
+      headers: {
+        Authorization: `Bearer ${key}`,
+        Accept: "application/json",
+        "User-Agent": "herdr-pocket",
+      },
+      signal: controller.signal,
+    });
+    if (res.status === HTTP_STATUS_UNAUTHORIZED || res.status === HTTP_STATUS_FORBIDDEN) {
+      return {
+        bars: [],
+        account: {
+          id: "deepseek:balance",
+          provider: "deepseek",
+          source: "deepseek",
+          plan: "API Balance",
+          status: "expired",
+          statusNote: "DeepSeek API Key 已失效或过期",
+          quotaCount: 0,
+        },
+      };
+    }
+    if (!res.ok) return { bars: [] };
+    const text = await readBoundedResponseText(res);
+    if (!text) return { bars: [] };
+    return parseDeepSeekBalanceJson(text);
+  } catch {
+    return { bars: [] };
+  } finally {
+    cleanup();
+  }
+}
+
+/**
+ * Zero-network local detector for secondary subscription/credential sources without a direct
+ * quota API: remaining providers in `~/.local/share/opencode/auth.json` (excluding dedicated
+ * `minimax`/`openrouter`/`deepseek`) and local Cursor auth/config markers (`~/.cursor`).
+ * Never exposes secrets, tokens, or raw emails.
+ */
+export function detectLocalSubscriptionAccounts(
+  homeDir = homedir(),
+  env: NodeJS.ProcessEnv = process.env,
+): HostSubscriptionAccount[] {
+  const accounts: HostSubscriptionAccount[] = [];
+
+  const oc = detectOpenCodeAuthKeys(homeDir, env);
+  for (const item of oc.otherProviders) {
+    const canonProvider = canonicalQuotaProvider(item.provider);
+    accounts.push({
+      id: `opencode:${item.provider}${item.account ? `:${item.account}` : ""}`,
+      provider: canonProvider,
+      source: "opencode",
+      ...(item.account ? { account: item.account } : {}),
+      plan: item.authType === "oauth" ? "OAuth" : "API Key",
+      status: "no_quota_api",
+      statusNote: "OpenCode 已配置凭据（暂无实时额度接口）",
+      quotaCount: 0,
+    });
+  }
+
+  const cursorDir = join(homeDir, ".cursor");
+  const cursorCliConfig = readSmallJsonFile(join(cursorDir, "cli-config.json"));
+  const cursorAuthJson = readSmallJsonFile(join(cursorDir, "auth.json"));
+  const cursorHasMarker =
+    cursorCliConfig !== null ||
+    cursorAuthJson !== null ||
+    existsSync(join(cursorDir, "ai-tracking", "ai-code-tracking.db")) ||
+    existsSync(join(cursorDir, "ide_state.json")) ||
+    existsSync(join(homeDir, "Library", "Application Support", "Cursor", "User", "globalStorage", "state.vscdb"));
+
+  if (cursorHasMarker) {
+    const cursorAuthInfo =
+      cursorCliConfig && isRecord(cursorCliConfig.authInfo) ? cursorCliConfig.authInfo : null;
+    const cursorAccount =
+      (cursorAuthInfo ? findOptionalSanitizedAccount(cursorAuthInfo) : undefined) ??
+      (cursorCliConfig ? findOptionalSanitizedAccount(cursorCliConfig) : undefined) ??
+      (cursorAuthJson ? findOptionalSanitizedAccount(cursorAuthJson) : undefined);
+    accounts.push({
+      id: "cursor:local",
+      provider: "cursor",
+      source: "cursor",
+      ...(cursorAccount ? { account: cursorAccount } : {}),
+      status: "no_quota_api",
+      statusNote: "已检测到 Cursor 本地配置（暂无实时额度接口）",
+      quotaCount: 0,
+    });
+  }
+
+  return accounts;
 }
 
 function canonicalQuotaProvider(provider: string): string {
@@ -1227,11 +2628,18 @@ function canonicalQuotaProvider(provider: string): string {
     p === "google" ||
     p === "gemini" ||
     p === "google-gemini" ||
+    p === "google-gemini-cli" ||
     p === "google-antigravity" ||
+    p === "google-ai-ultra" ||
     p === "antigravity"
   ) {
     return "google";
   }
+  if (p === "github-copilot" || p === "copilot" || p === "gh-copilot" || p === "copilot-cli") return "copilot";
+  if (p === "kimi" || p === "kimi-code" || p === "kimi-coding" || p === "moonshot" || p === "moonshot-ai") return "kimi";
+  if (p === "minimax" || p === "minimax-code" || p === "minimax-coding" || p === "minimax-cn") return "minimax";
+  if (p === "deepseek" || p === "deepseek-ai") return "deepseek";
+  if (p === "openrouter") return "openrouter";
   return p;
 }
 
@@ -1248,6 +2656,8 @@ function canonicalWindowAndQualifier(label: string): string {
     windowKey = "7d";
   } else if (/24\s*h|dai?ly|1\s*d(?:ay)?|日额度/i.test(head)) {
     windowKey = "24h";
+  } else if (/30\s*d|month(?:ly)?|月额度/i.test(head)) {
+    windowKey = "30d";
   } else {
     windowKey = head.toLowerCase().replace(/\s+/g, " ");
   }
@@ -1322,12 +2732,73 @@ export function deduplicateQuotaBars(bars: AgentQuotaBar[]): AgentQuotaBar[] {
   return deduplicateTimedQuotaBars(bars.map((bar) => ({ bar, at: 0 })));
 }
 
-function inferProviderFromModel(model: string | undefined): "openai" | "claude" | "google" | null {
+const ACCOUNT_STATUS_SIGNAL_RANK: Readonly<Record<HostSubscriptionAccountStatus, number>> = {
+  ok: 4,
+  needs_cli_upgrade: 3,
+  expired: 2,
+  error: 1,
+  no_quota_api: 0,
+};
+
+const ACCOUNT_DETAIL_WEIGHT_BALANCE = 4;
+const ACCOUNT_DETAIL_WEIGHT_PLAN = 2;
+const ACCOUNT_DETAIL_WEIGHT_NOTE = 1;
+
+function accountDetailScore(acc: HostSubscriptionAccount): number {
+  let score = 0;
+  if (acc.balanceText) score += ACCOUNT_DETAIL_WEIGHT_BALANCE;
+  if (acc.plan) score += ACCOUNT_DETAIL_WEIGHT_PLAN;
+  if (acc.statusNote) score += ACCOUNT_DETAIL_WEIGHT_NOTE;
+  return score;
+}
+
+function compareAccountPriority(a: HostSubscriptionAccount, b: HostSubscriptionAccount): number {
+  const rankDiff = ACCOUNT_STATUS_SIGNAL_RANK[b.status] - ACCOUNT_STATUS_SIGNAL_RANK[a.status];
+  if (rankDiff !== 0) return rankDiff;
+  const quotaDiff = b.quotaCount - a.quotaCount;
+  if (quotaDiff !== 0) return quotaDiff;
+  const detailDiff = accountDetailScore(b) - accountDetailScore(a);
+  if (detailDiff !== 0) return detailDiff;
+  const provDiff = canonicalQuotaProvider(a.provider).localeCompare(canonicalQuotaProvider(b.provider));
+  if (provDiff !== 0) return provDiff;
+  const srcDiff = a.source.localeCompare(b.source);
+  if (srcDiff !== 0) return srcDiff;
+  return a.id.localeCompare(b.id);
+}
+
+/**
+ * Deduplicates host subscription accounts by `(provider, source, account)`, keeping the
+ * higher-signal status/metadata entry, and sorts deterministically by signal priority.
+ */
+export function deduplicateSubscriptionAccounts(
+  accounts: readonly HostSubscriptionAccount[],
+): HostSubscriptionAccount[] {
+  const byKey = new Map<string, HostSubscriptionAccount>();
+  for (const acc of accounts) {
+    const providerKey = canonicalQuotaProvider(acc.provider);
+    const sourceKey = acc.source.trim().toLowerCase();
+    const accountKey = (acc.account ?? "").trim().toLowerCase();
+    const key = `${providerKey}|${sourceKey}|${accountKey}`;
+    const existing = byKey.get(key);
+    if (!existing || compareAccountPriority(acc, existing) < 0) {
+      byKey.set(key, acc);
+    }
+  }
+  return [...byKey.values()].sort(compareAccountPriority).slice(0, MAX_HOST_SUBSCRIPTION_ACCOUNTS);
+}
+
+function inferProviderFromModel(
+  model: string | undefined,
+): "openai" | "claude" | "google" | "kimi" | "minimax" | "deepseek" | "copilot" | null {
   if (!model) return null;
   const m = model.toLowerCase();
   if (/claude|sonnet|opus|haiku|anthropic/.test(m)) return "claude";
   if (/gemini|veo|imagen|google/.test(m)) return "google";
   if (/gpt|codex|chatgpt|openai|\bo[134](?:[-._\s]|$)/.test(m)) return "openai";
+  if (/kimi|moonshot/.test(m)) return "kimi";
+  if (/minimax|abab/.test(m)) return "minimax";
+  if (/deepseek/.test(m)) return "deepseek";
+  if (/copilot/.test(m)) return "copilot";
   return null;
 }
 
@@ -1383,6 +2854,30 @@ export function prioritizeQuotasForAgent(
       return 2;
     }
 
+    if (h === "kimi" || h === "kimi-code") {
+      if (prov === "kimi") return 0;
+      if (modelProv && prov === modelProv) return 1;
+      return 2;
+    }
+
+    if (h === "minimax" || h === "mcode") {
+      if (prov === "minimax") return 0;
+      if (modelProv && prov === modelProv) return 1;
+      return 2;
+    }
+
+    if (h === "copilot" || h === "gh-copilot") {
+      if (prov === "copilot") return 0;
+      if (modelProv && prov === modelProv) return 1;
+      return 2;
+    }
+
+    if (h === "deepseek" || h === "dsh") {
+      if (prov === "deepseek") return 0;
+      if (modelProv && prov === modelProv) return 1;
+      return 2;
+    }
+
     if (modelProv) {
       if (prov === modelProv && !isAgyBar) return 0;
       if (prov === modelProv && isAgyBar) return 1;
@@ -1412,7 +2907,7 @@ function findBinaryInCommonBins(name: string): string | null {
   return null;
 }
 
-async function resolveQuotaCliBinary(name: "omp" | "agy", epoch: number): Promise<string | null> {
+async function resolveQuotaCliBinary(name: "omp" | "agy" | "gh", epoch: number): Promise<string | null> {
   const cached = binPathCache.get(name);
   if (cached && Date.now() - cached.at < BIN_PATH_CACHE_MS) return cached.bin;
   const quick = findBinaryInCommonBins(name);
@@ -1456,18 +2951,18 @@ function startSourceRefresh(
     activeRefreshControllers.add(ac);
     try {
       const home = homedir();
-      let result: { bars: AgentQuotaBar[]; ttlMs: number };
+      let result: { bars: AgentQuotaBar[]; accounts: HostSubscriptionAccount[]; ttlMs: number };
 
       switch (source) {
         case "omp": {
           if (!hasOmpConfig(home)) {
-            result = { bars: [], ttlMs: QUOTA_UNCONFIGURED_TTL_MS };
+            result = { bars: [], accounts: [], ttlMs: QUOTA_UNCONFIGURED_TTL_MS };
             break;
           }
           const bin = await resolveQuotaCliBinary("omp", epoch);
           if (epoch !== quotaCacheEpoch) return [];
           if (!bin) {
-            result = { bars: [], ttlMs: QUOTA_UNCONFIGURED_TTL_MS };
+            result = { bars: [], accounts: [], ttlMs: QUOTA_UNCONFIGURED_TTL_MS };
             break;
           }
           const { stdout } = await execFileAsync(bin, ["usage", "--json", "--redact"], {
@@ -1475,19 +2970,34 @@ function startSourceRefresh(
             maxBuffer: QUOTA_CLI_MAX_BUFFER_BYTES,
             signal: ac.signal,
           });
-          result = { bars: parseOmpUsageJson(stdout), ttlMs: QUOTA_CACHE_MS };
+          const parsed = parseOmpUsageReport(stdout);
+          result = { bars: parsed.bars, accounts: parsed.accounts, ttlMs: QUOTA_CACHE_MS };
           break;
         }
 
         case "agy": {
           if (!hasAntigravityOAuth(home)) {
-            result = { bars: [], ttlMs: QUOTA_UNCONFIGURED_TTL_MS };
+            result = { bars: [], accounts: [], ttlMs: QUOTA_UNCONFIGURED_TTL_MS };
             break;
           }
           const bin = await resolveQuotaCliBinary("agy", epoch);
           if (epoch !== quotaCacheEpoch) return [];
           if (!bin) {
-            result = { bars: [], ttlMs: QUOTA_UNCONFIGURED_TTL_MS };
+            result = {
+              bars: [],
+              accounts: [
+                {
+                  id: "agy:antigravity",
+                  provider: "google",
+                  source: "agy",
+                  plan: "Antigravity",
+                  status: "no_quota_api",
+                  statusNote: "已检测到 Antigravity OAuth，未找到 agy 命令",
+                  quotaCount: 0,
+                },
+              ],
+              ttlMs: QUOTA_UNCONFIGURED_TTL_MS,
+            };
             break;
           }
           try {
@@ -1496,14 +3006,44 @@ function startSourceRefresh(
               maxBuffer: QUOTA_CLI_MAX_BUFFER_BYTES,
               signal: ac.signal,
             });
-            result = { bars: parseAgyUsageJson(stdout), ttlMs: QUOTA_CACHE_MS };
+            const bars = parseAgyUsageJson(stdout);
+            const agyAccount = bars.find((b) => b.account)?.account;
+            result = {
+              bars,
+              accounts: [
+                {
+                  id: "agy:antigravity",
+                  provider: "google",
+                  source: "agy",
+                  ...(agyAccount ? { account: agyAccount } : {}),
+                  plan: "Antigravity",
+                  status: bars.length > 0 ? "ok" : "no_quota_api",
+                  ...(bars.length === 0 ? { statusNote: "Antigravity 暂未返回实时额度数据" } : {}),
+                  quotaCount: bars.length,
+                },
+              ],
+              ttlMs: QUOTA_CACHE_MS,
+            };
           } catch (err) {
             const errObj = err as { stderr?: unknown; stdout?: unknown; message?: unknown };
             const combined = [errObj.stderr, errObj.stdout, errObj.message]
               .filter((x): x is string => typeof x === "string")
               .join("\n");
             if (isAgyUsageUnsupportedError(combined)) {
-              result = { bars: [], ttlMs: AGY_UNSUPPORTED_TTL_MS };
+              result = {
+                bars: [],
+                accounts: [
+                  {
+                    id: "agy:antigravity",
+                    provider: "google",
+                    source: "agy",
+                    status: "needs_cli_upgrade",
+                    statusNote: "当前 agy 版本过旧（< 1.5.22），请升级以获取实时额度",
+                    quotaCount: 0,
+                  },
+                ],
+                ttlMs: AGY_UNSUPPORTED_TTL_MS,
+              };
             } else {
               throw err;
             }
@@ -1515,7 +3055,7 @@ function startSourceRefresh(
           const codexHome = defaultCodexHome(home);
           const auth = detectCodexOAuth(codexHome);
           if (!auth.isOAuth) {
-            result = { bars: [], ttlMs: QUOTA_UNCONFIGURED_TTL_MS };
+            result = { bars: [], accounts: [], ttlMs: QUOTA_UNCONFIGURED_TTL_MS };
             break;
           }
           let bars = await readCodexRolloutRateLimits(codexHome, {
@@ -1523,109 +3063,413 @@ function startSourceRefresh(
             account: auth.accountLabel,
           });
           if (epoch !== quotaCacheEpoch) return [];
+          let whamExpired = false;
           if (bars.length === 0 && auth.accessToken) {
-            bars = await fetchCodexWhamQuotas({
+            const wham = await fetchCodexWhamQuotasWithStatus({
               accessToken: auth.accessToken,
               accountId: auth.accountId,
               accountLabel: auth.accountLabel,
               signal: ac.signal,
             });
+            bars = wham.bars;
+            whamExpired = wham.expired;
           }
-          result = { bars, ttlMs: QUOTA_CACHE_MS };
+          const plan = sanitizeSafeText(bars[0]?.note ?? auth.plan, MAX_ACCOUNT_PLAN_LEN);
+          const codexAccount: HostSubscriptionAccount = {
+            id: auth.accountLabel ? `codex:${auth.accountLabel}` : "codex:openai",
+            provider: "openai",
+            source: "codex",
+            ...(auth.accountLabel ? { account: auth.accountLabel } : {}),
+            ...(plan ? { plan } : {}),
+            status: bars.length > 0 ? "ok" : whamExpired ? "expired" : "no_quota_api",
+            ...(bars.length === 0
+              ? {
+                  statusNote: whamExpired
+                    ? "Codex OAuth 登录已过期，请重新运行 codex login"
+                    : "已登录 Codex OAuth，暂无近期额度记录",
+                }
+              : {}),
+            quotaCount: bars.length,
+          };
+          result = { bars, accounts: [codexAccount], ttlMs: QUOTA_CACHE_MS };
           break;
         }
 
         case "claude": {
           const claudeHome = defaultClaudeHome(home);
-          let auth = detectClaudeOAuth(claudeHome);
+          // Host-level Claude OAuth subscription probing always targets hardcoded official
+          // `api.anthropic.com/api/oauth/usage` even when the user's shell routes via a 3rd-party proxy.
+          let auth = detectClaudeOAuth(claudeHome, process.env, { ignoreThirdPartyBaseUrl: true });
           if (!auth.isOAuth || !auth.accessToken) {
-            auth = await readClaudeOAuthFromMacosKeychain({ claudeHome, signal: ac.signal });
+            auth = await readClaudeOAuthFromMacosKeychain({
+              claudeHome,
+              ignoreThirdPartyBaseUrl: true,
+              signal: ac.signal,
+            });
             if (epoch !== quotaCacheEpoch) return [];
           }
           if (!auth.isOAuth || !auth.accessToken) {
-            result = { bars: [], ttlMs: QUOTA_UNCONFIGURED_TTL_MS };
+            result = { bars: [], accounts: [], ttlMs: QUOTA_UNCONFIGURED_TTL_MS };
             break;
           }
-          const bars = await fetchClaudeOAuthQuotas({
+          const fetched = await fetchClaudeOAuthQuotasWithStatus({
             accessToken: auth.accessToken,
             account: auth.account,
             signal: ac.signal,
           });
-          result = { bars, ttlMs: QUOTA_CACHE_MS };
+          const claudeAccount: HostSubscriptionAccount = {
+            id: auth.account ? `claude:${auth.account}` : "claude:oauth",
+            provider: "claude",
+            source: "claude",
+            ...(auth.account ? { account: auth.account } : {}),
+            ...(auth.plan ? { plan: auth.plan } : {}),
+            status: fetched.status,
+            ...(fetched.statusNote ? { statusNote: fetched.statusNote } : {}),
+            quotaCount: fetched.bars.length,
+          };
+          result = { bars: fetched.bars, accounts: [claudeAccount], ttlMs: QUOTA_CACHE_MS };
           break;
         }
 
         case "pi": {
           const piProviders = detectPiOAuthProviders(defaultPiHome(home));
           if (piProviders.length === 0) {
-            result = { bars: [], ttlMs: QUOTA_UNCONFIGURED_TTL_MS };
+            result = { bars: [], accounts: [], ttlMs: QUOTA_UNCONFIGURED_TTL_MS };
             break;
           }
           const codexHome = defaultCodexHome(home);
           const directCodex = detectCodexOAuth(codexHome);
-          const directClaude = detectClaudeOAuth(defaultClaudeHome(home));
+          const directClaude = detectClaudeOAuth(defaultClaudeHome(home), process.env, {
+            ignoreThirdPartyBaseUrl: true,
+          });
           const collected: AgentQuotaBar[] = [];
+          const accounts: HostSubscriptionAccount[] = [];
 
           for (const entry of piProviders) {
             if (epoch !== quotaCacheEpoch) return [];
             const key = entry.provider.toLowerCase();
+            const canonProvider = canonicalQuotaProvider(entry.provider);
+            const accId = `pi:${key}${entry.account ? `:${entry.account}` : ""}`;
+
             if (key === "openai-codex" || key === "codex") {
               // Avoid duplicate probing when ~/.codex/auth.json already handles the same OAuth account.
               const sameAsDirect =
                 directCodex.isOAuth &&
                 (!entry.account || !directCodex.accountLabel || entry.account === directCodex.accountLabel);
-              if (sameAsDirect) continue;
+              if (sameAsDirect) {
+                accounts.push({
+                  id: accId,
+                  provider: canonProvider,
+                  source: "pi",
+                  ...(entry.account ? { account: entry.account } : {}),
+                  status: "no_quota_api",
+                  statusNote: "Pi 已登记 Codex OAuth（由 Codex 直连采集）",
+                  quotaCount: 0,
+                });
+                continue;
+              }
               let codexBars = await readCodexRolloutRateLimits(codexHome, {
                 sessionId: opts?.codexSessionId,
                 account: entry.account,
               });
+              let expired = false;
               if (codexBars.length === 0 && entry.accessToken) {
-                codexBars = await fetchCodexWhamQuotas({
+                const wham = await fetchCodexWhamQuotasWithStatus({
                   accessToken: entry.accessToken,
                   accountId: entry.accountId,
                   accountLabel: entry.account,
                   signal: ac.signal,
                 });
+                codexBars = wham.bars;
+                expired = wham.expired;
               }
               collected.push(...codexBars.map((bar) => ({ ...bar, source: "pi" })));
+              accounts.push({
+                id: accId,
+                provider: canonProvider,
+                source: "pi",
+                ...(entry.account ? { account: entry.account } : {}),
+                status: codexBars.length > 0 ? "ok" : expired ? "expired" : "no_quota_api",
+                ...(codexBars.length === 0
+                  ? { statusNote: expired ? "Pi Codex OAuth 已过期" : "Pi 已登记 Codex OAuth" }
+                  : {}),
+                quotaCount: codexBars.length,
+              });
             } else if (key === "anthropic" || key === "claude") {
               const sameAsDirect =
                 directClaude.isOAuth &&
                 (!entry.account || !directClaude.account || entry.account === directClaude.account);
-              if (sameAsDirect || !entry.accessToken) continue;
-              const claudeBars = await fetchClaudeOAuthQuotas({
+              if (sameAsDirect || !entry.accessToken) {
+                accounts.push({
+                  id: accId,
+                  provider: canonProvider,
+                  source: "pi",
+                  ...(entry.account ? { account: entry.account } : {}),
+                  status: "no_quota_api",
+                  statusNote: sameAsDirect
+                    ? "Pi 已登记 Claude OAuth（由 Claude 直连采集）"
+                    : "Pi 已登记 Claude OAuth",
+                  quotaCount: 0,
+                });
+                continue;
+              }
+              const claudeRes = await fetchClaudeOAuthQuotasWithStatus({
                 accessToken: entry.accessToken,
                 account: entry.account,
                 signal: ac.signal,
               });
-              collected.push(...claudeBars.map((bar) => ({ ...bar, source: "pi" })));
+              collected.push(...claudeRes.bars.map((bar) => ({ ...bar, source: "pi" })));
+              accounts.push({
+                id: accId,
+                provider: canonProvider,
+                source: "pi",
+                ...(entry.account ? { account: entry.account } : {}),
+                status: claudeRes.status,
+                ...(claudeRes.statusNote ? { statusNote: claudeRes.statusNote } : {}),
+                quotaCount: claudeRes.bars.length,
+              });
+            } else {
+              // `google-antigravity` is handled by `agy`; `google-gemini-cli` and others have no quota API yet.
+              accounts.push({
+                id: accId,
+                provider: canonProvider,
+                source: "pi",
+                ...(entry.account ? { account: entry.account } : {}),
+                status: "no_quota_api",
+                statusNote: "Pi 已登记 OAuth 账号（暂无实时额度接口）",
+                quotaCount: 0,
+              });
             }
-            // `google-antigravity` is handled by the dedicated `agy` source via `hasAntigravityOAuth`.
-            // `google-gemini-cli` has no CLI quota endpoint yet; skip silently without probing.
           }
-          result = { bars: collected, ttlMs: QUOTA_CACHE_MS };
+          result = { bars: collected, accounts, ttlMs: QUOTA_CACHE_MS };
           break;
         }
 
         case "gemini": {
-          // Optional safe local check only: skip when Antigravity already covers Google quotas,
-          // and never emit synthetic 0% bars or probe unconfigured endpoints.
-          if (!hasAntigravityOAuth(home)) {
-            detectGeminiCliOAuth(home);
+          const gem = detectGeminiCliOAuth(home);
+          if (!gem.isOAuth) {
+            result = { bars: [], accounts: [], ttlMs: QUOTA_UNCONFIGURED_TTL_MS };
+            break;
           }
-          result = { bars: [], ttlMs: QUOTA_UNCONFIGURED_TTL_MS };
+          const expired = gem.expired === true;
+          result = {
+            bars: [],
+            accounts: [
+              {
+                id: "gemini:cli",
+                provider: "google",
+                source: "gemini",
+                ...(gem.account ? { account: gem.account } : {}),
+                status: expired ? "expired" : "no_quota_api",
+                statusNote: expired
+                  ? "Gemini CLI OAuth 令牌已过期，请重新登录"
+                  : "已登录 Gemini CLI（暂无实时额度接口）",
+                quotaCount: 0,
+              },
+            ],
+            ttlMs: QUOTA_CACHE_MS,
+          };
+          break;
+        }
+
+        case "copilot": {
+          let token: string | undefined;
+          let fallbackAccount: string | undefined;
+
+          const ghBin = await resolveQuotaCliBinary("gh", epoch);
+          if (epoch !== quotaCacheEpoch) return [];
+          if (ghBin) {
+            try {
+              const { stdout } = await execFileAsync(ghBin, ["auth", "token"], {
+                timeout: QUOTA_CLI_TIMEOUT_MS,
+                maxBuffer: QUOTA_CLI_MAX_BUFFER_BYTES,
+                signal: ac.signal,
+              });
+              token = nonEmptyString(stdout);
+            } catch {
+              // `gh` installed but not authenticated; try local Copilot token files next.
+            }
+          }
+          if (!token) {
+            const local = detectCopilotLocalToken(home);
+            token = local.token;
+            fallbackAccount = local.account;
+          }
+          if (!token) {
+            result = { bars: [], accounts: [], ttlMs: QUOTA_UNCONFIGURED_TTL_MS };
+            break;
+          }
+          const copilotRes = await fetchCopilotQuotas({ token, signal: ac.signal });
+          const account = copilotRes.account
+            ? {
+                ...copilotRes.account,
+                ...(!copilotRes.account.account && fallbackAccount ? { account: fallbackAccount } : {}),
+              }
+            : undefined;
+          result = {
+            bars: copilotRes.bars,
+            accounts: account ? [account] : [],
+            ttlMs: QUOTA_CACHE_MS,
+          };
+          break;
+        }
+
+        case "kimi": {
+          const auth = detectKimiCodeOAuth(home);
+          if (!auth.isOAuth) {
+            result = { bars: [], accounts: [], ttlMs: QUOTA_UNCONFIGURED_TTL_MS };
+            break;
+          }
+          const kimiId = auth.account ? `kimi:${auth.account}` : "kimi:code";
+          if (auth.expired && !auth.refreshToken) {
+            result = {
+              bars: [],
+              accounts: [
+                {
+                  id: kimiId,
+                  provider: "kimi",
+                  source: "kimi",
+                  ...(auth.account ? { account: auth.account } : {}),
+                  ...(auth.plan ? { plan: auth.plan } : {}),
+                  status: "expired",
+                  statusNote: "Kimi Code 登录已过期，请重新登录",
+                  quotaCount: 0,
+                },
+              ],
+              ttlMs: QUOTA_CACHE_MS,
+            };
+            break;
+          }
+          if (!auth.accessToken) {
+            result = {
+              bars: [],
+              accounts: [
+                {
+                  id: kimiId,
+                  provider: "kimi",
+                  source: "kimi",
+                  ...(auth.account ? { account: auth.account } : {}),
+                  ...(auth.plan ? { plan: auth.plan } : {}),
+                  status: "no_quota_api",
+                  statusNote: "已登录 Kimi Code（暂无可用访问令牌）",
+                  quotaCount: 0,
+                },
+              ],
+              ttlMs: QUOTA_CACHE_MS,
+            };
+            break;
+          }
+          const kimiRes = await fetchKimiCodeQuotas({
+            accessToken: auth.accessToken,
+            account: auth.account,
+            plan: auth.plan,
+            expiresAt: auth.expiresAt,
+            hasRefreshToken: Boolean(auth.refreshToken),
+            signal: ac.signal,
+          });
+          const fallbackAccount: HostSubscriptionAccount = {
+            id: kimiId,
+            provider: "kimi",
+            source: "kimi",
+            ...(auth.account ? { account: auth.account } : {}),
+            ...(auth.plan ? { plan: auth.plan } : {}),
+            status: "no_quota_api",
+            statusNote: "已登录 Kimi Code（额度接口暂不可用）",
+            quotaCount: 0,
+          };
+          result = {
+            bars: kimiRes.bars,
+            accounts: [kimiRes.account ?? fallbackAccount],
+            ttlMs: QUOTA_CACHE_MS,
+          };
+          break;
+        }
+
+        case "minimax": {
+          const detected = detectMiniMaxCodingPlanKey(home);
+          if (!detected.apiKey) {
+            result = { bars: [], accounts: [], ttlMs: QUOTA_UNCONFIGURED_TTL_MS };
+            break;
+          }
+          const mmRes = await fetchMiniMaxCodingPlanQuotas({
+            apiKey: detected.apiKey,
+            signal: ac.signal,
+          });
+          result = {
+            bars: mmRes.bars,
+            accounts: mmRes.account ? [mmRes.account] : [],
+            ttlMs: QUOTA_CACHE_MS,
+          };
+          break;
+        }
+
+        case "openrouter": {
+          const oc = detectOpenCodeAuthKeys(home);
+          if (!oc.openrouterKey) {
+            result = { bars: [], accounts: [], ttlMs: QUOTA_UNCONFIGURED_TTL_MS };
+            break;
+          }
+          const orRes = await fetchOpenRouterQuotas({
+            apiKey: oc.openrouterKey,
+            signal: ac.signal,
+          });
+          result = {
+            bars: orRes.bars,
+            accounts: orRes.account ? [orRes.account] : [],
+            ttlMs: QUOTA_CACHE_MS,
+          };
+          break;
+        }
+
+        case "deepseek": {
+          const oc = detectOpenCodeAuthKeys(home);
+          if (!oc.deepseekKey) {
+            result = { bars: [], accounts: [], ttlMs: QUOTA_UNCONFIGURED_TTL_MS };
+            break;
+          }
+          const dsRes = await fetchDeepSeekBalance({
+            apiKey: oc.deepseekKey,
+            signal: ac.signal,
+          });
+          result = {
+            bars: dsRes.bars,
+            accounts: dsRes.account ? [dsRes.account] : [],
+            ttlMs: QUOTA_CACHE_MS,
+          };
+          break;
+        }
+
+        case "local_accounts": {
+          const localAccounts = detectLocalSubscriptionAccounts(home);
+          result = {
+            bars: [],
+            accounts: localAccounts,
+            ttlMs: localAccounts.length > 0 ? QUOTA_CACHE_MS : QUOTA_UNCONFIGURED_TTL_MS,
+          };
           break;
         }
       }
 
       if (epoch === quotaCacheEpoch) {
-        setSourceQuotaCache(source, { at: Date.now(), ttlMs: result.ttlMs, bars: result.bars });
+        setSourceQuotaCache(source, {
+          at: Date.now(),
+          ttlMs: result.ttlMs,
+          bars: result.bars,
+          accounts: result.accounts,
+        });
       }
       return result.bars;
     } catch {
-      const fallback = sourceQuotaCache.get(source)?.bars ?? [];
+      const prev = sourceQuotaCache.get(source);
+      const fallback = prev?.bars ?? [];
+      const fallbackAccounts = prev?.accounts ?? [];
       if (epoch === quotaCacheEpoch) {
-        setSourceQuotaCache(source, { at: Date.now(), ttlMs: QUOTA_CACHE_MS, bars: fallback });
+        setSourceQuotaCache(source, {
+          at: Date.now(),
+          ttlMs: QUOTA_CACHE_MS,
+          bars: fallback,
+          accounts: fallbackAccounts,
+        });
       }
       return fallback;
     } finally {
@@ -1672,6 +3516,7 @@ function computeHostQuotasSnapshot(): HostQuotasResult {
   }
 
   const timed: TimedQuotaBar[] = [];
+  const rawAccounts: HostSubscriptionAccount[] = [];
   const activeSources = new Set<string>();
   let latestAt = 0;
 
@@ -1679,19 +3524,28 @@ function computeHostQuotasSnapshot(): HostQuotasResult {
     const entry = sourceQuotaCache.get(source);
     if (!entry) continue;
     if (entry.at > latestAt) latestAt = entry.at;
-    if (entry.bars.length === 0) continue;
-    activeSources.add(source);
-    for (const bar of entry.bars) {
-      timed.push({ bar, at: entry.at });
+    if (entry.bars.length > 0) {
+      activeSources.add(source);
+      for (const bar of entry.bars) {
+        timed.push({ bar, at: entry.at });
+      }
+    }
+    if (entry.accounts.length > 0) {
+      for (const acc of entry.accounts) {
+        rawAccounts.push(acc);
+        activeSources.add(source === "local_accounts" ? acc.source : source);
+      }
     }
   }
 
   const quotas = timed.length > 0 ? deduplicateTimedQuotaBars(timed).slice(0, MAX_HOST_QUOTA_BARS) : [];
+  const accounts = rawAccounts.length > 0 ? deduplicateSubscriptionAccounts(rawAccounts) : [];
   const sources = [...activeSources].sort();
   hostQuotasSnapshot = {
     quotas,
     updatedAt: latestAt,
     sources,
+    accounts,
   };
   return hostQuotasSnapshot;
 }
@@ -1707,11 +3561,11 @@ function hasHostStaleSource(now: number): boolean {
 }
 
 /**
- * Host-wide non-blocking O(1) OAuth quota reader across all configured host CLIs
- * (`agy`, `codex`, `claude`, `omp`, `pi`, `gemini`). Returns cached deduplicated bars,
- * latest refresh timestamp, and sorted active source ids immediately (<5ms) while
- * scheduling single-flight background SWR refreshes when empty, stale (`>= HOST_QUOTAS_CACHE_MS`),
- * or when `forceRefresh` is requested.
+ * Host-wide non-blocking O(1) OAuth & subscription quota reader across all configured host sources
+ * (`agy`, `codex`, `claude`, `omp`, `pi`, `gemini`, `copilot`, `kimi`, `minimax`, `openrouter`,
+ * `deepseek`, `local_accounts`). Returns cached deduplicated bars, subscription accounts ledger,
+ * latest refresh timestamp, and sorted active source ids immediately (<5ms) while scheduling
+ * single-flight background SWR refreshes when empty, stale (`>= HOST_QUOTAS_CACHE_MS`), or forced.
  */
 export function getHostOAuthQuotas(opts?: { forceRefresh?: boolean }): HostQuotasResult {
   const snapshot = computeHostQuotasSnapshot();
@@ -1727,6 +3581,7 @@ export function getHostOAuthQuotas(opts?: { forceRefresh?: boolean }): HostQuota
     quotas: snapshot.quotas.slice(),
     updatedAt: snapshot.updatedAt,
     sources: snapshot.sources.slice(),
+    accounts: (snapshot.accounts ?? []).slice(),
   };
 }
 

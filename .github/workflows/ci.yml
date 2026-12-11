@@ -42,9 +42,9 @@ jobs:
         run: node --test tests/bugs/upgrade-coupling-bugs.test.ts
       - name: Bug regression tests (browser cookie import, markup & annotations/UX)
         run: node --test tests/bugs/browser-cookie-import-bugs.test.ts tests/bugs/browser-markup-bugs.test.ts tests/bugs/browser-annotations-ux-bugs.test.ts
-      - name: Bug regression tests (hostd/CEF browser edge cases, video/web compat, subagent status parity, terminal/ChatUI lifecycle & file-viewer full-load)
+      - name: Bug regression tests (hostd/CEF browser edge cases, video/web compat, subagent status parity, terminal/ChatUI lifecycle, file-viewer full-load & Linux updater/GLIBC #44)
         run: |
-          node --test tests/bugs/hostd-browser-dogfood-bugs.test.ts tests/bugs/rust-cef-browser-edge-bugs.test.ts tests/bugs/mobile-terminal-chat-lifecycle-bugs.test.ts tests/bugs/file-viewer-full-load-bugs.test.ts
+          node --test tests/bugs/hostd-browser-dogfood-bugs.test.ts tests/bugs/rust-cef-browser-edge-bugs.test.ts tests/bugs/mobile-terminal-chat-lifecycle-bugs.test.ts tests/bugs/file-viewer-full-load-bugs.test.ts tests/bugs/issue44-linux-updater-relaunch-glibc-bugs.test.ts
           node --import ./scripts/verify/workspace-resolve-hook.mjs --test tests/bugs/browser-video-web-compat-bugs.test.ts tests/bugs/subagent-working-status-parity-bugs.test.ts
       - name: End-to-end resilience tests (browser & terminal/ChatUI crash recovery)
         run: node --import ./scripts/verify/workspace-resolve-hook.mjs --test tests/e2e/browser-live-resilience.test.ts tests/e2e/terminal-chat-crash-lifecycle.test.ts
@@ -157,8 +157,8 @@ jobs:
       - run: pnpm install --frozen-lockfile --ignore-workspace
       - run: pnpm typecheck
       - run: pnpm test
-      - name: Bug regression tests (mobile, theme parity & file browser/links)
-        run: node --disable-warning=MODULE_TYPELESS_PACKAGE_JSON --test ../../tests/bugs/mobile-bugs.test.ts ../../tests/bugs/mobile-theme-complete-parity-bugs.test.ts ../../tests/bugs/mobile-file-browser-and-links-bugs.test.ts
+      - name: Bug regression tests (mobile, theme parity, file browser/links & v0.3.19 UI redesign)
+        run: node --disable-warning=MODULE_TYPELESS_PACKAGE_JSON --test ../../tests/bugs/mobile-bugs.test.ts ../../tests/bugs/mobile-theme-complete-parity-bugs.test.ts ../../tests/bugs/mobile-file-browser-and-links-bugs.test.ts ../../tests/bugs/v0319-mobile-ui-redesign-and-occlusion-bugs.test.ts
 
   desktop:
     name: Desktop & Harmony UI
@@ -188,7 +188,8 @@ jobs:
 
   desktop-rust:
     name: Desktop Rust tests
-    runs-on: ubuntu-24.04
+    # Match Release desktop-linux-x64 toolchain (Ubuntu 22.04 / GLIBC 2.35) (#44)
+    runs-on: ubuntu-22.04
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@v7
@@ -196,7 +197,7 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           workspaces: apps/desktop/src-tauri
-          key: ci-desktop-rust
+          key: ci-desktop-rust-ubuntu-22.04
       - name: Install Linux Tauri dependencies
         run: |
           sudo apt-get update

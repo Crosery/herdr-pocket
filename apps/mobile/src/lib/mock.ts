@@ -25,6 +25,7 @@ import {
   type FileEntry,
   type HostPortalCapabilities,
   type HostQuotasResult,
+  type HostSubscriptionAccount,
   type HostToolId,
   type HostTools,
   type JoinRequest,
@@ -71,6 +72,7 @@ const HOUR = 3_600_000;
 const DAY = 86_400_000;
 const QUOTA_WINDOW_5H_MINUTES = 5 * 60;
 const QUOTA_WINDOW_7D_MINUTES = 7 * 24 * 60;
+const QUOTA_WINDOW_30D_MINUTES = 30 * 24 * 60;
 const API_KEY_MODEL_RE = /(?:deepseek|glm|qwen|kimi|moonshot|minimax|mimo|grok|ollama)/i;
 
 function buildMockQuotaSets(nowMs: number): {
@@ -1000,11 +1002,157 @@ export function mockLink(): Link {
         }
         case "host.quotas": {
           const t = now();
+          const hostId = _to || HOST_A;
+          const hostName = devices.find((x) => x.id === hostId)?.name ?? "我的 MacBook";
           const { antigravityBars, anthropicBars, openaiBars } = buildMockQuotaSets(t);
+          const withHost = (bars: AgentQuotaBar[]): AgentQuotaBar[] =>
+            bars.map((bar) => ({ ...bar, hostId, hostName }));
+
+          if (hostId === HOST_B) {
+            const copilotBar: AgentQuotaBar = {
+              provider: "copilot",
+              source: "copilot",
+              account: "gh***@example.com",
+              label: "30 天月度额度",
+              usedPct: 22.0,
+              resetAt: t + 18 * DAY,
+              windowMinutes: QUOTA_WINDOW_30D_MINUTES,
+              hostId,
+              hostName,
+            };
+            const accounts: HostSubscriptionAccount[] = [
+              {
+                id: "claude:cl***@example.com",
+                provider: "anthropic",
+                source: "claude",
+                account: "cl***@example.com",
+                plan: "Max",
+                status: "ok",
+                quotaCount: anthropicBars.length,
+                hostId,
+                hostName,
+              },
+              {
+                id: "copilot:gh***@example.com",
+                provider: "copilot",
+                source: "copilot",
+                account: "gh***@example.com",
+                plan: "Pro",
+                status: "ok",
+                balanceText: "234/300 次高级请求",
+                quotaCount: 1,
+                hostId,
+                hostName,
+              },
+              {
+                id: "kimi:ki***@example.com",
+                provider: "kimi",
+                source: "kimi",
+                account: "ki***@example.com",
+                plan: "Code",
+                status: "expired",
+                statusNote: "登录凭证已过期，请重新登录",
+                quotaCount: 0,
+                hostId,
+                hostName,
+              },
+              {
+                id: "openrouter:or***@example.com",
+                provider: "openrouter",
+                source: "openrouter",
+                account: "or***@example.com",
+                plan: "Credits",
+                status: "ok",
+                balanceText: "剩余 $18.40",
+                quotaCount: 0,
+                hostId,
+                hostName,
+              },
+            ];
+            return {
+              quotas: [...withHost(anthropicBars), copilotBar],
+              accounts,
+              updatedAt: t,
+              sources: ["claude", "copilot", "kimi", "openrouter"],
+            } satisfies HostQuotasResult;
+          }
+
+          const accounts: HostSubscriptionAccount[] = [
+            {
+              id: "claude:cl***@example.com",
+              provider: "anthropic",
+              source: "claude",
+              account: "cl***@example.com",
+              plan: "Max",
+              status: "ok",
+              quotaCount: anthropicBars.length,
+              hostId,
+              hostName,
+            },
+            {
+              id: "codex:co***@example.com",
+              provider: "openai",
+              source: "codex",
+              account: "co***@example.com",
+              plan: "Plus",
+              status: "ok",
+              quotaCount: openaiBars.length,
+              hostId,
+              hostName,
+            },
+            {
+              id: "agy:ag***@example.com",
+              provider: "google",
+              source: "agy",
+              account: "ag***@example.com",
+              plan: "Pro",
+              status: "ok",
+              quotaCount: antigravityBars.length,
+              hostId,
+              hostName,
+            },
+            {
+              id: "copilot:gh***@example.com",
+              provider: "copilot",
+              source: "copilot",
+              account: "gh***@example.com",
+              plan: "Pro",
+              status: "ok",
+              balanceText: "234/300 次高级请求",
+              quotaCount: 0,
+              hostId,
+              hostName,
+            },
+            {
+              id: "kimi:ki***@example.com",
+              provider: "kimi",
+              source: "kimi",
+              account: "ki***@example.com",
+              plan: "Code",
+              status: "expired",
+              statusNote: "登录凭证已过期，请重新登录",
+              quotaCount: 0,
+              hostId,
+              hostName,
+            },
+            {
+              id: "gemini:ge***@example.com",
+              provider: "google",
+              source: "gemini",
+              account: "ge***@example.com",
+              plan: "OAuth",
+              status: "no_quota_api",
+              statusNote: "已登录，暂无官方公开额度接口",
+              quotaCount: 0,
+              hostId,
+              hostName,
+            },
+          ];
           return {
-            quotas: [...antigravityBars, ...anthropicBars, ...openaiBars],
+            quotas: withHost([...antigravityBars, ...anthropicBars, ...openaiBars]),
+            accounts,
             updatedAt: t,
-            sources: ["agy", "claude", "codex"],
+            sources: ["agy", "claude", "codex", "copilot", "kimi", "gemini"],
           } satisfies HostQuotasResult;
         }
         case "harness.icons": {

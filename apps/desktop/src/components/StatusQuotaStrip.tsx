@@ -9,15 +9,16 @@ import {
   type CSSProperties,
 } from "react";
 import { createPortal } from "react-dom";
-import { AlertTriangle, Gauge, RefreshCw, X } from "lucide-react";
+import { AlertTriangle, ChevronDown, ChevronRight, Gauge, RefreshCw, Settings, X } from "lucide-react";
 import {
   QUOTA_ALERT_THRESHOLD_OPTIONS,
-  evaluateQuotaAlerts,
-  groupHostQuotasForStatusBar,
+  filterMultiHostQuotasByHost,
+  type AggregatedMultiHostQuotas,
   type HostQuotaGroupBar,
   type HostQuotaProviderGroup,
+  type HostSubscriptionAccountStatus,
   type InlineQuotaTone,
-  type QuotaAlertItem,
+  type MultiHostQuotaInput,
   type QuotaAlertSeverity,
 } from "@herdr-pocket/protocol";
 import { ModelBrandIcon } from "./ModelBrandIcon";
@@ -31,19 +32,21 @@ import {
 } from "./PocketUI";
 import {
   HOST_QUOTAS_POLL_MS,
-  fetchHostQuotas,
+  fetchMultiHostQuotas,
   getHostQuotasSnapshot,
+  getMultiHostQuotasSnapshot,
   quotaAlertPrefsStore,
   setQuotaAlertWarnPct,
   setQuotaAlertsEnabled,
   subscribeQuotaAlertToast,
-  useHostQuotas,
+  useMultiHostQuotas,
+  type HostQuotaTarget,
   type QuotaAlertWarnPct,
 } from "../lib/hostQuotasStore";
 import { popL3Surface, pushL3Surface } from "../lib/pageTelemetry";
 import { relTime } from "../lib/store";
 import { fmtPctClean, normalizeQuotaWindowLabel } from "../lib/turnTelemetry";
-import { shellStore } from "../shell/shellStore";
+import { openSettingsFrame, shellStore } from "../shell/shellStore";
 
 const useIsomorphicLayoutEffect = typeof document !== "undefined" ? useLayoutEffect : useEffect;
 
@@ -275,6 +278,141 @@ export function computeQuotaPopoverPlacement(
   };
 }
 
+const MICRO_RING_VIEWBOX_SIZE = 14;
+const MICRO_RING_RENDER_PX = 12;
+const MICRO_RING_CENTER = 7;
+const MICRO_RING_RADIUS = 5;
+const MICRO_RING_STROKE_WIDTH = 2;
+const MICRO_RING_EXHAUSTED_INNER_RADIUS = 4;
+const MICRO_RING_CIRCUMFERENCE = 2 * Math.PI * MICRO_RING_RADIUS;
+const MICRO_RING_MIN_VISIBLE_FRACTION = 0.05;
+
+const HOST_TAG_MAX_CJK_CHARS = 4;
+const HOST_TAG_MAX_ASCII_CHARS = 7;
+const HOST_TAG_CLIP_CJK_CHARS = 3;
+const HOST_TAG_CLIP_ASCII_CHARS = 5;
+const CJK_CHAR_RE = /[\u3400-\u9fff\uf900-\ufaff]/;
+
+const ACCOUNT_STATUS_META: Readonly<
+  Record<HostSubscriptionAccountStatus, { label: string; toneClass: string }>
+> = {
+  ok: { label: "正常", toneClass: "status-ok" },
+  expired: { label: "已过期", toneClass: "status-bad" },
+  needs_cli_upgrade: { label: "需升级 CLI", toneClass: "status-warn" },
+  no_quota_api: { label: "无额度接口", toneClass: "status-muted" },
+  error: { label: "异常", toneClass: "status-bad" },
+};
+
+export interface QuotaMicroRingProps {
+  remainPct: number;
+  tone: InlineQuotaTone;
+  exhausted: boolean;
+}
+
+/**
+ * Compact 12x12 pure SVG ring gauge for bottom status quota chips.
+ * Draws a subtle crimson ring with soft blush interior when exhausted (`remainPct <= 0`).
+ */
+export const QuotaMicroRing = memo(function QuotaMicroRing({
+  remainPct,
+  tone,
+  exhausted,
+}: QuotaMicroRingProps) {
+  const clamped = Number.isFinite(remainPct) ? Math.max(0, Math.min(100, remainPct)) : 0;
+  const isExhausted = exhausted || clamped <= 0;
+  const visibleFraction = isExhausted
+    ? 0
+    : Math.max(MICRO_RING_MIN_VISIBLE_FRACTION, clamped / 100);
+  const dashOffset = MICRO_RING_CIRCUMFERENCE * (1 - visibleFraction);
+
+  return (
+    <svg
+      className={`v3-quota-micro-ring tone-${tone}${isExhausted ? " is-exhausted" : ""}`}
+      width={MICRO_RING_RENDER_PX}
+      height={MICRO_RING_RENDER_PX}
+      viewBox={`0 0 ${MICRO_RING_VIEWBOX_SIZE} ${MICRO_RING_VIEWBOX_SIZE}`}
+      aria-hidden="true"
+    >
+      {isExhausted ? (
+        <>
+          <circle
+            cx={MICRO_RING_CENTER}
+            cy={MICRO_RING_CENTER}
+            r={MICRO_RING_EXHAUSTED_INNER_RADIUS}
+            className="v3-quota-ring-exhausted-fill"
+          />
+          <circle
+            cx={MICRO_RING_CENTER}
+            cy={MICRO_RING_CENTER}
+            r={MICRO_RING_RADIUS}
+            fill="none"
+            strokeWidth={MICRO_RING_STROKE_WIDTH}
+            className="v3-quota-ring-exhausted-stroke"
+          />
+        </>
+      ) : (
+        <>
+          <circle
+            cx={MICRO_RING_CENTER}
+            cy={MICRO_RING_CENTER}
+            r={MICRO_RING_RADIUS}
+            fill="none"
+            strokeWidth={MICRO_RING_STROKE_WIDTH}
+            className="v3-quota-ring-track"
+          />
+          <circle
+            cx={MICRO_RING_CENTER}
+            cy={MICRO_RING_CENTER}
+            r={MICRO_RING_RADIUS}
+            fill="none"
+            strokeWidth={MICRO_RING_STROKE_WIDTH}
+            strokeLinecap="round"
+            strokeDasharray={MICRO_RING_CIRCUMFERENCE}
+            strokeDashoffset={dashOffset}
+            transform={`rotate(-90 ${MICRO_RING_CENTER} ${MICRO_RING_CENTER})`}
+            className={`v3-quota-ring-arc tone-${tone}`}
+          />
+        </>
+      )}
+    </svg>
+  );
+});
+
+function clipCompactHostSegment(text: string): string {
+  const clean = text.trim();
+  if (!clean) return "";
+  const hasCjk = CJK_CHAR_RE.test(clean);
+  if (hasCjk) {
+    return clean.length <= HOST_TAG_MAX_CJK_CHARS
+      ? clean
+      : `${clean.slice(0, HOST_TAG_CLIP_CJK_CHARS)}…`;
+  }
+  return clean.length <= HOST_TAG_MAX_ASCII_CHARS
+    ? clean
+    : `${clean.slice(0, HOST_TAG_CLIP_ASCII_CHARS)}…`;
+}
+
+/**
+ * Formats a compact 4-7 char host badge label for multi-host status chips (full host names stay
+ * in the chip's native `title` tooltip).
+ */
+export function compactHostTag(rawName: string): string {
+  const cleaned = rawName.trim().replace(/\.(?:local|lan)$/i, "");
+  if (!cleaned) return "";
+  const possessiveIdx = cleaned.indexOf("的");
+  if (possessiveIdx > 0) {
+    const prefix = cleaned.slice(0, possessiveIdx).trim();
+    const suffix = cleaned.slice(possessiveIdx + 1).trim();
+    if (prefix && CJK_CHAR_RE.test(prefix) && prefix.length <= HOST_TAG_MAX_CJK_CHARS) {
+      return prefix;
+    }
+    if (suffix) {
+      return clipCompactHostSegment(suffix);
+    }
+  }
+  return clipCompactHostSegment(cleaned);
+}
+
 function resolveWorstQuotaStatus(groups: readonly HostQuotaProviderGroup[]): {
   worstTone: InlineQuotaTone;
   worstAlert: QuotaAlertSeverity | null;
@@ -318,19 +456,23 @@ function resolveBarTone(bar: HostQuotaGroupBar): "ok" | "warn" | "bad" {
   return "ok";
 }
 
+function isAttentionAccountStatus(status: HostSubscriptionAccountStatus): boolean {
+  return status === "expired" || status === "needs_cli_upgrade" || status === "error";
+}
+
 const THRESHOLD_SELECT_OPTIONS = QUOTA_ALERT_THRESHOLD_OPTIONS.map((pct) => ({
   value: String(pct),
   label: `剩 ${pct}%`,
 }));
 
 interface QuotaOverviewPopoverProps {
-  hostId: string | undefined;
+  hosts: readonly HostQuotaTarget[];
+  multiHostInputs: readonly MultiHostQuotaInput[];
+  aggregated: AggregatedMultiHostQuotas;
   anchorEl: HTMLElement | null;
   stripEl: HTMLElement | null;
   stripWidth: number;
   groupCount: number;
-  groups: readonly HostQuotaProviderGroup[];
-  alerts: readonly QuotaAlertItem[];
   updatedAt: number;
   loading: boolean;
   alertsEnabled: boolean;
@@ -340,13 +482,13 @@ interface QuotaOverviewPopoverProps {
 }
 
 function QuotaOverviewPopover({
-  hostId,
+  hosts,
+  multiHostInputs,
+  aggregated,
   anchorEl,
   stripEl,
   stripWidth,
   groupCount,
-  groups,
-  alerts,
   updatedAt,
   loading,
   alertsEnabled,
@@ -357,6 +499,20 @@ function QuotaOverviewPopover({
   const popoverRef = useRef<HTMLDivElement | null>(null);
   const followupTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const [refreshing, setRefreshing] = useState(false);
+  const [selectedHostId, setSelectedHostId] = useState<string>("all");
+  const [accountsExpandedOverride, setAccountsExpandedOverride] = useState<boolean | null>(null);
+
+  const effectiveSelectedHostId =
+    selectedHostId === "all" || hosts.some((h) => h.id === selectedHostId)
+      ? selectedHostId
+      : "all";
+
+  const filtered = useMemo<AggregatedMultiHostQuotas>(() => {
+    if (effectiveSelectedHostId === "all") return aggregated;
+    return filterMultiHostQuotasByHost(multiHostInputs, effectiveSelectedHostId, {
+      warnRemainingPct,
+    });
+  }, [aggregated, effectiveSelectedHostId, multiHostInputs, warnRemainingPct]);
 
   const measurePlacement = useCallback((): QuotaPopoverPlacement | null => {
     if (typeof window === "undefined") return null;
@@ -486,26 +642,42 @@ function QuotaOverviewPopover({
   }, [onClose]);
 
   const handleManualRefresh = useCallback(() => {
-    if (!hostId) return;
+    if (hosts.length === 0) return;
     setRefreshing(true);
     if (followupTimerRef.current !== null) {
       clearTimeout(followupTimerRef.current);
       followupTimerRef.current = null;
     }
-    void fetchHostQuotas(hostId, { forceRefresh: true }).finally(() => {
+    void fetchMultiHostQuotas(hosts, { forceRefresh: true }).finally(() => {
       setRefreshing(false);
     });
     followupTimerRef.current = setTimeout(() => {
       followupTimerRef.current = null;
       if (typeof document !== "undefined" && document.hidden) return;
-      void fetchHostQuotas(hostId);
+      void fetchMultiHostQuotas(hosts);
     }, MANUAL_REFRESH_FOLLOWUP_MS);
-  }, [hostId]);
+  }, [hosts]);
+
+  const handleOpenSettings = useCallback(() => {
+    onClose();
+    openSettingsFrame("quotas");
+  }, [onClose]);
 
   if (typeof document === "undefined" || !placement) return null;
 
+  const isMultiHost = hosts.length > 1;
+  const groups = filtered.groups;
+  const alerts = filtered.alerts;
+  const accounts = filtered.accounts;
+  const displayUpdatedAt = filtered.updatedAt > 0 ? filtered.updatedAt : updatedAt;
   const topAlert = alerts[0] ?? null;
   const topPaceHint = topAlert?.pace?.projectedExhaustText || topAlert?.pace?.label || "";
+  const accountsExpanded =
+    accountsExpandedOverride ?? (filtered.bars.length === 0 && accounts.length > 0);
+  const attentionAccountCount = accounts.reduce(
+    (sum, acc) => sum + (isAttentionAccountStatus(acc.status) ? 1 : 0),
+    0,
+  );
 
   const popoverStyle: CSSProperties = {
     position: "fixed",
@@ -532,14 +704,25 @@ function QuotaOverviewPopover({
           <div className="qov-head-title">
             <Gauge size={14} className="qov-head-ic" aria-hidden="true" />
             <span>OAuth 订阅额度</span>
-            {updatedAt > 0 ? <span className="qov-head-time">{relTime(updatedAt)}</span> : null}
+            {displayUpdatedAt > 0 ? (
+              <span className="qov-head-time">{relTime(displayUpdatedAt)}</span>
+            ) : null}
           </div>
           <div className="qov-head-actions">
             <PocketIconButton
               size="sm"
+              data-testid="quota-popover-open-settings"
+              tooltip="订阅与额度设置"
+              aria-label="打开订阅与额度设置"
+              onClick={handleOpenSettings}
+            >
+              <Settings size={13} />
+            </PocketIconButton>
+            <PocketIconButton
+              size="sm"
               aria-label="刷新 OAuth 额度"
               title="强制刷新已配置 CLI 订阅额度"
-              disabled={!hostId || refreshing || loading}
+              disabled={hosts.length === 0 || refreshing || loading}
               onClick={handleManualRefresh}
             >
               <RefreshCw size={13} className={refreshing || loading ? "spin" : ""} />
@@ -549,6 +732,39 @@ function QuotaOverviewPopover({
             </PocketIconButton>
           </div>
         </div>
+
+        {isMultiHost ? (
+          <div
+            className="qov-host-filters"
+            role="group"
+            aria-label="按设备筛选订阅额度"
+            data-testid="qov-host-filters"
+          >
+            <button
+              type="button"
+              className={`qov-host-pill${effectiveSelectedHostId === "all" ? " is-active" : ""}`}
+              data-testid="qov-host-pill-all"
+              aria-pressed={effectiveSelectedHostId === "all"}
+              onClick={() => setSelectedHostId("all")}
+            >
+              全部设备
+            </button>
+            {hosts.map((h) => (
+              <button
+                key={h.id}
+                type="button"
+                className={`qov-host-pill${effectiveSelectedHostId === h.id ? " is-active" : ""}`}
+                data-testid={`qov-host-pill-${h.id}`}
+                data-host-id={h.id}
+                aria-pressed={effectiveSelectedHostId === h.id}
+                title={h.name || h.id}
+                onClick={() => setSelectedHostId(h.id)}
+              >
+                <span className="truncate">{h.name || h.id}</span>
+              </button>
+            ))}
+          </div>
+        ) : null}
 
         <div className="qov-prefs-row">
           <div className="qov-pref-switch">
@@ -590,17 +806,19 @@ function QuotaOverviewPopover({
           </div>
         ) : null}
 
-        {groups.length === 0 ? (
+        {groups.length === 0 && accounts.length === 0 ? (
           <div className="qov-empty" data-testid="qov-empty-state">
             <Gauge size={22} className="qov-empty-ic" aria-hidden="true" />
             <div className="qov-empty-title">暂未检测到 OAuth 订阅额度</div>
             <div className="qov-empty-desc">
-              当前主机尚未读取到 Claude、Codex、Antigravity、Gemini 或 OMP/Pi 的 OAuth 额度快照。完成对应 CLI 登录或点击下方刷新即可检测。
+              {effectiveSelectedHostId === "all"
+                ? "当前在线设备尚未读取到 Claude、Codex、Antigravity、Gemini 或 OMP/Pi 的 OAuth 额度快照。完成对应 CLI 登录或点击下方刷新即可检测。"
+                : "该设备暂未读取到 OAuth 额度快照。可切换其他设备或点击下方刷新重新检测。"}
             </div>
             <PocketButton
               size="sm"
               variant="soft"
-              disabled={!hostId || refreshing || loading}
+              disabled={hosts.length === 0 || refreshing || loading}
               onClick={handleManualRefresh}
             >
               <RefreshCw size={12} className={refreshing || loading ? "spin" : ""} />
@@ -608,97 +826,196 @@ function QuotaOverviewPopover({
             </PocketButton>
           </div>
         ) : (
-          <div className="qov-cards">
-            {groups.map((group) => (
-              <section
-                key={group.id}
-                className={`qov-card${group.alertSeverity ? ` alert-${group.alertSeverity}` : ""}${focusedGroupId === group.id ? " is-focused" : ""}`}
-                data-testid="qov-provider-card"
-                data-provider={group.id}
-              >
-                <div className="qov-card-head">
-                  <div className="qov-card-brand">
-                    <ModelBrandIcon provider={group.brandProvider} label={group.title} size={15} />
-                    <span className="qov-card-title truncate">{group.title}</span>
-                  </div>
-                  <div className="qov-card-badges">
-                    {group.account ? (
-                      <span className="qov-meta-pill mono truncate" title={group.account}>
-                        {group.account}
-                      </span>
-                    ) : null}
-                    {group.source ? (
-                      <span className="qov-source-pill mono">{group.source}</span>
-                    ) : null}
-                  </div>
-                </div>
-
-                <div className="qov-bar-list">
-                  {group.bars.map((bar, idx) => {
-                    const barTone = resolveBarTone(bar);
-                    const winLabel = formatOverviewWindowLabel(bar.label);
-                    const resetLabel = formatResetCountdownText(bar.resetText);
-                    const fillWidth = bar.usedPct > 0 ? Math.max(2, Math.min(100, bar.usedPct)) : 0;
-                    return (
-                      <div key={`${group.id}-${bar.label}-${idx}`} className="qov-bar-item">
-                        <div className="qov-bar-top">
-                          <span className="qov-bar-win truncate">{winLabel}</span>
-                          <span className="qov-bar-top-right mono num">
-                            <span className={`qov-bar-remain tone-${barTone}`}>
-                              剩 {bar.remainText}
-                            </span>
-                            {resetLabel ? <span className="qov-bar-reset">· {resetLabel}</span> : null}
+          <>
+            {groups.length > 0 ? (
+              <div className="qov-cards">
+                {groups.map((group) => (
+                  <section
+                    key={group.id}
+                    className={`qov-card${group.alertSeverity ? ` alert-${group.alertSeverity}` : ""}${focusedGroupId === group.id ? " is-focused" : ""}`}
+                    data-testid="qov-provider-card"
+                    data-provider={group.id}
+                  >
+                    <div className="qov-card-head">
+                      <div className="qov-card-brand">
+                        <ModelBrandIcon provider={group.brandProvider} label={group.title} size={15} />
+                        <span className="qov-card-title truncate">{group.title}</span>
+                      </div>
+                      <div className="qov-card-badges">
+                        {isMultiHost && group.hostNames && group.hostNames.length > 0 ? (
+                          <span
+                            className="qov-host-pill-mini truncate"
+                            title={group.hostNames.join(" · ")}
+                          >
+                            {group.hostNames.join(" · ")}
                           </span>
-                        </div>
-
-                        <div
-                          className="qov-bar-track"
-                          title={
-                            bar.pace
-                              ? `已用 ${fmtPctClean(bar.usedPct)} · 时间进度 ${fmtPctClean(bar.pace.elapsedPct)} · ${bar.pace.label}`
-                              : `已用 ${fmtPctClean(bar.usedPct)} · 剩余 ${bar.remainText}`
-                          }
-                        >
-                          <div className="qov-bar-fill-clip">
-                            <span
-                              className={`qov-bar-fill tone-${barTone}`}
-                              style={{ width: `${fillWidth}%` }}
-                            />
-                          </div>
-                          {bar.pace ? (
-                            <span
-                              className={`qov-pace-tick status-${bar.pace.status}`}
-                              style={{ left: `${Math.max(0, Math.min(100, bar.pace.elapsedPct))}%` }}
-                              aria-hidden="true"
-                            />
-                          ) : null}
-                        </div>
-
-                        <div className="qov-bar-foot">
-                          <span className="qov-bar-used mono num">
-                            已用 {fmtPctClean(bar.usedPct)}
-                            {bar.note ? ` · ${bar.note}` : ""}
+                        ) : null}
+                        {group.account ? (
+                          <span className="qov-meta-pill mono truncate" title={group.account}>
+                            {group.account}
                           </span>
-                          {bar.pace ? (
-                            <span className="qov-pace-group">
-                              <span className={`qov-pace-badge status-${bar.pace.status} mono`}>
-                                {bar.pace.label}
+                        ) : null}
+                        {group.source ? (
+                          <span className="qov-source-pill mono">{group.source}</span>
+                        ) : null}
+                      </div>
+                    </div>
+
+                    <div className="qov-bar-list">
+                      {group.bars.map((bar, idx) => {
+                        const barTone = resolveBarTone(bar);
+                        const winLabel = formatOverviewWindowLabel(bar.label);
+                        const resetLabel = formatResetCountdownText(bar.resetText);
+                        const fillWidth = bar.usedPct > 0 ? Math.max(2, Math.min(100, bar.usedPct)) : 0;
+                        return (
+                          <div key={`${group.id}-${bar.label}-${idx}`} className="qov-bar-item">
+                            <div className="qov-bar-top">
+                              <span className="qov-bar-win truncate">{winLabel}</span>
+                              <span className="qov-bar-top-right mono num">
+                                <span className={`qov-bar-remain tone-${barTone}`}>
+                                  剩 {bar.remainText}
+                                </span>
+                                {resetLabel ? <span className="qov-bar-reset">· {resetLabel}</span> : null}
                               </span>
-                              {bar.pace.projectedExhaustText ? (
-                                <span className="qov-pace-proj mono">
-                                  {bar.pace.projectedExhaustText}
+                            </div>
+
+                            <div
+                              className="qov-bar-track"
+                              title={
+                                bar.pace
+                                  ? `已用 ${fmtPctClean(bar.usedPct)} · 时间进度 ${fmtPctClean(bar.pace.elapsedPct)} · ${bar.pace.label}`
+                                  : `已用 ${fmtPctClean(bar.usedPct)} · 剩余 ${bar.remainText}`
+                              }
+                            >
+                              <div className="qov-bar-fill-clip">
+                                <span
+                                  className={`qov-bar-fill tone-${barTone}`}
+                                  style={{ width: `${fillWidth}%` }}
+                                />
+                              </div>
+                              {bar.pace ? (
+                                <span
+                                  className={`qov-pace-tick status-${bar.pace.status}`}
+                                  style={{ left: `${Math.max(0, Math.min(100, bar.pace.elapsedPct))}%` }}
+                                  aria-hidden="true"
+                                />
+                              ) : null}
+                            </div>
+
+                            <div className="qov-bar-foot">
+                              <span className="qov-bar-used mono num">
+                                已用 {fmtPctClean(bar.usedPct)}
+                                {bar.note ? ` · ${bar.note}` : ""}
+                              </span>
+                              {bar.pace ? (
+                                <span className="qov-pace-group">
+                                  <span className={`qov-pace-badge status-${bar.pace.status} mono`}>
+                                    {bar.pace.label}
+                                  </span>
+                                  {bar.pace.projectedExhaustText ? (
+                                    <span className="qov-pace-proj mono">
+                                      {bar.pace.projectedExhaustText}
+                                    </span>
+                                  ) : null}
                                 </span>
                               ) : null}
+                            </div>
+                          </div>
+                        );
+                      })}
+                    </div>
+                  </section>
+                ))}
+              </div>
+            ) : (
+              <div className="qov-empty-inline">
+                <span>当前筛选范围暂无实时进度条，以下为已登记的订阅账号。</span>
+              </div>
+            )}
+
+            {accounts.length > 0 ? (
+              <section className="qov-accounts-section" aria-label="已登记订阅账号">
+                <button
+                  type="button"
+                  className="qov-accounts-toggle"
+                  data-testid="quota-popover-accounts-toggle"
+                  aria-expanded={accountsExpanded}
+                  onClick={() => setAccountsExpandedOverride(!accountsExpanded)}
+                >
+                  <span className="qov-accounts-toggle-left">
+                    {accountsExpanded ? (
+                      <ChevronDown size={13} aria-hidden="true" />
+                    ) : (
+                      <ChevronRight size={13} aria-hidden="true" />
+                    )}
+                    <span className="truncate">已登记订阅账号（{accounts.length}）</span>
+                  </span>
+                  {attentionAccountCount > 0 ? (
+                    <span className="qov-accounts-warn-badge mono">
+                      {attentionAccountCount} 项需关注
+                    </span>
+                  ) : null}
+                </button>
+
+                {accountsExpanded ? (
+                  <div className="qov-accounts-list" data-testid="qov-accounts-list">
+                    {accounts.map((acc) => {
+                      const statusMeta = ACCOUNT_STATUS_META[acc.status];
+                      return (
+                        <div
+                          key={`${acc.id}-${acc.source}-${acc.hostIds.join(",")}`}
+                          className="qov-account-row"
+                          data-testid="qov-account-row"
+                        >
+                          <div className="qov-account-top">
+                            <div className="qov-account-brand">
+                              <ModelBrandIcon
+                                provider={acc.brandProvider}
+                                label={acc.providerTitle}
+                                size={14}
+                              />
+                              <span className="qov-account-title truncate">{acc.providerTitle}</span>
+                              {acc.plan ? (
+                                <span className="qov-account-plan mono">{acc.plan}</span>
+                              ) : null}
+                            </div>
+                            <span className={`qov-account-status ${statusMeta.toneClass}`}>
+                              {statusMeta.label}
                             </span>
+                          </div>
+
+                          {acc.account || acc.balanceText || (isMultiHost && acc.hostNames.length > 0) ? (
+                            <div className="qov-account-meta">
+                              {acc.account ? (
+                                <span className="qov-meta-pill mono truncate" title={acc.account}>
+                                  {acc.account}
+                                </span>
+                              ) : null}
+                              {acc.balanceText ? (
+                                <span className="qov-account-balance mono">{acc.balanceText}</span>
+                              ) : null}
+                              {isMultiHost && acc.hostNames.length > 0 ? (
+                                <span
+                                  className="qov-host-pill-mini truncate"
+                                  title={acc.hostNames.join(" · ")}
+                                >
+                                  {acc.hostNames.join(" · ")}
+                                </span>
+                              ) : null}
+                            </div>
+                          ) : null}
+
+                          {acc.statusNote ? (
+                            <div className="qov-account-note">{acc.statusNote}</div>
                           ) : null}
                         </div>
-                      </div>
-                    );
-                  })}
-                </div>
+                      );
+                    })}
+                  </div>
+                ) : null}
               </section>
-            ))}
-          </div>
+            ) : null}
+          </>
         )}
       </div>
     </div>,
@@ -706,15 +1023,52 @@ function QuotaOverviewPopover({
   );
 }
 
+export interface StatusQuotaStripProps {
+  hostId?: string | null;
+  hosts?: readonly HostQuotaTarget[];
+}
+
 export const StatusQuotaStrip = memo(function StatusQuotaStrip({
   hostId,
-}: {
-  hostId: string | undefined;
-}) {
+  hosts,
+}: StatusQuotaStripProps) {
   const toast = useToast();
-  const { quotas, updatedAt, loading } = useHostQuotas(hostId);
+  const effectiveHostsKey = useMemo(() => {
+    if (hosts && hosts.length > 0) {
+      const seen = new Map<string, string>();
+      for (const h of hosts) {
+        if (!h || typeof h.id !== "string") continue;
+        const id = h.id.trim();
+        if (!id) continue;
+        const name = typeof h.name === "string" && h.name.trim() ? h.name.trim() : "";
+        if (!seen.has(id) || (!seen.get(id) && name)) {
+          seen.set(id, name);
+        }
+      }
+      return [...seen.entries()].map(([id, name]) => `${id}\u0000${name}`).join("\u0001");
+    }
+    const cleanId = typeof hostId === "string" ? hostId.trim() : "";
+    return cleanId ? `${cleanId}\u0000` : "";
+  }, [hostId, hosts]);
+
+  const effectiveHosts = useMemo<HostQuotaTarget[]>(() => {
+    if (!effectiveHostsKey) return [];
+    const list: HostQuotaTarget[] = [];
+    for (const part of effectiveHostsKey.split("\u0001")) {
+      if (!part) continue;
+      const sep = part.indexOf("\u0000");
+      const id = sep >= 0 ? part.slice(0, sep) : part;
+      const name = sep >= 0 ? part.slice(sep + 1) : "";
+      if (id) list.push({ id, name });
+    }
+    return list;
+  }, [effectiveHostsKey]);
+
   const alertsEnabled = quotaAlertPrefsStore.use((s) => s.alertsEnabled);
   const warnRemainingPct = quotaAlertPrefsStore.use((s) => s.warnRemainingPct);
+  const { aggregated, loading, updatedAt } = useMultiHostQuotas(effectiveHosts, {
+    warnRemainingPct,
+  });
   const shellModalOpen = shellStore.use((s) =>
     Boolean(s.palette || s.settings || s.browserHubOpen || s.recoveryOpen),
   );
@@ -759,25 +1113,25 @@ export const StatusQuotaStrip = memo(function StatusQuotaStrip({
   }, [toast]);
 
   useEffect(() => {
-    if (!hostId) return;
+    if (effectiveHosts.length === 0) return;
     let cancelled = false;
     let coldRetryTimer: ReturnType<typeof setTimeout> | null = null;
 
     const pollIfVisible = () => {
       if (cancelled) return;
       if (typeof document !== "undefined" && document.hidden) return;
-      void fetchHostQuotas(hostId);
+      void fetchMultiHostQuotas(effectiveHosts);
     };
 
     pollIfVisible();
 
-    if (getHostQuotasSnapshot(hostId).quotas.length === 0) {
+    if (getMultiHostQuotasSnapshot(effectiveHosts).aggregated.bars.length === 0) {
       coldRetryTimer = setTimeout(() => {
         coldRetryTimer = null;
         if (cancelled) return;
         if (typeof document !== "undefined" && document.hidden) return;
-        if (getHostQuotasSnapshot(hostId).quotas.length === 0) {
-          void fetchHostQuotas(hostId);
+        if (getMultiHostQuotasSnapshot(effectiveHosts).aggregated.bars.length === 0) {
+          void fetchMultiHostQuotas(effectiveHosts);
         }
       }, COLD_QUOTA_RETRY_DELAY_MS);
     }
@@ -786,9 +1140,13 @@ export const StatusQuotaStrip = memo(function StatusQuotaStrip({
 
     const onVisibilityChange = () => {
       if (cancelled || typeof document === "undefined" || document.hidden) return;
-      const snap = getHostQuotasSnapshot(hostId);
-      if (snap.quotas.length === 0 || Date.now() - snap.updatedAt >= HOST_QUOTAS_POLL_MS) {
-        void fetchHostQuotas(hostId);
+      const snap = getMultiHostQuotasSnapshot(effectiveHosts);
+      if (
+        !snap.anyLoaded ||
+        snap.aggregated.bars.length === 0 ||
+        Date.now() - snap.updatedAt >= HOST_QUOTAS_POLL_MS
+      ) {
+        void fetchMultiHostQuotas(effectiveHosts);
       }
     };
     if (typeof document !== "undefined") {
@@ -803,7 +1161,7 @@ export const StatusQuotaStrip = memo(function StatusQuotaStrip({
         document.removeEventListener("visibilitychange", onVisibilityChange);
       }
     };
-  }, [hostId]);
+  }, [effectiveHosts]);
 
   useIsomorphicLayoutEffect(() => {
     const el = stripRef.current;
@@ -818,13 +1176,24 @@ export const StatusQuotaStrip = memo(function StatusQuotaStrip({
     return () => ro.disconnect();
   }, []);
 
-  const groups = useMemo(
-    () => groupHostQuotasForStatusBar(quotas, { warnRemainingPct }),
-    [quotas, warnRemainingPct],
-  );
-  const alerts = useMemo(
-    () => evaluateQuotaAlerts(quotas, { warnRemainingPct }),
-    [quotas, warnRemainingPct],
+  const groups = aggregated.groups;
+  const isMultiHost = effectiveHosts.length > 1;
+
+  const multiHostInputs = useMemo<MultiHostQuotaInput[]>(
+    () =>
+      effectiveHosts.map((h) => {
+        const entry = getHostQuotasSnapshot(h.id);
+        return {
+          hostId: h.id,
+          hostName: h.name || h.id,
+          quotas: entry.quotas,
+          accounts: entry.accounts,
+          updatedAt: entry.updatedAt,
+          sources: entry.sources,
+        };
+      }),
+    // Depend on `aggregated` so inputs re-sync whenever any host snapshot changes.
+    [effectiveHosts, aggregated],
   );
 
   const visibleCount = useMemo(
@@ -871,12 +1240,12 @@ export const StatusQuotaStrip = memo(function StatusQuotaStrip({
           onClick={(e) => togglePopover(e.currentTarget, null)}
         >
           <Gauge size={12} aria-hidden="true" />
-          <span>额度</span>
+          <span>{aggregated.accounts.length > 0 ? `额度 (${aggregated.accounts.length})` : "额度"}</span>
         </button>
       ) : visibleGroups.length === 0 ? (
         <button
           type="button"
-          className={`v3-status-btn v3-quota-overflow-btn v3-quota-aggregate-btn mono tone-${worstTone}${worstAlert ? ` alert-${worstAlert}` : ""}${popoverOpen && focusedGroupId === "__overflow__" ? " is-active" : ""}`}
+          className={`v3-status-btn v3-quota-overflow-btn v3-quota-aggregate-btn mono tone-${worstTone} is-${worstTone}${worstAlert ? ` alert-${worstAlert}` : ""}${popoverOpen && focusedGroupId === "__overflow__" ? " is-active" : ""}`}
           data-testid="status-quota-overflow"
           title={`查看全部 ${groups.length} 个已配置 OAuth 订阅额度`}
           aria-expanded={popoverOpen && focusedGroupId === "__overflow__"}
@@ -892,27 +1261,38 @@ export const StatusQuotaStrip = memo(function StatusQuotaStrip({
         <>
           {visibleGroups.map((g) => {
             const remainRounded = Math.round(g.minRemainPct);
+            const isExhausted = g.minRemainPct <= 0 || remainRounded <= 0;
+            const pctLabel = isExhausted ? "已用完" : `剩 ${remainRounded}%`;
             const resetNote = g.primaryResetText ? ` · ${formatResetCountdownText(g.primaryResetText)}` : "";
+            const hostNames = g.hostNames ?? [];
+            const hostBadge =
+              isMultiHost && hostNames.length > 1
+                ? `${hostNames.length}设备`
+                : isMultiHost && hostNames.length === 1
+                  ? compactHostTag(hostNames[0]!)
+                  : "";
+            const hostTooltipNote =
+              hostNames.length > 0 ? ` · 设备：${hostNames.join("、")}` : "";
             return (
               <button
                 key={g.id}
                 type="button"
-                className={`v3-status-btn v3-quota-chip mono tone-${g.tone}${g.alertSeverity ? ` alert-${g.alertSeverity}` : ""}${popoverOpen && focusedGroupId === g.id ? " is-active" : ""}`}
+                className={`v3-status-btn v3-quota-chip mono tone-${g.tone} is-${g.tone}${g.alertSeverity ? ` alert-${g.alertSeverity}` : ""}${popoverOpen && focusedGroupId === g.id ? " is-active" : ""}`}
                 data-testid="status-quota-chip"
                 data-provider={g.id}
                 aria-expanded={popoverOpen && focusedGroupId === g.id}
-                title={`${g.title} · 最低剩 ${remainRounded}%${resetNote}\n点击展开 OAuth 订阅额度总览`}
+                title={`${g.title} · ${isExhausted ? "已用完" : `最低剩 ${remainRounded}%`}${resetNote}${hostTooltipNote}\n点击展开 OAuth 订阅额度总览`}
                 onClick={(e) => togglePopover(e.currentTarget, g.id)}
               >
                 <ModelBrandIcon provider={g.brandProvider} label={g.title} size={13} />
+                <QuotaMicroRing
+                  remainPct={g.minRemainPct}
+                  tone={g.tone}
+                  exhausted={isExhausted}
+                />
                 <span className="v3-quota-chip-name">{g.shortLabel}</span>
-                <span className="v3-quota-mini-bar" aria-hidden="true">
-                  <span
-                    className={`v3-quota-mini-fill tone-${g.tone}`}
-                    style={{ width: `${remainRounded > 0 ? Math.max(4, Math.min(100, remainRounded)) : 0}%` }}
-                  />
-                </span>
-                <span className="v3-quota-chip-pct num">剩 {remainRounded}%</span>
+                <span className="v3-quota-chip-pct num">{pctLabel}</span>
+                {hostBadge ? <span className="v3-quota-host-tag">{hostBadge}</span> : null}
                 {g.alertSeverity ? (
                   <AlertTriangle size={11} className="v3-quota-alert-ic" aria-hidden="true" />
                 ) : null}
@@ -936,13 +1316,13 @@ export const StatusQuotaStrip = memo(function StatusQuotaStrip({
 
       {popoverOpen ? (
         <QuotaOverviewPopover
-          hostId={hostId}
+          hosts={effectiveHosts}
+          multiHostInputs={multiHostInputs}
+          aggregated={aggregated}
           anchorEl={anchorEl}
           stripEl={stripRef.current}
           stripWidth={stripWidth}
           groupCount={groups.length}
-          groups={groups}
-          alerts={alerts}
           updatedAt={updatedAt}
           loading={loading}
           alertsEnabled={alertsEnabled}

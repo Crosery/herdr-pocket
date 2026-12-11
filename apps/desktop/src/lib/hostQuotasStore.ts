@@ -1,10 +1,14 @@
-import { useCallback, useSyncExternalStore } from "react";
+import { useCallback, useMemo, useRef, useSyncExternalStore } from "react";
 import {
   DEFAULT_QUOTA_WARN_REMAINING_PCT,
   QUOTA_ALERT_THRESHOLD_OPTIONS,
+  aggregateMultiHostQuotas,
   evaluateQuotaAlerts,
   type AgentQuotaBar,
+  type AggregatedMultiHostQuotas,
   type HostQuotasResult,
+  type HostSubscriptionAccount,
+  type MultiHostQuotaInput,
   type QuotaAlertItem,
 } from "@herdr-pocket/protocol";
 import { rpcCall } from "./relay";
@@ -19,9 +23,22 @@ export interface QuotaAlertPrefs {
 
 export interface HostQuotaEntry {
   quotas: AgentQuotaBar[];
+  accounts: HostSubscriptionAccount[];
   updatedAt: number;
   sources: string[];
   loading: boolean;
+}
+
+export interface HostQuotaTarget {
+  id: string;
+  name: string;
+}
+
+export interface MultiHostQuotasSnapshot {
+  aggregated: AggregatedMultiHostQuotas;
+  loading: boolean;
+  anyLoaded: boolean;
+  updatedAt: number;
 }
 
 /** LocalStorage persistence key for user low-quota alert preferences. */
@@ -36,9 +53,12 @@ export const HOST_QUOTAS_POLL_MS = 60_000;
 export const HOST_QUOTAS_RPC_TIMEOUT_MS = 12_000;
 /** Bounded FIFO capacity for deterministic `alertKey` deduplication (zero time-window guessing). */
 export const MAX_NOTIFIED_QUOTA_ALERTS = 256;
+/** Maximum concurrent `host.quotas` RPCs during multi-host aggregation fan-out. */
+export const MAX_CONCURRENT_HOST_QUOTA_FETCHES = 4;
 
 const EMPTY_HOST_QUOTA_ENTRY: HostQuotaEntry = Object.freeze({
   quotas: [],
+  accounts: [],
   updatedAt: 0,
   sources: [],
   loading: false,
@@ -234,18 +254,34 @@ function dispatchQuotaAlertNotifications(alerts: readonly QuotaAlertItem[]): voi
 }
 
 // ---------------------------------------------------------------------------
-// Per-host SWR store (bounded FIFO Map + single-flight fetch)
+// Per-host & multi-host SWR store (bounded FIFO Map + single-flight fetch)
 // ---------------------------------------------------------------------------
 
 const entriesByHostId = new Map<string, HostQuotaEntry>();
 const listenersByHostId = new Map<string, Set<() => void>>();
 const inflightByKey = new Map<string, Promise<HostQuotasResult | null>>();
 
+let allHostsRevision = 0;
+let storeResetEpoch = 0;
+const allHostsListeners = new Set<() => void>();
+
 function notifyHostListeners(hostId: string): void {
   const listeners = listenersByHostId.get(hostId);
   if (!listeners || listeners.size === 0) return;
   for (const listener of [...listeners]) {
     listener();
+  }
+}
+
+function bumpAllHostsRevision(): void {
+  allHostsRevision += 1;
+  if (allHostsListeners.size === 0) return;
+  for (const listener of [...allHostsListeners]) {
+    try {
+      listener();
+    } catch {
+      // isolate subscriber errors
+    }
   }
 }
 
@@ -266,6 +302,13 @@ function subscribeHostQuotas(hostId: string, listener: () => void): () => void {
   };
 }
 
+function subscribeAllHostQuotas(listener: () => void): () => void {
+  allHostsListeners.add(listener);
+  return () => {
+    allHostsListeners.delete(listener);
+  };
+}
+
 function writeHostEntry(hostId: string, next: HostQuotaEntry): void {
   if (!entriesByHostId.has(hostId) && entriesByHostId.size >= MAX_HOST_QUOTA_ENTRIES) {
     const oldestHostId = entriesByHostId.keys().next().value;
@@ -276,6 +319,7 @@ function writeHostEntry(hostId: string, next: HostQuotaEntry): void {
   }
   entriesByHostId.set(hostId, next);
   notifyHostListeners(hostId);
+  bumpAllHostsRevision();
 }
 
 /** Reads the cached host-wide quota entry for `hostId` without subscribing. */
@@ -285,16 +329,46 @@ export function getHostQuotasSnapshot(hostId: string): HostQuotaEntry {
 }
 
 /**
- * Updates cached quotas for `hostId` and evaluates deterministic low-quota alerts.
+ * Updates cached quotas and subscription accounts for `hostId` and evaluates deterministic
+ * low-quota alerts.
  */
-export function setHostQuotasSnapshot(hostId: string, result: HostQuotasResult | null): void {
+export function setHostQuotasSnapshot(
+  hostId: string,
+  result: HostQuotasResult | null,
+  hostName?: string,
+): void {
   if (!hostId) return;
   if (result === null) {
     if (!entriesByHostId.delete(hostId)) return;
     notifyHostListeners(hostId);
+    bumpAllHostsRevision();
     return;
   }
-  const quotas = Array.isArray(result.quotas) ? result.quotas : [];
+  const cleanHostName = typeof hostName === "string" && hostName.trim() ? hostName.trim() : undefined;
+  const rawQuotas = Array.isArray(result.quotas) ? result.quotas : [];
+  const quotas = cleanHostName
+    ? rawQuotas.map((bar) =>
+        bar && (!bar.hostId || !bar.hostName)
+          ? {
+              ...bar,
+              hostId: bar.hostId || hostId,
+              hostName: bar.hostName || cleanHostName,
+            }
+          : bar,
+      )
+    : rawQuotas;
+  const rawAccounts = Array.isArray(result.accounts) ? result.accounts : [];
+  const accounts = cleanHostName
+    ? rawAccounts.map((acc) =>
+        acc && (!acc.hostId || !acc.hostName)
+          ? {
+              ...acc,
+              hostId: acc.hostId || hostId,
+              hostName: acc.hostName || cleanHostName,
+            }
+          : acc,
+      )
+    : rawAccounts;
   const sources = Array.isArray(result.sources) ? result.sources : [];
   const updatedAt =
     typeof result.updatedAt === "number" && Number.isFinite(result.updatedAt)
@@ -303,6 +377,7 @@ export function setHostQuotasSnapshot(hostId: string, result: HostQuotasResult |
 
   writeHostEntry(hostId, {
     quotas,
+    accounts,
     updatedAt,
     sources,
     loading: false,
@@ -316,12 +391,17 @@ export function setHostQuotasSnapshot(hostId: string, result: HostQuotasResult |
 
 /**
  * Single-flight host-wide `host.quotas` SWR fetcher.
- * Preserves previously cached quotas on transient RPC errors and triggers deterministic
- * low-quota toast alerts on new or escalated alert keys.
+ * Preserves previously cached quotas and accounts on transient RPC errors and triggers
+ * deterministic low-quota toast alerts on new or escalated alert keys.
  */
 export function fetchHostQuotas(
   hostId: string,
-  opts?: { forceRefresh?: boolean },
+  opts?: {
+    forceRefresh?: boolean;
+    timeoutMs?: number;
+    hostName?: string;
+    rpcCallImpl?: typeof rpcCall;
+  },
 ): Promise<HostQuotasResult | null> {
   if (!hostId) return Promise.resolve(null);
   const forceRefresh = Boolean(opts?.forceRefresh);
@@ -332,27 +412,38 @@ export function fetchHostQuotas(
   const prev = entriesByHostId.get(hostId);
   writeHostEntry(hostId, {
     quotas: prev?.quotas ?? [],
+    accounts: prev?.accounts ?? [],
     updatedAt: prev?.updatedAt ?? 0,
     sources: prev?.sources ?? [],
     loading: true,
   });
 
-  const promise = rpcCall(
-    hostId,
-    "host.quotas",
-    forceRefresh ? { forceRefresh: true } : {},
-    HOST_QUOTAS_RPC_TIMEOUT_MS,
-  )
+  const timeoutMs =
+    typeof opts?.timeoutMs === "number" && Number.isFinite(opts.timeoutMs) && opts.timeoutMs > 0
+      ? opts.timeoutMs
+      : HOST_QUOTAS_RPC_TIMEOUT_MS;
+  const callRpc = opts?.rpcCallImpl ?? rpcCall;
+
+  const promise = Promise.resolve()
+    .then(() =>
+      callRpc(
+        hostId,
+        "host.quotas",
+        forceRefresh ? { forceRefresh: true } : {},
+        timeoutMs,
+      ),
+    )
     .then((res) => {
       const normalized: HostQuotasResult = {
         quotas: Array.isArray(res?.quotas) ? res.quotas : [],
+        accounts: Array.isArray(res?.accounts) ? res.accounts : [],
         updatedAt:
           typeof res?.updatedAt === "number" && Number.isFinite(res.updatedAt)
             ? res.updatedAt
             : Date.now(),
         sources: Array.isArray(res?.sources) ? res.sources : [],
       };
-      setHostQuotasSnapshot(hostId, normalized);
+      setHostQuotasSnapshot(hostId, normalized, opts?.hostName);
       return normalized;
     })
     .catch(() => {
@@ -389,7 +480,216 @@ export function useHostQuotas(hostId: string | undefined): HostQuotaEntry {
   return useSyncExternalStore(subscribe, getSnapshot, getSnapshot);
 }
 
-/** Resets all host quota cache, dedup keys, and alert preferences (intended for unit/regression tests). */
+// ---------------------------------------------------------------------------
+// Multi-host quota aggregation helpers & React hook
+// ---------------------------------------------------------------------------
+
+function deduplicateHostTargets(hosts: readonly HostQuotaTarget[]): HostQuotaTarget[] {
+  const seen = new Map<string, HostQuotaTarget>();
+  for (let i = 0; i < hosts.length; i += 1) {
+    const raw = hosts[i];
+    if (!raw || typeof raw.id !== "string") continue;
+    const id = raw.id.trim();
+    if (!id) continue;
+    const name = typeof raw.name === "string" && raw.name.trim() ? raw.name.trim() : id;
+    const existing = seen.get(id);
+    if (!existing) {
+      seen.set(id, { id, name });
+    } else if (existing.name === existing.id && name !== id) {
+      seen.set(id, { id, name });
+    }
+  }
+  return [...seen.values()];
+}
+
+function buildHostsKey(hosts: readonly HostQuotaTarget[]): string {
+  const unique = deduplicateHostTargets(hosts);
+  if (unique.length === 0) return "";
+  let key = "";
+  for (let i = 0; i < unique.length; i += 1) {
+    const h = unique[i]!;
+    if (i > 0) key += "\u0001";
+    key += `${h.id}\u0000${h.name}`;
+  }
+  return key;
+}
+
+/**
+ * Fetches `host.quotas` across all unique target hosts with bounded concurrency
+ * (`MAX_CONCURRENT_HOST_QUOTA_FETCHES = 4`) and per-host fault isolation so one slow or
+ * offline host never blocks or fails other online hosts.
+ */
+export async function fetchMultiHostQuotas(
+  hosts: readonly HostQuotaTarget[],
+  opts?: { forceRefresh?: boolean; timeoutMs?: number; rpcCallImpl?: typeof rpcCall },
+): Promise<void> {
+  const unique = deduplicateHostTargets(hosts);
+  if (unique.length === 0) return;
+
+  const workerCount = Math.min(MAX_CONCURRENT_HOST_QUOTA_FETCHES, unique.length);
+  let nextIdx = 0;
+
+  const runWorker = async (): Promise<void> => {
+    while (nextIdx < unique.length) {
+      const idx = nextIdx;
+      nextIdx += 1;
+      const target = unique[idx]!;
+      try {
+        await fetchHostQuotas(target.id, {
+          forceRefresh: opts?.forceRefresh,
+          timeoutMs: opts?.timeoutMs,
+          hostName: target.name,
+          rpcCallImpl: opts?.rpcCallImpl,
+        });
+      } catch {
+        // Per-host fault isolation: ignore single-host failures so remaining hosts complete.
+      }
+    }
+  };
+
+  await Promise.allSettled(Array.from({ length: workerCount }, () => runWorker()));
+}
+
+/**
+ * Computes a deterministic multi-host aggregated quota & account snapshot from the current
+ * in-memory host cache without subscribing.
+ */
+export function getMultiHostQuotasSnapshot(
+  hosts: readonly HostQuotaTarget[],
+  opts?: { warnRemainingPct?: number; nowMs?: number },
+): MultiHostQuotasSnapshot {
+  const unique = deduplicateHostTargets(hosts);
+  if (unique.length === 0) {
+    return {
+      aggregated: aggregateMultiHostQuotas([], opts),
+      loading: false,
+      anyLoaded: false,
+      updatedAt: 0,
+    };
+  }
+
+  let loading = false;
+  let anyLoaded = false;
+  let maxUpdatedAt = 0;
+  const inputs: MultiHostQuotaInput[] = [];
+
+  for (let i = 0; i < unique.length; i += 1) {
+    const h = unique[i]!;
+    const entry = entriesByHostId.get(h.id);
+    if (entry) {
+      if (entry.loading) loading = true;
+      if (
+        entry.updatedAt > 0 ||
+        entry.quotas.length > 0 ||
+        entry.accounts.length > 0 ||
+        entry.sources.length > 0
+      ) {
+        anyLoaded = true;
+      }
+      if (entry.updatedAt > maxUpdatedAt) {
+        maxUpdatedAt = entry.updatedAt;
+      }
+      inputs.push({
+        hostId: h.id,
+        hostName: h.name,
+        quotas: entry.quotas,
+        accounts: entry.accounts,
+        updatedAt: entry.updatedAt,
+        sources: entry.sources,
+      });
+    } else {
+      inputs.push({
+        hostId: h.id,
+        hostName: h.name,
+        quotas: [],
+        accounts: [],
+        updatedAt: 0,
+        sources: [],
+      });
+    }
+  }
+
+  const aggregated = aggregateMultiHostQuotas(inputs, {
+    ...(opts?.warnRemainingPct !== undefined ? { warnRemainingPct: opts.warnRemainingPct } : {}),
+    ...(opts?.nowMs !== undefined ? { nowMs: opts.nowMs } : {}),
+  });
+
+  return {
+    aggregated,
+    loading,
+    anyLoaded,
+    updatedAt: Math.max(maxUpdatedAt, aggregated.updatedAt),
+  };
+}
+
+/**
+ * Subscribes to aggregated multi-host OAuth quotas and registered subscription accounts via
+ * `useSyncExternalStore` with memoized snapshots keyed by `(hostsKey, revision, warnRemainingPct)`
+ * for referential stability (zero React #185 loops).
+ */
+export function useMultiHostQuotas(
+  hosts: readonly HostQuotaTarget[],
+  opts?: { warnRemainingPct?: number },
+): MultiHostQuotasSnapshot {
+  const hostsKey = buildHostsKey(hosts);
+  const stableHosts = useMemo<HostQuotaTarget[]>(() => {
+    if (!hostsKey) return [];
+    const list: HostQuotaTarget[] = [];
+    for (const part of hostsKey.split("\u0001")) {
+      if (!part) continue;
+      const sep = part.indexOf("\u0000");
+      const id = sep >= 0 ? part.slice(0, sep) : part;
+      const name = sep >= 0 ? part.slice(sep + 1) : id;
+      if (id) list.push({ id, name: name || id });
+    }
+    return list;
+  }, [hostsKey]);
+  const warnRemainingPct = opts?.warnRemainingPct;
+
+  const cacheRef = useRef<{
+    hostsKey: string;
+    revision: number;
+    epoch: number;
+    warnRemainingPct: number | undefined;
+    snapshot: MultiHostQuotasSnapshot;
+  } | null>(null);
+
+  const subscribe = useCallback(
+    (onStoreChange: () => void) =>
+      hostsKey ? subscribeAllHostQuotas(onStoreChange) : NOOP_UNSUBSCRIBE,
+    [hostsKey],
+  );
+
+  const getSnapshot = useCallback((): MultiHostQuotasSnapshot => {
+    const rev = allHostsRevision;
+    const epoch = storeResetEpoch;
+    const cached = cacheRef.current;
+    if (
+      cached &&
+      cached.hostsKey === hostsKey &&
+      cached.revision === rev &&
+      cached.epoch === epoch &&
+      cached.warnRemainingPct === warnRemainingPct
+    ) {
+      return cached.snapshot;
+    }
+    const snapshot = getMultiHostQuotasSnapshot(stableHosts, {
+      ...(warnRemainingPct !== undefined ? { warnRemainingPct } : {}),
+    });
+    cacheRef.current = {
+      hostsKey,
+      revision: rev,
+      epoch,
+      warnRemainingPct,
+      snapshot,
+    };
+    return snapshot;
+  }, [hostsKey, stableHosts, warnRemainingPct]);
+
+  return useSyncExternalStore(subscribe, getSnapshot, getSnapshot);
+}
+
+/** Resets all host quota cache, dedup keys, multi-host listeners/revision, and alert preferences (intended for unit/regression tests). */
 export function clearHostQuotasStoreForTest(): void {
   if (persistTimer !== null) {
     clearTimeout(persistTimer);
@@ -400,14 +700,25 @@ export function clearHostQuotasStoreForTest(): void {
     ...entriesByHostId.keys(),
     ...listenersByHostId.keys(),
   ]);
+  const prevGlobalListeners = [...allHostsListeners];
   entriesByHostId.clear();
   inflightByKey.clear();
   notifiedAlertKeys.clear();
+  allHostsListeners.clear();
+  allHostsRevision = 0;
+  storeResetEpoch += 1;
   quotaAlertPrefsStore.set({
     alertsEnabled: true,
     warnRemainingPct: DEFAULT_QUOTA_WARN_REMAINING_PCT,
   });
   for (const hostId of affectedHosts) {
     notifyHostListeners(hostId);
+  }
+  for (const listener of prevGlobalListeners) {
+    try {
+      listener();
+    } catch {
+      // isolate subscriber errors
+    }
   }
 }

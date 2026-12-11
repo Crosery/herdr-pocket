@@ -1,6 +1,6 @@
 import { memo, useCallback, useEffect, useMemo, useRef, useState, type CSSProperties, type DragEvent as ReactDragEvent, type ReactNode } from "react";
 import { createPortal } from "react-dom";
-import { Bot, Check, ChevronDown, ChevronRight, Columns2, Laptop, ListFilter, PanelLeft, Pencil, Plus, QrCode, Radio, Rows2, Search, Server, Settings, SquareArrowOutUpRight, Terminal, Trash2, X } from "lucide-react";
+import { Bot, Check, ChevronDown, ChevronRight, Cloud, Columns2, Laptop, ListFilter, PanelLeft, Pencil, Plus, QrCode, Radio, Rows2, Search, Server, Settings, SquareArrowOutUpRight, Terminal, Trash2, Wifi, X } from "lucide-react";
 import type { Agent } from "@herdr-pocket/protocol";
 import { VendorIcon } from "../components/MascotAndVendor";
 import { PocketButton, PocketInput, PocketModal, overlayStore, useToast } from "../components/PocketUI";
@@ -104,6 +104,171 @@ function writeJson(key: string, value: unknown): void {
   } catch {
     // Storage off: the choice lasts for this session.
   }
+}
+
+export type ServerAccessMode = "lan" | "cloudflare" | "relay" | "demo" | "none";
+
+export interface ServerModeInfo {
+  mode: ServerAccessMode;
+  label: string;
+  shortLabel: string;
+  description: string;
+}
+
+function parseServerEndpointSafe(raw: string): { host: string; searchAndHash: string } {
+  const trimmed = raw.trim();
+  const hasScheme = /^[a-z][a-z0-9+.-]*:\/\//i.test(trimmed);
+  const candidate = hasScheme ? trimmed : `http://${trimmed}`;
+  try {
+    const u = new URL(candidate);
+    const host = u.hostname.replace(/^\[|\]$/g, "").replace(/\.+$/, "").toLowerCase();
+    return {
+      host,
+      searchAndHash: `${u.search}${u.hash}`.toLowerCase(),
+    };
+  } catch {
+    const withoutScheme = trimmed.replace(/^[a-z][a-z0-9+.-]*:\/\//i, "");
+    const queryIdx = withoutScheme.search(/[?#]/);
+    const searchAndHash = queryIdx >= 0 ? withoutScheme.slice(queryIdx).toLowerCase() : "";
+    const authority = withoutScheme.split(/[/?#]/, 1)[0] ?? "";
+    const hostPort = authority.includes("@") ? authority.slice(authority.lastIndexOf("@") + 1) : authority;
+    let host = hostPort;
+    if (host.startsWith("[")) {
+      const end = host.indexOf("]");
+      host = end > 0 ? host.slice(1, end) : host.slice(1);
+    } else {
+      const firstColon = host.indexOf(":");
+      const lastColon = host.lastIndexOf(":");
+      if (firstColon !== -1 && firstColon === lastColon) {
+        host = host.slice(0, firstColon);
+      }
+    }
+    return {
+      host: host.replace(/\.+$/, "").toLowerCase(),
+      searchAndHash,
+    };
+  }
+}
+
+function parseIpv4Octets(host: string): [number, number, number, number] | null {
+  const parts = host.split(".");
+  if (parts.length !== 4) return null;
+  const nums: number[] = [];
+  for (const part of parts) {
+    if (!/^\d{1,3}$/.test(part)) return null;
+    const n = Number(part);
+    if (!Number.isInteger(n) || n < 0 || n > 255) return null;
+    nums.push(n);
+  }
+  return [nums[0]!, nums[1]!, nums[2]!, nums[3]!];
+}
+
+function isPrivateIpv4Octets(octets: [number, number, number, number]): boolean {
+  const [a, b] = octets;
+  if (a === 127) return true; // Loopback 127.0.0.0/8
+  if (a === 10) return true; // RFC1918 10.0.0.0/8
+  if (a === 192 && b === 168) return true; // RFC1918 192.168.0.0/16
+  if (a === 172 && b >= 16 && b <= 31) return true; // RFC1918 172.16.0.0/12
+  if (a === 169 && b === 254) return true; // IPv4 link-local
+  return false;
+}
+
+function isLanOrLocalHost(host: string): boolean {
+  if (!host) return false;
+  if (
+    host === "localhost" ||
+    host.endsWith(".localhost") ||
+    host === "::1" ||
+    host === "0:0:0:0:0:0:0:1" ||
+    host === "0.0.0.0" ||
+    host === "::" ||
+    host.endsWith(".local") ||
+    host.endsWith(".lan") ||
+    host.endsWith(".home.arpa")
+  ) {
+    return true;
+  }
+  const ipv4 = parseIpv4Octets(host);
+  if (ipv4) return isPrivateIpv4Octets(ipv4);
+  if (host.startsWith("::ffff:")) {
+    const mapped = host.slice(7);
+    const mappedDotted = parseIpv4Octets(mapped);
+    if (mappedDotted) return isPrivateIpv4Octets(mappedDotted);
+    const hexParts = mapped.split(":");
+    if (hexParts.length === 2 && /^[0-9a-f]{1,4}$/i.test(hexParts[0]!) && /^[0-9a-f]{1,4}$/i.test(hexParts[1]!)) {
+      const hi = parseInt(hexParts[0]!, 16);
+      const lo = parseInt(hexParts[1]!, 16);
+      return isPrivateIpv4Octets([(hi >> 8) & 0xff, hi & 0xff, (lo >> 8) & 0xff, lo & 0xff]);
+    }
+  }
+  if (host.includes(":")) {
+    const firstHextet = host.split(":", 1)[0] ?? "";
+    if (/^(?:fc|fd)[0-9a-f]{2}$/i.test(firstHextet)) return true;
+    if (/^fe[89ab][0-9a-f]$/i.test(firstHextet)) return true;
+  }
+  return false;
+}
+
+function isCloudflareTunnelHost(host: string, searchAndHash: string): boolean {
+  if (
+    host === "trycloudflare.com" ||
+    host.endsWith(".trycloudflare.com") ||
+    host === "cfargotunnel.com" ||
+    host.endsWith(".cfargotunnel.com") ||
+    host === "cloudflareaccess.com" ||
+    host.endsWith(".cloudflareaccess.com") ||
+    host.includes("cloudflare")
+  ) {
+    return true;
+  }
+  if (searchAndHash && /(?:cloudflare|cf-?tunnel)/i.test(searchAndHash)) {
+    return true;
+  }
+  return false;
+}
+
+/** Classify the configured relay server URL into LAN, Cloudflare Tunnel, Self-Hosted Relay, Demo, or Unconnected. */
+export function classifyServerMode(server: string | null | undefined): ServerModeInfo {
+  const raw = typeof server === "string" ? server.trim() : "";
+  if (!raw) {
+    return {
+      mode: "none",
+      label: "未连接服务",
+      shortLabel: "连接服务",
+      description: "尚未连接中转或局域网服务",
+    };
+  }
+  if (isMockServer(raw)) {
+    return {
+      mode: "demo",
+      label: "演示模式",
+      shortLabel: "演示模式",
+      description: "本地演示环境，可随时切换为真实服务",
+    };
+  }
+  const { host, searchAndHash } = parseServerEndpointSafe(raw);
+  if (isCloudflareTunnelHost(host, searchAndHash)) {
+    return {
+      mode: "cloudflare",
+      label: "CF 隧道",
+      shortLabel: "CF 隧道",
+      description: "通过 Cloudflare Tunnel 穿透公网连接，无需路由器端口映射",
+    };
+  }
+  if (isLanOrLocalHost(host)) {
+    return {
+      mode: "lan",
+      label: "局域网服务",
+      shortLabel: "局域网服务",
+      description: "直连本机或局域网内的中继服务，低延迟零公网依赖",
+    };
+  }
+  return {
+    mode: "relay",
+    label: "云端中继",
+    shortLabel: "云端中继",
+    description: "独立公网中继服务器，支持跨网络多设备持续互联",
+  };
 }
 
 /** Fixed compact device badge (`本机` / short remote host) for narrow sidebars and settings previews. */
@@ -1049,6 +1214,20 @@ export const ShellSidebar = memo(function ShellSidebar({
   }, [activeTab]);
   const connected = Boolean(server) && link === "online";
   const demo = isMockServer(server);
+  const realServer = Boolean(server && !demo);
+  const serverModeInfo = useMemo(() => classifyServerMode(server), [server]);
+  const onlineHostCount = useMemo(
+    () => Object.values(devices).filter((d) => d.kind === "host" && d.online).length,
+    [devices],
+  );
+  const serverRowLabel = !server
+    ? "连接服务"
+    : demo
+      ? "演示模式 · 连接服务"
+      : serverModeInfo.label;
+  const serverRowTitle = collapsed
+    ? `${serverModeInfo.label}${realServer ? ` · ${serverLabel(server)}` : ""}`
+    : `${serverModeInfo.label}${realServer ? ` · ${serverLabel(server)}` : ""}（点击查看电脑与中继）`;
   const notice =
     !server ? { text: "还没连接中转服务器", action: "连接", run: onConnectRelay }
     : link === "offline" ? { text: "和服务器断开了，正在重连", action: "立即重连", run: () => pingRelay() }
@@ -1680,14 +1859,26 @@ export const ShellSidebar = memo(function ShellSidebar({
           <SpatialHint text={shortcutText("settings")} corner={collapsed ? "center" : "right"} />
         </button>
         <button
-          className="v3-foot-row"
+          className="v3-foot-row v3-foot-server"
           data-tour="sidebar-server"
-          title={collapsed ? "连接中转服务器" : connected ? "查看电脑与中继" : undefined}
+          data-server-mode={serverModeInfo.mode}
+          title={serverRowTitle}
           onClick={() => (server && !demo ? openSettingsFrame("machines") : onConnectRelay())}
         >
-          <Server size={14} />
+          {serverModeInfo.mode === "lan" ? (
+            <Wifi size={14} />
+          ) : serverModeInfo.mode === "cloudflare" ? (
+            <Cloud size={14} />
+          ) : (
+            <Server size={14} />
+          )}
           {collapsed ? null : (
-            <span className="grow truncate">{!server ? "连接中转服务器" : demo ? "演示模式 · 连接中转服务器" : serverLabel(server)}</span>
+            <>
+              <span className="grow truncate">{serverRowLabel}</span>
+              {connected && onlineHostCount > 0 ? (
+                <span className="v3-foot-host-pill">{onlineHostCount}台在线</span>
+              ) : null}
+            </>
           )}
           <span className={`v3-dot ${connected ? "ok" : link === "connecting" ? "warn" : "off"}${collapsed ? " corner" : ""}`} aria-label={connected ? "已连接" : "未连接"} />
         </button>
