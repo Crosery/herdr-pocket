@@ -488,7 +488,7 @@ function MainDetail({ agent, initialTab }: { agent: Agent; initialTab?: Tab }) {
               }}
             />
           ) : null}
-          {tab === "info" ? <InfoView agent={agent} bottomInset={0} /> : null}
+          {tab === "info" ? <InfoView agent={agent} bottomInset={insets.bottom} /> : null}
         </View>
         {tab === "chat" || tab === "terminal" ? (
           <Composer
@@ -499,9 +499,7 @@ function MainDetail({ agent, initialTab }: { agent: Agent; initialTab?: Tab }) {
             rewindRequest={rewindRequest}
             composerCommand={composerCommand}
           />
-        ) : (
-          <View style={{ height: insets.bottom, flexShrink: 0 }} />
-        )}
+        ) : null}
       </PocketKeyboardAvoidingView>
       <PocketActionSheet
         visible={v3MenuOpen}
@@ -725,7 +723,7 @@ function SubDetail({ agent, sub, trail }: { agent: Agent; sub: string; trail: Cr
         </View>
         <View style={{ flex: 1, minHeight: 0 }}>
           {tab === "chat" ? <ChatView agent={agent} sub={sub} childCount={kids} trail={trail} active bottomInset={0} onOpenFile={setFileTarget} /> : null}
-          {tab === "subs" ? <SubagentList agent={agent} sub={sub} trail={trail} active bottomInset={insets.bottom} /> : null}
+          {tab === "subs" ? <SubagentList agent={agent} sub={sub} trail={trail} active bottomInset={0} /> : null}
         </View>
         {optimisticMsg ? (
           <View

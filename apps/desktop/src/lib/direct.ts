@@ -4,12 +4,15 @@ import {
   DIRECT_LOCAL_KEY_LABEL,
   DIRECT_PATH,
   DirectCipher,
+  SAFE_IDEMPOTENT_READ_RPCS,
   WEBRTC_BIN_CHUNK_BYTES,
   WEBRTC_CHUNK_CHARS,
   WEBRTC_GET_CHANNEL,
   WEBRTC_PORTAL_CHANNEL,
   WEBRTC_PUT_CHANNEL,
   WEBRTC_RPC_CHANNEL,
+  formatDirectWsHost,
+  isSafeIdempotentReadRpc,
   selectWebRtcStunUrls,
   decodeBinaryPortalStreamFrame,
   jsChaCha20Poly1305,
@@ -23,6 +26,8 @@ import {
   type WebRtcAnswerResult,
   type WebRtcOfferParams,
 } from "@herdr-pocket/protocol";
+
+export { formatDirectWsHost };
 import { native, type LocalDirectBootstrap } from "./native";
 import { logger } from "./log";
 
@@ -80,59 +85,15 @@ export function directRpcTimeoutVerdict(i: DirectRpcTimeoutInput): "extend_wake_
 }
 
 /** Read-only or idempotent RPCs safe to replay over the relay if the direct socket drops mid-flight. */
-export const SAFE_AGAIN = new Set<RpcMethod>([
-  "host.info",
-  "agents.list",
-  "spaces.list",
-  "terminal.read",
-  "terminal.resize",
-  "terminal.put",
-  "terminal.putBegin",
-  "terminal.putAbort",
-  "session.events",
-  "session.children",
-  "sessions.list",
-  "sessions.search",
-  "sessions.read",
-  "sessions.usage",
-  "harness.icons",
-  "herdr.layout",
-  "herdr.doc.get",
-  "agent.seen",
-  "agent.ports",
-  "agent.runtime",
-  "agent.process.detail",
-  "palette.search",
-  "files.list",
-  "files.read",
-  "folders.list",
-  "agent.commands",
-  "agent.usage",
-  "agent.models",
-  "agent.btw",
-  "git.status",
-  "git.diff",
-  "git.log",
-  "tools.check",
-  "tools.updateStatus",
-  "files.readChunk",
-  "portal.list",
-  "portal.frame",
-  "portal.fileTicket",
-  "portal.dirList",
-  "portal.bundleHtml",
-  "browser.status",
-  "browser.net",
-  "restore.list",
-]);
+export const SAFE_AGAIN: ReadonlySet<RpcMethod> = SAFE_IDEMPOTENT_READ_RPCS;
 
 /**
  * True when an RPC is safe to transparently replay over the Relay if a direct link drops or times out mid-flight:
- * - Any read-only/idempotent method in `SAFE_AGAIN`
+ * - Any read-only/idempotent method in `SAFE_IDEMPOTENT_READ_RPCS` (`SAFE_AGAIN`)
  * - `terminal.input` carrying a non-empty `inputId` (deduplicated atomically per agent on hostd)
  */
 export function isSafeToRetryOnRelay(method: RpcMethod, params: unknown): boolean {
-  if (SAFE_AGAIN.has(method)) return true;
+  if (isSafeIdempotentReadRpc(method)) return true;
   if (method === "terminal.input" && params && typeof params === "object") {
     const inputId = (params as { inputId?: unknown }).inputId;
     return typeof inputId === "string" && inputId.trim().length > 0;
@@ -581,7 +542,7 @@ function dialCandidate(
     let settled = false;
     let ws: WebSocket;
     const cipher = new DirectCipher(jsChaCha20Poly1305, key, DIRECT_FROM_PHONE);
-    const host = addr.includes(":") ? `[${addr}]` : addr;
+    const host = formatDirectWsHost(addr);
     const url = `ws://${host}:${port}${DIRECT_PATH}?${authQuery ?? `ticket=${encodeURIComponent(ticket)}`}`;
     const timer = setTimeout(() => {
       if (settled) return;

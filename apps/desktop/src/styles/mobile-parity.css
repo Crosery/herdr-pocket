@@ -350,11 +350,11 @@ html[data-kb-open="true"] .mp-shell.no-tabs .composer-card {
   background: var(--mp-surface-2);
   border-radius: 999px;
   padding: 3px;
-  gap: 3px;
+  gap: 2px;
 }
 
 .mp-seg-btn {
-  flex: 1;
+  flex: 1 1 auto;
   min-width: 0;
   border: 0;
   border-radius: 999px;
@@ -362,7 +362,7 @@ html[data-kb-open="true"] .mp-shell.no-tabs .composer-card {
   color: var(--mp-muted);
   font-size: 12.5px;
   font-weight: 700;
-  padding: 6px 10px;
+  padding: 6px 6px;
   cursor: pointer;
   white-space: nowrap;
   overflow: hidden;
@@ -467,6 +467,65 @@ html[data-kb-open="true"] .mp-shell.no-tabs .composer-card {
   flex-direction: column;
   overflow: hidden;
   position: relative;
+  container-type: size;
+  container-name: pane-body;
+}
+
+.mp-detail-body .chat-pane-layer.is-active {
+  flex: 1 1 0;
+  min-width: 0;
+  min-height: 0;
+  overflow: hidden;
+  display: flex;
+  flex-direction: column;
+}
+
+.mp-detail-body .chat-scroll-wrap {
+  flex: 1 1 0;
+  min-height: 0;
+  overflow: hidden;
+}
+
+.mp-detail-body .chat-scroll {
+  flex: 1 1 0;
+  min-height: 0;
+  overflow-y: auto;
+}
+
+.mp-detail-body .t3-composer-shell {
+  display: flex;
+  flex-direction: column;
+  flex: 0 1 auto;
+  min-height: 0;
+  max-height: 100%;
+  overflow: visible;
+  box-sizing: border-box;
+}
+
+.mp-detail-body .ask-deck {
+  flex: 0 1 auto;
+  min-height: 0;
+  max-height: min(260px, 42cqh);
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  scrollbar-width: thin;
+}
+
+.mp-detail-body .btw-drawer {
+  flex: 0 1 auto;
+  min-height: 0;
+  max-height: min(240px, 42cqh);
+  overflow-y: auto;
+}
+
+.mp-detail-body .composer-queue-shelf {
+  flex: 0 1 auto;
+  min-height: 0;
+  max-height: clamp(76px, 38cqh, 150px);
+}
+
+.mp-detail-body .slash-pop {
+  max-height: min(260px, 56cqh);
 }
 
 /* Touch Terminal Pad */
@@ -727,6 +786,21 @@ html[data-kb-open="true"] .mp-shell.no-tabs .composer-card {
 
 .mp-shell .t3-composer-shell {
   padding: 4px 12px 10px;
+}
+
+/* Enlarge high-frequency touch targets inside mobile web shell to >= 30px */
+.mp-shell .composer-queue-ic,
+.mp-shell .rt-pin-open-btn,
+.mp-shell .ask-deck-close {
+  width: 30px;
+  height: 30px;
+  min-width: 30px;
+  min-height: 30px;
+}
+
+.mp-shell .composer-queue-ic,
+.mp-shell .rt-pin-open-btn {
+  border-radius: 8px;
 }
 
 .mp-shell.no-tabs .t3-composer-shell {

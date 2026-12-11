@@ -73,6 +73,8 @@ const BORN_SLACK_MS = 2000;
 const RECENT_MODELS_SWR_TTL_MS = 60_000;
 /** Maximum direct child sessions returned by `children()`. */
 const CHILDREN_RESULT_LIMIT = 100;
+/** Global limit for periodic `is:sub` snapshot fetches; hitting it marks the in-memory sub-session index truncated. */
+const SUB_SESSIONS_GLOBAL_LIMIT = 300;
 /** Maximum per-session seen watermark event IDs retained for BARGEIN-03 rewrite deduplication. */
 const MAX_SEEN_WATERMARK_IDS_PER_SESSION = 512;
 /** Maximum sessions tracked in causal watermark maps. */
@@ -1757,6 +1759,8 @@ export class UnifloAdapter {
   private subSessionsByKey = new Map<string, UnifloSession>();
   /** True once `is:sub` has been loaded while live SSE tracking is active. */
   private subSessionsLoaded = false;
+  /** True when the last global `is:sub` snapshot hit `SUB_SESSIONS_GLOBAL_LIMIT` and may be incomplete. */
+  private subSessionsTruncated = false;
   private lastSubRefreshAt = 0;
   private lastNamedRefreshAt = 0;
   /** Sessions named by a running agent (see SessionHints) that the recent list doesn't hold. */
@@ -1913,6 +1917,8 @@ export class UnifloAdapter {
     this.live = false;
     this.lastStreamSeq = 0;
     this.subSessionsLoaded = false;
+    this.subSessionsTruncated = false;
+    this.lastSubRefreshAt = 0;
     this.eventsCache.clear();
     this.eventsInflight.clear();
     this.eventsEpoch.clear();
@@ -2170,6 +2176,7 @@ export class UnifloAdapter {
       if (this.live) {
         this.live = false;
         this.subSessionsLoaded = false;
+        this.subSessionsTruncated = false;
         // Polling takes over at its quick pace; one look now covers the gap.
         this.wakeAll();
       }
@@ -2202,7 +2209,7 @@ export class UnifloAdapter {
         const rawId = line.slice(line[3] === " " ? 4 : 3).trim();
         if (/^\d+$/.test(rawId)) {
           const parsedId = Number(rawId);
-          if (Number.isSafeInteger(parsedId) && parsedId > 0) frameIdSeq = parsedId;
+          if (Number.isSafeInteger(parsedId) && parsedId >= 0) frameIdSeq = parsedId;
         }
       }
     }
@@ -2215,7 +2222,7 @@ export class UnifloAdapter {
     } catch {
       return;
     }
-    const jsonSeq = typeof j.seq === "number" && Number.isSafeInteger(j.seq) && j.seq > 0 ? j.seq : undefined;
+    const jsonSeq = typeof j.seq === "number" && Number.isSafeInteger(j.seq) && j.seq >= 0 ? j.seq : undefined;
     const seq = jsonSeq ?? frameIdSeq;
     if (seq !== undefined) {
       if (j.type === "hello" || seq > this.lastStreamSeq) {
@@ -2234,6 +2241,9 @@ export class UnifloAdapter {
       }
       this.eventsCache.clear();
       this.eventsInflight.clear();
+      this.lastSubRefreshAt = 0;
+      this.subSessionsLoaded = false;
+      this.subSessionsTruncated = false;
       this.refreshSoon();
       this.wakeAll();
     } else if (j.type === "event" && j.event && typeof j.event.session === "string") {
@@ -2483,6 +2493,12 @@ export class UnifloAdapter {
       if (prevParent !== s.parent || prevTuple !== nextTuple || prevOldTuple !== nextOldTuple) {
         changed = true;
       }
+      for (const [k, old] of this.named) {
+        if (k === s.key || old.key === s.key) {
+          if (this.liveSessionSig(old) !== this.liveSessionSig(s)) changed = true;
+          this.named.set(k, s);
+        }
+      }
     }
     if (changed) this.onChange();
   }
@@ -2542,7 +2558,7 @@ export class UnifloAdapter {
       const [rawRoots, rawSubs] = await Promise.all([
         this.get("/v1/sessions?limit=300&q=is:root") as Promise<UnifloSession[]>,
         shouldRefreshSubs
-          ? (this.get("/v1/sessions?limit=300&q=is:sub") as Promise<UnifloSession[]>).catch(() => null)
+          ? (this.get(`/v1/sessions?limit=${SUB_SESSIONS_GLOBAL_LIMIT}&q=is:sub`) as Promise<UnifloSession[]>).catch(() => null)
           : Promise.resolve(null),
       ]);
       const rootsList = Array.isArray(rawRoots) ? rawRoots : [];
@@ -2562,6 +2578,10 @@ export class UnifloAdapter {
 
       if (subsSource !== null) {
         this.lastSubRefreshAt = now;
+        this.subSessionsTruncated =
+          rawSubs !== null
+            ? Array.isArray(rawSubs) && rawSubs.length >= SUB_SESSIONS_GLOBAL_LIMIT
+            : rootsList.length >= SUB_SESSIONS_GLOBAL_LIMIT;
         this.childCounts = new Map();
         this.parentBySession = new Map();
         this.childByParent = new Map();
@@ -2575,6 +2595,10 @@ export class UnifloAdapter {
         }
         this.subSessionsLoaded = true;
       } else {
+        if (shouldRefreshSubs) {
+          this.subSessionsLoaded = false;
+          this.subSessionsTruncated = false;
+        }
         for (const key of this.parentBySession.keys()) {
           const prevSig = this.known.get(key);
           if (prevSig !== undefined) nextKnown.set(key, prevSig);
@@ -2587,6 +2611,10 @@ export class UnifloAdapter {
         const current = rootsByKey.get(old.key);
         if (current && key === current.key) this.named.delete(key);
         else if (current) this.named.set(key, current);
+        else {
+          const currentSub = this.subSessionsByKey.get(old.key);
+          if (currentSub) this.named.set(key, currentSub);
+        }
       }
 
       // Named sessions outside the recent list go stale too: refresh concurrently at most once per minute.
@@ -2667,6 +2695,8 @@ export class UnifloAdapter {
     for (const v of this.named.values()) {
       if (v.key === trimmed) return v;
     }
+    const exactSub = this.subSessionsByKey.get(trimmed);
+    if (exactSub) return exactSub;
     const colon = trimmed.indexOf(":");
     const short = colon >= 0 ? trimmed.length - colon - 1 < 32 : trimmed.length < 32;
     if (!short) return directNamed;
@@ -2680,7 +2710,14 @@ export class UnifloAdapter {
         match = candidate;
       }
     }
-    return match;
+    if (match) return match;
+    let subMatch: UnifloSession | undefined;
+    for (const candidate of this.subSessionsByKey.values()) {
+      if (!isShortPrefix(candidate)) continue;
+      if (subMatch && subMatch.key !== candidate.key) return undefined;
+      subMatch = candidate;
+    }
+    return subMatch;
   }
 
   /** A session named by an agent: from the recent list, the named cache, or fetched now for next time. */
@@ -2934,10 +2971,10 @@ export class UnifloAdapter {
       // still be the session being replaced, even though Pass 1b accepts it without a hint.
       const pidFallback = validPid && fits(a, validPid) && clearedSessions?.get(a.key)?.prevSessionKey !== validPid.key
         ? validPid : undefined;
-      if (!s || s.parent || isBlockedByClear(a, s)) {
+      if (!s || isBlockedByClear(a, s)) {
         // omp workers can share the root process and supply a lock for an unindexed child.
         // Claude's PID registry, by contrast, reports the new root before its first turn is indexed.
-        if (pidFallback && (s ? s.parent || pidFallback.updated_at > s.updated_at : h === "omp")) {
+        if (pidFallback && (s ? pidFallback.updated_at > s.updated_at : h === "omp")) {
           matched.set(a.key, pidFallback);
           used.add(pidFallback.key);
         } else {
@@ -2945,6 +2982,45 @@ export class UnifloAdapter {
           explicitHintMiss.add(a.key);
         }
         continue;
+      }
+      if (s.parent) {
+        // Shared-PID harnesses (e.g. omp workers) can surface a child lock while the same PID owns
+        // a live root session (or its parent). Prefer the process's own root session when present
+        // and block children of a cleared/shared-PID parent; otherwise allow explicit resume hints
+        // (such as `codex resume <subagent-uuid>`) to bind the resumed subagent directly.
+        if (pidFallback) {
+          matched.set(a.key, pidFallback);
+          used.add(pidFallback.key);
+          continue;
+        }
+        const rootOfParent = this.rootSessionKey(s.parent);
+        const parentSess = this.findSessionExactOrShort(s.parent);
+        const rootParentSess = rootOfParent !== s.parent ? this.findSessionExactOrShort(rootOfParent) : parentSess;
+        const parentOwnedBySamePid = Boolean(
+          pid &&
+            (pidSess?.key === s.parent ||
+              pidSess?.key === rootOfParent ||
+              (parentSess?.pid === pid && (!h || harnessId(parentSess.harness) === h)) ||
+              (rootParentSess?.pid === pid && (!h || harnessId(rootParentSess.harness) === h))),
+        );
+        if (parentOwnedBySamePid) {
+          if (validPid && (validPid.key === s.parent || validPid.key === rootOfParent)) {
+            matched.set(a.key, validPid);
+            used.add(validPid.key);
+          } else {
+            explicitHintMiss.add(a.key);
+          }
+          continue;
+        }
+        const parentBlockedByClear =
+          clearedSessions?.get(a.key)?.prevSessionKey === s.parent ||
+          clearedSessions?.get(a.key)?.prevSessionKey === rootOfParent ||
+          Boolean(parentSess && isBlockedByClear(a, parentSess)) ||
+          Boolean(rootParentSess && isBlockedByClear(a, rootParentSess));
+        if (parentBlockedByClear) {
+          explicitHintMiss.add(a.key);
+          continue;
+        }
       }
       if (!used.has(s.key)) {
         // When `hints` points to an older session (e.g. a stale startup `--resume` argv pin after
@@ -3345,7 +3421,8 @@ export class UnifloAdapter {
     if (fromMem) return fromMem;
     const cached =
       this.sessions.find((s) => s.key === sessionKey)?.source ??
-      this.named.get(sessionKey)?.source;
+      this.named.get(sessionKey)?.source ??
+      this.subSessionsByKey.get(sessionKey)?.source;
     if (typeof cached === "string" && cached.trim()) {
       const trimmed = cached.trim();
       this.sourcePathCache.set(sessionKey, trimmed);
@@ -3784,7 +3861,7 @@ export class UnifloAdapter {
 
   /** Direct children of a session, newest first. */
   async children(parentKey: string): Promise<SubSession[]> {
-    if (this.live && this.subSessionsLoaded) {
+    if (this.live && this.subSessionsLoaded && !this.subSessionsTruncated && this.lastSubRefreshAt > 0) {
       const direct = this.childByParent.get(parentKey);
       if (!direct || direct.size === 0) return [];
       const rows: UnifloSession[] = [];

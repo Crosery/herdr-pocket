@@ -655,37 +655,41 @@ const SpacePreviewCard = memo(function SpacePreviewCard(props: SpacePreviewCardP
 
       <div className="bhub-card-actions">
         {space.pages.length > 0 ? (
-          <BrowserTabIndexStrip
-            pages={space.pages}
-            maxVisible={6}
-            aiWorking={isWorking || isHandoff}
-            compact
-            className="bhub-card-page-strip"
-            ariaLabel={`${space.name} 标签页`}
-            onSelectPage={() => onOpen(entry)}
-          />
+          <div className="bhub-card-actions-meta">
+            <BrowserTabIndexStrip
+              pages={space.pages}
+              maxVisible={6}
+              aiWorking={isWorking || isHandoff}
+              compact
+              className="bhub-card-page-strip"
+              ariaLabel={`${space.name} 标签页`}
+              onSelectPage={() => onOpen(entry)}
+            />
+          </div>
         ) : null}
-        <button
-          type="button"
-          className="bhub-quick-btn"
-          title="在当前工作区右侧分屏打开"
-          onClick={() => onSplitOpen(entry)}
-        >
-          <Columns2 size={12} />
-          <span>分屏</span>
-        </button>
-        {canDelete ? (
+        <div className="bhub-card-actions-btns">
           <button
             type="button"
-            className="bhub-quick-btn is-danger"
-            aria-label={`删除空间 ${space.name}`}
-            title="删除空间"
-            disabled={closing}
-            onClick={() => onCloseSpace(entry)}
+            className="bhub-quick-btn"
+            title="在当前工作区右侧分屏打开"
+            onClick={() => onSplitOpen(entry)}
           >
-            <Trash2 size={12} />
+            <Columns2 size={12} />
+            <span>分屏</span>
           </button>
-        ) : null}
+          {canDelete ? (
+            <button
+              type="button"
+              className="bhub-quick-btn is-danger"
+              aria-label={`删除空间 ${space.name}`}
+              title="删除空间"
+              disabled={closing}
+              onClick={() => onCloseSpace(entry)}
+            >
+              <Trash2 size={12} />
+            </button>
+          ) : null}
+        </div>
       </div>
     </article>
   );

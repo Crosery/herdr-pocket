@@ -41,6 +41,7 @@ pub const PTY_READER_BUF_CAPACITY: usize = 256 * 1024;
 pub const PTY_WRITER_BUF_CAPACITY: usize = 64 * 1024;
 pub const PTY_COALESCE_CAP_BYTES: usize = 256 * 1024;
 pub const MAX_HELLO_LINE_BYTES: usize = 64 * 1024;
+const MAX_FRAMED_PAYLOAD_BYTES: usize = 64 * 1024 * 1024;
 pub const HELLO_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(5);
 /// Minimum interval between forwarding consecutive pure OSC-0/1/2 title-only spinner chunks.
 pub(crate) const OSC_ONLY_TITLE_MIN_INTERVAL: Duration = Duration::from_millis(1_000);
@@ -101,14 +102,68 @@ pub(crate) fn is_pure_osc_title_chunk(chunk: &[u8]) -> bool {
 }
 
 /// Per-channel state throttling consecutive pure OSC-0/1/2 title-only chunks to at most once
-/// per `OSC_ONLY_TITLE_MIN_INTERVAL` unless terminal dimensions changed.
-#[derive(Debug, Default, Clone, Copy)]
+/// per `OSC_ONLY_TITLE_MIN_INTERVAL` unless terminal dimensions changed, while buffering the
+/// latest suppressed pure-OSC title for trailing-edge delivery so final titles (e.g. `✓ Done`)
+/// are never dropped when output goes idle, transitions to non-OSC bytes, or closes.
+#[derive(Debug, Default, Clone)]
 pub(crate) struct OscTitleThrottleState {
     last_osc_emit_at: Option<Instant>,
     last_dims: Option<(u16, u16)>,
+    pending_osc_title: Option<Vec<u8>>,
 }
 
 impl OscTitleThrottleState {
+    /// Filters an outgoing PTY payload through leading+trailing pure-OSC title throttling.
+    ///
+    /// - Pure OSC-0/1/2 chunk inside `min_interval` (unchanged dims): suppressed for now and
+    ///   buffered in `pending_osc_title` (superseding any earlier suppressed spinner title).
+    /// - Pure OSC-0/1/2 chunk after `min_interval` or on dimension change: emitted immediately
+    ///   and clears any superseded `pending_osc_title`.
+    /// - Non-OSC chunk (visible text, CSI, mixed OSC + text): emitted immediately; any buffered
+    ///   `pending_osc_title` is prepended right before `chunk` to preserve exact VT byte order.
+    /// - Empty chunk: returned untouched without disturbing `pending_osc_title`.
+    pub(crate) fn process_chunk(
+        &mut self,
+        chunk: Vec<u8>,
+        dims: Option<(u16, u16)>,
+        now: Instant,
+        min_interval: Duration,
+    ) -> Option<Vec<u8>> {
+        if chunk.is_empty() {
+            if dims.is_some() {
+                self.last_dims = dims;
+            }
+            return Some(chunk);
+        }
+        let dims_changed = dims.is_some() && dims != self.last_dims;
+        if is_pure_osc_title_chunk(&chunk) {
+            if !dims_changed {
+                if let Some(last) = self.last_osc_emit_at {
+                    if now.saturating_duration_since(last) < min_interval {
+                        self.pending_osc_title = Some(chunk);
+                        return None;
+                    }
+                }
+            }
+            self.pending_osc_title = None;
+            self.last_osc_emit_at = Some(now);
+            if dims.is_some() {
+                self.last_dims = dims;
+            }
+            return Some(chunk);
+        }
+        if dims.is_some() {
+            self.last_dims = dims;
+        }
+        if let Some(mut pending) = self.pending_osc_title.take() {
+            pending.extend_from_slice(&chunk);
+            self.last_osc_emit_at = Some(self.last_osc_emit_at.map_or(now, |prev| prev.max(now)));
+            return Some(pending);
+        }
+        Some(chunk)
+    }
+
+    #[cfg(test)]
     pub(crate) fn should_emit(
         &mut self,
         chunk: &[u8],
@@ -116,25 +171,156 @@ impl OscTitleThrottleState {
         now: Instant,
         min_interval: Duration,
     ) -> bool {
-        let dims_changed = dims.is_some() && dims != self.last_dims;
-        if is_pure_osc_title_chunk(chunk) {
-            if !dims_changed {
-                if let Some(last) = self.last_osc_emit_at {
-                    if now.saturating_duration_since(last) < min_interval {
-                        return false;
-                    }
+        self.process_chunk(chunk.to_vec(), dims, now, min_interval)
+            .is_some()
+    }
+
+    pub(crate) fn has_pending(&self) -> bool {
+        self.pending_osc_title.is_some()
+    }
+
+    pub(crate) fn next_flush_deadline(&self, min_interval: Duration) -> Option<Instant> {
+        self.pending_osc_title.as_ref()?;
+        match self.last_osc_emit_at {
+            Some(last) => last.checked_add(min_interval),
+            None => Some(Instant::now()),
+        }
+    }
+
+    pub(crate) fn flush_if_due(&mut self, now: Instant, min_interval: Duration) -> Option<Vec<u8>> {
+        self.pending_osc_title.as_ref()?;
+        let is_due = match self.last_osc_emit_at {
+            None => true,
+            Some(last) => now.saturating_duration_since(last) >= min_interval,
+        };
+        if is_due {
+            self.last_osc_emit_at = Some(now);
+            self.pending_osc_title.take()
+        } else {
+            None
+        }
+    }
+
+    pub(crate) fn take_pending(&mut self) -> Option<Vec<u8>> {
+        self.pending_osc_title.take()
+    }
+}
+
+/// Multi-channel manager for pure OSC-0/1/2 title throttling with O(1) idle checks and
+/// trailing-edge deadline tracking across all active PTY channels.
+#[derive(Debug, Default)]
+pub(crate) struct OscTitleThrottleBook {
+    by_channel: HashMap<u32, OscTitleThrottleState>,
+    pending_channels: usize,
+}
+
+impl OscTitleThrottleBook {
+    pub(crate) fn has_pending(&self) -> bool {
+        self.pending_channels > 0
+    }
+
+    pub(crate) fn process_chunk(
+        &mut self,
+        channel: u32,
+        chunk: Vec<u8>,
+        dims: Option<(u16, u16)>,
+        now: Instant,
+        min_interval: Duration,
+    ) -> Option<Vec<u8>> {
+        let entry = self.by_channel.entry(channel).or_default();
+        let was_pending = entry.has_pending();
+        let out = entry.process_chunk(chunk, dims, now, min_interval);
+        let is_pending = entry.has_pending();
+        if !was_pending && is_pending {
+            self.pending_channels += 1;
+        } else if was_pending && !is_pending {
+            self.pending_channels = self.pending_channels.saturating_sub(1);
+        }
+        out
+    }
+
+    /// Flushes all channels whose buffered `pending_osc_title` is due by `now` and returns
+    /// `(due_flushes, earliest_remaining_deadline)`.
+    pub(crate) fn flush_due_and_next_deadline(
+        &mut self,
+        now: Instant,
+        min_interval: Duration,
+    ) -> (Vec<(u32, Vec<u8>)>, Option<Instant>) {
+        if self.pending_channels == 0 {
+            return (Vec::new(), None);
+        }
+        let mut due = Vec::new();
+        let mut earliest: Option<Instant> = None;
+        for (&ch, state) in self.by_channel.iter_mut() {
+            if !state.has_pending() {
+                continue;
+            }
+            if let Some(bytes) = state.flush_if_due(now, min_interval) {
+                self.pending_channels = self.pending_channels.saturating_sub(1);
+                due.push((ch, bytes));
+            } else if let Some(dl) = state.next_flush_deadline(min_interval) {
+                earliest = Some(earliest.map_or(dl, |cur| cur.min(dl)));
+            }
+        }
+        (due, earliest)
+    }
+
+    pub(crate) fn remove_channel(&mut self, channel: u32) -> Option<Vec<u8>> {
+        let mut state = self.by_channel.remove(&channel)?;
+        let pending = state.take_pending();
+        if pending.is_some() {
+            self.pending_channels = self.pending_channels.saturating_sub(1);
+        }
+        pending
+    }
+
+    pub(crate) fn drain_all_pending(&mut self) -> Vec<(u32, Vec<u8>)> {
+        self.pending_channels = 0;
+        let mut out = Vec::new();
+        for (ch, mut state) in self.by_channel.drain() {
+            if let Some(bytes) = state.take_pending() {
+                out.push((ch, bytes));
+            }
+        }
+        out
+    }
+}
+
+/// Receives the next framed item from `rx`, flushing any due trailing-edge pure-OSC titles
+/// before blocking and on idle `recv_timeout` expiry. Returns `None` once `rx` disconnects
+/// (after all queued items are drained) or if `on_due` returns `false`.
+pub(crate) fn recv_next_with_osc_flush<T, F>(
+    rx: &mpsc::Receiver<T>,
+    osc_throttles: &mut OscTitleThrottleBook,
+    min_interval: Duration,
+    mut on_due: F,
+) -> Option<T>
+where
+    F: FnMut(Vec<(u32, Vec<u8>)>, &mut OscTitleThrottleBook) -> bool,
+{
+    loop {
+        let next_deadline = if osc_throttles.has_pending() {
+            let (due, next_dl) =
+                osc_throttles.flush_due_and_next_deadline(Instant::now(), min_interval);
+            if !due.is_empty() && !on_due(due, osc_throttles) {
+                return None;
+            }
+            next_dl
+        } else {
+            None
+        };
+
+        match next_deadline {
+            Some(deadline) => {
+                let wait = deadline.saturating_duration_since(Instant::now());
+                match rx.recv_timeout(wait) {
+                    Ok(item) => return Some(item),
+                    Err(mpsc::RecvTimeoutError::Timeout) => continue,
+                    Err(mpsc::RecvTimeoutError::Disconnected) => return None,
                 }
             }
-            self.last_osc_emit_at = Some(now);
-            if dims.is_some() {
-                self.last_dims = dims;
-            }
-            return true;
+            None => return rx.recv().ok(),
         }
-        if dims.is_some() {
-            self.last_dims = dims;
-        }
-        true
     }
 }
 
@@ -966,6 +1152,28 @@ fn spawn_events_subscriber(sub_handle: Arc<ClientHandle>, delay: Option<Duration
         });
 }
 
+fn emit_local_term_data(
+    app: &AppHandle,
+    id: String,
+    bytes: Vec<u8>,
+    sink: Option<Channel<InvokeResponseBody>>,
+) {
+    if bytes.is_empty() {
+        return;
+    }
+    if let Some(ch) = sink {
+        let _ = ch.send(InvokeResponseBody::Raw(bytes));
+    } else {
+        let _ = app.emit(
+            "local-term://data",
+            DataEvent {
+                id,
+                data: base64_encode(&bytes),
+            },
+        );
+    }
+}
+
 fn spawn_client(app: &AppHandle) -> Result<Arc<ClientHandle>, String> {
     let hc_bin = crate::find_program_path("hc")
         .ok_or_else(|| "这台电脑没有安装 hc（herdr-core）".to_string())?;
@@ -1065,41 +1273,50 @@ fn spawn_client(app: &AppHandle) -> Result<Arc<ClientHandle>, String> {
         app: app.clone(),
     });
 
+    let (frame_tx, frame_rx) = mpsc::channel::<(u32, u8, Vec<u8>)>();
     let app_clone = app.clone();
     let weak_handle = Arc::downgrade(&handle);
-    let reader_state = Arc::clone(&state);
+    let dispatch_state = Arc::clone(&state);
     thread::Builder::new()
-        .name("hc-framed-reader".into())
+        .name("hc-framed-dispatch".into())
         .spawn(move || {
-            let state = reader_state;
+            let state = dispatch_state;
             let _ = set_current_thread_qos(QosClass::UserInteractive);
-            let mut hdr = [0u8; HEADER_LEN];
             let mut apc_parsers: HashMap<u32, ChannelApcStream> = HashMap::new();
-            let mut osc_throttles: HashMap<u32, OscTitleThrottleState> = HashMap::new();
+            let mut osc_throttles = OscTitleThrottleBook::default();
             let mut events_buf: Vec<u8> = Vec::new();
             let mut events_consumed: usize = 0;
-            loop {
-                if reader.read_exact(&mut hdr).is_err() {
-                    break;
-                }
-                let (channel, kind, len) = decode_header(&hdr);
-                if len > 64 * 1024 * 1024 {
-                    break;
-                }
-                let mut payload = vec![0u8; len];
-                if len > 0 && reader.read_exact(&mut payload).is_err() {
-                    break;
-                }
-                if kind == KIND_DATA && channel != 0 {
-                    // Coalesce consecutive complete DATA frames already sitting in the 256 KiB BufReader
-                    // on the same channel without blocking, reducing Tauri IPC & base64 chatter.
-                    coalesce_buffered_data_frames(
-                        &mut reader,
-                        channel,
-                        &mut payload,
-                        PTY_COALESCE_CAP_BYTES,
-                    );
-                }
+            while let Some((channel, kind, payload)) = recv_next_with_osc_flush(
+                &frame_rx,
+                &mut osc_throttles,
+                OSC_ONLY_TITLE_MIN_INTERVAL,
+                |due, throttles| {
+                    let to_emit: Vec<(String, Vec<u8>, Option<Channel<InvokeResponseBody>>)> = {
+                        let Ok(s) = state.lock() else {
+                            return false;
+                        };
+                        let mut items = Vec::with_capacity(due.len());
+                        for (ch, bytes) in due {
+                            if let Some(att_id) = s.attachments.by_channel.get(&ch).cloned() {
+                                let sink = s
+                                    .attachments
+                                    .by_id
+                                    .get(&att_id)
+                                    .and_then(|att| att.sink.clone());
+                                items.push((att_id, bytes, sink));
+                            } else {
+                                // Channel was detached or replaced before its trailing OSC flush fired.
+                                throttles.remove_channel(ch);
+                            }
+                        }
+                        items
+                    };
+                    for (id, bytes, sink) in to_emit {
+                        emit_local_term_data(&app_clone, id, bytes, sink);
+                    }
+                    true
+                },
+            ) {
                 if channel == 0 {
                     if kind == KIND_DATA {
                         if let Ok(msg) = serde_json::from_slice::<Value>(&payload) {
@@ -1182,6 +1399,7 @@ fn spawn_client(app: &AppHandle) -> Result<Arc<ClientHandle>, String> {
                 }
 
                 let raw_len = payload.len();
+                let mut pending_close_osc: Option<Vec<u8>> = None;
                 let (out_payload, auto_replies) = if kind == KIND_DATA {
                     let parser = apc_parsers.entry(channel).or_default();
                     let res = parser.push_owned(payload);
@@ -1189,14 +1407,14 @@ fn spawn_client(app: &AppHandle) -> Result<Arc<ClientHandle>, String> {
                 } else {
                     if kind == KIND_CLOSE {
                         apc_parsers.remove(&channel);
-                        osc_throttles.remove(&channel);
+                        pending_close_osc = osc_throttles.remove_channel(channel);
                     }
                     (payload, Vec::new())
                 };
 
                 enum Action {
                     EmitData(String, Vec<u8>, Option<Channel<InvokeResponseBody>>),
-                    EmitClose(String, Option<Channel<InvokeResponseBody>>),
+                    EmitClose(String, Option<Vec<u8>>, Option<Channel<InvokeResponseBody>>),
                     None,
                 }
                 // Single mutex acquisition per PTY frame (auto-replies, attachment lookup,
@@ -1251,24 +1469,26 @@ fn spawn_client(app: &AppHandle) -> Result<Arc<ClientHandle>, String> {
                                         &(ack as u32).to_le_bytes(),
                                     );
                                 }
-                                let cur_dims = s.channel_dims.get(&channel).copied();
-                                let should_emit = out_payload.is_empty()
-                                    || osc_throttles.entry(channel).or_default().should_emit(
-                                        &out_payload,
+                                if out_payload.is_empty() {
+                                    Action::None
+                                } else {
+                                    let cur_dims = s.channel_dims.get(&channel).copied();
+                                    match osc_throttles.process_chunk(
+                                        channel,
+                                        out_payload,
                                         cur_dims,
                                         Instant::now(),
                                         OSC_ONLY_TITLE_MIN_INTERVAL,
-                                    );
-                                if should_emit {
-                                    Action::EmitData(att_id, out_payload, sink)
-                                } else {
-                                    Action::None
+                                    ) {
+                                        Some(bytes) => Action::EmitData(att_id, bytes, sink),
+                                        None => Action::None,
+                                    }
                                 }
                             }
                             KIND_CLOSE => {
                                 s.channel_dims.remove(&channel);
                                 if let Some((closed_id, att)) = s.attachments.close_channel(channel) {
-                                    Action::EmitClose(closed_id, att.sink)
+                                    Action::EmitClose(closed_id, pending_close_osc, att.sink)
                                 } else {
                                     Action::None
                                 }
@@ -1292,21 +1512,12 @@ fn spawn_client(app: &AppHandle) -> Result<Arc<ClientHandle>, String> {
 
                 match action {
                     Action::EmitData(id, bytes, sink) => {
-                        if !bytes.is_empty() {
-                            if let Some(ch) = sink {
-                                let _ = ch.send(InvokeResponseBody::Raw(bytes));
-                            } else {
-                                let _ = app_clone.emit(
-                                    "local-term://data",
-                                    DataEvent {
-                                        id,
-                                        data: base64_encode(&bytes),
-                                    },
-                                );
-                            }
-                        }
+                        emit_local_term_data(&app_clone, id, bytes, sink);
                     }
-                    Action::EmitClose(id, sink) => {
+                    Action::EmitClose(id, pending_osc, sink) => {
+                        if let Some(bytes) = pending_osc {
+                            emit_local_term_data(&app_clone, id.clone(), bytes, sink.clone());
+                        }
                         if let Some(ch) = sink {
                             let _ = ch.send(InvokeResponseBody::Raw(Vec::new()));
                         }
@@ -1316,9 +1527,21 @@ fn spawn_client(app: &AppHandle) -> Result<Arc<ClientHandle>, String> {
                 }
             }
 
-            let (closed_entries, child_to_reap) = {
+            let pending_on_exit = osc_throttles.drain_all_pending();
+            let (final_osc_emits, closed_entries, child_to_reap) = {
                 if let Ok(mut s) = state.lock() {
                     s.alive = false;
+                    let mut final_emits = Vec::with_capacity(pending_on_exit.len());
+                    for (ch, bytes) in pending_on_exit {
+                        if let Some(att_id) = s.attachments.by_channel.get(&ch).cloned() {
+                            let sink = s
+                                .attachments
+                                .by_id
+                                .get(&att_id)
+                                .and_then(|att| att.sink.clone());
+                            final_emits.push((att_id, bytes, sink));
+                        }
+                    }
                     for (_, target) in s.replies.drain() {
                         let ReplyTarget::Channel0(tx) = target;
                         let _ = tx.send(Err(RpcErr {
@@ -1333,11 +1556,14 @@ fn spawn_client(app: &AppHandle) -> Result<Arc<ClientHandle>, String> {
                     s.channel_dims.clear();
                     let _ = s.warm_pool.drain_all();
                     s.warm_refilling = false;
-                    (s.attachments.clear_and_drain(), s.child.take())
+                    (final_emits, s.attachments.clear_and_drain(), s.child.take())
                 } else {
-                    (Vec::new(), None)
+                    (Vec::new(), Vec::new(), None)
                 }
             };
+            for (id, bytes, sink) in final_osc_emits {
+                emit_local_term_data(&app_clone, id, bytes, sink);
+            }
             for (id, sink) in closed_entries {
                 if let Some(ch) = sink {
                     let _ = ch.send(InvokeResponseBody::Raw(Vec::new()));
@@ -1353,6 +1579,43 @@ fn spawn_client(app: &AppHandle) -> Result<Arc<ClientHandle>, String> {
             }
             if let Some(c) = child_to_reap {
                 kill_and_reap_child(c);
+            }
+        })
+        .map_err(|e| {
+            teardown_client_state(&state);
+            format!("无法创建 hc 分发线程: {e}")
+        })?;
+
+    thread::Builder::new()
+        .name("hc-framed-reader".into())
+        .spawn(move || {
+            let _ = set_current_thread_qos(QosClass::UserInteractive);
+            let mut hdr = [0u8; HEADER_LEN];
+            loop {
+                if reader.read_exact(&mut hdr).is_err() {
+                    break;
+                }
+                let (channel, kind, len) = decode_header(&hdr);
+                if len > MAX_FRAMED_PAYLOAD_BYTES {
+                    break;
+                }
+                let mut payload = vec![0u8; len];
+                if len > 0 && reader.read_exact(&mut payload).is_err() {
+                    break;
+                }
+                if kind == KIND_DATA && channel != 0 {
+                    // Coalesce consecutive complete DATA frames already sitting in the 256 KiB BufReader
+                    // on the same channel without blocking, reducing Tauri IPC & base64 chatter.
+                    coalesce_buffered_data_frames(
+                        &mut reader,
+                        channel,
+                        &mut payload,
+                        PTY_COALESCE_CAP_BYTES,
+                    );
+                }
+                if frame_tx.send((channel, kind, payload)).is_err() {
+                    break;
+                }
             }
         })
         .map_err(|e| {
@@ -5304,5 +5567,573 @@ mod tests {
             t0 + Duration::from_millis(1_550),
             OSC_ONLY_TITLE_MIN_INTERVAL,
         ));
+    }
+
+    #[test]
+    fn osc_title_throttle_trailing_edge_flushes_final_done_title_after_burst() {
+        use super::{OscTitleThrottleState, OSC_ONLY_TITLE_MIN_INTERVAL};
+        use std::time::{Duration, Instant};
+
+        let mut throttle = OscTitleThrottleState::default();
+        let t0 = Instant::now();
+        let dims = Some((120u16, 36u16));
+        let spinners = [
+            "\x1b]0;⠋ step 1\x07",
+            "\x1b]0;⠙ step 2\x07",
+            "\x1b]0;⠹ step 3\x07",
+            "\x1b]0;⠸ step 4\x07",
+            "\x1b]0;⠼ step 5\x07",
+            "\x1b]0;✓ Done\x07",
+        ];
+
+        let mut emitted: Vec<Vec<u8>> = Vec::new();
+        for (idx, frame) in spinners.iter().enumerate() {
+            let now = t0 + Duration::from_millis((idx as u64) * 80);
+            if let Some(bytes) = throttle.process_chunk(
+                frame.as_bytes().to_vec(),
+                dims,
+                now,
+                OSC_ONLY_TITLE_MIN_INTERVAL,
+            ) {
+                emitted.push(bytes);
+            }
+        }
+
+        // Only the leading spinner emitted immediately; the final `✓ Done` is buffered.
+        assert_eq!(emitted, vec![spinners[0].as_bytes().to_vec()]);
+        assert!(throttle.has_pending());
+        assert_eq!(
+            throttle.next_flush_deadline(OSC_ONLY_TITLE_MIN_INTERVAL),
+            Some(t0 + OSC_ONLY_TITLE_MIN_INTERVAL)
+        );
+
+        // 1ms before window expiry: still buffered, not emitted early.
+        assert_eq!(
+            throttle.flush_if_due(
+                t0 + OSC_ONLY_TITLE_MIN_INTERVAL - Duration::from_millis(1),
+                OSC_ONLY_TITLE_MIN_INTERVAL,
+            ),
+            None
+        );
+        assert!(throttle.has_pending());
+
+        // Exactly at trailing edge (+1000ms): final suppressed `✓ Done` MUST be delivered.
+        let flushed = throttle.flush_if_due(
+            t0 + OSC_ONLY_TITLE_MIN_INTERVAL,
+            OSC_ONLY_TITLE_MIN_INTERVAL,
+        );
+        assert_eq!(flushed, Some("\x1b]0;✓ Done\x07".as_bytes().to_vec()));
+        assert!(!throttle.has_pending());
+        assert_eq!(
+            throttle.next_flush_deadline(OSC_ONLY_TITLE_MIN_INTERVAL),
+            None
+        );
+
+        // No duplicate delivery on subsequent ticks.
+        assert_eq!(
+            throttle.flush_if_due(
+                t0 + Duration::from_millis(1_500),
+                OSC_ONLY_TITLE_MIN_INTERVAL,
+            ),
+            None
+        );
+
+        // A new pure OSC title arriving 200ms after the trailing flush starts a fresh 1s window.
+        assert_eq!(
+            throttle.process_chunk(
+                "\x1b]2;next task\x1b\\".as_bytes().to_vec(),
+                dims,
+                t0 + Duration::from_millis(1_200),
+                OSC_ONLY_TITLE_MIN_INTERVAL,
+            ),
+            None
+        );
+        assert_eq!(
+            throttle.flush_if_due(
+                t0 + Duration::from_millis(1_999),
+                OSC_ONLY_TITLE_MIN_INTERVAL,
+            ),
+            None
+        );
+        assert_eq!(
+            throttle.flush_if_due(
+                t0 + Duration::from_millis(2_000),
+                OSC_ONLY_TITLE_MIN_INTERVAL,
+            ),
+            Some("\x1b]2;next task\x1b\\".as_bytes().to_vec())
+        );
+    }
+
+    #[test]
+    fn osc_title_throttle_flushes_pending_before_non_osc_and_resets_cleanly() {
+        use super::{OscTitleThrottleState, OSC_ONLY_TITLE_MIN_INTERVAL};
+        use std::time::{Duration, Instant};
+
+        let mut throttle = OscTitleThrottleState::default();
+        let t0 = Instant::now();
+        let dims = Some((100u16, 30u16));
+
+        // 1. Emit leading spinner, then suppress intermediate + final `✓ Done`.
+        assert_eq!(
+            throttle.process_chunk(
+                "\x1b]0;⠋ working\x07".as_bytes().to_vec(),
+                dims,
+                t0,
+                OSC_ONLY_TITLE_MIN_INTERVAL,
+            ),
+            Some("\x1b]0;⠋ working\x07".as_bytes().to_vec())
+        );
+        assert_eq!(
+            throttle.process_chunk(
+                "\x1b]0;⠙ working\x07".as_bytes().to_vec(),
+                dims,
+                t0 + Duration::from_millis(80),
+                OSC_ONLY_TITLE_MIN_INTERVAL,
+            ),
+            None
+        );
+        assert_eq!(
+            throttle.process_chunk(
+                "\x1b]0;✓ Done\x07".as_bytes().to_vec(),
+                dims,
+                t0 + Duration::from_millis(160),
+                OSC_ONLY_TITLE_MIN_INTERVAL,
+            ),
+            None
+        );
+        assert!(throttle.has_pending());
+
+        // 2. Empty payload must not disturb or prematurely drop pending title.
+        assert_eq!(
+            throttle.process_chunk(
+                Vec::new(),
+                dims,
+                t0 + Duration::from_millis(180),
+                OSC_ONLY_TITLE_MIN_INTERVAL,
+            ),
+            Some(Vec::new())
+        );
+        assert!(throttle.has_pending());
+
+        // 3. Subsequent non-OSC output MUST flush pending `✓ Done` right BEFORE the output bytes.
+        let combined = throttle.process_chunk(
+            b"All tests passed\r\n".to_vec(),
+            dims,
+            t0 + Duration::from_millis(200),
+            OSC_ONLY_TITLE_MIN_INTERVAL,
+        );
+        assert_eq!(
+            combined,
+            Some("\x1b]0;✓ Done\x07All tests passed\r\n".as_bytes().to_vec())
+        );
+        assert!(!throttle.has_pending());
+        assert_eq!(
+            throttle.flush_if_due(
+                t0 + Duration::from_secs(5),
+                OSC_ONLY_TITLE_MIN_INTERVAL,
+            ),
+            None,
+            "pending title already flushed with non-OSC chunk must not emit twice"
+        );
+
+        // 4. Subsequent pure non-OSC passes through untouched without duplicate OSC bytes.
+        assert_eq!(
+            throttle.process_chunk(
+                b"$ ".to_vec(),
+                dims,
+                t0 + Duration::from_millis(250),
+                OSC_ONLY_TITLE_MIN_INTERVAL,
+            ),
+            Some(b"$ ".to_vec())
+        );
+
+        // 5. Mixed OSC + visible output after a buffered pure OSC preserves exact VT order.
+        assert_eq!(
+            throttle.process_chunk(
+                "\x1b]0;✓ Done\x07".as_bytes().to_vec(),
+                dims,
+                t0 + Duration::from_millis(300),
+                OSC_ONLY_TITLE_MIN_INTERVAL,
+            ),
+            None
+        );
+        assert_eq!(
+            throttle.process_chunk(
+                "\x1b]0;zsh\x07prompt$ ".as_bytes().to_vec(),
+                dims,
+                t0 + Duration::from_millis(350),
+                OSC_ONLY_TITLE_MIN_INTERVAL,
+            ),
+            Some("\x1b]0;✓ Done\x07\x1b]0;zsh\x07prompt$ ".as_bytes().to_vec())
+        );
+        assert!(!throttle.has_pending());
+
+        // 6. Dimension change supersedes any buffered stale spinner title immediately.
+        assert_eq!(
+            throttle.process_chunk(
+                "\x1b]0;⠹ stale\x07".as_bytes().to_vec(),
+                dims,
+                t0 + Duration::from_millis(400),
+                OSC_ONLY_TITLE_MIN_INTERVAL,
+            ),
+            None
+        );
+        assert!(throttle.has_pending());
+        let resized = Some((140u16, 42u16));
+        assert_eq!(
+            throttle.process_chunk(
+                "\x1b]0;✓ Resized\x07".as_bytes().to_vec(),
+                resized,
+                t0 + Duration::from_millis(450),
+                OSC_ONLY_TITLE_MIN_INTERVAL,
+            ),
+            Some("\x1b]0;✓ Resized\x07".as_bytes().to_vec())
+        );
+        assert!(!throttle.has_pending());
+    }
+
+    #[test]
+    fn osc_title_throttle_book_flushes_on_due_channel_close_and_reader_exit() {
+        use super::{OscTitleThrottleBook, OSC_ONLY_TITLE_MIN_INTERVAL};
+        use std::time::{Duration, Instant};
+
+        let mut book = OscTitleThrottleBook::default();
+        let t0 = Instant::now();
+        let dims = Some((120u16, 36u16));
+
+        // Channel 1: emits leading at t0, buffers `✓ Done 1` at t0+100ms -> due at t0+1000ms.
+        assert!(book
+            .process_chunk(1, "\x1b]0;⠋ 1\x07".into(), dims, t0, OSC_ONLY_TITLE_MIN_INTERVAL)
+            .is_some());
+        assert!(book
+            .process_chunk(
+                1,
+                "\x1b]0;✓ Done 1\x07".into(),
+                dims,
+                t0 + Duration::from_millis(100),
+                OSC_ONLY_TITLE_MIN_INTERVAL,
+            )
+            .is_none());
+
+        // Channel 2: emits leading at t0+400ms, buffers `✓ Done 2` at t0+500ms -> due at t0+1400ms.
+        assert!(book
+            .process_chunk(
+                2,
+                "\x1b]0;⠋ 2\x07".into(),
+                dims,
+                t0 + Duration::from_millis(400),
+                OSC_ONLY_TITLE_MIN_INTERVAL,
+            )
+            .is_some());
+        assert!(book
+            .process_chunk(
+                2,
+                "\x1b]0;✓ Done 2\x07".into(),
+                dims,
+                t0 + Duration::from_millis(500),
+                OSC_ONLY_TITLE_MIN_INTERVAL,
+            )
+            .is_none());
+
+        // Channel 3: emits leading at t0+600ms, buffers `✓ Done 3` at t0+650ms.
+        assert!(book
+            .process_chunk(
+                3,
+                "\x1b]0;⠋ 3\x07".into(),
+                dims,
+                t0 + Duration::from_millis(600),
+                OSC_ONLY_TITLE_MIN_INTERVAL,
+            )
+            .is_some());
+        assert!(book
+            .process_chunk(
+                3,
+                "\x1b]0;✓ Done 3\x07".into(),
+                dims,
+                t0 + Duration::from_millis(650),
+                OSC_ONLY_TITLE_MIN_INTERVAL,
+            )
+            .is_none());
+        assert!(book.has_pending());
+
+        // Channel 3 closes early -> remove_channel MUST return its buffered final title!
+        assert_eq!(
+            book.remove_channel(3),
+            Some("\x1b]0;✓ Done 3\x07".as_bytes().to_vec())
+        );
+
+        // At t0+1000ms: Channel 1 flushes; Channel 2 remains scheduled for t0+1400ms.
+        let (due_1, next_dl_1) = book.flush_due_and_next_deadline(
+            t0 + Duration::from_millis(1_000),
+            OSC_ONLY_TITLE_MIN_INTERVAL,
+        );
+        assert_eq!(due_1, vec![(1, "\x1b]0;✓ Done 1\x07".as_bytes().to_vec())]);
+        assert_eq!(next_dl_1, Some(t0 + Duration::from_millis(1_400)));
+        assert!(book.has_pending());
+
+        // Simulate PTY reader EOF before t0+1400ms -> drain_all_pending flushes Channel 2!
+        let drained = book.drain_all_pending();
+        assert_eq!(drained, vec![(2, "\x1b]0;✓ Done 2\x07".as_bytes().to_vec())]);
+        assert!(!book.has_pending());
+        let (due_empty, next_empty) = book.flush_due_and_next_deadline(
+            t0 + Duration::from_secs(10),
+            OSC_ONLY_TITLE_MIN_INTERVAL,
+        );
+        assert!(due_empty.is_empty());
+        assert_eq!(next_empty, None);
+    }
+
+    #[test]
+    fn recv_next_with_osc_flush_delivers_final_title_on_idle_timeout_flood_and_eof() {
+        use super::{recv_next_with_osc_flush, OscTitleThrottleBook};
+        use std::sync::mpsc;
+        use std::thread;
+        use std::time::{Duration, Instant};
+
+        let test_interval = Duration::from_millis(45);
+
+        // Scenario A: idle pipe — command finishes within window and sends NO more bytes.
+        {
+            let (tx, rx) = mpsc::channel::<(u32, Vec<u8>)>();
+            let (done_tx, done_rx) = mpsc::channel::<Vec<u8>>();
+            let producer = thread::spawn(move || {
+                tx.send((1, "\x1b]0;⠋ compiling\x07".into())).unwrap();
+                tx.send((1, "\x1b]0;⠙ compiling\x07".into())).unwrap();
+                tx.send((1, "\x1b]0;✓ Done\x07".into())).unwrap();
+                // Stay completely silent while holding `tx` open until consumer flushes!
+                let flushed = done_rx.recv_timeout(Duration::from_secs(2));
+                assert_eq!(flushed.ok(), Some("\x1b]0;✓ Done\x07".as_bytes().to_vec()));
+                drop(tx);
+            });
+
+            let mut book = OscTitleThrottleBook::default();
+            let mut delivered: Vec<Vec<u8>> = Vec::new();
+            while let Some((ch, payload)) =
+                recv_next_with_osc_flush(&rx, &mut book, test_interval, |due, _| {
+                    for (_ch, bytes) in due {
+                        let _ = done_tx.send(bytes.clone());
+                        delivered.push(bytes);
+                    }
+                    true
+                })
+            {
+                if let Some(bytes) = book.process_chunk(
+                    ch,
+                    payload,
+                    Some((120, 36)),
+                    Instant::now(),
+                    test_interval,
+                ) {
+                    delivered.push(bytes);
+                }
+            }
+            producer.join().unwrap();
+            assert_eq!(
+                delivered,
+                vec![
+                    "\x1b]0;⠋ compiling\x07".as_bytes().to_vec(),
+                    "\x1b]0;✓ Done\x07".as_bytes().to_vec(),
+                ]
+            );
+        }
+
+        // Scenario B: cross-channel flood — Channel 2 streams continuously while Channel 1 is idle.
+        {
+            let (tx, rx) = mpsc::channel::<(u32, Vec<u8>)>();
+            let producer = thread::spawn(move || {
+                tx.send((1, "\x1b]0;⠋ tab1\x07".into())).unwrap();
+                tx.send((1, "\x1b]0;✓ Tab1 Done\x07".into())).unwrap();
+                let start = Instant::now();
+                let mut seq = 0u32;
+                while start.elapsed() < Duration::from_millis(120) {
+                    tx.send((2, format!("log-{seq}\n").into_bytes())).unwrap();
+                    seq += 1;
+                    thread::sleep(Duration::from_millis(2));
+                }
+            });
+
+            let mut book = OscTitleThrottleBook::default();
+            let mut ch1_emits: Vec<Vec<u8>> = Vec::new();
+            let mut ch2_count = 0usize;
+            while let Some((ch, payload)) =
+                recv_next_with_osc_flush(&rx, &mut book, test_interval, |due, _| {
+                    for (due_ch, bytes) in due {
+                        if due_ch == 1 {
+                            ch1_emits.push(bytes);
+                        }
+                    }
+                    true
+                })
+            {
+                if let Some(bytes) = book.process_chunk(
+                    ch,
+                    payload,
+                    Some((120, 36)),
+                    Instant::now(),
+                    test_interval,
+                ) {
+                    if ch == 1 {
+                        ch1_emits.push(bytes);
+                    } else if ch == 2 {
+                        ch2_count += 1;
+                    }
+                }
+            }
+            producer.join().unwrap();
+            // Channel 1 MUST have flushed DURING the flood without needing EOF drain!
+            assert!(!book.has_pending(), "Channel 1 must flush during active flood without starvation");
+            assert_eq!(
+                ch1_emits,
+                vec![
+                    "\x1b]0;⠋ tab1\x07".as_bytes().to_vec(),
+                    "\x1b]0;✓ Tab1 Done\x07".as_bytes().to_vec(),
+                ]
+            );
+            assert!(ch2_count >= 10, "Channel 2 flood frames must all be delivered");
+        }
+
+        // Scenario C: immediate disconnect/EOF before throttle window elapses.
+        {
+            let (tx, rx) = mpsc::channel::<(u32, Vec<u8>)>();
+            tx.send((7, "\x1b]0;⠋ quick\x07".into())).unwrap();
+            tx.send((7, "\x1b]0;✓ Quick Done\x07".into())).unwrap();
+            drop(tx);
+
+            let long_interval = Duration::from_secs(5);
+            let started = Instant::now();
+            let mut book = OscTitleThrottleBook::default();
+            let mut emitted: Vec<Vec<u8>> = Vec::new();
+            while let Some((ch, payload)) =
+                recv_next_with_osc_flush(&rx, &mut book, long_interval, |due, _| {
+                    for (_ch, bytes) in due {
+                        emitted.push(bytes);
+                    }
+                    true
+                })
+            {
+                if let Some(bytes) = book.process_chunk(
+                    ch,
+                    payload,
+                    Some((80, 24)),
+                    Instant::now(),
+                    long_interval,
+                ) {
+                    emitted.push(bytes);
+                }
+            }
+            for (_ch, bytes) in book.drain_all_pending() {
+                emitted.push(bytes);
+            }
+            assert!(
+                started.elapsed() < Duration::from_secs(1),
+                "EOF disconnect must not stall waiting for the 5s throttle window"
+            );
+            assert_eq!(
+                emitted,
+                vec![
+                    "\x1b]0;⠋ quick\x07".as_bytes().to_vec(),
+                    "\x1b]0;✓ Quick Done\x07".as_bytes().to_vec(),
+                ]
+            );
+        }
+    }
+
+    #[test]
+    fn osc_title_throttle_book_survives_high_frequency_multichannel_burst_stress() {
+        use super::{OscTitleThrottleBook, OSC_ONLY_TITLE_MIN_INTERVAL};
+        use std::collections::HashMap;
+        use std::time::{Duration, Instant};
+
+        const CHANNELS: u32 = 16;
+        const FRAMES_PER_CHANNEL: u64 = 1_000;
+        let mut book = OscTitleThrottleBook::default();
+        let t0 = Instant::now();
+        let dims = Some((120u16, 36u16));
+        let mut emitted_by_ch: HashMap<u32, Vec<Vec<u8>>> = HashMap::new();
+        let mut expected_non_osc: HashMap<u32, Vec<u8>> = HashMap::new();
+        let mut total_emits = 0usize;
+
+        // 16 channels × 1,000 rapid frames (every 5ms = 200Hz per channel = 5s simulated)
+        // with interleaved non-OSC markers and a unique final `✓ Done #{ch}` title on every channel.
+        for step in 0..FRAMES_PER_CHANNEL {
+            let now = t0 + Duration::from_millis(step * 5);
+            let (due, _) = book.flush_due_and_next_deadline(now, OSC_ONLY_TITLE_MIN_INTERVAL);
+            for (ch, bytes) in due {
+                emitted_by_ch.entry(ch).or_default().push(bytes);
+                total_emits += 1;
+            }
+            for ch in 1..=CHANNELS {
+                let payload = if step == FRAMES_PER_CHANNEL - 1 {
+                    if ch % 2 == 0 {
+                        format!("\x1b]2;✓ Done #{ch}\x1b\\").into_bytes()
+                    } else {
+                        format!("\x1b]0;✓ Done #{ch}\x07").into_bytes()
+                    }
+                } else if step % 250 == 125 {
+                    let marker = format!("DATA:{ch}:{step}\n").into_bytes();
+                    expected_non_osc
+                        .entry(ch)
+                        .or_default()
+                        .extend_from_slice(&marker);
+                    marker
+                } else {
+                    format!("\x1b]0;⠋ ch{ch}-{step}\x07").into_bytes()
+                };
+
+                if let Some(out) =
+                    book.process_chunk(ch, payload, dims, now, OSC_ONLY_TITLE_MIN_INTERVAL)
+                {
+                    emitted_by_ch.entry(ch).or_default().push(out);
+                    total_emits += 1;
+                }
+            }
+        }
+
+        // Advance past the final throttle window so all remaining trailing titles flush.
+        let final_now = t0 + Duration::from_millis(FRAMES_PER_CHANNEL * 5) + OSC_ONLY_TITLE_MIN_INTERVAL;
+        let (due_final, next_dl) =
+            book.flush_due_and_next_deadline(final_now, OSC_ONLY_TITLE_MIN_INTERVAL);
+        for (ch, bytes) in due_final {
+            emitted_by_ch.entry(ch).or_default().push(bytes);
+            total_emits += 1;
+        }
+        assert!(!book.has_pending());
+        assert_eq!(next_dl, None);
+
+        // Coalescing ratio: 16,000 input frames MUST collapse to a tiny fraction (< 500 emits).
+        assert!(
+            total_emits < 500,
+            "expected aggressive spinner coalescing across 16,000 frames, got {total_emits} emits"
+        );
+
+        // Every single channel MUST end on its exact final `✓ Done #{ch}` title and retain all non-OSC bytes.
+        for ch in 1..=CHANNELS {
+            let chunks = emitted_by_ch
+                .get(&ch)
+                .expect("every channel must emit at least once");
+            let expected_final = if ch % 2 == 0 {
+                format!("\x1b]2;✓ Done #{ch}\x1b\\").into_bytes()
+            } else {
+                format!("\x1b]0;✓ Done #{ch}\x07").into_bytes()
+            };
+            let last_chunk = chunks.last().unwrap();
+            assert!(
+                last_chunk.ends_with(&expected_final),
+                "channel {ch} final title lost; last chunk was {:?}",
+                String::from_utf8_lossy(last_chunk)
+            );
+
+            let stream: Vec<u8> = chunks.iter().flat_map(|c| c.iter().copied()).collect();
+            let stream_str = String::from_utf8_lossy(&stream);
+            let non_osc_only: String = stream_str
+                .lines()
+                .filter_map(|line| line.find("DATA:").map(|idx| format!("{}\n", &line[idx..])))
+                .collect();
+            let expected_str = String::from_utf8(expected_non_osc.remove(&ch).unwrap()).unwrap();
+            assert_eq!(
+                non_osc_only, expected_str,
+                "channel {ch} dropped or reordered non-OSC bytes"
+            );
+        }
     }
 }

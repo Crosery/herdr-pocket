@@ -144,7 +144,11 @@ html[data-kb-open="true"] .mp-shell.is-v3 .assistant-pane-root .composer-card {
   display: flex;
   align-items: center;
   gap: 8px;
-  padding: 10px 14px 6px;
+  padding: calc(var(--safe-top, env(safe-area-inset-top, 0px)) + 10px) 14px 6px;
+}
+
+.mp-shell.has-top-banner .mp-v3-topbar {
+  padding-top: 10px;
 }
 
 .mp-v3-scope-btn {
@@ -194,7 +198,7 @@ html[data-kb-open="true"] .mp-shell.is-v3 .assistant-pane-root .composer-card {
   display: flex;
   flex-direction: column;
   justify-content: flex-start;
-  padding: 58px 14px 16px;
+  padding: calc(var(--safe-top, env(safe-area-inset-top, 0px)) + 58px) 14px calc(var(--safe-bottom, env(safe-area-inset-bottom, 0px)) + 16px);
 }
 
 .mp-v3-host-sheet {

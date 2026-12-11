@@ -79,6 +79,7 @@ import {
   subscribeDesktopShellPageTelemetry,
 } from "./lib/pageTelemetry";
 import { startDesktopPerfTelemetry } from "./lib/perfTelemetry";
+import { dispatchPaneFind, extractSingleLineSelection, isAnyPaneFindOpen } from "./lib/paneFind";
 import { terminalOwnsCtrlK } from "./lib/termKeys";
 import { attachHudToVoiceCall, dismissVoiceMessage, hangupVoiceCall, setVoiceMuted, startVoiceCall, voiceCallStore } from "./lib/voiceCall";
 
@@ -159,6 +160,10 @@ function PocketAppShell() {
   const [tutorialGraceElapsed, setTutorialGraceElapsed] = useState(false);
   const mobileRef = useRef(mobileLayout);
   mobileRef.current = mobileLayout;
+  const tabRef = useRef(tab);
+  tabRef.current = tab;
+  const selectedAgentRef = useRef(selectedAgent);
+  selectedAgentRef.current = selectedAgent;
 
   // Give the relay up to 1200ms after boot to send welcome.tutorialStatus so cleared-cache returning users never flash the tutorial.
   useEffect(() => {
@@ -304,7 +309,7 @@ function PocketAppShell() {
   }, [uiFontFamily]);
 
   useEffect(() => {
-    if (boot !== "ready" || isH5Web()) return;
+    if (boot !== "ready" || isH5Web() || isHarmony()) return;
     return startAutoUpdateChecks();
   }, [boot]);
 
@@ -600,12 +605,40 @@ function PocketAppShell() {
     const onKey = (e: KeyboardEvent) => {
       // The desktop shell has its own shortcuts (shell/shortcuts.ts).
       if (!mobileRef.current) return;
+      const imeBusy = e.isComposing || e.keyCode === 229 || e.key === "Process" || e.key === "Dead";
+      const mod = e.metaKey || e.ctrlKey;
+      const lowerKey = e.key.toLowerCase();
+      if (!imeBusy && mod && !e.altKey && lowerKey === "g" && isAnyPaneFindOpen()) {
+        const dialogUp = Boolean(document.querySelector('[role="dialog"][data-state="open"]'));
+        if (!dialogUp) {
+          e.preventDefault();
+          dispatchPaneFind({ action: e.shiftKey ? "prev" : "next" });
+          return;
+        }
+      }
+      if (!imeBusy && mod && !e.altKey && lowerKey === "f") {
+        const inTerminalCtrlOnly = e.ctrlKey && !e.metaKey && terminalOwnsCtrlK(e.target);
+        if ((!e.shiftKey && !inTerminalCtrlOnly) || (e.shiftKey && inTerminalCtrlOnly)) {
+          const dialogUp = Boolean(document.querySelector('[role="dialog"][data-state="open"]'));
+          if (!dialogUp) {
+            e.preventDefault();
+            const seedQuery = extractSingleLineSelection();
+            const agentKey = tabRef.current === "agents" ? selectedAgentRef.current : null;
+            dispatchPaneFind({
+              action: "open",
+              ...(agentKey ? { targetAgentKey: agentKey } : {}),
+              ...(seedQuery ? { seedQuery } : {}),
+            });
+            return;
+          }
+        }
+      }
       // Ctrl+K typed into a terminal box goes to the terminal (^K) only; ⌘K still opens the palette.
       if (e.ctrlKey && !e.metaKey && terminalOwnsCtrlK(e.target)) return;
-      if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === "k") {
+      if (mod && lowerKey === "k") {
         e.preventDefault();
         setCmdOpen((v) => !v);
-      } else if ((e.metaKey || e.ctrlKey) && e.key === ",") {
+      } else if (mod && e.key === ",") {
         e.preventDefault();
         setTab("settings");
       }
@@ -923,7 +956,7 @@ function PocketAppShell() {
         />
       ) : null}
       <VoiceHud />
-      {!isH5Web() ? <UpdatePrompt /> : null}
+      {!isH5Web() && !isHarmony() ? <UpdatePrompt /> : null}
       <PocketModal
         open={Boolean(approveReq)}
         onOpenChange={(open) => {

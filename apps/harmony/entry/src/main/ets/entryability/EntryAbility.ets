@@ -1,17 +1,36 @@
-import { AbilityConstant, UIAbility, Want } from '@kit.AbilityKit';
+import { AbilityConstant, Configuration, ConfigurationConstant, UIAbility, Want } from '@kit.AbilityKit';
 import { display, window } from '@kit.ArkUI';
 import { BusinessError } from '@kit.BasicServicesKit';
 import { PocketHarmonyBridge } from '../bridge/PocketHarmonyBridge';
 
+const POCKET_IS_DARK_KEY: string = 'pocketIsDark';
+
 export default class EntryAbility extends UIAbility {
   private mainWin: window.Window | null = null;
+
+  private syncWindowChrome(win: window.Window, isDark: boolean): void {
+    try {
+      const bg: string = isDark ? '#0E0F12' : '#FFF6FA';
+      win.setWindowBackgroundColor(bg);
+      win.setWindowSystemBarProperties({
+        statusBarContentColor: isDark ? '#F4F4F5' : '#111827',
+        navigationBarContentColor: isDark ? '#F4F4F5' : '#111827',
+      }).catch((_e: BusinessError) => {});
+    } catch (_err) {
+      // ignore window chrome setup errors
+    }
+  }
 
   private updateSafeArea(win: window.Window): void {
     try {
       const density: number = Math.max(1, display.getDefaultDisplaySync().densityPixels);
       const sysArea: window.AvoidArea = win.getWindowAvoidArea(window.AvoidAreaType.TYPE_SYSTEM);
+      const cutoutArea: window.AvoidArea = win.getWindowAvoidArea(window.AvoidAreaType.TYPE_CUTOUT);
       const navArea: window.AvoidArea = win.getWindowAvoidArea(window.AvoidAreaType.TYPE_NAVIGATION_INDICATOR);
-      const topDip: number = sysArea.topRect.height / density;
+      const cutoutTopPx: number = cutoutArea.topRect.height > 0
+        ? cutoutArea.topRect.top + cutoutArea.topRect.height
+        : 0;
+      const topDip: number = Math.max(sysArea.topRect.height, cutoutTopPx) / density;
       const bottomDip: number = navArea.bottomRect.height / density;
       PocketHarmonyBridge.getInstance().setSafeArea(topDip, bottomDip);
     } catch (_err) {
@@ -26,9 +45,19 @@ export default class EntryAbility extends UIAbility {
   }
 
   onCreate(want: Want, _launchParam: AbilityConstant.LaunchParam): void {
+    const isDark: boolean = this.context.config.colorMode === ConfigurationConstant.ColorMode.COLOR_MODE_DARK;
+    AppStorage.setOrCreate<boolean>(POCKET_IS_DARK_KEY, isDark);
     const bridge: PocketHarmonyBridge = PocketHarmonyBridge.getInstance();
     bridge.init(this.context);
     this.forwardWantUrl(want);
+  }
+
+  onConfigurationUpdate(newConfig: Configuration): void {
+    const isDark: boolean = newConfig.colorMode === ConfigurationConstant.ColorMode.COLOR_MODE_DARK;
+    AppStorage.setOrCreate<boolean>(POCKET_IS_DARK_KEY, isDark);
+    if (this.mainWin) {
+      this.syncWindowChrome(this.mainWin, isDark);
+    }
   }
 
   onNewWant(want: Want, _launchParam: AbilityConstant.LaunchParam): void {
@@ -43,6 +72,9 @@ export default class EntryAbility extends UIAbility {
       try {
         const win: window.Window = windowStage.getMainWindowSync();
         this.mainWin = win;
+        const isDark: boolean = this.context.config.colorMode === ConfigurationConstant.ColorMode.COLOR_MODE_DARK;
+        AppStorage.setOrCreate<boolean>(POCKET_IS_DARK_KEY, isDark);
+        this.syncWindowChrome(win, isDark);
         win.setWindowLayoutFullScreen(true).catch((_e: BusinessError) => {});
         this.updateSafeArea(win);
         win.on('avoidAreaChange', (_data: window.AvoidAreaOptions) => {

@@ -8,6 +8,7 @@ import * as Haptics from "expo-haptics";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import {
   extractAskQuestionAnswers,
+  extractTodoListFromEvents,
   isAskQuestionResultOutput,
   isQuestionToolName,
   parseAskQuestionInput,
@@ -115,6 +116,73 @@ const clock = (ts: number) => {
 // Tool metadata (folding/merging live in `../lib/chatFold`)
 // ---------------------------------------------------------------------------
 
+const MOBILE_TODO_TOOL_NAME_RE =
+  /^(?:todo_?write|write_?todos|update_?plan|plan_?update|update_?steps|update_?todo_?list|todo_?list|task_?create|task_?update|todo)$/i;
+
+function isMobileTodoToolName(name: string): boolean {
+  const clean = name.trim();
+  if (!clean) return false;
+  const tail = clean.split(/[:./]/).pop() ?? clean;
+  return MOBILE_TODO_TOOL_NAME_RE.test(clean) || MOBILE_TODO_TOOL_NAME_RE.test(tail);
+}
+
+function extractMobileToolTodoEntries(name: string, input: unknown): MobileParsedTodoEntry[] {
+  if (!isMobileTodoToolName(name)) return [];
+  const extracted = extractMobileTodoEntries(input);
+  if (extracted.length > 0) return extracted;
+  let obj: Record<string, unknown> | null = null;
+  if (input && typeof input === "object" && !Array.isArray(input)) {
+    obj = input as Record<string, unknown>;
+  } else if (typeof input === "string") {
+    const trimmed = input.trim();
+    if (trimmed.startsWith("{")) {
+      try {
+        const parsed = JSON.parse(trimmed);
+        if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+          obj = parsed as Record<string, unknown>;
+        }
+      } catch {
+        obj = null;
+      }
+    }
+  }
+  if (!obj) return [];
+  if (Array.isArray(obj.ops) && obj.ops.length > 0) {
+    const opsOut: MobileParsedTodoEntry[] = [];
+    for (const rawOp of obj.ops) {
+      if (!rawOp || typeof rawOp !== "object" || Array.isArray(rawOp)) continue;
+      const rec = rawOp as Record<string, unknown>;
+      const nested = extractMobileTodoEntries(rec);
+      if (nested.length > 0) {
+        opsOut.push(...nested);
+        continue;
+      }
+      const text = String(rec.content ?? rec.subject ?? rec.step ?? rec.description ?? rec.task ?? rec.title ?? "").trim();
+      if (!text) continue;
+      const status = String(rec.status ?? "").toLowerCase();
+      if (status === "deleted" || status === "cancelled") continue;
+      const opKind = String(rec.op ?? "").trim().toLowerCase();
+      opsOut.push({
+        text,
+        done: status === "completed" || status === "done" || opKind === "done" || opKind === "complete" || opKind === "completed",
+        active: status === "in_progress" || status === "active" || opKind === "start" || opKind === "in_progress",
+      });
+    }
+    if (opsOut.length > 0) return opsOut;
+  }
+  const singleText = String(obj.subject ?? obj.content ?? obj.title ?? obj.description ?? "").trim();
+  if (!singleText) return [];
+  const status = String(obj.status ?? "").toLowerCase();
+  if (status === "deleted" || status === "cancelled") return [];
+  return [
+    {
+      text: singleText,
+      done: status === "completed" || status === "done" || obj.completed === true || obj.done === true,
+      active: status === "in_progress" || status === "active",
+    },
+  ];
+}
+
 function friendlyToolMeta(
   name: string,
   p: Palette,
@@ -142,7 +210,7 @@ function friendlyToolMeta(
   if (/^(task|agent|invoke_subagent|send_message|spawn_agent|subagent)$/.test(n)) {
     return { label: "子任务", icon: "robot-outline", bg: p.accentContainer, fg: p.primary };
   }
-  if (/^todo_?write$/.test(n)) {
+  if (isMobileTodoToolName(n)) {
     return { label: "更新清单", icon: "format-list-checks", bg: p.lavenderContainer, fg: p.dusk };
   }
   if (isQuestionToolName(n)) {
@@ -1316,10 +1384,20 @@ const ToolCard = memo(function ToolCard({ call: c, result, orphaned, bare }: { c
     [questionItems, result],
   );
   const diffLines = useMemo(() => extractMobileInlineEditDiff(c), [c]);
-  const todoItems = useMemo(
-    () => (!bare && /^todo_?write$/i.test(c.name.trim()) ? extractMobileTodoEntries(c.input) : []),
-    [bare, c.input, c.name],
-  );
+  const todoItems = useMemo(() => {
+    if (bare || !isMobileTodoToolName(c.name)) return [];
+    const direct = extractMobileToolTodoEntries(c.name, c.input);
+    if (direct.length > 0) return direct;
+    const projected = extractTodoListFromEvents(result ? [c, result] : [c], "");
+    if (!projected || projected.items.length === 0) return [];
+    return projected.items
+      .filter((item) => item.status !== "cancelled")
+      .map((item) => ({
+        text: item.content,
+        done: item.status === "completed",
+        active: item.status === "in_progress",
+      }));
+  }, [bare, c, result]);
   const summary = questionAnswerSummary ? `已选：${questionAnswerSummary}` : toolSummary(c.input);
   const input = useMemo(() => (open ? prettyMaybeJson(c.input) : ""), [open, c.input]);
   const output = useMemo(() => (open ? prettyMaybeJson(result?.output ?? "") : ""), [open, result?.output]);
@@ -1611,12 +1689,27 @@ const ToolGroup = memo(function ToolGroup({
     return [...counts].map(([n, c]) => (c > 1 ? `${n} ×${c}` : n)).join(" · ");
   }, [categorySummary, p, tools]);
   const latestTodoItems = useMemo(() => {
-    for (let i = tools.length - 1; i >= 0; i -= 1) {
-      const t = tools[i]!;
-      if (/^todo_?write$/i.test(t.call.name.trim())) {
-        const parsed = extractMobileTodoEntries(t.call.input);
-        if (parsed.length > 0) return parsed;
-      }
+    const todoTools = tools.filter((t) => isMobileTodoToolName(t.call.name));
+    if (todoTools.length === 0) return [];
+    const groupEvents: ConvEvent[] = [];
+    for (const t of todoTools) {
+      groupEvents.push(t.call);
+      if (t.result) groupEvents.push(t.result);
+    }
+    const projected = extractTodoListFromEvents(groupEvents, "");
+    if (projected && projected.items.length > 0) {
+      return projected.items
+        .filter((item) => item.status !== "cancelled")
+        .map((item) => ({
+          text: item.content,
+          done: item.status === "completed",
+          active: item.status === "in_progress",
+        }));
+    }
+    for (let i = todoTools.length - 1; i >= 0; i -= 1) {
+      const t = todoTools[i]!;
+      const parsed = extractMobileToolTodoEntries(t.call.name, t.call.input);
+      if (parsed.length > 0) return parsed;
     }
     return [];
   }, [tools]);

@@ -2167,11 +2167,59 @@ export class Relay {
   }
 
   private allAgents(): Agent[] {
-    const out: Agent[] = [];
+    const lists: Agent[][] = [];
+    let total = 0;
     for (const list of this.agents.values()) {
-      for (const a of list) {
-        out.push(a);
-        if (out.length >= MAX_GLOBAL_SNAPSHOT_AGENTS) return out;
+      if (list.length > 0) {
+        lists.push(list);
+        total += list.length;
+      }
+    }
+    if (total === 0) return [];
+    if (total <= MAX_GLOBAL_SNAPSHOT_AGENTS) {
+      const out: Agent[] = [];
+      for (const list of lists) {
+        for (const a of list) out.push(a);
+      }
+      return out;
+    }
+
+    // Max-min fair per-host quota allocation so high-volume hosts never starve other hosts.
+    const hostCount = lists.length;
+    const quotas = new Int32Array(hostCount);
+    const active = lists.map((list, idx) => ({ idx, len: list.length })).sort((a, b) => a.len - b.len);
+    let remainingBudget = MAX_GLOBAL_SNAPSHOT_AGENTS;
+    let remainingHosts = hostCount;
+
+    for (let i = 0; i < active.length; i += 1) {
+      const entry = active[i]!;
+      const fairShare = Math.floor(remainingBudget / remainingHosts);
+      if (entry.len <= fairShare) {
+        quotas[entry.idx] = entry.len;
+        remainingBudget -= entry.len;
+        remainingHosts -= 1;
+      } else {
+        const rem = remainingBudget - fairShare * remainingHosts;
+        for (let j = i; j < active.length; j += 1) {
+          quotas[active[j]!.idx] = fairShare;
+        }
+        let left = rem;
+        for (let idx = 0; idx < hostCount && left > 0; idx += 1) {
+          if (quotas[idx]! < lists[idx]!.length) {
+            quotas[idx]! += 1;
+            left -= 1;
+          }
+        }
+        break;
+      }
+    }
+
+    const out: Agent[] = [];
+    for (let idx = 0; idx < hostCount; idx += 1) {
+      const list = lists[idx]!;
+      const take = quotas[idx]!;
+      for (let k = 0; k < take; k += 1) {
+        out.push(list[k]!);
       }
     }
     return out;
@@ -2196,7 +2244,9 @@ export class Relay {
     if (conn.ws.readyState !== WebSocket.OPEN) return;
     const limit = this.opts.connBufferBytes ?? DEFAULT_CONN_BUFFER_BYTES;
     const buffered = conn.ws.bufferedAmount;
-    const verdict = sendVerdict(buffered, data.length, frameType, limit);
+    // Fast path: any UTF-16 code unit encodes to at most 3 UTF-8 bytes; only scan exact UTF-8 byte length near/above limit.
+    const frameBytes = buffered + data.length * 3 <= limit ? data.length : Buffer.byteLength(data, "utf8");
+    const verdict = sendVerdict(buffered, frameBytes, frameType, limit);
     if (verdict === "send") {
       if (conn.dropped) {
         this.log(`${conn.device.name} (${conn.device.id}) caught up; ${conn.dropped} stream events were dropped while it was behind`);

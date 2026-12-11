@@ -477,7 +477,7 @@ export function PocketModal({
             <div className="between pk-dialog-head">
               <div className="pk-dialog-head-copy">
                 <Dialog.Title className="pk-dialog-title truncate">{title}</Dialog.Title>
-                {subtitle ? <Dialog.Description className="pk-dialog-subtitle faint truncate">{subtitle}</Dialog.Description> : null}
+                {subtitle ? <Dialog.Description className="pk-dialog-subtitle faint">{subtitle}</Dialog.Description> : null}
               </div>
               <Dialog.Close asChild>
                 <PocketIconButton size="sm" aria-label="关闭">

@@ -1,4 +1,5 @@
-import { useEffect, useId, useMemo, useRef, useState } from "react";
+import { useEffect, useId, useLayoutEffect, useMemo, useRef, useState, type RefObject } from "react";
+import { createPortal } from "react-dom";
 import { Gauge, RefreshCw, Terminal, Timer, X, Zap } from "lucide-react";
 import { resolveModelBrand, type Agent, type AgentUsageReport, type ConvEvent } from "@herdr-pocket/protocol";
 import {
@@ -10,6 +11,62 @@ import {
 } from "../lib/turnTelemetry";
 import { ModelBrandIcon } from "./ModelBrandIcon";
 import { PocketIconButton } from "./PocketUI";
+
+const USAGE_PORTAL_Z_INDEX = 60;
+const USAGE_PORTAL_VIEWPORT_MARGIN_PX = 12;
+const USAGE_PORTAL_ANCHOR_GAP_PX = 8;
+const USAGE_PORTAL_MIN_WIDTH_PX = 280;
+const USAGE_PORTAL_MAX_WIDTH_PX = 560;
+const USAGE_PORTAL_WIDTH_INSET_PX = 12;
+const USAGE_PORTAL_MIN_HEIGHT_PX = 180;
+
+const useIsomorphicLayoutEffect = typeof document !== "undefined" ? useLayoutEffect : useEffect;
+
+interface UsagePortalPlacement {
+  left: number;
+  top?: number;
+  bottom?: number;
+  width: number;
+  maxHeight: number;
+}
+
+function computeUsagePortalPlacement(anchor: HTMLElement | null | undefined): UsagePortalPlacement | null {
+  if (!anchor || typeof window === "undefined") return null;
+  const rect = anchor.getBoundingClientRect();
+  if (rect.width <= 0 || rect.height <= 0) return null;
+  const viewportW = window.innerWidth;
+  const viewportH = window.innerHeight;
+  const maxAllowedW = Math.max(USAGE_PORTAL_MIN_WIDTH_PX, viewportW - USAGE_PORTAL_VIEWPORT_MARGIN_PX * 2);
+  const desiredW = Math.min(
+    Math.max(USAGE_PORTAL_MIN_WIDTH_PX, Math.round(rect.width - USAGE_PORTAL_WIDTH_INSET_PX)),
+    USAGE_PORTAL_MAX_WIDTH_PX,
+  );
+  const width = Math.min(desiredW, maxAllowedW);
+  const centeredLeft = Math.round(rect.left + (rect.width - width) / 2);
+  const left = Math.max(
+    USAGE_PORTAL_VIEWPORT_MARGIN_PX,
+    Math.min(centeredLeft, viewportW - width - USAGE_PORTAL_VIEWPORT_MARGIN_PX),
+  );
+  const availAbove = Math.floor(rect.top - USAGE_PORTAL_ANCHOR_GAP_PX - USAGE_PORTAL_VIEWPORT_MARGIN_PX);
+  const maxViewportH = Math.max(USAGE_PORTAL_MIN_HEIGHT_PX, viewportH - USAGE_PORTAL_VIEWPORT_MARGIN_PX * 2);
+  if (availAbove >= USAGE_PORTAL_MIN_HEIGHT_PX) {
+    return {
+      left,
+      bottom: Math.max(
+        USAGE_PORTAL_VIEWPORT_MARGIN_PX,
+        Math.round(viewportH - (rect.top - USAGE_PORTAL_ANCHOR_GAP_PX)),
+      ),
+      width,
+      maxHeight: Math.min(maxViewportH, availAbove),
+    };
+  }
+  return {
+    left,
+    top: USAGE_PORTAL_VIEWPORT_MARGIN_PX,
+    width,
+    maxHeight: maxViewportH,
+  };
+}
 
 function pctTone(pct: number): "ok" | "warn" | "bad" {
   if (pct >= 85) return "bad";
@@ -231,6 +288,7 @@ export function AgentUsageCard({
   onRefresh,
   onClose,
   onRunInTerminal,
+  anchorRef,
 }: {
   agent: Agent;
   report: AgentUsageReport | null;
@@ -240,6 +298,7 @@ export function AgentUsageCard({
   onRefresh: () => void;
   onClose: () => void;
   onRunInTerminal?: () => void;
+  anchorRef?: RefObject<HTMLElement | null>;
 }) {
   const uid = useId().replace(/:/g, "");
   const s = report?.session ?? null;
@@ -303,6 +362,47 @@ export function AgentUsageCard({
 
   const showVialColumn = hasContext;
   const cardRef = useRef<HTMLElement | null>(null);
+  const [portalPos, setPortalPos] = useState<UsagePortalPlacement | null>(() =>
+    typeof document !== "undefined" ? computeUsagePortalPlacement(anchorRef?.current) : null,
+  );
+
+  useIsomorphicLayoutEffect(() => {
+    if (!anchorRef || typeof window === "undefined" || typeof document === "undefined") {
+      setPortalPos(null);
+      return;
+    }
+    const update = () => {
+      const next = computeUsagePortalPlacement(anchorRef.current);
+      setPortalPos((prev) => {
+        if (!prev && !next) return prev;
+        if (
+          prev &&
+          next &&
+          prev.left === next.left &&
+          prev.top === next.top &&
+          prev.bottom === next.bottom &&
+          prev.width === next.width &&
+          prev.maxHeight === next.maxHeight
+        ) {
+          return prev;
+        }
+        return next;
+      });
+    };
+    update();
+    window.addEventListener("resize", update);
+    window.addEventListener("scroll", update, true);
+    let ro: ResizeObserver | null = null;
+    if (typeof ResizeObserver !== "undefined" && anchorRef.current) {
+      ro = new ResizeObserver(update);
+      ro.observe(anchorRef.current);
+    }
+    return () => {
+      window.removeEventListener("resize", update);
+      window.removeEventListener("scroll", update, true);
+      ro?.disconnect();
+    };
+  }, [anchorRef]);
 
   useEffect(() => {
     if (typeof window === "undefined") return;
@@ -324,9 +424,37 @@ export function AgentUsageCard({
     };
   }, [onClose]);
 
-  return (
-    <section ref={cardRef} className="usage-card" aria-label="上下文与用量仪表盘">
-      <div className="usage-card-head">
+  const usePortal = Boolean(anchorRef && portalPos && typeof document !== "undefined");
+  const cardNode = (
+    <section
+      ref={cardRef}
+      className="usage-card"
+      aria-label="上下文与用量仪表盘"
+      style={
+        usePortal && portalPos
+          ? {
+              position: "fixed",
+              zIndex: USAGE_PORTAL_Z_INDEX,
+              left: portalPos.left,
+              right: "auto",
+              ...(portalPos.top !== undefined
+                ? { top: portalPos.top, bottom: "auto" }
+                : { top: "auto", bottom: portalPos.bottom }),
+              width: portalPos.width,
+              maxHeight: portalPos.maxHeight,
+              margin: 0,
+              display: "flex",
+              flexDirection: "column",
+              overflowX: "hidden",
+              overflowY: "auto",
+            }
+          : undefined
+      }
+    >
+      <div
+        className="usage-card-head"
+        style={usePortal ? { position: "sticky", top: 0, zIndex: 2, flexShrink: 0 } : undefined}
+      >
         <div className="usage-card-title">
           <Gauge size={14} className="usage-head-ic" />
           <span>上下文窗口</span>
@@ -584,4 +712,9 @@ export function AgentUsageCard({
       )}
     </section>
   );
+
+  if (usePortal && typeof document !== "undefined") {
+    return createPortal(cardNode, document.body);
+  }
+  return cardNode;
 }

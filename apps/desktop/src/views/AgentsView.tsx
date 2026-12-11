@@ -1052,6 +1052,7 @@ export const AgentDetailPanel = memo(function AgentDetailPanel({
   }, [agent.key]);
   const [nowTick, setNowTick] = useState(() => Date.now());
   const panelRef = useRef<HTMLDivElement>(null);
+  const composerShellRef = useRef<HTMLDivElement>(null);
   const composerCardRef = useRef<HTMLDivElement>(null);
   const modelBtnRef = useRef<HTMLButtonElement>(null);
   const effortBtnRef = useRef<HTMLButtonElement>(null);
@@ -5365,7 +5366,7 @@ export const AgentDetailPanel = memo(function AgentDetailPanel({
           }}
         />
       ) : (
-        <div className="t3-composer-shell">
+        <div ref={composerShellRef} className="t3-composer-shell">
         {!isPlainShellChat ? (
           <ChatRuntimePinBar
             agent={agent}
@@ -5428,13 +5429,14 @@ export const AgentDetailPanel = memo(function AgentDetailPanel({
             }}
           />
         ) : null}
-        {usageOpen ? (
+        {usageOpen && visible && activeMode === "chat" ? (
           <AgentUsageCard
             agent={agent}
             report={usageReport}
             events={displayedEvents}
             loading={usageLoading}
             error={usageError}
+            anchorRef={composerShellRef}
             onRefresh={openUsageView}
             onClose={() => setUsageOpen(false)}
             onRunInTerminal={() => {
@@ -5537,7 +5539,7 @@ export const AgentDetailPanel = memo(function AgentDetailPanel({
         ) : null}
         <div ref={composerCardRef} className={`composer-card has-hint${dragOver ? " drop-over" : ""}${isTurnBusy ? " is-busy" : ""}`} style={{ position: "relative" }}>
           {focused ? <SpatialHint shortcut="focusComposer" corner="top-right" /> : null}
-          {slashOpen ? (
+          {slashOpen && visible && activeMode === "chat" ? (
             <SlashCommandPopup
               commands={matchedSlash}
               selectedIndex={slashIdx}
@@ -5546,6 +5548,7 @@ export const AgentDetailPanel = memo(function AgentDetailPanel({
               onHoverIndex={setSlashIdx}
               onPick={(cmd) => pickSlashCommand(cmd, true)}
               harnessLabel={agent.harness}
+              anchorRef={composerCardRef}
             />
           ) : null}
           {pendingSwitch ? (

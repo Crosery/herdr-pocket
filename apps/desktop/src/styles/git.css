@@ -167,12 +167,12 @@
 .git-btn.primary {
   border-color: transparent;
   background: var(--primary);
-  color: #fff;
+  color: var(--on-primary);
 }
 
 .git-btn.primary:hover:not(:disabled) {
   filter: brightness(1.06);
-  color: #fff;
+  color: var(--on-primary);
 }
 
 .git-btn.icon {

@@ -605,7 +605,7 @@ export function synthesizeFallbackAgentModels(
     });
   }
 
-  const presets = ownGet(FALLBACK_MODEL_PRESETS, hNorm) ?? (models.length === 0 ? FALLBACK_MODEL_PRESETS.claude ?? [] : []);
+  const presets = ownGet(FALLBACK_MODEL_PRESETS, hNorm) ?? [];
   for (const preset of presets) {
     const levels = preset.thinkingLevels?.length
       ? [...preset.thinkingLevels]
@@ -770,8 +770,10 @@ interface CatalogIndexedOption {
 
 interface CatalogMatchIndex {
   readonly length: number;
-  readonly first: AgentModelOption | undefined;
-  readonly last: AgentModelOption | undefined;
+  readonly options: readonly (AgentModelOption | undefined)[];
+  readonly ids: readonly (string | undefined)[];
+  readonly labels: readonly (string | undefined)[];
+  readonly providers: readonly (string | undefined)[];
   readonly byIdLow: Map<string, CatalogIndexedOption>;
   readonly byIdLoose: Map<string, CatalogIndexedOption>;
   readonly byLabelLow: Map<string, CatalogIndexedOption[]>;
@@ -781,6 +783,26 @@ interface CatalogMatchIndex {
 }
 
 const catalogMatchIndexCache = new WeakMap<readonly AgentModelOption[], CatalogMatchIndex>();
+
+function isCatalogMatchIndexFresh(
+  catalog: readonly AgentModelOption[],
+  cached: CatalogMatchIndex,
+): boolean {
+  const len = catalog.length;
+  if (cached.length !== len) return false;
+  const opts = cached.options;
+  const ids = cached.ids;
+  const labels = cached.labels;
+  const providers = cached.providers;
+  for (let i = 0; i < len; i += 1) {
+    const opt = catalog[i];
+    if (opt !== opts[i]) return false;
+    if (opt && (opt.id !== ids[i] || opt.label !== labels[i] || opt.provider !== providers[i])) {
+      return false;
+    }
+  }
+  return true;
+}
 
 function pushIndexedBucket(
   map: Map<string, CatalogIndexedOption[]>,
@@ -808,13 +830,16 @@ function addDashSuffixes(
 }
 
 function getCatalogMatchIndex(catalog: readonly AgentModelOption[]): CatalogMatchIndex {
-  const len = catalog.length;
-  const first = catalog[0];
-  const last = catalog[len - 1];
   const cached = catalogMatchIndexCache.get(catalog);
-  if (cached && cached.length === len && cached.first === first && cached.last === last) {
+  if (cached && isCatalogMatchIndexFresh(catalog, cached)) {
     return cached;
   }
+
+  const len = catalog.length;
+  const options = new Array<AgentModelOption | undefined>(len);
+  const ids = new Array<string | undefined>(len);
+  const labels = new Array<string | undefined>(len);
+  const providers = new Array<string | undefined>(len);
 
   const byIdLow = new Map<string, CatalogIndexedOption>();
   const byIdLoose = new Map<string, CatalogIndexedOption>();
@@ -824,7 +849,12 @@ function getCatalogMatchIndex(catalog: readonly AgentModelOption[]): CatalogMatc
   const byDashSuffix = new Map<string, CatalogIndexedOption>();
 
   for (let idx = 0; idx < len; idx += 1) {
-    const opt = catalog[idx]!;
+    const opt = catalog[idx];
+    options[idx] = opt;
+    if (!opt) continue;
+    ids[idx] = opt.id;
+    labels[idx] = opt.label;
+    providers[idx] = opt.provider;
     const idLow = opt.id.toLowerCase();
     const idLeaf = idLow.split("/").pop() ?? idLow;
     const idLoose = looseMatchKey(opt.id);
@@ -853,8 +883,10 @@ function getCatalogMatchIndex(catalog: readonly AgentModelOption[]): CatalogMatc
 
   const built: CatalogMatchIndex = {
     length: len,
-    first,
-    last,
+    options,
+    ids,
+    labels,
+    providers,
     byIdLow,
     byIdLoose,
     byLabelLow,

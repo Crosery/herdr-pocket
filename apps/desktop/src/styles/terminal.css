@@ -18,7 +18,9 @@
   position: absolute;
   top: 8px;
   right: 14px;
-  z-index: 16;
+  z-index: 48;
+  max-width: calc(100% - 16px);
+  box-sizing: border-box;
   display: flex;
   align-items: center;
   gap: 4px;
@@ -29,6 +31,16 @@
   color: var(--ink, #1f2328);
   box-shadow: var(--shadow-md, 0 8px 24px rgba(0, 0, 0, 0.16));
   font-size: calc(12px * var(--ts, 1));
+}
+
+.tp-term-wrap > .tp-term-search {
+  z-index: 48;
+}
+
+/* Shift terminal search away from top-right floating AI Browser PiP when present */
+.v3-main:has(> .aib-pip:not(.is-docked):not([style*="left:"])) .tp-term-wrap > .tp-term-search {
+  left: 14px;
+  right: auto;
 }
 
 .tp-term-search input {

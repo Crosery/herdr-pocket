@@ -258,7 +258,7 @@
 
 .pk-vc-btn.primary {
   background: var(--primary);
-  color: #fff;
+  color: var(--on-primary);
 }
 
 .pk-vc-btn.primary:hover {

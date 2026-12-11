@@ -1210,6 +1210,11 @@
   transform-origin: bottom center;
 }
 
+/* Inside split/sized pane bodies, cap drawer height to remaining container height above the bar */
+.v3-pane-body .rt-pin-drawer {
+  max-height: min(480px, 60vh, max(108px, calc(100cqh - 136px)));
+}
+
 .rt-pin-drawer.is-opening {
   will-change: transform, opacity, clip-path;
   animation: rtPinDrawerFloatUp 240ms cubic-bezier(0.22, 1, 0.36, 1) backwards;

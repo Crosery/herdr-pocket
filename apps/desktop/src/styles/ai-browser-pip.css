@@ -152,6 +152,32 @@
   height: 400px;
 }
 
+/* Clear an open terminal search bar (.tp-term-search) so floating PiP never buries search controls */
+.v3-main:has(.tp-term-search) > .aib-pip.is-below-head:not(.is-docked):not([style*="left:"]):not([style*="top:"]) {
+  top: 82px;
+  max-height: calc(100% - 92px);
+}
+
+/* Auto-compact floating PiP inside short split panes so it never overwhelms workspace height */
+@container pane-body (max-height: 460px) {
+  .aib-pip:not(.is-collapsed) {
+    max-height: min(196px, calc(100% - 48px));
+    max-width: min(296px, calc(100% - 24px));
+  }
+
+  .aib-pip.is-portrait:not(.is-collapsed) {
+    max-height: min(260px, calc(100% - 48px));
+    max-width: min(196px, calc(100% - 24px));
+  }
+}
+
+@media (max-height: 700px) {
+  .aib-pip:not(.is-collapsed):not(.is-portrait) {
+    max-height: min(204px, calc(100% - 56px));
+    max-width: min(304px, calc(100% - 24px));
+  }
+}
+
 .aib-pip-shell {
   position: relative;
   z-index: 1;

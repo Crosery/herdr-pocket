@@ -10,7 +10,7 @@ import { native } from "./native";
  * CSS mirrors these as `max-width: <bp - 0.02>px` so a width never falls between them.
  */
 export const BP = {
-  /** Below this: phone layout with a bottom tab bar (HarmonyOS always). */
+  /** Below this: phone layout with a bottom tab bar (including HarmonyOS phones and narrow windows). */
   mobile: 860,
   /** Below this the sidebar folds to its icon rail on its own. */
   rail: 1100,
@@ -21,7 +21,18 @@ export const BP = {
 export type Tier = "mobile" | "rail" | "regular" | "wide";
 
 export function tierFor(width: number, h5Mode: H5LayoutMode = "auto"): Tier {
-  if (IS_HARMONY_TARGET || isHarmony()) return "mobile";
+  if (IS_HARMONY_TARGET || isHarmony()) {
+    if (h5Mode === "mobile") return "mobile";
+    if (h5Mode === "desktop") {
+      if (width < BP.rail) return "rail";
+      if (width < BP.wide) return "regular";
+      return "wide";
+    }
+    if (width < BP.mobile) return "mobile";
+    if (width < BP.rail) return "rail";
+    if (width < BP.wide) return "regular";
+    return "wide";
+  }
   if (isH5Web()) {
     if (h5Mode === "mobile") return "mobile";
     if (h5Mode === "desktop") {

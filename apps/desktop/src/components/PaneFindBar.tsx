@@ -208,6 +208,8 @@ export function PaneFindBar({
       data-testid="pane-find-bar"
       className={className}
       style={{
+        position: "relative",
+        zIndex: 10,
         display: "inline-flex",
         alignItems: "center",
         gap: 5,
@@ -240,10 +242,10 @@ export function PaneFindBar({
           boxShadow: inputFocused && !hasError ? "var(--ring-focus)" : "none",
           background: "var(--surface-2)",
           color: inputFocused ? "var(--ink)" : "var(--muted)",
-          minWidth: 140,
-          width: 200,
+          minWidth: 110,
+          width: 180,
           maxWidth: "100%",
-          flex: "1 1 160px",
+          flex: "1 1 140px",
           boxSizing: "border-box",
         }}
       >
@@ -304,86 +306,96 @@ export function PaneFindBar({
         </span>
       ) : null}
 
-      <div style={{ display: "inline-flex", alignItems: "center", gap: 2, flex: "none" }}>
-        <button
-          type="button"
-          title="区分大小写"
-          aria-label="区分大小写"
-          aria-pressed={options.caseSensitive}
-          style={toggleStyle(options.caseSensitive)}
-          onClick={() => onOptionsChange({ ...options, caseSensitive: !options.caseSensitive })}
-        >
-          Aa
-        </button>
-        <button
-          type="button"
-          title="全词匹配"
-          aria-label="全词匹配"
-          aria-pressed={options.wholeWord}
-          style={toggleStyle(options.wholeWord)}
-          onClick={() => onOptionsChange({ ...options, wholeWord: !options.wholeWord })}
-        >
-          Ab
-        </button>
-        <button
-          type="button"
-          title="正则表达式"
-          aria-label="正则表达式"
-          aria-pressed={options.regex}
-          style={toggleStyle(options.regex)}
-          onClick={() => onOptionsChange({ ...options, regex: !options.regex })}
-        >
-          .*
-        </button>
-      </div>
-
       <div
         style={{
           display: "inline-flex",
           alignItems: "center",
-          gap: 2,
+          gap: 5,
           flex: "none",
-          paddingLeft: 2,
-          borderLeft: "1px solid var(--line, var(--divider))",
+          marginLeft: "auto",
         }}
       >
-        <button
-          type="button"
-          title="上一个匹配 (⇧Enter)"
-          aria-label="上一个匹配"
-          disabled={navDisabled}
-          onClick={onPrev}
+        <div style={{ display: "inline-flex", alignItems: "center", gap: 2, flex: "none" }}>
+          <button
+            type="button"
+            title="区分大小写"
+            aria-label="区分大小写"
+            aria-pressed={options.caseSensitive}
+            style={toggleStyle(options.caseSensitive)}
+            onClick={() => onOptionsChange({ ...options, caseSensitive: !options.caseSensitive })}
+          >
+            Aa
+          </button>
+          <button
+            type="button"
+            title="全词匹配"
+            aria-label="全词匹配"
+            aria-pressed={options.wholeWord}
+            style={toggleStyle(options.wholeWord)}
+            onClick={() => onOptionsChange({ ...options, wholeWord: !options.wholeWord })}
+          >
+            Ab
+          </button>
+          <button
+            type="button"
+            title="正则表达式"
+            aria-label="正则表达式"
+            aria-pressed={options.regex}
+            style={toggleStyle(options.regex)}
+            onClick={() => onOptionsChange({ ...options, regex: !options.regex })}
+          >
+            .*
+          </button>
+        </div>
+
+        <div
           style={{
-            ...NAV_BTN_BASE,
-            opacity: navDisabled ? 0.38 : 1,
-            cursor: navDisabled ? "default" : "pointer",
+            display: "inline-flex",
+            alignItems: "center",
+            gap: 2,
+            flex: "none",
+            paddingLeft: 4,
+            borderLeft: "1px solid var(--line, var(--divider))",
           }}
         >
-          <ChevronUp size={14} />
-        </button>
-        <button
-          type="button"
-          title="下一个匹配 (Enter)"
-          aria-label="下一个匹配"
-          disabled={navDisabled}
-          onClick={onNext}
-          style={{
-            ...NAV_BTN_BASE,
-            opacity: navDisabled ? 0.38 : 1,
-            cursor: navDisabled ? "default" : "pointer",
-          }}
-        >
-          <ChevronDown size={14} />
-        </button>
-        <button
-          type="button"
-          title="关闭查找 (Esc)"
-          aria-label="关闭查找"
-          onClick={handleClose}
-          style={NAV_BTN_BASE}
-        >
-          <X size={13} />
-        </button>
+          <button
+            type="button"
+            title="上一个匹配 (⇧Enter)"
+            aria-label="上一个匹配"
+            disabled={navDisabled}
+            onClick={onPrev}
+            style={{
+              ...NAV_BTN_BASE,
+              opacity: navDisabled ? 0.38 : 1,
+              cursor: navDisabled ? "default" : "pointer",
+            }}
+          >
+            <ChevronUp size={14} />
+          </button>
+          <button
+            type="button"
+            title="下一个匹配 (Enter)"
+            aria-label="下一个匹配"
+            disabled={navDisabled}
+            onClick={onNext}
+            style={{
+              ...NAV_BTN_BASE,
+              opacity: navDisabled ? 0.38 : 1,
+              cursor: navDisabled ? "default" : "pointer",
+            }}
+          >
+            <ChevronDown size={14} />
+          </button>
+          <button
+            type="button"
+            title="关闭查找 (Esc)"
+            aria-label="关闭查找"
+            onClick={handleClose}
+            style={NAV_BTN_BASE}
+          >
+            <X size={13} />
+          </button>
+        </div>
       </div>
     </div>
   );

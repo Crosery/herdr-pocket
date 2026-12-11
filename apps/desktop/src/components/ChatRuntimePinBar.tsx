@@ -1,4 +1,5 @@
-import { useEffect, useMemo, useRef, useState } from "react";
+import { useEffect, useLayoutEffect, useMemo, useRef, useState, type CSSProperties } from "react";
+import { createPortal } from "react-dom";
 import {
   CheckCircle2,
   ChevronDown,
@@ -255,6 +256,71 @@ export type ChatRuntimePinTab = "todos" | "processes";
 const RUNTIME_PIN_FETCH_TIMEOUT_MS = 8_000;
 const DRAWER_OPEN_SETTLE_MS = 260;
 const DRAWER_CLOSE_SETTLE_MS = 200;
+const PIN_DRAWER_DEFAULT_MAX_HEIGHT_PX = 480;
+const PIN_DRAWER_MIN_HEIGHT_PX = 120;
+const PIN_DRAWER_HARD_FLOOR_PX = 80;
+const PIN_DRAWER_VIEWPORT_CLEARANCE_PX = 18;
+const PIN_DRAWER_PANE_CLEARANCE_PX = 14;
+const PIN_DRAWER_PORTAL_THRESHOLD_PX = 260;
+const PIN_DRAWER_GAP_ABOVE_BAR_PX = 6;
+const PIN_DRAWER_VIEWPORT_EDGE_PX = 12;
+const PIN_DRAWER_PORTAL_Z_INDEX = 52;
+
+const useIsomorphicLayoutEffect = typeof document !== "undefined" ? useLayoutEffect : useEffect;
+
+export interface PinDrawerPortalPlacement {
+  left: number;
+  width: number;
+  bottom: number;
+  maxHeight: number;
+}
+
+export function computePinDrawerMaxHeightPx(wrapEl: HTMLElement | null): number | null {
+  if (!wrapEl || typeof window === "undefined") return null;
+  const wrapRect = wrapEl.getBoundingClientRect();
+  if (wrapRect.height <= 0 || wrapRect.top <= 0) return null;
+  const availViewport = Math.floor(wrapRect.top - PIN_DRAWER_VIEWPORT_CLEARANCE_PX);
+  const paneBody = wrapEl.closest<HTMLElement>(".v3-pane-body");
+  let avail = availViewport;
+  if (paneBody) {
+    const paneRect = paneBody.getBoundingClientRect();
+    if (paneRect.height > 0) {
+      const availPane = Math.floor(wrapRect.top - paneRect.top - PIN_DRAWER_PANE_CLEARANCE_PX);
+      avail = Math.min(avail, availPane);
+    }
+  }
+  const hardViewportCap = Math.max(PIN_DRAWER_HARD_FLOOR_PX, availViewport);
+  const clamped = Math.min(PIN_DRAWER_DEFAULT_MAX_HEIGHT_PX, Math.max(PIN_DRAWER_MIN_HEIGHT_PX, avail));
+  return Math.min(clamped, hardViewportCap);
+}
+
+/**
+ * Computes a viewport-clamped fixed portal placement for `.rt-pin-drawer` when hosted inside
+ * a short `.v3-pane-body` whose top `overflow: hidden` would clip the expanded task drawer
+ * (e.g. 2-row / 4-pane splits). Returns `null` for tall panes or standalone non-pane stages
+ * so in-place CSS positioning remains unchanged there.
+ */
+export function computePinDrawerPortalPlacement(wrapEl: HTMLElement | null): PinDrawerPortalPlacement | null {
+  if (!wrapEl || typeof window === "undefined" || typeof document === "undefined") return null;
+  const paneBody = wrapEl.closest<HTMLElement>(".v3-pane-body");
+  if (!paneBody) return null;
+  const wrapRect = wrapEl.getBoundingClientRect();
+  const paneRect = paneBody.getBoundingClientRect();
+  if (wrapRect.width <= 0 || wrapRect.height <= 0 || paneRect.height <= 0) return null;
+  const availPane = Math.floor(wrapRect.top - paneRect.top - PIN_DRAWER_PANE_CLEARANCE_PX);
+  if (availPane >= PIN_DRAWER_PORTAL_THRESHOLD_PX) return null;
+  const vw = window.innerWidth;
+  const vh = window.innerHeight;
+  const width = Math.max(180, Math.min(Math.round(wrapRect.width), vw - PIN_DRAWER_VIEWPORT_EDGE_PX * 2));
+  const left = Math.max(
+    PIN_DRAWER_VIEWPORT_EDGE_PX,
+    Math.min(Math.round(wrapRect.left), vw - width - PIN_DRAWER_VIEWPORT_EDGE_PX),
+  );
+  const bottom = Math.max(PIN_DRAWER_VIEWPORT_EDGE_PX, Math.round(vh - wrapRect.top + PIN_DRAWER_GAP_ABOVE_BAR_PX));
+  const availViewport = Math.floor(wrapRect.top - PIN_DRAWER_GAP_ABOVE_BAR_PX - PIN_DRAWER_VIEWPORT_EDGE_PX);
+  const maxHeight = Math.min(PIN_DRAWER_DEFAULT_MAX_HEIGHT_PX, Math.max(PIN_DRAWER_HARD_FLOOR_PX, availViewport));
+  return { left, width, bottom, maxHeight };
+}
 
 export type PinBarRuntimeFetchReason = "revision" | "bootstrap_todo" | null;
 
@@ -385,8 +451,11 @@ export function ChatRuntimePinBar({
   const [drawerPhase, setDrawerPhase] = useState<DrawerPhase>(() =>
     (defaultExpanded !== undefined ? defaultExpanded : readPinBarExpanded(agent.key)) ? "open" : "closed",
   );
+  const wrapRef = useRef<HTMLElement | null>(null);
   const drawerRef = useRef<HTMLDivElement | null>(null);
   const drawerSettleTimerRef = useRef<number | null>(null);
+  const [drawerMaxHeightPx, setDrawerMaxHeightPx] = useState<number | null>(null);
+  const [drawerPortal, setDrawerPortal] = useState<PinDrawerPortalPlacement | null>(null);
 
   const clearDrawerSettleTimer = () => {
     if (drawerSettleTimerRef.current !== null) {
@@ -403,6 +472,49 @@ export function ChatRuntimePinBar({
   }, [agent.key, defaultExpanded]);
 
   useEffect(() => () => clearDrawerSettleTimer(), []);
+
+  useIsomorphicLayoutEffect(() => {
+    if (drawerPhase === "closed" || !visible || typeof window === "undefined") {
+      setDrawerMaxHeightPx(null);
+      setDrawerPortal(null);
+      return;
+    }
+    const update = () => {
+      const portal = computePinDrawerPortalPlacement(wrapRef.current);
+      setDrawerPortal((prev) =>
+        prev &&
+        portal &&
+        prev.left === portal.left &&
+        prev.width === portal.width &&
+        prev.bottom === portal.bottom &&
+        prev.maxHeight === portal.maxHeight
+          ? prev
+          : portal,
+      );
+      if (portal) {
+        setDrawerMaxHeightPx(null);
+      } else {
+        const next = computePinDrawerMaxHeightPx(wrapRef.current);
+        setDrawerMaxHeightPx((prev) => (prev === next ? prev : next));
+      }
+    };
+    update();
+    window.addEventListener("resize", update);
+    window.addEventListener("scroll", update, true);
+    let ro: ResizeObserver | null = null;
+    const wrapEl = wrapRef.current;
+    if (typeof ResizeObserver !== "undefined" && wrapEl) {
+      ro = new ResizeObserver(update);
+      ro.observe(wrapEl);
+      const paneBody = wrapEl.closest<HTMLElement>(".v3-pane-body");
+      if (paneBody) ro.observe(paneBody);
+    }
+    return () => {
+      window.removeEventListener("resize", update);
+      window.removeEventListener("scroll", update, true);
+      ro?.disconnect();
+    };
+  }, [drawerPhase, visible]);
 
   useEffect(() => {
     if (drawerPhase !== "opening" && drawerPhase !== "open") return;
@@ -509,9 +621,117 @@ export function ChatRuntimePinBar({
   const showDrawer = drawerPhase !== "closed";
   const progressToneClass = allTodosDone ? " is-done" : isLiveRunning ? " is-live" : "";
   const progressIndeterminateClass = isIndeterminateProgress ? " is-indeterminate" : "";
+  const drawerStyle: CSSProperties | undefined = drawerPortal
+    ? {
+        position: "fixed",
+        left: `${drawerPortal.left}px`,
+        right: "auto",
+        width: `${drawerPortal.width}px`,
+        bottom: `${drawerPortal.bottom}px`,
+        maxHeight: `${drawerPortal.maxHeight}px`,
+        zIndex: PIN_DRAWER_PORTAL_Z_INDEX,
+      }
+    : drawerMaxHeightPx !== null
+      ? { maxHeight: `${drawerMaxHeightPx}px` }
+      : undefined;
+
+  const drawerNode = showDrawer ? (
+    <div
+      ref={drawerRef}
+      className={`rt-pin-drawer${drawerPhase === "opening" ? " is-opening" : drawerPhase === "closing" ? " is-closing" : ""}`}
+      style={drawerStyle}
+      data-testid="chat-runtime-pin-drawer"
+      onAnimationEnd={(e) => {
+        if (e.target !== e.currentTarget) return;
+        clearDrawerSettleTimer();
+        if (drawerPhase === "opening") setDrawerPhase("open");
+        else if (drawerPhase === "closing") setDrawerPhase("closed");
+      }}
+    >
+      <div className="rt-pin-drawer-head">
+        <div className="rt-pin-tabs">
+          <div
+            className={`rt-pin-tab is-todo is-active${isLiveRunning ? " is-live" : allTodosDone ? " is-done" : ""}`}
+            title={todoList.source ? `任务清单（来源 ${todoList.source}）` : "任务清单"}
+          >
+            <span className={`rt-pin-progress-rail${progressToneClass}${progressIndeterminateClass}`} aria-hidden>
+              <RadialTodoRing
+                size={13}
+                pct={pct}
+                live={isLiveRunning}
+                done={allTodosDone}
+                indeterminate={isIndeterminateProgress}
+              />
+              <span className="rt-pin-sr-meter">
+                <span
+                  className={`rt-pin-progress-fill${progressToneClass}${progressIndeterminateClass}`}
+                  style={isIndeterminateProgress ? undefined : { width: `${pct}%` }}
+                />
+              </span>
+            </span>
+            <span>任务清单</span>
+            <span className="rt-pin-tab-count mono num">
+              {completed}/{total}
+            </span>
+          </div>
+        </div>
+        <div className="rt-pin-drawer-meta">
+          {onOpenInspector ? (
+            <button
+              type="button"
+              className="rt-pin-inspect-link"
+              title="在实例检查器中打开详细视图"
+              onClick={() => onOpenInspector("todos")}
+            >
+              <ExternalLink size={11} aria-hidden />
+              <span>详细</span>
+            </button>
+          ) : null}
+        </div>
+      </div>
+
+      <div className="rt-pin-list" role="list" aria-label="任务清单">
+        {todoList.items.map((item) => (
+          <div
+            key={item.id}
+            role="listitem"
+            className={`rt-pin-todo-row${
+              item.status === "completed"
+                ? " is-done"
+                : item.status === "in_progress"
+                  ? " is-active"
+                  : item.status === "cancelled"
+                    ? " is-cancelled"
+                    : ""
+            }`}
+          >
+            {renderTodoStatusIcon(item.status)}
+            <div className="rt-todo-copy">
+              <span className="rt-todo-text">{item.content}</span>
+              {item.status === "in_progress" && item.activeForm && item.activeForm !== item.content ? (
+                <span className="rt-todo-active-form truncate" title={item.activeForm}>
+                  {item.activeForm}
+                </span>
+              ) : null}
+            </div>
+            {item.priority ? (
+              <span
+                className={`rt-todo-priority mono${
+                  /^high|p0|p1|urgent$/i.test(item.priority) ? " is-high" : ""
+                }`}
+              >
+                {item.priority}
+              </span>
+            ) : null}
+          </div>
+        ))}
+      </div>
+    </div>
+  ) : null;
 
   return (
     <section
+      ref={wrapRef}
       className={`rt-pin-wrap${expanded ? " is-expanded" : ""}${allTodosDone ? " is-all-done" : ""}${isLiveRunning ? " is-live" : ""}`}
       aria-label="实例任务清单状态条"
       data-testid="chat-runtime-pin-bar"
@@ -579,98 +799,9 @@ export function ChatRuntimePinBar({
         ) : null}
       </div>
 
-      {showDrawer ? (
-        <div
-          ref={drawerRef}
-          className={`rt-pin-drawer${drawerPhase === "opening" ? " is-opening" : drawerPhase === "closing" ? " is-closing" : ""}`}
-          data-testid="chat-runtime-pin-drawer"
-          onAnimationEnd={(e) => {
-            if (e.target !== e.currentTarget) return;
-            clearDrawerSettleTimer();
-            if (drawerPhase === "opening") setDrawerPhase("open");
-            else if (drawerPhase === "closing") setDrawerPhase("closed");
-          }}
-        >
-          <div className="rt-pin-drawer-head">
-            <div className="rt-pin-tabs">
-              <div
-                className={`rt-pin-tab is-todo is-active${isLiveRunning ? " is-live" : allTodosDone ? " is-done" : ""}`}
-                title={todoList.source ? `任务清单（来源 ${todoList.source}）` : "任务清单"}
-              >
-                <span className={`rt-pin-progress-rail${progressToneClass}${progressIndeterminateClass}`} aria-hidden>
-                  <RadialTodoRing
-                    size={13}
-                    pct={pct}
-                    live={isLiveRunning}
-                    done={allTodosDone}
-                    indeterminate={isIndeterminateProgress}
-                  />
-                  <span className="rt-pin-sr-meter">
-                    <span
-                      className={`rt-pin-progress-fill${progressToneClass}${progressIndeterminateClass}`}
-                      style={isIndeterminateProgress ? undefined : { width: `${pct}%` }}
-                    />
-                  </span>
-                </span>
-                <span>任务清单</span>
-                <span className="rt-pin-tab-count mono num">
-                  {completed}/{total}
-                </span>
-              </div>
-            </div>
-            <div className="rt-pin-drawer-meta">
-              {onOpenInspector ? (
-                <button
-                  type="button"
-                  className="rt-pin-inspect-link"
-                  title="在实例检查器中打开详细视图"
-                  onClick={() => onOpenInspector("todos")}
-                >
-                  <ExternalLink size={11} aria-hidden />
-                  <span>详细</span>
-                </button>
-              ) : null}
-            </div>
-          </div>
-
-          <div className="rt-pin-list" role="list" aria-label="任务清单">
-            {todoList.items.map((item) => (
-              <div
-                key={item.id}
-                role="listitem"
-                className={`rt-pin-todo-row${
-                  item.status === "completed"
-                    ? " is-done"
-                    : item.status === "in_progress"
-                      ? " is-active"
-                      : item.status === "cancelled"
-                        ? " is-cancelled"
-                        : ""
-                }`}
-              >
-                {renderTodoStatusIcon(item.status)}
-                <div className="rt-todo-copy">
-                  <span className="rt-todo-text">{item.content}</span>
-                  {item.status === "in_progress" && item.activeForm && item.activeForm !== item.content ? (
-                    <span className="rt-todo-active-form truncate" title={item.activeForm}>
-                      {item.activeForm}
-                    </span>
-                  ) : null}
-                </div>
-                {item.priority ? (
-                  <span
-                    className={`rt-todo-priority mono${
-                      /^high|p0|p1|urgent$/i.test(item.priority) ? " is-high" : ""
-                    }`}
-                  >
-                    {item.priority}
-                  </span>
-                ) : null}
-              </div>
-            ))}
-          </div>
-        </div>
-      ) : null}
+      {drawerNode && drawerPortal && visible && typeof document !== "undefined"
+        ? createPortal(drawerNode, document.body)
+        : drawerNode}
     </section>
   );
 }

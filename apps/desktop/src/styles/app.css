@@ -1771,6 +1771,12 @@ html[data-app-focused="false"] *::after {
   background: var(--accent-soft);
 }
 
+/* `.composer-card` uses `backdrop-filter` which creates a stacking context; elevate it above
+   sibling `.rt-pin-wrap` (z-index: 22) & `.usage-card` (z-index: 36) whenever `.slash-pop` is open. */
+.composer-card:has(.slash-pop) {
+  z-index: 40;
+}
+
 .composer-input-wrap {
   display: flex;
   align-items: stretch;
@@ -2122,6 +2128,7 @@ html[data-app-focused="false"] *::after {
   margin-bottom: 12px;
   min-width: 0;
   gap: 10px;
+  align-items: flex-start;
 }
 
 .pk-dialog-head-copy {
@@ -2132,6 +2139,9 @@ html[data-app-focused="false"] *::after {
 
 .pk-dialog-subtitle {
   margin: 2px 0 0;
+  white-space: normal;
+  overflow-wrap: anywhere;
+  line-height: 1.45;
 }
 
 .pk-dialog.is-portal {
@@ -7004,7 +7014,7 @@ html[data-app-focused="false"] .usage-vial-bubble,
   }
 }
 
-@container composer (max-width: 360px) {
+@container composer (max-width: 400px) {
   .composer-hud-sep,
   .composer-hud-cache {
     display: none;
@@ -7436,6 +7446,55 @@ html[data-app-focused="false"] .usage-vial-bubble,
 .session-portal-pip.has-aib-clear,
 .session-portal-pip.in-term.has-aib-clear {
   top: calc(14px + var(--aib-pip-clear-y, 0px));
+}
+
+/* In short panes (e.g. 2-row / 1024x680 splits), shift SessionPortalPiP horizontally left of
+   AiBrowserFloatingPiP instead of pushing it downward into the composer or queue shelf. */
+@container pane-body (max-height: 460px) {
+  .session-portal-pip.has-aib-clear:not([style*="left:"]),
+  .session-portal-pip.in-term.has-aib-clear:not([style*="left:"]) {
+    top: 10px;
+    right: calc(16px + var(--aib-pip-clear-x, 232px));
+    max-width: min(260px, max(120px, calc(100% - 32px - var(--aib-pip-clear-x, 232px))));
+  }
+
+  .chat-pane-layer.is-active ~ .session-portal-pip.has-aib-clear:not(.in-term):not(.is-collapsed):not([style*="left:"]) {
+    max-height: max(36px, calc(100% - 168px)) !important;
+  }
+
+  .chat-pane-layer.is-active:has(.composer-queue-shelf) ~ .session-portal-pip:not(.in-term):not(.is-collapsed):not([style*="left:"]) {
+    max-height: max(36px, calc(100% - 216px)) !important;
+  }
+}
+
+/* Keep terminal search bar bounded inside narrow split panes and clear of `.session-portal-pip.in-term`. */
+.tp-term-wrap > .tp-term-search {
+  right: 8px;
+  max-width: calc(100% - 16px);
+  min-width: 0;
+  box-sizing: border-box;
+  overflow: hidden;
+  z-index: 46;
+}
+
+.tp-term-wrap > .tp-term-search input {
+  flex: 1 1 120px;
+  width: 156px;
+  min-width: 56px;
+}
+
+.tp-term-wrap > .tp-term-search .tp-term-search-count {
+  flex: 0 0 auto;
+  min-width: 0;
+  white-space: nowrap;
+}
+
+.tp-term-wrap > .tp-term-search button {
+  flex: 0 0 auto;
+}
+
+:has(.tp-term-search) ~ .session-portal-pip.in-term:not([style*="left:"]) {
+  top: calc(52px + var(--aib-pip-clear-y, 0px));
 }
 
 /* Keep Chat-mode SessionPortalPiP clear of docked ChatRuntimePinBar & composer in vertical splits
@@ -8505,7 +8564,7 @@ html[data-app-focused="false"] .usage-vial-bubble,
 .portal-mod-chip.active {
   background: var(--primary);
   border-color: var(--primary);
-  color: #ffffff;
+  color: var(--on-primary);
   font-weight: 600;
 }
 
@@ -8795,7 +8854,7 @@ html[data-app-focused="false"] .usage-vial-bubble,
   padding: 1px 5px;
   border-radius: 999px;
   background: var(--primary);
-  color: #fff;
+  color: var(--on-primary);
 }
 
 .portal-reveal-preview,

@@ -16,6 +16,7 @@
 import { createCipheriv, createDecipheriv, createHmac, randomBytes, timingSafeEqual } from "node:crypto";
 import { chmodSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from "node:http";
+import { isIPv4 } from "node:net";
 import { networkInterfaces } from "node:os";
 import { dirname } from "node:path";
 import type { Duplex } from "node:stream";
@@ -58,15 +59,20 @@ const TICKET_MS = 60_000;
 const LOCAL_NONCE_RE = /^[0-9a-f]{32}$/;
 const LOCAL_PROOF_RE = /^[0-9a-f]{64}$/;
 const LOCAL_DEVICE_RE = /^[A-Za-z0-9._:-]{1,128}$/;
-const LOCAL_NONCE_MEMORY = 512;
+/**
+ * Maximum unique loopback nonces accepted under a single bootstrap token before rotating
+ * `localToken` (and atomically republishing `hostd-direct.json`). Rotating instead of evicting
+ * prevents FIFO replay windows at any scale while keeping memory strictly bounded.
+ */
+export const LOCAL_NONCE_ROTATE_THRESHOLD = 16_384;
 
 /** True only for a loopback TCP peer (`127.0.0.0/8`, `::1`, IPv4-mapped loopback). */
 export function isLoopbackAddress(addr: string | undefined | null): boolean {
   if (!addr) return false;
   const a = addr.trim().toLowerCase();
   if (a === "::1") return true;
-  const v4 = a.startsWith("::ffff:") ? a.slice(7) : a;
-  return /^127\.\d{1,3}\.\d{1,3}\.\d{1,3}$/.test(v4);
+  const bare = a.startsWith("::ffff:") ? a.slice(7) : a;
+  return isIPv4(bare) && bare.startsWith("127.");
 }
 
 /** hex HMAC-SHA256(token, AUTH_LABEL + nonce): what a local client sends instead of the token. */
@@ -289,25 +295,62 @@ export class DirectServer {
   }
 
   /**
+   * Rotates the per-process loopback bootstrap token once `usedLocalNonces` reaches capacity and
+   * atomically republishes `hostd-direct.json`. Existing links keep their derived per-link AEAD
+   * keys; all historical `(nonce, proof)` handshakes under the retired token become permanently
+   * invalid without unbounded nonce memory growth.
+   */
+  private rotateLocalToken(): boolean {
+    const prev = this.localToken;
+    let next = randomBytes(32).toString("hex");
+    while (next === prev) next = randomBytes(32).toString("hex");
+    const path = this.opts.localBootstrapPath;
+    if (path && this.port) {
+      const hostId = this.opts.hostId();
+      if (hostId) {
+        try {
+          writeLocalBootstrapFile(path, {
+            hostId,
+            port: this.port,
+            token: next,
+            pid: process.pid,
+            updatedAt: Date.now(),
+          });
+        } catch (e) {
+          this.opts.log?.(`direct links: cannot rotate local bootstrap: ${(e as Error).message}`);
+          return false;
+        }
+      }
+    }
+    this.localToken = next;
+    this.usedLocalNonces.clear();
+    return true;
+  }
+
+  /**
    * Checks a loopback bootstrap handshake. Returns the link key and caller id, or null.
    * Never accepts a non-loopback peer, a reused nonce, or a malformed / wrong proof.
    */
   private verifyLocal(url: URL, remoteAddress: string | undefined): { deviceId: string; key: Buffer } | null {
     if (!this.localToken || !isLoopbackAddress(remoteAddress)) return null;
+    if (this.usedLocalNonces.size >= LOCAL_NONCE_ROTATE_THRESHOLD && !this.rotateLocalToken()) {
+      return null;
+    }
     const nonce = (url.searchParams.get("nonce") ?? "").toLowerCase();
     const proof = (url.searchParams.get("proof") ?? "").toLowerCase();
     const deviceId = url.searchParams.get("device") ?? "";
     if (!LOCAL_NONCE_RE.test(nonce) || !LOCAL_PROOF_RE.test(proof) || !LOCAL_DEVICE_RE.test(deviceId)) return null;
     if (this.usedLocalNonces.has(nonce)) return null;
-    const want = Buffer.from(localDirectProof(this.localToken, nonce), "hex");
+    const activeToken = this.localToken;
+    const want = Buffer.from(localDirectProof(activeToken, nonce), "hex");
     const got = Buffer.from(proof, "hex");
     if (got.length !== want.length || !timingSafeEqual(got, want)) return null;
+    const key = localDirectKey(activeToken, nonce);
     this.usedLocalNonces.add(nonce);
-    if (this.usedLocalNonces.size > LOCAL_NONCE_MEMORY) {
-      const oldest = this.usedLocalNonces.values().next().value;
-      if (oldest) this.usedLocalNonces.delete(oldest);
+    if (this.usedLocalNonces.size >= LOCAL_NONCE_ROTATE_THRESHOLD) {
+      this.rotateLocalToken();
     }
-    return { deviceId, key: localDirectKey(this.localToken, nonce) };
+    return { deviceId, key };
   }
 
   /** A ticket for `deviceId` (the caller the relay authenticated). */

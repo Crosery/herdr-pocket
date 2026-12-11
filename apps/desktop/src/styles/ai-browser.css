@@ -1268,3 +1268,50 @@
     transition: none;
   }
 }
+
+/* BrowserSpacesHub dedicated in-flow card action row (zero overlap over preview chrome/URL bar/badges) */
+.bhub-shell .bhub-card > .bhub-card-actions {
+  position: static;
+  top: auto;
+  right: auto;
+  z-index: auto;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 6px;
+  width: 100%;
+  min-width: 0;
+  padding: 6px 2px 0;
+  opacity: 1;
+  transform: none;
+}
+
+.bhub-shell .bhub-card-actions-meta {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  min-width: 0;
+  flex: 1 1 auto;
+  flex-wrap: wrap;
+}
+
+.bhub-shell .bhub-card-actions-btns {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  flex-shrink: 0;
+  margin-left: auto;
+}
+
+.bhub-shell .bhub-card > .bhub-card-actions .bhub-quick-btn {
+  height: 24px;
+  padding: 0 7px;
+  border-radius: 7px;
+  box-shadow: none;
+  background: var(--surface);
+}
+
+.bhub-shell .bhub-card > .bhub-card-actions .bhub-quick-btn.is-danger {
+  padding: 0 6px;
+}

@@ -1,4 +1,5 @@
-import { useEffect, useRef } from "react";
+import { useEffect, useLayoutEffect, useRef, useState, type RefObject } from "react";
+import { createPortal } from "react-dom";
 import {
   Activity,
   Bot,
@@ -33,6 +34,62 @@ import {
 } from "lucide-react";
 import type { SlashCommandItem } from "@herdr-pocket/protocol";
 import { SLASH_CATEGORIES, slashCommandIconKind, type SlashCategory, type SlashIconKind } from "../lib/slashCommands";
+
+const SLASH_PORTAL_Z_INDEX = 62;
+const SLASH_PORTAL_ANCHOR_GAP_PX = 6;
+const SLASH_PORTAL_VIEWPORT_MARGIN_PX = 8;
+const SLASH_PORTAL_TOP_CLEARANCE_PX = 18;
+const SLASH_PORTAL_MIN_HEIGHT_PX = 140;
+const SLASH_PORTAL_MAX_HEIGHT_PX = 310;
+const SLASH_PORTAL_WIDTH_INSET_PX = 8;
+const SLASH_PORTAL_MIN_WIDTH_PX = 240;
+
+const useIsomorphicLayoutEffect = typeof document !== "undefined" ? useLayoutEffect : useEffect;
+
+interface SlashPortalPlacement {
+  left: number;
+  top?: number;
+  bottom?: number;
+  width: number;
+  maxHeight: number;
+}
+
+function computeSlashPortalPlacement(anchor: HTMLElement | null | undefined): SlashPortalPlacement | null {
+  if (!anchor || typeof window === "undefined") return null;
+  const rect = anchor.getBoundingClientRect();
+  if (rect.width <= 0 || rect.height <= 0) return null;
+  const viewportW = window.innerWidth;
+  const viewportH = window.innerHeight;
+  const maxViewportW = Math.max(SLASH_PORTAL_MIN_WIDTH_PX, viewportW - SLASH_PORTAL_VIEWPORT_MARGIN_PX * 2);
+  const width = Math.min(
+    maxViewportW,
+    Math.max(SLASH_PORTAL_MIN_WIDTH_PX, Math.round(rect.width - SLASH_PORTAL_WIDTH_INSET_PX)),
+  );
+  const rawLeft = Math.round(rect.left + SLASH_PORTAL_WIDTH_INSET_PX / 2);
+  const left = Math.max(
+    SLASH_PORTAL_VIEWPORT_MARGIN_PX,
+    Math.min(rawLeft, viewportW - width - SLASH_PORTAL_VIEWPORT_MARGIN_PX),
+  );
+  const availAbove = Math.floor(rect.top - SLASH_PORTAL_TOP_CLEARANCE_PX);
+  const maxViewportH = Math.max(SLASH_PORTAL_MIN_HEIGHT_PX, viewportH - SLASH_PORTAL_VIEWPORT_MARGIN_PX * 2);
+  if (availAbove >= SLASH_PORTAL_MIN_HEIGHT_PX) {
+    return {
+      left,
+      bottom: Math.max(
+        SLASH_PORTAL_VIEWPORT_MARGIN_PX,
+        Math.round(viewportH - (rect.top - SLASH_PORTAL_ANCHOR_GAP_PX)),
+      ),
+      width,
+      maxHeight: Math.min(SLASH_PORTAL_MAX_HEIGHT_PX, Math.min(maxViewportH, availAbove)),
+    };
+  }
+  return {
+    left,
+    top: SLASH_PORTAL_VIEWPORT_MARGIN_PX,
+    width,
+    maxHeight: Math.min(SLASH_PORTAL_MAX_HEIGHT_PX, maxViewportH),
+  };
+}
 
 export function SlashKindIcon({ kind, size = 12 }: { kind: SlashIconKind; size?: number }) {
   const s = size;
@@ -107,6 +164,7 @@ export function SlashCommandPopup({
   onHoverIndex,
   onPick,
   harnessLabel,
+  anchorRef,
 }: {
   commands: SlashCommandItem[];
   selectedIndex: number;
@@ -115,8 +173,50 @@ export function SlashCommandPopup({
   onHoverIndex: (idx: number) => void;
   onPick: (cmd: SlashCommandItem) => void;
   harnessLabel: string;
+  anchorRef?: RefObject<HTMLElement | null>;
 }) {
   const listRef = useRef<HTMLDivElement>(null);
+  const [portalPos, setPortalPos] = useState<SlashPortalPlacement | null>(() =>
+    typeof document !== "undefined" ? computeSlashPortalPlacement(anchorRef?.current) : null,
+  );
+
+  useIsomorphicLayoutEffect(() => {
+    if (!anchorRef || typeof window === "undefined" || typeof document === "undefined") {
+      setPortalPos(null);
+      return;
+    }
+    const update = () => {
+      const next = computeSlashPortalPlacement(anchorRef.current);
+      setPortalPos((prev) => {
+        if (!prev && !next) return prev;
+        if (
+          prev &&
+          next &&
+          prev.left === next.left &&
+          prev.top === next.top &&
+          prev.bottom === next.bottom &&
+          prev.width === next.width &&
+          prev.maxHeight === next.maxHeight
+        ) {
+          return prev;
+        }
+        return next;
+      });
+    };
+    update();
+    window.addEventListener("resize", update);
+    window.addEventListener("scroll", update, true);
+    let ro: ResizeObserver | null = null;
+    if (typeof ResizeObserver !== "undefined" && anchorRef.current) {
+      ro = new ResizeObserver(update);
+      ro.observe(anchorRef.current);
+    }
+    return () => {
+      window.removeEventListener("resize", update);
+      window.removeEventListener("scroll", update, true);
+      ro?.disconnect();
+    };
+  }, [anchorRef]);
 
   useEffect(() => {
     const list = listRef.current;
@@ -125,9 +225,29 @@ export function SlashCommandPopup({
     row?.scrollIntoView({ block: "nearest" });
   }, [selectedIndex]);
 
-  return (
-    <div className="slash-pop" role="listbox" aria-label={`${harnessLabel} 斜杠命令`}>
-      <div className="slash-pop-head">
+  const usePortal = Boolean(anchorRef && portalPos && typeof document !== "undefined");
+  const popupNode = (
+    <div
+      className="slash-pop"
+      role="listbox"
+      aria-label={`${harnessLabel} 斜杠命令`}
+      style={
+        usePortal && portalPos
+          ? {
+              position: "fixed",
+              zIndex: SLASH_PORTAL_Z_INDEX,
+              left: portalPos.left,
+              right: "auto",
+              ...(portalPos.top !== undefined
+                ? { top: portalPos.top, bottom: "auto" }
+                : { top: "auto", bottom: portalPos.bottom }),
+              width: portalPos.width,
+              maxHeight: portalPos.maxHeight,
+            }
+          : undefined
+      }
+    >
+      <div className="slash-pop-head" style={{ flexShrink: 0 }}>
         <span className="slash-pop-title">
           <TerminalSquare size={12} />
           <span>{harnessLabel} · 斜杠命令</span>
@@ -182,7 +302,7 @@ export function SlashCommandPopup({
         )}
       </div>
 
-      <div className="slash-pop-foot">
+      <div className="slash-pop-foot" style={{ flexShrink: 0 }}>
         <span>↑↓ 选择</span>
         <span>·</span>
         <span>Tab / Enter 填入命令</span>
@@ -191,4 +311,9 @@ export function SlashCommandPopup({
       </div>
     </div>
   );
+
+  if (usePortal && typeof document !== "undefined") {
+    return createPortal(popupNode, document.body);
+  }
+  return popupNode;
 }

@@ -1,5 +1,5 @@
 import { Suspense, lazy, useEffect, useRef, useState } from "react";
-import { Activity, Bot, CheckCircle2, ChevronLeft, ChevronRight, Circle, Copy, FolderOpen, Keyboard, Laptop, ListChecks, Loader2, Power, Radio, ScreenShare, Square, XCircle } from "lucide-react";
+import { Activity, Bot, CheckCircle2, ChevronLeft, ChevronRight, Circle, Copy, FolderOpen, Keyboard, Laptop, ListChecks, Loader2, Power, Radio, ScreenShare, Search, Square, XCircle } from "lucide-react";
 import type { Agent, AgentListeningPort, SubSession } from "@herdr-pocket/protocol";
 import { VendorAvatar, XiaoyangOrb, statusTone } from "../components/MascotAndVendor";
 import { ModelBrandIcon } from "../components/ModelBrandIcon";
@@ -7,6 +7,7 @@ import { EmptyState, PocketBadge, PocketButton, PocketIconButton, PocketModal, f
 import { ProcessDetailModalHost, requestOpenProcessDetail } from "../components/ProcessDetailModal";
 import { parseSubagentDisplay } from "../components/SubagentNav";
 import { copyToClipboard } from "../lib/bridge";
+import { dispatchPaneFind, extractSingleLineSelection } from "../lib/paneFind";
 import { openPortalSurface } from "../lib/portalClient";
 import { rpcCall } from "../lib/relay";
 import { STATUS_LABEL, agentTitle, liveStore, relTime, settingsStore } from "../lib/store";
@@ -194,6 +195,25 @@ export function MobileAgentDetail({
               ) : null}
             </div>
           </div>
+          {seg === "chat" || seg === "term" || seg === "files" ? (
+            <PocketIconButton
+              size="sm"
+              tooltip="在当前视图查找"
+              aria-label="查找"
+              data-testid="mobile-detail-find-btn"
+              onMouseDown={(e) => e.preventDefault()}
+              onClick={() => {
+                const seedQuery = extractSingleLineSelection();
+                dispatchPaneFind({
+                  action: "open",
+                  ...(seg === "chat" || seg === "term" ? { targetAgentKey: agent.key } : {}),
+                  ...(seedQuery ? { seedQuery } : {}),
+                });
+              }}
+            >
+              <Search size={15} />
+            </PocketIconButton>
+          ) : null}
           {seg === "term" ? (
             <PocketIconButton
               size="sm"
@@ -512,7 +532,7 @@ export function MobileAgentDetail({
               </div>
             )}
           </div>
-        ) : (
+        ) : seg === "info" ? (
           <div className="mp-scroll">
             <div className="stack" style={{ gap: 12 }}>
               <div className="mp-card stack" style={{ gap: 8 }}>
@@ -595,7 +615,7 @@ export function MobileAgentDetail({
               </div>
             </div>
           </div>
-        )}
+        ) : null}
       </div>
 
       <PocketModal

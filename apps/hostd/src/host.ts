@@ -254,6 +254,42 @@ const SLOW_TERMINAL_INPUT_WARN_MS = 250;
 const INITIAL_TERMINAL_RESIZE_SEQ = 1;
 /** Maximum distinct client caller IDs tracked per agent in `lastTerminalResizeSeq`. */
 const MAX_RESIZE_CALLERS_PER_AGENT = 32;
+/** Maximum agents tracked concurrently in `lastTerminalResizeSeq` (LRU-bounded across synthetic/exited keys). */
+const MAX_RESIZE_TRACKED_AGENTS = MAX_CONCURRENT_PTYS * 2;
+/** Maximum length accepted for an optional `surfaceId` scoping multi-pane `terminal.resize` calls. */
+const MAX_RESIZE_SURFACE_ID_CHARS = 128;
+/** Maximum distinct live events buffered while an HTTP session-rotation page fetch is in flight. */
+const MAX_PENDING_ROTATE_LIVE_EVENTS = 200;
+
+/**
+ * Derives the per-caller watermark key for `terminal.resize` and terminal `stream_subscribe`.
+ * When a client supplies `surfaceId`, multi-pane splits on the same device isolate their sequence streams.
+ */
+function resolveTerminalResizeCallerKey(from: string, params: unknown): string {
+  const base = from || "_default";
+  const rawSurface = params && typeof params === "object" ? (params as { surfaceId?: unknown }).surfaceId : undefined;
+  const surfaceId =
+    typeof rawSurface === "string" ? rawSurface.trim().slice(0, MAX_RESIZE_SURFACE_ID_CHARS) : "";
+  return surfaceId ? `${base}\0${surfaceId}` : base;
+}
+
+/**
+ * Decides whether `incoming` should replace `existing` when merging duplicate event IDs across
+ * an HTTP session-rotation page and live SSE events buffered during rotation.
+ * Finalized events (`!partial`) always beat `partial: true` snapshots so completed messages are never truncated.
+ */
+function shouldReplaceRotateEvent(existing: ConvEvent, incoming: ConvEvent): boolean {
+  if (incoming.partial && !existing.partial) return false;
+  if (!incoming.partial && existing.partial) return true;
+  if (incoming.truncated && !existing.truncated) return false;
+  if (incoming.ts < existing.ts) return false;
+  if (incoming.partial && existing.partial && incoming.ts === existing.ts) {
+    const incomingLen = "text" in incoming && typeof incoming.text === "string" ? incoming.text.length : 0;
+    const existingLen = "text" in existing && typeof existing.text === "string" ? existing.text.length : 0;
+    if (incomingLen < existingLen) return false;
+  }
+  return true;
+}
 
 /**
  * Returns true iff `chunk` is non-empty and consists strictly of complete OSC 0/1/2 terminal
@@ -755,6 +791,8 @@ export class Host {
   private lastTerminalResizeSeq = new Map<string, Map<string, { mountGen: number; seq: number }>>();
   /** Per-agent serialization chain for `hc.resize` so concurrent resizes never race out of order. */
   private resizeChains = new Map<string, Promise<void>>();
+  /** Number of PTY spawns currently in flight across `newTerminal()` / spatial split to prevent TOCTOU bursts past `MAX_CONCURRENT_PTYS`. */
+  private creatingPtys = 0;
 
   private recordRecentTerminalInputId(agentKey: string, inputId: string): void {
     let seen = this.recentTerminalInputIds.get(agentKey);
@@ -1353,6 +1391,7 @@ export class Host {
     this.streamReplyBinary.clear();
     this.streamPeerBufferedBytes.clear();
     this.streamSentPortalFrame.clear();
+    this.lastTerminalResizeSeq.clear();
     this.ws?.close();
   }
 
@@ -2791,9 +2830,16 @@ export class Host {
 
       const remaining = deltaToCreate - createdTerminals.length;
       for (let i = 0; i < remaining; i += 1) {
-        const terminalId = portalEnv
-          ? await this.hc.spawnTerminal(resolvedHarness.argv, spawnCwd, portalEnv)
-          : await this.hc.spawnTerminal(resolvedHarness.argv, spawnCwd);
+        this.assertPtyCapacity();
+        this.creatingPtys += 1;
+        let terminalId: string;
+        try {
+          terminalId = portalEnv
+            ? await this.hc.spawnTerminal(resolvedHarness.argv, spawnCwd, portalEnv)
+            : await this.hc.spawnTerminal(resolvedHarness.argv, spawnCwd);
+        } finally {
+          this.creatingPtys = Math.max(0, this.creatingPtys - 1);
+        }
         const paneId = freshNodeId("p", usedIds);
         createdTerminals.push({ terminalId, paneId, harness: resolvedHarness.id });
         if (receiptKey) {
@@ -3244,7 +3290,7 @@ export class Host {
       if (bufferedBytes) this.streamPeerBufferedBytes.set(f.id, bufferedBytes);
       if (f.stream === "terminal") {
         // Fresh terminal stream subscription resets this caller's resize sequence watermark so remounts start cleanly.
-        const resizeCallerKey = f.from || "_default";
+        const resizeCallerKey = resolveTerminalResizeCallerKey(f.from, p);
         const resizeByCaller = this.lastTerminalResizeSeq.get(a.key);
         if (resizeByCaller) {
           resizeByCaller.delete(resizeCallerKey);
@@ -3279,37 +3325,85 @@ export class Host {
             let lastOscOnlyEmitAt = 0;
             let lastEmitCols = cols;
             let lastEmitRows = rows;
-            stop = await this.hc.watchRaw(
-              a.localId,
-              { cols, rows, history, display },
-              (chunk, curCols, curRows) => {
-                if (this.streamMeta.get(f.id) !== meta) return;
-                const nowMs = Date.now();
-                if (
-                  curCols === lastEmitCols &&
-                  curRows === lastEmitRows &&
-                  isPureOscTitleChunk(chunk) &&
-                  nowMs - lastOscOnlyEmitAt < OSC_ONLY_TITLE_MIN_INTERVAL_MS
-                ) {
-                  return;
-                }
-                if (isPureOscTitleChunk(chunk)) {
-                  lastOscOnlyEmitAt = nowMs;
-                }
-                lastEmitCols = curCols;
-                lastEmitRows = curRows;
-                const ev: TerminalDataEvent = {
-                  kind: "terminal_data",
-                  seq: ++seq,
-                  data: chunk.toString("base64"),
-                  cols: curCols,
-                  rows: curRows,
-                  at: nowMs,
-                };
-                this.sendStream(f.id, ev);
-              },
-              onHcError,
-            );
+            let pendingOsc: { chunk: Buffer; cols: number; rows: number } | null = null;
+            let pendingOscTimer: NodeJS.Timeout | null = null;
+            let rawStopped = false;
+            const clearPendingOsc = () => {
+              pendingOsc = null;
+              if (pendingOscTimer !== null) {
+                clearTimeout(pendingOscTimer);
+                pendingOscTimer = null;
+              }
+            };
+            const emitRawChunk = (outChunk: Buffer, outCols: number, outRows: number, atMs: number) => {
+              lastEmitCols = outCols;
+              lastEmitRows = outRows;
+              const ev: TerminalDataEvent = {
+                kind: "terminal_data",
+                seq: ++seq,
+                data: outChunk.toString("base64"),
+                cols: outCols,
+                rows: outRows,
+                at: atMs,
+              };
+              this.sendStream(f.id, ev);
+            };
+            const flushPendingOsc = (atMs = Date.now()) => {
+              const next = pendingOsc;
+              clearPendingOsc();
+              if (!next || rawStopped || this.streamMeta.get(f.id) !== meta) return;
+              lastOscOnlyEmitAt = atMs;
+              emitRawChunk(next.chunk, next.cols, next.rows, atMs);
+            };
+            try {
+              const stopRawWatch = await this.hc.watchRaw(
+                a.localId,
+                { cols, rows, history, display },
+                (chunk, curCols, curRows) => {
+                  if (rawStopped || this.streamMeta.get(f.id) !== meta) return;
+                  const nowMs = Date.now();
+                  if (isPureOscTitleChunk(chunk)) {
+                    const elapsedMs = nowMs - lastOscOnlyEmitAt;
+                    if (
+                      curCols === lastEmitCols &&
+                      curRows === lastEmitRows &&
+                      elapsedMs >= 0 &&
+                      elapsedMs < OSC_ONLY_TITLE_MIN_INTERVAL_MS
+                    ) {
+                      pendingOsc = { chunk: Buffer.from(chunk), cols: curCols, rows: curRows };
+                      if (pendingOscTimer === null) {
+                        const delayMs = Math.max(1, OSC_ONLY_TITLE_MIN_INTERVAL_MS - elapsedMs);
+                        pendingOscTimer = setTimeout(() => {
+                          pendingOscTimer = null;
+                          flushPendingOsc();
+                        }, delayMs);
+                        pendingOscTimer.unref?.();
+                      }
+                      return;
+                    }
+                    // Interval elapsed or dimensions changed: this newer OSC supersedes any buffered title.
+                    clearPendingOsc();
+                    lastOscOnlyEmitAt = nowMs;
+                    emitRawChunk(chunk, curCols, curRows, nowMs);
+                    return;
+                  }
+                  if (pendingOsc !== null || pendingOscTimer !== null) {
+                    flushPendingOsc(nowMs);
+                  }
+                  emitRawChunk(chunk, curCols, curRows, nowMs);
+                },
+                onHcError,
+              );
+              stop = () => {
+                rawStopped = true;
+                clearPendingOsc();
+                stopRawWatch();
+              };
+            } catch (err) {
+              rawStopped = true;
+              clearPendingOsc();
+              throw err;
+            }
           } else {
             const render = this.terminalPainter(f.id, p.rows === true);
             let lastFooter = "";
@@ -3422,11 +3516,18 @@ export class Host {
             const liveDuringRotate = pendingRotateLive.splice(0, pendingRotateLive.length);
             const mergedEvents = r.events.slice();
             if (liveDuringRotate.length > 0) {
-              const seenReplaceIds = new Set(mergedEvents.map((ev) => ev.id));
+              const indexById = new Map<string, number>();
+              for (let i = 0; i < mergedEvents.length; i += 1) {
+                indexById.set(mergedEvents[i]!.id, i);
+              }
               for (const ev of liveDuringRotate) {
-                if (ev.session === curKey && !seenReplaceIds.has(ev.id)) {
-                  seenReplaceIds.add(ev.id);
+                if (ev.session !== curKey) continue;
+                const existingIdx = indexById.get(ev.id);
+                if (existingIdx === undefined) {
+                  indexById.set(ev.id, mergedEvents.length);
                   mergedEvents.push(ev);
+                } else if (shouldReplaceRotateEvent(mergedEvents[existingIdx]!, ev)) {
+                  mergedEvents[existingIdx] = ev;
                 }
               }
             }
@@ -3527,7 +3628,14 @@ export class Host {
           if (stopped || activeSessionKey !== key) return;
           if (e) {
             if (pendingReplaceReason) {
-              if (pendingRotateLive.length < 200) pendingRotateLive.push(e);
+              const existingIdx = pendingRotateLive.findIndex((item) => item.id === e.id && item.session === e.session);
+              if (existingIdx >= 0) {
+                if (shouldReplaceRotateEvent(pendingRotateLive[existingIdx]!, e)) {
+                  pendingRotateLive[existingIdx] = e;
+                }
+              } else if (pendingRotateLive.length < MAX_PENDING_ROTATE_LIVE_EVENTS) {
+                pendingRotateLive.push(e);
+              }
             }
             forward(e, true);
           } else {
@@ -4459,6 +4567,18 @@ export class Host {
   }
 
   /**
+   * Enforces `MAX_CONCURRENT_PTYS` accounting for both active `hc` terminals and in-flight spawns
+   * (`this.creatingPtys`) so concurrent `agent.create` / `sessions.resume` / `restore.resume`
+   * bursts cannot exceed the per-host PTY cap via TOCTOU.
+   */
+  private assertPtyCapacity(): void {
+    const activePtys = this.hc.terminals.size;
+    if (activePtys + this.creatingPtys >= MAX_CONCURRENT_PTYS) {
+      throw new RpcFailure("bad_request", `当前主机活跃终端数已达上限 (${MAX_CONCURRENT_PTYS})，请先关闭闲置终端后再新建`);
+    }
+  }
+
+  /**
    * A new terminal through the desktop app; where there is none (herdr-core alone, as on
    * Windows or a server) one of hc's own, outside any space. `direct` says which it was.
    */
@@ -4468,84 +4588,90 @@ export class Host {
     folder: string | undefined,
     docFallbackOpts?: { space?: string; spaceName?: string; tabName?: string },
   ): Promise<{ space: string; tab: string; terminal: string; direct: boolean }> {
-    let closedWindowFallback = false;
-    if (Date.now() < this.herdrWindowClosedUntil) {
-      closedWindowFallback = true;
-    } else {
-      try {
-        const res = await viaApp();
-        this.herdrWindowClosedUntil = 0;
-        return { ...res, direct: false };
-      } catch (e) {
-        if (e instanceof NoDesktopApp) {
-          // Standalone herdr-core (Windows / servers) without a desktop app.
-        } else if (isHerdrWindowClosedError(e)) {
-          this.herdrWindowClosedUntil = Date.now() + HERDR_WINDOW_CLOSED_BACKOFF_MS;
-          closedWindowFallback = true;
-        } else {
-          throw new RpcFailure("unsupported", (e as Error).message);
-        }
-      }
-    }
+    this.assertPtyCapacity();
+    this.creatingPtys += 1;
     try {
-      const resolvedCwd = folder ?? checkFolder("~");
-      const portalEnv = this.portal.isHookRunning() ? this.portal.childEnv() : undefined;
-      const spawnPromise = portalEnv
-        ? this.hc.spawnTerminal(argv, resolvedCwd, portalEnv)
-        : this.hc.spawnTerminal(argv, resolvedCwd);
-      const docPromise = closedWindowFallback
-        ? this.hc
-            .docGet("herdr-app")
-            .catch(() => null)
-            .then((doc) => doc ?? this.app.readHerdrDocFromDisk())
-        : Promise.resolve(null);
-      const [terminal, rawDoc] = await Promise.all([spawnPromise, docPromise]);
-      const val = rawDoc?.value;
-      const closedDoc =
-        rawDoc &&
-        val &&
-        typeof val === "object" &&
-        !Array.isArray(val) &&
-        Array.isArray((val as { spaces?: unknown }).spaces) &&
-        typeof this.hc.docSet === "function"
-          ? rawDoc
-          : null;
-      if (closedDoc) {
+      let closedWindowFallback = false;
+      if (Date.now() < this.herdrWindowClosedUntil) {
+        closedWindowFallback = true;
+      } else {
         try {
-          const placed = await this.app.createInDocWhenWindowClosed(
-            {
-              ...docFallbackOpts,
-              folder: resolvedCwd,
-              terminal,
-              initialDoc: closedDoc,
-            },
-            this.hc,
-          );
-          this.note("info", "create", `herdr window closed: started ${argv[0] ? base(argv[0]) : "a shell"} as ${terminal} in doc space ${placed.space}`);
-          return { space: placed.space, tab: placed.tab, terminal, direct: true };
-        } catch {
-          // Fall through cleanly if `hc doc set` is unsupported (e.g. older hc binary).
+          const res = await viaApp();
+          this.herdrWindowClosedUntil = 0;
+          return { ...res, direct: false };
+        } catch (e) {
+          if (e instanceof NoDesktopApp) {
+            // Standalone herdr-core (Windows / servers) without a desktop app.
+          } else if (isHerdrWindowClosedError(e)) {
+            this.herdrWindowClosedUntil = Date.now() + HERDR_WINDOW_CLOSED_BACKOFF_MS;
+            closedWindowFallback = true;
+          } else {
+            throw new RpcFailure("unsupported", (e as Error).message);
+          }
         }
       }
-      const spaceId = docFallbackOpts?.space?.trim() || "";
-      const spaceLabelName =
-        docFallbackOpts?.spaceName?.trim() ||
-        (spaceId ? this.names?.spaces.get(spaceId) : undefined) ||
-        "";
-      const tabLabelName = docFallbackOpts?.tabName?.trim() || "";
-      const whereLabel = spaceLabelName ? (tabLabelName ? `${spaceLabelName} / ${tabLabelName}` : spaceLabelName) : "";
-      if ((spaceId || whereLabel) && this.hc.label) {
-        await this.hc
-          .label(terminal, {
-            ...(spaceId ? { "herdr.space": spaceId } : {}),
-            ...(whereLabel ? { where: whereLabel } : {}),
-          })
-          .catch(() => {});
+      try {
+        const resolvedCwd = folder ?? checkFolder("~");
+        const portalEnv = this.portal.isHookRunning() ? this.portal.childEnv() : undefined;
+        const spawnPromise = portalEnv
+          ? this.hc.spawnTerminal(argv, resolvedCwd, portalEnv)
+          : this.hc.spawnTerminal(argv, resolvedCwd);
+        const docPromise = closedWindowFallback
+          ? this.hc
+              .docGet("herdr-app")
+              .catch(() => null)
+              .then((doc) => doc ?? this.app.readHerdrDocFromDisk())
+          : Promise.resolve(null);
+        const [terminal, rawDoc] = await Promise.all([spawnPromise, docPromise]);
+        const val = rawDoc?.value;
+        const closedDoc =
+          rawDoc &&
+          val &&
+          typeof val === "object" &&
+          !Array.isArray(val) &&
+          Array.isArray((val as { spaces?: unknown }).spaces) &&
+          typeof this.hc.docSet === "function"
+            ? rawDoc
+            : null;
+        if (closedDoc) {
+          try {
+            const placed = await this.app.createInDocWhenWindowClosed(
+              {
+                ...docFallbackOpts,
+                folder: resolvedCwd,
+                terminal,
+                initialDoc: closedDoc,
+              },
+              this.hc,
+            );
+            this.note("info", "create", `herdr window closed: started ${argv[0] ? base(argv[0]) : "a shell"} as ${terminal} in doc space ${placed.space}`);
+            return { space: placed.space, tab: placed.tab, terminal, direct: true };
+          } catch {
+            // Fall through cleanly if `hc doc set` is unsupported (e.g. older hc binary).
+          }
+        }
+        const spaceId = docFallbackOpts?.space?.trim() || "";
+        const spaceLabelName =
+          docFallbackOpts?.spaceName?.trim() ||
+          (spaceId ? this.names?.spaces.get(spaceId) : undefined) ||
+          "";
+        const tabLabelName = docFallbackOpts?.tabName?.trim() || "";
+        const whereLabel = spaceLabelName ? (tabLabelName ? `${spaceLabelName} / ${tabLabelName}` : spaceLabelName) : "";
+        if ((spaceId || whereLabel) && this.hc.label) {
+          await this.hc
+            .label(terminal, {
+              ...(spaceId ? { "herdr.space": spaceId } : {}),
+              ...(whereLabel ? { where: whereLabel } : {}),
+            })
+            .catch(() => {});
+        }
+        this.note("info", "create", `hc headless: started ${argv[0] ? base(argv[0]) : "a shell"} as ${terminal} with hc run`);
+        return { space: spaceId, tab: "", terminal, direct: true };
+      } catch (e) {
+        throw new RpcFailure("unsupported", (e as Error).message);
       }
-      this.note("info", "create", `hc headless: started ${argv[0] ? base(argv[0]) : "a shell"} as ${terminal} with hc run`);
-      return { space: spaceId, tab: "", terminal, direct: true };
-    } catch (e) {
-      throw new RpcFailure("unsupported", (e as Error).message);
+    } finally {
+      this.creatingPtys = Math.max(0, this.creatingPtys - 1);
     }
   }
 
@@ -4879,31 +5005,50 @@ export class Host {
         throw new RpcFailure("bad_request", "cols and rows must be valid terminal dimensions");
       }
       const hasSeq = typeof p.resizeSeq === "number" && Number.isFinite(p.resizeSeq);
-      const callerKey = from || "_default";
+      const callerKey = resolveTerminalResizeCallerKey(from, p);
       let byCaller: Map<string, { mountGen: number; seq: number }> | undefined;
       let myGen = 0;
       let mySeq = 0;
-      let rollbackSeq = 0;
+      let rollbackState: { mountGen: number; seq: number } | undefined;
       if (hasSeq) {
         mySeq = p.resizeSeq!;
+        if (mySeq < 0) {
+          return { ok: true as const };
+        }
         byCaller = this.lastTerminalResizeSeq.get(a.key);
         if (!byCaller) {
+          if (this.lastTerminalResizeSeq.size >= MAX_RESIZE_TRACKED_AGENTS) {
+            const oldestAgent = this.lastTerminalResizeSeq.keys().next().value;
+            if (oldestAgent !== undefined) this.lastTerminalResizeSeq.delete(oldestAgent);
+          }
           byCaller = new Map();
+          this.lastTerminalResizeSeq.set(a.key, byCaller);
+        } else {
+          // Refresh agent insertion order for LRU eviction under MAX_RESIZE_TRACKED_AGENTS.
+          this.lastTerminalResizeSeq.delete(a.key);
           this.lastTerminalResizeSeq.set(a.key, byCaller);
         }
         const cur = byCaller.get(callerKey);
-        const isFreshMount = mySeq === INITIAL_TERMINAL_RESIZE_SEQ;
-        if (!isFreshMount && mySeq <= (cur?.seq ?? 0)) {
+        const isFreshMount =
+          cur !== undefined &&
+          cur.seq >= INITIAL_TERMINAL_RESIZE_SEQ &&
+          mySeq === INITIAL_TERMINAL_RESIZE_SEQ;
+        if (cur !== undefined && !isFreshMount && mySeq <= cur.seq) {
           return { ok: true as const };
         }
         if (isFreshMount) {
-          myGen = (cur?.mountGen ?? 0) + 1;
-          rollbackSeq = 0;
+          myGen = cur.mountGen + 1;
+          rollbackState = undefined;
+        } else if (cur !== undefined) {
+          myGen = cur.mountGen;
+          rollbackState = { ...cur };
         } else {
-          myGen = cur?.mountGen ?? 1;
-          rollbackSeq = cur?.seq ?? 0;
+          myGen = 1;
+          rollbackState = undefined;
         }
-        if (!byCaller.has(callerKey) && byCaller.size >= MAX_RESIZE_CALLERS_PER_AGENT) {
+        if (byCaller.has(callerKey)) {
+          byCaller.delete(callerKey);
+        } else if (byCaller.size >= MAX_RESIZE_CALLERS_PER_AGENT) {
           const oldestCaller = byCaller.keys().next().value;
           if (oldestCaller !== undefined) byCaller.delete(oldestCaller);
         }
@@ -4930,8 +5075,8 @@ export class Host {
           if (hasSeq && byCaller) {
             const latest = byCaller.get(callerKey);
             if (latest && latest.mountGen === myGen && latest.seq === mySeq) {
-              if (rollbackSeq > 0) {
-                latest.seq = rollbackSeq;
+              if (rollbackState !== undefined) {
+                byCaller.set(callerKey, rollbackState);
               } else {
                 byCaller.delete(callerKey);
                 if (byCaller.size === 0) this.lastTerminalResizeSeq.delete(a.key);
@@ -5298,9 +5443,7 @@ export class Host {
     "agent.create": async (p) => {
       this.writable();
       if (!this.sources.includes("hc")) throw new RpcFailure("unsupported", "这台电脑没有装桌面 herdr");
-      if (this.hc.terminals.size >= MAX_CONCURRENT_PTYS) {
-        throw new RpcFailure("bad_request", `当前主机活跃终端数已达上限 (${MAX_CONCURRENT_PTYS})，请先关闭闲置终端后再新建`);
-      }
+      this.assertPtyCapacity();
       const launcher = typeof p.launcher === "string" ? (await this.launchers).find((l) => l.id === p.launcher) : undefined;
       if (!launcher) throw new RpcFailure("bad_request", "这台电脑上没有这个程序");
       const str = (v: unknown, max: number) => (typeof v === "string" && v.trim() ? v.trim().slice(0, max) : undefined);
@@ -5923,6 +6066,7 @@ export class Host {
           throw new RpcFailure("unsupported", "当前 herdr 终端不支持从这里关闭");
         }
         this.herdr.agents = this.herdr.agents.filter((x) => x.terminal_id !== a.localId);
+        this.lastTerminalResizeSeq.delete(a.key);
         this.closeStreamsForAgent(a.key, "终端已被关闭");
         this.publishNow();
         return { ok: true as const };
@@ -5939,6 +6083,7 @@ export class Host {
       this.hc.terminals.delete(a.localId);
       this.appSpacesReads.clear();
       this.sessionRestorer.forgetTerminal(a.localId);
+      this.lastTerminalResizeSeq.delete(a.key);
       this.closeStreamsForAgent(a.key, "终端已被关闭");
       await Promise.all([this.hc.list().catch(() => undefined), this.refreshNames().catch(() => undefined)]);
       this.publishNow();
@@ -6173,6 +6318,7 @@ export class Host {
       this.assistantOnly(from);
       this.writable();
       this.needApp();
+      this.assertPtyCapacity();
       if (typeof p.session !== "string" || !p.session) throw new RpcFailure("bad_request", "session is required");
       this.agents = this.collect();
       const open = this.agents.find((a) => a.sessionKey === p.session);

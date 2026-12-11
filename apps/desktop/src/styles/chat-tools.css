@@ -58,6 +58,7 @@
   min-height: 0;
   display: flex;
   flex-direction: column;
+  overflow: hidden;
   contain: layout style;
 }
 
@@ -103,6 +104,17 @@
 .chat-jump-bottom:hover {
   border-color: var(--primary);
   color: var(--accent-text);
+}
+
+/* Prevent floating jump-to-bottom pill from colliding with open PaneFindBar on mobile / short panes. */
+.mp-shell .chat-pane-layer:has([data-testid="pane-find-bar"]) .chat-jump-bottom {
+  display: none;
+}
+
+@container pane-body (max-height: 300px) {
+  .chat-pane-layer:has([data-testid="pane-find-bar"]) .chat-jump-bottom {
+    display: none;
+  }
 }
 
 .act-group {
@@ -844,6 +856,7 @@
 }
 
 .composer-queue-shelf {
+  flex: 0 1 auto;
   margin: 0 0 7px 0;
   padding: 7px 10px;
   border-radius: 17px;
@@ -857,6 +870,7 @@
 }
 
 .composer-queue-head {
+  flex: 0 0 auto;
   display: flex;
   flex-wrap: wrap;
   align-items: center;
@@ -880,6 +894,7 @@
 }
 
 .composer-queue-item {
+  flex: 0 0 auto;
   display: flex;
   align-items: center;
   gap: 7px;
@@ -2964,6 +2979,10 @@
   box-shadow: var(--shadow-sm);
 }
 
+.ask-deck > * {
+  flex-shrink: 0;
+}
+
 .ask-deck-head {
   display: flex;
   align-items: center;
@@ -3167,6 +3186,22 @@
   border-color: var(--line-pink);
   color: var(--accent-text);
   background: var(--accent-soft);
+}
+
+@media (pointer: coarse) {
+  .composer-queue-shelf .composer-queue-ic,
+  .rt-pin-actions .rt-pin-open-btn,
+  .ask-deck .ask-deck-close {
+    width: 30px;
+    height: 30px;
+    min-width: 30px;
+    min-height: 30px;
+  }
+
+  .composer-queue-shelf .composer-queue-ic,
+  .rt-pin-actions .rt-pin-open-btn {
+    border-radius: 8px;
+  }
 }
 
 .ask-deck-opt.checked {

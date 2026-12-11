@@ -3028,6 +3028,62 @@ export type RpcMethod = keyof RpcMethods;
 export type RpcParams<M extends RpcMethod> = RpcMethods[M]["params"];
 export type RpcResult<M extends RpcMethod> = RpcMethods[M]["result"];
 
+/**
+ * Read-only or idempotent RPC methods safe to transparently replay over the Relay
+ * when a direct link drops or times out mid-flight.
+ * Shared across desktop and mobile clients so failover replay sets never drift.
+ */
+export const SAFE_IDEMPOTENT_READ_RPCS: ReadonlySet<RpcMethod> = new Set<RpcMethod>([
+  "host.info",
+  "agents.list",
+  "spaces.list",
+  "terminal.read",
+  "terminal.resize",
+  "terminal.put",
+  "terminal.putBegin",
+  "terminal.putAbort",
+  "session.events",
+  "session.children",
+  "sessions.list",
+  "sessions.search",
+  "sessions.read",
+  "sessions.usage",
+  "harness.icons",
+  "herdr.layout",
+  "herdr.doc.get",
+  "agent.seen",
+  "agent.ports",
+  "agent.runtime",
+  "agent.process.detail",
+  "palette.search",
+  "files.list",
+  "files.read",
+  "files.readChunk",
+  "folders.list",
+  "agent.commands",
+  "agent.usage",
+  "agent.models",
+  "agent.btw",
+  "git.status",
+  "git.diff",
+  "git.log",
+  "tools.check",
+  "tools.updateStatus",
+  "portal.list",
+  "portal.frame",
+  "portal.fileTicket",
+  "portal.dirList",
+  "portal.bundleHtml",
+  "browser.status",
+  "browser.net",
+  "restore.list",
+]);
+
+/** Returns true when `method` is a read-only or idempotent RPC safe to replay on failover. */
+export function isSafeIdempotentReadRpc(method: RpcMethod | string): boolean {
+  return SAFE_IDEMPOTENT_READ_RPCS.has(method as RpcMethod);
+}
+
 export type RpcErrorCode =
   | "bad_request"
   | "unauthorized"
@@ -5221,6 +5277,13 @@ export interface DirectOffer {
 export const DIRECT_PATH = "/v1/direct";
 export const DIRECT_PING_PATH = "/v1/direct-ping";
 
+/** Formats an IPv4/IPv6 host for a WebSocket URL without double-bracketing IPv6 literals. */
+export function formatDirectWsHost(addr: string): string {
+  const trimmed = addr.trim();
+  const unbracketed = trimmed.replace(/^\[+|\]+$/g, "");
+  return unbracketed.includes(":") ? `[${unbracketed}]` : unbracketed;
+}
+
 /**
  * Loopback direct bootstrap (`~/.config/herdr-pocket/hostd-direct.json`, 0600): the desktop app on
  * the SAME computer opens `ws://127.0.0.1:<port>${DIRECT_PATH}?local=1&device=<id>&nonce=<hex>&proof=<hex>`
@@ -6375,6 +6438,22 @@ const CONV_KIND_RANK: Record<string, number> = Object.assign(Object.create(null)
   turn_end: 8,
 });
 
+function isDecimalOrScientificSuffix(pos: string, i: number, len: number): boolean {
+  if (i >= len) return false;
+  const c = pos.charCodeAt(i);
+  if (c === 46 /* '.' */) {
+    return i + 1 < len && pos.charCodeAt(i + 1) >= 48 && pos.charCodeAt(i + 1) <= 57;
+  }
+  if (c === 101 /* 'e' */ || c === 69 /* 'E' */) {
+    let j = i + 1;
+    if (j < len && (pos.charCodeAt(j) === 43 /* '+' */ || pos.charCodeAt(j) === 45 /* '-' */)) {
+      j += 1;
+    }
+    return j < len && pos.charCodeAt(j) >= 48 && pos.charCodeAt(j) <= 57;
+  }
+  return false;
+}
+
 function parseConvPosSlow(pos?: string | number | bigint): number | bigint | null {
   if (typeof pos === "string") {
     const len = pos.length;
@@ -6402,6 +6481,7 @@ function parseConvPosSlow(pos?: string | number | bigint): number | bigint | nul
       if (code < 48 || code > 57) break;
       i += 1;
     }
+    if (isDecimalOrScientificSuffix(pos, i, len)) return null;
     let sigStart = digitStart;
     while (sigStart < i - 1 && pos.charCodeAt(sigStart) === 48) sigStart += 1;
     if (i - sigStart <= 15) {
@@ -6412,8 +6492,7 @@ function parseConvPosSlow(pos?: string | number | bigint): number | bigint | nul
     return BigInt(pos.slice(sigStart, i));
   }
   if (typeof pos === "number") {
-    if (!Number.isFinite(pos) || pos < 0) return null;
-    return Number.isSafeInteger(pos) ? pos : parseConvPosSlow(String(pos));
+    return Number.isSafeInteger(pos) && pos >= 0 ? (pos === 0 ? 0 : pos) : null;
   }
   if (typeof pos === "bigint") {
     return pos >= 0n ? pos : null;
@@ -6429,8 +6508,12 @@ function parseConvPosFastInt(pos: unknown): number {
   if (c0 >= 49 && c0 <= 57) {
     let n = c0 - 48;
     for (let i = 1; i < len; i += 1) {
-      const d = pos.charCodeAt(i) - 48;
-      if (d < 0 || d > 9) break;
+      const code = pos.charCodeAt(i);
+      const d = code - 48;
+      if (d < 0 || d > 9) {
+        if (code === 46 /* '.' */ || code === 101 /* 'e' */ || code === 69 /* 'E' */) return -1;
+        break;
+      }
       n = n * 10 + d;
     }
     return n;
@@ -6526,13 +6609,15 @@ function compareConvSamePos(a: ConvEvent, b: ConvEvent): number {
   const bRank = bIsTool ? (CONV_KIND_RANK.tool_call ?? 2) : (CONV_KIND_RANK[b.kind] ?? 99);
   if (aRank !== bRank) return aRank - bRank;
   if (aIsTool && bIsTool) {
-    if (a.ts !== b.ts) return a.ts - b.ts;
+    const aTs = Number.isFinite(a.ts) ? a.ts : 0;
+    const bTs = Number.isFinite(b.ts) ? b.ts : 0;
+    if (aTs !== bTs) return aTs - bTs;
     const subRankCmp = convToolSamePosSubRank(a.kind) - convToolSamePosSubRank(b.kind);
     if (subRankCmp !== 0) return subRankCmp;
   }
 
-  const aId = a.id;
-  const bId = b.id;
+  const aId = typeof a.id === "string" ? a.id : "";
+  const bId = typeof b.id === "string" ? b.id : "";
   if (aId === bId) return 0;
 
   const aStemEnd = findConvIdStemEnd(aId);
@@ -6567,10 +6652,19 @@ function compareConvEventsSlow(
     const aTs = Number.isFinite(a.ts) ? a.ts : 0;
     const bTs = Number.isFinite(b.ts) ? b.ts : 0;
     if (aTs !== bTs) return aTs - bTs;
-    return a.id < b.id ? -1 : a.id > b.id ? 1 : 0;
+    const aId = typeof a.id === "string" ? a.id : "";
+    const bId = typeof b.id === "string" ? b.id : "";
+    return aId < bId ? -1 : aId > bId ? 1 : 0;
   }
-  const ab = typeof ap === "bigint" ? ap : BigInt(ap);
-  const bb = typeof bp === "bigint" ? bp : BigInt(bp);
+  if (typeof ap === "number" && typeof bp === "number") {
+    if (ap !== bp) return ap - bp;
+    return compareConvSamePos(a, b);
+  }
+  const ab = typeof ap === "bigint" ? ap : Number.isSafeInteger(ap) ? BigInt(ap) : null;
+  const bb = typeof bp === "bigint" ? bp : Number.isSafeInteger(bp) ? BigInt(bp) : null;
+  if (ab === null || bb === null) {
+    return compareConvEventsSlow(a, b, ab, bb);
+  }
   if (ab !== bb) return ab < bb ? -1 : 1;
   return compareConvSamePos(a, b);
 }
@@ -6586,7 +6680,7 @@ export function compareConvEvents(a: ConvEvent, b: ConvEvent): number {
   const rawA = a.pos;
   const rawB = b.pos;
   if (rawA === rawB) {
-    if (typeof rawA === "string" && rawA.length > 0 && rawA.charCodeAt(0) >= 48 && rawA.charCodeAt(0) <= 57) {
+    if (parseConvPosFastInt(rawA) >= 0) {
       return compareConvSamePos(a, b);
     }
     const p = parseConvPosSlow(rawA);

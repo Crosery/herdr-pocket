@@ -129,14 +129,38 @@ export function composerEnterAction(
   return "submit";
 }
 
+function resolveTextareaBoundsPx(el: HTMLTextAreaElement): { minPx: number; maxPx: number } {
+  let minPx = MIN_TEXTAREA_PX;
+  let maxPx = MAX_TEXTAREA_PX;
+  if (typeof window !== "undefined" && typeof window.getComputedStyle === "function") {
+    try {
+      const cs = window.getComputedStyle(el);
+      const cssMax = Number.parseFloat(cs.maxHeight);
+      if (Number.isFinite(cssMax) && cssMax > 0) {
+        maxPx = Math.min(cssMax, MAX_TEXTAREA_PX);
+      }
+      const cssMin = Number.parseFloat(cs.minHeight);
+      if (Number.isFinite(cssMin) && cssMin > 0) {
+        minPx = Math.min(cssMin, MIN_TEXTAREA_PX);
+      }
+    } catch {
+      // Synthetic non-DOM test elements fall back to default bounds.
+    }
+  }
+  minPx = Math.min(minPx, maxPx);
+  return { minPx, maxPx };
+}
+
 export function resizeComposerTextarea(el: HTMLTextAreaElement | null, composing = false): void {
   if (!el) return;
   if (el.scrollLeft !== 0) el.scrollLeft = 0;
 
+  const { minPx, maxPx } = resolveTextareaBoundsPx(el);
+
   // Invariant: an empty textarea MUST always sit at single-line height, even if
   // voice/IME composition was cancelled, cleared, blurred, or a cached tab was hidden.
   if (el.value.length === 0) {
-    const emptyHeight = `${MIN_TEXTAREA_PX}px`;
+    const emptyHeight = `${minPx}px`;
     if (el.style.height !== emptyHeight) el.style.height = emptyHeight;
     if (el.style.overflowY !== "hidden") el.style.overflowY = "hidden";
     if (el.scrollTop !== 0) el.scrollTop = 0;
@@ -149,19 +173,19 @@ export function resizeComposerTextarea(el: HTMLTextAreaElement | null, composing
 
   if (composing) {
     // Never collapse height to 0px during active voice/IME composition, which shifts cursor baseline.
-    const curH = el.clientHeight || MIN_TEXTAREA_PX;
-    const nextH = Math.min(Math.max(curH, el.scrollHeight, MIN_TEXTAREA_PX), MAX_TEXTAREA_PX);
-    if (nextH > curH) el.style.height = `${nextH}px`;
-    el.style.overflowY = el.scrollHeight > MAX_TEXTAREA_PX ? "auto" : "hidden";
+    const curH = el.clientHeight || minPx;
+    const nextH = Math.min(Math.max(curH, el.scrollHeight, minPx), maxPx);
+    if (nextH > curH || curH > maxPx) el.style.height = `${nextH}px`;
+    el.style.overflowY = el.scrollHeight > maxPx ? "auto" : "hidden";
     return;
   }
   const prevTop = el.scrollTop;
   el.style.height = "0px";
   const sh = el.scrollHeight;
-  const h = Math.min(Math.max(sh, MIN_TEXTAREA_PX), MAX_TEXTAREA_PX);
+  const h = Math.min(Math.max(sh, minPx), maxPx);
   el.style.height = `${h}px`;
-  el.style.overflowY = sh > MAX_TEXTAREA_PX ? "auto" : "hidden";
-  if (sh > MAX_TEXTAREA_PX) el.scrollTop = prevTop;
+  el.style.overflowY = sh > maxPx ? "auto" : "hidden";
+  if (sh > maxPx) el.scrollTop = prevTop;
   else if (el.scrollTop !== 0) el.scrollTop = 0;
 }
 
@@ -180,6 +204,7 @@ export function useComposerInput(
   const textareaRef = useRef<HTMLTextAreaElement | null>(null);
   const roRef = useRef<ResizeObserver | null>(null);
   const lastWidthRef = useRef<number>(-1);
+  const lastMaxPxRef = useRef<number>(MAX_TEXTAREA_PX);
   const gateRef = useRef<ComposerImeGate>(createImeGate());
   const pendingCaretRef = useRef<{ value: string; pos: number } | null>(null);
   const valueRef = useRef(value);
@@ -206,6 +231,7 @@ export function useComposerInput(
     }
     textareaRef.current = node;
     lastWidthRef.current = node ? node.clientWidth : -1;
+    lastMaxPxRef.current = node ? resolveTextareaBoundsPx(node).maxPx : MAX_TEXTAREA_PX;
     if (!node) return;
     if (unmanagedRef.current && !gateRef.current.composing && node.value !== valueRef.current) {
       node.value = valueRef.current;
@@ -216,8 +242,11 @@ export function useComposerInput(
         const w = node.clientWidth;
         const widthChanged = w !== lastWidthRef.current;
         if (widthChanged) lastWidthRef.current = w;
-        const emptyBloated = node.value.length === 0 && node.clientHeight > MIN_TEXTAREA_PX + 2;
-        if (widthChanged || emptyBloated) {
+        const nextBounds = resolveTextareaBoundsPx(node);
+        const maxChanged = nextBounds.maxPx !== lastMaxPxRef.current;
+        if (maxChanged) lastMaxPxRef.current = nextBounds.maxPx;
+        const emptyBloated = node.value.length === 0 && node.clientHeight > nextBounds.minPx + 2;
+        if (widthChanged || maxChanged || emptyBloated) {
           resizeComposerTextarea(node, gateRef.current.composing);
         }
       });

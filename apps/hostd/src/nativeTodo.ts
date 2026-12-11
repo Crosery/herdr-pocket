@@ -211,6 +211,7 @@ export async function nativeTodoEvent(session: string, home = homedir()): Promis
   return tasksEv ?? todosEv;
 }
 
+const OMP_PLAN_HEADER_BYTES = 4096;
 const OMP_PLAN_SCAN_CHUNK_BYTES = 256 * 1024;
 const OMP_PLAN_SCAN_MAX_BYTES = 8 * 1024 * 1024;
 const OMP_PLAN_LINE_MAX_BYTES = 2 * 1024 * 1024;
@@ -233,10 +234,28 @@ export async function readOmpPlan(
     try {
       const st = await fh.stat();
       if (!st.isFile() || st.size <= 0) return;
-      const header = Buffer.alloc(Math.min(st.size, 4096));
+      const header = Buffer.alloc(Math.min(st.size, OMP_PLAN_HEADER_BYTES));
       const got = await fh.read(header, 0, header.length, 0);
-      const first = JSON.parse(header.toString("utf8", 0, got.bytesRead).split("\n")[0]!);
-      if (!first || typeof first !== "object" || first.type !== "session" || first.id !== m[2]) return;
+      // OMP v3 JSONL transcripts prepend metadata prelude lines (e.g. `{"type":"title","v":1,...}`)
+      // before the `{"type":"session","version":3,"id":...}` header; scan the leading 4 KiB lines.
+      let sessionHeader: { type?: unknown; id?: unknown } | undefined;
+      for (const rawLine of header.toString("utf8", 0, got.bytesRead).split("\n")) {
+        const line = rawLine.trim();
+        if (!line) continue;
+        let parsed: unknown;
+        try {
+          parsed = JSON.parse(line);
+        } catch {
+          continue;
+        }
+        if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) continue;
+        const rec = parsed as { type?: unknown; id?: unknown };
+        if (rec.type === "session") {
+          sessionHeader = rec;
+          break;
+        }
+      }
+      if (!sessionHeader || sessionHeader.id !== m[2]) return;
 
       type Entry = {
         type: string;
@@ -292,7 +311,7 @@ export async function readOmpPlan(
             // Active OMP sessions frequently have a partially flushed trailing line; skip safely.
             continue;
           }
-          if (e.type !== "session" && typeof e.id === "string" && e.id) {
+          if (e.type !== "session" && e.type !== "title" && typeof e.id === "string" && e.id) {
             if (cursorId === undefined) cursorId = e.id;
             if (!entries.has(e.id) && !visited.has(e.id)) {
               entries.set(e.id, e);
@@ -348,11 +367,14 @@ export async function readOmpPlan(
 const ANTIGRAVITY_STEPS_SCAN_CHUNK_BYTES = 256 * 1024;
 const ANTIGRAVITY_STEPS_SCAN_MAX_BYTES = 16 * 1024 * 1024;
 const ANTIGRAVITY_STEPS_LINE_MAX_BYTES = 2 * 1024 * 1024;
+const OVERSIZED_LINE_PROBE_BYTES = 4096;
+const OVERSIZED_BOUNDARY_SEAM_BYTES = 64;
 const MARKER_UPDATE_STEPS = Buffer.from("update_steps", "utf8");
 const MARKER_CHECKPOINT = Buffer.from("CHECKPOINT", "utf8");
 const MARKER_USER_INPUT = Buffer.from("USER_INPUT", "utf8");
 const MARKER_SEAM_OVERLAP_BYTES =
   Math.max(MARKER_UPDATE_STEPS.length, MARKER_CHECKPOINT.length, MARKER_USER_INPUT.length) - 1;
+const UNESCAPED_BOUNDARY_TYPE_RE = /[{,]\s*"type"\s*:\s*"(?:USER_INPUT|CHECKPOINT)"/;
 const EMPTY_SCAN_BUF = Buffer.alloc(0);
 
 function bufferHasAntigravityMarker(buf: Buffer): boolean {
@@ -361,6 +383,128 @@ function bufferHasAntigravityMarker(buf: Buffer): boolean {
     buf.indexOf(MARKER_CHECKPOINT) !== -1 ||
     buf.indexOf(MARKER_USER_INPUT) !== -1
   );
+}
+
+/**
+ * Extracts the top-level `"type"` string field from the head of a JSON object line without
+ * parsing multi-megabyte payloads. Returns `undefined` if `"type"` does not appear within `head`.
+ */
+function extractTopLevelJsonType(head: string): string | undefined {
+  let i = 0;
+  const n = head.length;
+  const skipWs = () => {
+    while (i < n && (head[i] === " " || head[i] === "\t" || head[i] === "\r" || head[i] === "\n")) i += 1;
+  };
+  skipWs();
+  if (i >= n || head[i] !== "{") return undefined;
+  i += 1;
+
+  const readString = (): string | undefined => {
+    if (i >= n || head[i] !== '"') return undefined;
+    i += 1;
+    let out = "";
+    while (i < n) {
+      const ch = head[i]!;
+      if (ch === "\\") {
+        if (i + 1 >= n) return undefined;
+        out += head[i + 1]!;
+        i += 2;
+        continue;
+      }
+      if (ch === '"') {
+        i += 1;
+        return out;
+      }
+      out += ch;
+      i += 1;
+    }
+    return undefined;
+  };
+
+  const skipValue = (): boolean => {
+    skipWs();
+    if (i >= n) return false;
+    const ch = head[i]!;
+    if (ch === '"') return readString() !== undefined;
+    if (ch === "{" || ch === "[") {
+      let depth = 0;
+      let inStr = false;
+      let esc = false;
+      while (i < n) {
+        const c = head[i]!;
+        i += 1;
+        if (inStr) {
+          if (esc) esc = false;
+          else if (c === "\\") esc = true;
+          else if (c === '"') inStr = false;
+        } else if (c === '"') {
+          inStr = true;
+        } else if (c === "{" || c === "[") {
+          depth += 1;
+        } else if (c === "}" || c === "]") {
+          depth -= 1;
+          if (depth === 0) return true;
+        }
+      }
+      return false;
+    }
+    while (
+      i < n &&
+      head[i] !== "," &&
+      head[i] !== "}" &&
+      head[i] !== " " &&
+      head[i] !== "\t" &&
+      head[i] !== "\r" &&
+      head[i] !== "\n"
+    ) {
+      i += 1;
+    }
+    return i < n;
+  };
+
+  while (i < n) {
+    skipWs();
+    if (i >= n || head[i] === "}") return undefined;
+    const key = readString();
+    if (key === undefined) return undefined;
+    skipWs();
+    if (i >= n || head[i] !== ":") return undefined;
+    i += 1;
+    skipWs();
+    if (key === "type") return readString();
+    if (!skipValue()) return undefined;
+    skipWs();
+    if (i < n && head[i] === ",") {
+      i += 1;
+      continue;
+    }
+    return undefined;
+  }
+  return undefined;
+}
+
+function bufferHasUnescapedBoundaryType(buf: Buffer): boolean {
+  for (const marker of [MARKER_USER_INPUT, MARKER_CHECKPOINT]) {
+    let idx = buf.indexOf(marker);
+    while (idx !== -1) {
+      const start = Math.max(0, idx - OVERSIZED_BOUNDARY_SEAM_BYTES);
+      const end = Math.min(buf.length, idx + marker.length + 2);
+      if (UNESCAPED_BOUNDARY_TYPE_RE.test(buf.toString("utf8", start, end))) {
+        return true;
+      }
+      idx = buf.indexOf(marker, idx + marker.length);
+    }
+  }
+  return false;
+}
+
+function seamHasUnescapedBoundaryType(left: Buffer, right: Buffer, seamBuf: Buffer): boolean {
+  const leftTail = left.subarray(Math.max(0, left.length - OVERSIZED_BOUNDARY_SEAM_BYTES));
+  const rightHead = right.subarray(0, Math.min(right.length, OVERSIZED_BOUNDARY_SEAM_BYTES));
+  if (leftTail.length === 0 || rightHead.length === 0) return false;
+  leftTail.copy(seamBuf, 0);
+  rightHead.copy(seamBuf, leftTail.length);
+  return bufferHasUnescapedBoundaryType(seamBuf.subarray(0, leftTail.length + rightHead.length));
 }
 
 /**
@@ -447,12 +591,16 @@ export async function readAntigravityLatestStepsEvent(
           return { kind: "continue" };
         };
 
-        // Allocate ONE reusable chunk buffer and ONE tiny seam buffer per file scan to avoid per-iteration allocations.
+        // Allocate ONE reusable chunk buffer and reusable tiny seam buffers per file scan to avoid per-iteration allocations.
         const chunkStorage = Buffer.allocUnsafe(Math.min(ANTIGRAVITY_STEPS_SCAN_CHUNK_BYTES, snap.size));
         const seamBuf = Buffer.allocUnsafe(MARKER_SEAM_OVERLAP_BYTES * 2);
+        const oversizedSeamBuf = Buffer.allocUnsafe(OVERSIZED_BOUNDARY_SEAM_BYTES * 2);
         let cursor = snap.size;
         let scanned = 0;
         let carryBuf: Buffer = EMPTY_SCAN_BUF;
+        let carryOversized = false;
+        let oversizedSawBoundaryType = false;
+        let oversizedHeadBuf: Buffer = EMPTY_SCAN_BUF;
 
         while (cursor > 0 && scanned < ANTIGRAVITY_STEPS_SCAN_MAX_BYTES) {
           const readLen = Math.min(chunkStorage.length, cursor);
@@ -466,7 +614,30 @@ export async function readAntigravityLatestStepsEvent(
           const firstNl = chunkBuf.indexOf(0x0a);
 
           if (firstNl === -1) {
-            if (cursor === 0) {
+            if (carryOversized) {
+              if (!oversizedSawBoundaryType) {
+                if (bufferHasUnescapedBoundaryType(chunkBuf)) {
+                  oversizedSawBoundaryType = true;
+                } else if (oversizedHeadBuf.length > 0) {
+                  oversizedSawBoundaryType = seamHasUnescapedBoundaryType(chunkBuf, oversizedHeadBuf, oversizedSeamBuf);
+                }
+              }
+              oversizedHeadBuf =
+                chunkBuf.length >= OVERSIZED_LINE_PROBE_BYTES
+                  ? Buffer.from(chunkBuf.subarray(0, OVERSIZED_LINE_PROBE_BYTES))
+                  : Buffer.concat([chunkBuf, oversizedHeadBuf]).subarray(0, OVERSIZED_LINE_PROBE_BYTES);
+              if (cursor === 0) {
+                const topType = extractTopLevelJsonType(oversizedHeadBuf.toString("utf8"));
+                const isBoundary =
+                  topType !== undefined
+                    ? topType === "USER_INPUT" || topType === "CHECKPOINT"
+                    : oversizedSawBoundaryType;
+                carryOversized = false;
+                oversizedSawBoundaryType = false;
+                oversizedHeadBuf = EMPTY_SCAN_BUF;
+                if (isBoundary) return undefined;
+              }
+            } else if (cursor === 0) {
               const fullLine = carryBuf.length > 0 ? Buffer.concat([chunkBuf, carryBuf]) : chunkBuf;
               if (bufferHasAntigravityMarker(fullLine)) {
                 const outcome = inspectLine(fullLine.toString("utf8"));
@@ -475,6 +646,17 @@ export async function readAntigravityLatestStepsEvent(
               }
               carryBuf = EMPTY_SCAN_BUF;
             } else if (chunkBuf.length + carryBuf.length > ANTIGRAVITY_STEPS_LINE_MAX_BYTES) {
+              // Oversized line (>2 MiB, e.g. USER_INPUT with inline base64 image or large CHECKPOINT):
+              // drop the body to bound memory, but preserve boundary detection until its head is reached.
+              oversizedSawBoundaryType =
+                bufferHasUnescapedBoundaryType(carryBuf) ||
+                bufferHasUnescapedBoundaryType(chunkBuf) ||
+                (carryBuf.length > 0 && seamHasUnescapedBoundaryType(chunkBuf, carryBuf, oversizedSeamBuf));
+              oversizedHeadBuf =
+                chunkBuf.length >= OVERSIZED_LINE_PROBE_BYTES
+                  ? Buffer.from(chunkBuf.subarray(0, OVERSIZED_LINE_PROBE_BYTES))
+                  : Buffer.concat([chunkBuf, carryBuf]).subarray(0, OVERSIZED_LINE_PROBE_BYTES);
+              carryOversized = true;
               carryBuf = EMPTY_SCAN_BUF;
             } else {
               carryBuf = carryBuf.length > 0 ? Buffer.concat([chunkBuf, carryBuf]) : Buffer.from(chunkBuf);
@@ -482,42 +664,77 @@ export async function readAntigravityLatestStepsEvent(
             continue;
           }
 
-          const chunkHasMarker = bufferHasAntigravityMarker(chunkBuf);
-
-          if (chunkHasMarker || carryBuf.length > 0) {
-            const lastNl = chunkBuf.lastIndexOf(0x0a);
+          const lastNl = chunkBuf.lastIndexOf(0x0a);
+          const wasCarryOversized = carryOversized;
+          if (carryOversized) {
             const trailingBuf = chunkBuf.subarray(lastNl + 1);
-
-            // Inspect the boundary-straddling line (`trailingBuf + carryBuf`) first (newest line in this chunk).
-            let pieceCHasMarker = false;
-            if (carryBuf.length > 0) {
-              if (bufferHasAntigravityMarker(carryBuf)) {
-                pieceCHasMarker = true;
-              } else if (trailingBuf.length > 0) {
-                if (chunkHasMarker && bufferHasAntigravityMarker(trailingBuf)) {
-                  pieceCHasMarker = true;
-                } else {
-                  const leftTail = trailingBuf.subarray(Math.max(0, trailingBuf.length - MARKER_SEAM_OVERLAP_BYTES));
-                  const rightHead = carryBuf.subarray(0, Math.min(carryBuf.length, MARKER_SEAM_OVERLAP_BYTES));
-                  leftTail.copy(seamBuf, 0);
-                  rightHead.copy(seamBuf, leftTail.length);
-                  pieceCHasMarker = bufferHasAntigravityMarker(seamBuf.subarray(0, leftTail.length + rightHead.length));
-                }
+            if (!oversizedSawBoundaryType) {
+              if (trailingBuf.length > 0 && bufferHasUnescapedBoundaryType(trailingBuf)) {
+                oversizedSawBoundaryType = true;
+              } else if (trailingBuf.length > 0 && oversizedHeadBuf.length > 0) {
+                oversizedSawBoundaryType = seamHasUnescapedBoundaryType(
+                  trailingBuf,
+                  oversizedHeadBuf,
+                  oversizedSeamBuf,
+                );
               }
-            } else if (trailingBuf.length > 0 && chunkHasMarker && bufferHasAntigravityMarker(trailingBuf)) {
-              pieceCHasMarker = true;
             }
-
-            if (pieceCHasMarker) {
-              const pieceC =
-                trailingBuf.length > 0 && carryBuf.length > 0
-                  ? Buffer.concat([trailingBuf, carryBuf])
+            const headBuf =
+              trailingBuf.length >= OVERSIZED_LINE_PROBE_BYTES
+                ? trailingBuf.subarray(0, OVERSIZED_LINE_PROBE_BYTES)
+                : trailingBuf.length > 0 && oversizedHeadBuf.length > 0
+                  ? Buffer.concat([trailingBuf, oversizedHeadBuf]).subarray(0, OVERSIZED_LINE_PROBE_BYTES)
                   : trailingBuf.length > 0
                     ? trailingBuf
-                    : carryBuf;
-              const outcome = inspectLine(pieceC.toString("utf8"));
-              if (outcome.kind === "boundary") return undefined;
-              if (outcome.kind === "event") return outcome.event;
+                    : oversizedHeadBuf;
+            const topType = extractTopLevelJsonType(headBuf.toString("utf8"));
+            const isBoundary =
+              topType !== undefined
+                ? topType === "USER_INPUT" || topType === "CHECKPOINT"
+                : oversizedSawBoundaryType;
+            carryOversized = false;
+            oversizedSawBoundaryType = false;
+            oversizedHeadBuf = EMPTY_SCAN_BUF;
+            if (isBoundary) return undefined;
+          }
+
+          const chunkHasMarker = bufferHasAntigravityMarker(chunkBuf);
+
+          if (chunkHasMarker || (!wasCarryOversized && carryBuf.length > 0)) {
+            if (!wasCarryOversized) {
+              const trailingBuf = chunkBuf.subarray(lastNl + 1);
+
+              // Inspect the boundary-straddling line (`trailingBuf + carryBuf`) first (newest line in this chunk).
+              let pieceCHasMarker = false;
+              if (carryBuf.length > 0) {
+                if (bufferHasAntigravityMarker(carryBuf)) {
+                  pieceCHasMarker = true;
+                } else if (trailingBuf.length > 0) {
+                  if (chunkHasMarker && bufferHasAntigravityMarker(trailingBuf)) {
+                    pieceCHasMarker = true;
+                  } else {
+                    const leftTail = trailingBuf.subarray(Math.max(0, trailingBuf.length - MARKER_SEAM_OVERLAP_BYTES));
+                    const rightHead = carryBuf.subarray(0, Math.min(carryBuf.length, MARKER_SEAM_OVERLAP_BYTES));
+                    leftTail.copy(seamBuf, 0);
+                    rightHead.copy(seamBuf, leftTail.length);
+                    pieceCHasMarker = bufferHasAntigravityMarker(seamBuf.subarray(0, leftTail.length + rightHead.length));
+                  }
+                }
+              } else if (trailingBuf.length > 0 && chunkHasMarker && bufferHasAntigravityMarker(trailingBuf)) {
+                pieceCHasMarker = true;
+              }
+
+              if (pieceCHasMarker) {
+                const pieceC =
+                  trailingBuf.length > 0 && carryBuf.length > 0
+                    ? Buffer.concat([trailingBuf, carryBuf])
+                    : trailingBuf.length > 0
+                      ? trailingBuf
+                      : carryBuf;
+                const outcome = inspectLine(pieceC.toString("utf8"));
+                if (outcome.kind === "boundary") return undefined;
+                if (outcome.kind === "event") return outcome.event;
+              }
             }
 
             if (chunkHasMarker) {
@@ -551,6 +768,7 @@ export async function readAntigravityLatestStepsEvent(
             carryBuf = EMPTY_SCAN_BUF;
           }
         }
+        if (carryOversized && oversizedSawBoundaryType) return undefined;
       } catch {
         continue;
       } finally {

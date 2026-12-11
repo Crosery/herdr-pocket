@@ -96,6 +96,7 @@ const PROXY_ASYNC_METHODS: Array<string> = ['requestMicrophone', 'requestCamera'
 @Entry
 @Component
 struct Index {
+  @StorageProp('pocketIsDark') isDark: boolean = false;
   private controller: webview.WebviewController = new webview.WebviewController();
   private bridge: PocketHarmonyBridge = PocketHarmonyBridge.getInstance();
   private pageReady: boolean = false;
@@ -190,6 +191,8 @@ struct Index {
         .fileAccess(true)
         .mediaPlayGestureAccess(false)
         .mixedMode(MixedMode.All)
+        .darkMode(WebDarkMode.Auto)
+        .backgroundColor(this.isDark ? '#0E0F12' : '#FFF6FA')
         .onInterceptRequest((event) => {
           if (!event) {
             return null;
@@ -298,7 +301,7 @@ struct Index {
     }
     .width('100%')
     .height('100%')
-    .backgroundColor('#FFF6FA')
-    .expandSafeArea([SafeAreaType.SYSTEM], [SafeAreaEdge.TOP, SafeAreaEdge.BOTTOM])
+    .backgroundColor(this.isDark ? '#0E0F12' : '#FFF6FA')
+    .expandSafeArea([SafeAreaType.SYSTEM, SafeAreaType.CUTOUT], [SafeAreaEdge.TOP, SafeAreaEdge.BOTTOM])
   }
 }

@@ -2409,6 +2409,8 @@
   position: relative;
   overflow: hidden;
   contain: layout paint style;
+  container-type: size;
+  container-name: pane-body;
 }
 
 .v3-pane-body > * {
@@ -2416,8 +2418,10 @@
   min-height: 0;
 }
 
-/* Keep Chat pane flex column & composer strictly inside `.v3-pane-body` bounds in compact splits
-   so `.ask-deck` / tall composer accessories scroll instead of clipping `.composer-model-btn` / `.composer-effort-btn`. */
+/* Keep Chat pane flex column & composer strictly inside `.v3-pane-body` bounds based on ACTUAL
+   pane-body container height (never `.is-split` which would wrongly crush full-height side-by-side splits).
+   Keep `.t3-composer-shell` `overflow: visible` at all times so upward popovers (`.slash-pop`,
+   `.usage-card`, `.rt-pin-drawer`, `.v3-spatial-hint`, etc.) are NEVER clipped. */
 .v3-pane-body .chat-pane-layer.is-active {
   flex: 1 1 0;
   min-width: 0;
@@ -2445,18 +2449,14 @@
   flex: 0 1 auto;
   min-height: 0;
   max-height: 100%;
+  overflow: visible;
   box-sizing: border-box;
-}
-
-.v3-pane-body .t3-composer-shell:not(:has(> .usage-card)):not(:has(.rt-pin-wrap.is-expanded)):not(:has(.slash-pop)) {
-  overflow-y: auto;
-  scrollbar-width: thin;
 }
 
 .v3-pane-body .t3-composer-shell .ask-deck {
   flex: 0 1 auto;
   min-height: 0;
-  max-height: min(180px, 34vh);
+  max-height: min(320px, 46cqh);
   overflow-y: auto;
   overscroll-behavior: contain;
   scrollbar-width: thin;
@@ -2465,62 +2465,130 @@
 .v3-pane-body .t3-composer-shell .btw-drawer {
   flex: 0 1 auto;
   min-height: 0;
+  max-height: min(260px, 42cqh);
   overflow-y: auto;
 }
 
-.v3-pane.is-split .v3-pane-body .t3-composer-shell {
-  padding: 2px 10px 4px;
+.v3-pane-body .t3-composer-shell .composer-queue-shelf {
+  flex: 0 1 auto;
+  min-height: 0;
+  max-height: clamp(76px, 42cqh, 150px);
 }
 
-.v3-pane.is-split .v3-pane-body .rt-pin-wrap {
-  margin: 0 0 3px;
+/* Medium-short vertical split panes (e.g. 2-row / 4-pane 293-440px; untouched on full-height left/right splits). */
+@container pane-body (max-height: 440px) {
+  .chat-pane-layer .t3-composer-shell .composer-input-wrap textarea {
+    max-height: 112px;
+  }
 }
 
-.v3-pane.is-split .v3-pane-body .rt-pin-bar {
-  padding-top: 3px;
-  padding-bottom: 3px;
-  min-height: 26px;
+/* Short vertical split panes only (actual pane-body height <= 300px; untouched on full-height left/right splits). */
+@container pane-body (max-height: 300px) {
+  .chat-pane-layer .t3-composer-shell {
+    padding: 2px 12px 6px;
+  }
+
+  .chat-pane-layer .t3-composer-shell .rt-pin-wrap {
+    margin: 0 0 4px;
+  }
+
+  .chat-pane-layer .t3-composer-shell .ask-deck {
+    max-height: min(124px, 38cqh);
+    padding: 8px 10px;
+    gap: 6px;
+    margin-bottom: 6px;
+  }
+
+  .chat-pane-layer .t3-composer-shell .composer-input-wrap textarea {
+    min-height: 30px;
+    max-height: 76px;
+  }
+
+  .chat-pane-layer .t3-composer-shell .composer-queue-shelf {
+    max-height: clamp(76px, 38cqh, 128px);
+  }
+
+  .chat-pane-layer .t3-composer-shell .rt-pin-drawer {
+    max-height: min(172px, 54cqh);
+  }
+
+  .chat-pane-layer .t3-composer-shell .slash-pop {
+    max-height: min(172px, 56cqh);
+  }
 }
 
-.v3-pane.is-split .v3-pane-body .composer-card {
-  padding: 5px 9px 4px;
-  gap: 3px;
-  border-radius: 13px;
-}
+/* Ultra-cramped vertical split stacks only (actual pane-body height <= 215px, e.g. 3-way vertical splits):
+   compact composer chrome so model/effort buttons never overflow while keeping >= 1 full queued item intact. */
+@container pane-body (max-height: 215px) {
+  .chat-pane-layer .t3-composer-shell {
+    padding: 2px 10px 4px;
+  }
 
-.v3-pane.is-split .v3-pane-body .t3-composer-shell .ask-deck {
-  max-height: min(64px, 14vh);
-}
+  .chat-pane-layer .t3-composer-shell .rt-pin-wrap {
+    margin: 0 0 3px;
+  }
 
-.v3-pane.is-split .v3-pane-body .composer-input-wrap textarea {
-  height: 24px;
-  min-height: 24px;
-  max-height: 84px;
-  padding: 1px 2px;
-  line-height: calc(20px * var(--ts, 1));
-}
+  .chat-pane-layer .t3-composer-shell .rt-pin-bar {
+    padding-top: 3px;
+    padding-bottom: 3px;
+    min-height: 26px;
+  }
 
-.v3-pane.is-split .v3-pane-body .composer-foot {
-  min-height: 24px;
-  padding-top: 0;
-}
+  .chat-pane-layer .t3-composer-shell .composer-card {
+    padding: 5px 9px 4px;
+    gap: 3px;
+    border-radius: 13px;
+  }
 
-.v3-pane.is-split .v3-pane-body .composer-tool-btn {
-  width: 24px;
-  height: 24px;
-}
+  .chat-pane-layer .t3-composer-shell .ask-deck {
+    padding: 6px 9px;
+    gap: 4px;
+    margin-bottom: 4px;
+    max-height: min(76px, 34cqh);
+  }
 
-.v3-pane.is-split .v3-pane-body .composer-switch-banner {
-  padding: 2px 6px;
-  min-height: 22px;
-}
+  .chat-pane-layer .t3-composer-shell .composer-input-wrap textarea {
+    height: 26px;
+    min-height: 26px;
+    max-height: 64px;
+    padding: 2px;
+    line-height: calc(20px * var(--ts, 1));
+  }
 
-.v3-pane.is-split .v3-pane-body .composer-queue-shelf {
-  max-height: 44px;
-}
+  .chat-pane-layer .t3-composer-shell .composer-foot {
+    min-height: 24px;
+    padding-top: 0;
+  }
 
-.v3-pane.is-split .v3-pane-body .rt-pin-drawer {
-  max-height: min(160px, 34vh);
+  .chat-pane-layer .t3-composer-shell .composer-tool-btn {
+    width: 24px;
+    height: 24px;
+  }
+
+  .chat-pane-layer .t3-composer-shell .composer-switch-banner {
+    padding: 2px 6px;
+    min-height: 22px;
+  }
+
+  .chat-pane-layer .t3-composer-shell .composer-queue-shelf {
+    margin-bottom: 3px;
+    padding: 3px 8px;
+    gap: 2px;
+    max-height: clamp(72px, 44cqh, 96px);
+  }
+
+  .chat-pane-layer .t3-composer-shell .composer-queue-item {
+    min-height: 24px;
+    padding: 2px 6px;
+  }
+
+  .chat-pane-layer .t3-composer-shell .rt-pin-drawer {
+    max-height: min(120px, 50cqh);
+  }
+
+  .chat-pane-layer .t3-composer-shell .slash-pop {
+    max-height: min(120px, 52cqh);
+  }
 }
 
 .v3-pane-empty {
@@ -3046,6 +3114,39 @@
 
 .v3-status-need {
   color: var(--v3-blocked);
+}
+
+.v3-status .voice-wake-anchor {
+  flex: 0 1 auto;
+  min-width: 0;
+  max-width: 100%;
+}
+
+.v3-status .voice-wake-anchor > .v3-status-btn {
+  flex: 0 1 auto;
+  min-width: 0;
+  max-width: 100%;
+  overflow: hidden;
+}
+
+@media (max-width: 960px) {
+  .v3-status {
+    gap: 8px;
+    padding: 0 10px;
+  }
+
+  .v3-status > .v3-status-item {
+    flex: 0 1 auto;
+    min-width: 0;
+  }
+
+  .v3-status > .v3-status-item > .truncate {
+    min-width: 0;
+  }
+
+  .v3-status .v3-keys-text + span {
+    display: none;
+  }
 }
 
 /* Peek ----------------------------------------------------------------------------------------------------------------------------------- */
