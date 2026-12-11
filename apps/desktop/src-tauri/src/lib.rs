@@ -587,6 +587,7 @@ fn on_setup(app: &mut tauri::App) -> Result<(), Box<dyn std::error::Error>> {
             };
         });
     }
+    resources::refresh_macos_webview_pids(&handle);
     local_term::warmup(&handle);
     Ok(())
 }

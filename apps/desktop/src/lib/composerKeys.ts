@@ -20,6 +20,50 @@ export const IME_GUARD_MS = 80;
 export const MIN_TEXTAREA_PX = 36;
 export const MAX_TEXTAREA_PX = 200;
 const MIN_MEASURABLE_WIDTH_PX = 32;
+const DEFAULT_FONT_SIZE_PX = 14;
+const MIN_FONT_SIZE_PX = 12;
+const SINGLE_LINE_SAFETY_PADDING_PX = 24;
+const ASCII_MAX_CHAR_WIDTH_EM = 0.9;
+const WIDE_CHAR_WIDTH_EM = 1.2;
+
+export interface ReconcileAttachmentsResult<T> {
+  kept: T[];
+  removed: T[];
+}
+
+/**
+ * Reconciles staged attachments against a composer text transition (`prevText` -> `nextText`).
+ * Removes any non-pending inline-placeholder attachment whose placeholder disappeared from
+ * `nextText` (via Cmd+A + Backspace/Delete, selection delete/replace, Cut, Cmd/Opt+Backspace,
+ * partial token corruption, paste-over-selection, or Cmd+Z undo), while preserving attachments
+ * without inline placeholders and tokens still queued in `pendingTokens` during IME composition.
+ */
+export function reconcileAttachmentsWithComposerText<
+  T extends { id: string; placeholder?: string },
+>(
+  prevText: string,
+  nextText: string,
+  attachments: readonly T[],
+  pendingTokens?: ReadonlySet<string>,
+): ReconcileAttachmentsResult<T> {
+  if (attachments.length === 0 || prevText === nextText) {
+    return { kept: attachments.length === 0 ? [] : [...attachments], removed: [] };
+  }
+  const clearedAll = prevText.length > 0 && nextText.trim() === "";
+  const kept: T[] = [];
+  const removed: T[] = [];
+  for (const att of attachments) {
+    const token = att.placeholder;
+    if (!token || pendingTokens?.has(token) || nextText.includes(token)) {
+      kept.push(att);
+    } else if (prevText.includes(token) || clearedAll) {
+      removed.push(att);
+    } else {
+      kept.push(att);
+    }
+  }
+  return { kept, removed };
+}
 
 export interface ComposerImeGate {
   composing: boolean;
@@ -129,9 +173,39 @@ export function composerEnterAction(
   return "submit";
 }
 
-function resolveTextareaBoundsPx(el: HTMLTextAreaElement): { minPx: number; maxPx: number } {
+export interface ResizeComposerTextareaOptions {
+  forceMeasure?: boolean;
+}
+
+interface TextareaStyleMetrics {
+  minPx: number;
+  maxPx: number;
+  fontSizePx: number;
+  horizontalInsetPx: number;
+}
+
+interface TextareaLayoutCache extends TextareaStyleMetrics {
+  value: string;
+  width: number;
+  height: number;
+  overflowY: string;
+  styleValid: boolean;
+}
+
+const textareaLayoutCache = new WeakMap<HTMLTextAreaElement, TextareaLayoutCache>();
+const observedTextareas = new WeakSet<HTMLTextAreaElement>();
+
+export function invalidateComposerTextareaCache(el: HTMLTextAreaElement | null): void {
+  if (!el) return;
+  const entry = textareaLayoutCache.get(el);
+  if (entry) entry.styleValid = false;
+}
+
+function readTextareaStyleMetrics(el: HTMLTextAreaElement): TextareaStyleMetrics {
   let minPx = MIN_TEXTAREA_PX;
   let maxPx = MAX_TEXTAREA_PX;
+  let fontSizePx = DEFAULT_FONT_SIZE_PX;
+  let horizontalInsetPx = SINGLE_LINE_SAFETY_PADDING_PX;
   if (typeof window !== "undefined" && typeof window.getComputedStyle === "function") {
     try {
       const cs = window.getComputedStyle(el);
@@ -143,50 +217,192 @@ function resolveTextareaBoundsPx(el: HTMLTextAreaElement): { minPx: number; maxP
       if (Number.isFinite(cssMin) && cssMin > 0) {
         minPx = Math.min(cssMin, MIN_TEXTAREA_PX);
       }
+      const cssFont = Number.parseFloat(cs.fontSize);
+      if (Number.isFinite(cssFont) && cssFont > 0) {
+        fontSizePx = Math.max(cssFont, MIN_FONT_SIZE_PX);
+      }
+      const padL = Number.parseFloat(cs.paddingLeft);
+      const padR = Number.parseFloat(cs.paddingRight);
+      const indent = Number.parseFloat(cs.textIndent);
+      const extraInset =
+        (Number.isFinite(padL) && padL > 0 ? padL : 0) +
+        (Number.isFinite(padR) && padR > 0 ? padR : 0) +
+        (Number.isFinite(indent) && indent > 0 ? indent : 0);
+      horizontalInsetPx = extraInset + SINGLE_LINE_SAFETY_PADDING_PX;
     } catch {
       // Synthetic non-DOM test elements fall back to default bounds.
     }
   }
   minPx = Math.min(minPx, maxPx);
+  return { minPx, maxPx, fontSizePx, horizontalInsetPx };
+}
+
+export function resolveTextareaBoundsPx(el: HTMLTextAreaElement): { minPx: number; maxPx: number } {
+  const { minPx, maxPx } = readTextareaStyleMetrics(el);
   return { minPx, maxPx };
 }
 
-export function resizeComposerTextarea(el: HTMLTextAreaElement | null, composing = false): void {
+function fitsConservativelyOnSingleLine(
+  value: string,
+  clientWidth: number,
+  fontSizePx: number,
+  horizontalInsetPx: number,
+): boolean {
+  if (clientWidth < MIN_MEASURABLE_WIDTH_PX) return false;
+  const availPx = clientWidth - horizontalInsetPx;
+  if (availPx <= 0) return false;
+  const em = Math.max(fontSizePx, MIN_FONT_SIZE_PX);
+  if (value.length * em * ASCII_MAX_CHAR_WIDTH_EM > availPx) return false;
+  let estPx = 0;
+  for (let i = 0; i < value.length; i += 1) {
+    const code = value.charCodeAt(i);
+    if (code === 10 || code === 13 || code === 9) return false;
+    estPx += code <= 0x7f ? em * ASCII_MAX_CHAR_WIDTH_EM : em * WIDE_CHAR_WIDTH_EM;
+    if (estPx > availPx) return false;
+  }
+  return true;
+}
+
+export function resizeComposerTextarea(
+  el: HTMLTextAreaElement | null,
+  composing = false,
+  opts?: ResizeComposerTextareaOptions,
+): void {
   if (!el) return;
+  const forceMeasure = Boolean(opts?.forceMeasure);
+  const val = el.value;
+  const cached = textareaLayoutCache.get(el);
+  const isObserved = observedTextareas.has(el);
+
+  if (cached && cached.styleValid && !forceMeasure) {
+    const externalWidthChanged =
+      !isObserved &&
+      typeof el.clientWidth === "number" &&
+      Number.isFinite(el.clientWidth) &&
+      el.clientWidth !== cached.width;
+
+    if (!externalWidthChanged) {
+      const inlineHeightMatches = el.style.height === `${cached.height}px`;
+      const inlineOverflowMatches = el.style.overflowY === cached.overflowY;
+
+      if (val.length === 0) {
+        const emptyHeight = `${cached.minPx}px`;
+        if (el.style.height !== emptyHeight) el.style.height = emptyHeight;
+        if (el.style.overflowY !== "hidden") el.style.overflowY = "hidden";
+        if (cached.height !== cached.minPx || cached.overflowY !== "hidden") {
+          if (el.scrollTop !== 0) el.scrollTop = 0;
+          if (el.scrollLeft !== 0) el.scrollLeft = 0;
+        }
+        cached.value = "";
+        cached.height = cached.minPx;
+        cached.overflowY = "hidden";
+        return;
+      }
+
+      if (
+        val === cached.value &&
+        inlineHeightMatches &&
+        inlineOverflowMatches &&
+        cached.width >= MIN_MEASURABLE_WIDTH_PX
+      ) {
+        return;
+      }
+
+      if (
+        cached.height === cached.minPx &&
+        cached.overflowY === "hidden" &&
+        inlineHeightMatches &&
+        inlineOverflowMatches &&
+        fitsConservativelyOnSingleLine(val, cached.width, cached.fontSizePx, cached.horizontalInsetPx)
+      ) {
+        cached.value = val;
+        return;
+      }
+    }
+  }
+
   if (el.scrollLeft !== 0) el.scrollLeft = 0;
 
-  const { minPx, maxPx } = resolveTextareaBoundsPx(el);
+  const metrics =
+    cached && cached.styleValid && !forceMeasure
+      ? {
+          minPx: cached.minPx,
+          maxPx: cached.maxPx,
+          fontSizePx: cached.fontSizePx,
+          horizontalInsetPx: cached.horizontalInsetPx,
+        }
+      : readTextareaStyleMetrics(el);
+  const { minPx, maxPx, fontSizePx, horizontalInsetPx } = metrics;
+  const rawWidth = el.clientWidth;
+  const measuredWidth = typeof rawWidth === "number" && Number.isFinite(rawWidth) ? rawWidth : 0;
 
   // Invariant: an empty textarea MUST always sit at single-line height, even if
   // voice/IME composition was cancelled, cleared, blurred, or a cached tab was hidden.
-  if (el.value.length === 0) {
+  if (val.length === 0) {
     const emptyHeight = `${minPx}px`;
     if (el.style.height !== emptyHeight) el.style.height = emptyHeight;
     if (el.style.overflowY !== "hidden") el.style.overflowY = "hidden";
     if (el.scrollTop !== 0) el.scrollTop = 0;
+    textareaLayoutCache.set(el, {
+      value: "",
+      width: measuredWidth >= MIN_MEASURABLE_WIDTH_PX ? measuredWidth : 0,
+      height: minPx,
+      overflowY: "hidden",
+      minPx,
+      maxPx,
+      fontSizePx,
+      horizontalInsetPx,
+      styleValid: true,
+    });
     return;
   }
 
   // Skip scrollHeight measurement while hidden or collapsed to a tiny width so
   // off-screen/mid-transition reflows can never inflate the composer to MAX_TEXTAREA_PX.
-  if (el.clientWidth < MIN_MEASURABLE_WIDTH_PX) return;
+  if (rawWidth < MIN_MEASURABLE_WIDTH_PX) return;
 
   if (composing) {
     // Never collapse height to 0px during active voice/IME composition, which shifts cursor baseline.
     const curH = el.clientHeight || minPx;
-    const nextH = Math.min(Math.max(curH, el.scrollHeight, minPx), maxPx);
+    const sh = el.scrollHeight;
+    const nextH = Math.min(Math.max(curH, sh, minPx), maxPx);
+    const appliedH = nextH > curH || curH > maxPx ? nextH : curH;
     if (nextH > curH || curH > maxPx) el.style.height = `${nextH}px`;
-    el.style.overflowY = el.scrollHeight > maxPx ? "auto" : "hidden";
+    const nextOverflow = sh > maxPx ? "auto" : "hidden";
+    el.style.overflowY = nextOverflow;
+    textareaLayoutCache.set(el, {
+      value: val,
+      width: measuredWidth >= MIN_MEASURABLE_WIDTH_PX ? measuredWidth : 0,
+      height: appliedH,
+      overflowY: nextOverflow,
+      minPx,
+      maxPx,
+      fontSizePx,
+      horizontalInsetPx,
+      styleValid: true,
+    });
     return;
   }
   const prevTop = el.scrollTop;
   el.style.height = "0px";
   const sh = el.scrollHeight;
   const h = Math.min(Math.max(sh, minPx), maxPx);
+  const nextOverflow = sh > maxPx ? "auto" : "hidden";
   el.style.height = `${h}px`;
-  el.style.overflowY = sh > maxPx ? "auto" : "hidden";
+  el.style.overflowY = nextOverflow;
   if (sh > maxPx) el.scrollTop = prevTop;
   else if (el.scrollTop !== 0) el.scrollTop = 0;
+  textareaLayoutCache.set(el, {
+    value: val,
+    width: measuredWidth >= MIN_MEASURABLE_WIDTH_PX ? measuredWidth : 0,
+    height: h,
+    overflowY: nextOverflow,
+    minPx,
+    maxPx,
+    fontSizePx,
+    horizontalInsetPx,
+    styleValid: true,
+  });
 }
 
 /**
@@ -229,6 +445,9 @@ export function useComposerInput(
       roRef.current.disconnect();
       roRef.current = null;
     }
+    if (textareaRef.current && textareaRef.current !== node) {
+      observedTextareas.delete(textareaRef.current);
+    }
     textareaRef.current = node;
     lastWidthRef.current = node ? node.clientWidth : -1;
     lastMaxPxRef.current = node ? resolveTextareaBoundsPx(node).maxPx : MAX_TEXTAREA_PX;
@@ -236,10 +455,16 @@ export function useComposerInput(
     if (unmanagedRef.current && !gateRef.current.composing && node.value !== valueRef.current) {
       node.value = valueRef.current;
     }
-    resizeComposerTextarea(node, gateRef.current.composing);
+    resizeComposerTextarea(node, gateRef.current.composing, { forceMeasure: true });
     if (typeof ResizeObserver !== "undefined") {
+      observedTextareas.add(node);
       const ro = new ResizeObserver(() => {
         const w = node.clientWidth;
+        if (w < MIN_MEASURABLE_WIDTH_PX && node.value.length > 0) {
+          lastWidthRef.current = w;
+          invalidateComposerTextareaCache(node);
+          return;
+        }
         const widthChanged = w !== lastWidthRef.current;
         if (widthChanged) lastWidthRef.current = w;
         const nextBounds = resolveTextareaBoundsPx(node);
@@ -247,7 +472,7 @@ export function useComposerInput(
         if (maxChanged) lastMaxPxRef.current = nextBounds.maxPx;
         const emptyBloated = node.value.length === 0 && node.clientHeight > nextBounds.minPx + 2;
         if (widthChanged || maxChanged || emptyBloated) {
-          resizeComposerTextarea(node, gateRef.current.composing);
+          resizeComposerTextarea(node, gateRef.current.composing, { forceMeasure: true });
         }
       });
       ro.observe(node);
@@ -260,6 +485,9 @@ export function useComposerInput(
       if (roRef.current) {
         roRef.current.disconnect();
         roRef.current = null;
+      }
+      if (textareaRef.current) {
+        observedTextareas.delete(textareaRef.current);
       }
     },
     [],
@@ -282,7 +510,7 @@ export function useComposerInput(
   }, [unmanagedDuringIme, value]);
 
   const syncSize = useCallback(() => {
-    resizeComposerTextarea(textareaRef.current, gateRef.current.composing);
+    resizeComposerTextarea(textareaRef.current, gateRef.current.composing, { forceMeasure: true });
   }, []);
 
   /**

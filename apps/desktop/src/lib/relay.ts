@@ -432,7 +432,37 @@ interface DirectTryState {
   fails: number;
   stallEvictions: number;
   lastFailAt: number;
+  lastStallEvictAt: number;
+  lastPortalNudgeAt: number;
   lastError: string | null;
+}
+
+/** Minimum cooldown (ms) after the last direct failure, hard stall eviction, or portal nudge before opening a Portal may reprobe P2P. */
+export const PORTAL_DIRECT_REPROBE_COOLDOWN_MS = 15_000;
+
+export interface PortalDirectNudgeInput {
+  now: number;
+  hasOpenDirect: boolean;
+  busy: boolean;
+  nextAllowedAt: number;
+  lastFailAt: number;
+  lastStallEvictAt: number;
+  lastPortalNudgeAt: number;
+  cooldownMs?: number;
+}
+
+/**
+ * Policy deciding whether opening a Portal viewport may politely reprobe P2P ahead of long
+ * background backoff (`remoteDirectRetryBackoffMs` / `webrtcStallBackoffMs`) while strictly
+ * respecting a cooldown after recent failures, hard stall evictions, or prior portal nudges.
+ */
+export function shouldNudgeDirectForPortal(input: PortalDirectNudgeInput): boolean {
+  if (input.hasOpenDirect || input.busy) return false;
+  if (input.nextAllowedAt === Infinity) return false;
+  const cooldownMs = input.cooldownMs ?? PORTAL_DIRECT_REPROBE_COOLDOWN_MS;
+  const lastBlockedAt = Math.max(input.lastFailAt, input.lastStallEvictAt, input.lastPortalNudgeAt);
+  if (lastBlockedAt > 0 && input.now - lastBlockedAt < cooldownMs) return false;
+  return true;
 }
 
 export const WEBRTC_STALL_BACKOFF_STEPS_MS = [
@@ -1245,7 +1275,7 @@ class SocketClient {
     if (this.closed) return;
     if (this.subs.get(s.id) !== s) return;
     const link = this.direct.get(s.to);
-    const activeDirect = this.canHostStreamsOnDirect(link) ? link : undefined;
+    const activeDirect = this.canHostStreamsOnDirect(link, s.stream) ? link : undefined;
     const relayReady = this.ws?.readyState === WebSocket.OPEN;
     if (s.via) s.via.unsubscribe(s.id);
     else if (relayReady) this.send({ type: "stream_unsubscribe", id: s.id, to: s.to });
@@ -1264,12 +1294,12 @@ class SocketClient {
   private resubscribeHostStreams(hostId: string, forceAll: boolean): void {
     if (this.closed) return;
     const link = this.direct.get(hostId);
-    const activeDirect = this.canHostStreamsOnDirect(link) ? link : undefined;
     const relayReady = this.ws?.readyState === WebSocket.OPEN;
-    if (!activeDirect && !relayReady) return;
     for (const s of [...this.subs.values()]) {
       if (s.to !== hostId) continue;
       if (!forceAll && !s.needsFullResync) continue;
+      const activeDirect = this.canHostStreamsOnDirect(link, s.stream) ? link : undefined;
+      if (!activeDirect && !relayReady) continue;
       // Avoid duplicate unsub+sub when `welcome` just opened this relay stream on the current socket.
       if (!forceAll && !s.via && !activeDirect && s.openRequestedWsGen === this.wsGen) continue;
       if (s.via) s.via.unsubscribe(s.id);
@@ -1285,17 +1315,18 @@ class SocketClient {
     }
   }
 
-  private canHostStreamsOnDirect(link: DirectLink | undefined): link is DirectLink {
+  private canHostStreamsOnDirect(link: DirectLink | undefined, stream?: StreamKind): link is DirectLink {
     if (!link?.open) return false;
     if (link.transportKind !== "webrtc") return true;
-    return link.isStreamProbePassed() && !link.isDegradedForInteractive(liveStore.get().rttMs);
+    return link.canHostStream(stream, liveStore.get().rttMs);
   }
 
   private rehome(to: string, allowDirect = true): void {
     const link = this.direct.get(to);
-    const active = allowDirect && this.canHostStreamsOnDirect(link) ? link : undefined;
     for (const s of [...this.subs.values()]) {
-      if (s.to !== to || s.via === active) continue;
+      if (s.to !== to) continue;
+      const active = allowDirect && this.canHostStreamsOnDirect(link, s.stream) ? link : undefined;
+      if (s.via === active) continue;
       if (s.via) s.via.unsubscribe(s.id);
       else if (this.ws?.readyState === WebSocket.OPEN) this.send({ type: "stream_unsubscribe", id: s.id, to });
       this.subs.delete(s.id);
@@ -1314,6 +1345,12 @@ class SocketClient {
     this.rehome(link.to, false);
   }
 
+  private directStreamEligible(link: DirectLink, reason: string): void {
+    if (this.closed || this.direct.get(link.to) !== link || !link.open) return;
+    logger.info("link", `webrtc stream gate eligible for ${link.to} (${reason}); promoting eligible streams onto direct link`);
+    this.rehome(link.to, true);
+  }
+
   private async verifyWebRtcBeforeRehome(to: string, link: DirectLink): Promise<void> {
     const relayRtt = liveStore.get().rttMs;
     const probe = await link.runBurstHealthProbe(relayRtt);
@@ -1330,12 +1367,13 @@ class SocketClient {
       }
       link.evictForStall("burst-probe-failed");
     } else {
+      const portalEligible = link.canHostStream("portal", relayRtt);
       logger.info(
         "link",
-        `webrtc burst probe healthy but slower than relay for ${to} (loss=${(probe.lossRate * 100).toFixed(1)}%, p95=${probe.p95Ms ?? "n/a"}ms, relayRtt=${relayRtt ?? "n/a"}ms); keeping streams on relay`,
+        `webrtc burst probe healthy but slower than relay for ${to} (loss=${(probe.lossRate * 100).toFixed(1)}%, p95=${probe.p95Ms ?? "n/a"}ms, relayRtt=${relayRtt ?? "n/a"}ms); ${portalEligible ? "routing portal media over P2P while keeping non-portal streams on relay" : "keeping streams on relay"}`,
       );
-      if (this.ws?.readyState === WebSocket.OPEN) {
-        this.rehome(to, false);
+      if (this.ws?.readyState === WebSocket.OPEN || portalEligible) {
+        this.rehome(to, true);
       }
     }
   }
@@ -1612,6 +1650,55 @@ class SocketClient {
     this.tryDirect(to, manual);
   }
 
+  /**
+   * Polite proactive P2P probe invoked when opening a remote Portal viewport so video streaming can
+   * upgrade off Relay once `PORTAL_DIRECT_REPROBE_COOLDOWN_MS` has elapsed since the last failure or
+   * hard stall eviction, without weakening ordinary `device` frame stall backoff.
+   */
+  nudgeDirectForPortal(to: string): boolean {
+    if (this.closed) return false;
+    const existing = this.direct.get(to);
+    if (existing?.open) {
+      existing.pingNow();
+      if (existing.transportKind === "webrtc" && existing.canHostStream("portal", liveStore.get().rttMs)) {
+        this.rehome(to, true);
+      }
+      return false;
+    }
+    const relayUp = this.ws?.readyState === WebSocket.OPEN;
+    const knownLocal = native.available() && localHostIdStore.get() === to;
+    if (!relayUp && !knownLocal) return false;
+    const now = Date.now();
+    const t = this.directTry.get(to) ?? {
+      busy: false,
+      next: 0,
+      fails: 0,
+      stallEvictions: 0,
+      lastFailAt: 0,
+      lastStallEvictAt: 0,
+      lastPortalNudgeAt: 0,
+      lastError: null,
+    };
+    this.directTry.set(to, t);
+    if (
+      !shouldNudgeDirectForPortal({
+        now,
+        hasOpenDirect: false,
+        busy: t.busy,
+        nextAllowedAt: t.next,
+        lastFailAt: t.lastFailAt,
+        lastStallEvictAt: t.lastStallEvictAt,
+        lastPortalNudgeAt: t.lastPortalNudgeAt,
+      })
+    ) {
+      return false;
+    }
+    t.lastPortalNudgeAt = now;
+    t.next = 0;
+    void this.tryDirect(to, false);
+    return true;
+  }
+
   private directRttUpdated(link: DirectLink, rttMs: number): void {
     if (this.direct.get(link.to) !== link) return;
     liveStore.set((prev) => {
@@ -1645,7 +1732,16 @@ class SocketClient {
     const knownLocal = native.available() && localHostIdStore.get() === to;
     // Without the relay only this computer's own hostd is reachable (loopback bootstrap).
     if (!relayUp && !knownLocal) return Promise.resolve(null);
-    const t = this.directTry.get(to) ?? { busy: false, next: 0, fails: 0, stallEvictions: 0, lastFailAt: 0, lastError: null };
+    const t = this.directTry.get(to) ?? {
+      busy: false,
+      next: 0,
+      fails: 0,
+      stallEvictions: 0,
+      lastFailAt: 0,
+      lastStallEvictAt: 0,
+      lastPortalNudgeAt: 0,
+      lastError: null,
+    };
     this.directTry.set(to, t);
     if (t.busy) return this.directInflight.get(to) ?? Promise.resolve(null);
     if (t.next === Infinity || (!now && Date.now() < t.next)) return Promise.resolve(null);
@@ -1666,6 +1762,8 @@ class SocketClient {
           onClose: (l: DirectLink) => this.directGone(l),
           onRtt: (l: DirectLink, rttMs: number) => this.directRttUpdated(l, rttMs),
           onDegraded: (l: DirectLink, reason: string) => this.directDegraded(l, reason),
+          onStreamEligible: (l: DirectLink, reason: string) => this.directStreamEligible(l, reason),
+          getRelayRttMs: () => liveStore.get().rttMs ?? null,
         };
         let link: DirectLink | null = null;
         if (preferLoopback && native.available()) {
@@ -1811,6 +1909,8 @@ class SocketClient {
         fails: 0,
         stallEvictions: 0,
         lastFailAt: 0,
+        lastStallEvictAt: 0,
+        lastPortalNudgeAt: 0,
         lastError: null,
       };
       if (!t) this.directTry.set(link.to, state);
@@ -1818,9 +1918,11 @@ class SocketClient {
         link.connectedDurationMs > WEBRTC_STALL_RESET_AFTER_CONNECTED_MS ? 0 : state.stallEvictions;
       const nextEvictions = prevEvictions + 1;
       const backoffMs = webrtcStallBackoffMs(nextEvictions);
+      const evictedAt = Date.now();
       logger.warn("link", `direct link evicted for stall (${link.to}), staying on relay for ${Math.round(backoffMs / 1000)}s`);
       state.stallEvictions = nextEvictions;
-      if (state.next !== Infinity) state.next = Date.now() + backoffMs;
+      state.lastStallEvictAt = evictedAt;
+      if (state.next !== Infinity) state.next = evictedAt + backoffMs;
     } else if (isLocal) {
       logger.info("link", `local loopback link closed (${link.to}), redialing 127.0.0.1`);
       if (t && t.next !== Infinity) t.next = Date.now() + 250;
@@ -2096,7 +2198,7 @@ class SocketClient {
   subscribe(to: string, stream: StreamKind, params: unknown, onEvent: StreamCb, onState?: StreamCb): () => void {
     const id = `s${++this.seq}`;
     const link = this.direct.get(to);
-    const via = this.canHostStreamsOnDirect(link) ? link : undefined;
+    const via = this.canHostStreamsOnDirect(link, stream) ? link : undefined;
     if (!via && native.available() && localHostIdStore.get() === to) {
       this.tryLocalDirect();
     }
@@ -2296,6 +2398,12 @@ export function ensureDirectLinkNow(hostId: string, manual = false): void {
   const s = settingsStore.get();
   if (!hostId || (s.server && isMockServer(s.server))) return;
   activeClient?.forceDirectNow(hostId, manual);
+}
+
+export function nudgeDirectForPortal(hostId: string): boolean {
+  const s = settingsStore.get();
+  if (!hostId || (s.server && isMockServer(s.server))) return false;
+  return activeClient?.nudgeDirectForPortal(hostId) ?? false;
 }
 
 export async function measureRelayRtt(timeoutMs = 4_000): Promise<number | null> {

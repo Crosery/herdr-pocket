@@ -31,6 +31,10 @@ pub fn refresh_visibility(app: &AppHandle) {
             w.is_visible().unwrap_or(true) && !w.is_minimized().unwrap_or(false) && on_screen(&w);
         set_window_visible(shown);
     }
+    #[cfg(target_os = "macos")]
+    if macos_webview_pids_is_empty() {
+        refresh_macos_webview_pids(app);
+    }
 }
 
 /// macOS: whether any part of the window can be seen (AppKit's occlusion state). Only read on
@@ -68,7 +72,8 @@ pub struct ProcessUsage {
     /// Package idle wake-ups since start (macOS; a large part of "energy impact").
     #[serde(skip_serializing_if = "Option::is_none")]
     pub wakeups: Option<u64>,
-    /// Memory of the WebView2 helper processes (Windows); WebKit's helpers on macOS are not ours to count.
+    /// Memory of the WebView helper processes (WebView2 on Windows, WebKit2GTK descendants on
+    /// Linux, tracked `WKWebView` WebContent/GPU helpers on macOS).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub webview_bytes: Option<u64>,
 }
@@ -102,9 +107,370 @@ pub struct Usage {
     pub warnings: Vec<String>,
 }
 
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+const NANOS_PER_SEC: f64 = 1_000_000_000.0;
+
+/// Selects physical memory footprint when available, falling back to resident size.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+pub(crate) fn accumulate_rusage_footprint(phys_footprint: u64, resident_size: u64) -> u64 {
+    if phys_footprint > 0 {
+        phys_footprint
+    } else {
+        resident_size
+    }
+}
+
+/// Converts Mach absolute time ticks to seconds using the host `(numer, denom)` timebase.
+/// Uses `u128` intermediate math so long-running processes cannot overflow `u64`.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+pub(crate) fn mach_ticks_to_seconds(ticks: u64, numer: u32, denom: u32) -> f64 {
+    if ticks == 0 || numer == 0 || denom == 0 {
+        return 0.0;
+    }
+    let nanos = (u128::from(ticks).saturating_mul(u128::from(numer))) / u128::from(denom);
+    nanos as f64 / NANOS_PER_SEC
+}
+
+#[cfg(target_os = "macos")]
+const MAX_MACOS_WEBVIEW_PIDS: usize = 64;
+#[cfg(target_os = "macos")]
+const MACOS_WEBVIEW_PID_REFRESH_TIMEOUT_MS: u64 = 250;
+
+#[cfg(target_os = "macos")]
+#[repr(C)]
+struct MachTimebaseInfo {
+    numer: u32,
+    denom: u32,
+}
+
+#[cfg(target_os = "macos")]
+extern "C" {
+    fn mach_timebase_info(info: *mut MachTimebaseInfo) -> libc::c_int;
+}
+
+#[cfg(target_os = "macos")]
+fn macos_mach_timebase() -> (u32, u32) {
+    static TIMEBASE: OnceLock<(u32, u32)> = OnceLock::new();
+    *TIMEBASE.get_or_init(|| {
+        let mut info = MachTimebaseInfo { numer: 0, denom: 0 };
+        // SAFETY: `mach_timebase_info` writes two `u32` fields in `libSystem.B.dylib`.
+        let rc = unsafe { mach_timebase_info(&mut info) };
+        if rc == 0 && info.numer > 0 && info.denom > 0 {
+            (info.numer, info.denom)
+        } else {
+            (1, 1)
+        }
+    })
+}
+
+/// Converts macOS `rusage_info_v2` `(ri_user_time, ri_system_time)` Mach absolute time ticks
+/// into combined CPU seconds using `mach_timebase_info`.
+#[cfg(target_os = "macos")]
+pub(crate) fn rusage_cpu_seconds(user_ticks: u64, sys_ticks: u64) -> f64 {
+    let (numer, denom) = macos_mach_timebase();
+    mach_ticks_to_seconds(user_ticks.saturating_add(sys_ticks), numer, denom)
+}
+
+#[cfg(target_os = "macos")]
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) struct MacosPidRusage {
+    pub memory_bytes: u64,
+    pub cpu_seconds: f64,
+    pub wakeups: u64,
+}
+
+#[cfg(target_os = "macos")]
+pub(crate) fn read_macos_pid_rusage(pid: libc::pid_t) -> Result<MacosPidRusage, i32> {
+    if pid <= 0 {
+        return Err(libc::EINVAL);
+    }
+    let mut info: libc::rusage_info_v2 = unsafe { std::mem::zeroed() };
+    let ptr = &mut info as *mut libc::rusage_info_v2 as *mut libc::rusage_info_t;
+    let rc = unsafe { libc::proc_pid_rusage(pid, libc::RUSAGE_INFO_V2, ptr) };
+    if rc != 0 {
+        let err = std::io::Error::last_os_error()
+            .raw_os_error()
+            .unwrap_or(libc::ESRCH);
+        return Err(err);
+    }
+    Ok(MacosPidRusage {
+        memory_bytes: accumulate_rusage_footprint(info.ri_phys_footprint, info.ri_resident_size),
+        cpu_seconds: rusage_cpu_seconds(info.ri_user_time, info.ri_system_time),
+        wakeups: info
+            .ri_pkg_idle_wkups
+            .saturating_add(info.ri_interrupt_wkups),
+    })
+}
+
+#[cfg(target_os = "macos")]
+#[derive(Default)]
+struct MacosWebviewPidStore {
+    last_replace_gen: u64,
+    pids: Vec<libc::pid_t>,
+}
+
+#[cfg(target_os = "macos")]
+fn push_valid_pid(pids: &mut Vec<libc::pid_t>, pid: libc::pid_t, self_pid: libc::pid_t) {
+    if pid > 0
+        && pid != self_pid
+        && pids.len() < MAX_MACOS_WEBVIEW_PIDS
+        && !pids.contains(&pid)
+    {
+        pids.push(pid);
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn merge_macos_webview_pids(
+    target: &mut Vec<libc::pid_t>,
+    incoming: &[libc::pid_t],
+    self_pid: libc::pid_t,
+) {
+    for &pid in incoming {
+        push_valid_pid(target, pid, self_pid);
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn replace_macos_webview_pids(
+    target: &mut Vec<libc::pid_t>,
+    incoming: &[libc::pid_t],
+    self_pid: libc::pid_t,
+) {
+    target.clear();
+    merge_macos_webview_pids(target, incoming, self_pid);
+}
+
+#[cfg(target_os = "macos")]
+impl MacosWebviewPidStore {
+    fn commit_sweep(
+        &mut self,
+        gen: u64,
+        complete_all: bool,
+        collected: &[libc::pid_t],
+        self_pid: libc::pid_t,
+    ) {
+        if complete_all && gen >= self.last_replace_gen {
+            self.last_replace_gen = gen;
+            replace_macos_webview_pids(&mut self.pids, collected, self_pid);
+        } else {
+            merge_macos_webview_pids(&mut self.pids, collected, self_pid);
+        }
+    }
+
+    fn prune(&mut self, dead: &[libc::pid_t]) {
+        if !dead.is_empty() {
+            self.pids.retain(|pid| !dead.contains(pid));
+        }
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn macos_webview_pid_store() -> &'static Mutex<MacosWebviewPidStore> {
+    static STORE: OnceLock<Mutex<MacosWebviewPidStore>> = OnceLock::new();
+    STORE.get_or_init(|| Mutex::new(MacosWebviewPidStore::default()))
+}
+
+#[cfg(target_os = "macos")]
+fn macos_webview_pids_is_empty() -> bool {
+    macos_webview_pid_store()
+        .lock()
+        .map(|g| g.pids.is_empty())
+        .unwrap_or(true)
+}
+
+#[cfg(target_os = "macos")]
+fn snapshot_macos_webview_pids() -> Vec<libc::pid_t> {
+    macos_webview_pid_store()
+        .lock()
+        .map(|g| g.pids.clone())
+        .unwrap_or_default()
+}
+
+#[cfg(target_os = "macos")]
+fn commit_macos_webview_pid_sweep(
+    gen: u64,
+    complete_all: bool,
+    collected: &[libc::pid_t],
+    self_pid: libc::pid_t,
+) {
+    if let Ok(mut guard) = macos_webview_pid_store().lock() {
+        guard.commit_sweep(gen, complete_all, collected, self_pid);
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn prune_macos_webview_pids(dead: &[libc::pid_t]) {
+    if dead.is_empty() {
+        return;
+    }
+    if let Ok(mut guard) = macos_webview_pid_store().lock() {
+        guard.prune(dead);
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn extract_macos_wkwebview_pids(
+    wk: &objc2_web_kit::WKWebView,
+    self_pid: libc::pid_t,
+) -> Vec<libc::pid_t> {
+    use objc2::runtime::NSObjectProtocol;
+    use objc2::{msg_send, sel};
+
+    let mut out = Vec::with_capacity(2);
+    // SAFETY: `wk` is a live `WKWebView` accessed on the macOS main thread inside
+    // `with_webview`. Both selectors are guarded by `respondsToSelector:` and return
+    // `pid_t` (`i16@0:8`). Do NOT call `_networkProcessIdentifier`: WebKit traps with
+    // SIGTRAP if no network process has been launched yet.
+    if wk.respondsToSelector(sel!(_webProcessIdentifier)) {
+        let pid: libc::pid_t = unsafe { msg_send![wk, _webProcessIdentifier] };
+        push_valid_pid(&mut out, pid, self_pid);
+    }
+    if wk.respondsToSelector(sel!(_gpuProcessIdentifier)) {
+        let pid: libc::pid_t = unsafe { msg_send![wk, _gpuProcessIdentifier] };
+        push_valid_pid(&mut out, pid, self_pid);
+    }
+    out
+}
+
+#[cfg(target_os = "macos")]
+fn dispatch_macos_webview_pid_sweep(
+    app: &AppHandle,
+    done_tx: Option<tokio::sync::oneshot::Sender<()>>,
+) -> bool {
+    use std::sync::atomic::{AtomicU64, AtomicUsize};
+    use std::sync::Arc;
+
+    static SWEEP_GEN: AtomicU64 = AtomicU64::new(1);
+
+    let gen = SWEEP_GEN.fetch_add(1, Ordering::AcqRel);
+    let self_pid = std::process::id() as libc::pid_t;
+    let webviews: Vec<tauri::Webview> = app.webviews().into_values().collect();
+    if webviews.is_empty() {
+        commit_macos_webview_pid_sweep(gen, true, &[], self_pid);
+        if let Some(tx) = done_tx {
+            let _ = tx.send(());
+        }
+        return false;
+    }
+
+    struct SweepState {
+        gen: u64,
+        self_pid: libc::pid_t,
+        collected: Mutex<Vec<libc::pid_t>>,
+        pending: AtomicUsize,
+        complete_all: AtomicBool,
+        done_tx: Mutex<Option<tokio::sync::oneshot::Sender<()>>>,
+    }
+
+    impl SweepState {
+        fn finish_one(&self, ran: bool) {
+            if !ran {
+                self.complete_all.store(false, Ordering::Release);
+            }
+            if self.pending.fetch_sub(1, Ordering::AcqRel) == 1 {
+                let collected = self
+                    .collected
+                    .lock()
+                    .map(|g| g.clone())
+                    .unwrap_or_default();
+                let is_complete = self.complete_all.load(Ordering::Acquire);
+                commit_macos_webview_pid_sweep(self.gen, is_complete, &collected, self.self_pid);
+                if let Some(tx) = self.done_tx.lock().ok().and_then(|mut g| g.take()) {
+                    let _ = tx.send(());
+                }
+            }
+        }
+    }
+
+    struct SweepTicket {
+        state: Arc<SweepState>,
+        ran: bool,
+    }
+
+    impl SweepTicket {
+        fn mark_ran(&mut self) {
+            self.ran = true;
+        }
+    }
+
+    impl Drop for SweepTicket {
+        fn drop(&mut self) {
+            self.state.finish_one(self.ran);
+        }
+    }
+
+    let state = Arc::new(SweepState {
+        gen,
+        self_pid,
+        collected: Mutex::new(Vec::new()),
+        // Start with a registration sentinel so early completions cannot commit before
+        // every webview has been queued.
+        pending: AtomicUsize::new(1),
+        complete_all: AtomicBool::new(true),
+        done_tx: Mutex::new(done_tx),
+    });
+
+    let mut dispatched = 0usize;
+    for webview in webviews {
+        state.pending.fetch_add(1, Ordering::AcqRel);
+        let mut ticket = SweepTicket {
+            state: Arc::clone(&state),
+            ran: false,
+        };
+        let res = webview.with_webview(move |platform| {
+            let p = platform.inner();
+            if p.is_null() || objc2::MainThreadMarker::new().is_none() {
+                return;
+            }
+            // SAFETY: wry's WKWebView pointer on the macOS main thread.
+            let wk = unsafe { &*(p as *const objc2_web_kit::WKWebView) };
+            let pids = extract_macos_wkwebview_pids(wk, ticket.state.self_pid);
+            if let Ok(mut guard) = ticket.state.collected.lock() {
+                merge_macos_webview_pids(&mut guard, &pids, ticket.state.self_pid);
+            }
+            ticket.mark_ran();
+        });
+        if res.is_ok() {
+            dispatched += 1;
+        }
+    }
+
+    // Release registration sentinel. If zero dispatches succeeded, mark incomplete so we
+    // never wipe valid cached PIDs on transient dispatch failure.
+    state.finish_one(dispatched > 0);
+    dispatched > 0
+}
+
+#[cfg(target_os = "macos")]
+async fn refresh_macos_webview_pids_async(app: &AppHandle) {
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    if dispatch_macos_webview_pid_sweep(app, Some(tx)) {
+        let _ = tokio::time::timeout(
+            std::time::Duration::from_millis(MACOS_WEBVIEW_PID_REFRESH_TIMEOUT_MS),
+            rx,
+        )
+        .await;
+    }
+}
+
+/// Triggers a non-blocking refresh of tracked macOS `WKWebView` helper process PIDs
+/// (`WebKit.WebContent` and `WebKit.GPU`) via the main thread. No-op on other OSes.
+pub fn refresh_macos_webview_pids(app: &AppHandle) {
+    #[cfg(target_os = "macos")]
+    {
+        let _ = dispatch_macos_webview_pid_sweep(app, None);
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = app;
+    }
+}
+
 #[cfg(target_os = "macos")]
 fn process_usage() -> ProcessUsage {
     let mut out = ProcessUsage::default();
+    let self_pid = unsafe { libc::getpid() };
     unsafe {
         let mut ru: libc::rusage = std::mem::zeroed();
         if libc::getrusage(libc::RUSAGE_SELF, &mut ru) == 0 {
@@ -113,10 +479,47 @@ fn process_usage() -> ProcessUsage {
         }
         let mut info: libc::rusage_info_v2 = std::mem::zeroed();
         let ptr = &mut info as *mut libc::rusage_info_v2 as *mut libc::rusage_info_t;
-        if libc::proc_pid_rusage(libc::getpid(), libc::RUSAGE_INFO_V2, ptr) == 0 {
+        if libc::proc_pid_rusage(self_pid, libc::RUSAGE_INFO_V2, ptr) == 0 {
             out.rss_bytes = info.ri_resident_size;
             out.footprint_bytes = Some(info.ri_phys_footprint);
-            out.wakeups = Some(info.ri_pkg_idle_wkups + info.ri_interrupt_wkups);
+            out.wakeups = Some(
+                info.ri_pkg_idle_wkups
+                    .saturating_add(info.ri_interrupt_wkups),
+            );
+        }
+    }
+
+    let tracked_pids = snapshot_macos_webview_pids();
+    if !tracked_pids.is_empty() {
+        let mut wv_bytes = 0u64;
+        let mut wv_cpu_seconds = 0.0f64;
+        let mut wv_wakeups = 0u64;
+        let mut found_any = false;
+        let mut dead_pids = Vec::new();
+        for pid in tracked_pids {
+            if pid <= 0 || pid == self_pid {
+                dead_pids.push(pid);
+                continue;
+            }
+            match read_macos_pid_rusage(pid) {
+                Ok(sample) => {
+                    found_any = true;
+                    wv_bytes = wv_bytes.saturating_add(sample.memory_bytes);
+                    wv_cpu_seconds += sample.cpu_seconds;
+                    wv_wakeups = wv_wakeups.saturating_add(sample.wakeups);
+                }
+                Err(err) => {
+                    if err != libc::EINTR {
+                        dead_pids.push(pid);
+                    }
+                }
+            }
+        }
+        prune_macos_webview_pids(&dead_pids);
+        if found_any {
+            out.webview_bytes = Some(wv_bytes);
+            out.cpu_seconds += wv_cpu_seconds;
+            out.wakeups = Some(out.wakeups.unwrap_or(0).saturating_add(wv_wakeups));
         }
     }
     out
@@ -205,11 +608,51 @@ fn process_usage() -> ProcessUsage {
     out
 }
 
-/// Memory-pressure threshold (MB) for WebView RSS or process footprint that triggers
-/// frontend background-tab & idle-cache eviction (`pocket:memory-pressure`).
+/// Soft memory-pressure threshold (MiB) for WebView RSS or process footprint that prompts
+/// gentle frontend idle-cache trimming (`pocket:memory-pressure`, `level: "soft"`).
+const WEBVIEW_MEMORY_SOFT_PRESSURE_MB: u64 = 500;
+/// Hard memory-pressure threshold (MiB) for WebView RSS or process footprint that triggers
+/// aggressive frontend background-tab & idle-cache eviction (`pocket:memory-pressure`, `level: "hard"`).
 const WEBVIEW_MEMORY_PRESSURE_MB: u64 = 700;
+/// Hysteresis recovery threshold (MiB): once pressure has fired, emit
+/// `pocket:memory-pressure-clear` only after peak memory drops strictly below this level.
+const WEBVIEW_MEMORY_RECOVER_MB: u64 = 420;
 #[cfg_attr(any(target_os = "macos", windows), allow(dead_code))]
 const MAX_LINUX_PROC_DESCENDANTS: usize = 128;
+
+/// Classifies dual-tier memory pressure from WebView and host process footprint (MiB).
+pub(crate) fn classify_memory_pressure(
+    wv_mb: Option<u64>,
+    footprint_mb: u64,
+) -> Option<&'static str> {
+    let peak = wv_mb.unwrap_or(0).max(footprint_mb);
+    if peak >= WEBVIEW_MEMORY_PRESSURE_MB {
+        Some("hard")
+    } else if peak >= WEBVIEW_MEMORY_SOFT_PRESSURE_MB {
+        Some("soft")
+    } else {
+        None
+    }
+}
+
+pub(crate) fn memory_pressure_threshold_mb(level: &str) -> u64 {
+    if level == "hard" {
+        WEBVIEW_MEMORY_PRESSURE_MB
+    } else {
+        WEBVIEW_MEMORY_SOFT_PRESSURE_MB
+    }
+}
+
+/// Hysteresis recovery predicate: clears an active memory-pressure state only when peak memory
+/// drops strictly below `WEBVIEW_MEMORY_RECOVER_MB`.
+pub(crate) fn should_clear_memory_pressure(
+    was_pressured: bool,
+    wv_mb: Option<u64>,
+    footprint_mb: u64,
+) -> bool {
+    let peak = wv_mb.unwrap_or(0).max(footprint_mb);
+    was_pressured && peak < WEBVIEW_MEMORY_RECOVER_MB
+}
 
 #[cfg_attr(any(target_os = "macos", windows), allow(dead_code))]
 pub(crate) fn parse_proc_statm_rss_bytes(statm: &str, page_size: u64) -> u64 {
@@ -483,6 +926,16 @@ fn data_dirs(app: &AppHandle) -> (Option<PathBuf>, Option<PathBuf>) {
 }
 
 pub fn usage(app: &AppHandle) -> Usage {
+    usage_inner(app, true)
+}
+
+fn usage_inner(app: &AppHandle, trigger_pid_refresh: bool) -> Usage {
+    #[cfg(target_os = "macos")]
+    if trigger_pid_refresh {
+        refresh_macos_webview_pids(app);
+    }
+    #[cfg(not(target_os = "macos"))]
+    let _ = trigger_pid_refresh;
     let process = process_usage();
     let now = Instant::now();
     let (cpu_percent, wakeups_per_sec) = {
@@ -577,14 +1030,21 @@ const BYTES_PER_MIB: u64 = 1024 * 1024;
 
 pub fn start_telemetry(app: AppHandle) {
     tauri::async_runtime::spawn(async move {
+        #[cfg(target_os = "macos")]
+        refresh_macos_webview_pids_async(&app).await;
+
         let mut tick =
             tokio::time::interval(std::time::Duration::from_secs(TELEMETRY_INTERVAL_SECS));
         tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         tick.tick().await;
+        let mut was_pressured = false;
         loop {
             tick.tick().await;
+            #[cfg(target_os = "macos")]
+            refresh_macos_webview_pids_async(&app).await;
             let app_clone = app.clone();
-            let Ok(u) = tokio::task::spawn_blocking(move || usage(&app_clone)).await else {
+            let Ok(u) = tokio::task::spawn_blocking(move || usage_inner(&app_clone, false)).await
+            else {
                 continue;
             };
             let rss_mb = u.process.rss_bytes / BYTES_PER_MIB;
@@ -607,16 +1067,27 @@ pub fn start_telemetry(app: AppHandle) {
                     "windowVisible": u.window_visible,
                 }),
             );
-            if wv_mb.unwrap_or(0) >= WEBVIEW_MEMORY_PRESSURE_MB
-                || footprint_mb >= WEBVIEW_MEMORY_PRESSURE_MB
-            {
+            if let Some(level) = classify_memory_pressure(wv_mb, footprint_mb) {
+                was_pressured = true;
                 let _ = app.emit(
                     "pocket:memory-pressure",
+                    serde_json::json!({
+                        "level": level,
+                        "rssMb": rss_mb,
+                        "footprintMb": footprint_mb,
+                        "wvRssMb": wv_mb,
+                        "thresholdMb": memory_pressure_threshold_mb(level),
+                    }),
+                );
+            } else if should_clear_memory_pressure(was_pressured, wv_mb, footprint_mb) {
+                was_pressured = false;
+                let _ = app.emit(
+                    "pocket:memory-pressure-clear",
                     serde_json::json!({
                         "rssMb": rss_mb,
                         "footprintMb": footprint_mb,
                         "wvRssMb": wv_mb,
-                        "thresholdMb": WEBVIEW_MEMORY_PRESSURE_MB,
+                        "recoverMb": WEBVIEW_MEMORY_RECOVER_MB,
                     }),
                 );
             }
@@ -678,5 +1149,208 @@ mod tests {
         let (rss, ticks) = sum_linux_descendant_webview_usage(100, &procs);
         assert_eq!(rss, 512_000_000 + 64_000_000 + 4_000_000 + 256_000_000);
         assert_eq!(ticks, 300 + 50 + 5 + 120);
+    }
+
+    #[test]
+    fn classify_memory_pressure_and_recovery_hysteresis_boundaries() {
+        assert_eq!(classify_memory_pressure(None, 0), None);
+        assert_eq!(classify_memory_pressure(Some(419), 55), None);
+        assert_eq!(classify_memory_pressure(Some(499), 499), None);
+
+        assert_eq!(classify_memory_pressure(Some(500), 55), Some("soft"));
+        assert_eq!(classify_memory_pressure(Some(55), 500), Some("soft"));
+        assert_eq!(classify_memory_pressure(None, 699), Some("soft"));
+        assert_eq!(classify_memory_pressure(Some(699), 699), Some("soft"));
+        assert_eq!(memory_pressure_threshold_mb("soft"), WEBVIEW_MEMORY_SOFT_PRESSURE_MB);
+
+        assert_eq!(classify_memory_pressure(Some(700), 55), Some("hard"));
+        assert_eq!(classify_memory_pressure(Some(55), 700), Some("hard"));
+        assert_eq!(classify_memory_pressure(Some(1250), 55), Some("hard"));
+        assert_eq!(classify_memory_pressure(None, 700), Some("hard"));
+        assert_eq!(memory_pressure_threshold_mb("hard"), WEBVIEW_MEMORY_PRESSURE_MB);
+
+        assert!(!should_clear_memory_pressure(false, Some(100), 50));
+        assert!(!should_clear_memory_pressure(true, Some(499), 50));
+        assert!(!should_clear_memory_pressure(true, Some(420), 50));
+        assert!(!should_clear_memory_pressure(true, Some(100), 420));
+        assert!(should_clear_memory_pressure(true, Some(419), 55));
+        assert!(should_clear_memory_pressure(true, None, 419));
+    }
+
+    #[test]
+    fn accumulate_rusage_footprint_prefers_phys_footprint_with_rss_fallback() {
+        assert_eq!(accumulate_rusage_footprint(256_000_000, 400_000_000), 256_000_000);
+        assert_eq!(accumulate_rusage_footprint(512_000_000, 128_000_000), 512_000_000);
+        assert_eq!(accumulate_rusage_footprint(0, 320_000_000), 320_000_000);
+        assert_eq!(accumulate_rusage_footprint(0, 0), 0);
+    }
+
+    #[test]
+    fn mach_ticks_to_seconds_handles_apple_silicon_intel_zero_and_large_ticks() {
+        // Apple Silicon 24 MHz clock: numer = 125, denom = 3 -> 24_000_000 ticks == 1.0 s.
+        assert!((mach_ticks_to_seconds(24_000_000, 125, 3) - 1.0).abs() < 1e-9);
+        // Intel 1 GHz clock: numer = 1, denom = 1 -> 1_000_000_000 ticks == 1.0 s.
+        assert!((mach_ticks_to_seconds(1_000_000_000, 1, 1) - 1.0).abs() < 1e-9);
+        assert_eq!(mach_ticks_to_seconds(0, 125, 3), 0.0);
+        assert_eq!(mach_ticks_to_seconds(1_000, 0, 3), 0.0);
+        assert_eq!(mach_ticks_to_seconds(1_000, 125, 0), 0.0);
+
+        let huge = mach_ticks_to_seconds(u64::MAX / 2, 125, 3);
+        assert!(huge.is_finite() && huge > 1e11);
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn macos_webview_pid_store_dedups_caps_replaces_and_prunes() {
+        let self_pid: libc::pid_t = 1000;
+        let mut store = MacosWebviewPidStore::default();
+
+        // Full sweep deduplicates, drops <= 0 and self_pid, and caps at MAX_MACOS_WEBVIEW_PIDS.
+        let mut incoming = vec![-1, 0, self_pid, 2001, 2002, 2001];
+        for extra in 3000..(3000 + MAX_MACOS_WEBVIEW_PIDS as libc::pid_t + 10) {
+            incoming.push(extra);
+        }
+        store.commit_sweep(2, true, &incoming, self_pid);
+        assert_eq!(store.pids.len(), MAX_MACOS_WEBVIEW_PIDS);
+        assert!(!store.pids.contains(&0));
+        assert!(!store.pids.contains(&-1));
+        assert!(!store.pids.contains(&self_pid));
+        assert_eq!(store.pids[0], 2001);
+        assert_eq!(store.pids[1], 2002);
+
+        // Newer full sweep replaces stale closed-tab PIDs.
+        store.commit_sweep(3, true, &[2001, 2003], self_pid);
+        assert_eq!(store.pids, vec![2001, 2003]);
+
+        // Older out-of-order full sweep cannot clobber newer state (merges only).
+        store.commit_sweep(1, true, &[2004], self_pid);
+        assert_eq!(store.pids, vec![2001, 2003, 2004]);
+
+        // Incomplete sweep merges without wiping existing healthy PIDs.
+        store.commit_sweep(4, false, &[2005], self_pid);
+        assert_eq!(store.pids, vec![2001, 2003, 2004, 2005]);
+
+        // Prune removes dead PIDs returned by ESRCH.
+        store.prune(&[2003, 2004]);
+        assert_eq!(store.pids, vec![2001, 2005]);
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn macos_rusage_cpu_matches_getrusage_and_reads_nonzero_self_memory() {
+        // Burn a small amount of deterministic user CPU so both counters are clearly non-zero.
+        let mut acc: u64 = 0;
+        for i in 1..=2_000_000u64 {
+            acc = acc.wrapping_add(i.wrapping_mul(31));
+        }
+        std::hint::black_box(acc);
+
+        let self_pid = unsafe { libc::getpid() };
+        let sample = read_macos_pid_rusage(self_pid).expect("proc_pid_rusage on self succeeds");
+        assert!(sample.memory_bytes > 0, "expected non-zero self memory");
+
+        let mut ru: libc::rusage = unsafe { std::mem::zeroed() };
+        assert_eq!(unsafe { libc::getrusage(libc::RUSAGE_SELF, &mut ru) }, 0);
+        let getrusage_secs = (ru.ru_utime.tv_sec as f64 + ru.ru_utime.tv_usec as f64 / 1e6)
+            + (ru.ru_stime.tv_sec as f64 + ru.ru_stime.tv_usec as f64 / 1e6);
+
+        let mut info: libc::rusage_info_v2 = unsafe { std::mem::zeroed() };
+        let ptr = &mut info as *mut libc::rusage_info_v2 as *mut libc::rusage_info_t;
+        assert_eq!(
+            unsafe { libc::proc_pid_rusage(self_pid, libc::RUSAGE_INFO_V2, ptr) },
+            0
+        );
+        let (numer, denom) = macos_mach_timebase();
+        let converted_secs =
+            mach_ticks_to_seconds(info.ri_user_time.saturating_add(info.ri_system_time), numer, denom);
+        let diff = (converted_secs - getrusage_secs).abs();
+        let tolerance = (getrusage_secs * 0.25).max(0.05);
+        assert!(
+            diff <= tolerance,
+            "mach_ticks_to_seconds ({converted_secs:.6}s, timebase={numer}/{denom}) diverged from getrusage ({getrusage_secs:.6}s) by {diff:.6}s"
+        );
+        assert!(sample.cpu_seconds > 0.0);
+
+        // Invalid / non-existent PIDs fail cleanly so caller can prune stale entries.
+        assert_eq!(read_macos_pid_rusage(0), Err(libc::EINVAL));
+        assert_eq!(read_macos_pid_rusage(-5), Err(libc::EINVAL));
+        assert!(read_macos_pid_rusage(i32::MAX).is_err());
+    }
+
+    #[test]
+    fn dual_tier_memory_pressure_hysteresis_lifecycle_never_flaps() {
+        let samples: &[(Option<u64>, u64)] = &[
+            (Some(120), 55),
+            (Some(499), 55),
+            (Some(500), 55),  // soft
+            (Some(620), 55),  // soft
+            (Some(450), 55),  // hysteresis hold (no clear)
+            (Some(700), 55),  // hard
+            (Some(1250), 55), // hard
+            (Some(680), 55),  // soft
+            (Some(420), 55),  // exact recover boundary (no clear)
+            (Some(419), 55),  // clear!
+            (Some(380), 55),  // already clear (no duplicate clear)
+            (Some(510), 55),  // soft again
+            (Some(200), 55),  // clear again!
+        ];
+        let mut was_pressured = false;
+        let mut events: Vec<&'static str> = Vec::new();
+        for &(wv_mb, footprint_mb) in samples {
+            if let Some(level) = classify_memory_pressure(wv_mb, footprint_mb) {
+                was_pressured = true;
+                events.push(level);
+            } else if should_clear_memory_pressure(was_pressured, wv_mb, footprint_mb) {
+                was_pressured = false;
+                events.push("clear");
+            }
+        }
+        assert_eq!(
+            events,
+            vec!["soft", "soft", "hard", "hard", "soft", "clear", "soft", "clear"]
+        );
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn macos_webview_pid_store_survives_concurrent_sweep_and_prune_storm() {
+        use std::sync::Arc;
+
+        let self_pid: libc::pid_t = 4242;
+        let store = Arc::new(Mutex::new(MacosWebviewPidStore::default()));
+        let mut handles = Vec::new();
+        for tid in 0..16u64 {
+            let store = Arc::clone(&store);
+            handles.push(std::thread::spawn(move || {
+                for step in 0..200u64 {
+                    let gen = tid * 200 + step;
+                    let base = ((tid * 17 + step) % 90) as libc::pid_t;
+                    let batch = [
+                        -1,
+                        0,
+                        self_pid,
+                        10_000 + base,
+                        10_000 + base + 1,
+                        10_000 + base,
+                    ];
+                    let mut guard = store.lock().expect("lock not poisoned");
+                    guard.commit_sweep(gen, step % 3 != 0, &batch, self_pid);
+                    if step % 5 == 0 {
+                        guard.prune(&[10_000 + base]);
+                    }
+                    assert!(guard.pids.len() <= MAX_MACOS_WEBVIEW_PIDS);
+                    assert!(!guard.pids.contains(&0));
+                    assert!(!guard.pids.contains(&-1));
+                    assert!(!guard.pids.contains(&self_pid));
+                    let mut sorted = guard.pids.clone();
+                    sorted.sort_unstable();
+                    sorted.dedup();
+                    assert_eq!(sorted.len(), guard.pids.len(), "duplicate PIDs detected");
+                }
+            }));
+        }
+        for h in handles {
+            h.join().expect("worker thread completed without panic");
+        }
     }
 }

@@ -469,6 +469,12 @@ const RUNTIME_REFRESH_MS = 15_000; // share the port discovery cadence
 const PEER_QUEUE_LIMIT = 16; // bounded steering work per targeted terminal
 const MODEL_READ_TTL_MS = 5000; // one normal screen scan
 const MAX_CODEX_SCREEN_PROBES = 4;
+/** Scrollback lines fetched when probing Codex footer + dialogue anchors (covers inline blank viewport padding). */
+const CODEX_SCREEN_HISTORY_LINES = 120;
+/** Cooldown between background Codex screen-hint retries while an agent remains unbound. */
+const CODEX_SCREEN_RETRY_COOLDOWN_MS = 5_000;
+/** Fallback Uniflo tail event count checked when a Codex rollout file is unavailable locally. */
+const CODEX_DISAMBIG_UNIFLO_TAIL_LIMIT = 24;
 
 /**
  * Runs on each computer: publishes its herdr agents to the relay and answers
@@ -1764,17 +1770,46 @@ export class Host {
     const term = this.hc.terminals.get(a.localId)!;
     const cwd = term.foreground!.cwd!;
     const title = term.title!;
-    const entry: CodexScreenHint = { signature, retryAt: Date.now() + 5_000 };
+    const entry: CodexScreenHint = { signature, retryAt: Date.now() + CODEX_SCREEN_RETRY_COOLDOWN_MS };
     this.codexScreenHints.set(a.key, entry);
     this.codexScreenProbes += 1;
     entry.pending = (async () => {
-      const screen = await this.hc.snapshotText(a.localId);
-      const key = await this.sessionHints.codexScreenSession(cwd, title, screen);
+      const screen = await this.hc.snapshotText(a.localId, CODEX_SCREEN_HISTORY_LINES);
+      const clearedPrevKey = this.sessionClearedByAgent.get(a.key)?.prevSessionKey;
+      const blockedSessionKeys = clearedPrevKey ? new Set([clearedPrevKey]) : undefined;
+      const key = await this.sessionHints.codexScreenSession(cwd, title, screen, {
+        blockedSessionKeys,
+        resolveCandidate: async (candidateKey) => {
+          const meta = await this.uniflo.getSessionMeta(candidateKey);
+          if (!meta || meta.key !== candidateKey) return null;
+          return { cwd: meta.cwd, parent: meta.parent, source: meta.source };
+        },
+        resolveCandidateTailTexts: async (candidateKey) => {
+          const page = await this.uniflo.events(candidateKey, CODEX_DISAMBIG_UNIFLO_TAIL_LIMIT);
+          const texts: string[] = [];
+          for (const ev of page.events) {
+            if (
+              (ev.kind === "user_message" || ev.kind === "assistant_message") &&
+              typeof ev.text === "string" &&
+              ev.text.trim()
+            ) {
+              texts.push(ev.text);
+            }
+          }
+          return texts;
+        },
+      });
       if (!key || this.codexScreenHints.get(a.key) !== entry || this.codexScreenSignature(a) !== signature) return;
       if (this.sessionClearedByAgent.get(a.key)?.prevSessionKey === key) return;
       const session = await this.uniflo.getSessionMeta(key);
       if (this.codexScreenHints.get(a.key) !== entry || this.codexScreenSignature(a) !== signature) return;
-      if (session?.key !== key || session.parent || session.cwd !== cwd) return;
+      const normPath = (p: string | undefined) => {
+        if (!p) return "";
+        const slashed = p.trim().replace(/\\/g, "/");
+        if (slashed === "/" || /^[A-Za-z]:\/$/.test(slashed)) return slashed;
+        return slashed.replace(/\/+$/, "");
+      };
+      if (session?.key !== key || session.parent || normPath(session.cwd) !== normPath(cwd)) return;
       entry.sessionKey = key;
       entry.retryAt = Infinity;
     })().catch(() => {

@@ -357,16 +357,23 @@ export function shouldFetchPinBarRuntime(input: {
   return null;
 }
 
+export interface ChatRuntimePinBarState {
+  visible: boolean;
+  expanded: boolean;
+}
+
 export function ChatRuntimePinBar({
   agent,
   fallbackTodoList,
   onOpenInspector,
+  onStateChange,
   defaultExpanded,
   visible = true,
 }: {
   agent: Agent;
   fallbackTodoList?: AgentTodoList | null;
   onOpenInspector?: (tab: ChatRuntimePinTab) => void;
+  onStateChange?: (state: ChatRuntimePinBarState) => void;
   defaultExpanded?: boolean;
   visible?: boolean;
 }) {
@@ -517,14 +524,29 @@ export function ChatRuntimePinBar({
   }, [drawerPhase, visible]);
 
   useEffect(() => {
-    if (drawerPhase !== "opening" && drawerPhase !== "open") return;
+    if (!visible || (drawerPhase !== "opening" && drawerPhase !== "open")) return;
     const drawer = drawerRef.current;
     if (!drawer || drawer.scrollHeight <= drawer.clientHeight + 2) return;
     const activeRow = drawer.querySelector<HTMLElement>(".rt-pin-todo-row.is-active");
     if (activeRow && typeof activeRow.scrollIntoView === "function") {
       activeRow.scrollIntoView({ block: "nearest" });
     }
-  }, [drawerPhase, todoList]);
+  }, [drawerPhase, todoList, visible]);
+
+  const onStateChangeRef = useRef(onStateChange);
+  onStateChangeRef.current = onStateChange;
+  const pinBarRendered = Boolean(hasTodos && todoList);
+  const pinBarExpanded = pinBarRendered && expanded;
+
+  useIsomorphicLayoutEffect(() => {
+    onStateChangeRef.current?.({ visible: pinBarRendered, expanded: pinBarExpanded });
+  }, [pinBarExpanded, pinBarRendered]);
+
+  useEffect(() => {
+    return () => {
+      onStateChangeRef.current?.({ visible: false, expanded: false });
+    };
+  }, []);
 
   const activeTodoHeadline = useMemo(() => {
     if (!todoList || todoList.items.length === 0) return "";

@@ -1257,11 +1257,22 @@ export function DesktopShell({
   useEffect(() => {
     const WINDOW_IDLE_CLEANUP_MS = 30_000;
     let hiddenCleanupTimer: number | null = null;
-    const syncFocusAttr = () => {
+    const syncFocusAttr = (focusedOverride?: boolean) => {
       if (typeof document === "undefined") return;
       const isHidden = document.hidden;
-      const isInactive = isHidden || !document.hasFocus();
+      const isUnfocused = focusedOverride !== undefined ? !focusedOverride : !document.hasFocus();
+      const isInactive = isHidden || isUnfocused;
       document.documentElement.dataset.appFocused = isInactive ? "false" : "true";
+      if (isHidden) {
+        document.documentElement.dataset.windowHidden = "1";
+      } else {
+        delete document.documentElement.dataset.windowHidden;
+      }
+      if (isUnfocused) {
+        document.documentElement.dataset.windowIdle = "1";
+      } else {
+        delete document.documentElement.dataset.windowIdle;
+      }
       if (isInactive) {
         if (hiddenCleanupTimer === null) {
           hiddenCleanupTimer = window.setTimeout(() => {
@@ -1282,33 +1293,48 @@ export function DesktopShell({
       if (typeof document !== "undefined" && (document.hidden || !document.hasFocus())) return;
       refreshHostSpaces();
     };
-    const onVisOrFocus = () => {
+    const onFocus = () => {
+      syncFocusAttr(true);
+      syncSpaces();
+    };
+    const onBlur = () => {
+      syncFocusAttr(false);
+    };
+    const onVisibilityChange = () => {
       syncFocusAttr();
       syncSpaces();
     };
     syncFocusAttr();
     const timer = window.setInterval(syncSpaces, 45_000);
-    window.addEventListener("focus", onVisOrFocus);
-    window.addEventListener("blur", syncFocusAttr);
+    window.addEventListener("focus", onFocus);
+    window.addEventListener("blur", onBlur);
     window.addEventListener("resize", invalidateActiveTerminalPaneBox);
-    document.addEventListener("visibilitychange", onVisOrFocus);
+    document.addEventListener("visibilitychange", onVisibilityChange);
 
     let cancelled = false;
     let unlistenMemoryPressure: (() => void) | null = null;
+    let unlistenMemoryPressureClear: (() => void) | null = null;
     if (native.available()) {
       void import("@tauri-apps/api/event")
         .then(({ listen }) =>
-          listen("pocket:memory-pressure", (ev) => {
-            releaseInactiveWebglOnHide();
-            trimSessionEventsCacheForBackground();
-            window.dispatchEvent(new CustomEvent("pocket:memory-pressure", { detail: ev.payload }));
-          }),
+          Promise.all([
+            listen("pocket:memory-pressure", (ev) => {
+              releaseInactiveWebglOnHide();
+              trimSessionEventsCacheForBackground();
+              window.dispatchEvent(new CustomEvent("pocket:memory-pressure", { detail: ev.payload }));
+            }),
+            listen("pocket:memory-pressure-clear", (ev) => {
+              window.dispatchEvent(new CustomEvent("pocket:memory-pressure-clear", { detail: ev.payload }));
+            }),
+          ]),
         )
-        .then((unlisten) => {
+        .then(([unlistenPressure, unlistenClear]) => {
           if (cancelled) {
-            unlisten();
+            unlistenPressure();
+            unlistenClear();
           } else {
-            unlistenMemoryPressure = unlisten;
+            unlistenMemoryPressure = unlistenPressure;
+            unlistenMemoryPressureClear = unlistenClear;
           }
         })
         .catch(() => {});
@@ -1318,12 +1344,18 @@ export function DesktopShell({
       cancelled = true;
       unlistenMemoryPressure?.();
       unlistenMemoryPressure = null;
+      unlistenMemoryPressureClear?.();
+      unlistenMemoryPressureClear = null;
       if (hiddenCleanupTimer !== null) window.clearTimeout(hiddenCleanupTimer);
       window.clearInterval(timer);
-      window.removeEventListener("focus", onVisOrFocus);
-      window.removeEventListener("blur", syncFocusAttr);
+      window.removeEventListener("focus", onFocus);
+      window.removeEventListener("blur", onBlur);
       window.removeEventListener("resize", invalidateActiveTerminalPaneBox);
-      document.removeEventListener("visibilitychange", onVisOrFocus);
+      document.removeEventListener("visibilitychange", onVisibilityChange);
+      if (typeof document !== "undefined") {
+        delete document.documentElement.dataset.windowHidden;
+        delete document.documentElement.dataset.windowIdle;
+      }
     };
   }, []);
 

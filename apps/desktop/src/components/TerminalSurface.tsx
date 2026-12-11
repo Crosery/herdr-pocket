@@ -88,7 +88,41 @@ import { extractPromptCommandFromXterm, feedLocalCommandLineBuffer } from "../li
 
 /** Debounce interval for recomputing terminal search matches while live PTY output streams. */
 const TERM_SEARCH_LIVE_RECOMPUTE_DEBOUNCE_MS = 150;
+/** Pending offscreen byte threshold above which soft memory-pressure flushes inactive PTY buffers. */
+const MEMORY_PRESSURE_SOFT_PENDING_TRIM_BYTES = 64 * 1024;
 let termSearchInstanceSeq = 0;
+
+/**
+ * Ref-counted `.has-term-search` ownership per ancestor element (`.term-pane-layer` and `.v3-main`)
+ * so multiple split terminal panes opening/closing search bars never clobber each other, replacing
+ * expensive `:has(.tp-term-search)` ancestor selectors.
+ */
+const termSearchClassOwners = new WeakMap<Element, Set<symbol>>();
+
+function acquireTermSearchClass(el: Element | null, token: symbol): void {
+  if (!el) return;
+  let owners = termSearchClassOwners.get(el);
+  if (!owners) {
+    owners = new Set<symbol>();
+    termSearchClassOwners.set(el, owners);
+  }
+  owners.add(token);
+  el.classList.add("has-term-search");
+}
+
+function releaseTermSearchClass(el: Element | null, token: symbol): void {
+  if (!el) return;
+  const owners = termSearchClassOwners.get(el);
+  if (!owners) {
+    el.classList.remove("has-term-search");
+    return;
+  }
+  owners.delete(token);
+  if (owners.size === 0) {
+    termSearchClassOwners.delete(el);
+    el.classList.remove("has-term-search");
+  }
+}
 
 const TERM_SEARCH_TOGGLE_BASE: CSSProperties = {
   display: "inline-flex",
@@ -655,6 +689,7 @@ export function TerminalSurface({
 
   useLocalHostDeviceId();
   const fontCatalog = useTerminalFontCatalog();
+  const wrapRef = useRef<HTMLDivElement>(null);
   const hostRef = useRef<HTMLDivElement>(null);
   const underlayRef = useRef<HTMLDivElement>(null);
   const overlayRef = useRef<HTMLDivElement>(null);
@@ -1486,7 +1521,9 @@ export function TerminalSurface({
                 placement.rows = Math.max(1, Math.ceil(asset.height / cellPxH));
               }
             }
-            requestAnimationFrame(paintOverlays);
+            if (activeRef.current && (typeof document === "undefined" || !document.hidden)) {
+              requestAnimationFrame(paintOverlays);
+            }
           }
         };
       } else if (img.onload) {
@@ -1898,7 +1935,11 @@ export function TerminalSurface({
         }
       }
       clearTerminalTextureAtlasSafe(term, webglRef.current);
-      term.refresh(0, Math.max(0, term.rows - 1));
+      if (activeRef.current && (typeof document === "undefined" || !document.hidden)) {
+        term.refresh(0, Math.max(0, term.rows - 1));
+      } else {
+        dirtyWhileInactiveRef.current = true;
+      }
       if (lastReportedColorModeRef.current !== activeSpec.mode) {
         lastReportedColorModeRef.current = activeSpec.mode;
         if (colorSchemeReportRef.current) {
@@ -1906,7 +1947,9 @@ export function TerminalSurface({
         }
       }
       syncResize(term);
-      requestAnimationFrame(paintOverlays);
+      if (activeRef.current && (typeof document === "undefined" || !document.hidden)) {
+        requestAnimationFrame(paintOverlays);
+      }
     };
     apply(fontFamily);
     void ensureTerminalFontLoaded(termCfg.fontFamily, termCfg.fontWeight >= 600).then((loaded) => {
@@ -1991,18 +2034,20 @@ export function TerminalSurface({
     const fitAddon = new FitAddon();
     const unicode11 = new Unicode11Addon();
     let imageAddonLoaded = false;
+    let imageAddon: ImageAddon | null = null;
     const ensureImageAddonLoaded = () => {
       if (imageAddonLoaded || !alive || termRef.current !== term) return;
       imageAddonLoaded = true;
       try {
-        const imageAddon = new ImageAddon({
+        const addon = new ImageAddon({
           enableSizeReports: true,
           storageLimit: 12,
           showPlaceholder: true,
           sixelSupport: true,
           iipSupport: true,
         });
-        term.loadAddon(imageAddon);
+        term.loadAddon(addon);
+        imageAddon = addon;
       } catch {
         // ignore if terminal is tearing down or ImageAddon unsupported
       }
@@ -2173,9 +2218,14 @@ export function TerminalSurface({
           appliedVisualSigRef.current = nextSig;
           term.options.fontFamily = nextFamily;
           clearTerminalTextureAtlasSafe(term, webglRef.current);
-          term.refresh(0, Math.max(0, term.rows - 1));
-          syncResize(term);
-          requestAnimationFrame(paintOverlays);
+          if (activeRef.current && (typeof document === "undefined" || !document.hidden)) {
+            term.refresh(0, Math.max(0, term.rows - 1));
+            syncResize(term);
+            requestAnimationFrame(paintOverlays);
+          } else {
+            dirtyWhileInactiveRef.current = true;
+            pendingViewportSyncRef.current = true;
+          }
         }
       }
     });
@@ -2246,15 +2296,19 @@ export function TerminalSurface({
       (overlayRef.current?.childElementCount ?? 0) > 0;
 
     const scheduleOverlay = () => {
+      if (!activeRef.current || (typeof document !== "undefined" && document.hidden)) return;
       if (!hasOverlayContent()) return;
       if (rafOverlay || overlayMicroQueued) return;
       rafOverlay = requestAnimationFrame(() => {
         rafOverlay = 0;
-        if (alive && termRef.current === term) paintOverlays();
+        if (alive && activeRef.current && (typeof document === "undefined" || !document.hidden) && termRef.current === term) {
+          paintOverlays();
+        }
       });
     };
 
     const flushOverlaySoon = () => {
+      if (!activeRef.current || (typeof document !== "undefined" && document.hidden)) return;
       if (!hasOverlayContent()) {
         if (!didOrphanNudge && kittyAssetsRef.current.size === 0) {
           scheduleOrphanVirtualNudge();
@@ -2265,7 +2319,9 @@ export function TerminalSurface({
       overlayMicroQueued = true;
       queueMicrotask(() => {
         overlayMicroQueued = false;
-        if (!alive || termRef.current !== term) return;
+        if (!alive || !activeRef.current || (typeof document !== "undefined" && document.hidden) || termRef.current !== term) {
+          return;
+        }
         if (rafOverlay) {
           cancelAnimationFrame(rafOverlay);
           rafOverlay = 0;
@@ -2348,7 +2404,12 @@ export function TerminalSurface({
       }
       syncBottomSticky();
       flushOverlaySoon();
-      if (searchOpenRef.current && searchQueryRef.current) {
+      if (
+        searchOpenRef.current &&
+        searchQueryRef.current &&
+        activeRef.current &&
+        (typeof document === "undefined" || !document.hidden)
+      ) {
         scheduleLiveSearchRecomputeRef.current();
       }
     });
@@ -2384,6 +2445,7 @@ export function TerminalSurface({
         lastUnnumberedImgId = null;
         for (const a of kittyAssetsRef.current.values()) revokeAssetUrl(a.url);
         kittyAssetsRef.current.clear();
+        overlayNodesRef.current.clear();
         placeholderRewriter.reset();
         if (underlayRef.current && underlayRef.current.childElementCount > 0) underlayRef.current.replaceChildren();
         if (overlayRef.current && overlayRef.current.childElementCount > 0) overlayRef.current.replaceChildren();
@@ -3730,7 +3792,9 @@ export function TerminalSurface({
           }
           if (!initialReadyDone) markHostReady("fallback");
         }
-        paintOverlays();
+        if (activeRef.current && (typeof document === "undefined" || !document.hidden)) {
+          paintOverlays();
+        }
       });
     };
 
@@ -3816,7 +3880,9 @@ export function TerminalSurface({
               externalSizeOverrideRef.current = false;
               syncResize(term, true);
             }
-            paintOverlays();
+            if (activeRef.current && (typeof document === "undefined" || !document.hidden)) {
+              paintOverlays();
+            }
           });
         }
       }
@@ -4163,9 +4229,72 @@ export function TerminalSurface({
       pendingRelayFallbackOnActivate = false;
       oldUnsub();
     };
-    const onWindowIdleOrMemoryPressure = () => {
-      if (!activeRef.current && unsubRelay) {
+    let resizeRaf = 0;
+    let resizeSettleTimer = 0;
+    const cancelPendingBackgroundFrames = () => {
+      if (rafOverlay) {
+        cancelAnimationFrame(rafOverlay);
+        rafOverlay = 0;
+      }
+      if (resizeRaf) {
+        cancelAnimationFrame(resizeRaf);
+        resizeRaf = 0;
+      }
+      if (resizeSettleTimer) {
+        window.clearTimeout(resizeSettleTimer);
+        resizeSettleTimer = 0;
+      }
+      if (orphanNudgeTimer) {
+        window.clearTimeout(orphanNudgeTimer);
+        orphanNudgeTimer = 0;
+      }
+      if (searchLiveRecomputeTimerRef.current !== null) {
+        clearTimeout(searchLiveRecomputeTimerRef.current);
+        searchLiveRecomputeTimerRef.current = null;
+      }
+    };
+    const onWindowIdleOrMemoryPressure = (ev?: Event) => {
+      if (!alive || activeRef.current) return;
+      cancelPendingBackgroundFrames();
+      if (unsubRelay) {
         suspendInactiveRelayStream();
+      }
+      if (ev?.type === "pocket:memory-pressure") {
+        const detail = (ev as CustomEvent<{ level?: string } | string | null> | undefined)?.detail;
+        const level =
+          typeof detail === "string"
+            ? detail
+            : detail && typeof detail === "object" && typeof detail.level === "string"
+              ? detail.level
+              : "soft";
+        // Release WebGL slot & GPU context for this inactive terminal (both "soft" and "hard" pressure).
+        detachWebgl();
+        // Clear cached xterm texture atlas and ImageAddon / Kitty image textures safely.
+        try {
+          clearTerminalTextureAtlasSafe(term, null);
+        } catch {
+          // ignore if terminal is tearing down
+        }
+        try {
+          imageAddon?.reset();
+        } catch {
+          // ignore if ImageAddon already disposed
+        }
+        if (hasOverlayContent() || overlayNodesRef.current.size > 0 || pendingKittyAssets.size > 0) {
+          pendingKittyAssets.clear();
+          clearAllTerminalOverlays(false);
+        }
+        if (fallbackLines.length > 0) {
+          fallbackLines = [];
+        }
+        // Trim oversized offscreen pending buffers safely into xterm's bounded scrollback without dropping head VT state.
+        if (pendingByteCount > 0) {
+          const trimThreshold = level === "hard" ? 0 : MEMORY_PRESSURE_SOFT_PENDING_TRIM_BYTES;
+          if (pendingByteCount > trimThreshold) {
+            flushPendingBytes();
+          }
+        }
+        dirtyWhileInactiveRef.current = true;
       }
     };
     if (typeof window !== "undefined") {
@@ -4174,6 +4303,7 @@ export function TerminalSurface({
     }
     const pauseInactiveRelay = () => {
       if (!alive || activeRef.current) return;
+      cancelPendingBackgroundFrames();
       if (relayFallback) {
         relayFallback.dispose();
         relayFallback = null;
@@ -4491,8 +4621,6 @@ export function TerminalSurface({
       });
     }
 
-    let resizeRaf = 0;
-    let resizeSettleTimer = 0;
     let lastPtySyncAt = 0;
     let lastLiveResizeAt = 0;
     let lastResizeCostMs = 0;
@@ -4583,7 +4711,7 @@ export function TerminalSurface({
       if (pendingRectW >= 60 && pendingRectH >= 40) {
         notifyAttachReady();
       }
-      if (!activeRef.current && initialReadyDone) {
+      if (!activeRef.current || (typeof document !== "undefined" && document.hidden)) {
         pendingViewportSyncRef.current = true;
         return;
       }
@@ -4637,14 +4765,43 @@ export function TerminalSurface({
       const onChange = () => {
         if (!alive || termRef.current !== term) return;
         lastResizeSigRef.current = "";
-        syncResize(term);
-        paintOverlays();
+        if (activeRef.current && (typeof document === "undefined" || !document.hidden)) {
+          syncResize(term);
+          paintOverlays();
+        } else {
+          pendingViewportSyncRef.current = true;
+          dirtyWhileInactiveRef.current = true;
+        }
         watchDpr();
       };
       mq.addEventListener?.("change", onChange, { once: true });
       unwatchDpr = () => mq.removeEventListener?.("change", onChange);
     };
     watchDpr();
+
+    const onDocumentVisibilityChange = () => {
+      if (!alive || typeof document === "undefined") return;
+      if (document.hidden) {
+        cancelPendingBackgroundFrames();
+        if (flushRaf) {
+          cancelAnimationFrame(flushRaf);
+          flushRaf = 0;
+          if (pendingBytes.length > 0 && !flushMicroQueued && !flushTimer) {
+            flushTimer = window.setTimeout(flushPendingBytes, HIDDEN_OUTPUT_CLOCK_MS);
+          }
+        }
+      } else if (activeRef.current) {
+        if (pendingViewportSyncRef.current) {
+          scheduleSettleFlush(24);
+        }
+        if (hasOverlayContent()) {
+          scheduleOverlay();
+        }
+      }
+    };
+    if (typeof document !== "undefined") {
+      document.addEventListener("visibilitychange", onDocumentVisibilityChange);
+    }
 
     if (activeRef.current && focusedRef.current) {
       requestAnimationFrame(() => term.focus());
@@ -4673,6 +4830,10 @@ export function TerminalSurface({
         window.removeEventListener("pocket:window-idle", onWindowIdleOrMemoryPressure);
         window.removeEventListener("pocket:memory-pressure", onWindowIdleOrMemoryPressure);
       }
+      if (typeof document !== "undefined") {
+        document.removeEventListener("visibilitychange", onDocumentVisibilityChange);
+      }
+      imageAddon = null;
       prevActiveRef.current = false;
       relayFallback?.dispose();
       relayFallback = null;
@@ -5164,6 +5325,30 @@ export function TerminalSurface({
     return registerActivePaneFind(searchInstanceIdRef.current);
   }, [active, searchOpen]);
 
+  // Mirror open terminal search bar onto `.term-pane-layer` (for sibling `.session-portal-pip.in-term`)
+  // and ref-counted onto `.v3-main` (for `.aib-pip.is-below-head`) to replace `:has(.tp-term-search)`.
+  useLayoutEffect(() => {
+    if (!searchOpen) return;
+    const termLayer = wrapRef.current?.closest(".term-pane-layer") ?? null;
+    if (!termLayer) return;
+    const token = Symbol("term-pane-search");
+    acquireTermSearchClass(termLayer, token);
+    return () => {
+      releaseTermSearchClass(termLayer, token);
+    };
+  }, [searchOpen]);
+
+  useLayoutEffect(() => {
+    if (!searchOpen || !active) return;
+    const mainEl = wrapRef.current?.closest(".v3-main") ?? null;
+    if (!mainEl) return;
+    const token = Symbol("v3-main-term-search");
+    acquireTermSearchClass(mainEl, token);
+    return () => {
+      releaseTermSearchClass(mainEl, token);
+    };
+  }, [active, searchOpen]);
+
   useEffect(() => {
     if (!searchOpen) {
       clearLiveSearchRecomputeTimer();
@@ -5317,6 +5502,7 @@ export function TerminalSurface({
 
   return (
     <div
+      ref={wrapRef}
       className={`tp-term-wrap${dragOver ? " drop-over" : ""}`}
       style={wrapStyle}
       onMouseDown={(e) => {

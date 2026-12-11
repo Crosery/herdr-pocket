@@ -69,7 +69,11 @@ import {
 } from "../components/PocketUI";
 import { AgentUsageCard } from "../components/AgentUsageCard";
 import { BtwSideDrawer, executeAgentBtw, type BtwTurn } from "../components/BtwSideDrawer";
-import { ChatRuntimePinBar, extractClientFallbackTodoList } from "../components/ChatRuntimePinBar";
+import {
+  ChatRuntimePinBar,
+  extractClientFallbackTodoList,
+  type ChatRuntimePinBarState,
+} from "../components/ChatRuntimePinBar";
 import { publishAgentRecentEventsForProcessDetail } from "../components/ProcessDetailModal";
 import {
   clearClientFallbackTodoList,
@@ -235,7 +239,12 @@ import {
   isAgentTurnBusy,
   reconcileOutgoingGated,
 } from "../lib/chatQueueLogic";
-import { resizeComposerTextarea, useComposerInput, useImeKeyGuard } from "../lib/composerKeys";
+import {
+  reconcileAttachmentsWithComposerText,
+  resizeComposerTextarea,
+  useComposerInput,
+  useImeKeyGuard,
+} from "../lib/composerKeys";
 import { computeSlashChipLayout, type SlashChipLayout } from "../lib/slashChipLayout";
 import { prepareDroppedFiles, revokeAttachment, stageWorkspaceDragItem, type StagedAttachment } from "../lib/dropPreview";
 import {
@@ -716,6 +725,43 @@ export function shouldTriggerChatReturnCatchup({
 const CHAT_DOM_HIBERNATE_MIN_EVENTS = 120;
 const CHAT_DOM_HIBERNATE_IDLE_MS = 300_000;
 const STREAM_HIBERNATE_IDLE_MS = 60_000;
+export const CHAT_FOREGROUND_MAX_EVENTS = 240;
+export const CHAT_FOREGROUND_KEEP_EVENTS = 180;
+export const CHAT_HIDDEN_TRIM_MAX_EVENTS = 100;
+export const CHAT_HIDDEN_TRIM_KEEP_EVENTS = 80;
+export const CHAT_HIDDEN_TRIM_DELAY_MS = 15_000;
+
+export interface BoundedChatTailWindowResult {
+  events: ConvEvent[];
+  olderCursor: string | undefined;
+  trimmed: boolean;
+}
+
+/**
+ * Bounds the rendered ChatUI tail window using `sliceTailAtPosBoundary` so shared-`pos` Uniflo steps
+ * are never split and trimming only occurs when a valid `olderCursor` preserves lossless scroll-up pagination.
+ */
+export function computeBoundedChatTailWindow(
+  events: readonly ConvEvent[],
+  maxEvents: number,
+  keepEvents: number,
+  currentOlderCursor: string | undefined,
+): BoundedChatTailWindowResult {
+  const cap = Math.max(1, Math.floor(maxEvents));
+  const keep = Math.max(1, Math.min(cap, Math.floor(keepEvents)));
+  if (events.length <= cap) {
+    return { events: events.slice(), olderCursor: currentOlderCursor, trimmed: false };
+  }
+  const sliced = sliceTailAtPosBoundary(events, keep);
+  if (sliced.length >= events.length) {
+    return { events: events.slice(), olderCursor: currentOlderCursor, trimmed: false };
+  }
+  const firstPos = typeof sliced[0]?.pos === "string" ? sliced[0].pos.trim() : "";
+  if (!firstPos) {
+    return { events: events.slice(), olderCursor: currentOlderCursor, trimmed: false };
+  }
+  return { events: sliced, olderCursor: firstPos, trimmed: true };
+}
 const CHAT_FIND_HIGHLIGHT_OUTLINE = "2px solid var(--accent, var(--primary))";
 const CHAT_FIND_HIGHLIGHT_OFFSET = "3px";
 const CHAT_FIND_HIGHLIGHT_RADIUS = "10px";
@@ -1028,11 +1074,21 @@ export const AgentDetailPanel = memo(function AgentDetailPanel({
   }, []);
   const [chipDismissedPrefix, setChipDismissedPrefix] = useState<string | null>(null);
   const [composerComposing, setComposerComposing] = useState(false);
+  const composerComposingRef = useRef(composerComposing);
+  composerComposingRef.current = composerComposing;
+  const pendingAttTokensRef = useRef<
+    Array<{ tokens: string[]; insertRange?: { start: number; end: number; snapshotValue: string } }>
+  >([]);
   const compHadChipRef = useRef<boolean | null>(null);
+  const [pinBarState, setPinBarState] = useState<ChatRuntimePinBarState>({ visible: false, expanded: false });
+  const handlePinBarStateChange = useCallback((next: ChatRuntimePinBarState) => {
+    setPinBarState((prev) => (prev.visible === next.visible && prev.expanded === next.expanded ? prev : next));
+  }, []);
   const btwTurns = btwTurnsByAgent[agent.key] ?? [];
 
   useEffect(() => {
     const draft = getComposerDraft(agent.key);
+    pendingAttTokensRef.current = [];
     setTextState(draft.text);
     setAttachmentsState(draft.attachments);
     setUsageOpen(false);
@@ -1739,6 +1795,37 @@ export const AgentDetailPanel = memo(function AgentDetailPanel({
       },
     );
 
+    return () => {
+      alive = false;
+      if (activeMergerRef.current === merger) activeMergerRef.current = null;
+      merger.dispose();
+      unsubSession();
+    };
+  }, [
+    agent.deviceId,
+    agent.isShell,
+    agent.key,
+    agent.sessionClearedAt,
+    agent.sessionKey,
+    applySessionEventsResponse,
+    bindAttemptNonce,
+    exitedToShell,
+    filterByClearBoundary,
+    handleSessionReplace,
+    hostHasUniflo,
+    hostSources,
+    performCleanSessionReset,
+    program,
+    resetSessionViewState,
+    sessionStreamNonce,
+    sessionStreamPaused,
+  ]);
+
+  // Only run periodic session/children fallback polling while this pane is actually visible
+  // so hidden kept-alive tabs hold zero active intervals.
+  useEffect(() => {
+    if (!visible || sessionStreamPaused || !agent.sessionKey) return;
+    let alive = true;
     let pollTick = 0;
     const pollTimer = window.setInterval(() => {
       if (!alive || !visibleRef.current) return;
@@ -1774,33 +1861,11 @@ export const AgentDetailPanel = memo(function AgentDetailPanel({
         })
         .catch(() => {});
     }, 3_000);
-
     return () => {
       alive = false;
-      if (activeMergerRef.current === merger) activeMergerRef.current = null;
-      merger.dispose();
       window.clearInterval(pollTimer);
-      unsubSession();
     };
-  }, [
-    agent.deviceId,
-    agent.isShell,
-    agent.key,
-    agent.sessionClearedAt,
-    agent.sessionKey,
-    applySessionEventsResponse,
-    bindAttemptNonce,
-    exitedToShell,
-    filterByClearBoundary,
-    handleSessionReplace,
-    hostHasUniflo,
-    hostSources,
-    performCleanSessionReset,
-    program,
-    resetSessionViewState,
-    sessionStreamNonce,
-    sessionStreamPaused,
-  ]);
+  }, [agent.deviceId, agent.key, agent.sessionKey, applySessionEventsResponse, sessionStreamPaused, visible]);
 
   // Sync ChatUI when `/clear` or `/new` runs from Terminal or Mobile and hostd bumps `agent.sessionClearedAt`.
   useEffect(() => {
@@ -1894,7 +1959,7 @@ export const AgentDetailPanel = memo(function AgentDetailPanel({
       return;
     }
     let alive = true;
-    let subLive = false;
+    subLiveRef.current = false;
     setSubEvents([]);
     setActiveChildSubs([]);
     const merger = createBufferedEventMerger((batch) => {
@@ -1927,17 +1992,28 @@ export const AgentDetailPanel = memo(function AgentDetailPanel({
       },
       (st) => {
         if (alive) {
-          subLive = st?.kind === "live";
-          subLiveRef.current = subLive;
+          subLiveRef.current = st?.kind === "live";
         }
       },
     );
 
+    return () => {
+      alive = false;
+      subLiveRef.current = false;
+      merger.dispose();
+      unsubSub();
+    };
+  }, [activeSubKey, agent.deviceId, agent.key]);
+
+  useEffect(() => {
+    if (!visible || !activeSubKey) return;
+    let alive = true;
     let subPollTick = 0;
     const pollTimer = window.setInterval(() => {
       if (!alive || !visibleRef.current) return;
       if (typeof document !== "undefined" && document.visibilityState !== "visible") return;
       subPollTick += 1;
+      const subLive = subLiveRef.current;
       if (!subLive) {
         void rpcCall(agent.deviceId, "session.events", { agent: agent.key, sub: activeSubKey, limit: 120 })
           .then((res) => {
@@ -1953,20 +2029,18 @@ export const AgentDetailPanel = memo(function AgentDetailPanel({
           .catch(() => {});
       }
     }, 3_000);
-
     return () => {
       alive = false;
-      subLiveRef.current = false;
-      merger.dispose();
       window.clearInterval(pollTimer);
-      unsubSub();
     };
-  }, [activeSubKey, agent.deviceId, agent.key]);
+  }, [activeSubKey, agent.deviceId, agent.key, visible]);
 
+  const shellLiveRef = useRef(false);
+  const shellCommitRef = useRef<(raw: string) => void>(() => {});
   useEffect(() => {
     if (!isPlainShellChat || activeMode !== "chat") return;
     let alive = true;
-    let live = false;
+    shellLiveRef.current = false;
     let lines: string[] = [];
 
     const commit = (raw: string) => {
@@ -1974,6 +2048,7 @@ export const AgentDetailPanel = memo(function AgentDetailPanel({
       lines = raw.split("\n");
       setShellRaw(raw);
     };
+    shellCommitRef.current = commit;
 
     void rpcCall(agent.deviceId, "terminal.read", { agent: agent.key, lines: 220 })
       .then((res) => commit(res.text || res.ansi || ""))
@@ -1995,24 +2070,34 @@ export const AgentDetailPanel = memo(function AgentDetailPanel({
         }
       },
       (st) => {
-        if (alive) live = st?.kind === "live";
+        if (alive) shellLiveRef.current = st?.kind === "live";
       },
     );
 
-    const pollTimer = window.setInterval(() => {
-      if (!alive || live || !visibleRef.current) return;
-      if (typeof document !== "undefined" && document.visibilityState !== "visible") return;
-      void rpcCall(agent.deviceId, "terminal.read", { agent: agent.key, lines: 220 })
-        .then((res) => commit(res.text || res.ansi || ""))
-        .catch(() => {});
-    }, 2_000);
-
     return () => {
       alive = false;
-      window.clearInterval(pollTimer);
+      shellLiveRef.current = false;
       unsubTerm();
     };
   }, [activeMode, agent.deviceId, agent.key, isPlainShellChat]);
+
+  useEffect(() => {
+    if (!visible || !isPlainShellChat || activeMode !== "chat") return;
+    let alive = true;
+    const pollTimer = window.setInterval(() => {
+      if (!alive || shellLiveRef.current || !visibleRef.current) return;
+      if (typeof document !== "undefined" && document.visibilityState !== "visible") return;
+      void rpcCall(agent.deviceId, "terminal.read", { agent: agent.key, lines: 220 })
+        .then((res) => {
+          if (alive) shellCommitRef.current(res.text || res.ansi || "");
+        })
+        .catch(() => {});
+    }, 2_000);
+    return () => {
+      alive = false;
+      window.clearInterval(pollTimer);
+    };
+  }, [activeMode, agent.deviceId, agent.key, isPlainShellChat, visible]);
 
   const prevPollVisibleRef = useRef(visible);
   useEffect(() => {
@@ -2707,6 +2792,93 @@ export const AgentDetailPanel = memo(function AgentDetailPanel({
   const isPlainShellChatRef = useRef(isPlainShellChat);
   isPlainShellChatRef.current = isPlainShellChat;
 
+  const hiddenSinceRef = useRef<number | null>(visible ? null : Date.now());
+  useEffect(() => {
+    if (visible) {
+      hiddenSinceRef.current = null;
+    } else if (hiddenSinceRef.current === null) {
+      hiddenSinceRef.current = Date.now();
+    }
+  }, [visible]);
+
+  const trimTailWindowNow = useCallback((maxEvents: number, keepEvents: number): boolean => {
+    if (findOpenRef.current || loadingOlderRef.current || activeSubRef.current) return false;
+    const cur = eventsStateRef.current;
+    const sid = cur.sessionKey;
+    if (!sid || eventsOwnerRef.current.sessionKey !== sid) return false;
+    if (cur.events.length <= maxEvents) return false;
+    const bounded = computeBoundedChatTailWindow(
+      cur.events,
+      maxEvents,
+      keepEvents,
+      olderCursorRef.current ?? undefined,
+    );
+    if (!bounded.trimmed || !bounded.olderCursor) return false;
+    const targetCursor = bounded.olderCursor;
+    setEventsState((prev) => {
+      if (prev.sessionKey !== sid || prev.events.length <= maxEvents) return prev;
+      if (prev.events === cur.events) {
+        return { sessionKey: prev.sessionKey, events: bounded.events };
+      }
+      const idx = prev.events.findIndex(
+        (ev) => typeof ev.pos === "string" && ev.pos.trim() === targetCursor,
+      );
+      if (idx <= 0) return prev;
+      return { sessionKey: prev.sessionKey, events: prev.events.slice(idx) };
+    });
+    setOlderCursor((prev) => (eventsOwnerRef.current.sessionKey === sid ? targetCursor : prev));
+    return true;
+  }, []);
+
+  // Foreground bounded DOM window: while pinned to bottom with no find/older-load active,
+  // trim excess head events at a clean `pos` boundary so WebKit RenderObject memory stays bounded.
+  useEffect(() => {
+    if (!visible || activeMode !== "chat" || activeSub) return;
+    if (!atBottom || !stickRef.current || findOpen || loadingOlder) return;
+    if (eventsState.events.length <= CHAT_FOREGROUND_MAX_EVENTS) return;
+    const scrollEl = chatScrollRef.current;
+    if (
+      scrollEl &&
+      scrollEl.clientHeight > 0 &&
+      scrollEl.scrollHeight <= scrollEl.clientHeight + CHAT_AUTO_FILL_BUFFER_PX
+    ) {
+      return;
+    }
+    trimTailWindowNow(CHAT_FOREGROUND_MAX_EVENTS, CHAT_FOREGROUND_KEEP_EVENTS);
+  }, [activeMode, activeSub, atBottom, eventsState.events.length, findOpen, loadingOlder, trimTailWindowNow, visible]);
+
+  // Hidden-tab tail trim (applies to ALL hidden tabs including actively `working` agents):
+  // keeps the DOM warmly mounted (zero flash on return) while capping offscreen DOM node count.
+  useEffect(() => {
+    if (visible || findOpen || activeSub) return;
+    if (eventsState.events.length <= CHAT_HIDDEN_TRIM_MAX_EVENTS) return;
+    const hiddenSince = hiddenSinceRef.current ?? Date.now();
+    hiddenSinceRef.current = hiddenSince;
+    const remaining = CHAT_HIDDEN_TRIM_DELAY_MS - (Date.now() - hiddenSince);
+    if (remaining <= 0) {
+      trimTailWindowNow(CHAT_HIDDEN_TRIM_MAX_EVENTS, CHAT_HIDDEN_TRIM_KEEP_EVENTS);
+      return;
+    }
+    const timer = window.setTimeout(() => {
+      if (!visibleRef.current) {
+        trimTailWindowNow(CHAT_HIDDEN_TRIM_MAX_EVENTS, CHAT_HIDDEN_TRIM_KEEP_EVENTS);
+      }
+    }, remaining);
+    return () => window.clearTimeout(timer);
+  }, [activeSub, eventsState.events.length, findOpen, trimTailWindowNow, visible]);
+
+  // Under host memory pressure, immediately trim hidden tabs without waiting for the 15s delay.
+  useEffect(() => {
+    if (visible) return;
+    const onMemoryPressure = () => {
+      if (!visibleRef.current) {
+        trimTailWindowNow(CHAT_HIDDEN_TRIM_MAX_EVENTS, CHAT_HIDDEN_TRIM_KEEP_EVENTS);
+      }
+    };
+    window.addEventListener("pocket:memory-pressure", onMemoryPressure);
+    return () => window.removeEventListener("pocket:memory-pressure", onMemoryPressure);
+  }, [trimTailWindowNow, visible]);
+
   const smoothScrollUntilRef = useRef(0);
   const userWheelUpUntilRef = useRef(0);
 
@@ -3037,7 +3209,7 @@ export const AgentDetailPanel = memo(function AgentDetailPanel({
   useEffect(() => {
     const colEl = chatColumnRef.current;
     const scrollEl = chatScrollRef.current;
-    if (!colEl || !scrollEl || typeof ResizeObserver === "undefined" || !chatVisited) return;
+    if (!visible || activeMode !== "chat" || !colEl || !scrollEl || typeof ResizeObserver === "undefined" || !chatVisited) return;
     let rafId = 0;
     const syncPinnedBottomNow = () => {
       if (!visibleRef.current || activeMode !== "chat") return;
@@ -3117,7 +3289,7 @@ export const AgentDetailPanel = memo(function AgentDetailPanel({
       ro.disconnect();
       if (rafId) cancelAnimationFrame(rafId);
     };
-  }, [activeMode, chatVisited, hasChatSelectionInside]);
+  }, [activeMode, chatVisited, hasChatSelectionInside, visible]);
 
   useEffect(() => {
     return () => {
@@ -3323,6 +3495,38 @@ export const AgentDetailPanel = memo(function AgentDetailPanel({
     [agent, toast],
   );
 
+  const prevComposerInputRef = useRef(composerInputValue);
+  const lastRenderedComposerInputRef = useRef(composerInputValue);
+  if (lastRenderedComposerInputRef.current !== composerInputValue) {
+    lastRenderedComposerInputRef.current = composerInputValue;
+    prevComposerInputRef.current = composerInputValue;
+  }
+
+  const reconcileComposerAttachments = useCallback(
+    (prevInput: string, nextInput: string, extraProtectedTokens?: readonly string[]) => {
+      const current = attachmentsRef.current;
+      if (current.length === 0 || prevInput === nextInput) return;
+      let pendingTokens: Set<string> | undefined;
+      if (pendingAttTokensRef.current.length > 0 || (extraProtectedTokens && extraProtectedTokens.length > 0)) {
+        pendingTokens = new Set<string>();
+        for (const batch of pendingAttTokensRef.current) {
+          for (const tok of batch.tokens) pendingTokens.add(tok);
+        }
+        if (extraProtectedTokens) {
+          for (const tok of extraProtectedTokens) pendingTokens.add(tok);
+        }
+      }
+      const { kept, removed } = reconcileAttachmentsWithComposerText(prevInput, nextInput, current, pendingTokens);
+      if (removed.length === 0) return;
+      for (const att of removed) {
+        revokeAttachment(att);
+      }
+      attachmentsRef.current = kept;
+      setAttachments(kept);
+    },
+    [setAttachments],
+  );
+
   const lastSendRef = useRef<{ sig: string; at: number } | null>(null);
   const submitComposerRef = useRef<(overrideText?: string) => void>(() => {});
   const steerComposerRef = useRef<() => void>(() => {});
@@ -3331,10 +3535,16 @@ export const AgentDetailPanel = memo(function AgentDetailPanel({
     () => submitComposerRef.current(),
     isTurnBusy && !isBtwDraft ? () => steerComposerRef.current() : undefined,
     (composing) => {
+      composerComposingRef.current = composing;
       compHadChipRef.current = composing ? Boolean(leadingSlash) : null;
       setComposerComposing(composing);
     },
     (nextInputVal) => {
+      const prevInputVal = prevComposerInputRef.current;
+      prevComposerInputRef.current = nextInputVal;
+      if (!composerComposingRef.current) {
+        reconcileComposerAttachments(prevInputVal, nextInputVal);
+      }
       setSlashDismissedFor(null);
       if (leadingSlash) {
         setText(`${leadingSlash.rawToken} ${nextInputVal}`);
@@ -3365,6 +3575,7 @@ export const AgentDetailPanel = memo(function AgentDetailPanel({
 
   const clearComposerInputOnly = (isOverride: boolean) => {
     if (isOverride) return;
+    prevComposerInputRef.current = "";
     setText("");
     composer.clearValue();
     setChipDismissedPrefix(null);
@@ -3372,6 +3583,9 @@ export const AgentDetailPanel = memo(function AgentDetailPanel({
 
   const clearComposerDraftFull = (isOverride: boolean, revoke = false) => {
     if (isOverride) return;
+    prevComposerInputRef.current = "";
+    pendingAttTokensRef.current = [];
+    attachmentsRef.current = [];
     clearComposerDraft(agent.key, { revoke });
     setTextState("");
     composer.clearValue();
@@ -3688,6 +3902,7 @@ export const AgentDetailPanel = memo(function AgentDetailPanel({
   }, [agent.deviceId, agent.key, agent.localId, agent.source, toast]);
 
   useEffect(() => {
+    if (!visible) return;
     const onAgentAction = (ev: Event) => {
       const detail = (ev as CustomEvent<{ agentKey?: string; action?: string }>).detail;
       if (!detail || detail.agentKey !== agent.key || !visibleRef.current) return;
@@ -3751,11 +3966,6 @@ export const AgentDetailPanel = memo(function AgentDetailPanel({
 
   const leadingSlashRef = useRef(leadingSlash);
   leadingSlashRef.current = leadingSlash;
-  const composerComposingRef = useRef(composerComposing);
-  composerComposingRef.current = composerComposing;
-  const pendingAttTokensRef = useRef<
-    Array<{ tokens: string[]; insertRange?: { start: number; end: number; snapshotValue: string } }>
-  >([]);
   const attBackdropRef = useRef<HTMLDivElement | null>(null);
   const composerPointerDownRef = useRef(false);
   const composerPointerSelectRef = useRef(false);
@@ -3770,6 +3980,10 @@ export const AgentDetailPanel = memo(function AgentDetailPanel({
   const liveAttachmentTokensRef = useRef(liveAttachmentTokens);
   liveAttachmentTokensRef.current = liveAttachmentTokens;
   useEffect(() => {
+    if (!visible) {
+      composerPointerDownRef.current = false;
+      return;
+    }
     const clearPointer = () => {
       composerPointerDownRef.current = false;
     };
@@ -3779,7 +3993,7 @@ export const AgentDetailPanel = memo(function AgentDetailPanel({
       window.removeEventListener("mouseup", clearPointer);
       window.removeEventListener("pointerup", clearPointer);
     };
-  }, []);
+  }, [visible]);
   /** Keeps a collapsed caret out of staged `[图片 #n]` / `[文件 #n]` pills without trapping rightward navigation. */
   const snapComposerCaret = (el: HTMLTextAreaElement, mode: "click" | "nav" = "nav") => {
     const start = el.selectionStart ?? 0;
@@ -3802,13 +4016,19 @@ export const AgentDetailPanel = memo(function AgentDetailPanel({
     const parts = splitComposerAttachmentTokens(composerInputValue, liveAttachmentTokens);
     return parts.some((p) => p.kind === "token") ? parts : null;
   }, [composerInputValue, liveAttachmentTokens]);
+  const hasAttMirror = Boolean(composerAttParts);
   const [mirrorDrifted, setMirrorDrifted] = useState(false);
+  useEffect(() => {
+    if (!hasAttMirror && mirrorDrifted) setMirrorDrifted(false);
+  }, [hasAttMirror, mirrorDrifted]);
   const composerWrapRef = useRef<HTMLDivElement | null>(null);
   const slashChipSlotRef = useRef<HTMLSpanElement | null>(null);
   const [slashChipLayout, setSlashChipLayout] = useState<SlashChipLayout>({ stacked: false, indentPx: 0 });
+  const prevSlashLayoutRef = useRef<SlashChipLayout>(slashChipLayout);
   const leadingSlashKey = leadingSlash ? `${leadingSlash.command.name}:${leadingSlash.command.category ?? ""}` : "";
 
   useLayoutEffect(() => {
+    if (!visible || activeMode !== "chat") return;
     const slot = slashChipSlotRef.current;
     const wrap = composerWrapRef.current;
     if (!leadingSlashKey || !slot || !wrap) {
@@ -3831,26 +4051,32 @@ export const AgentDetailPanel = memo(function AgentDetailPanel({
     ro.observe(wrap);
     ro.observe(slot);
     return () => ro.disconnect();
-  }, [leadingSlashKey]);
+  }, [activeMode, leadingSlashKey, visible]);
 
-  // Re-measure textarea height & attachment mirror whenever `--slash-chip-indent` changes.
+  // Re-measure textarea height & attachment mirror whenever `--slash-chip-indent` changes while visible.
   useLayoutEffect(() => {
+    if (!visible || activeMode !== "chat") return;
     const ta = composer.textareaRef.current;
     if (!ta) return;
-    resizeComposerTextarea(ta, composerComposing);
-    if (attBackdropRef.current) {
+    const slashLayoutChanged =
+      prevSlashLayoutRef.current.indentPx !== slashChipLayout.indentPx ||
+      prevSlashLayoutRef.current.stacked !== slashChipLayout.stacked;
+    prevSlashLayoutRef.current = slashChipLayout;
+    resizeComposerTextarea(ta, composerComposing, slashLayoutChanged ? { forceMeasure: true } : undefined);
+    if (hasAttMirror && attBackdropRef.current) {
       syncComposerMirrorGeometry(ta, attBackdropRef.current);
     }
     if (slashChipSlotRef.current) {
       slashChipSlotRef.current.style.transform =
         !slashChipLayout.stacked && ta.scrollTop > 0 ? `translateY(${-ta.scrollTop}px)` : "";
     }
-  }, [slashChipLayout.indentPx, slashChipLayout.stacked, composerComposing, composer.textareaRef]);
+  }, [activeMode, composerComposing, composer.textareaRef, hasAttMirror, slashChipLayout, visible]);
 
   // Stays on through IME compositions: ComposerAttBackdrop mirrors the live (uncommitted) text.
   // Yields immediately if geometry verification ever detects wrapping drift so the caret never detaches.
-  const showAttBackdrop = Boolean(composerAttParts) && !mirrorDrifted;
+  const showAttBackdrop = hasAttMirror && !mirrorDrifted;
   useLayoutEffect(() => {
+    if (!visible || activeMode !== "chat" || !hasAttMirror) return;
     const bd = attBackdropRef.current;
     const ta = composer.textareaRef.current;
     if (!bd || !ta) return;
@@ -3862,7 +4088,7 @@ export const AgentDetailPanel = memo(function AgentDetailPanel({
     const ro = new ResizeObserver(sync);
     ro.observe(ta);
     return () => ro.disconnect();
-  }, [composerInputValue, showAttBackdrop, slashChipLayout.indentPx, slashChipLayout.stacked, composer.textareaRef]);
+  }, [activeMode, composer.textareaRef, hasAttMirror, showAttBackdrop, slashChipLayout.indentPx, slashChipLayout.stacked, visible]);
 
   const applyDeferredAttachmentTokens = useCallback(
     (tokens: string[], insertRange?: { start: number; end: number; snapshotValue: string }) => {
@@ -3881,6 +4107,8 @@ export const AgentDetailPanel = memo(function AgentDetailPanel({
       }
       const { text: nextInput, caret } = insertAttachmentPlaceholders(curInput, selStart, selEnd, tokens);
       const nextFull = slash ? `${slash.rawToken} ${nextInput}` : nextInput;
+      prevComposerInputRef.current = nextInput;
+      reconcileComposerAttachments(curInput, nextInput, tokens);
       // Write synchronously to the DOM textarea and lock the caret BEFORE React commits so WKWebView
       // can never reset selection to index 0 (left of `[图片 #1]`).
       composer.applyValue(nextInput, caret, true);
@@ -3896,7 +4124,7 @@ export const AgentDetailPanel = memo(function AgentDetailPanel({
         composer.syncSize();
       });
     },
-    [composer, setText],
+    [composer, reconcileComposerAttachments, setText],
   );
 
   const insertClipboardFallbackText = useCallback(
@@ -3917,11 +4145,13 @@ export const AgentDetailPanel = memo(function AgentDetailPanel({
       const nextInput = `${curInput.slice(0, selStart)}${plainText}${curInput.slice(selEnd)}`;
       const caret = selStart + plainText.length;
       const nextFull = slash ? `${slash.rawToken} ${nextInput}` : nextInput;
+      prevComposerInputRef.current = nextInput;
+      reconcileComposerAttachments(curInput, nextInput);
       composer.applyValue(nextInput, caret, true);
       composerLastCaretRef.current = caret;
       setText(nextFull);
     },
-    [composer, setText],
+    [composer, reconcileComposerAttachments, setText],
   );
 
   useEffect(() => {
@@ -4080,7 +4310,9 @@ export const AgentDetailPanel = memo(function AgentDetailPanel({
     (id: string) => {
       const target = attachmentsRef.current.find((x) => x.id === id);
       if (target) revokeAttachment(target);
-      setAttachments((prev) => prev.filter((x) => x.id !== id));
+      const nextAtts = attachmentsRef.current.filter((x) => x.id !== id);
+      attachmentsRef.current = nextAtts;
+      setAttachments(nextAtts);
       if (target?.placeholder) {
         setText((prevText) => removeAttachmentPlaceholder(prevText, target.placeholder));
       }
@@ -4188,6 +4420,7 @@ export const AgentDetailPanel = memo(function AgentDetailPanel({
   );
 
   useEffect(() => {
+    if (!visible || activeMode !== "chat" || !focused) return;
     const onWindowPaste = (e: ClipboardEvent) => {
       if (activeMode !== "chat" || !focused) return;
       const root = panelRef.current;
@@ -4217,7 +4450,7 @@ export const AgentDetailPanel = memo(function AgentDetailPanel({
     };
     window.addEventListener("paste", onWindowPaste);
     return () => window.removeEventListener("paste", onWindowPaste);
-  }, [activeMode, agent.deviceId, composer.textareaRef, focused, handleFiles, stageAttachmentsAtCursor, toast]);
+  }, [activeMode, agent.deviceId, composer.textareaRef, focused, handleFiles, stageAttachmentsAtCursor, toast, visible]);
 
   const isSplitOnlyDrag = (e: DragEvent<HTMLDivElement>): boolean =>
     hasTabDrag(e) || hasPanelDrag(e) || hasPaneDrag(e) || (hasWorkspaceDrag(e) && e.altKey);
@@ -4461,6 +4694,7 @@ export const AgentDetailPanel = memo(function AgentDetailPanel({
 
   // Listen to unified PANE_FIND_EVENT when Chat UI is visible and active.
   useEffect(() => {
+    if (!visible || activeMode !== "chat") return;
     const onPaneFind = (ev: Event) => {
       const detail = (ev as CustomEvent<PaneFindEventDetail>).detail;
       if (!detail) return;
@@ -4503,7 +4737,7 @@ export const AgentDetailPanel = memo(function AgentDetailPanel({
     };
     window.addEventListener(PANE_FIND_EVENT, onPaneFind);
     return () => window.removeEventListener(PANE_FIND_EVENT, onPaneFind);
-  }, []);
+  }, [activeMode, visible]);
 
   // Scroll the active chat search match smoothly into view and apply a non-destructive focus ring.
   useEffect(() => {
@@ -4616,6 +4850,15 @@ export const AgentDetailPanel = memo(function AgentDetailPanel({
   ]);
 
   useEffect(() => () => clearActiveChatFindHighlight(), [clearActiveChatFindHighlight]);
+
+  const hasRtPin = !activeSub && !isPlainShellChat && pinBarState.visible;
+  const hasRtPinExpanded = hasRtPin && pinBarState.expanded;
+  const hasAskDeck = !activeSub && Boolean(questionDeck);
+  const hasQueueShelf = !activeSub && totalQueuedCount > 0;
+  const hasOverlayPop =
+    !activeSub &&
+    (hasRtPinExpanded || ((usageOpen || slashOpen) && visible && activeMode === "chat"));
+  const hasPaneFind = findOpen;
 
   return (
     <div
@@ -4737,6 +4980,7 @@ export const AgentDetailPanel = memo(function AgentDetailPanel({
 
       {termVisited ? (
         <div
+          className="term-pane-layer"
           aria-hidden={activeMode !== "term"}
           inert={activeMode !== "term" || !visible ? true : undefined}
           style={
@@ -4762,7 +5006,7 @@ export const AgentDetailPanel = memo(function AgentDetailPanel({
 
       {chatVisited ? (
       <div
-        className={`chat-pane-layer${activeMode === "chat" ? " is-active" : " is-hidden"}`}
+        className={`chat-pane-layer${activeMode === "chat" ? " is-active" : " is-hidden"}${hasRtPin ? " has-rt-pin" : ""}${hasAskDeck ? " has-ask-deck" : ""}${hasQueueShelf ? " has-queue" : ""}${hasOverlayPop ? " has-overlay-pop" : ""}${hasPaneFind ? " has-pane-find" : ""}`}
         aria-hidden={activeMode !== "chat"}
         inert={activeMode !== "chat" || !visible ? true : undefined}
       >
@@ -5372,6 +5616,7 @@ export const AgentDetailPanel = memo(function AgentDetailPanel({
             agent={agent}
             visible={visible}
             fallbackTodoList={fallbackTodoList}
+            onStateChange={handlePinBarStateChange}
             onOpenInspector={(tab) => {
               if (typeof window !== "undefined") {
                 window.dispatchEvent(
@@ -5625,6 +5870,8 @@ export const AgentDetailPanel = memo(function AgentDetailPanel({
                           if (text.trim() || attachments.length > 0) {
                             enqueuePrompt(agent, text, attachments);
                           }
+                          prevComposerInputRef.current = popped.text;
+                          attachmentsRef.current = popped.attachments;
                           composer.applyValue(popped.text, popped.text.length, true);
                           setText(popped.text);
                           setAttachments(popped.attachments);
@@ -5793,7 +6040,7 @@ export const AgentDetailPanel = memo(function AgentDetailPanel({
                 {...composer.textareaProps}
                 spellCheck={false}
                 onScroll={(e) => {
-                  if (attBackdropRef.current) {
+                  if (hasAttMirror && attBackdropRef.current) {
                     syncComposerMirrorGeometry(e.currentTarget, attBackdropRef.current);
                   }
                   if (slashChipSlotRef.current && !slashChipLayout.stacked) {
@@ -5984,15 +6231,17 @@ export const AgentDetailPanel = memo(function AgentDetailPanel({
                 });
               }}
               />
-              <ComposerAttBackdrop
-                backdropRef={attBackdropRef}
-                textareaRef={composer.textareaRef}
-                value={composerInputValue}
-                tokens={liveAttachmentTokens}
-                visible={Boolean(composerAttParts)}
-                drifted={mirrorDrifted}
-                onDriftChange={setMirrorDrifted}
-              />
+              {hasAttMirror && visible && activeMode === "chat" ? (
+                <ComposerAttBackdrop
+                  backdropRef={attBackdropRef}
+                  textareaRef={composer.textareaRef}
+                  value={composerInputValue}
+                  tokens={liveAttachmentTokens}
+                  visible={hasAttMirror}
+                  drifted={mirrorDrifted}
+                  onDriftChange={setMirrorDrifted}
+                />
+              ) : null}
             </div>
           </div>
           <div className="composer-foot">

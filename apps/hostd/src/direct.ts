@@ -138,25 +138,177 @@ export interface DirectServerOptions {
   localBootstrapPath?: string | null;
 }
 
+const MAX_DIRECT_ADDRS = 8;
+
+const VIRTUAL_BRIDGE_INTERFACE_PREFIXES = [
+  "bridge",
+  "vmenet",
+  "vmnet",
+  "vboxnet",
+  "docker",
+  "br-",
+  "virbr",
+  "cni",
+  "flannel",
+  "podman",
+  "kube",
+  "awdl",
+  "llw",
+  "anpi",
+  "veth",
+] as const;
+
+/** Apple SoftAP / Continuity AP virtual interfaces (e.g. `ap1`), without matching unrelated `app*` names. */
+const APPLE_SOFTAP_INTERFACE_RE = /^ap\d+$/;
+
+const PHYSICAL_NIC_INTERFACE_PREFIXES = [
+  "en",
+  "eth",
+  "wlan",
+  "wlp",
+  "wlo",
+  "wi-fi",
+  "wifi",
+  "ethernet",
+] as const;
+
+const VPN_INTERFACE_PREFIXES = [
+  "tailscale",
+  "wg",
+  "utun",
+  "tun",
+  "tap",
+  "zt",
+  "ipsec",
+  "ppp",
+] as const;
+
+const DIRECT_PRIORITY_PHYSICAL_LAN = 0;
+const DIRECT_PRIORITY_GENERIC_LAN = 1;
+const DIRECT_PRIORITY_VPN_PRIVATE = 2;
+const DIRECT_PRIORITY_VPN_CGNAT = 3;
+const DIRECT_PRIORITY_PHYSICAL_PUBLIC = 4;
+const DIRECT_PRIORITY_OTHER = 5;
+const DIRECT_PRIORITY_VIRTUAL_BRIDGE = 100;
+
 const isPrivate = (a: string) => /^(10\.|192\.168\.|172\.(1[6-9]|2\d|3[01])\.)/.test(a);
 const isVpn = (a: string) => /^100\.(6[4-9]|[7-9]\d|1[01]\d|12[0-7])\./.test(a);
 
-/** IPv4 addresses a phone could reach this computer at: home/office networks first, then VPN, then the rest. */
+/**
+ * True for virtual VM/container/Apple-peer bridge interfaces (`bridge100..103`, `vmenet*`,
+ * `vmnet*`, `vboxnet*`, `docker*`, `br-*`, `virbr*`, `cni*`, `flannel*`, `podman*`, `kube*`,
+ * `awdl*`, `llw*`, `anpi*`, `ap1`, `veth*`) that must never pollute direct LAN/WebRTC offers.
+ * Physical NICs (`en*`, `eth*`, `wlan*`, `wi-fi*`) and real VPNs (`utun*`, `tailscale*`, `wg*`,
+ * `tun*`, `tap*`) return `false`.
+ */
+export function isVirtualBridgeInterface(name: string): boolean {
+  const lower = name.trim().toLowerCase();
+  if (!lower) return false;
+  if (APPLE_SOFTAP_INTERFACE_RE.test(lower)) return true;
+  return VIRTUAL_BRIDGE_INTERFACE_PREFIXES.some((prefix) => lower.startsWith(prefix));
+}
+
+/** True for physical Ethernet / Wi-Fi NIC names (`en*`, `eth*`, `wlan*`, `wlp*`, `wi-fi*`, etc.). */
+export function isPhysicalLanInterface(name: string): boolean {
+  if (isVirtualBridgeInterface(name)) return false;
+  const lower = name.trim().toLowerCase();
+  return PHYSICAL_NIC_INTERFACE_PREFIXES.some((prefix) => lower.startsWith(prefix));
+}
+
+/** True for loopback, unspecified, link-local (`169.254/16`, `fe80::/10`), or RFC 2544 fake-IP TUN (`198.18.0.0/15`). */
+export function isNonRoutableDirectAddress(address: string): boolean {
+  const raw = address.trim().toLowerCase();
+  if (!raw) return true;
+  const bare = raw.includes("%") ? raw.slice(0, raw.indexOf("%")) : raw;
+  if (bare === "0.0.0.0" || bare === "::" || bare === "::0") return true;
+  if (isLoopbackAddress(bare)) return true;
+  if (bare.startsWith("169.254.") || bare.startsWith("198.18.") || bare.startsWith("198.19.")) return true;
+  if (/^fe[89ab][0-9a-f]:/.test(bare)) return true;
+  return false;
+}
+
+/**
+ * Deterministic priority for direct-link and WebRTC ICE interface selection (lower is preferred):
+ * physical LAN (`en0`/`eth0`/`wlan0`) < generic LAN < VPN private (`utun*`/`wg*`) <
+ * CGNAT VPN (`100.64.0.0/10`, Tailscale) < physical public < other < virtual bridges.
+ */
+export function rankDirectInterfacePriority(name: string, address: string): number {
+  if (isVirtualBridgeInterface(name)) return DIRECT_PRIORITY_VIRTUAL_BRIDGE;
+  const lower = name.trim().toLowerCase();
+  const physical = PHYSICAL_NIC_INTERFACE_PREFIXES.some((prefix) => lower.startsWith(prefix));
+  const vpnIface = VPN_INTERFACE_PREFIXES.some((prefix) => lower.startsWith(prefix));
+  if (isPrivate(address)) {
+    if (physical) return DIRECT_PRIORITY_PHYSICAL_LAN;
+    if (vpnIface) return DIRECT_PRIORITY_VPN_PRIVATE;
+    return DIRECT_PRIORITY_GENERIC_LAN;
+  }
+  if (isVpn(address)) return DIRECT_PRIORITY_VPN_CGNAT;
+  if (physical) return DIRECT_PRIORITY_PHYSICAL_PUBLIC;
+  return DIRECT_PRIORITY_OTHER;
+}
+
+/**
+ * Collects IP addresses assigned exclusively to virtual/VM/container bridge interfaces so
+ * WebRTC ICE gathering and SDP sanitization can drop leaked virtual-bridge candidates without
+ * affecting physical NIC or VPN addresses.
+ */
+export function collectVirtualBridgeAddresses(
+  nets: NodeJS.Dict<Array<{ address: string; internal?: boolean }>> = networkInterfaces(),
+): Set<string> {
+  const nonVirtual = new Set<string>();
+  const virtual = new Set<string>();
+  for (const [name, entries] of Object.entries(nets)) {
+    if (!entries) continue;
+    const isVirt = isVirtualBridgeInterface(name);
+    for (const entry of entries) {
+      if (!entry?.address) continue;
+      const bare = entry.address.trim().toLowerCase().split("%")[0] ?? "";
+      if (!bare) continue;
+      if (isVirt) virtual.add(bare);
+      else if (!entry.internal) nonVirtual.add(bare);
+    }
+  }
+  for (const ip of nonVirtual) virtual.delete(ip);
+  return virtual;
+}
+
+function compareInterfaceNames(a: string, b: string): number {
+  return a.localeCompare(b, undefined, { numeric: true, sensitivity: "base" });
+}
+
+/** IPv4 addresses a phone could reach this computer at: physical LAN first, then VPN, then the rest. */
 export function directAddrs(nets = networkInterfaces()): string[] {
-  const all = Object.values(nets)
-    .flat()
-    .filter(
-      (n): n is NonNullable<typeof n> =>
-        !!n &&
-        (n.family === "IPv4" || (n.family as unknown) === 4) &&
-        !n.internal &&
-        !n.address.startsWith("169.254.") &&
-        !n.address.startsWith("198.18.") &&
-        !n.address.startsWith("198.19."),
-    )
-    .map((n) => n.address);
-  const rank = (a: string) => (isPrivate(a) ? 0 : isVpn(a) ? 1 : 2);
-  return [...new Set(all)].sort((a, b) => rank(a) - rank(b)).slice(0, 8);
+  const candidates: Array<{ name: string; address: string; rank: number }> = [];
+  for (const [name, entries] of Object.entries(nets)) {
+    if (!entries || isVirtualBridgeInterface(name)) continue;
+    for (const n of entries) {
+      if (
+        !n ||
+        !(n.family === "IPv4" || (n.family as unknown) === 4) ||
+        n.internal ||
+        isNonRoutableDirectAddress(n.address)
+      ) {
+        continue;
+      }
+      candidates.push({
+        name,
+        address: n.address,
+        rank: rankDirectInterfacePriority(name, n.address),
+      });
+    }
+  }
+  candidates.sort(
+    (a, b) => a.rank - b.rank || compareInterfaceNames(a.name, b.name) || a.address.localeCompare(b.address),
+  );
+  const seen = new Set<string>();
+  const out: string[] = [];
+  for (const c of candidates) {
+    if (seen.has(c.address)) continue;
+    seen.add(c.address);
+    out.push(c.address);
+    if (out.length >= MAX_DIRECT_ADDRS) break;
+  }
+  return out;
 }
 
 export class DirectServer {

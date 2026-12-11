@@ -167,6 +167,46 @@ function useAgent(key: string | null | undefined): Agent | undefined {
   return liveStore.use((s) => lookupAgentByKey(s.agents, key));
 }
 
+const TAB_GROUP_RANK: Record<ListGroup, number> = { blocked: 4, working: 3, done: 2, idle: 1, offline: 0 };
+const EMPTY_TABS: ShellTab[] = [];
+const EMPTY_STRING_ARRAY: string[] = [];
+
+/**
+ * Single-agent pane subscription that stays live while visible (`active === true`), and freezes
+ * cosmetic/heartbeat churn (`updatedAt`, `preview`, `turn`, `costUsd`, `runtime`, `todoList`, etc.)
+ * while the hosting tab/pane is hidden — waking only on lifecycle transitions (`status`, `sessionKey`,
+ * `sessionClearedAt`, `isShell`, `exitedToShell`, `queued`, `cwd`, or mount/unmount).
+ */
+function useAgentForPane(key: string | null | undefined, active: boolean): Agent | undefined {
+  const cachedRef = useRef<Agent | undefined>(undefined);
+  return liveStore.use((s) => {
+    const next = lookupAgentByKey(s.agents, key);
+    if (active) {
+      if (cachedRef.current !== next) cachedRef.current = next;
+      return next;
+    }
+    const prev = cachedRef.current;
+    if (
+      prev === next ||
+      (prev &&
+        next &&
+        prev.key === next.key &&
+        prev.deviceId === next.deviceId &&
+        prev.status === next.status &&
+        prev.sessionKey === next.sessionKey &&
+        prev.sessionClearedAt === next.sessionClearedAt &&
+        prev.isShell === next.isShell &&
+        prev.exitedToShell === next.exitedToShell &&
+        prev.queued === next.queued &&
+        prev.cwd === next.cwd)
+    ) {
+      return prev;
+    }
+    cachedRef.current = next;
+    return next;
+  });
+}
+
 /** Closes a tab in the UI only; standalone web views close, while persistent browser spaces hide and stay in Hub. */
 export function closeShellTab(tab: ShellTab): void {
   for (const leaf of tabLeaves(tab)) {
@@ -498,8 +538,6 @@ const TabChip = memo(function TabChip({
   isRenaming,
   isDragging,
   dropSide,
-  leadAgent: agent,
-  group,
   registerTabRef,
   onStartRename,
   onCommitRename,
@@ -518,8 +556,6 @@ const TabChip = memo(function TabChip({
   isRenaming: boolean;
   isDragging: boolean;
   dropSide: "before" | "after" | null;
-  leadAgent: Agent | undefined;
-  group: ListGroup | null;
   registerTabRef: (id: string, el: HTMLDivElement | null) => void;
   onStartRename: (id: string) => void;
   onCommitRename: (id: string, name: string) => void;
@@ -538,6 +574,36 @@ const TabChip = memo(function TabChip({
     [leaves, primary, primaryContent.kind],
   );
   const leadContent = leadLeaf.content;
+  const leadAgentKey = leadContent.kind === "agent" ? leadContent.agentKey : null;
+  const agentLeafKeys = useMemo(() => {
+    const keys: string[] = [];
+    for (const leaf of leaves) {
+      if (leaf.content.kind === "agent") keys.push(leaf.content.agentKey);
+    }
+    return keys.length > 0 ? keys : EMPTY_STRING_ARRAY;
+  }, [leaves]);
+  const leadDisplaySig = liveStore.use((s) => {
+    if (!leadAgentKey) return "";
+    const a = lookupAgentByKey(s.agents, leadAgentKey);
+    if (!a) return "\u0000gone";
+    return `${a.name ?? ""}\u0000${a.title ?? ""}\u0000${a.harness ?? ""}\u0000${a.localId ?? ""}\u0000${a.where ?? ""}\u0000${a.isShell ? 1 : 0}`;
+  });
+  const agent = useMemo(() => {
+    void leadDisplaySig;
+    return leadAgentKey ? lookupAgentByKey(liveStore.get().agents, leadAgentKey) : undefined;
+  }, [leadAgentKey, leadDisplaySig]);
+  const group = liveStore.use((s): ListGroup | null => {
+    if (agentLeafKeys.length === 0) return null;
+    const byKey = getAgentByKeyIndex(s.agents);
+    let best: ListGroup | null = null;
+    for (let i = 0; i < agentLeafKeys.length; i += 1) {
+      const a = byKey.get(agentLeafKeys[i]!);
+      if (!a) continue;
+      const g = listGroup(a, s.devices);
+      if (!best || TAB_GROUP_RANK[g] > TAB_GROUP_RANK[best]) best = g;
+    }
+    return best;
+  });
   const attachTabRef = useCallback(
     (el: HTMLDivElement | null) => registerTabRef(tab.id, el),
     [registerTabRef, tab.id],
@@ -789,9 +855,30 @@ export const ShellTabs = memo(function ShellTabs({ onNewTerminal, onNewAgent, pa
   const activeBySpace = shellStore.use((s) => s.activeBySpace);
   const panel = shellStore.use((s) => s.panel);
   const browserHubOpen = shellStore.use((s) => s.browserHubOpen);
-  const agentsMap = liveStore.use((s) => s.agents);
-  const devices = liveStore.use((s) => s.devices);
-  const spacesMap = liveStore.use((s) => s.spaces);
+  const onlineHostIdsKey = liveStore.use((s) => {
+    const ids: string[] = [];
+    for (const d of Object.values(s.devices)) {
+      if (d.kind === "host" && d.online) ids.push(d.id);
+    }
+    if (ids.length <= 1) return ids[0] ?? "";
+    ids.sort();
+    return ids.join(",");
+  });
+  const visibleAndActiveSig = liveStore.use((s) => {
+    const byKey = getAgentByKeyIndex(s.agents);
+    const lookup = (k: string) => byKey.get(k);
+    const vis = visibleTabsForSpace(tabs, selectedSpace, lookup, s.spaces);
+    const act = activeTabIdForSpace(
+      { tabs, active: rawActive, selectedSpace, activeBySpace },
+      lookup,
+      s.spaces,
+    );
+    let sig = act ?? "";
+    for (let i = 0; i < vis.length; i += 1) {
+      sig += "\u0001" + vis[i]!.id;
+    }
+    return sig;
+  });
   const portalItems = portalStore.use((s) => s.itemsById);
   const hubSpacesByHost = browserHubCacheStore.use((s) => s.spacesByHost);
   const hubPolledHosts = browserHubCacheStore.use((s) => s.polledHosts);
@@ -801,13 +888,8 @@ export const ShellTabs = memo(function ShellTabs({ onNewTerminal, onNewAgent, pa
   const restoreLostKey = restoreCacheStore.use(selectTrackedLostKey);
   const autoResumingKey = restoreCacheStore.use(selectAutoResumingKey);
   const onlineHostIds = useMemo(
-    () =>
-      new Set(
-        Object.values(devices)
-          .filter((d) => d.kind === "host" && d.online)
-          .map((d) => d.id),
-      ),
-    [devices],
+    () => new Set(onlineHostIdsKey ? onlineHostIdsKey.split(",") : []),
+    [onlineHostIdsKey],
   );
   const polledHostIds = useMemo(
     () => new Set(Object.keys(hubPolledHosts ?? {})),
@@ -941,39 +1023,20 @@ export const ShellTabs = memo(function ShellTabs({ onNewTerminal, onNewAgent, pa
   const prevTabIdsKeyRef = useRef<string>("");
   const tabAnimsRef = useRef(new WeakMap<HTMLDivElement, Animation>());
 
-  const agentByKey = getAgentByKeyIndex(agentsMap);
-  const lookupAgent = useCallback((k: string) => agentByKey.get(k), [agentByKey]);
-  const visibleTabs = useMemo(
-    () => visibleTabsForSpace(tabs, selectedSpace, lookupAgent, spacesMap),
-    [lookupAgent, selectedSpace, spacesMap, tabs],
-  );
-  const active = useMemo(
-    () => activeTabIdForSpace({ tabs, active: rawActive, selectedSpace, activeBySpace }, lookupAgent, spacesMap),
-    [activeBySpace, lookupAgent, rawActive, selectedSpace, spacesMap, tabs],
-  );
-  const tabChipMeta = useMemo(() => {
-    const rank: Record<ListGroup, number> = { blocked: 4, working: 3, done: 2, idle: 1, offline: 0 };
-    const map = new Map<string, { leadAgent: Agent | undefined; group: ListGroup | null }>();
-    for (const t of visibleTabs) {
-      const leaves = tabLeaves(t);
-      const primary = focusedLeafOfTab(t);
-      const leadLeaf =
-        primary.content.kind === "agent"
-          ? primary
-          : (leaves.find((l) => l.content.kind === "agent") ?? primary);
-      const leadAgent = leadLeaf.content.kind === "agent" ? agentByKey.get(leadLeaf.content.agentKey) : undefined;
-      let best: ListGroup | null = null;
-      for (const leaf of leaves) {
-        if (leaf.content.kind !== "agent") continue;
-        const a = agentByKey.get(leaf.content.agentKey);
-        if (!a) continue;
-        const g = listGroup(a, devices);
-        if (!best || rank[g] > rank[best]) best = g;
-      }
-      map.set(t.id, { leadAgent, group: best });
-    }
-    return map;
-  }, [agentByKey, devices, visibleTabs]);
+  const { visibleTabs, active } = useMemo(() => {
+    void visibleAndActiveSig;
+    const live = liveStore.get();
+    const byKey = getAgentByKeyIndex(live.agents);
+    const lookup = (k: string) => byKey.get(k);
+    return {
+      visibleTabs: visibleTabsForSpace(tabs, selectedSpace, lookup, live.spaces),
+      active: activeTabIdForSpace(
+        { tabs, active: rawActive, selectedSpace, activeBySpace },
+        lookup,
+        live.spaces,
+      ),
+    };
+  }, [activeBySpace, rawActive, selectedSpace, tabs, visibleAndActiveSig]);
 
   // Keep the active chip in view via container-local scrollLeft (never scrollIntoView walking ancestors).
   useEffect(() => {
@@ -1292,33 +1355,28 @@ export const ShellTabs = memo(function ShellTabs({ onNewTerminal, onNewAgent, pa
           }
         }}
       >
-        {visibleTabs.map((t, i) => {
-          const meta = tabChipMeta.get(t.id);
-          return (
-            <TabChip
-              key={t.id}
-              tab={t}
-              index={i}
-              total={visibleTabs.length}
-              active={t.id === active}
-              hasSpaceFilter={Boolean(selectedSpace)}
-              isRenaming={renamingId === t.id}
-              isDragging={draggingId === t.id}
-              dropSide={dropTarget?.id === t.id ? dropTarget.side : null}
-              leadAgent={meta?.leadAgent}
-              group={meta?.group ?? null}
-              registerTabRef={registerTabRef}
-              onStartRename={handleStartRename}
-              onCommitRename={handleCommitRename}
-              onCancelRename={handleCancelRename}
-              onDragStartTab={onDragStartTab}
-              onDragEndTab={onDragEndTab}
-              onDragOverTab={onDragOverTab}
-              onDropTab={onDropTab}
-              onMenu={handleTabMenu}
-            />
-          );
-        })}
+        {visibleTabs.map((t, i) => (
+          <TabChip
+            key={t.id}
+            tab={t}
+            index={i}
+            total={visibleTabs.length}
+            active={t.id === active}
+            hasSpaceFilter={Boolean(selectedSpace)}
+            isRenaming={renamingId === t.id}
+            isDragging={draggingId === t.id}
+            dropSide={dropTarget?.id === t.id ? dropTarget.side : null}
+            registerTabRef={registerTabRef}
+            onStartRename={handleStartRename}
+            onCommitRename={handleCommitRename}
+            onCancelRename={handleCancelRename}
+            onDragStartTab={onDragStartTab}
+            onDragEndTab={onDragEndTab}
+            onDragOverTab={onDragOverTab}
+            onDropTab={onDropTab}
+            onMenu={handleTabMenu}
+          />
+        ))}
       </div>
       <div className="v3-tabs-new-group" data-tour="tabs-new-group" style={{ display: "inline-flex", alignItems: "center", gap: 2, flex: "none" }}>
         <button
@@ -1428,6 +1486,11 @@ export const ShellTabs = memo(function ShellTabs({ onNewTerminal, onNewAgent, pa
         </Popup>
       ) : null}
       {menu ? (() => {
+        const liveNow = liveStore.get();
+        const menuAgentsMap = liveNow.agents;
+        const menuDevices = liveNow.devices;
+        const menuSpacesMap = liveNow.spaces;
+        const agentByKey = getAgentByKeyIndex(menuAgentsMap);
         const menuFocused = focusedLeafOfTab(menu.tab).content;
         const menuLeaves = tabLeaves(menu.tab);
         const menuFileLeaf = menuFocused.kind === "file" ? menuFocused : menuLeaves.find((l) => l.content.kind === "file")?.content;
@@ -1464,9 +1527,9 @@ export const ShellTabs = memo(function ShellTabs({ onNewTerminal, onNewAgent, pa
           aiLeaf && (aiLeaf.kind === "ai-browser" || aiLeaf.kind === "web") ? (aiLeaf.spaceKey ?? null) : null;
         const allAvailableSpaces = isAiBrowserTab
           ? (() => {
-              const allAgentsList = allAgents(agentsMap);
+              const allAgentsList = allAgents(menuAgentsMap);
               const hostIds = new Set<string>([
-                ...Object.values(devices)
+                ...Object.values(menuDevices)
                   .filter((d) => d.kind === "host")
                   .map((d) => d.id),
                 ...allAgentsList.map((a) => a.deviceId),
@@ -1474,16 +1537,16 @@ export const ShellTabs = memo(function ShellTabs({ onNewTerminal, onNewAgent, pa
               const sortedHosts = [...hostIds].sort(
                 (a, b) =>
                   Number(a === menuLocalHostId) === Number(b === menuLocalHostId)
-                    ? Number(Boolean(devices[b]?.online)) - Number(Boolean(devices[a]?.online)) ||
-                      (devices[a]?.name ?? a).localeCompare(devices[b]?.name ?? b)
+                    ? Number(Boolean(menuDevices[b]?.online)) - Number(Boolean(menuDevices[a]?.online)) ||
+                      (menuDevices[a]?.name ?? a).localeCompare(menuDevices[b]?.name ?? b)
                     : Number(b === menuLocalHostId) - Number(a === menuLocalHostId),
               );
               const multi = sortedHosts.length > 1;
               return sortedHosts.flatMap((hid) =>
-                buildHostSpaces(hid, spacesMap[hid], allAgentsList, devices).map((sp) => ({
+                buildHostSpaces(hid, menuSpacesMap[hid], allAgentsList, menuDevices).map((sp) => ({
                   id: sp.id,
                   name: sp.name,
-                  hostName: multi ? (devices[hid]?.name ?? hid) : "",
+                  hostName: multi ? (menuDevices[hid]?.name ?? hid) : "",
                 })),
               );
             })()
@@ -1503,7 +1566,7 @@ export const ShellTabs = memo(function ShellTabs({ onNewTerminal, onNewAgent, pa
           const partnerKey = pickSplitPartnerAgentKey(
             shellStore.get().tabs,
             selectedSpace,
-            allAgents(agentsMap),
+            allAgents(liveStore.get().agents),
             liveStore.get().spaces,
             target.id,
           );
@@ -1813,7 +1876,7 @@ function ModeSwitchIcons({
   );
 }
 
-function PaneHead({
+const PaneHead = memo(function PaneHead({
   tabId,
   paneId,
   content,
@@ -1851,11 +1914,15 @@ function PaneHead({
   onClose: () => void;
 }) {
   const toast = useToast();
-  const devices = liveStore.use((s) => s.devices);
+  const agentHostOffline = liveStore.use((s) =>
+    content.kind === "agent" && agent ? !s.devices[agent.deviceId]?.online : false,
+  );
+  const aiBrowserHostName = liveStore.use((s) =>
+    content.kind === "ai-browser" ? (s.devices[content.hostId]?.name ?? "") : "",
+  );
   const homePage = useClientConfig().browser.homePage;
   const localHostId = useLocalHostDeviceId();
   const [paneMenu, setPaneMenu] = useState<{ x: number; y: number } | null>(null);
-  const group = agent ? listGroup(agent, devices) : null;
   const platform = detectPlatform();
   const revealLabel = revealInFolderLabel(platform);
   const revealShortLabel = revealInFolderShortLabel(platform);
@@ -1945,7 +2012,7 @@ function PaneHead({
     const remoteHostName =
       localHostId && content.hostId === localHostId
         ? ""
-        : (liveStore.get().devices[content.hostId]?.name ?? "");
+        : aiBrowserHostName;
     sub = remoteHostName;
     subTitle = remoteHostName ? `${name} · ${remoteHostName}` : name;
   } else {
@@ -2038,7 +2105,7 @@ function PaneHead({
           </span>
         ) : null}
         {sizeText ? <span className="v3-pane-pill num">{sizeText}</span> : null}
-        {content.kind === "agent" && group === "offline" ? <span className="v3-pane-off">电脑离线</span> : null}
+        {content.kind === "agent" && agentHostOffline ? <span className="v3-pane-off">电脑离线</span> : null}
         {content.kind === "agent" && agent && !inSubView ? (
           <InstanceRuntimePopover agent={agent} subHead={subHead} tabId={tabId} paneId={paneId} />
         ) : null}
@@ -2435,7 +2502,7 @@ function PaneHead({
       ) : null}
     </div>
   );
-}
+});
 
 type SplitDropZone = SplitDirection | "center";
 
@@ -2625,7 +2692,7 @@ const SplitPaneSlot = memo(function SplitPaneSlot({
       : content.kind === "diff"
         ? content.agentKey
         : undefined;
-  const agent = useAgent(agentKey);
+  const agent = useAgentForPane(agentKey, visible && tabActive);
   const hostDeviceId = agentKey ? (agentKey.split("/")[0] ?? "") : "";
   const hostOffline = liveStore.use((s) => (hostDeviceId ? s.devices[hostDeviceId]?.online === false : false));
   const waitingInitialSync = liveStore.use((s) => !s.hasSnapshot && (s.link === "connecting" || s.link === "idle"));
@@ -2693,6 +2760,18 @@ const SplitPaneSlot = memo(function SplitPaneSlot({
   );
   const handleAgentBack = useCallback(
     () => requestClosePane(tabId, leaf.id),
+    [leaf.id, tabId],
+  );
+  const handleToggleZoom = useCallback(
+    () => toggleZoomTabPane(tabId, leaf.id),
+    [leaf.id, tabId],
+  );
+  const handleEqualize = useCallback(
+    () => equalizeTabSplits(tabId),
+    [tabId],
+  );
+  const handleDetach = useCallback(
+    () => detachPaneToTab(tabId, leaf.id),
     [leaf.id, tabId],
   );
   const handleOpenWorkbench = useCallback(() => showPanel("files"), []);
@@ -2902,19 +2981,12 @@ const SplitPaneSlot = memo(function SplitPaneSlot({
             isFocused={isFocused}
             isZoomed={isZoomed}
             onDraggingPaneChange={onDraggingPaneChange}
-            onModeChange={
-              content.kind === "agent"
-                ? (m) => {
-                    if (m === "chat" && agent && !canUseChatUi(agent)) return;
-                    setPaneAgentMode(tabId, leaf.id, m);
-                  }
-                : undefined
-            }
+            onModeChange={content.kind === "agent" ? handleAgentModeChange : undefined}
             onSplitNewTerminal={onSplitNewTerminal}
-            onToggleZoom={() => toggleZoomTabPane(tabId, leaf.id)}
-            onEqualize={() => equalizeTabSplits(tabId)}
-            onDetach={() => detachPaneToTab(tabId, leaf.id)}
-            onClose={() => requestClosePane(tabId, leaf.id)}
+            onToggleZoom={handleToggleZoom}
+            onEqualize={handleEqualize}
+            onDetach={handleDetach}
+            onClose={handleAgentBack}
           />
         )}
         {isSplit && !isZoomed ? (
@@ -3137,25 +3209,47 @@ function EmptyMain({ onNewTerminal, onNewAgent }: { onNewTerminal: () => void; o
 const MAX_KEPT_AGENT_TABS = 64;
 export const MAX_HOT_MOUNTED_AGENT_TABS = 10;
 export const MAX_LINUX_WEBKIT_HOT_AGENT_TABS = 3;
+export const SOFT_MEMORY_PRESSURE_HOT_AGENT_TABS = 3;
 export const MEMORY_PRESSURE_HOT_AGENT_TABS = 1;
 export const MAX_HOT_MOUNTED_TOTAL_PANES = 16;
 export const MAX_LINUX_WEBKIT_HOT_TOTAL_PANES = 6;
+export const SOFT_MEMORY_PRESSURE_HOT_TOTAL_PANES = 6;
 export const MEMORY_PRESSURE_HOT_TOTAL_PANES = 1;
 export const MAX_HOT_MOUNTED_NON_AGENT_TABS = 6;
 const MAX_KEPT_NON_AGENT_TABS = 6;
 const MAX_PREWARMED_AGENT_TABS = 2;
 const BOOT_HYDRATE_IDLE_MS = 300;
 
-export function resolveHotAgentTabCap(opts?: { userAgent?: string; platform?: string; memoryPressure?: boolean }): number {
+export function resolveHotAgentTabCap(opts?: {
+  userAgent?: string;
+  platform?: string;
+  memoryPressure?: boolean;
+  softMemoryPressure?: boolean;
+}): number {
   if (opts?.memoryPressure) return MEMORY_PRESSURE_HOT_AGENT_TABS;
-  if (isLinuxWebKitUserAgent(opts?.userAgent, opts?.platform)) return MAX_LINUX_WEBKIT_HOT_AGENT_TABS;
-  return MAX_HOT_MOUNTED_AGENT_TABS;
+  const baseCap = isLinuxWebKitUserAgent(opts?.userAgent, opts?.platform)
+    ? MAX_LINUX_WEBKIT_HOT_AGENT_TABS
+    : MAX_HOT_MOUNTED_AGENT_TABS;
+  if (opts?.softMemoryPressure) {
+    return Math.min(baseCap, SOFT_MEMORY_PRESSURE_HOT_AGENT_TABS);
+  }
+  return baseCap;
 }
 
-export function resolveHotTotalPaneCap(opts?: { userAgent?: string; platform?: string; memoryPressure?: boolean }): number {
+export function resolveHotTotalPaneCap(opts?: {
+  userAgent?: string;
+  platform?: string;
+  memoryPressure?: boolean;
+  softMemoryPressure?: boolean;
+}): number {
   if (opts?.memoryPressure) return MEMORY_PRESSURE_HOT_TOTAL_PANES;
-  if (isLinuxWebKitUserAgent(opts?.userAgent, opts?.platform)) return MAX_LINUX_WEBKIT_HOT_TOTAL_PANES;
-  return MAX_HOT_MOUNTED_TOTAL_PANES;
+  const baseCap = isLinuxWebKitUserAgent(opts?.userAgent, opts?.platform)
+    ? MAX_LINUX_WEBKIT_HOT_TOTAL_PANES
+    : MAX_HOT_MOUNTED_TOTAL_PANES;
+  if (opts?.softMemoryPressure) {
+    return Math.min(baseCap, SOFT_MEMORY_PRESSURE_HOT_TOTAL_PANES);
+  }
+  return baseCap;
 }
 
 /**
@@ -3219,19 +3313,92 @@ export function selectHotMountedTabIds(opts: {
   return set;
 }
 
-const TabStage = memo(function TabStage({
-  tab,
-  tabActive,
-  draggingPaneId,
-  onDraggingPaneChange,
-  onSplitNewTerminal,
-}: {
-  tab: ShellTab;
-  tabActive: boolean;
-  draggingPaneId: string | null;
-  onDraggingPaneChange: (paneId: string | null) => void;
-  onSplitNewTerminal: (tabId: string, paneId: string, direction: SplitDirection) => void;
-}) {
+function areTabStageLayoutsEqual(a: ShellTab, b: ShellTab): boolean {
+  if (a === b) return true;
+  if (a.id !== b.id || a.kind !== b.kind || a.primaryPaneId !== b.primaryPaneId) return false;
+  if (a.split !== b.split) {
+    if (!a.split || !b.split) return false;
+    if (
+      a.split.root !== b.split.root ||
+      a.split.focusedPaneId !== b.split.focusedPaneId ||
+      a.split.zoomedPaneId !== b.split.zoomedPaneId
+    ) {
+      return false;
+    }
+  }
+  if (a.split) return true;
+  if (a.kind === "agent" && b.kind === "agent") {
+    return a.agentKey === b.agentKey && a.mode === b.mode;
+  }
+  if (a.kind === "file" && b.kind === "file") {
+    return (
+      a.agentKey === b.agentKey &&
+      a.path === b.path &&
+      a.title === b.title &&
+      a.absPath === b.absPath &&
+      a.line === b.line &&
+      a.endLine === b.endLine &&
+      a.spaceKey === b.spaceKey
+    );
+  }
+  if (a.kind === "diff" && b.kind === "diff") {
+    return (
+      a.deviceId === b.deviceId &&
+      a.agentKey === b.agentKey &&
+      a.cwd === b.cwd &&
+      a.path === b.path &&
+      a.staged === b.staged &&
+      a.commit === b.commit &&
+      a.title === b.title &&
+      a.spaceKey === b.spaceKey
+    );
+  }
+  if (a.kind === "portal" && b.kind === "portal") {
+    return (
+      a.hostId === b.hostId &&
+      a.agentKey === b.agentKey &&
+      a.title === b.title &&
+      a.activePortalId === b.activePortalId &&
+      a.spaceKey === b.spaceKey
+    );
+  }
+  if (a.kind === "ai-browser" && b.kind === "ai-browser") {
+    return (
+      a.hostId === b.hostId &&
+      a.spaceId === b.spaceId &&
+      a.title === b.title &&
+      a.portalId === b.portalId &&
+      a.spaceKey === b.spaceKey &&
+      a.globalPinned === b.globalPinned
+    );
+  }
+  if (a.kind === "web" && b.kind === "web") {
+    return (
+      a.webId === b.webId &&
+      a.url === b.url &&
+      a.title === b.title &&
+      a.browserSpaceId === b.browserSpaceId &&
+      a.spaceKey === b.spaceKey &&
+      a.globalPinned === b.globalPinned
+    );
+  }
+  return false;
+}
+
+const TabStage = memo(
+  function TabStage({
+    tab,
+    tabActive,
+    draggingPaneId,
+    onDraggingPaneChange,
+    onSplitNewTerminal,
+  }: {
+    tab: ShellTab;
+    tabActive: boolean;
+    draggingPaneId: string | null;
+    onDraggingPaneChange: (paneId: string | null) => void;
+    onSplitNewTerminal: (tabId: string, paneId: string, direction: SplitDirection) => void;
+  }) {
   const stageRef = useRef<HTMLDivElement | null>(null);
   const splitLayout = useMemo(
     () => computeSplitLayout(tabRootNode(tab), tab.split?.zoomedPaneId),
@@ -3452,7 +3619,7 @@ const TabStage = memo(function TabStage({
           focusedUnit={focusedUnit}
           tabActive={tabActive}
           portalHost={portalHostPaneIds.has(item.leaf.id)}
-          draggingPaneId={draggingPaneId}
+          draggingPaneId={tabActive ? draggingPaneId : null}
           slotElsRef={slotElsRef}
           onDraggingPaneChange={onDraggingPaneChange}
           onSplitNewTerminal={onSplitNewTerminal}
@@ -3475,7 +3642,21 @@ const TabStage = memo(function TabStage({
         : null}
     </div>
   );
-});
+  },
+  (prev, next) => {
+    if (prev.tabActive !== next.tabActive) return false;
+    if (
+      prev.onSplitNewTerminal !== next.onSplitNewTerminal ||
+      prev.onDraggingPaneChange !== next.onDraggingPaneChange
+    ) {
+      return false;
+    }
+    if (!areTabStageLayoutsEqual(prev.tab, next.tab)) return false;
+    // Hidden TabStages freeze completely and ignore draggingPaneId changes while inactive.
+    if (!prev.tabActive && !next.tabActive) return true;
+    return prev.draggingPaneId === next.draggingPaneId;
+  },
+);
 
 export const ShellMain = memo(function ShellMain({
   onNewTerminal,
@@ -3490,19 +3671,22 @@ export const ShellMain = memo(function ShellMain({
   const rawActive = shellStore.use((s) => s.active);
   const selectedSpace = shellStore.use((s) => s.selectedSpace);
   const activeBySpace = shellStore.use((s) => s.activeBySpace);
-  const agentsMap = liveStore.use((s) => s.agents);
-  const spacesMap = liveStore.use((s) => s.spaces);
-  const agentByKey = getAgentByKeyIndex(agentsMap);
-  const lookupAgent = useCallback((k: string) => agentByKey.get(k), [agentByKey]);
-  const activeId = useMemo(
-    () => activeTabIdForSpace({ tabs, active: rawActive, selectedSpace, activeBySpace }, lookupAgent, spacesMap),
-    [activeBySpace, lookupAgent, rawActive, selectedSpace, spacesMap, tabs],
-  );
+  const activeId = liveStore.use((s) => {
+    const byKey = getAgentByKeyIndex(s.agents);
+    return activeTabIdForSpace(
+      { tabs, active: rawActive, selectedSpace, activeBySpace },
+      (k) => byKey.get(k),
+      s.spaces,
+    );
+  });
   const active = tabs.find((t) => t.id === activeId) ?? null;
   const [draggingPaneId, setDraggingPaneId] = useState<string | null>(null);
   const keptAgentIdsRef = useRef<string[]>([]);
   const keptNonAgentIdsRef = useRef<string[]>([]);
   const [prewarmedIds, setPrewarmedIds] = useState<string[]>([]);
+  const [memoryPressureLevel, setMemoryPressureLevel] = useState<"none" | "soft" | "hard">("none");
+  const memoryPressureLevelRef = useRef<"none" | "soft" | "hard">("none");
+  memoryPressureLevelRef.current = memoryPressureLevel;
   const [pressureTrimNonce, setPressureTrimNonce] = useState(0);
   const [bootHydrated, setBootHydrated] = useState(false);
   const mountedCountRef = useRef(0);
@@ -3511,17 +3695,45 @@ export const ShellMain = memo(function ShellMain({
 
   useEffect(() => {
     if (typeof window === "undefined") return;
-    const onMemoryPressure = () => {
+    const onMemoryPressure = (ev: Event) => {
+      const detailLevel = (ev as CustomEvent<{ level?: unknown }> | undefined)?.detail?.level;
+      const incoming: "soft" | "hard" = detailLevel === "soft" ? "soft" : "hard";
+      const nextLevel: "soft" | "hard" =
+        memoryPressureLevelRef.current === "hard" && incoming === "soft" ? "hard" : incoming;
+      memoryPressureLevelRef.current = nextLevel;
+      setMemoryPressureLevel(nextLevel);
       const curActive = activeIdRef.current;
-      keptAgentIdsRef.current = curActive ? [curActive] : [];
+      if (nextLevel === "hard") {
+        keptAgentIdsRef.current = curActive ? [curActive] : [];
+      } else {
+        const others = keptAgentIdsRef.current.filter((id) => id !== curActive);
+        keptAgentIdsRef.current = (curActive ? [curActive, ...others] : others).slice(
+          0,
+          SOFT_MEMORY_PRESSURE_HOT_AGENT_TABS,
+        );
+      }
       setPrewarmedIds([]);
       setPressureTrimNonce((n) => n + 1);
     };
+    const onMemoryPressureClear = () => {
+      memoryPressureLevelRef.current = "none";
+      setMemoryPressureLevel("none");
+    };
     window.addEventListener("pocket:memory-pressure", onMemoryPressure);
+    window.addEventListener("pocket:memory-pressure-clear", onMemoryPressureClear);
     return () => {
       window.removeEventListener("pocket:memory-pressure", onMemoryPressure);
+      window.removeEventListener("pocket:memory-pressure-clear", onMemoryPressureClear);
     };
   }, []);
+
+  const pressureCapOpts = useMemo(
+    () => ({
+      memoryPressure: memoryPressureLevel === "hard",
+      softMemoryPressure: memoryPressureLevel === "soft",
+    }),
+    [memoryPressureLevel],
+  );
 
   useEffect(() => {
     const id = window.setTimeout(() => setBootHydrated(true), BOOT_HYDRATE_IDLE_MS);
@@ -3569,12 +3781,12 @@ export const ShellMain = memo(function ShellMain({
   }, [activeId, nonAgentTabIds]);
 
   useEffect(() => {
-    if (!bootHydrated || tabs.length <= 1 || isLinuxWebKitUserAgent()) return;
+    if (!bootHydrated || tabs.length <= 1 || isLinuxWebKitUserAgent() || memoryPressureLevel !== "none") return;
     let alive = true;
     let timer = 0;
     const activeSet = new Set(keptAgentIds);
     const livePrewarmCount = prewarmedIds.filter((id) => agentTabIds.has(id)).length;
-    if (livePrewarmCount >= MAX_PREWARMED_AGENT_TABS || activeSet.size >= resolveHotAgentTabCap()) {
+    if (livePrewarmCount >= MAX_PREWARMED_AGENT_TABS || activeSet.size >= resolveHotAgentTabCap(pressureCapOpts)) {
       return;
     }
 
@@ -3582,16 +3794,19 @@ export const ShellMain = memo(function ShellMain({
     if (unmountedAgentTabs.length === 0) return;
 
     const pickCandidate = (): ShellTab | undefined => {
+      const live = liveStore.get();
+      const byKey = getAgentByKeyIndex(live.agents);
+      const lookupNow = (k: string) => byKey.get(k);
       if (selectedSpace) {
         const sameSpace = unmountedAgentTabs.find(
-          (t) => tabSpaceKey(t, lookupAgent, spacesMap) === selectedSpace,
+          (t) => tabSpaceKey(t, lookupNow, live.spaces) === selectedSpace,
         );
         if (sameSpace) return sameSpace;
       }
       const activeWork = unmountedAgentTabs.find((t) =>
         tabLeaves(t).some((l) => {
           if (l.content.kind !== "agent") return false;
-          const st = lookupAgent(l.content.agentKey)?.status;
+          const st = lookupNow(l.content.agentKey)?.status;
           return st === "working" || st === "blocked";
         }),
       );
@@ -3601,7 +3816,7 @@ export const ShellMain = memo(function ShellMain({
     let idleHandle = 0;
     const scheduleTick = () => {
       const runIdlePrewarm = () => {
-        if (!alive || isLinuxWebKitUserAgent()) return;
+        if (!alive || isLinuxWebKitUserAgent() || memoryPressureLevelRef.current !== "none") return;
         if (isSplitMotionActive() || isInteractiveResizeActive()) {
           scheduleTick();
           return;
@@ -3629,7 +3844,7 @@ export const ShellMain = memo(function ShellMain({
         window.cancelIdleCallback(idleHandle);
       }
     };
-  }, [agentTabIds, bootHydrated, keptAgentIds, lookupAgent, prewarmedIds, selectedSpace, spacesMap, tabs]);
+  }, [agentTabIds, bootHydrated, keptAgentIds, memoryPressureLevel, pressureCapOpts, prewarmedIds, selectedSpace, tabs]);
 
   const paneCountByTab = useMemo(() => {
     const map = new Map<string, number>();
@@ -3646,11 +3861,11 @@ export const ShellMain = memo(function ShellMain({
         bootHydrated,
         keptAgentIds,
         keptNonAgentIds,
-        maxHotAgentTabs: resolveHotAgentTabCap(),
+        maxHotAgentTabs: resolveHotAgentTabCap(pressureCapOpts),
         paneCountByTab,
-        maxHotTotalPanes: resolveHotTotalPaneCap(),
+        maxHotTotalPanes: resolveHotTotalPaneCap(pressureCapOpts),
       }),
-    [activeId, bootHydrated, keptAgentIds, keptNonAgentIds, paneCountByTab, pressureTrimNonce],
+    [activeId, bootHydrated, keptAgentIds, keptNonAgentIds, paneCountByTab, pressureCapOpts, pressureTrimNonce],
   );
 
   const mountedTabs = useMemo(
@@ -3706,7 +3921,7 @@ export const ShellMain = memo(function ShellMain({
             <TabStage
               tab={t}
               tabActive={isTabActive}
-              draggingPaneId={draggingPaneId}
+              draggingPaneId={isTabActive ? draggingPaneId : null}
               onDraggingPaneChange={setDraggingPaneId}
               onSplitNewTerminal={onSplitNewTerminal}
             />
@@ -4015,19 +4230,16 @@ export function resolveGitTarget({
 }
 
 /** Resolves the Space and backing Agent for the right-hand Files panel without any Agent dropdown. */
-function useFilesTarget(): FilesTargetResult {
-  const tabs = shellStore.use((s) => s.tabs);
-  const activeId = shellStore.use((s) => s.active);
-  const selectedSpace = shellStore.use((s) => s.selectedSpace);
-  const agentsMap = liveStore.use((s) => s.agents);
-  const devices = liveStore.use((s) => s.devices);
+function useFilesTarget(enabled = true): FilesTargetResult {
+  const tabs = shellStore.use((s) => (enabled ? s.tabs : EMPTY_TABS));
+  const activeId = shellStore.use((s) => (enabled ? s.active : null));
+  const selectedSpace = shellStore.use((s) => (enabled ? s.selectedSpace : null));
   const optimisticVersion = useSyncExternalStore(
     subscribeOptimisticAgents,
     getOptimisticAgentsVersion,
     getOptimisticAgentsVersion,
   );
-  const all = useMemo(() => allAgents(agentsMap), [agentsMap]);
-  const active = tabs.find((t) => t.id === activeId);
+  const active = enabled ? tabs.find((t) => t.id === activeId) : undefined;
   const focusedLeaf = active ? focusedLeafOfTab(active) : null;
   const focusedContent = focusedLeaf?.content ?? null;
   const tabAgentKey =
@@ -4037,7 +4249,7 @@ function useFilesTarget(): FilesTargetResult {
         ? focusedContent.agentKey ?? null
         : null;
   const tabSiblingAgentKeys = useMemo(() => {
-    if (!active || !focusedLeaf) return [];
+    if (!active || !focusedLeaf) return EMPTY_STRING_ARRAY;
     const keys: string[] = [];
     for (const leaf of tabLeaves(active)) {
       if (leaf.id === focusedLeaf.id) continue;
@@ -4050,60 +4262,94 @@ function useFilesTarget(): FilesTargetResult {
             : null;
       if (k && !keys.includes(k)) keys.push(k);
     }
-    return keys;
+    return keys.length > 0 ? keys : EMPTY_STRING_ARRAY;
   }, [active, focusedLeaf]);
   const lastKeyRef = useRef<string | null>(null);
 
-  const resolved = useMemo(
-    () => {
-      void optimisticVersion;
-      return resolveFilesTarget({
-        allAgents: all,
-        devices,
-        selectedSpace,
-        tabAgentKey,
-        tabSiblingAgentKeys,
-        lastAgentKey: lastKeyRef.current,
-        isOptimistic: isOptimisticAgentKey,
-      });
-    },
-    [all, devices, optimisticVersion, selectedSpace, tabAgentKey, tabSiblingAgentKeys],
-  );
+  const filesTargetSig = liveStore.use((s) => {
+    if (!enabled) return "";
+    void optimisticVersion;
+    const res = resolveFilesTarget({
+      allAgents: allAgents(s.agents),
+      devices: s.devices,
+      selectedSpace,
+      tabAgentKey,
+      tabSiblingAgentKeys,
+      lastAgentKey: lastKeyRef.current,
+      isOptimistic: isOptimisticAgentKey,
+    });
+    return `${res.agent?.key ?? ""}\u0000${res.agent?.deviceId ?? ""}\u0000${res.agent?.cwd ?? ""}\u0000${res.spaceName}\u0000${res.spaceKey ?? ""}\u0000${res.fromSelectedSpace ? 1 : 0}`;
+  });
+
+  const resolved = useMemo<FilesTargetResult>(() => {
+    if (!enabled) {
+      return { agent: undefined, spaceName: "", spaceKey: null, fromSelectedSpace: false };
+    }
+    void filesTargetSig;
+    void optimisticVersion;
+    const live = liveStore.get();
+    return resolveFilesTarget({
+      allAgents: allAgents(live.agents),
+      devices: live.devices,
+      selectedSpace,
+      tabAgentKey,
+      tabSiblingAgentKeys,
+      lastAgentKey: lastKeyRef.current,
+      isOptimistic: isOptimisticAgentKey,
+    });
+  }, [enabled, filesTargetSig, optimisticVersion, selectedSpace, tabAgentKey, tabSiblingAgentKeys]);
 
   useEffect(() => {
-    if (resolved.agent && !isOptimisticAgentKey(resolved.agent.key)) {
+    if (enabled && resolved.agent && !isOptimisticAgentKey(resolved.agent.key)) {
       lastKeyRef.current = resolved.agent.key;
     }
-  }, [resolved.agent]);
+  }, [enabled, resolved.agent]);
 
   return resolved;
 }
 
-function useGitTarget(filesTarget: ReturnType<typeof useFilesTarget>): GitTargetResult {
-  const tabs = shellStore.use((s) => s.tabs);
-  const activeId = shellStore.use((s) => s.active);
-  const selectedSpace = shellStore.use((s) => s.selectedSpace);
-  const spacesMap = liveStore.use((s) => s.spaces);
-  const devices = liveStore.use((s) => s.devices);
+function useGitTarget(filesTarget: ReturnType<typeof useFilesTarget>, enabled = true): GitTargetResult {
+  const tabs = shellStore.use((s) => (enabled ? s.tabs : EMPTY_TABS));
+  const activeId = shellStore.use((s) => (enabled ? s.active : null));
+  const selectedSpace = shellStore.use((s) => (enabled ? s.selectedSpace : null));
   const optimisticVersion = useSyncExternalStore(
     subscribeOptimisticAgents,
     getOptimisticAgentsVersion,
     getOptimisticAgentsVersion,
   );
-  const active = tabs.find((t) => t.id === activeId);
+  const active = enabled ? tabs.find((t) => t.id === activeId) : undefined;
   const focusedContent = active ? focusedLeafOfTab(active).content : null;
 
-  return useMemo(() => {
+  const gitTargetSig = liveStore.use((s) => {
+    if (!enabled) return "";
     void optimisticVersion;
+    const res = resolveGitTarget({
+      filesTarget,
+      focusedContent,
+      selectedSpace,
+      spacesMap: s.spaces,
+      devices: s.devices,
+      isOptimistic: isOptimisticAgentKey,
+    });
+    return `${res.deviceId ?? ""}\u0000${res.agent?.key ?? ""}\u0000${res.cwd ?? ""}\u0000${res.spaceName}\u0000${res.spaceKey ?? ""}`;
+  });
+
+  return useMemo<GitTargetResult>(() => {
+    if (!enabled) {
+      return { deviceId: undefined, agent: undefined, cwd: undefined, spaceName: "", spaceKey: null };
+    }
+    void gitTargetSig;
+    void optimisticVersion;
+    const live = liveStore.get();
     return resolveGitTarget({
       filesTarget,
       focusedContent,
       selectedSpace,
-      spacesMap,
-      devices,
+      spacesMap: live.spaces,
+      devices: live.devices,
       isOptimistic: isOptimisticAgentKey,
     });
-  }, [devices, filesTarget, focusedContent, optimisticVersion, selectedSpace, spacesMap]);
+  }, [enabled, filesTarget, focusedContent, gitTargetSig, optimisticVersion, selectedSpace]);
 }
 
 function joinAgentAbsPath(cwd: string | undefined, relPath: string): string | undefined {
@@ -4482,8 +4728,8 @@ export const ShellPanel = memo(function ShellPanel() {
 function ShellPanelOpen({ panel }: { panel: PanelId }) {
   const width = shellStore.use((s) => s.panelWidth);
   const aside = shellStore.use((s) => s.subagentAside);
-  const filesTarget = useFilesTarget();
-  const gitTarget = useGitTarget(filesTarget);
+  const filesTarget = useFilesTarget(panel === "files" || panel === "git");
+  const gitTarget = useGitTarget(filesTarget, panel === "git");
   const drag = useRef<{ x: number; w: number } | null>(null);
   const onDown = (e: ReactPointerEvent<HTMLDivElement>) => {
     drag.current = { x: e.clientX, w: width };
@@ -4597,22 +4843,61 @@ function UpdateStatusSegment() {
 export const ShellStatus = memo(function ShellStatus({ onConnectRelay }: { onConnectRelay: () => void }) {
   const toast = useToast();
   const link = liveStore.use((s) => s.link);
-  const devices = liveStore.use((s) => s.devices);
-  const agentsMap = liveStore.use((s) => s.agents);
-  const spacesMap = liveStore.use((s) => s.spaces);
   const server = settingsStore.use((s) => s.server);
   const showShells = settingsStore.use((s) => s.showShells);
   const tabs = shellStore.use((s) => s.tabs);
   const rawActive = shellStore.use((s) => s.active);
   const selectedSpace = shellStore.use((s) => s.selectedSpace);
   const activeBySpace = shellStore.use((s) => s.activeBySpace);
-  const statusAgentByKey = getAgentByKeyIndex(agentsMap);
-  const statusActiveId = useMemo(
-    () => activeTabIdForSpace({ tabs, active: rawActive, selectedSpace, activeBySpace }, (k) => statusAgentByKey.get(k), spacesMap),
-    [activeBySpace, rawActive, selectedSpace, spacesMap, statusAgentByKey, tabs],
-  );
-  const activeTab = useMemo(() => tabs.find((t) => t.id === statusActiveId) ?? null, [statusActiveId, tabs]);
   const localHostId = useLocalHostDeviceId();
+  const statusSummarySig = liveStore.use((s) => {
+    const byKey = getAgentByKeyIndex(s.agents);
+    const statusActiveId = activeTabIdForSpace(
+      { tabs, active: rawActive, selectedSpace, activeBySpace },
+      (k) => byKey.get(k),
+      s.spaces,
+    );
+    const activeTab = statusActiveId ? tabs.find((t) => t.id === statusActiveId) ?? null : null;
+    const focusedTabContent = activeTab ? focusedLeafOfTab(activeTab).content : null;
+    const focusedAgentKey =
+      focusedTabContent && focusedTabContent.kind !== "web" && focusedTabContent.kind !== "ai-browser"
+        ? (focusedTabContent.agentKey ?? null)
+        : null;
+    const ag = focusedAgentKey ? byKey.get(focusedAgentKey) : undefined;
+
+    let totalCount = 0;
+    let blockedCount = 0;
+    const [selDevice, selSpace] = selectedSpace ? (selectedSpace.split("\u0000") as [string, string]) : [null, null];
+    let hasSpaceAgent = false;
+    for (const list of Object.values(s.agents)) {
+      for (let i = 0; i < list.length; i += 1) {
+        const a = list[i]!;
+        if (!showShells && a.isShell) continue;
+        totalCount += 1;
+        if (listGroup(a, s.devices) === "blocked") blockedCount += 1;
+        if (!hasSpaceAgent && selDevice && a.deviceId === selDevice && (agentSpace(a) ?? "") === selSpace) {
+          hasSpaceAgent = true;
+        }
+      }
+    }
+    const validSpace = Boolean(
+      selectedSpace &&
+        selDevice &&
+        (hasSpaceAgent || s.spaces[selDevice]?.some((sp) => sp.name === selSpace)),
+    );
+    const host = ag
+      ? s.devices[ag.deviceId]
+      : validSpace && selDevice
+        ? s.devices[selDevice]
+        : (localHostId && s.devices[localHostId]?.online ? s.devices[localHostId] : undefined) ??
+          Object.values(s.devices).find((d) => d.kind === "host" && d.online);
+    const spaceName = ag ? (agentSpace(ag) ?? "") : validSpace ? (selSpace || "未分空间") : "";
+    return `${totalCount}\u0000${blockedCount}\u0000${host?.id ?? ""}\u0000${host?.name ?? ""}\u0000${host?.online ? 1 : 0}\u0000${spaceName}`;
+  });
+  const [totalAgentsStr, blockedStr, hostId, hostName, hostOnlineStr, spaceStr] = statusSummarySig.split("\u0000");
+  const totalAgents = Number(totalAgentsStr) || 0;
+  const blocked = Number(blockedStr) || 0;
+  const hostOnline = hostOnlineStr === "1";
   const voice = useClientConfig().voiceInput;
   const callStatus = voiceCallStore.use((s) => s.status);
   const callAssistant = voiceCallStore.use((s) => s.assistant);
@@ -4623,15 +4908,6 @@ export const ShellStatus = memo(function ShellStatus({ onConnectRelay }: { onCon
   useEffect(() => {
     if (realtimeReady) setVoiceSetupHint(null);
   }, [realtimeReady]);
-  const focusedTabContent = activeTab ? focusedLeafOfTab(activeTab).content : null;
-  const agent = useAgent(
-    focusedTabContent && focusedTabContent.kind !== "web" && focusedTabContent.kind !== "ai-browser"
-      ? (focusedTabContent.agentKey ?? null)
-      : null,
-  );
-
-  const all = useMemo(() => allAgents(agentsMap).filter((a) => showShells || !a.isShell), [agentsMap, showShells]);
-  const blocked = all.filter((a) => listGroup(a, devices) === "blocked").length;
   const attentionItems = attentionStore.use((s) => s.items);
   const [ovisOpen, setOvisOpen] = useState(false);
   const [ovisFilter, setOvisFilter] = useState<"all" | AttentionCategory>("all");
@@ -4665,20 +4941,8 @@ export const ShellStatus = memo(function ShellStatus({ onConnectRelay }: { onCon
     () => (ovisFilter === "all" ? attentionItems : attentionItems.filter((i) => i.category === ovisFilter)),
     [attentionItems, ovisFilter],
   );
-  const [selDevice, selSpace] = selectedSpace ? (selectedSpace.split("\u0000") as [string, string]) : [null, null];
-  const validSpace = Boolean(
-    selectedSpace &&
-      selDevice &&
-      (all.some((a) => a.deviceId === selDevice && (agentSpace(a) ?? "") === selSpace) ||
-        spacesMap[selDevice]?.some((sp) => sp.name === selSpace)),
-  );
-  const host = agent
-    ? devices[agent.deviceId]
-    : validSpace && selDevice
-      ? devices[selDevice]
-      : (localHostId && devices[localHostId]?.online ? devices[localHostId] : undefined) ?? Object.values(devices).find((d) => d.kind === "host" && d.online);
-  const hostLabel = host ? (localHostId && host.id === localHostId ? `本机 · ${host.name}` : host.name) : "还没有电脑";
-  const space = agent ? agentSpace(agent) : validSpace ? (selSpace || "未分空间") : undefined;
+  const hostLabel = hostId ? (localHostId && hostId === localHostId ? `本机 · ${hostName}` : hostName) : "还没有电脑";
+  const space = spaceStr || undefined;
   const demo = isMockServer(server);
 
   const linkText = !server
@@ -4741,8 +5005,8 @@ export const ShellStatus = memo(function ShellStatus({ onConnectRelay }: { onCon
       <span
         className="v3-status-item"
         title={
-          host
-            ? `${localHostId && host.id === localHostId ? "本机运行载体 · " : ""}${host.name} ${host.online ? "在线" : "离线"}`
+          hostId
+            ? `${localHostId && hostId === localHostId ? "本机运行载体 · " : ""}${hostName} ${hostOnline ? "在线" : "离线"}`
             : undefined
         }
       >
@@ -4757,7 +5021,7 @@ export const ShellStatus = memo(function ShellStatus({ onConnectRelay }: { onCon
       ) : null}
       <span className="v3-status-item">
         <span className="v3-dot dim" />
-        <span className="truncate">{all.length} 个 Agent</span>
+        <span className="truncate">{totalAgents} 个 Agent</span>
         <div ref={ovisAnchorRef} className="v3-ovis-anchor">
           <button
             type="button"

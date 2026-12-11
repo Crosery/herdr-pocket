@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import {
   AlertTriangle,
   ChevronDown,
@@ -103,6 +103,34 @@ function formatHostLabel(url?: string): string {
     return parsed.host || url;
   } catch {
     return url;
+  }
+}
+
+const useIsomorphicLayoutEffect = typeof document !== "undefined" ? useLayoutEffect : useEffect;
+const floatingAibPipOwners = new WeakMap<Element, Set<symbol>>();
+
+function acquireFloatingAibPipClass(mainEl: Element | null, token: symbol): void {
+  if (!mainEl) return;
+  let owners = floatingAibPipOwners.get(mainEl);
+  if (!owners) {
+    owners = new Set<symbol>();
+    floatingAibPipOwners.set(mainEl, owners);
+  }
+  owners.add(token);
+  mainEl.classList.add("has-floating-aib-pip");
+}
+
+function releaseFloatingAibPipClass(mainEl: Element | null, token: symbol): void {
+  if (!mainEl) return;
+  const owners = floatingAibPipOwners.get(mainEl);
+  if (!owners) {
+    mainEl.classList.remove("has-floating-aib-pip");
+    return;
+  }
+  owners.delete(token);
+  if (owners.size === 0) {
+    floatingAibPipOwners.delete(mainEl);
+    mainEl.classList.remove("has-floating-aib-pip");
   }
 }
 
@@ -853,6 +881,23 @@ export function AiBrowserFloatingPiP() {
     },
     [activeItem, collapsed, docHidden],
   );
+
+  // Mirror `.aib-pip:not(.is-docked):not([style*="left:"])` onto `.v3-main` via explicit class
+  // instead of a costly `.v3-main:has(> .aib-pip...)` ancestor selector in terminal.css.
+  const isFloatingTopRightPip = Boolean(
+    activeItem && !isTucked && !isDocked && (box.x === null || box.y === null),
+  );
+
+  useIsomorphicLayoutEffect(() => {
+    if (!isFloatingTopRightPip) return;
+    const mainEl = rootRef.current?.closest(".v3-main") ?? null;
+    if (!mainEl) return;
+    const token = Symbol("aib-pip-floating");
+    acquireFloatingAibPipClass(mainEl, token);
+    return () => {
+      releaseFloatingAibPipClass(mainEl, token);
+    };
+  }, [isFloatingTopRightPip]);
 
   if (!activeItem || isTucked) return null;
 

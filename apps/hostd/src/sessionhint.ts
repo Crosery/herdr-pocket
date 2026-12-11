@@ -19,7 +19,7 @@
  */
 import { execFile } from "node:child_process";
 import { constants, existsSync, readdirSync, readFileSync, readlinkSync, statSync } from "node:fs";
-import { open } from "node:fs/promises";
+import { open, readdir } from "node:fs/promises";
 import { homedir } from "node:os";
 import { join } from "node:path";
 import { cleanTitle } from "./util.ts";
@@ -110,6 +110,39 @@ const DARWIN_LSOF_MAX_BUFFER = 8 * 1024 * 1024;
 const MAX_FD_SCAN = 2048;
 const MAX_LSOF_PATHS_PER_PID = 8_192;
 const MAX_CODEX_INDEX_BYTES = 4 * 1024 * 1024;
+/** Minimum cleaned thread-name length required before matching a Codex footer against `session_index.jsonl`. */
+const MIN_CODEX_THREAD_NAME_LEN = 6;
+/** Maximum same-name `session_index.jsonl` entries eligible for deterministic disambiguation. */
+const MAX_CODEX_DISAMBIG_CANDIDATES = 16;
+/** Opening bytes read from a Codex rollout `.jsonl` file to parse its `session_meta` header (~6 KiB in practice). */
+const CODEX_ROLLOUT_HEADER_BYTES = 64 * 1024;
+/** Tail bytes read from a Codex rollout `.jsonl` file when matching live terminal dialogue anchors. */
+const CODEX_ROLLOUT_TAIL_BYTES = 64 * 1024;
+/** Maximum opening JSONL lines inspected in a rollout header buffer to locate `session_meta`. */
+const MAX_CODEX_HEADER_LINES = 5;
+/** Maximum directory depth under `~/.codex/sessions` (`YYYY/MM/DD/rollout-*.jsonl`). */
+const MAX_CODEX_SESSION_SCAN_DEPTH = 4;
+/** Maximum filesystem entries inspected during a single `~/.codex/sessions` lookup walk. */
+const MAX_CODEX_SESSION_SCAN_ENTRIES = 8_192;
+/** Maximum cached Codex session-id to rollout-file path entries retained per `SessionHints` instance. */
+const MAX_CODEX_ROLLOUT_PATH_CACHE = 512;
+/** Maximum lines above the Codex footer scanned when extracting terminal dialogue anchors. */
+const MAX_CODEX_SCREEN_SCAN_LINES = 80;
+/** Maximum distinct recent dialogue anchors extracted from a Codex terminal screen. */
+const MAX_CODEX_SCREEN_ANCHORS = 6;
+/** Minimum non-whitespace character count for a Codex screen line to qualify as a dialogue anchor. */
+const MIN_CODEX_ANCHOR_NON_WS_LEN = 12;
+/** Codex footer hint marker shared by single-agent (`? for shortcuts`) and multi-agent (`← for agents · ? for shortcuts`) modes. */
+const CODEX_FOOTER_SHORTCUT_HINT = "? for shortcuts";
+const CODEX_ANSI_ESCAPE_RE = /\x1b\[[0-?]*[ -/]*[@-~]|\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)|\x1b[@-_]/g;
+const CODEX_SEPARATOR_LINE_RE = /^[─━═┄┈┌┐└┘├┤┬┴┼│┃\-_=~*·•\s]+$/;
+const CODEX_TREE_OUTPUT_LINE_RE = /^[└├│]\s/;
+const CODEX_DIALOGUE_PREFIX_RE = /^(?:[•●⏺›❯>]\s+)+/;
+const CODEX_PROMPT_PLACEHOLDER_RE =
+  /^(?:›|❯|>)\s*(?:$|Ask\s+Codex\s+to\s+do\s+anything\b|Find\s+and\s+fix\s+a\s+bug\b|Explain\s+this\s+codebase\b|Summarize\s+recent\s+commits\b|Write\s+tests\s+for\b)/i;
+const CODEX_FOOTER_CHROME_RE = /\?\s+for\s+shortcuts\b|←\s*for\s+agents\b/i;
+const CODEX_NON_DIALOGUE_CHROME_RE =
+  /\b\d+%\s+context\s+left\b|\besc\s+to\s+interrupt\b|\bf2\s+to\s+view\b|^[▸▾▶▼]\s*Worked\s+for\b|^■\s|^OpenAI\s+Codex\b|^To\s+get\s+started,\s+describe\s+a\s+task\b|^Tip:\s/i;
 const ANTIGRAVITY_CONVERSATION_DB_RE =
   /^([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12})\.db(?:-(?:wal|shm))?$/;
 
@@ -549,9 +582,446 @@ export interface SessionHintsOptions {
   runLsof?: RunLsofFn;
 }
 
+export interface CodexCandidateMeta {
+  /** Session working directory (normalized before comparison). */
+  cwd?: string;
+  /** Parent session key if this session is a subagent (`UnifloSession.parent`). */
+  parent?: string;
+  /** Local rollout JSONL transcript path (`UnifloSession.source`). */
+  source?: string;
+  /** Optional recent dialogue text snippets used alongside the rollout tail window. */
+  tailTexts?: readonly string[];
+}
+
+export interface CodexScreenSessionOptions {
+  /** Session keys (`codex:<id>`) or bare session ids blocked by a recent `/clear` or `/new` reset. */
+  blockedSessionKeys?: ReadonlySet<string>;
+  /**
+   * Optional candidate metadata resolver (e.g. backed by `UnifloAdapter.getSessionMeta`).
+   * Returning `null`/`undefined` means metadata is unavailable, NOT that the candidate is ineligible.
+   */
+  resolveCandidate?: (sessionKey: string) => Promise<CodexCandidateMeta | null | undefined>;
+  /**
+   * Optional fallback dialogue-tail loader invoked only when screen anchors exist and a candidate
+   * has no readable local rollout file or inline `tailTexts`.
+   */
+  resolveCandidateTailTexts?: (sessionKey: string) => Promise<readonly string[] | null | undefined>;
+}
+
+interface CodexRolloutHeader {
+  cwd?: string;
+  forkedFromId?: string;
+  isSubagent: boolean;
+  source?: string;
+}
+
+function stripCodexScreenAnsi(screen: string): string {
+  return screen.replace(/\r\n?/g, "\n").replace(CODEX_ANSI_ESCAPE_RE, "");
+}
+
+function normalizeCodexPath(path: string): string {
+  const slashed = path.trim().replace(/\\/g, "/");
+  if (slashed === "/") return "/";
+  if (/^[A-Za-z]:\/$/.test(slashed)) return slashed;
+  return slashed.replace(/\/+$/, "");
+}
+
+function buildCodexFooterCwdForms(cwd: string, home: string): Set<string> {
+  const forms = new Set<string>();
+  const raw = cwd.trim();
+  if (raw) forms.add(raw);
+  const normCwd = normalizeCodexPath(cwd);
+  if (normCwd) forms.add(normCwd);
+  const normHome = normalizeCodexPath(home);
+  if (normHome && normCwd) {
+    if (normCwd === normHome) {
+      forms.add("~");
+    } else if (normCwd.startsWith(`${normHome}/`)) {
+      forms.add(`~${normCwd.slice(normHome.length)}`);
+    }
+  }
+  return forms;
+}
+
+function matchesCodexTitle(title: string, candidate: string | undefined): candidate is string {
+  return Boolean(
+    candidate &&
+      candidate.length >= MIN_CODEX_THREAD_NAME_LEN &&
+      (title === candidate || title.startsWith(`${candidate} | `)),
+  );
+}
+
+/**
+ * Extracts the active Codex thread name from the live two-line terminal footer when
+ * the status bar matches `cwd` and `terminalTitle`.
+ * Supports classic single-agent footers (`... · <cwd> · <name>` + `? for shortcuts`)
+ * as well as multi-agent footers (`... · <cwd> · <name> · Main [default]` + `← for agents · ? for shortcuts`).
+ */
+export function parseCodexFooterThreadName(
+  cwd: string,
+  terminalTitle: string,
+  screen: string,
+  home: string,
+): string | undefined {
+  if (!cwd || !terminalTitle || !screen) return undefined;
+  const title = cleanTitle(terminalTitle);
+  if (!title) return undefined;
+  const lines = stripCodexScreenAnsi(screen).trimEnd().split("\n");
+  if (lines.length < 2) return undefined;
+  const hintLine = lines.at(-1)?.trim() ?? "";
+  if (!hintLine.includes(CODEX_FOOTER_SHORTCUT_HINT)) return undefined;
+  const statusLine = lines.at(-2)?.trim() ?? "";
+  if (!statusLine) return undefined;
+  const parts = statusLine
+    .split(/\s+·\s+/)
+    .map((seg) => seg.trim())
+    .filter(Boolean);
+  if (parts.length < 2) return undefined;
+  const footerCwds = buildCodexFooterCwdForms(cwd, home);
+  const cwdIdx = parts.findIndex((seg) => footerCwds.has(seg) || footerCwds.has(normalizeCodexPath(seg)));
+  if (cwdIdx < 0 || cwdIdx >= parts.length - 1) return undefined;
+
+  const tailParts = parts.slice(cwdIdx + 1);
+  for (const rawSeg of tailParts) {
+    const direct = cleanTitle(rawSeg);
+    if (matchesCodexTitle(title, direct)) return direct;
+    if (/\s{2,}/.test(rawSeg)) {
+      const leading = cleanTitle(rawSeg.split(/\s{2,}/)[0]);
+      if (matchesCodexTitle(title, leading)) return leading;
+    }
+  }
+  // Handle thread names that themselves contain " · " separators (e.g. "P0 · Fix · App · Main [default]").
+  for (let start = 0; start < tailParts.length; start += 1) {
+    for (let end = tailParts.length; end > start + 1; end -= 1) {
+      const joined = cleanTitle(tailParts.slice(start, end).join(" · "));
+      if (matchesCodexTitle(title, joined)) return joined;
+    }
+  }
+  return undefined;
+}
+
+function normalizeCodexAnchorText(text: string): string {
+  return text
+    .replace(/\[([^\]]+)\]\([^)]*\)/g, "$1")
+    .replace(/__|~~|[`*]+/g, "")
+    .replace(/\s+/g, "")
+    .toLowerCase();
+}
+
+/**
+ * Extracts up to `MAX_CODEX_SCREEN_ANCHORS` distinct recent dialogue lines from a Codex
+ * terminal screen (excluding the two-line footer, separator bars, bare prompts, and UI chrome).
+ * Returned anchors are ordered most-recent first, preferring explicit `• ` / `› ` dialogue lines.
+ */
+export function extractCodexScreenAnchors(screen: string): string[] {
+  if (!screen) return [];
+  const rawLines = stripCodexScreenAnsi(screen).trimEnd().split("\n");
+  if (rawLines.length === 0) return [];
+  const lastLine = rawLines.at(-1)?.trim() ?? "";
+  const bodyLines =
+    lastLine.includes(CODEX_FOOTER_SHORTCUT_HINT) || /\b\d+%\s+context\s+left\b/i.test(lastLine)
+      ? rawLines.slice(0, Math.max(0, rawLines.length - 2))
+      : rawLines;
+  const windowLines = bodyLines.slice(-MAX_CODEX_SCREEN_SCAN_LINES);
+
+  const primary: string[] = [];
+  const secondary: string[] = [];
+  const seen = new Set<string>();
+
+  for (let i = windowLines.length - 1; i >= 0; i -= 1) {
+    const trimmed = windowLines[i]!.trim();
+    if (!trimmed) continue;
+    if (CODEX_SEPARATOR_LINE_RE.test(trimmed)) continue;
+    if (CODEX_TREE_OUTPUT_LINE_RE.test(trimmed)) continue;
+    if (CODEX_PROMPT_PLACEHOLDER_RE.test(trimmed)) continue;
+    if (CODEX_FOOTER_CHROME_RE.test(trimmed)) continue;
+
+    const isMarkedDialogue = CODEX_DIALOGUE_PREFIX_RE.test(trimmed);
+    if (!isMarkedDialogue && CODEX_NON_DIALOGUE_CHROME_RE.test(trimmed)) continue;
+
+    const cleaned = trimmed
+      .replace(CODEX_DIALOGUE_PREFIX_RE, "")
+      .replace(/…+$/, "")
+      .replace(/\s+/g, " ")
+      .trim();
+    if (!cleaned) continue;
+    const norm = normalizeCodexAnchorText(cleaned);
+    if (norm.length < MIN_CODEX_ANCHOR_NON_WS_LEN || seen.has(norm)) continue;
+    seen.add(norm);
+    if (isMarkedDialogue) {
+      primary.push(cleaned);
+    } else {
+      secondary.push(cleaned);
+    }
+    if (primary.length >= MAX_CODEX_SCREEN_ANCHORS) break;
+  }
+
+  const out = primary.slice(0, MAX_CODEX_SCREEN_ANCHORS);
+  for (const item of secondary) {
+    if (out.length >= MAX_CODEX_SCREEN_ANCHORS) break;
+    out.push(item);
+  }
+  return out;
+}
+
+function isCodexCandidateBlocked(
+  sessionKey: string,
+  id: string,
+  blocked: ReadonlySet<string> | undefined,
+): boolean {
+  if (!blocked || blocked.size === 0) return false;
+  return blocked.has(sessionKey) || blocked.has(id);
+}
+
+function parseCodexSessionMetaRow(row: unknown): CodexRolloutHeader | null {
+  if (!row || typeof row !== "object" || Array.isArray(row)) return null;
+  const rec = row as Record<string, unknown>;
+  if (rec.type !== "session_meta") return null;
+  const meta =
+    rec.payload && typeof rec.payload === "object" && !Array.isArray(rec.payload)
+      ? (rec.payload as Record<string, unknown>)
+      : rec;
+  const cwd = typeof meta.cwd === "string" && meta.cwd.trim() ? meta.cwd.trim() : undefined;
+  const forkedFromId =
+    typeof meta.forked_from_id === "string" && meta.forked_from_id.trim() ? meta.forked_from_id.trim() : undefined;
+  const sourceObj =
+    meta.source && typeof meta.source === "object" && !Array.isArray(meta.source)
+      ? (meta.source as Record<string, unknown>)
+      : undefined;
+  const threadSourceObj =
+    meta.thread_source && typeof meta.thread_source === "object" && !Array.isArray(meta.thread_source)
+      ? (meta.thread_source as Record<string, unknown>)
+      : undefined;
+  const isSubagent = Boolean(
+    (typeof meta.parent_thread_id === "string" && meta.parent_thread_id.trim()) ||
+      (typeof meta.parent === "string" && meta.parent.trim()) ||
+      (sourceObj && ("subagent" in sourceObj || "thread_spawn" in sourceObj)) ||
+      (threadSourceObj && ("subagent" in threadSourceObj || "thread_spawn" in threadSourceObj)) ||
+      (typeof meta.source === "string" && meta.source.trim().toLowerCase() === "subagent"),
+  );
+  const source = typeof meta.source === "string" ? meta.source : undefined;
+  return { cwd, forkedFromId, isSubagent, source };
+}
+
+async function readCodexRolloutHeader(
+  filePath: string,
+): Promise<{ header: CodexRolloutHeader | null; missing: boolean }> {
+  let fh: Awaited<ReturnType<typeof open>> | null = null;
+  try {
+    fh = await open(filePath, constants.O_RDONLY | constants.O_NONBLOCK);
+  } catch (err) {
+    const code = (err as NodeJS.ErrnoException | undefined)?.code;
+    return { header: null, missing: code === "ENOENT" || code === "ENOTDIR" };
+  }
+  try {
+    const info = await fh.stat();
+    if (!info.isFile() || info.size <= 0) return { header: null, missing: false };
+    const readLen = Math.min(info.size, CODEX_ROLLOUT_HEADER_BYTES);
+    const buffer = Buffer.allocUnsafe(readLen);
+    const { bytesRead } = await fh.read(buffer, 0, readLen, 0);
+    if (bytesRead <= 0) return { header: null, missing: false };
+    const lines = buffer.toString("utf8", 0, bytesRead).split("\n");
+    let inspected = 0;
+    for (const line of lines) {
+      const trimmed = line.trim();
+      if (!trimmed) continue;
+      inspected += 1;
+      try {
+        const parsed = parseCodexSessionMetaRow(JSON.parse(trimmed));
+        if (parsed) return { header: parsed, missing: false };
+      } catch {
+        // Ignore truncated or non-JSON line.
+      }
+      if (inspected >= MAX_CODEX_HEADER_LINES) break;
+    }
+    return { header: null, missing: false };
+  } catch {
+    return { header: null, missing: false };
+  } finally {
+    await fh.close().catch(() => {});
+  }
+}
+
+function collectCodexContentTexts(content: unknown, out: string[]): void {
+  if (typeof content === "string") {
+    if (content.trim()) out.push(content);
+    return;
+  }
+  if (!Array.isArray(content)) return;
+  for (const block of content) {
+    if (typeof block === "string") {
+      if (block.trim()) out.push(block);
+    } else if (block && typeof block === "object" && !Array.isArray(block)) {
+      const text = (block as Record<string, unknown>).text;
+      if (typeof text === "string" && text.trim()) out.push(text);
+    }
+  }
+}
+
+function extractCodexRolloutDialogueTexts(row: unknown): string[] {
+  if (!row || typeof row !== "object" || Array.isArray(row)) return [];
+  const rec = row as Record<string, unknown>;
+  const topType = typeof rec.type === "string" ? rec.type : "";
+  if (
+    topType === "session_meta" ||
+    topType === "turn_context" ||
+    topType === "token_usage_record" ||
+    topType === "world_state"
+  ) {
+    return [];
+  }
+  const out: string[] = [];
+  const payload =
+    rec.payload && typeof rec.payload === "object" && !Array.isArray(rec.payload)
+      ? (rec.payload as Record<string, unknown>)
+      : undefined;
+
+  if (topType === "response_item" && payload) {
+    if (payload.type === "message" && (payload.role === "user" || payload.role === "assistant")) {
+      collectCodexContentTexts(payload.content, out);
+    }
+    return out;
+  }
+
+  if (topType === "event_msg" && payload) {
+    const pType = typeof payload.type === "string" ? payload.type : "";
+    if (pType === "user_message" || pType === "agent_message" || pType === "assistant_message") {
+      if (typeof payload.message === "string" && payload.message.trim()) out.push(payload.message);
+      if (typeof payload.text === "string" && payload.text.trim()) out.push(payload.text);
+      collectCodexContentTexts(payload.content, out);
+    } else if (pType === "task_complete") {
+      if (typeof payload.last_agent_message === "string" && payload.last_agent_message.trim()) {
+        out.push(payload.last_agent_message);
+      }
+    } else if (pType === "item_completed" && payload.item && typeof payload.item === "object" && !Array.isArray(payload.item)) {
+      const item = payload.item as Record<string, unknown>;
+      if (item.type === "AgentMessage" || item.type === "UserMessage") {
+        if (typeof item.text === "string" && item.text.trim()) out.push(item.text);
+        collectCodexContentTexts(item.content, out);
+      }
+    }
+    return out;
+  }
+
+  if (rec.role === "user" || rec.role === "assistant") {
+    collectCodexContentTexts(rec.content, out);
+    if (typeof rec.text === "string" && rec.text.trim()) out.push(rec.text);
+    if (typeof rec.message === "string" && rec.message.trim()) out.push(rec.message);
+    return out;
+  }
+
+  if (topType === "user_message" || topType === "agent_message" || topType === "assistant_message") {
+    if (typeof rec.text === "string" && rec.text.trim()) out.push(rec.text);
+    if (typeof rec.message === "string" && rec.message.trim()) out.push(rec.message);
+    collectCodexContentTexts(rec.content, out);
+  }
+  return out;
+}
+
+async function readCodexRolloutTailTexts(filePath: string): Promise<string[]> {
+  let fh: Awaited<ReturnType<typeof open>> | null = null;
+  try {
+    fh = await open(filePath, constants.O_RDONLY | constants.O_NONBLOCK);
+  } catch {
+    return [];
+  }
+  try {
+    const info = await fh.stat();
+    if (!info.isFile() || info.size <= 0) return [];
+    const readLen = Math.min(info.size, CODEX_ROLLOUT_TAIL_BYTES);
+    const offset = info.size - readLen;
+    const buffer = Buffer.allocUnsafe(readLen);
+    const { bytesRead } = await fh.read(buffer, 0, readLen, offset);
+    if (bytesRead <= 0) return [];
+    let chunk = buffer.toString("utf8", 0, bytesRead);
+    if (offset > 0) {
+      const firstNl = chunk.indexOf("\n");
+      if (firstNl < 0) return [];
+      chunk = chunk.slice(firstNl + 1);
+    }
+    const texts: string[] = [];
+    for (const line of chunk.split("\n")) {
+      const trimmed = line.trim();
+      if (!trimmed) continue;
+      try {
+        const parsed = JSON.parse(trimmed) as unknown;
+        const extracted = extractCodexRolloutDialogueTexts(parsed);
+        for (const t of extracted) texts.push(t);
+      } catch {
+        // Skip incomplete trailing JSON line if Codex is actively flushing.
+      }
+    }
+    return texts;
+  } catch {
+    return [];
+  } finally {
+    await fh.close().catch(() => {});
+  }
+}
+
+function extractCodexRolloutFilenameUuid(filename: string): string | undefined {
+  if (!filename.endsWith(".jsonl")) return undefined;
+  const stem = filename.slice(0, -".jsonl".length);
+  const suffixed = SUFFIX_UUID_SEP.exec(stem)?.[1];
+  if (suffixed) return suffixed.toLowerCase();
+  if (UUID_ONLY.test(stem)) return stem.toLowerCase();
+  return undefined;
+}
+
+async function findCodexRolloutFiles(
+  sessionsRoot: string,
+  targetIds: ReadonlySet<string>,
+): Promise<Map<string, string>> {
+  const found = new Map<string, string>();
+  if (targetIds.size === 0) return found;
+  const wantLowerToOrig = new Map<string, string>();
+  for (const id of targetIds) wantLowerToOrig.set(id.toLowerCase(), id);
+
+  let inspected = 0;
+  const walk = async (dir: string, depth: number): Promise<void> => {
+    if (found.size >= targetIds.size || depth > MAX_CODEX_SESSION_SCAN_DEPTH || inspected >= MAX_CODEX_SESSION_SCAN_ENTRIES) {
+      return;
+    }
+    let entries;
+    try {
+      entries = await readdir(dir, { withFileTypes: true });
+    } catch {
+      return;
+    }
+    // Traverse newest YYYY/MM/DD directories first so active sessions resolve immediately.
+    entries.sort((a, b) => b.name.localeCompare(a.name));
+    const subdirs: string[] = [];
+    for (const entry of entries) {
+      if (found.size >= targetIds.size || inspected >= MAX_CODEX_SESSION_SCAN_ENTRIES) return;
+      inspected += 1;
+      if (entry.isDirectory()) {
+        if (entry.name !== "subagents" && depth < MAX_CODEX_SESSION_SCAN_DEPTH) {
+          subdirs.push(join(dir, entry.name));
+        }
+        continue;
+      }
+      if (!entry.isFile() && !entry.isSymbolicLink()) continue;
+      const uuidLower = extractCodexRolloutFilenameUuid(entry.name);
+      if (!uuidLower) continue;
+      const origId = wantLowerToOrig.get(uuidLower);
+      if (origId && !found.has(origId)) {
+        found.set(origId, join(dir, entry.name));
+      }
+    }
+    for (const sub of subdirs) {
+      if (found.size >= targetIds.size || inspected >= MAX_CODEX_SESSION_SCAN_ENTRIES) return;
+      await walk(sub, depth + 1);
+    }
+  };
+
+  await walk(sessionsRoot, 0);
+  return found;
+}
+
 export class SessionHints {
   private cache = new Map<number, ClaudePidCacheEntry>();
   private fdCache = new Map<number, FdPidCacheEntry>();
+  private codexRolloutPathCache = new Map<string, string>();
   private darwinLsofInFlight: Promise<boolean> | null = null;
   private darwinLsofActivePids = new Set<number>();
   private darwinLsofQueued: { targets: Map<number, FdSupportedHarness>; force: boolean } | null = null;
@@ -858,19 +1328,17 @@ export class SessionHints {
     return run;
   }
 
-  /** Resolve the conversation shown in Codex's live footer using its local thread-name index. */
-  async codexScreenSession(cwd: string, terminalTitle: string, screen: string): Promise<string | undefined> {
-    const footer = screen.trimEnd().split("\n").slice(-2).map((line) => line.trim());
-    const pathForm = (path: string) => path.replace(/\\/g, "/");
-    const absolute = pathForm(cwd);
-    const home = pathForm(this.home);
-    const footerCwds = absolute.startsWith(`${home}/`) ? [cwd, absolute, `~${absolute.slice(home.length)}`] : [cwd, absolute];
-    const parts = footer.at(-2)?.split(/\s+·\s+/) ?? [];
-    const name = cleanTitle(parts.at(-1));
-    const title = cleanTitle(terminalTitle);
-    if (!footer.at(-1)?.startsWith("← for agents · ? for shortcuts") || !name || name.length < 6 || !title ||
-        !footerCwds.includes(parts.at(-2) ?? "") || (title !== name && !title.startsWith(`${name} | `))) return undefined;
+  private rememberCodexRolloutPath(id: string, filePath: string): void {
+    this.codexRolloutPathCache.delete(id);
+    this.codexRolloutPathCache.set(id, filePath);
+    while (this.codexRolloutPathCache.size > MAX_CODEX_ROLLOUT_PATH_CACHE) {
+      const oldest = this.codexRolloutPathCache.keys().next().value;
+      if (oldest === undefined) break;
+      this.codexRolloutPathCache.delete(oldest);
+    }
+  }
 
+  private async readCodexIndexIdsByThreadName(name: string): Promise<string[] | undefined> {
     const file = await open(join(this.codexHome, "session_index.jsonl"), constants.O_RDONLY | constants.O_NONBLOCK).catch(() => null);
     if (!file) return undefined;
     try {
@@ -891,13 +1359,191 @@ export class SessionHints {
           names.set(row.id, row.thread_name);
         }
       }
-      const ids = [...names].filter(([, threadName]) => cleanTitle(threadName) === name);
-      return ids.length === 1 ? `codex:${ids[0]![0]}` : undefined;
+      return [...names].filter(([, threadName]) => cleanTitle(threadName) === name).map(([id]) => id);
     } catch {
       return undefined;
     } finally {
       await file.close();
     }
+  }
+
+  private async disambiguateCodexCandidates(
+    cwd: string,
+    screen: string,
+    ids: readonly string[],
+    opts?: CodexScreenSessionOptions,
+  ): Promise<string | undefined> {
+    const metas = await Promise.all(
+      ids.map(async (id) => {
+        if (!opts?.resolveCandidate) return null;
+        try {
+          return (await opts.resolveCandidate(`codex:${id}`)) ?? null;
+        } catch {
+          return null;
+        }
+      }),
+    );
+
+    const rolloutPaths: Array<string | undefined> = ids.map((id, idx) => {
+      const fromMeta = metas[idx]?.source?.trim();
+      if (fromMeta) {
+        this.rememberCodexRolloutPath(id, fromMeta);
+        return fromMeta;
+      }
+      return this.codexRolloutPathCache.get(id);
+    });
+
+    const missingIds = new Set<string>();
+    for (let i = 0; i < ids.length; i += 1) {
+      if (!rolloutPaths[i]) missingIds.add(ids[i]!);
+    }
+    if (missingIds.size > 0) {
+      const discovered = await findCodexRolloutFiles(join(this.codexHome, "sessions"), missingIds);
+      for (let i = 0; i < ids.length; i += 1) {
+        const id = ids[i]!;
+        if (!rolloutPaths[i]) {
+          const hit = discovered.get(id);
+          if (hit) {
+            rolloutPaths[i] = hit;
+            this.rememberCodexRolloutPath(id, hit);
+          }
+        }
+      }
+    }
+
+    const headerResults = await Promise.all(
+      rolloutPaths.map(async (filePath, idx) => {
+        if (!filePath) return null;
+        const res = await readCodexRolloutHeader(filePath);
+        if (res.missing) {
+          this.codexRolloutPathCache.delete(ids[idx]!);
+          rolloutPaths[idx] = undefined;
+          return null;
+        }
+        return res.header;
+      }),
+    );
+
+    const records = ids.map((id, idx) => {
+      const sessionKey = `codex:${id}`;
+      const meta = metas[idx] ?? null;
+      const header = headerResults[idx] ?? null;
+      return {
+        id,
+        sessionKey,
+        blocked: isCodexCandidateBlocked(sessionKey, id, opts?.blockedSessionKeys),
+        knownCwd: header?.cwd ?? meta?.cwd,
+        knownParentOrSubagent: Boolean(meta?.parent) || Boolean(header?.isSubagent),
+        knownForkedFrom: header?.forkedFromId,
+        hasHeader: Boolean(header),
+        rolloutPath: rolloutPaths[idx],
+        tailTexts: meta?.tailTexts,
+      };
+    });
+
+    const normTargetCwd = normalizeCodexPath(cwd);
+    const scopeCandidates = records.filter(
+      (c) =>
+        !c.knownParentOrSubagent &&
+        (c.knownCwd === undefined || normalizeCodexPath(c.knownCwd) === normTargetCwd),
+    );
+    if (scopeCandidates.length === 0) return undefined;
+    if (scopeCandidates.length === 1) {
+      return scopeCandidates[0]!.blocked ? undefined : scopeCandidates[0]!.sessionKey;
+    }
+
+    const anchors = extractCodexScreenAnchors(screen);
+    const normalizedAnchors = anchors
+      .map(normalizeCodexAnchorText)
+      .filter((a) => a.length >= MIN_CODEX_ANCHOR_NON_WS_LEN);
+
+    if (normalizedAnchors.length > 0) {
+      const scored = await Promise.all(
+        scopeCandidates.map(async (candidate) => {
+          const texts: string[] = [];
+          if (candidate.rolloutPath) {
+            const fromFile = await readCodexRolloutTailTexts(candidate.rolloutPath);
+            for (const t of fromFile) texts.push(t);
+          }
+          if (candidate.tailTexts?.length) {
+            for (const t of candidate.tailTexts) {
+              if (typeof t === "string" && t.trim()) texts.push(t);
+            }
+          }
+          if (texts.length === 0 && opts?.resolveCandidateTailTexts) {
+            try {
+              const fallback = await opts.resolveCandidateTailTexts(candidate.sessionKey);
+              if (fallback?.length) {
+                for (const t of fallback) {
+                  if (typeof t === "string" && t.trim()) texts.push(t);
+                }
+              }
+            } catch {
+              // Ignore fallback tail errors; candidate simply yields 0 hits.
+            }
+          }
+          const normalizedCorpus = texts.map(normalizeCodexAnchorText).filter(Boolean);
+          let hits = 0;
+          if (normalizedCorpus.length > 0) {
+            for (const anchor of normalizedAnchors) {
+              if (normalizedCorpus.some((msg) => msg.includes(anchor))) {
+                hits += 1;
+              }
+            }
+          }
+          return { candidate, hits };
+        }),
+      );
+
+      let maxHits = 0;
+      for (const s of scored) {
+        if (s.hits > maxHits) maxHits = s.hits;
+      }
+      if (maxHits === 0) return undefined;
+      const best = scored.filter((s) => s.hits === maxHits);
+      if (best.length !== 1) return undefined;
+      return best[0]!.candidate.blocked ? undefined : best[0]!.candidate.sessionKey;
+    }
+
+    // No concrete dialogue anchors visible above the footer: never guess if any candidate was cleared,
+    // or if more than one non-fork (or any unverified candidate) remains in this cwd.
+    if (scopeCandidates.some((c) => c.blocked)) return undefined;
+    const nonForks = scopeCandidates.filter((c) => !c.knownForkedFrom);
+    if (
+      nonForks.length === 1 &&
+      nonForks[0]!.hasHeader &&
+      nonForks[0]!.knownCwd !== undefined &&
+      normalizeCodexPath(nonForks[0]!.knownCwd) === normTargetCwd &&
+      scopeCandidates.every((c) => c === nonForks[0] || Boolean(c.knownForkedFrom))
+    ) {
+      return nonForks[0]!.sessionKey;
+    }
+    return undefined;
+  }
+
+  /**
+   * Resolve the conversation shown in Codex's live footer using its local thread-name index,
+   * with deterministic cwd/fork/screen-anchor disambiguation when multiple threads share a name.
+   */
+  async codexScreenSession(
+    cwd: string,
+    terminalTitle: string,
+    screen: string,
+    opts?: CodexScreenSessionOptions,
+  ): Promise<string | undefined> {
+    const name = parseCodexFooterThreadName(cwd, terminalTitle, screen, this.home);
+    if (!name) return undefined;
+
+    const ids = await this.readCodexIndexIdsByThreadName(name);
+    if (!ids || ids.length === 0) return undefined;
+    if (ids.length === 1) {
+      const soleId = ids[0]!;
+      const soleKey = `codex:${soleId}`;
+      return isCodexCandidateBlocked(soleKey, soleId, opts?.blockedSessionKeys) ? undefined : soleKey;
+    }
+    if (ids.length > MAX_CODEX_DISAMBIG_CANDIDATES) return undefined;
+
+    return this.disambiguateCodexCandidates(cwd, screen, ids, opts);
   }
 
   /**

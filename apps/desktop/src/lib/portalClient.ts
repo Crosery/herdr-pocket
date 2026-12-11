@@ -18,7 +18,7 @@ import { detectPlatform, isTauri } from "./bridge";
 import { localHostIdStore } from "./fonts";
 import { logger } from "./log";
 import { native } from "./native";
-import { ensureDirectLinkNow, getDirectEndpoint, getDirectLink, rpcCall, subscribeStream } from "./relay";
+import { getDirectEndpoint, getDirectLink, nudgeDirectForPortal, rpcCall, subscribeStream } from "./relay";
 import { liveStore } from "./store";
 
 export function encodePortalRelPath(rel: string): string {
@@ -1633,8 +1633,9 @@ export function subscribePortalFrames(
       }
     });
 
-    // Kick P2P probe / RTT measurement immediately on viewer open so video doesn't stall on relay backoff.
-    ensureDirectLinkNow(hostId);
+    // Politely reprobe P2P on remote Portal viewport open when outside cooldown so video media
+    // streams can upgrade off Relay without hammering fresh stall bans.
+    nudgeDirectForPortal(hostId);
     // Defer the one-shot fallback RPC capture briefly so a live push frame from subscribeStream
     // wins without triggering a redundant 3s synchronous Page.captureScreenshot stall on open.
     initialFallbackTimer = setTimeout(() => {

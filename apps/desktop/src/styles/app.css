@@ -2402,6 +2402,13 @@ html[data-app-focused="false"] *::after {
    ---------------------------------------------------------------------------------------- */
 
 /* Energy: nothing endless runs while the window is hidden, blurred, on low power, or with reduced motion. */
+:root[data-window-hidden="1"] *,
+:root[data-window-hidden="1"] *::before,
+:root[data-window-hidden="1"] *::after {
+  animation: none !important;
+  transition-duration: 0.01ms !important;
+}
+
 :root[data-idle] *,
 :root[data-idle] *::before,
 :root[data-idle] *::after,
@@ -2418,7 +2425,10 @@ html[data-app-focused="false"] *::after {
 :root[data-blurred] *::after,
 :root[data-user-idle] *,
 :root[data-user-idle] *::before,
-:root[data-user-idle] *::after {
+:root[data-user-idle] *::after,
+:root[data-window-idle="1"] *,
+:root[data-window-idle="1"] *::before,
+:root[data-window-idle="1"] *::after {
   animation-play-state: paused !important;
 }
 
@@ -2547,8 +2557,82 @@ html[data-app-focused="false"] *::after {
 :root[data-idle] .aib-ghost-drag-line,
 :root[data-calm] .aib-ghost-drag-line,
 :root[data-blurred] .aib-ghost-drag-line,
-:root[data-user-idle] .aib-ghost-drag-line {
+:root[data-user-idle] .aib-ghost-drag-line,
+.v3-tab-layer.is-hidden .status-dot.breathe,
+.v3-tab-layer.is-hidden .xiaoyang-orb .ring-outer,
+.v3-tab-layer.is-hidden .xiaoyang-orb img,
+.v3-tab-layer.is-hidden .web-ai-dot,
+.v3-tab-layer.is-hidden .update-toast-fill.pulse,
+.v3-tab-layer.is-hidden .act-spin,
+.v3-tab-layer.is-hidden .chat-typing-dots span,
+.v3-tab-layer.is-hidden .sub-cat-dot,
+.v3-tab-layer.is-hidden .sub-pop-refresh svg.spin,
+.v3-tab-layer.is-hidden .port-pill-dot,
+.v3-tab-layer.is-hidden .port-pop-refresh svg.spin,
+.v3-tab-layer.is-hidden .t3-live-shine,
+.v3-tab-layer.is-hidden .t3-thought-detail.is-streaming,
+.v3-tab-layer.is-hidden .t3-work-title.is-streaming,
+.v3-tab-layer.is-hidden .t3-inline-think-title.is-streaming,
+.v3-tab-layer.is-hidden .t3-work-preview.is-streaming,
+.v3-tab-layer.is-hidden .inst-ic-dot,
+.v3-tab-layer.is-hidden .aib-pulse-dot,
+.v3-tab-layer.is-hidden .pk-spin,
+.v3-tab-layer.is-hidden .mm-spin,
+.v3-tab-layer.is-hidden .call-mini-wave span,
+.v3-tab-layer.is-hidden .aib-pip-status-dot,
+.v3-tab-layer.is-hidden .btab-strip-ai-dot,
+.v3-tab-layer.is-hidden .bhub-nav-pulse,
+.v3-tab-layer.is-hidden .aib-url-status-dot,
+.v3-tab-layer.is-hidden .aib-pip.is-working::before,
+.v3-tab-layer.is-hidden .aib-pip.is-handoff,
+.v3-tab-layer.is-hidden .aib-stage-aura::before,
+.v3-tab-layer.is-hidden .aib-stage-wrap.is-handoff::after,
+.v3-tab-layer.is-hidden .bhub-card.is-working .ego-hub-card-ring::before,
+.v3-tab-layer.is-hidden .bhub-card.is-handoff .ego-hub-card-ring,
+.v3-tab-layer.is-hidden .aib-ghost-ripple,
+.v3-tab-layer.is-hidden .aib-ghost-typing span,
+.v3-tab-layer.is-hidden .aib-ghost-scroll,
+.v3-tab-layer.is-hidden .aib-ghost-drag-line,
+.chat-pane-layer.is-hidden .status-dot.breathe,
+.chat-pane-layer.is-hidden .act-spin,
+.chat-pane-layer.is-hidden .chat-typing-dots span,
+.chat-pane-layer.is-hidden .sub-cat-dot,
+.chat-pane-layer.is-hidden .sub-pop-refresh svg.spin,
+.chat-pane-layer.is-hidden .port-pill-dot,
+.chat-pane-layer.is-hidden .port-pop-refresh svg.spin,
+.chat-pane-layer.is-hidden .t3-live-shine,
+.chat-pane-layer.is-hidden .t3-thought-detail.is-streaming,
+.chat-pane-layer.is-hidden .t3-work-title.is-streaming,
+.chat-pane-layer.is-hidden .t3-inline-think-title.is-streaming,
+.chat-pane-layer.is-hidden .t3-work-preview.is-streaming,
+.chat-pane-layer.is-hidden .inst-ic-dot,
+.chat-pane-layer.is-hidden .pk-spin,
+.chat-pane-layer.is-hidden .mm-spin {
   animation: none !important;
+}
+
+/* Drop GPU backing-layer promotion (will-change) and offscreen backdrop blurs inside hidden layers or hidden windows. */
+:root[data-window-hidden="1"] .session-portal-deck-back,
+:root[data-window-hidden="1"] .session-portal-deck-front,
+:root[data-window-idle="1"] .session-portal-deck-back,
+:root[data-window-idle="1"] .session-portal-deck-front,
+.v3-tab-layer.is-hidden .session-portal-deck-back,
+.v3-tab-layer.is-hidden .session-portal-deck-front {
+  will-change: auto !important;
+}
+
+:root[data-window-hidden="1"] .composer-card,
+:root[data-window-hidden="1"] .usage-card,
+:root[data-window-hidden="1"] .session-portal-pip-card-shell,
+:root[data-window-hidden="1"] .session-portal-cascade-bar,
+.v3-tab-layer.is-hidden .composer-card,
+.v3-tab-layer.is-hidden .usage-card,
+.v3-tab-layer.is-hidden .session-portal-pip-card-shell,
+.v3-tab-layer.is-hidden .session-portal-cascade-bar,
+.chat-pane-layer.is-hidden .composer-card,
+.chat-pane-layer.is-hidden .usage-card {
+  backdrop-filter: none !important;
+  -webkit-backdrop-filter: none !important;
 }
 
 /* Finite entrance animations (starting at opacity: 0) must skip rather than freeze invisible when unfocused or idle. */
@@ -2571,7 +2655,15 @@ html[data-app-focused="false"] .update-toast-card,
 :root[data-calm] .settings-frame[data-state="open"],
 :root[data-calm] .v3-droplet,
 :root[data-calm] .v3-chord-hud,
-:root[data-calm] .update-toast-card {
+:root[data-calm] .update-toast-card,
+:root[data-window-hidden="1"] .settings-frame[data-state="open"],
+:root[data-window-hidden="1"] .v3-droplet,
+:root[data-window-hidden="1"] .v3-chord-hud,
+:root[data-window-hidden="1"] .update-toast-card,
+:root[data-window-idle="1"] .settings-frame[data-state="open"],
+:root[data-window-idle="1"] .v3-droplet,
+:root[data-window-idle="1"] .v3-chord-hud,
+:root[data-window-idle="1"] .update-toast-card {
   animation: none !important;
 }
 
@@ -6048,7 +6140,9 @@ html[data-app-focused="false"] .update-toast-card,
 }
 
 html[data-app-focused="false"] .t3-composer-shell > .usage-card,
-:root:is([data-idle], [data-calm], [data-blurred], [data-user-idle]) .t3-composer-shell > .usage-card {
+:root:is([data-idle], [data-calm], [data-blurred], [data-user-idle]) .t3-composer-shell > .usage-card,
+:root[data-window-hidden="1"] .t3-composer-shell > .usage-card,
+:root[data-window-idle="1"] .t3-composer-shell > .usage-card {
   animation: none !important;
 }
 
@@ -6260,7 +6354,19 @@ html[data-app-focused="false"] .usage-vial-bubble,
 :root[data-idle] .usage-vial-bubble,
 :root[data-calm] .usage-vial-wave-front,
 :root[data-calm] .usage-vial-wave-back,
-:root[data-calm] .usage-vial-bubble {
+:root[data-calm] .usage-vial-bubble,
+:root[data-window-hidden="1"] .usage-vial-wave-front,
+:root[data-window-hidden="1"] .usage-vial-wave-back,
+:root[data-window-hidden="1"] .usage-vial-bubble,
+:root[data-window-idle="1"] .usage-vial-wave-front,
+:root[data-window-idle="1"] .usage-vial-wave-back,
+:root[data-window-idle="1"] .usage-vial-bubble,
+.v3-tab-layer.is-hidden .usage-vial-wave-front,
+.v3-tab-layer.is-hidden .usage-vial-wave-back,
+.v3-tab-layer.is-hidden .usage-vial-bubble,
+.chat-pane-layer.is-hidden .usage-vial-wave-front,
+.chat-pane-layer.is-hidden .usage-vial-wave-back,
+.chat-pane-layer.is-hidden .usage-vial-bubble {
   will-change: auto;
   animation: none !important;
 }
@@ -7462,7 +7568,7 @@ html[data-app-focused="false"] .usage-vial-bubble,
     max-height: max(36px, calc(100% - 168px)) !important;
   }
 
-  .chat-pane-layer.is-active:has(.composer-queue-shelf) ~ .session-portal-pip:not(.in-term):not(.is-collapsed):not([style*="left:"]) {
+  .chat-pane-layer.is-active.has-queue ~ .session-portal-pip:not(.in-term):not(.is-collapsed):not([style*="left:"]) {
     max-height: max(36px, calc(100% - 216px)) !important;
   }
 }
@@ -7493,36 +7599,36 @@ html[data-app-focused="false"] .usage-vial-bubble,
   flex: 0 0 auto;
 }
 
-:has(.tp-term-search) ~ .session-portal-pip.in-term:not([style*="left:"]) {
+.term-pane-layer.has-term-search ~ .session-portal-pip.in-term:not([style*="left:"]) {
   top: calc(52px + var(--aib-pip-clear-y, 0px));
 }
 
 /* Keep Chat-mode SessionPortalPiP clear of docked ChatRuntimePinBar & composer in vertical splits
    (Terminal `.in-term` and user-dragged PiPs with inline `left:` keep their own anchor). */
-.chat-pane-layer.is-active:has(.rt-pin-wrap) ~ .session-portal-pip:not(.in-term):not(.has-aib-clear):not([style*="left:"]) {
+.chat-pane-layer.is-active.has-rt-pin ~ .session-portal-pip:not(.in-term):not(.has-aib-clear):not([style*="left:"]) {
   top: 10px;
   right: 14px;
 }
 
-.chat-pane-layer.is-active:has(.rt-pin-wrap) ~ .session-portal-pip:not(.in-term):not(.is-collapsed):not([style*="left:"]) {
+.chat-pane-layer.is-active.has-rt-pin ~ .session-portal-pip:not(.in-term):not(.is-collapsed):not([style*="left:"]) {
   min-height: 0;
   max-height: max(36px, calc(100% - 172px)) !important;
 }
 
-.chat-pane-layer.is-active:has(.rt-pin-wrap) ~ .session-portal-pip.has-aib-clear:not(.in-term):not(.is-collapsed):not([style*="left:"]) {
+.chat-pane-layer.is-active.has-rt-pin ~ .session-portal-pip.has-aib-clear:not(.in-term):not(.is-collapsed):not([style*="left:"]) {
   max-height: max(36px, calc(100% - 176px - var(--aib-pip-clear-y, 0px))) !important;
 }
 
-.chat-pane-layer.is-active:has(.rt-pin-wrap) ~ .session-portal-pip:not(.in-term):not(.is-collapsed):not([style*="left:"]) .session-portal-deck-stage.has-back {
+.chat-pane-layer.is-active.has-rt-pin ~ .session-portal-pip:not(.in-term):not(.is-collapsed):not([style*="left:"]) .session-portal-deck-stage.has-back {
   min-height: 0;
 }
 
-.chat-pane-layer.is-active:has(.rt-pin-wrap):has(.ask-deck) ~ .session-portal-pip:not(.in-term):not(.has-aib-clear):not([style*="left:"]) {
+.chat-pane-layer.is-active.has-rt-pin.has-ask-deck ~ .session-portal-pip:not(.in-term):not(.has-aib-clear):not([style*="left:"]) {
   top: 6px;
   right: 14px;
 }
 
-.chat-pane-layer.is-active:has(.rt-pin-wrap):has(.ask-deck) ~ .session-portal-pip:not(.in-term):not(.is-collapsed):not([style*="left:"]) {
+.chat-pane-layer.is-active.has-rt-pin.has-ask-deck ~ .session-portal-pip:not(.in-term):not(.is-collapsed):not([style*="left:"]) {
   max-height: max(32px, calc(100% - 298px)) !important;
 }
 
@@ -7532,9 +7638,7 @@ html[data-app-focused="false"] .usage-vial-bubble,
 }
 
 /* Keep interactive composer popovers (expanded task drawer, usage card, slash popup) above SessionPortalPiP. */
-.chat-pane-layer.is-active:has(.rt-pin-wrap.is-expanded),
-.chat-pane-layer.is-active:has(.t3-composer-shell > .usage-card),
-.chat-pane-layer.is-active:has(.slash-pop) {
+.chat-pane-layer.is-active.has-overlay-pop {
   z-index: 45;
 }
 

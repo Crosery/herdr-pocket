@@ -153,7 +153,7 @@
 }
 
 /* Clear an open terminal search bar (.tp-term-search) so floating PiP never buries search controls */
-.v3-main:has(.tp-term-search) > .aib-pip.is-below-head:not(.is-docked):not([style*="left:"]):not([style*="top:"]) {
+.v3-main.has-term-search > .aib-pip.is-below-head:not(.is-docked):not([style*="left:"]):not([style*="top:"]) {
   top: 82px;
   max-height: calc(100% - 92px);
 }
@@ -676,4 +676,34 @@
   .btab-strip-ai-dot {
     animation: none;
   }
+}
+
+/* Release GPU compositor layers and halt infinite PiP animations when window/layer is hidden. */
+:root[data-window-hidden="1"] .aib-pip.is-working::before,
+:root[data-window-hidden="1"] .aib-pip.is-handoff,
+:root[data-window-hidden="1"] .aib-pip-status-dot,
+:root[data-window-hidden="1"] .btab-strip-ai-dot,
+.v3-tab-layer.is-hidden .aib-pip.is-working::before,
+.v3-tab-layer.is-hidden .aib-pip.is-handoff,
+.v3-tab-layer.is-hidden .aib-pip-status-dot,
+.v3-tab-layer.is-hidden .btab-strip-ai-dot {
+  animation: none !important;
+  will-change: auto !important;
+}
+
+/* Pause unfocused-but-visible PiP animations and drop rotating conic-gradient will-change promotion. */
+:root[data-window-idle="1"] .aib-pip.is-working::before,
+:root[data-window-idle="1"] .aib-pip.is-handoff,
+:root[data-window-idle="1"] .aib-pip-status-dot,
+:root[data-window-idle="1"] .btab-strip-ai-dot {
+  animation-play-state: paused !important;
+  will-change: auto !important;
+}
+
+html[data-app-focused="false"] .aib-pip.is-working::before,
+:root[data-idle] .aib-pip.is-working::before,
+:root[data-calm] .aib-pip.is-working::before,
+:root[data-blurred] .aib-pip.is-working::before,
+:root[data-user-idle] .aib-pip.is-working::before {
+  will-change: auto !important;
 }

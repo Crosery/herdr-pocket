@@ -108,6 +108,10 @@ export interface DirectHandlers {
   onClose: (link: DirectLink) => void;
   onRtt?: (link: DirectLink, rttMs: number) => void;
   onDegraded?: (link: DirectLink, reason: string) => void;
+  /** Fired when a WebRTC link becomes eligible (or recovers) to host direct streams after warmup/degradation. */
+  onStreamEligible?: (link: DirectLink, reason: string) => void;
+  /** Optional provider for the latest Relay RTT (ms) used during continuous WebRTC recovery evaluation. */
+  getRelayRttMs?: () => number | null | undefined;
 }
 
 interface Pending {
@@ -123,7 +127,11 @@ interface Pending {
 export const WEBRTC_FAST_CHANNEL = "hp-fast";
 export const WEBRTC_BULK_CHANNEL = "hp-bulk";
 
-/** Server-side long-running operations whose latency reflects host work rather than transport stalls. */
+/**
+ * Server-side long-running operations and heavy backend read/scan RPCs whose latency reflects host
+ * disk/SQLite/git/capture work rather than WebRTC transport stalls.
+ * Note: `portal.list` intentionally stays outside this set as a fast-RPC control probe.
+ */
 export const WEBRTC_LONG_SERVER_METHODS = new Set<RpcMethod>([
   "agent.create",
   "tools.update",
@@ -132,6 +140,22 @@ export const WEBRTC_LONG_SERVER_METHODS = new Set<RpcMethod>([
   "cu.install",
   "cu.setup",
   "cu.doctor",
+  "session.events",
+  "session.children",
+  "sessions.list",
+  "sessions.search",
+  "sessions.read",
+  "sessions.usage",
+  "agent.usage",
+  "agent.models",
+  "agent.commands",
+  "spaces.list",
+  "portal.frame",
+  "files.read",
+  "files.readChunk",
+  "git.status",
+  "git.diff",
+  "git.log",
 ]);
 
 /** Interactive terminal input/ack RPCs that keep strict 1.8s failover and immediate WebRTC stall eviction. */
@@ -283,10 +307,198 @@ export const WEBRTC_BURST_PROBE_DEFAULT_BUDGET_MS = 250;
 export const WEBRTC_BURST_PROBE_RELAY_MULTIPLIER = 1.15;
 /** Percentile rank used to evaluate burst probe RTT latency. */
 export const WEBRTC_BURST_PROBE_PERCENTILE = 0.95;
+/** Consecutive clean heartbeat/pong samples required before promoting a WebRTC link onto direct streams. */
+export const WEBRTC_RECOVERY_HEALTHY_SAMPLES = 2;
 /** Interactive RTT degradation threshold floor, fallback Relay RTT, and Relay multiplier. */
 export const WEBRTC_INTERACTIVE_RTT_MIN_THRESHOLD_MS = 250;
 export const WEBRTC_INTERACTIVE_RTT_FALLBACK_RELAY_MS = 120;
 export const WEBRTC_INTERACTIVE_RTT_RELAY_MULTIPLIER = 2;
+
+const KNOWN_RPC_ERROR_CODES = new Set<RpcError["code"]>([
+  "unauthorized",
+  "forbidden",
+  "not_found",
+  "offline",
+  "timeout",
+  "bad_request",
+  "unsupported",
+  "internal",
+]);
+
+/** Computes the WebRTC stream-promotion RTT budget from Relay RTT using locked burst-probe constants. */
+export function computeWebRtcStreamRttBudgetMs(relayRttMs?: number | null): number {
+  return relayRttMs && relayRttMs > 0
+    ? Math.max(WEBRTC_BURST_PROBE_MIN_BUDGET_MS, relayRttMs * WEBRTC_BURST_PROBE_RELAY_MULTIPLIER)
+    : WEBRTC_BURST_PROBE_DEFAULT_BUDGET_MS;
+}
+
+export interface PortalWebRtcPolicyInput {
+  open: boolean;
+  burstProbeTimedOut: boolean;
+  udpLossRate: number;
+  rttMs: number | null;
+  consecutiveTimeouts?: number;
+  bufferedAmount?: number;
+}
+
+export interface DirectStreamPolicyInput extends PortalWebRtcPolicyInput {
+  stream: StreamKind;
+  transportKind: "ws" | "webrtc";
+  streamProbePassed: boolean;
+  degradedForInteractive: boolean;
+}
+
+/**
+ * Portal video media streams (`hp-portal`, unreliable binary channel) prefer healthy WebRTC P2P even
+ * when RTT (e.g. 36-110ms) exceeds the strict LAN-relay burst-probe budget, as long as the link is
+ * open, did not time out on burst probe, has low UDP loss, and stays within the 250ms default budget.
+ */
+export function canPortalUseWebRtc(input: PortalWebRtcPolicyInput): boolean {
+  if (!input.open) return false;
+  if (input.burstProbeTimedOut) return false;
+  if ((input.consecutiveTimeouts ?? 0) > 0) return false;
+  if ((input.bufferedAmount ?? 0) > WEBRTC_CONGESTED_BYTES) return false;
+  if (!Number.isFinite(input.udpLossRate) || input.udpLossRate >= WEBRTC_LOSS_DEGRADE_THRESHOLD) return false;
+  if (input.rttMs === null || !Number.isFinite(input.rttMs) || input.rttMs <= 0) return false;
+  return input.rttMs <= WEBRTC_BURST_PROBE_DEFAULT_BUDGET_MS;
+}
+
+/**
+ * Policy deciding whether a stream subscription should use a DirectLink instead of Relay:
+ * - Non-WebRTC (`local` / `lan-p2p` / `vpn-p2p`) links host all streams whenever open.
+ * - `portal` streams prefer WebRTC P2P whenever `canPortalUseWebRtc` holds.
+ * - Non-portal control/terminal streams strictly keep full burst-probe and interactive quality-gate protection.
+ */
+export function canStreamUseDirectTransport(input: DirectStreamPolicyInput): boolean {
+  if (!input.open) return false;
+  if (input.transportKind !== "webrtc") return true;
+  if (input.stream === "portal") {
+    return canPortalUseWebRtc(input);
+  }
+  return input.streamProbePassed && !input.degradedForInteractive;
+}
+
+export interface WebRtcRecoverySampleInput {
+  open: boolean;
+  rttMs: number;
+  relayRttMs?: number | null;
+  udpLossRate: number;
+  burstProbeTimedOut: boolean;
+  consecutiveTimeouts: number;
+  interactiveBufferedBytes: number;
+  hostQueueBytes: number;
+  hasSlowInFlightRpc: boolean;
+}
+
+/**
+ * True when a single heartbeat/pong sample proves a WebRTC link is clean and within the effective
+ * stream RTT budget to count toward post-warmup or post-degradation stream promotion.
+ */
+export function isCleanWebRtcRecoverySample(input: WebRtcRecoverySampleInput): boolean {
+  if (!input.open) return false;
+  if (input.burstProbeTimedOut) return false;
+  if (input.consecutiveTimeouts > 0) return false;
+  if (input.hasSlowInFlightRpc) return false;
+  if (input.interactiveBufferedBytes > WEBRTC_INTERACTIVE_CONGESTED_BYTES) return false;
+  if (input.hostQueueBytes > WEBRTC_INTERACTIVE_CONGESTED_BYTES) return false;
+  if (!Number.isFinite(input.udpLossRate) || input.udpLossRate >= WEBRTC_LOSS_DEGRADE_THRESHOLD) return false;
+  if (!Number.isFinite(input.rttMs) || input.rttMs <= 0) return false;
+  return input.rttMs <= computeWebRtcStreamRttBudgetMs(input.relayRttMs);
+}
+
+export interface WebRtcLongRpcTimeoutInput {
+  transportKind: "ws" | "webrtc";
+  method: RpcMethod;
+  dcOpen: boolean;
+  burstProbeTimedOut: boolean;
+  missedPongs: number;
+  bufferedBytes: number;
+  udpLossRate: number;
+  startedAt: number;
+  firedAt: number;
+  lastBidirectionalRxAt: number;
+  lastRealBidirectionalRxAt: number;
+  lastPongAt: number;
+  lastIceStatsAt: number;
+  iceRttMs: number | null;
+}
+
+/**
+ * True when a timeout on a `WEBRTC_LONG_SERVER_METHODS` RPC occurred over an actively healthy
+ * WebRTC transport (open DataChannel, low loss, low send buffer, zero missed pongs, and fresh
+ * pong / ICE RTT / real bidirectional response within `WEBRTC_BIDIRECTIONAL_STALE_MS`).
+ * Prevents slow host backend read RPCs from triggering stall eviction and 30-minute P2P bans.
+ */
+export function shouldSkipWebRtcStallPenaltyForLongRpc(input: WebRtcLongRpcTimeoutInput): boolean {
+  if (input.transportKind !== "webrtc") return false;
+  if (!WEBRTC_LONG_SERVER_METHODS.has(input.method)) return false;
+  if (!input.dcOpen || input.burstProbeTimedOut) return false;
+  if (input.missedPongs > 0) return false;
+  if (input.bufferedBytes > WEBRTC_CONGESTED_BYTES) return false;
+  if (!Number.isFinite(input.udpLossRate) || input.udpLossRate > WEBRTC_LOSS_DEGRADE_THRESHOLD) return false;
+  if (input.firedAt - input.lastBidirectionalRxAt > WEBRTC_BIDIRECTIONAL_STALE_MS) return false;
+  const freshPong = input.lastPongAt > 0 && input.firedAt - input.lastPongAt <= WEBRTC_BIDIRECTIONAL_STALE_MS;
+  const freshBidirectionalSinceStart =
+    input.lastRealBidirectionalRxAt > 0 && input.lastRealBidirectionalRxAt >= input.startedAt;
+  const freshHealthyIce =
+    input.iceRttMs !== null &&
+    Number.isFinite(input.iceRttMs) &&
+    input.iceRttMs <= WEBRTC_BURST_PROBE_DEFAULT_BUDGET_MS &&
+    input.lastIceStatsAt > 0 &&
+    input.firedAt - input.lastIceStatsAt <= WEBRTC_BIDIRECTIONAL_STALE_MS;
+  return freshPong || freshBidirectionalSinceStart || freshHealthyIce;
+}
+
+/**
+ * Aggregates all racer errors from `DirectLink.open`'s `Promise.any` race so logs and callers
+ * always see every transport failure reason (e.g. native tunnel + WebRTC) while preserving
+ * `DirectError` type and the most specific error code.
+ */
+export function summarizeDirectOpenErrors(
+  errors: readonly unknown[],
+  labels?: readonly string[],
+): DirectError {
+  const parts: string[] = [];
+  const seen = new Set<string>();
+  let fallbackCancelled: string | null = null;
+  let chosenCode: RpcError["code"] | null = null;
+
+  const pickCode = (err: unknown): RpcError["code"] | null => {
+    if (err instanceof DirectError) return err.code;
+    if (err && typeof err === "object" && "code" in err && typeof (err as { code: unknown }).code === "string") {
+      const candidate = (err as { code: string }).code as RpcError["code"];
+      if (KNOWN_RPC_ERROR_CODES.has(candidate)) return candidate;
+    }
+    return null;
+  };
+
+  for (let i = 0; i < errors.length; i += 1) {
+    const err = errors[i];
+    const code = pickCode(err);
+    if (code && (chosenCode === null || (chosenCode === "offline" && code !== "offline"))) {
+      chosenCode = code;
+    }
+    const rawMsg = (err instanceof Error ? err.message : typeof err === "string" ? err : String(err ?? "")).trim();
+    if (!rawMsg) continue;
+    if (rawMsg === "cancelled") {
+      fallbackCancelled ??= rawMsg;
+      continue;
+    }
+    const label = labels?.[i]?.trim();
+    const alreadyLabeled =
+      !label ||
+      rawMsg.toLowerCase().includes(label.toLowerCase()) ||
+      (label.toLowerCase() === "webrtc" && /datachannel/i.test(rawMsg));
+    const formatted = alreadyLabeled ? rawMsg : `${label}: ${rawMsg}`;
+    if (!seen.has(formatted)) {
+      seen.add(formatted);
+      parts.push(formatted);
+    }
+  }
+
+  const message = parts.length > 0 ? parts.join("; ") : (fallbackCancelled ?? "无法直连这台电脑");
+  return new DirectError(chosenCode ?? "offline", message);
+}
 /** Rx silence beyond this threshold is classified as OS sleep/wake gap rather than NAT stall. */
 const WEBRTC_EVICT_SLEEP_GAP_MS = 30_000;
 /** Upper bound (ms) to wait for final WebRTC stats logging during stall eviction. */
@@ -931,6 +1143,11 @@ export class DirectLink {
   private lastRxAt = Date.now();
   /** Last time a bidirectional response (`pong` or `rpc_result`) proved client -> host -> client works. */
   private lastBidirectionalRxAt = Date.now();
+  /** Timestamp of the most recent real `pong` or `rpc_result` received after open (0 until confirmed). */
+  private lastRealBidirectionalRxAt = 0;
+  private lastPongAt = 0;
+  private lastIceStatsAt = 0;
+  private lastKnownRelayRttMs: number | null = null;
   private lastPingSentAt = 0;
   private readonly openedAt = Date.now();
   private rttMs: number | null = null;
@@ -946,6 +1163,11 @@ export class DirectLink {
   private degradedNotified = false;
   private streamProbePassed = true;
   private burstProbeTimedOut = false;
+  private burstProbeInFlight = false;
+  private initialBurstProbeCompleted = false;
+  private healthyRecoverySamples = 0;
+  private healthyPortalRecoverySamples = 0;
+  private portalWebRtcEligibleNotified = false;
   private missedPongs = 0;
   private consecutiveTimeouts = 0;
   private slowRpcCount = 0;
@@ -1135,6 +1357,27 @@ export class DirectLink {
     return this.transportKind !== "webrtc" || this.streamProbePassed;
   }
 
+  /**
+   * True when this direct link is eligible to host the specified `stream` kind.
+   * Portal media streams (`stream === "portal"`) prefer healthy WebRTC P2P (`hp-portal`) even when
+   * steady RTT exceeds the strict LAN-relay burst-probe budget; non-portal streams keep full gating.
+   */
+  canHostStream(stream?: StreamKind, relayRttMs?: number | null): boolean {
+    const effectiveRtt = this.rttMs ?? this.iceRttMs;
+    return canStreamUseDirectTransport({
+      stream: stream ?? "terminal",
+      open: this.open,
+      transportKind: this.transportKind,
+      streamProbePassed: this.streamProbePassed,
+      degradedForInteractive: this.isDegradedForInteractive(relayRttMs),
+      burstProbeTimedOut: this.burstProbeTimedOut,
+      udpLossRate: this.udpLossRate,
+      rttMs: effectiveRtt,
+      consecutiveTimeouts: this.consecutiveTimeouts,
+      bufferedAmount: this.getBufferedAmount(),
+    });
+  }
+
   /** True when any monitored in-flight RPC has already exceeded `WEBRTC_SLOW_RPC_MS`. */
   private hasSlowInFlightRpc(now = Date.now()): boolean {
     for (const p of this.pending.values()) {
@@ -1152,6 +1395,9 @@ export class DirectLink {
   }
 
   private notifyDegradedOnce(reason: string): void {
+    this.healthyRecoverySamples = 0;
+    this.healthyPortalRecoverySamples = 0;
+    this.portalWebRtcEligibleNotified = false;
     if (this.degradedNotified || this.closed) return;
     this.degradedNotified = true;
     logger.warn(
@@ -1159,6 +1405,85 @@ export class DirectLink {
       `[quality-gate] ${this.to} degraded (${reason}; udpLoss=${(this.udpLossRate * 100).toFixed(1)}%, iceRtt=${this.iceRttMs ?? "n/a"}ms, appRtt=${this.rollingAppRttMs ?? this.rttMs ?? "n/a"}ms, slowRpcs=${this.slowRpcCount})`,
     );
     this.handlers.onDegraded?.(this, reason);
+  }
+
+  /**
+   * Continuous heartbeat-driven recovery check: promotes a healthy WebRTC link back to stream-eligible
+   * once DTLS/SCTP warmup settles (or after transient degradation decays) across
+   * `WEBRTC_RECOVERY_HEALTHY_SAMPLES` consecutive clean pongs, without adding any extra background timer.
+   */
+  private evaluateWebRtcRecovery(measuredRttMs: number, now: number): void {
+    if (this.transportKind !== "webrtc" || this.closed || !this.open) return;
+    if (this.burstProbeInFlight || !this.initialBurstProbeCompleted || this.burstProbeTimedOut) return;
+    const relayRttMs = this.handlers.getRelayRttMs?.() ?? this.lastKnownRelayRttMs;
+    const decayCleared =
+      (this.slowRpcCount === 0 || now - this.lastSlowRpcAt >= WEBRTC_SLOW_DECAY_MS) &&
+      (this.lastHighLossAt === 0 || now - this.lastHighLossAt >= WEBRTC_SLOW_DECAY_MS);
+
+    if (!this.streamProbePassed || this.degradedNotified) {
+      const cleanFullSample =
+        decayCleared &&
+        isCleanWebRtcRecoverySample({
+          open: this.open,
+          rttMs: measuredRttMs,
+          relayRttMs,
+          udpLossRate: this.udpLossRate,
+          burstProbeTimedOut: this.burstProbeTimedOut,
+          consecutiveTimeouts: this.consecutiveTimeouts,
+          interactiveBufferedBytes: this.getInteractiveBufferedAmount(),
+          hostQueueBytes: this.hostQueueBytes,
+          hasSlowInFlightRpc: this.hasSlowInFlightRpc(now),
+        });
+      if (cleanFullSample) {
+        this.healthyRecoverySamples += 1;
+        if (this.healthyRecoverySamples >= WEBRTC_RECOVERY_HEALTHY_SAMPLES) {
+          const reason = this.degradedNotified ? "quality-recovered" : "post-warmup-recovered";
+          this.streamProbePassed = true;
+          this.degradedNotified = false;
+          this.slowRpcCount = 0;
+          this.lastSlowRpcAt = 0;
+          this.rollingAppRttMs = measuredRttMs;
+          this.healthyRecoverySamples = 0;
+          this.healthyPortalRecoverySamples = 0;
+          this.portalWebRtcEligibleNotified = true;
+          logger.info(
+            "link.webrtc",
+            `[recovery] ${this.to} promoted to direct streams (${reason}; rtt=${measuredRttMs}ms, budget=${Math.round(computeWebRtcStreamRttBudgetMs(relayRttMs))}ms, udpLoss=${(this.udpLossRate * 100).toFixed(1)}%)`,
+          );
+          this.handlers.onStreamEligible?.(this, reason);
+          return;
+        }
+      } else {
+        this.healthyRecoverySamples = 0;
+      }
+    }
+
+    if (!this.portalWebRtcEligibleNotified) {
+      const cleanPortalSample =
+        decayCleared &&
+        canPortalUseWebRtc({
+          open: this.open,
+          burstProbeTimedOut: this.burstProbeTimedOut,
+          udpLossRate: this.udpLossRate,
+          rttMs: measuredRttMs,
+          consecutiveTimeouts: this.consecutiveTimeouts,
+          bufferedAmount: this.getBufferedAmount(),
+        });
+      if (cleanPortalSample) {
+        this.healthyPortalRecoverySamples += 1;
+        if (this.healthyPortalRecoverySamples >= WEBRTC_RECOVERY_HEALTHY_SAMPLES) {
+          this.healthyPortalRecoverySamples = 0;
+          this.portalWebRtcEligibleNotified = true;
+          logger.info(
+            "link.webrtc",
+            `[recovery] ${this.to} portal media stream eligible for P2P (rtt=${measuredRttMs}ms, udpLoss=${(this.udpLossRate * 100).toFixed(1)}%)`,
+          );
+          this.handlers.onStreamEligible?.(this, "portal-webrtc-eligible");
+        }
+      } else {
+        this.healthyPortalRecoverySamples = 0;
+      }
+    }
   }
 
   /** True when the direct channel is backed up or recently timed out and interactive writes should bypass it. */
@@ -1248,61 +1573,69 @@ export class DirectLink {
     if (!this.open) {
       this.streamProbePassed = false;
       this.burstProbeTimedOut = true;
+      this.initialBurstProbeCompleted = true;
       return { ok: false, lossRate: 1, p95Ms: null, transportFailed: true };
     }
-    const samples: number[] = [];
-    let failed = 0;
-    const probeTimeout =
-      relayRttMs && relayRttMs > 0
-        ? Math.max(
-            WEBRTC_BURST_PROBE_TIMEOUT_MIN_MS,
-            Math.min(
-              WEBRTC_BURST_PROBE_TIMEOUT_MAX_MS,
-              Math.round(relayRttMs * WEBRTC_BURST_PROBE_TIMEOUT_RELAY_MULTIPLIER),
-            ),
-          )
-        : WEBRTC_BURST_PROBE_TIMEOUT_DEFAULT_MS;
-    for (let i = 0; i < count; i += 1) {
-      if (!this.open) {
-        failed += count - i;
-        break;
+    this.lastKnownRelayRttMs = relayRttMs ?? null;
+    this.burstProbeInFlight = true;
+    this.healthyRecoverySamples = 0;
+    this.healthyPortalRecoverySamples = 0;
+    try {
+      const samples: number[] = [];
+      let failed = 0;
+      const probeTimeout =
+        relayRttMs && relayRttMs > 0
+          ? Math.max(
+              WEBRTC_BURST_PROBE_TIMEOUT_MIN_MS,
+              Math.min(
+                WEBRTC_BURST_PROBE_TIMEOUT_MAX_MS,
+                Math.round(relayRttMs * WEBRTC_BURST_PROBE_TIMEOUT_RELAY_MULTIPLIER),
+              ),
+            )
+          : WEBRTC_BURST_PROBE_TIMEOUT_DEFAULT_MS;
+      for (let i = 0; i < count; i += 1) {
+        if (!this.open) {
+          failed += count - i;
+          break;
+        }
+        const rtt = await this.measureRtt(probeTimeout);
+        if (rtt === null) {
+          failed += 1;
+          break;
+        }
+        samples.push(rtt);
       }
-      const rtt = await this.measureRtt(probeTimeout);
-      if (rtt === null) {
-        failed += 1;
-        break;
+      await this.sampleWebRtcStats();
+      const sorted = [...samples].sort((a, b) => a - b);
+      const p95Ms =
+        sorted.length > 0
+          ? sorted[Math.min(sorted.length - 1, Math.ceil(sorted.length * WEBRTC_BURST_PROBE_PERCENTILE) - 1)]!
+          : null;
+      const pingLoss = count > 0 ? failed / count : 1;
+      const lossRate = Math.max(this.udpLossRate, pingLoss);
+      const rttBudget = computeWebRtcStreamRttBudgetMs(relayRttMs);
+      const timedOut = !this.open || failed > 0 || p95Ms === null;
+      this.burstProbeTimedOut = timedOut;
+      const transportFailed = timedOut || lossRate >= WEBRTC_BURST_PROBE_MAX_LOSS;
+      const degraded = this.isDegradedForInteractive(relayRttMs);
+      const ok = !transportFailed && p95Ms !== null && p95Ms <= rttBudget && !degraded;
+      this.streamProbePassed = ok;
+      this.portalWebRtcEligibleNotified = !transportFailed && !degraded && this.canHostStream("portal", relayRttMs);
+      if (transportFailed || degraded) {
+        this.notifyDegradedOnce(
+          `burst-probe-failed(loss=${(lossRate * 100).toFixed(1)}%,p95=${p95Ms ?? "n/a"}ms,failed=${failed})`,
+        );
+      } else if (!ok) {
+        logger.info(
+          "link.webrtc",
+          `[burst-probe] ${this.to} healthy but slower than LAN relay budget (p95=${p95Ms}ms > budget=${Math.round(rttBudget)}ms, relayRtt=${relayRttMs ?? "n/a"}ms, loss=${(lossRate * 100).toFixed(1)}%); keeping non-portal streams on relay until settled`,
+        );
       }
-      samples.push(rtt);
+      return { ok, lossRate, p95Ms, transportFailed };
+    } finally {
+      this.burstProbeInFlight = false;
+      this.initialBurstProbeCompleted = true;
     }
-    await this.sampleWebRtcStats();
-    const sorted = [...samples].sort((a, b) => a - b);
-    const p95Ms =
-      sorted.length > 0
-        ? sorted[Math.min(sorted.length - 1, Math.ceil(sorted.length * WEBRTC_BURST_PROBE_PERCENTILE) - 1)]!
-        : null;
-    const pingLoss = count > 0 ? failed / count : 1;
-    const lossRate = Math.max(this.udpLossRate, pingLoss);
-    const rttBudget =
-      relayRttMs && relayRttMs > 0
-        ? Math.max(WEBRTC_BURST_PROBE_MIN_BUDGET_MS, relayRttMs * WEBRTC_BURST_PROBE_RELAY_MULTIPLIER)
-        : WEBRTC_BURST_PROBE_DEFAULT_BUDGET_MS;
-    const timedOut = !this.open || failed > 0 || p95Ms === null;
-    this.burstProbeTimedOut = timedOut;
-    const transportFailed = timedOut || lossRate >= WEBRTC_BURST_PROBE_MAX_LOSS;
-    const degraded = this.isDegradedForInteractive(relayRttMs);
-    const ok = !transportFailed && p95Ms !== null && p95Ms <= rttBudget && !degraded;
-    this.streamProbePassed = ok;
-    if (transportFailed || degraded) {
-      this.notifyDegradedOnce(
-        `burst-probe-failed(loss=${(lossRate * 100).toFixed(1)}%,p95=${p95Ms ?? "n/a"}ms,failed=${failed})`,
-      );
-    } else if (!ok) {
-      logger.info(
-        "link.webrtc",
-        `[burst-probe] ${this.to} healthy but slower than LAN relay budget (p95=${p95Ms}ms > budget=${Math.round(rttBudget)}ms, relayRtt=${relayRttMs ?? "n/a"}ms, loss=${(lossRate * 100).toFixed(1)}%); keeping streams on relay`,
-      );
-    }
-    return { ok, lossRate, p95Ms, transportFailed };
   }
 
   private async logWebRtcStats(reason: string): Promise<void> {
@@ -1342,6 +1675,7 @@ export class DirectLink {
       const rttSec = typeof pair.currentRoundTripTime === "number" ? pair.currentRoundTripTime : null;
       if (rttSec !== null && Number.isFinite(rttSec) && rttSec >= 0) {
         this.iceRttMs = Math.round(rttSec * 1000);
+        this.lastIceStatsAt = Date.now();
       }
       const rttLabel = this.iceRttMs !== null ? `${this.iceRttMs}ms` : "n/a";
       const sent = typeof pair.bytesSent === "number" ? pair.bytesSent : 0;
@@ -1556,53 +1890,62 @@ export class DirectLink {
         timers.push(setTimeout(wake, ms));
       });
 
-    const racers: Array<() => Promise<DialWinner>> = [];
+    const racers: Array<{ label: string; run: () => Promise<DialWinner> }> = [];
 
     if (offer && candidates.length > 0) {
       const key = decodeBase64(offer.key);
       if (native.available()) {
-        racers.push(async () => {
-          logger[quietProbe ? "debug" : "info"](
-            "link.direct",
-            `probing ${candidates.join(", ")}:${offer.port} via native tunnel`,
-          );
-          const tunnel = await native.openDirectTunnel(candidates, offer.port, to);
-          if (settled || !tunnel || tunnel.localPort <= 0) {
-            throw new DirectError("offline", `native tunnel unavailable for ${candidates.join(", ")}`);
-          }
-          const win = await dialCandidate(
-            "127.0.0.1",
-            tunnel.localPort,
-            offer.ticket,
-            key,
-            DIAL_LOCAL_MS,
-            tunnel.remoteAddr,
-            undefined,
-            to,
-          );
-          logger.info("link.direct", `tunnel connected -> ${tunnel.remoteAddr}:${offer.port} (local:${tunnel.localPort})`);
-          return win;
+        racers.push({
+          label: "tunnel",
+          run: async () => {
+            logger[quietProbe ? "debug" : "info"](
+              "link.direct",
+              `probing ${candidates.join(", ")}:${offer.port} via native tunnel`,
+            );
+            const tunnel = await native.openDirectTunnel(candidates, offer.port, to);
+            if (settled || !tunnel || tunnel.localPort <= 0) {
+              throw new DirectError("offline", `native tunnel unavailable for ${candidates.join(", ")}`);
+            }
+            const win = await dialCandidate(
+              "127.0.0.1",
+              tunnel.localPort,
+              offer.ticket,
+              key,
+              DIAL_LOCAL_MS,
+              tunnel.remoteAddr,
+              undefined,
+              to,
+            );
+            logger.info("link.direct", `tunnel connected -> ${tunnel.remoteAddr}:${offer.port} (local:${tunnel.localPort})`);
+            return win;
+          },
         });
       } else {
         candidates.forEach((addr, idx) => {
-          racers.push(async () => {
-            if (idx > 0) await stagger(idx * 120);
-            if (settled) throw new DirectError("offline", "cancelled");
-            const timeoutMs = addr === "127.0.0.1" ? DIAL_LOCAL_MS : DIAL_REMOTE_MS;
-            return await dialCandidate(addr, offer.port, offer.ticket, key, timeoutMs, addr, undefined, to);
+          racers.push({
+            label: addr,
+            run: async () => {
+              if (idx > 0) await stagger(idx * 120);
+              if (settled) throw new DirectError("offline", "cancelled");
+              const timeoutMs = addr === "127.0.0.1" ? DIAL_LOCAL_MS : DIAL_REMOTE_MS;
+              return await dialCandidate(addr, offer.port, offer.ticket, key, timeoutMs, addr, undefined, to);
+            },
           });
         });
       }
     }
 
     if (signalWebRtc && typeof RTCPeerConnection !== "undefined") {
-      racers.push(async () => {
-        if (offer && candidates.length > 0) {
-          // Give local/VPN HTTP-verified TCP tunnel a 350ms head start before opening STUN signaling.
-          await stagger(350);
-          if (settled) throw new DirectError("offline", "cancelled");
-        }
-        return await dialWebRtc(to, signalWebRtc, DIAL_WEBRTC_MS);
+      racers.push({
+        label: "webrtc",
+        run: async () => {
+          if (offer && candidates.length > 0) {
+            // Give local/VPN HTTP-verified TCP tunnel a 350ms head start before opening STUN signaling.
+            await stagger(350);
+            if (settled) throw new DirectError("offline", "cancelled");
+          }
+          return await dialWebRtc(to, signalWebRtc, DIAL_WEBRTC_MS);
+        },
       });
     }
 
@@ -1612,8 +1955,8 @@ export class DirectLink {
 
     try {
       const win = await Promise.any(
-        racers.map((fn) =>
-          fn().then((res) => {
+        racers.map((r) =>
+          r.run().then((res) => {
             if (settled) {
               closeDialWinner(res);
               throw new DirectError("offline", "cancelled");
@@ -1629,11 +1972,15 @@ export class DirectLink {
     } catch (agg) {
       settled = true;
       cancelStaggers();
-      const firstErr =
-        agg && typeof agg === "object" && "errors" in agg && Array.isArray((agg as { errors: unknown[] }).errors)
-          ? ((agg as { errors: Error[] }).errors[0] ?? new DirectError("offline", "无法直连这台电脑"))
-          : new DirectError("offline", "无法直连这台电脑");
-      throw firstErr instanceof Error ? firstErr : new DirectError("offline", String(firstErr));
+      if (agg && typeof agg === "object" && "errors" in agg && Array.isArray((agg as { errors: unknown[] }).errors)) {
+        throw summarizeDirectOpenErrors(
+          (agg as { errors: unknown[] }).errors,
+          racers.map((r) => r.label),
+        );
+      }
+      throw agg instanceof DirectError
+        ? agg
+        : new DirectError("offline", agg instanceof Error ? agg.message : "无法直连这台电脑");
     }
   }
 
@@ -1906,6 +2253,8 @@ export class DirectLink {
 
     if (frame.type === "pong") {
       this.lastBidirectionalRxAt = now;
+      this.lastRealBidirectionalRxAt = now;
+      this.lastPongAt = now;
       this.missedPongs = 0;
       this.consecutiveTimeouts = 0;
       this.clearPongTimers();
@@ -1928,6 +2277,9 @@ export class DirectLink {
         this.recordAppRttSample(measured);
         this.handlers.onRtt?.(this, measured);
         for (const w of this.pongWaiters.splice(0)) w(measured);
+        if (this.transportKind === "webrtc" && !this.burstProbeInFlight && this.initialBurstProbeCompleted) {
+          this.evaluateWebRtcRecovery(measured, now);
+        }
       } else {
         for (const w of this.pongWaiters.splice(0)) w(this.rttMs);
       }
@@ -1935,6 +2287,7 @@ export class DirectLink {
     }
     if (frame.type === "rpc_result") {
       this.lastBidirectionalRxAt = now;
+      this.lastRealBidirectionalRxAt = now;
       this.missedPongs = 0;
       this.consecutiveTimeouts = 0;
       this.clearPongTimers();
@@ -2289,20 +2642,46 @@ export class DirectLink {
           this.sendPing(false);
           return;
         }
-        this.consecutiveTimeouts += 1;
-        this.slowRpcCount += 1;
-        this.lastSlowRpcAt = firedAt;
         if (sentAuxChannel === "fast") {
           this.fastDcConfirmed = false;
         } else if (sentAuxChannel === "bulk") {
           this.bulkDcConfirmed = false;
         }
         const isWebRtc = this.transportKind === "webrtc";
+        const buffered = this.getBufferedAmount();
+        if (
+          shouldSkipWebRtcStallPenaltyForLongRpc({
+            transportKind: this.transportKind,
+            method,
+            dcOpen: this.dc?.readyState === "open",
+            burstProbeTimedOut: this.burstProbeTimedOut,
+            missedPongs: this.missedPongs,
+            bufferedBytes: buffered,
+            udpLossRate: this.udpLossRate,
+            startedAt,
+            firedAt,
+            lastBidirectionalRxAt: this.lastBidirectionalRxAt,
+            lastRealBidirectionalRxAt: this.lastRealBidirectionalRxAt,
+            lastPongAt: this.lastPongAt,
+            lastIceStatsAt: this.lastIceStatsAt,
+            iceRttMs: this.iceRttMs,
+          })
+        ) {
+          logger.info(
+            "link.direct",
+            `long backend RPC ${method} timed out on healthy ${this.displayAddr} (iceRtt=${this.iceRttMs ?? "n/a"}ms, appRtt=${this.rttMs ?? "n/a"}ms, loss=${(this.udpLossRate * 100).toFixed(1)}%, buf=${buffered}B); keeping P2P link open and probing liveness`,
+          );
+          reject(new DirectError("timeout", "直连请求超时", true, timerThrottled || undefined));
+          this.sendPing(true);
+          return;
+        }
+        this.consecutiveTimeouts += 1;
+        this.slowRpcCount += 1;
+        this.lastSlowRpcAt = firedAt;
         const isInteractiveFast = WEBRTC_INTERACTIVE_INPUT_METHODS.has(method);
         const bidirectionalStaleMs = isWebRtc ? WEBRTC_BIDIRECTIONAL_STALE_MS : WS_BIDIRECTIONAL_STALE_MS;
         const staleBidirectional = !timerThrottled && firedAt - this.lastBidirectionalRxAt > bidirectionalStaleMs;
         const noBidirectionalSinceStart = this.lastBidirectionalRxAt < startedAt;
-        const buffered = this.getBufferedAmount();
         // On WebRTC P2P, a timed-out interactive fast-lane RPC (e.g. terminal.input) with zero
         // bidirectional replies since dispatch (silent NAT rebind / asymmetric UDP drop, buf=0B)
         // immediately evicts the stalled P2P link instead of stranding keystrokes for 15+ seconds.

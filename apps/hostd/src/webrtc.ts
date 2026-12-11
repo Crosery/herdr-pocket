@@ -1,5 +1,6 @@
 import { BulkLane } from "./bulkLane.ts";
 import { randomBytes } from "node:crypto";
+import { networkInterfaces } from "node:os";
 import {
   DIRECT_FROM_HOST,
   WEBRTC_BIN_CHUNK_BYTES,
@@ -13,7 +14,16 @@ import {
   type WebRtcOfferParams,
 } from "@herdr-pocket/protocol";
 import type { RTCDataChannel, RTCPeerConnection } from "werift";
-import { directAddrs, type DirectPeer, type DirectQueueStats } from "./direct.ts";
+import {
+  collectVirtualBridgeAddresses,
+  directAddrs,
+  isNonRoutableDirectAddress,
+  isPhysicalLanInterface,
+  isVirtualBridgeInterface,
+  rankDirectInterfacePriority,
+  type DirectPeer,
+  type DirectQueueStats,
+} from "./direct.ts";
 import type { ChunkedPutManager, DirectUploadWriter } from "./put.ts";
 import type { PortalFileTicketStore } from "./portal/p2pFiles.ts";
 
@@ -39,6 +49,8 @@ const RPC_PARTIAL_TTL_MS = 30_000;
 const PEER_IDLE_TIMEOUT_MS = 90_000;
 const ICE_GATHER_WAIT_MS = 700;
 const ICE_SRFLX_GRACE_MS = 120;
+/** RFC 5245 §4.1.2.1 local-preference step (`1 << 8`) used to rank physical NICs ahead of VPNs. */
+const ICE_LOCAL_PREF_STEP = 256;
 const DC_HIGH_WATER = 512 * 1024;
 const DC_LOW_WATER = 256 * 1024;
 
@@ -106,8 +118,102 @@ export function splitWebRtcRpcPayload(
   return parts;
 }
 
+const SDP_CANDIDATE_LINE_RE = /^a=candidate:\S+\s+\d+\s+\S+\s+\d+\s+(\S+)\s+\d+(?:.*\styp\s+(\S+))?/;
+
+function normalizeIceIp(ip: string): string {
+  const trimmed = ip.trim().toLowerCase();
+  const zoneIdx = trimmed.indexOf("%");
+  return zoneIdx >= 0 ? trimmed.slice(0, zoneIdx) : trimmed;
+}
+
+function isAlwaysBlockedSdpCandidateIp(ip: string): boolean {
+  const bare = normalizeIceIp(ip);
+  if (!bare) return true;
+  if (bare === "0.0.0.0" || bare === "::" || bare === "::0") return true;
+  if (bare.startsWith("198.18.") || bare.startsWith("198.19.") || bare.startsWith("169.254.")) return true;
+  if (/^fe[89ab][0-9a-f]:/.test(bare)) return true;
+  return false;
+}
+
+/**
+ * True when `(ip, ifaceName)` is a routable host address eligible for WebRTC ICE gathering
+ * (not a virtual VM/container bridge, loopback, link-local, unspecified, or RFC 2544 fake-IP TUN).
+ */
+export function shouldAllowWebRtcIceAddress(ip: string, ifaceName?: string): boolean {
+  if (ifaceName && isVirtualBridgeInterface(ifaceName)) return false;
+  return !isNonRoutableDirectAddress(ip);
+}
+
+/**
+ * Selects the highest-priority physical/VPN IPv4 & IPv6 interface addresses compatible with
+ * `werift`'s `iceInterfaceAddresses` (`{ udp4?: string; udp6?: string }`), excluding VM/container
+ * virtual bridges (`bridge100..103`, `vmnet*`, `docker*`, etc.), loopback, link-local, and
+ * RFC 2544 fake-IP TUN (`198.18.0.0/15`). Returns `undefined` when no usable non-virtual address
+ * exists so callers fall back gracefully instead of passing `{}` to `werift`.
+ */
+export function selectWebRtcIceInterfaceAddresses(
+  ifaces: NodeJS.Dict<Array<{ address: string; family: string | number; internal: boolean }>> = networkInterfaces(),
+): { udp4?: string; udp6?: string } | undefined {
+  const ipv4Candidates: Array<{ name: string; address: string; rank: number }> = [];
+  const ipv6Candidates: Array<{ name: string; address: string; rank: number }> = [];
+  for (const [name, entries] of Object.entries(ifaces)) {
+    if (!entries || isVirtualBridgeInterface(name)) continue;
+    for (const entry of entries) {
+      if (!entry || entry.internal || !shouldAllowWebRtcIceAddress(entry.address, name)) continue;
+      const addr = entry.address.trim().split("%")[0] ?? "";
+      if (!addr) continue;
+      const rank = rankDirectInterfacePriority(name, addr);
+      if (entry.family === "IPv4" || entry.family === 4) {
+        ipv4Candidates.push({ name, address: addr, rank });
+      } else if (entry.family === "IPv6" || entry.family === 6) {
+        ipv6Candidates.push({ name, address: addr, rank });
+      }
+    }
+  }
+  const byPriority = (
+    a: { name: string; address: string; rank: number },
+    b: { name: string; address: string; rank: number },
+  ) =>
+    a.rank - b.rank ||
+    a.name.localeCompare(b.name, undefined, { numeric: true, sensitivity: "base" }) ||
+    a.address.localeCompare(b.address);
+  ipv4Candidates.sort(byPriority);
+  ipv6Candidates.sort(byPriority);
+  const udp4 = ipv4Candidates[0]?.address;
+  const udp6 = ipv6Candidates[0]?.address;
+  if (!udp4 && !udp6) return undefined;
+  return {
+    ...(udp4 ? { udp4 } : {}),
+    ...(udp6 ? { udp6 } : {}),
+  };
+}
+
+/**
+ * True when an SDP `a=candidate:` line should be retained: drops RFC 2544 fake-IP TUN, link-local,
+ * unspecified, and (when `blockedHostIps` is provided) `typ host` candidates belonging to virtual
+ * bridge interfaces, while always preserving `srflx` / `relay` / physical / VPN candidates.
+ */
+export function isAllowedWebRtcCandidateLine(
+  line: string,
+  blockedHostIps?: ReadonlySet<string>,
+): boolean {
+  const match = SDP_CANDIDATE_LINE_RE.exec(line);
+  if (!match) return true;
+  const ip = normalizeIceIp(match[1] ?? "");
+  const candType = (match[2] ?? "").toLowerCase();
+  if (isAlwaysBlockedSdpCandidateIp(ip)) return false;
+  if (blockedHostIps && blockedHostIps.size > 0 && (candType === "host" || candType === "")) {
+    if (blockedHostIps.has(ip)) return false;
+  }
+  return true;
+}
+
 /** Filters virtual/TUN/link-local candidate lines from an SDP blob and appends missing gathered lines. */
-export function sanitizeWebRtcSdp(sdp: string, extraCandidates: string[] = []): string {
+export function sanitizeWebRtcSdp(
+  sdp: string,
+  extraCandidates: string[] = [],
+  blockedHostIps?: ReadonlySet<string>,
+): string {
   const lines = sdp.split("\r\n");
   const seen = new Set<string>();
   const kept: string[] = [];
@@ -115,9 +221,7 @@ export function sanitizeWebRtcSdp(sdp: string, extraCandidates: string[] = []): 
 
   for (const line of lines) {
     if (line.startsWith("a=candidate:")) {
-      const ipMatch = /^a=candidate:\S+\s+\d+\s+\S+\s+\d+\s+(\S+)\s+\d+/.exec(line);
-      const ip = ipMatch?.[1] ?? "";
-      if (ip.startsWith("198.18.") || ip.startsWith("198.19.") || ip.startsWith("169.254.")) {
+      if (!isAllowedWebRtcCandidateLine(line, blockedHostIps)) {
         continue;
       }
       seen.add(line);
@@ -130,9 +234,7 @@ export function sanitizeWebRtcSdp(sdp: string, extraCandidates: string[] = []): 
 
   const additions = extraCandidates.filter((line) => {
     if (seen.has(line)) return false;
-    const ipMatch = /^a=candidate:\S+\s+\d+\s+\S+\s+\d+\s+(\S+)\s+\d+/.exec(line);
-    const ip = ipMatch?.[1] ?? "";
-    if (ip.startsWith("198.18.") || ip.startsWith("198.19.") || ip.startsWith("169.254.")) {
+    if (!isAllowedWebRtcCandidateLine(line, blockedHostIps)) {
       return false;
     }
     seen.add(line);
@@ -962,10 +1064,53 @@ export class WebRtcDirectServer {
         urls: string;
       }>);
 
+    const nets = networkInterfaces();
+    const hostAddrs = directAddrs(nets);
+    const virtualBridgeIps = collectVirtualBridgeAddresses(nets);
+    const primaryIceAddrs = selectWebRtcIceInterfaceAddresses(nets);
+    // Only enforce virtual-bridge IP exclusion when at least one non-virtual host address exists;
+    // on a virtual-interface-only container or test host, fall back gracefully rather than leaving 0 candidates.
+    const enforcedVirtualBridgeIps = hostAddrs.length > 0 ? virtualBridgeIps : new Set<string>();
+    // werift's `iceInterfaceAddresses` pins every UDP socket bind to a single IP per address family.
+    // Only pass it when there is a single clean physical IPv4 interface so multi-homed hosts
+    // (physical LAN + Tailscale/WireGuard VPN) keep 0.0.0.0 socket reachability across all clean NICs,
+    // while `patchIceConnections` below strips virtual bridges before socket bind/STUN gathering.
+    const primaryUdp4 = primaryIceAddrs?.udp4;
+    const singlePhysicalIceInterfaceAddresses =
+      hostAddrs.length === 1 &&
+      primaryUdp4 !== undefined &&
+      primaryUdp4 === hostAddrs[0] &&
+      Object.entries(nets).some(
+        ([name, entries]) =>
+          isPhysicalLanInterface(name) &&
+          entries?.some((entry) => !entry.internal && entry.address === primaryUdp4),
+      )
+        ? { udp4: primaryUdp4 }
+        : undefined;
+
     const { RTCPeerConnection: PeerConnection } = await loadWerift();
     const pc = new PeerConnection({
       iceServers,
-      iceAdditionalHostAddresses: directAddrs(),
+      iceInterfaceAddresses: singlePhysicalIceInterfaceAddresses,
+      iceAdditionalHostAddresses: hostAddrs.length > 0 ? hostAddrs : undefined,
+      iceFilterCandidatePair: (pair) => {
+        const localCand = pair.localCandidate;
+        if (localCand) {
+          const localIp = normalizeIceIp(localCand.host);
+          if (isAlwaysBlockedSdpCandidateIp(localIp)) return false;
+          if (enforcedVirtualBridgeIps.size > 0) {
+            if (localCand.type === "host" && enforcedVirtualBridgeIps.has(localIp)) return false;
+            if (localCand.relatedAddress && enforcedVirtualBridgeIps.has(normalizeIceIp(localCand.relatedAddress))) {
+              return false;
+            }
+          }
+        }
+        const remoteCand = pair.remoteCandidate;
+        if (remoteCand && isAlwaysBlockedSdpCandidateIp(remoteCand.host)) {
+          return false;
+        }
+        return true;
+      },
       iceUseIpv4: true,
       iceUseIpv6: false,
     });
@@ -1110,6 +1255,9 @@ export class WebRtcDirectServer {
         return;
       }
       const line = cand.candidate.startsWith("a=") ? cand.candidate : `a=${cand.candidate}`;
+      if (!isAllowedWebRtcCandidateLine(line, enforcedVirtualBridgeIps)) {
+        return;
+      }
       gatheredCandidates.push(line);
       if (!resolvedSrflx && /\styp\s+srflx\b/.test(line)) {
         resolvedSrflx = true;
@@ -1118,23 +1266,97 @@ export class WebRtcDirectServer {
       }
     });
 
-    try {
-      await pc.setRemoteDescription({ type: "offer", sdp: params.sdp });
-      // werift's ICE Connection falls back to `["stun.l.google.com", 19302]` whenever `iceServers`
-      // has no `stun:` entry (including explicit `iceServers: []`). Clear it before gathering so
-      // host-only / non-STUN peers never leak overseas Google STUN traffic or stall ICE gathering.
-      if (!iceServers.some((s) => s.urls.includes("stun:"))) {
-        const pcInternal = pc as unknown as {
-          iceTransports?: Array<{ connection?: { stunServer?: unknown } }>;
-          sctpTransport?: { dtlsTransport?: { iceTransport?: { connection?: { stunServer?: unknown } } } };
-        };
-        for (const tr of pcInternal.iceTransports ?? []) {
-          if (tr?.connection) tr.connection.stunServer = undefined;
-        }
-        const sctpIce = pcInternal.sctpTransport?.dtlsTransport?.iceTransport?.connection;
-        if (sctpIce) sctpIce.stunServer = undefined;
+    interface WeriftIceCandidateInternals {
+      host?: string;
+      type?: string;
+      priority?: number;
+      relatedAddress?: string;
+    }
+    interface WeriftIceConnectionInternals {
+      __hpIceFiltered?: boolean;
+      stunServer?: unknown;
+      getCandidatePromises?: (addresses: string[], timeout?: number) => unknown[];
+      appendLocalCandidate?: (candidate: WeriftIceCandidateInternals) => void;
+    }
+
+    const hostOrder = new Map(hostAddrs.map((ip, idx) => [normalizeIceIp(ip), idx]));
+    const clearDefaultStun = !iceServers.some((s) => s.urls.includes("stun:"));
+    const patchIceConnections = (): void => {
+      const pcInternal = pc as unknown as {
+        iceTransports?: Array<{ connection?: WeriftIceConnectionInternals }>;
+        sctpTransport?: { dtlsTransport?: { iceTransport?: { connection?: WeriftIceConnectionInternals } } };
+      };
+      const conns = new Set<WeriftIceConnectionInternals>();
+      for (const tr of pcInternal.iceTransports ?? []) {
+        if (tr?.connection) conns.add(tr.connection);
       }
+      const sctpIce = pcInternal.sctpTransport?.dtlsTransport?.iceTransport?.connection;
+      if (sctpIce) conns.add(sctpIce);
+
+      for (const conn of conns) {
+        // werift's ICE Connection falls back to `["stun.l.google.com", 19302]` whenever `iceServers`
+        // has no `stun:` entry (including explicit `iceServers: []`). Clear it before gathering so
+        // host-only / non-STUN peers never leak overseas Google STUN traffic or stall ICE gathering.
+        if (clearDefaultStun) {
+          conn.stunServer = undefined;
+        }
+        if (conn.__hpIceFiltered) continue;
+        conn.__hpIceFiltered = true;
+
+        // werift's `getHostAddresses()` only ignores `ipsec/tun/utun/tap/vmnet/veth` and still
+        // enumerates macOS/Linux VM/container bridges (`bridge100..103`, `vmenet*`, `docker*`, etc.)
+        // alphabetically ahead of `en0`. Filter and rank addresses before UDP bind & STUN queries.
+        if (typeof conn.getCandidatePromises === "function") {
+          const origGetCandidates = conn.getCandidatePromises.bind(conn);
+          conn.getCandidatePromises = (addresses: string[], timeout?: number) => {
+            const clean = addresses.filter((ip) => {
+              const norm = normalizeIceIp(ip);
+              if (!shouldAllowWebRtcIceAddress(norm)) return false;
+              if (enforcedVirtualBridgeIps.has(norm)) return false;
+              return true;
+            });
+            const selected = clean.length > 0 ? [...new Set(clean)] : addresses;
+            if (clean.length > 0 && hostOrder.size > 0) {
+              const fallbackRank = hostOrder.size + 1;
+              selected.sort(
+                (a, b) =>
+                  (hostOrder.get(normalizeIceIp(a)) ?? fallbackRank) -
+                  (hostOrder.get(normalizeIceIp(b)) ?? fallbackRank),
+              );
+            }
+            return origGetCandidates(selected, timeout);
+          };
+        }
+
+        if (typeof conn.appendLocalCandidate === "function") {
+          const origAppend = conn.appendLocalCandidate.bind(conn);
+          conn.appendLocalCandidate = (candidate: WeriftIceCandidateInternals) => {
+            if (candidate) {
+              const candHost = normalizeIceIp(candidate.host ?? "");
+              const candType = (candidate.type ?? "").toLowerCase();
+              if (isAlwaysBlockedSdpCandidateIp(candHost)) return;
+              if (candType === "host" && enforcedVirtualBridgeIps.has(candHost)) return;
+              const baseIp =
+                candType === "srflx" && candidate.relatedAddress
+                  ? normalizeIceIp(candidate.relatedAddress)
+                  : candHost;
+              const rankIdx = hostOrder.get(baseIp);
+              if (rankIdx !== undefined && rankIdx > 0 && typeof candidate.priority === "number") {
+                candidate.priority = Math.max(1, candidate.priority - rankIdx * ICE_LOCAL_PREF_STEP);
+              }
+            }
+            origAppend(candidate);
+          };
+        }
+      }
+    };
+
+    try {
+      const sanitizedOfferSdp = sanitizeWebRtcSdp(params.sdp);
+      await pc.setRemoteDescription({ type: "offer", sdp: sanitizedOfferSdp });
+      patchIceConnections();
       const answer = await pc.createAnswer();
+      patchIceConnections();
       const setLocalPromise = pc.setLocalDescription(answer);
 
       let timeoutTimer: NodeJS.Timeout | null = null;
@@ -1150,7 +1372,7 @@ export class WebRtcDirectServer {
       if (srflxTimer) clearTimeout(srflxTimer);
 
       const rawSdp = pc.localDescription?.sdp ?? answer.sdp;
-      const finalSdp = sanitizeWebRtcSdp(rawSdp, gatheredCandidates);
+      const finalSdp = sanitizeWebRtcSdp(rawSdp, gatheredCandidates, enforcedVirtualBridgeIps);
       this.opts.log?.("info", "direct", `webrtc offer accepted for ${deviceId} (${peerId})`, {
         fromFlag: DIRECT_FROM_HOST,
         candidates: gatheredCandidates.length,

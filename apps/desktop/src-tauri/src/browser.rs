@@ -1751,6 +1751,7 @@ fn open(app: &AppHandle, id: &str, url: &str, rect: Rect) -> Result<(), String> 
         })?;
     configure_macos_media_and_fullscreen(&w);
     attach_guest_handler(app, &w, id, &guest_token);
+    crate::resources::refresh_macos_webview_pids(app);
     if clear_first {
         clear_all_browsing_data_then_load(app, &w, target.clone());
     } else if reset_cache {
@@ -1995,6 +1996,7 @@ pub async fn browser_close(app: AppHandle, id: String) -> Result<(), String> {
     };
     detach_guest_handler(&w);
     w.close().map_err(|e| e.to_string())?;
+    crate::resources::refresh_macos_webview_pids(&app);
     logging::info("browser", "panel closed", json!({ "id": id }));
     Ok(())
 }
@@ -4054,7 +4056,9 @@ pub fn close_panel_sync(app: &AppHandle, id: &str) -> Result<(), String> {
         return Ok(());
     };
     detach_guest_handler(&w);
-    w.close().map_err(|e| e.to_string())
+    w.close().map_err(|e| e.to_string())?;
+    crate::resources::refresh_macos_webview_pids(app);
+    Ok(())
 }
 
 #[cfg(test)]

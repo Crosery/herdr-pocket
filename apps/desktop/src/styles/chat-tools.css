@@ -107,12 +107,12 @@
 }
 
 /* Prevent floating jump-to-bottom pill from colliding with open PaneFindBar on mobile / short panes. */
-.mp-shell .chat-pane-layer:has([data-testid="pane-find-bar"]) .chat-jump-bottom {
+.mp-shell .chat-pane-layer.has-pane-find .chat-jump-bottom {
   display: none;
 }
 
 @container pane-body (max-height: 300px) {
-  .chat-pane-layer:has([data-testid="pane-find-bar"]) .chat-jump-bottom {
+  .chat-pane-layer.has-pane-find .chat-jump-bottom {
     display: none;
   }
 }
@@ -3586,9 +3586,47 @@
   background: var(--faint);
 }
 
-/* Keep active tool-call spinners and typing dots alive while the window is visible (even after 45s user-idle
-   or side-by-side blur); still pause/stop under hidden (data-idle), low-power (data-calm), and reduced-motion. */
-:root:is([data-blurred], [data-user-idle], [data-app-focused="false"]):not([data-idle]):not([data-calm]) .act-spin,
-:root:is([data-blurred], [data-user-idle], [data-app-focused="false"]):not([data-idle]):not([data-calm]) .chat-typing-dots span {
+/* Keep active tool-call spinners and typing dots alive while the focused window is visible (even after
+   user-idle); pause when unfocused (data-app-focused="false" / data-window-idle="1") and disable completely
+   under hidden layers/windows (.chat-pane-layer.is-hidden / .v3-tab-layer.is-hidden / data-window-hidden="1"),
+   minimized (data-idle), low-power (data-calm), and reduced-motion so WebKit.GPU drops to 0 idle wakeups. */
+:root[data-user-idle]:not([data-blurred]):not([data-app-focused="false"]):not([data-idle]):not([data-calm]):not([data-window-hidden="1"]):not([data-window-idle="1"]) .act-spin,
+:root[data-user-idle]:not([data-blurred]):not([data-app-focused="false"]):not([data-idle]):not([data-calm]):not([data-window-hidden="1"]):not([data-window-idle="1"]) .chat-typing-dots span {
   animation-play-state: running !important;
+}
+
+:root[data-window-hidden="1"] .act-spin,
+:root[data-window-hidden="1"] .chat-typing-dots span,
+:root[data-window-hidden="1"] .sub-cat-dot,
+:root[data-window-hidden="1"] .sub-pop-refresh svg.spin,
+:root[data-window-hidden="1"] .port-pill-dot,
+:root[data-window-hidden="1"] .port-pop-refresh svg.spin,
+:root[data-window-hidden="1"] .inst-ic-dot,
+.chat-pane-layer.is-hidden .act-spin,
+.chat-pane-layer.is-hidden .chat-typing-dots span,
+.chat-pane-layer.is-hidden .sub-cat-dot,
+.chat-pane-layer.is-hidden .sub-pop-refresh svg.spin,
+.chat-pane-layer.is-hidden .port-pill-dot,
+.chat-pane-layer.is-hidden .port-pop-refresh svg.spin,
+.chat-pane-layer.is-hidden .inst-ic-dot,
+.v3-tab-layer.is-hidden .act-spin,
+.v3-tab-layer.is-hidden .chat-typing-dots span,
+.v3-tab-layer.is-hidden .sub-cat-dot,
+.v3-tab-layer.is-hidden .sub-pop-refresh svg.spin,
+.v3-tab-layer.is-hidden .port-pill-dot,
+.v3-tab-layer.is-hidden .port-pop-refresh svg.spin,
+.v3-tab-layer.is-hidden .inst-ic-dot {
+  animation: none !important;
+}
+
+:root[data-window-idle="1"] .act-spin,
+:root[data-window-idle="1"] .chat-typing-dots span,
+:root[data-window-idle="1"] .sub-cat-dot,
+:root[data-window-idle="1"] .sub-pop-refresh svg.spin,
+:root[data-window-idle="1"] .port-pill-dot,
+:root[data-window-idle="1"] .port-pop-refresh svg.spin,
+:root[data-window-idle="1"] .inst-ic-dot,
+:root[data-app-focused="false"] .act-spin,
+:root[data-app-focused="false"] .chat-typing-dots span {
+  animation-play-state: paused !important;
 }

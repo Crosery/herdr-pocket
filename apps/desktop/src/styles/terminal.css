@@ -38,7 +38,7 @@
 }
 
 /* Shift terminal search away from top-right floating AI Browser PiP when present */
-.v3-main:has(> .aib-pip:not(.is-docked):not([style*="left:"])) .tp-term-wrap > .tp-term-search {
+.v3-main.has-floating-aib-pip .tp-term-wrap > .tp-term-search {
   left: 14px;
   right: auto;
 }
@@ -277,4 +277,10 @@
   font-weight: 600;
   line-height: 1.3;
   box-shadow: 0 4px 14px rgba(0, 0, 0, 0.22);
+}
+
+:root[data-window-hidden="1"] .tp-resize-hud,
+.v3-tab-layer.is-hidden .tp-resize-hud {
+  backdrop-filter: none !important;
+  -webkit-backdrop-filter: none !important;
 }
