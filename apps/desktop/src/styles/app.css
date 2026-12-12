@@ -6085,6 +6085,11 @@ html[data-app-focused="false"] .update-toast-card,
 /* Agent /usage Context Window HUD, telemetry pill, /model switcher modal, and composer model chip --------- */
 
 .usage-card {
+  --usage-vial-bg: color-mix(in srgb, var(--surface-3) 65%, var(--surface));
+  --usage-vial-border: var(--divider);
+  --usage-vial-rim: color-mix(in srgb, var(--ink) 16%, transparent);
+  --usage-water-light: #56b8ff;
+  --usage-water-deep: #2f66ff;
   width: min(100%, 560px);
   margin: 0 auto 8px;
   border-radius: 14px;
@@ -6155,9 +6160,11 @@ html[data-app-focused="false"] .t3-composer-shell > .usage-card,
   min-width: 0;
 }
 
+.usage-head-ic { flex: none; color: var(--accent-text); }
+
 .usage-card-head {
   padding: 7px 10px 7px 16px;
-  background: var(--surface);
+  background: var(--surface-2);
   border-bottom: 1px solid var(--divider);
 }
 
@@ -6178,11 +6185,7 @@ html[data-app-focused="false"] .t3-composer-shell > .usage-card,
   flex: none;
 }
 
-.usage-card-actions button {
-  border-color: transparent;
-  background: transparent;
-  box-shadow: none;
-}
+.usage-card-actions button { border-radius: var(--r-pill); background: var(--surface); }
 
 .usage-card-actions button:hover {
   background: var(--surface-3);
@@ -6230,30 +6233,245 @@ html[data-app-focused="false"] .t3-composer-shell > .usage-card,
 .usage-track > .warn { background: var(--warn-text); }
 .usage-track > .bad { background: var(--blush-text); }
 
-.usage-vial-wave-front {
-  transition: width 180ms var(--ease-out);
+.usage-hud-grid { display: flex; align-items: center; gap: 14px; min-width: 0; }
+.usage-detail-col { flex: 1; display: grid; gap: 9px; min-width: 0; }
+.usage-hud-grid > .usage-vial-stage { flex: none; padding-right: 6px; border-right: 1px solid var(--divider); }
+.usage-metrics { flex-wrap: wrap; }
+.usage-context .usage-track .ok { background: linear-gradient(90deg, var(--usage-water-light), var(--usage-water-deep)); }
+.usage-vial-stage {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 4px;
 }
 
+.usage-vial-svg {
+  display: block;
+  flex-shrink: 0;
+}
+
+.usage-vial-level {
+  transition: transform 460ms cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+.usage-vial-wave-front {
+  will-change: transform;
+  animation: usageVialWaveFront 3.6s linear infinite;
+}
+
+.usage-vial-wave-back {
+  will-change: transform;
+  animation: usageVialWaveBack 5.4s linear infinite;
+}
+
+.usage-vial-bubble {
+  will-change: transform, opacity;
+  animation: usageVialBubble 4.4s ease-in-out infinite;
+}
+
+.usage-vial-bubble.b2 {
+  animation-duration: 5.2s;
+  animation-delay: -1.7s;
+}
+
+.usage-vial-bubble.b3 {
+  animation-duration: 4.8s;
+  animation-delay: -3.1s;
+}
+
+@keyframes usageVialWaveFront {
+  from {
+    transform: translate(0, 0);
+  }
+  to {
+    transform: translate(-56px, 0);
+  }
+}
+
+@keyframes usageVialWaveBack {
+  from {
+    transform: translate(-48px, 0);
+  }
+  to {
+    transform: translate(0, 0);
+  }
+}
+
+@keyframes usageVialBubble {
+  0% {
+    transform: translate(0, 4px) scale(0.85);
+    opacity: 0;
+  }
+  25% {
+    opacity: 0.72;
+  }
+  80% {
+    opacity: 0.4;
+  }
+  100% {
+    transform: translate(1.5px, -13px) scale(1.05);
+    opacity: 0;
+  }
+}
+
+html[data-app-focused="false"] .usage-vial-wave-front,
+html[data-app-focused="false"] .usage-vial-wave-back,
+html[data-app-focused="false"] .usage-vial-bubble,
 :root[data-blurred] .usage-vial-wave-front,
-:root[data-user-idle] .usage-vial-wave-front {
-  transition: none;
+:root[data-blurred] .usage-vial-wave-back,
+:root[data-blurred] .usage-vial-bubble,
+:root[data-user-idle] .usage-vial-wave-front,
+:root[data-user-idle] .usage-vial-wave-back,
+:root[data-user-idle] .usage-vial-bubble,
+:root[data-idle] .usage-vial-wave-front,
+:root[data-idle] .usage-vial-wave-back,
+:root[data-idle] .usage-vial-bubble,
+:root[data-calm] .usage-vial-wave-front,
+:root[data-calm] .usage-vial-wave-back,
+:root[data-calm] .usage-vial-bubble,
+:root[data-window-hidden="1"] .usage-vial-wave-front,
+:root[data-window-hidden="1"] .usage-vial-wave-back,
+:root[data-window-hidden="1"] .usage-vial-bubble,
+:root[data-window-idle="1"] .usage-vial-wave-front,
+:root[data-window-idle="1"] .usage-vial-wave-back,
+:root[data-window-idle="1"] .usage-vial-bubble,
+.v3-tab-layer.is-hidden .usage-vial-wave-front,
+.v3-tab-layer.is-hidden .usage-vial-wave-back,
+.v3-tab-layer.is-hidden .usage-vial-bubble,
+.chat-pane-layer.is-hidden .usage-vial-wave-front,
+.chat-pane-layer.is-hidden .usage-vial-wave-back,
+.chat-pane-layer.is-hidden .usage-vial-bubble {
+  will-change: auto;
+  animation: none !important;
 }
 
 @media (prefers-reduced-motion: reduce) {
-  .usage-vial-wave-front { transition: none; }
+  .usage-vial-level {
+    transition: none !important;
+  }
+  .usage-vial-wave-front,
+  .usage-vial-wave-back,
+  .usage-vial-bubble {
+    will-change: auto;
+    animation: none !important;
+  }
 }
 
-.usage-metrics,
-.usage-totals summary {
-  flex-wrap: wrap;
-  gap: 6px 18px;
+.usage-vial-ticks {
+  position: relative;
+  height: 107px;
+  width: 5em;
+  font-size: calc(10px * var(--ts, 1));
+  color: var(--muted);
+}
+
+.usage-vial-tick {
+  position: absolute;
+  left: 0;
+  transform: translateY(-50%);
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  white-space: nowrap;
+}
+
+.usage-vial-dash {
+  width: 5px;
+  height: 1px;
+  background: var(--faint);
+  opacity: 0.7;
+}
+
+.usage-metric-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  min-height: 23px;
+  padding: 0 8px;
+  border-radius: 999px;
+  border: 1px solid var(--divider);
+  background: var(--surface-2);
+  font-size: calc(11px * var(--ts, 1));
+  color: var(--muted);
+  white-space: nowrap;
+}
+
+.usage-metric-chip.muted {
+  color: var(--faint);
+}
+
+.usage-chip-ic {
+  flex: none;
+  color: var(--sky-text, var(--accent-text));
+}
+
+.usage-chip-val {
+  font-weight: 700;
+  color: var(--ink);
+}
+
+.usage-cache-chip {
+  border-color: color-mix(in srgb, var(--sky-text) 26%, var(--divider));
+  background: color-mix(in srgb, var(--sky-soft) 55%, var(--surface-2));
+}
+
+.usage-cache-bar {
+  position: relative;
+  width: 24px;
+  height: 5px;
+  border-radius: 999px;
+  background: color-mix(in srgb, var(--ink) 11%, transparent);
+  overflow: hidden;
+  flex: none;
+}
+
+.usage-cache-bar-fill {
+  display: block;
+  height: 100%;
+  border-radius: 999px;
+  background: linear-gradient(90deg, var(--usage-water-light), var(--primary));
+}
+
+.usage-current-model-row {
+  display: flex;
+  align-items: center;
   justify-content: space-between;
+  gap: 10px;
+  width: 100%;
+  box-sizing: border-box;
+  min-width: 0;
+  overflow: hidden;
+  padding: 6px 10px;
+  border-radius: 9px;
+  border: 1px solid var(--divider);
+  background: var(--surface-2);
+  color: var(--ink);
+  font: inherit;
+  cursor: default;
 }
 
-.usage-metrics span:first-child b {
-  color: var(--accent-text);
-  font-size: calc(14px * var(--ts, 1));
+.usage-current-label {
+  flex: none;
+  font-size: calc(11.5px * var(--ts, 1));
+  color: var(--muted);
 }
+
+.usage-current-value {
+  display: inline-flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 6px;
+  flex: 1 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  font-size: calc(12px * var(--ts, 1));
+  font-weight: 700;
+  color: var(--ink);
+}
+
+.usage-current-value > .mono { min-width: 0; overflow-wrap: anywhere; text-align: right; }
+.usage-current-value > svg { flex: none; }
 
 .usage-quota-panel,
 .usage-quota-list {
@@ -6264,8 +6482,11 @@ html[data-app-focused="false"] .t3-composer-shell > .usage-card,
 
 .usage-provider-tabs {
   flex-wrap: wrap;
-  gap: 0 16px;
-  border-bottom: 1px solid var(--divider);
+  gap: 3px;
+  padding: 3px;
+  background: var(--surface-2);
+  border: 1px solid var(--divider);
+  border-radius: 13px;
 }
 
 .usage-provider-tab {
@@ -6276,28 +6497,36 @@ html[data-app-focused="false"] .t3-composer-shell > .usage-card,
   font-weight: 600;
   color: var(--muted);
   background: transparent;
-  padding: 5px 1px 7px;
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  font-size: calc(11px * var(--ts, 1));
+  padding: 3px 8px;
   border: 0;
-  border-bottom: 2px solid transparent;
+  border-radius: var(--r-pill);
   cursor: pointer;
 }
 
 .usage-provider-tab[aria-selected="true"] {
-  border-bottom-color: currentColor;
-  color: var(--accent-text);
+  background: var(--surface);
+  box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--accent-text) 38%, var(--divider));
+  color: var(--ink);
 }
 
 .usage-provider-tab:hover { color: var(--ink); }
 .usage-provider-tab:focus-visible { outline-offset: -2px; }
 
 .usage-alert {
+  border-radius: 9px;
+  padding: 5px 8px;
+  background: var(--warn-soft);
   font-size: calc(11.5px * var(--ts, 1));
   color: var(--warn-text);
   font-weight: 600;
 }
 
 .usage-alert svg { flex: none; }
-.usage-alert:not(.sev-warn) { color: var(--blush-text); }
+.usage-alert:not(.sev-warn) { color: var(--blush-text); background: var(--blush-soft); }
 
 .usage-quota-row {
   display: grid;
@@ -6309,7 +6538,8 @@ html[data-app-focused="false"] .t3-composer-shell > .usage-card,
 
 .usage-quota-row > * { min-width: 0; overflow-wrap: anywhere; }
 .usage-quota-row .mono { text-align: right; }
-.usage-quota-row .usage-track { height: 4px; }
+.usage-quota-row .usage-track { height: 5px; }
+.usage-quota-row .usage-track > span:not(.warn, .bad) { background: var(--mint-text); }
 
 .qov-pace-tick {
   position: absolute;
@@ -6435,11 +6665,24 @@ html[data-app-focused="false"] .t3-composer-shell > .usage-card,
 }
 
 .usage-totals summary {
+  gap: 8px;
+  flex-wrap: wrap;
   cursor: pointer;
   list-style: none;
   font-size: calc(11.5px * var(--ts, 1));
 }
 
+.usage-totals summary > span:not(.usage-expand) {
+  flex: 1 1 7em;
+  padding: 6px 9px;
+  border-radius: 10px;
+  border: 1px solid var(--divider);
+  background: var(--surface-2);
+  min-width: 0;
+}
+.usage-totals summary > span:first-child { background: var(--accent-soft); border-color: var(--line-pink); }
+.usage-totals summary > span:first-child b { color: var(--accent-text); }
+.usage-totals summary b { display: block; font-size: calc(14px * var(--ts, 1)); }
 .usage-totals summary::-webkit-details-marker { display: none; }
 .usage-expand { gap: 3px; }
 .usage-totals[open] .usage-expand svg { transform: rotate(180deg); }
@@ -6452,13 +6695,22 @@ html[data-app-focused="false"] .t3-composer-shell > .usage-card,
   font-size: calc(11px * var(--ts, 1));
 }
 
+@container usagecard (max-width: 500px) {
+  .usage-hud-grid { display: block; position: relative; }
+  .usage-hud-grid > .usage-vial-stage { position: absolute; top: 0; left: 0; padding: 0; border: none; }
+  .usage-vial-svg { width: 31px; height: 76px; }
+  .usage-vial-ticks { display: none; }
+  .usage-vial-stage + .usage-detail-col > :is(.usage-context, .usage-metrics) { margin-left: 42px; }
+  .usage-metrics { min-height: 36px; }
+}
+
 @container usagecard (max-width: 390px) {
   .usage-card-body { padding: 12px; }
   .usage-card-head { padding-left: 12px; }
   .usage-metrics, .usage-totals summary { gap: 6px 10px; }
 }
 
-@container usagecard (max-width: 410px) {
+@container usagecard (max-width: 470px) {
   .usage-quota-row { grid-template-columns: minmax(0, 1fr) minmax(0, auto) minmax(0, auto); row-gap: 4px; }
   .usage-quota-row .usage-track { grid-area: 2 / 1 / auto / -1; }
 }

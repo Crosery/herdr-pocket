@@ -5,6 +5,7 @@ import { router } from "expo-router";
 import { MaterialCommunityIcons } from "@expo/vector-icons";
 import { livePeer, peerLabel, type PeerRow } from "@herdr-pocket/protocol";
 import { useLive, showAppToast } from "../lib/store";
+import { MOBILE_ACTION_SIZE } from "../lib/layoutMetrics";
 import { call } from "../lib/relay";
 import { usePalette } from "../theme/theme";
 import { fonts, radius, space } from "../theme/tokens";
@@ -46,7 +47,8 @@ export function PeerMessageRow({ row }: { row: PeerRow }) {
           accessibilityRole="button"
           accessibilityLabel={`查看 ${label}`}
           disabled={!target}
-          style={{ flexShrink: 1, flexDirection: "row", alignItems: "center", gap: space.xs, minHeight: 32 }}
+          accessibilityState={{ disabled: !target }}
+          style={{ flex: 1, minWidth: 0, flexDirection: "row", alignItems: "center", gap: space.xs, minHeight: MOBILE_ACTION_SIZE }}
           onPress={() => {
             if (target && current())
               router.push({ pathname: "/agent/[key]", params: { key: target.key, tab: "chat" } });
@@ -68,11 +70,15 @@ export function PeerMessageRow({ row }: { row: PeerRow }) {
         {target && (
           <Pressable
             accessibilityRole="button"
-            accessibilityLabel={`回复 ${label}`}
-            hitSlop={8}
+            accessibilityLabel={reply ? "收起回复" : `回复 ${label}`}
+            accessibilityState={{ expanded: reply }}
+            style={({ pressed }) => ({
+              width: MOBILE_ACTION_SIZE, height: MOBILE_ACTION_SIZE, alignItems: "center", justifyContent: "center",
+              borderRadius: radius.pill, backgroundColor: pressed || reply ? p.surface2 : "transparent",
+            })}
             onPress={() => setReply(!reply)}
           >
-            <MaterialCommunityIcons name="reply-outline" size={18} color={p.muted} />
+            <MaterialCommunityIcons name={reply ? "close" : "reply-outline"} size={18} color={reply ? p.accentText : p.muted} />
           </Pressable>
         )}
       </View>
@@ -95,7 +101,7 @@ export function PeerMessageRow({ row }: { row: PeerRow }) {
             accessibilityLabel={`回复 ${label}`}
             value={draft}
             onChangeText={setDraft}
-            placeholder={`回复 ${label}`}
+            placeholder="写下回复"
             placeholderTextColor={p.muted}
             style={{
               color: p.ink,
@@ -109,6 +115,7 @@ export function PeerMessageRow({ row }: { row: PeerRow }) {
           <PocketButton
             size="sm"
             variant="soft"
+            a11y={`发给 ${label}`}
             disabled={busy || !target || !draft.trim()}
             onPress={() => void send()}
           >

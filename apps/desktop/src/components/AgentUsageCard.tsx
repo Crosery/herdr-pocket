@@ -1,6 +1,6 @@
 import { useEffect, useId, useLayoutEffect, useMemo, useRef, useState, type RefObject } from "react";
 import { createPortal } from "react-dom";
-import { AlertTriangle, ChevronDown, RefreshCw, Terminal, X } from "lucide-react";
+import { AlertTriangle, ChevronDown, Gauge, RefreshCw, Terminal, Timer, X, Zap } from "lucide-react";
 import {
   usageQuotaSummary,
   selectUsageProvider,
@@ -316,6 +316,159 @@ function formatEffortTag(level?: string): string {
   return k.charAt(0).toUpperCase() + k.slice(1);
 }
 
+function formatContextScaleMark(tokens: number): string {
+  if (tokens >= 1_000_000) {
+    const m = tokens / 1_000_000;
+    return Number.isInteger(m) ? `${m}M` : `${m.toFixed(1)}M`;
+  }
+  if (tokens >= 1_000) return `${Math.round(tokens / 1_000)}k`;
+  return String(Math.round(tokens));
+}
+
+function ContextGauge({ pct, limit, uid }: { pct: number; limit: number; uid: string }) {
+  const clamped = Math.max(0, Math.min(100, pct));
+  const tone = pctTone(clamped);
+  const tubeTop = 10;
+  const tubeHeight = 136;
+  const fillFraction = clamped / 100;
+  const fillHeight = tubeHeight * fillFraction;
+  const surfaceY = tubeTop + tubeHeight - fillHeight;
+  const bubbleAnchorBase = Math.max(6, Math.min(fillHeight - 4, 28));
+
+  const stops = tone === "bad" ? ["var(--blush-text)", "var(--blush-text)"]
+    : tone === "warn" ? ["var(--warn-text)", "var(--blush-text)"]
+      : ["var(--usage-water-light)", "var(--usage-water-deep)"];
+
+  const ticks = limit > 0
+    ? [
+        { label: formatContextScaleMark(limit * 0.75), topPct: "25%" },
+        { label: formatContextScaleMark(limit * 0.5), topPct: "50%" },
+        { label: formatContextScaleMark(limit * 0.25), topPct: "75%" },
+      ]
+    : [
+        { label: "75%", topPct: "25%" },
+        { label: "50%", topPct: "50%" },
+        { label: "25%", topPct: "75%" },
+      ];
+
+  const frontWaveFillD =
+    "M 0 0 Q 14 -2.8, 28 0 T 56 0 T 84 0 T 112 0 T 140 0 T 168 0 L 168 160 L 0 160 Z";
+  const frontCrestD = "M 0 0 Q 14 -2.8, 28 0 T 56 0 T 84 0 T 112 0 T 140 0 T 168 0";
+  const backWaveFillD =
+    "M -48 -1 Q -36 -3.6, -24 -1 T 0 -1 T 24 -1 T 48 -1 T 72 -1 T 96 -1 T 120 -1 L 120 160 L -48 160 Z";
+
+  return (
+    <div className="usage-vial-stage" aria-hidden="true">
+      <svg
+          className="usage-vial-svg"
+          viewBox="0 0 64 158"
+          width="48"
+          height="124"
+          aria-hidden="true"
+        >
+          <defs>
+            <clipPath id={`${uid}-clip`}>
+              <rect x="10" y="10" width="44" height="136" rx="22" ry="22" />
+            </clipPath>
+            <linearGradient id={`${uid}-liq`} x1="0" y1="0" x2="0" y2="0.72">
+              <stop offset="0%" stopColor={stops[0]} stopOpacity="0.96" />
+              <stop offset="100%" stopColor={stops[1]} stopOpacity="0.94" />
+            </linearGradient>
+            <linearGradient id={`${uid}-glass`} x1="0" y1="0" x2="1" y2="0">
+              <stop offset="0%" stopColor="rgba(255,255,255,0.22)" />
+              <stop offset="28%" stopColor="rgba(255,255,255,0.03)" />
+              <stop offset="82%" stopColor="rgba(255,255,255,0.02)" />
+              <stop offset="100%" stopColor="rgba(255,255,255,0.16)" />
+            </linearGradient>
+          </defs>
+
+          {/* Outer vial cavity */}
+          <rect
+            x="10"
+            y="10"
+            width="44"
+            height="136"
+            rx="22"
+            ry="22"
+            fill="var(--usage-vial-bg)"
+            stroke="var(--usage-vial-border)"
+            strokeWidth="1.5"
+          />
+
+          {/* Liquid fill clipped to glass cavity; GPU compositor transform-only waves */}
+          <g clipPath={`url(#${uid}-clip)`}>
+            <g
+              className="usage-vial-level"
+              transform={`translate(0 ${surfaceY.toFixed(1)})`}
+              opacity={clamped > 0 ? 1 : 0}
+            >
+              <g className="usage-vial-wave-back">
+                <path d={backWaveFillD} fill={stops[0]} fillOpacity="0.38" />
+              </g>
+              <g className="usage-vial-wave-front">
+                <path d={frontWaveFillD} fill={`url(#${uid}-liq)`} />
+                <path
+                  d={frontCrestD}
+                  fill="none"
+                  stroke="rgba(255,255,255,0.68)"
+                  strokeWidth="1.35"
+                />
+              </g>
+              {fillFraction >= 0.1 ? (
+                <>
+                  <circle
+                    className="usage-vial-bubble b1"
+                    cx="22"
+                    cy={Math.min(bubbleAnchorBase, 19).toFixed(1)}
+                    r="1.6"
+                    fill="rgba(255,255,255,0.52)"
+                  />
+                  <circle
+                    className="usage-vial-bubble b2"
+                    cx="37"
+                    cy={Math.min(bubbleAnchorBase, 25).toFixed(1)}
+                    r="1.2"
+                    fill="rgba(255,255,255,0.42)"
+                  />
+                  <circle
+                    className="usage-vial-bubble b3"
+                    cx="30"
+                    cy={Math.min(bubbleAnchorBase, 14).toFixed(1)}
+                    r="1.0"
+                    fill="rgba(255,255,255,0.36)"
+                  />
+                </>
+              ) : null}
+            </g>
+          </g>
+
+          {/* Glass reflection overlay & crisp rim */}
+          <rect
+            x="10"
+            y="10"
+            width="44"
+            height="136"
+            rx="22"
+            ry="22"
+            fill={`url(#${uid}-glass)`}
+            stroke="var(--usage-vial-rim)"
+            strokeWidth="1.25"
+          />
+          <rect x="16" y="22" width="4" height="106" rx="2" fill="rgba(255,255,255,0.22)" />
+        </svg>
+
+        <div className="usage-vial-ticks mono" aria-hidden="true">
+          {ticks.map((tk) => (
+            <div key={tk.topPct} className="usage-vial-tick" style={{ top: tk.topPct }}>
+              <span className="usage-vial-dash" />
+              <span>{tk.label}</span>
+            </div>
+          ))}
+        </div>
+      </div>
+  );
+}
+
 function UsageTotals({ session: s }: { session: NonNullable<AgentUsageReport["session"]> }) {
   const t = sessionTotals(s);
   const subCount = s.subagentCount ?? 0;
@@ -325,7 +478,7 @@ function UsageTotals({ session: s }: { session: NonNullable<AgentUsageReport["se
       <summary>
         {t.costScope === "both" && <span>今日 <b className="mono">{fmtUsd(t.todayCost, todayUnpriced, t.todaySteps)}</b></span>}
         <span>{t.costScope === "same" ? "今日与会话" : "会话"} <b className="mono">{fmtUsd(t.cost, t.unpriced, t.steps)}</b></span>
-        <span className="mono">{fmtTokens(t.input + t.output)} tok</span>
+        <span>Token <b className="mono">{fmtTokens(t.input + t.output)}</b></span>
         <span className="usage-expand">明细 <ChevronDown size={13} /></span>
       </summary>
       <div className="usage-breakdown mono">
@@ -506,9 +659,8 @@ export function AgentUsageCard({
         style={usePortal ? { position: "sticky", top: 0, zIndex: 2, flexShrink: 0 } : undefined}
       >
         <div className="usage-card-title">
-          <ModelBrandIcon model={model} size={16} />
-          <span className="mono truncate" title={model}>{model.split("/").pop() || "用量"}</span>
-          {effort && <span className="usage-sub">{effort}</span>}
+          <Gauge size={15} className="usage-head-ic" />
+          <span className="truncate">上下文窗口</span>
           <span className="usage-sub truncate">{report?.harness || agent.harness}</span>
         </div>
         <div className="usage-card-actions">
@@ -540,66 +692,80 @@ export function AgentUsageCard({
       {error && <div className="inline-alert" role="alert">{error}</div>}
 
       <div className="usage-card-body" aria-busy={loading}>
-        <div className="usage-context">
-          <div className="usage-context-title">
-            <span>上下文 {usedPct !== null && <b className="mono">{fmtPctClean(usedPct)}</b>}</span>
-            <span className="mono">{contextTokens || contextLimit ? contextText : loading ? "读取中…" : "暂无读数"}</span>
-          </div>
-          {usedPct !== null && (
-            <div className="usage-track" role="progressbar" aria-label="上下文占用" aria-valuenow={usedPct}
-              aria-valuetext={`已用 ${fmtPctClean(usedPct)}，剩余 ${fmtPctClean(telemetry.remainPct!)}`}
-              title={`剩余 ${fmtPctClean(telemetry.remainPct!)} · ${fmtTokens(Math.max(0, contextLimit - contextTokens))} tok`}>
-              <span className={`usage-vial-wave-front ${pctTone(usedPct)}`} style={{ width: `${usedPct}%` }} />
+        <div className="usage-hud-grid">
+          {usedPct !== null && <ContextGauge pct={usedPct} limit={contextLimit} uid={uid} />}
+          <div className="usage-detail-col">
+            <div className="usage-context">
+              <div className="usage-context-title">
+                {usedPct !== null && <b className="mono">{fmtPctClean(usedPct)} 已用</b>}
+                <span className="mono">{contextTokens || contextLimit ? contextText : loading ? "读取中…" : "暂无读数"}</span>
+              </div>
+              {usedPct !== null && (
+                <div className="usage-track" role="progressbar" aria-label="上下文占用" aria-valuenow={usedPct}
+                  aria-valuetext={`已用 ${fmtPctClean(usedPct)}，剩余 ${fmtPctClean(telemetry.remainPct!)}`}
+                  title={`剩余 ${fmtPctClean(telemetry.remainPct!)} · ${fmtTokens(Math.max(0, contextLimit - contextTokens))} tok`}>
+                  <span className={pctTone(usedPct)} style={{ width: `${usedPct}%` }} />
+                </div>
+              )}
             </div>
-          )}
-        </div>
-        <div className="usage-metrics">
-          <span title={telemetry.speedSource === "events" ? "首字到轮末的输出速度" : "最近一轮输出量 ÷ 从提问到最后一次计量的用时，含工具等待"}>
-            {speedLabel} <b className="mono">{tps === null ? "— tok/s" : formatOutputRate(tps)}</b>
-          </span>
-          {ttftMs !== null && <span>首响 <b className="mono">{fmtLatencyClean(ttftMs)}</b></span>}
-          {cacheHitPct !== null && <span>缓存 <b className="mono">{fmtPctClean(cacheHitPct)}</b></span>}
-        </div>
-        {active && (
-          <div className="usage-quota-panel">
-            <div className="usage-provider-tabs" role="tablist" aria-label="模型提供商额度切换">
-              {groups.map((g, index) => (
-                <button key={g.providerKey} type="button" role="tab" id={`${uid}-${index}`}
-                  aria-selected={active === g} aria-controls={`${uid}-panel`} tabIndex={active === g ? 0 : -1}
-                  className="usage-provider-tab" onClick={() => selectProvider(g.providerKey)}
-                  onKeyDown={(e) => {
-                    const count = groups.length;
-                    const target = { ArrowRight: (index + 1) % count, ArrowLeft: (index + count - 1) % count, Home: 0, End: count - 1 }[e.key];
-                    if (target === undefined) return;
-                    e.preventDefault();
-                    selectProvider(groups[target]!.providerKey);
-                    document.getElementById(`${uid}-${target}`)?.focus();
-                  }}>
-                  {g.title}
-                </button>
-              ))}
+            <div className="usage-metrics">
+              <span className="usage-metric-chip" title={telemetry.speedSource === "events" ? "首字到轮末的输出速度" : "最近一轮输出量 ÷ 从提问到最后一次计量的用时，含工具等待"}>
+                <Gauge size={12} className="usage-chip-ic" />{speedLabel} <b className="mono">{tps === null ? "— tok/s" : formatOutputRate(tps)}</b>
+              </span>
+              {ttftMs !== null && <span className="usage-metric-chip"><Timer size={12} className="usage-chip-ic" />首响 <b className="mono">{fmtLatencyClean(ttftMs)}</b></span>}
+              {cacheHitPct !== null && <span className="usage-metric-chip usage-cache-chip"><Zap size={12} className="usage-chip-ic" />缓存
+                <span className="usage-cache-bar" aria-hidden="true"><span className="usage-cache-bar-fill" style={{ width: fmtPctClean(cacheHitPct) }} /></span>
+                <b className="mono">{fmtPctClean(cacheHitPct)}</b></span>}
             </div>
-            {alert && (
-              <div className={`usage-alert sev-${alert.severity}`} data-testid="usage-quota-alert-banner" role="status" aria-label={alert.headline} title={alert.headline}>
-                <AlertTriangle size={13} aria-hidden="true" />
-                <span>{hint}</span>
+            {model && <div className="usage-current-model-row">
+              <span className="usage-current-label">当前模型</span>
+              <span className="usage-current-value">
+                <ModelBrandIcon model={model} size={14} />
+                <span className="mono" title={model}>{model.split("/").pop()}{effort ? ` (${effort})` : ""}</span>
+              </span>
+            </div>}
+            {active && (
+              <div className="usage-quota-panel">
+                <div className="usage-provider-tabs" role="tablist" aria-label="模型提供商额度切换">
+                  {groups.map((g, index) => (
+                    <button key={g.providerKey} type="button" role="tab" id={`${uid}-${index}`}
+                      aria-selected={active === g} aria-controls={`${uid}-panel`} tabIndex={active === g ? 0 : -1}
+                      className="usage-provider-tab" onClick={() => selectProvider(g.providerKey)}
+                      onKeyDown={(e) => {
+                        const count = groups.length;
+                        const target = { ArrowRight: (index + 1) % count, ArrowLeft: (index + count - 1) % count, Home: 0, End: count - 1 }[e.key];
+                        if (target === undefined) return;
+                        e.preventDefault();
+                        selectProvider(groups[target]!.providerKey);
+                        document.getElementById(`${uid}-${target}`)?.focus();
+                      }}>
+                      {active === g && <ModelBrandIcon model={g.title} size={13} />}{g.title}
+                    </button>
+                  ))}
+                </div>
+                {alert && (
+                  <div className={`usage-alert sev-${alert.severity}`} data-testid="usage-quota-alert-banner" role="status" aria-label={alert.headline} title={alert.headline}>
+                    <AlertTriangle size={13} aria-hidden="true" />
+                    <span>{hint}</span>
+                  </div>
+                )}
+                <div role="tabpanel" id={`${uid}-panel`} aria-labelledby={`${uid}-${groups.indexOf(active)}`} className="usage-quota-list">
+                  {active.bars.map((q, i) => (
+                    <div key={i} className="usage-quota-row" title={[q.account, q.note, q.pace?.label, q.pace?.projectedExhaustText].filter(Boolean).join(" · ")}>
+                      <span>{q.windowLabel}</span>
+                      <div className="usage-track" aria-hidden="true">
+                        <span className={q.remainPct < 20 ? "bad" : q.remainPct < 50 ? "warn" : ""} style={{ width: `${q.remainPct}%` }} />
+                        {q.pace && <i className={`qov-pace-tick status-${q.pace.status}`} style={{ left: `${100 - q.pace.elapsedPct}%` }} />}
+                      </div>
+                      <b className="mono">剩 {fmtPctClean(q.remainPct)}</b>
+                      <span className="mono">{q.resetText && (q.resetText === "即将重置" ? q.resetText : `${q.resetText} 重置`)}</span>
+                    </div>
+                  ))}
+                </div>
               </div>
             )}
-            <div role="tabpanel" id={`${uid}-panel`} aria-labelledby={`${uid}-${groups.indexOf(active)}`} className="usage-quota-list">
-              {active.bars.map((q, i) => (
-                <div key={i} className="usage-quota-row" title={[q.account, q.note, q.pace?.label, q.pace?.projectedExhaustText].filter(Boolean).join(" · ")}>
-                  <span>{q.windowLabel}</span>
-                  <div className="usage-track" aria-hidden="true">
-                    <span className={q.remainPct < 20 ? "bad" : q.remainPct < 50 ? "warn" : ""} style={{ width: `${q.remainPct}%` }} />
-                    {q.pace && <i className={`qov-pace-tick status-${q.pace.status}`} style={{ left: `${100 - q.pace.elapsedPct}%` }} />}
-                  </div>
-                  <b className="mono">剩 {fmtPctClean(q.remainPct)}</b>
-                  <span className="mono">{q.resetText && (q.resetText === "即将重置" ? q.resetText : `${q.resetText} 重置`)}</span>
-                </div>
-              ))}
-            </div>
           </div>
-        )}
+        </div>
         {report?.session && <UsageTotals session={report.session} />}
       </div>
     </section>

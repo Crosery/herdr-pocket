@@ -175,7 +175,7 @@ function mobileSlashGlyph(kind: SlashIconKind): keyof typeof MaterialCommunityIc
 }
 import { usePalette } from "../theme/theme";
 import { agentStatusLabel, fonts, radius, space, statusColors, type Palette } from "../theme/tokens";
-import { computeComposerBarMetrics, computePopupMaxHeight, horizontalPad } from "../lib/layoutMetrics";
+import { computeComposerBarMetrics, computePopupMaxHeight, horizontalPad, MOBILE_ACTION_SIZE, quotaResetLabel } from "../lib/layoutMetrics";
 import { bumpKeyboardShowSeq, useKeyboardState } from "../lib/useKeyboardState";
 import { TermKeyboard } from "./TermKeyboard";
 import { EmptyState, IconTile, PocketToast, SendPill } from "./ui";
@@ -591,6 +591,11 @@ function onQueue(agentKey: string, fn: (event: any) => void): () => void {
     if (!set.size) queueListeners.delete(agentKey);
   };
 }
+
+const usageActionStyle = {
+  width: MOBILE_ACTION_SIZE, height: MOBILE_ACTION_SIZE, flexShrink: 0,
+  alignItems: "center", justifyContent: "center",
+} as const;
 
 /** Shared per-agent usage cache & toggle bridge so TerminalView and Composer stay in sync with zero duplicate RPCs. */
 const usageReportCache = new Map<string, AgentUsageReport>();
@@ -3513,16 +3518,16 @@ export function Composer({
         gap: space.sm,
       }}
     >
-      <View style={{ flexDirection: "row", alignItems: "center", gap: 6 }}>
-        <ModelBrandIcon model={usageModel || agent.harness} size={16} color={p.accentText} />
+      <View style={{ flexDirection: "row", alignItems: "center", gap: 6, marginVertical: -space.xs, marginRight: -space.sm }}>
+        <MaterialCommunityIcons name="gauge" size={16} color={p.accentText} />
         <Text numberOfLines={1} style={{ fontFamily: fonts.bodyBold, fontSize: 13.5, color: p.ink, flex: 1, minWidth: 0 }}>
-          {usageModel?.split("/").pop() || "用量"} · {usageData?.harness || agent.harness}
+          上下文窗口 · {usageData?.harness || agent.harness}
         </Text>
-        <Pressable accessibilityRole="button" accessibilityLabel="刷新用量" disabled={usageLoading} onPress={openUsageCard} hitSlop={8} style={{ flexShrink: 0, padding: 4 }}>
-          <MaterialCommunityIcons name="refresh" size={16} color={p.muted} />
+        <Pressable accessibilityRole="button" accessibilityLabel="刷新用量" disabled={usageLoading} accessibilityState={{ busy: usageLoading, disabled: usageLoading }} onPress={openUsageCard} style={usageActionStyle}>
+          {usageLoading ? <PocketSpinner size={16} /> : <MaterialCommunityIcons name="refresh" size={18} color={p.muted} />}
         </Pressable>
-        <Pressable accessibilityRole="button" accessibilityLabel="关闭用量卡片" onPress={() => setUsageOpen(false)} hitSlop={8} style={{ flexShrink: 0, padding: 4 }}>
-          <MaterialCommunityIcons name="close" size={16} color={p.muted} />
+        <Pressable accessibilityRole="button" accessibilityLabel="关闭用量卡片" onPress={() => setUsageOpen(false)} style={usageActionStyle}>
+          <MaterialCommunityIcons name="close" size={18} color={p.muted} />
         </Pressable>
       </View>
       <ScrollView nestedScrollEnabled keyboardShouldPersistTaps="always" contentContainerStyle={{ gap: space.sm }}>
@@ -3540,50 +3545,10 @@ export function Composer({
           const primaryAlert = quotaAlerts[0] ?? null;
           return (
           <>
-            {primaryAlert ? (() => {
-              const alertStyle = quotaAlertBannerStyle(primaryAlert.severity, p);
-              return (
-                <View
-                  accessibilityRole="alert"
-                  accessibilityLabel={`低额度预警：${primaryAlert.headline}`}
-                  style={{
-                    flexDirection: "row",
-                    alignItems: "center",
-                    gap: 6,
-                    paddingHorizontal: 10,
-                    paddingVertical: 7,
-                    borderRadius: radius.sm,
-                    backgroundColor: alertStyle.bg,
-                    borderWidth: 1,
-                    borderColor: alertStyle.border,
-                  }}
-                >
-                  <MaterialCommunityIcons
-                    name="alert-outline"
-                    size={15}
-                    color={alertStyle.fg}
-                    style={{ flexShrink: 0 }}
-                  />
-                  <Text
-                    numberOfLines={2}
-                    style={{
-                      flex: 1,
-                      minWidth: 0,
-                      fontFamily: fonts.bodyBold,
-                      fontSize: 11.5,
-                      lineHeight: 16,
-                      color: alertStyle.fg,
-                    }}
-                  >
-                    {hint}
-                  </Text>
-                </View>
-              );
-            })() : null}
             <View style={{ gap: 6 }}>
               <View style={{ flexDirection: "row", justifyContent: "space-between", flexWrap: "wrap", gap: 6 }}>
                 <Text style={{ fontFamily: fonts.monoBold, fontSize: 12.5, color: p.ink }}>
-                  上下文 {usedPct !== null ? fmtPctClean(usedPct) : ""}
+                  {usedPct !== null ? `${fmtPctClean(usedPct)} 已用` : "用量"}
                 </Text>
                 <Text style={{ fontFamily: fonts.mono, fontSize: 11.5, color: p.muted }}>
                   {contextLimit ? `${compactNum(contextTokens)} / ${telemetry.contextLimitInferred ? "~" : ""}${compactNum(contextLimit)}` : contextTokens ? `${compactNum(contextTokens)} tok` : "暂无读数"}
@@ -3592,29 +3557,101 @@ export function Composer({
               {usedPct !== null && (
                 <PocketProgress progress={usedPct / QUOTA_PCT_MAX} color={usedPct >= 85 ? p.error : usedPct >= 65 ? p.warn : p.primary} height={6} />
               )}
-              <View style={{ flexDirection: "row", justifyContent: "space-between", flexWrap: "wrap", gap: 6 }}>
+              <View style={{ flexDirection: "row", justifyContent: "space-between", alignItems: "center", flexWrap: "wrap", gap: 6 }}>
                 <Text style={{ fontFamily: fonts.monoBold, fontSize: 12, color: p.accentText }}>
                   {telemetry.speedSource === "events" ? "生成" : "轮均"} {speed}
                 </Text>
                 {ttftMs !== null && <Text style={{ fontFamily: fonts.mono, fontSize: 11, color: p.muted }}>首响 {fmtLatencyClean(ttftMs)}</Text>}
-                {cacheHitPct !== null && <Text style={{ fontFamily: fonts.mono, fontSize: 11, color: p.muted }}>缓存 {fmtPctClean(cacheHitPct)}</Text>}
+                {cacheHitPct !== null && (
+                  <View style={{ flexDirection: "row", alignItems: "center", flexWrap: "wrap", gap: 6, maxWidth: "100%",
+                    paddingHorizontal: space.sm, paddingVertical: 3, borderRadius: radius.pill,
+                    backgroundColor: p.surface2, borderWidth: 1, borderColor: p.divider }}>
+                    <MaterialCommunityIcons name="lightning-bolt" size={12} color={p.sky} />
+                    <Text style={{ fontFamily: fonts.mono, fontSize: 11, color: p.muted }}>缓存</Text>
+                    <PocketProgress progress={cacheHitPct / QUOTA_PCT_MAX} color={p.sky} height={5} style={{ width: 34 }} />
+                    <Text style={{ fontFamily: fonts.monoBold, fontSize: 11, color: p.ink }}>{fmtPctClean(cacheHitPct)}</Text>
+                  </View>
+                )}
               </View>
             </View>
+            {usageModel ? (
+              <View
+                style={{
+                  flexDirection: "row",
+                  alignItems: "center",
+                  justifyContent: "space-between",
+                  gap: 8,
+                  paddingHorizontal: 10,
+                  paddingVertical: 7,
+                  borderRadius: radius.sm,
+                  backgroundColor: p.surface2,
+                  borderWidth: 1,
+                  borderColor: p.divider,
+                }}
+              >
+                <Text style={{ fontSize: 11.5, color: p.muted }}>当前模型</Text>
+                <View style={{ flex: 1, minWidth: 0, flexDirection: "row", alignItems: "center", justifyContent: "flex-end", gap: 6 }}>
+                  <ModelBrandIcon model={usageModel} size={13} color={p.accentText} />
+                  <Text style={{ fontFamily: fonts.monoBold, fontSize: 11.5, color: p.ink, flexShrink: 1, textAlign: "right" }}>
+                    {usageModel.split("/").pop()}
+                  </Text>
+                </View>
+              </View>
+            ) : null}
             {current ? (() => {
               return (
                 <View style={{ gap: 6, paddingTop: 6, borderTopWidth: 1, borderTopColor: p.divider }}>
-                  <View style={{ flexDirection: "row", flexWrap: "wrap", columnGap: 14 }}>
+                  <View style={{ flexDirection: "row", flexWrap: "wrap", columnGap: space.sm }}>
                     {list.map((g) => {
                       const on = g === current;
                       return (
                         <Pressable key={g.providerKey} onPress={() => setQuotaTab(g.providerKey)}
                           accessibilityRole="tab" accessibilityState={{ selected: on }}
-                          style={{ paddingVertical: 6, borderBottomWidth: 2, borderBottomColor: on ? p.accentText : "transparent" }}>
+                          style={{ minHeight: MOBILE_ACTION_SIZE, minWidth: MOBILE_ACTION_SIZE, maxWidth: "100%", alignItems: "center", justifyContent: "center", borderBottomWidth: 2, borderBottomColor: on ? p.accentText : "transparent" }}>
                           <Text style={{ fontSize: 12, fontFamily: fonts.bodyBold, color: on ? p.accentText : p.muted }}>{g.title}</Text>
                         </Pressable>
                       );
                     })}
                   </View>
+                  {primaryAlert ? (() => {
+                    const alertStyle = quotaAlertBannerStyle(primaryAlert.severity, p);
+                    return (
+                      <View
+                        accessibilityRole="alert"
+                        accessibilityLabel={`低额度预警：${primaryAlert.headline}`}
+                        style={{
+                          flexDirection: "row",
+                          alignItems: "center",
+                          gap: 6,
+                          paddingHorizontal: 10,
+                          paddingVertical: 7,
+                          borderRadius: radius.sm,
+                          backgroundColor: alertStyle.bg,
+                          borderWidth: 1,
+                          borderColor: alertStyle.border,
+                        }}
+                      >
+                        <MaterialCommunityIcons
+                          name="alert-outline"
+                          size={15}
+                          color={alertStyle.fg}
+                          style={{ flexShrink: 0 }}
+                        />
+                        <Text
+                          style={{
+                            flex: 1,
+                            minWidth: 0,
+                            fontFamily: fonts.bodyBold,
+                            fontSize: 11.5,
+                            lineHeight: 16,
+                            color: alertStyle.fg,
+                          }}
+                        >
+                          {hint}
+                        </Text>
+                      </View>
+                    );
+                  })() : null}
                   {current.bars.map((b, bi) => {
                     const paceStyle = b.pace ? quotaPaceToneStyle(b.pace.status, p) : null;
                     return (
@@ -3623,15 +3660,16 @@ export function Composer({
                           <Text style={{ minWidth: 0, flexShrink: 1, fontSize: 11, color: p.muted }}>
                             {b.windowLabel}
                           </Text>
-                          <Text style={{ fontFamily: fonts.mono, fontSize: 11, color: p.ink }}>
-                            {`剩 ${fmtPctClean(b.remainPct)}${b.resetText ? ` · ${b.resetText}` : ""}`}
-                          </Text>
+                          <Text style={{ fontFamily: fonts.monoBold, fontSize: 12, color: p.ink }}>剩 {fmtPctClean(b.remainPct)}</Text>
                         </View>
                         <PocketProgress
                           progress={b.remainPct / QUOTA_PCT_MAX}
                           color={b.remainPct < QUOTA_HEALTH_WARN_MIN_PCT ? p.error : b.remainPct < QUOTA_HEALTH_OK_MIN_PCT ? p.warn : p.sky}
                           height={5}
                         />
+                        {!!b.resetText && (
+                          <Text style={{ textAlign: "right", fontFamily: fonts.mono, fontSize: 11, color: p.muted }}>{quotaResetLabel(b.resetText)}</Text>
+                        )}
                         {b.pace && paceStyle && (showUsageDetails || b.pace.status === "fast" || b.pace.status === "exhausted") ? (
                           <View
                             style={{
@@ -3692,7 +3730,7 @@ export function Composer({
                 <>
                   <Pressable accessibilityRole="button" accessibilityState={{ expanded: showUsageDetails }}
                     onPress={() => setShowUsageDetails((open) => !open)}
-                    style={{ flexDirection: "row", flexWrap: "wrap", alignItems: "center", justifyContent: "space-between", gap: 6, paddingVertical: 8, borderTopWidth: 1, borderTopColor: p.divider }}>
+                    style={{ flexDirection: "row", flexWrap: "wrap", alignItems: "center", justifyContent: "space-between", gap: 6, minHeight: MOBILE_ACTION_SIZE, paddingVertical: 8, borderTopWidth: 1, borderTopColor: p.divider }}>
                     {t.costScope === "both" && <Text style={{ fontFamily: fonts.monoBold, fontSize: 11.5, color: p.ink }}>今日 {cost(t.todayCost, s.todayUnpricedSteps ?? s.unpricedSteps, t.todaySteps)}</Text>}
                     <Text style={{ fontFamily: fonts.monoBold, fontSize: 11.5, color: p.ink }}>{t.costScope === "same" ? "今日与会话" : "会话"} {cost(t.cost, t.unpriced, t.steps)}</Text>
                     <Text style={{ fontFamily: fonts.mono, fontSize: 11, color: p.muted }}>{compactNum(t.input + t.output)} tok</Text>

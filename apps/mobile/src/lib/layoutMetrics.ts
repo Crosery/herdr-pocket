@@ -3,6 +3,13 @@
  * Kept free of React Native runtime imports so it can be unit-tested directly in Node.
  */
 
+/** Android's 48dp target also covers the iOS 44pt minimum without overlapping hit slop. */
+export const MOBILE_ACTION_SIZE = 48;
+
+export function quotaResetLabel(countdown: string): string {
+  return !countdown || countdown === "即将重置" ? countdown : `${countdown} 后重置`;
+}
+
 export interface ComposerBarMetrics {
   outerMargin: number;
   cardPadX: number;
