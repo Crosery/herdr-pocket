@@ -6603,23 +6603,6 @@ export const AgentDetailPanel = memo(function AgentDetailPanel({
                       </>
                     ) : null}
                   </button>
-                  {!mobile && inlineQuota ? (
-                    <button
-                      type="button"
-                      className={`composer-quota-pill mono tone-${inlineQuota.tone}${usageOpen ? " open" : ""}`}
-                      data-testid="composer-quota-pill"
-                      aria-expanded={usageOpen}
-                      aria-label={`OAuth 额度 ${inlineQuota.compactText}`}
-                      title={`${inlineQuota.tooltip}\n点击查看用量与额度详情（${shortcutText("openUsageCard")}）`}
-                      onClick={() => {
-                        if (usageOpen) closeUsageView();
-                        else openUsageView();
-                      }}
-                    >
-                      <Gauge size={11} className="composer-quota-ic" aria-hidden="true" />
-                      <span className="composer-quota-text">{inlineQuota.compactText}</span>
-                    </button>
-                  ) : null}
                 </div>
               );
             })() : null}

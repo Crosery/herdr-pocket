@@ -1,8 +1,8 @@
 import { execFile } from "node:child_process";
-import { existsSync, readFileSync, statSync } from "node:fs";
+import { existsSync, readFileSync, realpathSync, statSync } from "node:fs";
 import { open, readdir, stat } from "node:fs/promises";
 import { homedir } from "node:os";
-import { join } from "node:path";
+import { delimiter, join, normalize } from "node:path";
 import { promisify } from "node:util";
 import {
   inferQuotaWindowMinutes,
@@ -32,10 +32,26 @@ export const AGY_UNSUPPORTED_TTL_MS = 10 * 60_000;
 const QUOTA_UNCONFIGURED_TTL_MS = 60_000;
 /** Cache TTL for resolved CLI binary paths (`omp`, `agy`, `gh`). */
 const BIN_PATH_CACHE_MS = 5 * 60_000;
-/** Timeout for CLI quota subprocess probes (`omp usage`, `agy usage`, `gh auth token`). */
-const QUOTA_CLI_TIMEOUT_MS = 3_500;
+/** Default timeout for CLI quota subprocess probes (`gh auth token` and general fallback). */
+export const QUOTA_CLI_TIMEOUT_MS = 10_000;
+/** Extended background SWR timeout for `agy usage --json` (real CLI RPC typically takes 5-6s). */
+export const AGY_CLI_TIMEOUT_MS = 10_000;
+/** Background SWR timeout for `omp usage --json --redact`. */
+export const OMP_CLI_TIMEOUT_MS = 6_000;
 /** Max stdout buffer for CLI quota subprocesses (512 KiB). */
 const QUOTA_CLI_MAX_BUFFER_BYTES = 512 * 1024;
+/** Minimum valid reset timestamp (2000-01-01T00:00:00Z) filtering out epoch-zero (`1970-01-01`) sentinels. */
+const MIN_VALID_RESET_EPOCH_MS = Date.UTC(2000, 0, 1);
+/** Max characters retained for custom Antigravity group tags in quota bar labels. */
+const MAX_AGY_GROUP_TAG_LEN = 20;
+/** POSIX file mode bitmask checking execute permission (user/group/other). */
+const POSIX_EXEC_MODE_MASK = 0o111;
+/** Executable file extensions probed per directory on Windows. */
+const WINDOWS_EXECUTABLE_EXTS = [".exe", ".cmd", ".bat", ""] as const;
+/** Email redaction visible prefix length and mask suffix. */
+const EMAIL_VISIBLE_PREFIX_CHARS = 2;
+const EMAIL_MASK_SUFFIX = "***";
+const MAX_MASKED_EMAIL_LOCAL_LEN = EMAIL_VISIBLE_PREFIX_CHARS + EMAIL_MASK_SUFFIX.length;
 /** macOS Keychain service name where Claude Code stores OAuth credentials. */
 export const CLAUDE_KEYCHAIN_SERVICE = "Claude Code-credentials";
 /** Hard timeout for macOS Keychain lookup (`/usr/bin/security`) so background SWR never stalls. */
@@ -225,6 +241,22 @@ export interface ClaudeOAuthDetection {
   plan?: string;
 }
 
+export interface AntigravityOAuthInfo {
+  hasOAuth: boolean;
+  account?: string;
+  plan?: string;
+}
+
+export type QuotaCliName = "omp" | "agy" | "gh";
+
+export interface ResolveQuotaCliCandidatesOptions {
+  pathEnv?: string;
+  commonBinDirs?: readonly string[];
+  realpathImpl?: (p: string) => string;
+  homeDir?: string;
+  platform?: NodeJS.Platform;
+}
+
 export interface GeminiOAuthDetection {
   isOAuth: boolean;
   account?: string;
@@ -301,6 +333,13 @@ function parseTimestampMs(raw: unknown): number | undefined {
   return undefined;
 }
 
+/** Parses a reset timestamp and rejects invalid or epoch-zero (`< 2000-01-01T00:00:00Z`) sentinels. */
+function parseValidResetTimestampMs(raw: unknown): number | undefined {
+  const ms = parseTimestampMs(raw);
+  if (ms === undefined || ms < MIN_VALID_RESET_EPOCH_MS) return undefined;
+  return ms;
+}
+
 function readSmallJsonFile(filePath: string): Record<string, unknown> | null {
   try {
     const st = statSync(filePath);
@@ -313,13 +352,14 @@ function readSmallJsonFile(filePath: string): Record<string, unknown> | null {
   }
 }
 
-function hasNonEmptyFile(filePath: string): boolean {
+function readNonEmptySmallFile(filePath: string): string | null {
   try {
     const st = statSync(filePath);
-    if (!st.isFile() || st.size === 0 || st.size > MAX_AUTH_FILE_BYTES) return false;
-    return readFileSync(filePath, "utf8").trim().length > 0;
+    if (!st.isFile() || st.size === 0 || st.size > MAX_AUTH_FILE_BYTES) return null;
+    const trimmed = readFileSync(filePath, "utf8").trim();
+    return trimmed.length > 0 ? trimmed : null;
   } catch {
-    return false;
+    return null;
   }
 }
 
@@ -372,7 +412,13 @@ export function sanitizeAccountLabel(raw: unknown): string | undefined {
   if (isSecretLikeString(trimmed)) return undefined;
   if (trimmed.includes("@")) {
     const [local, domain] = trimmed.split("@");
-    const masked = local && local.length > 2 ? `${local.slice(0, 2)}***` : "***";
+    if (local && local.endsWith(EMAIL_MASK_SUFFIX) && local.length <= MAX_MASKED_EMAIL_LOCAL_LEN) {
+      return domain ? `${local}@${domain}` : local;
+    }
+    const masked =
+      local && local.length > EMAIL_VISIBLE_PREFIX_CHARS
+        ? `${local.slice(0, EMAIL_VISIBLE_PREFIX_CHARS)}${EMAIL_MASK_SUFFIX}`
+        : EMAIL_MASK_SUFFIX;
     return domain ? `${masked}@${domain}` : masked;
   }
   if (PHONE_LIKE_LABEL_RE.test(trimmed)) {
@@ -439,6 +485,8 @@ function extractJwtClaims(token: unknown): { accountLabel?: string; accountId?: 
 function findOptionalSanitizedAccount(obj: Record<string, unknown>): string | undefined {
   const direct = sanitizeAccountLabel(
     obj.account ??
+      obj.id_token_email ??
+      obj.idTokenEmail ??
       obj.email ??
       obj.userEmail ??
       obj.user_email ??
@@ -451,7 +499,14 @@ function findOptionalSanitizedAccount(obj: Record<string, unknown>): string | un
     const nested = obj[nestedKey];
     if (!isRecord(nested)) continue;
     const hit = sanitizeAccountLabel(
-      nested.email ?? nested.account ?? nested.userEmail ?? nested.user_email ?? nested.label ?? nested.name,
+      nested.id_token_email ??
+        nested.idTokenEmail ??
+        nested.email ??
+        nested.account ??
+        nested.userEmail ??
+        nested.user_email ??
+        nested.label ??
+        nested.name,
     );
     if (hit) return hit;
   }
@@ -635,7 +690,96 @@ export function isAgyUsageUnsupportedError(stderrOrMsg: string): boolean {
   return AGY_UNSUPPORTED_USAGE_RE.test(stderrOrMsg);
 }
 
-/** Parses `agy usage --json` TSV-in-JSON output into normalized `AgentQuotaBar[]`. */
+function classifyAgyGroup(groupRaw: string): { provider: string; groupTag: string } {
+  if (/gemini/i.test(groupRaw)) {
+    return { provider: "google", groupTag: "Gemini" };
+  }
+  if (/claude|gpt/i.test(groupRaw)) {
+    return { provider: "claude", groupTag: "Claude/GPT" };
+  }
+  const provider =
+    groupRaw
+      .toLowerCase()
+      .replace(/[^a-z0-9]+/g, "-")
+      .replace(/^-+|-+$/g, "") || "antigravity";
+  return { provider, groupTag: groupRaw.slice(0, MAX_AGY_GROUP_TAG_LEN) };
+}
+
+function classifyAgyWindow(metricRaw: string): { windowTag: string; windowMinutes?: number } {
+  if (/five\s*hour|5\s*h(?:our)?/i.test(metricRaw)) {
+    return { windowTag: "5h", windowMinutes: FIVE_HOUR_WINDOW_MINUTES };
+  }
+  if (/week(?:ly)?|7\s*d(?:ay)?/i.test(metricRaw)) {
+    return { windowTag: "7d", windowMinutes: MINUTES_PER_WEEK };
+  }
+  if (/dai?ly|24\s*h(?:our)?|1\s*d(?:ay)?/i.test(metricRaw)) {
+    return { windowTag: "24h", windowMinutes: MINUTES_PER_DAY };
+  }
+  if (/month(?:ly)?|30\s*d(?:ay)?/i.test(metricRaw)) {
+    return { windowTag: "30d", windowMinutes: MINUTES_PER_MONTH };
+  }
+  const windowTag =
+    metricRaw
+      .replace(/\b(?:limit\s+remaining|remaining|limit|left)\b/gi, "")
+      .replace(/\s+/g, " ")
+      .trim() || "额度";
+  const inferred = inferQuotaWindowMinutes({ label: metricRaw });
+  return {
+    windowTag,
+    ...(inferred !== undefined ? { windowMinutes: inferred } : {}),
+  };
+}
+
+function parseAgyBucketUsedPct(bucket: Record<string, unknown>): number | undefined {
+  const remainingFrac = parseFiniteNumber(bucket.remaining_fraction ?? bucket.remainingFraction);
+  if (remainingFrac !== undefined) {
+    return clampUsedPct((1 - remainingFrac) * PCT_MAX);
+  }
+  const usedFrac = parseFiniteNumber(bucket.used_fraction ?? bucket.usedFraction);
+  if (usedFrac !== undefined) {
+    return clampUsedPct(usedFrac * PCT_MAX);
+  }
+  const remainingPct = parseFiniteNumber(
+    bucket.remaining_percent ?? bucket.remainingPercent ?? bucket.remaining_pct ?? bucket.remainingPct,
+  );
+  if (remainingPct !== undefined) {
+    return clampUsedPct(PCT_MAX - remainingPct);
+  }
+  const usedPct = parseFiniteNumber(
+    bucket.used_percent ?? bucket.usedPercent ?? bucket.used_pct ?? bucket.usedPct,
+  );
+  if (usedPct !== undefined) {
+    return clampUsedPct(usedPct);
+  }
+  return undefined;
+}
+
+function isValidAgyUsageJsonResponse(raw: string): boolean {
+  try {
+    const parsed: unknown = JSON.parse(raw.trim());
+    if (!isRecord(parsed)) return false;
+    if (typeof parsed.status === "string") {
+      return parsed.status.trim().toUpperCase() === "SUCCESS";
+    }
+    const commandData = isRecord(parsed.command) && isRecord(parsed.command.data) ? parsed.command.data : null;
+    const rootData = isRecord(parsed.data) ? parsed.data : null;
+    return (
+      Array.isArray(commandData?.groups) ||
+      Array.isArray(rootData?.groups) ||
+      Array.isArray(parsed.groups) ||
+      typeof parsed.response === "string"
+    );
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Parses `agy usage --json` output into normalized `AgentQuotaBar[]`.
+ * Prefers structured `command.data.groups[].buckets[]` (or `data.groups[]` / `groups[]`) for exact
+ * `remaining_fraction` precision, falling back to the TSV `response` line parser when structured
+ * groups are absent, and filters out invalid/epoch-zero (`1970-01-01`) reset timestamps.
+ */
 export function parseAgyUsageJson(raw: string): AgentQuotaBar[] {
   let parsed: unknown;
   try {
@@ -647,11 +791,81 @@ export function parseAgyUsageJson(raw: string): AgentQuotaBar[] {
   if (typeof parsed.status === "string" && parsed.status.trim().toUpperCase() !== "SUCCESS") {
     return [];
   }
-  const responseText = typeof parsed.response === "string" ? parsed.response : "";
-  if (!responseText.trim()) return [];
-  const account = findOptionalSanitizedAccount(parsed);
+
+  const commandData = isRecord(parsed.command) && isRecord(parsed.command.data) ? parsed.command.data : null;
+  const rootData = isRecord(parsed.data) ? parsed.data : null;
+  const account =
+    findOptionalSanitizedAccount(parsed) ??
+    (commandData ? findOptionalSanitizedAccount(commandData) : undefined) ??
+    (rootData ? findOptionalSanitizedAccount(rootData) : undefined);
+
+  const structuredGroups = Array.isArray(commandData?.groups)
+    ? commandData.groups
+    : Array.isArray(rootData?.groups)
+      ? rootData.groups
+      : Array.isArray(parsed.groups)
+        ? parsed.groups
+        : null;
 
   const bars: AgentQuotaBar[] = [];
+  if (structuredGroups) {
+    for (const rawGroup of structuredGroups) {
+      if (!isRecord(rawGroup)) continue;
+      const buckets = Array.isArray(rawGroup.buckets) ? rawGroup.buckets : null;
+      if (!buckets) continue;
+      const groupName = nonEmptyString(rawGroup.name ?? rawGroup.label ?? rawGroup.title ?? rawGroup.id) ?? "";
+
+      for (const rawBucket of buckets) {
+        if (!isRecord(rawBucket)) continue;
+        const usedPct = parseAgyBucketUsedPct(rawBucket);
+        if (usedPct === undefined) continue;
+
+        const effectiveGroup = groupName || nonEmptyString(rawBucket.group ?? rawBucket.id) || "antigravity";
+        const { provider, groupTag } = classifyAgyGroup(effectiveGroup);
+
+        const windowHint =
+          nonEmptyString(rawBucket.window) ??
+          nonEmptyString(rawBucket.name) ??
+          nonEmptyString(rawBucket.label) ??
+          nonEmptyString(rawBucket.id) ??
+          "";
+        let win = classifyAgyWindow(windowHint);
+        if (win.windowMinutes === undefined) {
+          const altHint = nonEmptyString(rawBucket.name ?? rawBucket.label ?? rawBucket.id);
+          if (altHint && altHint !== windowHint) {
+            const alt = classifyAgyWindow(altHint);
+            if (alt.windowMinutes !== undefined) win = alt;
+          }
+        }
+        const windowMinutes = extractExplicitWindowMinutes(rawBucket) ?? win.windowMinutes;
+        const label = `${win.windowTag} · ${groupTag}`.slice(0, MAX_QUOTA_LABEL_LEN);
+        const resetAt = parseValidResetTimestampMs(
+          rawBucket.reset_time ??
+            rawBucket.resetTime ??
+            rawBucket.reset_at ??
+            rawBucket.resetAt ??
+            rawBucket.resets_at ??
+            rawBucket.resetsAt,
+        );
+
+        bars.push({
+          provider,
+          ...(account ? { account } : {}),
+          label,
+          usedPct,
+          ...(resetAt ? { resetAt } : {}),
+          ...(windowMinutes !== undefined ? { windowMinutes } : {}),
+          source: "agy",
+        });
+        if (bars.length >= MAX_QUOTA_BARS) return bars;
+      }
+    }
+    if (bars.length > 0) return bars;
+  }
+
+  const responseText = typeof parsed.response === "string" ? parsed.response : "";
+  if (!responseText.trim()) return [];
+
   for (const rawLine of responseText.split(/\r?\n/)) {
     const line = rawLine.trim();
     if (!line) continue;
@@ -669,46 +883,11 @@ export function parseAgyUsageJson(raw: string): AgentQuotaBar[] {
 
     const isExplicitUsed = /\b(?:used|utilization)\b/i.test(metricRaw) && !/\b(?:remaining|left)\b/i.test(metricRaw);
     const usedPct = clampUsedPct(isExplicitUsed ? parsedNum : PCT_MAX - parsedNum);
-
-    let provider: string;
-    let groupTag: string;
-    if (/gemini/i.test(groupRaw)) {
-      provider = "google";
-      groupTag = "Gemini";
-    } else if (/claude|gpt/i.test(groupRaw)) {
-      provider = "claude";
-      groupTag = "Claude/GPT";
-    } else {
-      provider =
-        groupRaw
-          .toLowerCase()
-          .replace(/[^a-z0-9]+/g, "-")
-          .replace(/^-+|-+$/g, "") || "antigravity";
-      groupTag = groupRaw.slice(0, 20);
-    }
-
-    let windowTag: string;
-    let windowMinutes: number | undefined;
-    if (/five\s*hour|5\s*h(?:our)?/i.test(metricRaw)) {
-      windowTag = "5h";
-      windowMinutes = FIVE_HOUR_WINDOW_MINUTES;
-    } else if (/week(?:ly)?|7\s*d(?:ay)?/i.test(metricRaw)) {
-      windowTag = "7d";
-      windowMinutes = MINUTES_PER_WEEK;
-    } else if (/dai?ly|24\s*h(?:our)?|1\s*d(?:ay)?/i.test(metricRaw)) {
-      windowTag = "24h";
-      windowMinutes = MINUTES_PER_DAY;
-    } else {
-      windowTag =
-        metricRaw
-          .replace(/\b(?:limit\s+remaining|remaining|limit|left)\b/gi, "")
-          .replace(/\s+/g, " ")
-          .trim() || "额度";
-      windowMinutes = inferQuotaWindowMinutes({ label: metricRaw });
-    }
+    const { provider, groupTag } = classifyAgyGroup(groupRaw);
+    const { windowTag, windowMinutes } = classifyAgyWindow(metricRaw);
 
     const label = `${windowTag} · ${groupTag}`.slice(0, MAX_QUOTA_LABEL_LEN);
-    const resetAt = parseTimestampMs(resetRaw);
+    const resetAt = parseValidResetTimestampMs(resetRaw);
 
     bars.push({
       provider,
@@ -724,16 +903,94 @@ export function parseAgyUsageJson(raw: string): AgentQuotaBar[] {
   return bars;
 }
 
+function readAntigravityTokenFile(filePath: string): { exists: boolean; account?: string; plan?: string } {
+  const raw = readNonEmptySmallFile(filePath);
+  if (!raw) return { exists: false };
+
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(raw);
+  } catch {
+    // Plain non-JSON token file: valid presence marker, never expose raw token contents.
+    return { exists: true };
+  }
+
+  if (!isRecord(parsed)) return { exists: true };
+
+  const tokenObj = isRecord(parsed.token) ? parsed.token : null;
+  const account =
+    sanitizeAccountLabel(parsed.id_token_email ?? parsed.idTokenEmail ?? parsed.email ?? parsed.account) ??
+    findOptionalSanitizedAccount(parsed) ??
+    extractJwtClaims(parsed.id_token ?? parsed.idToken).accountLabel ??
+    (tokenObj
+      ? (extractJwtClaims(tokenObj.id_token ?? tokenObj.idToken).accountLabel ??
+          findOptionalSanitizedAccount(tokenObj))
+      : undefined);
+
+  const plan = sanitizeSafeText(
+    parsed.plan ?? parsed.tier ?? parsed.plan_name ?? parsed.planName ?? parsed.subscription_tier,
+    MAX_ACCOUNT_PLAN_LEN,
+  );
+
+  return {
+    exists: true,
+    ...(account ? { account } : {}),
+    ...(plan ? { plan } : {}),
+  };
+}
+
 /**
- * Checks strictly whether Antigravity OAuth credentials exist on disk:
- * `~/.gemini/antigravity-cli/antigravity-oauth-token` (non-empty file) or
- * `~/.pi/agent/auth.json` containing a `google-antigravity` entry with `type: "oauth"`.
+ * Reads Antigravity OAuth presence and sanitized account/plan metadata in priority order:
+ * 1) `~/.gemini/antigravity/antigravity-oauth-token`
+ * 2) `~/.gemini/antigravity-cli/antigravity-oauth-token`
+ * 3) `~/.pi/agent/auth.json` (`google-antigravity` oauth entry)
+ * Never leaks raw emails or OAuth tokens.
+ */
+export function readAntigravityOAuthInfo(homeDir = homedir()): AntigravityOAuthInfo {
+  const tokenPaths = [
+    join(homeDir, ".gemini", "antigravity", "antigravity-oauth-token"),
+    join(homeDir, ".gemini", "antigravity-cli", "antigravity-oauth-token"),
+  ];
+
+  let hasOAuth = false;
+  let account: string | undefined;
+  let plan: string | undefined;
+
+  for (const tokenPath of tokenPaths) {
+    const info = readAntigravityTokenFile(tokenPath);
+    if (!info.exists) continue;
+    hasOAuth = true;
+    if (!account && info.account) account = info.account;
+    if (!plan && info.plan) plan = info.plan;
+    if (account && plan) break;
+  }
+
+  if (!hasOAuth || !account) {
+    const piProviders = detectPiOAuthProviders(join(homeDir, ".pi"));
+    const piAgy = piProviders.find((p) => p.provider === "google-antigravity");
+    if (piAgy) {
+      hasOAuth = true;
+      if (!account && piAgy.account) account = sanitizeAccountLabel(piAgy.account);
+    }
+  }
+
+  if (!hasOAuth) return { hasOAuth: false };
+
+  return {
+    hasOAuth: true,
+    ...(account ? { account } : {}),
+    plan: plan ?? "Antigravity",
+  };
+}
+
+/**
+ * Checks strictly whether Antigravity OAuth credentials exist on disk across:
+ * `~/.gemini/antigravity/antigravity-oauth-token`,
+ * `~/.gemini/antigravity-cli/antigravity-oauth-token`, or
+ * `~/.pi/agent/auth.json` (`google-antigravity` entry with `type: "oauth"`).
  */
 export function hasAntigravityOAuth(homeDir = homedir()): boolean {
-  const tokenPath = join(homeDir, ".gemini", "antigravity-cli", "antigravity-oauth-token");
-  if (hasNonEmptyFile(tokenPath)) return true;
-  const piProviders = detectPiOAuthProviders(join(homeDir, ".pi"));
-  return piProviders.some((p) => p.provider === "google-antigravity");
+  return readAntigravityOAuthInfo(homeDir).hasOAuth;
 }
 
 /**
@@ -2893,32 +3150,132 @@ export function prioritizeQuotasForAgent(
     .map((x) => x.bar);
 }
 
-function findBinaryInCommonBins(name: string): string | null {
-  if (process.platform === "win32") return null;
-  for (const dir of commonBins()) {
-    const candidate = join(dir, name);
-    try {
-      const st = statSync(candidate);
-      if (st.isFile() && (st.mode & 0o111) !== 0) return candidate;
-    } catch {
-      // keep scanning
-    }
+function isExecutableCandidate(filePath: string, isWin: boolean): boolean {
+  try {
+    const st = statSync(filePath);
+    if (!st.isFile()) return false;
+    if (isWin) return true;
+    return (st.mode & POSIX_EXEC_MODE_MASK) !== 0;
+  } catch {
+    return false;
   }
-  return null;
 }
 
-async function resolveQuotaCliBinary(name: "omp" | "agy" | "gh", epoch: number): Promise<string | null> {
-  const cached = binPathCache.get(name);
-  if (cached && Date.now() - cached.at < BIN_PATH_CACHE_MS) return cached.bin;
-  const quick = findBinaryInCommonBins(name);
-  if (quick) {
-    if (epoch === quotaCacheEpoch) binPathCache.set(name, { at: Date.now(), bin: quick });
-    return quick;
+/**
+ * Resolves all distinct executable candidates for a quota CLI (`omp`, `agy`, `gh`) in priority order:
+ * 1) Directories in `opts.pathEnv ?? process.env.PATH`
+ * 2) `${homedir()}/.local/bin`
+ * 3) `/opt/homebrew/bin`
+ * 4) `/usr/local/bin`
+ * 5) Remaining directories from `commonBins()`
+ *
+ * Deduplicates symlinks to the same underlying binary via canonical `realpathSync` (falling back
+ * to normalized path on error) while preserving distinct installations (e.g. `~/.local/bin/agy`
+ * vs `/opt/homebrew/bin/agy`, or `~/.local/bin/omp` vs `~/.bun/bin/omp`) for runtime fall-through.
+ */
+export function resolveQuotaCliCandidates(
+  name: QuotaCliName,
+  opts?: ResolveQuotaCliCandidatesOptions,
+): string[] {
+  const plat = opts?.platform ?? process.platform;
+  const isWin = plat === "win32";
+  const pathDelim = isWin ? ";" : delimiter;
+  const rawPathEnv = opts?.pathEnv !== undefined ? opts.pathEnv : (process.env.PATH ?? "");
+  const pathDirs = rawPathEnv
+    .split(pathDelim)
+    .map((d) => d.trim())
+    .filter(Boolean);
+
+  const home = opts?.homeDir ?? homedir();
+  const extraDirs =
+    opts?.commonBinDirs !== undefined
+      ? [...opts.commonBinDirs]
+      : isWin
+        ? [join(home, ".local", "bin"), ...commonBins(home)]
+        : [join(home, ".local", "bin"), "/opt/homebrew/bin", "/usr/local/bin", ...commonBins(home)];
+
+  const realpathFn = opts?.realpathImpl ?? realpathSync;
+  const seenDirs = new Set<string>();
+  const seenCanonical = new Set<string>();
+  const candidates: string[] = [];
+
+  for (const rawDir of [...pathDirs, ...extraDirs]) {
+    const dir = rawDir.trim();
+    if (!dir) continue;
+    const normDir = normalize(dir);
+    if (seenDirs.has(normDir)) continue;
+    seenDirs.add(normDir);
+
+    const exts = isWin ? WINDOWS_EXECUTABLE_EXTS : ([""] as const);
+    for (const ext of exts) {
+      const candidate = join(dir, `${name}${ext}`);
+      if (!isExecutableCandidate(candidate, isWin)) continue;
+      let canonical: string;
+      try {
+        canonical = realpathFn(candidate);
+      } catch {
+        canonical = normalize(candidate);
+      }
+      if (seenCanonical.has(canonical)) continue;
+      seenCanonical.add(canonical);
+      candidates.push(candidate);
+      if (isWin) break;
+    }
   }
+
+  return candidates;
+}
+
+function cacheWorkingQuotaCliBinary(name: QuotaCliName, bin: string, epoch: number): void {
+  if (epoch === quotaCacheEpoch) {
+    binPathCache.set(name, { at: Date.now(), bin });
+  }
+}
+
+async function resolveQuotaCliCandidatesAsync(name: QuotaCliName, epoch: number): Promise<string[]> {
+  const isWin = process.platform === "win32";
+  const cached = binPathCache.get(name);
+  const hasFreshCache = Boolean(cached && Date.now() - cached.at < BIN_PATH_CACHE_MS);
+  const syncCandidates = resolveQuotaCliCandidates(name);
+
+  const ordered: string[] = [];
+  const seenCanonical = new Set<string>();
+  const pushCandidate = (candidate: string) => {
+    if (!isExecutableCandidate(candidate, isWin)) return;
+    let canonical: string;
+    try {
+      canonical = realpathSync(candidate);
+    } catch {
+      canonical = normalize(candidate);
+    }
+    if (seenCanonical.has(canonical)) return;
+    seenCanonical.add(canonical);
+    ordered.push(candidate);
+  };
+
+  if (hasFreshCache && cached?.bin) {
+    pushCandidate(cached.bin);
+  }
+  for (const candidate of syncCandidates) {
+    pushCandidate(candidate);
+  }
+  if (ordered.length > 0) {
+    return ordered;
+  }
+
+  if (hasFreshCache && cached?.bin === null) {
+    return [];
+  }
+
   const found = await findPrograms([name]);
-  const bin = found.get(name) ?? null;
-  if (epoch === quotaCacheEpoch) binPathCache.set(name, { at: Date.now(), bin });
-  return bin;
+  const shellBin = found.get(name) ?? null;
+  if (shellBin) {
+    pushCandidate(shellBin);
+  }
+  if (ordered.length === 0 && epoch === quotaCacheEpoch) {
+    binPathCache.set(name, { at: Date.now(), bin: null });
+  }
+  return ordered;
 }
 
 function hasOmpConfig(homeDir = homedir()): boolean {
@@ -2959,30 +3316,56 @@ function startSourceRefresh(
             result = { bars: [], accounts: [], ttlMs: QUOTA_UNCONFIGURED_TTL_MS };
             break;
           }
-          const bin = await resolveQuotaCliBinary("omp", epoch);
+          const candidates = await resolveQuotaCliCandidatesAsync("omp", epoch);
           if (epoch !== quotaCacheEpoch) return [];
-          if (!bin) {
+          if (candidates.length === 0) {
             result = { bars: [], accounts: [], ttlMs: QUOTA_UNCONFIGURED_TTL_MS };
             break;
           }
-          const { stdout } = await execFileAsync(bin, ["usage", "--json", "--redact"], {
-            timeout: QUOTA_CLI_TIMEOUT_MS,
-            maxBuffer: QUOTA_CLI_MAX_BUFFER_BYTES,
-            signal: ac.signal,
-          });
-          const parsed = parseOmpUsageReport(stdout);
-          result = { bars: parsed.bars, accounts: parsed.accounts, ttlMs: QUOTA_CACHE_MS };
+
+          let chosenBars: AgentQuotaBar[] = [];
+          let chosenAccounts: HostSubscriptionAccount[] = [];
+          let anySucceeded = false;
+          let lastErr: unknown;
+
+          for (const bin of candidates) {
+            if (epoch !== quotaCacheEpoch || ac.signal.aborted) return [];
+            try {
+              const { stdout } = await execFileAsync(bin, ["usage", "--json", "--redact"], {
+                timeout: OMP_CLI_TIMEOUT_MS,
+                maxBuffer: QUOTA_CLI_MAX_BUFFER_BYTES,
+                signal: ac.signal,
+              });
+              anySucceeded = true;
+              const parsed = parseOmpUsageReport(stdout);
+              if (parsed.bars.length > 0 || parsed.accounts.length > 0) {
+                chosenBars = parsed.bars;
+                chosenAccounts = parsed.accounts;
+                cacheWorkingQuotaCliBinary("omp", bin, epoch);
+                break;
+              }
+            } catch (err) {
+              lastErr = err;
+            }
+          }
+
+          if (!anySucceeded && lastErr !== undefined) {
+            throw lastErr;
+          }
+          result = { bars: chosenBars, accounts: chosenAccounts, ttlMs: QUOTA_CACHE_MS };
           break;
         }
 
         case "agy": {
-          if (!hasAntigravityOAuth(home)) {
+          const agyInfo = readAntigravityOAuthInfo(home);
+          if (!agyInfo.hasOAuth) {
             result = { bars: [], accounts: [], ttlMs: QUOTA_UNCONFIGURED_TTL_MS };
             break;
           }
-          const bin = await resolveQuotaCliBinary("agy", epoch);
+          const agyPlan = agyInfo.plan ?? "Antigravity";
+          const candidates = await resolveQuotaCliCandidatesAsync("agy", epoch);
           if (epoch !== quotaCacheEpoch) return [];
-          if (!bin) {
+          if (candidates.length === 0) {
             result = {
               bars: [],
               accounts: [
@@ -2990,7 +3373,8 @@ function startSourceRefresh(
                   id: "agy:antigravity",
                   provider: "google",
                   source: "agy",
-                  plan: "Antigravity",
+                  ...(agyInfo.account ? { account: agyInfo.account } : {}),
+                  plan: agyPlan,
                   status: "no_quota_api",
                   statusNote: "已检测到 Antigravity OAuth，未找到 agy 命令",
                   quotaCount: 0,
@@ -3000,53 +3384,123 @@ function startSourceRefresh(
             };
             break;
           }
-          try {
-            const { stdout } = await execFileAsync(bin, ["usage", "--json"], {
-              timeout: QUOTA_CLI_TIMEOUT_MS,
-              maxBuffer: QUOTA_CLI_MAX_BUFFER_BYTES,
-              signal: ac.signal,
-            });
-            const bars = parseAgyUsageJson(stdout);
-            const agyAccount = bars.find((b) => b.account)?.account;
+
+          let resolvedBars: AgentQuotaBar[] | null = null;
+          let workingBin: string | null = null;
+          let unsupportedCount = 0;
+          let lastOtherErr: unknown;
+
+          for (const bin of candidates) {
+            if (epoch !== quotaCacheEpoch || ac.signal.aborted) return [];
+            try {
+              const { stdout } = await execFileAsync(bin, ["usage", "--json"], {
+                timeout: AGY_CLI_TIMEOUT_MS,
+                maxBuffer: QUOTA_CLI_MAX_BUFFER_BYTES,
+                signal: ac.signal,
+              });
+              const parsedBars = parseAgyUsageJson(stdout);
+              const enrichedBars = parsedBars.map((b) =>
+                !b.account && agyInfo.account ? { ...b, account: agyInfo.account } : b,
+              );
+              if (enrichedBars.length > 0) {
+                resolvedBars = enrichedBars;
+                workingBin = bin;
+                break;
+              }
+              if (isValidAgyUsageJsonResponse(stdout) && resolvedBars === null) {
+                resolvedBars = enrichedBars;
+                workingBin = bin;
+              }
+            } catch (err) {
+              const errObj = err as { stderr?: unknown; stdout?: unknown; message?: unknown };
+              const combined = [errObj.stderr, errObj.stdout, errObj.message]
+                .filter((x): x is string => typeof x === "string")
+                .join("\n");
+              if (isAgyUsageUnsupportedError(combined)) {
+                unsupportedCount += 1;
+                continue;
+              }
+              lastOtherErr = err;
+            }
+          }
+
+          if (workingBin) {
+            cacheWorkingQuotaCliBinary("agy", workingBin, epoch);
+          }
+
+          if (resolvedBars !== null) {
+            const agyAccount = resolvedBars.find((b) => b.account)?.account ?? agyInfo.account;
             result = {
-              bars,
+              bars: resolvedBars,
               accounts: [
                 {
                   id: "agy:antigravity",
                   provider: "google",
                   source: "agy",
                   ...(agyAccount ? { account: agyAccount } : {}),
-                  plan: "Antigravity",
-                  status: bars.length > 0 ? "ok" : "no_quota_api",
-                  ...(bars.length === 0 ? { statusNote: "Antigravity 暂未返回实时额度数据" } : {}),
-                  quotaCount: bars.length,
+                  plan: agyPlan,
+                  status: resolvedBars.length > 0 ? "ok" : "no_quota_api",
+                  ...(resolvedBars.length === 0 ? { statusNote: "Antigravity 暂未返回实时额度数据" } : {}),
+                  quotaCount: resolvedBars.length,
                 },
               ],
               ttlMs: QUOTA_CACHE_MS,
             };
-          } catch (err) {
-            const errObj = err as { stderr?: unknown; stdout?: unknown; message?: unknown };
-            const combined = [errObj.stderr, errObj.stdout, errObj.message]
-              .filter((x): x is string => typeof x === "string")
-              .join("\n");
-            if (isAgyUsageUnsupportedError(combined)) {
-              result = {
-                bars: [],
-                accounts: [
-                  {
-                    id: "agy:antigravity",
-                    provider: "google",
-                    source: "agy",
-                    status: "needs_cli_upgrade",
-                    statusNote: "当前 agy 版本过旧（< 1.5.22），请升级以获取实时额度",
-                    quotaCount: 0,
-                  },
-                ],
-                ttlMs: AGY_UNSUPPORTED_TTL_MS,
-              };
-            } else {
-              throw err;
+          } else if (unsupportedCount === candidates.length) {
+            result = {
+              bars: [],
+              accounts: [
+                {
+                  id: "agy:antigravity",
+                  provider: "google",
+                  source: "agy",
+                  ...(agyInfo.account ? { account: agyInfo.account } : {}),
+                  plan: agyPlan,
+                  status: "needs_cli_upgrade",
+                  statusNote: "当前 agy 版本过旧（< 1.5.22），请升级以获取实时额度",
+                  quotaCount: 0,
+                },
+              ],
+              ttlMs: AGY_UNSUPPORTED_TTL_MS,
+            };
+          } else if (lastOtherErr !== undefined) {
+            const prev = sourceQuotaCache.get("agy");
+            if (prev && prev.bars.length > 0) {
+              throw lastOtherErr;
             }
+            result = {
+              bars: [],
+              accounts: [
+                {
+                  id: "agy:antigravity",
+                  provider: "google",
+                  source: "agy",
+                  ...(agyInfo.account ? { account: agyInfo.account } : {}),
+                  plan: agyPlan,
+                  status: "no_quota_api",
+                  statusNote: "Antigravity 额度查询暂不可用",
+                  quotaCount: 0,
+                },
+              ],
+              ttlMs: QUOTA_CACHE_MS,
+            };
+          } else {
+            result = {
+              bars: [],
+              accounts: [
+                {
+                  id: "agy:antigravity",
+                  provider: "google",
+                  source: "agy",
+                  ...(agyInfo.account ? { account: agyInfo.account } : {}),
+                  plan: agyPlan,
+                  status: "no_quota_api",
+                  statusNote: "Antigravity 暂未返回实时额度数据",
+                  quotaCount: 0,
+                },
+              ],
+              ttlMs: QUOTA_CACHE_MS,
+            };
           }
           break;
         }
@@ -3276,18 +3730,24 @@ function startSourceRefresh(
           let token: string | undefined;
           let fallbackAccount: string | undefined;
 
-          const ghBin = await resolveQuotaCliBinary("gh", epoch);
+          const ghCandidates = await resolveQuotaCliCandidatesAsync("gh", epoch);
           if (epoch !== quotaCacheEpoch) return [];
-          if (ghBin) {
+          for (const ghBin of ghCandidates) {
+            if (epoch !== quotaCacheEpoch || ac.signal.aborted) return [];
             try {
               const { stdout } = await execFileAsync(ghBin, ["auth", "token"], {
                 timeout: QUOTA_CLI_TIMEOUT_MS,
                 maxBuffer: QUOTA_CLI_MAX_BUFFER_BYTES,
                 signal: ac.signal,
               });
-              token = nonEmptyString(stdout);
+              const parsedToken = nonEmptyString(stdout);
+              if (parsedToken) {
+                token = parsedToken;
+                cacheWorkingQuotaCliBinary("gh", ghBin, epoch);
+                break;
+              }
             } catch {
-              // `gh` installed but not authenticated; try local Copilot token files next.
+              // `gh` installed but not authenticated; try next candidate or local Copilot token files.
             }
           }
           if (!token) {

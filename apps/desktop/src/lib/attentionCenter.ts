@@ -29,6 +29,7 @@ export interface AttentionState {
   items: AttentionItem[];
   peek: AttentionItem | null;
   windowFocused: boolean;
+  dismissSeq: number;
 }
 
 export const ATTENTION_CATEGORY_META: Record<
@@ -45,8 +46,34 @@ const APPROVAL_NOTE_RE = /\b(?:allow|permission|approve|auth|confirm|consent)\b|
 const LONG_TASK_MS = 45_000;
 const PEEK_DURATION_MS = 5_600;
 const DEMO_HOLD_MS = 12_000;
+const INCIDENT_SIGNATURE_SEP = "\u001f";
+const INCIDENT_SIGNATURE_TEXT_LIMIT = 120;
 /** Hard upper bound on per-agent attention tracker Maps so 7x24h churn stays bounded. */
 export const MAX_TRACKED_AGENTS = 2_000;
+/** Session-scoped storage key persisting dismissed incident signatures across page reloads. */
+export const ATTENTION_DISMISSED_STORAGE_KEY = "pocket.attention.dismissed.v1";
+
+type IncidentAttentionCategory = "approval" | "question" | "error";
+
+function isIncidentCategory(category: AttentionCategory | null): category is IncidentAttentionCategory {
+  return category === "approval" || category === "question" || category === "error";
+}
+
+export function attentionIncidentSignature(
+  agent: Pick<Agent, "status" | "statusKind" | "statusSince" | "statusNote" | "errored" | "interaction">,
+  category: AttentionCategory,
+): string {
+  return [
+    category,
+    agent.status,
+    agent.statusKind ?? "",
+    agent.statusSince != null ? String(agent.statusSince) : "",
+    agent.errored ? "1" : "0",
+    agent.interaction?.kind ?? "",
+    (agent.interaction?.prompt ?? "").slice(0, INCIDENT_SIGNATURE_TEXT_LIMIT),
+    (agent.statusNote ?? "").slice(0, INCIDENT_SIGNATURE_TEXT_LIMIT),
+  ].join(INCIDENT_SIGNATURE_SEP);
+}
 
 export function classifyAttentionCategory(
   agent: Pick<Agent, "status" | "statusKind" | "statusNote" | "errored" | "interaction">,
@@ -103,6 +130,7 @@ export interface AttentionTracker {
   prevErrored: Map<string, boolean>;
   prevInteractionKind: Map<string, NonNullable<Agent["interaction"]>["kind"] | undefined>;
   workStartedAt: Map<string, number>;
+  dismissedSigByKey: Map<string, string>;
   demoUntil: number;
 }
 
@@ -113,8 +141,119 @@ export function createAttentionTracker(): AttentionTracker {
     prevErrored: new Map(),
     prevInteractionKind: new Map(),
     workStartedAt: new Map(),
+    dismissedSigByKey: new Map(),
     demoUntil: 0,
   };
+}
+
+function ensureDismissedMap(tracker: AttentionTracker): Map<string, string> {
+  if (!tracker.dismissedSigByKey) {
+    tracker.dismissedSigByKey = new Map();
+  }
+  return tracker.dismissedSigByKey;
+}
+
+function loadPersistedDismissedSigs(
+  storageKey = ATTENTION_DISMISSED_STORAGE_KEY,
+): Map<string, string> {
+  const map = new Map<string, string>();
+  if (typeof sessionStorage === "undefined") return map;
+  try {
+    const raw = sessionStorage.getItem(storageKey);
+    if (!raw) return map;
+    const parsed: unknown = JSON.parse(raw);
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return map;
+    for (const [k, v] of Object.entries(parsed as Record<string, unknown>)) {
+      if (typeof k === "string" && k.length > 0 && typeof v === "string" && v.length > 0) {
+        map.set(k, v);
+        if (map.size >= MAX_TRACKED_AGENTS) break;
+      }
+    }
+  } catch {
+    // Ignore storage quota/security/corrupt JSON errors cleanly.
+  }
+  return map;
+}
+
+function savePersistedDismissedSigs(
+  map: Map<string, string> | undefined,
+  storageKey = ATTENTION_DISMISSED_STORAGE_KEY,
+): void {
+  if (typeof sessionStorage === "undefined") return;
+  try {
+    if (!map || map.size === 0) {
+      sessionStorage.removeItem(storageKey);
+      return;
+    }
+    capTrackedMap(map);
+    const obj: Record<string, string> = {};
+    for (const [k, v] of map.entries()) {
+      obj[k] = v;
+    }
+    sessionStorage.setItem(storageKey, JSON.stringify(obj));
+  } catch {
+    // Ignore storage quota/security errors cleanly.
+  }
+}
+
+export function isAgentAttentionDismissed(
+  tracker: AttentionTracker,
+  agent: Pick<Agent, "key" | "status" | "statusKind" | "statusSince" | "statusNote" | "errored" | "interaction">,
+): boolean {
+  const category = classifyAttentionCategory(agent);
+  if (!isIncidentCategory(category)) return false;
+  const sig = attentionIncidentSignature(agent, category);
+  return tracker.dismissedSigByKey?.get(agent.key) === sig;
+}
+
+export function dismissAttentionInTracker(
+  tracker: AttentionTracker,
+  items: readonly AttentionItem[],
+  id: string,
+  agents?: readonly Agent[],
+): AttentionItem[] {
+  const target = items.find((i) => i.id === id);
+  if (target && agents) {
+    const agent = agents.find((a) => a.key === target.agentKey);
+    if (agent) {
+      const category = classifyAttentionCategory(agent);
+      if (isIncidentCategory(category)) {
+        const dismissed = ensureDismissedMap(tracker);
+        dismissed.delete(agent.key);
+        dismissed.set(agent.key, attentionIncidentSignature(agent, category));
+        capTrackedMap(dismissed);
+      }
+    }
+  }
+  return items.filter((i) => i.id !== id);
+}
+
+export function clearAllAttentionInTracker(
+  tracker: AttentionTracker,
+  items: readonly AttentionItem[],
+  agents: readonly Agent[],
+): AttentionItem[] {
+  const dismissed = ensureDismissedMap(tracker);
+  const byKey = new Map<string, Agent>();
+  for (const a of agents) {
+    byKey.set(a.key, a);
+    const category = classifyAttentionCategory(a);
+    if (isIncidentCategory(category)) {
+      dismissed.delete(a.key);
+      dismissed.set(a.key, attentionIncidentSignature(a, category));
+    }
+  }
+  for (const item of items) {
+    const agent = byKey.get(item.agentKey);
+    if (!agent) continue;
+    const category = classifyAttentionCategory(agent);
+    if (isIncidentCategory(category)) {
+      dismissed.delete(agent.key);
+      dismissed.set(agent.key, attentionIncidentSignature(agent, category));
+    }
+  }
+  capTrackedMap(dismissed);
+  return [];
 }
 
 export interface AttentionSystemAlert {
@@ -183,11 +322,12 @@ export function reconcileAttentionSnapshot(
   const byKey = new Map<string, Agent>();
   for (const a of agents) byKey.set(a.key, a);
 
-  // Evict exited agents from all 4 per-agent tracker Maps on every snapshot so memory stays O(live).
+  // Evict exited agents from all 5 per-agent tracker Maps on every snapshot so memory stays O(live).
   pruneExitedKeys(tracker.prevStatus, byKey);
   pruneExitedKeys(tracker.prevErrored, byKey);
   pruneExitedKeys(tracker.prevInteractionKind, byKey);
   pruneExitedKeys(tracker.workStartedAt, byKey);
+  pruneExitedKeys(tracker.dismissedSigByKey, byKey);
 
   const itemMap = new Map<string, AttentionItem>();
   for (const item of prevItems) {
@@ -230,13 +370,30 @@ export function reconcileAttentionSnapshot(
       tracker.workStartedAt.delete(a.key);
     }
 
+    const category = classifyAttentionCategory(a);
+    let supersededDismissal = false;
+    if (isIncidentCategory(category)) {
+      const sig = attentionIncidentSignature(a, category);
+      const dismissedSig = tracker.dismissedSigByKey?.get(a.key);
+      if (dismissedSig !== undefined) {
+        if (dismissedSig === sig) {
+          itemMap.delete(a.key);
+          continue;
+        }
+        tracker.dismissedSigByKey?.delete(a.key);
+        itemMap.delete(a.key);
+        supersededDismissal = true;
+      }
+    } else {
+      tracker.dismissedSigByKey?.delete(a.key);
+    }
+
     if (a.isShell && !a.errored) continue;
 
-    const category = classifyAttentionCategory(a);
     const viewingNow = windowFocused && focusedKeys.has(a.key);
 
     if (firstSeed) {
-      if (category === "approval" || category === "question" || category === "error") {
+      if (isIncidentCategory(category)) {
         itemMap.set(a.key, {
           id: `${a.key}:${category}`,
           agentKey: a.key,
@@ -269,7 +426,7 @@ export function reconcileAttentionSnapshot(
         deviceId: a.deviceId,
       };
       itemMap.set(a.key, item);
-      if (enteredBlocked && !viewingNow) {
+      if ((enteredBlocked || supersededDismissal) && !viewingNow) {
         chimes.push({ kind: "blocked", elapsedMs: 0 });
         systemAlerts.push({ item, category, elapsedMs: 0 });
         newPeek = item;
@@ -289,7 +446,7 @@ export function reconcileAttentionSnapshot(
         deviceId: a.deviceId,
       };
       itemMap.set(a.key, item);
-      if (enteredError && !viewingNow) {
+      if ((enteredError || supersededDismissal) && !viewingNow) {
         chimes.push({ kind: "blocked", elapsedMs: 0 });
         systemAlerts.push({ item, category: "error", elapsedMs: 0 });
         if (!newPeek) newPeek = item;
@@ -323,6 +480,7 @@ export function reconcileAttentionSnapshot(
   capTrackedMap(tracker.prevErrored);
   capTrackedMap(tracker.prevInteractionKind);
   capTrackedMap(tracker.workStartedAt);
+  capTrackedMap(tracker.dismissedSigByKey);
 
   return {
     items: sortAttentionItems([...itemMap.values()]),
@@ -336,10 +494,48 @@ export const attentionStore = createStore<AttentionState>({
   items: [],
   peek: null,
   windowFocused: typeof document === "undefined" ? true : document.hasFocus(),
+  dismissSeq: 0,
 });
 
 const runtimeTracker = createAttentionTracker();
+for (const [k, v] of loadPersistedDismissedSigs()) {
+  runtimeTracker.dismissedSigByKey.set(k, v);
+}
 let peekTimer: number | null = null;
+
+export function isRuntimeAgentAttentionDismissed(
+  agent: Pick<Agent, "key" | "status" | "statusKind" | "statusSince" | "statusNote" | "errored" | "interaction">,
+): boolean {
+  return isAgentAttentionDismissed(runtimeTracker, agent);
+}
+
+export function resetAttentionRuntimeForTest(opts?: { keepStorage?: boolean }): void {
+  clearPeekTimer();
+  runtimeTracker.seeded = false;
+  runtimeTracker.prevStatus.clear();
+  runtimeTracker.prevErrored.clear();
+  runtimeTracker.prevInteractionKind.clear();
+  runtimeTracker.workStartedAt.clear();
+  runtimeTracker.dismissedSigByKey.clear();
+  runtimeTracker.demoUntil = 0;
+  if (opts?.keepStorage) {
+    for (const [k, v] of loadPersistedDismissedSigs()) {
+      runtimeTracker.dismissedSigByKey.set(k, v);
+    }
+  } else if (typeof sessionStorage !== "undefined") {
+    try {
+      sessionStorage.removeItem(ATTENTION_DISMISSED_STORAGE_KEY);
+    } catch {
+      // Ignore storage errors cleanly.
+    }
+  }
+  attentionStore.set({
+    items: [],
+    peek: null,
+    windowFocused: typeof document === "undefined" ? true : document.hasFocus(),
+    dismissSeq: 0,
+  });
+}
 
 function clearPeekTimer(): void {
   if (peekTimer !== null && typeof window !== "undefined") {
@@ -368,11 +564,15 @@ function soundCategoryFor(category: AttentionCategory): AlertSoundCategory {
 function syncAttentionFromRuntime(): void {
   const live = liveStore.get();
   const all = allAgents(live.agents);
+  if (!live.hasSnapshot && all.length === 0) {
+    return;
+  }
   const byKey = new Map(all.map((a) => [a.key, a] as const));
   const focused = collectFocusedAgentKeys(shellStore.get(), byKey, live.spaces);
   const prevState = attentionStore.get();
   const settings = settingsStore.get();
   const notifOn = settings.notifications;
+  const prevDismissedSize = runtimeTracker.dismissedSigByKey.size;
 
   const result = reconcileAttentionSnapshot(
     runtimeTracker,
@@ -381,6 +581,10 @@ function syncAttentionFromRuntime(): void {
     focused,
     prevState.windowFocused,
   );
+
+  if (runtimeTracker.dismissedSigByKey.size !== prevDismissedSize) {
+    savePersistedDismissedSigs(runtimeTracker.dismissedSigByKey);
+  }
 
   const allowOsBanner = notifOn && (!prevState.windowFocused || !settings.notifySuppressWhenFocused);
   for (const alert of result.systemAlerts) {
@@ -445,17 +649,41 @@ export function dismissAttentionPeek(): void {
 }
 
 export function dismissAttentionItem(id: string): void {
-  attentionStore.set((prev) => ({
-    ...prev,
-    items: prev.items.filter((i) => i.id !== id),
-    peek: prev.peek?.id === id ? null : prev.peek,
-  }));
+  const agents = allAgents(liveStore.get().agents);
+  let clearPeek = false;
+  attentionStore.set((prev) => {
+    const target = prev.items.find((i) => i.id === id);
+    const nextItems = dismissAttentionInTracker(runtimeTracker, prev.items, id, agents);
+    if (!target && prev.peek?.id === id) {
+      dismissAttentionInTracker(runtimeTracker, [prev.peek], id, agents);
+    }
+    const targetAgentKey = target?.agentKey ?? (prev.peek?.id === id ? prev.peek.agentKey : undefined);
+    clearPeek = prev.peek?.id === id || (targetAgentKey !== undefined && prev.peek?.agentKey === targetAgentKey);
+    return {
+      ...prev,
+      items: nextItems,
+      peek: clearPeek ? null : prev.peek,
+      dismissSeq: prev.dismissSeq + 1,
+    };
+  });
+  if (clearPeek) clearPeekTimer();
+  savePersistedDismissedSigs(runtimeTracker.dismissedSigByKey);
 }
 
 export function clearAllAttentionItems(): void {
   runtimeTracker.demoUntil = 0;
   clearPeekTimer();
-  attentionStore.set({ items: [], peek: null });
+  const agents = allAgents(liveStore.get().agents);
+  attentionStore.set((prev) => {
+    clearAllAttentionInTracker(runtimeTracker, prev.items, agents);
+    return {
+      ...prev,
+      items: [],
+      peek: null,
+      dismissSeq: prev.dismissSeq + 1,
+    };
+  });
+  savePersistedDismissedSigs(runtimeTracker.dismissedSigByKey);
 }
 
 /**
@@ -540,6 +768,11 @@ export function triggerDemoAttentionPreview(): void {
 
 export function startAttentionCenter(): () => void {
   void loadSoundCatalog();
+  if (runtimeTracker.dismissedSigByKey.size === 0) {
+    for (const [k, v] of loadPersistedDismissedSigs()) {
+      runtimeTracker.dismissedSigByKey.set(k, v);
+    }
+  }
   syncAttentionFromRuntime();
 
   const unsubLive = liveStore.subscribe(syncAttentionFromRuntime);

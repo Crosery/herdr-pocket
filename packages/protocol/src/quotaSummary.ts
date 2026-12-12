@@ -2553,3 +2553,554 @@ export function filterMultiHostQuotasByHost(
   );
   return aggregateMultiHostQuotas(filtered, opts);
 }
+
+// ---------------------------------------------------------------------------
+// Contextual status-bar single-chip quota selection
+// ---------------------------------------------------------------------------
+
+export interface FocusedQuotaAgentContext {
+  key?: string;
+  harness?: string;
+  model?: string;
+  deviceId?: string;
+  isShell?: boolean;
+}
+
+export interface ContextualStatusQuotaSelection {
+  /** Whether the selected item matched the currently focused agent window. */
+  matchedWindow: boolean;
+  /** Primary live quota provider group to display as the single contextual chip (when live bars exist). */
+  primaryGroup: HostQuotaProviderGroup | null;
+  /** Fallback registered account when the focused window matches an account that has no live quota bars yet (e.g. `agy` needs_cli_upgrade, `omp`/`gemini` no_quota_api, `kimi` expired, `deepseek` balance). */
+  primaryAccount: AggregatedSubscriptionAccount | null;
+  /** Total count of all available subscriptions across all online hosts (live groups + extra non-duplicate accounts). */
+  totalSubscriptions: number;
+  /** Count of hidden/other subscriptions beyond the single displayed chip (`>= 0`). */
+  otherCount: number;
+  /** Worst alert severity among hidden (non-primary) live groups, so the expand pill can surface an unobtrusive alert dot and never miss a critical/exhausted alert on another provider. */
+  hiddenAlertSeverity: QuotaAlertSeverity | null;
+}
+
+const CONTEXTUAL_DIRECT_HARNESS_PROVIDER: Readonly<Record<string, string>> = {
+  copilot: "copilot",
+  kimi: "kimi",
+  minimax: "minimax",
+  deepseek: "deepseek",
+  dsh: "deepseek",
+  openrouter: "openrouter",
+  cursor: "cursor",
+  opencode: "opencode",
+  qwen: "qwen",
+  zhipu: "zhipu",
+  zcode: "zhipu",
+  mimo: "mimo",
+  mimocode: "mimo",
+  grok: "grok",
+};
+
+const SUBSCRIPTION_ACCOUNT_FALLBACK_STATUS_RANK = 99;
+const CONTEXTUAL_RANK_MATCH = 0;
+const CONTEXTUAL_RANK_OTHER = 1;
+const CONTEXTUAL_RANK_UNSET = 2;
+
+function isAgyProviderGroup(group: HostQuotaProviderGroup): boolean {
+  const idLow = (group.id ?? "").trim().toLowerCase();
+  const sourceLow = normalizeSourceKey(group.source);
+  return (
+    idLow === "agy" ||
+    idLow.startsWith("agy:") ||
+    sourceLow === "agy" ||
+    sourceLow === "antigravity"
+  );
+}
+
+function isAgySubscriptionAccount(account: AggregatedSubscriptionAccount): boolean {
+  const sourceLow = normalizeSourceKey(account.source);
+  const providerLow = (account.provider ?? "").trim().toLowerCase();
+  return (
+    sourceLow === "agy" ||
+    sourceLow === "antigravity" ||
+    providerLow === "antigravity" ||
+    providerLow === "google-antigravity" ||
+    providerLow === "agy" ||
+    providerLow.includes("antigravity")
+  );
+}
+
+function groupMatchesDeviceId(group: HostQuotaProviderGroup, deviceId: string): boolean {
+  if (!deviceId) return false;
+  if (group.hostId === deviceId) return true;
+  if (Array.isArray(group.bars) && group.bars.some((b) => b.hostId === deviceId)) return true;
+  if (Array.isArray(group.hostNames) && group.hostNames.includes(deviceId)) return true;
+  return false;
+}
+
+function accountMatchesDeviceId(account: AggregatedSubscriptionAccount, deviceId: string): boolean {
+  if (!deviceId) return false;
+  if (account.hostId === deviceId) return true;
+  if (Array.isArray(account.hostIds) && account.hostIds.includes(deviceId)) return true;
+  if (Array.isArray(account.hostNames) && account.hostNames.includes(deviceId)) return true;
+  return false;
+}
+
+function groupStatusBarPriority(group: HostQuotaProviderGroup): number {
+  const rawId = (group.id ?? "").trim().toLowerCase();
+  const colonIdx = rawId.indexOf(":");
+  const baseId = colonIdx >= 0 ? rawId.slice(0, colonIdx) : rawId;
+  if (baseId && Object.hasOwn(STATUS_BAR_GROUP_PRIORITY, baseId)) {
+    return STATUS_BAR_GROUP_PRIORITY[baseId]!;
+  }
+  if (group.providerKey && Object.hasOwn(STATUS_BAR_GROUP_PRIORITY, group.providerKey)) {
+    return STATUS_BAR_GROUP_PRIORITY[group.providerKey]!;
+  }
+  return STATUS_BAR_GROUP_FALLBACK_PRIORITY;
+}
+
+function isAccountRepresentedByGroup(
+  account: AggregatedSubscriptionAccount,
+  group: HostQuotaProviderGroup,
+): boolean {
+  const accIsAgy = isAgySubscriptionAccount(account);
+  const grpIsAgy = isAgyProviderGroup(group);
+  if (accIsAgy !== grpIsAgy) return false;
+
+  const accProvider = account.providerKey || normalizeQuotaProviderKey(account.provider);
+  const grpProvider = group.providerKey || normalizeQuotaProviderKey(group.id);
+  if (!accIsAgy && accProvider !== grpProvider) return false;
+
+  const accLabel = account.account?.trim().toLowerCase() ?? "";
+  const grpLabel = group.account?.trim().toLowerCase() ?? "";
+  if (accLabel && grpLabel) {
+    return accLabel === grpLabel;
+  }
+
+  const accSource = normalizeSourceKey(account.source);
+  const grpSource = normalizeSourceKey(group.source);
+  if (accSource && grpSource && accSource !== grpSource) {
+    const equivalentPair =
+      (accProvider === "openai" &&
+        ((accSource === "codex" && grpSource === "openai") ||
+          (accSource === "openai" && grpSource === "codex"))) ||
+      (accProvider === "google" &&
+        !accIsAgy &&
+        ((accSource === "gemini" && grpSource === "google") ||
+          (accSource === "google" && grpSource === "gemini")));
+    if (!equivalentPair) return false;
+  }
+
+  const accHostIds = Array.isArray(account.hostIds)
+    ? account.hostIds.filter((id): id is string => typeof id === "string" && id.length > 0)
+    : account.hostId
+      ? [account.hostId]
+      : [];
+  const grpHostIds = new Set<string>();
+  if (group.hostId) grpHostIds.add(group.hostId);
+  if (Array.isArray(group.bars)) {
+    for (const b of group.bars) {
+      if (b.hostId) grpHostIds.add(b.hostId);
+    }
+  }
+  if (accHostIds.length > 0 && grpHostIds.size > 0) {
+    const sharesHostId = accHostIds.some((id) => grpHostIds.has(id));
+    if (!sharesHostId) {
+      const grpNames = new Set(group.hostNames ?? []);
+      const sharesHostName = (account.hostNames ?? []).some((n) => grpNames.has(n));
+      if (!sharesHostName) return false;
+    }
+  }
+
+  return true;
+}
+
+function pickBestMatchingGroup(
+  groups: readonly HostQuotaProviderGroup[],
+  predicate: (g: HostQuotaProviderGroup) => boolean,
+  deviceId: string,
+  preferSource?: string,
+): HostQuotaProviderGroup | null {
+  let best: HostQuotaProviderGroup | null = null;
+  let bestDeviceRank = CONTEXTUAL_RANK_UNSET;
+  let bestSourceRank = CONTEXTUAL_RANK_UNSET;
+  for (const g of groups) {
+    if (!predicate(g)) continue;
+    const deviceRank =
+      deviceId && groupMatchesDeviceId(g, deviceId) ? CONTEXTUAL_RANK_MATCH : CONTEXTUAL_RANK_OTHER;
+    const sourceRank =
+      preferSource && normalizeSourceKey(g.source) === preferSource
+        ? CONTEXTUAL_RANK_MATCH
+        : CONTEXTUAL_RANK_OTHER;
+    if (
+      !best ||
+      deviceRank < bestDeviceRank ||
+      (deviceRank === bestDeviceRank && sourceRank < bestSourceRank)
+    ) {
+      best = g;
+      bestDeviceRank = deviceRank;
+      bestSourceRank = sourceRank;
+    }
+  }
+  return best;
+}
+
+function pickBestMatchingAccount(
+  accounts: readonly AggregatedSubscriptionAccount[],
+  predicate: (a: AggregatedSubscriptionAccount) => boolean,
+  deviceId: string,
+  preferSource?: string,
+): AggregatedSubscriptionAccount | null {
+  let best: AggregatedSubscriptionAccount | null = null;
+  let bestDeviceRank = CONTEXTUAL_RANK_UNSET;
+  let bestSourceRank = CONTEXTUAL_RANK_UNSET;
+  let bestStatusRank = Number.MAX_SAFE_INTEGER;
+  for (const a of accounts) {
+    if (!predicate(a)) continue;
+    const deviceRank =
+      deviceId && accountMatchesDeviceId(a, deviceId)
+        ? CONTEXTUAL_RANK_MATCH
+        : CONTEXTUAL_RANK_OTHER;
+    const sourceRank =
+      preferSource && normalizeSourceKey(a.source) === preferSource
+        ? CONTEXTUAL_RANK_MATCH
+        : CONTEXTUAL_RANK_OTHER;
+    const statusRank =
+      SUBSCRIPTION_ACCOUNT_STATUS_RANK[a.status] ?? SUBSCRIPTION_ACCOUNT_FALLBACK_STATUS_RANK;
+    if (
+      !best ||
+      deviceRank < bestDeviceRank ||
+      (deviceRank === bestDeviceRank && sourceRank < bestSourceRank) ||
+      (deviceRank === bestDeviceRank &&
+        sourceRank === bestSourceRank &&
+        statusRank < bestStatusRank)
+    ) {
+      best = a;
+      bestDeviceRank = deviceRank;
+      bestSourceRank = sourceRank;
+      bestStatusRank = statusRank;
+    }
+  }
+  return best;
+}
+
+function pickBestAccountByStatus(
+  accounts: readonly AggregatedSubscriptionAccount[],
+  deviceId: string,
+): AggregatedSubscriptionAccount | null {
+  let best: AggregatedSubscriptionAccount | null = null;
+  let bestStatusRank = Number.MAX_SAFE_INTEGER;
+  let bestDeviceRank = CONTEXTUAL_RANK_UNSET;
+  for (const a of accounts) {
+    const statusRank =
+      SUBSCRIPTION_ACCOUNT_STATUS_RANK[a.status] ?? SUBSCRIPTION_ACCOUNT_FALLBACK_STATUS_RANK;
+    const deviceRank =
+      deviceId && accountMatchesDeviceId(a, deviceId)
+        ? CONTEXTUAL_RANK_MATCH
+        : CONTEXTUAL_RANK_OTHER;
+    if (
+      !best ||
+      statusRank < bestStatusRank ||
+      (statusRank === bestStatusRank && deviceRank < bestDeviceRank)
+    ) {
+      best = a;
+      bestStatusRank = statusRank;
+      bestDeviceRank = deviceRank;
+    }
+  }
+  return best;
+}
+
+function resolveDirectHarnessProvider(canonicalHarness: string): string | undefined {
+  if (!canonicalHarness) return undefined;
+  if (Object.hasOwn(CONTEXTUAL_DIRECT_HARNESS_PROVIDER, canonicalHarness)) {
+    return CONTEXTUAL_DIRECT_HARNESS_PROVIDER[canonicalHarness];
+  }
+  const normalized = normalizeQuotaProviderKey(canonicalHarness);
+  if (
+    normalized &&
+    normalized !== "google" &&
+    normalized !== "claude" &&
+    normalized !== "openai" &&
+    Object.hasOwn(PROVIDER_TITLES, normalized)
+  ) {
+    return normalized;
+  }
+  return undefined;
+}
+
+/**
+ * Pure deterministic selector for the contextual single-chip bottom status quota bar.
+ *
+ * Matches the currently focused non-shell agent window to its corresponding live provider group
+ * (or registered subscription account when no live quota bars exist yet), falling back cleanly to
+ * the highest-severity alerting group or device/priority-ordered subscription when no agent matches.
+ * Also reports total unique subscriptions across online hosts and the worst hidden alert severity
+ * so background alerts are never missed. Zero magic time windows.
+ */
+export function selectContextualStatusQuota(input: {
+  groups: readonly HostQuotaProviderGroup[];
+  accounts?: readonly AggregatedSubscriptionAccount[];
+  focusedAgent?: FocusedQuotaAgentContext | null;
+}): ContextualStatusQuotaSelection {
+  const groups: readonly HostQuotaProviderGroup[] = Array.isArray(input?.groups)
+    ? input.groups
+    : [];
+  const accounts: readonly AggregatedSubscriptionAccount[] = Array.isArray(input?.accounts)
+    ? input.accounts
+    : [];
+  const focusedAgent = input?.focusedAgent ?? null;
+  const deviceId = typeof focusedAgent?.deviceId === "string" ? focusedAgent.deviceId.trim() : "";
+
+  const extraAccounts = accounts.filter(
+    (acc) => !groups.some((grp) => isAccountRepresentedByGroup(acc, grp)),
+  );
+  const totalSubscriptions = groups.length + extraAccounts.length;
+
+  let matchedGroup: HostQuotaProviderGroup | null = null;
+  let matchedAccount: AggregatedSubscriptionAccount | null = null;
+
+  if (focusedAgent && !focusedAgent.isShell) {
+    const rawHarness =
+      typeof focusedAgent.harness === "string" ? focusedAgent.harness.trim().toLowerCase() : "";
+    const h = canonicalUnifloHarnessId(focusedAgent.harness) || rawHarness;
+    const directProvider = resolveDirectHarnessProvider(h);
+
+    if (h === "antigravity" || h === "agy") {
+      matchedGroup = pickBestMatchingGroup(groups, isAgyProviderGroup, deviceId, "agy");
+      if (!matchedGroup) {
+        matchedAccount = pickBestMatchingAccount(accounts, isAgySubscriptionAccount, deviceId, "agy");
+      }
+    } else if (h === "codex") {
+      matchedGroup = pickBestMatchingGroup(
+        groups,
+        (g) => !isAgyProviderGroup(g) && g.providerKey === "openai",
+        deviceId,
+        "codex",
+      );
+      if (!matchedGroup) {
+        matchedAccount = pickBestMatchingAccount(
+          accounts,
+          (a) =>
+            !isAgySubscriptionAccount(a) &&
+            (a.providerKey === "openai" ||
+              normalizeSourceKey(a.source) === "codex" ||
+              normalizeQuotaProviderKey(a.provider) === "openai"),
+          deviceId,
+          "codex",
+        );
+      }
+    } else if (h === "claude" || h === "claude-code") {
+      matchedGroup = pickBestMatchingGroup(
+        groups,
+        (g) => !isAgyProviderGroup(g) && g.providerKey === "claude",
+        deviceId,
+        "claude",
+      );
+      if (!matchedGroup) {
+        matchedAccount = pickBestMatchingAccount(
+          accounts,
+          (a) =>
+            !isAgySubscriptionAccount(a) &&
+            (a.providerKey === "claude" ||
+              normalizeSourceKey(a.source) === "claude" ||
+              normalizeQuotaProviderKey(a.provider) === "claude"),
+          deviceId,
+          "claude",
+        );
+      }
+    } else if (h === "gemini" || h === "gemini-cli") {
+      matchedGroup = pickBestMatchingGroup(
+        groups,
+        (g) => !isAgyProviderGroup(g) && g.providerKey === "google",
+        deviceId,
+        "gemini",
+      );
+      if (!matchedGroup) {
+        matchedAccount = pickBestMatchingAccount(
+          accounts,
+          (a) =>
+            !isAgySubscriptionAccount(a) &&
+            (a.providerKey === "google" ||
+              normalizeSourceKey(a.source) === "gemini" ||
+              normalizeQuotaProviderKey(a.provider) === "google"),
+          deviceId,
+          "gemini",
+        );
+      }
+    } else if (directProvider) {
+      matchedGroup = pickBestMatchingGroup(
+        groups,
+        (g) =>
+          !isAgyProviderGroup(g) &&
+          (g.providerKey === directProvider || normalizeQuotaProviderKey(g.id) === directProvider),
+        deviceId,
+        directProvider,
+      );
+      if (!matchedGroup) {
+        matchedAccount = pickBestMatchingAccount(
+          accounts,
+          (a) =>
+            !isAgySubscriptionAccount(a) &&
+            (a.providerKey === directProvider ||
+              normalizeQuotaProviderKey(a.provider) === directProvider ||
+              normalizeSourceKey(a.source) === directProvider),
+          deviceId,
+          directProvider,
+        );
+      }
+    } else {
+      // `omp` / `pi` / generic harness: infer provider from model first, then fall back to matching `source === h`.
+      const modelRaw = typeof focusedAgent.model === "string" ? focusedAgent.model.trim() : "";
+      if (modelRaw) {
+        const modelInfo = detectModelQuotaProvider(modelRaw);
+        const resolvedProviders = resolveQuotaProvidersForAgent(h || undefined, modelRaw);
+        const candidateProviders: string[] = [];
+        const pushProvider = (p?: string | null) => {
+          if (p && !candidateProviders.includes(p)) candidateProviders.push(p);
+        };
+        for (const p of resolvedProviders) pushProvider(p);
+        pushProvider(modelInfo.provider);
+
+        if (modelInfo.isAntigravityPrefixed) {
+          matchedGroup = pickBestMatchingGroup(groups, isAgyProviderGroup, deviceId, "agy");
+        }
+        if (!matchedGroup) {
+          for (const targetProvider of candidateProviders) {
+            const found = pickBestMatchingGroup(
+              groups,
+              (g) =>
+                !isAgyProviderGroup(g) &&
+                (g.providerKey === targetProvider ||
+                  normalizeQuotaProviderKey(g.id) === targetProvider),
+              deviceId,
+            );
+            if (found) {
+              matchedGroup = found;
+              break;
+            }
+          }
+        }
+        if (!matchedGroup && modelInfo.isAntigravityPrefixed) {
+          matchedAccount = pickBestMatchingAccount(
+            accounts,
+            isAgySubscriptionAccount,
+            deviceId,
+            "agy",
+          );
+        }
+        if (!matchedGroup && !matchedAccount) {
+          for (const targetProvider of candidateProviders) {
+            const found = pickBestMatchingAccount(
+              accounts,
+              (a) =>
+                !isAgySubscriptionAccount(a) &&
+                (a.providerKey === targetProvider ||
+                  normalizeQuotaProviderKey(a.provider) === targetProvider),
+              deviceId,
+              h || undefined,
+            );
+            if (found) {
+              matchedAccount = found;
+              break;
+            }
+          }
+        }
+      }
+
+      if (!matchedGroup && !matchedAccount && h) {
+        matchedGroup = pickBestMatchingGroup(
+          groups,
+          (g) => normalizeSourceKey(g.source) === h,
+          deviceId,
+          h,
+        );
+        if (!matchedGroup) {
+          const sourceAccount = pickBestMatchingAccount(
+            accounts,
+            (a) => normalizeSourceKey(a.source) === h,
+            deviceId,
+            h,
+          );
+          if (sourceAccount) {
+            const repGroup = pickBestMatchingGroup(
+              groups,
+              (g) => isAccountRepresentedByGroup(sourceAccount, g),
+              deviceId,
+            );
+            if (repGroup) {
+              matchedGroup = repGroup;
+            } else {
+              matchedAccount = sourceAccount;
+            }
+          }
+        }
+      }
+    }
+  }
+
+  let matchedWindow = false;
+  let primaryGroup: HostQuotaProviderGroup | null = null;
+  let primaryAccount: AggregatedSubscriptionAccount | null = null;
+
+  if (matchedGroup) {
+    matchedWindow = true;
+    primaryGroup = matchedGroup;
+  } else if (matchedAccount) {
+    matchedWindow = true;
+    primaryAccount = matchedAccount;
+  } else if (groups.length > 0) {
+    const alerting = groups
+      .map((group, index) => ({ group, index }))
+      .filter((entry) => entry.group.alertSeverity !== null);
+    if (alerting.length > 0) {
+      alerting.sort((a, b) => {
+        const sevDiff =
+          ALERT_SEVERITY_RANK[a.group.alertSeverity!] -
+          ALERT_SEVERITY_RANK[b.group.alertSeverity!];
+        if (sevDiff !== 0) return sevDiff;
+        if (a.group.minRemainPct !== b.group.minRemainPct) {
+          return a.group.minRemainPct - b.group.minRemainPct;
+        }
+        const devA =
+          deviceId && groupMatchesDeviceId(a.group, deviceId)
+            ? CONTEXTUAL_RANK_MATCH
+            : CONTEXTUAL_RANK_OTHER;
+        const devB =
+          deviceId && groupMatchesDeviceId(b.group, deviceId)
+            ? CONTEXTUAL_RANK_MATCH
+            : CONTEXTUAL_RANK_OTHER;
+        if (devA !== devB) return devA - devB;
+        const priDiff = groupStatusBarPriority(a.group) - groupStatusBarPriority(b.group);
+        if (priDiff !== 0) return priDiff;
+        return a.index - b.index;
+      });
+      primaryGroup = alerting[0]!.group;
+    } else if (deviceId) {
+      primaryGroup = groups.find((g) => groupMatchesDeviceId(g, deviceId)) ?? groups[0]!;
+    } else {
+      primaryGroup = groups[0]!;
+    }
+  } else if (accounts.length > 0) {
+    primaryAccount = pickBestAccountByStatus(accounts, deviceId);
+  }
+
+  const displayedCount = primaryGroup || primaryAccount ? 1 : 0;
+  const baseOtherCount = Math.max(0, totalSubscriptions - displayedCount);
+  const otherCount =
+    primaryGroup && groups.length > 1
+      ? Math.max(baseOtherCount, groups.length - 1)
+      : baseOtherCount;
+
+  let hiddenAlertSeverity: QuotaAlertSeverity | null = null;
+  for (const g of groups) {
+    if (primaryGroup && g.id === primaryGroup.id) continue;
+    hiddenAlertSeverity = worstAlertSeverity(hiddenAlertSeverity, g.alertSeverity);
+  }
+
+  return {
+    matchedWindow,
+    primaryGroup,
+    primaryAccount,
+    totalSubscriptions,
+    otherCount,
+    hiddenAlertSeverity,
+  };
+}

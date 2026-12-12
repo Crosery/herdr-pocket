@@ -13,7 +13,11 @@ import { AlertTriangle, ChevronDown, ChevronRight, Gauge, RefreshCw, Settings, X
 import {
   QUOTA_ALERT_THRESHOLD_OPTIONS,
   filterMultiHostQuotasByHost,
+  selectContextualStatusQuota,
   type AggregatedMultiHostQuotas,
+  type AggregatedSubscriptionAccount,
+  type ContextualStatusQuotaSelection,
+  type FocusedQuotaAgentContext,
   type HostQuotaGroupBar,
   type HostQuotaProviderGroup,
   type HostSubscriptionAccountStatus,
@@ -76,6 +80,8 @@ const QUOTA_CHIP_ESTIMATED_WIDTH_PX = 152;
 const QUOTA_OVERFLOW_PILL_WIDTH_PX = 40;
 const QUOTA_CHIP_GAP_PX = 6;
 const QUOTA_STRIP_SAFETY_PAD_PX = 4;
+/** Strip width threshold (px) below which the expand pill compacts from `全部 N` to `+N`. */
+const QUOTA_EXPAND_COMPACT_WIDTH_PX = 240;
 const RESIZE_EPSILON_PX = 2;
 
 const BAR_TONE_BAD_BELOW_PCT = 20;
@@ -460,6 +466,130 @@ function isAttentionAccountStatus(status: HostSubscriptionAccountStatus): boolea
   return status === "expired" || status === "needs_cli_upgrade" || status === "error";
 }
 
+const ACCOUNT_CHIP_SHORT_LABELS: Readonly<Record<string, string>> = {
+  google: "Gemini",
+  claude: "Claude",
+  openai: "Codex",
+  copilot: "Copilot",
+  deepseek: "DeepSeek",
+  qwen: "Qwen",
+  kimi: "Kimi",
+  minimax: "MiniMax",
+  zhipu: "Zhipu",
+  mimo: "MiMo",
+  grok: "Grok",
+  openrouter: "OpenRouter",
+  opencode: "OpenCode",
+  cursor: "Cursor",
+};
+
+function resolveAccountChipShortLabel(acc: AggregatedSubscriptionAccount): string {
+  const src = (acc.source ?? "").trim().toLowerCase();
+  const prov = (acc.provider ?? "").trim().toLowerCase();
+  if (src === "agy" || src === "antigravity" || prov.includes("antigravity")) {
+    return "AGY";
+  }
+  if (acc.providerKey && Object.hasOwn(ACCOUNT_CHIP_SHORT_LABELS, acc.providerKey)) {
+    return ACCOUNT_CHIP_SHORT_LABELS[acc.providerKey]!;
+  }
+  return acc.providerTitle;
+}
+
+function resolveAccountChipStatusText(acc: AggregatedSubscriptionAccount): string {
+  if (acc.status === "needs_cli_upgrade") return "需升级";
+  if (acc.status === "expired") return "已过期";
+  if (acc.status === "error") return "异常";
+  if (acc.balanceText) return acc.balanceText;
+  return "已登记";
+}
+
+function resolveAccountChipTone(acc: AggregatedSubscriptionAccount): InlineQuotaTone {
+  if (acc.status === "expired" || acc.status === "error") return "bad";
+  if (acc.status === "needs_cli_upgrade") return "warn";
+  return "ok";
+}
+
+function resolveWorstAccountsTone(
+  accounts: readonly AggregatedSubscriptionAccount[],
+): InlineQuotaTone {
+  let worst: InlineQuotaTone = "ok";
+  for (const acc of accounts) {
+    const tone = resolveAccountChipTone(acc);
+    if (TONE_RANK[tone] > TONE_RANK[worst]) {
+      worst = tone;
+    }
+  }
+  return worst;
+}
+
+function isAgyGroup(group: HostQuotaProviderGroup): boolean {
+  const idLow = (group.id ?? "").trim().toLowerCase();
+  const sourceLow = (group.source ?? "").trim().toLowerCase();
+  return (
+    idLow === "agy" ||
+    idLow.startsWith("agy:") ||
+    sourceLow === "agy" ||
+    sourceLow === "antigravity"
+  );
+}
+
+function findMatchingContextualGroupId(
+  filteredGroups: readonly HostQuotaProviderGroup[],
+  target: HostQuotaProviderGroup | null,
+  selectedHostId: string,
+  selectedHostName: string,
+): string | null {
+  if (!target || filteredGroups.length === 0) return null;
+  if (selectedHostId === "all") {
+    return filteredGroups.some((g) => g.id === target.id) ? target.id : null;
+  }
+  const targetOnSelectedHost =
+    target.hostId === selectedHostId ||
+    target.bars.some((b) => b.hostId === selectedHostId) ||
+    (selectedHostName !== "" && (target.hostNames?.includes(selectedHostName) ?? false));
+  if (!targetOnSelectedHost) return null;
+
+  const exact = filteredGroups.find((g) => g.id === target.id);
+  if (exact) return exact.id;
+
+  const targetIsAgy = isAgyGroup(target);
+  const targetAcct = (target.account ?? "").trim().toLowerCase();
+  const byAccount = filteredGroups.find(
+    (g) =>
+      isAgyGroup(g) === targetIsAgy &&
+      g.providerKey === target.providerKey &&
+      targetAcct !== "" &&
+      (g.account ?? "").trim().toLowerCase() === targetAcct,
+  );
+  if (byAccount) return byAccount.id;
+
+  const byProvider = filteredGroups.find(
+    (g) => isAgyGroup(g) === targetIsAgy && g.providerKey === target.providerKey,
+  );
+  return byProvider?.id ?? null;
+}
+
+function findMatchingContextualAccountIndex(
+  accounts: readonly AggregatedSubscriptionAccount[],
+  target: AggregatedSubscriptionAccount | null,
+): number {
+  if (!target || accounts.length === 0) return -1;
+  const exactIdx = accounts.findIndex(
+    (acc) =>
+      acc.id === target.id &&
+      acc.source === target.source &&
+      acc.providerKey === target.providerKey &&
+      (acc.account ?? "") === (target.account ?? ""),
+  );
+  if (exactIdx >= 0) return exactIdx;
+  return accounts.findIndex(
+    (acc) =>
+      acc.source === target.source &&
+      acc.providerKey === target.providerKey &&
+      (acc.account ?? "") === (target.account ?? ""),
+  );
+}
+
 const THRESHOLD_SELECT_OPTIONS = QUOTA_ALERT_THRESHOLD_OPTIONS.map((pct) => ({
   value: String(pct),
   label: `剩 ${pct}%`,
@@ -469,6 +599,7 @@ interface QuotaOverviewPopoverProps {
   hosts: readonly HostQuotaTarget[];
   multiHostInputs: readonly MultiHostQuotaInput[];
   aggregated: AggregatedMultiHostQuotas;
+  selection: ContextualStatusQuotaSelection;
   anchorEl: HTMLElement | null;
   stripEl: HTMLElement | null;
   stripWidth: number;
@@ -485,6 +616,7 @@ function QuotaOverviewPopover({
   hosts,
   multiHostInputs,
   aggregated,
+  selection,
   anchorEl,
   stripEl,
   stripWidth,
@@ -513,6 +645,67 @@ function QuotaOverviewPopover({
       warnRemainingPct,
     });
   }, [aggregated, effectiveSelectedHostId, multiHostInputs, warnRemainingPct]);
+
+  const effectiveSelectedHostName = useMemo(() => {
+    if (effectiveSelectedHostId === "all") return "";
+    const match = hosts.find((h) => h.id === effectiveSelectedHostId);
+    return match?.name || match?.id || "";
+  }, [effectiveSelectedHostId, hosts]);
+
+  const matchedContextualGroupId = useMemo(
+    () =>
+      selection.matchedWindow && selection.primaryGroup
+        ? findMatchingContextualGroupId(
+            filtered.groups,
+            selection.primaryGroup,
+            effectiveSelectedHostId,
+            effectiveSelectedHostName,
+          )
+        : null,
+    [
+      effectiveSelectedHostId,
+      effectiveSelectedHostName,
+      filtered.groups,
+      selection.matchedWindow,
+      selection.primaryGroup,
+    ],
+  );
+
+  const orderedGroups = useMemo(() => {
+    if (!matchedContextualGroupId) return filtered.groups;
+    const idx = filtered.groups.findIndex((g) => g.id === matchedContextualGroupId);
+    if (idx <= 0) return filtered.groups;
+    return [
+      filtered.groups[idx]!,
+      ...filtered.groups.slice(0, idx),
+      ...filtered.groups.slice(idx + 1),
+    ];
+  }, [filtered.groups, matchedContextualGroupId]);
+
+  const matchedContextualAccountIdx = useMemo(
+    () =>
+      selection.matchedWindow && !selection.primaryGroup && selection.primaryAccount
+        ? findMatchingContextualAccountIndex(filtered.accounts, selection.primaryAccount)
+        : -1,
+    [
+      filtered.accounts,
+      selection.matchedWindow,
+      selection.primaryAccount,
+      selection.primaryGroup,
+    ],
+  );
+
+  const orderedAccounts = useMemo(() => {
+    if (matchedContextualAccountIdx <= 0) return filtered.accounts;
+    return [
+      filtered.accounts[matchedContextualAccountIdx]!,
+      ...filtered.accounts.slice(0, matchedContextualAccountIdx),
+      ...filtered.accounts.slice(matchedContextualAccountIdx + 1),
+    ];
+  }, [filtered.accounts, matchedContextualAccountIdx]);
+
+  const primarySelectionAnchorKey =
+    selection.primaryGroup?.id ?? selection.primaryAccount?.providerKey ?? null;
 
   const measurePlacement = useCallback((): QuotaPopoverPlacement | null => {
     if (typeof window === "undefined") return null;
@@ -590,7 +783,7 @@ function QuotaOverviewPopover({
       window.removeEventListener("scroll", update, true);
       ro?.disconnect();
     };
-  }, [measurePlacement, stripEl, stripWidth, focusedGroupId, groupCount]);
+  }, [measurePlacement, stripEl, stripWidth, focusedGroupId, groupCount, primarySelectionAnchorKey]);
 
   useEffect(() => {
     overlayStore.set((p) => ({ open: p.open + 1 }));
@@ -666,14 +859,16 @@ function QuotaOverviewPopover({
   if (typeof document === "undefined" || !placement) return null;
 
   const isMultiHost = hosts.length > 1;
-  const groups = filtered.groups;
+  const groups = orderedGroups;
   const alerts = filtered.alerts;
-  const accounts = filtered.accounts;
+  const accounts = orderedAccounts;
+  const hasContextualAccount = matchedContextualAccountIdx >= 0;
   const displayUpdatedAt = filtered.updatedAt > 0 ? filtered.updatedAt : updatedAt;
   const topAlert = alerts[0] ?? null;
   const topPaceHint = topAlert?.pace?.projectedExhaustText || topAlert?.pace?.label || "";
   const accountsExpanded =
-    accountsExpandedOverride ?? (filtered.bars.length === 0 && accounts.length > 0);
+    accountsExpandedOverride ??
+    (hasContextualAccount || (filtered.bars.length === 0 && accounts.length > 0));
   const attentionAccountCount = accounts.reduce(
     (sum, acc) => sum + (isAttentionAccountStatus(acc.status) ? 1 : 0),
     0,
@@ -829,103 +1024,111 @@ function QuotaOverviewPopover({
           <>
             {groups.length > 0 ? (
               <div className="qov-cards">
-                {groups.map((group) => (
-                  <section
-                    key={group.id}
-                    className={`qov-card${group.alertSeverity ? ` alert-${group.alertSeverity}` : ""}${focusedGroupId === group.id ? " is-focused" : ""}`}
-                    data-testid="qov-provider-card"
-                    data-provider={group.id}
-                  >
-                    <div className="qov-card-head">
-                      <div className="qov-card-brand">
-                        <ModelBrandIcon provider={group.brandProvider} label={group.title} size={15} />
-                        <span className="qov-card-title truncate">{group.title}</span>
-                      </div>
-                      <div className="qov-card-badges">
-                        {isMultiHost && group.hostNames && group.hostNames.length > 0 ? (
-                          <span
-                            className="qov-host-pill-mini truncate"
-                            title={group.hostNames.join(" · ")}
-                          >
-                            {group.hostNames.join(" · ")}
-                          </span>
-                        ) : null}
-                        {group.account ? (
-                          <span className="qov-meta-pill mono truncate" title={group.account}>
-                            {group.account}
-                          </span>
-                        ) : null}
-                        {group.source ? (
-                          <span className="qov-source-pill mono">{group.source}</span>
-                        ) : null}
-                      </div>
-                    </div>
-
-                    <div className="qov-bar-list">
-                      {group.bars.map((bar, idx) => {
-                        const barTone = resolveBarTone(bar);
-                        const winLabel = formatOverviewWindowLabel(bar.label);
-                        const resetLabel = formatResetCountdownText(bar.resetText);
-                        const fillWidth = bar.usedPct > 0 ? Math.max(2, Math.min(100, bar.usedPct)) : 0;
-                        return (
-                          <div key={`${group.id}-${bar.label}-${idx}`} className="qov-bar-item">
-                            <div className="qov-bar-top">
-                              <span className="qov-bar-win truncate">{winLabel}</span>
-                              <span className="qov-bar-top-right mono num">
-                                <span className={`qov-bar-remain tone-${barTone}`}>
-                                  剩 {bar.remainText}
-                                </span>
-                                {resetLabel ? <span className="qov-bar-reset">· {resetLabel}</span> : null}
-                              </span>
-                            </div>
-
-                            <div
-                              className="qov-bar-track"
-                              title={
-                                bar.pace
-                                  ? `已用 ${fmtPctClean(bar.usedPct)} · 时间进度 ${fmtPctClean(bar.pace.elapsedPct)} · ${bar.pace.label}`
-                                  : `已用 ${fmtPctClean(bar.usedPct)} · 剩余 ${bar.remainText}`
-                              }
+                {groups.map((group) => {
+                  const isContextualCard =
+                    matchedContextualGroupId !== null && group.id === matchedContextualGroupId;
+                  return (
+                    <section
+                      key={group.id}
+                      className={`qov-card${group.alertSeverity ? ` alert-${group.alertSeverity}` : ""}${focusedGroupId === group.id ? " is-focused" : ""}${isContextualCard ? " is-contextual" : ""}`}
+                      data-testid="qov-provider-card"
+                      data-provider={group.id}
+                      data-contextual={isContextualCard ? "true" : undefined}
+                    >
+                      <div className="qov-card-head">
+                        <div className="qov-card-brand">
+                          <ModelBrandIcon provider={group.brandProvider} label={group.title} size={15} />
+                          <span className="qov-card-title truncate">{group.title}</span>
+                          {isContextualCard ? (
+                            <span className="qov-current-badge">当前窗口</span>
+                          ) : null}
+                        </div>
+                        <div className="qov-card-badges">
+                          {isMultiHost && group.hostNames && group.hostNames.length > 0 ? (
+                            <span
+                              className="qov-host-pill-mini truncate"
+                              title={group.hostNames.join(" · ")}
                             >
-                              <div className="qov-bar-fill-clip">
-                                <span
-                                  className={`qov-bar-fill tone-${barTone}`}
-                                  style={{ width: `${fillWidth}%` }}
-                                />
-                              </div>
-                              {bar.pace ? (
-                                <span
-                                  className={`qov-pace-tick status-${bar.pace.status}`}
-                                  style={{ left: `${Math.max(0, Math.min(100, bar.pace.elapsedPct))}%` }}
-                                  aria-hidden="true"
-                                />
-                              ) : null}
-                            </div>
+                              {group.hostNames.join(" · ")}
+                            </span>
+                          ) : null}
+                          {group.account ? (
+                            <span className="qov-meta-pill mono truncate" title={group.account}>
+                              {group.account}
+                            </span>
+                          ) : null}
+                          {group.source ? (
+                            <span className="qov-source-pill mono">{group.source}</span>
+                          ) : null}
+                        </div>
+                      </div>
 
-                            <div className="qov-bar-foot">
-                              <span className="qov-bar-used mono num">
-                                已用 {fmtPctClean(bar.usedPct)}
-                                {bar.note ? ` · ${bar.note}` : ""}
-                              </span>
-                              {bar.pace ? (
-                                <span className="qov-pace-group">
-                                  <span className={`qov-pace-badge status-${bar.pace.status} mono`}>
-                                    {bar.pace.label}
+                      <div className="qov-bar-list">
+                        {group.bars.map((bar, idx) => {
+                          const barTone = resolveBarTone(bar);
+                          const winLabel = formatOverviewWindowLabel(bar.label);
+                          const resetLabel = formatResetCountdownText(bar.resetText);
+                          const fillWidth = bar.usedPct > 0 ? Math.max(2, Math.min(100, bar.usedPct)) : 0;
+                          return (
+                            <div key={`${group.id}-${bar.label}-${idx}`} className="qov-bar-item">
+                              <div className="qov-bar-top">
+                                <span className="qov-bar-win truncate">{winLabel}</span>
+                                <span className="qov-bar-top-right mono num">
+                                  <span className={`qov-bar-remain tone-${barTone}`}>
+                                    剩 {bar.remainText}
                                   </span>
-                                  {bar.pace.projectedExhaustText ? (
-                                    <span className="qov-pace-proj mono">
-                                      {bar.pace.projectedExhaustText}
-                                    </span>
-                                  ) : null}
+                                  {resetLabel ? <span className="qov-bar-reset">· {resetLabel}</span> : null}
                                 </span>
-                              ) : null}
+                              </div>
+
+                              <div
+                                className="qov-bar-track"
+                                title={
+                                  bar.pace
+                                    ? `已用 ${fmtPctClean(bar.usedPct)} · 时间进度 ${fmtPctClean(bar.pace.elapsedPct)} · ${bar.pace.label}`
+                                    : `已用 ${fmtPctClean(bar.usedPct)} · 剩余 ${bar.remainText}`
+                                }
+                              >
+                                <div className="qov-bar-fill-clip">
+                                  <span
+                                    className={`qov-bar-fill tone-${barTone}`}
+                                    style={{ width: `${fillWidth}%` }}
+                                  />
+                                </div>
+                                {bar.pace ? (
+                                  <span
+                                    className={`qov-pace-tick status-${bar.pace.status}`}
+                                    style={{ left: `${Math.max(0, Math.min(100, bar.pace.elapsedPct))}%` }}
+                                    aria-hidden="true"
+                                  />
+                                ) : null}
+                              </div>
+
+                              <div className="qov-bar-foot">
+                                <span className="qov-bar-used mono num">
+                                  已用 {fmtPctClean(bar.usedPct)}
+                                  {bar.note ? ` · ${bar.note}` : ""}
+                                </span>
+                                {bar.pace ? (
+                                  <span className="qov-pace-group">
+                                    <span className={`qov-pace-badge status-${bar.pace.status} mono`}>
+                                      {bar.pace.label}
+                                    </span>
+                                    {bar.pace.projectedExhaustText ? (
+                                      <span className="qov-pace-proj mono">
+                                        {bar.pace.projectedExhaustText}
+                                      </span>
+                                    ) : null}
+                                  </span>
+                                ) : null}
+                              </div>
                             </div>
-                          </div>
-                        );
-                      })}
-                    </div>
-                  </section>
-                ))}
+                          );
+                        })}
+                      </div>
+                    </section>
+                  );
+                })}
               </div>
             ) : (
               <div className="qov-empty-inline">
@@ -959,13 +1162,15 @@ function QuotaOverviewPopover({
 
                 {accountsExpanded ? (
                   <div className="qov-accounts-list" data-testid="qov-accounts-list">
-                    {accounts.map((acc) => {
+                    {accounts.map((acc, accIdx) => {
                       const statusMeta = ACCOUNT_STATUS_META[acc.status];
+                      const isContextualAccount = hasContextualAccount && accIdx === 0;
                       return (
                         <div
                           key={`${acc.id}-${acc.source}-${acc.hostIds.join(",")}`}
-                          className="qov-account-row"
+                          className={`qov-account-row${isContextualAccount ? " is-contextual" : ""}`}
                           data-testid="qov-account-row"
+                          data-contextual={isContextualAccount ? "true" : undefined}
                         >
                           <div className="qov-account-top">
                             <div className="qov-account-brand">
@@ -975,6 +1180,9 @@ function QuotaOverviewPopover({
                                 size={14}
                               />
                               <span className="qov-account-title truncate">{acc.providerTitle}</span>
+                              {isContextualAccount ? (
+                                <span className="qov-current-badge">当前窗口</span>
+                              ) : null}
                               {acc.plan ? (
                                 <span className="qov-account-plan mono">{acc.plan}</span>
                               ) : null}
@@ -1026,11 +1234,13 @@ function QuotaOverviewPopover({
 export interface StatusQuotaStripProps {
   hostId?: string | null;
   hosts?: readonly HostQuotaTarget[];
+  focusedAgent?: FocusedQuotaAgentContext | null;
 }
 
 export const StatusQuotaStrip = memo(function StatusQuotaStrip({
   hostId,
   hosts,
+  focusedAgent,
 }: StatusQuotaStripProps) {
   const toast = useToast();
   const effectiveHostsKey = useMemo(() => {
@@ -1196,16 +1406,59 @@ export const StatusQuotaStrip = memo(function StatusQuotaStrip({
     [effectiveHosts, aggregated],
   );
 
-  const visibleCount = useMemo(
-    () => computeVisibleQuotaChipCount(stripWidth, groups.length),
-    [stripWidth, groups.length],
+  const selection = useMemo<ContextualStatusQuotaSelection>(
+    () =>
+      selectContextualStatusQuota({
+        groups: aggregated.groups,
+        accounts: aggregated.accounts,
+        focusedAgent,
+      }),
+    [aggregated.accounts, aggregated.groups, focusedAgent],
   );
-  const visibleGroups = useMemo(
-    () => (visibleCount >= groups.length ? groups : groups.slice(0, visibleCount)),
-    [groups, visibleCount],
-  );
-  const overflowCount = Math.max(0, groups.length - visibleGroups.length);
-  const { worstTone, worstAlert } = useMemo(() => resolveWorstQuotaStatus(groups), [groups]);
+
+  const hasPrimary = Boolean(selection.primaryGroup || selection.primaryAccount);
+  const hasExpandPill =
+    hasPrimary &&
+    (selection.otherCount > 0 ||
+      aggregated.groups.length > 1 ||
+      aggregated.accounts.length > 1);
+  const collapseToAggregate = useMemo(() => {
+    if (!hasPrimary || stripWidth <= 0) return false;
+    return computeVisibleQuotaChipCount(stripWidth, hasExpandPill ? 2 : 1) === 0;
+  }, [hasExpandPill, hasPrimary, stripWidth]);
+
+  const isTightExpand = stripWidth > 0 && stripWidth < QUOTA_EXPAND_COMPACT_WIDTH_PX;
+  const expandTotalCount =
+    selection.otherCount === 0 && hasExpandPill
+      ? Math.max(selection.totalSubscriptions, aggregated.groups.length, aggregated.accounts.length)
+      : selection.totalSubscriptions;
+  const expandPillLabel =
+    isTightExpand && selection.otherCount > 0
+      ? `+${selection.otherCount}`
+      : `全部 ${expandTotalCount}`;
+
+  const hiddenAlertSummary = useMemo(() => {
+    const alertingHidden = groups.filter(
+      (g) => g.alertSeverity !== null && g.id !== selection.primaryGroup?.id,
+    );
+    if (alertingHidden.length === 0) return "";
+    return alertingHidden
+      .map((g) => {
+        const pct = Math.round(g.minRemainPct);
+        return g.alertSeverity === "exhausted" || pct <= 0
+          ? `${g.shortLabel} 已耗尽`
+          : `${g.shortLabel} 仅剩 ${pct}%`;
+      })
+      .join("、");
+  }, [groups, selection.primaryGroup?.id]);
+
+  const { worstTone, worstAlert } = useMemo(() => {
+    if (groups.length > 0) return resolveWorstQuotaStatus(groups);
+    return {
+      worstTone: resolveWorstAccountsTone(aggregated.accounts),
+      worstAlert: null as QuotaAlertSeverity | null,
+    };
+  }, [aggregated.accounts, groups]);
 
   const togglePopover = useCallback(
     (trigger: HTMLElement, groupId: string | null) => {
@@ -1224,13 +1477,16 @@ export const StatusQuotaStrip = memo(function StatusQuotaStrip({
     setPopoverOpen(false);
   }, []);
 
+  const primaryGroup = selection.primaryGroup;
+  const primaryAccount = selection.primaryAccount;
+
   return (
     <div
       ref={stripRef}
-      className={`v3-quota-strip${groups.length === 0 ? " is-empty" : ""}`}
+      className={`v3-quota-strip${!hasPrimary ? " is-empty" : ""}`}
       data-testid="status-quota-strip"
     >
-      {groups.length === 0 ? (
+      {!hasPrimary ? (
         <button
           type="button"
           className={`v3-status-btn v3-quota-empty-btn${popoverOpen ? " is-active" : ""}`}
@@ -1240,26 +1496,27 @@ export const StatusQuotaStrip = memo(function StatusQuotaStrip({
           onClick={(e) => togglePopover(e.currentTarget, null)}
         >
           <Gauge size={12} aria-hidden="true" />
-          <span>{aggregated.accounts.length > 0 ? `额度 (${aggregated.accounts.length})` : "额度"}</span>
+          <span>额度</span>
         </button>
-      ) : visibleGroups.length === 0 ? (
+      ) : collapseToAggregate ? (
         <button
           type="button"
           className={`v3-status-btn v3-quota-overflow-btn v3-quota-aggregate-btn mono tone-${worstTone} is-${worstTone}${worstAlert ? ` alert-${worstAlert}` : ""}${popoverOpen && focusedGroupId === "__overflow__" ? " is-active" : ""}`}
           data-testid="status-quota-overflow"
-          title={`查看全部 ${groups.length} 个已配置 OAuth 订阅额度`}
+          title={`查看全部 ${selection.totalSubscriptions} 个已配置 OAuth 订阅额度`}
           aria-expanded={popoverOpen && focusedGroupId === "__overflow__"}
           onClick={(e) => togglePopover(e.currentTarget, "__overflow__")}
         >
           <Gauge size={12} aria-hidden="true" />
-          <span>额度 ({groups.length})</span>
+          <span>额度 ({selection.totalSubscriptions})</span>
           {worstAlert ? (
             <AlertTriangle size={11} className="v3-quota-alert-ic" aria-hidden="true" />
           ) : null}
         </button>
       ) : (
         <>
-          {visibleGroups.map((g) => {
+          {primaryGroup ? (() => {
+            const g = primaryGroup;
             const remainRounded = Math.round(g.minRemainPct);
             const isExhausted = g.minRemainPct <= 0 || remainRounded <= 0;
             const pctLabel = isExhausted ? "已用完" : `剩 ${remainRounded}%`;
@@ -1273,6 +1530,7 @@ export const StatusQuotaStrip = memo(function StatusQuotaStrip({
                   : "";
             const hostTooltipNote =
               hostNames.length > 0 ? ` · 设备：${hostNames.join("、")}` : "";
+            const contextPrefix = selection.matchedWindow ? "当前窗口 · " : "";
             return (
               <button
                 key={g.id}
@@ -1280,8 +1538,9 @@ export const StatusQuotaStrip = memo(function StatusQuotaStrip({
                 className={`v3-status-btn v3-quota-chip mono tone-${g.tone} is-${g.tone}${g.alertSeverity ? ` alert-${g.alertSeverity}` : ""}${popoverOpen && focusedGroupId === g.id ? " is-active" : ""}`}
                 data-testid="status-quota-chip"
                 data-provider={g.id}
+                data-contextual={selection.matchedWindow ? "true" : "false"}
                 aria-expanded={popoverOpen && focusedGroupId === g.id}
-                title={`${g.title} · ${isExhausted ? "已用完" : `最低剩 ${remainRounded}%`}${resetNote}${hostTooltipNote}\n点击展开 OAuth 订阅额度总览`}
+                title={`${contextPrefix}${g.title} · ${isExhausted ? "已用完" : `最低剩 ${remainRounded}%`}${resetNote}${hostTooltipNote}\n点击展开 OAuth 订阅额度总览`}
                 onClick={(e) => togglePopover(e.currentTarget, g.id)}
               >
                 <ModelBrandIcon provider={g.brandProvider} label={g.title} size={13} />
@@ -1298,17 +1557,70 @@ export const StatusQuotaStrip = memo(function StatusQuotaStrip({
                 ) : null}
               </button>
             );
-          })}
-          {overflowCount > 0 ? (
+          })() : primaryAccount ? (() => {
+            const acc = primaryAccount;
+            const shortLabel = resolveAccountChipShortLabel(acc);
+            const statusText = resolveAccountChipStatusText(acc);
+            const accTone = resolveAccountChipTone(acc);
+            const needsAttention = isAttentionAccountStatus(acc.status);
+            const hostNames = acc.hostNames ?? [];
+            const hostBadge =
+              isMultiHost && hostNames.length > 1
+                ? `${hostNames.length}设备`
+                : isMultiHost && hostNames.length === 1
+                  ? compactHostTag(hostNames[0]!)
+                  : "";
+            const hostTooltipNote =
+              hostNames.length > 0 ? ` · 设备：${hostNames.join("、")}` : "";
+            const noteSuffix = acc.statusNote ? ` · ${acc.statusNote}` : "";
+            const contextPrefix = selection.matchedWindow ? "当前窗口 · " : "";
+            const accountFocusKey = acc.providerKey;
+            return (
+              <button
+                key={`${acc.id}-${acc.source}`}
+                type="button"
+                className={`v3-status-btn v3-quota-chip is-account-only mono tone-${accTone} is-${accTone}${popoverOpen && focusedGroupId === accountFocusKey ? " is-active" : ""}`}
+                data-testid="status-quota-chip"
+                data-provider={acc.providerKey}
+                data-account-only="true"
+                data-contextual={selection.matchedWindow ? "true" : "false"}
+                aria-expanded={popoverOpen && focusedGroupId === accountFocusKey}
+                title={`${contextPrefix}${acc.providerTitle} · ${statusText}${noteSuffix}${hostTooltipNote}\n点击展开 OAuth 订阅额度总览`}
+                onClick={(e) => togglePopover(e.currentTarget, accountFocusKey)}
+              >
+                <ModelBrandIcon provider={acc.brandProvider} label={acc.providerTitle} size={13} />
+                <span className="v3-quota-chip-name">{shortLabel}</span>
+                <span className="v3-quota-chip-pct num">{statusText}</span>
+                {hostBadge ? <span className="v3-quota-host-tag">{hostBadge}</span> : null}
+                {needsAttention ? (
+                  <AlertTriangle size={11} className="v3-quota-alert-ic" aria-hidden="true" />
+                ) : null}
+              </button>
+            );
+          })() : null}
+
+          {hasExpandPill ? (
             <button
               type="button"
-              className={`v3-status-btn v3-quota-overflow-btn mono${popoverOpen && focusedGroupId === "__overflow__" ? " is-active" : ""}`}
+              className={`v3-status-btn v3-quota-overflow-btn mono${selection.hiddenAlertSeverity ? ` alert-${selection.hiddenAlertSeverity}` : ""}${popoverOpen && focusedGroupId === "__overflow__" ? " is-active" : ""}`}
               data-testid="status-quota-overflow"
-              title={`还有 ${overflowCount} 个已配置 OAuth 额度，点击查看全部`}
+              title={
+                hiddenAlertSummary
+                  ? `查看全部 ${expandTotalCount} 个订阅额度 · 提醒：${hiddenAlertSummary}`
+                  : `查看全部 ${expandTotalCount} 个已配置订阅额度`
+              }
               aria-expanded={popoverOpen && focusedGroupId === "__overflow__"}
               onClick={(e) => togglePopover(e.currentTarget, "__overflow__")}
             >
-              +{overflowCount}
+              <span>{expandPillLabel}</span>
+              {selection.hiddenAlertSeverity ? (
+                <span
+                  className={`v3-quota-overflow-alert-dot ${
+                    selection.hiddenAlertSeverity === "warn" ? "is-warn" : "is-bad"
+                  }`}
+                  aria-hidden="true"
+                />
+              ) : null}
             </button>
           ) : null}
         </>
@@ -1319,6 +1631,7 @@ export const StatusQuotaStrip = memo(function StatusQuotaStrip({
           hosts={effectiveHosts}
           multiHostInputs={multiHostInputs}
           aggregated={aggregated}
+          selection={selection}
           anchorEl={anchorEl}
           stripEl={stripRef.current}
           stripWidth={stripWidth}
