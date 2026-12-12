@@ -470,6 +470,8 @@ pub fn linux_apply_update_script() -> &'static str {
 #
 # Optional environment variables:
 #   HERDR_POCKET_DESKTOP_LAUNCHER   - custom executable launcher file path (quoted direct exec, never eval)
+#   HERDR_POCKET_LAUNCHER_FILE      - optional persistent file holding custom launcher path (default: ~/.config/herdr-pocket/desktop-launcher)
+#   HERDR_POCKET_CHILD_LOG          - persistent single-slot stdout/stderr log for relaunched child (default: <log_dir>/last-launch.log)
 #   HERDR_UPDATE_GRACE_TICKS        - 0.1s ticks to wait for graceful OLD_PID exit (default: 100 = 10s)
 #   HERDR_UPDATE_TERM_TICKS         - 0.1s ticks to wait after SIGTERM (default: 50 = 5s)
 #   HERDR_UPDATE_KILL_TICKS         - 0.1s ticks to wait after SIGKILL (default: 30 = 3s)
@@ -515,7 +517,7 @@ case "$PROBE_TICKS" in ''|*[!0-9]*) PROBE_TICKS=15 ;; esac
 
 SELF_PID="$$"
 DST_TMP=""
-PROBE_LOG=""
+CHILD_LOG="${HERDR_POCKET_CHILD_LOG:-$(dirname "$LOG_FILE")/last-launch.log}"
 LAST_CHILD_RC=0
 HOLDER=""
 
@@ -572,7 +574,6 @@ if ! acquire_lock; then
 fi
 
 cleanup() {
-  [ -n "$PROBE_LOG" ] && rm -f "$PROBE_LOG" 2>/dev/null || true
   [ -n "$DST_TMP" ] && rm -f "$DST_TMP" 2>/dev/null || true
   rm -rf "$LOCK_DIR" 2>/dev/null || true
 }
@@ -682,9 +683,9 @@ child_is_zombie() {
 
 dump_probe_output() {
   _rc="$1"
-  if [ -s "$PROBE_LOG" ]; then
+  if [ -s "$CHILD_LOG" ]; then
     log "probe: child output (rc=${_rc}):"
-    sed -n '1,200p' "$PROBE_LOG" >> "$LOG_FILE" 2>/dev/null || true
+    sed -n '1,200p' "$CHILD_LOG" >> "$LOG_FILE" 2>/dev/null || true
   fi
 }
 
@@ -692,18 +693,18 @@ launch_and_probe() {
   _mode="$1"
   shift
   LAST_CHILD_RC=0
-  PROBE_LOG="${LOG_FILE}.probe.${SELF_PID}.${_mode}"
-  rm -f "$PROBE_LOG" 2>/dev/null || true
+  mkdir -p "$(dirname "$CHILD_LOG")" 2>/dev/null || true
+  : > "$CHILD_LOG" 2>/dev/null || true
 
   if [ "$_mode" = "fuse-fallback" ]; then
     log "fuse-fallback: retrying with APPIMAGE_EXTRACT_AND_RUN=1 target=$1"
-    APPIMAGE_EXTRACT_AND_RUN=1 "$@" </dev/null >"$PROBE_LOG" 2>&1 &
+    APPIMAGE_EXTRACT_AND_RUN=1 "$@" </dev/null >"$CHILD_LOG" 2>&1 &
   else
     log "launch: starting $1"
-    "$@" </dev/null >"$PROBE_LOG" 2>&1 &
+    "$@" </dev/null >"$CHILD_LOG" 2>&1 &
   fi
   _child_pid=$!
-  log "probe: monitoring child pid=${_child_pid} (mode=${_mode} ticks=${PROBE_TICKS})"
+  log "probe: monitoring child pid=${_child_pid} (mode=${_mode} ticks=${PROBE_TICKS} child_log=${CHILD_LOG})"
 
   _tick=0
   _exited=0
@@ -728,35 +729,41 @@ launch_and_probe() {
     LAST_CHILD_RC="$_rc"
     if [ "$_rc" -eq 0 ]; then
       log "probe: child pid=${_child_pid} exited cleanly (rc=0 mode=${_mode})"
-      rm -f "$PROBE_LOG" 2>/dev/null || true
-      PROBE_LOG=""
       return 0
     fi
     log "probe: child pid=${_child_pid} exited early with rc=${_rc} (mode=${_mode})"
     dump_probe_output "$_rc"
-    rm -f "$PROBE_LOG" 2>/dev/null || true
-    PROBE_LOG=""
     return 1
   fi
 
-  log "probe: child pid=${_child_pid} alive after probe window (mode=${_mode})"
-  rm -f "$PROBE_LOG" 2>/dev/null || true
-  PROBE_LOG=""
+  # Keep the single-slot CHILD_LOG attached on disk (never unlinked while child runs) so post-probe
+  # WebKitWebProcess / GStreamer stderr remains diagnosable (#48).
+  log "probe: child pid=${_child_pid} alive after probe window (mode=${_mode} child_log=${CHILD_LOG})"
   return 0
 }
 
 USE_LAUNCHER=0
 LAUNCHER="${HERDR_POCKET_DESKTOP_LAUNCHER:-}"
+LAUNCHER_SOURCE="env"
+if [ -z "$LAUNCHER" ]; then
+  _cfg_base="${XDG_CONFIG_HOME:-${HOME:-}/.config}"
+  LAUNCHER_FILE="${HERDR_POCKET_LAUNCHER_FILE:-${_cfg_base}/herdr-pocket/desktop-launcher}"
+  if [ -n "$LAUNCHER_FILE" ] && [ -f "$LAUNCHER_FILE" ] && [ -r "$LAUNCHER_FILE" ]; then
+    LAUNCHER=$(sed -n '/^[[:space:]]*#/d; /[^[:space:]]/{s/^[[:space:]]*//;s/[[:space:]]*$//;p;q;}' "$LAUNCHER_FILE" 2>/dev/null || true)
+    LAUNCHER_SOURCE="file:${LAUNCHER_FILE}"
+  fi
+fi
 if [ -n "$LAUNCHER" ]; then
   if [ -f "$LAUNCHER" ] && [ -x "$LAUNCHER" ]; then
     USE_LAUNCHER=1
-    log "launch: custom HERDR_POCKET_DESKTOP_LAUNCHER=${LAUNCHER} accepted"
+    log "launch: custom HERDR_POCKET_DESKTOP_LAUNCHER=${LAUNCHER} accepted (source=${LAUNCHER_SOURCE})"
   else
-    log "WARN: ignoring invalid/non-executable HERDR_POCKET_DESKTOP_LAUNCHER=${LAUNCHER}; falling back to direct launch"
+    log "WARN: ignoring invalid/non-executable HERDR_POCKET_DESKTOP_LAUNCHER=${LAUNCHER} (source=${LAUNCHER_SOURCE}); falling back to direct launch"
   fi
 fi
 
 if [ "$USE_LAUNCHER" -eq 1 ]; then
+  export HERDR_POCKET_DESKTOP_LAUNCHER="$LAUNCHER"
   if ! launch_and_probe direct "$LAUNCHER" "$LAUNCH_TARGET"; then
     log "FATAL: custom launcher exited early with rc=${LAST_CHILD_RC}"
     exit 1
@@ -3284,6 +3291,90 @@ sleep 5
                 "non-AppImage launch must wait for OLD_PID exit, got: {ev}"
             );
             assert!(log_body.contains("non-AppImage mode"));
+            assert!(!lock.exists());
+        }
+
+        #[test]
+        fn preserves_post_probe_child_stderr_in_last_launch_log_and_honors_persistent_launcher_file()
+        {
+            let tmp = TempDir::new("postprobe-launcher");
+            let script = tmp.path().join("apply-update-linux.sh");
+            let log = tmp.path().join("apply-update-linux.log");
+            let lock = tmp.path().join("apply-update-linux.lock");
+            let child_log = tmp.path().join("last-launch.log");
+            let new_img = tmp.path().join("herdr-pocket-next.AppImage");
+            let launcher = tmp.path().join("custom-launcher.sh");
+            let launcher_file = tmp.path().join("desktop-launcher");
+            let launcher_seen = tmp.path().join("launcher-seen.log");
+            let pids = tmp.path().join("child.pids");
+            let _pid_guard = PidFileGuard(pids.clone());
+
+            write_file(&script, linux_apply_update_script(), 0o700);
+            write_file(&new_img, "#!/bin/sh\nexit 0\n", 0o755);
+            write_file(
+                &launcher,
+                &format!(
+                    "#!/bin/sh\necho \"$$\" >> \"{pids}\"\necho \"LAUNCHED_ARG=$1 ENV_LAUNCHER=$HERDR_POCKET_DESKTOP_LAUNCHER\" >> \"{seen}\"\nsleep 0.5\necho \"LATE_WEBKIT_STDERR: GStreamer element missing\" >&2\nsleep 2\n",
+                    pids = pids.display(),
+                    seen = launcher_seen.display(),
+                ),
+                0o755,
+            );
+            write_file(
+                &launcher_file,
+                &format!("# persistent Linux custom launcher\n{}\n", launcher.display()),
+                0o644,
+            );
+
+            let status = Command::new("/bin/sh")
+                .arg(&script)
+                .arg("999999")
+                .arg(&new_img)
+                .arg("")
+                .arg(&log)
+                .arg(&lock)
+                .env_remove("HERDR_POCKET_DESKTOP_LAUNCHER")
+                .env("HERDR_POCKET_LAUNCHER_FILE", &launcher_file)
+                .env("HERDR_UPDATE_SETTLE_SECS", "0.02")
+                .env("HERDR_POCKET_LAUNCH_PROBE_TICKS", "2")
+                .status()
+                .expect("run updater with persistent launcher file");
+
+            let log_body = fs::read_to_string(&log).unwrap_or_default();
+            assert!(status.success(), "updater failed:\n{log_body}");
+            assert!(
+                log_body.contains("child_log="),
+                "apply-update-linux.log must record child_log path:\n{log_body}"
+            );
+            assert!(
+                log_body.contains("source=file:"),
+                "apply-update-linux.log must record launcher file source:\n{log_body}"
+            );
+
+            // Wait briefly for post-probe stderr (emitted after the 0.2s probe window closes!)
+            let deadline = Instant::now() + Duration::from_secs(3);
+            let mut captured = String::new();
+            while Instant::now() < deadline {
+                captured = fs::read_to_string(&child_log).unwrap_or_default();
+                if captured.contains("LATE_WEBKIT_STDERR") {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(40));
+            }
+            assert!(
+                captured.contains("LATE_WEBKIT_STDERR: GStreamer element missing"),
+                "post-probe child stderr must stay readable in last-launch.log, got:\n{captured}"
+            );
+
+            let seen_body = fs::read_to_string(&launcher_seen).unwrap_or_default();
+            assert!(
+                seen_body.contains(&format!(
+                    "LAUNCHED_ARG={} ENV_LAUNCHER={}",
+                    new_img.display(),
+                    launcher.display()
+                )),
+                "launcher must receive target AppImage and preserve HERDR_POCKET_DESKTOP_LAUNCHER env, got:\n{seen_body}"
+            );
             assert!(!lock.exists());
         }
     }

@@ -60,6 +60,9 @@ libc = "0.2"
 [target.'cfg(target_os = "linux")'.dependencies]
 gtk = "0.18"
 gdk = "0.18"
+# Already in the dependency graph via wry/tauri (MIT); connects WebKitWebView's
+# `web-process-terminated` signal for crash logging and bounded auto-recovery (#48).
+webkit2gtk = "2.0"
 
 [target.'cfg(target_os = "macos")'.dependencies]
 core-foundation = "0.10"

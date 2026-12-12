@@ -434,7 +434,7 @@ jobs:
         if: runner.os == 'Linux'
         run: |
           sudo apt-get update
-          sudo apt-get install -y libwebkit2gtk-4.1-dev build-essential curl wget file libxdo-dev libssl-dev libayatana-appindicator3-dev librsvg2-dev patchelf
+          sudo apt-get install -y libwebkit2gtk-4.1-dev gstreamer1.0-plugins-base gstreamer1.0-plugins-good build-essential curl wget file libxdo-dev libssl-dev libayatana-appindicator3-dev librsvg2-dev patchelf
       - name: Stamp version
         shell: bash
         run: node scripts/set-version.mjs "$VERSION"
@@ -488,7 +488,17 @@ jobs:
           if [ "${{ runner.os }}" = "Windows" ] && [[ "$VERSION" == *-* ]]; then
             bundles="nsis"
           fi
-          pnpm exec tauri build --target ${{ matrix.target }} --bundles "$bundles"
+          extra_config_args=()
+          if [ "${{ runner.os }}" = "Linux" ]; then
+            gpu_proc="/usr/lib/x86_64-linux-gnu/webkit2gtk-4.1/WebKitGPUProcess"
+            if [ -x "$gpu_proc" ]; then
+              overlay="$RUNNER_TEMP/appimage-linux-overlay.json"
+              printf '{"bundle":{"linux":{"appimage":{"files":{"%s":"%s"}}}}}\n' "$gpu_proc" "$gpu_proc" > "$overlay"
+              extra_config_args=(--config "$overlay")
+              echo "Including host WebKitGPUProcess in Linux AppImage overlay: $gpu_proc"
+            fi
+          fi
+          pnpm exec tauri build --target ${{ matrix.target }} --bundles "$bundles" "${extra_config_args[@]}"
       - name: Collect Unix packages
         if: runner.os != 'Windows'
         shell: bash
@@ -583,6 +593,37 @@ jobs:
           else
             deb=$(find "$base/deb" -maxdepth 1 -name "*.deb" | head -n 1)
             appimg=$(find "$base/appimage" -maxdepth 1 -name "*.AppImage" | head -n 1)
+            test -f "$deb"
+            test -f "$appimg"
+            # Issue #48 regression gate: verify the built AppImage actually bundles GStreamer
+            # plugins (bundleMediaFramework: true) and WebKit helper processes before publishing.
+            verify_dir="$RUNNER_TEMP/appimage-verify"
+            rm -rf "$verify_dir"
+            mkdir -p "$verify_dir"
+            (
+              cd "$verify_dir"
+              chmod +x "$GITHUB_WORKSPACE/$appimg"
+              APPIMAGE_EXTRACT_AND_RUN=1 "$GITHUB_WORKSPACE/$appimg" --appimage-extract >/dev/null
+            )
+            test -n "$(find "$verify_dir/squashfs-root/usr" -name "libgstapp*.so*" -print -quit)" || {
+              echo "::error::Linux AppImage is missing GStreamer plugins (libgstapp*.so*) — check bundleMediaFramework"
+              exit 1
+            }
+            test -n "$(find "$verify_dir/squashfs-root/usr" -name "WebKitWebProcess" -print -quit)" || {
+              echo "::error::Linux AppImage is missing WebKitWebProcess"
+              exit 1
+            }
+            test -n "$(find "$verify_dir/squashfs-root/usr" -name "WebKitNetworkProcess" -print -quit)" || {
+              echo "::error::Linux AppImage is missing WebKitNetworkProcess"
+              exit 1
+            }
+            if [ -x "/usr/lib/x86_64-linux-gnu/webkit2gtk-4.1/WebKitGPUProcess" ]; then
+              test -n "$(find "$verify_dir/squashfs-root/usr" -name "WebKitGPUProcess" -print -quit)" || {
+                echo "::error::Linux AppImage is missing WebKitGPUProcess despite host WebKitGTK providing it"
+                exit 1
+              }
+            fi
+            rm -rf "$verify_dir"
             cp "$deb" "dist/herdr-pocket-$VERSION-linux-x64.deb"
             cp "$appimg" "dist/herdr-pocket-$VERSION-linux-x64.AppImage"
           fi
