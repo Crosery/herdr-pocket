@@ -14,6 +14,12 @@ public class PocketNativeModule: Module {
   public func definition() -> ModuleDefinition {
     Name("PocketNative")
 
+    Constant("supportsHtmlPreview") { true }
+    View(PocketHtmlPreview.self) {
+      Events("onPreviewError")
+      Prop("html") { (view, html: String) in view.render(html) }
+    }
+
     Events(
       "onCall",
       "onCallEvent",

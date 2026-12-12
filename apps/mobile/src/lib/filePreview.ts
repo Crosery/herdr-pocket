@@ -2843,19 +2843,25 @@ export function clampLightboxZoom(scale: number): number {
   return Math.min(MOBILE_LIGHTBOX_MAX_ZOOM, Math.max(MOBILE_LIGHTBOX_MIN_ZOOM, scale));
 }
 
+export function isLightboxSize(size: LightboxSize | null): size is LightboxSize {
+  return Boolean(size && Number.isFinite(size.w) && size.w > 0 && Number.isFinite(size.h) && size.h > 0);
+}
+
 /** Computes fitted box dimensions inside `stage` (never enlarging small images past natural size). */
 export function computeFittedImageBox(
   natural: LightboxSize | null,
   stage: LightboxSize,
   rotationDeg = 0,
 ): { base: LightboxSize; visual: LightboxSize; actualScale: number } {
-  const safeStageW = Math.max(1, stage.w);
-  const safeStageH = Math.max(1, stage.h);
+  const safeStageW = Number.isFinite(stage.w) ? Math.max(1, stage.w) : 1;
+  const safeStageH = Number.isFinite(stage.h) ? Math.max(1, stage.h) : 1;
   const rotated = normalizeRotationDeg(rotationDeg) % 180 !== 0;
 
-  if (!natural || natural.w <= 0 || natural.h <= 0) {
-    const fallback = { w: safeStageW, h: safeStageH };
-    return { base: fallback, visual: fallback, actualScale: MOBILE_LIGHTBOX_FIT_ZOOM };
+  if (!isLightboxSize(natural)) {
+    // The Image view is rotated after layout. Contain must fit its pre-rotation box.
+    const visual = { w: safeStageW, h: safeStageH };
+    const base = rotated ? { w: safeStageH, h: safeStageW } : visual;
+    return { base, visual, actualScale: MOBILE_LIGHTBOX_FIT_ZOOM };
   }
 
   const effNatW = rotated ? natural.h : natural.w;
@@ -2897,13 +2903,31 @@ export function clampLightboxPan(
   stage: LightboxSize,
 ): LightboxViewState {
   const scale = clampLightboxZoom(view.scale);
+  if (!isLightboxSize(visualFitSize) || !isLightboxSize(stage)) return { scale, x: 0, y: 0 };
   const limitX = Math.max(0, (visualFitSize.w * scale - stage.w) / 2);
   const limitY = Math.max(0, (visualFitSize.h * scale - stage.h) / 2);
   return {
     scale,
-    x: limitX === 0 ? 0 : Math.min(limitX, Math.max(-limitX, view.x)),
-    y: limitY === 0 ? 0 : Math.min(limitY, Math.max(-limitY, view.y)),
+    x: limitX === 0 || !Number.isFinite(view.x) ? 0 : Math.min(limitX, Math.max(-limitX, view.x)),
+    y: limitY === 0 || !Number.isFinite(view.y) ? 0 : Math.min(limitY, Math.max(-limitY, view.y)),
   };
+}
+
+/** Preserve the image point under the fingers, in coordinates relative to the stage centre. */
+export function zoomLightboxAt(
+  start: LightboxViewState,
+  scale: number,
+  anchor: LightboxPoint,
+  target: LightboxPoint,
+  visual: LightboxSize,
+  stage: LightboxSize,
+): LightboxViewState {
+  const ratio = clampLightboxZoom(scale) / clampLightboxZoom(start.scale);
+  return clampLightboxPan({
+    scale,
+    x: target.x - (anchor.x - start.x) * ratio,
+    y: target.y - (anchor.y - start.y) * ratio,
+  }, visual, stage);
 }
 
 export function canLightboxPan(scale: number, visualFitSize: LightboxSize, stage: LightboxSize): boolean {

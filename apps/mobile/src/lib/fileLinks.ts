@@ -349,6 +349,71 @@ function preprocessUnfencedChunk(chunk: string): string {
   return out;
 }
 
+/** Protect code before converting HTML or auto-linking paths. Both passes must agree on the same boundaries. */
+export function mapMarkdownCodeBlocks(
+  raw: string,
+  textChunk: (value: string) => string,
+  codeChunk: (value: string) => string,
+): string {
+  // Split into lines keeping exact line endings so output is lossless.
+  const lines = raw.match(/[^\n]*\n|[^\n]+/g);
+  if (!lines) return raw;
+
+  let out = "";
+  let chunk = "";
+  let fence = "";
+  let quoteDepth = 0;
+  let indented = false;
+  let afterBlank = true;
+
+  const flush = (code: boolean) => {
+    if (!chunk) return;
+    out += code ? codeChunk(chunk) : textChunk(chunk);
+    chunk = "";
+  };
+
+  for (const line of lines) {
+    const trimmedLine = line.replace(/\r?\n$/, "");
+    const quote = /^(?: {0,3}>[ \t]?)+/.exec(trimmedLine)?.[0] ?? "";
+    const depth = quote.split(">").length - 1;
+    const body = trimmedLine.slice(quote.length);
+    if (fence && depth < quoteDepth) {
+      flush(true);
+      fence = "";
+    }
+    if (fence) {
+      chunk += line;
+      const close = /^ {0,3}(`{3,}|~{3,})[ \t]*$/.exec(body)?.[1];
+      if (depth === quoteDepth && close?.startsWith(fence)) {
+        flush(true);
+        fence = "";
+      }
+      continue;
+    }
+    const blank = !body.trim();
+    const isCode = (afterBlank || indented) && /^(?: {4}| {0,3}\t)/.test(body);
+    afterBlank = blank;
+    if (indented && !isCode && !blank) {
+      flush(true);
+      indented = false;
+    }
+    if (isCode || indented) {
+      if (!indented) flush(false);
+      indented = true;
+    } else {
+      const open = /^ {0,3}(`{3,}|~{3,})(.*)$/.exec(body);
+      if (open && (open[1]![0] !== "`" || !open[2]!.includes("`"))) {
+        flush(false);
+        fence = open[1]!;
+        quoteDepth = depth;
+      }
+    }
+    chunk += line;
+  }
+  flush(Boolean(fence) || indented);
+  return out;
+}
+
 /**
  * Rejoins hard line-wrapped Markdown `file://` links and wraps bare `file://` URIs
  * into clickable `[filename](file://...)` links outside fenced code blocks and inline code spans.
@@ -357,52 +422,5 @@ function preprocessUnfencedChunk(chunk: string): string {
 export function preprocessMarkdownFileLinks(raw: string): string {
   if (!raw || !/file:\/\//i.test(raw)) return raw;
 
-  // Split into lines keeping exact line endings so output is lossless.
-  const lines = raw.match(/[^\n]*\n|[^\n]+/g);
-  if (!lines) return raw;
-
-  let out = "";
-  let unfencedBuf = "";
-  let fenceChar = "";
-  let fenceLen = 0;
-
-  const flushUnfenced = () => {
-    if (!unfencedBuf) return;
-    out += preprocessUnfencedChunk(unfencedBuf);
-    unfencedBuf = "";
-  };
-
-  for (const line of lines) {
-    const trimmedLine = line.replace(/\r?\n$/, "");
-    if (!fenceChar) {
-      const openMatch = /^[ \t]{0,3}(`{3,}|~{3,})(.*)$/.exec(trimmedLine);
-      if (openMatch) {
-        const marker = openMatch[1]!;
-        const info = openMatch[2] ?? "";
-        const markerChar = marker[0]!;
-        // CommonMark: backtick fence info strings cannot contain backticks
-        if (markerChar !== "`" || !info.includes("`")) {
-          flushUnfenced();
-          fenceChar = markerChar;
-          fenceLen = marker.length;
-          out += line;
-          continue;
-        }
-      }
-      unfencedBuf += line;
-    } else {
-      out += line;
-      const closeMatch = /^[ \t]{0,3}(`{3,}|~{3,})[ \t]*$/.exec(trimmedLine);
-      if (closeMatch) {
-        const marker = closeMatch[1]!;
-        if (marker[0] === fenceChar && marker.length >= fenceLen) {
-          fenceChar = "";
-          fenceLen = 0;
-        }
-      }
-    }
-  }
-
-  flushUnfenced();
-  return out;
+  return mapMarkdownCodeBlocks(raw, preprocessUnfencedChunk, (code) => code);
 }

@@ -7,8 +7,10 @@
  * Pure module (zero React Native runtime imports) for direct Node unit testing.
  */
 
+import { mapMarkdownCodeBlocks } from "./fileLinks.ts";
+import { markdownImageKind } from "./markdownImages.ts";
+
 const UNSAFE_SCHEME_RE = /^(?:javascript|vbscript|file\s*:?\s*javascript|data\s*:\s*text\/html):/i;
-const SAFE_IMG_DATA_RE = /^data:image\/(?:png|gif|jpe?g|webp|bmp|avif);/i;
 const DANGEROUS_BLOCK_TAG_RE =
   /<(script|style|iframe|object|embed|applet|svg|math|form|textarea|select|button|noscript|template|noframes|xmp|base|meta|link|frame|frameset)\b[^>]*>[\s\S]*?<\/\1\s*>/gi;
 const DANGEROUS_SINGLE_TAG_RE =
@@ -173,11 +175,16 @@ function isSafeHref(raw: string): boolean {
 }
 
 function isSafeImgSrc(raw: string): boolean {
-  const s = decodeHtmlEntities(raw).replace(/[\u0000-\u0020]+/g, "");
-  if (!s) return false;
-  if (UNSAFE_SCHEME_RE.test(s)) return false;
-  if (/^data:/i.test(s)) return SAFE_IMG_DATA_RE.test(s);
-  return true;
+  return markdownImageKind(decodeHtmlEntities(raw).trim()) !== null;
+}
+
+/** Attribute text is literal, so neither brackets nor an unmatched parenthesis can end the image early. */
+function htmlImageMarkdown(alt: string, src: string | null): string {
+  const label = alt.replace(/[\\[\]]/g, "\\$&");
+  if (!src) return label;
+  const url = src.replace(/^[a-z]:\\.*/i, (path) => path.replace(/\\/g, "/"))
+    .replace(/[ ()<>]/g, (ch) => `%${ch.charCodeAt(0).toString(16).toUpperCase()}`);
+  return `![${label}](${url})`;
 }
 
 /** Validates that a raw tag-attribute string looks like HTML attributes (not generic type args like `, E` or `| B`). */
@@ -340,43 +347,11 @@ function createPlaceholderStore(src: string): PlaceholderStore {
   };
 }
 
-/** Protects CommonMark fenced code blocks (backticks and tildes) with placeholders. */
+/** Keep final line breaks outside placeholders so adjacent paragraphs remain distinct. */
 function protectFencedCodeBlocks(src: string, store: PlaceholderStore): string {
-  const lines = src.split("\n");
-  const out: string[] = [];
-  let fenceChar = "";
-  let fenceLen = 0;
-  let buf: string[] = [];
-
-  for (let i = 0; i < lines.length; i++) {
-    const line = lines[i]!;
-    const m = /^\s*(`{3,}|~{3,})(.*)$/.exec(line);
-    if (!fenceChar) {
-      if (m) {
-        const ticks = m[1]!;
-        const rest = m[2] ?? "";
-        if (ticks[0] !== "`" || !rest.includes("`")) {
-          fenceChar = ticks[0]!;
-          fenceLen = ticks.length;
-          buf = [line];
-          continue;
-        }
-      }
-      out.push(line);
-    } else {
-      buf.push(line);
-      if (m && m[1]![0] === fenceChar && m[1]!.length >= fenceLen && (m[2] ?? "").trim() === "") {
-        out.push(store.save(buf.join("\n")));
-        fenceChar = "";
-        fenceLen = 0;
-        buf = [];
-      }
-    }
-  }
-  if (fenceChar && buf.length > 0) {
-    out.push(store.save(buf.join("\n")));
-  }
-  return out.join("\n");
+  return mapMarkdownCodeBlocks(src, (text) => text, (code) =>
+    code.endsWith("\n") ? `${store.save(code.slice(0, -1))}\n` : store.save(code),
+  );
 }
 
 /** Protects inline backtick code spans without crossing paragraph breaks. */
@@ -721,11 +696,8 @@ function convertInlineHtml(src: string, store: PlaceholderStore): string {
   s = replaceSingleTags(s, new Set(["img"]), (tag) => {
     const srcAttr = readHtmlAttr(tag.attrs, "src");
     const altAttr = decodeHtmlEntities(readHtmlAttr(tag.attrs, "alt") ?? "").replace(/[\r\n]+/g, " ").trim();
-    if (!srcAttr || !isSafeImgSrc(srcAttr)) {
-      return altAttr;
-    }
-    const cleanSrc = decodeHtmlEntities(srcAttr).trim();
-    return `![${altAttr}](${cleanSrc})`;
+    const cleanSrc = srcAttr && isSafeImgSrc(srcAttr) ? decodeHtmlEntities(srcAttr).trim() : null;
+    return htmlImageMarkdown(altAttr, cleanSrc);
   });
 
   // <a href="...">label</a> -> [label](href)
@@ -789,8 +761,8 @@ function convertPictureBlock(inner: string, dark: boolean): string {
   });
 
   const chosen = preferredSrc ?? fallbackSrc;
-  if (!chosen) return alt;
-  return `\n\n![${alt}](${chosen})\n\n`;
+  const image = htmlImageMarkdown(alt, chosen);
+  return chosen ? `\n\n${image}\n\n` : image;
 }
 
 /**

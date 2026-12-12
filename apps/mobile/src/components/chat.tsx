@@ -106,7 +106,9 @@ import { fonts, radius, space, statusColors, type Palette } from "../theme/token
 import { EmptyState, PocketToast } from "./ui";
 import { PocketButton, PocketSpinner } from "./pocket";
 import { MobileLightboxModal, type MobileLightboxItem } from "./MobileLightboxModal";
-import { Md } from "./md";
+import { Md, MdImageContext } from "./md";
+import { DocumentImage } from "./DocumentImage";
+import { imageReadKey, thumbnailProse } from "../lib/documentMedia";
 import { ReplyDots, SendMark } from "./outbox";
 import { CuteIcon } from "./icons";
 import { ModelBrandIcon } from "./ModelBrandIcon";
@@ -428,9 +430,10 @@ function extractImagePathsFromText(text: string): string[] {
   if (!/\.(?:png|jpe?g|webp|gif|bmp|avif)/i.test(text)) return [];
   const out: string[] = [];
   const seen = new Set<string>();
+  const prose = thumbnailProse(text);
   IMAGE_PATH_IN_TEXT_RE.lastIndex = 0;
   let m: RegExpExecArray | null;
-  while ((m = IMAGE_PATH_IN_TEXT_RE.exec(text)) !== null) {
+  while ((m = IMAGE_PATH_IN_TEXT_RE.exec(prose)) !== null) {
     const p = m[1]?.trim();
     // Reject shell globs (*?{}<>), template vars, ellipsis, ranges (01..08.jpg), Android device paths, and /v1/ or /api/ routes.
     if (!p || /^https?:/i.test(p) || isPseudoMediaPath(p) || seen.has(p)) continue;
@@ -2902,6 +2905,15 @@ function SessionChatView({
     if (!items.length) return;
     setLightboxState({ items, index });
   }, []);
+  const openMarkdownImage = useCallback((uri: string, name: string) => {
+    openLightboxCb([{ id: uri, uri, name }], 0);
+  }, [openLightboxCb]);
+  const { deviceId: imageDevice, key: imageAgent, cwd: imageRoot } = agent;
+  const renderMarkdownImage = useCallback(({ src, alt }: { src: string; alt: string }) => (
+    <DocumentImage key={imageReadKey(imageDevice, imageAgent, imageRoot ?? "")}
+      host={{ deviceId: imageDevice, key: imageAgent, cwd: imageRoot }} src={src} alt={alt}
+      openFile={(file) => onOpenFile?.(file)} openImage={openMarkdownImage} />
+  ), [imageDevice, imageAgent, imageRoot, onOpenFile, openMarkdownImage]);
   const subCtx = useMemo(() => {
     const byCall = new Map<string, SubSession>();
     for (const s of kids.data?.sessions ?? []) if (s.parentCall) byCall.set(s.parentCall, s);
@@ -3357,6 +3369,7 @@ function SessionChatView({
         : q.isError && streamState !== "live" ? "对话同步失败，正在重试" : null;
 
   return (
+    <MdImageContext.Provider value={renderMarkdownImage}>
     <SubCtx.Provider value={subCtx}>
       <View style={{ flex: 1 }}>
         {showEndedRecovery ? (
@@ -3490,6 +3503,7 @@ function SessionChatView({
         />
       </View>
     </SubCtx.Provider>
+    </MdImageContext.Provider>
   );
 }
 

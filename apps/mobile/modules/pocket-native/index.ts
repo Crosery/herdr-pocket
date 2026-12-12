@@ -66,6 +66,7 @@ export interface EnrolledVoiceprint {
  * no battery exemption and no in-app install (`canInstallUpdates()` false, no download/install).
  */
 interface PocketNativeModule {
+  readonly supportsHtmlPreview?: boolean;
   startCall(server: string, token: string): void;
   hangup(): void;
   setMuted(muted: boolean): void;

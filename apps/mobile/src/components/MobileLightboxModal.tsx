@@ -6,7 +6,7 @@
  * - Smooth clamped 2D panning when zoomed, swipe & `← / →` gallery navigation, thumbnail strip
  * - Copy path (`expo-clipboard`) and open/save via `PocketNative.openCachedMediaFile` or HTTP(S) URL
  */
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { useCallback, useMemo, useState } from "react";
 import { Image, Linking, Modal, Pressable, ScrollView, View } from "react-native";
 import { Text } from "react-native-paper";
 import { useSafeAreaInsets } from "react-native-safe-area-context";
@@ -24,6 +24,7 @@ import {
   formatLightboxZoomPercent,
   formatMobileByteSize,
   inferMobilePreviewMime,
+  isLightboxSize,
   normalizeRotationDeg,
   stepLightboxZoom,
   wrapLightboxIndex,
@@ -110,23 +111,28 @@ export function MobileLightboxModal({
   const [rotationDeg, setRotationDeg] = useState(0);
   const [checker, setChecker] = useState(false);
   const [stage, setStage] = useState<LightboxSize>({ w: 0, h: 0 });
-  const [natural, setNatural] = useState<LightboxSize | null>(
-    current?.width && current?.height ? { w: current.width, h: current.height } : null,
-  );
+  const [decoded, setDecoded] = useState<LightboxSize | null>(null);
   const [openingExternal, setOpeningExternal] = useState(false);
   const [toastMsg, setToastMsg] = useState<string | null>(null);
 
   const initialNatural = useMemo<LightboxSize | null>(
-    () => (current?.width && current?.height ? { w: current.width, h: current.height } : null),
+    () => {
+      const size = { w: current?.width ?? 0, h: current?.height ?? 0 };
+      return isLightboxSize(size) ? size : null;
+    },
     [current?.height, current?.width],
   );
 
-  // Reset zoom, rotation & dimensions when switching items or closing/reopening.
-  useEffect(() => {
+  const natural = initialNatural ?? decoded;
+
+  // Late metadata for the same item must not reset a gesture or rotation.
+  const [shown, setShown] = useState({ id: current?.id, uri: current?.uri, visible });
+  if (shown.id !== current?.id || shown.uri !== current?.uri || shown.visible !== visible) {
+    setShown({ id: current?.id, uri: current?.uri, visible });
     setScale(MOBILE_LIGHTBOX_FIT_ZOOM);
     setRotationDeg(0);
-    setNatural(initialNatural);
-  }, [current?.id, current?.uri, initialNatural, visible]);
+    setDecoded(null);
+  }
 
   const fitted = useMemo(
     () => computeFittedImageBox(natural, stage, rotationDeg),
@@ -300,6 +306,7 @@ export function MobileLightboxModal({
             </View>
           ) : current?.uri ? (
             <MobileInteractiveImageStage
+              key={current.id}
               uri={current.uri}
               alt={current.name}
               darkBackdrop
@@ -308,7 +315,7 @@ export function MobileLightboxModal({
               scale={scale}
               rotationDeg={rotationDeg}
               onScaleChange={(next) => setScale(clampLightboxZoom(next))}
-              onNaturalSize={setNatural}
+              onNaturalSize={setDecoded}
               onStageSize={setStage}
               onSwipePrev={count > 1 && onIndexChange ? () => go(-1) : undefined}
               onSwipeNext={count > 1 && onIndexChange ? () => go(1) : undefined}

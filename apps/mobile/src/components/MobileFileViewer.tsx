@@ -22,7 +22,7 @@ import { DIRECT_PORTAL_FS_PREFIX, FILES_LIMITS, type Agent, type FileEntry, type
 import { PocketNative } from "../../modules/pocket-native";
 import { detectCodeLanguage, tokenizeCodeLine, type SyntaxTokenKind } from "../lib/codeHighlight";
 import { isAbortError, loadFileFull, type FileFullLoadProgress } from "../lib/fileFullLoad";
-import { parseClickableFileTarget, type ParsedFileTarget } from "../lib/fileLinks";
+import type { ParsedFileTarget } from "../lib/fileLinks";
 import {
   MOBILE_BINARY_CHUNK_REQUEST_BYTES,
   MOBILE_BINARY_PREVIEW_MAX_BYTES,
@@ -83,7 +83,9 @@ import { friendlyError } from "../lib/session";
 import { useSettings } from "../lib/store";
 import { usePalette } from "../theme/theme";
 import { fonts, radius, space, type Palette } from "../theme/tokens";
-import { Md } from "./md";
+import { Md, MdImageContext } from "./md";
+import { DocumentImage, useHtmlImageResolver } from "./DocumentImage";
+import { chooseImageUri, imageReadKey, isDocumentIllustration, resolveDocumentLink } from "../lib/documentMedia";
 import { MobileLightboxModal, type MobileLightboxItem } from "./MobileLightboxModal";
 import {
   MobileDataGrid,
@@ -1318,6 +1320,8 @@ export function MobileFileViewerModal({
 
   const [activeTarget, setActiveTarget] = useState<ParsedFileTarget | null>(target);
   const [slice, setSlice] = useState<FileReadSlice | null>(null);
+  const readKey = imageReadKey(agent.deviceId, agent.key, activeTarget?.path ?? "");
+  const [loadedKey, setLoadedKey] = useState<string | null>(null);
   const [fullText, setFullText] = useState<string>("");
   const [binaryBytes, setBinaryBytes] = useState<Uint8Array | null>(null);
   const [directFileUrl, setDirectFileUrl] = useState<string | null>(null);
@@ -1515,6 +1519,7 @@ export function MobileFileViewerModal({
     abortRef.current = ctrl;
 
     setSlice(null);
+    setLoadedKey(null);
     setFullText("");
     setBinaryBytes(null);
     setDirectFileUrl(null);
@@ -1638,6 +1643,7 @@ export function MobileFileViewerModal({
           },
         );
         if (ctrl.signal.aborted) return;
+        setLoadedKey(imageReadKey(agent.deviceId, agent.key, targetPath));
         setSlice(res.slice);
         setFullText(res.text);
         if (res.cappedBySafetyCeiling) {
@@ -1717,6 +1723,7 @@ export function MobileFileViewerModal({
             if (!eof && chunkOff <= c.offset) break;
           }
           if (ctrl.signal.aborted) return;
+          if (totalGot !== totalSize) throw new Error("文件未完整加载，请重试");
           if (chunks.length > 0) {
             const merged = new Uint8Array(totalGot);
             let pos = 0;
@@ -1726,7 +1733,7 @@ export function MobileFileViewerModal({
             }
             setBinaryBytes(merged);
           }
-        } else if (res.slice.base64) {
+        } else if (res.slice.base64 && !res.slice.truncated) {
           try {
             setBinaryBytes(decodeBase64ToBytes(res.slice.base64));
           } catch {
@@ -1827,18 +1834,8 @@ export function MobileFileViewerModal({
   );
   const resolvedImageUri = useMemo(() => {
     if (!activeTarget || previewKind !== "image") return null;
-    if (slice?.base64 && slice.mime && !slice.truncated) {
-      return `data:${slice.mime};base64,${slice.base64}`;
-    }
-    if (binaryBytes && binaryBytes.length > 0) {
-      const mime = inferMobilePreviewMime(activeTarget.path, slice?.mime);
-      return `data:${mime};base64,${bytesToBase64(binaryBytes)}`;
-    }
-    if (directFileUrl && HTTP_URL_PREFIX_RE.test(directFileUrl)) {
-      return directFileUrl;
-    }
-    return null;
-  }, [activeTarget, binaryBytes, directFileUrl, previewKind, slice?.base64, slice?.mime, slice?.truncated]);
+    return chooseImageUri(readKey, loadedKey, activeTarget.path, slice, binaryBytes, directFileUrl);
+  }, [activeTarget, binaryBytes, directFileUrl, loadedKey, previewKind, readKey, slice]);
 
   const isImage = Boolean(previewKind === "image" && resolvedImageUri);
   const isAudio = Boolean(activeTarget && isMobileAudioPath(activeTarget.path));
@@ -2319,21 +2316,8 @@ export function MobileFileViewerModal({
     onOpenFolder(dir);
   }, [activeTarget, onOpenFolder]);
 
-  const handleMdLinkPress = useCallback(
-    (url: string): boolean => {
-      const parsed = parseClickableFileTarget(url);
-      if (parsed) {
-        setActiveTarget(parsed);
-        return false;
-      }
-      if (/^(?:https?|mailto|tel):/i.test(url.trim())) {
-        void Linking.openURL(url).catch(() => {});
-      }
-      return false;
-    },
-    [],
-  );
-
+  const documentDir = activeTarget?.dirPath ?? "";
+  const resolveHtmlImage = useHtmlImageResolver(agent, documentDir);
   const syntaxColors = useMemo(() => buildSyntaxColors(p), [p]);
   const viewerMdStyle = useMemo(() => buildViewerMdStyles(p, textScale), [p, textScale]);
 
@@ -2844,7 +2828,7 @@ export function MobileFileViewerModal({
 
         {/* Body */}
         <View style={{ flex: 1, minHeight: 0 }}>
-          {loading ? (
+          {loading || (slice && loadedKey !== readKey) ? (
             <View style={{ flex: 1, alignItems: "center", justifyContent: "center", gap: space.sm }}>
               <PocketSpinner size={26} />
               <Text style={{ color: p.muted, fontSize: 13 }}>
@@ -2992,6 +2976,7 @@ export function MobileFileViewerModal({
             </View>
           ) : isImage && resolvedImageUri ? (
             <MobileInteractiveImageStage
+              key={readKey}
               uri={resolvedImageUri}
               alt={activeTarget?.displayName || "图片预览"}
               checker={imgChecker}
@@ -3112,6 +3097,8 @@ export function MobileFileViewerModal({
             />
           ) : isHtml && previewMode === "preview" ? (
             <MobileHtmlPreviewView
+              key={readKey}
+              resolveImage={resolveHtmlImage}
               htmlText={fullText}
               fileName={activeTarget?.displayName || "HTML 页面"}
               directUrl={directFileUrl}
@@ -3120,17 +3107,9 @@ export function MobileFileViewerModal({
               onPreviewImage={openEmbeddedImageInLightbox}
             />
           ) : isMarkdown && previewMode === "preview" ? (
-            <ScrollView
-              contentContainerStyle={{
-                paddingLeft: padLeft + space.xs,
-                paddingRight: padRight + space.xs,
-                paddingVertical: space.md,
-              }}
-            >
-              <Md style={viewerMdStyle} onLinkPress={handleMdLinkPress}>
-                {fixCjkEmphasis(fullText)}
-              </Md>
-            </ScrollView>
+            <MarkdownDocument key={readKey} agent={agent} directory={documentDir} fullText={fullText}
+              style={viewerMdStyle} padLeft={padLeft} padRight={padRight} openFile={setActiveTarget}
+              openImage={openEmbeddedImageInLightbox} onDeleted={onDeleted} />
           ) : (
             <FlashList
               ref={listRef}
@@ -3272,6 +3251,47 @@ export function MobileFileViewerModal({
         />
       </View>
     </Modal>
+  );
+}
+
+/** Leave the original ScrollView mounted while the full-resolution image is open. */
+function MarkdownDocument({ agent, directory, fullText, style, padLeft, padRight, openFile, openImage, onDeleted }: {
+  agent: Agent;
+  directory: string;
+  fullText: string;
+  style: ReturnType<typeof buildViewerMdStyles>;
+  padLeft: number;
+  padRight: number;
+  openFile: (target: ParsedFileTarget) => void;
+  openImage: (uri: string, alt?: string) => void;
+  onDeleted?: (path: string) => void;
+}) {
+  const [illustration, setIllustration] = useState<ParsedFileTarget | null>(null);
+  const openTarget = useCallback((file: ParsedFileTarget) => {
+    if (isDocumentIllustration(file)) setIllustration(file);
+    else openFile(file);
+  }, [openFile]);
+  const renderImage = useCallback(({ src, alt }: { src: string; alt: string }) => (
+    <DocumentImage host={agent} directory={directory} src={src} alt={alt} openFile={openTarget} openImage={openImage} />
+  ), [agent, directory, openTarget, openImage]);
+  const openLink = useCallback((url: string) => {
+    const parsed = resolveDocumentLink(url, directory);
+    if (parsed) openTarget(parsed);
+    else if (/^(?:https?|mailto|tel):/i.test(url.trim())) void Linking.openURL(url).catch(() => {});
+    return false;
+  }, [directory, openTarget]);
+  return (
+    <>
+      <ScrollView contentContainerStyle={{ paddingLeft: padLeft + space.xs, paddingRight: padRight + space.xs, paddingVertical: space.md }}>
+        <MdImageContext.Provider value={renderImage}>
+          <Md style={style} onLinkPress={openLink}>{fixCjkEmphasis(fullText)}</Md>
+        </MdImageContext.Provider>
+      </ScrollView>
+      {illustration && (
+        <MobileFileViewerModal visible agent={agent} target={illustration} onDeleted={onDeleted}
+          onDismiss={() => setIllustration(null)} />
+      )}
+    </>
   );
 }
 

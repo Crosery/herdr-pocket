@@ -5,16 +5,17 @@
  * render. Here one parser serves every message and one renderer serves every message with the same
  * look, so a message only pays for parsing its own text.
  */
-import { memo, useCallback, useMemo, useRef, useState } from "react";
-import { Pressable, ScrollView, StyleSheet, Text, View } from "react-native";
+import { createContext, memo, useCallback, useContext, useMemo, useRef, useState } from "react";
+import { Image, Pressable, ScrollView, StyleSheet, Text, View } from "react-native";
 import { MaterialCommunityIcons } from "@expo/vector-icons";
 import * as Clipboard from "expo-clipboard";
 import * as Haptics from "expo-haptics";
 import * as MarkdownDisplay from "react-native-markdown-display";
 import { AstRenderer, MarkdownIt, parser, renderRules } from "react-native-markdown-display";
 import { detectCodeLanguage, tokenizeCodeLine, type SyntaxTokenKind } from "../lib/codeHighlight";
-import { isSafeMarkdownLink, preprocessMarkdownFileLinks } from "../lib/fileLinks";
+import { isSafeMarkdownLink, parseClickableFileTarget, preprocessMarkdownFileLinks } from "../lib/fileLinks";
 import { fixCjkEmphasis } from "../lib/markdown";
+import { installMarkdownImageRule, markdownImageKind } from "../lib/markdownImages";
 import {
   decodeHtmlEntities,
   normalizeMarkdownHtml,
@@ -426,15 +427,50 @@ const Renderer = AstRenderer as unknown as new (
   maxTopLevelChildren: null,
   topLevelMaxExceededItem: React.ReactNode,
   allowedImageHandlers: string[],
-  defaultImageHandler: string,
+  defaultImageHandler: null,
   debugPrintTree: boolean,
 ) => AstRenderer;
+
+type MdImageInput = { src: string; alt: string };
+
+/** Keep host-specific file access outside the shared, cached Markdown renderer. */
+export const MdImageContext = createContext<((input: MdImageInput) => React.ReactNode) | null>(null);
+
+function MdImage({ src, alt }: MdImageInput) {
+  const renderImage = useContext(MdImageContext);
+  const p = usePalette();
+  const [failed, setFailed] = useState(false);
+  const [aspectRatio, setAspectRatio] = useState(1);
+  const kind = markdownImageKind(src);
+  if (kind && renderImage) return renderImage({ src, alt });
+  if (!failed && (kind === "network" || kind === "raster")) {
+    return (
+      <Image
+        accessible
+        accessibilityLabel={alt || "图片"}
+        source={{ uri: src }}
+        resizeMode="contain"
+        style={{ width: "100%", aspectRatio }}
+        onLoad={({ nativeEvent: { source } }) => {
+          if (source.width > 0 && source.height > 0) setAspectRatio(source.width / source.height);
+        }}
+        onError={() => setFailed(true)}
+      />
+    );
+  }
+  const name = alt || (kind === "local" ? parseClickableFileTarget(src)?.displayName : null);
+  return <Text selectable style={{ color: p.muted }}>{name ? `图片：${name}` : "图片暂不可用"}</Text>;
+}
 
 /** The parser <Markdown> uses by default, extended to permit safe `file://` links. */
 const PARSER = MarkdownIt({ typographer: true });
 PARSER.validateLink = isSafeMarkdownLink;
+installMarkdownImageRule(PARSER);
 const RULES = {
   ...renderRules,
+  image: (node: MarkdownDisplay.ASTNode) => (
+    <MdImage key={node.key} src={node.attributes.src ?? ""} alt={node.attributes.alt || node.content || ""} />
+  ),
   fence: (node: MdAstNode) => (
     <CodeFenceBlock key={node.key} content={node.content ?? ""} info={node.sourceInfo ?? node.info} />
   ),
@@ -533,7 +569,7 @@ const RULES = {
     );
   },
 };
-const IMAGE_HANDLERS = ["data:image/png;base64", "data:image/gif;base64", "data:image/jpeg;base64", "data:image/webp;base64", "https://", "http://"];
+const IMAGE_HANDLERS = ["https://", "http://"];
 const TOO_LONG = <Text key="dotdotdot">...</Text>;
 
 const compiledStyles = new WeakMap<object, StyleMap>();
@@ -563,7 +599,7 @@ function rendererFor(style: StyleMap, onLinkPress?: MdLinkPressHandler): AstRend
   if (!onLinkPress) {
     let r = defaultRenderers.get(style);
     if (!r) {
-      r = new Renderer(RULES, compiledStyleFor(style), onLinkPress, null, TOO_LONG, IMAGE_HANDLERS, "https://", false);
+      r = new Renderer(RULES, compiledStyleFor(style), onLinkPress, null, TOO_LONG, IMAGE_HANDLERS, null, false);
       defaultRenderers.set(style, r);
     }
     return r;
@@ -575,7 +611,7 @@ function rendererFor(style: StyleMap, onLinkPress?: MdLinkPressHandler): AstRend
   }
   let r = byHandler.get(onLinkPress);
   if (!r) {
-    r = new Renderer(RULES, compiledStyleFor(style), onLinkPress, null, TOO_LONG, IMAGE_HANDLERS, "https://", false);
+    r = new Renderer(RULES, compiledStyleFor(style), onLinkPress, null, TOO_LONG, IMAGE_HANDLERS, null, false);
     byHandler.set(onLinkPress, r);
   }
   return r;

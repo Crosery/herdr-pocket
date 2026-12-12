@@ -20,6 +20,13 @@ class PocketNativeModule : Module() {
   override fun definition() = ModuleDefinition {
     Name("PocketNative")
 
+    Constant("supportsHtmlPreview") { true }
+    View(PocketHtmlPreview::class) {
+      Events("onPreviewError")
+      Prop("html") { view: PocketHtmlPreview, html: String -> view.render(html) }
+      OnViewDestroys { view: PocketHtmlPreview -> view.dispose() }
+    }
+
     Events(
       "onCall",
       "onCallEvent",

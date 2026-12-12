@@ -6,9 +6,9 @@
  * - `MobileInteractiveImageStage` (pinch / double-tap / pan / rotate / swipe / checkerboard image canvas)
  * - `MobilePdfPreviewCard` (PDF page count + direct LAN / native QuickLook / system viewer card)
  * - `MobileSvgViewer` (native `SvgXml` vector preview with zoom & checkerboard)
- * - `MobileHtmlPreviewView` (structured HTML preview + open in browser/system viewer)
+ * - `MobileHtmlPreviewView` (offline native HTML preview + text fallback)
  */
-import { Component, memo, useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
+import { Component, memo, useCallback, useEffect, useLayoutEffect, useMemo, useState, type ReactNode } from "react";
 import {
   Image,
   Linking,
@@ -21,6 +21,9 @@ import {
   type GestureResponderEvent,
   type LayoutChangeEvent,
 } from "react-native";
+import { requireNativeView } from "expo";
+import { PocketNative } from "../../modules/pocket-native";
+import { prepareMobileHtml, resolveMobileHtmlImages, mobileHtmlFallback, type HtmlImageResolver } from "../lib/mobileHtmlPreview";
 import { FlashList, type ListRenderItem } from "@shopify/flash-list";
 import { Text } from "react-native-paper";
 import * as Clipboard from "expo-clipboard";
@@ -36,14 +39,18 @@ import {
   computeFittedImageBox,
   formatLightboxZoomPercent,
   formatMobileByteSize,
+  isLightboxSize,
   normalizeRotationDeg,
   parseHtmlToDocBlocks,
   stepLightboxZoom,
   toggleLightboxDoubleTapScale,
+  zoomLightboxAt,
   type DocBlock,
   type DocPreviewData,
   type DocRun,
+  type LightboxPoint,
   type LightboxSize,
+  type LightboxViewState,
   type SlidePreviewData,
   type TablePreviewData,
 } from "../lib/filePreview";
@@ -1131,12 +1138,21 @@ export function MobileSlideViewer({
 // 4. MobileInteractiveImageStage (Pinch, Double-Tap, Pan, Rotate & Swipe)
 // ---------------------------------------------------------------------------
 
-function touchDistance(evt: GestureResponderEvent): number | null {
-  const touches = evt.nativeEvent.touches;
-  if (!touches || touches.length < 2) return null;
-  const a = touches[0]!;
-  const b = touches[1]!;
-  return Math.hypot(a.pageX - b.pageX, a.pageY - b.pageY);
+// The stage owns all touches (box-only), so local positions never follow the transformed image.
+function lightboxTouch(touch: { locationX: number; locationY: number }, stage: LightboxSize): LightboxPoint {
+  return { x: touch.locationX - stage.w / 2, y: touch.locationY - stage.h / 2 };
+}
+
+function lightboxPinch(evt: GestureResponderEvent, stage: LightboxSize) {
+  const [a, b] = evt.nativeEvent.touches;
+  if (!a || !b) return null;
+  return {
+    distance: Math.hypot(a.pageX - b.pageX, a.pageY - b.pageY),
+    midpoint: lightboxTouch({
+      locationX: (a.locationX + b.locationX) / 2,
+      locationY: (a.locationY + b.locationY) / 2,
+    }, stage),
+  };
 }
 
 export interface MobileInteractiveImageStageProps {
@@ -1154,6 +1170,120 @@ export interface MobileInteractiveImageStageProps {
   onSwipeNext?: () => void;
   onSingleTap?: () => void;
   onError?: () => void;
+}
+
+type ImageGestureContext = Pick<
+  MobileInteractiveImageStageProps,
+  "uri" | "scale" | "onScaleChange" | "onSwipePrev" | "onSwipeNext" | "onSingleTap"
+> & { pan: LightboxPoint; visual: LightboxSize; stage: LightboxSize };
+
+function createImageResponder(setPan: (point: LightboxPoint) => void) {
+  let cur: ImageGestureContext;
+  let pinch: ReturnType<typeof lightboxPinch> = null;
+  let start: LightboxViewState = { scale: MOBILE_LIGHTBOX_FIT_ZOOM, x: 0, y: 0 };
+  let moved = false;
+  let wasPinch = false;
+  let lastTap: (LightboxPoint & { time: number }) | null = null;
+  const snapshot = () => ({ scale: cur.scale, ...cur.pan });
+  const apply = (view: LightboxViewState) => {
+    // The next finger may land or lift before React commits this move.
+    if (view.scale !== cur.scale) {
+      cur.scale = view.scale;
+      cur.onScaleChange(view.scale);
+    }
+    if (view.x !== cur.pan.x || view.y !== cur.pan.y) {
+      cur.pan = { x: view.x, y: view.y };
+      setPan(cur.pan);
+    }
+  };
+  const rebase = (evt: GestureResponderEvent) => {
+    start = snapshot();
+    pinch = lightboxPinch(evt, cur.stage);
+    if (pinch) {
+      wasPinch = true;
+      lastTap = null;
+    } else if (evt.nativeEvent.touches[0]) {
+      // Store the offset from the remaining finger. PanResponder dx/dy span the whole gesture.
+      const finger = lightboxTouch(evt.nativeEvent.touches[0], cur.stage);
+      start.x -= finger.x;
+      start.y -= finger.y;
+    }
+  };
+  const responder = PanResponder.create({
+    onStartShouldSetPanResponder: () => true,
+    onMoveShouldSetPanResponder: (_evt, gs) =>
+      Math.abs(gs.dx) > DRAG_ACTIVATE_PX || Math.abs(gs.dy) > DRAG_ACTIVATE_PX,
+    onPanResponderGrant: (evt) => {
+      moved = false;
+      wasPinch = false;
+      rebase(evt);
+    },
+    onPanResponderStart: rebase,
+    onPanResponderEnd: rebase,
+    onPanResponderMove: (evt, gs) => {
+      const next = lightboxPinch(evt, cur.stage);
+      if (next) {
+        if (!pinch || !pinch.distance) {
+          rebase(evt);
+          return;
+        }
+        const scale = clampLightboxZoom(start.scale * next.distance / pinch.distance);
+        apply(zoomLightboxAt(start, scale, pinch.midpoint, next.midpoint, cur.visual, cur.stage));
+        return;
+      }
+      if (Math.abs(gs.dx) > DRAG_ACTIVATE_PX || Math.abs(gs.dy) > DRAG_ACTIVATE_PX) {
+        moved = true;
+        lastTap = null;
+      }
+      const touch = evt.nativeEvent.touches[0];
+      if (touch && canLightboxPan(cur.scale, cur.visual, cur.stage)) {
+        const finger = lightboxTouch(touch, cur.stage);
+        apply(clampLightboxPan(
+          { scale: cur.scale, x: start.x + finger.x, y: start.y + finger.y }, cur.visual, cur.stage,
+        ));
+      }
+    },
+    onPanResponderRelease: (evt, gs) => {
+      if (wasPinch) return;
+      if (!moved) {
+        const pos = lightboxTouch(evt.nativeEvent, cur.stage);
+        const time = evt.nativeEvent.timestamp;
+        if (
+          lastTap && time > lastTap.time && time - lastTap.time <= DOUBLE_TAP_WINDOW_MS &&
+          Math.hypot(pos.x - lastTap.x, pos.y - lastTap.y) <= DOUBLE_TAP_MAX_DRIFT_PX
+        ) {
+          lastTap = null;
+          apply(zoomLightboxAt(snapshot(), toggleLightboxDoubleTapScale(cur.scale), pos, pos, cur.visual, cur.stage));
+        } else {
+          lastTap = { ...pos, time };
+          cur.onSingleTap?.();
+        }
+      } else if (
+        cur.scale <= MOBILE_LIGHTBOX_FIT_ZOOM + MOBILE_LIGHTBOX_ZOOM_EPSILON &&
+        Math.abs(gs.dx) >= SWIPE_NAV_THRESHOLD_PX &&
+        Math.abs(gs.dx) > Math.abs(gs.dy) * SWIPE_HORIZONTAL_BIAS
+      ) {
+        if (gs.dx > 0) cur.onSwipePrev?.();
+        else cur.onSwipeNext?.();
+      }
+    },
+    onPanResponderTerminate: () => {
+      pinch = null;
+      lastTap = null;
+    },
+  });
+  return {
+    panHandlers: responder.panHandlers,
+    update(next: ImageGestureContext) {
+      if (cur && cur.uri !== next.uri) {
+        pinch = null;
+        wasPinch = true;
+        lastTap = null;
+      }
+      cur = next;
+    },
+    isCurrent: (uri: string) => cur?.uri === uri,
+  };
 }
 
 export function MobileInteractiveImageStage({
@@ -1174,161 +1304,35 @@ export function MobileInteractiveImageStage({
 }: MobileInteractiveImageStageProps) {
   const p = usePalette();
   const [stage, setStage] = useState<LightboxSize>({ w: 0, h: 0 });
-  const [natural, setNatural] = useState<LightboxSize | null>(initialNatural);
-  const [pan, setPan] = useState<{ x: number; y: number }>({ x: 0, y: 0 });
+  const [decoded, setDecoded] = useState<LightboxSize | null>(null);
+  const natural = isLightboxSize(initialNatural) ? initialNatural : decoded;
+  const [pan, setPan] = useState<LightboxPoint>({ x: 0, y: 0 });
   const [imgError, setImgError] = useState(false);
 
   const normRot = normalizeRotationDeg(rotationDeg);
   const fitted = useMemo(() => computeFittedImageBox(natural, stage, normRot), [natural, normRot, stage]);
 
-  useEffect(() => {
-    setNatural(initialNatural);
+  // Clamp during the same render so an old image or pan cannot flash after layout changes.
+  const [shownUri, setShownUri] = useState(uri);
+  const clamped = clampLightboxPan({ scale, x: pan.x, y: pan.y }, fitted.visual, stage);
+  if (shownUri !== uri) {
+    setShownUri(uri);
+    setDecoded(null);
     setPan({ x: 0, y: 0 });
     setImgError(false);
-  }, [initialNatural, uri]);
+  } else if (clamped.x !== pan.x || clamped.y !== pan.y) {
+    setPan({ x: clamped.x, y: clamped.y });
+  }
 
-  useEffect(() => {
-    setPan((prev) => {
-      if (scale <= MOBILE_LIGHTBOX_FIT_ZOOM + MOBILE_LIGHTBOX_ZOOM_EPSILON) {
-        return { x: 0, y: 0 };
-      }
-      const clamped = clampLightboxPan({ scale, x: prev.x, y: prev.y }, fitted.visual, stage);
-      return { x: clamped.x, y: clamped.y };
-    });
-  }, [fitted.visual, normRot, scale, stage]);
-
-  const liveRef = useRef({
-    scale,
-    pan,
-    visual: fitted.visual,
-    stage,
-    onScaleChange,
-    onSwipePrev,
-    onSwipeNext,
-    onSingleTap,
+  const panResponder = useMemo(() => createImageResponder(setPan), []);
+  useLayoutEffect(() => {
+    panResponder.update({ uri, scale, pan, visual: fitted.visual, stage, onScaleChange, onSwipePrev, onSwipeNext, onSingleTap });
   });
-  liveRef.current = {
-    scale,
-    pan,
-    visual: fitted.visual,
-    stage,
-    onScaleChange,
-    onSwipePrev,
-    onSwipeNext,
-    onSingleTap,
-  };
-
-  const gestureRef = useRef<{
-    pinchStartDist: number | null;
-    pinchStartScale: number;
-    panStartX: number;
-    panStartY: number;
-    moved: boolean;
-    wasPinch: boolean;
-    lastTapAt: number;
-    lastTapX: number;
-    lastTapY: number;
-  }>({
-    pinchStartDist: null,
-    pinchStartScale: MOBILE_LIGHTBOX_FIT_ZOOM,
-    panStartX: 0,
-    panStartY: 0,
-    moved: false,
-    wasPinch: false,
-    lastTapAt: 0,
-    lastTapX: 0,
-    lastTapY: 0,
-  });
-
-  const panResponder = useMemo(
-    () =>
-      PanResponder.create({
-        onStartShouldSetPanResponder: () => true,
-        onMoveShouldSetPanResponder: (_evt, gs) =>
-          Math.abs(gs.dx) > DRAG_ACTIVATE_PX || Math.abs(gs.dy) > DRAG_ACTIVATE_PX,
-        onPanResponderGrant: (evt) => {
-          const g = gestureRef.current;
-          const dist = touchDistance(evt);
-          g.moved = false;
-          g.wasPinch = dist !== null;
-          g.pinchStartDist = dist;
-          g.pinchStartScale = liveRef.current.scale;
-          g.panStartX = liveRef.current.pan.x;
-          g.panStartY = liveRef.current.pan.y;
-        },
-        onPanResponderMove: (evt, gs) => {
-          const g = gestureRef.current;
-          const cur = liveRef.current;
-          const dist = touchDistance(evt);
-          if (dist !== null) {
-            g.moved = true;
-            g.wasPinch = true;
-            if (g.pinchStartDist === null || g.pinchStartDist < 1) {
-              g.pinchStartDist = dist;
-              g.pinchStartScale = cur.scale;
-              return;
-            }
-            const nextScale = clampLightboxZoom(g.pinchStartScale * (dist / g.pinchStartDist));
-            cur.onScaleChange(nextScale);
-            return;
-          }
-          if (Math.abs(gs.dx) > DRAG_ACTIVATE_PX || Math.abs(gs.dy) > DRAG_ACTIVATE_PX) {
-            g.moved = true;
-          }
-          if (canLightboxPan(cur.scale, cur.visual, cur.stage)) {
-            const clamped = clampLightboxPan(
-              { scale: cur.scale, x: g.panStartX + gs.dx, y: g.panStartY + gs.dy },
-              cur.visual,
-              cur.stage,
-            );
-            setPan({ x: clamped.x, y: clamped.y });
-          }
-        },
-        onPanResponderRelease: (evt, gs) => {
-          const g = gestureRef.current;
-          const cur = liveRef.current;
-          if (!g.wasPinch && !g.moved) {
-            const now = Date.now();
-            const px = evt.nativeEvent.pageX;
-            const py = evt.nativeEvent.pageY;
-            const dt = now - g.lastTapAt;
-            const dd = Math.hypot(px - g.lastTapX, py - g.lastTapY);
-            if (dt > 0 && dt <= DOUBLE_TAP_WINDOW_MS && dd <= DOUBLE_TAP_MAX_DRIFT_PX) {
-              g.lastTapAt = 0;
-              const nextScale = toggleLightboxDoubleTapScale(cur.scale);
-              cur.onScaleChange(nextScale);
-              if (nextScale <= MOBILE_LIGHTBOX_FIT_ZOOM + MOBILE_LIGHTBOX_ZOOM_EPSILON) {
-                setPan({ x: 0, y: 0 });
-              }
-            } else {
-              g.lastTapAt = now;
-              g.lastTapX = px;
-              g.lastTapY = py;
-              cur.onSingleTap?.();
-            }
-          } else if (
-            !g.wasPinch &&
-            cur.scale <= MOBILE_LIGHTBOX_FIT_ZOOM + MOBILE_LIGHTBOX_ZOOM_EPSILON &&
-            Math.abs(gs.dx) >= SWIPE_NAV_THRESHOLD_PX &&
-            Math.abs(gs.dx) > Math.abs(gs.dy) * SWIPE_HORIZONTAL_BIAS
-          ) {
-            if (gs.dx > 0) cur.onSwipePrev?.();
-            else cur.onSwipeNext?.();
-          }
-          g.pinchStartDist = null;
-          g.wasPinch = false;
-        },
-        onPanResponderTerminate: () => {
-          gestureRef.current.pinchStartDist = null;
-          gestureRef.current.wasPinch = false;
-        },
-      }),
-    [],
-  );
 
   const handleLayout = useCallback(
     (e: LayoutChangeEvent) => {
       const next = { w: e.nativeEvent.layout.width, h: e.nativeEvent.layout.height };
+      if (!isLightboxSize(next)) return;
       setStage((prev) => (prev.w === next.w && prev.h === next.h ? prev : next));
       onStageSize?.(next);
     },
@@ -1338,6 +1342,7 @@ export function MobileInteractiveImageStage({
   return (
     <View
       onLayout={handleLayout}
+      pointerEvents="box-only"
       {...panResponder.panHandlers}
       style={{
         flex: 1,
@@ -1385,13 +1390,14 @@ export function MobileInteractiveImageStage({
             style={{ width: fitted.base.w, height: fitted.base.h }}
             onLoad={(e) => {
               const src = e.nativeEvent?.source;
-              if (src && src.width > 0 && src.height > 0) {
-                const measured = { w: src.width, h: src.height };
-                setNatural(measured);
-                onNaturalSize?.(measured);
-              }
+              if (!panResponder.isCurrent(uri) || !src || isLightboxSize(initialNatural)) return;
+              const measured = { w: src.width, h: src.height };
+              if (!isLightboxSize(measured)) return;
+              setDecoded(measured);
+              onNaturalSize?.(measured);
             }}
             onError={() => {
+              if (!panResponder.isCurrent(uri)) return;
               setImgError(true);
               onError?.();
             }}
@@ -1802,8 +1808,13 @@ export function MobileSvgViewer({
 }
 
 // ---------------------------------------------------------------------------
-// 7. MobileHtmlPreviewView (Structured HTML Preview + Open in Browser/System)
+// 7. MobileHtmlPreviewView (Static HTML Preview + Open in Browser/System)
 // ---------------------------------------------------------------------------
+
+// Expo Go and older native builds have no preview view manager.
+const NativeHtmlPreview = PocketNative?.supportsHtmlPreview
+  ? requireNativeView<{ html: string; style: { flex: number }; onPreviewError: () => void }>("PocketNative")
+  : null;
 
 export function MobileHtmlPreviewView({
   htmlText,
@@ -1812,8 +1823,10 @@ export function MobileHtmlPreviewView({
   onOpenBrowser,
   onOpenCached,
   onPreviewImage,
+  resolveImage,
 }: {
   htmlText: string;
+  resolveImage?: HtmlImageResolver;
   fileName: string;
   directUrl?: string | null;
   onOpenBrowser?: () => void;
@@ -1821,7 +1834,20 @@ export function MobileHtmlPreviewView({
   onPreviewImage?: (uri: string, alt?: string) => void;
 }) {
   const p = usePalette();
-  const parsedDoc = useMemo(() => parseHtmlToDocBlocks(htmlText), [htmlText]);
+  const doc = useMemo(() => prepareMobileHtml(htmlText), [htmlText]);
+  const [resolved, setResolved] = useState<{ doc: typeof doc; resolver: HtmlImageResolver; html: string } | null>(null);
+  const [failed, setFailed] = useState<typeof doc | null>(null);
+  useEffect(() => {
+    if (!resolveImage || !doc.paths.length) return;
+    const controller = new AbortController();
+    void resolveMobileHtmlImages(doc, resolveImage, controller.signal).then((html) => {
+      if (!controller.signal.aborted) setResolved({ doc, resolver: resolveImage, html });
+    });
+    return () => controller.abort();
+  }, [doc, resolveImage]);
+  const html = resolved?.doc === doc && resolved.resolver === resolveImage ? resolved.html : doc.html;
+  const fallback = !NativeHtmlPreview || failed === doc;
+  const parsedDoc = useMemo(() => (fallback ? mobileHtmlFallback(html) : null), [fallback, html]);
 
   return (
     <View style={{ flex: 1, minHeight: 0, backgroundColor: p.page }}>
@@ -1841,7 +1867,7 @@ export function MobileHtmlPreviewView({
         <View style={{ flex: 1, minWidth: 0, flexDirection: "row", alignItems: "center", gap: 6 }}>
           <MaterialCommunityIcons name="language-html5" size={16} color={p.accentText} />
           <Text numberOfLines={1} style={{ flex: 1, color: p.accentText, fontFamily: fonts.bodySemi, fontSize: 12 }}>
-            {directUrl ? "已支持直连浏览器渲染，下方为结构化内容预览" : "结构化 HTML 预览（可切至源码查看完整标签）"}
+            {fallback ? "网页预览不可用，已切换到文字" : "静态预览 · 脚本和外部资源已停用"}
           </Text>
         </View>
         {directUrl && onOpenBrowser ? (
@@ -1855,12 +1881,16 @@ export function MobileHtmlPreviewView({
         ) : null}
       </View>
 
-      <MobileDocViewer
-        doc={parsedDoc}
-        fileName={fileName}
-        formatLabel="HTML 文档"
-        onPreviewImage={onPreviewImage}
-      />
+      {NativeHtmlPreview && !fallback ? (
+        <NativeHtmlPreview html={html} style={{ flex: 1 }} onPreviewError={() => setFailed(doc)} />
+      ) : (
+        <MobileDocViewer
+          doc={parsedDoc}
+          fileName={fileName}
+          formatLabel="HTML 文档"
+          onPreviewImage={onPreviewImage}
+        />
+      )}
     </View>
   );
 }
