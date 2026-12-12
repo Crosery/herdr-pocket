@@ -173,6 +173,20 @@ Android 只接受和已装 App 签名相同的更新。keystore 文件或密码�
 
 同理，换签名就要卸载重装：从 debug 签名的测试包换到正式签名的包，需要卸载重装一次。fork 如果没改包名，用自己的密钥签出的 APK 不能覆盖安装官方签名的 App，反过来也不行。
 
+## Linux 桌面端应用内更新与自定义启动器
+
+Linux 桌面端点击「立即重启并更新」后，应用会释放独立后台更新脚本 `~/.local/state/herdr-pocket/updates/apply-update-linux.sh`，并记录以下诊断文件：
+
+- `~/.local/state/herdr-pocket/updates/apply-update-linux.log`：按 UTC 时间记录锁获取、旧进程退出等待、原子替换、权限校验与探活结果。
+- `~/.local/state/herdr-pocket/updates/last-launch.log`：保留最近一次重启子进程的 stdout/stderr（单槽覆盖，不会无限累积），用于排查探活窗口之后才出现的 WebKitGTK / GStreamer 错误。
+
+若通过自定义包装脚本或 `.desktop` 入口启动（例如将 AppImage 解包到宿主系统 `libwebkit2gtk-4.1` 环境运行），可通过以下任一方式让应用内更新始终回调同一启动器（脚本会校验目标必须是普通可执行文件，绝不经 `eval` 或 `sh -c` 执行）：
+
+1. 环境变量：`export HERDR_POCKET_DESKTOP_LAUNCHER=/path/to/your-launcher.sh`（更新脚本重启新进程时会自动继续透传该变量）。
+2. 持久化配置文件：将可执行启动器路径写入 `~/.config/herdr-pocket/desktop-launcher`（首行非注释路径，也可用 `HERDR_POCKET_LAUNCHER_FILE` 覆盖路径）。
+
+若 AppImage 下遇到 GTK 主题被默认覆盖为 `Adwaita:light`，可通过 `HERDR_POCKET_GTK_THEME` 或 `APPIMAGE_GTK_THEME` 覆盖。
+
 ## CI
 
 `.github/workflows/ci.yml` 在推送到 main 和每个 PR 上运行：安装依赖、类型检查、relay / hostd / update 测试、shellcheck 检查安装脚本、打一次发布包、Android App 类型检查、构建一次中转服务镜像（不推送）。

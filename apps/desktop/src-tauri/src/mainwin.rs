@@ -8,6 +8,7 @@
 use crate::{config, logging, resources};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
+use std::collections::VecDeque;
 use std::fs;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -706,9 +707,242 @@ pub fn app_menu(app: &AppHandle) -> tauri::Result<tauri::menu::Menu<tauri::Wry>>
     Menu::with_items(app, &[&app_items, &edit, &window])
 }
 
+/// Light-theme backing surface matching `apps/desktop/src/styles/tokens.css` (`--page: #FFFFFF`).
+pub const MAIN_WINDOW_LIGHT_BG: (u8, u8, u8, u8) = (255, 255, 255, 255);
+/// Dark-theme backing surface matching `apps/desktop/src/styles/tokens.css` (`--page: #0E0F12`).
+pub const MAIN_WINDOW_DARK_BG: (u8, u8, u8, u8) = (14, 15, 18, 255);
+
+/// Rolling window (seconds) used to bound automatic Linux WebKitWebProcess crash reloads (#48).
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+pub const WEB_PROCESS_CRASH_WINDOW_SECS: u64 = 60;
+/// Maximum automatic reloads allowed within `WEB_PROCESS_CRASH_WINDOW_SECS` before falling back to
+/// the built-in HTML recovery screen (prevents infinite reload loops on persistent SIGABRT).
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+pub const WEB_PROCESS_MAX_AUTO_RELOADS: usize = 2;
+/// Backoff delays (ms) before automatic reload attempt #1 and attempt #2.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+pub const WEB_PROCESS_RELOAD_BACKOFF_MS: [u64; WEB_PROCESS_MAX_AUTO_RELOADS] = [300, 1500];
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+const WEB_PROCESS_TRACKER_MAX_LEN: usize = WEB_PROCESS_MAX_AUTO_RELOADS + 8;
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+const DEFAULT_APP_RECOVERY_URI: &str = "tauri://localhost/";
+
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WebProcessTerminationKind {
+    Crashed,
+    ExceededMemoryLimit,
+    TerminatedByApi,
+    Unknown,
+}
+
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+impl WebProcessTerminationKind {
+    pub const fn as_log_str(self) -> &'static str {
+        match self {
+            Self::Crashed => "crashed",
+            Self::ExceededMemoryLimit => "exceeded_memory_limit",
+            Self::TerminatedByApi => "terminated_by_api",
+            Self::Unknown => "unknown",
+        }
+    }
+
+    pub const fn zh_label(self) -> &'static str {
+        match self {
+            Self::Crashed => "WebKitWebProcess 意外崩溃（SIGABRT / SIGSEGV）",
+            Self::ExceededMemoryLimit => "WebKitWebProcess 内存占用超出系统限制",
+            Self::TerminatedByApi => "WebKitWebProcess 已被系统主动终止",
+            Self::Unknown => "WebKitWebProcess 异常退出",
+        }
+    }
+}
+
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WebProcessRecoveryAction {
+    Ignore,
+    AutoReload { attempt: usize, backoff_ms: u64 },
+    ShowRecoveryPage { crashes_in_window: usize },
+}
+
+/// Deterministic, bounded recovery policy for WebKitWebProcess terminations (cross-platform testable).
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+#[derive(Debug, Default)]
+pub struct WebProcessRecoveryTracker {
+    crash_timestamps_ms: VecDeque<u64>,
+}
+
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+impl WebProcessRecoveryTracker {
+    pub fn new() -> Self {
+        Self {
+            crash_timestamps_ms: VecDeque::new(),
+        }
+    }
+
+    pub fn record_termination(
+        &mut self,
+        kind: WebProcessTerminationKind,
+        now_ms: u64,
+    ) -> WebProcessRecoveryAction {
+        if kind == WebProcessTerminationKind::TerminatedByApi {
+            return WebProcessRecoveryAction::Ignore;
+        }
+        let window_ms = WEB_PROCESS_CRASH_WINDOW_SECS.saturating_mul(1000);
+        let cutoff = now_ms.saturating_sub(window_ms);
+        // Evict both expired timestamps and future entries caused by partial backward clock jumps.
+        self.crash_timestamps_ms
+            .retain(|&ts| ts >= cutoff && ts <= now_ms);
+        self.crash_timestamps_ms.push_back(now_ms);
+        while self.crash_timestamps_ms.len() > WEB_PROCESS_TRACKER_MAX_LEN {
+            self.crash_timestamps_ms.pop_front();
+        }
+
+        let count = self.crash_timestamps_ms.len();
+        if count <= WEB_PROCESS_MAX_AUTO_RELOADS {
+            WebProcessRecoveryAction::AutoReload {
+                attempt: count,
+                backoff_ms: WEB_PROCESS_RELOAD_BACKOFF_MS[count - 1],
+            }
+        } else {
+            WebProcessRecoveryAction::ShowRecoveryPage {
+                crashes_in_window: count,
+            }
+        }
+    }
+
+    #[allow(dead_code)]
+    pub fn reset(&mut self) {
+        self.crash_timestamps_ms.clear();
+    }
+}
+
+/// Resolves the opaque RGBA background matching `general.theme` and the OS fallback theme so the
+/// main window never flashes bare GTK `Adwaita:light` (`#F6F5F4`) during init, reload, or recovery.
+pub fn resolve_theme_background_rgba(theme: &str, os_dark: bool) -> (u8, u8, u8, u8) {
+    match theme.trim().to_ascii_lowercase().as_str() {
+        "dark" => MAIN_WINDOW_DARK_BG,
+        "light" => MAIN_WINDOW_LIGHT_BG,
+        _ if os_dark => MAIN_WINDOW_DARK_BG,
+        _ => MAIN_WINDOW_LIGHT_BG,
+    }
+}
+
+/// Validates that a recovery reload target belongs strictly to the app's own origin (`tauri://` or
+/// loopback `tauri.localhost` / dev `localhost:1420`), rejecting `javascript:`, `file:`, or remote URLs.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+pub fn sanitize_recovery_app_uri(raw: Option<&str>) -> String {
+    let Some(trimmed) = raw.map(str::trim).filter(|s| !s.is_empty()) else {
+        return DEFAULT_APP_RECOVERY_URI.to_string();
+    };
+    let Ok(parsed) = url::Url::parse(trimmed) else {
+        return DEFAULT_APP_RECOVERY_URI.to_string();
+    };
+    let allowed = match parsed.scheme() {
+        "tauri" => parsed.host_str() == Some("localhost"),
+        "http" | "https" => {
+            matches!(parsed.host_str(), Some("tauri.localhost"))
+                || (cfg!(debug_assertions)
+                    && parsed.host_str() == Some("localhost")
+                    && parsed.port() == Some(1420))
+        }
+        _ => false,
+    };
+    if allowed {
+        parsed.to_string()
+    } else {
+        DEFAULT_APP_RECOVERY_URI.to_string()
+    }
+}
+
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+fn escape_html(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    for ch in raw.chars() {
+        match ch {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '"' => out.push_str("&quot;"),
+            '\'' => out.push_str("&#39;"),
+            _ => out.push(ch),
+        }
+    }
+    out
+}
+
+/// Generates a self-contained, zero-emoji, zero-external-resource recovery page rendered when
+/// Linux WebKitWebProcess crashes repeatedly within `WEB_PROCESS_CRASH_WINDOW_SECS` (#48).
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+pub fn build_web_process_recovery_html(
+    kind: WebProcessTerminationKind,
+    app_uri: Option<&str>,
+    dark: bool,
+    in_appimage: bool,
+    crashes_in_window: usize,
+    log_hint: Option<&str>,
+) -> String {
+    let safe_uri = sanitize_recovery_app_uri(app_uri);
+    let safe_uri_attr = escape_html(&safe_uri);
+    let reason_text = escape_html(kind.zh_label());
+    let reason_code = escape_html(kind.as_log_str());
+    let (bg, card_bg, border, ink, muted, accent, accent_fg) = if dark {
+        ("#0E0F12", "#17181E", "#2A2C36", "#F4F5F8", "#9CA3AF", "#F279A6", "#141118")
+    } else {
+        ("#FFFFFF", "#FFF8FB", "#F3D7E3", "#1F2329", "#5F6672", "#E04F82", "#FFFFFF")
+    };
+    let appimage_tip = if in_appimage {
+        "<p class=\"hint\">当前正通过 Linux AppImage 运行。如反复崩溃，可尝试退出后重新启动，或在终端使用 <code>WEBKIT_DISABLE_DMABUF_RENDERER=1</code> / <code>.deb</code> 安装包排查图形或媒体库兼容问题。</p>"
+    } else {
+        "<p class=\"hint\">如果问题持续出现，请检查桌面日志或尝试重新启动应用。</p>"
+    };
+    let log_block = match log_hint.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(path) => format!(
+            "<p class=\"meta\">诊断日志目录：<code>{}</code></p>",
+            escape_html(path)
+        ),
+        None => String::new(),
+    };
+    format!(
+        r#"<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>Herdr Pocket · 渲染进程恢复</title>
+<style>
+  html, body {{ margin: 0; height: 100%; background: {bg}; color: {ink}; font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "Noto Sans CJK SC", sans-serif; }}
+  body {{ display: flex; align-items: center; justify-content: center; padding: 24px; box-sizing: border-box; }}
+  .card {{ max-width: 520px; width: 100%; background: {card_bg}; border: 1px solid {border}; border-radius: 14px; padding: 24px 26px; box-sizing: border-box; }}
+  h1 {{ margin: 0 0 10px; font-size: 18px; font-weight: 700; }}
+  p {{ margin: 0 0 12px; font-size: 13.5px; line-height: 1.6; color: {muted}; }}
+  .badge {{ display: inline-block; padding: 2px 8px; border-radius: 999px; font-size: 12px; font-family: ui-monospace, SFMono-Regular, Menlo, monospace; border: 1px solid {border}; color: {ink}; margin-bottom: 12px; }}
+  code {{ font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 12px; word-break: break-all; }}
+  .actions {{ display: flex; gap: 10px; margin-top: 18px; flex-wrap: wrap; }}
+  a.btn {{ display: inline-flex; align-items: center; justify-content: center; padding: 8px 16px; border-radius: 8px; font-size: 13.5px; font-weight: 600; text-decoration: none; background: {accent}; color: {accent_fg}; }}
+  .meta {{ font-size: 12px; opacity: 0.88; }}
+</style>
+</head>
+<body>
+  <main class="card" role="alert" data-recovery-reason="{reason_code}">
+    <div class="badge">{reason_code} · {crashes_in_window} 次</div>
+    <h1>界面渲染进程异常退出</h1>
+    <p>原因：{reason_text}。为避免死循环白屏，已暂停自动重试并将崩溃记录写入桌面日志。</p>
+    {appimage_tip}
+    {log_block}
+    <div class="actions">
+      <a class="btn" href="{safe_uri_attr}">重新加载界面</a>
+    </div>
+  </main>
+</body>
+</html>"#
+    )
+}
+
 /// The title bar (and the system parts of the page) follow `general.theme`.
 pub fn apply_theme(app: &AppHandle) {
-    let theme = match config::native().theme.as_str() {
+    let raw_theme = config::native().theme.clone();
+    let theme = match raw_theme.as_str() {
         "light" => Some(Theme::Light),
         "dark" => Some(Theme::Dark),
         _ => None,
@@ -718,6 +952,145 @@ pub fn apply_theme(app: &AppHandle) {
             let _ = w.set_theme(theme);
         }
     }
+    // Keep the main window and WebView backing surface synced to Pocket's `--page` color so
+    // Linux AppImage's `Adwaita:light` (`#F6F5F4`) never shows through during init or reload (#48).
+    let os_dark = app
+        .get_window("main")
+        .and_then(|w| w.theme().ok())
+        .is_some_and(|t| t == Theme::Dark);
+    let (r, g, b, a) = resolve_theme_background_rgba(&raw_theme, os_dark);
+    let bg_color = tauri::window::Color(r, g, b, a);
+    if let Some(w) = app.get_window("main") {
+        let _ = w.set_background_color(Some(bg_color));
+    }
+    if let Some(wv) = app.get_webview("main") {
+        let _ = wv.set_background_color(Some(bg_color));
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn attach_linux_web_process_recovery(app: &AppHandle) {
+    use gtk::glib::{self, ObjectExt};
+    use std::cell::RefCell;
+    use std::rc::Rc;
+    use std::time::{SystemTime, UNIX_EPOCH};
+    use webkit2gtk::{LoadEvent, WebProcessTerminationReason, WebViewExt};
+
+    let Some(webview) = app.get_webview("main") else {
+        return;
+    };
+    let _ = webview.with_webview(move |pw| {
+        let wv = pw.inner();
+        let tracker = Rc::new(RefCell::new(WebProcessRecoveryTracker::new()));
+        let last_app_uri = Rc::new(RefCell::new(sanitize_recovery_app_uri(
+            wv.uri().as_deref(),
+        )));
+
+        let uri_for_load = Rc::clone(&last_app_uri);
+        wv.connect_load_changed(move |wv, event| {
+            if event == LoadEvent::Committed {
+                if let Some(raw_uri) = wv.uri() {
+                    let s = raw_uri.as_str();
+                    if s.starts_with("tauri://")
+                        || s.starts_with("http://tauri.localhost")
+                        || s.starts_with("https://tauri.localhost")
+                        || (cfg!(debug_assertions) && s.starts_with("http://localhost:1420"))
+                    {
+                        *uri_for_load.borrow_mut() = sanitize_recovery_app_uri(Some(s));
+                    }
+                }
+            }
+        });
+
+        let in_appimage = std::env::var_os("APPIMAGE")
+            .is_some_and(|v| !v.is_empty());
+
+        wv.connect_web_process_terminated(move |wv, reason| {
+            let kind = match reason {
+                WebProcessTerminationReason::Crashed => WebProcessTerminationKind::Crashed,
+                WebProcessTerminationReason::ExceededMemoryLimit => {
+                    WebProcessTerminationKind::ExceededMemoryLimit
+                }
+                WebProcessTerminationReason::TerminatedByApi => {
+                    WebProcessTerminationKind::TerminatedByApi
+                }
+                _ => WebProcessTerminationKind::Unknown,
+            };
+            let now_ms = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map(|d| d.as_millis() as u64)
+                .unwrap_or(0);
+            let action = tracker.borrow_mut().record_termination(kind, now_ms);
+            let target_uri = last_app_uri.borrow().clone();
+
+            match action {
+                WebProcessRecoveryAction::Ignore => {
+                    logging::info(
+                        "app.webview",
+                        "web process terminated by api",
+                        json!({
+                            "reason": kind.as_log_str(),
+                            "inAppImage": in_appimage,
+                        }),
+                    );
+                }
+                WebProcessRecoveryAction::AutoReload {
+                    attempt,
+                    backoff_ms,
+                } => {
+                    logging::error(
+                        "app.webview",
+                        "web process terminated; scheduling automatic reload",
+                        json!({
+                            "reason": kind.as_log_str(),
+                            "attempt": attempt,
+                            "maxAutoReloads": WEB_PROCESS_MAX_AUTO_RELOADS,
+                            "backoffMs": backoff_ms,
+                            "inAppImage": in_appimage,
+                            "uri": target_uri,
+                        }),
+                    );
+                    crate::relaylog::upload_soon();
+                    let weak = wv.downgrade();
+                    glib::timeout_add_local_once(Duration::from_millis(backoff_ms), move || {
+                        if let Some(live_wv) = weak.upgrade() {
+                            logging::info(
+                                "app.webview",
+                                "reloading main webview after web process crash",
+                                json!({ "attempt": attempt, "uri": target_uri }),
+                            );
+                            live_wv.load_uri(&target_uri);
+                        }
+                    });
+                }
+                WebProcessRecoveryAction::ShowRecoveryPage { crashes_in_window } => {
+                    logging::error(
+                        "app.webview",
+                        "web process crashed repeatedly; showing built-in recovery page",
+                        json!({
+                            "reason": kind.as_log_str(),
+                            "crashesInWindow": crashes_in_window,
+                            "windowSecs": WEB_PROCESS_CRASH_WINDOW_SECS,
+                            "inAppImage": in_appimage,
+                            "uri": target_uri,
+                        }),
+                    );
+                    crate::relaylog::upload_soon();
+                    let dark = config::native().theme.eq_ignore_ascii_case("dark");
+                    let log_hint = logging::log_dir().map(|d| d.display().to_string());
+                    let html = build_web_process_recovery_html(
+                        kind,
+                        Some(&target_uri),
+                        dark,
+                        in_appimage,
+                        crashes_in_window,
+                        log_hint.as_deref(),
+                    );
+                    wv.load_html(&html, None);
+                }
+            }
+        });
+    });
 }
 
 /// macOS 14+: WebKit's default for a page nobody can see is to suspend its process within
@@ -877,6 +1250,8 @@ pub fn init(app: &AppHandle) {
         keep_page_running_when_hidden(app);
         apply_frame_rate_policy(app);
     }
+    #[cfg(target_os = "linux")]
+    attach_linux_web_process_recovery(app);
     fit_on_start(app);
     apply_theme(app);
     sync_tray(app);
@@ -1253,9 +1628,223 @@ mod network {
 #[cfg(test)]
 mod tests {
     use super::{
-        compute_traffic_light_safe_zone, fit, resolve_restored_window_state, MonitorWorkArea,
-        SavedWindowState,
+        build_web_process_recovery_html, compute_traffic_light_safe_zone, fit,
+        resolve_restored_window_state, resolve_theme_background_rgba, sanitize_recovery_app_uri,
+        MonitorWorkArea, SavedWindowState, WebProcessRecoveryAction, WebProcessRecoveryTracker,
+        WebProcessTerminationKind, MAIN_WINDOW_DARK_BG, MAIN_WINDOW_LIGHT_BG,
+        WEB_PROCESS_CRASH_WINDOW_SECS, WEB_PROCESS_MAX_AUTO_RELOADS, WEB_PROCESS_RELOAD_BACKOFF_MS,
     };
+
+    #[test]
+    fn web_process_recovery_bounds_auto_reloads_and_ignores_api_termination() {
+        let mut tracker = WebProcessRecoveryTracker::new();
+        let base_ms = 1_765_000_000_000u64;
+
+        // Intentional API termination must never trigger auto-reload or consume crash budget.
+        assert_eq!(
+            tracker.record_termination(WebProcessTerminationKind::TerminatedByApi, base_ms),
+            WebProcessRecoveryAction::Ignore
+        );
+
+        // First two crashes within window schedule bounded auto-reloads with escalating backoff.
+        assert_eq!(
+            tracker.record_termination(WebProcessTerminationKind::Crashed, base_ms + 1_000),
+            WebProcessRecoveryAction::AutoReload {
+                attempt: 1,
+                backoff_ms: WEB_PROCESS_RELOAD_BACKOFF_MS[0],
+            }
+        );
+        assert_eq!(
+            tracker.record_termination(
+                WebProcessTerminationKind::ExceededMemoryLimit,
+                base_ms + 3_000
+            ),
+            WebProcessRecoveryAction::AutoReload {
+                attempt: 2,
+                backoff_ms: WEB_PROCESS_RELOAD_BACKOFF_MS[1],
+            }
+        );
+
+        // Third crash inside the 60s window transitions to the built-in HTML recovery screen.
+        assert_eq!(
+            tracker.record_termination(WebProcessTerminationKind::Crashed, base_ms + 5_000),
+            WebProcessRecoveryAction::ShowRecoveryPage {
+                crashes_in_window: WEB_PROCESS_MAX_AUTO_RELOADS + 1,
+            }
+        );
+
+        // After the rolling window elapses cleanly, auto-reload budget recovers to attempt 1.
+        let after_window = base_ms + WEB_PROCESS_CRASH_WINDOW_SECS * 1000 + 10_000;
+        assert_eq!(
+            tracker.record_termination(WebProcessTerminationKind::Crashed, after_window),
+            WebProcessRecoveryAction::AutoReload {
+                attempt: 1,
+                backoff_ms: WEB_PROCESS_RELOAD_BACKOFF_MS[0],
+            }
+        );
+
+        // Backward clock jump does not panic or underflow.
+        assert_eq!(
+            tracker.record_termination(WebProcessTerminationKind::Unknown, 0),
+            WebProcessRecoveryAction::AutoReload {
+                attempt: 1,
+                backoff_ms: WEB_PROCESS_RELOAD_BACKOFF_MS[0],
+            }
+        );
+        // Partial backward clock jump must evict newer future timestamps while keeping older valid ones.
+        let mut partial = WebProcessRecoveryTracker::new();
+        assert_eq!(
+            partial.record_termination(WebProcessTerminationKind::Crashed, 100_000),
+            WebProcessRecoveryAction::AutoReload {
+                attempt: 1,
+                backoff_ms: WEB_PROCESS_RELOAD_BACKOFF_MS[0],
+            }
+        );
+        assert_eq!(
+            partial.record_termination(WebProcessTerminationKind::Crashed, 110_000),
+            WebProcessRecoveryAction::AutoReload {
+                attempt: 2,
+                backoff_ms: WEB_PROCESS_RELOAD_BACKOFF_MS[1],
+            }
+        );
+        // Clock steps back to 105_000: 110_000 (> now) must be pruned, leaving [100_000, 105_000] (attempt 2, not recovery page).
+        assert_eq!(
+            partial.record_termination(WebProcessTerminationKind::Crashed, 105_000),
+            WebProcessRecoveryAction::AutoReload {
+                attempt: 2,
+                backoff_ms: WEB_PROCESS_RELOAD_BACKOFF_MS[1],
+            }
+        );
+        assert!(partial
+            .crash_timestamps_ms
+            .iter()
+            .all(|&ts| ts >= 105_000u64.saturating_sub(WEB_PROCESS_CRASH_WINDOW_SECS * 1000) && ts <= 105_000));
+
+        // Reset clears crash history cleanly.
+        partial.reset();
+        assert_eq!(
+            partial.record_termination(WebProcessTerminationKind::Crashed, 105_500),
+            WebProcessRecoveryAction::AutoReload {
+                attempt: 1,
+                backoff_ms: WEB_PROCESS_RELOAD_BACKOFF_MS[0],
+            }
+        );
+    }
+
+    #[test]
+    fn web_process_recovery_2000_step_seeded_pbt_invariants() {
+        let mut tracker = WebProcessRecoveryTracker::new();
+        let mut state: u64 = 0x48_2026_1201;
+        let mut next_u64 = || {
+            state = state
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            state
+        };
+        let window_ms = WEB_PROCESS_CRASH_WINDOW_SECS * 1000;
+        let mut now: u64 = 1_765_000_000_000;
+        let kinds = [
+            WebProcessTerminationKind::Crashed,
+            WebProcessTerminationKind::ExceededMemoryLimit,
+            WebProcessTerminationKind::TerminatedByApi,
+            WebProcessTerminationKind::Unknown,
+        ];
+
+        for step in 0..2000 {
+            let roll = (next_u64() % 100) as u32;
+            if roll < 55 {
+                now = now.saturating_add(next_u64() % 5_000);
+            } else if roll < 85 {
+                now = now.saturating_add(window_ms + (next_u64() % 30_000));
+            } else if roll < 95 {
+                now = now.saturating_sub(next_u64() % 120_000);
+            }
+            let kind = kinds[(next_u64() as usize) % kinds.len()];
+            let before = tracker.crash_timestamps_ms.clone();
+            let action = tracker.record_termination(kind, now);
+
+            if kind == WebProcessTerminationKind::TerminatedByApi {
+                assert_eq!(action, WebProcessRecoveryAction::Ignore, "step {step}");
+                assert_eq!(tracker.crash_timestamps_ms, before, "step {step}");
+                continue;
+            }
+            let cutoff = now.saturating_sub(window_ms);
+            assert!(
+                tracker.crash_timestamps_ms.len() <= super::WEB_PROCESS_TRACKER_MAX_LEN,
+                "step {step}: queue length exceeded cap"
+            );
+            assert!(
+                tracker
+                    .crash_timestamps_ms
+                    .iter()
+                    .all(|&ts| ts >= cutoff && ts <= now),
+                "step {step}: retained timestamp out of [cutoff={cutoff}, now={now}]: {:?}",
+                tracker.crash_timestamps_ms
+            );
+            match action {
+                WebProcessRecoveryAction::AutoReload {
+                    attempt,
+                    backoff_ms,
+                } => {
+                    assert!((1..=WEB_PROCESS_MAX_AUTO_RELOADS).contains(&attempt));
+                    assert_eq!(backoff_ms, WEB_PROCESS_RELOAD_BACKOFF_MS[attempt - 1]);
+                }
+                WebProcessRecoveryAction::ShowRecoveryPage { crashes_in_window } => {
+                    assert!(crashes_in_window > WEB_PROCESS_MAX_AUTO_RELOADS);
+                }
+                WebProcessRecoveryAction::Ignore => panic!("non-API termination returned Ignore at step {step}"),
+            }
+        }
+    }
+
+    #[test]
+    fn sanitize_recovery_app_uri_only_permits_app_origin() {
+        assert_eq!(
+            sanitize_recovery_app_uri(Some("tauri://localhost/work")),
+            "tauri://localhost/work"
+        );
+        assert_eq!(
+            sanitize_recovery_app_uri(Some("http://tauri.localhost/")),
+            "http://tauri.localhost/"
+        );
+        assert_eq!(
+            sanitize_recovery_app_uri(Some("javascript:alert(1)")),
+            "tauri://localhost/"
+        );
+        assert_eq!(
+            sanitize_recovery_app_uri(Some("https://evil.example.com/phish")),
+            "tauri://localhost/"
+        );
+        assert_eq!(
+            sanitize_recovery_app_uri(Some("file:///etc/passwd")),
+            "tauri://localhost/"
+        );
+        assert_eq!(sanitize_recovery_app_uri(None), "tauri://localhost/");
+    }
+
+    #[test]
+    fn recovery_html_escapes_inputs_matches_theme_and_never_flashes_adwaita_grey() {
+        let html = build_web_process_recovery_html(
+            WebProcessTerminationKind::Crashed,
+            Some("tauri://localhost/work?tab=1&x=<script>"),
+            true,
+            true,
+            3,
+            Some("/tmp/logs/<bad>&\"quote\""),
+        );
+        assert!(html.contains("#0E0F12"), "dark recovery page must use dark --page");
+        assert!(!html.contains("#F6F5F4"), "recovery page must never use Adwaita #F6F5F4");
+        assert!(html.contains("重新加载界面"));
+        assert!(html.contains("AppImage"));
+        assert!(html.contains("data-recovery-reason=\"crashed\""));
+        assert!(!html.contains("<script>"), "untrusted URI/log chars must be escaped");
+        assert!(html.contains("&lt;bad&gt;&amp;&quot;quote&quot;"));
+
+        assert_eq!(resolve_theme_background_rgba("dark", false), MAIN_WINDOW_DARK_BG);
+        assert_eq!(resolve_theme_background_rgba("light", true), MAIN_WINDOW_LIGHT_BG);
+        assert_eq!(resolve_theme_background_rgba("auto", true), MAIN_WINDOW_DARK_BG);
+        assert_eq!(resolve_theme_background_rgba("auto", false), MAIN_WINDOW_LIGHT_BG);
+    }
 
     #[test]
     fn computes_traffic_light_safe_zone_for_macos_versions_and_fullscreen() {
