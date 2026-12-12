@@ -2259,6 +2259,11 @@ html[data-app-focused="false"] *::after {
   color: var(--accent-text);
 }
 
+.toast-badge.warning {
+  background: var(--warn-soft);
+  color: var(--warn-text);
+}
+
 .toast-badge.error {
   background: var(--blush-soft);
   color: var(--blush-text);
@@ -6854,8 +6859,7 @@ html[data-app-focused="false"] .usage-vial-bubble,
   background: color-mix(in srgb, var(--line-pink) 75%, transparent);
 }
 
-.composer-hud-cache,
-.composer-hud-lat {
+.composer-hud-cache {
   display: inline-flex;
   align-items: center;
   gap: 4px;
@@ -6864,9 +6868,7 @@ html[data-app-focused="false"] .usage-vial-bubble,
 }
 
 .composer-hud-pill:hover .composer-hud-cache,
-.composer-hud-pill.open .composer-hud-cache,
-.composer-hud-pill:hover .composer-hud-lat,
-.composer-hud-pill.open .composer-hud-lat {
+.composer-hud-pill.open .composer-hud-cache {
   color: var(--accent-text);
 }
 
@@ -7105,8 +7107,7 @@ html[data-app-focused="false"] .usage-vial-bubble,
 }
 
 @container composer (max-width: 440px) {
-  .composer-effort-prefix,
-  .composer-hud-lat {
+  .composer-effort-prefix {
     display: none;
   }
   .composer-model-btn {
@@ -7117,10 +7118,11 @@ html[data-app-focused="false"] .usage-vial-bubble,
 }
 
 @container composer (max-width: 400px) {
-  .composer-hud-sep,
-  .composer-hud-cache {
-    display: none;
+  .composer-hud-pill {
+    padding-inline: 6px;
+    gap: 4px;
   }
+  .composer-hud-cache, .composer-hud-ctx { gap: 2px; }
   .composer-quota-pill {
     padding: 0 6px;
     gap: 3px;
@@ -7146,7 +7148,7 @@ html[data-app-focused="false"] .usage-vial-bubble,
   }
 }
 
-@container composer (max-width: 280px) {
+@container composer (max-width: 360px) {
   .composer-model-btn > .truncate {
     max-width: 68px;
   }

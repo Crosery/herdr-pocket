@@ -3,7 +3,7 @@
  *
  * Eliminates the blank loading wait when clicking an Agent's ChatUI tab or sidebar item:
  * - Hydrates `AgentDetailPanel` synchronously on Frame 0 (0ms blank spinner) while live stream + RPC revalidate.
- * - Strictly bounded memory footprint: <= 24 sessions, <= 160 recent events per session, trims to <= 12 when hidden.
+ * - Bounds both session count and payload size; never splits a step to meet the byte budget.
  * - Hover-intent prefetcher deduplicates concurrent requests and caps background concurrency to <= 2.
  */
 
@@ -50,7 +50,26 @@ export interface CachedSessionEntry {
   updatedAt: number;
 }
 
+// Allow up to 1/8 of the smallest configurable 512 MiB warning level for warm history.
+// Estimate UTF-16 payloads directly; serializing tool results here would duplicate them.
+const HISTORY_BYTES = 64 * 1024 ** 2;
+const BACKGROUND_HISTORY_BYTES = HISTORY_BYTES * MAX_BACKGROUND_CACHED_SESSIONS / MAX_CACHED_SESSIONS;
 const cache = new Map<string, CachedSessionEntry>();
+const weights = new WeakMap<CachedSessionEntry, number>();
+
+function payloadBytes(value: unknown, remaining: number, depth = 0): number {
+  if (typeof value === "string") return value.length * 2;
+  if (value === null || typeof value !== "object") return 8;
+  // Inputs are decoded JSON. Do not cache pathological depth or circular inputs.
+  if (depth >= 32) return HISTORY_BYTES + 1;
+  let bytes = 0;
+  for (const key in value) {
+    if (!Object.hasOwn(value, key)) continue;
+    bytes += key.length * 2 + payloadBytes((value as Record<string, unknown>)[key], remaining - bytes, depth + 1);
+    if (bytes > remaining) break;
+  }
+  return bytes;
+}
 const sessionEpochs = new Map<string, number>();
 const agentEpochs = new Map<string, number>();
 let globalEpoch = 0;
@@ -140,10 +159,14 @@ function clampEvents(events: readonly ConvEvent[]): ConvEvent[] {
   return sliceTailAtPosBoundary(events, MAX_CACHED_EVENTS_PER_SESSION);
 }
 
-function enforceCap(limit: number): void {
-  while (cache.size > limit) {
+function enforceCap(limit: number, budget = HISTORY_BYTES): void {
+  // At most 48 entries. Derive totals from live entries so invalidation and replacement cannot drift.
+  let bytes = 0;
+  for (const entry of cache.values()) bytes += weights.get(entry) ?? 0;
+  while (cache.size > limit || bytes > budget) {
     const oldest = cache.keys().next().value;
     if (oldest === undefined) break;
+    bytes -= weights.get(cache.get(oldest)!) ?? 0;
     cache.delete(oldest);
   }
 }
@@ -192,8 +215,11 @@ export function setCachedSessionEvents(
     updatedAt: now,
   };
   cache.delete(key);
-  cache.set(key, entry);
   bumpKeyEpoch(key);
+  const bytes = payloadBytes(clamped, HISTORY_BYTES);
+  if (bytes > HISTORY_BYTES) return;
+  weights.set(entry, bytes);
+  cache.set(key, entry);
   enforceCap(MAX_CACHED_SESSIONS);
 }
 
@@ -226,7 +252,7 @@ export function invalidateCachedSession(agentKey: string, sessionKey?: string | 
 /** Trims older LRU entries when the desktop window is hidden/minimized to minimize RAM footprint. */
 export function trimSessionEventsCacheForBackground(maxKeep = MAX_BACKGROUND_CACHED_SESSIONS): number {
   const before = cache.size;
-  enforceCap(Math.max(0, maxKeep));
+  enforceCap(Math.max(0, maxKeep), BACKGROUND_HISTORY_BYTES);
   return Math.max(0, before - cache.size);
 }
 

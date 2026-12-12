@@ -80,8 +80,6 @@ const QUOTA_CHIP_ESTIMATED_WIDTH_PX = 152;
 const QUOTA_OVERFLOW_PILL_WIDTH_PX = 40;
 const QUOTA_CHIP_GAP_PX = 6;
 const QUOTA_STRIP_SAFETY_PAD_PX = 4;
-/** Strip width threshold (px) below which the expand pill compacts from `全部 N` to `+N`. */
-const QUOTA_EXPAND_COMPACT_WIDTH_PX = 240;
 const RESIZE_EPSILON_PX = 2;
 
 const BAR_TONE_BAD_BELOW_PCT = 20;
@@ -193,7 +191,7 @@ export function resolveLiveQuotaAnchorRect(
     const fallbackTrigger = stripEl.querySelector(
       '[data-testid="status-quota-overflow"], [data-testid="status-quota-empty"]',
     );
-    const triggerRect = toLiveRect(fallbackTrigger);
+    const triggerRect = toLiveRect(fallbackTrigger?.closest?.("button") ?? fallbackTrigger);
     if (triggerRect) return triggerRect;
   }
 
@@ -1318,7 +1316,7 @@ export const StatusQuotaStrip = memo(function StatusQuotaStrip({
 
   useEffect(() => {
     return subscribeQuotaAlertToast((alert) => {
-      toast(alert.headline, alert.severity === "exhausted");
+      toast(alert.headline, { tone: alert.severity === "exhausted" ? "error" : "warning" });
     });
   }, [toast]);
 
@@ -1417,25 +1415,7 @@ export const StatusQuotaStrip = memo(function StatusQuotaStrip({
   );
 
   const hasPrimary = Boolean(selection.primaryGroup || selection.primaryAccount);
-  const hasExpandPill =
-    hasPrimary &&
-    (selection.otherCount > 0 ||
-      aggregated.groups.length > 1 ||
-      aggregated.accounts.length > 1);
-  const collapseToAggregate = useMemo(() => {
-    if (!hasPrimary || stripWidth <= 0) return false;
-    return computeVisibleQuotaChipCount(stripWidth, hasExpandPill ? 2 : 1) === 0;
-  }, [hasExpandPill, hasPrimary, stripWidth]);
-
-  const isTightExpand = stripWidth > 0 && stripWidth < QUOTA_EXPAND_COMPACT_WIDTH_PX;
-  const expandTotalCount =
-    selection.otherCount === 0 && hasExpandPill
-      ? Math.max(selection.totalSubscriptions, aggregated.groups.length, aggregated.accounts.length)
-      : selection.totalSubscriptions;
-  const expandPillLabel =
-    isTightExpand && selection.otherCount > 0
-      ? `+${selection.otherCount}`
-      : `全部 ${expandTotalCount}`;
+  const collapseToAggregate = hasPrimary && computeVisibleQuotaChipCount(stripWidth, 1) === 0;
 
   const hiddenAlertSummary = useMemo(() => {
     const alertingHidden = groups.filter(
@@ -1479,6 +1459,15 @@ export const StatusQuotaStrip = memo(function StatusQuotaStrip({
 
   const primaryGroup = selection.primaryGroup;
   const primaryAccount = selection.primaryAccount;
+  const overviewHint = hiddenAlertSummary
+    ? `提醒：${hiddenAlertSummary}\n点击展开 OAuth 订阅额度总览`
+    : "点击展开 OAuth 订阅额度总览";
+  const hiddenAlert = selection.hiddenAlertSeverity ? (
+    <span
+      className={`v3-quota-overflow-alert-dot ${selection.hiddenAlertSeverity === "warn" ? "is-warn" : "is-bad"}`}
+      aria-hidden="true"
+    />
+  ) : null;
 
   return (
     <div
@@ -1503,12 +1492,12 @@ export const StatusQuotaStrip = memo(function StatusQuotaStrip({
           type="button"
           className={`v3-status-btn v3-quota-overflow-btn v3-quota-aggregate-btn mono tone-${worstTone} is-${worstTone}${worstAlert ? ` alert-${worstAlert}` : ""}${popoverOpen && focusedGroupId === "__overflow__" ? " is-active" : ""}`}
           data-testid="status-quota-overflow"
-          title={`查看全部 ${selection.totalSubscriptions} 个已配置 OAuth 订阅额度`}
+          title={overviewHint}
           aria-expanded={popoverOpen && focusedGroupId === "__overflow__"}
           onClick={(e) => togglePopover(e.currentTarget, "__overflow__")}
         >
           <Gauge size={12} aria-hidden="true" />
-          <span>额度 ({selection.totalSubscriptions})</span>
+          <span>额度</span>
           {worstAlert ? (
             <AlertTriangle size={11} className="v3-quota-alert-ic" aria-hidden="true" />
           ) : null}
@@ -1540,7 +1529,7 @@ export const StatusQuotaStrip = memo(function StatusQuotaStrip({
                 data-provider={g.id}
                 data-contextual={selection.matchedWindow ? "true" : "false"}
                 aria-expanded={popoverOpen && focusedGroupId === g.id}
-                title={`${contextPrefix}${g.title} · ${isExhausted ? "已用完" : `最低剩 ${remainRounded}%`}${resetNote}${hostTooltipNote}\n点击展开 OAuth 订阅额度总览`}
+                title={`${contextPrefix}${g.title} · ${isExhausted ? "已用完" : `最低剩 ${remainRounded}%`}${resetNote}${hostTooltipNote}\n${overviewHint}`}
                 onClick={(e) => togglePopover(e.currentTarget, g.id)}
               >
                 <ModelBrandIcon provider={g.brandProvider} label={g.title} size={13} />
@@ -1550,11 +1539,12 @@ export const StatusQuotaStrip = memo(function StatusQuotaStrip({
                   exhausted={isExhausted}
                 />
                 <span className="v3-quota-chip-name">{g.shortLabel}</span>
-                <span className="v3-quota-chip-pct num">{pctLabel}</span>
+                <span className="v3-quota-chip-pct num" data-testid="status-quota-overflow">{pctLabel}</span>
                 {hostBadge ? <span className="v3-quota-host-tag">{hostBadge}</span> : null}
                 {g.alertSeverity ? (
                   <AlertTriangle size={11} className="v3-quota-alert-ic" aria-hidden="true" />
                 ) : null}
+                {hiddenAlert}
               </button>
             );
           })() : primaryAccount ? (() => {
@@ -1585,44 +1575,20 @@ export const StatusQuotaStrip = memo(function StatusQuotaStrip({
                 data-account-only="true"
                 data-contextual={selection.matchedWindow ? "true" : "false"}
                 aria-expanded={popoverOpen && focusedGroupId === accountFocusKey}
-                title={`${contextPrefix}${acc.providerTitle} · ${statusText}${noteSuffix}${hostTooltipNote}\n点击展开 OAuth 订阅额度总览`}
+                title={`${contextPrefix}${acc.providerTitle} · ${statusText}${noteSuffix}${hostTooltipNote}\n${overviewHint}`}
                 onClick={(e) => togglePopover(e.currentTarget, accountFocusKey)}
               >
                 <ModelBrandIcon provider={acc.brandProvider} label={acc.providerTitle} size={13} />
                 <span className="v3-quota-chip-name">{shortLabel}</span>
-                <span className="v3-quota-chip-pct num">{statusText}</span>
+                <span className="v3-quota-chip-pct num" data-testid="status-quota-overflow">{statusText}</span>
                 {hostBadge ? <span className="v3-quota-host-tag">{hostBadge}</span> : null}
                 {needsAttention ? (
                   <AlertTriangle size={11} className="v3-quota-alert-ic" aria-hidden="true" />
                 ) : null}
+                {hiddenAlert}
               </button>
             );
           })() : null}
-
-          {hasExpandPill ? (
-            <button
-              type="button"
-              className={`v3-status-btn v3-quota-overflow-btn mono${selection.hiddenAlertSeverity ? ` alert-${selection.hiddenAlertSeverity}` : ""}${popoverOpen && focusedGroupId === "__overflow__" ? " is-active" : ""}`}
-              data-testid="status-quota-overflow"
-              title={
-                hiddenAlertSummary
-                  ? `查看全部 ${expandTotalCount} 个订阅额度 · 提醒：${hiddenAlertSummary}`
-                  : `查看全部 ${expandTotalCount} 个已配置订阅额度`
-              }
-              aria-expanded={popoverOpen && focusedGroupId === "__overflow__"}
-              onClick={(e) => togglePopover(e.currentTarget, "__overflow__")}
-            >
-              <span>{expandPillLabel}</span>
-              {selection.hiddenAlertSeverity ? (
-                <span
-                  className={`v3-quota-overflow-alert-dot ${
-                    selection.hiddenAlertSeverity === "warn" ? "is-warn" : "is-bad"
-                  }`}
-                  aria-hidden="true"
-                />
-              ) : null}
-            </button>
-          ) : null}
         </>
       )}
 

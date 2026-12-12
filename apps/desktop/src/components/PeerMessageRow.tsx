@@ -1,5 +1,5 @@
 import { createContext, useContext, useEffect, useRef, useState } from "react";
-import { ArrowLeft, Bot, Reply, X } from "lucide-react";
+import { ArrowLeft, ChevronDown, ChevronUp, Bot, Reply, X } from "lucide-react";
 import { livePeer, peerLabel, type PeerRow, type PeerAgentRef } from "@herdr-pocket/protocol";
 import { createStore, findAgent, liveStore } from "../lib/store";
 import { rpcCall } from "../lib/relay";
@@ -32,6 +32,7 @@ export function PeerReturn({ agentKey }: { agentKey: string }) {
   return (
     <div className="peer-return">
       <PocketButton
+        title={`返回 ${name}`}
         variant="ghost"
         size="sm"
         onClick={() => {
@@ -66,8 +67,9 @@ export function PeerReturn({ agentKey }: { agentKey: string }) {
           });
         }}
       >
-        <ArrowLeft size={13} />
-        <span className="truncate">返回 {name}</span>
+        <ArrowLeft size={14} aria-hidden="true" />
+        <span>返回</span>
+        <span className="peer-return-name truncate">{name}</span>
       </PocketButton>
       <PocketIconButton size="sm" aria-label="关闭返回提示" onClick={() => navigation.set({ jump: undefined })}>
         <X size={13} />
@@ -163,17 +165,20 @@ export function PeerMessageRow({ row, origin }: { row: PeerRow; origin?: string 
           title={target ? `查看 ${label}` : "原会话已离线或变更"}
           onClick={(e) => jump(e.currentTarget)}
         >
-          <Bot size={14} />
+          <Bot size={14} aria-hidden="true" />
           <span className="truncate">{label}</span>
-          {pane && <small>{pane.side}</small>}
+          {pane && <span className="peer-direction">{pane.side}</span>}
         </PocketButton>
+        {!target && <span className="peer-direction" title="原会话已离线或变更">不可用</span>}
+        <span className="grow" />
         {expandable && (
-          <PocketButton variant="ghost" size="sm" aria-expanded={open} onClick={() => setOpen(!open)}>
+          <PocketButton className="peer-fold" variant="ghost" size="sm" aria-expanded={open} onClick={() => setOpen(!open)}>
             {open ? "收起" : row.messages.length > 1 ? `${row.messages.length} 条` : "展开"}
+            {open ? <ChevronUp size={13} aria-hidden="true" /> : <ChevronDown size={13} aria-hidden="true" />}
           </PocketButton>
         )}
         {target && (
-          <PocketIconButton size="sm" tooltip={`回复 ${label}`} active={reply} onClick={() => setReply(!reply)}>
+          <PocketIconButton size="sm" tooltip={`回复 ${label}`} aria-expanded={reply} active={reply} onClick={() => setReply(!reply)}>
             <Reply size={14} />
           </PocketIconButton>
         )}
@@ -207,10 +212,11 @@ export function PeerMessageRow({ row, origin }: { row: PeerRow; origin?: string 
           <PocketButton
             size="sm"
             variant="soft"
+            aria-label={`发给 ${label}`}
             disabled={!target || busy || !draft.trim()}
             onClick={() => void send()}
           >
-            <span className="truncate">{busy ? "提交中…" : `发给 ${label}`}</span>
+            <span className="truncate">{busy ? "提交中…" : "发送"}</span>
           </PocketButton>
         </div>
       )}

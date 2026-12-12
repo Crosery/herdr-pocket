@@ -3349,7 +3349,8 @@
   font-size: calc(11px * var(--ts, 1));
   font-weight: 600;
   gap: 4px;
-  flex: 0 0 auto;
+  flex: 0 1 auto;
+  min-width: 0;
   transition: border-color 0.14s ease, background 0.14s ease, color 0.14s ease, box-shadow 0.14s ease;
 }
 
@@ -4403,15 +4404,10 @@
   color: var(--v3-dim);
 }
 
-/* Desktop toasts dock at bottom-right, clear of the top tabs bar and split `.v3-pane-head` toolbars
-   (the phone layout keeps them centered above its tab bar). */
+/* Desktop notifications clear the composer and the tabs. */
 .v3-root ~ .toast-viewport {
-  top: auto;
-  bottom: 20px;
-  left: auto;
-  right: 20px;
-  transform: none;
-  align-items: flex-end;
+  top: 48px;
+  bottom: auto;
   max-width: calc(100vw - 40px);
 }
 

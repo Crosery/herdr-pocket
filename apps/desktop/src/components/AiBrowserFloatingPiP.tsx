@@ -360,12 +360,17 @@ export function AiBrowserFloatingPiP() {
           ? PIP_PORTRAIT_H
           : box.h;
 
-  // Register active floating AI Browser / Computer Use overlay layer with the unified top-right dock.
+  // Temporary occlusion hides the preview, not the handoff. Re-registering an
+  // unchanged handoff would reopen a preview the user explicitly tucked away.
+  const registeredDock = useRef<string | null>(null);
   useEffect(() => {
-    if (!activeItem || selection.occludedByNative || modalOpen || overlaysOpen > 0) {
-      clearFloatingAiBrowserLayer(dockAgentKey);
-      return;
+    if (modalOpen || overlaysOpen > 0 || selection.occludedByNative) return;
+    if (registeredDock.current && (!activeItem || registeredDock.current !== dockAgentKey)) {
+      clearFloatingAiBrowserLayer(registeredDock.current);
+      registeredDock.current = null;
     }
+    if (!activeItem) return;
+    registeredDock.current = dockAgentKey;
     updateFloatingAiBrowserLayer(dockAgentKey, {
       count: items.length,
       height: reportedDockHeight,
@@ -388,9 +393,9 @@ export function AiBrowserFloatingPiP() {
 
   useEffect(() => {
     return () => {
-      clearFloatingAiBrowserLayer(dockAgentKey);
+      if (registeredDock.current) clearFloatingAiBrowserLayer(registeredDock.current);
     };
-  }, [dockAgentKey]);
+  }, []);
 
   // Keep cursor freshness tick aligned with active cursor so Stage telemetry updates on fade
   useEffect(() => {

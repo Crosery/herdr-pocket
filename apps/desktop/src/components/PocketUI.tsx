@@ -29,16 +29,16 @@ export const overlayStore = createStore<{ open: number }>({ open: 0 });
 interface ToastEntry {
   id: number;
   message: string;
-  tone: "info" | "error" | "hangup";
+  tone: "info" | "error" | "hangup" | "warning";
 }
 
-const ToastCtx = createContext<(msg: string, opts?: { tone?: "info" | "error" | "hangup"; duration?: number } | boolean) => void>(() => {});
+const ToastCtx = createContext<(msg: string, opts?: { tone?: "info" | "error" | "hangup" | "warning"; duration?: number } | boolean) => void>(() => {});
 
 export function ToastProvider({ children }: { children: ReactNode }) {
   const [list, setList] = useState<ToastEntry[]>([]);
 
   const push = useCallback(
-    (message: string, opts?: { tone?: "info" | "error" | "hangup"; duration?: number } | boolean) => {
+    (message: string, opts?: { tone?: "info" | "error" | "hangup" | "warning"; duration?: number } | boolean) => {
       const tone: ToastEntry["tone"] =
         typeof opts === "boolean" ? (opts ? "error" : "info") : (opts?.tone ?? "info");
       const ms = typeof opts === "object" && opts?.duration ? opts.duration : tone === "hangup" ? 1100 : tone === "error" ? 2800 : 2100;
@@ -63,7 +63,7 @@ export function ToastProvider({ children }: { children: ReactNode }) {
               onClick={() => setList((prev) => prev.filter((x) => x.id !== t.id))}
             >
               <span className={`toast-badge ${t.tone}`}>
-                {t.tone === "error" ? <AlertCircle size={14} /> : t.tone === "hangup" ? <PhoneOff size={14} /> : <CheckCircle2 size={14} />}
+                {t.tone === "error" || t.tone === "warning" ? <AlertCircle size={14} /> : t.tone === "hangup" ? <PhoneOff size={14} /> : <CheckCircle2 size={14} />}
               </span>
               <span>{t.message}</span>
             </div>

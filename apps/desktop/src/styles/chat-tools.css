@@ -3641,20 +3641,118 @@
 
 .peer-row {
   min-width: 0;
-  max-width: min(100%, 62ch);
-  margin: 6px 0;
-  border-inline-start: 2px solid var(--line-pink);
-  padding: 0 10px;
+  width: fit-content;
+  max-width: min(94%, 42rem);
+  align-self: flex-start;
+  padding: 6px 14px 10px;
+  border-radius: 18px;
+  border-bottom-left-radius: 6px;
+  background: var(--surface-2);
   color: var(--ink);
-  font-size: calc(13px * var(--ts, 1));
+  font-family: var(--font-body);
+  font-size: calc(13.5px * var(--ts, 1));
 }
-.peer-head, .peer-return, .peer-reply { display:flex; align-items:center; gap:4px; min-width:0; }
-.peer-return { padding: 0 12px; border-bottom: 1px solid var(--divider); }
-.peer-head .peer-sender, .peer-return .pk-btn { color:var(--accent-text); min-width:0; padding-inline: 0 5px; }
-.peer-sender small { color:var(--muted); flex-shrink:0; }
-.peer-body { line-height:1.55; white-space:pre-wrap; overflow-wrap:anywhere; }
-.peer-body + .peer-body { margin-top:6px; }
-.peer-body.is-short { display:-webkit-box; -webkit-box-orient:vertical; -webkit-line-clamp:2; overflow:hidden; }
-.peer-reply { margin-top:8px; align-items:flex-end; flex-wrap:wrap; }
-.peer-reply textarea { flex:1 1 180px; min-width:0; resize:vertical; }
-.peer-reply .pk-btn { max-width:100%; min-width:0; }
+
+.peer-head, .peer-return, .peer-reply {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  min-width: 0;
+}
+
+.peer-return {
+  flex-shrink: 0;
+  padding: 2px 12px;
+  background: var(--surface-2);
+  border-bottom: 1px solid var(--divider);
+}
+
+/* Keep the Pocket controls and their keyboard behavior, but use one shared
+   surface for correspondence rather than a stack of outlined buttons. */
+.peer-head :is(.pk-btn, .pk-icon-btn),
+.peer-return :is(.pk-btn, .pk-icon-btn) {
+  min-width: 0;
+  height: auto;
+  min-height: max(26px, 1.65em);
+  padding: 0 4px;
+  border: 0;
+  border-radius: 6px;
+  background: transparent;
+  color: var(--muted);
+  font-size: calc(12px * var(--ts, 1));
+  font-weight: 600;
+  gap: 5px;
+}
+
+.peer-head .pk-btn.peer-sender, .peer-return .pk-btn.ghost {
+  margin-inline-start: -4px;
+  color: var(--accent-text);
+  font-weight: 700;
+}
+
+.peer-head .peer-sender:disabled {
+  color: var(--muted);
+  opacity: 1;
+}
+
+.peer-head svg, .peer-return svg, .peer-head .pk-btn.peer-fold { flex-shrink: 0; }
+.peer-head .pk-btn.peer-fold { gap: 2px; }
+.peer-head .pk-icon-btn, .peer-return .pk-icon-btn { flex: none; }
+.peer-head .pk-icon-btn.sm, .peer-return .pk-icon-btn.sm { width: 26px; }
+.peer-return .pk-icon-btn { margin-inline-start: auto; }
+.peer-return-name { color: var(--ink); font-weight: 600; }
+
+.peer-direction {
+  flex-shrink: 0;
+  font-weight: 500;
+  color: var(--muted);
+  font-size: calc(11.5px * var(--ts, 1));
+}
+
+.peer-head button:focus-visible, .peer-return button:focus-visible {
+  outline: none;
+  box-shadow: var(--ring-focus);
+}
+
+.peer-head .pk-icon-btn.active,
+.peer-head button:hover:not(:disabled), .peer-return button:hover:not(:disabled) {
+  background: var(--surface-3);
+  color: var(--accent-text);
+}
+
+.peer-body {
+  min-width: 0;
+  margin-top: 2px;
+  line-height: 1.55;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
+.peer-body + .peer-body {
+  margin-top: 7px;
+  padding-top: 7px;
+  border-top: 1px solid var(--divider);
+}
+
+.peer-body.is-short {
+  display: -webkit-box;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 2;
+  overflow: hidden;
+}
+
+.peer-reply { margin-top: 8px; align-items: flex-end; flex-wrap: wrap; gap: 8px; }
+.peer-reply .pk-textarea {
+  flex: 1 1 180px;
+  min-width: 0;
+  min-height: 0;
+  padding: 6px 8px;
+  border-radius: 8px;
+  font-size: inherit;
+}
+.peer-reply .pk-btn { max-width: 100%; min-width: 0; border-radius: 8px; color: var(--accent-text); }
+
+@media (pointer: coarse) {
+  .peer-head :is(.pk-btn, .pk-icon-btn), .peer-return :is(.pk-btn, .pk-icon-btn) { min-height: 36px; }
+  .peer-head .pk-icon-btn.sm, .peer-return .pk-icon-btn.sm { width: 36px; }
+}

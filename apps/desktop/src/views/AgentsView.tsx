@@ -35,7 +35,6 @@ import {
 import {
   PUT_LIMITS,
   agentProgram,
-  formatOutputRate,
   createUsageRequests,
   mergeLiteUsageReport,
   applyRows,
@@ -139,7 +138,7 @@ import {
   shouldMarkAskCallSubmitted,
   summarizeAskQuestionInput,
 } from "../lib/askQuestion";
-import { computeTurnTelemetry, fmtLatencyClean, fmtPctClean } from "../lib/turnTelemetry";
+import { computeTurnTelemetry, fmtPctClean } from "../lib/turnTelemetry";
 import { copyToClipboard } from "../lib/bridge";
 import {
   extractImageTargets,
@@ -6468,8 +6467,6 @@ export const AgentDetailPanel = memo(function AgentDetailPanel({
                   ? fmtCompactTokens(composerTelemetry.contextTokens)
                   : "CTX";
               const cachePct = composerTelemetry.cacheHitPct;
-              const tps = composerTelemetry.tps;
-              const ttftMs = composerTelemetry.ttftMs;
 
               const titleBits: string[] = [];
               if (hasRing) {
@@ -6484,8 +6481,6 @@ export const AgentDetailPanel = memo(function AgentDetailPanel({
                 titleBits.push("查看上下文窗口与模型额度");
               }
               if (cachePct !== null) titleBits.push(`缓存命中 ${fmtPctClean(cachePct)}`);
-              if (ttftMs !== null) titleBits.push(`首字延迟 ${fmtLatencyClean(ttftMs)}`);
-              if (tps !== null) titleBits.push(`${composerTelemetry.speedSource === "turn" ? "轮均" : "生成"} ${formatOutputRate(tps)}`);
               titleBits.push(`点击展开上下文详情（${shortcutText("openUsageCard")}）`);
               const titleText = titleBits.join(" · ");
 
@@ -6522,7 +6517,7 @@ export const AgentDetailPanel = memo(function AgentDetailPanel({
                       </svg>
                       <span className="composer-hud-pct">{ctxLabel}</span>
                     </span>
-                    {cachePct !== null && tps === null ? (
+                    {cachePct !== null ? (
                       <>
                         <span className="composer-hud-sep" aria-hidden="true" />
                         <span className="composer-hud-cache">
@@ -6534,13 +6529,6 @@ export const AgentDetailPanel = memo(function AgentDetailPanel({
                             />
                           </span>
                           <span>{`${Math.round(cachePct)}%`}</span>
-                        </span>
-                      </>
-                    ) : tps !== null || ttftMs !== null ? (
-                      <>
-                        <span className="composer-hud-sep" aria-hidden="true" />
-                        <span className="composer-hud-lat">
-                          {tps !== null ? formatOutputRate(tps) : fmtLatencyClean(ttftMs!)}
                         </span>
                       </>
                     ) : null}

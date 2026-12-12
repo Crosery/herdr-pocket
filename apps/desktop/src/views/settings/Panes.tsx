@@ -1230,7 +1230,8 @@ export function PerformancePane() {
       clearInterval(t);
     };
   }, [hidden]);
-  const mem = u ? (u.process.footprintBytes ?? u.process.rssBytes) + (u.process.webviewBytes ?? 0) : null;
+  const mainBytes = u?.process.footprintBytes ?? u?.process.rssBytes;
+  const mem = mainBytes == null ? null : mainBytes + (u?.process.webviewBytes ?? 0);
   const memWarn = mem !== null && mem > cfg.memoryWarnMb * 1024 ** 2;
   const diskWarn = u?.diskFreeBytes !== undefined && u.diskFreeBytes < cfg.diskWarnGb * 1024 ** 3;
   return (
@@ -1240,9 +1241,12 @@ export function PerformancePane() {
       {u ? (
         <div className="meter-grid">
           <div className={`meter${memWarn ? " warn" : ""}`}>
-            <div className="faint">内存</div>
+            <div className="faint">应用内存</div>
             <div className="meter-num num">{mb(mem)}</div>
-            <div className="faint">提醒线 {cfg.memoryWarnMb} MB</div>
+            <div className="faint">
+              主进程 {mb(mainBytes)}
+              {u.process.webviewBytes != null && <> · WebView {mb(u.process.webviewBytes)}</>}
+            </div>
           </div>
           <div className="meter">
             <div className="faint">CPU</div>
@@ -1255,7 +1259,7 @@ export function PerformancePane() {
             <div className="faint">提醒线 {cfg.diskWarnGb} GB</div>
           </div>
           <div className="meter">
-            <div className="faint">本应用占用</div>
+            <div className="faint">本地数据占用</div>
             <div className="meter-num num">{mb(u.logBytes + u.cacheBytes + u.browserDataBytes)}</div>
             <div className="faint">日志 {mb(u.logBytes)} · 缓存 {mb(u.cacheBytes)} · 浏览器 {mb(u.browserDataBytes)}</div>
           </div>
