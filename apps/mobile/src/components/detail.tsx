@@ -17,27 +17,30 @@ import {
   buildHarnessSwitchCommands,
   buildRewindReplayPrompt,
   clampThinkingLevel,
-  computeQuotaPace,
-  evaluateQuotaAlerts,
+  computeTurnTelemetry,
+  fmtLatencyClean,
+  fmtPctClean,
+  formatOutputRate,
+  createUsageRequests,
+  mergeLiteUsageReport,
+  sessionTotals,
+  usageQuotaSummary,
   extractRewindTurns,
   findModelOptionForModel,
-  formatQuotaResetCountdown,
   getRewindCapabilityInfo,
+  isKnownAgentHarness,
+  rewindSelection,
   inferAgentModelAndThinking,
-  inferQuotaWindowMinutes,
   isNonReasoningModelName,
-  normalizeQuotaProviderKey,
   normalizeSwitchHarness,
   parseModelSwitchText,
   parseQuickResumeCommand,
   parseQuickRewindCommand,
   pickInlineQuotaSummary,
-  quotaProviderTitle,
   resolveRewindTurnTarget,
   resolveThinkingLevelsForModel,
   restoreComposerDraftWithRewind,
   sameMessage,
-  sortQuotasForAgent,
   stripModelEffortSuffix,
   synthesizeFallbackAgentModels,
   type Agent,
@@ -49,7 +52,6 @@ import {
   type OmpModelRole,
   type QuotaAlertSeverity,
   type QuotaPaceStatus,
-  type QuotaPaceSummary,
   type RestorableSession,
   type RewindMode,
   type SlashCommandItem,
@@ -208,8 +210,6 @@ const CHAT_QUOTA_COMPACT_MIN_WIDTH = 390;
 /** Remaining-percentage thresholds and rounding constants for quota card health/progress indicators (matching protocol `quotaSummary.ts`). */
 const QUOTA_HEALTH_OK_MIN_PCT = 50;
 const QUOTA_HEALTH_WARN_MIN_PCT = DEFAULT_QUOTA_WARN_REMAINING_PCT;
-const QUOTA_PCT_ROUND_SCALE = 10;
-const QUOTA_PCT_MIN = 0;
 const QUOTA_PCT_MAX = 100;
 
 interface MobileModelSwitchGuard {
@@ -668,20 +668,6 @@ function onUsageCardToggleRequest(agentKey: string, fn: () => void): () => void 
 
 function requestUsageCardToggle(agentKey: string): void {
   usageCardToggleListeners.get(agentKey)?.forEach((fn) => fn());
-}
-
-function mergeLiteUsageReport(prev: AgentUsageReport | null, next: AgentUsageReport): AgentUsageReport {
-  if (!prev) return next;
-  return {
-    ...next,
-    model: next.model ?? prev.model,
-    sessionKey: next.sessionKey ?? prev.sessionKey,
-    session: next.session ?? prev.session,
-    models: next.models.length > 0 ? next.models : prev.models,
-    day24h: next.day24h ?? prev.day24h,
-    day7d: next.day7d ?? prev.day7d,
-    quotas: next.quotas,
-  };
 }
 
 function inlineQuotaToneStyle(
@@ -1505,11 +1491,11 @@ function WaitingCard({
           </Text>
         )}
         <View style={{ flex: 1, minWidth: 0, gap: 2 }}>
-          <Text numberOfLines={2} style={{ fontFamily: fonts.bodySemi, fontSize: 13.5, color: solidHighlight ? p.onPrimary : p.ink }}>
+          <Text style={{ fontFamily: fonts.bodySemi, fontSize: 13.5, color: solidHighlight ? p.onPrimary : p.ink }}>
             {o.title}
           </Text>
           {o.description ? (
-            <Text numberOfLines={2} style={{ fontSize: 11.5, color: solidHighlight ? p.onPrimary : p.muted, opacity: solidHighlight ? 0.9 : 1 }}>
+            <Text style={{ fontSize: 11.5, color: solidHighlight ? p.onPrimary : p.muted, opacity: solidHighlight ? 0.9 : 1 }}>
               {o.description}
             </Text>
           ) : null}
@@ -1650,7 +1636,7 @@ function WaitingCard({
           ) : null}
           {entries.length ? (
             <View style={{ gap: 6 }}>
-              {entries.slice(0, compact ? 4 : 9).map(choiceRow)}
+              {entries.map(choiceRow)}
               {writeInEntry ? (
                 <View style={{ flexDirection: "row", alignItems: "center", gap: 6, marginTop: 2 }}>
                   <RNTextInput
@@ -2069,11 +2055,15 @@ export function Composer({
   const [tuning, setTuning] = useState(false);
   const [usageOpen, setUsageOpen] = useState(false);
   const [usageLoading, setUsageLoading] = useState(false);
-  const [usageData, setUsageData] = useState<AgentUsageReport | null>(() => usageReportCache.get(agent.key) ?? null);
+  const snapshot = useSharedUsageReport(agent.key);
+  const usageData = agent.sessionKey && snapshot?.sessionKey && agent.sessionKey !== snapshot.sessionKey ? null : snapshot;
+  const [showUsageDetails, setShowUsageDetails] = useState(false);
   const [usageError, setUsageError] = useState<string | null>(null);
-  const usageReqSeqRef = useRef(0);
-  const usageFullSeqRef = useRef(0);
-  const usageInFlightKeyRef = useRef<string | null>(null);
+  const [usageRequests] = useState(createUsageRequests);
+  useEffect(() => {
+    setUsageLoading(false);
+    return usageRequests.reset;
+  }, [agent.key, agent.sessionKey, usageRequests]);
   const usageColdRetryTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const usagePostTurnTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const prevQuotaTurnRef = useRef<{ key: string; status: Agent["status"]; turn?: number }>({
@@ -2142,7 +2132,7 @@ export function Composer({
     setPicturesState(d.pictures);
     setSlashDismissedFor(null);
     setUsageOpen(false);
-    setUsageData(usageReportCache.get(agent.key) ?? null);
+    setShowUsageDetails(false);
     setUsageError(null);
     setQuotaTab("");
     setModelOpen(false);
@@ -2327,7 +2317,7 @@ export function Composer({
   const coral = statusColors("blocked", p).fg;
   const slashQuery = mode === "chat" && !agent.isShell ? extractSlashQuery(text) : null;
   const cmdQ = useQuery({
-    queryKey: ["agent.commands", agent.key],
+    queryKey: ["agent.commands", agent.key, agent.programPid, agent.sessionKey],
     queryFn: () => call(agent.deviceId, "agent.commands", { agent: agent.key }),
     enabled: online && !agent.isShell && mode === "chat",
     staleTime: 30_000,
@@ -2393,17 +2383,16 @@ export function Composer({
     (opts?: { allowColdRetry?: boolean }) => {
       if (!online || agent.isShell) return;
       const reqAgentKey = agent.key;
-      if (usageInFlightKeyRef.current === reqAgentKey) return;
+      if (usageRequests.pending(reqAgentKey)) return;
       const reqDeviceId = agent.deviceId;
-      const reqSeq = ++usageReqSeqRef.current;
-      usageInFlightKeyRef.current = reqAgentKey;
+      const request = usageRequests.start(reqAgentKey, true);
+      if (!request) return;
       void call(reqDeviceId, "agent.usage", { agent: reqAgentKey, lite: true })
         .then((res) => {
           if (draftKeyRef.current !== reqAgentKey) return;
-          if (reqSeq < usageFullSeqRef.current) return;
+          if (!request.current()) return;
           const merged = mergeLiteUsageReport(usageReportCache.get(reqAgentKey) ?? null, res);
           publishUsageReport(reqAgentKey, merged);
-          setUsageData(merged);
           if (opts?.allowColdRetry && res.quotas.length === 0) {
             if (usageColdRetryTimerRef.current !== null) clearTimeout(usageColdRetryTimerRef.current);
             usageColdRetryTimerRef.current = setTimeout(() => {
@@ -2417,10 +2406,10 @@ export function Composer({
           // Silent background probe: keep UI clean when hostd is unreachable or warming.
         })
         .finally(() => {
-          if (usageInFlightKeyRef.current === reqAgentKey) usageInFlightKeyRef.current = null;
+          request.finish();
         });
     },
-    [online, agent.isShell, agent.key, agent.deviceId],
+    [online, agent.isShell, agent.key, agent.deviceId, usageRequests],
   );
   const fetchLiteUsageRef = useRef(fetchLiteUsageInBackground);
   fetchLiteUsageRef.current = fetchLiteUsageInBackground;
@@ -2432,7 +2421,7 @@ export function Composer({
     return () => {
       clearUsageTimers();
     };
-  }, [online, agent.deviceId, agent.key, agent.isShell, clearUsageTimers]);
+  }, [online, agent.deviceId, agent.key, agent.sessionKey, agent.isShell, clearUsageTimers]);
 
   useEffect(() => {
     const prev = prevQuotaTurnRef.current;
@@ -2460,22 +2449,20 @@ export function Composer({
     setUsageLoading(true);
     setUsageError(null);
     const reqAgentKey = agent.key;
-    const reqSeq = ++usageReqSeqRef.current;
+    const request = usageRequests.start(reqAgentKey, false)!;
     void call(agent.deviceId, "agent.usage", { agent: reqAgentKey })
       .then((res) => {
-        if (draftKeyRef.current !== reqAgentKey) return;
-        usageFullSeqRef.current = Math.max(usageFullSeqRef.current, reqSeq);
+        if (!request.current() || draftKeyRef.current !== reqAgentKey) return;
         publishUsageReport(reqAgentKey, res);
-        setUsageData(res);
       })
       .catch((e) => {
-        if (draftKeyRef.current !== reqAgentKey) return;
+        if (!request.current() || draftKeyRef.current !== reqAgentKey) return;
         setUsageError((e as Error).message || "读取用量失败");
       })
       .finally(() => {
-        if (draftKeyRef.current === reqAgentKey) setUsageLoading(false);
+        if (request.finish() && draftKeyRef.current === reqAgentKey) setUsageLoading(false);
       });
-  }, [agent.deviceId, agent.key]);
+  }, [agent.deviceId, agent.key, usageRequests]);
 
   const toggleUsageCard = useCallback(() => {
     if (usageOpen) setUsageOpen(false);
@@ -3397,34 +3384,18 @@ export function Composer({
     return () => clearTimeout(timer);
   }, [loadResumeList, resumeOpen, resumeQuery, resumeScopeCwd]);
 
-  const mobileRewindCap = useMemo(() => getRewindCapabilityInfo(agent.harness), [agent.harness]);
+  const agyVersion = cmdQ.data?.agyVersion;
+  const mobileRewindCap = useMemo(() => getRewindCapabilityInfo(agent.harness, agyVersion), [agent.harness, agyVersion]);
   const mobileRewindChronTurns = useMemo(
     () => extractRewindTurns(liveSessionEvents ?? []),
     [liveSessionEvents],
   );
-  const mobileRewindTurns = useMemo(() => {
-    const rev = [...mobileRewindChronTurns].reverse();
-    const q = rewindQuery.trim().toLowerCase();
-    if (!q) return rev;
-    return rev.filter((t) => t.text.toLowerCase().includes(q) || `#${t.turnIndex}` === q);
-  }, [mobileRewindChronTurns, rewindQuery]);
-  const selectedRewindTurn = useMemo(
-    () =>
-      mobileRewindChronTurns.find((t) => t.eventId === rewindSelectedId) ??
-      mobileRewindTurns[0] ??
-      mobileRewindChronTurns[mobileRewindChronTurns.length - 1] ??
-      null,
-    [mobileRewindChronTurns, mobileRewindTurns, rewindSelectedId],
-  );
-  const selectedRewindChronIdx = useMemo(
-    () => (selectedRewindTurn ? mobileRewindChronTurns.findIndex((t) => t.eventId === selectedRewindTurn.eventId) : -1),
-    [mobileRewindChronTurns, selectedRewindTurn],
-  );
-  const mobileRewindStepsBack = useMemo(
-    () => (selectedRewindChronIdx < 0 ? 1 : Math.max(1, Math.min(50, mobileRewindChronTurns.length - selectedRewindChronIdx))),
-    [mobileRewindChronTurns.length, selectedRewindChronIdx],
-  );
-  const mobileRewindPriorCount = Math.max(0, selectedRewindChronIdx);
+  const {
+    visible: mobileRewindTurns, selected: selectedRewindTurn, priorCount: mobileRewindPriorCount,
+    stepsBack: mobileRewindStepsBack, noMatch: rewindNoMatch,
+  } = useMemo(() => rewindSelection(mobileRewindChronTurns, rewindQuery, rewindSelectedId),
+    [mobileRewindChronTurns, rewindQuery, rewindSelectedId]);
+  const canReset = isKnownAgentHarness(agent.harness) && !rewindNoMatch;
 
   const handleMobileResumePick = useCallback(async (item: RestorableSession) => {
     if (item.source === "live" && item.liveAgentKey) {
@@ -3463,7 +3434,7 @@ export function Composer({
   }, [agent.deviceId]);
 
   const handleMobileRewindConfirm = useCallback(async (rewindMode: RewindMode) => {
-    if (rewindBusy) return;
+    if (rewindBusy || (rewindMode === "context_reset_replay" && !canReset) || (rewindMode === "native_undo" && rewindNoMatch)) return;
     setRewindBusy(true);
     const replayText =
       rewindMode === "context_reset_replay" && selectedRewindTurn
@@ -3473,6 +3444,7 @@ export function Composer({
       const res = await call(agent.deviceId, "session.rewind", {
         agent: agent.key,
         mode: rewindMode,
+        ...(rewindMode === "native_tui" && agyVersion ? { agyVersion } : {}),
         ...(selectedRewindTurn ? { messageText: replayText ?? selectedRewindTurn.text, targetEventId: selectedRewindTurn.eventId } : {}),
         ...(rewindMode === "native_undo" && mobileRewindCap.supportsUndoSteps ? { undoSteps: mobileRewindStepsBack } : {}),
       });
@@ -3487,7 +3459,7 @@ export function Composer({
       } else if (rewindMode !== "native_undo" || res.panelState === "interactive_open") {
         onOpenTerminal?.();
       }
-      const restored = rewindMode === "native_undo" ? undefined : res.restoredText ?? replayText ?? selectedRewindTurn?.text;
+      const restored = rewindMode === "context_reset_replay" ? res.restoredText ?? replayText : undefined;
       if (restored) {
         setText((prev) => restoreComposerDraftWithRewind(prev, restored));
       }
@@ -3496,7 +3468,7 @@ export function Composer({
           ? restored
             ? `已重置上下文（${res.command || mobileRewindCap.resetCommand}），原消息已带回输入框`
             : `已重置上下文（${res.command || mobileRewindCap.resetCommand}）`
-          : `已执行 ${res.command || rewindMode}`,
+          : res.panelState === "interactive_open" ? "已打开终端选择器，请在终端确认" : `已发送 ${res.command || rewindMode}，请查看终端`,
       );
       refreshSoon();
     } catch (err) {
@@ -3504,7 +3476,7 @@ export function Composer({
     } finally {
       setRewindBusy(false);
     }
-  }, [agent.deviceId, agent.key, mobileRewindCap.resetCommand, mobileRewindCap.supportsUndoSteps, mobileRewindChronTurns, mobileRewindPriorCount, mobileRewindStepsBack, onOpenTerminal, qc, refreshSoon, rewindBusy, rewindIncludePrior, selectedRewindTurn, setText]);
+  }, [agent.deviceId, agent.key, agyVersion, canReset, rewindNoMatch, mobileRewindCap.resetCommand, mobileRewindCap.supportsUndoSteps, mobileRewindChronTurns, mobileRewindPriorCount, mobileRewindStepsBack, onOpenTerminal, qc, refreshSoon, rewindBusy, rewindIncludePrior, selectedRewindTurn, setText]);
 
   const metrics = computeComposerBarMetrics(width, textScale);
   const screenH =
@@ -3518,6 +3490,11 @@ export function Composer({
   const padLeft = horizontalPad(metrics.outerMargin, insets.left);
   const padRight = horizontalPad(metrics.outerMargin, insets.right);
 
+  const telemetry = computeTurnTelemetry(liveSessionEvents, usageData, agent);
+  const { usedPct, contextLimit, contextTokens, cacheHitPct, tps, ttftMs } = telemetry;
+  const contextLabel = usedPct !== null ? `${Math.round(usedPct)}%` : contextTokens ? compactNum(contextTokens) : "CTX";
+  const speed = tps === null ? "— tok/s" : formatOutputRate(tps);
+  const usageModel = usageData?.model || effectiveCurrentModel;
   const usageCardNode = usageOpen ? (
     <View
       accessibilityLabel="用量与上下文"
@@ -3536,11 +3513,11 @@ export function Composer({
       }}
     >
       <View style={{ flexDirection: "row", alignItems: "center", gap: 6 }}>
-        <MaterialCommunityIcons name="gauge" size={16} color={p.accentText} />
+        <ModelBrandIcon model={usageModel || agent.harness} size={16} color={p.accentText} />
         <Text numberOfLines={1} style={{ fontFamily: fonts.bodyBold, fontSize: 13.5, color: p.ink, flex: 1, minWidth: 0 }}>
-          用量与上下文 · {usageData?.harness || agent.harness}
+          {usageModel?.split("/").pop() || "用量"} · {usageData?.harness || agent.harness}
         </Text>
-        <Pressable accessibilityRole="button" accessibilityLabel="刷新用量" onPress={openUsageCard} hitSlop={8} style={{ flexShrink: 0, padding: 4 }}>
+        <Pressable accessibilityRole="button" accessibilityLabel="刷新用量" disabled={usageLoading} onPress={openUsageCard} hitSlop={8} style={{ flexShrink: 0, padding: 4 }}>
           <MaterialCommunityIcons name="refresh" size={16} color={p.muted} />
         </Pressable>
         <Pressable accessibilityRole="button" accessibilityLabel="关闭用量卡片" onPress={() => setUsageOpen(false)} hitSlop={8} style={{ flexShrink: 0, padding: 4 }}>
@@ -3554,19 +3531,9 @@ export function Composer({
             <PocketSpinner size={18} />
           </View>
         ) : usageData ? (() => {
-          const quotaNowMs = Date.now();
-          const sortedQuotas =
-            usageData.quotas.length > 0
-              ? sortQuotasForAgent(
-                  usageData.quotas,
-                  agent.harness,
-                  usageData.model ?? agent.model,
-                )
-              : [];
-          const quotaAlerts = evaluateQuotaAlerts(sortedQuotas, {
-            warnRemainingPct: DEFAULT_QUOTA_WARN_REMAINING_PCT,
-            nowMs: quotaNowMs,
-          });
+          const { groups: list, alerts: quotaAlerts } = usageQuotaSummary(
+            usageData.quotas, agent.harness, usageData.model ?? agent.model, DEFAULT_QUOTA_WARN_REMAINING_PCT,
+          );
           const primaryAlert = quotaAlerts[0] ?? null;
           return (
           <>
@@ -3613,237 +3580,62 @@ export function Composer({
                 </View>
               );
             })() : null}
-            {(usageData.session?.contextTokens ?? agent.contextTokens) !== undefined ? (() => {
-              const ct = usageData.session?.contextTokens ?? agent.contextTokens ?? 0;
-              const rawCl = usageData.session?.contextLimit ?? agent.contextLimit ?? 0;
-              const inferredCl =
-                rawCl === 0 && ct > 0
-                  ? inferMobileFallbackContextLimit(usageData.model || agent.model, usageData.harness || agent.harness, ct)
-                  : 0;
-              const cl = rawCl > 0 ? rawCl : inferredCl > 0 ? inferredCl : undefined;
-              const usedPct =
-                inferredCl > 0 && cl
-                  ? Math.min(QUOTA_PCT_MAX, (ct / cl) * QUOTA_PCT_MAX)
-                  : (usageData.session?.contextPct ?? (cl && cl > 0 ? Math.min(QUOTA_PCT_MAX, (ct / cl) * QUOTA_PCT_MAX) : undefined));
-              const remainPct = usedPct !== undefined ? Math.max(QUOTA_PCT_MIN, QUOTA_PCT_MAX - usedPct) : undefined;
-              const cacheDenom = usageData.session
-                ? usageData.session.input + usageData.session.cacheRead + usageData.session.cacheWrite
-                : 0;
-              const cacheHitPctNum =
-                usageData.session && usageData.session.cacheRead > 0 && cacheDenom > 0
-                  ? Math.round((usageData.session.cacheRead / cacheDenom) * (QUOTA_PCT_MAX * QUOTA_PCT_ROUND_SCALE)) / QUOTA_PCT_ROUND_SCALE
-                  : typeof agent.cacheHitPct === "number" && agent.cacheHitPct > 0
-                    ? Math.round(agent.cacheHitPct * QUOTA_PCT_ROUND_SCALE) / QUOTA_PCT_ROUND_SCALE
-                    : null;
-              return (
-                <View style={{ gap: 5 }}>
-                  <View style={{ flexDirection: "row", justifyContent: "space-between", alignItems: "center", gap: 8 }}>
-                    <Text style={{ fontFamily: fonts.monoBold, fontSize: 12.5, color: p.ink }}>
-                      {usedPct !== undefined
-                        ? `${usedPct.toFixed(1)}% 已用 · ${remainPct!.toFixed(1)}% 剩余`
-                        : `${compactNum(ct)} tokens`}
-                    </Text>
-                    <Text style={{ fontFamily: fonts.mono, fontSize: 11.5, color: p.muted }}>
-                      {cl ? `${compactNum(ct)} / ${inferredCl > 0 ? "~" : ""}${compactNum(cl)}` : `${compactNum(ct)} tok`}
-                    </Text>
-                  </View>
-                  {usedPct !== undefined ? (
-                    <PocketProgress
-                      progress={usedPct / QUOTA_PCT_MAX}
-                      color={usedPct >= 85 ? p.error : usedPct >= 65 ? p.warn : p.primary}
-                      height={6}
-                    />
-                  ) : null}
-                  {cacheHitPctNum !== null ? (
-                    <View
-                      style={{
-                        flexDirection: "row",
-                        alignItems: "center",
-                        alignSelf: "flex-start",
-                        gap: 6,
-                        paddingHorizontal: 8,
-                        paddingVertical: 3,
-                        borderRadius: radius.pill,
-                        backgroundColor: p.surface2,
-                        borderWidth: 1,
-                        borderColor: p.divider,
-                      }}
-                    >
-                      <MaterialCommunityIcons name="lightning-bolt" size={12} color={p.sky} />
-                      <Text style={{ fontFamily: fonts.mono, fontSize: 11, color: p.muted }}>缓存</Text>
-                      <View
-                        style={{
-                          width: 34,
-                          height: 5,
-                          borderRadius: radius.pill,
-                          backgroundColor: p.surface3,
-                          overflow: "hidden",
-                        }}
-                      >
-                        <View
-                          style={{
-                            width: `${Math.max(8, Math.min(QUOTA_PCT_MAX, cacheHitPctNum))}%`,
-                            height: "100%",
-                            borderRadius: radius.pill,
-                            backgroundColor: p.sky,
-                          }}
-                        />
-                      </View>
-                      <Text style={{ fontFamily: fonts.monoBold, fontSize: 11, color: p.ink }}>
-                        {`${cacheHitPctNum.toFixed(1)}%`}
-                      </Text>
-                    </View>
-                  ) : null}
-                </View>
-              );
-            })() : null}
-            {(usageData.model || effectiveCurrentModel) ? (
-              <View
-                style={{
-                  flexDirection: "row",
-                  alignItems: "center",
-                  justifyContent: "space-between",
-                  gap: 8,
-                  paddingHorizontal: 10,
-                  paddingVertical: 7,
-                  borderRadius: radius.sm,
-                  backgroundColor: p.surface2,
-                  borderWidth: 1,
-                  borderColor: p.divider,
-                }}
-              >
-                <Text style={{ fontSize: 11.5, color: p.muted }}>当前模型</Text>
-                <View style={{ flex: 1, minWidth: 0, flexDirection: "row", alignItems: "center", justifyContent: "flex-end", gap: 6 }}>
-                  <ModelBrandIcon model={usageData.model || effectiveCurrentModel} size={13} color={p.accentText} />
-                  <Text numberOfLines={1} style={{ fontFamily: fonts.monoBold, fontSize: 11.5, color: p.ink, flexShrink: 1 }}>
-                    {(usageData.model || effectiveCurrentModel || "").split("/").pop()}
-                  </Text>
-                </View>
+            <View style={{ gap: 6 }}>
+              <View style={{ flexDirection: "row", justifyContent: "space-between", flexWrap: "wrap", gap: 6 }}>
+                <Text style={{ fontFamily: fonts.monoBold, fontSize: 12.5, color: p.ink }}>
+                  上下文 {usedPct !== null ? fmtPctClean(usedPct) : ""}
+                </Text>
+                <Text style={{ fontFamily: fonts.mono, fontSize: 11.5, color: p.muted }}>
+                  {contextLimit ? `${compactNum(contextTokens)} / ${telemetry.contextLimitInferred ? "~" : ""}${compactNum(contextLimit)}` : contextTokens ? `${compactNum(contextTokens)} tok` : "暂无读数"}
+                </Text>
               </View>
-            ) : null}
-            {sortedQuotas.length > 0 ? (() => {
-              const groups = new Map<
-                string,
-                {
-                  title: string;
-                  bars: Array<{
-                    win: string;
-                    remain: number;
-                    reset: string;
-                    pace: QuotaPaceSummary | null;
-                  }>;
-                }
-              >();
-              for (const q of sortedQuotas) {
-                const key = normalizeQuotaProviderKey(q.provider) || q.provider.trim().toLowerCase();
-                const title = quotaProviderTitle(q.provider);
-                const win = /5\s*(?:小时|h)/i.test(q.label)
-                  ? "5h窗口"
-                  : /7\s*天|周/i.test(q.label)
-                    ? "周额度"
-                    : /24\s*(?:小时|h)|1\s*天|日/i.test(q.label)
-                      ? "日额度"
-                      : q.label;
-                const remain = Math.max(
-                  QUOTA_PCT_MIN,
-                  Math.min(
-                    QUOTA_PCT_MAX,
-                    Math.round((QUOTA_PCT_MAX - q.usedPct) * QUOTA_PCT_ROUND_SCALE) / QUOTA_PCT_ROUND_SCALE,
-                  ),
-                );
-                const pace = computeQuotaPace(
-                  q.usedPct,
-                  q.resetAt,
-                  inferQuotaWindowMinutes(q),
-                  quotaNowMs,
-                );
-                const g = groups.get(key) ?? { title, bars: [] };
-                g.bars.push({
-                  win,
-                  remain,
-                  reset: formatQuotaResetCountdown(q.resetAt, quotaNowMs),
-                  pace,
-                });
-                groups.set(key, g);
-              }
-              const list = [...groups.entries()];
-              const current = list.find(([k]) => k === quotaTab)?.[1] ?? list[0]![1];
-              const minRemain = current.bars.reduce((acc, b) => Math.min(acc, b.remain), QUOTA_PCT_MAX);
-              const health =
-                minRemain >= QUOTA_HEALTH_OK_MIN_PCT
-                  ? "充裕"
-                  : minRemain >= QUOTA_HEALTH_WARN_MIN_PCT
-                    ? "适中"
-                    : "紧张";
-              const healthColor =
-                minRemain >= QUOTA_HEALTH_OK_MIN_PCT
-                  ? p.mint
-                  : minRemain >= QUOTA_HEALTH_WARN_MIN_PCT
-                    ? p.warn
-                    : p.error;
+              {usedPct !== null && (
+                <PocketProgress progress={usedPct / QUOTA_PCT_MAX} color={usedPct >= 85 ? p.error : usedPct >= 65 ? p.warn : p.primary} height={6} />
+              )}
+              <View style={{ flexDirection: "row", justifyContent: "space-between", flexWrap: "wrap", gap: 6 }}>
+                <Text style={{ fontFamily: fonts.monoBold, fontSize: 12, color: p.accentText }}>
+                  {telemetry.speedSource === "events" ? "生成" : "轮均"} {speed}
+                </Text>
+                {ttftMs !== null && <Text style={{ fontFamily: fonts.mono, fontSize: 11, color: p.muted }}>首响 {fmtLatencyClean(ttftMs)}</Text>}
+                {cacheHitPct !== null && <Text style={{ fontFamily: fonts.mono, fontSize: 11, color: p.muted }}>缓存 {fmtPctClean(cacheHitPct)}</Text>}
+              </View>
+            </View>
+            {list.length > 0 ? (() => {
+              const current = list.find((g) => g.providerKey === quotaTab) ?? list[0]!;
               return (
                 <View style={{ gap: 6, paddingTop: 6, borderTopWidth: 1, borderTopColor: p.divider }}>
-                  <View style={{ flexDirection: "row", alignItems: "center", justifyContent: "space-between", gap: 8 }}>
-                    <View style={{ flexDirection: "row", alignItems: "center", gap: 6, flexShrink: 0 }}>
-                      <ModelBrandIcon model={current.title} size={13} color={p.ink} />
-                      <Text style={{ fontFamily: fonts.bodyBold, fontSize: 12, color: p.ink }}>{current.title}</Text>
-                      <Text style={{ fontSize: 10.5, fontFamily: fonts.bodyBold, color: healthColor }}>{health}</Text>
-                    </View>
-                    {list.length > 1 ? (
-                      <ScrollView
-                        horizontal
-                        showsHorizontalScrollIndicator={false}
-                        style={{ flexShrink: 1, minWidth: 0 }}
-                        contentContainerStyle={{
-                          flexDirection: "row",
-                          backgroundColor: p.surface2,
-                          borderRadius: radius.pill,
-                          padding: 2,
-                          gap: 2,
-                        }}
-                      >
-                        {list.map(([k, g]) => {
-                          const on = g.title === current.title;
-                          return (
-                            <Pressable
-                              key={k}
-                              onPress={() => setQuotaTab(k)}
-                              style={{
-                                paddingHorizontal: 8,
-                                paddingVertical: 2,
-                                borderRadius: radius.pill,
-                                backgroundColor: on ? p.surface3 : "transparent",
-                              }}
-                            >
-                              <Text style={{ fontSize: 10.5, fontFamily: on ? fonts.bodyBold : fonts.body, color: on ? p.ink : p.muted }}>
-                                {g.title}
-                              </Text>
-                            </Pressable>
-                          );
-                        })}
-                      </ScrollView>
-                    ) : null}
-                  </View>
+                  <ScrollView horizontal showsHorizontalScrollIndicator={false} contentContainerStyle={{ gap: 14 }}>
+                    {list.map((g) => {
+                      const on = g === current;
+                      return (
+                        <Pressable key={g.providerKey} onPress={() => setQuotaTab(g.providerKey)}
+                          accessibilityRole="tab" accessibilityState={{ selected: on }}
+                          style={{ paddingVertical: 6, borderBottomWidth: 2, borderBottomColor: on ? p.accentText : "transparent" }}>
+                          <Text style={{ fontSize: 12, fontFamily: fonts.bodyBold, color: on ? p.accentText : p.muted }}>{g.title}</Text>
+                        </Pressable>
+                      );
+                    })}
+                  </ScrollView>
                   {current.bars.map((b, bi) => {
                     const paceStyle = b.pace ? quotaPaceToneStyle(b.pace.status, p) : null;
                     return (
                       <View key={bi} style={{ gap: 3 }}>
                         <View style={{ flexDirection: "row", alignItems: "center", gap: 8 }}>
                           <Text numberOfLines={1} style={{ minWidth: 46, maxWidth: 112, flexShrink: 1, fontSize: 11, color: p.muted }}>
-                            {b.win}
+                            {b.windowLabel}
                           </Text>
                           <View style={{ flex: 1 }}>
                             <PocketProgress
-                              progress={b.remain / QUOTA_PCT_MAX}
-                              color={b.remain < QUOTA_HEALTH_WARN_MIN_PCT ? p.error : b.remain < QUOTA_HEALTH_OK_MIN_PCT ? p.warn : p.sky}
+                              progress={b.remainPct / QUOTA_PCT_MAX}
+                              color={b.remainPct < QUOTA_HEALTH_WARN_MIN_PCT ? p.error : b.remainPct < QUOTA_HEALTH_OK_MIN_PCT ? p.warn : p.sky}
                               height={5}
                             />
                           </View>
                           <Text style={{ fontFamily: fonts.mono, fontSize: 11, color: p.ink }}>
-                            {`${Number.isInteger(b.remain) ? b.remain : b.remain.toFixed(1)}%${b.reset ? ` · ${b.reset}` : ""}`}
+                            {`剩 ${fmtPctClean(b.remainPct)}${b.resetText ? ` · ${b.resetText}` : ""}`}
                           </Text>
                         </View>
-                        {b.pace && paceStyle ? (
+                        {b.pace && paceStyle && (showUsageDetails || b.pace.status === "fast" || b.pace.status === "exhausted") ? (
                           <View
                             style={{
                               flexDirection: "row",
@@ -3896,63 +3688,42 @@ export function Composer({
             })() : null}
             {usageData.session ? (() => {
               const s = usageData.session;
-              const subCount = s.subagentCount ?? 0;
-              const todayTotalCost = (s.todayCostUsd ?? s.costUsd) + (s.todaySubagentCostUsd ?? 0);
-              const todaySteps = (s.todaySteps ?? s.steps) + (s.todaySubagentSteps ?? 0);
-              const totalCost = s.costUsd + (s.subagentCostUsd ?? 0);
-              const totalSteps = s.steps + (s.subagentSteps ?? 0);
-              const totalIn = s.input + (s.subagentTokens?.input ?? 0);
-              const totalOut = s.output + (s.subagentTokens?.output ?? 0);
-              const totalCache = s.cacheRead + (s.subagentTokens?.cacheRead ?? 0);
+              const t = sessionTotals(s);
+              const cost = (value: number, unpriced: number, steps: number) =>
+                value === 0 && steps > 0 && unpriced >= steps ? "未计价" : money(value) ?? "$0.00";
               return (
-                <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 6 }}>
-                  <View style={{ flexGrow: 1, minWidth: "46%", padding: 8, borderRadius: radius.sm, backgroundColor: p.accentContainer }}>
-                    <Text style={{ fontSize: 11, color: p.accentText }}>今日花费{subCount > 0 ? "（含子）" : ""}</Text>
-                    <Text style={{ fontFamily: fonts.monoBold, fontSize: 12.5, color: p.accentText }}>
-                      {todaySteps > 0 && (s.todayUnpricedSteps ?? s.unpricedSteps) >= todaySteps && todayTotalCost === 0
-                        ? "未计价"
-                        : money(todayTotalCost) ?? "$0.00"}
-                    </Text>
-                  </View>
-                  <View style={{ flexGrow: 1, minWidth: "46%", padding: 8, borderRadius: radius.sm, backgroundColor: p.surface2 }}>
-                    <Text style={{ fontSize: 11, color: p.faint }}>会话累计{subCount > 0 ? `（含${subCount}子）` : ""}</Text>
-                    <Text style={{ fontFamily: fonts.monoBold, fontSize: 12.5, color: p.ink }}>
-                      {totalSteps > 0 && (s.unpricedSteps + (s.subagentUnpricedSteps ?? 0)) >= totalSteps && totalCost === 0
-                        ? "未计价"
-                        : money(totalCost) ?? "$0.00"}
-                    </Text>
-                  </View>
-                  <View style={{ flexGrow: 1, minWidth: "46%", padding: 8, borderRadius: radius.sm, backgroundColor: p.surface2 }}>
-                    <Text style={{ fontSize: 11, color: p.faint }}>轮次与步数</Text>
-                    <Text style={{ fontFamily: fonts.monoBold, fontSize: 12.5, color: p.ink }}>
-                      {`${s.turns} 轮 · ${totalSteps} 步`}
-                    </Text>
-                  </View>
-                  <View style={{ flexGrow: 1, minWidth: "46%", padding: 8, borderRadius: radius.sm, backgroundColor: p.surface2 }}>
-                    <Text style={{ fontSize: 11, color: p.faint }}>Token（入/出/缓存）</Text>
-                    <Text style={{ fontFamily: fonts.monoBold, fontSize: 11.5, color: p.ink }}>
-                      {`${compactNum(totalIn)} / ${compactNum(totalOut)}${totalCache > 0 ? ` · ${compactNum(totalCache)}` : ""}`}
-                    </Text>
-                  </View>
-                </View>
+                <>
+                  <Pressable accessibilityRole="button" accessibilityState={{ expanded: showUsageDetails }}
+                    onPress={() => setShowUsageDetails((open) => !open)}
+                    style={{ flexDirection: "row", flexWrap: "wrap", alignItems: "center", justifyContent: "space-between", gap: 6, paddingVertical: 8, borderTopWidth: 1, borderTopColor: p.divider }}>
+                    <Text style={{ fontFamily: fonts.monoBold, fontSize: 11.5, color: p.ink }}>今日 {cost(t.todayCost, s.todayUnpricedSteps ?? s.unpricedSteps, t.todaySteps)}</Text>
+                    <Text style={{ fontFamily: fonts.monoBold, fontSize: 11.5, color: p.ink }}>会话 {cost(t.cost, t.unpriced, t.steps)}</Text>
+                    <Text style={{ fontFamily: fonts.mono, fontSize: 11, color: p.muted }}>{compactNum(t.input + t.output)} tok</Text>
+                    <Text style={{ fontSize: 11, color: p.accentText }}>{showUsageDetails ? "收起" : "明细"}</Text>
+                  </Pressable>
+                  {showUsageDetails && (
+                    <View style={{ gap: 4 }}>
+                      <Text style={{ fontFamily: fonts.mono, fontSize: 11, color: p.muted }}>
+                        {`${s.turns} 轮 · ${t.steps} 步 · 今日 ${t.todaySteps} 步${s.subagentCount ? ` · 含 ${s.subagentCount} 个子 Agent` : ""}`}
+                      </Text>
+                      <Text style={{ fontFamily: fonts.mono, fontSize: 11, color: p.muted }}>
+                        {`入 ${compactNum(t.input)} · 出 ${compactNum(t.output)}${t.cache ? ` · 缓存 ${compactNum(t.cache)}` : ""}`}
+                      </Text>
+                    </View>
+                  )}
+                </>
               );
-            })() : (
-              <Text style={{ fontSize: 12, color: p.faint }}>暂无详细会话统计</Text>
-            )}
-            {usageData.models.length > 0 ? (
-              <View style={{ gap: 3 }}>
-                {usageData.models.slice(0, 4).map((m) => (
-                  <View key={m.model} style={{ flexDirection: "row", alignItems: "center", gap: 8 }}>
-                    <ModelBrandIcon model={m.model} size={13} color={p.muted} />
-                    <Text numberOfLines={1} style={{ flex: 1, minWidth: 0, fontFamily: fonts.mono, fontSize: 11.5, color: p.ink }}>{m.model}</Text>
-                    <Text style={{ fontFamily: fonts.mono, fontSize: 11, color: p.muted }}>{m.steps} 步</Text>
-                    <Text style={{ fontFamily: fonts.monoBold, fontSize: 11.5, color: p.accentText }}>
-                      {m.steps > 0 && m.unpricedSteps >= m.steps && m.costUsd === 0 ? "未计价" : money(m.costUsd) ?? "$0.00"}
-                    </Text>
-                  </View>
-                ))}
+            })() : <Text style={{ fontSize: 12, color: p.faint }}>暂无会话统计</Text>}
+            {(showUsageDetails || !usageData.session) && usageData.models.slice(0, 4).map((m) => (
+              <View key={m.model} style={{ flexDirection: "row", alignItems: "center", gap: 8 }}>
+                <ModelBrandIcon model={m.model} size={13} color={p.muted} />
+                <Text numberOfLines={1} style={{ flex: 1, minWidth: 0, fontFamily: fonts.mono, fontSize: 11.5, color: p.ink }}>{m.model}</Text>
+                <Text style={{ fontFamily: fonts.mono, fontSize: 11, color: p.muted }}>{m.steps} 步</Text>
+                <Text style={{ fontFamily: fonts.monoBold, fontSize: 11.5, color: p.accentText }}>
+                  {m.steps > 0 && m.unpricedSteps >= m.steps && m.costUsd === 0 ? "未计价" : money(m.costUsd) ?? "$0.00"}
+                </Text>
               </View>
-            ) : null}
+            ))}
           </>
           );
         })() : null}
@@ -5391,23 +5162,7 @@ export function Composer({
       ) : null}
       {showInput ? (
       mobileUiV3 && mode === "chat" ? (() => {
-        const ct = usageData?.session?.contextTokens ?? agent.contextTokens;
-        const rawCl = usageData?.session?.contextLimit ?? agent.contextLimit ?? 0;
-        const inferredCl =
-          rawCl === 0 && ct && ct > 0
-            ? inferMobileFallbackContextLimit(usageData?.model || agent.model, usageData?.harness || agent.harness, ct)
-            : 0;
-        const cl = rawCl > 0 ? rawCl : inferredCl;
-        const rawPct =
-          inferredCl > 0 && ct !== undefined
-            ? (ct / cl) * 100
-            : (usageData?.session?.contextPct ?? (cl > 0 && ct !== undefined ? (ct / cl) * 100 : undefined));
-        const ctxSub =
-          rawPct !== undefined
-            ? `已用 ${Math.round(Math.max(0, Math.min(100, rawPct)))}%`
-            : ct && ct > 0
-              ? (compactNum(ct) ?? "查看上下文占用")
-              : "查看上下文占用";
+        const ctxSub = [usedPct !== null ? `已用 ${contextLabel}` : contextTokens ? contextLabel : "查看上下文占用", tps !== null && speed].filter(Boolean).join(" · ");
         const canSendV3 =
           online &&
           (isBtwDraft
@@ -5769,27 +5524,7 @@ export function Composer({
                 </>
               ) : null}
               {!agent.isShell ? (() => {
-                const ct = usageData?.session?.contextTokens ?? agent.contextTokens;
-                const rawCl = usageData?.session?.contextLimit ?? agent.contextLimit ?? 0;
-                const inferredCl =
-                  rawCl === 0 && ct && ct > 0
-                    ? inferMobileFallbackContextLimit(usageData?.model || agent.model, usageData?.harness || agent.harness, ct)
-                    : 0;
-                const cl = rawCl > 0 ? rawCl : inferredCl;
-                const rawPct =
-                  inferredCl > 0 && ct !== undefined
-                    ? (ct / cl) * 100
-                    : (usageData?.session?.contextPct ?? (cl > 0 && ct !== undefined ? (ct / cl) * 100 : undefined));
-                const label = rawPct !== undefined ? `${Math.round(Math.max(0, Math.min(100, rawPct)))}%` : ct && ct > 0 ? compactNum(ct) : "CTX";
-                const cacheDenom = usageData?.session
-                  ? usageData.session.input + usageData.session.cacheRead + usageData.session.cacheWrite
-                  : 0;
-                const cacheHit =
-                  usageData?.session && usageData.session.cacheRead > 0 && cacheDenom > 0
-                    ? Math.round((usageData.session.cacheRead / cacheDenom) * 100)
-                    : typeof agent.cacheHitPct === "number" && agent.cacheHitPct > 0
-                      ? Math.round(agent.cacheHitPct)
-                      : null;
+                const cacheHit = cacheHitPct !== null ? Math.round(cacheHitPct) : null;
                 return (
                   <Pressable
                     accessibilityRole="button"
@@ -5813,9 +5548,11 @@ export function Composer({
                     })}
                   >
                     <Text style={{ fontFamily: fonts.monoBold, fontSize: 11, color: usageOpen ? p.accentText : p.muted }}>
-                      {label}
+                      {contextLabel}
                     </Text>
-                    {cacheHit !== null ? (
+                    {tps !== null ? (
+                      <Text style={{ fontFamily: fonts.mono, fontSize: 10.5, color: p.accentText }}>{speed}</Text>
+                    ) : cacheHit !== null ? (
                       <>
                         <View style={{ width: 1, height: 10, backgroundColor: p.divider }} />
                         <View style={{ flexDirection: "row", alignItems: "center", gap: 2 }}>
@@ -5992,17 +5729,20 @@ export function Composer({
         onDismiss={() => {
           if (!rewindBusy) setRewindOpen(false);
         }}
-        title="回退对话检查点"
-        sub="仅回退对话上下文并带回消息到输入框，磁盘文件改动会保留"
+        title="历史消息"
+        sub={canReset ? "带回文字会保留草稿。重置会开启新对话，文件保持原样。" : "带回文字会保留草稿。"}
         footer={
           <View style={{ gap: space.xs }}>
-            <PocketButton
-              variant="primary"
-              disabled={rewindBusy}
-              onPress={() => void handleMobileRewindConfirm("context_reset_replay")}
-            >
-              {rewindBusy ? "正在回退…" : `重置上下文（${mobileRewindCap.resetCommand}）并带回输入框`}
-            </PocketButton>
+            <PocketButton variant="primary" disabled={rewindBusy || !selectedRewindTurn} onPress={() => {
+              if (!selectedRewindTurn) return;
+              setText(prev => restoreComposerDraftWithRewind(prev, selectedRewindTurn.text));
+              setRewindOpen(false);
+            }}>仅带回文字</PocketButton>
+            {canReset && (
+              <PocketButton variant="soft" disabled={rewindBusy} onPress={() => void handleMobileRewindConfirm("context_reset_replay")}>
+                {rewindBusy ? "正在重置…" : `重置对话 ${mobileRewindCap.resetCommand}`}
+              </PocketButton>
+            )}
             {mobileRewindCap.supportsNativeTui ? (
               <PocketButton
                 variant="soft"
@@ -6021,7 +5761,7 @@ export function Composer({
                 在终端打开分支树 {mobileRewindCap.treeCommand}
               </PocketButton>
             ) : null}
-            {mobileRewindCap.undoCommand ? (
+            {!rewindNoMatch && mobileRewindCap.undoCommand ? (
               <PocketButton
                 variant="soft"
                 disabled={rewindBusy}
@@ -6045,14 +5785,14 @@ export function Composer({
         }
       >
         <View style={{ gap: space.sm }}>
-          {mobileRewindChronTurns.length > 5 ? (
+          {mobileRewindChronTurns.length > 5 || !!rewindQuery ? (
             <PocketSearch
               value={rewindQuery}
               onChangeText={setRewindQuery}
               placeholder={`搜索全部 ${mobileRewindChronTurns.length} 轮历史消息（或输入 #轮次）`}
             />
           ) : null}
-          {mobileRewindPriorCount > 0 ? (
+          {canReset && mobileRewindPriorCount > 0 ? (
             <Pressable
               accessibilityRole="checkbox"
               accessibilityState={{ checked: rewindIncludePrior }}
@@ -6081,7 +5821,7 @@ export function Composer({
           ) : null}
           {mobileRewindTurns.length === 0 ? (
             <Text style={{ color: p.muted, textAlign: "center", paddingVertical: space.md }}>
-              暂无历史用户消息，仍可执行重置上下文。
+              {rewindNoMatch ? "没有匹配的历史消息" : "暂无历史消息"}
             </Text>
           ) : (
             mobileRewindTurns.map((turn) => {

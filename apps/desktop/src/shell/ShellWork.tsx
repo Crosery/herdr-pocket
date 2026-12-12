@@ -5012,6 +5012,11 @@ export const ShellStatus = memo(function ShellStatus({ onConnectRelay }: { onCon
   const attentionItems = attentionStore.use((s) => s.items);
   const [ovisOpen, setOvisOpen] = useState(false);
   const [ovisFilter, setOvisFilter] = useState<"all" | AttentionCategory>("all");
+  useLayoutEffect(() => {
+    if (!ovisOpen) return;
+    attentionStore.set({ visibleFilter: ovisFilter });
+    return () => { attentionStore.set({ visibleFilter: undefined }); };
+  }, [ovisOpen, ovisFilter]);
   const ovisAnchorRef = useRef<HTMLDivElement | null>(null);
   useEffect(() => {
     if (!ovisOpen) return;
@@ -5134,7 +5139,7 @@ export const ShellStatus = memo(function ShellStatus({ onConnectRelay }: { onCon
                   ] as const
                 ).map(([cat, label]) => {
                   const cnt = cat === "all" ? attentionItems.length : attentionItems.filter((x) => x.category === cat).length;
-                  if (cat !== "all" && cnt === 0) return null;
+                  if (cat !== "all" && cnt === 0 && ovisFilter !== cat) return null;
                   return (
                     <button
                       key={cat}
@@ -5149,7 +5154,7 @@ export const ShellStatus = memo(function ShellStatus({ onConnectRelay }: { onCon
               </div>
               <div className="v3-ovis-list">
                 {filteredOvisItems.length === 0 ? (
-                  <div className="v3-ovis-empty">当前没有待处理的审批、提问、报错或完成提醒。</div>
+                  <div className="v3-ovis-empty">{ovisFilter === "all" ? "暂无提醒" : "当前筛选下没有提醒"}</div>
                 ) : (
                   filteredOvisItems.map((item) => (
                     <div key={item.id} className="v3-ovis-card">
@@ -5195,10 +5200,8 @@ export const ShellStatus = memo(function ShellStatus({ onConnectRelay }: { onCon
                   <PocketButton
                     size="sm"
                     variant="soft"
-                    onClick={() => {
-                      setOvisOpen(false);
-                      jumpToNextAttentionItem();
-                    }}
+                    disabled={!filteredOvisItems.length}
+                    onClick={() => { if (jumpToNextAttentionItem()) setOvisOpen(false); }}
                   >
                     跳转下一条（{shortcutText("jumpUrgent")}）
                   </PocketButton>

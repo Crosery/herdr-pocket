@@ -341,6 +341,9 @@ export interface ChatEmptyNoticeInput {
   agentStatus: string | undefined;
   awaitingReply: boolean;
   hasSending: boolean;
+  /** A prompt or turn on the host, never a local draft. Unknown for legacy callers. */
+  hasHistory?: boolean;
+  bindFailed?: boolean;
 }
 
 /**
@@ -408,25 +411,19 @@ export function classifyChatEmptyNotice(input: ChatEmptyNoticeInput): ChatEmptyN
   if ((input.sessionEnded && !liveBusy) || (input.exitedToShell && !input.sessionKey)) {
     return "session_ended";
   }
-  if (!input.isPlainShellChat && !isShell && !input.sessionKey) {
-    const unifloExplicitlyOffline = Boolean(
-      input.hostSources && input.hostSources.length > 0 && !input.hostSources.includes("uniflo"),
-    );
-    if (unifloExplicitlyOffline) return "uniflo_offline";
-    if (
-      input.isBindingSession ||
-      input.isInitialLoading ||
-      input.agentStatus === "working" ||
-      input.agentStatus === "blocked"
-    ) {
-      return "binding_session";
-    }
-    return "session_unbound";
+  const unbound = !input.isPlainShellChat && !isShell && !input.sessionKey;
+  if (unbound && input.hostSources?.length && !input.hostSources.includes("uniflo")) return "uniflo_offline";
+  if (unbound && input.bindFailed) return "session_unbound";
+  // A new session may not exist until the first send. Progress already has its own live row.
+  if (input.hasHistory === false || input.awaitingReply || input.hasSending) return "none";
+  if (liveBusy && input.hasHistory !== undefined) return "none";
+  if (unbound) {
+    return input.isBindingSession || input.isInitialLoading || liveBusy ? "binding_session" : "session_unbound";
   }
   if (input.isInitialLoading) {
     return "loading_history";
   }
-  if (input.agentStatus === "working" || input.awaitingReply || input.hasSending) {
+  if (input.agentStatus === "working") {
     return "none";
   }
   return "empty";

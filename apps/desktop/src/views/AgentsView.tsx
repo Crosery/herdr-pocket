@@ -1,3 +1,4 @@
+import { canInterruptFocused } from "../lib/interactionScope";
 import { memo, useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState, type CSSProperties, type DragEvent } from "react";
 import {
   ArrowDown,
@@ -34,6 +35,9 @@ import {
 import {
   PUT_LIMITS,
   agentProgram,
+  formatOutputRate,
+  createUsageRequests,
+  mergeLiteUsageReport,
   applyRows,
   buildHarnessSwitchCommands,
   normalizeSwitchHarness,
@@ -69,8 +73,9 @@ import {
   overlayStore,
   useToast,
 } from "../components/PocketUI";
+import { PeerReturn } from "../components/PeerMessageRow";
 import { AgentUsageCard, type UsageAnchorRect } from "../components/AgentUsageCard";
-import { getAgentUsageSnapshot, setAgentUsageSnapshot } from "../lib/agentUsageStore";
+import { getAgentUsageSnapshot, setAgentUsageSnapshot, useAgentUsageSnapshot } from "../lib/agentUsageStore";
 import { BtwSideDrawer, executeAgentBtw, type BtwTurn } from "../components/BtwSideDrawer";
 import {
   ChatRuntimePinBar,
@@ -317,29 +322,6 @@ const USAGE_QUOTA_REFRESH_INTERVAL_MS = 60_000;
 const TERMINAL_USAGE_FALLBACK_ANCHOR_WIDTH_PX = 120;
 const TERMINAL_USAGE_FALLBACK_ANCHOR_INSET_PX = 12;
 const TERMINAL_USAGE_FALLBACK_ANCHOR_HEIGHT_PX = 4;
-
-function getCachedUsageReport(key: string): AgentUsageReport | null {
-  return getAgentUsageSnapshot(key);
-}
-
-function setCachedUsageReport(key: string, report: AgentUsageReport): void {
-  setAgentUsageSnapshot(key, report);
-}
-
-function mergeUsageReport(
-  prev: AgentUsageReport | null,
-  next: AgentUsageReport,
-  isLite: boolean,
-): AgentUsageReport {
-  if (!isLite || !prev) return next;
-  return {
-    ...next,
-    models: next.models.length > 0 ? next.models : prev.models,
-    quotas: Array.isArray(next.quotas) ? next.quotas : prev.quotas,
-    day24h: next.day24h ?? prev.day24h,
-    day7d: next.day7d ?? prev.day7d,
-  };
-}
 
 function fmtCompactTokens(n: number): string {
   if (!Number.isFinite(n) || n <= 0) return "0";
@@ -680,6 +662,8 @@ export interface ChatReturnCatchupInput {
 }
 
 const TERM_TO_CHAT_PREWARM_DELAY_MS = 120;
+// Background cadence after the existing foreground retry sequence is exhausted.
+const BACKGROUND_BIND_INTERVAL_MS = 12_000;
 const ON_DEMAND_BIND_RPC_TIMEOUT_MS = 8_000;
 const ON_DEMAND_BIND_RETRY_DELAYS_MS = [1_200, 2_400, 4_000, 6_000] as const;
 
@@ -852,16 +836,17 @@ export const AgentDetailPanel = memo(function AgentDetailPanel({
     const cached = getCachedSessionEvents(agent.key, agent.sessionKey);
     return !(cached && cached.events.length > 0);
   });
+  const [chatBindingSession, setChatBindingSession] = useState(false);
+  const [bindFailed, setBindFailed] = useState(false);
   const [chatInitialLoadingRevealed, setChatInitialLoadingRevealed] = useState(false);
   useEffect(() => {
-    if (!chatInitialLoading) {
+    if (!chatInitialLoading && !chatBindingSession) {
       setChatInitialLoadingRevealed(false);
       return;
     }
     const timer = window.setTimeout(() => setChatInitialLoadingRevealed(true), INITIAL_LOADING_REVEAL_DELAY_MS);
     return () => window.clearTimeout(timer);
-  }, [chatInitialLoading]);
-  const [chatBindingSession, setChatBindingSession] = useState(false);
+  }, [chatInitialLoading, chatBindingSession]);
   const [tab, setTab] = useState<"chat" | "term">(mode ?? initialTab);
   useEffect(() => {
     if (mode === undefined) setTab(initialTab);
@@ -975,6 +960,7 @@ export const AgentDetailPanel = memo(function AgentDetailPanel({
   const [activeChildSubs, setActiveChildSubs] = useState<SubSession[]>([]);
   const [subEvents, setSubEvents] = useState<ConvEvent[]>([]);
   const [shellRaw, setShellRaw] = useState("");
+  const [agyVersion, setAgyVersion] = useState<string>();
   const [discoveredSlash, setDiscoveredSlash] = useState<SlashCommandItem[]>([]);
   const [slashCategory, setSlashCategory] = useState<"all" | SlashCategory>("all");
   const [slashIdx, setSlashIdx] = useState(0);
@@ -1015,7 +1001,8 @@ export const AgentDetailPanel = memo(function AgentDetailPanel({
   const [usageAnchorEl, setUsageAnchorEl] = useState<HTMLElement | null>(null);
   const [usageAnchorRect, setUsageAnchorRect] = useState<UsageAnchorRect | null>(null);
   const [usageLoading, setUsageLoading] = useState(false);
-  const [usageReport, setUsageReport] = useState<AgentUsageReport | null>(() => getCachedUsageReport(agent.key));
+  const snapshot = useAgentUsageSnapshot(agent.key);
+  const usageReport = agent.sessionKey && snapshot?.sessionKey && snapshot.sessionKey !== agent.sessionKey ? null : snapshot;
   const [usageError, setUsageError] = useState<string | null>(null);
   const usageOpenRef = useRef(usageOpen);
   usageOpenRef.current = usageOpen;
@@ -1041,7 +1028,11 @@ export const AgentDetailPanel = memo(function AgentDetailPanel({
   } | null>(null);
   const activeAgentKeyRef = useRef(agent.key);
   activeAgentKeyRef.current = agent.key;
-  const usageInFlightRef = useRef<string | null>(null);
+  const [usageRequests] = useState(createUsageRequests);
+  useEffect(() => {
+    setUsageLoading(false);
+    return usageRequests.reset;
+  }, [agent.key, agent.sessionKey, usageRequests]);
   const usageTimerRef = useRef<{ key: string; id: number; targetAt: number } | null>(null);
   const usageWarmupTimerRef = useRef<number | null>(null);
   const usageWarmupRetriedKeyRef = useRef<string | null>(null);
@@ -1102,7 +1093,6 @@ export const AgentDetailPanel = memo(function AgentDetailPanel({
     setUsageOpen(false);
     setUsageAnchorEl(null);
     setUsageAnchorRect(null);
-    setUsageReport(getCachedUsageReport(agent.key));
     setUsageError(null);
     setModelMenuMode(null);
     setModelMenuOmpTab("session");
@@ -1571,6 +1561,7 @@ export const AgentDetailPanel = memo(function AgentDetailPanel({
     } else if (exitedToShell) {
       setSessionEnded(true);
     }
+    setBindFailed(false);
     if (sessionStreamPaused) {
       setChatInitialLoading(false);
       setChatBindingSession(false);
@@ -1611,41 +1602,39 @@ export const AgentDetailPanel = memo(function AgentDetailPanel({
       // On-demand session bind: never sit blank for 10–20s waiting for a periodic hostd snapshot.
       // Calling `session.events` immediately invokes hostd's `sessionOf()` refresh & bind.
       setChatBindingSession(true);
-      const bindEpoch = sessionEpochRef.current;
       let retryIdx = 0;
       let retryTimer: number | null = null;
-      const probeBind = () => {
+      const probeBind = async () => {
         if (!alive) return;
-        void rpcCall(agent.deviceId, "session.events", { agent: agent.key, limit: 200 }, ON_DEMAND_BIND_RPC_TIMEOUT_MS)
-          .then((res) => {
-            if (!alive) return;
-            if (res?.sessionKey) {
-              setChatBindingSession(false);
-              setSessionEnded(false);
-              applySessionEventsResponse("initial", agent.key, res.sessionKey, res, {
-                forceReplace: true,
-                reqEpoch: bindEpoch,
-              });
-              return;
-            }
-            if (retryIdx < ON_DEMAND_BIND_RETRY_DELAYS_MS.length) {
-              const waitMs = ON_DEMAND_BIND_RETRY_DELAYS_MS[retryIdx++]!;
-              retryTimer = window.setTimeout(probeBind, waitMs);
-            } else {
-              setChatBindingSession(false);
-              scheduleSlowBackgroundBind();
-            }
-          })
-          .catch(() => {
-            if (!alive) return;
-            if (retryIdx < ON_DEMAND_BIND_RETRY_DELAYS_MS.length) {
-              const waitMs = ON_DEMAND_BIND_RETRY_DELAYS_MS[retryIdx++]!;
-              retryTimer = window.setTimeout(probeBind, waitMs);
-            } else {
-              setChatBindingSession(false);
-              scheduleSlowBackgroundBind();
-            }
+        const bindEpoch = sessionEpochRef.current;
+        const res = await rpcCall(agent.deviceId, "session.events", { agent: agent.key, limit: 200 }, ON_DEMAND_BIND_RPC_TIMEOUT_MS)
+          .catch(() => null);
+        if (!alive) return;
+        if (bindEpoch !== sessionEpochRef.current) {
+          scheduleSlowBackgroundBind();
+          return;
+        }
+        if (res?.sessionKey) {
+          // A cold request did not name a session. Passing the returned key as the request key
+          // would make the stale-response guard reject the first page after every successful bind.
+          applySessionEventsResponse("initial", agent.key, agent.sessionKey, res, {
+            forceReplace: eventsLenRef.current === 0,
+            reqEpoch: bindEpoch,
           });
+          setChatBindingSession(false);
+          setBindFailed(false);
+          setSessionEnded(false);
+          return;
+        }
+        const waitMs = ON_DEMAND_BIND_RETRY_DELAYS_MS[retryIdx];
+        if (waitMs !== undefined) {
+          retryIdx++;
+          retryTimer = window.setTimeout(probeBind, waitMs);
+        } else {
+          setChatBindingSession(false);
+          setBindFailed(res === null);
+          scheduleSlowBackgroundBind();
+        }
       };
       function scheduleSlowBackgroundBind() {
         retryTimer = window.setTimeout(() => {
@@ -1655,9 +1644,9 @@ export const AgentDetailPanel = memo(function AgentDetailPanel({
             return;
           }
           probeBind();
-        }, 12_000);
+        }, BACKGROUND_BIND_INTERVAL_MS);
       }
-      probeBind();
+      void probeBind();
       return () => {
         alive = false;
         if (retryTimer !== null) window.clearTimeout(retryTimer);
@@ -2236,6 +2225,7 @@ export const AgentDetailPanel = memo(function AgentDetailPanel({
   ]);
 
   useEffect(() => {
+    setAgyVersion(undefined);
     if (!chatVisited || agent.isShell) {
       setDiscoveredSlash([]);
       return;
@@ -2243,7 +2233,10 @@ export const AgentDetailPanel = memo(function AgentDetailPanel({
     let alive = true;
     void rpcCall(agent.deviceId, "agent.commands", { agent: agent.key })
       .then((res) => {
-        if (alive) setDiscoveredSlash(Array.isArray(res?.commands) ? res.commands : []);
+        if (alive) {
+          setAgyVersion(res?.agyVersion);
+          setDiscoveredSlash(Array.isArray(res?.commands) ? res.commands : []);
+        }
       })
       .catch(() => {
         if (alive) setDiscoveredSlash([]);
@@ -2251,7 +2244,7 @@ export const AgentDetailPanel = memo(function AgentDetailPanel({
     return () => {
       alive = false;
     };
-  }, [agent.cwd, agent.deviceId, agent.harness, agent.isShell, agent.key, chatVisited]);
+  }, [agent.cwd, agent.deviceId, agent.harness, agent.isShell, agent.key, agent.programPid, agent.sessionKey, chatVisited]);
 
   const displayedEvents = activeSub ? subEvents : events;
   const openQuestionCall = useMemo(
@@ -2500,11 +2493,8 @@ export const AgentDetailPanel = memo(function AgentDetailPanel({
     [agent.harness, agent.isShell, effectiveModel, usageReport?.model, usageReport?.quotas],
   );
   const commitUsageReport = useCallback((targetKey: string, next: AgentUsageReport, isLite: boolean) => {
-    const merged = mergeUsageReport(getCachedUsageReport(targetKey), next, isLite);
-    setCachedUsageReport(targetKey, merged);
-    if (activeAgentKeyRef.current === targetKey) {
-      setUsageReport(merged);
-    }
+    const merged = isLite ? mergeLiteUsageReport(getAgentUsageSnapshot(targetKey), next) : next;
+    setAgentUsageSnapshot(targetKey, merged);
   }, []);
   const usageRefreshMetaRef = useRef<{ key: string; at: number; prevStatus?: string }>({ key: agent.key, at: 0 });
   useEffect(() => {
@@ -2540,7 +2530,7 @@ export const AgentDetailPanel = memo(function AgentDetailPanel({
     const prev = usageRefreshMetaRef.current;
     const statusLeftWorking = prev.key === agent.key && prev.prevStatus === "working" && agent.status !== "working";
     usageRefreshMetaRef.current.prevStatus = agent.status;
-    if (usageInFlightRef.current === agent.key && !statusLeftWorking) return;
+    if (usageRequests.pending(agent.key) && !statusLeftWorking) return;
     const elapsed = Date.now() - (prev.key === agent.key ? prev.at : 0);
     const delay =
       statusLeftWorking || prev.key !== agent.key
@@ -2566,9 +2556,11 @@ export const AgentDetailPanel = memo(function AgentDetailPanel({
       usageTimerRef.current = null;
       if (activeAgentKeyRef.current !== reqKey) return;
       usageRefreshMetaRef.current = { key: reqKey, at: Date.now(), prevStatus: reqStatus };
-      usageInFlightRef.current = reqKey;
+      const request = usageRequests.start(reqKey, true);
+      if (!request) return;
       void rpcCall(reqDevice, "agent.usage", { agent: reqKey, lite: true })
         .then((res) => {
+          if (!request.current()) return;
           commitUsageReport(reqKey, res, true);
           if (
             Array.isArray(res.quotas) &&
@@ -2586,29 +2578,22 @@ export const AgentDetailPanel = memo(function AgentDetailPanel({
               usageWarmupTimerRef.current = null;
               if (activeAgentKeyRef.current !== reqKey || !visibleRef.current) return;
               if (typeof document !== "undefined" && document.hidden) return;
-              if (usageInFlightRef.current === reqKey) return;
+              if (usageRequests.pending(reqKey)) return;
               usageRefreshMetaRef.current = { key: reqKey, at: Date.now(), prevStatus: usageRefreshMetaRef.current.prevStatus };
-              usageInFlightRef.current = reqKey;
+              const request = usageRequests.start(reqKey, true);
+              if (!request) return;
               void rpcCall(reqDevice, "agent.usage", { agent: reqKey, lite: true })
-                .then((retryRes) => commitUsageReport(reqKey, retryRes, true))
+                .then((retryRes) => { if (request.current()) commitUsageReport(reqKey, retryRes, true); })
                 .catch(() => {})
-                .finally(() => {
-                  if (usageInFlightRef.current === reqKey) {
-                    usageInFlightRef.current = null;
-                  }
-                });
+                .finally(request.finish);
             }, USAGE_QUOTA_WARMUP_RETRY_MS);
           }
         })
         .catch(() => {})
-        .finally(() => {
-          if (usageInFlightRef.current === reqKey) {
-            usageInFlightRef.current = null;
-          }
-        });
+        .finally(request.finish);
     }, delay);
     usageTimerRef.current = { key: reqKey, id, targetAt };
-  }, [agent.cacheHitPct, agent.contextTokens, agent.deviceId, agent.isShell, agent.key, agent.sessionKey, agent.source, agent.status, agent.updatedAt, commitUsageReport, displayedEvents.length, visible]);
+  }, [agent.cacheHitPct, agent.contextTokens, agent.deviceId, agent.isShell, agent.key, agent.sessionKey, agent.source, agent.status, agent.updatedAt, usageRequests, commitUsageReport, displayedEvents.length, visible]);
   useEffect(() => {
     if (!visible || agent.isShell) return;
     const reqKey = agent.key;
@@ -2616,20 +2601,17 @@ export const AgentDetailPanel = memo(function AgentDetailPanel({
     const intervalId = window.setInterval(() => {
       if (activeAgentKeyRef.current !== reqKey || !visibleRef.current) return;
       if (typeof document !== "undefined" && document.hidden) return;
-      if (usageInFlightRef.current === reqKey) return;
+      if (usageRequests.pending(reqKey)) return;
       usageRefreshMetaRef.current = { key: reqKey, at: Date.now(), prevStatus: usageRefreshMetaRef.current.prevStatus };
-      usageInFlightRef.current = reqKey;
+      const request = usageRequests.start(reqKey, true);
+      if (!request) return;
       void rpcCall(reqDevice, "agent.usage", { agent: reqKey, lite: true })
-        .then((res) => commitUsageReport(reqKey, res, true))
+        .then((res) => { if (request.current()) commitUsageReport(reqKey, res, true); })
         .catch(() => {})
-        .finally(() => {
-          if (usageInFlightRef.current === reqKey) {
-            usageInFlightRef.current = null;
-          }
-        });
+        .finally(request.finish);
     }, USAGE_QUOTA_REFRESH_INTERVAL_MS);
     return () => window.clearInterval(intervalId);
-  }, [agent.deviceId, agent.isShell, agent.key, commitUsageReport, visible]);
+  }, [agent.deviceId, agent.isShell, agent.key, usageRequests, commitUsageReport, visible]);
   const hostClockOffsetMs = hostClockOffsetMsRef.current;
   const convReconciled = useMemo(
     () => reconcileOutgoingGated(outgoing, foldedRows, agent.status, outgoingNowTick, isTurnBusy, hostClockOffsetMs),
@@ -3476,20 +3458,21 @@ export const AgentDetailPanel = memo(function AgentDetailPanel({
       setUsageOpen(true);
       setUsageLoading(true);
       setUsageError(null);
+      const request = usageRequests.start(reqKey, false)!;
       void rpcCall(agent.deviceId, "agent.usage", { agent: reqKey })
-        .then((res) => commitUsageReport(reqKey, res, false))
+        .then((res) => { if (request.current()) commitUsageReport(reqKey, res, false); })
         .catch((e) => {
-          if (activeAgentKeyRef.current === reqKey) {
+          if (request.current() && activeAgentKeyRef.current === reqKey) {
             setUsageError((e as Error).message || "读取用量统计失败");
           }
         })
         .finally(() => {
-          if (activeAgentKeyRef.current === reqKey) {
+          if (request.finish() && activeAgentKeyRef.current === reqKey) {
             setUsageLoading(false);
           }
         });
     },
-    [agent.deviceId, agent.key, commitUsageReport, resolvePaneTopAnchorRect, usageOverlayOwnerId],
+    [agent.deviceId, agent.key, usageRequests, commitUsageReport, resolvePaneTopAnchorRect, usageOverlayOwnerId],
   );
 
   const runModelOrThinkingSwitch = useCallback(
@@ -4111,7 +4094,7 @@ export const AgentDetailPanel = memo(function AgentDetailPanel({
           }
           break;
         case "interruptAgent":
-          interruptTurn();
+          if (hostOnline && !agent.isShell && canInterruptFocused(agent.status, !embedded || focused, !visibleRef.current)) interruptTurn();
           break;
         case "openPortalLauncher":
           setActivePortalId(null);
@@ -4760,8 +4743,10 @@ export const AgentDetailPanel = memo(function AgentDetailPanel({
     sessionEnded,
     exitedToShell,
     isShell: Boolean(agent.isShell),
-    sessionKey: agent.sessionKey,
+    sessionKey: agent.sessionKey ?? (exitedToShell ? null : eventsState.sessionKey),
     hostSources,
+    hasHistory: !sessionClearedNotice && Boolean((agent.turn ?? 0) > 0 || agent.preview?.trim()),
+    bindFailed,
     isInitialLoading: chatInitialLoading || loadingOlder,
     isBindingSession: chatBindingSession,
     agentStatus: agent.status,
@@ -5263,6 +5248,7 @@ export const AgentDetailPanel = memo(function AgentDetailPanel({
           />
         </div>
       ) : null}
+      <PeerReturn agentKey={agent.key} />
       <div className="chat-scroll-wrap">
         <div
           ref={chatScrollRef}
@@ -5316,76 +5302,32 @@ export const AgentDetailPanel = memo(function AgentDetailPanel({
           ) : null}
 
           {chatDomHibernated && !visible && stickRef.current ? null : showEmptyState ? (
-            emptyNoticeKind === "uniflo_offline" ? (
-              <EmptyState
-                mood="waiting"
-                title="未检测到 Uniflo 对话索引"
-                body="当前电脑未运行 Uniflo，暂时无法加载完整对话记录。你可以先切到终端查看，Uniflo 启动后会自动加载。"
-                action={
-                  <PocketButton size="sm" variant="soft" onClick={() => selectMode("term")}>
-                    切到终端查看
-                  </PocketButton>
-                }
-              />
-            ) : emptyNoticeKind === "loading_history" && !chatInitialLoadingRevealed ? (
-              null
-            ) : emptyNoticeKind === "binding_session" || emptyNoticeKind === "loading_history" ? (
-              <EmptyState
-                mood="waiting"
-                title={emptyNoticeKind === "binding_session" ? "正在关联会话索引…" : "正在加载对话记录…"}
-                body={
-                  emptyNoticeKind === "binding_session"
-                    ? "正在从主机拉取该 Agent 的对话历史，通常在数毫秒内完成；也可以随时切到终端实时查看。"
-                    : "正在同步最近对话内容，也可以随时切到终端直接操作。"
-                }
-                action={
-                  <PocketButton size="sm" variant="soft" onClick={() => selectMode("term")}>
-                    切到终端查看
-                  </PocketButton>
-                }
-              />
-            ) : emptyNoticeKind === "session_unbound" ? (
-              <EmptyState
-                mood="waiting"
-                title="尚未关联到对话索引"
-                body="若刚在终端恢复了会话、切换了目录或尚未产生新轮次，可重试关联，或在下方发送消息 / 切到终端查看。"
-                action={
-                  <div className="row" style={{ gap: 8, justifyContent: "center", flexWrap: "wrap" }}>
-                    <PocketButton
-                      size="sm"
-                      variant="primary"
-                      onClick={() => {
-                        const nextAttempt = bindAttemptNonce + 1;
-                        trackSessionBindRetry({
-                          harness: agent.harness,
-                          status: agent.status,
-                          source: agent.source,
-                          attempt: nextAttempt,
-                        });
-                        setBindAttemptNonce(nextAttempt);
-                      }}
-                    >
-                      重试关联
-                    </PocketButton>
-                    <PocketButton size="sm" variant="soft" onClick={() => selectMode("term")}>
-                      切到终端查看
-                    </PocketButton>
-                  </div>
-                }
-              />
-            ) : emptyNoticeKind === "session_ended" ? (
-              <EmptyState
-                mood="waiting"
-                title="终端会话已退出"
-                body="原会话进程已退出或崩溃，旧对话画面已清空。你可以切换到终端检查现场，或直接在下方发消息恢复会话。"
-                action={
-                  <PocketButton size="sm" variant="soft" onClick={() => selectMode("term")}>
-                    切到终端检查
-                  </PocketButton>
-                }
-              />
+            emptyNoticeKind === "binding_session" || emptyNoticeKind === "loading_history" ? (
+              chatInitialLoadingRevealed && !loadingOlder ? (
+                <div className="chat-top-status" role="status"><span className="act-spin" aria-hidden />同步对话…</div>
+              ) : null
+            ) : emptyNoticeKind === "empty" ? (
+              <div className="chat-top-status" role="status">暂无消息</div>
             ) : (
-              <EmptyState mood="sleepy" title="还没有对话记录" body="在下方发一条消息，或点右上角切换到“终端”直接操作。" />
+              <div className="chat-top-status chat-recovery" role="status">
+                <span>{emptyNoticeKind === "uniflo_offline" ? "Uniflo 离线" :
+                  emptyNoticeKind === "session_ended" ? "终端会话已退出" : "对话未同步"}</span>
+                {emptyNoticeKind === "session_unbound" ? (
+                  <PocketButton size="sm" variant="soft" onClick={() => {
+                    const nextAttempt = bindAttemptNonce + 1;
+                    trackSessionBindRetry({
+                      harness: agent.harness,
+                      status: agent.status,
+                      source: agent.source,
+                      attempt: nextAttempt,
+                    });
+                    setBindAttemptNonce(nextAttempt);
+                  }}>
+                    重试关联
+                  </PocketButton>
+                ) : null}
+                <PocketButton size="sm" variant="ghost" onClick={() => selectMode("term")}>查看终端</PocketButton>
+              </div>
             )
           ) : (
             <>
@@ -6543,7 +6485,7 @@ export const AgentDetailPanel = memo(function AgentDetailPanel({
               }
               if (cachePct !== null) titleBits.push(`缓存命中 ${fmtPctClean(cachePct)}`);
               if (ttftMs !== null) titleBits.push(`首字延迟 ${fmtLatencyClean(ttftMs)}`);
-              if (tps !== null) titleBits.push(`生成 ${tps.toFixed(1)} tok/s`);
+              if (tps !== null) titleBits.push(`${composerTelemetry.speedSource === "turn" ? "轮均" : "生成"} ${formatOutputRate(tps)}`);
               titleBits.push(`点击展开上下文详情（${shortcutText("openUsageCard")}）`);
               const titleText = titleBits.join(" · ");
 
@@ -6580,7 +6522,7 @@ export const AgentDetailPanel = memo(function AgentDetailPanel({
                       </svg>
                       <span className="composer-hud-pct">{ctxLabel}</span>
                     </span>
-                    {cachePct !== null ? (
+                    {cachePct !== null && tps === null ? (
                       <>
                         <span className="composer-hud-sep" aria-hidden="true" />
                         <span className="composer-hud-cache">
@@ -6598,7 +6540,7 @@ export const AgentDetailPanel = memo(function AgentDetailPanel({
                       <>
                         <span className="composer-hud-sep" aria-hidden="true" />
                         <span className="composer-hud-lat">
-                          {tps !== null ? `${Math.round(tps)}/s` : fmtLatencyClean(ttftMs!)}
+                          {tps !== null ? formatOutputRate(tps) : fmtLatencyClean(ttftMs!)}
                         </span>
                       </>
                     ) : null}
@@ -6697,7 +6639,7 @@ export const AgentDetailPanel = memo(function AgentDetailPanel({
         <AgentUsageCard
           agent={agent}
           report={usageReport}
-          events={displayedEvents}
+          telemetry={composerTelemetry}
           loading={usageLoading}
           error={usageError}
           anchorRef={
@@ -6768,6 +6710,7 @@ export const AgentDetailPanel = memo(function AgentDetailPanel({
         open={rewindOpen}
         onOpenChange={setRewindOpen}
         agent={agent}
+        agyVersion={agyVersion}
         turns={rewindTurns}
         initialEventId={rewindTargetEventId}
         initialQuery={rewindInitialQuery}

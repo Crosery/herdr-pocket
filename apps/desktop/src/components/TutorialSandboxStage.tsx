@@ -132,7 +132,7 @@ function resolveDesktopStep(
           body: "这就是「添加新设备」真实弹窗，里面的按钮都可以直接操作：",
           points: [
             "接入电脑 (Host)：复制下方安装命令，贴到另一台 Mac / Windows / Linux 终端运行即可上线",
-            "接入手机 / 桌面端：切到右侧标签生成 30 分钟有效的二维码与配对码",
+            "接入手机 / 桌面端：切到右侧标签生成二维码与配对码",
           ],
           actionHint: "已打开真实添加设备窗口，看完点「下一步」继续",
           triggered: true,

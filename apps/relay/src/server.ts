@@ -1,5 +1,5 @@
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from "node:http";
-import { randomBytes, timingSafeEqual } from "node:crypto";
+import { createHmac, randomBytes, timingSafeEqual } from "node:crypto";
 import { WebSocketServer, WebSocket } from "ws";
 import QRCode from "qrcode";
 import {
@@ -36,7 +36,7 @@ import {
   type TranscribeResult,
 } from "@herdr-pocket/protocol";
 import { VERSION } from "@herdr-pocket/update";
-import { Store } from "./store.ts";
+import { Store, type PairCodeRow } from "./store.ts";
 import { issueSetupCode, type SetupInfo } from "./setup.ts";
 import { joinLanding, notFoundLanding, pairLanding, type LandingPage } from "./landing.ts";
 import { Assistant, type AssistantOptions } from "./assistant/assistant.ts";
@@ -166,7 +166,7 @@ interface Pending {
 }
 
 /** Calls that change something on a computer: logged even when they work. Typing keystrokes and "seen" marks are not. */
-const MUTATING = new Set(["agent.peerMessage", "terminal.send", "terminal.keys", "agent.create", "agent.setModel", "agent.ports", "spaces.sync", "space.delete", "terminal.interrupt", "terminal.kill", "herdr.command", "herdr.doc.set", "sessions.resume", "restore.resume", "restore.dismiss", "subagent.send", "session.rewind", "tools.update", "browser.act", "browser.run", "cu.act", "cu.takeover", "cu.resume", "cu.stop", "cu.install", "cu.setEnabled"]);
+const MUTATING = new Set(["agent.operatorMessage", "agent.peerMessage", "terminal.send", "terminal.keys", "agent.create", "agent.setModel", "agent.ports", "spaces.sync", "space.delete", "terminal.interrupt", "terminal.kill", "herdr.command", "herdr.doc.set", "sessions.resume", "restore.resume", "restore.dismiss", "subagent.send", "session.rewind", "tools.update", "browser.act", "browser.run", "cu.act", "cu.takeover", "cu.resume", "cu.stop", "cu.install", "cu.setEnabled"]);
 const VIEWER_ONLY_RPC = new Set(["cu.install", "cu.setEnabled", "cu.takeover", "cu.resume", "cu.stop"]);
 /** Calls that may run longer than the usual RPC timeout: a new agent's first task is typed in once its program is up (hostd waits up to 45 s). */
 const SLOW_RPC_MS: Partial<Record<string, number>> = {
@@ -245,6 +245,12 @@ export class Relay {
   private streamSeq = 0;
   private rpcSeq = 0;
   private seq = 0;
+  // Short codes have too little entropy to publish their hashes. Use a relay-local keyed tag.
+  private readonly invitationKey = randomBytes(32);
+  private readonly paired = new Map<string, { id: string; expiresAt: number }>();
+  private invitationId(row: PairCodeRow) {
+    return createHmac("sha256", this.invitationKey).update(JSON.stringify([row.createdBy, row.code, row.expiresAt])).digest("base64url");
+  }
   private pairFails = new Map<string, { n: number; since: number }>();
   private challengeRates = new Map<string, { n: number; since: number }>();
   private joins = new Map<string, Join>();
@@ -792,6 +798,7 @@ export class Relay {
         });
       }
       const { device, token } = created;
+      this.paired.set(device.id, { id: this.invitationId(row), expiresAt: row.expiresAt });
       const maker = row.createdBy === "admin" ? "admin" : row.createdBy ? (this.store.getDevice(row.createdBy)?.name ?? row.createdBy) : "setup code";
       this.log(`paired ${kind} "${device.name}" (${device.id})`);
       this.events.record({
@@ -1002,7 +1009,7 @@ export class Relay {
       });
       const link = pairLink(this.publicUrl(req), row.code);
       const qrSvg = await QRCode.toString(link, { type: "svg", margin: 1 }).catch(() => undefined);
-      const out: PairCode & { qrSvg?: string } = { code: row.code, expiresAt: row.expiresAt, link, ...(qrSvg ? { qrSvg } : {}) };
+      const out: PairCode & { qrSvg?: string } = { invitationId: this.invitationId(row), code: row.code, expiresAt: row.expiresAt, link, ...(qrSvg ? { qrSvg } : {}) };
       sendJson(res, 200, out);
       return;
     }
@@ -1536,6 +1543,7 @@ export class Relay {
 
   /** Deletes a device, drops its live connection(s) and tells everyone. */
   private removeDevice(id: string, why: string): boolean {
+    this.paired.delete(id);
     if (!this.store.deleteDevice(id)) return false;
     this.log(`removed ${id}: ${why}`);
     const hc = this.hostConns.get(id);
@@ -2151,9 +2159,12 @@ export class Relay {
   // -------------------------------------------------------------------------
 
   private decorate(d: Device): Device {
+    const receipt = this.paired.get(d.id);
+    if (receipt && receipt.expiresAt <= Date.now()) this.paired.delete(d.id);
     const live = d.kind === "host" ? this.hostConns.get(d.id) : this.latestViewerConn(d.id);
     return {
       ...d,
+      ...(receipt && this.paired.has(d.id) ? { invitationId: receipt.id } : {}),
       online: !!live,
       platform: live?.device.platform ?? d.platform,
       sources: live?.device.sources ?? d.sources,
@@ -2303,7 +2314,7 @@ function safeFrameId(id: unknown): string {
 
 /** What a mutating call was about, short; message text clipped. */
 function rpcSummary(method: string, params: unknown): Record<string, unknown> | undefined {
-  if (method === "agent.peerMessage" || !params || typeof params !== "object") return undefined;
+  if (method === "agent.operatorMessage" || method === "agent.peerMessage" || !params || typeof params !== "object") return undefined;
   const p = params as Record<string, unknown>;
   const out: Record<string, unknown> = {};
   for (const k of ["agent", "launcher", "space", "spaceId", "spaceName", "tabName", "folder", "command", "session", "path", "modelId", "thinkingLevel"]) if (typeof p[k] === "string") out[k] = p[k];

@@ -214,7 +214,7 @@ export default function ConnectScreen() {
                 只有配对码时还要填服务器地址，也就是电脑登记用的那个地址。扫码或粘贴邀请链接就不用填。
               </Text>
             ) : input.trim() && !parsed ? (
-              <Text style={{ color: p.faint, fontSize: 12.5, lineHeight: 18 }}>配对码长这样：MEOW-4821，10 分钟内有效，只能用一次。</Text>
+              <Text style={{ color: p.faint, fontSize: 12.5, lineHeight: 18 }}>配对码仅可用一次，有效期见邀请页。</Text>
             ) : null}
 
             <PocketButton variant="soft" size="lg" onPress={() => parsed && pair(useServer, parsed.code)} loading={busy} disabled={busy || !ready}>

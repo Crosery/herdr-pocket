@@ -239,7 +239,15 @@ final class Notifier: NSObject, URLSessionWebSocketDelegate {
     if ts > lastTs { lastTs = ts }
     if let json = jsonString(n) { PocketBus.emit("onNotice", ["json": json]) }
     guard kinds.contains(n["kind"] as? String ?? "") else { return }
-    NoticeCenter.post(id: id, title: n["title"] as? String ?? "", body: n["body"] as? String ?? "")
+    var path = "assistant"
+    if let kind = n["kind"] as? String, ["blocked", "done"].contains(kind),
+       let agent = n["agent"] as? String, !agent.isEmpty,
+       let identity = n["targetIdentity"] as? String, !identity.isEmpty,
+       let instance = identity.addingPercentEncoding(withAllowedCharacters: .alphanumerics),
+       let key = agent.addingPercentEncoding(withAllowedCharacters: .alphanumerics) {
+      path = "agent/\(key)?notice=1&instance=\(instance)"
+    }
+    NoticeCenter.post(id: id, title: n["title"] as? String ?? "", body: n["body"] as? String ?? "", path: path)
   }
 
   private func lost(_ task: URLSessionTask) {
@@ -302,12 +310,12 @@ final class NoticeCenter: NSObject, UNUserNotificationCenterDelegate {
     UNUserNotificationCenter.current().delegate = shared
   }
 
-  static func post(id: String, title: String, body: String) {
+  static func post(id: String, title: String, body: String, path: String = "assistant") {
     let content = UNMutableNotificationContent()
     content.title = title
     content.body = body
     content.sound = .default
-    content.userInfo = ["path": "assistant"]
+    content.userInfo = ["path": path]
     UNUserNotificationCenter.current().add(UNNotificationRequest(identifier: id, content: content, trigger: nil)) { _ in
       // Not allowed: nothing to show.
     }

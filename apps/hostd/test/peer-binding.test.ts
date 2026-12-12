@@ -1,0 +1,30 @@
+import { test } from "node:test";
+import assert from "node:assert/strict";
+import { mkdtemp, rm, readFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { PeerTimeline, peerEnvelope } from "../src/peerTimeline.ts";
+
+test("old matching pasted text is inert and a bound receipt survives restart without the conversation", async (t) => {
+  const dir = await mkdtemp(join(tmpdir(), "peer-bind-"));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const path = join(dir, "timeline.json");
+  const log = new PeerTimeline();
+  await log.load(path);
+  const owner = { agent: "host/hc:dest", sessionKey: "current" };
+  const peer = { id: "delivery", sender: { agent: "host/hc:sender", sessionKey: "other" } };
+  const text = peerEnvelope(peer.id, peer.sender.agent, "fixture text");
+  const e = { ts: 1, kind: "user_message" as const, session: "current", id: "one", text, pos: "45:c0" };
+  log.record(peer, owner, text, { baselinePos: 45 });
+  assert.equal(log.project(e, owner).kind, "user_message");
+  assert.equal(log.project({ ...e, pos: undefined }, owner).kind, "user_message");
+  const real = { ...e, id: "two", pos: "46:c0" };
+  assert.equal(log.project(real, owner).kind, "system");
+  await log.flush();
+  assert.equal((await readFile(path, "utf8")).includes("fixture text"), false);
+  const replay = new PeerTimeline();
+  await replay.load(path);
+  assert.equal(replay.project(real).kind, "system");
+  assert.equal(replay.project({ ...real, id: "three" }, owner).kind, "user_message");
+  assert.equal(replay.project({ ...real, session: "changed" }, owner).kind, "user_message");
+});

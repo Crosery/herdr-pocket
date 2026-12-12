@@ -1,3 +1,4 @@
+import { PeerTimeline, peerEnvelope } from "./peerTimeline.ts";
 import { statSync } from "node:fs";
 import { homedir, hostname, platform, tmpdir } from "node:os";
 import { join } from "node:path";
@@ -165,7 +166,7 @@ import {
 } from "./computerUsePlugin.ts";
 import { run } from "./util.ts";
 import { changedKeys } from "./configcmd.ts";
-import { VERSION, clientConfigPath, findLayout, readClientConfig, setClientConfigValue, type LoadedClientConfig } from "@herdr-pocket/update";
+import { stateDir, VERSION, clientConfigPath, findLayout, readClientConfig, setClientConfigValue, type LoadedClientConfig } from "@herdr-pocket/update";
 import { compareVersions, effectiveUpdateChannel, getConfigValue, isReleaseEligibleForChannel, type ClientConfig, type HostTools, type LogLevel, type UpstreamLatest } from "@herdr-pocket/protocol";
 import { checkUpstream, herdrAppVersion, readUpstreamCache, writeUpstreamCache, type UpstreamDeps } from "./upstream.ts";
 
@@ -175,6 +176,7 @@ export const HOSTD_VERSION = VERSION;
 /** Calls that change something here: logged when they work too. */
 const MUTATING = new Set([
   "agent.peerMessage",
+  "agent.operatorMessage",
   "terminal.send",
   "terminal.keys",
   "terminal.put",
@@ -614,6 +616,7 @@ export class Host {
   private spaceFolders = new Map<string, string>();
   /** Set once the user explicitly deletes `~` so empty/bare-shell default `~` stays suppressed. */
   private dismissedDefaultHomeSpace = false;
+  private peerTimeline = new PeerTimeline();
   private peerInbox = new PeerInbox();
   private peerSentTargetById = new Map<string, string>();
   private spatialReceipts = new Map<
@@ -632,6 +635,16 @@ export class Host {
   private modelReads = new HotRead<AgentModelsResult>(MODEL_READ_TTL_MS);
   private appSpacesReads = new HotRead<Awaited<ReturnType<HerdrApp["spaces"]>>>(APP_SPACES_READ_TTL_MS);
   private usageReads = new HotRead<Awaited<ReturnType<typeof getAgentUsageReport>>>(AGENT_USAGE_READ_TTL_MS);
+  private agyVersions = new HotRead<string | undefined>(AGENT_COMMANDS_READ_TTL_MS);
+  private agyVersion(a: Agent) {
+    if (normalizeSwitchHarness(a.harness) !== "antigravity" || a.source !== "hc" || !a.programPid) return undefined;
+    const foreground = this.hc.terminals.get(a.localId)?.foreground;
+    if (foreground?.pid !== a.programPid || !/(?:^|[\\/])agy(?:\.exe)?$/i.test(foreground.name ?? "")) return undefined;
+    return this.agyVersions.get(binding(a), async () => {
+      const version = await run("agy", ["--version"], { timeoutMs: 5000 }).catch(() => "");
+      return version.trim().match(/^(?:agy\s+)?(\d+\.\d+\.\d+)$/)?.[1];
+    });
+  }
   private commandsReads = new HotRead<Awaited<ReturnType<typeof scanAgentSlashCommands>>>(AGENT_COMMANDS_READ_TTL_MS);
   private childrenReads = new HotRead<Awaited<ReturnType<UnifloAdapter["children"]>>>(SESSION_CHILDREN_READ_TTL_MS);
   private appSpacesKey(): string {
@@ -1175,6 +1188,7 @@ export class Host {
   }
 
   async start(): Promise<void> {
+    await this.peerTimeline.load(join(stateDir(), "peer-timeline.json"));
     const cfg = this.settings;
     const set = cfg.raw ? Object.entries(cfg.raw).filter(([k]) => k !== "version").length : 0;
     this.note("info", "config", `config.json ${cfg.exists ? `read (${set} section(s) set)` : "not created, defaults"}: ${clientConfigPath()}`, {
@@ -1857,6 +1871,7 @@ export class Host {
     const agent = this.agents.find((x) => x.sessionKey === sessionKey || x.sessionKey === rootKey);
     if (!agent) return;
     if (agent.sessionKey === sessionKey) {
+      if (ev.kind === "user_message") this.peerTimeline.project(ev, peerRef(agent));
       if (this.todoFor(agent)?.observe(ev)) this.publish();
       const isForegroundWorkEvent =
         ev.kind === "turn_start" ||
@@ -2277,7 +2292,7 @@ export class Host {
 
   private async handleRpc(f: Extract<ServerFrame, { type: "rpc" }>, reply: (x: ClientFrame) => void = (x) => this.send(x)): Promise<void> {
     const t0 = Date.now();
-    const logParams = f.method === "agent.peerMessage" ? undefined : f.params;
+    const logParams = f.method === "agent.peerMessage" || f.method === "agent.operatorMessage" ? undefined : f.params;
     try {
       const allow = this.opts.allow ?? [];
       if (allow.length && !allow.includes(f.from)) throw new RpcFailure("forbidden", "这台电脑没有授权给你");
@@ -3080,6 +3095,7 @@ export class Host {
     text?: string;
     interrupt?: boolean;
     queueOnly?: boolean;
+    requiresReply?: boolean;
     includeMeta?: boolean;
     panes?: number;
     harness?: string;
@@ -3186,6 +3202,7 @@ export class Host {
       text: req.text,
       reply,
       interrupt: req.interrupt,
+      ...(req.requiresReply ? { requiresReply: true } : {}),
       ...(req.queueOnly ? { queueOnly: true } : {}),
     };
     const result = device === this.deviceId ? await this.handlers["agent.peerMessage"](message, this.deviceId) : await this.call(device, "agent.peerMessage", message);
@@ -3506,6 +3523,7 @@ export class Host {
       const liveAt = new Map<string, number>();
       let lastPageSnap: SessionPageSnapshot | null = null;
       let clock = 0;
+      const project = (event: ConvEvent) => this.peerTimeline.project(event, p.sub ? undefined : peerRef(this.selfByKey.get(a.key) ?? a));
       const forward = (e: ConvEvent, fromLive: boolean) => {
         const sig = this.eventFastSig(e);
         if (fromLive) liveAt.set(e.id, ++clock);
@@ -3516,7 +3534,7 @@ export class Host {
           seen.delete(old);
           liveAt.delete(old);
         }
-        this.sendStream(f.id, { kind: "session", event: e, at: Date.now() });
+        this.sendStream(f.id, { kind: "session", event: project(e), at: Date.now() });
         if (fromLive && e.kind === "tool_call") {
           this.portal.inspectToolCallForPortal(a, e.name, e.input);
         }
@@ -3575,7 +3593,7 @@ export class Host {
             this.sendStream(f.id, {
               kind: "session_replace",
               sessionKey: curKey,
-              events: mergedEvents,
+              events: mergedEvents.map(project),
               more: r.more,
               nextBefore: r.nextBefore,
               reason,
@@ -3609,7 +3627,7 @@ export class Host {
               this.sendStream(f.id, {
                 kind: "session_replace",
                 sessionKey: curKey,
-                events: replacePage.events,
+                events: replacePage.events.map(project),
                 more: replacePage.more,
                 nextBefore: replacePage.nextBefore,
                 reason: rewindVerdict === "clear" ? "clear" : "rewind",
@@ -5246,7 +5264,9 @@ export class Host {
           if (todoUpdated) this.publish();
         }
       }
-      return { sessionKey: key, events: r.events, more: r.more, nextBefore: r.nextBefore };
+      const owner = !p.sub ? this.agents.find(a => a.key === p.agent && a.sessionKey === key) : undefined;
+      const recipient = owner ? peerRef(owner) : undefined;
+      return { sessionKey: key, events: r.events.map(e => this.peerTimeline.project(e, recipient)), more: r.more, nextBefore: r.nextBefore };
     },
     "direct.offer": async (_p, from) => {
       if (!this.direct.port) throw new RpcFailure("unsupported", "这台电脑没有开直连");
@@ -5698,8 +5718,10 @@ export class Host {
       const a = this.resolve(p.agent);
       if (a.isShell) return { harness: a.harness, commands: [] };
       const cacheKey = `${a.harness}\0${a.cwd ?? ""}`;
-      const commands = await this.commandsReads.get(cacheKey, () => scanAgentSlashCommands(a.harness, a.cwd));
-      return { harness: a.harness, commands };
+      const [commands, agyVersion] = await Promise.all([
+        this.commandsReads.get(cacheKey, () => scanAgentSlashCommands(a.harness, a.cwd)), this.agyVersion(a),
+      ]);
+      return { harness: a.harness, commands, ...(agyVersion ? { agyVersion } : {}) };
     },
     "agent.usage": async (p) => {
       const a = this.resolve(p.agent);
@@ -5734,6 +5756,28 @@ export class Host {
         quotas,
         ...(accounts ? { accounts } : {}),
       };
+    },
+    // Explicit human input. Never consume a worker receipt or route by a display name.
+    "agent.operatorMessage": async (p) => {
+      this.writable();
+      checkPeerText(p.text);
+      const a = this.resolve(p.target?.agent);
+      await this.enqueueSerializedTask(a, "operator message", async () => {
+        const live = this.resolve(a.key);
+        if (!sameRef(p.target, peerRef(live)) || !(live.programPid || live.sessionKey) || live.isShell || live.exitedToShell ||
+            live.status === "blocked" || live.status === "unknown" || live.interaction || live.subscreen || !isKnownAgentHarness(live.harness)) {
+          throw new RpcFailure("conflict", "目标会话已变化或暂时无法接收消息");
+        }
+        if (live.source === "hc") {
+          const term = this.hc.terminals.get(live.localId);
+          if (!term || !live.programPid || term.foreground?.pid !== live.programPid || HcAdapter.status(term) === "blocked") {
+            throw new RpcFailure("conflict", "目标进程已变化");
+          }
+          await this.hc.send(live.localId, p.text, true, {harness:live.harness});
+        } else if (live.source === "herdr") await this.herdr.send(live.localId, p.text, true);
+        else throw new RpcFailure("unsupported", "目标会话不可写");
+      });
+      return {ok:true, delivery:"submitted"};
     },
     "agent.peerMessage": async (p, device) => {
       this.writable();
@@ -5780,23 +5824,33 @@ export class Host {
             if (target.source !== "hc") throw new Error("busy harness has no verified interrupt transport");
             await this.interruptHcTerminalAndAwaitIdle(checkTarget);
           }
-          const envelope = JSON.stringify({ type: "peer_message", id: p.id, from: p.from.agent, text: p.text, replyVia: "hrp agents reply " + p.id + " <text>" });
-          if (target.source === "hc") {
-            await this.hc.send(target.localId, envelope, true, { harness: target.harness });
-            if (deliveryMode === "steer_active" && cap.steerKey) {
-              const steerOutcome = await this.steerHcTerminalActive(checkTarget, cap.steerKey);
-              steered = steerOutcome.steered;
-              steerMode = steerOutcome.steerMode;
-            } else {
+          const envelope = peerEnvelope(p.id, p.from.agent, p.text);
+          const watermark = target.sessionKey ? this.uniflo.getSessionCausalWatermark(target.sessionKey) : null;
+          this.peerTimeline.record({
+            id: p.id, sender: peerRef(sender), alias: sender.name || sender.title,
+            ...(p.requiresReply ? { requiresReply: true } : {}),
+          }, peerRef(target), envelope, watermark);
+          try {
+            if (target.source === "hc") {
+              await this.hc.send(target.localId, envelope, true, { harness: target.harness });
+              if (deliveryMode === "steer_active" && cap.steerKey) {
+                const steerOutcome = await this.steerHcTerminalActive(checkTarget, cap.steerKey);
+                steered = steerOutcome.steered;
+                steerMode = steerOutcome.steerMode;
+              } else {
+                steered = deliveryMode === "native_active";
+                steerMode = deliveryMode;
+              }
+            } else if (target.source === "herdr") {
+              await this.herdr.send(target.localId, envelope, true);
               steered = deliveryMode === "native_active";
               steerMode = deliveryMode;
+            } else {
+              throw new Error("not an interactive harness");
             }
-          } else if (target.source === "herdr") {
-            await this.herdr.send(target.localId, envelope, true);
-            steered = deliveryMode === "native_active";
-            steerMode = deliveryMode;
-          } else {
-            throw new Error("not an interactive harness");
+          } catch (error) {
+            this.peerTimeline.forget(p.id);
+            throw error;
           }
         });
       } catch (e) { this.peerInbox.forgetInbound(p.id); throw e; }
@@ -6360,7 +6414,7 @@ export class Host {
         throw new RpcFailure("not_found", "这台电脑上没有这个会话");
       }
       const r = await this.uniflo.events(p.session, p.limit ?? 40, p.before);
-      return { session: { ...session, agent: this.agents.find((a) => a.sessionKey === session.key)?.key }, events: r.events, more: r.more, nextBefore: r.nextBefore };
+      return { session: { ...session, agent: this.agents.find((a) => a.sessionKey === session.key)?.key }, events: r.events.map(e => this.peerTimeline.project(e)), more: r.more, nextBefore: r.nextBefore };
     },
     "harness.icons": async (p) => {
       if (!Array.isArray(p.ids) || !p.ids.every((id) => typeof id === "string")) throw new RpcFailure("bad_request", "ids must be a list");
@@ -6860,7 +6914,8 @@ export class Host {
           "mode must be native_tui, native_tree, native_undo, native_restore, or context_reset_replay",
         );
       }
-      const capInfo = getRewindCapabilityInfo(a.harness);
+      const version = mode === "native_tui" && p.agyVersion ? await this.agyVersion(a) : undefined;
+      const capInfo = getRewindCapabilityInfo(a.harness, version === p.agyVersion ? version : undefined);
       const restoredText = typeof p?.messageText === "string" ? p.messageText.slice(0, 20_000) : undefined;
       const makeTransport = () =>
         a.source === "hc"
@@ -6878,6 +6933,9 @@ export class Host {
           );
         }
         return await this.enqueueSerializedTask(a, "/rewind", async () => {
+          const active = this.resolve(p.agent);
+          if (version && (!sameRef(peerRef(active), peerRef(a)) || active.status === "working" || active.status === "blocked" ||
+              this.hc.terminals.get(active.localId)?.foreground?.pid !== a.programPid)) throw new RpcFailure("conflict", "当前任务已变化");
           const { commandCapture, commandEffect } = await executeSlashCommand(makeTransport(), a.localId, a, "/rewind", {
             keepInteractivePickersOpen: true,
             captureScreen: a.source === "hc",
@@ -6998,6 +7056,7 @@ export class Host {
 
       // `context_reset_replay`: cleanly reset context with the harness's supported reset command (`/clear`, `/new`, or `/newtask`),
       // NEVER sending unsupported raw `/rewind` text to PTY.
+      if (!isKnownAgentHarness(a.harness) || a.exitedToShell) throw new RpcFailure("unsupported", "当前会话不支持重置");
       const resetCmd = capInfo.resetCommand;
       return await this.enqueueSerializedTask(a, resetCmd, async () => {
         const { commandEffect } = await executeSlashCommand(makeTransport(), a.localId, a, resetCmd, {

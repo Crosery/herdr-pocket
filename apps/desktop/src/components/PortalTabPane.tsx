@@ -146,11 +146,11 @@ export function PortalTabPane({
   }, [active?.id, controlPolicy.defaultControlMode]);
 
   useEffect(() => {
-    if (!active || !active.canInteract) return;
+    if (!active || (!active.canInteract && !active.egoSpace?.pagePreview)) return;
     return subscribePortalFrames(active.hostId, active.id, { fps: 30, maxWidth: 1440, quality: 68, showCursor: true });
-  }, [active?.canInteract, active?.hostId, active?.id]);
+  }, [active?.egoSpace?.pagePreview, active?.canInteract, active?.hostId, active?.id]);
 
-  const effectiveControlMode: RemoteControlMode = !cu || cu.ownership === "user" ? controlMode : "view";
+  const effectiveControlMode: RemoteControlMode = !active?.egoSpace?.pagePreview && (!cu || cu.ownership === "user") ? controlMode : "view";
 
   const handleSendInput = (input: PortalInputAction) => {
     if (!active || !canSendPortalInputForItem(active, input)) return;
@@ -196,6 +196,8 @@ export function PortalTabPane({
 
   const renderCuCursorOverlay = useCallback(
     (stageRect: ContainedFrameRect) => {
+      if (active?.egoSpace?.pagePreview) return <AiBrowserCursorOverlay cursor={active.aiBrowserCursor}
+        ownership={active.aiBrowserOwnership} stageRect={stageRect} surface="full" portalId={active.id} />;
       if (!active?.computerUse) return null;
       const cuState = active.computerUse;
       return (
@@ -277,7 +279,7 @@ export function PortalTabPane({
             ) : null}
             <PocketIconButton
               size="sm"
-              tooltip="打开完整交互远控弹窗"
+              tooltip={active.egoSpace?.pagePreview ? "放大预览 · 只读" : "打开完整交互远控弹窗"}
               onClick={() => onExpandModal(active.id, active.hostId)}
             >
               <Maximize2 size={13} />
@@ -378,7 +380,7 @@ export function PortalTabPane({
             latchedMods={[]}
             onConsumeLatchedMods={() => {}}
             onSendInput={handleSendInput}
-            renderStageOverlay={cu ? renderCuCursorOverlay : undefined}
+            renderStageOverlay={cu || active?.egoSpace?.pagePreview ? renderCuCursorOverlay : undefined}
             placeholder={
               <div className="portal-stage-placeholder">
                 {portalTabIcon(active)}

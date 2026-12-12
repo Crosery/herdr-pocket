@@ -3179,7 +3179,9 @@ export class CdpBrowserPool {
   private ephemeralStandbyWarming: Promise<void> | null = null;
   private ephemeralStandbyRefillTimer: NodeJS.Timeout | null = null;
   private standbyTargetIds = new Set<string>();
-  private creatingStandbyCount = 0;
+  private creatingPages = 0;
+  private explicitTargets = new Set<string>();
+  private deferredTargets = new Map<string, PopupTargetInfo>();
   private standbyWarming: Promise<void> | null = null;
   private standbyRefillTimer: NodeJS.Timeout | null = null;
   private readonly isPersistentRuntime: boolean;
@@ -3359,6 +3361,26 @@ export class CdpBrowserPool {
     return this.browserCdpRaw(method, params);
   }
 
+  /** Chrome can announce a target before replying to createTarget. Resolve by ID, never by URL. */
+  private async createPageTarget(options: Record<string, unknown>): Promise<{ targetId?: string }> {
+    this.creatingPages++;
+    try {
+      const result = await this.browserCdpRaw("Target.createTarget", options);
+      if (result?.targetId) {
+        this.explicitTargets.add(result.targetId);
+        this.deferredTargets.delete(result.targetId);
+      }
+      return result;
+    } finally {
+      if (--this.creatingPages === 0) {
+        for (const [id, popup] of this.deferredTargets) {
+          this.deferredTargets.delete(id);
+          if (!this.sessionsByTargetId.has(id)) for (const cb of this.popupListeners) cb(popup);
+        }
+      }
+    }
+  }
+
   private browserCdpRaw(method: string, params: Record<string, unknown> = {}): Promise<any> {
     if (!this.browserWs || this.browserWs.readyState !== WebSocket.OPEN) {
       return Promise.reject(new Error("远端浏览器通道未连接"));
@@ -3416,6 +3438,8 @@ export class CdpBrowserPool {
       this.idleTimer = null;
     }
     this.disposeStandbySessions(false);
+    this.explicitTargets.clear();
+    this.deferredTargets.clear();
     this.cachedBrowserUa = null;
     for (const p of this.browserPending.values()) {
       clearTimeout(p.timer);
@@ -3670,11 +3694,7 @@ export class CdpBrowserPool {
         !this.sessionsByTargetId.has(ti.targetId) &&
         !this.standbyTargetIds.has(ti.targetId)
       ) {
-        // Suppress popup notifications for internal warm standby `about:blank` targets created by this pool.
-        if (this.creatingStandbyCount > 0 && !ti.openerId && (!ti.url || ti.url === "about:blank")) {
-          this.standbyTargetIds.add(ti.targetId);
-          return;
-        }
+        if (this.explicitTargets.has(ti.targetId)) return;
         if (ti.openerId || ti.browserContextId) {
           const popup: PopupTargetInfo = {
             targetId: ti.targetId,
@@ -3683,12 +3703,15 @@ export class CdpBrowserPool {
             url: typeof ti.url === "string" ? ti.url : "about:blank",
             title: typeof ti.title === "string" ? ti.title : "",
           };
-          for (const cb of this.popupListeners) cb(popup);
+          if (this.creatingPages && !popup.openerId) this.deferredTargets.set(popup.targetId, popup);
+          else for (const cb of this.popupListeners) cb(popup);
         }
       }
     } else if (msg.method === "Target.targetDestroyed") {
       const tid = typeof msg.params?.targetId === "string" ? msg.params.targetId : "";
       if (tid) {
+        this.explicitTargets.delete(tid);
+        this.deferredTargets.delete(tid);
         if (this.standbyTargetIds.delete(tid)) {
           this.standbySessions = this.standbySessions.filter((s) => {
             if (s.targetId === tid) {
@@ -3793,10 +3816,9 @@ export class CdpBrowserPool {
       return;
     }
     const task = (async () => {
-      this.creatingStandbyCount += 1;
       let targetId: string | undefined;
       try {
-        const created = (await this.browserCdpRaw("Target.createTarget", {
+        const created = (await this.createPageTarget({
           url: "about:blank",
         })) as { targetId?: string };
         targetId = created?.targetId;
@@ -3823,8 +3845,6 @@ export class CdpBrowserPool {
         }
       } catch {
         if (targetId) this.standbyTargetIds.delete(targetId);
-      } finally {
-        this.creatingStandbyCount = Math.max(0, this.creatingStandbyCount - 1);
       }
     })().finally(() => {
       if (this.standbyWarming === task) this.standbyWarming = null;
@@ -3856,7 +3876,6 @@ export class CdpBrowserPool {
     if (!this.browserWs || this.browserWs.readyState !== WebSocket.OPEN || !this.browserHost) return;
 
     const task = (async () => {
-      this.creatingStandbyCount += 1;
       let ctxId: string | undefined;
       let targetId: string | undefined;
       try {
@@ -3865,7 +3884,7 @@ export class CdpBrowserPool {
         })) as { browserContextId?: string };
         ctxId = ctxRes?.browserContextId;
         if (!ctxId) return;
-        const created = (await this.browserCdpRaw("Target.createTarget", {
+        const created = (await this.createPageTarget({
           url: "about:blank",
           browserContextId: ctxId,
         })) as { targetId?: string };
@@ -3899,8 +3918,6 @@ export class CdpBrowserPool {
       } catch {
         if (targetId) this.standbyTargetIds.delete(targetId);
         if (ctxId) void this.browserCdpRaw("Target.disposeBrowserContext", { browserContextId: ctxId }).catch(() => {});
-      } finally {
-        this.creatingStandbyCount = Math.max(0, this.creatingStandbyCount - 1);
       }
     })().finally(() => {
       if (this.ephemeralStandbyWarming === task) this.ephemeralStandbyWarming = null;
@@ -4186,7 +4203,7 @@ export class CdpBrowserPool {
       }
     }
 
-    const created = (await this.browserCdpRaw("Target.createTarget", {
+    const created = (await this.createPageTarget({
       url: "about:blank",
       ...(initialVp ? { width: initialVp.width, height: initialVp.height } : {}),
       ...(opts?.browserContextId ? { browserContextId: opts.browserContextId } : {}),

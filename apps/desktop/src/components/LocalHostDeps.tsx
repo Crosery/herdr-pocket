@@ -1,3 +1,4 @@
+import { installerRelay } from "../lib/onboarding";
 import { Copy, RefreshCw } from "lucide-react";
 import { RELEASE_REPO } from "@herdr-pocket/protocol";
 import { copyToClipboard, detectPlatform, type HostdLocalStatus, type LocalDep } from "../lib/bridge";
@@ -6,13 +7,14 @@ import { PocketBadge, PocketButton, useToast } from "./PocketUI";
 const DEPS: Record<LocalDep["id"], { what: string; missing: string }> = {
   herdr: { what: "在终端里运行和管理 Agent", missing: "先安装 herdr，这台电脑的 Agent 才会出现" },
   hc: { what: "herdr 的命令行，用来读取和操作 Agent", missing: "随 herdr 一起安装，装好后终端里应能运行 hc" },
-  "herdr-pocket": { what: "把这台电脑接入 Pocket 的后台服务", missing: "用下面的命令安装，它会登录并在后台常驻" },
+  "herdr-pocket": { what: "把这台电脑接入 Pocket 的后台服务", missing: "连接服务器后可复制安装命令" },
   uniflo: { what: "提供 Agent 的完整对话记录", missing: "可选：装好并启动后能看到完整对话记录" },
 };
 
 /** The one-line host installer from the README, for this computer's platform. */
-export function installHostCommand(server?: string): string {
-  const relay = server || "https://pocket.example.com";
+export function installHostCommand(server?: string): string | null {
+  const relay = installerRelay(server);
+  if (!relay) return null;
   const raw = `https://raw.githubusercontent.com/${RELEASE_REPO}/main/scripts`;
   return detectPlatform() === "windows"
     ? `& ([scriptblock]::Create((irm ${raw}/install-host.ps1))) -Server ${relay}`
@@ -52,6 +54,7 @@ export function LocalHostDeps({
   const command = installHostCommand(server || status.server);
 
   const copy = async () => {
+    if (!command) return;
     const ok = await copyToClipboard(command);
     toast(ok ? "安装命令已复制" : "复制失败，请手动选中命令", !ok);
   };
@@ -71,7 +74,7 @@ export function LocalHostDeps({
         );
       })}
 
-      {needsHostd ? (
+      {needsHostd && command ? (
         <div className="local-deps-cmd">
           <code className="mono">{command}</code>
           <PocketButton size="sm" variant="soft" onClick={() => void copy()} aria-label="复制安装命令">

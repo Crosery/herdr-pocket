@@ -8,7 +8,6 @@ import {
   inferQuotaWindowMinutes,
   type Agent,
   type AgentQuotaBar,
-  type AgentUsageModelRow,
   type AgentUsageReport,
   type HostQuotasResult,
   type HostSubscriptionAccount,
@@ -4080,38 +4079,7 @@ export interface CachedSessionUsageSummary {
 }
 
 export interface UsageLike {
-  sessionUsage(
-    sessionKey: string,
-    opts?: { skipModels?: boolean; includeSubagents?: boolean },
-  ): Promise<{
-    turns: number;
-    steps: number;
-    prompts: number;
-    input: number;
-    output: number;
-    cacheRead: number;
-    cacheWrite: number;
-    reasoning: number;
-    costUsd: number;
-    unpricedSteps: number;
-    contextTokens?: number;
-    contextLimit?: number;
-    contextPct?: number;
-    todayCostUsd?: number;
-    todayUnpricedSteps?: number;
-    todaySteps?: number;
-    todayTokens?: { input: number; output: number; cacheRead: number; cacheWrite: number };
-    subagentCount?: number;
-    subagentSteps?: number;
-    subagentCostUsd?: number;
-    subagentUnpricedSteps?: number;
-    subagentTokens?: { input: number; output: number; cacheRead: number; cacheWrite: number };
-    todaySubagentCostUsd?: number;
-    todaySubagentSteps?: number;
-    todaySubagentTokens?: { input: number; output: number; cacheRead: number; cacheWrite: number };
-    model?: string;
-    models: AgentUsageModelRow[];
-  }>;
+  sessionUsage: import("./uniflo.ts").UnifloAdapter["sessionUsage"];
   cachedSessionSummary?(sessionKey: string): CachedSessionUsageSummary | null;
   usage(since: string | undefined, groupBy: string): Promise<{ since?: number; rows: UsageRow[]; total: UsageRow }>;
 }
@@ -4237,6 +4205,7 @@ export async function getAgentUsageReport(
   if (detail) {
     session = {
       turns: detail.turns,
+      ...(detail.turnOutputRate ? { turnOutputRate: detail.turnOutputRate } : {}),
       steps: detail.steps,
       prompts: detail.prompts,
       input: detail.input,

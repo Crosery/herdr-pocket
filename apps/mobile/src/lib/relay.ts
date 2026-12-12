@@ -422,7 +422,7 @@ class SocketLink implements Link {
 
   private open() {
     if (this.closed) return;
-    useLive.setState({ link: "connecting" });
+    useLive.setState({ link: "connecting", hasSnapshot: false });
     this.welcomed = false;
     // Guard `new WebSocket(...)` against malformed URLs so reconnect chain stays alive (CLI-P1-12).
     let ws: WebSocket;
@@ -597,7 +597,7 @@ class SocketLink implements Link {
         for (const [devId, list] of Object.entries(grouped)) {
           agents[devId] = reconcileAgentList(prevAgents[devId], list);
         }
-        useLive.setState({ devices, agents, link: "online" });
+        useLive.setState({ devices, agents, link: "online", hasSnapshot: true });
         this.tryDirectAll(false);
         break;
       }

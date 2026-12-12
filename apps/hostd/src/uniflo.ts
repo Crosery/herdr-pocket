@@ -5,6 +5,7 @@ import { homedir } from "node:os";
 import { basename, dirname, isAbsolute, join, sep } from "node:path";
 import {
   canonicalUnifloHarnessId,
+  subagentState,
   extractModelExplicitEffort,
   formatModelSwitchSummary,
   isCommandErrorOutput,
@@ -17,6 +18,7 @@ import {
   stripModelEffortSuffix,
   type Agent,
   type AgentUsageModelRow,
+  type AgentUsageReport,
   type ConvEvent,
   type SessionHit,
   type SessionInfo,
@@ -3569,35 +3571,7 @@ export class UnifloAdapter {
   async sessionUsage(
     sessionKey: string,
     opts?: { skipModels?: boolean; includeSubagents?: boolean },
-  ): Promise<{
-    turns: number;
-    steps: number;
-    prompts: number;
-    input: number;
-    output: number;
-    cacheRead: number;
-    cacheWrite: number;
-    reasoning: number;
-    costUsd: number;
-    unpricedSteps: number;
-    contextTokens?: number;
-    contextLimit?: number;
-    contextPct?: number;
-    todayCostUsd?: number;
-    todayUnpricedSteps?: number;
-    todaySteps?: number;
-    todayTokens?: { input: number; output: number; cacheRead: number; cacheWrite: number };
-    subagentCount?: number;
-    subagentSteps?: number;
-    subagentCostUsd?: number;
-    subagentUnpricedSteps?: number;
-    subagentTokens?: { input: number; output: number; cacheRead: number; cacheWrite: number };
-    todaySubagentCostUsd?: number;
-    todaySubagentSteps?: number;
-    todaySubagentTokens?: { input: number; output: number; cacheRead: number; cacheWrite: number };
-    model?: string;
-    models: AgentUsageModelRow[];
-  }> {
+  ): Promise<NonNullable<AgentUsageReport["session"]> & Pick<AgentUsageReport, "model" | "models">> {
     const n = (obj: Record<string, unknown> | undefined, k: string) =>
       typeof obj?.[k] === "number" && Number.isFinite(obj[k] as number) ? (obj[k] as number) : 0;
     const optN = (obj: Record<string, unknown> | undefined, k: string) =>
@@ -3653,6 +3627,16 @@ export class UnifloAdapter {
     const turns = Array.isArray(detail.turns) ? detail.turns : [];
     const steps = Array.isArray(detail.steps) ? detail.steps : [];
     const lastStep = steps.length > 0 ? steps[steps.length - 1] : undefined;
+    // Uniflo groups each turn by ID. Session totals and child steps never belong in this rate.
+    const lastTurn = turns.at(-1);
+    const startedAt = optN(lastTurn, "started_at");
+    const endedAt = optN(lastStep, "ts");
+    const outputTokens = n(lastTurn, "output");
+    const turnOutputRate = lastTurn && lastStep && lastTurn.turn === lastStep.turn &&
+      n(lastTurn, "turn") > 0 && n(lastTurn, "prompts") > 0 && outputTokens > 0 &&
+      startedAt !== undefined && startedAt > 0 && endedAt !== undefined && endedAt > startedAt
+      ? { startedAt, elapsedMs: endedAt - startedAt, outputTokens }
+      : undefined;
     const prompts = turns.reduce((acc, t) => acc + n(t, "prompts"), 0);
     const contextTokens = optN(totals, "last_context_tokens") ?? optN(lastStep, "context_tokens");
     const contextLimit = optN(totals, "context_limit") ?? optN(lastStep, "context_limit");
@@ -3780,6 +3764,7 @@ export class UnifloAdapter {
       contextTokens,
       contextLimit,
       contextPct,
+      ...(turnOutputRate ? { turnOutputRate } : {}),
       todayCostUsd: todayMain.costUsd,
       todayUnpricedSteps: todayMain.unpricedSteps,
       todaySteps: todayMain.count,
@@ -3849,7 +3834,7 @@ export class UnifloAdapter {
       title: cleanTitle(s.title),
       preview: s.preview ? s.preview.replace(/<\/?[\w-]+[^>]*>/g, " ").replace(/\s+/g, " ").trim().slice(0, 300) || undefined : undefined,
       model: s.model,
-      status: s.status === "work" ? "working" : "idle",
+      status: subagentState(s.status),
       statusSince: s.status_since,
       startedAt: s.started_at,
       updatedAt: s.updated_at,

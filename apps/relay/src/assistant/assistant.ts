@@ -13,6 +13,7 @@
 import { randomUUID } from "node:crypto";
 import {
   HERDR_COMMANDS,
+  noticeIdentity,
   type Agent,
   type AgentStatus,
   type AssistantAction,
@@ -1672,6 +1673,7 @@ export class Assistant {
     if (this.agentByKey(key)?.status === "blocked") this.reasons.set(key, say);
     await this.emit({
       kind: watching.length ? "reminder" : "blocked",
+      targetIdentity: noticeIdentity(a),
       title,
       body: say,
       verdict,
@@ -1721,7 +1723,7 @@ export class Assistant {
     const verdict: NoticeVerdict = told ? (told.verdict as NoticeVerdict) : "stopped";
     const say = told?.say ?? `${handle}停了。`;
     if (this.stillStopped(stop.key)) this.reasons.set(stop.key, say);
-    await this.emit({ kind: watching.length ? "reminder" : "done", title: `${handle} · ${VERDICT_TITLE[verdict]}`, body: say, verdict, details: told?.details || undefined, agent: stop.key });
+    await this.emit({ kind: watching.length ? "reminder" : "done", targetIdentity: noticeIdentity(a), title: `${handle} · ${VERDICT_TITLE[verdict]}`, body: say, verdict, details: told?.details || undefined, agent: stop.key });
   }
 
   private stillStopped(key: string): boolean {

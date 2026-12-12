@@ -1,3 +1,4 @@
+import { INPUT_TRANSITION_BUDGET_MS, settleBrowserInput } from "./portal/settleBrowserInput.ts";
 import { copyFileSync, existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { dirname, isAbsolute, join } from "node:path";
 import { tmpdir } from "node:os";
@@ -4045,6 +4046,17 @@ export class AiBrowserEngine {
       // Clear stale recent popups right before action so we only return popups spawned by THIS action
       this.recentPopupsBySpace.delete(sp.id);
 
+      const dispatchInput = (dispatch: () => Promise<void>) =>
+        settleBrowserInput(curSess, dispatch, async () => {
+          if (this.recentPopupsBySpace.get(sp.id)?.length) return;
+          // Explicit page.waitForEvent listeners and the action receipt share the same adoption.
+          const popup = await this.waitForPopup(sp.id, INPUT_TRANSITION_BUDGET_MS).catch(() => null);
+          if (popup && this.spaces.get(sp.id) === sp) {
+            const recent = this.recentPopupsBySpace.get(sp.id) ?? [];
+            this.recentPopupsBySpace.set(sp.id, [popup, ...recent]);
+          }
+        });
+
       const recordCursor = (
         x: number,
         y: number,
@@ -4226,9 +4238,7 @@ export class AiBrowserEngine {
           sp.statusText = actionLabel;
           this.emitSpaceChanged(sp);
         }
-        await curSess.pressKey(key);
-        await delay(280);
-        await curSess.refreshNavState();
+        await dispatchInput(() => curSess.pressKey(key));
         this.observePageUrl(curPg, curSess.url, curSess.title);
         void curSess.captureOnce(true).catch(() => {});
         const popups = this.takeRecentPopups(sp.id);
@@ -4253,10 +4263,9 @@ export class AiBrowserEngine {
       if ((op === "click" || op === "dblclick" || op === "hover") && !params.target && params.x !== undefined && params.y !== undefined) {
         const actionLabel = params.label || `${op} (${params.x}, ${params.y})`;
         recordCursor(params.x, params.y, curSess.viewportW, curSess.viewportH, actionLabel);
-        if (op === "hover") await curSess.hoverPoint(params.x, params.y);
-        else await curSess.clickPoint(params.x, params.y, { clickCount: op === "dblclick" ? 2 : 1 });
-        await delay(200);
-        await curSess.refreshNavState();
+        const { x, y } = params;
+        await dispatchInput(() => op === "hover" ? curSess.hoverPoint(x, y) :
+          curSess.clickPoint(x, y, { clickCount: op === "dblclick" ? 2 : 1 }));
         this.observePageUrl(curPg, curSess.url, curSess.title);
         void curSess.captureOnce(true).catch(() => {});
         const popups = this.takeRecentPopups(sp.id);
@@ -4356,39 +4365,37 @@ export class AiBrowserEngine {
             : `${op === "hover" ? "悬停" : op === "dblclick" ? "双击" : "点击"} ${loc.label || params.target || ""}`.trim());
       recordCursor(loc.x, loc.y, loc.viewportW ?? curSess.viewportW, loc.viewportH ?? curSess.viewportH, actionLabel, loc.box);
 
-      if (op === "hover") {
-        await curSess.hoverPoint(loc.x, loc.y);
-      } else if (op === "click" || op === "dblclick") {
-        await curSess.clickPoint(loc.x, loc.y, { clickCount: op === "dblclick" ? 2 : 1 });
-        await delay(240);
-      } else if (op === "fill" || op === "type") {
-        await curSess.clickPoint(loc.x, loc.y, { clickCount: 1 });
-        if (op === "fill") {
-          await curSess.pressKey("ControlOrMeta+a");
-          await curSess.pressKey("Backspace");
-          // Fallback: if selectAll + Backspace did not clear existing text (e.g. non-standard editor or
-          // focus quirk), select all via DOM `el.select()` / `Selection.selectAllChildren(el)` and clear
-          // so replacement text NEVER concatenates into stale content.
-          const clearRes = await curSess
-            .evalJson<{ needsClear?: boolean }>(
-              `(${buildPageHelperBootstrap()}).ensureInputCleared(${JSON.stringify(params.target ?? "")})`,
-            )
-            .catch(() => null);
-          if (clearRes?.needsClear) {
+      const { x, y } = loc;
+      await dispatchInput(async () => {
+        if (op === "hover") {
+          await curSess.hoverPoint(x, y);
+        } else if (op === "click" || op === "dblclick") {
+          await curSess.clickPoint(x, y, { clickCount: op === "dblclick" ? 2 : 1 });
+        } else if (op === "fill" || op === "type") {
+          await curSess.clickPoint(x, y, { clickCount: 1 });
+          if (op === "fill") {
+            await curSess.pressKey("ControlOrMeta+a");
             await curSess.pressKey("Backspace");
+            // Fallback: if selectAll + Backspace did not clear existing text (e.g. non-standard editor or
+            // focus quirk), select all via DOM `el.select()` / `Selection.selectAllChildren(el)` and clear
+            // so replacement text NEVER concatenates into stale content.
+            const clearRes = await curSess
+              .evalJson<{ needsClear?: boolean }>(
+                `(${buildPageHelperBootstrap()}).ensureInputCleared(${JSON.stringify(params.target ?? "")})`,
+              )
+              .catch(() => null);
+            if (clearRes?.needsClear) {
+              await curSess.pressKey("Backspace");
+            }
           }
+          if (params.value) {
+            await curSess.insertText(params.value);
+          }
+        } else if (op === "press") {
+          await curSess.clickPoint(x, y, { clickCount: 1 });
+          await curSess.pressKey(params.key || "Enter");
         }
-        if (params.value) {
-          await curSess.insertText(params.value);
-        }
-        await delay(100);
-      } else if (op === "press") {
-        await curSess.clickPoint(loc.x, loc.y, { clickCount: 1 });
-        await curSess.pressKey(params.key || "Enter");
-        await delay(280);
-      }
-
-      await curSess.refreshNavState();
+      });
       this.observePageUrl(curPg, curSess.url, curSess.title);
       curPg.snapshotId = undefined;
       sp.updatedAt = Date.now();
@@ -5292,8 +5299,26 @@ export class AiBrowserEngine {
         scroll: async (deltaY = 480, deltaX = 0) => actOn("scroll", { deltaY, deltaX }),
         waitForURL: async (url: string, opts?: { timeout?: number }) =>
           actOn("wait", { waitKind: "url", url, ...(opts?.timeout !== undefined ? { timeoutMs: opts.timeout } : {}) }),
-        waitForSelector: async (target: string, opts?: { timeout?: number }) =>
-          actOn("wait", { waitKind: "selector", target, ...(opts?.timeout !== undefined ? { timeoutMs: opts.timeout } : {}) }),
+        waitForSelector: async (target: string, opts?: { timeout?: number; state?: "attached" | "visible" | "hidden" | "detached" }) => {
+          const timeoutMs = opts?.timeout;
+          if (scriptApi === "v1") return actOn("wait", { waitKind: "selector", target, timeoutMs });
+          const state = opts?.state ?? "visible";
+          if (!["attached", "visible", "hidden", "detached"].includes(state)) throw new Error("Unsupported selector state");
+          // Locating an action target scrolls it into view. An observation must never move the viewport.
+          const expression = `(() => {
+            const el = (${buildPageHelperBootstrap()}).resolveSelector(${JSON.stringify(target)});
+            const state = ${JSON.stringify(state)};
+            if (!el?.isConnected) return state === 'hidden' || state === 'detached';
+            if (state === 'attached' || state === 'detached') return state === 'attached';
+            const { width, height } = el.getBoundingClientRect();
+            const { visibility } = el.ownerDocument.defaultView.getComputedStyle(el);
+            const visible = width > 0 && height > 0 && visibility !== 'hidden' && visibility !== 'collapse';
+            return state === 'visible' ? visible : !visible;
+          })()`;
+          const result = await actOn("wait", { waitKind: "function", expression, timeoutMs });
+          assertStrictV2Result("waitForSelector", target, result);
+          return result;
+        },
         waitForResponse: async (filter: string, opts?: { timeout?: number; includeBuffered?: boolean; status?: number; includeBody?: boolean }) => {
           const r = await actOn("net_wait", {
             filter,
@@ -5315,12 +5340,15 @@ export class AiBrowserEngine {
               ? `(${fnOrExpr.toString()})(${JSON.stringify(arg)})`
               : fnOrExpr;
           const pollingMs = typeof opts?.polling === "number" && Number.isFinite(opts.polling) ? opts.polling : undefined;
-          return actOn("wait", {
+          const result = await actOn("wait", {
             waitKind: "function",
             expression,
             ...(opts?.timeout !== undefined ? { timeoutMs: opts.timeout } : {}),
             ...(pollingMs !== undefined ? ({ pollingMs } as Record<string, unknown>) : {}),
           });
+          if (scriptApi === "v1") return result;
+          assertStrictV2Result("waitForFunction", undefined, result);
+          return true;
         },
         waitForLoadState: async (state?: BrowserLoadState, opts?: { timeout?: number }) => {
           const loadState: BrowserLoadState =

@@ -69,7 +69,8 @@ import {
   installAutoCookieUserActivityTracker,
   isBlankEphemeralSpace,
 } from "./lib/autoCookieSync";
-import { shellStore, tabLeaves } from "./shell/shellStore";
+import { demoQuestion } from "./lib/onboarding";
+import { openAgentTab, shellStore, tabLeaves } from "./shell/shellStore";
 import { logger } from "./lib/log";
 import { installGlobalActionTelemetry } from "./lib/actionTelemetry";
 import {
@@ -716,6 +717,13 @@ function PocketAppShell() {
     setTab("agents");
   }, []);
 
+  const openDemoQuestion = () => {
+    const key = demoQuestion(isMockServer(settingsStore.get().server), allAgents(liveStore.get().agents));
+    if (!key) return;
+    if (mobileLayout) openAgent(key);
+    else openAgentTab(key, "chat", { trigger: "attention" });
+  };
+
   if (boot === "loading") {
     return (
       <div className="boot-screen">
@@ -773,6 +781,7 @@ function PocketAppShell() {
       <>
         <TitlebarStrip />
         <OnboardingView
+          onDemo={openDemoQuestion}
           key={autoError ?? "guide"}
           initialStep={autoError || onboarding !== "new" ? "relay" : "welcome"}
           initialError={autoError}
@@ -948,6 +957,7 @@ function PocketAppShell() {
       </PocketModal>
       {guide ? (
         <OnboardingView
+          onDemo={openDemoQuestion}
           overlay
           frame={!mobileLayout}
           initialStep={guide.step}
@@ -1171,6 +1181,7 @@ function PocketAppShell() {
       {overlays}
       {!server && !firstGuideClosed && !guide ? (
         <OnboardingView
+          onDemo={openDemoQuestion}
           key={autoError ?? "guide"}
           overlay
           frame

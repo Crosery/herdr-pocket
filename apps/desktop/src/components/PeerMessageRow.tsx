@@ -1,0 +1,219 @@
+import { createContext, useContext, useEffect, useRef, useState } from "react";
+import { ArrowLeft, Bot, Reply, X } from "lucide-react";
+import { livePeer, peerLabel, type PeerRow, type PeerAgentRef } from "@herdr-pocket/protocol";
+import { createStore, findAgent, liveStore } from "../lib/store";
+import { rpcCall } from "../lib/relay";
+import { peerPane } from "../lib/peerPane";
+import { focusTabPane, openAgentTab, shellStore, tabLeaves } from "../shell/shellStore";
+import { PocketButton, PocketIconButton, PocketTextarea, useToast } from "./PocketUI";
+
+export const PeerNavigator = createContext<((key: string) => void) | null>(null);
+const navigation = createStore<{
+  returning?: { row: string; origin: string; draft: string; scroll?: number; open: boolean; reply: boolean };
+  jump?: {
+    row: string;
+    draft: string;
+    open: boolean;
+    reply: boolean;
+    target: PeerAgentRef;
+    source: PeerAgentRef;
+    tab?: string;
+    pane?: string;
+    scroll?: number;
+    focus?: WeakRef<HTMLElement>;
+  };
+}>({});
+export function PeerReturn({ agentKey }: { agentKey: string }) {
+  const mobileOpen = useContext(PeerNavigator);
+  const jump = navigation.use((s) => s.jump);
+  const agents = liveStore.use((s) => s.agents);
+  if (jump?.target.agent !== agentKey || !livePeer(jump.target, agents) || !livePeer(jump.source, agents)) return null;
+  const name = peerLabel({ sender: jump.source, id: "" }, agents);
+  return (
+    <div className="peer-return">
+      <PocketButton
+        variant="ghost"
+        size="sm"
+        onClick={() => {
+          if (!livePeer(jump.source, liveStore.get().agents)) return;
+          navigation.set({
+            jump: undefined,
+            returning: mobileOpen
+              ? {
+                  origin: jump.source.agent,
+                  row: jump.row,
+                  draft: jump.draft,
+                  open: jump.open,
+                  reply: jump.reply,
+                  scroll: jump.scroll,
+                }
+              : undefined,
+          });
+          const tab = shellStore.get().tabs.find((t) => t.id === jump.tab);
+          const leaf =
+            tab &&
+            tabLeaves(tab).find(
+              (l) => l.id === jump.pane && l.content.kind === "agent" && l.content.agentKey === jump.source.agent,
+            );
+          if (mobileOpen) mobileOpen(jump.source.agent);
+          else if (tab && leaf && shellStore.get().active === tab.id) focusTabPane(tab.id, leaf.id);
+          else openAgentTab(jump.source.agent, "chat");
+          requestAnimationFrame(() => {
+            const el = jump.focus?.deref();
+            const box = el?.closest(".chat-scroll");
+            if (box && jump.scroll !== undefined) box.scrollTop = jump.scroll;
+            el?.focus({ preventScroll: true });
+          });
+        }}
+      >
+        <ArrowLeft size={13} />
+        <span className="truncate">返回 {name}</span>
+      </PocketButton>
+      <PocketIconButton size="sm" aria-label="关闭返回提示" onClick={() => navigation.set({ jump: undefined })}>
+        <X size={13} />
+      </PocketIconButton>
+    </div>
+  );
+}
+
+export function PeerMessageRow({ row, origin }: { row: PeerRow; origin?: string }) {
+  const agents = liveStore.use((s) => s.agents);
+  const tab = shellStore.use((s) => s.tabs.find((t) => t.id === s.active));
+  const { sender } = row.peer;
+  const target = livePeer(sender, agents);
+  const label = peerLabel(row.peer, agents);
+  const mobileOpen = useContext(PeerNavigator);
+  const pane =
+    !mobileOpen && target && origin && !tab?.split?.zoomedPaneId
+      ? peerPane(tab?.split?.root, origin, target.key)
+      : undefined;
+  const saved = navigation.get().returning;
+  const restore = saved && saved.origin === origin && saved.row === row.id ? saved : undefined;
+  const [open, setOpen] = useState(restore?.open ?? false),
+    [reply, setReply] = useState(restore?.reply ?? false),
+    [draft, setDraft] = useState(restore?.draft ?? ""),
+    [busy, setBusy] = useState(false);
+  const body = useRef<HTMLElement>(null);
+  useEffect(() => {
+    if (!restore || navigation.get().returning !== restore) return;
+    navigation.set({ returning: undefined });
+    const button = body.current?.querySelector<HTMLElement>(".peer-sender");
+    const box = body.current?.closest(".chat-scroll");
+    requestAnimationFrame(() => {
+      if (box && restore.scroll !== undefined) box.scrollTop = restore.scroll;
+      button?.focus({ preventScroll: true });
+    });
+  }, [restore]);
+  const sending = useRef(false);
+  const toast = useToast();
+  const last = row.messages.at(-1)!;
+  const expandable = row.messages.length > 1 || last.text.length > 90 || last.text.includes("\n");
+  const jump = (button: HTMLElement) => {
+    const a = origin && findAgent(origin);
+    if (!a || !target || !livePeer(sender, liveStore.get().agents)) return;
+    const source = {
+      agent: a.key,
+      sessionKey: a.sessionKey,
+      programPid: a.programPid,
+      sessionClearedAt: a.sessionClearedAt,
+    };
+    navigation.set({
+      returning: undefined,
+      jump: {
+        row: row.id,
+        draft,
+        open,
+        reply,
+        target: sender,
+        source,
+        tab: tab?.id,
+        pane: pane?.origin ?? button.closest<HTMLElement>("[data-pane-id]")?.dataset.paneId,
+        scroll: button.closest(".chat-scroll")?.scrollTop,
+        focus: new WeakRef(button),
+      },
+    });
+    if (mobileOpen) mobileOpen(target.key);
+    else if (pane && tab) focusTabPane(tab.id, pane.id);
+    else openAgentTab(target.key, "chat");
+  };
+  async function send() {
+    if (!target || !draft.trim() || sending.current || !livePeer(sender, liveStore.get().agents)) return;
+    sending.current = true;
+    setBusy(true);
+    try {
+      await rpcCall(target.deviceId, "agent.operatorMessage", { target: sender, text: draft });
+      setDraft("");
+      setReply(false);
+      toast(`已提交给 ${label}`);
+    } catch {
+      toast("未确认提交，已保留草稿", true);
+    } finally {
+      sending.current = false;
+      setBusy(false);
+    }
+  }
+  return (
+    <section ref={body} className="peer-row" aria-label="协作消息">
+      <div className="peer-head">
+        <PocketButton
+          className="peer-sender"
+          variant="ghost"
+          size="sm"
+          disabled={!origin || !target}
+          title={target ? `查看 ${label}` : "原会话已离线或变更"}
+          onClick={(e) => jump(e.currentTarget)}
+        >
+          <Bot size={14} />
+          <span className="truncate">{label}</span>
+          {pane && <small>{pane.side}</small>}
+        </PocketButton>
+        {expandable && (
+          <PocketButton variant="ghost" size="sm" aria-expanded={open} onClick={() => setOpen(!open)}>
+            {open ? "收起" : row.messages.length > 1 ? `${row.messages.length} 条` : "展开"}
+          </PocketButton>
+        )}
+        {target && (
+          <PocketIconButton size="sm" tooltip={`回复 ${label}`} active={reply} onClick={() => setReply(!reply)}>
+            <Reply size={14} />
+          </PocketIconButton>
+        )}
+      </div>
+      {(open ? row.messages : [last]).map((msg) => (
+        <div key={msg.id} className={open || !expandable ? "peer-body" : "peer-body is-short"}>
+          {msg.text}
+        </div>
+      ))}
+      {reply && (
+        <div className="peer-reply">
+          <PocketTextarea
+            aria-label={`回复 ${label}`}
+            placeholder={`回复 ${label}`}
+            autoFocus
+            rows={2}
+            value={draft}
+            disabled={busy}
+            maxLength={4096}
+            onChange={(e) => setDraft(e.target.value)}
+            onKeyDown={(e) => {
+              e.stopPropagation();
+              if (e.nativeEvent.isComposing) return;
+              if (e.key === "Escape") setReply(false);
+              if (e.key === "Enter" && (e.metaKey || e.ctrlKey)) {
+                e.preventDefault();
+                void send();
+              }
+            }}
+          />
+          <PocketButton
+            size="sm"
+            variant="soft"
+            disabled={!target || busy || !draft.trim()}
+            onClick={() => void send()}
+          >
+            <span className="truncate">{busy ? "提交中…" : `发给 ${label}`}</span>
+          </PocketButton>
+        </div>
+      )}
+    </section>
+  );
+}

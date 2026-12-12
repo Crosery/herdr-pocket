@@ -1,3 +1,4 @@
+import { prioritizeWorkers } from "@herdr-pocket/protocol";
 import { useCallback, useEffect, useState } from "react";
 import { FlatList, Modal, Pressable, ScrollView, View } from "react-native";
 import { Text } from "react-native-paper";
@@ -205,7 +206,7 @@ export function SubagentList({
     refetchInterval: active ? 5000 : false,
   });
 
-  const list = q.data?.sessions ?? [];
+  const list = prioritizeWorkers(q.data?.sessions ?? []);
   const good = statusColors("working", p);
 
   const header = !sub ? (

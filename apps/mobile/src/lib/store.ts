@@ -176,6 +176,7 @@ export type LinkStatus = "idle" | "connecting" | "online" | "offline" | "unautho
 
 interface LiveState {
   link: LinkStatus;
+  hasSnapshot: boolean;
   rttMs: number | null;
   self: Device | null;
   devices: Record<string, Device>;
@@ -193,6 +194,7 @@ interface LiveState {
 
 export const useLive = create<LiveState>()((set) => ({
   link: "idle",
+  hasSnapshot: false,
   rttMs: null,
   self: null,
   devices: {},
@@ -204,6 +206,7 @@ export const useLive = create<LiveState>()((set) => ({
   reset: () =>
     set({
       link: "idle",
+      hasSnapshot: false,
       rttMs: null,
       self: null,
       devices: {},

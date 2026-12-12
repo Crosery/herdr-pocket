@@ -1,13 +1,13 @@
 import { useCallback, useEffect, useState } from "react";
 import { Copy, RefreshCw, Smartphone } from "lucide-react";
-import type { PairCode } from "@herdr-pocket/protocol";
+import { matchedViewer } from "../lib/onboarding";
+import type { DeviceKind, PairCode } from "@herdr-pocket/protocol";
 import { PocketButton, PocketModal, useToast } from "./PocketUI";
 import { copyToClipboard } from "../lib/bridge";
 import { createPairCode, getActiveToken } from "../lib/relay";
 import { isMockServer } from "../lib/mock";
 import { liveStore, settingsStore } from "../lib/store";
 import { useWindowHidden } from "../lib/layout";
-import { logger } from "../lib/log";
 
 function useCountdown(until: number | null): number {
   const hidden = useWindowHidden();
@@ -26,41 +26,49 @@ function mmss(ms: number): string {
   return `${Math.floor(s / 60)}:${String(s % 60).padStart(2, "0")}`;
 }
 
-/** The QR panel on its own, for the modal and the onboarding step. */
-export function PairPhonePanel({ onNeedRelay }: { onNeedRelay?: () => void }) {
-  const toast = useToast();
-  const server = settingsStore.use((s) => s.server);
-  const link = liveStore.use((s) => s.link);
-  const [pair, setPair] = useState<PairCode | null>(null);
-  const [qr, setQr] = useState("");
-  const [loading, setLoading] = useState(false);
-  const [error, setError] = useState<string | null>(null);
-  const left = useCountdown(pair?.expiresAt ?? null);
-  const expired = Boolean(pair) && left <= 0;
-
-  const issue = useCallback(async () => {
-    const token = getActiveToken();
-    if (!server || (!token && !isMockServer(server))) return;
-    setLoading(true);
-    setError(null);
-    try {
-      const code = await createPairCode(server, token || "", "viewer");
-      const QRCode = await import("qrcode");
-      setQr(await QRCode.toDataURL(code.link, { width: 400, margin: 1, color: { dark: "#2B2236", light: "#FFFFFF" } }));
-      setPair(code);
-      logger.info("pair", `phone pair code issued, expires ${new Date(code.expiresAt).toLocaleTimeString()}`);
-    } catch (e) {
-      const msg = (e as Error).message;
-      setError(`没生成出配对码：${msg}。确认已连上中转服务器后点“换一个码”重试。`);
-      logger.warn("pair", `phone pair code failed: ${msg}`);
-    } finally {
-      setLoading(false);
-    }
-  }, [server]);
-
+/** One request per visible invitation. Server, device kind or refresh changes invalidate all earlier replies. */
+export function useInvitation(kind: DeviceKind, open = true) {
+  const server = settingsStore.use(s => s.server);
+  const deviceId = settingsStore.use(s => s.deviceId);
+  const [generation, setGeneration] = useState(0);
+  const issue = useCallback(() => setGeneration(n => n + 1), []);
+  const scope = JSON.stringify([server, deviceId, kind, generation, open]);
+  const [result, setResult] = useState<{scope: string; pair?: PairCode; qr?: string; error?: string}>();
   useEffect(() => {
-    if (server) void issue();
-  }, [server, issue]);
+    if (!open || !server) { setResult(undefined); return; }
+    let active = true;
+    const token = getActiveToken();
+    void (async () => {
+      if (!token && !isMockServer(server)) throw Error("请重新连接服务器");
+      const pair = await createPairCode(server, token || "", kind);
+      if (!active) return;
+      const QRCode = await import("qrcode");
+      const qr = await QRCode.toDataURL(pair.link, { width: 400, margin: 1, color: { dark: "#2B2236", light: "#FFFFFF" } });
+      if (active) setResult({ scope, pair, qr });
+    })().catch(() => {
+      if (active) setResult({scope, error: "无法生成配对码，请检查连接后重试"});
+    });
+    return () => { active = false; };
+  }, [server, scope, kind, open]);
+  const current = result?.scope === scope ? result : undefined;
+  const pair = current?.pair;
+  const left = useCountdown(pair?.expiresAt ?? null);
+  const expired = !!pair && left <= 0;
+  const remaining = expired ? "已过期" : `还剩 ${mmss(left)}`;
+  return { server, pair, qr: current?.qr, error: current?.error, loading: !!server && open && !current, issue, expired, remaining };
+}
+
+export function PairPhonePanel({ onNeedRelay, onPaired }: { onNeedRelay?: () => void; onPaired?: (name: string) => void }) {
+  const toast = useToast();
+  const link = liveStore.use((s) => s.link);
+  const { server, pair, qr, error, loading, issue, expired, remaining } = useInvitation("viewer");
+  const deviceId = settingsStore.use(s => s.deviceId);
+  const devices = liveStore.use(s => s.devices);
+  const matched = matchedViewer(Object.values(devices), pair?.invitationId, deviceId);
+  useEffect(() => {
+    if (matched) onPaired?.(matched.name);
+  }, [matched, onPaired]);
+  if (matched) return <div className="choice-card primary">已配对 · {matched.name}</div>;
 
   if (!server) {
     return (
@@ -98,7 +106,7 @@ export function PairPhonePanel({ onNeedRelay }: { onNeedRelay?: () => void }) {
           <div>
             <div className="faint">配对码</div>
             <div className="pair-code mono">{pair.code}</div>
-            <div className="faint num">{expired ? "已过期" : `30 分钟内有效 · 还剩 ${mmss(left)}`}</div>
+            <div className="faint num">{remaining}</div>
           </div>
         ) : null}
         {error ? <div className="inline-alert">{error}</div> : null}
@@ -107,9 +115,9 @@ export function PairPhonePanel({ onNeedRelay }: { onNeedRelay?: () => void }) {
           <PocketButton
             size="sm"
             variant="soft"
-            disabled={!pair}
+            disabled={!pair || expired}
             onClick={async () => {
-              if (!pair) return;
+              if (!pair || pair.expiresAt <= Date.now()) return;
               const ok = await copyToClipboard(pair.link);
               toast(ok ? "配对链接已复制，可以发到手机上打开" : "复制失败，请手动抄下配对码", !ok);
             }}

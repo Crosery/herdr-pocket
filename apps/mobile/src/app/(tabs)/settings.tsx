@@ -553,8 +553,8 @@ function AlertsCard({ demo }: { demo: boolean }) {
         ? "关着：只有打开 App 时才知道"
         : alerts.connected
           ? alertsInBackground
-            ? "在线：App 关着也会提醒你"
-            : "在线：App 开着时提醒你；iOS 上关掉 App 就收不到"
+            ? "已连接 · 后台服务运行时可提醒"
+            : "已连接 · 仅 App 打开时提醒"
           : "正在连接服务器…";
   // iOS keeps no background connection: alerts only while the app is open.
   const alertsTitle = alertsInBackground ? "后台提醒" : "提醒";
@@ -607,7 +607,7 @@ function AlertsCard({ demo }: { demo: boolean }) {
       {alertsSupported && alertsOn ? (
         <>
           <Divider />
-          <Row icon="bell-ring-outline" title="发一条测试提醒" sub="看看通知能不能送到这台手机" onPress={() => PocketNative?.testNotice("小羊：测试提醒", "能看到这条，说明 agent 的提醒也能送到。")} />
+          <Row icon="bell-ring-outline" title="发一条测试提醒" sub="看看通知能不能送到这台手机" onPress={() => PocketNative?.testNotice("小羊：测试提醒", "本机通知已显示，远程提醒需保持连接。")} />
         </>
       ) : null}
     </Card>

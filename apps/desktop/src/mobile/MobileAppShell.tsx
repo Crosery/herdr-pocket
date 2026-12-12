@@ -1,3 +1,4 @@
+import { PeerNavigator } from "../components/PeerMessageRow";
 import { Suspense, lazy, useState, type ReactNode } from "react";
 import { Bot, ChevronLeft, ChevronRight, Laptop, MessageSquare, PhoneCall, Settings } from "lucide-react";
 import { EmptyState, PocketButton, PocketIconButton } from "../components/PocketUI";
@@ -143,12 +144,14 @@ export function MobileAppShell({
           {tab === "agents" ? (
             selectedAgentKey ? (
               selectedAgent ? (
+                <PeerNavigator.Provider value={openAgent}>
                 <MobileAgentDetail
                   agent={selectedAgent}
                   initialTab={detailInitialTab}
                   onBack={() => onSelectAgent(null)}
                   onOpenWorkbench={(key) => onOpenWorkbench(key)}
                 />
+                </PeerNavigator.Provider>
               ) : (
                 <div className="mp-scroll">
                   <div style={{ marginBottom: 10 }}>

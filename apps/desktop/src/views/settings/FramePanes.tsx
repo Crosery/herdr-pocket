@@ -8,7 +8,7 @@ import { HrpCliSection } from "../../components/HrpCliSection";
 import { ActiveFileIconThemeRow, ActiveThemeRow } from "../../components/ThemeStorePanel";
 import { PermissionCards, prettyHotkey } from "../../components/VoiceInput";
 import { serverLabel } from "../../components/Sidebar";
-import { appVersion, copyToClipboard } from "../../lib/bridge";
+import { appVersion, copyToClipboard, detectPlatform } from "../../lib/bridge";
 import { partitionDevices, type ClassifiedDevice } from "../../lib/deviceRole";
 import {
   buildTerminalFontFamily,
@@ -996,6 +996,7 @@ export function KeyboardPane() {
       </SetRow>
 
       <SetHeading>语音唤醒与声纹</SetHeading>
+      {detectPlatform() === "linux" ? <div className="faint sf-note">Linux 暂不支持全局语音快捷键</div> : (
       <SetRow title="唤醒快捷键" about={voice.enabled ? "全局按一下唤醒小羊实时通话，再按挂断" : "未开启"}>
         <span className="sf-combo">
           {voice.hotkey ? (
@@ -1010,6 +1011,7 @@ export function KeyboardPane() {
           </PocketButton>
         </span>
       </SetRow>
+      )}
       {perms ? (
         <div className="sf-block">
           <div className="faint sf-block-lead">小羊语音唤醒与通话要用到这些系统权限：</div>

@@ -1,4 +1,5 @@
 import {
+  livePeer,
   FILES_LIMITS,
   OPENAI_REALTIME_VOICES,
   clampThinkingLevel,
@@ -46,6 +47,7 @@ import {
   type ToolUpdateItemResult,
   type ToolUpdateJobSnapshot,
 } from "@herdr-pocket/protocol";
+import { demoChoice, demoEvents } from "./onboarding";
 import { clientConfigStore } from "./config";
 import { browserSpacesStore } from "./browserSpaces";
 import { liveStore } from "./store";
@@ -78,10 +80,10 @@ const DEMO_AGENTS: Agent[] = [
     statusNote: "等待选择迁移策略",
     interaction: {
       kind: "question",
-      prompt: "请选择本次登录回调迁移策略",
+      prompt: "请选择 OAuth state 校验策略",
       choices: [
-        { key: "1", label: "先灰度验证新回调并保留旧路由 (Recommended)", selected: true },
-        { key: "2", label: "直接全量切换到新回调", selected: false },
+        { key: "1", label: "严格校验 state 并拒绝旧令牌 (Recommended)", selected: true },
+        { key: "2", label: "开启 7 天兼容过渡期", selected: false },
       ],
       multiSelect: false,
       source: "terminal",
@@ -216,6 +218,7 @@ const DEMO_AGENTS: Agent[] = [
   },
 ];
 
+const demoSessions = demoEvents<ConvEvent>();
 const DEMO_EVENTS: Record<string, ConvEvent[]> = {
   "dev-mac/hc:t1": [
     { id: "e1", session: "claude:demo-1", ts: now - 8 * min, kind: "user_message", text: "检查一下 OAuth 回调校验，并对照架构图 `docs/oauth-flow.svg`。\n[Image #1] docs/oauth-flow.svg" },
@@ -226,7 +229,7 @@ const DEMO_EVENTS: Record<string, ConvEvent[]> = {
       session: "claude:demo-1",
       ts: now - 2 * min,
       kind: "assistant_message",
-      text: "发现旧回调允许空 state 参数，需要确认接下来怎么处理：\n\n1. 严格校验 state 并拒绝旧令牌\n2. 开启 7 天兼容过渡期并记录告警日志",
+      text: "旧回调允许空 state 参数。请选择处理方式。",
     },
     {
       id: "e5",
@@ -1498,7 +1501,7 @@ export const mockApi = {
   },
   createPairCode(kind?: DeviceKind): PairCode {
     const code = kind === "host" ? "DEMO-2048" : "POCK-5120";
-    return { code, expiresAt: Date.now() + 30 * min, link: `https://pocket.example.com/p/${code}` };
+    return { code, invitationId: `demo-${kind}`, expiresAt: Date.now() + 10 * min, link: `https://pocket.example.com/p/${code}` };
   },
   async call(to: string, method: RpcMethod, params: any): Promise<any> {
     if (method === "host.info") {
@@ -1921,6 +1924,7 @@ export const mockApi = {
           prompts: 4,
           input: 141_017,
           output: 26_551,
+          turnOutputRate: { startedAt: now - 60_000, elapsedMs: 50_000, outputTokens: 2_120 },
           cacheRead: 530_620,
           cacheWrite: 12_400,
           reasoning: 1_840,
@@ -2443,6 +2447,12 @@ export const mockApi = {
     if (method === "webrtc.offer") {
       throw new Error("演示模式不支持 WebRTC 直连");
     }
+    if (method === "agent.operatorMessage") {
+      const a = DEMO_AGENTS.find(x => x.key === params.target.agent);
+      if (!a || !livePeer(params.target, {[a.deviceId]:[a]})) throw Error("目标会话已变化");
+      await mockApi.call(a.deviceId, "terminal.send", {agent:a.key,text:params.text});
+      return {ok:true,delivery:"submitted"};
+    }
     if (method === "terminal.send") {
       const textStr = String(params.text ?? "");
       const modelMatch = /^\/model\s+(\S+)/i.exec(textStr.trim());
@@ -2483,6 +2493,31 @@ export const mockApi = {
       };
     }
     if (method === "terminal.keys") {
+      const index = DEMO_AGENTS.findIndex(a => a.key === params.agent);
+      const agent = DEMO_AGENTS[index];
+      const prompt = agent?.interaction;
+      if (agent && agent.status === "blocked" && prompt?.kind === "question" && prompt.choices?.length) {
+        const { choices, answer } = demoChoice(prompt.choices, params.keys ?? []);
+        const events = DEMO_EVENTS[agent.key] ?? [];
+        const ask = events.at(-1);
+        if (answer && ask?.kind === "tool_call" && ask.name === "ask_question") {
+          const ts = Date.now();
+          const text = `演示已选择 · ${answer.replace(/\s*\(Recommended\)$/, "")}`;
+          const response: ConvEvent[] = [
+            { id: `${ask.id}-result`, session: ask.session, ts, kind: "tool_result", name: ask.name, call_id: ask.call_id, output: text, is_error: false },
+            { id: `${ask.id}-done`, session: ask.session, ts, kind: "assistant_message", text },
+          ];
+          DEMO_EVENTS[agent.key] = [...events, ...response];
+          demoSessions.publish(agent.key, response);
+          DEMO_TERMINALS[agent.key] = [text];
+          emitMockTermRaw(agent.key, `\r\n${text}\r\n`);
+          DEMO_AGENTS[index] = { ...agent, status: "done", statusSince: ts, updatedAt: ts, statusNote: text, statusKind: undefined, interaction: undefined };
+        } else {
+          DEMO_AGENTS[index] = { ...agent, interaction: { ...prompt, choices } };
+        }
+        mockApi.connect();
+        return { ok: true };
+      }
       const term = DEMO_TERMINALS[params.agent] ?? [];
       DEMO_TERMINALS[params.agent] = [...term, `\x1b[90m[key: ${(params.keys ?? []).join(" + ")}]\x1b[0m`];
       return { ok: true };
@@ -3607,6 +3642,10 @@ export const mockApi = {
     onEvent: (event: any) => void,
     onState?: (event: any) => void,
   ): () => void {
+    if (stream === "session" && typeof params?.agent === "string" && !params.sub) {
+      onState?.({ kind: "live" });
+      return demoSessions.listen(params.agent, event => onEvent({ kind: "session_event", event }));
+    }
     if (stream === "portal") {
       const agent = typeof params?.agent === "string" ? params.agent : undefined;
       const portalId = typeof params?.portalId === "string" ? params.portalId : undefined;

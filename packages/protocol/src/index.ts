@@ -1,3 +1,5 @@
+import type { PeerDelivery } from "./peerTimeline.ts";
+export * from "./peerTimeline.ts";
 /**
  * herdr-pocket wire protocol, v1.
  *
@@ -27,6 +29,8 @@ export const PROTOCOL_VERSION = 1;
 export type DeviceKind = "host" | "viewer";
 
 export interface Device {
+  /** Opaque, short-lived invitation correlation, never accepted as a pairing credential. */
+  invitationId?: string;
   id: string;
   name: string;
   kind: DeviceKind;
@@ -407,6 +411,23 @@ export interface UsageRow {
 }
 
 /** A subagent conversation spawned by an agent's session. */
+export const SUBAGENT_STATUS = {
+  working: "工作中", idle: "空闲", waiting: "等待中", approval: "待审批", review: "待审核", failed: "失败", done: "已完成",
+} as const;
+export type WorkerStatus = keyof typeof SUBAGENT_STATUS;
+
+export function subagentState(raw: string): WorkerStatus {
+  if (raw === "work") return "working";
+  if (raw === "completed") return "done";
+  if (raw === "blocked") return "waiting";
+  return Object.hasOwn(SUBAGENT_STATUS, raw) ? raw as WorkerStatus : "idle";
+}
+
+export function prioritizeWorkers<T extends {status: WorkerStatus}>(rows: readonly T[]): T[] {
+  const priority = {approval:0, review:0, failed:0, waiting:0, working:1, done:2, idle:2};
+  return [...rows].sort((a,b) => priority[a.status] - priority[b.status]);
+}
+
 export interface SubSession {
   key: string;
   /** Session key of the direct parent (an agent's session or another subagent). */
@@ -418,7 +439,7 @@ export interface SubSession {
   /** First prompt it was given: what it was asked to do. */
   preview?: string;
   model?: string;
-  status: "working" | "idle";
+  status: WorkerStatus;
   statusSince?: number;
   startedAt?: number;
   updatedAt: number;
@@ -461,7 +482,7 @@ export type EventBody =
   | { kind: "turn_end"; reason?: string }
   | { kind: "usage"; input?: number; output?: number; cost_usd?: number; model?: string }
   /** Injected by the harness, not said by anyone. `summary` is the folded one-liner. */
-  | { kind: "system"; subtype?: string; text: string; summary?: string };
+  | { kind: "system"; subtype?: string; text: string; summary?: string; peer?: PeerDelivery };
 
 export type ConvEvent = EventBody & {
   id: string;
@@ -947,9 +968,12 @@ export function getRewindCapability(harness: string): RewindCapability {
 }
 
 /** Returns detailed rewind capability metadata (native `/rewind`, `/tree`, `/undo`, `/restore`, plus safe context-reset command) for `harness`. */
-export function getRewindCapabilityInfo(harness: string): RewindCapabilityInfo {
+export function getRewindCapabilityInfo(harness: string, agyVersion?: string): RewindCapabilityInfo {
   const canonical = canonicalUnifloHarnessId(harness) ?? harness.trim().toLowerCase();
-  const capability = getRewindCapability(canonical);
+  // Antigravity added its native checkpoint picker in 1.5.28. Never infer this from a project slash command.
+  const version = canonical === "antigravity" && agyVersion?.match(/^1\.(\d+)\.(\d+)$/);
+  const picker = version && (+version[1]! > 5 || (+version[1]! === 5 && +version[2]! >= 28));
+  const capability = picker ? "native_tui_rewind" : getRewindCapability(canonical);
   const resetCommand: "/clear" | "/new" | "/newtask" = NEWTASK_RESET_HARNESSES.has(canonical)
     ? "/newtask"
     : NEW_RESET_HARNESSES.has(canonical)
@@ -982,6 +1006,21 @@ export interface RewindTurnSummary {
   ts: number;
   /** 1-based chronological turn index among rewindable user messages. */
   turnIndex: number;
+}
+
+/** The visible result owns the action. Undo distance still uses the original chronology. */
+export function rewindSelection(turns: readonly RewindTurnSummary[], query: string, id: string | null) {
+  const q = query.trim().toLowerCase();
+  const visible = (q
+    ? turns.filter(t => t.text.toLowerCase().includes(q) || `第 ${t.turnIndex} 轮`.includes(q) || `#${t.turnIndex}` === q)
+    : [...turns]).reverse();
+  const selected = visible.find(t => t.eventId === id) ?? visible[0] ?? null;
+  const index = selected ? turns.indexOf(selected) : -1;
+  return {
+    visible, selected, priorCount: Math.max(0, index),
+    stepsBack: index < 0 ? 1 : Math.min(50, turns.length - index),
+    noMatch: !!q && !selected,
+  };
 }
 
 const REWIND_NON_TURN_SLASH_RE = /^\/(?:clear|new|newtask|reset|fresh|rewind|resume|exit|quit|logout)\b/i;
@@ -1511,7 +1550,7 @@ export interface RpcMethods {
   /** Slash commands discovered for an agent's harness & workspace (built-ins merged on client or returned by hostd). */
   "agent.commands": {
     params: { agent: string };
-    result: { harness: string; commands: SlashCommandItem[] };
+    result: { harness: string; commands: SlashCommandItem[]; agyVersion?: string };
   };
   /** Live token usage, context pressure, model breakdown, and quota report for `/usage`. */
   "agent.usage": {
@@ -1519,8 +1558,12 @@ export interface RpcMethods {
     result: AgentUsageReport;
   };
   /** Discover available models for switching via `/model` or composer chip. */
+  "agent.operatorMessage": {
+    params: { target: PeerAgentRef; text: string };
+    result: { ok: true; delivery: "submitted" };
+  };
   "agent.peerMessage": {
-    params: { id: string; from: PeerAgentRef; to: PeerAgentRef; text: string; interrupt?: boolean; reply?: boolean; queueOnly?: boolean };
+    params: { id: string; from: PeerAgentRef; to: PeerAgentRef; text: string; interrupt?: boolean; reply?: boolean; requiresReply?: boolean; queueOnly?: boolean };
     result: {
       ok: true;
       delivery: "submitted" | "reply_received";
@@ -2127,6 +2170,7 @@ export interface RpcMethods {
     params: {
       agent: string;
       mode: RewindMode;
+      agyVersion?: string;
       messageText?: string;
       targetEventId?: string;
       /** Optional step count (`1..50`) for harnesses supporting `/undo N` (e.g. Hermes). */
@@ -2438,6 +2482,8 @@ export interface RemoteWindowInfo {
 export type EgoSpacePhase = "running" | "handoff" | "user" | "finished" | "idle";
 
 export interface PortalEgoSpaceState {
+  /** A managed page can be viewed without forwarding input or capturing the whole desktop. */
+  pagePreview?: boolean;
   spaceId?: number;
   spaceName: string;
   ownership?: string;
@@ -2709,6 +2755,8 @@ export interface AgentUsageReport {
     contextTokens?: number;
     contextLimit?: number;
     contextPct?: number;
+    /** Main turn only, from prompt to last metered step. Includes tool and queue time. */
+    turnOutputRate?: { startedAt: number; elapsedMs: number; outputTokens: number };
     /** Session-scoped usage since local midnight (main session only). */
     todayCostUsd?: number;
     todayUnpricedSteps?: number;
@@ -3461,8 +3509,28 @@ export interface AssistantAction {
 
 export type NoticeKind = "blocked" | "done" | "reminder";
 
+/** Detect a replaced prompt without placing its text, choice labels or session key in a deep link.
+ * FNV-1a is a change detector only. The viewer still uses its normal authenticated connection. */
+export function noticeIdentity(a: Partial<Pick<Agent,
+  "sessionKey" | "turn" | "programPid" | "sessionClearedAt" | "status" | "statusSince" | "interaction" | "statusKind"
+>>) {
+  if (!a.sessionKey && !a.programPid) return undefined;
+  const prompt = a.interaction;
+  const data = JSON.stringify([
+    a.sessionKey, a.programPid, a.sessionClearedAt, a.turn, a.status, a.statusSince, a.statusKind,
+    prompt?.kind, prompt?.prompt, prompt?.multiSelect, prompt?.choices?.map(c => [c.key, c.label]),
+  ]);
+  let hash = 0xcbf29ce484222325n;
+  for (let i = 0; i < data.length; i++) {
+    hash = BigInt.asUintN(64, (hash ^ BigInt(data.charCodeAt(i))) * 0x100000001b3n);
+  }
+  return hash.toString(36);
+}
+
 /** Something worth telling the person without being asked. */
 export interface Notice {
+  /** The instance and turn that triggered this notification. */
+  targetIdentity?: string;
   id: string;
   kind: NoticeKind;
   /** Short headline, e.g. 迁移脚本 · 跑完了. Also the phone notification title. */
@@ -3992,6 +4060,7 @@ export type LiveRelayEvent =
 // Admin endpoints also accept the relay's admin token.
 
 export interface PairCode {
+  invitationId?: string;
   code: string; // short human code, e.g. "MEOW-4821"
   expiresAt: number;
   /** What the QR encodes: an https page on the relay, `<server>/p/<code>` (see pairLink). */
@@ -7205,3 +7274,4 @@ export * from "./slashPresentation.ts";
 export * from "./fileIconThemes.ts";
 export * from "./todoProjection.ts";
 export * from "./quotaSummary.ts";
+export * from "./turnTelemetry.ts";

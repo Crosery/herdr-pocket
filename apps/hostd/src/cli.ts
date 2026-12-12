@@ -2140,6 +2140,7 @@ async function peerCommand(
     id: target,
     text: words.join(" "),
     ...(deliveryFlags.interrupt ? { interrupt: true } : {}),
+    ...(action === "tell" && values.wait ? { requiresReply: true } : {}),
     ...(action === "tell" && deliveryFlags.queueOnly ? { queueOnly: true } : {}),
   });
   if (values.wait && action === "tell") {

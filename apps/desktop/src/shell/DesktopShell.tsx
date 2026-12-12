@@ -1,3 +1,4 @@
+import { canInterruptFocused } from "../lib/interactionScope";
 import { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type CSSProperties } from "react";
 import {
   ArrowDown,
@@ -8,7 +9,6 @@ import {
   ArrowUpDown,
   BarChart2,
   Bell,
-  Blocks,
   BookOpen,
   Bot,
   Columns2,
@@ -17,26 +17,21 @@ import {
   FolderTree,
   GitBranch,
   Globe,
-  Info,
   Keyboard,
   Layers,
   LayoutGrid,
   Maximize2,
   MessageSquare,
-  Mic,
   Moon,
   OctagonX,
-  Palette as PaletteIcon,
   PanelLeft,
   Plus,
   QrCode,
   RefreshCw,
   RotateCcw,
   Rows2,
-  ScrollText,
   Search,
   Server,
-  Shield,
   Sparkles,
   SquareArrowOutUpRight,
   SquareStack,
@@ -58,7 +53,7 @@ import {
 import { PocketDroplet } from "../components/PocketDroplet";
 import { AddDeviceModal } from "../views/DevicesView";
 import { CreateAgentModal } from "../views/AgentsView";
-import { SettingsFrame } from "../views/settings/SettingsFrame";
+import { SettingsFrame, SETTINGS_ITEMS } from "../views/settings/SettingsFrame";
 import { openInteractiveTutorialReplay } from "../components/TutorialSandboxStage";
 import { useClientConfig, clientConfigStore } from "../lib/config";
 import { overlayStore, useToast } from "../components/PocketUI";
@@ -70,7 +65,7 @@ import { refreshH5Bundle } from "../lib/pwa";
 import { logAction } from "../lib/log";
 import { localHostIdStore, refreshLocalHostIdFast } from "../lib/fonts";
 import { native } from "../lib/native";
-import { jumpToNextAttentionItem, startAttentionCenter } from "../lib/attentionCenter";
+import { attentionStore, jumpToNextAttentionItem, startAttentionCenter } from "../lib/attentionCenter";
 import { refreshHostSpaces, rpcCall } from "../lib/relay";
 import {
   failCmdTTrace,
@@ -155,7 +150,6 @@ import {
   toggleZoomTabPane,
   unsplitTabToTabs,
   visibleTabsForSpace,
-  type FrameSection,
   type SplitDirection,
 } from "./shellStore";
 import { IS_MAC, matchShortcut } from "./shortcuts";
@@ -180,22 +174,6 @@ function isInsideXtermTextarea(target: EventTarget | null): boolean {
       el.closest(".xterm, .term-box, .tp-term"),
   );
 }
-
-const FRAME_ITEMS: Array<{ id: FrameSection; label: string; icon: PaletteItem["icon"] }> = [
-  { id: "look", label: "外观", icon: PaletteIcon },
-  { id: "keyboard", label: "键盘", icon: Keyboard },
-  { id: "machines", label: "电脑与中继", icon: Server },
-  { id: "alerts", label: "提醒", icon: Bell },
-  { id: "updates", label: "更新", icon: RefreshCw },
-  { id: "privacy", label: "隐私", icon: Shield },
-  { id: "voice", label: "语音唤醒与声纹", icon: Mic },
-  { id: "assistant", label: "小羊助理", icon: Sparkles },
-  { id: "plugins", label: "插件中心", icon: Blocks },
-  { id: "browser", label: "浏览器与文件", icon: Globe },
-  { id: "performance", label: "性能与资源", icon: Cpu },
-  { id: "logs", label: "日志与诊断", icon: ScrollText },
-  { id: "about", label: "关于", icon: Info },
-];
 
 function measureTerminalGrid(splitDirection?: SplitDirection): {
   cols: number;
@@ -281,6 +259,10 @@ function dispatchFocusedAgentAction(
   if (!ref) return;
   const content = focusedLeafOfTab(ref.tab).content;
   if (content.kind === "agent" && typeof window !== "undefined") {
+    if (action === "interruptAgent") {
+      const target = getAgentByKeyIndex(liveStore.get().agents).get(content.agentKey);
+      if (!target || target.isShell || !canInterruptFocused(target.status, true, false)) return;
+    }
     window.dispatchEvent(new CustomEvent("pocket:agent-action", { detail: { agentKey: content.agentKey, action } }));
   }
 }
@@ -943,14 +925,14 @@ const DesktopPaletteHost = memo(function DesktopPaletteHost({
       { id: "tutorial-replay", group: "操作", label: "重温新手引导", icon: BookOpen, terms: "tutorial onboarding 教程 引导 新手", run: openInteractiveTutorialReplay },
       { id: "guide", group: "操作", label: "重新打开首次接入向导", icon: BookOpen, run: onReopenGuide },
     );
-    for (const f of FRAME_ITEMS) {
+    for (const f of SETTINGS_ITEMS) {
       list.push({
         id: `settings:${f.id}`,
         group: "设置",
-        label: `设置：${f.label}`,
+        label: `设置：${f.title}`,
         icon: f.icon,
         keys: f.id === "look" ? ["Mod", ","] : undefined,
-        terms: "settings",
+        terms: `settings ${f.keys} ${f.subtitle}`,
         run: () => openSettingsFrame(f.id),
       });
     }
@@ -1792,6 +1774,10 @@ export function DesktopShell({
 
   const jumpUrgentAgent = useCallback(() => {
     if (jumpToNextAttentionItem()) return;
+    if (attentionStore.get().visibleFilter) {
+      toast("当前筛选下没有提醒");
+      return;
+    }
     const live = liveStore.get();
     const list = allAgents(live.agents)
       .filter((a) => a.status === "blocked")
@@ -1962,6 +1948,9 @@ export function DesktopShell({
       if (!id) return;
       if (!IS_MAC && !e.shiftKey && !e.altKey && /^[a-z]$/i.test(e.key) && terminalOwnsCtrlK(e.target)) return;
       const s = shellStore.get();
+      if (id === "interruptAgent" && (s.settings || s.palette || document.querySelector(
+        '[role="dialog"]:not([data-state="closed"]):not([hidden]), [role="alertdialog"], [role="menu"][data-state="open"]',
+      ))) return;
       // Another dialog on top (pairing, a confirm): only the palette, help, and settings toggles pass.
       const dialogUp = Boolean(document.querySelector("[role=dialog][data-state=open]")) && !s.settings && !s.palette;
       if (dialogUp && id !== "palette" && id !== "settings" && id !== "shortcutHelp") return;

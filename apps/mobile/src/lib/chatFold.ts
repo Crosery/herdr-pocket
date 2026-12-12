@@ -6,6 +6,8 @@
  * execute the exact same production algorithms.
  */
 import {
+  appendPeer,
+  type PeerRow,
   compareConvEvents,
   formatModelSwitchSummary,
   isAskQuestionResultOutput,
@@ -39,6 +41,7 @@ export type MobileTurnEntry =
   | { kind: "note"; id: string; summary: string; text: string };
 
 export type Row =
+  | (PeerRow & { type: "peer" })
   | { type: "user"; id: string; eventId?: string; text: string; ts: number; pos?: string; injected?: string; pictures?: string[] }
   | { type: "assistant"; id: string; text: string; ts: number; pos?: string; model?: string; partial?: boolean; streaming?: boolean; liveTail?: boolean; freshLive?: boolean; streamKey?: string }
   | { type: "thinking"; id: string; text: string; ts?: number; pos?: string; defaultOpen?: boolean; streaming?: boolean; freshLive?: boolean; streamKey?: string }
@@ -159,75 +162,7 @@ export interface MobileInlineThinkingSplit {
   answer: string;
 }
 
-/**
- * Infers a conservative fallback context window limit when upstream reporting leaves
- * `context_limit` unset/null. Matches explicit model families BEFORE harness defaults
- * so third-party models running under Claude Code (e.g. `deepseek-chat`, `deepseek-v4.1-flash`)
- * never get overridden by Claude's 200K fallback.
- */
-export function inferMobileFallbackContextLimit(model?: string, harness?: string, contextTokens = 0): number {
-  const m = (model ?? "").trim().toLowerCase();
-  const h = (harness ?? "").trim().toLowerCase();
-  if (m.includes("gemini")) {
-    return contextTokens > 1_048_576 ? 2_097_152 : 1_048_576;
-  }
-  if (/deepseek-v4/.test(m)) {
-    return 1_048_576;
-  }
-  if (/\b(?:1m|1000k)\b/.test(m) || /claude[- ]?(?:opus|sonnet)[- ]?(?:4[.-]6|5)/.test(m)) {
-    return 1_000_000;
-  }
-  if (m.includes("claude")) {
-    return contextTokens > 200_000 ? 1_000_000 : 200_000;
-  }
-  if (/(?:gpt-5|gpt-6|codex)/.test(m)) {
-    return contextTokens > 272_000 ? 1_000_000 : 272_000;
-  }
-  if (/minimax-m3/.test(m)) {
-    return 1_000_000;
-  }
-  if (m.includes("minimax")) {
-    return contextTokens > 204_800 ? 1_000_000 : 204_800;
-  }
-  if (m.includes("deepseek")) {
-    return contextTokens > 131_072 ? 1_048_576 : 131_072;
-  }
-  if (m.includes("mimo")) {
-    return contextTokens > 262_144 ? 1_000_000 : 262_144;
-  }
-  if (m.includes("kimi") || m.includes("qwen3")) {
-    return contextTokens > 262_144 ? 1_000_000 : 262_144;
-  }
-  if (m.includes("grok")) {
-    return contextTokens > 256_000 ? 1_000_000 : 256_000;
-  }
-
-  if (h === "antigravity" || h === "gemini" || h === "gemini-cli") {
-    return contextTokens > 1_048_576 ? 2_097_152 : 1_048_576;
-  }
-  if (h === "claude" || h === "claude-code") {
-    return contextTokens > 200_000 ? 1_000_000 : 200_000;
-  }
-  if (h === "codex") {
-    return contextTokens > 272_000 ? 1_000_000 : 272_000;
-  }
-  if (h === "minimax" || h === "mcode" || h === "minimax-code") {
-    return contextTokens > 204_800 ? 1_000_000 : 204_800;
-  }
-  if (h === "dsh") {
-    return contextTokens > 131_072 ? 1_048_576 : 131_072;
-  }
-  if (h === "mimocode" || h === "mimo") {
-    return contextTokens > 262_144 ? 1_000_000 : 262_144;
-  }
-  if (h === "kimi" || h === "kimi-code" || h === "qwen" || h === "qoder") {
-    return contextTokens > 262_144 ? 1_000_000 : 262_144;
-  }
-  if (h === "grok") {
-    return contextTokens > 256_000 ? 1_000_000 : 256_000;
-  }
-  return 0;
-}
+export { inferFallbackContextLimit as inferMobileFallbackContextLimit } from "@herdr-pocket/protocol";
 
 interface MobileParsedThinkTag {
   isClose: boolean;
@@ -674,6 +609,13 @@ function foldEventsInternal(
 
   for (let i = 0; i < events.length; i += 1) {
     const e = events[i]!;
+    if (e.kind === "system" && e.subtype === "peer" && e.peer) {
+      pendingCommandLabel = null;
+      const last = rows.at(-1);
+      const row = appendPeer(last?.type === "peer" ? last : undefined, e, e.peer);
+      if (row) rows.push({ type: "peer", ...row });
+      continue;
+    }
     if (e.kind === "system") {
       const parsedOut = parseLocalCommandOutputTag(e.text);
       const cleanBody = (parsedOut?.body ?? e.text).trim();

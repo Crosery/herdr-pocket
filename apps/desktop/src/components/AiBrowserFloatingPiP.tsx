@@ -37,6 +37,8 @@ import {
   tuckAll,
   updateFloatingAiBrowserLayer,
 } from "../lib/floatingDock";
+import { useLocalHostDeviceId } from "../lib/fonts";
+import { previewFps } from "../lib/previewFrames";
 import { native } from "../lib/native";
 import {
   formatPortalDisplayTitle,
@@ -67,7 +69,6 @@ const PIP_MIN_H = 188;
 const PIP_MAX_W = 720;
 const PIP_MAX_H = 560;
 const PIP_MARGIN = 10;
-const PIP_STREAM_FPS = 15;
 const PIP_STREAM_MAX_WIDTH = 960;
 const PIP_STREAM_QUALITY = 72;
 const ZERO_PAN = { x: 0, y: 0 };
@@ -147,7 +148,7 @@ export function AiBrowserFloatingPiP() {
   const toast = useToast();
   const itemsById = portalStore.use((s) => s.itemsById);
   const openSeqById = portalStore.use((s) => s.openSeqById);
-  const framesById = portalStore.use((s) => s.framesById);
+  const localHostId = useLocalHostDeviceId();
   const overlaysOpen = overlayStore.use((s) => s.open);
   const spacesByHost = browserHubCacheStore.use((s) => s.spacesByHost);
   const nativeSpaces = useBrowserSpaces().spaces;
@@ -343,7 +344,8 @@ export function AiBrowserFloatingPiP() {
     () => items.some((it) => (it.computerUse?.ownership ?? it.aiBrowserOwnership) === "agentHandoff"),
     [items],
   );
-  const activeLiveFrame = activeItem ? framesById[activeItem.id] : undefined;
+  const activeLiveFrame = portalStore.use((s) => activeItem ? s.framesById[activeItem.id] : undefined);
+  const streamFps = previewFps(activeItem?.hostId, localHostId);
   const activeFrameW = (activeLiveFrame?.width && activeLiveFrame.width > 0 ? activeLiveFrame.width : activeItem?.width) ?? 0;
   const activeFrameH = (activeLiveFrame?.height && activeLiveFrame.height > 0 ? activeLiveFrame.height : activeItem?.height) ?? 0;
   const isPortraitCuActive = Boolean(
@@ -428,11 +430,11 @@ export function AiBrowserFloatingPiP() {
   useEffect(() => {
     if (!activeItem || collapsed || isTucked || selection.occludedByNative || docHidden) return;
     return subscribePortalFrames(activeItem.hostId, activeItem.id, {
-      fps: PIP_STREAM_FPS,
+      fps: streamFps,
       maxWidth: PIP_STREAM_MAX_WIDTH,
       quality: PIP_STREAM_QUALITY,
     });
-  }, [activeItem?.hostId, activeItem?.id, collapsed, docHidden, isTucked, selection.occludedByNative]);
+  }, [activeItem?.hostId, activeItem?.id, collapsed, docHidden, isTucked, selection.occludedByNative, streamFps]);
 
   // Telemetry: browser.pip.scope_mismatch (deduped by portalId + activeAgentKeys)
   useEffect(() => {
@@ -918,7 +920,7 @@ export function AiBrowserFloatingPiP() {
         : "已接管";
   const displayTitle = cu?.targetApp ? `${cu.targetApp}` : formatPortalDisplayTitle(activeItem);
   const hostLabel = formatHostLabel(activeItem.url);
-  const liveFrame = framesById[activeItem.id];
+  const liveFrame = activeLiveFrame;
   const frameW = (liveFrame?.width && liveFrame.width > 0 ? liveFrame.width : activeItem.width) ?? 0;
   const frameH = (liveFrame?.height && liveFrame.height > 0 ? liveFrame.height : activeItem.height) ?? 0;
   const isPortraitCu = Boolean(cu && isPortraitComputerUseFrame(cu.platform, frameW, frameH));
@@ -1161,7 +1163,7 @@ export function AiBrowserFloatingPiP() {
                 onConsumeLatchedMods={NOOP}
                 onSendInput={NOOP_INPUT}
                 renderStageOverlay={renderPipCursorOverlay}
-                targetFps={15}
+                targetFps={streamFps}
                 placeholder={stagePlaceholder}
               />
             </div>

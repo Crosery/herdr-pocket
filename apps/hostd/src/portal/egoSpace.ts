@@ -1,3 +1,4 @@
+import { randomUUID } from "node:crypto";
 import { execFile } from "node:child_process";
 import { existsSync } from "node:fs";
 import { homedir } from "node:os";
@@ -52,20 +53,32 @@ export function resolveEgoBrowserBin(): string | null {
 function normalizeSpaceEntry(raw: unknown): EgoTaskSpaceEntry | null {
   if (!raw || typeof raw !== "object") return null;
   const r = raw as Record<string, unknown>;
-  if (typeof r.id !== "number" || !Number.isFinite(r.id)) return null;
+  if (typeof r.id !== "number" || !Number.isSafeInteger(r.id) || r.id < 0) return null;
+  if (typeof r.name !== "string" || typeof r.createdBy !== "string" || typeof r.ownership !== "string") return null;
   const titles = Array.isArray(r.recentTabTitles)
     ? r.recentTabTitles.filter((t): t is string => typeof t === "string" && t.trim().length > 0).map((t) => t.trim())
     : undefined;
   return {
     id: r.id,
-    name: typeof r.name === "string" ? r.name : "",
+    name: r.name,
     taskId: typeof r.taskId === "string" ? r.taskId : "",
-    createdBy: typeof r.createdBy === "string" ? r.createdBy : "",
-    ownership: typeof r.ownership === "string" ? r.ownership : "",
+    createdBy: r.createdBy,
+    ownership: r.ownership,
     ...(typeof r.profileId === "string" && r.profileId ? { profileId: r.profileId } : {}),
     ...(typeof r.profileName === "string" && r.profileName ? { profileName: r.profileName } : {}),
     ...(titles?.length ? { recentTabTitles: titles } : {}),
   };
+}
+
+/** The CLI buffers console output on either channel, alongside unrelated update notices. */
+export function parseEgoPayload(stdout: string, stderr: string, tag: string): unknown {
+  const lines = [stdout, stderr].flatMap(channel => channel.split(/\r?\n/)).filter(line => line.startsWith(tag));
+  if (lines.length !== 1) return null;
+  try {
+    return JSON.parse(lines[0]!.slice(tag.length));
+  } catch {
+    return null;
+  }
 }
 
 /**
@@ -87,31 +100,29 @@ export async function defaultQueryEgoTaskSpaces(
   const bin = resolveEgoBrowserBin();
   if (!bin) return [];
 
+  const tag = `pocket-spaces-${randomUUID()}:`;
   const args = [
     ...(serverName?.trim() ? [`--ego-server-name=${serverName.trim()}`] : []),
     "nodejs",
     "-e",
-    "console.log(JSON.stringify(await listTaskSpaces()))",
+    `console.log(${JSON.stringify(tag)} + JSON.stringify(await listTaskSpaces()))`,
   ];
 
   const promise = new Promise<EgoTaskSpaceEntry[]>((resolveQuery) => {
-    execFile(bin, args, { timeout: timeoutMs, encoding: "utf8", windowsHide: true }, (err, stdout) => {
-      if (err || !stdout) {
-        resolveQuery([]);
-        return;
+    execFile(bin, args, { timeout: timeoutMs, encoding: "utf8", windowsHide: true }, (err, stdout, stderr) => {
+      const parsed = err ? null : parseEgoPayload(stdout, stderr, tag);
+      if (!Array.isArray(parsed)) return resolveQuery([]);
+      const spaces: EgoTaskSpaceEntry[] = [];
+      const ids = new Set<number>();
+      for (const raw of parsed) {
+        const entry = normalizeSpaceEntry(raw);
+        // Never silently drop a conflicting space and then treat its window as unclaimed.
+        if (!entry || ids.has(entry.id)) return resolveQuery([]);
+        spaces.push(entry);
+        ids.add(entry.id);
       }
-      try {
-        const parsed = JSON.parse(stdout.trim()) as unknown;
-        if (!Array.isArray(parsed)) {
-          resolveQuery([]);
-          return;
-        }
-        const spaces = parsed.map(normalizeSpaceEntry).filter((x): x is EgoTaskSpaceEntry => Boolean(x));
-        spaceQueryCache.set(key, { at: Date.now(), spaces });
-        resolveQuery(spaces);
-      } catch {
-        resolveQuery([]);
-      }
+      spaceQueryCache.set(key, { at: Date.now(), spaces });
+      resolveQuery(spaces);
     });
   }).finally(() => {
     spaceQueryInflight.delete(key);
@@ -172,6 +183,7 @@ export function selectMatchingEgoSpaceWindow(
   }
 
   const otherExclusiveTitles: string[] = [];
+  const ambiguous = new Set<string>();
   for (const s of allSpaces) {
     const isOther =
       target.spaceId !== undefined
@@ -180,22 +192,20 @@ export function selectMatchingEgoSpaceWindow(
     if (!isOther) continue;
     for (const raw of [s.name, ...(s.recentTabTitles ?? [])]) {
       const norm = normalizeTitleToken(raw);
+      if (myTitleSet.has(norm)) ambiguous.add(norm);
       if (norm.length >= 2 && !myTitleSet.has(norm) && norm !== "新标签页" && norm !== "new tab") {
         otherExclusiveTitles.push(norm);
       }
     }
   }
 
-  // Priority 1: explicit Space name in OS window title.
-  if (targetName.length >= 2) {
-    const bySpaceName = egoWins.find((w) => w.title.toLowerCase().includes(targetName));
-    if (bySpaceName) return bySpaceName;
-  }
-
-  // Priority 2: active or recent tab title inside the target Space.
-  if (myTabTitles.length > 0) {
-    const byTabTitle = egoWins.find((w) => windowMatchesAnyToken(w.title.toLowerCase(), myTabTitles));
-    if (byTabTitle) return byTabTitle;
+  const eligible = egoWins.filter((w) => !windowMatchesAnyToken(w.title.toLowerCase(), otherExclusiveTitles));
+  // A shared tab title (or multiple matching windows) cannot identify a task.
+  for (const tokens of [[targetName], myTabTitles]) {
+    const unique = tokens.filter(token => myTitleSet.has(token) && !ambiguous.has(token));
+    const matches = eligible.filter(w => windowMatchesAnyToken(w.title.toLowerCase(), unique));
+    if (matches.length === 1) return matches[0];
+    if (matches.length > 1) return undefined;
   }
 
   // Priority 3: untitled/generic "ego lite" window or single non-conflicting Ego Lite window.
@@ -206,7 +216,6 @@ export function selectMatchingEgoSpaceWindow(
       ? s.id !== target.spaceId
       : s.createdBy === "user" || (Boolean(targetName) && normalizeTitleToken(s.name) !== targetName),
   );
-  const eligible = egoWins.filter((w) => !windowMatchesAnyToken(w.title.toLowerCase(), otherExclusiveTitles));
   const genericSingle = eligible.filter((w) => {
     const wt = normalizeTitleToken(w.title);
     return wt === "ego lite" || wt === "";

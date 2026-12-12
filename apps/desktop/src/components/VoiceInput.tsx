@@ -685,7 +685,7 @@ export function VoiceInputSetup({ compact = false, audioOnly = false }: { compac
     <div className="stack" style={{ gap: compact || audioOnly ? 10 : 4 }}>
       {!audioOnly ? (
         <>
-          {compact ? (
+          {compact && runtime?.registered ? (
             <div className="muted">
               在任何应用里按一下 <span className="kbd">{prettyHotkey(cfg.hotkey)}</span> 即可悬浮唤起小羊实时语音通话，再按一次挂断。
             </div>

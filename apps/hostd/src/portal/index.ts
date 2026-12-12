@@ -27,6 +27,7 @@ import {
   selectMatchingEgoSpaceWindow,
   type EgoTaskSpaceEntry,
 } from "./egoSpace.ts";
+import { openEgoPage, type EgoPageReader } from "./egoPage.ts";
 import { OsCaptureDriver, computeCapabilities, type OsCaptureDeps } from "./osCapture.ts";
 import { PortalFileTicketStore, bundleHtmlForRelay, listDirectoryForPortal, mimeForFilename, readChunkForRpc } from "./p2pFiles.ts";
 import {
@@ -55,6 +56,7 @@ export interface PortalManagerDeps {
   hasRemoteViewers: () => boolean;
   onPortalEvent: (event: PortalStreamEvent) => void;
   captureDeps?: OsCaptureDeps;
+  openEgoPage?: typeof openEgoPage;
   queryEgoTaskSpaces?: (serverName?: string) => Promise<EgoTaskSpaceEntry[]>;
   stateDir?: string;
 }
@@ -104,6 +106,7 @@ interface AgentEgoSpaceBinding {
   handoffHint?: boolean;
   beforeSpaceIds?: Set<number>;
   confirmedInEgoLite?: boolean;
+  taskId?: string;
   portalId?: string;
   updatedAt: number;
 }
@@ -219,6 +222,7 @@ export class PortalManager {
   private autoWindowMeta = new Map<string, { portalId: string; windowId: string; openedAt: number; missCount: number }>();
   private lastTerminalFgPid = new Map<string, number>();
   private pendingWindowIntents = new Map<string, PendingWindowIntent[]>();
+  private egoPages = new Map<string, { reader: EgoPageReader; pending?: Promise<PortalFramePayload | null> }>();
   private egoBindings = new Map<string, AgentEgoSpaceBinding>();
   private egoSyncTimer: NodeJS.Timeout | null = null;
   private egoSyncInFlight = new Map<string, Promise<PortalItem | null>>();
@@ -744,6 +748,7 @@ export class PortalManager {
     this.pokeTimers.clear();
     this.autoWindowMeta.clear();
     this.pendingWindowIntents.clear();
+    for (const id of this.egoPages.keys()) this.stopEgoPage(id);
     this.egoBindings.clear();
     this.egoSyncInFlight.clear();
     this.knownWindows.clear();
@@ -911,18 +916,7 @@ export class PortalManager {
     while (this.items.size > MAX_PORTAL_ITEMS) {
       const oldest = this.items.keys().next().value;
       if (!oldest) break;
-      const item = this.items.get(oldest)!;
-      this.items.delete(oldest);
-      this.aiBrowserSessionByPortal.delete(oldest);
-      this.aiBrowserNetEmitAt.delete(oldest);
-      this.cuLastFrames.delete(oldest);
-      this.controlEpochByPortal.delete(oldest);
-      this.geometryEpochByPortal.delete(oldest);
-      this.autoWindowMeta.delete(oldest);
-      this.inputMoveInFlight.delete(oldest);
-      this.inputMoveQueued.delete(oldest);
-      this.browser.close(oldest);
-      this.deps.onPortalEvent({ kind: "portal_event", action: "closed", item, at: Date.now() });
+      this.closePortal(oldest);
     }
   }
 
@@ -1131,8 +1125,8 @@ export class PortalManager {
             : browserMsg;
       }
     } else if (kind === "window") {
-      if (opts.egoSpace && !opts.windowId) {
-        resolvedWindowId = undefined;
+      if (opts.egoSpace && (!opts.windowId || opts.egoSpace.pagePreview)) {
+        resolvedWindowId = opts.windowId;
       } else {
         const winId = opts.windowId || "screen:0";
         resolvedWindowId = winId;
@@ -1212,7 +1206,13 @@ export class PortalManager {
     return { item, ...(ticket ? { ticket } : {}) };
   }
 
+  private stopEgoPage(id: string): void {
+    this.egoPages.get(id)?.reader.stop();
+    this.egoPages.delete(id);
+  }
+
   closePortal(portalId: string): void {
+    this.stopEgoPage(portalId);
     this.autoWindowMeta.delete(portalId);
     this.inputMoveInFlight.delete(portalId);
     this.inputMoveQueued.delete(portalId);
@@ -1233,6 +1233,7 @@ export class PortalManager {
     }
     this.items.delete(portalId);
     this.emitEvent("closed", existing);
+    for (const [id, watcher] of this.streamWatchers) if (watcher.portalId === portalId) this.unsubscribe(id);
   }
 
   listPortals(agentKey?: string): PortalItem[] {
@@ -1258,6 +1259,42 @@ export class PortalManager {
       });
     this.windowsInFlight = req;
     return req;
+  }
+
+  private async readEgoPage(item: PortalItem, quality: number): Promise<PortalFramePayload | null> {
+    const { id, egoSpace: space } = item;
+    const binding = item.agentKey ? this.egoBindings.get(item.agentKey) : undefined;
+    if (!space?.pagePreview || !binding?.taskId || binding.portalId !== id || space.spaceId === undefined ||
+        binding.spaceId !== space.spaceId || binding.pageLabel !== space.pageLabel || binding.serverName !== space.serverName) return null;
+    let state = this.egoPages.get(id);
+    if (!state || state.reader.closed) {
+      const open = this.deps.openEgoPage ?? openEgoPage;
+      state = { reader: open({spaceId: space.spaceId, taskId: binding.taskId, pageLabel: space.pageLabel, serverName: space.serverName}) };
+      this.egoPages.set(id, state);
+    }
+    if (state.pending) return state.pending;
+    const current = state;
+    current.pending = current.reader.read(quality).catch(() => null).then(frame => {
+      if (this.egoPages.get(id) !== current) return null;
+      current.pending = undefined;
+      if (!frame) {
+        this.stopEgoPage(id);
+        this.syncItemStreamError(item, "等待任务页面");
+        return null;
+      }
+      this.syncItemStreamError(item, undefined);
+      item.width = frame.width;
+      item.height = frame.height;
+      if (frame.cursor?.at !== item.aiBrowserCursor?.at) {
+        item.aiBrowserCursor = frame.cursor;
+        item.aiBrowserOwnership = "agentWorking";
+        item.updatedAt = Date.now();
+        this.emitEvent("updated", item);
+      }
+      return {portalId:id, seq:++this.windowSeq, mime:"image/jpeg" as const, data:frame.data,
+        width:frame.width, height:frame.height, at:Date.now()};
+    });
+    return current.pending;
   }
 
   async captureFrame(
@@ -1297,6 +1334,10 @@ export class PortalManager {
       return { frame, item };
     }
     if (item.kind === "window") {
+      if (item.egoSpace?.pagePreview) {
+        const frame = await this.readEgoPage(item, opts?.quality ?? 70);
+        return { frame, item };
+      }
       if (item.egoSpace && !item.windowId) {
         return { frame: null, item };
       }
@@ -1614,6 +1655,7 @@ export class PortalManager {
       return { title: item.title };
     }
 
+    if (item.egoSpace?.pagePreview || (item.egoSpace && !item.windowId)) throw new Error("当前 EG 浏览器空间仅供查看");
     if (input.type === "promptPermission") {
       await this.capture.promptPermission(input.kind);
       return { title: item.title };
@@ -1808,7 +1850,7 @@ export class PortalManager {
           }, 250);
           entry.initialCaptureTimer.unref?.();
         }
-      } else if (item?.kind === "window" && (!item.egoSpace || item.windowId)) {
+      } else if (item?.kind === "window" && (!item.egoSpace || item.windowId || item.egoSpace.pagePreview)) {
         this.startWindowWatcherLoop(streamId, entry);
       }
       entry.heartbeatTimer = setInterval(() => {
@@ -1844,6 +1886,7 @@ export class PortalManager {
     if (w.initialCaptureTimer) clearTimeout(w.initialCaptureTimer);
     w.offBrowser?.();
     if (w.portalId) {
+      if (![...this.streamWatchers.values()].some(other => other.portalId === w.portalId)) this.stopEgoPage(w.portalId);
       const item = this.items.get(w.portalId);
       if (item?.kind === "browser") {
         this.syncBestBrowserScreencastConfig(w.portalId);
@@ -2234,7 +2277,9 @@ export class PortalManager {
 
     const agents = this.deps.getAgents().filter((a) => !a.isShell);
     const workingAgents = agents.filter((a) => a.status === "working" || a.status === "blocked");
-    const targetAgent = workingAgents.length === 1 ? workingAgents[0] : workingAgents[0] ?? agents[0];
+    // A fresh space alone cannot identify which of several terminals launched it.
+    if (agents.length !== 1 || freshAgentSpaces.length !== 1 || this.egoBindings.has(agents[0]!.key)) return;
+    const targetAgent = workingAgents[0] ?? agents[0];
     if (!targetAgent) return;
 
     for (const sp of freshAgentSpaces) {
@@ -2669,6 +2714,12 @@ export class PortalManager {
     }
 
     let binding = this.egoBindings.get(agent.key);
+    if (binding && ((intent.spaceId !== undefined && binding.spaceId !== undefined && intent.spaceId !== binding.spaceId) ||
+        (intent.serverName && intent.serverName !== binding.serverName) ||
+        (intent.spaceName && binding.spaceName && intent.spaceName !== binding.spaceName && intent.spaceId === undefined))) {
+      if (binding.portalId) this.closePortal(binding.portalId);
+      binding = undefined;
+    }
     const isFreshBinding = !binding;
     if (!binding) {
       binding = {
@@ -2678,10 +2729,6 @@ export class PortalManager {
       this.egoBindings.set(agent.key, binding);
     }
 
-    if (intent.spaceId !== undefined && binding.spaceId !== undefined && intent.spaceId !== binding.spaceId) {
-      delete binding.screenPageTitle;
-      delete binding.confirmedInEgoLite;
-    }
     if (intent.serverName) binding.serverName = intent.serverName;
     if (intent.spaceId !== undefined) binding.spaceId = intent.spaceId;
     if (intent.spaceName) binding.spaceName = intent.spaceName;
@@ -2748,31 +2795,25 @@ export class PortalManager {
     if (!binding) return null;
 
     const allSpaces = await this.queryEgoSpaces(binding.serverName);
+    if (binding !== this.egoBindings.get(agent.key)) return null;
     const claimedByOthers = new Set<number>();
     for (const [k, other] of this.egoBindings) {
-      if (k !== agent.key && other.spaceId !== undefined) claimedByOthers.add(other.spaceId);
+      if (k !== agent.key && other.serverName === binding.serverName && other.spaceId !== undefined && other.confirmedInEgoLite) claimedByOthers.add(other.spaceId);
     }
 
     let entry: EgoTaskSpaceEntry | undefined;
-    if (binding.spaceId !== undefined) {
-      entry = allSpaces.find((s) => s.id === binding.spaceId);
+    const candidates = allSpaces.filter(s => s.createdBy === "agent" && !claimedByOthers.has(s.id) && (
+      binding.spaceId !== undefined ? s.id === binding.spaceId : binding.spaceName
+        ? s.name === binding.spaceName || s.taskId === binding.spaceName
+        : binding.beforeSpaceIds && !binding.beforeSpaceIds.has(s.id)));
+    if (candidates.length === 1) entry = candidates[0];
+    if (entry && binding.taskId && binding.taskId !== entry.taskId) {
+      if (binding.portalId) this.closePortal(binding.portalId);
+      return null;
     }
-    if (!entry && binding.spaceName) {
-      entry = allSpaces.find(
-        (s) =>
-          s.createdBy === "agent" &&
-          !claimedByOthers.has(s.id) &&
-          (s.name === binding.spaceName || s.taskId === binding.spaceName),
-      );
-    }
-    if (!entry && binding.beforeSpaceIds) {
-      entry = allSpaces.find(
-        (s) => s.createdBy === "agent" && !binding.beforeSpaceIds!.has(s.id) && !claimedByOthers.has(s.id),
-      );
-    }
-
     if (entry) {
       binding.spaceId = entry.id;
+      binding.taskId = entry.taskId;
       binding.confirmedInEgoLite = true;
       if (!binding.spaceName && entry.name) binding.spaceName = entry.name;
     } else if (
@@ -2794,6 +2835,7 @@ export class PortalManager {
     const phase = ownershipToEgoPhase(entry?.ownership, binding.handoffHint);
 
     const egoSpace: PortalEgoSpaceState = {
+      ...(entry?.taskId && entry.ownership === "agent" && phase === "running" ? {pagePreview:true} : {}),
       ...(entry?.id !== undefined ? { spaceId: entry.id } : binding.spaceId !== undefined ? { spaceId: binding.spaceId } : {}),
       spaceName,
       ...(entry?.ownership ? { ownership: entry.ownership } : {}),
@@ -2807,7 +2849,12 @@ export class PortalManager {
     };
 
     const wins = await this.capture.listWindows().catch(() => []);
-    const matchedWin = selectMatchingEgoSpaceWindow(
+    if (binding !== this.egoBindings.get(agent.key)) return null;
+    // Legacy Ego has no task API. Only an unscoped, explicit window launch can use
+    // its single-window fallback. A failed lookup of a named task never downgrades.
+    const legacyWindow = !this.deps.queryEgoTaskSpaces && (this.deps.captureDeps?.execBin || !resolveEgoBrowserBin()) &&
+      !allSpaces.length && binding.spaceId === undefined && !binding.spaceName && !!binding.url;
+    const matchedWin = (entry || legacyWindow) ? selectMatchingEgoSpaceWindow(
       wins,
       {
         spaceId: egoSpace.spaceId,
@@ -2816,7 +2863,7 @@ export class PortalManager {
         recentTabTitles: entry?.recentTabTitles,
       },
       allSpaces,
-    );
+    ) : undefined;
 
     const nextTitle = `EG 空间 · ${spaceName}`;
     const nextSubtitle = buildEgoSubtitle(egoSpace, binding.url);
@@ -2834,12 +2881,18 @@ export class PortalManager {
       existing.title = nextTitle;
       existing.subtitle = nextSubtitle;
       if (binding.url) existing.url = binding.url;
+      if (existing.egoSpace?.pagePreview !== egoSpace.pagePreview || existing.egoSpace?.pageLabel !== egoSpace.pageLabel) {
+        this.stopEgoPage(existing.id);
+        delete existing.aiBrowserCursor;
+        delete existing.aiBrowserOwnership;
+        delete existing.streamError;
+      }
       existing.egoSpace = egoSpace;
 
       if (matchedWin) {
         existing.windowId = matchedWin.id;
         existing.canInteract = true;
-        if (prevWindowId !== matchedWin.id || forceRefreshFrame) {
+        if (!egoSpace.pagePreview && (prevWindowId !== matchedWin.id || forceRefreshFrame)) {
           const cap = await this.capture.captureWindow(matchedWin.id).catch(() => null);
           if (cap) {
             this.syncItemStreamError(existing, undefined);
@@ -2857,7 +2910,7 @@ export class PortalManager {
           }
           return existing;
         }
-      } else if (prevWindowId && wins.length > 0 && !matchedWin) {
+      } else if (prevWindowId) {
         delete existing.windowId;
         delete existing.streamError;
         existing.canInteract = false;

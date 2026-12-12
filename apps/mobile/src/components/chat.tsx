@@ -1,3 +1,4 @@
+import { PeerMessageRow } from "./PeerMessageRow";
 import { createContext, memo, useCallback, useContext, useEffect, useMemo, useRef, useState, type ComponentRef } from "react";
 import { AccessibilityInfo, Animated, AppState, Image, Linking, Platform, Pressable, ScrollView, View, type NativeScrollEvent, type NativeSyntheticEvent, type ViewProps } from "react-native";
 import { FlashList, type FlashListRef, type ListRenderItem } from "@shopify/flash-list";
@@ -2213,6 +2214,8 @@ const renderRow: ListRenderItem<ListRow> = ({ item }) => {
           {item.working ? <WorkingBadge since={item.since} onStop={item.onStop} stopping={item.stopping} /> : item.awaiting ? <ReplyDots /> : null}
         </View>
       );
+    case "peer":
+      return <PeerMessageRow key={`${item.session}:${item.id}`} row={item} />;
     case "user":
       // Row text stays as the transcript has it (send matching needs the paste boundaries); show it without paste tags.
       return <UserBubble rowId={item.eventId ?? item.id} text={unwrapPastedContent(item.text).text} injected={item.injected} ts={item.ts} pictures={item.pictures} />;
@@ -3356,7 +3359,7 @@ function SessionChatView({
   return (
     <SubCtx.Provider value={subCtx}>
       <View style={{ flex: 1 }}>
-        {showEndedRecovery && rows.length > 0 ? (
+        {showEndedRecovery ? (
           <View
             style={{
               flexShrink: 0,
@@ -3384,6 +3387,8 @@ function SessionChatView({
               </PocketButton>
             ) : null}
           </View>
+        ) : !sub && sessionCleared && !rows.length ? (
+          <Text style={{ textAlign: "center", color: p.muted, fontSize: 12, paddingVertical: space.sm }}>已开启新对话</Text>
         ) : null}
         <FlashList
           ref={listRef}
@@ -3439,44 +3444,6 @@ function SessionChatView({
           keyboardDismissMode={Platform.OS === "ios" ? "interactive" : "on-drag"}
           keyboardShouldPersistTaps="handled"
         />
-        {/* A new agent has no conversation until its first turn, or previous session exited/crashed. */}
-        {!sub && !rows.length && !q.isLoading ? (
-          <View
-            pointerEvents={showEndedRecovery && onSwitchToTerminal ? "box-none" : "none"}
-            style={{ position: "absolute", top: 0, left: 0, right: 0, bottom: bottomInset, justifyContent: "center" }}
-          >
-            <EmptyState
-              mood={showEndedRecovery ? "waiting" : working ? "default" : "waiting"}
-              title={
-                showEndedRecovery
-                  ? "终端会话已退出"
-                  : sessionCleared
-                    ? "已开启新对话"
-                    : working
-                      ? "它开始干活了"
-                      : "还没有对话"
-              }
-              body={
-                showEndedRecovery
-                  ? "原会话进程已退出或崩溃，旧对话画面已清空。可切到终端检查，或在下方发消息重新开始。"
-                  : sessionCleared
-                    ? "旧对话记录已清空，在下面发一句即可开始新的会话。"
-                    : working
-                      ? "第一条消息一到，就会出现在这里。"
-                      : waitingForSession
-                        ? "它刚开好，还在等第一句话。在下面说一句，对话就从这里开始。"
-                        : "在下面说一句，对话就会出现在这里。"
-              }
-              action={
-                showEndedRecovery && onSwitchToTerminal ? (
-                  <PocketButton variant="soft" icon="console" onPress={onSwitchToTerminal}>
-                    查看终端
-                  </PocketButton>
-                ) : undefined
-              }
-            />
-          </View>
-        ) : null}
         <View pointerEvents="box-none" style={{ position: "absolute", right: 6, bottom: bottomInset + space.sm, alignItems: "flex-end", gap: 6 }}>
           {jumping ? (
             <View style={{ flexDirection: "row", alignItems: "center", gap: 6, backgroundColor: p.surface, borderRadius: radius.pill, paddingHorizontal: space.md, minHeight: 32, borderWidth: 1, borderColor: p.divider }}>

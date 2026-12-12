@@ -1,5 +1,5 @@
 import { randomUUID } from "node:crypto";
-import { canonicalUnifloHarnessId, parseAgentKey, type Agent, type AgentStatus, type PeerAgentRef } from "@herdr-pocket/protocol";
+import { samePeer, canonicalUnifloHarnessId, parseAgentKey, type Agent, type AgentStatus, type PeerAgentRef } from "@herdr-pocket/protocol";
 
 /**
  * Brief settle delay after pasting + pressing Enter into a busy TUI before sending
@@ -178,11 +178,7 @@ export const peerRef = (a: Agent): PeerAgentRef => ({
   sessionKey: a.sessionKey,
   sessionClearedAt: a.sessionClearedAt,
 });
-export const sameRef = (a: PeerAgentRef, b: PeerAgentRef) =>
-  a?.agent === b?.agent &&
-  a?.programPid === b?.programPid &&
-  a?.sessionKey === b?.sessionKey &&
-  a?.sessionClearedAt === b?.sessionClearedAt;
+export const sameRef = samePeer;
 export function checkPeerText(text: unknown): asserts text is string {
   // Keep one message comfortably below the existing 20k terminal.send limit even after JSON framing.
   if (typeof text !== "string" || !text.trim() || text.length > 4096 || /[\x00-\x08\x0b-\x1f\x7f]/.test(text))

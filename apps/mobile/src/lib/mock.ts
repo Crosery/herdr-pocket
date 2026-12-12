@@ -3,6 +3,7 @@
  * Lets the whole UI be demoed without a relay or a computer.
  */
 import {
+  livePeer,
   PUT_LIMITS,
   agentKey,
   canonicalUnifloHarnessId,
@@ -820,7 +821,7 @@ const DEMO_FILES: DemoFileRecord[] = [
 function publish() {
   const byHost: Record<string, Agent[]> = {};
   for (const a of agents) (byHost[a.deviceId] ??= []).push(a);
-  useLive.setState({ devices: Object.fromEntries(devices.map((d) => [d.id, d])), agents: byHost });
+  useLive.setState({ devices: Object.fromEntries(devices.map((d) => [d.id, d])), agents: byHost, hasSnapshot: true });
 }
 
 export function mockLink(): Link {
@@ -833,7 +834,7 @@ export function mockLink(): Link {
   failedOnce.clear();
   const self: Device = { id: "dev_this_phone", name: "我的手机", kind: "viewer", platform: "android", online: true, createdAt: now(), lastSeenAt: now() };
   devices.push(self);
-  useLive.setState({ link: "connecting" });
+  useLive.setState({ link: "connecting", hasSnapshot: false });
   const boot = setTimeout(() => {
     useLive.setState({ self, link: "online", rttMs: 38 });
     publish();
@@ -932,6 +933,13 @@ export function mockLink(): Link {
           return { agents };
         case "terminal.read":
           return { ...screen(p.agent), cols: 46, rows: 28, how: "screen", complete: true };
+        case "agent.operatorMessage": {
+          const {target, text} = params as import("@herdr-pocket/protocol").RpcParams<"agent.operatorMessage">;
+          const a = agents.find(x=>x.key === target.agent);
+          if (!a || !livePeer(target,{[a.deviceId]:[a]})) throw Error("目标会话已变化");
+          await demoSend(a.key,text);
+          return {ok:true,delivery:"submitted"};
+        }
         case "terminal.send":
           return demoSend(p.agent ?? "", p.text ?? "");
         case "terminal.keys":
@@ -1205,6 +1213,7 @@ export function mockLink(): Link {
             prompts: 4,
             input: 141_017,
             output: 26_551,
+            turnOutputRate: { startedAt: t - 60_000, elapsedMs: 50_000, outputTokens: 2_120 },
             cacheRead: 530_620,
             cacheWrite: 12_400,
             reasoning: 1_840,

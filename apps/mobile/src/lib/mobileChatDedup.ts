@@ -1002,14 +1002,20 @@ export function reconcileMobilePendingSends(
     // or sent after `rowId` entered baseline) get swallowed by an already-claimed row.
     if (x.state !== "failed") {
       const xHasServerWatermark = hasServerSendWatermark(x);
-      if (x.state !== "queued" && !xHasServerWatermark) {
+      if (x.state !== "queued" && !x.queueId && !x.waiting && !xHasServerWatermark) {
         const isUnconfirmedCopy = x.state === "sending" || x.state === "uncertain";
         let dupOfClaimed = false;
         for (const [rowId, claimer] of echoes.entries()) {
           if (x.baselineIds?.includes(rowId)) continue;
           if (!samePendingPayload(x, claimer)) continue;
           if (Math.abs(x.ts - claimer.ts) > DUP_UNMATCHED_WINDOW_MS) continue;
-          if (isUnconfirmedCopy || sameBaselineSnapshot(x, claimer)) {
+          // Older clients persisted no snapshot at all. Only collapse those copies after
+          // all real echoes have been assigned and the host has drained its queue.
+          const drainedLegacyCopy = agent.status === "idle" && !agent.queued &&
+            x.state === "sent" && claimer.state === "sent" && !claimer.queueId && !claimer.waiting &&
+            x.baselineIds === undefined && claimer.baselineIds === undefined &&
+            x.sessionKey === claimer.sessionKey && !hasServerSendWatermark(claimer);
+          if (isUnconfirmedCopy || sameBaselineSnapshot(x, claimer) || drainedLegacyCopy) {
             dupOfClaimed = true;
             break;
           }

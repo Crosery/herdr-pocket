@@ -1,14 +1,14 @@
 import { useEffect, useMemo, useState } from "react";
 import { Activity, Check, Copy, Laptop, Monitor, Plus, Smartphone, Trash2 } from "lucide-react";
-import type { Device, DeviceKind, PairCode } from "@herdr-pocket/protocol";
+import type { Device, DeviceKind } from "@herdr-pocket/protocol";
 import { EmptyState, PocketBadge, PocketButton, PocketCard, PocketIconButton, PocketModal, fs, useToast } from "../components/PocketUI";
 import { copyToClipboard, isH5Web } from "../lib/bridge";
 import { partitionDevices, type ClassifiedDevice } from "../lib/deviceRole";
 import { useLocalHostDeviceId } from "../lib/fonts";
 import { installHostCommand } from "../components/LocalHostDeps";
 import { classifyLatency, describeHostTransport } from "../lib/networkMeta";
-import { createPairCode, getActiveToken, measureHostRtt, measureRelayRtt, revokeDevice } from "../lib/relay";
-import { isMockServer } from "../lib/mock";
+import { getActiveToken, measureHostRtt, measureRelayRtt, revokeDevice } from "../lib/relay";
+import { useInvitation } from "../components/PairPhoneModal";
 import { liveStore, relTime, settingsStore } from "../lib/store";
 
 export function DevicesView({
@@ -230,35 +230,9 @@ export function RemoveDeviceDialog({ device, onClose }: { device: Device | null;
 
 export function AddDeviceModal({ open, onOpenChange }: { open: boolean; onOpenChange: (v: boolean) => void }) {
   const toast = useToast();
-  const server = settingsStore.use((s) => s.server);
   const [kind, setKind] = useState<DeviceKind>("host");
-  const [pair, setPair] = useState<PairCode | null>(null);
-  const [qrUrl, setQrUrl] = useState<string>("");
-  const [loading, setLoading] = useState(false);
-
-  const issue = async (k: DeviceKind) => {
-    const token = getActiveToken();
-    if (!server || (!token && !isMockServer(server))) return;
-    setLoading(true);
-    try {
-      const code = await createPairCode(server, token || "", k);
-      setPair(code);
-      const QRCode = await import("qrcode");
-      const dataUrl = await QRCode.toDataURL(code.link, { width: 220, margin: 1 });
-      setQrUrl(dataUrl);
-    } catch (e) {
-      toast((e as Error).message, true);
-    } finally {
-      setLoading(false);
-    }
-  };
-
-  useEffect(() => {
-    if (open) void issue(kind);
-  }, [open, kind]);
-
-  const srv = server && !isMockServer(server) ? server : "https://pocket.example.com";
-  const hostCmd = installHostCommand(srv);
+  const { server, pair, qr: qrUrl, loading, error, issue, expired, remaining } = useInvitation(kind, open);
+  const hostCmd = installHostCommand(server ?? undefined);
 
   return (
     <PocketModal open={open} onOpenChange={onOpenChange} title="添加新设备" subtitle="选择新设备类型，使用二维码或命令行接入" width={480} dataTour="add-device-modal">
@@ -276,7 +250,7 @@ export function AddDeviceModal({ open, onOpenChange }: { open: boolean; onOpenCh
               {qrUrl ? <img src={qrUrl} alt="配对二维码" style={{ width: 148, height: 148, borderRadius: 14, background: "#fff", padding: 6 }} /> : null}
               <div className="stack grow" style={{ minWidth: 200 }}>
                 <div>
-                  <div className="faint">配对码（30 分钟内有效）</div>
+                  <div className="faint">配对码 · {remaining}</div>
                   <div className="mono" style={{ fontSize: fs(22), fontWeight: 800, color: "var(--accent-text)" }}>{pair.code}</div>
                 </div>
                 <div className="faint truncate">{pair.link}</div>
@@ -284,15 +258,17 @@ export function AddDeviceModal({ open, onOpenChange }: { open: boolean; onOpenCh
                   <PocketButton
                     size="sm"
                     variant="soft"
+                    disabled={expired}
                     onClick={async () => {
-                      await copyToClipboard(`${srv} ${pair.code}`);
+                      if (pair.expiresAt <= Date.now()) return;
+                      await copyToClipboard(`${server} ${pair.code}`);
                       toast("已复制服务器与配对码");
                     }}
                   >
                     <Copy size={13} />
                     <span>复制配对文本</span>
                   </PocketButton>
-                  <PocketButton size="sm" variant="ghost" onClick={() => void issue(kind)}>
+                  <PocketButton size="sm" variant="ghost" onClick={issue}>
                     <Check size={13} />
                     <span>换一个码</span>
                   </PocketButton>
@@ -302,7 +278,7 @@ export function AddDeviceModal({ open, onOpenChange }: { open: boolean; onOpenCh
           ) : null}
         </PocketCard>
 
-        {kind === "host" ? (
+        {kind === "host" && hostCmd ? (
           <div className="stack" style={{ gap: 6 }}>
             <div className="faint">在要接入的电脑上打开终端（Windows 用 PowerShell），运行：</div>
             <div className="mono" style={{ fontSize: fs(12), padding: 10, borderRadius: 12, background: "var(--surface-2)", border: "1px solid var(--divider)", wordBreak: "break-all" }}>

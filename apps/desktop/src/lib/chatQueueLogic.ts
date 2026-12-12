@@ -101,6 +101,7 @@ const DRAIN_COOLDOWN_MS = 3500;
 
 function rowTs(row: ChatRow): number {
   switch (row.kind) {
+    case "peer":
     case "user":
     case "assistant":
     case "turn_end":

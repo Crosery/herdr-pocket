@@ -322,7 +322,8 @@ export function PortalViewerModal({
   const [cursorTick, setCursorTick] = useState<number>(() => Date.now());
 
   const cu = item?.computerUse;
-  const cuInteractive = !cu || cu.ownership === "user";
+  const readOnlySpace = Boolean(item?.egoSpace && (!item.canInteract || item.egoSpace.pagePreview));
+  const cuInteractive = !readOnlySpace && (!cu || cu.ownership === "user");
   const effectiveControlMode: RemoteControlMode = cuInteractive ? controlMode : "view";
   const cuCursorOwnership: BrowserSpaceOwnership | undefined = cu
     ? cu.ownership === "stoppedByPerson"
@@ -381,6 +382,8 @@ export function PortalViewerModal({
 
   const renderCuCursorOverlay = useCallback(
     (stageRect: ContainedFrameRect) => {
+      if (item?.egoSpace?.pagePreview) return <AiBrowserCursorOverlay cursor={item.aiBrowserCursor}
+        ownership={item.aiBrowserOwnership} stageRect={stageRect} surface="full" portalId={item.id} />;
       if (!item?.computerUse) return null;
       const cuState = item.computerUse;
       return (
@@ -448,19 +451,19 @@ export function PortalViewerModal({
 
   const itemHostId = item?.hostId;
   const itemId = item?.id;
-  const itemCanInteract = Boolean(item?.canInteract);
+  const canPreview = Boolean(item?.canInteract || item?.egoSpace?.pagePreview);
   const hasFrame = Boolean(frame);
   useEffect(() => {
     setWaitingSlow(false);
-    if (!open || !itemId || !itemCanInteract || hasFrame) return;
+    if (!open || !itemId || !canPreview || hasFrame) return;
     const t = window.setTimeout(() => setWaitingSlow(true), 3500);
     return () => window.clearTimeout(t);
-  }, [hasFrame, itemCanInteract, itemId, open]);
+  }, [hasFrame, canPreview, itemId, open]);
 
   useEffect(() => {
-    if (!open || !itemHostId || !itemId || !itemCanInteract) return;
+    if (!open || !itemHostId || !itemId || !canPreview) return;
     return subscribePortalFrames(itemHostId, itemId, streamCfgRef.current);
-  }, [item?.windowId, itemCanInteract, itemHostId, itemId, open]);
+  }, [item?.windowId, canPreview, itemHostId, itemId, open]);
 
   useEffect(() => {
     if (!open || (!needsMacScreenPerm && !needsMacAccessPerm)) return;
@@ -717,7 +720,7 @@ export function PortalViewerModal({
       subtitle={
         item
           ? item.egoSpace
-            ? `${egoSubtitlePrefix}${item.canInteract ? ` · ${transportLabel}` : " · 仅同步 EG 空间状态"}`
+            ? `${egoSubtitlePrefix}${canPreview ? ` · ${transportLabel}` : " · 仅同步 EG 空间状态"}`
             : `${transportLabel}${caps ? ` · ${sessionLabel}` : ""}`
           : `选择远程应用窗口、启动远程浏览器或定位远程文件（${sessionLabel}）`
       }
@@ -869,7 +872,7 @@ export function PortalViewerModal({
                   ) : null}
                 </div>
               ) : null}
-              {inputPermNote ? (
+              {!readOnlySpace && inputPermNote ? (
                 <div className="inline-alert" style={{ marginBottom: 8, alignItems: "center", justifyContent: "space-between", gap: 8 }}>
                   <span style={{ display: "inline-flex", alignItems: "center", gap: 6 }}>
                     <ShieldAlert size={14} />
@@ -984,7 +987,7 @@ export function PortalViewerModal({
                 </div>
               ) : (
                 <div className="portal-window-picker">
-                  {windows.length > 0 ? (
+                  {readOnlySpace ? <span className="portal-cap-pill">只读</span> : windows.length > 0 ? (
                     <PocketSelect
                       size="sm"
                       ariaLabel="切换远端显示器或窗口"
@@ -1033,17 +1036,17 @@ export function PortalViewerModal({
                   </span>
                 )}
 
-                <PocketIconButton
+                {!readOnlySpace && <PocketIconButton
                   size="sm"
                   tooltip={shortcutOpen ? "收起操控与快捷工具栏" : "展开操控、快捷键、剪贴板与文本输入"}
                   active={shortcutOpen}
                   onClick={() => setShortcutOpen((v) => !v)}
                 >
                   <Keyboard size={13} />
-                </PocketIconButton>
+                </PocketIconButton>}
                 <PocketIconButton
                   size="sm"
-                  tooltip={immersive ? "退出全屏远控" : "沉浸全屏远控"}
+                  tooltip={immersive ? "退出全屏" : "全屏预览"}
                   active={immersive}
                   onClick={() => setImmersive((v) => !v)}
                 >
@@ -1149,7 +1152,7 @@ export function PortalViewerModal({
               </div>
             ) : null}
 
-            {inputPermNote ? (
+            {!readOnlySpace && inputPermNote ? (
               <div className="inline-alert" style={{ alignItems: "center", justifyContent: "space-between", gap: 8 }}>
                 <span style={{ display: "inline-flex", alignItems: "center", gap: 6 }}>
                   <ShieldAlert size={14} />
@@ -1162,7 +1165,7 @@ export function PortalViewerModal({
               </div>
             ) : null}
 
-            {shortcutOpen ? (
+            {!readOnlySpace && shortcutOpen ? (
               <div className="portal-tool-drawer">
                 <div className="portal-tool-row">
                   <div className="portal-mode-seg" role="group" aria-label="操控模式">
@@ -1355,7 +1358,7 @@ export function PortalViewerModal({
               onConsumeLatchedMods={() => setLatchedMods([])}
               onSendInput={handleSendInput}
               onMetricsChange={setMetrics}
-              renderStageOverlay={cu ? renderCuCursorOverlay : undefined}
+              renderStageOverlay={cu || item?.egoSpace?.pagePreview ? renderCuCursorOverlay : undefined}
               placeholder={
                 <div className="portal-stage-placeholder">
                   {item.egoSpace ? <Compass size={28} /> : <MousePointerClick size={28} />}

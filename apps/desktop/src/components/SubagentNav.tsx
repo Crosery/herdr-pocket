@@ -14,6 +14,8 @@ import {
 } from "lucide-react";
 import {
   resolveSubagentRouteTarget,
+  SUBAGENT_STATUS,
+  prioritizeWorkers,
   type Agent,
   type SubSession,
   type SubagentRouteTarget,
@@ -250,7 +252,7 @@ export function SubTreeRows({
                 </button>
               ) : null}
 
-              <span className={`sub-dot ${isWorking ? "working" : "done"}`} aria-label={isWorking ? "进行中" : "已完成"} />
+              <span className={`sub-dot ${item.status}`} aria-label={SUBAGENT_STATUS[item.status]} />
 
               <div className="sub-tree-content">
                 <div className="sub-tree-headline-row">
@@ -262,6 +264,7 @@ export function SubTreeRows({
                   </span>
                 </div>
                 <div className="inst-pop-sub-meta">
+                  <span>{SUBAGENT_STATUS[item.status]}</span>
                   {item.model ? (
                     <>
                       <ModelBrandIcon model={item.model} size={11} />
@@ -398,7 +401,7 @@ export function SubagentCatalogTrigger({
   const menuRef = useRef<HTMLDivElement>(null);
   const popId = useId();
 
-  const items = useMemo(() => (subs.length > 0 ? subs : rootFetched ?? []), [rootFetched, subs]);
+  const items = useMemo(() => prioritizeWorkers(subs.length > 0 ? subs : rootFetched ?? []), [rootFetched, subs]);
   const totalCount = Math.max(knownCount, items.length);
   const workingCount = items.filter((s) => s.status === "working").length;
 
@@ -406,7 +409,7 @@ export function SubagentCatalogTrigger({
     const q = query.trim().toLowerCase();
     return items.filter((it) => {
       if (filter === "working" && it.status !== "working") return false;
-      if (filter === "done" && it.status === "working") return false;
+      if (filter === "done" && it.status !== "done") return false;
       if (!q) return true;
       const d = parseSubagentDisplay(it);
       return (
@@ -913,7 +916,7 @@ export function SubagentComposerBar({
           className={`sub-comp-target${target.kind === "coordinator_context" ? " is-context" : ""}`}
           title={target.pillLabel}
         >
-          <span className={`sub-dot ${current.status === "working" ? "working" : "done"}`} />
+          <span className={`sub-dot ${current.status}`} />
           <span className="truncate">{target.pillLabel}</span>
         </div>
         <div className="sub-comp-actions">
@@ -999,7 +1002,7 @@ export function SubagentReadOnlyBar({
   return (
     <div className="sub-readonly-bar" role="status">
       <div className="sub-readonly-info">
-        <span className={`sub-dot ${current.status === "working" ? "working" : "done"}`} />
+        <span className={`sub-dot ${current.status}`} />
         <div className="sub-readonly-text">
           <div className="sub-readonly-title">
             子 Agent 记录 · {subLabel(current)}（{current.status === "working" ? "正在运行" : "只读"}）

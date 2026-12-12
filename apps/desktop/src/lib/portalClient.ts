@@ -224,9 +224,10 @@ export function resolvePortalLocalControlPolicy(opts: {
 }
 
 export function canSendPortalInputForItem(
-  item: Pick<PortalItem, "canInteract" | "computerUse"> | null | undefined,
+  item: Pick<PortalItem, "canInteract" | "computerUse" | "egoSpace"> | null | undefined,
   input?: Pick<PortalInputAction, "type">,
 ): boolean {
+  if (item?.egoSpace?.pagePreview) return input?.type === "ack" || input?.type === "config";
   if (!item || !item.canInteract) return false;
   if (input && NON_INTERACTIVE_PORTAL_INPUT_TYPES.has(input.type)) return true;
   if (item.computerUse) {
@@ -246,7 +247,7 @@ export function shouldUseLocalMacWindowCapture(opts: {
   platform: string;
   localHostId: string | null | undefined;
   hostId: string;
-  item?: Pick<PortalItem, "kind" | "windowId" | "computerUse"> | null;
+  item?: Pick<PortalItem, "kind" | "windowId" | "computerUse" | "egoSpace"> | null;
 }): boolean {
   return Boolean(
     opts.localBinaryCaptureSupported &&
@@ -256,6 +257,7 @@ export function shouldUseLocalMacWindowCapture(opts: {
       opts.localHostId === opts.hostId &&
       opts.item?.kind === "window" &&
       opts.item.windowId &&
+      !opts.item.egoSpace?.pagePreview &&
       !opts.item.computerUse,
   );
 }

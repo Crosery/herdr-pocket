@@ -1,3 +1,4 @@
+import { nextVisibleAttention } from "./interactionScope";
 import type { Agent, AgentStatus, SpaceInfo } from "@herdr-pocket/protocol";
 import { loadSoundCatalog, notifyWithSelectedSound, playAttentionChime, type AlertSoundCategory } from "./alertSound";
 import { isAgentAlertRecentlyNotified, markAgentAlertNotified } from "./bridge";
@@ -26,6 +27,7 @@ export interface AttentionItem {
 }
 
 export interface AttentionState {
+  visibleFilter?: "all" | AttentionCategory;
   items: AttentionItem[];
   peek: AttentionItem | null;
   windowFocused: boolean;
@@ -722,7 +724,8 @@ export function jumpToAttentionAgent(agentKey: string): boolean {
 }
 
 export function jumpToNextAttentionItem(): boolean {
-  const next = attentionStore.get().items[0] ?? attentionStore.get().peek;
+  const { items, visibleFilter, peek } = attentionStore.get();
+  const next = nextVisibleAttention(items, visibleFilter, peek);
   if (!next) return false;
   return jumpToAttentionAgent(next.agentKey);
 }

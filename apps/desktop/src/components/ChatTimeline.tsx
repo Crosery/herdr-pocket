@@ -1,3 +1,4 @@
+import { PeerMessageRow } from "./PeerMessageRow";
 import { memo, useCallback, useEffect, useMemo, useRef, useState, type CSSProperties } from "react";
 import {
   AlertCircle,
@@ -2439,6 +2440,8 @@ export const ChatTimelineRows = memo(function ChatTimelineRows({
         const canAnimateTail = Boolean(isVisible && isTailSegment && isSingleTail);
         const rowStreamKey = scopePrefix ? `${scopePrefix}:${row.id}` : row.id;
         switch (row.kind) {
+          case "peer":
+            return <PeerMessageRow key={row.id} row={row} origin={agentKey} />;
           case "user":
             return (
               <UserRowItem

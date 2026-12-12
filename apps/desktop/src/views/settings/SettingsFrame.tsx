@@ -1,3 +1,4 @@
+import { lookSettings, nextSetting } from "../../lib/interactionScope";
 import { Suspense, lazy, useEffect, useRef, useState, type ComponentType, type KeyboardEvent } from "react";
 import * as Dialog from "@radix-ui/react-dialog";
 import {
@@ -55,7 +56,7 @@ const NAV_GROUPS: Array<{ label: string; items: Item[] }> = [
   {
     label: "基础",
     items: [
-      { id: "look", title: "外观", subtitle: "主题、图标、字号与布局", keys: "主题 浅色 暗色 图标 文件图标 字号 字体 终端 侧边栏 小窗 theme icon font", icon: Palette },
+      { id: "look", title: "外观", subtitle: "主题、图标、字号与布局", keys: `主题 浅色 暗色 图标 文件图标 字号 字体 终端 侧边栏 小窗 theme icon font ${lookSettings(["macos", "windows", "linux"].includes(detectPlatform()))}`, icon: Palette },
       { id: "keyboard", title: "键盘", subtitle: "全局快捷键与操作热键", keys: "快捷键 热键 shortcut keybind", icon: Keyboard },
       { id: "machines", title: "电脑与中继", subtitle: "本机服务、远程桌面、手机配对与空间同步", keys: "主机 设备 扫码 空间同步 迁移 中转 服务器 relay host cli hrp skill 命令行 技能", icon: Server },
       { id: "quotas", title: "订阅与额度", subtitle: "多设备 OAuth 订阅、实时额度、余额与低额度预警", keys: "订阅 额度 用量 余额 预警 配额 quota usage oauth claude codex copilot agy kimi minimax openrouter deepseek gemini", icon: Gauge },
@@ -69,7 +70,7 @@ const NAV_GROUPS: Array<{ label: string; items: Item[] }> = [
     items: [
       { id: "voice", title: "语音唤醒与声纹", subtitle: "本地降噪、人声增强、声纹过滤与实时试听", keys: "降噪 主动降噪 人声 响度 清晰度 声纹 耳返 试听 过滤 通话 voice", icon: Mic },
       { id: "assistant", title: "小羊助理", subtitle: "多端同步，模型、服务商与提示词改完即时生效", keys: "文字模型 服务商 扫描 音色 提示词 assistant model provider", icon: Sparkles },
-      { id: "plugins", title: "扩展市场", subtitle: "主题、图标与插件", keys: "扩展 插件 主题 图标 文件图标 配色 商店 Herdr Uniflo 浏览器 Webhook 飞书 Gruvbox Catppuccin Material Seti Symbols VSCode extension plugin theme icon", icon: Blocks },
+      { id: "plugins", title: "扩展市场", subtitle: "主题、图标与插件", keys: "插件中心 扩展 插件 主题 图标 文件图标 配色 商店 Herdr Uniflo 浏览器 Webhook 飞书 Gruvbox Catppuccin Material Seti Symbols VSCode extension plugin theme icon", icon: Blocks },
     ],
   },
   {
@@ -82,7 +83,7 @@ const NAV_GROUPS: Array<{ label: string; items: Item[] }> = [
     ],
   },
 ];
-const ALL: Item[] = NAV_GROUPS.flatMap((g) => g.items);
+export const SETTINGS_ITEMS: Item[] = NAV_GROUPS.flatMap((g) => g.items);
 
 /**
  * Settings as a modal frame over the window, after Herdr's: a section list on the left, one
@@ -97,13 +98,14 @@ export function SettingsFrame({ onPairPhone, onConnectRelay, onAddComputer, onRe
   const bodyRef = useRef<HTMLDivElement>(null);
   const navRef = useRef<HTMLElement>(null);
   const searchInputRef = useRef<HTMLInputElement>(null);
+  const focusResult = useRef(false);
   // Kept while the frame is closed, so 小羊助理 reopens on the same sub-tab.
   const [assistantTab, setAssistantTab] = useState<AssistantTab>("models");
   const [navQuery, setNavQuery] = useState("");
 
   // The built-in browser is a native view drawn above the page: it hides while this is open.
   useEffect(() => {
-    if (!open) return;
+    if (!open) { setNavQuery(""); return; }
     overlayStore.set((p) => ({ open: p.open + 1 }));
     return () => overlayStore.set((p) => ({ open: Math.max(0, p.open - 1) }));
   }, [open]);
@@ -133,6 +135,27 @@ export function SettingsFrame({ onPairPhone, onConnectRelay, onAddComputer, onRe
     if (nav && nav.contains(document.activeElement)) nav.querySelector<HTMLButtonElement>(".sf-nav-item.active")?.focus();
   }, [section]);
 
+  const revealSetting = (focus: boolean) => {
+    const term = navQuery.trim().toLowerCase();
+    const body = bodyRef.current;
+    if (!body || !term) return;
+    const match = Array.from(body.querySelectorAll<HTMLElement>(".set-title, .set-about"))
+      .find(label => label.textContent?.toLowerCase().includes(term));
+    const row = match?.closest(".set-row");
+    row?.scrollIntoView({ block: "nearest" });
+    if (focus) row?.querySelector<HTMLElement>(".set-control :is(button, input, [tabindex]):not(:disabled)")?.focus();
+  };
+  useEffect(() => {
+    revealSetting(focusResult.current);
+    focusResult.current = false;
+  }, [navQuery, section]);
+
+  const navigate = (id: FrameSection, focus: boolean) => {
+    if (id === section) revealSetting(focus);
+    else focusResult.current = focus;
+    openSettingsFrame(id);
+  };
+
   const exportDiagnostics = async () => {
     try {
       const server = settingsStore.get().server;
@@ -148,15 +171,16 @@ export function SettingsFrame({ onPairPhone, onConnectRelay, onAddComputer, onRe
     }
   };
 
-  // Arrow keys walk the section list, like a listbox.
   const onNavKey = (e: KeyboardEvent<HTMLElement>) => {
-    if (e.key !== "ArrowDown" && e.key !== "ArrowUp" && e.key !== "Home" && e.key !== "End") return;
+    if (e.nativeEvent.isComposing || e.altKey || e.ctrlKey || e.metaKey) return;
+    const searching = e.target === searchInputRef.current;
+    if (searching && (e.key === "Home" || e.key === "End")) return;
+    if (!searching && e.key === "Enter") return;
+    const next = nextSetting(results, searching ? -1 : results.findIndex(item => item.id === (e.target as HTMLElement).dataset.section), e.key);
+    if (!next) return;
     e.preventDefault();
-    const i = ALL.findIndex((s) => s.id === section);
-    const next =
-      e.key === "Home" ? 0 : e.key === "End" ? ALL.length - 1 : (i + (e.key === "ArrowDown" ? 1 : -1) + ALL.length) % ALL.length;
-    openSettingsFrame(ALL[next]!.id);
-    navRef.current?.querySelector<HTMLButtonElement>(`[data-section="${ALL[next]!.id}"]`)?.focus();
+    navRef.current?.querySelector<HTMLButtonElement>(`[data-section="${next.id}"]`)?.focus();
+    navigate(next.id, e.key === "Enter");
   };
 
   const navButton = (s: Item) => {
@@ -168,8 +192,8 @@ export function SettingsFrame({ onPairPhone, onConnectRelay, onAddComputer, onRe
         data-section={s.id}
         className={`sf-nav-item${on ? " active" : ""}`}
         aria-current={on ? "page" : undefined}
-        tabIndex={on ? 0 : -1}
-        onClick={() => openSettingsFrame(s.id)}
+        tabIndex={tabStop === s.id ? 0 : -1}
+        onClick={() => navigate(s.id, true)}
       >
         <Icon size={15} />
         <span className="grow truncate">{s.title}</span>
@@ -235,7 +259,7 @@ export function SettingsFrame({ onPairPhone, onConnectRelay, onAddComputer, onRe
     }
   })();
 
-  const currentItem = ALL.find((s) => s.id === section);
+  const currentItem = SETTINGS_ITEMS.find((s) => s.id === section);
   const title = currentItem?.title ?? "设置";
   const subtitle = currentItem?.subtitle ?? "";
   const q = navQuery.trim().toLowerCase();
@@ -249,6 +273,8 @@ export function SettingsFrame({ onPairPhone, onConnectRelay, onAddComputer, onRe
         it.keys.toLowerCase().includes(q),
     ),
   })).filter((g) => g.items.length > 0);
+  const results = filteredGroups.flatMap(group => group.items);
+  const tabStop = results.find(item => item.id === section)?.id ?? results[0]?.id;
 
   return (
     <Dialog.Root open={open} onOpenChange={(v) => !v && closeSettingsFrame()}>

@@ -258,9 +258,10 @@ const MOBILE_NON_INTERACTIVE_INPUT_TYPES = new Set<PortalInputAction["type"]>([
  * OpenCU `computerUse` portals strictly requires `ownership === "user"`.
  */
 export function canSendMobilePortalInput(
-  item: Pick<PortalItem, "canInteract" | "computerUse"> | null | undefined,
+  item: Pick<PortalItem, "canInteract" | "computerUse" | "egoSpace"> | null | undefined,
   input?: Pick<PortalInputAction, "type">,
 ): boolean {
+  if (item?.egoSpace?.pagePreview) return input?.type === "ack" || input?.type === "config";
   if (!item || !item.canInteract) return false;
   if (input && MOBILE_NON_INTERACTIVE_INPUT_TYPES.has(input.type)) return true;
   if (item.computerUse) {
@@ -1375,7 +1376,8 @@ export function MobilePortalModal({
     }
   };
 
-  const cuInteractive = !active?.computerUse || active.computerUse.ownership === "user";
+  const readOnlySpace = Boolean(active?.egoSpace && (!active.canInteract || active.egoSpace.pagePreview));
+  const cuInteractive = !readOnlySpace && (!active?.computerUse || active.computerUse.ownership === "user");
   const effectiveControlMode: "trackpad" | "touch" | "view" = cuInteractive ? controlMode : "view";
 
   // Refs so PanResponder always accesses fresh coordinates & settings without recreating responder per move.
@@ -1557,7 +1559,7 @@ export function MobilePortalModal({
                           active.egoSpace.activeTabTitle || active.egoSpace.lastAction,
                         ]
                           .filter(Boolean)
-                          .join(" · ")}${active.canInteract ? ` · ${transport.label}${streamMetricsText}` : " · 仅同步 EG 空间状态"}`
+                          .join(" · ")}${active.egoSpace?.pagePreview || active.canInteract ? ` · ${transport.label}${streamMetricsText}` : " · 仅同步 EG 空间状态"}`
                       : `${transport.label}${streamMetricsText}${effectiveRtt !== null ? ` · ${effectiveRtt}ms` : ""}${!transport.isDirect ? " · 点此重连 P2P" : ""}`
                   : "投屏 remote 浏览器 / 桌面窗口 / 文件"}
               </Text>
@@ -1814,7 +1816,7 @@ export function MobilePortalModal({
                     前往
                   </PocketButton>
                 </View>
-              ) : windows.length > 0 ? (
+              ) : !readOnlySpace && windows.length > 0 ? (
                 <ScrollView horizontal showsHorizontalScrollIndicator={false} contentContainerStyle={{ gap: space.xs }}>
                   {windows.map((w) => {
                     const selected = (active.windowId || "screen:0") === w.id;
@@ -1841,7 +1843,7 @@ export function MobilePortalModal({
               ) : null}
 
               <ScrollView horizontal showsHorizontalScrollIndicator={false} contentContainerStyle={{ gap: space.xs, alignItems: "center" }}>
-                {(
+                {readOnlySpace ? <Text style={{ color:p.muted }}>只读</Text> : (
                   [
                     { id: "trackpad", label: "触控板" },
                     { id: "touch", label: "直点" },
@@ -2079,6 +2081,7 @@ export function MobilePortalModal({
                 </ScrollView>
               ) : null}
 
+              {!readOnlySpace && <>
               <ScrollView horizontal showsHorizontalScrollIndicator={false} contentContainerStyle={{ gap: space.xs }}>
                 {MOBILE_MODS.map((m) => {
                   const sel = latchedMods.includes(m.id);
@@ -2171,6 +2174,7 @@ export function MobilePortalModal({
                   回车
                 </PocketButton>
               </View>
+              </>}
             </View>
           ) : active ? (
             <View style={{ gap: space.md }}>

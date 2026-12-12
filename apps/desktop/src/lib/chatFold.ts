@@ -1,4 +1,6 @@
 import {
+  appendPeer,
+  type PeerRow,
   compareConvEvents,
   formatModelSwitchSummary,
   isAskQuestionResultOutput,
@@ -49,6 +51,7 @@ export type TurnEntry =
   | { kind: "note"; id: string; summary: string; text: string; ts: number };
 
 export type ChatRow =
+  | (PeerRow & { kind: "peer" })
   | {
       kind: "user";
       id: string;
@@ -155,7 +158,7 @@ function sameEvent(a: ConvEvent, b: ConvEvent): boolean {
     case "reasoning":
       return b.kind === "reasoning" && a.text === b.text;
     case "system":
-      return b.kind === "system" && a.subtype === b.subtype && a.text === b.text && a.summary === b.summary;
+      return b.kind === "system" && a.subtype === b.subtype && a.peer?.id === b.peer?.id && a.text === b.text && a.summary === b.summary;
     case "tool_call":
       return b.kind === "tool_call" && a.name === b.name && a.call_id === b.call_id && sameToolInput(a.input, b.input);
     case "tool_result":
@@ -1739,6 +1742,13 @@ function foldConvEventsInternal(
 
   for (let i = 0; i < events.length; i += 1) {
     const e = events[i]!;
+    if (e.kind === "system" && e.subtype === "peer" && e.peer) {
+      flushPending();
+      const last = rows.at(-1);
+      const row = appendPeer(last?.kind === "peer" ? last : undefined, e, e.peer);
+      if (row) rows.push({ kind: "peer", ...row });
+      continue;
+    }
     if (e.kind === "system") {
       const parsedOut = parseLocalCommandOutputTag(e.text);
       const cleanBody = (parsedOut?.body ?? e.text).trim();

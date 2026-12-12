@@ -27,4 +27,4 @@ export function openSub(agentKey: string, trail: Crumb[], s: SubSession) {
   router.push({ pathname: "/agent/[key]", params: { key: agentKey, sub: s.key, trail: JSON.stringify(next) } });
 }
 
-export const SUB_STATUS = { working: "工作中", idle: "空闲" } as const;
+export { SUBAGENT_STATUS as SUB_STATUS } from "@herdr-pocket/protocol";

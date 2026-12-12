@@ -17,7 +17,7 @@ import {
   Rows3,
   X,
 } from "lucide-react";
-import type { Agent, EgoSpacePhase, PortalItem } from "@herdr-pocket/protocol";
+import type { Agent, EgoSpacePhase, PortalFramePayload, PortalItem } from "@herdr-pocket/protocol";
 import { detectPlatform, isTauri } from "../lib/bridge";
 import { decodeBase64Fast } from "../lib/filePreview";
 import {
@@ -45,9 +45,13 @@ import {
   sendPortalInput,
   subscribeAgentPortalUpdates,
   subscribePortalFrames,
+  subscribePortalFrameDirect,
 } from "../lib/portalClient";
 import { allAgents, liveStore, lookupAgentByKey, settingsStore } from "../lib/store";
 import { openPortalTab, openWebTab, shellStore, tabLeaves } from "../shell/shellStore";
+import { createLatestFrameQueue } from "../lib/previewFrames";
+import { computePortalFrameRect, type ContainedFrameRect } from "../lib/portalStageCoords";
+import { AiBrowserCursorOverlay } from "./AiBrowserCursorOverlay";
 import { PocketButton } from "./PocketUI";
 
 type ResizeDir = "n" | "s" | "e" | "w" | "nw" | "ne" | "sw" | "se";
@@ -129,6 +133,23 @@ function portalIcon(item: Pick<PortalItem, "kind" | "egoSpace">) {
       return <FolderSearch size={13} />;
     default:
       return <FileCode2 size={13} />;
+  }
+}
+
+async function decodePreview(frame: PortalFramePayload): Promise<ImageBitmap | HTMLImageElement> {
+  const bytes = frame.rawBytes?.byteLength ? frame.rawBytes : decodeBase64Fast(frame.data);
+  const blob = new Blob([bytes as Uint8Array<ArrayBuffer>], { type: frame.mime });
+  if (typeof createImageBitmap === "function") {
+    try { return await createImageBitmap(blob); } catch { /* WebKit may require the image decoder. */ }
+  }
+  const image = new Image();
+  const url = URL.createObjectURL(blob);
+  try {
+    image.src = url;
+    await image.decode();
+    return image;
+  } finally {
+    URL.revokeObjectURL(url);
   }
 }
 
@@ -219,9 +240,8 @@ function PortalMiniCard({
   const previewRef = useRef<HTMLDivElement | null>(null);
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
   const latestSourceRef = useRef<ImageBitmap | HTMLImageElement | null>(null);
-  const decodeSeqRef = useRef(0);
-  const lastFrameSeqRef = useRef(-1);
-  const fpsSamplesRef = useRef<number[]>([]);
+  const [stageRect, setStageRect] = useState<ContainedFrameRect | null>(null);
+  const canPreview = Boolean(item.canInteract || item.egoSpace?.pagePreview);
   const pipDragBtnRef = useRef<"left" | "right" | "middle" | null>(null);
   const pipMoveInFlightRef = useRef(false);
   const pipLastMoveAtRef = useRef(0);
@@ -237,7 +257,7 @@ function PortalMiniCard({
   }, [agentsMap, contextAgent, item.hostId, resolvedAgentKey]);
 
   useEffect(() => {
-    if (!visible || collapsed || !item.canInteract) return;
+    if (!visible || collapsed || !canPreview) return;
     if (fps <= 0) {
       if (!bitmapCacheRef.current.has(item.id) && !portalStore.get().framesById[item.id]) {
         void capturePortalFrameOnce(item.hostId, item.id, { maxWidth, quality }).catch(() => {});
@@ -245,7 +265,7 @@ function PortalMiniCard({
       return;
     }
     return subscribePortalFrames(item.hostId, item.id, { fps, maxWidth, quality });
-  }, [bitmapCacheRef, collapsed, fps, item.canInteract, item.hostId, item.id, item.windowId, maxWidth, quality, visible]);
+  }, [bitmapCacheRef, collapsed, fps, canPreview, item.hostId, item.id, item.windowId, maxWidth, quality, visible]);
 
   useEffect(() => {
     if (!visible || collapsed) return;
@@ -443,156 +463,75 @@ function PortalMiniCard({
       /屏幕录制|抓屏权限|screen_recording/i.test(item.streamError),
   );
 
-  const hasStreamFrame = Boolean(item.canInteract && frame && (frame.rawBytes?.byteLength || frame.data));
-
-  const drawPipFrame = useCallback(() => {
-    const canvas = canvasRef.current;
-    const src = latestSourceRef.current ?? bitmapCacheRef.current.get(item.id) ?? null;
-    const previewEl = previewRef.current;
-    if (!canvas || !src || !previewEl) return;
-    const r = previewEl.getBoundingClientRect();
-    const w = Math.max(1, Math.round(r.width || 312));
-    const h = Math.max(1, Math.round(r.height || 184));
-    const dpr = typeof window !== "undefined" ? Math.min(2, window.devicePixelRatio || 1) : 1;
-    const cw = Math.round(w * dpr);
-    const ch = Math.round(h * dpr);
-    if (canvas.width !== cw || canvas.height !== ch) {
-      canvas.width = cw;
-      canvas.height = ch;
-    }
-    const ctx = canvas.getContext("2d");
-    if (!ctx) return;
-    ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
-    ctx.clearRect(0, 0, w, h);
-    const imgW = frame?.width ?? item.width ?? 1280;
-    const imgH = frame?.height ?? item.height ?? 800;
-    const { drawLeft, drawTop, drawW, drawH } = computeContainedRect(w, h, imgW, imgH);
-    ctx.imageSmoothingEnabled = true;
-    ctx.imageSmoothingQuality = "high";
-    ctx.drawImage(src, drawLeft, drawTop, drawW, drawH);
-  }, [bitmapCacheRef, frame?.height, frame?.width, item.height, item.id, item.width]);
-
-  useEffect(() => {
-    const cached = bitmapCacheRef.current.get(item.id) ?? null;
-    latestSourceRef.current = cached;
-    fpsSamplesRef.current = [];
-    lastFrameSeqRef.current = -1;
-    setPipFps(0);
-    if (cached) drawPipFrame();
-  }, [bitmapCacheRef, drawPipFrame, item.id]);
-
-  useEffect(() => {
-    drawPipFrame();
-  }, [drawPipFrame]);
+  const hasStreamFrame = Boolean(canPreview && frame && (frame.rawBytes?.byteLength || frame.data));
 
   useEffect(() => {
     const el = previewRef.current;
-    if (!el || typeof ResizeObserver === "undefined") return;
-    const ro = new ResizeObserver(() => drawPipFrame());
-    ro.observe(el);
-    return () => ro.disconnect();
-  }, [collapsed, drawPipFrame, item.id]);
-
-  useEffect(() => {
-    if (!visible || collapsed || !item.canInteract) {
-      fpsSamplesRef.current = [];
-      setPipFps(0);
-      return;
-    }
+    const canvas = canvasRef.current;
+    if (!visible || collapsed || !hasStreamFrame || !el || !canvas) return;
+    const ctx = canvas.getContext("2d");
+    if (!ctx) return;
+    let width = 0, height = 0, imageWidth = 0, imageHeight = 0;
+    let rect: ContainedFrameRect;
+    let lastSeq = -1;
+    const samples: number[] = [];
+    latestSourceRef.current = bitmapCacheRef.current.get(item.id) ?? null;
+    const draw = () => {
+      const src = latestSourceRef.current;
+      if (!src || !width || !height) return;
+      if (imageWidth !== src.width || imageHeight !== src.height) {
+        imageWidth = src.width;
+        imageHeight = src.height;
+        rect = computePortalFrameRect({ stageWidth: width, stageHeight: height, contentWidth: imageWidth, contentHeight: imageHeight });
+        setStageRect(rect);
+      }
+      ctx.clearRect(0, 0, width, height);
+      ctx.drawImage(src, rect.left, rect.top, rect.width, rect.height);
+    };
+    const resize = () => {
+      const box = el.getBoundingClientRect();
+      const dpr = Math.min(2, window.devicePixelRatio || 1);
+      if (width === box.width && height === box.height && canvas.width === Math.round(width * dpr)) return;
+      width = box.width;
+      height = box.height;
+      canvas.width = Math.round(width * dpr);
+      canvas.height = Math.round(height * dpr);
+      ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+      ctx.imageSmoothingQuality = "high";
+      imageWidth = 0;
+      draw();
+    };
+    resize();
+    const observer = typeof ResizeObserver !== "undefined" ? new ResizeObserver(resize) : null;
+    observer?.observe(el);
+    const queue = createLatestFrameQueue(decodePreview, (_, bitmap) => {
+      latestSourceRef.current = bitmap;
+      putBitmapCache(bitmapCacheRef.current, item.id, bitmap);
+      draw();
+      if (width && height) samples.push(performance.now());
+    });
+    const off = subscribePortalFrameDirect(item.hostId, item.id, (next) => {
+      if (next.portalId !== item.id || next.seq === lastSeq || (!next.data && !next.rawBytes?.byteLength)) return;
+      lastSeq = next.seq;
+      queue.push(next);
+    });
+    // Count completed paints over one second. Refresh only the badge twice a second.
+    const second = 1_000;
     const timer = setInterval(() => {
-      const cutoff = Date.now() - 1000;
-      const kept = fpsSamplesRef.current.filter((t) => t >= cutoff);
-      fpsSamplesRef.current = kept;
-      setPipFps((prev) => (prev === kept.length ? prev : kept.length));
-    }, 500);
-    return () => clearInterval(timer);
-  }, [collapsed, item.canInteract, visible]);
-
-  useEffect(() => {
-    const hasBinary = Boolean(frame?.rawBytes && frame.rawBytes.byteLength > 0);
-    const hasBase64 = Boolean(frame?.data);
-    if (!hasStreamFrame || !frame || (!hasBinary && !hasBase64)) {
-      return;
-    }
-
-    if (frame.seq !== lastFrameSeqRef.current) {
-      lastFrameSeqRef.current = frame.seq;
-      const now = Date.now();
-      const cutoff = now - 1000;
-      const kept = fpsSamplesRef.current.filter((t) => t >= cutoff);
-      kept.push(now);
-      fpsSamplesRef.current = kept;
-      setPipFps(kept.length);
-    }
-
-    const seqToken = ++decodeSeqRef.current;
-    let cancelled = false;
-    const mime = frame.mime || "image/jpeg";
-
-    const commitSource = (next: ImageBitmap | HTMLImageElement) => {
-      if (cancelled || seqToken !== decodeSeqRef.current) {
-        if ("close" in next && typeof next.close === "function") next.close();
-        return;
-      }
-      latestSourceRef.current = next;
-      putBitmapCache(bitmapCacheRef.current, item.id, next);
-      drawPipFrame();
-    };
-
-    let revokeUrl: string | null = null;
-    const loadViaImage = () => {
-      if (cancelled || seqToken !== decodeSeqRef.current) return;
-      const img = new Image();
-      img.onload = () => {
-        if (revokeUrl) {
-          URL.revokeObjectURL(revokeUrl);
-          revokeUrl = null;
-        }
-        commitSource(img);
-      };
-      img.onerror = () => {
-        if (revokeUrl) {
-          URL.revokeObjectURL(revokeUrl);
-          revokeUrl = null;
-        }
-      };
-      if (hasBinary && frame.rawBytes) {
-        revokeUrl = URL.createObjectURL(new Blob([frame.rawBytes as Uint8Array<ArrayBuffer>], { type: mime }));
-        img.src = revokeUrl;
-      } else {
-        img.src = `data:${mime};base64,${frame.data}`;
-      }
-    };
-
-    if (typeof createImageBitmap === "function" && (hasBinary || typeof atob === "function")) {
-      try {
-        let blob: Blob;
-        if (hasBinary && frame.rawBytes) {
-          blob = new Blob([frame.rawBytes as Uint8Array<ArrayBuffer>], { type: mime });
-        } else {
-          const bin = atob(frame.data);
-          const bytes = new Uint8Array(bin.length);
-          for (let i = 0; i < bin.length; i += 1) bytes[i] = bin.charCodeAt(i);
-          blob = new Blob([bytes], { type: mime });
-        }
-        void createImageBitmap(blob)
-          .then(commitSource)
-          .catch(() => loadViaImage());
-        return () => {
-          cancelled = true;
-          if (revokeUrl) URL.revokeObjectURL(revokeUrl);
-        };
-      } catch {
-        // fall through
-      }
-    }
-
-    loadViaImage();
+      const cutoff = performance.now() - second;
+      while (samples.length && samples[0]! <= cutoff) samples.shift();
+      setPipFps(samples.length);
+    }, second / 2);
     return () => {
-      cancelled = true;
-      if (revokeUrl) URL.revokeObjectURL(revokeUrl);
+      off();
+      queue.stop();
+      observer?.disconnect();
+      clearInterval(timer);
+      latestSourceRef.current = null;
+      setStageRect(null);
+      setPipFps(0);
     };
-  }, [bitmapCacheRef, drawPipFrame, frame, hasStreamFrame, item.id]);
+  }, [bitmapCacheRef, collapsed, hasStreamFrame, item.hostId, item.id, visible]);
 
   const activeHtml = htmlPreview?.portalId === item.id ? htmlPreview : null;
   const activeImg = imgPreview?.portalId === item.id ? imgPreview : null;
@@ -602,11 +541,12 @@ function PortalMiniCard({
       ? item.url
       : null;
   const openUrl = safeExternalUrl ?? (activeHtml?.memUrl ? activeHtml.memUrl : null);
-  const allowDirectControlToggle = Boolean(item.canInteract && !(isSameLocalHost && item.kind === "window"));
+  const allowDirectControlToggle = Boolean(item.canInteract && !item.egoSpace?.pagePreview && !(isSameLocalHost && item.kind === "window"));
   const canDirectControl = Boolean(allowDirectControlToggle && directControl && hasStreamFrame && !item.streamError && !needsMacScreenPerm);
   const transport = resolvePortalTransport(item.hostId, localHostId, frame);
   const p2pLabel = pipFps >= 2 && !heartbeat?.idle ? `${transport.label} · ${pipFps}fps` : transport.label;
   const egoSpace = item.egoSpace;
+  const expandLabel = egoSpace?.pagePreview ? "放大预览 · 只读" : egoSpace && !canPreview ? "查看空间详情" : "放大进入交互操作";
   const egoPhase = egoSpace ? egoPhaseMeta(egoSpace.phase) : null;
   const egoSummaryText = egoSpace
     ? [egoSpace.activeTabTitle, egoSpace.lastAction].filter(Boolean).join(" · ") || item.url || "EG 浏览器空间"
@@ -808,8 +748,8 @@ function PortalMiniCard({
         <button
           type="button"
           className="session-portal-pip-btn session-portal-pip-expand-btn"
-          title="放大进入交互操作"
-          aria-label="放大进入交互操作"
+          title={expandLabel}
+          aria-label={expandLabel}
           onClick={(e) => {
             e.stopPropagation();
             onExpandPortal(item.id, item.hostId);
@@ -967,7 +907,13 @@ function PortalMiniCard({
           }}
         >
           {hasStreamFrame ? (
-            <canvas ref={canvasRef} aria-label={item.title} className="session-portal-pip-img" />
+            <>
+              <canvas ref={canvasRef} aria-label={item.title} className="session-portal-pip-img" />
+              {stageRect && item.aiBrowserCursor && (
+                <AiBrowserCursorOverlay surface="pip" stageRect={stageRect} cursor={item.aiBrowserCursor}
+                  ownership={item.aiBrowserOwnership} portalId={item.id} hidden={canDirectControl || !visible} />
+              )}
+            </>
           ) : activeImg ? (
             <img
               src={activeImg.dataUri}
@@ -1060,8 +1006,8 @@ function PortalMiniCard({
             <span className="session-portal-pip-overlay">
               {inDeckBack
                 ? "点击置顶查看 · 双击放大"
-                : egoSpace && !item.canInteract
-                  ? "点击查看空间详情"
+                : egoSpace && (egoSpace.pagePreview || !canPreview)
+                  ? expandLabel
                   : "点击放大并交互操作"}
             </span>
           )}

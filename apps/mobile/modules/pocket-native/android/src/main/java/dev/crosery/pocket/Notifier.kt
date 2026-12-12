@@ -184,11 +184,16 @@ class Notifier(private val ctx: Context) {
     if (ts > prefs.lastTs) prefs.lastTs = ts
     PocketBus.emit("onNotice", mapOf("json" to n.toString()))
     if (!prefs.kinds.contains(n.optString("kind"))) return
-    post(ctx, id, n.optString("title"), n.optString("body"))
+    val agent = n.opt("agent") as? String
+    val identity = n.opt("targetIdentity") as? String
+    val path = if (!identity.isNullOrBlank() && !agent.isNullOrBlank() && n.optString("kind") in setOf("blocked", "done")) {
+      "agent/${Uri.encode(agent)}?notice=1&instance=${Uri.encode(identity)}"
+    } else "assistant"
+    post(ctx, id, n.optString("title"), n.optString("body"), path)
   }
 }
 
-fun post(ctx: Context, id: String, title: String, body: String) {
+fun post(ctx: Context, id: String, title: String, body: String, path: String = "assistant") {
   ensureChannels(ctx)
   val nm = NotificationManagerCompat.from(ctx)
   if (!nm.areNotificationsEnabled()) return
@@ -201,7 +206,7 @@ fun post(ctx: Context, id: String, title: String, body: String) {
     .setPriority(NotificationCompat.PRIORITY_HIGH)
     .setCategory(NotificationCompat.CATEGORY_REMINDER)
     .setAutoCancel(true)
-    .setContentIntent(openAppIntent(ctx))
+    .setContentIntent(openAppIntent(ctx, path))
     .build()
   try {
     nm.notify(id.hashCode(), n)

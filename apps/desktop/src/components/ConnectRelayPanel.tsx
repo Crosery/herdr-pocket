@@ -220,7 +220,7 @@ export function ConnectRelayPanel({
       const msg = (err as Error)?.message ?? "";
       fail(
         /code|配对码|expired|过期|not found|bad_request/i.test(msg)
-          ? `配对码不对或已过期（30 分钟有效）：在已登录的设备上点“扫码连接手机”或运行 hrp invite 生成新码。（${msg}）`
+          ? `配对码不对或已过期：在已登录的设备上点“扫码连接手机”或运行 hrp invite 生成新码。（${msg}）`
           : err,
       );
     } finally {

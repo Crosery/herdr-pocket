@@ -1,3 +1,5 @@
+import { noticeIdentity } from "@herdr-pocket/protocol";
+import { noticeDestination } from "../../lib/noticeDestination";
 import { useCallback, useEffect, useMemo, useState } from "react";
 import { Pressable, ScrollView, TextInput as RNTextInput, View } from "react-native";
 import { Text } from "react-native-paper";
@@ -82,8 +84,11 @@ export function ErrorBoundary({ error, retry }: ErrorBoundaryProps) {
 
 export default function AgentDetail() {
   const p = usePalette();
-  const params = useLocalSearchParams<{ key: string; tab?: Tab; sub?: string; trail?: string; fresh?: string }>();
+  const params = useLocalSearchParams<{ key: string; tab?: Tab; sub?: string; trail?: string; fresh?: string; notice?: string; instance?: string }>();
   const key = safeDecodeAgentKey(params.key);
+  const hydrated = useSettings(s => s.hydrated);
+  const link = useLive(s => s.link);
+  const paired = useSettings(s => !!s.server);
   const agent = useLive((s) => s.agents[key.split("/")[0] ?? ""]?.find((a) => a.key === key));
   const trail = useMemo(() => parseTrail(params.trail), [params.trail]);
 
@@ -99,24 +104,33 @@ export default function AgentDetail() {
     return () => clearInterval(t);
   }, [agent, fresh]);
 
-  if (!agent && fresh && Date.now() - fresh < 12_000) {
+  const hasSnapshot = useLive(s => s.hasSnapshot);
+  const destination = params.notice === "1" ? noticeDestination(
+    hydrated, hydrated && !paired ? "unauthorized" : link,
+    !!agent && !!params.instance && noticeIdentity(agent) === params.instance, hasSnapshot,
+  ) : null;
+  // Consume the link once. Answering the prompt must not invalidate the open screen.
+  useEffect(() => {
+    if (destination === "ready") router.setParams({ notice: undefined, instance: undefined });
+  }, [destination]);
+  if (destination === "waiting" || (!agent && fresh && Date.now() - fresh < 12_000)) {
     return (
       <PageBackground>
         <Stack.Screen options={{ title: "" }} />
         <View style={{ flex: 1, alignItems: "center", justifyContent: "center", gap: space.md }}>
           <Mascot mood="hello" size={120} />
           <PocketSpinner size={28} />
-          <Text style={{ fontFamily: fonts.cute, fontSize: 20, color: p.ink }}>正在启动…</Text>
-          <Text style={{ color: p.muted }}>电脑上的新终端打开后就会显示</Text>
+          <Text style={{ fontFamily: fonts.cute, fontSize: 20, color: p.ink }}>{destination ? "正在连接任务…" : "正在启动…"}</Text>
+          <Text style={{ color: p.muted }}>{destination ? "连接恢复后自动打开" : "电脑上的新终端打开后就会显示"}</Text>
         </View>
       </PageBackground>
     );
   }
-  if (!agent) {
+  if (!agent || destination === "missing") {
     return (
       <PageBackground>
         <Stack.Screen options={{ title: "" }} />
-        <EmptyState mood="waiting" title="找不到这个 agent" body="它可能已经关掉了，或者电脑离线了。" />
+        <EmptyState mood="waiting" title={destination ? "这条提醒已失效" : "找不到这个 agent"} body="任务可能已切换，或电脑已离线。" />
       </PageBackground>
     );
   }
