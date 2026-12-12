@@ -1824,6 +1824,8 @@ export class PortalManager {
       fastStreak: 0,
       lastAbrChangeAt: 0,
     };
+    // Replacing an ID transfers ownership. An older cleanup cannot close the new subscription.
+    this.unsubscribe(streamId);
     this.streamWatchers.set(streamId, entry);
     this.ensureWindowDeltaWatcher();
 
@@ -1874,13 +1876,22 @@ export class PortalManager {
       entry.heartbeatTimer.unref?.();
     }
 
-    return () => this.unsubscribe(streamId);
+    return () => {
+      if (this.streamWatchers.get(streamId) === entry) this.unsubscribe(streamId);
+    };
   }
 
   unsubscribe(streamId: string): void {
     const w = this.streamWatchers.get(streamId);
     if (!w) return;
     this.streamWatchers.delete(streamId);
+    // The host hook also owns OS window discovery when no remote viewer is connected.
+    if (this.windowDeltaTimer && !this.hasActiveWatchers() && !this.isHookRunning()) {
+      clearInterval(this.windowDeltaTimer);
+      this.windowDeltaTimer = null;
+      this.knownWindows.clear();
+      this.windowBaselineSeeded = false;
+    }
     if (w.timer) clearTimeout(w.timer);
     if (w.heartbeatTimer) clearInterval(w.heartbeatTimer);
     if (w.initialCaptureTimer) clearTimeout(w.initialCaptureTimer);
