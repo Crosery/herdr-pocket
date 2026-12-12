@@ -87,9 +87,9 @@ curl -fsSL https://raw.githubusercontent.com/Crosery/herdr-pocket/main/scripts/i
 | **Windows** | `x64` `.msi` 安装包 | [herdr-pocket-0.3.21-windows-x64.msi](https://github.com/Crosery/herdr-pocket/releases/download/v0.3.21/herdr-pocket-0.3.21-windows-x64.msi) | 静默 / MSI 批量部署 |
 | **Linux** | `x64` `.AppImage` | [herdr-pocket-0.3.21-linux-x64.AppImage](https://github.com/Crosery/herdr-pocket/releases/download/v0.3.21/herdr-pocket-0.3.21-linux-x64.AppImage) | 免安装便携镜像 |
 | **Linux** | `x64` Debian / Ubuntu `.deb` | [herdr-pocket-0.3.21-linux-x64.deb](https://github.com/Crosery/herdr-pocket/releases/download/v0.3.21/herdr-pocket-0.3.21-linux-x64.deb) | `apt` / `dpkg` 安装包 |
-| **Android** | `arm64` `.apk` | [herdr-pocket-0.3.21-android-arm64.apk](https://github.com/Crosery/herdr-pocket/releases/download/v0.3.21/herdr-pocket-0.3.21-android-arm64.apk) | 支持应用内更新与语音通话 |
+| **Android** | `arm64` `.apk` | [herdr-pocket-0.3.22-android-arm64.apk](https://github.com/Crosery/herdr-pocket/releases/download/v0.3.22/herdr-pocket-0.3.22-android-arm64.apk) | 支持应用内更新与语音通话 |
 | **HarmonyOS NEXT** | `arm64` `.hap` | [herdr-pocket-0.3.21-harmonyos-arm64.hap](https://github.com/Crosery/herdr-pocket/releases/download/v0.3.21/herdr-pocket-0.3.21-harmonyos-arm64.hap) | Stage 模型 ArkTS 客户端 |
-| **iOS** | `arm64` `.ipa` | [herdr-pocket-0.3.21-ios-arm64.ipa](https://github.com/Crosery/herdr-pocket/releases/download/v0.3.21/herdr-pocket-0.3.21-ios-arm64.ipa) | 支持 AltStore / SideStore / TrollStore |
+| **iOS** | `arm64` `.ipa` | [herdr-pocket-0.3.22-ios-arm64.ipa](https://github.com/Crosery/herdr-pocket/releases/download/v0.3.22/herdr-pocket-0.3.22-ios-arm64.ipa) | 支持 AltStore / SideStore / TrollStore |
 | **中转与守护进程** | 跨平台源码包 `.tar.gz` | [herdr-pocket-0.3.21.tar.gz](https://github.com/Crosery/herdr-pocket/releases/download/v0.3.21/herdr-pocket-0.3.21.tar.gz) | 供 `install-host` 与 `herdr-pocket update` 使用 |
 
 ## 系统架构与安全边界
