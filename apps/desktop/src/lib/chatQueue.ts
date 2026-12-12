@@ -4,7 +4,8 @@ import {
   canonicalUnifloHarnessId,
   parseConvPos,
   sameMessage,
-  stripModelEffortSuffix,
+  mergeQueuedModelSwitch,
+  type ResolveThinkingLevelsInput,
   type Agent,
   type SlashCommandEffect,
 } from "@herdr-pocket/protocol";
@@ -1303,8 +1304,9 @@ export async function steerComposerNow(
 }
 
 export function schedulePendingModelSwitch(
-  agent: Pick<Agent, "key" | "deviceId" | "harness"> & Partial<Pick<Agent, "isShell" | "exitedToShell">>,
+  agent: Pick<Agent, "key" | "deviceId" | "harness"> & Partial<Pick<Agent, "model" | "isShell" | "exitedToShell">>,
   patch: { modelId?: string; thinkingLevel?: string; label?: string },
+  catalog?: ResolveThinkingLevelsInput,
 ): PendingModelSwitch | null {
   if (agent.isShell || agent.exitedToShell || isShellHarnessName(agent.harness)) {
     cancelPendingModelSwitch(agent.key);
@@ -1318,14 +1320,11 @@ export function schedulePendingModelSwitch(
   chatQueueStore.set((state) => {
     const rawPrev = state.pendingSwitchByAgent[agent.key];
     const prev = rawPrev && isSameHarness(rawPrev.harness, agent.harness) ? rawPrev : undefined;
-    const nextModel = modelId ?? prev?.modelId;
-    const nextThinking = thinkingLevel ?? prev?.thinkingLevel;
-    const baseLabel = nextModel ? stripModelEffortSuffix(nextModel) : "";
-    const autoLabel = [baseLabel, nextThinking ? `思考 ${nextThinking}` : ""].filter(Boolean).join(" · ");
-    const label =
-      patch.label?.trim() && !(modelId && !thinkingLevel && prev?.thinkingLevel) && !(!modelId && thinkingLevel && prev?.modelId)
-        ? patch.label.trim()
-        : autoLabel || patch.label?.trim() || "模型配置";
+    const merged = mergeQueuedModelSwitch(prev, { modelId, thinkingLevel, label: patch.label }, {
+      ...catalog, harness: agent.harness, currentModel: catalog?.currentModel ?? agent.model,
+    });
+    if (!merged) return state;
+    const { modelId: nextModel, thinkingLevel: nextThinking, label } = merged;
     saved = {
       agentKey: agent.key,
       deviceId: agent.deviceId,
@@ -1343,7 +1342,7 @@ export function schedulePendingModelSwitch(
       },
     };
   });
-  scheduleWorkspacePersist();
+  if (saved) scheduleWorkspacePersist();
   return saved;
 }
 

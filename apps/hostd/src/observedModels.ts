@@ -1,4 +1,4 @@
-import { stripModelEffortSuffix, type Agent } from "@herdr-pocket/protocol";
+import { normalizeSwitchHarness, sameModelId, stripModelEffortSuffix, type Agent } from "@herdr-pocket/protocol";
 
 export const binding = (a: Agent) =>
   JSON.stringify([a.key, a.harness, a.programPid, a.sessionKey, a.sessionClearedAt, a.isShell, a.exitedToShell]);
@@ -80,10 +80,15 @@ export function reconcilePostSwitchObservedModel(opts: {
   requestedThinking?: string;
   previousModel?: string;
   previousThinking?: string;
+  exactProvider?: boolean;
 }): Selection {
   const { observed, requestedModel, requestedThinking, previousModel, previousThinking } = opts;
   const observedWasBare = Boolean(observed.currentModel && !observed.currentModel.includes("/"));
-  let currentModel = preserveProviderQualifiedModel(observed.currentModel, requestedModel);
+  if (opts.exactProvider && (!observed.currentModel ||
+      (observedWasBare && requestedModel && requestedModel !== previousModel && sameModelLeaf(previousModel, requestedModel)))) {
+    return {};
+  }
+  let currentModel = observed.currentModel && preserveProviderQualifiedModel(observed.currentModel, requestedModel ?? previousModel);
   let currentThinking = observed.currentThinking;
 
   const reqClean = requestedModel ? stripModelEffortSuffix(requestedModel).toLowerCase() : "";
@@ -228,10 +233,12 @@ export class ObservedModels {
     r.rawThinking = a.thinkingLevel;
     if (a.model) r.lastRawModel = a.model;
     if (a.thinkingLevel) r.lastRawThinking = a.thinkingLevel;
+    const changedCodexModel = r.screen.currentModel && normalizeSwitchHarness(a.harness) === "codex" &&
+      !sameModelId(r.screen.currentModel, a.model);
     return {
       ...a,
       ...(r.screen.currentModel ? { model: r.screen.currentModel } : {}),
-      ...(r.screen.currentThinking ? { thinkingLevel: r.screen.currentThinking } : {}),
+      ...(r.screen.currentThinking || changedCodexModel ? { thinkingLevel: r.screen.currentThinking } : {}),
     };
   }
 }

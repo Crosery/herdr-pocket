@@ -2821,6 +2821,7 @@ import {
   OMP_MODEL_ROLES,
   OMP_QUICK_ROLE_CHIPS,
   applyTerminalModelFallback,
+  demoCodexModels,
   clampThinkingLevel,
   extractModelExplicitEffort,
   findModelOptionForModel,
@@ -2830,6 +2831,7 @@ import {
   normalizeSwitchHarness,
   parseTerminalModelAndThinking,
   resolveThinkingLevelsForModel,
+  sameModelId,
   stripModelEffortSuffix,
   synthesizeFallbackAgentModels,
   type AgentThinkingLevel,
@@ -2842,6 +2844,7 @@ export {
   OMP_MODEL_ROLES,
   OMP_QUICK_ROLE_CHIPS,
   applyTerminalModelFallback,
+  demoCodexModels,
   clampThinkingLevel,
   extractModelExplicitEffort,
   findModelOptionForModel,
@@ -2851,6 +2854,7 @@ export {
   normalizeSwitchHarness,
   parseTerminalModelAndThinking,
   resolveThinkingLevelsForModel,
+  sameModelId,
   stripModelEffortSuffix,
   synthesizeFallbackAgentModels,
   type AgentThinkingLevel,
@@ -6902,7 +6906,7 @@ function hasInlineLocalStderr(rawText: string): boolean {
 }
 
 const KNOWN_EFFORT_WORD_RE =
-  /^(?:off|none|minimal|min|low|medium|med|high|xhigh|max|ultra|auto|default|normal|fast|smart|rush)$/i;
+  /^(?:off|none|minimal|min|low|medium|med|high|xhigh|max|ultra|persistent|auto|default|normal|fast|smart|rush)$/i;
 const COMMAND_ERROR_RE =
   /(?:^|\b)(?:error:|unknown model|not available|is not supported|unsupported (?:model|effort|thinking)|invalid (?:model|effort|thinking)|failed to (?:set|switch)|does not exist|unrecognized command|unknown command|no such model|permission denied|disabled\.)/i;
 const COMMAND_DISMISSED_RE =
@@ -7062,6 +7066,7 @@ const SWITCH_EFFORT_LABELS: Record<string, string> = {
   xhigh: "超高",
   max: "最大",
   ultra: "极致",
+  persistent: "持续模式",
   auto: "自动",
   default: "默认",
   normal: "标准",
@@ -7069,6 +7074,44 @@ const SWITCH_EFFORT_LABELS: Record<string, string> = {
   smart: "深度",
   rush: "极速",
 };
+
+/** Shared by the compact composer, picker and switch history. */
+export function formatEffortLabel(level?: string, compact = false): string {
+  if (!level) return "思考等级";
+  const key = level.trim().toLowerCase();
+  if (compact && key === "persistent") return "持续";
+  return Object.hasOwn(SWITCH_EFFORT_LABELS, key) ? SWITCH_EFFORT_LABELS[key]! : level;
+}
+
+/** Coalesce queued changes without carrying an opt-in mode over to a different model. */
+export function mergeQueuedModelSwitch(
+  prev: { modelId?: string; thinkingLevel?: string } | undefined,
+  patch: { modelId?: string; thinkingLevel?: string; label?: string },
+  catalog: ResolveThinkingLevelsInput = {},
+) {
+  const modelId = patch.modelId ?? prev?.modelId;
+  // A user can select an effort for the running model after queuing another one.
+  // Reject only the incompatible addition and leave the original queue intact.
+  if (modelId && patch.thinkingLevel === "persistent" && !sameModelId(modelId, catalog.currentModel) &&
+      !resolveThinkingLevelsForModel(catalog, modelId).includes("persistent")) return null;
+  const changedModel = patch.modelId && !sameModelId(patch.modelId, prev?.modelId ?? catalog.currentModel);
+  const thinkingLevel = patch.thinkingLevel ?? (changedModel && prev?.thinkingLevel === "persistent" ? undefined : prev?.thinkingLevel);
+  const combined = (modelId && !patch.modelId) || (thinkingLevel && !patch.thinkingLevel);
+  const effort = thinkingLevel === "persistent" ? formatEffortLabel(thinkingLevel) : thinkingLevel;
+  const label = !combined && patch.label?.trim() ||
+    [stripModelEffortSuffix(modelId), effort && `思考 ${effort}`].filter(Boolean).join(" · ") || "模型配置";
+  return { modelId, thinkingLevel, label };
+}
+
+/** A picker submission can precede the terminal repaint. Never echo the request as evidence. */
+export function isModelSwitchConfirmed(
+  request: Pick<RpcMethods["agent.setModel"]["params"], "modelId" | "thinkingLevel">,
+  result: Pick<RpcResult<"agent.setModel">, "application" | "currentModel" | "currentThinking">,
+): boolean {
+  return result.application === "observed" &&
+    (!request.modelId || sameModelId(request.modelId, result.currentModel)) &&
+    (!request.thinkingLevel || request.thinkingLevel.toLowerCase() === result.currentThinking?.toLowerCase());
+}
 
 function splitModelSelector(raw: string): { model?: string; thinking?: string } {
   const cleaned = raw.trim().replace(/^['"`]|['"`]$/g, "").trim();
@@ -7148,6 +7191,7 @@ function parseModelSwitchTextSlow(rawText: string, subtype?: string): ParsedMode
         return { ackOnly: true };
       }
 
+      if (cmd === "model" && KNOWN_EFFORT_WORD_RE.test(argsRaw)) return { thinking: argsRaw.toLowerCase() };
       if (argsRaw) {
         const split = splitModelSelector(argsRaw);
         if (split.model || split.thinking) {
@@ -7235,10 +7279,7 @@ export function parseModelSwitchEvent(
 
 /** Formats a user-facing single-line summary for a `model_switch` timeline pill. */
 export function formatModelSwitchSummary(sw: { model?: string; thinking?: string }): string {
-  const effortKey = sw.thinking?.toLowerCase();
-  const effort = effortKey
-    ? (Object.hasOwn(SWITCH_EFFORT_LABELS, effortKey) ? SWITCH_EFFORT_LABELS[effortKey] : undefined) ?? sw.thinking
-    : undefined;
+  const effort = sw.thinking ? formatEffortLabel(sw.thinking) : undefined;
   if (sw.model && effort) return `已切换模型为 ${sw.model} · 思考 ${effort}`;
   if (sw.model) return `已切换模型为 ${sw.model}`;
   if (effort) return `已切换思考等级为 ${effort}`;

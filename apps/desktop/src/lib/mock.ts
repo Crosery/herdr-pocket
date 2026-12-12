@@ -3,6 +3,7 @@ import {
   FILES_LIMITS,
   OPENAI_REALTIME_VOICES,
   clampThinkingLevel,
+  demoCodexModels,
   extractModelExplicitEffort,
   findModelOptionForModel,
   getRewindCapabilityInfo,
@@ -570,7 +571,7 @@ function buildDemoModelsPool(harness: string): AgentModelOption[] {
   return [
     demoModelOpt(harness, "claude-opus-5-5", "Claude Opus 5.5", "anthropic", 200_000, "recent"),
     demoModelOpt(harness, "claude-sonnet-5", "Claude Sonnet 5", "anthropic", 200_000, "recent"),
-    demoModelOpt(harness, "gpt-6.2-astra", "GPT-6.2 Astra", "openai", 1_050_000, "catalog"),
+    ...(hNorm === "codex" ? demoCodexModels() : [demoModelOpt(harness, "gpt-6.2-astra", "GPT-6.2 Astra", "openai", 1_050_000, "catalog")]),
     demoModelOpt(harness, "gemini-2.5-pro", "Gemini 2.5 Pro", "google", 1_048_576, "catalog"),
     demoModelOpt(harness, "gemini-1.5-pro", "Gemini 1.5 Pro", "google", 2_000_000, "catalog"),
     demoModelOpt(harness, "deepseek-reasoner", "DeepSeek Reasoner", "deepseek", 128_000, "catalog"),
@@ -2305,11 +2306,13 @@ export const mockApi = {
         },
         nextModelForInfer,
       );
+      if (cleanThinking === "persistent" && !levels.includes(cleanThinking)) throw new Error("该模型不支持持续模式");
+      const codex = normalizeSwitchHarness(harness) === "codex";
       const clampedThinking =
         levels.length > 0
           ? clampThinkingLevel(
               levels,
-              cleanThinking ?? extractModelExplicitEffort(resolvedModel) ?? demoThinkingByAgent.get(a?.key ?? ""),
+              cleanThinking ?? extractModelExplicitEffort(resolvedModel) ?? (codex && resolvedModel ? "high" : demoThinkingByAgent.get(a?.key ?? "")),
               nextModelForInfer,
             )
           : undefined;
@@ -2321,7 +2324,8 @@ export const mockApi = {
       }
       return {
         ok: true as const,
-        ...(resolvedModel ? { currentModel: resolvedModel } : {}),
+        application: "observed" as const,
+        currentModel: resolvedModel ?? a?.model,
         ...(clampedThinking ? { currentThinking: clampedThinking } : {}),
       };
     }

@@ -25,6 +25,7 @@ import {
   normalizeSwitchHarness,
   parseTerminalModelAndThinking,
   resolveThinkingLevelsForModel,
+  sameModelId,
   stripModelEffortSuffix,
   type Agent,
   type AgentModelOption,
@@ -2073,7 +2074,7 @@ export async function getAgentModels(
           ...(cur.provider ? {} : lItem.provider ? { provider: lItem.provider } : {}),
           ...(cur.contextWindow ? {} : lItem.contextWindow ? { contextWindow: lItem.contextWindow } : {}),
           ...(cur.reasoning !== undefined ? {} : lItem.reasoning !== undefined ? { reasoning: lItem.reasoning } : {}),
-          ...(!cur.thinkingLevels?.length && lItem.thinkingLevels?.length ? { thinkingLevels: lItem.thinkingLevels } : {}),
+          ...(lItem.thinkingLevels?.length ? { reasoning: true, thinkingLevels: lItem.thinkingLevels } : {}),
         };
       } else {
         catIdx.set(lKey, combinedCatalog.length);
@@ -2102,15 +2103,21 @@ export async function getAgentModels(
   const parsedCurrent = rawModel ? splitModelAndEffort(rawModel) : { id: "", effort: undefined };
   let liveModel = parsedCurrent.id || undefined;
   const liveExplicitEffort = rawModel ? extractModelExplicitEffort(rawModel) : undefined;
+  const matchesCurrent = (sourceModel?: string) => hNorm !== "codex" || sameModelId(sourceModel, liveModel);
+  const sessionThinking = matchesCurrent(liveSession.currentModel) ? liveSession.currentThinking : undefined;
   let liveThinking =
     opts.currentThinkingOverride?.trim().toLowerCase() ||
     parsedCurrent.effort ||
-    liveSession.currentThinking ||
-    agent.thinkingLevel?.trim().toLowerCase() ||
+    sessionThinking ||
+    (matchesCurrent(agent.model) ? agent.thinkingLevel?.trim().toLowerCase() : undefined) ||
     liveExplicitEffort ||
     undefined;
 
-  const liveOpt = liveModel ? findCatalogMatch(liveModel, combinedCatalog) : undefined;
+  // Codex lists bare, scoped and speed variants with independent capability sets.
+  const matchAgentModel = (id: string) => hNorm === "codex"
+    ? combinedCatalog[catIdx.get(id.toLowerCase()) ?? -1]
+    : findCatalogMatch(id, combinedCatalog);
+  const liveOpt = liveModel ? matchAgentModel(liveModel) : undefined;
   const liveIsNonReasoning =
     liveOpt?.reasoning === false ||
     (liveOpt !== undefined && liveOpt.thinkingLevels !== undefined && liveOpt.thinkingLevels.length === 0) ||
@@ -2134,7 +2141,7 @@ export async function getAgentModels(
       if (termParsed.currentModel && (!liveModel || preferClaudeLiveScreen)) {
         liveModel = termParsed.currentModel;
       }
-      if (termParsed.currentThinking && (!liveThinking || (preferClaudeLiveScreen && !opts.currentThinkingOverride?.trim()))) {
+      if (termParsed.currentThinking && matchesCurrent(termParsed.currentModel) && (!liveThinking || (preferClaudeLiveScreen && !opts.currentThinkingOverride?.trim()))) {
         liveThinking = termParsed.currentThinking;
       }
     }
@@ -2149,7 +2156,7 @@ export async function getAgentModels(
   let currentThinking =
     liveThinking ||
     (hNorm === "omp" ? ompLocal.defaultThinking : undefined) ||
-    localCfg.thinkingByHarness[hNorm] ||
+    (localCfg.thinkingByHarness[hNorm] !== "persistent" ? localCfg.thinkingByHarness[hNorm] : undefined) ||
     inferred.currentThinking ||
     undefined;
 
@@ -2164,7 +2171,7 @@ export async function getAgentModels(
     if (seen.has(k) || bareAliasesSeen.has(k)) return;
 
     if (preferCatalogUpgrade) {
-      const catMatch = findCatalogMatch(cleanId, combinedCatalog);
+      const catMatch = matchAgentModel(cleanId);
       if (catMatch) {
         const matchKey = catMatch.id.toLowerCase();
         if (seen.has(matchKey)) return;
@@ -2183,7 +2190,7 @@ export async function getAgentModels(
   };
 
   if (currentModel) {
-    const catMatch = findCatalogMatch(currentModel, combinedCatalog);
+    const catMatch = matchAgentModel(currentModel);
     if (catMatch) {
       seen.add(catMatch.id.toLowerCase());
       bareAliasesSeen.add(currentModel.toLowerCase());
@@ -2247,6 +2254,7 @@ export async function getAgentModels(
       harness: agent.harness,
       models: merged,
       currentModel: finalModel,
+      currentThinking: liveThinking,
       modelRoles: hNorm === "omp" ? ompLocal.modelRoles : undefined,
       hasReasoningEvents: opts.hasReasoningEvents,
     },
@@ -2272,11 +2280,12 @@ export async function getAgentModels(
   }
   const explicitLiveThinking =
     opts.currentThinkingOverride?.trim().toLowerCase() ||
-    liveSession.currentThinking?.trim().toLowerCase() ||
+    sessionThinking?.trim().toLowerCase() ||
     undefined;
   if (
     explicitLiveThinking &&
     mergedThinkingLevels.length > 0 &&
+    explicitLiveThinking !== "persistent" &&
     !mergedThinkingLevels.includes(explicitLiveThinking) &&
     /^(?:none|off|minimal|low|medium|high|xhigh|max|ultra|persistent|auto)$/.test(explicitLiveThinking)
   ) {
@@ -2284,6 +2293,7 @@ export async function getAgentModels(
     sortThinkingLevels(mergedThinkingLevels);
   }
   const thinkingLevels = mergedThinkingLevels.length > 0 ? mergedThinkingLevels : undefined;
+  if (hNorm === "codex" && merged[0]?.source === "current") merged[0].thinkingLevels = thinkingLevels;
   currentThinking = thinkingLevels ? clampThinkingLevel(thinkingLevels, currentThinking) : undefined;
 
   return {
@@ -2337,6 +2347,7 @@ export async function setAgentModelAndThinking(
 
   const hNorm = normHarnessKey(agent.harness);
   const home = transport.homeDir ?? homedir();
+  if (rawThinkingLevel === "persistent" && hNorm !== "codex") throw new Error("当前会话不支持持续模式");
 
   if (roleSlot) {
     if (hNorm !== "omp") {
@@ -2431,12 +2442,15 @@ export async function setAgentModelAndThinking(
     const modelAliases: string[] = [];
     if (hNorm === "codex" && targetModelId) {
       const localCodex = readLocalConfiguredDetails(home).models.filter((m) => m.provider === "codex");
-      const found = localCodex.find(
-        (m) => m.id.toLowerCase() === targetModelId.toLowerCase() || m.label.toLowerCase() === targetModelId.toLowerCase(),
-      );
-      if (found) {
-        if (found.label && found.label !== targetModelId) modelAliases.push(found.label);
-        if (found.id && found.id !== targetModelId) modelAliases.push(found.id);
+      const target = stripModelEffortSuffix(targetModelId).toLowerCase();
+      const found = localCodex.find(m => m.id.toLowerCase() === target && m.thinkingLevels !== undefined)
+        ?? localCodex.find(m => m.id.toLowerCase() === target);
+      if (thinkingLevel === "persistent" && (!/(?:^|\/)gpt-/.test(target) ||
+          (found?.thinkingLevels && !found.thinkingLevels.includes(thinkingLevel)))) {
+        throw new Error("该模型不支持持续模式");
+      }
+      if (found?.label && !localCodex.some(m => m.id !== found.id && m.label === found.label)) {
+        modelAliases.push(found.label);
       }
     }
     await sendLine(hNorm === "opencode" ? "/models" : "/model");
@@ -2450,11 +2464,13 @@ export async function setAgentModelAndThinking(
       await chooseVisible("model", targetModelId, readPicker, sendKeys, {
         aliases: modelAliases,
         preferSessionKey: false,
+        exactModel: hNorm === "codex",
       });
     }
     if (hNorm === "codex" || hNorm === "dsh") {
       await chooseVisible("effort", thinkingLevel, readPicker, sendKeys, {
         preferSessionKey: hNorm === "codex",
+        requireSessionKey: hNorm === "codex" && thinkingLevel === "persistent",
       });
     }
     if (hNorm === "factory" && thinkingLevel) for (const cmd of plan.commands) await sendLine(cmd);

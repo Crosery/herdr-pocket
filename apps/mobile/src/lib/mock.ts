@@ -7,6 +7,8 @@ import {
   PUT_LIMITS,
   agentKey,
   canonicalUnifloHarnessId,
+  demoCodexModels,
+  resolveThinkingLevelsForModel,
   getRewindCapabilityInfo,
   pairLink,
   parseConvPos,
@@ -270,7 +272,7 @@ function makeAgents(): Agent[] {
     }),
     ag(HOST_A, "t4m", "omp", "working", "博客平台 登录鉴权重构", "博客平台 / 1", "/Users/me/code/blog-platform", 3 * MIN, { sessionKey: "omp:demo-3", model: "gpt-5.5", turn: 2 }),
     ag(HOST_A, "t4q", "omp", "done", "notes-cli 0.2.8 发布检查", "notes-cli / 1", "/Users/me/code/notes-cli", 25 * MIN, { sessionKey: "omp:demo-4", turn: 6 }),
-    ag(HOST_A, "t52", "codex", "idle", "API 网关用量面板", "api-gateway / 2", "/Users/me/code/api-gateway", 70 * MIN, { turn: 1 }),
+    ag(HOST_A, "t52", "codex", "idle", "API 网关用量面板", "api-gateway / 2", "/Users/me/code/api-gateway", 70 * MIN, { turn: 1, model: "gpt-6.3-astra", thinkingLevel: "high" }),
     // Harnesses without a sticker: bundled glyph (qodercli, kiro-cli), or a mark the computer sends (workbuddy, droid).
     ag(HOST_A, "t5a", "qodercli", "idle", "README 中英对照", "notes-cli / 3", "/Users/me/code/notes-cli", 95 * MIN, { turn: 2 }),
     ag(HOST_A, "t5b", "kiro-cli", "idle", "接口文档补全", "api-gateway / 3", "/Users/me/code/api-gateway", 2 * 3_600_000, { turn: 4 }),
@@ -1260,6 +1262,13 @@ export function mockLink(): Link {
         }
         case "agent.models": {
           const a = agents.find((x) => x.key === p.agent);
+          if (a && canonicalUnifloHarnessId(a.harness) === "codex") {
+            const models = demoCodexModels();
+            const currentModel = a.model ?? models[0]!.id;
+            const thinkingLevels = resolveThinkingLevelsForModel({ harness: a.harness, models, currentModel });
+            return { harness: a.harness, currentModel, currentThinking: a.thinkingLevel ?? "high", models,
+              thinkingLevels, canSwitch: !a.isShell, canSwitchThinking: !a.isShell && thinkingLevels.length > 0 };
+          }
           const cur = a?.model ?? "claude-opus-5-5";
           const pool = [
             { id: "claude-opus-5-5", label: "Claude Opus 5.5", provider: "anthropic", contextWindow: 200_000, reasoning: true, thinkingLevels: ["low", "medium", "high", "xhigh", "max"], source: "recent" as const },
@@ -1279,12 +1288,23 @@ export function mockLink(): Link {
             models: [{ id: cur, label: cur, contextWindow: 200_000, reasoning: true, thinkingLevels: ["low", "medium", "high", "xhigh", "max"], source: "current" as const }, ...pool.filter((x) => x.id !== cur)],
           };
         }
-        case "agent.setModel":
+        case "agent.setModel": {
+          const a = agents.find(x => x.key === p.agent);
+          if (a && canonicalUnifloHarnessId(a.harness) === "codex") {
+            const currentModel = p.modelId ?? a.model ?? demoCodexModels()[0]!.id;
+            const levels = resolveThinkingLevelsForModel({ harness: a.harness, models: demoCodexModels(), currentModel });
+            const currentThinking = p.thinkingLevel ?? (p.modelId ? "high" : a.thinkingLevel);
+            if (currentThinking && !levels.includes(currentThinking)) throw new Error("该模型不支持所选思考等级");
+            agents = agents.map(item => item === a ? { ...item, model: currentModel, thinkingLevel: currentThinking } : item);
+            publish();
+            return { ok: true, application: "observed", currentModel, currentThinking };
+          }
           return {
             ok: true,
             ...(typeof p.modelId === "string" ? { currentModel: p.modelId } : {}),
             ...(typeof p.thinkingLevel === "string" ? { currentThinking: p.thinkingLevel } : {}),
           };
+        }
         case "agent.btw": {
           const a = agents.find((x) => x.key === p.agent);
           const q = typeof p.question === "string" ? p.question.trim() : "";

@@ -7,6 +7,7 @@ import {
   isNonReasoningModelName,
   normalizeSwitchHarness,
   resolveThinkingLevelsForModel,
+  sameModelId,
   stripModelEffortSuffix,
   synthesizeFallbackAgentModels,
   type Agent,
@@ -132,7 +133,7 @@ export function seedModelCatalogCacheForTest(agent: Agent, res: AgentModelsResul
   });
 }
 
-/** Optimistically updates cached model/thinking/role metadata after a user switch. */
+/** Apply confirmed model/thinking/role metadata without carrying opt-in state between models. */
 export function patchCachedAgentModelMeta(
   agentKey: string,
   patch: { currentModel?: string; currentThinking?: string; modelRoles?: Record<string, string> },
@@ -147,7 +148,6 @@ export function patchCachedAgentModelMeta(
     {
       ...entry.res,
       models: Array.isArray(entry.res.models) ? entry.res.models : [],
-      currentModel: nextModel,
       modelRoles: nextRoles,
     },
     nextModel,
@@ -156,7 +156,8 @@ export function patchCachedAgentModelMeta(
     ? clampThinkingLevel(resolvedLevels, patch.currentThinking)
     : clampThinkingLevel(
         resolvedLevels,
-        entry.res.currentThinking,
+        !sameModelId(nextModel, entry.res.currentModel) && entry.res.currentThinking === "persistent"
+          ? undefined : entry.res.currentThinking,
         patch.currentModel,
       );
   entry.res = {
@@ -192,7 +193,7 @@ function normalizeAgentModelsResult(
 
 function applyReasoningEventsFallback(
   res: AgentModelsResult,
-  agent: Pick<Agent, "harness" | "isShell" | "thinkingLevel">,
+  agent: Pick<Agent, "harness" | "isShell" | "model" | "thinkingLevel">,
   hasReasoningEvents?: boolean,
 ): AgentModelsResult {
   const normalized = normalizeAgentModelsResult(res, agent);
@@ -206,7 +207,8 @@ function applyReasoningEventsFallback(
   if (levels.length === 0) return normalized;
   const filledThinking =
     normalized.currentThinking ??
-    (agent.thinkingLevel?.trim() ? clampThinkingLevel(levels, agent.thinkingLevel) : undefined);
+    (agent.thinkingLevel?.trim() && (normalizeSwitchHarness(agent.harness) !== "codex" || sameModelId(agent.model, normalized.currentModel))
+      ? clampThinkingLevel(levels, agent.thinkingLevel) : undefined);
   if (normalized.thinkingLevels?.length) {
     return filledThinking && filledThinking !== normalized.currentThinking
       ? { ...normalized, currentThinking: filledThinking }
@@ -254,13 +256,13 @@ function mergeAgentModelsResults(primary: AgentModelsResult, secondary: AgentMod
                 models,
                 currentModel,
                 modelRoles,
-                thinkingLevels: secondary.thinkingLevels,
+                thinkingLevels: sameModelId(secondary.currentModel, currentModel) ? secondary.thinkingLevels : undefined,
               },
               currentModel,
             );
   const currentThinking = clampThinkingLevel(
     thinkingLevels,
-    primary.currentThinking ?? secondary.currentThinking,
+    primary.currentThinking ?? (secondary.currentModel === currentModel ? secondary.currentThinking : undefined),
   );
   return {
     ...primary,
@@ -292,11 +294,13 @@ function normalizeLocalResultForAgent(
   if (isRemote) {
     // Discard another computer's live state; only reuse its static model catalog.
     const targetClean = agent.model ? stripModelEffortSuffix(agent.model).toLowerCase() : "";
-    const catalogOnlyModels = models.map((m) =>
-      m.source === "current" && (!targetClean || m.id.toLowerCase() !== targetClean)
-        ? { ...m, source: "catalog" as const }
-        : m,
-    );
+    const catalogOnlyModels = models.map((m) => {
+      const item = m.source === "current" && (!targetClean || m.id.toLowerCase() !== targetClean)
+        ? { ...m, source: "catalog" as const } : m;
+      // The local provider cannot attest to a remote computer's long-task capability.
+      return item.thinkingLevels?.includes("persistent")
+        ? { ...item, thinkingLevels: item.thinkingLevels.filter(level => level !== "persistent") } : item;
+    });
     const inferred =
       agent.model || agent.thinkingLevel
         ? inferAgentModelAndThinking(agent.harness, agent.model, { thinkingLevel: agent.thinkingLevel })
@@ -308,6 +312,7 @@ function normalizeLocalResultForAgent(
             harness: agent.harness,
             models: catalogOnlyModels,
             currentModel: nextModel,
+            currentThinking: inferred?.currentThinking,
           },
           nextModel,
         )
@@ -332,7 +337,8 @@ function normalizeLocalResultForAgent(
   }
 
   const nextLevels = raw.thinkingLevels ?? [];
-  const nextThinking = raw.currentThinking ?? (nextLevels.length ? clampThinkingLevel(nextLevels, agent.thinkingLevel, agent.model) : undefined);
+  const useAgentEffort = normalizeSwitchHarness(agent.harness) !== "codex" || sameModelId(agent.model, raw.currentModel);
+  const nextThinking = raw.currentThinking ?? (nextLevels.length && useAgentEffort ? clampThinkingLevel(nextLevels, agent.thinkingLevel, agent.model) : undefined);
   return {
     ...rest,
     models,
@@ -469,6 +475,7 @@ async function enrichResultFromTerminalTail(
     return res;
   }
   return applyTerminalModelFallback(res, harness, screenText, {
+    model: agent.model,
     thinkingLevel: agent.thinkingLevel,
     hasReasoningEvents,
   });
@@ -692,7 +699,7 @@ export async function fetchAgentModelsWithFallback(
   }
   try {
     const result = await task;
-    if (useDefaultDeps) {
+    if (useDefaultDeps && inflightRequests.get(reqKey) === task) {
       modelsCache.set(agent.key, {
         at: Date.now(),
         ttl: !usedTransientLocal && result.models.length > 0 ? CACHE_TTL_MS : TRANSIENT_FALLBACK_TTL_MS,
@@ -704,7 +711,7 @@ export async function fetchAgentModelsWithFallback(
     }
     return result;
   } finally {
-    if (useDefaultDeps) {
+    if (useDefaultDeps && inflightRequests.get(reqKey) === task) {
       inflightRequests.delete(reqKey);
     }
   }
@@ -768,7 +775,8 @@ export function computeAutoAgentModelMeta(
   const inferred = inferAgentModelAndThinking(
     agent.harness,
     !activeFetched && activeOverride?.currentModel ? activeOverride.currentModel : agent.model,
-    { hasReasoningEvents, thinkingLevel: explicitThinkingLevel },
+    { hasReasoningEvents, thinkingLevel: activeOverride?.currentModel && !sameModelId(agent.model, activeOverride.currentModel)
+        ? activeOverride.currentThinking : explicitThinkingLevel },
   );
 
   const currentModel =
@@ -784,10 +792,15 @@ export function computeAutoAgentModelMeta(
     modelRoles,
   });
 
+  const sameModel = sameModelId(agent.model, currentModel);
+  const activeThinking = activeOverride?.currentThinking ||
+    (currentModel === activeFetched?.currentModel ? activeFetched?.currentThinking : undefined) ||
+    (sameModel ? explicitThinkingLevel : undefined);
   const thinkingLevels = activeFetched
     ? resolveThinkingLevelsForModel(
         {
           ...activeFetched,
+          currentThinking: activeThinking,
           harness: activeFetched.harness || agent.harness,
           models: activeFetched.models,
           modelRoles,
@@ -805,9 +818,8 @@ export function computeAutoAgentModelMeta(
         : clampThinkingLevel(
             thinkingLevels,
             activeOverride?.fallbackThinkingCandidate ||
-              activeFetched?.currentThinking ||
-              inferred.currentThinking ||
-              explicitThinkingLevel,
+              activeThinking ||
+              (sameModel ? inferred.currentThinking : undefined),
             activeOverride?.currentModel,
           );
 
@@ -946,7 +958,7 @@ export function useAutoAgentModelMeta(
           baseThinking: agent.thinkingLevel,
           currentModel: nextModel,
           currentThinking: nextThinking,
-          fallbackThinkingCandidate: nextFallbackCandidate,
+          fallbackThinkingCandidate: nextFallbackCandidate === "persistent" ? undefined : nextFallbackCandidate,
           modelRoles: patch.modelRoles
             ? { ...(sameKey ? prev.modelRoles : undefined), ...patch.modelRoles }
             : sameKey

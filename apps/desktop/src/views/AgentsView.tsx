@@ -39,6 +39,8 @@ import {
   mergeLiteUsageReport,
   applyRows,
   buildHarnessSwitchCommands,
+  formatEffortLabel,
+  isModelSwitchConfirmed,
   normalizeSwitchHarness,
   parseModelSwitchText,
   pickInlineQuotaSummary,
@@ -108,7 +110,7 @@ import { FolderExplorerModal, normalizeFolderKey } from "../components/FolderExp
 import { VendorAvatar, XiaoyangOrb, statusTone } from "../components/MascotAndVendor";
 import { AskQuestionDeck } from "../components/AskQuestionDeck";
 import { ModelBrandIcon } from "../components/ModelBrandIcon";
-import { ModelSwitchDropdown, formatEffortLabel } from "../components/ModelSwitchDropdown";
+import { ModelSwitchDropdown } from "../components/ModelSwitchDropdown";
 import { SlashCommandPopup } from "../components/SlashCommandPopup";
 import { RewindModal, extractRewindTurnsFromEvents } from "../components/RewindModal";
 import {
@@ -1049,6 +1051,8 @@ export const AgentDetailPanel = memo(function AgentDetailPanel({
     }
     return modelMeta.thinkingLevels ?? [];
   }, [agent.isShell, modelMeta.canSwitchThinking, modelMeta.thinkingLevels]);
+  const modelSwitchSeq = useRef(0);
+  useEffect(() => () => { modelSwitchSeq.current++; }, [agent.key, agent.sessionKey, agent.programPid]);
   const applyModelMetaOverride = modelMeta.applyOverride;
   const clearModelMetaOverride = modelMeta.clearOverride;
   const [btwTurnsByAgent, setBtwTurnsByAgent] = useState<Record<string, BtwTurn[]>>({});
@@ -3487,9 +3491,11 @@ export const AgentDetailPanel = memo(function AgentDetailPanel({
           : `思考等级 ${formatEffortLabel(thinkingLevel)}`;
 
       const plan = buildHarnessSwitchCommands(agent.harness, { modelId, thinkingLevel });
+      const codex = normalizeSwitchHarness(agent.harness) === "codex";
       if (isTurnBusy) {
-        schedulePendingModelSwitch(agent, { modelId, thinkingLevel, label: labelDesc });
-        toast(`本轮结束后将自动切换为 ${labelDesc}`);
+        const queued = schedulePendingModelSwitch(agent, { modelId, thinkingLevel, label: labelDesc }, modelMeta);
+        if (queued) toast(`本轮结束后将自动切换为 ${queued.label}`);
+        else if (thinkingLevel === "persistent") toast("待切换的模型不支持持续模式", true);
         return;
       }
 
@@ -3501,6 +3507,7 @@ export const AgentDetailPanel = memo(function AgentDetailPanel({
         hasModel: Boolean(modelId),
         hasThinking: Boolean(thinkingLevel),
       });
+      const seq = ++modelSwitchSeq.current;
       setSending(true);
       try {
         const res = await rpcCall(agent.deviceId, "agent.setModel", {
@@ -3508,6 +3515,12 @@ export const AgentDetailPanel = memo(function AgentDetailPanel({
           ...(modelId ? { modelId } : {}),
           ...(thinkingLevel ? { thinkingLevel } : {}),
         });
+        if (seq !== modelSwitchSeq.current) return;
+        if (codex && !isModelSwitchConfirmed({ modelId: modelId ?? modelMeta.currentModel, thinkingLevel }, res)) {
+          modelMeta.refresh();
+          toast("已提交，等待终端确认");
+          return;
+        }
         if (res.currentModel || res.currentThinking) {
           applyModelMetaOverride({
             ...(res.currentModel ? { currentModel: res.currentModel } : {}),
@@ -3517,8 +3530,9 @@ export const AgentDetailPanel = memo(function AgentDetailPanel({
           clearModelMetaOverride();
         }
         modelMeta.refresh();
-        toast(res.note || `已切换：${labelDesc}`);
+        toast(codex ? `已切换：${labelDesc}` : res.note || `已切换：${labelDesc}`);
       } catch (e) {
+        if (seq !== modelSwitchSeq.current) return;
         const err = e as { code?: string; message?: string };
         const rpcUnsupported = err?.code === "unsupported";
         if (rpcUnsupported && plan.commands.length > 0) {
@@ -3538,7 +3552,7 @@ export const AgentDetailPanel = memo(function AgentDetailPanel({
           toast(err?.message || "切换失败", true);
         }
       } finally {
-        setSending(false);
+        if (seq === modelSwitchSeq.current) setSending(false);
       }
     },
     [agent, applyModelMetaOverride, clearModelMetaOverride, isTurnBusy, modelMeta, toast],
@@ -6417,7 +6431,7 @@ export const AgentDetailPanel = memo(function AgentDetailPanel({
                     {focused ? <SpatialHint shortcut="openModelPicker" corner="top" /> : null}
                   </button>
                   {effectiveThinkingLevels.length > 0 ? (() => {
-                    const displayThinking = modelMeta.currentThinking || agent.thinkingLevel;
+                    const displayThinking = modelMeta.currentThinking;
                     return (
                       <button
                         ref={effortBtnRef}
@@ -6436,7 +6450,7 @@ export const AgentDetailPanel = memo(function AgentDetailPanel({
                           {displayThinking ? (
                             <>
                               <span className="composer-effort-prefix">思考 · </span>
-                              {formatEffortLabel(displayThinking)}
+                              {formatEffortLabel(displayThinking, true)}
                             </>
                           ) : (
                             "思考等级"
@@ -6614,7 +6628,7 @@ export const AgentDetailPanel = memo(function AgentDetailPanel({
         anchorRef={modelMenuMode === "thinking" ? effortBtnRef : modelBtnRef}
         fallbackAnchorRef={composerCardRef}
         currentModelHint={modelMeta.currentModel || agent.model}
-        currentThinkingHint={modelMeta.currentThinking || agent.thinkingLevel}
+        currentThinkingHint={modelMeta.currentThinking}
         hasReasoningEvents={hasReasoningEvents}
         initialOmpTab={modelMenuOmpTab}
         onSelectModel={applyModelSwitch}

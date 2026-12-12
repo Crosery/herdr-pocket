@@ -163,6 +163,7 @@ pub fn strip_model_effort_suffix(raw: &str) -> (String, Option<String>) {
                 | "xhigh"
                 | "max"
                 | "ultra"
+                | "persistent"
                 | "auto"
                 | "default"
         );
@@ -396,6 +397,7 @@ fn effort_rank(level: &str) -> Option<i32> {
         "xhigh" | "rush" => Some(5),
         "max" => Some(6),
         "ultra" => Some(7),
+        "persistent" => Some(8),
         _ => None,
     }
 }
@@ -406,7 +408,7 @@ pub fn clamp_thinking_level(levels: &[String], candidate: Option<&str>) -> Optio
     }
     let clean = candidate.map(|s| s.trim().to_ascii_lowercase()).filter(|s| !s.is_empty());
     let Some(c) = clean else {
-        return if levels.len() == 1 {
+        return if levels.len() == 1 && !levels[0].eq_ignore_ascii_case("persistent") {
             Some(levels[0].clone())
         } else {
             None
@@ -415,18 +417,26 @@ pub fn clamp_thinking_level(levels: &[String], candidate: Option<&str>) -> Optio
     if let Some(exact) = levels.iter().find(|l| l.eq_ignore_ascii_case(&c)) {
         return Some(exact.clone());
     }
+    // Long-running mode requires an exact selection in both directions.
+    if c == "persistent" {
+        return None;
+    }
+    let first = levels.iter().position(|lvl| !lvl.eq_ignore_ascii_case("persistent"))?;
     let Some(target_rank) = effort_rank(&c) else {
         for pref in ["medium", "high", "low"] {
             if let Some(hit) = levels.iter().find(|l| l.eq_ignore_ascii_case(pref)) {
                 return Some(hit.clone());
             }
         }
-        return Some(levels[0].clone());
+        return Some(levels[first].clone());
     };
-    let mut best_idx = 0usize;
+    let mut best_idx = first;
     let mut best_dist = i32::MAX;
     let mut best_rank = -1i32;
     for (i, lvl) in levels.iter().enumerate() {
+        if lvl.eq_ignore_ascii_case("persistent") {
+            continue;
+        }
         let Some(r) = effort_rank(&lvl.to_ascii_lowercase()) else {
             continue;
         };
@@ -2205,6 +2215,51 @@ struct LocalConfigured {
     thinking_by_harness: HashMap<String, String>,
 }
 
+// Only load the configured catalog on the local Codex fallback path. Read the
+// explicit catalog first so a stale models_cache cannot override an exact slug.
+fn codex_catalog(home: &Path) -> Vec<ModelOption> {
+    let dir = home.join(".codex");
+    let configured = fs::read_to_string(dir.join("config.toml"))
+        .ok()
+        .and_then(|raw| read_toml_quoted_value(&raw, "model_catalog_json"))
+        .map(|path| match path.strip_prefix("~/") {
+            Some(relative) => home.join(relative),
+            None => PathBuf::from(path),
+        });
+    let mut seen = HashSet::new();
+    let mut models = Vec::new();
+    for path in configured.into_iter().chain([dir.join("models_cache.json")]) {
+        let Some(json) = fs::read(path).ok().and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok()) else {
+            continue;
+        };
+        for model in json["models"].as_array().into_iter().flatten() {
+            let Some(id) = model["slug"].as_str().map(str::trim) else { continue };
+            if id.is_empty() || !seen.insert(id.to_ascii_lowercase()) {
+                continue;
+            }
+            let mut levels = Vec::new();
+            for level in model["supported_reasoning_levels"].as_array().into_iter().flatten() {
+                let Some(name) = level["effort"].as_str() else { continue };
+                let name = name.trim().to_ascii_lowercase();
+                if !name.is_empty() && !levels.contains(&name) {
+                    levels.push(name);
+                }
+            }
+            models.push(ModelOption {
+                id: id.to_string(),
+                label: model["display_name"].as_str().unwrap_or(id).to_string(),
+                provider: Some("codex".into()),
+                context_window: None,
+                reasoning: (!levels.is_empty()).then_some(true),
+                thinking_levels: (!levels.is_empty()).then_some(levels),
+                effort_model_map: None,
+                source: "catalog",
+            });
+        }
+    }
+    models
+}
+
 fn read_local_configured(home: &Path) -> LocalConfigured {
     let mut out = Vec::new();
     let mut thinking_by_harness = HashMap::new();
@@ -2709,6 +2764,8 @@ pub fn build_local_agent_models_with_catalog(
     };
     let cli_catalog = if let Some(over) = cli_override {
         over
+    } else if h_norm == "codex" {
+        home.map(codex_catalog).unwrap_or_default()
     } else if use_cli {
         match h_norm.as_str() {
             "omp" => {
@@ -2782,7 +2839,7 @@ pub fn build_local_agent_models_with_catalog(
                 None
             }
         })
-        .or_else(|| local_cfg.thinking_by_harness.get(&h_norm).cloned())
+        .or_else(|| local_cfg.thinking_by_harness.get(&h_norm).filter(|s| s.as_str() != "persistent").cloned())
         .or_else(|| effective_model.as_deref().and_then(infer_hyphen_effort));
 
     let raw_had_explicit_thinking: HashSet<String> = yml_catalog
@@ -2848,7 +2905,12 @@ pub fn build_local_agent_models_with_catalog(
     let mut aliases: HashSet<String> = HashSet::new();
 
     if let Some(ref cur_m) = effective_model {
-        if let Some(cat_hit) = find_catalog_match(cur_m, &combined_catalog) {
+        let matched = if h_norm == "codex" {
+            combined_catalog.iter().find(|model| model.id.eq_ignore_ascii_case(cur_m))
+        } else {
+            find_catalog_match(cur_m, &combined_catalog)
+        };
+        if let Some(cat_hit) = matched {
             seen.insert(cat_hit.id.to_ascii_lowercase());
             aliases.insert(cur_m.to_ascii_lowercase());
             let mut cur = cat_hit.clone();
@@ -2951,6 +3013,15 @@ pub fn build_local_agent_models_with_catalog(
         }
     }
 
+    if h_norm == "codex" && effective_thinking.as_deref() == Some("persistent") {
+        if let Some(current) = merged.first_mut().filter(|m| m.source == "current") {
+            if let Some(levels) = &mut current.thinking_levels {
+                if !levels.iter().any(|v| v == "persistent") {
+                    levels.push("persistent".into());
+                }
+            }
+        }
+    }
     let current_opt = merged.first().filter(|m| m.source == "current");
     let final_model = current_opt
         .map(|m| m.id.clone())
@@ -3083,6 +3154,28 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();
         dir
+    }
+
+    #[test]
+    fn codex_persistent_is_exact_and_session_scoped() {
+        let home = make_temp_dir("codex-effort");
+        let dir = home.join(".codex");
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join("config.toml"), "model = 'demo/gpt-6.3-astra'\nmodel_catalog_json = '~/.codex/fixture.json'\n").unwrap();
+        fs::write(dir.join("fixture.json"), r#"{"models":[
+            {"slug":"demo/gpt-6.3-astra","supported_reasoning_levels":[{"effort":"high"},{"effort":"persistent"}]},
+            {"slug":"demo/gpt-6.3-astra-fast","supported_reasoning_levels":[{"effort":"high"},{"effort":"max"}]}
+        ]}"#).unwrap();
+        let read = |id: &str| build_local_agent_models_with("codex", Some(id), None, Some(&home), false);
+        let current = read("demo/gpt-6.3-astra:persistent");
+        assert_eq!(current["currentThinking"], "persistent");
+        assert_eq!(current["thinkingLevels"], serde_json::json!(["high", "persistent"]));
+        assert_eq!(read("demo/gpt-6.3-astra-fast")["thinkingLevels"], serde_json::json!(["high", "max"]));
+        assert_eq!(read("other/gpt-6.3-astra")["currentModel"], "other/gpt-6.3-astra");
+        assert_eq!(read("gpt-6.3-astra:persistent")["currentThinking"], "persistent");
+        assert!(clamp_thinking_level(&["max".into()], Some("persistent")).is_none());
+        assert!(clamp_thinking_level(&["persistent".into()], Some("high")).is_none());
+        fs::remove_dir_all(home).unwrap();
     }
 
     #[test]

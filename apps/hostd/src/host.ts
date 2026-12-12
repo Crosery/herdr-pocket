@@ -4892,7 +4892,11 @@ export class Host {
       if (parsedSlash?.command === "/model" && parsedSlash.hasArgs && !/[\r\n]/.test(p.text)) {
         const modelId = normalizeSwitchHarness(a.harness) === "gemini" ? parsedSlash.args.replace(/^set\s+/i, "") : parsedSlash.args;
         if (!/\s/.test(modelId) && !modelId.startsWith("-")) {
-          const result = await this.handlers["agent.setModel"]({ agent: a.key, modelId }, from);
+          const choice = normalizeSwitchHarness(a.harness) === "codex" ? parseModelSwitchText(p.text.trim()) : null;
+          const result = await this.handlers["agent.setModel"]({
+            agent: a.key,
+            ...(choice?.thinking ? { thinkingLevel: choice.thinking, modelId: choice.model } : { modelId }),
+          }, from);
           return { ok: true as const, agentStatus: status, waiting: false, ...causalWatermark, commandCapture: { command: p.text, output: result.note } };
         }
       }
@@ -5966,7 +5970,9 @@ export class Host {
         if (binding(this.resolve(p.agent)) !== binding(a)) throw new RpcFailure("not_found", "会话已更换");
         const version = this.observedModels.version(a);
         const rawObserved = parseTerminalModelAndThinking(a.harness, await this.readModelText(a).catch(() => ""));
+        const codex = normalizeSwitchHarness(current.harness) === "codex";
         const observed = reconcilePostSwitchObservedModel({
+          exactProvider: codex,
           observed: rawObserved,
           requestedModel: p.modelId,
           requestedThinking: p.thinkingLevel,
@@ -5976,7 +5982,9 @@ export class Host {
         if (binding(this.resolve(p.agent)) !== binding(a)) throw new RpcFailure("not_found", "会话已更换");
         if ((observed.currentModel || observed.currentThinking) && this.observedModels.observe(a, observed, version)) this.publishNow();
         const active = this.resolve(p.agent);
-        const matched = (!p.modelId || active.model === p.modelId) && (!p.thinkingLevel || active.thinkingLevel === p.thinkingLevel);
+        const matched = (!p.modelId || active.model === p.modelId) && (!p.thinkingLevel || active.thinkingLevel === p.thinkingLevel) &&
+          (!codex || (Boolean(rawObserved.currentModel) && observed.currentModel === active.model &&
+            (!p.thinkingLevel || observed.currentThinking === p.thinkingLevel)));
         return {
           ok: true as const, application: submitted.modelRoles ? "configured" as const : matched ? "observed" as const : "submitted" as const, currentModel: active.model, currentThinking: active.thinkingLevel, ...(submitted.modelRoles ? { modelRoles: submitted.modelRoles } : {}),
           note: submitted.note ?? "命令已提交；当前模型以终端或会话的实际回报为准"

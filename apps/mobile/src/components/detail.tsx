@@ -21,6 +21,8 @@ import {
   fmtLatencyClean,
   fmtPctClean,
   formatOutputRate,
+  formatEffortLabel,
+  isModelSwitchConfirmed,
   createUsageRequests,
   mergeLiteUsageReport,
   sessionTotals,
@@ -34,6 +36,7 @@ import {
   inferAgentModelAndThinking,
   isNonReasoningModelName,
   normalizeSwitchHarness,
+  sameModelId,
   parseModelSwitchText,
   parseQuickResumeCommand,
   parseQuickRewindCommand,
@@ -110,6 +113,22 @@ import { filterMobileTerminalQueuedItems, inferMobileFallbackContextLimit, type 
 import { MobileLightboxModal, type MobileLightboxItem } from "./MobileLightboxModal";
 import { ModelBrandIcon } from "./ModelBrandIcon";
 
+import { usePalette } from "../theme/theme";
+import { agentStatusLabel, fonts, radius, space, statusColors, type Palette } from "../theme/tokens";
+import {
+  type MobileModelSwitchGuard,
+  isEquivalentMobileModel,
+  preserveMobileProviderQualifiedModel,
+  reconcileMobilePostSwitchModel,
+  reconcileMobileGuardOnAgentUpdate,
+  mergeFetchedModelDataWithGuard,
+} from "../lib/mobileModelSelection";
+import { computeComposerBarMetrics, computePopupMaxHeight, horizontalPad, MOBILE_ACTION_SIZE, quotaResetLabel, usageCardMaxHeight } from "../lib/layoutMetrics";
+import { bumpKeyboardShowSeq, useKeyboardState } from "../lib/useKeyboardState";
+import { TermKeyboard } from "./TermKeyboard";
+import { EmptyState, IconTile, PocketToast, SendPill } from "./ui";
+import { PocketActionSheet, PocketButton, PocketCheck, PocketChip, PocketDialog, PocketProgress, PocketSearch, PocketSheet, PocketSpinner, RowAction, type PocketIcon, type SheetAction } from "./pocket";
+
 function mobileSlashGlyph(kind: SlashIconKind): keyof typeof MaterialCommunityIcons.glyphMap {
   switch (kind) {
     case "usage":
@@ -173,13 +192,7 @@ function mobileSlashGlyph(kind: SlashIconKind): keyof typeof MaterialCommunityIc
       return "tune-variant";
   }
 }
-import { usePalette } from "../theme/theme";
-import { agentStatusLabel, fonts, radius, space, statusColors, type Palette } from "../theme/tokens";
-import { computeComposerBarMetrics, computePopupMaxHeight, horizontalPad, MOBILE_ACTION_SIZE, quotaResetLabel, usageCardMaxHeight } from "../lib/layoutMetrics";
-import { bumpKeyboardShowSeq, useKeyboardState } from "../lib/useKeyboardState";
-import { TermKeyboard } from "./TermKeyboard";
-import { EmptyState, IconTile, PocketToast, SendPill } from "./ui";
-import { PocketActionSheet, PocketButton, PocketCheck, PocketChip, PocketDialog, PocketProgress, PocketSearch, PocketSheet, PocketSpinner, RowAction, type PocketIcon, type SheetAction } from "./pocket";
+
 
 // ---------------------------------------------------------------------------
 // Terminal
@@ -212,282 +225,6 @@ const CHAT_QUOTA_COMPACT_MIN_WIDTH = 390;
 const QUOTA_HEALTH_OK_MIN_PCT = 50;
 const QUOTA_HEALTH_WARN_MIN_PCT = DEFAULT_QUOTA_WARN_REMAINING_PCT;
 const QUOTA_PCT_MAX = 100;
-
-interface MobileModelSwitchGuard {
-  key: string;
-  baseModel?: string;
-  baseThinking?: string;
-  requestedModel?: string;
-  requestedThinking?: string;
-  currentModel?: string;
-  currentThinking?: string;
-}
-
-function mobileModelLeafId(id: string): string {
-  const clean = stripModelEffortSuffix(id);
-  const idx = clean.lastIndexOf("/");
-  return idx >= 0 ? clean.slice(idx + 1) : clean;
-}
-
-function mobileModelProviderPrefix(id: string | undefined): string | undefined {
-  if (!id) return undefined;
-  const clean = stripModelEffortSuffix(id);
-  const idx = clean.lastIndexOf("/");
-  return idx > 0 ? clean.slice(0, idx).toLowerCase() : undefined;
-}
-
-function isSameMobileModelLeaf(a: string | undefined, b: string | undefined): boolean {
-  if (!a || !b) return false;
-  const la = mobileModelLeafId(a).toLowerCase();
-  const lb = mobileModelLeafId(b).toLowerCase();
-  return Boolean(la) && la === lb;
-}
-
-function isEquivalentMobileModel(a: string | undefined, b: string | undefined): boolean {
-  if (!a || !b) return false;
-  const ca = stripModelEffortSuffix(a).toLowerCase();
-  const cb = stripModelEffortSuffix(b).toLowerCase();
-  if (!ca || !cb) return false;
-  if (ca === cb) return true;
-  if (!isSameMobileModelLeaf(ca, cb)) return false;
-  // Bare vs provider-qualified echoes refer to the same underlying model;
-  // two distinct explicit providers (`provA/slug` vs `provB/slug`) do NOT.
-  return !ca.includes("/") || !cb.includes("/");
-}
-
-function preserveMobileProviderQualifiedModel(
-  incoming: string | undefined,
-  existing: string | undefined,
-): string | undefined {
-  if (!incoming) return existing;
-  if (!existing) return incoming;
-  if (!incoming.includes("/") && existing.includes("/") && isSameMobileModelLeaf(incoming, existing)) {
-    return existing;
-  }
-  return incoming;
-}
-
-function reconcileMobilePostSwitchModel(opts: {
-  observedModel?: string;
-  observedThinking?: string;
-  requestedModel?: string;
-  requestedThinking?: string;
-  previousModel?: string;
-  previousThinking?: string;
-}): {
-  currentModel?: string;
-  currentThinking?: string;
-  isStaleModel: boolean;
-  isStaleThinking: boolean;
-} {
-  const { observedModel, observedThinking, requestedModel, requestedThinking, previousModel, previousThinking } = opts;
-  const observedWasBare = Boolean(observedModel && !observedModel.includes("/"));
-  let currentModel = preserveMobileProviderQualifiedModel(observedModel, requestedModel);
-  let currentThinking = observedThinking?.trim() || undefined;
-  let isStaleModel = false;
-  let isStaleThinking = false;
-
-  const reqClean = requestedModel ? stripModelEffortSuffix(requestedModel).toLowerCase() : "";
-  const prevClean = previousModel ? stripModelEffortSuffix(previousModel).toLowerCase() : "";
-  const curClean = currentModel ? stripModelEffortSuffix(currentModel).toLowerCase() : "";
-  const reqProv = mobileModelProviderPrefix(requestedModel);
-  const prevProv = mobileModelProviderPrefix(previousModel);
-
-  const requestedDifferentLeaf = Boolean(
-    requestedModel && previousModel && reqClean !== prevClean && !isSameMobileModelLeaf(requestedModel, previousModel),
-  );
-  const isPureProviderSwitch = Boolean(
-    reqProv && prevProv && reqProv !== prevProv && isSameMobileModelLeaf(requestedModel, previousModel),
-  );
-  const requestedDifferentModel = requestedDifferentLeaf || isPureProviderSwitch;
-
-  const observedStillPreviousModel =
-    Boolean(currentModel) &&
-    ((requestedDifferentLeaf && (curClean === prevClean || isSameMobileModelLeaf(currentModel, previousModel))) ||
-      (isPureProviderSwitch && curClean === prevClean));
-
-  const stalePreviousThinking =
-    Boolean(requestedThinking) &&
-    Boolean(previousThinking) &&
-    requestedThinking!.toLowerCase() !== previousThinking!.toLowerCase() &&
-    currentThinking?.toLowerCase() === previousThinking!.toLowerCase();
-
-  if (observedStillPreviousModel) {
-    currentModel = undefined;
-    isStaleModel = true;
-    if (stalePreviousThinking) {
-      currentThinking = undefined;
-      isStaleThinking = true;
-    }
-  } else if ((!requestedDifferentModel || (isPureProviderSwitch && observedWasBare)) && stalePreviousThinking) {
-    currentThinking = undefined;
-    isStaleThinking = true;
-  }
-
-  return {
-    ...(currentModel ? { currentModel } : {}),
-    ...(currentThinking ? { currentThinking } : {}),
-    isStaleModel,
-    isStaleThinking,
-  };
-}
-
-function reconcileMobileGuardOnAgentUpdate(
-  prev: MobileModelSwitchGuard | null,
-  agent: Pick<Agent, "key" | "model" | "thinkingLevel">,
-): MobileModelSwitchGuard | null {
-  if (!prev || prev.key !== agent.key) return null;
-
-  let nextBaseModel = prev.baseModel;
-  let nextRequestedModel = prev.requestedModel;
-  let nextCurrentModel = prev.currentModel;
-  let nextBaseThinking = prev.baseThinking;
-  let nextRequestedThinking = prev.requestedThinking;
-  let nextCurrentThinking = prev.currentThinking;
-  let modelExternallyChanged = false;
-
-  const incomingModel = agent.model?.trim() || undefined;
-  if (incomingModel && prev.currentModel) {
-    const reqProv = mobileModelProviderPrefix(prev.requestedModel ?? prev.currentModel);
-    const baseProv = mobileModelProviderPrefix(prev.baseModel);
-    const isPureProviderSwitch = Boolean(
-      reqProv &&
-        baseProv &&
-        reqProv !== baseProv &&
-        isSameMobileModelLeaf(prev.requestedModel ?? prev.currentModel, prev.baseModel),
-    );
-    const incomingStillBase = Boolean(
-      prev.baseModel &&
-        (isPureProviderSwitch
-          ? stripModelEffortSuffix(incomingModel).toLowerCase() === stripModelEffortSuffix(prev.baseModel).toLowerCase()
-          : isEquivalentMobileModel(incomingModel, prev.baseModel)),
-    );
-    if (!incomingStillBase) {
-      const bareMatchesQualifiedTarget =
-        !incomingModel.includes("/") &&
-        prev.currentModel.includes("/") &&
-        isSameMobileModelLeaf(incomingModel, prev.currentModel);
-      if (bareMatchesQualifiedTarget) {
-        // Host confirmed the leaf model without provider prefix: preserve provider-qualified override
-        // while advancing baseModel so a subsequent genuine terminal switch back is never ignored.
-        nextBaseModel = incomingModel;
-        nextRequestedModel = undefined;
-      } else {
-        const matchesTarget = isEquivalentMobileModel(incomingModel, prev.currentModel);
-        if (!matchesTarget) modelExternallyChanged = true;
-        nextCurrentModel = undefined;
-        nextRequestedModel = undefined;
-      }
-    }
-  } else if (incomingModel && !prev.currentModel && prev.baseModel && !isEquivalentMobileModel(incomingModel, prev.baseModel)) {
-    modelExternallyChanged = true;
-  }
-
-  const incomingThinking = agent.thinkingLevel?.trim().toLowerCase() || undefined;
-  const baseThinkingLow = prev.baseThinking?.trim().toLowerCase() || undefined;
-  const reqThinkingLow = prev.requestedThinking?.trim().toLowerCase() || undefined;
-  if (modelExternallyChanged) {
-    nextCurrentThinking = undefined;
-    nextRequestedThinking = undefined;
-  } else if (incomingThinking && prev.currentThinking) {
-    if (reqThinkingLow && incomingThinking === reqThinkingLow) {
-      nextCurrentThinking = undefined;
-      nextRequestedThinking = undefined;
-      nextBaseThinking = agent.thinkingLevel;
-    } else if (!baseThinkingLow || incomingThinking !== baseThinkingLow) {
-      nextCurrentThinking = undefined;
-      nextRequestedThinking = undefined;
-    }
-  }
-
-  if (!nextCurrentModel && !nextCurrentThinking) return null;
-  if (
-    nextBaseModel === prev.baseModel &&
-    nextRequestedModel === prev.requestedModel &&
-    nextCurrentModel === prev.currentModel &&
-    nextBaseThinking === prev.baseThinking &&
-    nextRequestedThinking === prev.requestedThinking &&
-    nextCurrentThinking === prev.currentThinking
-  ) {
-    return prev;
-  }
-  return {
-    key: prev.key,
-    baseModel: nextBaseModel,
-    baseThinking: nextBaseThinking,
-    requestedModel: nextRequestedModel,
-    requestedThinking: nextRequestedThinking,
-    currentModel: nextCurrentModel,
-    currentThinking: nextCurrentThinking,
-  };
-}
-
-function mergeFetchedModelDataWithGuard(
-  cur: AgentModelsResult | null,
-  res: AgentModelsResult,
-  guard: MobileModelSwitchGuard | null,
-  harness: string,
-  hasReasoningEvents: boolean,
-): AgentModelsResult {
-  const prevModel = cur?.currentModel;
-  let nextModel: string | undefined;
-  let nextThinking: string | undefined = res.currentThinking;
-
-  if (guard) {
-    const targetModel = guard.requestedModel ?? guard.currentModel;
-    const targetThinking = guard.requestedThinking ?? guard.currentThinking;
-    const reconciled = reconcileMobilePostSwitchModel({
-      observedModel: res.currentModel,
-      observedThinking: res.currentThinking,
-      requestedModel: targetModel,
-      requestedThinking: targetThinking,
-      previousModel: guard.baseModel,
-      previousThinking: guard.baseThinking,
-    });
-    nextModel = reconciled.isStaleModel
-      ? (guard.currentModel ?? prevModel)
-      : preserveMobileProviderQualifiedModel(reconciled.currentModel, guard.currentModel ?? prevModel);
-    if (reconciled.isStaleThinking) {
-      nextThinking = guard.currentThinking;
-    } else if (!reconciled.currentThinking && guard.currentThinking) {
-      nextThinking = guard.currentThinking;
-    } else {
-      nextThinking = reconciled.currentThinking;
-    }
-  } else {
-    nextModel = preserveMobileProviderQualifiedModel(res.currentModel, prevModel);
-  }
-
-  if (nextModel === res.currentModel && nextThinking === res.currentThinking) {
-    return res;
-  }
-
-  const nextLevels =
-    nextModel && nextModel !== res.currentModel
-      ? resolveThinkingLevelsForModel(
-          {
-            ...res,
-            harness: res.harness || harness,
-            models: Array.isArray(res.models) ? res.models : [],
-            currentModel: nextModel,
-            hasReasoningEvents,
-          },
-          nextModel,
-        )
-      : res.thinkingLevels;
-
-  return {
-    ...res,
-    ...(nextModel ? { currentModel: nextModel } : {}),
-    ...(nextThinking !== undefined ? { currentThinking: nextThinking } : { currentThinking: undefined }),
-    ...(nextLevels !== res.thinkingLevels
-      ? {
-          thinkingLevels: nextLevels && nextLevels.length > 0 ? nextLevels : undefined,
-          canSwitchThinking: Boolean(nextLevels && nextLevels.length > 0) ? res.canSwitch : false,
-        }
-      : {}),
-  };
-}
 
 interface MobileBtwCard {
   id: string;
@@ -2141,27 +1878,39 @@ export function Composer({
     setShowUsageDetails(false);
     setUsageError(null);
     setQuotaTab("");
-    setModelOpen(false);
-    setModelData(null);
-    setModelError(null);
-    setModelFilter("");
-    modelSwitchSeqRef.current += 1;
-    setModelSwitchGuard(null);
-    setOmpTab("session");
-    setEditingRole(null);
     return () => {
       unsub();
     };
   }, [agent.key]);
 
+  // Rebinding the same pane must discard its picker before paint without
+  // resetting the user's draft. Block callbacks still owned by the old binding.
+  const [modelBinding, setModelBinding] = useState(() => ({ key: agent.key, session: agent.sessionKey, pid: agent.programPid }));
+  if (modelBinding.key !== agent.key || modelBinding.session !== agent.sessionKey || modelBinding.pid !== agent.programPid) {
+    setModelBinding({ key: agent.key, session: agent.sessionKey, pid: agent.programPid });
+    setModelOpen(false);
+    setModelData(null);
+    setModelError(null);
+    setModelLoading(false);
+    setModelFilter("");
+    setModelSwitchGuard(null);
+    setOmpTab("session");
+    setEditingRole(null);
+  }
+  useEffect(() => () => { modelSwitchSeqRef.current += 1; }, [modelBinding]);
+
+  const { key: modelKey, model: reportedModel, thinkingLevel: reportedEffort, harness: modelHarness } = agent;
   useEffect(() => {
-    setModelSwitchGuard((prev) => reconcileMobileGuardOnAgentUpdate(prev, agent));
-  }, [agent.key, agent.model, agent.thinkingLevel]);
+    setModelSwitchGuard((prev) => reconcileMobileGuardOnAgentUpdate(prev, {
+      key: modelKey, model: reportedModel, thinkingLevel: reportedEffort, harness: modelHarness,
+    }));
+  }, [modelKey, reportedModel, reportedEffort, modelHarness]);
   const termKeys = useSettings((x) => x.termKeys);
   const keys = useMemo(() => visibleTermKeys(normalizeTermKeyLayout(termKeys)), [termKeys]);
   const online = useLive((s) => s.devices[agent.deviceId]?.online ?? false);
   const allAgentsByHost = useLive((s) => s.agents);
   const isOmp = !agent.isShell && normalizeSwitchHarness(agent.harness) === "omp";
+  const isCodex = normalizeSwitchHarness(agent.harness) === "codex";
   const effectiveHasReasoning = useMemo(() => {
     if (hasReasoningEvents !== undefined) return hasReasoningEvents;
     const queries = qc.getQueriesData<{ events?: Array<{ kind?: string }> }>({
@@ -2220,12 +1969,16 @@ export function Composer({
       }),
     [modelData?.models, modelData?.modelRoles, agent.harness, resolvedLookupModel],
   );
+  const liveThinking = thinkingOverride ||
+    (modelData?.currentModel === effectiveCurrentModel ? modelData?.currentThinking : undefined) ||
+    (stripModelEffortSuffix(agent.model) === effectiveCurrentModel ? agent.thinkingLevel || inferredMeta.currentThinking : undefined);
   const effectiveThinkingLevels = useMemo(() => {
     if (agent.isShell) return [];
     if (modelData) {
       return resolveThinkingLevelsForModel(
         {
           ...modelData,
+          currentThinking: liveThinking,
           harness: modelData.harness || agent.harness,
           models: Array.isArray(modelData.models) ? modelData.models : [],
           hasReasoningEvents: effectiveHasReasoning,
@@ -2234,14 +1987,14 @@ export function Composer({
       );
     }
     return inferredMeta.thinkingLevels ?? [];
-  }, [agent.isShell, agent.harness, modelData, effectiveCurrentModel, effectiveHasReasoning, inferredMeta.thinkingLevels]);
+  }, [agent.isShell, agent.harness, modelData, effectiveCurrentModel, liveThinking, effectiveHasReasoning, inferredMeta.thinkingLevels]);
   const effectiveCurrentThinking =
     effectiveThinkingLevels.length === 0
       ? ""
       : (
           clampThinkingLevel(
             effectiveThinkingLevels,
-            thinkingOverride || modelData?.currentThinking || inferredMeta.currentThinking || agent.thinkingLevel,
+            liveThinking,
           ) ?? ""
         ).toLowerCase();
 
@@ -2259,7 +2012,7 @@ export function Composer({
           models: synth.models,
           ...(res.thinkingLevels?.length
             ? {}
-            : synth.thinkingLevels?.length
+            : synth.thinkingLevels?.length && (!isCodex || sameModelId(res.currentModel, synth.currentModel))
               ? { thinkingLevels: synth.thinkingLevels, canSwitchThinking: res.canSwitch, thinkingLabel: "思考等级" }
               : {}),
         };
@@ -2287,13 +2040,14 @@ export function Composer({
       const screenText = termRes?.text || termRes?.ansi || "";
       if (screenText.trim()) {
         return applyTerminalModelFallback(base, harness, screenText, {
+          model: agent.model,
           thinkingLevel: agent.thinkingLevel,
           hasReasoningEvents: effectiveHasReasoning,
         });
       }
     }
     return base;
-  }, [agent, peerModels, effectiveHasReasoning]);
+  }, [agent, peerModels, effectiveHasReasoning, isCodex]);
 
   const loadModelsRef = useRef(loadModelsWithTerminalFallback);
   loadModelsRef.current = loadModelsWithTerminalFallback;
@@ -2313,13 +2067,14 @@ export function Composer({
     if (!online || agent.isShell || (agent.source !== "hc" && agent.source !== "herdr")) return;
     let alive = true;
     const reqAgentKey = agent.key;
+    const seq = modelSwitchSeqRef.current;
     void loadModelsRef.current().then((res) => {
-      if (alive) commitFetchedModelDataRef.current(res, reqAgentKey);
+      if (alive && modelSwitchSeqRef.current === seq) commitFetchedModelDataRef.current(res, reqAgentKey);
     });
     return () => {
       alive = false;
     };
-  }, [online, agent.deviceId, agent.key, agent.harness, agent.model, agent.thinkingLevel, agent.sessionKey, agent.isShell, agent.source, effectiveHasReasoning]);
+  }, [online, agent.deviceId, agent.key, agent.harness, agent.model, agent.thinkingLevel, agent.sessionKey, agent.programPid, agent.isShell, agent.source, effectiveHasReasoning]);
   const coral = statusColors("blocked", p).fg;
   const slashQuery = mode === "chat" && !agent.isShell ? extractSlashQuery(text) : null;
   const cmdQ = useQuery({
@@ -2511,9 +2266,10 @@ export function Composer({
       setModelLoading(true);
       setModelError(null);
       const reqAgentKey = agent.key;
+      const seq = modelSwitchSeqRef.current;
       void loadModelsWithTerminalFallback()
         .then((res) => {
-          if (draftKeyRef.current !== reqAgentKey) return;
+          if (draftKeyRef.current !== reqAgentKey || modelSwitchSeqRef.current !== seq) return;
           setModelError(null);
           commitFetchedModelData(res, reqAgentKey);
         })
@@ -2551,7 +2307,7 @@ export function Composer({
         : stripModelEffortSuffix(cleanModel)
       : undefined;
     setModelOpen(false);
-    const desc = [cleanModel, cleanThinking ? `思考 ${cleanThinking}` : undefined].filter(Boolean).join(" · ");
+    const desc = [cleanModel, cleanThinking ? `思考 ${formatEffortLabel(cleanThinking)}` : undefined].filter(Boolean).join(" · ");
     const plan = buildHarnessSwitchCommands(agent.harness, { modelId: cleanModel, thinkingLevel: cleanThinking });
     Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Light).catch(() => undefined);
     const liveEvents =
@@ -2561,12 +2317,13 @@ export function Composer({
         .map(([, d]) => d?.events)
         .find((ev) => Array.isArray(ev) && ev.length > 0);
     if (isMobileAgentEffectivelyWorking(agent, liveEvents)) {
-      scheduleMobilePendingSwitch(agent, {
+      const queued = scheduleMobilePendingSwitch(agent, {
         ...(cleanModel ? { modelId: cleanModel } : {}),
         ...(cleanThinking ? { thinkingLevel: cleanThinking } : {}),
         label: desc,
-      });
-      setToast(`本轮结束后将自动切换为 ${desc}`);
+      }, { models: modelData?.models, currentModel: effectiveCurrentModel });
+      if (queued) setToast(`本轮结束后将自动切换为 ${queued.label}`);
+      else if (cleanThinking === "persistent") setToast("待切换的模型不支持持续模式");
       return;
     }
     cancelMobilePendingSwitch(agent.key);
@@ -2582,20 +2339,9 @@ export function Composer({
       currentModel: resolvedRequestedModel ?? samePrevGuard?.currentModel,
       currentThinking: cleanThinking ?? (resolvedRequestedModel ? undefined : samePrevGuard?.currentThinking),
     };
-    setModelSwitchGuard(optimisticGuard);
-    setModelData((cur) =>
-      cur
-        ? {
-            ...cur,
-            ...(optimisticGuard.currentModel ? { currentModel: optimisticGuard.currentModel } : {}),
-            ...(optimisticGuard.currentThinking
-              ? { currentThinking: optimisticGuard.currentThinking }
-              : resolvedRequestedModel
-                ? { currentThinking: undefined }
-                : {}),
-          }
-        : cur,
-    );
+    // A CLI picker can remain open, reject a choice or repaint late. Keep the
+    // previous observed model visible until this exact request is confirmed.
+    if (!isCodex) setModelSwitchGuard(optimisticGuard);
     void call(agent.deviceId, "agent.setModel", {
       agent: agent.key,
       ...(cleanModel ? { modelId: cleanModel } : {}),
@@ -2603,6 +2349,13 @@ export function Composer({
     })
       .then((res) => {
         if (draftKeyRef.current !== reqAgentKey || modelSwitchSeqRef.current !== switchSeq) return;
+        if (isCodex && !isModelSwitchConfirmed({ modelId: resolvedRequestedModel ?? previousModel, thinkingLevel: cleanThinking }, res)) {
+          setToast("已提交，等待终端确认");
+          void loadModelsRef.current().then(data => {
+            if (modelSwitchSeqRef.current === switchSeq) commitFetchedModelDataRef.current(data, reqAgentKey);
+          });
+          return;
+        }
         const reconciled = reconcileMobilePostSwitchModel({
           observedModel: res.currentModel,
           observedThinking: res.currentThinking,
@@ -2636,7 +2389,9 @@ export function Composer({
               }
             : cur,
         );
-        setToast(res.note || `已切换：${desc}`);
+        setToast(isCodex && cleanThinking && !cleanModel
+          ? `已切换到${formatEffortLabel(cleanThinking)}`
+          : (!isCodex && res.note) || `已切换：${desc}`);
         refreshSoon();
       })
       .catch(async (e: unknown) => {
@@ -3484,7 +3239,8 @@ export function Composer({
     }
   }, [agent.deviceId, agent.key, agyVersion, canReset, rewindNoMatch, mobileRewindCap.resetCommand, mobileRewindCap.supportsUndoSteps, mobileRewindChronTurns, mobileRewindPriorCount, mobileRewindStepsBack, onOpenTerminal, qc, refreshSoon, rewindBusy, rewindIncludePrior, selectedRewindTurn, setText]);
 
-  const metrics = computeComposerBarMetrics(width, textScale);
+  const stopBesideSend = online && agent.status === "working" && Boolean(text.trim() || pictures.length);
+  const metrics = computeComposerBarMetrics(width, textScale, stopBesideSend);
   const screenH =
     Platform.OS === "android"
       ? Math.max(height, Dimensions.get("screen").height || height)
@@ -4545,12 +4301,6 @@ export function Composer({
         </View>
       ) : null}
       {mode === "chat" && modelOpen ? (() => {
-        const EFFORT_LABELS: Record<string, string> = {
-          off: "关闭", none: "关闭", minimal: "极简", min: "极简", low: "低", medium: "中", med: "中",
-          high: "高", xhigh: "超高", max: "最大", ultra: "极致", auto: "自动", normal: "标准", fast: "快速",
-          smart: "深度", rush: "极速",
-        };
-        const effortLabel = (lvl: string) => EFFORT_LABELS[lvl.toLowerCase()] ?? lvl;
         const activeModelData = modelData ?? fallbackModelData;
         const currentThinking = effectiveCurrentThinking;
         const thinkingLevels = effectiveThinkingLevels;
@@ -4567,7 +4317,7 @@ export function Composer({
                 backgroundColor: p.surface,
                 borderWidth: 1,
                 borderColor: p.divider,
-                maxHeight: Math.min(236, popupMaxHeight),
+                maxHeight: popupMaxHeight,
                 overflow: "hidden",
               }}
             >
@@ -4589,6 +4339,9 @@ export function Composer({
                     return (
                       <Pressable
                         key={lvl}
+                        accessibilityRole="button"
+                        accessibilityLabel={formatEffortLabel(lvl)}
+                        accessibilityState={{ selected: active }}
                         disabled={activeModelData.canSwitch === false}
                         onPress={() => applyThinkingChoice(lvl)}
                         style={({ pressed }) => ({
@@ -4603,7 +4356,7 @@ export function Composer({
                       >
                         <MaterialCommunityIcons name="brain" size={14} color={active ? p.accentText : p.muted} />
                         <Text style={{ flex: 1, fontFamily: active ? fonts.bodyBold : fonts.bodySemi, fontSize: 13, color: active ? p.accentText : p.ink }}>
-                          {effortLabel(lvl)}
+                          {formatEffortLabel(lvl)}
                         </Text>
                         <Text style={{ fontFamily: fonts.mono, fontSize: 11, color: p.muted }}>{lvl}</Text>
                         {active ? <MaterialCommunityIcons name="check" size={14} color={p.accentText} /> : null}
@@ -4770,7 +4523,7 @@ export function Composer({
                           }}
                         >
                           <Text style={{ fontSize: 10.5, fontFamily: active ? fonts.bodyBold : fonts.bodySemi, color: active ? p.accentText : p.muted }}>
-                            {effortLabel(lvl)}
+                            {formatEffortLabel(lvl)}
                           </Text>
                         </Pressable>
                       );
@@ -4840,7 +4593,7 @@ export function Composer({
                       }}
                     >
                       <Text style={{ fontSize: 11, fontFamily: active ? fonts.bodyBold : fonts.bodySemi, color: active ? p.accentText : p.muted }}>
-                        {effortLabel(lvl)}
+                        {formatEffortLabel(lvl)}
                       </Text>
                     </Pressable>
                   );
@@ -5089,7 +4842,7 @@ export function Composer({
                         ? Boolean(roleTargetModel && isEquivalentMobileModel(m.id, roleTargetModel))
                         : Boolean(
                             (effectiveModelOpt && m.id.toLowerCase() === effectiveModelOpt.id.toLowerCase()) ||
-                              (resolvedLookupModel && isEquivalentMobileModel(m.id, resolvedLookupModel)),
+                              (resolvedLookupModel && isEquivalentMobileModel(m.id, resolvedLookupModel, isCodex)),
                           );
                       const ctxHint = m.contextWindow && Number.isFinite(m.contextWindow)
                         ? m.contextWindow >= 1_000_000
@@ -5099,6 +4852,9 @@ export function Composer({
                       return (
                         <Pressable
                           key={m.id}
+                          accessibilityRole="button"
+                          accessibilityLabel={m.id}
+                          accessibilityState={{ selected: active }}
                           disabled={activeModelData.canSwitch === false}
                           onPress={() => {
                             if (editingRole) applyRoleModelChoice(editingRole, m.id);
@@ -5237,7 +4993,7 @@ export function Composer({
                       {
                         key: "thinking",
                         label: "思考等级",
-                        sub: effectiveCurrentThinking || "调整推理深度",
+                        sub: effectiveCurrentThinking ? formatEffortLabel(effectiveCurrentThinking) : "调整推理深度",
                         icon: "brain" as const,
                         disabled: !online,
                         onPress: () => openModelPicker("thinking"),
@@ -5469,7 +5225,7 @@ export function Composer({
               showsHorizontalScrollIndicator={false}
               keyboardShouldPersistTaps="always"
               style={{ flex: 1, minWidth: 0, overflow: "hidden" }}
-              contentContainerStyle={{ flexDirection: "row", alignItems: "center", gap: 6, paddingRight: 2 }}
+              contentContainerStyle={{ flexDirection: "row", alignItems: "center", gap: metrics.itemGap, paddingRight: 2 }}
             >
               {!agent.isShell && (agent.source === "hc" || agent.source === "herdr") ? (
                 <>
@@ -5552,7 +5308,7 @@ export function Composer({
                           color: modelOpen === "thinking" ? p.accentText : p.ink,
                         }}
                       >
-                        {effectiveCurrentThinking ? effectiveCurrentThinking : "思考"}
+                        {effectiveCurrentThinking ? formatEffortLabel(effectiveCurrentThinking, true) : "思考"}
                       </Text>
                     </Pressable>
                   ) : null}

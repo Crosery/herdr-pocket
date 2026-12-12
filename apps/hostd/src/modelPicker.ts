@@ -74,7 +74,7 @@ function screenHasDownScrollHint(screen: string): boolean {
   return tail.some((l) => /^\s*[↓▼]\s*$/.test(l) || /\bmore\s+below\b/i.test(l));
 }
 
-function matchesPickerRow(kind: PickerKind, rowLabel: string, wanted: string, aliases?: readonly string[]): boolean {
+function matchesPickerRow(kind: PickerKind, rowLabel: string, wanted: string, aliases?: readonly string[], exactModel = false): boolean {
   const rawHead = rowHeadText(rowLabel);
   const headLow = rawHead.toLowerCase();
   const fullLow = rowLabel.trim().toLowerCase();
@@ -111,7 +111,7 @@ function matchesPickerRow(kind: PickerKind, rowLabel: string, wanted: string, al
       headLow === tLow ||
       firstTok === tLow ||
       (tSlug && headSlug === tSlug) ||
-      (tLeafSlug && headSlug === tLeafSlug)
+      (!exactModel && tLeafSlug && headSlug === tLeafSlug)
     ) {
       return true;
     }
@@ -124,6 +124,8 @@ export interface ChooseVisibleOptions {
   aliases?: readonly string[];
   /** When true and the picker footer advertises `s session`, press `s` so live switches stay session-scoped. */
   preferSessionKey?: boolean;
+  requireSessionKey?: boolean;
+  exactModel?: boolean;
 }
 
 export async function chooseVisible(
@@ -150,12 +152,14 @@ export async function chooseVisible(
           wanted !== undefined
             ? rows
                 .map((row, i) => ({ i, label: row.label }))
-                .filter(({ label }) => matchesPickerRow(kind, label, wanted, opts?.aliases))
+                .filter(({ label }) => matchesPickerRow(kind, label, wanted, opts?.aliases, opts?.exactModel))
             : [];
         if (!wanted || matches.length === 1) {
           const target = wanted ? matches[0]!.i : selected;
           if (target === selected) {
-            const confirmKey = opts?.preferSessionKey && screenHasSessionOnlyKey(screen) ? "s" : "enter";
+            const sessionOnly = screenHasSessionOnlyKey(screen);
+            if (opts?.requireSessionKey && !sessionOnly) throw new Error("未找到仅当前会话的切换选项");
+            const confirmKey = opts?.preferSessionKey && sessionOnly ? "s" : "enter";
             await keys([confirmKey]);
             return;
           }

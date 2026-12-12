@@ -7,6 +7,7 @@ import {
   OMP_QUICK_ROLE_CHIPS,
   clampThinkingLevel,
   findModelOptionForModel,
+  formatEffortLabel,
   inferAgentModelAndThinking,
   normalizeSwitchHarness,
   resolveThinkingLevelsForModel,
@@ -30,33 +31,6 @@ function fmtContext(tokens?: number): string {
   if (!tokens || !Number.isFinite(tokens)) return "";
   if (tokens >= 1_000_000) return `${(tokens / 1_000_000).toFixed(tokens % 1_000_000 === 0 ? 0 : 1)}M`;
   return `${Math.round(tokens / 1_000)}k`;
-}
-
-const EFFORT_LABELS: Record<string, string> = {
-  off: "关闭",
-  none: "关闭",
-  minimal: "极简",
-  min: "极简",
-  low: "低",
-  medium: "中",
-  med: "中",
-  high: "高",
-  xhigh: "超高",
-  max: "最大",
-  ultra: "极致",
-  auto: "自动",
-  default: "默认",
-  normal: "标准",
-  fast: "快速",
-  smart: "深度",
-  rush: "极速",
-};
-
-/** Returns a localized display label for a canonical thinking/reasoning effort level. */
-export function formatEffortLabel(level?: string): string {
-  if (!level) return "思考等级";
-  const k = level.trim().toLowerCase();
-  return EFFORT_LABELS[k] ?? level;
 }
 
 const OMP_ROLE_DESCRIPTIONS: Record<OmpModelRole, string> = {
@@ -277,6 +251,7 @@ export function ModelSwitchDropdown({
       return resolveThinkingLevelsForModel(
         {
           ...data,
+          currentThinking: currentModel === data.currentModel ? currentThinkingHint || data.currentThinking : data.currentThinking,
           harness: data.harness || agent.harness,
           models: Array.isArray(data.models) ? data.models : [],
           hasReasoningEvents,
@@ -285,14 +260,14 @@ export function ModelSwitchDropdown({
       );
     }
     return inferred.thinkingLevels ?? [];
-  }, [agent.isShell, agent.harness, data, currentModel, hasReasoningEvents, inferred.thinkingLevels]);
+  }, [agent.isShell, agent.harness, data, currentModel, currentThinkingHint, hasReasoningEvents, inferred.thinkingLevels]);
   const currentThinking =
     thinkingLevels.length === 0
       ? ""
       : (
           clampThinkingLevel(
             thinkingLevels,
-            currentThinkingHint || data?.currentThinking || inferred.currentThinking,
+            currentThinkingHint || (data?.currentModel === currentModel ? data?.currentThinking : undefined) || inferred.currentThinking,
           ) ?? ""
         ).toLowerCase();
 
@@ -332,14 +307,6 @@ export function ModelSwitchDropdown({
   const commitModel = (id: string) => {
     const clean = id.trim();
     if (!clean) return;
-    if (isOmp && clean.startsWith("@")) {
-      const resolved = data?.modelRoles?.[clean.slice(1).toLowerCase()];
-      if (resolved) {
-        patchCachedAgentModelMeta(agent.key, { currentModel: resolved });
-      }
-    } else {
-      patchCachedAgentModelMeta(agent.key, { currentModel: clean });
-    }
     onSelectModel(clean);
     onOpenChange(false);
   };
@@ -348,10 +315,6 @@ export function ModelSwitchDropdown({
     const clean = lvl.trim();
     if (!clean || !onSelectThinking) return;
     const effortModel = currentModelOpt?.effortModelMap?.[clean.toLowerCase()];
-    patchCachedAgentModelMeta(agent.key, {
-      ...(effortModel ? { currentModel: effortModel } : {}),
-      currentThinking: clean,
-    });
     onSelectThinking(clean, effortModel);
     onOpenChange(false);
   };
@@ -637,7 +600,7 @@ export function ModelSwitchDropdown({
                   key={lvl}
                   type="button"
                   className={`model-effort-chip${active ? " on" : ""}`}
-                  title={`切换思考等级：${lvl}`}
+                  title={`切换思考等级：${formatEffortLabel(lvl)}`}
                   onMouseDown={(e) => e.preventDefault()}
                   onClick={() => commitThinking(lvl)}
                 >

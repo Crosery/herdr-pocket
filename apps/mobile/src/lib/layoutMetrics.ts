@@ -36,7 +36,7 @@ export interface ComposerBarMetrics {
  * Computes responsive dimensions for the chat/terminal composer bar so the right
  * primary action never overflows off-screen across `320–1024pt` widths and `0.85–1.3×` text scales.
  */
-export function computeComposerBarMetrics(windowWidth: number, textScale: number): ComposerBarMetrics {
+export function computeComposerBarMetrics(windowWidth: number, textScale: number, stopBesideSend = false): ComposerBarMetrics {
   const w = Number.isFinite(windowWidth) && windowWidth > 0 ? windowWidth : 390;
   const ts = Number.isFinite(textScale) && textScale > 0 ? Math.min(1.6, Math.max(0.75, textScale)) : 1;
 
@@ -62,8 +62,13 @@ export function computeComposerBarMetrics(windowWidth: number, textScale: number
   const showModelIcon = w >= 375 && !(w < 390 && ts > 1.2);
   const allowThinkingShrink = w < 600;
 
-  const thinkingMaxW = w < 360 ? 72 : w < 390 ? 82 : w < 430 ? 92 : 104;
-  const modelMaxW = w < 360 ? 104 : w < 390 ? 124 : w < 420 ? 140 : w < 600 ? 164 : 220;
+  // The horizontal strip does not flex-shrink. Budget the actual control widths
+  // before truncating the model: two borders, brain icon, gap and two CJK glyphs.
+  const compactEffortWidth = 2 * pillPadX + 2 + 14 + 4 + Math.ceil(2 * 11.5 * Math.max(1, ts));
+  const thinkingMaxW = Math.max(compactEffortWidth, w < 360 ? 72 : w < 390 ? 82 : w < 430 ? 92 : 104);
+  const stopWidth = stopBesideSend ? Math.max(30, actionHeight - 4) + 6 : 0;
+  const modelRoom = innerCardWidth - 2 * iconBtnSize - 4 * itemGap - sendWidth - stopWidth - compactEffortWidth;
+  const modelMaxW = Math.min(Math.max(32, modelRoom), w < 360 ? 104 : w < 390 ? 124 : w < 420 ? 140 : w < 600 ? 164 : 220);
 
   const rawThinkingMinW = w < 360 ? 44 : w < 390 ? 48 : w < 430 ? 54 : 58;
   const rawModelMinW = w < 360 ? 56 : w < 390 ? 64 : w < 430 ? 72 : 80;

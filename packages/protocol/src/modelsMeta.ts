@@ -14,6 +14,7 @@ export type AgentThinkingLevel =
   | "xhigh"
   | "max"
   | "ultra"
+  | "persistent"
   | "auto"
   | "default"
   | "normal"
@@ -22,7 +23,7 @@ export type AgentThinkingLevel =
   | "rush"
   | (string & {});
 
-const EFFORT_SUFFIX_RE = /:(off|none|minimal|min|low|medium|med|high|xhigh|max|ultra|auto|default)$/i;
+const EFFORT_SUFFIX_RE = /:(off|none|minimal|min|low|medium|med|high|xhigh|max|ultra|persistent|auto|default)$/i;
 const TRAILING_HYPHEN_EFFORT_RE = /-(minimal|low|medium|high|xhigh)$/i;
 const NON_REASONING_MODEL_RE =
   /(?:^|\/)(?:gemini-(?:1\.[05]|2\.0-(?!flash-thinking)|pro$)|gemma-[23](?:-|$)|gpt-(?:3\.5|4o|4\.1|4\.5|4(?:-|$))|claude-3(?:[.-]5-|-(?:opus|sonnet|haiku)(?:-|$))|(?:mimo-v2\.5-asr|codex-auto-review|gpt-reserve|kimi-for-coding-highspeed)(?:$|[-:@]))/i;
@@ -63,6 +64,7 @@ const EFFORT_RANK: Record<string, number> = {
   xhigh: 5,
   max: 6,
   ultra: 7,
+  persistent: 8,
   fast: 4,
   rush: 5,
 };
@@ -125,6 +127,11 @@ export const HARNESS_DEFAULT_THINKING_LEVELS: Record<string, readonly string[]> 
 /** Strips a trailing `:effort` modifier (such as `:high`) from an omp/pi selector without disturbing tags like `:8b`. */
 export function stripModelEffortSuffix(modelId?: string | null): string {
   return (modelId ?? "").trim().replace(EFFORT_SUFFIX_RE, "");
+}
+
+/** Codex providers and variants may expose different effort lists for the same leaf. */
+export function sameModelId(left?: string, right?: string): boolean {
+  return stripModelEffortSuffix(left).toLowerCase() === stripModelEffortSuffix(right).toLowerCase();
 }
 
 /** Normalizes any harness identifier into its canonical CLI/family key for model & effort switching. */
@@ -254,7 +261,7 @@ export function findModelOptionForModel(
   );
   if (viaEffortMap) return viaEffortMap;
 
-  if (!clean.includes("/")) {
+  if (!clean.includes("/") && normalizeSwitchHarness(opts?.harness) !== "codex") {
     const suffixMatches = models.filter((m) => m.id.toLowerCase().endsWith(`/${clean}`));
     if (suffixMatches.length === 1) return suffixMatches[0];
   }
@@ -265,6 +272,7 @@ export interface ResolveThinkingLevelsInput {
   harness?: string | null;
   models?: readonly AgentModelOption[];
   currentModel?: string;
+  currentThinking?: string;
   modelId?: string;
   thinkingLevels?: readonly string[];
   modelRoles?: Record<string, string>;
@@ -298,46 +306,23 @@ export function resolveThinkingLevelsForModel(
     modelRoles: catalogOrOpts.modelRoles,
   });
 
-  if (matched) {
-    if (matched.reasoning === false || isNonReasoningModelName(matched.id)) {
-      return [];
-    }
-    if (matched.thinkingLevels !== undefined) {
-      if (matched.thinkingLevels.length > 0) {
-        return [...matched.thinkingLevels];
-      }
-      if (matched.reasoning !== true) {
-        return [];
-      }
-    }
-    if (matchExplicitModelFamilyLevels(matched.id)) {
-      return inferModelThinkingLevels(harness, matched.id, {
-        hasReasoningEvents,
-        reasoning: matched.reasoning,
-      });
-    }
-    const catalogCur = catalogOrOpts.currentModel ? stripModelEffortSuffix(catalogOrOpts.currentModel).toLowerCase() : "";
-    if (catalogCur && (catalogCur === matched.id.toLowerCase() || catalogCur === clean.toLowerCase()) && catalogOrOpts.thinkingLevels?.length) {
-      return [...catalogOrOpts.thinkingLevels];
-    }
-    return inferModelThinkingLevels(harness, matched.id, {
-      hasReasoningEvents,
-      reasoning: matched.reasoning,
-    });
+  const id = matched?.id ?? clean;
+  if (matched?.reasoning === false || isNonReasoningModelName(id)) return [];
+  const current = stripModelEffortSuffix(catalogOrOpts.currentModel).toLowerCase();
+  const isCurrent = Boolean(current && (current === clean.toLowerCase() || current === id.toLowerCase()));
+  const codexGpt = normalizeSwitchHarness(harness) === "codex" && /(?:^|\/)gpt-/i.test(clean);
+  const declared = matched?.thinkingLevels;
+  if (declared?.length === 0 && matched?.reasoning !== true) return [];
+  const useCurrent = isCurrent && (codexGpt || !matchExplicitModelFamilyLevels(id));
+  const levels = declared?.length ? declared
+    : useCurrent && catalogOrOpts.thinkingLevels?.length ? catalogOrOpts.thinkingLevels
+    : inferModelThinkingLevels(harness, id, { hasReasoningEvents, reasoning: matched?.reasoning });
+  // The long-task mode is an exact Codex capability, never a model-family default.
+  const result = levels.filter(level => level !== "persistent" || codexGpt);
+  if (codexGpt && isCurrent && catalogOrOpts.currentThinking?.toLowerCase() === "persistent" && !result.includes("persistent")) {
+    result.push("persistent");
   }
-
-  if (isNonReasoningModelName(clean)) {
-    return [];
-  }
-
-  if (!matchExplicitModelFamilyLevels(clean)) {
-    const catalogCur = catalogOrOpts.currentModel ? stripModelEffortSuffix(catalogOrOpts.currentModel).toLowerCase() : "";
-    if (catalogCur && catalogCur === clean.toLowerCase() && catalogOrOpts.thinkingLevels?.length) {
-      return [...catalogOrOpts.thinkingLevels];
-    }
-  }
-
-  return inferModelThinkingLevels(harness, clean, { hasReasoningEvents });
+  return result;
 }
 
 /** Clamps a candidate thinking effort to a valid level in `levels`, preferring any explicit suffix on `newModelRaw`. */
@@ -354,30 +339,34 @@ export function clampThinkingLevel(
     if (explicit) {
       const idx = lowerLevels.indexOf(explicit);
       if (idx >= 0) return levels[idx]!;
+      if (explicit === "persistent") return undefined;
     }
   }
 
   const cleanCandidate = candidate?.trim().toLowerCase();
   if (!cleanCandidate) {
-    return levels.length === 1 ? levels[0]! : undefined;
+    return levels.length === 1 && lowerLevels[0] !== "persistent" ? levels[0]! : undefined;
   }
 
   const exactIdx = lowerLevels.indexOf(cleanCandidate);
   if (exactIdx >= 0) return levels[exactIdx]!;
 
+  // Persistent is opt-in, not the nearest substitute for a numeric reasoning rank.
+  if (cleanCandidate === "persistent") return undefined;
   const targetRank = ownGet(EFFORT_RANK, cleanCandidate);
   if (targetRank === undefined) {
     for (const pref of ["medium", "high", "low"]) {
       const idx = lowerLevels.indexOf(pref);
       if (idx >= 0) return levels[idx]!;
     }
-    return levels[0]!;
+    return levels.find(level => level.toLowerCase() !== "persistent");
   }
 
-  let bestIdx = 0;
+  let bestIdx = lowerLevels.findIndex(level => level !== "persistent");
   let bestDist = Infinity;
   let bestRank = -1;
   for (let i = 0; i < lowerLevels.length; i++) {
+    if (lowerLevels[i] === "persistent") continue;
     const r = ownGet(EFFORT_RANK, lowerLevels[i]!);
     if (r === undefined) continue;
     const dist = Math.abs(r - targetRank);
@@ -387,7 +376,7 @@ export function clampThinkingLevel(
       bestRank = r;
     }
   }
-  return levels[bestIdx]!;
+  return levels[bestIdx];
 }
 
 /**
@@ -405,6 +394,7 @@ export function inferAgentModelAndThinking(
   const trimmed = rawModel?.trim() || "";
   if (!trimmed) {
     const fallbackLevels = inferModelThinkingLevels(harness, undefined, opts);
+    if (hNorm === "codex" && explicitOptThinking === "persistent") fallbackLevels.push("persistent");
     const currentThinking =
       fallbackLevels.length > 0
         ? clampThinkingLevel(fallbackLevels, explicitOptThinking)
@@ -439,6 +429,7 @@ export function inferAgentModelAndThinking(
         ? levels
         : undefined;
   const rawThinking = colonEffort ?? hyphenEffort ?? explicitOptThinking;
+  if (hNorm === "codex" && rawThinking === "persistent" && /(?:^|\/)gpt-/i.test(base)) levels.push(rawThinking);
   const currentThinking =
     thinkingLevels && thinkingLevels.length > 0
       ? clampThinkingLevel(thinkingLevels, rawThinking, trimmed)
@@ -449,6 +440,20 @@ export function inferAgentModelAndThinking(
     ...(currentThinking ? { currentThinking } : {}),
     ...(thinkingLevels ? { thinkingLevels } : {}),
   };
+}
+
+/** Synthetic capabilities for the two in-memory demo relays only. Never use as live presets. */
+export function demoCodexModels(): AgentModelOption[] {
+  const six = ["low", "medium", "high", "xhigh", "max", "ultra"];
+  const entry = (id: string, thinkingLevels: string[]): AgentModelOption => ({
+    id, label: id, provider: "demo", reasoning: true, thinkingLevels, source: "catalog",
+  });
+  return [
+    entry("gpt-6.3-astra", [...six, "persistent"]),
+    entry("demo/gpt-6.3-astra", [...six, "persistent"]),
+    entry("demo/gpt-6.3-astra-fast", six.slice(0, -1)),
+    entry("gpt-6.2-astra", six),
+  ];
 }
 
 const FALLBACK_MODEL_PRESETS: Record<string, readonly AgentModelOption[]> = {
@@ -1364,6 +1369,14 @@ function parseCodexOrGeminiStatusLine(
   if (!cleanLine) return null;
 
   if (hNorm === "codex") {
+    // A bare GPT slug is its own model, even if a catalog contains just one
+    // qualified sibling. A fuzzy leaf match cannot confirm its provider.
+    const matchCodex = (raw: string, effort?: string) => {
+      const slug = toModelSlug(raw);
+      return /(?:^|\/)gpt-/i.test(slug)
+        ? findModelOptionForModel(catalog, slug, { harness: "codex" })
+        : matchCatalogOption(catalog, raw, { effort });
+    };
     // Ignore composer prompt placeholders (`› Ask Codex to do anything`, `» Ask Codex...`) and warning banners.
     const rawTrim = line.trim();
     if (/^[›»>❯]\s/.test(rawTrim) || /\bAsk\s+Codex\b/i.test(cleanLine)) {
@@ -1375,7 +1388,7 @@ function parseCodexOrGeminiStatusLine(
     );
     if (changed?.[1]) {
       const eff = changed[2] ? parseTerminalEffortToken(changed[2], { allowAuto: false }) : undefined;
-      const hit = matchCatalogOption(catalog, changed[1], { effort: eff });
+      const hit = matchCodex(changed[1], eff);
       return {
         currentModel: hit?.id ?? changed[1].toLowerCase(),
         ...(eff ? { currentThinking: eff } : {}),
@@ -1398,7 +1411,7 @@ function parseCodexOrGeminiStatusLine(
         const display = tailEffMatch[1].trim();
         const eff = parseTerminalEffortToken(tailEffMatch[2] ?? tailEffMatch[3] ?? "", { allowAuto: false });
         if (eff && (hasFooterPeer || looksLikeModelDisplayOrId(display))) {
-          const hit = matchCatalogOption(catalog, display, { effort: eff });
+          const hit = matchCodex(display, eff);
           if (hit) {
             return { currentModel: hit.id, currentThinking: eff };
           }
@@ -1408,7 +1421,7 @@ function parseCodexOrGeminiStatusLine(
         }
       }
       if (hasFooterPeer && looksLikeModelDisplayOrId(cleanLead)) {
-        const hit = matchCatalogOption(catalog, cleanLead);
+        const hit = matchCodex(cleanLead);
         if (hit) {
           return { currentModel: hit.id };
         }
@@ -1420,7 +1433,7 @@ function parseCodexOrGeminiStatusLine(
     if (m?.[1]) {
       const rawId = m[1];
       const eff = parseTerminalEffortToken(m[2] ?? m[3] ?? "", { allowAuto: false }) ?? extractModelExplicitEffort(rawId);
-      const hit = matchCatalogOption(catalog, rawId, { effort: eff });
+      const hit = matchCodex(rawId, eff);
       return {
         currentModel: hit?.id ?? rawId.toLowerCase(),
         ...(eff ? { currentThinking: eff } : {}),
@@ -1559,7 +1572,7 @@ export function applyTerminalModelFallback(
   base: AgentModelsResult,
   harness: string,
   screenText: string,
-  opts?: { thinkingLevel?: string; hasReasoningEvents?: boolean },
+  opts?: { model?: string; thinkingLevel?: string; hasReasoningEvents?: boolean },
 ): AgentModelsResult {
   if (!screenText.trim()) return base;
   const models = Array.isArray(base.models) ? base.models : [];
@@ -1582,20 +1595,23 @@ export function applyTerminalModelFallback(
     nextModels.unshift({ id: nextModel, label: nextModel, source: "current" });
   }
 
+  const codex = normalizeSwitchHarness(effectiveHarness) === "codex";
+  const terminalThinking = !codex || sameModelId(parsed.currentModel, nextModel) ? parsed.currentThinking : undefined;
   const nextLevels = resolveThinkingLevelsForModel(
     {
       ...base,
       harness: effectiveHarness,
       models: nextModels,
       currentModel: nextModel,
+      currentThinking: base.currentThinking ?? terminalThinking,
       hasReasoningEvents: opts?.hasReasoningEvents,
     },
     nextModel,
   );
   const rawThinking =
     base.currentThinking?.trim().toLowerCase() ||
-    parsed.currentThinking ||
-    opts?.thinkingLevel?.trim().toLowerCase() ||
+    terminalThinking ||
+    (!codex || sameModelId(opts?.model, nextModel) ? opts?.thinkingLevel?.trim().toLowerCase() : undefined) ||
     extractModelExplicitEffort(nextModel);
   const nextThinking =
     nextLevels.length > 0 ? clampThinkingLevel(nextLevels, rawThinking, nextModel) : undefined;
