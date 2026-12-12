@@ -1,7 +1,6 @@
 import { useCallback, useEffect, useMemo, useRef, useState, type MutableRefObject, type PointerEvent as ReactPointerEvent } from "react";
 import {
   AppWindow,
-  ChevronDown,
   ChevronUp,
   Compass,
   ExternalLink,
@@ -52,7 +51,7 @@ import { openPortalTab, openWebTab, shellStore, tabLeaves } from "../shell/shell
 import { createLatestFrameQueue } from "../lib/previewFrames";
 import { computePortalFrameRect, type ContainedFrameRect } from "../lib/portalStageCoords";
 import { AiBrowserCursorOverlay } from "./AiBrowserCursorOverlay";
-import { PocketButton } from "./PocketUI";
+import { PocketButton, PocketIconButton } from "./PocketUI";
 
 type ResizeDir = "n" | "s" | "e" | "w" | "nw" | "ne" | "sw" | "se";
 type LocalScreenPerm = "granted" | "denied" | "notDetermined" | "unknown";
@@ -193,7 +192,6 @@ interface PortalMiniCardProps {
   onToggleCollapse?: () => void;
   onTuckToHeader?: () => void;
   onTuckAll?: () => void;
-  onQuickLayout?: (mode: "fan" | "tile" | "cascade") => void;
   onDockToTab?: () => void;
   onExpandPortal: (portalId: string, hostId: string) => void;
   onClosePortal: (portalId: string, hostId: string) => void;
@@ -217,7 +215,6 @@ function PortalMiniCard({
   onToggleCollapse,
   onTuckToHeader,
   onTuckAll,
-  onQuickLayout,
   onDockToTab,
   onExpandPortal,
   onClosePortal,
@@ -644,21 +641,11 @@ function PortalMiniCard({
           <span className={`session-portal-ego-phase ${egoPhase.cls}`}>{egoPhase.label}</span>
         ) : null}
         {collapsed && stackCount > 1 ? (
-          <button
-            type="button"
-            className="session-portal-pip-count-badge"
-            title={`展开全部 ${stackCount} 个悬浮窗口`}
-            onClick={(e) => {
-              e.stopPropagation();
-              onToggleCollapse?.();
-            }}
-          >
-            +{stackCount - 1}
-          </button>
+          <span className="session-portal-pip-badge" title={`${stackCount} 个预览窗口`}>+{stackCount - 1}</span>
         ) : !collapsed && (!egoPhase || hasStreamFrame) ? (
           <span className="session-portal-pip-badge">{p2pLabel}</span>
         ) : null}
-        {onDockToTab && (!collapsed || stackCount > 1) ? (
+        {onDockToTab && !collapsed ? (
           <button
             type="button"
             className="session-portal-pip-btn"
@@ -686,7 +673,7 @@ function PortalMiniCard({
             <ExternalLink size={12} />
           </button>
         ) : null}
-        {onTuckAll && !inDeckBack ? (
+        {onTuckAll && !collapsed && !inDeckBack ? (
           <button
             type="button"
             className="session-portal-pip-count-badge"
@@ -701,7 +688,7 @@ function PortalMiniCard({
             全部收起
           </button>
         ) : null}
-        {onTuckToHeader && !inDeckBack ? (
+        {onTuckToHeader && !collapsed && !inDeckBack ? (
           <button
             type="button"
             className="session-portal-pip-btn"
@@ -716,20 +703,22 @@ function PortalMiniCard({
             <Minimize2 size={12} />
           </button>
         ) : null}
-        {onToggleCollapse ? (
-          <button
-            type="button"
-            className="session-portal-pip-btn"
-            title={collapsed ? "展开小窗预览" : "收起成胶囊"}
-            aria-label={collapsed ? "展开小窗预览" : "收起成胶囊"}
-            onClick={(e) => {
-              e.stopPropagation();
-              onToggleCollapse();
-            }}
+        {onToggleCollapse && (collapsed ? (
+          <PocketButton
+            variant="ghost"
+            size="sm"
+            className="session-portal-unfold"
+            aria-label="展开小窗预览"
+            aria-expanded={false}
+            onClick={onToggleCollapse}
           >
-            {collapsed ? <ChevronDown size={13} /> : <ChevronUp size={13} />}
-          </button>
-        ) : null}
+            展开
+          </PocketButton>
+        ) : (
+          <PocketIconButton size="sm" title="收起成胶囊" aria-label="收起成胶囊" onClick={onToggleCollapse}>
+            <ChevronUp size={13} />
+          </PocketIconButton>
+        ))}
         {allowDirectControlToggle && !collapsed && !inDeckBack ? (
           <button
             type="button"
@@ -745,18 +734,17 @@ function PortalMiniCard({
             <MousePointer size={12} />
           </button>
         ) : null}
-        <button
-          type="button"
-          className="session-portal-pip-btn session-portal-pip-expand-btn"
-          title={expandLabel}
-          aria-label={expandLabel}
-          onClick={(e) => {
-            e.stopPropagation();
-            onExpandPortal(item.id, item.hostId);
-          }}
-        >
-          <Maximize2 size={12} />
-        </button>
+        {!collapsed && (
+          <PocketIconButton
+            size="sm"
+            className="session-portal-pip-expand-btn"
+            title={expandLabel}
+            aria-label={expandLabel}
+            onClick={() => onExpandPortal(item.id, item.hostId)}
+          >
+            <Maximize2 size={13} />
+          </PocketIconButton>
+        )}
         <button
           type="button"
           className="session-portal-pip-btn"
@@ -1487,12 +1475,6 @@ export function SessionPortalPiP({
   const isNarrowPane = Boolean(parentDims && parentDims.w < 430);
   const isCompactPane = Boolean(parentDims && parentDims.w < 260);
   const compactCls = isCompactPane ? " is-compact-pane" : "";
-  const spaceTightForPip = Boolean(
-    (parentDims && parentDims.w < 340) ||
-      items.length >= 4 ||
-      (parentDims && parentDims.w < 500 && items.length >= 3),
-  );
-
   const handleTuckToHeader = () => setAgentFloatingTucked(floatingDockKey, true);
   const handleTuckAll = () => tuckAll();
   const effectiveSecondaryOffsetPx = sharesMainRightEdge ? secondaryOffsetPx : 0;
@@ -1502,9 +1484,8 @@ export function SessionPortalPiP({
     ? ({ ["--aib-pip-clear-y" as string]: `${effectiveSecondaryOffsetPx}px` } as React.CSSProperties)
     : undefined;
 
-  // If the pane is too small for floating PiP or portals overflowed, OR the user already docked them into a PortalTab,
-  // render a fixed ultra-compact top-right dock pill that opens/focuses the unified time-ordered PortalTab.
-  if (Boolean(dockedPortalTab) || (spaceTightForPip && collapsed)) {
+  // Only an existing tab has a different destination. All inline previews share one capsule.
+  if (dockedPortalTab) {
     const label = items.length > 1 ? `${items.length} 个预览窗口` : formatPortalDisplayTitle(current);
     const overflowClearStyle =
       effectiveSecondaryOffsetPx > 0
@@ -1530,7 +1511,7 @@ export function SessionPortalPiP({
               title="在统一标签页按时间查看全部预览"
               onClick={handleDockToTab}
             >
-              {dockedPortalTab ? "切至标签" : "移入标签"}
+              切至标签
             </button>
             {totalOverlays > 1 ? (
               <button
@@ -1553,17 +1534,6 @@ export function SessionPortalPiP({
             >
               <Minimize2 size={12} />
             </button>
-            {!dockedPortalTab ? (
-              <button
-                type="button"
-                className="session-portal-pip-btn"
-                title="仍在此处展开小窗"
-                aria-label="展开小窗"
-                onClick={() => setFolded(false)}
-              >
-                <ChevronDown size={12} />
-              </button>
-            ) : null}
           </div>
         </div>
       </div>
@@ -1989,7 +1959,6 @@ export function SessionPortalPiP({
             onToggleCollapse={() => setFolded(!collapsed)}
             onTuckToHeader={handleTuckToHeader}
             onTuckAll={totalOverlays > 1 ? handleTuckAll : undefined}
-            onQuickLayout={(next) => setExpandedLayout(next)}
             onDockToTab={dockAgentKey ? handleDockToTab : undefined}
             onExpandPortal={onExpandPortal}
             onClosePortal={(pid, hid) => void closePortalSurface(hid, pid)}

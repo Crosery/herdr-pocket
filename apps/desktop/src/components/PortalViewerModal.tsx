@@ -251,6 +251,7 @@ function RevealExplorer({
 
 export function PortalViewerModal({
   open,
+  fromPip = false,
   onOpenChange,
   hostId,
   agent,
@@ -258,6 +259,7 @@ export function PortalViewerModal({
   onSelectPortalId,
 }: {
   open: boolean;
+  fromPip?: boolean;
   onOpenChange: (v: boolean) => void;
   hostId: string;
   agent?: Agent;
@@ -782,14 +784,14 @@ export function PortalViewerModal({
           </div>
           <PocketIconButton
             size="sm"
-            aria-label="关闭"
-            tooltip="关闭远程窗口"
+            aria-label={fromPip ? "还原小窗" : "关闭"}
+            tooltip={fromPip ? "还原小窗" : "关闭远程窗口"}
             onClick={() => {
               setImmersive(false);
               onOpenChange(false);
             }}
           >
-            <X size={15} />
+            {fromPip ? <Minimize2 size={15} /> : <X size={15} />}
           </PocketIconButton>
         </div>
 

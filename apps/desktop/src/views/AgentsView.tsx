@@ -988,7 +988,7 @@ export const AgentDetailPanel = memo(function AgentDetailPanel({
   const [dragOver, setDragOver] = useState(false);
   const [sending, setSending] = useState(false);
   const [killConfirmOpen, setKillConfirmOpen] = useState(false);
-  const [portalModalOpen, setPortalModalOpen] = useState(false);
+  const [portalOrigin, setPortalOrigin] = useState<"launcher" | "pip" | null>(null);
   const [activePortalId, setActivePortalId] = useState<string | null>(null);
   const [rewindOpen, setRewindOpen] = useState(false);
   const [rewindTargetEventId, setRewindTargetEventId] = useState<string | null>(null);
@@ -4097,7 +4097,7 @@ export const AgentDetailPanel = memo(function AgentDetailPanel({
           break;
         case "openPortalLauncher":
           setActivePortalId(null);
-          setPortalModalOpen(true);
+          setPortalOrigin("launcher");
           break;
       }
     };
@@ -5153,7 +5153,7 @@ export const AgentDetailPanel = memo(function AgentDetailPanel({
               tooltip="跨端窗口、浏览器与文件回传"
               onClick={() => {
                 setActivePortalId(null);
-                setPortalModalOpen(true);
+                setPortalOrigin("launcher");
               }}
             >
               <ScreenShare size={14} />
@@ -6675,19 +6675,20 @@ export const AgentDetailPanel = memo(function AgentDetailPanel({
       {portalHost ? (
         <SessionPortalPiP
           agent={agent}
-          visible={visible && !portalModalOpen}
+          visible={visible && !portalOrigin}
           mode={activeMode}
           {...({ excludeAiBrowser: true } as object)}
           onExpandPortal={(pid) => {
             setActivePortalId(pid);
-            setPortalModalOpen(true);
+            setPortalOrigin("pip");
           }}
         />
       ) : null}
 
       <PortalViewerModal
-        open={portalModalOpen}
-        onOpenChange={setPortalModalOpen}
+        open={portalOrigin !== null}
+        fromPip={portalOrigin === "pip"}
+        onOpenChange={(open) => { if (!open) setPortalOrigin(null); }}
         hostId={agent.deviceId}
         agent={agent}
         activePortalId={activePortalId}

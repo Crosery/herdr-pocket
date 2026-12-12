@@ -7682,13 +7682,15 @@ html[data-app-focused="false"] .usage-vial-bubble,
   height: 18px;
 }
 
-.session-portal-pip.is-compact-pane.is-collapsed .session-portal-card-num,
-.session-portal-pip.is-compact-pane.is-collapsed .session-portal-pip-expand-btn {
-  display: none;
-}
-
-.session-portal-pip.is-compact-pane.is-collapsed .session-portal-pip-title {
-  display: none;
+.session-portal-pip-head .pk-btn.session-portal-unfold {
+  flex: none;
+  min-height: 22px;
+  height: auto;
+  padding: 2px 5px;
+  border: 0;
+  background: transparent;
+  font-size: calc(12px * var(--ts, 1));
+  color: var(--accent-text);
 }
 
 .session-portal-pip.is-tile {
@@ -8059,6 +8061,38 @@ html[data-app-focused="false"] .usage-vial-bubble,
 
 .session-portal-pip-head.is-draggable {
   cursor: grab;
+}
+
+/* Keep the window actions reachable even at the minimum resizable width. */
+.session-portal-pip-card-shell:not(.is-collapsed) .session-portal-pip-head {
+  flex-wrap: wrap;
+  justify-content: flex-end;
+  flex: none;
+  padding: 5px 6px;
+  gap: 3px;
+}
+
+.session-portal-pip-card-shell:not(.is-collapsed) .session-portal-pip-title {
+  flex-basis: 0;
+}
+
+.session-portal-pip-card-shell:not(.is-collapsed) .session-portal-pip-head > button:not(.session-portal-pip-count-badge) {
+  flex: none;
+  width: 22px;
+  height: 22px;
+  padding: 0;
+}
+
+.session-portal-pip-head .pk-icon-btn.sm {
+  border: 0;
+  border-radius: 6px;
+  background: transparent;
+  color: var(--muted);
+}
+
+.session-portal-pip-head .pk-icon-btn.sm:hover {
+  background: var(--accent-soft);
+  color: var(--accent-text);
 }
 
 .session-portal-pip-ic {
