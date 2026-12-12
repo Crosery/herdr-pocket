@@ -6,7 +6,6 @@ import {
   fillCommand,
   needsServer,
   parseServer,
-  releaseAssetUrl,
   type CommandKey,
   type Server,
 } from "./config";
@@ -667,10 +666,8 @@ export function initDownloads(): void {
     if (versionPill) versionPill.textContent = `v${clean}`;
     if (notesLink) notesLink.href = `${SITE.releasesUrl}/tag/v${clean}`;
     if (sumsLink) sumsLink.href = `https://github.com/${SITE.repo}/releases/download/v${clean}/SHA256SUMS`;
-    for (const a of assetLinks) {
-      const suffix = a.dataset.asset;
-      if (suffix) a.href = releaseAssetUrl(suffix, clean);
-    }
+    // Unchanged platforms retain their original package names. Keep their static
+    // links until the API supplies the actual asset URLs for this release.
   };
 
   applyPinned(SITE.latestVersion);
