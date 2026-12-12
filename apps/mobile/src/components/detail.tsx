@@ -83,7 +83,7 @@ import { DIRECT_TYPING_RETRY_MS, resolveDirectTypingFlushError } from "../lib/di
 import { chunks, typingDiff } from "../lib/typing";
 import { useLive, usePending, useSettings } from "../lib/store";
 import { normalizeTermKeyLayout, TERM_KEYS, visibleTermKeys } from "../lib/termkeys";
-import { compactNum, money, relTime, shortPath } from "../lib/format";
+import { compactNum, contextTokenLabel, money, relTime, shortPath } from "../lib/format";
 import { TermScreen, type ScreenView, type ShownRow } from "../lib/termscreen";
 import { splitTerminalSymbolRuns } from "../lib/termGlyphs";
 import { harnessLook } from "../lib/harness";
@@ -175,7 +175,7 @@ function mobileSlashGlyph(kind: SlashIconKind): keyof typeof MaterialCommunityIc
 }
 import { usePalette } from "../theme/theme";
 import { agentStatusLabel, fonts, radius, space, statusColors, type Palette } from "../theme/tokens";
-import { computeComposerBarMetrics, computePopupMaxHeight, horizontalPad, MOBILE_ACTION_SIZE, quotaResetLabel } from "../lib/layoutMetrics";
+import { computeComposerBarMetrics, computePopupMaxHeight, horizontalPad, MOBILE_ACTION_SIZE, quotaResetLabel, usageCardMaxHeight } from "../lib/layoutMetrics";
 import { bumpKeyboardShowSeq, useKeyboardState } from "../lib/useKeyboardState";
 import { TermKeyboard } from "./TermKeyboard";
 import { EmptyState, IconTile, PocketToast, SendPill } from "./ui";
@@ -3498,7 +3498,7 @@ export function Composer({
 
   const telemetry = computeTurnTelemetry(liveSessionEvents, usageData, agent);
   const { usedPct, contextLimit, contextTokens, cacheHitPct, tps, ttftMs } = telemetry;
-  const contextLabel = usedPct !== null ? `${Math.round(usedPct)}%` : contextTokens ? compactNum(contextTokens) : "CTX";
+  const contextLabel = usedPct !== null ? `${Math.round(usedPct)}%` : contextTokens ? contextTokenLabel(contextTokens) : "CTX";
   const speed = tps === null ? "— tok/s" : formatOutputRate(tps);
   const usageModel = usageData?.model || effectiveCurrentModel;
   const usageCardNode = usageOpen ? (
@@ -3513,7 +3513,7 @@ export function Composer({
         backgroundColor: p.surface,
         borderWidth: 1,
         borderColor: p.divider,
-        maxHeight: popupMaxHeight,
+        maxHeight: usageCardMaxHeight(height, androidAlreadyResized ? 0 : keyboardHeight),
         overflow: "hidden",
         gap: space.sm,
       }}
@@ -3551,7 +3551,7 @@ export function Composer({
                   {usedPct !== null ? `${fmtPctClean(usedPct)} 已用` : "用量"}
                 </Text>
                 <Text style={{ fontFamily: fonts.mono, fontSize: 11.5, color: p.muted }}>
-                  {contextLimit ? `${compactNum(contextTokens)} / ${telemetry.contextLimitInferred ? "~" : ""}${compactNum(contextLimit)}` : contextTokens ? `${compactNum(contextTokens)} tok` : "暂无读数"}
+                  {contextLimit ? `${contextTokenLabel(contextTokens)} / ${telemetry.contextLimitInferred ? "~" : ""}${contextTokenLabel(contextLimit)}` : contextTokens ? `${contextTokenLabel(contextTokens)} tok` : "暂无读数"}
                 </Text>
               </View>
               {usedPct !== null && (
@@ -5941,7 +5941,7 @@ export function InfoView({ agent, bottomInset }: { agent: Agent; bottomInset: nu
           <View style={{ flexDirection: "row", justifyContent: "space-between" }}>
             <Text style={{ fontFamily: fonts.bodyBold, color: p.ink }}>上下文用量</Text>
             <Text style={{ color: p.muted }}>
-              {compactNum(agent.contextTokens)} / {compactNum(effectiveLimit)}
+              {contextTokenLabel(agent.contextTokens)} / {contextTokenLabel(effectiveLimit)}
             </Text>
           </View>
           <PocketProgress progress={Math.min(1, ratio)} color={ratio > 0.8 ? p.error : p.lavender} height={8} />

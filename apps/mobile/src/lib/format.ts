@@ -92,6 +92,12 @@ export function compactNum(n?: number): string | null {
   return String(n);
 }
 
+/** Context limits need the desktop meter's two decimals for values like 1.05M. */
+export function contextTokenLabel(n?: number): string | null {
+  if (n != null && Number.isFinite(n) && n >= 1_000_000) return `${Number((n / 1_000_000).toFixed(2))}M`;
+  return compactNum(n);
+}
+
 export function greeting(d = new Date()): string {
   const h = d.getHours();
   if (h < 5) return "夜深啦";

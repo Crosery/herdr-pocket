@@ -98,15 +98,27 @@ export function computeComposerBarMetrics(windowWidth: number, textScale: number
   };
 }
 
+// Keep the header and composer clear, using the same reserve for each inline panel.
+const COMPOSER_AND_HEADER_RESERVE = 220;
+const MIN_SCROLLABLE_POPUP = 120;
+function popupRoom(windowHeight: number, keyboardHeight: number): number {
+  const h = Number.isFinite(windowHeight) && windowHeight > 0 ? windowHeight : 844;
+  const kb = Number.isFinite(keyboardHeight) && keyboardHeight > 0 ? keyboardHeight : 0;
+  return Math.max(0, h - kb - COMPOSER_AND_HEADER_RESERVE);
+}
+
+/** Use all available room for quota rows. A short report still takes only its intrinsic height. */
+export function usageCardMaxHeight(windowHeight: number, keyboardHeight: number): number {
+  return Math.max(MIN_SCROLLABLE_POPUP, popupRoom(windowHeight, keyboardHeight));
+}
+
 /**
- * Clamps floating composer popups (slash commands, model/thinking picker, usage card)
+ * Clamps floating composer popups (slash commands and model/thinking picker)
  * to the remaining space above the keyboard so they do not cover the header.
  */
 export function computePopupMaxHeight(windowHeight: number, keyboardHeight: number): number {
-  const h = Number.isFinite(windowHeight) && windowHeight > 0 ? windowHeight : 844;
-  const kb = Number.isFinite(keyboardHeight) && keyboardHeight > 0 ? keyboardHeight : 0;
-  const available = Math.max(0, h - kb - 220);
-  return Math.max(120, Math.min(340, Math.round(available * 0.65)));
+  const available = popupRoom(windowHeight, keyboardHeight);
+  return Math.max(MIN_SCROLLABLE_POPUP, Math.min(340, Math.round(available * 0.65)));
 }
 
 /**
