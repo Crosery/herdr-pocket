@@ -7,12 +7,23 @@ import { MaterialCommunityIcons } from "@expo/vector-icons";
 import { useLive, useSettings } from "../lib/store";
 import { loadToken } from "../lib/auth";
 import { persistTutorialStatus } from "../lib/relay";
+import {
+  activateWalkthrough,
+  createInitialWalkthroughState,
+  deactivateWalkthrough,
+  resolveWalkthroughDisplayHint,
+  stepWalkthroughTo,
+  syncWalkthroughPathname,
+  walkthroughStatesEqual,
+  type MobileTourRoute,
+  type MobileWalkthroughState,
+} from "../lib/mobileWalkthrough";
 import { usePalette } from "../theme/theme";
 import { fonts, radius, space } from "../theme/tokens";
 
 interface MobileTourStep {
   id: string;
-  route: "/devices" | "/agents" | "/" | "/settings";
+  route: MobileTourRoute;
   badge: string;
   icon: "laptop" | "robot-outline" | "chat-processing-outline" | "cog-outline";
   title: string;
@@ -74,7 +85,7 @@ export function MobileWalkthroughOverlay() {
   const synced = useLive((s) => s.tutorialServerSynced);
   const replayOpen = useLive((s) => s.tutorialReplayOpen);
   const [graceElapsed, setGraceElapsed] = useState(false);
-  const [step, setStep] = useState(0);
+  const [tourState, setTourState] = useState<MobileWalkthroughState>(() => createInitialWalkthroughState());
 
   useEffect(() => {
     if (!hydrated || !server || tutorialStatus !== 0 || synced) {
@@ -89,24 +100,52 @@ export function MobileWalkthroughOverlay() {
   const active = replayOpen || autoOpen;
   const mode: "replay" | "auto" = replayOpen ? "replay" : "auto";
 
-  // Keep the real screen navigated to the active step's tab when stepping through.
+  // Derive the effective state synchronously so user-initiated tab switches (e.g. tapping an online
+  // computer on `/devices` to navigate to `/agents?host=...`) update the card on the very same frame.
+  const effectiveState = active
+    ? tourState.active
+      ? syncWalkthroughPathname(tourState, pathname)
+      : activateWalkthrough(tourState, pathname).state
+    : tourState;
+
+  // Commit activation/deactivation and keep step state reconciled with Expo Router pathname changes.
   useEffect(() => {
-    if (!active) return;
-    const target = STEPS[step];
-    if (!target) return;
-    const isTabRoute = pathname === "/" || pathname === "/agents" || pathname === "/devices" || pathname === "/settings";
-    if (isTabRoute && pathname !== target.route) {
-      router.navigate(target.route);
+    if (!active) {
+      if (tourState.active) {
+        setTourState(deactivateWalkthrough());
+      }
+      return;
     }
-  }, [active, step]);
+    if (!tourState.active) {
+      const transition = activateWalkthrough(tourState, pathname);
+      setTourState(transition.state);
+      if (transition.navigateTo) {
+        router.navigate(transition.navigateTo);
+      }
+      return;
+    }
+    const syncedState = syncWalkthroughPathname(tourState, pathname);
+    if (!walkthroughStatesEqual(tourState, syncedState)) {
+      setTourState(syncedState);
+    }
+  }, [active, pathname, tourState]);
 
   if (!active) return null;
 
+  const step = effectiveState.step;
   const cur = STEPS[Math.min(step, STEPS.length - 1)]!;
   const isLast = step >= STEPS.length - 1;
+  const displayActionHint = resolveWalkthroughDisplayHint(step, cur.actionHint, pathname, effectiveState.pendingRoute);
+
+  const goToStep = (nextStep: number) => {
+    const transition = stepWalkthroughTo(effectiveState, nextStep, pathname);
+    setTourState(transition.state);
+    if (transition.navigateTo) {
+      router.navigate(transition.navigateTo);
+    }
+  };
 
   const closeTour = async (kind: "complete" | "skip") => {
-    setStep(0);
     if (mode === "replay") {
       useLive.setState({ tutorialReplayOpen: false });
       return;
@@ -188,7 +227,7 @@ export function MobileWalkthroughOverlay() {
           }}
         >
           <MaterialCommunityIcons name="compass-outline" size={14} color={p.accentText} />
-          <Text style={{ flex: 1, fontSize: 12, fontFamily: fonts.bodyBold, color: p.accentText }}>{cur.actionHint}</Text>
+          <Text style={{ flex: 1, fontSize: 12, fontFamily: fonts.bodyBold, color: p.accentText }}>{displayActionHint}</Text>
         </View>
 
         <View style={{ flexDirection: "row", alignItems: "center", justifyContent: "space-between", gap: 8, paddingTop: 2 }}>
@@ -196,7 +235,7 @@ export function MobileWalkthroughOverlay() {
             {step > 0 ? (
               <Pressable
                 accessibilityRole="button"
-                onPress={() => setStep((s) => Math.max(0, s - 1))}
+                onPress={() => goToStep(step - 1)}
                 style={{ paddingHorizontal: 10, paddingVertical: 7, borderRadius: radius.md, backgroundColor: p.surface2 }}
               >
                 <Text style={{ fontSize: 12.5, fontFamily: fonts.bodyBold, color: p.ink }}>上一步</Text>
@@ -217,7 +256,7 @@ export function MobileWalkthroughOverlay() {
               accessibilityRole="button"
               onPress={() => {
                 if (isLast) void closeTour("complete");
-                else setStep((s) => Math.min(STEPS.length - 1, s + 1));
+                else goToStep(step + 1);
               }}
               style={{ paddingHorizontal: 14, paddingVertical: 7, borderRadius: radius.md, backgroundColor: p.primary }}
             >
