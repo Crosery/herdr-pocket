@@ -6263,13 +6263,15 @@ html[data-app-focused="false"] .t3-composer-shell > .usage-card,
 }
 
 .usage-provider-tabs {
-  overflow-x: auto;
-  gap: 16px;
+  flex-wrap: wrap;
+  gap: 0 16px;
   border-bottom: 1px solid var(--divider);
 }
 
 .usage-provider-tab {
   flex: none;
+  max-width: 100%;
+  overflow-wrap: anywhere;
   font: inherit;
   font-weight: 600;
   color: var(--muted);
@@ -6300,11 +6302,12 @@ html[data-app-focused="false"] .t3-composer-shell > .usage-card,
 .usage-quota-row {
   display: grid;
   align-items: center;
-  grid-template-columns: minmax(0, 5em) 1fr 6.5em 8em;
+  grid-template-columns: minmax(0, 5em) minmax(2em, 1fr) auto auto;
   gap: 8px;
   font-size: calc(11.5px * var(--ts, 1));
 }
 
+.usage-quota-row > * { min-width: 0; overflow-wrap: anywhere; }
 .usage-quota-row .mono { text-align: right; }
 .usage-quota-row .usage-track { height: 4px; }
 
@@ -6453,13 +6456,17 @@ html[data-app-focused="false"] .t3-composer-shell > .usage-card,
   .usage-card-body { padding: 12px; }
   .usage-card-head { padding-left: 12px; }
   .usage-metrics, .usage-totals summary { gap: 6px 10px; }
-  .usage-quota-row { grid-template-columns: minmax(0, 4.5em) 1fr auto auto; }
+}
+
+@container usagecard (max-width: 410px) {
+  .usage-quota-row { grid-template-columns: minmax(0, 1fr) minmax(0, auto) minmax(0, auto); row-gap: 4px; }
+  .usage-quota-row .usage-track { grid-area: 2 / 1 / auto / -1; }
 }
 
 @container usagecard (max-width: 320px) {
   .usage-sub { display: none; }
-  .usage-quota-row { grid-template-columns: 1fr auto auto; }
-  .usage-quota-row .usage-track { grid-area: 2 / 1 / auto / -1; }
+  .usage-quota-row { display: flex; flex-wrap: wrap; justify-content: space-between; }
+  .usage-quota-row .usage-track { order: 1; flex-basis: 100%; }
 }
 
 .composer-telemetry-group {

@@ -3,6 +3,7 @@ import { createPortal } from "react-dom";
 import { AlertTriangle, ChevronDown, RefreshCw, Terminal, X } from "lucide-react";
 import {
   usageQuotaSummary,
+  selectUsageProvider,
   fmtLatencyClean,
   fmtPctClean,
   formatOutputRate,
@@ -322,13 +323,13 @@ function UsageTotals({ session: s }: { session: NonNullable<AgentUsageReport["se
   return (
     <details className="usage-totals">
       <summary>
-        <span>今日 <b className="mono">{fmtUsd(t.todayCost, todayUnpriced, t.todaySteps)}</b></span>
-        <span>会话 <b className="mono">{fmtUsd(t.cost, t.unpriced, t.steps)}</b></span>
+        {t.costScope === "both" && <span>今日 <b className="mono">{fmtUsd(t.todayCost, todayUnpriced, t.todaySteps)}</b></span>}
+        <span>{t.costScope === "same" ? "今日与会话" : "会话"} <b className="mono">{fmtUsd(t.cost, t.unpriced, t.steps)}</b></span>
         <span className="mono">{fmtTokens(t.input + t.output)} tok</span>
         <span className="usage-expand">明细 <ChevronDown size={13} /></span>
       </summary>
       <div className="usage-breakdown mono">
-        <span>{s.turns} 轮 · {t.steps} 步 · 今日 {t.todaySteps} 步</span>
+        <span>{s.turns} 轮 · {t.steps} 步{t.costScope === "both" && ` · 今日 ${t.todaySteps} 步`}</span>
         <span>入 {fmtTokens(t.input)} · 出 {fmtTokens(t.output)}{t.cache > 0 && ` · 缓存 ${fmtTokens(t.cache)}`}</span>
         {subCount > 0 && <>
           <span>主会话 {s.steps} 步 · {fmtUsd(s.costUsd, s.unpricedSteps, s.steps)}</span>
@@ -369,12 +370,13 @@ export function AgentUsageCard({
   const model = report?.model || agent.model || "";
   const effort = formatEffortTag(agent.thinkingLevel);
   const warnRemainingPct = quotaAlertPrefsStore.use((st) => st.warnRemainingPct);
-  const { groups, alerts } = useMemo(
+  const summary = useMemo(
     () => usageQuotaSummary(report?.quotas ?? [], agent.harness, model || undefined, warnRemainingPct),
     [agent.harness, model, report?.quotas, warnRemainingPct],
   );
   const [provider, selectProvider] = useState("");
-  const active = groups.find((g) => g.providerKey === provider) ?? groups[0];
+  const { groups } = summary;
+  const { active, alerts, hint } = selectUsageProvider(summary, provider);
   const alert = alerts[0];
   const { usedPct, contextTokens, contextLimit, tps, ttftMs, cacheHitPct } = telemetry;
   const speedLabel = telemetry.speedSource === "events" ? "生成" : "轮均";
@@ -578,12 +580,9 @@ export function AgentUsageCard({
               ))}
             </div>
             {alert && (
-              <div className={`usage-alert sev-${alert.severity}`} data-testid="usage-quota-alert-banner" role="status" title={alert.headline}>
+              <div className={`usage-alert sev-${alert.severity}`} data-testid="usage-quota-alert-banner" role="status" aria-label={alert.headline} title={alert.headline}>
                 <AlertTriangle size={13} aria-hidden="true" />
-                <span>{alert.providerTitle} {alert.windowLabel} 剩 {fmtPctClean(alert.remainPct)}
-                  {alert.pace?.projectedExhaustText ? ` · ${alert.pace.projectedExhaustText}` : alert.resetText ? ` · ${alert.resetText} 重置` : ""}
-                  {alerts.length > 1 && ` +${alerts.length - 1}`}
-                </span>
+                <span>{hint}</span>
               </div>
             )}
             <div role="tabpanel" id={`${uid}-panel`} aria-labelledby={`${uid}-${groups.indexOf(active)}`} className="usage-quota-list">

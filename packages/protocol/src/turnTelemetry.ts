@@ -43,12 +43,14 @@ export function fmtLatencyClean(ms: number): string {
   return `${(ms / 1000).toFixed(ms >= 10_000 ? 1 : 2)}s`;
 }
 
-export function normalizeQuotaWindowLabel(rawLabel: string): string {
-  const clean = rawLabel.trim();
-  if (/5\s*(?:小时|h|hr)/i.test(clean)) return "5h窗口";
-  if (/(?:7\s*天|weekly|周)/i.test(clean)) return "周额度";
-  if (/24\s*(?:小时|h)|1\s*天|daily|日/i.test(clean)) return "日额度";
-  return clean || "窗口";
+export function normalizeQuotaWindowLabel(rawLabel: string, providerTitle?: string): string {
+  const [window = "", ...parts] = rawLabel.split("·").map((part) => part.trim());
+  const suffix = parts.filter((part) => part && part.toLowerCase() !== providerTitle?.toLowerCase());
+  let label = window || "窗口";
+  if (/^5\s*(?:小时|hr?s?)(?:滑动)?(?:窗口)?$/i.test(window)) label = "5h窗口";
+  else if (/^(?:7\s*(?:天|days?|d)(?:周额度)?|weekly|周额度|每周)$/i.test(window)) label = "周额度";
+  else if (/^(?:24\s*(?:小时|h)|1\s*(?:天|d)|daily|日额度|每日)$/i.test(window)) label = "日额度";
+  return [label, ...suffix].join(" · ");
 }
 
 interface QuotaWindow {
@@ -71,7 +73,7 @@ export function groupQuotasByProvider(quotas: readonly AgentQuotaBar[], now = Da
       groups.set(providerKey, group);
     }
     group.bars.push({
-      windowLabel: normalizeQuotaWindowLabel(q.label),
+      windowLabel: normalizeQuotaWindowLabel(q.label, group.title),
       remainPct: Math.round(clampPct(100 - q.usedPct) * 10) / 10,
       usedPct: clampPct(q.usedPct),
       resetText: formatQuotaResetCountdown(q.resetAt, now),
@@ -95,6 +97,17 @@ export function usageQuotaSummary(
     groups: groupQuotasByProvider(sorted, nowMs),
     alerts: evaluateQuotaAlerts(sorted, { warnRemainingPct, nowMs }),
   };
+}
+
+/** Show timing or severity once. The window row already carries the remaining fraction and reset. */
+export function selectUsageProvider(data: ReturnType<typeof usageQuotaSummary>, selected?: string | null) {
+  const active = data.groups.find((g) => g.providerKey === selected) ?? data.groups[0];
+  const alerts = data.alerts.filter((a) => a.providerKey === active?.providerKey);
+  const alert = alerts[0];
+  if (!alert) return { active, alerts, hint: "" };
+  const window = normalizeQuotaWindowLabel(alert.windowLabel, alert.providerTitle);
+  const status = alert.severity === "exhausted" ? "已耗尽" : alert.pace?.projectedExhaustText || "余量不足";
+  return { active, alerts, hint: `${window} ${status}${alerts.length > 1 ? ` · 另有 ${alerts.length - 1} 项` : ""}` };
 }
 
 /** Only the current request may publish or finish. A manual refresh supersedes background reads. */
@@ -140,12 +153,16 @@ export function mergeLiteUsageReport(prev: AgentUsageReport | null, next: AgentU
 }
 
 export function sessionTotals(s: NonNullable<AgentUsageReport["session"]>) {
+  const steps = s.steps + (s.subagentSteps ?? 0);
+  const cost = s.costUsd + (s.subagentCostUsd ?? 0);
+  const unpriced = s.unpricedSteps + (s.subagentUnpricedSteps ?? 0);
+  const todayCost = (s.todayCostUsd ?? s.costUsd) + (s.todaySubagentCostUsd ?? 0);
+  const todaySteps = (s.todaySteps ?? s.steps) + (s.todaySubagentSteps ?? 0);
+  const costScope = s.todayCostUsd == null ? "session"
+    : cost === todayCost && steps === todaySteps && unpriced === (s.todayUnpricedSteps ?? s.unpricedSteps)
+      ? "same" : "both";
   return {
-    steps: s.steps + (s.subagentSteps ?? 0),
-    cost: s.costUsd + (s.subagentCostUsd ?? 0),
-    unpriced: s.unpricedSteps + (s.subagentUnpricedSteps ?? 0),
-    todayCost: (s.todayCostUsd ?? s.costUsd) + (s.todaySubagentCostUsd ?? 0),
-    todaySteps: (s.todaySteps ?? s.steps) + (s.todaySubagentSteps ?? 0),
+    steps, cost, unpriced, todayCost, todaySteps, costScope,
     input: s.input + (s.subagentTokens?.input ?? 0),
     output: s.output + (s.subagentTokens?.output ?? 0),
     cache: s.cacheRead + (s.subagentTokens?.cacheRead ?? 0),

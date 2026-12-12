@@ -25,6 +25,7 @@ import {
   mergeLiteUsageReport,
   sessionTotals,
   usageQuotaSummary,
+  selectUsageProvider,
   extractRewindTurns,
   findModelOptionForModel,
   getRewindCapabilityInfo,
@@ -3531,15 +3532,16 @@ export function Composer({
             <PocketSpinner size={18} />
           </View>
         ) : usageData ? (() => {
-          const { groups: list, alerts: quotaAlerts } = usageQuotaSummary(
+          const summary = usageQuotaSummary(
             usageData.quotas, agent.harness, usageData.model ?? agent.model, DEFAULT_QUOTA_WARN_REMAINING_PCT,
           );
+          const { groups: list } = summary;
+          const { active: current, alerts: quotaAlerts, hint } = selectUsageProvider(summary, quotaTab);
           const primaryAlert = quotaAlerts[0] ?? null;
           return (
           <>
             {primaryAlert ? (() => {
               const alertStyle = quotaAlertBannerStyle(primaryAlert.severity, p);
-              const extraCount = quotaAlerts.length - 1;
               return (
                 <View
                   accessibilityRole="alert"
@@ -3573,9 +3575,7 @@ export function Composer({
                       color: alertStyle.fg,
                     }}
                   >
-                    {extraCount > 0
-                      ? `${primaryAlert.headline} · 另有 ${extraCount} 项预警`
-                      : primaryAlert.headline}
+                    {hint}
                   </Text>
                 </View>
               );
@@ -3600,11 +3600,10 @@ export function Composer({
                 {cacheHitPct !== null && <Text style={{ fontFamily: fonts.mono, fontSize: 11, color: p.muted }}>缓存 {fmtPctClean(cacheHitPct)}</Text>}
               </View>
             </View>
-            {list.length > 0 ? (() => {
-              const current = list.find((g) => g.providerKey === quotaTab) ?? list[0]!;
+            {current ? (() => {
               return (
                 <View style={{ gap: 6, paddingTop: 6, borderTopWidth: 1, borderTopColor: p.divider }}>
-                  <ScrollView horizontal showsHorizontalScrollIndicator={false} contentContainerStyle={{ gap: 14 }}>
+                  <View style={{ flexDirection: "row", flexWrap: "wrap", columnGap: 14 }}>
                     {list.map((g) => {
                       const on = g === current;
                       return (
@@ -3615,26 +3614,24 @@ export function Composer({
                         </Pressable>
                       );
                     })}
-                  </ScrollView>
+                  </View>
                   {current.bars.map((b, bi) => {
                     const paceStyle = b.pace ? quotaPaceToneStyle(b.pace.status, p) : null;
                     return (
                       <View key={bi} style={{ gap: 3 }}>
-                        <View style={{ flexDirection: "row", alignItems: "center", gap: 8 }}>
-                          <Text numberOfLines={1} style={{ minWidth: 46, maxWidth: 112, flexShrink: 1, fontSize: 11, color: p.muted }}>
+                        <View style={{ flexDirection: "row", alignItems: "center", justifyContent: "space-between", flexWrap: "wrap", gap: 4 }}>
+                          <Text style={{ minWidth: 0, flexShrink: 1, fontSize: 11, color: p.muted }}>
                             {b.windowLabel}
                           </Text>
-                          <View style={{ flex: 1 }}>
-                            <PocketProgress
-                              progress={b.remainPct / QUOTA_PCT_MAX}
-                              color={b.remainPct < QUOTA_HEALTH_WARN_MIN_PCT ? p.error : b.remainPct < QUOTA_HEALTH_OK_MIN_PCT ? p.warn : p.sky}
-                              height={5}
-                            />
-                          </View>
                           <Text style={{ fontFamily: fonts.mono, fontSize: 11, color: p.ink }}>
                             {`剩 ${fmtPctClean(b.remainPct)}${b.resetText ? ` · ${b.resetText}` : ""}`}
                           </Text>
                         </View>
+                        <PocketProgress
+                          progress={b.remainPct / QUOTA_PCT_MAX}
+                          color={b.remainPct < QUOTA_HEALTH_WARN_MIN_PCT ? p.error : b.remainPct < QUOTA_HEALTH_OK_MIN_PCT ? p.warn : p.sky}
+                          height={5}
+                        />
                         {b.pace && paceStyle && (showUsageDetails || b.pace.status === "fast" || b.pace.status === "exhausted") ? (
                           <View
                             style={{
@@ -3664,7 +3661,7 @@ export function Composer({
                                 {b.pace.label}
                               </Text>
                             </View>
-                            {b.pace.projectedExhaustText ? (
+                            {b.pace.projectedExhaustText && b.pace.projectedExhaustText !== primaryAlert?.pace?.projectedExhaustText ? (
                               <Text
                                 numberOfLines={1}
                                 style={{
@@ -3696,15 +3693,15 @@ export function Composer({
                   <Pressable accessibilityRole="button" accessibilityState={{ expanded: showUsageDetails }}
                     onPress={() => setShowUsageDetails((open) => !open)}
                     style={{ flexDirection: "row", flexWrap: "wrap", alignItems: "center", justifyContent: "space-between", gap: 6, paddingVertical: 8, borderTopWidth: 1, borderTopColor: p.divider }}>
-                    <Text style={{ fontFamily: fonts.monoBold, fontSize: 11.5, color: p.ink }}>今日 {cost(t.todayCost, s.todayUnpricedSteps ?? s.unpricedSteps, t.todaySteps)}</Text>
-                    <Text style={{ fontFamily: fonts.monoBold, fontSize: 11.5, color: p.ink }}>会话 {cost(t.cost, t.unpriced, t.steps)}</Text>
+                    {t.costScope === "both" && <Text style={{ fontFamily: fonts.monoBold, fontSize: 11.5, color: p.ink }}>今日 {cost(t.todayCost, s.todayUnpricedSteps ?? s.unpricedSteps, t.todaySteps)}</Text>}
+                    <Text style={{ fontFamily: fonts.monoBold, fontSize: 11.5, color: p.ink }}>{t.costScope === "same" ? "今日与会话" : "会话"} {cost(t.cost, t.unpriced, t.steps)}</Text>
                     <Text style={{ fontFamily: fonts.mono, fontSize: 11, color: p.muted }}>{compactNum(t.input + t.output)} tok</Text>
                     <Text style={{ fontSize: 11, color: p.accentText }}>{showUsageDetails ? "收起" : "明细"}</Text>
                   </Pressable>
                   {showUsageDetails && (
                     <View style={{ gap: 4 }}>
                       <Text style={{ fontFamily: fonts.mono, fontSize: 11, color: p.muted }}>
-                        {`${s.turns} 轮 · ${t.steps} 步 · 今日 ${t.todaySteps} 步${s.subagentCount ? ` · 含 ${s.subagentCount} 个子 Agent` : ""}`}
+                        {`${s.turns} 轮 · ${t.steps} 步${t.costScope === "both" ? ` · 今日 ${t.todaySteps} 步` : ""}${s.subagentCount ? ` · 含 ${s.subagentCount} 个子 Agent` : ""}`}
                       </Text>
                       <Text style={{ fontFamily: fonts.mono, fontSize: 11, color: p.muted }}>
                         {`入 ${compactNum(t.input)} · 出 ${compactNum(t.output)}${t.cache ? ` · 缓存 ${compactNum(t.cache)}` : ""}`}
