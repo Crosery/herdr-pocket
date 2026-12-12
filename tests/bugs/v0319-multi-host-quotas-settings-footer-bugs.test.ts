@@ -2305,10 +2305,11 @@ describe("V319-CHROME-01: real Headless Chrome E2E across Light/Dark 1440x900, N
       await waitForExpr(
         `Boolean(
           document.querySelector('.v3-footer [data-tour="sidebar-server"]') &&
-          document.querySelectorAll('[data-testid="status-quota-strip"] [data-testid="status-quota-chip"]').length >= 3
+          document.querySelectorAll('[data-testid="status-quota-strip"] [data-testid="status-quota-chip"]').length === 1 &&
+          document.querySelector('[data-testid="status-quota-strip"] [data-testid="status-quota-overflow"]')
         )`,
         10_000,
-        "sidebar footer server button and status quota chips in Light 1440x900",
+        "sidebar footer server button, single contextual quota chip and expand pill in Light 1440x900",
       );
       await settleLayout();
 

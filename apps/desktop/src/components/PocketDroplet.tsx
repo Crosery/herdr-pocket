@@ -3,10 +3,11 @@ import {
   ATTENTION_CATEGORY_META,
   attentionStore,
   dismissAttentionPeek,
+  isRuntimeAgentAttentionDismissed,
   jumpToAttentionAgent,
   type AttentionCategory,
 } from "../lib/attentionCenter";
-import { settingsStore } from "../lib/store";
+import { findAgent, settingsStore } from "../lib/store";
 import { XiaoyangOrb } from "./MascotAndVendor";
 
 function CategoryIcon({ category }: { category: AttentionCategory }) {
@@ -25,9 +26,20 @@ function CategoryIcon({ category }: { category: AttentionCategory }) {
 export function PocketDroplet() {
   const notifications = settingsStore.use((s) => s.notifications);
   const peek = attentionStore.use((s) => s.peek);
-  const totalCount = attentionStore.use((s) => s.items.length);
+  const items = attentionStore.use((s) => s.items);
+  attentionStore.use((s) => s.dismissSeq);
 
   if (!notifications || !peek) return null;
+
+  const peekAgent = findAgent(peek.agentKey);
+  if (peekAgent && isRuntimeAgentAttentionDismissed(peekAgent)) return null;
+
+  let totalCount = 0;
+  for (const item of items) {
+    const agent = findAgent(item.agentKey);
+    if (agent && isRuntimeAgentAttentionDismissed(agent)) continue;
+    totalCount += 1;
+  }
 
   const meta = ATTENTION_CATEGORY_META[peek.category];
   const mascotMood = peek.category === "completed" ? "idle" : "waiting";

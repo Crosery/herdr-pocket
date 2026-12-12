@@ -628,6 +628,7 @@ const SidebarSpaceRow = memo(function SidebarSpaceRow({
   const [tabDropOver, setTabDropOver] = useState(false);
   const label = space.name;
   const hasSplit = splitPageCount > 0;
+  const hasPagesPill = showTopology && pageCount > 0;
 
   useEffect(() => {
     if (!tabDropOver) return;
@@ -710,32 +711,43 @@ const SidebarSpaceRow = memo(function SidebarSpaceRow({
       {collapsed ? null : (
         <>
           <span className="v3-row-label truncate">{label}</span>
-          {showTopology && pageCount > 0 ? (
-            <button
-              type="button"
-              className={`v3-space-pages-pill${drawerExpanded ? " open" : ""}${hasSplit ? " has-split" : ""}${isSplitPeerHover ? " is-peer-hover" : ""}`}
-              aria-expanded={drawerExpanded}
-              aria-label={`${label} 共有 ${pageCount} 个工作页${hasSplit ? `，含 ${splitPageCount} 个分屏` : ""}，点击展开或切换`}
-              title={`${pageCount} 页${paneCount > pageCount ? ` · ${paneCount} 个窗格` : ""}（点击展开标签页与分屏快捷跳转）`}
-              onPointerDown={(e) => e.stopPropagation()}
-              onClick={(e) => {
-                e.stopPropagation();
-                onToggleDrawer(space);
-              }}
-            >
-              {hasSplit ? <Columns2 size={10} /> : null}
-              <span>{pageCount}页</span>
-              <ChevronDown size={10} className="v3-pill-caret" />
-            </button>
-          ) : null}
-          <span className="v3-count">{space.count}</span>
-          {space.count === 0 ? (
-            <span className="v3-ring" aria-label="暂无运行中 Agent" />
-          ) : space.blocked ? (
-            <span className="v3-need">需要你</span>
-          ) : (
-            <StatusMark group={space.best} />
-          )}
+          <div className="v3-space-meta">
+            {hasPagesPill ? (
+              <button
+                type="button"
+                className={`v3-space-pages-pill${drawerExpanded ? " open" : ""}${hasSplit ? " has-split" : ""}${isSplitPeerHover ? " is-peer-hover" : ""}`}
+                aria-expanded={drawerExpanded}
+                aria-label={`${label} 共有 ${pageCount} 个工作页${hasSplit ? `，含 ${splitPageCount} 个分屏` : ""}，点击展开或切换`}
+                title={`${pageCount} 页${paneCount > pageCount ? ` · ${paneCount} 个窗格` : ""}（点击展开标签页与分屏快捷跳转）`}
+                onPointerDown={(e) => e.stopPropagation()}
+                onClick={(e) => {
+                  e.stopPropagation();
+                  onToggleDrawer(space);
+                }}
+              >
+                {hasSplit ? <Columns2 size={10} /> : null}
+                <span>
+                  {pageCount}
+                  <span className="v3-space-pages-unit">页</span>
+                </span>
+                <ChevronDown size={10} className="v3-pill-caret" />
+              </button>
+            ) : null}
+            <span className={`v3-count${hasPagesPill ? " is-secondary" : ""}`}>{space.count}</span>
+            {space.count === 0 ? (
+              <span className="v3-ring" aria-label="暂无运行中 Agent" />
+            ) : space.blocked > 0 ? (
+              <span
+                className="v3-space-need-badge"
+                title={`有 ${space.blocked} 个 Agent 需要你处理`}
+                aria-label={`有 ${space.blocked} 个 Agent 需要你处理`}
+              >
+                {space.blocked}
+              </span>
+            ) : (
+              <StatusMark group={space.best} compact />
+            )}
+          </div>
           {machineOnline ? (
             <button
               type="button"

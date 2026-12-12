@@ -1,7 +1,7 @@
 import { Suspense, lazy, memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore, type DragEvent as ReactDragEvent, type MouseEvent as ReactMouseEvent, type PointerEvent as ReactPointerEvent } from "react";
 import { createPortal } from "react-dom";
 import { AlertTriangle, Bell, Check, ChevronDown, ChevronRight, Columns2, Copy, Equal, ExternalLink, EyeOff, File, FileText, FolderInput, FolderOpen, FolderTree, Gauge, GitBranch, Globe, GripHorizontal, HelpCircle, Keyboard, LayoutGrid, Maximize2, MessageSquare, Minimize2, MoreHorizontal, PanelTop, Pencil, Pin, PinOff, Plus, RotateCcw, Rows2, Save, ScreenShare, Search, ShieldAlert, Sparkles, SquareArrowOutUpRight, Terminal, Trash2, X } from "lucide-react";
-import type { Agent, ConvEvent, SpaceInfo, SubSession } from "@herdr-pocket/protocol";
+import type { Agent, ConvEvent, FocusedQuotaAgentContext, SpaceInfo, SubSession } from "@herdr-pocket/protocol";
 import { PocketButton, PocketErrorBoundary, PocketInput, PocketModal, PocketSelect, overlayStore, useToast } from "../components/PocketUI";
 import { InstanceRuntimePopover } from "../components/InstanceRuntimePopover";
 import { ProcessDetailModalHost } from "../components/ProcessDetailModal";
@@ -58,6 +58,7 @@ import {
   attentionStore,
   clearAllAttentionItems,
   dismissAttentionItem,
+  isRuntimeAgentAttentionDismissed,
   jumpToAttentionAgent,
   jumpToNextAttentionItem,
   type AttentionCategory,
@@ -4902,6 +4903,7 @@ export const ShellStatus = memo(function ShellStatus({ onConnectRelay }: { onCon
   const selectedSpace = shellStore.use((s) => s.selectedSpace);
   const activeBySpace = shellStore.use((s) => s.activeBySpace);
   const localHostId = useLocalHostDeviceId();
+  const attentionDismissSeq = attentionStore.use((s) => s.dismissSeq);
   const statusSummarySig = liveStore.use((s) => {
     const byKey = getAgentByKeyIndex(s.agents);
     const statusActiveId = activeTabIdForSpace(
@@ -4917,14 +4919,14 @@ export const ShellStatus = memo(function ShellStatus({ onConnectRelay }: { onCon
         : null;
     const ag = focusedAgentKey ? byKey.get(focusedAgentKey) : undefined;
 
-    let blockedCount = 0;
+    const blockedKeys: string[] = [];
     const [selDevice, selSpace] = selectedSpace ? (selectedSpace.split("\u0000") as [string, string]) : [null, null];
     let hasSpaceAgent = false;
     for (const list of Object.values(s.agents)) {
       for (let i = 0; i < list.length; i += 1) {
         const a = list[i]!;
         if (!showShells && a.isShell) continue;
-        if (listGroup(a, s.devices) === "blocked") blockedCount += 1;
+        if (listGroup(a, s.devices) === "blocked") blockedKeys.push(a.key);
         if (!hasSpaceAgent && selDevice && a.deviceId === selDevice && (agentSpace(a) ?? "") === selSpace) {
           hasSpaceAgent = true;
         }
@@ -4941,10 +4943,38 @@ export const ShellStatus = memo(function ShellStatus({ onConnectRelay }: { onCon
         ? s.devices[selDevice]
         : (localHostId && s.devices[localHostId]?.online ? s.devices[localHostId] : undefined) ??
           Object.values(s.devices).find((d) => d.kind === "host" && d.online);
-    return `${blockedCount}\u0000${host?.id ?? ""}`;
+    const focusedSig = ag
+      ? `${ag.key}\u0002${ag.harness ?? ""}\u0002${ag.model ?? ""}\u0002${ag.deviceId}\u0002${ag.isShell || ag.exitedToShell ? "1" : "0"}`
+      : "";
+    return `${blockedKeys.join("\u0001")}\u0000${host?.id ?? ""}\u0000${focusedSig}`;
   });
-  const [blockedStr, hostId] = statusSummarySig.split("\u0000");
-  const blocked = Number(blockedStr) || 0;
+  const [blockedKeysSig = "", hostId = "", focusedAgentSig = ""] = statusSummarySig.split("\u0000");
+  const blocked = useMemo(() => {
+    void attentionDismissSeq;
+    if (!blockedKeysSig) return 0;
+    const byKey = getAgentByKeyIndex(liveStore.get().agents);
+    let count = 0;
+    for (const key of blockedKeysSig.split("\u0001")) {
+      if (!key) continue;
+      const agent = byKey.get(key);
+      if (agent && !isRuntimeAgentAttentionDismissed(agent)) {
+        count += 1;
+      }
+    }
+    return count;
+  }, [attentionDismissSeq, blockedKeysSig]);
+  const focusedQuotaAgent = useMemo<FocusedQuotaAgentContext | null>(() => {
+    if (!focusedAgentSig) return null;
+    const [key = "", harness = "", model = "", deviceId = "", isShellFlag = "0"] = focusedAgentSig.split("\u0002");
+    if (!key) return null;
+    return {
+      key,
+      ...(harness ? { harness } : {}),
+      ...(model ? { model } : {}),
+      ...(deviceId ? { deviceId } : {}),
+      isShell: isShellFlag === "1",
+    };
+  }, [focusedAgentSig]);
   const effectiveQuotaHostId = hostId || localHostId || undefined;
   const onlineHostsSig = liveStore.use((s) =>
     Object.values(s.devices)
@@ -5175,7 +5205,11 @@ export const ShellStatus = memo(function ShellStatus({ onConnectRelay }: { onCon
                   <PocketButton
                     size="sm"
                     variant="ghost"
-                    onClick={() => clearAllAttentionItems()}
+                    data-testid="ovis-clear-all"
+                    onClick={() => {
+                      clearAllAttentionItems();
+                      setOvisOpen(false);
+                    }}
                   >
                     全部已读
                   </PocketButton>
@@ -5197,7 +5231,7 @@ export const ShellStatus = memo(function ShellStatus({ onConnectRelay }: { onCon
         ) : null}
       </div>
 
-      <StatusQuotaStrip hostId={effectiveQuotaHostId} hosts={onlineQuotaHosts} />
+      <StatusQuotaStrip hostId={effectiveQuotaHostId} hosts={onlineQuotaHosts} focusedAgent={focusedQuotaAgent} />
 
       <div className="v3-status-right">
         <UpdateStatusSegment />

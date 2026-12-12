@@ -2802,11 +2802,12 @@ describe("I42-CHROME-01: real Headless Chrome E2E against built apps/desktop/dis
       await waitForExpr(
         `Boolean(
           document.querySelector('.v3-status') &&
-          document.querySelectorAll('[data-testid="status-quota-strip"] [data-testid="status-quota-chip"]').length >= 3 &&
+          document.querySelectorAll('[data-testid="status-quota-strip"] [data-testid="status-quota-chip"]').length === 1 &&
+          document.querySelector('[data-testid="status-quota-strip"] [data-testid="status-quota-overflow"]') &&
           document.querySelector('.v3-pane .v3-act-mode')
         )`,
         10_000,
-        "status quota chips and pane mode button in Light 1440x900",
+        "contextual single status quota chip, expand pill and pane mode button in Light 1440x900",
       );
 
       const lightStatus = await evalVal<{
@@ -2814,6 +2815,7 @@ describe("I42-CHROME-01: real Headless Chrome E2E against built apps/desktop/dis
         scrollW: number;
         clientW: number;
         statusText: string;
+        hasExpandPill: boolean;
         chips: Array<{ provider: string | null; text: string; classes: string; top: number; height: number }>;
       }>(`(() => {
         const st = document.querySelector('.v3-status');
@@ -2832,6 +2834,7 @@ describe("I42-CHROME-01: real Headless Chrome E2E against built apps/desktop/dis
           scrollW: st.scrollWidth,
           clientW: st.clientWidth,
           statusText: (st.textContent || '').trim(),
+          hasExpandPill: Boolean(document.querySelector('[data-testid="status-quota-strip"] [data-testid="status-quota-overflow"]')),
           chips,
         };
       })()`);
@@ -2844,18 +2847,13 @@ describe("I42-CHROME-01: real Headless Chrome E2E against built apps/desktop/dis
       assert.equal(lightStatus.statusText.includes("个 Agent"), false, "status bar must not show duplicate '个 Agent' count");
       assert.equal(lightStatus.statusText.includes("已连接"), false, "status bar must not show duplicate online relay label");
 
-      const chipProviders = new Set(lightStatus.chips.map((c) => c.provider));
-      assert.ok(chipProviders.has("claude"), "status bar must render Claude chip");
-      assert.ok(chipProviders.has("openai"), "status bar must render Codex chip");
-      assert.ok(chipProviders.has("agy"), "status bar must render AGY chip");
+      // v0.3.19 contextual smart single-chip bar: at most 1 primary contextual chip + expand pill
+      assert.equal(lightStatus.chips.length, 1, `status bar must render 1 contextual primary chip, got ${lightStatus.chips.length}`);
+      assert.equal(lightStatus.hasExpandPill, true, "status bar must render expand pill when multiple subscriptions exist");
 
-      const codexChip = lightStatus.chips.find((c) => c.provider === "openai")!;
-      assert.ok(codexChip.text.includes("Codex") && codexChip.text.includes("16%"), `Codex chip must show 16% remaining, got "${codexChip.text}"`);
-      assert.ok(codexChip.classes.includes("alert-warn"), `Codex chip must carry alert-warn class, got "${codexChip.classes}"`);
-
-      // Click chip #3 (AGY) -> inspect QuotaOverviewPopover above .v3-status with z-index === "56"
-      await clickSelector('[data-testid="status-quota-chip"][data-provider="agy"]');
-      await waitForExpr(`Boolean(document.querySelector('[data-testid="quota-overview-popover"]'))`, 5_000, "quota overview popover open on AGY chip");
+      // Click primary contextual chip -> inspect QuotaOverviewPopover above .v3-status with z-index === "56" containing all 3+ providers
+      await clickSelector('[data-testid="status-quota-strip"] [data-testid="status-quota-chip"]');
+      await waitForExpr(`Boolean(document.querySelector('[data-testid="quota-overview-popover"]'))`, 5_000, "quota overview popover open on primary chip");
 
       const lightPop = await evalVal<{
         top: number;
@@ -2905,6 +2903,9 @@ describe("I42-CHROME-01: real Headless Chrome E2E against built apps/desktop/dis
       assert.equal(lightPop.nativeCheckboxes, 0, "Popover must have 0 native checkboxes");
       assert.ok(lightPop.paceTicks >= 1, `Popover must render Pace ticks (got ${lightPop.paceTicks})`);
       assert.equal(EMOJI_RE.test(lightPop.text), false, "QuotaOverviewPopover text must contain zero emoji");
+      assert.ok(lightPop.text.includes("Claude"), "QuotaOverviewPopover must include Claude subscription");
+      assert.ok(lightPop.text.includes("Codex") && lightPop.text.includes("16%"), "QuotaOverviewPopover must include Codex 16% subscription");
+      assert.ok(lightPop.text.includes("AGY") || lightPop.text.includes("Antigravity"), "QuotaOverviewPopover must include Antigravity subscription");
 
       // ---------- 2. Dynamic Resize while Popover Open (1440x900 -> 860x640 -> 1280x420 -> 1440x900) ----------
       const resizeTrace: string[] = [];
@@ -2975,8 +2976,8 @@ describe("I42-CHROME-01: real Headless Chrome E2E against built apps/desktop/dis
       await pressEscape();
       await waitForExpr(`!document.getElementById('v3-palette-list')`, 5_000, "Command Palette closes on Escape");
 
-      // ---------- 4. ChatUI composer-quota-pill -> Terminal Mode Non-Switching AgentUsageCard + Live Resize ----------
-      // Visit ChatUI first so .chat-pane-layer mounts (chatVisited=true) & verify composer-quota-pill, then switch to Terminal mode
+      // ---------- 4. ChatUI .composer-foot (0 duplicate quota pill, 0 overlap, .composer-hud-pill -> .usage-card) -> Terminal Mode Non-Switching AgentUsageCard + Live Resize ----------
+      // Visit ChatUI first so .chat-pane-layer mounts (chatVisited=true) & verify .composer-foot stays uncluttered, then switch to Terminal mode
       const needsSwitchToChat = await evalVal<boolean>(
         `document.querySelector('.v3-pane .v3-act-mode')?.getAttribute('aria-label') === '切换到对话视图'`,
       );
@@ -2984,15 +2985,57 @@ describe("I42-CHROME-01: real Headless Chrome E2E against built apps/desktop/dis
         await clickSelector(".v3-pane .v3-act-mode");
       }
       await waitForExpr(
-        `Boolean(document.querySelector('[data-testid="composer-quota-pill"]'))`,
+        `Boolean(document.querySelector('.composer-foot .composer-hud-pill'))`,
         6_000,
-        "composer-quota-pill visible in ChatUI",
+        "composer-hud-pill visible in ChatUI",
       );
-      const composerPillText = await evalVal<string>(
-        `(document.querySelector('[data-testid="composer-quota-pill"]')?.textContent || '').trim()`,
+      const chatFootCheck = await evalVal<{
+        quotaPillCount: number;
+        scrollW: number;
+        clientW: number;
+        overlaps: string[];
+      }>(`(() => {
+        const foot = document.querySelector('.composer-foot');
+        const items = Array.from(foot.querySelectorAll('.composer-model-btn, .composer-effort-btn, .composer-hud-pill, .composer-send, .composer-stop-btn'))
+          .filter((el) => {
+            const st = getComputedStyle(el);
+            const r = el.getBoundingClientRect();
+            return st.display !== 'none' && st.visibility !== 'hidden' && r.width > 0 && r.height > 0;
+          })
+          .map((el) => ({ cls: el.className, r: el.getBoundingClientRect() }));
+        const overlaps = [];
+        for (let i = 0; i < items.length; i++) {
+          for (let j = i + 1; j < items.length; j++) {
+            const a = items[i].r;
+            const b = items[j].r;
+            const ox = Math.min(a.right, b.right) - Math.max(a.left, b.left);
+            const oy = Math.min(a.bottom, b.bottom) - Math.max(a.top, b.top);
+            if (ox > 1 && oy > 1) {
+              overlaps.push(items[i].cls + ' <-> ' + items[j].cls + ' (' + Math.round(ox) + 'x' + Math.round(oy) + ')');
+            }
+          }
+        }
+        return {
+          quotaPillCount: document.querySelectorAll('[data-testid="composer-quota-pill"]').length,
+          scrollW: foot.scrollWidth,
+          clientW: foot.clientWidth,
+          overlaps,
+        };
+      })()`);
+      assert.equal(chatFootCheck.quotaPillCount, 0, "ChatUI .composer-foot must NOT render duplicate [data-testid='composer-quota-pill']");
+      assert.ok(
+        chatFootCheck.scrollW <= chatFootCheck.clientW + 2,
+        `ChatUI .composer-foot must have 0 horizontal overflow (${chatFootCheck.scrollW} <= ${chatFootCheck.clientW + 2})`,
       );
-      assert.ok(composerPillText.includes("余"), `composer-quota-pill must contain '余', got "${composerPillText}"`);
-      assert.equal(EMOJI_RE.test(composerPillText), false, "composer-quota-pill must contain zero emoji");
+      assert.deepEqual(chatFootCheck.overlaps, [], `ChatUI .composer-foot core controls must have 0 overlap: ${chatFootCheck.overlaps.join("; ")}`);
+
+      // Clicking .composer-hud-pill in ChatUI still opens .usage-card with OAuth quotas
+      await clickSelector(".composer-foot .composer-hud-pill");
+      await waitForExpr(`Boolean(document.querySelector('.usage-card'))`, 5_000, "usage-card open from ChatUI .composer-hud-pill");
+      const chatUsageCardText = await evalVal<string>(`(document.querySelector('.usage-card')?.textContent || '').trim()`);
+      assert.ok(chatUsageCardText.includes("订阅") || chatUsageCardText.includes("额度") || chatUsageCardText.includes("%"), "ChatUI .usage-card must display quota details");
+      await pressEscape();
+      await waitForExpr(`!document.querySelector('.usage-card')`, 5_000, "ChatUI usage-card closed on Escape");
 
       // Switch to Terminal mode -> click pane-head-quota-chip -> .usage-card opens WITHOUT switching back to ChatUI
       await clickSelector(".v3-pane .v3-act-mode");
