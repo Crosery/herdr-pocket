@@ -2,8 +2,7 @@
  * Demo stand-in for the relay's assistant configuration (`mock://demo`):
  * providers, models, voice and prompts, changed in memory only. Like the relay
  * it never keeps a key: a key sent here only leaves its last characters behind.
- * Rules follow apps/relay/src/assistant/configstore.ts (rev, server providers
- * can't be removed, reset drops every phone change, at least one model).
+ * Mirrors relay revisions, server-provider tombstones and reset behavior.
  */
 import {
   voiceCatalogFor,
@@ -36,6 +35,7 @@ type Kept = { hint: string | null } | null;
 const keep = (key: string): Kept => ({ hint: key.length > 8 ? key.slice(-4) : null });
 
 interface DemoProvider {
+  deleted?: true;
   label?: string;
   protocol?: ModelProtocol;
   baseUrl?: string;
@@ -120,6 +120,7 @@ function providerViews(s: DemoSaved): Map<string, { view: ProviderView; issue?: 
   for (const id of ids) {
     const b = (SERVER.providers as Record<string, DemoProvider>)[id];
     const o = s.providers[id] ?? {};
+    if (o.deleted) continue;
     const key = keyView(o.key, b?.key);
     const auth = o.auth ?? b?.auth;
     const protocol = o.protocol ?? b?.protocol ?? "openai";
@@ -156,7 +157,7 @@ function view(): AssistantConfigView {
   const s = saved;
   const warnings: string[] = [];
   const providers = providerViews(s);
-  const models = s.models ?? SERVER.models;
+  const models = (s.models ?? SERVER.models).filter(m => !s.providers[m.provider]?.deleted);
   let usable = 0;
   for (const m of models) {
     const p = providers.get(m.provider);
@@ -184,18 +185,21 @@ function applyProvider(next: DemoSaved, p: ProviderPatch) {
   const id = p.id?.trim() ?? "";
   if (!PROVIDER_ID.test(id)) fail(400, "bad_request", `服务商的名字“${id}”不行：用小写字母、数字和短横线，字母开头。`);
   const server = id in SERVER.providers;
+  if (p.reset && p.remove) fail(400, "bad_request", "不能同时删除和恢复同一服务商。");
   if (p.reset) {
     if (!server) fail(400, "bad_request", "只有服务器上配的服务商才能恢复默认。");
+    if (next.providers[id]?.deleted && next.models?.length === 0) delete next.models;
     delete next.providers[id];
     return;
   }
   if (p.remove) {
-    if (server) fail(400, "bad_request", "服务器上配的服务商不能删，只能改，或者恢复成服务器上的设置。");
-    delete next.providers[id];
+    if (server) next.providers[id] = { deleted: true };
+    else delete next.providers[id];
     return;
   }
   const isNew = !server && !next.providers[id];
   const o: DemoProvider = { ...(next.providers[id] ?? {}) };
+  if (o.deleted) fail(400, "bad_request", "请先恢复已删除的服务器服务商。");
   if (p.label !== undefined) {
     const label = text(p.label, 40);
     if (label) o.label = label;
@@ -304,8 +308,12 @@ export const mockConfig = {
     }
     const next: DemoSaved = JSON.parse(JSON.stringify(saved)) as DemoSaved;
     for (const p of change.providers ?? []) applyProvider(next, p);
+    const removed = new Set(change.providers?.filter(p => p.remove).map(p => p.id.trim()));
+    const active = view().models;
+    const removingLast = active.length > 0 && active.every(m => removed.has(m.provider));
+    if (removingLast && change.models === undefined) fail(400, "bad_request", "请同时移除正在使用的模型。");
     if (change.models !== undefined) {
-      if (!change.models.length) fail(400, "bad_request", "至少要留一个模型。");
+      if (!change.models.length && !removingLast) fail(400, "bad_request", "至少要留一个模型。");
       if (change.models.length > 12) fail(400, "bad_request", "最多 12 个模型。");
       const seen = new Set<string>();
       next.models = [];
@@ -319,7 +327,9 @@ export const mockConfig = {
     }
     if (change.voice) applyVoice(next, change.voice);
     const known = new Set([...Object.keys(SERVER.providers), ...Object.keys(next.providers)]);
-    for (const m of next.models ?? SERVER.models) if (!known.has(m.provider)) fail(400, "bad_request", `模型 ${m.model} 用的服务商 ${m.provider} 不存在。`);
+    for (const [id, provider] of Object.entries(next.providers)) if (provider.deleted) known.delete(id);
+    if (change.models === undefined && next.models) next.models = next.models.filter(m => !removed.has(m.provider));
+    for (const m of next.models ?? SERVER.models.filter(m => !next.providers[m.provider]?.deleted)) if (!known.has(m.provider)) fail(400, "bad_request", `模型 ${m.model} 用的服务商 ${m.provider} 不存在。`);
     next.rev = saved.rev + 1;
     next.updatedAt = Date.now();
     next.updatedBy = DEMO_PHONE;
