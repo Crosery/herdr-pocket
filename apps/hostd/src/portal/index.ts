@@ -373,6 +373,27 @@ export class PortalManager {
     this.capture = new OsCaptureDriver(deps.captureDeps);
   }
 
+  // A browser portal can follow several CDP targets, each with its own seq
+  // starting at one. Preserve stable numbers for replay and keep the viewer
+  // watermark monotonic when switching tabs or reviving a crashed session.
+  private browserSequences?: WeakMap<PortalItem, { session: WeakRef<CdpSession>; offset: number; last: number }>;
+  private bindBrowserFrame(portalId: string, session: CdpSession, frame: PortalFramePayload): PortalFramePayload {
+    const item = this.items.get(portalId);
+    let seq = frame.seq;
+    if (item) {
+      const counters = this.browserSequences ??= new WeakMap();
+      let counter = counters.get(item);
+      if (counter?.session.deref() !== session) {
+        const offset = counter ? Math.max(0, counter.last + 1 - frame.seq) : 0;
+        counter = { session: new WeakRef(session), offset, last: 0 };
+        counters.set(item, counter);
+      }
+      seq += counter.offset;
+      counter.last = Math.max(counter.last, seq);
+    }
+    return frame.portalId === portalId && seq === frame.seq ? frame : { ...frame, portalId, seq };
+  }
+
   private resolveBrowserSession(portalId: string): CdpSession | undefined {
     const item = this.items.get(portalId);
     if (item?.aiBrowserSpaceId && this.aiBrowserEngine) {
@@ -525,7 +546,7 @@ export class PortalManager {
             void session.captureOnce().then((frame) => {
               if (!frame) return;
               if (this.aiBrowserSessionByPortal.get(portalId) !== session) return;
-              const bound = frame.portalId === portalId ? frame : { ...frame, portalId };
+              const bound = this.bindBrowserFrame(portalId, session, frame);
               this.emitPortalFrame(existing, bound);
             }).catch(() => {});
           }
@@ -957,11 +978,9 @@ export class PortalManager {
     const frameEv: PortalStreamEvent = { kind: "portal_frame", ...frame };
     this.deps.onPortalEvent(frameEv);
     for (const w of this.streamWatchers.values()) {
-      if (
-        w.portalId === item.id ||
-        (w.agentKey && item.agentKey && w.agentKey === item.agentKey) ||
-        (!w.portalId && !w.agentKey)
-      ) {
+      if (w.portalId === item.id) {
+        this.sendFrameToWatcher(w, frame, false);
+      } else if (!w.portalId && (!w.agentKey || w.agentKey === item.agentKey)) {
         w.send(frameEv);
       }
     }
@@ -1021,7 +1040,8 @@ export class PortalManager {
       this.syncBestBrowserScreencastConfig(portalId);
       let initialSync = true;
       w.offBrowser = sess.onFrame((frame) => {
-        const boundFrame = frame.portalId === portalId ? frame : { ...frame, portalId };
+        if (this.resolveBrowserSession(portalId) !== sess) return;
+        const boundFrame = this.bindBrowserFrame(portalId, sess, frame);
         const item = this.items.get(portalId);
         if (item) {
           if (boundFrame.url && boundFrame.url !== item.url) {
@@ -1331,7 +1351,8 @@ export class PortalManager {
         }
       }
       const rawFrame = sess ? await sess.captureOnce() : null;
-      const frame = rawFrame && rawFrame.portalId !== portalId ? { ...rawFrame, portalId } : rawFrame;
+      if (sess && this.resolveBrowserSession(portalId) !== sess) return { frame: null, item };
+      const frame = rawFrame && sess ? this.bindBrowserFrame(portalId, sess, rawFrame) : null;
       if (frame) {
         if (frame.url && frame.url !== item.url) {
           item.url = frame.url;
@@ -1448,6 +1469,8 @@ export class PortalManager {
   }
 
   private sendFrameToWatcher(w: PortalWatcher, frame: PortalFramePayload, allowDedup = true): void {
+    // Cached replay, explicit capture and a running screencast may race.
+    if (w.lastSentSeq > 0 && frame.seq <= w.lastSentSeq) return;
     const now = Date.now();
     if (allowDedup) {
       const fp = frameFingerprint(frame);
@@ -1879,6 +1902,7 @@ export class PortalManager {
           entry.send({
             kind: "portal_heartbeat",
             portalId: pid,
+            lastSentSeq: entry.lastSentSeq,
             fps: entry.fps,
             idle: true,
             ...(entry.rttEwmaMs > 0 ? { rttMs: Math.round(entry.rttEwmaMs) } : {}),

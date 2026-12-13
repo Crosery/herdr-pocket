@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState } from "react";
 import {
   DIRECT_PORTAL_FS_PREFIX,
+  PortalFrameProgress,
   utf8Decode,
   type BrowserCursorOverlay,
   type HostPortalCapabilities,
@@ -1173,19 +1174,29 @@ export async function closePortalSurface(hostId: string, portalId: string): Prom
   }
 }
 
-const inflightFrames = new Map<string, Promise<PortalFramePayload | null>>();
+type AcceptCapturedFrame = (frame: PortalFramePayload) => boolean;
+const acceptManualCapture: AcceptCapturedFrame = () => true;
+const inflightFrames = new Map<string, {
+  result: Promise<PortalFramePayload | null>;
+  viewers: Set<AcceptCapturedFrame>;
+}>();
 
 export function capturePortalFrameOnce(
   hostId: string,
   portalId: string,
   opts?: { maxWidth?: number; quality?: number; showCursor?: boolean },
+  acceptFrame: AcceptCapturedFrame = acceptManualCapture,
 ): Promise<PortalFramePayload | null> {
   if (isPortalMarkedClosed(hostId, portalId)) {
     return Promise.resolve(null);
   }
   const key = `${hostId}\0${portalId}`;
   const pending = inflightFrames.get(key);
-  if (pending) return pending;
+  if (pending) {
+    pending.viewers.add(acceptFrame);
+    return pending.result;
+  }
+  const viewers = new Set([acceptFrame]);
   const startedAt = Date.now();
   const p = (async () => {
     try {
@@ -1217,8 +1228,12 @@ export function capturePortalFrameOnce(
           },
         }));
       }
-      if (res.frame) {
-        ingestPortalStreamEvent({ kind: "portal_frame", ...res.frame }, hostId);
+      if (res.frame?.portalId === portalId && (res.frame.data || res.frame.rawBytes?.byteLength)) {
+        // Advance every live viewer sharing the RPC, but dispatch only once.
+        // The first viewer may have unmounted before the response came back.
+        let deliver = false;
+        for (const accept of viewers) if (accept(res.frame)) deliver = true;
+        if (deliver) ingestPortalStreamEvent({ kind: "portal_frame", ...res.frame }, hostId);
       }
       return res.frame;
     } catch (err) {
@@ -1231,7 +1246,7 @@ export function capturePortalFrameOnce(
   })().finally(() => {
     inflightFrames.delete(key);
   });
-  inflightFrames.set(key, p);
+  inflightFrames.set(key, { result: p, viewers });
   return p;
 }
 
@@ -1596,7 +1611,19 @@ export function subscribePortalFrames(
     if (!alive || isPortalMarkedClosed(hostId, portalId)) return;
     let streamLive = false;
     let lastStreamActivityAt = 0;
+    const progress = new PortalFrameProgress();
     let busy = false;
+    const capture = async () => {
+      if (busy || !alive) return null;
+      busy = true;
+      try {
+        return await capturePortalFrameOnce(hostId, portalId, opts, frame => {
+          if (!alive || !progress.accept(frame.seq)) return false;
+          lastStreamActivityAt = Date.now();
+          return true;
+        });
+      } finally { busy = false; }
+    };
     let consecutivePollErrors = 0;
     let ackInFlight = false;
     let ackTimer: ReturnType<typeof setTimeout> | null = null;
@@ -1652,7 +1679,7 @@ export function subscribePortalFrames(
       if (!alive || lastStreamActivityAt > 0 || state.framesById[portalId] || isPortalMarkedClosed(hostId, portalId)) {
         return;
       }
-      void capturePortalFrameOnce(hostId, portalId, opts).catch((err) => {
+      void capture().catch((err) => {
         if (!alive) return;
         if (isPortalClosedError(err)) {
           markPortalClosed(hostId, portalId);
@@ -1758,6 +1785,12 @@ export function subscribePortalFrames(
           stopSubscription();
           return;
         }
+        if (ev?.portalId === portalId) {
+          if (ev.kind === "portal_frame" && (ev.data || ev.rawBytes) && !progress.accept(ev.seq)) return;
+          if (ev.kind === "portal_heartbeat" && ev.idle && !busy && progress.requestRepair(ev.lastSentSeq)) {
+            void capture().catch(err => { if (isPortalClosedError(err)) stopSubscription(); });
+          }
+        }
         const hasFrameYet = Boolean(state.framesById[portalId]);
         if (
           ev?.portalId === portalId &&
@@ -1806,8 +1839,7 @@ export function subscribePortalFrames(
         if (now - lastErrorPollAt < 4000) return;
         lastErrorPollAt = now;
       }
-      busy = true;
-      void capturePortalFrameOnce(hostId, portalId, opts)
+      void capture()
         .then((res) => {
           if (res) consecutivePollErrors = 0;
         })
@@ -1831,9 +1863,6 @@ export function subscribePortalFrames(
               hostId,
             );
           }
-        })
-        .finally(() => {
-          busy = false;
         });
     }, pollInterval);
 

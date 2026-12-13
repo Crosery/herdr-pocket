@@ -3805,10 +3805,11 @@ export const mockApi = {
           if (typeof params?.quality === "number") meta.quality = Math.max(20, Math.min(100, params.quality));
           if (typeof params?.showCursor === "boolean") meta.showCursor = params.showCursor;
           const rendered = renderDemoFramePngBase64(target);
+          const lastSentSeq = demoFrameSeq++;
           onEvent({
             kind: "portal_frame",
             portalId: target.id,
-            seq: demoFrameSeq++,
+            seq: lastSentSeq,
             mime: "image/png",
             data: rendered.data,
             width: rendered.width,
@@ -3823,6 +3824,7 @@ export const mockApi = {
             canGoForward: false,
             at: Date.now(),
           } satisfies PortalStreamEvent);
+          onEvent({ kind: "portal_heartbeat", portalId: target.id, lastSentSeq, idle: true, fps: 0, at: Date.now() } satisfies PortalStreamEvent);
           const demoCursorWaypoints = [
             { x: 360, y: 186, op: "type", label: "输入 国际空间站", box: { x: 240, y: 162, width: 260, height: 44 } },
             { x: 588, y: 192, op: "click", label: "点击 最新发布", box: { x: 525, y: 168, width: 120, height: 44 } },

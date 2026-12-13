@@ -2625,8 +2625,38 @@ export interface PortalFramePayload {
   at: number;
 }
 
+// A quiet stream can lose the final image even when the control channel stays
+// healthy. Retry once per subsequent idle signal, with two retries for a lost
+// response. Repeated heartbeats for the same sequence never start a poll loop.
+const PORTAL_REPAIR_ATTEMPTS = 3;
+export class PortalFrameProgress {
+  private received = -1;
+  private target = -1;
+  private attempts = 0;
+
+  accept(seq: number): boolean {
+    if (!Number.isSafeInteger(seq) || seq <= this.received) return false;
+    this.received = seq;
+    return true;
+  }
+
+  requestRepair(lastSentSeq?: number): boolean {
+    if (lastSentSeq === undefined || !Number.isSafeInteger(lastSentSeq) || lastSentSeq <= 0 ||
+        lastSentSeq <= this.received || lastSentSeq < this.target) return false;
+    if (lastSentSeq !== this.target) {
+      this.target = lastSentSeq;
+      this.attempts = 0;
+    }
+    if (this.attempts >= PORTAL_REPAIR_ATTEMPTS) return false;
+    this.attempts++;
+    return true;
+  }
+}
+
 export interface PortalHeartbeatPayload {
   portalId: string;
+  /** Last frame sent to this particular viewer, absent on legacy hosts. */
+  lastSentSeq?: number;
   fps: number;
   idle: boolean;
   captureMs?: number;
