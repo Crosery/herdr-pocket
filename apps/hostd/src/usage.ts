@@ -133,7 +133,7 @@ const ANTHROPIC_OFFICIAL_HOST = "api.anthropic.com";
 const ANTHROPIC_OAUTH_USAGE_URL = "https://api.anthropic.com/api/oauth/usage";
 /** Required Anthropic beta header for OAuth usage queries. */
 const ANTHROPIC_OAUTH_BETA_HEADER = "oauth-2025-04-20";
-/** Official ChatGPT/Codex OAuth usage endpoint (fallback when local rollout has no rate_limits). */
+/** Official ChatGPT/Codex OAuth usage endpoint for the currently signed-in account. */
 const CODEX_WHAM_USAGE_URL = "https://chatgpt.com/backend-api/wham/usage";
 /** Official GitHub Copilot internal user/quota endpoint. */
 const COPILOT_USAGE_URL = "https://api.github.com/copilot_internal/user";
@@ -288,15 +288,24 @@ export type ClaudeKeychainExec = (
 const windowCache = new Map<string, CachedWindow>();
 const windowInFlight = new Map<string, Promise<{ rows: UsageRow[]; total: UsageRow } | null>>();
 const sourceQuotaCache = new Map<QuotaSourceId, SourceQuotaCacheEntry>();
-const sourceInFlight = new Map<QuotaSourceId, Promise<AgentQuotaBar[]>>();
+const sourceInFlight = new Map<QuotaSourceId, { controller: AbortController; promise: Promise<AgentQuotaBar[]> }>();
 const binPathCache = new Map<string, { at: number; bin: string | null }>();
-const activeRefreshControllers = new Set<AbortController>();
 let hostQuotasSnapshot: HostQuotasResult | null = null;
 let quotaCacheEpoch = 0;
+let usageQuotaRevision = 0;
+let codexAuth: {
+  stamp: string;
+  identity: string;
+  isOAuth: boolean;
+  mtimeMs: number;
+  requireAccountId: boolean;
+} | undefined;
+let piAuthStamp: string | undefined;
 
 function setSourceQuotaCache(source: QuotaSourceId, entry: SourceQuotaCacheEntry): void {
   sourceQuotaCache.set(source, entry);
   hostQuotasSnapshot = null;
+  if (source === "codex" || source === "pi") usageQuotaRevision++;
 }
 
 function isRecord(v: unknown): v is Record<string, unknown> {
@@ -1031,7 +1040,10 @@ export function detectGeminiCliOAuth(homeDir = homedir(), nowMs = Date.now()): G
  * rather than plain `OPENAI_API_KEY` mode. Never leaks tokens into `accountLabel`.
  */
 export function detectCodexOAuth(codexHome = defaultCodexHome()): CodexOAuthDetection {
-  const parsed = readSmallJsonFile(join(codexHome, "auth.json"));
+  return parseCodexOAuth(readSmallJsonFile(join(codexHome, "auth.json")));
+}
+
+function parseCodexOAuth(parsed: Record<string, unknown> | null): CodexOAuthDetection {
   if (!parsed) return { isOAuth: false };
 
   const authMode = nonEmptyString(parsed.auth_mode)?.toLowerCase();
@@ -1069,6 +1081,56 @@ export function detectCodexOAuth(codexHome = defaultCodexHome()): CodexOAuthDete
     ...(accountId ? { accountId } : {}),
     ...(plan ? { plan } : {}),
   };
+}
+
+function authFileStamp(path: string) {
+  try {
+    const st = statSync(path, { throwIfNoEntry: false });
+    // A credentials manager can preserve size and mtime on replacement. Also track
+    // inode and change time, including a switch of CODEX_HOME itself.
+    if (st?.isFile()) return { stamp: JSON.stringify([path, st.dev, st.ino, st.ctimeMs, st.mtimeMs, st.size]), mtimeMs: st.mtimeMs };
+  } catch {
+    // An unreadable or removed login must also retire any positive cache.
+  }
+  return { stamp: path, mtimeMs: 0 };
+}
+
+function retireQuotaSource(source: "codex" | "pi"): void {
+  const old = sourceInFlight.get(source);
+  sourceInFlight.delete(source);
+  sourceQuotaCache.delete(source);
+  hostQuotasSnapshot = null;
+  usageQuotaRevision++;
+  old?.controller.abort();
+}
+
+/** Check before serving ANY snapshot, including Host's short-lived agent.usage read cache.
+ * Unchanged reads only stat two paths. Neither the RPC key nor the cache retains tokens. */
+export function getUsageQuotaRevision(force = false): number {
+  const path = join(defaultCodexHome(), "auth.json");
+  const file = authFileStamp(path);
+  let codexChanged = false;
+  if (force || file.stamp !== codexAuth?.stamp) {
+    const parsed = readSmallJsonFile(path);
+    const auth = parseCodexOAuth(parsed);
+    const identity = JSON.stringify([nonEmptyString(parsed?.auth_mode), auth.isOAuth, auth.accountId, auth.accountLabel]);
+    codexChanged = file.stamp !== codexAuth?.stamp || identity !== codexAuth.identity;
+    // On cold discovery we can use a current, anonymous local rate limit. Once a
+    // switch has been observed, neither file nor event timestamps prove ownership.
+    // Keep requiring an explicit ID across token rotation, logout and re-login.
+    const requireAccountId = Boolean(codexAuth && (
+      codexAuth.requireAccountId || identity !== codexAuth.identity || (codexChanged && !auth.accountId)
+    ));
+    codexAuth = { ...file, identity, isOAuth: auth.isOAuth, requireAccountId };
+    if (codexChanged) retireQuotaSource("codex");
+  }
+  const pi = authFileStamp(join(defaultPiHome(), "agent", "auth.json"));
+  // Pi's decision to delegate a matching account to Codex depends on both files.
+  if (codexChanged || pi.stamp !== piAuthStamp) {
+    piAuthStamp = pi.stamp;
+    retireQuotaSource("pi");
+  }
+  return usageQuotaRevision;
 }
 
 function formatWindowMinutesLabel(windowMinutes: number | undefined, fallback: string): string {
@@ -1214,6 +1276,7 @@ async function discoverCodexRolloutFiles(
   sessionsDir: string,
   maxFiles: number,
   targetSessionId?: string,
+  minMtimeMs?: number,
 ): Promise<string[]> {
   const discovered: Array<{ path: string; matchedSession: boolean }> = [];
   let inspectedEntries = 0;
@@ -1268,6 +1331,7 @@ async function discoverCodexRolloutFiles(
   const seen = new Set<string>();
   const ordered: string[] = [];
   for (const item of valid) {
+    if (minMtimeMs !== undefined && item.mtimeMs < minMtimeMs) continue;
     if (seen.has(item.path)) continue;
     seen.add(item.path);
     ordered.push(item.path);
@@ -1284,7 +1348,15 @@ async function discoverCodexRolloutFiles(
  */
 export async function readCodexRolloutRateLimits(
   codexHome: string,
-  opts?: { sessionId?: string; maxFiles?: number; tailBytes?: number; account?: string },
+  opts?: {
+    sessionId?: string;
+    maxFiles?: number;
+    tailBytes?: number;
+    account?: string;
+    accountId?: string;
+    requireAccountId?: boolean;
+    minMtimeMs?: number;
+  },
 ): Promise<AgentQuotaBar[]> {
   const sessionsDir = join(codexHome, "sessions");
   if (!existsSync(sessionsDir)) return [];
@@ -1298,7 +1370,8 @@ export async function readCodexRolloutRateLimits(
     Math.min(MAX_CODEX_ROLLOUT_TAIL_BYTES, opts?.tailBytes ?? DEFAULT_CODEX_ROLLOUT_TAIL_BYTES),
   );
   const targetSessionId = opts?.sessionId?.replace(/^codex:/i, "").trim() || undefined;
-  const files = await discoverCodexRolloutFiles(sessionsDir, maxFiles, targetSessionId);
+  const minMtimeMs = opts?.minMtimeMs ?? authFileStamp(join(codexHome, "auth.json")).mtimeMs;
+  const files = await discoverCodexRolloutFiles(sessionsDir, maxFiles, targetSessionId, minMtimeMs);
 
   for (const filePath of files) {
     const tail = await readFileTailUtf8(filePath, tailBytes);
@@ -1328,7 +1401,13 @@ export async function readCodexRolloutRateLimits(
       } else if (parsed.type === "token_count" && isRecord(parsed.rate_limits)) {
         rl = parsed.rate_limits;
       }
-      if (!rl) continue;
+      if (!isRecord(rl)) continue;
+      // Appending unrelated events can make a pre-switch rate limit look recent.
+      const eventMs = parseTimestampMs(parsed.timestamp);
+      if (eventMs !== undefined && eventMs < minMtimeMs) continue;
+      const accountId = nonEmptyString(rl.account_id ?? rl.accountId ?? parsed.account_id ?? parsed.accountId);
+      if (opts?.requireAccountId && (!opts.accountId || !accountId)) continue;
+      if (accountId && opts?.accountId && accountId !== opts.accountId) continue;
       const bars = parseCodexRateLimits(rl, opts?.account);
       if (bars.length > 0) return bars;
     }
@@ -1435,7 +1514,7 @@ async function fetchCodexWhamQuotasWithStatus(opts: {
 }
 
 /**
- * Optional safe HTTP fallback for Codex OAuth quotas (`chatgpt.com/backend-api/wham/usage`),
+ * HTTP reader for Codex OAuth quotas (`chatgpt.com/backend-api/wham/usage`),
  * strictly bounded by `QUOTA_HTTP_TIMEOUT_MS` and never logging tokens or headers.
  */
 export async function fetchCodexWhamQuotas(opts: {
@@ -3296,17 +3375,15 @@ function startSourceRefresh(
   opts?: { codexSessionId?: string },
 ): Promise<AgentQuotaBar[]> {
   const existing = sourceInFlight.get(source);
-  if (existing) return existing;
+  if (existing) return existing.promise;
 
   const epoch = quotaCacheEpoch;
-  let job: Promise<AgentQuotaBar[]> | null = null;
-  job = (async () => {
+  const ac = new AbortController();
+  const current = () => epoch === quotaCacheEpoch && !ac.signal.aborted;
+  const job = (async () => {
     // Yield one tick so request-path callers finish in O(1) before any background fs/CLI/HTTP probe starts.
     await yieldBackgroundTick();
-    if (epoch !== quotaCacheEpoch) return [];
-
-    const ac = new AbortController();
-    activeRefreshControllers.add(ac);
+    if (!current()) return [];
     try {
       const home = homedir();
       let result: { bars: AgentQuotaBar[]; accounts: HostSubscriptionAccount[]; ttlMs: number };
@@ -3513,22 +3590,22 @@ function startSourceRefresh(
             result = { bars: [], accounts: [], ttlMs: QUOTA_UNCONFIGURED_TTL_MS };
             break;
           }
-          let bars = await readCodexRolloutRateLimits(codexHome, {
+          const wham = auth.accessToken
+            ? await fetchCodexWhamQuotasWithStatus({
+                accessToken: auth.accessToken,
+                accountId: auth.accountId,
+                accountLabel: auth.accountLabel,
+                signal: ac.signal,
+              })
+            : { bars: [], expired: false };
+          if (!current()) return [];
+          const bars = wham.bars.length ? wham.bars : await readCodexRolloutRateLimits(codexHome, {
             sessionId: opts?.codexSessionId,
             account: auth.accountLabel,
+            accountId: auth.accountId,
+            requireAccountId: codexAuth?.requireAccountId,
+            minMtimeMs: codexAuth?.mtimeMs,
           });
-          if (epoch !== quotaCacheEpoch) return [];
-          let whamExpired = false;
-          if (bars.length === 0 && auth.accessToken) {
-            const wham = await fetchCodexWhamQuotasWithStatus({
-              accessToken: auth.accessToken,
-              accountId: auth.accountId,
-              accountLabel: auth.accountLabel,
-              signal: ac.signal,
-            });
-            bars = wham.bars;
-            whamExpired = wham.expired;
-          }
           const plan = sanitizeSafeText(bars[0]?.note ?? auth.plan, MAX_ACCOUNT_PLAN_LEN);
           const codexAccount: HostSubscriptionAccount = {
             id: auth.accountLabel ? `codex:${auth.accountLabel}` : "codex:openai",
@@ -3536,10 +3613,10 @@ function startSourceRefresh(
             source: "codex",
             ...(auth.accountLabel ? { account: auth.accountLabel } : {}),
             ...(plan ? { plan } : {}),
-            status: bars.length > 0 ? "ok" : whamExpired ? "expired" : "no_quota_api",
+            status: bars.length > 0 ? "ok" : wham.expired ? "expired" : "no_quota_api",
             ...(bars.length === 0
               ? {
-                  statusNote: whamExpired
+                  statusNote: wham.expired
                     ? "Codex OAuth 登录已过期，请重新运行 codex login"
                     : "已登录 Codex OAuth，暂无近期额度记录",
                 }
@@ -3601,16 +3678,18 @@ function startSourceRefresh(
           const accounts: HostSubscriptionAccount[] = [];
 
           for (const entry of piProviders) {
-            if (epoch !== quotaCacheEpoch) return [];
+            if (!current()) return [];
             const key = entry.provider.toLowerCase();
             const canonProvider = canonicalQuotaProvider(entry.provider);
             const accId = `pi:${key}${entry.account ? `:${entry.account}` : ""}`;
 
             if (key === "openai-codex" || key === "codex") {
-              // Avoid duplicate probing when ~/.codex/auth.json already handles the same OAuth account.
-              const sameAsDirect =
-                directCodex.isOAuth &&
-                (!entry.account || !directCodex.accountLabel || entry.account === directCodex.accountLabel);
+              // Masked emails and plan labels are not account identifiers.
+              const sameAsDirect = directCodex.isOAuth && Boolean(
+                entry.accountId && directCodex.accountId
+                  ? entry.accountId === directCodex.accountId
+                  : entry.accessToken && entry.accessToken === directCodex.accessToken,
+              );
               if (sameAsDirect) {
                 accounts.push({
                   id: accId,
@@ -3623,21 +3702,16 @@ function startSourceRefresh(
                 });
                 continue;
               }
-              let codexBars = await readCodexRolloutRateLimits(codexHome, {
-                sessionId: opts?.codexSessionId,
-                account: entry.account,
-              });
-              let expired = false;
-              if (codexBars.length === 0 && entry.accessToken) {
-                const wham = await fetchCodexWhamQuotasWithStatus({
-                  accessToken: entry.accessToken,
-                  accountId: entry.accountId,
-                  accountLabel: entry.account,
-                  signal: ac.signal,
-                });
-                codexBars = wham.bars;
-                expired = wham.expired;
-              }
+              // Only the direct collector owns ~/.codex/sessions. A distinct Pi
+              // identity must never inherit that account's anonymous rollout.
+              const { bars: codexBars, expired } = entry.accessToken
+                ? await fetchCodexWhamQuotasWithStatus({
+                    accessToken: entry.accessToken,
+                    accountId: entry.accountId,
+                    accountLabel: entry.account,
+                    signal: ac.signal,
+                  })
+                : { bars: [], expired: false };
               collected.push(...codexBars.map((bar) => ({ ...bar, source: "pi" })));
               accounts.push({
                 id: accId,
@@ -3911,7 +3985,7 @@ function startSourceRefresh(
         }
       }
 
-      if (epoch === quotaCacheEpoch) {
+      if (current()) {
         setSourceQuotaCache(source, {
           at: Date.now(),
           ttlMs: result.ttlMs,
@@ -3924,7 +3998,7 @@ function startSourceRefresh(
       const prev = sourceQuotaCache.get(source);
       const fallback = prev?.bars ?? [];
       const fallbackAccounts = prev?.accounts ?? [];
-      if (epoch === quotaCacheEpoch) {
+      if (current()) {
         setSourceQuotaCache(source, {
           at: Date.now(),
           ttlMs: QUOTA_CACHE_MS,
@@ -3934,12 +4008,11 @@ function startSourceRefresh(
       }
       return fallback;
     } finally {
-      activeRefreshControllers.delete(ac);
-      if (sourceInFlight.get(source) === job) sourceInFlight.delete(source);
+      if (sourceInFlight.get(source)?.controller === ac) sourceInFlight.delete(source);
     }
   })();
 
-  sourceInFlight.set(source, job);
+  sourceInFlight.set(source, { controller: ac, promise: job });
   return job;
 }
 
@@ -4029,8 +4102,9 @@ function hasHostStaleSource(now: number): boolean {
  * single-flight background SWR refreshes when empty, stale (`>= HOST_QUOTAS_CACHE_MS`), or forced.
  */
 export function getHostOAuthQuotas(opts?: { forceRefresh?: boolean }): HostQuotasResult {
-  const snapshot = computeHostQuotasSnapshot();
   const forceRefresh = opts?.forceRefresh === true;
+  getUsageQuotaRevision(forceRefresh);
+  const snapshot = computeHostQuotasSnapshot();
   const now = Date.now();
   const isStale = snapshot.updatedAt === 0 || now - snapshot.updatedAt >= HOST_QUOTAS_CACHE_MS || hasHostStaleSource(now);
 
@@ -4046,6 +4120,14 @@ export function getHostOAuthQuotas(opts?: { forceRefresh?: boolean }): HostQuota
   };
 }
 
+/** An explicit refresh can wait for the bounded account probe. Polling stays non-blocking. */
+export async function refreshHostOAuthQuotas(): Promise<HostQuotasResult> {
+  const snapshot = getHostOAuthQuotas({ forceRefresh: true });
+  if (!codexAuth?.isOAuth) return snapshot;
+  await sourceInFlight.get("codex")?.promise;
+  return getHostOAuthQuotas();
+}
+
 /**
  * Non-blocking stale-while-revalidate reader across all configured OAuth quota sources
  * (`agy`, `codex`, `claude`, `omp`, `pi`, `gemini`): returns cached quota bars immediately in O(1) (~0ms)
@@ -4056,6 +4138,7 @@ export async function getDefaultOmpQuotas(opts?: {
   model?: string;
   sessionKey?: string;
 }): Promise<AgentQuotaBar[]> {
+  getUsageQuotaRevision();
   const isCodex = opts?.harness ? (harnessId(opts.harness) ?? opts.harness).toLowerCase() === "codex" : false;
   scheduleAllQuotaRefreshes(isCodex && opts?.sessionKey ? { codexSessionId: opts.sessionKey } : undefined);
   return getCachedMergedQuotas(opts?.harness, opts?.model);
@@ -4063,6 +4146,7 @@ export async function getDefaultOmpQuotas(opts?: {
 
 /** Seeds all configured OAuth quota caches asynchronously in the background without blocking startup or RPCs. */
 export function warmOmpQuotasInBackground(): void {
+  getUsageQuotaRevision();
   scheduleAllQuotaRefreshes();
 }
 
@@ -4139,10 +4223,10 @@ export function clearUsageCachesForTest(): void {
   windowCache.clear();
   windowInFlight.clear();
   quotaCacheEpoch += 1;
-  for (const ac of activeRefreshControllers) {
-    ac.abort();
-  }
-  activeRefreshControllers.clear();
+  for (const { controller } of sourceInFlight.values()) controller.abort();
+  codexAuth = undefined;
+  piAuthStamp = undefined;
+  usageQuotaRevision++;
   sourceQuotaCache.clear();
   sourceInFlight.clear();
   binPathCache.clear();
@@ -4182,6 +4266,7 @@ export async function getAgentUsageReport(
     : Promise.resolve(null);
 
   const hasCustomQuotaReader = typeof opts.readOmpQuotas === "function";
+  const revision = getUsageQuotaRevision();
   let quotaPromise: Promise<AgentQuotaBar[]>;
   if (isLite) {
     // Lite mode NEVER invokes opts.readOmpQuotas; when using default SWR collector, schedule non-blocking
@@ -4284,16 +4369,16 @@ export async function getAgentUsageReport(
   }
 
   const resolvedModel = detail?.model ?? cachedSummary?.model ?? agent.model;
+  const hostSnapshot = getHostOAuthQuotas();
   // Re-prioritize using resolvedModel when using the default SWR cache (keep custom non-lite readOmpQuotas exact).
   const quotas =
-    (isLite || !hasCustomQuotaReader) && resolvedModel !== agent.model
+    (isLite || !hasCustomQuotaReader) && (resolvedModel !== agent.model || revision !== usageQuotaRevision)
       ? getCachedMergedQuotas(agent.harness, resolvedModel)
       : rawQuotas;
 
   // Determine per-harness authMode ("oauth" vs "api_key") so non-OAuth API-mode sessions
   // (e.g. OMP/DSH running on API keys) show consumption instead of hijacking unrelated CLI OAuth bars (Issue #47).
   const normHarness = (harnessId(agent.harness) ?? agent.harness ?? "").trim().toLowerCase();
-  const hostSnapshot = getHostOAuthQuotas();
   const matchesOwnHarness = (src?: string): boolean => {
     const s = (src ?? "").trim().toLowerCase();
     if (!s || !normHarness) return false;
@@ -4304,6 +4389,7 @@ export async function getAgentUsageReport(
     return false;
   };
   const hasOwnOAuth =
+    (isCodex && codexAuth?.isOAuth) ||
     quotas.some((b) => matchesOwnHarness(b.source)) ||
     (hostSnapshot.accounts ?? []).some((a) => matchesOwnHarness(a.source));
   const authMode: "oauth" | "api_key" = hasOwnOAuth ? "oauth" : "api_key";

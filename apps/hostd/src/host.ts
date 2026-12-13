@@ -141,7 +141,7 @@ import { binding, ObservedModels, reconcilePostSwitchObservedModel } from "./obs
 import { defaultListProcessParents } from "./ports.ts";
 import { switchCodexEffort } from "./codexEffort.ts";
 import { getAgentModels, setAgentModelAndThinking } from "./models.ts";
-import { getAgentUsageReport, getHostOAuthQuotas, warmOmpQuotasInBackground } from "./usage.ts";
+import { getAgentUsageReport, getHostOAuthQuotas, getUsageQuotaRevision, refreshHostOAuthQuotas, warmOmpQuotasInBackground } from "./usage.ts";
 import { scanAgentListeningPorts, stopAgentListeningPort } from "./ports.ts";
 import { runPaletteSearch, type PaletteSearchLiveTranscript, type PaletteSearchRoot } from "./paletteSearch.ts";
 import { mergeHerdrWorkspacesIntoSpaces, syncCoreAgentsToHerdr, syncSpacesBidirectional } from "./spaceBridge.ts";
@@ -5777,7 +5777,7 @@ export class Host {
     "agent.usage": async (p) => {
       const a = this.resolve(p.agent);
       const key = (await this.sessionOf(p.agent, undefined).catch(() => null)) ?? a.sessionKey;
-      const cacheKey = `${binding(a)}:${key ?? ""}:${p.lite === true ? "lite" : "full"}`;
+      const cacheKey = `${binding(a)}:${key ?? ""}:${p.lite === true ? "lite" : "full"}:${getUsageQuotaRevision()}`;
       return this.usageReads.get(cacheKey, () =>
         getAgentUsageReport(a, {
           uniflo: this.uniflo,
@@ -5788,7 +5788,7 @@ export class Host {
       );
     },
     "host.quotas": async (p) => {
-      const res = getHostOAuthQuotas({ forceRefresh: p?.forceRefresh === true });
+      const res = p?.forceRefresh === true ? await refreshHostOAuthQuotas() : getHostOAuthQuotas();
       const hostId = this.deviceId || undefined;
       const hostName = this.opts.config.name || hostname() || undefined;
       if (!hostId && !hostName) return res;
