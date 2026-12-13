@@ -13,8 +13,8 @@ export const INLINE_VIDEO_POSTER_MAX_PX = 480;
 /** JPEG encode quality for captured inline video poster frames. */
 export const INLINE_VIDEO_POSTER_JPEG_QUALITY = 0.72;
 
-export function resolveInlineVideoMaxActive(userAgent?: string): number {
-  return isLinuxWebKitUserAgent(userAgent)
+export function resolveInlineVideoMaxActive(userAgent?: string, platform?: string): number {
+  return isLinuxWebKitUserAgent(userAgent, platform)
     ? INLINE_VIDEO_MAX_ACTIVE_LINUX
     : INLINE_VIDEO_MAX_ACTIVE_DEFAULT;
 }

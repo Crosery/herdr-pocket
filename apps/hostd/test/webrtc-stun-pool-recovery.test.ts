@@ -4,14 +4,17 @@ import { createSocket } from 'node:dgram';
 import { tmpdir } from 'node:os';
 import { RTCPeerConnection } from 'werift';
 import { WEBRTC_RPC_CHANNEL } from '@herdr-pocket/protocol';
-import { WebRtcDirectServer } from '../src/webrtc.ts';
+import { selectWebRtcIceInterfaceAddresses, WebRtcDirectServer } from '../src/webrtc.ts';
 import { ChunkedPutManager } from '../src/put.ts';
 import { PortalFileTicketStore } from '../src/portal/p2pFiles.ts';
 
-// Local-only RFC 5389 Binding responders. No public STUN, relay, or device is contacted.
+// Local-only RFC 5389 Binding responders. Bind on the same local IPv4 address werift binds to
+// (Windows Winsock2 does not route packets from a NIC-bound socket to 127.0.0.1).
+// No public STUN, relay, or remote device is contacted.
 async function stunFixture(respond: boolean) {
+  const bindHost = selectWebRtcIceInterfaceAddresses()?.udp4 ?? '127.0.0.1';
   const socket = createSocket('udp4');
-  await new Promise<void>(resolve => socket.bind(0, '127.0.0.1', resolve));
+  await new Promise<void>(resolve => socket.bind(0, bindHost, resolve));
   const ports = new Set<number>();
   socket.on('message', (packet, peer) => {
     ports.add(peer.port);
@@ -27,7 +30,7 @@ async function stunFixture(respond: boolean) {
     reply.writeUInt32BE((0xcb00712a ^ 0x2112a442) >>> 0, 28); // TEST-NET-3
     socket.send(reply, peer.port, peer.address);
   });
-  return {socket,ports,urls:`stun:127.0.0.1:${socket.address().port}`};
+  return {socket,ports,urls:`stun:${bindHost}:${socket.address().port}`};
 }
 
 test('a silent first STUN does not hide a working second STUN on the same authenticated peer', async t => {
