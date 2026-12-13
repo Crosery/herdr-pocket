@@ -14,15 +14,18 @@ const result = (step_index: number, i: number, status = 'DONE') => ({ step_index
 
 async function fixture(t: TestContext, list: number[]) {
   const home = await mkdtemp(join(tmpdir(), 'pocket-identity-'));
-  const saved = process.env.HOME;
+  const savedHome = process.env.HOME;
+  const savedProfile = process.env.USERPROFILE;
   process.env.HOME = home;
+  process.env.USERPROFILE = home;
   const dir = join(home, '.gemini', 'antigravity', 'brain', 'team', '.system_generated', 'logs');
   await mkdir(dir, { recursive: true });
   const path = join(dir, 'transcript.jsonl');
   const api = new UnifloAdapter('http://127.0.0.1:1');
   t.after(async () => {
     api.stop();
-    if (saved === undefined) delete process.env.HOME; else process.env.HOME = saved;
+    if (savedHome === undefined) delete process.env.HOME; else process.env.HOME = savedHome;
+    if (savedProfile === undefined) delete process.env.USERPROFILE; else process.env.USERPROFILE = savedProfile;
     await rm(home, { recursive: true, force: true });
   });
   let pages = 0;
