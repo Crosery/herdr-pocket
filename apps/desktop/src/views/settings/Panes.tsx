@@ -46,7 +46,8 @@ import { RichMarkdown } from "../../lib/markdown";
 import { triggerDemoAttentionPreview } from "../../lib/attentionCenter";
 import { quotaAlertPrefsStore } from "../../lib/hostQuotasStore";
 import { isMockServer } from "../../lib/mock";
-import { getActiveToken, refreshNotifyChannel, signOut } from "../../lib/relay";
+import { getActiveToken, getTransportTrafficSnapshot, refreshNotifyChannel, signOut } from "../../lib/relay";
+import { formatTransportTrafficSummary, type TransportTrafficSnapshot } from "../../lib/transportTraffic";
 import { liveStore, relTime, settingsStore, updateSettings, type H5LayoutMode } from "../../lib/store";
 import { useWindowHidden } from "../../lib/layout";
 import { openSettingsFrame } from "../../shell/shellStore";
@@ -1207,24 +1208,31 @@ function mb(bytes?: number | null): string {
   return `${Math.round(bytes / 1024 ** 2)} MB`;
 }
 
+const RESOURCE_POLL_INTERVAL_MS = 5000;
+const BYTES_PER_MIB = 1024 ** 2;
+const BYTES_PER_GIB = 1024 ** 3;
+
 export function PerformancePane() {
   const toast = useToast();
   const hidden = useWindowHidden();
   const cfg = useClientConfig().resources;
   const [u, setU] = useState<ResourceUsage | null>(null);
   const [polled, setPolled] = useState(false);
+  const [traffic, setTraffic] = useState<TransportTrafficSnapshot>(() => getTransportTrafficSnapshot());
   // Sampled only while this pane is open and the window is visible.
   useEffect(() => {
     if (hidden) return;
     let alive = true;
-    const look = () =>
+    const look = () => {
+      setTraffic(getTransportTrafficSnapshot());
       void native.getResourceUsage().then((x) => {
         if (!alive) return;
         setU(x);
         setPolled(true);
       });
+    };
     look();
-    const t = setInterval(look, 5000);
+    const t = setInterval(look, RESOURCE_POLL_INTERVAL_MS);
     return () => {
       alive = false;
       clearInterval(t);
@@ -1232,8 +1240,9 @@ export function PerformancePane() {
   }, [hidden]);
   const mainBytes = u?.process.footprintBytes ?? u?.process.rssBytes;
   const mem = mainBytes == null ? null : mainBytes + (u?.process.webviewBytes ?? 0);
-  const memWarn = mem !== null && mem > cfg.memoryWarnMb * 1024 ** 2;
-  const diskWarn = u?.diskFreeBytes !== undefined && u.diskFreeBytes < cfg.diskWarnGb * 1024 ** 3;
+  const memWarn = mem !== null && mem > cfg.memoryWarnMb * BYTES_PER_MIB;
+  const diskWarn = u?.diskFreeBytes !== undefined && u.diskFreeBytes < cfg.diskWarnGb * BYTES_PER_GIB;
+  const trafficSummary = formatTransportTrafficSummary(traffic);
   return (
     <div className="pane">
       <PaneTitle title="性能与资源" />
@@ -1266,6 +1275,10 @@ export function PerformancePane() {
         </div>
       ) : null}
       {u?.warnings.length ? <div className="inline-alert">{u.warnings.join("；")}</div> : null}
+      <SetHeading>传输通道</SetHeading>
+      <SetRow title="直连 / P2P 分流（启动后累计）" about={trafficSummary.detailLine}>
+        <PocketBadge tone={trafficSummary.badgeTone}>{trafficSummary.badgeLabel}</PocketBadge>
+      </SetRow>
       <SetHeading>省电</SetHeading>
       <ConfigSelect
         k="resources.lowPower"
