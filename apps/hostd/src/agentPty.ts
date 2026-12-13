@@ -7,6 +7,7 @@ import type { HcTerminal } from "./hc.ts";
 // Keep this argv layout in sync with desktop's agent_pty.rs. The CLI has the
 // foreground process group. Only after it exits does the PTY owner become $0.
 const RUN_AND_RETURN = 'command "$@"; exec "$0" -i';
+const INTERACTIVE_RUN_AND_RETURN = `trap ':' INT; ${RUN_AND_RETURN}`;
 export const LAUNCHER_LABEL = "pocket.launcher";
 
 function loginShell(): string {
@@ -39,6 +40,15 @@ export function agentPtyArgv(argv: string[], platform = process.platform, shell 
   return [ps, "-NoLogo", "-NoExit", "-Command", `& ${words.join(" ")}`];
 }
 
+/** Interactive dash abandons the rest of -c when its foreground job dies by
+ * SIGINT. Catch (never ignore) INT in the owner so the child still receives
+ * the default signal disposition and the owner continues to exec the shell. */
+export function interactiveAgentPtyArgv(argv: string[], platform = process.platform, shell = loginShell()): string[] {
+  const launch = agentPtyArgv(argv, platform, shell);
+  if (platform !== "win32" && launch.length) launch[2] = INTERACTIVE_RUN_AND_RETURN;
+  return launch;
+}
+
 export function launcherName(command: string): string {
   return programName(win32.basename(command));
 }
@@ -50,7 +60,9 @@ export function ptyLauncher(t: HcTerminal): string | undefined {
   const argv = t.argv;
   if (!argv?.length) return;
   const i = posix.basename(argv[0]!) === "herdr-pocket-exec" ? 1 : 0;
-  if (argv[i] === "/bin/sh" && argv[i + 1] === "-ic" && argv[i + 2] === RUN_AND_RETURN && argv[i + 4]) {
+  const command = argv[i + 2];
+  if (argv[i] === "/bin/sh" && argv[i + 1] === "-ic" &&
+    (command === RUN_AND_RETURN || command === INTERACTIVE_RUN_AND_RETURN) && argv[i + 4]) {
     const program = launcherName(argv[i + 4]!);
     return canonicalUnifloHarnessId(program) ?? program;
   }

@@ -16,8 +16,8 @@ export interface TypeTaskDeps {
   terminal(): Promise<HcTerminal | undefined>;
   /** Its visible screen as plain text. */
   screen(): Promise<string>;
-  /** Pastes the text and presses Enter. */
-  type(text: string): Promise<void>;
+  /** Bind the paste to the terminal whose prompt was inspected. */
+  type(text: string, target: HcTerminal): Promise<void>;
   now(): number;
   sleep(ms: number): Promise<void>;
 }
@@ -104,7 +104,7 @@ export async function typeFirstTask(task: string, d: TypeTaskDeps, o: TypeTaskOp
     else if (LOADING.test(tailLines(text, 3))) why = `它一直在启动：「${lastLine(tailLines(text, 3))}」`;
     else if (now - t0 >= minMs && ((known && (status === "idle" || status === "done")) || settled)) {
       try {
-        await d.type(task);
+        await d.type(task, t);
       } catch (e) {
         return { ok: false, waitedMs: d.now() - t0, reason: `打字的时候出错了：${(e as Error).message}` };
       }

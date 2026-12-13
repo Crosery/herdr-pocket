@@ -1,4 +1,18 @@
 //! Match hostd agentPty.ts without touching the bare-shell warm pool.
+/// Catch INT only in the interactive owner. Ignoring it would also disable
+/// Ctrl+C in the child, while uncaught INT can abort dash's final exec.
+pub fn wrap_interactive(
+    argv: Vec<String>,
+    windows: bool,
+    shell: &str,
+) -> Result<Vec<String>, String> {
+    let mut launch = wrap(argv, windows, shell)?;
+    if !windows && !launch.is_empty() {
+        launch[2].insert_str(0, "trap ':' INT; ");
+    }
+    Ok(launch)
+}
+
 pub fn wrap(argv: Vec<String>, windows: bool, shell: &str) -> Result<Vec<String>, String> {
     let Some(program) = argv.first() else {
         return Ok(argv);

@@ -2108,7 +2108,7 @@ pub async fn local_term_create_shell(
         if let Some(args) = argv.filter(|v| !v.is_empty()) {
             let shell = std::env::var("SHELL").unwrap_or_default();
             labels.insert("pocket.launcher".into(), json!(args[0]));
-            let launch = crate::agent_pty::wrap(args, cfg!(windows), &shell)?;
+            let launch = crate::agent_pty::wrap_interactive(args, cfg!(windows), &shell)?;
             params.insert("argv".into(), json!(launch));
         }
         if let Some(sp) = space_name.as_deref().map(str::trim).filter(|s| !s.is_empty()) {

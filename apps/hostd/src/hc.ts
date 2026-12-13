@@ -14,7 +14,7 @@ import {
 import { base, cleanTitle, debounce, lineSplitter, run } from "./util.ts";
 import { HcScreens, type PasteOptions, type ScreenLines, type ScreenSnapshot } from "./hcscreen.ts";
 import { defaultHcBin, programName } from "./platform.ts";
-import { agentPtyArgv, launcherName, LAUNCHER_LABEL, ptyLauncher, returnedShell } from "./agentPty.ts";
+import { interactiveAgentPtyArgv, launcherName, LAUNCHER_LABEL, ptyLauncher, returnedShell } from "./agentPty.ts";
 
 /** Subset of a herdr-core (`hc`) terminal object we rely on. */
 export interface HcTerminal {
@@ -1651,7 +1651,7 @@ export class HcAdapter extends EventEmitter {
    */
   async spawnTerminal(argv: string[], cwd: string, env?: Record<string, string>, opts?: { returnToShell?: boolean }): Promise<string> {
     const launcher = opts?.returnToShell && argv.length ? launcherName(argv[0]!) : undefined;
-    const launch = launcher ? agentPtyArgv(argv, process.platform, env?.SHELL) : argv;
+    const launch = launcher ? interactiveAgentPtyArgv(argv, process.platform, env?.SHELL) : argv;
     // Fast path: reuse persistent `hc connect` channel0 RPC instead of spawning a new `hc` OS process.
     try {
       const rpcParams: Record<string, unknown> = {
@@ -1807,7 +1807,44 @@ export class HcAdapter extends EventEmitter {
     }
   }
 
-  async send(address: string, text: string, enter = true, opts?: PasteOptions): Promise<void> {
+  /** A subscribed terminal can lag a PTY ownership change. A cached match is
+   * only a veto check; each write also needs its own affirmative core reply. */
+  private guardAgentPaste(address: string, target: HcTerminal, opts: PasteOptions): void {
+    const { pid, created_ms } = target;
+    const agentPid = target.foreground?.pid;
+    const executable = target.foreground?.argv?.[0];
+    const check = (current?: HcTerminal) => {
+      if (
+        !pid || !agentPid || agentPid === pid || !executable ||
+        SHELL_HARNESSES.has(launcherName(executable).toLowerCase()) ||
+        current?.address !== address || current.state !== "live" ||
+        current.pid !== pid || current.created_ms !== created_ms ||
+        current.foreground?.pid !== agentPid || current.foreground.argv?.[0] !== executable
+      ) {
+        throw new Error("agent foreground changed");
+      }
+    };
+    const { checkTarget, verifyForeground } = opts;
+    opts.verifyForeground = async () => {
+      if (verifyForeground) await verifyForeground();
+      const reply = await this.oneShot("terminal.get", { terminal: address });
+      check(reply?.error ? undefined : reply?.result);
+    };
+    opts.checkTarget = () => {
+      check(this.terminals.get(address));
+      checkTarget?.();
+      // Even a new terminal.get can briefly describe a reaped foreground.
+      // Signal 0 probes existence only. Do not yield again before the write.
+      if (!agentPid || agentPid < 1 || !Number.isSafeInteger(agentPid)) throw new Error("agent foreground unknown");
+      try {
+        process.kill(agentPid, 0);
+      } catch {
+        throw new Error("agent foreground unavailable");
+      }
+    };
+  }
+
+  async send(address: string, text: string, enter = true, opts?: PasteOptions, inspected?: HcTerminal): Promise<void> {
     if (this.isShell(address)) {
       if (opts?.checkTarget) throw new Error("agent exited to shell");
       if (!opts?.harness) return this.sendShell(address, text, enter);
@@ -1815,8 +1852,11 @@ export class HcAdapter extends EventEmitter {
       // the first prompt was verified. Only a real foreground proves an exit.
       if (this.terminals.get(address)?.foreground?.argv?.[0]) throw new Error("agent exited to shell");
     }
-    const initial = this.terminals.get(address);
-    const agentPid = initial && ptyLauncher(initial) ? initial.foreground?.pid : undefined;
+    const target = inspected ?? this.terminals.get(address);
+    const wrapped = target && ptyLauncher(target);
+    const guarded = wrapped || (inspected && (inspected.pid || inspected.foreground?.pid));
+    const pasteOpts: PasteOptions = { ...opts };
+    if (target && guarded) this.guardAgentPaste(address, target, pasteOpts);
     if (enter && !opts?.checkTarget) {
       // Panels (/status, /config, /usage), full-screen viewers (/swarm board, transcripts),
       // and OS pagers (less/man) swallow pasted text; close up to 3 overlay levels quickly.
@@ -1826,23 +1866,13 @@ export class HcAdapter extends EventEmitter {
       }
     }
     const t = this.terminals.get(address);
-    const harness = opts?.harness?.trim() || (t ? HcAdapter.harness(t) : undefined);
-    const pasteOpts: PasteOptions | undefined =
-      opts || harness ? { ...opts, ...(harness ? { harness } : {}) } : undefined;
-    if (agentPid && pasteOpts && !pasteOpts.checkTarget) {
-      // Check again after attach and before Enter: a CLI may quit while the
-      // first task is being prepared. Its parent shell must never receive it.
-      pasteOpts.checkTarget = () => {
-        if (this.terminals.get(address)?.foreground?.pid !== agentPid || this.isShell(address)) {
-          throw new Error("agent foreground changed");
-        }
-      };
-    }
+    const harness = opts?.harness?.trim() || (t ? HcAdapter.harness(t) : wrapped);
+    if (harness) pasteOpts.harness = harness;
     try {
       await this.screens.paste(address, text, t?.cols, t?.rows, enter, pasteOpts);
       return;
     } catch (err) {
-      if (pasteOpts?.checkTarget) throw err; // A failed write may already have reached this thread.
+      if (pasteOpts.checkTarget || pasteOpts.verifyForeground) throw err; // Never replay a guarded write.
       /* remote / non-attachable fallback below */
     }
     if (this.isShell(address)) throw new Error("agent exited to shell");

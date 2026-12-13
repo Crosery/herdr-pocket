@@ -141,6 +141,8 @@ export function shouldAvoidOmpTokenSecretPasteTrap(harness: string | undefined, 
 }
 
 export interface PasteOptions {
+  /** Fresh foreground query at each write boundary, after all preparation. */
+  verifyForeground?: () => Promise<void>;
   /** Abort a session-bound command if the foreground changed during attachment or paste. */
   checkTarget?: () => void;
   beforeEnter?: () => Promise<void>;
@@ -1082,7 +1084,7 @@ export class HcScreens {
     let sharedEntry: InputEntry | undefined;
 
     const active = this.activeRaw.get(terminal);
-    let latest: { channel: number; cols: number; rows: number; bracketedPaste: boolean; automaticInput?: boolean } | undefined;
+    let latest: { channel: number; cols: number; rows: number; bracketedPaste: boolean; automaticInput: boolean } | undefined;
     if (active?.size) {
       for (const item of active) latest = item;
     }
@@ -1096,14 +1098,30 @@ export class HcScreens {
         throw new Error("terminal input channel closed");
       }
       bracketedPaste = sharedEntry.bracketedPaste;
+      // A rejected target check must not leave a newly attached input open forever.
+      this.refreshInputIdleTimer(terminal, sharedEntry, ch);
     }
+
+    const write = async (payload: Buffer) => {
+      if (opts?.verifyForeground) await opts.verifyForeground();
+      if (
+        (latest && !this.activeRaw.get(terminal)?.has(latest)) ||
+        (sharedEntry && (sharedEntry.closed || this.inputs.get(terminal) !== sharedEntry))
+      ) {
+        throw new Error("terminal input channel closed");
+      }
+      opts?.checkTarget?.();
+      if (!this.send(ch, DATA, payload)) {
+        if (sharedEntry) this.closeInputEntry(terminal, sharedEntry, ch);
+        throw new Error("terminal paste pipe is closed or not writable");
+      }
+    };
 
     // Strip bracketed-paste spoofing tokens and raw C0 control bytes (Esc, Ctrl+O, etc.)
     // while keeping tabs and newlines intact so Chat UI pastes can never switch TUI modes.
     const clean = text
       .replace(/\x1b\[20[01]~/g, "")
       .replace(/[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]/g, "");
-    opts?.checkTarget?.();
     if (clean.length > 0) {
       // Single-line slash commands (`/model ...`, `/effort ...`, `/switch ...`) must be typed
       // literally without bracketed-paste framing so TUI harnesses (Claude Code/Ink, Codex, OMP)
@@ -1113,14 +1131,8 @@ export class HcScreens {
       if (isSingleLineSlashCmd && opts?.clearPrompt) {
         // Move to end-of-line (Ctrl+E) and kill back to column 0 (Ctrl+U) when idle so stale
         // terminal residue never prefixes `/clear`, `/status`, `/model`, etc. (matching models.ts:1909-1922).
-        if (!this.send(ch, DATA, Buffer.from("\x05\x15", "utf8"))) {
-          if (sharedEntry) this.closeInputEntry(terminal, sharedEntry, ch);
-          throw new Error("terminal paste pipe is closed or not writable");
-        }
+        await write(Buffer.from("\x05\x15", "utf8"));
         await new Promise((r) => setTimeout(r, 35));
-        if (sharedEntry && (sharedEntry.closed || this.inputs.get(terminal) !== sharedEntry)) {
-          throw new Error("terminal input channel closed");
-        }
       }
       const useBracketedPaste =
         bracketedPaste &&
@@ -1130,27 +1142,14 @@ export class HcScreens {
       const payload = useBracketedPaste
         ? `\x1b[200~${clean.replace(/\r?\n/g, "\r")}\x1b[201~`
         : clean.replace(/\r\n/g, "\n");
-      if (!this.send(ch, DATA, Buffer.from(payload, "utf8"))) {
-        if (sharedEntry) this.closeInputEntry(terminal, sharedEntry, ch);
-        throw new Error("terminal paste pipe is closed or not writable");
-      }
+      await write(Buffer.from(payload, "utf8"));
     }
     if (enter) {
       if (clean.length > 0) {
         await new Promise((r) => setTimeout(r, 140));
       }
       await opts?.beforeEnter?.();
-      if (sharedEntry && (sharedEntry.closed || this.inputs.get(terminal) !== sharedEntry)) {
-        throw new Error("terminal input channel closed");
-      }
-      opts?.checkTarget?.();
-      if (!this.send(ch, DATA, Buffer.from("\r", "utf8"))) {
-        if (sharedEntry) this.closeInputEntry(terminal, sharedEntry, ch);
-        throw new Error("terminal paste pipe is closed or not writable");
-      }
-    }
-    if (sharedEntry) {
-      this.refreshInputIdleTimer(terminal, sharedEntry, ch);
+      await write(Buffer.from("\r", "utf8"));
     }
   }
 
