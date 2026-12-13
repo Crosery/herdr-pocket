@@ -516,6 +516,8 @@ const BLANK_JPEG_BYTES_PER_PIXEL_THRESHOLD = 0.014;
 // Chromium's compositor. Keep the page at display scale for input and lossless idle PNGs.
 const HIDPI_MOTION_PIXELS = 2560 * 1600;
 const MAX_SCREENCAST_WIDTH = 3840;
+// Allow a viewer to resubscribe during a tab handoff without restarting the encoder.
+const SCREENCAST_HANDOFF_MS = 1_500;
 const IDLE_SHARP_HIGH_QUALITY_THRESHOLD = 72;
 const IDLE_SHARP_PNG_DELAY_MS = 220;
 const IDLE_SHARP_JPEG_DELAY_MS = 450;
@@ -1124,6 +1126,7 @@ export class CdpSession {
   private activeScreencastW = 0;
   private activeScreencastH = 0;
   private activeScreencastQ = 0;
+  private settleSharpDelayMs = 0;
   private screencastStopTimer: NodeJS.Timeout | null = null;
   private settleSharpTimer: NodeJS.Timeout | null = null;
   private sharpenedJpeg?: string;
@@ -1277,13 +1280,16 @@ export class CdpSession {
   }
 
   private scheduleScreencastStop(): void {
-    if (this.screencastStopTimer) clearTimeout(this.screencastStopTimer);
+    if (this.settleSharpTimer) {
+      clearTimeout(this.settleSharpTimer);
+      this.settleSharpTimer = null;
+    }
+    // The deadline belongs to the last unsubscribe, never to subsequent animation frames.
+    if (this.screencastStopTimer || !this.screencastActive || this.closed) return;
     this.screencastStopTimer = setTimeout(() => {
       this.screencastStopTimer = null;
-      if (this.listeners.size > 0 || this.closed || !this.screencastActive) return;
-      this.screencastActive = false;
-      void this.cdp("Page.stopScreencast", {}).catch(() => {});
-    }, 1_500);
+      this.pauseScreencastIfIdle();
+    }, SCREENCAST_HANDOFF_MS);
     this.screencastStopTimer.unref?.();
   }
 
@@ -1336,9 +1342,16 @@ export class CdpSession {
 
   private scheduleIdleSharpFrame(): void {
     if (this.closed || this.listeners.size === 0) return;
-    if (this.settleSharpTimer) clearTimeout(this.settleSharpTimer);
     const highQuality = this.screencastQuality >= IDLE_SHARP_HIGH_QUALITY_THRESHOLD;
     const delayMs = highQuality ? IDLE_SHARP_PNG_DELAY_MS : IDLE_SHARP_JPEG_DELAY_MS;
+    if (this.settleSharpTimer) {
+      if (delayMs === this.settleSharpDelayMs && this.settleSharpTimer.refresh) {
+        this.settleSharpTimer.refresh();
+        return;
+      }
+      clearTimeout(this.settleSharpTimer);
+    }
+    this.settleSharpDelayMs = delayMs;
     this.settleSharpTimer = setTimeout(() => {
       this.settleSharpTimer = null;
       if (this.closed || this.listeners.size === 0) return;
@@ -3128,6 +3141,11 @@ export class CdpSession {
   close(): void {
     if (this.closed) return;
     this.closed = true;
+    this.latestFrame = null;
+    this.networkEntries = [];
+    this.networkById.clear();
+    this.pageEvents = [];
+    this.activeDialog = null;
     this.sharpenedJpeg = undefined;
     this.cursorOverlay = null;
     this.screencastActive = false;

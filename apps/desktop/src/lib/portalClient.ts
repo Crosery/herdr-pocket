@@ -1964,7 +1964,7 @@ export function subscribePortalFrames(
                 hostId,
               );
             }
-            const rawCopy = bytes.slice(metaEnd);
+            const payload = bytes.subarray(metaEnd);
             ingestPortalStreamEvent(
               {
                 kind: "portal_frame",
@@ -1972,8 +1972,8 @@ export function subscribePortalFrames(
                 seq: ++localSeq,
                 mime: "image/jpeg",
                 data: "",
-                rawBytes: rawCopy,
-                byteLength: rawCopy.byteLength,
+                rawBytes: payload,
+                byteLength: payload.byteLength,
                 transport: "local",
                 width: w,
                 height: h,

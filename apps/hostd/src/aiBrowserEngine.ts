@@ -159,6 +159,7 @@ interface ManagedPage {
 }
 
 interface ManagedSpace {
+  previewGeneration?: number;
   id: string;
   name: string;
   kind: "ai" | "user";
@@ -1262,6 +1263,11 @@ export class AiBrowserEngine {
   }
 
   private setSpaceAuthBlackout(sp: ManagedSpace, enabled: boolean): void {
+    if (enabled) {
+      sp.previewGeneration = (sp.previewGeneration ?? 0) + 1;
+      sp.lastPreviewDataUrl = undefined;
+      sp.lastPreviewAt = undefined;
+    }
     sp.authBlackout = enabled;
     for (const pg of sp.pages) {
       const sess = sp.pool.get(pg.portalKey);
@@ -1563,27 +1569,42 @@ export class AiBrowserEngine {
     }
   }
 
-  private captureThumbnailAsync(sp: ManagedSpace, sess: CdpSession): void {
-    if (sp.authBlackout) return;
-    const capture = async (): Promise<void> => {
-      if (sp.authBlackout) return;
+  // All viewers and navigation callbacks share the former per-status capture budget.
+  private static readonly previewConcurrency = 6;
+  private readonly previewJobs = new Map<CdpSession, Promise<void>>();
+
+  private captureThumbnailAsync(sp: ManagedSpace, sess: CdpSession, forStatus = false): Promise<void> | undefined {
+    if (sp.authBlackout || sess.closed) return;
+    const pending = this.previewJobs.get(sess);
+    if (pending) return pending;
+    if (this.previewJobs.size >= AiBrowserEngine.previewConcurrency) return;
+    const generation = sp.previewGeneration;
+    const isCurrent = () => {
+      const active = sp.pages.find(page => page.label === sp.activePage) ?? sp.pages[0];
+      return !sess.closed && !sp.authBlackout && sp.previewGeneration === generation &&
+        this.spaces.get(sp.id) === sp && active && sp.pool.get(active.portalKey) === sess;
+    };
+    const capture = async () => {
       if (typeof sess.captureThumbnail === "function") {
-        const thumb = await sess.captureThumbnail(560, 54, 3_000).catch(() => null);
+        const thumb = await sess.captureThumbnail(560, 54, forStatus ? 1_800 : 3_000).catch(() => null);
+        if (!isCurrent()) return;
         if (thumb && thumb.length <= MAX_PREVIEW_DATA_CHARS + 64) {
           sp.lastPreviewDataUrl = thumb;
           sp.lastPreviewAt = Date.now();
           return;
         }
       }
-      if (typeof sess.captureOnce === "function") {
+      if (!forStatus && typeof sess.captureOnce === "function" && isCurrent()) {
         const frame = await sess.captureOnce(false).catch(() => null);
-        if (frame?.data && frame.data.length <= MAX_PREVIEW_DATA_CHARS) {
+        if (isCurrent() && frame?.data && frame.data.length <= MAX_PREVIEW_DATA_CHARS) {
           sp.lastPreviewDataUrl = `data:${frame.mime || "image/jpeg"};base64,${frame.data}`;
           sp.lastPreviewAt = Date.now();
         }
       }
     };
-    void capture();
+    const job = capture().catch(() => {}).finally(() => { this.previewJobs.delete(sess); });
+    this.previewJobs.set(sess, job);
+    return job;
   }
 
   private async allocateNewSpace(opts: {
@@ -2251,19 +2272,10 @@ export class AiBrowserEngine {
         );
         if (hasFreshSmallFrame || hasFreshThumb) continue;
         if (typeof activeSess.captureThumbnail === "function") {
-          refreshTasks.push(
-            activeSess
-              .captureThumbnail(560, 54, 1_800)
-              .then((thumb) => {
-                if (thumb && thumb.length <= MAX_PREVIEW_DATA_CHARS + 64) {
-                  sp.lastPreviewDataUrl = thumb;
-                  sp.lastPreviewAt = Date.now();
-                }
-              })
-              .catch(() => {}),
-          );
+          const task = this.captureThumbnailAsync(sp, activeSess, true);
+          if (task) refreshTasks.push(task);
         }
-        if (refreshTasks.length >= 6) {
+        if (refreshTasks.length >= AiBrowserEngine.previewConcurrency) {
           this.previewScanCursor = (start + step + 1) % Math.max(1, count);
           break;
         }

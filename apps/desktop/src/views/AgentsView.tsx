@@ -162,6 +162,7 @@ import {
   isQuestionToolName,
   shouldMarkAskCallSubmitted,
   summarizeAskQuestionInput,
+  createChoiceReader,
 } from "../lib/askQuestion";
 import { computeTurnTelemetry, fmtPctClean } from "../lib/turnTelemetry";
 import { copyToClipboard } from "../lib/bridge";
@@ -2352,6 +2353,8 @@ export const AgentDetailPanel = memo(function AgentDetailPanel({
     }
   }, [openQuestionCall?.callId, shouldPollAskChoices]);
 
+  // Preserve the existing terminal prompt polling cadence while the menu is open.
+  const CHOICE_POLL_MS = 900;
   const refreshChoicesSoon = useCallback(() => {
     window.setTimeout(() => setChoiceRefreshNonce((n) => n + 1), 160);
     window.setTimeout(() => setChoiceRefreshNonce((n) => n + 1), 420);
@@ -2379,24 +2382,22 @@ export const AgentDetailPanel = memo(function AgentDetailPanel({
       setChoiceLines([]);
       return;
     }
-    let alive = true;
-    const fetchChoices = () => {
-      void rpcCall(agent.deviceId, "terminal.read", { agent: agent.key, lines: 50 })
-        .then((res) => {
-          if (alive) setChoiceLines((res.ansi || res.text || "").split("\n"));
-        })
-        .catch(() => {});
+    // Refresh on a new question or explicit interaction. An incoming text row does not
+    // change which terminal menu is on screen and must not restart the polling loop.
+    const reader = createChoiceReader(async () => {
+      const res = await rpcCall(agent.deviceId, "terminal.read", { agent: agent.key, lines: 50 });
+      return res.ansi || res.text || "";
+    }, setChoiceLines);
+    const refresh = () => {
+      if (typeof document === "undefined" || document.visibilityState === "visible") void reader.refresh();
     };
-    fetchChoices();
-    const timer = window.setInterval(() => {
-      if (typeof document !== "undefined" && document.visibilityState !== "visible") return;
-      fetchChoices();
-    }, 900);
+    refresh();
+    const timer = window.setInterval(refresh, CHOICE_POLL_MS);
     return () => {
-      alive = false;
+      reader.close();
       window.clearInterval(timer);
     };
-  }, [activeMode, activeSub, agent.deviceId, agent.key, askDismissed, choiceRefreshNonce, events.length, shouldPollAskChoices, visible]);
+  }, [activeMode, activeSub, agent.deviceId, agent.key, agent.interaction?.kind, agent.interaction?.prompt, askDismissed, choiceRefreshNonce, openQuestionCall?.callId, shouldPollAskChoices, visible]);
 
   const choices = useMemo(() => (activeMode === "chat" && choiceLines.length ? parseChoices(choiceLines) : []), [activeMode, choiceLines]);
   const questionDeck = useMemo(

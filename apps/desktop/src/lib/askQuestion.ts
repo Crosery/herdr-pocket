@@ -357,3 +357,27 @@ export function buildAskQuestionDeck(params: {
     terminalMenuSynced: true,
   };
 }
+
+/** Issue at most one read per visible prompt. Text equality avoids rebuilding an unchanged menu. */
+export function createChoiceReader(read: () => Promise<string>, publish: (lines: string[]) => void) {
+  let closed = false;
+  let pending = false;
+  let lastText: string | undefined;
+  return {
+    async refresh() {
+      if (closed || pending) return;
+      pending = true;
+      try {
+        const text = await read();
+        if (closed || text === lastText) return;
+        lastText = text;
+        publish(text.split("\n"));
+      } catch {
+        // The next visible poll or interaction retries the read.
+      } finally {
+        pending = false;
+      }
+    },
+    close() { closed = true; },
+  };
+}
