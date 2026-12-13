@@ -3,6 +3,9 @@ const IME_PROCESS_KEY_CODE = 229;
 export const CHAT_CTRL_C_BLOCKING_OVERLAY_SELECTOR =
   '[role="dialog"]:not([data-state="closed"]):not([hidden]), [role="alertdialog"], [role="menu"][data-state="open"]';
 
+export const CHAT_CTRL_C_EXCLUDED_REGION_SELECTOR =
+  '.session-portal-pip, [data-testid="pane-find-bar"], [role="search"], [role="menu"], [role="listbox"], [role="dialog"], [role="alertdialog"]';
+
 export interface ChatCtrlCKeyLike {
   key: string;
   code?: string;
@@ -163,10 +166,16 @@ export function resolveChatCtrlCDomContext(params: {
   const paneEl = asElementLike(chatPaneEl);
 
   const targetIsComposer = Boolean(composerEl && (target === composerEl || activeEl === composerEl));
-  const insidePip = Boolean(focusEl?.closest?.(".session-portal-pip"));
-  const targetInsideChatPane = Boolean(!insidePip && paneEl && focusNode && paneEl.contains?.(focusNode));
+  const targetEl = asElementLike(target);
+  const activeElementLike = asElementLike(activeEl);
+  const insideExcludedRegion = Boolean(
+    focusEl?.closest?.(CHAT_CTRL_C_EXCLUDED_REGION_SELECTOR) ||
+      targetEl?.closest?.(CHAT_CTRL_C_EXCLUDED_REGION_SELECTOR) ||
+      activeElementLike?.closest?.(CHAT_CTRL_C_EXCLUDED_REGION_SELECTOR),
+  );
+  const targetInsideChatPane = Boolean(!insideExcludedRegion && paneEl && focusNode && paneEl.contains?.(focusNode));
   const targetIsDocumentBody = Boolean(
-    !insidePip &&
+    !insideExcludedRegion &&
       (!focusNode || focusNode === doc?.body || focusNode === doc?.documentElement),
   );
   const targetIsOtherEditable = isOtherEditableTarget(target, composerEl, activeEl);
