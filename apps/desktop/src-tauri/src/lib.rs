@@ -10,6 +10,7 @@ pub mod browser;
 pub mod browser_ai;
 pub mod cef_host;
 mod clipboard_linux;
+mod plain_clipboard;
 mod commands;
 mod config;
 pub mod cookies;
@@ -902,6 +903,7 @@ pub fn run() {
             local_term::local_term_stat_image,
             drag_paths::read_os_drag_paths,
             clipboard_linux::read_clipboard_attachments,
+            plain_clipboard::write_plain_clipboard,
             local_models::local_agent_models,
             local_models::local_set_omp_role_model,
             fonts::terminal_list_fonts,
