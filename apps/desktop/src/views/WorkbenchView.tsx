@@ -145,29 +145,25 @@ import {
 import { openSettingsFrame, openWebTab, shellStore, updateResolvedFilePanePath } from "../shell/shellStore";
 import { useWindowHidden } from "../lib/layout";
 import { endWorkspaceDrag, startWorkspaceDrag } from "../lib/fileDrag";
+import {
+  createLogicalHistory,
+  LARGE_EDITOR_FAST_COPY_CHARS,
+  LARGE_EDITOR_VIRTUAL_SELECT_LINES,
+  popLogicalRedo,
+  popLogicalUndo,
+  pushLogicalUndo,
+  runGuardedLogicalCut,
+  shouldUseLogicalEditorSelectAll,
+  type LogicalHistoryState,
+} from "../lib/editorLogicalEdit";
 import { logger } from "../lib/log";
 
 type FileTab = { id: string; kind: "file"; agent: string; path: string; title: string; absPath?: string; line?: number; endLine?: number; pinned?: boolean };
 type WebTab = { id: string; kind: "web"; url: string; title: string; pinned?: boolean };
 type WbTab = FileTab | WebTab;
 
-/** Line count above which native `<textarea>` select-all triggers O(N^2) selection layout/paint in WebKit & Chromium. */
-const LARGE_EDITOR_VIRTUAL_SELECT_LINES = 250;
-/** Character count above which editor select-all uses logical selection to avoid full-document DOM selection rects. */
-const LARGE_EDITOR_VIRTUAL_SELECT_CHARS = 32_768;
-/** Selection length above which copy bypasses native attributed-string serialization. */
-const LARGE_EDITOR_FAST_COPY_CHARS = 4_096;
-
-function shouldUseLogicalEditorSelectAll(text: string): boolean {
-  if (text.length >= LARGE_EDITOR_VIRTUAL_SELECT_CHARS) return true;
-  let lines = 1;
-  let idx = -1;
-  while ((idx = text.indexOf("\n", idx + 1)) !== -1) {
-    lines += 1;
-    if (lines >= LARGE_EDITOR_VIRTUAL_SELECT_LINES) return true;
-  }
-  return false;
-}
+// Keep named threshold reference visible for editor guardrails.
+void LARGE_EDITOR_VIRTUAL_SELECT_LINES;
 
 interface WorkbenchState {
   tabs: WbTab[];
@@ -1569,12 +1565,39 @@ export function FileViewer({
   const savingRef = useRef(false);
   const editorRef = useRef<HTMLTextAreaElement | null>(null);
   const editorGutterRef = useRef<HTMLPreElement | null>(null);
+  const editorMountedRef = useRef(true);
+  const editorTabKey = `${tab.absPath || tab.path}`;
+  const editorTabKeyRef = useRef(editorTabKey);
+  editorTabKeyRef.current = editorTabKey;
+  const editingStateRef = useRef(false);
+  editingStateRef.current = editing;
+  const draftStateRef = useRef("");
+  draftStateRef.current = draft;
+  const logicalCutGenRef = useRef(0);
+  const logicalHistoryRef = useRef<LogicalHistoryState>(createLogicalHistory());
   const [editorAllSelected, setEditorAllSelected] = useState(false);
   const editorAllSelectedRef = useRef(false);
   editorAllSelectedRef.current = editorAllSelected;
   useEffect(() => {
+    editorMountedRef.current = true;
+    return () => {
+      editorMountedRef.current = false;
+      logicalCutGenRef.current += 1;
+    };
+  }, []);
+  useEffect(() => {
     setEditorAllSelected(false);
+    logicalCutGenRef.current += 1;
+    logicalHistoryRef.current = createLogicalHistory();
   }, [editing, tab.absPath, tab.path]);
+
+  const applyLogicalDraftMutation = useCallback((before: string, after: string) => {
+    logicalCutGenRef.current += 1;
+    logicalHistoryRef.current = pushLogicalUndo(logicalHistoryRef.current, before, after);
+    draftStateRef.current = after;
+    setDraft(after);
+    setEditorAllSelected(false);
+  }, []);
   const viewerRootRef = useRef<HTMLDivElement | null>(null);
   const mdContainerRef = useRef<HTMLDivElement | null>(null);
   const pendingExitPreviewRef = useRef<boolean | null>(null);
@@ -2474,12 +2497,61 @@ export function FileViewer({
         }
       }
 
+      if (mod && !ev.altKey && !ev.shiftKey && lowerKey === "z") {
+        const res = popLogicalUndo(logicalHistoryRef.current, el.value);
+        if (res.matched) {
+          ev.preventDefault();
+          ev.stopPropagation();
+          logicalCutGenRef.current += 1;
+          logicalHistoryRef.current = res.history;
+          draftStateRef.current = res.nextDraft;
+          setDraft(res.nextDraft);
+          setEditorAllSelected(false);
+          return;
+        }
+      }
+
+      if (mod && !ev.altKey && ((ev.shiftKey && lowerKey === "z") || (!ev.shiftKey && lowerKey === "y"))) {
+        const res = popLogicalRedo(logicalHistoryRef.current, el.value);
+        if (res.matched) {
+          ev.preventDefault();
+          ev.stopPropagation();
+          logicalCutGenRef.current += 1;
+          logicalHistoryRef.current = res.history;
+          draftStateRef.current = res.nextDraft;
+          setDraft(res.nextDraft);
+          setEditorAllSelected(false);
+          return;
+        }
+      }
+
       if (mod && !ev.altKey && !ev.shiftKey && lowerKey === "x" && editorAllSelectedRef.current) {
         ev.preventDefault();
         ev.stopPropagation();
-        void copyToClipboard(el.value).then((ok) => toast(ok ? "已剪切全部源码" : "复制失败", !ok));
-        setDraft("");
-        setEditorAllSelected(false);
+        const snapshot = el.value;
+        const cutGen = ++logicalCutGenRef.current;
+        const cutTabKey = editorTabKeyRef.current;
+        void runGuardedLogicalCut({
+          snapshot,
+          cutGen,
+          tabKey: cutTabKey,
+          writeClipboard: copyToClipboard,
+          isStillMounted: () => editorMountedRef.current,
+          isStillEditingSameTab: (key) => editingStateRef.current && editorTabKeyRef.current === key,
+          getCurrentGen: () => logicalCutGenRef.current,
+          getCurrentDraft: () => draftStateRef.current,
+          applyCut: (snap) => {
+            applyLogicalDraftMutation(snap, "");
+          },
+        }).then((outcome) => {
+          if (outcome === "cut") {
+            toast("已剪切全部源码");
+          } else if (outcome === "copy_failed") {
+            toast("复制失败，已保留原内容", true);
+          } else if (outcome === "stale_gen" || outcome === "stale_draft") {
+            toast("已复制原内容（编辑区已变更，未清空）");
+          }
+        });
         return;
       }
 
@@ -2493,14 +2565,12 @@ export function FileViewer({
         if (ev.key === "Backspace" || ev.key === "Delete") {
           ev.preventDefault();
           ev.stopPropagation();
-          setDraft("");
-          setEditorAllSelected(false);
+          applyLogicalDraftMutation(el.value, "");
           return;
         }
         if (!mod && !ev.altKey && !ev.nativeEvent.isComposing && ev.key.length === 1) {
           ev.preventDefault();
-          setDraft(ev.key);
-          setEditorAllSelected(false);
+          applyLogicalDraftMutation(el.value, ev.key);
           return;
         }
         if (
@@ -2527,6 +2597,7 @@ export function FileViewer({
       if (ev.key === "Tab") {
         ev.preventDefault();
         const applied = applyEditorTabIndent(el.value, el.selectionStart, el.selectionEnd, ev.shiftKey);
+        logicalCutGenRef.current += 1;
         setEditorAllSelected(false);
         setDraft(applied.value);
         requestAnimationFrame(() => {
@@ -2536,7 +2607,7 @@ export function FileViewer({
         });
       }
     },
-    [cancelEdit, dirty, saveEdit, saving, toast],
+    [applyLogicalDraftMutation, cancelEdit, dirty, saveEdit, saving, toast],
   );
 
   const saveEditNoForce = useCallback(() => {
@@ -3299,6 +3370,7 @@ export function FileViewer({
                 autoCorrect="off"
                 aria-label={`编辑 ${tab.title || tab.path}`}
                 onChange={(ev) => {
+                  logicalCutGenRef.current += 1;
                   if (editorAllSelectedRef.current) setEditorAllSelected(false);
                   setDraft(ev.target.value);
                 }}
@@ -3312,8 +3384,7 @@ export function FileViewer({
                   if (!editorAllSelectedRef.current) return;
                   ev.preventDefault();
                   const pasted = ev.clipboardData.getData("text/plain");
-                  setDraft(pasted);
-                  setEditorAllSelected(false);
+                  applyLogicalDraftMutation(ev.currentTarget.value, pasted);
                 }}
                 onCopy={(ev) => {
                   const el = ev.currentTarget;
