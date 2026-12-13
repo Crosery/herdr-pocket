@@ -245,7 +245,7 @@ describe("Wave C: Assistant Sources store & UI layout/freeze/guardrail invariant
 
     const agentsSrc = readFileSync(new URL("../src/views/AgentsView.tsx", import.meta.url), "utf8");
     assert.match(agentsSrc, /composer-auto-resume-short/, "auto-resume must stay readable as 续跑 instead of mystery retry icon");
-    assert.match(agentsSrc, /modelUnchanged && thinkingUnchanged/, "re-selecting identical model/effort must be a strict no-op");
+    assert.match(agentsSrc, /isModelSelectionCurrent/, "re-selecting identical model/effort must be a strict no-op via shared protocol helper");
 
     const providersSrc = readFileSync(new URL("../src/views/settings/ProvidersSection.tsx", import.meta.url), "utf8");
     assert.match(providersSrc, /assistant-providers-studio/, "Assistant settings must use dedicated Providers left rail");
