@@ -25,6 +25,7 @@ import {
 } from "@herdr-pocket/protocol";
 import { CONFIG_DIR } from "./config.ts";
 import { checkFolder, resumeArgv, withProgramPath } from "./create.ts";
+import { returnedShell } from "./agentPty.ts";
 import { HcAdapter, type HcTerminal } from "./hc.ts";
 import { IS_WINDOWS, programName } from "./platform.ts";
 import { argvSessionId } from "./sessionhint.ts";
@@ -289,6 +290,7 @@ export function currentBootId(): string | undefined {
  */
 export function isActualBareShell(t: HcTerminal | undefined, agent?: Agent): boolean {
   if (!t) return Boolean(agent?.isShell);
+  if (returnedShell(t)) return true;
   if (t.status) return false;
   if (t.foreground?.argv?.[0] || t.argv?.[0]) {
     // Strip leading `-` from POSIX login shells (`-zsh`, `-bash`, `-fish`).
@@ -560,7 +562,15 @@ export function shellQuoteArg(arg: string, isWin = IS_WINDOWS): string {
 }
 
 /** Formats a safe one-line command to send into a revived bare shell terminal. */
-export function formatResumeShellCommand(argv: string[], cwd?: string, isWin = IS_WINDOWS): string {
+export function formatResumeShellCommand(argv: string[], cwd?: string, isWin = IS_WINDOWS, shell?: string): string {
+  if (isWin && shell === "cmd") {
+    // cmd uses double quotes and expands %variables% even inside them.
+    const quote = (word: string) => {
+      if (/[\0\r\n"%!]/.test(word)) throw new Error("cmd 无法安全传递这些恢复参数");
+      return `"${word}"`;
+    };
+    return `${cwd ? `cd /d ${quote(cwd)} && ` : ""}${argv.map(quote).join(" ")}`;
+  }
   const quoted = argv.map((a) => shellQuoteArg(a, isWin));
   if (isWin) {
     const runPart = `& ${quoted[0]} ${quoted.slice(1).join(" ")}`.trim();
@@ -2124,7 +2134,8 @@ export class AgentSessionRestorer {
         if (inPlaceAddr) {
           const tail = await this.deps.snapshotTerminalTail(inPlaceAddr, 6).catch(() => "");
           if (!hasPendingShellInput(tail)) {
-            const cmd = formatResumeShellCommand(resolved.argv, resolved.cwd);
+            const owner = freshTerms.get(inPlaceAddr);
+            const cmd = formatResumeShellCommand(resolved.argv, resolved.cwd, IS_WINDOWS, owner && HcAdapter.harness(owner).toLowerCase());
             if (entry && inPlaceAddr === entry.address) {
               const liveTermForEntry = freshTerms.get(entry.address);
               entry.lastResumeKey = `${curBootKey}:${liveTermForEntry?.pid ?? "manual"}`;
@@ -2476,7 +2487,7 @@ export class AgentSessionRestorer {
             this.dirty = true;
             this.flushSave();
 
-            const cmd = formatResumeShellCommand(resolved.argv, resolved.cwd);
+            const cmd = formatResumeShellCommand(resolved.argv, resolved.cwd, IS_WINDOWS, HcAdapter.harness(freshT).toLowerCase());
             await this.deps.sendToTerminal(entry.address, cmd);
             launched = true;
             resumedInPlace += 1;

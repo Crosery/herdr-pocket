@@ -7,6 +7,7 @@
  * answer that question for the person.
  */
 import { base } from "./util.ts";
+import { ptyLauncher, returnedShell } from "./agentPty.ts";
 import { programName } from "./platform.ts";
 import { HcAdapter, type HcTerminal } from "./hc.ts";
 
@@ -71,7 +72,7 @@ export async function typeFirstTask(task: string, d: TypeTaskDeps, o: TypeTaskOp
     const waited = d.now() - t0;
     if (waited > timeoutMs) return { ok: false, waitedMs: waited, reason: `等了 ${Math.round(timeoutMs / 1000)} 秒，${why}，任务没打进去` };
     const t = await d.terminal().catch(() => undefined);
-    if (t?.state === "finished") return { ok: false, waitedMs: waited, reason: "程序一启动就退出了，任务没打进去" };
+    if (t?.state === "finished" || (t && returnedShell(t))) return { ok: false, waitedMs: waited, reason: "程序一启动就退出了，任务没打进去" };
     let text = "";
     if (t) {
       try {
@@ -91,7 +92,7 @@ export async function typeFirstTask(task: string, d: TypeTaskDeps, o: TypeTaskOp
     const status = t ? HcAdapter.status(t) : undefined;
     const settled = now - sameSince >= stableMs;
     if (!t) why = "新终端一直没出现";
-    else if (fg && SHELLS.has(fg)) why = "终端里只有 shell，程序没起来";
+    else if ((fg && SHELLS.has(fg)) || (!fg && ptyLauncher(t))) why = "终端里只有 shell，程序没起来";
     else if (!shape) why = "屏幕一直是空的";
     else if (QUESTION.test(text)) {
       // A question that stays: say what it asks instead of waiting it out.

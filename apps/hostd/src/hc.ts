@@ -14,6 +14,7 @@ import {
 import { base, cleanTitle, debounce, lineSplitter, run } from "./util.ts";
 import { HcScreens, type PasteOptions, type ScreenLines, type ScreenSnapshot } from "./hcscreen.ts";
 import { defaultHcBin, programName } from "./platform.ts";
+import { agentPtyArgv, launcherName, LAUNCHER_LABEL, ptyLauncher, returnedShell } from "./agentPty.ts";
 
 /** Subset of a herdr-core (`hc`) terminal object we rely on. */
 export interface HcTerminal {
@@ -1517,9 +1518,13 @@ export class HcAdapter extends EventEmitter {
 
   /** Program running in the terminal, e.g. claude-code, omp, minimax, sh (on Windows without `.exe`). */
   static harness(t: HcTerminal): string {
+    const shell = returnedShell(t);
+    if (shell) return shell;
     if (t.status?.app) return t.status.app;
     const fg = programName(base(t.foreground?.argv?.[0]));
-    const launched = programName(base(t.argv?.[0]));
+    const launcher = ptyLauncher(t);
+    const launched = launcher || programName(base(t.argv?.[0]));
+    if (launcher && (!fg || t.foreground?.argv?.[1] === "-ic" && t.foreground.pid === t.pid)) return launcher;
     const plain = (p: string) => RUNTIMES.has(p.toLowerCase()) || SHELL_HARNESSES.has(p.toLowerCase());
     // Detect runtime-wrapped or dot-launcher CLIs (e.g. `node .../@minimax-ai/code/cli.js`,
     // `.mcode-launcher`, `bun .../@deepseek-ai/dsh`, `sh .../mcode`) even when started inside a shell.
@@ -1540,7 +1545,7 @@ export class HcAdapter extends EventEmitter {
    * looked at in the app (`herdr.seen` label >= turn) reads as idle, not done.
    */
   static status(t: HcTerminal): AgentStatus {
-    if (!t.status) return "idle";
+    if (!t.status || returnedShell(t)) return "idle";
     const s = normalizeStatus(t.status.state);
     if (s !== "done") return s;
     const seen = parseFiniteSeen(t.labels);
@@ -1591,7 +1596,8 @@ export class HcAdapter extends EventEmitter {
     const meta = names?.terminals?.get(t.address);
     let harness = HcAdapter.harness(t);
     const metaApp = !t.status && SHELL_HARNESSES.has(harness.toLowerCase()) ? meta?.app?.trim() : undefined;
-    const restoredApp = metaApp && !SHELL_HARNESSES.has(metaApp.toLowerCase()) ? metaApp : undefined;
+    const previous = returnedShell(t) ? ptyLauncher(t) : undefined;
+    const restoredApp = previous || (metaApp && !SHELL_HARNESSES.has(metaApp.toLowerCase()) ? metaApp : undefined);
     if (restoredApp) harness = restoredApp;
     const exitedToShell = Boolean(restoredApp);
     const name = t.name?.trim() || meta?.name?.trim() || undefined;
@@ -1613,11 +1619,11 @@ export class HcAdapter extends EventEmitter {
       name,
       where: HcAdapter.where(t, names),
       cwd: t.foreground?.cwd ?? t.cwd ?? undefined,
-      status: HcAdapter.status(t),
-      statusKind: HcAdapter.statusKind(t),
-      statusSince: t.status_ms ?? undefined,
-      statusNote: HcAdapter.note(t),
-      errored: HcAdapter.errored(t) || undefined,
+      status: exitedToShell ? "idle" : HcAdapter.status(t),
+      statusKind: exitedToShell ? undefined : HcAdapter.statusKind(t),
+      statusSince: exitedToShell ? undefined : t.status_ms ?? undefined,
+      statusNote: exitedToShell ? undefined : HcAdapter.note(t),
+      errored: (!exitedToShell && HcAdapter.errored(t)) || undefined,
       turn: t.turn,
       isShell: !t.status && !restoredApp && SHELL_HARNESSES.has(harness.toLowerCase()),
       ...(exitedToShell ? { exitedToShell: true } : {}),
@@ -1643,11 +1649,14 @@ export class HcAdapter extends EventEmitter {
    * Starts a program (empty argv: the shell) in a new kept terminal of hc's own, in `cwd`, and
    * returns its address. Passes `--keep` so crash/reboot revives the terminal instead of losing it.
    */
-  async spawnTerminal(argv: string[], cwd: string, env?: Record<string, string>): Promise<string> {
+  async spawnTerminal(argv: string[], cwd: string, env?: Record<string, string>, opts?: { returnToShell?: boolean }): Promise<string> {
+    const launcher = opts?.returnToShell && argv.length ? launcherName(argv[0]!) : undefined;
+    const launch = launcher ? agentPtyArgv(argv, process.platform, env?.SHELL) : argv;
     // Fast path: reuse persistent `hc connect` channel0 RPC instead of spawning a new `hc` OS process.
     try {
       const rpcParams: Record<string, unknown> = {
-        argv,
+        argv: launch,
+        ...(launcher ? { labels: { [LAUNCHER_LABEL]: launcher } } : {}),
         cwd,
         keep: true,
         no_parent: true,
@@ -1666,7 +1675,9 @@ export class HcAdapter extends EventEmitter {
       timeoutMs: 30_000,
       ...(env ? { env: { ...process.env, ...env } } : {}),
     };
-    const tail = argv.length ? ["--", ...argv] : [];
+    const tail = launch.length ? [
+      ...(launcher ? ["--label", `${LAUNCHER_LABEL}=${launcher}`] : []), "--", ...launch,
+    ] : [];
     let out: string;
     try {
       out = await run(
@@ -1746,7 +1757,7 @@ export class HcAdapter extends EventEmitter {
 
   isShell(address: string): boolean {
     const t = this.terminals.get(address);
-    return !!t && !t.status && SHELL_HARNESSES.has(HcAdapter.harness(t).toLowerCase());
+    return !!t && (!!returnedShell(t) || (!t.status && SHELL_HARNESSES.has(HcAdapter.harness(t).toLowerCase())));
   }
 
   /** Shell commands are literal terminal input. `hc send` may add a peer envelope. */
@@ -1804,6 +1815,8 @@ export class HcAdapter extends EventEmitter {
       // the first prompt was verified. Only a real foreground proves an exit.
       if (this.terminals.get(address)?.foreground?.argv?.[0]) throw new Error("agent exited to shell");
     }
+    const initial = this.terminals.get(address);
+    const agentPid = initial && ptyLauncher(initial) ? initial.foreground?.pid : undefined;
     if (enter && !opts?.checkTarget) {
       // Panels (/status, /config, /usage), full-screen viewers (/swarm board, transcripts),
       // and OS pagers (less/man) swallow pasted text; close up to 3 overlay levels quickly.
@@ -1816,11 +1829,20 @@ export class HcAdapter extends EventEmitter {
     const harness = opts?.harness?.trim() || (t ? HcAdapter.harness(t) : undefined);
     const pasteOpts: PasteOptions | undefined =
       opts || harness ? { ...opts, ...(harness ? { harness } : {}) } : undefined;
+    if (agentPid && pasteOpts && !pasteOpts.checkTarget) {
+      // Check again after attach and before Enter: a CLI may quit while the
+      // first task is being prepared. Its parent shell must never receive it.
+      pasteOpts.checkTarget = () => {
+        if (this.terminals.get(address)?.foreground?.pid !== agentPid || this.isShell(address)) {
+          throw new Error("agent foreground changed");
+        }
+      };
+    }
     try {
       await this.screens.paste(address, text, t?.cols, t?.rows, enter, pasteOpts);
       return;
     } catch (err) {
-      if (opts?.checkTarget) throw err; // A failed write may already have reached this thread.
+      if (pasteOpts?.checkTarget) throw err; // A failed write may already have reached this thread.
       /* remote / non-attachable fallback below */
     }
     if (this.isShell(address)) throw new Error("agent exited to shell");
@@ -1848,7 +1870,7 @@ export class HcAdapter extends EventEmitter {
    */
   async dismissSubscreens(address: string): Promise<"viewer" | "pager" | "none" | "blocked"> {
     const t = this.terminals.get(address);
-    const isShell = t ? !t.status && SHELL_HARNESSES.has(HcAdapter.harness(t).toLowerCase()) : false;
+    const isShell = this.isShell(address);
     if (isShell) return "none";
 
     let firstClosed: "viewer" | "pager" | null = null;
@@ -1918,7 +1940,7 @@ export class HcAdapter extends EventEmitter {
 
   detectSubscreenFromSnapshot(address: string, snap: { text: string; altScreen?: boolean }): "viewer" | "pager" | null {
     const t = this.terminals.get(address);
-    const isShell = t ? !t.status && SHELL_HARNESSES.has(HcAdapter.harness(t).toLowerCase()) : false;
+    const isShell = this.isShell(address);
     if (isShell) return null;
     const det = detectDismissableSubscreen({
       screen: snap.text,

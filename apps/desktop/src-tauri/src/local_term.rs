@@ -2104,10 +2104,13 @@ pub async fn local_term_create_shell(
         params.insert("size".into(), json!({ "cols": c, "rows": r }));
         params.insert("keep".into(), json!(true));
         params.insert("no_parent".into(), json!(true));
-        if let Some(args) = argv.filter(|v| !v.is_empty()) {
-            params.insert("argv".into(), json!(args));
-        }
         let mut labels = serde_json::Map::new();
+        if let Some(args) = argv.filter(|v| !v.is_empty()) {
+            let shell = std::env::var("SHELL").unwrap_or_default();
+            labels.insert("pocket.launcher".into(), json!(args[0]));
+            let launch = crate::agent_pty::wrap(args, cfg!(windows), &shell)?;
+            params.insert("argv".into(), json!(launch));
+        }
         if let Some(sp) = space_name.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
             labels.insert("where".into(), json!(sp));
         }

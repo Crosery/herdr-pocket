@@ -5427,7 +5427,7 @@ export function withConfigValue(raw: unknown, key: string, value: ConfigValue | 
 // Helpers shared by host and app
 // ---------------------------------------------------------------------------
 
-export const SHELL_HARNESSES = new Set(["sh", "zsh", "bash", "fish", "nu", "pwsh", "powershell", "shell"]);
+export const SHELL_HARNESSES = new Set(["sh", "zsh", "bash", "dash", "fish", "nu", "pwsh", "powershell", "cmd", "shell"]);
 
 export function normalizeStatus(raw: string | null | undefined): AgentStatus {
   switch ((raw ?? "").toLowerCase()) {
