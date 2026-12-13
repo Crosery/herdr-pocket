@@ -1121,32 +1121,40 @@ function QuotaOverviewPopover({
                       data-provider={group.id}
                       data-contextual={isContextualCard ? "true" : undefined}
                     >
-                      <div className="qov-card-head">
-                        <div className="qov-card-brand">
-                          <ModelBrandIcon provider={group.brandProvider} label={group.title} size={15} />
-                          <span className="qov-card-title truncate">{group.title}</span>
-                          {isContextualCard ? (
-                            <span className="qov-current-badge">当前窗口</span>
-                          ) : null}
-                        </div>
-                        <div className="qov-card-badges">
-                          {isMultiHost && group.hostNames && group.hostNames.length > 0 ? (
-                            <span
-                              className="qov-host-pill-mini truncate"
-                              title={group.hostNames.join(" · ")}
-                            >
-                              {group.hostNames.join(" · ")}
-                            </span>
-                          ) : null}
-                          {group.account ? (
-                            <span className="qov-meta-pill mono truncate" title={group.account}>
-                              {group.account}
-                            </span>
-                          ) : null}
+                      <div className="qov-card-head is-structured">
+                        <div className="qov-card-head-top">
+                          <div className="qov-card-brand">
+                            <ModelBrandIcon
+                              provider={group.brandProvider === "codex" ? "openai" : group.brandProvider}
+                              label={group.title}
+                              size={15}
+                            />
+                            <span className="qov-card-title truncate">{group.title}</span>
+                            {isContextualCard ? (
+                              <span className="qov-current-badge">当前窗口</span>
+                            ) : null}
+                          </div>
                           {group.source ? (
                             <span className="qov-source-pill mono">{group.source}</span>
                           ) : null}
                         </div>
+                        {(isMultiHost && group.hostNames && group.hostNames.length > 0) || group.account ? (
+                          <div className="qov-card-badges">
+                            {isMultiHost && group.hostNames && group.hostNames.length > 0 ? (
+                              <span
+                                className="qov-host-pill-mini truncate"
+                                title={group.hostNames.join(" · ")}
+                              >
+                                {group.hostNames.join(" · ")}
+                              </span>
+                            ) : null}
+                            {group.account ? (
+                              <span className="qov-meta-pill mono truncate" title={group.account}>
+                                {group.account}
+                              </span>
+                            ) : null}
+                          </div>
+                        ) : null}
                       </div>
 
                       <div className="qov-bar-list">
@@ -1380,7 +1388,21 @@ export const StatusQuotaStrip = memo(function StatusQuotaStrip({
   const [popoverTab, setPopoverTab] = useState<"quotas" | "spend">("quotas");
   const [anchorEl, setAnchorEl] = useState<HTMLElement | null>(null);
   const [focusedGroupId, setFocusedGroupId] = useState<string | null>(null);
+  const [hoverRect, setHoverRect] = useState<{ left: number; bottom: number } | null>(null);
   const usage24h = useMultiHostUsage(effectiveHosts, "24h");
+
+  const openChipHover = useCallback((el: HTMLElement | null) => {
+    if (!el || typeof window === "undefined") return;
+    const r = el.getBoundingClientRect();
+    const cardWidth = 272;
+    const left = Math.max(12, Math.min(Math.round(r.left), Math.max(12, window.innerWidth - cardWidth - 12)));
+    const bottom = Math.max(36, Math.round(window.innerHeight - r.top + 8));
+    setHoverRect({ left, bottom });
+  }, []);
+
+  const closeChipHover = useCallback(() => {
+    setHoverRect(null);
+  }, []);
 
   useEffect(() => {
     if (shellModalOpen) {
@@ -1469,13 +1491,16 @@ export const StatusQuotaStrip = memo(function StatusQuotaStrip({
   useIsomorphicLayoutEffect(() => {
     const el = stripRef.current;
     if (!el || typeof ResizeObserver === "undefined") return;
+    // Measure the parent container when `.v3-quota-strip` shrink-wraps beside sibling left telemetry,
+    // so an initial compact pill (`额度`, ~54px) never traps `stripWidth` in a collapse feedback loop.
+    const hostEl = el.parentElement?.classList.contains("v3-status-left-telemetry") ? el.parentElement : el;
     const measure = () => {
-      const nextW = Math.floor(el.clientWidth);
+      const nextW = Math.floor(hostEl.clientWidth);
       setStripWidth((prev) => (Math.abs(prev - nextW) >= RESIZE_EPSILON_PX ? nextW : prev));
     };
     measure();
     const ro = new ResizeObserver(measure);
-    ro.observe(el);
+    ro.observe(hostEl);
     return () => ro.disconnect();
   }, []);
 
@@ -1606,6 +1631,7 @@ export const StatusQuotaStrip = memo(function StatusQuotaStrip({
       ref={stripRef}
       className={`v3-quota-strip${!hasPrimary ? " is-empty" : ""}`}
       data-testid="status-quota-strip"
+      onMouseLeave={closeChipHover}
     >
       {showNonOAuthSpendChip ? (
         <button
@@ -1615,7 +1641,13 @@ export const StatusQuotaStrip = memo(function StatusQuotaStrip({
           data-contextual={focusedAgent && !focusedAgent.isShell ? "true" : "false"}
           aria-expanded={popoverOpen && popoverTab === "spend"}
           title={`API 花费 · ${spendChipLabel} ${formatSpendUsd(nonOAuthSpendUsd)}\n点击查看 API 花费分布与订阅额度`}
-          onClick={(e) => togglePopover(e.currentTarget, "__spend__", "spend")}
+          onMouseEnter={(e) => openChipHover(e.currentTarget)}
+          onFocus={(e) => openChipHover(e.currentTarget)}
+          onBlur={closeChipHover}
+          onClick={(e) => {
+            closeChipHover();
+            togglePopover(e.currentTarget, "__spend__", "spend");
+          }}
         >
           {focusedAgent?.harness || focusedAgent?.model ? (
             <ModelBrandIcon provider={focusedAgent.harness} model={focusedAgent.model} label={spendChipLabel} size={13} />
@@ -1698,7 +1730,13 @@ export const StatusQuotaStrip = memo(function StatusQuotaStrip({
                 data-window-count={String(visibleWindows.length)}
                 aria-expanded={popoverOpen && focusedGroupId === g.id}
                 title={`${contextPrefix}${g.title} · ${tooltipLines}${hostTooltipNote}\n${overviewHint}`}
-                onClick={(e) => togglePopover(e.currentTarget, g.id)}
+                onMouseEnter={(e) => openChipHover(e.currentTarget)}
+                onFocus={(e) => openChipHover(e.currentTarget)}
+                onBlur={closeChipHover}
+                onClick={(e) => {
+                  closeChipHover();
+                  togglePopover(e.currentTarget, g.id);
+                }}
               >
                 <ModelBrandIcon provider={g.brandProvider} label={g.title} size={13} />
                 <span className="v3-quota-chip-name">{g.shortLabel}</span>
@@ -1764,7 +1802,13 @@ export const StatusQuotaStrip = memo(function StatusQuotaStrip({
                 data-contextual={selection.matchedWindow ? "true" : "false"}
                 aria-expanded={popoverOpen && focusedGroupId === accountFocusKey}
                 title={`${contextPrefix}${acc.providerTitle} · ${statusText}${noteSuffix}${hostTooltipNote}\n${overviewHint}`}
-                onClick={(e) => togglePopover(e.currentTarget, accountFocusKey)}
+                onMouseEnter={(e) => openChipHover(e.currentTarget)}
+                onFocus={(e) => openChipHover(e.currentTarget)}
+                onBlur={closeChipHover}
+                onClick={(e) => {
+                  closeChipHover();
+                  togglePopover(e.currentTarget, accountFocusKey);
+                }}
               >
                 <ModelBrandIcon provider={acc.brandProvider} label={acc.providerTitle} size={13} />
                 <span className="v3-quota-chip-name">{shortLabel}</span>
@@ -1779,6 +1823,101 @@ export const StatusQuotaStrip = memo(function StatusQuotaStrip({
           })() : null}
         </>
       )}
+
+      {!popoverOpen && hoverRect && (showNonOAuthSpendChip || primaryGroup || primaryAccount) && typeof document !== "undefined"
+        ? createPortal(
+            <div
+              className="v3-rt-hover-card is-portal v3-quota-hover-card"
+              role="tooltip"
+              data-testid="status-quota-hover-card"
+              style={{ left: hoverRect.left, bottom: hoverRect.bottom }}
+            >
+              {showNonOAuthSpendChip ? (
+                <>
+                  <div className="v3-rt-card-head">
+                    {focusedAgent?.harness || focusedAgent?.model ? (
+                      <ModelBrandIcon provider={focusedAgent.harness} model={focusedAgent.model} label={spendChipLabel} size={13} />
+                    ) : (
+                      <Gauge size={13} />
+                    )}
+                    <span className="truncate">{spendChipLabel}</span>
+                    <span className="v3-qh-tag">API 计费</span>
+                  </div>
+                  <div className="v3-rt-card-rows mono">
+                    <div className="v3-rt-card-row">
+                      <span>当前消费</span>
+                      <b className="num">{formatSpendUsd(nonOAuthSpendUsd)}</b>
+                    </div>
+                    {usage24h.available && usage24h.total.costUsd > 0 ? (
+                      <div className="v3-rt-card-row">
+                        <span>今日全机合计</span>
+                        <b className="num">{formatSpendUsd(usage24h.total.costUsd)}</b>
+                      </div>
+                    ) : null}
+                  </div>
+                </>
+              ) : primaryGroup ? (
+                <>
+                  <div className="v3-rt-card-head">
+                    <ModelBrandIcon provider={primaryGroup.brandProvider} label={primaryGroup.title} size={13} />
+                    <span className="truncate">{primaryGroup.title}</span>
+                    {selection.matchedWindow ? <span className="v3-qh-tag">当前窗口</span> : null}
+                    {isMultiHost && (primaryGroup.hostNames?.length ?? 0) > 0 ? (
+                      <span className="v3-qh-host mono">{primaryGroup.hostNames!.length}设备</span>
+                    ) : null}
+                  </div>
+                  <div className="v3-rt-card-rows mono">
+                    {(primaryGroup.bars.length > 0 ? primaryGroup.bars.slice(0, 4) : []).map((bar, bi) => {
+                      const remainRounded = Math.round(bar.remainPct);
+                      const barTone =
+                        remainRounded <= BAR_TONE_BAD_BELOW_PCT
+                          ? "bad"
+                          : remainRounded < BAR_TONE_WARN_BELOW_PCT
+                            ? "warn"
+                            : "ok";
+                      return (
+                        <div key={`${bar.label}-${bi}`} className="v3-rt-card-row">
+                          <span className="v3-rt-row-ic truncate">
+                            <QuotaMicroRing remainPct={bar.remainPct} tone={barTone} exhausted={remainRounded <= 0} />
+                            <span className="truncate">{normalizeQuotaWindowLabel(bar.label)}</span>
+                          </span>
+                          <b className={`num v3-qh-pct tone-${barTone}`}>
+                            {remainRounded <= 0 ? "已用完" : `剩 ${remainRounded}%`}
+                            {bar.resetText ? ` · ${formatResetCountdownText(bar.resetText)}` : ""}
+                          </b>
+                        </div>
+                      );
+                    })}
+                    {isMultiHost && (primaryGroup.hostNames?.length ?? 0) > 0 ? (
+                      <div className="v3-rt-card-sub truncate">
+                        设备：{primaryGroup.hostNames!.join(" · ")}
+                      </div>
+                    ) : null}
+                  </div>
+                </>
+              ) : primaryAccount ? (
+                <>
+                  <div className="v3-rt-card-head">
+                    <ModelBrandIcon provider={primaryAccount.brandProvider} label={primaryAccount.providerTitle} size={13} />
+                    <span className="truncate">{primaryAccount.providerTitle}</span>
+                    <span className="v3-qh-tag">{ACCOUNT_STATUS_META[primaryAccount.status]?.label || primaryAccount.status}</span>
+                  </div>
+                  {primaryAccount.statusNote ? (
+                    <div className="v3-rt-card-sub">{primaryAccount.statusNote}</div>
+                  ) : null}
+                </>
+              ) : null}
+              {hiddenAlertSummary ? (
+                <div className="v3-qh-alert" data-testid="status-quota-hover-alert">
+                  <AlertTriangle size={11.5} />
+                  <span>{hiddenAlertSummary}</span>
+                </div>
+              ) : null}
+              <div className="v3-qh-foot">点击展开订阅额度与 API 花费总览</div>
+            </div>,
+            document.body,
+          )
+        : null}
 
       {popoverOpen ? (
         <QuotaOverviewPopover

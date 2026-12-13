@@ -46,19 +46,20 @@ export const StatusRightTelemetry = memo(function StatusRightTelemetry({
 
   const [hovered, setHovered] = useState<{
     kind: "agent" | "spend" | "fleet";
-    right: number;
+    left: number;
     bottom: number;
   } | null>(null);
 
   const openHover = useCallback((kind: "agent" | "spend" | "fleet", el: HTMLElement | null) => {
     if (!el || typeof window === "undefined") {
-      setHovered({ kind, right: 16, bottom: 36 });
+      setHovered({ kind, left: 16, bottom: 36 });
       return;
     }
     const r = el.getBoundingClientRect();
-    const right = Math.max(12, Math.round(window.innerWidth - r.right));
+    const cardW = 248;
+    const left = Math.max(12, Math.min(Math.round(r.left), Math.max(12, window.innerWidth - cardW - 12)));
     const bottom = Math.max(36, Math.round(window.innerHeight - r.top + 8));
-    setHovered({ kind, right, bottom });
+    setHovered({ kind, left, bottom });
   }, []);
 
   const renderHoverPortal = (node: ReactNode) => {
@@ -68,7 +69,7 @@ export const StatusRightTelemetry = memo(function StatusRightTelemetry({
         className="v3-rt-hover-card is-portal"
         role="tooltip"
         data-testid={`status-${hovered.kind}-hover-card`}
-        style={{ right: hovered.right, bottom: hovered.bottom }}
+        style={{ left: hovered.left, bottom: hovered.bottom }}
       >
         {node}
       </div>

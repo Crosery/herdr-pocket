@@ -127,6 +127,7 @@ const PREFS_PERSIST_BURST_BUDGET = 2;
 
 type PersistedPrefs = Partial<AppSettings> & {
   sidebarWidthV2?: boolean;
+  sidebarSchemeDefaultV2?: boolean;
   modifierHintsExplicit?: boolean;
 };
 
@@ -186,6 +187,7 @@ function writePrefsNow(s: AppSettings): void {
     contextVialMode: s.contextVialMode,
     sidebarAgentGrouping: s.sidebarAgentGrouping,
     sidebarStyleScheme: s.sidebarStyleScheme,
+    sidebarSchemeDefaultV2: true,
     showSidebarTopology: s.showSidebarTopology,
     onboarding: s.onboarding,
     tutorialStatus: s.tutorialStatus,
@@ -393,9 +395,13 @@ export const settingsStore = createStore<AppSettings>({
       ? saved.sidebarAgentGrouping
       : readLegacySidebarGrouping(),
   sidebarStyleScheme:
-    saved.sidebarStyleScheme === "b" || saved.sidebarStyleScheme === "c"
-      ? saved.sidebarStyleScheme
-      : "a",
+    saved.sidebarSchemeDefaultV2 === true
+      ? saved.sidebarStyleScheme === "a" || saved.sidebarStyleScheme === "b" || saved.sidebarStyleScheme === "c"
+        ? saved.sidebarStyleScheme
+        : "c"
+      : saved.sidebarStyleScheme === "b"
+        ? "b"
+        : "c",
   showSidebarTopology: typeof saved.showSidebarTopology === "boolean" ? saved.showSidebarTopology : true,
   // Installs from before the guide existed already have a server: don't greet them as new.
   onboarding:

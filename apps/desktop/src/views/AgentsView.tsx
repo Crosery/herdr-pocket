@@ -6712,27 +6712,41 @@ export const AgentDetailPanel = memo(function AgentDetailPanel({
                         }}
                       >
                         <ModelBrandIcon model={modelMeta.currentModel || agent.model} size={13} />
-                        <span className="truncate mono">{(modelMeta.currentModel || agent.model) ? (modelMeta.currentModel || agent.model)!.split("/").pop() : "切换模型"}</span>
+                        <span className="composer-model-label truncate mono">
+                          {(() => {
+                            const raw = (modelMeta.currentModel || agent.model || "").trim();
+                            if (!raw) return "切换模型";
+                            const leaf = raw.split("/").pop() || raw;
+                            return leaf
+                              .replace(/^gpt-/i, "")
+                              .replace(/^gemini-/i, "")
+                              .replace(/^claude-/i, "")
+                              .replace(/-xhigh$|-high$|-low$|-medium$|-minimal$|-persistent$/i, "");
+                          })()}
+                        </span>
                         {effectiveThinkingLevels.length === 0 ? <ChevronDown size={11} /> : null}
                         {focused ? <SpatialHint shortcut="openModelPicker" corner="top" /> : null}
                       </button>
                     </PocketTooltip>
                     {effectiveThinkingLevels.length > 0 ? (() => {
                       const displayThinking = modelMeta.currentThinking;
+                      const normThinking = (displayThinking || "").toLowerCase();
+                      const isPersistent = normThinking === "persistent";
+                      const isElevated = normThinking === "high" || normThinking === "xhigh" || normThinking === "max" || normThinking === "ultra";
                       return (
                         <button
                           ref={effortBtnRef}
                           type="button"
                           aria-haspopup="listbox"
                           aria-expanded={modelMenuMode === "thinking"}
-                          className={`composer-model-btn composer-effort-btn has-hint${modelMenuMode === "thinking" ? " open" : ""}`}
+                          className={`composer-model-btn composer-effort-btn has-hint${modelMenuMode === "thinking" ? " open" : ""}${isPersistent ? " is-persistent" : isElevated ? " is-elevated" : ""}`}
                           title={displayThinking ? `思考等级：${formatEffortLabel(displayThinking)}（点击切换 · ${shortcutText("openThinkingPicker")}）` : `切换思考等级（${shortcutText("openThinkingPicker")}）`}
                           onClick={() => {
                             setSlashDismissedFor(text);
                             setModelMenuMode((v) => (v === "thinking" ? null : "thinking"));
                           }}
                         >
-                          <span className="truncate">
+                          <span className="composer-effort-label truncate">
                             {displayThinking ? formatEffortLabel(displayThinking, true) : "思考"}
                           </span>
                           <ChevronDown size={10.5} />
@@ -6760,7 +6774,7 @@ export const AgentDetailPanel = memo(function AgentDetailPanel({
                       }}
                     >
                       <RefreshCw size={11.5} aria-hidden="true" />
-                      <span>自动续跑</span>
+                      <span className="composer-auto-resume-label">自动续跑</span>
                     </button>
                   ) : null}
                 </>
@@ -6862,7 +6876,8 @@ export const AgentDetailPanel = memo(function AgentDetailPanel({
                       title="打断当前轮并立即插入发送"
                       onClick={() => interruptComposer()}
                     >
-                      打断发送
+                      <span>打断</span>
+                      <span className="composer-steer-full">发送</span>
                     </button>
                     <PocketButton
                       size="sm"

@@ -701,3 +701,192 @@
     animation: none !important;
   }
 }
+
+/* ── Xiaoyang Dual-Driver (Model ⇄ Agent) & ChatUI-Parity Collapsible Execution Chain ── */
+
+.asst-driver-seg {
+  display: inline-flex;
+  align-items: center;
+  padding: 2px;
+  border-radius: 8px;
+  background: var(--surface-2);
+  border: 1px solid var(--divider);
+}
+
+.asst-driver-pill {
+  appearance: none;
+  border: 0;
+  background: transparent;
+  color: var(--muted);
+  height: 22px;
+  padding: 0 7px;
+  border-radius: 6px;
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  font-size: calc(11px * var(--ts, 1));
+  font-weight: 500;
+  cursor: pointer;
+  transition: background 0.14s ease, color 0.14s ease;
+}
+
+.asst-driver-pill.is-active {
+  background: var(--surface);
+  color: var(--ink);
+  font-weight: 600;
+  box-shadow: 0 1px 2px rgba(0, 0, 0, 0.06);
+}
+
+.asst-driver-pill.is-active svg {
+  color: var(--accent-text);
+}
+
+.asst-agent-bind-bar {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 6px 12px;
+  border-bottom: 1px solid var(--divider);
+  background: color-mix(in srgb, var(--surface-2) 72%, var(--surface));
+  font-size: calc(11.5px * var(--ts, 1));
+  color: var(--muted);
+}
+
+.asst-bind-label {
+  flex: none;
+  font-weight: 600;
+}
+
+.asst-bind-jump {
+  appearance: none;
+  border: 1px solid var(--divider);
+  background: var(--surface);
+  color: var(--ink);
+  height: 26px;
+  padding: 0 8px;
+  border-radius: 7px;
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  font-size: calc(11px * var(--ts, 1));
+  cursor: pointer;
+  flex: none;
+}
+
+.asst-bind-jump:hover {
+  border-color: var(--accent-text);
+  color: var(--accent-text);
+}
+
+/* ChatUI-style collapsible Execution Chain */
+.asst-exec-chain {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  max-width: 100%;
+  margin-bottom: 4px;
+}
+
+.asst-exec-head {
+  appearance: none;
+  border: 0;
+  background: transparent;
+  color: var(--muted);
+  padding: 2px 4px;
+  border-radius: 6px;
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  font-size: calc(11.5px * var(--ts, 1));
+  cursor: pointer;
+  max-width: 100%;
+  text-align: left;
+}
+
+.asst-exec-head:hover {
+  background: var(--surface-2);
+  color: var(--ink);
+}
+
+.asst-exec-title {
+  font-weight: 600;
+  color: var(--ink);
+  flex: none;
+}
+
+.asst-exec-preview {
+  color: var(--faint);
+  min-width: 0;
+}
+
+.asst-exec-steps {
+  margin-left: 8px;
+  padding: 4px 0 4px 10px;
+  border-left: 1.5px solid var(--divider);
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.asst-exec-step {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  font-size: calc(11px * var(--ts, 1));
+  color: var(--muted);
+  line-height: 1.4;
+}
+
+.asst-exec-dot {
+  width: 5px;
+  height: 5px;
+  border-radius: 50%;
+  background: var(--accent-text);
+  flex: none;
+}
+
+.asst-msg-meta {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.asst-save-task-link {
+  appearance: none;
+  border: 0;
+  background: transparent;
+  color: var(--faint);
+  padding: 1px 4px;
+  border-radius: 5px;
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  font-size: calc(10.5px * var(--ts, 1));
+  cursor: pointer;
+}
+
+.asst-save-task-link:hover {
+  background: var(--surface-2);
+  color: var(--accent-text);
+}
+
+.asst-quick-task-chip {
+  appearance: none;
+  border: 1px solid var(--divider);
+  background: var(--surface-2);
+  color: var(--muted);
+  height: 24px;
+  padding: 0 8px;
+  border-radius: 999px;
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  font-size: calc(11px * var(--ts, 1));
+  cursor: pointer;
+}
+
+.asst-quick-task-chip:hover {
+  color: var(--accent-text);
+  border-color: color-mix(in srgb, var(--accent-text) 35%, var(--divider));
+  background: var(--accent-soft);
+}

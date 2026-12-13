@@ -1,6 +1,6 @@
 import { memo, useCallback, useEffect, useMemo, useRef, useState, type CSSProperties, type DragEvent as ReactDragEvent, type ReactNode } from "react";
 import { createPortal } from "react-dom";
-import { Bot, Check, ChevronDown, ChevronRight, Cloud, Columns2, Laptop, ListFilter, PanelLeft, Pencil, Plus, QrCode, Radio, Rows2, Search, Server, Settings, SquareArrowOutUpRight, Terminal, Trash2, Wifi, X } from "lucide-react";
+import { Bot, Calendar, Check, ChevronDown, ChevronRight, Cloud, Columns2, Laptop, LayoutGrid, ListFilter, PanelLeft, Pencil, Plus, QrCode, Radio, Rows2, Search, Server, Settings, Sparkles, SquareArrowOutUpRight, Terminal, Trash2, Wifi, X } from "lucide-react";
 import { buildSwarmHiveOverview, type Agent, type SubSession } from "@herdr-pocket/protocol";
 import { VendorIcon } from "../components/MascotAndVendor";
 import { SidebarSwarmTree, SwarmHexIcon } from "../components/harnesses/SwarmHiveVisuals";
@@ -56,10 +56,12 @@ import {
   moveTabToSpace,
   openAgentTab,
   openSettingsFrame,
+  openTasksTab,
   renameSpaceInShellStore,
   setActiveTab,
   setPalette,
   setSelectedSpace,
+  setWorkbenchMode,
   shellStore,
   splitActivePaneWithContent,
   tabLeaves,
@@ -1550,6 +1552,48 @@ export const ShellSidebar = memo(function ShellSidebar({
         ) : null}
       </div>
 
+      {!collapsed ? (
+        <div className="v3-mode-bar">
+          <div className="v3-mode-switch" role="tablist" aria-label="工作模式切换" data-testid="workbench-mode-switcher">
+            <button
+              type="button"
+              role="tab"
+              aria-selected="false"
+              className="v3-mode-pill"
+              data-testid="mode-switch-assistant"
+              onClick={() => setWorkbenchMode("assistant")}
+            >
+              <Sparkles size={12} />
+              <span>助理</span>
+            </button>
+            <button
+              type="button"
+              role="tab"
+              aria-selected="true"
+              className="v3-mode-pill is-active"
+              data-testid="mode-switch-work"
+              onClick={() => setWorkbenchMode("work")}
+            >
+              <LayoutGrid size={12} />
+              <span>工作</span>
+            </button>
+          </div>
+        </div>
+      ) : (
+        <div className="v3-mode-bar is-collapsed">
+          <button
+            type="button"
+            className="v3-icon-btn"
+            data-testid="mode-switch-assistant"
+            aria-label="切换到纯助理模式"
+            title="切换到纯助理模式"
+            onClick={() => setWorkbenchMode("assistant")}
+          >
+            <Sparkles size={14} />
+          </button>
+        </div>
+      )}
+
       <div ref={listsRef} className="v3-lists">
         <section
           ref={spacesBlockRef}
@@ -1954,6 +1998,10 @@ export const ShellSidebar = memo(function ShellSidebar({
       </div>
 
       <div className="v3-footer">
+        <button className="v3-foot-row" data-testid="sidebar-tasks-entry" title="打开日历任务看板" onClick={() => openTasksTab()}>
+          <Calendar size={14} />
+          {collapsed ? null : <span className="grow truncate">日历任务看板</span>}
+        </button>
         <button className="v3-foot-row has-hint" data-tour="sidebar-settings" title={collapsed ? "设置" : `设置（${shortcutText("settings")}）`} onClick={() => openSettingsFrame(updateReady ? "updates" : "look")}>
           <Settings size={14} />
           {collapsed ? null : <span className="grow truncate">设置</span>}

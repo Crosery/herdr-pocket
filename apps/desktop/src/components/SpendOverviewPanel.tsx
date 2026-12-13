@@ -1,4 +1,4 @@
-import { memo, useMemo, useState } from "react";
+import { memo, useCallback, useMemo, useRef, useState } from "react";
 import { FolderGit2 } from "lucide-react";
 import type { HostUsageWindow, UsageRow } from "@herdr-pocket/protocol";
 import type { AggregatedHostUsage } from "../lib/hostUsageStore";
@@ -112,8 +112,10 @@ interface FloatingHoverDetail {
   output: number;
   cacheRead: number;
   sharePct?: number;
-  /** Horizontal alignment percentage (0..100) for clamping the floating hover card above the cell. */
-  anchorPct: number;
+  /** Exact horizontal pixel center relative to the stage container (clamped inside stage bounds). */
+  anchorPx: number;
+  /** Exact vertical top offset relative to the stage container. */
+  topPx?: number;
 }
 
 export interface SpendOverviewPanelProps {
@@ -141,8 +143,22 @@ export const SpendOverviewPanel = memo(function SpendOverviewPanel({
   compact = false,
 }: SpendOverviewPanelProps) {
   const [dimension, setDimension] = useState<SpendDimension>("project");
-  const [hoveredDay, setHoveredDay] = useState<{ row: UsageRow; anchorPct: number } | null>(null);
+  const [hoveredDay, setHoveredDay] = useState<{ row: UsageRow; anchorPx: number; topPx: number } | null>(null);
   const [hoveredEntity, setHoveredEntity] = useState<FloatingHoverDetail | null>(null);
+  const heatStageRef = useRef<HTMLDivElement>(null);
+  const distBlockRef = useRef<HTMLDivElement>(null);
+
+  const computeAnchoredPx = useCallback((el: HTMLElement, container: HTMLElement | null, fallbackPct: number) => {
+    if (!container) return { anchorPx: 112, topPx: 0 };
+    const cr = container.getBoundingClientRect();
+    const r = el.getBoundingClientRect();
+    if (cr.width <= 0) return { anchorPx: Math.round((fallbackPct / 100) * 320), topPx: 0 };
+    const cardHalf = Math.min(116, Math.max(88, cr.width * 0.25));
+    const rawCenter = r.left - cr.left + r.width / 2;
+    const clamped = Math.max(cardHalf, Math.min(cr.width - cardHalf, rawCenter));
+    const topPx = Math.max(0, r.top - cr.top);
+    return { anchorPx: Math.round(clamped), topPx: Math.round(topPx) };
+  }, []);
 
   const totalCost = usage.available ? usage.total.costUsd : fallbackCostUsd;
   const totalTokens = usage.available ? usage.total.input + usage.total.output : 0;
@@ -229,13 +245,16 @@ export const SpendOverviewPanel = memo(function SpendOverviewPanel({
             </span>
           </div>
 
-          <div className="spend-heat-stage">
+          <div ref={heatStageRef} className="spend-heat-stage">
             {hoveredDay ? (
               <div
                 className="spend-hover-card"
                 role="tooltip"
                 data-testid="spend-hover-card"
-                style={{ left: `${Math.min(82, Math.max(18, hoveredDay.anchorPct))}%` }}
+                style={{
+                  left: `${hoveredDay.anchorPx}px`,
+                  bottom: `calc(100% - ${hoveredDay.topPx}px + 8px)`,
+                }}
               >
                 <div className="spend-hover-top">
                   <span className="spend-hover-title">{formatDayLabel(hoveredDay.row.key)}</span>
@@ -257,7 +276,11 @@ export const SpendOverviewPanel = memo(function SpendOverviewPanel({
                 const lvl = heatLevel(day.costUsd, heatCells.maxCost);
                 const isHovered = hoveredDay?.row.key === day.key;
                 const colIdx = idx % 14;
-                const anchorPct = ((colIdx + 0.5) / Math.min(14, heatCells.list.length)) * 100;
+                const fallbackPct = ((colIdx + 0.5) / Math.min(14, heatCells.list.length)) * 100;
+                const openDayHover = (el: HTMLElement) => {
+                  const pos = computeAnchoredPx(el, heatStageRef.current, fallbackPct);
+                  setHoveredDay({ row: day, anchorPx: pos.anchorPx, topPx: pos.topPx });
+                };
                 return (
                   <button
                     key={day.key}
@@ -265,8 +288,8 @@ export const SpendOverviewPanel = memo(function SpendOverviewPanel({
                     role="listitem"
                     className={`spend-heat-cell lv-${lvl}${isHovered ? " is-active" : ""}`}
                     aria-label={`${formatDayLabel(day.key)} 花费 ${formatSpendUsd(day.costUsd)}`}
-                    onMouseEnter={() => setHoveredDay({ row: day, anchorPct })}
-                    onFocus={() => setHoveredDay({ row: day, anchorPct })}
+                    onMouseEnter={(e) => openDayHover(e.currentTarget)}
+                    onFocus={(e) => openDayHover(e.currentTarget)}
                     onBlur={() => setHoveredDay((cur) => (cur?.row.key === day.key ? null : cur))}
                   />
                 );
@@ -279,10 +302,35 @@ export const SpendOverviewPanel = memo(function SpendOverviewPanel({
       {/* Proportional distribution bar + icon-equipped 2-col project/harness/model micro-grid */}
       {visibleRows.length > 0 ? (
         <div
+          ref={distBlockRef}
           className="spend-dist-block"
           data-testid="spend-project-map"
           onMouseLeave={() => setHoveredEntity(null)}
         >
+          {hoveredEntity ? (
+            <div
+              className="spend-hover-card is-entity"
+              role="tooltip"
+              data-testid="spend-entity-hover-card"
+              style={{
+                left: `${hoveredEntity.anchorPx}px`,
+                bottom: `calc(100% - ${hoveredEntity.topPx ?? 0}px + 8px)`,
+              }}
+            >
+              <div className="spend-hover-top">
+                <span className="spend-hover-title truncate">{hoveredEntity.title}</span>
+                <span className="spend-hover-cost mono num">
+                  {hoveredEntity.cost}
+                  {hoveredEntity.sharePct !== undefined ? ` · ${hoveredEntity.sharePct}%` : ""}
+                </span>
+              </div>
+              <div className="spend-hover-meta mono num">
+                <span>{hoveredEntity.sessions} 会话</span>
+                <span>入 {formatCompactTokens(hoveredEntity.input)}</span>
+                <span>出 {formatCompactTokens(hoveredEntity.output)}</span>
+              </div>
+            </div>
+          ) : null}
           <div className="spend-dist-head">
             <div className="spend-dim-tabs" role="tablist" aria-label="花费维度">
               {DIMENSION_TABS.map((dim) => (
@@ -305,28 +353,6 @@ export const SpendOverviewPanel = memo(function SpendOverviewPanel({
           </div>
 
           <div className="spend-prop-stage">
-            {hoveredEntity ? (
-              <div
-                className="spend-hover-card is-entity"
-                role="tooltip"
-                data-testid="spend-entity-hover-card"
-                style={{ left: `${Math.min(82, Math.max(18, hoveredEntity.anchorPct))}%` }}
-              >
-                <div className="spend-hover-top">
-                  <span className="spend-hover-title truncate">{hoveredEntity.title}</span>
-                  <span className="spend-hover-cost mono num">
-                    {hoveredEntity.cost}
-                    {hoveredEntity.sharePct !== undefined ? ` · ${hoveredEntity.sharePct}%` : ""}
-                  </span>
-                </div>
-                <div className="spend-hover-meta mono num">
-                  <span>{hoveredEntity.sessions} 会话</span>
-                  <span>入 {formatCompactTokens(hoveredEntity.input)}</span>
-                  <span>出 {formatCompactTokens(hoveredEntity.output)}</span>
-                </div>
-              </div>
-            ) : null}
-
             <div className="spend-prop-bar" aria-hidden="true">
               {visibleRows.map((row, i) => {
                 const pct = rowSum > 0 ? Math.max(3, (row.costUsd / rowSum) * 100) : 0;
@@ -337,7 +363,8 @@ export const SpendOverviewPanel = memo(function SpendOverviewPanel({
                     key={row.key}
                     className={`spend-prop-seg slot-${i % PALETTE_SLOTS}`}
                     style={{ width: `${pct}%` }}
-                    onMouseEnter={() =>
+                    onMouseEnter={(e) => {
+                      const pos = computeAnchoredPx(e.currentTarget, distBlockRef.current, ((i + 0.5) / visibleRows.length) * 100);
                       setHoveredEntity({
                         title: name,
                         cost: formatSpendUsd(row.costUsd),
@@ -346,9 +373,10 @@ export const SpendOverviewPanel = memo(function SpendOverviewPanel({
                         output: row.output,
                         cacheRead: row.cacheRead,
                         sharePct,
-                        anchorPct: ((i + 0.5) / visibleRows.length) * 100,
-                      })
-                    }
+                        anchorPx: pos.anchorPx,
+                        topPx: pos.topPx,
+                      });
+                    }}
                   />
                 );
               })}
@@ -364,7 +392,8 @@ export const SpendOverviewPanel = memo(function SpendOverviewPanel({
                 <div
                   key={row.key}
                   className="spend-tile"
-                  onMouseEnter={() =>
+                  onMouseEnter={(e) => {
+                    const pos = computeAnchoredPx(e.currentTarget, distBlockRef.current, colAnchor);
                     setHoveredEntity({
                       title: name,
                       cost: formatSpendUsd(row.costUsd),
@@ -373,9 +402,10 @@ export const SpendOverviewPanel = memo(function SpendOverviewPanel({
                       output: row.output,
                       cacheRead: row.cacheRead,
                       sharePct,
-                      anchorPct: colAnchor,
-                    })
-                  }
+                      anchorPx: pos.anchorPx,
+                      topPx: pos.topPx,
+                    });
+                  }}
                 >
                   <div className="spend-tile-top">
                     {renderDimensionIcon(row, dimension, i)}

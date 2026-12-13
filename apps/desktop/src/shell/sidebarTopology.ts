@@ -187,6 +187,9 @@ function paneEntryTitle(
   if (content.kind === "ai-browser") {
     return { title: content.title || "AI 浏览器", agent: undefined };
   }
+  if (content.kind === "tasks") {
+    return { title: content.title || "任务看板", agent: undefined };
+  }
   return { title: content.title || content.url || "浏览器", agent: undefined };
 }
 

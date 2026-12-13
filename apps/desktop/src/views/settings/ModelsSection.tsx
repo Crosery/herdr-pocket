@@ -1,5 +1,5 @@
-import { useEffect, useRef, useState } from "react";
-import { AlertCircle, ArrowDown, ArrowUp, ArrowUpDown, Check, CheckCircle2, Gauge, Loader2, Plus, Search, Star, X, Zap } from "lucide-react";
+import { useEffect, useRef, useState, type DragEvent } from "react";
+import { AlertCircle, ArrowDown, ArrowDownWideNarrow, ArrowUp, ArrowUpDown, Check, CheckCircle2, ChevronDown, ChevronRight, Gauge, GripVertical, Loader2, Plus, Search, Star, X, Zap } from "lucide-react";
 import type { AssistantConfigView, ModelRef, ProviderView } from "@herdr-pocket/protocol";
 import { ModelBrandIcon } from "../../components/ModelBrandIcon";
 import { PocketBadge, PocketButton, PocketCheckbox, PocketInput, useToast } from "../../components/PocketUI";
@@ -21,6 +21,8 @@ export function ModelsSection({ cfg }: { cfg: AssistantConfigView }) {
   const [editing, setEditing] = useState(false);
   const [adding, setAdding] = useState(false);
   const [filterQuery, setFilterQuery] = useState("");
+  const [dragIdx, setDragIdx] = useState<number | null>(null);
+  const [dropIdx, setDropIdx] = useState<number | null>(null);
   /** A fresh add panel each time it opens. */
   const [addKey, setAddKey] = useState(0);
   const [notice, setNotice] = useState<{ id: number; text: string; undo?: ModelRef[] } | null>(null);
@@ -66,6 +68,35 @@ export function ModelsSection({ cfg }: { cfg: AssistantConfigView }) {
   };
   const makeMain = (i: number) => void save([models[i]!, ...models.filter((_, k) => k !== i)], `主模型换成了 ${models[i]!.model}`, models);
   const remove = (i: number) => void save(models.filter((_, k) => k !== i), `去掉了 ${models[i]!.model}`, models);
+  const reorderByDrop = (fromIdx: number, toIdx: number) => {
+    if (fromIdx === toIdx || fromIdx < 0 || toIdx < 0 || fromIdx >= models.length || toIdx >= models.length) return;
+    const next = models.slice();
+    const [moved] = next.splice(fromIdx, 1);
+    if (!moved) return;
+    next.splice(toIdx, 0, moved);
+    void save(
+      next,
+      toIdx === 0 || fromIdx === 0 ? `主模型已调整为 ${next[0]!.model}` : `已将 ${moved.model} 排到第 ${toIdx + 1} 顺位`,
+      models,
+    );
+  };
+  const sortBySpeed = () => {
+    const scored = models.map((m, idx) => {
+      const t = tests[modelKey(m)];
+      const rank =
+        t && !t.running && t.ok && (t.firstMs ?? t.totalMs) != null
+          ? 0
+          : t && !t.running && !t.ok
+            ? 2
+            : 1;
+      const ms = t && !t.running && t.ok ? (t.firstMs ?? t.totalMs ?? Number.MAX_SAFE_INTEGER) : Number.MAX_SAFE_INTEGER;
+      return { m, idx, rank, ms };
+    });
+    const sorted = scored
+      .sort((a, b) => a.rank - b.rank || a.ms - b.ms || a.idx - b.idx)
+      .map((x) => x.m);
+    void save(sorted, `已按测速由快到慢排好顺延链（主模型：${sorted[0]?.model ?? ""}）`, models);
+  };
 
   /** One after another, each result showing as it comes; clicking again stops after the current one. */
   async function testAll() {
@@ -111,7 +142,7 @@ export function ModelsSection({ cfg }: { cfg: AssistantConfigView }) {
             正在用 · {models.length} / {MAX_MODELS}
           </h3>
           <span className="mm-note small">
-            {editing ? "上下调整顺延顺序，第 1 个为主模型" : "第 1 个为主模型，出错或沉默时按序顺延"}
+            {editing ? "拖动把手或上下键调整顺延链，第 1 个为主模型" : "直接拖拽排序 · 第 1 个为主模型，出错或超时自动顺延下一顺位"}
           </span>
         </div>
         <div className="mm-head-actions">
@@ -127,6 +158,18 @@ export function ModelsSection({ cfg }: { cfg: AssistantConfigView }) {
               <span>{round ? `${round.at}/${round.total} · 停下` : "全部测速"}</span>
             </PocketButton>
           )}
+          {!editing && timed.length >= 2 ? (
+            <PocketButton
+              size="sm"
+              variant="ghost"
+              disabled={busy}
+              data-testid="models-sort-by-speed-btn"
+              onClick={sortBySpeed}
+            >
+              <ArrowDownWideNarrow size={13} />
+              <span>按测速排优</span>
+            </PocketButton>
+          ) : null}
           {models.length > 1 ? (
             <PocketButton
               size="sm"
@@ -203,6 +246,30 @@ export function ModelsSection({ cfg }: { cfg: AssistantConfigView }) {
                   fastest={fastest?.i === i}
                   busy={busy}
                   editing={editing}
+                  canDrag={!busy && !filterQuery.trim() && models.length > 1}
+                  isDragging={dragIdx === i}
+                  isDropTarget={dropIdx === i && dragIdx !== null && dragIdx !== i}
+                  onDragStart={(e) => {
+                    setDragIdx(i);
+                    e.dataTransfer.effectAllowed = "move";
+                    e.dataTransfer.setData("text/plain", String(i));
+                  }}
+                  onDragOver={(e) => {
+                    e.preventDefault();
+                    e.dataTransfer.dropEffect = "move";
+                    if (dropIdx !== i) setDropIdx(i);
+                  }}
+                  onDrop={(e) => {
+                    e.preventDefault();
+                    const rawFrom = dragIdx ?? Number(e.dataTransfer.getData("text/plain"));
+                    setDragIdx(null);
+                    setDropIdx(null);
+                    if (Number.isInteger(rawFrom)) reorderByDrop(rawFrom, i);
+                  }}
+                  onDragEnd={() => {
+                    setDragIdx(null);
+                    setDropIdx(null);
+                  }}
                   onTest={() => void testModel(m)}
                   onMakeMain={() => makeMain(i)}
                   onUp={() => move(i, -1)}
@@ -256,19 +323,21 @@ export function ModelsSection({ cfg }: { cfg: AssistantConfigView }) {
       ) : null}
 
       {suggest ? (
-        <div className="mm-suggest">
+        <div className="mm-suggest" data-testid="models-speed-suggest">
           <div className="mm-suggest-text">
-            <Zap size={18} />
+            <Zap size={15} />
             <span>
               {mainDone?.ok && mainDone.firstMs != null
-                ? `「${suggest.m.model}」开口最快，首字 ${(suggest.t.firstMs! / 1000).toFixed(1)} 秒；主模型要 ${(mainDone.firstMs / 1000).toFixed(1)} 秒。`
-                : `主模型这次没通，「${suggest.m.model}」通了，首字 ${(suggest.t.firstMs! / 1000).toFixed(1)} 秒。`}
+                ? `「${suggest.m.model}」响应最快（${(suggest.t.firstMs! / 1000).toFixed(2)}s），主模型耗时 ${(mainDone.firstMs / 1000).toFixed(2)}s`
+                : `主模型异常，建议将「${suggest.m.model}」（${(suggest.t.firstMs! / 1000).toFixed(2)}s）提升为主模型`}
             </span>
           </div>
-          <PocketButton variant="primary" disabled={busy} onClick={() => makeMain(suggest.i)}>
-            <Star size={14} />
-            <span>设为主模型</span>
-          </PocketButton>
+          <div className="mm-suggest-acts">
+            <PocketButton size="sm" variant="soft" disabled={busy} onClick={() => makeMain(suggest.i)}>
+              <Star size={12.5} />
+              <span>设为主模型</span>
+            </PocketButton>
+          </div>
         </div>
       ) : null}
     </section>
@@ -285,6 +354,13 @@ function ModelRow({
   fastest,
   busy,
   editing,
+  canDrag,
+  isDragging,
+  isDropTarget,
+  onDragStart,
+  onDragOver,
+  onDrop,
+  onDragEnd,
   onTest,
   onMakeMain,
   onUp,
@@ -299,15 +375,24 @@ function ModelRow({
   fastest: boolean;
   busy: boolean;
   editing: boolean;
+  canDrag: boolean;
+  isDragging: boolean;
+  isDropTarget: boolean;
+  onDragStart: (e: DragEvent) => void;
+  onDragOver: (e: DragEvent) => void;
+  onDrop: (e: DragEvent) => void;
+  onDragEnd: () => void;
   onTest: () => void;
   onMakeMain: () => void;
   onUp: () => void;
   onDown: () => void;
   onRemove: () => void;
 }) {
+  const [errExpanded, setErrExpanded] = useState(false);
   const isMain = i === 0;
   const from = provider ? `${providerName(provider)} · ${PROTOCOL_LABEL[provider.protocol]}` : `${m.provider} 不在了`;
-  const failedTitle = test && !test.running && !test.ok ? modelErrorText(test.error).title : null;
+  const failedInfo = test && !test.running && !test.ok ? modelErrorText(test.error) : null;
+  const failedTitle = failedInfo?.title ?? null;
   const msVal = test && !test.running && test.ok ? (test.firstMs ?? test.totalMs ?? null) : null;
   const speedClass =
     test?.running
@@ -321,13 +406,26 @@ function ModelRow({
           : "idle";
 
   return (
-    <li className="xy-model-li">
+    <li
+      className={`xy-model-li${isDragging ? " is-dragging" : ""}${isDropTarget ? " is-drop-target" : ""}`}
+      draggable={canDrag}
+      data-testid="xy-model-row"
+      onDragStart={onDragStart}
+      onDragOver={onDragOver}
+      onDrop={onDrop}
+      onDragEnd={onDragEnd}
+    >
       <div
         className={`xy-model-row${isMain ? " current" : ""}${!editing && !isMain ? " can-promote" : ""}`}
         onClick={() => {
           if (!editing && !isMain && !busy) onMakeMain();
         }}
       >
+        {canDrag ? (
+          <span className="xy-drag-handle" title="拖拽调整主备顺延顺序" aria-hidden="true">
+            <GripVertical size={13} />
+          </span>
+        ) : null}
         <span className="xy-order-chip" aria-label={isMain ? "主模型" : `第 ${i + 1} 备用`}>
           {isMain ? "主" : i + 1}
         </span>
@@ -403,12 +501,38 @@ function ModelRow({
                   设为主
                 </button>
               )}
+              {count > 1 ? (
+                <button
+                  type="button"
+                  className="xy-row-del-btn"
+                  disabled={busy}
+                  title={`移除 ${m.model}`}
+                  aria-label={`移除 ${m.model}`}
+                  onClick={(e) => {
+                    e.stopPropagation();
+                    onRemove();
+                  }}
+                >
+                  <X size={12} />
+                </button>
+              ) : null}
             </>
           )}
         </span>
       </div>
-      {failedTitle && test && !test.running && !test.ok && modelErrorText(test.error).detail ? (
-        <div className="xy-model-err">{modelErrorText(test.error).detail}</div>
+      {failedTitle && failedInfo?.detail ? (
+        <div className="xy-model-err-bar">
+          <button
+            type="button"
+            className="xy-model-err-toggle"
+            aria-expanded={errExpanded}
+            onClick={() => setErrExpanded((v) => !v)}
+          >
+            {errExpanded ? <ChevronDown size={11} /> : <ChevronRight size={11} />}
+            <span className="truncate">{failedTitle} · {errExpanded ? "收起详情" : "查看报错详情"}</span>
+          </button>
+          {errExpanded ? <div className="xy-model-err-detail mono">{failedInfo.detail}</div> : null}
+        </div>
       ) : null}
     </li>
   );

@@ -1,6 +1,6 @@
 import { Suspense, lazy, memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore, type DragEvent as ReactDragEvent, type MouseEvent as ReactMouseEvent, type PointerEvent as ReactPointerEvent } from "react";
 import { createPortal } from "react-dom";
-import { AlertTriangle, Bell, Check, ChevronDown, ChevronRight, Columns2, Copy, Equal, ExternalLink, EyeOff, File, FileText, FolderInput, FolderOpen, FolderTree, Gauge, GitBranch, Globe, GripHorizontal, HelpCircle, Keyboard, LayoutGrid, Maximize2, MessageSquare, Minimize2, MoreHorizontal, PanelTop, Pencil, Pin, PinOff, Plus, RotateCcw, Rows2, Save, ScreenShare, Search, ShieldAlert, Sparkles, SquareArrowOutUpRight, Terminal, Trash2, X } from "lucide-react";
+import { AlertTriangle, ArrowLeft, Bell, Calendar, Check, ChevronDown, ChevronRight, Columns2, Copy, Equal, ExternalLink, EyeOff, File, FileText, FolderInput, FolderOpen, FolderTree, Gauge, GitBranch, Globe, GripHorizontal, HelpCircle, Keyboard, LayoutGrid, Maximize2, MessageSquare, Minimize2, MoreHorizontal, PanelRight, PanelTop, Pencil, Pin, PinOff, Plus, RotateCcw, Rows2, Save, ScreenShare, Search, ShieldAlert, Sparkles, SquareArrowOutUpRight, Terminal, Trash2, X } from "lucide-react";
 import type { Agent, ConvEvent, FocusedQuotaAgentContext, SpaceInfo, SubSession } from "@herdr-pocket/protocol";
 import { PocketButton, PocketHintButton, PocketErrorBoundary, PocketInput, PocketModal, PocketSelect, overlayStore, useToast } from "../components/PocketUI";
 import { InstanceRuntimePopover } from "../components/InstanceRuntimePopover";
@@ -113,6 +113,7 @@ import {
   computeSplitLayout,
   cycleTab,
   detachPaneToTab,
+  dismissAssistantReturnHint,
   equalizeTabSplits,
   focusedLeafOfTab,
   pickSplitPartnerAgentKey,
@@ -128,6 +129,7 @@ import {
   openFileTab,
   openRecoveryModal,
   openSettingsFrame,
+  openTasksTab,
   openWebTab,
   renameShellTab,
   setActiveTab,
@@ -135,6 +137,7 @@ import {
   setPaneAgentMode,
   setPanelWidth,
   setPeek,
+  setWorkbenchMode,
   shellStore,
   showPanel,
   spaceKeyFromAgent,
@@ -166,6 +169,8 @@ import { SpatialHint } from "./useModifierHoldHints";
 import "../styles/btw-slash.css";
 
 const AssistantView = lazy(() => import("../views/AssistantView").then((m) => ({ default: m.AssistantView })));
+const TaskBoardView = lazy(() => import("../views/TaskBoardView").then((m) => ({ default: m.TaskBoardView })));
+import { taskBoardStore } from "../lib/taskBoardStore";
 
 function useAgent(key: string | null | undefined): Agent | undefined {
   return liveStore.use((s) => lookupAgentByKey(s.agents, key));
@@ -666,7 +671,9 @@ const TabChip = memo(function TabChip({
                     ? primaryContent.title
                     : primaryContent.kind === "ai-browser"
                       ? `${primaryContent.title}（AI 浏览器）`
-                      : primaryContent.url
+                      : primaryContent.kind === "tasks"
+                        ? `${primaryContent.title}（日历 Channel 看板）`
+                        : primaryContent.url
       }
       onClick={() => {
         if (!isRenaming) setActiveTab(tab.id);
@@ -698,6 +705,8 @@ const TabChip = memo(function TabChip({
         <PanelTop size={14} />
       ) : primaryContent.kind === "ai-browser" ? (
         <Sparkles size={14} style={{ color: "var(--primary)" }} />
+      ) : primaryContent.kind === "tasks" ? (
+        <Calendar size={14} style={{ color: "var(--accent-text)" }} />
       ) : (
         <Globe size={14} />
       )}
@@ -1155,6 +1164,61 @@ export const ShellTabs = memo(function ShellTabs({ onNewTerminal, onNewAgent, pa
     prevRectsRef.current = nextRects;
   }, [selectedSpace, visibleTabs]);
 
+  const [toolboxOpen, setToolboxOpen] = useState(false);
+  const [toolboxExpandedBar, setToolboxExpandedBar] = useState<boolean>(() => {
+    try {
+      return typeof localStorage !== "undefined" && localStorage.getItem("herdr-pocket-topbar-expanded-v1") === "1";
+    } catch {
+      return false;
+    }
+  });
+  const toolboxTriggerRef = useRef<HTMLButtonElement>(null);
+  const toolboxMenuRef = useRef<HTMLDivElement>(null);
+  const [toolboxCoords, setToolboxCoords] = useState<{ right: number; top: number } | null>(null);
+  const returnToAssistantFromAgent = shellStore.use((s) => s.returnToAssistantFromAgent);
+  const taskBoardCount = taskBoardStore.use((s) => s.tasks.filter((t) => t.status !== "done").length);
+  const hasTasksTabActive = visibleTabs.some((t) => t.id === active && t.kind === "tasks");
+
+  useEffect(() => {
+    if (!toolboxOpen) return;
+    const syncPos = () => {
+      const r = toolboxTriggerRef.current?.getBoundingClientRect();
+      if (!r) return;
+      setToolboxCoords({
+        right: Math.max(8, Math.round(window.innerWidth - r.right)),
+        top: Math.round(r.bottom + 6),
+      });
+    };
+    syncPos();
+    const onDown = (e: PointerEvent) => {
+      const target = e.target as Node | null;
+      if (toolboxTriggerRef.current?.contains(target) || toolboxMenuRef.current?.contains(target)) return;
+      setToolboxOpen(false);
+    };
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === "Escape") setToolboxOpen(false);
+    };
+    window.addEventListener("pointerdown", onDown);
+    window.addEventListener("keydown", onKey);
+    window.addEventListener("resize", syncPos);
+    return () => {
+      window.removeEventListener("pointerdown", onDown);
+      window.removeEventListener("keydown", onKey);
+      window.removeEventListener("resize", syncPos);
+    };
+  }, [toolboxOpen]);
+
+  const toggleToolboxExpandedPref = () => {
+    const next = !toolboxExpandedBar;
+    setToolboxExpandedBar(next);
+    setToolboxOpen(false);
+    try {
+      localStorage.setItem("herdr-pocket-topbar-expanded-v1", next ? "1" : "0");
+    } catch {
+      // ignore
+    }
+  };
+
   const panelBtn = (
     id: PanelId,
     label: string,
@@ -1413,6 +1477,21 @@ export const ShellTabs = memo(function ShellTabs({ onNewTerminal, onNewAgent, pa
       </div>
       <div className="v3-tabs-drag-gap" aria-hidden="true" />
       <div className="v3-tabs-right" data-tour="tabs-right-panels">
+        {returnToAssistantFromAgent ? (
+          <button
+            type="button"
+            className="v3-panel-btn v3-return-asst-pill"
+            data-testid="return-assistant-mode-pill"
+            title="回到纯助理模式继续与小羊对话"
+            onClick={() => {
+              dismissAssistantReturnHint();
+              setWorkbenchMode("assistant");
+            }}
+          >
+            <ArrowLeft size={12.5} />
+            <span>返回助理</span>
+          </button>
+        ) : null}
         {anyHostAutoResuming ? (
           <PocketHintButton
             type="button"
@@ -1434,42 +1513,250 @@ export const ShellTabs = memo(function ShellTabs({ onNewTerminal, onNewAgent, pa
             <span>恢复 {trackedLostCount}</span>
           </PocketHintButton>
         ) : null}
-        {panelBtn("files", "文件", FolderTree, shortcutText("togglePanel"))}
-        {panelBtn("git", "Git", GitBranch, shortcutText("toggleGit"))}
-        <PocketHintButton
-          type="button"
-          className={`v3-panel-btn has-hint${browserHubOpen ? " on" : ""}`}
-          aria-pressed={browserHubOpen}
-          tooltip={`${browserHubOpen ? "关闭" : "打开"}浏览器空间（${shortcutText("toggleBrowser")}）${browserRunningCount ? ` · ${browserRunningTitle}` : ""}`}
-          onClick={() => toggleBrowserHub()}
-        >
-          <Globe size={14} />
-          <span>浏览器</span>
-          {browserRunningCount > 0 ? (
-            <span
-              className={`bhub-nav-badge${browserHandoffCount > 0 ? "" : " is-running"}`}
-              aria-label={browserRunningAriaLabel}
+
+        {toolboxExpandedBar ? (
+          <>
+            <PocketHintButton
+              type="button"
+              className={`v3-panel-btn${hasTasksTabActive ? " on" : ""}`}
+              tooltip="打开日历任务看板"
+              onClick={() => openTasksTab()}
             >
-              <span className="bhub-nav-pulse" aria-hidden="true" />
-              {browserTotalCount}
-            </span>
-          ) : browserTotalCount > 0 ? (
-            <span
-              className="bhub-nav-badge is-neutral"
-              aria-label={`当前已打开 ${browserTotalCount} 个浏览器空间（共 ${browserTopbarSummary.totalPages} 个标签页）`}
+              <Calendar size={14} />
+              <span>任务</span>
+              {taskBoardCount > 0 ? <span className="v3-toolbox-mini-count mono num">{taskBoardCount}</span> : null}
+            </PocketHintButton>
+            {panelBtn("files", "文件", FolderTree, shortcutText("togglePanel"))}
+            {panelBtn("git", "Git", GitBranch, shortcutText("toggleGit"))}
+            <PocketHintButton
+              type="button"
+              className={`v3-panel-btn has-hint${browserHubOpen ? " on" : ""}`}
+              aria-pressed={browserHubOpen}
+              tooltip={`${browserHubOpen ? "关闭" : "打开"}浏览器空间（${shortcutText("toggleBrowser")}）${browserRunningCount ? ` · ${browserRunningTitle}` : ""}`}
+              onClick={() => toggleBrowserHub()}
             >
-              {browserTotalCount}
-            </span>
-          ) : null}
-          <SpatialHint text={shortcutText("toggleBrowser")} corner="bottom" />
-        </PocketHintButton>
-        {panelBtn("assistant", "小羊", Sparkles, shortcutText("assistant"), "bottom-right")}
+              <Globe size={14} />
+              <span>浏览器</span>
+              {browserRunningCount > 0 ? (
+                <span
+                  className={`bhub-nav-badge${browserHandoffCount > 0 ? "" : " is-running"}`}
+                  aria-label={browserRunningAriaLabel}
+                >
+                  <span className="bhub-nav-pulse" aria-hidden="true" />
+                  {browserTotalCount}
+                </span>
+              ) : browserTotalCount > 0 ? (
+                <span
+                  className="bhub-nav-badge is-neutral"
+                  aria-label={`当前已打开 ${browserTotalCount} 个浏览器空间（共 ${browserTopbarSummary.totalPages} 个标签页）`}
+                >
+                  {browserTotalCount}
+                </span>
+              ) : null}
+              <SpatialHint text={shortcutText("toggleBrowser")} corner="bottom" />
+            </PocketHintButton>
+            {panelBtn("assistant", "小羊", Sparkles, shortcutText("assistant"), "bottom-right")}
+            <button
+              type="button"
+              className="v3-icon-btn small"
+              title="收敛右上角工具栏为单入口"
+              aria-label="收敛右上角工具栏"
+              onClick={toggleToolboxExpandedPref}
+            >
+              <Minimize2 size={12.5} />
+            </button>
+          </>
+        ) : (() => {
+          const activeLabel =
+            panel === "files"
+              ? "文件"
+              : panel === "git"
+                ? "Git"
+                : panel === "assistant"
+                  ? "小羊"
+                  : browserHubOpen
+                    ? "浏览器"
+                    : hasTasksTabActive
+                      ? "任务"
+                      : "工具";
+          const ActiveIcon =
+            panel === "files"
+              ? FolderTree
+              : panel === "git"
+                ? GitBranch
+                : panel === "assistant"
+                  ? Sparkles
+                  : browserHubOpen
+                    ? Globe
+                    : hasTasksTabActive
+                      ? Calendar
+                      : PanelRight;
+          const isAnyActive = Boolean(panel || browserHubOpen || hasTasksTabActive);
+          const badgeNum = browserRunningCount > 0 ? browserTotalCount : taskBoardCount > 0 ? taskBoardCount : 0;
+          return (
+            <button
+              ref={toolboxTriggerRef}
+              type="button"
+              className={`v3-toolbox-trigger${toolboxOpen ? " is-open" : ""}${isAnyActive ? " is-active" : ""}`}
+              data-testid="topbar-toolbox-trigger"
+              aria-haspopup="menu"
+              aria-expanded={toolboxOpen}
+              title="工具抽屉（任务看板 / 文件 / Git / 浏览器 / 小羊助理）"
+              onClick={() => setToolboxOpen((v) => !v)}
+              onPointerDown={(e) => e.stopPropagation()}
+            >
+              <ActiveIcon size={13.5} />
+              <span>{activeLabel}</span>
+              {badgeNum > 0 ? (
+                <span className={`v3-toolbox-badge mono num${browserRunningCount > 0 ? " is-live" : ""}`}>
+                  {badgeNum}
+                </span>
+              ) : null}
+              <ChevronDown size={11.5} className={`v3-toolbox-chev${toolboxOpen ? " is-open" : ""}`} />
+            </button>
+          );
+        })()}
       </div>
+
+      {toolboxOpen && toolboxCoords && typeof document !== "undefined"
+        ? createPortal(
+            <div
+              ref={toolboxMenuRef}
+              className="v3-toolbox-menu"
+              role="menu"
+              data-testid="topbar-toolbox-menu"
+              data-tauri-drag-region="false"
+              style={{ right: toolboxCoords.right, top: toolboxCoords.top }}
+              onPointerDown={(e) => e.stopPropagation()}
+            >
+              <div className="v3-toolbox-sec-hd">工作台工具</div>
+              <button
+                type="button"
+                role="menuitem"
+                className={`v3-toolbox-item${hasTasksTabActive ? " is-on" : ""}`}
+                data-testid="toolbox-item-tasks"
+                style={{ "--tb-i": 0 } as React.CSSProperties}
+                onClick={() => {
+                  setToolboxOpen(false);
+                  openTasksTab();
+                }}
+              >
+                <span className="v3-toolbox-ic"><Calendar size={14} /></span>
+                <span className="v3-toolbox-txt">
+                  <strong>日历任务看板</strong>
+                  <small>拖拽排期 · HRP 派发 · 上游订阅</small>
+                </span>
+                {taskBoardCount > 0 ? <span className="v3-toolbox-pill mono num">{taskBoardCount}</span> : null}
+              </button>
+              <button
+                type="button"
+                role="menuitem"
+                className={`v3-toolbox-item${panel === "files" ? " is-on" : ""}`}
+                data-testid="toolbox-item-files"
+                style={{ "--tb-i": 1 } as React.CSSProperties}
+                onClick={() => {
+                  setToolboxOpen(false);
+                  togglePanel("files");
+                }}
+              >
+                <span className="v3-toolbox-ic"><FolderTree size={14} /></span>
+                <span className="v3-toolbox-txt">
+                  <strong>工作区文件</strong>
+                  <small>浏览与预览代码文件</small>
+                </span>
+                <span className="v3-keys-text">{shortcutText("togglePanel")}</span>
+              </button>
+              <button
+                type="button"
+                role="menuitem"
+                className={`v3-toolbox-item${panel === "git" ? " is-on" : ""}`}
+                data-testid="toolbox-item-git"
+                style={{ "--tb-i": 2 } as React.CSSProperties}
+                onClick={() => {
+                  setToolboxOpen(false);
+                  togglePanel("git");
+                }}
+              >
+                <span className="v3-toolbox-ic"><GitBranch size={14} /></span>
+                <span className="v3-toolbox-txt">
+                  <strong>Git 变更</strong>
+                  <small>Diff 审核与提交</small>
+                </span>
+                <span className="v3-keys-text">{shortcutText("toggleGit")}</span>
+              </button>
+              <button
+                type="button"
+                role="menuitem"
+                className={`v3-toolbox-item${browserHubOpen ? " is-on" : ""}`}
+                data-testid="toolbox-item-browser"
+                style={{ "--tb-i": 3 } as React.CSSProperties}
+                onClick={() => {
+                  setToolboxOpen(false);
+                  toggleBrowserHub();
+                }}
+              >
+                <span className="v3-toolbox-ic"><Globe size={14} /></span>
+                <span className="v3-toolbox-txt">
+                  <strong>浏览器空间</strong>
+                  <small>原生与 AI 浏览器标签</small>
+                </span>
+                {browserTotalCount > 0 ? (
+                  <span className={`v3-toolbox-pill mono num${browserRunningCount > 0 ? " is-live" : ""}`}>
+                    {browserTotalCount}
+                  </span>
+                ) : (
+                  <span className="v3-keys-text">{shortcutText("toggleBrowser")}</span>
+                )}
+              </button>
+              <button
+                type="button"
+                role="menuitem"
+                className={`v3-toolbox-item${panel === "assistant" ? " is-on" : ""}`}
+                data-testid="toolbox-item-assistant"
+                style={{ "--tb-i": 4 } as React.CSSProperties}
+                onClick={() => {
+                  setToolboxOpen(false);
+                  togglePanel("assistant");
+                }}
+              >
+                <span className="v3-toolbox-ic"><Sparkles size={14} /></span>
+                <span className="v3-toolbox-txt">
+                  <strong>小羊助理</strong>
+                  <small>侧栏对话 · 模型/Agent 双驱动</small>
+                </span>
+                <span className="v3-keys-text">{shortcutText("assistant")}</span>
+              </button>
+              <div className="v3-toolbox-foot">
+                <button
+                  type="button"
+                  className="v3-toolbox-foot-btn"
+                  onClick={() => {
+                    setToolboxOpen(false);
+                    setWorkbenchMode("assistant");
+                  }}
+                >
+                  <Sparkles size={11.5} />
+                  <span>进入纯助理模式</span>
+                </button>
+                <button
+                  type="button"
+                  className="v3-toolbox-foot-btn"
+                  onClick={toggleToolboxExpandedPref}
+                >
+                  <Maximize2 size={11.5} />
+                  <span>平铺按钮</span>
+                </button>
+              </div>
+            </div>,
+            document.body,
+          )
+        : null}
 
       {newMenu ? (
         <Popup x={newMenu.x} y={newMenu.y} onClose={() => setNewMenu(null)} dataTour="tabs-new-popup" telemetrySurface="popover:new-tab">
           <MenuItem label="新建终端" icon={Terminal} keys={shortcutText("newAgent")} onClick={() => (setNewMenu(null), onNewTerminal())} />
           <MenuItem label="新建 Agent…" icon={Plus} keys={shortcutText("newAgentDialog")} onClick={() => (setNewMenu(null), onNewAgent())} />
+          <MenuItem label="打开日历任务看板" icon={Calendar} onClick={() => (setNewMenu(null), openTasksTab())} />
           <MenuItem label="恢复中断 / 历史会话…" icon={RotateCcw} onClick={() => (setNewMenu(null), openRecoveryModal())} />
           <MenuItem
             label="浏览器空间总览…"
@@ -2022,6 +2309,11 @@ const PaneHead = memo(function PaneHead({
         : aiBrowserHostName;
     sub = remoteHostName;
     subTitle = remoteHostName ? `${name} · ${remoteHostName}` : name;
+  } else if (content.kind === "tasks") {
+    icon = <Calendar size={14} style={{ color: "var(--accent-text)" }} />;
+    name = content.title || "任务看板";
+    sub = "日历 Channel · HRP 协作";
+    subTitle = "日历任务看板（拖拽排期、HRP 分配、上游订阅）";
   } else {
     icon = <Globe size={14} />;
     name = content.title === "about:blank" ? "新网页" : content.title;
@@ -3065,6 +3357,12 @@ const SplitPaneSlot = memo(function SplitPaneSlot({
           {content.kind === "file" ? (
             <PocketErrorBoundary resetKey={paneKey} title="文件预览加载出错">
               <FileViewer key={paneKey} tab={content} agent={agent} embedded onHeadState={setFileHead} />
+            </PocketErrorBoundary>
+          ) : content.kind === "tasks" ? (
+            <PocketErrorBoundary resetKey={paneKey} title="日历任务看板加载出错">
+              <Suspense fallback={<div className="muted" style={{ padding: 20 }}>正在加载任务看板…</div>}>
+                <TaskBoardView />
+              </Suspense>
             </PocketErrorBoundary>
           ) : content.kind === "diff" ? (
             <PocketErrorBoundary resetKey={paneKey} title="差异对比加载出错">
@@ -4913,7 +5211,10 @@ export const ShellStatus = memo(function ShellStatus({ onConnectRelay }: { onCon
     const activeTab = statusActiveId ? tabs.find((t) => t.id === statusActiveId) ?? null : null;
     const focusedTabContent = activeTab ? focusedLeafOfTab(activeTab).content : null;
     const focusedAgentKey =
-      focusedTabContent && focusedTabContent.kind !== "web" && focusedTabContent.kind !== "ai-browser"
+      focusedTabContent &&
+      focusedTabContent.kind !== "web" &&
+      focusedTabContent.kind !== "ai-browser" &&
+      focusedTabContent.kind !== "tasks"
         ? (focusedTabContent.agentKey ?? null)
         : null;
     const ag = focusedAgentKey ? byKey.get(focusedAgentKey) : undefined;
@@ -5238,10 +5539,12 @@ export const ShellStatus = memo(function ShellStatus({ onConnectRelay }: { onCon
         ) : null}
       </div>
 
-      <StatusQuotaStrip hostId={effectiveQuotaHostId} hosts={onlineQuotaHosts} focusedAgent={focusedQuotaAgent} />
+      <div className="v3-status-left-telemetry">
+        <StatusQuotaStrip hostId={effectiveQuotaHostId} hosts={onlineQuotaHosts} focusedAgent={focusedQuotaAgent} />
+        <StatusRightTelemetry hosts={onlineQuotaHosts} focusedAgentKey={focusedQuotaAgent?.key} />
+      </div>
 
       <div className="v3-status-right">
-        <StatusRightTelemetry hosts={onlineQuotaHosts} focusedAgentKey={focusedQuotaAgent?.key} />
         <UpdateStatusSegment />
         <div className="voice-wake-anchor">
           <button

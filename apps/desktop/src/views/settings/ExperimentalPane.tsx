@@ -4,7 +4,9 @@ import { isTauri } from "../../lib/bridge";
 import { setConfig, useClientConfig } from "../../lib/config";
 import { native, type HrpCliStatus } from "../../lib/native";
 import { PocketBadge, PocketButton, PocketSwitch, useToast } from "../../components/PocketUI";
+import { ModelBrandIcon } from "../../components/ModelBrandIcon";
 import { SwarmHexIcon } from "../../components/harnesses/SwarmHiveVisuals";
+import { HarnessAdapterPreview } from "../../components/harnesses/HarnessFeatureBadges";
 import { PaneTitle, SetHeading, SetRow } from "./rows";
 
 /**
@@ -166,41 +168,21 @@ export function ExperimentalPane() {
         </div>
       </div>
 
-      <SetHeading>特殊模式与模块化 Harness 适配</SetHeading>
+      <SetHeading>特殊模式与模块化 Harness 专属适配</SetHeading>
       <div className="sf-net-card">
         <div className="sf-net-card-top">
           <div className="sf-net-card-main">
             <div className="sf-net-card-title">
               <SwarmHexIcon size={15} />
-              <span>Antigravity 工蜂群（Swarm Hive）专属视图</span>
+              <span>Antigravity 工蜂群（Swarm Hive）列表原生树</span>
               <PocketBadge tone={swarmHiveView ? "mint" : "neutral"}>
                 {swarmHiveView ? "已启用" : "已关闭"}
               </PocketBadge>
             </div>
             <div className="sf-net-card-meta">
-              识别 Antigravity <code className="exp-inline-code">/swarm</code> 拓扑，在对话顶部蜂群栏、顶栏 <code className="exp-inline-code">⬡</code> 与侧栏展示蜂巢状态。
+              识别 Antigravity <code className="exp-inline-code">/swarm</code> 拓扑，直接在侧栏 Agent 列表内折叠展开蜂群树与工蜂状态灯（不再堆砌聊天顶部横幅）。
             </div>
-            <div className="exp-hive-preview" aria-hidden="true">
-              <span className="swarm-hive-node is-queen">
-                <SwarmHexIcon size={10.5} />
-                <span>蜂王</span>
-              </span>
-              <span className="swarm-hive-node is-worker status-working">
-                <span className="swarm-hive-dot status-working" />
-                <span className="swarm-hive-name">dev-1</span>
-                <span className="swarm-hive-role tone-mint">工蜂</span>
-              </span>
-              <span className="swarm-hive-node is-worker status-working">
-                <span className="swarm-hive-dot status-working" />
-                <span className="swarm-hive-name">qa-verify</span>
-                <span className="swarm-hive-role tone-warn">质检</span>
-              </span>
-              <span className="swarm-hive-node is-worker status-waiting">
-                <span className="swarm-hive-dot status-waiting" />
-                <span className="swarm-hive-name">monitor</span>
-                <span className="swarm-hive-role tone-warn">巡检</span>
-              </span>
-            </div>
+            <HarnessAdapterPreview id="agy" />
           </div>
           <PocketSwitch
             checked={swarmHiveView}
@@ -210,6 +192,38 @@ export function ExperimentalPane() {
             label="Antigravity 工蜂群专属视图"
             data-testid="exp-swarm-hive-switch"
           />
+        </div>
+      </div>
+
+      <div className="sf-net-card" style={{ marginTop: 10 }}>
+        <div className="sf-net-card-top">
+          <div className="sf-net-card-main">
+            <div className="sf-net-card-title">
+              <ModelBrandIcon provider="openai" size={15} />
+              <span>Codex 分段思考滑条与 ∞ 持续模式适配</span>
+              <PocketBadge tone="mint">已内置</PocketBadge>
+            </div>
+            <div className="sf-net-card-meta">
+              还原 ChatGPT 风格分段思考滑条与深紫星空 <code className="exp-inline-code">∞ 持续</code> 动效，窄分屏自适应压缩模型胶囊，支持账号切换即时刷新额度。
+            </div>
+            <HarnessAdapterPreview id="codex" />
+          </div>
+        </div>
+      </div>
+
+      <div className="sf-net-card" style={{ marginTop: 10 }}>
+        <div className="sf-net-card-top">
+          <div className="sf-net-card-main">
+            <div className="sf-net-card-title">
+              <ModelBrandIcon provider="anthropic" size={15} />
+              <span>Claude Code 子 Agent 谱系与权限交互适配</span>
+              <PocketBadge tone="mint">已内置</PocketBadge>
+            </div>
+            <div className="sf-net-card-meta">
+              原生适配 Claude Code Subagent 调用树折叠、思考预算切换、窄分屏权限确认条自动折行与 5h / 周双窗额度监测。
+            </div>
+            <HarnessAdapterPreview id="claude-code" />
+          </div>
         </div>
       </div>
 
@@ -235,6 +249,22 @@ export function ExperimentalPane() {
             label="DeepSeek Harness 专属模块"
             data-testid="exp-dsh-tui-switch"
           />
+        </div>
+      </div>
+
+      <div className="sf-net-card" style={{ marginTop: 10 }}>
+        <div className="sf-net-card-top">
+          <div className="sf-net-card-main">
+            <div className="sf-net-card-title">
+              <ModelBrandIcon provider="omp" size={15} />
+              <span>OMP / Pi 角色模型路由与 API 计费隔离</span>
+              <PocketBadge tone="sky">已内置</PocketBadge>
+            </div>
+            <div className="sf-net-card-meta">
+              内置 <code className="exp-inline-code">@smol</code> / <code className="exp-inline-code">@slow</code> / <code className="exp-inline-code">@plan</code> / <code className="exp-inline-code">@commit</code> 角色快切；自动识别 API Key 计费模式，与 OAuth 订阅额度严格隔离。
+            </div>
+            <HarnessAdapterPreview id="omp" />
+          </div>
         </div>
       </div>
 

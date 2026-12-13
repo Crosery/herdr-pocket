@@ -185,7 +185,17 @@ export type DiffTab = TabSplitFields & {
   title: string;
   spaceKey?: string | null;
 };
-export type ShellTab = AgentTab | FileTab | WebTab | DiffTab | PortalTab | AiBrowserTab;
+export type TasksTab = TabSplitFields & {
+  id: string;
+  kind: "tasks";
+  title: string;
+  spaceKey?: string | null;
+  globalPinned?: boolean;
+};
+export type ShellTab = AgentTab | FileTab | WebTab | DiffTab | PortalTab | AiBrowserTab | TasksTab;
+
+/** Top-level workspace layout mode: Pure Assistant Mode vs Full Multi-Pane Workbench Mode. */
+export type WorkbenchMode = "work" | "assistant";
 
 /** Side panel sections (Herdr: files / changes; ours adds git, 小羊, and subagent aside). */
 export type PanelId = "files" | "git" | "assistant" | "subagent";
@@ -355,6 +365,14 @@ export function tabToPaneContent(tab: ShellTab): PaneContent {
       ...(tab.globalPinned ? { globalPinned: true } : {}),
     };
   }
+  if (tab.kind === "tasks") {
+    return {
+      kind: "tasks",
+      title: tab.title,
+      ...(tab.spaceKey !== undefined ? { spaceKey: tab.spaceKey } : {}),
+      ...(tab.globalPinned ? { globalPinned: true } : {}),
+    };
+  }
   return {
     kind: "web",
     webId: tab.webId ?? tab.id,
@@ -406,6 +424,9 @@ export function paneContentSpaceKey(
     if (content.spaceKey) return content.spaceKey;
     const a = lookupAgent(content.agentKey);
     return a ? spaceKeyFromAgent(a) : null;
+  }
+  if (content.kind === "tasks") {
+    return content.spaceKey ?? null;
   }
   if (content.kind === "diff") {
     if (content.spaceKey) return content.spaceKey;
@@ -475,7 +496,7 @@ export function visibleTabsForSpace(
       leaves.length > 0 &&
       leaves.every(
         (l) =>
-          (l.content.kind === "ai-browser" || l.content.kind === "web") &&
+          (l.content.kind === "ai-browser" || l.content.kind === "web" || l.content.kind === "tasks") &&
           Boolean(l.content.globalPinned),
       )
     ) {
@@ -565,6 +586,10 @@ export interface ShellState {
   recoveryOpen: boolean;
   /** Optional pre-scope seed passed by `/resume [query]` in ChatUI (transient, not persisted). */
   recoverySeed: RecoveryModalSeed | null;
+  /** Top-left Mode Switcher: `"work"` (default workbench) vs `"assistant"` (pure Xiaoyang stage). */
+  workbenchMode: WorkbenchMode;
+  /** Non-null when user jumped from Pure Assistant Mode straight into an Agent in Work Mode. */
+  returnToAssistantFromAgent: string | null;
 }
 
 export interface RecoveryModalSeed {
@@ -680,16 +705,18 @@ function isValidPersistedTab(rawTab: unknown): rawTab is ShellTab {
         typeof t.staged === "boolean" &&
         typeof t.title === "string"
       );
+    case "tasks":
+      return typeof t.title === "string";
     default:
       return false;
   }
 }
 
 function isTabPinned(tab: ShellTab): boolean {
-  if ((tab.kind === "web" || tab.kind === "ai-browser") && tab.globalPinned) return true;
+  if ((tab.kind === "web" || tab.kind === "ai-browser" || tab.kind === "tasks") && tab.globalPinned) return true;
   if (!tab.split) return false;
   return tabLeaves(tab).some(
-    (leaf) => (leaf.content.kind === "web" || leaf.content.kind === "ai-browser") && Boolean(leaf.content.globalPinned),
+    (leaf) => (leaf.content.kind === "web" || leaf.content.kind === "ai-browser" || leaf.content.kind === "tasks") && Boolean(leaf.content.globalPinned),
   );
 }
 
@@ -834,6 +861,8 @@ export const shellStore = createStore<ShellState>({
   browserHubOpen: false,
   recoveryOpen: false,
   recoverySeed: null,
+  workbenchMode: "work",
+  returnToAssistantFromAgent: null,
 });
 
 const SHELL_PERSIST_DEBOUNCE_MS = 120;
@@ -1075,7 +1104,9 @@ function standaloneTabIdForContent(content: PaneContent, existingIds: ReadonlySe
             ? `pt:${content.agentKey}`
             : content.kind === "ai-browser"
               ? `aib:${content.hostId}:${content.spaceId}`
-              : content.webId || `w:${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 5)}`;
+              : content.kind === "tasks"
+                ? "tasks:calendar-board"
+                : content.webId || `w:${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 5)}`;
   if (!existingIds.has(base)) return base;
   return `${base}:${makeSplitId("p")}`;
 }
@@ -1102,6 +1133,16 @@ export function contentToStandaloneTab(content: PaneContent, id: string, primary
       ...(content.line !== undefined ? { line: content.line } : {}),
       ...(content.endLine !== undefined ? { endLine: content.endLine } : {}),
       ...(content.spaceKey !== undefined ? { spaceKey: content.spaceKey } : {}),
+      ...paneField,
+    };
+  }
+  if (content.kind === "tasks") {
+    return {
+      id,
+      kind: "tasks",
+      title: content.title,
+      ...(content.spaceKey !== undefined ? { spaceKey: content.spaceKey } : {}),
+      ...(content.globalPinned ? { globalPinned: true } : {}),
       ...paneField,
     };
   }
@@ -1585,6 +1626,48 @@ export function moveTabRelative(fromId: string, targetId: string, side: "before"
     next.splice(destIdx, 0, moved!);
     return { ...s, tabs: next };
   });
+}
+
+export function openTasksTab(): void {
+  const s = shellStore.get();
+  const id = "tasks:calendar-board";
+  const lookup = makeLiveAgentLookup();
+  const spacesMap = liveStore.get().spaces;
+  const hit = findTabWithLeaf(s.tabs, (c) => c.kind === "tasks");
+  if (hit) {
+    set({
+      ...focusTabAndLeaf(s, hit.tab, hit.leaf.id, s.selectedSpace, lookup, spacesMap, undefined, { capturePeek: true }),
+      workbenchMode: "work",
+    });
+    return;
+  }
+  const tab: TasksTab = {
+    id,
+    kind: "tasks",
+    title: "任务看板",
+    globalPinned: true,
+  };
+  set({
+    tabs: [...s.tabs, tab],
+    ...activationTransition(s, id, s.selectedSpace, lookup, spacesMap, { capturePeek: true }),
+    workbenchMode: "work",
+  });
+}
+
+export function setWorkbenchMode(mode: WorkbenchMode): void {
+  set({
+    workbenchMode: mode,
+    ...(mode === "assistant" ? { returnToAssistantFromAgent: null } : {}),
+  });
+}
+
+export function jumpFromAssistantToAgent(agentKey: string): void {
+  set({ workbenchMode: "work", returnToAssistantFromAgent: agentKey });
+  openAgentTab(agentKey, "chat");
+}
+
+export function dismissAssistantReturnHint(): void {
+  set({ returnToAssistantFromAgent: null });
 }
 
 export function openDiffTab(opts: {
@@ -3392,7 +3475,9 @@ export function stableSplitLeafKeys(leaves: readonly SplitLeafNode[]): string[] 
               ? `aib:${c.hostId}:${c.spaceId}`
               : c.kind === "file"
               ? `file:${c.agentKey}:${c.path}`
-              : `diff:${c.deviceId}:${c.cwd}:${c.commit || (c.staged ? "staged" : "work")}:${c.path}`;
+              : c.kind === "tasks"
+                ? `tasks:${c.title}`
+                : `diff:${c.deviceId}:${c.cwd}:${c.commit || (c.staged ? "staged" : "work")}:${c.path}`;
     const occ = seen.get(base) ?? 0;
     seen.set(base, occ + 1);
     return occ === 0 ? base : `${base}#${occ}`;

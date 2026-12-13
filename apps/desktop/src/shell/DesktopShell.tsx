@@ -117,6 +117,7 @@ import { ModifierChordHud } from "./ModifierChordHud";
 import { Palette, type PaletteItem } from "./Palette";
 import { ShortcutHelpModal } from "./ShortcutHelpModal";
 import { ShellSidebar } from "./ShellSidebar";
+import { PureAssistantStage } from "../components/PureAssistantStage";
 import { PeekOverlay, ShellMain, ShellPanel, ShellStatus, ShellTabs, requestClosePane, requestCloseShellTab } from "./ShellWork";
 import {
   activeTabIdForSpace,
@@ -1368,7 +1369,10 @@ export function DesktopShell({
         : undefined;
       const targetContent = targetLeaf?.content;
       const targetAgentKey =
-        targetContent && targetContent.kind !== "web" && targetContent.kind !== "ai-browser"
+        targetContent &&
+        targetContent.kind !== "web" &&
+        targetContent.kind !== "ai-browser" &&
+        targetContent.kind !== "tasks"
           ? targetContent.agentKey
           : undefined;
       const activeAgent = targetAgentKey ? allMap.get(targetAgentKey) : undefined;
@@ -2341,34 +2345,42 @@ export function DesktopShell({
     [toast],
   );
 
+  const workbenchMode = shellStore.use((s) => s.workbenchMode);
+
   return (
     <div
-      className={`v3${collapsed ? " collapsed" : ""}`}
+      className={`v3${collapsed ? " collapsed" : ""}${workbenchMode === "assistant" ? " is-assistant-mode" : ""}`}
       style={{ "--v3-sidebar-effective": collapsed ? "48px" : `${sidebarWidth}px` } as CSSProperties}
     >
-      <ShellSidebar
-        collapsed={collapsed}
-        canToggle={canToggleSidebar}
-        onToggle={onToggleSidebar}
-        onConnectRelay={onConnectRelay}
-        onPairPhone={onPairPhone}
-        onNewAgent={newAgent}
-        onNewSpace={newSpace}
-        onNewTerminal={handleSidebarNewTerminal}
-      />
-      <div className="v3-work">
-        <ShellTabs onNewTerminal={handleShellNewTerminal} onNewAgent={handleShellNewAgent} padForLights={collapsed} />
-        <div className="v3-body">
-          <ShellMain
-            onNewTerminal={handleShellNewTerminal}
-            onNewAgent={handleShellNewAgent}
-            onSplitNewTerminal={handleShellSplitNewTerminal}
+      {workbenchMode === "assistant" ? (
+        <PureAssistantStage />
+      ) : (
+        <>
+          <ShellSidebar
+            collapsed={collapsed}
+            canToggle={canToggleSidebar}
+            onToggle={onToggleSidebar}
+            onConnectRelay={onConnectRelay}
+            onPairPhone={onPairPhone}
+            onNewAgent={newAgent}
+            onNewSpace={newSpace}
+            onNewTerminal={handleSidebarNewTerminal}
           />
-          <ShellPanel />
-          <PeekOverlay />
-        </div>
-        <ShellStatus onConnectRelay={onConnectRelay} />
-      </div>
+          <div className="v3-work">
+            <ShellTabs onNewTerminal={handleShellNewTerminal} onNewAgent={handleShellNewAgent} padForLights={collapsed} />
+            <div className="v3-body">
+              <ShellMain
+                onNewTerminal={handleShellNewTerminal}
+                onNewAgent={handleShellNewAgent}
+                onSplitNewTerminal={handleShellSplitNewTerminal}
+              />
+              <ShellPanel />
+              <PeekOverlay />
+            </div>
+            <ShellStatus onConnectRelay={onConnectRelay} />
+          </div>
+        </>
+      )}
 
       <DesktopShellLiveSync />
       {palette ? (

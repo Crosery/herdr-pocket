@@ -1463,16 +1463,61 @@ html[data-app-focused="false"] *::after {
   display: inline-flex;
   align-items: center;
   gap: 4px;
-  border: 1px solid color-mix(in srgb, var(--line-pink) 65%, var(--divider));
-  background: color-mix(in srgb, var(--accent-soft) 55%, var(--surface-2));
+  max-width: 100%;
+  min-width: 0;
+  white-space: nowrap;
+  overflow: hidden;
+  border: 1px solid color-mix(in srgb, var(--line-pink) 42%, var(--divider));
+  background: color-mix(in srgb, var(--accent-soft) 36%, var(--surface-2));
   color: var(--accent-text);
   font: inherit;
   font-family: var(--font-mono);
-  font-size: 0.88em;
-  vertical-align: baseline;
-  cursor: text;
+  font-size: 0.86em;
+  line-height: 1.35;
+  padding: 1px 7px 1px 6px;
+  border-radius: 7px;
+  vertical-align: -2px;
+  cursor: pointer;
   user-select: text;
-  transition: background 0.14s ease, border-color 0.14s ease, transform 0.12s ease;
+  transition: background 0.14s ease, border-color 0.14s ease;
+}
+
+.md-file-chip:hover {
+  background: color-mix(in srgb, var(--accent-soft) 68%, var(--surface-2));
+  border-color: color-mix(in srgb, var(--primary) 55%, var(--divider));
+}
+
+.md-file-chip-ic {
+  flex: none;
+  opacity: 0.82;
+}
+
+.md-file-chip-body {
+  display: inline-flex;
+  align-items: baseline;
+  gap: 5px;
+  min-width: 0;
+  max-width: 100%;
+  overflow: hidden;
+}
+
+.md-file-chip-name {
+  font-weight: 600;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  min-width: 0;
+}
+
+.md-file-chip-dir {
+  font-size: 0.86em;
+  color: var(--muted);
+  font-weight: 450;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  flex-shrink: 1;
+  min-width: 0;
 }
 
 :root[data-link-mod="true"] .md-file-chip:hover {
@@ -6914,6 +6959,10 @@ html[data-app-focused="false"] .usage-vial-bubble,
 .spend-leg-dot.lv-2 { background: color-mix(in srgb, var(--accent-text) 48%, var(--surface-2)); }
 .spend-leg-dot.lv-3 { background: color-mix(in srgb, var(--accent-text) 74%, var(--surface-2)); }
 .spend-leg-dot.lv-4 { background: var(--accent-text); }
+
+.spend-dist-block {
+  position: relative;
+}
 
 .spend-heat-stage,
 .spend-prop-stage {

@@ -528,10 +528,10 @@ const SIDEBAR_GROUPING_OPTIONS: Array<{ value: SidebarAgentGrouping; label: stri
 
 const SIDEBAR_SCHEME_OPTIONS: Array<{ value: SidebarStyleScheme; label: string; tag: string; note: string }> = [
   {
-    value: "a",
+    value: "c",
     label: "方案 A（默认）",
-    tag: "同窗聚合卡",
-    note: "同空间自动聚拢，同窗分屏收纳进柔和圆角卡，左侧固定电脑小标",
+    tag: "微缩分屏图",
+    note: "左侧固定电脑小标，右侧用微缩窗口分屏小格直观标明所在格位",
   },
   {
     value: "b",
@@ -540,10 +540,10 @@ const SIDEBAR_SCHEME_OPTIONS: Array<{ value: SidebarStyleScheme; label: string; 
     note: "状态组内先按电脑划分小标题，整条副行全宽留给空间与页面位置",
   },
   {
-    value: "c",
+    value: "a",
     label: "方案 C",
-    tag: "微缩分屏图",
-    note: "左侧固定电脑小标，右侧用微缩窗口分屏小格直观标明所在格位",
+    tag: "同窗聚合卡",
+    note: "同空间自动聚拢，同窗分屏收纳进柔和圆角卡，左侧固定电脑小标",
   },
 ];
 
@@ -880,7 +880,7 @@ export function SidebarWorkspaceUxRows() {
       <div className="sf-scheme-block">
         <div className="sf-scheme-block-head">
           <div className="set-label">侧边栏排布样式</div>
-          <div className="set-about">默认按方案 A 展示；切换方案 B / C 可在下方面板与真实侧栏实时生效</div>
+          <div className="set-about">默认按微缩分屏图（方案 A）展示；切换方案 B / C 可在下方面板与真实侧栏实时生效</div>
         </div>
         <div className="sf-scheme-cards" role="radiogroup" aria-label="侧边栏排布样式">
           {SIDEBAR_SCHEME_OPTIONS.map((opt) => {

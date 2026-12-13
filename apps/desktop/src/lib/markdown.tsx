@@ -880,6 +880,19 @@ function decodeURIComponentSafe(s: string): string {
   }
 }
 
+function splitCompactFilePathLabel(raw: string): { base: string; dir: string } | null {
+  const clean = raw.trim();
+  if (!clean.includes("/") && !clean.includes("\\")) return null;
+  // Preserve line/col suffix (e.g. `:42` or `:42:8`) with the filename
+  const parts = clean.split(/[\\/]+/).filter(Boolean);
+  if (parts.length < 2) return null;
+  const base = parts[parts.length - 1]!;
+  if (clean.length <= 30 && parts.length <= 2) return null;
+  const parent = parts[parts.length - 2] || "";
+  const dir = parts.length > 2 ? `…/${parent}` : parent;
+  return { base, dir };
+}
+
 function renderFileChip(
   target: string,
   label: ReactNode,
@@ -910,12 +923,14 @@ function renderFileChip(
       </a>
     );
   }
+  const compact = typeof label === "string" ? splitCompactFilePathLabel(label) : null;
   return (
     <code
       key={key}
       role="link"
       tabIndex={0}
       className="md-code md-file-chip"
+      data-full-path={cleanTarget}
       title={`点击打开 ${cleanTarget}`}
       onClick={handleOpen}
       onContextMenu={(e) => {
@@ -928,8 +943,15 @@ function renderFileChip(
         }
       }}
     >
-      <FileText size={11} />
-      <span>{label}</span>
+      <FileText size={11} className="md-file-chip-ic" />
+      {compact ? (
+        <span className="md-file-chip-body">
+          <span className="md-file-chip-name">{compact.base}</span>
+          {compact.dir ? <span className="md-file-chip-dir">{compact.dir}</span> : null}
+        </span>
+      ) : (
+        <span className="md-file-chip-name">{label}</span>
+      )}
     </code>
   );
 }

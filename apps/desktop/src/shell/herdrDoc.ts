@@ -72,6 +72,14 @@ function shellTabRootNode(tab: ShellTab): SplitNode {
       },
     };
   }
+  if (tab.kind === "tasks") {
+    return {
+      type: "leaf",
+      id: tab.primaryPaneId ?? `p0:${tab.id}`,
+      weight: 1,
+      content: { kind: "tasks", title: tab.title, ...(tab.spaceKey !== undefined ? { spaceKey: tab.spaceKey } : {}) },
+    };
+  }
   return {
     type: "leaf",
     id: tab.primaryPaneId ?? `p0:${tab.id}`,

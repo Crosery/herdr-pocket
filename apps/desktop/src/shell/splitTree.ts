@@ -49,6 +49,12 @@ export type PaneContent =
       commit?: string;
       title: string;
       spaceKey?: string | null;
+    }
+  | {
+      kind: "tasks";
+      title: string;
+      spaceKey?: string | null;
+      globalPinned?: boolean;
     };
 
 export interface SplitLeafNode {
@@ -788,6 +794,9 @@ function isValidPaneContent(raw: unknown): raw is PaneContent {
       typeof c.staged === "boolean" &&
       typeof c.title === "string"
     );
+  }
+  if (c.kind === "tasks") {
+    return typeof c.title === "string";
   }
   return false;
 }

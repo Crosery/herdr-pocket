@@ -122,6 +122,62 @@ const BASE_ASSISTANT_PLUGINS: Array<{
   { id: "webhooks", title: "Webhook", about: "通知外部服务", icon: Webhook },
 ];
 
+/** Built-in Agent & Harness workflow plugins configurable locally on desktop/mobile. */
+const AGENT_WORKFLOW_PLUGINS_KEY = "herdr-pocket-workflow-plugins-v1";
+const AGENT_WORKFLOW_PLUGINS: ReadonlyArray<{
+  id: string;
+  title: string;
+  about: string;
+  icon: typeof Globe;
+  defaultOn: boolean;
+}> = [
+  {
+    id: "hrp-task-bridge",
+    title: "HRP 日历任务桥接",
+    about: "支持从日历看板一键通过 HRP 派发任务，以及小羊助理 /task 快捷入板",
+    icon: Sparkles,
+    defaultOn: true,
+  },
+  {
+    id: "auto-resume-guard",
+    title: "临时错误自动续跑守卫",
+    about: "识别 429 / 5xx / 网络波动 / 断流并按指数退避续跑，阻断鉴权与欠费误重试",
+    icon: RefreshCw,
+    defaultOn: true,
+  },
+  {
+    id: "swarm-hive-orchestrator",
+    title: "Antigravity 工蜂群协同",
+    about: "提供侧边栏内嵌工蜂树、分组名册与按需星形拓扑视图",
+    icon: Blocks,
+    defaultOn: true,
+  },
+  {
+    id: "quota-spend-sentinel",
+    title: "多机额度与 API 花费哨兵",
+    about: "自动区分 OAuth 订阅窗口与 API Key 花费，聚合全机项目与工具开销",
+    icon: ShieldCheck,
+    defaultOn: true,
+  },
+];
+
+function loadWorkflowPluginPrefs(): Record<string, boolean> {
+  const defaults: Record<string, boolean> = {};
+  for (const p of AGENT_WORKFLOW_PLUGINS) defaults[p.id] = p.defaultOn;
+  if (typeof localStorage === "undefined") return defaults;
+  try {
+    const raw = localStorage.getItem(AGENT_WORKFLOW_PLUGINS_KEY);
+    if (!raw) return defaults;
+    const parsed = JSON.parse(raw) as Record<string, unknown>;
+    for (const p of AGENT_WORKFLOW_PLUGINS) {
+      if (typeof parsed[p.id] === "boolean") defaults[p.id] = parsed[p.id] as boolean;
+    }
+  } catch {
+    // ignore
+  }
+  return defaults;
+}
+
 const CU_PERMISSION_POLL_INTERVAL_MS = 2_500;
 const CU_INSTALL_RPC_TIMEOUT_MS = 180_000;
 const CU_DOCTOR_RPC_TIMEOUT_MS = 30_000;
@@ -190,6 +246,21 @@ export function PluginsPane({ embedded = false, initialTab = "all" }: { embedded
   const [hookSecret, setHookSecret] = useState("");
   const [cliModalOpen, setCliModalOpen] = useState(false);
   const [copiedSnippetId, setCopiedSnippetId] = useState<string | null>(null);
+  const [workflowPluginState, setWorkflowPluginState] = useState<Record<string, boolean>>(() => loadWorkflowPluginPrefs());
+
+  const toggleWorkflowPlugin = (id: string, next: boolean) => {
+    setWorkflowPluginState((prev) => {
+      const updated = { ...prev, [id]: next };
+      if (typeof localStorage !== "undefined") {
+        try {
+          localStorage.setItem(AGENT_WORKFLOW_PLUGINS_KEY, JSON.stringify(updated));
+        } catch {
+          // ignore
+        }
+      }
+      return updated;
+    });
+  };
 
   const markPluginBusy = useCallback((id: string, on: boolean) => {
     if (on) busyIdsRef.current.add(id);
@@ -1095,6 +1166,35 @@ export function PluginsPane({ embedded = false, initialTab = "all" }: { embedded
                   </SetRow>
                 );
               })}
+
+              <SetHeading>Agent 与 Harness 协同插件</SetHeading>
+              <div data-testid="agent-workflow-plugins">
+                {AGENT_WORKFLOW_PLUGINS.filter((item) => matchesQuery(`${item.id} ${item.title} ${item.about}`)).map((item) => {
+                  const Icon = item.icon;
+                  const checked = workflowPluginState[item.id] ?? item.defaultOn;
+                  return (
+                    <SetRow
+                      key={item.id}
+                      title={
+                        <span style={{ display: "inline-flex", alignItems: "center", gap: 8, minWidth: 0 }}>
+                          <Icon size={15} style={{ color: "var(--accent-text)", flex: "none" }} />
+                          <span>{item.title}</span>
+                        </span>
+                      }
+                      about={item.about}
+                    >
+                      <PocketSwitch
+                        checked={checked}
+                        label={item.title}
+                        onCheckedChange={(v) => {
+                          toggleWorkflowPlugin(item.id, v);
+                          toast(`${item.title}已${v ? "启用" : "停用"}`);
+                        }}
+                      />
+                    </SetRow>
+                  );
+                })}
+              </div>
             </>
           ) : null}
 
