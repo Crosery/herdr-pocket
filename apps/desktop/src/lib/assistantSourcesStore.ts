@@ -1,61 +1,34 @@
+import type { AssistantSourceItem as Source, AssistantSourceKind, UpstreamFeedKind } from "@herdr-pocket/protocol";
 import { createStore } from "./store";
-import { taskBoardStore, addUpstreamFeed, removeUpstreamFeed, syncUpstreamFeed } from "./taskBoardStore";
+import { taskBoardStore, addUpstreamFeed, removeUpstreamFeed, syncUpstreamFeed, saveBoardSources, pocketSource } from "./taskBoardStore";
 
-export type AssistantSourceKind = "pocket" | "qq" | "webhook" | "custom" | "github" | "rss";
-
-export interface AssistantSourceItem {
-  id: string;
-  kind: AssistantSourceKind;
-  name: string;
-  target: string;
-  enabled: boolean;
-  /** Optional linked upstream feed ID in taskBoardStore (for github / rss feeds). */
-  linkedFeedId?: string;
-  description?: string;
-  lastSyncedAt?: number;
-  lastError?: string;
-  createdAt: number;
-}
+export type { AssistantSourceKind } from "@herdr-pocket/protocol";
+export interface AssistantSourceItem extends Source { lastSyncedAt?: number; lastError?: string }
 
 export interface AssistantSourcesState {
   pocketInternalEnabled: boolean;
   sources: AssistantSourceItem[];
 }
 
-const STORAGE_KEY = "herdr-pocket-assistant-sources-v1";
-
-function safeReadLocal(): AssistantSourcesState {
-  try {
-    if (typeof localStorage === "undefined") {
-      return { pocketInternalEnabled: true, sources: [] };
-    }
-    const raw = localStorage.getItem(STORAGE_KEY);
-    if (!raw) return { pocketInternalEnabled: true, sources: [] };
-    const parsed = JSON.parse(raw) as Partial<AssistantSourcesState>;
-    return {
-      pocketInternalEnabled: parsed.pocketInternalEnabled !== false,
-      sources: Array.isArray(parsed.sources) ? parsed.sources : [],
-    };
-  } catch {
-    return { pocketInternalEnabled: true, sources: [] };
-  }
+function sourceState(): AssistantSourcesState {
+  const board = taskBoardStore.get();
+  const all = board.sources ?? [];
+  const feeds = new Map(board.feeds.map(f => [f.id, f]));
+  return {
+    pocketInternalEnabled: all.find(s => s.kind === "pocket")?.enabled ?? true,
+    sources: all.filter(s => s.kind !== "pocket").map(s => {
+      const feed = s.linkedFeedId && feeds.get(s.linkedFeedId);
+      return feed ? { ...s, lastSyncedAt: feed.lastSyncedAt, lastError: feed.lastError } : s;
+    }),
+  };
 }
 
-function safeWriteLocal(state: AssistantSourcesState): void {
-  try {
-    if (typeof localStorage === "undefined") return;
-    localStorage.setItem(STORAGE_KEY, JSON.stringify(state));
-  } catch {
-    // ignore quota / private-mode storage errors
-  }
-}
-
-export const assistantSourcesStore = createStore<AssistantSourcesState>(safeReadLocal());
+export const assistantSourcesStore = createStore<AssistantSourcesState>(sourceState());
+taskBoardStore.subscribe(() => assistantSourcesStore.set(sourceState()));
 
 function commitSources(updater: (prev: AssistantSourcesState) => AssistantSourcesState): AssistantSourcesState {
   const next = updater(assistantSourcesStore.get());
-  assistantSourcesStore.set(next);
-  safeWriteLocal(next);
+  saveBoardSources([pocketSource(next.pocketInternalEnabled), ...next.sources]);
   return next;
 }
 
@@ -118,15 +91,18 @@ export function addAssistantSource(input: {
   name: string;
   target: string;
   description?: string;
+  feedKind?: UpstreamFeedKind;
 }): AssistantSourceItem {
   const cleanTarget = input.target.trim();
   const cleanName = input.name.trim() || cleanTarget || ASSISTANT_SOURCE_META[input.kind].label;
   let linkedFeedId: string | undefined;
+  let feedKind: UpstreamFeedKind | undefined;
 
   if (input.kind === "github" || input.kind === "rss") {
+    feedKind = input.kind === "rss" ? "rss" : input.feedKind === "github-releases" ? "github-releases" : "github-issues";
     const feed = addUpstreamFeed({
       name: cleanName,
-      kind: input.kind === "github" ? "github-issues" : "rss",
+      kind: feedKind,
       target: cleanTarget,
     });
     linkedFeedId = feed.id;
@@ -138,7 +114,7 @@ export function addAssistantSource(input: {
     name: cleanName,
     target: cleanTarget,
     enabled: true,
-    ...(linkedFeedId ? { linkedFeedId } : {}),
+    ...(linkedFeedId ? { linkedFeedId, feedKind } : {}),
     ...(input.description?.trim() ? { description: input.description.trim() } : {}),
     createdAt: Date.now(),
   };
@@ -187,6 +163,7 @@ export function syncLegacyUpstreamFeedsToAssistantSources(): void {
       target: f.target,
       enabled: true,
       linkedFeedId: f.id,
+      feedKind: f.kind,
       ...(f.lastSyncedAt ? { lastSyncedAt: f.lastSyncedAt } : {}),
       ...(f.lastError ? { lastError: f.lastError } : {}),
       createdAt: Date.now(),
@@ -204,24 +181,8 @@ export async function refreshAssistantSource(id: string): Promise<number> {
   if (!src) return 0;
   if (src.linkedFeedId) {
     const res = await syncUpstreamFeed(src.linkedFeedId);
-    const updatedFeed = taskBoardStore.get().feeds.find((f) => f.id === src.linkedFeedId);
-    commitSources((s) => ({
-      ...s,
-      sources: s.sources.map((x) =>
-        x.id === id
-          ? {
-              ...x,
-              lastSyncedAt: updatedFeed?.lastSyncedAt ?? Date.now(),
-              lastError: updatedFeed?.lastError ?? (res.ok ? undefined : res.error),
-            }
-          : x,
-      ),
-    }));
     return res.count;
   }
-  commitSources((s) => ({
-    ...s,
-    sources: s.sources.map((x) => (x.id === id ? { ...x, lastSyncedAt: Date.now(), lastError: undefined } : x)),
-  }));
+  // Storing a webhook or QQ descriptor is not a successful upstream poll.
   return 0;
 }

@@ -4,6 +4,8 @@ import { WebSocketServer, WebSocket } from "ws";
 import QRCode from "qrcode";
 import {
   PROTOCOL_VERSION,
+  WORKSPACE_PATH,
+  WORKSPACE_LIMITS,
   isJoinId,
   isPairCode,
   joinLink,
@@ -264,6 +266,7 @@ export class Relay {
   readonly assistant: Assistant;
   /** Models, keys, voice and prompt edits as phones set them, over the server's own settings. */
   readonly config: ConfigStore;
+  private readonly workspace: ReturnType<Store["workspace"]>;
   /** What is in force now. */
   private eff: EffectiveConfig;
   private dictation: TranscribeLimiter;
@@ -324,7 +327,9 @@ export class Relay {
     this.heartbeat = setInterval(() => this.sweep(), 30_000);
     // Keys and prompt edits are sealed with a key in a file of its own next to the database.
     const memory = opts.dbPath === ":memory:" || opts.dbPath.startsWith("file::memory:");
-    this.config = new ConfigStore(this.store, new Sealer(memory ? null : `${opts.dbPath}.key`), {
+    const sealer = new Sealer(memory ? null : `${opts.dbPath}.key`);
+    this.workspace = this.store.workspace(sealer);
+    this.config = new ConfigStore(this.store, sealer, {
       targets: opts.assistant?.targets ?? [],
       name: opts.assistant?.name,
       firstByteMs: opts.assistant?.firstByteMs,
@@ -1171,6 +1176,26 @@ export class Relay {
       // The assistant belongs to the person: phones (and the admin), not computers.
       if (!auth || (auth !== "admin" && auth.kind !== "viewer")) {
         sendError(res, 401, "unauthorized", "需要手机的设备令牌");
+        return;
+      }
+      if (path === WORKSPACE_PATH) {
+        try {
+          if (req.method === "GET") {
+            sendJson(res, 200, this.workspace.page(Number(url.searchParams.get("after") ?? 0)));
+          } else if (req.method === "POST") {
+            const body = await readJson(req, WORKSPACE_LIMITS.bytes);
+            if (!body) throw new ConfigError(400, "bad_request", "请求无效或记录过大");
+            // Recheck the viewer after waiting for a potentially slow upload.
+            const current = this.authenticate(req, url);
+            if (!current || (current !== "admin" && current.kind !== "viewer")) throw new ConfigError(401, "unauthorized", "设备权限已失效");
+            const { receipt, changed } = this.workspace.write(body);
+            sendJson(res, 200, receipt);
+            if (changed && receipt.saved) this.toViewers({ type: "assistant_workspace", version: receipt.row.version });
+          } else sendError(res, 405, "bad_request", "method not allowed");
+        } catch (error) {
+          if (error instanceof ConfigError) sendError(res, error.status, error.code, error.message);
+          else throw error;
+        }
         return;
       }
       await this.handleAssistant(req, res, path, auth);

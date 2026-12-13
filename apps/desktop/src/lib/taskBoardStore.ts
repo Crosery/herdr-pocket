@@ -1,60 +1,17 @@
 import { useSyncExternalStore } from "react";
-import type { Agent } from "@herdr-pocket/protocol";
+import {
+  WORKSPACE_PATH, WorkspaceReplica, createDemoWorkspace,
+  type Agent, type AssistantSourceItem, type WorkspaceState, type WorkspaceTask, type WorkspaceWrite,
+  type WorkspaceReceipt, type WorkspacePage, type TaskPriority, type TaskStatus, type TaskSource,
+  type UpstreamFeedKind, type TaskTraceMessage, type TaskExecutionTrace as WireTrace,
+} from "@herdr-pocket/protocol";
 import { isMockServer } from "./mock";
-import { rpcCall } from "./relay";
-import { settingsStore } from "./store";
+import { rpcCall, restRequest, getActiveToken } from "./relay";
+import { liveStore, settingsStore } from "./store";
 
-export type TaskStatus = "todo" | "doing" | "review" | "done";
-export type TaskPriority = "p0" | "p1" | "p2";
-export type TaskSource = "manual" | "assistant" | "hrp" | "upstream";
-export type UpstreamFeedKind = "github-issues" | "github-releases" | "rss";
-
-export interface TaskSessionSnapshot {
-  agentKey: string;
-  title: string;
-  harness?: string;
-  deviceId?: string;
-  deviceName?: string;
-  spaceName?: string;
-  capturedAt: number;
-}
-
-export interface TaskTraceMessage {
-  id: string;
-  role: "user" | "assistant" | "hrp" | "result";
-  text: string;
-  ts: number;
-}
-
-export interface TaskExecutionTrace {
-  sessionSnapshot?: TaskSessionSnapshot;
-  messages: TaskTraceMessage[];
-  executionResult?: string;
-  cloudSyncedAt?: number;
-}
-
-export interface TaskCard {
-  id: string;
-  title: string;
-  /** Clear completion goal / acceptance criteria displayed inside the centered detail modal. */
-  goal?: string;
-  notes?: string;
-  /** `YYYY-MM-DD` calendar day key or `"backlog"` for unscheduled tasks. */
-  dateKey: string;
-  status: TaskStatus;
-  priority: TaskPriority;
-  assigneeAgentKey?: string;
-  assigneeLabel?: string;
-  spaceKey?: string;
-  source: TaskSource;
-  sourceRef?: string;
-  sourceUrl?: string;
-  dispatchedAt?: number;
-  /** Cloud-synced execution trace (messages, AI output, session snapshot preserved even after session exits). */
-  trace?: TaskExecutionTrace;
-  createdAt: number;
-  updatedAt: number;
-}
+export type { TaskPriority, TaskStatus, TaskSource, UpstreamFeedKind, TaskSessionSnapshot, TaskTraceMessage } from "@herdr-pocket/protocol";
+export interface TaskExecutionTrace extends WireTrace { cloudSyncedAt?: number }
+export interface TaskCard extends WorkspaceTask { trace?: TaskExecutionTrace }
 
 export interface UpstreamFeedItem {
   id: string;
@@ -81,9 +38,12 @@ export interface UpstreamFeed {
 export interface TaskBoardState {
   tasks: TaskCard[];
   feeds: UpstreamFeed[];
+  sources?: AssistantSourceItem[];
+  sync?: BoardSync;
 }
 
 const STORAGE_KEY = "herdr-pocket-task-board-v1";
+const LEGACY_SOURCES_KEY = "herdr-pocket-assistant-sources-v1";
 const HRP_DISPATCH_TIMEOUT_MS = 12_000;
 
 /** Formats a Date or epoch ms into local `YYYY-MM-DD`. */
@@ -285,40 +245,195 @@ function buildDemoSeed(): TaskBoardState {
   };
 }
 
-function loadInitialState(): TaskBoardState {
-  if (typeof localStorage === "undefined") {
-    return isMockServer(settingsStore.get().server) ? buildDemoSeed() : { tasks: [], feeds: [] };
+export type BoardSync = {
+  pending: number;
+  conflicts: string[];
+  storageFailed: boolean;
+  error?: string;
+};
+const listeners = new Set<() => void>();
+const scope = () => JSON.stringify([settingsStore.get().server, settingsStore.get().deviceId]);
+let owner = scope();
+let replica = new WorkspaceReplica();
+let demo: ReturnType<typeof createDemoWorkspace> | undefined;
+let state: TaskBoardState = { tasks: [], feeds: [] };
+let syncError: string | undefined;
+let scheduled = false;
+let syncing: Promise<void> | undefined;
+let requested = false;
+
+function documentFor(task: TaskCard): WorkspaceTask {
+  if (!task.trace) return task;
+  const { cloudSyncedAt: _receipt, ...trace } = task.trace;
+  return { ...task, trace };
+}
+
+function project(feeds = state.feeds): TaskBoardState {
+  const tasks: TaskCard[] = [];
+  const sources: AssistantSourceItem[] = [];
+  const conflicts: string[] = [];
+  for (const [key, entry] of Object.entries(replica.entries)) {
+    if (entry.conflict) conflicts.push(key);
+    if (!entry.value) continue;
+    if (entry.kind === "source") sources.push(entry.value);
+    else {
+      const task = entry.value;
+      tasks.push(task.trace && entry.savedAt ? { ...task, trace: { ...task.trace, cloudSyncedAt: entry.savedAt } } : task);
+    }
   }
+  tasks.sort((a, b) => b.createdAt - a.createdAt || b.id.localeCompare(a.id));
+  sources.sort((a, b) => b.createdAt - a.createdAt || b.id.localeCompare(a.id));
+  // A second viewer needs a feed descriptor to refresh a subscribed source. Feed
+  // contents are local caches and are never pushed as part of the subscription.
+  const linked = new Map(feeds.map(f => [f.id, f]));
+  for (const s of sources) {
+    if (!s.linkedFeedId || (s.kind !== "github" && s.kind !== "rss")) continue;
+    const prev = linked.get(s.linkedFeedId);
+    const kind = s.feedKind ?? (s.kind === "rss" ? "rss" : "github-issues");
+    linked.set(s.linkedFeedId, { ...prev, id: s.linkedFeedId, kind, name: s.name, target: s.target, enabled: s.enabled,
+      items: prev?.target === s.target ? prev.items : [] });
+  }
+  for (const s of state.sources ?? []) {
+    if (s.linkedFeedId && !sources.some(x => x.linkedFeedId === s.linkedFeedId)) linked.delete(s.linkedFeedId);
+  }
+  return { tasks, feeds: [...linked.values()], sources, sync: { pending: replica.pending, conflicts, storageFailed: false, error: syncError } };
+}
+
+function publish(feeds = state.feeds) {
+  const next = project(feeds);
   try {
-    const raw = localStorage.getItem(STORAGE_KEY);
-    if (raw) {
-      const parsed = JSON.parse(raw) as Partial<TaskBoardState>;
-      if (Array.isArray(parsed.tasks) && Array.isArray(parsed.feeds)) {
-        if (parsed.tasks.length > 0 || parsed.feeds.length > 0 || !isMockServer(settingsStore.get().server)) {
-          return { tasks: parsed.tasks, feeds: parsed.feeds };
+    localStorage.setItem(`${STORAGE_KEY}:${owner}`, JSON.stringify({ board: replica.exportState(), feeds: next.feeds }));
+  } catch {
+    next.sync!.storageFailed = true;
+  }
+  state = next;
+  for (const fn of [...listeners]) fn();
+}
+
+function openBoard() {
+  owner = scope();
+  syncing = undefined;
+  requested = false;
+  syncError = undefined;
+  demo = isMockServer(settingsStore.get().server) ? createDemoWorkspace() : undefined;
+  state = { tasks: [], feeds: [] };
+  replica = new WorkspaceReplica();
+  try {
+    const saved = localStorage.getItem(`${STORAGE_KEY}:${owner}`);
+    if (saved) {
+      const parsed = JSON.parse(saved) as { board: WorkspaceState; feeds: UpstreamFeed[] };
+      if (!parsed.board?.entries || !Array.isArray(parsed.feeds)) throw Error("无效的本地任务数据");
+      replica = new WorkspaceReplica(parsed.board);
+      if (demo) demo = createDemoWorkspace(Object.values(replica.entries));
+      state = project(parsed.feeds);
+      for (const fn of [...listeners]) fn();
+      return;
+    }
+    // v1 did not include a relay ID. Claim it once, never copy a board to a later connection.
+    if (!demo && settingsStore.get().server && settingsStore.get().deviceId) {
+      const marker = `${STORAGE_KEY}:migrated`;
+      const previous = localStorage.getItem(marker);
+      if (!previous || previous === owner) {
+        const legacy = JSON.parse(localStorage.getItem(STORAGE_KEY) || "null") as TaskBoardState | null;
+        const old = JSON.parse(localStorage.getItem(LEGACY_SOURCES_KEY) || "null") as { sources?: AssistantSourceItem[]; pocketInternalEnabled?: boolean } | null;
+        if (legacy || old) {
+          localStorage.setItem(marker, owner);
+          for (const task of legacy?.tasks ?? []) if (!task.id.startsWith("demo-")) replica.edit(task.id, { kind: "task", value: documentFor(task) });
+          for (const s of old?.sources ?? []) storeSource(s);
+          if (old?.pocketInternalEnabled === false) storeSource(pocketSource(false));
+          publish((legacy?.feeds ?? []).filter(f => !f.id.startsWith("feed-demo-")));
+          return;
         }
       }
     }
   } catch {
-    // ignore corrupt storage
+    syncError = "本机存储不可用，未上传的修改可能在退出时丢失";
   }
-  return isMockServer(settingsStore.get().server) ? buildDemoSeed() : { tasks: [], feeds: [] };
+  if (demo) persistAndEmit(buildDemoSeed());
+  else {
+    state = project();
+    for (const fn of [...listeners]) fn();
+  }
 }
 
-let state: TaskBoardState = loadInitialState();
-const listeners = new Set<() => void>();
+function scheduleSync() {
+  if (demo || scheduled || liveStore.get().link !== "online") return;
+  scheduled = true;
+  queueMicrotask(() => { scheduled = false; void syncTaskBoard(); });
+}
+
+/** Called on edits, welcome, and a relay invalidation. A late reply belongs only to the original pair. */
+export function syncTaskBoard(version?: number): Promise<void> {
+  if (demo || (version !== undefined && version <= replica.cursor)) return Promise.resolve();
+  const server = settingsStore.get().server;
+  const token = getActiveToken(server);
+  if (!server || !token || !settingsStore.get().deviceId) return Promise.resolve();
+  requested = true;
+  if (syncing) return syncing;
+  const session = replica;
+  const request = <T,>(path: string, change?: WorkspaceWrite): Promise<T> => {
+    if (session !== replica || token !== getActiveToken(server)) throw Error("连接已切换");
+    return restRequest<T>(server, path, { token, ...(change ? { method: "POST", body: JSON.stringify(change) } : {}) });
+  };
+  syncing = (async () => {
+    while (requested && session === replica) {
+      requested = false;
+      try {
+        await session.sync({
+          read: after => request<WorkspacePage>(`${WORKSPACE_PATH}?after=${after}`),
+          write: change => request<WorkspaceReceipt>(WORKSPACE_PATH, change),
+        }, () => { if (session === replica) publish(); });
+        if (session === replica && syncError) { syncError = undefined; publish(); }
+      } catch (err) {
+        if (session === replica) {
+          syncError = (err as Error)?.message || "云端同步失败";
+          publish();
+        }
+        break;
+      }
+    }
+  })().finally(() => { if (session === replica) syncing = undefined; });
+  return syncing;
+}
+
+export function resolveBoardConflict(key: string, choice: "remote" | "local") {
+  replica.resolve(key, choice);
+  publish();
+  scheduleSync();
+}
+
+function storeSource(s: AssistantSourceItem) {
+  const { id, kind, name, target, enabled, linkedFeedId, feedKind, description, createdAt } = s;
+  replica.edit(id, { kind: "source", value: { id, kind, name, target, enabled, linkedFeedId, feedKind, description, createdAt } });
+}
+export function pocketSource(enabled: boolean): AssistantSourceItem {
+  return { id: "pocket-events", name: "Pocket", kind: "pocket", enabled, createdAt: 0, target: "" };
+}
+export function saveBoardSources(sources: AssistantSourceItem[]) {
+  const ids = new Set(sources.map(s => s.id));
+  for (const prev of state.sources ?? []) if (!ids.has(prev.id)) replica.edit(prev.id, { kind: "source", value: null });
+  for (const s of sources) storeSource(s);
+  if (demo) replica.commitDemo(demo);
+  publish();
+  scheduleSync();
+}
 
 function persistAndEmit(next: TaskBoardState): void {
-  state = next;
-  if (typeof localStorage !== "undefined") {
-    try {
-      localStorage.setItem(STORAGE_KEY, JSON.stringify(next));
-    } catch {
-      // ignore quota errors
+  if (next.tasks !== state.tasks) {
+    const prior = new Map(state.tasks.map(t => [t.id, t]));
+    for (const t of next.tasks) {
+      if (prior.get(t.id) !== t) replica.edit(t.id, { kind: "task", value: documentFor(t) });
+      prior.delete(t.id);
     }
+    for (const id of prior.keys()) replica.edit(id, { kind: "task", value: null });
+    if (demo) replica.commitDemo(demo);
+    scheduleSync();
   }
-  for (const fn of [...listeners]) fn();
+  publish(next.feeds);
 }
+
+openBoard();
+settingsStore.subscribe(() => { if (scope() !== owner) openBoard(); });
 
 export const taskBoardStore = {
   get: (): TaskBoardState => state,
@@ -334,6 +449,9 @@ export const taskBoardStore = {
     );
   },
   resetForTest(initial: TaskBoardState = { tasks: [], feeds: [] }): void {
+    replica = new WorkspaceReplica();
+    demo = !settingsStore.get().server || isMockServer(settingsStore.get().server) ? createDemoWorkspace() : undefined;
+    state = { tasks: [], feeds: [] };
     persistAndEmit(initial);
   },
 };
@@ -380,7 +498,7 @@ export function createTaskCard(input: {
     updatedAt: now,
   };
   persistAndEmit({ ...state, tasks: [card, ...state.tasks] });
-  return card;
+  return state.tasks.find(t => t.id === card.id)!;
 }
 
 export function updateTaskCard(id: string, patch: Partial<Omit<TaskCard, "id" | "createdAt">>): TaskCard | null {
@@ -392,7 +510,7 @@ export function updateTaskCard(id: string, patch: Partial<Omit<TaskCard, "id" | 
   });
   if (!updated) return null;
   persistAndEmit({ ...state, tasks });
-  return updated;
+  return state.tasks.find(t => t.id === id) ?? null;
 }
 
 export function moveTaskCard(id: string, target: { dateKey?: string; status?: TaskStatus }): TaskCard | null {
@@ -416,6 +534,7 @@ export function buildTaskHrpDispatchMessage(task: TaskCard): string {
     `[日历看板任务派发 · ${task.dateKey === "backlog" ? "待排期" : task.dateKey} · ${task.priority.toUpperCase()}]`,
     `任务：${task.title}`,
   ];
+  if (task.goal) lines.push(`完成目标：${task.goal}`);
   if (task.notes) lines.push(`说明：${task.notes}`);
   if (task.sourceRef) lines.push(`来源：${task.sourceRef}${task.sourceUrl ? ` (${task.sourceUrl})` : ""}`);
   lines.push("请接收并推进该任务，关键进展直接通过 HRP 同步回看板。");
@@ -430,6 +549,7 @@ export async function assignAndDispatchTaskViaHrp(
   const task = state.tasks.find((t) => t.id === taskId);
   if (!task) return { ok: false, error: "任务不存在" };
   const label = agent.title?.trim() || agent.localId || agent.key;
+  const recipientBoard = replica;
   const payload = buildTaskHrpDispatchMessage(task);
   const now = Date.now();
 
@@ -454,11 +574,14 @@ export async function assignAndDispatchTaskViaHrp(
     }
   }
 
-  const prevTrace = task.trace;
+  const current = state.tasks.find(t => t.id === taskId);
+  if (!current || recipientBoard !== replica) return { ok: false, error: "任务已删除或连接已切换" };
+  const prevTrace = current.trace;
   const nextTrace: TaskExecutionTrace = {
     sessionSnapshot: {
       agentKey: agent.key,
       title: label,
+      ...(agent.sessionKey ? { sessionKey: agent.sessionKey } : {}),
       ...(agent.harness ? { harness: agent.harness } : {}),
       deviceId: agent.deviceId,
       ...(agent.where ? { spaceName: agent.where } : {}),
@@ -467,16 +590,15 @@ export async function assignAndDispatchTaskViaHrp(
     messages: [
       ...(prevTrace?.messages ?? []),
       { id: makeId("tm"), role: "hrp" as const, text: payload, ts: now },
-    ].slice(-20),
+    ],
     ...(prevTrace?.executionResult ? { executionResult: prevTrace.executionResult } : {}),
-    cloudSyncedAt: now,
   };
 
   updateTaskCard(taskId, {
     assigneeAgentKey: agent.key,
     assigneeLabel: label,
-    status: task.status === "todo" ? "doing" : task.status,
-    source: task.source === "manual" ? "hrp" : task.source,
+    status: current.status === "todo" ? "doing" : current.status,
+    source: current.source === "manual" ? "hrp" : current.source,
     dispatchedAt: now,
     trace: nextTrace,
   });
@@ -500,9 +622,8 @@ export function recordTaskExecutionResult(
   return updateTaskCard(taskId, {
     trace: {
       ...(prev?.sessionSnapshot ? { sessionSnapshot: prev.sessionSnapshot } : {}),
-      messages: messages.slice(-20),
+      messages,
       executionResult: resultText.trim() || prev?.executionResult,
-      cloudSyncedAt: now,
     },
   });
 }

@@ -987,6 +987,7 @@ class SocketClient {
         this.attempt = 0;
         notifyReleaseAvailable(f.latestRelease || f.serverVersion);
         applyServerTutorialStatus(f.tutorialStatus);
+        void import("./taskBoardStore").then(m => m.syncTaskBoard()).catch(() => {});
         void loadAssistant();
         for (const s of this.subs.values()) {
           if (!s.via) this.openStream(s);
@@ -1001,6 +1002,9 @@ class SocketClient {
         }, 120);
         break;
       }
+      case "assistant_workspace":
+        void import("./taskBoardStore").then(m => m.syncTaskBoard(f.version)).catch(() => {});
+        break;
       case "tutorial_state":
         applyServerTutorialStatus(f.status);
         break;
@@ -2297,14 +2301,16 @@ class SocketClient {
 
 let activeClient: SocketClient | null = null;
 let currentToken: string | null = null;
+let currentServer: string | null = null;
 
-export function getActiveToken(): string | null {
-  return currentToken;
+export function getActiveToken(server?: string | null): string | null {
+  return server !== undefined && server !== currentServer ? null : currentToken;
 }
 
 export function startRelayLink(server: string, token: string): void {
   stopRelayLink();
   currentToken = token;
+  currentServer = server;
   if (isMockServer(server)) {
     registerWebLogUploader(null);
     mockApi.connect();
@@ -2332,6 +2338,7 @@ export function stopRelayLink(): void {
   activeClient?.close();
   activeClient = null;
   currentToken = null;
+  currentServer = null;
   setLink("idle");
   liveStore.set({
     hasSnapshot: false,

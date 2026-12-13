@@ -1,0 +1,108 @@
+import type { DatabaseSync } from "node:sqlite";
+import { WORKSPACE_LIMITS, type WorkspacePage, type WorkspaceReceipt, type WorkspaceRow, type WorkspaceWrite } from "@herdr-pocket/protocol";
+import { ConfigError, type Sealer } from "./configstore.ts";
+
+const record = (v: unknown): v is Record<string, unknown> => v != null && typeof v === "object" && !Array.isArray(v);
+const only = (obj: Record<string, unknown>, keys: string) => Object.keys(obj).every(k => keys.split(" ").includes(k));
+const text = (v: unknown): v is string => typeof v === "string";
+const id = (v: unknown) => text(v) && /^[a-zA-Z0-9][a-zA-Z0-9_.:-]{0,159}$/.test(v);
+const timestamp = (v: unknown) => typeof v === "number" && Number.isSafeInteger(v) && v >= 0;
+const optionalTexts = (obj: Record<string, unknown>, fields: string) => fields.split(" ").every(k => !(k in obj) || text(obj[k]));
+const oneOf = (v: unknown, options: string) => text(v) && options.split(" ").includes(v);
+
+function validTrace(t: unknown): boolean {
+  if (!record(t) || !only(t, "messages executionResult sessionSnapshot") || !optionalTexts(t, "executionResult")) return false;
+  const s = t.sessionSnapshot;
+  if (s !== undefined && !(record(s) && only(s, "agentKey title harness sessionKey deviceId deviceName spaceName capturedAt") &&
+      text(s.agentKey) && text(s.title) && timestamp(s.capturedAt) && optionalTexts(s, "harness sessionKey deviceId deviceName spaceName"))) return false;
+  if (!Array.isArray(t.messages) || t.messages.length > WORKSPACE_LIMITS.messages) return false;
+  const seen = new Set<string>();
+  return t.messages.every(m => {
+    if (!record(m) || !only(m, "id role text ts") || !text(m.id) || !m.id || seen.has(m.id)) return false;
+    seen.add(m.id);
+    return oneOf(m.role, "user assistant hrp result") && text(m.text) && timestamp(m.ts);
+  });
+}
+
+function validChange(p: unknown): p is WorkspaceWrite {
+  if (!record(p) || !only(p, "id kind base mutation value") || !id(p.id) || !id(p.mutation) || !timestamp(p.base) ||
+      !oneOf(p.kind, "task source")) return false;
+  const v = p.value;
+  if (v === null) return true;
+  if (!record(v) || v.id !== p.id || !timestamp(v.createdAt)) return false;
+  if (p.kind === "source") {
+    return only(v, "id kind name target enabled linkedFeedId feedKind description createdAt") &&
+      oneOf(v.kind, "pocket qq webhook custom github rss") && text(v.name) && text(v.target) && typeof v.enabled === "boolean" &&
+      optionalTexts(v, "description") && (v.linkedFeedId === undefined || id(v.linkedFeedId)) &&
+      (v.feedKind === undefined || (v.kind === "rss" && v.feedKind === "rss") || (v.kind === "github" && oneOf(v.feedKind, "github-issues github-releases")));
+  }
+  return only(v, "id title goal notes dateKey status priority assigneeAgentKey assigneeLabel spaceKey source sourceRef sourceUrl dispatchedAt createdAt updatedAt trace") &&
+    text(v.title) && text(v.dateKey) && /^(?:backlog|\d{4}-\d{2}-\d{2})$/.test(v.dateKey) &&
+    oneOf(v.status, "todo doing review done") && oneOf(v.priority, "p0 p1 p2") && oneOf(v.source, "manual assistant hrp upstream") &&
+    optionalTexts(v, "goal notes assigneeAgentKey assigneeLabel spaceKey sourceRef sourceUrl") && timestamp(v.updatedAt) &&
+    (v.dispatchedAt === undefined || timestamp(v.dispatchedAt)) && (v.trace === undefined || validTrace(v.trace));
+}
+
+type StoredRow = { version: number; saved_at: number; payload: string };
+/** Bounded viewer-only store. Replacement assigns a new SQLite sequence even for deletes.
+ * Row contents (including URLs and conversation text) share the relay's sealed config key. */
+export class WorkspaceStore {
+  private readonly db: DatabaseSync;
+  private readonly sealer: Sealer;
+  constructor(db: DatabaseSync, sealer: Sealer) {
+    this.db = db;
+    this.sealer = sealer;
+    db.exec(`CREATE TABLE IF NOT EXISTS assistant_workspace (
+      version INTEGER PRIMARY KEY AUTOINCREMENT, doc TEXT NOT NULL UNIQUE,
+      saved_at INTEGER NOT NULL, payload TEXT NOT NULL, size INTEGER NOT NULL
+    )`);
+  }
+
+  private unpack(row: StoredRow): WorkspaceRow {
+    const data = this.sealer.open(JSON.parse(row.payload));
+    if (data === undefined) throw new ConfigError(500, "internal", "无法读取加密的任务和来源数据");
+    return { ...JSON.parse(data), version: row.version, savedAt: row.saved_at };
+  }
+
+  page(after: number): WorkspacePage {
+    if (!timestamp(after)) throw new ConfigError(400, "bad_request", "无效同步版本");
+    const rows: WorkspaceRow[] = [];
+    let bytes = 0;
+    const stmt = this.db.prepare("SELECT version, saved_at, payload, size FROM assistant_workspace WHERE version > ? ORDER BY version LIMIT ?");
+    for (const row of stmt.iterate(after, WORKSPACE_LIMITS.pageRows + 1)) {
+      bytes += Number(row.size);
+      if (bytes > WORKSPACE_LIMITS.pageBytes || rows.length === WORKSPACE_LIMITS.pageRows) return { rows, more: true };
+      rows.push(this.unpack(row as StoredRow));
+    }
+    return { rows, more: false };
+  }
+
+  write(input: unknown): { receipt: WorkspaceReceipt; changed: boolean } {
+    if (!validChange(input)) throw new ConfigError(400, "bad_request", "无效的任务或来源数据");
+    const { base, ...doc } = input;
+    const key = this.sealer.hmacSha256(`${input.kind}:${input.id}`);
+    const json = JSON.stringify(doc);
+    const size = Buffer.byteLength(json);
+    if (size > WORKSPACE_LIMITS.bytes) throw new ConfigError(413, "bad_request", "单条记录过大");
+    this.db.exec("BEGIN IMMEDIATE");
+    try {
+      const current = this.db.prepare("SELECT version, saved_at, payload, size FROM assistant_workspace WHERE doc = ?").get(key);
+      const existing = current ? this.unpack(current as StoredRow) : null;
+      if (existing?.mutation === doc.mutation || (existing?.version ?? 0) !== base) {
+        this.db.exec("COMMIT");
+        if (existing && existing.mutation === doc.mutation && JSON.stringify(existing.value) === JSON.stringify(doc.value)) {
+          return { receipt: { saved: true, row: existing }, changed: false };
+        }
+        return { receipt: { saved: false, row: existing }, changed: false };
+      }
+      const savedAt = Date.now();
+      const result = this.db.prepare("INSERT OR REPLACE INTO assistant_workspace (doc, saved_at, payload, size) VALUES (?, ?, ?, ?)")
+        .run(key, savedAt, JSON.stringify(this.sealer.seal(json)), size);
+      this.db.exec("COMMIT");
+      return { receipt: { saved: true, row: { ...doc, version: Number(result.lastInsertRowid), savedAt } }, changed: true };
+    } catch (error) {
+      this.db.exec("ROLLBACK");
+      throw error;
+    }
+  }
+}

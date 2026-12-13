@@ -1,3 +1,5 @@
+import { WorkspaceStore } from "./assistant/workspace.ts";
+import type { Sealer } from "./assistant/configstore.ts";
 import { DatabaseSync } from "node:sqlite";
 import { createHash, randomBytes, randomInt, randomUUID } from "node:crypto";
 import type { Device, DeviceKind } from "@herdr-pocket/protocol";
@@ -143,6 +145,10 @@ export class Store {
       CREATE INDEX IF NOT EXISTS devices_identity_pub ON devices (identity_pubkey);
       CREATE INDEX IF NOT EXISTS devices_passkey_cred ON devices (passkey_cred_id);
     `);
+  }
+
+  workspace(sealer: Sealer): WorkspaceStore {
+    return new WorkspaceStore(this.db, sealer);
   }
 
   // Settings changed at run time (e.g. from the app): one JSON value per key.
