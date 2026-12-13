@@ -7575,3 +7575,4 @@ export * from "./harnesses/index.ts";
 export * from "./turnTelemetry.ts";
 
 export * from "./assistantWorkspace.ts";
+export * from "./toolUpdateClient.ts";

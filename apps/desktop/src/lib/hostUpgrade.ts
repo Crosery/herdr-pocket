@@ -1,4 +1,8 @@
-import { compareVersions, type Device, type HostToolId, type ToolUpdateJobSnapshot } from "@herdr-pocket/protocol";
+import {
+  compareVersions, runToolUpdate, supportsGuardedUpdates, TOOL_UPDATE_TIMEOUT_MS,
+  type Device, type GuardedUpdateMode, type HostToolId, type HostTools,
+  type ToolUpdateJobSnapshot, type ToolUpdateOutcome, type ToolUpdateRpc,
+} from "@herdr-pocket/protocol";
 import { appVersion, isTauri } from "./bridge";
 import { clientConfigStore } from "./config";
 import { localHostIdStore } from "./fonts";
@@ -6,7 +10,7 @@ import { logger } from "./log";
 import { rpcCall } from "./relay";
 import { createStore, liveStore } from "./store";
 
-export type HostUpgradePhase = "starting" | "running" | "restarting" | "done" | "failed";
+export type HostUpgradePhase = "starting" | "running" | "restarting" | "done" | "failed" | "deferred";
 
 export interface HostUpgradeEntry {
   hostId: string;
@@ -20,6 +24,9 @@ export interface HostUpgradeEntry {
   sawOffline: boolean;
   reconnectedOldAt?: number;
   jobId?: string;
+  /** The shared job tracker owns these entries. A relay snapshot cannot confirm a guarded install. */
+  guarded?: boolean;
+  handoffId?: string;
 }
 
 export interface HostUpgradeState {
@@ -28,7 +35,7 @@ export interface HostUpgradeState {
   tick: number;
 }
 
-export const HOST_UPGRADE_TIMEOUT_MS = 180_000;
+export const HOST_UPGRADE_TIMEOUT_MS = TOOL_UPDATE_TIMEOUT_MS;
 const RECONNECT_SAME_VERSION_GRACE_MS = 12_000;
 const DONE_BANNER_LINGER_MS = 8_000;
 
@@ -58,7 +65,7 @@ export function evaluateHostUpgradeDevice(
   device: Pick<Device, "online" | "version"> | undefined,
   now: number,
 ): HostUpgradeEvaluation | null {
-  if (!isHostUpgradeActive(entry)) return null;
+  if (!isHostUpgradeActive(entry) || entry.guarded || entry.phase === "starting") return null;
 
   const fromBare = bareVersion(entry.fromVersion);
   const targetBare = bareVersion(entry.targetVersion);
@@ -124,6 +131,7 @@ export function evaluateHostUpgradeDevice(
   return null;
 }
 
+const trackedHosts = new Map<string, AbortController>();
 const pollTimers = new Map<string, ReturnType<typeof setInterval>>();
 const doneClearTimers = new Map<string, ReturnType<typeof setTimeout>>();
 const toastCallbacks = new Map<string, (text: string, isError?: boolean) => void>();
@@ -250,7 +258,13 @@ function applySnapshot(hostId: string, snap: ToolUpdateJobSnapshot): void {
 }
 
 export function dismissHostUpgrade(hostId: string): void {
+  trackedHosts.get(hostId)?.abort();
+  trackedHosts.delete(hostId);
   stopPoll(hostId);
+  const timer = doneClearTimers.get(hostId);
+  if (timer !== undefined) clearTimeout(timer);
+  doneClearTimers.delete(hostId);
+  toastCallbacks.delete(hostId);
   patchEntry(hostId, null);
 }
 
@@ -266,19 +280,26 @@ export async function startHostdUpgrade(
     fromVersion?: string;
     targetVersion?: string;
     mode?: "automatic";
+    tools?: HostTools;
     onToast?: (text: string, isError?: boolean) => void;
   } = {},
 ): Promise<void> {
-  if (opts.onToast) toastCallbacks.set(hostId, opts.onToast);
   const existing = hostUpgradeStore.get().byHost[hostId];
   if (isHostUpgradeActive(existing)) return;
-
+  if (opts.onToast) toastCallbacks.set(hostId, opts.onToast);
+  else toastCallbacks.delete(hostId);
+  const { signal } = link;
+  if (opts.mode === "automatic") {
+    if (!opts.tools?.guard?.autoInstall || localUpgradeCandidate({})?.hostId !== hostId) return;
+    await trackUpdate({ hostId, hostName, ...opts, targets: ["hostd"] }, {}, signal, opts.mode);
+    return;
+  }
   const liveDev = liveStore.get().devices[hostId];
   const fromVersion = bareVersion(opts.fromVersion || liveDev?.version) || undefined;
   const targetVersion = bareVersion(opts.targetVersion) || undefined;
   const now = Date.now();
 
-  patchEntry(hostId, {
+  const start: HostUpgradeEntry = {
     hostId,
     hostName,
     phase: "starting",
@@ -288,16 +309,18 @@ export async function startHostdUpgrade(
     startedAt: now,
     updatedAt: now,
     sawOffline: false,
-  });
+  };
+  patchEntry(hostId, start);
 
   try {
     // Use a short initial waitMs (3s) so tracked hostd returns promptly with `running: true`
     // and we can stream live `tools.updateStatus` progress updates instead of blocking the RPC.
-    const snap = await rpcCall(hostId, "tools.update", {
-      targets: ["hostd"],
-      waitMs: 3_000,
-      ...(opts.mode ? { mode: opts.mode } : {}),
-    }, 20_000);
+    const snap = await rpcCall(hostId, "tools.update", { targets: ["hostd"], waitMs: 3_000 }, 20_000);
+    if (signal.aborted || hostUpgradeStore.get().byHost[hostId] !== start) return;
+    if (snap.handoffId || snap.completed.some((item) => item.id === "hostd" && item.handoffId)) {
+      await trackUpdate({ hostId, hostName, targets: ["hostd"], fromVersion, targetVersion }, {}, signal, undefined, snap);
+      return;
+    }
     applySnapshot(hostId, snap);
 
     const after = hostUpgradeStore.get().byHost[hostId];
@@ -316,6 +339,7 @@ export async function startHostdUpgrade(
       inFlight = true;
       void rpcCall(hostId, "tools.updateStatus", { jobId: snap.jobId }, 8_000)
         .then((next) => {
+          if (signal.aborted || hostUpgradeStore.get().byHost[hostId] !== latest) return;
           consecutiveErrors = 0;
           if (!next) {
             // Daemon restarted cleanly before we polled completion: move to restarting watcher.
@@ -332,6 +356,7 @@ export async function startHostdUpgrade(
           applySnapshot(hostId, next);
         })
         .catch(() => {
+          if (signal.aborted || hostUpgradeStore.get().byHost[hostId] !== latest) return;
           consecutiveErrors += 1;
           const dev = liveStore.get().devices[hostId];
           if (!dev?.online || consecutiveErrors >= 3) {
@@ -352,6 +377,7 @@ export async function startHostdUpgrade(
     }, 1_200);
     pollTimers.set(hostId, timer);
   } catch (err) {
+    if (signal.aborted || hostUpgradeStore.get().byHost[hostId] !== start) return;
     stopPoll(hostId);
     const raw = (err as Error)?.message || "升级请求失败";
     const msg = /unsupported|unknown/i.test(raw)
@@ -370,6 +396,211 @@ export async function startHostdUpgrade(
     });
     emitToast(hostId, `${hostName} 升级 hostd 失败：${msg}`, true);
   }
+}
+
+export interface FleetUpdateEntry {
+  hostId: string;
+  hostName: string;
+  tools?: HostTools | null;
+  targets: readonly HostToolId[];
+  fromVersion?: string;
+  targetVersion?: string;
+}
+
+export interface FleetUpdateResult extends Omit<ToolUpdateOutcome, "status"> {
+  hostId: string;
+  status: ToolUpdateOutcome["status"] | "paused";
+}
+
+export interface FleetUpdateOptions {
+  rpc?: ToolUpdateRpc;
+  now?: () => number;
+  sleep?: (ms: number) => Promise<void>;
+  onResult?: (result: FleetUpdateResult) => void;
+  onProgress?: (hostId: string, snapshot: ToolUpdateJobSnapshot, restarting: boolean) => void;
+}
+
+export const fleetUpdateStore = createStore<{ running: boolean; results: FleetUpdateResult[] }>({
+  running: false,
+  results: [],
+});
+// The first verified machine is the canary. Limit the blast radius of each subsequent wave.
+const FLEET_BATCH_SIZE = 3;
+let link = new AbortController();
+let currentFleet: { key: string; promise: Promise<FleetUpdateResult[]> } | undefined;
+
+function publishFleetEvent(callback: () => void) {
+  try {
+    callback();
+  } catch (error) {
+    logger.warn("update", `update observer failed: ${(error as Error)?.message}`);
+  }
+}
+
+async function trackUpdate(
+  entry: FleetUpdateEntry,
+  opts: FleetUpdateOptions,
+  signal: AbortSignal,
+  mode?: GuardedUpdateMode,
+  initial?: ToolUpdateJobSnapshot,
+): Promise<FleetUpdateResult> {
+  const { hostId, hostName, targets } = entry;
+  const trackHost = targets.includes("hostd");
+  const fromVersion = bareVersion(entry.fromVersion);
+  const targetVersion = bareVersion(entry.targetVersion);
+  const startedAt = Date.now();
+  if (trackHost && !initial && isHostUpgradeActive(hostUpgradeStore.get().byHost[hostId])) {
+    return { hostId, status: "deferred", message: "后台已有更新任务，请等待核验结果" };
+  }
+  if (signal.aborted) return { hostId, status: "paused", message: "连接已更改，未下发更新" };
+  const controller = new AbortController();
+  const stop = () => controller.abort();
+  signal.addEventListener("abort", stop, { once: true });
+  if (trackHost) {
+    trackedHosts.set(hostId, controller);
+    patchEntry(hostId, {
+      hostId,
+      hostName,
+      fromVersion,
+      targetVersion,
+      guarded: true,
+      phase: "starting",
+      message: "正在核验更新能力…",
+      startedAt,
+      updatedAt: startedAt,
+      sawOffline: false,
+    });
+  }
+  const outcome = await runToolUpdate({
+    hostId,
+    targets,
+    mode,
+    tools: entry.tools ?? undefined,
+    fromVersion,
+    targetVersion,
+    initial,
+    signal: controller.signal,
+    now: opts.now,
+    sleep: opts.sleep,
+    rpc: opts.rpc ?? rpcCall,
+    onProgress(snapshot, restarting) {
+      if (controller.signal.aborted) return;
+      const current = hostUpgradeStore.get().byHost[hostId];
+      if (trackHost && current?.guarded) {
+        const item = snapshot.completed.find((c) => c.id === "hostd");
+        patchEntry(hostId, {
+          ...current,
+          phase: restarting ? "restarting" : "running",
+          jobId: snapshot.jobId,
+          handoffId: snapshot.handoffId ?? item?.handoffId,
+          updatedAt: Date.now(),
+          targetVersion: bareVersion(item?.toVersion) || targetVersion,
+          message: restarting ? "等待后台重启并通过健康检查…" : snapshot.currentMessage || "正在更新组件…",
+        });
+      }
+      publishFleetEvent(() => opts.onProgress?.(hostId, snapshot, restarting));
+    },
+  });
+  signal.removeEventListener("abort", stop);
+  const current = hostUpgradeStore.get().byHost[hostId];
+  if (trackedHosts.get(hostId) === controller) trackedHosts.delete(hostId);
+  if (!controller.signal.aborted && trackHost && current?.guarded) {
+    const phase = outcome.status === "completed" ? "done" : outcome.status === "deferred" ? "deferred" : "failed";
+    const updatedAt = Date.now();
+    patchEntry(hostId, {
+      ...current,
+      phase,
+      updatedAt,
+      message: outcome.message,
+      handoffId: outcome.receipt?.id ?? outcome.snapshot?.handoffId,
+      jobId: outcome.snapshot?.jobId,
+      targetVersion: outcome.receipt?.toVersion ?? current.targetVersion,
+    });
+    if (phase === "done") scheduleDoneClear(hostId, updatedAt);
+    if (mode !== "fleet") emitToast(hostId, `${hostName}：${outcome.message}`, phase === "failed");
+  }
+  return { hostId, ...outcome };
+}
+
+/** One guarded job per computer, including hostd last. No speculative writes to old hosts. */
+export function dispatchFleetUpdates(
+  entries: readonly FleetUpdateEntry[],
+  opts: FleetUpdateOptions = {},
+): Promise<FleetUpdateResult[]> {
+  const unique = new Map<string, FleetUpdateEntry>();
+  for (const entry of entries) {
+    const previous = unique.get(entry.hostId);
+    unique.set(entry.hostId, {
+      ...entry,
+      targets: [...new Set([...(previous?.targets ?? []), ...entry.targets])],
+    });
+  }
+  const hosts = [...unique.values()];
+  const key = JSON.stringify(
+    hosts
+      .map(({ hostId, targets, fromVersion, targetVersion }) => [
+        hostId,
+        [...targets].sort(),
+        fromVersion,
+        targetVersion,
+      ])
+      .sort(([a], [b]) => String(a).localeCompare(String(b))),
+  );
+  if (currentFleet) {
+    if (currentFleet.key === key) return currentFleet.promise;
+    return Promise.resolve(hosts.map(({ hostId }) => ({ hostId, status: "paused", message: "已有批量更新正在执行" })));
+  }
+  const { signal } = link;
+  const run = async (): Promise<FleetUpdateResult[]> => {
+    const results = new Map<string, FleetUpdateResult>();
+    const record = (result: FleetUpdateResult) => {
+      results.set(result.hostId, result);
+      if (signal.aborted) return;
+      fleetUpdateStore.set({ running: true, results: [...results.values()] });
+      publishFleetEvent(() => opts.onResult?.(result));
+    };
+    const ready: FleetUpdateEntry[] = [];
+    for (const host of hosts) {
+      if (!supportsGuardedUpdates(host.tools)) {
+        record({ hostId: host.hostId, status: "unsupported", message: "请先在该电脑手动升级后台服务" });
+      } else ready.push(host);
+    }
+    let verified = false;
+    let failed = false;
+    for (let pos = 0; pos < ready.length; ) {
+      if (failed || signal.aborted) {
+        for (const { hostId } of ready.slice(pos)) {
+          record({
+            hostId,
+            status: "paused",
+            message: signal.aborted ? "连接已更改，未下发更新" : "前一批更新未通过，已暂停",
+          });
+        }
+        break;
+      }
+      const batch = ready.slice(pos, pos + (verified ? FLEET_BATCH_SIZE : 1));
+      pos += batch.length;
+      await Promise.all(
+        batch.map(async (host) => {
+          const result = await trackUpdate(host, opts, signal, "fleet");
+          if (result.status === "completed") verified = true;
+          if (result.status === "failed") failed = true;
+          record(result);
+        }),
+      );
+    }
+    return hosts.map(({ hostId }) => results.get(hostId)!);
+  };
+  const promise = Promise.resolve()
+    .then(run)
+    .finally(() => {
+      if (currentFleet?.promise !== promise) return;
+      currentFleet = undefined;
+      fleetUpdateStore.set((state) => ({ ...state, running: false }));
+    });
+  currentFleet = { key, promise };
+  fleetUpdateStore.set({ running: true, results: [] });
+  return promise;
 }
 
 export type NonHostdToolId = Exclude<HostToolId, "hostd">;
@@ -441,6 +672,11 @@ const coUpgrades = new Map<string, symbol>();
 /** Clears the Desktop <-> co-located hostd co-upgrade deduplication set (called on link teardown / tests). */
 export function resetLocalHostCoUpgradeDedup(): void {
   coUpgrades.clear();
+  link.abort();
+  link = new AbortController();
+  currentFleet = undefined;
+  fleetUpdateStore.set({ running: false, results: [] });
+  for (const hostId of Object.keys(hostUpgradeStore.get().byHost)) dismissHostUpgrade(hostId);
 }
 
 export interface LocalHostCoUpgradeOptions {
@@ -488,6 +724,7 @@ export function maybeAutoUpgradeLocalHost(opts: LocalHostCoUpgradeOptions = {}):
       fromVersion,
       targetVersion: targetVer,
       mode: "automatic",
+      tools: info.tools,
     });
   }).catch((err) => {
     logger.warn("update", `local hostd co-upgrade skipped: ${(err as Error).message}`);
