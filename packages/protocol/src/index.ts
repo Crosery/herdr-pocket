@@ -4968,6 +4968,7 @@ export interface ClientConfig {
     swarmHiveView: boolean;
     dshTuiAdapter: boolean;
     chatTurnRail: boolean;
+    spaceGroups: boolean;
   };
 }
 
@@ -5110,6 +5111,14 @@ export const CLIENT_CONFIG_KEYS: readonly ConfigKeySpec[] = [
     usedBy: ["desktop"],
     label: "DeepSeek 风格悬浮轮次刻度导航",
     doc: "Experimental (on by default): show a right-edge clickable turn navigation rail with single-turn hover previews inside desktop chat panes.",
+  },
+  {
+    key: "experimental.spaceGroups",
+    type: "boolean",
+    default: false,
+    usedBy: ["desktop"],
+    label: "空间组合（多空间分组）",
+    doc: "Experimental (off by default): allow combining multiple related spaces into a named space group with custom presentation and drag-to-group organization.",
   },
 ];
 

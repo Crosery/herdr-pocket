@@ -133,8 +133,8 @@ const AGENT_WORKFLOW_PLUGINS: ReadonlyArray<{
 }> = [
   {
     id: "hrp-task-bridge",
-    title: "HRP 日历任务桥接",
-    about: "支持从日历看板一键通过 HRP 派发任务，以及小羊助理 /task 快捷入板",
+    title: "HRP 任务协同桥接",
+    about: "支持从任务详情一键通过 HRP 派发执行，以及小羊助理 /task 快捷入单",
     icon: Sparkles,
     defaultOn: true,
   },
@@ -932,33 +932,134 @@ export function PluginsPane({ embedded = false, initialTab = "all" }: { embedded
         </div>
       </div>
 
+      {showPlugins && tab === "all" ? (
+        <section className="ext-mkt-sec">
+          <div className="ext-sec-row">
+            <SetHeading>能力插件</SetHeading>
+            <button type="button" className="ext-sec-more" onClick={() => setTab("plugins")}>
+              <span>查看全部</span>
+              <ArrowRight size={12} />
+            </button>
+          </div>
+          {downloadablePlugins.length === 0 ? (
+            <div className="faint" style={{ fontSize: "calc(12.5px * var(--ts, 1))", padding: "6px 0" }}>
+              {loadingCatalog ? "加载中…" : "无匹配插件"}
+            </div>
+          ) : (
+            <div className="ext-unified-grid" role="list">
+              {downloadablePlugins.slice(0, 6).map((item) => {
+                const isAiBrowser = isAiBrowserPlugin(item);
+                const isComputerUse = isComputerUsePlugin(item);
+                const Icon = isComputerUse ? Monitor : PLUGIN_ICONS[item.icon] ?? Blocks;
+                const busy = busyIds.has(item.id);
+                const catLabel = isAiBrowser ? "浏览器" : CATEGORY_LABELS[item.category];
+                const statusBadge = resolvePluginCardStatusBadge(item, { cefStatus, cuStatus });
+                return (
+                  <article key={item.id} role="listitem" className={`ts-card is-unified${item.installed ? " is-active" : ""}`}>
+                    <div className="ts-uni-top">
+                      <span className="ext-plugin-icon is-uni" aria-hidden="true">
+                        <Icon size={17} />
+                      </span>
+                      <div className="ts-uni-meta">
+                        <div className="ts-card-title">
+                          <span className="truncate" title={item.nameZh}>{item.nameZh}</span>
+                          <span className="ts-ver mono faint">v{item.version}</span>
+                        </div>
+                        <div className="ts-uni-sub truncate">{catLabel}{statusBadge ? ` · ${statusBadge.label}` : ""}</div>
+                      </div>
+                    </div>
+                    <div className="ts-card-desc faint" title={item.descriptionZh}>{item.descriptionZh}</div>
+                    <div className="ts-uni-foot">
+                      <div className="ts-card-badges">
+                        <PocketBadge tone={item.category === "commands" ? "lav" : "sky"}>{catLabel}</PocketBadge>
+                        {statusBadge ? <PocketBadge tone={statusBadge.tone}>{statusBadge.label}</PocketBadge> : null}
+                      </div>
+                      <div className="ts-card-actions">
+                        {item.installed ? (
+                          <>
+                            <PocketSwitch
+                              checked={item.enabled}
+                              disabled={busy}
+                              label={item.nameZh}
+                              onCheckedChange={(v) => void handleTogglePlugin(item, v)}
+                            />
+                            <PocketButton
+                              size="sm"
+                              variant="ghost"
+                              onClick={() => {
+                                if (isComputerUse) setCuModalOpen(true);
+                                else if (isAiBrowser) setCliModalOpen(true);
+                                else setTab("plugins");
+                              }}
+                            >
+                              详情
+                            </PocketButton>
+                          </>
+                        ) : (
+                          <PocketButton size="sm" variant="primary" disabled={busy} onClick={() => void handleInstallPlugin(item)}>
+                            <Download size={12} />
+                            {busy ? "安装中…" : "安装"}
+                          </PocketButton>
+                        )}
+                      </div>
+                    </div>
+                  </article>
+                );
+              })}
+            </div>
+          )}
+        </section>
+      ) : null}
+
       {showThemes ? (
-        <>
-          {showSectionTitles ? <SetHeading>主题</SetHeading> : null}
+        <section className="ext-mkt-sec">
+          {showSectionTitles ? (
+            <div className="ext-sec-row">
+              <SetHeading>配色主题</SetHeading>
+              {tab === "all" ? (
+                <button type="button" className="ext-sec-more" onClick={() => setTab("themes")}>
+                  <span>全部主题</span>
+                  <ArrowRight size={12} />
+                </button>
+              ) : null}
+            </div>
+          ) : null}
           <ThemeStorePanel
             hideActiveRow
             hideToolbar
             hideSources
             externalQuery={query}
             externalFilter={tab === "installed" ? "installed" : "all"}
+            maxItems={tab === "all" ? 6 : undefined}
           />
-        </>
+        </section>
       ) : null}
 
       {showIconThemes ? (
-        <>
-          {showSectionTitles ? <SetHeading>文件图标主题</SetHeading> : null}
+        <section className="ext-mkt-sec">
+          {showSectionTitles ? (
+            <div className="ext-sec-row">
+              <SetHeading>文件图标主题</SetHeading>
+              {tab === "all" ? (
+                <button type="button" className="ext-sec-more" onClick={() => setTab("icon-themes")}>
+                  <span>全部图标</span>
+                  <ArrowRight size={12} />
+                </button>
+              ) : null}
+            </div>
+          ) : null}
           <FileIconThemeStorePanel
             hideActiveRow
             hideToolbar
             hideSources
             externalQuery={query}
             externalFilter={tab === "installed" ? "installed" : "all"}
+            maxItems={tab === "all" ? 4 : undefined}
           />
-        </>
+        </section>
       ) : null}
 
-      {showPlugins ? (
+      {showPlugins && tab !== "all" ? (
         <>
           {showSectionTitles ? <SetHeading>插件</SetHeading> : null}
           {downloadablePlugins.length === 0 ? (

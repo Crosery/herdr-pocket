@@ -13,13 +13,13 @@ import {
 import { assistantConfigStore, loadAssistantConfig, saveAssistantConfig, saveAssistantPrompt } from "../../lib/assistant";
 import { SOTA_VOICE_PRESETS, matchVoicePresetId } from "../../lib/voicePresets";
 import { ModelsSection } from "./ModelsSection";
-import { ProvidersSection, ResetSection } from "./ProvidersSection";
+import { ProviderMasterDetailWorkbench } from "./ProvidersSection";
 import "../../styles/models.css";
 
 export type AssistantTab = "models" | "voice" | "prompts";
 
 const TABS: Array<{ id: AssistantTab; label: string }> = [
-  { id: "models", label: "文字模型" },
+  { id: "models", label: "服务商与模型" },
   { id: "voice", label: "名字与语音" },
   { id: "prompts", label: "提示词" },
 ];
@@ -123,11 +123,7 @@ export function AssistantSettings({ subTab, onSubTab }: { subTab: AssistantTab; 
 
         {subTab === "models" ? (
           cfg ? (
-            <div className="mm-stack">
-              <ModelsSection cfg={cfg} />
-              <ProvidersSection cfg={cfg} />
-              <ResetSection cfg={cfg} />
-            </div>
+            <ProviderMasterDetailWorkbench cfg={cfg} queuePanel={<ModelsSection cfg={cfg} />} />
           ) : (
             <div className="mm-card mm-empty">
               <strong>{loading ? "正在读取小羊的设置…" : "暂未加载到小羊配置"}</strong>

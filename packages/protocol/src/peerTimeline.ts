@@ -27,12 +27,15 @@ export interface ParsedHcPeerEnvelope {
   text: string;
 }
 
-const HC_PEER_ENVELOPE_RE = /^<hc\b[^>]*\bfrom=(?:"([^"\s<>]+)"|'([^'\s<>]+)')[^>]*>([\s\S]*?)<\/hc>$/;
+const HC_PEER_ENVELOPE_RE = /^<hc\s+from=(?:"([A-Za-z0-9_.:/-]{1,80})"|'([A-Za-z0-9_.:/-]{1,80})')>([\s\S]+)<\/hc>$/;
+const HC_STRICT_LOCAL_ID_RE = /^[a-z][a-z0-9_-]{1,23}$/i;
+const HC_STRICT_CANONICAL_ID_RE = /^[a-z0-9_-]{2,64}\/hc:[a-z0-9_-]{1,32}$/i;
 
 /**
  * Parses a cross-pane agent message wrapped by `herdr-core send` (`<hc from="t4jk">...</hc>`).
- * Strictly requires the entire trimmed message to be wrapped in the outer `<hc ...>...</hc>` tag
- * so ordinary prose mentioning `<hc>` inside a prompt is never misclassified.
+ * Strictly requires the entire trimmed message to be wrapped in the exact CLI `<hc from="...">...</hc>`
+ * envelope with a valid agent identifier and no nested closing tag, so ordinary user input or prose
+ * mentioning `<hc>` syntax is never misclassified as a peer message.
  */
 export function parseHcPeerEnvelope(raw: string): ParsedHcPeerEnvelope | null {
   if (typeof raw !== "string") return null;
@@ -43,6 +46,8 @@ export function parseHcPeerEnvelope(raw: string): ParsedHcPeerEnvelope | null {
   const from = (match[1] ?? match[2] ?? "").trim();
   const body = (match[3] ?? "").trim();
   if (!from || !body) return null;
+  if (body.includes("</hc>")) return null;
+  if (!HC_STRICT_LOCAL_ID_RE.test(from) && !HC_STRICT_CANONICAL_ID_RE.test(from)) return null;
   return { from, text: body };
 }
 

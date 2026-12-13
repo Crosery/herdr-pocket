@@ -1,0 +1,213 @@
+import { createStore } from "./store";
+
+export type SpaceGroupVisualStyle = "stack" | "badge" | "folder";
+
+export interface SpaceGroup {
+  id: string;
+  /** Group display name; auto-generated from the first two space names on creation, freely renameable. */
+  name: string;
+  /** Whether the user explicitly renamed the group (false = auto-derived from member space names). */
+  customNamed: boolean;
+  /** Ordered list of space keys (`${deviceId}/${spaceId}`) belonging to this group. */
+  spaceKeys: string[];
+  /** Visual presentation style derived or customized for the group. */
+  style: SpaceGroupVisualStyle;
+  /** Optional accent hue token ("pink" | "sky" | "mint" | "lav" | "amber"). */
+  accent?: "pink" | "sky" | "mint" | "lav" | "amber";
+  /** Whether member spaces are currently expanded in the sidebar. */
+  expanded: boolean;
+  createdAt: number;
+}
+
+export interface SpaceGroupsState {
+  groups: SpaceGroup[];
+}
+
+const STORAGE_KEY = "herdr-pocket-space-groups-v1";
+
+function safeRead(): SpaceGroupsState {
+  try {
+    if (typeof localStorage === "undefined") return { groups: [] };
+    const raw = localStorage.getItem(STORAGE_KEY);
+    if (!raw) return { groups: [] };
+    const parsed = JSON.parse(raw) as Partial<SpaceGroupsState>;
+    return {
+      groups: Array.isArray(parsed.groups)
+        ? parsed.groups.filter((g) => g && typeof g.id === "string" && Array.isArray(g.spaceKeys) && g.spaceKeys.length >= 2)
+        : [],
+    };
+  } catch {
+    return { groups: [] };
+  }
+}
+
+function safeWrite(state: SpaceGroupsState): void {
+  try {
+    if (typeof localStorage === "undefined") return;
+    localStorage.setItem(STORAGE_KEY, JSON.stringify(state));
+  } catch {
+    // ignore storage errors
+  }
+}
+
+export const spaceGroupsStore = createStore<SpaceGroupsState>(safeRead());
+
+function commit(updater: (prev: SpaceGroupsState) => SpaceGroupsState): SpaceGroupsState {
+  const next = updater(spaceGroupsStore.get());
+  spaceGroupsStore.set(next);
+  safeWrite(next);
+  return next;
+}
+
+/**
+ * Generates the default combined name from constituent space titles:
+ * - 2 spaces: `"弹唱 · 有谱"`
+ * - 3+ spaces: `"弹唱 · 有谱 等 3 个"`
+ */
+export function buildDefaultSpaceGroupName(spaceNames: readonly string[]): string {
+  const clean = spaceNames.map((n) => n.trim()).filter(Boolean);
+  if (clean.length === 0) return "组合空间";
+  if (clean.length === 1) return clean[0]!;
+  if (clean.length === 2) return `${clean[0]} · ${clean[1]}`;
+  return `${clean[0]} · ${clean[1]} 等 ${clean.length} 个`;
+}
+
+/**
+ * Derives a tailored visual accent & presentation style hint from the group's name
+ * so renamed groups immediately reflect project semantics (e.g. music, AI, ops, web).
+ */
+export function inferSpaceGroupVisual(name: string): { accent: NonNullable<SpaceGroup["accent"]>; tag: string } {
+  const lower = name.toLowerCase();
+  if (/音|唱|谱|歌|music|audio|midi/.test(lower)) return { accent: "amber", tag: "音频" };
+  if (/ai|模型|研究|kaggle|ml|agent|llm/.test(lower)) return { accent: "lav", tag: "AI" };
+  if (/酒|店|餐|运维|服务|ops|prod|deploy/.test(lower)) return { accent: "mint", tag: "业务" };
+  if (/web|博客|极客|前端|ui|design/.test(lower)) return { accent: "sky", tag: "产品" };
+  return { accent: "pink", tag: "组合" };
+}
+
+export function findGroupForSpace(spaceKey: string, state = spaceGroupsStore.get()): SpaceGroup | null {
+  return state.groups.find((g) => g.spaceKeys.includes(spaceKey)) ?? null;
+}
+
+/**
+ * Combines two spaces (or merges a space into an existing group) cleanly.
+ * Guarantees each space belongs to at most one group.
+ */
+export function combineSpacesIntoGroup(
+  sourceKey: string,
+  targetKey: string,
+  nameLookup: (key: string) => string,
+): SpaceGroup | null {
+  if (!sourceKey || !targetKey || sourceKey === targetKey) return null;
+  let createdOrUpdated: SpaceGroup | null = null;
+  commit((prev) => {
+    const targetGroup = prev.groups.find((g) => g.spaceKeys.includes(targetKey));
+    const cleaned = prev.groups
+      .map((g) => {
+        if (targetGroup && g.id === targetGroup.id) return g;
+        const filtered = g.spaceKeys.filter((k) => k !== sourceKey);
+        return { ...g, spaceKeys: filtered };
+      })
+      .filter((g) => g.spaceKeys.length >= 2 || (targetGroup && g.id === targetGroup.id));
+
+    if (targetGroup) {
+      const nextKeys = targetGroup.spaceKeys.includes(sourceKey)
+        ? targetGroup.spaceKeys
+        : [...targetGroup.spaceKeys, sourceKey];
+      const nextName = targetGroup.customNamed
+        ? targetGroup.name
+        : buildDefaultSpaceGroupName(nextKeys.map(nameLookup));
+      const visual = inferSpaceGroupVisual(nextName);
+      const updated: SpaceGroup = {
+        ...targetGroup,
+        spaceKeys: nextKeys,
+        name: nextName,
+        accent: targetGroup.accent ?? visual.accent,
+        expanded: true,
+      };
+      createdOrUpdated = updated;
+      return {
+        groups: cleaned.map((g) => (g.id === targetGroup.id ? updated : g)),
+      };
+    }
+
+    const keys = [targetKey, sourceKey];
+    const autoName = buildDefaultSpaceGroupName(keys.map(nameLookup));
+    const visual = inferSpaceGroupVisual(autoName);
+    const fresh: SpaceGroup = {
+      id: `sg-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 6)}`,
+      name: autoName,
+      customNamed: false,
+      spaceKeys: keys,
+      style: "stack",
+      accent: visual.accent,
+      expanded: true,
+      createdAt: Date.now(),
+    };
+    createdOrUpdated = fresh;
+    return { groups: [fresh, ...cleaned] };
+  });
+  return createdOrUpdated;
+}
+
+export function renameSpaceGroup(
+  groupId: string,
+  nextName: string,
+  style?: SpaceGroupVisualStyle,
+): SpaceGroup | null {
+  const clean = nextName.trim();
+  if (!clean) return null;
+  let result: SpaceGroup | null = null;
+  commit((prev) => ({
+    groups: prev.groups.map((g) => {
+      if (g.id !== groupId) return g;
+      const visual = inferSpaceGroupVisual(clean);
+      const updated: SpaceGroup = {
+        ...g,
+        name: clean,
+        customNamed: true,
+        accent: visual.accent,
+        ...(style ? { style } : {}),
+      };
+      result = updated;
+      return updated;
+    }),
+  }));
+  return result;
+}
+
+export function toggleSpaceGroupExpanded(groupId: string): void {
+  commit((prev) => ({
+    groups: prev.groups.map((g) => (g.id === groupId ? { ...g, expanded: !g.expanded } : g)),
+  }));
+}
+
+export function removeSpaceFromGroup(
+  groupId: string,
+  spaceKey: string,
+  nameLookup?: (key: string) => string,
+): void {
+  commit((prev) => ({
+    groups: prev.groups
+      .map((g) => {
+        if (g.id !== groupId) return g;
+        const nextKeys = g.spaceKeys.filter((k) => k !== spaceKey);
+        const nextName =
+          !g.customNamed && nameLookup
+            ? buildDefaultSpaceGroupName(nextKeys.map(nameLookup))
+            : g.name;
+        return { ...g, spaceKeys: nextKeys, name: nextName };
+      })
+      .filter((g) => g.spaceKeys.length >= 2),
+  }));
+}
+
+export function ungroupSpaces(groupId: string): void {
+  commit((prev) => ({
+    groups: prev.groups.filter((g) => g.id !== groupId),
+  }));
+}
+
+export function resetSpaceGroupsForTest(groups: SpaceGroup[] = []): void {
+  spaceGroupsStore.set({ groups });
+}

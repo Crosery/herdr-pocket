@@ -9,9 +9,35 @@ export type TaskPriority = "p0" | "p1" | "p2";
 export type TaskSource = "manual" | "assistant" | "hrp" | "upstream";
 export type UpstreamFeedKind = "github-issues" | "github-releases" | "rss";
 
+export interface TaskSessionSnapshot {
+  agentKey: string;
+  title: string;
+  harness?: string;
+  deviceId?: string;
+  deviceName?: string;
+  spaceName?: string;
+  capturedAt: number;
+}
+
+export interface TaskTraceMessage {
+  id: string;
+  role: "user" | "assistant" | "hrp" | "result";
+  text: string;
+  ts: number;
+}
+
+export interface TaskExecutionTrace {
+  sessionSnapshot?: TaskSessionSnapshot;
+  messages: TaskTraceMessage[];
+  executionResult?: string;
+  cloudSyncedAt?: number;
+}
+
 export interface TaskCard {
   id: string;
   title: string;
+  /** Clear completion goal / acceptance criteria displayed inside the centered detail modal. */
+  goal?: string;
   notes?: string;
   /** `YYYY-MM-DD` calendar day key or `"backlog"` for unscheduled tasks. */
   dateKey: string;
@@ -24,6 +50,8 @@ export interface TaskCard {
   sourceRef?: string;
   sourceUrl?: string;
   dispatchedAt?: number;
+  /** Cloud-synced execution trace (messages, AI output, session snapshot preserved even after session exits). */
+  trace?: TaskExecutionTrace;
   createdAt: number;
   updatedAt: number;
 }
@@ -85,6 +113,41 @@ export function buildCalendarDayKeys(weekOffset = 0, anchorDate: Date = new Date
   return out;
 }
 
+export interface MonthGridCell {
+  dateKey: string;
+  day: number;
+  inMonth: boolean;
+  isToday: boolean;
+}
+
+/**
+ * Builds a Monday-first monthly calendar grid (5 or 6 full rows = 35 or 42 cells)
+ * for `(year, month0)` where `month0` is 0-indexed (0 = Jan .. 11 = Dec).
+ */
+export function buildMonthGridDays(
+  year: number,
+  month0: number,
+  todayKey: string = formatDateKey(),
+): MonthGridCell[] {
+  const firstOfMonth = new Date(year, month0, 1);
+  // Convert JS Sun=0..Sat=6 into Mon=0..Sun=6
+  const startOffset = (firstOfMonth.getDay() + 6) % 7;
+  const daysInMonth = new Date(year, month0 + 1, 0).getDate();
+  const totalCells = startOffset + daysInMonth > 35 ? 42 : 35;
+  const cells: MonthGridCell[] = [];
+  for (let i = 0; i < totalCells; i += 1) {
+    const dt = new Date(year, month0, 1 - startOffset + i);
+    const dateKey = formatDateKey(dt);
+    cells.push({
+      dateKey,
+      day: dt.getDate(),
+      inMonth: dt.getFullYear() === year && dt.getMonth() === month0,
+      isToday: dateKey === todayKey,
+    });
+  }
+  return cells;
+}
+
 const WEEKDAY_ZH = ["周日", "周一", "周二", "周三", "周四", "周五", "周六"] as const;
 
 export function formatDayColumnLabel(
@@ -119,6 +182,7 @@ function buildDemoSeed(): TaskBoardState {
       {
         id: "demo-task-1",
         title: "核对多端额度窗口与 API 花费隔离",
+        goal: "OAuth 订阅与 API Key 费用严格分离，同账号瞬态波动不丢失额度窗口",
         notes: "通过 HRP 通知后端与桌面端验证 OAuth 与 API Key 双视图",
         dateKey: today,
         status: "doing",
@@ -127,6 +191,21 @@ function buildDemoSeed(): TaskBoardState {
         assigneeLabel: "动态思考等级与模型变体",
         source: "hrp",
         dispatchedAt: now - 15 * 60_000,
+        trace: {
+          sessionSnapshot: {
+            agentKey: "dev-mac/hc:t6",
+            title: "动态思考等级与模型变体",
+            harness: "codex",
+            deviceId: "dev-mac",
+            deviceName: "MacBook",
+            capturedAt: now - 15 * 60_000,
+          },
+          messages: [
+            { id: "tm-1", role: "hrp", text: "已通过 HRP 派发并启动同账号额度保持与切号 0-stale 回归验证。", ts: now - 15 * 60_000 },
+          ],
+          executionResult: "已完成 21/21 切号实测，正在补充同账号瞬态保护回归用例。",
+          cloudSyncedAt: now - 5 * 60_000,
+        },
         createdAt: now - 45 * 60_000,
         updatedAt: now - 15 * 60_000,
       },
@@ -268,6 +347,7 @@ export function ensureDemoTaskSeedIfEmpty(): void {
 
 export function createTaskCard(input: {
   title: string;
+  goal?: string;
   notes?: string;
   dateKey?: string;
   status?: TaskStatus;
@@ -278,11 +358,13 @@ export function createTaskCard(input: {
   source?: TaskSource;
   sourceRef?: string;
   sourceUrl?: string;
+  trace?: TaskExecutionTrace;
 }): TaskCard {
   const now = Date.now();
   const card: TaskCard = {
     id: makeId("task"),
     title: input.title.trim(),
+    ...(input.goal?.trim() ? { goal: input.goal.trim() } : {}),
     ...(input.notes?.trim() ? { notes: input.notes.trim() } : {}),
     dateKey: input.dateKey || formatDateKey(now),
     status: input.status ?? "todo",
@@ -293,6 +375,7 @@ export function createTaskCard(input: {
     source: input.source ?? "manual",
     ...(input.sourceRef ? { sourceRef: input.sourceRef } : {}),
     ...(input.sourceUrl ? { sourceUrl: input.sourceUrl } : {}),
+    ...(input.trace ? { trace: input.trace } : {}),
     createdAt: now,
     updatedAt: now,
   };
@@ -342,12 +425,13 @@ export function buildTaskHrpDispatchMessage(task: TaskCard): string {
 /** Assigns a task card to an Agent and dispatches it immediately over HRP (`agent.operatorMessage`). */
 export async function assignAndDispatchTaskViaHrp(
   taskId: string,
-  agent: Pick<Agent, "key" | "deviceId" | "title" | "localId" | "sessionKey" | "programPid" | "sessionClearedAt">,
+  agent: Pick<Agent, "key" | "deviceId" | "title" | "localId" | "sessionKey" | "programPid" | "sessionClearedAt"> & { harness?: string; where?: string },
 ): Promise<{ ok: boolean; error?: string }> {
   const task = state.tasks.find((t) => t.id === taskId);
   if (!task) return { ok: false, error: "任务不存在" };
   const label = agent.title?.trim() || agent.localId || agent.key;
   const payload = buildTaskHrpDispatchMessage(task);
+  const now = Date.now();
 
   if (!isMockServer(settingsStore.get().server)) {
     try {
@@ -370,14 +454,57 @@ export async function assignAndDispatchTaskViaHrp(
     }
   }
 
+  const prevTrace = task.trace;
+  const nextTrace: TaskExecutionTrace = {
+    sessionSnapshot: {
+      agentKey: agent.key,
+      title: label,
+      ...(agent.harness ? { harness: agent.harness } : {}),
+      deviceId: agent.deviceId,
+      ...(agent.where ? { spaceName: agent.where } : {}),
+      capturedAt: now,
+    },
+    messages: [
+      ...(prevTrace?.messages ?? []),
+      { id: makeId("tm"), role: "hrp" as const, text: payload, ts: now },
+    ].slice(-20),
+    ...(prevTrace?.executionResult ? { executionResult: prevTrace.executionResult } : {}),
+    cloudSyncedAt: now,
+  };
+
   updateTaskCard(taskId, {
     assigneeAgentKey: agent.key,
     assigneeLabel: label,
     status: task.status === "todo" ? "doing" : task.status,
     source: task.source === "manual" ? "hrp" : task.source,
-    dispatchedAt: Date.now(),
+    dispatchedAt: now,
+    trace: nextTrace,
   });
   return { ok: true };
+}
+
+/** Appends a traceable message or AI execution result onto a task card so history survives session exit. */
+export function recordTaskExecutionResult(
+  taskId: string,
+  resultText: string,
+  opts?: { role?: TaskTraceMessage["role"]; messageText?: string },
+): TaskCard | null {
+  const task = state.tasks.find((t) => t.id === taskId);
+  if (!task) return null;
+  const now = Date.now();
+  const prev = task.trace;
+  const messages = [...(prev?.messages ?? [])];
+  if (opts?.messageText?.trim()) {
+    messages.push({ id: makeId("tm"), role: opts.role ?? "result", text: opts.messageText.trim(), ts: now });
+  }
+  return updateTaskCard(taskId, {
+    trace: {
+      ...(prev?.sessionSnapshot ? { sessionSnapshot: prev.sessionSnapshot } : {}),
+      messages: messages.slice(-20),
+      executionResult: resultText.trim() || prev?.executionResult,
+      cloudSyncedAt: now,
+    },
+  });
 }
 
 /** Quick helper used by Xiaoyang Assistant (or `/task` commands) to add a task directly to the Calendar Board. */

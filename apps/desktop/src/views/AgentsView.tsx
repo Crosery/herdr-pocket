@@ -6774,7 +6774,7 @@ export const AgentDetailPanel = memo(function AgentDetailPanel({
                       title={
                         autoResumeEnabled
                           ? "自动续跑已开启：遇到 429/5xx/断流等临时错误时自动退避续跑（最多 3 次）"
-                          : "点击动态开启自动续跑：遇到临时错误中断后自动续跑"
+                          : "点击开启自动续跑：遇到 429/5xx/断流等临时错误中断后自动继续执行"
                       }
                       onClick={() => {
                         const next = !autoResumeEnabled;
@@ -6783,8 +6783,23 @@ export const AgentDetailPanel = memo(function AgentDetailPanel({
                         toast(next ? "已开启自动续跑（临时错误自动恢复）" : "已关闭自动续跑");
                       }}
                     >
-                      <RefreshCw size={11.5} aria-hidden="true" />
-                      <span className="composer-auto-resume-label">自动续跑</span>
+                      <svg
+                        className="composer-auto-resume-ic"
+                        width="13"
+                        height="13"
+                        viewBox="0 0 16 16"
+                        fill="none"
+                        stroke="currentColor"
+                        strokeWidth="1.6"
+                        strokeLinecap="round"
+                        strokeLinejoin="round"
+                        aria-hidden="true"
+                      >
+                        <path d="M9.5 2.2 4.8 8.4h3.5L6.8 13.8l5.1-6.5H8.4L9.5 2.2Z" />
+                        <circle cx="13" cy="12.6" r="1.4" fill="currentColor" stroke="none" opacity={autoResumeEnabled ? "1" : "0.45"} />
+                      </svg>
+                      <span className="composer-auto-resume-full">自动续跑</span>
+                      <span className="composer-auto-resume-short" aria-hidden="true">续跑</span>
                     </button>
                   ) : null}
                 </>

@@ -1644,7 +1644,7 @@ export function openTasksTab(): void {
   const tab: TasksTab = {
     id,
     kind: "tasks",
-    title: "任务看板",
+    title: "任务",
     globalPinned: true,
   };
   set({

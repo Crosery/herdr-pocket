@@ -3135,6 +3135,18 @@ export function FileViewer({
                   <span>已同步</span>
                 </span>
               )}
+              <button
+                type="button"
+                className="file-head-btn"
+                data-testid="viewer-editor-copy-all"
+                title="异步复制全部文件内容（大文件不卡顿）"
+                onClick={() => {
+                  void copyToClipboard(draft).then((ok) => toast(ok ? "已复制全部源码" : "复制失败", !ok));
+                }}
+              >
+                <Copy size={11.5} />
+                <span>复制全文</span>
+              </button>
             </div>
             {viewerFindOpen ? (
               <div
@@ -3172,12 +3184,30 @@ export function FileViewer({
                 ref={editorRef}
                 className="viewer-editor mono"
                 value={draft}
+                wrap="off"
                 spellCheck={false}
                 autoCapitalize="off"
                 autoComplete="off"
                 autoCorrect="off"
                 aria-label={`编辑 ${tab.title || tab.path}`}
                 onChange={(ev) => setDraft(ev.target.value)}
+                onCopy={(ev) => {
+                  const el = ev.currentTarget;
+                  const start = el.selectionStart ?? 0;
+                  const end = el.selectionEnd ?? 0;
+                  const len = end - start;
+                  // Bypass WKWebView's synchronous attributed-string copy serialization on large text
+                  // selections (e.g. 200 KB HTML Cmd+A -> Cmd+C) which otherwise freezes the UI thread.
+                  if (len >= 4096) {
+                    ev.preventDefault();
+                    const slice = el.value.slice(start, end);
+                    try {
+                      ev.clipboardData.setData("text/plain", slice);
+                    } catch {
+                      void copyToClipboard(slice);
+                    }
+                  }
+                }}
                 onScroll={(ev) => {
                   if (editorGutterRef.current) {
                     editorGutterRef.current.scrollTop = ev.currentTarget.scrollTop;

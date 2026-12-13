@@ -689,6 +689,7 @@ export function SubagentCatalogTrigger({
                   overview={hiveOverview}
                   items={items}
                   activeSubKey={activeSubKey}
+                  defaultShowGraph
                   onSelectWorker={(s) => {
                     onSelectSub(s, baseTrail);
                     closeMenu();

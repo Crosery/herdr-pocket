@@ -108,19 +108,25 @@ function clampPipPos(x: number, y: number, w: number, h: number, parentW?: numbe
   };
 }
 
-function egoPhaseMeta(phase: EgoSpacePhase): { label: string; cls: string } {
+function egoPhaseMeta(phase: EgoSpacePhase): { label: string; shortLabel: string; cls: string } {
   switch (phase) {
     case "handoff":
-      return { label: "等你接管", cls: "is-handoff" };
+      return { label: "等你接管", shortLabel: "等你", cls: "is-handoff" };
     case "user":
-      return { label: "已移交", cls: "is-user" };
+      return { label: "已移交", shortLabel: "接管", cls: "is-user" };
     case "finished":
-      return { label: "已完成", cls: "is-idle" };
+      return { label: "已完成", shortLabel: "完成", cls: "is-idle" };
     case "idle":
-      return { label: "空间就绪", cls: "is-idle" };
+      return { label: "空间就绪", shortLabel: "就绪", cls: "is-idle" };
     default:
-      return { label: "AI 操作中", cls: "is-running" };
+      return { label: "AI 操作中", shortLabel: "AI", cls: "is-running" };
   }
+}
+
+function compactTransportLabel(kind: string): string {
+  if (kind === "local") return "直连";
+  if (kind === "lan-p2p" || kind === "vpn-p2p" || kind === "webrtc-p2p") return "P2P";
+  return "中继";
 }
 
 function portalIcon(item: Pick<PortalItem, "kind" | "egoSpace">) {
@@ -539,6 +545,7 @@ function PortalMiniCard({
   const canDirectControl = Boolean(allowDirectControlToggle && directControl && hasStreamFrame && !item.streamError && !needsMacScreenPerm);
   const transport = resolvePortalTransport(item.hostId, localHostId, frame);
   const p2pLabel = pipFps >= 2 && !heartbeat?.idle ? `${transport.label} · ${pipFps}fps` : transport.label;
+  const p2pShortLabel = compactTransportLabel(transport.kind);
   const egoSpace = item.egoSpace;
   const expandLabel = egoSpace?.pagePreview ? "放大预览 · 只读" : egoSpace && !canPreview ? "查看空间详情" : "放大进入交互操作";
   const egoPhase = egoSpace ? egoPhaseMeta(egoSpace.phase) : null;
@@ -636,18 +643,23 @@ function PortalMiniCard({
             <span className="session-portal-pip-title truncate" tabIndex={0}>{formatPortalDisplayTitle(item)}</span>
           </PocketTooltip>
           {egoPhase && !collapsed ? (
-            <span className={`session-portal-ego-phase ${egoPhase.cls}`}>{egoPhase.label}</span>
+            <span className={`session-portal-ego-phase ${egoPhase.cls}`} title={egoPhase.label} aria-label={egoPhase.label}>
+              <span className="session-portal-ego-dot" aria-hidden="true" />
+              <span>{egoPhase.shortLabel}</span>
+            </span>
           ) : null}
           {collapsed && stackCount > 1 ? (
             <span className="session-portal-pip-badge" title={`${stackCount} 个预览窗口`}>+{stackCount - 1}</span>
           ) : !collapsed && (!egoPhase || hasStreamFrame) ? (
-            <span className="session-portal-pip-badge">{p2pLabel}</span>
+            <span className={`session-portal-pip-badge${transport.isDirect ? " is-direct" : ""}`} title={p2pLabel}>
+              {p2pShortLabel}
+            </span>
           ) : null}
         </div>
         {onDockToTab && !collapsed ? (
           <PocketHintButton
             type="button"
-            className="session-portal-pip-btn"
+            className="session-portal-pip-btn is-subtle"
             tooltip="在标签页查看全部预览"
             aria-label="统一收入标签页"
             onClick={(e) => {
@@ -661,7 +673,7 @@ function PortalMiniCard({
         {openUrl && !collapsed ? (
           <PocketHintButton
             type="button"
-            className="session-portal-pip-btn"
+            className="session-portal-pip-btn is-subtle"
             tooltip="用内置浏览器打开网页"
             aria-label="在内置浏览器标签打开"
             onClick={(e) => {
@@ -690,7 +702,7 @@ function PortalMiniCard({
         {onTuckToHeader && !collapsed && !inDeckBack ? (
           <PocketHintButton
             type="button"
-            className="session-portal-pip-btn"
+            className="session-portal-pip-btn is-subtle"
             tooltip="收进顶栏"
             aria-label="收入顶栏（不遮挡）"
             data-testid="session-portal-tuck-btn"
@@ -721,7 +733,7 @@ function PortalMiniCard({
         {allowDirectControlToggle && !collapsed && !inDeckBack ? (
           <PocketHintButton
             type="button"
-            className={`session-portal-pip-btn${directControl ? " is-active" : ""}`}
+            className={`session-portal-pip-btn is-subtle${directControl ? " is-active" : ""}`}
             tooltip={directControl ? "关闭小窗直控" : "在小窗中直接操作"}
             aria-label={directControl ? "关闭小窗直控" : "开启小窗直控"}
             aria-pressed={directControl}
@@ -741,7 +753,7 @@ function PortalMiniCard({
             aria-label={expandLabel}
             onClick={() => onExpandPortal(item.id, item.hostId)}
           >
-            <Maximize2 size={13} />
+            <Maximize2 size={12} />
           </PocketIconButton>
         )}
         <PocketHintButton
@@ -1897,7 +1909,7 @@ export function SessionPortalPiP({
             onStartHeaderDrag={startMoveDrag}
             onToggleCollapse={() => setFolded(!collapsed)}
             onTuckToHeader={handleTuckToHeader}
-            onTuckAll={totalOverlays > 1 ? handleTuckAll : undefined}
+            onTuckAll={totalOverlays > 1 && !isMulti ? handleTuckAll : undefined}
             onDockToTab={dockAgentKey ? handleDockToTab : undefined}
             onExpandPortal={onExpandPortal}
             onClosePortal={(pid, hid) => void closePortalSurface(hid, pid)}

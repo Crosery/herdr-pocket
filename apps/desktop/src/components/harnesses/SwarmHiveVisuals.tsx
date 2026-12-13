@@ -45,13 +45,59 @@ const WORKER_STATUS_LABEL: Readonly<Record<string, string>> = {
   failed: "异常",
 };
 
-const MAX_GRAPH_WORKERS = 8;
+const MAX_GRAPH_WORKERS = 12;
 const SIDEBAR_SWARM_MAX_INLINE = 6;
+const GENERIC_WORKER_NAMES = new Set(["self", "agent", "subagent", "worker", "task", "default", "unnamed"]);
 
 function formatWorkerCost(costUsd?: number): string {
   if (typeof costUsd !== "number" || !Number.isFinite(costUsd) || costUsd <= 0) return "";
   if (costUsd >= 1) return `$${costUsd.toFixed(2)}`;
   return `$${costUsd.toFixed(3)}`;
+}
+
+/**
+ * Resolves a human-legible, non-duplicated worker display name.
+ * Fixes the Antigravity `self` subagent wall where 6 workers all reported `rosterName: "self"`
+ * while preserving genuine roster names like `ui-craft` or `watchdog` untouched.
+ */
+export function resolveDistinctWorkerName(
+  worker: SwarmHiveWorkerSummary,
+  sub: SubSession | undefined,
+  index: number,
+  nameCounts: ReadonlyMap<string, number>,
+): { displayName: string; isGenericFallback: boolean } {
+  const rawName = (worker.rosterName || "").trim();
+  const norm = rawName.toLowerCase();
+  const isDuplicateOrGeneric = GENERIC_WORKER_NAMES.has(norm) || (nameCounts.get(norm) ?? 0) > 1;
+  if (rawName && !isDuplicateOrGeneric) {
+    return { displayName: rawName, isGenericFallback: false };
+  }
+
+  // Try extracting a meaningful distinct title from the sub-session title or headline
+  const candidates = [
+    sub?.title?.trim(),
+    worker.headline?.trim(),
+    sub?.model?.trim(),
+  ].filter((c): c is string => Boolean(c && !GENERIC_WORKER_NAMES.has(c.toLowerCase())));
+
+  if (candidates.length > 0) {
+    const clean = candidates[0]!
+      .replace(/^\[[^\]]+\]\s*/, "")
+      .replace(/^(?:请|帮我|查看|执行|分析|检查|排查)/, "")
+      .trim();
+    const compact = clean.length > 14 ? `${clean.slice(0, 13)}…` : clean;
+    if (compact && !GENERIC_WORKER_NAMES.has(compact.toLowerCase())) {
+      return { displayName: compact, isGenericFallback: true };
+    }
+  }
+
+  // Fall back to distinct numbered worker + short session suffix so every node in the mesh is identifiable
+  const shortId = (worker.key.split(":").pop() || "").slice(-4);
+  const roleHint = worker.roleLabel && worker.roleLabel !== "工蜂" ? worker.roleLabel : "工蜂";
+  return {
+    displayName: shortId ? `${roleHint}-${index + 1} (${shortId})` : `${roleHint}-${index + 1}`,
+    isGenericFallback: true,
+  };
 }
 
 /** Generates SVG polygon points for a regular hexagon centered at (cx, cy). */
@@ -65,86 +111,113 @@ function hexPoints(cx: number, cy: number, r: number): string {
 }
 
 /**
- * Restrained optional Star-Topology SVG revealed only on explicit click of the
- * `拓扑` toggle inside the Swarm Roster view (never forced open above lists or chats).
+ * Interactive Queen-to-Workers Hub & Mesh Network Graph (expanded by default when opening Swarm Hive).
+ * Renders the Queen (`蜂王`) at center with distinct radially arranged Worker nodes, directed links,
+ * sibling coordination mesh lines, and crisp readable names + roles (zero duplicate `self` labels).
  */
 const HoneycombTopologySvg = memo(function HoneycombTopologySvg({
   overview,
+  resolvedNames,
   hoveredKey,
   activeSubKey,
   onHover,
   onSelectKey,
 }: {
   overview: SwarmHiveOverview;
+  resolvedNames: ReadonlyMap<string, { displayName: string; isGenericFallback: boolean }>;
   hoveredKey: string | null;
   activeSubKey?: string;
   onHover: (key: string | null) => void;
   onSelectKey: (key: string) => void;
 }) {
   const shownWorkers = overview.workers.slice(0, MAX_GRAPH_WORKERS);
-  const width = 340;
-  const height = shownWorkers.length > 4 ? 116 : 92;
-  const queenX = 48;
+  const width = 388;
+  const height = shownWorkers.length > 6 ? 228 : 196;
+  const queenX = width / 2;
   const queenY = height / 2;
 
   const nodes = useMemo(() => {
     const n = shownWorkers.length;
     if (n === 0) return [];
-    const cols = n <= 4 ? n : Math.ceil(n / 2);
-    const leftPad = 124;
-    const rightPad = 24;
-    const spanX = width - leftPad - rightPad;
+    const rx = n > 6 ? 136 : 128;
+    const ry = n > 6 ? 78 : 66;
     return shownWorkers.map((w, idx) => {
-      const row = n <= 4 ? 0 : idx < cols ? 0 : 1;
-      const col = n <= 4 ? idx : row === 0 ? idx : idx - cols;
-      const rowCount = n <= 4 ? n : row === 0 ? cols : n - cols;
-      const x =
-        rowCount === 1
-          ? leftPad + spanX * 0.45
-          : leftPad + (spanX * col) / Math.max(1, rowCount - 1);
-      const y = n <= 4 ? height / 2 : row === 0 ? 30 : height - 30;
-      return { worker: w, x, y };
+      const angle = -Math.PI / 2 + (2 * Math.PI * idx) / n;
+      const x = queenX + Math.cos(angle) * rx;
+      const y = queenY + Math.sin(angle) * ry;
+      return { worker: w, x, y, angle };
     });
-  }, [height, shownWorkers]);
+  }, [queenX, queenY, shownWorkers]);
+
+  const activeWorker = useMemo(() => {
+    const targetKey = hoveredKey || activeSubKey;
+    return targetKey ? overview.workers.find((w) => w.key === targetKey) ?? null : null;
+  }, [activeSubKey, hoveredKey, overview.workers]);
 
   return (
-    <div className="swarm-graph-wrap" data-testid="swarm-hive-graph">
+    <div className="swarm-graph-wrap is-mesh" data-testid="swarm-hive-graph">
       <svg
         className="swarm-graph-svg"
         viewBox={`0 0 ${width} ${height}`}
         role="img"
-        aria-label={`Antigravity 蜂巢拓扑：${overview.workingCount} 作业 / ${overview.totalCount} 工蜂`}
+        aria-label={`Antigravity 工蜂网状拓扑：${overview.workingCount} 作业 / ${overview.totalCount} 工蜂`}
       >
+        {/* Subtle outer mesh ring connecting adjacent workers */}
+        {nodes.length >= 3
+          ? nodes.map((node, idx) => {
+              const next = nodes[(idx + 1) % nodes.length]!;
+              return (
+                <line
+                  key={`mesh-${node.worker.key}-${next.worker.key}`}
+                  x1={node.x}
+                  y1={node.y}
+                  x2={next.x}
+                  y2={next.y}
+                  className="swarm-graph-mesh-edge"
+                />
+              );
+            })
+          : null}
+
+        {/* Directed Queen -> Worker edges */}
         {nodes.map(({ worker, x, y }) => {
-          const midX = (queenX + x) * 0.5;
           const isHot = hoveredKey === worker.key || activeSubKey === worker.key;
           const isWorking = worker.status === "working";
+          const midX = (queenX + x) * 0.5;
+          const midY = (queenY + y) * 0.5;
           return (
             <path
               key={`edge-${worker.key}`}
-              d={`M ${queenX + 16} ${queenY} C ${midX} ${queenY}, ${midX} ${y}, ${x - 14} ${y}`}
+              d={`M ${queenX} ${queenY} Q ${midX} ${midY} ${x} ${y}`}
               className={`swarm-graph-edge status-${worker.status}${isHot ? " is-hot" : ""}${isWorking ? " is-flow" : ""}`}
             />
           );
         })}
 
+        {/* Central Queen Node */}
         <g className={`swarm-graph-queen${overview.workingCount > 0 ? " is-live" : ""}`}>
-          <polygon points={hexPoints(queenX, queenY, 16)} className="swarm-hex-core" />
-          <text x={queenX} y={queenY + 3} textAnchor="middle" className="swarm-hex-txt is-queen">
+          <circle cx={queenX} cy={queenY} r={24} className="swarm-queen-halo" />
+          <polygon points={hexPoints(queenX, queenY, 19)} className="swarm-hex-core" />
+          <text x={queenX} y={queenY + 3.5} textAnchor="middle" className="swarm-hex-txt is-queen">
             蜂王
           </text>
         </g>
 
+        {/* Distinct Worker Nodes */}
         {nodes.map(({ worker, x, y }) => {
           const isHot = hoveredKey === worker.key || activeSubKey === worker.key;
-          const shortName = worker.rosterName.length > 9 ? `${worker.rosterName.slice(0, 8)}…` : worker.rosterName;
+          const labelInfo = resolvedNames.get(worker.key);
+          const rawLabel = labelInfo?.displayName || worker.rosterName;
+          const shortName = rawLabel.length > 10 ? `${rawLabel.slice(0, 9)}…` : rawLabel;
+          const placeAbove = y < queenY - 30;
+          const labelY = placeAbove ? y - 18 : y + 23;
           return (
             <g
               key={worker.key}
               className={`swarm-graph-worker status-${worker.status}${isHot ? " is-hot" : ""}`}
               tabIndex={0}
               role="button"
-              aria-label={`工蜂 ${worker.rosterName}（${worker.roleLabel} · ${WORKER_STATUS_LABEL[worker.status] ?? worker.status}）`}
+              aria-label={`工蜂 ${rawLabel}（${worker.roleLabel} · ${WORKER_STATUS_LABEL[worker.status] ?? worker.status}）`}
               onMouseEnter={() => onHover(worker.key)}
               onMouseLeave={() => onHover(null)}
               onFocus={() => onHover(worker.key)}
@@ -157,15 +230,29 @@ const HoneycombTopologySvg = memo(function HoneycombTopologySvg({
                 }
               }}
             >
-              <polygon points={hexPoints(x, y, isHot ? 14 : 12.5)} className="swarm-worker-hex" />
-              <circle cx={x} cy={y} r={2.8} className={`swarm-worker-pulse status-${worker.status}`} />
-              <text x={x} y={y + 21} textAnchor="middle" className="swarm-hex-name">
+              <polygon points={hexPoints(x, y, isHot ? 14.5 : 12.5)} className="swarm-worker-hex" />
+              <circle cx={x} cy={y} r={3} className={`swarm-worker-pulse status-${worker.status}`} />
+              <text x={x} y={labelY} textAnchor="middle" className="swarm-hex-name">
                 {shortName}
               </text>
             </g>
           );
         })}
       </svg>
+
+      {activeWorker ? (
+        <div className="swarm-graph-caption">
+          <span className={`swarm-hive-dot status-${activeWorker.status}`} aria-hidden="true" />
+          <strong className="truncate">{resolvedNames.get(activeWorker.key)?.displayName ?? activeWorker.rosterName}</strong>
+          <span className="swarm-graph-cap-role">{activeWorker.roleLabel}</span>
+          <span className="swarm-graph-cap-state">{WORKER_STATUS_LABEL[activeWorker.status] ?? activeWorker.status}</span>
+          {activeWorker.headline ? <span className="swarm-graph-cap-hl truncate">· {activeWorker.headline}</span> : null}
+        </div>
+      ) : (
+        <div className="swarm-graph-caption is-hint">
+          <span>蜂王协同 {overview.totalCount} 名工蜂 · 点击任意节点直达对话</span>
+        </div>
+      )}
     </div>
   );
 });
@@ -174,31 +261,46 @@ export interface SwarmHiveMapStripProps {
   overview: SwarmHiveOverview;
   items: readonly SubSession[];
   activeSubKey?: string;
+  /** When true (used by all live Swarm Hive popovers/panels), opens with the interactive mesh network graph expanded immediately. */
+  defaultShowGraph?: boolean;
   onSelectWorker: (sub: SubSession) => void;
   onOpenWorkerAside?: (sub: SubSession) => void;
   onMentionWorker?: (rosterName: string) => void;
 }
 
 /**
- * Calm, Linear-grade Antigravity Swarm Roster List.
- * Renders directly inside the Subagent inspector tab as a clean grouped hierarchy
- * (`作业中` / `待命`) with subtle status dots, monospace `@rosterName`, quiet muted role labels,
- * hairline dividers, and an optional collapsed-by-default topology view. Zero pill soup.
+ * Antigravity Swarm Hive Inspector:
+ * Opens directly with the interactive Queen-to-Workers Mesh Network Graph expanded when `defaultShowGraph` is true,
+ * paired with a clean distinct-named worker roster underneath (zero duplicate `@self` clutter).
  */
 export const SwarmHiveMapStrip = memo(function SwarmHiveMapStrip({
   overview,
   items,
   activeSubKey,
+  defaultShowGraph = false,
   onSelectWorker,
   onOpenWorkerAside,
   onMentionWorker,
 }: SwarmHiveMapStripProps) {
   const [hoveredKey, setHoveredKey] = useState<string | null>(null);
-  const [showGraph, setShowGraph] = useState(false);
+  const [showGraph, setShowGraph] = useState(defaultShowGraph);
+
+  const subByKey = useMemo(() => new Map(items.map((s) => [s.key, s])), [items]);
+  const resolvedNames = useMemo(() => {
+    const counts = new Map<string, number>();
+    for (const w of overview.workers) {
+      const norm = (w.rosterName || "").trim().toLowerCase();
+      counts.set(norm, (counts.get(norm) ?? 0) + 1);
+    }
+    const map = new Map<string, { displayName: string; isGenericFallback: boolean }>();
+    overview.workers.forEach((w, idx) => {
+      map.set(w.key, resolveDistinctWorkerName(w, subByKey.get(w.key), idx, counts));
+    });
+    return map;
+  }, [overview.workers, subByKey]);
 
   if (!overview.isSwarmHive || items.length === 0) return null;
 
-  const subByKey = new Map(items.map((s) => [s.key, s]));
   const workingWorkers = overview.workers.filter((w) => w.status === "working");
   const restingWorkers = overview.workers.filter((w) => w.status !== "working");
   const hasBothGroups = workingWorkers.length > 0 && restingWorkers.length > 0;
@@ -218,6 +320,9 @@ export const SwarmHiveMapStrip = memo(function SwarmHiveMapStrip({
     if (sub.steps) metaParts.push(`${sub.steps} 步`);
     if (costStr) metaParts.push(costStr);
     const metaStr = metaParts.join(" · ");
+    const nameInfo = resolvedNames.get(w.key);
+    const displayName = nameInfo?.displayName || w.rosterName;
+    const displayHandle = nameInfo?.isGenericFallback ? displayName : `@${displayName}`;
 
     return (
       <div
@@ -230,17 +335,17 @@ export const SwarmHiveMapStrip = memo(function SwarmHiveMapStrip({
         <button
           type="button"
           className="swarm-roster-main"
-          title={`进入工蜂 @${w.rosterName} 对话`}
+          title={`进入工蜂 ${displayHandle} 对话`}
           onClick={() => onSelectWorker(sub)}
         >
           <span className={`swarm-hive-dot status-${w.status}`} aria-hidden="true" />
           <div className="swarm-roster-body">
             <div className="swarm-roster-line1">
-              <span className="swarm-roster-name mono truncate">@{w.rosterName}</span>
+              <span className="swarm-roster-name mono truncate">{displayHandle}</span>
               <span className="swarm-roster-role">{w.roleLabel}</span>
               {metaStr ? <span className="swarm-roster-meta mono num">{metaStr}</span> : null}
             </div>
-            {w.headline && w.headline !== w.rosterName ? (
+            {w.headline && w.headline !== displayName && w.headline !== w.rosterName ? (
               <div className="swarm-roster-headline truncate">{w.headline}</div>
             ) : null}
           </div>
@@ -251,14 +356,14 @@ export const SwarmHiveMapStrip = memo(function SwarmHiveMapStrip({
             <button
               type="button"
               className="swarm-act-btn"
-              title={`右侧分屏打开 @${w.rosterName}`}
-              aria-label={`分屏打开 ${w.rosterName}`}
+              title={`右侧分屏打开 ${displayHandle}`}
+              aria-label={`分屏打开 ${displayName}`}
               onClick={() => onOpenWorkerAside(sub)}
             >
               <Columns2 size={11} />
             </button>
           ) : null}
-          {onMentionWorker ? (
+          {onMentionWorker && !nameInfo?.isGenericFallback ? (
             <button
               type="button"
               className="swarm-act-btn is-mention"
@@ -291,17 +396,18 @@ export const SwarmHiveMapStrip = memo(function SwarmHiveMapStrip({
           className={`swarm-roster-topo-btn${showGraph ? " is-on" : ""}`}
           data-testid="swarm-roster-topo-toggle"
           aria-pressed={showGraph}
-          title={showGraph ? "收起拓扑图" : "查看蜂巢星形拓扑"}
+          title={showGraph ? "收起网状拓扑图" : "展开网状拓扑图"}
           onClick={() => setShowGraph((v) => !v)}
         >
           <GitBranch size={11} />
-          <span>拓扑</span>
+          <span>网状图</span>
         </button>
       </div>
 
       {showGraph ? (
         <HoneycombTopologySvg
           overview={overview}
+          resolvedNames={resolvedNames}
           hoveredKey={hoveredKey}
           activeSubKey={activeSubKey}
           onHover={setHoveredKey}
@@ -342,7 +448,7 @@ export interface SidebarSwarmTreeProps {
 
 /**
  * Architectural nested Swarm Worker tree rendered directly underneath an Antigravity
- * coordinator row inside the main Sidebar Agent list ("整页列表里的特殊展示方式").
+ * coordinator row inside the main Sidebar Agent list.
  */
 export const SidebarSwarmTree = memo(function SidebarSwarmTree({
   overview,
@@ -353,7 +459,11 @@ export const SidebarSwarmTree = memo(function SidebarSwarmTree({
   onOpenAll,
 }: SidebarSwarmTreeProps) {
   const subByKey = new Map(items.map((s) => [s.key, s]));
-  // Surface working workers first, then remaining workers, capped cleanly for sidebar ergonomics.
+  const nameCounts = new Map<string, number>();
+  for (const w of overview.workers) {
+    const norm = (w.rosterName || "").trim().toLowerCase();
+    nameCounts.set(norm, (nameCounts.get(norm) ?? 0) + 1);
+  }
   const ordered = [
     ...overview.workers.filter((w) => w.status === "working"),
     ...overview.workers.filter((w) => w.status !== "working"),
@@ -372,31 +482,31 @@ export const SidebarSwarmTree = memo(function SidebarSwarmTree({
         <div className="v3-swarm-tree-notice">暂无工蜂记录</div>
       ) : (
         <>
-          {visible.map((w) => {
+          {visible.map((w, idx) => {
             const sub = subByKey.get(w.key);
             if (!sub) return null;
+            const info = resolveDistinctWorkerName(w, sub, idx, nameCounts);
+            const labelText = overview.isSwarmHive && !info.isGenericFallback ? `@${info.displayName}` : info.displayName;
             return (
               <div key={w.key} className="v3-swarm-tree-item" data-testid="sidebar-swarm-worker">
                 <button
                   type="button"
                   className={`v3-swarm-tree-btn status-${w.status}`}
-                  title={`@${w.rosterName}（${w.roleLabel}）${w.headline ? ` · ${w.headline}` : ""}\n点击打开 · Option+点击分屏`}
+                  title={`${labelText}（${w.roleLabel}）${w.headline ? ` · ${w.headline}` : ""}\n点击打开 · Option+点击分屏`}
                   onClick={(e) => {
                     e.stopPropagation();
                     onSelectWorker(sub, e.altKey);
                   }}
                 >
                   <span className={`swarm-hive-dot status-${w.status}`} aria-hidden="true" />
-                  <span className="v3-swarm-tree-name mono truncate">
-                    {overview.isSwarmHive ? `@${w.rosterName}` : w.rosterName}
-                  </span>
+                  <span className="v3-swarm-tree-name mono truncate">{labelText}</span>
                   <span className="v3-swarm-tree-role">{w.roleLabel}</span>
                 </button>
                 <button
                   type="button"
                   className="v3-swarm-tree-split"
-                  title={`右侧分屏打开 @${w.rosterName}`}
-                  aria-label={`分屏打开 ${w.rosterName}`}
+                  title={`右侧分屏打开 ${labelText}`}
+                  aria-label={`分屏打开 ${info.displayName}`}
                   onClick={(e) => {
                     e.stopPropagation();
                     onSelectWorker(sub, true);
