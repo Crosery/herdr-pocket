@@ -411,6 +411,7 @@ export async function runWatchdog(root: string, ticket: Ticket, deps: WatchDeps)
   if (!unchanged(false)) return "superseded";
   let before = await read();
   let restarted = false;
+  let restartRejected = false;
   if (before && oldInstance(before) && before.relayReady && !before.busy && (await deps.owned(before.pid))) {
     // A new task may have arrived while the service manager answered the ownership probe.
     before = await read();
@@ -420,7 +421,7 @@ export async function runWatchdog(root: string, ticket: Ticket, deps: WatchDeps)
         await deps.restart(false);
         if (await awaitHealth(false)) return finish("healthy");
       } catch {
-        /* roll back the candidate below */
+        restartRejected = true;
       }
     }
   }
@@ -429,9 +430,19 @@ export async function runWatchdog(root: string, ticket: Ticket, deps: WatchDeps)
     if (await awaitHealth(false)) return finish("healthy");
   }
   if (!unchanged(false)) return "superseded";
-  const last = await read();
-  const owned = !!last && (oldInstance(last) || candidate(last)) && (await deps.owned(last.pid));
-  if (!restarted && owned && healthy(last, ticket) && unchanged(false)) return finish("healthy");
+  const observed = await read();
+  const owned = !!observed && (oldInstance(observed) || candidate(observed)) && (await deps.owned(observed.pid));
+  // Ownership is asynchronous. Only the *same* process, re-read after the manager answered,
+  // may be forcibly restarted. A failed re-read is not evidence that the process stopped.
+  const last = owned ? await read() : observed;
+  const sameProcess =
+    owned &&
+    !!last?.ok &&
+    last.pid === observed.pid &&
+    last.deviceId === observed.deviceId &&
+    last.version === observed.version &&
+    last.release === observed.release;
+  if (!restartRejected && sameProcess && healthy(last, ticket) && unchanged(false)) return finish("healthy");
   try {
     rollback({
       service: "host",
@@ -448,7 +459,7 @@ export async function runWatchdog(root: string, ticket: Ticket, deps: WatchDeps)
     return unchanged(false) ? finish("failed") : "superseded";
   }
   if (!unchanged(true)) return "superseded";
-  if (last && !owned) return finish("failed");
+  if (observed && !sameProcess) return finish("failed");
   if (last?.busy || (!restarted && last && oldInstance(last))) return finish("deferred");
   try {
     await deps.restart(!last);
