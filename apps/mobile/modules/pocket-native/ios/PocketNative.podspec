@@ -12,6 +12,7 @@ Pod::Spec.new do |s|
   s.static_framework = true
 
   s.dependency 'ExpoModulesCore'
+  s.dependency 'JitsiWebRTC', '155.0.1'
   s.dependency 'onnxruntime-c', '~> 1.30.0'
 
   s.frameworks = 'AVFoundation', 'PhotosUI', 'QuickLook', 'UserNotifications', 'Network', 'WebKit'

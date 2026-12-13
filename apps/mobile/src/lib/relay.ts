@@ -1,5 +1,8 @@
 import { AppState, type AppStateStatus, type NativeEventSubscription } from "react-native";
 import {
+  DirectDialPool,
+  TransportTraffic,
+  type WebRtcAnswerResult,
   PROTOCOL_VERSION,
   SAFE_IDEMPOTENT_READ_RPCS,
   type Agent,
@@ -20,11 +23,12 @@ import {
 } from "@herdr-pocket/protocol";
 import { mergeMobileTutorialStatus, useLive, useSettings } from "./store";
 import { isMockServer, mockLink, mockApi } from "./mock";
-import { currentVersion } from "./update";
+import { currentVersion, notifyReleaseAvailable } from "./update";
 import { loadAssistant, onAssistantFrame } from "./assistant";
 import { onLinkBack } from "./assistantConfig";
 import { applog } from "./applog";
-import { DirectError, DirectLink, classifyDirectAddr } from "./direct";
+import { DirectError, DirectLink, classifyDirectAddr, type DirectHandlers } from "./direct";
+import { dialMobileRtc, MOBILE_RTC_SIGNAL_MS } from "./mobileRtc";
 import {
   computeMobileBackoffMs,
   createMobileHeartbeatPolicy,
@@ -33,7 +37,6 @@ import {
   orderDirectOfferAddrs,
   type MobileHeartbeatController,
 } from "./netResilience";
-import { notifyReleaseAvailable } from "./update";
 
 function shallowEqualInteraction(a: Agent["interaction"], b: Agent["interaction"]): boolean {
   if (a === b) return true;
@@ -348,6 +351,15 @@ const SAFE_AGAIN = new Set<RpcMethod>([
 /** React Native's WebSocket also takes request headers (the DOM typing doesn't know). */
 type RNWebSocket = new (url: string, protocols: string | string[] | null, options: { headers: Record<string, string> }) => WebSocket;
 
+// Keep ICE, native WebSockets and relay offers bounded during a fleet reconnect. Overflow keeps
+// using the relay until the next normal sweep. An active stream gets a dedicated jittered retry.
+const MAX_DIRECT_DIALS = 4;
+const MAX_QUEUED_DIALS = 64;
+const MAX_DIRECT_ADDRESSES = 8;
+const DIRECT_OFFER_MS = 8_000;
+const DIRECT_RETRY = {baseMs: 3_000, maxMs: 20_000};
+type DirectAttempt = { dial?: AbortController; retry?: ReturnType<typeof setTimeout>; next: number; fails: number; unsupported?: boolean };
+
 class SocketLink implements Link {
   private ws: WebSocket | null = null;
   private pending = new Map<string, Pending>();
@@ -365,7 +377,9 @@ class SocketLink implements Link {
   /** Direct links by computer id (lib/direct), last winning address, and when to try again. */
   private direct = new Map<string, DirectLink>();
   private lastGoodDirectAddr = new Map<string, string>();
-  private directTry = new Map<string, { busy: boolean; next: number; fails: number }>();
+  private directTry = new Map<string, DirectAttempt>();
+  private readonly dialPool = new DirectDialPool(MAX_DIRECT_DIALS, MAX_QUEUED_DIALS);
+  readonly traffic = new TransportTraffic();
 
   private server: string;
   private token: string;
@@ -384,7 +398,7 @@ class SocketLink implements Link {
     });
     this.open();
     this.pingTimer = setInterval(() => {
-      if (this.closed) return;
+      if (this.closed || AppState.currentState !== "active") return;
       this.ping();
       this.tryDirectAll(false);
     }, 20_000);
@@ -393,11 +407,12 @@ class SocketLink implements Link {
       if (s !== "active") {
         // Timers stop in the background; a pong check started now would only misfire on return.
         this.clearPongWait();
-        for (const d of this.direct.values()) d.clearPongWait();
+        for (const d of this.direct.values()) d.setSuspended(true);
+        this.cancelDials();
         return;
       }
       // Back in front: the phone may be on another network now. Check the direct links and try again at once.
-      for (const d of this.direct.values()) d.ping();
+      for (const d of this.direct.values()) d.setSuspended(false);
       this.tryDirectAll(true);
       // Android often drops the connection of an app in the background without telling it. A socket that
       // still says open is asked at once, so a dead one is replaced in seconds, not when a call times out.
@@ -459,6 +474,7 @@ class SocketLink implements Link {
     };
     ws.onmessage = (ev) => {
       if (this.closed || this.ws !== ws) return;
+      this.traffic.add("relay", "rx", ev.data);
       this.hb.onInboundActivity();
       let frame: ServerFrame;
       try {
@@ -477,6 +493,7 @@ class SocketLink implements Link {
       if (this.ws !== ws) return;
       this.ws = null;
       this.clearPongWait();
+      this.cancelDials();
       this.failPending("offline", "连接断开了");
       if (!this.closed) {
         this.notifyRelayStreamsDown("offline", "连接断开了");
@@ -519,6 +536,7 @@ class SocketLink implements Link {
     this.appSub = null;
     for (const d of [...this.direct.values()]) d.close();
     this.direct.clear();
+    this.cancelDials();
     this.directTry.clear();
     this.lastGoodDirectAddr.clear();
     const prevWs = this.ws;
@@ -537,6 +555,7 @@ class SocketLink implements Link {
     const prevWs = this.ws;
     this.ws = null;
     this.detachWs(prevWs);
+    this.cancelDials();
     // Calls sent on the old socket will never be answered: fail them now so they are asked again on the new one.
     this.failPending("offline", "连接断开了");
     this.notifyRelayStreamsDown("offline", "连接断开了");
@@ -598,22 +617,22 @@ class SocketLink implements Link {
         for (const [devId, list] of Object.entries(grouped)) {
           agents[devId] = reconcileAgentList(prevAgents[devId], list);
         }
+        for (const id of this.directTry.keys()) {
+          if (devices[id]?.kind !== "host") this.removeDirect(id);
+          else if (!devices[id].online) this.hostOffline(id);
+        }
         useLive.setState({ devices, agents, link: "online", hasSnapshot: true });
         this.tryDirectAll(false);
         break;
       }
       case "device":
         useLive.setState((s) => ({ devices: { ...s.devices, [f.device.id]: f.device } }));
-        if (f.device.kind === "host" && f.device.online) this.tryDirect(f.device.id, true);
+        if (f.device.kind !== "host") this.removeDirect(f.device.id);
+        else if (f.device.online) this.tryDirect(f.device.id, false);
+        else this.hostOffline(f.device.id);
         break;
       case "device_removed": {
-        const removedDirect = this.direct.get(f.id);
-        if (removedDirect) {
-          this.direct.delete(f.id);
-          removedDirect.close();
-        }
-        this.directTry.delete(f.id);
-        this.lastGoodDirectAddr.delete(f.id);
+        this.removeDirect(f.id);
         useLive.setState((s) => {
           const devices = { ...s.devices };
           const agents = { ...s.agents };
@@ -688,8 +707,12 @@ class SocketLink implements Link {
 
   private send(frame: ClientFrame): boolean {
     if (this.closed || !this.ws || this.ws.readyState !== WebSocket.OPEN) return false;
-    this.ws.send(JSON.stringify(frame));
-    return true;
+    try {
+      const text = JSON.stringify(frame);
+      this.ws.send(text);
+      this.traffic.add("relay", "tx", text);
+      return true;
+    } catch { return false; }
   }
 
   private failPending(code: RpcError["code"], message: string) {
@@ -714,8 +737,14 @@ class SocketLink implements Link {
     const entry: Stream = { id: this.streamId(), to, stream, params, onEvent, onState, via: link?.open ? link : undefined };
     this.streams.set(entry.id, entry);
     this.openStream(entry);
+    if (!entry.via) this.tryDirect(to, false);
     return () => {
       if (this.streams.get(entry.id) === entry) this.streams.delete(entry.id);
+      const attempt = this.directTry.get(to);
+      if (attempt?.retry && !this.subscribed(to)) {
+        clearTimeout(attempt.retry);
+        attempt.retry = undefined;
+      }
       if (entry.via) entry.via.unsubscribe(entry.id);
       else this.send({ type: "stream_unsubscribe", id: entry.id, to });
     };
@@ -723,11 +752,19 @@ class SocketLink implements Link {
 
   directEndpoint(to: string): { addr: string; port: number } | null {
     const link = this.direct.get(to);
-    return link?.open ? { addr: link.addr, port: link.port } : null;
+    return link?.open && link.kind !== "webrtc-p2p" ? { addr: link.addr, port: link.port } : null;
   }
 
   private openStream(s: Stream) {
-    const sent = s.via ? s.via.subscribe(s.id, s.stream, s.params) : this.send({ type: "stream_subscribe", id: s.id, to: s.to, stream: s.stream, params: s.params });
+    if (s.via) {
+      const id = s.id;
+      if (s.via.subscribe(id, s.stream, s.params)) return;
+      // A synchronous close may already have moved this stream under a new id.
+      if (this.streams.get(id) !== s) return;
+      // No bytes were accepted on a congested peer. Only this stream needs the relay.
+      s.via = undefined;
+    }
+    const sent = this.send({ type: "stream_subscribe", id: s.id, to: s.to, stream: s.stream, params: s.params });
     if (!sent) s.onState?.({ status: "error", message: "还没连上服务器" });
   }
 
@@ -759,9 +796,8 @@ class SocketLink implements Link {
       existing.pingNow();
       return;
     }
-    const t = this.directTry.get(to);
-    if (t && t.next !== Infinity) t.next = 0;
-    this.tryDirect(to, true);
+    // Mounts and failed file lookups may all request a probe within the same retry cycle.
+    this.tryDirect(to, false);
   }
 
   directLink(to: string): DirectLink | null {
@@ -769,41 +805,129 @@ class SocketLink implements Link {
     return d?.open ? d : null;
   }
 
-  /**
-   * Opens a direct link to a computer when the phone can reach it. Asked through the relay, which checks
-   * who the phone is; a phone on another network simply fails to connect and tries again later.
-   */
+  private subscribed(to: string) {
+    for (const stream of this.streams.values()) if (stream.to === to) return true;
+    return false;
+  }
+
+  private cancelDial(to: string) {
+    const t = this.directTry.get(to);
+    if (!t) return;
+    clearTimeout(t.retry);
+    t.retry = undefined;
+    t.dial?.abort();
+    t.dial = undefined;
+  }
+
+  private cancelDials() {
+    for (const to of this.directTry.keys()) this.cancelDial(to);
+  }
+
+  private hostOffline(to: string) {
+    this.cancelDial(to);
+    // A newly started host may now support one of the transports.
+    if (this.directTry.get(to)?.unsupported) this.directTry.delete(to);
+  }
+
+  private removeDirect(to: string) {
+    this.cancelDial(to);
+    this.directTry.delete(to);
+    this.lastGoodDirectAddr.delete(to);
+    const link = this.direct.get(to);
+    this.direct.delete(to);
+    link?.close();
+    if (link) useLive.setState(s => {
+      const direct = {...s.direct};
+      delete direct[to];
+      return {direct};
+    });
+    for (const stream of this.streams.values()) {
+      if (stream.to !== to) continue;
+      this.streams.delete(stream.id);
+      stream.onState?.({status:"error", code:"not_found", message:"设备已移除"});
+    }
+  }
+
+  private canDial(to: string) {
+    const device = useLive.getState().devices[to];
+    return !this.closed && AppState.currentState === "active" && this.ws?.readyState === WebSocket.OPEN &&
+      device?.kind === "host" && device.online && !this.direct.get(to)?.open;
+  }
+
+  private scheduleRetry(to: string, t: DirectAttempt) {
+    if (t.retry || !this.canDial(to) || !this.subscribed(to) || !Number.isFinite(t.next)) return;
+    t.retry = setTimeout(() => {
+      t.retry = undefined;
+      if (this.directTry.get(to) === t && this.subscribed(to)) this.tryDirect(to, false);
+    }, Math.max(0, t.next - Date.now()));
+  }
+
+  /** Keep the relay active while negotiating. Every attempt belongs to exactly one device generation. */
   private tryDirect(to: string, now: boolean) {
-    if (this.closed || this.direct.get(to)?.open) return;
-    const t = this.directTry.get(to) ?? { busy: false, next: 0, fails: 0 };
+    if (!this.canDial(to)) return;
+    const t: DirectAttempt = this.directTry.get(to) ?? { next: 0, fails: 0 };
     this.directTry.set(to, t);
-    if (t.busy || (!now && Date.now() < t.next) || (now && t.next === Infinity)) return;
-    t.busy = true;
+    if (t.dial || t.unsupported || t.next === Infinity) return;
+    if (!now && Date.now() < t.next) return this.scheduleRetry(to, t);
+    clearTimeout(t.retry);
+    t.retry = undefined;
+    const dial = new AbortController();
+    t.dial = dial;
+    const current = () => !dial.signal.aborted && t.dial === dial && this.directTry.get(to) === t && this.canDial(to);
     void (async () => {
+      const release = await this.dialPool.acquire();
       try {
-        const offer = (await this.relayCall(to, "direct.offer", {}, 8000)) as DirectOffer;
-        const prioritizedOffer: DirectOffer = {
-          ...offer,
-          addrs: orderDirectOfferAddrs(offer.addrs, this.lastGoodDirectAddr.get(to)),
+        if (!current()) return;
+        if (!release) {
+          t.next = Date.now() + computeMobileBackoffMs(t.fails, DIRECT_RETRY);
+          return this.scheduleRetry(to, t);
+        }
+        const handlers: DirectHandlers = {
+          traffic: this.traffic,
+          onStream: frame => this.onFrame(frame as ServerFrame),
+          onClose: link => this.directGone(link),
         };
-        const link = await DirectLink.open(to, prioritizedOffer, {
-          onStream: (frame) => this.onFrame(frame as ServerFrame),
-          onClose: (l) => this.directGone(l),
-        });
-        if (this.closed) return link.close();
+        let link: DirectLink;
+
+        try {
+          const offer = await this.relayCall(to, "direct.offer", {}, DIRECT_OFFER_MS, dial.signal) as DirectOffer;
+          if (!current()) return;
+          const addrs = orderDirectOfferAddrs(offer.addrs, this.lastGoodDirectAddr.get(to)).slice(0, MAX_DIRECT_ADDRESSES);
+          link = await DirectLink.open(to, {...offer, addrs}, handlers, dial.signal);
+        } catch (error) {
+          // WS may be disabled or unreachable even though the host supports the separate ICE RPC.
+          if (!current()) return;
+          if (error instanceof RelayError && error.code !== "unsupported") throw error;
+          if (error instanceof DirectError && (error.code === "forbidden" || error.code === "unauthorized")) throw error;
+          const rtc = await dialMobileRtc(to, offer =>
+            this.relayCall(to, "webrtc.offer", offer, MOBILE_RTC_SIGNAL_MS, dial.signal) as Promise<WebRtcAnswerResult>,
+            {signal: dial.signal, traffic: this.traffic}).catch(rtcError => {
+              if (current() && error instanceof RelayError && error.code === "unsupported" && rtcError?.code === "unsupported") {
+                t.unsupported = true;
+              }
+              throw rtcError;
+            });
+          link = DirectLink.fromRtc(to, rtc, handlers);
+        }
+        if (!current() || !link.open) return link.close();
         t.fails = 0;
-        this.lastGoodDirectAddr.set(to, link.addr);
+        t.next = 0;
+        if (link.kind !== "webrtc-p2p") this.lastGoodDirectAddr.set(to, link.addr);
         this.direct.set(to, link);
-        useLive.setState((s) => ({ direct: { ...s.direct, [to]: link.addr } }));
-        applog("info", "link", `direct link to ${useLive.getState().devices[to]?.name ?? to} via ${link.addr}`);
+        useLive.setState(s => ({direct: {...s.direct, [to]: link.addr}}));
+        applog("info", "link", `direct link established via ${link.kind}`, {to});
         this.rehome(to);
-      } catch (e) {
-        t.fails++;
-        // A computer from before direct links: do not ask again while the app runs.
-        if (e instanceof RelayError && (e.code === "unsupported" || e.code === "forbidden")) t.next = Infinity;
-        else t.next = Date.now() + Math.min(20_000, 3_000 * 2 ** Math.min(t.fails - 1, 5));
+      } catch (error) {
+        if (!current()) return;
+        const code = (error as {code?:string})?.code;
+        if (t.unsupported || code === "forbidden" || code === "unauthorized") t.next = Infinity;
+        else {
+          t.next = Date.now() + computeMobileBackoffMs(t.fails++, DIRECT_RETRY);
+          this.scheduleRetry(to, t);
+        }
       } finally {
-        t.busy = false;
+        if (t.dial === dial) t.dial = undefined;
+        release?.();
       }
     })();
   }
@@ -820,8 +944,11 @@ class SocketLink implements Link {
     applog("info", "link", "direct link closed, using the relay");
     // Often only a moment (the app was in the background): look again soon; a phone that left the network fails fast.
     const t = this.directTry.get(link.to);
-    if (t) t.next = Date.now() + 3000;
     this.rehome(link.to);
+    if (t) {
+      t.next = Date.now() + computeMobileBackoffMs(t.fails, DIRECT_RETRY);
+      this.scheduleRetry(link.to, t);
+    }
   }
 
   call(to: string, method: RpcMethod, params: unknown, timeoutMs: number): Promise<unknown> {
@@ -856,20 +983,30 @@ class SocketLink implements Link {
     });
   }
 
-  private relayCall(to: string, method: RpcMethod, params: unknown, timeoutMs: number): Promise<unknown> {
+  private relayCall(to: string, method: RpcMethod, params: unknown, timeoutMs: number, signal?: AbortSignal): Promise<unknown> {
     const id = `m${Date.now().toString(36)}${(this.seq++).toString(36)}`;
     return new Promise((resolve, reject) => {
+      const detach = () => signal?.removeEventListener("abort", cancel);
       const timer = setTimeout(() => {
+        detach();
         this.pending.delete(id);
         applog("warn", "rpc", `${method} timed out after ${timeoutMs}ms`, { to });
         reject(new RelayError("timeout", "电脑那边没有及时回应", true));
       }, timeoutMs);
-      this.pending.set(id, { resolve, reject, timer, method, to });
-      if (!this.send({ type: "rpc", id, to, method, params })) {
+      const cancel = () => {
+        detach();
         clearTimeout(timer);
         this.pending.delete(id);
         reject(new RelayError("offline", "还没连上服务器"));
-      }
+      };
+      if (signal?.aborted) return cancel();
+      signal?.addEventListener("abort", cancel, {once:true});
+      this.pending.set(id, {
+        resolve: signal ? value => { detach(); resolve(value); } : resolve,
+        reject: signal ? error => { detach(); reject(error); } : reject,
+        timer, method, to,
+      });
+      if (!this.send({ type: "rpc", id, to, method, params })) cancel();
     });
   }
 
@@ -878,6 +1015,7 @@ class SocketLink implements Link {
     this.clearPongWait();
     for (const d of [...this.direct.values()]) d.close();
     this.direct.clear();
+    this.cancelDials();
     this.directTry.clear();
     this.lastGoodDirectAddr.clear();
     if (this.retryTimer) {
@@ -936,22 +1074,30 @@ export function ensureDirectLinkNow(to: string): void {
 }
 
 export function getDirectTransportInfo(to: string): {
+  kind: DirectLink["kind"] | "relay";
+  /** Application payloads for this viewer session across all connected devices. */
+  traffic: ReturnType<TransportTraffic["snapshot"]>;
   isDirect: boolean;
   label: string;
   addr: string | null;
   rttMs: number | null;
 } {
   const link = current instanceof SocketLink ? current.directLink(to) : null;
+  const traffic = (current instanceof SocketLink ? current.traffic : new TransportTraffic()).snapshot();
   if (link?.open) {
-    const cls = classifyDirectAddr(link.addr);
+    const isRtc = link.kind === "webrtc-p2p";
     return {
+      kind: link.kind,
+      traffic,
       isDirect: true,
-      label: cls.label,
-      addr: link.addr,
+      label: isRtc ? "WebRTC P2P" : classifyDirectAddr(link.addr).label,
+      addr: isRtc ? null : link.addr,
       rttMs: link.getRttMs(),
     };
   }
   return {
+    kind: "relay",
+    traffic,
     isDirect: false,
     label: "中继转发",
     addr: null,

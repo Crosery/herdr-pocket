@@ -5585,7 +5585,7 @@ export const WEBRTC_RPC_CHANNEL = "hp-rpc";
 export const WEBRTC_PUT_CHANNEL = "hp-put";
 export const WEBRTC_GET_CHANNEL = "hp-get";
 export const WEBRTC_PORTAL_CHANNEL = "hp-portal";
-export const WEBRTC_CHUNK_CHARS = 32_000;
+export * from "./peerTransport.ts";
 export const WEBRTC_BIN_CHUNK_BYTES = 32 * 1024;
 
 export interface WebRtcOfferParams {
