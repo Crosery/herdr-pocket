@@ -1358,7 +1358,7 @@ export const native = {
   queryOsModifiers: async (): Promise<OsModifierState> =>
     inTauri() ? invoke<OsModifierState>("query_os_modifiers").catch(() => UNSUPPORTED_OS_MODIFIERS) : UNSUPPORTED_OS_MODIFIERS,
   openDirectTunnel: async (addrs: string[], port: number, expectedHostId?: string): Promise<DirectTunnelInfo | null> =>
-    inTauri() ? invoke<DirectTunnelInfo>("open_direct_tunnel", { addrs, port, expectedHostId }).catch(() => null) : null,
+    inTauri() ? invoke<DirectTunnelInfo>("open_direct_tunnel", { addrs, port, expectedHostId }) : null,
   localPortalCaptureFrame: async (params: {
     windowId: string;
     maxWidth?: number;

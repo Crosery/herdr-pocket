@@ -6,6 +6,7 @@ import {
   WEBRTC_BIN_CHUNK_BYTES,
   WEBRTC_CHUNK_CHARS,
   WEBRTC_GET_CHANNEL,
+  WEBRTC_GATHER_BUDGET_MS,
   WEBRTC_PORTAL_CHANNEL,
   WEBRTC_PUT_CHANNEL,
   WEBRTC_RPC_CHANNEL,
@@ -47,7 +48,12 @@ const RPC_MAX_TOTAL_PARTIAL_BYTES = 32 * 1024 * 1024;
 const RPC_MAX_PARTIAL_ENTRIES = 16;
 const RPC_PARTIAL_TTL_MS = 30_000;
 const PEER_IDLE_TIMEOUT_MS = 90_000;
-const ICE_GATHER_WAIT_MS = 700;
+// The current pools contain up to three endpoints. A user-supplied list must
+// not multiply an offer into unbounded work on a multi-interface machine.
+const MAX_STUN_PER_INTERFACE = 3;
+const MAX_STUN_INTERFACES = 4;
+// werift 0.22 starts at 50ms; four retransmissions span the full gather budget.
+const STUN_RETRANSMISSIONS = 4;
 const ICE_SRFLX_GRACE_MS = 120;
 /** RFC 5245 §4.1.2.1 local-preference step (`1 << 8`) used to rank physical NICs ahead of VPNs. */
 const ICE_LOCAL_PREF_STEP = 256;
@@ -1088,7 +1094,14 @@ export class WebRtcDirectServer {
         ? { udp4: primaryUdp4 }
         : undefined;
 
-    const { RTCPeerConnection: PeerConnection } = await loadWerift();
+    const { RTCPeerConnection: PeerConnection, parseIceServers, serverReflexiveCandidate } = await loadWerift();
+    if (this.stopped) throw new Error("direct links are off");
+    const stunEndpoints = [...new Set(iceServers.map(s => s.urls).filter(u => u.startsWith("stun:")))]
+      .slice(0, MAX_STUN_PER_INTERFACE)
+      .flatMap(urls => {
+        const addr = parseIceServers([{ urls }]).stunServer;
+        return addr && Number.isInteger(addr[1]) ? [addr] : [];
+      });
     const pc = new PeerConnection({
       iceServers,
       iceInterfaceAddresses: singlePhysicalIceInterfaceAddresses,
@@ -1272,7 +1285,9 @@ export class WebRtcDirectServer {
       priority?: number;
       relatedAddress?: string;
     }
+    type StunProtocol = Parameters<typeof serverReflexiveCandidate>[0];
     interface WeriftIceConnectionInternals {
+      protocols?: StunProtocol[];
       __hpIceFiltered?: boolean;
       stunServer?: unknown;
       getCandidatePromises?: (addresses: string[], timeout?: number) => unknown[];
@@ -1324,7 +1339,41 @@ export class WebRtcDirectServer {
                   (hostOrder.get(normalizeIceIp(b)) ?? fallbackRank),
               );
             }
-            return origGetCandidates(selected, timeout);
+            // werift 0.22 parses only the FIRST STUN URL and defers ICE checks
+            // until every gathering promise settles. Run the configured pool
+            // on the same bound sockets, accepting the first valid mapping per
+            // interface. Do not alter TURN or the explicit host-only path.
+            if (!stunEndpoints.length || !conn.protocols || !conn.appendLocalCandidate) {
+              return origGetCandidates(selected, timeout);
+            }
+            const savedStun = conn.stunServer;
+            conn.stunServer = undefined;
+            let local: unknown[];
+            try {
+              local = origGetCandidates(selected, timeout);
+            } finally {
+              conn.stunServer = savedStun;
+            }
+            const mapped = local.slice(0, MAX_STUN_INTERFACES).map(async pending => {
+              const host = await pending as WeriftIceCandidateInternals | undefined;
+              if (!host || host.type !== "host" || active.closed) return;
+              const socket = conn.protocols?.find(p => p.localCandidate === host);
+              if (!socket) return;
+              const bounded: StunProtocol = Object.create(socket);
+              bounded.request = (request, addr, key) => socket.request(request, addr, key, STUN_RETRANSMISSIONS);
+              const candidates = stunEndpoints.map(async addr => {
+                const mapped = await serverReflexiveCandidate(bounded, addr);
+                if (!mapped || isAlwaysBlockedSdpCandidateIp(mapped.host)) throw new Error("no STUN mapping");
+                return mapped;
+              });
+              const winner = await Promise.any(candidates).catch(() => undefined);
+              if (!winner || active.closed) return;
+              conn.appendLocalCandidate?.(winner);
+              return winner;
+            });
+            // Avoid blocking DTLS/SCTP on an unreachable secondary NIC once
+            // the answer has enough candidates to send. Empty ICE never enters.
+            return [...local, Promise.race([Promise.allSettled(mapped), waitDone])];
           };
         }
 
@@ -1352,6 +1401,7 @@ export class WebRtcDirectServer {
     };
 
     try {
+      const gatherStarted = performance.now();
       const sanitizedOfferSdp = sanitizeWebRtcSdp(params.sdp);
       await pc.setRemoteDescription({ type: "offer", sdp: sanitizedOfferSdp });
       patchIceConnections();
@@ -1364,7 +1414,7 @@ export class WebRtcDirectServer {
         setLocalPromise,
         waitDone,
         new Promise<void>((resolve) => {
-          timeoutTimer = setTimeout(resolve, ICE_GATHER_WAIT_MS);
+          timeoutTimer = setTimeout(() => { resolveWait?.(); resolve(); }, WEBRTC_GATHER_BUDGET_MS);
           timeoutTimer.unref?.();
         }),
       ]);
@@ -1377,6 +1427,11 @@ export class WebRtcDirectServer {
         fromFlag: DIRECT_FROM_HOST,
         candidates: gatheredCandidates.length,
         hasSrflx: resolvedSrflx,
+        remoteCandidates: sanitizedOfferSdp.match(/^a=candidate:/gm)?.length ?? 0,
+        remoteHasSrflx: /\styp\s+srflx\b/.test(sanitizedOfferSdp),
+        gatherMs: Math.round(performance.now() - gatherStarted),
+        stunCount: stunEndpoints.length,
+        pool: this.opts.iceServers ? "configured" : reqPool ?? "auto",
       });
       return { peerId, type: "answer", sdp: finalSdp };
     } catch (err) {

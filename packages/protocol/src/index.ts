@@ -5537,6 +5537,9 @@ export function selectWebRtcStunUrls(opts?: { pool?: WebRtcStunPool; preferGloba
   return WEBRTC_STUN_URLS_CN;
 }
 
+/** Non-trickle SDP must cover the initial 500ms STUN RTO and its first
+ * exponential retry. Complete ICE and the first usable mapped address exit early. */
+export const WEBRTC_GATHER_BUDGET_MS = 500 * (1 + 2);
 export const WEBRTC_RPC_CHANNEL = "hp-rpc";
 export const WEBRTC_PUT_CHANNEL = "hp-put";
 export const WEBRTC_GET_CHANNEL = "hp-get";
