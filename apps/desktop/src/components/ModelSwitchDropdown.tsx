@@ -21,6 +21,7 @@ import {
   collectPeerModels,
   fetchAgentModelsWithFallback,
   getInitialAgentModelsSeed,
+  modelCatalogBinding,
   patchCachedAgentModelMeta,
   updateAgentRoleModel,
 } from "../lib/modelCatalogClient";
@@ -102,11 +103,12 @@ export function ModelSwitchDropdown({
     maxHeight: 320,
   });
 
+  const binding = modelCatalogBinding(agent);
   const seededFallback = useMemo(
     () => (open ? getInitialAgentModelsSeed(agent, collectPeerModels(agent), { hasReasoningEvents }) : null),
-    [open, agent.key, agent.harness, agent.model, agent.isShell, agent.source, hasReasoningEvents],
+    [open, binding, agent.key, agent.harness, agent.model, agent.isShell, agent.source, hasReasoningEvents],
   );
-  const data = (dataState?.key === agent.key ? dataState.res : null) ?? seededFallback;
+  const data = (dataState?.key === binding ? dataState.res : null) ?? seededFallback;
 
   const popRef = useRef<HTMLDivElement>(null);
   const inputRef = useRef<HTMLInputElement>(null);
@@ -129,7 +131,7 @@ export function ModelSwitchDropdown({
     setEditingRole(null);
     const peers = collectPeerModels(agent);
     const seeded = getInitialAgentModelsSeed(agent, peers, { hasReasoningEvents });
-    setDataState({ key: agent.key, res: seeded });
+    setDataState({ key: binding, res: seeded });
 
     let alive = true;
     setLoading(true);
@@ -137,14 +139,14 @@ export function ModelSwitchDropdown({
       hasReasoningEvents,
       onUpdate: (updated) => {
         if (!alive) return;
-        setDataState({ key: agent.key, res: updated });
+        setDataState({ key: binding, res: updated });
         onLoaded?.(updated);
       },
     })
       .then((res) => {
         if (!alive) return;
         setError(null);
-        setDataState({ key: agent.key, res });
+        setDataState({ key: binding, res });
         onLoaded?.(res);
       })
       .catch(() => {
@@ -162,7 +164,7 @@ export function ModelSwitchDropdown({
       alive = false;
       cancelAnimationFrame(raf);
     };
-  }, [open, agent.deviceId, agent.key, agent.harness, agent.model, agent.sessionKey, mode, hasReasoningEvents, initialOmpTab, isOmp]);
+  }, [open, binding, agent.deviceId, agent.key, agent.harness, agent.model, agent.sessionKey, mode, hasReasoningEvents, initialOmpTab, isOmp]);
 
   useLayoutEffect(() => {
     if (!open) return;
@@ -325,10 +327,10 @@ export function ModelSwitchDropdown({
     const nextRoles = { ...(data?.modelRoles ?? {}), [slot]: clean };
     setError(null);
     setDataState((prev) => {
-      const base = (prev?.key === agent.key ? prev.res : null) ?? data;
-      return base ? { key: agent.key, res: { ...base, modelRoles: nextRoles } } : prev;
+      const base = (prev?.key === binding ? prev.res : null) ?? data;
+      return base ? { key: binding, res: { ...base, modelRoles: nextRoles } } : prev;
     });
-    patchCachedAgentModelMeta(agent.key, { modelRoles: nextRoles });
+    patchCachedAgentModelMeta(agent.key, { modelRoles: nextRoles }, binding);
     setEditingRole(null);
     setQuery("");
     setActiveIdx(0);
@@ -341,8 +343,8 @@ export function ModelSwitchDropdown({
       const res = await updateAgentRoleModel(agent, slot, clean);
       if (res.modelRoles) {
         setDataState((prev) => {
-          const base = (prev?.key === agent.key ? prev.res : null) ?? data;
-          return base ? { key: agent.key, res: { ...base, modelRoles: res.modelRoles } } : prev;
+          const base = (prev?.key === binding ? prev.res : null) ?? data;
+          return base ? { key: binding, res: { ...base, modelRoles: res.modelRoles } } : prev;
         });
       }
     } catch (err) {

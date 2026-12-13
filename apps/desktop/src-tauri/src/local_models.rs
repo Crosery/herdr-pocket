@@ -2013,7 +2013,50 @@ pub fn read_session_tail_model_and_thinking(
     let Some(path) = find_session_jsonl(home, h_norm, session_key) else {
         return (None, None);
     };
+    if h_norm == "codex" {
+        return read_codex_turn(&path).unwrap_or_default();
+    }
     read_jsonl_tail(&path)
+}
+
+// Match the host transcript line limit. Track absolute delimiters so that
+// even a very large tool result costs one scan and no growing buffer.
+const MAX_TRANSCRIPT_LINE_BYTES: u64 = 4 * 1024 * 1024;
+fn read_codex_turn(path: &Path) -> std::io::Result<(Option<String>, Option<String>)> {
+    let mut file = File::open(path)?;
+    let mut end = file.metadata()?.len();
+    let mut line_end = end;
+    let mut block = Vec::new();
+    let mut split_line = Vec::new();
+    while end > 0 {
+        let start = end.saturating_sub(SESSION_TAIL_BYTES);
+        block.resize((end - start) as usize, 0);
+        file.seek(SeekFrom::Start(start))?;
+        file.read_exact(&mut block)?;
+        let starts = block.iter().enumerate().rev()
+            .filter_map(|(i, &b)| (b == b'\n').then_some(start + i as u64 + 1))
+            .chain((start == 0).then_some(0));
+        for line_start in starts {
+            let len = line_end - line_start;
+            let stop = line_end;
+            line_end = line_start.saturating_sub(1);
+            if len == 0 || len > MAX_TRANSCRIPT_LINE_BYTES { continue; }
+            let line = if stop <= end {
+                &block[(line_start - start) as usize..(stop - start) as usize]
+            } else {
+                split_line.resize(len as usize, 0);
+                file.seek(SeekFrom::Start(line_start))?;
+                file.read_exact(&mut split_line)?;
+                &split_line[..]
+            };
+            let Ok(text) = std::str::from_utf8(line) else { continue };
+            if !text.contains("\"turn_context\"") && !text.contains("\"turn_start\"") { continue; }
+            let selection = parse_session_lines(text, true);
+            if selection.0.is_some() { return Ok(selection); }
+        }
+        end = start;
+    }
+    Ok((None, None))
 }
 
 fn read_jsonl_tail(path: &Path) -> (Option<String>, Option<String>) {
@@ -2043,7 +2086,10 @@ fn read_jsonl_tail(path: &Path) -> (Option<String>, Option<String>) {
     } else {
         &buf[..]
     };
-    let text = String::from_utf8_lossy(slice);
+    parse_session_lines(&String::from_utf8_lossy(slice), false)
+}
+
+fn parse_session_lines(text: &str, codex: bool) -> (Option<String>, Option<String>) {
     let mut model: Option<String> = None;
     let mut thinking: Option<String> = None;
 
@@ -2057,6 +2103,7 @@ fn read_jsonl_tail(path: &Path) -> (Option<String>, Option<String>) {
         };
         let ev_type = obj.get("type").and_then(Value::as_str).unwrap_or("");
 
+        if codex && !matches!(ev_type, "turn_context" | "turn_start") { continue; }
         if thinking.is_none() {
             let t = if ev_type == "thinking_level_change" {
                 obj.get("thinkingLevel")
@@ -2839,7 +2886,9 @@ pub fn build_local_agent_models_with_catalog(
                 None
             }
         })
-        .or_else(|| local_cfg.thinking_by_harness.get(&h_norm).filter(|s| s.as_str() != "persistent").cloned())
+        .or_else(|| local_cfg.thinking_by_harness.get(&h_norm).filter(|s| {
+            s.as_str() != "persistent" && (h_norm != "codex" || (current_model.is_none() && session_key.is_none()))
+        }).cloned())
         .or_else(|| effective_model.as_deref().and_then(infer_hyphen_effort));
 
     let raw_had_explicit_thinking: HashSet<String> = yml_catalog
@@ -3154,6 +3203,28 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();
         dir
+    }
+
+    #[test]
+    fn codex_reads_one_complete_turn_before_large_outputs() {
+        let home = make_temp_dir("codex-long");
+        let dir = home.join(".codex/sessions");
+        fs::create_dir_all(&dir).unwrap();
+        let id = "00000000-0000-0000-0000-000000000123";
+        let path = dir.join(format!("rollout-{id}.jsonl"));
+        let read = || read_session_tail_model_and_thinking(&home, "codex", &format!("codex:{id}"));
+        let turn = r#"{"type":"turn_context","payload":{"model":"demo/gpt-6.3-astra","effort":"persistent"}}"#;
+        let fast = r#"{"type":"turn_context","payload":{"model":"demo/gpt-6.3-astra-fast"}}"#;
+        for tail in [0, SESSION_TAIL_BYTES - 24, SESSION_TAIL_BYTES * 20] {
+            fs::write(&path, format!("{turn}\n{}\n", "x".repeat(tail as usize))).unwrap();
+            assert_eq!(read(), (Some("demo/gpt-6.3-astra".into()), Some("persistent".into())));
+        }
+        fs::write(&path, format!("{turn}\n{fast}\n")).unwrap();
+        assert_eq!(read(), (Some("demo/gpt-6.3-astra-fast".into()), None));
+        let long = turn.replace("\"model\"", &format!("\"instructions\":\"{}\",\"model\"", "界".repeat(120_000)));
+        fs::write(&path, format!("{fast}\n{long}\n")).unwrap();
+        assert_eq!(read(), (Some("demo/gpt-6.3-astra".into()), Some("persistent".into())));
+        fs::remove_dir_all(home).unwrap();
     }
 
     #[test]

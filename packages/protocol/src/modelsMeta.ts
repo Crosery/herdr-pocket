@@ -319,8 +319,9 @@ export function resolveThinkingLevelsForModel(
     : inferModelThinkingLevels(harness, id, { hasReasoningEvents, reasoning: matched?.reasoning });
   // The long-task mode is an exact Codex capability, never a model-family default.
   const result = levels.filter(level => level !== "persistent" || codexGpt);
-  if (codexGpt && isCurrent && catalogOrOpts.currentThinking?.toLowerCase() === "persistent" && !result.includes("persistent")) {
-    result.push("persistent");
+  const active = catalogOrOpts.currentThinking?.toLowerCase();
+  if (codexGpt && isCurrent && active && (active === "persistent" || active === "ultra" || active === "max") && !result.includes(active)) {
+    result.push(active);
   }
   return result;
 }
@@ -429,7 +430,7 @@ export function inferAgentModelAndThinking(
         ? levels
         : undefined;
   const rawThinking = colonEffort ?? hyphenEffort ?? explicitOptThinking;
-  if (hNorm === "codex" && rawThinking === "persistent" && /(?:^|\/)gpt-/i.test(base)) levels.push(rawThinking);
+  if (hNorm === "codex" && rawThinking && ["persistent", "ultra", "max"].includes(rawThinking) && /(?:^|\/)gpt-/i.test(base) && !levels.includes(rawThinking)) levels.push(rawThinking);
   const currentThinking =
     thinkingLevels && thinkingLevels.length > 0
       ? clampThinkingLevel(thinkingLevels, rawThinking, trimmed)
@@ -1360,6 +1361,12 @@ function parseClaudeStatusLine(
   return null;
 }
 
+/** Older hosts reported only `gpt-X.Y` for a spaced Codex display name. */
+export function refinesCodexFamily(current?: string, observed?: string): boolean {
+  return Boolean(current && observed && /^gpt-\d+(?:\.\d+)?$/i.test(current) &&
+    observed.split("/").at(-1)?.toLowerCase().startsWith(`${current.toLowerCase()}-`));
+}
+
 function parseCodexOrGeminiStatusLine(
   hNorm: string,
   line: string,
@@ -1402,7 +1409,19 @@ function parseCodexOrGeminiStatusLine(
       if (/^[›»>❯]\s/.test(lead) || /\bAsk\s+Codex\b/i.test(lead)) continue;
       // Only treat as Codex status line when followed by path/context/branch segment OR matches known model display.
       const hasFooterPeer = segs.length >= 2 && segs.slice(1).some((s) => isNonModelStatusSegment(s) || /^[\w./~-]+$/.test(s));
-      const cleanLead = stripTerminalIcons(lead).replace(/\s+/g, " ").trim();
+      // In GPT catalog labels “(Fast)” is a variant, not a parenthesized effort.
+      const cleanLead = stripTerminalIcons(lead).replace(/\s+/g, " ").trim()
+        .replace(/^(gpt-\d[\w. -]*?) \(fast\)(?= |$)/i, "$1 Fast");
+      // A scoped Codex model is printed in two fields: `GPT-6.3 Astra · demo persistent`.
+      // Only consume the adjacent field. A later path, title or catalog sibling is not a provider.
+      if (/^gpt-\d[\w.-]*(?: [a-z0-9._-]+)*$/i.test(cleanLead) && segs[1]) {
+        const scoped = /^([a-z0-9][\w.-]*(?:\/[a-z0-9][\w.-]*)*)\s+(.+)$/i.exec(segs[1]);
+        const level = scoped && parseTerminalEffortToken(scoped[2]!, { allowAuto: false });
+        if (scoped && level && !parseTerminalEffortToken(segs[1]) && !/ (?:low|medium|high|xhigh|max|ultra|persistent)$/i.test(cleanLead)) {
+          const id = `${scoped[1]}/${toModelSlug(cleanLead)}`;
+          return { currentModel: matchCodex(id, level)?.id ?? id, currentThinking: level };
+        }
+      }
       const tailEffMatch =
         /^(.+?)\s+(?:\(([^)]+)\)|(extra[\s-]+high|minimal|min|light|low|lo|medium|med|high|hi|xhigh|xhi|max|ultra|none|persistent))$/i.exec(
           cleanLead,
@@ -1422,9 +1441,8 @@ function parseCodexOrGeminiStatusLine(
       }
       if (hasFooterPeer && looksLikeModelDisplayOrId(cleanLead)) {
         const hit = matchCodex(cleanLead);
-        if (hit) {
-          return { currentModel: hit.id };
-        }
+        if (hit) return { currentModel: hit.id };
+        if (/^gpt-\d[\w.-]*(?: [a-z0-9._-]+)*$/i.test(cleanLead)) return { currentModel: toModelSlug(cleanLead) };
       }
     }
     const m = /\b((?:gpt-[a-z0-9._-]+|o[134](?:-[a-z0-9._-]+)?|codex-[a-z0-9._-]+))\b(?:\s*(?:\(([^)]+)\)|[·•|]?\s*(extra[\s-]+high|minimal|min|light|low|lo|medium|med|high|hi|xhigh|xhi|max|ultra|none|persistent)\b))?/i.exec(
@@ -1581,7 +1599,9 @@ export function applyTerminalModelFallback(
   if (!parsed.currentModel && !parsed.currentThinking) return base;
 
   const curModel = base.currentModel?.trim() || "";
-  const rawResolvedModel = curModel || parsed.currentModel;
+  const codex = normalizeSwitchHarness(effectiveHarness) === "codex";
+  const refine = codex && !base.currentThinking && refinesCodexFamily(curModel, parsed.currentModel);
+  const rawResolvedModel = refine ? parsed.currentModel : curModel || parsed.currentModel;
   const matchedOpt = rawResolvedModel
     ? findModelOptionForModel(models, rawResolvedModel, {
         harness: effectiveHarness,
@@ -1595,7 +1615,6 @@ export function applyTerminalModelFallback(
     nextModels.unshift({ id: nextModel, label: nextModel, source: "current" });
   }
 
-  const codex = normalizeSwitchHarness(effectiveHarness) === "codex";
   const terminalThinking = !codex || sameModelId(parsed.currentModel, nextModel) ? parsed.currentThinking : undefined;
   const nextLevels = resolveThinkingLevelsForModel(
     {

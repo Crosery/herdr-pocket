@@ -26,10 +26,14 @@ const REMOTE_RACE_MS = 800;
 interface CacheEntry {
   at: number;
   ttl: number;
-  model: string;
-  thinkingLevel: string;
-  sessionKey: string;
+  binding: string;
   res: AgentModelsResult;
+}
+
+/** A pane key can survive a process restart, session replacement or /clear. */
+export function modelCatalogBinding(agent: Agent): string {
+  return JSON.stringify([agent.deviceId, agent.key, agent.harness, agent.source, agent.programPid,
+    agent.sessionKey, agent.sessionClearedAt, agent.isShell, agent.exitedToShell, agent.model, agent.thinkingLevel]);
 }
 
 const modelsCache = new Map<string, CacheEntry>();
@@ -104,9 +108,7 @@ function getCachedEntry(agent: Agent): AgentModelsResult | null {
   const entry = modelsCache.get(agent.key);
   if (!entry) return null;
   if (
-    entry.model !== (agent.model ?? "") ||
-    entry.thinkingLevel !== (agent.thinkingLevel ?? "").trim().toLowerCase() ||
-    entry.sessionKey !== (agent.sessionKey ?? "") ||
+    entry.binding !== modelCatalogBinding(agent) ||
     Date.now() - entry.at >= entry.ttl
   ) {
     modelsCache.delete(agent.key);
@@ -126,9 +128,7 @@ export function seedModelCatalogCacheForTest(agent: Agent, res: AgentModelsResul
   modelsCache.set(agent.key, {
     at: Date.now(),
     ttl: CACHE_TTL_MS,
-    model: agent.model ?? "",
-    thinkingLevel: (agent.thinkingLevel ?? "").trim().toLowerCase(),
-    sessionKey: agent.sessionKey ?? "",
+    binding: modelCatalogBinding(agent),
     res,
   });
 }
@@ -137,9 +137,10 @@ export function seedModelCatalogCacheForTest(agent: Agent, res: AgentModelsResul
 export function patchCachedAgentModelMeta(
   agentKey: string,
   patch: { currentModel?: string; currentThinking?: string; modelRoles?: Record<string, string> },
+  binding?: string,
 ): void {
   const entry = modelsCache.get(agentKey);
-  if (!entry) return;
+  if (!entry || (binding && entry.binding !== binding)) return;
   const nextModel = patch.currentModel ? stripModelEffortSuffix(patch.currentModel) : entry.res.currentModel;
   const nextRoles = patch.modelRoles
     ? { ...(entry.res.modelRoles ?? {}), ...patch.modelRoles }
@@ -510,7 +511,7 @@ export async function fetchAgentModelsWithFallback(
     if (cached) return applyReasoningEventsFallback(cached, agent, opts.hasReasoningEvents);
   }
 
-  const reqKey = `${agent.deviceId}\0${agent.key}\0${agent.model ?? ""}\0${agent.thinkingLevel ?? ""}\0${agent.sessionKey ?? ""}`;
+  const reqKey = modelCatalogBinding(agent);
   if (!opts.force && useDefaultDeps) {
     const existing = inflightRequests.get(reqKey);
     if (existing) {
@@ -665,9 +666,7 @@ export async function fetchAgentModelsWithFallback(
           modelsCache.set(agent.key, {
             at: Date.now(),
             ttl: finalLate.models.length > 0 ? CACHE_TTL_MS : TRANSIENT_FALLBACK_TTL_MS,
-            model: agent.model ?? "",
-            thinkingLevel: (agent.thinkingLevel ?? "").trim().toLowerCase(),
-            sessionKey: agent.sessionKey ?? "",
+            binding: modelCatalogBinding(agent),
             res: finalLate,
           });
         }
@@ -703,9 +702,7 @@ export async function fetchAgentModelsWithFallback(
       modelsCache.set(agent.key, {
         at: Date.now(),
         ttl: !usedTransientLocal && result.models.length > 0 ? CACHE_TTL_MS : TRANSIENT_FALLBACK_TTL_MS,
-        model: agent.model ?? "",
-        thinkingLevel: (agent.thinkingLevel ?? "").trim().toLowerCase(),
-        sessionKey: agent.sessionKey ?? "",
+        binding: modelCatalogBinding(agent),
         res: result,
       });
     }
@@ -853,6 +850,7 @@ export function useAutoAgentModelMeta(
   const hasReasoningEvents = opts?.hasReasoningEvents;
   const thinkingLevel = opts?.thinkingLevel ?? agent.thinkingLevel;
   const enabled = opts?.enabled !== false;
+  const binding = modelCatalogBinding(agent);
 
   const [fetched, setFetched] = useState<{
     key: string;
@@ -860,7 +858,7 @@ export function useAutoAgentModelMeta(
   } | null>(() => {
     if (agent.isShell) return null;
     const hit = getCachedEntry(agent);
-    return hit ? { key: agent.key, res: hit } : null;
+    return hit ? { key: binding, res: hit } : null;
   });
 
   const [override, setOverride] = useState<{
@@ -877,7 +875,7 @@ export function useAutoAgentModelMeta(
 
   useEffect(() => {
     setOverride((prev) => {
-      if (!prev || prev.key !== agent.key) return prev;
+      if (!prev || prev.key !== binding) return null;
       const modelChanged = Boolean(agent.model) && agent.model !== prev.baseModel;
       const thinkingChanged = Boolean(agent.thinkingLevel) && agent.thinkingLevel !== prev.baseThinking;
       if (modelChanged || thinkingChanged) {
@@ -885,7 +883,7 @@ export function useAutoAgentModelMeta(
       }
       return prev;
     });
-  }, [agent.key, agent.model, agent.thinkingLevel]);
+  }, [binding, agent.key, agent.model, agent.thinkingLevel]);
 
   useEffect(() => {
     if (typeof window === "undefined") return;
@@ -893,13 +891,13 @@ export function useAutoAgentModelMeta(
       const targetKey = (e as CustomEvent<{ agentKey?: string }>).detail?.agentKey;
       if (!targetKey || targetKey === agent.key) {
         invalidateModelCatalogCache(agent.key);
-        setOverride((prev) => (prev?.key === agent.key ? null : prev));
+        setOverride((prev) => (prev?.key === binding ? null : prev));
         setRev((n) => n + 1);
       }
     };
     window.addEventListener("pocket:model-refresh", onRefresh);
     return () => window.removeEventListener("pocket:model-refresh", onRefresh);
-  }, [agent.key]);
+  }, [agent.key, binding]);
 
   useEffect(() => {
     if (agent.isShell || !enabled) return;
@@ -910,26 +908,26 @@ export function useAutoAgentModelMeta(
       force,
       hasReasoningEvents,
       onUpdate: (res) => {
-        if (alive) setFetched({ key: agent.key, res });
+        if (alive) setFetched({ key: binding, res });
       },
     }).then((res) => {
-      if (alive) setFetched({ key: agent.key, res });
+      if (alive) setFetched({ key: binding, res });
     });
     return () => {
       alive = false;
     };
-  }, [agent.key, agent.deviceId, agent.harness, agent.model, agent.thinkingLevel, agent.sessionKey, agent.source, agent.isShell, enabled, hasReasoningEvents, rev]);
+  }, [binding, agent.key, agent.deviceId, agent.harness, agent.model, agent.thinkingLevel, agent.sessionKey, agent.source, agent.isShell, enabled, hasReasoningEvents, rev]);
 
   const refresh = useCallback(() => {
     invalidateModelCatalogCache(agent.key);
     setRev((n) => n + 1);
-  }, [agent.key]);
+  }, [agent.key, binding]);
 
   const applyOverride = useCallback(
     (patch: { currentModel?: string; currentThinking?: string; modelRoles?: Record<string, string> }) => {
-      patchCachedAgentModelMeta(agent.key, patch);
+      patchCachedAgentModelMeta(agent.key, patch, binding);
       setOverride((prev) => {
-        const sameKey = prev?.key === agent.key;
+        const sameKey = prev?.key === binding;
         const nextModel = patch.currentModel
           ? stripModelEffortSuffix(patch.currentModel)
           : sameKey
@@ -953,7 +951,7 @@ export function useAutoAgentModelMeta(
               ? prev.fallbackThinkingCandidate
               : undefined;
         return {
-          key: agent.key,
+          key: binding,
           baseModel: agent.model,
           baseThinking: agent.thinkingLevel,
           currentModel: nextModel,
@@ -967,17 +965,17 @@ export function useAutoAgentModelMeta(
         };
       });
     },
-    [agent.key, agent.model, agent.thinkingLevel],
+    [binding, agent.key, agent.model, agent.thinkingLevel],
   );
 
   const clearOverride = useCallback(() => {
     invalidateModelCatalogCache(agent.key);
-    setOverride((prev) => (prev?.key === agent.key ? null : prev));
+    setOverride((prev) => (prev?.key === binding ? null : prev));
     setRev((n) => n + 1);
-  }, [agent.key]);
+  }, [agent.key, binding]);
 
-  const activeFetched = fetched?.key === agent.key ? fetched.res : null;
-  const activeOverride = override?.key === agent.key ? override : null;
+  const activeFetched = fetched?.key === binding ? fetched.res : null;
+  const activeOverride = override?.key === binding ? override : null;
 
   return computeAutoAgentModelMeta(agent, {
     fetched: activeFetched,

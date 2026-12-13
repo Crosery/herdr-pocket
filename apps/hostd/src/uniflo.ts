@@ -1627,6 +1627,70 @@ function parseJsonlTailText(text: string): {
   };
 }
 
+// A turn can be followed by many blocks of tool output. Buffer only a split
+// line, with the same ceiling as full transcript reads. Never parse fragments
+// of an over-limit line or join fields from different turns.
+const TRANSCRIPT_BLOCK_BYTES = 128 * 1024;
+function codexTurnReader() {
+  const parts: Buffer[] = [];
+  let length = 0;
+  return (block: Buffer, first: boolean) => {
+    let end = block.length;
+    while (end > 0) {
+      const nl = block.lastIndexOf(10, end - 1);
+      const fragment = block.subarray(nl + 1, end);
+      length += fragment.length;
+      if (nl < 0 && !first) {
+        // The caller reuses its read buffer for the next block.
+        if (length <= MAX_FULL_TRANSCRIPT_LINE_BYTES) parts.push(Buffer.from(fragment));
+        else parts.length = 0;
+        break;
+      }
+      const line = length > MAX_FULL_TRANSCRIPT_LINE_BYTES ? null
+        : parts.length ? Buffer.concat([fragment, ...parts.reverse()], length) : fragment;
+      length = 0;
+      parts.length = 0;
+      end = nl;
+      if (!line || !(line.includes('"turn_context"') || line.includes('"turn_start"'))) continue;
+      try {
+        const item = JSON.parse(line.toString("utf8"));
+        if (item?.type !== "turn_context" && item?.type !== "turn_start") continue;
+        const meta = extractMetaFromParsedJsonlObject(item, true, true);
+        if (meta.model) return meta;
+      } catch { /* incomplete append or malformed JSONL */ }
+    }
+    return undefined;
+  };
+}
+
+async function latestCodexTurn(fh: Awaited<ReturnType<typeof openAsync>>, size: number, previousSize = 0) {
+  const scan = codexTurnReader();
+  const buffer = Buffer.allocUnsafe(Math.min(TRANSCRIPT_BLOCK_BYTES, size));
+  while (size > 0) {
+    const count = Math.min(size, buffer.length);
+    size -= count;
+    const { bytesRead } = await fh.read(buffer, 0, count, size);
+    if (bytesRead !== count) throw new Error("Transcript changed during read");
+    // Include any unfinished line from the previous append, even when the
+    // split fell in the middle of the type name or a UTF-8 character.
+    const block = buffer.subarray(0, count);
+    const boundary = size < previousSize ? block.lastIndexOf(10, previousSize - size - 1) : -1;
+    const turn = scan(block.subarray(boundary + 1), size === 0 || boundary >= 0);
+    if (turn || boundary >= 0) return turn;
+  }
+  return undefined;
+}
+
+export async function readCodexSessionTurn(path: string) {
+  const fh = await openAsync(path, "r");
+  try {
+    const st = await fh.stat();
+    return st.isFile() ? await latestCodexTurn(fh, st.size) : undefined;
+  } finally {
+    await fh.close();
+  }
+}
+
 const MAX_OVERSIZED_TAIL_LOOKBACK_STEPS = 16;
 const REUSABLE_SYNC_TAIL_BUF = Buffer.allocUnsafe(DEFAULT_TRANSCRIPT_TAIL_BYTES);
 
@@ -1716,6 +1780,7 @@ async function readCompleteTailTextAsync(
 export function readJsonlModelAndThinkingTail(
   rawPath: string,
   maxBytes = DEFAULT_TRANSCRIPT_TAIL_BYTES,
+  codex = false,
 ): { model?: string; thinkingLevel?: string; queuedItems?: string[] } {
   const filePath = resolveTranscriptPath(rawPath);
   if (!filePath) return {};
@@ -1726,6 +1791,19 @@ export function readJsonlModelAndThinkingTail(
     try {
       const st = fstatSync(fd);
       if (!st.isFile() || st.size <= 0) return {};
+      if (codex) {
+        const scan = codexTurnReader();
+        const buf = Buffer.allocUnsafe(Math.min(st.size, TRANSCRIPT_BLOCK_BYTES));
+        let end = st.size;
+        while (end > 0) {
+          const count = Math.min(end, buf.length);
+          end -= count;
+          if (readSync(fd, buf, 0, count, end) !== count) return {};
+          const turn = scan(buf.subarray(0, count), end === 0);
+          if (turn) return turn;
+        }
+        return {};
+      }
       text = readCompleteTailTextSync(fd, st.size, maxBytes);
     } finally {
       closeSync(fd);
@@ -1796,6 +1874,7 @@ export class UnifloAdapter {
       mtimeMs?: number;
       size?: number;
       ino?: number;
+      source?: string;
       lastReadOffset?: number;
       lastAsyncCheckAt?: number;
       hasQueueOp?: boolean;
@@ -2792,7 +2871,7 @@ export class UnifloAdapter {
         const st = await statAsync(resolvedSource).catch(() => null);
         if (!st || !st.isFile()) return;
         const prev = this.transcriptMetaCache.get(sessionKey);
-        if (prev && prev.ino === st.ino && prev.size === st.size && prev.mtimeMs === st.mtimeMs) {
+        if (prev && prev.source === rawSource && prev.ino === st.ino && prev.size === st.size && prev.mtimeMs === st.mtimeMs) {
           prev.updatedAt = updatedAt;
           prev.lastAsyncCheckAt = now;
           return;
@@ -2800,14 +2879,13 @@ export class UnifloAdapter {
         let parsed: { model?: string; thinkingLevel?: string; queuedItems?: string[]; hasQueueOp: boolean };
         const fh = await openAsync(resolvedSource, "r");
         try {
-          const canIncremental =
-            Boolean(prev) &&
-            prev!.ino === st.ino &&
-            typeof prev!.lastReadOffset === "number" &&
-            st.size > prev!.lastReadOffset &&
-            st.size - prev!.lastReadOffset <= 128 * 1024 &&
-            !prev!.hasQueueOp;
-          if (canIncremental) {
+          const appended = prev?.source === rawSource && prev.ino === st.ino &&
+            prev.lastReadOffset !== undefined && st.size > prev.lastReadOffset;
+          if (sessionKey.startsWith("codex:")) {
+            const turn = await latestCodexTurn(fh, st.size, appended ? prev.lastReadOffset : 0);
+            const current = turn ?? (appended ? prev : undefined);
+            parsed = { model: current?.model, thinkingLevel: current?.thinkingLevel, hasQueueOp: false };
+          } else if (appended && st.size - prev.lastReadOffset! <= TRANSCRIPT_BLOCK_BYTES && !prev.hasQueueOp) {
             const deltaLen = st.size - prev!.lastReadOffset!;
             const deltaBuf = Buffer.allocUnsafe(deltaLen);
             const { bytesRead } = await fh.read(deltaBuf, 0, deltaLen, prev!.lastReadOffset!);
@@ -2832,6 +2910,7 @@ export class UnifloAdapter {
         }
 
         const nextMeta = {
+          source: rawSource,
           updatedAt,
           mtimeMs: st.mtimeMs,
           size: st.size,
@@ -3247,6 +3326,7 @@ export class UnifloAdapter {
       if (!s) return a;
       const kids = this.childCounts.get(s.key);
       let meta = this.transcriptMetaCache.get(s.key);
+      if (meta?.source !== s.source) meta = undefined;
       if (s.source?.trim()) {
         if (this.asyncTranscriptMeta) {
           // H1: pure in-memory read on 100ms publishNow(); trigger throttled async incremental tail refresh off the main loop.
@@ -3276,8 +3356,8 @@ export class UnifloAdapter {
           const statChanged =
             mtimeMs !== undefined && size !== undefined && meta !== undefined && (meta.mtimeMs !== mtimeMs || meta.size !== size);
           if (!meta || meta.updatedAt !== s.updated_at || statChanged) {
-            const read = readJsonlModelAndThinkingTail(s.source);
-            meta = { updatedAt: s.updated_at, mtimeMs, size, ...read };
+            const read = readJsonlModelAndThinkingTail(s.source, DEFAULT_TRANSCRIPT_TAIL_BYTES, s.key.startsWith("codex:"));
+            meta = { source: s.source, updatedAt: s.updated_at, mtimeMs, size, ...read };
             if (this.transcriptMetaCache.has(s.key)) {
               this.transcriptMetaCache.delete(s.key);
             } else if (this.transcriptMetaCache.size >= MAX_TRANSCRIPT_META_CACHE) {

@@ -26,6 +26,7 @@ import {
   parseTerminalModelAndThinking,
   resolveThinkingLevelsForModel,
   sameModelId,
+  refinesCodexFamily,
   stripModelEffortSuffix,
   type Agent,
   type AgentModelOption,
@@ -35,7 +36,7 @@ import {
 } from "@herdr-pocket/protocol";
 import { findPrograms } from "./create.ts";
 import { endsInPanel } from "./hc.ts";
-import { harnessId, readJsonlModelAndThinkingTail } from "./uniflo.ts";
+import { harnessId, readCodexSessionTurn, readJsonlModelAndThinkingTail } from "./uniflo.ts";
 
 const execFileAsync = promisify(execFile);
 
@@ -1867,7 +1868,7 @@ async function findSessionJsonlPath(sessionKey: string, harnessHint: string, hom
 }
 
 /**
- * Tail-reads the newest ~128 KB of a live session `.jsonl` file backwards to extract the latest
+ * Read the latest Codex turn or a bounded tail of other session logs to extract the latest
  * `thinking_level_change`, `model_change`, Antigravity `PLANNER_RESPONSE`, Claude effort/thinkingMetadata, or Codex `reasoning_effort`.
  */
 export async function readSessionLiveModelAndThinking(opts: {
@@ -1894,7 +1895,10 @@ export async function readSessionLiveModelAndThinking(opts: {
   }
   if (!filePath) return {};
 
-  const tail = readJsonlModelAndThinkingTail(filePath, SESSION_TAIL_BYTES);
+  const codex = normHarnessKey(opts.harness ?? opts.sessionKey?.split(":")[0] ?? "") === "codex";
+  const tail = codex ? await readCodexSessionTurn(filePath).catch(() => undefined)
+    : readJsonlModelAndThinkingTail(filePath, SESSION_TAIL_BYTES);
+  if (!tail) return {};
   return {
     ...(tail.model ? { currentModel: tail.model } : {}),
     ...(tail.thinkingLevel ? { currentThinking: tail.thinkingLevel } : {}),
@@ -2084,7 +2088,7 @@ export async function getAgentModels(
   }
 
   let rawModel = opts.currentModelOverride?.trim() || "";
-  if (!rawModel) {
+  if (!rawModel || (hNorm === "codex" && !opts.currentThinkingOverride && refinesCodexFamily(rawModel, liveSession.currentModel))) {
     const agentM = agent.model?.trim() || "";
     const liveM = liveSession.currentModel?.trim() || "";
     if (liveM) {
@@ -2138,7 +2142,8 @@ export async function getAgentModels(
     const screenText = await opts.readTerminalTail().catch(() => "");
     if (screenText && !endsInPanel(screenText)) {
       const termParsed = parseTerminalModelAndThinking(agent.harness, screenText, combinedCatalog);
-      if (termParsed.currentModel && (!liveModel || preferClaudeLiveScreen)) {
+      if (termParsed.currentModel && (!liveModel || preferClaudeLiveScreen ||
+          (hNorm === "codex" && !liveThinking && refinesCodexFamily(liveModel, termParsed.currentModel)))) {
         liveModel = termParsed.currentModel;
       }
       if (termParsed.currentThinking && matchesCurrent(termParsed.currentModel) && (!liveThinking || (preferClaudeLiveScreen && !opts.currentThinkingOverride?.trim()))) {
@@ -2156,7 +2161,7 @@ export async function getAgentModels(
   let currentThinking =
     liveThinking ||
     (hNorm === "omp" ? ompLocal.defaultThinking : undefined) ||
-    (localCfg.thinkingByHarness[hNorm] !== "persistent" ? localCfg.thinkingByHarness[hNorm] : undefined) ||
+    (hNorm !== "codex" && localCfg.thinkingByHarness[hNorm] !== "persistent" ? localCfg.thinkingByHarness[hNorm] : undefined) ||
     inferred.currentThinking ||
     undefined;
 
