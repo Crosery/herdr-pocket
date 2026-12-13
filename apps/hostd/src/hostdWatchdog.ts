@@ -400,7 +400,10 @@ export async function runWatchdog(root: string, ticket: Ticket, deps: WatchDeps)
     let interval = FIRST_PROBE_MS;
     while (unchanged(reverted) && deps.now() < end) {
       const state = await read();
-      if (state && healthy(state, expected) && (await deps.owned(state.pid))) return unchanged(reverted);
+      if (state && healthy(state, expected) && (await deps.owned(state.pid))) {
+        const confirmed = await read();
+        if (confirmed?.pid === state.pid && healthy(confirmed, expected)) return unchanged(reverted);
+      }
       await deps.sleep(interval);
       interval = Math.min(interval * 2, PROBE_TIMEOUT_MS);
     }
