@@ -38,7 +38,7 @@ test('two viewer profiles share a sealed task, linked releases feed and deletes 
     try {
       if (req.method === 'GET') {
         const after = Number(url.searchParams.get('after') ?? '0') || 0;
-        const page = workspace.read(after);
+        const page = workspace.page(after);
         res.writeHead(200, { 'content-type': 'application/json' });
         res.end(JSON.stringify(page));
         return;
