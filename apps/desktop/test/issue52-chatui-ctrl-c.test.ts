@@ -116,7 +116,7 @@ describe("Issue #52 Bug 1: ChatUI Ctrl+C PTY forwarding", () => {
     const fileEditor = { tagName: "TEXTAREA", selectionStart: 0, selectionEnd: 0 };
     const richEdit = { tagName: "DIV", isContentEditable: true };
     const xtermInput = { tagName: "DIV", closest: (sel: string) => (sel.includes(".xterm") ? {} : null) };
-    const pipNode = { tagName: "DIV", closest: (sel: string) => (sel === ".session-portal-pip" ? {} : null) };
+    const pipNode = { tagName: "DIV", closest: (sel: string) => (sel.includes(".session-portal-pip") ? {} : null) };
     const sidebarNode = { tagName: "BUTTON", closest: () => null };
     const body = { tagName: "BODY" };
 
@@ -151,6 +151,48 @@ describe("Issue #52 Bug 1: ChatUI Ctrl+C PTY forwarding", () => {
       localModalOpen: false,
     });
     assert.equal(shouldForwardChatCtrlC(baseInput(pipCtx)), false);
+
+    // Search toolbar ([data-testid="pane-find-bar"] / role="search") toggle & nav buttons -> blocked
+    const findToggleBtn = {
+      tagName: "BUTTON",
+      closest: (sel: string) =>
+        sel.includes('[data-testid="pane-find-bar"]') || sel.includes('[role="search"]') ? {} : null,
+    };
+    const findBarBtnCtx = resolveChatCtrlCDomContext({
+      target: findToggleBtn,
+      chatPaneEl: { contains: () => true },
+      composerEl: composer,
+      doc: { body, activeElement: findToggleBtn, querySelector: () => null, defaultView: null },
+      shellOverlayOpen: false,
+      localModalOpen: false,
+    });
+    assert.equal(shouldForwardChatCtrlC(baseInput(findBarBtnCtx)), false);
+
+    // Even if keydown target falls back to body while activeElement is inside pane-find-bar -> blocked
+    const findBarActiveCtx = resolveChatCtrlCDomContext({
+      target: body,
+      chatPaneEl: { contains: () => true },
+      composerEl: composer,
+      doc: { body, activeElement: findToggleBtn, querySelector: () => null, defaultView: null },
+      shellOverlayOpen: false,
+      localModalOpen: false,
+    });
+    assert.equal(shouldForwardChatCtrlC(baseInput(findBarActiveCtx)), false);
+
+    // Inline popover listbox/menu button inside chat pane -> blocked
+    const listboxBtn = {
+      tagName: "BUTTON",
+      closest: (sel: string) => (sel.includes('[role="listbox"]') ? {} : null),
+    };
+    const listboxCtx = resolveChatCtrlCDomContext({
+      target: listboxBtn,
+      chatPaneEl: { contains: () => true },
+      composerEl: composer,
+      doc: { body, activeElement: listboxBtn, querySelector: () => null, defaultView: null },
+      shellOverlayOpen: false,
+      localModalOpen: false,
+    });
+    assert.equal(shouldForwardChatCtrlC(baseInput(listboxCtx)), false);
 
     // Sidebar button outside chat pane -> blocked
     const sidebarCtx = resolveChatCtrlCDomContext({
