@@ -574,6 +574,7 @@ class SocketLink implements Link {
         notifyReleaseAvailable(f.latestRelease || f.serverVersion);
         // Catch up on anything the assistant said, or another phone changed, while this socket was down.
         void loadAssistant();
+        void import("./assistantWorkspace").then(m => m.invalidateAssistantWorkspace()).catch(() => {});
         onLinkBack();
         break;
       }

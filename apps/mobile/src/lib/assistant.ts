@@ -136,6 +136,9 @@ export function onAssistantFrame(f: ServerFrame): boolean {
     case "assistant_busy":
       useAssistant.setState({ busy: f.busy, busyLabel: f.label ?? null });
       return true;
+    case "assistant_workspace":
+      void import("./assistantWorkspace").then(m => m.invalidateAssistantWorkspace(f.version)).catch(() => {});
+      return true;
     case "assistant_reset":
       void loadAssistant();
       return true;
@@ -148,9 +151,10 @@ export function onAssistantFrame(f: ServerFrame): boolean {
 }
 
 async function api<T>(path: string, init: { method?: string; body?: unknown } = {}): Promise<T> {
-  const server = useSettings.getState().server;
+  const { server, deviceId } = useSettings.getState();
   if (!server) throw new Error("还没连上服务器");
   const token = await loadToken();
+  if (server !== useSettings.getState().server || deviceId !== useSettings.getState().deviceId) throw new Error("连接已切换");
   const abort = new AbortController();
   const timer = setTimeout(() => abort.abort(), 15_000);
   let res: Response;
@@ -272,3 +276,5 @@ export async function updateAssistantPlugins(patch: {
     throw e;
   }
 }
+
+export { api as assistantRequest };

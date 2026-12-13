@@ -3949,6 +3949,8 @@ export type ServerFrame =
   | { type: "assistant_busy"; busy: boolean; label?: string }
   /** The thread was cleared or reminders changed: refetch GET /v1/assistant. */
   | { type: "assistant_reset" }
+  /** A viewer committed a task or source. Only the version travels over the socket. */
+  | { type: "assistant_workspace"; version: number }
   /** The assistant's configuration or a prompt changed (from some phone): refetch what is on screen. */
   | { type: "assistant_config"; rev: number; by?: string; what: "config" | "prompts" };
 
@@ -7512,3 +7514,5 @@ export * from "./todoProjection.ts";
 export * from "./quotaSummary.ts";
 export * from "./harnesses/index.ts";
 export * from "./turnTelemetry.ts";
+
+export * from "./assistantWorkspace.ts";
