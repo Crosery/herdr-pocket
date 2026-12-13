@@ -1,4 +1,5 @@
 import { canInterruptFocused } from "../lib/interactionScope";
+import { resolveChatCtrlCDomContext, shouldForwardChatCtrlC } from "../lib/chatCtrlC";
 import { memo, useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState, type CSSProperties, type DragEvent } from "react";
 import {
   ArrowDown,
@@ -4940,6 +4941,88 @@ export const AgentDetailPanel = memo(function AgentDetailPanel({
   selectModeRef.current = selectMode;
   const sendKeysRef = useRef(sendKeys);
   sendKeysRef.current = sendKeys;
+  const chatPaneRef = useRef<HTMLDivElement | null>(null);
+  const chatCtrlCStateRef = useRef({
+    activeMode,
+    focused: !embedded || focused,
+    hostOnline,
+    isShell: Boolean(agent.isShell),
+    exitedToShell,
+    sessionEnded,
+    viewingSubagent: Boolean(activeSub),
+    localModalOpen: Boolean(portalOrigin !== null || rewindOpen),
+    agentKey: agent.key,
+    agentStatus: agent.status,
+  });
+  chatCtrlCStateRef.current = {
+    activeMode,
+    focused: !embedded || focused,
+    hostOnline,
+    isShell: Boolean(agent.isShell),
+    exitedToShell,
+    sessionEnded,
+    viewingSubagent: Boolean(activeSub),
+    localModalOpen: Boolean(portalOrigin !== null || rewindOpen),
+    agentKey: agent.key,
+    agentStatus: agent.status,
+  };
+
+  useEffect(() => {
+    if (!visible || activeMode !== "chat") return;
+    const onChatCtrlC = (e: KeyboardEvent) => {
+      if (!e.ctrlKey || e.metaKey || e.altKey || e.shiftKey) return;
+      const st = chatCtrlCStateRef.current;
+      const shellState = shellStore.get();
+      const shellOverlayOpen = Boolean(
+        shellState.settings ||
+          shellState.palette ||
+          shellState.browserHubOpen ||
+          shellState.recoveryOpen ||
+          shellState.workbenchMode === "assistant" ||
+          overlayStore.get().open > 0,
+      );
+      const domCtx = resolveChatCtrlCDomContext({
+        target: e.target,
+        chatPaneEl: chatPaneRef.current,
+        composerEl: composer.textareaRef.current,
+        doc: document,
+        shellOverlayOpen,
+        localModalOpen: st.localModalOpen,
+      });
+      const imeGuarded = domCtx.targetIsComposer ? composer.isImeGuarded(e) : false;
+      if (
+        !shouldForwardChatCtrlC({
+          key: e.key,
+          code: e.code,
+          ctrlKey: e.ctrlKey,
+          metaKey: e.metaKey,
+          altKey: e.altKey,
+          shiftKey: e.shiftKey,
+          repeat: e.repeat,
+          isComposing: e.isComposing,
+          keyCode: e.keyCode,
+          defaultPrevented: e.defaultPrevented,
+          activeMode: st.activeMode,
+          visible: visibleRef.current,
+          focused: st.focused,
+          hostOnline: st.hostOnline,
+          isShell: st.isShell,
+          exitedToShell: st.exitedToShell,
+          sessionEnded: st.sessionEnded,
+          viewingSubagent: st.viewingSubagent,
+          imeGuarded,
+          ...domCtx,
+        })
+      ) {
+        return;
+      }
+      e.preventDefault();
+      logAction("ui", "ui.chat.ctrl_c", { agent: st.agentKey, status: st.agentStatus });
+      void sendKeysRef.current(["ctrl+c"]);
+    };
+    window.addEventListener("keydown", onChatCtrlC);
+    return () => window.removeEventListener("keydown", onChatCtrlC);
+  }, [visible, activeMode, composer]);
 
   const handleTimelineOpenSub = useCallback(
     (s: SubSession) => selectSubInPlace(s, subTrailRef.current),
@@ -5440,6 +5523,7 @@ export const AgentDetailPanel = memo(function AgentDetailPanel({
 
       {chatVisited ? (
       <div
+        ref={chatPaneRef}
         className={`chat-pane-layer${activeMode === "chat" ? " is-active" : " is-hidden"}${hasRtPin ? " has-rt-pin" : ""}${hasAskDeck ? " has-ask-deck" : ""}${hasQueueShelf ? " has-queue" : ""}${hasOverlayPop ? " has-overlay-pop" : ""}${hasPaneFind ? " has-pane-find" : ""}`}
         aria-hidden={activeMode !== "chat"}
         inert={activeMode !== "chat" || !visible ? true : undefined}
