@@ -14,7 +14,7 @@ import {
 import { base, cleanTitle, debounce, lineSplitter, run } from "./util.ts";
 import { HcScreens, type PasteOptions, type ScreenLines, type ScreenSnapshot } from "./hcscreen.ts";
 import { defaultHcBin, programName } from "./platform.ts";
-import { interactiveAgentPtyArgv, launcherName, LAUNCHER_LABEL, ptyLauncher, returnedShell } from "./agentPty.ts";
+import { interactiveAgentPtyArgv, launcherName, LAUNCHER_LABEL, observePty, ptyLauncher, returnedShell, RUNTIMES, waitingForAgent } from "./agentPty.ts";
 
 /** Subset of a herdr-core (`hc`) terminal object we rely on. */
 export interface HcTerminal {
@@ -819,9 +819,6 @@ export interface AppNames {
   terminals?: Map<string, AppTerminalMeta>;
 }
 
-/** Interpreters an agent program runs inside; their name says nothing about the agent. */
-const RUNTIMES = new Set(["node", "bun", "deno", "python", "python3", "py", "cmd", "npx"]);
-
 /** hc validates the entire keys array before writing. Only this structured
  * rejection proves that switching transports will not duplicate a command. */
 function rejectedKeyName(err: unknown, bin: string): boolean {
@@ -1426,11 +1423,12 @@ export class HcAdapter extends EventEmitter {
     }
     const before = HcAdapter.terminalsSig(this.terminals);
     const next = new Map<string, HcTerminal>();
-    for (const t of list) {
-      if (t.state === "finished") continue;
+    for (const raw of list) {
+      if (raw.state === "finished") continue;
       // Hide pre-warmed idle standby shells managed by the desktop Warm PTY Pool until claimed.
-      if (t.labels?.["pocket.standby"] === "1") continue;
-      const prev = this.terminals.get(t.address);
+      if (raw.labels?.["pocket.standby"] === "1") continue;
+      const prev = this.terminals.get(raw.address);
+      const t = observePty(raw, prev);
       const isRecreated =
         prev !== undefined &&
         typeof prev.created_ms === "number" &&
@@ -1521,10 +1519,10 @@ export class HcAdapter extends EventEmitter {
     const shell = returnedShell(t);
     if (shell) return shell;
     if (t.status?.app) return t.status.app;
-    const fg = programName(base(t.foreground?.argv?.[0]));
+    const fg = launcherName(t.foreground?.argv?.[0] ?? "");
     const launcher = ptyLauncher(t);
-    const launched = launcher || programName(base(t.argv?.[0]));
-    if (launcher && (!fg || t.foreground?.argv?.[1] === "-ic" && t.foreground.pid === t.pid)) return launcher;
+    const launched = launcher || launcherName(t.argv?.[0] ?? "");
+    if (launcher && waitingForAgent(t)) return launcher;
     const plain = (p: string) => RUNTIMES.has(p.toLowerCase()) || SHELL_HARNESSES.has(p.toLowerCase());
     // Detect runtime-wrapped or dot-launcher CLIs (e.g. `node .../@minimax-ai/code/cli.js`,
     // `.mcode-launcher`, `bun .../@deepseek-ai/dsh`, `sh .../mcode`) even when started inside a shell.
@@ -1605,7 +1603,7 @@ export class HcAdapter extends EventEmitter {
     // (e.g. mcode/minimax, mimo/mimocode, zcode, reasonix) whose CLI lacks a built-in hc status hook,
     // while never tagging shells, exited-to-shell terminals, or generic foreground shell commands.
     const programPid =
-      !exitedToShell && (t.status || isKnownAgentHarness(harness)) && typeof t.foreground?.pid === "number"
+      !exitedToShell && !waitingForAgent(t) && (t.status || isKnownAgentHarness(harness)) && typeof t.foreground?.pid === "number"
         ? t.foreground.pid
         : undefined;
     const agent: Agent & { exitedToShell?: boolean } = {

@@ -6,9 +6,8 @@
  * folder? log in? y/n) gets nothing typed: the Enter after the task would
  * answer that question for the person.
  */
-import { base } from "./util.ts";
-import { ptyLauncher, returnedShell } from "./agentPty.ts";
-import { programName } from "./platform.ts";
+import { SHELL_HARNESSES } from "@herdr-pocket/protocol";
+import { launcherName, observePty, returnedShell, waitingForAgent } from "./agentPty.ts";
 import { HcAdapter, type HcTerminal } from "./hc.ts";
 
 export interface TypeTaskDeps {
@@ -34,7 +33,7 @@ export interface TypeTaskOptions {
 
 export type TypeTaskResult = { ok: true; waitedMs: number; how: "status" | "screen" } | { ok: false; waitedMs: number; reason: string };
 
-const SHELLS = new Set(["zsh", "bash", "sh", "fish", "dash", "tcsh", "nu", "login", "pwsh", "powershell"]);
+const SHELLS = new Set([...SHELL_HARNESSES, "tcsh", "login"]);
 
 /** A screen asking the person something; Enter there would answer it. */
 export const QUESTION =
@@ -66,15 +65,26 @@ export async function typeFirstTask(task: string, d: TypeTaskDeps, o: TypeTaskOp
   const pollMs = o.pollMs ?? 700;
   const t0 = d.now();
   let last = "";
+  let previous: HcTerminal | undefined;
   let sameSince = t0;
   let why = "它一直没准备好";
   for (;;) {
     const waited = d.now() - t0;
     if (waited > timeoutMs) return { ok: false, waitedMs: waited, reason: `等了 ${Math.round(timeoutMs / 1000)} 秒，${why}，任务没打进去` };
-    const t = await d.terminal().catch(() => undefined);
+    const raw = await d.terminal().catch(() => undefined);
+    // Bind the wait itself to the original PTY, not just the eventual paste.
+    if (raw && previous && (raw.address !== previous.address ||
+        (previous.pid != null && raw.pid !== previous.pid) ||
+        (previous.created_ms != null && raw.created_ms !== previous.created_ms))) {
+      return { ok: false, waitedMs: waited, reason: "终端已更换，任务没打进去" };
+    }
+    const t = raw && observePty(raw, previous);
+    if (t) previous = t;
     if (t?.state === "finished" || (t && returnedShell(t))) return { ok: false, waitedMs: waited, reason: "程序一启动就退出了，任务没打进去" };
+    const fg = launcherName(t?.foreground?.argv?.[0] ?? "").replace(/^-/, "").toLowerCase();
+    const shell = t && (SHELLS.has(fg) || waitingForAgent(t));
     let text = "";
-    if (t) {
+    if (t && !shell) {
       try {
         text = await d.screen();
       } catch {
@@ -87,12 +97,11 @@ export async function typeFirstTask(task: string, d: TypeTaskDeps, o: TypeTaskOp
       last = shape;
       sameSince = now;
     }
-    const fg = programName(base(t?.foreground?.argv?.[0])).replace(/^-/, "").toLowerCase();
     const known = !!t?.status?.app;
     const status = t ? HcAdapter.status(t) : undefined;
     const settled = now - sameSince >= stableMs;
     if (!t) why = "新终端一直没出现";
-    else if ((fg && SHELLS.has(fg)) || (!fg && ptyLauncher(t))) why = "终端里只有 shell，程序没起来";
+    else if (shell) why = "终端里只有 shell，程序没起来";
     else if (!shape) why = "屏幕一直是空的";
     else if (QUESTION.test(text)) {
       // A question that stays: say what it asks instead of waiting it out.

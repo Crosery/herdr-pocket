@@ -1,6 +1,6 @@
 import { userInfo } from "node:os";
 import { posix, win32 } from "node:path";
-import { canonicalUnifloHarnessId, SHELL_HARNESSES } from "@herdr-pocket/protocol";
+import { canonicalUnifloHarnessId, isKnownAgentHarness, SHELL_HARNESSES } from "@herdr-pocket/protocol";
 import { programName } from "./platform.ts";
 import type { HcTerminal } from "./hc.ts";
 
@@ -9,6 +9,9 @@ import type { HcTerminal } from "./hc.ts";
 const RUN_AND_RETURN = 'command "$@"; exec "$0" -i';
 const INTERACTIVE_RUN_AND_RETURN = `trap ':' INT; ${RUN_AND_RETURN}`;
 export const LAUNCHER_LABEL = "pocket.launcher";
+/** Interpreters an agent program runs inside; their name says nothing about the agent. */
+export const RUNTIMES = new Set(["node", "bun", "deno", "python", "python3", "py", "cmd", "npx"]);
+const WINDOWS_OWNERS = new Set(["cmd", "powershell", "pwsh"]);
 
 function loginShell(): string {
   if (process.env.SHELL) return process.env.SHELL;
@@ -59,21 +62,65 @@ export function ptyLauncher(t: HcTerminal): string | undefined {
   if (label) return canonicalUnifloHarnessId(label) ?? label;
   const argv = t.argv;
   if (!argv?.length) return;
-  const i = posix.basename(argv[0]!) === "herdr-pocket-exec" ? 1 : 0;
+  const i = launcherName(argv[0]!) === "herdr-pocket-exec" ? 1 : 0;
   const command = argv[i + 2];
   if (argv[i] === "/bin/sh" && argv[i + 1] === "-ic" &&
     (command === RUN_AND_RETURN || command === INTERACTIVE_RUN_AND_RETURN) && argv[i + 4]) {
     const program = launcherName(argv[i + 4]!);
     return canonicalUnifloHarnessId(program) ?? program;
   }
+  // HerdrApp.open cannot attach labels. Recognize only our generated launch
+  // forms, never an ordinary interactive PowerShell prompt hook.
+  const invocation = argv[i + 4];
+  if (!invocation) return;
+  const owner = launcherName(argv[i] ?? "").toLowerCase();
+  let program: string | undefined;
+  if (owner === "cmd" && argv[i + 1] === "/D" && command === "/V:OFF" && argv[i + 3] === "/K") {
+    program = invocation;
+  } else if ((owner === "pwsh" || owner === "powershell") && argv[i + 1] === "-NoLogo" &&
+      command === "-NoExit" && argv[i + 3] === "-Command") {
+    program = /^& '((?:''|[^'])+)'(?: |$)/.exec(invocation)?.[1]?.replaceAll("''", "'");
+  }
+  if (program && isKnownAgentHarness(launcherName(program))) return canonicalUnifloHarnessId(launcherName(program));
+}
+
+// cmd /K and PowerShell -NoExit retain the same owner PID and argv on both
+// sides of the child. Keep evidence on the snapshot, never in a global map
+// keyed by a reusable address or in a label that survives a terminal restart.
+const sawChild = Symbol("foreground child observed");
+type ObservedTerminal = HcTerminal & { [sawChild]?: true };
+
+function hasChild(t: HcTerminal): boolean {
+  const fg = t.foreground;
+  if (!t.pid || !fg?.pid || fg.pid === t.pid || !fg.argv?.[0]) return false;
+  const program = launcherName(fg.argv[0]).toLowerCase();
+  if (SHELL_HARNESSES.has(program)) return false;
+  // A Windows profile can run helpers before invoking the actual launcher.
+  if (!WINDOWS_OWNERS.has(launcherName(t.argv?.[0] ?? "").toLowerCase())) return true;
+  return RUNTIMES.has(program) || isKnownAgentHarness(program) || canonicalUnifloHarnessId(program) === ptyLauncher(t);
+}
+
+/** Carry history across hc snapshots, including temporary missing foregrounds. */
+export function observePty(t: ObservedTerminal, previous?: ObservedTerminal): ObservedTerminal {
+  if (!t.pid || t.state === "finished" || !ptyLauncher(t)) return t;
+  const inherited = previous?.[sawChild] && previous.address === t.address &&
+    previous.pid === t.pid && previous.created_ms === t.created_ms && ptyLauncher(previous) === ptyLauncher(t);
+  if (t[sawChild] || !(inherited || hasChild(t))) return t;
+  return { ...t, [sawChild]: true };
+}
+
+/** An owner, an intermediate .cmd shim or an unknown foreground cannot accept a task. */
+export function waitingForAgent(t: HcTerminal): boolean {
+  return !!ptyLauncher(t) && !hasChild(t) && !returnedShell(t);
 }
 
 /** The owner, not an agent's child shell, is back in the foreground. An old
  * hook may still say working until the next status notification. */
-export function returnedShell(t: HcTerminal): string | undefined {
+export function returnedShell(t: ObservedTerminal): string | undefined {
   const fg = t.foreground;
   if (!fg?.argv?.[0] || !t.pid || fg.pid !== t.pid || !ptyLauncher(t)) return;
   const name = launcherName(fg.argv[0]).toLowerCase();
   if (!SHELL_HARNESSES.has(name) || fg.argv[1] === "-ic") return;
+  if (WINDOWS_OWNERS.has(name) && fg.argv[1] !== "-i" && !t[sawChild]) return;
   return name;
 }

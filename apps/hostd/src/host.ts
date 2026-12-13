@@ -85,6 +85,7 @@ import { buildSessionPageSnapshot, detectSessionPageRewind, type SessionPageSnap
 import { base, cleanTitle, debounce } from "./util.ts";
 import { InputWaits } from "./waiting.ts";
 import { typeFirstTask, type TypeTaskOptions } from "./firsttask.ts";
+import { waitingForAgent } from "./agentPty.ts";
 import { ChunkedPutManager, FILES_DIR, HC_PUT_MAX_BYTES, checkFiles, isHcPutSizeLimitError, putLocal, putThrough, type CheckedFile } from "./put.ts";
 import { LogBuffer, clipChars, levelOf } from "./logbuf.ts";
 import { startHostTelemetry } from "./sysTelemetry.ts";
@@ -5668,7 +5669,9 @@ export class Host {
         task,
         {
           terminal: async () => {
-            if (!this.hc.terminals.has(r.terminal)) await this.hc.list().catch(() => undefined);
+            // A .cmd shim starting node need not produce a status event.
+            const cached = this.hc.terminals.get(r.terminal);
+            if (!cached || waitingForAgent(cached)) await this.hc.list().catch(() => undefined);
             return this.hc.terminals.get(r.terminal);
           },
           screen: async () => (await this.hc.read(r.terminal, 0)).text,
