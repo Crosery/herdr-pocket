@@ -258,7 +258,18 @@ export function SubagentList({
             />
           </Pressable>
           {!todosCollapsed ? (
-            <View style={{ paddingHorizontal: 8, paddingBottom: 8, paddingTop: 2, gap: 2, borderTopWidth: 1, borderTopColor: p.divider }}>
+            <View style={{ paddingHorizontal: 8, paddingBottom: 8, paddingTop: 6, gap: 4, borderTopWidth: 1, borderTopColor: p.divider }}>
+              <View style={{ height: 3, borderRadius: 999, backgroundColor: p.divider, overflow: "hidden", marginHorizontal: 4 }}>
+                <View
+                  style={{
+                    height: "100%",
+                    width: `${Math.round((todoList.summary.completed / Math.max(1, todoList.summary.total)) * 100)}%`,
+                    borderRadius: 999,
+                    backgroundColor: todoList.summary.completed === todoList.summary.total ? p.mint : p.accentText,
+                    opacity: 0.72,
+                  }}
+                />
+              </View>
               {todoList.items.map((item, idx) => {
                 const isDone = item.status === "completed";
                 const isActive = item.status === "in_progress";
