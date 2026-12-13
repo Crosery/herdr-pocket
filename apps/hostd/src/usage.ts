@@ -61,6 +61,9 @@ const CLAUDE_KEYCHAIN_MAX_BUFFER_BYTES = 64 * 1024;
 const MACOS_SECURITY_BIN = "/usr/bin/security";
 /** Timeout for optional OAuth/subscription usage HTTPS probes (`wham/usage`, `api/oauth/usage`, Copilot, Kimi, MiniMax, OpenRouter, DeepSeek). */
 export const QUOTA_HTTP_TIMEOUT_MS = 4_000;
+/** Issue #42 gives a cold quota two seconds. Reserve half for bounded rollout discovery and publication. */
+const CODEX_COLD_QUOTA_BUDGET_MS = 2_000;
+const CODEX_COLD_WHAM_TIMEOUT_MS = CODEX_COLD_QUOTA_BUDGET_MS / 2;
 /** Max quota bars returned per agent report/parser to keep payloads bounded. */
 const MAX_QUOTA_BARS = 12;
 /** Max deduplicated quota bars returned in host-wide `host.quotas` overview. */
@@ -1515,16 +1518,19 @@ async function fetchCodexWhamQuotasWithStatus(opts: {
     if (opts.accountId?.trim()) {
       headers["ChatGPT-Account-Id"] = opts.accountId.trim();
     }
-    const res = await fetchFn(CODEX_WHAM_USAGE_URL, {
-      method: "GET",
-      headers,
-      signal: controller.signal,
+    // Some transports only notice cancellation on the next read. Bound both
+    // phases even if a stalled transport never observes the abort.
+    const { signal } = controller;
+    signal.throwIfAborted();
+    const aborted = new Promise<never>((_, reject) => {
+      signal.addEventListener("abort", () => reject(signal.reason), { once: true });
     });
+    const res = await Promise.race([fetchFn(CODEX_WHAM_USAGE_URL, { method: "GET", headers, signal }), aborted]);
     if (res.status === HTTP_STATUS_UNAUTHORIZED || res.status === HTTP_STATUS_FORBIDDEN) {
       return { bars: [], expired: true };
     }
     if (!res.ok) return { bars: [], expired: false };
-    const text = await readBoundedResponseText(res);
+    const text = await Promise.race([readBoundedResponseText(res), aborted]);
     if (!text) return { bars: [], expired: false };
     return { bars: parseCodexWhamUsageJson(text, opts.accountLabel), expired: false };
   } catch {
@@ -3616,6 +3622,7 @@ function startSourceRefresh(
                 accessToken: auth.accessToken,
                 accountId: auth.accountId,
                 accountLabel: auth.accountLabel,
+                timeoutMs: sourceQuotaCache.has("codex") ? QUOTA_HTTP_TIMEOUT_MS : CODEX_COLD_WHAM_TIMEOUT_MS,
                 signal: ac.signal,
               })
             : { bars: [], expired: false };
