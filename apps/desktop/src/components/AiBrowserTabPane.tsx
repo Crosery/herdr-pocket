@@ -1003,17 +1003,8 @@ export function AiBrowserTabPane({
   // Sync stage viewport when a space becomes live, active page switches, or ownership transitions.
   useEffect(() => {
     if (!hasLiveSession || !lastViewportRef.current) return;
-    const clamped = aiBrowserViewport(lastViewportRef.current, isLocalHost, isDirectLink);
-    void rpcCall(
-      hostId,
-      "portal.input",
-      {
-        portalId: resolvedPortalId,
-        input: { type: "viewport", width: clamped.width, height: clamped.height, dpr: clamped.dpr },
-      },
-      4_000,
-    ).catch(() => {});
-  }, [hasLiveSession, hostId, isDirectLink, isLocalHost, livePageLabel, portalItem?.aiBrowserOwnership, portalItem?.id, resolvedPortalId, space?.ownership]);
+    syncViewportToHost(lastViewportRef.current);
+  }, [hasLiveSession, livePageLabel, portalItem?.aiBrowserOwnership, portalItem?.id, space?.ownership, syncViewportToHost]);
 
   const cachedHubSpace = browserHubCacheStore.use(
     (s) => (s.spacesByHost[hostId] ?? []).find((sp) => sp.id === spaceId) ?? null,
