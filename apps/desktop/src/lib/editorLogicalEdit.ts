@@ -34,6 +34,21 @@ export function createLogicalHistory(): LogicalHistoryState {
   return { undo: [], redo: [] };
 }
 
+/**
+ * Extracts plain-text paste payload for logical-select-all replacement.
+ * Returns `null` for non-text clipboard payloads (e.g. HTML-only, image-only, or files)
+ * so pasting an image/rich-HTML item never wipes the selected document to 0 bytes.
+ */
+export function extractLogicalPlainTextPaste(
+  clipboardData: Pick<DataTransfer, "types" | "getData"> | null | undefined,
+): string | null {
+  if (!clipboardData) return null;
+  const types = Array.from(clipboardData.types ?? []);
+  if (!types.includes("text/plain")) return null;
+  const text = clipboardData.getData("text/plain");
+  return text.length > 0 ? text : null;
+}
+
 export function shouldUseLogicalEditorSelectAll(text: string): boolean {
   if (text.length >= LARGE_EDITOR_VIRTUAL_SELECT_CHARS) return true;
   let lines = 1;

@@ -1,7 +1,9 @@
 import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
 import { describe, test } from "node:test";
 import {
   createLogicalHistory,
+  extractLogicalPlainTextPaste,
   popLogicalRedo,
   popLogicalUndo,
   pushLogicalUndo,
@@ -161,5 +163,28 @@ describe("Large editor guarded async Cmd+X cut and Cmd+Z undo safety", () => {
     draft = redone.nextDraft;
     history = redone.history;
     assert.equal(draft, "");
+  });
+
+  test("non-text (HTML-only / image-only) paste never wipes logical-all-selected draft, and Copy All stays fixed left of selection badge", () => {
+    const htmlOnly = {
+      types: ["text/html"],
+      getData: (t: string) => (t === "text/html" ? "<b>bold</b>" : ""),
+    };
+    const imgOnly = {
+      types: ["Files", "image/png"],
+      getData: () => "",
+    };
+    const plain = {
+      types: ["text/plain", "text/html"],
+      getData: (t: string) => (t === "text/plain" ? "replacement" : "<p>replacement</p>"),
+    };
+    assert.equal(extractLogicalPlainTextPaste(htmlOnly), null);
+    assert.equal(extractLogicalPlainTextPaste(imgOnly), null);
+    assert.equal(extractLogicalPlainTextPaste(plain), "replacement");
+
+    const wbSrc = readFileSync(new URL("../src/views/WorkbenchView.tsx", import.meta.url), "utf8");
+    const copyPos = wbSrc.indexOf('data-testid="viewer-editor-copy-all"');
+    const badgePos = wbSrc.indexOf('data-testid="viewer-editor-all-selected"');
+    assert.ok(copyPos > 0 && badgePos > copyPos, "Copy All button must sit before the transient selection badge so blur never shifts its click target");
   });
 });
