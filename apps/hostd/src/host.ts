@@ -919,6 +919,8 @@ export class Host {
   private toolBins: { herdr?: string; uniflo?: string } = {};
   /** Newer upstream releases, from `<state>/upstream.json` and the daily check (cli.ts schedules it). */
   private upstream: UpstreamLatest | undefined;
+  /** Local probes and release checks form one snapshot. Only the newest request may publish it. */
+  private upstreamGeneration = 0;
   /** Target release versions for which managed co-upgrade has already been triggered (deduped). */
   private coUpgradedVersions = new Set<string>();
   /** Serializes managed co-upgrade runs so strictly newer releases execute cleanly after prior ones. */
@@ -987,6 +989,7 @@ export class Host {
       channel: () => effectiveUpdateChannel(this.settings.config.update.channel, HOSTD_VERSION),
       busy: (id) => this.busyForUpdate(id),
       setToolVersion: (id, ver) => {
+        this.upstreamGeneration++;
         if (id === "hc") {
           this.hc.version = ver;
         } else if (ver) {
@@ -4939,8 +4942,10 @@ export class Host {
 
   /** Only the daily scheduler may turn an upstream check into an installation. */
   async checkAndInstallUpstream(): Promise<void> {
-    await this.checkUpstream();
-    if (!this.shouldAutoUpgrade("hc")) return;
+    const check = this.checkUpstream();
+    const generation = this.upstreamGeneration;
+    await check;
+    if (generation !== this.upstreamGeneration || !this.shouldAutoUpgrade("hc")) return;
     const tools = this.tools();
     const { staged } = this.toolUpdater.guardState();
     const channel = effectiveUpdateChannel(this.settings.config.update.channel, HOSTD_VERSION);
@@ -4960,18 +4965,17 @@ export class Host {
    * go to `<state>/upstream.json`. Report only.
    */
   async checkUpstream(deps?: UpstreamDeps & { cachePath?: string; appVersion?: () => Promise<string | undefined> }): Promise<void> {
+    const generation = ++this.upstreamGeneration;
     const [hello, app, runtime] = await Promise.all([
-      this.hc.version ? this.hc.hello() : undefined,
+      this.hc.version ? this.hc.hello(undefined, { refreshVersion: false }) : undefined,
       (deps?.appVersion ?? herdrAppVersion)(),
       this.toolVersions.uniflo && this.sources.includes("uniflo") && parseLoopbackUnifloBind(this.uniflo.baseUrl)
         ? this.uniflo.runningVersion() : undefined,
     ]);
-    if (hello?.version) this.toolUpdater.observeRuntime("hc", hello.version);
-    if (app) this.toolVersions.app = app;
-    else delete this.toolVersions.app;
+    if (generation !== this.upstreamGeneration) return;
     const r = await checkUpstream(
       {
-        hc: this.hc.version,
+        hc: hello?.version || this.hc.version,
         hcGeneration: hello?.generation,
         app,
         ...(this.toolVersions.herdr ? { herdr: this.toolVersions.herdr } : {}),
@@ -4981,6 +4985,13 @@ export class Host {
       this.upstream,
       deps,
     );
+    if (generation !== this.upstreamGeneration) return;
+    if (hello?.version) {
+      this.hc.version = hello.version;
+      this.toolUpdater.observeRuntime("hc", hello.version);
+    }
+    if (app) this.toolVersions.app = app;
+    else delete this.toolVersions.app;
     if (runtime && SEMVER_RE.test(runtime)) {
       this.toolUpdater.observeRuntime("uniflo", runtime, r.uniflo?.current);
       this.toolVersions.uniflo = runtime;
