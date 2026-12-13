@@ -5,6 +5,14 @@ import {
   parseConvPos,
   sameMessage,
   mergeQueuedModelSwitch,
+  codexSwitchTarget,
+  matchesSwitchTarget,
+  matchesSwitchRecipient,
+  ownsSwitchReceipt,
+  type ModelSwitchTarget,
+  runQueuedCodexSwitch,
+  type PendingSwitchState,
+  restoreSwitchState,
   type ResolveThinkingLevelsInput,
   type Agent,
   type SlashCommandEffect,
@@ -64,6 +72,7 @@ export interface OutgoingSend extends OutgoingSendLike {
 }
 
 export interface QueuedPrompt {
+  switchTarget?: ModelSwitchTarget;
   id: string;
   agentKey: string;
   deviceId: string;
@@ -72,7 +81,7 @@ export interface QueuedPrompt {
   createdAt: number;
 }
 
-export interface PendingModelSwitch {
+export interface PendingModelSwitch extends PendingSwitchState {
   agentKey: string;
   deviceId: string;
   harness: string;
@@ -278,6 +287,7 @@ function hydrateChatQueue(raw: unknown): void {
           agentKey: typeof r.agentKey === "string" ? r.agentKey : agentKey,
           deviceId: r.deviceId,
           text: r.text,
+          ...(r.switchTarget ? { switchTarget: r.switchTarget as ModelSwitchTarget } : {}),
           attachments: parseSerializedAttachments(r.attachments),
           createdAt: typeof r.createdAt === "number" ? r.createdAt : Date.now(),
         });
@@ -355,6 +365,7 @@ function hydrateChatQueue(raw: unknown): void {
         agentKey: typeof r.agentKey === "string" ? r.agentKey : agentKey,
         deviceId: r.deviceId,
         harness: typeof r.harness === "string" ? r.harness : "",
+        ...restoreSwitchState(r),
         ...(modelId ? { modelId } : {}),
         ...(thinkingLevel ? { thinkingLevel } : {}),
         label: typeof r.label === "string" && r.label.trim() ? r.label : [modelId, thinkingLevel].filter(Boolean).join(" · "),
@@ -1065,7 +1076,9 @@ export function enqueuePrompt(
   rawText: string,
   attachments: StagedAttachment[],
 ): QueuedPrompt {
+  const switchTarget = chatQueueStore.get().pendingSwitchByAgent[agent.key]?.target;
   const item: QueuedPrompt = {
+    ...(switchTarget ? { switchTarget } : {}),
     id: nextId("q"),
     agentKey: agent.key,
     deviceId: agent.deviceId,
@@ -1304,7 +1317,7 @@ export async function steerComposerNow(
 }
 
 export function schedulePendingModelSwitch(
-  agent: Pick<Agent, "key" | "deviceId" | "harness"> & Partial<Pick<Agent, "model" | "isShell" | "exitedToShell">>,
+  agent: Pick<Agent, "key" | "deviceId" | "harness"> & Partial<Pick<Agent, "model" | "isShell" | "exitedToShell" | "programPid" | "sessionKey" | "sessionClearedAt">>,
   patch: { modelId?: string; thinkingLevel?: string; label?: string },
   catalog?: ResolveThinkingLevelsInput,
 ): PendingModelSwitch | null {
@@ -1319,7 +1332,8 @@ export function schedulePendingModelSwitch(
   let saved: PendingModelSwitch | null = null;
   chatQueueStore.set((state) => {
     const rawPrev = state.pendingSwitchByAgent[agent.key];
-    const prev = rawPrev && isSameHarness(rawPrev.harness, agent.harness) ? rawPrev : undefined;
+    const prev = rawPrev && isSameHarness(rawPrev.harness, agent.harness) &&
+      (!rawPrev.target || matchesSwitchTarget(rawPrev.target, agent)) ? rawPrev : undefined;
     const merged = mergeQueuedModelSwitch(prev, { modelId, thinkingLevel, label: patch.label }, {
       ...catalog, harness: agent.harness, currentModel: catalog?.currentModel ?? agent.model,
     });
@@ -1329,6 +1343,7 @@ export function schedulePendingModelSwitch(
       agentKey: agent.key,
       deviceId: agent.deviceId,
       harness: agent.harness,
+      target: codexSwitchTarget(agent),
       ...(nextModel ? { modelId: nextModel } : {}),
       ...(nextThinking ? { thinkingLevel: nextThinking } : {}),
       label,
@@ -1366,10 +1381,30 @@ function notifyModelRefresh(agentKey: string): void {
 
 async function deliverPendingModelSwitch(
   sw: PendingModelSwitch,
-  agentHint?: Partial<Pick<Agent, "harness" | "isShell" | "exitedToShell">>,
+  agentHint?: Partial<Agent>,
 ): Promise<void> {
   const resolveLiveAgent = () =>
-    allAgents(liveStore.get().agents).find((a) => a.key === sw.agentKey) ?? agentHint;
+    allAgents(liveStore.get().agents).find((a) => a.key === sw.agentKey) ?? (sw.target ? undefined : agentHint);
+  if (sw.target) {
+    const key = sw.agentKey;
+    const update = (item: PendingModelSwitch) => {
+      chatQueueStore.set(state => ({...state, pendingSwitchByAgent: {...state.pendingSwitchByAgent, [key]:item}}));
+      scheduleWorkspacePersist();
+    };
+    if (chatQueueStore.get().pendingSwitchByAgent[key] !== sw) return;
+    const active = { ...sw, applying:true };
+    update(active);
+    const live = resolveLiveAgent();
+    const failure = !live || !matchesSwitchRecipient(sw.target, live) || !matchesSwitchTarget(sw.target, live) || live.deviceId !== sw.deviceId ? "会话已更换" :
+      await runQueuedCodexSwitch(sw, params => rpcCall(sw.deviceId, "agent.setModel", params),
+        () => rpcCall(sw.deviceId, "agent.models", { agent:key }));
+    if (chatQueueStore.get().pendingSwitchByAgent[key] !== active) return;
+    if (!ownsSwitchReceipt(sw, resolveLiveAgent())) update({ ...sw, failure: "会话已更换" });
+    else if (failure) update({ ...sw, failure });
+    else cancelPendingModelSwitch(key);
+    notifyModelRefresh(key);
+    return;
+  }
   if (isPendingSwitchStaleForAgent(sw, resolveLiveAgent())) {
     return;
   }
@@ -1443,7 +1478,8 @@ function runQueueDrainTick(): void {
   for (const [key, sw] of Object.entries(state.pendingSwitchByAgent)) {
     const agent = byKey.get(key);
     if (!agent) continue;
-    if (isPendingSwitchStaleForAgent(sw, agent)) {
+    if (sw.failure || sw.applying) continue;
+    if (!sw.target && isPendingSwitchStaleForAgent(sw, agent)) {
       cancelPendingModelSwitch(key);
       continue;
     }
@@ -1453,12 +1489,13 @@ function runQueueDrainTick(): void {
     if (!shouldAutoDrainQueue(agent.status, online, track?.lastDispatchedAt ?? 0, isAgentInFlight(key), now)) {
       continue;
     }
-    cancelPendingModelSwitch(key);
+    if (!sw.target) cancelPendingModelSwitch(key);
     inFlightAgents.add(key);
     dispatchState.set(key, { lastDispatchedAt: now, sawWorking: false });
     void enqueueAgentSerialTask(key, () => deliverPendingModelSwitch(sw, agent)).finally(() => {
       inFlightAgents.delete(key);
-      if ((chatQueueStore.get().queuedByAgent[key]?.length ?? 0) > 0) {
+      if (sw.target) dispatchState.delete(key);
+      else if ((chatQueueStore.get().queuedByAgent[key]?.length ?? 0) > 0) {
         dispatchState.set(key, { lastDispatchedAt: Date.now() - DRAIN_COOLDOWN_MS + 300, sawWorking: false });
       }
     });
@@ -1466,9 +1503,11 @@ function runQueueDrainTick(): void {
 
   const afterSwitchState = chatQueueStore.get();
   for (const [key, queue] of Object.entries(afterSwitchState.queuedByAgent)) {
-    if (!queue.length) continue;
+    if (!queue.length || afterSwitchState.pendingSwitchByAgent[key]) continue;
     const agent = byKey.get(key);
     if (!agent) continue;
+    const target = queue[0]?.switchTarget;
+    if (target && !matchesSwitchRecipient(target, agent)) continue;
     const online = Boolean(live.devices[agent.deviceId]?.online);
     const track = dispatchState.get(key);
     if (track?.idleSince && now - track.idleSince < IDLE_DEBOUNCE_MS) continue;
@@ -1511,16 +1550,18 @@ export function drainAgentQueueIfReady(
   // Always deliver any pending model/thinking switch BEFORE draining queued prompts (`CLI-P1-10`).
   const pendingSw = state.pendingSwitchByAgent[agent.key];
   if (pendingSw) {
-    if (isPendingSwitchStaleForAgent(pendingSw, checkAgent)) {
+    if (pendingSw.failure || pendingSw.applying) return;
+    if (!pendingSw.target && isPendingSwitchStaleForAgent(pendingSw, checkAgent)) {
       cancelPendingModelSwitch(agent.key);
       if (checkAgent.isShell || checkAgent.exitedToShell) return;
     } else {
-      cancelPendingModelSwitch(agent.key);
+      if (!pendingSw.target) cancelPendingModelSwitch(agent.key);
       inFlightAgents.add(agent.key);
       dispatchState.set(agent.key, { lastDispatchedAt: now, sawWorking: false });
       void enqueueAgentSerialTask(agent.key, () => deliverPendingModelSwitch(pendingSw, checkAgent)).finally(() => {
         inFlightAgents.delete(agent.key);
-        if ((chatQueueStore.get().queuedByAgent[agent.key]?.length ?? 0) > 0) {
+        if (pendingSw.target) dispatchState.delete(agent.key);
+        else if ((chatQueueStore.get().queuedByAgent[agent.key]?.length ?? 0) > 0) {
           dispatchState.set(agent.key, { lastDispatchedAt: Date.now() - DRAIN_COOLDOWN_MS + 300, sawWorking: false });
         }
       });
@@ -1531,6 +1572,7 @@ export function drainAgentQueueIfReady(
   const queue = state.queuedByAgent[agent.key] ?? EMPTY_QUEUED;
   if (!queue.length) return;
   const nextItem = queue[0]!;
+  if (nextItem.switchTarget && !matchesSwitchRecipient(nextItem.switchTarget, liveAgent)) return;
   updateQueued(agent.key, (list) => list.slice(1));
   inFlightAgents.add(agent.key);
   dispatchState.set(agent.key, { lastDispatchedAt: now, sawWorking: false });

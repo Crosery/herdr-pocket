@@ -141,6 +141,9 @@ export function shouldAvoidOmpTokenSecretPasteTrap(harness: string | undefined, 
 }
 
 export interface PasteOptions {
+  /** Abort a session-bound command if the foreground changed during attachment or paste. */
+  checkTarget?: () => void;
+  beforeEnter?: () => Promise<void>;
   clearPrompt?: boolean;
   bracketedPaste?: boolean;
   harness?: string;
@@ -1100,6 +1103,7 @@ export class HcScreens {
     const clean = text
       .replace(/\x1b\[20[01]~/g, "")
       .replace(/[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]/g, "");
+    opts?.checkTarget?.();
     if (clean.length > 0) {
       // Single-line slash commands (`/model ...`, `/effort ...`, `/switch ...`) must be typed
       // literally without bracketed-paste framing so TUI harnesses (Claude Code/Ink, Codex, OMP)
@@ -1135,9 +1139,11 @@ export class HcScreens {
       if (clean.length > 0) {
         await new Promise((r) => setTimeout(r, 140));
       }
+      await opts?.beforeEnter?.();
       if (sharedEntry && (sharedEntry.closed || this.inputs.get(terminal) !== sharedEntry)) {
         throw new Error("terminal input channel closed");
       }
+      opts?.checkTarget?.();
       if (!this.send(ch, DATA, Buffer.from("\r", "utf8"))) {
         if (sharedEntry) this.closeInputEntry(terminal, sharedEntry, ch);
         throw new Error("terminal paste pipe is closed or not writable");

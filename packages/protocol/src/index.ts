@@ -1609,7 +1609,7 @@ export interface RpcMethods {
   };
   /** Switch an agent's active model, thinking/reasoning effort level, or OMP role slot cleanly per harness. */
   "agent.setModel": {
-    params: { agent: string; modelId?: string; thinkingLevel?: string; roleSlot?: OmpModelRole };
+    params: { agent: string; modelId?: string; thinkingLevel?: string; roleSlot?: OmpModelRole; target?: ModelSwitchTarget };
     result: { ok: true; application?: "observed" | "submitted" | "configured"; currentModel?: string; currentThinking?: string; modelRoles?: Record<string, string>; note?: string };
   };
   /** Sidechannel / bypass quick question against an agent's recent context without interrupting its turn. */
@@ -7094,6 +7094,69 @@ export function formatEffortLabel(level?: string, compact = false): string {
   const key = level.trim().toLowerCase();
   if (compact && key === "persistent") return "持续";
   return Object.hasOwn(SWITCH_EFFORT_LABELS, key) ? SWITCH_EFFORT_LABELS[key]! : level;
+}
+
+/** A pane can be reused by another Codex process or another thread on the same process. */
+export type ModelSwitchTarget = Pick<Agent, "sessionKey" | "programPid" | "sessionClearedAt" | "model">;
+export interface PendingSwitchState {
+  target?: ModelSwitchTarget;
+  applying?: boolean;
+  failure?: string;
+}
+
+/** An in-flight switch restored after a process exit has no receipt. It must not be replayed. */
+export function restoreSwitchState(raw: {target?: unknown; applying?: unknown; failure?: unknown; harness?: unknown}): PendingSwitchState {
+  if (typeof raw.harness !== "string" || normalizeSwitchHarness(raw.harness) !== "codex") return {};
+  const t = raw.target as ModelSwitchTarget | undefined;
+  const target = t && typeof t === "object" && (typeof t.sessionKey === "string" || Number.isSafeInteger(t.programPid)) &&
+    (t.model === undefined || typeof t.model === "string") ? t : undefined;
+  const failure = typeof raw.failure === "string" && raw.failure || (raw.applying || !target ? "切换未确认" : undefined);
+  return { target, failure };
+}
+
+export function codexSwitchTarget(agent: ModelSwitchTarget & Pick<Agent, "harness">): ModelSwitchTarget | undefined {
+  if (normalizeSwitchHarness(agent.harness) !== "codex") return;
+  const { sessionKey, programPid, sessionClearedAt, model } = agent;
+  return { sessionKey, programPid, sessionClearedAt, model };
+}
+
+export function shouldQueueChatPrompt(busy: boolean, pending?: PendingSwitchState): boolean {
+  return busy || Boolean(pending?.target || pending?.failure);
+}
+
+/** A queued prompt follows its thread even when that thread intentionally changes model. */
+export function matchesSwitchRecipient(target: ModelSwitchTarget, agent?: Partial<Agent>): boolean {
+  return Boolean(agent && normalizeSwitchHarness(agent.harness ?? "") === "codex" && !agent.isShell && !agent.exitedToShell &&
+    target.sessionKey === agent.sessionKey && target.programPid === agent.programPid && target.sessionClearedAt === agent.sessionClearedAt);
+}
+
+export function matchesSwitchTarget(target: ModelSwitchTarget, agent: ModelSwitchTarget): boolean {
+  return target.sessionKey === agent.sessionKey && target.programPid === agent.programPid &&
+    target.sessionClearedAt === agent.sessionClearedAt && (!target.model || sameModelId(target.model, agent.model));
+}
+
+/** Both the initial binding and the receipt belong to a live pane. Never trust the original render after awaiting. */
+export function ownsSwitchReceipt(sw: {target?: ModelSwitchTarget; modelId?: string; deviceId: string}, agent?: Partial<Agent>): boolean {
+  return Boolean(sw.target && agent && sw.deviceId === agent.deviceId && matchesSwitchRecipient(sw.target, agent) &&
+    (matchesSwitchTarget(sw.target, agent) || (sw.modelId && sameModelId(sw.modelId, agent.model))));
+}
+
+/** Re-read after ambiguity, but do not re-send the write or let unrelated old state count as its receipt. */
+export async function runQueuedCodexSwitch(
+  sw: PendingSwitchState & {agentKey: string; modelId?: string; thinkingLevel?: string},
+  write: (params: RpcParams<"agent.setModel">) => Promise<RpcResult<"agent.setModel">>,
+  refresh: () => Promise<unknown>,
+): Promise<string | undefined> {
+  const {agentKey:agent, modelId, thinkingLevel, target} = sw;
+  let failure = "切换未确认";
+  try {
+    const result = await write({ agent, modelId, thinkingLevel, target });
+    if (isModelSwitchConfirmed({modelId: modelId ?? target?.model, thinkingLevel}, result)) return;
+  } catch (error) {
+    failure = (error as Error)?.message || "切换失败";
+  }
+  await refresh().catch(() => undefined);
+  return failure;
 }
 
 /** Coalesce queued changes without carrying an opt-in mode over to a different model. */

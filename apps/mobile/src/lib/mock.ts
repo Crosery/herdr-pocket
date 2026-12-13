@@ -4,6 +4,8 @@
  */
 import {
   livePeer,
+  matchesSwitchTarget,
+  type ModelSwitchTarget,
   PUT_LIMITS,
   agentKey,
   canonicalUnifloHarnessId,
@@ -929,7 +931,7 @@ export function mockLink(): Link {
   return {
     async call(_to: string, method: RpcMethod, params: unknown) {
       await new Promise((r) => setTimeout(r, 180));
-      const p = (params ?? {}) as { agent?: string; sub?: string; text?: string; keys?: string[]; before?: string; limit?: number; lite?: boolean; space?: string; spaceName?: string; spaceId?: string; folder?: string; launcher?: string; task?: string; modelId?: string; thinkingLevel?: string; question?: string };
+      const p = (params ?? {}) as { agent?: string; sub?: string; text?: string; keys?: string[]; before?: string; limit?: number; lite?: boolean; space?: string; spaceName?: string; spaceId?: string; folder?: string; launcher?: string; task?: string; modelId?: string; thinkingLevel?: string; target?: ModelSwitchTarget; question?: string };
       switch (method) {
         case "agents.list":
           return { agents };
@@ -1290,6 +1292,7 @@ export function mockLink(): Link {
         }
         case "agent.setModel": {
           const a = agents.find(x => x.key === p.agent);
+          if (p.target && (!a || !matchesSwitchTarget(p.target, a))) throw new Error("会话已更换");
           if (a && canonicalUnifloHarnessId(a.harness) === "codex") {
             const currentModel = p.modelId ?? a.model ?? demoCodexModels()[0]!.id;
             const levels = resolveThinkingLevelsForModel({ harness: a.harness, models: demoCodexModels(), currentModel });

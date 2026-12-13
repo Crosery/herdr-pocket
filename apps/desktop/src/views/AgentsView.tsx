@@ -41,6 +41,9 @@ import {
   buildHarnessSwitchCommands,
   formatEffortLabel,
   isModelSwitchConfirmed,
+  codexSwitchTarget,
+  matchesSwitchTarget,
+  shouldQueueChatPrompt,
   normalizeSwitchHarness,
   parseModelSwitchText,
   pickInlineQuotaSummary,
@@ -3521,10 +3524,10 @@ export const AgentDetailPanel = memo(function AgentDetailPanel({
 
       const plan = buildHarnessSwitchCommands(agent.harness, { modelId, thinkingLevel });
       const codex = normalizeSwitchHarness(agent.harness) === "codex";
-      if (isTurnBusy) {
+      if (isTurnBusy || (codex && (thinkingLevel || pendingSwitch))) {
         const queued = schedulePendingModelSwitch(agent, { modelId, thinkingLevel, label: labelDesc }, modelMeta);
-        if (queued) toast(`本轮结束后将自动切换为 ${queued.label}`);
-        else if (thinkingLevel === "persistent") toast("待切换的模型不支持持续模式", true);
+        if (queued && !isTurnBusy) drainAgentQueueIfReady(agent);
+        if (!queued && thinkingLevel === "persistent") toast("待切换的模型不支持持续模式", true);
         return;
       }
 
@@ -3541,6 +3544,7 @@ export const AgentDetailPanel = memo(function AgentDetailPanel({
       try {
         const res = await rpcCall(agent.deviceId, "agent.setModel", {
           agent: agent.key,
+          target: codexSwitchTarget(agent),
           ...(modelId ? { modelId } : {}),
           ...(thinkingLevel ? { thinkingLevel } : {}),
         });
@@ -3564,7 +3568,7 @@ export const AgentDetailPanel = memo(function AgentDetailPanel({
         if (seq !== modelSwitchSeq.current) return;
         const err = e as { code?: string; message?: string };
         const rpcUnsupported = err?.code === "unsupported";
-        if (rpcUnsupported && plan.commands.length > 0) {
+        if (!codex && rpcUnsupported && plan.commands.length > 0) {
           try {
             for (const cmd of plan.commands) {
               await rpcCall(agent.deviceId, "terminal.send", { agent: agent.key, text: cmd, enter: true });
@@ -3584,7 +3588,7 @@ export const AgentDetailPanel = memo(function AgentDetailPanel({
         if (seq === modelSwitchSeq.current) setSending(false);
       }
     },
-    [agent, applyModelMetaOverride, clearModelMetaOverride, isTurnBusy, modelMeta, toast],
+    [agent, applyModelMetaOverride, clearModelMetaOverride, isTurnBusy, modelMeta, pendingSwitch, toast],
   );
 
   const applyModelSwitch = useCallback(
@@ -3973,7 +3977,7 @@ export const AgentDetailPanel = memo(function AgentDetailPanel({
     }
     const raw = slashOutcome.text;
 
-    if (isTurnBusy) {
+    if (shouldQueueChatPrompt(isTurnBusy, chatQueueStore.get().pendingSwitchByAgent[agent.key])) {
       enqueuePrompt(agent, raw, staged);
       lastSendRef.current = { sig, at: now };
       clearComposerDraftFull(isOverride, false);
@@ -5993,11 +5997,19 @@ export const AgentDetailPanel = memo(function AgentDetailPanel({
           {pendingSwitch ? (
             <div className="composer-switch-banner" role="status" aria-live="polite">
               <ModelBrandIcon model={pendingSwitch.modelId || pendingSwitch.label} size={13} />
-              <span className="composer-switch-title">本轮结束后切换</span>
-              <span className="composer-switch-target mono truncate" title={pendingSwitch.label}>
-                {pendingSwitch.label}
+              <span className="composer-switch-title">
+                {pendingSwitch.failure ? "未切换" : pendingSwitch.applying ? "切换中…" : "下轮生效"}
               </span>
-              <button
+              <span className="composer-switch-target truncate" title={pendingSwitch.failure || pendingSwitch.label}>
+                {pendingSwitch.failure || pendingSwitch.label}
+              </span>
+              {pendingSwitch.failure && pendingSwitch.target && matchesSwitchTarget(pendingSwitch.target, agent) ? (
+                <button type="button" className="composer-queue-ic" aria-label={`重试切换为${pendingSwitch.label}`}
+                  title={`重试切换为${pendingSwitch.label}`} onClick={() => void runModelOrThinkingSwitch(pendingSwitch)}>
+                  <RefreshCw size={12} />
+                </button>
+              ) : null}
+              {!pendingSwitch.applying && <button
                 type="button"
                 className="composer-queue-ic"
                 aria-label="取消待切换模型"
@@ -6005,7 +6017,7 @@ export const AgentDetailPanel = memo(function AgentDetailPanel({
                 onClick={() => cancelPendingModelSwitch(agent.key)}
               >
                 <X size={12} />
-              </button>
+              </button>}
             </div>
           ) : null}
           {totalQueuedCount > 0 ? (

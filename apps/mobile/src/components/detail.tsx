@@ -23,6 +23,9 @@ import {
   formatOutputRate,
   formatEffortLabel,
   isModelSwitchConfirmed,
+  codexSwitchTarget,
+  matchesSwitchTarget,
+  shouldQueueChatPrompt,
   createUsageRequests,
   mergeLiteUsageReport,
   sessionTotals,
@@ -76,6 +79,7 @@ import {
   popMobileQueuedPromptForEdit,
   removeMobileQueuedPrompt,
   scheduleMobilePendingSwitch,
+  runDrainTick,
   steerMobileQueuedPromptNow,
   subscribeMobileSessionEvents,
   useMobileQueue,
@@ -2064,7 +2068,7 @@ export function Composer({
   commitFetchedModelDataRef.current = commitFetchedModelData;
 
   useEffect(() => {
-    if (!online || agent.isShell || (agent.source !== "hc" && agent.source !== "herdr")) return;
+    if (!online || agent.isShell || pendingSwitch?.applying || (agent.source !== "hc" && agent.source !== "herdr")) return;
     let alive = true;
     const reqAgentKey = agent.key;
     const seq = modelSwitchSeqRef.current;
@@ -2074,7 +2078,7 @@ export function Composer({
     return () => {
       alive = false;
     };
-  }, [online, agent.deviceId, agent.key, agent.harness, agent.model, agent.thinkingLevel, agent.sessionKey, agent.programPid, agent.isShell, agent.source, effectiveHasReasoning]);
+  }, [online, agent.deviceId, agent.key, agent.harness, agent.model, agent.thinkingLevel, agent.sessionKey, agent.programPid, agent.isShell, agent.source, effectiveHasReasoning, pendingSwitch?.applying, pendingSwitch?.failure]);
   const coral = statusColors("blocked", p).fg;
   const slashQuery = mode === "chat" && !agent.isShell ? extractSlashQuery(text) : null;
   const cmdQ = useQuery({
@@ -2316,14 +2320,15 @@ export function Composer({
         .getQueriesData<{ events?: ConvEvent[] }>({ queryKey: ["session.events", agent.key, null] })
         .map(([, d]) => d?.events)
         .find((ev) => Array.isArray(ev) && ev.length > 0);
-    if (isMobileAgentEffectivelyWorking(agent, liveEvents)) {
+    const busy = isMobileAgentEffectivelyWorking(agent, liveEvents);
+    if (busy || (isCodex && (cleanThinking || pendingSwitch))) {
       const queued = scheduleMobilePendingSwitch(agent, {
         ...(cleanModel ? { modelId: cleanModel } : {}),
         ...(cleanThinking ? { thinkingLevel: cleanThinking } : {}),
         label: desc,
       }, { models: modelData?.models, currentModel: effectiveCurrentModel });
-      if (queued) setToast(`本轮结束后将自动切换为 ${queued.label}`);
-      else if (cleanThinking === "persistent") setToast("待切换的模型不支持持续模式");
+      if (queued && !busy) runDrainTick();
+      if (!queued && cleanThinking === "persistent") setToast("待切换的模型不支持持续模式");
       return;
     }
     cancelMobilePendingSwitch(agent.key);
@@ -2344,6 +2349,7 @@ export function Composer({
     if (!isCodex) setModelSwitchGuard(optimisticGuard);
     void call(agent.deviceId, "agent.setModel", {
       agent: agent.key,
+      target: codexSwitchTarget(agent),
       ...(cleanModel ? { modelId: cleanModel } : {}),
       ...(cleanThinking ? { thinkingLevel: cleanThinking } : {}),
     })
@@ -2397,7 +2403,7 @@ export function Composer({
       .catch(async (e: unknown) => {
         const err = e as { code?: string; message?: string };
         const rpcUnsupported = err?.code === "unsupported";
-        if (rpcUnsupported && plan.commands.length > 0) {
+        if (!isCodex && rpcUnsupported && plan.commands.length > 0) {
           try {
             for (const cmd of plan.commands) {
               await call(agent.deviceId, "terminal.send", { agent: agent.key, text: cmd, enter: true });
@@ -2963,7 +2969,7 @@ export function Composer({
       setTextState("");
     }
     Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Light).catch(() => undefined);
-    if (mode === "chat" && isWorkingNow) {
+    if (mode === "chat" && shouldQueueChatPrompt(isWorkingNow, useMobileQueue.getState().pendingSwitchByAgent[agent.key])) {
       enqueueMobilePrompt(agent, t, pics);
       return;
     }
@@ -3670,10 +3676,18 @@ export function Composer({
         >
           <ModelBrandIcon model={pendingSwitch.modelId || pendingSwitch.label} size={16} color={p.accentText} />
           <Text numberOfLines={1} style={{ flex: 1, minWidth: 0, fontSize: 12.5, color: p.ink }}>
-            <Text style={{ fontFamily: fonts.bodyBold, color: p.accentText }}>本轮结束后切换 · </Text>
-            {pendingSwitch.label}
+            <Text style={{ fontFamily: fonts.bodyBold, color: p.accentText }}>
+              {pendingSwitch.failure ? "未切换 · " : pendingSwitch.applying ? "切换中… " : "下轮生效 · "}
+            </Text>
+            {pendingSwitch.failure || pendingSwitch.label}
           </Text>
-          <Pressable
+          {pendingSwitch.failure && pendingSwitch.target && matchesSwitchTarget(pendingSwitch.target, agent) ? (
+            <Pressable accessibilityRole="button" accessibilityLabel={`重试切换为${pendingSwitch.label}`}
+              hitSlop={8} onPress={() => applyModelOrThinking(pendingSwitch)}>
+              <MaterialCommunityIcons name="refresh" size={18} color={p.accentText} />
+            </Pressable>
+          ) : null}
+          {!pendingSwitch.applying && <Pressable
             accessibilityRole="button"
             accessibilityLabel="取消待切换模型"
             onPress={() => {
@@ -3691,7 +3705,7 @@ export function Composer({
             })}
           >
             <MaterialCommunityIcons name="close" size={15} color={p.muted} />
-          </Pressable>
+          </Pressable>}
         </View>
       ) : null}
       {mode === "chat" && totalQueued > 0 ? (

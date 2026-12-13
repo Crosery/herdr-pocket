@@ -5,6 +5,7 @@ import { homedir, hostname, platform, tmpdir } from "node:os";
 import { join } from "node:path";
 import { WebSocket } from "ws";
 import {
+  matchesSwitchTarget,
   HARNESS_ICON_MAX,
   PROTOCOL_VERSION,
   agentKey,
@@ -133,6 +134,7 @@ import {
 import { HotRead } from "./hotRead.ts";
 import { binding, ObservedModels, reconcilePostSwitchObservedModel } from "./observedModels.ts";
 import { defaultListProcessParents } from "./ports.ts";
+import { switchCodexEffort } from "./codexEffort.ts";
 import { getAgentModels, setAgentModelAndThinking } from "./models.ts";
 import { getAgentUsageReport, getHostOAuthQuotas, warmOmpQuotasInBackground } from "./usage.ts";
 import { scanAgentListeningPorts, stopAgentListeningPort } from "./ports.ts";
@@ -5969,16 +5971,52 @@ export class Host {
         }
         if (binding(current) !== binding(a) || current.isShell || current.exitedToShell || current.interaction || current.subscreen || !canSwitchStatus)
           throw new RpcFailure("bad_request", "请在同一 Agent 的空闲输入框中切换模型");
+        const codex = normalizeSwitchHarness(current.harness) === "codex";
+        const hc = current.source === "hc" || (current.source === "herdr" && this.hc.terminals.has(current.localId));
+        const originalBinding = binding(current);
+        const checkTarget = () => {
+          const live = this.resolve(p.agent);
+          const foreground = hc ? this.hc.terminals.get(live.localId)?.foreground : undefined;
+          if (!codex || binding(live) !== originalBinding || (p.target && !matchesSwitchTarget(p.target, live)) ||
+              (hc && live.programPid && foreground?.pid !== live.programPid) ||
+              live.model !== current.model || live.interaction || live.subscreen ||
+              !["idle", "done"].includes(live.status) || this.hasActiveForegroundTurn(live.key, live.sessionKey)) {
+            throw new RpcFailure("conflict", "会话或状态已更换，请刷新后重试");
+          }
+        };
+        if (p.target || codex) checkTarget();
         const previousModel = current.model;
         const previousThinking = current.thinkingLevel;
         this.observedModels.invalidate(a);
         this.modelReads.drop(this.modelReadKey(current));
+        if (codex && !p.modelId && p.thinkingLevel && !p.roleSlot) {
+          if (!hc && current.source !== "herdr") throw new RpcFailure("bad_request", "只读会话不能切换思考等级");
+          const argv = hc ? this.hc.terminals.get(current.localId)?.foreground?.argv : undefined;
+          try {
+            const observed = await switchCodexEffort(current, p.thinkingLevel, {
+              checkTarget,
+              standalone: Boolean(argv?.some(arg => /^--(?:no-daemon|remote)(?:=|$)/.test(arg))),
+              read: () => this.hc.snapshotText(current.localId, 0),
+              snapshot: async () => {
+                if (!hc) throw new RpcFailure("unsupported", "当前终端无法核实草稿，请在原终端中切换");
+                return this.hc.snapshotWithMeta(current.localId, 0);
+              },
+              send: (line, beforeEnter) => this.hc.send(current.localId, line, true, { checkTarget, beforeEnter }),
+            });
+            checkTarget();
+            this.observedModels.invalidate(current);
+            if (!observed) return { ok: true as const, application: "submitted" as const };
+            if (this.observedModels.observe(current, observed)) this.publishNow();
+            return { ok: true as const, application: "observed" as const, ...observed };
+          } finally {
+            this.modelReads.drop(this.modelReadKey(current));
+          }
+        }
         const submitted = await setAgentModelAndThinking(current, p, { hc: this.hc, herdr: this.herdr });
         this.modelReads.drop(this.modelReadKey(current));
         if (binding(this.resolve(p.agent)) !== binding(a)) throw new RpcFailure("not_found", "会话已更换");
         const version = this.observedModels.version(a);
         const rawObserved = parseTerminalModelAndThinking(a.harness, await this.readModelText(a).catch(() => ""));
-        const codex = normalizeSwitchHarness(current.harness) === "codex";
         const observed = reconcilePostSwitchObservedModel({
           exactProvider: codex,
           observed: rawObserved,

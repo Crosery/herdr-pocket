@@ -1731,7 +1731,7 @@ export class HcAdapter extends EventEmitter {
   }
 
   async send(address: string, text: string, enter = true, opts?: PasteOptions): Promise<void> {
-    if (enter) {
+    if (enter && !opts?.checkTarget) {
       // Panels (/status, /config, /usage), full-screen viewers (/swarm board, transcripts),
       // and OS pagers (less/man) swallow pasted text; close up to 3 overlay levels quickly.
       const dismissed = await this.dismissSubscreens(address);
@@ -1746,7 +1746,8 @@ export class HcAdapter extends EventEmitter {
     try {
       await this.screens.paste(address, text, t?.cols, t?.rows, enter, pasteOpts);
       return;
-    } catch {
+    } catch (err) {
+      if (opts?.checkTarget) throw err; // A failed write may already have reached this thread.
       /* remote / non-attachable fallback below */
     }
     if (enter) {

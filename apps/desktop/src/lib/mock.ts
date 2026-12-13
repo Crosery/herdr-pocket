@@ -1,5 +1,6 @@
 import {
   livePeer,
+  matchesSwitchTarget,
   FILES_LIMITS,
   OPENAI_REALTIME_VOICES,
   clampThinkingLevel,
@@ -2275,6 +2276,7 @@ export const mockApi = {
     }
     if (method === "agent.setModel") {
       const a = DEMO_AGENTS.find((x) => x.key === params.agent);
+        if (params.target && (!a || !matchesSwitchTarget(params.target, a))) throw new Error("会话已更换");
       const harness = a?.harness ?? "claude-code";
       const cleanModel = typeof params.modelId === "string" ? params.modelId.trim() : undefined;
       const cleanThinking = typeof params.thinkingLevel === "string" ? params.thinkingLevel.trim().toLowerCase() : undefined;

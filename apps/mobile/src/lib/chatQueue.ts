@@ -14,6 +14,14 @@ import {
   isStaleWorkingAfterTurnEnd,
   parseModelSwitchText,
   mergeQueuedModelSwitch,
+  codexSwitchTarget,
+  matchesSwitchTarget,
+  matchesSwitchRecipient,
+  ownsSwitchReceipt,
+  type ModelSwitchTarget,
+  runQueuedCodexSwitch,
+  type PendingSwitchState,
+  restoreSwitchState,
   type ResolveThinkingLevelsInput,
   type Agent,
   type ConvEvent,
@@ -42,6 +50,7 @@ export {
 };
 
 export interface MobileQueuedPrompt {
+  switchTarget?: ModelSwitchTarget;
   id: string;
   agentKey: string;
   deviceId: string;
@@ -50,7 +59,7 @@ export interface MobileQueuedPrompt {
   createdAt: number;
 }
 
-export interface MobilePendingSwitch {
+export interface MobilePendingSwitch extends PendingSwitchState {
   agentKey: string;
   deviceId: string;
   harness: string;
@@ -164,6 +173,7 @@ export function sanitizeMobileQueueByAgent(raw: unknown): Record<string, MobileQ
         agentKey: item.agentKey,
         deviceId: item.deviceId,
         text: item.text,
+        ...(item.switchTarget ? { switchTarget: item.switchTarget } : {}),
         pictures: Array.isArray(item.pictures) ? item.pictures.filter((p): p is Attachment => Boolean(p && typeof p === "object")) : [],
         createdAt: typeof item.createdAt === "number" && Number.isFinite(item.createdAt) ? item.createdAt : Date.now(),
       });
@@ -186,6 +196,7 @@ function sanitizePendingSwitchByAgent(raw: unknown): Record<string, MobilePendin
       agentKey: sw.agentKey,
       deviceId: sw.deviceId,
       harness: sw.harness,
+      ...restoreSwitchState(sw),
       ...(typeof sw.modelId === "string" ? { modelId: sw.modelId } : {}),
       ...(typeof sw.thinkingLevel === "string" ? { thinkingLevel: sw.thinkingLevel } : {}),
       label: sw.label,
@@ -380,7 +391,9 @@ export function enqueueMobilePrompt(
   rawText: string,
   pictures: Attachment[] = [],
 ): MobileQueuedPrompt {
+  const switchTarget = useMobileQueue.getState().pendingSwitchByAgent[agent.key]?.target;
   const item: MobileQueuedPrompt = {
+    ...(switchTarget ? { switchTarget } : {}),
     id: nextId(),
     agentKey: agent.key,
     deviceId: agent.deviceId,
@@ -440,7 +453,7 @@ function isPendingSwitchStaleForAgent(
 }
 
 export function scheduleMobilePendingSwitch(
-  agent: Pick<Agent, "key" | "deviceId" | "harness"> & Partial<Pick<Agent, "model" | "isShell" | "exitedToShell">>,
+  agent: Pick<Agent, "key" | "deviceId" | "harness"> & Partial<Pick<Agent, "model" | "isShell" | "exitedToShell" | "programPid" | "sessionKey" | "sessionClearedAt">>,
   patch: { modelId?: string; thinkingLevel?: string; label?: string },
   catalog?: ResolveThinkingLevelsInput,
 ): MobilePendingSwitch | null {
@@ -453,7 +466,8 @@ export function scheduleMobilePendingSwitch(
   if (!modelId && !thinkingLevel) return null;
   const store = useMobileQueue.getState();
   const rawPrev = store.pendingSwitchByAgent[agent.key];
-  const prev = rawPrev && isSameHarness(rawPrev.harness, agent.harness) ? rawPrev : undefined;
+  const prev = rawPrev && isSameHarness(rawPrev.harness, agent.harness) &&
+      (!rawPrev.target || matchesSwitchTarget(rawPrev.target, agent)) ? rawPrev : undefined;
   const merged = mergeQueuedModelSwitch(prev, { modelId, thinkingLevel, label: patch.label }, {
     ...catalog, harness: agent.harness, currentModel: catalog?.currentModel ?? agent.model,
   });
@@ -463,6 +477,7 @@ export function scheduleMobilePendingSwitch(
     agentKey: agent.key,
     deviceId: agent.deviceId,
     harness: agent.harness,
+    target: codexSwitchTarget(agent),
     ...(nextModel ? { modelId: nextModel } : {}),
     ...(nextThinking ? { thinkingLevel: nextThinking } : {}),
     label,
@@ -478,12 +493,27 @@ export function cancelMobilePendingSwitch(agentKey: string): void {
 
 async function deliverMobilePendingSwitch(
   sw: MobilePendingSwitch,
-  agentHint?: Partial<Pick<Agent, "harness" | "isShell" | "exitedToShell">>,
+  agentHint?: Partial<Agent>,
 ): Promise<void> {
   const resolveLiveAgent = () =>
     Object.values(useLive.getState().agents)
       .flat()
-      .find((a) => a.key === sw.agentKey) ?? agentHint;
+      .find((a) => a.key === sw.agentKey) ?? (sw.target ? undefined : agentHint);
+  if (sw.target) {
+    const store = useMobileQueue.getState();
+    if (store.pendingSwitchByAgent[sw.agentKey] !== sw) return;
+    const active = { ...sw, applying: true };
+    store.setPendingSwitch(active);
+    const live = resolveLiveAgent();
+    const failure = !live || !matchesSwitchRecipient(sw.target, live) || !matchesSwitchTarget(sw.target, live) || live.deviceId !== sw.deviceId ? "会话已更换" :
+      await runQueuedCodexSwitch(sw, params => call(sw.deviceId, "agent.setModel", params),
+        () => call(sw.deviceId, "agent.models", { agent: sw.agentKey }));
+    if (useMobileQueue.getState().pendingSwitchByAgent[sw.agentKey] !== active) return;
+    if (!ownsSwitchReceipt(sw, resolveLiveAgent())) store.setPendingSwitch({ ...sw, failure: "会话已更换" });
+    else if (failure) store.setPendingSwitch({ ...sw, failure });
+    else store.clearPendingSwitch(sw.agentKey);
+    return;
+  }
   if (isPendingSwitchStaleForAgent(sw, resolveLiveAgent())) {
     return;
   }
@@ -702,7 +732,7 @@ async function interruptAndSend(agent: Agent, text: string, pictures: Attachment
   }
 }
 
-function runDrainTick(): void {
+export function runDrainTick(): void {
   const now = Date.now();
   const qState = useMobileQueue.getState();
   const live = useLive.getState();
@@ -739,7 +769,8 @@ function runDrainTick(): void {
   for (const [key, sw] of Object.entries(qState.pendingSwitchByAgent)) {
     const agent = byKey.get(key);
     if (!agent) continue;
-    if (isPendingSwitchStaleForAgent(sw, agent)) {
+    if (sw.failure || sw.applying) continue;
+    if (!sw.target && isPendingSwitchStaleForAgent(sw, agent)) {
       useMobileQueue.getState().clearPendingSwitch(key);
       continue;
     }
@@ -751,12 +782,13 @@ function runDrainTick(): void {
     if (track?.idleSince && now - track.idleSince < IDLE_DEBOUNCE_MS) continue;
     if (now - (track?.lastDispatchedAt ?? 0) < DRAIN_COOLDOWN_MS) continue;
 
-    useMobileQueue.getState().clearPendingSwitch(key);
+    if (!sw.target) useMobileQueue.getState().clearPendingSwitch(key);
     inFlight.add(key);
     dispatchState.set(key, { lastDispatchedAt: now, sawWorking: false });
     void deliverMobilePendingSwitch(sw, agent).finally(() => {
       inFlight.delete(key);
-      if ((useMobileQueue.getState().byAgent[key]?.length ?? 0) > 0) {
+      if (sw.target) dispatchState.delete(key);
+      else if ((useMobileQueue.getState().byAgent[key]?.length ?? 0) > 0) {
         dispatchState.set(key, { lastDispatchedAt: Date.now() - DRAIN_COOLDOWN_MS + 300, sawWorking: false });
       }
     });
@@ -764,9 +796,11 @@ function runDrainTick(): void {
 
   const nextQueueState = useMobileQueue.getState();
   for (const [key, queue] of Object.entries(nextQueueState.byAgent)) {
-    if (!Array.isArray(queue) || !queue.length) continue;
+    if (!Array.isArray(queue) || !queue.length || nextQueueState.pendingSwitchByAgent[key]) continue;
     const agent = byKey.get(key);
     if (!agent) continue;
+    const target = queue[0]?.switchTarget;
+    if (target && !matchesSwitchRecipient(target, agent)) continue;
     const online = Boolean(live.devices[agent.deviceId]?.online);
     if (!online || inFlight.has(key) || nextQueueState.steering[key]) continue;
     const staleWorking = agent.status === "working" && !isMobileAgentEffectivelyWorking(agent, undefined, now);
