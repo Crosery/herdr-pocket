@@ -865,10 +865,9 @@ async function dialWebRtcOnce(
     fastDc = null;
     bulkDc = null;
   }
-  const portalDc = pc.createDataChannel(WEBRTC_PORTAL_CHANNEL, {
-    ordered: false,
-    maxRetransmits: 2,
-  });
+  // Unordered delivery avoids waiting for older images. Each PKC1 fragment
+  // must still arrive: abandoning even one leaves a static viewport incomplete.
+  const portalDc = pc.createDataChannel(WEBRTC_PORTAL_CHANNEL, { ordered: false });
   portalDc.binaryType = "arraybuffer";
 
   const gathered: string[] = [];

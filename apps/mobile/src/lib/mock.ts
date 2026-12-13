@@ -1754,10 +1754,11 @@ export function mockLink(): Link {
         if (rp.portalId) {
           const item = demoPortals.find((it) => it.id === rp.portalId);
           if (item && (item.kind === "browser" || item.kind === "window")) {
+            const lastSentSeq = frameSeq++;
             onEvent({
               kind: "portal_frame",
               portalId: item.id,
-              seq: frameSeq++,
+              seq: lastSentSeq,
               mime: "image/png",
               data: MOCK_PNG_B64,
               width: 960,
@@ -1768,6 +1769,7 @@ export function mockLink(): Link {
               canGoForward: false,
               at: now(),
             } satisfies PortalStreamEvent);
+            onEvent({ kind: "portal_heartbeat", portalId: item.id, lastSentSeq, idle: true, fps: 0, at: Date.now() } satisfies PortalStreamEvent);
           }
         }
         return () => {

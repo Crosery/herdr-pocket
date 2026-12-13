@@ -7,6 +7,7 @@ import { MaterialCommunityIcons } from "@expo/vector-icons";
 import Svg, { Path } from "react-native-svg";
 import {
   DIRECT_PORTAL_FS_PREFIX,
+  PortalFrameProgress,
   type Agent,
   type BrowserCursorOverlay,
   type ComputerUseOwnership,
@@ -1048,18 +1049,26 @@ export function MobilePortalModal({
         });
     };
 
-    void call(
-      agent.deviceId,
-      "portal.frame",
-      { portalId: active.id, maxWidth: cfg.maxWidth, quality: cfg.quality, showCursor: true },
-      12_000,
-    )
-      .then((res) => {
-        if (!alive) return;
-        if (res.item) setItemPatch(normalizeIncomingPortalItemCursor(res.item, lastRawCursorByKeyRef.current));
-        if (res.frame) setFrame(res.frame);
-      })
-      .catch(() => {});
+    const progress = new PortalFrameProgress();
+    let capturing = false;
+    const capture = () => {
+      if (capturing || !alive) return;
+      capturing = true;
+      void call(
+        agent.deviceId,
+        "portal.frame",
+        { portalId: active.id, maxWidth: cfg.maxWidth, quality: cfg.quality, showCursor: true },
+        12_000,
+      )
+        .then((res) => {
+          if (!alive) return;
+          if (res.item) setItemPatch(normalizeIncomingPortalItemCursor(res.item, lastRawCursorByKeyRef.current));
+          if (res.frame && res.frame.portalId === active.id && progress.accept(res.frame.seq)) setFrame(res.frame);
+        })
+        .catch(() => {})
+        .finally(() => { capturing = false; });
+    };
+    capture();
     const unsub = subscribe(
       agent.deviceId,
       "portal",
@@ -1075,8 +1084,10 @@ export function MobilePortalModal({
           setItemPatch(normalizeIncomingPortalItemCursor(ev.item, lastRawCursorByKeyRef.current));
         } else if (ev.kind === "portal_heartbeat" && ev.portalId === active.id) {
           setHeartbeat(ev as PortalHeartbeatPayload);
+          if (ev.idle && !capturing && progress.requestRepair(ev.lastSentSeq)) capture();
         } else if (ev.kind === "portal_frame" && ev.portalId === active.id && ev.data) {
           const f = ev as PortalFramePayload;
+          if (!progress.accept(f.seq)) return;
           setFrame(f);
           if (typeof f.seq === "number") {
             if (f.seq !== lastFrameSeqRef.current) {

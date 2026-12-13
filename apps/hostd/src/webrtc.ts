@@ -3,6 +3,7 @@ import { randomBytes } from "node:crypto";
 import { networkInterfaces } from "node:os";
 import {
   DIRECT_FROM_HOST,
+  decodeBinaryPortalStreamFrame,
   WEBRTC_BIN_CHUNK_BYTES,
   WEBRTC_CHUNK_CHARS,
   WEBRTC_GET_CHANNEL,
@@ -42,6 +43,9 @@ function loadWerift(): Promise<typeof import("werift")> {
 export const WEBRTC_FAST_RPC_MAX_REPLY_CHARS = 128 * 1024;
 /** Max JSON length (16 KiB) for terminal stream events routed on `hp-fast`. */
 const WEBRTC_FAST_STREAM_EVENT_MAX_CHARS = 16 * 1024;
+// Retain only stream IDs. An evicted ID merely gets another reliable image.
+const MAX_RECENT_PORTAL_STREAMS = 128;
+const PORTAL_MOTION_HIGH_WATER = 220 * 1024;
 const RPC_MAX_UTF8_BYTES = 44 * 1024;
 const RPC_MAX_PARTIAL_BYTES = 32 * 1024 * 1024;
 const RPC_MAX_TOTAL_PARTIAL_BYTES = 32 * 1024 * 1024;
@@ -1455,6 +1459,7 @@ export class WebRtcDirectServer {
     if (active.peer) return active.peer;
     const tag = `webrtc${++this.seq}:`;
     let binSeq = 0;
+    const seenPortals = new Set<string>();
     const bulkLane = new BulkLane(RPC_MAX_TOTAL_PARTIAL_BYTES, () => active.cleanup("bulk send budget exceeded or stalled"));
     active.bulkLane = bulkLane;
 
@@ -1548,9 +1553,21 @@ export class WebRtcDirectServer {
       },
       sendBinary: (bytes) => {
         if (active.closed) return;
-        const targetDc = pickOpen(active.portalDc, active.bulkDc, active.rpcDc);
-        if (!targetDc) return;
-        if (targetDc.bufferedAmount > 220 * 1024) return;
+        // hp-portal can abandon one fragment of an otherwise complete image.
+        // Bootstrap every new subscription, including promotions with seq > 1,
+        // and send the final lossless still over a reliable channel. Subsequent
+        // motion frames remain independently droppable on hp-portal.
+        const frame = decodeBinaryPortalStreamFrame(bytes);
+        const reliable = frame && (!seenPortals.has(frame.id) || frame.meta.mime === "image/png");
+        const portal = active.portalDc;
+        const reliableMedia = portal?.readyState === "open" && portal.ordered === false &&
+          portal.maxRetransmits == null && portal.maxPacketLifeTime == null;
+        const targetDc = reliable && !reliableMedia ? pickOpen(active.bulkDc, active.rpcDc) : pickOpen(portal, active.bulkDc, active.rpcDc);
+        if (!targetDc || targetDc.bufferedAmount > (reliable ? RPC_MAX_TOTAL_PARTIAL_BYTES : PORTAL_MOTION_HIGH_WATER)) return;
+        if (reliable) {
+          seenPortals.add(frame.id);
+          if (seenPortals.size > MAX_RECENT_PORTAL_STREAMS) seenPortals.delete(seenPortals.values().next().value!);
+        }
         try {
           if (bytes.byteLength <= WEBRTC_BIN_CHUNK_BYTES) {
             const pkt = Buffer.allocUnsafe(4 + bytes.byteLength);
