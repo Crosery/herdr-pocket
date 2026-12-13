@@ -647,8 +647,8 @@ function ProviderForm({ config, current, editId, title }: { config: AssistantCon
             ) : null}
           </Card>
 
-          {current?.from === "phone" ? (
-            <PocketButton variant="text" danger icon="trash-can-outline" disabled={busy} onPress={() => (users.length === config.models.length && !chosenModels.length ? setToast("小羊的模型都在用它：先在模型页加一个别的模型，再删它") : setAsk("remove"))} style={{ alignSelf: "center" }}>
+          {current ? (
+            <PocketButton variant="text" danger icon="trash-can-outline" disabled={busy} onPress={() => setAsk("remove")} style={{ alignSelf: "center" }}>
               删掉这个服务商
             </PocketButton>
           ) : null}
@@ -682,7 +682,7 @@ function ProviderForm({ config, current, editId, title }: { config: AssistantCon
       <ConfirmDialog
         visible={ask === "remove"}
         title={`删掉「${title}」？`}
-        body={users.length ? `正在用它的 ${users.length} 个模型（${users.map((m) => m.model).join("、")}）也会一起去掉。它的地址和密钥都不留。` : "它的地址和密钥都不留。"}
+        body={current?.from === "server" ? "将隐藏这个服务商并移除它的模型，恢复服务器设置后可用。" : users.length ? `正在用它的 ${users.length} 个模型（${users.map((m) => m.model).join("、")}）也会一起去掉。它的地址和密钥都不留。` : "它的地址和密钥都不留。"}
         action="删掉"
         danger
         onDismiss={() => setAsk(null)}
