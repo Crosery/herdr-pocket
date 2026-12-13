@@ -1,5 +1,5 @@
 import { useState } from "react";
-import { Blocks, ChevronLeft, ChevronRight, Gauge, GraduationCap, Link2, LogOut, Mic, QrCode, RefreshCw, ScrollText, Sliders, Sparkles } from "lucide-react";
+import { Blocks, ChevronLeft, ChevronRight, FlaskConical, Gauge, GraduationCap, Link2, LogOut, Mic, QrCode, RefreshCw, ScrollText, Sliders, Sparkles } from "lucide-react";
 import type { PortalDisplayMode } from "@herdr-pocket/protocol";
 import { PROTOCOL_VERSION } from "@herdr-pocket/protocol";
 import { H5InstallAppCard } from "../components/H5InstallAppCard";
@@ -17,12 +17,13 @@ import { availableThemes, getThemePack, themeStore } from "../lib/themes";
 import { isDesktopUpdateBadgeVisible, updateStore } from "../lib/updates";
 import { classifyServerMode } from "../shell/ShellSidebar";
 import { AssistantSettings, type AssistantTab } from "../views/settings/AssistantSettings";
+import { ExperimentalPane } from "../views/settings/ExperimentalPane";
 import { LogsPane } from "../views/settings/LogsPane";
 import { UpdatesPane } from "../views/settings/Panes";
 import { PluginsPane, type MarketplaceTab } from "../views/settings/PluginsPane";
 import { QuotasPane } from "../views/settings/QuotasPane";
 
-type SubPane = "quotas" | "assistant" | "extensions" | "display" | "voice" | "updates" | "logs" | null;
+type SubPane = "quotas" | "experimental" | "assistant" | "extensions" | "display" | "voice" | "updates" | "logs" | null;
 
 const LINK_LABELS: Record<string, string> = {
   idle: "未连接",
@@ -91,17 +92,19 @@ export function MobileSettingsTab({
     const title =
       subPane === "quotas"
         ? "订阅与额度"
-        : subPane === "assistant"
-          ? "小羊助理设置"
-          : subPane === "extensions"
-            ? "扩展市场"
-            : subPane === "display"
-              ? "显示与排版"
-              : subPane === "voice"
-                ? "降噪、声纹与试听"
-                : subPane === "updates"
-                  ? "组件与版本更新"
-                  : "运行日志与诊断";
+        : subPane === "experimental"
+          ? "实验性功能"
+          : subPane === "assistant"
+            ? "小羊助理设置"
+            : subPane === "extensions"
+              ? "扩展市场"
+              : subPane === "display"
+                ? "显示与排版"
+                : subPane === "voice"
+                  ? "降噪、声纹与试听"
+                  : subPane === "updates"
+                    ? "组件与版本更新"
+                    : "运行日志与诊断";
     return (
       <div className="mp-detail-root">
         <div className="mp-detail-header">
@@ -114,6 +117,7 @@ export function MobileSettingsTab({
         </div>
         <div className="mp-scroll">
           {subPane === "quotas" ? <QuotasPane /> : null}
+          {subPane === "experimental" ? <ExperimentalPane /> : null}
           {subPane === "assistant" ? <AssistantSettings subTab={assistantTab} onSubTab={setAssistantTab} /> : null}
           {subPane === "extensions" ? <PluginsPane embedded initialTab={extTab} /> : null}
           {subPane === "voice" ? <VoiceInputSetup audioOnly /> : null}
@@ -236,6 +240,22 @@ export function MobileSettingsTab({
             <div style={{ minWidth: 0 }}>
               <div style={{ fontWeight: 700, fontSize: fs(14) }}>订阅与额度</div>
               <div className="faint truncate" style={{ fontSize: fs(12) }}>多设备 OAuth 订阅、余额与低额度预警</div>
+            </div>
+          </div>
+          <ChevronRight size={16} className="faint" />
+        </button>
+        <button
+          type="button"
+          className="mp-setting-row"
+          style={{ borderTop: "1px solid var(--mp-divider)" }}
+          data-testid="mobile-settings-experimental"
+          onClick={() => openSubPane("experimental")}
+        >
+          <div className="row" style={{ gap: 10, minWidth: 0 }}>
+            <FlaskConical size={17} style={{ color: "var(--mp-accent-text)", flexShrink: 0 }} />
+            <div style={{ minWidth: 0 }}>
+              <div style={{ fontWeight: 700, fontSize: fs(14) }}>实验性功能</div>
+              <div className="faint truncate" style={{ fontSize: fs(12) }}>HRP 自动跨会话协作、蜂群与特殊模式适配</div>
             </div>
           </div>
           <ChevronRight size={16} className="faint" />

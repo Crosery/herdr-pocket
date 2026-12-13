@@ -99,6 +99,7 @@ export type FrameSection =
   | "browser"
   | "performance"
   | "logs"
+  | "experimental"
   | "about";
 
 /** The narrow layout's settings sections, mapped onto the frame's. */
@@ -114,6 +115,7 @@ export const FRAME_SECTION_OF: Record<SettingsSection, FrameSection> = {
   updates: "updates",
   performance: "performance",
   logs: "logs",
+  experimental: "experimental",
   about: "about",
 };
 

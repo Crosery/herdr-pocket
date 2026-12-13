@@ -1881,7 +1881,7 @@ const UserRowItem = memo(function UserRowItem({
   };
 
   return (
-    <div data-chat-pos={row.pos} className="bubble-row user">
+    <div data-chat-pos={row.pos} data-turn-row-id={row.id} className="bubble-row user">
       {row.text ? (
         <div className={`bubble user${isLong && !expanded ? " is-folded" : ""}`}>
           <div className="user-msg-body">
@@ -2445,7 +2445,14 @@ export const ChatTimelineRows = memo(function ChatTimelineRows({
         const rowStreamKey = scopePrefix ? `${scopePrefix}:${row.id}` : row.id;
         switch (row.kind) {
           case "peer":
-            return <PeerMessageRow key={row.id} row={row} origin={agentKey} />;
+            return (
+              <PeerMessageRow
+                key={row.id}
+                row={row}
+                origin={agentKey}
+                renderBody={(text) => <RichMarkdown text={text} onOpenFile={onOpenFile} />}
+              />
+            );
           case "user":
             return (
               <UserRowItem

@@ -13,6 +13,7 @@ import {
   Send,
 } from "lucide-react";
 import {
+  buildSwarmHiveOverview,
   resolveSubagentRouteTarget,
   SUBAGENT_STATUS,
   prioritizeWorkers,
@@ -23,6 +24,7 @@ import {
 import { rpcCall } from "../lib/relay";
 import { relTime } from "../lib/store";
 import { openAgentTab, shellStore } from "../shell/shellStore";
+import { SwarmHexIcon, SwarmHiveMapStrip } from "./harnesses/SwarmHiveVisuals";
 import { ModelBrandIcon } from "./ModelBrandIcon";
 import { PocketButton, overlayStore, useToast } from "./PocketUI";
 import "../styles/subagent-composer.css";
@@ -360,6 +362,7 @@ type SubFilter = "all" | "working" | "done";
 export function SubagentCatalogTrigger({
   deviceId,
   agentKey,
+  harness,
   parentSubKey,
   knownCount,
   subs,
@@ -374,6 +377,7 @@ export function SubagentCatalogTrigger({
 }: {
   deviceId: string;
   agentKey: string;
+  harness?: string;
   parentSubKey?: string;
   knownCount: number;
   subs: SubSession[];
@@ -402,8 +406,14 @@ export function SubagentCatalogTrigger({
   const popId = useId();
 
   const items = useMemo(() => prioritizeWorkers(subs.length > 0 ? subs : rootFetched ?? []), [rootFetched, subs]);
-  const totalCount = Math.max(knownCount, items.length);
-  const workingCount = items.filter((s) => s.status === "working").length;
+  const hiveOverview = useMemo(
+    () => buildSwarmHiveOverview(harness, items, knownCount),
+    [harness, items, knownCount],
+  );
+  const totalCount = hiveOverview.totalCount;
+  const workingCount = hiveOverview.workingCount;
+  const isSwarmHive = hiveOverview.isSwarmHive;
+  const isTeamParadigm = hiveOverview.paradigm === "team";
 
   const filteredItems = useMemo(() => {
     const q = query.trim().toLowerCase();
@@ -570,12 +580,17 @@ export function SubagentCatalogTrigger({
         className={
           variant === "switcher"
             ? "sub-switcher-btn"
-            : `sub-cat-btn${compact ? " compact" : ""}${workingCount > 0 ? " is-working" : ""}${open ? " is-open" : ""}`
+            : `sub-cat-btn${compact ? " compact" : ""}${isSwarmHive ? " is-swarm-hive" : isTeamParadigm ? " is-team-mode" : ""}${workingCount > 0 ? " is-working" : ""}${open ? " is-open" : ""}`
         }
+        data-subagent-paradigm={hiveOverview.paradigm}
         aria-haspopup="dialog"
         aria-expanded={open}
         aria-controls={open ? popId : undefined}
-        title={variant === "switcher" ? `切换子 Agent：${switcherTitle || ""}` : `查看 ${totalCount} 个子 Agent`}
+        title={
+          variant === "switcher"
+            ? `切换${hiveOverview.triggerPrefix || "子 Agent"}：${switcherTitle || ""}`
+            : `查看 ${hiveOverview.panelTitle}（${totalCount}）`
+        }
         onClick={() => {
           if (open) closeMenu();
           else openMenu();
@@ -598,7 +613,7 @@ export function SubagentCatalogTrigger({
         ) : (
           <>
             <span className="sub-cat-ic" aria-hidden>
-              <Bot size={13} />
+              {isSwarmHive ? <SwarmHexIcon size={13} /> : <Bot size={13} />}
               {workingCount > 0 ? <span className="sub-cat-dot" /> : null}
             </span>
             <span className="num">
@@ -606,7 +621,15 @@ export function SubagentCatalogTrigger({
                 ? workingCount > 0
                   ? `${workingCount}/${totalCount}`
                   : `${totalCount}`
-                : `${totalCount} 个子 Agent`}
+                : isSwarmHive
+                  ? workingCount > 0
+                    ? `蜂群 ${workingCount}/${totalCount}`
+                    : `蜂群 ${totalCount}`
+                  : hiveOverview.triggerPrefix
+                    ? workingCount > 0
+                      ? `${hiveOverview.triggerPrefix} ${workingCount}/${totalCount}`
+                      : `${hiveOverview.triggerPrefix} ${totalCount}`
+                    : `${totalCount} 个子 Agent`}
             </span>
           </>
         )}
@@ -618,15 +641,17 @@ export function SubagentCatalogTrigger({
               ref={menuRef}
               id={popId}
               role="dialog"
-              aria-label="子 Agent 目录"
-              className="sub-pop"
+              aria-label={hiveOverview.panelTitle}
+              className={`sub-pop${isSwarmHive ? " is-swarm-hive" : ""}`}
               style={{ top: coords.top, left: coords.left, width: coords.maxWidth }}
               onKeyDown={onTreeKeyDown}
             >
               <div className="inst-pop-head">
                 <span className="sub-pop-title">
-                  <Bot size={13} />
-                  <span>子 Agent · {totalCount}</span>
+                  {isSwarmHive ? <SwarmHexIcon size={13} /> : <Bot size={13} />}
+                  <span>
+                    {hiveOverview.panelTitle} · {totalCount}
+                  </span>
                 </span>
                 <div className="row" style={{ gap: 6 }}>
                   {workingCount > 0 ? (
@@ -635,7 +660,7 @@ export function SubagentCatalogTrigger({
                       className={`inst-pop-only-active${filter === "working" ? " on" : ""}`}
                       onClick={() => setFilter((f) => (f === "working" ? "all" : "working"))}
                     >
-                      进行中 {workingCount}
+                      {hiveOverview.activeLabel} {workingCount}
                     </button>
                   ) : null}
                   <button
@@ -649,6 +674,17 @@ export function SubagentCatalogTrigger({
                   </button>
                 </div>
               </div>
+              {isSwarmHive && items.length > 0 ? (
+                <SwarmHiveMapStrip
+                  overview={hiveOverview}
+                  items={items}
+                  activeSubKey={activeSubKey}
+                  onSelectWorker={(s) => {
+                    onSelectSub(s, baseTrail);
+                    closeMenu();
+                  }}
+                />
+              ) : null}
               {items.length >= 3 ? (
                 <div className="sub-pop-search-wrap">
                   <Search size={12} className="sub-pop-search-ic" />

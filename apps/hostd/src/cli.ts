@@ -2156,21 +2156,18 @@ async function peerCommand(
   return emit(result);
 }
 
-function hasPeerSendFlag(args: readonly string[]): boolean {
+function hasRawSendFlag(args: readonly string[]): boolean {
   for (const a of args) {
     if (a === "--") break;
-    if (
-      a === "--interrupt" ||
-      a === "--restart" ||
-      a === "--steer" ||
-      a === "--queue" ||
-      a === "--wait" ||
-      a === "--mode" ||
-      a === "-m" ||
-      a.startsWith("--mode=")
-    ) {
-      return true;
-    }
+    if (a === "--raw") return true;
+  }
+  return false;
+}
+
+function hasHelpFlag(args: readonly string[]): boolean {
+  for (const a of args) {
+    if (a === "--") break;
+    if (a === "--help" || a === "-h") return true;
   }
   return false;
 }
@@ -2183,8 +2180,11 @@ async function agentsCommand(argv: string[], leadingFlags: OutputModeFlags): Pro
     const sendArgs = argv.slice(1);
     const hint = selfHintFromEnv();
     const hasPeerSelf = Boolean(hint.terminal || hint.session || hint.pane);
-    if (hasPeerSelf && hasPeerSendFlag(sendArgs)) {
+    if (hasPeerSelf && !hasRawSendFlag(sendArgs) && !hasHelpFlag(sendArgs)) {
       return peerCommand("tell", sendArgs, leadingFlags);
+    }
+    if (hasRawSendFlag(sendArgs)) {
+      return talk("send", sendArgs.filter((a) => a !== "--raw"), leadingFlags);
     }
   }
   if (first === "read" || first === "send" || first === "keys" || first === "stop") {

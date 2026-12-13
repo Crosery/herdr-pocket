@@ -1,11 +1,26 @@
-import { createContext, useContext, useEffect, useRef, useState } from "react";
+import { createContext, useContext, useEffect, useRef, useState, type ReactNode } from "react";
 import { ArrowLeft, ChevronDown, ChevronUp, Bot, X } from "lucide-react";
 import { livePeer, peerLabel, type PeerRow, type PeerAgentRef } from "@herdr-pocket/protocol";
 import { createStore, findAgent, liveStore } from "../lib/store";
 import { rpcCall } from "../lib/relay";
 import { peerPane } from "../lib/peerPane";
 import { focusTabPane, openAgentTab, shellStore, tabLeaves } from "../shell/shellStore";
+import { ModelBrandIcon } from "./ModelBrandIcon";
 import { PocketButton, PocketIconButton, PocketTextarea, useToast } from "./PocketUI";
+
+/** Threshold above which a single peer message offers a collapse toggle (preserving quiet short bubbles). */
+const PEER_DISCLOSURE_MIN_CHARS = 90;
+/** Default-expanded budget so ordinary HRP handoffs display completely without 2-line truncation. */
+const PEER_DEFAULT_EXPAND_MAX_CHARS = 480;
+const PEER_DEFAULT_EXPAND_MAX_LINES = 8;
+
+function shouldDefaultExpandPeer(row: PeerRow): boolean {
+  if (row.messages.length !== 1) return false;
+  const text = row.messages[0]?.text ?? "";
+  if (text.length > PEER_DEFAULT_EXPAND_MAX_CHARS) return false;
+  const lineCount = text.split("\n").length;
+  return lineCount <= PEER_DEFAULT_EXPAND_MAX_LINES;
+}
 
 export const PeerNavigator = createContext<((key: string) => void) | null>(null);
 const navigation = createStore<{
@@ -78,7 +93,15 @@ export function PeerReturn({ agentKey }: { agentKey: string }) {
   );
 }
 
-export function PeerMessageRow({ row, origin }: { row: PeerRow; origin?: string }) {
+export function PeerMessageRow({
+  row,
+  origin,
+  renderBody,
+}: {
+  row: PeerRow;
+  origin?: string;
+  renderBody?: (text: string) => ReactNode;
+}) {
   const agents = liveStore.use((s) => s.agents);
   const tab = shellStore.use((s) => s.tabs.find((t) => t.id === s.active));
   const { sender } = row.peer;
@@ -91,7 +114,7 @@ export function PeerMessageRow({ row, origin }: { row: PeerRow; origin?: string 
       : undefined;
   const saved = navigation.get().returning;
   const restore = saved && saved.origin === origin && saved.row === row.id ? saved : undefined;
-  const [open, setOpen] = useState(restore?.open ?? false),
+  const [open, setOpen] = useState(restore?.open ?? shouldDefaultExpandPeer(row)),
     [reply, setReply] = useState(restore?.reply ?? false),
     [draft, setDraft] = useState(restore?.draft ?? ""),
     [busy, setBusy] = useState(false);
@@ -109,7 +132,8 @@ export function PeerMessageRow({ row, origin }: { row: PeerRow; origin?: string 
   const sending = useRef(false);
   const toast = useToast();
   const last = row.messages.at(-1)!;
-  const expandable = row.messages.length > 1 || last.text.length > 90 || last.text.includes("\n");
+  const expandable =
+    row.messages.length > 1 || last.text.length > PEER_DISCLOSURE_MIN_CHARS || last.text.includes("\n");
   const jump = (button: HTMLElement) => {
     const a = origin && findAgent(origin);
     if (!a || !target || !livePeer(sender, liveStore.get().agents)) return;
@@ -154,15 +178,23 @@ export function PeerMessageRow({ row, origin }: { row: PeerRow; origin?: string 
       setBusy(false);
     }
   }
+  const senderHarness = target?.harness;
+  const senderModel = target?.model;
   return (
-    <section ref={body} data-chat-pos={row.pos} className="peer-row" aria-label="协作消息">
+    <section
+      ref={body}
+      data-chat-pos={row.pos}
+      data-turn-row-id={row.id}
+      className="peer-row"
+      aria-label="协作消息"
+    >
       <div className="peer-head">
         <PocketButton
           className="peer-sender"
           variant="ghost"
           size="sm"
           disabled={!origin || !target}
-          title={target ? `查看 ${label}` : "原会话已离线或变更"}
+          title={target ? `查看 ${label}（右键可快速回复）` : "原会话已离线或变更"}
           aria-expanded={reply}
           aria-keyshortcuts="Shift+F10"
           onContextMenu={(e) => {
@@ -178,24 +210,49 @@ export function PeerMessageRow({ row, origin }: { row: PeerRow; origin?: string 
           }}
           onClick={(e) => jump(e.currentTarget)}
         >
-          <Bot size={14} aria-hidden="true" />
+          {senderHarness || senderModel ? (
+            <ModelBrandIcon provider={senderHarness} model={senderModel} label={label} size={13} />
+          ) : (
+            <Bot size={13} aria-hidden="true" />
+          )}
           <span className="truncate">{label}</span>
           {pane && <span className="peer-direction">{pane.side}</span>}
         </PocketButton>
-        {!target && <span className="peer-direction" title="原会话已离线或变更">不可用</span>}
-        <span className="grow" />
-        {expandable && (
-          <PocketButton className="peer-fold" variant="ghost" size="sm" aria-expanded={open} onClick={() => setOpen(!open)}>
-            {open ? "收起" : row.messages.length > 1 ? `${row.messages.length} 条` : "展开"}
-            {open ? <ChevronUp size={13} aria-hidden="true" /> : <ChevronDown size={13} aria-hidden="true" />}
-          </PocketButton>
+        {!target && (
+          <span className="peer-direction" title="原会话已离线或变更">
+            不可用
+          </span>
         )}
       </div>
-      {(open ? row.messages : [last]).map((msg) => (
-        <div key={msg.id} className={open || !expandable ? "peer-body" : "peer-body is-short"}>
-          {msg.text}
+      {(open ? row.messages : [last]).map((msg) => {
+        const isCollapsed = !open && expandable;
+        return (
+          <div key={msg.id} className={isCollapsed ? "peer-body is-short" : "peer-body"}>
+            {renderBody && !isCollapsed ? renderBody(msg.text) : msg.text}
+          </div>
+        );
+      })}
+      {expandable && (
+        <div className="peer-foot">
+          <span className="peer-foot-meta mono">
+            {row.messages.length > 1
+              ? open
+                ? `共 ${row.messages.length} 条协作消息`
+                : `还有 ${row.messages.length - 1} 条较早消息`
+              : "HRP 协作"}
+          </span>
+          <PocketButton
+            className="peer-fold"
+            variant="ghost"
+            size="sm"
+            aria-expanded={open}
+            onClick={() => setOpen(!open)}
+          >
+            {open ? "收起" : row.messages.length > 1 ? `查看全部 ${row.messages.length} 条` : "展开全文"}
+            {open ? <ChevronUp size={12} aria-hidden="true" /> : <ChevronDown size={12} aria-hidden="true" />}
+          </PocketButton>
         </div>
-      ))}
+      )}
       {reply && (
         <div className="peer-reply">
           <PocketTextarea

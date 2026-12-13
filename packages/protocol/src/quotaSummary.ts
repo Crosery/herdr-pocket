@@ -3104,3 +3104,131 @@ export function selectContextualStatusQuota(input: {
     hiddenAlertSeverity,
   };
 }
+
+export type StatusChipWindowKind = "5h" | "week" | "day" | "month" | "other";
+
+export interface StatusChipWindowSummary {
+  kind: StatusChipWindowKind;
+  /** Ultra-compact window tag displayed on the bottom-left chip (`"5h"`, `"周"`, `"日"`, `"月"`, or concise label). */
+  tag: string;
+  label: string;
+  remainPct: number;
+  usedPct: number;
+  remainText: string;
+  tone: InlineQuotaTone;
+  exhausted: boolean;
+  resetText: string;
+  alertSeverity: QuotaAlertSeverity | null;
+}
+
+const STATUS_CHIP_MAX_WINDOWS = 2;
+const STATUS_CHIP_WINDOW_ORDER: Readonly<Record<StatusChipWindowKind, number>> = {
+  "5h": 0,
+  week: 1,
+  day: 2,
+  month: 3,
+  other: 4,
+};
+
+function classifyStatusChipWindowKind(bar: HostQuotaGroupBar): {
+  kind: StatusChipWindowKind;
+  tag: string;
+} {
+  const mins = bar.windowMinutes;
+  if (typeof mins === "number" && Number.isFinite(mins) && mins > 0) {
+    if (mins === WINDOW_MINUTES_5H) return { kind: "5h", tag: "5h" };
+    if (mins === WINDOW_MINUTES_WEEK) return { kind: "week", tag: "周" };
+    if (mins === WINDOW_MINUTES_DAY) return { kind: "day", tag: "日" };
+    if (mins === WINDOW_MINUTES_MONTH) return { kind: "month", tag: "月" };
+  }
+  const win = classifyQuotaWindow(bar.label || bar.windowShort);
+  if (win.dedupKey === "5h") return { kind: "5h", tag: "5h" };
+  if (win.dedupKey === "week") return { kind: "week", tag: "周" };
+  if (win.dedupKey === "day") return { kind: "day", tag: "日" };
+  if (win.dedupKey === "month") return { kind: "month", tag: "月" };
+  const rawShort = (bar.windowShort || win.short || "").trim();
+  if (/^5h$/i.test(rawShort)) return { kind: "5h", tag: "5h" };
+  if (/^(?:周|7d|wk)$/i.test(rawShort)) return { kind: "week", tag: "周" };
+  if (/^(?:日|24h|1d)$/i.test(rawShort)) return { kind: "day", tag: "日" };
+  if (/^(?:月|30d)$/i.test(rawShort)) return { kind: "month", tag: "月" };
+  return { kind: "other", tag: rawShort || "窗口" };
+}
+
+function shouldPreferTighterWindowBar(
+  current: HostQuotaGroupBar,
+  candidate: HostQuotaGroupBar,
+): boolean {
+  if (candidate.remainPct !== current.remainPct) {
+    return candidate.remainPct < current.remainPct;
+  }
+  if (!current.resetText && candidate.resetText) return true;
+  return false;
+}
+
+/**
+ * Pure deterministic window selector for the bottom-left status quota chip.
+ *
+ * Aggregates a provider group's bars into canonical window buckets (`5h`, `周`, `日`, `月`)
+ * picking the tightest remaining bottleneck per bucket so:
+ * - Providers with BOTH 5h and weekly windows (e.g. Antigravity, Claude, Codex dual) surface
+ *   both `5h` and `周` side-by-side;
+ * - Providers with ONLY a weekly window (e.g. Codex Pro weekly-only) surface `周` explicitly
+ *   instead of an ambiguous percentage that looks like a 5h limit;
+ * - Providers with ONLY a 5h / daily / monthly window surface that exact window tag.
+ */
+export function selectStatusChipWindows(
+  group: Pick<HostQuotaProviderGroup, "bars" | "minRemainPct" | "maxUsedPct" | "tone" | "alertSeverity" | "primaryResetText"> | null | undefined,
+): StatusChipWindowSummary[] {
+  if (!group) return [];
+  const bars = Array.isArray(group.bars) ? group.bars : [];
+  if (bars.length === 0) {
+    const remainPct = roundTenths(clampPct(group.minRemainPct));
+    const usedPct = roundTenths(clampPct(group.maxUsedPct));
+    return [
+      {
+        kind: "other",
+        tag: "",
+        label: "额度",
+        remainPct,
+        usedPct,
+        remainText: formatPctClean(remainPct),
+        tone: group.tone,
+        exhausted: remainPct <= 0 || Math.round(remainPct) <= 0,
+        resetText: group.primaryResetText || "",
+        alertSeverity: group.alertSeverity,
+      },
+    ];
+  }
+
+  const bestByKind = new Map<StatusChipWindowKind, { tag: string; bar: HostQuotaGroupBar }>();
+  for (const bar of bars) {
+    const { kind, tag } = classifyStatusChipWindowKind(bar);
+    const prev = bestByKind.get(kind);
+    if (!prev || shouldPreferTighterWindowBar(prev.bar, bar)) {
+      bestByKind.set(kind, { tag, bar });
+    }
+  }
+
+  const orderedKinds = [...bestByKind.entries()].sort(
+    (a, b) => STATUS_CHIP_WINDOW_ORDER[a[0]] - STATUS_CHIP_WINDOW_ORDER[b[0]],
+  );
+
+  // Prefer the canonical 5h + weekly pair when both exist; otherwise keep up to 2 highest-priority windows.
+  const selected = orderedKinds.slice(0, STATUS_CHIP_MAX_WINDOWS);
+  return selected.map(([kind, { tag, bar }]) => {
+    const remainPct = roundTenths(clampPct(bar.remainPct));
+    const usedPct = roundTenths(clampPct(bar.usedPct));
+    return {
+      kind,
+      tag,
+      label: bar.label,
+      remainPct,
+      usedPct,
+      remainText: bar.remainText || formatPctClean(remainPct),
+      tone: toneForMinRemain(remainPct),
+      exhausted: remainPct <= 0 || Math.round(remainPct) <= 0,
+      resetText: bar.resetText || "",
+      alertSeverity: bar.alertSeverity,
+    };
+  });
+}

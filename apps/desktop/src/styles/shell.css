@@ -3340,15 +3340,15 @@
 }
 
 .v3-quota-chip {
-  height: 20px;
-  padding: 0 6px;
+  height: 22px;
+  padding: 0 8px;
   border-radius: var(--r-pill);
   border: 1px solid var(--divider);
-  background: var(--surface-2);
+  background: var(--surface);
   color: var(--ink);
   font-size: calc(11px * var(--ts, 1));
   font-weight: 600;
-  gap: 4px;
+  gap: 5px;
   flex: 0 1 auto;
   min-width: 0;
   transition: border-color 0.14s ease, background 0.14s ease, color 0.14s ease, box-shadow 0.14s ease;
@@ -3514,12 +3514,52 @@
 .v3-quota-chip-name {
   font-weight: 700;
   letter-spacing: -0.01em;
+  flex: none;
+}
+
+.v3-quota-chip-windows {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  min-width: 0;
+  flex: 0 1 auto;
+}
+
+.v3-quota-win-seg {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  white-space: nowrap;
+  flex: none;
+}
+
+.v3-quota-win-sep {
+  width: 1px;
+  height: 10px;
+  margin-right: 2px;
+  background: color-mix(in srgb, currentColor 20%, var(--divider));
+  flex: none;
+}
+
+.v3-quota-win-tag {
+  font-size: calc(10px * var(--ts, 1));
+  font-weight: 600;
+  color: var(--muted);
+  letter-spacing: -0.01em;
 }
 
 .v3-quota-chip-pct {
   font-variant-numeric: tabular-nums;
   font-size: calc(10.5px * var(--ts, 1));
   font-weight: 700;
+}
+
+.v3-quota-chip-pct.tone-warn {
+  color: var(--warn-text);
+}
+
+.v3-quota-chip-pct.tone-bad {
+  color: var(--blush-text);
 }
 
 .v3-quota-host-tag {

@@ -1,0 +1,504 @@
+<!DOCTYPE html>
+<html lang="zh-CN" data-theme="light">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Herdr Pocket v0.3.26 — 首席 UI/UX 设计蓝图（额度 · 协作气泡 · 对话刻度 · 工蜂群 · HRP）</title>
+  <style>
+    :root, [data-theme="light"] {
+      --page: #FFFFFF;
+      --surface: #FFFFFF;
+      --surface-2: #F8F9FA;
+      --surface-3: #F1F3F5;
+      --glass-strong: rgba(255, 255, 255, 0.94);
+      --divider: #E5E7EB;
+      --line-soft: rgba(15, 23, 42, 0.08);
+      --line-pink: rgba(219, 39, 119, 0.28);
+      --ink: #111827;
+      --muted: #52525B;
+      --faint: #71717A;
+      --primary: #18181B;
+      --accent-text: #1D4ED8;
+      --accent-soft: #EFF6FF;
+      --mint-text: #15803D;
+      --mint-soft: #DCFCE7;
+      --warn-text: #A16207;
+      --warn-soft: #FEF9C3;
+      --blush-text: #B91C1C;
+      --blush-soft: #FEE2E2;
+      --lav-text: #4338CA;
+      --lav-soft: #EEF2FF;
+      --sky-text: #0369A1;
+      --sky-soft: #E0F2FE;
+      --hive-text: #B45309;
+      --hive-soft: #FEF3C7;
+      --shadow-sm: 0 1px 3px rgba(15, 23, 42, 0.05), 0 6px 16px -8px rgba(15, 23, 42, 0.08);
+      --shadow: 0 2px 10px rgba(15, 23, 42, 0.06), 0 18px 40px -16px rgba(15, 23, 42, 0.14);
+      --font-body: -apple-system, BlinkMacSystemFont, "SF Pro Text", "PingFang SC", "Helvetica Neue", sans-serif;
+      --font-mono: "SF Mono", "JetBrains Mono", Menlo, monospace;
+    }
+    [data-theme="dark"] {
+      --page: #0E0F12;
+      --surface: #16171C;
+      --surface-2: #1D1F26;
+      --surface-3: #262933;
+      --glass-strong: rgba(22, 23, 28, 0.94);
+      --divider: #2C2F3A;
+      --line-soft: rgba(255, 255, 255, 0.08);
+      --line-pink: rgba(244, 114, 182, 0.34);
+      --ink: #F4F4F5;
+      --muted: #A1A1AA;
+      --faint: #71717A;
+      --primary: #F4F4F5;
+      --accent-text: #60A5FA;
+      --accent-soft: rgba(37, 99, 235, 0.16);
+      --mint-text: #4ADE80;
+      --mint-soft: rgba(22, 163, 74, 0.16);
+      --warn-text: #FBBF24;
+      --warn-soft: rgba(217, 119, 6, 0.18);
+      --blush-text: #F87171;
+      --blush-soft: rgba(220, 38, 38, 0.18);
+      --lav-text: #A5B4FC;
+      --lav-soft: rgba(99, 102, 241, 0.18);
+      --sky-text: #38BDF8;
+      --sky-soft: rgba(2, 132, 199, 0.18);
+      --hive-text: #FBBF24;
+      --hive-soft: rgba(245, 158, 11, 0.16);
+      --shadow-sm: 0 2px 8px rgba(0, 0, 0, 0.3);
+      --shadow: 0 10px 34px rgba(0, 0, 0, 0.55);
+    }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      background: var(--page);
+      color: var(--ink);
+      font-family: var(--font-body);
+      font-size: 13.5px;
+      line-height: 1.55;
+      -webkit-font-smoothing: antialiased;
+    }
+    .mono { font-family: var(--font-mono); }
+    .num { font-variant-numeric: tabular-nums; }
+    .wrap { max-width: 1180px; margin: 0 auto; padding: 28px 24px 72px; }
+    .topbar {
+      display: flex; align-items: center; justify-content: space-between; gap: 16px;
+      padding-bottom: 18px; margin-bottom: 28px; border-bottom: 1px solid var(--divider);
+    }
+    .topbar h1 { margin: 0; font-size: 19px; font-weight: 700; letter-spacing: -0.02em; }
+    .topbar p { margin: 3px 0 0; font-size: 12.5px; color: var(--muted); }
+    .controls { display: flex; gap: 8px; align-items: center; }
+    .pill-btn {
+      appearance: none; border: 1px solid var(--divider); background: var(--surface-2);
+      color: var(--ink); font: inherit; font-size: 12px; font-weight: 600;
+      padding: 6px 12px; border-radius: 999px; cursor: pointer;
+      transition: all 0.15s ease;
+    }
+    .pill-btn:hover { background: var(--surface-3); }
+    .pill-btn.active { border-color: var(--accent-text); background: var(--accent-soft); color: var(--accent-text); }
+
+    .section { margin-bottom: 36px; }
+    .section-head { display: flex; align-items: baseline; justify-content: space-between; gap: 12px; margin-bottom: 14px; }
+    .section-title { font-size: 15px; font-weight: 700; letter-spacing: -0.01em; }
+    .section-sub { font-size: 12px; color: var(--muted); }
+    .grid-2 { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 18px; }
+    @media (max-width: 900px) { .grid-2 { grid-template-columns: 1fr; } }
+    .card {
+      background: var(--surface); border: 1px solid var(--divider);
+      border-radius: 16px; padding: 18px; box-shadow: var(--shadow-sm);
+    }
+    .card-label {
+      font-size: 11px; font-weight: 700; text-transform: uppercase; letter-spacing: 0.05em;
+      color: var(--faint); margin-bottom: 12px; display: flex; align-items: center; justify-content: space-between;
+    }
+
+    /* 1. Multi-window bottom status quota strip */
+    .status-bar-mock {
+      height: 30px; background: var(--surface-2); border: 1px solid var(--divider);
+      border-radius: 10px; padding: 0 10px; display: flex; align-items: center; gap: 8px;
+      overflow: hidden; transition: width 0.2s ease;
+    }
+    .status-bell { font-size: 11.5px; color: var(--muted); flex: none; }
+    .v3-quota-chip {
+      height: 22px; padding: 0 8px; border-radius: 999px;
+      border: 1px solid var(--divider); background: var(--surface);
+      color: var(--ink); font-size: 11px; font-weight: 600;
+      display: inline-flex; align-items: center; gap: 6px;
+      cursor: pointer; min-width: 0; flex: 0 1 auto;
+      transition: border-color 0.14s ease, background 0.14s ease, box-shadow 0.14s ease;
+    }
+    .v3-quota-chip:hover { border-color: var(--line-pink); box-shadow: 0 1px 4px rgba(0,0,0,0.06); }
+    .v3-quota-chip.tone-bad { border-color: color-mix(in srgb, var(--blush-text) 42%, var(--divider)); background: color-mix(in srgb, var(--blush-soft) 45%, var(--surface)); }
+    .v3-quota-chip.tone-warn { border-color: color-mix(in srgb, var(--warn-text) 40%, var(--divider)); background: color-mix(in srgb, var(--warn-soft) 45%, var(--surface)); }
+    .brand-dot {
+      width: 14px; height: 14px; border-radius: 4px; display: inline-flex; align-items: center; justify-content: center;
+      font-size: 9px; font-weight: 800; flex: none;
+    }
+    .brand-agy { background: linear-gradient(135deg, #4285F4, #34A853); color: #fff; }
+    .brand-codex { background: #18181B; color: #fff; }
+    .brand-claude { background: #D97757; color: #fff; }
+    .brand-copilot { background: #6E40C9; color: #fff; }
+    .q-win { display: inline-flex; align-items: center; gap: 4px; white-space: nowrap; }
+    .q-win-tag { font-size: 10px; font-weight: 600; color: var(--faint); letter-spacing: -0.01em; }
+    .q-win-pct.tone-ok { color: var(--ink); }
+    .q-win-pct.tone-warn { color: var(--warn-text); }
+    .q-win-pct.tone-bad { color: var(--blush-text); }
+    .q-sep { width: 1px; height: 10px; background: var(--divider); flex: none; }
+    .q-host { font-size: 9.5px; padding: 1px 5px; border-radius: 999px; background: var(--surface-3); color: var(--muted); }
+    .q-dot-bad { width: 6px; height: 6px; border-radius: 50%; background: var(--blush-text); flex: none; }
+
+    /* Popover remaining-first bar with T3Code cutout pace tick */
+    .qov-demo { border: 1px solid var(--divider); border-radius: 14px; background: var(--surface); padding: 14px; margin-top: 12px; }
+    .qov-row { display: grid; grid-template-columns: 74px 1fr 94px; align-items: center; gap: 10px; padding: 6px 0; }
+    .qov-bar { position: relative; height: 6px; border-radius: 999px; background: var(--surface-3); }
+    .qov-fill { position: absolute; inset: 0 auto 0 0; border-radius: 999px; }
+    .qov-fill.ok { background: var(--mint-text); }
+    .qov-fill.warn { background: var(--warn-text); }
+    .qov-fill.bad { background: var(--blush-text); }
+    .qov-tick { position: absolute; top: -3px; bottom: -3px; width: 2px; border-radius: 2px; background: var(--ink); box-shadow: 0 0 0 2px var(--surface); }
+
+    /* 2. PeerMessageRow + DeepSeek Turn Rail */
+    .chat-stage {
+      position: relative; background: var(--surface); border: 1px solid var(--divider);
+      border-radius: 14px; padding: 16px 20px 18px 42px; display: flex; flex-direction: column; gap: 14px;
+    }
+    .turn-rail {
+      position: absolute; left: 10px; top: 50%; transform: translateY(-50%);
+      display: flex; flex-direction: column; gap: 7px; padding: 8px 5px;
+      border-radius: 999px; cursor: pointer;
+    }
+    .turn-rail:hover { background: var(--surface-2); }
+    .turn-tick { height: 2px; border-radius: 999px; transition: all 0.16s ease; }
+    .turn-tick.user { width: 10px; background: var(--divider); }
+    .turn-tick.peer { width: 10px; background: color-mix(in srgb, var(--accent-text) 45%, var(--divider)); }
+    .turn-tick.active { width: 16px; background: var(--ink); }
+
+    .user-bubble {
+      align-self: flex-end; max-width: 78%; background: var(--accent-soft);
+      color: var(--ink); padding: 10px 15px; border-radius: 16px; border-bottom-right-radius: 6px;
+      font-size: 13px;
+    }
+    .peer-row-new {
+      align-self: flex-start; width: fit-content; max-width: 90%;
+      background: var(--surface-2); border: 1px solid var(--divider);
+      border-radius: 16px; border-bottom-left-radius: 6px;
+      padding: 9px 14px 11px; color: var(--ink);
+    }
+    .peer-head-new {
+      display: flex; align-items: center; gap: 6px; margin-bottom: 5px;
+      font-size: 11.5px; color: var(--muted);
+    }
+    .peer-sender-new {
+      display: inline-flex; align-items: center; gap: 6px;
+      color: var(--ink); font-weight: 600; cursor: pointer;
+      padding: 1px 5px 1px 0; border-radius: 6px;
+    }
+    .peer-sender-new:hover { color: var(--accent-text); }
+    .peer-dir-new {
+      font-size: 10.5px; color: var(--faint); background: var(--surface-3);
+      padding: 1px 6px; border-radius: 999px; font-weight: 500;
+    }
+    .peer-body-new { font-size: 13px; line-height: 1.6; color: var(--ink); }
+    .peer-body-new code {
+      font-family: var(--font-mono); font-size: 11.5px;
+      background: var(--surface-3); padding: 1px 5px; border-radius: 5px;
+    }
+    .peer-foot-new {
+      margin-top: 7px; padding-top: 6px; border-top: 1px dashed var(--divider);
+      display: flex; align-items: center; justify-content: space-between; font-size: 11px; color: var(--faint);
+    }
+    .peer-foot-btn {
+      appearance: none; border: 0; background: transparent; color: var(--muted);
+      font-size: 11px; font-weight: 600; cursor: pointer; padding: 2px 6px; border-radius: 6px;
+    }
+    .peer-foot-btn:hover { background: var(--surface-3); color: var(--ink); }
+
+    /* 3. Swarm Hive Honeycomb + DSH-TUI Team */
+    .hive-trigger {
+      display: inline-flex; align-items: center; gap: 6px;
+      height: 26px; padding: 0 10px; border-radius: 999px;
+      border: 1px solid color-mix(in srgb, var(--hive-text) 34%, var(--divider));
+      background: color-mix(in srgb, var(--hive-soft) 52%, var(--surface));
+      color: var(--hive-text); font-size: 11.5px; font-weight: 700;
+    }
+    .hive-panel {
+      margin-top: 10px; border: 1px solid var(--divider); border-radius: 14px;
+      background: var(--surface); overflow: hidden; box-shadow: var(--shadow);
+    }
+    .hive-head {
+      padding: 10px 14px; border-bottom: 1px solid var(--divider);
+      display: flex; align-items: center; justify-content: space-between;
+      background: color-mix(in srgb, var(--hive-soft) 24%, var(--surface));
+    }
+    .hive-map {
+      display: flex; align-items: center; gap: 8px; padding: 12px 14px;
+      border-bottom: 1px solid var(--divider); flex-wrap: wrap;
+      background: var(--surface-2);
+    }
+    .hex-node {
+      display: inline-flex; align-items: center; gap: 6px;
+      padding: 5px 10px; border-radius: 10px; border: 1px solid var(--divider);
+      background: var(--surface); font-size: 11.5px; font-weight: 600;
+    }
+    .hex-node.queen { border-color: color-mix(in srgb, var(--hive-text) 45%, var(--divider)); color: var(--hive-text); }
+    .hex-node.working { border-color: color-mix(in srgb, var(--mint-text) 45%, var(--divider)); }
+    .pulse-dot { width: 7px; height: 7px; border-radius: 50%; background: var(--mint-text); }
+    .idle-dot { width: 7px; height: 7px; border-radius: 50%; background: var(--faint); }
+    .hive-row {
+      display: flex; align-items: center; justify-content: space-between; gap: 10px;
+      padding: 9px 14px; border-bottom: 1px solid var(--divider);
+    }
+    .hive-row:last-child { border-bottom: 0; }
+    .role-chip { font-size: 10.5px; font-weight: 700; padding: 1px 7px; border-radius: 999px; }
+    .role-chip.mint { background: var(--mint-soft); color: var(--mint-text); }
+    .role-chip.lav { background: var(--lav-soft); color: var(--lav-text); }
+    .role-chip.warn { background: var(--warn-soft); color: var(--warn-text); }
+    .role-chip.sky { background: var(--sky-soft); color: var(--sky-text); }
+
+    /* 4. Experimental HRP switch */
+    .exp-card {
+      border: 1px solid var(--divider); border-radius: 14px; padding: 14px 16px;
+      background: var(--surface-2); display: flex; flex-direction: column; gap: 10px;
+    }
+    .exp-top { display: flex; align-items: center; justify-content: space-between; gap: 12px; }
+    .switch-mock {
+      width: 38px; height: 22px; border-radius: 999px; background: var(--mint-text);
+      position: relative; flex: none;
+    }
+    .switch-mock::after {
+      content: ""; position: absolute; top: 3px; right: 3px;
+      width: 16px; height: 16px; border-radius: 50%; background: #fff;
+    }
+    .badge-row { display: flex; flex-wrap: wrap; gap: 6px; }
+    .badge { font-size: 11px; font-weight: 600; padding: 2px 8px; border-radius: 999px; border: 1px solid var(--divider); background: var(--surface); }
+    .badge.ok { border-color: color-mix(in srgb, var(--mint-text) 36%, var(--divider)); color: var(--mint-text); background: var(--mint-soft); }
+  </style>
+</head>
+<body>
+  <div class="wrap">
+    <header class="topbar">
+      <div>
+        <h1>Herdr Pocket v0.3.26 — 首席 UI/UX 设计蓝图</h1>
+        <p>融合 Orca 多窗状态条 + T3Code 节奏刻度 + DeepSeek Harness 极简对话刻度 + Antigravity 工蜂群蜂巢视图</p>
+      </div>
+      <div class="controls">
+        <button class="pill-btn active" id="btnLight" onclick="setTheme('light')">浅色主题</button>
+        <button class="pill-btn" id="btnDark" onclick="setTheme('dark')">深色主题</button>
+      </div>
+    </header>
+
+    <!-- SECTION 1: MULTI-WINDOW QUOTA -->
+    <section class="section">
+      <div class="section-head">
+        <div class="section-title">01 · 左下角多窗口额度状态条 & 剩余优先节奏浮层</div>
+        <div class="section-sub">彻底解决「只看得到 5h、看不到周额度 / 单周额度误读」—— 单胶囊自适应单窗与双窗</div>
+      </div>
+      <div class="grid-2">
+        <div class="card">
+          <div class="card-label">
+            <span>状态条交互态预览（拖动滑块验证极窄适配）</span>
+            <span class="mono num" id="widthVal">360px</span>
+          </div>
+          <input type="range" min="140" max="420" value="360" style="width:100%;margin-bottom:12px" oninput="updateWidth(this.value)" />
+          <div style="display:flex;flex-direction:column;gap:10px">
+            <!-- Case A: Dual 5h + Weekly (AGY) -->
+            <div class="status-bar-mock" data-resizable>
+              <span class="status-bell">提醒</span>
+              <button class="v3-quota-chip mono">
+                <span class="brand-dot brand-agy">G</span>
+                <span>AGY</span>
+                <span class="q-win"><svg width="11" height="11" viewBox="0 0 14 14"><circle cx="7" cy="7" r="5" fill="none" stroke="var(--divider)" stroke-width="2"/><circle cx="7" cy="7" r="5" fill="none" stroke="var(--mint-text)" stroke-width="2" stroke-dasharray="31.4" stroke-dashoffset="3.4" transform="rotate(-90 7 7)"/></svg><span class="q-win-tag">5h</span><span class="q-win-pct tone-ok num">剩 89%</span></span>
+                <span class="q-sep"></span>
+                <span class="q-win"><svg width="11" height="11" viewBox="0 0 14 14"><circle cx="7" cy="7" r="5" fill="none" stroke="var(--divider)" stroke-width="2"/><circle cx="7" cy="7" r="5" fill="none" stroke="var(--mint-text)" stroke-width="2" stroke-dasharray="31.4" stroke-dashoffset="0.9" transform="rotate(-90 7 7)"/></svg><span class="q-win-tag">周</span><span class="q-win-pct tone-ok num">97%</span></span>
+                <span class="q-host">2设备</span>
+                <span class="q-dot-bad" title="Codex 周额度仅剩 7%"></span>
+              </button>
+            </div>
+            <!-- Case B: Dual with Weekly Critical (Claude) -->
+            <div class="status-bar-mock" data-resizable>
+              <span class="status-bell">提醒</span>
+              <button class="v3-quota-chip tone-bad mono">
+                <span class="brand-dot brand-claude">C</span>
+                <span>Claude</span>
+                <span class="q-win"><svg width="11" height="11" viewBox="0 0 14 14"><circle cx="7" cy="7" r="5" fill="none" stroke="var(--divider)" stroke-width="2"/><circle cx="7" cy="7" r="5" fill="none" stroke="var(--mint-text)" stroke-width="2" stroke-dasharray="31.4" stroke-dashoffset="11.3" transform="rotate(-90 7 7)"/></svg><span class="q-win-tag">5h</span><span class="q-win-pct tone-ok num">剩 64%</span></span>
+                <span class="q-sep"></span>
+                <span class="q-win"><svg width="11" height="11" viewBox="0 0 14 14"><circle cx="7" cy="7" r="5" fill="none" stroke="var(--divider)" stroke-width="2"/><circle cx="7" cy="7" r="5" fill="none" stroke="var(--blush-text)" stroke-width="2" stroke-dasharray="31.4" stroke-dashoffset="27.0" transform="rotate(-90 7 7)"/></svg><span class="q-win-tag">周</span><span class="q-win-pct tone-bad num">14%</span></span>
+              </button>
+            </div>
+            <!-- Case C: Weekly Only (Local Codex Pro) -->
+            <div class="status-bar-mock" data-resizable>
+              <span class="status-bell">提醒</span>
+              <button class="v3-quota-chip tone-bad mono">
+                <span class="brand-dot brand-codex">O</span>
+                <span>Codex</span>
+                <span class="q-win"><svg width="11" height="11" viewBox="0 0 14 14"><circle cx="7" cy="7" r="5" fill="none" stroke="var(--divider)" stroke-width="2"/><circle cx="7" cy="7" r="5" fill="none" stroke="var(--blush-text)" stroke-width="2" stroke-dasharray="31.4" stroke-dashoffset="29.2" transform="rotate(-90 7 7)"/></svg><span class="q-win-tag">周</span><span class="q-win-pct tone-bad num">剩 7%</span></span>
+              </button>
+            </div>
+            <!-- Case D: Monthly Only (Copilot) -->
+            <div class="status-bar-mock" data-resizable>
+              <span class="status-bell">提醒</span>
+              <button class="v3-quota-chip mono">
+                <span class="brand-dot brand-copilot">P</span>
+                <span>Copilot</span>
+                <span class="q-win"><svg width="11" height="11" viewBox="0 0 14 14"><circle cx="7" cy="7" r="5" fill="none" stroke="var(--divider)" stroke-width="2"/><circle cx="7" cy="7" r="5" fill="none" stroke="var(--mint-text)" stroke-width="2" stroke-dasharray="31.4" stroke-dashoffset="0.3" transform="rotate(-90 7 7)"/></svg><span class="q-win-tag">月</span><span class="q-win-pct tone-ok num">剩 99.9%</span></span>
+              </button>
+            </div>
+          </div>
+        </div>
+        <div class="card">
+          <div class="card-label"><span>展开浮层 · T3Code 剩余视角 + 节奏刻度</span><span class="mono">Remaining-First</span></div>
+          <div class="qov-demo">
+            <div style="display:flex;align-items:center;justify-content:space-between;margin-bottom:8px">
+              <strong style="font-size:13px">Antigravity · Gemini Models</strong>
+              <span class="role-chip lav">当前窗口</span>
+            </div>
+            <div class="qov-row">
+              <span style="color:var(--muted);font-size:12px">5h 窗口</span>
+              <div class="qov-bar"><div class="qov-fill ok" style="width:89%"></div><div class="qov-tick" style="left:51%" title="剩余时间进度 51%"></div></div>
+              <span class="mono num" style="text-align:right;font-size:11.5px;color:var(--mint-text);font-weight:700">剩 89% · 2h27m</span>
+            </div>
+            <div class="qov-row">
+              <span style="color:var(--muted);font-size:12px">周额度</span>
+              <div class="qov-bar"><div class="qov-fill ok" style="width:97%"></div><div class="qov-tick" style="left:94%" title="剩余时间进度 94%"></div></div>
+              <span class="mono num" style="text-align:right;font-size:11.5px;color:var(--mint-text);font-weight:700">剩 97% · 6d15h</span>
+            </div>
+          </div>
+          <div class="qov-demo">
+            <div style="display:flex;align-items:center;justify-content:space-between;margin-bottom:8px">
+              <strong style="font-size:13px">OpenAI · Codex Pro</strong>
+              <span class="role-chip warn">周额度预警</span>
+            </div>
+            <div class="qov-row">
+              <span style="color:var(--muted);font-size:12px">周额度</span>
+              <div class="qov-bar"><div class="qov-fill bad" style="width:7%"></div><div class="qov-tick" style="left:84%" title="剩余时间进度 84%"></div></div>
+              <span class="mono num" style="text-align:right;font-size:11.5px;color:var(--blush-text);font-weight:700">剩 7% · 5d22h</span>
+            </div>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- SECTION 2: PEER BUBBLE + DEEPSEEK TURN RAIL -->
+    <section class="section">
+      <div class="section-head">
+        <div class="section-title">02 · HRP 左侧协作气泡重构 + DeepSeek Harness 对话轮次刻度条</div>
+        <div class="section-sub">去掉亮蓝大条与突兀的顶栏「展开」，常规消息完整展示并支持 Markdown，左侧悬浮极简轮次导航</div>
+      </div>
+      <div class="chat-stage">
+        <div class="turn-rail" title="悬浮展开对话轮次目录 · 蓝灰刻度为 HRP 协作消息">
+          <span class="turn-tick user"></span>
+          <span class="turn-tick peer active"></span>
+          <span class="turn-tick user"></span>
+          <span class="turn-tick peer"></span>
+        </div>
+        <div class="user-bubble">请把 Codex 思考等级切换方案对齐一下，不要动原草稿。</div>
+        <div class="peer-row-new">
+          <div class="peer-head-new">
+            <span class="peer-sender-new">
+              <span class="brand-dot brand-codex" style="width:15px;height:15px;font-size:9px">O</span>
+              <span>Overhaul the full stack · herdr-pocket</span>
+            </span>
+            <span class="peer-dir-new">左侧</span>
+          </div>
+          <div class="peer-body-new">
+            已在真实隔离 CLI 复核原窗口。旧版浏览器 → Host RPC → 同名模型复现 <code>3093ms</code> 失败；新原生模块已在原 daemon 同一线程实测 <code>persistent → xhigh</code>，<code>thread/read</code> 与原窗口完全一致，空响应不当作成功。正在接队列与复验，预计 14:10 前给完整候选。
+          </div>
+          <div class="peer-foot-new">
+            <span class="mono">HRP 协作 · 完整内容</span>
+            <button class="peer-foot-btn">收起</button>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- SECTION 3: AGY SWARM HIVE + DSH-TUI + HRP EXPERIMENTAL -->
+    <section class="section">
+      <div class="section-head">
+        <div class="section-title">03 · Antigravity 工蜂群蜂巢视图 · DeepSeek Harness 编队 · HRP 实验默认开启</div>
+        <div class="section-sub">按 Harness 模块化拆分，工蜂群呈现专属蜂巢拓扑，设置页「实验性功能」默认启用 HRP 跨会话协作</div>
+      </div>
+      <div class="grid-2">
+        <div class="card">
+          <div class="card-label"><span>Antigravity /swarm 工蜂群专属视图</span><span class="mono">Harness Module: antigravity</span></div>
+          <span class="hive-trigger">
+            <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><polygon points="12 2 19 6 19 14 12 18 5 14 5 6"/><circle cx="12" cy="10" r="2.2" fill="currentColor"/></svg>
+            <span>蜂群 2/6</span>
+          </span>
+          <div class="hive-panel">
+            <div class="hive-head">
+              <strong style="font-size:12.5px">Antigravity 工蜂群 · 6 只工蜂</strong>
+              <span class="role-chip mint">作业中 2</span>
+            </div>
+            <div class="hive-map">
+              <span class="hex-node queen">蜂王 · Coordinator</span>
+              <span class="hex-node working"><span class="pulse-dot"></span>repo-arch-anchor</span>
+              <span class="hex-node working"><span class="pulse-dot"></span>codex-qa-audit</span>
+              <span class="hex-node"><span class="idle-dot"></span>monitor</span>
+              <span class="hex-node"><span class="idle-dot"></span>verifier</span>
+            </div>
+            <div class="hive-row">
+              <div>
+                <span class="role-chip lav">架构</span>
+                <strong style="margin-left:6px;font-size:12.5px">repo-arch-anchor</strong>
+                <div class="mono" style="font-size:11px;color:var(--muted)">gemini-4-neon-xhigh · 129 步 · $15.77</div>
+              </div>
+              <span class="role-chip mint">作业中</span>
+            </div>
+            <div class="hive-row">
+              <div>
+                <span class="role-chip warn">质检</span>
+                <strong style="margin-left:6px;font-size:12.5px">codex-qa-audit</strong>
+                <div class="mono" style="font-size:11px;color:var(--muted)">gemini-4-neon-xhigh · 72 步 · $6.65</div>
+              </div>
+              <span class="role-chip mint">作业中</span>
+            </div>
+          </div>
+        </div>
+        <div class="card">
+          <div class="card-label"><span>设置 · 实验性功能（默认开启）</span><span class="mono">experimental.hrpAutoCollab</span></div>
+          <div class="exp-card">
+            <div class="exp-top">
+              <div>
+                <strong style="font-size:13.5px">HRP 自动跨会话协作</strong>
+                <div style="font-size:12px;color:var(--muted);margin-top:2px">
+                  默认开启。实例内部继续使用各 AI 原生子 Agent / 蜂群；跨窗口、跨项目、跨设备交流与空间排布自动通过 HRP 协同，无需人工反复提醒。
+                </div>
+              </div>
+              <div class="switch-mock" role="switch" aria-checked="true"></div>
+            </div>
+            <div class="badge-row mono">
+              <span class="badge ok">agents · 已同步</span>
+              <span class="badge ok">claude · 已同步</span>
+              <span class="badge ok">codex · 已同步</span>
+              <span class="badge ok">gemini/agy · 已同步</span>
+              <span class="badge ok">dsh-tui · 已同步</span>
+              <span class="badge ok">omp · 已同步</span>
+            </div>
+          </div>
+          <div class="exp-card" style="margin-top:12px">
+            <div class="exp-top">
+              <div>
+                <strong style="font-size:13px">DeepSeek Harness（dsh-tui / dst）专属模块</strong>
+                <div style="font-size:12px;color:var(--muted);margin-top:2px">
+                  自动识别 dsh-tui 终端状态行、蓝白上下文条、TPS、缓存命中与原生「编队」子会话，并独立拆分为 <code>harnesses/dsh</code> 模块。
+                </div>
+              </div>
+              <span class="role-chip sky">DSH-TUI</span>
+            </div>
+          </div>
+        </div>
+      </div>
+    </section>
+  </div>
+  <script>
+    function setTheme(t) {
+      document.documentElement.setAttribute('data-theme', t);
+      document.getElementById('btnLight').classList.toggle('active', t === 'light');
+      document.getElementById('btnDark').classList.toggle('active', t === 'dark');
+    }
+    function updateWidth(w) {
+      document.getElementById('widthVal').textContent = w + 'px';
+      document.querySelectorAll('[data-resizable]').forEach(el => { el.style.width = w + 'px'; });
+    }
+  </script>
+</body>
+</html>

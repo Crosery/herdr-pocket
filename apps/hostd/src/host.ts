@@ -1,3 +1,4 @@
+import { ensureExperimentalHrpCollabSkill } from "./hrpSkill.ts";
 import { PeerTimeline, peerEnvelope } from "./peerTimeline.ts";
 import { statSync } from "node:fs";
 import { homedir, hostname, platform, tmpdir } from "node:os";
@@ -1199,7 +1200,14 @@ export class Host {
     for (const p of cfg.problems.filter((x) => x.level === "error")) this.note("warn", "config", `config.json ${p.key || "file"}: ${p.message}`);
     this.upstream = readUpstreamCache()?.latest;
     void this.lookUpTools();
-    if (!process.env.NODE_TEST_CONTEXT) warmOmpQuotasInBackground();
+    if (!process.env.NODE_TEST_CONTEXT) {
+      warmOmpQuotasInBackground();
+      try {
+        ensureExperimentalHrpCollabSkill();
+      } catch (err) {
+        this.note("warn", "hrp-skill", `experimental hrp auto-collab sync skipped: ${err instanceof Error ? err.message : String(err)}`);
+      }
+    }
     await this.findSources();
     if (!this.sources.includes("hc") && !this.sources.includes("herdr")) {
       this.log("no herdr runtime found: start the herdr app (hc) or `herdr` first. Waiting anyway.");

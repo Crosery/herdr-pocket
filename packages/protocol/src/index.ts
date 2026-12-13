@@ -4923,6 +4923,9 @@ export interface ClientConfig {
     aiBrowser: boolean;
     computerUse: boolean;
   };
+  experimental: {
+    hrpAutoCollab: boolean;
+  };
 }
 
 export type ConfigValue = boolean | number | string | string[];
@@ -5033,10 +5036,18 @@ export const CLIENT_CONFIG_KEYS: readonly ConfigKeySpec[] = [
     label: "跨端桌面操控 (OpenCU)",
     doc: "Enable optional Computer Use desktop & Android automation powered by Daily-AC/opencu (MIT, https://github.com/Daily-AC/opencu), with floating live PiP, smooth virtual cursor, and human takeover/emergency stop (off by default).",
   },
+  {
+    key: "experimental.hrpAutoCollab",
+    type: "boolean",
+    default: true,
+    usedBy: ALL,
+    label: "HRP 自动跨会话协作",
+    doc: "Experimental (on by default): keep native subagents/swarms inside each AI session while automatically keeping the lightweight hrp Skill synced across detected CLIs so agents know to collaborate across tabs, spaces, and devices via hrp without manual reminders.",
+  },
 ];
 
 /** The file's sections, in order. */
-export const CLIENT_CONFIG_SECTIONS = ["general", "update", "logging", "voiceInput", "browser", "files", "resources", "terminal", "plugins"] as const;
+export const CLIENT_CONFIG_SECTIONS = ["general", "update", "logging", "voiceInput", "browser", "files", "resources", "terminal", "plugins", "experimental"] as const;
 
 export interface ConfigProblem {
   /** `section.name`, a section, or "" for the whole file. */
@@ -7317,4 +7328,5 @@ export * from "./slashPresentation.ts";
 export * from "./fileIconThemes.ts";
 export * from "./todoProjection.ts";
 export * from "./quotaSummary.ts";
+export * from "./harnesses/index.ts";
 export * from "./turnTelemetry.ts";

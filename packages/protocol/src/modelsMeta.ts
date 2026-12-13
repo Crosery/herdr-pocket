@@ -1,5 +1,6 @@
 import type { Agent, AgentModelOption, AgentModelsResult } from "./index.ts";
 import { canonicalUnifloHarnessId } from "./harnessRegistry.ts";
+import { parseDshTuiStatusLine } from "./harnesses/dsh.ts";
 
 /** Canonical thinking/reasoning effort level identifiers across supported harnesses. */
 export type AgentThinkingLevel =
@@ -1538,6 +1539,16 @@ export function parseTerminalModelAndThinking(
       continue;
     } else if (hNorm === "codex" || hNorm === "gemini") {
       parsed = parseCodexOrGeminiStatusLine(hNorm, line, catalog);
+    } else if (hNorm === "dsh") {
+      const dshSnap = parseDshTuiStatusLine(line);
+      if (dshSnap.model || dshSnap.thinkingLevel) {
+        const hit = dshSnap.model ? matchCatalogOption(catalog, dshSnap.model) : undefined;
+        parsed = {
+          ...(hit ? { currentModel: hit.id } : dshSnap.model ? { currentModel: dshSnap.model } : {}),
+          ...(dshSnap.thinkingLevel ? { currentThinking: dshSnap.thinkingLevel } : {}),
+        };
+      }
+      if (!parsed) parsed = parseOmpStatusLine(line, catalog);
     } else if (hNorm === "opencode") {
       // OpenCode footer renders e.g. `┃  Build · Claude Opus 5.5 Acme` or `Plan · gemini-4-argon`
       const ocLine = stripTerminalIcons(line).replace(/[┃│]/g, " ").replace(/\s+/g, " ").trim();

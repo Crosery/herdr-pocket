@@ -14,7 +14,7 @@ import {
   type ConfigValue,
 } from "@herdr-pocket/protocol";
 import { clientConfigPath, readClientConfig, setClientConfigValue, writeClientConfig, type LoadedClientConfig } from "@herdr-pocket/update";
-import { syncHrpSkill } from "./hrpSkill.ts";
+import { ensureExperimentalHrpCollabSkill, syncHrpSkill } from "./hrpSkill.ts";
 
 export const CONFIG_HELP = `  config path                 Where the settings file is (config.json, shared with the desktop app).
   config show [--all] [--json]
@@ -168,8 +168,18 @@ async function editConfig(path: string, report?: ConfigReport): Promise<void> {
   await problemsToRelay(after, report);
 }
 
-/** Keeps already-installed dynamic `hrp` index skills in step when `plugins.*` changes (never auto-installs). */
+/** Keeps already-installed dynamic `hrp` index skills in step when `plugins.*` changes (never auto-installs), and provisions detected harness skills when `experimental.hrpAutoCollab` is toggled on. */
 function maybeSyncInstalledSkillForPluginKeys(keys: readonly string[], configPath: string): void {
+  if (keys.includes("experimental.hrpAutoCollab")) {
+    try {
+      const res = ensureExperimentalHrpCollabSkill({ configPath });
+      if (res.enabled && res.updatedCount > 0) {
+        console.error(`note  synced experimental hrp auto-collab skill (${res.installedTargets.join(", ")})`);
+      }
+    } catch {
+      // Best-effort sync
+    }
+  }
   if (!keys.some((k) => k.startsWith("plugins."))) return;
   try {
     const res = syncHrpSkill({ configPath });

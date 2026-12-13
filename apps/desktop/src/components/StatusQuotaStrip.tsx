@@ -14,6 +14,7 @@ import {
   QUOTA_ALERT_THRESHOLD_OPTIONS,
   filterMultiHostQuotasByHost,
   selectContextualStatusQuota,
+  selectStatusChipWindows,
   type AggregatedMultiHostQuotas,
   type AggregatedSubscriptionAccount,
   type ContextualStatusQuotaSelection,
@@ -24,6 +25,7 @@ import {
   type InlineQuotaTone,
   type MultiHostQuotaInput,
   type QuotaAlertSeverity,
+  type StatusChipWindowSummary,
 } from "@herdr-pocket/protocol";
 import { ModelBrandIcon } from "./ModelBrandIcon";
 import {
@@ -80,6 +82,8 @@ const QUOTA_CHIP_ESTIMATED_WIDTH_PX = 152;
 const QUOTA_OVERFLOW_PILL_WIDTH_PX = 40;
 const QUOTA_CHIP_GAP_PX = 6;
 const QUOTA_STRIP_SAFETY_PAD_PX = 4;
+/** Strip width threshold (px) below which dual-window chips compact to the tightest single window. */
+const QUOTA_CHIP_DUAL_MIN_WIDTH_PX = 200;
 const RESIZE_EPSILON_PX = 2;
 
 const BAR_TONE_BAD_BELOW_PCT = 20;
@@ -1066,7 +1070,10 @@ function QuotaOverviewPopover({
                           const barTone = resolveBarTone(bar);
                           const winLabel = formatOverviewWindowLabel(bar.label);
                           const resetLabel = formatResetCountdownText(bar.resetText);
-                          const fillWidth = bar.usedPct > 0 ? Math.max(2, Math.min(100, bar.usedPct)) : 0;
+                          const remainFillWidth = bar.remainPct > 0 ? Math.max(2, Math.min(100, bar.remainPct)) : 0;
+                          const paceRemainPct = bar.pace
+                            ? Math.max(0, Math.min(100, 100 - bar.pace.elapsedPct))
+                            : null;
                           return (
                             <div key={`${group.id}-${bar.label}-${idx}`} className="qov-bar-item">
                               <div className="qov-bar-top">
@@ -1083,20 +1090,20 @@ function QuotaOverviewPopover({
                                 className="qov-bar-track"
                                 title={
                                   bar.pace
-                                    ? `已用 ${fmtPctClean(bar.usedPct)} · 时间进度 ${fmtPctClean(bar.pace.elapsedPct)} · ${bar.pace.label}`
-                                    : `已用 ${fmtPctClean(bar.usedPct)} · 剩余 ${bar.remainText}`
+                                    ? `剩余 ${bar.remainText}（已用 ${fmtPctClean(bar.usedPct)}）· 窗口剩余时间 ${fmtPctClean(paceRemainPct ?? 0)} · ${bar.pace.label}`
+                                    : `剩余 ${bar.remainText}（已用 ${fmtPctClean(bar.usedPct)}）`
                                 }
                               >
                                 <div className="qov-bar-fill-clip">
                                   <span
                                     className={`qov-bar-fill tone-${barTone}`}
-                                    style={{ width: `${fillWidth}%` }}
+                                    style={{ width: `${remainFillWidth}%` }}
                                   />
                                 </div>
-                                {bar.pace ? (
+                                {bar.pace && paceRemainPct !== null ? (
                                   <span
                                     className={`qov-pace-tick status-${bar.pace.status}`}
-                                    style={{ left: `${Math.max(0, Math.min(100, bar.pace.elapsedPct))}%` }}
+                                    style={{ left: `${paceRemainPct}%` }}
                                     aria-hidden="true"
                                   />
                                 ) : null}
@@ -1506,10 +1513,16 @@ export const StatusQuotaStrip = memo(function StatusQuotaStrip({
         <>
           {primaryGroup ? (() => {
             const g = primaryGroup;
-            const remainRounded = Math.round(g.minRemainPct);
-            const isExhausted = g.minRemainPct <= 0 || remainRounded <= 0;
-            const pctLabel = isExhausted ? "已用完" : `剩 ${remainRounded}%`;
-            const resetNote = g.primaryResetText ? ` · ${formatResetCountdownText(g.primaryResetText)}` : "";
+            const allWindows = selectStatusChipWindows(g);
+            const compactToTightest =
+              stripWidth > 0 && stripWidth < QUOTA_CHIP_DUAL_MIN_WIDTH_PX && allWindows.length > 1;
+            const visibleWindows: StatusChipWindowSummary[] = compactToTightest
+              ? [
+                  allWindows.reduce((tightest, candidate) =>
+                    candidate.remainPct < tightest.remainPct ? candidate : tightest,
+                  ),
+                ]
+              : allWindows;
             const hostNames = g.hostNames ?? [];
             const hostBadge =
               isMultiHost && hostNames.length > 1
@@ -1520,26 +1533,55 @@ export const StatusQuotaStrip = memo(function StatusQuotaStrip({
             const hostTooltipNote =
               hostNames.length > 0 ? ` · 设备：${hostNames.join("、")}` : "";
             const contextPrefix = selection.matchedWindow ? "当前窗口 · " : "";
+            const tooltipLines = allWindows
+              .map((w) => {
+                const winPrefix = w.tag ? `${w.tag} ` : "";
+                const pctText = w.exhausted ? "已用完" : `剩 ${Math.round(w.remainPct)}%`;
+                const reset = w.resetText ? `（${formatResetCountdownText(w.resetText)}）` : "";
+                return `${winPrefix}${pctText}${reset}`;
+              })
+              .join(" · ");
             return (
               <button
                 key={g.id}
                 type="button"
-                className={`v3-status-btn v3-quota-chip mono tone-${g.tone} is-${g.tone}${g.alertSeverity ? ` alert-${g.alertSeverity}` : ""}${popoverOpen && focusedGroupId === g.id ? " is-active" : ""}`}
+                className={`v3-status-btn v3-quota-chip mono tone-${g.tone} is-${g.tone}${visibleWindows.length > 1 ? " is-multi-window" : ""}${g.alertSeverity ? ` alert-${g.alertSeverity}` : ""}${popoverOpen && focusedGroupId === g.id ? " is-active" : ""}`}
                 data-testid="status-quota-chip"
                 data-provider={g.id}
                 data-contextual={selection.matchedWindow ? "true" : "false"}
+                data-window-count={String(visibleWindows.length)}
                 aria-expanded={popoverOpen && focusedGroupId === g.id}
-                title={`${contextPrefix}${g.title} · ${isExhausted ? "已用完" : `最低剩 ${remainRounded}%`}${resetNote}${hostTooltipNote}\n${overviewHint}`}
+                title={`${contextPrefix}${g.title} · ${tooltipLines}${hostTooltipNote}\n${overviewHint}`}
                 onClick={(e) => togglePopover(e.currentTarget, g.id)}
               >
                 <ModelBrandIcon provider={g.brandProvider} label={g.title} size={13} />
-                <QuotaMicroRing
-                  remainPct={g.minRemainPct}
-                  tone={g.tone}
-                  exhausted={isExhausted}
-                />
                 <span className="v3-quota-chip-name">{g.shortLabel}</span>
-                <span className="v3-quota-chip-pct num" data-testid="status-quota-overflow">{pctLabel}</span>
+                <span className="v3-quota-chip-windows" data-testid="status-quota-overflow">
+                  {visibleWindows.map((win, idx) => {
+                    const remainRounded = Math.round(win.remainPct);
+                    const pctLabel = win.exhausted
+                      ? "已用完"
+                      : idx === 0
+                        ? `剩 ${remainRounded}%`
+                        : `${remainRounded}%`;
+                    return (
+                      <span
+                        key={`${win.kind}-${idx}`}
+                        className={`v3-quota-win-seg tone-${win.tone}`}
+                        data-window-kind={win.kind}
+                      >
+                        {idx > 0 ? <span className="v3-quota-win-sep" aria-hidden="true" /> : null}
+                        <QuotaMicroRing
+                          remainPct={win.remainPct}
+                          tone={win.tone}
+                          exhausted={win.exhausted}
+                        />
+                        {win.tag ? <span className="v3-quota-win-tag">{win.tag}</span> : null}
+                        <span className={`v3-quota-chip-pct num tone-${win.tone}`}>{pctLabel}</span>
+                      </span>
+                    );
+                  })}
+                </span>
                 {hostBadge ? <span className="v3-quota-host-tag">{hostBadge}</span> : null}
                 {g.alertSeverity ? (
                   <AlertTriangle size={11} className="v3-quota-alert-ic" aria-hidden="true" />

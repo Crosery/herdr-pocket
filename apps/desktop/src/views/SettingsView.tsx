@@ -1,5 +1,5 @@
 import { useEffect, useState, type ComponentType } from "react";
-import { AppWindow, Bell, Blocks, ChevronLeft, ChevronRight, Cpu, Gauge, Info, Link2, Mic, RefreshCw, ScrollText, Settings2, Sparkles } from "lucide-react";
+import { AppWindow, Bell, Blocks, ChevronLeft, ChevronRight, Cpu, FlaskConical, Gauge, Info, Link2, Mic, RefreshCw, ScrollText, Settings2, Sparkles } from "lucide-react";
 import { XiaoyangOrb } from "../components/MascotAndVendor";
 import { PocketBadge } from "../components/PocketUI";
 import { serverLabel } from "../components/Sidebar";
@@ -13,6 +13,7 @@ import { AboutPane, BrowserPane, ConnectionPane, GeneralPane, NotificationsPane,
 import { PluginsPane } from "./settings/PluginsPane";
 import { LogsPane } from "./settings/LogsPane";
 import { QuotasPane } from "./settings/QuotasPane";
+import { ExperimentalPane } from "./settings/ExperimentalPane";
 import { PaneTitle } from "./settings/rows";
 
 export type SettingsSection =
@@ -27,6 +28,7 @@ export type SettingsSection =
   | "updates"
   | "performance"
   | "logs"
+  | "experimental"
   | "about";
 
 const SECTIONS: Array<{ id: SettingsSection; title: string; icon: ComponentType<{ size?: number }> }> = [
@@ -41,6 +43,7 @@ const SECTIONS: Array<{ id: SettingsSection; title: string; icon: ComponentType<
   { id: "updates", title: "更新", icon: RefreshCw },
   { id: "performance", title: "性能与资源", icon: Cpu },
   { id: "logs", title: "日志与诊断", icon: ScrollText },
+  { id: "experimental", title: "实验性功能", icon: FlaskConical },
   { id: "about", title: "关于", icon: Info },
 ];
 
@@ -125,6 +128,8 @@ export function SettingsView({
         return <PerformancePane />;
       case "logs":
         return <LogsPane />;
+      case "experimental":
+        return <ExperimentalPane />;
       case "about":
         return <AboutPane />;
     }

@@ -153,18 +153,18 @@ export function renderSkillIndexMd(plugins: readonly IndexedPluginSkillMeta[]): 
   return [
     "---",
     "name: hrp",
-    "description: Dynamic index for Herdr Pocket CLI (`hrp`). Use inside a bound Pocket instance for spatial tab location (`where`), same-tab equal-area splitting/rebalancing (`split`, `tab rebalance`), read-only peer thread reading (`agents read`), or explicit `hrp` / enabled `hrp plugin` tasks. Do NOT trigger for general coding, shell tasks, file edits, browser tabs, or web search.",
+    "description: Dynamic index for Herdr Pocket CLI (`hrp`). Inside a bound Pocket session, keep native subagents/swarms for in-instance work and proactively use `hrp` for cross-session/cross-pane/cross-device collaboration (`where`, `split`, `tab rebalance`, `agents read`, `agents tell`, `agents reply`) or enabled `hrp plugin` tasks. Do NOT trigger for general coding, shell tasks, file edits, browser tabs, or web search.",
     "---",
     "",
     "# hrp — Dynamic Index Skill",
     "",
-    "## Trigger Boundary",
-    "- Activate on bound Pocket spatial location, same-tab split/rebalance, peer thread reading, or explicit `hrp` / enabled plugin requests.",
+    "## Trigger & Cross-Boundary Collaboration",
+    "- **In-instance**: use your own native subagent / `/swarm` / team tools. **Cross-boundary** (other panes, spaces, devices, or checking spatial position): proactively use `hrp` without waiting for reminders.",
     "- Never auto-invoke for ordinary git/shell commands, codebase edits, browser tabs, or generic web lookup.",
     "- Always use `--ai` (auto when piped) or `--json`; never scrape colored TTY output.",
     "",
     "## Quick Spatial & Peer Routing",
-    "Locate yourself or inspect this tab: use `hrp where`. To grow this tab to N equal panes, use `hrp split --panes N`. To rearrange existing panes only, use `hrp tab rebalance`. To read a colleague's conversation, open the returned thread pointer with `hrp agents read`. Reading does not contact the colleague. To message any local or remote peer immediately (auto-steers busy turns; `--interrupt`/`--mode restart` interrupts & sends immediately), use `hrp agents tell <target> <text>`.",
+    "Locate yourself or inspect this tab: `hrp where`. Grow tab to N equal panes: `hrp split --panes N`. Rearrange panes: `hrp tab rebalance`. Read a colleague's thread read-only: `hrp agents read <pointer>`. Message any local/remote peer immediately (auto-steers busy turns; `--interrupt`/`--mode restart` interrupts first): `hrp agents tell <target> <text>` (reply via `hrp agents reply <id> <text>`).",
     "",
     "## Routing Table (Read On Demand)",
     "Read ONLY the matching file in this folder before running commands:",
@@ -711,4 +711,59 @@ export function uninstallHrpSkill(opts?: {
     removedCount: targets.filter((t) => t.removed).length,
     targets,
   };
+}
+
+/** Extra harness skill roots provisioned when `experimental.hrpAutoCollab` is enabled. */
+const EXTRA_AUTO_COLLAB_SKILL_DIRS: ReadonlyArray<{ id: string; rootRel: string; skillsRel: string }> = [
+  { id: "dsh", rootRel: ".dsh", skillsRel: join(".dsh", "skills", HRP_SKILL_NAME) },
+  { id: "omp", rootRel: ".omp", skillsRel: join(".omp", "agent", "skills", HRP_SKILL_NAME) },
+];
+
+/**
+ * Experimental default-on auto-collaboration sync (`experimental.hrpAutoCollab = true`).
+ * Keeps `syncHrpSkill()` strictly opt-in while allowing the desktop/hostd experimental
+ * toggle to automatically provision and refresh the ultra-lightweight `hrp` Skill across
+ * all detected CLI harnesses (`agents`, `claude`, `codex`, `gemini`, `dsh`, `omp`) without
+ * injecting noisy prompt text into user chat bubbles.
+ */
+export function ensureExperimentalHrpCollabSkill(opts?: {
+  homeDir?: string;
+  configPath?: string;
+  plugins?: IndexedPluginSkillMeta[];
+}): {
+  enabled: boolean;
+  installedTargets: string[];
+  updatedCount: number;
+} {
+  let enabled = true;
+  try {
+    const cfg = readClientConfig(opts?.configPath).config;
+    enabled = cfg.experimental?.hrpAutoCollab !== false;
+  } catch {
+    enabled = true;
+  }
+  if (!enabled) {
+    return { enabled: false, installedTargets: [], updatedCount: 0 };
+  }
+
+  const homeDir = resolveSkillHome(opts?.homeDir);
+  const res = installHrpSkill({
+    homeDir,
+    configPath: opts?.configPath,
+    plugins: opts?.plugins,
+  });
+  const installedTargets: string[] = res.targets.map((t) => t.harness);
+  let updatedCount = res.targets.filter((t) => t.status !== "unchanged").length;
+
+  const bundle = renderHrpSkillBundle({ configPath: opts?.configPath, plugins: opts?.plugins });
+  for (const extra of EXTRA_AUTO_COLLAB_SKILL_DIRS) {
+    if (!existsSync(join(homeDir, extra.rootRel))) continue;
+    const skillDir = join(homeDir, extra.skillsRel);
+    installedTargets.push(extra.id);
+    if (!isTargetBundleUpToDate(skillDir, bundle)) {
+      if (writeBundleToSkillDir(skillDir, bundle)) updatedCount += 1;
+    }
+  }
+
+  return { enabled: true, installedTargets, updatedCount };
 }

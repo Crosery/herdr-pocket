@@ -75,6 +75,7 @@ import {
   overlayStore,
   useToast,
 } from "../components/PocketUI";
+import { ChatTurnRail } from "../components/ChatTurnRail";
 import { PeerReturn } from "../components/PeerMessageRow";
 import { AgentUsageCard, type UsageAnchorRect } from "../components/AgentUsageCard";
 import { getAgentUsageSnapshot, setAgentUsageSnapshot, useAgentUsageSnapshot } from "../lib/agentUsageStore";
@@ -5116,6 +5117,7 @@ export const AgentDetailPanel = memo(function AgentDetailPanel({
               <SubagentCatalogTrigger
                 deviceId={agent.deviceId}
                 agentKey={agent.key}
+                harness={agent.harness}
                 knownCount={knownSubCount}
                 subs={subs}
                 onSelectSub={selectSubInPlace}
@@ -5293,6 +5295,9 @@ export const AgentDetailPanel = memo(function AgentDetailPanel({
       ) : null}
       <PeerReturn agentKey={agent.key} />
       <div className="chat-scroll-wrap">
+        {!activeSub && !isPlainShellChat ? (
+          <ChatTurnRail rows={foldedRows} scrollRef={chatScrollRef} />
+        ) : null}
         <div
           ref={chatScrollRef}
           className="chat-scroll agent-chat"

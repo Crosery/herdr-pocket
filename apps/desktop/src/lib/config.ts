@@ -169,6 +169,29 @@ function writeLocal(next: Record<string, unknown>): void {
 }
 
 let started = false;
+let autoCollabChecked = false;
+
+/**
+ * Once per boot on desktop: when `experimental.hrpAutoCollab` is enabled (default),
+ * silently ensure the lightweight `hrp` Skill is provisioned across detected CLI tools
+ * without blocking startup or injecting noisy text into agent chats.
+ */
+async function ensureDesktopExperimentalHrpSkill(cfg: ClientConfig): Promise<void> {
+  if (autoCollabChecked || cfg.experimental?.hrpAutoCollab === false) return;
+  autoCollabChecked = true;
+  try {
+    const status = await native.hrpCliStatus();
+    if (!status?.installed) return;
+    const needsSync =
+      status.skillInstalledCount === 0 ||
+      status.skillTargets.some((t) => t.installed && !t.upToDate);
+    if (!needsSync) return;
+    await native.hrpSkillAction("install");
+    logger.info("config", "auto-synced experimental HRP cross-session collaboration skill");
+  } catch (err) {
+    logger.warn("config", `experimental HRP auto-sync skipped: ${(err as Error).message}`);
+  }
+}
 
 /** Loads the file once and follows outside edits (the CLI, a text editor). */
 export async function startClientConfig(): Promise<void> {
@@ -183,6 +206,7 @@ export async function startClientConfig(): Promise<void> {
         return loaded;
       });
       applyFile(file, true);
+      void ensureDesktopExperimentalHrpSkill(clientConfigStore.get().config);
       onNativeEvent<ConfigFileInfo>("config://changed", (f) => {
         logger.info("config", "config.json changed on disk; reloaded");
         applyFile(f, true);

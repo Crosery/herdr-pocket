@@ -16,7 +16,10 @@ export function PeerMessageRow({ row }: { row: PeerRow }) {
   const agents = useLive((s) => s.agents);
   const target = livePeer(row.peer.sender, agents);
   const label = peerLabel(row.peer, agents);
-  const [open, setOpen] = useState(false),
+  const latest = row.messages.at(-1)!;
+  const more = row.messages.length > 1 || latest.text.length > 60 || latest.text.includes("\n");
+  const defaultExpanded = row.messages.length === 1 && latest.text.length <= 480 && latest.text.split("\n").length <= 8;
+  const [open, setOpen] = useState(defaultExpanded),
     [reply, setReply] = useState(false),
     [draft, setDraft] = useState(""),
     [busy, setBusy] = useState(false);
@@ -24,8 +27,6 @@ export function PeerMessageRow({ row }: { row: PeerRow }) {
     if (!target) setReply(false);
   }, [target]);
   const sending = useRef(false);
-  const latest = row.messages.at(-1)!;
-  const more = row.messages.length > 1 || latest.text.length > 60 || latest.text.includes("\n");
   const current = () => livePeer(row.peer.sender, useLive.getState().agents);
   async function send() {
     if (!target || !current() || sending.current || !draft.trim()) return;
@@ -44,7 +45,20 @@ export function PeerMessageRow({ row }: { row: PeerRow }) {
     }
   }
   return (
-    <View style={{ gap: space.xs, paddingHorizontal: space.sm, borderLeftColor: p.primary, borderLeftWidth: 2 }}>
+    <View
+      style={{
+        alignSelf: "flex-start",
+        maxWidth: "92%",
+        gap: space.xs,
+        paddingHorizontal: space.md,
+        paddingVertical: space.sm,
+        backgroundColor: p.surface2,
+        borderColor: p.divider,
+        borderWidth: 1,
+        borderRadius: 16,
+        borderBottomLeftRadius: 6,
+      }}
+    >
       <View style={{ flexDirection: "row", alignItems: "center", gap: space.sm }}>
         <Pressable
           accessibilityRole="button"
@@ -59,30 +73,44 @@ export function PeerMessageRow({ row }: { row: PeerRow }) {
               router.push({ pathname: "/agent/[key]", params: { key: target.key, tab: "chat" } });
           }}
         >
-          <MaterialCommunityIcons name="robot-outline" color={p.accentText} size={16} />
+          <MaterialCommunityIcons name="robot-outline" color={p.muted} size={15} />
           <Text
             numberOfLines={1}
-            style={{ flexShrink: 1, color: p.accentText, fontFamily: fonts.bodyBold, fontSize: 13 }}
+            style={{ flexShrink: 1, color: p.ink, fontFamily: fonts.bodyBold, fontSize: 12.5 }}
           >
             {label}
           </Text>
         </Pressable>
-        {more && (
-          <PocketButton variant="ghost" size="sm" onPress={() => setOpen(!open)}>
-            {open ? "收起" : row.messages.length > 1 ? `${row.messages.length} 条` : "展开"}
-          </PocketButton>
-        )}
       </View>
       {(open ? row.messages : [latest]).map((m) => (
         <Text
           key={m.id}
           selectable
           numberOfLines={open || !more ? undefined : 2}
-          style={{ fontSize: 13, lineHeight: 20, color: p.ink }}
+          style={{ fontSize: 13.5, lineHeight: 21, color: p.ink }}
         >
           {m.text}
         </Text>
       ))}
+      {more && (
+        <View
+          style={{
+            flexDirection: "row",
+            alignItems: "center",
+            justifyContent: "space-between",
+            paddingTop: 4,
+            borderTopColor: p.divider,
+            borderTopWidth: 1,
+          }}
+        >
+          <Text style={{ fontSize: 11, color: p.muted }}>
+            {row.messages.length > 1 ? `共 ${row.messages.length} 条协作消息` : "HRP 协作"}
+          </Text>
+          <PocketButton variant="ghost" size="sm" onPress={() => setOpen(!open)}>
+            {open ? "收起" : row.messages.length > 1 ? `查看全部 ${row.messages.length} 条` : "展开全文"}
+          </PocketButton>
+        </View>
+      )}
       {reply && (
         <View style={{ gap: space.xs }}>
           <TextInput

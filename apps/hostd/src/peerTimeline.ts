@@ -11,12 +11,16 @@ interface Delivery {
   peer: PeerDelivery;
   recipient: PeerAgentRef;
   digest: string;
+  normalizedDigest?: string;
   event?: string;
   baselinePos?: number;
   baselineEventId?: string;
 }
 const digest = (text: string) => createHash("sha256").update(text).digest("hex");
-const LIMIT = 512;
+function normalizePeerEnvelopeText(text: string): string {
+  return text.replace(/\r\n?/g, "\n").trim();
+}
+const PEER_TIMELINE_MAX_ENTRIES = 2048;
 /** Keep delivery provenance after a receipt has been consumed. No prompt bodies on disk. */
 export class PeerTimeline {
   private deliveries = new Map<string, Delivery>();
@@ -27,8 +31,8 @@ export class PeerTimeline {
     this.path = path;
     try {
       const rows: Delivery[] = JSON.parse(await readFile(path, "utf8"));
-      for (const row of rows.slice(-LIMIT))
-        if (row.peer?.id && row.recipient?.agent && row.digest && row.event) this.deliveries.set(row.peer.id, row);
+      for (const row of rows.slice(-PEER_TIMELINE_MAX_ENTRIES))
+        if (row.peer?.id && row.recipient?.agent && row.digest) this.deliveries.set(row.peer.id, row);
     } catch {
       /* Missing or unreadable history is never evidence of delivery. */
     }
@@ -42,9 +46,9 @@ export class PeerTimeline {
       await mkdir(dirname(path), { recursive: true, mode: 0o700 });
       while (this.dirty) {
         this.dirty = false;
-        const bound = [...this.deliveries.values()].filter((row) => row.event);
+        const snapshot = [...this.deliveries.values()].slice(-PEER_TIMELINE_MAX_ENTRIES);
         const tmp = `${path}.${process.pid}.tmp`;
-        await writeFile(tmp, JSON.stringify(bound), { mode: 0o600 });
+        await writeFile(tmp, JSON.stringify(snapshot), { mode: 0o600 });
         await rename(tmp, path);
       }
     })()
@@ -63,11 +67,20 @@ export class PeerTimeline {
     watermark?: { baselinePos?: number; baselineEventId?: string } | null,
   ) {
     if (this.deliveries.has(peer.id)) throw Error("duplicate peer delivery");
-    if (this.deliveries.size >= LIMIT) this.deliveries.delete(this.deliveries.keys().next().value!);
-    this.deliveries.set(peer.id, { peer, recipient, digest: digest(envelope), ...watermark });
+    if (this.deliveries.size >= PEER_TIMELINE_MAX_ENTRIES) {
+      this.deliveries.delete(this.deliveries.keys().next().value!);
+    }
+    this.deliveries.set(peer.id, {
+      peer,
+      recipient,
+      digest: digest(envelope),
+      normalizedDigest: digest(normalizePeerEnvelopeText(envelope)),
+      ...watermark,
+    });
+    this.save();
   }
   forget(id: string) {
-    this.deliveries.delete(id);
+    if (this.deliveries.delete(id)) this.save();
   }
   project(e: ConvEvent, owner?: PeerAgentRef): ConvEvent {
     if (e.kind === "system" && e.peer) {
@@ -79,24 +92,30 @@ export class PeerTimeline {
       e.partial ||
       e.synthetic ||
       !e.id ||
-      !e.session ||
-      !e.text.startsWith('{"type":"peer_message","id":"')
+      !e.session
     )
       return e;
+    const normalizedText = normalizePeerEnvelopeText(e.text);
+    if (!normalizedText.startsWith('{"type":"peer_message","id":"')) return e;
     let raw;
     try {
-      raw = JSON.parse(e.text);
+      raw = JSON.parse(normalizedText);
     } catch {
       return e;
     }
     const row = this.deliveries.get(raw.id);
+    const exactMatch = row ? digest(e.text) === row.digest : false;
+    const normalizedMatch =
+      row && !exactMatch
+        ? digest(normalizedText) === (row.normalizedDigest ?? row.digest)
+        : false;
     if (
       !row ||
       (owner && owner.agent !== row.recipient.agent) ||
       (row.event && e.id !== row.event) ||
       row.peer.sender.agent !== raw.from ||
       typeof raw.text !== "string" ||
-      digest(e.text) !== row.digest
+      (!exactMatch && !normalizedMatch)
     )
       return e;
     const target = row.recipient;

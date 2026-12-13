@@ -7,6 +7,7 @@ import {
   Blocks,
   Cpu,
   FileDown,
+  FlaskConical,
   Gauge,
   GraduationCap,
   Info,
@@ -36,6 +37,7 @@ import { PluginsPane, type MarketplaceTab } from "./PluginsPane";
 import { KeyboardPane, LookPane, MachinesPane, PrivacyPane } from "./FramePanes";
 import { LogsPane } from "./LogsPane";
 import { QuotasPane } from "./QuotasPane";
+import { ExperimentalPane } from "./ExperimentalPane";
 import { PaneTitle } from "./rows";
 import type { AssistantTab } from "./AssistantSettings";
 import "../../styles/settings-frame.css";
@@ -79,6 +81,7 @@ const NAV_GROUPS: Array<{ label: string; items: Item[] }> = [
       { id: "browser", title: "浏览器与文件", subtitle: "内置浏览器主页、Cookie 导入与文件树选项", keys: "主页 Cookie 隐藏文件 browser", icon: AppWindow },
       { id: "performance", title: "性能与资源", subtitle: "内存占用、帧率与省电策略", keys: "省电 内存 CPU 缓存 perf", icon: Cpu },
       { id: "logs", title: "日志与诊断", subtitle: "客户端与中继运行日志排查", keys: "导出 服务器日志 诊断 log", icon: ScrollText },
+      { id: "experimental", title: "实验性功能", subtitle: "HRP 自动跨会话协作、工蜂群与前沿适配", keys: "实验 hrp 协作 自动 skill 跨会话 蜂群 swarm dsh-tui experimental", icon: FlaskConical },
       { id: "about", title: "关于", subtitle: "版本信息、配置路径与新手引导", keys: "版本 配置文件 新手引导 about", icon: Info },
     ],
   },
@@ -252,6 +255,8 @@ export function SettingsFrame({ onPairPhone, onConnectRelay, onAddComputer, onRe
         return <PerformancePane />;
       case "logs":
         return <LogsPane />;
+      case "experimental":
+        return <ExperimentalPane />;
       case "about":
         return <AboutPane onReopenGuide={onReopenGuide} />;
       default:

@@ -282,8 +282,8 @@ export const HARNESS_REGISTRY: readonly HarnessRegistryEntry[] = [
     label: "DeepSeek Harness",
     inUniflo: true,
     primaryBin: "dsh",
-    aliases: ["deepseek", "deepseek-harness", "deepseek harness", "dsh-tui", "dsh-cli"],
-    argvPathMarkers: ["@deepseek-ai/dsh", "/dsh-tui/", "deepseek harness.app/", "/.dsh/"],
+    aliases: ["deepseek", "deepseek-harness", "deepseek harness", "dsh-tui", "dsh-cli", "dst"],
+    argvPathMarkers: ["@deepseek-ai/dsh", "@deepseek-harness-tui/dsh-tui", "/dsh-tui/", "deepseek harness.app/", "/.dsh/"],
   },
   {
     id: "grok",
