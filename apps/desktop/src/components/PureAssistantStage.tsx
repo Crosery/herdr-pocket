@@ -55,7 +55,7 @@ import {
 import { listGroup } from "../shell/agentInfo";
 import { AssistantView } from "../views/AssistantView";
 import { VendorIcon } from "./MascotAndVendor";
-import { PocketBadge, PocketButton, PocketIconButton, PocketInput, PocketModal, PocketSwitch, useToast } from "./PocketUI";
+import { PocketBadge, PocketButton, PocketIconButton, PocketInput, PocketModal, PocketSelect, PocketSwitch, useToast } from "./PocketUI";
 
 type RailTab = "sources" | "tools";
 
@@ -103,6 +103,7 @@ export const PureAssistantStage = memo(function PureAssistantStage() {
   const [railTab, setRailTab] = useState<RailTab>("sources");
   const [addSourceOpen, setAddSourceOpen] = useState(false);
   const [draftKind, setDraftKind] = useState<Exclude<AssistantSourceKind, "pocket">>("github");
+  const [draftFeedKind, setDraftFeedKind] = useState<"github-issues" | "github-releases">("github-issues");
   const [draftName, setDraftName] = useState("");
   const [draftTarget, setDraftTarget] = useState("");
   const [draftDesc, setDraftDesc] = useState("");
@@ -252,6 +253,7 @@ export const PureAssistantStage = memo(function PureAssistantStage() {
       name: draftName.trim() || target,
       target,
       description: draftDesc.trim() || undefined,
+      ...(draftKind === "github" ? { feedKind: draftFeedKind } : {}),
     });
     setDraftName("");
     setDraftTarget("");
@@ -585,6 +587,20 @@ export const PureAssistantStage = memo(function PureAssistantStage() {
               );
             })}
           </div>
+
+          {draftKind === "github" ? (
+            <div className="stack" style={{ gap: 6 }}>
+              <label className="faint">订阅内容</label>
+              <PocketSelect
+                value={draftFeedKind}
+                onValueChange={(v) => setDraftFeedKind(v === "github-releases" ? "github-releases" : "github-issues")}
+                options={[
+                  { value: "github-issues", label: "GitHub Issues（问题与需求）" },
+                  { value: "github-releases", label: "GitHub Releases（版本发布）" },
+                ]}
+              />
+            </div>
+          ) : null}
 
           <div className="stack" style={{ gap: 6 }}>
             <label className="faint">来源名称</label>

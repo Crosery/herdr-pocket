@@ -1,5 +1,6 @@
 import { memo, useEffect, useMemo, useState, type DragEvent } from "react";
 import {
+  AlertTriangle,
   ArrowUpRight,
   Calendar,
   Check,
@@ -8,8 +9,10 @@ import {
   ChevronRight,
   Clock,
   Cloud,
+  CloudOff,
   Columns3,
   Plus,
+  RefreshCw,
   Send,
   Target,
   Trash2,
@@ -26,13 +29,17 @@ import {
   formatDayColumnLabel,
   moveTaskCard,
   recordTaskExecutionResult,
+  resolveBoardConflict,
+  syncTaskBoard,
   taskBoardStore,
   updateTaskCard,
   type TaskCard,
   type TaskPriority,
   type TaskStatus,
 } from "../lib/taskBoardStore";
-import { liveStore } from "../lib/store";
+import { deriveBoardSyncBanner, deriveTaskTraceSyncState } from "../lib/taskSyncUi";
+import { isMockServer } from "../lib/mock";
+import { liveStore, settingsStore } from "../lib/store";
 import { openAgentTab } from "../shell/shellStore";
 import { VendorIcon } from "../components/MascotAndVendor";
 import { PocketBadge, PocketButton, PocketIconButton, PocketInput, PocketModal, PocketSelect, PocketTextarea, useToast } from "../components/PocketUI";
@@ -72,12 +79,68 @@ function fmtTraceTime(ts: number): string {
 export const TaskBoardView = memo(function TaskBoardView() {
   const toast = useToast();
   const tasks = taskBoardStore.use((s) => s.tasks);
+  const sources = taskBoardStore.use((s) => s.sources);
+  const sync = taskBoardStore.use((s) => s.sync);
   const agentsMap = liveStore.use((s) => s.agents);
   const devicesMap = liveStore.use((s) => s.devices);
+  const linkStatus = liveStore.use((s) => s.link);
+  const serverUrl = settingsStore.use((s) => s.server);
+  const isDemo = isMockServer(serverUrl);
+  const isOnline = linkStatus === "online";
+  const [syncBusy, setSyncBusy] = useState(false);
 
   useEffect(() => {
     ensureDemoTaskSeedIfEmpty();
   }, []);
+
+  useEffect(() => {
+    if (!isDemo && isOnline) {
+      void syncTaskBoard();
+    }
+  }, [isDemo, isOnline]);
+
+  const syncBanner = useMemo(
+    () => deriveBoardSyncBanner({ sync, online: isOnline, isDemo }),
+    [sync, isOnline, isDemo],
+  );
+
+  const conflictItems = useMemo(() => {
+    const keys = sync?.conflicts ?? [];
+    if (keys.length === 0) return [];
+    const taskMap = new Map(tasks.map((t) => [t.id, t]));
+    const sourceMap = new Map((sources ?? []).map((s) => [s.id, s]));
+    return keys.map((key) => {
+      const task = taskMap.get(key);
+      const source = sourceMap.get(key);
+      return {
+        key,
+        kind: task ? ("task" as const) : source ? ("source" as const) : ("record" as const),
+        label: task?.title || source?.name || key,
+      };
+    });
+  }, [sync?.conflicts, tasks, sources]);
+
+  const handleManualSync = async () => {
+    if (isDemo || syncBusy) return;
+    setSyncBusy(true);
+    try {
+      await syncTaskBoard();
+      const latest = taskBoardStore.get().sync;
+      if (latest?.error) {
+        toast(`同步失败：${latest.error}`, true);
+      } else if (latest?.conflicts.length) {
+        toast(`存在 ${latest.conflicts.length} 项同步冲突，请确认保留版本`, true);
+      } else if (latest?.storageFailed) {
+        toast("本机存储写入失败，请检查磁盘空间", true);
+      } else if (!isOnline) {
+        toast("当前离线，已保留本机修改待恢复后同步");
+      } else {
+        toast("已完成云端同步检查");
+      }
+    } finally {
+      setSyncBusy(false);
+    }
+  };
 
   const todayKey = useMemo(() => formatDateKey(), []);
   const nowDate = useMemo(() => new Date(), []);
@@ -105,6 +168,7 @@ export const TaskBoardView = memo(function TaskBoardView() {
   const [editResult, setEditResult] = useState("");
   const [dispatchAgentKey, setDispatchAgentKey] = useState("");
   const [dispatchBusy, setDispatchBusy] = useState(false);
+  const [showAllTraceMsgs, setShowAllTraceMsgs] = useState(false);
 
   // Create Task Modal state
   const [createOpen, setCreateOpen] = useState(false);
@@ -121,6 +185,7 @@ export const TaskBoardView = memo(function TaskBoardView() {
     setEditNotes(detailTask.notes ?? "");
     setEditResult(detailTask.trace?.executionResult ?? "");
     setDispatchAgentKey(detailTask.assigneeAgentKey || "");
+    setShowAllTraceMsgs(false);
   }, [detailTask?.id]);
 
   const onlineAgents = useMemo<Agent[]>(() => {
@@ -261,13 +326,14 @@ export const TaskBoardView = memo(function TaskBoardView() {
   const renderSideTaskItem = (task: TaskCard) => {
     const isDone = task.status === "done";
     const liveAgent = task.assigneeAgentKey ? agentByKey.get(task.assigneeAgentKey) : undefined;
+    const traceUi = deriveTaskTraceSyncState({ task, sync, isDemo });
     return (
       <div
         key={task.id}
         draggable
         data-testid="task-board-card"
         data-task-id={task.id}
-        className={`tb-day-item status-${task.status}${draggedTaskId === task.id ? " is-dragging" : ""}`}
+        className={`tb-day-item status-${task.status}${draggedTaskId === task.id ? " is-dragging" : ""}${traceUi.hasConflict ? " is-conflict" : ""}`}
         onDragStart={(e) => handleCardDragStart(e, task.id)}
         onDragEnd={() => {
           setDraggedTaskId(null);
@@ -307,9 +373,19 @@ export const TaskBoardView = memo(function TaskBoardView() {
                 <span className="truncate">{task.assigneeLabel}</span>
               </span>
             ) : null}
-            {task.trace?.cloudSyncedAt ? (
-              <span className="tb-cloud-mini" title="已云端同步追溯记录">
+            {traceUi.hasConflict ? (
+              <span className="tb-cloud-mini is-conflict" data-testid="task-card-sync-conflict" title={traceUi.cardTitle}>
+                <AlertTriangle size={10} />
+                <span>冲突</span>
+              </span>
+            ) : traceUi.status === "synced" ? (
+              <span className="tb-cloud-mini is-synced" data-testid="task-card-cloud-synced" title={traceUi.cardTitle}>
                 <Cloud size={10} />
+              </span>
+            ) : traceUi.hasLocalTrace && !isDemo ? (
+              <span className="tb-cloud-mini is-pending" data-testid="task-card-sync-pending" title={traceUi.cardTitle}>
+                <CloudOff size={10} />
+                <span>{traceUi.status === "failed" || traceUi.status === "storage_failed" ? "未同步" : "待同步"}</span>
               </span>
             ) : null}
           </div>
@@ -360,6 +436,29 @@ export const TaskBoardView = memo(function TaskBoardView() {
         </div>
 
         <div className="tb-head-right">
+          <button
+            type="button"
+            className={`tb-sync-pill tone-${syncBanner.tone}`}
+            data-testid="task-sync-status"
+            data-sync-kind={syncBanner.kind}
+            disabled={!syncBanner.retryable || syncBusy}
+            title={syncBanner.detail}
+            onClick={() => void handleManualSync()}
+          >
+            {syncBusy ? (
+              <RefreshCw size={11.5} className="spin" />
+            ) : syncBanner.kind === "conflict" || syncBanner.kind === "storage_failed" || syncBanner.kind === "error" ? (
+              <AlertTriangle size={11.5} />
+            ) : syncBanner.kind === "synced" ? (
+              <Cloud size={11.5} />
+            ) : syncBanner.kind === "pending" ? (
+              <Clock size={11.5} />
+            ) : (
+              <CloudOff size={11.5} />
+            )}
+            <span>{syncBusy ? "同步中…" : syncBanner.label}</span>
+          </button>
+
           <div className="tb-seg" role="tablist" aria-label="日历视图">
             <button
               type="button"
@@ -399,6 +498,75 @@ export const TaskBoardView = memo(function TaskBoardView() {
           </PocketButton>
         </div>
       </header>
+
+      {!isDemo && (sync?.storageFailed || sync?.error) ? (
+        <div className="tb-sync-banner is-error" data-testid="task-sync-alert" role="status">
+          <AlertTriangle size={13} />
+          <span className="tb-sync-banner-text">
+            {sync?.storageFailed ? "本机缓存写入失败：" : "云端同步异常："}
+            {sync?.error || "未上传修改可能在退出后丢失"}
+          </span>
+          <PocketButton
+            size="sm"
+            variant="soft"
+            data-testid="task-sync-retry-btn"
+            disabled={syncBusy}
+            onClick={() => void handleManualSync()}
+          >
+            <RefreshCw size={11.5} />
+            <span>重试同步</span>
+          </PocketButton>
+        </div>
+      ) : null}
+
+      {conflictItems.length > 0 ? (
+        <div className="tb-sync-banner is-conflict" data-testid="task-sync-conflicts" role="alert">
+          <div className="tb-sync-conflict-head">
+            <AlertTriangle size={13} />
+            <strong>存在 {conflictItems.length} 项跨设备同步冲突</strong>
+            <span className="faint">请决定保留本机修改或采用云端最新版本</span>
+          </div>
+          <div className="tb-sync-conflict-list">
+            {conflictItems.map((item) => (
+              <div key={item.key} className="tb-sync-conflict-row" data-conflict-key={item.key}>
+                <span className="truncate">
+                  {item.kind === "source" ? "来源 · " : ""}
+                  {item.label}
+                </span>
+                <div className="tb-sync-conflict-actions">
+                  {item.kind === "task" ? (
+                    <PocketButton size="sm" variant="ghost" onClick={() => setDetailTaskId(item.key)}>
+                      查看
+                    </PocketButton>
+                  ) : null}
+                  <PocketButton
+                    size="sm"
+                    variant="soft"
+                    data-testid={`task-conflict-local-${item.key}`}
+                    onClick={() => {
+                      resolveBoardConflict(item.key, "local");
+                      toast("已保留本机版本并重新提交同步");
+                    }}
+                  >
+                    保留本机
+                  </PocketButton>
+                  <PocketButton
+                    size="sm"
+                    variant="primary"
+                    data-testid={`task-conflict-remote-${item.key}`}
+                    onClick={() => {
+                      resolveBoardConflict(item.key, "remote");
+                      toast("已采用云端版本");
+                    }}
+                  >
+                    采用云端
+                  </PocketButton>
+                </div>
+              </div>
+            ))}
+          </div>
+        </div>
+      ) : null}
 
       {/* Default View: Everyday Monthly Calendar (left) + Selected Date & Backlog (right) */}
       {viewMode === "month" ? (
@@ -603,6 +771,7 @@ export const TaskBoardView = memo(function TaskBoardView() {
           const liveAgent = detailTask.assigneeAgentKey ? agentByKey.get(detailTask.assigneeAgentKey) : undefined;
           const snap = detailTask.trace?.sessionSnapshot;
           const traceMessages = detailTask.trace?.messages ?? [];
+          const traceUi = deriveTaskTraceSyncState({ task: detailTask, sync, isDemo });
           return (
             <div className="tb-detail-modal" data-testid="task-detail-modal">
               <div className="tb-detail-controls">
@@ -661,20 +830,67 @@ export const TaskBoardView = memo(function TaskBoardView() {
                 />
               </div>
 
-              {/* Cloud-Synced Execution Result & Session Traceability */}
-              <div className="tb-trace-box" data-testid="task-cloud-trace">
+              {/* Execution Result & Session Traceability (honest server-receipt status) */}
+              <div className="tb-trace-box" data-testid="task-cloud-trace" data-trace-sync-status={traceUi.status}>
                 <div className="tb-trace-head">
                   <span className="tb-trace-head-title">
-                    <Cloud size={13} />
-                    <strong>云端执行追溯</strong>
+                    {traceUi.hasConflict ? (
+                      <AlertTriangle size={13} />
+                    ) : traceUi.status === "synced" ? (
+                      <Cloud size={13} />
+                    ) : traceUi.status === "pending" ? (
+                      <Clock size={13} />
+                    ) : (
+                      <CloudOff size={13} />
+                    )}
+                    <strong>{traceUi.modalHeading}</strong>
                   </span>
-                  {detailTask.trace?.cloudSyncedAt ? (
+                  {traceUi.status === "synced" && detailTask.trace?.cloudSyncedAt ? (
                     <span className="tb-trace-sync faint mono">
                       <Clock size={11} />
                       <span>{fmtTraceTime(detailTask.trace.cloudSyncedAt)}</span>
                     </span>
+                  ) : !isDemo && (traceUi.status === "pending" || traceUi.status === "failed" || traceUi.status === "storage_failed") ? (
+                    <button
+                      type="button"
+                      className="tb-trace-retry-link"
+                      data-testid="task-trace-retry-btn"
+                      disabled={syncBusy}
+                      onClick={() => void handleManualSync()}
+                    >
+                      <RefreshCw size={11} />
+                      <span>{syncBusy ? "同步中…" : "重试同步"}</span>
+                    </button>
                   ) : null}
                 </div>
+
+                {traceUi.hasConflict ? (
+                  <div className="tb-trace-conflict-bar" data-testid="task-detail-conflict-bar">
+                    <span>此任务在另一台设备上有更新版本，请选择保留：</span>
+                    <div className="tb-sync-conflict-actions">
+                      <PocketButton
+                        size="sm"
+                        variant="soft"
+                        onClick={() => {
+                          resolveBoardConflict(detailTask.id, "local");
+                          toast("已保留本机版本并重新提交同步");
+                        }}
+                      >
+                        保留本机
+                      </PocketButton>
+                      <PocketButton
+                        size="sm"
+                        variant="primary"
+                        onClick={() => {
+                          resolveBoardConflict(detailTask.id, "remote");
+                          toast("已采用云端版本");
+                        }}
+                      >
+                        采用云端
+                      </PocketButton>
+                    </div>
+                  </div>
+                ) : null}
 
                 {snap || detailTask.assigneeAgentKey ? (
                   <div className="tb-trace-session">
@@ -682,7 +898,7 @@ export const TaskBoardView = memo(function TaskBoardView() {
                     <div className="tb-trace-session-meta">
                       <strong className="truncate">{snap?.title || detailTask.assigneeLabel || detailTask.assigneeAgentKey}</strong>
                       <small className="mono truncate">
-                        {liveAgent ? "会话在线" : "会话已离线/结束 · 云端快照仍可追溯"}
+                        {liveAgent ? "会话在线" : traceUi.archivedSessionNote}
                         {snap?.deviceName ? ` · ${snap.deviceName}` : ""}
                       </small>
                     </div>
@@ -712,8 +928,20 @@ export const TaskBoardView = memo(function TaskBoardView() {
 
                 {traceMessages.length > 0 ? (
                   <div className="tb-trace-msgs">
-                    <div className="faint" style={{ fontSize: 11 }}>关联消息（{traceMessages.length}）</div>
-                    {traceMessages.slice(-4).map((m) => (
+                    <div className="between" style={{ gap: 8 }}>
+                      <span className="faint" style={{ fontSize: 11 }}>关联消息（{traceMessages.length}）</span>
+                      {traceMessages.length > 4 ? (
+                        <button
+                          type="button"
+                          className="tb-trace-retry-link"
+                          data-testid="task-trace-toggle-msgs"
+                          onClick={() => setShowAllTraceMsgs((v) => !v)}
+                        >
+                          {showAllTraceMsgs ? "仅看最近 4 条" : `查看全部 ${traceMessages.length} 条`}
+                        </button>
+                      ) : null}
+                    </div>
+                    {(showAllTraceMsgs ? traceMessages : traceMessages.slice(-4)).map((m) => (
                       <div key={m.id} className="tb-trace-msg-row">
                         <span className="tb-trace-msg-role mono">{m.role}</span>
                         <span className="tb-trace-msg-txt">{m.text}</span>
