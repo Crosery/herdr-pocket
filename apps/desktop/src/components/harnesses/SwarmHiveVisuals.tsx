@@ -208,6 +208,7 @@ const HoneycombTopologySvg = memo(function HoneycombTopologySvg({
   onSelectKey: (key: string) => void;
 }) {
   const shownWorkers = overview.workers.slice(0, MAX_GRAPH_WORKERS);
+  const hiddenGraphCount = Math.max(0, overview.workers.length - shownWorkers.length);
   const width = 388;
   const height = shownWorkers.length > 6 ? 228 : 196;
   const queenX = width / 2;
@@ -324,10 +325,19 @@ const HoneycombTopologySvg = memo(function HoneycombTopologySvg({
           <span className="swarm-graph-cap-role">{activeWorker.roleLabel}</span>
           <span className="swarm-graph-cap-state">{WORKER_STATUS_LABEL[activeWorker.status] ?? activeWorker.status}</span>
           {activeWorker.headline ? <span className="swarm-graph-cap-hl truncate">· {activeWorker.headline}</span> : null}
+          {hiddenGraphCount > 0 ? (
+            <span className="swarm-graph-cap-role" data-testid="swarm-graph-overflow-note">
+              +{hiddenGraphCount} 名见下表
+            </span>
+          ) : null}
         </div>
       ) : (
         <div className="swarm-graph-caption is-hint">
-          <span>蜂王协同 {overview.totalCount} 名工蜂 · 点击任意节点直达对话</span>
+          <span>
+            {hiddenGraphCount > 0
+              ? `图中展示前 ${shownWorkers.length} 名 · 另有 ${hiddenGraphCount} 名见下方列表`
+              : `蜂王协同 ${overview.totalCount} 名工蜂 · 点击任意节点直达对话`}
+          </span>
         </div>
       )}
     </div>
