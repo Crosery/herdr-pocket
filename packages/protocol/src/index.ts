@@ -7176,7 +7176,10 @@ export interface PendingSwitchState {
 
 /** An in-flight switch restored after a process exit has no receipt. It must not be replayed. */
 export function restoreSwitchState(raw: {target?: unknown; applying?: unknown; failure?: unknown; harness?: unknown}): PendingSwitchState {
-  if (typeof raw.harness !== "string" || normalizeSwitchHarness(raw.harness) !== "codex") return {};
+  if (typeof raw.harness !== "string" || normalizeSwitchHarness(raw.harness) !== "codex") {
+    if (typeof raw.failure === "string" && raw.failure) return { failure: raw.failure };
+    return raw.applying ? { failure: "切换未确认" } : {};
+  }
   const t = raw.target as ModelSwitchTarget | undefined;
   const target = t && typeof t === "object" && (typeof t.sessionKey === "string" || Number.isSafeInteger(t.programPid)) &&
     (t.model === undefined || typeof t.model === "string") ? t : undefined;
@@ -7191,7 +7194,7 @@ export function codexSwitchTarget(agent: ModelSwitchTarget & Pick<Agent, "harnes
 }
 
 export function shouldQueueChatPrompt(busy: boolean, pending?: PendingSwitchState): boolean {
-  return busy || Boolean(pending?.target || pending?.failure);
+  return busy || Boolean(pending?.target || pending?.applying || pending?.failure);
 }
 
 /** A queued prompt follows its thread even when that thread intentionally changes model. */
@@ -7229,6 +7232,29 @@ export async function runQueuedCodexSwitch(
   return failure;
 }
 
+/** Legacy hosts may require a slash command. Never send it on an ambiguous RPC failure. */
+export async function runQueuedHarnessSwitch(
+  sw: { agentKey: string; harness: string; modelId?: string; thinkingLevel?: string },
+  write: (params: RpcParams<"agent.setModel">) => Promise<RpcResult<"agent.setModel">>,
+  send: (text: string) => Promise<unknown>,
+  read: () => Promise<Pick<AgentModelsResult, "currentModel" | "currentThinking">>,
+): Promise<string | undefined> {
+  const { agentKey: agent, modelId, thinkingLevel } = sw;
+  try {
+    const result = await write({ agent, modelId, thinkingLevel });
+    if (isModelSwitchConfirmed(sw, result)) return;
+  } catch (error) {
+    if ((error as { code?: string })?.code !== "unsupported") return (error as Error)?.message || "切换失败";
+    const { commands } = buildHarnessSwitchCommands(sw.harness, { modelId, thinkingLevel });
+    if (!commands.length) return (error as Error)?.message || "不支持切换";
+    try {
+      for (const cmd of commands) await send(cmd);
+    } catch (err) { return (err as Error)?.message || "切换失败"; }
+  }
+  const sample = await read().catch(() => undefined);
+  if (!sample || !isModelSelectionCurrent(sw, sample)) return "已提交，等待终端确认";
+}
+
 /** Coalesce queued changes without carrying an opt-in mode over to a different model. */
 export function mergeQueuedModelSwitch(
   prev: { modelId?: string; thinkingLevel?: string } | undefined,
@@ -7249,14 +7275,28 @@ export function mergeQueuedModelSwitch(
   return { modelId, thinkingLevel, label };
 }
 
+/** Compare only the dimensions selected by the user, preserving provider, variant and role. */
+export function isModelSelectionCurrent(
+  request: { modelId?: string; thinkingLevel?: string },
+  current: { currentModel?: string; currentThinking?: string },
+): boolean {
+  const model = request.modelId?.trim();
+  if (model?.startsWith("@")) return false;
+  // Hyphen suffixes (e.g. carbon-high) can name a variant, not a separate effort.
+  const explicit = (id?: string) => id && stripModelEffortSuffix(id) !== id.trim() ? extractModelExplicitEffort(id) : undefined;
+  const effort = request.thinkingLevel?.trim().toLowerCase() || explicit(model);
+  if (!model && !effort) return false;
+  if (model && (!current.currentModel || !sameModelId(model, current.currentModel))) return false;
+  const actual = current.currentThinking?.trim().toLowerCase() || explicit(current.currentModel);
+  return !effort || effort === actual;
+}
+
 /** A picker submission can precede the terminal repaint. Never echo the request as evidence. */
 export function isModelSwitchConfirmed(
   request: Pick<RpcMethods["agent.setModel"]["params"], "modelId" | "thinkingLevel">,
   result: Pick<RpcResult<"agent.setModel">, "application" | "currentModel" | "currentThinking">,
 ): boolean {
-  return result.application === "observed" &&
-    (!request.modelId || sameModelId(request.modelId, result.currentModel)) &&
-    (!request.thinkingLevel || request.thinkingLevel.toLowerCase() === result.currentThinking?.toLowerCase());
+  return result.application === "observed" && isModelSelectionCurrent(request, result);
 }
 
 function splitModelSelector(raw: string): { model?: string; thinking?: string } {

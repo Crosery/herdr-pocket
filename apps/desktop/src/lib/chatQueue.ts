@@ -1,9 +1,10 @@
 import { useEffect, useMemo } from "react";
 import {
-  buildHarnessSwitchCommands,
+  runQueuedHarnessSwitch,
   canonicalUnifloHarnessId,
   parseConvPos,
   sameMessage,
+  isModelSelectionCurrent,
   mergeQueuedModelSwitch,
   codexSwitchTarget,
   matchesSwitchTarget,
@@ -1317,7 +1318,7 @@ export async function steerComposerNow(
 }
 
 export function schedulePendingModelSwitch(
-  agent: Pick<Agent, "key" | "deviceId" | "harness"> & Partial<Pick<Agent, "model" | "isShell" | "exitedToShell" | "programPid" | "sessionKey" | "sessionClearedAt">>,
+  agent: Pick<Agent, "key" | "deviceId" | "harness"> & Partial<Pick<Agent, "model" | "thinkingLevel" | "isShell" | "exitedToShell" | "programPid" | "sessionKey" | "sessionClearedAt">>,
   patch: { modelId?: string; thinkingLevel?: string; label?: string },
   catalog?: ResolveThinkingLevelsInput,
 ): PendingModelSwitch | null {
@@ -1329,6 +1330,13 @@ export function schedulePendingModelSwitch(
   const thinkingLevel = patch.thinkingLevel?.trim().toLowerCase() || undefined;
   if (!modelId && !thinkingLevel) return null;
 
+  const pending = chatQueueStore.get().pendingSwitchByAgent[agent.key];
+  if (!pending && isModelSelectionCurrent({ modelId, thinkingLevel }, {
+    currentModel: catalog?.currentModel ?? agent.model, currentThinking: catalog?.currentThinking ?? agent.thinkingLevel,
+  })) return null;
+  if (pending && !pending.failure && pending.deviceId === agent.deviceId && isSameHarness(pending.harness, agent.harness) &&
+      (!pending.target || matchesSwitchTarget(pending.target, agent)) &&
+      isModelSelectionCurrent({ modelId, thinkingLevel }, { currentModel: pending.modelId, currentThinking: pending.thinkingLevel })) return pending;
   let saved: PendingModelSwitch | null = null;
   chatQueueStore.set((state) => {
     const rawPrev = state.pendingSwitchByAgent[agent.key];
@@ -1405,36 +1413,37 @@ async function deliverPendingModelSwitch(
     notifyModelRefresh(key);
     return;
   }
-  if (isPendingSwitchStaleForAgent(sw, resolveLiveAgent())) {
-    return;
-  }
-  try {
-    await rpcCall(sw.deviceId, "agent.setModel", {
-      agent: sw.agentKey,
-      ...(sw.modelId ? { modelId: sw.modelId } : {}),
-      ...(sw.thinkingLevel ? { thinkingLevel: sw.thinkingLevel } : {}),
-    });
-  } catch (e) {
-    const err = e as { code?: string; message?: string };
-    const liveAgent = resolveLiveAgent();
-    const canFallbackToTerminal =
-      err?.code === "unsupported" &&
-      !liveAgent?.isShell &&
-      !liveAgent?.exitedToShell &&
-      !isPendingSwitchStaleForAgent(sw, liveAgent);
-    if (canFallbackToTerminal) {
-      const plan = buildHarnessSwitchCommands(sw.harness, {
-        modelId: sw.modelId,
-        thinkingLevel: sw.thinkingLevel,
-      });
-      for (const cmd of plan.commands) {
-        if (isPendingSwitchStaleForAgent(sw, resolveLiveAgent())) break;
-        await rpcCall(sw.deviceId, "terminal.send", { agent: sw.agentKey, text: cmd, enter: true }).catch(() => {});
-      }
+  const key = sw.agentKey;
+  if (chatQueueStore.get().pendingSwitchByAgent[key] !== sw || isPendingSwitchStaleForAgent(sw, resolveLiveAgent())) return;
+  const update = (item: PendingModelSwitch) => {
+    chatQueueStore.set(state => ({ ...state, pendingSwitchByAgent: { ...state.pendingSwitchByAgent, [key]: item } }));
+    scheduleWorkspacePersist();
+  };
+  const active = { ...sw, applying: true };
+  update(active);
+  const recipient = resolveLiveAgent();
+  const checkRecipient = () => {
+    const live = resolveLiveAgent();
+    if (!live || live.deviceId !== sw.deviceId || isPendingSwitchStaleForAgent(sw, live) ||
+        live.sessionKey !== recipient?.sessionKey || live.programPid !== recipient?.programPid ||
+        live.sessionClearedAt !== recipient?.sessionClearedAt || chatQueueStore.get().pendingSwitchByAgent[key] !== active) {
+      throw new Error("会话已更换");
     }
-  } finally {
-    notifyModelRefresh(sw.agentKey);
+  };
+  let failure: string | undefined;
+  try {
+    checkRecipient();
+    failure = await runQueuedHarnessSwitch(sw,
+      params => rpcCall(sw.deviceId, "agent.setModel", params),
+      async text => { checkRecipient(); await rpcCall(sw.deviceId, "terminal.send", { agent: key, text, enter: true }); },
+      async () => { checkRecipient(); return rpcCall(sw.deviceId, "agent.models", { agent: key }); });
+    checkRecipient();
+  } catch (error) { failure = (error as Error)?.message || "切换失败"; }
+  if (chatQueueStore.get().pendingSwitchByAgent[key] === active) {
+    if (failure) update({ ...sw, failure });
+    else cancelPendingModelSwitch(key);
   }
+  notifyModelRefresh(key);
 }
 
 const IDLE_DEBOUNCE_MS = 600;
@@ -1489,7 +1498,6 @@ function runQueueDrainTick(): void {
     if (!shouldAutoDrainQueue(agent.status, online, track?.lastDispatchedAt ?? 0, isAgentInFlight(key), now)) {
       continue;
     }
-    if (!sw.target) cancelPendingModelSwitch(key);
     inFlightAgents.add(key);
     dispatchState.set(key, { lastDispatchedAt: now, sawWorking: false });
     void enqueueAgentSerialTask(key, () => deliverPendingModelSwitch(sw, agent)).finally(() => {
@@ -1541,11 +1549,7 @@ export function drainAgentQueueIfReady(
   if (track && now - track.lastDispatchedAt < DRAIN_COOLDOWN_MS) return;
 
   const liveAgent = allAgents(live.agents).find((a) => a.key === agent.key);
-  const checkAgent = {
-    harness: liveAgent?.harness ?? agent.harness,
-    isShell: liveAgent?.isShell ?? agent.isShell,
-    exitedToShell: liveAgent?.exitedToShell ?? agent.exitedToShell,
-  };
+  const checkAgent = liveAgent ?? agent;
 
   // Always deliver any pending model/thinking switch BEFORE draining queued prompts (`CLI-P1-10`).
   const pendingSw = state.pendingSwitchByAgent[agent.key];
@@ -1555,7 +1559,6 @@ export function drainAgentQueueIfReady(
       cancelPendingModelSwitch(agent.key);
       if (checkAgent.isShell || checkAgent.exitedToShell) return;
     } else {
-      if (!pendingSw.target) cancelPendingModelSwitch(agent.key);
       inFlightAgents.add(agent.key);
       dispatchState.set(agent.key, { lastDispatchedAt: now, sawWorking: false });
       void enqueueAgentSerialTask(agent.key, () => deliverPendingModelSwitch(pendingSw, checkAgent)).finally(() => {
