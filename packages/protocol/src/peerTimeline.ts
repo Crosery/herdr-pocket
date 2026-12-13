@@ -27,26 +27,44 @@ export interface ParsedHcPeerEnvelope {
   text: string;
 }
 
-const HC_PEER_ENVELOPE_RE = /^<hc\s+from=(?:"([A-Za-z0-9_.:/-]{1,80})"|'([A-Za-z0-9_.:/-]{1,80})')>([\s\S]+)<\/hc>$/;
-const HC_STRICT_LOCAL_ID_RE = /^[a-z][a-z0-9_-]{1,23}$/i;
+const HC_PEER_TAG_RE = /^<hc(\s+[^>]{1,256})>([\s\S]+)<\/hc>$/;
+const HC_ATTR_RE = /\s+([a-z][a-z0-9_-]{0,23})=(?:"([A-Za-z0-9_.:/-]{1,80})"|'([A-Za-z0-9_.:/-]{1,80})')/gy;
+const HC_ALLOWED_ATTR_NAMES = new Set(["from", "space", "mode", "to", "reply", "channel"]);
+const HC_STRICT_LOCAL_ID_RE = /^(?=.*[a-z0-9])[a-z0-9_-]{2,24}$/i;
 const HC_STRICT_CANONICAL_ID_RE = /^[a-z0-9_-]{2,64}\/hc:[a-z0-9_-]{1,32}$/i;
 
 /**
  * Parses a cross-pane agent message wrapped by `herdr-core send` (`<hc from="t4jk">...</hc>`).
- * Strictly requires the entire trimmed message to be wrapped in the exact CLI `<hc from="...">...</hc>`
- * envelope with a valid agent identifier and no nested closing tag, so ordinary user input or prose
- * mentioning `<hc>` syntax is never misclassified as a peer message.
+ * Strictly requires the entire trimmed message to be wrapped in a CLI `<hc ...>...</hc>` envelope
+ * containing only allowlisted CLI metadata attributes, a valid agent identifier in `from`, and no
+ * nested closing tag, so ordinary user input, HTML snippets, or prose mentioning `<hc>` syntax is
+ * never misclassified as a peer message.
  */
 export function parseHcPeerEnvelope(raw: string): ParsedHcPeerEnvelope | null {
   if (typeof raw !== "string") return null;
   const trimmed = raw.replace(/\r\n?/g, "\n").trim();
   if (!trimmed.startsWith("<hc ") || !trimmed.endsWith("</hc>")) return null;
-  const match = HC_PEER_ENVELOPE_RE.exec(trimmed);
+  const match = HC_PEER_TAG_RE.exec(trimmed);
   if (!match) return null;
-  const from = (match[1] ?? match[2] ?? "").trim();
-  const body = (match[3] ?? "").trim();
-  if (!from || !body) return null;
-  if (body.includes("</hc>")) return null;
+  const attrSegment = match[1] ?? "";
+  const body = (match[2] ?? "").trim();
+  if (!body || body.includes("</hc>")) return null;
+
+  HC_ATTR_RE.lastIndex = 0;
+  let from = "";
+  let consumed = 0;
+  const seen = new Set<string>();
+  let attrMatch: RegExpExecArray | null;
+  while ((attrMatch = HC_ATTR_RE.exec(attrSegment)) !== null) {
+    consumed = HC_ATTR_RE.lastIndex;
+    const name = attrMatch[1]!.toLowerCase();
+    const value = (attrMatch[2] ?? attrMatch[3] ?? "").trim();
+    if (!HC_ALLOWED_ATTR_NAMES.has(name) || seen.has(name) || !value) return null;
+    seen.add(name);
+    if (name === "from") from = value;
+  }
+  if (consumed !== attrSegment.length) return null;
+  if (!from) return null;
   if (!HC_STRICT_LOCAL_ID_RE.test(from) && !HC_STRICT_CANONICAL_ID_RE.test(from)) return null;
   return { from, text: body };
 }
