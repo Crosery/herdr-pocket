@@ -2332,6 +2332,173 @@
   flex: none;
 }
 
+/* Orca / T3Code-inspired Unified Model + Thinking Effort Combo Pill */
+.composer-model-combo {
+  display: inline-flex;
+  align-items: center;
+  min-width: 0;
+  max-width: 100%;
+  border-radius: 999px;
+  border: 1px solid var(--divider);
+  background: var(--surface-2);
+  overflow: visible;
+}
+
+.composer-model-combo .composer-model-btn {
+  border: 0;
+  background: transparent;
+  border-radius: 999px 0 0 999px;
+  padding-right: 6px;
+}
+
+.composer-model-combo .composer-model-btn:only-child {
+  border-radius: 999px;
+  padding-right: 8px;
+}
+
+.composer-model-combo .composer-effort-btn {
+  border: 0;
+  border-left: 1px solid color-mix(in srgb, var(--divider) 85%, transparent);
+  border-radius: 0 999px 999px 0;
+  background: transparent;
+  padding-left: 6px;
+  padding-right: 7px;
+  gap: 3px;
+  font-weight: 600;
+  color: var(--muted);
+}
+
+.composer-model-combo .composer-effort-btn:hover,
+.composer-model-combo .composer-effort-btn.open {
+  color: var(--ink);
+  background: color-mix(in srgb, var(--surface) 60%, transparent);
+}
+
+/* Dynamic Auto-Resume toggle chip & live countdown banner */
+.composer-auto-resume-btn {
+  appearance: none;
+  border: 1px solid transparent;
+  background: transparent;
+  color: var(--muted);
+  height: 26px;
+  padding: 0 7px;
+  border-radius: 999px;
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  font-size: calc(11px * var(--ts, 1));
+  font-weight: 550;
+  cursor: pointer;
+  flex: none;
+  white-space: nowrap;
+  transition: background 0.14s ease, border-color 0.14s ease, color 0.14s ease;
+}
+
+.composer-auto-resume-btn:hover {
+  background: var(--surface-2);
+  color: var(--ink);
+}
+
+.composer-auto-resume-btn.is-on {
+  background: color-mix(in srgb, var(--mint-soft) 72%, var(--surface));
+  border-color: color-mix(in srgb, var(--mint-text) 34%, var(--divider));
+  color: var(--mint-text);
+  font-weight: 650;
+}
+
+.auto-resume-banner {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 5px 10px;
+  margin-bottom: 6px;
+  border-radius: 10px;
+  border: 1px solid color-mix(in srgb, var(--mint-text) 30%, var(--divider));
+  background: color-mix(in srgb, var(--mint-soft) 45%, var(--surface));
+  font-size: calc(11.5px * var(--ts, 1));
+  color: var(--ink);
+}
+
+.auto-resume-banner-copy {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+}
+
+.auto-resume-banner-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  flex: none;
+}
+
+.auto-resume-act-btn {
+  appearance: none;
+  border: 1px solid var(--divider);
+  background: var(--surface);
+  color: var(--ink);
+  font-size: calc(10.5px * var(--ts, 1));
+  font-weight: 600;
+  padding: 2px 7px;
+  border-radius: 999px;
+  cursor: pointer;
+}
+
+.auto-resume-act-btn:hover {
+  border-color: var(--ink);
+}
+
+/* Inline Orca-style effort bar inside ModelSwitchDropdown */
+.model-pop-effort-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 7px 10px;
+  border-top: 1px solid var(--divider);
+  background: color-mix(in srgb, var(--surface-2) 60%, var(--surface));
+}
+
+.model-pop-effort-label {
+  font-size: calc(11px * var(--ts, 1));
+  font-weight: 650;
+  color: var(--muted);
+  flex: none;
+}
+
+.model-pop-effort-pills {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  flex-wrap: wrap;
+}
+
+.model-pop-effort-pill {
+  appearance: none;
+  border: 1px solid var(--divider);
+  background: var(--surface);
+  color: var(--muted);
+  font-size: calc(10.5px * var(--ts, 1));
+  font-weight: 600;
+  padding: 2px 7px;
+  border-radius: 6px;
+  cursor: pointer;
+  transition: background 0.12s ease, color 0.12s ease, border-color 0.12s ease;
+}
+
+.model-pop-effort-pill:hover {
+  color: var(--ink);
+  border-color: color-mix(in srgb, var(--ink) 40%, var(--divider));
+}
+
+.model-pop-effort-pill.is-active {
+  background: var(--accent-soft);
+  border-color: color-mix(in srgb, var(--accent-text) 45%, var(--divider));
+  color: var(--accent-text);
+}
+
 .t3-work-block,
 .t3-work-step {
   min-width: 0;

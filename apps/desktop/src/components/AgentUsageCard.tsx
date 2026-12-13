@@ -740,7 +740,40 @@ export function AgentUsageCard({
                 <span className="mono" title={model}>{model.split("/").pop()}{effort ? ` (${effort})` : ""}</span>
               </span>
             </div>}
-            {active && (
+            {report?.authMode === "api_key" ? (
+              <div className="usage-api-spend-box" data-testid="usage-api-spend-box">
+                <div className="usage-api-spend-head">
+                  <span className="usage-api-spend-badge">API 消耗</span>
+                  <span className="usage-api-spend-sub">按量计费 · 非 OAuth 订阅</span>
+                </div>
+                <div className="usage-api-spend-grid mono num">
+                  {report.session ? (
+                    <div className="usage-api-spend-cell">
+                      <span>本会话</span>
+                      <b>{fmtUsd(report.session.costUsd, report.session.unpricedSteps, report.session.steps)}</b>
+                    </div>
+                  ) : null}
+                  {report.day24h ? (() => {
+                    const d24 = report.day24h.harness ?? report.day24h.total;
+                    return (
+                      <div className="usage-api-spend-cell">
+                        <span>今日</span>
+                        <b>{fmtUsd(d24.costUsd, 0, d24.steps)}</b>
+                      </div>
+                    );
+                  })() : null}
+                  {report.day7d ? (() => {
+                    const d7 = report.day7d.harness ?? report.day7d.total;
+                    return (
+                      <div className="usage-api-spend-cell">
+                        <span>7 天</span>
+                        <b>{fmtUsd(d7.costUsd, 0, d7.steps)}</b>
+                      </div>
+                    );
+                  })() : null}
+                </div>
+              </div>
+            ) : active && (
               <div className="usage-quota-panel">
                 <div className="usage-provider-tabs" role="tablist" aria-label="模型提供商额度切换">
                   {groups.map((g, index) => (

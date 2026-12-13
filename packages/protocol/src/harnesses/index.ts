@@ -99,12 +99,20 @@ export function buildSwarmHiveOverview(
   let idleCount = 0;
   let doneCount = 0;
 
+  const isPlainSelfHelper = (s: SubSession): boolean => {
+    const r = (s.role ?? "").trim().toLowerCase();
+    const t = (s.title ?? "").trim().toLowerCase();
+    return (r === "self" || r === "subagent") && (!t || t === "self" || t === "subagent");
+  };
+  const allPlainSelfSubs = subs.length > 0 && subs.every(isPlainSelfHelper);
+
   const workers: SwarmHiveWorkerSummary[] = subs.map((s) => {
     if (s.status === "working") workingCount += 1;
     else if (s.status === "done") doneCount += 1;
     else idleCount += 1;
 
-    const classified = adapter.classifyWorkerRole?.(s) ?? null;
+    const plainSelf = isPlainSelfHelper(s);
+    const classified = plainSelf ? null : (adapter.classifyWorkerRole?.(s) ?? null);
     const rawTitle = (s.title ?? "").trim();
     const rawRole = (s.role ?? "").trim();
     const rosterName = rawRole || rawTitle || s.key.split(":").at(-1) || s.key;
@@ -114,8 +122,8 @@ export function buildSwarmHiveOverview(
     return {
       key: s.key,
       rosterName,
-      roleLabel: classified?.roleLabel ?? adapter.subagentUnitLabel,
-      roleTone: classified?.roleTone ?? "mint",
+      roleLabel: plainSelf ? "子会话" : (classified?.roleLabel ?? adapter.subagentUnitLabel),
+      roleTone: plainSelf ? "sky" : (classified?.roleTone ?? "mint"),
       status: s.status,
       ...(s.model ? { model: s.model } : {}),
       ...(s.steps !== undefined ? { steps: s.steps } : {}),
@@ -124,9 +132,11 @@ export function buildSwarmHiveOverview(
     };
   });
 
+  const isSwarmHive = adapter.subagentParadigm === "hive" && !allPlainSelfSubs;
+
   return {
     paradigm: adapter.subagentParadigm,
-    isSwarmHive: adapter.subagentParadigm === "hive",
+    isSwarmHive,
     panelTitle: adapter.subagentPanelTitle,
     triggerPrefix: adapter.subagentTriggerPrefix,
     coordinatorLabel: adapter.coordinatorLabel,

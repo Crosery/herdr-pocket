@@ -1016,7 +1016,9 @@ export function detectGeminiCliOAuth(homeDir = homedir(), nowMs = Date.now()): G
   const expiryMs = parseTimestampMs(
     parsed.expiry_date ?? parsed.expiryDate ?? parsed.expires_at ?? parsed.expiresAt,
   );
-  const expired = expiryMs !== undefined ? expiryMs <= nowMs : undefined;
+  // Gemini CLI keeps a long-lived `refresh_token` and lazily refreshes the ~1h `access_token`
+  // on next run, so an elapsed `expiry_date` with a present `refresh_token` is NOT expired (Issue #47).
+  const expired = expiryMs !== undefined ? expiryMs <= nowMs && !refreshToken : undefined;
   return {
     isOAuth: true,
     ...(account ? { account } : {}),
@@ -4288,10 +4290,29 @@ export async function getAgentUsageReport(
       ? getCachedMergedQuotas(agent.harness, resolvedModel)
       : rawQuotas;
 
+  // Determine per-harness authMode ("oauth" vs "api_key") so non-OAuth API-mode sessions
+  // (e.g. OMP/DSH running on API keys) show consumption instead of hijacking unrelated CLI OAuth bars (Issue #47).
+  const normHarness = (harnessId(agent.harness) ?? agent.harness ?? "").trim().toLowerCase();
+  const hostSnapshot = getHostOAuthQuotas();
+  const matchesOwnHarness = (src?: string): boolean => {
+    const s = (src ?? "").trim().toLowerCase();
+    if (!s || !normHarness) return false;
+    if (s === normHarness) return true;
+    if ((normHarness === "claude-code" || normHarness === "claude") && s === "claude") return true;
+    if ((normHarness === "antigravity" || normHarness === "agy") && (s === "agy" || s === "antigravity")) return true;
+    if ((normHarness === "omp" || normHarness === "pi") && (s === "omp" || s === "pi")) return true;
+    return false;
+  };
+  const hasOwnOAuth =
+    quotas.some((b) => matchesOwnHarness(b.source)) ||
+    (hostSnapshot.accounts ?? []).some((a) => matchesOwnHarness(a.source));
+  const authMode: "oauth" | "api_key" = hasOwnOAuth ? "oauth" : "api_key";
+
   return {
     harness: agent.harness,
     ...(effectiveKey ? { sessionKey: effectiveKey } : {}),
     ...(resolvedModel ? { model: resolvedModel } : {}),
+    authMode,
     session,
     models: detail?.models ?? [],
     day24h: pickHarnessWindow(w24, agent.harness),

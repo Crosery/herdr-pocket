@@ -2774,6 +2774,8 @@ export interface AgentUsageReport {
   harness: string;
   sessionKey?: string;
   model?: string;
+  /** Detected authentication mode for this harness (`"oauth"` subscription vs `"api_key"` consumption). */
+  authMode?: "oauth" | "api_key";
   session: {
     turns: number;
     steps: number;

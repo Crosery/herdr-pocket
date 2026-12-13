@@ -78,11 +78,26 @@ import {
   overlayStore,
   useToast,
 } from "../components/PocketUI";
-import { buildSwarmHiveOverview } from "@herdr-pocket/protocol";
 import { ChatTurnRail, extractChatTurnRailItems } from "../components/ChatTurnRail";
-import { ChatSwarmHiveBar } from "../components/harnesses/SwarmHiveVisuals";
+import {
+  POCKET_SELECT_SUBAGENT_EVENT,
+  setSwarmSubsSnapshot,
+  type PocketSelectSubagentDetail,
+} from "../components/harnesses/swarmSubsStore";
+import {
+  AUTO_RESUME_MAX_RETRIES,
+  AUTO_RESUME_PROMPT,
+  autoResumeStore,
+  computeAutoResumeDelayMs,
+  detectAutoResumeCandidate,
+  setAgentAutoResumeEnabled,
+} from "../lib/autoResume";
 import { useClientConfig } from "../lib/config";
-import { PeerReturn } from "../components/PeerMessageRow";
+import {
+  POCKET_PEER_CARD_TOGGLE_EVENT,
+  PeerReturn,
+  type PocketPeerCardToggleDetail,
+} from "../components/PeerMessageRow";
 import { AgentUsageCard, type UsageAnchorRect } from "../components/AgentUsageCard";
 import { getAgentUsageSnapshot, setAgentUsageSnapshot, useAgentUsageSnapshot } from "../lib/agentUsageStore";
 import { BtwSideDrawer, executeAgentBtw, type BtwTurn } from "../components/BtwSideDrawer";
@@ -969,7 +984,37 @@ export const AgentDetailPanel = memo(function AgentDetailPanel({
   const [atBottom, setAtBottom] = useState(true);
   const clientCfg = useClientConfig();
   const turnRailEnabled = clientCfg.experimental?.chatTurnRail !== false;
-  const swarmHiveEnabled = clientCfg.experimental?.swarmHiveView !== false;
+  const autoResumeEnabled = autoResumeStore.use((s) => s.byAgent[agent.key] === true);
+  const [autoResumePending, setAutoResumePending] = useState<{
+    errorId: string;
+    summary: string;
+    attempt: number;
+    remainSec: number;
+  } | null>(null);
+  const autoResumeHandledErrorIdRef = useRef<string | null>(null);
+  const autoResumeStreakRef = useRef<number>(0);
+  const autoResumeTimerRef = useRef<number | null>(null);
+  const autoResumeTickRef = useRef<number | null>(null);
+
+  const cancelPendingAutoResume = useCallback(() => {
+    if (autoResumeTimerRef.current !== null) {
+      window.clearTimeout(autoResumeTimerRef.current);
+      autoResumeTimerRef.current = null;
+    }
+    if (autoResumeTickRef.current !== null) {
+      window.clearInterval(autoResumeTickRef.current);
+      autoResumeTickRef.current = null;
+    }
+    setAutoResumePending(null);
+  }, []);
+
+  useEffect(() => {
+    autoResumeHandledErrorIdRef.current = null;
+    autoResumeStreakRef.current = 0;
+    cancelPendingAutoResume();
+  }, [agent.key, cancelPendingAutoResume]);
+
+  useEffect(() => () => cancelPendingAutoResume(), [cancelPendingAutoResume]);
   const [choiceLines, setChoiceLines] = useState<string[]>([]);
   const [choiceRefreshNonce, setChoiceRefreshNonce] = useState(0);
   const [dismissedAskCallId, setDismissedAskCallId] = useState<string | null>(null);
@@ -2804,6 +2849,24 @@ export const AgentDetailPanel = memo(function AgentDetailPanel({
 
   const knownSubCount = Math.max(agent.subagents ?? 0, subs.length);
   useEffect(() => {
+    if (subs.length > 0) setSwarmSubsSnapshot(agent.key, subs);
+  }, [agent.key, subs]);
+
+  useEffect(() => {
+    if (typeof window === "undefined") return;
+    const onSelectFromSidebar = (ev: Event) => {
+      const detail = (ev as CustomEvent<PocketSelectSubagentDetail>).detail;
+      if (!detail || detail.agentKey !== agent.key || !detail.sub) return;
+      if (detail.aside) {
+        openSubAsideView(detail.sub, []);
+      } else {
+        selectSubInPlace(detail.sub, []);
+      }
+    };
+    window.addEventListener(POCKET_SELECT_SUBAGENT_EVENT, onSelectFromSidebar);
+    return () => window.removeEventListener(POCKET_SELECT_SUBAGENT_EVENT, onSelectFromSidebar);
+  }, [agent.key, openSubAsideView, selectSubInPlace]);
+  useEffect(() => {
     if (!embedded || !onSubHeadChange) return;
     if (knownSubCount === 0 && subTrail.length === 0) {
       onSubHeadChange(null);
@@ -3022,7 +3085,31 @@ export const AgentDetailPanel = memo(function AgentDetailPanel({
     prevScrollTopRef.current = el.scrollTop;
   }, []);
 
+  const peerExpandAnchorRef = useRef<{ rowId: string; locked: boolean } | null>(null);
+
+  useEffect(() => {
+    const el = chatScrollRef.current;
+    if (!el) return;
+    const onPeerCardToggle = (ev: Event) => {
+      const detail = (ev as CustomEvent<PocketPeerCardToggleDetail>).detail;
+      // Release stick-to-bottom SYNCHRONOUSLY before DOM expansion/collapse so ResizeObserver,
+      // useLayoutEffect, and pinned_bottom_drift never yank focus away from the HRP card.
+      stickRef.current = false;
+      historyInputRef.current = true;
+      smoothScrollUntilRef.current = 0;
+      setAtBottom(false);
+      if (detail?.expanding) {
+        peerExpandAnchorRef.current = { rowId: detail.rowId ?? "", locked: true };
+      } else {
+        peerExpandAnchorRef.current = null;
+      }
+    };
+    el.addEventListener(POCKET_PEER_CARD_TOGGLE_EVENT, onPeerCardToggle);
+    return () => el.removeEventListener(POCKET_PEER_CARD_TOGGLE_EVENT, onPeerCardToggle);
+  }, [activeMode, chatVisited, visible]);
+
   const scrollToBottom = useCallback((smooth = false) => {
+    peerExpandAnchorRef.current = null;
     stickRef.current = true;
     readingAnchorRef.current = null;
     historyInputRef.current = false;
@@ -3283,6 +3370,12 @@ export const AgentDetailPanel = memo(function AgentDetailPanel({
     const top = el.scrollTop;
     const prevTop = prevScrollTopRef.current;
     prevScrollTopRef.current = top;
+    if (peerExpandAnchorRef.current?.locked) {
+      stickRef.current = false;
+      syncReadingPosition(el, true);
+      setAtBottom(false);
+      return;
+    }
     const verdict = reconcilePinnedChatScroll({
       prevStickToBottom: stickRef.current,
       prevScrollTop: prevTop,
@@ -3967,7 +4060,8 @@ export const AgentDetailPanel = memo(function AgentDetailPanel({
     return { handled: false, text: normalized };
   };
 
-  const submitComposer = (overrideText?: string) => {
+      const submitComposer = (overrideText?: string) => {
+    cancelPendingAutoResume();
     const isOverride = overrideText !== undefined;
     const initialRaw = (overrideText ?? readComposerFullText()).trim();
     const staged = isOverride ? [] : attachments;
@@ -4051,6 +4145,61 @@ export const AgentDetailPanel = memo(function AgentDetailPanel({
     requestAnimationFrame(() => scrollToBottom(false));
   };
   submitComposerRef.current = submitComposer;
+
+  // Dynamic Auto-Resume on recoverable transient errors (429 / 5xx / network / stream drop).
+  useEffect(() => {
+    if (!autoResumeEnabled || agent.isShell || activeSub || !visible) {
+      cancelPendingAutoResume();
+      return;
+    }
+    if (agent.status === "working" || agent.status === "blocked" || isTurnBusy) {
+      cancelPendingAutoResume();
+      return;
+    }
+    const candidate = detectAutoResumeCandidate(displayedEvents, autoResumeHandledErrorIdRef.current);
+    if (!candidate) {
+      if (agent.status === "done" || agent.status === "idle") {
+        autoResumeStreakRef.current = 0;
+      }
+      return;
+    }
+    if (autoResumePending?.errorId === candidate.errorId) return;
+    if (autoResumeStreakRef.current >= AUTO_RESUME_MAX_RETRIES) return;
+
+    const attempt = autoResumeStreakRef.current + 1;
+    const delayMs = computeAutoResumeDelayMs(autoResumeStreakRef.current);
+    const deadline = Date.now() + delayMs;
+    setAutoResumePending({
+      errorId: candidate.errorId,
+      summary: candidate.summary,
+      attempt,
+      remainSec: Math.max(1, Math.ceil(delayMs / 1000)),
+    });
+
+    if (autoResumeTickRef.current !== null) window.clearInterval(autoResumeTickRef.current);
+    autoResumeTickRef.current = window.setInterval(() => {
+      const left = Math.max(0, Math.ceil((deadline - Date.now()) / 1000));
+      setAutoResumePending((prev) => (prev && prev.errorId === candidate.errorId ? { ...prev, remainSec: left } : prev));
+    }, 500);
+
+    if (autoResumeTimerRef.current !== null) window.clearTimeout(autoResumeTimerRef.current);
+    autoResumeTimerRef.current = window.setTimeout(() => {
+      autoResumeHandledErrorIdRef.current = candidate.errorId;
+      autoResumeStreakRef.current = attempt;
+      cancelPendingAutoResume();
+      submitComposerRef.current(AUTO_RESUME_PROMPT);
+    }, delayMs);
+  }, [
+    activeSub,
+    agent.isShell,
+    agent.status,
+    autoResumeEnabled,
+    autoResumePending?.errorId,
+    cancelPendingAutoResume,
+    displayedEvents,
+    isTurnBusy,
+    visible,
+  ]);
 
   const steerComposer = () => {
     const initialRaw = readComposerFullText().trim();
@@ -5322,28 +5471,6 @@ export const AgentDetailPanel = memo(function AgentDetailPanel({
         </div>
       ) : null}
       <PeerReturn agentKey={agent.key} />
-      {(() => {
-        if (!swarmHiveEnabled || activeSub || isPlainShellChat) return null;
-        const hiveOverview = buildSwarmHiveOverview(agent.harness, subs, Math.max(subs.length, agent.subagents ?? 0));
-        if (!hiveOverview.isSwarmHive || hiveOverview.totalCount <= 0) return null;
-        return (
-          <ChatSwarmHiveBar
-            overview={hiveOverview}
-            items={subs}
-            onSelectWorker={(w) => selectSubInPlace(w, [])}
-            onOpenWorkerAside={(w) => openSubagentAside(agent.key, w, [w])}
-            onOpenInspector={() => {
-              if (typeof window !== "undefined") {
-                window.dispatchEvent(
-                  new CustomEvent("pocket:open-runtime-inspector", {
-                    detail: { agentKey: agent.key, tab: "subs" },
-                  }),
-                );
-              }
-            }}
-          />
-        );
-      })()}
       <div
         className={`chat-scroll-wrap${
           turnRailEnabled && !activeSub && !isPlainShellChat && extractChatTurnRailItems(foldedRows).length >= 2
@@ -5365,11 +5492,25 @@ export const AgentDetailPanel = memo(function AgentDetailPanel({
           ref={chatScrollRef}
           className="chat-scroll agent-chat"
           onScroll={onChatScroll}
-          onPointerMove={(e) => { if (e.buttons) historyInputRef.current = true; }}
-          onTouchMove={() => { historyInputRef.current = true; }}
-          onKeyDown={(e) => { historyInputRef.current = ["ArrowUp", "PageUp", "Home"].includes(e.key); }}
+          onPointerMove={(e) => {
+            if (e.buttons) {
+              historyInputRef.current = true;
+              peerExpandAnchorRef.current = null;
+            }
+          }}
+          onTouchMove={() => {
+            historyInputRef.current = true;
+            peerExpandAnchorRef.current = null;
+          }}
+          onKeyDown={(e) => {
+            historyInputRef.current = ["ArrowUp", "PageUp", "Home"].includes(e.key);
+            if (["ArrowDown", "PageDown", "End", "ArrowUp", "PageUp", "Home"].includes(e.key)) {
+              peerExpandAnchorRef.current = null;
+            }
+          }}
           onWheel={(e) => {
             historyInputRef.current = e.deltaY < 0;
+            if (e.deltaY > 0) peerExpandAnchorRef.current = null;
             const el = chatScrollRef.current;
             if (e.deltaY < 0) {
               userWheelUpUntilRef.current = Date.now() + CHAT_USER_WHEEL_UP_GRACE_MS;
@@ -5885,6 +6026,39 @@ export const AgentDetailPanel = memo(function AgentDetailPanel({
         />
       ) : (
         <div ref={composerShellRef} className="t3-composer-shell">
+        {autoResumePending ? (
+          <div className="auto-resume-banner" data-testid="auto-resume-banner" role="status">
+            <span className="auto-resume-banner-copy truncate">
+              <RefreshCw size={12} className="spin" aria-hidden="true" />
+              <span className="truncate">
+                检测到临时错误（{autoResumePending.summary}），{autoResumePending.remainSec}s 后自动续跑（{autoResumePending.attempt}/{AUTO_RESUME_MAX_RETRIES}）
+              </span>
+            </span>
+            <span className="auto-resume-banner-actions">
+              <button
+                type="button"
+                className="auto-resume-act-btn"
+                onClick={() => {
+                  autoResumeHandledErrorIdRef.current = autoResumePending.errorId;
+                  cancelPendingAutoResume();
+                  submitComposerRef.current(AUTO_RESUME_PROMPT);
+                }}
+              >
+                立即续跑
+              </button>
+              <button
+                type="button"
+                className="auto-resume-act-btn"
+                onClick={() => {
+                  autoResumeHandledErrorIdRef.current = autoResumePending.errorId;
+                  cancelPendingAutoResume();
+                }}
+              >
+                取消
+              </button>
+            </span>
+          </div>
+        ) : null}
         {!isPlainShellChat ? (
           <ChatRuntimePinBar
             agent={agent}
@@ -6522,57 +6696,73 @@ export const AgentDetailPanel = memo(function AgentDetailPanel({
               </button>
               {!agent.isShell && (agent.source === "hc" || agent.source === "herdr") ? (
                 <>
-                  <PocketTooltip label={modelMeta.currentModel || agent.model || `切换模型 · ${shortcutText("openModelPicker")}`}>
-                    <button
-                      ref={modelBtnRef}
-                      type="button"
-                      aria-haspopup="listbox"
-                      aria-expanded={modelMenuMode === "model"}
-                      className={`composer-model-btn has-hint${modelMenuMode === "model" ? " open" : ""}`}
-                      aria-label={modelMeta.currentModel || agent.model || "切换模型"}
-                      onClick={() => {
-                        setSlashDismissedFor(text);
-                        setModelMenuOmpTab("session");
-                        setModelMenuMode((v) => (v === "model" ? null : "model"));
-                      }}
-                    >
-                      <ModelBrandIcon model={modelMeta.currentModel || agent.model} size={13} />
-                      <span className="truncate mono">{(modelMeta.currentModel || agent.model) ? (modelMeta.currentModel || agent.model)!.split("/").pop() : "切换模型"}</span>
-                      <ChevronDown size={11} />
-                      {focused ? <SpatialHint shortcut="openModelPicker" corner="top" /> : null}
-                    </button>
-                  </PocketTooltip>
-                  {effectiveThinkingLevels.length > 0 ? (() => {
-                    const displayThinking = modelMeta.currentThinking;
-                    return (
+                  <div className="composer-model-combo" data-testid="composer-model-combo">
+                    <PocketTooltip label={modelMeta.currentModel || agent.model || `切换模型 · ${shortcutText("openModelPicker")}`}>
                       <button
-                        ref={effortBtnRef}
+                        ref={modelBtnRef}
                         type="button"
                         aria-haspopup="listbox"
-                        aria-expanded={modelMenuMode === "thinking"}
-                        className={`composer-model-btn composer-effort-btn has-hint${modelMenuMode === "thinking" ? " open" : ""}`}
-                        title={displayThinking ? `思考等级：${formatEffortLabel(displayThinking)}（点击切换 · ${shortcutText("openThinkingPicker")}）` : `切换思考等级（${shortcutText("openThinkingPicker")}）`}
+                        aria-expanded={modelMenuMode === "model"}
+                        className={`composer-model-btn has-hint${modelMenuMode === "model" ? " open" : ""}`}
+                        aria-label={modelMeta.currentModel || agent.model || "切换模型"}
                         onClick={() => {
                           setSlashDismissedFor(text);
-                          setModelMenuMode((v) => (v === "thinking" ? null : "thinking"));
+                          setModelMenuOmpTab("session");
+                          setModelMenuMode((v) => (v === "model" ? null : "model"));
                         }}
                       >
-                        <Brain size={13} />
-                        <span className="truncate">
-                          {displayThinking ? (
-                            <>
-                              <span className="composer-effort-prefix">思考 · </span>
-                              {formatEffortLabel(displayThinking, true)}
-                            </>
-                          ) : (
-                            "思考等级"
-                          )}
-                        </span>
-                        <ChevronDown size={11} />
-                        {focused ? <SpatialHint shortcut="openThinkingPicker" corner="top" /> : null}
+                        <ModelBrandIcon model={modelMeta.currentModel || agent.model} size={13} />
+                        <span className="truncate mono">{(modelMeta.currentModel || agent.model) ? (modelMeta.currentModel || agent.model)!.split("/").pop() : "切换模型"}</span>
+                        {effectiveThinkingLevels.length === 0 ? <ChevronDown size={11} /> : null}
+                        {focused ? <SpatialHint shortcut="openModelPicker" corner="top" /> : null}
                       </button>
-                    );
-                  })() : null}
+                    </PocketTooltip>
+                    {effectiveThinkingLevels.length > 0 ? (() => {
+                      const displayThinking = modelMeta.currentThinking;
+                      return (
+                        <button
+                          ref={effortBtnRef}
+                          type="button"
+                          aria-haspopup="listbox"
+                          aria-expanded={modelMenuMode === "thinking"}
+                          className={`composer-model-btn composer-effort-btn has-hint${modelMenuMode === "thinking" ? " open" : ""}`}
+                          title={displayThinking ? `思考等级：${formatEffortLabel(displayThinking)}（点击切换 · ${shortcutText("openThinkingPicker")}）` : `切换思考等级（${shortcutText("openThinkingPicker")}）`}
+                          onClick={() => {
+                            setSlashDismissedFor(text);
+                            setModelMenuMode((v) => (v === "thinking" ? null : "thinking"));
+                          }}
+                        >
+                          <span className="truncate">
+                            {displayThinking ? formatEffortLabel(displayThinking, true) : "思考"}
+                          </span>
+                          <ChevronDown size={10.5} />
+                          {focused ? <SpatialHint shortcut="openThinkingPicker" corner="top" /> : null}
+                        </button>
+                      );
+                    })() : null}
+                  </div>
+                  {!activeSub ? (
+                    <button
+                      type="button"
+                      className={`composer-auto-resume-btn${autoResumeEnabled ? " is-on" : ""}`}
+                      data-testid="composer-auto-resume-btn"
+                      aria-pressed={autoResumeEnabled}
+                      title={
+                        autoResumeEnabled
+                          ? "自动续跑已开启：遇到 429/5xx/断流等临时错误时自动退避续跑（最多 3 次）"
+                          : "点击动态开启自动续跑：遇到临时错误中断后自动续跑"
+                      }
+                      onClick={() => {
+                        const next = !autoResumeEnabled;
+                        setAgentAutoResumeEnabled(agent.key, next);
+                        if (!next) cancelPendingAutoResume();
+                        toast(next ? "已开启自动续跑（临时错误自动恢复）" : "已关闭自动续跑");
+                      }}
+                    >
+                      <RefreshCw size={11.5} aria-hidden="true" />
+                      <span>自动续跑</span>
+                    </button>
+                  ) : null}
                 </>
               ) : null}
             </div>

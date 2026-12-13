@@ -5693,3 +5693,153 @@ html[data-app-focused="false"] .v3-chord-sheet,
   flex: none;
   max-width: 120px;
 }
+
+/* Precision Bottom-Right Status Telemetry Strip & Floating Frosted Hover Cards */
+.v3-rt-strip {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  min-width: 0;
+}
+
+.v3-rt-anchor {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+}
+
+.v3-rt-pill {
+  gap: 5px;
+  padding: 0 7px;
+  height: 22px;
+  border-radius: 999px;
+  font-size: calc(11px * var(--ts, 1));
+  color: var(--muted);
+  border: 1px solid color-mix(in srgb, var(--divider) 72%, transparent);
+  background: color-mix(in srgb, var(--surface-2) 65%, transparent);
+  white-space: nowrap;
+}
+
+.v3-rt-pill:hover {
+  color: var(--ink);
+  border-color: var(--divider);
+  background: var(--surface-2);
+}
+
+.v3-rt-pill.is-spend {
+  color: var(--ink);
+}
+
+.v3-rt-pill.is-fleet.is-working {
+  border-color: color-mix(in srgb, var(--mint-text) 34%, var(--divider));
+  color: var(--ink);
+}
+
+.v3-rt-ctx.is-warn { color: var(--warn-text); font-weight: 700; }
+.v3-rt-ctx.is-bad { color: var(--blush-text); font-weight: 700; }
+
+.v3-rt-cost {
+  color: var(--accent-text);
+  font-weight: 650;
+}
+
+.v3-rt-dot {
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: var(--faint);
+  flex: none;
+}
+
+.v3-rt-dot.is-live {
+  background: var(--mint-text);
+  box-shadow: 0 0 0 2px color-mix(in srgb, var(--mint-text) 24%, transparent);
+}
+
+.v3-rt-hover-card {
+  position: fixed;
+  width: 248px;
+  padding: 10px 12px;
+  border-radius: 11px;
+  border: 1px solid var(--divider);
+  background: var(--glass-strong, var(--surface));
+  backdrop-filter: blur(16px);
+  box-shadow: var(--shadow);
+  pointer-events: none;
+  z-index: 95;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.v3-rt-card-head {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  font-size: calc(11.5px * var(--ts, 1));
+  font-weight: 700;
+  color: var(--ink);
+  min-width: 0;
+}
+
+.v3-rt-card-sub {
+  font-size: calc(10.5px * var(--ts, 1));
+  color: var(--muted);
+}
+
+.v3-rt-card-rows {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.v3-rt-card-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  font-size: calc(11px * var(--ts, 1));
+  color: var(--muted);
+  min-width: 0;
+}
+
+.v3-rt-card-row > b {
+  color: var(--ink);
+  font-weight: 650;
+  flex: none;
+}
+
+.v3-rt-card-row > b.is-ok { color: var(--mint-text); }
+.v3-rt-card-row > b.is-off { color: var(--faint); }
+
+.v3-rt-row-ic {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  min-width: 0;
+  flex: 1 1 auto;
+}
+
+.v3-rt-card-sep {
+  height: 1px;
+  background: var(--divider);
+  margin: 1px 0;
+}
+
+.v3-rt-state-tag.is-live {
+  font-size: calc(10px * var(--ts, 1));
+  font-weight: 650;
+  padding: 0 5px;
+  border-radius: 999px;
+  background: var(--mint-soft);
+  color: var(--mint-text);
+  flex: none;
+}
+
+@media (max-width: 1120px) {
+  .v3-rt-pill.is-spend { display: none; }
+}
+
+@media (max-width: 920px) {
+  .v3-rt-strip { display: none; }
+}

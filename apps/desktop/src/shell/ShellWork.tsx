@@ -29,6 +29,7 @@ import {
 } from "../components/SessionRecoveryModal";
 import { PortalViewerModal } from "../components/PortalViewerModal";
 import { StatusQuotaStrip } from "../components/StatusQuotaStrip";
+import { StatusRightTelemetry } from "../components/StatusRightTelemetry";
 import type { HostQuotaTarget } from "../lib/hostQuotasStore";
 import {
   SubagentComposerBar,
@@ -38,7 +39,7 @@ import {
 } from "../components/SubagentNav";
 import { prettyHotkey } from "../components/VoiceInput";
 import { AgentDetailPanel, type SubagentHeadInfo } from "../views/AgentsView";
-import { useAgentInlineQuota } from "../lib/agentUsageStore";
+import { useAgentInlineQuota, useAgentUsageSnapshot } from "../lib/agentUsageStore";
 import { FileTree, FileViewer, WebPane, matchesDeletedFilePath, type FileViewerHeadState } from "../views/WorkbenchView";
 import { assistantStore, loadAssistant } from "../lib/assistant";
 import {
@@ -4961,6 +4962,8 @@ export const ShellStatus = memo(function ShellStatus({ onConnectRelay }: { onCon
     }
     return count;
   }, [attentionDismissSeq, blockedKeysSig]);
+  const focusedAgentKeyFromSig = focusedAgentSig ? focusedAgentSig.split("\u0002")[0] || undefined : undefined;
+  const focusedUsageReport = useAgentUsageSnapshot(focusedAgentKeyFromSig);
   const focusedQuotaAgent = useMemo<FocusedQuotaAgentContext | null>(() => {
     if (!focusedAgentSig) return null;
     const [key = "", harness = "", model = "", deviceId = "", isShellFlag = "0", costRaw = ""] = focusedAgentSig.split("\u0002");
@@ -4973,8 +4976,9 @@ export const ShellStatus = memo(function ShellStatus({ onConnectRelay }: { onCon
       ...(deviceId ? { deviceId } : {}),
       isShell: isShellFlag === "1",
       ...(Number.isFinite(parsedCost) && parsedCost > 0 ? { costUsd: parsedCost } : {}),
+      ...(focusedUsageReport?.authMode ? { authMode: focusedUsageReport.authMode } : {}),
     };
-  }, [focusedAgentSig]);
+  }, [focusedAgentSig, focusedUsageReport?.authMode]);
   const effectiveQuotaHostId = hostId || localHostId || undefined;
   const onlineHostsSig = liveStore.use((s) =>
     Object.values(s.devices)
@@ -5237,6 +5241,7 @@ export const ShellStatus = memo(function ShellStatus({ onConnectRelay }: { onCon
       <StatusQuotaStrip hostId={effectiveQuotaHostId} hosts={onlineQuotaHosts} focusedAgent={focusedQuotaAgent} />
 
       <div className="v3-status-right">
+        <StatusRightTelemetry hosts={onlineQuotaHosts} focusedAgentKey={focusedQuotaAgent?.key} />
         <UpdateStatusSegment />
         <div className="voice-wake-anchor">
           <button

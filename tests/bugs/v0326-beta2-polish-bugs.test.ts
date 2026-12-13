@@ -312,8 +312,11 @@ describe("V326-BETA2-CHROME: TurnRail v2, Copy+Rewind, 4 Experimental Switches &
       await waitFor(`Boolean(document.querySelector('.v3-pane.is-focused .chat-scroll'))`, "focused chat-scroll container");
       await waitFor(`document.querySelectorAll('.v3-pane.is-focused .chat-turn-tick').length >= 3`, "clickable turn rail ticks");
       await waitFor(`document.querySelectorAll('.v3-pane.is-focused .peer-row').length >= 1`, "left peer bubble from <hc> envelope");
-      await waitFor(`Boolean(document.querySelector('.v3-pane.is-focused [data-testid="chat-swarm-hive-bar"]'))`, "inline Antigravity Swarm Hive bar");
-      await waitFor(`document.querySelectorAll('.v3-pane.is-focused [data-testid="chat-swarm-hive-worker"]').length >= 3`, "Swarm Hive worker pills");
+      // Per explicit UX feedback (image-12.png), Antigravity Swarm renders as a clean list-native tree in the sidebar
+      // and unified roster in the inspector — NEVER an ugly yellow top-of-chat banner strip.
+      const hasLegacyYellowBar = await evalVal<boolean>(`Boolean(document.querySelector('.v3-pane.is-focused [data-testid="chat-swarm-hive-bar"]'))`);
+      assert.equal(hasLegacyYellowBar, false, "top-of-chat yellow Swarm bar must NOT exist");
+      await waitFor(`Boolean(document.querySelector('[data-testid="sidebar-swarm-toggle"]'))`, "list-native Sidebar Swarm toggle");
 
       // Verify raw `<hc` tag never leaked into rendered chat text
       const hasRawHcTag = await evalVal<boolean>(`(document.querySelector('.v3-pane.is-focused .chat-scroll')?.textContent || '').includes('<hc ')`);

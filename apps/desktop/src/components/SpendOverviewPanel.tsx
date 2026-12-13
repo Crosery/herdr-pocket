@@ -1,6 +1,9 @@
 import { memo, useMemo, useState } from "react";
+import { FolderGit2 } from "lucide-react";
 import type { HostUsageWindow, UsageRow } from "@herdr-pocket/protocol";
 import type { AggregatedHostUsage } from "../lib/hostUsageStore";
+import { VendorIcon } from "./MascotAndVendor";
+import { ModelBrandIcon } from "./ModelBrandIcon";
 
 type SpendDimension = "project" | "harness" | "model";
 
@@ -16,7 +19,7 @@ const DIMENSION_TABS: readonly { id: SpendDimension; label: string }[] = [
   { id: "model", label: "模型" },
 ];
 
-/** Curated harmonious Pocket palette indices for segmented bars & project tiles. */
+/** Curated harmonious Pocket palette slots for segmented bars & project tiles. */
 const PALETTE_SLOTS = 6;
 /** Compact heat-grid cell count in popover vs settings view. */
 const COMPACT_HEAT_CELLS = 14;
@@ -25,8 +28,11 @@ const FULL_HEAT_CELLS = 28;
 const COMPACT_MAX_TILES = 4;
 const FULL_MAX_TILES = 8;
 
+const WEEKDAY_CN = ["周日", "周一", "周二", "周三", "周四", "周五", "周六"] as const;
+
 export function formatSpendUsd(cost: number): string {
   if (!Number.isFinite(cost) || cost <= 0) return "$0.00";
+  if (cost >= 1000) return `$${Math.round(cost).toLocaleString("en-US")}`;
   if (cost >= 100) return `$${cost.toFixed(0)}`;
   if (cost >= 10) return `$${cost.toFixed(1)}`;
   if (cost >= 0.01) return `$${cost.toFixed(2)}`;
@@ -41,9 +47,12 @@ function formatCompactTokens(n: number): string {
   return String(Math.round(n));
 }
 
-function formatDayShort(key: string): string {
+function formatDayLabel(key: string): string {
   const m = /^(\d{4})-(\d{2})-(\d{2})$/.exec(key.trim());
-  return m ? `${Number(m[2])}/${Number(m[3])}` : key;
+  if (!m) return key;
+  const dt = new Date(Number(m[1]), Number(m[2]) - 1, Number(m[3]));
+  const wd = WEEKDAY_CN[dt.getDay()] ?? "";
+  return `${Number(m[2])}月${Number(m[3])}日${wd ? ` ${wd}` : ""}`;
 }
 
 function heatLevel(cost: number, maxCost: number): 0 | 1 | 2 | 3 | 4 {
@@ -73,6 +82,40 @@ function normalizeDisplayName(raw: string, dim: SpendDimension): string {
   return clean;
 }
 
+function renderDimensionIcon(row: UsageRow, dim: SpendDimension, slotIdx: number) {
+  if (dim === "harness") {
+    return (
+      <span className="spend-tile-ic is-brand" aria-hidden="true">
+        <VendorIcon harness={row.key} isShell={false} size={14} />
+      </span>
+    );
+  }
+  if (dim === "model") {
+    return (
+      <span className="spend-tile-ic is-brand" aria-hidden="true">
+        <ModelBrandIcon model={row.key} label={row.label} size={14} />
+      </span>
+    );
+  }
+  return (
+    <span className={`spend-tile-ic slot-${slotIdx % PALETTE_SLOTS}`} aria-hidden="true">
+      <FolderGit2 size={12.5} />
+    </span>
+  );
+}
+
+interface FloatingHoverDetail {
+  title: string;
+  cost: string;
+  sessions: number;
+  input: number;
+  output: number;
+  cacheRead: number;
+  sharePct?: number;
+  /** Horizontal alignment percentage (0..100) for clamping the floating hover card above the cell. */
+  anchorPct: number;
+}
+
 export interface SpendOverviewPanelProps {
   usage: AggregatedHostUsage;
   window: HostUsageWindow;
@@ -87,8 +130,8 @@ export interface SpendOverviewPanelProps {
  * Herdr Pocket bespoke API Spend & Project Matrix panel.
  * Strictly separated from time-windowed OAuth subscriptions:
  * - Minimalist tabular hero spend figure + micro token counter
- * - Subtle rose-coral daily heat-grid with hover readout
- * - Sleek segmented proportion bar + 2-column project/tool/model micro-tiles
+ * - Refined jewel-scale daily micro-square heat-grid with a real floating frosted-glass hover card
+ * - Sleek segmented proportion bar + icon-equipped 2-column project/tool/model micro-tiles
  */
 export const SpendOverviewPanel = memo(function SpendOverviewPanel({
   usage,
@@ -98,7 +141,8 @@ export const SpendOverviewPanel = memo(function SpendOverviewPanel({
   compact = false,
 }: SpendOverviewPanelProps) {
   const [dimension, setDimension] = useState<SpendDimension>("project");
-  const [hoveredDay, setHoveredDay] = useState<UsageRow | null>(null);
+  const [hoveredDay, setHoveredDay] = useState<{ row: UsageRow; anchorPct: number } | null>(null);
+  const [hoveredEntity, setHoveredEntity] = useState<FloatingHoverDetail | null>(null);
 
   const totalCost = usage.available ? usage.total.costUsd : fallbackCostUsd;
   const totalTokens = usage.available ? usage.total.input + usage.total.output : 0;
@@ -124,7 +168,7 @@ export const SpendOverviewPanel = memo(function SpendOverviewPanel({
     return { list, maxCost };
   }, [compact, usage.byDay]);
 
-  const activeDay = hoveredDay ?? heatCells.list.at(-1) ?? null;
+  const latestDay = heatCells.list.at(-1) ?? null;
 
   return (
     <div
@@ -163,44 +207,82 @@ export const SpendOverviewPanel = memo(function SpendOverviewPanel({
         </div>
       </div>
 
-      {/* Tactile daily heat-grid */}
+      {/* Tactile jewel-scale daily heat-grid with real floating hover card */}
       {heatCells.list.length > 0 ? (
-        <div className="spend-heat-block" data-testid="spend-heat-grid">
+        <div
+          className="spend-heat-block"
+          data-testid="spend-heat-grid"
+          onMouseLeave={() => setHoveredDay(null)}
+        >
           <div className="spend-heat-bar">
-            <span className="spend-heat-title">每日分布</span>
-            {activeDay ? (
-              <span className="spend-heat-readout mono num">
-                {formatDayShort(activeDay.key)} · {formatSpendUsd(activeDay.costUsd)}
-                {activeDay.input + activeDay.output > 0
-                  ? ` · ${formatCompactTokens(activeDay.input + activeDay.output)}`
-                  : ""}
-              </span>
-            ) : null}
+            <span className="spend-heat-title">
+              每日分布{latestDay ? ` · 近日 ${formatSpendUsd(latestDay.costUsd)}` : ""}
+            </span>
+            <span className="spend-heat-legend" aria-hidden="true">
+              <span>少</span>
+              <i className="spend-leg-dot lv-0" />
+              <i className="spend-leg-dot lv-1" />
+              <i className="spend-leg-dot lv-2" />
+              <i className="spend-leg-dot lv-3" />
+              <i className="spend-leg-dot lv-4" />
+              <span>多</span>
+            </span>
           </div>
-          <div className="spend-heat-cells" role="list" aria-label="每日花费格子">
-            {heatCells.list.map((day) => {
-              const lvl = heatLevel(day.costUsd, heatCells.maxCost);
-              const isSelected = activeDay?.key === day.key;
-              return (
-                <button
-                  key={day.key}
-                  type="button"
-                  role="listitem"
-                  className={`spend-heat-cell lv-${lvl}${isSelected ? " is-active" : ""}`}
-                  title={`${day.key} · ${formatSpendUsd(day.costUsd)} · ${day.sessions} 会话`}
-                  aria-label={`${day.key} 花费 ${formatSpendUsd(day.costUsd)}`}
-                  onMouseEnter={() => setHoveredDay(day)}
-                  onFocus={() => setHoveredDay(day)}
-                />
-              );
-            })}
+
+          <div className="spend-heat-stage">
+            {hoveredDay ? (
+              <div
+                className="spend-hover-card"
+                role="tooltip"
+                data-testid="spend-hover-card"
+                style={{ left: `${Math.min(82, Math.max(18, hoveredDay.anchorPct))}%` }}
+              >
+                <div className="spend-hover-top">
+                  <span className="spend-hover-title">{formatDayLabel(hoveredDay.row.key)}</span>
+                  <span className="spend-hover-cost mono num">{formatSpendUsd(hoveredDay.row.costUsd)}</span>
+                </div>
+                <div className="spend-hover-meta mono num">
+                  <span>{hoveredDay.row.sessions} 会话</span>
+                  <span>入 {formatCompactTokens(hoveredDay.row.input)}</span>
+                  <span>出 {formatCompactTokens(hoveredDay.row.output)}</span>
+                  {hoveredDay.row.cacheRead > 0 ? (
+                    <span>缓存 {formatCompactTokens(hoveredDay.row.cacheRead)}</span>
+                  ) : null}
+                </div>
+              </div>
+            ) : null}
+
+            <div className="spend-heat-cells" role="list" aria-label="每日花费格子">
+              {heatCells.list.map((day, idx) => {
+                const lvl = heatLevel(day.costUsd, heatCells.maxCost);
+                const isHovered = hoveredDay?.row.key === day.key;
+                const colIdx = idx % 14;
+                const anchorPct = ((colIdx + 0.5) / Math.min(14, heatCells.list.length)) * 100;
+                return (
+                  <button
+                    key={day.key}
+                    type="button"
+                    role="listitem"
+                    className={`spend-heat-cell lv-${lvl}${isHovered ? " is-active" : ""}`}
+                    aria-label={`${formatDayLabel(day.key)} 花费 ${formatSpendUsd(day.costUsd)}`}
+                    onMouseEnter={() => setHoveredDay({ row: day, anchorPct })}
+                    onFocus={() => setHoveredDay({ row: day, anchorPct })}
+                    onBlur={() => setHoveredDay((cur) => (cur?.row.key === day.key ? null : cur))}
+                  />
+                );
+              })}
+            </div>
           </div>
         </div>
       ) : null}
 
-      {/* Proportional distribution bar + 2-col project/harness/model micro-grid */}
+      {/* Proportional distribution bar + icon-equipped 2-col project/harness/model micro-grid */}
       {visibleRows.length > 0 ? (
-        <div className="spend-dist-block" data-testid="spend-project-map">
+        <div
+          className="spend-dist-block"
+          data-testid="spend-project-map"
+          onMouseLeave={() => setHoveredEntity(null)}
+        >
           <div className="spend-dist-head">
             <div className="spend-dim-tabs" role="tablist" aria-label="花费维度">
               {DIMENSION_TABS.map((dim) => (
@@ -210,7 +292,10 @@ export const SpendOverviewPanel = memo(function SpendOverviewPanel({
                   role="tab"
                   aria-selected={dimension === dim.id}
                   className={`spend-dim-btn${dimension === dim.id ? " is-active" : ""}`}
-                  onClick={() => setDimension(dim.id)}
+                  onClick={() => {
+                    setDimension(dim.id);
+                    setHoveredEntity(null);
+                  }}
                 >
                   {dim.label}
                 </button>
@@ -219,33 +304,83 @@ export const SpendOverviewPanel = memo(function SpendOverviewPanel({
             <span className="spend-dist-count mono num">{activeRows.length} 项</span>
           </div>
 
-          <div className="spend-prop-bar" aria-hidden="true">
-            {visibleRows.map((row, i) => {
-              const pct = rowSum > 0 ? Math.max(3, (row.costUsd / rowSum) * 100) : 0;
-              return (
-                <span
-                  key={row.key}
-                  className={`spend-prop-seg slot-${i % PALETTE_SLOTS}`}
-                  style={{ width: `${pct}%` }}
-                  title={`${normalizeDisplayName(row.label, dimension)} · ${formatSpendUsd(row.costUsd)}`}
-                />
-              );
-            })}
+          <div className="spend-prop-stage">
+            {hoveredEntity ? (
+              <div
+                className="spend-hover-card is-entity"
+                role="tooltip"
+                data-testid="spend-entity-hover-card"
+                style={{ left: `${Math.min(82, Math.max(18, hoveredEntity.anchorPct))}%` }}
+              >
+                <div className="spend-hover-top">
+                  <span className="spend-hover-title truncate">{hoveredEntity.title}</span>
+                  <span className="spend-hover-cost mono num">
+                    {hoveredEntity.cost}
+                    {hoveredEntity.sharePct !== undefined ? ` · ${hoveredEntity.sharePct}%` : ""}
+                  </span>
+                </div>
+                <div className="spend-hover-meta mono num">
+                  <span>{hoveredEntity.sessions} 会话</span>
+                  <span>入 {formatCompactTokens(hoveredEntity.input)}</span>
+                  <span>出 {formatCompactTokens(hoveredEntity.output)}</span>
+                </div>
+              </div>
+            ) : null}
+
+            <div className="spend-prop-bar" aria-hidden="true">
+              {visibleRows.map((row, i) => {
+                const pct = rowSum > 0 ? Math.max(3, (row.costUsd / rowSum) * 100) : 0;
+                const sharePct = rowSum > 0 ? Math.round((row.costUsd / rowSum) * 100) : 0;
+                const name = normalizeDisplayName(row.label, dimension);
+                return (
+                  <span
+                    key={row.key}
+                    className={`spend-prop-seg slot-${i % PALETTE_SLOTS}`}
+                    style={{ width: `${pct}%` }}
+                    onMouseEnter={() =>
+                      setHoveredEntity({
+                        title: name,
+                        cost: formatSpendUsd(row.costUsd),
+                        sessions: row.sessions,
+                        input: row.input,
+                        output: row.output,
+                        cacheRead: row.cacheRead,
+                        sharePct,
+                        anchorPct: ((i + 0.5) / visibleRows.length) * 100,
+                      })
+                    }
+                  />
+                );
+              })}
+            </div>
           </div>
 
           <div className="spend-tile-grid">
             {visibleRows.map((row, i) => {
               const sharePct = rowSum > 0 ? Math.round((row.costUsd / rowSum) * 100) : 0;
               const name = normalizeDisplayName(row.label, dimension);
+              const colAnchor = i % 2 === 0 ? 28 : 72;
               return (
                 <div
                   key={row.key}
                   className="spend-tile"
-                  title={`${row.label} · ${formatSpendUsd(row.costUsd)} · ${row.sessions} 会话`}
+                  onMouseEnter={() =>
+                    setHoveredEntity({
+                      title: name,
+                      cost: formatSpendUsd(row.costUsd),
+                      sessions: row.sessions,
+                      input: row.input,
+                      output: row.output,
+                      cacheRead: row.cacheRead,
+                      sharePct,
+                      anchorPct: colAnchor,
+                    })
+                  }
                 >
                   <div className="spend-tile-top">
-                    <span className={`spend-dot slot-${i % PALETTE_SLOTS}`} aria-hidden="true" />
+                    {renderDimensionIcon(row, dimension, i)}
                     <span className="spend-tile-name truncate">{name}</span>
+                    <span className="spend-tile-share mono num">{sharePct}%</span>
                     <span className="spend-tile-cost mono num">{formatSpendUsd(row.costUsd)}</span>
                   </div>
                   <div className="spend-tile-bar">

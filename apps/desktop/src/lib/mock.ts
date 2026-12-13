@@ -288,12 +288,14 @@ const DEMO_EVENTS: Record<string, ConvEvent[]> = {
     { id: "e53", session: "omp:demo-5", ts: now - 1 * min, kind: "assistant_message", text: "已读取本地模型与角色映射：`default` 使用 `demo/mimo-v2.6-pro`，支持 `/switch` 会话切换与 `/model` 角色分配。" },
   ],
   "dev-mac/hc:t6": [
-    { id: "e61", session: "agy:demo-6", ts: now - 8 * min, kind: "user_message", text: "检查 gemini-4-neon-high、claude-opus-5-5-high、gpt-oss-120b-medium 的思考等级映射。" },
-    { id: "e62", session: "agy:demo-6", ts: now - 6 * min, kind: "assistant_message", text: "当前模型 `gemini-4-neon-high` 仅展示实际支持的 `low / medium / high / xhigh` 四档思考等级，已同步工蜂群配置。" },
-    { id: "e63", session: "agy:demo-6", ts: now - 4 * min, kind: "user_message", text: '<hc from="t2">请核对右侧轮次刻度导航与工蜂群顶部实时状态栏</hc>' },
-    { id: "e64", session: "agy:demo-6", ts: now - 3 * min, kind: "assistant_message", text: "已核对：右侧刻度线位于独立保留槽位（0 遮挡），顶部工蜂群栏与顶栏六边形入口实时同步 3 只工蜂状态。" },
+    { id: "e61", session: "agy:demo-6", ts: now - 10 * min, kind: "user_message", text: "检查 gemini-4-neon-high、claude-opus-5-5-high、gpt-oss-120b-medium 的思考等级映射。" },
+    { id: "e62", session: "agy:demo-6", ts: now - 9 * min, kind: "assistant_message", text: "当前模型 `gemini-4-neon-high` 仅展示实际支持的 `low / medium / high / xhigh` 四档思考等级，已同步工蜂群配置。\n\n以下为已校验的能力矩阵：\n- `gemini-4-neon-high`: low / medium / high / xhigh\n- `claude-opus-5-5-high`: medium / high / max\n- `gpt-oss-120b-medium`: low / medium / high" },
+    { id: "e62b", session: "agy:demo-6", ts: now - 7 * min, kind: "user_message", text: "顺便排查一下左下角状态栏与 API 花费视图的数据源隔离问题。" },
+    { id: "e62c", session: "agy:demo-6", ts: now - 6 * min, kind: "assistant_message", text: "已定位两处原因：\n1. Gemini CLI 凭据含 `refresh_token` 时短效 `access_token` 过期不应报已过期。\n2. `omp` / `pi` 等 API Key 模式会话不应跨源匹配其他 CLI 的 OAuth 账号，改由状态栏与详情卡直接展示本会话与今日花费。" },
+    { id: "e63", session: "agy:demo-6", ts: now - 4 * min, kind: "user_message", text: '<hc from="t2">[联调验收清单 · 完整回归报告]\n1. 右侧轮次刻度导航位于独立保留槽位（0 遮挡），鼠标悬浮显示单条丝滑预览卡片，点击立即定位。\n2. 工蜂群取消聊天顶部黄色横条，改为左侧 Agent 列表可展开蜂巢树 + 右上角统一工蜂名册，视觉更干净克制。\n3. 非 OAuth 的 API Key 实例不再误报 Gemini 过期，底部与右上角同步切换为 API 花费统计。\n4. 展开长 HRP 协作卡片时立即解除自动吸底并锚定卡片头部，避免流式输出导致窗口抖动或被拉到底部。\n5. 底部右下角新增焦点会话 CTX/花费、今日总花费与全局设备脉冲卡片。\n6. 输入栏融合模型与思考等级下拉条，并新增动态自动续跑开关，仅对 429/5xx/断流等临时错误指数退避续跑。\n7. 补齐 Issue #47 非 OAuth 隔离与 Gemini refresh_token 防误报自动化回归与 200 轮随机属性测试。\n8. 补齐 HRP 卡片展开锚定几何 300 轮随机属性测试与真实 Chrome 流式注入回归。\n9. 亮暗双主题全量实机截图验收通过后，自动发布 Beta 预发布版本并升级中继、hostd 与桌面端 DMG。</hc>' },
+    { id: "e64", session: "agy:demo-6", ts: now - 3 * min, kind: "assistant_message", text: "已逐项核对完毕：左侧 Agent 列表支持折叠展开 3 只工蜂，HRP 卡片展开后焦点锁定无抖动，右下角遥测胶囊与花费微格悬停浮卡均已就绪。" },
     { id: "e65", session: "agy:demo-6", ts: now - 2 * min, kind: "user_message", text: "再确认一下用户消息气泡的复制和回退按钮是否分开显示。" },
-    { id: "e66", session: "agy:demo-6", ts: now - 1 * min, kind: "assistant_message", text: "已分开展示「复制」与「回退」独立按钮，气泡文本支持直接划选复制。" },
+    { id: "e66", session: "agy:demo-6", ts: now - 1 * min, kind: "assistant_message", text: "已分开展示「复制」与「回退」独立按钮，气泡文本支持直接划选复制，底部模型与思考等级已融合为紧凑单胶囊。" },
   ],
 };
 

@@ -794,6 +794,28 @@ export function ModelSwitchDropdown({
           })
         )}
       </div>
+      {mode === "model" && !editingRole && thinkingLevels.length > 0 && onSelectThinking ? (
+        <div className="model-pop-effort-bar" data-testid="model-pop-effort-bar" role="group" aria-label="思考强度">
+          <span className="model-pop-effort-label">思考</span>
+          <div className="model-pop-effort-pills">
+            {thinkingLevels.map((lvl) => {
+              const active = currentThinking === lvl.toLowerCase();
+              return (
+                <button
+                  key={lvl}
+                  type="button"
+                  aria-pressed={active}
+                  className={`model-pop-effort-pill${active ? " is-active" : ""}`}
+                  onMouseDown={(e) => e.preventDefault()}
+                  onClick={() => commitThinking(lvl)}
+                >
+                  {formatEffortLabel(lvl, true)}
+                </button>
+              );
+            })}
+          </div>
+        </div>
+      ) : null}
     </div>,
     document.body,
   );

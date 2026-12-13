@@ -1,4 +1,4 @@
-import { createContext, useContext, useEffect, useRef, useState, type ReactNode } from "react";
+import { createContext, useContext, useEffect, useLayoutEffect, useRef, useState, type ReactNode } from "react";
 import { ArrowLeft, ChevronDown, ChevronUp, Bot, X } from "lucide-react";
 import { livePeer, peerLabel, resolvePeerAgent, type PeerRow, type PeerAgentRef } from "@herdr-pocket/protocol";
 import { createStore, findAgent, liveStore } from "../lib/store";
@@ -7,6 +7,71 @@ import { peerPane } from "../lib/peerPane";
 import { focusTabPane, openAgentTab, shellStore, tabLeaves } from "../shell/shellStore";
 import { ModelBrandIcon } from "./ModelBrandIcon";
 import { PocketButton, PocketIconButton, PocketTextarea, useToast } from "./PocketUI";
+
+const useIsomorphicLayoutEffect = typeof document !== "undefined" ? useLayoutEffect : useEffect;
+
+/** Bubbling DOM event notifying the enclosing `.chat-scroll` container BEFORE a peer card expands/collapses. */
+export const POCKET_PEER_CARD_TOGGLE_EVENT = "pocket:peer-card-toggle";
+export interface PocketPeerCardToggleDetail {
+  rowId: string;
+  expanding: boolean;
+}
+
+/** Comfort margin (px) keeping an expanded HRP card header & body framed cleanly inside `.chat-scroll`. */
+const PEER_ANCHOR_TOP_MARGIN_PX = 14;
+const PEER_ANCHOR_BOTTOM_MARGIN_PX = 16;
+const PEER_ANCHOR_DRIFT_EPSILON_PX = 0.5;
+
+export interface PeerCardAnchorGeometry {
+  scrollTop: number;
+  beforeOffsetInViewport: number;
+  afterOffsetInViewport: number;
+  cardHeightAfter: number;
+  viewportHeight: number;
+  expanding: boolean;
+}
+
+/**
+ * Pure deterministic scroll anchor calculator for HRP peer card expand/collapse:
+ * 1. First cancels any upward/downward top-edge drift so the card header stays pinned at its pre-toggle position.
+ * 2. When expanding, if the newly revealed card bottom overflows the scroll viewport, gently nudges scrollTop
+ *    only enough to reveal the expanded content WITHOUT ever pushing the card header past `PEER_ANCHOR_TOP_MARGIN_PX`
+ *    and WITHOUT yanking to the bottom of the conversation.
+ */
+export function computePeerCardAnchorScrollTop(g: PeerCardAnchorGeometry): number {
+  let nextScrollTop = g.scrollTop;
+  let cardTopInViewport = g.afterOffsetInViewport;
+
+  const drift = g.afterOffsetInViewport - g.beforeOffsetInViewport;
+  if (Math.abs(drift) > PEER_ANCHOR_DRIFT_EPSILON_PX) {
+    nextScrollTop += drift;
+    cardTopInViewport -= drift;
+  }
+
+  // If the card header is clipped above the viewport top edge (e.g. user scrolled down through
+  // a tall expanded card to click 收起, or clicked 展开 on a partially scrolled card), gently pull
+  // the card header cleanly into frame at `PEER_ANCHOR_TOP_MARGIN_PX`.
+  if (cardTopInViewport < PEER_ANCHOR_TOP_MARGIN_PX - PEER_ANCHOR_DRIFT_EPSILON_PX) {
+    const pullUp = PEER_ANCHOR_TOP_MARGIN_PX - cardTopInViewport;
+    const appliedPullUp = Math.min(nextScrollTop, pullUp);
+    nextScrollTop -= appliedPullUp;
+    cardTopInViewport += appliedPullUp;
+  }
+
+  if (g.expanding) {
+    const cardBottomInViewport = cardTopInViewport + g.cardHeightAfter;
+    const overflowBottom = cardBottomInViewport - (g.viewportHeight - PEER_ANCHOR_BOTTOM_MARGIN_PX);
+    if (overflowBottom > PEER_ANCHOR_DRIFT_EPSILON_PX) {
+      const maxDownKeepingHeader = Math.max(0, cardTopInViewport - PEER_ANCHOR_TOP_MARGIN_PX);
+      const gentleDelta = Math.min(overflowBottom, maxDownKeepingHeader);
+      if (gentleDelta > PEER_ANCHOR_DRIFT_EPSILON_PX) {
+        nextScrollTop += gentleDelta;
+      }
+    }
+  }
+
+  return Math.max(0, nextScrollTop);
+}
 
 /** Threshold above which a single peer message offers a collapse toggle (preserving quiet short bubbles). */
 const PEER_DISCLOSURE_MIN_CHARS = 90;
@@ -128,6 +193,56 @@ export function PeerMessageRow({
     [draft, setDraft] = useState(restore?.draft ?? ""),
     [busy, setBusy] = useState(false);
   const body = useRef<HTMLElement>(null);
+  const pendingToggleAnchorRef = useRef<{
+    scroller: HTMLElement;
+    beforeOffsetInViewport: number;
+    expanding: boolean;
+  } | null>(null);
+  useIsomorphicLayoutEffect(() => {
+    const pending = pendingToggleAnchorRef.current;
+    if (!pending) return;
+    pendingToggleAnchorRef.current = null;
+    const cardEl = body.current;
+    const { scroller, beforeOffsetInViewport, expanding } = pending;
+    if (!cardEl || !scroller.isConnected) return;
+    const cardRect = cardEl.getBoundingClientRect();
+    const scrollerRect = scroller.getBoundingClientRect();
+    if (scrollerRect.height <= 0) return;
+    const targetScrollTop = computePeerCardAnchorScrollTop({
+      scrollTop: scroller.scrollTop,
+      beforeOffsetInViewport,
+      afterOffsetInViewport: cardRect.top - scrollerRect.top,
+      cardHeightAfter: cardRect.height,
+      viewportHeight: scrollerRect.height,
+      expanding,
+    });
+    if (Math.abs(targetScrollTop - scroller.scrollTop) > PEER_ANCHOR_DRIFT_EPSILON_PX) {
+      scroller.scrollTop = targetScrollTop;
+    }
+  }, [open]);
+  const handleToggleExpand = () => {
+    const nextOpen = !open;
+    const cardEl = body.current;
+    const scroller = cardEl?.closest<HTMLElement>(".chat-scroll") ?? null;
+    if (cardEl && scroller) {
+      const cardRect = cardEl.getBoundingClientRect();
+      const scrollerRect = scroller.getBoundingClientRect();
+      pendingToggleAnchorRef.current = {
+        scroller,
+        beforeOffsetInViewport: cardRect.top - scrollerRect.top,
+        expanding: nextOpen,
+      };
+      // Notify enclosing chat scroll controller SYNCHRONOUSLY before DOM height changes so
+      // stick-to-bottom / ResizeObserver / pinned_bottom_drift never yank focus away.
+      cardEl.dispatchEvent(
+        new CustomEvent<PocketPeerCardToggleDetail>(POCKET_PEER_CARD_TOGGLE_EVENT, {
+          bubbles: true,
+          detail: { rowId: row.id, expanding: nextOpen },
+        }),
+      );
+    }
+    setOpen(nextOpen);
+  };
   useEffect(() => {
     if (!restore || navigation.get().returning !== restore) return;
     navigation.set({ returning: undefined });
@@ -266,7 +381,7 @@ export function PeerMessageRow({
             variant="ghost"
             size="sm"
             aria-expanded={open}
-            onClick={() => setOpen(!open)}
+            onClick={handleToggleExpand}
           >
             {open ? "收起" : row.messages.length > 1 ? `查看全部 ${row.messages.length} 条` : "展开全文"}
             {open ? <ChevronUp size={12} aria-hidden="true" /> : <ChevronDown size={12} aria-hidden="true" />}

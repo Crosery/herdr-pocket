@@ -58,6 +58,7 @@ import { overlayStore, useToast } from "./PocketUI";
 import { requestOpenProcessDetail } from "./ProcessDetailModal";
 import { SubTreeRows, clampPopoverPos, parseSubagentDisplay } from "./SubagentNav";
 import { SwarmHexIcon, SwarmHiveMapStrip } from "./harnesses/SwarmHiveVisuals";
+import { setSwarmSubsSnapshot } from "./harnesses/swarmSubsStore";
 import "../styles/runtime-dock.css";
 
 export type RuntimeTab = "ports" | "processes" | "todos" | "subs";
@@ -905,9 +906,12 @@ export function InstanceRuntimePopoverContent({
                   onSelectSub(w, []);
                   closeMenu();
                 }}
+                onOpenWorkerAside={(w) => {
+                  onOpenAside(w, []);
+                  closeMenu();
+                }}
               />
-            ) : null}
-            {subsLoading && subs.length === 0 ? (
+            ) : subsLoading && subs.length === 0 ? (
               <div className="sub-pop-notice">
                 <span className="act-spin" aria-hidden />
                 <span>正在加载子 Agent…</span>
@@ -1088,6 +1092,9 @@ export function InstanceRuntimePopover({
     () => (subHead?.rootSubs.length ? subHead.rootSubs : fetchedSubs ?? []),
     [fetchedSubs, subHead?.rootSubs],
   );
+  useEffect(() => {
+    if (subs.length > 0) setSwarmSubsSnapshot(agent.key, subs);
+  }, [agent.key, subs]);
   const subTotalCount = Math.max(subHead?.knownCount ?? agent.subagents ?? 0, subs.length);
   const workingCount =
     subs.length > 0 ? subs.filter((s) => s.status === "working").length : (agent.subagentsWorking ?? 0);

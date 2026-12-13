@@ -2566,6 +2566,8 @@ export interface FocusedQuotaAgentContext {
   isShell?: boolean;
   /** Live session API spend in USD (used when no OAuth subscription matches this agent). */
   costUsd?: number;
+  /** Explicit detected auth mode (`"api_key"` suppresses unrelated cross-CLI OAuth matching). */
+  authMode?: "oauth" | "api_key";
 }
 
 export interface ContextualStatusQuotaSelection {
@@ -2859,7 +2861,7 @@ export function selectContextualStatusQuota(input: {
   let matchedGroup: HostQuotaProviderGroup | null = null;
   let matchedAccount: AggregatedSubscriptionAccount | null = null;
 
-  if (focusedAgent && !focusedAgent.isShell) {
+  if (focusedAgent && !focusedAgent.isShell && focusedAgent.authMode !== "api_key") {
     const rawHarness =
       typeof focusedAgent.harness === "string" ? focusedAgent.harness.trim().toLowerCase() : "";
     const h = canonicalUnifloHarnessId(focusedAgent.harness) || rawHarness;
@@ -2989,11 +2991,21 @@ export function selectContextualStatusQuota(input: {
           );
         }
         if (!matchedGroup && !matchedAccount) {
+          // Source-scoped account fallback (Issue #47): never cross-match an API-mode `omp`/`pi`
+          // or generic harness onto an unrelated CLI's expired OAuth account (e.g. `gemini:cli`).
+          const matchesAccountSource = (a: AggregatedSubscriptionAccount): boolean => {
+            if (!h) return true;
+            const src = normalizeSourceKey(a.source);
+            if (src === h) return true;
+            if ((h === "omp" && src === "pi") || (h === "pi" && src === "omp")) return true;
+            return false;
+          };
           for (const targetProvider of candidateProviders) {
             const found = pickBestMatchingAccount(
               accounts,
               (a) =>
                 !isAgySubscriptionAccount(a) &&
+                matchesAccountSource(a) &&
                 (a.providerKey === targetProvider ||
                   normalizeQuotaProviderKey(a.provider) === targetProvider),
               deviceId,

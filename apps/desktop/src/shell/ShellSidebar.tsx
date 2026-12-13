@@ -1,9 +1,15 @@
 import { memo, useCallback, useEffect, useMemo, useRef, useState, type CSSProperties, type DragEvent as ReactDragEvent, type ReactNode } from "react";
 import { createPortal } from "react-dom";
 import { Bot, Check, ChevronDown, ChevronRight, Cloud, Columns2, Laptop, ListFilter, PanelLeft, Pencil, Plus, QrCode, Radio, Rows2, Search, Server, Settings, SquareArrowOutUpRight, Terminal, Trash2, Wifi, X } from "lucide-react";
-import type { Agent } from "@herdr-pocket/protocol";
+import { buildSwarmHiveOverview, type Agent, type SubSession } from "@herdr-pocket/protocol";
 import { VendorIcon } from "../components/MascotAndVendor";
-import { SwarmHexIcon } from "../components/harnesses/SwarmHiveVisuals";
+import { SidebarSwarmTree, SwarmHexIcon } from "../components/harnesses/SwarmHiveVisuals";
+import {
+  POCKET_SELECT_SUBAGENT_EVENT,
+  fetchSwarmSubs,
+  useSwarmSubs,
+  type PocketSelectSubagentDetail,
+} from "../components/harnesses/swarmSubsStore";
 import { PocketButton, PocketInput, PocketModal, overlayStore, useToast } from "../components/PocketUI";
 import { serverLabel } from "../components/Sidebar";
 import { assetUrl, isH5Web } from "../lib/bridge";
@@ -477,17 +483,60 @@ const SidebarAgentRow = memo(function SidebarAgentRow({
       (placement.isBackground || (placement.isSplit && placement.paneCount > 1) || (placement.pageNumber ?? 1) > 1),
   );
   const hasRow2 = Boolean(subLabel || showDeviceChip || badge || hasVisibleGlyph);
-  const hasActivityRow = Boolean(subWorking || ports.length > 0);
-  const hasSubLine = hasRow2 || hasActivityRow;
   const clientCfg = useClientConfig();
   const swarmHiveEnabled = clientCfg.experimental?.swarmHiveView !== false;
   const isSwarmHiveAgent =
     swarmHiveEnabled &&
     ((agent.harness ?? "").trim().toLowerCase() === "antigravity" ||
       (agent.harness ?? "").trim().toLowerCase() === "agy");
+  const showSwarmCluster = Boolean(online && isSwarmHiveAgent && totalSubCount > 0);
+  const hasActivityRow = Boolean(subWorking || showSwarmCluster || ports.length > 0);
+  const hasSubLine = hasRow2 || hasActivityRow;
+  const [swarmOpen, setSwarmOpen] = useState(false);
+  const swarmSubsEntry = useSwarmSubs(showSwarmCluster && swarmOpen ? agent.key : undefined);
+  const swarmOverview = useMemo(
+    () =>
+      showSwarmCluster && swarmOpen
+        ? buildSwarmHiveOverview(agent.harness, swarmSubsEntry.items, totalSubCount)
+        : null,
+    [agent.harness, showSwarmCluster, swarmOpen, swarmSubsEntry.items, totalSubCount],
+  );
+  const handleToggleSwarmTree = (e: React.MouseEvent<HTMLButtonElement>) => {
+    e.stopPropagation();
+    const next = !swarmOpen;
+    setSwarmOpen(next);
+    if (next) {
+      void fetchSwarmSubs(agent.deviceId, agent.key);
+    }
+  };
+  const handleSelectSwarmWorker = (sub: SubSession, aside: boolean) => {
+    onOpenAgent(agent, { altKey: false, shiftKey: false });
+    const dispatch = () => {
+      if (typeof window === "undefined") return;
+      window.dispatchEvent(
+        new CustomEvent<PocketSelectSubagentDetail>(POCKET_SELECT_SUBAGENT_EVENT, {
+          detail: { agentKey: agent.key, sub, aside },
+        }),
+      );
+    };
+    dispatch();
+    requestAnimationFrame(dispatch);
+  };
+  const handleOpenAllSwarmWorkers = () => {
+    onOpenAgent(agent, { altKey: false, shiftKey: false });
+    requestAnimationFrame(() => {
+      if (typeof window === "undefined") return;
+      window.dispatchEvent(
+        new CustomEvent("pocket:open-runtime-inspector", {
+          detail: { agentKey: agent.key, tab: "subs" },
+        }),
+      );
+    });
+  };
   const joinClass = showTopology && joinRole !== "single" ? ` ${joinRole}` : "";
   const splitPeerClass = showTopology && splitPeerHover ? " is-split-peer-hover" : "";
   return (
+    <div className="v3-agent-swarm-group">
     <div
       role="button"
       tabIndex={0}
@@ -574,13 +623,31 @@ const SidebarAgentRow = memo(function SidebarAgentRow({
           ) : null}
           {hasActivityRow ? (
             <div className="v3-agent-activity">
-              {subWorking ? (
-                <span
-                  className={`v3-subagent-chip${isSwarmHiveAgent ? " is-swarm-hive" : ""}`}
-                  title={isSwarmHiveAgent ? `Antigravity 工蜂群 · ${subagentTip}` : subagentTip}
-                  aria-label={isSwarmHiveAgent ? `Antigravity 工蜂群 · ${subagentTip}` : subagentTip}
+              {showSwarmCluster ? (
+                <button
+                  type="button"
+                  draggable={false}
+                  className={`v3-subagent-chip is-swarm-hive${swarmOpen ? " is-open" : ""}`}
+                  data-testid="sidebar-swarm-toggle"
+                  aria-expanded={swarmOpen}
+                  title={`Antigravity 工蜂群（${workingSubCount > 0 ? `${workingSubCount}/${totalSubCount} 作业` : `共 ${totalSubCount} 只`}）· 点击${swarmOpen ? "收起" : "展开"}列表`}
+                  aria-label={`展开或收起工蜂群列表（${totalSubCount}）`}
+                  onMouseDown={(e) => e.stopPropagation()}
+                  onClick={handleToggleSwarmTree}
                 >
-                  {isSwarmHiveAgent ? <SwarmHexIcon size={10.5} /> : <Bot size={10} aria-hidden />}
+                  <SwarmHexIcon size={10} />
+                  <span className="mono num">
+                    {workingSubCount > 0 ? `${workingSubCount}/${totalSubCount}` : totalSubCount}
+                  </span>
+                  {swarmOpen ? <ChevronDown size={9.5} aria-hidden /> : <ChevronRight size={9.5} aria-hidden />}
+                </button>
+              ) : subWorking ? (
+                <span
+                  className="v3-subagent-chip"
+                  title={subagentTip}
+                  aria-label={subagentTip}
+                >
+                  <Bot size={10} aria-hidden />
                   <span className="mono">{workingSubCount}</span>
                 </span>
               ) : null}
@@ -597,6 +664,17 @@ const SidebarAgentRow = memo(function SidebarAgentRow({
           ) : null}
         </div>
       )}
+    </div>
+    {!collapsed && showSwarmCluster && swarmOpen && swarmOverview ? (
+      <SidebarSwarmTree
+        overview={swarmOverview}
+        items={swarmSubsEntry.items}
+        loading={swarmSubsEntry.loading}
+        totalCount={totalSubCount}
+        onSelectWorker={handleSelectSwarmWorker}
+        onOpenAll={handleOpenAllSwarmWorkers}
+      />
+    ) : null}
     </div>
   );
 });
