@@ -250,6 +250,9 @@ export function computeJitteredBackoff(
 }
 
 const QUIET_READ_RPCS = new Set(["portal.frame", "terminal.read", "session.events", "terminal.putChunk"]);
+const UPLOAD_RPCS = new Set<RpcMethod>([
+  "terminal.put", "terminal.putBegin", "terminal.putChunk", "terminal.putFinish", "terminal.putAbort",
+]);
 
 /** Maximum live PTY terminals allowed on a single host to prevent Cmd+T / RPC fork-bombs. */
 export const MAX_CONCURRENT_PTYS = 128;
@@ -589,6 +592,9 @@ export class Host {
   webrtc: WebRtcDirectServer;
   portal: PortalManager;
   chunkedPut: ChunkedPutManager;
+  // A session only covers the interval between begin and finish. Track the RPC
+  // through the final hc handoff, local copy and cleanup, including one-shot puts.
+  private activeUploadRpcs = 0;
   toolUpdater: ToolUpdateManager;
   sessionRestorer: AgentSessionRestorer;
   unifloSupervisor: UnifloDaemonSupervisor;
@@ -2288,7 +2294,7 @@ export class Host {
       pid: process.pid,
       relayReady: this.connected && this.ws === this.welcomedSocket,
       busy: this.agents.some((agent) => agent.status === "working" || agent.status === "blocked") ||
-        this.chunkedPut.hasActiveUploads() || this.portal.hasActiveWatchers() ||
+        this.activeUploadRpcs > 0 || this.chunkedPut.hasActiveUploads() || this.portal.hasActiveWatchers() ||
         getResidentAiBrowserEngine().hasOpenSpaces() ||
         (isResidentComputerUseBridgeRunning() && getResidentComputerUseEngine().listSessions().length > 0),
     };
@@ -2357,6 +2363,8 @@ export class Host {
   private async handleRpc(f: Extract<ServerFrame, { type: "rpc" }>, reply: (x: ClientFrame) => void = (x) => this.send(x)): Promise<void> {
     const t0 = Date.now();
     const logParams = f.method === "agent.peerMessage" || f.method === "agent.operatorMessage" ? undefined : f.params;
+    const upload = UPLOAD_RPCS.has(f.method);
+    if (upload) this.activeUploadRpcs++;
     try {
       const allow = this.opts.allow ?? [];
       if (allow.length && !allow.includes(f.from)) throw new RpcFailure("forbidden", "这台电脑没有授权给你");
@@ -2390,6 +2398,8 @@ export class Host {
           ms: Date.now() - t0,
         });
       }
+    } finally {
+      if (upload) this.activeUploadRpcs--;
     }
   }
 
