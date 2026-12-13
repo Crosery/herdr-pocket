@@ -164,7 +164,7 @@ export function renderSkillIndexMd(plugins: readonly IndexedPluginSkillMeta[]): 
     "- Always use `--ai` (auto when piped) or `--json`; never scrape colored TTY output.",
     "",
     "## Quick Spatial & Peer Routing",
-    "- Use `hrp where` to locate peers, `hrp split --panes N` to grow a tab, and `hrp tab rebalance` to rearrange it. Inspect context read-only with `hrp agents read <pointer>`.",
+    "- Locate yourself or inspect this tab: use `hrp where`. Grow or rearrange it with `hrp split --panes N` or `hrp tab rebalance`. Inspect context with `hrp agents read <pointer>`. Reading does not contact the colleague.",
     "- Share blockers and verified results promptly with `hrp agents tell <target> <text>` (auto-steers busy peers, `--interrupt`/`--mode restart` interrupts first). Reply with `hrp agents reply <id> <text>`.",
     "- For recovery, verify the exact key and `isShell` or `exitedToShell` via `hrp --json agents list --all`. Use `hrp agents send --raw <key> 'codex resume <session-id>'` only for the intended shell and known session. Check the agent is back before using `tell`.",
     "",

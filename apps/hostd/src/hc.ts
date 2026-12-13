@@ -1771,8 +1771,11 @@ export class HcAdapter extends EventEmitter {
 
   async send(address: string, text: string, enter = true, opts?: PasteOptions): Promise<void> {
     if (this.isShell(address)) {
-      if (opts?.checkTarget || opts?.harness) throw new Error("agent exited to shell");
-      return this.sendShell(address, text, enter);
+      if (opts?.checkTarget) throw new Error("agent exited to shell");
+      if (!opts?.harness) return this.sendShell(address, text, enter);
+      // During agent.create the launch argv may still name a shell even after
+      // the first prompt was verified. Only a real foreground proves an exit.
+      if (this.terminals.get(address)?.foreground?.argv?.[0]) throw new Error("agent exited to shell");
     }
     if (enter && !opts?.checkTarget) {
       // Panels (/status, /config, /usage), full-screen viewers (/swarm board, transcripts),
