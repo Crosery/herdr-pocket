@@ -1,5 +1,226 @@
 import type { BoardSync, TaskCard } from "./taskBoardStore";
 
+export const TASK_CONFLICT_KEY_PREFIX = "task:";
+export const SOURCE_CONFLICT_KEY_PREFIX = "source:";
+
+export function taskConflictKey(taskId: string): string {
+  return taskId.startsWith(TASK_CONFLICT_KEY_PREFIX) ? taskId : `${TASK_CONFLICT_KEY_PREFIX}${taskId}`;
+}
+
+export function sourceConflictKey(sourceId: string): string {
+  return sourceId.startsWith(SOURCE_CONFLICT_KEY_PREFIX) ? sourceId : `${SOURCE_CONFLICT_KEY_PREFIX}${sourceId}`;
+}
+
+export function parseConflictKey(rawKey: string): {
+  kind: "task" | "source" | "record";
+  id: string;
+  rawKey: string;
+} {
+  if (rawKey.startsWith(TASK_CONFLICT_KEY_PREFIX)) {
+    return { kind: "task", id: rawKey.slice(TASK_CONFLICT_KEY_PREFIX.length), rawKey };
+  }
+  if (rawKey.startsWith(SOURCE_CONFLICT_KEY_PREFIX)) {
+    return { kind: "source", id: rawKey.slice(SOURCE_CONFLICT_KEY_PREFIX.length), rawKey };
+  }
+  return { kind: "record", id: rawKey, rawKey };
+}
+
+/**
+ * Matches a task's conflict entry in `sync.conflicts`, supporting canonical composite keys
+ * (`task:<id>`) emitted by `WorkspaceReplica` while also matching bare `<id>` safely.
+ * Returns the exact key stored in `sync.conflicts` so callers pass it verbatim to `resolveBoardConflict`.
+ */
+export function findTaskConflictKey(taskId: string, conflicts?: readonly string[]): string | undefined {
+  if (!conflicts || conflicts.length === 0) return undefined;
+  const composite = taskConflictKey(taskId);
+  if (conflicts.includes(composite)) return composite;
+  if (conflicts.includes(taskId)) return taskId;
+  return undefined;
+}
+
+export type DetailEditableField = "goal" | "notes" | "executionResult";
+
+export interface DetailFieldValues {
+  goal: string;
+  notes: string;
+  executionResult: string;
+}
+
+export interface DetailDraftState {
+  taskId: string;
+  values: DetailFieldValues;
+  base: DetailFieldValues;
+  dirty: Record<DetailEditableField, boolean>;
+  remoteChanged: Record<DetailEditableField, string | null>;
+}
+
+export function readTaskDetailFields(task: Pick<TaskCard, "goal" | "notes" | "trace">): DetailFieldValues {
+  return {
+    goal: task.goal ?? "",
+    notes: task.notes ?? "",
+    executionResult: task.trace?.executionResult ?? "",
+  };
+}
+
+export function createDetailDraft(task: Pick<TaskCard, "id" | "goal" | "notes" | "trace">): DetailDraftState {
+  const initial = readTaskDetailFields(task);
+  return {
+    taskId: task.id,
+    values: { ...initial },
+    base: { ...initial },
+    dirty: { goal: false, notes: false, executionResult: false },
+    remoteChanged: { goal: null, notes: null, executionResult: null },
+  };
+}
+
+export function editDetailDraftField(
+  draft: DetailDraftState,
+  field: DetailEditableField,
+  nextValue: string,
+): DetailDraftState {
+  const isDirty = nextValue !== draft.base[field];
+  return {
+    ...draft,
+    values: { ...draft.values, [field]: nextValue },
+    dirty: { ...draft.dirty, [field]: isDirty },
+    remoteChanged: isDirty ? draft.remoteChanged : { ...draft.remoteChanged, [field]: null },
+  };
+}
+
+/**
+ * Reconciles an open Task Detail modal draft when the underlying task updates remotely:
+ * - Unedited (non-dirty) fields adopt the latest remote value & advance their base snapshot.
+ * - Dirty fields whose remote value also diverged from the original base snapshot flag
+ *   `remoteChanged[field]` so saving will NOT silently clobber concurrent same-field edits.
+ */
+export function reconcileDetailDraftOnRemoteUpdate(
+  draft: DetailDraftState,
+  remoteTask: Pick<TaskCard, "id" | "goal" | "notes" | "trace">,
+): DetailDraftState {
+  if (draft.taskId !== remoteTask.id) {
+    return createDetailDraft(remoteTask);
+  }
+  const latest = readTaskDetailFields(remoteTask);
+  const nextValues: DetailFieldValues = { ...draft.values };
+  const nextBase: DetailFieldValues = { ...draft.base };
+  const nextDirty: Record<DetailEditableField, boolean> = { ...draft.dirty };
+  const nextRemoteChanged: Record<DetailEditableField, string | null> = { ...draft.remoteChanged };
+
+  const fields: DetailEditableField[] = ["goal", "notes", "executionResult"];
+  for (const f of fields) {
+    if (!draft.dirty[f]) {
+      nextValues[f] = latest[f];
+      nextBase[f] = latest[f];
+      nextRemoteChanged[f] = null;
+    } else if (latest[f] !== draft.base[f]) {
+      if (latest[f] === draft.values[f]) {
+        // Remote converged to the exact value user typed locally.
+        nextBase[f] = latest[f];
+        nextDirty[f] = false;
+        nextRemoteChanged[f] = null;
+      } else {
+        nextRemoteChanged[f] = latest[f];
+      }
+    } else {
+      nextRemoteChanged[f] = null;
+    }
+  }
+
+  return {
+    taskId: draft.taskId,
+    values: nextValues,
+    base: nextBase,
+    dirty: nextDirty,
+    remoteChanged: nextRemoteChanged,
+  };
+}
+
+export function adoptRemoteFieldInDraft(
+  draft: DetailDraftState,
+  field: DetailEditableField,
+  remoteTask: Pick<TaskCard, "goal" | "notes" | "trace">,
+): DetailDraftState {
+  const latest = readTaskDetailFields(remoteTask);
+  return {
+    ...draft,
+    values: { ...draft.values, [field]: latest[field] },
+    base: { ...draft.base, [field]: latest[field] },
+    dirty: { ...draft.dirty, [field]: false },
+    remoteChanged: { ...draft.remoteChanged, [field]: null },
+  };
+}
+
+export interface DetailSavePlan {
+  blockedByConcurrentFields: DetailEditableField[];
+  cardPatch: Partial<Pick<TaskCard, "goal" | "notes">>;
+  hasCardPatch: boolean;
+  executionResultUpdate?: string;
+}
+
+/**
+ * Computes a minimal, field-scoped save plan from an open Task Detail modal:
+ * - Only patches fields the user actually dirtied locally.
+ * - Never writes untouched fields (preserving concurrent remote edits to sibling fields).
+ * - Blocks silent overwrite of a same-field concurrent remote edit unless `forceOverwrite` is true.
+ */
+export function computeDetailSavePlan(
+  draft: DetailDraftState,
+  currentTask: Pick<TaskCard, "goal" | "notes" | "trace">,
+  opts?: { forceOverwrite?: boolean },
+): DetailSavePlan {
+  const latest = readTaskDetailFields(currentTask);
+  const blocked: DetailEditableField[] = [];
+  const fields: DetailEditableField[] = ["goal", "notes", "executionResult"];
+
+  for (const f of fields) {
+    if (!draft.dirty[f]) continue;
+    const remoteDiverged = latest[f] !== draft.base[f] && latest[f] !== draft.values[f];
+    if (remoteDiverged && !opts?.forceOverwrite) {
+      blocked.push(f);
+    }
+  }
+
+  if (blocked.length > 0) {
+    return {
+      blockedByConcurrentFields: blocked,
+      cardPatch: {},
+      hasCardPatch: false,
+    };
+  }
+
+  const cardPatch: Partial<Pick<TaskCard, "goal" | "notes">> = {};
+  let hasCardPatch = false;
+  if (draft.dirty.goal) {
+    const trimmed = draft.values.goal.trim();
+    if (trimmed !== latest.goal.trim()) {
+      cardPatch.goal = trimmed || undefined;
+      hasCardPatch = true;
+    }
+  }
+  if (draft.dirty.notes) {
+    const trimmed = draft.values.notes.trim();
+    if (trimmed !== latest.notes.trim()) {
+      cardPatch.notes = trimmed || undefined;
+      hasCardPatch = true;
+    }
+  }
+
+  let executionResultUpdate: string | undefined;
+  if (draft.dirty.executionResult) {
+    const trimmed = draft.values.executionResult.trim();
+    if (trimmed !== latest.executionResult.trim()) {
+      executionResultUpdate = trimmed;
+    }
+  }
+
+  return {
+    blockedByConcurrentFields: [],
+    cardPatch,
+    hasCardPatch,
+    ...(executionResultUpdate !== undefined ? { executionResultUpdate } : {}),
+  };
+}
+
 export type BoardSyncBannerKind =
   | "demo"
   | "conflict"
@@ -123,7 +344,7 @@ export function deriveTaskTraceSyncState(input: {
   isDemo: boolean;
 }): TaskTraceSyncPresentation {
   const { task, sync, isDemo } = input;
-  const hasConflict = Boolean(sync?.conflicts.includes(task.id));
+  const hasConflict = Boolean(findTaskConflictKey(task.id, sync?.conflicts));
   const hasCloudReceipt = Boolean(task.trace?.cloudSyncedAt);
   const hasLocalTrace = Boolean(
     task.trace &&

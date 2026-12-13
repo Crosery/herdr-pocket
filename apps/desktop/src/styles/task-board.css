@@ -1130,6 +1130,19 @@
   font-size: calc(11.5px * var(--ts, 1));
 }
 
+.tb-field-remote-warn {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 5px 8px;
+  border-radius: 7px;
+  border: 1px solid color-mix(in srgb, var(--warn-text) 40%, var(--divider));
+  background: color-mix(in srgb, var(--warn-soft) 55%, var(--surface));
+  color: var(--warn-text);
+  font-size: calc(11px * var(--ts, 1));
+}
+
 .tb-detail-modal {
   display: flex;
   flex-direction: column;

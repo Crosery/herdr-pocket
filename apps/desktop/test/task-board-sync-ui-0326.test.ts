@@ -1,7 +1,19 @@
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import test from "node:test";
-import { deriveBoardSyncBanner, deriveTaskTraceSyncState } from "../src/lib/taskSyncUi";
+import {
+  adoptRemoteFieldInDraft,
+  computeDetailSavePlan,
+  createDetailDraft,
+  deriveBoardSyncBanner,
+  deriveTaskTraceSyncState,
+  editDetailDraftField,
+  findTaskConflictKey,
+  parseConflictKey,
+  reconcileDetailDraftOnRemoteUpdate,
+  sourceConflictKey,
+  taskConflictKey,
+} from "../src/lib/taskSyncUi";
 
 test("deriveBoardSyncBanner reports pending, offline, storageFailed, error, conflicts, and synced honestly", () => {
   const demo = deriveBoardSyncBanner({ online: false, isDemo: true });
@@ -36,7 +48,7 @@ test("deriveBoardSyncBanner reports pending, offline, storageFailed, error, conf
   assert.equal(failed.detail, "503 Service Unavailable");
 
   const conflicts = deriveBoardSyncBanner({
-    sync: { pending: 0, conflicts: ["task-1", "task-2"], storageFailed: false },
+    sync: { pending: 0, conflicts: ["task:task-1", "source:src-2"], storageFailed: false },
     online: true,
     isDemo: false,
   });
@@ -50,6 +62,30 @@ test("deriveBoardSyncBanner reports pending, offline, storageFailed, error, conf
   });
   assert.equal(synced.kind, "synced");
   assert.equal(synced.tone, "mint");
+});
+
+test("composite conflict keys (task:<id> and source:<id>) parse cleanly and match task conflict state while preserving composite key for resolve", () => {
+  assert.deepEqual(parseConflictKey("task:card-42"), { kind: "task", id: "card-42", rawKey: "task:card-42" });
+  assert.deepEqual(parseConflictKey("source:src-99"), { kind: "source", id: "src-99", rawKey: "source:src-99" });
+  assert.equal(taskConflictKey("card-42"), "task:card-42");
+  assert.equal(taskConflictKey("task:card-42"), "task:card-42");
+  assert.equal(sourceConflictKey("src-99"), "source:src-99");
+
+  const conflicts = ["task:card-42", "source:src-99"];
+  assert.equal(findTaskConflictKey("card-42", conflicts), "task:card-42");
+  assert.equal(findTaskConflictKey("card-other", conflicts), undefined);
+
+  const traceConflict = deriveTaskTraceSyncState({
+    task: {
+      id: "card-42",
+      trace: { messages: [{ id: "m1", role: "result", text: "local", ts: 1000 }], executionResult: "local" },
+    },
+    sync: { pending: 0, conflicts, storageFailed: false },
+    isDemo: false,
+  });
+  assert.equal(traceConflict.status, "conflict");
+  assert.equal(traceConflict.hasConflict, true);
+  assert.match(traceConflict.modalHeading, /冲突/);
 });
 
 test("deriveTaskTraceSyncState never claims cloud sync without a server receipt", () => {
@@ -79,15 +115,6 @@ test("deriveTaskTraceSyncState never claims cloud sync without a server receipt"
   assert.equal(storageFail.status, "storage_failed");
   assert.doesNotMatch(storageFail.modalHeading, /已云端同步/);
 
-  const conflict = deriveTaskTraceSyncState({
-    task: unsavedTask,
-    sync: { pending: 0, conflicts: ["t-offline"], storageFailed: false },
-    isDemo: false,
-  });
-  assert.equal(conflict.status, "conflict");
-  assert.equal(conflict.hasConflict, true);
-  assert.match(conflict.modalHeading, /冲突/);
-
   const ackedTask = {
     id: "t-acked",
     trace: {
@@ -105,10 +132,87 @@ test("deriveTaskTraceSyncState never claims cloud sync without a server receipt"
   assert.match(synced.modalHeading, /已云端同步/);
 });
 
-test("TaskBoardView wires sync status, retry, conflict resolution, and avoids unqualified cloud trace copy", () => {
+test("open detail modal preserves remote updates to untouched fields when saving only user-edited fields (QA 685fd854 regression)", () => {
+  const initialTask = {
+    id: "t-collab",
+    goal: "G0",
+    notes: "N0",
+    trace: { messages: [], executionResult: "R0" },
+  };
+  // Client B opens modal
+  let draftB = createDetailDraft(initialTask);
+
+  // Client A remotely updates goal -> G1 and executionResult -> R1
+  const afterRemoteA = {
+    id: "t-collab",
+    goal: "G1-from-A",
+    notes: "N0",
+    trace: { messages: [], executionResult: "R1-from-A" },
+  };
+  draftB = reconcileDetailDraftOnRemoteUpdate(draftB, afterRemoteA);
+  // Untouched fields in B's open modal refresh to A's latest values
+  assert.equal(draftB.values.goal, "G1-from-A");
+  assert.equal(draftB.values.executionResult, "R1-from-A");
+  assert.equal(draftB.dirty.goal, false);
+  assert.equal(draftB.dirty.executionResult, false);
+
+  // Client B edits ONLY notes and saves
+  draftB = editDetailDraftField(draftB, "notes", "N1-from-B");
+  const plan = computeDetailSavePlan(draftB, afterRemoteA);
+  assert.deepEqual(plan.blockedByConcurrentFields, []);
+  assert.equal(plan.hasCardPatch, true);
+  assert.deepEqual(plan.cardPatch, { notes: "N1-from-B" });
+  assert.equal("goal" in plan.cardPatch, false, "untouched goal must never be patched back to stale snapshot");
+  assert.equal(plan.executionResultUpdate, undefined, "untouched executionResult must never be overwritten");
+});
+
+test("open detail modal guards concurrent same-field edits until user adopts remote or explicitly forces overwrite", () => {
+  const initialTask = {
+    id: "t-race",
+    goal: "G0",
+    notes: "N0",
+    trace: { messages: [], executionResult: "R0" },
+  };
+  // Client B opens modal and edits goal locally
+  let draftB = createDetailDraft(initialTask);
+  draftB = editDetailDraftField(draftB, "goal", "G-local-B");
+
+  // Meanwhile Client A remotely updates the SAME goal field to G-remote-A
+  const afterRemoteA = {
+    id: "t-race",
+    goal: "G-remote-A",
+    notes: "N0",
+    trace: { messages: [], executionResult: "R0" },
+  };
+  draftB = reconcileDetailDraftOnRemoteUpdate(draftB, afterRemoteA);
+  assert.equal(draftB.values.goal, "G-local-B", "local edit must not be silently discarded");
+  assert.equal(draftB.remoteChanged.goal, "G-remote-A", "concurrent remote change on dirty field must be surfaced");
+
+  // Normal save is blocked instead of silently clobbering A's goal
+  const blockedPlan = computeDetailSavePlan(draftB, afterRemoteA);
+  assert.deepEqual(blockedPlan.blockedByConcurrentFields, ["goal"]);
+  assert.equal(blockedPlan.hasCardPatch, false);
+
+  // User can explicitly force overwrite
+  const forcedPlan = computeDetailSavePlan(draftB, afterRemoteA, { forceOverwrite: true });
+  assert.deepEqual(forcedPlan.blockedByConcurrentFields, []);
+  assert.deepEqual(forcedPlan.cardPatch, { goal: "G-local-B" });
+
+  // Or user can adopt remote value cleanly
+  const adopted = adoptRemoteFieldInDraft(draftB, "goal", afterRemoteA);
+  assert.equal(adopted.values.goal, "G-remote-A");
+  assert.equal(adopted.dirty.goal, false);
+  assert.equal(adopted.remoteChanged.goal, null);
+});
+
+test("TaskBoardView wires composite conflict keys, dirty-field detail save plan, retry, and avoids unqualified cloud trace copy", () => {
   const src = readFileSync(new URL("../src/views/TaskBoardView.tsx", import.meta.url), "utf8");
   assert.match(src, /syncTaskBoard/, "TaskBoardView must expose manual sync/retry via syncTaskBoard");
   assert.match(src, /resolveBoardConflict/, "TaskBoardView must expose conflict resolution via resolveBoardConflict");
+  assert.match(src, /parseConflictKey/, "TaskBoardView must parse composite task:/source: conflict keys");
+  assert.match(src, /findTaskConflictKey/, "TaskBoardView must preserve exact composite key when resolving task conflicts");
+  assert.match(src, /computeDetailSavePlan/, "TaskBoardView must save only user-dirtied fields");
+  assert.match(src, /reconcileDetailDraftOnRemoteUpdate/, "TaskBoardView must reconcile open modal draft against remote updates");
   assert.match(src, /task-sync-status/, "TaskBoardView must render honest header sync status pill");
   assert.match(src, /task-sync-conflicts/, "TaskBoardView must render conflict resolution banner");
   assert.match(src, /task-sync-retry-btn/, "TaskBoardView must render retry button on storageFailed/error");
