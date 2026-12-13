@@ -1823,25 +1823,37 @@ export function DesktopShell({
     };
   }, []);
 
-  // Track Ctrl/Cmd modifier state for click-to-jump file links.
+  // Track Ctrl/Cmd modifier state for click-to-jump file links ONLY while hovering a file link.
+  // Flipping `data-link-mod` on <html> during arbitrary Cmd+A/Cmd+C shortcuts invalidates root
+  // styles across large open editors (~1.0-1.4s freeze per flip on 500 KiB multi-line files).
   useEffect(() => {
+    let hoveredLink = false;
+    const isFileLinkTarget = (target: EventTarget | null): boolean =>
+      Boolean(target instanceof Element && target.closest(".md-file-chip, .md-file-link"));
     const sync = (active: boolean) => {
-      const next = active ? "true" : "false";
+      const next = active && hoveredLink ? "true" : "false";
       if (document.documentElement.dataset.linkMod !== next) {
         document.documentElement.dataset.linkMod = next;
       }
     };
-    const onKeyEvent = (e: KeyboardEvent) => sync(e.ctrlKey || e.metaKey);
-    const onPointerMove = (e: PointerEvent) => {
-      if (!(e.ctrlKey || e.metaKey) && document.documentElement.dataset.linkMod === "true") {
-        sync(false);
-      }
+    const onKeyEvent = (e: KeyboardEvent) => {
+      if (!hoveredLink && document.documentElement.dataset.linkMod !== "true") return;
+      sync(e.ctrlKey || e.metaKey);
     };
-    const clear = () => sync(false);
+    const onPointerOver = (e: PointerEvent) => {
+      const overLink = isFileLinkTarget(e.target);
+      if (overLink === hoveredLink) return;
+      hoveredLink = overLink;
+      sync(e.ctrlKey || e.metaKey);
+    };
+    const clear = () => {
+      hoveredLink = false;
+      sync(false);
+    };
     sync(false);
     window.addEventListener("keydown", onKeyEvent, true);
     window.addEventListener("keyup", onKeyEvent, true);
-    window.addEventListener("pointermove", onPointerMove, true);
+    window.addEventListener("pointerover", onPointerOver, { capture: true, passive: true });
     window.addEventListener("paste", clear, true);
     window.addEventListener("copy", clear, true);
     window.addEventListener("contextmenu", clear, true);
@@ -1850,7 +1862,7 @@ export function DesktopShell({
       delete document.documentElement.dataset.linkMod;
       window.removeEventListener("keydown", onKeyEvent, true);
       window.removeEventListener("keyup", onKeyEvent, true);
-      window.removeEventListener("pointermove", onPointerMove, true);
+      window.removeEventListener("pointerover", onPointerOver, true);
       window.removeEventListener("paste", clear, true);
       window.removeEventListener("copy", clear, true);
       window.removeEventListener("contextmenu", clear, true);
