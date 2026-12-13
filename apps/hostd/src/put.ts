@@ -252,6 +252,10 @@ async function moveFileAcrossFs(src: string, dst: string): Promise<void> {
  */
 export class ChunkedPutManager {
   private sessions = new Map<string, ChunkUploadSession>();
+
+  hasActiveUploads(): boolean {
+    return this.sessions.size > 0;
+  }
   private byToken = new Map<string, ChunkUploadSession>();
   private sweeper: NodeJS.Timeout;
   private opts: {

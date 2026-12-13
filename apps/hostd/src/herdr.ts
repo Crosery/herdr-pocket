@@ -187,13 +187,15 @@ export class HerdrAdapter extends EventEmitter {
     this.socketPath = socketPath;
   }
 
-  async available(): Promise<boolean> {
+  async available(conservative = false): Promise<boolean> {
     if (!existsSync(this.socketPath)) return false;
     try {
       await this.call("ping", {}, 3000);
       return true;
-    } catch {
-      return false;
+    } catch (error) {
+      // A stalled terminal is still active. Only a missing/stale socket proves absence.
+      const code = (error as NodeJS.ErrnoException).code;
+      return conservative && code !== "ENOENT" && code !== "ECONNREFUSED";
     }
   }
 

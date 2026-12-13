@@ -229,7 +229,7 @@ async function supervise(daemonArgs: string[]): Promise<void> {
           return;
         }
         if (req.op === "status") {
-          sock.end(`${JSON.stringify({ ok: true, pid: process.pid, child: child?.pid ?? null, restarts, since })}\n`);
+          sock.end(`${JSON.stringify({ ok: true, pid: process.pid, child: child?.pid ?? null, cli: currentCli(), restarts, since })}\n`);
         } else if (req.op === "stop" || req.op === "restart") {
           sock.end(`${JSON.stringify({ ok: true, pid: process.pid })}\n`);
           log(req.op === "stop" ? "stopping" : "restarting on the current version");

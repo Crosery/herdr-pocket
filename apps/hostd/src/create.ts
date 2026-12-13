@@ -608,8 +608,21 @@ export class HerdrApp {
     }
   }
 
+  private async readWindow(): Promise<AppLs> {
+    try {
+      const out = await run(this.bin, ["ls"], { timeoutMs: HERDR_APP_LS_TIMEOUT_MS });
+      const ls = JSON.parse(out) as AppLs;
+      if (!Array.isArray(ls?.spaces)) throw new Error("herdr-app ls: no spaces");
+      return ls;
+    } catch (e) {
+      throw notInstalled(e) ? new NoDesktopApp() : e;
+    }
+  }
+
   /** The window's spaces, tabs and terminals; throws when the window is not open. */
-  async ls(): Promise<AppLs> {
+  async ls(fresh = false): Promise<AppLs> {
+    // An idle-only installer must not reuse a cached "no window" after the app has opened.
+    if (fresh) return this.readWindow();
     const now = Date.now();
     if (this.lsCache && now - this.lsCache.at < HERDR_APP_LS_CACHE_TTL_MS) {
       return this.lsCache.data;
@@ -620,17 +633,14 @@ export class HerdrApp {
     if (this.lsInflight) {
       return this.lsInflight;
     }
-    const p = run(this.bin, ["ls"], { timeoutMs: HERDR_APP_LS_TIMEOUT_MS })
-      .then((out) => {
-        const ls = JSON.parse(out) as AppLs;
-        if (!Array.isArray(ls?.spaces)) throw new Error("herdr-app ls: no spaces");
+    const p = this.readWindow()
+      .then((ls) => {
         this.lsCache = { at: Date.now(), data: ls };
         this.lsFailUntil = 0;
         this.lsLastErr = null;
         return ls;
       })
-      .catch((e: unknown) => {
-        const err = notInstalled(e) ? new NoDesktopApp() : e;
+      .catch((err: unknown) => {
         this.lsFailUntil = Date.now() + HERDR_APP_LS_FAIL_BACKOFF_MS;
         this.lsLastErr = err;
         throw err;

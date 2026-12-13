@@ -18,22 +18,30 @@ import { basename, dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import {
   compareVersions,
+  isReleaseEligibleForChannel,
+  type GuardedUpdateMode,
+  type HostdUpdateReceipt,
   type HostToolId,
   type HostTools,
+  type ToolUpdateGuard,
   type ToolUpdateItemResult,
   type ToolUpdateJobSnapshot,
+  type UpdateChannel,
 } from "@herdr-pocket/protocol";
 import {
   VERSION,
   extractTarGz,
   findLayout,
-  restartService,
   update as runManagedUpdate,
   type Layout,
   type UpdateOptions,
   type UpdateResult,
 } from "@herdr-pocket/update";
 import { findPrograms, isHerdrWindowClosedError, NoDesktopApp } from "./create.ts";
+import { armWatchdog, blocksAutomaticUpgrade, confirmWatchdog, HostBusyError, preflightHost, readHostdHandoff } from "./hostdWatchdog.ts";
+import { stageTool, secureUrl, type StageId } from "./stageTool.ts";
+import { stageDesktop } from "./stageDesktop.ts";
+import type { downloadWithResilience } from "./computerUseRuntime.ts";
 import { defaultHcBin } from "./platform.ts";
 import { herdrAppPlaces, herdrAppVersion, releasesUrl } from "./upstream.ts";
 
@@ -83,6 +91,13 @@ export interface ToolUpdateDeps {
   getToolBin: (id: "herdr" | "uniflo") => string | undefined;
   setToolBin: (id: "herdr" | "uniflo", bin: string) => void;
   updateHostd?: (onProgress?: (message: string) => void) => Promise<ToolUpdateItemResult>;
+  hostdHandoff?: () => HostdUpdateReceipt | undefined;
+  resumeRollback?: (handoffId: string) => Promise<void>;
+  automaticEnabled?: (id: HostToolId) => boolean;
+  channel?: () => UpdateChannel;
+  busy?: (id: HostToolId) => boolean | Promise<boolean>;
+  download?: typeof downloadWithResilience;
+  stage?: (id: StageId) => Promise<ToolUpdateItemResult>;
   log?: (msg: string) => void;
 }
 
@@ -182,11 +197,18 @@ async function defaultFetchBytes(url: string, timeoutMs: number): Promise<Buffer
   throw new Error(formatFetchError(lastErr));
 }
 
+type ReadHandoff = () => HostdUpdateReceipt["status"];
+
 export interface HostdSelfUpdateHooks {
   fromVersion?: string;
+  handoffId?: string;
+  deferOnBusy?: boolean;
   findLayout?: () => Layout;
   runUpdate?: (opts: UpdateOptions) => Promise<UpdateResult>;
   scheduleRestart?: (root: string, log: (msg: string) => void) => void;
+  canActivate?: (root: string, version: string) => boolean;
+  enabled?: () => boolean;
+  onHandoff?: (read: ReadHandoff) => void;
   log?: (msg: string) => void;
 }
 
@@ -227,14 +249,15 @@ function progressMessageFromUpdateLog(line: string): string | null {
 /**
  * Runs a preflighted, tracked in-process hostd self-update: downloads, verifies SHA-256, extracts,
  * smoke-tests, and swaps the `current` symlink while keeping RPC alive so clients receive real
- * progress (`tools.updateStatus`) and real errors. Only after the new release is verified on disk
- * does it schedule the service restart (~450 ms later so the RPC reply flushes cleanly).
+ * progress (`tools.updateStatus`) and real errors. The independent watcher rechecks ownership,
+ * work and RPC/relay health before restarting and again before reporting a healthy release.
  */
 export async function defaultUpdateHostd(
   onProgress?: (message: string) => void,
   hooks: HostdSelfUpdateHooks = {},
 ): Promise<ToolUpdateItemResult> {
   const fromVersion = hooks.fromVersion ?? VERSION;
+  let handoffId: string | undefined;
   const log = hooks.log ?? (() => {});
   let layout: Layout;
   try {
@@ -251,8 +274,30 @@ export async function defaultUpdateHostd(
   }
 
   try {
+    // The injectable restart hook represents an externally coordinated upgrade. In production
+    // prove service ownership before downloading and again at the handoff, under the install lock.
+    if (!hooks.scheduleRestart) await preflightHost(layout.root);
     const res = await (hooks.runUpdate ?? runManagedUpdate)({
       service: "host",
+      beforeActivate: hooks.scheduleRestart ? undefined : async (plan) => {
+        if (hooks.canActivate && !hooks.canActivate(layout.root, plan.to)) throw new Error("已取消自动安装或此版本已回滚");
+        onProgress?.("正在核验守护服务与回滚准备状态…");
+        const ticket = await armWatchdog(layout.root, plan, await preflightHost(layout.root), { id: hooks.handoffId });
+        return () => {
+          if (hooks.enabled && !hooks.enabled()) throw new Error("自动安装已关闭");
+          confirmWatchdog(layout.root, ticket);
+          handoffId = ticket.id;
+          hooks.onHandoff?.(() => {
+            const live = readHostdHandoff(layout.root, ticket.deviceId, ticket.current);
+            return live?.id === ticket.id && ticket.oldPid === process.pid ? live.status : "superseded";
+          });
+        };
+      },
+      downloadBundle: async (mirrors, destPath, expectedSha256) => {
+        const { downloadWithResilience } = await import("./computerUseRuntime.ts");
+        const secure = mirrors.filter((url) => new URL(url).protocol === "https:");
+        await downloadWithResilience({ mirrors: secure, destPath, expectedSha256, requireChecksum: true });
+      },
       restart: false,
       layout,
       log: (line) => {
@@ -273,29 +318,21 @@ export async function defaultUpdateHostd(
     }
 
     onProgress?.(`已安装 v${res.to}，正在重启守护进程…`);
-    const triggerRestart =
-      hooks.scheduleRestart ??
-      ((root: string, restartLog: (m: string) => void) => {
-        const timer = setTimeout(() => {
-          try {
-            restartService("host", root, restartLog);
-          } catch (err) {
-            restartLog(`hostd restart failed: ${(err as Error)?.message || String(err)}`);
-          }
-        }, 450);
-        timer.unref?.();
-      });
-    triggerRestart(layout.root, log);
+    hooks.scheduleRestart?.(layout.root, log);
 
     return {
       id: "hostd",
       ok: true,
       status: "restarting",
+      ...(handoffId ? { handoffId } : {}),
       fromVersion: res.from || fromVersion,
       toVersion: res.to,
       message: `已安装 v${res.to}，正在重启并自动重连…`,
     };
   } catch (e) {
+    if (hooks.deferOnBusy && e instanceof HostBusyError) {
+      return { id: "hostd", ok: false, status: "deferred", fromVersion, message: "这台电脑正在使用，空闲后自动重试" };
+    }
     return {
       id: "hostd",
       ok: false,
@@ -369,49 +406,135 @@ function canWriteTarget(targetPath: string): boolean {
 
 export class ToolUpdateManager {
   private deps: ToolUpdateDeps;
+  private staged: ToolUpdateGuard["staged"] = {};
+  private deferred = new Map<HostToolId, GuardedUpdateMode>();
+  private handoff?: { mode?: GuardedUpdateMode; read: ReadHandoff };
+  private startupHandoff?: string;
+  private draining?: Promise<void>;
   private activeJob: {
+    mode?: GuardedUpdateMode;
     snapshot: ToolUpdateJobSnapshot;
     donePromise: Promise<ToolUpdateJobSnapshot>;
   } | null = null;
 
   constructor(deps: ToolUpdateDeps) {
     this.deps = deps;
+    // Only a process born into an active switch can inherit the old watcher's work.
+    const receipt = deps.resumeRollback && deps.hostdHandoff?.();
+    if (receipt?.status === "armed" || receipt?.rollbackPending) this.startupHandoff = receipt.id;
+  }
+
+  /** A running process is the only positive acknowledgement of a staged binary. */
+  observeRuntime(id: StageId, running: string, installed?: string): void {
+    const disk = installed ?? this.staged[id];
+    if (!disk) return;
+    if (compareVersions(disk, running) > 0) this.staged[id] = disk;
+    else delete this.staged[id];
+  }
+
+  guardState(): ToolUpdateGuard {
+    const hostd = this.deps.hostdHandoff?.();
+    const deferred = new Set(this.deferred.keys());
+    if (hostd?.rollbackPending) deferred.add("hostd");
+    return {
+      autoInstall: this.deps.automaticEnabled?.("hostd") === true,
+      staged: { ...this.staged },
+      deferred: [...deferred],
+      ...(hostd ? { hostd } : {}),
+    };
+  }
+
+  /** The original host can survive the handoff if work starts after the RPC returned. */
+  trackHandoff(mode: GuardedUpdateMode | undefined, read: ReadHandoff): void {
+    this.handoff = { mode, read };
+  }
+
+  /** The local upgrade-health probe must see any active component work, but not its own handoff. */
+  hasComponentWork(): boolean {
+    const job = this.activeJob?.snapshot;
+    return !!job?.running && job.current !== "hostd";
+  }
+
+  private handoffPending(): boolean {
+    if (this.handoff) {
+      const { mode, read } = this.handoff;
+      const status = read();
+      if (status === "armed") return true;
+      this.handoff = undefined;
+      if (status === "deferred" && mode) {
+        this.deferred.set("hostd", mode);
+        const item = this.activeJob?.snapshot.completed.find((entry) => entry.id === "hostd");
+        if (item?.status === "restarting") Object.assign(item, this.busyResult("hostd"));
+      }
+    }
+    // A newly started host has no in-memory job, and can still be rolled back by the watcher.
+    const receipt = this.deps.hostdHandoff?.();
+    return receipt?.status === "armed" || !!receipt?.rollbackPending;
+  }
+
+  /** The existing daemon maintenance tick calls this only while connected. Never add another polling timer. */
+  retryDeferred(allowInstall = true): Promise<void> {
+    if (this.draining) return this.draining;
+    if (this.activeJob?.snapshot.running) return Promise.resolve();
+    if (this.startupHandoff) {
+      const receipt = this.deps.hostdHandoff?.();
+      if (receipt?.id === this.startupHandoff && receipt.rollbackPending && receipt.status === "deferred") {
+        this.draining = Promise.resolve().then(async () => {
+          if (!(await this.deps.busy?.("hostd"))) await this.deps.resumeRollback?.(receipt.id);
+        }).finally(() => { this.draining = undefined; });
+        return this.draining;
+      }
+      if (receipt?.id === this.startupHandoff && receipt.status === "armed") return Promise.resolve();
+      this.startupHandoff = undefined;
+    }
+    if (!allowInstall) return Promise.resolve();
+    if (!this.handoff && !this.deferred.size) return Promise.resolve();
+    if (this.handoffPending() || !this.deferred.size) return Promise.resolve();
+    this.draining = this.drainIdle().finally(() => { this.draining = undefined; });
+    return this.draining;
+  }
+
+  private async drainIdle(): Promise<void> {
+    const ready: HostToolId[] = [];
+    let mode: GuardedUpdateMode | undefined;
+    for (const [id, request] of this.deferred) {
+      if (request === "automatic" && !this.deps.automaticEnabled?.(id)) {
+        this.deferred.delete(id);
+        continue;
+      }
+      if ((mode && mode !== request) || await this.deps.busy?.(id)) continue;
+      if (id === "hostd" && [...this.deferred.keys()].some((item) => item !== "hostd" && !ready.includes(item))) continue;
+      if (this.deferred.get(id) !== request || this.activeJob?.snapshot.running) return;
+      mode = request;
+      ready.push(id);
+    }
+    if (ready.length && mode) await this.startOrJoinUpdate({ mode, targets: ready });
   }
 
   getStatus(jobId?: string): ToolUpdateJobSnapshot | null {
     if (!this.activeJob) return null;
-    if (jobId && this.activeJob.snapshot.jobId !== jobId) return this.activeJob.snapshot;
+    if (jobId && this.activeJob.snapshot.jobId !== jobId) return null;
     return this.cloneSnapshot(this.activeJob.snapshot);
   }
 
   async checkNow(): Promise<{ tools: HostTools; hostVersion: string }> {
     await this.deps.refreshUpstream();
     return {
-      tools: this.deps.getTools(),
+      tools: { ...this.deps.getTools(), guard: this.guardState() },
       hostVersion: this.deps.hostVersion ?? VERSION,
     };
   }
 
-  async startOrJoinUpdate(opts: { targets?: HostToolId[]; waitMs?: number } = {}): Promise<ToolUpdateJobSnapshot> {
-    if (this.activeJob?.snapshot.running) {
-      const wait = Math.min(Math.max(Number(opts.waitMs ?? 2000), 0), 25_000);
-      if (wait > 0) {
-        let t: NodeJS.Timeout | undefined;
-        try {
-          await Promise.race([
-            this.activeJob.donePromise,
-            new Promise<void>((r) => {
-              t = setTimeout(r, wait);
-              t.unref?.();
-            }),
-          ]);
-        } finally {
-          if (t) clearTimeout(t);
-        }
-      }
-      return this.cloneSnapshot(this.activeJob.snapshot);
+  /** Scheduler work can wait for an unrelated manual update without changing its semantics. */
+  async scheduleAutomatic(targets: HostToolId[]): Promise<void> {
+    while (this.activeJob?.snapshot.running && this.activeJob.mode !== "automatic") {
+      await this.activeJob.donePromise;
     }
+    const eligible = targets.filter((id) => this.deps.automaticEnabled?.(id));
+    if (eligible.length) await this.startOrJoinUpdate({ targets: eligible, mode: "automatic" });
+  }
 
+  async startOrJoinUpdate(opts: { targets?: HostToolId[]; waitMs?: number; mode?: GuardedUpdateMode } = {}): Promise<ToolUpdateJobSnapshot> {
     const now = this.deps.now ?? Date.now;
     const tools = this.deps.getTools();
     const validTargets: HostToolId[] = ["hc", "herdr", "app", "uniflo", "hostd"];
@@ -420,13 +543,38 @@ export class ToolUpdateManager {
       : (validTargets.filter((t) => t !== "hostd" && Boolean(tools[t])) as HostToolId[]);
 
     const dedupTargets = [...new Set(requested)];
+    if (opts.mode !== undefined && opts.mode !== "fleet" && opts.mode !== "automatic") throw new Error("未知的更新模式");
+    if (opts.mode === "automatic" && dedupTargets.some((id) => !this.deps.automaticEnabled?.(id))) {
+      throw new Error("这台电脑未开启自动安装");
+    }
+    const active = this.activeJob;
+    if (active?.snapshot.running) {
+      if (active.mode !== opts.mode) throw new Error("正在执行另一种更新模式，请稍后重试");
+      const snap = active.snapshot;
+      // The fleet dispatcher can request hostd after its initial wait for other tools expires.
+      // Merge explicit requests into the same bounded queue; never admit a new target after hostd starts.
+      const additions = opts.targets?.length ? dedupTargets.filter((id) => !snap.targets.includes(id)) : [];
+      if (additions.length) {
+        if (snap.current === "hostd" || snap.completed.some((item) => item.id === "hostd")) {
+          throw new Error("hostd 正在升级，重连后请重试其他组件");
+        }
+        const pos = snap.targets.indexOf("hostd");
+        snap.targets.splice(pos < 0 ? snap.targets.length : pos, 0, ...additions.filter((id) => id !== "hostd"));
+        if (additions.includes("hostd")) {
+          snap.handoffId = randomUUID();
+          snap.targets.push("hostd");
+        }
+      }
+      return this.waitForJob(active, opts.waitMs ?? 2000);
+    }
+    if (this.handoffPending()) throw new Error("hostd 正在重启或验证回滚，请在核验完成后重试");
     if (dedupTargets.length === 0) {
       return {
         jobId: `tu-${randomUUID().slice(0, 8)}`,
         running: false,
         targets: [],
         completed: [],
-        tools,
+        tools: { ...tools, guard: this.guardState() },
         hostVersion: this.deps.hostVersion ?? VERSION,
         startedAt: now(),
         finishedAt: now(),
@@ -438,6 +586,7 @@ export class ToolUpdateManager {
 
     const snap: ToolUpdateJobSnapshot = {
       jobId: `tu-${randomUUID().slice(0, 8)}`,
+      ...(dedupTargets.includes("hostd") ? { handoffId: randomUUID() } : {}),
       running: true,
       targets: dedupTargets,
       completed: [],
@@ -447,10 +596,16 @@ export class ToolUpdateManager {
       startedAt: now(),
     };
 
-    const donePromise = this.runJob(snap);
-    this.activeJob = { snapshot: snap, donePromise };
+    const donePromise = Promise.resolve().then(() => this.runJob(snap, opts.mode));
+    this.activeJob = { snapshot: snap, donePromise, mode: opts.mode };
+    return this.waitForJob(this.activeJob, opts.waitMs ?? 15_000);
+  }
 
-    const waitMs = Math.min(Math.max(Number(opts.waitMs ?? 15_000), 0), 25_000);
+  private async waitForJob(
+    { snapshot: snap, donePromise }: NonNullable<ToolUpdateManager["activeJob"]>,
+    requestedMs: number,
+  ): Promise<ToolUpdateJobSnapshot> {
+    const waitMs = Math.min(Math.max(Number(requestedMs), 0), 25_000);
     if (waitMs > 0) {
       let t: NodeJS.Timeout | undefined;
       try {
@@ -473,21 +628,35 @@ export class ToolUpdateManager {
       ...snap,
       targets: [...snap.targets],
       completed: snap.completed.map((c) => ({ ...c })),
-      tools: this.deps.getTools(),
+      tools: { ...this.deps.getTools(), guard: this.guardState() },
     };
   }
 
-  private async runJob(snap: ToolUpdateJobSnapshot): Promise<ToolUpdateJobSnapshot> {
+  private async runJob(snap: ToolUpdateJobSnapshot, mode?: GuardedUpdateMode): Promise<ToolUpdateJobSnapshot> {
     const now = this.deps.now ?? Date.now;
     try {
-      for (const target of snap.targets) {
+      for (;;) {
+        const target = snap.targets[snap.completed.length];
+        if (!target) {
+          snap.current = undefined;
+          snap.currentMessage = undefined;
+          if (snap.completed.some((item) => item.status === "restarting")) break;
+          await this.deps.refreshUpstream().catch(() => {});
+          // A viewer may have extended the queue while upstream requests were in flight.
+          if (snap.completed.length === snap.targets.length) break;
+          continue;
+        }
         snap.current = target;
         snap.currentMessage = target === "hostd" ? "正在检查安装目录与最新版本…" : `正在更新 ${target}…`;
         let res: ToolUpdateItemResult;
         try {
-          res = await this.updateOne(target, (msg) => {
+          const progress = (msg: string) => {
             if (snap.current === target && msg) snap.currentMessage = msg;
-          });
+          };
+          if (mode && target === "hostd" && snap.completed.some((item) => item.status === "failed")) {
+            throw new Error("其他组件更新失败，已取消本次 hostd 重启");
+          }
+          res = mode ? await this.runGuarded(target, mode, progress) : await this.updateOne(target, progress);
         } catch (e) {
           res = {
             id: target,
@@ -496,10 +665,18 @@ export class ToolUpdateManager {
             message: (e as Error).message || `${target} 更新失败`,
           };
         }
+        if (mode && res.status === "deferred") {
+          if (this.deferred.get(target) !== "fleet") this.deferred.set(target, mode);
+        } else {
+          this.deferred.delete(target);
+        }
+        if (target === "hc" || target === "uniflo") {
+          if (res.status === "staged" && res.toVersion) this.staged[target] = res.toVersion;
+          else if (res.ok) delete this.staged[target];
+        }
         snap.completed.push(res);
         this.deps.log?.(`tool update ${target}: ${res.status} (${res.message})`);
       }
-      await this.deps.refreshUpstream().catch(() => {});
       snap.tools = this.deps.getTools();
     } finally {
       snap.current = undefined;
@@ -508,6 +685,31 @@ export class ToolUpdateManager {
       snap.finishedAt = now();
     }
     return this.cloneSnapshot(snap);
+  }
+
+  private async runGuarded(id: HostToolId, mode: GuardedUpdateMode, progress: (message: string) => void): Promise<ToolUpdateItemResult> {
+    const canCommit = () => mode !== "automatic" || this.deps.automaticEnabled?.(id) === true;
+    if (!canCommit()) throw new Error("自动安装已关闭");
+    const latest = this.deps.getTools().latest?.[id];
+    if (latest && !isReleaseEligibleForChannel(bareVer(latest), this.deps.channel?.() ?? "stable")) {
+      throw new Error("此版本不符合更新通道");
+    }
+    if (id === "hc" || id === "uniflo") {
+      if (this.deps.stage) return this.deps.stage(id);
+      let bin = id === "hc" ? this.deps.hcBin?.() ?? defaultHcBin() : await this.resolveBin(id);
+      if (bin === "hc") bin = (await (this.deps.findPrograms ?? findPrograms)(["hc"])).get("hc") ?? bin;
+      return stageTool({ id, bin, deps: this.deps, canCommit, run: this.deps.runCmd ?? defaultRunCmd,
+        fetchText: this.deps.fetchText ?? defaultFetchText });
+    }
+    // A restart discards the in-memory idle queue. Drain the tools first.
+    if (id === "hostd" && [...this.deferred.keys()].some((target) => target !== id)) return this.busyResult(id);
+    if (await this.deps.busy?.(id)) return this.busyResult(id);
+    if (!canCommit()) throw new Error("自动安装已关闭");
+    return this.updateOne(id, progress, mode);
+  }
+
+  private busyResult(id: HostToolId): ToolUpdateItemResult {
+    return { id, status: "deferred", ok: false, message: `${id} 正在使用，空闲后自动重试` };
   }
 
   private async resolveBin(id: "herdr" | "uniflo"): Promise<string> {
@@ -531,7 +733,7 @@ export class ToolUpdateManager {
     }
   }
 
-  async updateOne(id: HostToolId, onProgress?: (message: string) => void): Promise<ToolUpdateItemResult> {
+  async updateOne(id: HostToolId, onProgress?: (message: string) => void, mode?: GuardedUpdateMode): Promise<ToolUpdateItemResult> {
     const runCmd = this.deps.runCmd ?? defaultRunCmd;
     const env = this.deps.env ?? process.env;
     const plat = this.deps.platform ?? process.platform;
@@ -545,7 +747,13 @@ export class ToolUpdateManager {
         ? await fn(onProgress)
         : await defaultUpdateHostd(onProgress, {
             fromVersion: this.deps.hostVersion ?? VERSION,
+            handoffId: this.activeJob?.snapshot.handoffId,
+            deferOnBusy: !!mode,
             log: this.deps.log,
+            onHandoff: (read) => this.trackHandoff(mode, read),
+            enabled: mode === "automatic" ? () => this.deps.automaticEnabled?.("hostd") === true : undefined,
+            canActivate: mode === "automatic" ? (root, version) =>
+              this.deps.automaticEnabled?.("hostd") === true && !blocksAutomaticUpgrade(root, version) : undefined,
           });
       if (res.ok && res.toVersion) {
         this.deps.setLatestVersion("hostd", res.toVersion);
@@ -604,12 +812,19 @@ export class ToolUpdateManager {
     if (id === "herdr") {
       const fromVersion = tools.herdr;
       const bin = await this.resolveBin("herdr");
+      if (mode && await this.deps.busy?.(id)) return this.busyResult(id);
+      if (mode === "automatic" && !this.deps.automaticEnabled?.(id)) throw new Error("自动安装已关闭");
       const res = await runCmd(bin, ["update"], 120_000);
       if (res.code !== 0) {
         const msg = (res.stderr || res.stdout || `herdr update exited ${res.code}`).trim().split("\n").pop()!;
         return { id: "herdr", ok: false, status: "failed", fromVersion, message: msg };
       }
-      const toVersion = (await this.readCliVersion(bin, runCmd)) ?? fromVersion;
+      const observed = await this.readCliVersion(bin, runCmd);
+      if (mode && (!observed || !isReleaseEligibleForChannel(observed, this.deps.channel?.() ?? "stable") ||
+          (tools.latest?.herdr && compareVersions(observed, bareVer(tools.latest.herdr)) < 0))) {
+        throw new Error("Herdr 终端更新后未能确认目标版本");
+      }
+      const toVersion = observed ?? fromVersion;
       if (toVersion) {
         this.deps.setToolVersion("herdr", toVersion);
         this.deps.setLatestVersion("herdr", toVersion);
@@ -650,7 +865,7 @@ export class ToolUpdateManager {
     }
 
     // "app" — Herdr 桌面版 across macOS, Linux, Windows
-    return this.updateHerdrDesktopApp(plat, arch, env, home, tools.app, runCmd);
+    return this.updateHerdrDesktopApp(plat, arch, env, home, tools.app, runCmd, mode);
   }
 
   private async updateHerdrDesktopApp(
@@ -660,6 +875,7 @@ export class ToolUpdateManager {
     home: string,
     fromVersion: string | undefined,
     runCmd: NonNullable<ToolUpdateDeps["runCmd"]>,
+    mode?: GuardedUpdateMode,
   ): Promise<ToolUpdateItemResult> {
     const fetchText = this.deps.fetchText ?? defaultFetchText;
     const fetchBytes = this.deps.fetchBytes ?? defaultFetchBytes;
@@ -668,7 +884,7 @@ export class ToolUpdateManager {
     const places = getPlaces(plat, home, env);
 
     // 1) Try native in-app update when the Herdr desktop window is open.
-    if (this.deps.app) {
+    if (this.deps.app && !mode) {
       let windowOpen = false;
       try {
         await this.deps.app.ls();
@@ -702,7 +918,7 @@ export class ToolUpdateManager {
     }
 
     // 2) Direct verified archive install from releases server (<releases>/app/latest.json)
-    const base = releasesUrl(env);
+    const base = mode ? secureUrl(releasesUrl(env)).replace(/\/$/, "") : releasesUrl(env);
     let manifest: AppLatestManifest;
     try {
       manifest = JSON.parse(await fetchText(`${base}/app/latest.json`, 15_000)) as AppLatestManifest;
@@ -740,6 +956,17 @@ export class ToolUpdateManager {
         fromVersion,
         message: `Herdr 桌面版暂未提供 ${plat}-${arch} 预编译包`,
       };
+    }
+
+    if (mode) {
+      const platform = plat === "darwin" ? "macos" : plat === "win32" ? "windows" : plat;
+      const key = `${platform}-${arch === "arm64" ? "aarch64" : arch === "x64" ? "x86_64" : "unsupported"}`;
+      if (key !== picked.key || !isReleaseEligibleForChannel(latestVersion, this.deps.channel?.() ?? "stable") ||
+          !/^https:\/\//.test(picked.target.url) || !/^[a-f0-9]{64}$/i.test(picked.target.sha256)) {
+        throw new Error("桌面安装包未通过平台、通道或校验信息检查");
+      }
+      return stageDesktop({ deps: this.deps, mode, platform: plat, env, places, target: picked.target,
+        fromVersion, version: latestVersion, readVer, run: runCmd });
     }
 
     let bytes: Buffer;
