@@ -3977,6 +3977,24 @@ export const AgentDetailPanel = memo(function AgentDetailPanel({
     }
     const raw = slashOutcome.text;
 
+    if (isTurnBusy) {
+      enqueuePrompt(agent, raw, staged);
+      lastSendRef.current = { sig, at: now };
+      clearComposerDraftFull(isOverride, false);
+      stickRef.current = true;
+      setAtBottom(true);
+      logAction("chat", "chat.send", {
+        slash: raw.startsWith("/"),
+        chars: raw.length,
+        files: staged.length,
+      });
+      requestAnimationFrame(() => {
+        scrollToBottom(false);
+        composer.textareaRef.current?.focus();
+      });
+      return;
+    }
+
     if (shouldQueueChatPrompt(isTurnBusy, chatQueueStore.get().pendingSwitchByAgent[agent.key])) {
       enqueuePrompt(agent, raw, staged);
       lastSendRef.current = { sig, at: now };

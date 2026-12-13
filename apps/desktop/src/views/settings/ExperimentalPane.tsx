@@ -110,7 +110,7 @@ export function ExperimentalPane() {
               </PocketBadge>
             </div>
             <div className="sf-net-card-meta">
-              支持自动同步精简指引至 Claude Code、Codex、Antigravity / Gemini、DeepSeek Harness（dsh-tui）与 OMP 技能目录，让所有 AI 自动知晓 `hrp where`、`hrp agents read` 与 `hrp agents tell`。
+              支持自动同步精简指引至 Claude Code、Codex、Antigravity / Gemini、DeepSeek Harness（dsh-tui）与 OMP 技能目录，让所有 AI 自动知晓 <code className="exp-inline-code">hrp where</code>、<code className="exp-inline-code">hrp agents read</code> 与 <code className="exp-inline-code">hrp agents tell</code>。
             </div>
             <div style={{ display: "flex", flexWrap: "wrap", gap: 6, marginTop: 8 }}>
               {targets.length > 0 ? (
@@ -157,7 +157,7 @@ export function ExperimentalPane() {
               <PocketBadge tone="mint">已启用</PocketBadge>
             </div>
             <div className="sf-net-card-meta">
-              自动识别 Antigravity `/swarm` 多工蜂拓扑，以蜂巢六边形徽章与「蜂王 → 工蜂」状态网展示作业中、待命与巡检工蜂，支持一键分屏查看与 @ 协同。
+              自动识别 Antigravity <code className="exp-inline-code">/swarm</code> 多工蜂拓扑，以蜂巢六边形徽章与「蜂王 → 工蜂」状态网展示作业中、待命与巡检工蜂，支持一键分屏查看与 @ 协同。
             </div>
           </div>
         </div>
@@ -172,7 +172,7 @@ export function ExperimentalPane() {
               <PocketBadge tone="sky">DSH-TUI</PocketBadge>
             </div>
             <div className="sf-net-card-meta">
-              独立模块化适配器：识别 `dsh` / `dsh-tui` / `dst` 终端会话、模型与推理等级、TPS 与缓存状态，并在子会话入口自动适配「编队」形态。
+              独立模块化适配器：识别 <code className="exp-inline-code">dsh</code> / <code className="exp-inline-code">dsh-tui</code> / <code className="exp-inline-code">dst</code> 终端会话、模型与推理等级、TPS 与缓存状态，并在子会话入口自动适配「编队」形态。
             </div>
           </div>
         </div>

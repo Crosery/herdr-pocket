@@ -13,11 +13,11 @@ export const claudeHarnessAdapter: HarnessModuleAdapter = {
   hasNativeSubagents: true,
 
   detectSpecialModes(
-    agent: Pick<Agent, "harness" | "model" | "thinkingLevel" | "title" | "status" | "subagentCount">,
+    agent: Pick<Agent, "harness" | "model" | "thinkingLevel" | "title" | "status" | "subagents">,
     subs: readonly SubSession[] = [],
   ): HarnessModeBadge[] {
     const badges: HarnessModeBadge[] = [];
-    const subCount = Math.max(agent.subagentCount ?? 0, subs.length);
+    const subCount = Math.max(agent.subagents ?? 0, subs.length);
     if (subCount > 0) {
       badges.push({
         id: "claude-team",

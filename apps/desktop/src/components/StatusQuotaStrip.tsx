@@ -1561,7 +1561,7 @@ export const StatusQuotaStrip = memo(function StatusQuotaStrip({
                     const remainRounded = Math.round(win.remainPct);
                     const pctLabel = win.exhausted
                       ? "已用完"
-                      : idx === 0
+                      : visibleWindows.length === 1
                         ? `剩 ${remainRounded}%`
                         : `${remainRounded}%`;
                     return (

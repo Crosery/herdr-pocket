@@ -1,5 +1,5 @@
 import { memo, useCallback, useEffect, useMemo, useState, type RefObject } from "react";
-import type { ChatFoldRow } from "../lib/chatFold";
+import type { ChatRow } from "../lib/chatFold";
 
 interface TurnRailItem {
   id: string;
@@ -24,7 +24,7 @@ function extractTurnPreview(raw: string): string {
   return cleaned.length > MAX_PREVIEW_CHARS ? `${cleaned.slice(0, MAX_PREVIEW_CHARS - 1)}…` : cleaned;
 }
 
-export function extractChatTurnRailItems(rows: readonly ChatFoldRow[]): TurnRailItem[] {
+export function extractChatTurnRailItems(rows: readonly ChatRow[]): TurnRailItem[] {
   const out: TurnRailItem[] = [];
   let idx = 0;
   for (const row of rows) {
@@ -54,7 +54,7 @@ export function extractChatTurnRailItems(rows: readonly ChatFoldRow[]): TurnRail
 }
 
 export interface ChatTurnRailProps {
-  rows: readonly ChatFoldRow[];
+  rows: readonly ChatRow[];
   scrollRef: RefObject<HTMLDivElement | null>;
 }
 

@@ -197,11 +197,13 @@ export function PocketSwitch({
   onCheckedChange,
   disabled,
   label,
+  "data-testid": testId,
 }: {
   checked: boolean;
   onCheckedChange: (v: boolean) => void;
   disabled?: boolean;
   label?: string;
+  "data-testid"?: string;
 }) {
   const state = checked ? "checked" : "unchecked";
   return (
@@ -211,6 +213,7 @@ export function PocketSwitch({
       aria-checked={checked}
       data-state={state}
       data-disabled={disabled ? "" : undefined}
+      data-testid={testId}
       disabled={disabled}
       aria-label={label}
       className="pk-switch"

@@ -72,7 +72,7 @@ export interface HarnessModuleAdapter {
   /** Whether this harness has its own internal subagent/swarm mechanism (while HRP handles cross-session). */
   readonly hasNativeSubagents: boolean;
   detectSpecialModes(
-    agent: Pick<Agent, "harness" | "model" | "thinkingLevel" | "title" | "status" | "subagentCount">,
+    agent: Pick<Agent, "harness" | "model" | "thinkingLevel" | "title" | "status" | "subagents">,
     subs?: readonly SubSession[],
   ): HarnessModeBadge[];
   classifyWorkerRole?(

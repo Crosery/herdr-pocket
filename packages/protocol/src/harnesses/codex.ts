@@ -13,7 +13,7 @@ export const codexHarnessAdapter: HarnessModuleAdapter = {
   hasNativeSubagents: true,
 
   detectSpecialModes(
-    agent: Pick<Agent, "harness" | "model" | "thinkingLevel" | "title" | "status" | "subagentCount">,
+    agent: Pick<Agent, "harness" | "model" | "thinkingLevel" | "title" | "status" | "subagents">,
   ): HarnessModeBadge[] {
     const badges: HarnessModeBadge[] = [];
     if ((agent.thinkingLevel ?? "").trim().toLowerCase() === "persistent") {

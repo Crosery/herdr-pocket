@@ -3146,7 +3146,7 @@ function classifyStatusChipWindowKind(bar: HostQuotaGroupBar): {
   if (win.dedupKey === "week") return { kind: "week", tag: "周" };
   if (win.dedupKey === "day") return { kind: "day", tag: "日" };
   if (win.dedupKey === "month") return { kind: "month", tag: "月" };
-  const rawShort = (bar.windowShort || win.short || "").trim();
+  const rawShort = (bar.windowShort || win.windowShort || "").trim();
   if (/^5h$/i.test(rawShort)) return { kind: "5h", tag: "5h" };
   if (/^(?:周|7d|wk)$/i.test(rawShort)) return { kind: "week", tag: "周" };
   if (/^(?:日|24h|1d)$/i.test(rawShort)) return { kind: "day", tag: "日" };

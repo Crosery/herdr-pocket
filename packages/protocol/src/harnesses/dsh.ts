@@ -5,7 +5,8 @@ const DSH_TUI_MARKER_RE =
   /(?:dsh-tui|@deepseek-harness-tui\/dsh-tui|\bdst\b|deepseek\s+harness|像素鲸鱼|缓存命中|tok\/s)/i;
 const DSH_MODEL_RE =
   /\b(deepseek-(?:chat|reasoner|r1|v[34](?:\.\d+)?(?:-[a-z0-9._-]+)?|flash|coder|pro))\b/i;
-const DSH_EFFORT_RE = /\b(?:effort|推理|思考)[:：\s]+(low|medium|high|max|off|auto)\b/i;
+const DSH_EFFORT_RE =
+  /(?:\b(?:effort|推理|思考)[:：\s]+(low|medium|high|xhigh|max|off|auto)\b|\((low|medium|high|xhigh|max|off|auto)\))/i;
 const DSH_CTX_PCT_RE = /(?:ctx|上下文|context)[\s:：]*(\d{1,3}(?:\.\d+)?)\s*%/i;
 const DSH_TPS_RE = /(\d+(?:\.\d+)?)\s*tok\/s/i;
 const DSH_CACHE_HIT_RE = /(?:缓存命中|cache\s*hit)[\s:：]*(\d{1,3}(?:\.\d+)?)\s*%/i;
@@ -46,7 +47,7 @@ export function parseDshTuiStatusLine(screenText: string, commandHint?: string):
     isDshTui,
     ...(profile ? { profile } : {}),
     ...(modelMatch ? { model: modelMatch[1]!.toLowerCase() } : {}),
-    ...(effortMatch ? { thinkingLevel: effortMatch[1]!.toLowerCase() } : {}),
+    ...(effortMatch ? { thinkingLevel: (effortMatch[1] ?? effortMatch[2] ?? "").toLowerCase() } : {}),
     ...(contextPct !== undefined && Number.isFinite(contextPct) ? { contextPct } : {}),
     ...(tps !== undefined ? { tps } : {}),
     ...(cacheHitPct !== undefined && Number.isFinite(cacheHitPct) ? { cacheHitPct } : {}),
@@ -66,7 +67,7 @@ export const dshHarnessAdapter: HarnessModuleAdapter = {
   hasNativeSubagents: true,
 
   detectSpecialModes(
-    agent: Pick<Agent, "harness" | "model" | "thinkingLevel" | "title" | "status" | "subagentCount">,
+    agent: Pick<Agent, "harness" | "model" | "thinkingLevel" | "title" | "status" | "subagents">,
     subs: readonly SubSession[] = [],
   ): HarnessModeBadge[] {
     const badges: HarnessModeBadge[] = [
@@ -77,7 +78,7 @@ export const dshHarnessAdapter: HarnessModuleAdapter = {
         tone: "sky",
       },
     ];
-    const subCount = Math.max(agent.subagentCount ?? 0, subs.length);
+    const subCount = Math.max(agent.subagents ?? 0, subs.length);
     if (subCount > 0) {
       badges.push({
         id: "dsh-team",

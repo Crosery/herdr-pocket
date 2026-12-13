@@ -164,7 +164,7 @@ export function renderSkillIndexMd(plugins: readonly IndexedPluginSkillMeta[]): 
     "- Always use `--ai` (auto when piped) or `--json`; never scrape colored TTY output.",
     "",
     "## Quick Spatial & Peer Routing",
-    "Locate yourself or inspect this tab: `hrp where`. Grow tab to N equal panes: `hrp split --panes N`. Rearrange panes: `hrp tab rebalance`. Read a colleague's thread read-only: `hrp agents read <pointer>`. Message any local/remote peer immediately (auto-steers busy turns; `--interrupt`/`--mode restart` interrupts first): `hrp agents tell <target> <text>` (reply via `hrp agents reply <id> <text>`).",
+    "Locate yourself or inspect this tab: use `hrp where`. Grow tab to N equal panes: `hrp split --panes N`. Rearrange panes: `hrp tab rebalance`. Read a colleague's thread read-only: `hrp agents read <pointer>`. Reading does not contact the colleague. Message any local/remote peer immediately (auto-steers busy turns; `--interrupt`/`--mode restart` interrupts first): `hrp agents tell <target> <text>` (reply via `hrp agents reply <id> <text>`).",
     "",
     "## Routing Table (Read On Demand)",
     "Read ONLY the matching file in this folder before running commands:",

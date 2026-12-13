@@ -72,7 +72,7 @@ export function getHarnessModuleAdapter(harness?: string | null): HarnessModuleA
 }
 
 export function detectAgentSpecialModes(
-  agent: Pick<Agent, "harness" | "model" | "thinkingLevel" | "title" | "status" | "subagentCount">,
+  agent: Pick<Agent, "harness" | "model" | "thinkingLevel" | "title" | "status" | "subagents">,
   subs?: readonly SubSession[],
 ): HarnessModeBadge[] {
   return getHarnessModuleAdapter(agent.harness).detectSpecialModes(agent, subs);
