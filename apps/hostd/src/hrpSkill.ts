@@ -3,11 +3,11 @@
  *
  * Design principles (`impeccable` / `xcu`-inspired):
  * - Single ultra-minimal routing index (`SKILL.md`, strictly <= 40 lines), zero prompt bloat.
- * - Strict negative trigger boundary: activates ONLY on explicit Herdr Pocket (`hrp`)
- *   or enabled `hrp plugin` requests — never on general coding, shell, or web lookup tasks.
+ * - Stable discovery metadata for peer collaboration, page actions and native app control.
+ *   Plugin state belongs in the on-demand body, never in the model's always-loaded description.
  * - Modular on-demand sub-skills under `reference/*.md` (`platform.md`, `plugin-browser.md`, `catalog.md`).
- * - Purely opt-in: NEVER installed automatically; `syncHrpSkill()` refreshes ONLY already-installed
- *   harness directories when plugin state changes.
+ * - Plugin changes refresh existing installations only. Provisioning is a separate
+ *   operation controlled by the experimental auto-collaboration setting.
  */
 
 import { existsSync, mkdirSync, readdirSync, readFileSync, rmdirSync, unlinkSync, writeFileSync } from "node:fs";
@@ -138,6 +138,10 @@ export function resolveIndexedPlugins(opts?: {
   ];
 }
 
+// Harnesses may include the frontmatter in every turn. Never interpolate runtime data here.
+const DISCOVERY_DESCRIPTION =
+  "Use hrp for cross-pane or cross-device collaboration in Herdr Pocket. Use enabled AI Browser for web page actions and DOM checks, and OpenCU for native desktop apps or Android. Do NOT trigger for general coding, shell tasks, file edits or web search.";
+
 export function renderSkillIndexMd(plugins: readonly IndexedPluginSkillMeta[]): string {
   const pluginRows = plugins.map((p) => {
     const status = p.enabled ? "enabled" : "disabled";
@@ -153,14 +157,15 @@ export function renderSkillIndexMd(plugins: readonly IndexedPluginSkillMeta[]): 
   return [
     "---",
     "name: hrp",
-    "description: Dynamic index for Herdr Pocket CLI (`hrp`). Inside a bound Pocket session, keep native subagents/swarms for in-instance work and proactively use `hrp` for cross-session/cross-pane/cross-device collaboration (`where`, `split`, `tab rebalance`, `agents read`, `agents tell`, `agents reply`) or enabled `hrp plugin` tasks. Do NOT trigger for general coding, shell tasks, file edits, browser tabs, or web search.",
+    `description: ${DISCOVERY_DESCRIPTION}`,
     "---",
     "",
     "# hrp — Dynamic Index Skill",
     "",
     "## Trigger & Cross-Boundary Collaboration",
     "- **In-instance**: use your own native subagent / `/swarm` / team tools. **Cross-boundary** (other panes, spaces, devices, or checking spatial position): proactively use `hrp` without waiting for reminders.",
-    "- Never auto-invoke for ordinary git/shell commands, codebase edits, browser tabs, or generic web lookup.",
+    "- For page actions use `hrp plugin browser status` then `snapshot`. For native UI or Android use `hrp cu doctor` then `state`. Check only the matching plugin and respect disabled settings.",
+    "- Skip ordinary git/shell commands, codebase edits and general web searches.",
     "- Always use `--ai` (auto when piped) or `--json`; never scrape colored TTY output.",
     "",
     "## Quick Spatial & Peer Routing",
@@ -721,6 +726,37 @@ const EXTRA_AUTO_COLLAB_SKILL_DIRS: ReadonlyArray<{ id: string; rootRel: string;
   { id: "omp", rootRel: ".omp", skillsRel: join(".omp", "agent", "skills", HRP_SKILL_NAME) },
 ];
 
+/** Automatic sync owns generated indexes only. Explicit CLI installation stays separate. */
+function syncManagedTargets(homeDir: string, bundle: HrpSkillBundle, provision: boolean) {
+  const targets = [
+    ...parseSkillHarnesses(undefined, { homeDir, mode: provision ? "install" : "sync" })
+      .map((id) => ({ id, dir: skillDirPath(id, homeDir) })),
+    ...EXTRA_AUTO_COLLAB_SKILL_DIRS.filter((extra) => existsSync(join(homeDir, extra.rootRel)))
+      .map(({ id, skillsRel }) => ({ id, dir: join(homeDir, skillsRel) })),
+  ];
+  const installedTargets: string[] = [];
+  let updatedCount = 0;
+  for (const { id, dir } of targets) {
+    try {
+      const file = join(dir, "SKILL.md");
+      if (existsSync(file)) {
+        // An unrelated hand-written skill may use the same short name.
+        if (!/^---\nname: hrp\ndescription: [^\n]+\n---\n\n# hrp — Dynamic Index Skill\n/.test(readFileSync(file, "utf8"))) continue;
+      } else if (!provision) continue;
+      if (!isTargetBundleUpToDate(dir, bundle) && writeBundleToSkillDir(dir, bundle)) updatedCount++;
+      installedTargets.push(id);
+    } catch {
+      // One inaccessible harness must not prevent the others from seeing a plugin change.
+    }
+  }
+  return { installedTargets, updatedCount };
+}
+
+/** A plugin toggle must not install a skill into a new harness. */
+export function refreshInstalledHrpSkills(configPath: string): number {
+  return syncManagedTargets(resolveSkillHome(), renderHrpSkillBundle({ configPath }), false).updatedCount;
+}
+
 /**
  * Experimental default-on auto-collaboration sync (`experimental.hrpAutoCollab = true`).
  * Keeps `syncHrpSkill()` strictly opt-in while allowing the desktop/hostd experimental
@@ -737,35 +773,12 @@ export function ensureExperimentalHrpCollabSkill(opts?: {
   installedTargets: string[];
   updatedCount: number;
 } {
-  let enabled = true;
-  try {
-    const cfg = readClientConfig(opts?.configPath).config;
-    enabled = cfg.experimental?.hrpAutoCollab !== false;
-  } catch {
-    enabled = true;
-  }
-  if (!enabled) {
+  const { config, problems } = readClientConfig(opts?.configPath);
+  if (config.experimental?.hrpAutoCollab === false || problems.some((p) => p.level === "error")) {
     return { enabled: false, installedTargets: [], updatedCount: 0 };
   }
 
   const homeDir = resolveSkillHome(opts?.homeDir);
-  const res = installHrpSkill({
-    homeDir,
-    configPath: opts?.configPath,
-    plugins: opts?.plugins,
-  });
-  const installedTargets: string[] = res.targets.map((t) => t.harness);
-  let updatedCount = res.targets.filter((t) => t.status !== "unchanged").length;
-
   const bundle = renderHrpSkillBundle({ configPath: opts?.configPath, plugins: opts?.plugins });
-  for (const extra of EXTRA_AUTO_COLLAB_SKILL_DIRS) {
-    if (!existsSync(join(homeDir, extra.rootRel))) continue;
-    const skillDir = join(homeDir, extra.skillsRel);
-    installedTargets.push(extra.id);
-    if (!isTargetBundleUpToDate(skillDir, bundle)) {
-      if (writeBundleToSkillDir(skillDir, bundle)) updatedCount += 1;
-    }
-  }
-
-  return { enabled: true, installedTargets, updatedCount };
+  return { enabled: true, ...syncManagedTargets(homeDir, bundle, true) };
 }
