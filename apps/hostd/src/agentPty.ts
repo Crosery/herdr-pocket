@@ -1,6 +1,6 @@
 import { userInfo } from "node:os";
 import { posix, win32 } from "node:path";
-import { canonicalUnifloHarnessId, isKnownAgentHarness, SHELL_HARNESSES } from "@herdr-pocket/protocol";
+import { canonicalUnifloHarnessId, inferHarnessFromArgv, isKnownAgentHarness, SHELL_HARNESSES } from "@herdr-pocket/protocol";
 import { programName } from "./platform.ts";
 import type { HcTerminal } from "./hc.ts";
 
@@ -60,7 +60,10 @@ export function launcherName(command: string): string {
 export function ptyLauncher(t: HcTerminal): string | undefined {
   const label = t.labels?.[LAUNCHER_LABEL];
   if (label) return canonicalUnifloHarnessId(label) ?? label;
-  const argv = t.argv;
+  return launcherFromArgv(t.argv);
+}
+
+function launcherFromArgv(argv: string[] | undefined): string | undefined {
   if (!argv?.length) return;
   const i = launcherName(argv[0]!) === "herdr-pocket-exec" ? 1 : 0;
   const command = argv[i + 2];
@@ -82,6 +85,25 @@ export function ptyLauncher(t: HcTerminal): string | undefined {
     program = /^& '((?:''|[^'])+)'(?: |$)/.exec(invocation)?.[1]?.replaceAll("''", "'");
   }
   if (program && isKnownAgentHarness(launcherName(program))) return canonicalUnifloHarnessId(launcherName(program));
+}
+
+/** Evidence may grow from an address-only CLI receipt. An observed owner,
+ * creation stamp or launcher must never disappear or change during delivery. */
+export function matchesPty(t: HcTerminal, previous?: HcTerminal, requested?: string): boolean {
+  if (previous && (previous.address !== t.address ||
+      (previous.pid != null && t.pid !== previous.pid) ||
+      (previous.created_ms != null && t.created_ms !== previous.created_ms))) return false;
+  const expected = previous && ptyLauncher(previous);
+  const actual = ptyLauncher(t);
+  if (expected && expected !== actual) return false;
+  if (requested) {
+    const requestedId = canonicalUnifloHarnessId(requested);
+    if (actual && requestedId !== actual) return false;
+    const foreground = hasChild(t) && inferHarnessFromArgv(t.foreground?.argv);
+    if (foreground && foreground !== requestedId) return false;
+  }
+  const command = launcherFromArgv(t.argv);
+  return !command || command === actual;
 }
 
 // cmd /K and PowerShell -NoExit retain the same owner PID and argv on both

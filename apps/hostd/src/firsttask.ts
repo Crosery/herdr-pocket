@@ -7,10 +7,13 @@
  * answer that question for the person.
  */
 import { SHELL_HARNESSES } from "@herdr-pocket/protocol";
-import { launcherName, observePty, returnedShell, waitingForAgent } from "./agentPty.ts";
+import { launcherName, matchesPty, observePty, returnedShell, waitingForAgent } from "./agentPty.ts";
 import { HcAdapter, type HcTerminal } from "./hc.ts";
 
 export interface TypeTaskDeps {
+  /** Creation receipt when available, before the first terminal.list refresh. */
+  initial?: HcTerminal;
+  launcher?: string;
   /** The terminal as the desktop app lists it now (undefined until it shows up). */
   terminal(): Promise<HcTerminal | undefined>;
   /** Its visible screen as plain text. */
@@ -65,7 +68,10 @@ export async function typeFirstTask(task: string, d: TypeTaskDeps, o: TypeTaskOp
   const pollMs = o.pollMs ?? 700;
   const t0 = d.now();
   let last = "";
-  let previous: HcTerminal | undefined;
+  let previous = d.initial && observePty(d.initial);
+  if (previous && !matchesPty(previous, undefined, d.launcher)) {
+    return { ok: false, waitedMs: 0, reason: "终端已更换，任务没打进去" };
+  }
   let sameSince = t0;
   let why = "它一直没准备好";
   for (;;) {
@@ -73,9 +79,7 @@ export async function typeFirstTask(task: string, d: TypeTaskDeps, o: TypeTaskOp
     if (waited > timeoutMs) return { ok: false, waitedMs: waited, reason: `等了 ${Math.round(timeoutMs / 1000)} 秒，${why}，任务没打进去` };
     const raw = await d.terminal().catch(() => undefined);
     // Bind the wait itself to the original PTY, not just the eventual paste.
-    if (raw && previous && (raw.address !== previous.address ||
-        (previous.pid != null && raw.pid !== previous.pid) ||
-        (previous.created_ms != null && raw.created_ms !== previous.created_ms))) {
+    if (raw && !matchesPty(raw, previous, d.launcher)) {
       return { ok: false, waitedMs: waited, reason: "终端已更换，任务没打进去" };
     }
     const t = raw && observePty(raw, previous);
