@@ -967,9 +967,19 @@ function QuotaOverviewPopover({
                 <span>花费</span>
               </button>
             </div>
-            {activeTab === "quotas" && displayUpdatedAt > 0 ? (
-              <span className="qov-head-time">{relTime(displayUpdatedAt)}</span>
-            ) : null}
+            {activeTab === "quotas" && (displayUpdatedAt > 0 || groups.some((g) => g.stale) || accounts.some((a) => Boolean((a as { stale?: boolean }).stale))) ? (() => {
+              const hasStale = groups.some((g) => g.stale) || accounts.some((a) => Boolean((a as { stale?: boolean }).stale));
+              return (
+                <span
+                  className={`qov-head-time${hasStale ? " is-stale" : ""}`}
+                  data-testid="qov-updated-at"
+                  data-stale={hasStale ? "true" : undefined}
+                  title={hasStale ? "最近刷新未返回新数据，当前展示上次成功读取的缓存值" : undefined}
+                >
+                  {hasStale ? "上次成功读取（缓存）" : relTime(displayUpdatedAt)}
+                </span>
+              );
+            })() : null}
           </div>
           <div className="qov-head-actions">
             <PocketIconButton
@@ -1133,6 +1143,15 @@ function QuotaOverviewPopover({
                             {isContextualCard ? (
                               <span className="qov-current-badge">当前窗口</span>
                             ) : null}
+                            {group.stale ? (
+                              <span
+                                className="qov-source-pill mono"
+                                data-testid="qov-stale-badge"
+                                title="最近刷新失败，当前保留上次成功读取的缓存值"
+                              >
+                                缓存
+                              </span>
+                            ) : null}
                           </div>
                           {group.source ? (
                             <span className="qov-source-pill mono">{group.source}</span>
@@ -1204,6 +1223,7 @@ function QuotaOverviewPopover({
                               <div className="qov-bar-foot">
                                 <span className="qov-bar-used mono num">
                                   已用 {fmtPctClean(bar.usedPct)}
+                                  {bar.stale ? " · 上次成功读取" : ""}
                                   {bar.note ? ` · ${bar.note}` : ""}
                                 </span>
                                 {bar.pace ? (
@@ -1710,6 +1730,7 @@ export const StatusQuotaStrip = memo(function StatusQuotaStrip({
                   : "";
             const hostTooltipNote =
               hostNames.length > 0 ? ` · 设备：${hostNames.join("、")}` : "";
+            const staleTooltipNote = g.stale ? " · 上次成功读取（缓存）" : "";
             const contextPrefix = selection.matchedWindow ? "当前窗口 · " : "";
             const tooltipLines = allWindows
               .map((w) => {
@@ -1723,13 +1744,14 @@ export const StatusQuotaStrip = memo(function StatusQuotaStrip({
               <button
                 key={g.id}
                 type="button"
-                className={`v3-status-btn v3-quota-chip mono tone-${g.tone} is-${g.tone}${visibleWindows.length > 1 ? " is-multi-window" : ""}${g.alertSeverity ? ` alert-${g.alertSeverity}` : ""}${popoverOpen && focusedGroupId === g.id ? " is-active" : ""}`}
+                className={`v3-status-btn v3-quota-chip mono tone-${g.tone} is-${g.tone}${visibleWindows.length > 1 ? " is-multi-window" : ""}${g.stale ? " is-stale" : ""}${g.alertSeverity ? ` alert-${g.alertSeverity}` : ""}${popoverOpen && focusedGroupId === g.id ? " is-active" : ""}`}
                 data-testid="status-quota-chip"
                 data-provider={g.id}
+                data-stale={g.stale ? "true" : undefined}
                 data-contextual={selection.matchedWindow ? "true" : "false"}
                 data-window-count={String(visibleWindows.length)}
                 aria-expanded={popoverOpen && focusedGroupId === g.id}
-                title={`${contextPrefix}${g.title} · ${tooltipLines}${hostTooltipNote}\n${overviewHint}`}
+                title={`${contextPrefix}${g.title} · ${tooltipLines}${staleTooltipNote}${hostTooltipNote}\n${overviewHint}`}
                 onMouseEnter={(e) => openChipHover(e.currentTarget)}
                 onFocus={(e) => openChipHover(e.currentTarget)}
                 onBlur={closeChipHover}
@@ -1789,19 +1811,22 @@ export const StatusQuotaStrip = memo(function StatusQuotaStrip({
             const hostTooltipNote =
               hostNames.length > 0 ? ` · 设备：${hostNames.join("、")}` : "";
             const noteSuffix = acc.statusNote ? ` · ${acc.statusNote}` : "";
+            const accStale = Boolean((acc as { stale?: boolean }).stale);
+            const accStaleNote = accStale ? " · 上次成功读取（缓存）" : "";
             const contextPrefix = selection.matchedWindow ? "当前窗口 · " : "";
             const accountFocusKey = acc.providerKey;
             return (
               <button
                 key={`${acc.id}-${acc.source}`}
                 type="button"
-                className={`v3-status-btn v3-quota-chip is-account-only mono tone-${accTone} is-${accTone}${popoverOpen && focusedGroupId === accountFocusKey ? " is-active" : ""}`}
+                className={`v3-status-btn v3-quota-chip is-account-only mono tone-${accTone} is-${accTone}${accStale ? " is-stale" : ""}${popoverOpen && focusedGroupId === accountFocusKey ? " is-active" : ""}`}
                 data-testid="status-quota-chip"
                 data-provider={acc.providerKey}
                 data-account-only="true"
+                data-stale={accStale ? "true" : undefined}
                 data-contextual={selection.matchedWindow ? "true" : "false"}
                 aria-expanded={popoverOpen && focusedGroupId === accountFocusKey}
-                title={`${contextPrefix}${acc.providerTitle} · ${statusText}${noteSuffix}${hostTooltipNote}\n${overviewHint}`}
+                title={`${contextPrefix}${acc.providerTitle} · ${statusText}${noteSuffix}${accStaleNote}${hostTooltipNote}\n${overviewHint}`}
                 onMouseEnter={(e) => openChipHover(e.currentTarget)}
                 onFocus={(e) => openChipHover(e.currentTarget)}
                 onBlur={closeChipHover}
@@ -1862,6 +1887,7 @@ export const StatusQuotaStrip = memo(function StatusQuotaStrip({
                     <ModelBrandIcon provider={primaryGroup.brandProvider} label={primaryGroup.title} size={13} />
                     <span className="truncate">{primaryGroup.title}</span>
                     {selection.matchedWindow ? <span className="v3-qh-tag">当前窗口</span> : null}
+                    {primaryGroup.stale ? <span className="v3-qh-tag" data-testid="status-quota-hover-stale">缓存</span> : null}
                     {isMultiHost && (primaryGroup.hostNames?.length ?? 0) > 0 ? (
                       <span className="v3-qh-host mono">{primaryGroup.hostNames!.length}设备</span>
                     ) : null}
@@ -1888,6 +1914,9 @@ export const StatusQuotaStrip = memo(function StatusQuotaStrip({
                         </div>
                       );
                     })}
+                    {primaryGroup.stale ? (
+                      <div className="v3-rt-card-sub">上次成功读取（刷新恢复后自动更新）</div>
+                    ) : null}
                     {isMultiHost && (primaryGroup.hostNames?.length ?? 0) > 0 ? (
                       <div className="v3-rt-card-sub truncate">
                         设备：{primaryGroup.hostNames!.join(" · ")}

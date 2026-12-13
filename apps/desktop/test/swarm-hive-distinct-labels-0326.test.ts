@@ -97,4 +97,31 @@ describe("SwarmHiveVisuals two-pass final-label and truncated SVG graph deduplic
     assert.equal(map.get("k2")?.displayName, "watchdog");
     assert.notEqual(map.get("k3")?.graphLabel, map.get("k4")?.graphLabel);
   });
+
+  test("15-worker hive surfaces hidden graph node count while keeping all 15 workers in the roster", () => {
+    const subs: SubSession[] = Array.from({ length: 15 }, (_, i) => ({
+      key: `agy:w-${i + 1}`,
+      harness: "antigravity",
+      title: `worker-${i + 1}`,
+      status: "working",
+      updatedAt: i + 1,
+    }));
+    const overview: SwarmHiveOverview = {
+      isSwarmHive: true,
+      coordinatorLabel: "蜂王",
+      workingCount: 15,
+      totalCount: 15,
+      workers: subs.map((s, i) => ({
+        key: s.key,
+        rosterName: `worker-${i + 1}`,
+        roleLabel: "工蜂",
+        status: "working",
+        headline: "",
+      })),
+    };
+    const html = renderToStaticMarkup(
+      createElement(SwarmHiveMapStrip, { overview, items: subs, defaultShowGraph: true, onSelectWorker: () => {} }),
+    );
+    assert.match(html, /另有 3 名见下方列表/);
+  });
 });

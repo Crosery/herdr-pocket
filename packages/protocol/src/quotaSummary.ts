@@ -75,6 +75,7 @@ export interface HostQuotaGroupBar {
   hostId?: string;
   hostName?: string;
   hostNames?: string[];
+  stale?: boolean;
   pace: QuotaPaceSummary | null;
   alertSeverity: QuotaAlertSeverity | null;
 }
@@ -90,6 +91,7 @@ export interface HostQuotaProviderGroup {
   hostId?: string;
   hostName?: string;
   hostNames?: string[];
+  stale?: boolean;
   minRemainPct: number;
   maxUsedPct: number;
   tone: InlineQuotaTone;
@@ -1696,6 +1698,7 @@ export function groupHostQuotasForStatusBar(
         entry.win,
       );
 
+      const barStale = Boolean((entry.bar as { stale?: boolean }).stale);
       const groupBar: HostQuotaGroupBar = {
         label: cleanLabel,
         windowShort,
@@ -1710,6 +1713,7 @@ export function groupHostQuotasForStatusBar(
         ...(hostId ? { hostId } : {}),
         ...(hostName ? { hostName } : {}),
         ...(hostNames ? { hostNames } : {}),
+        ...(barStale ? { stale: true } : {}),
         pace,
         alertSeverity,
       };
@@ -1722,9 +1726,11 @@ export function groupHostQuotasForStatusBar(
           (existing.resetAt === undefined && groupBar.resetAt !== undefined) ||
           (existing.windowMinutes === undefined && groupBar.windowMinutes !== undefined);
         const nextBar = shouldUpgrade ? groupBar : existing;
+        const mergedStale = Boolean(existing.stale && groupBar.stale);
         dedupedBars[existingPos] = {
           ...nextBar,
           ...(mergedHostNames.length > 0 ? { hostNames: mergedHostNames } : {}),
+          ...(mergedStale ? { stale: true } : {}),
         };
         continue;
       }
@@ -1783,6 +1789,7 @@ export function groupHostQuotasForStatusBar(
         ...(firstHostId ? { hostId: firstHostId } : {}),
         ...(firstHostName ? { hostName: firstHostName } : {}),
         ...(groupHostNames.length > 0 ? { hostNames: groupHostNames } : {}),
+        ...(dedupedBars.some((b) => b.stale) ? { stale: true } : {}),
         minRemainPct,
         maxUsedPct,
         tone: toneForMinRemain(minRemainPct),
@@ -2023,6 +2030,7 @@ export function aggregateMultiHostQuotas(
           globalSources.push(source);
         }
 
+        const rawBarStale = Boolean((rawBar as { stale?: boolean }).stale);
         hostEntry.quotas.push({
           provider: rawBar.provider.trim(),
           label: typeof rawBar.label === "string" ? rawBar.label.trim() : "",
@@ -2032,9 +2040,10 @@ export function aggregateMultiHostQuotas(
           ...(note ? { note } : {}),
           ...(windowMinutes !== undefined ? { windowMinutes } : {}),
           ...(source ? { source } : {}),
+          ...(rawBarStale ? { stale: true } : {}),
           hostId: hostEntry.hostId,
           hostName: hostEntry.hostName,
-        });
+        } as AgentQuotaBar);
       }
     }
 
@@ -2064,6 +2073,7 @@ export function aggregateMultiHostQuotas(
         hostEntry.sources.push(source);
         globalSources.push(source);
 
+        const rawAccStale = Boolean((rawAcc as { stale?: boolean }).stale);
         hostEntry.accounts.push({
           id: sanitizedId,
           provider,
@@ -2073,10 +2083,11 @@ export function aggregateMultiHostQuotas(
           status,
           ...(statusNote ? { statusNote } : {}),
           ...(balanceText ? { balanceText } : {}),
+          ...(rawAccStale ? { stale: true } : {}),
           quotaCount,
           hostId: hostEntry.hostId,
           hostName: hostEntry.hostName,
-        });
+        } as HostSubscriptionAccount);
       }
     }
   }
@@ -2283,6 +2294,7 @@ export function aggregateMultiHostQuotas(
           rec.win,
         );
 
+        const recBarStale = Boolean((rec.bar as { stale?: boolean }).stale);
         const groupBar: HostQuotaGroupBar = {
           label: cleanLabel,
           windowShort,
@@ -2297,6 +2309,7 @@ export function aggregateMultiHostQuotas(
           hostId: rec.hostId,
           hostName: rec.hostName,
           hostNames: [...rec.hostNames],
+          ...(recBarStale ? { stale: true } : {}),
           pace,
           alertSeverity,
         };
@@ -2346,6 +2359,7 @@ export function aggregateMultiHostQuotas(
           ...(firstHostId ? { hostId: firstHostId } : {}),
           ...(firstHostName ? { hostName: firstHostName } : {}),
           ...(groupHostNames.length > 0 ? { hostNames: groupHostNames } : {}),
+          ...(groupBars.some((b) => b.stale) ? { stale: true } : {}),
           minRemainPct,
           maxUsedPct,
           tone: toneForMinRemain(minRemainPct),
@@ -2481,12 +2495,16 @@ export function aggregateMultiHostQuotas(
       const balanceText = winner.account.balanceText || loser.account.balanceText;
       const statusNote = winner.account.statusNote || loser.account.statusNote;
 
+      const mergedAccStale = Boolean(
+        (existing.account as { stale?: boolean }).stale && (candidate.account as { stale?: boolean }).stale,
+      );
       accountMap.set(dedupKey, {
         groupId: winner.groupId,
         updatedAt: Math.max(existing.updatedAt, candidate.updatedAt),
         firstSeen: existing.firstSeen,
         account: {
           id: winner.account.id || loser.account.id,
+          ...(mergedAccStale ? { stale: true } : {}),
           provider: winner.account.provider,
           source: winner.account.source,
           ...(winner.account.account ? { account: winner.account.account } : {}),
