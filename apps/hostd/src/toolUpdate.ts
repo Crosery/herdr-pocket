@@ -380,7 +380,7 @@ export class ToolUpdateManager {
 
   getStatus(jobId?: string): ToolUpdateJobSnapshot | null {
     if (!this.activeJob) return null;
-    if (jobId && this.activeJob.snapshot.jobId !== jobId) return this.activeJob.snapshot;
+    if (jobId && this.activeJob.snapshot.jobId !== jobId) return null;
     return this.cloneSnapshot(this.activeJob.snapshot);
   }
 
@@ -393,25 +393,6 @@ export class ToolUpdateManager {
   }
 
   async startOrJoinUpdate(opts: { targets?: HostToolId[]; waitMs?: number } = {}): Promise<ToolUpdateJobSnapshot> {
-    if (this.activeJob?.snapshot.running) {
-      const wait = Math.min(Math.max(Number(opts.waitMs ?? 2000), 0), 25_000);
-      if (wait > 0) {
-        let t: NodeJS.Timeout | undefined;
-        try {
-          await Promise.race([
-            this.activeJob.donePromise,
-            new Promise<void>((r) => {
-              t = setTimeout(r, wait);
-              t.unref?.();
-            }),
-          ]);
-        } finally {
-          if (t) clearTimeout(t);
-        }
-      }
-      return this.cloneSnapshot(this.activeJob.snapshot);
-    }
-
     const now = this.deps.now ?? Date.now;
     const tools = this.deps.getTools();
     const validTargets: HostToolId[] = ["hc", "herdr", "app", "uniflo", "hostd"];
@@ -420,6 +401,22 @@ export class ToolUpdateManager {
       : (validTargets.filter((t) => t !== "hostd" && Boolean(tools[t])) as HostToolId[]);
 
     const dedupTargets = [...new Set(requested)];
+    const active = this.activeJob;
+    if (active?.snapshot.running) {
+      const snap = active.snapshot;
+      // The fleet dispatcher can request hostd after its initial wait for other tools expires.
+      // Merge explicit requests into the same bounded queue; never admit a new target after hostd starts.
+      const additions = opts.targets?.length ? dedupTargets.filter((id) => !snap.targets.includes(id)) : [];
+      if (additions.length) {
+        if (snap.current === "hostd" || snap.completed.some((item) => item.id === "hostd")) {
+          throw new Error("hostd 正在升级，重连后请重试其他组件");
+        }
+        const pos = snap.targets.indexOf("hostd");
+        snap.targets.splice(pos < 0 ? snap.targets.length : pos, 0, ...additions.filter((id) => id !== "hostd"));
+        if (additions.includes("hostd")) snap.targets.push("hostd");
+      }
+      return this.waitForJob(active, opts.waitMs ?? 2000);
+    }
     if (dedupTargets.length === 0) {
       return {
         jobId: `tu-${randomUUID().slice(0, 8)}`,
@@ -447,10 +444,16 @@ export class ToolUpdateManager {
       startedAt: now(),
     };
 
-    const donePromise = this.runJob(snap);
+    const donePromise = Promise.resolve().then(() => this.runJob(snap));
     this.activeJob = { snapshot: snap, donePromise };
+    return this.waitForJob(this.activeJob, opts.waitMs ?? 15_000);
+  }
 
-    const waitMs = Math.min(Math.max(Number(opts.waitMs ?? 15_000), 0), 25_000);
+  private async waitForJob(
+    { snapshot: snap, donePromise }: NonNullable<ToolUpdateManager["activeJob"]>,
+    requestedMs: number,
+  ): Promise<ToolUpdateJobSnapshot> {
+    const waitMs = Math.min(Math.max(Number(requestedMs), 0), 25_000);
     if (waitMs > 0) {
       let t: NodeJS.Timeout | undefined;
       try {
@@ -480,7 +483,16 @@ export class ToolUpdateManager {
   private async runJob(snap: ToolUpdateJobSnapshot): Promise<ToolUpdateJobSnapshot> {
     const now = this.deps.now ?? Date.now;
     try {
-      for (const target of snap.targets) {
+      for (;;) {
+        const target = snap.targets[snap.completed.length];
+        if (!target) {
+          snap.current = undefined;
+          snap.currentMessage = undefined;
+          await this.deps.refreshUpstream().catch(() => {});
+          // A viewer may have extended the queue while upstream requests were in flight.
+          if (snap.completed.length === snap.targets.length) break;
+          continue;
+        }
         snap.current = target;
         snap.currentMessage = target === "hostd" ? "正在检查安装目录与最新版本…" : `正在更新 ${target}…`;
         let res: ToolUpdateItemResult;
@@ -499,7 +511,6 @@ export class ToolUpdateManager {
         snap.completed.push(res);
         this.deps.log?.(`tool update ${target}: ${res.status} (${res.message})`);
       }
-      await this.deps.refreshUpstream().catch(() => {});
       snap.tools = this.deps.getTools();
     } finally {
       snap.current = undefined;
