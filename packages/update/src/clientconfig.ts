@@ -21,6 +21,8 @@ export interface LoadedClientConfig {
   problems: ConfigProblem[];
   /** The file is there but is not JSON: writers refuse to replace it. */
   broken?: string;
+  /** Empty input still reads as {}. Consumers with side effects can distinguish an interrupted write. */
+  blank?: true;
 }
 
 export function readClientConfig(path = clientConfigPath()): LoadedClientConfig {
@@ -28,7 +30,8 @@ export function readClientConfig(path = clientConfigPath()): LoadedClientConfig 
   let raw: unknown;
   try {
     const text = readFileSync(path, "utf8").replace(/^﻿/, "");
-    raw = text.trim() ? JSON.parse(text) : {};
+    if (!text.trim()) return { path, exists: true, raw: {}, blank: true, ...parseClientConfig({}) };
+    raw = JSON.parse(text);
   } catch (e) {
     const broken = (e as Error).message;
     const parsed = parseClientConfig(undefined);
