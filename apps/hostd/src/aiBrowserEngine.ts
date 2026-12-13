@@ -1143,6 +1143,7 @@ function delay(ms: number): Promise<void> {
 const MAX_PREVIEW_DATA_CHARS = 120_000;
 
 export class AiBrowserEngine {
+  private static readonly poolOptions = { preferHeadlessShell: true, persistentProfile: true, backingScale: 2 } as const;
   readonly pool: CdpBrowserPool;
   private spaces = new Map<string, ManagedSpace>();
   private activeSpaceId: string | null = null;
@@ -1186,12 +1187,7 @@ export class AiBrowserEngine {
     // Allow dedicated OS-isolated persistent work profiles only when a real per-profile pool factory exists
     // (production default or explicit injected factory); single-pool mocks without a factory fail closed.
     this.supportsIsolatedWorkProfiles = !opts?.pool || Boolean(opts?.createIsolatedProfilePool);
-    this.pool =
-      opts?.pool ??
-      new CdpBrowserPool(this.profileRoot, {
-        preferHeadlessShell: true,
-        persistentProfile: true,
-      });
+    this.pool = opts?.pool ?? new CdpBrowserPool(this.profileRoot, AiBrowserEngine.poolOptions);
     this.unsubPopup = this.pool.onPopupCreated((info) => {
       void this.handlePopupTarget(info).catch(() => {});
     });
@@ -1208,11 +1204,7 @@ export class AiBrowserEngine {
     mkdirSync(profileDir, { recursive: true, mode: 0o700 });
     const pool = this.createIsolatedProfilePool
       ? this.createIsolatedProfilePool(safeProfileId, profileDir)
-      : new CdpBrowserPool(this.profileRoot, {
-          preferHeadlessShell: true,
-          persistentProfile: true,
-          profileSubdir,
-        });
+      : new CdpBrowserPool(this.profileRoot, { ...AiBrowserEngine.poolOptions, profileSubdir });
     const unsubPopup = pool.onPopupCreated((info) => {
       void this.handlePopupTarget(info).catch(() => {});
     });
@@ -1923,12 +1915,12 @@ export class AiBrowserEngine {
     if (!sess || sess.closed) return;
     let vp = sp.lastViewport ?? sp.pendingViewport;
     if (!vp && openerSess && !openerSess.closed && openerSess.viewportW > 0 && openerSess.viewportH > 0) {
-      vp = { width: openerSess.viewportW, height: openerSess.viewportH, dpr: 1 };
+      vp = { width: openerSess.viewportW, height: openerSess.viewportH, dpr: openerSess.viewportDpr ?? 1 };
     }
     if (!vp || !Number.isFinite(vp.width) || !Number.isFinite(vp.height) || vp.width <= 0 || vp.height <= 0) {
       return;
     }
-    if (sess.viewportW === vp.width && sess.viewportH === vp.height) return;
+    if (sess.viewportW === vp.width && sess.viewportH === vp.height && sess.viewportDpr === (vp.dpr ?? 1)) return;
     if (typeof sess.setViewport === "function") {
       await sess.setViewport(vp.width, vp.height, vp.dpr ?? 1).catch(() => {});
     } else if (typeof sess.dispatchInput === "function") {
@@ -1964,7 +1956,7 @@ export class AiBrowserEngine {
       ownerSpace.lastViewport ??
       ownerSpace.pendingViewport ??
       (openerSess && openerSess.viewportW >= 320 && openerSess.viewportH >= 240
-        ? { width: openerSess.viewportW, height: openerSess.viewportH, dpr: 1 }
+        ? { width: openerSess.viewportW, height: openerSess.viewportH, dpr: openerSess.viewportDpr ?? 1 }
         : undefined);
 
     const label = `p${ownerSpace.nextPageNum++}`;

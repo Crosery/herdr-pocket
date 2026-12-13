@@ -232,12 +232,7 @@ export function PortalRemoteStage({
           const isLocal = Boolean((localId && localId === item.hostId) || transport.kind === "local");
           vpTimer = setTimeout(() => {
             vpTimer = null;
-            const liveTransport = resolvePortalTransport(item.hostId, localHostIdStore.get(), liveFrameRef.current);
-            const dpr =
-              (isLocal || liveTransport.isDirect) && typeof window !== "undefined"
-                ? Math.min(2, window.devicePixelRatio || 1)
-                : 1;
-            onViewportChangeRef.current?.({ width: w, height: h, dpr });
+            onViewportChangeRef.current?.({ width: w, height: h, dpr: window.devicePixelRatio || 1 });
           }, isLocal ? 40 : 140);
         }
       }
@@ -250,7 +245,11 @@ export function PortalRemoteStage({
     }
     const ro = new ResizeObserver(updateSize);
     ro.observe(el);
+    // Moving a window to a different display can change DPR without resizing its CSS box.
+    const watchDisplay = Boolean(onViewportChangeRef.current);
+    if (watchDisplay) window.addEventListener("resize", updateSize);
     return () => {
+      if (watchDisplay) window.removeEventListener("resize", updateSize);
       if (vpTimer) clearTimeout(vpTimer);
       ro.disconnect();
     };

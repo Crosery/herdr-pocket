@@ -26,7 +26,7 @@ import { trackBrowserThumbQuality } from "../lib/browserDiagTelemetry";
 import { evictBrowserHubSpace as evictBrowserHubSpaceFromStore } from "../lib/browserHubEvict";
 import { analyzePreviewPixels, isValidPreviewDimensions } from "../lib/browserPreviewGuard";
 import { readPortalAiBrowserPages } from "../lib/browserTabBadges";
-import { normalizeBrowserAddress } from "../lib/browserUx";
+import { aiBrowserViewport, normalizeBrowserAddress } from "../lib/browserUx";
 import {
   autoCookieSync,
   markBlankEphemeralSpace,
@@ -699,7 +699,7 @@ const SpacePreviewCard = memo(function SpacePreviewCard(props: SpacePreviewCardP
  * Measure the actual live workspace stage container (respecting collapsed left rails and open
  * right Files/Git drawers) before falling back to window heuristics so frame #1 matches 1:1.
  */
-function measureDesktopBrowserStageViewport(): { width: number; height: number; dpr: number } | undefined {
+function measureDesktopBrowserStageViewport(local: boolean): { width: number; height: number; dpr: number } | undefined {
   if (typeof window === "undefined" || window.innerWidth < 480 || window.innerHeight < 360) {
     return undefined;
   }
@@ -719,11 +719,11 @@ function measureDesktopBrowserStageViewport(): { width: number; height: number; 
         ? rect.height
         : Math.max(240, rect.height - 76)
       : window.innerHeight - 130;
-  return {
-    width: Math.max(640, Math.min(3840, Math.round(rawW))),
-    height: Math.max(420, Math.min(2160, Math.round(rawH))),
-    dpr: 1,
-  };
+  return aiBrowserViewport(
+    { width: Math.max(640, rawW), height: Math.max(420, rawH), dpr: window.devicePixelRatio },
+    local,
+    false,
+  );
 }
 
 export function BrowserSpacesHub({
@@ -1485,7 +1485,7 @@ export function BrowserSpacesHub({
           // Non-fatal: fall back to hostd headless Chromium if CEF fails to start.
         }
       }
-      const initialViewport = measureDesktopBrowserStageViewport();
+      const initialViewport = measureDesktopBrowserStageViewport(createTargetIsStrictLocalHost);
       // When syncing local browser cookies into a fresh local space, open at about:blank first,
       // hydrate full ["*"] cookies strictly over local loopback from Rust, then navigate.
       const initialOpenUrl = shouldInherit && url !== "about:blank" ? "about:blank" : url;

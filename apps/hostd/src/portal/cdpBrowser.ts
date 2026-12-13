@@ -441,6 +441,7 @@ export function buildChromiumLaunchArgs(opts: {
   needsNoSandbox: boolean;
   userAgent?: string;
   headed?: boolean;
+  backingScale?: 1 | 2;
   muteAudio?: boolean;
 }): string[] {
   const headed = Boolean(opts.headed);
@@ -449,6 +450,7 @@ export function buildChromiumLaunchArgs(opts: {
   const shouldMute = !headed && opts.muteAudio === true;
   return [
     ...(!headed && !opts.isHeadlessShell ? ["--headless=new", "--no-startup-window"] : []),
+    ...(!headed && opts.backingScale === 2 ? ["--force-device-scale-factor=2"] : []),
     "--remote-debugging-port=0",
     `--user-data-dir=${opts.runtimeDir}`,
     ...(cleanUa ? [`--user-agent=${cleanUa}`] : []),
@@ -510,6 +512,10 @@ export function clampMaxBodyBytes(maxBytes?: number): number {
 }
 const BLANK_TRANSITION_MAX_MS = 8_000;
 const BLANK_JPEG_BYTES_PER_PIXEL_THRESHOLD = 0.014;
+// A 1280×800 stage at 2x sustained 60 Hz in the scrolling fixture. Larger JPEGs starve
+// Chromium's compositor. Keep the page at display scale for input and lossless idle PNGs.
+const HIDPI_MOTION_PIXELS = 2560 * 1600;
+const MAX_SCREENCAST_WIDTH = 3840;
 const IDLE_SHARP_HIGH_QUALITY_THRESHOLD = 72;
 const IDLE_SHARP_PNG_DELAY_MS = 220;
 const IDLE_SHARP_JPEG_DELAY_MS = 450;
@@ -568,6 +574,7 @@ export function resolveEffectiveViewportDpr(
   requestedDpr: number,
   managedExternally: boolean,
   isSoftwareRenderer: boolean,
+  backingScale: 1 | 2 = 1,
 ): number {
   const safeDpr = Number.isFinite(requestedDpr) && requestedDpr > 0 ? requestedDpr : 1;
   if (managedExternally) {
@@ -576,7 +583,8 @@ export function resolveEffectiveViewportDpr(
   if (isSoftwareRenderer) {
     return Math.min(1.5, Math.max(1, Math.round(safeDpr * 2) / 2));
   }
-  return 1;
+  // Emulation alone cannot enlarge a 1x Chromium compositor. Keep unscaled launches at 1x.
+  return Math.min(backingScale, Math.max(1, safeDpr));
 }
 
 /**
@@ -589,13 +597,15 @@ export function computeEffectiveScreencastTarget(input: {
   viewportW: number;
   viewportH: number;
   viewportDpr?: number;
+  backingScale?: 1 | 2;
 }): { width: number; height: number } {
   const safeVpW = Number.isFinite(input.viewportW) && input.viewportW > 0 ? input.viewportW : VIEWPORT_W;
   const safeVpH = Number.isFinite(input.viewportH) && input.viewportH > 0 ? input.viewportH : VIEWPORT_H;
   const safeDpr = Number.isFinite(input.viewportDpr) && (input.viewportDpr ?? 0) > 0 ? input.viewportDpr! : 1;
   const safeMaxW = Number.isFinite(input.maxWidth) && input.maxWidth > 0 ? input.maxWidth : safeVpW;
-  const nativePixelW = Math.min(3840, Math.max(320, Math.round(safeVpW * Math.max(1, safeDpr))));
-  const width = Math.min(nativePixelW, Math.max(320, Math.round(safeMaxW)));
+  const motionScale = input.backingScale === 2 ? Math.sqrt(HIDPI_MOTION_PIXELS / (safeVpW * safeVpH)) : safeDpr;
+  const pixelW = Math.round(safeVpW * Math.max(1, Math.min(safeDpr, motionScale)));
+  const width = Math.max(320, Math.min(MAX_SCREENCAST_WIDTH, pixelW, Math.round(safeMaxW)));
   const height = Math.max(240, Math.round((width * safeVpH) / Math.max(1, safeVpW)));
   return { width, height };
 }
@@ -1106,7 +1116,7 @@ export class CdpSession {
   private inflightRequests = new Map<string, { url: string; resourceType?: string; startedAt: number }>();
   private inflightChangeListeners = new Set<() => void>();
   private authBlackout = false;
-  private screencastMaxW = VIEWPORT_W;
+  private screencastMaxW = MAX_SCREENCAST_WIDTH;
   private screencastQuality = 68;
   private screencastActive = false;
   private activeScreencastW = 0;
@@ -1114,7 +1124,8 @@ export class CdpSession {
   private activeScreencastQ = 0;
   private screencastStopTimer: NodeJS.Timeout | null = null;
   private settleSharpTimer: NodeJS.Timeout | null = null;
-  private viewportDpr = 1;
+  private sharpenedJpeg?: string;
+  private readonly backingScale: 1 | 2;
   private hasExplicitViewport = false;
   private moveInFlight = false;
   private pendingMove: { x: number; y: number; button: string } | null = null;
@@ -1142,6 +1153,7 @@ export class CdpSession {
   suppressedBlankFrames = 0;
   viewportW = VIEWPORT_W;
   viewportH = VIEWPORT_H;
+  viewportDpr = 1;
   url: string;
   title: string;
   canGoBack = false;
@@ -1155,7 +1167,9 @@ export class CdpSession {
     browserContextId?: string,
     isSoftwareRenderer = false,
     initialViewport?: { width?: number; height?: number; dpr?: number } | null,
+    backingScale: 1 | 2 = 1,
   ) {
+    this.backingScale = backingScale;
     this.portalId = portalId;
     this.targetId = targetId;
     this.url = url;
@@ -1163,17 +1177,21 @@ export class CdpSession {
     this.browserContextId = browserContextId;
     this.isSoftwareRenderer = isSoftwareRenderer;
     const norm = normalizeInitialViewport(initialViewport);
-    if (norm) {
-      this.viewportW = norm.width;
-      this.viewportH = norm.height;
-      this.viewportDpr = norm.dpr;
-      this.screencastMaxW = Math.min(3840, Math.max(640, norm.width));
-      this.hasExplicitViewport = true;
-    }
+    if (norm) this.applyViewport(norm.width, norm.height, norm.dpr);
+  }
+
+  private applyViewport(width: number, height: number, dpr: number): void {
+    // CDP input and portal metadata use CSS pixels. Only the stream is sized in physical pixels.
+    this.sharpenedJpeg = undefined;
+    this.viewportW = width;
+    this.viewportH = height;
+    this.viewportDpr = dpr;
+    this.hasExplicitViewport = true;
   }
 
   /** Marks the start of a navigation or popup transition so pure-white initial frames do not blank the stage. */
   markTransitionStart(hadPriorFrame = false): void {
+    this.sharpenedJpeg = undefined;
     this.isLoading = true;
     this.transitionStartedAt = Date.now();
     if (hadPriorFrame || this.latestFrame) {
@@ -1266,19 +1284,21 @@ export class CdpSession {
     this.screencastStopTimer.unref?.();
   }
 
+  private screencastTarget(maxWidth: number) {
+    return computeEffectiveScreencastTarget({
+      maxWidth,
+      viewportW: this.viewportW,
+      viewportH: this.viewportH,
+      viewportDpr: this.viewportDpr,
+      backingScale: this.managedExternally ? 1 : this.backingScale,
+    });
+  }
+
   private async startScreencastNow(): Promise<void> {
     if (this.closed || !this.ws) return;
     this.screencastActive = true;
-    const safeMaxW = Number.isFinite(this.screencastMaxW) && this.screencastMaxW > 0 ? this.screencastMaxW : VIEWPORT_W;
-    const safeVpW = Number.isFinite(this.viewportW) && this.viewportW > 0 ? this.viewportW : VIEWPORT_W;
-    const safeVpH = Number.isFinite(this.viewportH) && this.viewportH > 0 ? this.viewportH : VIEWPORT_H;
     const safeQuality = Number.isFinite(this.screencastQuality) ? Math.min(90, Math.max(40, Math.round(this.screencastQuality))) : 68;
-    const { width: targetW, height: targetH } = computeEffectiveScreencastTarget({
-      maxWidth: safeMaxW,
-      viewportW: safeVpW,
-      viewportH: safeVpH,
-      viewportDpr: this.viewportDpr,
-    });
+    const { width: targetW, height: targetH } = this.screencastTarget(this.screencastMaxW);
     this.activeScreencastW = targetW;
     this.activeScreencastH = targetH;
     this.activeScreencastQ = safeQuality;
@@ -1296,6 +1316,21 @@ export class CdpSession {
     });
   }
 
+  // captureScreenshot can re-emit the preceding JPEG. Acknowledge it without replacing
+  // the sharp frame or rearming another screenshot when both pixels and navigation match.
+  private acceptMotionFrame(data: string): boolean {
+    const frame = this.latestFrame;
+    if (
+      data === this.sharpenedJpeg &&
+      frame?.url === this.url &&
+      frame.title === this.title &&
+      frame.canGoBack === this.canGoBack &&
+      frame.canGoForward === this.canGoForward
+    ) return false;
+    this.sharpenedJpeg = undefined;
+    return true;
+  }
+
   private scheduleIdleSharpFrame(): void {
     if (this.closed || this.listeners.size === 0) return;
     if (this.settleSharpTimer) clearTimeout(this.settleSharpTimer);
@@ -1304,6 +1339,8 @@ export class CdpSession {
     this.settleSharpTimer = setTimeout(() => {
       this.settleSharpTimer = null;
       if (this.closed || this.listeners.size === 0) return;
+      const source = this.latestFrame;
+      if (source?.mime === "image/jpeg") this.sharpenedJpeg = source.data;
       if (this.screencastQuality >= IDLE_SHARP_HIGH_QUALITY_THRESHOLD) {
         // Local loopback / high-quality direct LAN: settle to a lossless PNG (2x Retina clip
         // when the viewer requested HiDPI width on a 1x headless viewport) so thin UI fonts
@@ -1314,10 +1351,10 @@ export class CdpSession {
           this.screencastMaxW >= Math.round(this.viewportW * IDLE_SHARP_RETINA_WIDTH_RATIO) &&
           maxViewportDim > 0 &&
           maxViewportDim * 2 <= IDLE_SHARP_PNG_MAX_DIM;
-        void this.captureOnce(true, undefined, "png", wantsRetinaPng ? 2 : 1).catch(() => {});
+        void this.captureOnce(true, undefined, "png", wantsRetinaPng ? 2 : 1, source).catch(() => {});
         return;
       }
-      void this.captureOnce(true, IDLE_SHARP_FALLBACK_JPEG_QUALITY, "jpeg").catch(() => {});
+      void this.captureOnce(true, IDLE_SHARP_FALLBACK_JPEG_QUALITY, "jpeg", 1, source).catch(() => {});
     }, delayMs);
     this.settleSharpTimer.unref?.();
   }
@@ -1377,6 +1414,7 @@ export class CdpSession {
   }
 
   setCursorOverlay(cursor: BrowserCursorOverlay | null): void {
+    this.sharpenedJpeg = undefined;
     this.cursorOverlay = cursor;
     if (
       cursor === null &&
@@ -1443,6 +1481,7 @@ export class CdpSession {
   }
 
   setAuthBlackout(enabled: boolean): void {
+    this.sharpenedJpeg = undefined;
     this.authBlackout = Boolean(enabled);
   }
 
@@ -1895,13 +1934,7 @@ export class CdpSession {
         : null);
     if (requestedVp) {
       const vp = normalizeInitialViewport(requestedVp);
-      if (vp) {
-        this.viewportW = vp.width;
-        this.viewportH = vp.height;
-        this.viewportDpr = vp.dpr;
-        this.screencastMaxW = Math.min(3840, Math.max(640, vp.width));
-        this.hasExplicitViewport = true;
-      }
+      if (vp) this.applyViewport(vp.width, vp.height, vp.dpr);
     }
     this.managedExternally = Boolean(opts?.skipDeviceMetricsOverride);
     this.externalResizeHandler = opts?.externalResize ?? null;
@@ -1954,8 +1987,8 @@ export class CdpSession {
         }
         const now = Date.now();
         if (this.dropBlankFrame(approxBase64ByteLen(dataStr), now, sessionId)) return;
-        // Pipeline ACK before decode/emit so Chromium encodes the next frame in parallel.
         void this.cdp("Page.screencastFrameAck", { sessionId }).catch(() => {});
+        if (!this.acceptMotionFrame(dataStr)) return;
         const rawBytes = Buffer.from(dataStr, "base64");
         this.emitFrame({
           portalId: this.portalId,
@@ -2334,8 +2367,8 @@ export class CdpSession {
       type: "mouseWheel",
       x: Math.round(x),
       y: Math.round(y),
-      deltaX: Math.round(deltaX),
-      deltaY: Math.round(deltaY),
+      deltaX,
+      deltaY,
     });
   }
 
@@ -2778,9 +2811,9 @@ export class CdpSession {
     const safeDprInput = Number.isFinite(dpr) && dpr > 0 ? dpr : this.viewportDpr || 1;
     const nextW = Math.min(3840, Math.max(320, Math.round(width)));
     const nextH = Math.min(2160, Math.max(240, Math.round(height)));
-    // Keep headless CDP screencast at deviceScaleFactor=1 so Chromium `--headless=new` on macOS
-    // Retina does not shrink the page into the top-left 1/4 quadrant of the compositor frame.
-    const nextDpr = resolveEffectiveViewportDpr(safeDprInput, this.managedExternally, this.isSoftwareRenderer);
+    const nextDpr = resolveEffectiveViewportDpr(
+      safeDprInput, this.managedExternally, this.isSoftwareRenderer, this.backingScale,
+    );
     this.hasExplicitViewport = true;
     if (
       Math.abs(nextW - this.viewportW) <= 4 &&
@@ -2789,10 +2822,7 @@ export class CdpSession {
     ) {
       return;
     }
-    this.viewportW = nextW;
-    this.viewportH = nextH;
-    this.viewportDpr = nextDpr;
-    this.screencastMaxW = Math.min(3840, Math.max(640, Math.round(nextW * nextDpr)));
+    this.applyViewport(nextW, nextH, nextDpr);
     await this.enqueueCapture(async () => {
       if (this.closed || !this.ws) return;
       if (this.managedExternally && this.externalResizeHandler) {
@@ -2824,16 +2854,11 @@ export class CdpSession {
         ? opts.maxWidth
         : this.screencastMaxW;
     const nextQ = Math.min(90, Math.max(40, Math.round(rawQ)));
-    const nextW = Math.min(3840, Math.max(640, Math.round(rawW)));
+    const nextW = Math.min(MAX_SCREENCAST_WIDTH, Math.max(640, Math.round(rawW)));
     const prevQ = this.screencastQuality;
     const prevW = this.screencastMaxW;
     if (nextQ === prevQ && nextW === prevW) return;
-    const nextEffective = computeEffectiveScreencastTarget({
-      maxWidth: nextW,
-      viewportW: this.viewportW,
-      viewportH: this.viewportH,
-      viewportDpr: this.viewportDpr,
-    });
+    const nextEffective = this.screencastTarget(nextW);
     this.screencastQuality = nextQ;
     this.screencastMaxW = nextW;
     if (
@@ -2857,6 +2882,7 @@ export class CdpSession {
     qualityOverride?: number,
     formatOverride: "jpeg" | "png" = "jpeg",
     scaleOverride?: number,
+    idleSource?: PortalFramePayload | null,
   ): Promise<PortalFramePayload | null> {
     if (!force && this.latestFrame && Date.now() - this.latestFrame.at < 220) {
       return this.latestFrame;
@@ -2893,6 +2919,8 @@ export class CdpSession {
             this.cdp("Page.captureScreenshot", { format: "jpeg", quality: q }),
           );
         }
+        // A live update that overtook a slow idle encode owns the screen.
+        if (idleSource !== undefined && idleSource !== this.latestFrame) return this.latestFrame;
         if (typeof r?.data === "string" && r.data) {
           const rawBytes = Buffer.from(r.data, "base64");
           const now = Date.now();
@@ -2993,13 +3021,8 @@ export class CdpSession {
     const next = this.pendingWheel;
     this.pendingWheel = null;
     this.wheelInFlight = true;
-    void this.cdp("Input.dispatchMouseEvent", {
-      type: "mouseWheel",
-      x: next.x,
-      y: next.y,
-      deltaX: Math.round(next.deltaX),
-      deltaY: Math.round(next.deltaY),
-    })
+    // Preserve subpixel trackpad deltas through the single in-flight wheel queue.
+    void this.wheelAt(next.x, next.y, next.deltaX, next.deltaY)
       .catch(() => {})
       .finally(() => {
         this.wheelInFlight = false;
@@ -3092,6 +3115,7 @@ export class CdpSession {
   close(): void {
     if (this.closed) return;
     this.closed = true;
+    this.sharpenedJpeg = undefined;
     this.cursorOverlay = null;
     this.screencastActive = false;
     this.pendingMove = null;
@@ -3154,6 +3178,7 @@ export class CdpBrowserPool {
   private profileRoot: string;
   private runtimeDir: string;
   private preferHeadlessShell: boolean;
+  private readonly backingScale: 1 | 2;
   private browserProc: ChildProcess | null = null;
   private browserWs: WebSocket | null = null;
   private browserEventTaps = new Set<(method: string, params: any) => void>();
@@ -3190,10 +3215,11 @@ export class CdpBrowserPool {
 
   constructor(
     profileRoot = join(stateDir(), "portal-chrome"),
-    opts?: { preferHeadlessShell?: boolean; persistentProfile?: boolean; profileSubdir?: string },
+    opts?: { preferHeadlessShell?: boolean; persistentProfile?: boolean; profileSubdir?: string; backingScale?: 1 | 2 },
   ) {
     this.profileRoot = profileRoot;
     this.preferHeadlessShell = opts?.preferHeadlessShell !== false;
+    this.backingScale = opts?.backingScale ?? 1;
     this.isPersistentRuntime = Boolean(opts?.persistentProfile || opts?.profileSubdir);
     this.runtimeDir = opts?.profileSubdir
       ? join(this.profileRoot, opts.profileSubdir)
@@ -3570,6 +3596,7 @@ export class CdpBrowserPool {
           viewportH: VIEWPORT_H,
           needsNoSandbox,
           headed: false,
+          backingScale: this.backingScale,
           muteAudio: false,
         });
         const proc = /\.[mc]?js$/i.test(bin)
@@ -3825,7 +3852,9 @@ export class CdpBrowserPool {
         if (!targetId) return;
         this.standbyTargetIds.add(targetId);
         const isSoftware = Boolean(this.browserBinPath && /headless[_-]?shell/i.test(this.browserBinPath));
-        const session = new CdpSession(`__standby__-${targetId}`, targetId, "about:blank", undefined, isSoftware);
+        const session = new CdpSession(
+          `__standby__-${targetId}`, targetId, "about:blank", undefined, isSoftware, undefined, this.backingScale,
+        );
         try {
           await this.connectSessionFast(session, targetId, {
             skipInitialNavigate: true,
@@ -3895,7 +3924,9 @@ export class CdpBrowserPool {
         }
         this.standbyTargetIds.add(targetId);
         const isSoftware = Boolean(this.browserBinPath && /headless[_-]?shell/i.test(this.browserBinPath));
-        const session = new CdpSession(`__ephemeral_standby__-${targetId}`, targetId, "about:blank", ctxId, isSoftware);
+        const session = new CdpSession(
+          `__ephemeral_standby__-${targetId}`, targetId, "about:blank", ctxId, isSoftware, undefined, this.backingScale,
+        );
         try {
           await this.connectSessionFast(session, targetId, {
             skipInitialNavigate: true,
@@ -4002,10 +4033,10 @@ export class CdpBrowserPool {
       ? {
           width: normVp.width,
           height: normVp.height,
-          dpr: resolveEffectiveViewportDpr(normVp.dpr, managedExternally, isSoftware),
+          dpr: resolveEffectiveViewportDpr(normVp.dpr, managedExternally, isSoftware, this.backingScale),
         }
       : null;
-    const session = new CdpSession(portalId, targetId, url, browserContextId, isSoftware, effectiveVp);
+    const session = new CdpSession(portalId, targetId, url, browserContextId, isSoftware, effectiveVp, this.backingScale);
     if (effectiveVp && !managedExternally) {
       await this.syncTargetWindowBounds(targetId, effectiveVp.width, effectiveVp.height).catch(() => {});
     }
@@ -4216,10 +4247,10 @@ export class CdpBrowserPool {
       ? {
           width: initialVp.width,
           height: initialVp.height,
-          dpr: resolveEffectiveViewportDpr(initialVp.dpr, this.attachedExternalCef, isSoftware),
+          dpr: resolveEffectiveViewportDpr(initialVp.dpr, this.attachedExternalCef, isSoftware, this.backingScale),
         }
       : null;
-    const session = new CdpSession(portalId, targetId, url, opts?.browserContextId, isSoftware, effectiveOpenVp);
+    const session = new CdpSession(portalId, targetId, url, opts?.browserContextId, isSoftware, effectiveOpenVp, this.backingScale);
     try {
       if (initialVp) {
         await this.syncTargetWindowBounds(targetId, initialVp.width, initialVp.height).catch(() => {});

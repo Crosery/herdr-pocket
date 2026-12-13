@@ -69,6 +69,7 @@ import {
 } from "../lib/browserAnnotations";
 import {
   VIEWPORT_PRESETS,
+  aiBrowserViewport,
   applyFindInPageResult,
   clampZoomFactor,
   classifyBrowserLoadFailure,
@@ -980,24 +981,9 @@ export function AiBrowserTabPane({
 
   const syncViewportToHost = useCallback(
     (vp: { width: number; height: number; dpr: number }) => {
-      const clamped = isLocalHost
-        ? {
-            width: Math.max(320, Math.min(3840, Math.round(vp.width))),
-            height: Math.max(240, Math.min(2160, Math.round(vp.height))),
-            dpr: Math.min(2, Math.max(1, vp.dpr || 1)),
-          }
-        : isDirectLink
-          ? {
-              width: Math.max(320, Math.min(2560, Math.round(vp.width))),
-              height: Math.max(240, Math.min(1600, Math.round(vp.height))),
-              dpr: Math.min(1.5, Math.max(1, vp.dpr || 1)),
-            }
-          : {
-              width: Math.max(320, Math.min(1280, Math.round(vp.width))),
-              height: Math.max(240, Math.min(900, Math.round(vp.height))),
-              dpr: 1,
-            };
-      lastViewportRef.current = clamped;
+      // Retain the measurement, not a relay-capped value, while loopback is still connecting.
+      lastViewportRef.current = vp;
+      const clamped = aiBrowserViewport(vp, isLocalHost, isDirectLink);
       if (!hasLiveSessionRef.current) return;
       void rpcCall(
         hostId,
@@ -1017,17 +1003,8 @@ export function AiBrowserTabPane({
   // Sync stage viewport when a space becomes live, active page switches, or ownership transitions.
   useEffect(() => {
     if (!hasLiveSession || !lastViewportRef.current) return;
-    const vp = lastViewportRef.current;
-    void rpcCall(
-      hostId,
-      "portal.input",
-      {
-        portalId: resolvedPortalId,
-        input: { type: "viewport", width: vp.width, height: vp.height, dpr: vp.dpr },
-      },
-      4_000,
-    ).catch(() => {});
-  }, [hasLiveSession, hostId, livePageLabel, portalItem?.aiBrowserOwnership, portalItem?.id, resolvedPortalId, space?.ownership]);
+    syncViewportToHost(lastViewportRef.current);
+  }, [hasLiveSession, livePageLabel, portalItem?.aiBrowserOwnership, portalItem?.id, space?.ownership, syncViewportToHost]);
 
   const cachedHubSpace = browserHubCacheStore.use(
     (s) => (s.spacesByHost[hostId] ?? []).find((sp) => sp.id === spaceId) ?? null,
@@ -2198,15 +2175,17 @@ export function AiBrowserTabPane({
       const rect = stageWrapRef.current?.getBoundingClientRect();
       const stageW = Math.max(320, Math.round(rect?.width || stageBox.width || 0));
       const stageH = Math.max(240, Math.round(rect?.height || stageBox.height || 0));
-      // Headless CDP screencast clamps deviceScaleFactor to 1; pass 1 directly so frame #1
-      // never triggers a delayed dpr=2 -> dpr=1 zoom-in/shrink snap.
-      const dpr = 1;
+      const viewport = aiBrowserViewport(
+        { width: stageW, height: stageH, dpr: window.devicePixelRatio },
+        isLocalHost,
+        isDirectLink,
+      );
       const res = await runAct("navigate", {
         op: hasPages ? "navigate" : "open",
         url: target,
         page: activePage?.label ?? "p1",
         fastOpen: true,
-        ...(!hasPages && stageW >= 320 && stageH >= 240 ? { viewport: { width: stageW, height: stageH, dpr } } : {}),
+        ...(!hasPages ? { viewport } : {}),
       });
       if (res?.ok) {
         setNavSeq((n) => n + 1);
@@ -2230,6 +2209,7 @@ export function AiBrowserTabPane({
       hostId,
       hostdEnabled,
       isAiAssociated,
+      isDirectLink,
       isLocalHost,
       openOrNavigateCef,
       runAct,

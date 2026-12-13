@@ -244,6 +244,19 @@ export function formatZoomBadge(factor: number): string {
 // 3. Viewport Presets & Per-Site Color Scheme
 // ---------------------------------------------------------------------------
 
+/** Keep the first frame and subsequent measurements on the same transport budget. */
+export function aiBrowserViewport(
+  vp: { width: number; height: number; dpr: number },
+  local: boolean,
+  direct: boolean,
+) {
+  return {
+    width: Math.max(320, Math.min(local ? 3840 : direct ? 2560 : 1280, Math.round(vp.width))),
+    height: Math.max(240, Math.min(local ? 2160 : direct ? 1600 : 900, Math.round(vp.height))),
+    dpr: Math.min(local ? 2 : direct ? 1.5 : 1, Math.max(1, vp.dpr || 1)),
+  };
+}
+
 export interface ViewportPreset {
   id: string;
   width: number;
