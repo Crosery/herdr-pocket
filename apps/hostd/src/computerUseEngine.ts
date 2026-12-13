@@ -46,7 +46,7 @@ import {
   type OpenCuInstallation,
   type RuntimeExecFn,
 } from "./computerUseRuntime.ts";
-import { detectPortalSession } from "./portal/osCapture.ts";
+import { detectActivePortalSession } from "./portal/osCapture.ts";
 
 export const MIN_CU_CALL_TIMEOUT_MS = 135_000;
 export const DEFAULT_CU_IDLE_GC_MS = 10 * 60 * 1000;
@@ -1425,10 +1425,10 @@ export class ComputerUseEngine {
 
     // On Linux background services (e.g. systemd without DISPLAY), inject the discovered X11 DISPLAY.
     if (s.platform === "linux") {
-      const portalSess = detectPortalSession(
+      const portalSess = await detectActivePortalSession(
         this.opts.runtimeDeps?.captureDeps ?? {
           platform: "linux",
-          env: baseEnv,
+          env: this.opts.runtimeDeps?.env ?? process.env,
         },
       );
       if (!baseEnv.DISPLAY && portalSess.env.DISPLAY) {

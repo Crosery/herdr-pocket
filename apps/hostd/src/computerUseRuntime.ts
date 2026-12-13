@@ -37,7 +37,7 @@ import type {
   ComputerUseUpstreamInfo,
   RpcResult,
 } from "@herdr-pocket/protocol";
-import { detectPortalSession, type OsCaptureDeps } from "./portal/osCapture.ts";
+import { detectActivePortalSession, type OsCaptureDeps } from "./portal/osCapture.ts";
 
 export const OPENCU_VERSION = "0.9.2";
 export const OPENCU_NPM_PACKAGE = "@z10/opencu";
@@ -1954,7 +1954,7 @@ export async function listComputerUseDevices(deps?: ComputerUseRuntimeDeps): Pro
   let hostNote = hostCaps.note;
 
   if (platform === "linux" && hostSupported) {
-    const sess = detectPortalSession(deps?.captureDeps ?? { platform, env: deps?.env });
+    const sess = await detectActivePortalSession(deps?.captureDeps ?? { platform, env: deps?.env });
     if (sess.sessionType.startsWith("wayland") || sess.isWslg || sess.isXWayland) {
       hostSupported = false;
       hostNote = `检测到 Linux ${sess.desktopEnv || (sess.isWslg ? "WSLg" : "Wayland")} 会话；OpenCU 仅支持原生 X11（拒绝 Wayland/XWayland）。`;
@@ -2047,7 +2047,7 @@ export async function runComputerUseDoctor(opts?: {
   });
 
   // 2. OS & architecture compatibility
-  let linuxPortalSess: ReturnType<typeof detectPortalSession> | null = null;
+  let linuxPortalSess: Awaited<ReturnType<typeof detectActivePortalSession>> | null = null;
   if (platform === "darwin") {
     if (arch === "arm64") {
       checks.push({
@@ -2076,7 +2076,7 @@ export async function runComputerUseDoctor(opts?: {
           : `Windows ${arch} 暂不支持 OpenCU 预编译桌面引擎（仅 x64）`,
     });
   } else {
-    const sess = detectPortalSession(deps?.captureDeps ?? { platform, env });
+    const sess = await detectActivePortalSession(deps?.captureDeps ?? { platform, env });
     linuxPortalSess = sess;
     if (arch !== "x64") {
       checks.push({
@@ -2109,7 +2109,7 @@ export async function runComputerUseDoctor(opts?: {
         detail: `检测到 X11 显示会话 (DISPLAY=${sess.env.DISPLAY || env.DISPLAY || ":0"})`,
       });
       const hasAtSpi = Boolean(
-        env.AT_SPI_BUS_ADDRESS || env.DBUS_SESSION_BUS_ADDRESS || env.GNOME_ACCESSIBILITY === "1",
+        env.AT_SPI_BUS_ADDRESS || sess.env.DBUS_SESSION_BUS_ADDRESS || env.GNOME_ACCESSIBILITY === "1",
       );
       checks.push({
         id: "linux_atspi",
@@ -2260,6 +2260,7 @@ export async function runComputerUseDoctor(opts?: {
     const mergedLinuxEnv: NodeJS.ProcessEnv = {
       ...env,
       ...(linuxPortalSess?.env.DISPLAY && !env.DISPLAY ? { DISPLAY: linuxPortalSess.env.DISPLAY } : {}),
+      ...(linuxPortalSess?.env.DBUS_SESSION_BUS_ADDRESS && !env.DBUS_SESSION_BUS_ADDRESS ? { DBUS_SESSION_BUS_ADDRESS: linuxPortalSess.env.DBUS_SESSION_BUS_ADDRESS } : {}),
       ...(linuxPortalSess?.env.XAUTHORITY && !env.XAUTHORITY ? { XAUTHORITY: linuxPortalSess.env.XAUTHORITY } : {}),
     };
     const doc = await execBin(install.enginePath, ["--doctor"], 8_000, mergedLinuxEnv);

@@ -1,8 +1,8 @@
 import { execFile, spawn, type ChildProcess } from "node:child_process";
-import { existsSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
+import { accessSync, constants, existsSync, mkdirSync, readFileSync, readdirSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { connect as connectSocket, type Socket } from "node:net";
-import { tmpdir } from "node:os";
-import { basename, join } from "node:path";
+import { homedir, tmpdir } from "node:os";
+import { basename, join, posix } from "node:path";
 import type {
   HostPortalCapabilities,
   PortalDisplaySession,
@@ -101,63 +101,137 @@ export function isWslEnv(
   return Boolean(env.WSL_DISTRO_NAME || env.WSL_INTEROP || pathExists("/proc/sys/fs/binfmt_misc/WSLInterop"));
 }
 
+function guiDirectory(deps: OsCaptureDeps, dir: string): string[] {
+  try { return deps.readDir ? deps.readDir(dir) : readdirSync(dir); }
+  catch { return []; } // A session can disappear between stat and readdir.
+}
+
+function displaySocket(deps: OsCaptureDeps, path: string): boolean {
+  // A simulated directory is already the fixture's list of valid sockets.
+  if (deps.readDir) return true;
+  try {
+    const file = statSync(path);
+    return file.isSocket() && (file.uid === 0 || file.uid === (deps.uid?.() ?? process.getuid?.()));
+  } catch { return false; }
+}
+
+function userRuntimeDir(deps: OsCaptureDeps, env: NodeJS.ProcessEnv): string {
+  return env.XDG_RUNTIME_DIR || `/run/user/${deps.uid?.() ?? process.getuid?.() ?? 1000}`;
+}
+
+/** Only pass file names to Xlib. Never copy the contents into hostd. */
+function readableAuthority(deps: OsCaptureDeps, path: string): boolean {
+  if (!posix.isAbsolute(path) || /[\0\r\n]/.test(path)) return false;
+  if (deps.pathExists) return deps.pathExists(path);
+  try {
+    const stat = statSync(path);
+    if (!stat.isFile() || stat.uid !== (deps.uid?.() ?? process.getuid?.())) return false;
+    accessSync(path, constants.R_OK);
+    return true;
+  } catch { return false; }
+}
+
+const LOCAL_X_DISPLAY = /^:\d+(?:\.\d+)?$/;
+const WAYLAND_SOCKET = /^wayland-\d+$/;
+const X11_DIR = '/tmp/.X11-unix';
+
 /** Resolves X11 / Wayland GUI environment (including systemd services and WSLg/WSL2). */
 export function resolveLinuxGuiEnv(deps: OsCaptureDeps = {}): NodeJS.ProcessEnv {
   const baseEnv: NodeJS.ProcessEnv = { ...(deps.env ?? process.env) };
-  const pathExists = deps.pathExists ?? existsSync;
-  const readDir =
-    deps.readDir ??
-    ((p: string) => {
-      try {
-        const fs = require("node:fs") as typeof import("node:fs");
-        return fs.readdirSync(p);
-      } catch {
-        return [];
-      }
-    });
-
-  const wsl = isWslEnv(baseEnv, pathExists);
-  if (wsl && pathExists("/mnt/wslg/runtime-dir")) {
-    if (!baseEnv.XDG_RUNTIME_DIR) baseEnv.XDG_RUNTIME_DIR = "/mnt/wslg/runtime-dir";
+  const exists = deps.pathExists ?? existsSync;
+  const wslg = isWslEnv(baseEnv, exists) && exists('/mnt/wslg/runtime-dir');
+  if (wslg) baseEnv.XDG_RUNTIME_DIR ||= '/mnt/wslg/runtime-dir';
+  const runtime = userRuntimeDir(deps, baseEnv);
+  let entries: string[] | undefined;
+  const files = () => entries ??= guiDirectory(deps, runtime).sort();
+  if (exists(runtime)) {
+    baseEnv.XDG_RUNTIME_DIR ||= runtime;
     if (!baseEnv.WAYLAND_DISPLAY) {
-      const wslgFiles = readDir("/mnt/wslg/runtime-dir");
-      const sock = wslgFiles.find((f) => /^wayland-\d+$/.test(f));
-      if (sock) {
-        baseEnv.WAYLAND_DISPLAY = sock;
-        baseEnv.XDG_SESSION_TYPE ||= "wayland";
+      const socket = files().find(name => WAYLAND_SOCKET.test(name) && displaySocket(deps, posix.join(runtime, name)));
+      if (socket) {
+        baseEnv.WAYLAND_DISPLAY = socket;
+        baseEnv.XDG_SESSION_TYPE ||= 'wayland';
       }
     }
-    if (!baseEnv.DISPLAY && pathExists("/mnt/wslg/.X11-unix")) {
-      const xSock = readDir("/mnt/wslg/.X11-unix").find((f) => /^X\d+$/.test(f));
-      if (xSock) {
-        baseEnv.DISPLAY = `:${xSock.slice(1)}`;
-      }
+    if (!baseEnv.DBUS_SESSION_BUS_ADDRESS && exists(posix.join(runtime, 'bus'))) {
+      baseEnv.DBUS_SESSION_BUS_ADDRESS = `unix:path=${posix.join(runtime, 'bus')}`;
     }
   }
-
-  if (baseEnv.WAYLAND_DISPLAY && baseEnv.DISPLAY) return baseEnv;
-
-  const uid = deps.uid?.() ?? (typeof process.getuid === "function" ? process.getuid() : 1000);
-  const runtimeDir = baseEnv.XDG_RUNTIME_DIR || `/run/user/${uid}`;
-  if (!baseEnv.WAYLAND_DISPLAY && pathExists(runtimeDir)) {
-    baseEnv.XDG_RUNTIME_DIR = runtimeDir;
-    const files = readDir(runtimeDir);
-    const waylandSock = files.find((f) => /^wayland-\d+$/.test(f));
-    if (waylandSock) {
-      baseEnv.WAYLAND_DISPLAY = waylandSock;
-      baseEnv.XDG_SESSION_TYPE ||= "wayland";
+  if (!baseEnv.DISPLAY) {
+    for (const dir of wslg ? ['/mnt/wslg/.X11-unix', X11_DIR] : [X11_DIR]) {
+      if (!exists(dir)) continue;
+      const sock = guiDirectory(deps, dir).filter(f => /^X\d+$/.test(f))
+        .sort((a, b) => Number(a.slice(1)) - Number(b.slice(1))).find(name => displaySocket(deps, posix.join(dir, name)));
+      if (!sock) continue;
+      baseEnv.DISPLAY = `:${sock.slice(1)}`;
+      baseEnv.XDG_SESSION_TYPE ||= 'x11';
+      break;
     }
   }
-  const x11Dir = "/tmp/.X11-unix";
-  if (!baseEnv.DISPLAY && pathExists(x11Dir)) {
-    const xFiles = readDir(x11Dir);
-    const xSock = xFiles.find((f) => /^X\d+$/.test(f));
-    if (xSock) {
-      baseEnv.DISPLAY = `:${xSock.slice(1)}`;
-      baseEnv.XDG_SESSION_TYPE ||= "x11";
-    }
+  if (!baseEnv.XAUTHORITY && LOCAL_X_DISPLAY.test(baseEnv.DISPLAY ?? '')) {
+    const standard = [posix.join(runtime, 'gdm', 'Xauthority'), posix.join(baseEnv.HOME || homedir(), '.Xauthority'), posix.join(runtime, 'Xauthority')];
+    const auth = standard.find(path => readableAuthority(deps, path)) ?? files()
+      .filter(name => /^\.mutter-Xwaylandauth\.[\w-]+$/.test(name))
+      .map(name => posix.join(runtime, name)).find(path => readableAuthority(deps, path));
+    if (auth) baseEnv.XAUTHORITY = auth;
   }
   return baseEnv;
+}
+
+// One query per user environment, never a subprocess per video frame. Match
+// the window list's 5 s cache. Socket discovery below is live even on a miss.
+const USER_ENV_REFRESH_MS = 5_000;
+const USER_ENV_TIMEOUT_MS = 1_000; // Bound the optional local bus call below the list-windows RPC deadline.
+const userEnvironments = new WeakMap<NodeJS.ProcessEnv, { runtime: string; at: number; result: Promise<NodeJS.ProcessEnv> }>();
+
+async function queryUserDisplay(deps: OsCaptureDeps, env: NodeJS.ProcessEnv): Promise<NodeJS.ProcessEnv> {
+  const result = await (deps.execBin ?? defaultExecBin)('systemctl', ['--user', 'show-environment'], USER_ENV_TIMEOUT_MS, env);
+  if (result.code !== 0) return {};
+  const display: NodeJS.ProcessEnv = {};
+  for (const line of result.stdout.toString('utf8').split('\n')) {
+    const match = /^(DISPLAY|WAYLAND_DISPLAY|XAUTHORITY)=([^\0\r\n]+)$/.exec(line);
+    if (!match) continue;
+    const value = match[2]!;
+    if (match[1] === 'DISPLAY' && LOCAL_X_DISPLAY.test(value)) display.DISPLAY = value;
+    if (match[1] === 'WAYLAND_DISPLAY' && WAYLAND_SOCKET.test(value)) display.WAYLAND_DISPLAY = value;
+    if (match[1] === 'XAUTHORITY' && posix.isAbsolute(value)) display.XAUTHORITY = value;
+  }
+  return display;
+}
+
+/** A linger service can start before login. Prefer the user manager's active
+ * local display over guessing among several X sockets, never a remote display. */
+export async function withLinuxUserDisplay(deps: OsCaptureDeps = {}): Promise<OsCaptureDeps> {
+  const env = deps.env ?? process.env;
+  const exists = deps.pathExists ?? existsSync;
+  if ((deps.platform ?? process.platform) !== 'linux' || (env.DISPLAY && env.XAUTHORITY) ||
+      isWslEnv(env, exists)) return deps;
+  const runtime = userRuntimeDir(deps, env);
+  if (!env.DBUS_SESSION_BUS_ADDRESS && !exists(posix.join(runtime, 'bus'))) return deps;
+  if (!(deps.hasCmd?.('systemctl') ?? defaultHasCmd('systemctl', env))) return deps;
+  let cached = userEnvironments.get(env);
+  if (!cached || cached.runtime !== runtime || performance.now() - cached.at >= USER_ENV_REFRESH_MS) {
+    const result = queryUserDisplay(deps, { ...env, XDG_RUNTIME_DIR: runtime }).catch(() => ({}));
+    cached = { runtime, at: performance.now(), result };
+    userEnvironments.set(env, cached);
+  }
+  const session = await cached.result;
+  const next = { ...env };
+  const display = session.DISPLAY;
+  const socket = display && posix.join(X11_DIR, `X${display.slice(1).split('.')[0]}`);
+  if (display && socket && exists(socket) && displaySocket(deps, socket)) {
+    next.DISPLAY ||= display;
+    if (!next.XAUTHORITY && next.DISPLAY === display && session.XAUTHORITY && readableAuthority(deps, session.XAUTHORITY)) {
+      next.XAUTHORITY = session.XAUTHORITY;
+    }
+  }
+  const wayland = session.WAYLAND_DISPLAY && posix.join(runtime, session.WAYLAND_DISPLAY);
+  if (wayland && exists(wayland) && displaySocket(deps, wayland)) next.WAYLAND_DISPLAY ||= session.WAYLAND_DISPLAY;
+  return { ...deps, env: next };
+}
+
+export async function detectActivePortalSession(deps: OsCaptureDeps = {}) {
+  return detectPortalSession(await withLinuxUserDisplay(deps));
 }
 
 export function detectPortalSession(deps: OsCaptureDeps = {}): {
@@ -2697,7 +2771,7 @@ export class OsCaptureDriver {
   }
 
   private async listWindowsUncached(): Promise<RemoteWindowInfo[]> {
-    const info = detectPortalSession(this.deps);
+    const info = await detectActivePortalSession(this.deps);
     if (info.sessionType === "macos") {
       const helper = await this.ensureMacHelper();
       try {
@@ -3021,7 +3095,7 @@ export class OsCaptureDriver {
     opts: { maxWidth: number; quality: number; showCursor: boolean; fps: number; sinceNativeSeq?: string; skipBase64: boolean },
   ): Promise<CaptureWindowResult | null> {
     const t0 = Date.now();
-    const info = detectPortalSession(this.deps);
+    const info = await detectActivePortalSession(this.deps);
     let list: RemoteWindowInfo[] = [];
     if (this.windowsCache && Date.now() - this.windowsCache.at < 5_000) {
       list = this.windowsCache.list;
@@ -3523,7 +3597,7 @@ export class OsCaptureDriver {
       await this.promptPermission(input.kind);
       return;
     }
-    const info = detectPortalSession(this.deps);
+    const info = await detectActivePortalSession(this.deps);
     const target = await this.resolveTargetWindowSyncOrCached(windowId);
     const bounds = target?.bounds ?? { x: 0, y: 0, width: 1280, height: 800 };
     const absPoint = (nx: number, ny: number) => ({
