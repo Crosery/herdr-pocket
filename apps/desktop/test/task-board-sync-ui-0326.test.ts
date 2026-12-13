@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import test from "node:test";
+import { createTaskCard, deleteTaskCard, recordTaskExecutionResult, taskBoardStore } from "../src/lib/taskBoardStore";
 import {
   adoptRemoteFieldInDraft,
   computeDetailSavePlan,
@@ -203,6 +204,35 @@ test("open detail modal guards concurrent same-field edits until user adopts rem
   assert.equal(adopted.values.goal, "G-remote-A");
   assert.equal(adopted.dirty.goal, false);
   assert.equal(adopted.remoteChanged.goal, null);
+});
+
+test("recordTaskExecutionResult distinguishes explicit clearResult from message-only append (QA d13e4a2c regression)", () => {
+  const created = createTaskCard({ title: "clear-result-regression", dateKey: "2026-12-14" });
+  try {
+    const withResult = recordTaskExecutionResult(created.id, "Initial AI result", {
+      role: "result",
+      messageText: "first note",
+    });
+    assert.equal(withResult?.trace?.executionResult, "Initial AI result");
+    assert.equal(withResult?.trace?.messages.length, 1);
+
+    // Appending a message with empty resultText WITHOUT clearResult must preserve existing executionResult
+    const afterAppend = recordTaskExecutionResult(created.id, "", {
+      role: "hrp",
+      messageText: "follow-up message",
+    });
+    assert.equal(afterAppend?.trace?.executionResult, "Initial AI result");
+    assert.equal(afterAppend?.trace?.messages.length, 2);
+
+    // Explicit clear from detail modal MUST clear executionResult while keeping trace messages
+    const afterClear = recordTaskExecutionResult(created.id, "", { clearResult: true });
+    assert.equal(afterClear?.trace?.executionResult, undefined);
+    assert.equal(afterClear?.trace?.messages.length, 2);
+    const reread = taskBoardStore.get().tasks.find((t) => t.id === created.id);
+    assert.equal(reread?.trace?.executionResult, undefined);
+  } finally {
+    deleteTaskCard(created.id);
+  }
 });
 
 test("TaskBoardView wires composite conflict keys, dirty-field detail save plan, retry, and avoids unqualified cloud trace copy", () => {
