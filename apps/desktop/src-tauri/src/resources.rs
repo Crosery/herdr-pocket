@@ -1069,6 +1069,9 @@ pub fn start_telemetry(app: AppHandle) {
             );
             if let Some(level) = classify_memory_pressure(wv_mb, footprint_mb) {
                 was_pressured = true;
+                if level == "hard" {
+                    crate::mainwin::clear_linux_webkit_cache(&app);
+                }
                 let _ = app.emit(
                     "pocket:memory-pressure",
                     serde_json::json!({

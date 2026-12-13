@@ -1636,6 +1636,32 @@ function parseRichMarkdownCached(text: string, variant: "chat" | "document"): Pa
   return entry;
 }
 
+/** Retained Markdown parse cache ceiling under soft memory pressure. */
+export const MARKDOWN_CACHE_SOFT_PRESSURE_MAX = 64;
+/** Retained Markdown parse cache ceiling under hard memory pressure (full eviction). */
+export const MARKDOWN_CACHE_HARD_PRESSURE_MAX = 0;
+
+/**
+ * Trims the Markdown parse LRU cache down to at most `maxEntries` most-recent entries
+ * (evicting oldest entries first; `0` clears the cache). Returns the number of evicted entries.
+ */
+export function trimMarkdownParseCache(maxEntries: number): number {
+  const cap = Math.max(0, Math.floor(maxEntries));
+  if (cap === 0) {
+    const removed = markdownParseCache.size;
+    markdownParseCache.clear();
+    return removed;
+  }
+  let removed = 0;
+  while (markdownParseCache.size > cap) {
+    const oldestKey = markdownParseCache.keys().next().value;
+    if (oldestKey === undefined) break;
+    markdownParseCache.delete(oldestKey);
+    removed += 1;
+  }
+  return removed;
+}
+
 /** Exposes Markdown parse LRU cache stats for performance regression tests. */
 export function getMarkdownParseCacheStatsForTest(): { size: number; max: number; hits: number; misses: number } {
   return {

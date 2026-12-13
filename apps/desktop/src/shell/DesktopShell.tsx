@@ -57,6 +57,7 @@ import { SettingsFrame, SETTINGS_ITEMS } from "../views/settings/SettingsFrame";
 import { openInteractiveTutorialReplay } from "../components/TutorialSandboxStage";
 import { useClientConfig, clientConfigStore } from "../lib/config";
 import { overlayStore, useToast } from "../components/PocketUI";
+import { applyMemoryPressureCacheTrim, parseMemoryPressureLevel } from "../lib/memoryPressureCleanup";
 import { browserSpacesStore, installBrowserAiBridgeListeners } from "../lib/browserSpaces";
 import { evictBrowserHubSpace, findStaleActiveHubHosts } from "../lib/browserHubEvict";
 import { portalStore, subscribeHostPortals, subscribePortalClosed } from "../lib/portalClient";
@@ -1304,6 +1305,7 @@ export function DesktopShell({
             listen("pocket:memory-pressure", (ev) => {
               releaseInactiveWebglOnHide();
               trimSessionEventsCacheForBackground();
+              applyMemoryPressureCacheTrim(parseMemoryPressureLevel(ev.payload));
               window.dispatchEvent(new CustomEvent("pocket:memory-pressure", { detail: ev.payload }));
             }),
             listen("pocket:memory-pressure-clear", (ev) => {

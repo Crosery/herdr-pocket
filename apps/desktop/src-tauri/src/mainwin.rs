@@ -974,13 +974,23 @@ fn attach_linux_web_process_recovery(app: &AppHandle) {
     use std::cell::RefCell;
     use std::rc::Rc;
     use std::time::{SystemTime, UNIX_EPOCH};
-    use webkit2gtk::{LoadEvent, WebProcessTerminationReason, WebViewExt};
+    use webkit2gtk::{CacheModel, LoadEvent, WebContextExt, WebProcessTerminationReason, WebViewExt};
 
     let Some(webview) = app.get_webview("main") else {
         return;
     };
     let _ = webview.with_webview(move |pw| {
         let wv = pw.inner();
+        // Minimize WebKit2GTK WebCore decoded resource/page cache retention so Linux
+        // WebKitWebProcess RSS returns toward baseline after closing media-heavy tabs (#51).
+        if let Some(ctx) = wv.context() {
+            ctx.set_cache_model(CacheModel::DocumentViewer);
+            logging::info(
+                "app.webview",
+                "configured linux webkit2gtk cache model",
+                json!({ "cacheModel": "DocumentViewer" }),
+            );
+        }
         let tracker = Rc::new(RefCell::new(WebProcessRecoveryTracker::new()));
         let last_app_uri = Rc::new(RefCell::new(sanitize_recovery_app_uri(
             wv.uri().as_deref(),
@@ -1092,6 +1102,27 @@ fn attach_linux_web_process_recovery(app: &AppHandle) {
         });
     });
 }
+
+/// Clears Linux WebKit2GTK's WebContext cache on hard memory pressure (#51).
+/// Safe to call from any thread: dispatches to the GTK main loop before touching the WebView.
+#[cfg(target_os = "linux")]
+pub fn clear_linux_webkit_cache(app: &AppHandle) {
+    use webkit2gtk::{WebContextExt, WebViewExt};
+
+    let handle = app.clone();
+    let _ = app.run_on_main_thread(move || {
+        if let Some(webview) = handle.get_webview("main") {
+            let _ = webview.with_webview(|pw| {
+                if let Some(ctx) = pw.inner().context() {
+                    ctx.clear_cache();
+                }
+            });
+        }
+    });
+}
+
+#[cfg(not(target_os = "linux"))]
+pub fn clear_linux_webkit_cache(_app: &AppHandle) {}
 
 /// macOS 14+: WebKit's default for a page nobody can see is to suspend its process within
 /// seconds to minutes; measured here, a hidden window's page then ran no timer and saw no
