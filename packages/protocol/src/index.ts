@@ -2453,6 +2453,13 @@ export interface BrowserSpaceSummary {
 
 export type HostToolId = "app" | "herdr" | "hc" | "uniflo" | "hostd";
 export type GuardedUpdateMode = "fleet" | "automatic";
+/** Public projection of the supervisor ticket. No process, device or filesystem identifiers. */
+export interface HostdUpdateReceipt {
+  id: string;
+  fromVersion: string;
+  toVersion: string;
+  status: "armed" | "healthy" | "deferred" | "rolled_back" | "failed" | "superseded";
+}
 export interface ToolUpdateGuard {
   /** Effective per-computer policy. A viewer cannot enable this via tools.update. */
   autoInstall: boolean;
@@ -2460,12 +2467,16 @@ export interface ToolUpdateGuard {
   staged: Partial<Record<"hc" | "uniflo", string>>;
   /** Busy targets retained by this host for the next idle pass. */
   deferred: HostToolId[];
+  /** Last handoff for this installation. Only a matching healthy receipt confirms a restart. */
+  hostd?: HostdUpdateReceipt;
 }
 
 export interface ToolUpdateItemResult {
   id: HostToolId;
   ok: boolean;
   status: "updated" | "up_to_date" | "restarting" | "staged" | "deferred" | "failed";
+  /** Matches the supervisor receipt across process replacement. */
+  handoffId?: string;
   fromVersion?: string;
   toVersion?: string;
   message: string;
@@ -2473,6 +2484,8 @@ export interface ToolUpdateItemResult {
 
 export interface ToolUpdateJobSnapshot {
   jobId: string;
+  /** Reserved by the host as soon as hostd joins. Survives a lost final job response. */
+  handoffId?: string;
   running: boolean;
   targets: HostToolId[];
   completed: ToolUpdateItemResult[];

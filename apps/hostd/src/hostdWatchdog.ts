@@ -8,6 +8,7 @@ import { basename, join, posix, win32 } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
+import type { HostdUpdateReceipt } from "@herdr-pocket/protocol";
 import {
   APP_ROOT,
   SERVICES,
@@ -46,7 +47,7 @@ export interface RuntimeHealth {
   relayReady: boolean;
   busy: boolean;
 }
-type Status = "armed" | "healthy" | "deferred" | "rolled_back" | "failed" | "superseded";
+type Status = HostdUpdateReceipt["status"];
 interface Ticket extends ReleaseActivation {
   id: string;
   deviceId: string;
@@ -176,6 +177,7 @@ export function readWatchdog(root: string): Ticket | undefined {
   try {
     const t = JSON.parse(readFileSync(recordPath(root), "utf8")) as Ticket;
     if (
+      typeof t.id !== "string" ||
       !/^[a-f0-9-]{36}$/.test(t.id) ||
       typeof t.deviceId !== "string" ||
       !t.deviceId ||
@@ -195,6 +197,15 @@ export function readWatchdog(root: string): Ticket | undefined {
   } catch {
     return undefined;
   }
+}
+
+/** Read the same atomic record on the original process, its successor and a rollback.
+ * The running release can differ from the current link during both switch directions. */
+export function readHostdHandoff(root: string, deviceId: string, release: string): HostdUpdateReceipt | undefined {
+  const t = readWatchdog(root);
+  if (!t || t.deviceId !== deviceId || (release !== t.current && release !== t.next)) return;
+  const status = t.status === "armed" && !processExists(t.watcherPid ?? t.oldPid) ? "failed" : t.status;
+  return { id: t.id, fromVersion: t.from, toVersion: t.to, status };
 }
 
 /** A rollback can receive the same welcome before the supervisor confirms recovery. */
@@ -280,7 +291,7 @@ export async function armWatchdog(
   root: string,
   plan: ReleaseActivation,
   state: RuntimeHealth,
-  hooks?: { launch: (id: string, ready: () => void) => Promise<void> },
+  hooks?: { id?: string; launch?: (id: string, ready: () => void) => Promise<void> },
 ): Promise<Ticket> {
   if (plan.current !== state.release || plan.from !== state.version || !state.ok || state.busy || !state.relayReady) {
     throw new Error("hostd 状态已变化，取消切换");
@@ -288,11 +299,13 @@ export async function armWatchdog(
   const prior = readWatchdog(root);
   if (prior?.status === "armed" && processExists(prior.watcherPid ?? prior.oldPid))
     throw new Error("hostd 上一次升级仍在验证");
-  const ticket: Ticket = { ...plan, id: randomUUID(), oldPid: state.pid, deviceId: state.deviceId, status: "armed" };
+  const id = hooks?.id ?? randomUUID();
+  if (!/^[a-f0-9-]{36}$/.test(id) || prior?.id === id) throw new Error("hostd 升级回执编号无效或已使用");
+  const ticket: Ticket = { ...plan, id, oldPid: state.pid, deviceId: state.deviceId, status: "armed" };
   const ready = readyPath(root, ticket.id);
   writeTicket(root, ticket);
   try {
-    if (hooks) await hooks.launch(ticket.id, () => publishReady(root, ticket.id));
+    if (hooks?.launch) await hooks.launch(ticket.id, () => publishReady(root, ticket.id));
     else await launchWatcher(ticket.id);
     const end = performance.now() + HANDOFF_BUDGET_MS;
     while (!existsSync(ready) && performance.now() < end) await delay(READY_POLL_MS);

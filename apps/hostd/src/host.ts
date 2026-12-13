@@ -77,7 +77,7 @@ import { DirectServer, directAddrs, type DirectPeer } from "./direct.ts";
 import { WebRtcDirectServer } from "./webrtc.ts";
 import { PortalManager } from "./portal/index.ts";
 import { extractCommandFromTerminalScreenLine } from "./portal/shims.ts";
-import { blocksAutomaticUpgrade } from "./hostdWatchdog.ts";
+import { blocksAutomaticUpgrade, readHostdHandoff } from "./hostdWatchdog.ts";
 import { ToolUpdateManager, type ToolUpdateDeps } from "./toolUpdate.ts";
 import { UnifloAdapter, harnessId } from "./uniflo.ts";
 import { parseLoopbackUnifloBind, UnifloDaemonSupervisor } from "./unifloSupervisor.ts";
@@ -979,8 +979,15 @@ export class Host {
         }
       },
     });
+    let managedRoot: string | undefined;
+    try {
+      managedRoot = findLayout().root;
+    } catch {
+      // Source checkouts and containers have no local installation ticket.
+    }
     this.toolUpdater = new ToolUpdateManager({
       hostVersion: HOSTD_VERSION,
+      hostdHandoff: () => managedRoot ? readHostdHandoff(managedRoot, this.deviceId, `releases/${basename(APP_ROOT)}`) : undefined,
       hcBin: () => defaultHcBin(),
       hc: this.hc,
       app: this.app,
@@ -2306,7 +2313,7 @@ export class Host {
       deviceId: this.deviceId,
       pid: process.pid,
       relayReady: this.connected && this.ws === this.welcomedSocket,
-      busy: this.hasActiveWork(),
+      busy: this.hasActiveWork() || this.toolUpdater.hasComponentWork(),
     };
   }
 
