@@ -341,7 +341,10 @@ export const TaskBoardView = memo(function TaskBoardView() {
       updated = updateTaskCard(detailTask.id, plan.cardPatch) ?? updated;
     }
     if (plan.executionResultUpdate !== undefined) {
-      updated = recordTaskExecutionResult(detailTask.id, plan.executionResultUpdate) ?? updated;
+      updated =
+        recordTaskExecutionResult(detailTask.id, plan.executionResultUpdate, {
+          clearResult: plan.executionResultUpdate === "",
+        }) ?? updated;
     }
     const latestTask = taskBoardStore.get().tasks.find((t) => t.id === detailTask.id) ?? updated;
     if (latestTask) {

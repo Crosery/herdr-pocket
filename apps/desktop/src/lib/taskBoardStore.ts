@@ -609,7 +609,7 @@ export async function assignAndDispatchTaskViaHrp(
 export function recordTaskExecutionResult(
   taskId: string,
   resultText: string,
-  opts?: { role?: TaskTraceMessage["role"]; messageText?: string },
+  opts?: { role?: TaskTraceMessage["role"]; messageText?: string; clearResult?: boolean },
 ): TaskCard | null {
   const task = state.tasks.find((t) => t.id === taskId);
   if (!task) return null;
@@ -619,11 +619,17 @@ export function recordTaskExecutionResult(
   if (opts?.messageText?.trim()) {
     messages.push({ id: makeId("tm"), role: opts.role ?? "result", text: opts.messageText.trim(), ts: now });
   }
+  const trimmedResult = resultText.trim();
+  const nextExecutionResult = trimmedResult
+    ? trimmedResult
+    : opts?.clearResult
+      ? undefined
+      : prev?.executionResult;
   return updateTaskCard(taskId, {
     trace: {
       ...(prev?.sessionSnapshot ? { sessionSnapshot: prev.sessionSnapshot } : {}),
       messages,
-      executionResult: resultText.trim() || prev?.executionResult,
+      ...(nextExecutionResult !== undefined ? { executionResult: nextExecutionResult } : {}),
     },
   });
 }
