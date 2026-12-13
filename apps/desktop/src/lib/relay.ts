@@ -1,3 +1,4 @@
+import { DirectDialPool, transportTraffic } from "./transportTraffic";
 import {
   PROTOCOL_VERSION,
   type Agent,
@@ -23,6 +24,7 @@ import {
 } from "@herdr-pocket/protocol";
 import {
   DIRECT_RPC_TIMER_GAP_MS,
+  WEBRTC_SIGNAL_TIMEOUT_MS,
   DIRECT_RPC_WAKE_GRACE_MS,
   DirectError,
   DirectLink,
@@ -532,7 +534,13 @@ export function pongDeadlineVerdict(i: PongDeadlineInput): "alive" | "recheck" |
   return "reconnect";
 }
 
+// A native dial may probe eight LAN addresses. Four remote dials keep the
+// simultaneous native probe count at most 32 per client, even on reconnect.
+const REMOTE_DIRECT_CONCURRENCY = 4;
+const REMOTE_DIRECT_BACKLOG = 64;
+
 class SocketClient {
+  private dialPool = new DirectDialPool(REMOTE_DIRECT_CONCURRENCY, REMOTE_DIRECT_BACKLOG);
   private ws: WebSocket | null = null;
   private wsGen = 0;
   private notifyWs: WebSocket | null = null;
@@ -627,7 +635,9 @@ class SocketClient {
 
   private send(frame: ClientFrame): boolean {
     if (this.ws?.readyState !== WebSocket.OPEN) return false;
-    this.ws.send(JSON.stringify(frame));
+    const wire = JSON.stringify(frame);
+    this.ws.send(wire);
+    transportTraffic.add("relay", "tx", wire);
     return true;
   }
 
@@ -661,6 +671,7 @@ class SocketClient {
     };
     ws.onmessage = (ev) => {
       if (this.ws !== ws || typeof ev.data !== "string") return;
+      transportTraffic.add("relay", "rx", ev.data);
       this.lastSeen = Date.now();
       try {
         const parsed = JSON.parse(ev.data) as unknown;
@@ -1754,9 +1765,15 @@ class SocketClient {
     t.busy = true;
     let job: Promise<DirectLink | null> | null = null;
     job = (async (): Promise<DirectLink | null> => {
+      let release: (() => void) | null = null;
       try {
         const localId = localHostIdStore.get() ?? (await refreshLocalHostIdFast());
         const preferLoopback = localId !== null && localId === to;
+        if (!preferLoopback) {
+          release = await this.dialPool.acquire();
+          if (!release || this.closed || this.ws?.readyState !== WebSocket.OPEN) return null;
+          if (this.relayOnlineByHost.get(to) === false) return null;
+        }
         const handlers = {
           onStream: (frame: ServerFrame) => this.onFrame(frame),
           onClose: (l: DirectLink) => this.directGone(l),
@@ -1788,7 +1805,7 @@ class SocketClient {
           const signalWebRtc = preferLoopback
             ? undefined
             : (webrtcOffer: WebRtcOfferParams) =>
-                this.relayCall(to, "webrtc.offer", webrtcOffer, 12_000) as Promise<WebRtcAnswerResult>;
+                this.relayCall(to, "webrtc.offer", webrtcOffer, WEBRTC_SIGNAL_TIMEOUT_MS) as Promise<WebRtcAnswerResult>;
           link = await DirectLink.open(to, offer, handlers, {
             preferLoopback,
             signalWebRtc,
@@ -1862,6 +1879,7 @@ class SocketClient {
         }
         return null;
       } finally {
+        release?.();
         t.busy = false;
         if (this.directInflight.get(to) === job) {
           this.directInflight.delete(to);
@@ -2377,6 +2395,11 @@ export async function rpcCall<M extends RpcMethod>(
 
 /** Background read RPCs share in-flight requests and back off from a stalled host (see rpcCoalesce.ts). */
 export const readCoalescer = createReadCoalescer();
+
+/** WS and DataChannel traffic, split by the path actually used, including relay fallback. */
+export function getTransportTrafficSnapshot() {
+  return transportTraffic.snapshot();
+}
 
 export function getDirectLink(to: string): DirectLink | null {
   return activeClient?.directLink(to) ?? null;

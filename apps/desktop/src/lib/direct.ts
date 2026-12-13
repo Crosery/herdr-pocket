@@ -14,6 +14,7 @@ import {
   formatDirectWsHost,
   isSafeIdempotentReadRpc,
   selectWebRtcStunUrls,
+  WEBRTC_GATHER_BUDGET_MS,
   decodeBinaryPortalStreamFrame,
   jsChaCha20Poly1305,
   utf8Decode,
@@ -30,6 +31,19 @@ import {
 export { formatDirectWsHost };
 import { native, type LocalDirectBootstrap } from "./native";
 import { logger } from "./log";
+import { transportTraffic } from "./transportTraffic";
+
+/** Native errors may contain hostnames, addresses, or untrusted HTTP response data. */
+export function nativeTunnelFailure(error: unknown): string {
+  const message = String(error).toLowerCase();
+  if (message.includes("host mismatch")) return "host_mismatch";
+  if (/permission|not permitted|denied/.test(message)) return "permission";
+  if (/no route|unreachable/.test(message)) return "unreachable";
+  if (/timed out|timeout/.test(message)) return "timeout";
+  if (/refused/.test(message)) return "refused";
+  if (/http|probe/.test(message)) return "probe";
+  return "unavailable";
+}
 
 export type DirectLinkKind = "local" | "lan-p2p" | "vpn-p2p" | "webrtc-p2p";
 
@@ -244,8 +258,11 @@ interface PartialBinaryFrame {
 
 const DIAL_LOCAL_MS = 1800;
 const DIAL_REMOTE_MS = 2800;
+// Bound connection establishment separately from relay signaling. A valid
+// answer near the relay deadline must still get the full ICE/DTLS/SCTP budget.
 const DIAL_WEBRTC_MS = 6500;
-const WEBRTC_GATHER_WAIT_MS = 700;
+export const WEBRTC_SIGNAL_TIMEOUT_MS = 12_000;
+
 const WEBRTC_SRFLX_GRACE_MS = 120;
 const PING_MS = 20_000;
 const PONG_WAIT_MS = 10_000;
@@ -829,6 +846,7 @@ async function dialWebRtcOnce(
   stunUrls: readonly string[],
   stunPool: "cn" | "global",
   timeoutMs: number,
+  signal?: AbortSignal,
 ): Promise<{ winner: WebRtcDialWinner; seenSrflx: boolean }> {
   const pc = new RTCPeerConnection({
     iceServers: stunUrls.map((urls) => ({ urls })),
@@ -854,6 +872,9 @@ async function dialWebRtcOnce(
   portalDc.binaryType = "arraybuffer";
 
   const gathered: string[] = [];
+  let stage = "gather";
+  let answerHasSrflx = false;
+  let peerId = "";
   let seenSrflx = false;
   let fastDcConfirmed = false;
   let bulkDcConfirmed = false;
@@ -912,14 +933,23 @@ async function dialWebRtcOnce(
     const fail = (err: DirectError) => {
       if (settled) return;
       settled = true;
+      signal?.removeEventListener("abort", cancel);
       cleanupFailed();
-      reject(Object.assign(err, { seenSrflx }));
+      reject(Object.assign(err, { seenSrflx, retryPool: stage === "gather" || stage === "ice" }));
     };
 
-    overallTimer = setTimeout(() => {
-      fail(new DirectError("offline", "WebRTC P2P 握手超时"));
-    }, timeoutMs);
+    const cancel = () => fail(new DirectError("offline", "cancelled"));
+    if (signal?.aborted) return cancel();
+    signal?.addEventListener("abort", cancel, { once: true });
+    const armDeadline = (ms: number) => {
+      if (overallTimer) clearTimeout(overallTimer);
+      overallTimer = setTimeout(() => {
+        fail(new DirectError("offline", `WebRTC P2P 握手超时 (stage=${stage} pool=${stunPool} localSrflx=${seenSrflx} remoteSrflx=${answerHasSrflx} ice=${pc.iceConnectionState} pc=${pc.connectionState} dc=${dc.readyState})`));
+      }, ms);
+    };
+    armDeadline(timeoutMs);
 
+    dc.onopen = () => { stage = "welcome"; };
     dc.onmessage = (ev) => {
       if (settled) return;
       const raw = typeof ev.data === "string" ? ev.data : "";
@@ -933,13 +963,14 @@ async function dialWebRtcOnce(
         };
         if (frame.type === "welcome") {
           if (frame.device !== undefined && frame.device !== to) {
-            fail(new DirectError("offline", "WebRTC 对端设备不匹配"));
+            fail(new DirectError("forbidden", "WebRTC 对端设备不匹配"));
             return;
           }
           // Do not blindly confirm hp-fast/hp-bulk from welcome metadata alone:
           // let attachAuxChannel's real ping->pong probe prove bidirectional delivery
           // while hp-rpc safely carries traffic in the interim.
           settled = true;
+          signal?.removeEventListener("abort", cancel);
           if (overallTimer) {
             clearTimeout(overallTimer);
             overallTimer = null;
@@ -958,7 +989,7 @@ async function dialWebRtcOnce(
               fastDcConfirmed,
               bulkDcConfirmed,
               portalDc,
-              peerId: "",
+              peerId,
             },
             seenSrflx,
           });
@@ -1008,7 +1039,7 @@ async function dialWebRtcOnce(
         if (settled) return;
 
         if (pc.iceGatheringState !== "complete") {
-          gatherTimer = setTimeout(() => resolveGather?.(), WEBRTC_GATHER_WAIT_MS);
+          gatherTimer = setTimeout(() => resolveGather?.(), WEBRTC_GATHER_BUDGET_MS);
           await gatherDone;
         }
         if (srflxTimer) clearTimeout(srflxTimer);
@@ -1017,8 +1048,15 @@ async function dialWebRtcOnce(
 
         const baseSdp = pc.localDescription?.sdp ?? offer.sdp ?? "";
         const sdp = mergeWebRtcCandidates(baseSdp, gathered);
+        seenSrflx = /\styp\s+srflx\b/.test(sdp);
+        stage = "signaling";
+        armDeadline(WEBRTC_SIGNAL_TIMEOUT_MS);
         const answer = await signalWebRtc({ type: "offer", sdp, stunPool });
         if (settled) return;
+        peerId = answer.peerId;
+        answerHasSrflx = /\styp\s+srflx\b/.test(answer.sdp);
+        stage = "ice";
+        armDeadline(timeoutMs);
         await pc.setRemoteDescription({ type: "answer", sdp: answer.sdp });
       } catch (err) {
         if (srflxTimer) clearTimeout(srflxTimer);
@@ -1038,6 +1076,7 @@ async function dialWebRtc(
   to: string,
   signalWebRtc: WebRtcSignaler,
   timeoutMs = DIAL_WEBRTC_MS,
+  signal?: AbortSignal,
 ): Promise<WebRtcDialWinner> {
   if (typeof RTCPeerConnection === "undefined") {
     throw new DirectError("unsupported", "当前环境不支持 WebRTC P2P");
@@ -1050,12 +1089,12 @@ async function dialWebRtc(
     ? "global"
     : "cn";
   try {
-    const res = await dialWebRtcOnce(to, signalWebRtc, primaryStun, primaryPool, timeoutMs);
+    const res = await dialWebRtcOnce(to, signalWebRtc, primaryStun, primaryPool, timeoutMs, signal);
     return res.winner;
   } catch (err) {
-    const seenSrflx = Boolean((err as { seenSrflx?: boolean } | null)?.seenSrflx);
+    const retryPool = (err as { retryPool?: boolean } | null)?.retryPool === true;
     const code = err instanceof DirectError ? err.code : "offline";
-    if (seenSrflx || code === "unsupported" || code === "forbidden") {
+    if (signal?.aborted || !retryPool || code !== "offline") {
       throw err;
     }
     const fallbackPool: "cn" | "global" = primaryPool === "cn" ? "global" : "cn";
@@ -1063,8 +1102,8 @@ async function dialWebRtc(
     if (fallbackStun.every((u, i) => u === primaryStun[i])) {
       throw err;
     }
-    logger.info("link.webrtc", `primary STUN (${primaryPool}) gathered no srflx for ${to}; retrying on fresh RTCPeerConnection with ${fallbackPool} STUN`);
-    const res = await dialWebRtcOnce(to, signalWebRtc, fallbackStun, fallbackPool, timeoutMs);
+    logger.info("link.webrtc", `ICE failed (${primaryPool}): ${(err as Error).message}; retrying on a separate ${fallbackPool} connection`);
+    const res = await dialWebRtcOnce(to, signalWebRtc, fallbackStun, fallbackPool, timeoutMs, signal);
     return res.winner;
   }
 }
@@ -1243,7 +1282,9 @@ export class DirectLink {
           if (this.closed || ch.readyState !== "open") return;
           if (kind === "fast" ? this.fastDcConfirmed : this.bulkDcConfirmed) return;
           try {
-            ch.send(JSON.stringify({ type: "ping", t: Date.now(), ch: ch.label }));
+            const ping = JSON.stringify({ type: "ping", t: Date.now(), ch: ch.label });
+            ch.send(ping);
+            transportTraffic.add(this.linkKind, "tx", ping);
           } catch {
             // ignore
           }
@@ -1893,6 +1934,7 @@ export class DirectLink {
       });
 
     const racers: Array<{ label: string; run: () => Promise<DialWinner> }> = [];
+    const rtcAttempt = new AbortController();
 
     if (offer && candidates.length > 0) {
       const key = decodeBase64(offer.key);
@@ -1904,7 +1946,9 @@ export class DirectLink {
               "link.direct",
               `probing ${candidates.join(", ")}:${offer.port} via native tunnel`,
             );
-            const tunnel = await native.openDirectTunnel(candidates, offer.port, to);
+            const tunnel = await native.openDirectTunnel(candidates, offer.port, to).catch((error: unknown) => {
+              throw new DirectError("offline", `native tunnel unavailable (${nativeTunnelFailure(error)})`);
+            });
             if (settled || !tunnel || tunnel.localPort <= 0) {
               throw new DirectError("offline", `native tunnel unavailable for ${candidates.join(", ")}`);
             }
@@ -1946,7 +1990,7 @@ export class DirectLink {
             await stagger(350);
             if (settled) throw new DirectError("offline", "cancelled");
           }
-          return await dialWebRtc(to, signalWebRtc, DIAL_WEBRTC_MS);
+          return await dialWebRtc(to, signalWebRtc, DIAL_WEBRTC_MS, rtcAttempt.signal);
         },
       });
     }
@@ -1964,6 +2008,7 @@ export class DirectLink {
               throw new DirectError("offline", "cancelled");
             }
             settled = true;
+            if (res.kind === "ws") rtcAttempt.abort();
             cancelStaggers();
             return res;
           }),
@@ -2053,6 +2098,7 @@ export class DirectLink {
 
   private processWsBytes(bytes: Uint8Array): void {
     if (this.closed || !this.cipher) return;
+    transportTraffic.add(this.linkKind, "rx", bytes);
     let plain: Uint8Array | null;
     try {
       plain = this.cipher.openBytes(bytes);
@@ -2088,6 +2134,7 @@ export class DirectLink {
 
   private handleWebRtcMessage(data: unknown): void {
     if (this.closed) return;
+    transportTraffic.add(this.linkKind, "rx", data);
     let raw = "";
     if (typeof data === "string") {
       raw = data;
@@ -2398,7 +2445,9 @@ export class DirectLink {
     if (this.transportKind === "ws") {
       if (!this.cipher || !this.ws) return "not_sent";
       try {
-        this.ws.send(this.cipher.seal(json));
+        const bytes = this.cipher.seal(json);
+        this.ws.send(bytes);
+        transportTraffic.add(this.linkKind, "tx", bytes);
         return "sent";
       } catch {
         this.close();
@@ -2420,11 +2469,14 @@ export class DirectLink {
     try {
       if (parts.length === 1) {
         targetDc.send(parts[0]!);
+        transportTraffic.add(this.linkKind, "tx", parts[0]);
         return "sent";
       }
       const id = `c${++this.chunkSeq}`;
       for (let idx = 0; idx < parts.length; idx += 1) {
-        targetDc.send(JSON.stringify({ type: "__chunk", id, idx, total: parts.length, part: parts[idx] }));
+        const chunk = JSON.stringify({ type: "__chunk", id, idx, total: parts.length, part: parts[idx] });
+        targetDc.send(chunk);
+        transportTraffic.add(this.linkKind, "tx", chunk);
         chunksSent += 1;
       }
       return "sent";
@@ -2488,11 +2540,14 @@ export class DirectLink {
             }
             if (settled || dc.readyState !== "open") return;
             dc.send(buf);
+            transportTraffic.add(this.linkKind, "tx", buf);
             bumpTimer(PUT_IDLE_TIMEOUT_MS);
             sent += buf.byteLength;
             onProgress?.(Math.min(99, Math.round((sent / total) * 100)));
           }
-          dc.send(JSON.stringify({ type: "eof" }));
+          const command = JSON.stringify({ type: "eof" });
+          dc.send(command);
+          transportTraffic.add(this.linkKind, "tx", command);
           bumpTimer(PUT_IDLE_TIMEOUT_MS);
         } catch {
           finish(false);
@@ -2502,12 +2557,15 @@ export class DirectLink {
       dc.onopen = () => {
         bumpTimer(PUT_OPEN_TIMEOUT_MS);
         try {
-          dc.send(JSON.stringify({ type: "put", token }));
+          const command = JSON.stringify({ type: "put", token });
+          dc.send(command);
+          transportTraffic.add(this.linkKind, "tx", command);
         } catch {
           finish(false);
         }
       };
       dc.onmessage = (ev) => {
+        transportTraffic.add(this.linkKind, "rx", ev.data);
         if (typeof ev.data !== "string") return;
         bumpTimer(PUT_IDLE_TIMEOUT_MS);
         try {
@@ -2559,12 +2617,15 @@ export class DirectLink {
 
       dc.onopen = () => {
         try {
-          dc.send(JSON.stringify({ type: "get", ...req }));
+          const command = JSON.stringify({ type: "get", ...req });
+          dc.send(command);
+          transportTraffic.add(this.linkKind, "tx", command);
         } catch {
           finish(null);
         }
       };
       dc.onmessage = (ev) => {
+        transportTraffic.add(this.linkKind, "rx", ev.data);
         if (typeof ev.data === "string") {
           try {
             const msg = JSON.parse(ev.data) as { type?: string; mime?: string; size?: number };
