@@ -28,7 +28,7 @@ import {
   type EgoTaskSpaceEntry,
 } from "./egoSpace.ts";
 import { openEgoPage, type EgoPageReader } from "./egoPage.ts";
-import { OsCaptureDriver, computeCapabilities, type OsCaptureDeps } from "./osCapture.ts";
+import { OsCaptureDriver, computeCapabilities, withLinuxUserDisplay, type OsCaptureDeps } from "./osCapture.ts";
 import { PortalFileTicketStore, bundleHtmlForRelay, listDirectoryForPortal, mimeForFilename, readChunkForRpc } from "./p2pFiles.ts";
 import {
   PortalHookServer,
@@ -769,7 +769,7 @@ export class PortalManager {
     }
     const { port } = this.deps.getDirectInfo();
     return computeCapabilities({
-      deps: this.deps.captureDeps,
+      deps: await withLinuxUserDisplay(this.deps.captureDeps),
       hasCdpBrowser: false,
       directPort: port,
     });
@@ -784,7 +784,7 @@ export class PortalManager {
       const hasCdpBrowser = await this.browser.hasBrowser().catch(() => false);
       const { port } = this.deps.getDirectInfo();
       const caps = computeCapabilities({
-        deps: this.deps.captureDeps,
+        deps: await withLinuxUserDisplay(this.deps.captureDeps),
         hasCdpBrowser,
         directPort: port,
       });
@@ -797,7 +797,8 @@ export class PortalManager {
         ...(inputPermissionNote ? { inputPermissionNote } : {}),
         ...(permNote ? { notes: [...(caps.notes ?? []), permNote] } : {}),
       };
-      this.capsCache = { value: full, at: Date.now() };
+      // A linger daemon may be pre-login. Do not cache a missing desktop across login.
+      this.capsCache = full.sessionType === "headless" ? null : { value: full, at: Date.now() };
       return full;
     })().finally(() => {
       if (this.capsInFlight === job) this.capsInFlight = null;
