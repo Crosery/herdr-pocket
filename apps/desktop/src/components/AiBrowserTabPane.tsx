@@ -1014,7 +1014,7 @@ export function AiBrowserTabPane({
       },
       4_000,
     ).catch(() => {});
-  }, [hasLiveSession, hostId, isDirectLink, isLocalHost, livePageLabel, portalItem?.aiBrowserOwnership, portalItem?.id, resolvedPortalId, space?.ownership]);
+  }, [livePageLabel, hasLiveSession, hostId, isDirectLink, isLocalHost, portalItem?.aiBrowserOwnership, portalItem?.id, resolvedPortalId, space?.ownership]);
 
   const cachedHubSpace = browserHubCacheStore.use(
     (s) => (s.spacesByHost[hostId] ?? []).find((sp) => sp.id === spaceId) ?? null,

@@ -561,10 +561,11 @@ const MobileInlineImageThumb = memo(function MobileInlineImageThumb({
 /** Compact 1-line collapsible TodoWrite progress bar (default collapsed so chat stays scannable; expands smoothly on tap). */
 const MobileTodoChecklistCard = memo(function MobileTodoChecklistCard({ items }: { items: MobileParsedTodoEntry[] }) {
   const p = usePalette();
-  const [collapsed, setCollapsed] = useState(true);
+  const [expanded, setExpanded] = useState(false);
   if (!items.length) return null;
   const doneCount = items.filter((i) => i.done).length;
   const allDone = doneCount === items.length;
+  const progressPct = Math.round((doneCount / items.length) * 100);
   const activeEntry = items.find((i) => i.active) ?? items.find((i) => !i.done) ?? null;
   const summaryText = allDone ? "全部已完成" : (activeEntry?.text ?? "");
   const visibleItems = items.slice(0, 12);
@@ -576,24 +577,24 @@ const MobileTodoChecklistCard = memo(function MobileTodoChecklistCard({ items }:
         marginBottom: 4,
         borderRadius: 10,
         borderWidth: 1,
-        borderColor: collapsed ? "transparent" : p.divider,
-        backgroundColor: collapsed ? "transparent" : p.surface2,
+        borderColor: expanded ? p.divider : "transparent",
+        backgroundColor: expanded ? p.surface2 : "transparent",
         overflow: "hidden",
       }}
     >
       <Pressable
         accessibilityRole="button"
-        accessibilityState={{ expanded: !collapsed }}
-        accessibilityLabel={`任务清单，已完成 ${doneCount}/${items.length}，${collapsed ? "点按展开" : "点按收起"}`}
-        onPress={() => setCollapsed((v) => !v)}
+        accessibilityState={{ expanded }}
+        accessibilityLabel={`任务清单，已完成 ${doneCount}/${items.length}，${expanded ? "点按收起" : "点按展开"}`}
+        onPress={() => setExpanded((v) => !v)}
         style={({ pressed }) => ({
           flexDirection: "row",
           alignItems: "center",
           gap: 7,
-          paddingHorizontal: collapsed ? 4 : 10,
-          paddingVertical: collapsed ? 5 : 8,
+          paddingHorizontal: expanded ? 10 : 4,
+          paddingVertical: expanded ? 8 : 5,
           borderRadius: 10,
-          backgroundColor: pressed ? p.surface2 : collapsed ? "transparent" : p.surface2,
+          backgroundColor: pressed ? p.surface2 : expanded ? p.surface2 : "transparent",
         })}
       >
         <View
@@ -633,58 +634,73 @@ const MobileTodoChecklistCard = memo(function MobileTodoChecklistCard({ items }:
           <View style={{ flex: 1 }} />
         )}
         <MaterialCommunityIcons
-          name={collapsed ? "chevron-right" : "chevron-down"}
+          name={expanded ? "chevron-down" : "chevron-right"}
           size={14}
           color={p.faint}
         />
       </Pressable>
 
-      {!collapsed ? (
-        <View style={{ paddingHorizontal: 8, paddingBottom: 7, paddingTop: 2, gap: 2 }}>
-          {visibleItems.map((item, idx) => (
+      {expanded ? (
+        <View style={{ paddingHorizontal: 8, paddingBottom: 7, paddingTop: 2, gap: 4 }}>
+          <View style={{ height: 3, borderRadius: 999, backgroundColor: p.divider, overflow: "hidden", marginHorizontal: 4 }}>
             <View
-              key={`${idx}-${item.text.slice(0, 20)}`}
               style={{
-                flexDirection: "row",
-                alignItems: "flex-start",
-                gap: 8,
-                paddingHorizontal: 8,
-                paddingVertical: 5,
-                borderRadius: 7,
-                backgroundColor: item.active ? p.surface : "transparent",
+                height: "100%",
+                width: `${progressPct}%`,
+                borderRadius: 999,
+                backgroundColor: allDone ? p.mint : p.accentText,
+                opacity: 0.72,
               }}
-            >
+            />
+          </View>
+          <View style={{ gap: 2 }}>
+            {visibleItems.map((item, idx) => (
               <View
+                key={`${idx}-${item.text.slice(0, 20)}`}
                 style={{
-                  width: 14,
-                  height: 17,
-                  alignItems: "center",
-                  justifyContent: "center",
-                  flexShrink: 0,
+                  flexDirection: "row",
+                  alignItems: "flex-start",
+                  gap: 8,
+                  paddingHorizontal: 8,
+                  paddingVertical: 5,
+                  borderRadius: 7,
+                  borderLeftWidth: item.active ? 2.5 : 0,
+                  borderLeftColor: item.active ? p.accentText : "transparent",
+                  backgroundColor: item.active ? p.surface : "transparent",
                 }}
               >
-                {item.done ? (
-                  <MaterialCommunityIcons name="check" size={13} color={p.mint} />
-                ) : item.active ? (
-                  <View style={{ width: 6, height: 6, borderRadius: 3, backgroundColor: p.accentText }} />
-                ) : (
-                  <View style={{ width: 5, height: 5, borderRadius: 2.5, backgroundColor: p.faint, opacity: 0.45 }} />
-                )}
+                <View
+                  style={{
+                    width: 14,
+                    height: 17,
+                    alignItems: "center",
+                    justifyContent: "center",
+                    flexShrink: 0,
+                  }}
+                >
+                  {item.done ? (
+                    <MaterialCommunityIcons name="check" size={13} color={p.mint} />
+                  ) : item.active ? (
+                    <View style={{ width: 6, height: 6, borderRadius: 3, backgroundColor: p.accentText }} />
+                  ) : (
+                    <View style={{ width: 5, height: 5, borderRadius: 2.5, backgroundColor: p.faint, opacity: 0.45 }} />
+                  )}
+                </View>
+                <Text
+                  style={{
+                    flex: 1,
+                    minWidth: 0,
+                    fontSize: 12,
+                    lineHeight: 17,
+                    color: item.active ? p.ink : item.done ? p.faint : p.muted,
+                    fontFamily: item.active ? fonts.bodySemi : fonts.body,
+                  }}
+                >
+                  {item.text}
+                </Text>
               </View>
-              <Text
-                style={{
-                  flex: 1,
-                  minWidth: 0,
-                  fontSize: 12,
-                  lineHeight: 17,
-                  color: item.active ? p.ink : item.done ? p.faint : p.muted,
-                  fontFamily: item.active ? fonts.bodySemi : fonts.body,
-                }}
-              >
-                {item.text}
-              </Text>
-            </View>
-          ))}
+            ))}
+          </View>
         </View>
       ) : null}
     </View>
