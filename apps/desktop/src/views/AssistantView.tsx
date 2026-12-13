@@ -163,8 +163,8 @@ export function AssistantView({
   fullStage?: boolean;
 }) {
   const toast = useToast();
-  const items = assistantStore.use((s) => s.items);
-  const busy = assistantStore.use((s) => s.busy);
+  const relayItems = assistantStore.use((s) => s.items);
+  const relayBusy = assistantStore.use((s) => s.busy);
   const busyLabel = assistantStore.use((s) => s.busyLabel);
   const ready = assistantStore.use((s) => s.ready);
   const voice = assistantStore.use((s) => s.voice);
@@ -216,8 +216,8 @@ export function AssistantView({
     }
   }, [link, server]);
 
-  const displayedItems = useMemo<AssistantItem[]>(() => {
-    if (driverMode !== "agent") return items;
+  const items = useMemo<AssistantItem[]>(() => {
+    if (driverMode !== "agent") return relayItems;
     const mapped: AssistantItem[] = driverMessages.map((m) => ({
       id: m.id,
       role: m.role,
@@ -226,16 +226,16 @@ export function AssistantView({
       ...(m.steps ? { steps: m.steps } : {}),
       ...(m.error ? { error: true } : {}),
     }));
-    return [...items, ...mapped].sort((a, b) => a.ts - b.ts);
-  }, [driverMessages, driverMode, items]);
+    return [...relayItems, ...mapped].sort((a, b) => a.ts - b.ts);
+  }, [driverMessages, driverMode, relayItems]);
 
-  const effectiveBusy = busy || (driverMode === "agent" && driverBusy);
+  const busy = relayBusy || (driverMode === "agent" && driverBusy);
 
   useEffect(() => {
     const el = listRef.current;
     // An empty thread shows the mascot from the top; pinning it to the bottom cut its head off.
-    if (el) el.scrollTop = displayedItems.length || effectiveBusy ? el.scrollHeight : 0;
-  }, [displayedItems.length, effectiveBusy]);
+    if (el) el.scrollTop = items.length || busy ? el.scrollHeight : 0;
+  }, [items.length, busy]);
 
   const inCall = callStatus === "connecting" || callStatus === "ready";
   const callDuration = useCallClock(callStatus, callStartedAt, inCall);
@@ -308,7 +308,7 @@ export function AssistantView({
     }
   };
 
-  const headerSub = effectiveBusy
+  const headerSub = busy
     ? busyLabel || (driverMode === "agent" ? "Agent 驱动执行中…" : "正在查看并整理…")
     : driverMode === "agent"
       ? effectiveDriverAgent
@@ -318,7 +318,7 @@ export function AssistantView({
         ? "模型驱动 · 盯着所有电脑，文字与语音随时可用"
         : "模型驱动 · 盯着所有电脑";
   const showCallBtn = (voice || isMockServer(server)) && !inCall;
-  const hasHeaderActions = reminders.length > 0 || showCallBtn || displayedItems.length > 0;
+  const hasHeaderActions = reminders.length > 0 || showCallBtn || items.length > 0;
 
   return (
     <div className={`assistant-pane-root${fullStage ? " is-full-stage" : ""}`}>
@@ -421,7 +421,7 @@ export function AssistantView({
 
       {/* Thread */}
       <div ref={listRef} className="chat-scroll">
-        {loaded && displayedItems.length === 0 && !effectiveBusy ? (
+        {loaded && items.length === 0 && !busy ? (
           <EmptyState
             mood="hello"
             title="我是小羊"
@@ -437,7 +437,7 @@ export function AssistantView({
             }
           />
         ) : (
-          displayedItems.map((item) => (
+          items.map((item) => (
             <AssistantBubble
               key={item.id}
               item={item}
@@ -450,7 +450,7 @@ export function AssistantView({
             />
           ))
         )}
-        {effectiveBusy ? (
+        {busy ? (
           <div className="bubble-row assistant">
             <div className="bubble assistant row" style={{ gap: 8 }}>
               <span className="status-dot breathe" style={{ color: "var(--accent-text)" }} />
