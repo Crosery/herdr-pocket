@@ -215,6 +215,8 @@ interface CachedWindow {
 }
 
 interface SourceQuotaCacheEntry {
+  /** True only for windows from the authenticated WHAM endpoint, never a rollout. */
+  whamVerified?: boolean;
   at: number;
   ttlMs: number;
   bars: AgentQuotaBar[];
@@ -1128,8 +1130,19 @@ export function getUsageQuotaRevision(force = false): number {
     const requireAccountId = Boolean(codexAuth && (
       codexAuth.requireAccountId || identity !== codexAuth.identity || (codexChanged && !auth.accountId)
     ));
+    // A refreshed token invalidates the request, but a verified account ID allows
+    // continuity. A masked label alone is never proof of account ownership.
+    const retained = codexChanged && auth.isOAuth && auth.accountId && codexAuth?.identity === identity
+      ? sourceQuotaCache.get("codex") : undefined;
     codexAuth = { ...file, identity, isOAuth: auth.isOAuth, requireAccountId };
-    if (codexChanged) retireQuotaSource("codex");
+    if (codexChanged) {
+      retireQuotaSource("codex");
+      if (retained?.whamVerified && retained.bars.length) setSourceQuotaCache("codex", {
+        ...retained, at: 0, ttlMs: 0,
+        bars: retained.bars.map(bar => ({ ...bar, stale: true })),
+        accounts: retained.accounts.map(account => ({ ...account, stale: true })),
+      });
+    }
   }
   const pi = authFileStamp(join(defaultPiHome(), "agent", "auth.json"));
   // Pi's decision to delegate a matching account to Codex depends on both files.
@@ -3413,7 +3426,7 @@ function startSourceRefresh(
     if (!current()) return [];
     try {
       const home = homedir();
-      let result: { bars: AgentQuotaBar[]; accounts: HostSubscriptionAccount[]; ttlMs: number };
+      let result: Omit<SourceQuotaCacheEntry, "at">;
 
       switch (source) {
         case "omp": {
@@ -3627,7 +3640,19 @@ function startSourceRefresh(
               })
             : { bars: [], expired: false };
           if (!current()) return [];
-          const bars = wham.bars.length ? wham.bars : await readCodexRolloutRateLimits(codexHome, {
+          // Only an authoritative login failure invalidates previously verified
+          // windows. A failed read must not replace them with anonymous history.
+          const previous = sourceQuotaCache.get("codex");
+          if (!wham.expired && !wham.bars.length && previous?.bars.length) {
+            result = {
+              whamVerified: previous.whamVerified,
+              bars: previous.bars.map(bar => ({ ...bar, stale: true })),
+              accounts: previous.accounts.map(account => ({ ...account, stale: true })),
+              ttlMs: QUOTA_CACHE_MS,
+            };
+            break;
+          }
+          const bars = wham.expired || wham.bars.length ? wham.bars : await readCodexRolloutRateLimits(codexHome, {
             sessionId: opts?.codexSessionId,
             account: auth.accountLabel,
             accountId: auth.accountId,
@@ -3651,7 +3676,7 @@ function startSourceRefresh(
               : {}),
             quotaCount: bars.length,
           };
-          result = { bars, accounts: [codexAccount], ttlMs: QUOTA_CACHE_MS };
+          result = { bars, accounts: [codexAccount], ttlMs: QUOTA_CACHE_MS, whamVerified: wham.bars.length > 0 };
           break;
         }
 
@@ -4014,12 +4039,7 @@ function startSourceRefresh(
       }
 
       if (current()) {
-        setSourceQuotaCache(source, {
-          at: Date.now(),
-          ttlMs: result.ttlMs,
-          bars: result.bars,
-          accounts: result.accounts,
-        });
+        setSourceQuotaCache(source, { ...result, at: Date.now() });
       }
       return result.bars;
     } catch {

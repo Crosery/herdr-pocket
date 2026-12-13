@@ -69,6 +69,8 @@ interface Sealed {
 }
 
 interface SavedProvider {
+  /** Explicit user deletion, retained across server config reloads. */
+  deleted?: true;
   label?: string;
   protocol?: ModelProtocol;
   baseUrl?: string;
@@ -201,7 +203,8 @@ export class ConfigStore {
     const s = this.saved();
     const warnings: string[] = [];
     const providers = this.providers(s, warnings);
-    const models = s.models ?? this.base.targets.map((t) => ({ provider: t.provider, model: t.model }));
+    const models = (s.models ?? this.base.targets.map((t) => ({ provider: t.provider, model: t.model })))
+      .filter(m => !s.providers[m.provider]?.deleted);
     const targets: LlmTarget[] = [];
     const named = (id: string) => providers.get(id)?.view.label ?? id;
     for (const m of models) {
@@ -253,6 +256,7 @@ export class ConfigStore {
     for (const id of ids) {
       const b = server.get(id);
       const o = s.providers[id] ?? {};
+      if (o.deleted) continue;
       const protocol = o.protocol ?? b?.protocol ?? "openai";
       const baseUrl = o.baseUrl ?? b?.baseUrl ?? "";
       const origin = originOf(baseUrl);
@@ -358,8 +362,15 @@ export class ConfigStore {
         said.push(this.applyProvider(next, p));
       }
     }
+    const removed = new Set(change.providers?.filter(p => p.remove).map(p => p.id.trim()));
+    const defaults = this.base.targets.map(({ provider, model }) => ({ provider, model }));
+    const active = (s.models ?? defaults).filter(m => !s.providers[m.provider]?.deleted);
+    const removingLast = active.length > 0 && active.every(m => removed.has(m.provider));
+    // Never silently disable the assistant. Explicitly clearing all active model
+    // references in the same transaction is required for the last deletion.
+    if (removingLast && change.models === undefined) throw new ConfigError(400, "bad_request", "请同时移除正在使用的模型。");
     if (change.models !== undefined) {
-      if (!Array.isArray(change.models) || !change.models.length) throw new ConfigError(400, "bad_request", "至少要留一个模型。");
+      if (!Array.isArray(change.models) || (!change.models.length && !removingLast)) throw new ConfigError(400, "bad_request", "至少要留一个模型。");
       if (change.models.length > MAX_MODELS) throw new ConfigError(400, "bad_request", `最多 ${MAX_MODELS} 个模型。`);
       const seen = new Set<string>();
       next.models = [];
@@ -381,7 +392,9 @@ export class ConfigStore {
     }
     // Every model must name a provider that is still there.
     const known = new Set([...this.base.targets.map((t) => t.provider), ...Object.keys(next.providers)]);
-    for (const m of next.models ?? this.base.targets.map((t) => ({ provider: t.provider, model: t.model }))) {
+    for (const [id, provider] of Object.entries(next.providers)) if (provider.deleted) known.delete(id);
+    if (change.models === undefined && next.models) next.models = next.models.filter(m => !removed.has(m.provider));
+    for (const m of next.models ?? defaults.filter(m => !next.providers[m.provider]?.deleted)) {
       if (!known.has(m.provider)) throw new ConfigError(400, "bad_request", `模型 ${m.model} 用的服务商 ${m.provider} 不存在。`);
     }
     next.rev = s.rev + 1;
@@ -395,17 +408,20 @@ export class ConfigStore {
     const id = typeof p?.id === "string" ? p.id.trim() : "";
     if (!PROVIDER_ID.test(id) || RESERVED.has(id)) throw new ConfigError(400, "bad_request", `服务商的名字“${id}”不行：用小写字母、数字和短横线，字母开头。`);
     const server = this.base.targets.some((t) => t.provider === id);
+    if (p.reset && p.remove) throw new ConfigError(400, "bad_request", "不能同时删除和恢复同一服务商。");
     if (p.reset) {
       if (!server) throw new ConfigError(400, "bad_request", "只有服务器上配的服务商才能恢复默认。");
+      if (next.providers[id]?.deleted && next.models?.length === 0) delete next.models;
       delete next.providers[id];
       return `provider ${id} reset`;
     }
     if (p.remove) {
-      if (server) throw new ConfigError(400, "bad_request", "服务器上配的服务商不能删，只能改，或者恢复成服务器上的设置。");
-      delete next.providers[id];
+      if (server) next.providers[id] = { deleted: true };
+      else delete next.providers[id];
       return `provider ${id} removed`;
     }
     const o: SavedProvider = { ...(next.providers[id] ?? {}) };
+    if (o.deleted) throw new ConfigError(400, "bad_request", "请先恢复已删除的服务器服务商。");
     const isNew = !server && !next.providers[id];
     const said: string[] = [];
     if (p.label !== undefined) {

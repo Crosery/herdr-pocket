@@ -3982,7 +3982,8 @@ export const mockApi = {
         continue;
       }
       if (p.remove) {
-        if (idx >= 0 && demoConfig.providers[idx]!.from === "phone") demoConfig.providers.splice(idx, 1);
+        if (idx >= 0) demoConfig.providers.splice(idx, 1);
+        demoConfig.models = demoConfig.models.filter(m => m.provider !== p.id);
         continue;
       }
       if (idx >= 0) {
