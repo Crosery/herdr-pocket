@@ -3349,51 +3349,116 @@ html[data-app-focused="false"] .effort-cosmic-star,
 }
 
 .chat-todo-card {
-  border-radius: 10px;
-  border: 1px solid var(--divider);
-  background: var(--surface);
-  padding: 8px 10px;
+  border-radius: 9px;
+  border: 1px solid transparent;
+  background: transparent;
+  padding: 2px 0;
   display: flex;
   flex-direction: column;
-  gap: 6px;
+  gap: 4px;
+}
+
+.chat-todo-card.is-open {
+  border-color: var(--divider);
+  background: var(--surface-2);
+  padding: 6px 8px;
 }
 
 .chat-todo-head {
+  appearance: none;
+  border: 0;
+  background: transparent;
+  padding: 4px 6px;
+  border-radius: 7px;
+  width: 100%;
   display: flex;
   align-items: center;
-  gap: 6px;
+  gap: 7px;
+  font-size: calc(12px * var(--ts, 1));
+  color: var(--muted);
+  cursor: pointer;
+  text-align: left;
+  transition: background 0.12s ease;
+}
+
+.chat-todo-head:hover {
+  background: var(--surface-2);
+}
+
+.chat-todo-count {
+  font-weight: 600;
+  color: var(--ink);
+  flex: none;
+}
+
+.chat-todo-summary {
+  flex: 1 1 auto;
+  min-width: 0;
   font-size: calc(11.5px * var(--ts, 1));
-  font-weight: 700;
   color: var(--muted);
 }
 
-.chat-todo-progress {
-  margin-left: auto;
-  font-size: calc(11px * var(--ts, 1));
-  color: var(--accent-text);
+.chat-todo-chev {
+  flex: none;
+  color: var(--faint);
+  transition: transform 0.14s ease;
+}
+
+.chat-todo-chev.is-open {
+  transform: rotate(90deg);
 }
 
 .chat-todo-list {
   display: flex;
   flex-direction: column;
-  gap: 4px;
+  gap: 2px;
+  padding-top: 2px;
 }
 
 .chat-todo-row {
   display: flex;
   align-items: flex-start;
   gap: 7px;
-  font-size: calc(12px * var(--ts, 1));
+  padding: 4px 7px;
+  border-radius: 6px;
+  font-size: calc(11.5px * var(--ts, 1));
+  color: var(--muted);
+}
+
+.chat-todo-row.active {
+  background: var(--surface);
   color: var(--ink);
+  font-weight: 600;
+}
+
+.chat-todo-dot {
+  width: 5px;
+  height: 5px;
+  border-radius: 50%;
+  background: var(--faint);
+  opacity: 0.5;
+  margin-top: 6px;
+  flex: none;
+}
+
+.chat-todo-row.done .chat-todo-dot {
+  background: var(--mint-text, #10b981);
+  opacity: 1;
+}
+
+.chat-todo-row.active .chat-todo-dot {
+  width: 6px;
+  height: 6px;
+  background: var(--accent-text);
+  opacity: 1;
 }
 
 .chat-todo-row.done .chat-todo-text {
   color: var(--faint);
-  text-decoration: line-through;
 }
 
 .chat-todo-row.active .chat-todo-text {
-  color: var(--accent-text);
+  color: var(--ink);
   font-weight: 600;
 }
 

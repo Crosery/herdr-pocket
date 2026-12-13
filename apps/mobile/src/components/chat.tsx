@@ -558,25 +558,26 @@ const MobileInlineImageThumb = memo(function MobileInlineImageThumb({
   );
 });
 
-/** PC-aligned collapsible TodoWrite progress checklist card (full-width, 3px progress bar, zero strikethrough). */
+/** Compact 1-line collapsible TodoWrite progress bar (default collapsed so chat stays scannable; expands smoothly on tap). */
 const MobileTodoChecklistCard = memo(function MobileTodoChecklistCard({ items }: { items: MobileParsedTodoEntry[] }) {
   const p = usePalette();
-  const [collapsed, setCollapsed] = useState(false);
+  const [collapsed, setCollapsed] = useState(true);
   if (!items.length) return null;
   const doneCount = items.filter((i) => i.done).length;
   const allDone = doneCount === items.length;
-  const progressPct = Math.max(0, Math.min(100, Math.round((doneCount / items.length) * 100)));
+  const activeEntry = items.find((i) => i.active) ?? items.find((i) => !i.done) ?? null;
+  const summaryText = allDone ? "全部已完成" : (activeEntry?.text ?? "");
   const visibleItems = items.slice(0, 12);
   return (
     <View
       style={{
         alignSelf: "stretch",
-        marginTop: 6,
-        marginBottom: 6,
-        borderRadius: radius.md,
+        marginTop: 3,
+        marginBottom: 4,
+        borderRadius: 10,
         borderWidth: 1,
-        borderColor: p.divider,
-        backgroundColor: p.surface,
+        borderColor: collapsed ? "transparent" : p.divider,
+        backgroundColor: collapsed ? "transparent" : p.surface2,
         overflow: "hidden",
       }}
     >
@@ -589,117 +590,94 @@ const MobileTodoChecklistCard = memo(function MobileTodoChecklistCard({ items }:
           flexDirection: "row",
           alignItems: "center",
           gap: 7,
-          paddingHorizontal: space.md,
-          paddingVertical: 9,
-          backgroundColor: pressed ? p.surface2 : p.surface,
+          paddingHorizontal: collapsed ? 4 : 10,
+          paddingVertical: collapsed ? 5 : 8,
+          borderRadius: 10,
+          backgroundColor: pressed ? p.surface2 : collapsed ? "transparent" : p.surface2,
         })}
       >
-        <MaterialCommunityIcons
-          name="format-list-checks"
-          size={15}
-          color={allDone ? p.mint : p.accentText}
-        />
-        <Text style={{ fontFamily: fonts.bodyBold, fontSize: 12.5, color: p.ink }}>任务清单</Text>
         <View
           style={{
-            marginLeft: "auto",
-            paddingHorizontal: 7,
-            paddingVertical: 1.5,
-            borderRadius: radius.pill,
+            width: 22,
+            height: 22,
+            borderRadius: 7,
             backgroundColor: allDone ? p.mintContainer : p.surface2,
-            borderWidth: 1,
-            borderColor: p.divider,
+            alignItems: "center",
+            justifyContent: "center",
+            flexShrink: 0,
           }}
         >
-          <Text style={{ fontFamily: fonts.monoBold, fontSize: 11, color: allDone ? p.mint : p.muted }}>
-            {doneCount}/{items.length}
-          </Text>
+          <MaterialCommunityIcons
+            name={allDone ? "check" : "format-list-checks"}
+            size={13}
+            color={allDone ? p.mint : p.accentText}
+          />
         </View>
+        <Text style={{ fontFamily: fonts.bodySemi, fontSize: 12.5, color: p.ink, flexShrink: 0 }}>
+          任务 {doneCount}/{items.length}
+        </Text>
+        {summaryText ? (
+          <Text
+            numberOfLines={1}
+            style={{
+              flex: 1,
+              minWidth: 0,
+              fontFamily: fonts.body,
+              fontSize: 12,
+              color: allDone ? p.mint : p.muted,
+            }}
+          >
+            {summaryText}
+          </Text>
+        ) : (
+          <View style={{ flex: 1 }} />
+        )}
         <MaterialCommunityIcons
-          name={collapsed ? "chevron-down" : "chevron-up"}
-          size={16}
-          color={p.muted}
+          name={collapsed ? "chevron-right" : "chevron-down"}
+          size={14}
+          color={p.faint}
         />
       </Pressable>
 
-      {/* Sleek 3px progress bar */}
-      <View style={{ height: 3, backgroundColor: p.surface3, overflow: "hidden" }}>
-        <View
-          style={{
-            height: 3,
-            width: `${progressPct}%`,
-            backgroundColor: allDone ? p.mint : p.accentText,
-          }}
-        />
-      </View>
-
       {!collapsed ? (
-        <View style={{ paddingVertical: 4 }}>
+        <View style={{ paddingHorizontal: 8, paddingBottom: 7, paddingTop: 2, gap: 2 }}>
           {visibleItems.map((item, idx) => (
             <View
               key={`${idx}-${item.text.slice(0, 20)}`}
               style={{
                 flexDirection: "row",
                 alignItems: "flex-start",
-                gap: 9,
-                paddingHorizontal: space.md,
-                paddingVertical: 7,
-                backgroundColor: item.active ? p.accentContainer : "transparent",
-                borderLeftWidth: item.active ? 2.5 : 0,
-                borderLeftColor: item.active ? p.accentText : "transparent",
+                gap: 8,
+                paddingHorizontal: 8,
+                paddingVertical: 5,
+                borderRadius: 7,
+                backgroundColor: item.active ? p.surface : "transparent",
               }}
             >
-              {item.done ? (
-                <View
-                  style={{
-                    width: 16,
-                    height: 16,
-                    borderRadius: 8,
-                    backgroundColor: p.mintContainer,
-                    alignItems: "center",
-                    justifyContent: "center",
-                    marginTop: 1,
-                    flexShrink: 0,
-                  }}
-                >
-                  <MaterialCommunityIcons name="check" size={11} color={p.mint} />
-                </View>
-              ) : item.active ? (
-                <View
-                  style={{
-                    width: 16,
-                    height: 16,
-                    borderRadius: 8,
-                    borderWidth: 1.5,
-                    borderColor: p.accentText,
-                    alignItems: "center",
-                    justifyContent: "center",
-                    marginTop: 1,
-                    flexShrink: 0,
-                  }}
-                >
+              <View
+                style={{
+                  width: 14,
+                  height: 17,
+                  alignItems: "center",
+                  justifyContent: "center",
+                  flexShrink: 0,
+                }}
+              >
+                {item.done ? (
+                  <MaterialCommunityIcons name="check" size={13} color={p.mint} />
+                ) : item.active ? (
                   <View style={{ width: 6, height: 6, borderRadius: 3, backgroundColor: p.accentText }} />
-                </View>
-              ) : (
-                <View
-                  style={{
-                    width: 16,
-                    height: 16,
-                    borderRadius: 8,
-                    borderWidth: 1.5,
-                    borderColor: p.faint,
-                    marginTop: 1,
-                    flexShrink: 0,
-                  }}
-                />
-              )}
+                ) : (
+                  <View style={{ width: 5, height: 5, borderRadius: 2.5, backgroundColor: p.faint, opacity: 0.45 }} />
+                )}
+              </View>
               <Text
                 style={{
                   flex: 1,
                   minWidth: 0,
-                  fontSize: 12.5,
-                  lineHeight: 18,
-                  color: item.active ? p.ink : p.muted,
+                  fontSize: 12,
+                  lineHeight: 17,
+                  color: item.active ? p.ink : item.done ? p.faint : p.muted,
                   fontFamily: item.active ? fonts.bodySemi : fonts.body,
                 }}
               >
