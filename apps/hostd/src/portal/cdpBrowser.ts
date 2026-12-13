@@ -520,6 +520,8 @@ const IDLE_SHARP_HIGH_QUALITY_THRESHOLD = 72;
 const IDLE_SHARP_PNG_DELAY_MS = 220;
 const IDLE_SHARP_JPEG_DELAY_MS = 450;
 const IDLE_SHARP_FALLBACK_JPEG_QUALITY = 84;
+// Overlap one new event-loop turn with the preceding compositor acknowledgement.
+const MAX_WHEEL_IN_FLIGHT = 2;
 const IDLE_SHARP_PNG_MAX_DIM = 3200;
 const IDLE_SHARP_RETINA_WIDTH_RATIO = 1.5;
 
@@ -1131,7 +1133,8 @@ export class CdpSession {
   private pendingMove: { x: number; y: number; button: string } | null = null;
   private lastMousePos: { x: number; y: number } | null = null;
   private discreteInputQueue: Promise<void> = Promise.resolve();
-  private wheelInFlight = false;
+  private wheelInFlight = 0;
+  private wheelFlush: NodeJS.Immediate | null = null;
   private pendingWheel: { x: number; y: number; deltaX: number; deltaY: number } | null = null;
   private networkSeq = 0;
   private docWatermarkSeq = 0;
@@ -3016,17 +3019,27 @@ export class CdpSession {
     return run;
   }
 
-  private flushPendingWheel(): void {
-    if (this.closed || this.wheelInFlight || !this.pendingWheel) return;
+  private flushPendingWheel(ready = false): void {
+    if (this.closed || !this.pendingWheel || this.wheelInFlight >= MAX_WHEEL_IN_FLIGHT) return;
+    if (this.wheelInFlight && !ready) {
+      // Coalesce a synchronous trackpad burst, but do not serialize every
+      // subsequent frame behind a renderer round trip.
+      this.wheelFlush ??= setImmediate(() => {
+        this.wheelFlush = null;
+        this.flushPendingWheel(true);
+      });
+      return;
+    }
+    if (this.wheelFlush) clearImmediate(this.wheelFlush);
+    this.wheelFlush = null;
     const next = this.pendingWheel;
     this.pendingWheel = null;
-    this.wheelInFlight = true;
-    // Preserve subpixel trackpad deltas through the single in-flight wheel queue.
+    this.wheelInFlight++;
     void this.wheelAt(next.x, next.y, next.deltaX, next.deltaY)
       .catch(() => {})
       .finally(() => {
-        this.wheelInFlight = false;
-        if (!this.closed && this.pendingWheel) this.flushPendingWheel();
+        this.wheelInFlight--;
+        this.flushPendingWheel(true);
       });
   }
 
@@ -3120,6 +3133,8 @@ export class CdpSession {
     this.screencastActive = false;
     this.pendingMove = null;
     this.pendingWheel = null;
+    if (this.wheelFlush) clearImmediate(this.wheelFlush);
+    this.wheelFlush = null;
     if (this.screencastStopTimer) {
       clearTimeout(this.screencastStopTimer);
       this.screencastStopTimer = null;

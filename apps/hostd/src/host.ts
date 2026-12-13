@@ -2342,7 +2342,7 @@ export class Host {
       const ms = Date.now() - t0;
       if (MUTATING.has(f.method)) {
         const inp = f.method === "portal.input" ? (f.params as { input?: { type?: string; action?: string } } | undefined)?.input : undefined;
-        const quietPortalTick = inp?.type === "ack" || (inp?.type === "pointer" && (inp.action === "move" || inp.action === "drag"));
+        const quietPortalTick = inp?.type === "ack" || inp?.type === "wheel" || (inp?.type === "pointer" && (inp.action === "move" || inp.action === "drag"));
         if (!quietPortalTick) {
           this.note("info", "rpc", `${f.method} from ${this.who(f.from)} ok`, { ...(callSummary(logParams, result) ?? {}), ms });
         }

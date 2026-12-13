@@ -1432,12 +1432,12 @@ export class PortalManager {
   }
 
   private sendFrameToWatcher(w: PortalWatcher, frame: PortalFramePayload, allowDedup = true): void {
-    const fp = frameFingerprint(frame);
     const now = Date.now();
-    if (allowDedup && w.lastHash === fp && now - (w.lastSentAt ?? 0) < 2800) {
-      return;
+    if (allowDedup) {
+      const fp = frameFingerprint(frame);
+      if (w.lastHash === fp && now - (w.lastSentAt ?? 0) < 2800) return;
+      w.lastHash = fp;
     }
-    w.lastHash = fp;
     w.lastSentAt = now;
     w.lastSentSeq = frame.seq;
     w.sentAtBySeq.set(frame.seq, now);

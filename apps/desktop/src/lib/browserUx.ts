@@ -7,6 +7,51 @@
  *
  * Zero React or DOM globals required at import time.
  */
+import type { PortalInputAction } from "@herdr-pocket/protocol";
+
+type WheelInput = Extract<PortalInputAction, { type: "wheel" }>;
+type SendWheel = (input: WheelInput) => Promise<unknown> | void;
+
+/** WheelEvent.DOM_DELTA_LINE and DOM_DELTA_PAGE are expressed in CSS units, not device pixels. */
+export function wheelPixels(dx: number, dy: number, mode: number, line: number, width: number, height: number): [number, number] {
+  if (mode === 1) return [dx * line, dy * line];
+  if (mode === 2) return [dx * width, dy * height];
+  return [dx, dy];
+}
+
+/** Start immediately on loopback. Overlap one RPC with the previous one and
+ * retain just one accumulated delta at the latest pointer when both are busy. */
+export function createLocalWheelQueue() {
+  const capacity = 2;
+  let active = 0;
+  let pending: { input: WheelInput; send: SendWheel } | undefined;
+  const drain = async () => {
+    if (!pending || active >= capacity) return;
+    const { input, send } = pending;
+    pending = undefined;
+    if (!input.deltaX && !input.deltaY) return;
+    active++;
+    try {
+      await send(input);
+    } catch {
+      // A failed RPC may have reached the browser. Never replay its delta.
+    } finally {
+      active--;
+      if (pending) void drain();
+    }
+  };
+  return {
+    push(input: WheelInput, send: SendWheel) {
+      if (!Number.isFinite(input.deltaX) || !Number.isFinite(input.deltaY)) return;
+      if (pending) {
+        input = { ...input, deltaX: pending.input.deltaX + input.deltaX, deltaY: pending.input.deltaY + input.deltaY };
+      }
+      pending = { input, send };
+      if (active < capacity) void drain();
+    },
+    clear() { pending = undefined; },
+  };
+}
 
 // ---------------------------------------------------------------------------
 // 0. IME Composition Event Guard (B-UI-01)

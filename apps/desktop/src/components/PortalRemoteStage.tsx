@@ -8,6 +8,7 @@ import {
   trackBrowserStageGeometry,
 } from "../lib/browserDiagTelemetry";
 import { displayRefreshRateStore } from "../lib/displayRefreshRate";
+import { createLocalWheelQueue, wheelPixels } from "../lib/browserUx";
 import { localHostIdStore } from "../lib/fonts";
 import {
   portalStore,
@@ -122,6 +123,7 @@ export function PortalRemoteStage({
   const pendingMoveRef = useRef<{ nx: number; ny: number; button: "left" | "right" | "middle"; action: "move" | "drag"; mods: string[] } | null>(null);
   const moveRafRef = useRef<number | null>(null);
   const wheelRafRef = useRef<number | null>(null);
+  const [localWheel] = useState(createLocalWheelQueue);
   const lastWheelSentAtRef = useRef(0);
   const pendingWheelRef = useRef<{ nx: number; ny: number; deltaX: number; deltaY: number; mods: string[] } | null>(null);
   const composingRef = useRef(false);
@@ -493,6 +495,10 @@ export function PortalRemoteStage({
     lastSeqRef.current = -1;
 
     if (switchedPortal) {
+      localWheel.clear();
+      pendingWheelRef.current = null;
+      if (wheelRafRef.current !== null) cancelAnimationFrame(wheelRafRef.current);
+      wheelRafRef.current = null;
       // Cancel any in-flight decode from the previous space/tab and drop its bitmap + canvas pixels
       // so a previous tab's frame NEVER leaks onto a blank or loading destination space.
       decodeSeqRef.current += 1;
@@ -536,7 +542,7 @@ export function PortalRemoteStage({
     }
     if (onMetricsChangeRef.current) emitRollingMetrics();
     return subscribePortalFrameDirect(item.hostId, item.id, decodeIncomingFrame);
-  }, [decodeIncomingFrame, emitRollingMetrics, item.hostId, item.id]);
+  }, [decodeIncomingFrame, emitRollingMetrics, item.hostId, item.id, localWheel]);
 
   useEffect(() => {
     if (frame) decodeIncomingFrame(frame);
@@ -547,11 +553,12 @@ export function PortalRemoteStage({
       if (leaveTimerRef.current !== null) clearTimeout(leaveTimerRef.current);
       if (moveRafRef.current !== null) cancelAnimationFrame(moveRafRef.current);
       if (wheelRafRef.current !== null) cancelAnimationFrame(wheelRafRef.current);
+      localWheel.clear();
       const prev = latestSourceRef.current;
       latestSourceRef.current = null;
       if (prev && "close" in prev && typeof prev.close === "function") prev.close();
     };
-  }, []);
+  }, [localWheel]);
 
   const mergeMods = (e?: { metaKey?: boolean; ctrlKey?: boolean; altKey?: boolean; shiftKey?: boolean }): string[] => {
     const out = new Set<string>(latchedMods);
@@ -649,6 +656,11 @@ export function PortalRemoteStage({
   };
 
   const queueWheelInput = (nx: number, ny: number, deltaX: number, deltaY: number, mods: string[]) => {
+    const localId = localHostIdStore.get();
+    if (item.kind === "browser" && (localId === item.hostId || resolvePortalTransport(item.hostId, localId, liveFrameRef.current).kind === "local")) {
+      localWheel.push({ type: "wheel", nx, ny, deltaX, deltaY, ...(mods.length ? { modifiers: mods } : {}) }, onSendInput);
+      return;
+    }
     const prev = pendingWheelRef.current;
     if (prev) {
       prev.nx = nx;
@@ -1031,7 +1043,10 @@ export function PortalRemoteStage({
             ? cursorNxNy
             : clientToNormalized(e.clientX, e.clientY);
         const mods = mergeMods(e);
-        queueWheelInput(pt.nx, pt.ny, e.deltaX, e.deltaY, mods);
+        const style = e.deltaMode === 1 ? getComputedStyle(e.currentTarget) : undefined;
+        const line = style ? parseFloat(style.lineHeight) || parseFloat(style.fontSize) : 1;
+        const [dx, dy] = wheelPixels(e.deltaX, e.deltaY, e.deltaMode, line, stageSize.width, stageSize.height);
+        queueWheelInput(pt.nx, pt.ny, dx, dy, mods);
       }}
       onKeyDown={(e) => {
         if (controlMode === "view" || !item.canInteract) return;

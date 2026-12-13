@@ -2145,6 +2145,9 @@ export class AiBrowserEngine {
   async dispatchPortalInput(spaceId: string, input: PortalInputAction): Promise<{ url?: string; title?: string }> {
     const sess = this.getActiveSession(spaceId);
     if (!sess) throw new Error("浏览器页面未就绪");
+    // Wheel input changes neither ownership nor page selection. CDP navigation
+    // events independently report any URL or title changes caused by the page.
+    if (input.type === "wheel") return sess.dispatchInput(input);
     const sp = this.spaces.get(spaceId);
     // Do not mutate page viewport while an AI agent is actively executing actions/snapshots;
     // record the latest stage viewport so takeover/handoff/auto-takeover flushes it immediately.
