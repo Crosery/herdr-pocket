@@ -1051,7 +1051,7 @@ export class Host {
       refreshLiveTerminals: () => this.hc.list(),
       listAllTerminals: () => this.hc.listAll(),
       setKeep: (addr, enabled) => this.hc.setKeep(addr, enabled),
-      sendToTerminal: (addr, cmd) => this.hc.send(addr, cmd, true),
+      sendToTerminal: (addr, cmd) => this.hc.sendShell(addr, cmd),
       closeTerminal: (addr) => this.hc.kill(addr).catch(() => undefined),
       snapshotTerminalTail: (addr, lines = 6) => this.hc.snapshotText(addr, lines),
       respawnTerminal: (o) =>
@@ -4191,6 +4191,7 @@ export class Host {
         const liveA = this.selfByKey.get(a.key) ?? this.agents.find((x) => x.key === a.key) ?? a;
         const wasWorking = liveA.status === "working";
         if (liveA.source === "hc") {
+          if (liveA.isShell || isExitedToShell(liveA)) throw new Error("agent exited to shell");
           await this.hc.send(liveA.localId, item.text, item.enter, { harness: liveA.harness });
           if (item.enter && item.delivery === "steer" && wasWorking) {
             const cap = getHarnessPeerSteerCapability(liveA.harness);
@@ -4925,6 +4926,18 @@ export class Host {
         : {};
       this.lastSendAtByAgent.set(a.key, hostTs);
       const status = a.status;
+      if (a.source === "hc" && (a.isShell || isExitedToShell(a))) {
+        return this.enqueueSerializedTask(a, p.text, async () => {
+          const live = this.resolve(a.key);
+          if (!live.isShell && !isExitedToShell(live)) throw new RpcFailure("conflict", "shell target changed");
+          await this.hc.sendShell(a.localId, p.text, p.enter !== false);
+          if (p.enter !== false) {
+            this.portal.observeSubmittedCommand(a, p.text, "user_send");
+            this.bumpForegroundGen(a.key);
+          }
+          return { ok: true as const, position: 0, agentStatus: status, waiting: false, ...causalWatermark };
+        });
+      }
       const parsedSlash =
         p.enter !== false && !a.isShell && p.text.trim().startsWith("/")
           ? classifySlashAction(p.text, a.harness, { hasThinkingLevels: false })
@@ -5974,7 +5987,7 @@ export class Host {
           }, peerRef(target), envelope, watermark);
           try {
             if (target.source === "hc") {
-              await this.hc.send(target.localId, envelope, true, { harness: target.harness });
+              await this.hc.send(target.localId, envelope, true, { harness: target.harness, checkTarget });
               if (deliveryMode === "steer_active" && cap.steerKey) {
                 const steerOutcome = await this.steerHcTerminalActive(checkTarget, cap.steerKey);
                 steered = steerOutcome.steered;

@@ -1711,7 +1711,8 @@ function printAgentsHelp(ctx: OutputContext): void {
     "  hrp agents tell [--mode auto|steer|restart|queue] [--interrupt|--restart] [--queue] [--wait] <agent-key> <text>  (auto-steers busy peers mid-turn; --interrupt/--mode restart interrupts & sends immediately; --queue waits until turn ends)",
     "  hrp agents reply <message-id> <text> | hrp agents receipt <message-id>",
     "  hrp agents [list] [--all] [--device <name|id>] [--json|--ai|--human]",
-    "  hrp agents send [--mode auto|steer|restart|queue] [--interrupt|--restart] [--queue] <device>/<agent> <text...>",
+    "  hrp agents send [--raw] [--mode auto|steer|restart|queue] [--interrupt|--restart] [--queue] <device>/<agent> <text...>",
+    "  Shell recovery: inspect `hrp --json agents list --all`, then `hrp agents send --raw <key> 'codex resume <session-id>'`.",
     "  hrp agents keys <device>/<agent> <key...>",
     "  hrp agents stop <device>/<agent> [--kill]",
   ];
@@ -2172,6 +2173,24 @@ function hasHelpFlag(args: readonly string[]): boolean {
   return false;
 }
 
+/** Only a positively identified shell may bypass peer routing. Never retry a failed tell as a command. */
+async function boundShellTarget(args: string[]): Promise<string | undefined> {
+  const { positionals: [target] } = parseArgs({
+    args, allowPositionals: true, strict: false, options: { mode: { type: "string", short: "m" } },
+  });
+  if (!target?.includes("/")) return;
+  const s = await state();
+  const slash = target.lastIndexOf("/");
+  const device = target.slice(0, slash);
+  const local = target.slice(slash + 1);
+  const matches = s.devices.some((d) => d.id === device)
+    ? [device] : s.devices.filter((d) => d.name === device).map((d) => d.id);
+  if (matches.length !== 1) return;
+  const key = `${matches[0]}/${local.includes(":") ? local : `hc:${local}`}`;
+  const a = s.agents.find((x) => x.key === key);
+  return a?.source === "hc" && (a.isShell || a.exitedToShell) ? key : undefined;
+}
+
 async function agentsCommand(argv: string[], leadingFlags: OutputModeFlags): Promise<void> {
   const first = argv[0];
   if (first === "self") return peerCommand("where", argv.slice(1), leadingFlags, "agents self");
@@ -2180,11 +2199,13 @@ async function agentsCommand(argv: string[], leadingFlags: OutputModeFlags): Pro
     const sendArgs = argv.slice(1);
     const hint = selfHintFromEnv();
     const hasPeerSelf = Boolean(hint.terminal || hint.session || hint.pane);
+    if (hasRawSendFlag(sendArgs)) return talk("send", sendArgs, leadingFlags);
+    if (hasPeerSelf && !hasHelpFlag(sendArgs)) {
+      const shell = await boundShellTarget(sendArgs);
+      if (shell) return talk("send", sendArgs, leadingFlags, shell);
+    }
     if (hasPeerSelf && !hasRawSendFlag(sendArgs) && !hasHelpFlag(sendArgs)) {
       return peerCommand("tell", sendArgs, leadingFlags);
-    }
-    if (hasRawSendFlag(sendArgs)) {
-      return talk("send", sendArgs.filter((a) => a !== "--raw"), leadingFlags);
     }
   }
   if (first === "read" || first === "send" || first === "keys" || first === "stop") {
@@ -2250,12 +2271,14 @@ async function agentsCommand(argv: string[], leadingFlags: OutputModeFlags): Pro
           const d = s.devices.find((x) => x.id === a.deviceId);
           return {
             target: `${d?.name ?? a.deviceId}/${a.localId}`,
+            key: a.key,
             deviceId: a.deviceId,
             deviceName: d?.name ?? a.deviceId,
             localId: a.localId,
             harness: a.harness,
             status: a.status,
             isShell: a.isShell,
+            exitedToShell: Boolean(a.exitedToShell),
             where: a.where,
             title: a.title ?? a.preview ?? "",
             cwd: a.cwd,
@@ -2566,7 +2589,7 @@ async function logs(argv: string[], leadingFlags: OutputModeFlags): Promise<void
   process.stdout.write(formatDualLogsHuman(ctx, { side, since: values.since!, limit, entries: merged, warnings }));
 }
 
-async function talk(cmd: "read" | "send" | "keys" | "stop", argv: string[], leadingFlags: OutputModeFlags): Promise<void> {
+async function talk(cmd: "read" | "send" | "keys" | "stop", argv: string[], leadingFlags: OutputModeFlags, expectedShell?: string): Promise<void> {
   // For `send`/`keys`, only consume output flags appearing BEFORE the target so message text is never stripped.
   const extracted =
     cmd === "read" || cmd === "stop"
@@ -2586,6 +2609,7 @@ async function talk(cmd: "read" | "send" | "keys" | "stop", argv: string[], lead
         lines: { type: "string" },
         view: { type: "string" },
         "max-bytes": { type: "string" },
+        ...(cmd === "send" ? { raw: { type: "boolean" as const } } : {}),
         before: { type: "string" },
         mode: { type: "string", short: "m" },
         interrupt: { type: "boolean", default: false },
@@ -2748,6 +2772,9 @@ async function talk(cmd: "read" | "send" | "keys" | "stop", argv: string[], lead
     failCtx(ctx, `agents ${cmd}`, "local_target", "that is this computer: use `hc read` directly (or `--view thread` for conversation history).", EXIT_FAIL);
   }
   const agent = `${d.id}/${local.includes(":") ? local : `hc:${local}`}`;
+  if (expectedShell && (agent !== expectedShell || !s.agents.some((a) => a.key === agent && (a.isShell || a.exitedToShell)))) {
+    failCtx(ctx, "agents send", "conflict", "shell target changed", EXIT_FAIL);
+  }
   let method: RpcMethod;
   let params: unknown;
   let interrupted = false;

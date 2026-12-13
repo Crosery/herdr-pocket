@@ -1730,7 +1730,50 @@ export class HcAdapter extends EventEmitter {
     }
   }
 
+  isShell(address: string): boolean {
+    const t = this.terminals.get(address);
+    return !!t && !t.status && SHELL_HARNESSES.has(HcAdapter.harness(t).toLowerCase());
+  }
+
+  /** Shell commands are literal terminal input. `hc send` may add a peer envelope. */
+  async sendShell(address: string, text: string, enter = true): Promise<void> {
+    const initial = this.terminals.get(address);
+    const pid = initial?.foreground?.pid ?? initial?.pid;
+    const checkShell = () => {
+      const live = this.terminals.get(address);
+      if (!live || !this.isShell(address) || (live.foreground?.pid ?? live.pid) !== pid) {
+        throw new Error("shell foreground changed");
+      }
+    };
+    checkShell();
+    await this.list();
+    checkShell();
+    let started = false;
+    try {
+      await this.screens.paste(address, text, initial?.cols, initial?.rows, enter, {
+        checkTarget: () => {
+          checkShell();
+          started = true;
+        },
+        beforeEnter: () => this.list(),
+      });
+    } catch (err) {
+      // Once the paste may have started, replaying even part of it is unsafe.
+      // Named keys cannot preserve control bytes or multiline paste semantics.
+      if (started || /[\x00-\x1f\x7f]/.test(text)) throw err;
+      await this.list();
+      checkShell();
+      const keys = Array.from(text, (c) => c === " " ? "space" : c);
+      if (enter) keys.push("enter");
+      if (keys.length) await run(this.hcBin, ["keys", address, ...keys]);
+    }
+  }
+
   async send(address: string, text: string, enter = true, opts?: PasteOptions): Promise<void> {
+    if (this.isShell(address)) {
+      if (opts?.checkTarget || opts?.harness) throw new Error("agent exited to shell");
+      return this.sendShell(address, text, enter);
+    }
     if (enter && !opts?.checkTarget) {
       // Panels (/status, /config, /usage), full-screen viewers (/swarm board, transcripts),
       // and OS pagers (less/man) swallow pasted text; close up to 3 overlay levels quickly.
@@ -1750,6 +1793,7 @@ export class HcAdapter extends EventEmitter {
       if (opts?.checkTarget) throw err; // A failed write may already have reached this thread.
       /* remote / non-attachable fallback below */
     }
+    if (this.isShell(address)) throw new Error("agent exited to shell");
     if (enter) {
       try {
         await run(this.hcBin, ["send", "--force", "--", address, text]);
