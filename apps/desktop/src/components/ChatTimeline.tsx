@@ -1267,27 +1267,37 @@ const InlineThinkingEntry = memo(function InlineThinkingEntry({
   );
 });
 
-/** Single paired tool call + result row; lazily parses & mounts JSON/output only when clicked open. */
+/** Compact 1-line collapsible TodoWrite checklist (default collapsed so inline steps never hijack the chat stream). */
 const TodoChecklistCard = memo(function TodoChecklistCard({ items }: { items: ParsedTodoEntry[] }) {
+  const [open, setOpen] = useState(false);
   if (!items.length) return null;
   const doneCount = items.filter((i) => i.done).length;
+  const allDone = doneCount === items.length;
+  const activeEntry = items.find((i) => i.active) ?? items.find((i) => !i.done) ?? null;
+  const summaryText = allDone ? "全部已完成" : (activeEntry?.text ?? "");
   return (
-    <div className="chat-todo-card" role="region" aria-label="任务清单">
-      <div className="chat-todo-head">
+    <div className={`chat-todo-card${open ? " is-open" : ""}`} role="region" aria-label="任务清单">
+      <button
+        type="button"
+        className="chat-todo-head"
+        aria-expanded={open}
+        onClick={() => setOpen((v) => !v)}
+      >
         <ListChecks size={13} />
-        <span>任务清单</span>
-        <span className="chat-todo-progress mono">
-          {doneCount}/{items.length}
-        </span>
-      </div>
-      <div className="chat-todo-list">
-        {items.slice(0, 12).map((item, idx) => (
-          <div key={`${idx}-${item.text.slice(0, 20)}`} className={`chat-todo-row${item.done ? " done" : item.active ? " active" : ""}`}>
-            <PocketCheckbox checked={item.done} disabled onCheckedChange={() => {}} ariaLabel={item.text} />
-            <span className="chat-todo-text">{item.text}</span>
-          </div>
-        ))}
-      </div>
+        <span className="chat-todo-count">任务 {doneCount}/{items.length}</span>
+        {summaryText ? <span className="chat-todo-summary truncate">{summaryText}</span> : null}
+        <ChevronRight size={13} className={`chat-todo-chev${open ? " is-open" : ""}`} />
+      </button>
+      {open ? (
+        <div className="chat-todo-list">
+          {items.slice(0, 12).map((item, idx) => (
+            <div key={`${idx}-${item.text.slice(0, 20)}`} className={`chat-todo-row${item.done ? " done" : item.active ? " active" : ""}`}>
+              <span className="chat-todo-dot" aria-hidden="true" />
+              <span className="chat-todo-text">{item.text}</span>
+            </div>
+          ))}
+        </div>
+      ) : null}
     </div>
   );
 });

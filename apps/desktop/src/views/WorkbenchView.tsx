@@ -151,6 +151,24 @@ type FileTab = { id: string; kind: "file"; agent: string; path: string; title: s
 type WebTab = { id: string; kind: "web"; url: string; title: string; pinned?: boolean };
 type WbTab = FileTab | WebTab;
 
+/** Line count above which native `<textarea>` select-all triggers O(N^2) selection layout/paint in WebKit & Chromium. */
+const LARGE_EDITOR_VIRTUAL_SELECT_LINES = 250;
+/** Character count above which editor select-all uses logical selection to avoid full-document DOM selection rects. */
+const LARGE_EDITOR_VIRTUAL_SELECT_CHARS = 32_768;
+/** Selection length above which copy bypasses native attributed-string serialization. */
+const LARGE_EDITOR_FAST_COPY_CHARS = 4_096;
+
+function shouldUseLogicalEditorSelectAll(text: string): boolean {
+  if (text.length >= LARGE_EDITOR_VIRTUAL_SELECT_CHARS) return true;
+  let lines = 1;
+  let idx = -1;
+  while ((idx = text.indexOf("\n", idx + 1)) !== -1) {
+    lines += 1;
+    if (lines >= LARGE_EDITOR_VIRTUAL_SELECT_LINES) return true;
+  }
+  return false;
+}
+
 interface WorkbenchState {
   tabs: WbTab[];
   active: string | null;
@@ -1551,6 +1569,12 @@ export function FileViewer({
   const savingRef = useRef(false);
   const editorRef = useRef<HTMLTextAreaElement | null>(null);
   const editorGutterRef = useRef<HTMLPreElement | null>(null);
+  const [editorAllSelected, setEditorAllSelected] = useState(false);
+  const editorAllSelectedRef = useRef(false);
+  editorAllSelectedRef.current = editorAllSelected;
+  useEffect(() => {
+    setEditorAllSelected(false);
+  }, [editing, tab.absPath, tab.path]);
   const viewerRootRef = useRef<HTMLDivElement | null>(null);
   const mdContainerRef = useRef<HTMLDivElement | null>(null);
   const pendingExitPreviewRef = useRef<boolean | null>(null);
@@ -2406,12 +2430,90 @@ export function FileViewer({
 
   const handleEditorKeyDown = useCallback(
     (ev: ReactKeyboardEvent<HTMLTextAreaElement>) => {
-      if ((ev.metaKey || ev.ctrlKey) && ev.key.toLowerCase() === "s") {
+      const el = ev.currentTarget;
+      const mod = ev.metaKey || ev.ctrlKey;
+      const lowerKey = ev.key.toLowerCase();
+
+      if (mod && !ev.altKey && !ev.shiftKey && lowerKey === "s") {
         ev.preventDefault();
         ev.stopPropagation();
         if (dirty && !saving) void saveEdit(false);
         return;
       }
+
+      // Large multi-line HTML/code files trigger O(N^2) line-box selection layout/paint in
+      // WebKit & Chromium (~5s freeze at 500 KiB) if native Cmd+A paints DOM selection rects.
+      // Track logical select-all in O(1) and copy directly from the raw string on Cmd+C.
+      if (mod && !ev.altKey && !ev.shiftKey && lowerKey === "a") {
+        if (shouldUseLogicalEditorSelectAll(el.value)) {
+          ev.preventDefault();
+          ev.stopPropagation();
+          if ((el.selectionEnd ?? 0) !== (el.selectionStart ?? 0)) {
+            const caret = el.selectionStart ?? 0;
+            el.setSelectionRange(caret, caret);
+          }
+          setEditorAllSelected(true);
+          return;
+        }
+      }
+
+      if (mod && !ev.altKey && !ev.shiftKey && lowerKey === "c") {
+        if (editorAllSelectedRef.current) {
+          ev.preventDefault();
+          ev.stopPropagation();
+          void copyToClipboard(el.value).then((ok) => toast(ok ? "已复制全部源码" : "复制失败", !ok));
+          return;
+        }
+        const start = el.selectionStart ?? 0;
+        const end = el.selectionEnd ?? 0;
+        if (end - start >= LARGE_EDITOR_FAST_COPY_CHARS) {
+          ev.preventDefault();
+          ev.stopPropagation();
+          void copyToClipboard(el.value.slice(start, end)).then((ok) => toast(ok ? "已复制选中源码" : "复制失败", !ok));
+          return;
+        }
+      }
+
+      if (mod && !ev.altKey && !ev.shiftKey && lowerKey === "x" && editorAllSelectedRef.current) {
+        ev.preventDefault();
+        ev.stopPropagation();
+        void copyToClipboard(el.value).then((ok) => toast(ok ? "已剪切全部源码" : "复制失败", !ok));
+        setDraft("");
+        setEditorAllSelected(false);
+        return;
+      }
+
+      if (editorAllSelectedRef.current) {
+        if (ev.key === "Escape") {
+          ev.preventDefault();
+          ev.stopPropagation();
+          setEditorAllSelected(false);
+          return;
+        }
+        if (ev.key === "Backspace" || ev.key === "Delete") {
+          ev.preventDefault();
+          ev.stopPropagation();
+          setDraft("");
+          setEditorAllSelected(false);
+          return;
+        }
+        if (!mod && !ev.altKey && !ev.nativeEvent.isComposing && ev.key.length === 1) {
+          ev.preventDefault();
+          setDraft(ev.key);
+          setEditorAllSelected(false);
+          return;
+        }
+        if (
+          ev.key.startsWith("Arrow") ||
+          ev.key === "Home" ||
+          ev.key === "End" ||
+          ev.key === "PageUp" ||
+          ev.key === "PageDown"
+        ) {
+          setEditorAllSelected(false);
+        }
+      }
+
       if (ev.key === "Escape") {
         ev.preventDefault();
         ev.stopPropagation();
@@ -2424,8 +2526,8 @@ export function FileViewer({
       }
       if (ev.key === "Tab") {
         ev.preventDefault();
-        const el = ev.currentTarget;
         const applied = applyEditorTabIndent(el.value, el.selectionStart, el.selectionEnd, ev.shiftKey);
+        setEditorAllSelected(false);
         setDraft(applied.value);
         requestAnimationFrame(() => {
           if (editorRef.current) {
@@ -2434,7 +2536,7 @@ export function FileViewer({
         });
       }
     },
-    [cancelEdit, dirty, saveEdit, saving],
+    [cancelEdit, dirty, saveEdit, saving, toast],
   );
 
   const saveEditNoForce = useCallback(() => {
@@ -3121,9 +3223,6 @@ export function FileViewer({
               <span className="viewer-editor-meta mono">
                 {codeLang.toUpperCase()} · {draftLineCount} 行 · {formatFileBytes(draftByteSize)}
               </span>
-              <span className="viewer-editor-hint">
-                {platform === "macos" ? "⌘S" : "Ctrl+S"} 保存 · Tab 缩进 · Esc 退出
-              </span>
               {dirty ? (
                 <span className="file-head-dirty-pill">
                   <span className="file-head-dirty-dot" aria-hidden="true" />
@@ -3135,9 +3234,14 @@ export function FileViewer({
                   <span>已同步</span>
                 </span>
               )}
+              {editorAllSelected ? (
+                <span className="viewer-editor-selected-pill" data-testid="viewer-editor-all-selected">
+                  已全选
+                </span>
+              ) : null}
               <button
                 type="button"
-                className="file-head-btn"
+                className="file-head-btn viewer-editor-copy-btn"
                 data-testid="viewer-editor-copy-all"
                 title="异步复制全部文件内容（大文件不卡顿）"
                 onClick={() => {
@@ -3147,6 +3251,9 @@ export function FileViewer({
                 <Copy size={11.5} />
                 <span>复制全文</span>
               </button>
+              <span className="viewer-editor-hint">
+                {platform === "macos" ? "⌘S" : "Ctrl+S"} 保存 · Tab 缩进 · Esc 退出
+              </span>
             </div>
             {viewerFindOpen ? (
               <div
@@ -3182,7 +3289,8 @@ export function FileViewer({
               </pre>
               <textarea
                 ref={editorRef}
-                className="viewer-editor mono"
+                className={`viewer-editor mono${editorAllSelected ? " is-all-selected" : ""}`}
+                data-all-selected={editorAllSelected ? "1" : undefined}
                 value={draft}
                 wrap="off"
                 spellCheck={false}
@@ -3190,15 +3298,39 @@ export function FileViewer({
                 autoComplete="off"
                 autoCorrect="off"
                 aria-label={`编辑 ${tab.title || tab.path}`}
-                onChange={(ev) => setDraft(ev.target.value)}
+                onChange={(ev) => {
+                  if (editorAllSelectedRef.current) setEditorAllSelected(false);
+                  setDraft(ev.target.value);
+                }}
+                onPointerDown={() => {
+                  if (editorAllSelectedRef.current) setEditorAllSelected(false);
+                }}
+                onBlur={() => {
+                  if (editorAllSelectedRef.current) setEditorAllSelected(false);
+                }}
+                onPaste={(ev) => {
+                  if (!editorAllSelectedRef.current) return;
+                  ev.preventDefault();
+                  const pasted = ev.clipboardData.getData("text/plain");
+                  setDraft(pasted);
+                  setEditorAllSelected(false);
+                }}
                 onCopy={(ev) => {
                   const el = ev.currentTarget;
+                  if (editorAllSelectedRef.current) {
+                    ev.preventDefault();
+                    try {
+                      ev.clipboardData.setData("text/plain", el.value);
+                    } catch {
+                      void copyToClipboard(el.value);
+                    }
+                    return;
+                  }
                   const start = el.selectionStart ?? 0;
                   const end = el.selectionEnd ?? 0;
                   const len = end - start;
-                  // Bypass WKWebView's synchronous attributed-string copy serialization on large text
-                  // selections (e.g. 200 KB HTML Cmd+A -> Cmd+C) which otherwise freezes the UI thread.
-                  if (len >= 4096) {
+                  // Bypass WKWebView/Chromium synchronous attributed-string copy serialization on large text selections.
+                  if (len >= LARGE_EDITOR_FAST_COPY_CHARS) {
                     ev.preventDefault();
                     const slice = el.value.slice(start, end);
                     try {

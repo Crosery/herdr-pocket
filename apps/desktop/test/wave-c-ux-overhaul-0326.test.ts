@@ -236,7 +236,12 @@ describe("Wave C: Assistant Sources store & UI layout/freeze/guardrail invariant
 
     const wbSrc = readFileSync(new URL("../src/views/WorkbenchView.tsx", import.meta.url), "utf8");
     assert.match(wbSrc, /viewer-editor-copy-all/, "file editor must expose 1-click async Copy All");
-    assert.match(wbSrc, /len >= 4096/, "large editor selection copy must bypass WKWebView synchronous serialization freeze");
+    assert.match(wbSrc, /LARGE_EDITOR_VIRTUAL_SELECT_LINES/, "large multi-line editor must use logical select-all constant to prevent O(N^2) DOM selection freeze");
+    assert.match(wbSrc, /shouldUseLogicalEditorSelectAll/, "Cmd+A on large multi-line files must use O(1) logical select-all");
+    assert.match(wbSrc, /LARGE_EDITOR_FAST_COPY_CHARS/, "large editor selection copy must use named threshold constant");
+    const copyAllPos = wbSrc.indexOf('data-testid="viewer-editor-copy-all"');
+    const hintPos = wbSrc.indexOf('className="viewer-editor-hint"');
+    assert.ok(copyAllPos > 0 && hintPos > copyAllPos, "Copy All button must sit left of .viewer-editor-hint so top-right floating PiPs never occlude it");
 
     const agentsSrc = readFileSync(new URL("../src/views/AgentsView.tsx", import.meta.url), "utf8");
     assert.match(agentsSrc, /composer-auto-resume-short/, "auto-resume must stay readable as 续跑 instead of mystery retry icon");

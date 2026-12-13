@@ -231,54 +231,34 @@ export function SubagentList({
               alignItems: "center",
               gap: 7,
               paddingHorizontal: space.md,
-              paddingVertical: 10,
+              paddingVertical: 9,
               backgroundColor: pressed ? p.surface2 : p.surface,
             })}
           >
             <MaterialCommunityIcons
-              name="format-list-checks"
-              size={15}
+              name={todoList.summary.completed === todoList.summary.total ? "check" : "format-list-checks"}
+              size={14}
               color={todoList.summary.completed === todoList.summary.total ? p.mint : p.accentText}
             />
-            <Text style={{ fontFamily: fonts.bodyBold, fontSize: 13, color: p.ink }}>任务清单</Text>
-            <View
+            <Text style={{ fontFamily: fonts.bodySemi, fontSize: 12.5, color: p.ink }}>任务清单</Text>
+            <Text
               style={{
                 marginLeft: "auto",
-                paddingHorizontal: 7,
-                paddingVertical: 1.5,
-                borderRadius: radius.pill,
-                backgroundColor: todoList.summary.completed === todoList.summary.total ? p.mintContainer : p.surface2,
-                borderWidth: 1,
-                borderColor: p.divider,
+                fontFamily: fonts.monoBold,
+                fontSize: 11,
+                color: todoList.summary.completed === todoList.summary.total ? p.mint : p.muted,
               }}
             >
-              <Text
-                style={{
-                  fontFamily: fonts.monoBold,
-                  fontSize: 11,
-                  color: todoList.summary.completed === todoList.summary.total ? p.mint : p.muted,
-                }}
-              >
-                {todoList.summary.completed}/{todoList.summary.total}
-              </Text>
-            </View>
+              {todoList.summary.completed}/{todoList.summary.total}
+            </Text>
             <MaterialCommunityIcons
-              name={todosCollapsed ? "chevron-down" : "chevron-up"}
-              size={16}
-              color={p.muted}
+              name={todosCollapsed ? "chevron-right" : "chevron-down"}
+              size={15}
+              color={p.faint}
             />
           </Pressable>
-          <View style={{ height: 3, backgroundColor: p.surface3, overflow: "hidden" }}>
-            <View
-              style={{
-                height: 3,
-                width: `${todoList.summary.total > 0 ? Math.max(0, Math.min(100, Math.round((todoList.summary.completed / todoList.summary.total) * 100))) : 0}%`,
-                backgroundColor: todoList.summary.completed === todoList.summary.total ? p.mint : p.accentText,
-              }}
-            />
-          </View>
           {!todosCollapsed ? (
-            <View style={{ paddingVertical: 4 }}>
+            <View style={{ paddingHorizontal: 8, paddingBottom: 8, paddingTop: 2, gap: 2, borderTopWidth: 1, borderTopColor: p.divider }}>
               {todoList.items.map((item, idx) => {
                 const isDone = item.status === "completed";
                 const isActive = item.status === "in_progress";
@@ -289,80 +269,39 @@ export function SubagentList({
                     style={{
                       flexDirection: "row",
                       alignItems: "flex-start",
-                      gap: 9,
-                      paddingHorizontal: space.md,
-                      paddingVertical: 7,
-                      backgroundColor: isActive ? p.accentContainer : "transparent",
-                      borderLeftWidth: isActive ? 2.5 : 0,
-                      borderLeftColor: isActive ? p.accentText : "transparent",
+                      gap: 8,
+                      paddingHorizontal: 8,
+                      paddingVertical: 5,
+                      borderRadius: 7,
+                      backgroundColor: isActive ? p.surface2 : "transparent",
                     }}
                   >
-                    {isDone ? (
-                      <View
-                        style={{
-                          width: 16,
-                          height: 16,
-                          borderRadius: 8,
-                          backgroundColor: p.mintContainer,
-                          alignItems: "center",
-                          justifyContent: "center",
-                          marginTop: 1,
-                          flexShrink: 0,
-                        }}
-                      >
-                        <MaterialCommunityIcons name="check" size={11} color={p.mint} />
-                      </View>
-                    ) : isActive ? (
-                      <View
-                        style={{
-                          width: 16,
-                          height: 16,
-                          borderRadius: 8,
-                          borderWidth: 1.5,
-                          borderColor: p.accentText,
-                          alignItems: "center",
-                          justifyContent: "center",
-                          marginTop: 1,
-                          flexShrink: 0,
-                        }}
-                      >
+                    <View
+                      style={{
+                        width: 14,
+                        height: 18,
+                        alignItems: "center",
+                        justifyContent: "center",
+                        flexShrink: 0,
+                      }}
+                    >
+                      {isDone ? (
+                        <MaterialCommunityIcons name="check" size={13} color={p.mint} />
+                      ) : isActive ? (
                         <View style={{ width: 6, height: 6, borderRadius: 3, backgroundColor: p.accentText }} />
-                      </View>
-                    ) : isCancelled ? (
-                      <View
-                        style={{
-                          width: 16,
-                          height: 16,
-                          borderRadius: 8,
-                          backgroundColor: p.surface2,
-                          alignItems: "center",
-                          justifyContent: "center",
-                          marginTop: 1,
-                          flexShrink: 0,
-                        }}
-                      >
-                        <MaterialCommunityIcons name="minus" size={11} color={p.faint} />
-                      </View>
-                    ) : (
-                      <View
-                        style={{
-                          width: 16,
-                          height: 16,
-                          borderRadius: 8,
-                          borderWidth: 1.5,
-                          borderColor: p.faint,
-                          marginTop: 1,
-                          flexShrink: 0,
-                        }}
-                      />
-                    )}
+                      ) : isCancelled ? (
+                        <MaterialCommunityIcons name="minus" size={12} color={p.faint} />
+                      ) : (
+                        <View style={{ width: 5, height: 5, borderRadius: 2.5, backgroundColor: p.faint, opacity: 0.45 }} />
+                      )}
+                    </View>
                     <Text
                       style={{
                         flex: 1,
                         minWidth: 0,
-                        fontSize: 13,
-                        lineHeight: 19,
-                        color: isActive ? p.ink : isCancelled ? p.faint : p.muted,
+                        fontSize: 12.5,
+                        lineHeight: 18,
+                        color: isActive ? p.ink : isDone || isCancelled ? p.faint : p.muted,
                         fontFamily: isActive ? fonts.bodySemi : fonts.body,
                       }}
                     >
