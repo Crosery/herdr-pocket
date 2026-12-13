@@ -2203,6 +2203,12 @@ html[data-app-focused="false"] *::after {
 }
 
 .pk-tooltip {
+  max-width: min(calc(320px * var(--ts, 1)), var(--radix-tooltip-content-available-width));
+  max-height: var(--radix-tooltip-content-available-height);
+  overflow: hidden;
+  overflow-wrap: anywhere;
+  line-height: 1.45;
+  box-shadow: 0 2px 8px color-mix(in srgb, var(--ink) 12%, transparent);
   background: var(--ink);
   color: var(--surface);
   font-size: calc(12px * var(--ts, 1));
@@ -7053,6 +7059,10 @@ html[data-app-focused="false"] .usage-vial-bubble,
   cursor: pointer;
 }
 
+.composer-effort-btn {
+  flex-shrink: 0;
+}
+
 .composer-model-btn svg {
   flex-shrink: 0;
 }
@@ -7152,17 +7162,12 @@ html[data-app-focused="false"] .usage-vial-bubble,
   .composer-model-btn > .truncate {
     max-width: 68px;
   }
-  .composer-effort-btn > .truncate,
-  .composer-effort-btn > svg:last-of-type {
+  .composer-effort-btn > svg:last-of-type,
+  .composer-model-btn:not(.composer-effort-btn) > svg:last-of-type {
     display: none;
   }
   .composer-effort-btn {
-    width: 26px;
-    min-width: 26px;
-    flex-shrink: 0;
-    padding: 0;
-    gap: 0;
-    justify-content: center;
+    padding-inline: 5px;
   }
   .composer-hud-pill {
     padding: 0 6px;
@@ -7721,6 +7726,26 @@ html[data-app-focused="false"] .usage-vial-bubble,
   user-select: none;
 }
 
+.session-portal-stack-bar,
+.session-portal-cascade-bar {
+  container: portal-actions / inline-size;
+}
+
+@container portal-actions (max-width: 342px) {
+  .session-portal-stack-toggle > span { display: none; }
+  .session-portal-mode-acts .session-portal-stack-toggle {
+    justify-content: center;
+    height: 24px;
+    width: 24px;
+    padding: 0;
+  }
+}
+
+@container portal-actions (max-width: 237px) {
+  .session-portal-cascade-label > svg { display: none; }
+  .session-portal-cascade-acts { gap: 1px; }
+}
+
 .session-portal-stack-bar {
   display: flex;
   align-items: center;
@@ -7989,6 +8014,7 @@ html[data-app-focused="false"] .usage-vial-bubble,
 }
 
 .session-portal-cascade-label {
+  white-space: nowrap;
   display: inline-flex;
   align-items: center;
   gap: 5px;
@@ -8070,6 +8096,30 @@ html[data-app-focused="false"] .usage-vial-bubble,
   flex: none;
   padding: 5px 6px;
   gap: 3px;
+}
+
+/* FPS and handoff labels must never reflow the action targets under a pointer. */
+.session-portal-pip-card-shell:not(.is-collapsed) {
+  container: portal-card / inline-size;
+}
+
+.session-portal-pip-heading {
+  display: flex;
+  align-items: center;
+  gap: inherit;
+  flex: 1 1 0;
+  min-width: 0;
+}
+
+.session-portal-pip-card-shell.is-collapsed .session-portal-pip-heading {
+  display: contents;
+}
+
+/* Reserve a full row for the title below the combined status + toolbar width. */
+@container portal-card (max-width: 460px) {
+  .session-portal-pip-heading {
+    flex-basis: 100%;
+  }
 }
 
 .session-portal-pip-card-shell:not(.is-collapsed) .session-portal-pip-title {

@@ -2,7 +2,7 @@ import { Suspense, lazy, memo, useCallback, useEffect, useLayoutEffect, useMemo,
 import { createPortal } from "react-dom";
 import { AlertTriangle, Bell, Check, ChevronDown, ChevronRight, Columns2, Copy, Equal, ExternalLink, EyeOff, File, FileText, FolderInput, FolderOpen, FolderTree, Gauge, GitBranch, Globe, GripHorizontal, HelpCircle, Keyboard, LayoutGrid, Maximize2, MessageSquare, Minimize2, MoreHorizontal, PanelTop, Pencil, Pin, PinOff, Plus, RotateCcw, Rows2, Save, ScreenShare, Search, ShieldAlert, Sparkles, SquareArrowOutUpRight, Terminal, Trash2, X } from "lucide-react";
 import type { Agent, ConvEvent, FocusedQuotaAgentContext, SpaceInfo, SubSession } from "@herdr-pocket/protocol";
-import { PocketButton, PocketErrorBoundary, PocketInput, PocketModal, PocketSelect, overlayStore, useToast } from "../components/PocketUI";
+import { PocketButton, PocketHintButton, PocketErrorBoundary, PocketInput, PocketModal, PocketSelect, overlayStore, useToast } from "../components/PocketUI";
 import { InstanceRuntimePopover } from "../components/InstanceRuntimePopover";
 import { ProcessDetailModalHost } from "../components/ProcessDetailModal";
 import { ChatTimelineRows } from "../components/ChatTimeline";
@@ -1161,16 +1161,16 @@ export const ShellTabs = memo(function ShellTabs({ onNewTerminal, onNewAgent, pa
     keys?: string,
     hintCorner: "bottom" | "bottom-right" = "bottom",
   ) => (
-    <button
+    <PocketHintButton
       className={`v3-panel-btn has-hint${panel === id ? " on" : ""}`}
       aria-pressed={panel === id}
-      title={keys ? `${label}（${keys}）` : label}
+      tooltip={`${panel === id ? "收起" : "打开"}${label}面板${keys ? `（${keys}）` : ""}`}
       onClick={() => togglePanel(id)}
     >
       <Icon size={14} />
       <span>{label}</span>
       {keys ? <SpatialHint text={keys} corner={hintCorner} /> : null}
-    </button>
+    </PocketHintButton>
   );
 
   const registerTabRef = useCallback((id: string, el: HTMLDivElement | null) => {
@@ -1413,33 +1413,33 @@ export const ShellTabs = memo(function ShellTabs({ onNewTerminal, onNewAgent, pa
       <div className="v3-tabs-drag-gap" aria-hidden="true" />
       <div className="v3-tabs-right" data-tour="tabs-right-panels">
         {anyHostAutoResuming ? (
-          <button
+          <PocketHintButton
             type="button"
             className="v3-panel-btn"
-            title="宿主机正在后台自动恢复中断的 Agent 会话，点击可查看进度"
+            tooltip="宿主机正在后台自动恢复中断的 Agent 会话，点击可查看进度"
             onClick={() => openRecoveryModal()}
           >
             <RotateCcw size={13} className="pk-spin" />
             <span>自动恢复中…</span>
-          </button>
+          </PocketHintButton>
         ) : trackedLostCount > 0 ? (
-          <button
+          <PocketHintButton
             type="button"
             className="v3-panel-btn is-restore-alert"
-            title="查看并一键恢复未自动恢复的 Agent 会话"
+            tooltip="查看并一键恢复未自动恢复的 Agent 会话"
             onClick={() => openRecoveryModal()}
           >
             <RotateCcw size={13} />
             <span>恢复 {trackedLostCount}</span>
-          </button>
+          </PocketHintButton>
         ) : null}
         {panelBtn("files", "文件", FolderTree, shortcutText("togglePanel"))}
         {panelBtn("git", "Git", GitBranch, shortcutText("toggleGit"))}
-        <button
+        <PocketHintButton
           type="button"
           className={`v3-panel-btn has-hint${browserHubOpen ? " on" : ""}`}
           aria-pressed={browserHubOpen}
-          title={`全局浏览器空间总览（${shortcutText("toggleBrowser")}）`}
+          tooltip={`${browserHubOpen ? "关闭" : "打开"}浏览器空间（${shortcutText("toggleBrowser")}）${browserRunningCount ? ` · ${browserRunningTitle}` : ""}`}
           onClick={() => toggleBrowserHub()}
         >
           <Globe size={14} />
@@ -1448,7 +1448,6 @@ export const ShellTabs = memo(function ShellTabs({ onNewTerminal, onNewAgent, pa
             <span
               className={`bhub-nav-badge${browserHandoffCount > 0 ? "" : " is-running"}`}
               aria-label={browserRunningAriaLabel}
-              title={browserRunningTitle}
             >
               <span className="bhub-nav-pulse" aria-hidden="true" />
               {browserTotalCount}
@@ -1457,13 +1456,12 @@ export const ShellTabs = memo(function ShellTabs({ onNewTerminal, onNewAgent, pa
             <span
               className="bhub-nav-badge is-neutral"
               aria-label={`当前已打开 ${browserTotalCount} 个浏览器空间（共 ${browserTopbarSummary.totalPages} 个标签页）`}
-              title={`已打开 ${browserTotalCount} 个浏览器空间 · ${browserTopbarSummary.totalPages} 个标签页`}
             >
               {browserTotalCount}
             </span>
           ) : null}
           <SpatialHint text={shortcutText("toggleBrowser")} corner="bottom" />
-        </button>
+        </PocketHintButton>
         {panelBtn("assistant", "小羊", Sparkles, shortcutText("assistant"), "bottom-right")}
       </div>
 
@@ -2272,11 +2270,11 @@ const PaneHead = memo(function PaneHead({
         ) : null}
         <div className="v3-pane-actions">
           {content.kind === "agent" && agent && canUseChatUi(agent) && mode && onModeChange ? (
-            <button
+            <PocketHintButton
               type="button"
               className="v3-icon-btn small has-hint v3-act-mode"
               aria-label={oppositeMode === "chat" ? "切换到对话视图" : "切换到终端视图"}
-              title={`${
+              tooltip={`${
                 oppositeMode === "chat"
                   ? "切换到对话视图"
                   : agent.subscreen
@@ -2292,14 +2290,14 @@ const PaneHead = memo(function PaneHead({
                 <span className="term-attn-dot" aria-hidden />
               ) : null}
               {isFocused ? <SpatialHint text={shortcutText("togglePaneMode")} corner="center" /> : null}
-            </button>
+            </PocketHintButton>
           ) : null}
           {content.kind === "agent" && agent ? (
-            <button
+            <PocketHintButton
               type="button"
               className="v3-icon-btn small v3-act-secondary"
               aria-label="跨端窗口、浏览器与文件回传"
-              title="跨端窗口、浏览器与文件回传（P2P）"
+              tooltip="回传窗口、网页或文件"
               onClick={() => {
                 if (typeof window !== "undefined") {
                   window.dispatchEvent(
@@ -2311,7 +2309,7 @@ const PaneHead = memo(function PaneHead({
               }}
             >
               <ScreenShare size={13} />
-            </button>
+            </PocketHintButton>
           ) : null}
           {((content.kind === "agent" && Boolean(agent)) || content.kind === "file" || content.kind === "diff") ? (() => {
             const searchLabel =
@@ -2323,11 +2321,11 @@ const PaneHead = memo(function PaneHead({
                   ? "在差异中搜索"
                   : "在文件中搜索";
             return (
-              <button
+              <PocketHintButton
                 type="button"
                 className="v3-icon-btn small has-hint v3-act-secondary"
                 aria-label={searchLabel}
-                title={`${searchLabel}（${shortcutText("terminalSearch")}）`}
+                tooltip={`${searchLabel}（${shortcutText("terminalSearch")}）`}
                 onClick={() => {
                   if (!isFocused) focusTabPane(tabId, paneId);
                   const emit = () => {
@@ -2347,59 +2345,59 @@ const PaneHead = memo(function PaneHead({
               >
                 <Search size={13} />
                 {isFocused ? <SpatialHint shortcut="terminalSearch" corner="center" /> : null}
-              </button>
+              </PocketHintButton>
             );
           })() : null}
           {content.kind === "file" ? (
-            <button
+            <PocketHintButton
               type="button"
               className="v3-icon-btn small v3-act-secondary"
               aria-label="复制路径"
-              title={`复制路径（${content.absPath || content.path}）`}
+              tooltip={`复制路径（${content.absPath || content.path}）`}
               onClick={() => {
                 void copyToClipboard(content.absPath || content.path).then((ok) => toast(ok ? "路径已复制" : "复制失败", !ok));
               }}
             >
               <Copy size={13} />
-            </button>
+            </PocketHintButton>
           ) : null}
-          <button
+          <PocketHintButton
             type="button"
             className="v3-icon-btn small has-hint v3-act-split"
             aria-label="向右分屏"
-            title={`向右分屏（${shortcutText("splitRight")}）`}
+            tooltip={`向右分屏（${shortcutText("splitRight")}）`}
             onClick={() => onSplitNewTerminal(tabId, paneId, "right")}
           >
             <Columns2 size={13} />
             {isFocused ? <SpatialHint text={shortcutText("splitRight")} corner="center" /> : null}
-          </button>
-          <button
+          </PocketHintButton>
+          <PocketHintButton
             type="button"
             className="v3-icon-btn small has-hint v3-act-split"
             aria-label="向下分屏"
-            title={`向下分屏（${shortcutText("splitDown")}）`}
+            tooltip={`向下分屏（${shortcutText("splitDown")}）`}
             onClick={() => onSplitNewTerminal(tabId, paneId, "down")}
           >
             <Rows2 size={13} />
             {isFocused ? <SpatialHint text={shortcutText("splitDown")} corner="center" /> : null}
-          </button>
+          </PocketHintButton>
           {isSplit || isZoomed ? (
-            <button
+            <PocketHintButton
               type="button"
               className={`v3-icon-btn small has-hint v3-act-zoom${isZoomed ? " on" : ""}`}
               aria-label={isZoomed ? "还原分屏布局" : "最大化此分屏"}
-              title={`${isZoomed ? "还原分屏布局" : "最大化此分屏"}（${shortcutText("zoomPane")}）`}
+              tooltip={`${isZoomed ? "还原分屏布局" : "最大化此分屏"}（${shortcutText("zoomPane")}）`}
               onClick={onToggleZoom}
             >
               {isZoomed ? <Minimize2 size={13} /> : <Maximize2 size={13} />}
               {isFocused ? <SpatialHint shortcut="zoomPane" corner="center" /> : null}
-            </button>
+            </PocketHintButton>
           ) : null}
-          <button
+          <PocketHintButton
             type="button"
             className="v3-icon-btn small v3-act-more"
             aria-label="更多分屏操作"
-            title="更多操作（分屏 / 跨端回传 / 缩放）"
+            tooltip="更多分屏操作"
             onClick={(e) => {
               const r = e.currentTarget.getBoundingClientRect();
               setPaneMenu(paneMenu ? null : { x: r.left, y: r.bottom + 4 });
@@ -2407,18 +2405,18 @@ const PaneHead = memo(function PaneHead({
             onPointerDown={(e) => e.stopPropagation()}
           >
             <MoreHorizontal size={13} />
-          </button>
-          <button
+          </PocketHintButton>
+          <PocketHintButton
             type="button"
             className="v3-icon-btn small has-hint v3-act-close"
             aria-label={isSplit ? "关闭此分屏" : "关闭标签"}
-            title={`${isSplit ? "关闭此分屏" : "关闭标签"}（${shortcutText("closeTab")}）`}
+            tooltip={`${isSplit ? "关闭此分屏" : "关闭标签"}（${shortcutText("closeTab")}）`}
             onClick={onClose}
           >
             <X size={13} />
             {isFocused ? <SpatialHint text={shortcutText("closeTab")} corner="bottom-right" /> : null}
             {isFocused && isSplit ? <SpatialHint shortcut="unsplitTab" corner="bottom-right" className="hide-on-bare-mod" /> : null}
-          </button>
+          </PocketHintButton>
         </div>
       </div>
       {paneMenu ? (

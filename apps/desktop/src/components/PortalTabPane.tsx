@@ -28,6 +28,7 @@ import {
   capturePortalFrameOnce,
   closePortalSurface,
   formatPortalDisplayTitle,
+  formatPortalTooltipTitle,
   portalStore,
   resolvePortalLocalControlPolicy,
   sendPortalInput,
@@ -43,7 +44,7 @@ import {
   AiBrowserCursorOverlay,
   isAiCursorOverlayVisible,
 } from "./AiBrowserCursorOverlay";
-import { PocketButton, PocketIconButton, useToast } from "./PocketUI";
+import { PocketButton, PocketHintButton, PocketIconButton, useToast } from "./PocketUI";
 import { PortalRemoteStage, type RemoteControlMode } from "./PortalRemoteStage";
 
 function portalTabIcon(it: PortalItem) {
@@ -251,19 +252,19 @@ export function PortalTabPane({
           const isOn = active?.id === it.id;
           const ts = openedAtById[it.id] ?? it.updatedAt ?? it.createdAt;
           return (
-            <button
+            <PocketHintButton
               key={it.id}
               type="button"
               role="tab"
               aria-selected={isOn}
               className={`portal-tab-pill${isOn ? " active" : ""}`}
-              title={it.url || it.title}
+              tooltip={formatPortalTooltipTitle(it)}
               onClick={() => onSelectPortalId(it.id)}
             >
               {portalTabIcon(it)}
               <span className="truncate">{formatPortalDisplayTitle(it)}</span>
               <span className="portal-tab-time">{relTime(ts)}</span>
-            </button>
+            </PocketHintButton>
           );
         })}
         {active ? (
@@ -279,7 +280,7 @@ export function PortalTabPane({
             ) : null}
             <PocketIconButton
               size="sm"
-              tooltip={active.egoSpace?.pagePreview ? "放大预览 · 只读" : "打开完整交互远控弹窗"}
+              tooltip={active.egoSpace?.pagePreview ? "放大查看（只读）" : "放大并操作"}
               onClick={() => onExpandModal(active.id, active.hostId)}
             >
               <Maximize2 size={13} />

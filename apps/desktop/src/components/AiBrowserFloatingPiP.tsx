@@ -42,6 +42,7 @@ import { previewFps } from "../lib/previewFrames";
 import { native } from "../lib/native";
 import {
   formatPortalDisplayTitle,
+  formatPortalTooltipTitle,
   portalStore,
   subscribePortalFrames,
 } from "../lib/portalClient";
@@ -55,7 +56,7 @@ import {
 } from "./AiBrowserCursorOverlay";
 import { browserHubCacheStore } from "./BrowserSpacesHub";
 import { BrowserTabIndexStrip } from "./BrowserTabIndexStrip";
-import { overlayStore, useToast } from "./PocketUI";
+import { overlayStore, PocketHintButton, PocketTooltip, useToast } from "./PocketUI";
 import { PortalRemoteStage } from "./PortalRemoteStage";
 import "../styles/ai-browser-pip.css";
 
@@ -1020,7 +1021,6 @@ export function AiBrowserFloatingPiP() {
             setBox({ x: null, y: null, w: PIP_DEFAULT_W, h: PIP_DEFAULT_H, resized: false });
             emitPipAction("snap_dock", activeItem);
           }}
-          title="拖动自由浮动，双击吸附右上角"
         >
           <div className="aib-pip-title-group">
             <span
@@ -1031,16 +1031,16 @@ export function AiBrowserFloatingPiP() {
               <span className="aib-pip-status-dot" aria-hidden="true" />
               {statusLabel}
             </span>
-            <span className="aib-pip-title" title={activeItem.url || displayTitle}>
-              {displayTitle}
-            </span>
+            <PocketTooltip label={cu?.targetApp || formatPortalTooltipTitle(activeItem)}>
+              <span className="aib-pip-title" tabIndex={0}>{displayTitle}</span>
+            </PocketTooltip>
           </div>
           <div className="aib-pip-actions">
             {totalOverlays > 1 ? (
-              <button
+              <PocketHintButton
                 type="button"
                 className="aib-pip-btn is-tuck-all"
-                title="全部浮窗收入顶栏（不遮挡终端/对话）"
+                tooltip="全部收进顶栏"
                 aria-label="全部收起"
                 data-testid="aib-pip-tuck-all-btn"
                 onClick={() => {
@@ -1049,12 +1049,12 @@ export function AiBrowserFloatingPiP() {
                 }}
               >
                 <span>全部收起</span>
-              </button>
+              </PocketHintButton>
             ) : null}
-            <button
+            <PocketHintButton
               type="button"
               className="aib-pip-btn is-icon"
-              title="收入顶栏（不遮挡）"
+              tooltip="收进顶栏"
               aria-label="收入顶栏（不遮挡）"
               data-testid="aib-pip-tuck-btn"
               onClick={() => {
@@ -1063,11 +1063,11 @@ export function AiBrowserFloatingPiP() {
               }}
             >
               <Minimize2 size={12} />
-            </button>
-            <button
+            </PocketHintButton>
+            <PocketHintButton
               type="button"
               className="aib-pip-btn is-icon"
-              title={collapsed ? "展开浮窗" : "收起"}
+              tooltip={collapsed ? "展开小窗" : "在原处折叠"}
               aria-label={collapsed ? "展开浮窗" : "收起"}
               onClick={() => {
                 setCollapsed((v) => {
@@ -1077,16 +1077,16 @@ export function AiBrowserFloatingPiP() {
               }}
             >
               {collapsed ? <ChevronDown size={13} /> : <ChevronUp size={13} />}
-            </button>
-            <button
+            </PocketHintButton>
+            <PocketHintButton
               type="button"
               className="aib-pip-btn is-icon"
-              title="关闭浮窗"
+              tooltip="关闭预览"
               aria-label="关闭浮窗"
               onClick={handleDismiss}
             >
               <X size={13} />
-            </button>
+            </PocketHintButton>
           </div>
         </div>
 
@@ -1096,18 +1096,18 @@ export function AiBrowserFloatingPiP() {
               {items.length > 1 ? (
                 <div className="aib-pip-spaces" aria-label="活跃浮窗会话">
                   {items.map((sp, idx) => (
-                    <button
+                    <PocketHintButton
                       key={sp.id}
                       type="button"
                       className={`aib-pip-space-pill mono${sp.id === activeItem.id ? " is-active" : ""}`}
-                      title={formatPortalDisplayTitle(sp)}
+                      tooltip={formatPortalTooltipTitle(sp)}
                       onClick={() => {
                         setSelectedId(sp.id);
                         emitPipAction("switch_space", sp);
                       }}
                     >
                       #{idx + 1}
-                    </button>
+                    </PocketHintButton>
                   ))}
                 </div>
               ) : cu ? (
@@ -1115,7 +1115,7 @@ export function AiBrowserFloatingPiP() {
                   {cuModeLabel}
                 </span>
               ) : (
-                <span className="aib-pip-url mono" title={activeItem.url || displayTitle}>
+                <span className="aib-pip-url mono" title={formatPortalTooltipTitle(activeItem)}>
                   {hostLabel || activeItem.aiBrowserSpaceId || "AI 浏览器"}
                 </span>
               )}

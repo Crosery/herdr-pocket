@@ -66,6 +66,7 @@ import {
   PocketCard,
   PocketErrorBoundary,
   PocketIconButton,
+  PocketTooltip,
   PocketInput,
   PocketModal,
   PocketSelect,
@@ -6412,24 +6413,26 @@ export const AgentDetailPanel = memo(function AgentDetailPanel({
               </button>
               {!agent.isShell && (agent.source === "hc" || agent.source === "herdr") ? (
                 <>
-                  <button
-                    ref={modelBtnRef}
-                    type="button"
-                    aria-haspopup="listbox"
-                    aria-expanded={modelMenuMode === "model"}
-                    className={`composer-model-btn has-hint${modelMenuMode === "model" ? " open" : ""}`}
-                    title={(modelMeta.currentModel || agent.model) ? `当前模型：${modelMeta.currentModel || agent.model}（点击切换 · ${shortcutText("openModelPicker")}）` : `切换模型 (/model · ${shortcutText("openModelPicker")})`}
-                    onClick={() => {
-                      setSlashDismissedFor(text);
-                      setModelMenuOmpTab("session");
-                      setModelMenuMode((v) => (v === "model" ? null : "model"));
-                    }}
-                  >
-                    <ModelBrandIcon model={modelMeta.currentModel || agent.model} size={13} />
-                    <span className="truncate mono">{(modelMeta.currentModel || agent.model) ? (modelMeta.currentModel || agent.model)!.split("/").pop() : "切换模型"}</span>
-                    <ChevronDown size={11} />
-                    {focused ? <SpatialHint shortcut="openModelPicker" corner="top" /> : null}
-                  </button>
+                  <PocketTooltip label={modelMeta.currentModel || agent.model || `切换模型 · ${shortcutText("openModelPicker")}`}>
+                    <button
+                      ref={modelBtnRef}
+                      type="button"
+                      aria-haspopup="listbox"
+                      aria-expanded={modelMenuMode === "model"}
+                      className={`composer-model-btn has-hint${modelMenuMode === "model" ? " open" : ""}`}
+                      aria-label={modelMeta.currentModel || agent.model || "切换模型"}
+                      onClick={() => {
+                        setSlashDismissedFor(text);
+                        setModelMenuOmpTab("session");
+                        setModelMenuMode((v) => (v === "model" ? null : "model"));
+                      }}
+                    >
+                      <ModelBrandIcon model={modelMeta.currentModel || agent.model} size={13} />
+                      <span className="truncate mono">{(modelMeta.currentModel || agent.model) ? (modelMeta.currentModel || agent.model)!.split("/").pop() : "切换模型"}</span>
+                      <ChevronDown size={11} />
+                      {focused ? <SpatialHint shortcut="openModelPicker" corner="top" /> : null}
+                    </button>
+                  </PocketTooltip>
                   {effectiveThinkingLevels.length > 0 ? (() => {
                     const displayThinking = modelMeta.currentThinking;
                     return (

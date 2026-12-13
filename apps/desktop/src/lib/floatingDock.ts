@@ -254,6 +254,19 @@ export function computeSecondaryOverlayOffsetPx(
   return Math.max(0, neededTopInPaneBody - SESSION_PORTAL_BASE_TOP_PX);
 }
 
+/** The AI browser floats at the workspace edge, even when its agent is in the other split. */
+export function sharedDockOffset(state: Pick<FloatingDockState, "layersByAgent" | "tuckedByAgent">, key: string): number {
+  if (state.tuckedByAgent[key]) return 0;
+  const portalCount = state.layersByAgent[key]?.portalCount;
+  if (!portalCount) return 0;
+  for (const [owner, layer] of Object.entries(state.layersByAgent)) {
+    if (layer.aiBrowserCount > 0 && !state.tuckedByAgent[owner]) {
+      return computeSecondaryOverlayOffsetPx({ ...layer, portalCount });
+    }
+  }
+  return 0;
+}
+
 /**
  * Determines whether floating overlays should auto-tuck into the top-right dock capsule.
  * Never auto-tucks an urgent `agentHandoff` prompt or an overlay the user explicitly pinned open.

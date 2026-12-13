@@ -692,6 +692,13 @@ export function formatPortalDisplayTitle(item: Pick<PortalItem, "title" | "url" 
   return item.kind === "browser" ? "远程浏览器" : item.kind === "window" ? "系统窗口" : "实时预览";
 }
 
+/** Preserve human titles on hover while keeping raw URLs and their query parameters private. */
+export function formatPortalTooltipTitle(item: Parameters<typeof formatPortalDisplayTitle>[0]): string {
+  const title = item.title?.trim();
+  if (title && !item.egoSpace?.spaceName && !/^https?:\/\//i.test(title)) return title;
+  return formatPortalDisplayTitle(item);
+}
+
 export const portalStore = {
   get: () => state,
   subscribe: (fn: () => void) => {

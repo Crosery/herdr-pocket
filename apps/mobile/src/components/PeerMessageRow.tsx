@@ -1,4 +1,4 @@
-import { useRef, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { TextInput, Pressable, View } from "react-native";
 import { Text } from "react-native-paper";
 import { router } from "expo-router";
@@ -20,6 +20,9 @@ export function PeerMessageRow({ row }: { row: PeerRow }) {
     [reply, setReply] = useState(false),
     [draft, setDraft] = useState(""),
     [busy, setBusy] = useState(false);
+  useEffect(() => {
+    if (!target) setReply(false);
+  }, [target]);
   const sending = useRef(false);
   const latest = row.messages.at(-1)!;
   const more = row.messages.length > 1 || latest.text.length > 60 || latest.text.includes("\n");
@@ -47,8 +50,10 @@ export function PeerMessageRow({ row }: { row: PeerRow }) {
           accessibilityRole="button"
           accessibilityLabel={`查看 ${label}`}
           disabled={!target}
-          accessibilityState={{ disabled: !target }}
-          style={{ flex: 1, minWidth: 0, flexDirection: "row", alignItems: "center", gap: space.xs, minHeight: MOBILE_ACTION_SIZE }}
+          accessibilityHint="轻点查看，长按回复"
+          accessibilityState={{ expanded: reply, disabled: !target }}
+          onLongPress={() => { if (target && current()) setReply(!reply); }}
+          style={{ width: MOBILE_ACTION_SIZE, flexGrow: 1, flexShrink: 1, flexDirection: "row", alignItems: "center", gap: space.xs, minHeight: MOBILE_ACTION_SIZE }}
           onPress={() => {
             if (target && current())
               router.push({ pathname: "/agent/[key]", params: { key: target.key, tab: "chat" } });
@@ -66,20 +71,6 @@ export function PeerMessageRow({ row }: { row: PeerRow }) {
           <PocketButton variant="ghost" size="sm" onPress={() => setOpen(!open)}>
             {open ? "收起" : row.messages.length > 1 ? `${row.messages.length} 条` : "展开"}
           </PocketButton>
-        )}
-        {target && (
-          <Pressable
-            accessibilityRole="button"
-            accessibilityLabel={reply ? "收起回复" : `回复 ${label}`}
-            accessibilityState={{ expanded: reply }}
-            style={({ pressed }) => ({
-              width: MOBILE_ACTION_SIZE, height: MOBILE_ACTION_SIZE, alignItems: "center", justifyContent: "center",
-              borderRadius: radius.pill, backgroundColor: pressed || reply ? p.surface2 : "transparent",
-            })}
-            onPress={() => setReply(!reply)}
-          >
-            <MaterialCommunityIcons name={reply ? "close" : "reply-outline"} size={18} color={reply ? p.accentText : p.muted} />
-          </Pressable>
         )}
       </View>
       {(open ? row.messages : [latest]).map((m) => (

@@ -1,5 +1,5 @@
 import { createContext, useContext, useEffect, useRef, useState } from "react";
-import { ArrowLeft, ChevronDown, ChevronUp, Bot, Reply, X } from "lucide-react";
+import { ArrowLeft, ChevronDown, ChevronUp, Bot, X } from "lucide-react";
 import { livePeer, peerLabel, type PeerRow, type PeerAgentRef } from "@herdr-pocket/protocol";
 import { createStore, findAgent, liveStore } from "../lib/store";
 import { rpcCall } from "../lib/relay";
@@ -155,7 +155,7 @@ export function PeerMessageRow({ row, origin }: { row: PeerRow; origin?: string 
     }
   }
   return (
-    <section ref={body} className="peer-row" aria-label="协作消息">
+    <section ref={body} data-chat-pos={row.pos} className="peer-row" aria-label="协作消息">
       <div className="peer-head">
         <PocketButton
           className="peer-sender"
@@ -163,6 +163,19 @@ export function PeerMessageRow({ row, origin }: { row: PeerRow; origin?: string 
           size="sm"
           disabled={!origin || !target}
           title={target ? `查看 ${label}` : "原会话已离线或变更"}
+          aria-expanded={reply}
+          aria-keyshortcuts="Shift+F10"
+          onContextMenu={(e) => {
+            e.preventDefault();
+            e.stopPropagation();
+            if (target) setReply(!reply);
+          }}
+          onKeyDown={(e) => {
+            if (e.key !== "ContextMenu" && !(e.shiftKey && e.key === "F10")) return;
+            e.preventDefault();
+            e.stopPropagation();
+            setReply(!reply);
+          }}
           onClick={(e) => jump(e.currentTarget)}
         >
           <Bot size={14} aria-hidden="true" />
@@ -176,11 +189,6 @@ export function PeerMessageRow({ row, origin }: { row: PeerRow; origin?: string 
             {open ? "收起" : row.messages.length > 1 ? `${row.messages.length} 条` : "展开"}
             {open ? <ChevronUp size={13} aria-hidden="true" /> : <ChevronDown size={13} aria-hidden="true" />}
           </PocketButton>
-        )}
-        {target && (
-          <PocketIconButton size="sm" tooltip={`回复 ${label}`} aria-expanded={reply} active={reply} onClick={() => setReply(!reply)}>
-            <Reply size={14} />
-          </PocketIconButton>
         )}
       </div>
       {(open ? row.messages : [last]).map((msg) => (

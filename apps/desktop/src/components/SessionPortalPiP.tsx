@@ -22,14 +22,15 @@ import { decodeBase64Fast } from "../lib/filePreview";
 import {
   FLOATING_DOCK_WORKSPACE_KEY,
   clearFloatingPortalLayer,
-  computeSecondaryOverlayOffsetPx,
+  sharedDockOffset,
   countTotalActiveFloatingOverlays,
   floatingDockStore,
   setAgentFloatingTucked,
   tuckAll,
   updateFloatingPortalLayer,
 } from "../lib/floatingDock";
-import { useLocalHostDeviceId } from "../lib/fonts";
+import { resolveHtmlPreview, type HtmlPreview } from "../lib/htmlPreview";
+import { ensureLocalHostDeviceId, useLocalHostDeviceId } from "../lib/fonts";
 import { native } from "../lib/native";
 import { rpcCall } from "../lib/relay";
 import {
@@ -38,6 +39,7 @@ import {
   computeContainedRect,
   filterVisiblePortalItems,
   formatPortalDisplayTitle,
+  formatPortalTooltipTitle,
   isLoopbackPortalUrl,
   portalStore,
   resolvePortalTransport,
@@ -51,7 +53,7 @@ import { openPortalTab, openWebTab, shellStore, tabLeaves } from "../shell/shell
 import { createLatestFrameQueue } from "../lib/previewFrames";
 import { computePortalFrameRect, type ContainedFrameRect } from "../lib/portalStageCoords";
 import { AiBrowserCursorOverlay } from "./AiBrowserCursorOverlay";
-import { PocketButton, PocketIconButton } from "./PocketUI";
+import { PocketButton, PocketIconButton, PocketHintButton, PocketTooltip } from "./PocketUI";
 
 type ResizeDir = "n" | "s" | "e" | "w" | "nw" | "ne" | "sw" | "se";
 type LocalScreenPerm = "granted" | "denied" | "notDetermined" | "unknown";
@@ -229,7 +231,7 @@ function PortalMiniCard({
 
   // Never auto-enable mouse forwarding in floating PiP: same-host window portals would warp the user's own cursor away.
   const [directControl, setDirectControl] = useState(false);
-  const [htmlPreview, setHtmlPreview] = useState<{ portalId: string; memUrl?: string | null; srcDoc?: string } | null>(null);
+  const [htmlPreview, setHtmlPreview] = useState<(HtmlPreview & { key: string }) | null>(null);
   const [imgPreview, setImgPreview] = useState<{ portalId: string; dataUri: string } | null>(null);
   const [textPreview, setTextPreview] = useState<{ portalId: string; text: string } | null>(null);
   const [pipFps, setPipFps] = useState(0);
@@ -270,34 +272,29 @@ function PortalMiniCard({
     return () => clearInterval(timer);
   }, [collapsed, item.id, visible]);
 
+  const htmlPath = item.kind === "html" ? item.targetPath : undefined;
+  const htmlKey = htmlPath && JSON.stringify([item.hostId, item.id, htmlPath, resolvedAgentKey, resolvedAgent?.cwd, item.size]);
   useEffect(() => {
-    if (item.kind !== "html") {
+    if (!htmlPath || !htmlKey) {
       setHtmlPreview(null);
       return;
     }
-    if (!visible || collapsed || !item.targetPath) return;
-    if (htmlPreview?.portalId === item.id && (htmlPreview.memUrl || htmlPreview.srcDoc)) return;
+    if (!visible || collapsed || htmlPreview?.key === htmlKey) return;
     let alive = true;
-    void rpcCall(item.hostId, "portal.bundleHtml", {
-      ...(resolvedAgentKey ? { agent: resolvedAgentKey } : {}),
-      path: item.targetPath,
-      ...(resolvedAgent?.cwd ? { cwd: resolvedAgent.cwd } : {}),
-    })
-      .then(async (res) => {
-        if (!alive || !res?.html) return;
-        let memUrl: string | null = null;
-        if (isTauri() && native.available()) {
-          memUrl = await native.registerMemHtmlPreview(res.title || item.title || "preview.html", res.html).catch(() => null);
-        }
-        if (alive) setHtmlPreview({ portalId: item.id, memUrl, srcDoc: res.html });
-      })
-      .catch(() => {
-        if (alive) setHtmlPreview(null);
+    void (async () => {
+      const local = isTauriApp && (localHostId || await ensureLocalHostDeviceId()) === item.hostId;
+      if (!alive) return;
+      const result = await resolveHtmlPreview({
+        local: local ? () => native.localHtmlPreview(htmlPath, resolvedAgent?.cwd) : undefined,
+        bundle: () => rpcCall(item.hostId, "portal.bundleHtml", {
+          agent: resolvedAgentKey, path: htmlPath, cwd: resolvedAgent?.cwd,
+        }),
+        register: native.available() ? native.registerMemHtmlPreview : undefined,
       });
-    return () => {
-      alive = false;
-    };
-  }, [collapsed, htmlPreview?.memUrl, htmlPreview?.portalId, htmlPreview?.srcDoc, item.hostId, item.id, item.kind, item.targetPath, item.title, resolvedAgent?.cwd, resolvedAgentKey, visible]);
+      if (alive) setHtmlPreview({ ...result, key: htmlKey });
+    })();
+    return () => { alive = false; };
+  }, [collapsed, htmlKey, htmlPath, htmlPreview?.key, isTauriApp, item.hostId, localHostId, resolvedAgent?.cwd, resolvedAgentKey, visible]);
 
   const isInlineImageFile =
     item.kind === "file" && Boolean(item.targetPath && (PIP_IMAGE_EXT_RE.test(item.targetPath) || item.mime?.startsWith("image/")));
@@ -530,14 +527,14 @@ function PortalMiniCard({
     };
   }, [bitmapCacheRef, collapsed, hasStreamFrame, item.hostId, item.id, visible]);
 
-  const activeHtml = htmlPreview?.portalId === item.id ? htmlPreview : null;
+  const activeHtml = htmlPreview?.key === htmlKey ? htmlPreview : null;
   const activeImg = imgPreview?.portalId === item.id ? imgPreview : null;
   const activeText = textPreview?.portalId === item.id ? textPreview : null;
   const safeExternalUrl =
     item.url && /^https?:\/\//i.test(item.url) && (isSameLocalHost || !isLoopbackPortalUrl(item.url))
       ? item.url
       : null;
-  const openUrl = safeExternalUrl ?? (activeHtml?.memUrl ? activeHtml.memUrl : null);
+  const openUrl = safeExternalUrl ?? (activeHtml?.url ?? null);
   const allowDirectControlToggle = Boolean(item.canInteract && !item.egoSpace?.pagePreview && !(isSameLocalHost && item.kind === "window"));
   const canDirectControl = Boolean(allowDirectControlToggle && directControl && hasStreamFrame && !item.streamError && !needsMacScreenPerm);
   const transport = resolvePortalTransport(item.hostId, localHostId, frame);
@@ -630,26 +627,28 @@ function PortalMiniCard({
           onStartHeaderDrag?.(e);
         }}
       >
-        {cardNumber !== undefined && !collapsed && stackCount > 1 ? (
-          <span className="session-portal-card-num">{cardNumber}</span>
-        ) : null}
-        <span className="session-portal-pip-ic">{portalIcon(item)}</span>
-        <span className="session-portal-pip-title truncate" title={item.url || item.title}>
-          {formatPortalDisplayTitle(item)}
-        </span>
-        {egoPhase && !collapsed ? (
-          <span className={`session-portal-ego-phase ${egoPhase.cls}`}>{egoPhase.label}</span>
-        ) : null}
-        {collapsed && stackCount > 1 ? (
-          <span className="session-portal-pip-badge" title={`${stackCount} 个预览窗口`}>+{stackCount - 1}</span>
-        ) : !collapsed && (!egoPhase || hasStreamFrame) ? (
-          <span className="session-portal-pip-badge">{p2pLabel}</span>
-        ) : null}
+        <div className="session-portal-pip-heading">
+          {cardNumber !== undefined && !collapsed && stackCount > 1 ? (
+            <span className="session-portal-card-num">{cardNumber}</span>
+          ) : null}
+          <span className="session-portal-pip-ic">{portalIcon(item)}</span>
+          <PocketTooltip label={formatPortalTooltipTitle(item)}>
+            <span className="session-portal-pip-title truncate" tabIndex={0}>{formatPortalDisplayTitle(item)}</span>
+          </PocketTooltip>
+          {egoPhase && !collapsed ? (
+            <span className={`session-portal-ego-phase ${egoPhase.cls}`}>{egoPhase.label}</span>
+          ) : null}
+          {collapsed && stackCount > 1 ? (
+            <span className="session-portal-pip-badge" title={`${stackCount} 个预览窗口`}>+{stackCount - 1}</span>
+          ) : !collapsed && (!egoPhase || hasStreamFrame) ? (
+            <span className="session-portal-pip-badge">{p2pLabel}</span>
+          ) : null}
+        </div>
         {onDockToTab && !collapsed ? (
-          <button
+          <PocketHintButton
             type="button"
             className="session-portal-pip-btn"
-            title="统一收入标签页查看（避免遮挡终端/对话）"
+            tooltip="在标签页查看全部预览"
             aria-label="统一收入标签页"
             onClick={(e) => {
               e.stopPropagation();
@@ -657,13 +656,13 @@ function PortalMiniCard({
             }}
           >
             <PanelTop size={12} />
-          </button>
+          </PocketHintButton>
         ) : null}
         {openUrl && !collapsed ? (
-          <button
+          <PocketHintButton
             type="button"
             className="session-portal-pip-btn"
-            title="在内置浏览器标签打开"
+            tooltip="用内置浏览器打开网页"
             aria-label="在内置浏览器标签打开"
             onClick={(e) => {
               e.stopPropagation();
@@ -671,13 +670,13 @@ function PortalMiniCard({
             }}
           >
             <ExternalLink size={12} />
-          </button>
+          </PocketHintButton>
         ) : null}
         {onTuckAll && !collapsed && !inDeckBack ? (
-          <button
+          <PocketHintButton
             type="button"
             className="session-portal-pip-count-badge"
-            title="全部浮窗收入顶栏（不遮挡终端/对话）"
+            tooltip="全部收进顶栏"
             aria-label="全部收起"
             data-testid="session-portal-tuck-all-btn"
             onClick={(e) => {
@@ -686,13 +685,13 @@ function PortalMiniCard({
             }}
           >
             全部收起
-          </button>
+          </PocketHintButton>
         ) : null}
         {onTuckToHeader && !collapsed && !inDeckBack ? (
-          <button
+          <PocketHintButton
             type="button"
             className="session-portal-pip-btn"
-            title="收入顶栏（不遮挡）"
+            tooltip="收进顶栏"
             aria-label="收入顶栏（不遮挡）"
             data-testid="session-portal-tuck-btn"
             onClick={(e) => {
@@ -701,7 +700,7 @@ function PortalMiniCard({
             }}
           >
             <Minimize2 size={12} />
-          </button>
+          </PocketHintButton>
         ) : null}
         {onToggleCollapse && (collapsed ? (
           <PocketButton
@@ -715,15 +714,15 @@ function PortalMiniCard({
             展开
           </PocketButton>
         ) : (
-          <PocketIconButton size="sm" title="收起成胶囊" aria-label="收起成胶囊" onClick={onToggleCollapse}>
+          <PocketIconButton size="sm" tooltip="在原处折叠" aria-label="收起成胶囊" onClick={onToggleCollapse}>
             <ChevronUp size={13} />
           </PocketIconButton>
         ))}
         {allowDirectControlToggle && !collapsed && !inDeckBack ? (
-          <button
+          <PocketHintButton
             type="button"
             className={`session-portal-pip-btn${directControl ? " is-active" : ""}`}
-            title={directControl ? "小窗直控已开启（点击切换为点击放大）" : "开启小窗直控（拖拽控制画面，默认关闭）"}
+            tooltip={directControl ? "关闭小窗直控" : "在小窗中直接操作"}
             aria-label={directControl ? "关闭小窗直控" : "开启小窗直控"}
             aria-pressed={directControl}
             onClick={(e) => {
@@ -732,23 +731,23 @@ function PortalMiniCard({
             }}
           >
             <MousePointer size={12} />
-          </button>
+          </PocketHintButton>
         ) : null}
         {!collapsed && (
           <PocketIconButton
             size="sm"
             className="session-portal-pip-expand-btn"
-            title={expandLabel}
+            tooltip={egoSpace?.pagePreview ? "放大查看（只读）" : expandLabel}
             aria-label={expandLabel}
             onClick={() => onExpandPortal(item.id, item.hostId)}
           >
             <Maximize2 size={13} />
           </PocketIconButton>
         )}
-        <button
+        <PocketHintButton
           type="button"
           className="session-portal-pip-btn"
-          title="关闭浮窗"
+          tooltip="关闭预览"
           aria-label="关闭浮窗"
           onClick={(e) => {
             e.stopPropagation();
@@ -756,7 +755,7 @@ function PortalMiniCard({
           }}
         >
           <X size={13} />
-        </button>
+        </PocketHintButton>
       </div>
 
       {!collapsed && egoSpace ? (
@@ -774,9 +773,9 @@ function PortalMiniCard({
               ) : null}
             </span>
           ) : null}
-          <span className="session-portal-ego-meta truncate" title={egoSummaryText}>
-            {egoSummaryText}
-          </span>
+          <PocketTooltip label={egoSummaryText}>
+            <span className="session-portal-ego-meta truncate" tabIndex={0}>{egoSummaryText}</span>
+          </PocketTooltip>
         </div>
       ) : null}
 
@@ -909,14 +908,14 @@ function PortalMiniCard({
               className="session-portal-pip-img"
               draggable={false}
             />
-          ) : activeHtml && (activeHtml.memUrl || activeHtml.srcDoc) ? (
+          ) : activeHtml && (activeHtml.url || activeHtml.srcDoc) ? (
             <div className="session-portal-pip-framewrap">
               <iframe
                 title={item.title}
                 className="session-portal-pip-iframe"
                 sandbox="allow-scripts"
                 tabIndex={-1}
-                {...(activeHtml.memUrl ? { src: activeHtml.memUrl } : { srcDoc: activeHtml.srcDoc })}
+                {...(activeHtml.url ? { src: activeHtml.url } : { srcDoc: activeHtml.srcDoc })}
               />
             </div>
           ) : (
@@ -935,7 +934,7 @@ function PortalMiniCard({
                           : item.kind === "reveal"
                             ? "已定位到远程目录"
                             : item.kind === "html"
-                              ? "P2P HTML 应用预览"
+                              ? activeHtml?.message || "正在加载网页…"
                               : "P2P 跨端文件预览"}
                 </span>
               </div>
@@ -1121,9 +1120,7 @@ export function SessionPortalPiP({
   const primaryAgentKey = agent?.key ?? effectiveAgentKeys[0];
   const floatingDockKey = primaryAgentKey || FLOATING_DOCK_WORKSPACE_KEY;
   const isTuckedToHeader = floatingDockStore.use((s) => Boolean(s.tuckedByAgent[floatingDockKey]));
-  const secondaryOffsetPx = floatingDockStore.use((s) =>
-    s.tuckedByAgent[floatingDockKey] ? 0 : computeSecondaryOverlayOffsetPx(s.layersByAgent[floatingDockKey]),
-  );
+  const secondaryOffsetPx = floatingDockStore.use((s) => sharedDockOffset(s, floatingDockKey));
   const totalOverlays = floatingDockStore.use((s) => {
     const activeTotal = countTotalActiveFloatingOverlays(s);
     const localLayer = s.layersByAgent[floatingDockKey];
@@ -1502,38 +1499,38 @@ export function SessionPortalPiP({
         <div className="session-portal-pip-card-shell is-collapsed">
           <div className="session-portal-pip-head">
             <span className="session-portal-pip-ic">{portalIcon(current)}</span>
-            <span className="session-portal-pip-title truncate" title={current.url || current.title}>
-              {label}
-            </span>
-            <button
+            <PocketTooltip label={formatPortalTooltipTitle(current)}>
+              <span className="session-portal-pip-title truncate" tabIndex={0}>{label}</span>
+            </PocketTooltip>
+            <PocketHintButton
               type="button"
               className="session-portal-pip-count-badge"
-              title="在统一标签页按时间查看全部预览"
+              tooltip="在标签页查看全部预览"
               onClick={handleDockToTab}
             >
               切至标签
-            </button>
+            </PocketHintButton>
             {totalOverlays > 1 ? (
-              <button
+              <PocketHintButton
                 type="button"
                 className="session-portal-pip-count-badge"
-                title="全部浮窗收入顶栏（不遮挡终端/对话）"
+                tooltip="全部收进顶栏"
                 aria-label="全部收起"
                 onClick={handleTuckAll}
               >
                 全部收起
-              </button>
+              </PocketHintButton>
             ) : null}
-            <button
+            <PocketHintButton
               type="button"
               className="session-portal-pip-btn"
-              title="收入顶栏（不遮挡）"
+              tooltip="收进顶栏"
               aria-label="收入顶栏（不遮挡）"
               data-testid="session-portal-tuck-btn"
               onClick={handleTuckToHeader}
             >
               <Minimize2 size={12} />
-            </button>
+            </PocketHintButton>
           </div>
         </div>
       </div>
@@ -1564,39 +1561,74 @@ export function SessionPortalPiP({
 
   const renderModeButtons = (activeMode: "fan" | "tile" | "cascade") => (
     <div className="session-portal-mode-acts" role="group" aria-label="多窗口排列方式">
-      <button
+      <PocketHintButton
         type="button"
         className={`session-portal-stack-toggle${activeMode === "fan" ? " is-active" : ""}`}
-        title="1·2·3·4 叠牌露头"
+        tooltip="叠放窗口，悬停查看"
         aria-label="叠牌露头"
         aria-pressed={activeMode === "fan"}
         onClick={() => setExpandedLayout("fan")}
       >
         <Layers size={11} />
         <span>叠牌</span>
-      </button>
-      <button
+      </PocketHintButton>
+      <PocketHintButton
         type="button"
         className={`session-portal-stack-toggle${activeMode === "tile" ? " is-active" : ""}`}
-        title="多窗口平铺展开"
+        tooltip="平铺查看所有窗口"
         aria-label="平铺展开"
         aria-pressed={activeMode === "tile"}
         onClick={() => setExpandedLayout("tile")}
       >
         <LayoutGrid size={11} />
         <span>平铺</span>
-      </button>
-      <button
+      </PocketHintButton>
+      <PocketHintButton
         type="button"
         className={`session-portal-stack-toggle${activeMode === "cascade" ? " is-active" : ""}`}
-        title="纵向叠列对比"
+        tooltip="纵向排列窗口"
         aria-label="纵向叠列"
         aria-pressed={activeMode === "cascade"}
         onClick={() => setExpandedLayout("cascade")}
       >
         <Rows3 size={11} />
         <span>叠列</span>
-      </button>
+      </PocketHintButton>
+    </div>
+  );
+
+  const renderStackActions = (mode: "fan" | "tile" | "cascade", showModes = true) => (
+    <div className="session-portal-cascade-acts">
+      {showModes ? renderModeButtons(mode) : null}
+      {totalOverlays > 1 ? (
+        <PocketHintButton
+          type="button"
+          className="session-portal-pip-count-badge"
+          tooltip="全部收进顶栏"
+          aria-label="全部收起"
+          onClick={handleTuckAll}
+        >
+          全部收起
+        </PocketHintButton>
+      ) : null}
+      <PocketHintButton
+        type="button"
+        className="session-portal-pip-btn"
+        tooltip="收进顶栏"
+        aria-label="收入顶栏（不遮挡）"
+        onClick={handleTuckToHeader}
+      >
+        <Minimize2 size={12} />
+      </PocketHintButton>
+      <PocketHintButton
+        type="button"
+        className="session-portal-pip-btn"
+        tooltip="在原处折叠"
+        aria-label="收起成胶囊"
+        onClick={() => setFolded(true)}
+      >
+        <ChevronUp size={13} />
+      </PocketHintButton>
     </div>
   );
 
@@ -1604,42 +1636,11 @@ export function SessionPortalPiP({
     if (activeMode === "fan" && items.length <= 4) {
       return (
         <div className="session-portal-stack-bar is-compact" role="region" aria-label="多窗口叠牌控制">
-          <span className="session-portal-cascade-label">
+          <span className="session-portal-cascade-label" aria-label={`${items.length} 个窗口`}>
             <Layers size={12} />
-            <span>共 {items.length} 个窗口 · 悬停露头</span>
+            <span>{items.length}</span>
           </span>
-          <div className="session-portal-cascade-acts">
-            {showModeControls ? renderModeButtons("fan") : null}
-            {totalOverlays > 1 ? (
-              <button
-                type="button"
-                className="session-portal-pip-count-badge"
-                title="全部浮窗收入顶栏（不遮挡终端/对话）"
-                aria-label="全部收起"
-                onClick={handleTuckAll}
-              >
-                全部收起
-              </button>
-            ) : null}
-            <button
-              type="button"
-              className="session-portal-pip-btn"
-              title="收入顶栏（不遮挡）"
-              aria-label="收入顶栏（不遮挡）"
-              onClick={handleTuckToHeader}
-            >
-              <Minimize2 size={12} />
-            </button>
-            <button
-              type="button"
-              className="session-portal-pip-btn"
-              title="收起成胶囊"
-              aria-label="收起成胶囊"
-              onClick={() => setFolded(true)}
-            >
-              <ChevronUp size={13} />
-            </button>
-          </div>
+          {renderStackActions("fan", showModeControls)}
         </div>
       );
     }
@@ -1651,12 +1652,12 @@ export function SessionPortalPiP({
             const active = it.id === current.id;
             return (
               <div key={it.id} className={`session-portal-stack-pill${active ? " is-active" : ""}`}>
-                <button
+                <PocketHintButton
                   type="button"
                   role="tab"
                   aria-selected={active}
                   className="session-portal-stack-pill-btn"
-                  title={it.title}
+                  tooltip={formatPortalTooltipTitle(it)}
                   onClick={() => {
                     setSelectedId(it.id);
                     setHoveredBackIdx(null);
@@ -1666,19 +1667,19 @@ export function SessionPortalPiP({
                   <span className="session-portal-card-num is-mini">{idx + 1}</span>
                   <span className="session-portal-stack-pill-ic">{portalIcon(it)}</span>
                   <span className="truncate">{formatPortalDisplayTitle(it)}</span>
-                </button>
-                <button
+                </PocketHintButton>
+                <PocketHintButton
                   type="button"
                   className="session-portal-stack-pill-close"
-                  aria-label={`关闭 ${it.title}`}
-                  title={`关闭 ${it.title}`}
+                  aria-label={`关闭 ${formatPortalDisplayTitle(it)}`}
+                  tooltip="关闭预览"
                   onClick={(e) => {
                     e.stopPropagation();
                     void closePortalSurface(it.hostId, it.id);
                   }}
                 >
                   <X size={10} />
-                </button>
+                </PocketHintButton>
               </div>
             );
           })}
@@ -1703,42 +1704,11 @@ export function SessionPortalPiP({
         }}
       >
         <div className="session-portal-cascade-bar">
-          <span className="session-portal-cascade-label">
+          <span className="session-portal-cascade-label" aria-label={`${items.length} 个窗口`}>
             <LayoutGrid size={12} />
-            <span>已平铺 {items.length} 个窗口</span>
+            <span>{items.length}</span>
           </span>
-          <div className="session-portal-cascade-acts">
-            {isMulti ? renderModeButtons("tile") : null}
-            {totalOverlays > 1 ? (
-              <button
-                type="button"
-                className="session-portal-pip-count-badge"
-                title="全部浮窗收入顶栏（不遮挡终端/对话）"
-                aria-label="全部收起"
-                onClick={handleTuckAll}
-              >
-                全部收起
-              </button>
-            ) : null}
-            <button
-              type="button"
-              className="session-portal-pip-btn"
-              title="收入顶栏（不遮挡）"
-              aria-label="收入顶栏（不遮挡）"
-              onClick={handleTuckToHeader}
-            >
-              <Minimize2 size={12} />
-            </button>
-            <button
-              type="button"
-              className="session-portal-pip-btn"
-              title="收起成胶囊"
-              aria-label="收起成胶囊"
-              onClick={() => setFolded(true)}
-            >
-              <ChevronUp size={13} />
-            </button>
-          </div>
+          {renderStackActions("tile", isMulti)}
         </div>
         {items.length > 4 ? renderStackBar("tile", false) : null}
         <div className={`session-portal-tile-grid${tileCards.length === 1 ? " is-single" : ""}${isNarrowPane ? " is-narrow" : ""}`}>
@@ -1783,42 +1753,11 @@ export function SessionPortalPiP({
         }}
       >
         <div className="session-portal-cascade-bar">
-          <span className="session-portal-cascade-label">
+          <span className="session-portal-cascade-label" aria-label={`${items.length} 个窗口`}>
             <Rows3 size={12} />
-            <span>已展开 {items.length} 个窗口</span>
+            <span>{items.length}</span>
           </span>
-          <div className="session-portal-cascade-acts">
-            {renderModeButtons("cascade")}
-            {totalOverlays > 1 ? (
-              <button
-                type="button"
-                className="session-portal-pip-count-badge"
-                title="全部浮窗收入顶栏（不遮挡终端/对话）"
-                aria-label="全部收起"
-                onClick={handleTuckAll}
-              >
-                全部收起
-              </button>
-            ) : null}
-            <button
-              type="button"
-              className="session-portal-pip-btn"
-              title="收入顶栏（不遮挡）"
-              aria-label="收入顶栏（不遮挡）"
-              onClick={handleTuckToHeader}
-            >
-              <Minimize2 size={12} />
-            </button>
-            <button
-              type="button"
-              className="session-portal-pip-btn"
-              title="收起成胶囊"
-              aria-label="收起成胶囊"
-              onClick={() => setFolded(true)}
-            >
-              <ChevronUp size={13} />
-            </button>
-          </div>
+          {renderStackActions("cascade", true)}
         </div>
         {items.length > 3 ? renderStackBar("cascade", false) : null}
         <div className="session-portal-cascade">

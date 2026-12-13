@@ -3638,17 +3638,18 @@ export function AiBrowserTabPane({
             </PocketIconButton>
           ) : null}
 
-          <button
+          <PocketIconButton
             ref={historyBtnRef}
-            type="button"
-            className={`pk-icon-btn sm aib-icon-btn${historyPos ? " active" : ""}`}
+            size="sm"
+            className="aib-icon-btn"
+            active={historyPos !== null}
             aria-label="浏览历史"
             aria-expanded={historyPos !== null}
-            title="浏览历史"
+            tooltip={historyPos ? "关闭浏览历史" : "浏览历史"}
             onClick={toggleHistoryPopover}
           >
             <Clock size={14} />
-          </button>
+          </PocketIconButton>
 
           {!collapsedStages.has("devtools") ? (
             <PocketIconButton
@@ -3709,18 +3710,19 @@ export function AiBrowserTabPane({
             </PocketIconButton>
           ) : null}
 
-          <button
+          <PocketIconButton
             ref={moreBtnRef}
-            type="button"
-            className={`pk-icon-btn sm aib-icon-btn${morePos ? " active" : ""}`}
+            size="sm"
+            className="aib-icon-btn"
+            active={morePos !== null}
             aria-label="更多浏览器操作"
             aria-haspopup="menu"
             aria-expanded={morePos !== null}
-            title="更多操作"
+            tooltip={morePos ? "关闭更多操作" : "更多操作"}
             onClick={toggleMoreMenu}
           >
             <MoreHorizontal size={15} />
-          </button>
+          </PocketIconButton>
         </div>
       </div>
 

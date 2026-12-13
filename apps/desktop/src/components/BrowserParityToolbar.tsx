@@ -416,17 +416,18 @@ export function BrowserParityToolbar({
           </PocketIconButton>
         ) : null}
 
-        <button
+        <PocketIconButton
           ref={historyBtnRef}
-          type="button"
-          className={`pk-icon-btn sm bp-icon-btn${historyOpen ? " active" : ""}`}
+          size="sm"
+          className="bp-icon-btn"
+          active={historyOpen}
           aria-label="浏览历史"
           aria-expanded={historyOpen}
-          title="浏览历史"
+          tooltip={historyOpen ? "关闭浏览历史" : "浏览历史"}
           onClick={onToggleHistory}
         >
           <Clock size={14} />
-        </button>
+        </PocketIconButton>
 
         {!collapsedStages.has("devtools") ? (
           <PocketIconButton
@@ -459,18 +460,19 @@ export function BrowserParityToolbar({
           </PocketIconButton>
         ) : null}
 
-        <button
+        <PocketIconButton
           ref={moreBtnRef}
-          type="button"
-          className={`pk-icon-btn sm bp-icon-btn${moreOpen ? " active" : ""}`}
+          size="sm"
+          className="bp-icon-btn"
+          active={moreOpen}
           aria-label="更多浏览器操作"
           aria-haspopup="menu"
           aria-expanded={moreOpen}
-          title="更多操作"
+          tooltip={moreOpen ? "关闭更多操作" : "更多操作"}
           onClick={onToggleMore}
         >
           <MoreHorizontal size={15} />
-        </button>
+        </PocketIconButton>
       </div>
     </div>
   );

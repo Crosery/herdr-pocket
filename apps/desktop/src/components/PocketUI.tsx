@@ -7,6 +7,7 @@ import {
   useMemo,
   useState,
   type ButtonHTMLAttributes,
+  type ComponentPropsWithRef,
   type CSSProperties,
   type ErrorInfo,
   type InputHTMLAttributes,
@@ -103,7 +104,7 @@ export function PocketIconButton({
   className = "",
   children,
   ...rest
-}: ButtonHTMLAttributes<HTMLButtonElement> & {
+}: ComponentPropsWithRef<"button"> & {
   tooltip?: string;
   size?: "sm" | "md";
   active?: boolean;
@@ -118,17 +119,25 @@ export function PocketIconButton({
       {children}
     </button>
   );
-  if (!tooltip) return btn;
+  return tooltip ? <PocketTooltip label={tooltip}>{btn}</PocketTooltip> : btn;
+}
+
+/** Keep the original trigger in its layout; the hint escapes clipped split panes. */
+export function PocketTooltip({ label, children }: { label: string; children: ReactNode }) {
   return (
-    <Tooltip.Root>
-      <Tooltip.Trigger asChild>{btn}</Tooltip.Trigger>
+    <Tooltip.Root disableHoverableContent>
+      <Tooltip.Trigger asChild>{children}</Tooltip.Trigger>
       <Tooltip.Portal>
-        <Tooltip.Content className="pk-tooltip" sideOffset={6}>
-          {tooltip}
+        <Tooltip.Content className="pk-tooltip" sideOffset={6} collisionPadding={8} hideWhenDetached>
+          {label}
         </Tooltip.Content>
       </Tooltip.Portal>
     </Tooltip.Root>
   );
+}
+
+export function PocketHintButton({ tooltip, ...props }: Omit<ButtonHTMLAttributes<HTMLButtonElement>, "title"> & { tooltip: string }) {
+  return <PocketTooltip label={tooltip}><button type="button" {...props} /></PocketTooltip>;
 }
 
 export function PocketCard({
