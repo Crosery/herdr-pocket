@@ -59,13 +59,26 @@ export interface EnrolledVoiceprint {
   lowest: number;
 }
 
+export interface PocketRtcEvent {
+  id: string;
+  kind: "local" | "candidate" | "complete" | "text" | "binary" | "sent" | "closed";
+  data: string;
+}
+
 /**
- * Native side: voice call audio, alerts as notifications, in-app updates, picking pictures.
- * Android (Kotlin) has all of it. iOS (Swift) has voice, pictures and notifications while
+ * Native side: voice call audio, alerts as notifications, in-app updates, picking pictures and WebRTC.
+ * Android (Kotlin) has all of it. iOS (Swift) has WebRTC, voice, pictures and notifications while
  * the app is open; it has no background alert service (`notifierState().background` false),
  * no battery exemption and no in-app install (`canInstallUpdates()` false, no download/install).
  */
 interface PocketNativeModule {
+  /** Data-only RTC. All operations are queued on the native networking worker. */
+  rtcOpen?(id: string, urls: string[], rpc: string, portal: string): void;
+  rtcAnswer?(id: string, sdp: string): void;
+  rtcSend?(id: string, text: string): void;
+  rtcClose?(id: string): void;
+  rtcConsumed?(id: string, count: number): void;
+  addListener(event: "onRtc", fn: (event: PocketRtcEvent) => void): EventSubscription;
   readonly supportsHtmlPreview?: boolean;
   startCall(server: string, token: string): void;
   hangup(): void;

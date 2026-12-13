@@ -14,6 +14,7 @@ import expo.modules.kotlin.modules.Module
 import expo.modules.kotlin.modules.ModuleDefinition
 
 class PocketNativeModule : Module() {
+  private val rtc = PocketRtc()
   private val context: Context
     get() = requireNotNull(appContext.reactContext) { "React context is not ready" }
 
@@ -28,6 +29,7 @@ class PocketNativeModule : Module() {
     }
 
     Events(
+      "onRtc",
       "onCall",
       "onCallEvent",
       "onLevel",
@@ -45,7 +47,16 @@ class PocketNativeModule : Module() {
 
     OnDestroy {
       PocketBus.listener = null
+      rtc.destroy()
     }
+
+    Function("rtcOpen") { id: String, urls: List<String>, rpc: String, portal: String ->
+      rtc.open(context, id, urls, rpc, portal)
+    }
+    Function("rtcAnswer") { id: String, sdp: String -> rtc.answer(id, sdp) }
+    Function("rtcSend") { id: String, text: String -> rtc.send(id, text) }
+    Function("rtcConsumed") { id: String, count: Int -> rtc.consumed(id, count) }
+    Function("rtcClose") { id: String -> rtc.close(id) }
 
     /** Starts a voice call (needs RECORD_AUDIO granted first). */
     Function("startCall") { server: String, token: String ->

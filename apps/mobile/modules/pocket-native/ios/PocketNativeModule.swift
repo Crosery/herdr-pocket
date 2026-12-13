@@ -11,6 +11,7 @@ import UserNotifications
  * (canInstallUpdates is false; downloadUpdate / installUpdate are absent).
  */
 public class PocketNativeModule: Module {
+  private let rtc = PocketRtc()
   public func definition() -> ModuleDefinition {
     Name("PocketNative")
 
@@ -21,6 +22,7 @@ public class PocketNativeModule: Module {
     }
 
     Events(
+      "onRtc",
       "onCall",
       "onCallEvent",
       "onLevel",
@@ -38,7 +40,16 @@ public class PocketNativeModule: Module {
 
     OnDestroy {
       PocketBus.listener = nil
+      self.rtc.destroy()
     }
+
+    Function("rtcOpen") { (id: String, urls: [String], rpc: String, portal: String) in
+      self.rtc.open(id, urls: urls, rpc: rpc, portal: portal)
+    }
+    Function("rtcAnswer") { (id: String, sdp: String) in self.rtc.answer(id, sdp: sdp) }
+    Function("rtcSend") { (id: String, text: String) in self.rtc.send(id, text: text) }
+    Function("rtcConsumed") { (id: String, count: Int) in self.rtc.consumed(id, count: count) }
+    Function("rtcClose") { (id: String) in self.rtc.close(id) }
 
     /// Starts a voice call (needs the microphone allowed first: requestMicrophone).
     Function("startCall") { (server: String, token: String) in

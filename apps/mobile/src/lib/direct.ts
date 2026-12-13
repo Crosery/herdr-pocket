@@ -1,11 +1,12 @@
 /**
  * A direct link to one computer: the same calls and streams as through the relay, but straight to the
- * computer when the phone can reach it (same Wi-Fi, or a VPN such as Tailscale on both). The relay
- * hands out a single-use ticket and key (`direct.offer`); every frame is sealed with it
- * (ChaCha20-Poly1305, see the protocol's DirectCipher). Whatever fails here falls back to the relay.
+ * computer on the same network, via a VPN, or via a WebRTC DataChannel. LAN sockets use
+ * a one-use direct.offer key and DirectCipher. WebRTC uses relay-authenticated SDP and DTLS.
  */
 import { chacha20poly1305 } from "@noble/ciphers/chacha.js";
-import { DIRECT_FROM_PHONE, DIRECT_PATH, DirectCipher, type DirectAead, type DirectOffer, type RpcError, type RpcMethod, type StreamKind } from "@herdr-pocket/protocol";
+import { DIRECT_FROM_PHONE, DIRECT_PATH, DirectCipher, type DirectAead, type DirectOffer, type RpcError, type RpcMethod, type StreamKind, type TransportTraffic } from "@herdr-pocket/protocol";
+
+import type { MobileRtc } from "./mobileRtc";
 
 const aead: DirectAead = {
   seal: (key, nonce, plain) => chacha20poly1305(key, nonce).encrypt(plain),
@@ -49,6 +50,9 @@ const DIAL_MS = 2500;
 /** Pings keep a link honest: 2 missed checks drop a dead link cleanly without background-wake false drops. */
 const PING_EVERY_MS = 20_000;
 const PONG_WAIT_MS = 10_000;
+// Match desktop's WebRTC response budget. While a stream is visible, also probe once per
+// budget so a silent UDP loss cannot strand a terminal until native ICE times out.
+const ACTIVE_RTC_PROBE_MS = 2_500;
 const MISSED_PONG_LIMIT = 2;
 const TIMEOUT_EVICT_LIMIT = 2;
 /** Wall-clock timer overrun threshold indicating OS lockscreen/background timer suspension (matches Desktop direct.ts). */
@@ -105,6 +109,7 @@ export class DirectError extends Error {
 type Frame = { type: string; id?: string; result?: unknown; error?: RpcError; device?: string; t?: number; event?: unknown };
 
 export interface DirectHandlers {
+  traffic?: TransportTraffic;
   /** A stream frame (`stream_open` / `stream_event`) for a stream this link carries. */
   onStream: (frame: Frame) => void;
   /** The link is gone (closed, dead, replaced). Called once. */
@@ -116,15 +121,19 @@ export class DirectLink {
   /** The address that answered first. */
   readonly addr: string;
   readonly port: number;
-  private ws: WebSocket;
-  private cipher: DirectCipher;
+  private readonly ws?: WebSocket;
+  private readonly cipher?: DirectCipher;
+  private readonly rtc?: MobileRtc;
+  readonly kind: ReturnType<typeof classifyDirectAddr>["kind"] | "webrtc-p2p";
   private handlers: DirectHandlers;
   private pending = new Map<
     string,
     { resolve: (v: unknown) => void; reject: (e: Error) => void; timer: ReturnType<typeof setTimeout>; wakeExtended?: boolean }
   >();
   private seq = 0;
-  private pingTimer: ReturnType<typeof setInterval>;
+  private pingTimer?: ReturnType<typeof setInterval>;
+  private readonly rtcStreams = new Map<string, number>();
+  private suspended = false;
   private initPingTimer: ReturnType<typeof setTimeout> | null = null;
   private pongTimer: ReturnType<typeof setTimeout> | null = null;
   private lastBidirectionalRxAt = Date.now();
@@ -134,14 +143,32 @@ export class DirectLink {
   private consecutiveTimeouts = 0;
   private closed = false;
 
-  private constructor(to: string, addr: string, port: number, ws: WebSocket, cipher: DirectCipher, handlers: DirectHandlers) {
+  private constructor(to: string, handlers: DirectHandlers, transport: {addr: string; port: number; ws: WebSocket; cipher: DirectCipher} | {rtc: MobileRtc}) {
     this.to = to;
+    this.handlers = handlers;
+    this.restartPing();
+    this.initPingTimer = setTimeout(() => {
+      this.initPingTimer = null;
+      this.ping();
+    }, 60);
+    if ("rtc" in transport) {
+      this.kind = "webrtc-p2p";
+      this.addr = "WebRTC";
+      this.port = 0;
+      this.rtc = transport.rtc;
+      this.rtc.onFrame = frame => this.onFrame(frame);
+      this.rtc.onClose = () => this.close();
+      return;
+    }
+    const {addr, port, ws, cipher} = transport;
+    this.kind = classifyDirectAddr(addr).kind;
     this.addr = addr;
     this.port = port;
     this.ws = ws;
     this.cipher = cipher;
-    this.handlers = handlers;
     ws.onmessage = (ev) => {
+      if (!this.cipher || this.closed) return;
+      handlers.traffic?.add(this.kind, "rx", ev.data);
       if (typeof ev.data === "string" || !ev.data) return this.close();
       const bytes =
         ev.data instanceof Uint8Array
@@ -168,11 +195,14 @@ export class DirectLink {
     };
     ws.onclose = () => this.close();
     ws.onerror = () => this.close();
-    this.pingTimer = setInterval(() => this.ping(), PING_EVERY_MS);
-    this.initPingTimer = setTimeout(() => {
-      this.initPingTimer = null;
-      this.ping();
-    }, 60);
+  }
+
+  static fromRtc(to: string, rtc: MobileRtc, handlers: DirectHandlers) {
+    if (!rtc.open) {
+      rtc.close();
+      throw new DirectError("offline", "WebRTC 已断开");
+    }
+    return new DirectLink(to, handlers, {rtc});
   }
 
   getRttMs(): number | null {
@@ -187,7 +217,7 @@ export class DirectLink {
    * Tries every offered address at once; the first that opens and proves it holds the key wins. Rejects
    * when none does in time (the phone is on another network, a firewall is in the way).
    */
-  static open(to: string, offer: DirectOffer, handlers: DirectHandlers): Promise<DirectLink> {
+  static open(to: string, offer: DirectOffer, handlers: DirectHandlers, signal?: AbortSignal): Promise<DirectLink> {
     const key = fromBase64(offer.key);
     return new Promise((resolve, reject) => {
       let left = offer.addrs.length;
@@ -202,16 +232,23 @@ export class DirectLink {
         }
       };
       if (!left) return reject(new DirectError("offline", "这台电脑没有可用的地址"));
-      const timer = setTimeout(() => {
-        if (done) return;
-        done = true;
-        for (const w of tries) closeSilently(w);
-        reject(new DirectError("timeout", "直连没有接通"));
-      }, DIAL_MS);
-      const give = (why: string) => {
-        if (--left > 0 || done) return;
+      const finish = () => {
         done = true;
         clearTimeout(timer);
+        signal?.removeEventListener("abort", cancel);
+      };
+      const cancel = () => {
+        if (done) return;
+        finish();
+        for (const w of tries) closeSilently(w);
+        reject(new DirectError("timeout", "直连没有接通"));
+      };
+      const timer = setTimeout(cancel, DIAL_MS);
+      if (signal?.aborted) return cancel();
+      signal?.addEventListener("abort", cancel, {once: true});
+      const give = (why: string) => {
+        if (--left > 0 || done) return;
+        finish();
         reject(new DirectError("offline", why));
       };
       for (const addr of offer.addrs) {
@@ -231,9 +268,12 @@ export class DirectLink {
         const fail = (why: string) => {
           if (failed) return;
           failed = true;
+          closeSilently(ws);
           give(why);
         };
         ws.onmessage = (ev) => {
+          if (done || failed) return;
+          handlers.traffic?.add(classifyDirectAddr(addr).kind, "rx", ev.data);
           let f: Frame | null = null;
           try {
             const text =
@@ -242,15 +282,17 @@ export class DirectLink {
           } catch {
             f = null;
           }
-          // Only the computer the ticket came from can seal this greeting.
-          if (!f || f.type !== "welcome" || f.device !== to || done) {
-            closeSilently(ws);
-            return fail("对方不是这台电脑");
+          // Only the key holder can seal this greeting. A proven identity mismatch must
+          // stop the entire dial, even if another address or ICE would otherwise succeed.
+          if (f?.type === "welcome" && f.device !== to) {
+            finish();
+            for (const w of tries) closeSilently(w);
+            return reject(new DirectError("forbidden", "对方不是这台电脑"));
           }
-          done = true;
-          clearTimeout(timer);
+          if (f?.type !== "welcome") return fail("对方不是这台电脑");
+          finish();
           for (const w of tries) if (w !== ws) closeSilently(w);
-          resolve(new DirectLink(to, addr, offer.port, ws, cipher, handlers));
+          resolve(new DirectLink(to, handlers, {addr, port: offer.port, ws, cipher}));
         };
         ws.onerror = () => fail("连不上");
         ws.onclose = () => fail("连不上");
@@ -259,11 +301,19 @@ export class DirectLink {
   }
 
   get open(): boolean {
-    return !this.closed && this.ws.readyState === WebSocket.OPEN;
+    return !this.closed && (this.rtc ? this.rtc.open : this.ws?.readyState === WebSocket.OPEN);
   }
 
-  private sendFrame(frame: object, closeOnThrow = true): "sent" | "not_open" | "encode_error" | "send_error" {
+  private sendFrame(frame: object, closeOnThrow = true): "sent" | "not_open" | "encode_error" | "send_error" | "partial" | "busy" {
     if (!this.open) return "not_open";
+    if (this.rtc) {
+      let json: string;
+      try { json = JSON.stringify(frame); } catch { return "encode_error"; }
+      const status = this.rtc.send(json);
+      if (status !== "sent" && status !== "busy" && closeOnThrow) this.close();
+      return status;
+    }
+    if (!this.ws || !this.cipher) return "not_open";
     let payload: ArrayBuffer;
     try {
       const sealed = this.cipher.seal(JSON.stringify(frame));
@@ -273,6 +323,7 @@ export class DirectLink {
     }
     try {
       this.ws.send(payload);
+      this.handlers.traffic?.add(this.kind, "tx", payload);
       return "sent";
     } catch {
       if (closeOnThrow) this.close();
@@ -313,7 +364,32 @@ export class DirectLink {
       if (echoedT > 0) {
         this.rttMs = Math.max(1, Math.min(9999, now - echoedT));
       }
-    } else if (f.type === "stream_open" || f.type === "stream_event") this.handlers.onStream(f);
+    } else if (f.type === "stream_open" || f.type === "stream_event") {
+      if (this.rtc) {
+        if (!f.id || !this.rtcStreams.has(f.id)) return;
+        const event = f.event as {kind?:string;seq?:number} | undefined;
+        if (event?.kind === "portal_frame" && typeof event.seq === "number") {
+          if (event.seq <= this.rtcStreams.get(f.id)!) return;
+          this.rtcStreams.set(f.id, event.seq);
+        }
+        if (f.type === "stream_open" && f.error) this.forgetStream(f.id);
+      }
+      this.handlers.onStream(f);
+    }
+  }
+
+  private restartPing() {
+    clearInterval(this.pingTimer);
+    if (this.suspended || this.closed) return;
+    this.pingTimer = setInterval(() => this.ping(), this.rtcStreams.size ? ACTIVE_RTC_PROBE_MS : PING_EVERY_MS);
+  }
+
+  setSuspended(value: boolean) {
+    if (this.suspended === value || this.closed) return;
+    this.suspended = value;
+    this.clearPongWait();
+    this.restartPing();
+    if (!value) this.ping();
   }
 
   clearPongWait() {
@@ -325,13 +401,14 @@ export class DirectLink {
   }
 
   ping() {
+    if (this.suspended || this.closed || this.pongTimer) return;
     const now = Date.now();
     this.lastPingSentAt = now;
-    if (!this.send({ type: "ping", t: now }) || this.pongTimer) return;
+    const wait = this.rtcStreams.size ? ACTIVE_RTC_PROBE_MS : PONG_WAIT_MS;
     this.pongTimer = setTimeout(() => {
       this.pongTimer = null;
       if (this.closed) return;
-      if (Date.now() - this.lastBidirectionalRxAt < PONG_WAIT_MS) {
+      if (Date.now() - this.lastBidirectionalRxAt < wait) {
         this.missedPongs = 0;
         return;
       }
@@ -341,7 +418,8 @@ export class DirectLink {
         return;
       }
       this.close();
-    }, PONG_WAIT_MS);
+    }, wait);
+    if (!this.send({ type: "ping", t: now })) this.clearPongWait();
   }
 
   call(method: RpcMethod, params: unknown, timeoutMs: number): Promise<unknown> {
@@ -392,8 +470,8 @@ export class DirectLink {
           clearTimeout(entry.timer);
         }
         const msg = status === "encode_error" ? "直连消息编码失败" : "直连断开了";
-        reject(new DirectError("offline", msg, false));
-        if (status === "send_error") {
+        reject(new DirectError("offline", msg, status === "partial"));
+        if (status === "send_error" || status === "partial") {
           this.close();
         }
       }
@@ -401,11 +479,29 @@ export class DirectLink {
   }
 
   subscribe(id: string, stream: StreamKind, params: unknown): boolean {
-    return this.send({ type: "stream_subscribe", id, to: this.to, stream, params });
+    if (this.rtc && stream === "portal" && params && typeof params === "object") {
+      params = { ...params, binaryFrames: true };
+    }
+    if (this.rtc) {
+      this.rtcStreams.set(id, -1);
+      if (this.rtcStreams.size === 1) {
+        this.clearPongWait();
+        this.restartPing();
+      }
+    }
+    const sent = this.send({ type: "stream_subscribe", id, to: this.to, stream, params });
+    if (!sent) this.forgetStream(id);
+    return sent;
+  }
+
+  private forgetStream(id: string) {
+    if (this.rtcStreams.delete(id) && !this.rtcStreams.size) this.restartPing();
   }
 
   unsubscribe(id: string): void {
-    this.send({ type: "stream_unsubscribe", id, to: this.to });
+    this.forgetStream(id);
+    // If the host cannot be told to release the stream, tear it down with its peer.
+    if (this.sendFrame({ type: "stream_unsubscribe", id, to: this.to }) === "busy") this.close();
   }
 
   close() {
@@ -425,11 +521,11 @@ export class DirectLink {
       p.reject(new DirectError("offline", "直连断开了", true));
     }
     this.pending.clear();
-    this.ws.onopen = this.ws.onmessage = this.ws.onerror = this.ws.onclose = null;
-    try {
-      this.ws.close();
-    } catch {
-      /* already closed */
+    this.rtcStreams.clear();
+    this.rtc?.close();
+    if (this.ws) {
+      this.ws.onopen = this.ws.onmessage = this.ws.onerror = this.ws.onclose = null;
+      try { this.ws.close(); } catch { /* already closed */ }
     }
     this.handlers.onClose(this);
   }

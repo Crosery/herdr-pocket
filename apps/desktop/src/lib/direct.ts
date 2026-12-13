@@ -6,7 +6,8 @@ import {
   DirectCipher,
   SAFE_IDEMPOTENT_READ_RPCS,
   WEBRTC_BIN_CHUNK_BYTES,
-  WEBRTC_CHUNK_CHARS,
+  splitWebRtcRpcPayload,
+  mergeWebRtcCandidates,
   WEBRTC_GET_CHANNEL,
   WEBRTC_PORTAL_CHANNEL,
   WEBRTC_PUT_CHANNEL,
@@ -526,7 +527,6 @@ const WEBRTC_STATS_INIT_MS = 600;
 const WEBRTC_STATS_POLL_MS = 1_500;
 const PUT_OPEN_TIMEOUT_MS = 8_000;
 const PUT_IDLE_TIMEOUT_MS = 20_000;
-const RPC_MAX_UTF8_BYTES = 44 * 1024;
 const RPC_MAX_PARTIAL_BYTES = 32 * 1024 * 1024;
 /** Maximum concurrent incomplete WebRTC `__chunk` assemblies kept in memory. */
 export const MAX_WEBRTC_PARTIALS = 64;
@@ -536,106 +536,7 @@ const WEBRTC_PARTIAL_TTL_MS = 30_000;
 const DC_HIGH_WATER = 512 * 1024;
 const DC_LOW_WATER = 256 * 1024;
 
-const utf8Encoder = typeof TextEncoder !== "undefined" ? new TextEncoder() : null;
-
-function utf8ByteLength(str: string): number {
-  if (utf8Encoder) return utf8Encoder.encode(str).byteLength;
-  if (typeof Buffer !== "undefined") return Buffer.byteLength(str, "utf8");
-  return str.length * 3;
-}
-
-/** Splits an outbound JSON string into SCTP-safe chunks bounded by both chars and UTF-8 bytes. */
-export function splitWebRtcRpcPayload(
-  json: string,
-  maxChars = WEBRTC_CHUNK_CHARS,
-  maxBytes = RPC_MAX_UTF8_BYTES,
-): string[] {
-  const charCap = Math.max(1, Math.floor(maxChars));
-  const byteCap = Math.max(1, Math.floor(maxBytes));
-  if (json.length <= charCap && utf8ByteLength(json) <= byteCap) {
-    return [json];
-  }
-  const parts: string[] = [];
-  let start = 0;
-  while (start < json.length) {
-    const limit = Math.min(json.length, start + charCap);
-    let end = start;
-    let bytes = 0;
-    while (end < limit) {
-      const code = json.charCodeAt(end);
-      let step = 1;
-      let charBytes: number;
-      if (code < 0x80) {
-        charBytes = 1;
-      } else if (code < 0x800) {
-        charBytes = 2;
-      } else if (
-        code >= 0xd800 &&
-        code <= 0xdbff &&
-        end + 1 < json.length &&
-        json.charCodeAt(end + 1) >= 0xdc00 &&
-        json.charCodeAt(end + 1) <= 0xdfff
-      ) {
-        if (end + 2 > limit && end > start) break;
-        step = 2;
-        charBytes = 4;
-      } else {
-        charBytes = 3;
-      }
-      if (bytes + charBytes > byteCap && end > start) break;
-      bytes += charBytes;
-      end += step;
-    }
-    parts.push(json.slice(start, end));
-    start = end;
-  }
-  return parts;
-}
-
-/** Merges gathered `a=candidate:...` lines into SDP (critical on iOS/macOS WebKit) and filters virtual/TUN IPs. */
-export function mergeWebRtcCandidates(sdp: string, gathered: string[]): string {
-  const eol = sdp.includes("\r\n") ? "\r\n" : "\n";
-  const lines = sdp.split(/\r?\n/);
-  const seen = new Set<string>();
-  const kept: string[] = [];
-  let eocIndex = -1;
-
-  const isVirtualCand = (line: string) => {
-    const m = /^a=candidate:\S+\s+\d+\s+\S+\s+\d+\s+(\S+)\s+\d+/.exec(line);
-    const ip = m?.[1] ?? "";
-    return ip.startsWith("198.18.") || ip.startsWith("198.19.") || ip.startsWith("169.254.");
-  };
-
-  for (const line of lines) {
-    if (line.startsWith("a=candidate:")) {
-      if (isVirtualCand(line)) continue;
-      seen.add(line);
-    }
-    if (line === "a=end-of-candidates" && eocIndex < 0) {
-      eocIndex = kept.length;
-    }
-    kept.push(line);
-  }
-
-  const additions: string[] = [];
-  for (const raw of gathered) {
-    const line = raw.startsWith("a=") ? raw : `a=${raw}`;
-    if (!line.startsWith("a=candidate:") || isVirtualCand(line) || seen.has(line)) continue;
-    seen.add(line);
-    additions.push(line);
-  }
-
-  if (additions.length > 0) {
-    if (eocIndex >= 0) {
-      kept.splice(eocIndex, 0, ...additions);
-    } else {
-      const trailingEmpty = kept.length > 0 && kept[kept.length - 1] === "";
-      if (trailingEmpty) kept.splice(kept.length - 1, 0, ...additions);
-      else kept.push(...additions);
-    }
-  }
-  return kept.join(eol);
-}
+export { splitWebRtcRpcPayload, mergeWebRtcCandidates };
 
 function isPageHidden(): boolean {
   return typeof document !== "undefined" && document.visibilityState === "hidden";
