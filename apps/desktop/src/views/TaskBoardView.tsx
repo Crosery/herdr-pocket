@@ -37,7 +37,19 @@ import {
   type TaskPriority,
   type TaskStatus,
 } from "../lib/taskBoardStore";
-import { deriveBoardSyncBanner, deriveTaskTraceSyncState } from "../lib/taskSyncUi";
+import {
+  adoptRemoteFieldInDraft,
+  computeDetailSavePlan,
+  createDetailDraft,
+  deriveBoardSyncBanner,
+  deriveTaskTraceSyncState,
+  editDetailDraftField,
+  findTaskConflictKey,
+  parseConflictKey,
+  reconcileDetailDraftOnRemoteUpdate,
+  type DetailDraftState,
+  type DetailEditableField,
+} from "../lib/taskSyncUi";
 import { isMockServer } from "../lib/mock";
 import { liveStore, settingsStore } from "../lib/store";
 import { openAgentTab } from "../shell/shellStore";
@@ -109,13 +121,16 @@ export const TaskBoardView = memo(function TaskBoardView() {
     if (keys.length === 0) return [];
     const taskMap = new Map(tasks.map((t) => [t.id, t]));
     const sourceMap = new Map((sources ?? []).map((s) => [s.id, s]));
-    return keys.map((key) => {
-      const task = taskMap.get(key);
-      const source = sourceMap.get(key);
+    return keys.map((rawKey) => {
+      const parsed = parseConflictKey(rawKey);
+      const task = parsed.kind === "source" ? undefined : taskMap.get(parsed.id);
+      const source = parsed.kind === "task" ? undefined : sourceMap.get(parsed.id);
+      const resolvedKind = task ? ("task" as const) : source ? ("source" as const) : parsed.kind;
       return {
-        key,
-        kind: task ? ("task" as const) : source ? ("source" as const) : ("record" as const),
-        label: task?.title || source?.name || key,
+        rawKey,
+        id: parsed.id,
+        kind: resolvedKind,
+        label: task?.title || source?.name || parsed.id,
       };
     });
   }, [sync?.conflicts, tasks, sources]);
@@ -157,15 +172,13 @@ export const TaskBoardView = memo(function TaskBoardView() {
   const [quickTitle, setQuickTitle] = useState("");
   const [inlineDraftByCol, setInlineDraftByCol] = useState<Record<string, string>>({});
 
-  // Centered Task Detail Modal state
+  // Centered Task Detail Modal state (tracks per-field dirty flags + base snapshot to prevent clobbering concurrent remote updates)
   const [detailTaskId, setDetailTaskId] = useState<string | null>(null);
   const detailTask = useMemo(
     () => (detailTaskId ? tasks.find((t) => t.id === detailTaskId) ?? null : null),
     [detailTaskId, tasks],
   );
-  const [editGoal, setEditGoal] = useState("");
-  const [editNotes, setEditNotes] = useState("");
-  const [editResult, setEditResult] = useState("");
+  const [detailDraft, setDetailDraft] = useState<DetailDraftState | null>(null);
   const [dispatchAgentKey, setDispatchAgentKey] = useState("");
   const [dispatchBusy, setDispatchBusy] = useState(false);
   const [showAllTraceMsgs, setShowAllTraceMsgs] = useState(false);
@@ -180,10 +193,19 @@ export const TaskBoardView = memo(function TaskBoardView() {
   const [newAssigneeKey, setNewAssigneeKey] = useState("");
 
   useEffect(() => {
+    if (!detailTask) {
+      setDetailDraft(null);
+      return;
+    }
+    setDetailDraft((prev) =>
+      prev && prev.taskId === detailTask.id
+        ? reconcileDetailDraftOnRemoteUpdate(prev, detailTask)
+        : createDetailDraft(detailTask),
+    );
+  }, [detailTask]);
+
+  useEffect(() => {
     if (!detailTask) return;
-    setEditGoal(detailTask.goal ?? "");
-    setEditNotes(detailTask.notes ?? "");
-    setEditResult(detailTask.trace?.executionResult ?? "");
     setDispatchAgentKey(detailTask.assigneeAgentKey || "");
     setShowAllTraceMsgs(false);
   }, [detailTask?.id]);
@@ -291,16 +313,41 @@ export const TaskBoardView = memo(function TaskBoardView() {
     setNewAssigneeKey("");
   };
 
-  const handleSaveDetailEdits = () => {
+  const handleDetailFieldChange = (field: DetailEditableField, value: string) => {
     if (!detailTask) return;
-    updateTaskCard(detailTask.id, {
-      goal: editGoal.trim() || undefined,
-      notes: editNotes.trim() || undefined,
+    setDetailDraft((prev) => {
+      const base = prev && prev.taskId === detailTask.id ? prev : createDetailDraft(detailTask);
+      return editDetailDraftField(base, field, value);
     });
-    if (editResult.trim() !== (detailTask.trace?.executionResult ?? "")) {
-      recordTaskExecutionResult(detailTask.id, editResult.trim());
+  };
+
+  const handleSaveDetailEdits = (forceOverwrite = false) => {
+    if (!detailTask || !detailDraft) return;
+    const plan = computeDetailSavePlan(detailDraft, detailTask, { forceOverwrite });
+    if (plan.blockedByConcurrentFields.length > 0) {
+      setDetailDraft((prev) => (prev ? reconcileDetailDraftOnRemoteUpdate(prev, detailTask) : prev));
+      const names = plan.blockedByConcurrentFields
+        .map((f) => (f === "goal" ? "完成目标" : f === "notes" ? "详细说明" : "AI 执行结果"))
+        .join("、");
+      toast(`「${names}」已被另一设备更新，请先选择采用云端值或确认覆盖保存`, true);
+      return;
     }
-    toast("任务详情与记录已保存");
+    if (!plan.hasCardPatch && plan.executionResultUpdate === undefined) {
+      toast("没有需要保存的本地修改");
+      return;
+    }
+    let updated: TaskCard | null = detailTask;
+    if (plan.hasCardPatch) {
+      updated = updateTaskCard(detailTask.id, plan.cardPatch) ?? updated;
+    }
+    if (plan.executionResultUpdate !== undefined) {
+      updated = recordTaskExecutionResult(detailTask.id, plan.executionResultUpdate) ?? updated;
+    }
+    const latestTask = taskBoardStore.get().tasks.find((t) => t.id === detailTask.id) ?? updated;
+    if (latestTask) {
+      setDetailDraft(createDetailDraft(latestTask));
+    }
+    toast("任务修改已保存");
   };
 
   const handleDispatchFromDetail = async () => {
@@ -528,23 +575,23 @@ export const TaskBoardView = memo(function TaskBoardView() {
           </div>
           <div className="tb-sync-conflict-list">
             {conflictItems.map((item) => (
-              <div key={item.key} className="tb-sync-conflict-row" data-conflict-key={item.key}>
+              <div key={item.rawKey} className="tb-sync-conflict-row" data-conflict-key={item.rawKey}>
                 <span className="truncate">
                   {item.kind === "source" ? "来源 · " : ""}
                   {item.label}
                 </span>
                 <div className="tb-sync-conflict-actions">
                   {item.kind === "task" ? (
-                    <PocketButton size="sm" variant="ghost" onClick={() => setDetailTaskId(item.key)}>
+                    <PocketButton size="sm" variant="ghost" onClick={() => setDetailTaskId(item.id)}>
                       查看
                     </PocketButton>
                   ) : null}
                   <PocketButton
                     size="sm"
                     variant="soft"
-                    data-testid={`task-conflict-local-${item.key}`}
+                    data-testid={`task-conflict-local-${item.rawKey}`}
                     onClick={() => {
-                      resolveBoardConflict(item.key, "local");
+                      resolveBoardConflict(item.rawKey, "local");
                       toast("已保留本机版本并重新提交同步");
                     }}
                   >
@@ -553,9 +600,9 @@ export const TaskBoardView = memo(function TaskBoardView() {
                   <PocketButton
                     size="sm"
                     variant="primary"
-                    data-testid={`task-conflict-remote-${item.key}`}
+                    data-testid={`task-conflict-remote-${item.rawKey}`}
                     onClick={() => {
-                      resolveBoardConflict(item.key, "remote");
+                      resolveBoardConflict(item.rawKey, "remote");
                       toast("已采用云端版本");
                     }}
                   >
@@ -772,6 +819,35 @@ export const TaskBoardView = memo(function TaskBoardView() {
           const snap = detailTask.trace?.sessionSnapshot;
           const traceMessages = detailTask.trace?.messages ?? [];
           const traceUi = deriveTaskTraceSyncState({ task: detailTask, sync, isDemo });
+          const activeConflictKey = findTaskConflictKey(detailTask.id, sync?.conflicts);
+          const activeDraft =
+            detailDraft && detailDraft.taskId === detailTask.id ? detailDraft : createDetailDraft(detailTask);
+          const concurrentFields = (["goal", "notes", "executionResult"] as DetailEditableField[]).filter(
+            (f) => activeDraft.remoteChanged[f] !== null,
+          );
+          const renderFieldRemoteHint = (field: DetailEditableField) => {
+            const remoteVal = activeDraft.remoteChanged[field];
+            if (remoteVal === null) return null;
+            return (
+              <div className="tb-field-remote-warn" data-testid={`task-field-remote-warn-${field}`}>
+                <span className="truncate">
+                  另一设备已更新为：{remoteVal ? `「${remoteVal}」` : "（已清空）"}
+                </span>
+                <button
+                  type="button"
+                  className="tb-trace-retry-link"
+                  data-testid={`task-field-adopt-remote-${field}`}
+                  onClick={() =>
+                    setDetailDraft((prev) =>
+                      prev ? adoptRemoteFieldInDraft(prev, field, detailTask) : createDetailDraft(detailTask),
+                    )
+                  }
+                >
+                  采用云端值
+                </button>
+              </div>
+            );
+          };
           return (
             <div className="tb-detail-modal" data-testid="task-detail-modal">
               <div className="tb-detail-controls">
@@ -814,20 +890,22 @@ export const TaskBoardView = memo(function TaskBoardView() {
               <div className="tb-field">
                 <span>完成目标</span>
                 <PocketInput
-                  value={editGoal}
-                  onChange={(e) => setEditGoal(e.target.value)}
+                  value={activeDraft.values.goal}
+                  onChange={(e) => handleDetailFieldChange("goal", e.target.value)}
                   placeholder="明确这项任务做到什么程度算完成…"
                 />
+                {renderFieldRemoteHint("goal")}
               </div>
 
               <div className="tb-field">
                 <span>详细说明</span>
                 <PocketTextarea
                   rows={3}
-                  value={editNotes}
-                  onChange={(e) => setEditNotes(e.target.value)}
+                  value={activeDraft.values.notes}
+                  onChange={(e) => handleDetailFieldChange("notes", e.target.value)}
                   placeholder="补充背景、约束条件或参考链接…"
                 />
+                {renderFieldRemoteHint("notes")}
               </div>
 
               {/* Execution Result & Session Traceability (honest server-receipt status) */}
@@ -864,15 +942,16 @@ export const TaskBoardView = memo(function TaskBoardView() {
                   ) : null}
                 </div>
 
-                {traceUi.hasConflict ? (
+                {traceUi.hasConflict && activeConflictKey ? (
                   <div className="tb-trace-conflict-bar" data-testid="task-detail-conflict-bar">
                     <span>此任务在另一台设备上有更新版本，请选择保留：</span>
                     <div className="tb-sync-conflict-actions">
                       <PocketButton
                         size="sm"
                         variant="soft"
+                        data-testid="task-detail-conflict-local"
                         onClick={() => {
-                          resolveBoardConflict(detailTask.id, "local");
+                          resolveBoardConflict(activeConflictKey, "local");
                           toast("已保留本机版本并重新提交同步");
                         }}
                       >
@@ -881,8 +960,9 @@ export const TaskBoardView = memo(function TaskBoardView() {
                       <PocketButton
                         size="sm"
                         variant="primary"
+                        data-testid="task-detail-conflict-remote"
                         onClick={() => {
-                          resolveBoardConflict(detailTask.id, "remote");
+                          resolveBoardConflict(activeConflictKey, "remote");
                           toast("已采用云端版本");
                         }}
                       >
@@ -920,10 +1000,11 @@ export const TaskBoardView = memo(function TaskBoardView() {
                   <span>AI 执行结果</span>
                   <PocketTextarea
                     rows={2}
-                    value={editResult}
-                    onChange={(e) => setEditResult(e.target.value)}
+                    value={activeDraft.values.executionResult}
+                    onChange={(e) => handleDetailFieldChange("executionResult", e.target.value)}
                     placeholder="记录 AI 执行结果、产出结论或提交哈希（会话结束后仍保留）"
                   />
+                  {renderFieldRemoteHint("executionResult")}
                 </div>
 
                 {traceMessages.length > 0 ? (
@@ -1001,9 +1082,20 @@ export const TaskBoardView = memo(function TaskBoardView() {
                     <CheckCircle2 size={12.5} />
                     <span>{detailTask.status === "done" ? "重新打开" : "标记完成"}</span>
                   </PocketButton>
-                  <PocketButton size="sm" variant="primary" onClick={handleSaveDetailEdits}>
-                    保存更改
-                  </PocketButton>
+                  {concurrentFields.length > 0 ? (
+                    <PocketButton
+                      size="sm"
+                      variant="danger"
+                      data-testid="task-detail-force-save"
+                      onClick={() => handleSaveDetailEdits(true)}
+                    >
+                      仍覆盖保存
+                    </PocketButton>
+                  ) : (
+                    <PocketButton size="sm" variant="primary" onClick={() => handleSaveDetailEdits(false)}>
+                      保存更改
+                    </PocketButton>
+                  )}
                 </div>
               </div>
             </div>
