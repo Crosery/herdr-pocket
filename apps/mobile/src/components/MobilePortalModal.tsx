@@ -20,6 +20,7 @@ import {
   type PortalStreamEvent,
   type RemoteWindowInfo,
 } from "@herdr-pocket/protocol";
+import { HTML_SNIPPET_BYTES, mobileHtmlSummary } from "../lib/portalHtml";
 import { isAbortError, loadFileFull } from "../lib/fileFullLoad";
 import { call, ensureDirectLinkNow, getDirectEndpoint, getDirectTransportInfo, subscribe } from "../lib/relay";
 import { friendlyError } from "../lib/session";
@@ -1109,17 +1110,26 @@ export function MobilePortalModal({
       setP2pUrl(null);
       try {
         const ep = getDirectEndpoint(agent.deviceId);
+        const html = /\.html?$/i.test(relOrAbs);
         if (ep) {
-          const ticket = await call(agent.deviceId, "portal.fileTicket", { agent: agent.key, path: relOrAbs });
+          const ticket = await call(agent.deviceId, "portal.fileTicket", { agent: agent.key, path: relOrAbs }).catch(() => null);
           if (ctrl.signal.aborted) return;
-          const host = ep.addr.includes(":") ? `[${ep.addr}]` : ep.addr;
-          const entry = ticket.entryPath ? `/${encodeURIComponent(ticket.entryPath)}` : "";
-          setP2pUrl(`http://${host}:${ep.port}${DIRECT_PORTAL_FS_PREFIX}/${encodeURIComponent(ticket.token)}${entry}`);
+          if (ticket) {
+            const host = ep.addr.includes(":") ? `[${ep.addr}]` : ep.addr;
+            const entry = ticket.entryPath ? `/${encodeURIComponent(ticket.entryPath)}` : "";
+            setP2pUrl(`http://${host}:${ep.port}${DIRECT_PORTAL_FS_PREFIX}/${encodeURIComponent(ticket.token)}${entry}`);
+            if (html) {
+              const prefix = ticket.size ? await call(agent.deviceId, "files.read", {
+                agent: agent.key, path: relOrAbs, offset: 0, maxBytes: HTML_SNIPPET_BYTES,
+              }).catch(() => null) : null;
+              if (!ctrl.signal.aborted) setPreviewText(mobileHtmlSummary(prefix?.text ?? "", ticket.size > 0));
+              return;
+            }
+          }
         }
-        if (/\.html?$/i.test(relOrAbs)) {
+        if (html) {
           const b = await call(agent.deviceId, "portal.bundleHtml", { agent: agent.key, path: relOrAbs });
-          if (ctrl.signal.aborted) return;
-          setPreviewText((b?.html ?? "").replace(/<[^>]+>/g, " ").replace(/\s+/g, " ").trim().slice(0, 4000));
+          if (!ctrl.signal.aborted) setPreviewText(mobileHtmlSummary(b?.html ?? "", false));
           return;
         }
         const full = await loadFileFull(

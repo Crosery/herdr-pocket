@@ -7,7 +7,7 @@
 //!
 //! Security:
 //! - Binds strictly to `127.0.0.1:0` (ephemeral loopback port).
-//! - Every route requires a per-session 128-bit random token verified in constant time.
+//! - Media and staging share a session token. Each large document has its own random capability.
 //! - Local file URLs are only registered after passing `commands::resolve_safe_local_file`.
 //! - Staged preview uploads live in a private temp dir and are deleted on eviction & app exit.
 
@@ -47,6 +47,7 @@ struct MediaServer {
     port: u16,
     token: String,
     registry: Mutex<MediaRegistry>,
+    documents: Mutex<VecDeque<(String, PathBuf)>>,
 }
 
 static SERVER: OnceLock<Result<MediaServer, String>> = OnceLock::new();
@@ -155,6 +156,7 @@ fn ensure_server() -> Result<&'static MediaServer, String> {
         let server = MediaServer {
             port,
             token,
+            documents: Mutex::new(VecDeque::new()),
             registry: Mutex::new(MediaRegistry {
                 order: VecDeque::new(),
                 entries: HashMap::new(),
@@ -249,6 +251,24 @@ pub fn register_local_file_url(cwd: Option<&str>, path: &str) -> Result<String, 
     )
 }
 
+/// A page can read its own URL. Scope the random component to this exact file,
+/// independently of media and upload authorization. Never accept a path from HTTP.
+pub(crate) fn register_document_url(path: PathBuf) -> Result<String, String> {
+    let server = ensure_server()?;
+    let mut docs = server.documents.lock().map_err(|_| "无法注册本地预览".to_string())?;
+    let key = if let Some((key, _)) = docs.iter().find(|(_, p)| p == &path) {
+        key.clone()
+    } else {
+        let key = format!("{}/document", random_hex_token());
+        if docs.len() >= MAX_REGISTERED_MEDIA {
+            docs.pop_front();
+        }
+        docs.push_back((key.clone(), path));
+        key
+    };
+    Ok(format!("http://127.0.0.1:{}/preview/{key}", server.port))
+}
+
 /// Returns the authenticated `POST http://127.0.0.1:<port>/stage/<token>` endpoint used to stage
 /// browser `File` objects (without a local filesystem path) onto disk for native AVPlayer decoding.
 pub fn stage_endpoint_url() -> Result<String, String> {
@@ -259,6 +279,9 @@ pub fn stage_endpoint_url() -> Result<String, String> {
 /// Cleans up all staged preview temp files when the desktop app exits.
 pub fn cleanup_staged_files() {
     if let Some(Ok(server)) = SERVER.get() {
+        if let Ok(mut docs) = server.documents.lock() {
+            docs.clear();
+        }
         if let Ok(mut reg) = server.registry.lock() {
             for entry in reg.entries.values() {
                 if entry.is_temp {
@@ -328,6 +351,7 @@ fn handle_connection(mut stream: TcpStream) -> std::io::Result<()> {
 
     let mut total_header_bytes = req_line.len();
     let mut range_hdr: Option<String> = None;
+    let mut host = None;
     let mut content_length: Option<u64> = None;
     let mut content_type: Option<String> = None;
     loop {
@@ -343,7 +367,9 @@ fn handle_connection(mut stream: TcpStream) -> std::io::Result<()> {
         if let Some((k, v)) = line.split_once(':') {
             let key = k.trim();
             let val = v.trim();
-            if key.eq_ignore_ascii_case("range") {
+            if key.eq_ignore_ascii_case("host") {
+                host = Some(val.to_owned());
+            } else if key.eq_ignore_ascii_case("range") {
                 range_hdr = Some(val.to_string());
             } else if key.eq_ignore_ascii_case("content-length") {
                 content_length = val.parse::<u64>().ok();
@@ -468,6 +494,30 @@ fn handle_connection(mut stream: TcpStream) -> std::io::Result<()> {
         return write_simple(&mut stream, 405, "Method Not Allowed", "text/plain", b"");
     }
 
+    if let Some(key) = path_only.strip_prefix("/preview/") {
+        if host.as_deref() != Some(format!("127.0.0.1:{}", server.port).as_str()) {
+            return write_simple(&mut stream, 403, "Forbidden", "text/plain", b"");
+        }
+        let path = server.documents.lock().ok().and_then(|docs| {
+            docs.iter().find(|(id, _)| constant_time_eq(id, key)).map(|(_, p)| p.clone())
+        });
+        let Some(path) = path else {
+            return write_simple(&mut stream, 404, "Not Found", "text/plain", b"");
+        };
+        // Reject replacement symlinks and re-apply the existing private file policy.
+        let Ok(resolved) = commands::resolve_safe_local_file(None, &path.to_string_lossy()) else {
+            return write_simple(&mut stream, 404, "Not Found", "text/plain", b"");
+        };
+        if resolved.canon != path {
+            return write_simple(&mut stream, 403, "Forbidden", "text/plain", b"");
+        }
+        return serve_file(stream, &path, commands::local_stream_mime(&resolved.ext),
+            method == "HEAD", range_hdr.as_deref(),
+            "Cache-Control: no-store\r\nReferrer-Policy: no-referrer\r\n\
+             Content-Security-Policy: sandbox allow-scripts; worker-src 'none'\r\n\
+             X-Content-Type-Options: nosniff\r\n");
+    }
+
     let Some(rest) = path_only.strip_prefix("/m/") else {
         return write_simple(&mut stream, 404, "Not Found", "text/plain", b"");
     };
@@ -486,7 +536,13 @@ fn handle_connection(mut stream: TcpStream) -> std::io::Result<()> {
     let Some(entry) = entry else {
         return write_simple(&mut stream, 404, "Not Found", "text/plain", b"");
     };
-    let mut file = match File::open(&entry.path) {
+    let headers = format!("Cache-Control: private, max-age=300\r\n{}", cors_headers());
+    serve_file(stream, &entry.path, &entry.mime, method == "HEAD", range_hdr.as_deref(), &headers)
+}
+
+fn serve_file(mut stream: TcpStream, path: &Path, mime: &str, is_head: bool,
+              range_hdr: Option<&str>, headers: &str) -> std::io::Result<()> {
+    let mut file = match File::open(path) {
         Ok(f) => f,
         Err(_) => return write_simple(&mut stream, 404, "Not Found", "text/plain", b""),
     };
@@ -494,9 +550,8 @@ fn handle_connection(mut stream: TcpStream) -> std::io::Result<()> {
         return write_simple(&mut stream, 404, "Not Found", "text/plain", b"");
     };
     let total = meta.len();
-    let is_head = method == "HEAD";
 
-    if let Some(ref rh) = range_hdr {
+    if let Some(rh) = range_hdr {
         if let Some(range_res) = crate::parse_byte_range(rh, total) {
             match range_res {
                 Ok((start, end)) => {
@@ -507,11 +562,10 @@ fn handle_connection(mut stream: TcpStream) -> std::io::Result<()> {
                          Accept-Ranges: bytes\r\n\
                          Content-Range: bytes {start}-{end}/{total}\r\n\
                          Content-Length: {want}\r\n\
-                         Cache-Control: private, max-age=300\r\n\
                          Connection: close\r\n\
                          {}\r\n",
-                        entry.mime,
-                        cors_headers()
+                        mime,
+                        headers
                     );
                     stream.write_all(head.as_bytes())?;
                     if is_head {
@@ -528,7 +582,7 @@ fn handle_connection(mut stream: TcpStream) -> std::io::Result<()> {
                          Content-Length: 0\r\n\
                          Connection: close\r\n\
                          {}\r\n",
-                        cors_headers()
+                        headers
                     );
                     stream.write_all(head.as_bytes())?;
                     return stream.flush();
@@ -542,11 +596,10 @@ fn handle_connection(mut stream: TcpStream) -> std::io::Result<()> {
          Content-Type: {}\r\n\
          Accept-Ranges: bytes\r\n\
          Content-Length: {total}\r\n\
-         Cache-Control: private, max-age=300\r\n\
          Connection: close\r\n\
          {}\r\n",
-        entry.mime,
-        cors_headers()
+        mime,
+        headers
     );
     stream.write_all(head.as_bytes())?;
     if !is_head && total > 0 {

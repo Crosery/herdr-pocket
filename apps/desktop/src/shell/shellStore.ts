@@ -1,3 +1,4 @@
+import { omitPreviewLocation } from "../lib/htmlPreview";
 import type { HerdrDoc, SpaceInfo, SubSession } from "@herdr-pocket/protocol";
 import { browserSpacesStore, ensureUserBrowserSpaceForWebTab } from "../lib/browserSpaces";
 import { logAction } from "../lib/log";
@@ -848,7 +849,7 @@ function capturePersistedShellRefs(s: ShellState) {
   };
 }
 
-let lastPersistedJson = JSON.stringify(pickPersistedShellState(shellStore.get()));
+let lastPersistedJson = JSON.stringify(pickPersistedShellState(shellStore.get()), omitPreviewLocation);
 let lastObservedPersistedRefs = capturePersistedShellRefs(shellStore.get());
 let shellPersistTimer: ReturnType<typeof setTimeout> | null = null;
 let dirtyBeforeHydrate = false;
@@ -860,7 +861,7 @@ export function flushShellPersistenceNow(): void {
     shellPersistTimer = null;
   }
   const persisted = pickPersistedShellState(shellStore.get());
-  const encoded = JSON.stringify(persisted);
+  const encoded = JSON.stringify(persisted, omitPreviewLocation);
   if (encoded === lastPersistedJson) return;
   lastPersistedJson = encoded;
   try {
@@ -916,7 +917,7 @@ registerWorkspaceSection("shellState", {
       clearTimeout(shellPersistTimer);
       shellPersistTimer = null;
     }
-    const encoded = JSON.stringify(parsed);
+    const encoded = JSON.stringify(parsed, omitPreviewLocation);
     lastPersistedJson = encoded;
     shellStore.set((s) => ({ ...s, ...parsed }));
     lastObservedPersistedRefs = capturePersistedShellRefs(shellStore.get());

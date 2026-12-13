@@ -1,4 +1,5 @@
-import { createFileFullLoader } from "@herdr-pocket/protocol";
+import { decodeBase64Fast } from "./filePreview";
+import { createFileFullLoader, type PortalFileTicket, type RpcResult } from "@herdr-pocket/protocol";
 export { FILE_FULL_LOAD_CHUNK_BYTES, isAbortError, type FileReadSlice, type FileFullLoadOptions,
   type FileFullLoadProgress, type FileFullLoadResult } from "@herdr-pocket/protocol";
 
@@ -56,4 +57,39 @@ export function shouldComputeSourceView(input: {
     input.isTextTable ||
     input.isRichDocPreview
   );
+}
+
+// Match the existing relay download ceiling and the host's files.readChunk
+// maximum. One pair of chunks can overlap without buffering the entire response.
+const RELAY_DOWNLOAD_MAX_BYTES = 128 * 1024 * 1024;
+const RELAY_CHUNK_BYTES = 2 * 1024 * 1024;
+const RELAY_BATCH_BYTES = 2 * RELAY_CHUNK_BYTES;
+
+export async function receiveRelayFile(
+  ticket: Pick<PortalFileTicket, "size" | "mime">,
+  read: (offset: number, length: number) => Promise<RpcResult<"files.readChunk">>,
+): Promise<Blob> {
+  const { size } = ticket;
+  if (!Number.isSafeInteger(size) || size < 0) throw new Error("文件大小无效");
+  if (size > RELAY_DOWNLOAD_MAX_BYTES) throw new Error("超过中继下载上限，请直连文件所在电脑");
+  const parts: Blob[] = [];
+  let mtime: number | undefined;
+  let mime = ticket.mime;
+  for (let base = 0; base < size; base += RELAY_BATCH_BYTES) {
+    const batch: Promise<Blob>[] = [];
+    for (let offset = base; offset < Math.min(size, base + RELAY_BATCH_BYTES); offset += RELAY_CHUNK_BYTES) {
+      const length = Math.min(size - offset, RELAY_CHUNK_BYTES);
+      batch.push(read(offset, length).then((chunk) => {
+        mtime ??= chunk.mtime;
+        if (chunk.mtime !== mtime || chunk.size !== size) throw new Error("文件已变化，请重新下载");
+        const bytes = decodeBase64Fast(chunk.base64);
+        if (chunk.offset !== offset || chunk.bytes !== length || bytes.length !== length ||
+            chunk.eof !== (offset + length === size)) throw new Error("文件不完整，请重新下载");
+        if (offset === 0 && chunk.mime) mime = chunk.mime;
+        return new Blob([bytes as Uint8Array<ArrayBuffer>]);
+      }));
+    }
+    parts.push(...await Promise.all(batch));
+  }
+  return new Blob(parts, { type: mime || "application/octet-stream" });
 }

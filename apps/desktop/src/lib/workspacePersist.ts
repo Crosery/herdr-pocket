@@ -1,3 +1,4 @@
+import { omitPreviewLocation } from "./htmlPreview";
 import { isTauri, loadWorkspaceStateRaw, saveWorkspaceStateRaw } from "./bridge";
 import { isLinuxWebKitUserAgent } from "./terminalWebglPool";
 
@@ -161,7 +162,7 @@ export async function hydrateWorkspaceState(): Promise<void> {
       } finally {
         applyingHydration = false;
       }
-      lastBodyJson = JSON.stringify(collectSections());
+      lastBodyJson = JSON.stringify(collectSections(), omitPreviewLocation);
     }
 
     if (dirtyDuringHydrate) {
@@ -190,7 +191,7 @@ function writeLocalStorageMirror(raw: string): void {
 
 async function performFlush(): Promise<void> {
   const body = collectSections();
-  const bodyJson = JSON.stringify(body);
+  const bodyJson = JSON.stringify(body, omitPreviewLocation);
   if (bodyJson === lastBodyJson) return;
 
   const payload: WorkspaceStateSnapshot = {
@@ -198,7 +199,7 @@ async function performFlush(): Promise<void> {
     updatedAt: Date.now(),
     ...body,
   };
-  const raw = JSON.stringify(payload);
+  const raw = JSON.stringify(payload, omitPreviewLocation);
   if (utf8ByteLength(raw) > NATIVE_MAX_BYTES) {
     return;
   }

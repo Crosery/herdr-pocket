@@ -1,3 +1,4 @@
+import { omitPreviewLocation } from "./htmlPreview";
 import type { BrowserSpaceOwnership } from "@herdr-pocket/protocol";
 import { trackBrowserThumbQuality } from "./browserDiagTelemetry";
 import { validatePreviewDataUrlInBrowser } from "./browserPreviewGuard";
@@ -181,7 +182,7 @@ function writeBrowserSpacesStorageNow(s: BrowserSpacesState): void {
       .filter((sp) => sp.kind === "user")
       .map(({ previewDataUrl: _drop, ...rest }) => rest);
     const active = userSpaces.some((sp) => sp.id === s.activeSpaceId) ? s.activeSpaceId : (userSpaces[0]?.id ?? "");
-    localStorage.setItem(STORAGE_KEY, JSON.stringify({ spaces: userSpaces, activeSpaceId: active, bookmarks: s.bookmarks }));
+    localStorage.setItem(STORAGE_KEY, JSON.stringify({ spaces: userSpaces, activeSpaceId: active, bookmarks: s.bookmarks }, omitPreviewLocation));
   } catch {
     // ignore storage errors
   }

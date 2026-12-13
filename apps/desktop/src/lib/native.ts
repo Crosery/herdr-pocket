@@ -1318,7 +1318,15 @@ export const native = {
       return null;
     }
   },
-  /** Scoped capability URL (`pocket-local://localhost/cap/<token>/...`) usable inside HTML iframe & built-in browser. */
+  localHtmlPreview: async (path: string, cwd?: string) => {
+    const clean = normalizeFileUriPath(path);
+    if (!inTauri() || !clean) return null;
+    const result = await invoke<string | { url: string; size: number }>("register_local_preview_token", {
+      cwd: cwd?.trim() || null, path: clean, includeSize: true,
+    });
+    return typeof result === "string" ? { url: result } : result;
+  },
+  /** Scoped capability URL for HTML iframes and the built-in browser. */
   registerLocalPreviewUrl: async (path: string, cwd?: string): Promise<string | null> => {
     const clean = normalizeFileUriPath(path);
     if (!inTauri() || !clean) return null;

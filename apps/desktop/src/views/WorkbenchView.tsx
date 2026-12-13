@@ -79,11 +79,13 @@ import {
   type PaneFindEventDetail,
   type PaneFindOptions,
 } from "../lib/paneFind";
+import { DIRECT_PREVIEW_TIMEOUT_MS, isWebHtmlPreview, resolveHtmlPreview, waitForDirectTicket, type HtmlPreview } from "../lib/htmlPreview";
 import {
   FILE_FULL_LOAD_CHUNK_BYTES,
   FILE_FULL_LOAD_MAX_BYTES,
   isAbortError,
   loadFileFull,
+  receiveRelayFile,
   resolveHtmlSrcDoc,
   shouldComputeSourceView,
   shouldShowTextTruncationNotice,
@@ -1576,11 +1578,8 @@ export function FileViewer({
   const [streamError, setStreamError] = useState(false);
   const [fetchedBytes, setFetchedBytes] = useState<Uint8Array | null>(null);
   const [fetchedSize, setFetchedSize] = useState<number | null>(null);
-  const [capHtmlUrl, setCapHtmlUrl] = useState<string | null>(null);
-  const [capHtmlResolvedFor, setCapHtmlResolvedFor] = useState<string | null>(null);
-  const [remoteBundledHtml, setRemoteBundledHtml] = useState<string | null>(null);
-  const [remoteMemHtmlUrl, setRemoteMemHtmlUrl] = useState<string | null>(null);
-  const [remoteMemHtmlFailedFor, setRemoteMemHtmlFailedFor] = useState<string | null>(null);
+  const [htmlResult, setHtmlResult] = useState<(HtmlPreview & { capHtmlResolvedFor: string }) | null>(null);
+  const [editRequestedFor, setEditRequestedFor] = useState<string | null>(null);
   const [p2pStreamUrl, setP2pStreamUrl] = useState<string | null>(null);
   const [p2pResolvedFor, setP2pResolvedFor] = useState<string | null>(null);
   const localId = useLocalHostDeviceId();
@@ -1696,33 +1695,17 @@ export function FileViewer({
     };
   }, [agentCwd, isAudioExt, isLocalOwner, isVideoExt, localTargetPath, streamError]);
 
-  const htmlTargetKey = isLocalOwner && isHtml ? `${agentCwd ?? ""}\u0000${tab.path}` : null;
+  const [localChecked, setLocalChecked] = useState(false);
+  const checkingOwner = isHtml && native.available() && !localId && !isLocalOwner && !localChecked;
   useEffect(() => {
-    if (!isLocalOwner || !isHtml || !htmlTargetKey) {
-      setCapHtmlUrl(null);
-      setCapHtmlResolvedFor(null);
-      return;
-    }
+    if (!checkingOwner) return;
     let alive = true;
-    void native
-      .registerLocalPreviewUrl(localTargetPath, agentCwd)
-      .then((u) => {
-        if (!alive) return;
-        setCapHtmlUrl((prev) => (prev === u ? prev : u));
-        setCapHtmlResolvedFor(htmlTargetKey);
-      })
-      .catch(() => {
-        if (!alive) return;
-        setCapHtmlUrl(null);
-        setCapHtmlResolvedFor(htmlTargetKey);
-      });
-    return () => {
-      alive = false;
-    };
-  }, [agentCwd, htmlTargetKey, isHtml, isLocalOwner, localTargetPath]);
+    void ensureLocalHostDeviceId().then(() => { if (alive) setLocalChecked(true); });
+    return () => { alive = false; };
+  }, [checkingOwner]);
 
   const remoteP2pKey =
-    !isLocalOwner &&
+    !checkingOwner && !isLocalOwner &&
     !streamError &&
     agentDeviceId &&
     agentKey &&
@@ -1744,22 +1727,23 @@ export function FileViewer({
       return;
     }
     let alive = true;
-    const ctrl = typeof AbortController !== "undefined" ? new AbortController() : null;
-    const timeout = window.setTimeout(() => ctrl?.abort(), 1500);
-    void rpcCall(agentDeviceId, "portal.fileTicket", {
+    const ctrl = new AbortController();
+    const timeout = window.setTimeout(() => ctrl.abort(), DIRECT_PREVIEW_TIMEOUT_MS);
+    const ticketRequest = rpcCall(agentDeviceId, "portal.fileTicket", {
       agent: agentKey,
       path: tab.absPath || tab.path,
       ...(agentCwd ? { cwd: agentCwd } : {}),
-    })
+    }, DIRECT_PREVIEW_TIMEOUT_MS);
+    void waitForDirectTicket(ticketRequest, ctrl.signal)
       .then(async (ticket) => {
         if (!alive) return;
-        if (ticket.size > 0) setFetchedSize((prev) => prev ?? ticket.size);
+        if (!ticket.isDir) setFetchedSize(ticket.size);
         const candidateUrl = !ticket.isDir ? buildPortalP2pUrl(agentDeviceId, ticket) : null;
         if (candidateUrl) {
           // Verify P2P HTTP port is directly reachable before pointing iframes/media at it.
           const ok = await fetch(candidateUrl, {
             method: "HEAD",
-            ...(ctrl ? { signal: ctrl.signal } : {}),
+            signal: ctrl.signal,
           })
             .then((r) => r.ok)
             .catch(() => false);
@@ -1809,79 +1793,47 @@ export function FileViewer({
     };
   }, [agentCwd, agentDeviceId, agentKey, isDirectFetchBinary, isDirectStreamMedia, remoteP2pKey, tab.absPath, tab.path]);
 
+  const waitingForDirect = checkingOwner || (remoteP2pKey !== null && p2pResolvedFor !== remoteP2pKey);
+  const directHtmlUrl = remoteP2pKey && !waitingForDirect ? p2pStreamUrl : null;
+  const htmlKey = isHtml && !waitingForDirect
+    ? JSON.stringify([agentDeviceId, agentKey, isLocalOwner, agentCwd, tab.absPath, tab.path, directHtmlUrl, saveRev])
+    : null;
+  const directHtmlSize = directHtmlUrl ? fetchedSize ?? undefined : undefined;
   useEffect(() => {
-    setRemoteBundledHtml(null);
-    if (isLocalOwner || !isHtml || !agentDeviceId || !agentKey) return;
-    let alive = true;
-    void rpcCall(agentDeviceId, "portal.bundleHtml", {
-      agent: agentKey,
-      path: tab.absPath || tab.path,
-      ...(agentCwd ? { cwd: agentCwd } : {}),
-    })
-      .then((r) => {
-        if (alive && r?.html) setRemoteBundledHtml(r.html);
-      })
-      .catch(() => {});
-    return () => {
-      alive = false;
-    };
-  }, [agentCwd, agentDeviceId, agentKey, isHtml, isLocalOwner, saveRev, tab.absPath, tab.path]);
-
-  const resolvedHtmlSrcDoc = useMemo(
-    () =>
-      isHtml
-        ? resolveHtmlSrcDoc({
-            bundledHtml: remoteBundledHtml,
-            text,
-            textComplete,
-          })
-        : null,
-    [isHtml, remoteBundledHtml, text, textComplete],
-  );
-  const rawRemoteHtml = !isLocalOwner && isHtml ? (resolvedHtmlSrcDoc ?? "") : "";
-  useEffect(() => {
-    if (!rawRemoteHtml) {
-      setRemoteMemHtmlUrl(null);
-      setRemoteMemHtmlFailedFor(null);
+    if (!htmlKey) {
+      setHtmlResult(null);
       return;
     }
     let alive = true;
-    let createdBlob: string | null = null;
-    if (native.available()) {
-      void native
-        .registerMemHtmlPreview(tab.title || tab.path || "preview.html", rawRemoteHtml)
-        .then((u) => {
-          if (!alive) return;
-          setRemoteMemHtmlUrl(u);
-          setRemoteMemHtmlFailedFor(u ? null : rawRemoteHtml);
-        })
-        .catch(() => {
-          if (!alive) return;
-          setRemoteMemHtmlUrl(null);
-          setRemoteMemHtmlFailedFor(rawRemoteHtml);
-        });
-    } else {
-      createdBlob = URL.createObjectURL(new Blob([rawRemoteHtml], { type: "text/html;charset=utf-8" }));
-      setRemoteMemHtmlUrl(createdBlob);
-      setRemoteMemHtmlFailedFor(null);
-    }
+    let blob: string | undefined;
+    void resolveHtmlPreview({
+      local: isLocalOwner ? () => native.localHtmlPreview(localTargetPath, agentCwd) : undefined,
+      direct: directHtmlUrl ? { url: directHtmlUrl, size: directHtmlSize } : undefined,
+      bundle: agentDeviceId && agentKey ? () => rpcCall(agentDeviceId, "portal.bundleHtml", {
+        agent: agentKey, path: tab.absPath || tab.path, cwd: agentCwd,
+      }) : undefined,
+      register: async (title, html) => {
+        if (!alive) return null;
+        if (native.available()) return native.registerMemHtmlPreview(title, html);
+        blob = URL.createObjectURL(new Blob([html], { type: "text/html;charset=utf-8" }));
+        return blob;
+      },
+    }).then((result) => {
+      if (alive) setHtmlResult({ ...result, capHtmlResolvedFor: htmlKey });
+    });
     return () => {
       alive = false;
-      if (createdBlob) URL.revokeObjectURL(createdBlob);
+      if (blob) URL.revokeObjectURL(blob);
     };
-  }, [rawRemoteHtml, tab.path, tab.title]);
+  }, [agentCwd, agentDeviceId, agentKey, directHtmlSize, directHtmlUrl, htmlKey, isLocalOwner, localTargetPath, tab.absPath, tab.path]);
 
-  const waitingMemHtml =
-    !isLocalOwner &&
-    isHtml &&
-    native.available() &&
-    Boolean(rawRemoteHtml) &&
-    !p2pStreamUrl &&
-    !remoteMemHtmlUrl &&
-    remoteMemHtmlFailedFor !== rawRemoteHtml;
-
-  const remoteHtmlUrl = !isLocalOwner && isHtml ? (p2pStreamUrl || remoteMemHtmlUrl) : null;
-  const activeHtmlUrl = capHtmlUrl || remoteHtmlUrl;
+  // Only mount the iframe once its own document capability has resolved.
+  const activeHtml = htmlResult?.capHtmlResolvedFor === htmlKey ? htmlResult : null;
+  const activeHtmlUrl = activeHtml?.url ?? null;
+  const resolvedHtmlSrcDoc = isHtml && !activeHtmlUrl && activeHtml
+    ? resolveHtmlSrcDoc({ bundledHtml: activeHtml.srcDoc ?? null, text, textComplete })
+    : null;
+  const fileSize = data?.size ?? activeHtml?.size ?? fetchedSize;
 
   const prettyJson = useMemo(() => {
     if (!isJson || !text) return null;
@@ -1911,12 +1863,13 @@ export function FileViewer({
 
   const isTextTable = Boolean(textTableData && (textTableData.sheets[0]?.rows.length ?? 0) > 0);
   const canPreviewText = Boolean(
-    data?.text !== undefined &&
-      (isMd || isSvg || isHtml || isTextTable || Boolean(rtfDocData) || prettyJson !== null),
+    isHtml || (data?.text !== undefined &&
+      (isMd || isSvg || isTextTable || Boolean(rtfDocData) || prettyJson !== null)),
   );
   const previewLabel = isTextTable ? "表格" : prettyJson !== null ? "格式化" : "预览";
   const defaultPreview = !tab.line && (isMd || isSvg || isCsv || isHtml || isJsonLines || isRtfExt);
   const [preview, setPreview] = useState(() => defaultPreview);
+  const deferSource = isHtml && preview && !tab.line;
   const headStateCbRef = useRef(onHeadState);
   headStateCbRef.current = onHeadState;
 
@@ -2219,6 +2172,7 @@ export function FileViewer({
     pendingExitPreviewRef.current = null;
     setLoadWarning(null);
     setLoadProgress(null);
+    if (deferSource) return;
     const activeDirectUrl = localStreamUrl || p2pStreamUrl;
     if (activeDirectUrl && isDirectStreamMedia) return;
     if (remoteP2pKey && (isDirectStreamMedia || isDirectFetchBinary) && p2pResolvedFor !== remoteP2pKey) {
@@ -2257,7 +2211,7 @@ export function FileViewer({
     return () => {
       ctrl.abort();
     };
-  }, [agentDeviceId, agentKey, fetchedBytes, isDirectFetchBinary, isDirectStreamMedia, localStreamUrl, p2pResolvedFor, p2pStreamUrl, read, remoteP2pKey, tab.absPath, tab.path]);
+  }, [agentDeviceId, agentKey, deferSource, fetchedBytes, isDirectFetchBinary, isDirectStreamMedia, localStreamUrl, p2pResolvedFor, p2pStreamUrl, read, remoteP2pKey, tab.absPath, tab.path]);
 
   const editability = useMemo(
     () =>
@@ -2274,7 +2228,15 @@ export function FileViewer({
   );
   const dirty = editing && draft !== text;
 
+  const canRequestEdit = Boolean(deferSource && !data && agentKey && agentDeviceId && activeHtml &&
+    (fileSize == null || fileSize <= FILES_LIMITS.writeMax));
+  const canEdit = editability.canEdit || canRequestEdit;
   const startEdit = useCallback(() => {
+    if (canRequestEdit) {
+      setEditRequestedFor(htmlKey);
+      setPreview(false);
+      return;
+    }
     if (!editability.canEdit) {
       if (editability.reason) toast(editability.reason, true);
       return;
@@ -2287,7 +2249,17 @@ export function FileViewer({
     requestAnimationFrame(() => {
       editorRef.current?.focus();
     });
-  }, [editability.canEdit, editability.reason, text, toast]);
+  }, [canRequestEdit, editability.canEdit, editability.reason, htmlKey, text, toast]);
+
+  useEffect(() => {
+    if (!editRequestedFor) return;
+    if (editRequestedFor !== htmlKey || preview || error) {
+      setEditRequestedFor(null);
+    } else if (data) {
+      setEditRequestedFor(null);
+      startEdit(); // Re-check eligibility against the actual, complete source.
+    }
+  }, [data, editRequestedFor, error, htmlKey, preview, startEdit]);
 
   const commitDiscardExit = useCallback(() => {
     setDiscardOpen(false);
@@ -2311,6 +2283,7 @@ export function FileViewer({
 
   const requestPreviewMode = useCallback(
     (nextPreview: boolean) => {
+      setEditRequestedFor(null);
       if (editing) {
         if (dirty) {
           pendingExitPreviewRef.current = nextPreview;
@@ -2396,7 +2369,6 @@ export function FileViewer({
                 text: draft,
               },
         );
-        if (isHtml && !isLocalOwner) setRemoteBundledHtml(null);
         setSaveRev((v) => v + 1);
         setConflictOpen(false);
         toast("已保存");
@@ -2471,7 +2443,7 @@ export function FileViewer({
 
   useEffect(() => {
     headStateCbRef.current?.({
-      size: data?.size ?? fetchedSize ?? null,
+      size: fileSize,
       binary: Boolean(data?.binary || (isDirectFetchBinary && fetchedBytes)),
       isMd: isMd && data?.text !== undefined,
       canPreview: canPreviewText,
@@ -2479,7 +2451,7 @@ export function FileViewer({
       preview,
       setPreview: requestPreviewMode,
       openInBrowserUrl: isHtml ? activeHtmlUrl : undefined,
-      canEdit: editability.canEdit,
+      canEdit,
       editDisabledReason: editability.reason,
       editing,
       dirty,
@@ -2490,6 +2462,8 @@ export function FileViewer({
     });
   }, [
     activeHtmlUrl,
+    canEdit,
+    fileSize,
     canPreviewText,
     cancelEdit,
     data?.binary,
@@ -2602,29 +2576,12 @@ export function FileViewer({
             setTimeout(() => URL.revokeObjectURL(obj), 10_000);
             return;
           }
-          // Relay multi-chunk fallback instead of truncating at 2 MB.
-          const maxRelayBytes = 128 * 1024 * 1024;
-          const parts: BlobPart[] = [];
-          let chunkOff = 0;
-          let eof = false;
-          let mime = ticket.mime || "application/octet-stream";
-          while (!eof && chunkOff < maxRelayBytes) {
-            const c = await rpcCall(agent.deviceId, "files.readChunk", {
-              agent: agent.key,
-              path: tab.path,
-              offset: chunkOff,
-              length: 2 * 1024 * 1024,
-            });
-            mime = c.mime || mime;
-            if (!c.bytes || !c.base64) break;
-            const bytes = decodeBase64Fast(c.base64);
-            const copy = new Uint8Array(bytes.byteLength);
-            copy.set(bytes);
-            parts.push(copy.buffer);
-            chunkOff = c.offset + c.bytes;
-            eof = c.eof;
-          }
-          const obj = URL.createObjectURL(new Blob(parts, { type: mime }));
+          const file = await receiveRelayFile(ticket, (offset, length) =>
+            rpcCall(agent.deviceId, "files.readChunk", {
+              agent: agent.key, path: tab.absPath || tab.path, cwd: agent.cwd, offset, length,
+            }),
+          );
+          const obj = URL.createObjectURL(file);
           triggerUrl(obj);
           setTimeout(() => URL.revokeObjectURL(obj), 10_000);
         })
@@ -2720,11 +2677,9 @@ export function FileViewer({
   const isFullFrameBody =
     !editing &&
     !error &&
-    Boolean(data || fetchedBytes || effectiveMediaSrc || activeHtmlUrl) &&
+    Boolean(data || fetchedBytes || effectiveMediaSrc || activeHtmlUrl || resolvedHtmlSrcDoc) &&
     ((preview &&
       isHtml &&
-      (htmlTargetKey === null || capHtmlResolvedFor === htmlTargetKey) &&
-      (remoteP2pKey === null || p2pResolvedFor === remoteP2pKey) &&
       Boolean(activeHtmlUrl || resolvedHtmlSrcDoc)) ||
       Boolean(blobUrl && isPdf));
   const isVirtualizedCodeBody = Boolean(
@@ -3015,16 +2970,16 @@ export function FileViewer({
               <span>未保存</span>
             </span>
           ) : null}
-          {(data?.size ?? fetchedSize) !== null && (data?.size ?? fetchedSize) !== undefined ? (
+          {fileSize != null ? (
             <span className="faint num">
-              {formatFileBytes(editing ? draftByteSize : (data?.size ?? fetchedSize)!)}
+              {formatFileBytes(editing ? draftByteSize : fileSize)}
             </span>
           ) : null}
           {canPreviewText ? (
             <div className="segmented">
               <button type="button" className={!editing && preview ? "active" : ""} onClick={() => requestPreviewMode(true)}>{previewLabel}</button>
               <button type="button" className={!editing && !preview ? "active" : ""} onClick={() => requestPreviewMode(false)}>源码</button>
-              {editability.canEdit ? (
+              {canEdit ? (
                 <button type="button" className={editing ? "active" : ""} onClick={() => { if (!editing) startEdit(); }}>编辑</button>
               ) : null}
             </div>
@@ -3267,7 +3222,7 @@ export function FileViewer({
             onError={(localStreamUrl || remoteDirectMedia) && isDirectStreamMedia ? () => setStreamError(true) : undefined}
             actions={compactExternalAction}
           />
-        ) : !data && !fetchedBytes && !(preview && isHtml && activeHtmlUrl) ? (
+        ) : !data && !fetchedBytes && !(preview && isHtml) ? (
           <div className="faint" style={{ padding: 16 }}>
             {loadProgress && loadProgress.totalBytes > 0
               ? `读取中… ${Math.round(loadProgress.loadedBytes / 1024)} / ${Math.round(loadProgress.totalBytes / 1024)} KB`
@@ -3367,14 +3322,12 @@ export function FileViewer({
             actions={compactExternalAction}
           />
         ) : preview && isHtml ? (
-          (htmlTargetKey !== null && capHtmlResolvedFor !== htmlTargetKey) ||
-          (remoteP2pKey !== null && p2pResolvedFor !== remoteP2pKey) ||
-          waitingMemHtml ? (
+          !activeHtml ? (
             <div className="faint" style={{ padding: 16 }}>读取中…</div>
           ) : activeHtmlUrl ? (
             <iframe
               key={`${activeHtmlUrl}#r${saveRev}`}
-              sandbox="allow-scripts allow-same-origin"
+              sandbox={activeHtmlUrl.startsWith("blob:") ? "allow-scripts" : "allow-scripts allow-same-origin"}
               src={activeHtmlUrl}
               className="viewer-html-frame"
               title={tab.title}
@@ -3389,7 +3342,8 @@ export function FileViewer({
             />
           ) : (
             <div className="faint" style={{ padding: 16 }}>
-              {loadWarning ? "HTML 内容超过内联预览上限或未完整加载，请改用内置浏览器或下载查看。" : "读取中…"}
+              {activeHtml.message || "预览失败，请查看源码"}
+              {compactExternalAction}
             </div>
           )
         ) : preview && isTextTable && textTableData ? (
@@ -4310,6 +4264,8 @@ export function WebPane({
               </div>
             ) : null}
           </div>
+        ) : !supported && isWebHtmlPreview(tab.url, window.location.origin) ? (
+          <iframe sandbox="allow-scripts" className="viewer-html-frame" src={tab.url} title={pageTitle || "HTML 预览"} />
         ) : !supported ? (
           <EmptyState
             mood="sleepy"

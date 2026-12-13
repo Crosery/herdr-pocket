@@ -1913,7 +1913,15 @@ pub(crate) fn resolve_cap_preview_file(token: &str, rel_path: &str) -> Result<Re
 }
 
 pub fn issue_local_preview_url(cwd: Option<&str>, path: &str) -> Result<String, String> {
-    let resolved = resolve_safe_local_file(cwd, path)?;
+    preview_url_for_file(resolve_safe_local_file(cwd, path)?)
+}
+
+fn preview_url_for_file(resolved: ResolvedLocalFile) -> Result<String, String> {
+    // A navigation has no Range header. Never materialize a large document in a
+    // custom-scheme response or expose the media server's shared staging token.
+    if resolved.size > crate::MAX_UNRANGED_LOCAL_GET_BYTES {
+        return crate::local_media::register_document_url(resolved.canon);
+    }
     let parent = resolved
         .canon
         .parent()
@@ -1959,10 +1967,22 @@ pub fn issue_local_preview_url(cwd: Option<&str>, path: &str) -> Result<String, 
 pub async fn register_local_preview_token(
     cwd: Option<String>,
     path: String,
-) -> Result<String, String> {
-    tauri::async_runtime::spawn_blocking(move || issue_local_preview_url(cwd.as_deref(), &path))
-        .await
-        .map_err(|e| format!("注册本地预览地址失败：{e}"))?
+    include_size: Option<bool>,
+) -> Result<Value, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let resolved = resolve_safe_local_file(cwd.as_deref(), &path)?;
+        let size = resolved.size;
+        let url = preview_url_for_file(resolved)?;
+        // Existing callers expect the URL string. File viewers can also request
+        // the size already available from resolution without a second IPC read.
+        Ok(if include_size == Some(true) {
+            serde_json::json!({ "url": url, "size": size })
+        } else {
+            Value::String(url)
+        })
+    })
+    .await
+    .map_err(|e| format!("注册本地预览地址失败：{e}"))?
 }
 
 const MEM_HTML_CAP_MAX: usize = 32;

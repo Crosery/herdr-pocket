@@ -961,6 +961,7 @@ pub use commands::{
 };
 pub use drag_paths::DraggedOsItem;
 
+pub(crate) const MAX_UNRANGED_LOCAL_GET_BYTES: u64 = 128 * 1024 * 1024;
 pub const MAX_LOCAL_RANGE_CHUNK: u64 = 2 * 1024 * 1024;
 
 pub fn parse_byte_range_clamped(header: &str, total: u64) -> Option<Result<(u64, u64), ()>> {
@@ -1227,7 +1228,6 @@ pub fn serve_pocket_local_for_method(
     // Cap unranged full-file reads so multi-GB local files without a `Range:` header
     // cannot OOM the desktop process, while PDF/Office documents up to 128 MB still
     // load intact as `200 OK` (larger files must use `Range:` / `206 Partial Content`).
-    const MAX_UNRANGED_LOCAL_GET_BYTES: u64 = 128 * 1024 * 1024;
     if total > MAX_UNRANGED_LOCAL_GET_BYTES {
         return tauri::http::Response::builder()
             .status(413)

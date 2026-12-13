@@ -1,6 +1,6 @@
 import { randomBytes } from "node:crypto";
 import { createReadStream } from "node:fs";
-import { open, readdir, readFile, realpath, stat } from "node:fs/promises";
+import { open, readdir, realpath, stat } from "node:fs/promises";
 import type { IncomingMessage, ServerResponse } from "node:http";
 import { homedir } from "node:os";
 import { basename, dirname, extname, isAbsolute, join, relative, sep } from "node:path";
@@ -412,6 +412,31 @@ function escapeScriptClose(js: string): string {
   return js.replace(/<\/script>/gi, "<\\/script>");
 }
 
+// Never allocate or read past the size checked for this file, even if it grows
+// while packaging. A partial document is not a valid preview.
+async function readBundleFile(path: string, size: number): Promise<Buffer> {
+  const fh = await open(path, "r");
+  try {
+    const buffer = Buffer.allocUnsafe(size + 1);
+    let offset = 0;
+    while (offset < buffer.length) {
+      const { bytesRead } = await fh.read(buffer, offset, buffer.length - offset, offset);
+      if (!bytesRead) break;
+      offset += bytesRead;
+    }
+    if (offset !== size) throw new FilesError("bad_request", "文件已变化，请重新打开");
+    return buffer.subarray(0, size);
+  } finally {
+    await fh.close();
+  }
+}
+
+function checkBundleSize(size: number): void {
+  if (size > BUNDLE_HTML_MAX_TOTAL) {
+    throw new FilesError("bad_request", "超过 HTML 中继预览上限，请用直连或下载查看");
+  }
+}
+
 export async function bundleHtmlForRelay(
   agentCwd: string | undefined,
   p: { path: string; cwd?: string },
@@ -421,10 +446,11 @@ export async function bundleHtmlForRelay(
   const resolved = await smartResolveFile(root, p.path, filesOpts);
   const st = await stat(resolved.real);
   if (!st.isFile()) throw new FilesError("bad_request", "目标不是 HTML 文件");
+  checkBundleSize(st.size);
   const baseDir = dirname(resolved.real);
   const allowedRoot = resolved.realRoot && inside(resolved.realRoot, baseDir) ? resolved.realRoot : baseDir;
   const realPrivates = await Promise.all((filesOpts.privateDirs ?? []).map((dir) => realpath(dir).catch(() => dir)));
-  let html = await readFile(resolved.real, "utf8");
+  let html = (await readBundleFile(resolved.real, st.size)).toString("utf8");
   let budget = BUNDLE_HTML_MAX_TOTAL - Buffer.byteLength(html, "utf8");
 
   const resolveAsset = async (
@@ -432,6 +458,7 @@ export async function bundleHtmlForRelay(
     rawRef: string,
     perAssetCap = BUNDLE_SINGLE_ASSET_MAX,
   ): Promise<{ real: string; mime: string; bytes: Buffer } | null> => {
+    if (/^(?:data:|blob:|https?:|\/\/)/i.test(rawRef)) return null;
     const clean = rawRef.split("#")[0]?.split("?")[0]?.trim() ?? "";
     if (!clean || /^(?:https?:|data:|blob:|mailto:|javascript:|\/\/)/i.test(clean)) return null;
     if (clean.startsWith("/") && !clean.startsWith("./")) return null;
@@ -443,7 +470,7 @@ export async function bundleHtmlForRelay(
     if (realPrivates.some((d) => inside(d, real))) return null;
     const s = await stat(real).catch(() => null);
     if (!s || !s.isFile() || s.size > budget || s.size > perAssetCap) return null;
-    const bytes = await readFile(real);
+    const bytes = await readBundleFile(real, s.size);
     budget -= bytes.length;
     return { real, mime: mimeForFilename(real), bytes };
   };
@@ -479,6 +506,7 @@ export async function bundleHtmlForRelay(
       const childInlined = await inlineModuleSpecifiers(dirname(hit.real), hit.bytes.toString("utf8"), seen);
       seen.delete(hit.real);
       if (childInlined === null) return null;
+      checkBundleSize(Math.ceil(Buffer.byteLength(childInlined) / 3) * 4);
       const dataUri = `data:text/javascript;base64,${Buffer.from(childInlined, "utf8").toString("base64")}`;
       if (m[3] !== undefined) {
         out = out.replace(m[0], () => `${m[1]}"${dataUri}"`);
@@ -538,6 +566,7 @@ export async function bundleHtmlForRelay(
     html = html.replace(m[0], () => `${m[1]}"data:${hit.mime};base64,${b64}"`);
   }
 
+  checkBundleSize(Buffer.byteLength(html));
   const titleMatch = /<title>([^<]+)<\/title>/i.exec(html);
   const title = titleMatch?.[1]?.trim() || basename(resolved.real);
   return { html, title };
