@@ -14,7 +14,7 @@ import {
 import { base, cleanTitle, debounce, lineSplitter, run } from "./util.ts";
 import { HcScreens, type PasteOptions, type ScreenLines, type ScreenSnapshot } from "./hcscreen.ts";
 import { defaultHcBin, programName } from "./platform.ts";
-import { interactiveAgentPtyArgv, launcherName, LAUNCHER_LABEL, observePty, ptyLauncher, returnedShell, RUNTIMES, waitingForAgent } from "./agentPty.ts";
+import { interactiveAgentPtyArgv, launcherName, LAUNCHER_LABEL, matchesPty, observePty, ptyLauncher, returnedShell, RUNTIMES, waitingForAgent } from "./agentPty.ts";
 
 /** Subset of a herdr-core (`hc`) terminal object we rely on. */
 export interface HcTerminal {
@@ -1647,7 +1647,8 @@ export class HcAdapter extends EventEmitter {
    * Starts a program (empty argv: the shell) in a new kept terminal of hc's own, in `cwd`, and
    * returns its address. Passes `--keep` so crash/reboot revives the terminal instead of losing it.
    */
-  async spawnTerminal(argv: string[], cwd: string, env?: Record<string, string>, opts?: { returnToShell?: boolean }): Promise<string> {
+  async spawnTerminal(argv: string[], cwd: string, env?: Record<string, string>,
+    opts?: { returnToShell?: boolean; receipt?: { terminal?: HcTerminal } }): Promise<string> {
     const launcher = opts?.returnToShell && argv.length ? launcherName(argv[0]!) : undefined;
     const launch = launcher ? interactiveAgentPtyArgv(argv, process.platform, env?.SHELL) : argv;
     // Fast path: reuse persistent `hc connect` channel0 RPC instead of spawning a new `hc` OS process.
@@ -1664,6 +1665,8 @@ export class HcAdapter extends EventEmitter {
       const rpcRes = await this.oneShot("terminal.run", rpcParams, 15_000);
       const rpcAddr = rpcRes?.result?.address;
       if (typeof rpcAddr === "string" && rpcAddr.trim()) {
+        // Request-local only. A run result must not overwrite newer subscription state.
+        if (opts?.receipt) opts.receipt.terminal = rpcRes.result;
         return rpcAddr.trim();
       }
     } catch {
@@ -1807,7 +1810,7 @@ export class HcAdapter extends EventEmitter {
 
   /** A subscribed terminal can lag a PTY ownership change. A cached match is
    * only a veto check; each write also needs its own affirmative core reply. */
-  private guardAgentPaste(address: string, target: HcTerminal, opts: PasteOptions): void {
+  private guardAgentPaste(address: string, target: HcTerminal, opts: PasteOptions, requested?: string): void {
     const { pid, created_ms } = target;
     const agentPid = target.foreground?.pid;
     const executable = target.foreground?.argv?.[0];
@@ -1816,7 +1819,7 @@ export class HcAdapter extends EventEmitter {
         !pid || !agentPid || agentPid === pid || !executable ||
         SHELL_HARNESSES.has(launcherName(executable).toLowerCase()) ||
         current?.address !== address || current.state !== "live" ||
-        current.pid !== pid || current.created_ms !== created_ms ||
+        current.pid !== pid || current.created_ms !== created_ms || !matchesPty(current, target, requested) ||
         current.foreground?.pid !== agentPid || current.foreground.argv?.[0] !== executable
       ) {
         throw new Error("agent foreground changed");
@@ -1854,7 +1857,7 @@ export class HcAdapter extends EventEmitter {
     const wrapped = target && ptyLauncher(target);
     const guarded = wrapped || (inspected && (inspected.pid || inspected.foreground?.pid));
     const pasteOpts: PasteOptions = { ...opts };
-    if (target && guarded) this.guardAgentPaste(address, target, pasteOpts);
+    if (target && guarded) this.guardAgentPaste(address, target, pasteOpts, inspected ? opts?.harness : undefined);
     if (enter && !opts?.checkTarget) {
       // Panels (/status, /config, /usage), full-screen viewers (/swarm board, transcripts),
       // and OS pagers (less/man) swallow pasted text; close up to 3 overlay levels quickly.

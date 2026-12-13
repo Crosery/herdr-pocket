@@ -66,6 +66,7 @@ import {
   isFalseBlockedCandidate,
   isFalseBlockedState,
   type AppNames,
+  type HcTerminal,
 } from "./hc.ts";
 import { executeSlashCommand } from "./slashCapture.ts";
 import type { ScreenLines } from "./hcscreen.ts";
@@ -4684,6 +4685,7 @@ export class Host {
     argv: string[],
     folder: string | undefined,
     docFallbackOpts?: { space?: string; spaceName?: string; tabName?: string },
+    receipt?: { terminal?: HcTerminal },
   ): Promise<{ space: string; tab: string; terminal: string; direct: boolean }> {
     this.assertPtyCapacity();
     this.creatingPtys += 1;
@@ -4710,7 +4712,7 @@ export class Host {
       try {
         const resolvedCwd = folder ?? checkFolder("~");
         const portalEnv = this.portal.isHookRunning() ? this.portal.childEnv() : undefined;
-        const spawnPromise = this.hc.spawnTerminal(argv, resolvedCwd, portalEnv, { returnToShell: true });
+        const spawnPromise = this.hc.spawnTerminal(argv, resolvedCwd, portalEnv, { returnToShell: true, receipt });
         const docPromise = closedWindowFallback
           ? this.hc
               .docGet("herdr-app")
@@ -5608,6 +5610,7 @@ export class Host {
         }
       }
       const task = str(p.task, 20_000);
+      const receipt: { terminal?: HcTerminal } = {};
       const spawnStartedAt = Date.now();
       const r = await this.newTerminal(
         () =>
@@ -5627,6 +5630,7 @@ export class Host {
           spaceName: str(p.spaceName, 60),
           tabName: str(p.tabName, 60),
         },
+        receipt,
       );
       const hostSpawnMs = Math.max(0, Date.now() - spawnStartedAt);
       this.appSpacesReads.clear();
@@ -5664,14 +5668,21 @@ export class Host {
         void refreshPostCreate();
         return { ...made, task: "failed" as const, taskNote: "终端不接任务" };
       }
+      const initial = receipt.terminal ?? this.hc.terminals.get(r.terminal);
       await refreshPostCreate();
+      let firstPoll = true;
       const typed = await typeFirstTask(
         task,
         {
+          initial,
+          launcher: launcher.id,
           terminal: async () => {
-            // A .cmd shim starting node need not produce a status event.
+            // Bind the first list before polling for a child. A .cmd shim
+            // starting node need not produce any subscription event.
             const cached = this.hc.terminals.get(r.terminal);
-            if (!cached || waitingForAgent(cached)) await this.hc.list().catch(() => undefined);
+            const refresh = !cached || (!firstPoll && waitingForAgent(cached));
+            firstPoll = false;
+            if (refresh) await this.hc.list().catch(() => undefined);
             return this.hc.terminals.get(r.terminal);
           },
           screen: async () => (await this.hc.read(r.terminal, 0)).text,
