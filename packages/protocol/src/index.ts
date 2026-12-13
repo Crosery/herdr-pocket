@@ -1717,7 +1717,8 @@ export interface RpcMethods {
     result: { tools: HostTools; hostVersion: string };
   };
   "tools.update": {
-    params: { targets?: HostToolId[]; waitMs?: number };
+    /** Omit mode for the existing explicit per-component update. Never send a fleet request to a host without tools.guard. */
+    params: { targets?: HostToolId[]; waitMs?: number; mode?: GuardedUpdateMode };
     result: ToolUpdateJobSnapshot;
   };
   "tools.updateStatus": {
@@ -2451,11 +2452,20 @@ export interface BrowserSpaceSummary {
 }
 
 export type HostToolId = "app" | "herdr" | "hc" | "uniflo" | "hostd";
+export type GuardedUpdateMode = "fleet" | "automatic";
+export interface ToolUpdateGuard {
+  /** Effective per-computer policy. A viewer cannot enable this via tools.update. */
+  autoInstall: boolean;
+  /** Verified on disk for next launch. This does not change a running daemon's version. */
+  staged: Partial<Record<"hc" | "uniflo", string>>;
+  /** Busy targets retained by this host for the next idle pass. */
+  deferred: HostToolId[];
+}
 
 export interface ToolUpdateItemResult {
   id: HostToolId;
   ok: boolean;
-  status: "updated" | "up_to_date" | "restarting" | "failed";
+  status: "updated" | "up_to_date" | "restarting" | "staged" | "deferred" | "failed";
   fromVersion?: string;
   toVersion?: string;
   message: string;
@@ -3108,7 +3118,9 @@ export interface HostTools {
   hc?: string;
   uniflo?: string;
   app?: string;
-  /** What hostd's daily check (`update.checkTools`) found upstream. Report only: nothing installs. */
+  /** Presence advertises guarded fleet support. Older daemons ignore the optional request mode. */
+  guard?: ToolUpdateGuard;
+  /** What hostd's daily check (`update.checkTools`) found upstream. */
   latest?: UpstreamLatest;
 }
 
@@ -4948,6 +4960,7 @@ export interface ClientConfig {
     region: RegionSetting;
     preferredSource: string;
     autoCheck: boolean;
+    autoInstall: boolean;
     checkIntervalHours: number;
     mirrors: string[];
     checkTools: boolean;
@@ -5067,7 +5080,8 @@ export const CLIENT_CONFIG_KEYS: readonly ConfigKeySpec[] = [
   { key: "update.autoCheck", type: "boolean", default: true, usedBy: ALL, label: "自动检查更新", doc: "Look for a new release now and then.", env: "HERDR_POCKET_UPDATE_CHECK" },
   { key: "update.checkIntervalHours", type: "number", min: 0.25, max: 168, default: 0.5, usedBy: ALL, label: "自动检查频率", doc: "Hours between automatic checks (jittered by ±10%)." },
   { key: "update.mirrors", type: "list", format: "mirror", default: [], usedBy: ALL, label: "自定义镜像", doc: "Your own GitHub mirror prefixes (https://…/), raced before the built-in ones." },
-  { key: "update.checkTools", type: "boolean", default: true, usedBy: ["hostd"], label: "检查 hc、Herdr、uniflo 新版本", doc: "Once a day, look for newer hc, Herdr app and uniflo releases (report only; needs update.autoCheck)." },
+  { key: "update.checkTools", type: "boolean", default: true, usedBy: ["hostd"], label: "检查 hc、Herdr、uniflo 新版本", doc: "Once a day, look for newer hc, Herdr app and uniflo releases (needs update.autoCheck)." },
+  { key: "update.autoInstall", type: "boolean", default: false, usedBy: ALL, label: "空闲时自动更新本机组件", doc: "Opt into guarded installation on this computer. Requires update.autoCheck. Running sessions are left alone.", env: "HERDR_POCKET_AUTO_UPGRADE" },
   { key: "logging.level", type: "enum", values: ["debug", "info", "warn", "error"], default: "info", usedBy: ALL, label: "日志级别", doc: "Lowest level written and uploaded." },
   { key: "logging.upload", type: "boolean", default: true, usedBy: ["hostd", "desktop"], label: "上传日志到中转服务", doc: "Send this device's log lines to the relay (`herdr-pocket logs` reads them)." },
   { key: "logging.keepDays", type: "integer", min: 1, max: 90, default: 7, usedBy: D, label: "本地日志保留天数", doc: "Days of local log files the desktop app keeps." },

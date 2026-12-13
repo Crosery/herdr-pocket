@@ -143,6 +143,8 @@ export async function supervised(root: string, pid: number): Promise<boolean> {
 
 const probe = (): Promise<RuntimeHealth> => control(CONTROL_SOCKET, { op: "upgrade-health" }, PROBE_TIMEOUT_MS);
 
+export class HostBusyError extends Error {}
+
 /** Confirm both the physical release and the OS manager's live child before any changes. */
 export async function preflightHost(root: string): Promise<RuntimeHealth> {
   const current = linkTarget(root, "current");
@@ -164,7 +166,7 @@ export async function preflightHost(root: string): Promise<RuntimeHealth> {
   ) {
     throw new Error("hostd 本机 RPC 或中继连接尚未就绪，暂缓升级");
   }
-  if (state.busy) throw new Error("当前有活跃任务或操控会话，已暂缓升级，请空闲后重试");
+  if (state.busy) throw new HostBusyError("当前有活跃任务或操控会话，已暂缓升级，请空闲后重试");
   return state;
 }
 
