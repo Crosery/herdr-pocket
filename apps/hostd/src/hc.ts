@@ -821,6 +821,19 @@ export interface AppNames {
 /** Interpreters an agent program runs inside; their name says nothing about the agent. */
 const RUNTIMES = new Set(["node", "bun", "deno", "python", "python3", "py", "cmd", "npx"]);
 
+/** hc validates the entire keys array before writing. Only this structured
+ * rejection proves that switching transports will not duplicate a command. */
+function rejectedKeyName(err: unknown, bin: string): boolean {
+  const prefix = `${bin} keys failed: `;
+  if (!(err instanceof Error) || !err.message.startsWith(prefix)) return false;
+  try {
+    const { error } = JSON.parse(err.message.slice(prefix.length));
+    return error?.kind === "invalid_params" && typeof error.message === "string" && error.message.startsWith("unknown key ");
+  } catch {
+    return false;
+  }
+}
+
 const KEY_ALIASES: Record<string, string> = {
   enter: "enter",
   return: "enter",
@@ -1375,7 +1388,8 @@ export class HcAdapter extends EventEmitter {
         return res;
       });
     };
-    return attempt(true);
+    // A broken connection can lose the reply after a shell command already ran.
+    return attempt(method !== "terminal.send");
   }
 
   /** One RPC request over the reused persistent unsubscribed `hc connect` channel. */
@@ -1763,9 +1777,22 @@ export class HcAdapter extends EventEmitter {
       if (started || /[\x00-\x1f\x7f]/.test(text)) throw err;
       await this.list();
       checkShell();
-      const keys = Array.from(text, (c) => c === " " ? "space" : c);
+      // hc normalizes key names to lowercase, including single letters.
+      const keys = Array.from(text, (c) => c === " " ? "space" : /[A-Z]/.test(c) ? `shift+${c.toLowerCase()}` : c);
       if (enter) keys.push("enter");
-      if (keys.length) await run(this.hcBin, ["keys", address, ...keys]);
+      if (!keys.length) return;
+      try {
+        await run(this.hcBin, ["keys", address, ...keys]);
+      } catch (keyError) {
+        if (!enter || !rejectedKeyName(keyError, this.hcBin)) throw keyError;
+        // hc 0.1.23 cannot encode e.g. '%' or CJK as key names. The core's
+        // paste RPC accepts UTF-8. Explicitly omit the peer caller so it cannot
+        // inherit HC_TERMINAL_ID and turn the command into an <hc> message.
+        await this.list();
+        checkShell();
+        const reply = await this.rpcRequest("terminal.send", { terminal: address, text, caller: null });
+        if (!reply?.result || reply.error) throw new Error(reply?.error?.message ?? "shell submission failed");
+      }
     }
   }
 
