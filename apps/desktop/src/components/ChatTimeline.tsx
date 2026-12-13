@@ -1135,6 +1135,7 @@ const ThinkingRowItem = memo(function ThinkingRowItem({
   return (
     <div
       className={`t3-work-block t3-thinking-block${open ? " open" : ""}${streaming ? " is-streaming" : ""}`}
+      data-chat-pos={row.pos}
       data-thinking-streaming={streaming ? "true" : undefined}
     >
       <button
@@ -1302,6 +1303,7 @@ const ToolStepItem = memo(function ToolStepItem({
   onOpenSubAside,
   onOpenFile,
   standalone = false,
+  pos,
 }: {
   step: ToolStep;
   sub?: SubSession;
@@ -1313,6 +1315,7 @@ const ToolStepItem = memo(function ToolStepItem({
   onOpenSubAside?: (sub: SubSession) => void;
   onOpenFile?: (target: string) => void;
   standalone?: boolean;
+  pos?: string;
 }) {
   const [open, setOpen] = useState(false);
   const [showOtherOptions, setShowOtherOptions] = useState(false);
@@ -1354,7 +1357,7 @@ const ToolStepItem = memo(function ToolStepItem({
   );
 
   return (
-    <div className={standalone ? "t3-work-block" : "t3-work-step"}>
+    <div data-chat-pos={pos} className={standalone ? "t3-work-block" : "t3-work-step"}>
       <div className="t3-work-row-wrap">
         <button
           type="button"
@@ -1620,7 +1623,7 @@ const ActivityGroupItem = memo(function ActivityGroupItem({
       : row.headline;
 
   return (
-    <div className={`t3-work-block${groupActive ? " running" : row.failedCount > 0 ? " error" : ""}`}>
+    <div data-chat-pos={row.pos} className={`t3-work-block${groupActive ? " running" : row.failedCount > 0 ? " error" : ""}`}>
       <div className="t3-work-row-wrap">
         <button
           type="button"
@@ -1878,7 +1881,7 @@ const UserRowItem = memo(function UserRowItem({
   };
 
   return (
-    <div className="bubble-row user">
+    <div data-chat-pos={row.pos} className="bubble-row user">
       {row.text ? (
         <div className={`bubble user${isLong && !expanded ? " is-folded" : ""}`}>
           <div className="user-msg-body">
@@ -2142,7 +2145,7 @@ const AssistantRowItem = memo(function AssistantRowItem({
   const assistantVideoTargets = useMemo(() => extractVideoTargets(row.text), [row.text]);
   const shortModel = row.model ? shortModelLabel(row.model) : undefined;
   return (
-    <div className={`bubble-row assistant t3-assistant-row${explicitPartial ? " is-streaming" : ""}`}>
+    <div data-chat-pos={row.pos} className={`bubble-row assistant t3-assistant-row${explicitPartial ? " is-streaming" : ""}`}>
       {useLiveStream ? (
         <StreamingAssistantBody
           targetText={row.text}
@@ -2268,6 +2271,7 @@ export const CommandResultCard = memo(function CommandResultCard({
   return (
     <div
       className={`chat-cmd-card${isError ? " is-error" : ""}${interactive ? " is-interactive" : ""}`}
+      data-chat-pos={pos}
       title={fullTimeTitle(ts, pos)}
     >
       <div className="chat-cmd-head">
@@ -2486,6 +2490,7 @@ export const ChatTimelineRows = memo(function ChatTimelineRows({
                 onOpenSubAside={onOpenSubAside}
                 onOpenFile={onOpenFile}
                 standalone
+                pos={row.pos}
               />
             );
           case "activity_group":
@@ -2524,7 +2529,7 @@ export const ChatTimelineRows = memo(function ChatTimelineRows({
           }
           case "system":
             return (
-              <details key={row.id} className="t3-inline-thought">
+              <details key={row.id} data-chat-pos={row.pos} className="t3-inline-thought">
                 <summary>
                   <Info size={12} />
                   <span>{row.summary}</span>
@@ -2548,13 +2553,13 @@ export const ChatTimelineRows = memo(function ChatTimelineRows({
             );
           case "compact_notice":
             return (
-              <div key={row.id} className="chat-compact-sep" title={fullTimeTitle(row.ts, row.pos)}>
+              <div key={row.id} data-chat-pos={row.pos} className="chat-compact-sep" title={fullTimeTitle(row.ts, row.pos)}>
                 <span>{row.summary}</span>
               </div>
             );
           case "session_reset":
             return (
-              <div key={row.id} className="chat-compact-sep" title={fullTimeTitle(row.ts, row.pos)}>
+              <div key={row.id} data-chat-pos={row.pos} className="chat-compact-sep" title={fullTimeTitle(row.ts, row.pos)}>
                 <span style={{ display: "inline-flex", alignItems: "center", gap: 5 }}>
                   <Eraser size={12} />
                   <span>{row.summary}</span>
@@ -2563,7 +2568,7 @@ export const ChatTimelineRows = memo(function ChatTimelineRows({
             );
           case "model_switch":
             return (
-              <div key={row.id} className="chat-model-switch-sep" title={fullTimeTitle(row.ts, row.pos)}>
+              <div key={row.id} data-chat-pos={row.pos} className="chat-model-switch-sep" title={fullTimeTitle(row.ts, row.pos)}>
                 <span className="chat-model-switch-pill">
                   <Cpu size={12} />
                   <span className="truncate">{row.label}</span>

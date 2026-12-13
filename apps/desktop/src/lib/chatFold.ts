@@ -106,7 +106,7 @@ export type ChatRow =
     }
   | { kind: "turn_end"; id: string; ts: number; pos?: string };
 
-const KEEP_EVENTS = 4000;
+export const KEEP_EVENTS = 4000;
 const MAX_PAGINATED_EVENTS = 20_000;
 
 function sameToolInput(a: unknown, b: unknown): boolean {

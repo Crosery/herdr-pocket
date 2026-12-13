@@ -1,4 +1,5 @@
 import type { ConvEvent } from "@herdr-pocket/protocol";
+import { KEEP_EVENTS } from "./chatFold";
 import { logger } from "./log";
 
 export const CHAT_AUTO_FILL_BUFFER_PX = 96;
@@ -9,6 +10,94 @@ export const CHAT_USER_SCROLL_UP_SLOP_PX = 2;
 export const CHAT_USER_WHEEL_UP_GRACE_MS = 250;
 export const CHAT_SMOOTH_SCROLL_SETTLE_MS = 600;
 export const CHAT_LAYOUT_GAP_SETTLE_DELAY_MS = 120;
+
+// Reuse the existing live-event limit for exceptionally dense collapsed timelines.
+// The ordinary 240 → 180 window still applies when the tail fills the viewport.
+export function foregroundTailKeep(events: readonly ConvEvent[], keep: number, bufferedPos?: string): number {
+  if (!bufferedPos) return keep;
+  const start = events.findIndex((event) => event.pos === bufferedPos);
+  return start < 0 ? keep : Math.min(KEEP_EVENTS, Math.max(keep, events.length - start));
+}
+
+// The column is ordered vertically. Avoid measuring the entire off-screen history to find one row.
+function rowAt(column: HTMLElement, y: number): number {
+  let lo = 0;
+  let hi = column.children.length;
+  while (lo < hi) {
+    const mid = (lo + hi) >>> 1;
+    if (column.children[mid]!.getBoundingClientRect().top <= y) lo = mid + 1;
+    else hi = mid;
+  }
+  return lo - 1;
+}
+
+/** Protect a complete folded row above the refill line, even during smooth return to bottom. */
+export function bufferedChatPosition(el: HTMLElement, column: HTMLElement): string | undefined {
+  const bottomTop = el.getBoundingClientRect().top + el.scrollHeight - el.clientHeight - el.scrollTop;
+  const first = rowAt(column, bottomTop - CHAT_AUTO_FILL_BUFFER_PX);
+  for (let i = Math.max(0, first); i >= 0; i--) {
+    const pos = (column.children[i] as HTMLElement | undefined)?.dataset.chatPos;
+    if (pos) return pos;
+  }
+}
+
+export const CHAT_HISTORY_LOAD_EDGE_PX = 180;
+
+export function shouldPageHistory(top: number, prevTop: number, pinned: boolean, userInput: boolean): boolean {
+  return userInput && !pinned && top < prevTop && top <= CHAT_HISTORY_LOAD_EDGE_PX;
+}
+
+// Matches the measured :nth-last-child tail in chat-tools.css. When a live append
+// moves a bubble into content-visibility:auto, WebKit otherwise substitutes 44px.
+const CHAT_MEASURED_TAIL_ROWS = 48;
+
+export function rememberChatTailSizes(column: HTMLElement): void {
+  const rows = column.children;
+  const sizes: [HTMLElement, number][] = [];
+  for (let i = Math.max(0, rows.length - CHAT_MEASURED_TAIL_ROWS); i < rows.length; i++) {
+    const row = rows[i] as HTMLElement;
+    if (row.classList.contains("bubble-row")) sizes.push([row, row.getBoundingClientRect().height]);
+  }
+  // Batch writes after reads. This is an offscreen estimate, never a fixed rendered height.
+  for (const [row, height] of sizes) {
+    if (height > 0) row.style.containIntrinsicHeight = `auto ${height}px`;
+  }
+}
+
+export interface ReadingAnchor {
+  row: Element;
+  contentTop: number;
+  remainder: number;
+}
+
+/** Store a row in content coordinates so a concurrent wheel delta is never undone. */
+export function captureReadingAnchor(
+  el: HTMLElement,
+  column: HTMLElement,
+  previous?: ReadingAnchor | null,
+): ReadingAnchor | null {
+  const top = el.getBoundingClientRect().top;
+  const row = column.children[Math.max(0, rowAt(column, top + el.clientHeight / 2))];
+  if (!row) return null;
+  const remainder = previous && column.contains(previous.row) ? previous.remainder : 0;
+  return { row, contentTop: row.getBoundingClientRect().top - top + el.scrollTop, remainder };
+}
+
+export function restoreReadingAnchor(el: HTMLElement, column: HTMLElement, anchor: ReadingAnchor | null): number {
+  if (!anchor || !column.contains(anchor.row)) return 0;
+  const previous = el.scrollTop;
+  const contentTop = anchor.row.getBoundingClientRect().top - el.getBoundingClientRect().top + previous;
+  if (contentTop === anchor.contentTop) return 0;
+  const target = previous + (contentTop - anchor.contentTop) + anchor.remainder;
+  anchor.contentTop = contentTop;
+  el.scrollTop = target;
+  // WebKit truncates fractional scrollTop. Use the nearer pixel and carry the
+  // residual across anchor refreshes, but never carry a viewport clamp.
+  if (Math.abs(target - el.scrollTop) > 0.5) el.scrollTop = Math.round(target);
+  const remainder = target - el.scrollTop;
+  anchor.remainder = Math.abs(remainder) <= 0.5 ? remainder : 0;
+  return el.scrollTop - previous;
+}
 
 /** Clamped bottom `scrollTop` (`max(0, scrollHeight - clientHeight)`) preventing WKWebView overshoot. */
 export function computeClampedBottomScrollTop(scrollHeight: number, clientHeight: number): number {
