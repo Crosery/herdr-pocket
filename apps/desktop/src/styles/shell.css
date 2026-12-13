@@ -2509,7 +2509,9 @@
 .v3-mode-switch {
   flex: none;
   display: inline-flex;
+  flex-wrap: nowrap;
   align-items: center;
+  white-space: nowrap;
   gap: 2px;
   padding: 2px;
   border-radius: 6px;
