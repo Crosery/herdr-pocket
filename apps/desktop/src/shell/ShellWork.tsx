@@ -672,7 +672,7 @@ const TabChip = memo(function TabChip({
                     : primaryContent.kind === "ai-browser"
                       ? `${primaryContent.title}（AI 浏览器）`
                       : primaryContent.kind === "tasks"
-                        ? `${primaryContent.title}（日历 Channel 看板）`
+                        ? primaryContent.title
                         : primaryContent.url
       }
       onClick={() => {
@@ -1519,7 +1519,7 @@ export const ShellTabs = memo(function ShellTabs({ onNewTerminal, onNewAgent, pa
             <PocketHintButton
               type="button"
               className={`v3-panel-btn${hasTasksTabActive ? " on" : ""}`}
-              tooltip="打开日历任务看板"
+              tooltip="打开任务"
               onClick={() => openTasksTab()}
             >
               <Calendar size={14} />
@@ -1601,7 +1601,7 @@ export const ShellTabs = memo(function ShellTabs({ onNewTerminal, onNewAgent, pa
               data-testid="topbar-toolbox-trigger"
               aria-haspopup="menu"
               aria-expanded={toolboxOpen}
-              title="工具抽屉（任务看板 / 文件 / Git / 浏览器 / 小羊助理）"
+              title="工具抽屉（任务 / 文件 / Git / 浏览器 / 小羊助理）"
               onClick={() => setToolboxOpen((v) => !v)}
               onPointerDown={(e) => e.stopPropagation()}
             >
@@ -1643,8 +1643,8 @@ export const ShellTabs = memo(function ShellTabs({ onNewTerminal, onNewAgent, pa
               >
                 <span className="v3-toolbox-ic"><Calendar size={14} /></span>
                 <span className="v3-toolbox-txt">
-                  <strong>日历任务看板</strong>
-                  <small>拖拽排期 · HRP 派发 · 上游订阅</small>
+                  <strong>任务</strong>
+                  <small>月历视图 · 排期 · 云端执行追溯</small>
                 </span>
                 {taskBoardCount > 0 ? <span className="v3-toolbox-pill mono num">{taskBoardCount}</span> : null}
               </button>
@@ -1756,7 +1756,7 @@ export const ShellTabs = memo(function ShellTabs({ onNewTerminal, onNewAgent, pa
         <Popup x={newMenu.x} y={newMenu.y} onClose={() => setNewMenu(null)} dataTour="tabs-new-popup" telemetrySurface="popover:new-tab">
           <MenuItem label="新建终端" icon={Terminal} keys={shortcutText("newAgent")} onClick={() => (setNewMenu(null), onNewTerminal())} />
           <MenuItem label="新建 Agent…" icon={Plus} keys={shortcutText("newAgentDialog")} onClick={() => (setNewMenu(null), onNewAgent())} />
-          <MenuItem label="打开日历任务看板" icon={Calendar} onClick={() => (setNewMenu(null), openTasksTab())} />
+          <MenuItem label="打开任务" icon={Calendar} onClick={() => (setNewMenu(null), openTasksTab())} />
           <MenuItem label="恢复中断 / 历史会话…" icon={RotateCcw} onClick={() => (setNewMenu(null), openRecoveryModal())} />
           <MenuItem
             label="浏览器空间总览…"
@@ -2312,8 +2312,8 @@ const PaneHead = memo(function PaneHead({
   } else if (content.kind === "tasks") {
     icon = <Calendar size={14} style={{ color: "var(--accent-text)" }} />;
     name = content.title || "任务看板";
-    sub = "日历 Channel · HRP 协作";
-    subTitle = "日历任务看板（拖拽排期、HRP 分配、上游订阅）";
+    sub = "月历 · 待办与云端追溯";
+    subTitle = "任务 · 月历视图与云端执行追溯";
   } else {
     icon = <Globe size={14} />;
     name = content.title === "about:blank" ? "新网页" : content.title;
@@ -3359,7 +3359,7 @@ const SplitPaneSlot = memo(function SplitPaneSlot({
               <FileViewer key={paneKey} tab={content} agent={agent} embedded onHeadState={setFileHead} />
             </PocketErrorBoundary>
           ) : content.kind === "tasks" ? (
-            <PocketErrorBoundary resetKey={paneKey} title="日历任务看板加载出错">
+            <PocketErrorBoundary resetKey={paneKey} title="任务视图加载出错">
               <Suspense fallback={<div className="muted" style={{ padding: 20 }}>正在加载任务看板…</div>}>
                 <TaskBoardView />
               </Suspense>

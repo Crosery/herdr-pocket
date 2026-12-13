@@ -2356,7 +2356,7 @@
 
 .composer-model-combo .composer-model-label {
   display: block;
-  min-width: 0;
+  min-width: 46px;
   max-width: 148px;
   overflow: hidden;
   text-overflow: ellipsis;
@@ -2400,29 +2400,45 @@
   background: color-mix(in srgb, var(--surface) 60%, transparent);
 }
 
+.composer-auto-resume-short {
+  display: none;
+}
+
 /* Multi-resolution container-query protection for 2-pane / 3-pane split composers */
-@container composer (max-width: 480px) {
-  .composer-auto-resume-label {
+@container composer (max-width: 520px) {
+  .composer-auto-resume-full {
     display: none;
+  }
+  .composer-auto-resume-short {
+    display: inline;
   }
   .composer-auto-resume-btn {
     padding: 0 6px;
   }
   .composer-model-combo .composer-model-label {
-    max-width: 96px;
+    min-width: 48px;
+    max-width: 104px;
   }
 }
 
-@container composer (max-width: 430px) {
+@container composer (max-width: 450px) {
+  .composer-steer-full {
+    display: none;
+  }
+  .composer-steer-pill {
+    padding: 0 8px;
+    height: 30px;
+    font-size: calc(11.5px * var(--ts, 1));
+  }
   .composer-hud-sep,
   .composer-hud-cache {
     display: none;
   }
   .composer-foot {
-    gap: 5px;
+    gap: 4px;
   }
   .composer-tools {
-    gap: 4px;
+    gap: 3px;
   }
   .composer-model-combo .composer-model-btn {
     padding: 0 5px 0 6px;
@@ -2431,33 +2447,34 @@
   .composer-model-combo .composer-effort-btn {
     padding: 0 5px;
   }
+  .composer-model-combo .composer-model-label {
+    min-width: 42px;
+    max-width: 82px;
+  }
 }
 
-@container composer (max-width: 360px) {
-  .composer-steer-full {
-    display: none;
-  }
-  .composer-steer-pill {
-    padding: 0 8px;
-    height: 30px;
-    font-size: calc(11px * var(--ts, 1));
+@container composer (max-width: 355px) {
+  .composer-auto-resume-btn {
+    padding: 0 5px;
+    gap: 2px;
   }
   .composer-model-combo .composer-model-label {
-    max-width: 68px;
+    min-width: 38px;
+    max-width: 64px;
   }
   .composer-hud-pill {
-    padding: 0 5px;
+    padding: 0 4px;
   }
 }
 
 /* Dynamic Auto-Resume toggle chip & live countdown banner */
 .composer-auto-resume-btn {
   appearance: none;
-  border: 1px solid transparent;
+  border: 1px solid color-mix(in srgb, var(--divider) 75%, transparent);
   background: transparent;
   color: var(--muted);
   height: 26px;
-  padding: 0 7px;
+  padding: 0 8px;
   border-radius: 999px;
   display: inline-flex;
   align-items: center;
@@ -2468,6 +2485,10 @@
   flex: none;
   white-space: nowrap;
   transition: background 0.14s ease, border-color 0.14s ease, color 0.14s ease;
+}
+
+.composer-auto-resume-ic {
+  flex: none;
 }
 
 .composer-auto-resume-btn:hover {
@@ -4559,4 +4580,37 @@ html[data-app-focused="false"] .effort-cosmic-star,
   }
   .peer-head :is(.pk-btn, .pk-icon-btn), .peer-return :is(.pk-btn, .pk-icon-btn) { min-height: 36px; }
   .peer-head .pk-icon-btn.sm, .peer-return .pk-icon-btn.sm { width: 36px; }
+}
+
+
+/* ── Wave C: Native Effort Slider Stop Labels ── */
+.effort-slider-stops {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 2px;
+  padding: 2px 6px 0;
+}
+
+.effort-slider-stop {
+  appearance: none;
+  border: 0;
+  background: transparent;
+  color: var(--faint);
+  font-size: calc(10.5px * var(--ts, 1));
+  font-weight: 500;
+  padding: 2px 4px;
+  border-radius: 5px;
+  cursor: pointer;
+  transition: color 0.14s ease, background 0.14s ease;
+}
+
+.effort-slider-stop:hover:not(:disabled) {
+  color: var(--ink);
+  background: var(--surface-2);
+}
+
+.effort-slider-stop.is-active {
+  color: var(--ink);
+  font-weight: 700;
 }

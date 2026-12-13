@@ -245,12 +245,15 @@ function HostToolCard({
           : "正在更新…";
     const hostdTerminal = id === "hostd" && !hostUpgradeActive ? hostUpgrade : undefined;
 
+    const showStaticStatus = !active && !queued && !hostdTerminal && !done;
     return (
       <span className="tool-actions">
-        {newer ? (
-          <span className="tool-newer">可更新到 {newer}</span>
-        ) : known ? (
-          <span className="faint">最新</span>
+        {showStaticStatus ? (
+          newer ? (
+            <span className="tool-newer">可更新到 {newer}</span>
+          ) : known ? (
+            <span className="faint">最新</span>
+          ) : null
         ) : null}
         {active ? (
           <span className="tool-status-busy" title={busyText}>{busyText}</span>
@@ -365,16 +368,76 @@ function HostToolCard({
  * Settings › 更新: inspect & directly update host tools across macOS, Windows, and Linux.
  */
 export function ToolVersionsSection() {
+  const toast = useToast();
   const devices = liveStore.use((s) => s.devices);
   const autoCheck = useClientConfig().update.autoCheck;
+  const [fleetUpdating, setFleetUpdating] = useState(false);
   const hosts = Object.values(devices)
     .filter((d) => d.kind === "host" && d.online)
     .sort((a, b) => a.name.localeCompare(b.name));
   const { byHost, refreshHost } = useHostTools(hosts);
 
+  const fleetOutdated = hosts
+    .map((h) => {
+      const entry = byHost[h.id];
+      if (!entry || entry === "loading" || entry === "error") return null;
+      const tools = entry.tools;
+      const hostVer = entry.hostVersion;
+      const hostTargetVer = tools.latest?.hostd ?? appVersion();
+      const hostOutdated = Boolean(hostVer && hostTargetVer && compareVersions(bare(hostTargetVer), bare(hostVer)) > 0);
+      const installed = TOOLS.filter((t) => tools[t.id]);
+      const targets: HostToolId[] = [
+        ...installed.filter((t) => newerOf(tools, t.id)).map((t) => t.id),
+        ...(hostOutdated ? (["hostd"] as HostToolId[]) : []),
+      ];
+      if (!targets.length) return null;
+      return { host: h, targets, hostVer, hostTargetVer };
+    })
+    .filter((x): x is NonNullable<typeof x> => x !== null);
+
+  const handleUpdateAllHosts = async () => {
+    if (fleetUpdating || fleetOutdated.length === 0) return;
+    setFleetUpdating(true);
+    try {
+      await Promise.allSettled(
+        fleetOutdated.map(async ({ host, targets, hostVer, hostTargetVer }) => {
+          await dispatchHostToolUpdate({
+            hostId: host.id,
+            hostName: host.name,
+            targets,
+            fromVersion: hostVer || host.version,
+            targetVersion: hostTargetVer,
+            onToast: toast,
+            runNonHostd: async (nonHostdTargets) => {
+              await rpcCall(host.id, "tools.update", { targets: nonHostdTargets, waitMs: 12_000 }, 20_000);
+            },
+          });
+          await refreshHost(host.id, false);
+        }),
+      );
+      toast(`已向 ${fleetOutdated.length} 台在线电脑下发更新`);
+    } finally {
+      setFleetUpdating(false);
+    }
+  };
+
   return (
     <>
-      <SetHeading>电脑端组件（hc、Herdr、uniflo）</SetHeading>
+      <div className="between wrap" style={{ gap: 8, alignItems: "center" }}>
+        <SetHeading>电脑端组件（hc、Herdr、uniflo）</SetHeading>
+        {fleetOutdated.length > 1 ? (
+          <PocketButton
+            size="sm"
+            variant="primary"
+            disabled={fleetUpdating}
+            data-testid="fleet-update-all-btn"
+            onClick={() => void handleUpdateAllHosts()}
+          >
+            <ArrowUpCircle size={12.5} className={fleetUpdating ? "pk-spin" : undefined} />
+            <span>{fleetUpdating ? "正在下发全设备更新…" : `一键更新全部设备 (${fleetOutdated.length} 台)`}</span>
+          </PocketButton>
+        ) : null}
+      </div>
       {hosts.length === 0 ? (
         <SetRow title="没有在线电脑" />
       ) : (

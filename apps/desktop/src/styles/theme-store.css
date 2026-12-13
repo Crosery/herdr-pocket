@@ -753,3 +753,197 @@
 .wb-tab svg.file-type-icon {
   flex-shrink: 0;
 }
+
+
+/* ── Wave C: Raycast / Obsidian Unified Extension Marketplace Cards ── */
+.ext-mkt-sec {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  min-width: 0;
+}
+
+.ext-sec-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.ext-sec-row .sf-h {
+  margin: 0;
+}
+
+.ext-sec-more {
+  appearance: none;
+  border: 0;
+  background: transparent;
+  color: var(--muted);
+  font-size: calc(11.5px * var(--ts, 1));
+  font-weight: 550;
+  padding: 2px 6px;
+  border-radius: 6px;
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  cursor: pointer;
+}
+
+.ext-sec-more:hover {
+  color: var(--accent-text);
+  background: var(--accent-soft);
+}
+
+.ext-unified-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(min(100%, 262px), 1fr));
+  gap: 10px;
+  align-items: stretch;
+}
+
+.ts-card.is-unified {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  padding: 13px 14px 11px;
+  border-radius: 10px;
+  border: 1px solid var(--divider);
+  background: var(--surface);
+  box-shadow: none;
+  transition: border-color 140ms ease, background 140ms ease;
+}
+
+.ts-card.is-unified:hover {
+  border-color: color-mix(in srgb, var(--line-pink) 80%, var(--divider));
+  background: color-mix(in srgb, var(--surface-2) 38%, var(--surface));
+}
+
+.ts-card.is-unified.is-active {
+  border-color: color-mix(in srgb, var(--accent-text) 52%, var(--divider));
+  background: color-mix(in srgb, var(--accent-soft) 24%, var(--surface));
+  box-shadow: none;
+}
+
+.ts-uni-top {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  min-width: 0;
+}
+
+.ts-swatch-emblem {
+  width: 38px;
+  height: 38px;
+  border-radius: 9px;
+  overflow: hidden;
+  border: 1px solid color-mix(in srgb, var(--ink) 12%, transparent);
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  grid-template-rows: 1fr 1fr;
+  flex: none;
+}
+
+.ts-swatch-emblem.is-clickable {
+  cursor: pointer;
+}
+
+.ts-swatch-emblem.is-empty {
+  background: var(--surface-2);
+}
+
+.ts-emblem-q {
+  display: block;
+  width: 100%;
+  height: 100%;
+}
+
+.ts-uni-icon-preview {
+  width: 38px;
+  height: 38px;
+  border-radius: 9px;
+  overflow: hidden;
+  border: 1px solid var(--divider);
+  background: var(--surface-2);
+  display: grid;
+  place-items: center;
+  flex: none;
+}
+
+.ts-uni-icon-preview > * {
+  transform: scale(0.56);
+  transform-origin: center;
+}
+
+.ext-plugin-icon.is-uni {
+  width: 38px;
+  height: 38px;
+  border-radius: 9px;
+}
+
+.ts-uni-meta {
+  flex: 1 1 auto;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.ts-uni-sub {
+  font-size: calc(11px * var(--ts, 1));
+  color: var(--faint);
+}
+
+.ts-card.is-unified .ts-card-desc {
+  -webkit-line-clamp: 2;
+  min-height: calc(1.48em * 2);
+  font-size: calc(12px * var(--ts, 1));
+  line-height: 1.48;
+  color: var(--muted);
+}
+
+.ts-uni-foot {
+  margin-top: auto;
+  padding-top: 9px;
+  border-top: 1px solid color-mix(in srgb, var(--divider) 70%, transparent);
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  min-width: 0;
+}
+
+.ts-card.is-unified .ts-card-actions {
+  margin-top: 0;
+  margin-left: auto;
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  flex: none;
+}
+
+.ts-mini-swatches {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+}
+
+.ts-mini-swatches i {
+  display: block;
+  width: 8px;
+  height: 8px;
+  border-radius: 999px;
+  border: 1px solid color-mix(in srgb, var(--ink) 18%, transparent);
+}
+
+.ts-active-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  height: 24px;
+  padding: 0 8px;
+  border-radius: 7px;
+  background: var(--accent-soft);
+  color: var(--accent-text);
+  font-size: calc(11px * var(--ts, 1));
+  font-weight: 650;
+}

@@ -1,43 +1,47 @@
 import { useCallback, useEffect, useState } from "react";
-import { Check, FlaskConical, RefreshCw, Sparkles, Waypoints } from "lucide-react";
+import {
+  ArrowRight,
+  Check,
+  ChevronRight,
+  FlaskConical,
+  FolderKanban,
+  Globe,
+  Monitor,
+  RefreshCw,
+  Sparkles,
+  Waypoints,
+} from "lucide-react";
 import { isTauri } from "../../lib/bridge";
 import { setConfig, useClientConfig } from "../../lib/config";
 import { native, type HrpCliStatus } from "../../lib/native";
+import { openSettingsFrame } from "../../shell/shellStore";
 import { PocketBadge, PocketButton, PocketSwitch, useToast } from "../../components/PocketUI";
-import { ModelBrandIcon } from "../../components/ModelBrandIcon";
 import { SwarmHexIcon } from "../../components/harnesses/SwarmHiveVisuals";
-import { HarnessAdapterPreview } from "../../components/harnesses/HarnessFeatureBadges";
-import { PaneTitle, SetHeading, SetRow } from "./rows";
+import { PaneTitle, SetHeading } from "./rows";
 
 /**
- * Experimental features pane (`experimental.*`).
- * Hosts the default-on HRP Cross-Session Auto-Collaboration switch & live multi-harness
- * skill sync matrix, plus modular special-mode harness highlights (AGY Swarm Hive & DSH-TUI).
+ * Experimental features pane (`experimental.*` + experimental plugins).
+ * Keeps the primary list focused exclusively on real experimental capabilities:
+ *   1. AI 浏览器 (AI Browser)
+ *   2. DeepSeek 风格悬浮轮次刻度导航 (Turn Rail)
+ *   3. OpenCU 跨端桌面操控 (Computer Use)
+ *   4. 空间组合 (Space Groups — default OFF)
+ * Graduated built-in capabilities stay tucked inside a collapsed disclosure at the bottom.
  */
 export function ExperimentalPane() {
   const toast = useToast();
   const cfg = useClientConfig();
   const inTauri = isTauri();
+
+  const aiBrowserOn = Boolean(cfg.plugins?.aiBrowser);
+  const openCuOn = Boolean(cfg.plugins?.computerUse);
+  const chatTurnRail = cfg.experimental?.chatTurnRail !== false;
+  const spaceGroups = cfg.experimental?.spaceGroups === true;
+
+  // Graduated built-in capabilities (kept in collapsed disclosure for advanced overrides)
   const hrpAutoCollab = cfg.experimental?.hrpAutoCollab !== false;
   const swarmHiveView = cfg.experimental?.swarmHiveView !== false;
   const dshTuiAdapter = cfg.experimental?.dshTuiAdapter !== false;
-  const chatTurnRail = cfg.experimental?.chatTurnRail !== false;
-
-  const handleToggleExperimentalFlag = useCallback(
-    async (
-      key: "experimental.swarmHiveView" | "experimental.dshTuiAdapter" | "experimental.chatTurnRail",
-      checked: boolean,
-      label: string,
-    ) => {
-      try {
-        await setConfig(key, checked);
-        toast(checked ? `已开启${label}` : `已关闭${label}`);
-      } catch (err) {
-        toast((err as Error).message || "更新实验性开关失败", true);
-      }
-    },
-    [toast],
-  );
 
   const [status, setStatus] = useState<HrpCliStatus | null>(null);
   const [syncing, setSyncing] = useState(false);
@@ -55,6 +59,28 @@ export function ExperimentalPane() {
   useEffect(() => {
     void refreshStatus();
   }, [refreshStatus]);
+
+  const handleToggleFlag = useCallback(
+    async (
+      key:
+        | "plugins.aiBrowser"
+        | "plugins.computerUse"
+        | "experimental.chatTurnRail"
+        | "experimental.spaceGroups"
+        | "experimental.swarmHiveView"
+        | "experimental.dshTuiAdapter",
+      checked: boolean,
+      label: string,
+    ) => {
+      try {
+        await setConfig(key, checked);
+        toast(checked ? `已开启${label}` : `已关闭${label}`);
+      } catch (err) {
+        toast((err as Error).message || "更新开关失败", true);
+      }
+    },
+    [toast],
+  );
 
   const handleToggleHrpAutoCollab = useCallback(
     async (checked: boolean) => {
@@ -74,7 +100,7 @@ export function ExperimentalPane() {
           toast(checked ? "已开启 HRP 自动跨会话协作" : "已关闭 HRP 自动跨会话协作");
         }
       } catch (err) {
-        toast((err as Error).message || "更新实验性开关失败", true);
+        toast((err as Error).message || "更新开关失败", true);
       }
     },
     [inTauri, refreshStatus, toast],
@@ -104,194 +130,193 @@ export function ExperimentalPane() {
     <div className="pane" data-testid="experimental-settings-pane">
       <PaneTitle
         title="实验性功能"
-        about="默认启用的前沿多 Agent 协同能力与模块化 Harness 专属适配，可随时一键开关"
+        about="正在快速迭代的前沿能力；成熟能力已默认内置，此处仅保留仍在实验阶段的特性"
       />
 
-      <SetHeading>跨会话协作</SetHeading>
-      <SetRow
-        title="HRP 自动跨会话协作"
-        about="默认开启。各 AI 在实例内部继续使用原生子 Agent / 蜂群；跨窗口、跨空间、跨设备沟通与排布时，通过精简 HRP Skill 自动发现并协同，不向聊天正文注入提示词噪音。"
-      >
-        <PocketSwitch
-          checked={hrpAutoCollab}
-          onCheckedChange={(v) => void handleToggleHrpAutoCollab(v)}
-          label="HRP 自动跨会话协作"
-          data-testid="exp-hrp-auto-collab-switch"
-        />
-      </SetRow>
+      <SetHeading>实验特性</SetHeading>
 
-      <div className="sf-net-card" style={{ marginTop: 10 }}>
+      {/* 1. AI Browser */}
+      <div className="sf-net-card" data-testid="exp-card-ai-browser">
         <div className="sf-net-card-top">
           <div className="sf-net-card-main">
             <div className="sf-net-card-title">
-              <Waypoints size={15} />
-              <span>AI 跨边界协作发现状态</span>
-              <PocketBadge tone={hrpAutoCollab ? "mint" : "neutral"}>
-                {hrpAutoCollab ? "默认已启用" : "已关闭"}
+              <Globe size={15} />
+              <span>AI 浏览器</span>
+              <PocketBadge tone={aiBrowserOn ? "mint" : "neutral"}>
+                {aiBrowserOn ? "已开启" : "已关闭"}
               </PocketBadge>
             </div>
             <div className="sf-net-card-meta">
-              支持自动同步精简指引至 Claude Code、Codex、Antigravity / Gemini、DeepSeek Harness（dsh-tui）与 OMP 技能目录，让所有 AI 自动知晓 <code className="exp-inline-code">hrp where</code>、<code className="exp-inline-code">hrp agents read</code> 与 <code className="exp-inline-code">hrp agents tell</code>。
-            </div>
-            <div style={{ display: "flex", flexWrap: "wrap", gap: 6, marginTop: 8 }}>
-              {targets.length > 0 ? (
-                targets.map((t) => (
-                  <PocketBadge
-                    key={t.harness}
-                    tone={t.installed ? (t.upToDate ? "mint" : "warn") : "neutral"}
-                  >
-                    {t.harness} · {t.installed ? (t.upToDate ? "已就绪" : "待同步") : "未同步"}
-                  </PocketBadge>
-                ))
-              ) : (
-                <>
-                  <PocketBadge tone="sky">agents</PocketBadge>
-                  <PocketBadge tone="sky">claude</PocketBadge>
-                  <PocketBadge tone="sky">codex</PocketBadge>
-                  <PocketBadge tone="sky">gemini / agy</PocketBadge>
-                  <PocketBadge tone="sky">dsh-tui</PocketBadge>
-                  <PocketBadge tone="sky">omp</PocketBadge>
-                </>
-              )}
+              启用受控本地浏览器空间、虚拟光标与 AI 页面协作能力；启用后各 AI 会通过静态精简技能自动知晓何时调用，不干扰已有对话缓存。
             </div>
           </div>
-          <PocketButton
-            size="sm"
-            variant="soft"
-            disabled={syncing}
-            data-testid="exp-hrp-sync-btn"
-            onClick={() => void handleSyncNow()}
-          >
-            {syncing ? <RefreshCw size={13} className="pk-spin" /> : <Check size={13} />}
-            <span>{syncing ? "同步中…" : "立即同步"}</span>
-          </PocketButton>
-        </div>
-      </div>
-
-      <SetHeading>特殊模式与模块化 Harness 专属适配</SetHeading>
-      <div className="sf-net-card">
-        <div className="sf-net-card-top">
-          <div className="sf-net-card-main">
-            <div className="sf-net-card-title">
-              <SwarmHexIcon size={15} />
-              <span>Antigravity 工蜂群（Swarm Hive）列表原生树</span>
-              <PocketBadge tone={swarmHiveView ? "mint" : "neutral"}>
-                {swarmHiveView ? "已启用" : "已关闭"}
-              </PocketBadge>
-            </div>
-            <div className="sf-net-card-meta">
-              识别 Antigravity <code className="exp-inline-code">/swarm</code> 拓扑，直接在侧栏 Agent 列表内折叠展开蜂群树与工蜂状态灯（不再堆砌聊天顶部横幅）。
-            </div>
-            <HarnessAdapterPreview id="agy" />
-          </div>
-          <PocketSwitch
-            checked={swarmHiveView}
-            onCheckedChange={(v) =>
-              void handleToggleExperimentalFlag("experimental.swarmHiveView", v, "Antigravity 工蜂群专属视图")
-            }
-            label="Antigravity 工蜂群专属视图"
-            data-testid="exp-swarm-hive-switch"
-          />
-        </div>
-      </div>
-
-      <div className="sf-net-card" style={{ marginTop: 10 }}>
-        <div className="sf-net-card-top">
-          <div className="sf-net-card-main">
-            <div className="sf-net-card-title">
-              <ModelBrandIcon provider="openai" size={15} />
-              <span>Codex 分段思考滑条与 ∞ 持续模式适配</span>
-              <PocketBadge tone="mint">已内置</PocketBadge>
-            </div>
-            <div className="sf-net-card-meta">
-              还原 ChatGPT 风格分段思考滑条与深紫星空 <code className="exp-inline-code">∞ 持续</code> 动效，窄分屏自适应压缩模型胶囊，支持账号切换即时刷新额度。
-            </div>
-            <HarnessAdapterPreview id="codex" />
+          <div className="row" style={{ gap: 8, alignItems: "center", flexShrink: 0 }}>
+            <PocketButton size="sm" variant="ghost" onClick={() => openSettingsFrame("plugins")}>
+              <span>引擎与详情</span>
+              <ArrowRight size={12} />
+            </PocketButton>
+            <PocketSwitch
+              checked={aiBrowserOn}
+              onCheckedChange={(v) => void handleToggleFlag("plugins.aiBrowser", v, "AI 浏览器")}
+              label="AI 浏览器"
+              data-testid="exp-ai-browser-switch"
+            />
           </div>
         </div>
       </div>
 
-      <div className="sf-net-card" style={{ marginTop: 10 }}>
-        <div className="sf-net-card-top">
-          <div className="sf-net-card-main">
-            <div className="sf-net-card-title">
-              <ModelBrandIcon provider="anthropic" size={15} />
-              <span>Claude Code 子 Agent 谱系与权限交互适配</span>
-              <PocketBadge tone="mint">已内置</PocketBadge>
-            </div>
-            <div className="sf-net-card-meta">
-              原生适配 Claude Code Subagent 调用树折叠、思考预算切换、窄分屏权限确认条自动折行与 5h / 周双窗额度监测。
-            </div>
-            <HarnessAdapterPreview id="claude-code" />
-          </div>
-        </div>
-      </div>
-
-      <div className="sf-net-card" style={{ marginTop: 10 }}>
-        <div className="sf-net-card-top">
-          <div className="sf-net-card-main">
-            <div className="sf-net-card-title">
-              <Sparkles size={15} />
-              <span>DeepSeek Harness（dsh-tui / dst）专属模块</span>
-              <PocketBadge tone={dshTuiAdapter ? "sky" : "neutral"}>
-                {dshTuiAdapter ? "已启用" : "已关闭"}
-              </PocketBadge>
-            </div>
-            <div className="sf-net-card-meta">
-              识别 <code className="exp-inline-code">dsh</code> / <code className="exp-inline-code">dsh-tui</code> / <code className="exp-inline-code">dst</code> 会话、推理等级与编队形态。
-            </div>
-          </div>
-          <PocketSwitch
-            checked={dshTuiAdapter}
-            onCheckedChange={(v) =>
-              void handleToggleExperimentalFlag("experimental.dshTuiAdapter", v, "DeepSeek Harness 专属模块")
-            }
-            label="DeepSeek Harness 专属模块"
-            data-testid="exp-dsh-tui-switch"
-          />
-        </div>
-      </div>
-
-      <div className="sf-net-card" style={{ marginTop: 10 }}>
-        <div className="sf-net-card-top">
-          <div className="sf-net-card-main">
-            <div className="sf-net-card-title">
-              <ModelBrandIcon provider="omp" size={15} />
-              <span>OMP / Pi 角色模型路由与 API 计费隔离</span>
-              <PocketBadge tone="sky">已内置</PocketBadge>
-            </div>
-            <div className="sf-net-card-meta">
-              内置 <code className="exp-inline-code">@smol</code> / <code className="exp-inline-code">@slow</code> / <code className="exp-inline-code">@plan</code> / <code className="exp-inline-code">@commit</code> 角色快切；自动识别 API Key 计费模式，与 OAuth 订阅额度严格隔离。
-            </div>
-            <HarnessAdapterPreview id="omp" />
-          </div>
-        </div>
-      </div>
-
-      <div className="sf-net-card" style={{ marginTop: 10 }}>
+      {/* 2. DeepSeek-style Turn Rail */}
+      <div className="sf-net-card" style={{ marginTop: 10 }} data-testid="exp-card-turn-rail">
         <div className="sf-net-card-top">
           <div className="sf-net-card-main">
             <div className="sf-net-card-title">
               <FlaskConical size={15} />
               <span>DeepSeek 风格悬浮轮次刻度导航</span>
               <PocketBadge tone={chatTurnRail ? "mint" : "neutral"}>
-                {chatTurnRail ? "已启用" : "已关闭"}
+                {chatTurnRail ? "已开启" : "已关闭"}
               </PocketBadge>
             </div>
             <div className="sf-net-card-meta">
-              对话右侧独立槽位刻度线，悬停预览单轮问答，点击任意刻度直达对应位置，不遮挡正文。
+              在对话右侧独立槽位呈现交互刻度线，悬停预览单轮问答，点击任意刻度快速定位对应轮次且不遮挡文字。
             </div>
           </div>
           <PocketSwitch
             checked={chatTurnRail}
-            onCheckedChange={(v) =>
-              void handleToggleExperimentalFlag("experimental.chatTurnRail", v, "悬浮轮次刻度导航")
-            }
+            onCheckedChange={(v) => void handleToggleFlag("experimental.chatTurnRail", v, "悬浮轮次刻度导航")}
             label="悬浮轮次刻度导航"
             data-testid="exp-chat-turn-rail-switch"
           />
         </div>
       </div>
+
+      {/* 3. OpenCU */}
+      <div className="sf-net-card" style={{ marginTop: 10 }} data-testid="exp-card-opencu">
+        <div className="sf-net-card-top">
+          <div className="sf-net-card-main">
+            <div className="sf-net-card-title">
+              <Monitor size={15} />
+              <span>OpenCU 跨端桌面操控</span>
+              <PocketBadge tone={openCuOn ? "mint" : "neutral"}>
+                {openCuOn ? "已开启" : "已关闭"}
+              </PocketBadge>
+            </div>
+            <div className="sf-net-card-meta">
+              由开源 Daily-AC/opencu 驱动的跨平台桌面与 Android 操控能力，支持画中画监控与人工随时接管。
+            </div>
+          </div>
+          <div className="row" style={{ gap: 8, alignItems: "center", flexShrink: 0 }}>
+            <PocketButton size="sm" variant="ghost" onClick={() => openSettingsFrame("plugins")}>
+              <span>权限与安装</span>
+              <ArrowRight size={12} />
+            </PocketButton>
+            <PocketSwitch
+              checked={openCuOn}
+              onCheckedChange={(v) => void handleToggleFlag("plugins.computerUse", v, "OpenCU 跨端桌面操控")}
+              label="OpenCU 跨端桌面操控"
+              data-testid="exp-opencu-switch"
+            />
+          </div>
+        </div>
+      </div>
+
+      {/* 4. Space Groups (default OFF) */}
+      <div className="sf-net-card" style={{ marginTop: 10 }} data-testid="exp-card-space-groups">
+        <div className="sf-net-card-top">
+          <div className="sf-net-card-main">
+            <div className="sf-net-card-title">
+              <FolderKanban size={15} />
+              <span>空间组合</span>
+              <PocketBadge tone={spaceGroups ? "mint" : "neutral"}>
+                {spaceGroups ? "已开启" : "默认关闭"}
+              </PocketBadge>
+            </div>
+            <div className="sf-net-card-meta">
+              将同一项目的多个空间拖到一起或右键合并为「组合空间」，默认由成员空间自动命名，支持自定义改名、按主题呈现堆叠徽章及一键解散。
+            </div>
+          </div>
+          <PocketSwitch
+            checked={spaceGroups}
+            onCheckedChange={(v) => void handleToggleFlag("experimental.spaceGroups", v, "空间组合")}
+            label="空间组合"
+            data-testid="exp-space-groups-switch"
+          />
+        </div>
+      </div>
+
+      {/* Graduated built-in capabilities tucked quietly out of sight by default */}
+      <details className="exp-graduated-fold" style={{ marginTop: 18 }}>
+        <summary className="exp-graduated-summary">
+          <ChevronRight size={13} className="exp-graduated-chev" />
+          <span>已转正的内置能力（默认已启用 · 3 项）</span>
+        </summary>
+        <div className="exp-graduated-body">
+          <div className="sf-net-card">
+            <div className="sf-net-card-top">
+              <div className="sf-net-card-main">
+                <div className="sf-net-card-title">
+                  <Waypoints size={14} />
+                  <span>HRP 自动跨会话协作</span>
+                  <PocketBadge tone={hrpAutoCollab ? "mint" : "neutral"}>{hrpAutoCollab ? "已内置" : "已关闭"}</PocketBadge>
+                </div>
+                <div className="sf-net-card-meta">
+                  自动同步精简技能到各 AI CLI，不注入对话上下文噪音。
+                  {targets.length > 0 ? ` 已检测 ${targets.filter((t) => t.installed).length}/${targets.length} 个工具。` : ""}
+                </div>
+              </div>
+              <div className="row" style={{ gap: 8, alignItems: "center", flexShrink: 0 }}>
+                <PocketButton size="sm" variant="soft" disabled={syncing} data-testid="exp-hrp-sync-btn" onClick={() => void handleSyncNow()}>
+                  {syncing ? <RefreshCw size={12} className="pk-spin" /> : <Check size={12} />}
+                  <span>{syncing ? "同步中…" : "同步"}</span>
+                </PocketButton>
+                <PocketSwitch
+                  checked={hrpAutoCollab}
+                  onCheckedChange={(v) => void handleToggleHrpAutoCollab(v)}
+                  label="HRP 自动跨会话协作"
+                  data-testid="exp-hrp-auto-collab-switch"
+                />
+              </div>
+            </div>
+          </div>
+
+          <div className="sf-net-card" style={{ marginTop: 8 }}>
+            <div className="sf-net-card-top">
+              <div className="sf-net-card-main">
+                <div className="sf-net-card-title">
+                  <SwarmHexIcon size={14} />
+                  <span>Antigravity 工蜂群</span>
+                  <PocketBadge tone={swarmHiveView ? "mint" : "neutral"}>{swarmHiveView ? "已内置" : "已关闭"}</PocketBadge>
+                </div>
+                <div className="sf-net-card-meta">原生工蜂树与交互网状拓扑图。</div>
+              </div>
+              <PocketSwitch
+                checked={swarmHiveView}
+                onCheckedChange={(v) => void handleToggleFlag("experimental.swarmHiveView", v, "Antigravity 工蜂群")}
+                label="Antigravity 工蜂群"
+                data-testid="exp-swarm-hive-switch"
+              />
+            </div>
+          </div>
+
+          <div className="sf-net-card" style={{ marginTop: 8 }}>
+            <div className="sf-net-card-top">
+              <div className="sf-net-card-main">
+                <div className="sf-net-card-title">
+                  <Sparkles size={14} />
+                  <span>DeepSeek Harness（dsh-tui）适配</span>
+                  <PocketBadge tone={dshTuiAdapter ? "sky" : "neutral"}>{dshTuiAdapter ? "已内置" : "已关闭"}</PocketBadge>
+                </div>
+                <div className="sf-net-card-meta">识别 dsh / dsh-tui / dst 会话与编队。</div>
+              </div>
+              <PocketSwitch
+                checked={dshTuiAdapter}
+                onCheckedChange={(v) => void handleToggleFlag("experimental.dshTuiAdapter", v, "DeepSeek Harness 适配")}
+                label="DeepSeek Harness 适配"
+                data-testid="exp-dsh-tui-switch"
+              />
+            </div>
+          </div>
+        </div>
+      </details>
     </div>
   );
 }

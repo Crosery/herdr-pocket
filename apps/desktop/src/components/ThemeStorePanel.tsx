@@ -134,7 +134,7 @@ function Preview({
   interactive?: boolean;
   onClick?: () => void;
 }) {
-  if (!sw) return <div className="ts-preview is-empty" aria-hidden="true" />;
+  if (!sw) return <div className="ts-swatch-emblem is-empty" aria-hidden="true" />;
   const style = {
     "--tp-page": sw.page,
     "--tp-surface": sw.surface,
@@ -144,32 +144,15 @@ function Preview({
   } as CSSProperties;
   return (
     <div
-      className={`ts-preview${interactive ? " is-clickable" : ""}`}
+      className={`ts-swatch-emblem${interactive ? " is-clickable" : ""}`}
       style={style}
       aria-hidden="true"
       onClick={interactive ? onClick : undefined}
     >
-      <span className="ts-pv-side">
-        <i />
-        <i />
-        <i />
-      </span>
-      <span className="ts-pv-main">
-        <span className="ts-pv-card">
-          <i className="ts-pv-ink" />
-          <i className="ts-pv-ink short" />
-          <i className="ts-pv-accent" />
-        </span>
-        <span className="ts-pv-foot">
-          <span className="ts-pv-dots">
-            <i style={{ backgroundColor: sw.page }} />
-            <i style={{ backgroundColor: sw.surface }} />
-            <i style={{ backgroundColor: sw.primary }} />
-            <i style={{ backgroundColor: sw.accent }} />
-          </span>
-          <i className="ts-pv-primary" />
-        </span>
-      </span>
+      <span className="ts-emblem-q" style={{ backgroundColor: sw.page }} />
+      <span className="ts-emblem-q" style={{ backgroundColor: sw.surface }} />
+      <span className="ts-emblem-q" style={{ backgroundColor: sw.primary }} />
+      <span className="ts-emblem-q" style={{ backgroundColor: sw.accent }} />
     </div>
   );
 }
@@ -322,12 +305,14 @@ export function FileIconThemeStorePanel({
   hideSources = false,
   externalQuery,
   externalFilter,
+  maxItems,
 }: {
   hideActiveRow?: boolean;
   hideToolbar?: boolean;
   hideSources?: boolean;
   externalQuery?: string;
   externalFilter?: ThemeFilter;
+  maxItems?: number;
 } = {}) {
   const toast = useToast();
   const ts = themeStore.use((s) => s);
@@ -405,49 +390,56 @@ export function FileIconThemeStorePanel({
         </div>
       )}
 
-      <div className="ts-grid" role="list">
+      <div className="ext-unified-grid" role="list">
         {cards.length === 0 ? (
           <div className="ts-empty faint">{loading ? "加载中…" : "无匹配文件图标主题"}</div>
         ) : null}
-        {cards.map((card) => {
+        {(typeof maxItems === "number" && !effQuery.trim() ? cards.slice(0, maxItems) : cards).map((card) => {
           const active = iconState.activeId === card.id;
           const local = localIds.has(card.id);
           const removable = local && card.source !== "builtin" && card.id !== DEFAULT_FILE_ICON_THEME_ID;
           const isBusy = busyIds.has(card.id);
           const badge = themeSourceBadge(card.source, local);
           return (
-            <article key={card.id} role="listitem" className={`ts-card${active ? " is-active" : ""}`}>
-              <FileIconThemePreviewGrid
-                preview={card.preview}
-                interactive={local && !active}
-                onClick={() => {
-                  setActiveFileIconTheme(card.id);
-                  toast(`已切换文件图标主题为「${card.nameZh}」`);
-                }}
-              />
-              <div className="ts-card-body">
-                <div className="ts-card-title">
-                  <span className="truncate">{card.nameZh}</span>
-                  <span className="ts-card-en faint truncate">{card.name}</span>
+            <article key={card.id} role="listitem" className={`ts-card is-unified${active ? " is-active" : ""}`}>
+              <div className="ts-uni-top">
+                <div className="ts-uni-icon-preview">
+                  <FileIconThemePreviewGrid
+                    preview={card.preview}
+                    interactive={local && !active}
+                    onClick={() => {
+                      setActiveFileIconTheme(card.id);
+                      toast(`已切换文件图标主题为「${card.nameZh}」`);
+                    }}
+                  />
                 </div>
+                <div className="ts-uni-meta">
+                  <div className="ts-card-title">
+                    <span className="truncate">{card.nameZh}</span>
+                    <span className="ts-ver mono faint">v{card.version}</span>
+                  </div>
+                  <div className="ts-uni-sub truncate">{card.name}</div>
+                </div>
+              </div>
+              <div className="ts-card-desc faint" title={card.descriptionZh}>
+                {card.descriptionZh}
+              </div>
+              <div className="ts-uni-foot">
                 <div className="ts-card-badges">
                   <PocketBadge tone={badge.tone}>{badge.label}</PocketBadge>
                   <PocketBadge tone="neutral">{ICON_STYLE_LABELS[card.style]}</PocketBadge>
-                  <span className="ts-ver mono faint">v{card.version}</span>
-                </div>
-                <div className="ts-card-desc faint" title={card.descriptionZh}>
-                  {card.descriptionZh}
                 </div>
                 <div className="ts-card-actions">
                   {local ? (
                     active ? (
-                      <PocketButton size="sm" variant="soft" disabled>
-                        <Check size={13} />
+                      <span className="ts-active-pill">
+                        <Check size={12} />
                         使用中
-                      </PocketButton>
+                      </span>
                     ) : (
                       <PocketButton
                         size="sm"
+                        variant="soft"
                         onClick={() => {
                           setActiveFileIconTheme(card.id);
                           toast(`已切换文件图标主题为「${card.nameZh}」`);
@@ -457,21 +449,21 @@ export function FileIconThemeStorePanel({
                       </PocketButton>
                     )
                   ) : (
-                    <PocketButton size="sm" disabled={isBusy} onClick={() => void install(card)}>
-                      <Download size={13} />
+                    <PocketButton size="sm" variant="primary" disabled={isBusy} onClick={() => void install(card)}>
+                      <Download size={12} />
                       {isBusy ? "安装中…" : "安装"}
                     </PocketButton>
                   )}
                   {local && card.store ? (
                     <PocketButton size="sm" variant="soft" disabled={isBusy} onClick={() => void install(card)}>
-                      <RefreshCw size={13} />
-                      {isBusy ? "更新中…" : `更新 v${card.store.version}`}
+                      <RefreshCw size={12} />
+                      {isBusy ? "更新中…" : `更新`}
                     </PocketButton>
                   ) : null}
                   {removable ? (
-                    <PocketButton
+                    <PocketIconButton
                       size="sm"
-                      variant="ghost"
+                      tooltip={`卸载「${card.nameZh}」`}
                       disabled={isBusy}
                       onClick={() => {
                         if (busyRef.current.has(card.id)) return;
@@ -480,8 +472,7 @@ export function FileIconThemeStorePanel({
                       }}
                     >
                       <Trash2 size={13} />
-                      卸载
-                    </PocketButton>
+                    </PocketIconButton>
                   ) : null}
                 </div>
               </div>
@@ -699,12 +690,14 @@ export function ThemeStorePanel({
   hideSources = false,
   externalQuery,
   externalFilter,
+  maxItems,
 }: {
   hideActiveRow?: boolean;
   hideToolbar?: boolean;
   hideSources?: boolean;
   externalQuery?: string;
   externalFilter?: ThemeFilter;
+  maxItems?: number;
 } = {}) {
   const toast = useToast();
   const st = themeStore.use((s) => s);
@@ -785,70 +778,79 @@ export function ThemeStorePanel({
         </div>
       )}
 
-      <div className="ts-grid" role="list">
+      <div className="ext-unified-grid" role="list">
         {cards.length === 0 ? (
           <div className="ts-empty faint">{loading ? "加载中…" : "无匹配主题"}</div>
         ) : null}
-        {cards.map((card) => {
+        {(typeof maxItems === "number" && !effQuery.trim() ? cards.slice(0, maxItems) : cards).map((card) => {
           const active = st.activeId === card.id;
           const local = localIds.has(card.id);
           const removable = local && card.source !== "builtin" && card.id !== DEFAULT_THEME_ID;
           const isBusy = busyIds.has(card.id);
           const badge = themeSourceBadge(card.source, local);
           const previewMode = card.modes.includes(appMode) ? appMode : card.defaultMode;
+          const sw = card.preview[previewMode] ?? card.preview[card.defaultMode];
           const singleMode = card.modes.length === 1 ? (card.modes[0] === "light" ? "仅浅色" : "仅深色") : null;
           return (
-            <article key={card.id} role="listitem" className={`ts-card${active ? " is-active" : ""}`}>
-              <Preview
-                sw={card.preview[previewMode] ?? card.preview[card.defaultMode]}
-                interactive={local && !active}
-                onClick={() => setActiveTheme(card.id)}
-              />
-              <div className="ts-card-body">
-                <div className="ts-card-title">
-                  <span className="truncate">{card.nameZh}</span>
-                  <span className="ts-card-en faint truncate">{card.name}</span>
+            <article key={card.id} role="listitem" className={`ts-card is-unified${active ? " is-active" : ""}`}>
+              <div className="ts-uni-top">
+                <Preview
+                  sw={sw}
+                  interactive={local && !active}
+                  onClick={() => setActiveTheme(card.id)}
+                />
+                <div className="ts-uni-meta">
+                  <div className="ts-card-title">
+                    <span className="truncate">{card.nameZh}</span>
+                    <span className="ts-ver mono faint">v{card.version}</span>
+                  </div>
+                  <div className="ts-uni-sub truncate">{card.name}</div>
                 </div>
+              </div>
+              <div className="ts-card-desc faint" title={card.descriptionZh}>
+                {card.descriptionZh}
+              </div>
+              <div className="ts-uni-foot">
                 <div className="ts-card-badges">
-                  {local ? <PocketBadge tone={badge.tone}>{badge.label}</PocketBadge> : null}
-                  {singleMode ? (
-                    <PocketBadge tone="neutral" className="ts-mode">
-                      {singleMode}
-                    </PocketBadge>
+                  {sw ? (
+                    <span className="ts-mini-swatches" aria-hidden="true">
+                      <i style={{ backgroundColor: sw.page }} />
+                      <i style={{ backgroundColor: sw.surface }} />
+                      <i style={{ backgroundColor: sw.primary }} />
+                      <i style={{ backgroundColor: sw.accent }} />
+                    </span>
                   ) : null}
-                  <span className="ts-ver mono faint">v{card.version}</span>
-                </div>
-                <div className="ts-card-desc faint" title={card.descriptionZh}>
-                  {card.descriptionZh}
+                  {local ? <PocketBadge tone={badge.tone}>{badge.label}</PocketBadge> : null}
+                  {singleMode ? <PocketBadge tone="neutral">{singleMode}</PocketBadge> : null}
                 </div>
                 <div className="ts-card-actions">
                   {local ? (
                     active ? (
-                      <PocketButton size="sm" variant="soft" disabled>
-                        <Check size={13} />
+                      <span className="ts-active-pill">
+                        <Check size={12} />
                         使用中
-                      </PocketButton>
+                      </span>
                     ) : (
-                      <PocketButton size="sm" onClick={() => setActiveTheme(card.id)}>
+                      <PocketButton size="sm" variant="soft" onClick={() => setActiveTheme(card.id)}>
                         启用
                       </PocketButton>
                     )
                   ) : (
-                    <PocketButton size="sm" disabled={isBusy} onClick={() => void install(card)}>
-                      <Download size={13} />
+                    <PocketButton size="sm" variant="primary" disabled={isBusy} onClick={() => void install(card)}>
+                      <Download size={12} />
                       {isBusy ? "安装中…" : "安装"}
                     </PocketButton>
                   )}
                   {local && card.store ? (
                     <PocketButton size="sm" variant="soft" disabled={isBusy} onClick={() => void install(card)}>
-                      <RefreshCw size={13} />
-                      {isBusy ? "更新中…" : `更新 v${card.store.version}`}
+                      <RefreshCw size={12} />
+                      {isBusy ? "更新中…" : "更新"}
                     </PocketButton>
                   ) : null}
                   {removable ? (
-                    <PocketButton
+                    <PocketIconButton
                       size="sm"
-                      variant="ghost"
+                      tooltip={`卸载「${card.nameZh}」`}
                       disabled={isBusy}
                       onClick={() => {
                         if (busyRef.current.has(card.id)) return;
@@ -857,8 +859,7 @@ export function ThemeStorePanel({
                       }}
                     >
                       <Trash2 size={13} />
-                      卸载
-                    </PocketButton>
+                    </PocketIconButton>
                   ) : null}
                 </div>
               </div>

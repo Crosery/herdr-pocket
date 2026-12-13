@@ -114,17 +114,24 @@ function EffortSliderControl({
   const displayIdx = draggingIdx ?? committedIdx;
   const activeLvl = isPersistent ? "persistent" : (stepLevels[displayIdx] ?? levels[0] ?? "");
   const stepCount = stepLevels.length;
-  const thumbPct =
-    stepCount <= 1
-      ? 50
-      : 8 + (displayIdx / (stepCount - 1)) * 84;
+  const thumbRatio = stepCount <= 1 ? 0.5 : displayIdx / (stepCount - 1);
+  const insetPx = compact ? 14 : 16;
+  const thumbLeftCss = `calc(${insetPx}px + (100% - ${insetPx * 2}px) * ${thumbRatio})`;
+  const fillWidthCss = `min(100%, calc(${insetPx}px + (100% - ${insetPx * 2}px) * ${thumbRatio} + ${insetPx}px))`;
 
   const idxFromClientX = (clientX: number): number => {
     const el = trackRef.current;
     if (!el || stepCount <= 1) return 0;
     const rect = el.getBoundingClientRect();
-    const ratio = Math.max(0, Math.min(1, (clientX - rect.left) / Math.max(1, rect.width)));
+    const usable = Math.max(1, rect.width - insetPx * 2);
+    const ratio = Math.max(0, Math.min(1, (clientX - rect.left - insetPx) / usable));
     return Math.round(ratio * (stepCount - 1));
+  };
+
+  const commitLevelIfChanged = (chosen: string | undefined) => {
+    if (!chosen) return;
+    if (chosen.toLowerCase() === normCurrent) return;
+    onSelect(chosen);
   };
 
   const handleTrackPointerDown = (e: ReactPointerEvent<HTMLDivElement>) => {
@@ -144,8 +151,7 @@ function EffortSliderControl({
     if (draggingIdx === null) return;
     const finalIdx = idxFromClientX(e.clientX);
     setDraggingIdx(null);
-    const chosen = stepLevels[finalIdx];
-    if (chosen) onSelect(chosen);
+    commitLevelIfChanged(stepLevels[finalIdx]);
   };
 
   const titleText = activeLvl ? formatEffortLabel(activeLvl, true) : "思考";
@@ -247,7 +253,7 @@ function EffortSliderControl({
             >
               <div
                 className="effort-slider-fill"
-                style={{ width: `calc(${thumbPct}% + 12px)` }}
+                style={{ width: fillWidthCss }}
               />
               <div className="effort-slider-dots" aria-hidden="true">
                 {stepLevels.map((lvl, idx) => (
@@ -260,14 +266,14 @@ function EffortSliderControl({
                     onMouseDown={(e) => e.preventDefault()}
                     onClick={(e) => {
                       e.stopPropagation();
-                      if (!disabled) onSelect(lvl);
+                      if (!disabled) commitLevelIfChanged(lvl);
                     }}
                   />
                 ))}
               </div>
               <span
                 className="effort-slider-thumb"
-                style={{ left: `${thumbPct}%` }}
+                style={{ left: thumbLeftCss }}
                 aria-hidden="true"
               />
             </div>
@@ -281,7 +287,7 @@ function EffortSliderControl({
                 aria-label="切换到持续思考模式"
                 title="持续模式（∞）"
                 onMouseDown={(e) => e.preventDefault()}
-                onClick={() => onSelect("persistent")}
+                onClick={() => commitLevelIfChanged("persistent")}
               >
                 <InfinityIcon size={15} />
               </button>
@@ -289,6 +295,26 @@ function EffortSliderControl({
           </>
         )}
       </div>
+
+      {!isPersistent && stepLevels.length > 1 ? (
+        <div className="effort-slider-stops" role="group" aria-label="思考等级刻度">
+          {stepLevels.map((lvl, idx) => {
+            const on = idx === displayIdx;
+            return (
+              <button
+                key={lvl}
+                type="button"
+                disabled={disabled}
+                className={`effort-slider-stop${on ? " is-active" : ""}`}
+                onMouseDown={(e) => e.preventDefault()}
+                onClick={() => commitLevelIfChanged(lvl)}
+              >
+                {formatEffortLabel(lvl, true)}
+              </button>
+            );
+          })}
+        </div>
+      ) : null}
     </div>
   );
 }
@@ -529,13 +555,31 @@ export function ModelSwitchDropdown({
   const filtered = useMemo(() => {
     const list = data?.models ?? [];
     const q = query.trim().toLowerCase();
-    if (!q) return list;
-    return list.filter(
-      (m) =>
-        m.id.toLowerCase().includes(q) ||
-        m.label.toLowerCase().includes(q) ||
-        (m.provider?.toLowerCase().includes(q) ?? false),
-    );
+    if (q) {
+      return list.filter(
+        (m) =>
+          m.id.toLowerCase().includes(q) ||
+          m.label.toLowerCase().includes(q) ||
+          (m.provider?.toLowerCase().includes(q) ?? false),
+      );
+    }
+    // Deduplicate redundant `-low`/`-high`/`-xhigh` effort-suffixed duplicates when the slider handles effort
+    const seenBase = new Map<string, AgentModelOption>();
+    const out: AgentModelOption[] = [];
+    for (const m of list) {
+      const base = stripModelEffortSuffix(m.id).toLowerCase();
+      const hasEffortVariants = Boolean(m.effortModelMap && Object.keys(m.effortModelMap).length > 1);
+      const existing = seenBase.get(base);
+      if (!existing) {
+        seenBase.set(base, m);
+        out.push(m);
+      } else if (hasEffortVariants && !(existing.effortModelMap && Object.keys(existing.effortModelMap).length > 1)) {
+        const idx = out.indexOf(existing);
+        if (idx >= 0) out[idx] = m;
+        seenBase.set(base, m);
+      }
+    }
+    return out;
   }, [data?.models, query]);
 
   const trimmedQuery = query.trim();
@@ -562,6 +606,18 @@ export function ModelSwitchDropdown({
   const commitModel = (id: string) => {
     const clean = id.trim();
     if (!clean) return;
+    const curRaw = (resolvedLookupModel || currentModel || "").trim();
+    if (
+      curRaw &&
+      (clean.toLowerCase() === curRaw.toLowerCase() ||
+        (thinkingLevels.length > 0 &&
+          stripModelEffortSuffix(clean).toLowerCase() === stripModelEffortSuffix(curRaw).toLowerCase() &&
+          !clean.startsWith("@")))
+    ) {
+      // Strict idempotent no-op when re-selecting the active model
+      onOpenChange(false);
+      return;
+    }
     onSelectModel(clean);
     onOpenChange(false);
   };
@@ -569,6 +625,11 @@ export function ModelSwitchDropdown({
   const commitThinking = (lvl: string) => {
     const clean = lvl.trim();
     if (!clean || !onSelectThinking) return;
+    if (currentThinking && clean.toLowerCase() === currentThinking.toLowerCase()) {
+      // Strict idempotent no-op when re-selecting the active thinking level
+      onOpenChange(false);
+      return;
+    }
     const effortModel = currentModelOpt?.effortModelMap?.[clean.toLowerCase()];
     onSelectThinking(clean, effortModel);
     onOpenChange(false);

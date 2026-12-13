@@ -784,3 +784,60 @@
   background: var(--surface-2);
   border: 1px solid var(--divider);
 }
+
+
+/* ── Wave C: Expanded Antigravity Swarm Mesh Network Graph ── */
+.swarm-graph-wrap.is-mesh {
+  padding: 8px 10px 6px;
+  background: color-mix(in srgb, var(--surface-2) 70%, var(--surface));
+}
+
+.swarm-graph-wrap.is-mesh .swarm-graph-svg {
+  max-height: 224px;
+}
+
+.swarm-graph-mesh-edge {
+  stroke: color-mix(in srgb, var(--divider) 85%, transparent);
+  stroke-width: 1;
+  stroke-dasharray: 2.5 3.5;
+}
+
+.swarm-queen-halo {
+  fill: color-mix(in srgb, var(--accent-soft) 55%, transparent);
+  stroke: color-mix(in srgb, var(--accent-text) 28%, transparent);
+  stroke-width: 1;
+}
+
+.swarm-graph-caption {
+  margin-top: 4px;
+  padding: 5px 8px;
+  border-radius: 7px;
+  background: var(--surface);
+  border: 1px solid color-mix(in srgb, var(--divider) 75%, transparent);
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  font-size: calc(11px * var(--ts, 1));
+  color: var(--ink);
+  min-width: 0;
+}
+
+.swarm-graph-caption.is-hint {
+  color: var(--muted);
+  justify-content: center;
+}
+
+.swarm-graph-cap-role,
+.swarm-graph-cap-state {
+  font-size: calc(10px * var(--ts, 1));
+  padding: 0 5px;
+  border-radius: 999px;
+  background: var(--surface-2);
+  color: var(--muted);
+  flex: none;
+}
+
+.swarm-graph-cap-hl {
+  color: var(--muted);
+  min-width: 0;
+}

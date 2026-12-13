@@ -890,3 +890,251 @@
   border-color: color-mix(in srgb, var(--accent-text) 35%, var(--divider));
   background: var(--accent-soft);
 }
+
+
+/* ── Wave C: ChatUI-Parity Assistant Thread & Composer Driver Popover ── */
+.assistant-pane-root[data-chatui-parity="1"] .assistant-pane-header {
+  padding: 10px 18px 8px;
+  border-bottom: 1px solid color-mix(in srgb, var(--divider) 65%, transparent);
+}
+
+.assistant-pane-root[data-chatui-parity="1"].is-full-stage .assistant-pane-header {
+  max-width: 820px;
+  width: 100%;
+  margin: 0 auto;
+  border-bottom: 0;
+  padding: 14px 20px 6px;
+}
+
+.asst-header-agent-link {
+  appearance: none;
+  border: 1px solid var(--divider);
+  background: var(--surface-2);
+  color: var(--muted);
+  height: 22px;
+  max-width: 240px;
+  padding: 0 7px;
+  border-radius: 999px;
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  font-size: calc(11px * var(--ts, 1));
+  cursor: pointer;
+}
+
+.asst-header-agent-link:hover {
+  color: var(--ink);
+  border-color: var(--line-pink);
+  background: var(--accent-soft);
+}
+
+.assistant-pane-root[data-chatui-parity="1"] .asst-chat-scroll {
+  padding: 14px 18px 18px;
+}
+
+.assistant-pane-root[data-chatui-parity="1"] .asst-chat-column {
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+  width: 100%;
+  max-width: 780px;
+  margin: 0 auto;
+}
+
+.assistant-pane-root[data-chatui-parity="1"] .bubble-row.assistant:not(.is-card) .bubble.assistant {
+  background: transparent;
+  border: 0;
+  box-shadow: none;
+  padding: 2px 0;
+  max-width: 100%;
+}
+
+.assistant-pane-root[data-chatui-parity="1"] .bubble-row.user .bubble.user {
+  border-radius: 16px;
+  padding: 10px 14px;
+  max-width: min(82%, 560px);
+}
+
+.assistant-pane-root[data-chatui-parity="1"] .bubble-row.assistant.is-card {
+  max-width: min(100%, 620px);
+}
+
+.assistant-pane-root[data-chatui-parity="1"] .asst-composer-wrap {
+  width: 100%;
+  max-width: 820px;
+  margin: 0 auto;
+  padding: 6px 16px 14px;
+  box-sizing: border-box;
+}
+
+.assistant-pane-root[data-chatui-parity="1"] .asst-composer-wrap .composer-card {
+  margin: 0;
+  border-radius: 16px;
+  border: 1px solid var(--divider);
+  background: var(--surface);
+  box-shadow: 0 2px 10px color-mix(in srgb, var(--ink) 5%, transparent);
+}
+
+.asst-driver-picker-wrap {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+}
+
+.asst-driver-trigger {
+  height: 26px;
+  max-width: 240px;
+  padding: 0 9px;
+  border-radius: 999px;
+  border: 1px solid var(--divider);
+  background: var(--surface-2);
+  color: var(--ink);
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  font-size: calc(11.5px * var(--ts, 1));
+  font-weight: 550;
+  cursor: pointer;
+}
+
+.asst-driver-trigger:hover,
+.asst-driver-trigger.open {
+  border-color: var(--line-pink);
+  background: color-mix(in srgb, var(--accent-soft) 50%, var(--surface));
+}
+
+.asst-driver-kind-tag {
+  font-size: calc(10px * var(--ts, 1));
+  padding: 0 5px;
+  border-radius: 999px;
+  background: var(--accent-soft);
+  color: var(--accent-text);
+  font-weight: 650;
+  flex: none;
+}
+
+.asst-driver-popover {
+  position: absolute;
+  left: 0;
+  bottom: calc(100% + 8px);
+  width: 300px;
+  max-width: min(320px, 84vw);
+  padding: 8px;
+  border-radius: 13px;
+  border: 1px solid var(--divider);
+  background: var(--surface);
+  box-shadow: 0 12px 32px rgba(0, 0, 0, 0.14), 0 2px 6px rgba(0, 0, 0, 0.06);
+  z-index: 60;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.asst-driver-sec-hd {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 2px 6px;
+  font-size: calc(10.5px * var(--ts, 1));
+  font-weight: 700;
+  color: var(--faint);
+}
+
+.asst-driver-agent-list {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  max-height: 210px;
+  overflow-y: auto;
+}
+
+.asst-driver-opt {
+  appearance: none;
+  border: 1px solid transparent;
+  background: transparent;
+  width: 100%;
+  padding: 6px 8px;
+  border-radius: 9px;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  color: var(--ink);
+  cursor: pointer;
+  text-align: left;
+}
+
+.asst-driver-opt:hover {
+  background: var(--surface-2);
+}
+
+.asst-driver-opt.is-active {
+  background: var(--accent-soft);
+  border-color: color-mix(in srgb, var(--line-pink) 75%, transparent);
+}
+
+.asst-driver-opt-ic {
+  width: 24px;
+  height: 24px;
+  border-radius: 7px;
+  background: var(--surface-2);
+  border: 1px solid var(--divider);
+  display: grid;
+  place-items: center;
+  flex: none;
+}
+
+.asst-driver-opt-body {
+  flex: 1 1 auto;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+}
+
+.asst-driver-opt-body strong {
+  font-size: calc(12px * var(--ts, 1));
+  font-weight: 600;
+}
+
+.asst-driver-opt-body small {
+  font-size: calc(10.5px * var(--ts, 1));
+  color: var(--muted);
+}
+
+.asst-driver-check {
+  color: var(--accent-text);
+  flex: none;
+}
+
+.asst-driver-empty {
+  padding: 10px 8px;
+  font-size: calc(11.5px * var(--ts, 1));
+  color: var(--faint);
+  text-align: center;
+}
+
+.asst-driver-foot {
+  margin-top: 4px;
+  padding-top: 6px;
+  border-top: 1px solid var(--divider);
+}
+
+.asst-driver-foot-btn {
+  appearance: none;
+  border: 0;
+  background: transparent;
+  width: 100%;
+  padding: 6px 8px;
+  border-radius: 8px;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: calc(11.5px * var(--ts, 1));
+  color: var(--muted);
+  cursor: pointer;
+}
+
+.asst-driver-foot-btn:hover {
+  background: var(--surface-2);
+  color: var(--ink);
+}

@@ -628,6 +628,42 @@
   line-height: 1.4;
 }
 
+.exp-graduated-fold {
+  border-top: 1px solid var(--divider);
+  padding-top: 12px;
+}
+
+.exp-graduated-summary {
+  list-style: none;
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  font-size: calc(11.5px * var(--ts, 1));
+  color: var(--faint);
+  cursor: pointer;
+  user-select: none;
+}
+
+.exp-graduated-summary::-webkit-details-marker {
+  display: none;
+}
+
+.exp-graduated-summary:hover {
+  color: var(--muted);
+}
+
+.exp-graduated-fold[open] .exp-graduated-chev {
+  transform: rotate(90deg);
+}
+
+.exp-graduated-chev {
+  transition: transform 0.14s ease;
+}
+
+.exp-graduated-body {
+  margin-top: 10px;
+}
+
 .settings-frame .sf-net-card-diag {
   font-size: calc(11.5px * var(--ts, 1));
   color: var(--faint);

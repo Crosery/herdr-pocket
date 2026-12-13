@@ -902,6 +902,7 @@ export function InstanceRuntimePopoverContent({
               <SwarmHiveMapStrip
                 overview={hiveOverview}
                 items={filteredSubs}
+                defaultShowGraph
                 onSelectWorker={(w) => {
                   onSelectSub(w, []);
                   closeMenu();

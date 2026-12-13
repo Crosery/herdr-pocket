@@ -1,6 +1,6 @@
 import { memo, useCallback, useEffect, useMemo, useRef, useState, type CSSProperties, type DragEvent as ReactDragEvent, type ReactNode } from "react";
 import { createPortal } from "react-dom";
-import { Bot, Calendar, Check, ChevronDown, ChevronRight, Cloud, Columns2, Laptop, LayoutGrid, ListFilter, PanelLeft, Pencil, Plus, QrCode, Radio, Rows2, Search, Server, Settings, Sparkles, SquareArrowOutUpRight, Terminal, Trash2, Wifi, X } from "lucide-react";
+import { Bot, Calendar, Check, ChevronDown, ChevronRight, Cloud, Columns2, FolderKanban, Laptop, ListFilter, PanelLeft, Pencil, Plus, QrCode, Radio, Rows2, Search, Server, Settings, Sparkles, SquareArrowOutUpRight, Terminal, Trash2, Ungroup, Wifi, X } from "lucide-react";
 import { buildSwarmHiveOverview, type Agent, type SubSession } from "@herdr-pocket/protocol";
 import { VendorIcon } from "../components/MascotAndVendor";
 import { SidebarSwarmTree, SwarmHexIcon } from "../components/harnesses/SwarmHiveVisuals";
@@ -48,6 +48,17 @@ import {
   type SidebarAgentItem,
 } from "./sidebarTopology";
 import { SPACE_ICON_PRESETS, SpaceTileIcon, setCustomSpaceIcon, spaceIconStore } from "./spaceIcon";
+import {
+  combineSpacesIntoGroup,
+  inferSpaceGroupVisual,
+  removeSpaceFromGroup,
+  renameSpaceGroup,
+  spaceGroupsStore,
+  toggleSpaceGroupExpanded,
+  ungroupSpaces,
+  type SpaceGroup,
+  type SpaceGroupVisualStyle,
+} from "../lib/spaceGroupsStore";
 import {
   activeTabIdForSpace,
   closeTabsForSpace,
@@ -681,6 +692,8 @@ const SidebarAgentRow = memo(function SidebarAgentRow({
   );
 });
 
+const SPACE_DRAG_MIME = "application/x-herdr-pocket-space-key";
+
 const SidebarSpaceRow = memo(function SidebarSpaceRow({
   space,
   machineName,
@@ -693,11 +706,13 @@ const SidebarSpaceRow = memo(function SidebarSpaceRow({
   paneCount,
   drawerExpanded,
   isSplitPeerHover,
+  spaceGroupsEnabled,
+  inGroupId,
   onSelectSpace,
   onToggleDrawer,
-  onDeleteSpace,
   onContextMenuSpace,
   onDropTabToSpace,
+  onCombineSpace,
 }: {
   space: SidebarSpace;
   machineName: string;
@@ -710,30 +725,48 @@ const SidebarSpaceRow = memo(function SidebarSpaceRow({
   paneCount: number;
   drawerExpanded: boolean;
   isSplitPeerHover: boolean;
+  spaceGroupsEnabled?: boolean;
+  inGroupId?: string;
   onSelectSpace: (spaceId: string) => void;
   onToggleDrawer: (space: SidebarSpace) => void;
-  onDeleteSpace: (space: SidebarSpace) => void;
   onContextMenuSpace: (x: number, y: number, space: SidebarSpace) => void;
   onDropTabToSpace: (tabId: string, space: SidebarSpace) => void;
+  onCombineSpace?: (sourceSpaceKey: string, targetSpaceKey: string) => void;
 }) {
   const pointerActivatedAtRef = useRef(0);
   const [tabDropOver, setTabDropOver] = useState(false);
+  const [spaceDropOver, setSpaceDropOver] = useState(false);
   const label = space.name;
   const hasSplit = splitPageCount > 0;
   const hasPagesPill = showTopology && pageCount > 0;
 
   useEffect(() => {
-    if (!tabDropOver) return;
-    const clear = () => setTabDropOver(false);
+    if (!tabDropOver && !spaceDropOver) return;
+    const clear = () => {
+      setTabDropOver(false);
+      setSpaceDropOver(false);
+    };
     window.addEventListener("dragend", clear, true);
     window.addEventListener("drop", clear, true);
     return () => {
       window.removeEventListener("dragend", clear, true);
       window.removeEventListener("drop", clear, true);
     };
-  }, [tabDropOver]);
+  }, [tabDropOver, spaceDropOver]);
+
+  const handleDragStart = (e: ReactDragEvent<HTMLDivElement>) => {
+    if (!spaceGroupsEnabled) return;
+    e.dataTransfer.setData(SPACE_DRAG_MIME, space.id);
+    e.dataTransfer.effectAllowed = "move";
+  };
 
   const handleDragOver = (e: ReactDragEvent<HTMLDivElement>) => {
+    if (spaceGroupsEnabled && e.dataTransfer.types.includes(SPACE_DRAG_MIME)) {
+      e.preventDefault();
+      e.dataTransfer.dropEffect = "move";
+      if (!spaceDropOver) setSpaceDropOver(true);
+      return;
+    }
     if (!hasTabDrag(e)) return;
     e.preventDefault();
     e.dataTransfer.dropEffect = "move";
@@ -743,10 +776,21 @@ const SidebarSpaceRow = memo(function SidebarSpaceRow({
   const handleDragLeave = (e: ReactDragEvent<HTMLDivElement>) => {
     if (!e.currentTarget.contains(e.relatedTarget as Node | null)) {
       setTabDropOver(false);
+      setSpaceDropOver(false);
     }
   };
 
   const handleDrop = (e: ReactDragEvent<HTMLDivElement>) => {
+    if (spaceGroupsEnabled && e.dataTransfer.types.includes(SPACE_DRAG_MIME)) {
+      const srcKey = e.dataTransfer.getData(SPACE_DRAG_MIME);
+      setSpaceDropOver(false);
+      if (srcKey && srcKey !== space.id) {
+        e.preventDefault();
+        e.stopPropagation();
+        onCombineSpace?.(srcKey, space.id);
+      }
+      return;
+    }
     if (!hasTabDrag(e)) return;
     const tabId = readTabDrag(e);
     setTabDropOver(false);
@@ -762,8 +806,10 @@ const SidebarSpaceRow = memo(function SidebarSpaceRow({
       role="button"
       tabIndex={0}
       aria-pressed={selected}
-      className={`v3-row v3-space${space.count === 0 ? " empty" : ""}${selected ? " selected" : ""}${isSplitPeerHover ? " is-split-peer-hover" : ""}${tabDropOver ? " is-tab-drop-over" : ""}`}
+      draggable={Boolean(spaceGroupsEnabled && !collapsed)}
+      className={`v3-row v3-space${space.count === 0 ? " empty" : ""}${selected ? " selected" : ""}${isSplitPeerHover ? " is-split-peer-hover" : ""}${tabDropOver || spaceDropOver ? " is-tab-drop-over" : ""}${inGroupId ? " is-in-group" : ""}`}
       title={collapsed ? `${machineName} · ${label}` : space.folder || undefined}
+      onDragStart={handleDragStart}
       onDragOver={handleDragOver}
       onDragLeave={handleDragLeave}
       onDrop={handleDrop}
@@ -840,21 +886,6 @@ const SidebarSpaceRow = memo(function SidebarSpaceRow({
               <StatusMark group={space.best} compact />
             )}
           </div>
-          {machineOnline ? (
-            <button
-              type="button"
-              className="v3-icon-btn small hover-only danger v3-space-close-btn"
-              aria-label={`关闭空间 ${label}`}
-              title={`关闭空间 ${label}`}
-              onPointerDown={(e) => e.stopPropagation()}
-              onClick={(e) => {
-                e.stopPropagation();
-                onDeleteSpace(space);
-              }}
-            >
-              <Trash2 size={12} />
-            </button>
-          ) : null}
         </>
       )}
     </div>
@@ -949,6 +980,11 @@ export const ShellSidebar = memo(function ShellSidebar({
   const [renameSpaceTarget, setRenameSpaceTarget] = useState<SidebarSpace | null>(null);
   const [renameDraft, setRenameDraft] = useState("");
   const [renamingSpace, setRenamingSpace] = useState(false);
+  const [renameGroupTarget, setRenameGroupTarget] = useState<SpaceGroup | null>(null);
+  const [renameGroupDraft, setRenameGroupDraft] = useState("");
+  const [renameGroupStyle, setRenameGroupStyle] = useState<SpaceGroupVisualStyle>("stack");
+  const spaceGroupsEnabled = useClientConfig().experimental?.spaceGroups === true;
+  const spaceGroups = spaceGroupsStore.use((s) => s.groups);
   const [spaceMenu, setSpaceMenu] = useState<{ x: number; y: number; space: SidebarSpace } | null>(null);
   const [agentMenu, setAgentMenu] = useState<{ x: number; y: number; agent: Agent } | null>(null);
   const [hoverFreeze, setHoverFreeze] = useState(false);
@@ -989,9 +1025,22 @@ export const ShellSidebar = memo(function ShellSidebar({
     setAgentMenu(null);
     setSpaceMenu({ x, y, space });
   }, []);
-  const handleDeleteSpace = useCallback((space: SidebarSpace) => {
-    setDeleteSpaceTarget(space);
-  }, []);
+  const handleCombineSpaces = useCallback(
+    (sourceKey: string, targetKey: string) => {
+      const lookup = (key: string) => {
+        for (const [devId, list] of Object.entries(spacesMapRef.current)) {
+          const hit = list.find((sp) => `${devId}/${sp.id}` === key || sp.id === key);
+          if (hit) return hit.name;
+        }
+        return key.split("/").pop() || key;
+      };
+      const grp = combineSpacesIntoGroup(sourceKey, targetKey, lookup);
+      if (grp) {
+        toast(`已组合空间：${grp.name}（双击可改名）`);
+      }
+    },
+    [toast],
+  );
   const handleDropTabToSpace = useCallback(
     (tabId: string, space: SidebarSpace) => {
       const tab = shellStore.get().tabs.find((t) => t.id === tabId);
@@ -1552,48 +1601,6 @@ export const ShellSidebar = memo(function ShellSidebar({
         ) : null}
       </div>
 
-      {!collapsed ? (
-        <div className="v3-mode-bar">
-          <div className="v3-mode-switch" role="tablist" aria-label="工作模式切换" data-testid="workbench-mode-switcher">
-            <button
-              type="button"
-              role="tab"
-              aria-selected="false"
-              className="v3-mode-pill"
-              data-testid="mode-switch-assistant"
-              onClick={() => setWorkbenchMode("assistant")}
-            >
-              <Sparkles size={12} />
-              <span>助理</span>
-            </button>
-            <button
-              type="button"
-              role="tab"
-              aria-selected="true"
-              className="v3-mode-pill is-active"
-              data-testid="mode-switch-work"
-              onClick={() => setWorkbenchMode("work")}
-            >
-              <LayoutGrid size={12} />
-              <span>工作</span>
-            </button>
-          </div>
-        </div>
-      ) : (
-        <div className="v3-mode-bar is-collapsed">
-          <button
-            type="button"
-            className="v3-icon-btn"
-            data-testid="mode-switch-assistant"
-            aria-label="切换到纯助理模式"
-            title="切换到纯助理模式"
-            onClick={() => setWorkbenchMode("assistant")}
-          >
-            <Sparkles size={14} />
-          </button>
-        </div>
-      )}
-
       <div ref={listsRef} className="v3-lists">
         <section
           ref={spacesBlockRef}
@@ -1740,92 +1747,204 @@ export const ShellSidebar = memo(function ShellSidebar({
                   )}
                   {isFolded && !collapsed
                     ? null
-                    : m.spaces.map((s) => {
-                        const spTopo = workspaceTopology.bySpace.get(s.id);
-                        const pageCount = spTopo ? (spTopo.pages.length > 0 ? spTopo.pages.length : spTopo.declaredTabCount) : 0;
-                        const splitPageCount = spTopo?.splitPageCount ?? 0;
-                        const paneCount = spTopo?.paneCount ?? 0;
-                        const hasLocalPages = (spTopo?.pages.length ?? 0) > 0;
-                        const drawerExpanded =
-                          !collapsed && showTopology && hasLocalPages && expandedSpaceDrawers.includes(s.id);
-                        const isSpacePeerHovered = Boolean(
-                          showTopology && hoveredSplitTabId && workspaceTopology.tabSpaceById.get(hoveredSplitTabId) === s.id,
-                        );
-                        return (
-                          <div key={s.id} className="v3-space-wrap">
-                            <SidebarSpaceRow
-                              space={s}
-                              machineName={m.name}
-                              machineOnline={m.online}
-                              collapsed={collapsed}
-                              selected={selected === s.id}
-                              showTopology={showTopology}
-                              pageCount={pageCount}
-                              splitPageCount={splitPageCount}
-                              paneCount={paneCount}
-                              drawerExpanded={drawerExpanded}
-                              isSplitPeerHover={isSpacePeerHovered}
-                              onSelectSpace={handleSelectSpace}
-                              onToggleDrawer={(sp) => toggleSpaceDrawer(sp, hasLocalPages)}
-                              onDeleteSpace={handleDeleteSpace}
-                              onContextMenuSpace={handleSpaceContextMenu}
-                              onDropTabToSpace={handleDropTabToSpace}
-                            />
-                            {drawerExpanded && spTopo ? (
-                              <div className="v3-space-pages-drawer" role="region" aria-label={`${s.name} 的标签页与分屏`}>
-                                {spTopo.pages.map((page) => {
-                                  const isPagePeerHovered = hoveredSplitTabId === page.tabId;
-                                  const dotKind = page.hasBlocked ? " blocked" : page.hasWorking ? " working" : "";
-                                  return (
-                                    <div
-                                      key={page.tabId}
-                                      className={`v3-space-page-card${page.active ? " active" : ""}${isPagePeerHovered ? " is-peer-hover" : ""}`}
-                                      onMouseEnter={() => page.isSplit && setHoveredSplitTabId(page.tabId)}
-                                      onMouseLeave={() => page.isSplit && hoveredSplitTabId === page.tabId && setHoveredSplitTabId(null)}
-                                    >
-                                      <button
-                                        type="button"
-                                        className="v3-space-page-head"
-                                        title={`跳转到第 ${page.pageNumber} 页：${page.tabName}`}
-                                        onClick={() => handleJumpToPage(page.tabId)}
+                    : (() => {
+                        const spaceById = new Map(m.spaces.map((sp) => [sp.id, sp]));
+                        const activeGroups = spaceGroupsEnabled
+                          ? spaceGroups
+                              .map((g) => ({
+                                group: g,
+                                members: g.spaceKeys.map((k) => spaceById.get(k)).filter((x): x is SidebarSpace => Boolean(x)),
+                              }))
+                              .filter((x) => x.members.length >= 2)
+                          : [];
+                        const groupedIds = new Set(activeGroups.flatMap((x) => x.members.map((sp) => sp.id)));
+                        const standaloneSpaces = m.spaces.filter((sp) => !groupedIds.has(sp.id));
+
+                        const renderOneSpace = (s: SidebarSpace, inGroupId?: string) => {
+                          const spTopo = workspaceTopology.bySpace.get(s.id);
+                          const pageCount = spTopo ? (spTopo.pages.length > 0 ? spTopo.pages.length : spTopo.declaredTabCount) : 0;
+                          const splitPageCount = spTopo?.splitPageCount ?? 0;
+                          const paneCount = spTopo?.paneCount ?? 0;
+                          const hasLocalPages = (spTopo?.pages.length ?? 0) > 0;
+                          const drawerExpanded =
+                            !collapsed && showTopology && hasLocalPages && expandedSpaceDrawers.includes(s.id);
+                          const isSpacePeerHovered = Boolean(
+                            showTopology && hoveredSplitTabId && workspaceTopology.tabSpaceById.get(hoveredSplitTabId) === s.id,
+                          );
+                          return (
+                            <div key={s.id} className="v3-space-wrap">
+                              <SidebarSpaceRow
+                                space={s}
+                                machineName={m.name}
+                                machineOnline={m.online}
+                                collapsed={collapsed}
+                                selected={selected === s.id}
+                                showTopology={showTopology}
+                                pageCount={pageCount}
+                                splitPageCount={splitPageCount}
+                                paneCount={paneCount}
+                                drawerExpanded={drawerExpanded}
+                                isSplitPeerHover={isSpacePeerHovered}
+                                spaceGroupsEnabled={spaceGroupsEnabled}
+                                inGroupId={inGroupId}
+                                onSelectSpace={handleSelectSpace}
+                                onToggleDrawer={(sp) => toggleSpaceDrawer(sp, hasLocalPages)}
+                                onContextMenuSpace={handleSpaceContextMenu}
+                                onDropTabToSpace={handleDropTabToSpace}
+                                onCombineSpace={handleCombineSpaces}
+                              />
+                              {drawerExpanded && spTopo ? (
+                                <div className="v3-space-pages-drawer" role="region" aria-label={`${s.name} 的标签页与分屏`}>
+                                  {spTopo.pages.map((page) => {
+                                    const isPagePeerHovered = hoveredSplitTabId === page.tabId;
+                                    const dotKind = page.hasBlocked ? " blocked" : page.hasWorking ? " working" : "";
+                                    return (
+                                      <div
+                                        key={page.tabId}
+                                        className={`v3-space-page-card${page.active ? " active" : ""}${isPagePeerHovered ? " is-peer-hover" : ""}`}
+                                        onMouseEnter={() => page.isSplit && setHoveredSplitTabId(page.tabId)}
+                                        onMouseLeave={() => page.isSplit && hoveredSplitTabId === page.tabId && setHoveredSplitTabId(null)}
                                       >
-                                        <span className="v3-page-num">第{page.pageNumber}页</span>
+                                        <button
+                                          type="button"
+                                          className="v3-space-page-head"
+                                          title={`跳转到第 ${page.pageNumber} 页：${page.tabName}`}
+                                          onClick={() => handleJumpToPage(page.tabId)}
+                                        >
+                                          <span className="v3-page-num">第{page.pageNumber}页</span>
+                                          {page.isSplit ? (
+                                            <span className="v3-page-split-tag">
+                                              <Columns2 size={10} />
+                                              <span>{page.paneCount}分屏</span>
+                                            </span>
+                                          ) : null}
+                                          <span className="v3-space-page-title truncate">{page.tabName}</span>
+                                          {dotKind ? <span className={`v3-dot${dotKind}`} /> : null}
+                                        </button>
                                         {page.isSplit ? (
-                                          <span className="v3-page-split-tag">
-                                            <Columns2 size={10} />
-                                            <span>{page.paneCount}分屏</span>
-                                          </span>
+                                          <div className="v3-space-pane-chips">
+                                            {page.panes.map((pane) => (
+                                              <button
+                                                key={pane.paneId}
+                                                type="button"
+                                                className={`v3-space-pane-chip${page.active && pane.focused ? " is-focused" : ""}${pane.status === "blocked" ? " is-blocked" : ""}`}
+                                                title={`定位到分屏 ${pane.paneIndex}/${pane.paneCount}：${pane.title}`}
+                                                onClick={() => handleJumpToPage(page.tabId, pane.paneId)}
+                                              >
+                                                <span className="v3-pane-idx">{pane.paneIndex}</span>
+                                                {pane.kind === "agent" ? (
+                                                  <VendorIcon harness={pane.harness ?? "agent"} isShell={pane.isShell} size={11} />
+                                                ) : null}
+                                                <span className="truncate">{pane.title}</span>
+                                              </button>
+                                            ))}
+                                          </div>
                                         ) : null}
-                                        <span className="v3-space-page-title truncate">{page.tabName}</span>
-                                        {dotKind ? <span className={`v3-dot${dotKind}`} /> : null}
-                                      </button>
-                                      {page.isSplit ? (
-                                        <div className="v3-space-pane-chips">
-                                          {page.panes.map((pane) => (
-                                            <button
-                                              key={pane.paneId}
-                                              type="button"
-                                              className={`v3-space-pane-chip${page.active && pane.focused ? " is-focused" : ""}${pane.status === "blocked" ? " is-blocked" : ""}`}
-                                              title={`定位到分屏 ${pane.paneIndex}/${pane.paneCount}：${pane.title}`}
-                                              onClick={() => handleJumpToPage(page.tabId, pane.paneId)}
-                                            >
-                                              <span className="v3-pane-idx">{pane.paneIndex}</span>
-                                              {pane.kind === "agent" ? (
-                                                <VendorIcon harness={pane.harness ?? "agent"} isShell={pane.isShell} size={11} />
-                                              ) : null}
-                                              <span className="truncate">{pane.title}</span>
-                                            </button>
-                                          ))}
-                                        </div>
-                                      ) : null}
+                                      </div>
+                                    );
+                                  })}
+                                </div>
+                              ) : null}
+                            </div>
+                          );
+                        };
+
+                        return (
+                          <>
+                            {activeGroups.map(({ group, members }) => {
+                              const visual = inferSpaceGroupVisual(group.name);
+                              const totalAgents = members.reduce((sum, sp) => sum + sp.count, 0);
+                              const hasSelectedMember = members.some((sp) => sp.id === selected);
+                              return (
+                                <div
+                                  key={group.id}
+                                  className={`v3-space-group style-${group.style} accent-${group.accent ?? visual.accent}${hasSelectedMember ? " has-selected" : ""}`}
+                                  data-testid="sidebar-space-group"
+                                  onDragOver={(e) => {
+                                    if (!e.dataTransfer.types.includes(SPACE_DRAG_MIME)) return;
+                                    e.preventDefault();
+                                    e.dataTransfer.dropEffect = "move";
+                                  }}
+                                  onDrop={(e) => {
+                                    if (!e.dataTransfer.types.includes(SPACE_DRAG_MIME)) return;
+                                    const srcKey = e.dataTransfer.getData(SPACE_DRAG_MIME);
+                                    if (srcKey && members[0] && !group.spaceKeys.includes(srcKey)) {
+                                      e.preventDefault();
+                                      e.stopPropagation();
+                                      handleCombineSpaces(srcKey, members[0].id);
+                                    }
+                                  }}
+                                >
+                                  <div
+                                    className="v3-space-group-head"
+                                    onClick={() => toggleSpaceGroupExpanded(group.id)}
+                                    onDoubleClick={(e) => {
+                                      e.stopPropagation();
+                                      setRenameGroupTarget(group);
+                                      setRenameGroupDraft(group.name);
+                                      setRenameGroupStyle(group.style);
+                                    }}
+                                  >
+                                    <span className="v3-space-group-stack" aria-hidden="true">
+                                      {members.slice(0, 2).map((sp) => (
+                                        <SpaceTileIcon
+                                          key={sp.id}
+                                          spaceKey={sp.id}
+                                          name={sp.name}
+                                          folder={sp.folder}
+                                          isWorktree={sp.isWorktree}
+                                          color={sp.color}
+                                          selected={selected === sp.id}
+                                          blocked={sp.blocked > 0}
+                                          size="sm"
+                                        />
+                                      ))}
+                                    </span>
+                                    <span className="v3-space-group-name truncate">{group.name}</span>
+                                    {group.style === "badge" ? (
+                                      <span className="v3-space-group-tag">{visual.tag}</span>
+                                    ) : null}
+                                    <span className="v3-space-group-cnt mono num">{members.length}</span>
+                                    {totalAgents > 0 ? <span className="v3-count">{totalAgents}</span> : null}
+                                    <button
+                                      type="button"
+                                      className="v3-space-group-act"
+                                      title="重命名或调整展现形式"
+                                      onClick={(e) => {
+                                        e.stopPropagation();
+                                        setRenameGroupTarget(group);
+                                        setRenameGroupDraft(group.name);
+                                        setRenameGroupStyle(group.style);
+                                      }}
+                                    >
+                                      <Pencil size={11} />
+                                    </button>
+                                    <button
+                                      type="button"
+                                      className="v3-space-group-act"
+                                      title="解散组合"
+                                      onClick={(e) => {
+                                        e.stopPropagation();
+                                        ungroupSpaces(group.id);
+                                        toast(`已解散组合「${group.name}」`);
+                                      }}
+                                    >
+                                      <Ungroup size={11} />
+                                    </button>
+                                    {group.expanded ? <ChevronDown size={12} /> : <ChevronRight size={12} />}
+                                  </div>
+                                  {group.expanded ? (
+                                    <div className="v3-space-group-members">
+                                      {members.map((sp) => renderOneSpace(sp, group.id))}
                                     </div>
-                                  );
-                                })}
-                              </div>
-                            ) : null}
-                          </div>
+                                  ) : null}
+                                </div>
+                              );
+                            })}
+                            {standaloneSpaces.map((s) => renderOneSpace(s))}
+                          </>
                         );
-                      })}
+                      })()}
                 </div>
               );
             })}
@@ -1998,9 +2117,18 @@ export const ShellSidebar = memo(function ShellSidebar({
       </div>
 
       <div className="v3-footer">
-        <button className="v3-foot-row" data-testid="sidebar-tasks-entry" title="打开日历任务看板" onClick={() => openTasksTab()}>
+        <button
+          className="v3-foot-row v3-foot-assistant"
+          data-testid="mode-switch-assistant"
+          title="切换到小羊助理模式"
+          onClick={() => setWorkbenchMode("assistant")}
+        >
+          <Sparkles size={14} />
+          {collapsed ? null : <span className="grow truncate">小羊助理</span>}
+        </button>
+        <button className="v3-foot-row" data-testid="sidebar-tasks-entry" title="打开任务" onClick={() => openTasksTab()}>
           <Calendar size={14} />
-          {collapsed ? null : <span className="grow truncate">日历任务看板</span>}
+          {collapsed ? null : <span className="grow truncate">任务</span>}
         </button>
         <button className="v3-foot-row has-hint" data-tour="sidebar-settings" title={collapsed ? "设置" : `设置（${shortcutText("settings")}）`} onClick={() => openSettingsFrame(updateReady ? "updates" : "look")}>
           <Settings size={14} />
@@ -2037,6 +2165,64 @@ export const ShellSidebar = memo(function ShellSidebar({
           {collapsed ? null : <span className="grow truncate">扫码连接手机</span>}
         </button>
       </div>
+      <PocketModal
+        open={renameGroupTarget !== null}
+        onOpenChange={(v) => {
+          if (!v) setRenameGroupTarget(null);
+        }}
+        title="重命名组合空间"
+        subtitle="命名会自动匹配项目色标，也可自由切换展现形式"
+        width={400}
+      >
+        <div className="stack" style={{ gap: 12 }}>
+          <PocketInput
+            autoFocus
+            value={renameGroupDraft}
+            onChange={(e) => setRenameGroupDraft(e.target.value)}
+            placeholder="例如：音乐创作 / AI 科研 / 门店业务"
+            onKeyDown={(e) => {
+              if (e.key === "Enter" && renameGroupTarget && renameGroupDraft.trim()) {
+                renameSpaceGroup(renameGroupTarget.id, renameGroupDraft, renameGroupStyle);
+                toast(`已更新组合空间「${renameGroupDraft.trim()}」`);
+                setRenameGroupTarget(null);
+              }
+            }}
+          />
+          <div className="row" style={{ gap: 6 }}>
+            {(
+              [
+                ["stack", "堆叠徽章"],
+                ["badge", "语义标签"],
+                ["folder", "项目折页"],
+              ] as const
+            ).map(([st, lbl]) => (
+              <PocketButton
+                key={st}
+                size="sm"
+                variant={renameGroupStyle === st ? "primary" : "soft"}
+                onClick={() => setRenameGroupStyle(st)}
+              >
+                {lbl}
+              </PocketButton>
+            ))}
+          </div>
+          <div className="row" style={{ justifyContent: "flex-end", gap: 8 }}>
+            <PocketButton variant="ghost" onClick={() => setRenameGroupTarget(null)}>取消</PocketButton>
+            <PocketButton
+              variant="primary"
+              disabled={!renameGroupDraft.trim()}
+              onClick={() => {
+                if (!renameGroupTarget) return;
+                renameSpaceGroup(renameGroupTarget.id, renameGroupDraft, renameGroupStyle);
+                toast(`已更新组合空间「${renameGroupDraft.trim()}」`);
+                setRenameGroupTarget(null);
+              }}
+            >
+              保存
+            </PocketButton>
+          </div>
+        </div>
+      </PocketModal>
       <PocketModal
         open={renameSpaceTarget !== null}
         onOpenChange={(v) => {
@@ -2339,6 +2525,46 @@ export const ShellSidebar = memo(function ShellSidebar({
                 </div>
               </div>
               <div className="menu-sep" />
+              {spaceGroupsEnabled ? (() => {
+                const curSpace = spaceMenu.space;
+                const existingGroup = spaceGroups.find((g) => g.spaceKeys.includes(curSpace.id));
+                const peerSpace = machines
+                  .find((x) => x.id === curSpace.deviceId)
+                  ?.spaces.find((sp) => sp.id !== curSpace.id);
+                return (
+                  <>
+                    {existingGroup ? (
+                      <button
+                        type="button"
+                        className="menu-item v3-menu-item"
+                        role="menuitem"
+                        onClick={() => {
+                          setSpaceMenu(null);
+                          removeSpaceFromGroup(existingGroup.id, curSpace.id);
+                          toast(`已将「${curSpace.name}」移出组合`);
+                        }}
+                      >
+                        <Ungroup size={14} />
+                        <span className="grow">移出组合「{existingGroup.name}」</span>
+                      </button>
+                    ) : peerSpace ? (
+                      <button
+                        type="button"
+                        className="menu-item v3-menu-item"
+                        role="menuitem"
+                        onClick={() => {
+                          setSpaceMenu(null);
+                          handleCombineSpaces(curSpace.id, peerSpace.id);
+                        }}
+                      >
+                        <FolderKanban size={14} />
+                        <span className="grow">与「{peerSpace.name}」合并为组合</span>
+                      </button>
+                    ) : null}
+                    <div className="menu-sep" />
+                  </>
+                );
+              })() : null}
               <button
                 type="button"
                 className="menu-item v3-menu-item"

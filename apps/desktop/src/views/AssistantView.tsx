@@ -3,7 +3,6 @@ import {
   AlertTriangle,
   ArrowUpRight,
   Bell,
-  Bot,
   CalendarPlus,
   Check,
   CheckCircle2,
@@ -20,29 +19,33 @@ import {
   Phone,
   PhoneOff,
   Send,
+  Settings,
   Sparkles,
   Trash2,
   Wrench,
   X,
 } from "lucide-react";
 import type { Agent, AssistantItem, Notice } from "@herdr-pocket/protocol";
-import { EmptyState, PocketBadge, PocketButton, PocketCard, PocketIconButton, PocketModal, PocketSelect, fs, useToast } from "../components/PocketUI";
-import { XiaoyangOrb, resolveCallMascotMood } from "../components/MascotAndVendor";
+import { EmptyState, PocketBadge, PocketButton, PocketCard, PocketIconButton, PocketModal, fs, useToast } from "../components/PocketUI";
+import { VendorIcon, XiaoyangOrb, resolveCallMascotMood } from "../components/MascotAndVendor";
+import { ModelBrandIcon } from "../components/ModelBrandIcon";
 import {
   acquireAssistantWatch,
+  assistantConfigStore,
   assistantStore,
   clearAssistantThread,
   decideAssistantAction,
   deleteAssistantReminder,
   loadAssistant,
+  loadAssistantConfig,
   sendToAssistant,
 } from "../lib/assistant";
+import { openSettingsFrame } from "../shell/shellStore";
 import {
   appendAgentDriverNotice,
   assistantDriverStore,
   clearAgentDriverThread,
   sendViaAgentDriver,
-  setAssistantDriverAgent,
   setAssistantDriverMode,
 } from "../lib/assistantDriver";
 import {
@@ -181,6 +184,41 @@ export function AssistantView({
   const driverAgentKey = assistantDriverStore.use((s) => s.agentKey);
   const driverMessages = assistantDriverStore.use((s) => s.messages);
   const driverBusy = assistantDriverStore.use((s) => s.busy);
+  const assistantCfg = assistantConfigStore.use((s) => s.config);
+  const [driverMenuOpen, setDriverMenuOpen] = useState(false);
+  const driverMenuRef = useRef<HTMLDivElement>(null);
+
+  useEffect(() => {
+    if (!assistantCfg && (link === "online" || isMockServer(server))) {
+      void loadAssistantConfig();
+    }
+  }, [assistantCfg, link, server]);
+
+  useEffect(() => {
+    if (!driverMenuOpen) return;
+    const onDocDown = (e: MouseEvent) => {
+      if (driverMenuRef.current && !driverMenuRef.current.contains(e.target as Node)) {
+        setDriverMenuOpen(false);
+      }
+    };
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === "Escape") setDriverMenuOpen(false);
+    };
+    document.addEventListener("mousedown", onDocDown);
+    document.addEventListener("keydown", onKey);
+    return () => {
+      document.removeEventListener("mousedown", onDocDown);
+      document.removeEventListener("keydown", onKey);
+    };
+  }, [driverMenuOpen]);
+
+  const primaryModel = assistantCfg?.models?.[0] ?? null;
+  const primaryModelShort = useMemo(() => {
+    const raw = primaryModel?.model || "";
+    if (!raw) return "云端模型";
+    const leaf = raw.split("/").pop() || raw;
+    return leaf.length > 26 ? `${leaf.slice(0, 25)}…` : leaf;
+  }, [primaryModel]);
 
   const onlineAgents = useMemo<Agent[]>(() => {
     const out: Agent[] = [];
@@ -265,11 +303,11 @@ export function AssistantView({
               }
             : {}),
         });
-        toast(`已放进日历看板：${created.title}`);
+        toast(`已添加任务：${created.title}`);
         if (driverMode === "agent") {
           appendAgentDriverNotice(
-            `好啦，已经帮你把「${created.title}」放到 ${created.dateKey.slice(5)} 的日历看板里了，随时可以去拖拽改期或通过 HRP 派发给对应 Agent。`,
-            ["解析任务指令", `写入日历看板 · ${created.dateKey}`],
+            `好啦，已经帮你把「${created.title}」记到 ${created.dateKey.slice(5)} 的任务列表里了，点开任务页可以查看详情或通过 HRP 派发给对应 Agent。`,
+            ["解析任务指令", `写入任务 · ${created.dateKey}`],
           );
           setText("");
           clearComposerRef.current();
@@ -312,45 +350,33 @@ export function AssistantView({
     ? busyLabel || (driverMode === "agent" ? "Agent 驱动执行中…" : "正在查看并整理…")
     : driverMode === "agent"
       ? effectiveDriverAgent
-        ? `Agent 驱动 · ${effectiveDriverAgent.title || effectiveDriverAgent.localId}`
-        : "Agent 驱动 · 未绑定在线会话"
+        ? `由 ${effectiveDriverAgent.title || effectiveDriverAgent.localId} 驱动`
+        : "未绑定在线 Agent"
       : voice || isMockServer(server)
-        ? "模型驱动 · 盯着所有电脑，文字与语音随时可用"
-        : "模型驱动 · 盯着所有电脑";
+        ? "盯着所有电脑 · 文字与语音随时可用"
+        : "盯着所有电脑";
   const showCallBtn = (voice || isMockServer(server)) && !inCall;
   const hasHeaderActions = reminders.length > 0 || showCallBtn || items.length > 0;
 
   return (
-    <div className={`assistant-pane-root${fullStage ? " is-full-stage" : ""}`}>
-      {/* Header */}
+    <div className={fullStage ? "assistant-pane-root is-full-stage" : "assistant-pane-root"} data-chatui-parity="1">
+      {/* Calm ChatUI-aligned Header */}
       <div className="assistant-pane-header">
         <div className="assistant-pane-meta">
           <div className="row" style={{ gap: 8, alignItems: "center" }}>
-            <h2 className="cute-font assistant-pane-title">小羊</h2>
-            <div className="asst-driver-seg" role="tablist" aria-label="小羊驱动方式" data-testid="assistant-driver-switcher">
+            <h2 className="cute-font assistant-pane-title">{assistantCfg?.name || "小羊"}</h2>
+            {driverMode === "agent" && effectiveDriverAgent ? (
               <button
                 type="button"
-                role="tab"
-                aria-selected={driverMode === "model"}
-                className={`asst-driver-pill${driverMode === "model" ? " is-active" : ""}`}
-                data-testid="assistant-driver-model"
-                onClick={() => setAssistantDriverMode("model")}
+                className="asst-header-agent-link"
+                title="点击跳转到当前驱动 Agent 会话"
+                onClick={() => onOpenAgent(effectiveDriverAgent.key)}
               >
-                <Cpu size={11} />
-                <span>模型驱动</span>
+                <VendorIcon harness={effectiveDriverAgent.harness || "agent"} isShell={false} size={12} />
+                <span className="truncate">{effectiveDriverAgent.title || effectiveDriverAgent.localId}</span>
+                <ArrowUpRight size={11} />
               </button>
-              <button
-                type="button"
-                role="tab"
-                aria-selected={driverMode === "agent"}
-                className={`asst-driver-pill${driverMode === "agent" ? " is-active" : ""}`}
-                data-testid="assistant-driver-agent"
-                onClick={() => setAssistantDriverMode("agent", effectiveDriverAgent?.key ?? null)}
-              >
-                <Bot size={11} />
-                <span>Agent 驱动</span>
-              </button>
-            </div>
+            ) : null}
           </div>
           <div className="faint assistant-pane-sub" title={headerSub}>
             {headerSub}
@@ -360,104 +386,80 @@ export function AssistantView({
           <div className="assistant-pane-actions">
             {reminders.length > 0 ? (
               <PocketButton size="sm" variant="soft" onClick={() => setShowReminders(true)}>
-                <Bell size={14} />
+                <Bell size={13} />
                 <span>提醒 {reminders.length}</span>
               </PocketButton>
             ) : null}
             {showCallBtn ? (
-              <PocketButton size="sm" variant="primary" onClick={() => void startCall()}>
-                <Phone size={14} />
-                <span>打电话</span>
+              <PocketButton size="sm" variant="soft" onClick={() => void startCall()}>
+                <Phone size={13} />
+                <span>语音通话</span>
               </PocketButton>
             ) : null}
             {items.length > 0 ? (
               <PocketIconButton tooltip="清空对话" size="sm" onClick={() => setConfirmClear(true)}>
-                <Trash2 size={15} />
+                <Trash2 size={14} />
               </PocketIconButton>
             ) : null}
           </div>
         ) : null}
       </div>
 
-      {/* Orca-style Agent Driver binding bar */}
-      {driverMode === "agent" ? (
-        <div className="asst-agent-bind-bar" data-testid="assistant-agent-bind-bar">
-          <Bot size={13} />
-          <span className="asst-bind-label">驱动会话</span>
-          <div style={{ flex: 1, minWidth: 140 }}>
-            <PocketSelect
-              value={effectiveDriverAgent?.key ?? ""}
-              onValueChange={(v) => setAssistantDriverAgent(v || null)}
-              options={
-                onlineAgents.length > 0
-                  ? onlineAgents.map((a) => ({
-                      value: a.key,
-                      label: `${a.title || a.localId} (${a.harness || "agent"})`,
-                    }))
-                  : [{ value: "", label: "暂无在线 Agent" }]
-              }
-            />
-          </div>
-          {effectiveDriverAgent ? (
-            <button
-              type="button"
-              className="asst-bind-jump"
-              onClick={() => onOpenAgent(effectiveDriverAgent.key)}
-            >
-              <span>直达</span>
-              <ArrowUpRight size={11} />
-            </button>
-          ) : null}
-        </div>
-      ) : null}
-
       {loaded && !ready && driverMode === "model" && !isMockServer(server) ? (
         <div className="assistant-pane-notice">
           <PocketCard soft>
-            <div className="faint">服务器上还没配置助理用的文字模型，可以在「设置 → 小羊助理」里添加，或直接切到上方「Agent 驱动」用本地 Agent 驱动。</div>
+            <div className="between wrap" style={{ gap: 8 }}>
+              <div className="faint">尚未配置云端文字模型，可在设置中添加服务商，或在下方输入框切换为本地 Agent 驱动。</div>
+              <PocketButton size="sm" variant="soft" onClick={() => openSettingsFrame("assistant")}>
+                <Settings size={12.5} />
+                <span>配置模型</span>
+              </PocketButton>
+            </div>
           </PocketCard>
         </div>
       ) : null}
 
-      {/* Thread */}
-      <div ref={listRef} className="chat-scroll">
-        {loaded && items.length === 0 && !busy ? (
-          <EmptyState
-            mood="hello"
-            title="我是小羊"
-            body={`你所有电脑上的 agent 我都盯着。直接聊进度、让我帮你派活，或者输入「/task 某件事」直接记进日历看板${voice ? "；点电话按钮也能直接聊" : ""}。`}
-            action={
-              <div className="row wrap" style={{ justifyContent: "center", marginTop: 8 }}>
-                {SUGGESTIONS.map((s) => (
-                  <PocketButton key={s} size="sm" variant="ghost" onClick={() => void send(s)}>
-                    {s}
-                  </PocketButton>
-                ))}
-              </div>
-            }
-          />
-        ) : (
-          items.map((item) => (
-            <AssistantBubble
-              key={item.id}
-              item={item}
-              onOpenAgent={onOpenAgent}
-              onSaveTask={(title, notes) => {
-                createTaskFromAssistant(title, { notes });
-                toast(`已收入今日日历看板：${title}`);
-              }}
-              onError={(m) => toast(m, true)}
+      {/* Thread (ChatUI reading rhythm) */}
+      <div ref={listRef} className="chat-scroll asst-chat-scroll">
+        <div className="asst-chat-column">
+          {loaded && items.length === 0 && !busy ? (
+            <EmptyState
+              mood="hello"
+              title={`我是${assistantCfg?.name || "小羊"}`}
+              body={`直接像普通聊天一样问我所有电脑上的进展、派发跨会话任务，或输入「/task 某件事」快速记入任务${voice ? "；点右侧电话也能直接语音聊" : ""}。`}
+              action={
+                <div className="row wrap" style={{ justifyContent: "center", marginTop: 8 }}>
+                  {SUGGESTIONS.map((s) => (
+                    <PocketButton key={s} size="sm" variant="ghost" onClick={() => void send(s)}>
+                      {s}
+                    </PocketButton>
+                  ))}
+                </div>
+              }
             />
-          ))
-        )}
-        {busy ? (
-          <div className="bubble-row assistant">
-            <div className="bubble assistant row" style={{ gap: 8 }}>
-              <span className="status-dot breathe" style={{ color: "var(--accent-text)" }} />
-              <span className="muted">{busyLabel || "小羊正在查看并整理…"}</span>
+          ) : (
+            items.map((item) => (
+              <AssistantBubble
+                key={item.id}
+                item={item}
+                onOpenAgent={onOpenAgent}
+                onSaveTask={(title, notes) => {
+                  createTaskFromAssistant(title, { notes });
+                  toast(`已添加任务：${title}`);
+                }}
+                onError={(m) => toast(m, true)}
+              />
+            ))
+          )}
+          {busy ? (
+            <div className="bubble-row assistant">
+              <div className="bubble assistant row" style={{ gap: 8 }}>
+                <span className="status-dot breathe" style={{ color: "var(--accent-text)" }} />
+                <span className="muted">{busyLabel || "小羊正在查看并整理…"}</span>
+              </div>
             </div>
-          </div>
-        ) : null}
+          ) : null}
+        </div>
       </div>
 
       {/* Folded Call Bar */}
@@ -470,47 +472,155 @@ export function AssistantView({
         />
       ) : null}
 
-      {/* Composer */}
-      <div className="composer-card">
-        <div className="composer-input-wrap">
-          <textarea
-            {...composer.textareaProps}
-            placeholder="和小羊说点什么…"
-          />
-        </div>
-        <div className="composer-foot">
-          <div className="composer-tools">
-            <button
-              type="button"
-              className="asst-quick-task-chip"
-              data-testid="assistant-quick-task-btn"
-              title="将当前草稿或 /task 模板快速记入日历任务看板"
-              onClick={() => {
-                const cur = composer.readValue().trim();
-                if (cur) {
-                  createTaskFromAssistant(cur.replace(/^\/task\s+/i, ""));
-                  setText("");
-                  clearComposerRef.current();
-                  toast("已快速写入今日日历看板");
-                } else {
-                  setText("/task ");
-                }
-              }}
-            >
-              <CalendarPlus size={12.5} />
-              <span>记入看板</span>
-            </button>
+      {/* ChatUI-identical Composer with integrated Model / Agent Driver Picker */}
+      <div className="asst-composer-wrap">
+        <div className="composer-card">
+          <div className="composer-input-wrap">
+            <textarea
+              {...composer.textareaProps}
+              placeholder={`给${assistantCfg?.name || "小羊"}发消息，或输入 /task 快速记录任务…`}
+            />
           </div>
-          <div className="composer-actions">
-            {!composer.hasText && (voice || isMockServer(server)) && !inCall ? (
-              <PocketIconButton active className="composer-send" tooltip="语音通话" onClick={() => void startCall()}>
-                <Phone size={15} />
-              </PocketIconButton>
-            ) : (
-              <PocketButton size="sm" className="composer-send" disabled={!composer.hasText || sending} aria-label="发送" onClick={() => void send(composer.readValue())}>
-                <Send size={14} />
-              </PocketButton>
-            )}
+          <div className="composer-foot">
+            <div className="composer-tools">
+              <div className="asst-driver-picker-wrap" ref={driverMenuRef}>
+                <button
+                  type="button"
+                  className={`composer-model-btn asst-driver-trigger${driverMenuOpen ? " open" : ""}`}
+                  data-testid="assistant-driver-switcher"
+                  aria-haspopup="menu"
+                  aria-expanded={driverMenuOpen}
+                  title="切换驱动方式：云端文字模型或本地 Agent"
+                  onClick={() => setDriverMenuOpen((v) => !v)}
+                >
+                  {driverMode === "agent" ? (
+                    <>
+                      <VendorIcon harness={effectiveDriverAgent?.harness || "agent"} isShell={false} size={13} />
+                      <span className="composer-model-label truncate">
+                        {effectiveDriverAgent ? (effectiveDriverAgent.title || effectiveDriverAgent.localId) : "选择 Agent"}
+                      </span>
+                      <span className="asst-driver-kind-tag">Agent</span>
+                    </>
+                  ) : (
+                    <>
+                      {primaryModel ? <ModelBrandIcon model={primaryModel.model} provider={primaryModel.provider} size={13} /> : <Cpu size={13} />}
+                      <span className="composer-model-label truncate mono">{primaryModelShort}</span>
+                    </>
+                  )}
+                  <ChevronDown size={11} />
+                </button>
+
+                {driverMenuOpen ? (
+                  <div className="asst-driver-popover" role="menu" aria-label="选择助理驱动">
+                    <div className="asst-driver-sec-hd">云端模型驱动</div>
+                    <button
+                      type="button"
+                      role="menuitemradio"
+                      aria-checked={driverMode === "model"}
+                      data-testid="assistant-driver-model"
+                      className={`asst-driver-opt${driverMode === "model" ? " is-active" : ""}`}
+                      onClick={() => {
+                        setAssistantDriverMode("model");
+                        setDriverMenuOpen(false);
+                      }}
+                    >
+                      <span className="asst-driver-opt-ic">
+                        {primaryModel ? <ModelBrandIcon model={primaryModel.model} provider={primaryModel.provider} size={14} /> : <Cpu size={14} />}
+                      </span>
+                      <span className="asst-driver-opt-body">
+                        <strong className="truncate mono">{primaryModel?.model || "默认云端模型"}</strong>
+                        <small>{assistantCfg?.models?.length ? `共 ${assistantCfg.models.length} 个模型自动回退` : "前往设置添加服务商"}</small>
+                      </span>
+                      {driverMode === "model" ? <Check size={13} className="asst-driver-check" /> : null}
+                    </button>
+
+                    <div className="asst-driver-sec-hd" style={{ marginTop: 6 }}>
+                      <span>本地 Agent 驱动</span>
+                      <span className="mono num">{onlineAgents.length} 在线</span>
+                    </div>
+                    <div className="asst-driver-agent-list">
+                      {onlineAgents.length === 0 ? (
+                        <div className="asst-driver-empty">暂无可绑定的在线 Agent</div>
+                      ) : (
+                        onlineAgents.slice(0, 10).map((a) => {
+                          const selected = driverMode === "agent" && effectiveDriverAgent?.key === a.key;
+                          const hostName = devicesMap[a.deviceId]?.name || a.deviceId;
+                          return (
+                            <button
+                              key={a.key}
+                              type="button"
+                              role="menuitemradio"
+                              aria-checked={selected}
+                              data-testid={selected || a.key === onlineAgents[0]?.key ? "assistant-driver-agent" : undefined}
+                              className={`asst-driver-opt${selected ? " is-active" : ""}`}
+                              onClick={() => {
+                                setAssistantDriverMode("agent", a.key);
+                                setDriverMenuOpen(false);
+                              }}
+                            >
+                              <span className="asst-driver-opt-ic">
+                                <VendorIcon harness={a.harness || "agent"} isShell={false} size={14} />
+                              </span>
+                              <span className="asst-driver-opt-body">
+                                <strong className="truncate">{a.title || a.localId}</strong>
+                                <small className="truncate">{hostName}{a.where ? ` · ${a.where}` : ""}</small>
+                              </span>
+                              {selected ? <Check size={13} className="asst-driver-check" /> : null}
+                            </button>
+                          );
+                        })
+                      )}
+                    </div>
+
+                    <div className="asst-driver-foot">
+                      <button
+                        type="button"
+                        className="asst-driver-foot-btn"
+                        onClick={() => {
+                          setDriverMenuOpen(false);
+                          openSettingsFrame("assistant");
+                        }}
+                      >
+                        <Settings size={12} />
+                        <span>管理服务商与模型回退链</span>
+                      </button>
+                    </div>
+                  </div>
+                ) : null}
+              </div>
+
+              <button
+                type="button"
+                className="asst-quick-task-chip"
+                data-testid="assistant-quick-task-btn"
+                title="将当前草稿或 /task 模板快速记入任务"
+                onClick={() => {
+                  const cur = composer.readValue().trim();
+                  if (cur) {
+                    createTaskFromAssistant(cur.replace(/^\/task\s+/i, ""));
+                    setText("");
+                    clearComposerRef.current();
+                    toast("已添加到今日任务");
+                  } else {
+                    setText("/task ");
+                  }
+                }}
+              >
+                <CalendarPlus size={12.5} />
+                <span>记任务</span>
+              </button>
+            </div>
+            <div className="composer-actions">
+              {!composer.hasText && (voice || isMockServer(server)) && !inCall ? (
+                <PocketIconButton active className="composer-send" tooltip="语音通话" onClick={() => void startCall()}>
+                  <Phone size={15} />
+                </PocketIconButton>
+              ) : (
+                <PocketButton size="sm" className="composer-send" disabled={!composer.hasText || sending} aria-label="发送" onClick={() => void send(composer.readValue())}>
+                  <Send size={14} />
+                </PocketButton>
+              )}
+            </div>
           </div>
         </div>
       </div>
@@ -714,11 +824,11 @@ function AssistantBubble({
           <button
             type="button"
             className="asst-save-task-link"
-            title="转存为日历看板任务"
+            title="转存为任务"
             onClick={() => onSaveTask(item.text.split("\n")[0]!.slice(0, 64), item.text.slice(0, 200))}
           >
             <CalendarPlus size={11} />
-            <span>存入看板</span>
+            <span>记为任务</span>
           </button>
         ) : null}
       </div>
