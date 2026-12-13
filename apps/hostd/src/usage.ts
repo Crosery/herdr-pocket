@@ -2,7 +2,7 @@ import { execFile } from "node:child_process";
 import { existsSync, readFileSync, realpathSync, statSync } from "node:fs";
 import { open, readdir, stat } from "node:fs/promises";
 import { homedir } from "node:os";
-import { delimiter, join, normalize } from "node:path";
+import { delimiter, dirname, join, normalize } from "node:path";
 import { promisify } from "node:util";
 import {
   inferQuotaWindowMinutes,
@@ -1088,11 +1088,15 @@ function authFileStamp(path: string) {
     const st = statSync(path, { throwIfNoEntry: false });
     // A credentials manager can preserve size and mtime on replacement. Also track
     // inode and change time, including a switch of CODEX_HOME itself.
-    if (st?.isFile()) return { stamp: JSON.stringify([path, st.dev, st.ino, st.ctimeMs, st.mtimeMs, st.size]), mtimeMs: st.mtimeMs };
+    if (st?.isFile()) return {
+      stamp: JSON.stringify([path, st.dev, st.ino, st.ctimeMs, st.mtimeMs, st.size]),
+      mtimeMs: st.mtimeMs,
+      changedMs: st.ctimeMs,
+    };
   } catch {
     // An unreadable or removed login must also retire any positive cache.
   }
-  return { stamp: path, mtimeMs: 0 };
+  return { stamp: path, mtimeMs: 0, changedMs: 0 };
 }
 
 function retireQuotaSource(source: "codex" | "pi"): void {
@@ -1250,7 +1254,7 @@ export function parseCodexWhamUsageJson(raw: string, account?: string): AgentQuo
 async function readFileTailUtf8(
   filePath: string,
   tailBytes: number,
-): Promise<{ text: string; truncated: boolean } | null> {
+): Promise<{ text: string; truncated: boolean; birthtimeMs: number; ctimeMs: number; mtimeMs: number } | null> {
   let handle: Awaited<ReturnType<typeof open>> | null = null;
   try {
     handle = await open(filePath, "r");
@@ -1264,6 +1268,9 @@ async function readFileTailUtf8(
     return {
       text: buf.subarray(0, bytesRead).toString("utf8"),
       truncated: start > 0,
+      birthtimeMs: st.birthtimeMs,
+      ctimeMs: st.ctimeMs,
+      mtimeMs: st.mtimeMs,
     };
   } catch {
     return null;
@@ -1370,12 +1377,26 @@ export async function readCodexRolloutRateLimits(
     Math.min(MAX_CODEX_ROLLOUT_TAIL_BYTES, opts?.tailBytes ?? DEFAULT_CODEX_ROLLOUT_TAIL_BYTES),
   );
   const targetSessionId = opts?.sessionId?.replace(/^codex:/i, "").trim() || undefined;
-  const minMtimeMs = opts?.minMtimeMs ?? authFileStamp(join(codexHome, "auth.json")).mtimeMs;
+  const authFile = authFileStamp(join(codexHome, "auth.json"));
+  const minMtimeMs = Math.max(opts?.minMtimeMs ?? 0, authFile.mtimeMs);
   const files = await discoverCodexRolloutFiles(sessionsDir, maxFiles, targetSessionId, minMtimeMs);
 
   for (const filePath of files) {
     const tail = await readFileTailUtf8(filePath, tailBytes);
-    if (!tail) continue;
+    if (!tail || tail.mtimeMs < minMtimeMs) continue;
+    // A cold daemon may never have seen the previous login. A rollout created
+    // before the current auth file changed can carry forward old anonymous events,
+    // even if the file was touched or its saved mtime was skewed into the future.
+    let requireAccountId = opts?.requireAccountId || tail.ctimeMs < authFile.changedMs;
+    if (!requireAccountId && tail.birthtimeMs < authFile.changedMs) {
+      // APFS lowers birthtime to a backdated mtime. For a file installed by
+      // rename, the directory entry also changed at installation. A subsequent
+      // append or touch alone cannot establish that the file is new.
+      const installed = process.platform === "darwin" && tail.birthtimeMs === tail.mtimeMs
+        ? await stat(dirname(filePath)).catch(() => null)
+        : null;
+      requireAccountId = !installed || installed.mtimeMs < tail.ctimeMs;
+    }
     let text = tail.text;
     if (tail.truncated) {
       const nl = text.indexOf("\n");
@@ -1406,7 +1427,7 @@ export async function readCodexRolloutRateLimits(
       const eventMs = parseTimestampMs(parsed.timestamp);
       if (eventMs !== undefined && eventMs < minMtimeMs) continue;
       const accountId = nonEmptyString(rl.account_id ?? rl.accountId ?? parsed.account_id ?? parsed.accountId);
-      if (opts?.requireAccountId && (!opts.accountId || !accountId)) continue;
+      if (requireAccountId && (!opts?.accountId || !accountId)) continue;
       if (accountId && opts?.accountId && accountId !== opts.accountId) continue;
       const bars = parseCodexRateLimits(rl, opts?.account);
       if (bars.length > 0) return bars;
