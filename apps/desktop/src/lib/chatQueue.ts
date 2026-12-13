@@ -1584,8 +1584,26 @@ export function drainAgentQueueIfReady(
 export function ensureChatQueueWatcher(): void {
   if (watcherInstalled || typeof window === "undefined") return;
   watcherInstalled = true;
-  liveStore.subscribe(runQueueDrainTick);
-  window.setInterval(runQueueDrainTick, 1000);
+  // Keep the existing retry cadence only while a queue needs progress. With no work,
+  // neither periodic wakeups nor rebuilding a map of the whole fleet is necessary.
+  const retryMs = 1_000;
+  let timer: number | undefined;
+  const sync = () => {
+    const state = chatQueueStore.get();
+    const needed = Object.values(state.queuedByAgent).some(queue => queue.length > 0) ||
+      Object.values(state.pendingSwitchByAgent).some(sw => !sw.failure && !sw.applying);
+    if (needed) {
+      timer ??= window.setInterval(runQueueDrainTick, retryMs);
+    } else if (timer !== undefined) {
+      window.clearInterval(timer);
+      timer = undefined;
+    }
+  };
+  liveStore.subscribe(() => {
+    if (timer !== undefined || dispatchState.size) runQueueDrainTick();
+  });
+  chatQueueStore.subscribe(sync);
+  sync();
 }
 
 export function useAgentChatQueue(agentKey: string): {

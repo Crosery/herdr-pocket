@@ -901,6 +901,7 @@ export function AiBrowserTabPane({
   // Keep host portals & browser status fresh (slow fallback poll; live portal events push updates immediately).
   useEffect(() => {
     const stopHost = subscribeHostPortals(hostId);
+    if (!active || docHidden) return stopHost;
     void refreshStatus();
     const timer = setInterval(() => {
       if (typeof document !== "undefined" && document.hidden) return;
@@ -910,7 +911,7 @@ export function AiBrowserTabPane({
       stopHost();
       clearInterval(timer);
     };
-  }, [hostId, refreshStatus]);
+  }, [active, docHidden, hostId, refreshStatus]);
 
   // Trigger fast status refresh whenever portal metadata changes (activePage, ownership, url)
   useEffect(() => {
@@ -1094,11 +1095,11 @@ export function AiBrowserTabPane({
   }, [activePage?.label, hostId, netSearch, netTab, portalItem, space?.pages.length, spaceId]);
 
   useEffect(() => {
-    if (!netOpen) return;
+    if (!netOpen || !active || docHidden) return;
     void fetchNetworkList();
     const timer = setInterval(() => void fetchNetworkList(), 1_600);
     return () => clearInterval(timer);
-  }, [fetchNetworkList, netOpen]);
+  }, [active, docHidden, fetchNetworkList, netOpen]);
 
   // Load selected response body lazily
   const selectRequest = useCallback(
@@ -1356,10 +1357,13 @@ export function AiBrowserTabPane({
 
   // Lightweight loopback status sync while CEF tab is active (keeps URL, title, back/forward fresh).
   useEffect(() => {
-    if (!cefTab) return;
+    if (!cefTab || !active || docHidden) return;
     let alive = true;
+    let pending = false;
     const poll = () => {
+      if (pending) return;
       if (typeof document !== "undefined" && document.hidden) return;
+      pending = true;
       void native
         .cefTabList()
         .then((list) => {
@@ -1372,14 +1376,15 @@ export function AiBrowserTabPane({
             setCefSurfaceAttached(false);
           }
         })
-        .catch(() => {});
+        .catch(() => {})
+        .finally(() => { pending = false; });
     };
     const timer = setInterval(poll, 1200);
     return () => {
       alive = false;
       clearInterval(timer);
     };
-  }, [cefTab?.tabId]);
+  }, [active, cefTab?.tabId, docHidden]);
 
   // Follow the tab's page dialogs and downloads (pushed by the desktop host from the engine).
   useEffect(() => {
@@ -3935,7 +3940,7 @@ export function AiBrowserTabPane({
                 </div>
               ) : null}
             </div>
-          ) : hasLiveSession ? (
+          ) : hasLiveSession && (!active || docHidden) ? null : hasLiveSession ? (
             <PortalRemoteStage
               item={syntheticItem}
               controlMode="pointer"

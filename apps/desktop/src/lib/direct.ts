@@ -2065,8 +2065,8 @@ export class DirectLink {
   private decodeAndEmitBinaryFrame(pkt: Uint8Array, transport: PortalFrameTransport): boolean {
     const decoded = decodeBinaryPortalStreamFrame(pkt);
     if (!decoded) return false;
-    const rawCopy = new Uint8Array(decoded.bytes.byteLength);
-    rawCopy.set(decoded.bytes);
+    // Both the decrypted WS packet and the reassembled RTC packet own stable storage.
+    // Preserve the image slice (including its offset) through to Blob construction.
     const eventFrame: ServerFrame = {
       type: "stream_event",
       id: decoded.id,
@@ -2076,8 +2076,8 @@ export class DirectLink {
         seq: decoded.meta.seq,
         mime: decoded.meta.mime,
         data: "",
-        rawBytes: rawCopy,
-        byteLength: rawCopy.byteLength,
+        rawBytes: decoded.bytes,
+        byteLength: decoded.bytes.byteLength,
         transport,
         width: decoded.meta.width,
         height: decoded.meta.height,

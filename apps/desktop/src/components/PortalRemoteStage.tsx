@@ -7,6 +7,7 @@ import {
   trackBrowserFrameCadence,
   trackBrowserStageGeometry,
 } from "../lib/browserDiagTelemetry";
+import { createStreamMeter, decodePortalJpeg } from "../lib/portalFramePipeline";
 import { displayRefreshRateStore } from "../lib/displayRefreshRate";
 import { createLocalWheelQueue, wheelPixels } from "../lib/browserUx";
 import { localHostIdStore } from "../lib/fonts";
@@ -82,7 +83,7 @@ export function PortalRemoteStage({
   const stageRef = useRef<HTMLDivElement | null>(null);
   const imeInputRef = useRef<HTMLTextAreaElement | null>(null);
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
-  const latestSourceRef = useRef<ImageBitmap | HTMLImageElement | null>(null);
+  const latestSourceRef = useRef<ImageBitmap | HTMLImageElement | VideoFrame | null>(null);
   const liveFrameRef = useRef<PortalFramePayload | undefined>(frame);
   const [hasLiveFrame, setHasLiveFrame] = useState(Boolean(frame));
   const [frameCursorVisible, setFrameCursorVisible] = useState(Boolean(frame?.cursorVisible));
@@ -100,6 +101,9 @@ export function PortalRemoteStage({
   const decodingInFlightRef = useRef(false);
   const pendingDecodeFrameRef = useRef<PortalFramePayload | null>(null);
   const [stageSize, setStageSize] = useState({ width: 960, height: 540 });
+  const stageSizeRef = useRef(stageSize);
+  const hasLiveFrameRef = useRef(hasLiveFrame);
+  const frameCursorVisibleRef = useRef(frameCursorVisible);
   const [cursorNxNy, setCursorNxNy] = useState<{ nx: number; ny: number }>({ nx: 0.5, ny: 0.5 });
   const cursorPosRef = useRef<{ nx: number; ny: number }>({ nx: 0.5, ny: 0.5 });
   const [hovering, setHovering] = useState(false);
@@ -141,11 +145,11 @@ export function PortalRemoteStage({
   const panDragRef = useRef<{ startX: number; startY: number; origX: number; origY: number } | null>(null);
 
   // Live sliding-window FPS / KB/s tracker
-  const statSamplesRef = useRef<Array<{ at: number; bytes: number }>>([]);
   const lastSeqRef = useRef<number>(-1);
   const onMetricsChangeRef = useRef(onMetricsChange);
   onMetricsChangeRef.current = onMetricsChange;
-  const lastEmittedMetricsRef = useRef<StageStreamMetrics>({ fps: -1, kbps: -1 });
+  const [meter] = useState(() => createStreamMeter(value => onMetricsChangeRef.current?.(value)));
+  const metricsEnabled = Boolean(onMetricsChange);
 
   const imgW = liveDims.w || frame?.width || item.width || 1280;
   const imgH = liveDims.h || frame?.height || item.height || 820;
@@ -154,9 +158,8 @@ export function PortalRemoteStage({
     const canvas = canvasRef.current;
     const src = latestSourceRef.current;
     if (!canvas || !src) return;
-    const liveRect = stageRef.current?.getBoundingClientRect();
-    const w = Math.max(1, liveRect && liveRect.width > 0 ? Math.round(liveRect.width) : stageSize.width);
-    const h = Math.max(1, liveRect && liveRect.height > 0 ? Math.round(liveRect.height) : stageSize.height);
+    // ResizeObserver owns layout. Decoding another frame must not force a layout pass.
+    const { width: w, height: h } = stageSizeRef.current;
     const contentW = liveDimsRef.current.w || imgW;
     const contentH = liveDimsRef.current.h || imgH;
     const dpr = typeof window !== "undefined" ? Math.min(2, window.devicePixelRatio || 1) : 1;
@@ -192,8 +195,8 @@ export function PortalRemoteStage({
       ctx.fillStyle = pageBg && pageBg !== "rgba(0, 0, 0, 0)" ? pageBg : "rgb(24, 18, 30)";
       ctx.fillRect(0, 0, w, h);
     }
-    const srcW = "naturalWidth" in src ? src.naturalWidth : src.width;
-    const srcH = "naturalHeight" in src ? src.naturalHeight : src.height;
+    const srcW = "displayWidth" in src ? src.displayWidth : "naturalWidth" in src ? src.naturalWidth : src.width;
+    const srcH = "displayHeight" in src ? src.displayHeight : "naturalHeight" in src ? src.naturalHeight : src.height;
     const destPxW = Math.round(frameRect.width * dpr);
     const destPxH = Math.round(frameRect.height * dpr);
     const isPixelExact =
@@ -224,8 +227,9 @@ export function PortalRemoteStage({
     const updateSize = () => {
       const r = el.getBoundingClientRect();
       if (r.width > 0 && r.height > 0) {
-        const w = Math.round(r.width);
-        const h = Math.round(r.height);
+        const w = Math.max(1, Math.round(r.width));
+        const h = Math.max(1, Math.round(r.height));
+        stageSizeRef.current = { width: w, height: h };
         setStageSize((prev) => (prev.width === w && prev.height === h ? prev : { width: w, height: h }));
         if (onViewportChangeRef.current) {
           if (vpTimer) clearTimeout(vpTimer);
@@ -261,25 +265,10 @@ export function PortalRemoteStage({
     drawCurrentFrame();
   }, [drawCurrentFrame]);
 
-  const emitRollingMetrics = useCallback(() => {
-    const now = Date.now();
-    const kept = statSamplesRef.current.filter((s) => now - s.at <= 1000);
-    statSamplesRef.current = kept;
-    const fps = kept.length;
-    const totalBytes = kept.reduce((acc, s) => acc + s.bytes, 0);
-    const kbps = Math.round(totalBytes / 1024);
-    const prev = lastEmittedMetricsRef.current;
-    if (prev.fps !== fps || prev.kbps !== kbps) {
-      lastEmittedMetricsRef.current = { fps, kbps };
-      onMetricsChangeRef.current?.({ fps, kbps });
-    }
-  }, []);
-
   useEffect(() => {
-    if (!onMetricsChangeRef.current) return;
-    const timer = setInterval(emitRollingMetrics, 500);
-    return () => clearInterval(timer);
-  }, [emitRollingMetrics]);
+    if (metricsEnabled) onMetricsChangeRef.current?.({ fps: 0, kbps: 0 });
+    return meter.reset;
+  }, [meter, metricsEnabled, item.hostId, item.id]);
 
   const controlModeRef = useRef(controlMode);
   controlModeRef.current = controlMode;
@@ -337,7 +326,10 @@ export function PortalRemoteStage({
         frameDeltasRef.current = [];
         lastCadenceReportAtRef.current = nowMs;
       }
-      setHasLiveFrame((prev) => (prev ? prev : true));
+      if (!hasLiveFrameRef.current) {
+        hasLiveFrameRef.current = true;
+        setHasLiveFrame(true);
+      }
       const scaleFactor =
         typeof incoming.displayScale === "number" && Number.isFinite(incoming.displayScale) && incoming.displayScale > 0
           ? incoming.displayScale
@@ -350,13 +342,9 @@ export function PortalRemoteStage({
         typeof incoming.logicalHeight === "number" && incoming.logicalHeight > 0
           ? Math.round(incoming.logicalHeight * scaleFactor)
           : incoming.height;
-      if (layoutW > 0 && layoutH > 0) {
+      if (layoutW > 0 && layoutH > 0 && (liveDimsRef.current.w !== layoutW || liveDimsRef.current.h !== layoutH)) {
         liveDimsRef.current = { w: layoutW, h: layoutH };
-        setLiveDims((prev) =>
-          prev.w === layoutW && prev.h === layoutH
-            ? prev
-            : { w: layoutW, h: layoutH },
-        );
+        setLiveDims(liveDimsRef.current);
       }
 
       if (onMetricsChangeRef.current) {
@@ -364,19 +352,22 @@ export function PortalRemoteStage({
           incoming.byteLength ??
           incoming.rawBytes?.byteLength ??
           Math.round((incoming.data.length * 3) / 4);
-        statSamplesRef.current.push({ at: Date.now(), bytes: frameBytes });
-        emitRollingMetrics();
+        meter.record(frameBytes);
       }
 
       const nextCursorVisible = Boolean(incoming.cursorVisible);
-      setFrameCursorVisible((prev) => (prev === nextCursorVisible ? prev : nextCursorVisible));
+      if (frameCursorVisibleRef.current !== nextCursorVisible) {
+        frameCursorVisibleRef.current = nextCursorVisible;
+        setFrameCursorVisible(nextCursorVisible);
+      }
       if (
         nextCursorVisible &&
         incoming.cursorX !== undefined &&
         incoming.cursorY !== undefined &&
         controlModeRef.current === "pointer" &&
         !hoveringRef.current &&
-        showRemoteCursorRef.current
+        showRemoteCursorRef.current &&
+        (incoming.cursorX !== cursorPosRef.current.nx || incoming.cursorY !== cursorPosRef.current.ny)
       ) {
         cursorPosRef.current = { nx: incoming.cursorX, ny: incoming.cursorY };
         setCursorNxNy({ nx: incoming.cursorX, ny: incoming.cursorY });
@@ -396,6 +387,8 @@ export function PortalRemoteStage({
         decodingInFlightRef.current = true;
 
         const finishAndDrain = () => {
+          // A retired decoder owns neither the new tab's slot nor its pending image.
+          if (seqToken !== decodeSeqRef.current) return;
           decodingInFlightRef.current = false;
           const queued = pendingDecodeFrameRef.current;
           if (queued) {
@@ -406,10 +399,9 @@ export function PortalRemoteStage({
           }
         };
 
-        const commitSource = (next: ImageBitmap | HTMLImageElement) => {
+        const commitSource = (next: ImageBitmap | HTMLImageElement | VideoFrame) => {
           if (seqToken !== decodeSeqRef.current) {
             if ("close" in next && typeof next.close === "function") next.close();
-            finishAndDrain();
             return;
           }
           const prev = latestSourceRef.current;
@@ -426,13 +418,15 @@ export function PortalRemoteStage({
               recovered: true,
             });
           }
-          drawCurrentFrameRef.current();
-          finishAndDrain();
+          try {
+            drawCurrentFrameRef.current();
+          } finally {
+            finishAndDrain();
+          }
         };
 
         const loadViaImage = () => {
           if (seqToken !== decodeSeqRef.current) {
-            finishAndDrain();
             return;
           }
           const img = new Image();
@@ -455,32 +449,42 @@ export function PortalRemoteStage({
           }
         };
 
-        if (typeof createImageBitmap === "function" && (targetHasBinary || typeof atob === "function")) {
-          try {
-            let blob: Blob;
-            if (targetHasBinary && targetFrame.rawBytes) {
-              blob = new Blob([targetFrame.rawBytes as Uint8Array<ArrayBuffer>], { type: targetMime });
-            } else {
-              const bin = atob(targetFrame.data);
-              const bytes = new Uint8Array(bin.length);
-              for (let i = 0; i < bin.length; i += 1) bytes[i] = bin.charCodeAt(i);
-              blob = new Blob([bytes], { type: targetMime });
+        const loadViaBitmap = () => {
+          if (seqToken !== decodeSeqRef.current) return;
+          if (typeof createImageBitmap === "function" && (targetHasBinary || typeof atob === "function")) {
+            try {
+              let blob: Blob;
+              if (targetHasBinary && targetFrame.rawBytes) {
+                blob = new Blob([targetFrame.rawBytes as Uint8Array<ArrayBuffer>], { type: targetMime });
+              } else {
+                const bin = atob(targetFrame.data);
+                const bytes = new Uint8Array(bin.length);
+                for (let i = 0; i < bin.length; i += 1) bytes[i] = bin.charCodeAt(i);
+                blob = new Blob([bytes], { type: targetMime });
+              }
+              void createImageBitmap(blob)
+                .then(commitSource, loadViaImage);
+              return;
+            } catch {
+              // fall through to HTMLImageElement
             }
-            void createImageBitmap(blob)
-              .then(commitSource)
-              .catch(() => loadViaImage());
-            return;
-          } catch {
-            // fall through to HTMLImageElement
           }
-        }
 
-        loadViaImage();
+          loadViaImage();
+        };
+
+        if (targetFrame.rawBytes?.length && targetMime === "image/jpeg" && typeof ImageDecoder === "function") {
+          // Use the decoder's VideoFrame directly on supporting engines. PNG settling and
+          // WebViews without WebCodecs keep the existing bitmap and image fallback paths.
+          void decodePortalJpeg(targetFrame.rawBytes, ImageDecoder).then(commitSource, loadViaBitmap);
+        } else {
+          loadViaBitmap();
+        }
       };
 
       startDecode(incoming);
     },
-    [emitRollingMetrics],
+    [meter],
   );
 
   useEffect(() => {
@@ -488,7 +492,6 @@ export function PortalRemoteStage({
     const switchedPortal = activePortalKeyRef.current !== portalKey;
     activePortalKeyRef.current = portalKey;
 
-    statSamplesRef.current = [];
     frameDeltasRef.current = [];
     lastFrameArrivalAtRef.current = 0;
     lastCadenceReportAtRef.current = Date.now();
@@ -528,21 +531,23 @@ export function PortalRemoteStage({
     const propFrame = frame && (!frame.portalId || frame.portalId === item.id) ? frame : undefined;
     const cachedFrame = propFrame ?? portalStore.get().framesById[item.id];
     const hasInitial = Boolean(cachedFrame || (!switchedPortal && latestSourceRef.current));
+    hasLiveFrameRef.current = hasInitial;
     setHasLiveFrame(hasInitial);
     if (!hasInitial) {
       blankStartedAtRef.current = Date.now();
     } else if (switchedPortal) {
       blankStartedAtRef.current = null;
     }
-    setFrameCursorVisible(Boolean(cachedFrame?.cursorVisible));
+    frameCursorVisibleRef.current = Boolean(cachedFrame?.cursorVisible);
+    setFrameCursorVisible(frameCursorVisibleRef.current);
     if (cachedFrame) {
       decodeIncomingFrame(cachedFrame);
     } else if (item.width && item.height) {
-      setLiveDims({ w: item.width, h: item.height });
+      liveDimsRef.current = { w: item.width, h: item.height };
+      setLiveDims(liveDimsRef.current);
     }
-    if (onMetricsChangeRef.current) emitRollingMetrics();
     return subscribePortalFrameDirect(item.hostId, item.id, decodeIncomingFrame);
-  }, [decodeIncomingFrame, emitRollingMetrics, item.hostId, item.id, localWheel]);
+  }, [decodeIncomingFrame, item.hostId, item.id, localWheel]);
 
   useEffect(() => {
     if (frame) decodeIncomingFrame(frame);
@@ -554,6 +559,10 @@ export function PortalRemoteStage({
       if (moveRafRef.current !== null) cancelAnimationFrame(moveRafRef.current);
       if (wheelRafRef.current !== null) cancelAnimationFrame(wheelRafRef.current);
       localWheel.clear();
+      decodeSeqRef.current += 1;
+      decodingInFlightRef.current = false;
+      pendingDecodeFrameRef.current = null;
+      liveFrameRef.current = undefined;
       const prev = latestSourceRef.current;
       latestSourceRef.current = null;
       if (prev && "close" in prev && typeof prev.close === "function") prev.close();
