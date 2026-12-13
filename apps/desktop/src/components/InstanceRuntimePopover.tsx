@@ -24,8 +24,9 @@ import {
   Search,
   Square,
 } from "lucide-react";
-import type { Agent, AgentListeningPort, SubSession } from "@herdr-pocket/protocol";
+import { buildSwarmHiveOverview, type Agent, type AgentListeningPort, type SubSession } from "@herdr-pocket/protocol";
 import { copyToClipboard, isTauri } from "../lib/bridge";
+import { useClientConfig } from "../lib/config";
 import {
   clientFallbackTodoStore,
   floatingDockStore,
@@ -56,6 +57,7 @@ import {
 import { overlayStore, useToast } from "./PocketUI";
 import { requestOpenProcessDetail } from "./ProcessDetailModal";
 import { SubTreeRows, clampPopoverPos, parseSubagentDisplay } from "./SubagentNav";
+import { SwarmHexIcon, SwarmHiveMapStrip } from "./harnesses/SwarmHiveVisuals";
 import "../styles/runtime-dock.css";
 
 export type RuntimeTab = "ports" | "processes" | "todos" | "subs";
@@ -427,6 +429,19 @@ export function InstanceRuntimePopoverContent({
   onOpenAside,
   closeMenu,
 }: InstanceRuntimePopoverContentProps) {
+  const clientCfg = useClientConfig();
+  const swarmHiveEnabled = clientCfg.experimental?.swarmHiveView !== false;
+  const dshTuiEnabled = clientCfg.experimental?.dshTuiAdapter !== false;
+  const hiveOverview = useMemo(
+    () => buildSwarmHiveOverview(agent.harness, subs, subTotalCount),
+    [agent.harness, subs, subTotalCount],
+  );
+  const isSwarmHive = swarmHiveEnabled && hiveOverview.isSwarmHive;
+  const isDshTeam =
+    dshTuiEnabled &&
+    hiveOverview.paradigm === "team" &&
+    /^(?:dsh|dsh-tui|dst|deepseek-harness)$/i.test((agent.harness ?? "").trim());
+  const subsTabTitle = isSwarmHive ? "工蜂群" : isDshTeam ? "编队" : "子 Agent";
   const crowdedPorts = ports.length >= CROWDED_PORTS_THRESHOLD;
   const groupedPorts = useMemo(
     () =>
@@ -582,11 +597,11 @@ export function InstanceRuntimePopoverContent({
               type="button"
               role="tab"
               aria-selected={activeTab === "subs"}
-              className={`inst-pop-tab is-compact${activeTab === "subs" ? " active" : ""}`}
+              className={`inst-pop-tab is-compact${isSwarmHive ? " is-swarm-hive" : ""}${activeTab === "subs" ? " active" : ""}`}
               onClick={() => onSelectTab("subs")}
             >
-              <Bot size={12.5} />
-              <span>子 Agent</span>
+              {isSwarmHive ? <SwarmHexIcon size={12.5} /> : <Bot size={12.5} />}
+              <span>{subsTabTitle}</span>
               <span className="inst-pop-count mono num">{subTotalCount}</span>
             </button>
           ) : null}
@@ -882,6 +897,16 @@ export function InstanceRuntimePopoverContent({
               </div>
             ) : null}
 
+            {isSwarmHive && filteredSubs.length > 0 ? (
+              <SwarmHiveMapStrip
+                overview={hiveOverview}
+                items={filteredSubs}
+                onSelectWorker={(w) => {
+                  onSelectSub(w, []);
+                  closeMenu();
+                }}
+              />
+            ) : null}
             {subsLoading && subs.length === 0 ? (
               <div className="sub-pop-notice">
                 <span className="act-spin" aria-hidden />
@@ -971,6 +996,12 @@ export function InstanceRuntimePopover({
 }) {
   const toast = useToast();
   const localHostId = useLocalHostDeviceId();
+  const clientCfg = useClientConfig();
+  const swarmHiveEnabled = clientCfg.experimental?.swarmHiveView !== false;
+  const isSwarmAgent =
+    swarmHiveEnabled &&
+    ((agent.harness ?? "").trim().toLowerCase() === "antigravity" ||
+      (agent.harness ?? "").trim().toLowerCase() === "agy");
   const exitedToShell = Boolean((agent as Agent & { exitedToShell?: boolean }).exitedToShell);
   const runtimeCacheKey = buildRuntimeCacheKey({
     key: agent.key,
@@ -1509,8 +1540,16 @@ export function InstanceRuntimePopover({
           />
         );
       }
-      case "subs":
-        return <Bot size={11.5} aria-hidden className={facet.active ? "rt-ic-live-sub" : undefined} />;
+      case "subs": {
+        const isSwarm =
+          swarmHiveEnabled &&
+          buildSwarmHiveOverview(agent.harness, subs, subTotalCount).isSwarmHive;
+        return isSwarm ? (
+          <SwarmHexIcon size={12} className={facet.active ? "rt-ic-live-sub" : undefined} />
+        ) : (
+          <Bot size={11.5} aria-hidden className={facet.active ? "rt-ic-live-sub" : undefined} />
+        );
+      }
     }
   };
 
@@ -1556,6 +1595,8 @@ export function InstanceRuntimePopover({
               <button
                 type="button"
                 className={`inst-rail-btn is-tone-${facet.tone}${
+                  facet.kind === "subs" && isSwarmAgent ? " is-swarm-hive" : ""
+                }${
                   facet.active ? " is-live" : ""
                 }${isRunningState ? " is-running" : " is-idle"}${
                   isTodoDone ? " is-done" : ""

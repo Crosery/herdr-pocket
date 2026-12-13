@@ -316,6 +316,22 @@ function formatEffortTag(level?: string): string {
   return k.charAt(0).toUpperCase() + k.slice(1);
 }
 
+/**
+ * Compacts verbose window labels inside `AgentUsageCard` so narrow rows stay crisp on 1 line
+ * (e.g. `5h窗口 · Claude/GPT` -> `5h`, `周额度 · Claude/GPT` -> `周`, `5 小时滑动窗口` -> `5h`).
+ * Full provider/model notes stay in the row's native `title` tooltip.
+ */
+export function compactUsageWindowLabel(rawLabel: string): string {
+  const trimmed = rawLabel.trim();
+  if (!trimmed) return "窗口";
+  const head = trimmed.split("·")[0]?.trim() || trimmed;
+  if (/^5\s*(?:h|小时)/i.test(head)) return "5h";
+  if (/^(?:7\s*(?:d|天)|周)/.test(head)) return "周";
+  if (/^(?:30\s*(?:d|天)|月)/.test(head)) return "月";
+  if (/^(?:24\s*(?:h|小时)|日|今日)/.test(head)) return "日";
+  return head.replace(/(?:滑动)?窗口|额度|模型/g, "").trim() || head;
+}
+
 function formatContextScaleMark(tokens: number): string {
   if (tokens >= 1_000_000) {
     const m = tokens / 1_000_000;
@@ -751,8 +767,8 @@ export function AgentUsageCard({
                 )}
                 <div role="tabpanel" id={`${uid}-panel`} aria-labelledby={`${uid}-${groups.indexOf(active)}`} className="usage-quota-list">
                   {active.bars.map((q, i) => (
-                    <div key={i} className="usage-quota-row" title={[q.account, q.note, q.pace?.label, q.pace?.projectedExhaustText].filter(Boolean).join(" · ")}>
-                      <span>{q.windowLabel}</span>
+                    <div key={i} className="usage-quota-row" title={[q.windowLabel, q.account, q.note, q.pace?.label, q.pace?.projectedExhaustText].filter(Boolean).join(" · ")}>
+                      <span className="usage-quota-win">{compactUsageWindowLabel(q.windowLabel)}</span>
                       <div className="usage-track" aria-hidden="true">
                         <span className={q.remainPct < 20 ? "bad" : q.remainPct < 50 ? "warn" : ""} style={{ width: `${q.remainPct}%` }} />
                         {q.pace && <i className={`qov-pace-tick status-${q.pace.status}`} style={{ left: `${100 - q.pace.elapsedPct}%` }} />}

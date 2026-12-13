@@ -29,6 +29,9 @@ import {
   type HostPortalCapabilities,
   type HostQuotasResult,
   type HostSubscriptionAccount,
+  type HostUsageResult,
+  type HostUsageWindow,
+  type UsageRow,
   type HostToolId,
   type HostTools,
   type PairCode,
@@ -212,8 +215,10 @@ const DEMO_AGENTS: Agent[] = [
     cwd: "~/work/demo-app",
     status: "idle",
     statusSince: now - 2 * min,
-    turn: 2,
+    turn: 3,
     model: "gemini-4-neon-high",
+    subagents: 3,
+    subagentsWorking: 2,
     isShell: false,
     sessionKey: "agy:demo-6",
     updatedAt: now,
@@ -283,8 +288,12 @@ const DEMO_EVENTS: Record<string, ConvEvent[]> = {
     { id: "e53", session: "omp:demo-5", ts: now - 1 * min, kind: "assistant_message", text: "已读取本地模型与角色映射：`default` 使用 `demo/mimo-v2.6-pro`，支持 `/switch` 会话切换与 `/model` 角色分配。" },
   ],
   "dev-mac/hc:t6": [
-    { id: "e61", session: "agy:demo-6", ts: now - 5 * min, kind: "user_message", text: "检查 gemini-4-neon-high、claude-opus-5-5-high、gpt-oss-120b-medium 的思考等级映射。" },
-    { id: "e62", session: "agy:demo-6", ts: now - 2 * min, kind: "assistant_message", text: "当前模型 `gemini-4-neon-high` 仅展示实际支持的 `low / medium / high / xhigh` 四档思考等级。" },
+    { id: "e61", session: "agy:demo-6", ts: now - 8 * min, kind: "user_message", text: "检查 gemini-4-neon-high、claude-opus-5-5-high、gpt-oss-120b-medium 的思考等级映射。" },
+    { id: "e62", session: "agy:demo-6", ts: now - 6 * min, kind: "assistant_message", text: "当前模型 `gemini-4-neon-high` 仅展示实际支持的 `low / medium / high / xhigh` 四档思考等级，已同步工蜂群配置。" },
+    { id: "e63", session: "agy:demo-6", ts: now - 4 * min, kind: "user_message", text: '<hc from="t2">请核对右侧轮次刻度导航与工蜂群顶部实时状态栏</hc>' },
+    { id: "e64", session: "agy:demo-6", ts: now - 3 * min, kind: "assistant_message", text: "已核对：右侧刻度线位于独立保留槽位（0 遮挡），顶部工蜂群栏与顶栏六边形入口实时同步 3 只工蜂状态。" },
+    { id: "e65", session: "agy:demo-6", ts: now - 2 * min, kind: "user_message", text: "再确认一下用户消息气泡的复制和回退按钮是否分开显示。" },
+    { id: "e66", session: "agy:demo-6", ts: now - 1 * min, kind: "assistant_message", text: "已分开展示「复制」与「回退」独立按钮，气泡文本支持直接划选复制。" },
   ],
 };
 
@@ -1528,7 +1537,55 @@ export const mockApi = {
     }
     if (method === "session.children") {
       const children: SubSession[] =
-        params.agent === "dev-mac/hc:t2"
+        params.agent === "dev-mac/hc:t6"
+          ? [
+              {
+                key: "agy-swarm-dev-ui",
+                parent: "agy:demo-6",
+                harness: "antigravity",
+                title: "dev-ui",
+                role: "dev-ui",
+                model: "gemini-4-neon-high",
+                status: "working",
+                statusSince: Date.now() - 32_000,
+                updatedAt: Date.now(),
+                steps: 9,
+                costUsd: 0.21,
+                children: 0,
+                preview: "打磨右侧轮次刻度与花费热力格子",
+              },
+              {
+                key: "agy-swarm-qa",
+                parent: "agy:demo-6",
+                harness: "antigravity",
+                title: "qa-verify",
+                role: "qa-verify",
+                model: "gemini-4-neon-high",
+                status: "working",
+                statusSince: Date.now() - 18_000,
+                updatedAt: Date.now(),
+                steps: 5,
+                costUsd: 0.11,
+                children: 0,
+                preview: "执行多分辨率 Chrome E2E 视觉核验",
+              },
+              {
+                key: "agy-swarm-monitor",
+                parent: "agy:demo-6",
+                harness: "antigravity",
+                title: "monitor",
+                role: "monitor",
+                model: "gemini-4-neon-high",
+                status: "waiting",
+                statusSince: Date.now() - 65_000,
+                updatedAt: Date.now(),
+                steps: 3,
+                costUsd: 0.04,
+                children: 0,
+                preview: "巡检工蜂状态与任务门禁",
+              },
+            ]
+          : params.agent === "dev-mac/hc:t2"
           ? [
               {
                 key: "sub-1",
@@ -2232,6 +2289,83 @@ export const mockApi = {
           },
         ],
       } satisfies HostQuotasResult;
+    }
+    if (method === "host.usage") {
+      const ts = Date.now();
+      const DAY_MS = 86_400_000;
+      const win: HostUsageWindow =
+        params?.window === "24h" || params?.window === "7d" || params?.window === "30d" ? params.window : "7d";
+      const scale = win === "24h" ? 0.22 : win === "30d" ? 3.4 : 1;
+      const hostId = to === "dev-linux" ? "dev-linux" : "dev-mac";
+      const hostName = to === "dev-linux" ? "buildbox" : "MacBook";
+      const mult = to === "dev-linux" ? 0.45 : 1;
+      const mk = (key: string, label: string, cost: number, sessions: number, input: number, output: number): UsageRow => ({
+        key,
+        label,
+        sessions: Math.max(1, Math.round(sessions * scale * mult)),
+        steps: Math.max(2, Math.round(sessions * 14 * scale * mult)),
+        prompts: Math.max(1, Math.round(sessions * 4 * scale * mult)),
+        input: Math.round(input * scale * mult),
+        output: Math.round(output * scale * mult),
+        cacheRead: Math.round(input * 4.2 * scale * mult),
+        cacheWrite: Math.round(input * 0.25 * scale * mult),
+        costUsd: Number((cost * scale * mult).toFixed(2)),
+      });
+      const byProject: UsageRow[] = [
+        mk("/workspace/pocket-app", "pocket-app", 18.4, 24, 920_000, 145_000),
+        mk("/workspace/relay-core", "relay-core", 11.2, 14, 580_000, 92_000),
+        mk("/workspace/mobile-ui", "mobile-ui", 7.6, 11, 410_000, 64_000),
+        mk("/workspace/design-kit", "design-kit", 4.1, 6, 210_000, 38_000),
+        mk("/workspace/docs-portal", "docs-portal", 1.9, 4, 105_000, 19_000),
+      ];
+      const byHarness: UsageRow[] = [
+        mk("claude", "claude", 19.6, 26, 980_000, 152_000),
+        mk("codex", "codex", 13.4, 18, 690_000, 114_000),
+        mk("dsh", "dsh", 6.2, 9, 340_000, 58_000),
+        mk("antigravity", "antigravity", 4.0, 6, 215_000, 34_000),
+      ];
+      const byModel: UsageRow[] = [
+        mk("claude-opus-4-6", "claude-opus-4-6", 19.6, 26, 980_000, 152_000),
+        mk("gpt-5.4-codex", "gpt-5.4-codex", 13.4, 18, 690_000, 114_000),
+        mk("deepseek-reasoner", "deepseek-reasoner", 6.2, 9, 340_000, 58_000),
+        mk("gemini-2.5-pro", "gemini-2.5-pro", 4.0, 6, 215_000, 34_000),
+      ];
+      const dayCount = win === "24h" ? 7 : win === "7d" ? 14 : 28;
+      const pattern = [0.4, 0.9, 1.3, 0.6, 1.8, 0.2, 1.1, 2.2, 1.5, 0.8, 0.3, 1.9, 2.6, 1.4];
+      const byDay: UsageRow[] = Array.from({ length: dayCount }, (_, i) => {
+        const d = new Date(ts - (dayCount - 1 - i) * DAY_MS);
+        const key = `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, "0")}-${String(d.getDate()).padStart(2, "0")}`;
+        const weight = pattern[i % pattern.length]!;
+        return mk(key, key, 2.4 * weight, 4 * weight, 160_000 * weight, 26_000 * weight);
+      });
+      const total = byProject.reduce<UsageRow>(
+        (acc, r) => ({
+          key: "total",
+          label: "total",
+          sessions: acc.sessions + r.sessions,
+          steps: acc.steps + r.steps,
+          prompts: acc.prompts + r.prompts,
+          input: acc.input + r.input,
+          output: acc.output + r.output,
+          cacheRead: acc.cacheRead + r.cacheRead,
+          cacheWrite: acc.cacheWrite + r.cacheWrite,
+          costUsd: Number((acc.costUsd + r.costUsd).toFixed(2)),
+        }),
+        { key: "total", label: "total", sessions: 0, steps: 0, prompts: 0, input: 0, output: 0, cacheRead: 0, cacheWrite: 0, costUsd: 0 },
+      );
+      return {
+        window: win,
+        since: ts - (win === "24h" ? DAY_MS : win === "7d" ? 7 * DAY_MS : 30 * DAY_MS),
+        fetchedAt: ts,
+        available: true,
+        hostId,
+        hostName,
+        total,
+        byHarness,
+        byProject,
+        byModel,
+        byDay,
+      } satisfies HostUsageResult;
     }
     if (method === "agent.models") {
       const a = DEMO_AGENTS.find((x) => x.key === params.agent);

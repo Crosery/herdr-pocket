@@ -2564,6 +2564,8 @@ export interface FocusedQuotaAgentContext {
   model?: string;
   deviceId?: string;
   isShell?: boolean;
+  /** Live session API spend in USD (used when no OAuth subscription matches this agent). */
+  costUsd?: number;
 }
 
 export interface ContextualStatusQuotaSelection {

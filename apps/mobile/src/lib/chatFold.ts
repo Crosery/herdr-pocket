@@ -15,9 +15,11 @@ import {
   isDismissedCommandOutput,
   isQuestionToolName,
   parseAskQuestionInput,
+  parseHcPeerEnvelope,
   parseLocalCommandOutputTag,
   parseModelSwitchEvent,
   parseSlashCommandTag,
+  resolveHcSenderAgentKey,
   sameMessage,
   splitFiles,
   summarizeAskQuestionInput,
@@ -636,6 +638,31 @@ function foldEventsInternal(
 
     switch (e.kind) {
       case "user_message": {
+        const hcPeer = !e.synthetic ? parseHcPeerEnvelope(e.text) : null;
+        if (hcPeer) {
+          clearPriorStreaming();
+          finalizeOpenTools();
+          pendingCommandLabel = null;
+          const last = rows.at(-1);
+          const peerEvent: Extract<ConvEvent, { kind: "system" }> = {
+            kind: "system",
+            id: e.id,
+            ts: e.ts,
+            pos: e.pos,
+            session: e.session,
+            subtype: "peer",
+            summary: hcPeer.from,
+            text: hcPeer.text,
+            peer: {
+              id: `hc:${e.id}`,
+              sender: { agent: resolveHcSenderAgentKey(hcPeer.from) },
+              alias: hcPeer.from,
+            },
+          };
+          const row = appendPeer(last?.type === "peer" ? last : undefined, peerEvent, peerEvent.peer!);
+          if (row) rows.push({ type: "peer", ...row });
+          break;
+        }
         const sw = parseModelSwitchEvent(e);
         if (sw) {
           const nextOut = lookaheadOutcome(i);

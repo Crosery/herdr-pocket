@@ -3,7 +3,7 @@ import { TextInput, Pressable, View } from "react-native";
 import { Text } from "react-native-paper";
 import { router } from "expo-router";
 import { MaterialCommunityIcons } from "@expo/vector-icons";
-import { livePeer, peerLabel, type PeerRow } from "@herdr-pocket/protocol";
+import { peerLabel, resolvePeerAgent, type PeerAgentRef, type PeerRow } from "@herdr-pocket/protocol";
 import { useLive, showAppToast } from "../lib/store";
 import { MOBILE_ACTION_SIZE } from "../lib/layoutMetrics";
 import { call } from "../lib/relay";
@@ -14,7 +14,7 @@ import { PocketButton } from "./pocket";
 export function PeerMessageRow({ row }: { row: PeerRow }) {
   const p = usePalette();
   const agents = useLive((s) => s.agents);
-  const target = livePeer(row.peer.sender, agents);
+  const target = resolvePeerAgent(row.peer.sender, agents);
   const label = peerLabel(row.peer, agents);
   const latest = row.messages.at(-1)!;
   const more = row.messages.length > 1 || latest.text.length > 60 || latest.text.includes("\n");
@@ -27,13 +27,23 @@ export function PeerMessageRow({ row }: { row: PeerRow }) {
     if (!target) setReply(false);
   }, [target]);
   const sending = useRef(false);
-  const current = () => livePeer(row.peer.sender, useLive.getState().agents);
+  const current = () => resolvePeerAgent(row.peer.sender, useLive.getState().agents);
   async function send() {
     if (!target || !current() || sending.current || !draft.trim()) return;
+    const live = current()!;
+    const targetRef: PeerAgentRef =
+      row.peer.sender.programPid || row.peer.sender.sessionKey
+        ? row.peer.sender
+        : {
+            agent: live.key,
+            sessionKey: live.sessionKey,
+            programPid: live.programPid,
+            sessionClearedAt: live.sessionClearedAt,
+          };
     sending.current = true;
     setBusy(true);
     try {
-      await call(target.deviceId, "agent.operatorMessage", { target: row.peer.sender, text: draft });
+      await call(live.deviceId, "agent.operatorMessage", { target: targetRef, text: draft });
       setDraft("");
       setReply(false);
       showAppToast(`已提交给 ${label}`);

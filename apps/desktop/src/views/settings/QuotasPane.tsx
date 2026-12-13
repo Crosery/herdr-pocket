@@ -34,6 +34,13 @@ import {
   type HostQuotaTarget,
   type QuotaAlertWarnPct,
 } from "../../lib/hostQuotasStore";
+import {
+  HOST_USAGE_POLL_MS,
+  fetchMultiHostUsage,
+  useMultiHostUsage,
+} from "../../lib/hostUsageStore";
+import { SpendOverviewPanel } from "../../components/SpendOverviewPanel";
+import type { HostUsageWindow } from "@herdr-pocket/protocol";
 import { liveStore, relTime, settingsStore } from "../../lib/store";
 import { fmtPctClean, normalizeQuotaWindowLabel } from "../../lib/turnTelemetry";
 import { openSettingsFrame } from "../../shell/shellStore";
@@ -181,6 +188,7 @@ export function QuotasPane({ onOpenMachines }: QuotasPaneProps = {}) {
   });
 
   const [selectedHost, setSelectedHost] = useState<string>(ALL_HOSTS_FILTER);
+  const [usageWindow, setUsageWindow] = useState<HostUsageWindow>("7d");
   const [refreshing, setRefreshing] = useState(false);
   const followupTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 
@@ -188,6 +196,31 @@ export function QuotasPane({ onOpenMachines }: QuotasPaneProps = {}) {
     if (selectedHost === ALL_HOSTS_FILTER) return ALL_HOSTS_FILTER;
     return onlineHosts.some((h) => h.id === selectedHost) ? selectedHost : ALL_HOSTS_FILTER;
   }, [onlineHosts, selectedHost]);
+
+  const usageHosts = useMemo<HostQuotaTarget[]>(
+    () =>
+      effectiveSelectedHost === ALL_HOSTS_FILTER
+        ? onlineHosts
+        : onlineHosts.filter((h) => h.id === effectiveSelectedHost),
+    [effectiveSelectedHost, onlineHosts],
+  );
+  const aggregatedUsage = useMultiHostUsage(usageHosts, usageWindow);
+
+  useEffect(() => {
+    if (onlineHosts.length === 0) return;
+    let cancelled = false;
+    const poll = () => {
+      if (cancelled) return;
+      if (typeof document !== "undefined" && document.hidden) return;
+      void fetchMultiHostUsage(onlineHosts, usageWindow);
+    };
+    poll();
+    const timer = setInterval(poll, HOST_USAGE_POLL_MS);
+    return () => {
+      cancelled = true;
+      clearInterval(timer);
+    };
+  }, [onlineHosts, usageWindow]);
 
   useEffect(() => {
     if (selectedHost !== effectiveSelectedHost) {
@@ -254,7 +287,10 @@ export function QuotasPane({ onOpenMachines }: QuotasPaneProps = {}) {
       clearTimeout(followupTimerRef.current);
       followupTimerRef.current = null;
     }
-    void fetchMultiHostQuotas(onlineHosts, { forceRefresh: true }).finally(() => {
+    void Promise.all([
+      fetchMultiHostQuotas(onlineHosts, { forceRefresh: true }),
+      fetchMultiHostUsage(onlineHosts, usageWindow, { forceRefresh: true }),
+    ]).finally(() => {
       setRefreshing(false);
     });
     followupTimerRef.current = setTimeout(() => {
@@ -310,19 +346,19 @@ export function QuotasPane({ onOpenMachines }: QuotasPaneProps = {}) {
   const isBusy = refreshing || loading;
 
   const syncSummaryText = useMemo(() => {
-    if (!server) return "未连接中转服务器";
-    if (link !== "online" && onlineHosts.length === 0) return "中转连接未就绪";
-    if (onlineHosts.length === 0) return "当前没有在线主机";
-    if (isBusy && updatedAt === 0) return `正在向 ${onlineHosts.length} 台在线设备同步额度…`;
-    if (updatedAt > 0) return `上次同步 ${relTime(updatedAt)}`;
-    return `已接入 ${onlineHosts.length} 台在线主机`;
+    if (!server) return "未连接中转";
+    if (link !== "online" && onlineHosts.length === 0) return "连接未就绪";
+    if (onlineHosts.length === 0) return "无在线设备";
+    if (isBusy && updatedAt === 0) return "同步中…";
+    if (updatedAt > 0) return `同步于 ${relTime(updatedAt)}`;
+    return `${onlineHosts.length} 台在线`;
   }, [isBusy, link, onlineHosts.length, server, updatedAt]);
 
   return (
     <div className="pane sf-quotas-pane" data-testid="quotas-pane">
       <PaneTitle
         title="订阅与额度"
-        about="跨设备实时汇总 OAuth 订阅额度、消耗节奏、账号状态与低额度预警"
+        about="OAuth 订阅剩余与 API 花费"
       />
 
       <div className="sf-quotas-toolbar">
@@ -337,7 +373,7 @@ export function QuotasPane({ onOpenMachines }: QuotasPaneProps = {}) {
           {onlineHosts.length === 0 ? (
             <PocketButton size="sm" variant="ghost" onClick={handleOpenMachines}>
               <Server size={13} />
-              <span>查看设备连接</span>
+              <span>设备连接</span>
             </PocketButton>
           ) : null}
           <PocketButton
@@ -348,7 +384,7 @@ export function QuotasPane({ onOpenMachines }: QuotasPaneProps = {}) {
             onClick={handleRefreshAll}
           >
             <RefreshCw size={13} className={isBusy ? "spin" : ""} />
-            <span>{refreshing ? "正在刷新…" : "刷新全部设备"}</span>
+            <span>{refreshing ? "刷新中…" : "刷新"}</span>
           </PocketButton>
         </div>
       </div>
@@ -359,12 +395,12 @@ export function QuotasPane({ onOpenMachines }: QuotasPaneProps = {}) {
           <div className="sf-quotas-kpi-head">
             <span className="sf-quotas-kpi-label">
               <Server size={12} aria-hidden="true" />
-              <span className="truncate">在线设备数</span>
+              <span className="truncate">在线设备</span>
             </span>
           </div>
           <div className="sf-quotas-kpi-val mono num">{onlineHosts.length}</div>
           <div className="sf-quotas-kpi-sub truncate">
-            {onlineHosts.length > 0 ? "已连入可查询主机" : "待主机上线"}
+            {onlineHosts.length > 0 ? "可查询" : "离线"}
           </div>
         </div>
 
@@ -372,12 +408,12 @@ export function QuotasPane({ onOpenMachines }: QuotasPaneProps = {}) {
           <div className="sf-quotas-kpi-head">
             <span className="sf-quotas-kpi-label">
               <Layers size={12} aria-hidden="true" />
-              <span className="truncate">已识别订阅数</span>
+              <span className="truncate">订阅账号</span>
             </span>
           </div>
           <div className="sf-quotas-kpi-val mono num">{subscriptionCount}</div>
           <div className="sf-quotas-kpi-sub truncate">
-            {effectiveSelectedHost === ALL_HOSTS_FILTER ? "跨设备去重汇总" : "当前筛选主机"}
+            {effectiveSelectedHost === ALL_HOSTS_FILTER ? "跨设备" : "单设备"}
           </div>
         </div>
 
@@ -385,12 +421,12 @@ export function QuotasPane({ onOpenMachines }: QuotasPaneProps = {}) {
           <div className="sf-quotas-kpi-head">
             <span className="sf-quotas-kpi-label">
               <Gauge size={12} aria-hidden="true" />
-              <span className="truncate">实时额度条数</span>
+              <span className="truncate">额度窗口</span>
             </span>
           </div>
           <div className="sf-quotas-kpi-val mono num">{filtered.bars.length}</div>
           <div className="sf-quotas-kpi-sub truncate">
-            {filtered.groups.length > 0 ? `${filtered.groups.length} 个服务商分组` : "等待窗口上报"}
+            {filtered.groups.length > 0 ? `${filtered.groups.length} 服务商` : "待上报"}
           </div>
         </div>
 
@@ -398,7 +434,7 @@ export function QuotasPane({ onOpenMachines }: QuotasPaneProps = {}) {
           <div className="sf-quotas-kpi-head">
             <span className="sf-quotas-kpi-label">
               <ShieldAlert size={12} aria-hidden="true" />
-              <span className="truncate">低额度预警数</span>
+              <span className="truncate">预警</span>
             </span>
           </div>
           <div className="sf-quotas-kpi-val mono num">
@@ -412,7 +448,7 @@ export function QuotasPane({ onOpenMachines }: QuotasPaneProps = {}) {
             )}
           </div>
           <div className="sf-quotas-kpi-sub truncate">
-            {alertsEnabled ? `阈值 <= 剩 ${warnRemainingPct}%` : "预警弹窗已关闭"}
+            {alertsEnabled ? `<= ${warnRemainingPct}%` : "已关闭"}
           </div>
         </div>
       </div>
@@ -437,40 +473,15 @@ export function QuotasPane({ onOpenMachines }: QuotasPaneProps = {}) {
             </div>
           ))}
           {filtered.alerts.length > MAX_VISIBLE_ALERT_BANNERS ? (
-            <div className="faint" style={{ fontSize: "calc(11.5px * var(--ts, 1))" }}>
-              另有 {filtered.alerts.length - MAX_VISIBLE_ALERT_BANNERS} 条低额度预警，请留意下方各服务商窗口详情。
+            <div className="faint" style={{ fontSize: "calc(11px * var(--ts, 1))" }}>
+              +{filtered.alerts.length - MAX_VISIBLE_ALERT_BANNERS} 条
             </div>
           ) : null}
         </div>
       ) : null}
 
-      {/* Low-Quota Alert Configuration */}
-      <SetHeading>低额度预警</SetHeading>
-      <SetRow
-        title="启用低额度提醒"
-        about="当任意在线设备的 OAuth 订阅剩余额度跌破阈值或耗尽时弹出提醒"
-      >
-        <PocketSwitch
-          checked={alertsEnabled}
-          onCheckedChange={setQuotaAlertsEnabled}
-          label="启用低额度提醒"
-        />
-      </SetRow>
-      <SetRow
-        title="预警阈值"
-        about="剩余额度低于或等于该比例时触发预警（一半阈值以下升级为告急）"
-      >
-        <PocketSelect
-          size="sm"
-          ariaLabel="低额度预警阈值"
-          value={String(warnRemainingPct)}
-          options={THRESHOLD_SELECT_OPTIONS}
-          onValueChange={(v) => setQuotaAlertWarnPct(Number(v) as QuotaAlertWarnPct)}
-        />
-      </SetRow>
-
       {/* Per-Device Filter Strip */}
-      <SetHeading>按设备筛选</SetHeading>
+      <SetHeading>设备</SetHeading>
       <div
         className="sf-quotas-host-filter"
         role="tablist"
@@ -485,7 +496,7 @@ export function QuotasPane({ onOpenMachines }: QuotasPaneProps = {}) {
           onClick={() => setSelectedHost(ALL_HOSTS_FILTER)}
         >
           <Layers size={13} aria-hidden="true" />
-          <span>全部设备</span>
+          <span>全部</span>
           <span className="sf-quotas-host-count mono num">{totalSubscriptionCount}</span>
         </button>
         {onlineHosts.map((h) => {
@@ -499,7 +510,7 @@ export function QuotasPane({ onOpenMachines }: QuotasPaneProps = {}) {
               role="tab"
               aria-selected={active}
               className={`sf-quotas-host-pill${active ? " is-active" : ""}`}
-              title={`${h.name} · ${stat?.accountCount ?? 0} 个订阅 · ${stat?.quotaCount ?? 0} 条实时额度`}
+              title={`${h.name} · ${stat?.accountCount ?? 0} 订阅 · ${stat?.quotaCount ?? 0} 窗口`}
               onClick={() => setSelectedHost(h.id)}
             >
               <Monitor size={13} aria-hidden="true" />
@@ -510,8 +521,41 @@ export function QuotasPane({ onOpenMachines }: QuotasPaneProps = {}) {
         })}
       </div>
 
+      {/* Dedicated Non-OAuth API Spend & Project Heat-Grid (separated from time-windowed OAuth subscriptions) */}
+      <SetHeading>API 花费与分布</SetHeading>
+      <SpendOverviewPanel
+        usage={aggregatedUsage}
+        window={usageWindow}
+        onWindowChange={setUsageWindow}
+      />
+
+      {/* Low-Quota Alert Configuration */}
+      <SetHeading>预警</SetHeading>
+      <SetRow
+        title="低额度提醒"
+        about="剩余低于阈值时提示"
+      >
+        <PocketSwitch
+          checked={alertsEnabled}
+          onCheckedChange={setQuotaAlertsEnabled}
+          label="启用低额度提醒"
+        />
+      </SetRow>
+      <SetRow
+        title="阈值"
+        about="剩余比例"
+      >
+        <PocketSelect
+          size="sm"
+          ariaLabel="低额度预警阈值"
+          value={String(warnRemainingPct)}
+          options={THRESHOLD_SELECT_OPTIONS}
+          onValueChange={(v) => setQuotaAlertWarnPct(Number(v) as QuotaAlertWarnPct)}
+        />
+      </SetRow>
+
       {/* Live OAuth Quota Cards */}
-      <SetHeading>实时订阅额度</SetHeading>
+      <SetHeading>OAuth 订阅</SetHeading>
       {filtered.groups.length > 0 ? (
         <div className="sf-quotas-card-grid" data-testid="quotas-live-groups">
           {filtered.groups.map((g) => {
@@ -637,31 +681,22 @@ export function QuotasPane({ onOpenMachines }: QuotasPaneProps = {}) {
         <div className="sf-quotas-empty" data-testid="quotas-empty-state">
           {onlineHosts.length === 0 ? (
             <>
-              <Server size={22} className="sf-quotas-empty-ic" aria-hidden="true" />
-              <div className="sf-quotas-empty-title">暂无在线主机</div>
-              <div className="sf-quotas-empty-desc">
-                至少有一台运行 Herdr Host 的电脑在线后，此处会自动拉取并合并展示 Claude、Codex、Antigravity、Copilot 等实时 OAuth 订阅额度。
-              </div>
+              <Server size={20} className="sf-quotas-empty-ic" aria-hidden="true" />
+              <div className="sf-quotas-empty-title">暂无在线设备</div>
               <PocketButton size="sm" variant="soft" onClick={handleOpenMachines}>
                 <Server size={13} />
-                <span>前往查看设备连接</span>
+                <span>设备连接</span>
               </PocketButton>
             </>
           ) : loading && !anyLoaded ? (
             <>
-              <RefreshCw size={20} className="sf-quotas-empty-ic spin" aria-hidden="true" />
-              <div className="sf-quotas-empty-title">正在同步在线设备额度…</div>
-              <div className="sf-quotas-empty-desc">
-                正在向 {onlineHosts.length} 台在线设备请求 OAuth 订阅窗口与消耗节奏数据，请稍候。
-              </div>
+              <RefreshCw size={18} className="sf-quotas-empty-ic spin" aria-hidden="true" />
+              <div className="sf-quotas-empty-title">同步中…</div>
             </>
           ) : (
             <>
-              <Gauge size={22} className="sf-quotas-empty-ic" aria-hidden="true" />
-              <div className="sf-quotas-empty-title">暂未上报实时 OAuth 额度窗口</div>
-              <div className="sf-quotas-empty-desc">
-                当前筛选范围内尚未读取到包含百分比窗口的实时订阅额度；已完成登录但无公开接口或凭证过期的账号会显示在下方台账中。
-              </div>
+              <Gauge size={20} className="sf-quotas-empty-ic" aria-hidden="true" />
+              <div className="sf-quotas-empty-title">暂无 OAuth 实时额度</div>
               <PocketButton
                 size="sm"
                 variant="soft"
@@ -669,7 +704,7 @@ export function QuotasPane({ onOpenMachines }: QuotasPaneProps = {}) {
                 onClick={handleRefreshAll}
               >
                 <RefreshCw size={13} className={isBusy ? "spin" : ""} />
-                <span>立即刷新</span>
+                <span>刷新</span>
               </PocketButton>
             </>
           )}
@@ -677,7 +712,7 @@ export function QuotasPane({ onOpenMachines }: QuotasPaneProps = {}) {
       )}
 
       {/* Registered Subscription Accounts Ledger */}
-      <SetHeading>已登记订阅与账号</SetHeading>
+      <SetHeading>已登记账号</SetHeading>
       {filtered.accounts.length > 0 ? (
         <div className="sf-quotas-ledger" data-testid="quotas-accounts-ledger">
           {filtered.accounts.map((acct: AggregatedSubscriptionAccount) => {
@@ -750,9 +785,7 @@ export function QuotasPane({ onOpenMachines }: QuotasPaneProps = {}) {
         </div>
       ) : (
         <div className="sf-quotas-ledger-empty" data-testid="quotas-accounts-empty">
-          {onlineHosts.length === 0
-            ? "暂无在线主机可读取本地 CLI 订阅凭证。"
-            : "暂未在当前筛选主机上检测到已登录的订阅账号；在主机端完成对应 CLI 登录后点击「刷新全部设备」即可自动识别。"}
+          {onlineHosts.length === 0 ? "暂无在线设备" : "暂未检测到已登录账号"}
         </div>
       )}
     </div>

@@ -3550,13 +3550,21 @@ export class UnifloAdapter {
     return { total: r.total ?? results.length, results };
   }
 
-  /** Tokens and cost since `since`, biggest spender first. */
-  async usage(since: string | undefined, groupBy: string): Promise<{ since?: number; rows: UsageRow[]; total: UsageRow }> {
+  /** Tokens and cost since `since`, biggest spender first (chronological when grouped by day). */
+  async usage(
+    since: string | undefined,
+    groupBy: string,
+    maxRows = 15,
+  ): Promise<{ since?: number; rows: UsageRow[]; total: UsageRow }> {
     const query = new URLSearchParams({ group_by: groupBy });
     if (since?.trim()) query.set("since", since.trim());
     const r = (await this.get(`/v1/usage?${query}`)) as { since?: number; rows?: Array<Record<string, unknown>>; totals?: Record<string, unknown> };
-    const rows = (r.rows ?? []).map(toUsage).sort((a, b) => b.costUsd - a.costUsd);
-    return { since: r.since ?? undefined, rows: rows.slice(0, 15), total: toUsage(r.totals ?? {}) };
+    const mapped = (r.rows ?? []).map(toUsage);
+    const rows =
+      groupBy === "day"
+        ? mapped.sort((a, b) => a.key.localeCompare(b.key)).slice(-Math.max(1, maxRows))
+        : mapped.sort((a, b) => b.costUsd - a.costUsd).slice(0, Math.max(1, maxRows));
+    return { since: r.since ?? undefined, rows, total: toUsage(r.totals ?? {}) };
   }
 
   /** Recent distinct model IDs used in the last 30 days, ordered by steps/usage (60s SWR cache + inflight dedup). */

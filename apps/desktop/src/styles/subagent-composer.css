@@ -327,3 +327,120 @@
   background: var(--accent-soft);
   color: var(--accent-text);
 }
+
+/* Inline pinned Antigravity Swarm Hive live strip above chat */
+.chat-swarm-hive-bar {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 5px 12px;
+  border-bottom: 1px solid color-mix(in srgb, var(--warn) 22%, var(--divider));
+  background: color-mix(in srgb, var(--warn-soft) 28%, var(--surface));
+  min-height: 32px;
+  flex: none;
+  min-width: 0;
+}
+
+.chat-swarm-hive-anchor {
+  appearance: none;
+  border: 1px solid color-mix(in srgb, var(--warn-text) 30%, var(--divider));
+  background: color-mix(in srgb, var(--warn-soft) 68%, var(--surface));
+  color: var(--warn-text);
+  border-radius: 999px;
+  padding: 2px 8px;
+  height: 22px;
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  font-size: calc(11px * var(--ts, 1));
+  font-weight: 700;
+  cursor: pointer;
+  flex: none;
+  transition: background 0.14s ease, border-color 0.14s ease;
+}
+
+.chat-swarm-hive-anchor:hover {
+  background: color-mix(in srgb, var(--warn-soft) 92%, var(--surface));
+  border-color: var(--warn-text);
+}
+
+.chat-swarm-hive-count {
+  font-size: calc(10.5px * var(--ts, 1));
+  opacity: 0.92;
+}
+
+.chat-swarm-hive-rail {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  overflow-x: auto;
+  scrollbar-width: none;
+  flex: 1 1 auto;
+  min-width: 0;
+}
+
+.chat-swarm-hive-rail::-webkit-scrollbar {
+  display: none;
+}
+
+.chat-swarm-hive-chip {
+  appearance: none;
+  border: 1px solid var(--divider);
+  background: var(--surface);
+  color: var(--ink);
+  border-radius: 999px;
+  padding: 2px 7px;
+  height: 22px;
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  font-size: calc(11px * var(--ts, 1));
+  font-weight: 500;
+  cursor: pointer;
+  flex: none;
+  max-width: 170px;
+  transition: border-color 0.14s ease, background 0.14s ease;
+}
+
+.chat-swarm-hive-chip:hover {
+  border-color: color-mix(in srgb, var(--warn-text) 45%, var(--divider));
+  background: var(--surface-2);
+}
+
+.chat-swarm-hive-chip.status-working {
+  border-color: color-mix(in srgb, var(--mint-text) 40%, var(--divider));
+}
+
+.chat-swarm-hive-chip-name {
+  max-width: 88px;
+}
+
+.chat-swarm-hive-hint {
+  font-size: calc(11px * var(--ts, 1));
+  color: var(--muted);
+  white-space: nowrap;
+}
+
+/* Pane header & sidebar Swarm Hive hex highlights */
+.inst-rail-btn.is-swarm-hive {
+  color: var(--warn-text);
+}
+
+.v3-subagent-chip.is-swarm-hive {
+  color: var(--warn-text);
+  background: color-mix(in srgb, var(--warn-soft) 72%, transparent);
+  border-color: color-mix(in srgb, var(--warn-text) 32%, var(--divider));
+}
+
+/* Miniature live preview inside ExperimentalPane */
+.exp-hive-preview {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 5px;
+  margin-top: 8px;
+  padding: 6px 8px;
+  border-radius: 9px;
+  background: var(--surface-2);
+  border: 1px dashed color-mix(in srgb, var(--warn-text) 28%, var(--divider));
+}

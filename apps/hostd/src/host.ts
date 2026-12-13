@@ -2,7 +2,7 @@ import { ensureExperimentalHrpCollabSkill } from "./hrpSkill.ts";
 import { PeerTimeline, peerEnvelope } from "./peerTimeline.ts";
 import { statSync } from "node:fs";
 import { homedir, hostname, platform, tmpdir } from "node:os";
-import { join } from "node:path";
+import { basename, join } from "node:path";
 import { WebSocket } from "ws";
 import {
   matchesSwitchTarget,
@@ -17,6 +17,7 @@ import {
   isQuestionToolName,
   isKnownAgentHarness,
   parseAgentKey,
+  resolveHcSenderAgentKey,
   rowsChange,
   sanitizeSwarmRosterName,
   summarizeAskQuestionInput,
@@ -33,8 +34,12 @@ import {
   type AgentStatus,
   type ConvEvent,
   type HerdrDoc,
+  type HostUsageResult,
+  type HostUsageWindow,
   type LayoutSpace,
+  type PeerAgentRef,
   type SpaceInfo,
+  type UsageRow,
   type Device,
   type ClientFrame,
   type PortalBinaryFrameMeta,
@@ -496,6 +501,28 @@ export class Host {
   hc = new HcAdapter();
   herdr = new HerdrAdapter();
   uniflo = new UnifloAdapter();
+  private hostUsageCache = new Map<HostUsageWindow, { at: number; result: HostUsageResult }>();
+  private hostUsageInflight = new Map<HostUsageWindow, Promise<HostUsageResult>>();
+
+  private resolvePeerSender(
+    senderKey: string,
+    localId?: string,
+  ): { ref: PeerAgentRef; alias?: string } | undefined {
+    const cleanKey = senderKey.trim();
+    const cleanLocal = (localId ?? cleanKey.split(":").at(-1) ?? "").trim();
+    if (!cleanKey && !cleanLocal) return undefined;
+    const hit = this.agents.find(
+      (a) =>
+        !a.isShell &&
+        !a.exitedToShell &&
+        (a.key === cleanKey || (cleanLocal !== "" && a.localId === cleanLocal)),
+    );
+    if (hit) return { ref: peerRef(hit), alias: hit.name || hit.title || hit.localId };
+    return {
+      ref: { agent: resolveHcSenderAgentKey(cleanLocal || cleanKey, this.deviceId) },
+      alias: cleanLocal || cleanKey,
+    };
+  }
   /** Session ids running agents name themselves (Claude Code registry, `--resume <id>`). */
   sessionHints = new SessionHints(undefined, { fdMissTtlMs: 350 });
   /** When each foreground program started: a terminal outlives its programs (see procstart.ts). */
@@ -1881,7 +1908,7 @@ export class Host {
     const agent = this.agents.find((x) => x.sessionKey === sessionKey || x.sessionKey === rootKey);
     if (!agent) return;
     if (agent.sessionKey === sessionKey) {
-      if (ev.kind === "user_message") this.peerTimeline.project(ev, peerRef(agent));
+      if (ev.kind === "user_message") this.peerTimeline.project(ev, peerRef(agent), (k, id) => this.resolvePeerSender(k, id));
       if (this.todoFor(agent)?.observe(ev)) this.publish();
       const isForegroundWorkEvent =
         ev.kind === "turn_start" ||
@@ -3533,7 +3560,12 @@ export class Host {
       const liveAt = new Map<string, number>();
       let lastPageSnap: SessionPageSnapshot | null = null;
       let clock = 0;
-      const project = (event: ConvEvent) => this.peerTimeline.project(event, p.sub ? undefined : peerRef(this.selfByKey.get(a.key) ?? a));
+      const project = (event: ConvEvent) =>
+        this.peerTimeline.project(
+          event,
+          p.sub ? undefined : peerRef(this.selfByKey.get(a.key) ?? a),
+          (k, id) => this.resolvePeerSender(k, id),
+        );
       const forward = (e: ConvEvent, fromLive: boolean) => {
         const sig = this.eventFastSig(e);
         if (fromLive) liveAt.set(e.id, ++clock);
@@ -5280,7 +5312,12 @@ export class Host {
       }
       const owner = !p.sub ? this.agents.find(a => a.key === p.agent && a.sessionKey === key) : undefined;
       const recipient = owner ? peerRef(owner) : undefined;
-      return { sessionKey: key, events: r.events.map(e => this.peerTimeline.project(e, recipient)), more: r.more, nextBefore: r.nextBefore };
+      return {
+        sessionKey: key,
+        events: r.events.map((e) => this.peerTimeline.project(e, recipient, (k, id) => this.resolvePeerSender(k, id))),
+        more: r.more,
+        nextBefore: r.nextBefore,
+      };
     },
     "direct.offer": async (_p, from) => {
       if (!this.direct.port) throw new RpcFailure("unsupported", "这台电脑没有开直连");
@@ -5770,6 +5807,97 @@ export class Host {
         quotas,
         ...(accounts ? { accounts } : {}),
       };
+    },
+    "host.usage": async (p) => {
+      const HOST_USAGE_SWR_TTL_MS = 30_000;
+      const HOST_USAGE_GROUP_LIMIT = 12;
+      const HOST_USAGE_DAY_LIMIT = 35;
+      const window: HostUsageWindow =
+        p?.window === "24h" || p?.window === "7d" || p?.window === "30d" ? p.window : "7d";
+      const hostId = this.deviceId || undefined;
+      const hostName = this.opts.config.name || hostname() || undefined;
+      const now = Date.now();
+      const cached = this.hostUsageCache.get(window);
+      if (!p?.forceRefresh && cached && now - cached.at < HOST_USAGE_SWR_TTL_MS) {
+        return cached.result;
+      }
+      const emptyRow = (): UsageRow => ({
+        key: "total",
+        label: "total",
+        sessions: 0,
+        steps: 0,
+        prompts: 0,
+        input: 0,
+        output: 0,
+        cacheRead: 0,
+        cacheWrite: 0,
+        costUsd: 0,
+      });
+      if (!this.sources.includes("uniflo")) {
+        return {
+          window,
+          fetchedAt: now,
+          available: false,
+          hostId,
+          hostName,
+          total: emptyRow(),
+          byHarness: [],
+          byProject: [],
+          byModel: [],
+          byDay: [],
+        };
+      }
+      let inflight = this.hostUsageInflight.get(window);
+      if (!inflight) {
+        inflight = (async (): Promise<HostUsageResult> => {
+          try {
+            const [harnessRes, projectRes, modelRes, dayRes] = await Promise.all([
+              this.uniflo.usage(window, "harness", HOST_USAGE_GROUP_LIMIT),
+              this.uniflo.usage(window, "project", HOST_USAGE_GROUP_LIMIT),
+              this.uniflo.usage(window, "model", HOST_USAGE_GROUP_LIMIT),
+              this.uniflo.usage(window, "day", HOST_USAGE_DAY_LIMIT),
+            ]);
+            const byProject = projectRes.rows.map((row) => {
+              const raw = row.label || row.key;
+              const trimmed = raw.replace(/[\\/]+$/, "");
+              const leaf = trimmed ? basename(trimmed) : raw;
+              return { ...row, label: leaf || raw };
+            });
+            const result: HostUsageResult = {
+              window,
+              since: harnessRes.since ?? dayRes.since,
+              fetchedAt: Date.now(),
+              available: true,
+              hostId,
+              hostName,
+              total: harnessRes.total,
+              byHarness: harnessRes.rows,
+              byProject,
+              byModel: modelRes.rows,
+              byDay: dayRes.rows,
+            };
+            this.hostUsageCache.set(window, { at: result.fetchedAt, result });
+            return result;
+          } catch {
+            return {
+              window,
+              fetchedAt: Date.now(),
+              available: false,
+              hostId,
+              hostName,
+              total: emptyRow(),
+              byHarness: [],
+              byProject: [],
+              byModel: [],
+              byDay: [],
+            };
+          } finally {
+            this.hostUsageInflight.delete(window);
+          }
+        })();
+        this.hostUsageInflight.set(window, inflight);
+      }
+      return inflight;
     },
     // Explicit human input. Never consume a worker receipt or route by a display name.
     "agent.operatorMessage": async (p) => {
@@ -6468,7 +6596,12 @@ export class Host {
         throw new RpcFailure("not_found", "这台电脑上没有这个会话");
       }
       const r = await this.uniflo.events(p.session, p.limit ?? 40, p.before);
-      return { session: { ...session, agent: this.agents.find((a) => a.sessionKey === session.key)?.key }, events: r.events.map(e => this.peerTimeline.project(e)), more: r.more, nextBefore: r.nextBefore };
+      return {
+        session: { ...session, agent: this.agents.find((a) => a.sessionKey === session.key)?.key },
+        events: r.events.map((e) => this.peerTimeline.project(e, undefined, (k, id) => this.resolvePeerSender(k, id))),
+        more: r.more,
+        nextBefore: r.nextBefore,
+      };
     },
     "harness.icons": async (p) => {
       if (!Array.isArray(p.ids) || !p.ids.every((id) => typeof id === "string")) throw new RpcFailure("bad_request", "ids must be a list");

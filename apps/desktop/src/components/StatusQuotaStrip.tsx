@@ -22,12 +22,14 @@ import {
   type HostQuotaGroupBar,
   type HostQuotaProviderGroup,
   type HostSubscriptionAccountStatus,
+  type HostUsageWindow,
   type InlineQuotaTone,
   type MultiHostQuotaInput,
   type QuotaAlertSeverity,
   type StatusChipWindowSummary,
 } from "@herdr-pocket/protocol";
 import { ModelBrandIcon } from "./ModelBrandIcon";
+import { SpendOverviewPanel, formatSpendUsd } from "./SpendOverviewPanel";
 import {
   PocketButton,
   PocketIconButton,
@@ -49,6 +51,10 @@ import {
   type HostQuotaTarget,
   type QuotaAlertWarnPct,
 } from "../lib/hostQuotasStore";
+import {
+  fetchMultiHostUsage,
+  useMultiHostUsage,
+} from "../lib/hostUsageStore";
 import { popL3Surface, pushL3Surface } from "../lib/pageTelemetry";
 import { relTime } from "../lib/store";
 import { fmtPctClean, normalizeQuotaWindowLabel } from "../lib/turnTelemetry";
@@ -611,7 +617,26 @@ interface QuotaOverviewPopoverProps {
   alertsEnabled: boolean;
   warnRemainingPct: QuotaAlertWarnPct;
   focusedGroupId: string | null;
+  initialTab?: "quotas" | "spend";
+  fallbackSpendUsd?: number;
   onClose: () => void;
+}
+
+function resolveSpendChipLabel(harness?: string, model?: string): string {
+  const h = (harness ?? "").trim().toLowerCase();
+  if (h === "dsh" || h === "dsh-tui" || h === "dst" || h.includes("deepseek")) return "DeepSeek";
+  if (h === "claude" || h === "claude-code") return "Claude";
+  if (h === "codex") return "Codex";
+  if (h === "antigravity" || h === "agy") return "AGY";
+  if (h === "omp") return "OMP";
+  if (h === "gemini") return "Gemini";
+  if (h === "kimi") return "Kimi";
+  if (h === "qwen") return "Qwen";
+  if (model) {
+    const leaf = model.split("/").pop()?.split(/[-:]/)[0];
+    if (leaf) return leaf.slice(0, 10);
+  }
+  return h ? h.slice(0, 10) : "花费";
 }
 
 function QuotaOverviewPopover({
@@ -628,11 +653,15 @@ function QuotaOverviewPopover({
   alertsEnabled,
   warnRemainingPct,
   focusedGroupId,
+  initialTab = "quotas",
+  fallbackSpendUsd = 0,
   onClose,
 }: QuotaOverviewPopoverProps) {
   const popoverRef = useRef<HTMLDivElement | null>(null);
   const followupTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const [refreshing, setRefreshing] = useState(false);
+  const [activeTab, setActiveTab] = useState<"quotas" | "spend">(initialTab);
+  const [usageWindow, setUsageWindow] = useState<HostUsageWindow>("7d");
   const [selectedHostId, setSelectedHostId] = useState<string>("all");
   const [accountsExpandedOverride, setAccountsExpandedOverride] = useState<boolean | null>(null);
 
@@ -640,6 +669,20 @@ function QuotaOverviewPopover({
     selectedHostId === "all" || hosts.some((h) => h.id === selectedHostId)
       ? selectedHostId
       : "all";
+
+  const usageHosts = useMemo(
+    () =>
+      effectiveSelectedHostId === "all"
+        ? hosts
+        : hosts.filter((h) => h.id === effectiveSelectedHostId),
+    [effectiveSelectedHostId, hosts],
+  );
+  const aggregatedUsage = useMultiHostUsage(usageHosts, usageWindow);
+
+  useEffect(() => {
+    if (activeTab !== "spend" || hosts.length === 0) return;
+    void fetchMultiHostUsage(hosts, usageWindow);
+  }, [activeTab, hosts, usageWindow]);
 
   const filtered = useMemo<AggregatedMultiHostQuotas>(() => {
     if (effectiveSelectedHostId === "all") return aggregated;
@@ -843,7 +886,10 @@ function QuotaOverviewPopover({
       clearTimeout(followupTimerRef.current);
       followupTimerRef.current = null;
     }
-    void fetchMultiHostQuotas(hosts, { forceRefresh: true }).finally(() => {
+    void Promise.all([
+      fetchMultiHostQuotas(hosts, { forceRefresh: true }),
+      activeTab === "spend" ? fetchMultiHostUsage(hosts, usageWindow, { forceRefresh: true }) : Promise.resolve(),
+    ]).finally(() => {
       setRefreshing(false);
     });
     followupTimerRef.current = setTimeout(() => {
@@ -899,9 +945,29 @@ function QuotaOverviewPopover({
       <div className="qov-head">
         <div className="qov-head-top">
           <div className="qov-head-title">
-            <Gauge size={14} className="qov-head-ic" aria-hidden="true" />
-            <span>OAuth 订阅额度</span>
-            {displayUpdatedAt > 0 ? (
+            <div className="qov-mode-tabs" role="tablist" aria-label="额度与花费切换">
+              <button
+                type="button"
+                role="tab"
+                data-testid="qov-tab-quotas"
+                aria-selected={activeTab === "quotas"}
+                className={`qov-mode-tab${activeTab === "quotas" ? " is-active" : ""}`}
+                onClick={() => setActiveTab("quotas")}
+              >
+                <span>订阅</span>
+              </button>
+              <button
+                type="button"
+                role="tab"
+                data-testid="qov-tab-spend"
+                aria-selected={activeTab === "spend"}
+                className={`qov-mode-tab${activeTab === "spend" ? " is-active" : ""}`}
+                onClick={() => setActiveTab("spend")}
+              >
+                <span>花费</span>
+              </button>
+            </div>
+            {activeTab === "quotas" && displayUpdatedAt > 0 ? (
               <span className="qov-head-time">{relTime(displayUpdatedAt)}</span>
             ) : null}
           </div>
@@ -918,7 +984,7 @@ function QuotaOverviewPopover({
             <PocketIconButton
               size="sm"
               aria-label="刷新 OAuth 额度"
-              title="强制刷新已配置 CLI 订阅额度"
+              title="强制刷新"
               disabled={hosts.length === 0 || refreshing || loading}
               onClick={handleManualRefresh}
             >
@@ -944,7 +1010,7 @@ function QuotaOverviewPopover({
               aria-pressed={effectiveSelectedHostId === "all"}
               onClick={() => setSelectedHostId("all")}
             >
-              全部设备
+              全部
             </button>
             {hosts.map((h) => (
               <button
@@ -963,44 +1029,62 @@ function QuotaOverviewPopover({
           </div>
         ) : null}
 
-        <div className="qov-prefs-row">
-          <div className="qov-pref-switch">
-            <PocketSwitch
-              checked={alertsEnabled}
-              onCheckedChange={setQuotaAlertsEnabled}
-              label="低额度提醒"
-            />
-            <span className="qov-pref-label">低额度提醒</span>
+        {activeTab === "quotas" ? (
+          <div className="qov-prefs-row">
+            <div className="qov-pref-switch">
+              <PocketSwitch
+                checked={alertsEnabled}
+                onCheckedChange={setQuotaAlertsEnabled}
+                label="低额度提醒"
+              />
+              <span className="qov-pref-label">提醒</span>
+            </div>
+            <div className="qov-pref-select">
+              <span className="qov-pref-label">阈值</span>
+              <PocketSelect
+                size="sm"
+                ariaLabel="预警阈值"
+                value={String(warnRemainingPct)}
+                options={THRESHOLD_SELECT_OPTIONS}
+                onValueChange={(v) => setQuotaAlertWarnPct(Number(v) as QuotaAlertWarnPct)}
+              />
+            </div>
           </div>
-          <div className="qov-pref-select">
-            <span className="qov-pref-label">预警阈值</span>
-            <PocketSelect
-              size="sm"
-              ariaLabel="预警阈值"
-              value={String(warnRemainingPct)}
-              options={THRESHOLD_SELECT_OPTIONS}
-              onValueChange={(v) => setQuotaAlertWarnPct(Number(v) as QuotaAlertWarnPct)}
-            />
-          </div>
-        </div>
+        ) : null}
       </div>
 
       <div className="qov-body">
+        {activeTab === "spend" ? (
+          <SpendOverviewPanel
+            usage={aggregatedUsage}
+            window={usageWindow}
+            onWindowChange={setUsageWindow}
+            fallbackCostUsd={fallbackSpendUsd}
+            compact
+          />
+        ) : (
+          <>
         {topAlert ? (
-          <div
-            className={`quota-alert-banner sev-${topAlert.severity}`}
+          <button
+            type="button"
+            className={`quota-alert-banner is-compact sev-${topAlert.severity}`}
             data-testid="qov-alert-banner"
             role="status"
+            title={[topAlert.headline, topPaceHint].filter(Boolean).join(" · ")}
+            onClick={() => {
+              const card = popoverRef.current?.querySelector<HTMLElement>(
+                `[data-provider="${escapeCssAttrValue(topAlert.providerKey)}"]`,
+              );
+              card?.scrollIntoView({ behavior: "smooth", block: "nearest" });
+            }}
           >
-            <AlertTriangle size={13} className="quota-alert-ic" aria-hidden="true" />
-            <div className="quota-alert-copy">
-              <span className="quota-alert-headline">{topAlert.headline}</span>
-              {topPaceHint ? <span className="quota-alert-pace mono">{topPaceHint}</span> : null}
-            </div>
+            <AlertTriangle size={12} className="quota-alert-ic" aria-hidden="true" />
+            <span className="quota-alert-headline truncate">{topAlert.headline}</span>
+            {topPaceHint ? <span className="quota-alert-pace mono truncate">{topPaceHint}</span> : null}
             {alerts.length > 1 ? (
               <span className="quota-alert-more mono">+{alerts.length - 1}</span>
             ) : null}
-          </div>
+          </button>
         ) : null}
 
         {groups.length === 0 && accounts.length === 0 ? (
@@ -1230,6 +1314,8 @@ function QuotaOverviewPopover({
             ) : null}
           </>
         )}
+          </>
+        )}
       </div>
     </div>,
     document.body,
@@ -1291,8 +1377,10 @@ export const StatusQuotaStrip = memo(function StatusQuotaStrip({
   const stripRef = useRef<HTMLDivElement | null>(null);
   const [stripWidth, setStripWidth] = useState(0);
   const [popoverOpen, setPopoverOpen] = useState(false);
+  const [popoverTab, setPopoverTab] = useState<"quotas" | "spend">("quotas");
   const [anchorEl, setAnchorEl] = useState<HTMLElement | null>(null);
   const [focusedGroupId, setFocusedGroupId] = useState<string | null>(null);
+  const usage24h = useMultiHostUsage(effectiveHosts, "24h");
 
   useEffect(() => {
     if (shellModalOpen) {
@@ -1448,17 +1536,54 @@ export const StatusQuotaStrip = memo(function StatusQuotaStrip({
   }, [aggregated.accounts, groups]);
 
   const togglePopover = useCallback(
-    (trigger: HTMLElement, groupId: string | null) => {
-      if (popoverOpen && focusedGroupId === groupId) {
+    (trigger: HTMLElement, groupId: string | null, tab: "quotas" | "spend" = "quotas") => {
+      if (popoverOpen && focusedGroupId === groupId && popoverTab === tab) {
         setPopoverOpen(false);
         return;
       }
       setAnchorEl(trigger);
       setFocusedGroupId(groupId);
+      setPopoverTab(tab);
       setPopoverOpen(true);
     },
-    [focusedGroupId, popoverOpen],
+    [focusedGroupId, popoverOpen, popoverTab],
   );
+
+  const focusedSessionSpend =
+    focusedAgent && !focusedAgent.isShell && typeof focusedAgent.costUsd === "number" && focusedAgent.costUsd > 0
+      ? focusedAgent.costUsd
+      : 0;
+  const focusedHarnessSpend = useMemo(() => {
+    if (!focusedAgent || focusedAgent.isShell || !usage24h.available) return 0;
+    const h = (focusedAgent.harness ?? "").trim().toLowerCase();
+    if (!h) return 0;
+    const norm = h === "claude-code" ? "claude" : h === "dsh-tui" || h === "dst" ? "dsh" : h;
+    const hit = usage24h.byHarness.find((r) => {
+      const k = r.key.trim().toLowerCase();
+      return k === h || k === norm;
+    });
+    return hit && hit.costUsd > 0 ? hit.costUsd : 0;
+  }, [focusedAgent, usage24h.available, usage24h.byHarness]);
+  const nonOAuthSpendUsd =
+    focusedAgent && !focusedAgent.isShell && !selection.matchedWindow
+      ? focusedSessionSpend > 0
+        ? focusedSessionSpend
+        : focusedHarnessSpend
+      : !hasPrimary && usage24h.available && usage24h.total.costUsd > 0
+        ? usage24h.total.costUsd
+        : 0;
+  const showNonOAuthSpendChip = nonOAuthSpendUsd > 0;
+  const spendChipLabel =
+    focusedAgent && !focusedAgent.isShell && !selection.matchedWindow
+      ? resolveSpendChipLabel(focusedAgent.harness, focusedAgent.model)
+      : "今日花费";
+
+  useEffect(() => {
+    if (effectiveHosts.length === 0) return;
+    if (focusedAgent && !focusedAgent.isShell && !selection.matchedWindow && focusedSessionSpend === 0) {
+      void fetchMultiHostUsage(effectiveHosts, "24h");
+    }
+  }, [effectiveHosts, focusedAgent, focusedSessionSpend, selection.matchedWindow]);
 
   const closePopover = useCallback(() => {
     setPopoverOpen(false);
@@ -1482,7 +1607,28 @@ export const StatusQuotaStrip = memo(function StatusQuotaStrip({
       className={`v3-quota-strip${!hasPrimary ? " is-empty" : ""}`}
       data-testid="status-quota-strip"
     >
-      {!hasPrimary ? (
+      {showNonOAuthSpendChip ? (
+        <button
+          type="button"
+          className={`v3-status-btn v3-quota-chip v3-spend-chip mono${popoverOpen && popoverTab === "spend" ? " is-active" : ""}`}
+          data-testid="status-spend-chip"
+          data-contextual={focusedAgent && !focusedAgent.isShell ? "true" : "false"}
+          aria-expanded={popoverOpen && popoverTab === "spend"}
+          title={`API 花费 · ${spendChipLabel} ${formatSpendUsd(nonOAuthSpendUsd)}\n点击查看 API 花费分布与订阅额度`}
+          onClick={(e) => togglePopover(e.currentTarget, "__spend__", "spend")}
+        >
+          {focusedAgent?.harness || focusedAgent?.model ? (
+            <ModelBrandIcon provider={focusedAgent.harness} model={focusedAgent.model} label={spendChipLabel} size={13} />
+          ) : (
+            <Gauge size={12} aria-hidden="true" />
+          )}
+          <span className="v3-quota-chip-name">{spendChipLabel}</span>
+          <span className="v3-spend-chip-val num" data-testid="status-quota-overflow">
+            {formatSpendUsd(nonOAuthSpendUsd)}
+          </span>
+          {hiddenAlert}
+        </button>
+      ) : !hasPrimary ? (
         <button
           type="button"
           className={`v3-status-btn v3-quota-empty-btn${popoverOpen ? " is-active" : ""}`}
@@ -1636,6 +1782,7 @@ export const StatusQuotaStrip = memo(function StatusQuotaStrip({
 
       {popoverOpen ? (
         <QuotaOverviewPopover
+          key={popoverTab}
           hosts={effectiveHosts}
           multiHostInputs={multiHostInputs}
           aggregated={aggregated}
@@ -1649,6 +1796,8 @@ export const StatusQuotaStrip = memo(function StatusQuotaStrip({
           alertsEnabled={alertsEnabled}
           warnRemainingPct={warnRemainingPct}
           focusedGroupId={focusedGroupId}
+          initialTab={popoverTab}
+          fallbackSpendUsd={nonOAuthSpendUsd}
           onClose={closePopover}
         />
       ) : null}

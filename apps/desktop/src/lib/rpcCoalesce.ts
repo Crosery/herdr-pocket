@@ -25,6 +25,7 @@ export const COALESCED_READ_METHODS: ReadonlySet<string> = new Set([
   "agent.models",
   "agent.usage",
   "host.quotas",
+  "host.usage",
   "agent.commands",
   "files.list",
   "files.read",

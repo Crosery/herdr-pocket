@@ -1,6 +1,6 @@
 import { createContext, useContext, useEffect, useRef, useState, type ReactNode } from "react";
 import { ArrowLeft, ChevronDown, ChevronUp, Bot, X } from "lucide-react";
-import { livePeer, peerLabel, type PeerRow, type PeerAgentRef } from "@herdr-pocket/protocol";
+import { livePeer, peerLabel, resolvePeerAgent, type PeerRow, type PeerAgentRef } from "@herdr-pocket/protocol";
 import { createStore, findAgent, liveStore } from "../lib/store";
 import { rpcCall } from "../lib/relay";
 import { peerPane } from "../lib/peerPane";
@@ -105,8 +105,17 @@ export function PeerMessageRow({
   const agents = liveStore.use((s) => s.agents);
   const tab = shellStore.use((s) => s.tabs.find((t) => t.id === s.active));
   const { sender } = row.peer;
-  const target = livePeer(sender, agents);
-  const label = peerLabel(row.peer, agents);
+  const target = resolvePeerAgent(sender, agents, origin);
+  const resolvedRef: PeerAgentRef =
+    sender.programPid || sender.sessionKey || !target
+      ? sender
+      : {
+          agent: target.key,
+          sessionKey: target.sessionKey,
+          programPid: target.programPid,
+          sessionClearedAt: target.sessionClearedAt,
+        };
+  const label = peerLabel(row.peer, agents, origin);
   const mobileOpen = useContext(PeerNavigator);
   const pane =
     !mobileOpen && target && origin && !tab?.split?.zoomedPaneId
@@ -136,13 +145,23 @@ export function PeerMessageRow({
     row.messages.length > 1 || last.text.length > PEER_DISCLOSURE_MIN_CHARS || last.text.includes("\n");
   const jump = (button: HTMLElement) => {
     const a = origin && findAgent(origin);
-    if (!a || !target || !livePeer(sender, liveStore.get().agents)) return;
+    const live = resolvePeerAgent(sender, liveStore.get().agents, origin);
+    if (!a || !target || !live) return;
     const source = {
       agent: a.key,
       sessionKey: a.sessionKey,
       programPid: a.programPid,
       sessionClearedAt: a.sessionClearedAt,
     };
+    const jumpTarget: PeerAgentRef =
+      sender.programPid || sender.sessionKey
+        ? sender
+        : {
+            agent: live.key,
+            sessionKey: live.sessionKey,
+            programPid: live.programPid,
+            sessionClearedAt: live.sessionClearedAt,
+          };
     navigation.set({
       returning: undefined,
       jump: {
@@ -150,7 +169,7 @@ export function PeerMessageRow({
         draft,
         open,
         reply,
-        target: sender,
+        target: jumpTarget,
         source,
         tab: tab?.id,
         pane: pane?.origin ?? button.closest<HTMLElement>("[data-pane-id]")?.dataset.paneId,
@@ -158,16 +177,17 @@ export function PeerMessageRow({
         focus: new WeakRef(button),
       },
     });
-    if (mobileOpen) mobileOpen(target.key);
+    if (mobileOpen) mobileOpen(live.key);
     else if (pane && tab) focusTabPane(tab.id, pane.id);
-    else openAgentTab(target.key, "chat");
+    else openAgentTab(live.key, "chat");
   };
   async function send() {
-    if (!target || !draft.trim() || sending.current || !livePeer(sender, liveStore.get().agents)) return;
+    const live = resolvePeerAgent(sender, liveStore.get().agents, origin);
+    if (!target || !draft.trim() || sending.current || !live) return;
     sending.current = true;
     setBusy(true);
     try {
-      await rpcCall(target.deviceId, "agent.operatorMessage", { target: sender, text: draft });
+      await rpcCall(live.deviceId, "agent.operatorMessage", { target: resolvedRef, text: draft });
       setDraft("");
       setReply(false);
       toast(`已提交给 ${label}`);

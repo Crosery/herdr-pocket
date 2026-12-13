@@ -22,6 +22,7 @@ import {
   type SubagentRouteTarget,
 } from "@herdr-pocket/protocol";
 import { rpcCall } from "../lib/relay";
+import { useClientConfig } from "../lib/config";
 import { relTime } from "../lib/store";
 import { openAgentTab, shellStore } from "../shell/shellStore";
 import { SwarmHexIcon, SwarmHiveMapStrip } from "./harnesses/SwarmHiveVisuals";
@@ -405,6 +406,9 @@ export function SubagentCatalogTrigger({
   const menuRef = useRef<HTMLDivElement>(null);
   const popId = useId();
 
+  const cfg = useClientConfig();
+  const swarmHiveEnabled = cfg.experimental?.swarmHiveView !== false;
+  const dshTuiEnabled = cfg.experimental?.dshTuiAdapter !== false;
   const items = useMemo(() => prioritizeWorkers(subs.length > 0 ? subs : rootFetched ?? []), [rootFetched, subs]);
   const hiveOverview = useMemo(
     () => buildSwarmHiveOverview(harness, items, knownCount),
@@ -412,8 +416,14 @@ export function SubagentCatalogTrigger({
   );
   const totalCount = hiveOverview.totalCount;
   const workingCount = hiveOverview.workingCount;
-  const isSwarmHive = hiveOverview.isSwarmHive;
-  const isTeamParadigm = hiveOverview.paradigm === "team";
+  const normalizedHarness = (harness ?? "").trim().toLowerCase();
+  const isDshHarness =
+    normalizedHarness === "dsh" ||
+    normalizedHarness === "dsh-tui" ||
+    normalizedHarness === "dst" ||
+    normalizedHarness === "deepseek-harness";
+  const isSwarmHive = swarmHiveEnabled && hiveOverview.isSwarmHive;
+  const isTeamParadigm = hiveOverview.paradigm === "team" && (dshTuiEnabled || !isDshHarness);
 
   const filteredItems = useMemo(() => {
     const q = query.trim().toLowerCase();

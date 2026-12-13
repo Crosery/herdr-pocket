@@ -143,6 +143,7 @@ export const MOBILE_COALESCED_READ_METHODS: ReadonlySet<string> = new Set([
   "agent.models",
   "agent.usage",
   "host.quotas",
+  "host.usage",
   "agent.commands",
   "files.list",
   "files.read",
@@ -211,6 +212,7 @@ export const MOBILE_SAFE_RETRY_METHODS: ReadonlySet<string> = new Set([
   "agent.models",
   "agent.usage",
   "host.quotas",
+  "host.usage",
   "agent.commands",
 ]);
 

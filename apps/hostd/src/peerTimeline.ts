@@ -1,4 +1,4 @@
-import { parseConvPos } from "@herdr-pocket/protocol";
+import { parseConvPos, parseHcPeerEnvelope, resolveHcSenderAgentKey } from "@herdr-pocket/protocol";
 import { createHash } from "node:crypto";
 import { readFile, rename, writeFile, mkdir } from "node:fs/promises";
 import { dirname } from "node:path";
@@ -82,7 +82,11 @@ export class PeerTimeline {
   forget(id: string) {
     if (this.deliveries.delete(id)) this.save();
   }
-  project(e: ConvEvent, owner?: PeerAgentRef): ConvEvent {
+  project(
+    e: ConvEvent,
+    owner?: PeerAgentRef,
+    resolveSender?: (senderAgentKey: string, localId: string) => { ref: PeerAgentRef; alias?: string } | undefined,
+  ): ConvEvent {
     if (e.kind === "system" && e.peer) {
       const { peer, ...plain } = e;
       return plain;
@@ -96,6 +100,29 @@ export class PeerTimeline {
     )
       return e;
     const normalizedText = normalizePeerEnvelopeText(e.text);
+    const hcEnv = parseHcPeerEnvelope(normalizedText);
+    if (hcEnv) {
+      const ownerDevice = owner?.agent?.split("/")[0];
+      const senderKey = resolveHcSenderAgentKey(hcEnv.from, ownerDevice);
+      const senderLocalId = senderKey.split(":").at(-1) ?? hcEnv.from;
+      const resolved = resolveSender?.(senderKey, senderLocalId);
+      const peer: PeerDelivery = {
+        id: `hc:${e.id}`,
+        sender: resolved?.ref ?? { agent: senderKey },
+        alias: resolved?.alias || hcEnv.from,
+      };
+      return {
+        kind: "system",
+        subtype: "peer",
+        peer,
+        summary: peer.alias,
+        text: hcEnv.text,
+        id: e.id,
+        session: e.session,
+        ts: e.ts,
+        pos: e.pos,
+      };
+    }
     if (!normalizedText.startsWith('{"type":"peer_message","id":"')) return e;
     let raw;
     try {

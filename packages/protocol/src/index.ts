@@ -397,6 +397,34 @@ export interface SessionHit {
 }
 
 /** Tokens and cost of one group (a program, model, folder or day). */
+export type HostUsageWindow = "24h" | "7d" | "30d";
+
+/** Host-wide API-equivalent token & spend breakdown powered by local Uniflo (non-blocking SWR). */
+export interface HostUsageResult {
+  /** Requested window (`"24h" | "7d" | "30d"`). */
+  window: HostUsageWindow;
+  /** Epoch ms window start reported by Uniflo (when available). */
+  since?: number;
+  /** Epoch ms when this snapshot was collected on the host. */
+  fetchedAt: number;
+  /** True when local Uniflo daemon answered `/v1/usage`; false when offline/unavailable. */
+  available: boolean;
+  /** Originating host device id (filled by hostd for multi-host aggregation). */
+  hostId?: string;
+  /** Originating host friendly name (filled by hostd for multi-host aggregation). */
+  hostName?: string;
+  /** Aggregated total across the requested window. */
+  total: UsageRow;
+  /** Breakdown by AI harness (`claude`, `codex`, `antigravity`, `omp`, `dsh`, ...). */
+  byHarness: UsageRow[];
+  /** Breakdown by project directory (basename / repo). */
+  byProject: UsageRow[];
+  /** Breakdown by model id. */
+  byModel: UsageRow[];
+  /** Daily time-series buckets (`YYYY-MM-DD`) for calendar heat-grid & sparklines. */
+  byDay: UsageRow[];
+}
+
 export interface UsageRow {
   key: string;
   label: string;
@@ -1413,6 +1441,11 @@ export interface RpcMethods {
   "host.quotas": {
     params: { forceRefresh?: boolean };
     result: HostQuotasResult;
+  };
+  /** Host-wide API-equivalent spend & token breakdown across harnesses, projects, models, and days. */
+  "host.usage": {
+    params: { window?: HostUsageWindow; forceRefresh?: boolean };
+    result: HostUsageResult;
   };
   /**
    * The person looked at this agent: a finished turn stops counting as "done"
@@ -3127,6 +3160,7 @@ export type RpcResult<M extends RpcMethod> = RpcMethods[M]["result"];
 export const SAFE_IDEMPOTENT_READ_RPCS: ReadonlySet<RpcMethod> = new Set<RpcMethod>([
   "host.info",
   "host.quotas",
+  "host.usage",
   "agents.list",
   "spaces.list",
   "terminal.read",
@@ -4925,6 +4959,9 @@ export interface ClientConfig {
   };
   experimental: {
     hrpAutoCollab: boolean;
+    swarmHiveView: boolean;
+    dshTuiAdapter: boolean;
+    chatTurnRail: boolean;
   };
 }
 
@@ -5043,6 +5080,30 @@ export const CLIENT_CONFIG_KEYS: readonly ConfigKeySpec[] = [
     usedBy: ALL,
     label: "HRP 自动跨会话协作",
     doc: "Experimental (on by default): keep native subagents/swarms inside each AI session while automatically keeping the lightweight hrp Skill synced across detected CLIs so agents know to collaborate across tabs, spaces, and devices via hrp without manual reminders.",
+  },
+  {
+    key: "experimental.swarmHiveView",
+    type: "boolean",
+    default: true,
+    usedBy: ["desktop"],
+    label: "Antigravity 工蜂群专属视图",
+    doc: "Experimental (on by default): display Antigravity /swarm subagents with geometric honeycomb badges and a clickable Coordinator-to-Workers hive topology map.",
+  },
+  {
+    key: "experimental.dshTuiAdapter",
+    type: "boolean",
+    default: true,
+    usedBy: ["desktop"],
+    label: "DeepSeek Harness（dsh-tui）专属模块",
+    doc: "Experimental (on by default): enable dedicated DeepSeek Harness (dsh / dsh-tui / dst) status telemetry and squad subagent presentation.",
+  },
+  {
+    key: "experimental.chatTurnRail",
+    type: "boolean",
+    default: true,
+    usedBy: ["desktop"],
+    label: "DeepSeek 风格悬浮轮次刻度导航",
+    doc: "Experimental (on by default): show a right-edge clickable turn navigation rail with single-turn hover previews inside desktop chat panes.",
   },
 ];
 

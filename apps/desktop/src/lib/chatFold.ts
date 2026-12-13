@@ -9,9 +9,11 @@ import {
   isOtherProgram,
   isQuestionToolName,
   parseAskQuestionInput,
+  parseHcPeerEnvelope,
   parseLocalCommandOutputTag,
   parseModelSwitchEvent,
   parseSlashCommandTag,
+  resolveHcSenderAgentKey,
   splitFiles,
   summarizeAskQuestionInput,
   unwrapPastedContent,
@@ -1811,6 +1813,31 @@ function foldConvEventsInternal(
 
     switch (e.kind) {
       case "user_message": {
+        const hcPeer = !e.synthetic ? parseHcPeerEnvelope(e.text) : null;
+        if (hcPeer) {
+          clearPriorStreaming();
+          finalizeOpenSteps();
+          flushPending();
+          const last = rows.at(-1);
+          const peerEvent: Extract<ConvEvent, { kind: "system" }> = {
+            kind: "system",
+            id: e.id,
+            ts: e.ts,
+            pos: e.pos,
+            session: e.session,
+            subtype: "peer",
+            summary: hcPeer.from,
+            text: hcPeer.text,
+            peer: {
+              id: `hc:${e.id}`,
+              sender: { agent: resolveHcSenderAgentKey(hcPeer.from) },
+              alias: hcPeer.from,
+            },
+          };
+          const row = appendPeer(last?.kind === "peer" ? last : undefined, peerEvent, peerEvent.peer!);
+          if (row) rows.push({ kind: "peer", ...row });
+          break;
+        }
         if (e.synthetic) {
           const trimmed = e.text.trim();
           if (trimmed && (mode === "expanded" || !isHiddenSystemNoise(trimmed, "自动插入"))) {

@@ -17,6 +17,25 @@ export function ExperimentalPane() {
   const cfg = useClientConfig();
   const inTauri = isTauri();
   const hrpAutoCollab = cfg.experimental?.hrpAutoCollab !== false;
+  const swarmHiveView = cfg.experimental?.swarmHiveView !== false;
+  const dshTuiAdapter = cfg.experimental?.dshTuiAdapter !== false;
+  const chatTurnRail = cfg.experimental?.chatTurnRail !== false;
+
+  const handleToggleExperimentalFlag = useCallback(
+    async (
+      key: "experimental.swarmHiveView" | "experimental.dshTuiAdapter" | "experimental.chatTurnRail",
+      checked: boolean,
+      label: string,
+    ) => {
+      try {
+        await setConfig(key, checked);
+        toast(checked ? `已开启${label}` : `已关闭${label}`);
+      } catch (err) {
+        toast((err as Error).message || "更新实验性开关失败", true);
+      }
+    },
+    [toast],
+  );
 
   const [status, setStatus] = useState<HrpCliStatus | null>(null);
   const [syncing, setSyncing] = useState(false);
@@ -154,12 +173,43 @@ export function ExperimentalPane() {
             <div className="sf-net-card-title">
               <SwarmHexIcon size={15} />
               <span>Antigravity 工蜂群（Swarm Hive）专属视图</span>
-              <PocketBadge tone="mint">已启用</PocketBadge>
+              <PocketBadge tone={swarmHiveView ? "mint" : "neutral"}>
+                {swarmHiveView ? "已启用" : "已关闭"}
+              </PocketBadge>
             </div>
             <div className="sf-net-card-meta">
-              自动识别 Antigravity <code className="exp-inline-code">/swarm</code> 多工蜂拓扑，以蜂巢六边形徽章与「蜂王 → 工蜂」状态网展示作业中、待命与巡检工蜂，支持一键分屏查看与 @ 协同。
+              识别 Antigravity <code className="exp-inline-code">/swarm</code> 拓扑，在对话顶部蜂群栏、顶栏 <code className="exp-inline-code">⬡</code> 与侧栏展示蜂巢状态。
+            </div>
+            <div className="exp-hive-preview" aria-hidden="true">
+              <span className="swarm-hive-node is-queen">
+                <SwarmHexIcon size={10.5} />
+                <span>蜂王</span>
+              </span>
+              <span className="swarm-hive-node is-worker status-working">
+                <span className="swarm-hive-dot status-working" />
+                <span className="swarm-hive-name">dev-1</span>
+                <span className="swarm-hive-role tone-mint">工蜂</span>
+              </span>
+              <span className="swarm-hive-node is-worker status-working">
+                <span className="swarm-hive-dot status-working" />
+                <span className="swarm-hive-name">qa-verify</span>
+                <span className="swarm-hive-role tone-warn">质检</span>
+              </span>
+              <span className="swarm-hive-node is-worker status-waiting">
+                <span className="swarm-hive-dot status-waiting" />
+                <span className="swarm-hive-name">monitor</span>
+                <span className="swarm-hive-role tone-warn">巡检</span>
+              </span>
             </div>
           </div>
+          <PocketSwitch
+            checked={swarmHiveView}
+            onCheckedChange={(v) =>
+              void handleToggleExperimentalFlag("experimental.swarmHiveView", v, "Antigravity 工蜂群专属视图")
+            }
+            label="Antigravity 工蜂群专属视图"
+            data-testid="exp-swarm-hive-switch"
+          />
         </div>
       </div>
 
@@ -169,12 +219,22 @@ export function ExperimentalPane() {
             <div className="sf-net-card-title">
               <Sparkles size={15} />
               <span>DeepSeek Harness（dsh-tui / dst）专属模块</span>
-              <PocketBadge tone="sky">DSH-TUI</PocketBadge>
+              <PocketBadge tone={dshTuiAdapter ? "sky" : "neutral"}>
+                {dshTuiAdapter ? "已启用" : "已关闭"}
+              </PocketBadge>
             </div>
             <div className="sf-net-card-meta">
-              独立模块化适配器：识别 <code className="exp-inline-code">dsh</code> / <code className="exp-inline-code">dsh-tui</code> / <code className="exp-inline-code">dst</code> 终端会话、模型与推理等级、TPS 与缓存状态，并在子会话入口自动适配「编队」形态。
+              识别 <code className="exp-inline-code">dsh</code> / <code className="exp-inline-code">dsh-tui</code> / <code className="exp-inline-code">dst</code> 会话、推理等级与编队形态。
             </div>
           </div>
+          <PocketSwitch
+            checked={dshTuiAdapter}
+            onCheckedChange={(v) =>
+              void handleToggleExperimentalFlag("experimental.dshTuiAdapter", v, "DeepSeek Harness 专属模块")
+            }
+            label="DeepSeek Harness 专属模块"
+            data-testid="exp-dsh-tui-switch"
+          />
         </div>
       </div>
 
@@ -184,12 +244,22 @@ export function ExperimentalPane() {
             <div className="sf-net-card-title">
               <FlaskConical size={15} />
               <span>DeepSeek 风格悬浮轮次刻度导航</span>
-              <PocketBadge tone="mint">已启用</PocketBadge>
+              <PocketBadge tone={chatTurnRail ? "mint" : "neutral"}>
+                {chatTurnRail ? "已启用" : "已关闭"}
+              </PocketBadge>
             </div>
             <div className="sf-net-card-meta">
-              在宽屏对话左侧边缘提供极简轮次刻度线，自动区分人类提问与 HRP 协作消息，悬停展开目录即可平滑跳转任意轮次。
+              对话右侧独立槽位刻度线，悬停预览单轮问答，点击任意刻度直达对应位置，不遮挡正文。
             </div>
           </div>
+          <PocketSwitch
+            checked={chatTurnRail}
+            onCheckedChange={(v) =>
+              void handleToggleExperimentalFlag("experimental.chatTurnRail", v, "悬浮轮次刻度导航")
+            }
+            label="悬浮轮次刻度导航"
+            data-testid="exp-chat-turn-rail-switch"
+          />
         </div>
       </div>
     </div>

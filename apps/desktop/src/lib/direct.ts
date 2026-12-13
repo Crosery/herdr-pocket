@@ -148,6 +148,7 @@ export const WEBRTC_LONG_SERVER_METHODS = new Set<RpcMethod>([
   "sessions.usage",
   "agent.usage",
   "host.quotas",
+  "host.usage",
   "agent.models",
   "agent.commands",
   "spaces.list",

@@ -1,33 +1,81 @@
-import { memo, useCallback, useEffect, useMemo, useState, type RefObject } from "react";
+import {
+  memo,
+  useCallback,
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+  type CSSProperties,
+  type RefObject,
+} from "react";
 import type { ChatRow } from "../lib/chatFold";
 
-interface TurnRailItem {
+export interface TurnRailItem {
   id: string;
   kind: "user" | "peer";
   index: number;
   label: string;
   preview: string;
+  responsePreview: string;
 }
 
+/** Minimum number of user/peer turns before showing the edge scrubber rail. */
 const MIN_TURNS_FOR_RAIL = 2;
-const MAX_PREVIEW_CHARS = 44;
-const MAX_VISIBLE_TICKS = 28;
+/** Character cap for the single-line prompt heading inside the hover tooltip. */
+const MAX_PROMPT_PREVIEW_CHARS = 72;
+/** Character cap for the 3-line response excerpt inside the hover tooltip. */
+const MAX_RESPONSE_PREVIEW_CHARS = 180;
+/** Vertical offset from scroller top used to decide which turn is currently active. */
+const VIEWPORT_ANCHOR_OFFSET_PX = 88;
+/** Minimum clearance from the top/bottom edges of the rail band when clamping the tooltip. */
+const PREVIEW_EDGE_PAD_PX = 36;
+/** Threshold (px) below which scroll overflow edges are considered flush. */
+const SCROLL_EDGE_EPSILON_PX = 2;
+/** Target top padding (px) inside the chat scroll container when jumping to a turn. */
+const JUMP_TOP_INSET_PX = 16;
+/** Acceptable landing delta (px) before running a post-layout settle pass for content-visibility:auto. */
+const JUMP_SETTLE_TOLERANCE_PX = 24;
 
-function extractTurnPreview(raw: string): string {
-  const firstLine = raw
+function collapsePreview(raw: string, maxChars: number, fallback: string): string {
+  const cleaned = raw
     .replace(/\r\n?/g, "\n")
-    .split("\n")
-    .map((l) => l.trim())
-    .find(Boolean);
-  if (!firstLine) return "空消息";
-  const cleaned = firstLine.replace(/\s+/g, " ");
-  return cleaned.length > MAX_PREVIEW_CHARS ? `${cleaned.slice(0, MAX_PREVIEW_CHARS - 1)}…` : cleaned;
+    .replace(/```[\s\S]*?```/g, " [代码] ")
+    .replace(/(?:^|\n)\s*#{1,6}\s+/g, " ")
+    .replace(/[>*_`]+/g, " ")
+    .replace(/\s+/g, " ")
+    .trim();
+  if (!cleaned) return fallback;
+  return cleaned.length > maxChars ? `${cleaned.slice(0, maxChars - 1)}…` : cleaned;
+}
+
+function summarizeTurnResponse(rows: readonly ChatRow[], startIdx: number): string {
+  const parts: string[] = [];
+  let toolCount = 0;
+  for (let i = startIdx; i < rows.length; i += 1) {
+    const row = rows[i]!;
+    if (row.kind === "user" || row.kind === "peer") break;
+    if (row.kind === "assistant" && row.text.trim()) {
+      parts.push(row.text.trim());
+    } else if (row.kind === "activity_group") {
+      toolCount += row.tools.length;
+    } else if (row.kind === "tool") {
+      toolCount += 1;
+    }
+  }
+  if (parts.length > 0) {
+    return collapsePreview(parts.join(" "), MAX_RESPONSE_PREVIEW_CHARS, "");
+  }
+  if (toolCount > 0) {
+    return `执行了 ${toolCount} 项工具步骤`;
+  }
+  return "";
 }
 
 export function extractChatTurnRailItems(rows: readonly ChatRow[]): TurnRailItem[] {
   const out: TurnRailItem[] = [];
   let idx = 0;
-  for (const row of rows) {
+  for (let i = 0; i < rows.length; i += 1) {
+    const row = rows[i]!;
     if (row.kind === "user") {
       idx += 1;
       out.push({
@@ -35,7 +83,8 @@ export function extractChatTurnRailItems(rows: readonly ChatRow[]): TurnRailItem
         kind: "user",
         index: idx,
         label: `第 ${idx} 轮`,
-        preview: extractTurnPreview(row.text || ""),
+        preview: collapsePreview(row.text || "", MAX_PROMPT_PREVIEW_CHARS, "空消息"),
+        responsePreview: summarizeTurnResponse(rows, i + 1),
       });
     } else if (row.kind === "peer") {
       idx += 1;
@@ -46,7 +95,8 @@ export function extractChatTurnRailItems(rows: readonly ChatRow[]): TurnRailItem
         kind: "peer",
         index: idx,
         label: `协作 · ${alias}`,
-        preview: extractTurnPreview(latest),
+        preview: collapsePreview(latest, MAX_PROMPT_PREVIEW_CHARS, "协作消息"),
+        responsePreview: summarizeTurnResponse(rows, i + 1),
       });
     }
   }
@@ -56,31 +106,71 @@ export function extractChatTurnRailItems(rows: readonly ChatRow[]): TurnRailItem
 export interface ChatTurnRailProps {
   rows: readonly ChatRow[];
   scrollRef: RefObject<HTMLDivElement | null>;
+  /** Called immediately before jumping so auto-stick-to-bottom releases cleanly. */
+  onBeforeJump?: () => void;
 }
 
 /**
- * DeepSeek Harness-inspired ultra-minimal floating left-edge conversation turn scrubber.
- * Shows hairline ticks for user prompts and HRP peer handoffs; hovering smoothly reveals
- * a frosted-glass jump directory without ever obscuring chat prose.
+ * DeepSeek Harness-inspired right-edge clickable turn scrubber.
+ * - Sits in a dedicated right gutter so ticks NEVER overlap chat prose (even in 3-pane splits).
+ * - Every tick is an individual clickable <button> with right-anchored hairline growth.
+ * - Hovering or keyboard-focusing a tick glides a single non-blocking (`pointer-events: none`)
+ *   prompt + response preview card alongside the hovered mark.
+ * - Long sessions scroll smoothly inside the rail track with gradient fade masks.
  */
-export const ChatTurnRail = memo(function ChatTurnRail({ rows, scrollRef }: ChatTurnRailProps) {
+export const ChatTurnRail = memo(function ChatTurnRail({
+  rows,
+  scrollRef,
+  onBeforeJump,
+}: ChatTurnRailProps) {
   const turns = useMemo(() => extractChatTurnRailItems(rows), [rows]);
   const [activeId, setActiveId] = useState<string | null>(null);
-  const [hovered, setHovered] = useState(false);
+  const [previewId, setPreviewId] = useState<string | null>(null);
+  const [previewCenter, setPreviewCenter] = useState<number>(PREVIEW_EDGE_PAD_PX);
+  const [fadeTop, setFadeTop] = useState(false);
+  const [fadeBottom, setFadeBottom] = useState(false);
 
-  const displayTurns = useMemo(
-    () => (turns.length > MAX_VISIBLE_TICKS ? turns.slice(-MAX_VISIBLE_TICKS) : turns),
-    [turns],
-  );
+  const navRef = useRef<HTMLElement>(null);
+  const trackRef = useRef<HTMLDivElement>(null);
+  const tickRefs = useRef<Map<string, HTMLButtonElement>>(new Map());
+  const pointerInsideRef = useRef(false);
+  const jumpCancelRef = useRef<(() => void) | null>(null);
+
+  const updateTrackFades = useCallback(() => {
+    const track = trackRef.current;
+    if (!track) return;
+    const maxScroll = track.scrollHeight - track.clientHeight;
+    if (maxScroll <= SCROLL_EDGE_EPSILON_PX) {
+      setFadeTop(false);
+      setFadeBottom(false);
+      return;
+    }
+    setFadeTop(track.scrollTop > SCROLL_EDGE_EPSILON_PX);
+    setFadeBottom(track.scrollTop < maxScroll - SCROLL_EDGE_EPSILON_PX);
+  }, []);
+
+  const syncPreviewPosition = useCallback((id: string) => {
+    const nav = navRef.current;
+    const tick = tickRefs.current.get(id);
+    if (!nav || !tick) return;
+    const navRect = nav.getBoundingClientRect();
+    const tickRect = tick.getBoundingClientRect();
+    const rawCenter = tickRect.top - navRect.top + tickRect.height / 2;
+    const minCenter = PREVIEW_EDGE_PAD_PX;
+    const maxCenter = Math.max(minCenter, navRect.height - PREVIEW_EDGE_PAD_PX);
+    setPreviewCenter(Math.min(maxCenter, Math.max(minCenter, rawCenter)));
+  }, []);
 
   useEffect(() => {
     const scroller = scrollRef.current;
-    if (!scroller || displayTurns.length < MIN_TURNS_FOR_RAIL) return;
+    if (!scroller || turns.length < MIN_TURNS_FOR_RAIL) return;
 
+    let rafId = 0;
     const syncActive = () => {
-      const topLine = scroller.getBoundingClientRect().top + 88;
-      let currentId = displayTurns[0]?.id ?? null;
-      for (const item of displayTurns) {
+      rafId = 0;
+      const topLine = scroller.getBoundingClientRect().top + VIEWPORT_ANCHOR_OFFSET_PX;
+      let currentId = turns[0]?.id ?? null;
+      for (const item of turns) {
         const node = scroller.querySelector<HTMLElement>(`[data-turn-row-id="${CSS.escape(item.id)}"]`);
         if (!node) continue;
         if (node.getBoundingClientRect().top <= topLine) {
@@ -89,68 +179,206 @@ export const ChatTurnRail = memo(function ChatTurnRail({ rows, scrollRef }: Chat
           break;
         }
       }
-      setActiveId(currentId);
+      setActiveId((prev) => (prev === currentId ? prev : currentId));
+    };
+
+    const scheduleSync = () => {
+      if (rafId) return;
+      rafId = requestAnimationFrame(syncActive);
     };
 
     syncActive();
-    scroller.addEventListener("scroll", syncActive, { passive: true });
-    return () => scroller.removeEventListener("scroll", syncActive);
-  }, [displayTurns, scrollRef]);
+    scroller.addEventListener("scroll", scheduleSync, { passive: true });
+    let ro: ResizeObserver | undefined;
+    if (typeof ResizeObserver !== "undefined") {
+      ro = new ResizeObserver(scheduleSync);
+      ro.observe(scroller);
+    }
+    return () => {
+      if (rafId) cancelAnimationFrame(rafId);
+      scroller.removeEventListener("scroll", scheduleSync);
+      ro?.disconnect();
+    };
+  }, [turns, scrollRef]);
+
+  useEffect(() => {
+    updateTrackFades();
+    const track = trackRef.current;
+    if (!track || typeof ResizeObserver === "undefined") return;
+    const ro = new ResizeObserver(updateTrackFades);
+    ro.observe(track);
+    return () => ro.disconnect();
+  }, [turns.length, updateTrackFades]);
+
+  useEffect(() => {
+    if (!activeId || pointerInsideRef.current) return;
+    const tick = tickRefs.current.get(activeId);
+    const track = trackRef.current;
+    if (!tick || !track) return;
+    const trackRect = track.getBoundingClientRect();
+    const tickRect = tick.getBoundingClientRect();
+    if (tickRect.top < trackRect.top + 8 || tickRect.bottom > trackRect.bottom - 8) {
+      tick.scrollIntoView({ block: "nearest" });
+      updateTrackFades();
+    }
+  }, [activeId, updateTrackFades]);
+
+  useEffect(() => {
+    if (previewId && !turns.some((t) => t.id === previewId)) {
+      setPreviewId(null);
+    }
+  }, [previewId, turns]);
+
+  useEffect(() => () => {
+    jumpCancelRef.current?.();
+  }, []);
 
   const jumpToTurn = useCallback(
     (id: string) => {
       const scroller = scrollRef.current;
       if (!scroller) return;
-      const node = scroller.querySelector<HTMLElement>(`[data-turn-row-id="${CSS.escape(id)}"]`);
+      const selector = `[data-turn-row-id="${CSS.escape(id)}"]`;
+      const node = scroller.querySelector<HTMLElement>(selector);
       if (!node) return;
-      node.scrollIntoView({ behavior: "smooth", block: "start" });
+
+      jumpCancelRef.current?.();
+      onBeforeJump?.();
       setActiveId(id);
+
+      let canceled = false;
+      let raf1 = 0;
+      let raf2 = 0;
+      const cancel = () => {
+        canceled = true;
+        if (raf1) cancelAnimationFrame(raf1);
+        if (raf2) cancelAnimationFrame(raf2);
+        scroller.removeEventListener("wheel", cancel);
+        scroller.removeEventListener("pointerdown", cancel);
+        scroller.removeEventListener("touchstart", cancel);
+      };
+      jumpCancelRef.current = cancel;
+      scroller.addEventListener("wheel", cancel, { passive: true, once: true });
+      scroller.addEventListener("pointerdown", cancel, { passive: true, once: true });
+      scroller.addEventListener("touchstart", cancel, { passive: true, once: true });
+
+      const scrollToExact = (behavior: ScrollBehavior) => {
+        const target = scroller.querySelector<HTMLElement>(selector);
+        if (!target) return;
+        const scrollerRect = scroller.getBoundingClientRect();
+        const targetRect = target.getBoundingClientRect();
+        const nextTop = Math.max(0, scroller.scrollTop + (targetRect.top - scrollerRect.top) - JUMP_TOP_INSET_PX);
+        scroller.scrollTo({ top: nextTop, behavior });
+      };
+
+      scrollToExact("smooth");
+
+      // Second layout-settle pass for rows previously collapsed under `content-visibility: auto`.
+      raf1 = requestAnimationFrame(() => {
+        if (canceled) return;
+        raf2 = requestAnimationFrame(() => {
+          if (canceled) return;
+          const target = scroller.querySelector<HTMLElement>(selector);
+          if (!target) {
+            cancel();
+            return;
+          }
+          const delta = Math.abs(
+            target.getBoundingClientRect().top - scroller.getBoundingClientRect().top - JUMP_TOP_INSET_PX,
+          );
+          if (delta > JUMP_SETTLE_TOLERANCE_PX) {
+            scrollToExact("auto");
+          }
+          cancel();
+        });
+      });
     },
-    [scrollRef],
+    [onBeforeJump, scrollRef],
   );
 
-  if (displayTurns.length < MIN_TURNS_FOR_RAIL) return null;
+  const previewItem = useMemo(
+    () => (previewId ? turns.find((t) => t.id === previewId) ?? null : null),
+    [previewId, turns],
+  );
+
+  if (turns.length < MIN_TURNS_FOR_RAIL) return null;
+
+  const previewStyle = {
+    "--turn-preview-center": `${previewCenter}px`,
+  } as CSSProperties;
 
   return (
     <nav
-      className={`chat-turn-rail${hovered ? " is-open" : ""}`}
+      ref={navRef}
+      className={`chat-turn-rail${previewItem ? " is-open" : ""}`}
       aria-label="对话轮次导航"
       data-testid="chat-turn-rail"
-      onMouseEnter={() => setHovered(true)}
-      onMouseLeave={() => setHovered(false)}
+      onPointerEnter={() => {
+        pointerInsideRef.current = true;
+      }}
+      onPointerLeave={() => {
+        pointerInsideRef.current = false;
+        setPreviewId(null);
+      }}
     >
-      <div className="chat-turn-rail-ticks" aria-hidden="true">
-        {displayTurns.map((item) => (
-          <span
-            key={item.id}
-            className={`chat-turn-tick kind-${item.kind}${activeId === item.id ? " is-active" : ""}`}
-          />
-        ))}
+      <div
+        ref={trackRef}
+        className={`chat-turn-rail-track${fadeTop ? " fade-top" : ""}${fadeBottom ? " fade-bottom" : ""}`}
+        onScroll={() => {
+          updateTrackFades();
+          if (previewId) syncPreviewPosition(previewId);
+        }}
+      >
+        {turns.map((item) => {
+          const isActive = activeId === item.id;
+          const isPreview = previewId === item.id;
+          return (
+            <button
+              key={item.id}
+              ref={(el) => {
+                if (el) tickRefs.current.set(item.id, el);
+                else tickRefs.current.delete(item.id);
+              }}
+              type="button"
+              className={`chat-turn-tick kind-${item.kind}${isActive ? " is-active" : ""}${isPreview ? " is-preview" : ""}`}
+              aria-label={`跳转到${item.label}：${item.preview}`}
+              aria-current={isActive ? "step" : undefined}
+              onClick={() => jumpToTurn(item.id)}
+              onMouseEnter={() => {
+                setPreviewId(item.id);
+                syncPreviewPosition(item.id);
+              }}
+              onFocus={() => {
+                setPreviewId(item.id);
+                syncPreviewPosition(item.id);
+              }}
+              onBlur={() => {
+                setPreviewId((cur) => (cur === item.id ? null : cur));
+              }}
+            />
+          );
+        })}
       </div>
 
-      {hovered ? (
-        <div className="chat-turn-rail-pop" role="list">
-          <div className="chat-turn-rail-pop-head">
-            <span>对话轮次</span>
-            <span className="mono num">{turns.length}</span>
+      {previewItem ? (
+        <div
+          className="chat-turn-preview"
+          role="tooltip"
+          style={previewStyle}
+          data-testid="chat-turn-preview"
+        >
+          <div className="chat-turn-preview-head">
+            <span className="chat-turn-preview-meta">
+              <span className={`chat-turn-dot kind-${previewItem.kind}`} aria-hidden="true" />
+              <span className="truncate">{previewItem.label}</span>
+            </span>
+            <span className="chat-turn-preview-count mono num">
+              {previewItem.index}/{turns.length}
+            </span>
           </div>
-          <div className="chat-turn-rail-pop-list">
-            {displayTurns.map((item) => (
-              <button
-                key={item.id}
-                type="button"
-                role="listitem"
-                className={`chat-turn-rail-item kind-${item.kind}${activeId === item.id ? " is-active" : ""}`}
-                onClick={() => jumpToTurn(item.id)}
-              >
-                <span className="chat-turn-rail-item-meta">
-                  <span className={`chat-turn-dot kind-${item.kind}`} aria-hidden="true" />
-                  <span className="truncate">{item.label}</span>
-                </span>
-                <span className="chat-turn-rail-item-preview truncate">{item.preview}</span>
-              </button>
-            ))}
-          </div>
+          <div className="chat-turn-preview-prompt">{previewItem.preview}</div>
+          {previewItem.responsePreview ? (
+            <div className="chat-turn-preview-resp">{previewItem.responsePreview}</div>
+          ) : null}
         </div>
       ) : null}
     </nav>

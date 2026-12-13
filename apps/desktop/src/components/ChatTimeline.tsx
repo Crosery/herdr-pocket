@@ -1805,6 +1805,23 @@ const UserRowItem = memo(function UserRowItem({
 }) {
   const [showInjected, setShowInjected] = useState(false);
   const [expanded, setExpanded] = useState(false);
+  const [copied, setCopied] = useState(false);
+  const copyTimerRef = useRef<number | null>(null);
+  useEffect(() => () => {
+    if (copyTimerRef.current !== null) window.clearTimeout(copyTimerRef.current);
+  }, []);
+  const handleCopyUserText = useCallback(() => {
+    const payload = (row.text || row.attachedLines.join("\n")).trim();
+    if (!payload) return;
+    void copyToClipboard(payload);
+    setCopied(true);
+    if (copyTimerRef.current !== null) window.clearTimeout(copyTimerRef.current);
+    const USER_COPY_FEEDBACK_MS = 1600;
+    copyTimerRef.current = window.setTimeout(() => {
+      setCopied(false);
+      copyTimerRef.current = null;
+    }, USER_COPY_FEEDBACK_MS);
+  }, [row.attachedLines, row.text]);
   const isLong = useMemo(() => {
     if (!row.text) return false;
     return row.text.length > 900 || row.text.split("\n").length > 12;
@@ -1973,21 +1990,39 @@ const UserRowItem = memo(function UserRowItem({
           {showInjected ? row.injected : "附加系统上下文（点击查看）"}
         </button>
       ) : null}
-      {row.ts > 0 || onRewindToMessage ? (
+      {row.ts > 0 || Boolean(row.text?.trim()) || onRewindToMessage ? (
         <div className="bubble-time-meta t3-hover-meta" title={fullTimeTitle(row.ts, row.pos)}>
           {row.ts > 0 ? <span>{clockStr(row.ts)}</span> : null}
-          {onRewindToMessage ? (
-            <button
-              type="button"
-              className="t3-meta-copy"
-              aria-label="回退到此处"
-              title={isWorking ? "运行中暂不可回退" : "回退到此消息并带回输入框"}
-              disabled={isWorking}
-              onClick={() => onRewindToMessage(row.id)}
-            >
-              <RotateCcw size={11} />
-            </button>
-          ) : null}
+          <span className="user-msg-actions">
+            {row.text?.trim() ? (
+              <button
+                type="button"
+                className={`user-msg-action-btn t3-meta-copy-btn${copied ? " is-copied" : ""}`}
+                aria-label="复制消息"
+                title={copied ? "已复制用户输入" : "复制用户输入"}
+                onClick={handleCopyUserText}
+              >
+                {copied ? <Check size={11} /> : <Copy size={11} />}
+                <span>{copied ? "已复制" : "复制"}</span>
+              </button>
+            ) : null}
+            {row.text?.trim() && onRewindToMessage ? (
+              <span className="user-msg-action-sep" aria-hidden="true" />
+            ) : null}
+            {onRewindToMessage ? (
+              <button
+                type="button"
+                className="user-msg-action-btn is-rewind"
+                aria-label="回退到此处"
+                title={isWorking ? "运行中暂不可回退" : "回退到此消息并带回输入框"}
+                disabled={isWorking}
+                onClick={() => onRewindToMessage(row.id)}
+              >
+                <RotateCcw size={11} />
+                <span>回退</span>
+              </button>
+            ) : null}
+          </span>
         </div>
       ) : null}
     </div>

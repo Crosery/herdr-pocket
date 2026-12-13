@@ -1167,6 +1167,47 @@ export function mockLink(): Link {
             sources: ["agy", "claude", "codex", "copilot", "kimi", "gemini"],
           } satisfies HostQuotasResult;
         }
+        case "host.usage": {
+          const t = now();
+          const hostId = _to || HOST_A;
+          const hostName = devices.find((x) => x.id === hostId)?.name ?? "我的 MacBook";
+          const win = (params as { window?: "24h" | "7d" | "30d" })?.window ?? "7d";
+          const total = {
+            key: "total",
+            label: "total",
+            sessions: 18,
+            steps: 240,
+            prompts: 72,
+            input: 820_000,
+            output: 128_000,
+            cacheRead: 3_200_000,
+            cacheWrite: 180_000,
+            costUsd: 16.4,
+          };
+          return {
+            window: win,
+            since: t - 7 * DAY,
+            fetchedAt: t,
+            available: true,
+            hostId,
+            hostName,
+            total,
+            byHarness: [
+              { ...total, key: "claude", label: "claude", costUsd: 9.8, sessions: 10 },
+              { ...total, key: "codex", label: "codex", costUsd: 4.4, sessions: 5 },
+              { ...total, key: "dsh", label: "dsh", costUsd: 2.2, sessions: 3 },
+            ],
+            byProject: [
+              { ...total, key: "/workspace/pocket-app", label: "pocket-app", costUsd: 10.2, sessions: 11 },
+              { ...total, key: "/workspace/relay-core", label: "relay-core", costUsd: 6.2, sessions: 7 },
+            ],
+            byModel: [
+              { ...total, key: "claude-opus-4-6", label: "claude-opus-4-6", costUsd: 9.8, sessions: 10 },
+              { ...total, key: "deepseek-reasoner", label: "deepseek-reasoner", costUsd: 2.2, sessions: 3 },
+            ],
+            byDay: [],
+          };
+        }
         case "harness.icons": {
           // Placeholder shapes standing in for what a computer's Uniflo would send (not the real marks).
           const ids = (params as { ids?: string[] }).ids ?? [];

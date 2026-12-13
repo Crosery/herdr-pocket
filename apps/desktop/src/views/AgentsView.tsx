@@ -78,7 +78,10 @@ import {
   overlayStore,
   useToast,
 } from "../components/PocketUI";
-import { ChatTurnRail } from "../components/ChatTurnRail";
+import { buildSwarmHiveOverview } from "@herdr-pocket/protocol";
+import { ChatTurnRail, extractChatTurnRailItems } from "../components/ChatTurnRail";
+import { ChatSwarmHiveBar } from "../components/harnesses/SwarmHiveVisuals";
+import { useClientConfig } from "../lib/config";
 import { PeerReturn } from "../components/PeerMessageRow";
 import { AgentUsageCard, type UsageAnchorRect } from "../components/AgentUsageCard";
 import { getAgentUsageSnapshot, setAgentUsageSnapshot, useAgentUsageSnapshot } from "../lib/agentUsageStore";
@@ -964,6 +967,9 @@ export const AgentDetailPanel = memo(function AgentDetailPanel({
   const prevModeRef = useRef(activeMode);
   const prevVisibleRef = useRef(visible);
   const [atBottom, setAtBottom] = useState(true);
+  const clientCfg = useClientConfig();
+  const turnRailEnabled = clientCfg.experimental?.chatTurnRail !== false;
+  const swarmHiveEnabled = clientCfg.experimental?.swarmHiveView !== false;
   const [choiceLines, setChoiceLines] = useState<string[]>([]);
   const [choiceRefreshNonce, setChoiceRefreshNonce] = useState(0);
   const [dismissedAskCallId, setDismissedAskCallId] = useState<string | null>(null);
@@ -5316,9 +5322,44 @@ export const AgentDetailPanel = memo(function AgentDetailPanel({
         </div>
       ) : null}
       <PeerReturn agentKey={agent.key} />
-      <div className="chat-scroll-wrap">
-        {!activeSub && !isPlainShellChat ? (
-          <ChatTurnRail rows={foldedRows} scrollRef={chatScrollRef} />
+      {(() => {
+        if (!swarmHiveEnabled || activeSub || isPlainShellChat) return null;
+        const hiveOverview = buildSwarmHiveOverview(agent.harness, subs, Math.max(subs.length, agent.subagents ?? 0));
+        if (!hiveOverview.isSwarmHive || hiveOverview.totalCount <= 0) return null;
+        return (
+          <ChatSwarmHiveBar
+            overview={hiveOverview}
+            items={subs}
+            onSelectWorker={(w) => selectSubInPlace(w, [])}
+            onOpenWorkerAside={(w) => openSubagentAside(agent.key, w, [w])}
+            onOpenInspector={() => {
+              if (typeof window !== "undefined") {
+                window.dispatchEvent(
+                  new CustomEvent("pocket:open-runtime-inspector", {
+                    detail: { agentKey: agent.key, tab: "subs" },
+                  }),
+                );
+              }
+            }}
+          />
+        );
+      })()}
+      <div
+        className={`chat-scroll-wrap${
+          turnRailEnabled && !activeSub && !isPlainShellChat && extractChatTurnRailItems(foldedRows).length >= 2
+            ? " has-turn-rail"
+            : ""
+        }`}
+      >
+        {turnRailEnabled && !activeSub && !isPlainShellChat ? (
+          <ChatTurnRail
+            rows={foldedRows}
+            scrollRef={chatScrollRef}
+            onBeforeJump={() => {
+              stickRef.current = false;
+              setAtBottom(false);
+            }}
+          />
         ) : null}
         <div
           ref={chatScrollRef}

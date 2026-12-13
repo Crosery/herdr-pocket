@@ -4942,7 +4942,7 @@ export const ShellStatus = memo(function ShellStatus({ onConnectRelay }: { onCon
         : (localHostId && s.devices[localHostId]?.online ? s.devices[localHostId] : undefined) ??
           Object.values(s.devices).find((d) => d.kind === "host" && d.online);
     const focusedSig = ag
-      ? `${ag.key}\u0002${ag.harness ?? ""}\u0002${ag.model ?? ""}\u0002${ag.deviceId}\u0002${ag.isShell || ag.exitedToShell ? "1" : "0"}`
+      ? `${ag.key}\u0002${ag.harness ?? ""}\u0002${ag.model ?? ""}\u0002${ag.deviceId}\u0002${ag.isShell || ag.exitedToShell ? "1" : "0"}\u0002${typeof ag.costUsd === "number" && Number.isFinite(ag.costUsd) ? ag.costUsd.toFixed(4) : ""}`
       : "";
     return `${blockedKeys.join("\u0001")}\u0000${host?.id ?? ""}\u0000${focusedSig}`;
   });
@@ -4963,14 +4963,16 @@ export const ShellStatus = memo(function ShellStatus({ onConnectRelay }: { onCon
   }, [attentionDismissSeq, blockedKeysSig]);
   const focusedQuotaAgent = useMemo<FocusedQuotaAgentContext | null>(() => {
     if (!focusedAgentSig) return null;
-    const [key = "", harness = "", model = "", deviceId = "", isShellFlag = "0"] = focusedAgentSig.split("\u0002");
+    const [key = "", harness = "", model = "", deviceId = "", isShellFlag = "0", costRaw = ""] = focusedAgentSig.split("\u0002");
     if (!key) return null;
+    const parsedCost = costRaw ? Number(costRaw) : NaN;
     return {
       key,
       ...(harness ? { harness } : {}),
       ...(model ? { model } : {}),
       ...(deviceId ? { deviceId } : {}),
       isShell: isShellFlag === "1",
+      ...(Number.isFinite(parsedCost) && parsedCost > 0 ? { costUsd: parsedCost } : {}),
     };
   }, [focusedAgentSig]);
   const effectiveQuotaHostId = hostId || localHostId || undefined;

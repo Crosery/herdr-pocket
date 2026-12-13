@@ -3,9 +3,11 @@ import { createPortal } from "react-dom";
 import { Bot, Check, ChevronDown, ChevronRight, Cloud, Columns2, Laptop, ListFilter, PanelLeft, Pencil, Plus, QrCode, Radio, Rows2, Search, Server, Settings, SquareArrowOutUpRight, Terminal, Trash2, Wifi, X } from "lucide-react";
 import type { Agent } from "@herdr-pocket/protocol";
 import { VendorIcon } from "../components/MascotAndVendor";
+import { SwarmHexIcon } from "../components/harnesses/SwarmHiveVisuals";
 import { PocketButton, PocketInput, PocketModal, overlayStore, useToast } from "../components/PocketUI";
 import { serverLabel } from "../components/Sidebar";
 import { assetUrl, isH5Web } from "../lib/bridge";
+import { useClientConfig } from "../lib/config";
 import { useLocalHostDeviceId } from "../lib/fonts";
 import { isMockServer } from "../lib/mock";
 import { pingRelay, refreshHostSpaces, rpcCall } from "../lib/relay";
@@ -477,6 +479,12 @@ const SidebarAgentRow = memo(function SidebarAgentRow({
   const hasRow2 = Boolean(subLabel || showDeviceChip || badge || hasVisibleGlyph);
   const hasActivityRow = Boolean(subWorking || ports.length > 0);
   const hasSubLine = hasRow2 || hasActivityRow;
+  const clientCfg = useClientConfig();
+  const swarmHiveEnabled = clientCfg.experimental?.swarmHiveView !== false;
+  const isSwarmHiveAgent =
+    swarmHiveEnabled &&
+    ((agent.harness ?? "").trim().toLowerCase() === "antigravity" ||
+      (agent.harness ?? "").trim().toLowerCase() === "agy");
   const joinClass = showTopology && joinRole !== "single" ? ` ${joinRole}` : "";
   const splitPeerClass = showTopology && splitPeerHover ? " is-split-peer-hover" : "";
   return (
@@ -567,8 +575,12 @@ const SidebarAgentRow = memo(function SidebarAgentRow({
           {hasActivityRow ? (
             <div className="v3-agent-activity">
               {subWorking ? (
-                <span className="v3-subagent-chip" title={subagentTip} aria-label={subagentTip}>
-                  <Bot size={10} aria-hidden />
+                <span
+                  className={`v3-subagent-chip${isSwarmHiveAgent ? " is-swarm-hive" : ""}`}
+                  title={isSwarmHiveAgent ? `Antigravity 工蜂群 · ${subagentTip}` : subagentTip}
+                  aria-label={isSwarmHiveAgent ? `Antigravity 工蜂群 · ${subagentTip}` : subagentTip}
+                >
+                  {isSwarmHiveAgent ? <SwarmHexIcon size={10.5} /> : <Bot size={10} aria-hidden />}
                   <span className="mono">{workingSubCount}</span>
                 </span>
               ) : null}
