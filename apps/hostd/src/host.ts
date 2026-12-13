@@ -2923,9 +2923,7 @@ export class Host {
         this.creatingPtys += 1;
         let terminalId: string;
         try {
-          terminalId = portalEnv
-            ? await this.hc.spawnTerminal(resolvedHarness.argv, spawnCwd, portalEnv)
-            : await this.hc.spawnTerminal(resolvedHarness.argv, spawnCwd);
+          terminalId = await this.hc.spawnTerminal(resolvedHarness.argv, spawnCwd, portalEnv, { returnToShell: true });
         } finally {
           this.creatingPtys = Math.max(0, this.creatingPtys - 1);
         }
@@ -4711,9 +4709,7 @@ export class Host {
       try {
         const resolvedCwd = folder ?? checkFolder("~");
         const portalEnv = this.portal.isHookRunning() ? this.portal.childEnv() : undefined;
-        const spawnPromise = portalEnv
-          ? this.hc.spawnTerminal(argv, resolvedCwd, portalEnv)
-          : this.hc.spawnTerminal(argv, resolvedCwd);
+        const spawnPromise = this.hc.spawnTerminal(argv, resolvedCwd, portalEnv, { returnToShell: true });
         const docPromise = closedWindowFallback
           ? this.hc
               .docGet("herdr-app")

@@ -6,6 +6,7 @@ use std::sync::Mutex;
 use std::time::Duration;
 use tauri::Manager;
 
+mod agent_pty;
 pub mod browser;
 pub mod browser_ai;
 pub mod cef_host;
