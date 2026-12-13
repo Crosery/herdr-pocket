@@ -14,7 +14,7 @@ import {
   type ConfigValue,
 } from "@herdr-pocket/protocol";
 import { clientConfigPath, readClientConfig, setClientConfigValue, writeClientConfig, type LoadedClientConfig } from "@herdr-pocket/update";
-import { ensureExperimentalHrpCollabSkill, refreshInstalledHrpSkills } from "./hrpSkill.ts";
+import { canSyncSkillSettings, ensureExperimentalHrpCollabSkill, refreshInstalledHrpSkills } from "./hrpSkill.ts";
 
 export const CONFIG_HELP = `  config path                 Where the settings file is (config.json, shared with the desktop app).
   config show [--all] [--json]
@@ -161,11 +161,18 @@ async function editConfig(path: string, report?: ConfigReport): Promise<void> {
   const changed = changedKeys(before.config, after.config);
   console.log(changed.length ? `changed: ${changed.join(", ")}` : "nothing changed.");
   printProblems(after.problems);
+  maybeSyncInstalledSkillForPluginKeys(skillSyncKeys(before, after, changed), path);
   if (changed.length) {
-    maybeSyncInstalledSkillForPluginKeys(changed, path);
     await report?.("info", `config edited: ${changed.join(", ")}`, { keys: changed.join(","), via: "cli" });
   }
   await problemsToRelay(after, report);
+}
+
+/** Defaults from a missing or interrupted write do not describe the installed skill. */
+export function skillSyncKeys(before: LoadedClientConfig, after: LoadedClientConfig, changed: readonly string[]): readonly string[] {
+  if (!after.exists || !canSyncSkillSettings(after)) return [];
+  if (before.exists && canSyncSkillSettings(before)) return changed;
+  return ["experimental.hrpAutoCollab", "plugins.aiBrowser", "plugins.computerUse"];
 }
 
 /** Keeps already-installed dynamic `hrp` index skills in step when `plugins.*` changes (never auto-installs), and provisions detected harness skills when `experimental.hrpAutoCollab` is toggled on. */

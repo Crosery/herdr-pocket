@@ -13,7 +13,7 @@
 import { existsSync, mkdirSync, readdirSync, readFileSync, rmdirSync, unlinkSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { dirname, join } from "node:path";
-import { readClientConfig } from "@herdr-pocket/update";
+import { readClientConfig, type LoadedClientConfig } from "@herdr-pocket/update";
 import { OPENCU_UPSTREAM } from "./computerUseRuntime.ts";
 
 export const HRP_SKILL_NAME = "hrp";
@@ -100,12 +100,13 @@ const DEFAULT_COMPUTER_USE_VERBS = [
 export function resolveIndexedPlugins(opts?: {
   configPath?: string;
   plugins?: IndexedPluginSkillMeta[];
+  settings?: LoadedClientConfig;
 }): IndexedPluginSkillMeta[] {
   if (opts?.plugins) return opts.plugins;
   let aiBrowserEnabled = false;
   let computerUseEnabled = false;
   try {
-    const pluginsCfg = readClientConfig(opts?.configPath).config.plugins;
+    const pluginsCfg = (opts?.settings ?? readClientConfig(opts?.configPath)).config.plugins;
     aiBrowserEnabled = Boolean(pluginsCfg?.aiBrowser);
     computerUseEnabled = Boolean(pluginsCfg?.computerUse);
   } catch {
@@ -752,9 +753,16 @@ function syncManagedTargets(homeDir: string, bundle: HrpSkillBundle, provision: 
   return { installedTargets, updatedCount };
 }
 
+export function canSyncSkillSettings(settings: LoadedClientConfig): boolean {
+  return !settings.blank && !settings.problems.some((p) => p.level === "error");
+}
+
 /** A plugin toggle must not install a skill into a new harness. */
 export function refreshInstalledHrpSkills(configPath: string): number {
-  return syncManagedTargets(resolveSkillHome(), renderHrpSkillBundle({ configPath }), false).updatedCount;
+  const settings = readClientConfig(configPath);
+  if (!settings.exists || !canSyncSkillSettings(settings)) return 0;
+  const bundle = renderHrpSkillBundle({ plugins: resolveIndexedPlugins({ settings }) });
+  return syncManagedTargets(resolveSkillHome(), bundle, false).updatedCount;
 }
 
 /**
@@ -773,12 +781,12 @@ export function ensureExperimentalHrpCollabSkill(opts?: {
   installedTargets: string[];
   updatedCount: number;
 } {
-  const { config, problems } = readClientConfig(opts?.configPath);
-  if (config.experimental?.hrpAutoCollab === false || problems.some((p) => p.level === "error")) {
+  const settings = readClientConfig(opts?.configPath);
+  if (!canSyncSkillSettings(settings) || settings.config.experimental?.hrpAutoCollab === false) {
     return { enabled: false, installedTargets: [], updatedCount: 0 };
   }
 
   const homeDir = resolveSkillHome(opts?.homeDir);
-  const bundle = renderHrpSkillBundle({ configPath: opts?.configPath, plugins: opts?.plugins });
+  const bundle = renderHrpSkillBundle({ plugins: resolveIndexedPlugins({ settings, plugins: opts?.plugins }) });
   return { enabled: true, ...syncManagedTargets(homeDir, bundle, true) };
 }
