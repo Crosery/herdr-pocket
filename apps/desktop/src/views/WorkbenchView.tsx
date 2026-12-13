@@ -147,6 +147,7 @@ import { useWindowHidden } from "../lib/layout";
 import { endWorkspaceDrag, startWorkspaceDrag } from "../lib/fileDrag";
 import {
   createLogicalHistory,
+  extractLogicalPlainTextPaste,
   LARGE_EDITOR_FAST_COPY_CHARS,
   LARGE_EDITOR_VIRTUAL_SELECT_LINES,
   popLogicalRedo,
@@ -3305,16 +3306,15 @@ export function FileViewer({
                   <span>已同步</span>
                 </span>
               )}
-              {editorAllSelected ? (
-                <span className="viewer-editor-selected-pill" data-testid="viewer-editor-all-selected">
-                  已全选
-                </span>
-              ) : null}
               <button
                 type="button"
                 className="file-head-btn viewer-editor-copy-btn"
                 data-testid="viewer-editor-copy-all"
                 title="异步复制全部文件内容（大文件不卡顿）"
+                onMouseDown={(ev) => {
+                  // Keep editor focus & geometry completely stationary from mousedown through click.
+                  ev.preventDefault();
+                }}
                 onClick={() => {
                   void copyToClipboard(draft).then((ok) => toast(ok ? "已复制全部源码" : "复制失败", !ok));
                 }}
@@ -3322,6 +3322,11 @@ export function FileViewer({
                 <Copy size={11.5} />
                 <span>复制全文</span>
               </button>
+              {editorAllSelected ? (
+                <span className="viewer-editor-selected-pill" data-testid="viewer-editor-all-selected">
+                  已全选
+                </span>
+              ) : null}
               <span className="viewer-editor-hint">
                 {platform === "macos" ? "⌘S" : "Ctrl+S"} 保存 · Tab 缩进 · Esc 退出
               </span>
@@ -3383,7 +3388,8 @@ export function FileViewer({
                 onPaste={(ev) => {
                   if (!editorAllSelectedRef.current) return;
                   ev.preventDefault();
-                  const pasted = ev.clipboardData.getData("text/plain");
+                  const pasted = extractLogicalPlainTextPaste(ev.clipboardData);
+                  if (pasted === null) return;
                   applyLogicalDraftMutation(ev.currentTarget.value, pasted);
                 }}
                 onCopy={(ev) => {
