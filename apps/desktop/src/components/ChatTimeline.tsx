@@ -49,6 +49,16 @@ import {
 } from "../lib/chatImages";
 import { formatDropBytes, kindBadge } from "../lib/dropPreview";
 import { useLocalHostDeviceId } from "../lib/fonts";
+import {
+  getCachedInlineVideoPoster,
+  INLINE_VIDEO_INTERSECT_ROOT_MARGIN,
+  INLINE_VIDEO_POSTER_JPEG_QUALITY,
+  INLINE_VIDEO_POSTER_MAX_PX,
+  inlineVideoSlotPool,
+  resolveInlineVideoMountDecision,
+  setCachedInlineVideoPoster,
+} from "../lib/inlineVideoBudget";
+import { releaseMediaElement } from "../lib/mediaPlayerController";
 import { native } from "../lib/native";
 import { RichMarkdown } from "../lib/markdown";
 import { looksLikeClickableFilePath } from "../lib/openFileTarget";
@@ -487,12 +497,18 @@ export const ChatInlineVideoCard = memo(function ChatInlineVideoCard({
   uploading?: boolean;
   uploadPct?: number;
 }) {
+  const hasIO = typeof IntersectionObserver !== "undefined";
   const localId = useLocalHostDeviceId();
   const isLocal = Boolean(deviceId && localId && deviceId === localId);
   const rawLocalUrl = useMemo(
     () => (previewUrl ? previewUrl : isLocal ? resolveLocalVideoUrl(target, cwd) : null),
     [cwd, isLocal, previewUrl, target],
   );
+  const posterCacheKey = `${deviceId ?? "local"}\u0000${cwd ?? ""}\u0000${previewUrl ?? target}`;
+  const slotIdRef = useRef<string>("");
+  if (!slotIdRef.current) {
+    slotIdRef.current = `ivid:${Math.random().toString(36).slice(2, 10)}:${posterCacheKey}`;
+  }
   const [loopbackUrl, setLoopbackUrl] = useState<string | null>(null);
   const [loopbackSettled, setLoopbackSettled] = useState(false);
   const [remoteUrl, setRemoteUrl] = useState<string | null>(null);
@@ -501,38 +517,91 @@ export const ChatInlineVideoCard = memo(function ChatInlineVideoCard({
   const [durationSec, setDurationSec] = useState<number | null>(null);
   const [dimensions, setDimensions] = useState<string | null>(null);
   const [posterReady, setPosterReady] = useState(false);
+  const [capturedPoster, setCapturedPoster] = useState<string | null>(() => getCachedInlineVideoPoster(posterCacheKey));
   const knownMissing = !previewUrl && isChatImageKnownMissing(target, cwd);
   const [status, setStatus] = useState<"idle" | "loading" | "ready" | "gone">(() =>
     knownMissing ? "gone" : rawLocalUrl ? "ready" : "idle",
   );
-  const [visible, setVisible] = useState(Boolean(rawLocalUrl) && !knownMissing);
+  // In live browser / WebKit2GTK runtimes (`hasIO`), gate `<video>` mounting strictly behind
+  // persistent viewport visibility so off-screen local videos never spawn GStreamer/AVPlayer pipelines.
+  // In SSR tests without `IntersectionObserver`, preserve immediate local `<video>` markup.
+  const [visible, setVisible] = useState(!hasIO && Boolean(rawLocalUrl) && !knownMissing);
+  const [docVisible, setDocVisible] = useState(
+    () => typeof document === "undefined" || document.visibilityState === "visible",
+  );
+  const [pressurePaused, setPressurePaused] = useState(false);
+  const [slotGranted, setSlotGranted] = useState(!hasIO);
   const [lightboxOpen, setLightboxOpen] = useState(false);
   const cardRef = useRef<HTMLDivElement | null>(null);
+  const videoRef = useRef<HTMLVideoElement | null>(null);
 
-  // Upgrade local `pocket-local://` streams to Tauri's HTTP/1.1 loopback Range server on macOS/desktop
-  // so WKWebView AVPlayer decodes first-frame posters & full playback cleanly without custom-scheme failures.
+  const parsedLocalTarget = useMemo(() => parsePocketLocalTarget(rawLocalUrl), [rawLocalUrl]);
+  const localPathForLoopback = parsedLocalTarget?.path ?? (isLocal && !previewUrl ? normalizeFileUriPath(target) : null);
+  const localCwdForLoopback = parsedLocalTarget?.cwd ?? cwd;
+  const needsLoopbackRegistration = Boolean(native.available() && !knownMissing && localPathForLoopback);
+
+  // Track document visibility and hard memory pressure so hidden/pressured panes release media pipelines.
   useEffect(() => {
-    setLoopbackUrl(null);
-    setLoopbackSettled(false);
-    if (!native.available() || knownMissing) {
+    if (!hasIO || typeof window === "undefined" || typeof document === "undefined") return;
+    const onVis = () => setDocVisible(document.visibilityState === "visible");
+    const onPressure = (ev: Event) => {
+      const payload = (ev as CustomEvent<{ level?: string }>).detail;
+      if (payload?.level === "hard") {
+        setPressurePaused(true);
+      }
+    };
+    const onPressureClear = () => setPressurePaused(false);
+    document.addEventListener("visibilitychange", onVis);
+    window.addEventListener("pocket:memory-pressure", onPressure);
+    window.addEventListener("pocket:memory-pressure-clear", onPressureClear);
+    return () => {
+      document.removeEventListener("visibilitychange", onVis);
+      window.removeEventListener("pocket:memory-pressure", onPressure);
+      window.removeEventListener("pocket:memory-pressure-clear", onPressureClear);
+    };
+  }, [hasIO]);
+
+  // Persistent IntersectionObserver (both enter AND exit) for local & remote videos:
+  // scrolling past a card tears down its `<video>` element while keeping captured poster + metadata.
+  useEffect(() => {
+    if (!hasIO || knownMissing || !cardRef.current) return;
+    const el = cardRef.current;
+    const obs = new IntersectionObserver(
+      (entries) => {
+        const entry = entries[entries.length - 1];
+        if (!entry) return;
+        const intersecting = Boolean(entry.isIntersecting);
+        setVisible(intersecting);
+        if (intersecting) setPressurePaused(false);
+      },
+      { rootMargin: INLINE_VIDEO_INTERSECT_ROOT_MARGIN },
+    );
+    obs.observe(el);
+    return () => obs.disconnect();
+  }, [hasIO, knownMissing]);
+
+  // Upgrade local `pocket-local://` streams to Tauri's HTTP/1.1 loopback Range server only when the
+  // card enters the viewport (or when opening the lightbox), avoiding double-loading `pocket-local://`
+  // followed by `127.0.0.1` and avoiding registering off-screen local files eagerly.
+  const shouldResolveLoopback = Boolean(needsLoopbackRegistration && (visible || lightboxOpen || !hasIO));
+  useEffect(() => {
+    if (!needsLoopbackRegistration) {
+      setLoopbackUrl(null);
       setLoopbackSettled(true);
       return;
     }
-    const parsed = parsePocketLocalTarget(rawLocalUrl);
-    const localPath = parsed?.path ?? (isLocal && !previewUrl ? normalizeFileUriPath(target) : null);
-    const localCwd = parsed?.cwd ?? cwd;
-    if (!localPath) {
-      setLoopbackSettled(true);
+    if (!shouldResolveLoopback || !localPathForLoopback) {
       return;
     }
     let alive = true;
-    void native.registerLocalMediaUrl(localPath, localCwd).then((httpUrl) => {
+    setLoopbackSettled(false);
+    void native.registerLocalMediaUrl(localPathForLoopback, localCwdForLoopback).then((httpUrl) => {
       if (!alive) return;
       setLoopbackSettled(true);
       if (httpUrl) {
         setLoopbackUrl(httpUrl);
         setStatus("ready");
-      } else if (!previewUrl && parsed) {
+      } else if (!previewUrl && parsedLocalTarget) {
         markChatImageMissing(target, cwd);
         setStatus("gone");
       }
@@ -540,36 +609,33 @@ export const ChatInlineVideoCard = memo(function ChatInlineVideoCard({
     return () => {
       alive = false;
     };
-  }, [cwd, isLocal, knownMissing, previewUrl, rawLocalUrl, target]);
+  }, [
+    cwd,
+    localCwdForLoopback,
+    localPathForLoopback,
+    needsLoopbackRegistration,
+    parsedLocalTarget,
+    previewUrl,
+    shouldResolveLoopback,
+    target,
+  ]);
 
   const localUrl = loopbackUrl ?? rawLocalUrl;
 
   useEffect(() => {
     const miss = !previewUrl && isChatImageKnownMissing(target, cwd);
+    setLoopbackUrl(null);
+    setLoopbackSettled(!needsLoopbackRegistration);
     setRemoteUrl(null);
     setRemoteBlobUrl(null);
     setTicketSize(sizeBytes);
     setDurationSec(null);
     setDimensions(null);
     setPosterReady(false);
-    setStatus(miss ? "gone" : localUrl ? "ready" : "idle");
-    setVisible(Boolean(localUrl) && !miss);
-  }, [cwd, localUrl, previewUrl, sizeBytes, target]);
-
-  useEffect(() => {
-    if (localUrl || visible || !cardRef.current || typeof IntersectionObserver === "undefined") return;
-    const obs = new IntersectionObserver(
-      (entries) => {
-        if (entries.some((e) => e.isIntersecting)) {
-          setVisible(true);
-          obs.disconnect();
-        }
-      },
-      { rootMargin: "160px" },
-    );
-    obs.observe(cardRef.current);
-    return () => obs.disconnect();
-  }, [localUrl, visible]);
+    setCapturedPoster(getCachedInlineVideoPoster(posterCacheKey));
+    setStatus(miss ? "gone" : rawLocalUrl ? "ready" : "idle");
+    if (!hasIO) setVisible(Boolean(rawLocalUrl) && !miss);
+  }, [cwd, hasIO, needsLoopbackRegistration, posterCacheKey, previewUrl, rawLocalUrl, sizeBytes, target]);
 
   useEffect(() => {
     if (localUrl || !visible || !deviceId || !agentKey) return;
@@ -613,6 +679,78 @@ export const ChatInlineVideoCard = memo(function ChatInlineVideoCard({
   }, [remoteBlobUrl]);
 
   const src = localUrl ?? remoteUrl ?? remoteBlobUrl;
+  const hasLoopbackPending = Boolean(hasIO && needsLoopbackRegistration && !loopbackSettled);
+  const wantsVideoSlot = Boolean(
+    hasIO && status !== "gone" && Boolean(src) && visible && docVisible && !pressurePaused && !hasLoopbackPending,
+  );
+
+  // Acquire a bounded active-pipeline slot only while actually eligible to mount `<video>`.
+  useEffect(() => {
+    if (!hasIO) {
+      setSlotGranted(true);
+      return;
+    }
+    const id = slotIdRef.current;
+    if (!wantsVideoSlot) {
+      inlineVideoSlotPool.release(id);
+      setSlotGranted(false);
+      return;
+    }
+    inlineVideoSlotPool.acquire(id, () => {
+      setSlotGranted(false);
+    });
+    setSlotGranted(true);
+    return () => {
+      inlineVideoSlotPool.release(id);
+    };
+  }, [hasIO, wantsVideoSlot]);
+
+  const shouldMountVideo = resolveInlineVideoMountDecision({
+    hasIntersectionObserver: hasIO,
+    isInViewport: visible,
+    isDocumentVisible: docVisible,
+    memoryPressureHard: pressurePaused,
+    hasLoopbackPending,
+    slotGranted,
+    statusGone: status === "gone",
+    hasSrc: Boolean(src),
+  });
+  const activeVideoSrc = shouldMountVideo ? src : null;
+
+  // Deterministic media pipeline teardown (GStreamer / libavcodec / NVIDIA EGL on Linux WebKit2GTK,
+  // AVPlayer on macOS WKWebView): pause + strip `src` + `load()` on every unmount, off-screen exit,
+  // hard memory-pressure eviction, or src switch (Issue #51).
+  useEffect(() => {
+    const el = videoRef.current;
+    return () => {
+      if (el) releaseMediaElement(el);
+    };
+  }, [activeVideoSrc]);
+
+  const capturePosterFrame = useCallback(
+    (v: HTMLVideoElement) => {
+      if (capturedPoster || v.videoWidth <= 0 || v.videoHeight <= 0 || typeof document === "undefined") return;
+      try {
+        const scale = Math.min(1, INLINE_VIDEO_POSTER_MAX_PX / Math.max(v.videoWidth, v.videoHeight));
+        const w = Math.max(1, Math.round(v.videoWidth * scale));
+        const h = Math.max(1, Math.round(v.videoHeight * scale));
+        const canvas = document.createElement("canvas");
+        canvas.width = w;
+        canvas.height = h;
+        const ctx = canvas.getContext("2d");
+        if (!ctx) return;
+        ctx.drawImage(v, 0, 0, w, h);
+        const dataUrl = canvas.toDataURL("image/jpeg", INLINE_VIDEO_POSTER_JPEG_QUALITY);
+        if (dataUrl && dataUrl.startsWith("data:image/")) {
+          setCachedInlineVideoPoster(posterCacheKey, dataUrl);
+          setCapturedPoster(dataUrl);
+        }
+      } catch {
+        // Cross-origin or tainted video streams cannot be drawn to canvas; fall back cleanly.
+      }
+    },
+    [capturedPoster, posterCacheKey],
+  );
   const cleanDisplayTarget = normalizeFileUriPath(target);
   const displayName = nameProp || cleanDisplayTarget.split(/[\\/]/).filter(Boolean).pop() || cleanDisplayTarget;
   const extBadge = kindBadge(displayName) || "VIDEO";
@@ -692,11 +830,12 @@ export const ChatInlineVideoCard = memo(function ChatInlineVideoCard({
 
   return (
     <div ref={cardRef} className="chat-video-card" data-video-target={target}>
-      <div className={`chat-video-stage${posterReady ? " is-ready" : ""}`}>
-        {src ? (
+      <div className={`chat-video-stage${posterReady || capturedPoster ? " is-ready" : ""}`}>
+        {activeVideoSrc ? (
           <video
+            ref={videoRef}
             className="chat-video-el"
-            src={src}
+            src={activeVideoSrc}
             controls
             muted
             playsInline
@@ -717,7 +856,13 @@ export const ChatInlineVideoCard = memo(function ChatInlineVideoCard({
               }
               if (v.videoWidth > 0 && v.videoHeight > 0) setDimensions(`${v.videoWidth}×${v.videoHeight}`);
             }}
-            onLoadedData={() => setPosterReady(true)}
+            onLoadedData={(e) => {
+              setPosterReady(true);
+              capturePosterFrame(e.currentTarget);
+            }}
+            onSeeked={(e) => {
+              capturePosterFrame(e.currentTarget);
+            }}
             onError={() => {
               // If a raw `pocket-local://` failed before loopback finished registering, wait for loopback;
               // once loopback has settled (or returned null), degrade cleanly and cache the miss.
@@ -728,10 +873,12 @@ export const ChatInlineVideoCard = memo(function ChatInlineVideoCard({
               }
             }}
           />
+        ) : capturedPoster ? (
+          <img className="chat-video-el" src={capturedPoster} alt={displayName} />
         ) : (
           <div className="chat-video-loading">
             <Film size={18} />
-            <span className="truncate">正在准备视频预览…</span>
+            <span className="truncate">{visible ? "正在准备视频预览…" : displayName}</span>
           </div>
         )}
         <div className="chat-video-scrim" aria-hidden="true" />

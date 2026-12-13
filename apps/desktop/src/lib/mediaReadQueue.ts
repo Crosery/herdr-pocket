@@ -19,6 +19,8 @@ import type { RpcResult } from "@herdr-pocket/protocol";
 export const DESKTOP_THUMB_CONCURRENCY_PER_HOST = 3;
 /** Max cached thumbnail object URLs retained across re-mounts and pane switches (LRU evicted). */
 export const DESKTOP_THUMB_CACHE_MAX = 160;
+/** Retained thumbnail object URLs ceiling under soft memory pressure. */
+export const DESKTOP_THUMB_SOFT_PRESSURE_MAX = 48;
 /** Default thumbnail longest-edge pixel budget requested from hostd for chat inline thumbnails. */
 export const DESKTOP_THUMB_DEFAULT_MAX_PX = 480;
 /** Per-request RPC timeout (ms) for fetching a remote chat thumbnail. */
@@ -353,6 +355,19 @@ export function createMediaReadQueue(opts: MediaReadQueueOptions = {}) {
     }
   }
 
+  function trimCache(maxEntries: number): number {
+    const cap = Math.max(0, Math.floor(maxEntries));
+    let removed = 0;
+    while (cache.size > cap) {
+      const oldest = cache.entries().next().value as [string, CachedThumbEntry] | undefined;
+      if (!oldest) break;
+      cache.delete(oldest[0]);
+      revokeObjectUrl(oldest[1].url);
+      removed += 1;
+    }
+    return removed;
+  }
+
   function clear(): void {
     for (const entry of cache.values()) {
       revokeObjectUrl(entry.url);
@@ -404,6 +419,7 @@ export function createMediaReadQueue(opts: MediaReadQueueOptions = {}) {
     beginPriorityFolderRead,
     endPriorityFolderRead,
     withPriorityFolderRead,
+    trimCache,
     clear,
     stats,
   };
@@ -416,5 +432,7 @@ export const loadCachedChatThumbnail = defaultDesktopMediaQueue.load;
 export const beginPriorityFolderRead = defaultDesktopMediaQueue.beginPriorityFolderRead;
 export const endPriorityFolderRead = defaultDesktopMediaQueue.endPriorityFolderRead;
 export const withPriorityFolderRead = defaultDesktopMediaQueue.withPriorityFolderRead;
+export const trimDesktopMediaCache = defaultDesktopMediaQueue.trimCache;
+export const clearDesktopMediaCache = defaultDesktopMediaQueue.clear;
 export const clearDesktopMediaQueueForTest = defaultDesktopMediaQueue.clear;
 export const getDesktopMediaQueueStatsForTest = defaultDesktopMediaQueue.stats;
