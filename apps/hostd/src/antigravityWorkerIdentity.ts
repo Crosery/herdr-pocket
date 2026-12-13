@@ -143,35 +143,76 @@ async function readHistory(parent: string, source: string, wanted: Set<string>):
 
 export class AntigravityWorkerIdentity {
   private cache = new Map<string, { children: string; metadata: Metadata }>();
-  private pending = new Map<string, Promise<Metadata>>();
+  private pending = new Map<string, { signature: string; result: Promise<Metadata> }>();
+  private waiting: Array<(acquired: boolean) => void> = [];
+  private readers = 0;
+  private generation = 0;
 
-  clear() { this.cache.clear(); this.pending.clear(); }
+  clear() {
+    this.generation++;
+    this.cache.clear();
+    this.pending.clear();
+    for (const wake of this.waiting.splice(0)) wake(false);
+  }
+
+  private async readWhenReady(generation: number, read: () => Promise<Metadata>): Promise<Metadata> {
+    if (this.readers >= CONCURRENT_PARENTS) {
+      const acquired = await new Promise<boolean>(resolve => this.waiting.push(resolve));
+      if (!acquired) return new Map();
+    } else {
+      this.readers++;
+    }
+    try {
+      if (generation !== this.generation) return new Map();
+      const result = await read();
+      return generation === this.generation ? result : new Map();
+    } finally {
+      const next = this.waiting.shift();
+      if (next) next(true); // Hand the slot directly to the next distinct parent.
+      else this.readers--;
+    }
+  }
 
   async enrich(parent: string, rows: SubSession[], get: (path: string) => Promise<Page>, getSource?: () => Promise<string | undefined>): Promise<SubSession[]> {
     if (!parent.startsWith("antigravity:") || !rows.length) return rows;
     const local = rows.filter(r => r.parent === parent && r.key.startsWith("antigravity:") && r.key !== parent);
     if (!local.length) return [];
     const signature = JSON.stringify(local.map(c => [c.key, c.parentCall]).sort());
-    const cached = this.cache.get(parent);
-    let metadata = cached?.children === signature ? cached.metadata : undefined;
-    if (!metadata) {
-      let flight = this.pending.get(parent);
-      if (!flight && this.pending.size < CONCURRENT_PARENTS) {
-        flight = this.collect(parent, local, get, getSource).then(result => {
-          const complete = local.every(child => {
-            const match = result.get(child.key);
-            return match?.role && match.parentCall && (!child.parentCall || child.parentCall === match.parentCall);
-          });
-          if (this.pending.get(parent) === flight && complete) {
-            this.cache.delete(parent);
-            this.cache.set(parent, { children: signature, metadata: result });
-            if (this.cache.size > PARENT_CACHE) this.cache.delete(this.cache.keys().next().value!);
-          }
-          return result;
-        }).finally(() => { if (this.pending.get(parent) === flight) this.pending.delete(parent); });
-        this.pending.set(parent, flight);
+    const generation = this.generation;
+    let metadata: Metadata | undefined;
+    while (generation === this.generation) {
+      const cached = this.cache.get(parent);
+      if (cached?.children === signature) { metadata = cached.metadata; break; }
+      const current = this.pending.get(parent);
+      if (current) {
+        const result = await current.result.catch(() => undefined);
+        if (current.signature !== signature) continue;
+        metadata = result;
+        break;
       }
-      metadata = await flight?.catch(() => undefined);
+      // Keep at most one cache's worth of running + queued parent reads. At
+      // capacity apply backpressure to callers, then recheck deduplication.
+      if (this.pending.size >= PARENT_CACHE) {
+        await this.pending.values().next().value!.result.catch(() => undefined);
+        continue;
+      }
+      const result = this.readWhenReady(generation, () => this.collect(parent, local, get, getSource));
+      this.pending.set(parent, { signature, result });
+      try {
+        const snapshot = await result.catch(() => undefined);
+        metadata = snapshot;
+        if (snapshot && generation === this.generation && local.every(child => {
+          const match = snapshot.get(child.key);
+          return match?.role && match.parentCall && (!child.parentCall || child.parentCall === match.parentCall);
+        })) {
+          this.cache.delete(parent);
+          this.cache.set(parent, { children: signature, metadata: snapshot });
+          if (this.cache.size > PARENT_CACHE) this.cache.delete(this.cache.keys().next().value!);
+        }
+      } finally {
+        if (this.pending.get(parent)?.result === result) this.pending.delete(parent);
+      }
+      break;
     }
     return local.map(row => {
       const hit = metadata?.get(row.key);
