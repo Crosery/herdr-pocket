@@ -1065,7 +1065,9 @@ async function runDaemon(argv: string[]): Promise<void> {
         }
         let res: unknown;
         try {
-          if (req.op === "state") {
+          if (req.op === "upgrade-health") {
+            res = await host.upgradeHealth();
+          } else if (req.op === "state") {
             const agents = host.stateAgents();
             res = {
               ok: true,

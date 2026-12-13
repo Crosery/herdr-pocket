@@ -10,7 +10,7 @@
 // Developer Mode; a junction can't be renamed over another, so it is replaced instead.
 
 import { spawnSync } from "node:child_process";
-import { createHash } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import {
   accessSync,
   constants,
@@ -570,6 +570,14 @@ export function findLayout(appRoot = APP_ROOT): Layout {
   throw new Error(`${appRoot} was not installed by the install script, so it can't update itself. Run the install script again (docs/deploy).`);
 }
 
+/** Physical links, not just versions: reinstalling one version can create another directory. */
+export interface ReleaseActivation {
+  current: string;
+  next: string;
+  from: string;
+  to: string;
+}
+
 export interface UpdateOptions {
   service: Service;
   /** A bundle file or URL to install instead of the latest release. */
@@ -582,6 +590,10 @@ export interface UpdateOptions {
   force?: boolean;
   /** Restart the service that runs this install (default true). */
   restart?: boolean;
+  /** Arm a supervisor after smoke testing, under the install lock and before either live link moves. */
+  beforeActivate?: (plan: ReleaseActivation) => Promise<void | (() => void)>;
+  /** The host's bounded, multi-source downloader. The shared updater verifies its output again. */
+  downloadBundle?: (sources: string[], file: string, sha256: string) => Promise<void>;
   log?: (msg: string) => void;
   layout?: Layout;
 }
@@ -597,6 +609,7 @@ export async function update(o: UpdateOptions): Promise<UpdateResult> {
   const log = o.log ?? ((m: string) => console.log(m));
   const { root } = o.layout ?? findLayout();
   const current = readVersion(join(root, "current"));
+  const initial = readLink(join(root, "current"));
   mustWrite(root, o.service);
 
   let src: { url: string; version?: string; sha256?: string; kind: "bundle" | "source" };
@@ -622,14 +635,23 @@ export async function update(o: UpdateOptions): Promise<UpdateResult> {
     }
   }
 
+  if (o.beforeActivate && (!o.from || /^https?:/i.test(o.from)) && (src.kind !== "bundle" || !src.sha256)) {
+    throw new Error("guarded activation requires a bundle with a SHA-256 checksum");
+  }
   const unlock = lock(root);
-  const work = mkdtempSync(join(root, ".update-"));
-  /** A half-made copy in releases/ to remove when the update fails (Windows). */
+  let work: string | undefined;
   let partial: string | undefined;
   try {
+    if (readLink(join(root, "current")) !== initial) throw new Error("update superseded during release lookup");
+    work = mkdtempSync(join(root, ".update-"));
     const file = join(work, "download.tar.gz");
     log(`downloading ${src.version ?? ""} ${src.url}`.replace(/\s+/, " "));
-    await fetchTo(src.url, file, src.sha256, log);
+    if (o.downloadBundle && src.kind === "bundle" && src.sha256) {
+      await o.downloadBundle(sourcesFor(src.url), file, src.sha256);
+      if (await sha256(file) !== src.sha256) throw new Error("downloaded bundle checksum mismatch");
+    } else {
+      await fetchTo(src.url, file, src.sha256, log);
+    }
     let dir: string;
     let version: string;
     if (WINDOWS) {
@@ -662,35 +684,71 @@ export async function update(o: UpdateOptions): Promise<UpdateResult> {
       const target = resolveReleaseDir(root, name);
       rmSync(target, { recursive: true, force: true });
       renameSync(dir, target);
+      partial = target;
+    }
+    const next = `releases/${name}`;
+    let confirm: void | (() => void) = undefined;
+    if (o.beforeActivate) {
+      if (!initial || initial !== `releases/${basename(initial)}` || !isValidReleaseVersion(basename(initial))) {
+        throw new Error("unrecognized managed install link");
+      }
+      confirm = await o.beforeActivate({ current: initial, next, from: current, to: version });
+    }
+    if (readLink(join(root, "current")) !== initial) throw new Error("update superseded before activation");
+    // Publish rollback information first. The watchdog treats the current link as the commit point.
+    const oldPrevious = readLink(join(root, "previous"));
+    if (initial && initial !== next) setLink(root, "previous", initial);
+    try {
+      confirm?.();
+      setLink(root, "current", next);
+    } catch (error) {
+      if (initial && !readLink(join(root, "current"))) setLink(root, "current", initial);
+      if (oldPrevious) setLink(root, "previous", oldPrevious);
+      else removeLink(join(root, "previous"));
+      throw error;
     }
     partial = undefined;
-    const before = readLink(join(root, "current"));
-    setLink(root, "current", `releases/${name}`);
-    if (before && before !== `releases/${name}`) setLink(root, "previous", before);
     prune(root, work);
     log(`installed ${version} (was ${current})`);
     const restarted = o.restart === false ? undefined : restartService(o.service, root, log);
     return { from: current, to: version, changed: true, restarted };
   } finally {
-    if (partial) rmSync(partial, { recursive: true, force: true });
-    rmSync(work, { recursive: true, force: true });
-    unlock();
+    try {
+      if (partial && !["current", "previous"].some((link) => readLink(join(root, link)) === `releases/${basename(partial!)}`)) {
+        rmSync(partial, { recursive: true, force: true });
+      }
+      if (work) rmSync(work, { recursive: true, force: true });
+    } finally {
+      unlock();
+    }
   }
 }
 
 /** Swap back to the copy before the last update. */
-export function rollback(o: Omit<UpdateOptions, "from" | "force">): UpdateResult {
+export function rollback(o: Omit<UpdateOptions, "from" | "force" | "beforeActivate" | "downloadBundle"> & {
+  /** A delayed watchdog may only undo the exact switch it was started for. */
+  expected?: { current: string; previous: string; owned: () => boolean };
+}): UpdateResult {
   const log = o.log ?? ((m: string) => console.log(m));
   const { root } = o.layout ?? findLayout();
   mustWrite(root, o.service);
-  const prev = readLink(join(root, "previous"));
-  const cur = readLink(join(root, "current"));
-  if (!prev || !cur || !existsSync(join(root, prev))) throw new Error("there is no earlier version to go back to");
-  const from = readVersion(join(root, "current"));
-  const to = readVersion(join(root, prev));
   const unlock = lock(root);
+  let from: string, to: string;
   try {
-    setLink(root, "current", prev);
+    const prev = readLink(join(root, "previous"));
+    const cur = readLink(join(root, "current"));
+    if (o.expected && (o.expected.current !== cur || o.expected.previous !== prev || !o.expected.owned())) {
+      throw new Error("rollback superseded by a newer update");
+    }
+    if (!prev || !cur || !existsSync(join(root, prev))) throw new Error("there is no earlier version to go back to");
+    from = readVersion(join(root, "current"));
+    to = readVersion(join(root, prev));
+    try {
+      setLink(root, "current", prev);
+    } catch (error) {
+      if (!readLink(join(root, "current"))) setLink(root, "current", cur);
+      throw error;
+    }
     setLink(root, "previous", cur);
   } finally {
     unlock();
@@ -941,20 +999,57 @@ function prune(root: string, work: string): void {
   }
 }
 
+/** Only old installers (before owner markers) need the historical stale-directory timeout. */
+const LEGACY_LOCK_TIMEOUT_MS = 30 * 60_000;
+export function processExists(pid: number): boolean {
+  if (!Number.isSafeInteger(pid) || pid <= 0) return false;
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (e) {
+    return (e as NodeJS.ErrnoException).code !== "ESRCH";
+  }
+}
+
 function lock(root: string): () => void {
   const p = join(root, ".update.lock");
+  const name = `owner-${process.pid}-${randomUUID()}`;
+  const busy = () => new Error(`another update is running (${p}); delete that folder if it is not`);
   try {
     mkdirSync(p);
-  } catch {
-    let age = Infinity;
+  } catch (e) {
+    if ((e as NodeJS.ErrnoException).code !== "EEXIST") throw e;
+    // Never recursively remove a lock: the observed owner could have released it and
+    // a new process could have taken it while we checked the old PID.
     try {
-      age = Date.now() - statSync(p).mtimeMs;
-    } catch {}
-    if (age < 30 * 60_000) throw new Error(`another update is running (${p}); delete that folder if it is not`);
-    rmSync(p, { recursive: true, force: true });
-    mkdirSync(p);
+      const names = readdirSync(p);
+      const owner = names.length === 1 && /^owner-(\d+)-[a-f0-9-]{36}$/.exec(names[0]!);
+      if (owner) {
+        if (processExists(Number(owner[1]))) throw busy();
+        unlinkSync(join(p, owner[0]));
+      } else if (names.length || Date.now() - statSync(p).mtimeMs < LEGACY_LOCK_TIMEOUT_MS) {
+        throw busy();
+      }
+      rmdirSync(p);
+      mkdirSync(p);
+    } catch { throw busy(); }
   }
-  return () => rmSync(p, { recursive: true, force: true });
+  try {
+    writeFileSync(join(p, name), "", { flag: "wx", mode: 0o600 });
+  } catch (e) {
+    try { rmdirSync(p); } catch {}
+    throw e;
+  }
+  return () => {
+    unlinkSync(join(p, name));
+    rmdirSync(p);
+  };
+}
+
+/** Run a synchronous compare-and-set against the same installation lock used for link changes. */
+export function withUpdateLock<T>(root: string, action: () => T): T {
+  const unlock = lock(root);
+  try { return action(); } finally { unlock(); }
 }
 
 function mustWrite(root: string, service: Service): void {

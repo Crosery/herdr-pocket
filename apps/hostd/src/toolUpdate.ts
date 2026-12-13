@@ -27,13 +27,13 @@ import {
   VERSION,
   extractTarGz,
   findLayout,
-  restartService,
   update as runManagedUpdate,
   type Layout,
   type UpdateOptions,
   type UpdateResult,
 } from "@herdr-pocket/update";
 import { findPrograms, isHerdrWindowClosedError, NoDesktopApp } from "./create.ts";
+import { armWatchdog, confirmWatchdog, preflightHost } from "./hostdWatchdog.ts";
 import { defaultHcBin } from "./platform.ts";
 import { herdrAppPlaces, herdrAppVersion, releasesUrl } from "./upstream.ts";
 
@@ -251,8 +251,21 @@ export async function defaultUpdateHostd(
   }
 
   try {
+    // The injectable restart hook represents an externally coordinated upgrade. In production
+    // prove service ownership before downloading and again at the handoff, under the install lock.
+    if (!hooks.scheduleRestart) await preflightHost(layout.root);
     const res = await (hooks.runUpdate ?? runManagedUpdate)({
       service: "host",
+      beforeActivate: hooks.scheduleRestart ? undefined : async (plan) => {
+        onProgress?.("正在核验守护服务与回滚准备状态…");
+        const ticket = await armWatchdog(layout.root, plan, await preflightHost(layout.root));
+        return () => confirmWatchdog(layout.root, ticket);
+      },
+      downloadBundle: async (mirrors, destPath, expectedSha256) => {
+        const { downloadWithResilience } = await import("./computerUseRuntime.ts");
+        const secure = mirrors.filter((url) => new URL(url).protocol === "https:");
+        await downloadWithResilience({ mirrors: secure, destPath, expectedSha256, requireChecksum: true });
+      },
       restart: false,
       layout,
       log: (line) => {
@@ -273,19 +286,7 @@ export async function defaultUpdateHostd(
     }
 
     onProgress?.(`已安装 v${res.to}，正在重启守护进程…`);
-    const triggerRestart =
-      hooks.scheduleRestart ??
-      ((root: string, restartLog: (m: string) => void) => {
-        const timer = setTimeout(() => {
-          try {
-            restartService("host", root, restartLog);
-          } catch (err) {
-            restartLog(`hostd restart failed: ${(err as Error)?.message || String(err)}`);
-          }
-        }, 450);
-        timer.unref?.();
-      });
-    triggerRestart(layout.root, log);
+    hooks.scheduleRestart?.(layout.root, log);
 
     return {
       id: "hostd",

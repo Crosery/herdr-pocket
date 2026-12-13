@@ -76,6 +76,7 @@ import { DirectServer, directAddrs, type DirectPeer } from "./direct.ts";
 import { WebRtcDirectServer } from "./webrtc.ts";
 import { PortalManager } from "./portal/index.ts";
 import { extractCommandFromTerminalScreenLine } from "./portal/shims.ts";
+import { blocksAutomaticUpgrade } from "./hostdWatchdog.ts";
 import { ToolUpdateManager, type ToolUpdateDeps } from "./toolUpdate.ts";
 import { UnifloAdapter, harnessId } from "./uniflo.ts";
 import { UnifloDaemonSupervisor } from "./unifloSupervisor.ts";
@@ -177,7 +178,7 @@ import {
 } from "./computerUsePlugin.ts";
 import { run } from "./util.ts";
 import { changedKeys } from "./configcmd.ts";
-import { stateDir, VERSION, clientConfigPath, findLayout, readClientConfig, setClientConfigValue, type LoadedClientConfig } from "@herdr-pocket/update";
+import { APP_ROOT, stateDir, VERSION, clientConfigPath, findLayout, readClientConfig, setClientConfigValue, type LoadedClientConfig } from "@herdr-pocket/update";
 import { compareVersions, effectiveUpdateChannel, getConfigValue, isReleaseEligibleForChannel, type ClientConfig, type HostTools, type LogLevel, type UpstreamLatest } from "@herdr-pocket/protocol";
 import { checkUpstream, herdrAppVersion, readUpstreamCache, writeUpstreamCache, type UpstreamDeps } from "./upstream.ts";
 
@@ -553,6 +554,7 @@ export class Host {
   remoteAgents = new Map<string, Agent[]>();
 
   private ws: WebSocket | null = null;
+  private welcomedSocket: WebSocket | null = null;
   private calls = new Map<string, { resolve: (v: unknown) => void; reject: (e: Error) => void; timer: NodeJS.Timeout }>();
   private callSeq = 0;
   private streamStops = new Map<string, () => void>();
@@ -2152,6 +2154,7 @@ export class Host {
     // A handshake that never gets an answer must not wait forever either.
     const ws = new WebSocket(url, { headers: { Authorization: `Bearer ${token}` }, handshakeTimeout: 15_000 });
     this.ws = ws;
+    this.welcomedSocket = null;
     // The relay can vanish without a close (server restart behind a proxy, sleep, network
     // switch): tolerate 1 transient missed ping on weak uplinks, drop on 2nd consecutive miss.
     let missedPongs = 0;
@@ -2191,7 +2194,8 @@ export class Host {
         return;
       }
       if (f.type === "welcome") {
-        if (!f.device || typeof f.device.id !== "string") return;
+        if (this.ws !== ws || !f.device || typeof f.device.id !== "string") return;
+        if (f.device.kind === "host") this.welcomedSocket = ws;
         const changed = this.deviceId !== f.device.id;
         this.deviceId = f.device.id;
         if (changed) this.direct.publishLocalBootstrap();
@@ -2248,6 +2252,7 @@ export class Host {
       clearInterval(beat);
       if (this.ws !== ws) return;
       this.ws = null;
+      this.welcomedSocket = null;
       // EB-21: fail pending relay RPC calls immediately rather than stranding callers until timeout.
       this.failAllCalls("offline: relay connection closed");
       // Streams of direct links do not need the relay.
@@ -2268,6 +2273,25 @@ export class Host {
       this.reconnectTimer.unref?.();
     });
     ws.on("error", () => {});
+  }
+
+  /** Local-only service probe. Never publish the PID or installation path to a viewer. */
+  async upgradeHealth() {
+    const info = this.opts.allow?.length
+      ? await this.handlers["host.info"]({}, this.deviceId)
+      : await this.callLocal("host.info", {});
+    return {
+      ok: !this.stopped && info.version === HOSTD_VERSION,
+      version: HOSTD_VERSION,
+      release: `releases/${basename(APP_ROOT)}`,
+      deviceId: this.deviceId,
+      pid: process.pid,
+      relayReady: this.connected && this.ws === this.welcomedSocket,
+      busy: this.agents.some((agent) => agent.status === "working" || agent.status === "blocked") ||
+        this.chunkedPut.hasActiveUploads() || this.portal.hasActiveWatchers() ||
+        getResidentAiBrowserEngine().hasOpenSpaces() ||
+        (isResidentComputerUseBridgeRunning() && getResidentComputerUseEngine().listSessions().length > 0),
+    };
   }
 
   get connected(): boolean {
@@ -4848,6 +4872,7 @@ export class Host {
     if (compareVersions(target, HOSTD_VERSION) <= 0) return;
     if (!this.shouldAutoUpgrade()) return;
     if (!this.isManagedInstall()) return;
+    if (!this.opts.isManagedInstall && blocksAutomaticUpgrade(findLayout().root, target)) return;
     if (this.coUpgradedVersions.has(target)) return;
     this.coUpgradedVersions.add(target);
     this.coUpgradeChain = this.coUpgradeChain
