@@ -1,5 +1,6 @@
 import { compareVersions, type Device, type HostToolId, type ToolUpdateJobSnapshot } from "@herdr-pocket/protocol";
 import { appVersion, isTauri } from "./bridge";
+import { clientConfigStore } from "./config";
 import { localHostIdStore } from "./fonts";
 import { logger } from "./log";
 import { rpcCall } from "./relay";
@@ -264,6 +265,7 @@ export async function startHostdUpgrade(
   opts: {
     fromVersion?: string;
     targetVersion?: string;
+    mode?: "automatic";
     onToast?: (text: string, isError?: boolean) => void;
   } = {},
 ): Promise<void> {
@@ -291,7 +293,11 @@ export async function startHostdUpgrade(
   try {
     // Use a short initial waitMs (3s) so tracked hostd returns promptly with `running: true`
     // and we can stream live `tools.updateStatus` progress updates instead of blocking the RPC.
-    const snap = await rpcCall(hostId, "tools.update", { targets: ["hostd"], waitMs: 3_000 }, 20_000);
+    const snap = await rpcCall(hostId, "tools.update", {
+      targets: ["hostd"],
+      waitMs: 3_000,
+      ...(opts.mode ? { mode: opts.mode } : {}),
+    }, 20_000);
     applySnapshot(hostId, snap);
 
     const after = hostUpgradeStore.get().byHost[hostId];
@@ -428,11 +434,13 @@ export async function dispatchHostToolUpdate(
   };
 }
 
-const coUpgradeTriggeredKeys = new Set<string>();
+// A pending capability read belongs to one link only. A late reply must neither start an
+// install on the next link nor remove its reservation for the same host/version.
+const coUpgrades = new Map<string, symbol>();
 
 /** Clears the Desktop <-> co-located hostd co-upgrade deduplication set (called on link teardown / tests). */
 export function resetLocalHostCoUpgradeDedup(): void {
-  coUpgradeTriggeredKeys.clear();
+  coUpgrades.clear();
 }
 
 export interface LocalHostCoUpgradeOptions {
@@ -442,38 +450,49 @@ export interface LocalHostCoUpgradeOptions {
   triggerUpgrade?: typeof startHostdUpgrade;
 }
 
-/**
- * Automatically initiates a co-located `hostd` self-update once per `(hostId, targetVersion)`
- * whenever the Desktop App is newer than its online co-located `hostd`.
- * Safely skips offline hosts, remote hosts, up-to-date hosts, and non-Desktop clients.
- */
-export function maybeAutoUpgradeLocalHost(opts: LocalHostCoUpgradeOptions = {}): boolean {
-  if (!isTauri()) return false;
-  const hostId = (opts.localHostId !== undefined ? opts.localHostId : localHostIdStore.get())?.trim() || null;
-  if (!hostId) return false;
-  const devices = opts.devices ?? liveStore.get().devices;
-  const host = devices[hostId];
-  if (!host || host.kind !== "host" || !host.online) return false;
-
+function localUpgradeCandidate(opts: LocalHostCoUpgradeOptions) {
+  if (!isTauri()) return;
+  const { loaded, config, problems, error } = clientConfigStore.get();
+  if (!loaded || error || problems?.some((problem) => problem.level === "error")) return;
+  if (config?.update?.autoCheck !== true || config.update.autoInstall !== true) return;
+  const hostId = (opts.localHostId !== undefined ? opts.localHostId : localHostIdStore.get())?.trim();
+  if (!hostId) return;
+  const host = (opts.devices ?? liveStore.get().devices)[hostId];
+  if (!host || host.kind !== "host" || !host.online || isHostUpgradeActive(hostUpgradeStore.get().byHost[hostId])) return;
   const targetVer = bareVersion(opts.appVersion ?? appVersion());
   const hostVer = bareVersion(host.version);
-  if (!targetVer || !hostVer) return false;
-  if (compareVersions(targetVer, hostVer) <= 0) return false;
+  if (!targetVer || !hostVer || compareVersions(targetVer, hostVer) <= 0) return;
+  return { hostId, name: host.name || hostId, targetVer, hostVer };
+}
 
-  if (isHostUpgradeActive(hostUpgradeStore.get().byHost[hostId])) return false;
-
-  const dedupKey = `${hostId}@${targetVer}`;
-  if (coUpgradeTriggeredKeys.has(dedupKey)) return false;
-  coUpgradeTriggeredKeys.add(dedupKey);
-
-  logger.info(
-    "update",
-    `co-upgrading co-located hostd ${host.name} (${hostId}) from v${hostVer} to Desktop v${targetVer}`,
-  );
-  const trigger = opts.triggerUpgrade ?? startHostdUpgrade;
-  void trigger(hostId, host.name || hostId, {
-    fromVersion: hostVer,
-    targetVersion: targetVer,
+/** Returns true when a capability check starts. Only an explicitly opted-in host may receive a write. */
+export function maybeAutoUpgradeLocalHost(opts: LocalHostCoUpgradeOptions = {}): boolean {
+  const candidate = localUpgradeCandidate(opts);
+  if (!candidate) return false;
+  const { hostId, targetVer, hostVer } = candidate;
+  const key = `${hostId}@${targetVer}`;
+  if (coUpgrades.has(key)) return false;
+  const probe = Symbol();
+  coUpgrades.set(key, probe);
+  let dispatched = false;
+  void rpcCall(hostId, "host.info", {}).then(async (info) => {
+    // Legacy hosts silently ignore mode. Never send them a speculative tools.update.
+    if (coUpgrades.get(key) !== probe || info?.tools?.guard?.autoInstall !== true) return;
+    const current = localUpgradeCandidate(opts);
+    if (current?.hostId !== hostId || current.targetVer !== targetVer || current.hostVer !== hostVer) return;
+    const fromVersion = bareVersion(info.version) || hostVer;
+    if (compareVersions(targetVer, fromVersion) <= 0) return;
+    dispatched = true;
+    logger.info("update", `co-upgrading local hostd ${hostId} from v${fromVersion} to Desktop v${targetVer}`);
+    await (opts.triggerUpgrade ?? startHostdUpgrade)(hostId, current.name, {
+      fromVersion,
+      targetVersion: targetVer,
+      mode: "automatic",
+    });
+  }).catch((err) => {
+    logger.warn("update", `local hostd co-upgrade skipped: ${(err as Error).message}`);
+  }).finally(() => {
+    if (!dispatched && coUpgrades.get(key) === probe) coUpgrades.delete(key);
   });
   return true;
 }
