@@ -53,6 +53,8 @@ interface Ticket extends ReleaseActivation {
   deviceId: string;
   oldPid: number;
   watcherPid?: number;
+  /** A busy candidate can outlive the first watcher after the original link is restored. */
+  rollbackPid?: number;
   status: Status;
 }
 
@@ -187,6 +189,8 @@ export function readWatchdog(root: string): Ticket | undefined {
       !isValidReleaseVersion(t.to) ||
       !["armed", "healthy", "deferred", "rolled_back", "failed", "superseded"].includes(t.status) ||
       (t.watcherPid !== undefined && (!Number.isSafeInteger(t.watcherPid) || t.watcherPid <= 0)) ||
+      (t.rollbackPid !== undefined &&
+        (!Number.isSafeInteger(t.rollbackPid) || t.rollbackPid <= 0 || t.rollbackPid === t.oldPid)) ||
       t.current === t.next ||
       ![t.current, t.next].every(
         (path) => path === `releases/${basename(path)}` && isValidReleaseVersion(basename(path)),
@@ -205,7 +209,8 @@ export function readHostdHandoff(root: string, deviceId: string, release: string
   const t = readWatchdog(root);
   if (!t || t.deviceId !== deviceId || (release !== t.current && release !== t.next)) return;
   const status = t.status === "armed" && !processExists(t.watcherPid ?? t.oldPid) ? "failed" : t.status;
-  return { id: t.id, fromVersion: t.from, toVersion: t.to, status };
+  const rollbackPending = !!t.rollbackPid && (status === "deferred" || status === "armed");
+  return { id: t.id, fromVersion: t.from, toVersion: t.to, status, ...(rollbackPending ? { rollbackPending } : {}) };
 }
 
 /** A rollback can receive the same welcome before the supervisor confirms recovery. */
@@ -214,6 +219,7 @@ export function blocksAutomaticUpgrade(root: string, target: string): boolean {
   if (!previous) return false;
   const current = linkTarget(root, "current");
   if (current !== previous.current && current !== previous.next) return false;
+  if (previous.rollbackPid && previous.status === "deferred") return true;
   if (previous.status === "armed" && processExists(previous.watcherPid ?? previous.oldPid)) return true;
   return previous.to === target && previous.status !== "deferred" && previous.status !== "superseded";
 }
@@ -269,8 +275,7 @@ export function serviceLaunch(platform: NodeJS.Platform, id: string, args: strin
   throw new Error("no supported service manager");
 }
 
-async function launchWatcher(id: string): Promise<void> {
-  const script = fileURLToPath(new URL("./watchHostUpdate.ts", import.meta.url));
+async function launchWatcher(id: string, script = fileURLToPath(new URL("./watchHostUpdate.ts", import.meta.url))): Promise<void> {
   const [exe, ...args] = serviceLaunch(process.platform, id, [process.execPath, "--no-warnings", script, id]);
   if (process.platform === "win32") {
     await new Promise<void>((resolve, reject) => {
@@ -376,12 +381,12 @@ async function restartManaged(root: string, startOnly: boolean): Promise<void> {
   } else throw new Error("unsupported service manager");
 }
 
-function finishTicket(root: string, ticket: Ticket, status: Status): Status {
+function finishTicket(root: string, ticket: Ticket, status: Status, rollbackPid?: number): Status {
   try {
     return withUpdateLock(root, () => {
       const live = readWatchdog(root);
-      if (live?.id !== ticket.id || live.status !== "armed") return "superseded";
-      writeTicket(root, { ...live, status });
+      if (live?.id !== ticket.id || live.status !== "armed" || live.watcherPid !== ticket.watcherPid) return "superseded";
+      writeTicket(root, { ...live, status, rollbackPid });
       return status;
     });
   } catch {
@@ -389,11 +394,74 @@ function finishTicket(root: string, ticket: Ticket, status: Status): Status {
   }
 }
 
+function rollbackSelected(root: string, t: Ticket): boolean {
+  return linkTarget(root, "current") === t.current && linkTarget(root, "previous") === t.next &&
+    readVersion(join(root, t.current)) === t.from && readVersion(join(root, t.next)) === t.to;
+}
+
+/** Only the original release's transient service may take over a deferred rollback.
+ * Claim under the install lock so a delayed launch cannot race a later upgrade. */
+export function claimRollback(root: string, id: string): Ticket | undefined {
+  return withUpdateLock(root, () => {
+    const t = readWatchdog(root);
+    if (t?.id !== id || t.status !== "deferred" || !t.rollbackPid || !rollbackSelected(root, t)) return;
+    const claimed: Ticket = { ...t, status: "armed", watcherPid: process.pid };
+    writeTicket(root, claimed);
+    return claimed;
+  });
+}
+
+/** The OS supervisor may already have started the restored release. Prove that exact
+ * child is healthy, then settle the original ticket without launching another restart. */
+export async function settleRecoveredRollback(
+  root: string,
+  id: string,
+  pid: number,
+  deps: Pick<WatchDeps, "probe" | "owned">,
+): Promise<void> {
+  const t = readWatchdog(root);
+  if (t?.id !== id || t.status !== "deferred" || !t.rollbackPid || pid === t.rollbackPid || !rollbackSelected(root, t)) return;
+  const expected = { ...t, next: t.current, to: t.from };
+  const confirmed = async () => {
+    const s = await deps.probe().catch(() => undefined);
+    return s?.pid === pid && healthy(s, expected);
+  };
+  if (!(await confirmed()) || !(await deps.owned(pid)) || !(await confirmed())) return;
+  withUpdateLock(root, () => {
+    const live = readWatchdog(root);
+    if (live?.id !== id || live.status !== "deferred" || live.rollbackPid !== t.rollbackPid ||
+        live.deviceId !== t.deviceId || live.watcherPid !== t.watcherPid || !rollbackSelected(root, t)) return;
+    writeTicket(root, { ...t, status: "rolled_back", rollbackPid: undefined });
+  });
+}
+
+/** Called by the candidate's existing maintenance tick, including while the relay is down.
+ * Recovery never downloads or activates another update, even after a policy change. */
+export async function resumeRollback(root: string, deviceId: string, id: string): Promise<void> {
+  const t = readWatchdog(root);
+  if (t?.id !== id || t.deviceId !== deviceId || t.status !== "deferred" || !t.rollbackPid || !rollbackSelected(root, t)) return;
+  const release = `releases/${basename(APP_ROOT)}`;
+  if (t.current === release && t.from === VERSION) {
+    return settleRecoveredRollback(root, id, process.pid, { probe, owned: (pid) => supervised(root, pid) });
+  }
+  if (t.rollbackPid !== process.pid || t.next !== release || t.to !== VERSION) return;
+  if (t.watcherPid && processExists(t.watcherPid)) return;
+  const script = join(root, t.current, "apps", "hostd", "src", "watchHostUpdate.ts");
+  await launchWatcher(t.id, script);
+  const end = performance.now() + HANDOFF_BUDGET_MS;
+  while (performance.now() < end) {
+    const live = readWatchdog(root);
+    if (live?.id !== t.id || live.status !== "deferred" || live.watcherPid !== t.watcherPid) return;
+    await delay(READY_POLL_MS);
+  }
+  throw new Error("未收到回滚看门狗的接管回执");
+}
+
 /** Only the owner of the ticket and the exact pair of active links may restart or roll back. */
 export async function runWatchdog(root: string, ticket: Ticket, deps: WatchDeps): Promise<Status> {
   const owns = () => {
     const live = readWatchdog(root);
-    return live?.id === ticket.id && live.status === "armed";
+    return live?.id === ticket.id && live.status === "armed" && live.watcherPid === ticket.watcherPid;
   };
   const unchanged = (reverted: boolean) =>
     owns() &&
@@ -424,6 +492,28 @@ export async function runWatchdog(root: string, ticket: Ticket, deps: WatchDeps)
     }
     return false;
   };
+
+  if (ticket.rollbackPid) {
+    // The links already point back to the original release. Never swap them a second time.
+    const expected = { ...ticket, next: ticket.current, to: ticket.from };
+    const sameCandidate = (s?: RuntimeHealth): s is RuntimeHealth =>
+      !!s?.ok && s.pid === ticket.rollbackPid && candidate(s);
+    if (!unchanged(true) || !rollbackSelected(root, ticket)) return "superseded";
+    const before = await read();
+    if (healthy(before, expected)) return finish(await awaitHealth(true) ? "rolled_back" : "failed");
+    if (!sameCandidate(before) || !(await deps.owned(before.pid))) return finish("failed");
+    const live = await read();
+    if (!unchanged(true) || !rollbackSelected(root, ticket)) return "superseded";
+    if (healthy(live, expected)) return finish(await awaitHealth(true) ? "rolled_back" : "failed");
+    if (!sameCandidate(live)) return finish("failed");
+    if (live.busy) return finishTicket(root, ticket, "deferred", live.pid);
+    try {
+      await deps.restart(false);
+    } catch {
+      // The manager may report an error after starting the original version.
+    }
+    return finish(await awaitHealth(true) ? "rolled_back" : "failed");
+  }
 
   await deps.sleep(RPC_FLUSH_MS);
   if (!unchanged(false)) return "superseded";
@@ -478,6 +568,7 @@ export async function runWatchdog(root: string, ticket: Ticket, deps: WatchDeps)
   }
   if (!unchanged(true)) return "superseded";
   if (observed && !sameProcess) return finish("failed");
+  if (last?.busy && candidate(last)) return finishTicket(root, ticket, "deferred", last.pid);
   if (last?.busy || (!restarted && last && oldInstance(last))) return finish("deferred");
   try {
     await deps.restart(!last);
@@ -498,11 +589,23 @@ export async function watchHostUpdate(id: string): Promise<void> {
     if (
       !ticket ||
       ticket.id !== id ||
-      ticket.status !== "armed" ||
       ticket.current !== `releases/${basename(APP_ROOT)}` ||
       ticket.from !== VERSION
     )
       return;
+    const deps: WatchDeps = {
+      now: () => performance.now(),
+      sleep: (ms) => delay(ms),
+      probe,
+      owned: (pid) => supervised(root, pid),
+      restart: (startOnly) => restartManaged(root, startOnly),
+    };
+    if (ticket.rollbackPid) {
+      const claimed = claimRollback(root, id);
+      if (claimed) await runWatchdog(root, claimed, deps);
+      return;
+    }
+    if (ticket.status !== "armed") return;
     // Transient services can inherit a different HOME or XDG namespace. Verify the endpoint first.
     const before = await probe();
     if (
@@ -535,13 +638,7 @@ export async function watchHostUpdate(id: string): Promise<void> {
       finishTicket(root, live, "failed");
       return;
     }
-    await runWatchdog(root, live, {
-      now: () => performance.now(),
-      sleep: (ms) => delay(ms),
-      probe,
-      owned: (pid) => supervised(root, pid),
-      restart: (startOnly) => restartManaged(root, startOnly),
-    });
+    await runWatchdog(root, live, deps);
   } finally {
     if (process.platform === "darwin")
       await run("launchctl", ["remove", label(id)], { timeout: PROBE_TIMEOUT_MS }).catch(() => {});

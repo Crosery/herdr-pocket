@@ -77,7 +77,7 @@ import { DirectServer, directAddrs, type DirectPeer } from "./direct.ts";
 import { WebRtcDirectServer } from "./webrtc.ts";
 import { PortalManager } from "./portal/index.ts";
 import { extractCommandFromTerminalScreenLine } from "./portal/shims.ts";
-import { blocksAutomaticUpgrade, readHostdHandoff } from "./hostdWatchdog.ts";
+import { blocksAutomaticUpgrade, readHostdHandoff, resumeRollback } from "./hostdWatchdog.ts";
 import { ToolUpdateManager, type ToolUpdateDeps } from "./toolUpdate.ts";
 import { UnifloAdapter, harnessId } from "./uniflo.ts";
 import { parseLoopbackUnifloBind, UnifloDaemonSupervisor } from "./unifloSupervisor.ts";
@@ -988,6 +988,7 @@ export class Host {
     this.toolUpdater = new ToolUpdateManager({
       hostVersion: HOSTD_VERSION,
       hostdHandoff: () => managedRoot ? readHostdHandoff(managedRoot, this.deviceId, `releases/${basename(APP_ROOT)}`) : undefined,
+      resumeRollback: managedRoot ? (id) => resumeRollback(managedRoot, this.deviceId, id) : undefined,
       hcBin: () => defaultHcBin(),
       hc: this.hc,
       app: this.app,
@@ -1238,8 +1239,8 @@ export class Host {
   /** Sends what the ring holds, at most a few batches at a time (none with `logging.upload: false`). */
   flushLogs(): void {
     this.checkSettings();
-    if (!this.stopped && this.connected) {
-      void this.toolUpdater.retryDeferred().catch((e) => this.note("warn", "update", `idle retry skipped: ${e.message}`));
+    if (!this.stopped) {
+      void this.toolUpdater.retryDeferred(this.connected).catch((e) => this.note("warn", "update", `idle retry skipped: ${e.message}`));
     }
     if (!this.settings.config.logging.upload) return;
     for (let i = 0; i < 5 && this.logs.size && this.connected; i++) {

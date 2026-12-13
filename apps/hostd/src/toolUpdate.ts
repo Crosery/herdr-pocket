@@ -92,6 +92,7 @@ export interface ToolUpdateDeps {
   setToolBin: (id: "herdr" | "uniflo", bin: string) => void;
   updateHostd?: (onProgress?: (message: string) => void) => Promise<ToolUpdateItemResult>;
   hostdHandoff?: () => HostdUpdateReceipt | undefined;
+  resumeRollback?: (handoffId: string) => Promise<void>;
   automaticEnabled?: (id: HostToolId) => boolean;
   channel?: () => UpdateChannel;
   busy?: (id: HostToolId) => boolean | Promise<boolean>;
@@ -408,6 +409,7 @@ export class ToolUpdateManager {
   private staged: ToolUpdateGuard["staged"] = {};
   private deferred = new Map<HostToolId, GuardedUpdateMode>();
   private handoff?: { mode?: GuardedUpdateMode; read: ReadHandoff };
+  private startupHandoff?: string;
   private draining?: Promise<void>;
   private activeJob: {
     mode?: GuardedUpdateMode;
@@ -417,6 +419,9 @@ export class ToolUpdateManager {
 
   constructor(deps: ToolUpdateDeps) {
     this.deps = deps;
+    // Only a process born into an active switch can inherit the old watcher's work.
+    const receipt = deps.resumeRollback && deps.hostdHandoff?.();
+    if (receipt?.status === "armed" || receipt?.rollbackPending) this.startupHandoff = receipt.id;
   }
 
   /** A running process is the only positive acknowledgement of a staged binary. */
@@ -429,10 +434,12 @@ export class ToolUpdateManager {
 
   guardState(): ToolUpdateGuard {
     const hostd = this.deps.hostdHandoff?.();
+    const deferred = new Set(this.deferred.keys());
+    if (hostd?.rollbackPending) deferred.add("hostd");
     return {
       autoInstall: this.deps.automaticEnabled?.("hostd") === true,
       staged: { ...this.staged },
-      deferred: [...this.deferred.keys()],
+      deferred: [...deferred],
       ...(hostd ? { hostd } : {}),
     };
   }
@@ -461,13 +468,26 @@ export class ToolUpdateManager {
       }
     }
     // A newly started host has no in-memory job, and can still be rolled back by the watcher.
-    return this.deps.hostdHandoff?.()?.status === "armed";
+    const receipt = this.deps.hostdHandoff?.();
+    return receipt?.status === "armed" || !!receipt?.rollbackPending;
   }
 
   /** The existing daemon maintenance tick calls this only while connected. Never add another polling timer. */
-  retryDeferred(): Promise<void> {
+  retryDeferred(allowInstall = true): Promise<void> {
     if (this.draining) return this.draining;
     if (this.activeJob?.snapshot.running) return Promise.resolve();
+    if (this.startupHandoff) {
+      const receipt = this.deps.hostdHandoff?.();
+      if (receipt?.id === this.startupHandoff && receipt.rollbackPending && receipt.status === "deferred") {
+        this.draining = Promise.resolve().then(async () => {
+          if (!(await this.deps.busy?.("hostd"))) await this.deps.resumeRollback?.(receipt.id);
+        }).finally(() => { this.draining = undefined; });
+        return this.draining;
+      }
+      if (receipt?.id === this.startupHandoff && receipt.status === "armed") return Promise.resolve();
+      this.startupHandoff = undefined;
+    }
+    if (!allowInstall) return Promise.resolve();
     if (!this.handoff && !this.deferred.size) return Promise.resolve();
     if (this.handoffPending() || !this.deferred.size) return Promise.resolve();
     this.draining = this.drainIdle().finally(() => { this.draining = undefined; });

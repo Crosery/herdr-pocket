@@ -2459,6 +2459,8 @@ export interface HostdUpdateReceipt {
   fromVersion: string;
   toVersion: string;
   status: "armed" | "healthy" | "deferred" | "rolled_back" | "failed" | "superseded";
+  /** The old release is selected on disk. A busy replacement must drain before rollback. */
+  rollbackPending?: boolean;
 }
 export interface ToolUpdateGuard {
   /** Effective per-computer policy. A viewer cannot enable this via tools.update. */
