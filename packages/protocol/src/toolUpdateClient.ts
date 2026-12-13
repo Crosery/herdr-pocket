@@ -248,6 +248,13 @@ export async function runToolUpdate(options: ToolUpdateClientOptions): Promise<T
       check();
       const proof = info?.tools?.guard?.hostd;
       if (!proof || proof.id !== ticket) {
+        // An unconfirmed watchdog can withdraw its ticket and restore the previous one.
+        // Only the original release can still answer for this running job. Return to its
+        // single-flight status poll, never to the write or to an unscoped current job.
+        if (snapshot.running && from && version(info?.version) === from) {
+          receipt = undefined;
+          watchReceipt = false;
+        }
         if (watchReceipt) await wait();
         continue;
       }
