@@ -54,11 +54,11 @@ const { applyMemoryPressureCacheTrim, parseMemoryPressureLevel } = await import(
 describe("Issue #51: Linux WebKit2GTK inline video GStreamer pipeline budget & memory-pressure cache eviction", () => {
   test("resolveInlineVideoMaxActive caps Linux WebKit strictly lower than macOS/default", () => {
     assert.equal(
-      resolveInlineVideoMaxActive("Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/605.1.15 (KHTML, like Gecko)"),
+      resolveInlineVideoMaxActive("Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/605.1.15 (KHTML, like Gecko)", "Linux x86_64"),
       INLINE_VIDEO_MAX_ACTIVE_LINUX,
     );
     assert.equal(
-      resolveInlineVideoMaxActive("Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15"),
+      resolveInlineVideoMaxActive("Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15", "MacIntel"),
       INLINE_VIDEO_MAX_ACTIVE_DEFAULT,
     );
     assert.ok(INLINE_VIDEO_MAX_ACTIVE_LINUX <= 4);
