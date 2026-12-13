@@ -106,13 +106,15 @@ function guiDirectory(deps: OsCaptureDeps, dir: string): string[] {
   catch { return []; } // A session can disappear between stat and readdir.
 }
 
-function displaySocket(deps: OsCaptureDeps, path: string): boolean {
+function displaySocket(deps: OsCaptureDeps, path: string): string | undefined {
   // A simulated directory is already the fixture's list of valid sockets.
-  if (deps.readDir) return true;
+  if (deps.readDir) return path;
   try {
     const file = statSync(path);
-    return file.isSocket() && (file.uid === 0 || file.uid === (deps.uid?.() ?? process.getuid?.()));
-  } catch { return false; }
+    if (file.isSocket() && (file.uid === 0 || file.uid === (deps.uid?.() ?? process.getuid?.()))) {
+      return `${path}:${file.dev}:${file.ino}`;
+    }
+  } catch { /* socket went away */ }
 }
 
 function userRuntimeDir(deps: OsCaptureDeps, env: NodeJS.ProcessEnv): string {
@@ -134,6 +136,18 @@ function readableAuthority(deps: OsCaptureDeps, path: string): boolean {
 const LOCAL_X_DISPLAY = /^:\d+(?:\.\d+)?$/;
 const WAYLAND_SOCKET = /^wayland-\d+$/;
 const X11_DIR = '/tmp/.X11-unix';
+
+/** X/Wayland sockets can appear or be replaced while the user bus stays up.
+ * Include only live display sockets, not lock files or unrelated runtime changes. */
+export function linuxDisplayKey(deps: OsCaptureDeps = {}): string | undefined {
+  if ((deps.platform ?? process.platform) !== "linux") return;
+  const env = deps.env ?? process.env;
+  const runtime = userRuntimeDir(deps, env);
+  const sockets = (dir: string, pattern: RegExp) => guiDirectory(deps, dir)
+    .filter(name => pattern.test(name)).map(name => displaySocket(deps, posix.join(dir, name))).filter(Boolean).sort();
+  return JSON.stringify([runtime, env.DISPLAY, env.WAYLAND_DISPLAY, env.XAUTHORITY,
+    sockets(X11_DIR, /^X\d+$/), sockets(runtime, WAYLAND_SOCKET)]);
+}
 
 /** Resolves X11 / Wayland GUI environment (including systemd services and WSLg/WSL2). */
 export function resolveLinuxGuiEnv(deps: OsCaptureDeps = {}): NodeJS.ProcessEnv {
@@ -182,7 +196,7 @@ export function resolveLinuxGuiEnv(deps: OsCaptureDeps = {}): NodeJS.ProcessEnv 
 // the window list's 5 s cache. Socket discovery below is live even on a miss.
 const USER_ENV_REFRESH_MS = 5_000;
 const USER_ENV_TIMEOUT_MS = 1_000; // Bound the optional local bus call below the list-windows RPC deadline.
-const userEnvironments = new WeakMap<NodeJS.ProcessEnv, { runtime: string; at: number; result: Promise<NodeJS.ProcessEnv> }>();
+const userEnvironments = new WeakMap<NodeJS.ProcessEnv, { key?: string; at: number; result: Promise<NodeJS.ProcessEnv> }>();
 
 async function queryUserDisplay(deps: OsCaptureDeps, env: NodeJS.ProcessEnv): Promise<NodeJS.ProcessEnv> {
   const result = await (deps.execBin ?? defaultExecBin)('systemctl', ['--user', 'show-environment'], USER_ENV_TIMEOUT_MS, env);
@@ -209,10 +223,11 @@ export async function withLinuxUserDisplay(deps: OsCaptureDeps = {}): Promise<Os
   const runtime = userRuntimeDir(deps, env);
   if (!env.DBUS_SESSION_BUS_ADDRESS && !exists(posix.join(runtime, 'bus'))) return deps;
   if (!(deps.hasCmd?.('systemctl') ?? defaultHasCmd('systemctl', env))) return deps;
+  const key = linuxDisplayKey(deps);
   let cached = userEnvironments.get(env);
-  if (!cached || cached.runtime !== runtime || performance.now() - cached.at >= USER_ENV_REFRESH_MS) {
+  if (!cached || cached.key !== key || performance.now() - cached.at >= USER_ENV_REFRESH_MS) {
     const result = queryUserDisplay(deps, { ...env, XDG_RUNTIME_DIR: runtime }).catch(() => ({}));
-    cached = { runtime, at: performance.now(), result };
+    cached = { key, at: performance.now(), result };
     userEnvironments.set(env, cached);
   }
   const session = await cached.result;
@@ -2334,6 +2349,17 @@ export class OsCaptureDriver {
   private windowsCache: { at: number; list: RemoteWindowInfo[] } | null = null;
   private displayBoundsCache = new Map<string, { at: number; info: RemoteWindowInfo }>();
   private windowsInflight: Promise<RemoteWindowInfo[]> | null = null;
+  private displayKey?: string;
+
+  private refreshDisplay(): void {
+    const key = linuxDisplayKey(this.deps);
+    if (this.displayKey === key) return;
+    this.displayKey = key;
+    this.windowsInflight = this.windowsCache = null;
+    this.displayBoundsCache.clear();
+    this.lastFrameCache.clear();
+    this.captureInflight.clear();
+  }
   private captureInflight = new Map<string, Promise<CaptureWindowResult | null>>();
   private lastFrameCache = new Map<string, { at: number; frame: CaptureWindowResult | null }>();
   private bridgeCapture = new PersistBridgeSocket();
@@ -2757,14 +2783,16 @@ export class OsCaptureDriver {
   }
 
   async listWindows(): Promise<RemoteWindowInfo[]> {
+    this.refreshDisplay();
     if (this.windowsInflight) return this.windowsInflight;
     const p = this.listWindowsUncached()
       .then((list) => {
+        if (this.windowsInflight !== p) return [];
         this.windowsCache = { at: Date.now(), list };
         return list;
       })
       .finally(() => {
-        this.windowsInflight = null;
+        if (this.windowsInflight === p) this.windowsInflight = null;
       });
     this.windowsInflight = p;
     return p;
@@ -3035,6 +3063,7 @@ export class OsCaptureDriver {
   }
 
   async captureWindow(windowId: string, opts?: CaptureWindowOptions): Promise<CaptureWindowResult | null> {
+    this.refreshDisplay();
     const maxWidth = Math.max(480, Math.min(2560, Math.round(opts?.maxWidth ?? 1600)));
     const quality = Math.max(40, Math.min(92, Math.round(opts?.quality ?? 72)));
     const showCursor = opts?.showCursor ?? true;
@@ -3068,6 +3097,9 @@ export class OsCaptureDriver {
       skipBase64,
     })
       .then((frame) => {
+        // A new desktop may reuse the same window id and capture options.
+        this.refreshDisplay();
+        if (this.captureInflight.get(inflightKey) !== p) return null;
         if (frame && !frame.unchanged) {
           this.lastFrameCache.set(cacheKey, { at: Date.now(), frame });
           if (this.lastFrameCache.size > 32) {
@@ -3080,7 +3112,7 @@ export class OsCaptureDriver {
         return frame;
       })
       .finally(() => {
-        this.captureInflight.delete(inflightKey);
+        if (this.captureInflight.get(inflightKey) === p) this.captureInflight.delete(inflightKey);
       });
     this.captureInflight.set(inflightKey, p);
     const res = await p;
@@ -3597,6 +3629,7 @@ export class OsCaptureDriver {
       await this.promptPermission(input.kind);
       return;
     }
+    this.refreshDisplay();
     const info = await detectActivePortalSession(this.deps);
     const target = await this.resolveTargetWindowSyncOrCached(windowId);
     const bounds = target?.bounds ?? { x: 0, y: 0, width: 1280, height: 800 };

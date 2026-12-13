@@ -28,7 +28,7 @@ import {
   type EgoTaskSpaceEntry,
 } from "./egoSpace.ts";
 import { openEgoPage, type EgoPageReader } from "./egoPage.ts";
-import { OsCaptureDriver, computeCapabilities, withLinuxUserDisplay, type OsCaptureDeps } from "./osCapture.ts";
+import { OsCaptureDriver, computeCapabilities, linuxDisplayKey, withLinuxUserDisplay, type OsCaptureDeps } from "./osCapture.ts";
 import { PortalFileTicketStore, bundleHtmlForRelay, listDirectoryForPortal, mimeForFilename, readChunkForRpc } from "./p2pFiles.ts";
 import {
   PortalHookServer,
@@ -763,7 +763,17 @@ export class PortalManager {
     this.capture.dispose();
   }
 
+  private displayKey?: string;
+  private refreshDisplay(): void {
+    const key = linuxDisplayKey(this.deps.captureDeps);
+    if (key === this.displayKey) return;
+    this.displayKey = key;
+    this.capsCache = this.windowsCache = null;
+    this.capsInFlight = this.windowsInFlight = null;
+  }
+
   async fastCapabilities(): Promise<HostPortalCapabilities> {
+    this.refreshDisplay();
     if (this.capsCache && Date.now() - this.capsCache.at < 60_000) {
       return this.capsCache.value;
     }
@@ -776,6 +786,7 @@ export class PortalManager {
   }
 
   async capabilities(force = false): Promise<HostPortalCapabilities> {
+    this.refreshDisplay();
     if (!force && this.capsCache && Date.now() - this.capsCache.at < 60_000) {
       return this.capsCache.value;
     }
@@ -797,10 +808,12 @@ export class PortalManager {
         ...(inputPermissionNote ? { inputPermissionNote } : {}),
         ...(permNote ? { notes: [...(caps.notes ?? []), permNote] } : {}),
       };
-      // A linger daemon may be pre-login. Do not cache a missing desktop across login.
-      this.capsCache = full.sessionType === "headless" ? null : { value: full, at: Date.now() };
       return full;
-    })().finally(() => {
+    })().then((full) => {
+      // A probe issued before a desktop transition must not populate the new cache.
+      if (this.capsInFlight === job) this.capsCache = { value: full, at: Date.now() };
+      return full;
+    }).finally(() => {
       if (this.capsInFlight === job) this.capsInFlight = null;
     });
     this.capsInFlight = job;
@@ -1243,6 +1256,7 @@ export class PortalManager {
   }
 
   async listWindows(force = false): Promise<RemoteWindowInfo[]> {
+    this.refreshDisplay();
     const WINDOW_LIST_CACHE_TTL_MS = 1_500;
     const now = Date.now();
     if (!force && this.windowsCache && now - this.windowsCache.at < WINDOW_LIST_CACHE_TTL_MS) {
@@ -1252,6 +1266,7 @@ export class PortalManager {
     const req = this.capture
       .listWindows()
       .then((list) => {
+        if (this.windowsInFlight !== req) return [];
         this.windowsCache = { value: list, at: Date.now() };
         return list;
       })

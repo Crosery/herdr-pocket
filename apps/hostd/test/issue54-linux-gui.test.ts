@@ -10,10 +10,10 @@ import { runComputerUseDoctor } from '../src/computerUseRuntime.ts';
 import { PortalManager } from '../src/portal/index.ts';
 
 const runtime = '/run/user/1200';
-const standard = [`${runtime}/gdm/Xauthority`, '/home/fixture/.Xauthority', `${runtime}/Xauthority`, `${runtime}/.mutter-Xwaylandauth.TEST01`];
+const standard = [`${runtime}/gdm/Xauthority`, '/home/user/.Xauthority', `${runtime}/Xauthority`, `${runtime}/.mutter-Xwaylandauth.TEST01`];
 function fixture(paths = standard): OsCaptureDeps {
   return {
-    platform: 'linux', env: { HOME: '/home/fixture' }, uid: () => 1200,
+    platform: 'linux', env: { HOME: '/home/user' }, uid: () => 1200,
     pathExists: p => [runtime, '/tmp/.X11-unix', ...paths].includes(p),
     readDir: dir => dir === '/tmp/.X11-unix' ? ['X0.lock','X3','X0','X10','X2'] : ['.mutter-Xwaylandauth.TEST01','wayland-7.lock'],
     hasCmd: () => false,
