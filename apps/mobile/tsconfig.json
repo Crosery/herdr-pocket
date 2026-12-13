@@ -8,5 +8,6 @@
       "@herdr-pocket/protocol": ["./../../packages/protocol/src/index.ts"]
     }
   },
-  "include": ["**/*.ts", "**/*.tsx", ".expo/types/**/*.ts", "expo-env.d.ts", "../../packages/protocol/src/**/*.ts"]
+  "include": ["**/*.ts", "**/*.tsx", ".expo/types/**/*.ts", "expo-env.d.ts", "../../packages/protocol/src/**/*.ts"],
+  "exclude": ["test/node-builtins.d.ts"]
 }
