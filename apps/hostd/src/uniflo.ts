@@ -25,6 +25,7 @@ import {
   type SubSession,
   type UsageRow,
 } from "@herdr-pocket/protocol";
+import { AntigravityWorkerIdentity } from "./antigravityWorkerIdentity.ts";
 import { cleanTitle, run } from "./util.ts";
 
 /** Subset of Uniflo schema v1 `Session` (crates/uniflo-schema/src/lib.rs). */
@@ -41,6 +42,8 @@ export interface UnifloSession {
   pid?: number;
   parent?: string;
   parent_call?: string;
+  role?: string;
+  agent_role?: string;
   started_at?: number;
   status_since?: number;
   usage?: {
@@ -1835,6 +1838,7 @@ export class UnifloAdapter {
   private parentBySession = new Map<string, string>();
   /** parent session key -> (child session key -> status) for live + periodic subagent counts. */
   private childByParent = new Map<string, Map<string, "idle" | "work">>();
+  private workerIdentities = new AntigravityWorkerIdentity();
   /** Full sub-session records hydrated by `is:sub` + live SSE `session` frames for O(1) in-memory `children()`. */
   private subSessionsByKey = new Map<string, UnifloSession>();
   /** True once `is:sub` has been loaded while live SSE tracking is active. */
@@ -2000,6 +2004,7 @@ export class UnifloAdapter {
     this.subSessionsLoaded = false;
     this.subSessionsTruncated = false;
     this.lastSubRefreshAt = 0;
+    this.workerIdentities.clear();
     this.eventsCache.clear();
     this.eventsInflight.clear();
     this.eventsEpoch.clear();
@@ -3918,6 +3923,7 @@ export class UnifloAdapter {
       key: s.key,
       parent: s.parent ?? parentKey,
       parentCall: s.parent_call,
+      ...(s.role || s.agent_role ? { role: cleanTitle(s.role || s.agent_role) } : {}),
       harness: s.harness,
       title: cleanTitle(s.title),
       preview: s.preview ? s.preview.replace(/<\/?[\w-]+[^>]*>/g, " ").replace(/\s+/g, " ").trim().slice(0, 300) || undefined : undefined,
@@ -3934,6 +3940,13 @@ export class UnifloAdapter {
 
   /** Direct children of a session, newest first. */
   async children(parentKey: string): Promise<SubSession[]> {
+    const convert = (rows: UnifloSession[]) => this.workerIdentities.enrich(parentKey,
+      rows.filter(s => !s.parent || s.parent === parentKey).slice(0, CHILDREN_RESULT_LIMIT).map(s => this.toSubSession(s, parentKey)),
+      path => this.get(path), async () => {
+        if (!["127.0.0.1", "localhost", "[::1]"].includes(new URL(this.base).hostname)) return;
+        const source = await this.sessionSourcePath(parentKey);
+        return source ? resolveTranscriptPath(source) : undefined;
+      });
     if (this.live && this.subSessionsLoaded && !this.subSessionsTruncated && this.lastSubRefreshAt > 0) {
       const direct = this.childByParent.get(parentKey);
       if (!direct || direct.size === 0) return [];
@@ -3943,11 +3956,11 @@ export class UnifloAdapter {
         if (sub) rows.push(sub);
       }
       rows.sort((a, b) => b.updated_at - a.updated_at);
-      return rows.slice(0, CHILDREN_RESULT_LIMIT).map((s) => this.toSubSession(s, parentKey));
+      return convert(rows);
     }
     const q = new URLSearchParams({ q: `parent:${parentKey}`, limit: String(CHILDREN_RESULT_LIMIT) });
     const list = (await this.get(`/v1/sessions?${q}`)) as UnifloSession[];
-    return list.map((s) => this.toSubSession(s, parentKey));
+    return convert(list);
   }
 
   /** True when `key` is `root` or a descendant of it (walks up at most 8 parents). */
