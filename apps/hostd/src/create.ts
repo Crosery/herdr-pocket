@@ -7,7 +7,7 @@ import { HERDR_COMMANDS, type HerdrCommand, type HerdrDoc, type LaunchOption, ty
 import type { AppNames, AppTerminalMeta, HcTerminal } from "./hc.ts";
 import { IS_WINDOWS, onPath, programName, windowsBins } from "./platform.ts";
 import { base, run } from "./util.ts";
-import { agentPtyArgv } from "./agentPty.ts";
+import { interactiveAgentPtyArgv } from "./agentPty.ts";
 
 /**
  * Programs the phone may start. The phone picks an id, never a command line,
@@ -783,7 +783,7 @@ export class HerdrApp {
   }> {
     const args: Record<string, unknown> = {};
     if (o.argv.length) {
-      const launch = agentPtyArgv(o.argv);
+      const launch = interactiveAgentPtyArgv(o.argv);
       args.argv = this.execWrapper ? [this.execWrapper, ...launch] : launch;
     }
     if (o.task) args.task = o.task;

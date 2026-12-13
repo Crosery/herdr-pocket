@@ -5672,7 +5672,7 @@ export class Host {
             return this.hc.terminals.get(r.terminal);
           },
           screen: async () => (await this.hc.read(r.terminal, 0)).text,
-          type: (text) => this.hc.send(r.terminal, text, true, { harness: launcher.id }),
+          type: (text, target) => this.hc.send(r.terminal, text, true, { harness: launcher.id }, target),
           now: () => Date.now(),
           sleep: (ms) => new Promise((res) => setTimeout(res, ms)),
         },
