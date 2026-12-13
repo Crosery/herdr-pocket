@@ -538,6 +538,10 @@ export function pongDeadlineVerdict(i: PongDeadlineInput): "alive" | "recheck" |
 // simultaneous native probe count at most 32 per client, even on reconnect.
 const REMOTE_DIRECT_CONCURRENCY = 4;
 const REMOTE_DIRECT_BACKLOG = 64;
+// Give the remote peer a chance to release the previous transport. The relay
+// watchdog will spend at most one pool width per tick promoting active streams.
+const REMOTE_CLOSE_RETRY_MS = 3_000;
+const REMOTE_STABLE_CLOSE_RESET_MS = 30_000;
 
 class SocketClient {
   private dialPool = new DirectDialPool(REMOTE_DIRECT_CONCURRENCY, REMOTE_DIRECT_BACKLOG);
@@ -827,6 +831,22 @@ class SocketClient {
       return;
     }
     if (now - this.lastPing >= HEARTBEAT_MS) this.ping(PONG_TIMEOUT_MS, "pong timeout");
+    if (this.welcomed && this.subs.size) this.retrySubscribedDirect(now);
+  }
+
+  /** A quiet connection may receive no more presence events after fallback. Use
+   * the existing watchdog, not one timer per host or a forced network wake. */
+  private retrySubscribedDirect(now: number): void {
+    const localId = localHostIdStore.get();
+    let remaining = REMOTE_DIRECT_CONCURRENCY;
+    for (const { to, via } of this.subs.values()) {
+      if (via || to === localId || this.relayOnlineByHost.get(to) !== true || this.direct.get(to)?.open) continue;
+      const state = this.directTry.get(to);
+      if (state && (state.busy || now < state.next)) continue;
+      // tryDirect marks the host busy synchronously, coalescing all its streams.
+      void this.tryDirect(to, false);
+      if (--remaining === 0) break;
+    }
   }
 
   /** The app or the network came back: reconnect now, or prove an open link with a ping. */
@@ -1956,8 +1976,8 @@ class SocketClient {
     } else {
       logger.info("link", `direct link closed (${link.to}), using relay`);
       if (t) {
-        if (link.connectedDurationMs > 30_000) t.stallEvictions = 0;
-        if (t.next !== Infinity) t.next = Date.now() + 3_000;
+        if (link.connectedDurationMs > REMOTE_STABLE_CLOSE_RESET_MS) t.stallEvictions = 0;
+        if (t.next !== Infinity) t.next = Date.now() + REMOTE_CLOSE_RETRY_MS;
       }
     }
     for (const s of this.subs.values()) {

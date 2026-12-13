@@ -1029,10 +1029,16 @@ interface ActivePeer {
   bulkLane?: BulkLane;
   lastActiveAt: number;
   closed: boolean;
-  cleanup: (reason?: string) => void;
+  cleanup: (reason?: string, graceful?: boolean) => void;
 }
 
+// Match the existing per-viewer limit and allow a reset exchange plus one
+// retransmission. A lost reset must not pin a closed peer indefinitely.
+const MAX_WEBRTC_PEERS_PER_DEVICE = 8;
+const CHANNEL_CLOSE_BUDGET_MS = HP_SCTP_RTO_INITIAL_S * 1_000 * 3;
+
 export class WebRtcDirectServer {
+  private draining = new Set<() => void>();
   private opts: WebRtcDirectServerOptions;
   private peers = new Map<string, ActivePeer>();
   private seq = 0;
@@ -1170,7 +1176,7 @@ export class WebRtcDirectServer {
     let openedEmitted = false;
     let closedEmitted = false;
 
-    const cleanup = (reason?: string) => {
+    const cleanup = (reason?: string, graceful = false) => {
       if (active.closed) return;
       active.closed = true;
       active.bulkLane?.close();
@@ -1183,13 +1189,17 @@ export class WebRtcDirectServer {
         const pair = summarizeSelectedPair();
         this.opts.log?.("info", "direct", `webrtc peer closed ${deviceId} (${peerId}): ${reason}`, pair);
       }
-      void pc.close().catch(() => {});
+      if (graceful && !this.stopped && active.rpcDc?.readyState === "open") {
+        this.drainControlChannel(pc, active.rpcDc);
+      } else {
+        void pc.close().catch(() => {});
+      }
     };
     active.cleanup = cleanup;
 
     // Limit total concurrent WebRTC peers per device (cap 8).
     const sameDev = [...this.peers.values()].filter((p) => p.deviceId === deviceId && !p.closed);
-    while (sameDev.length >= 8) {
+    while (sameDev.length >= MAX_WEBRTC_PEERS_PER_DEVICE) {
       const oldest = sameDev.shift();
       oldest?.cleanup("replaced");
     }
@@ -1209,6 +1219,7 @@ export class WebRtcDirectServer {
     });
 
     pc.onDataChannel.subscribe((dc) => {
+      if (active.closed) return;
       touch();
       enableWeriftSctpPipelining(pc, (msg) => this.opts.log?.("warn", "webrtc", msg));
       if (
@@ -1574,16 +1585,7 @@ export class WebRtcDirectServer {
           if (targetDc === active.rpcDc) onDone();
         }
       },
-      close: () => {
-        for (const ch of [active.rpcDc, active.fastDc, active.bulkDc]) {
-          try {
-            ch?.close();
-          } catch {
-            // ignore
-          }
-        }
-        onDone();
-      },
+      close: () => active.cleanup("peer requested close", true),
       bufferedBytes: () =>
         bulkLane.bytes + Math.max(
           active.rpcDc && active.rpcDc.readyState === "open" ? active.rpcDc.bufferedAmount : 0,
@@ -1663,6 +1665,7 @@ export class WebRtcDirectServer {
     }
 
     dc.onMessage.subscribe((msg) => {
+      if (active.closed) return;
       touch();
       const raw = typeof msg === "string" ? msg : msg.toString("utf8");
       let frame: Record<string, unknown>;
@@ -1884,8 +1887,26 @@ export class WebRtcDirectServer {
     });
   }
 
+  /** werift emits `closing` before sending the SCTP reset. Closing the PC in
+   * that callback leaves the browser with a silent stall instead of onclose. */
+  private drainControlChannel(pc: RTCPeerConnection, dc: RTCDataChannel): void {
+    if (this.draining.size >= MAX_WEBRTC_PEERS_PER_DEVICE) this.draining.values().next().value?.();
+    const finish = () => {
+      if (!this.draining.delete(finish)) return;
+      clearTimeout(timer);
+      sub.unSubscribe();
+      void pc.close().catch(() => {});
+    };
+    const sub = dc.stateChanged.subscribe(state => { if (state === "closed") finish(); });
+    const timer = setTimeout(finish, CHANNEL_CLOSE_BUDGET_MS);
+    timer.unref?.();
+    this.draining.add(finish);
+    try { dc.close(); } catch { finish(); }
+  }
+
   stop(): void {
     this.stopped = true;
+    for (const finish of this.draining) finish();
     clearInterval(this.sweeper);
     for (const p of [...this.peers.values()]) {
       p.cleanup("server stopped");
