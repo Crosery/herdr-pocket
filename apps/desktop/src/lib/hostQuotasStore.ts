@@ -338,6 +338,9 @@ export function setHostQuotasSnapshot(
   hostName?: string,
 ): void {
   if (!hostId) return;
+  // An external snapshot (including logout) supersedes every outstanding poll.
+  inflightByKey.delete(hostId);
+  inflightByKey.delete(`${hostId}\u0000force`);
   if (result === null) {
     if (!entriesByHostId.delete(hostId)) return;
     notifyHostListeners(hostId);
@@ -406,8 +409,9 @@ export function fetchHostQuotas(
   if (!hostId) return Promise.resolve(null);
   const forceRefresh = Boolean(opts?.forceRefresh);
   const flightKey = forceRefresh ? `${hostId}\u0000force` : hostId;
-  const existing = inflightByKey.get(flightKey);
+  const existing = inflightByKey.get(`${hostId}\u0000force`) ?? inflightByKey.get(flightKey);
   if (existing) return existing;
+  if (forceRefresh) inflightByKey.delete(hostId);
 
   const prev = entriesByHostId.get(hostId);
   writeHostEntry(hostId, {
@@ -434,6 +438,7 @@ export function fetchHostQuotas(
       ),
     )
     .then((res) => {
+      if (inflightByKey.get(flightKey) !== promise) return null;
       const normalized: HostQuotasResult = {
         quotas: Array.isArray(res?.quotas) ? res.quotas : [],
         accounts: Array.isArray(res?.accounts) ? res.accounts : [],
@@ -447,9 +452,14 @@ export function fetchHostQuotas(
       return normalized;
     })
     .catch(() => {
+      if (inflightByKey.get(flightKey) !== promise) return null;
       const cur = entriesByHostId.get(hostId);
       if (cur && cur.loading) {
-        writeHostEntry(hostId, { ...cur, loading: false });
+        writeHostEntry(hostId, {
+          ...cur, loading: false,
+          quotas: cur.quotas.map(bar => ({ ...bar, stale: true })),
+          accounts: cur.accounts.map(account => ({ ...account, stale: true })),
+        });
       }
       return null;
     })

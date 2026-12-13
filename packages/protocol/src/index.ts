@@ -2730,6 +2730,8 @@ export interface AgentUsageModelRow {
 }
 
 export interface AgentQuotaBar {
+  /** Last known values retained after a transient refresh failure. */
+  stale?: boolean;
   provider: string;
   account?: string;
   label: string;
@@ -2750,6 +2752,8 @@ export type HostSubscriptionAccountStatus =
   | "error";
 
 export interface HostSubscriptionAccount {
+  /** Last known values retained after a transient refresh failure. */
+  stale?: boolean;
   id: string;
   provider: string;
   source: string;
@@ -3433,7 +3437,7 @@ export interface ProviderPatch {
   baseUrl?: string;
   auth?: ModelAuth | null;
   apiKey?: string | null;
-  /** Remove a provider a phone added (a server one can only be reset). */
+  /** Remove or hide a provider. Send models: [] explicitly to remove the last active provider. */
   remove?: boolean;
   /** Reset a server-defined provider back to the server's settings without touching other config. */
   reset?: boolean;

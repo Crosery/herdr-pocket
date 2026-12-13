@@ -1,0 +1,35 @@
+import assert from 'node:assert/strict';
+import { mkdtempSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import test from 'node:test';
+import { ConfigError, ConfigStore, Sealer } from '../src/assistant/configstore.ts';
+import { Store } from '../src/store.ts';
+
+test('server provider deletion survives reopen, disappears from primary and fallback routes, reset restores defaults', t => {
+  const home = mkdtempSync(join(tmpdir(), 'pocket-providers-'));
+  const db = join(home, 'test.db');
+  let store = new Store(db);
+  t.after(() => { store.close(); rmSync(home,{recursive:true,force:true}); });
+  const config = () => new ConfigStore(store, new Sealer(join(home, 'test.key')), {targets:['alpha','beta'].map(provider => ({provider, model:'model', protocol:'openai' as const, baseUrl:'https://api.example.com', auth:'none' as const}))});
+  let c = config();
+  c.apply({rev:0, providers:[{id:'alpha',label:'override'}]},'phone');
+  c.apply({rev:1, providers:[{id:'alpha',remove:true}]},'phone');
+  store.close(); store = new Store(db); c = config();
+  assert.deepEqual(c.effective().view.providers.map(p => p.id), ['beta']);
+  assert.deepEqual(c.effective().view.models.map(m => m.provider), ['beta']);
+  c.apply({rev:2, models:[{provider:'beta',model:'b'}]},'phone');
+  assert.deepEqual(c.effective().targets.map(p => p.provider), ['beta']);
+  assert.ok(!c.effective().fallbackTargets?.some(p=>p.provider==='alpha'));
+  assert.throws(() => c.apply({rev:3,models:[{provider:'alpha',model:'a'}]},'phone'), ConfigError);
+  assert.throws(() => c.apply({rev:3,providers:[{id:'beta',remove:true}]},'phone'), ConfigError);
+  c.apply({rev:3,providers:[{id:'beta',remove:true}],models:[]},'phone');
+  assert.deepEqual(c.effective().view.providers, []);
+  assert.deepEqual(c.effective().targets, []);
+  assert.ok(!c.effective().fallbackTargets?.length);
+  c.apply({rev:4,providers:[{id:'alpha',reset:true}]},'phone');
+  assert.deepEqual(c.effective().targets.map(t=>t.provider), ['alpha']);
+  assert.notEqual(c.effective().view.providers[0]?.label, 'override');
+  c.apply({rev:5,reset:true},'phone');
+  assert.deepEqual(c.effective().targets.map(t=>t.provider), ['alpha','beta']);
+});
