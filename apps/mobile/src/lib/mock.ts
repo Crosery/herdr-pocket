@@ -5,6 +5,10 @@
 import {
   livePeer,
   matchesSwitchTarget,
+  OMP_MODEL_ROLES,
+  type OmpModelRole,
+  normalizeSwitchHarness,
+  stripModelEffortSuffix,
   type ModelSwitchTarget,
   PUT_LIMITS,
   agentKey,
@@ -859,6 +863,7 @@ export function mockLink(): Link {
       latest: { hc: "0.7.0", uniflo: "1.3.0", hostd: "0.2.25", checkedAt: now() - 12 * MIN },
     },
   };
+  const modelRoles = new Map<string, Record<string, string>>();
   const demoToolJobs: Record<string, ToolUpdateJobSnapshot> = {};
   const firstMacAgent = agents.find((a) => a.deviceId === HOST_A);
   const demoPortals: PortalItem[] = [
@@ -931,7 +936,7 @@ export function mockLink(): Link {
   return {
     async call(_to: string, method: RpcMethod, params: unknown) {
       await new Promise((r) => setTimeout(r, 180));
-      const p = (params ?? {}) as { agent?: string; sub?: string; text?: string; keys?: string[]; before?: string; limit?: number; lite?: boolean; space?: string; spaceName?: string; spaceId?: string; folder?: string; launcher?: string; task?: string; modelId?: string; thinkingLevel?: string; target?: ModelSwitchTarget; question?: string };
+      const p = (params ?? {}) as { agent?: string; sub?: string; text?: string; keys?: string[]; before?: string; limit?: number; lite?: boolean; space?: string; spaceName?: string; spaceId?: string; folder?: string; launcher?: string; task?: string; modelId?: string; thinkingLevel?: string; roleSlot?: OmpModelRole; target?: ModelSwitchTarget; question?: string };
       switch (method) {
         case "agents.list":
           return { agents };
@@ -1323,7 +1328,8 @@ export function mockLink(): Link {
           return {
             harness: a?.harness ?? "claude-code",
             currentModel: cur,
-            currentThinking: "high",
+            currentThinking: a?.thinkingLevel ?? "high",
+            ...(a && modelRoles.has(a.key) ? { modelRoles: { ...modelRoles.get(a.key) } } : {}),
             thinkingLevels: ["low", "medium", "high", "xhigh", "max"],
             canSwitchThinking: !a?.isShell,
             canSwitch: !a?.isShell,
@@ -1334,20 +1340,24 @@ export function mockLink(): Link {
         case "agent.setModel": {
           const a = agents.find(x => x.key === p.agent);
           if (p.target && (!a || !matchesSwitchTarget(p.target, a))) throw new Error("会话已更换");
-          if (a && canonicalUnifloHarnessId(a.harness) === "codex") {
-            const currentModel = p.modelId ?? a.model ?? demoCodexModels()[0]!.id;
-            const levels = resolveThinkingLevelsForModel({ harness: a.harness, models: demoCodexModels(), currentModel });
-            const currentThinking = p.thinkingLevel ?? (p.modelId ? "high" : a.thinkingLevel);
-            if (currentThinking && !levels.includes(currentThinking)) throw new Error("该模型不支持所选思考等级");
+          if (!a || a.isShell || a.exitedToShell) throw new Error("当前会话不支持切换模型");
+          const harness = normalizeSwitchHarness(a.harness);
+          if (p.roleSlot) {
+            if (harness !== "omp" || !OMP_MODEL_ROLES.includes(p.roleSlot) || !p.modelId) throw new Error("无效角色模型");
+            const roles = { ...modelRoles.get(a.key), [p.roleSlot]: p.thinkingLevel ? `${stripModelEffortSuffix(p.modelId)}:${p.thinkingLevel}` : p.modelId };
+            modelRoles.set(a.key, roles);
+            return { ok: true, application: "configured", modelRoles: { ...roles } };
+          }
+          const codex = harness === "codex";
+          const currentModel = p.modelId ?? a.model ?? (codex ? demoCodexModels()[0]!.id : "claude-opus-5-5");
+          const currentThinking = p.thinkingLevel ?? (codex && currentModel !== a.model ? "high" : a.thinkingLevel ?? "high");
+          const levels = codex ? resolveThinkingLevelsForModel({ harness: a.harness, models: demoCodexModels(), currentModel }) : ["low", "medium", "high", "xhigh", "max"];
+          if (!levels.includes(currentThinking)) throw new Error("该模型不支持所选思考等级");
+          if (a.model !== currentModel || a.thinkingLevel !== currentThinking) {
             agents = agents.map(item => item === a ? { ...item, model: currentModel, thinkingLevel: currentThinking } : item);
             publish();
-            return { ok: true, application: "observed", currentModel, currentThinking };
           }
-          return {
-            ok: true,
-            ...(typeof p.modelId === "string" ? { currentModel: p.modelId } : {}),
-            ...(typeof p.thinkingLevel === "string" ? { currentThinking: p.thinkingLevel } : {}),
-          };
+          return { ok: true, application: "observed", currentModel, currentThinking };
         }
         case "agent.btw": {
           const a = agents.find((x) => x.key === p.agent);

@@ -40,6 +40,7 @@ import {
   applyRows,
   buildHarnessSwitchCommands,
   formatEffortLabel,
+  isModelSelectionCurrent,
   isModelSwitchConfirmed,
   codexSwitchTarget,
   matchesSwitchTarget,
@@ -3612,6 +3613,13 @@ export const AgentDetailPanel = memo(function AgentDetailPanel({
 
   const runModelOrThinkingSwitch = useCallback(
     async (opts: { modelId?: string; thinkingLevel?: string }) => {
+      if (!pendingSwitch && isModelSelectionCurrent(opts, {
+        currentModel: modelMeta.currentModel || agent.model,
+        currentThinking: modelMeta.currentThinking || agent.thinkingLevel,
+      })) return;
+      if (pendingSwitch && !pendingSwitch.failure && isModelSelectionCurrent(opts, {
+        currentModel: pendingSwitch.modelId, currentThinking: pendingSwitch.thinkingLevel,
+      })) return;
       const modelId = opts.modelId?.trim() || undefined;
       const thinkingLevel = opts.thinkingLevel?.trim().toLowerCase() || undefined;
       if (!modelId && !thinkingLevel) return;
@@ -3624,9 +3632,13 @@ export const AgentDetailPanel = memo(function AgentDetailPanel({
 
       const plan = buildHarnessSwitchCommands(agent.harness, { modelId, thinkingLevel });
       const codex = normalizeSwitchHarness(agent.harness) === "codex";
-      if (isTurnBusy || (codex && (thinkingLevel || pendingSwitch))) {
+      if (isTurnBusy) {
+        schedulePendingModelSwitch(agent, { modelId, thinkingLevel, label: labelDesc }, modelMeta);
+        return;
+      }
+      if (codex && (thinkingLevel || pendingSwitch)) {
         const queued = schedulePendingModelSwitch(agent, { modelId, thinkingLevel, label: labelDesc }, modelMeta);
-        if (queued && !isTurnBusy) drainAgentQueueIfReady(agent);
+        if (queued) drainAgentQueueIfReady(agent);
         if (!queued && thinkingLevel === "persistent") toast("待切换的模型不支持持续模式", true);
         return;
       }
@@ -3649,7 +3661,7 @@ export const AgentDetailPanel = memo(function AgentDetailPanel({
           ...(thinkingLevel ? { thinkingLevel } : {}),
         });
         if (seq !== modelSwitchSeq.current) return;
-        if (codex && !isModelSwitchConfirmed({ modelId: modelId ?? modelMeta.currentModel, thinkingLevel }, res)) {
+        if (!isModelSwitchConfirmed({ modelId: modelId ?? (codex ? modelMeta.currentModel : undefined), thinkingLevel }, res)) {
           modelMeta.refresh();
           toast("已提交，等待终端确认");
           return;
@@ -3708,10 +3720,7 @@ export const AgentDetailPanel = memo(function AgentDetailPanel({
   const applyRoleModelSwitch = useCallback(
     async (slot: OmpModelRole, modelId: string) => {
       const clean = modelId.trim();
-      if (!clean) return;
-      applyModelMetaOverride({
-        modelRoles: { ...(modelMeta.modelRoles ?? {}), [slot]: clean },
-      });
+      if (!clean || modelMeta.modelRoles?.[slot] === clean) return;
       try {
         const res = await updateAgentRoleModel(agent, slot, clean);
         if (res.modelRoles) {

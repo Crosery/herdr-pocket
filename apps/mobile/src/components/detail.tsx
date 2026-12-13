@@ -22,6 +22,7 @@ import {
   fmtPctClean,
   formatOutputRate,
   formatEffortLabel,
+  isModelSelectionCurrent,
   isModelSwitchConfirmed,
   codexSwitchTarget,
   matchesSwitchTarget,
@@ -2301,6 +2302,14 @@ export function Composer({
     const cleanModel = opts.modelId?.trim();
     const cleanThinking = opts.thinkingLevel?.trim().toLowerCase();
     if (!cleanModel && !cleanThinking) return;
+    if ((!pendingSwitch && isModelSelectionCurrent(opts, {
+      currentModel: effectiveCurrentModel, currentThinking: effectiveCurrentThinking,
+    })) || (pendingSwitch && !pendingSwitch.failure && isModelSelectionCurrent(opts, {
+      currentModel: pendingSwitch.modelId, currentThinking: pendingSwitch.thinkingLevel,
+    }))) {
+      setModelOpen(false);
+      return;
+    }
     const prevGuard = modelSwitchGuardRef.current;
     const prevModelData = modelData;
     const previousModel = effectiveCurrentModel;
@@ -2326,7 +2335,7 @@ export function Composer({
         ...(cleanModel ? { modelId: cleanModel } : {}),
         ...(cleanThinking ? { thinkingLevel: cleanThinking } : {}),
         label: desc,
-      }, { models: modelData?.models, currentModel: effectiveCurrentModel });
+      }, { models: modelData?.models, currentModel: effectiveCurrentModel, currentThinking: effectiveCurrentThinking });
       if (queued && !busy) runDrainTick();
       if (!queued && cleanThinking === "persistent") setToast("待切换的模型不支持持续模式");
       return;
@@ -2346,7 +2355,6 @@ export function Composer({
     };
     // A CLI picker can remain open, reject a choice or repaint late. Keep the
     // previous observed model visible until this exact request is confirmed.
-    if (!isCodex) setModelSwitchGuard(optimisticGuard);
     void call(agent.deviceId, "agent.setModel", {
       agent: agent.key,
       target: codexSwitchTarget(agent),
@@ -2355,7 +2363,7 @@ export function Composer({
     })
       .then((res) => {
         if (draftKeyRef.current !== reqAgentKey || modelSwitchSeqRef.current !== switchSeq) return;
-        if (isCodex && !isModelSwitchConfirmed({ modelId: resolvedRequestedModel ?? previousModel, thinkingLevel: cleanThinking }, res)) {
+        if (!isModelSwitchConfirmed({ modelId: resolvedRequestedModel ?? (isCodex ? previousModel : undefined), thinkingLevel: cleanThinking }, res)) {
           setToast("已提交，等待终端确认");
           void loadModelsRef.current().then(data => {
             if (modelSwitchSeqRef.current === switchSeq) commitFetchedModelDataRef.current(data, reqAgentKey);
@@ -2428,15 +2436,8 @@ export function Composer({
 
   function applyRoleModelChoice(slot: OmpModelRole, modelId: string) {
     const clean = modelId.trim();
-    if (!clean) return;
+    if (!clean || (modelData ?? fallbackModelData).modelRoles?.[slot] === clean) return;
     Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Light).catch(() => undefined);
-    setModelData((cur) => {
-      const base = cur ?? fallbackModelData;
-      return {
-        ...base,
-        modelRoles: { ...(base.modelRoles ?? {}), [slot]: clean },
-      };
-    });
     setEditingRole(null);
     setModelFilter("");
     void call(agent.deviceId, "agent.setModel", {

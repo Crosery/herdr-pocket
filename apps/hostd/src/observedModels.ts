@@ -1,4 +1,5 @@
-import { normalizeSwitchHarness, sameModelId, stripModelEffortSuffix, type Agent } from "@herdr-pocket/protocol";
+import { setTimeout as wait } from "node:timers/promises";
+import { isModelSelectionCurrent, normalizeSwitchHarness, sameModelId, stripModelEffortSuffix, type Agent } from "@herdr-pocket/protocol";
 
 export const binding = (a: Agent) =>
   JSON.stringify([a.key, a.harness, a.programPid, a.sessionKey, a.sessionClearedAt, a.isShell, a.exitedToShell]);
@@ -129,6 +130,23 @@ export function reconcilePostSwitchObservedModel(opts: {
     ...(currentModel ? { currentModel } : {}),
     ...(currentThinking ? { currentThinking } : {}),
   };
+}
+
+// A submit can precede several terminal paints. Bound retries independently of the
+// request clock and never combine partial fields from different observations.
+const MODEL_REPAINT_ATTEMPTS = 5;
+const MODEL_REPAINT_MS = 40; // Match the Codex footer sampling cadence.
+export async function readSwitchReceipt(
+  request: { modelId?: string; thinkingLevel?: string },
+  read: () => Promise<Selection>,
+  pause: () => Promise<void> = () => wait(MODEL_REPAINT_MS),
+): Promise<Selection | undefined> {
+  for (let attempt = 0; attempt < MODEL_REPAINT_ATTEMPTS; attempt++) {
+    if (attempt) await pause();
+    const sample = await read();
+    if (isModelSelectionCurrent(request, sample)) return sample;
+  }
+  return undefined;
 }
 
 /** Raw session metadata is the baseline. Only observations, never requested commands, override it. */

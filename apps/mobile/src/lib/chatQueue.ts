@@ -8,11 +8,12 @@ import { AppState } from "react-native";
 import { create } from "zustand";
 import { createJSONStorage, persist } from "zustand/middleware";
 import {
-  buildHarnessSwitchCommands,
+  runQueuedHarnessSwitch,
   canonicalUnifloHarnessId,
   classifySlashAction,
   isStaleWorkingAfterTurnEnd,
   parseModelSwitchText,
+  isModelSelectionCurrent,
   mergeQueuedModelSwitch,
   codexSwitchTarget,
   matchesSwitchTarget,
@@ -453,7 +454,7 @@ function isPendingSwitchStaleForAgent(
 }
 
 export function scheduleMobilePendingSwitch(
-  agent: Pick<Agent, "key" | "deviceId" | "harness"> & Partial<Pick<Agent, "model" | "isShell" | "exitedToShell" | "programPid" | "sessionKey" | "sessionClearedAt">>,
+  agent: Pick<Agent, "key" | "deviceId" | "harness"> & Partial<Pick<Agent, "model" | "thinkingLevel" | "isShell" | "exitedToShell" | "programPid" | "sessionKey" | "sessionClearedAt">>,
   patch: { modelId?: string; thinkingLevel?: string; label?: string },
   catalog?: ResolveThinkingLevelsInput,
 ): MobilePendingSwitch | null {
@@ -468,6 +469,11 @@ export function scheduleMobilePendingSwitch(
   const rawPrev = store.pendingSwitchByAgent[agent.key];
   const prev = rawPrev && isSameHarness(rawPrev.harness, agent.harness) &&
       (!rawPrev.target || matchesSwitchTarget(rawPrev.target, agent)) ? rawPrev : undefined;
+  if (!prev && isModelSelectionCurrent({ modelId, thinkingLevel }, {
+    currentModel: catalog?.currentModel ?? agent.model, currentThinking: catalog?.currentThinking ?? agent.thinkingLevel,
+  })) return null;
+  if (prev && !prev.failure && prev.deviceId === agent.deviceId &&
+      isModelSelectionCurrent({ modelId, thinkingLevel }, { currentModel: prev.modelId, currentThinking: prev.thinkingLevel })) return prev;
   const merged = mergeQueuedModelSwitch(prev, { modelId, thinkingLevel, label: patch.label }, {
     ...catalog, harness: agent.harness, currentModel: catalog?.currentModel ?? agent.model,
   });
@@ -514,33 +520,36 @@ async function deliverMobilePendingSwitch(
     else store.clearPendingSwitch(sw.agentKey);
     return;
   }
-  if (isPendingSwitchStaleForAgent(sw, resolveLiveAgent())) {
-    return;
-  }
-  try {
-    await call(sw.deviceId, "agent.setModel", {
-      agent: sw.agentKey,
-      ...(sw.modelId ? { modelId: sw.modelId } : {}),
-      ...(sw.thinkingLevel ? { thinkingLevel: sw.thinkingLevel } : {}),
-    });
-  } catch (e: unknown) {
-    const err = e as { code?: string; message?: string };
-    const liveAgent = resolveLiveAgent();
-    const canFallbackToTerminal =
-      err?.code === "unsupported" &&
-      !liveAgent?.isShell &&
-      !liveAgent?.exitedToShell &&
-      !isPendingSwitchStaleForAgent(sw, liveAgent);
-    if (canFallbackToTerminal) {
-      const plan = buildHarnessSwitchCommands(sw.harness, {
-        modelId: sw.modelId,
-        thinkingLevel: sw.thinkingLevel,
-      });
-      for (const cmd of plan.commands) {
-        if (isPendingSwitchStaleForAgent(sw, resolveLiveAgent())) break;
-        await call(sw.deviceId, "terminal.send", { agent: sw.agentKey, text: cmd, enter: true }).catch(() => undefined);
-      }
+  const key = sw.agentKey;
+  const store = useMobileQueue.getState();
+  const tracked = store.pendingSwitchByAgent[key] === sw;
+  if (!tracked && store.pendingSwitchByAgent[key]) return;
+  const update = (item: MobilePendingSwitch) => {
+    store.setPendingSwitch(item);
+  };
+  const active = { ...sw, applying: true };
+  if (tracked) update(active);
+  const recipient = resolveLiveAgent();
+  const checkRecipient = () => {
+    const live = resolveLiveAgent();
+    if (!live || live.deviceId !== sw.deviceId || isPendingSwitchStaleForAgent(sw, live) ||
+        live.sessionKey !== recipient?.sessionKey || live.programPid !== recipient?.programPid ||
+        live.sessionClearedAt !== recipient?.sessionClearedAt || (tracked && useMobileQueue.getState().pendingSwitchByAgent[key] !== active)) {
+      throw new Error("会话已更换");
     }
+  };
+  let failure: string | undefined;
+  try {
+    checkRecipient();
+    failure = await runQueuedHarnessSwitch(sw,
+      params => call(sw.deviceId, "agent.setModel", params),
+      async text => { checkRecipient(); await call(sw.deviceId, "terminal.send", { agent: key, text, enter: true }); },
+      async () => { checkRecipient(); return call(sw.deviceId, "agent.models", { agent: key }); });
+    checkRecipient();
+  } catch (error) { failure = (error as Error)?.message || "切换失败"; }
+  if (tracked && useMobileQueue.getState().pendingSwitchByAgent[key] === active) {
+    if (failure) update({ ...sw, failure });
+    else store.clearPendingSwitch(key);
   }
 }
 
@@ -782,7 +791,6 @@ export function runDrainTick(): void {
     if (track?.idleSince && now - track.idleSince < IDLE_DEBOUNCE_MS) continue;
     if (now - (track?.lastDispatchedAt ?? 0) < DRAIN_COOLDOWN_MS) continue;
 
-    if (!sw.target) useMobileQueue.getState().clearPendingSwitch(key);
     inFlight.add(key);
     dispatchState.set(key, { lastDispatchedAt: now, sawWorking: false });
     void deliverMobilePendingSwitch(sw, agent).finally(() => {

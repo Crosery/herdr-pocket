@@ -2331,6 +2331,13 @@ export interface SwitchTransport {
   agyCatalog?: AgentModelOption[];
 }
 
+export function validateModelSelection(opts: { modelId?: string; thinkingLevel?: string; roleSlot?: OmpModelRole }) {
+  for (const value of [opts.modelId, opts.thinkingLevel]) {
+    if (value !== undefined && (typeof value !== "string" || value.length > 512 || /[\x00-\x1f\x7f]/.test(value))) throw new Error("无效模型或思考等级");
+  }
+  if (opts.roleSlot && !OMP_MODEL_ROLES.includes(opts.roleSlot)) throw new Error("未知角色槽");
+}
+
 /** Switches an active agent's model, thinking effort, or OMP role slot across all supported harnesses. */
 export async function setAgentModelAndThinking(
   agent: Agent,
@@ -2338,10 +2345,7 @@ export async function setAgentModelAndThinking(
   transport: SwitchTransport,
 ): Promise<{ currentModel?: string; currentThinking?: string; modelRoles?: Record<string, string>; note?: string }> {
   if (agent.exitedToShell || !isKnownAgentHarness(agent.harness) || (agent.source === "herdr" && !transport.herdr)) throw new Error("当前程序不支持切换模型");
-  for (const value of [opts.modelId, opts.thinkingLevel]) {
-    if (value !== undefined && (typeof value !== "string" || value.length > 512 || /[\x00-\x1f\x7f]/.test(value))) throw new Error("无效模型或思考等级");
-  }
-  if (opts.roleSlot && !OMP_MODEL_ROLES.includes(opts.roleSlot)) throw new Error("未知角色槽");
+  validateModelSelection(opts);
   const rawModelId = opts.modelId?.trim() || undefined;
   const rawThinkingLevel = opts.thinkingLevel?.trim().toLowerCase() || undefined;
   const roleSlot = opts.roleSlot;

@@ -5,6 +5,7 @@ import { homedir, hostname, platform, tmpdir } from "node:os";
 import { basename, join } from "node:path";
 import { WebSocket } from "ws";
 import {
+  isModelSelectionCurrent,
   matchesSwitchTarget,
   HARNESS_ICON_MAX,
   PROTOCOL_VERSION,
@@ -137,10 +138,10 @@ import {
   type SpatialTabLayout,
 } from "./spatialLayout.ts";
 import { HotRead } from "./hotRead.ts";
-import { binding, ObservedModels, reconcilePostSwitchObservedModel } from "./observedModels.ts";
+import { binding, ObservedModels, readSwitchReceipt, reconcilePostSwitchObservedModel } from "./observedModels.ts";
 import { defaultListProcessParents } from "./ports.ts";
 import { switchCodexEffort } from "./codexEffort.ts";
-import { getAgentModels, setAgentModelAndThinking } from "./models.ts";
+import { getAgentModels, setAgentModelAndThinking, validateModelSelection } from "./models.ts";
 import { getAgentUsageReport, getHostOAuthQuotas, getUsageQuotaRevision, refreshHostOAuthQuotas, warmOmpQuotasInBackground } from "./usage.ts";
 import { scanAgentListeningPorts, stopAgentListeningPort } from "./ports.ts";
 import { runPaletteSearch, type PaletteSearchLiveTranscript, type PaletteSearchRoot } from "./paletteSearch.ts";
@@ -6128,9 +6129,16 @@ export class Host {
         if (p.target || codex) checkTarget();
         const previousModel = current.model;
         const previousThinking = current.thinkingLevel;
+        const selection = { currentModel: previousModel, currentThinking: previousThinking };
+        // Validate the live recipient before even an idempotent receipt. Never skip role writes.
+        validateModelSelection(p);
+        if (!p.roleSlot && isModelSelectionCurrent(p, selection)) {
+          return { ok: true as const, application: "observed" as const, ...selection };
+        }
         this.observedModels.invalidate(a);
         this.modelReads.drop(this.modelReadKey(current));
-        if (codex && !p.modelId && p.thinkingLevel && !p.roleSlot) {
+        if (codex && p.thinkingLevel && !p.roleSlot &&
+            (!p.modelId || isModelSelectionCurrent({ modelId: p.modelId }, selection))) {
           if (!hc && current.source !== "herdr") throw new RpcFailure("bad_request", "只读会话不能切换思考等级");
           const argv = hc ? this.hc.terminals.get(current.localId)?.foreground?.argv : undefined;
           try {
@@ -6157,21 +6165,25 @@ export class Host {
         this.modelReads.drop(this.modelReadKey(current));
         if (binding(this.resolve(p.agent)) !== binding(a)) throw new RpcFailure("not_found", "会话已更换");
         const version = this.observedModels.version(a);
-        const rawObserved = parseTerminalModelAndThinking(a.harness, await this.readModelText(a).catch(() => ""));
-        const observed = reconcilePostSwitchObservedModel({
-          exactProvider: codex,
-          observed: rawObserved,
-          requestedModel: p.modelId,
-          requestedThinking: p.thinkingLevel,
-          previousModel,
-          previousThinking,
+        const requireRecipient = () => {
+          if (binding(this.resolve(p.agent)) !== originalBinding) throw new RpcFailure("not_found", "会话已更换");
+        };
+        const requested = { modelId: p.modelId ?? (codex ? previousModel : undefined), thinkingLevel: p.thinkingLevel };
+        const observed = submitted.modelRoles ? undefined : await readSwitchReceipt(requested, async () => {
+          requireRecipient();
+          const raw = parseTerminalModelAndThinking(a.harness, await this.readModelText(a).catch(() => ""));
+          requireRecipient();
+          return reconcilePostSwitchObservedModel({
+            exactProvider: codex, observed: raw, requestedModel: p.modelId,
+            requestedThinking: p.thinkingLevel, previousModel, previousThinking,
+          });
         });
-        if (binding(this.resolve(p.agent)) !== binding(a)) throw new RpcFailure("not_found", "会话已更换");
-        if ((observed.currentModel || observed.currentThinking) && this.observedModels.observe(a, observed, version)) this.publishNow();
+        requireRecipient();
+        if (observed && this.observedModels.observe(a, observed, version)) this.publishNow();
         const active = this.resolve(p.agent);
-        const matched = (!p.modelId || active.model === p.modelId) && (!p.thinkingLevel || active.thinkingLevel === p.thinkingLevel) &&
-          (!codex || (Boolean(rawObserved.currentModel) && observed.currentModel === active.model &&
-            (!p.thinkingLevel || observed.currentThinking === p.thinkingLevel)));
+        const matched = observed && isModelSelectionCurrent(requested, {
+          currentModel: active.model, currentThinking: active.thinkingLevel,
+        });
         return {
           ok: true as const, application: submitted.modelRoles ? "configured" as const : matched ? "observed" as const : "submitted" as const, currentModel: active.model, currentThinking: active.thinkingLevel, ...(submitted.modelRoles ? { modelRoles: submitted.modelRoles } : {}),
           note: submitted.note ?? "命令已提交；当前模型以终端或会话的实际回报为准"
