@@ -47,7 +47,20 @@ const WORKER_STATUS_LABEL: Readonly<Record<string, string>> = {
 
 const MAX_GRAPH_WORKERS = 12;
 const SIDEBAR_SWARM_MAX_INLINE = 6;
+const SWARM_GRAPH_LABEL_MAX_CHARS = 10;
 const GENERIC_WORKER_NAMES = new Set(["self", "agent", "subagent", "worker", "task", "default", "unnamed"]);
+
+export interface ResolvedWorkerLabel {
+  displayName: string;
+  graphLabel: string;
+  isGenericFallback: boolean;
+}
+
+function formatSwarmGraphLabel(label: string): string {
+  return label.length > SWARM_GRAPH_LABEL_MAX_CHARS
+    ? `${label.slice(0, SWARM_GRAPH_LABEL_MAX_CHARS - 1)}…`
+    : label;
+}
 
 function formatWorkerCost(costUsd?: number): string {
   if (typeof costUsd !== "number" || !Number.isFinite(costUsd) || costUsd <= 0) return "";
@@ -95,9 +108,73 @@ export function resolveDistinctWorkerName(
   const shortId = (worker.key.split(":").pop() || "").slice(-4);
   const roleHint = worker.roleLabel && worker.roleLabel !== "工蜂" ? worker.roleLabel : "工蜂";
   return {
-    displayName: shortId ? `${roleHint}-${index + 1} (${shortId})` : `${roleHint}-${index + 1}`,
+    displayName: shortId ? `#${index + 1} ${roleHint} (${shortId})` : `#${index + 1} ${roleHint}`,
     isGenericFallback: true,
   };
+}
+
+/**
+ * Two-pass collision-free label resolver for all workers in a Swarm Hive:
+ * 1. Resolves each worker's best identity (genuine rosterName -> title -> headline -> model -> short key).
+ * 2. Performs secondary deduplication over BOTH final display names AND truncated SVG graph labels,
+ *    prefixing compact ordinals (`#1 ...`, `#2 ...`) whenever two workers would otherwise share a
+ *    visible label (e.g. 7 `self` workers all running `gemini-4-neon`) so truncation never clips the index.
+ */
+export function resolveDistinctWorkerNameMap(
+  workers: readonly SwarmHiveWorkerSummary[],
+  subByKey: ReadonlyMap<string, SubSession>,
+): Map<string, ResolvedWorkerLabel> {
+  const rawCounts = new Map<string, number>();
+  for (const w of workers) {
+    const norm = (w.rosterName || "").trim().toLowerCase();
+    rawCounts.set(norm, (rawCounts.get(norm) ?? 0) + 1);
+  }
+
+  const firstPass = workers.map((w, idx) => {
+    const base = resolveDistinctWorkerName(w, subByKey.get(w.key), idx, rawCounts);
+    const graphLabel = formatSwarmGraphLabel(base.displayName);
+    return { worker: w, ...base, graphLabel };
+  });
+
+  const displayCounts = new Map<string, number>();
+  const graphCounts = new Map<string, number>();
+  for (const entry of firstPass) {
+    const dKey = entry.displayName.toLowerCase();
+    const gKey = entry.graphLabel.toLowerCase();
+    displayCounts.set(dKey, (displayCounts.get(dKey) ?? 0) + 1);
+    graphCounts.set(gKey, (graphCounts.get(gKey) ?? 0) + 1);
+  }
+
+  const seenByGroup = new Map<string, number>();
+  const result = new Map<string, ResolvedWorkerLabel>();
+  for (const entry of firstPass) {
+    const dKey = entry.displayName.toLowerCase();
+    const gKey = entry.graphLabel.toLowerCase();
+    const displayCollides = (displayCounts.get(dKey) ?? 0) > 1;
+    const graphCollides = (graphCounts.get(gKey) ?? 0) > 1;
+
+    if (!displayCollides && !graphCollides) {
+      result.set(entry.worker.key, {
+        displayName: entry.displayName,
+        graphLabel: entry.graphLabel,
+        isGenericFallback: entry.isGenericFallback,
+      });
+      continue;
+    }
+
+    const groupKey = displayCollides ? `d:${dKey}` : `g:${gKey}`;
+    const ordinal = (seenByGroup.get(groupKey) ?? 0) + 1;
+    seenByGroup.set(groupKey, ordinal);
+
+    const prefixedDisplay = displayCollides ? `#${ordinal} ${entry.displayName}` : entry.displayName;
+    const prefixedGraph = formatSwarmGraphLabel(`#${ordinal} ${entry.displayName}`);
+    result.set(entry.worker.key, {
+      displayName: prefixedDisplay,
+      graphLabel: prefixedGraph,
+      isGenericFallback: true,
+    });
+  }
+  return result;
 }
 
 /** Generates SVG polygon points for a regular hexagon centered at (cx, cy). */
@@ -124,7 +201,7 @@ const HoneycombTopologySvg = memo(function HoneycombTopologySvg({
   onSelectKey,
 }: {
   overview: SwarmHiveOverview;
-  resolvedNames: ReadonlyMap<string, { displayName: string; isGenericFallback: boolean }>;
+  resolvedNames: ReadonlyMap<string, ResolvedWorkerLabel>;
   hoveredKey: string | null;
   activeSubKey?: string;
   onHover: (key: string | null) => void;
@@ -208,7 +285,7 @@ const HoneycombTopologySvg = memo(function HoneycombTopologySvg({
           const isHot = hoveredKey === worker.key || activeSubKey === worker.key;
           const labelInfo = resolvedNames.get(worker.key);
           const rawLabel = labelInfo?.displayName || worker.rosterName;
-          const shortName = rawLabel.length > 10 ? `${rawLabel.slice(0, 9)}…` : rawLabel;
+          const shortName = labelInfo?.graphLabel || formatSwarmGraphLabel(rawLabel);
           const placeAbove = y < queenY - 30;
           const labelY = placeAbove ? y - 18 : y + 23;
           return (
@@ -286,18 +363,10 @@ export const SwarmHiveMapStrip = memo(function SwarmHiveMapStrip({
   const [showGraph, setShowGraph] = useState(defaultShowGraph);
 
   const subByKey = useMemo(() => new Map(items.map((s) => [s.key, s])), [items]);
-  const resolvedNames = useMemo(() => {
-    const counts = new Map<string, number>();
-    for (const w of overview.workers) {
-      const norm = (w.rosterName || "").trim().toLowerCase();
-      counts.set(norm, (counts.get(norm) ?? 0) + 1);
-    }
-    const map = new Map<string, { displayName: string; isGenericFallback: boolean }>();
-    overview.workers.forEach((w, idx) => {
-      map.set(w.key, resolveDistinctWorkerName(w, subByKey.get(w.key), idx, counts));
-    });
-    return map;
-  }, [overview.workers, subByKey]);
+  const resolvedNames = useMemo(
+    () => resolveDistinctWorkerNameMap(overview.workers, subByKey),
+    [overview.workers, subByKey],
+  );
 
   if (!overview.isSwarmHive || items.length === 0) return null;
 
@@ -459,15 +528,11 @@ export const SidebarSwarmTree = memo(function SidebarSwarmTree({
   onOpenAll,
 }: SidebarSwarmTreeProps) {
   const subByKey = new Map(items.map((s) => [s.key, s]));
-  const nameCounts = new Map<string, number>();
-  for (const w of overview.workers) {
-    const norm = (w.rosterName || "").trim().toLowerCase();
-    nameCounts.set(norm, (nameCounts.get(norm) ?? 0) + 1);
-  }
   const ordered = [
     ...overview.workers.filter((w) => w.status === "working"),
     ...overview.workers.filter((w) => w.status !== "working"),
   ];
+  const resolvedNames = resolveDistinctWorkerNameMap(ordered, subByKey);
   const visible = ordered.slice(0, SIDEBAR_SWARM_MAX_INLINE);
   const hiddenCount = Math.max(0, Math.max(totalCount, ordered.length) - visible.length);
 
@@ -482,10 +547,14 @@ export const SidebarSwarmTree = memo(function SidebarSwarmTree({
         <div className="v3-swarm-tree-notice">暂无工蜂记录</div>
       ) : (
         <>
-          {visible.map((w, idx) => {
+          {visible.map((w) => {
             const sub = subByKey.get(w.key);
             if (!sub) return null;
-            const info = resolveDistinctWorkerName(w, sub, idx, nameCounts);
+            const info = resolvedNames.get(w.key) ?? {
+              displayName: w.rosterName,
+              graphLabel: formatSwarmGraphLabel(w.rosterName),
+              isGenericFallback: false,
+            };
             const labelText = overview.isSwarmHive && !info.isGenericFallback ? `@${info.displayName}` : info.displayName;
             return (
               <div key={w.key} className="v3-swarm-tree-item" data-testid="sidebar-swarm-worker">
