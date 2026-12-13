@@ -14,7 +14,7 @@ import {
   type ConfigValue,
 } from "@herdr-pocket/protocol";
 import { clientConfigPath, readClientConfig, setClientConfigValue, writeClientConfig, type LoadedClientConfig } from "@herdr-pocket/update";
-import { ensureExperimentalHrpCollabSkill, syncHrpSkill } from "./hrpSkill.ts";
+import { ensureExperimentalHrpCollabSkill, refreshInstalledHrpSkills } from "./hrpSkill.ts";
 
 export const CONFIG_HELP = `  config path                 Where the settings file is (config.json, shared with the desktop app).
   config show [--all] [--json]
@@ -169,12 +169,17 @@ async function editConfig(path: string, report?: ConfigReport): Promise<void> {
 }
 
 /** Keeps already-installed dynamic `hrp` index skills in step when `plugins.*` changes (never auto-installs), and provisions detected harness skills when `experimental.hrpAutoCollab` is toggled on. */
-function maybeSyncInstalledSkillForPluginKeys(keys: readonly string[], configPath: string): void {
+export function maybeSyncInstalledSkillForPluginKeys(
+  keys: readonly string[],
+  configPath: string,
+  report: (message: string) => void = console.error,
+): void {
   if (keys.includes("experimental.hrpAutoCollab")) {
     try {
       const res = ensureExperimentalHrpCollabSkill({ configPath });
-      if (res.enabled && res.updatedCount > 0) {
-        console.error(`note  synced experimental hrp auto-collab skill (${res.installedTargets.join(", ")})`);
+      if (res.enabled) {
+        if (res.updatedCount > 0) report(`note  synced experimental hrp auto-collab skill (${res.installedTargets.join(", ")})`);
+        return; // Provisioning already covers the installed plugin indexes.
       }
     } catch {
       // Best-effort sync
@@ -182,10 +187,8 @@ function maybeSyncInstalledSkillForPluginKeys(keys: readonly string[], configPat
   }
   if (!keys.some((k) => k.startsWith("plugins."))) return;
   try {
-    const res = syncHrpSkill({ configPath });
-    if (res.updatedCount > 0) {
-      console.error(`note  synced installed hrp index skill (${res.updatedCount} target(s))`);
-    }
+    const count = refreshInstalledHrpSkills(configPath);
+    if (count > 0) report(`note  synced installed hrp index skill (${count} target(s))`);
   } catch {
     // Best-effort sync: never fail a config write if a skill folder is read-only.
   }

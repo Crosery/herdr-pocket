@@ -176,7 +176,7 @@ import {
   startResidentComputerUseBridge,
 } from "./computerUsePlugin.ts";
 import { run } from "./util.ts";
-import { changedKeys } from "./configcmd.ts";
+import { changedKeys, maybeSyncInstalledSkillForPluginKeys } from "./configcmd.ts";
 import { stateDir, VERSION, clientConfigPath, findLayout, readClientConfig, setClientConfigValue, type LoadedClientConfig } from "@herdr-pocket/update";
 import { compareVersions, effectiveUpdateChannel, getConfigValue, isReleaseEligibleForChannel, type ClientConfig, type HostTools, type LogLevel, type UpstreamLatest } from "@herdr-pocket/protocol";
 import { checkUpstream, herdrAppVersion, readUpstreamCache, writeUpstreamCache, type UpstreamDeps } from "./upstream.ts";
@@ -1200,6 +1200,7 @@ export class Host {
     if (stamp === this.settingsStamp) return;
     const keys = changedKeys(this.settings.config, next.config);
     const prev = this.settings.config;
+    const recoveringSettings = this.settings.problems.some((p) => p.level === "error");
     this.settings = next;
     this.settingsStamp = stamp;
     if (keys.length) {
@@ -1208,6 +1209,12 @@ export class Host {
     }
     const errors = next.problems.filter((p) => p.level === "error");
     if (errors.length) this.note("warn", "config", `config.json has problems: ${errors.map((p) => `${p.key || "file"}: ${p.message}`).join("; ")}`);
+    // Desktop, viewer RPCs and external editors can all bypass the CLI config handler.
+    if (next.exists && !errors.length && (!process.env.NODE_TEST_CONTEXT || process.env.HRP_SKILL_HOME)) {
+      // A parse error produces defaults. On recovery those may match the file but not the installed index.
+      const syncKeys = recoveringSettings ? ["experimental.hrpAutoCollab", "plugins.aiBrowser", "plugins.computerUse"] : keys;
+      maybeSyncInstalledSkillForPluginKeys(syncKeys, next.path, (msg) => this.note("info", "hrp-skill", msg));
+    }
   }
 
   /** Sends what the ring holds, at most a few batches at a time (none with `logging.upload: false`). */
