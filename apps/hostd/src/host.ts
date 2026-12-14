@@ -1,4 +1,5 @@
 import { ensureExperimentalHrpCollabSkill } from "./hrpSkill.ts";
+import { HostMetricsSampler } from "./hostMetrics.ts";
 import { PeerTimeline, peerEnvelope } from "./peerTimeline.ts";
 import { statSync } from "node:fs";
 import { homedir, hostname, platform, tmpdir } from "node:os";
@@ -251,7 +252,7 @@ export function computeJitteredBackoff(
   return Math.round(half + clamped * half);
 }
 
-const QUIET_READ_RPCS = new Set(["portal.frame", "terminal.read", "session.events", "terminal.putChunk"]);
+const QUIET_READ_RPCS = new Set(["host.metrics", "portal.frame", "terminal.read", "session.events", "terminal.putChunk"]);
 const UPLOAD_RPCS = new Set<RpcMethod>([
   "terminal.put", "terminal.putBegin", "terminal.putChunk", "terminal.putFinish", "terminal.putAbort",
 ]);
@@ -514,6 +515,7 @@ export class Host {
   hc = new HcAdapter();
   herdr = new HerdrAdapter();
   uniflo = new UnifloAdapter();
+  private readonly metrics = new HostMetricsSampler();
   private hostUsageCache = new Map<HostUsageWindow, { at: number; result: HostUsageResult }>();
   private hostUsageInflight = new Map<HostUsageWindow, Promise<HostUsageResult>>();
 
@@ -5852,6 +5854,12 @@ export class Host {
         task: clipChars(task, 200),
       });
       return typed.ok ? { ...made, task: "typed" as const } : { ...made, task: "failed" as const, taskNote: typed.reason };
+    },
+    "host.metrics": async (params) => {
+      if (typeof params !== "object" || Array.isArray(params) || Object.keys(params).length) {
+        throw new RpcFailure("bad_request", "host.metrics takes no parameters");
+      }
+      return this.metrics.read(this.agents);
     },
     "host.info": async () => ({
       name: this.opts.config.name || hostname(),

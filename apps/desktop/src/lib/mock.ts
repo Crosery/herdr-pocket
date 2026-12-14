@@ -27,6 +27,7 @@ import {
   type DeviceKind,
   type FileEntry,
   type HerdrDoc,
+  type HostMetrics,
   type HostPortalCapabilities,
   type HostQuotasResult,
   type HostSubscriptionAccount,
@@ -65,6 +66,135 @@ const DEMO_DEVICES: Device[] = [
   { id: "dev-linux", name: "buildbox", kind: "host", platform: "linux", online: true, createdAt: now - 900 * min, lastSeenAt: now, sources: ["hc", "uniflo"], version: "0.2.0" },
   { id: "dev-viewer", name: "当前设备", kind: "viewer", platform: "desktop", online: true, createdAt: now - 60 * min, lastSeenAt: now },
 ];
+
+const DEMO_GIB = 1024 ** 3;
+const DEMO_MIB = 1024 ** 2;
+let demoMetricsTick = 0;
+
+function demoWave(step: number, amplitude: number): number {
+  return Math.round(Math.sin(step * 0.9) * amplitude * 10) / 10;
+}
+
+function buildDemoHostMetrics(hostId: string): HostMetrics {
+  const tick = ++demoMetricsTick;
+  const sampledAt = Date.now();
+  const isLinux = hostId === "dev-linux";
+  if (isLinux) {
+    const cpuUsage = Math.max(8, Math.min(96, Math.round((46 + demoWave(tick, 7.5)) * 10) / 10));
+    const memTotal = 64 * DEMO_GIB;
+    const memUsed = Math.round((38.4 + demoWave(tick + 1, 1.4)) * DEMO_GIB);
+    const gpuUsage = Math.max(5, Math.min(98, Math.round(58 + demoWave(tick + 2, 9))));
+    const gpuTemp = Math.round((63 + demoWave(tick, 2.5)) * 10) / 10;
+    return {
+      sampledAt,
+      uptimeSec: 12 * 86_400 + 7 * 3_600 + tick * 2,
+      cpu: {
+        cores: 16,
+        model: "AMD EPYC 7763",
+        usagePct: cpuUsage,
+        loadAvg: [
+          Math.round((3.4 + demoWave(tick, 0.4)) * 100) / 100,
+          Math.round((3.1 + demoWave(tick, 0.25)) * 100) / 100,
+          2.85,
+        ],
+      },
+      memory: {
+        totalBytes: memTotal,
+        usedBytes: memUsed,
+        availableBytes: Math.max(0, memTotal - memUsed),
+        swapTotalBytes: 8 * DEMO_GIB,
+        swapUsedBytes: Math.round(512 * DEMO_MIB),
+      },
+      disks: [
+        {
+          mount: "/",
+          totalBytes: 500 * DEMO_GIB,
+          usedBytes: 315 * DEMO_GIB,
+          availableBytes: 185 * DEMO_GIB,
+          usagePct: 63,
+        },
+        {
+          mount: "/data",
+          totalBytes: 2000 * DEMO_GIB,
+          usedBytes: 1520 * DEMO_GIB,
+          availableBytes: 480 * DEMO_GIB,
+          usagePct: 76,
+        },
+      ],
+      temperatures: [
+        { label: "CPU Package", celsius: Math.round((61.5 + demoWave(tick, 2.2)) * 10) / 10 },
+        { label: "NVMe SSD", celsius: Math.round((44.0 + demoWave(tick + 1, 1.0)) * 10) / 10 },
+      ],
+      gpus: [
+        {
+          name: "NVIDIA GeForce RTX 4090",
+          usagePct: gpuUsage,
+          memoryUsedBytes: Math.round((9.6 + demoWave(tick, 0.4)) * DEMO_GIB),
+          memoryTotalBytes: 24 * DEMO_GIB,
+          temperatureC: gpuTemp,
+        },
+      ],
+      thermalState: "nominal",
+    };
+  }
+
+  const cpuUsage = Math.max(5, Math.min(95, Math.round((24 + demoWave(tick, 5.5)) * 10) / 10));
+  const memTotal = 36 * DEMO_GIB;
+  const memUsed = Math.round((18.0 + demoWave(tick + 1, 0.8)) * DEMO_GIB);
+  const gpuUsage = Math.max(4, Math.min(95, Math.round(19 + demoWave(tick + 3, 6))));
+  return {
+    sampledAt,
+    uptimeSec: 3 * 86_400 + 14 * 3_600 + tick * 2,
+    cpu: {
+      cores: 12,
+      model: "Apple M3 Pro",
+      usagePct: cpuUsage,
+      loadAvg: [
+        Math.round((1.85 + demoWave(tick, 0.3)) * 100) / 100,
+        Math.round((1.62 + demoWave(tick, 0.2)) * 100) / 100,
+        1.48,
+      ],
+    },
+    memory: {
+      totalBytes: memTotal,
+      usedBytes: memUsed,
+      availableBytes: Math.max(0, memTotal - memUsed),
+      swapTotalBytes: 2 * DEMO_GIB,
+      swapUsedBytes: Math.round(256 * DEMO_MIB),
+    },
+    disks: [
+      {
+        mount: "/",
+        totalBytes: 1000 * DEMO_GIB,
+        usedBytes: 620 * DEMO_GIB,
+        availableBytes: 380 * DEMO_GIB,
+        usagePct: 62,
+      },
+      {
+        mount: "/Volumes/Work",
+        totalBytes: 2000 * DEMO_GIB,
+        usedBytes: 940 * DEMO_GIB,
+        availableBytes: 1060 * DEMO_GIB,
+        usagePct: 47,
+      },
+    ],
+    temperatures: [
+      { label: "CPU Die", celsius: Math.round((52.2 + demoWave(tick, 1.8)) * 10) / 10 },
+      { label: "GPU Die", celsius: Math.round((48.5 + demoWave(tick + 2, 1.5)) * 10) / 10 },
+    ],
+    gpus: [
+      {
+        name: "Apple M3 Pro GPU",
+        usagePct: gpuUsage,
+        memoryUsedBytes: Math.round(4.2 * DEMO_GIB),
+        memoryTotalBytes: 27 * DEMO_GIB,
+        temperatureC: Math.round((48.5 + demoWave(tick + 2, 1.5)) * 10) / 10,
+      },
+    ],
+    batteryPct: 84,
+    thermalState: "nominal",
+  };
+}
 
 const DEMO_AGENTS: Agent[] = [
   {
@@ -1511,6 +1641,9 @@ export const mockApi = {
         files: true,
         portal: demoCapabilities(to),
       };
+    }
+    if (method === "host.metrics") {
+      return buildDemoHostMetrics(to);
     }
     if (method === "terminal.read") {
       const lines = DEMO_TERMINALS[params.agent] ?? ["(demo terminal)"];

@@ -1,7 +1,9 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { Activity, ArrowUpCircle, Check, Cloud, Copy, Laptop, Monitor, Plus, QrCode, Radio, RefreshCw, Server, Smartphone, Trash2, Upload, Wifi, X, Zap } from "lucide-react";
+import { Activity, ArrowUpCircle, Check, ChevronDown, ChevronUp, Cloud, Copy, Cpu, Laptop, Monitor, Plus, QrCode, Radio, RefreshCw, Server, Smartphone, Trash2, Upload, Wifi, X, Zap } from "lucide-react";
 import { configKeySpec, type Device } from "@herdr-pocket/protocol";
 import { VendorIcon } from "../../components/MascotAndVendor";
+import { HostMetricsDetailPanel, HostMetricsSummaryStrip, useHostMetricsPoller, type HostMetricsEntry } from "../../components/HostMetricsPanel";
+import { PortalViewerModal } from "../../components/PortalViewerModal";
 import { PocketBadge, PocketButton, PocketInput, PocketSelect, PocketSwitch, useToast } from "../../components/PocketUI";
 import { LocalHostDeps } from "../../components/LocalHostDeps";
 import { HrpCliSection } from "../../components/HrpCliSection";
@@ -10,6 +12,8 @@ import { PermissionCards, prettyHotkey } from "../../components/VoiceInput";
 import { serverLabel } from "../../components/Sidebar";
 import { appVersion, copyToClipboard, detectPlatform } from "../../lib/bridge";
 import { partitionDevices, type ClassifiedDevice } from "../../lib/deviceRole";
+import { buildDirectRemoteDesktopOpenParams } from "../../lib/hostMetricsFormat";
+import { openPortalSurface } from "../../lib/portalClient";
 import {
   buildTerminalFontFamily,
   buildUiFontFamily,
@@ -1033,6 +1037,12 @@ function DeviceRow({
   relayRttMs,
   probing,
   upgradeEntry,
+  metricsEntry,
+  metricsExpanded,
+  openingRemote,
+  onToggleMetrics,
+  onRefreshMetrics,
+  onOpenRemoteDesktop,
   onProbe,
   onTryDirect,
   onUpgradeHostd,
@@ -1047,6 +1057,12 @@ function DeviceRow({
   relayRttMs?: number | null;
   probing?: boolean;
   upgradeEntry?: HostUpgradeEntry;
+  metricsEntry?: HostMetricsEntry;
+  metricsExpanded?: boolean;
+  openingRemote?: boolean;
+  onToggleMetrics?: () => void;
+  onRefreshMetrics?: () => void;
+  onOpenRemoteDesktop?: () => void;
   onProbe?: () => void;
   onTryDirect?: () => void;
   onUpgradeHostd?: () => void;
@@ -1077,7 +1093,7 @@ function DeviceRow({
   const roleTone = isLocalHost ? "mint" : isExecutionHost ? "lav" : "neutral";
   const showUpgradeBtn = Boolean(isHost && onUpgradeHostd && (upgradeActive || (online && outdatedHost)));
   const showActionBar = Boolean(
-    (isHost && online && (onProbe || (!directAddr && onTryDirect))) ||
+    (isHost && online && (onProbe || (!directAddr && onTryDirect) || onToggleMetrics || onOpenRemoteDesktop)) ||
       showUpgradeBtn ||
       (isHost && onRemove),
   );
@@ -1110,6 +1126,7 @@ function DeviceRow({
             ) : null}
           </div>
           <div className="sf-net-card-meta">{meta}</div>
+          {isHost && d.online ? <HostMetricsSummaryStrip entry={metricsEntry} /> : null}
           {directDiag ? <div className="sf-net-card-diag">{directDiag}</div> : null}
           {upgradeEntry ? (
             <div className={`sf-upgrade-status is-${upgradeEntry.phase}`} role="status" aria-live="polite">
@@ -1161,6 +1178,24 @@ function DeviceRow({
       </div>
       {showActionBar ? (
         <div className="sf-net-card-actions">
+          {isHost && d.online && onToggleMetrics ? (
+            <PocketButton
+              size="sm"
+              variant={metricsExpanded ? "primary" : "ghost"}
+              aria-expanded={metricsExpanded}
+              onClick={onToggleMetrics}
+            >
+              <Cpu size={13} />
+              <span>实时硬件状态</span>
+              {metricsExpanded ? <ChevronUp size={12} /> : <ChevronDown size={12} />}
+            </PocketButton>
+          ) : null}
+          {isHost && d.online && onOpenRemoteDesktop ? (
+            <PocketButton size="sm" variant="soft" disabled={openingRemote} onClick={onOpenRemoteDesktop}>
+              <Monitor size={13} />
+              <span>{openingRemote ? "连接中…" : "远程桌面"}</span>
+            </PocketButton>
+          ) : null}
           {isHost && online && onProbe ? (
             <PocketButton size="sm" variant="soft" disabled={probing || upgradeActive} onClick={onProbe}>
               <Activity size={13} className={probing ? "pk-spin" : undefined} />
@@ -1187,6 +1222,9 @@ function DeviceRow({
             </span>
           ) : null}
         </div>
+      ) : null}
+      {isHost && d.online && metricsExpanded && onRefreshMetrics ? (
+        <HostMetricsDetailPanel entry={metricsEntry} onRefresh={onRefreshMetrics} />
       ) : null}
     </div>
   );
@@ -1270,6 +1308,37 @@ export function MachinesPane({
   const onlineHosts = useMemo(
     () => Object.values(devices).filter((d) => d.kind === "host" && d.online),
     [devices],
+  );
+  const [expandedMetricsHostIds, setExpandedMetricsHostIds] = useState<Record<string, boolean>>({});
+  const [launchingRemoteHostId, setLaunchingRemoteHostId] = useState<string | null>(null);
+  const [remotePortal, setRemotePortal] = useState<{ hostId: string; portalId: string | null } | null>(null);
+  const { byHost: metricsByHost, refreshHost: refreshHostMetrics } = useHostMetricsPoller(onlineHosts, {
+    enabled: !remotePortal,
+  });
+  const toggleHostMetrics = useCallback(
+    (hostId: string) => {
+      setExpandedMetricsHostIds((prev) => {
+        const nextOpen = !prev[hostId];
+        if (nextOpen) refreshHostMetrics(hostId);
+        return { ...prev, [hostId]: nextOpen };
+      });
+    },
+    [refreshHostMetrics],
+  );
+  const openHostRemoteDesktop = useCallback(
+    async (host: Device) => {
+      if (!host.online || launchingRemoteHostId === host.id) return;
+      setLaunchingRemoteHostId(host.id);
+      try {
+        const res = await openPortalSurface(host.id, buildDirectRemoteDesktopOpenParams(host));
+        setRemotePortal({ hostId: host.id, portalId: res.item.id });
+      } catch (e) {
+        toast((e as Error)?.message || "打开远程桌面失败", true);
+      } finally {
+        setLaunchingRemoteHostId((cur) => (cur === host.id ? null : cur));
+      }
+    },
+    [launchingRemoteHostId, toast],
   );
   const directHostCount = useMemo(
     () => onlineHosts.filter((h) => Boolean(directMap[h.id])).length,
@@ -1813,6 +1882,12 @@ export function MachinesPane({
                 relayRttMs={relayRttMs}
                 probing={probingHostId === id || probingAll}
                 upgradeEntry={isHost ? hostUpgrades[id] : undefined}
+                metricsEntry={isHost && item.device.online ? metricsByHost[id] : undefined}
+                metricsExpanded={Boolean(isHost && item.device.online && expandedMetricsHostIds[id])}
+                openingRemote={launchingRemoteHostId === id}
+                onToggleMetrics={isHost && item.device.online ? () => toggleHostMetrics(id) : undefined}
+                onRefreshMetrics={isHost && item.device.online ? () => refreshHostMetrics(id) : undefined}
+                onOpenRemoteDesktop={isHost && item.device.online ? () => void openHostRemoteDesktop(item.device) : undefined}
                 onProbe={isHost ? () => void runProbeSingleHost(id, item.device.name) : undefined}
                 onTryDirect={
                   isHost
@@ -1864,6 +1939,17 @@ export function MachinesPane({
 
       <SignOutBlock />
       <RemoveDeviceDialog device={removing} onClose={() => setRemoving(null)} />
+      {remotePortal ? (
+        <PortalViewerModal
+          open
+          onOpenChange={(next) => {
+            if (!next) setRemotePortal(null);
+          }}
+          hostId={remotePortal.hostId}
+          activePortalId={remotePortal.portalId}
+          onSelectPortalId={(pid) => setRemotePortal((prev) => (prev ? { ...prev, portalId: pid } : null))}
+        />
+      ) : null}
     </div>
   );
 }

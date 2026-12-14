@@ -33,6 +33,7 @@ import {
   type Device,
   type DeviceKind,
   type FileEntry,
+  type HostMetrics,
   type HostPortalCapabilities,
   type HostQuotasResult,
   type HostSubscriptionAccount,
@@ -193,6 +194,175 @@ function buildMockQuotasForAgent(agent: Agent | undefined, nowMs: number): Agent
 const HOST_A = "dev_macbook";
 const HOST_B = "dev_cloud_vps";
 const HOST_C = "dev_studio";
+
+const MOCK_GIB = 1024 ** 3;
+const MOCK_MIB = 1024 ** 2;
+let mockMetricsTick = 0;
+
+function mockMetricWave(step: number, amplitude: number): number {
+  return Math.round(Math.sin(step * 0.85) * amplitude * 10) / 10;
+}
+
+function buildMockHostMetrics(hostId: string): HostMetrics {
+  const tick = ++mockMetricsTick;
+  const sampledAt = now();
+  if (hostId === HOST_B) {
+    const cpuUsage = Math.max(10, Math.min(96, Math.round((49 + mockMetricWave(tick, 8)) * 10) / 10));
+    const memTotal = 64 * MOCK_GIB;
+    const memUsed = Math.round((39.2 + mockMetricWave(tick + 1, 1.3)) * MOCK_GIB);
+    const gpuTemp = Math.round((64.0 + mockMetricWave(tick, 2.4)) * 10) / 10;
+    return {
+      sampledAt,
+      uptimeSec: 18 * 86_400 + 4 * 3_600 + tick * 2,
+      cpu: {
+        cores: 16,
+        model: "AMD EPYC 7763",
+        usagePct: cpuUsage,
+        loadAvg: [
+          Math.round((3.2 + mockMetricWave(tick, 0.35)) * 100) / 100,
+          Math.round((2.95 + mockMetricWave(tick, 0.2)) * 100) / 100,
+          2.7,
+        ],
+      },
+      memory: {
+        totalBytes: memTotal,
+        usedBytes: memUsed,
+        availableBytes: Math.max(0, memTotal - memUsed),
+        swapTotalBytes: 8 * MOCK_GIB,
+        swapUsedBytes: Math.round(420 * MOCK_MIB),
+      },
+      disks: [
+        {
+          mount: "/",
+          totalBytes: 500 * MOCK_GIB,
+          usedBytes: 310 * MOCK_GIB,
+          availableBytes: 190 * MOCK_GIB,
+          usagePct: 62,
+        },
+        {
+          mount: "/data",
+          totalBytes: 2000 * MOCK_GIB,
+          usedBytes: 1580 * MOCK_GIB,
+          availableBytes: 420 * MOCK_GIB,
+          usagePct: 79,
+        },
+      ],
+      temperatures: [
+        { label: "CPU Package", celsius: Math.round((62.0 + mockMetricWave(tick, 2.1)) * 10) / 10 },
+        { label: "NVMe SSD", celsius: Math.round((45.0 + mockMetricWave(tick + 1, 1.1)) * 10) / 10 },
+      ],
+      gpus: [
+        {
+          name: "NVIDIA GeForce RTX 4090",
+          usagePct: Math.max(6, Math.min(98, Math.round(54 + mockMetricWave(tick + 2, 10)))),
+          memoryUsedBytes: Math.round((10.2 + mockMetricWave(tick, 0.5)) * MOCK_GIB),
+          memoryTotalBytes: 24 * MOCK_GIB,
+          temperatureC: gpuTemp,
+        },
+      ],
+      thermalState: "nominal",
+    };
+  }
+
+  if (hostId === HOST_C) {
+    const cpuUsage = Math.max(8, Math.min(95, Math.round((35 + mockMetricWave(tick, 6.5)) * 10) / 10));
+    const memTotal = 48 * MOCK_GIB;
+    const memUsed = Math.round((24.6 + mockMetricWave(tick + 2, 1.0)) * MOCK_GIB);
+    return {
+      sampledAt,
+      uptimeSec: 6 * 86_400 + 9 * 3_600 + tick * 2,
+      cpu: {
+        cores: 14,
+        model: "Intel Core i9-14900K",
+        usagePct: cpuUsage,
+        loadAvg: [2.1, 1.9, 1.7],
+      },
+      memory: {
+        totalBytes: memTotal,
+        usedBytes: memUsed,
+        availableBytes: Math.max(0, memTotal - memUsed),
+        swapTotalBytes: 4 * MOCK_GIB,
+        swapUsedBytes: Math.round(180 * MOCK_MIB),
+      },
+      disks: [
+        {
+          mount: "/",
+          totalBytes: 1000 * MOCK_GIB,
+          usedBytes: 540 * MOCK_GIB,
+          availableBytes: 460 * MOCK_GIB,
+          usagePct: 54,
+        },
+      ],
+      temperatures: [{ label: "CPU Package", celsius: Math.round((56.4 + mockMetricWave(tick, 2.0)) * 10) / 10 }],
+      gpus: [
+        {
+          name: "NVIDIA RTX 4080 Super",
+          usagePct: Math.max(4, Math.min(95, Math.round(31 + mockMetricWave(tick + 1, 8)))),
+          memoryUsedBytes: Math.round(5.4 * MOCK_GIB),
+          memoryTotalBytes: 16 * MOCK_GIB,
+          temperatureC: Math.round((54.0 + mockMetricWave(tick, 1.8)) * 10) / 10,
+        },
+      ],
+      thermalState: "nominal",
+    };
+  }
+
+  const cpuUsage = Math.max(6, Math.min(94, Math.round((24 + mockMetricWave(tick, 5.2)) * 10) / 10));
+  const memTotal = 36 * MOCK_GIB;
+  const memUsed = Math.round((18.0 + mockMetricWave(tick + 1, 0.7)) * MOCK_GIB);
+  return {
+    sampledAt,
+    uptimeSec: 3 * 86_400 + 11 * 3_600 + tick * 2,
+    cpu: {
+      cores: 12,
+      model: "Apple M3 Pro",
+      usagePct: cpuUsage,
+      loadAvg: [
+        Math.round((1.8 + mockMetricWave(tick, 0.28)) * 100) / 100,
+        Math.round((1.55 + mockMetricWave(tick, 0.18)) * 100) / 100,
+        1.38,
+      ],
+    },
+    memory: {
+      totalBytes: memTotal,
+      usedBytes: memUsed,
+      availableBytes: Math.max(0, memTotal - memUsed),
+      swapTotalBytes: 2 * MOCK_GIB,
+      swapUsedBytes: Math.round(256 * MOCK_MIB),
+    },
+    disks: [
+      {
+        mount: "/",
+        totalBytes: 1000 * MOCK_GIB,
+        usedBytes: 620 * MOCK_GIB,
+        availableBytes: 380 * MOCK_GIB,
+        usagePct: 62,
+      },
+      {
+        mount: "/Volumes/Projects",
+        totalBytes: 2000 * MOCK_GIB,
+        usedBytes: 980 * MOCK_GIB,
+        availableBytes: 1020 * MOCK_GIB,
+        usagePct: 49,
+      },
+    ],
+    temperatures: [
+      { label: "CPU Die", celsius: Math.round((52.0 + mockMetricWave(tick, 1.7)) * 10) / 10 },
+      { label: "GPU Die", celsius: Math.round((47.8 + mockMetricWave(tick + 2, 1.4)) * 10) / 10 },
+    ],
+    gpus: [
+      {
+        name: "Apple M3 Pro GPU",
+        usagePct: Math.max(4, Math.min(92, Math.round(21 + mockMetricWave(tick + 3, 6)))),
+        memoryUsedBytes: Math.round(3.8 * MOCK_GIB),
+        memoryTotalBytes: 27 * MOCK_GIB,
+        temperatureC: Math.round((47.8 + mockMetricWave(tick + 2, 1.4)) * 10) / 10,
+      },
+    ],
+    batteryPct: 84,
+    thermalState: "nominal",
+  };
+}
 
 function makeDevices(): Device[] {
   const t = now();
@@ -1010,6 +1180,9 @@ export function mockLink(): Link {
             portal: capsForHost(_to),
           };
         }
+        case "host.metrics": {
+          return buildMockHostMetrics(_to);
+        }
         case "host.quotas": {
           const t = now();
           const hostId = _to || HOST_A;
@@ -1533,7 +1706,15 @@ export function mockLink(): Link {
             hostId: _to,
             ...(rp.agent ? { agentKey: rp.agent } : {}),
             kind,
-            title: rp.title?.trim() || (kind === "browser" ? url || "远程浏览器" : kind === "window" ? "远程窗口" : rp.target || "远程文件"),
+            title:
+              rp.title?.trim() ||
+              (kind === "browser"
+                ? url || "远程浏览器"
+                : kind === "window"
+                  ? rp.windowId === "screen:0" || !rp.windowId
+                    ? "主屏幕"
+                    : "远程窗口"
+                  : rp.target || "远程文件"),
             subtitle: url || rp.target,
             ...(rp.target ? { targetPath: rp.target } : {}),
             ...(kind === "reveal" ? { parentDir: "docs", highlightName: (rp.target || "README.md").split("/").pop() } : {}),
