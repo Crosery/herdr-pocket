@@ -903,7 +903,8 @@ test("BUG-HOSTD-PORTAL-FIVE-STALE-EDGE-GUARDS-01: OpenCU A->B window switch, And
       }
     }
 
-    // Scenario C: viewer unsubscribe / replacement while captureOnce is in flight -> old screenshot suppressed!
+    // Scenario C: viewer unsubscribe / replacement while captureOnce is in flight -> old screenshot suppressed
+    // AND Scenario D: replacement viewer requesting same-quality Q54 enqueues a fresh 2nd screenshot (never starves on doomed gen-1 promise)!
     {
       const srv = await startMockCdp();
       const sess = new CdpSession("ptl-cdp-c", "tgt-c", "https://example.com");
@@ -917,13 +918,23 @@ test("BUG-HOSTD-PORTAL-FIVE-STALE-EDGE-GUARDS-01: OpenCU A->B window switch, And
 
         offOld();
         const offNew = sess.onFrame((f) => seenNew.push(f.data));
-        srv.captureQueue[0]!.reply(Buffer.from("OLD-VIEWER-SHOT").toString("base64"));
+        // Replacement viewer (gen=3) requests same quality 54 while gen-1 capture is still in flight
+        const capNew = sess.captureOnce(true, 54);
+
+        const oldB64 = Buffer.from("OLD-VIEWER-SHOT").toString("base64");
+        const newB64 = Buffer.from("NEW-REPLACEMENT-SHOT").toString("base64");
+        srv.captureQueue[0]!.reply(oldB64);
         await capOld;
-        await new Promise((r) => setTimeout(r, 20));
-        offNew();
+        await waitFor(() => srv.captureQueue.length === 2);
         assert.deepEqual(seenOld, []);
-        assert.deepEqual(seenNew, [], "stale screenshot from prior viewer session must not publish to replacement viewer");
-        assert.equal(sess.getLatestFrame(), null);
+        assert.deepEqual(seenNew, [], "stale gen-1 screenshot must not publish to replacement viewer");
+
+        srv.captureQueue[1]!.reply(newB64);
+        const resNew = await capNew;
+        offNew();
+        assert.equal(resNew?.data, newB64);
+        assert.deepEqual(seenNew, [newB64], "replacement viewer must receive its own fresh 2nd screenshot");
+        assert.equal(sess.getLatestFrame()?.data, newB64);
       } finally {
         sess.close();
         await srv.close();

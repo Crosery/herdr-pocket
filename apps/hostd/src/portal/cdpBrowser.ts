@@ -1118,6 +1118,9 @@ export class CdpSession {
     quality: number;
     format: "jpeg" | "png";
     configGen: number;
+    listenerGen: number;
+    hadListeners: boolean;
+    seq: number;
   } | null = null;
   private screencastConfigGen = 0;
   private listenerSessionGen = 0;
@@ -2963,18 +2966,21 @@ export class CdpSession {
     const q = Math.min(92, Math.max(40, Math.round(qualityOverride ?? this.screencastQuality)));
     const wantPng = formatOverride === "png";
     const startConfigGen = this.screencastConfigGen;
+    const startSeq = this.seq;
+    const hadListeners = this.listeners.size > 0;
+    const startListenerGen = this.listenerSessionGen;
     if (
       this.captureInflight &&
       this.captureInflightMeta &&
       this.captureInflightMeta.configGen === startConfigGen &&
+      this.captureInflightMeta.listenerGen === startListenerGen &&
+      this.captureInflightMeta.hadListeners === hadListeners &&
+      this.captureInflightMeta.seq === startSeq &&
       this.captureInflightMeta.quality === q &&
       this.captureInflightMeta.format === formatOverride
     ) {
       return this.captureInflight;
     }
-    const startSeq = this.seq;
-    const hadListeners = this.listeners.size > 0;
-    const startListenerGen = this.listenerSessionGen;
     const isScreenshotStale = () =>
       this.closed ||
       this.screencastConfigGen !== startConfigGen ||
@@ -3074,7 +3080,15 @@ export class CdpSession {
       }
     });
     this.captureInflight = run;
-    this.captureInflightMeta = { promise: run, quality: q, format: formatOverride, configGen: startConfigGen };
+    this.captureInflightMeta = {
+      promise: run,
+      quality: q,
+      format: formatOverride,
+      configGen: startConfigGen,
+      listenerGen: startListenerGen,
+      hadListeners,
+      seq: startSeq,
+    };
     return run;
   }
 
