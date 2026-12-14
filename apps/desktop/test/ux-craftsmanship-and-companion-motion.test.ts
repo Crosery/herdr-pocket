@@ -163,8 +163,11 @@ test("UX-CRAFT-04: Message-reactive companion expressions, Flow monochrome ink M
   clearCustomCompanionMotionPack("xiaoyang");
   assert.equal(resolveAssistantMotionAsset("xiaoyang", "happy"), null);
 
-  // Reduced-motion & focus-aware video pause guardrails
+  // Reduced-motion & focus-aware video pause guardrails (including live runtime matchMedia change subscription)
   assert.match(avatarChooserSrc, /visibilitychange/);
   assert.match(avatarChooserSrc, /asst-bighead-video/);
+  assert.match(avatarChooserSrc, /function usePrefersReducedMotion\b/);
+  assert.match(avatarChooserSrc, /mq\.addEventListener\("change"/);
+  assert.match(avatarChooserSrc, /mq\.removeEventListener\("change"/);
   assert.doesNotMatch(assistantCallCss, /:has\(/);
 });
