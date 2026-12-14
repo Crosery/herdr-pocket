@@ -155,7 +155,7 @@ test("Windows omits unsupported load averages, sums pagefiles and skips invalid 
   const report = await fixture({
     platform: "win32",
     systemRoot: "C:\\Windows",
-    home: "C:\\Users\\fixture",
+    home: "C:\\Users\\user",
     run: async (cmd) =>
       cmd === "nvidia-smi"
         ? ""
