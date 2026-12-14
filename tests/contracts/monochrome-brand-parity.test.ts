@@ -128,6 +128,7 @@ test("CONTRACT-SITE-README-03: public READMEs, site, and promo film omit legacy 
   const siteSectionsCss = readFileSync(resolve(ROOT, "apps/site/src/styles/sections.css"), "utf8");
   assert.match(siteSectionsCss, /\.hero\s*\{[^}]*overflow-x:\s*clip;/);
   assert.match(siteSectionsCss, /\.hero-copy::before\s*\{[\s\S]*?radial-gradient\(/);
+  assert.match(siteSectionsCss, /@media\s*\(max-width:\s*390px\)\s*\{[\s\S]*?\.nav-inner\.wrap/);
   const siteMainTs = readFileSync(resolve(ROOT, "apps/site/src/main.ts"), "utf8");
   assert.match(siteMainTs, /watchMedia\("\(\s*prefers-reduced-motion:\s*reduce\s*\)"\)/);
   assert.match(siteMainTs, /watchMedia\("\(\s*max-width:\s*900px\s*\)"\)/);

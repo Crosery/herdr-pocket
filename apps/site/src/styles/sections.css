@@ -2276,3 +2276,37 @@ html[data-theme="dark"] .lwb-xy-portrait-wrap {
     padding: 0 10px;
   }
 }
+
+@media (max-width: 390px) {
+  .nav-inner.wrap {
+    padding-inline: 12px;
+    gap: 8px;
+  }
+  .brand {
+    gap: 7px;
+    font-size: 14.5px;
+    min-width: 0;
+  }
+  .brand-mark {
+    width: 26px;
+    height: 26px;
+  }
+  .nav-actions {
+    gap: 5px;
+  }
+  .nav-actions .lang-btn {
+    padding: 0 9px;
+    height: 32px;
+    font-size: 12px;
+  }
+  .nav-actions #theme-toggle {
+    width: 32px;
+    height: 32px;
+  }
+  .nav-actions .gh-link {
+    width: 32px;
+    height: 32px;
+    padding: 0;
+    justify-content: center;
+  }
+}
