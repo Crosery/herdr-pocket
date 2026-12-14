@@ -255,7 +255,29 @@ export class DirectLink {
    * when none does in time (the phone is on another network, a firewall is in the way).
    */
   static open(to: string, offer: DirectOffer, handlers: DirectHandlers, signal?: AbortSignal): Promise<DirectLink> {
-    const key = fromBase64(offer.key);
+    if (
+      !offer ||
+      typeof offer.key !== "string" ||
+      !offer.key ||
+      typeof offer.ticket !== "string" ||
+      !offer.ticket ||
+      !Number.isInteger(offer.port) ||
+      offer.port < 1 ||
+      offer.port > 65535 ||
+      !Array.isArray(offer.addrs) ||
+      offer.addrs.length === 0
+    ) {
+      return Promise.reject(new DirectError("offline", "这台电脑没有可用的直连参数"));
+    }
+    let key: Uint8Array;
+    try {
+      key = fromBase64(offer.key);
+      if (key.byteLength !== 32) {
+        return Promise.reject(new DirectError("offline", "直连密钥无效"));
+      }
+    } catch {
+      return Promise.reject(new DirectError("offline", "直连密钥无效"));
+    }
     return new Promise((resolve, reject) => {
       let left = offer.addrs.length;
       let done = false;
@@ -289,10 +311,17 @@ export class DirectLink {
         reject(new DirectError("offline", why));
       };
       for (const addr of offer.addrs) {
-        const host = formatDirectWsHost(addr);
+        const host = typeof addr === "string" ? formatDirectWsHost(addr) : "";
+        const wsUrl = `ws://${host}:${offer.port}${DIRECT_PATH}?ticket=${encodeURIComponent(offer.ticket)}`;
         let ws: WebSocket;
         try {
-          ws = new WebSocket(`ws://${host}:${offer.port}${DIRECT_PATH}?ticket=${encodeURIComponent(offer.ticket)}`);
+          // Validate URL synchronously in JS before calling React Native's native WebSocketModule.connect,
+          // where OkHttp throws an uncaught IllegalArgumentException on mqt_v_native and crashes Android.
+          if (!host || /[\s/\\?#%]/.test(host)) throw new Error("invalid direct host");
+          const parsed = new URL(wsUrl);
+          const effectivePort = parsed.port ? Number(parsed.port) : 80;
+          if (parsed.protocol !== "ws:" || effectivePort !== offer.port) throw new Error("invalid direct url");
+          ws = new WebSocket(wsUrl);
         } catch {
           // Guard invalid/scoped IPv6 addresses so remaining valid IPs still dial (CLI-P2-01).
           give("直连地址无效");

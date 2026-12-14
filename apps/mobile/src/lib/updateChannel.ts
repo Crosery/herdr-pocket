@@ -70,7 +70,9 @@ export function buildRelayLatestUrl(server: string, channel: UpdateChannel): str
 
 /**
  * Gate for Mobile's automatic UpdatePrompt modal.
- * Stable-channel users NEVER receive an automatic popup for Beta pre-releases.
+ * - Mobile auto-update reminders default OFF (`autoPromptEnabled = false` in Settings); when omitted
+ *   by pure channel callers, defaults to `true` to preserve existing channel eligibility checks.
+ * - Stable-channel users NEVER receive an automatic popup for Beta pre-releases.
  */
 export function shouldShowMobileAutoPrompt(opts: {
   release: MobileReleaseCandidate | null | undefined;
@@ -78,8 +80,10 @@ export function shouldShowMobileAutoPrompt(opts: {
   promptedVersion: string | null | undefined;
   channel: UpdateChannel;
   currentVersion: string;
+  autoPromptEnabled?: boolean;
 }): boolean {
-  const { release, phase, promptedVersion, channel, currentVersion } = opts;
+  const { release, phase, promptedVersion, channel, currentVersion, autoPromptEnabled = true } = opts;
+  if (!autoPromptEnabled) return false;
   if (!release || !release.url || phase !== "available") return false;
   if (promptedVersion === release.version) return false;
   return shouldAutoPromptUpdate({

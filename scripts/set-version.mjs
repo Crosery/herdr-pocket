@@ -23,8 +23,20 @@ if (minor > 999 || patch > 999) {
   console.error("minor and patch must stay below 1000 (they share the Android/Harmony versionCode)");
   process.exit(1);
 }
-// Android/Harmony only install an update with a versionCode at least as high: 1.2.3 -> 1002003.
-const versionCode = major * 1_000_000 + minor * 1_000 + patch;
+// Android/Harmony require strictly monotonic versionCode across beta.1..beta.98 -> stable (99).
+// Matches apps/mobile/plugins/withAndroidBuild.js: 0.3.27-beta.1 -> 302701, 0.3.27 -> 302799.
+const prePart = version.includes("-") ? version.slice(version.indexOf("-") + 1) : "";
+let preSlot = 99;
+if (prePart) {
+  const pm = /(\d+)/.exec(prePart);
+  const n = pm ? Number.parseInt(pm[1], 10) : 1;
+  if (!Number.isInteger(n) || n < 1 || n > 98) {
+    console.error(`prerelease number in "${version}" must be within 1..98 to keep Android/Harmony versionCode unique`);
+    process.exit(1);
+  }
+  preSlot = n;
+}
+const versionCode = major * 100_000_000 + minor * 100_000 + patch * 100 + preSlot;
 
 /** Replace the top-level "version" in place, keeping the file's own formatting. */
 function stampPackage(file) {

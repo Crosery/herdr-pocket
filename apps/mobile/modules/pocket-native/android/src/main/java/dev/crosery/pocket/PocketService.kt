@@ -34,7 +34,11 @@ class PocketService : Service() {
         notifier?.stop()
         return
       }
-      ContextCompat.startForegroundService(ctx, Intent(ctx, PocketService::class.java).setAction(ACTION_SYNC))
+      try {
+        ContextCompat.startForegroundService(ctx, Intent(ctx, PocketService::class.java).setAction(ACTION_SYNC))
+      } catch (_: Throwable) {
+        // Android 14/15/OEM restrictions may refuse background FGS starts (e.g. right after MY_PACKAGE_REPLACED).
+      }
     }
 
     fun startCall(ctx: Context, server: String, token: String) {

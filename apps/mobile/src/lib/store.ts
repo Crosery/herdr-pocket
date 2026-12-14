@@ -94,8 +94,9 @@ interface SettingsState {
   alertDone: boolean;
   /** Whether the notification permission was asked once already. */
   alertsAsked: boolean;
-  /** In-app update: channel (`"stable"` default, `"beta"` opt-in), last check, found release, and prompted version. */
+  /** In-app update: channel (`"stable"` default, `"beta"` opt-in), auto-prompt opt-in (default OFF on mobile), last check, found release, and prompted version. */
   updateChannel: UpdateChannel;
+  updateAutoPrompt: boolean;
   updateCheckedAt: number;
   updateRelease: ReleaseInfo | null;
   updatePrompted: string | null;
@@ -139,6 +140,7 @@ export const useSettings = create<SettingsState>()(
       alertDone: true,
       alertsAsked: false,
       updateChannel: "stable",
+      updateAutoPrompt: false,
       updateCheckedAt: 0,
       updateRelease: null,
       updatePrompted: null,
