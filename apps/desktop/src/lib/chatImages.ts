@@ -883,10 +883,11 @@ function maskMarkdownCode(
     return out;
   };
 
-  // A single trailing `\n` at EOF is not a blank-line paragraph break; keep the tail paragraph live while streaming.
+  // A single trailing `\n` (optionally followed by unfinished whitespace/indentation on the final line
+  // before a second newline arrives) is not a completed blank-line paragraph break; keep the tail paragraph live while streaming.
   const trailingContentEnd =
     maskedLines.length > 1 &&
-    maskedLines[maskedLines.length - 1] === "" &&
+    blankLine[maskedLines.length - 1] &&
     !blankLine[maskedLines.length - 2]
       ? maskedLines.length - 1
       : maskedLines.length;

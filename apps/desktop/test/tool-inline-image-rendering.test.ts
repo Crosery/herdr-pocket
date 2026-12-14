@@ -378,13 +378,29 @@ test("parseMessageImageSegments assistant options ignore inline code and bare re
   });
   assert.deepEqual(streamingCompletedWithStrayTick.targets, ["/tmp/final-ok.png"]);
 
-  // Single trailing LF during streaming must stay masked (not treated as a closed blank-line paragraph break).
-  const streamingTrailingLf = parseMessageImageSegments("In code `cat /tmp/trailing.png\n", {
+  // Single trailing LF (with or without unfinished trailing space/tab/blockquote prefix) during streaming must stay masked.
+  for (const partial of [
+    "In code `cat /tmp/trailing.png\n",
+    "Run `cat /qa/space.png\n ",
+    "Run `cat /qa/space.png\n\t",
+    "Run `cat /qa/space.png\r\n  ",
+    "> Run `cat /qa/space.png\n> ",
+  ]) {
+    const res = parseMessageImageSegments(partial, { ...opts, maskUnclosedInlineCode: true });
+    assert.equal(res.hasInlineImages, false, `streaming partial must stay masked: ${JSON.stringify(partial)}`);
+    assert.deepEqual(res.targets, []);
+  }
+  // Two completed newlines (`\n\n` or `\n \n`) ARE a real paragraph boundary (unmatched tick in para 1 does not swallow para 2).
+  const realParaBreak = parseMessageImageSegments("Note ` stray tick\n\n/tmp/after-para-break.png", {
     ...opts,
     maskUnclosedInlineCode: true,
   });
-  assert.equal(streamingTrailingLf.hasInlineImages, false);
-  assert.deepEqual(streamingTrailingLf.targets, []);
+  assert.deepEqual(realParaBreak.targets, ["/tmp/after-para-break.png"]);
+  const realWsParaBreak = parseMessageImageSegments("Note ` stray tick\n \n/tmp/after-ws-break.png", {
+    ...opts,
+    maskUnclosedInlineCode: true,
+  });
+  assert.deepEqual(realWsParaBreak.targets, ["/tmp/after-ws-break.png"]);
 
   // Literal `> ``` ` inside a top-level 3-tick fence must NOT prematurely close the fence.
   const literalQuotedTicksInFence = parseMessageImageSegments(
