@@ -24,10 +24,12 @@ import {
   spaceKeyDisplayName,
 } from "../src/lib/spaceGroupsStore.ts";
 import {
+  canArmTaskScheduleWake,
   computeTaskTriggerAt,
   createTaskCard,
   taskBoardStore,
   updateTaskCard,
+  validateCreateTaskSchedule,
 } from "../src/lib/taskBoardStore.ts";
 
 const DESKTOP_ROOT = fileURLToPath(new URL("..", import.meta.url));
@@ -270,6 +272,72 @@ describe("Track B Desktop: ChatGPT/Dot Stage, iOS Space Folders, Calendar Schedu
     const moved = updateTaskCard(card.id, { dateKey: "2026-12-15", scheduledTime: "10:00" });
     assert.equal(moved?.triggerAt, computeTaskTriggerAt("2026-12-15", "10:00"));
     assert.equal(moved?.lastTriggeredAt, undefined);
+
+    // Explicit triggerAssistant=false on scheduled create dialog MUST be preserved (never overridden by Boolean(rawSched))
+    const explicitOffPlan = validateCreateTaskSchedule({
+      dateKey: "2027-02-23",
+      scheduledTime: "09:30",
+      triggerAssistant: false,
+      timeZone: "Asia/Shanghai",
+    });
+    assert.equal(explicitOffPlan.ok, true);
+    if (explicitOffPlan.ok) {
+      assert.equal(explicitOffPlan.triggerAssistant, false);
+      const offCard = createTaskCard({
+        title: "仅排期不唤醒",
+        dateKey: explicitOffPlan.dateKey,
+        scheduledTime: explicitOffPlan.scheduledTime,
+        triggerAssistant: explicitOffPlan.triggerAssistant,
+      });
+      assert.equal(offCard.scheduledTime, "09:30");
+      assert.equal(offCard.triggerAssistant, false);
+      // Verify explicit false survives WorkspaceReplica export/rehydration (save & reload)
+      const persisted = taskBoardStore.get().tasks.find((t) => t.id === offCard.id);
+      assert.equal(persisted?.triggerAssistant, false);
+      // Editing scheduledTime on an already-scheduled task keeps explicit false
+      const editedOff = updateTaskCard(offCard.id, { scheduledTime: "10:15" });
+      assert.equal(editedOff?.scheduledTime, "10:15");
+      assert.equal(editedOff?.triggerAssistant, false);
+      // Clearing scheduledTime removes stale triggerAssistant flag completely
+      const clearedOff = updateTaskCard(offCard.id, { scheduledTime: "" });
+      assert.equal(clearedOff?.scheduledTime, undefined);
+      assert.equal(clearedOff?.triggerAt, undefined);
+      assert.equal(clearedOff?.triggerAssistant, undefined);
+    }
+
+    // Empty time + wake checked MUST be rejected; switch armability is false on empty/invalid/backlog/DST-gap
+    assert.equal(canArmTaskScheduleWake("2027-02-23", ""), false);
+    assert.equal(canArmTaskScheduleWake("2027-02-23", "   "), false);
+    assert.equal(canArmTaskScheduleWake("backlog", "09:30"), false);
+    assert.equal(canArmTaskScheduleWake("2026-02-30", "09:30"), false);
+    assert.equal(canArmTaskScheduleWake("2026-03-08", "02:30", "America/New_York"), false);
+    assert.equal(canArmTaskScheduleWake("2027-02-23", "09:30", "Asia/Shanghai"), true);
+
+    const emptyTimeChecked = validateCreateTaskSchedule({
+      dateKey: "2027-02-23",
+      scheduledTime: "",
+      triggerAssistant: true,
+    });
+    assert.equal(emptyTimeChecked.ok, false);
+
+    const invalidDatePlan = validateCreateTaskSchedule({
+      dateKey: "2026-02-30",
+      scheduledTime: "09:30",
+      triggerAssistant: true,
+    });
+    assert.equal(invalidDatePlan.ok, false);
+
+    // Normal ON still works
+    const normalOnPlan = validateCreateTaskSchedule({
+      dateKey: "2027-02-23",
+      scheduledTime: "09:30",
+      triggerAssistant: true,
+      timeZone: "Asia/Shanghai",
+    });
+    assert.equal(normalOnPlan.ok, true);
+    if (normalOnPlan.ok) {
+      assert.equal(normalOnPlan.triggerAssistant, true);
+    }
   });
 
   test("ChatGPT/Dot unified sidebar, centered stage, Grok thinking orb, Calendar source, Web Search config & Swarm stickers invariants", () => {
@@ -326,5 +394,11 @@ describe("Track B Desktop: ChatGPT/Dot Stage, iOS Space Folders, Calendar Schedu
     }
     assert.doesNotMatch(shellCss.slice(shellCss.indexOf(".v3-primary-nav")), /:has\(/);
     assert.doesNotMatch(stage, /<select\b|window\.confirm\(/);
+
+    // 7. Create & Detail calendar wake switch never overrides explicit OFF and disables when time is missing/invalid
+    const taskBoardView = readSrc("src/views/TaskBoardView.tsx");
+    assert.doesNotMatch(taskBoardView, /newTriggerAssistant\s*\|\|\s*Boolean\(rawSched\)/);
+    assert.match(taskBoardView, /disabled=\{!canArmNewWake\}/);
+    assert.match(taskBoardView, /disabled=\{!canArmDetailWake\}/);
   });
 });

@@ -1633,7 +1633,11 @@ export class Assistant {
           dateKey,
           ...(rawSched ? { scheduledTime: rawSched } : {}),
           ...(triggerAt !== undefined ? { triggerAt } : {}),
-          ...(triggerAssistant ? { triggerAssistant: true } : {}),
+          ...(triggerAssistant
+            ? { triggerAssistant: true }
+            : input.trigger_assistant === false && hasScheduleTarget
+              ? { triggerAssistant: false }
+              : {}),
           status,
           priority,
           source: "assistant",

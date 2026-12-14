@@ -483,6 +483,68 @@ export function computeTaskTriggerAt(
   return resolved === null ? undefined : resolved;
 }
 
+/**
+ * Returns whether the given `(dateKey, scheduledTime)` pair resolves to a real wall-clock
+ * trigger instant that can arm automatic assistant wake.
+ */
+export function canArmTaskScheduleWake(
+  dateKey: string,
+  scheduledTime?: string,
+  timeZone?: string,
+): boolean {
+  const normalizedDate = dateKey.trim();
+  const normalizedTime = (scheduledTime ?? "").trim();
+  if (!normalizedDate || normalizedDate === "backlog" || !isValidCalendarDateKey(normalizedDate)) {
+    return false;
+  }
+  if (!normalizedTime || !TASK_SCHEDULED_TIME_RE.test(normalizedTime)) {
+    return false;
+  }
+  return computeTaskTriggerAt(normalizedDate, normalizedTime, timeZone) !== undefined;
+}
+
+export type CreateTaskScheduleValidation =
+  | { ok: true; dateKey: string; scheduledTime?: string; triggerAssistant?: boolean }
+  | { ok: false; error: string };
+
+/**
+ * Validates create-dialog schedule fields without silently overriding an explicit
+ * `triggerAssistant: false` or silently disarming a checked wake switch on empty time.
+ */
+export function validateCreateTaskSchedule(input: {
+  dateKey: string;
+  scheduledTime: string;
+  triggerAssistant: boolean;
+  timeZone?: string;
+}): CreateTaskScheduleValidation {
+  const dateKey = input.dateKey.trim();
+  if (!dateKey || (dateKey !== "backlog" && !isValidCalendarDateKey(dateKey))) {
+    return { ok: false, error: "排期日期无效，请填写合法的 YYYY-MM-DD 或 backlog" };
+  }
+  const rawSched = input.scheduledTime.trim();
+  if (rawSched && !TASK_SCHEDULED_TIME_RE.test(rawSched)) {
+    return { ok: false, error: "触发时段格式应为 HH:MM 或 HH:MM-HH:MM，如 09:30 或 14:00-15:00" };
+  }
+  if (dateKey === "backlog" && (rawSched || input.triggerAssistant)) {
+    return { ok: false, error: "待排期任务没有具体日期，无法开启定时自动唤醒；请先选择具体排期日期" };
+  }
+  if (!rawSched) {
+    if (input.triggerAssistant) {
+      return { ok: false, error: "开启到点唤醒小羊需要先填写触发时段（如 09:30）" };
+    }
+    return { ok: true, dateKey };
+  }
+  if (computeTaskTriggerAt(dateKey, rawSched, input.timeZone) === undefined) {
+    return { ok: false, error: "该时段在当前时区不存在（如夏令时跳变空窗），请调整时间" };
+  }
+  return {
+    ok: true,
+    dateKey,
+    scheduledTime: rawSched,
+    triggerAssistant: input.triggerAssistant,
+  };
+}
+
 export function createTaskCard(input: {
   title: string;
   goal?: string;
@@ -523,6 +585,7 @@ export function createTaskCard(input: {
   const canSchedule = explicitTriggerAt !== undefined || computedTriggerAt !== undefined;
   const scheduledTime = validFormatSched && canSchedule ? validFormatSched : undefined;
   const triggerAt = explicitTriggerAt ?? computedTriggerAt;
+  const explicitTriggerFalse = canSchedule && input.triggerAssistant === false;
   const triggerAssistant =
     canSchedule &&
     (typeof input.triggerAssistant === "boolean"
@@ -536,7 +599,11 @@ export function createTaskCard(input: {
     dateKey,
     ...(scheduledTime ? { scheduledTime } : {}),
     ...(triggerAt !== undefined ? { triggerAt } : {}),
-    ...(triggerAssistant ? { triggerAssistant: true } : {}),
+    ...(triggerAssistant
+      ? { triggerAssistant: true }
+      : explicitTriggerFalse
+        ? { triggerAssistant: false }
+        : {}),
     status: input.status ?? "todo",
     priority: input.priority ?? "p1",
     ...(input.assigneeAgentKey ? { assigneeAgentKey: input.assigneeAgentKey } : {}),
@@ -590,7 +657,7 @@ export function updateTaskCard(id: string, patch: Partial<Omit<TaskCard, "id" | 
         }
       }
     }
-    if (next.triggerAssistant && next.triggerAt === undefined && !(next.dateKey !== "backlog" && next.scheduledTime)) {
+    if (next.triggerAssistant !== undefined && next.triggerAt === undefined && !(next.dateKey !== "backlog" && next.scheduledTime)) {
       delete next.triggerAssistant;
     }
     if (next.triggerAt !== undefined && next.lastTriggeredAt !== undefined && next.triggerAt > next.lastTriggeredAt) {
