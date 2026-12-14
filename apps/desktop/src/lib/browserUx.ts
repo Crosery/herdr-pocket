@@ -26,6 +26,9 @@ const REMOTE_WHEEL_CREDIT = 4;
 // Keep the existing display-paced limits for OS windows, VPN, WebRTC and relay.
 const DIRECT_WHEEL_INTERVAL_MS = 8;
 const RELAY_WHEEL_INTERVAL_MS = 28;
+// Allow a full 30 Hz display interval (two 60 Hz frames) before draining input
+// without a paint. WebKit can suspend rAF while still delivering wheel events.
+const WHEEL_FRAME_DEADLINE_MS = Math.ceil(1000 / 30);
 
 function mergeWheel(previous: WheelInput | undefined, next: WheelInput): WheelInput {
   return previous
@@ -77,11 +80,40 @@ export function createStageWheelQueue(
   cancel: (id: number) => void = id => cancelAnimationFrame(id),
 ) {
   const queue = createLocalWheelQueue();
-  let tick: number | undefined;
+  type WheelTick = { frame: number; deadline?: ReturnType<typeof setTimeout> };
+  let tick: WheelTick | undefined;
   let lastSent = -Infinity;
   let pending: { input: WheelInput; send: SendWheel; transport: PortalFrameTransport; browser: boolean } | undefined;
-  const flush = () => {
+  const cancelTick = () => {
+    if (!tick) return;
+    cancel(tick.frame);
+    if (tick.deadline !== undefined) clearTimeout(tick.deadline);
     tick = undefined;
+  };
+  const scheduleTick = () => {
+    if (!tick) {
+      const owner: WheelTick = {
+        frame: schedule(() => {
+          if (tick !== owner) return;
+          if (owner.deadline !== undefined) clearTimeout(owner.deadline);
+          tick = undefined;
+          flush();
+        }),
+      };
+      tick = owner;
+    }
+    // Arm once for real queued input, never for the idle tick following a LAN
+    // send. Neither an old frame nor a late timeout may drain a new tab.
+    if (pending?.browser && tick.deadline === undefined) {
+      const owner = tick;
+      owner.deadline = setTimeout(() => {
+        if (tick !== owner) return;
+        cancelTick();
+        flush();
+      }, WHEEL_FRAME_DEADLINE_MS);
+    }
+  };
+  const flush = () => {
     if (!pending) return;
     const { input, send, transport, browser } = pending;
     const lanBrowser = browser && transport === "lan-p2p";
@@ -90,7 +122,7 @@ export function createStageWheelQueue(
       : transport === "relay" ? RELAY_WHEEL_INTERVAL_MS : DIRECT_WHEEL_INTERVAL_MS;
     const now = performance.now();
     if (now - lastSent < interval) {
-      tick = schedule(flush);
+      scheduleTick();
       return;
     }
     pending = undefined;
@@ -98,7 +130,7 @@ export function createStageWheelQueue(
     lastSent = now;
     if (browser) queue.push(input, send, REMOTE_WHEEL_CREDIT);
     else void Promise.resolve(send(input)).catch(() => {});
-    if (lanBrowser) tick = schedule(flush);
+    if (lanBrowser) scheduleTick();
   };
   return {
     push(input: WheelInput, send: SendWheel, transport: PortalFrameTransport, browser: boolean) {
@@ -108,18 +140,17 @@ export function createStageWheelQueue(
       // tick so a high-rate trackpad doesn't generate unseen full-screen JPEGs.
       const startLan = transport === "lan-p2p" && (tick === undefined || (pending && pending.transport !== transport));
       if (browser && (transport === "local" || startLan)) {
-        if (tick !== undefined) cancel(tick);
-        tick = startLan ? schedule(flush) : undefined;
+        cancelTick();
         pending = undefined;
+        if (startLan) scheduleTick();
         queue.push(input, send, transport === "local" ? LOCAL_WHEEL_CREDIT : REMOTE_WHEEL_CREDIT);
       } else {
         pending = { input, send, transport, browser };
-        tick ??= schedule(flush);
+        scheduleTick();
       }
     },
     clear() {
-      if (tick !== undefined) cancel(tick);
-      tick = undefined;
+      cancelTick();
       pending = undefined;
       lastSent = -Infinity;
       queue.clear();
