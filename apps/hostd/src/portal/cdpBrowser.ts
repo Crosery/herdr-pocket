@@ -1092,6 +1092,8 @@ function approxBase64ByteLen(b64: string): number {
   return Math.max(0, Math.floor((b64.length * 3) / 4) - pad);
 }
 
+type ScreencastMetadata = { deviceWidth?: number; deviceHeight?: number; timestamp?: number };
+
 export class CdpSession {
   portalId: string;
   readonly targetId: string;
@@ -1345,7 +1347,7 @@ export class CdpSession {
   // surface in device-independent pixels (e.g. 1280 * 1.5 / 2 = 960). It encodes a
   // different JPEG, sometimes delivered after the screenshot. Only filter this
   // exact geometry when the live stream proved the emulated viewport beforehand.
-  private isScreenshotSurface(meta?: { deviceWidth?: number; deviceHeight?: number }): boolean {
+  private isScreenshotSurface(meta?: ScreencastMetadata): boolean {
     if (!this.sharpenedJpeg || !this.lastCastMatchedViewport || this.managedExternally || this.isLoading) return false;
     const scale = this.viewportDpr / this.backingScale;
     return (
@@ -1357,9 +1359,10 @@ export class CdpSession {
     );
   }
 
-  // captureScreenshot can re-emit the preceding JPEG. Acknowledge it without replacing
-  // the sharp frame or rearming another screenshot when both pixels and navigation match.
-  private acceptMotionFrame(data: string): boolean {
+  // Only a JPEG we actually publish can establish the geometry for a later
+  // screenshot. Blank transitions and captureScreenshot echoes leave it intact.
+  private acceptMotionFrame(data: string, now: number, meta?: ScreencastMetadata): boolean {
+    if (this.dropBlankFrame(approxBase64ByteLen(data), now)) return false;
     const frame = this.latestFrame;
     if (
       data === this.sharpenedJpeg &&
@@ -1369,6 +1372,7 @@ export class CdpSession {
       frame.canGoForward === this.canGoForward
     ) return false;
     this.sharpenedJpeg = undefined;
+    this.lastCastMatchedViewport = meta?.deviceWidth === this.viewportW && meta.deviceHeight === this.viewportH;
     return true;
   }
 
@@ -2026,7 +2030,7 @@ export class CdpSession {
         const sessionId = Number(msg.params.sessionId ?? 0);
         void this.cdp("Page.screencastFrameAck", { sessionId }).catch(() => {});
         if (this.listeners.size === 0) return this.scheduleScreencastStop();
-        const meta = msg.params.metadata;
+        const meta: ScreencastMetadata | undefined = msg.params.metadata;
         if (this.isScreenshotSurface(meta)) return;
         const now = Date.now();
         if (this.isLateScreencast(meta?.timestamp, now)) return;
@@ -2034,9 +2038,7 @@ export class CdpSession {
         if (!this.hasExplicitViewport && this.managedExternally) {
           this.syncExternalFrameViewport(meta);
         }
-        if (this.dropBlankFrame(approxBase64ByteLen(dataStr), now)) return;
-        if (!this.acceptMotionFrame(dataStr)) return;
-        this.lastCastMatchedViewport = meta?.deviceWidth === this.viewportW && meta.deviceHeight === this.viewportH;
+        if (!this.acceptMotionFrame(dataStr, now, meta)) return;
         const rawBytes = Buffer.from(dataStr, "base64");
         this.emitFrame({
           portalId: this.portalId,
