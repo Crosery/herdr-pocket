@@ -69,7 +69,25 @@ test("FEAT-XIAOYANG-EMOTION-01: zero-compute lexical emotion matcher covers 12 m
   assert.equal(matchMessageEmotion("好困啊，做完就下课休息"), "sleepy");
 
   // Negation & polarity guards must NEVER produce false-positive happy
-  for (const neg of ["还没完成", "测试没通过", "这界面太丑了", "网站特别卡", "not done yet", "构建报错了"]) {
+  for (const neg of [
+    "还没完成",
+    "还没有完成",
+    "测试没通过",
+    "测试没有通过",
+    "没有成功",
+    "我不喜欢",
+    "没有搞定",
+    "这界面太丑了",
+    "网站特别卡",
+    "not done yet",
+    "not ready",
+    "not passed",
+    "not successful",
+    "not merged",
+    "not great",
+    "构建报错了",
+  ]) {
+    assert.notEqual(matchMessageEmotion(neg), "happy", `negated text must never match happy: "${neg}"`);
     assert.equal(matchMessageEmotion(neg), "alert", `expected alert for "${neg}"`);
   }
 
@@ -91,18 +109,39 @@ test("FEAT-XIAOYANG-EMOTION-01: zero-compute lexical emotion matcher covers 12 m
     }),
     "greeting",
   );
+  // Neutral assistant reply must stay idle even when a celebratory background notice sits nearby
+  assert.equal(
+    deriveCompanionMood({
+      busy: false,
+      lastConversationRole: "assistant",
+      lastConversationText: "我正在这里",
+      lastNoticeText: "任务已完成",
+    }),
+    "idle",
+  );
   // Empty/calm conversation with background blocked agents still surfaces alert
   assert.equal(deriveCompanionMood({ busy: false, blockedCount: 2 }), "alert");
 
-  // Background notices do not overwrite the latest real conversation turn
+  // Background notices (even with error:true) do not overwrite the latest real conversation turn or error flag
   const items: AssistantItem[] = [
     { id: "u1", ts: 1, role: "user", text: "你好" },
     { id: "a1", ts: 2, role: "assistant", text: "你好呀，今天想先忙点什么？" },
-    { id: "n1", ts: 3, role: "notice", text: "Fixing C 有进展", notice: { kind: "info", title: "Fixing C · 有进展", body: "..." } },
+    { id: "n1", ts: 3, role: "notice", text: "Fixing C 有进展", error: true, notice: { kind: "info", title: "Fixing C · 有进展", body: "..." } },
   ];
   const ctx = selectLatestConversationContext(items);
   assert.equal(ctx.lastConversation?.id, "a1");
   assert.equal(ctx.lastNotice?.id, "n1");
+  assert.equal(ctx.latestHasError, false, "synthetic notice error must not override clean latest conversation turn");
+  assert.equal(
+    deriveCompanionMood({
+      busy: false,
+      lastConversationRole: ctx.lastConversation?.role,
+      lastConversationText: ctx.lastConversation?.text,
+      lastNoticeText: ctx.lastNotice?.text,
+      hasError: ctx.latestHasError,
+    }),
+    "greeting",
+  );
 
   // Zero-compute performance budget: 2,000 emotion evaluations finish in < 50 ms
   const t0 = performance.now();

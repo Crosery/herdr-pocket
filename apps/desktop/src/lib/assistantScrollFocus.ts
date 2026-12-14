@@ -72,6 +72,9 @@ export function selectLatestConversationContext(items: readonly AssistantItem[])
     }
     if (lastConversation && lastNotice) break;
   }
-  const latestHasError = Boolean(lastConversation?.error || (items.length > 0 && items[items.length - 1]!.error));
+  // Only let errors from the real conversation (or from a notice when there is no conversation yet) override mood.
+  const latestHasError = lastConversation
+    ? Boolean(lastConversation.error)
+    : Boolean(lastNotice?.error);
   return { lastConversation, lastNotice, latestHasError };
 }

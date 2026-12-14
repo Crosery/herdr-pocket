@@ -497,7 +497,8 @@ export function moodToCompanionExpression(mood: CompanionMood): CompanionExpress
   return (COMPANION_MOOD_META[mood] ?? COMPANION_MOOD_META.idle).expression;
 }
 
-const NEGATED_HAPPY_RE = /(没完成|未完成|还没完成|没通过|未通过|不开心|不好看|太丑|不满意|没成功|失败|not\s+done|not\s+fixed|didn['’]?t\s+pass)/i;
+const NEGATED_HAPPY_RE =
+  /(?:没|没有|未|还没|还没有|并未|并不|不太|不够|不|无法|未能)\s*(?:完成|通过|全绿|搞定|成功|合并|发布|上线|满意|开心|喜欢|好用|好看|行|ok|ready)|(?:not|no|never|didn['’]?t|don['’]?t|doesn['’]?t|isn['’]?t|aren['’]?t|wasn['’]?t|weren['’]?t|haven['’]?t|hasn['’]?t|won['’]?t|can['’]?t)\s+(?:yet\s+)?(?:done|fixed|pass(?:ed)?|green|merged|ready|success(?:ful)?|great|good|nice|awesome|happy|working|ok)/i;
 const MOOD_GREETING_RE = /(?:^|[\s,，!！。])(?:你好|您好|嗨|哈喽|早安|早上好|下午好|晚上好|在吗|\b(?:hello|hi|hey|yo|good\s+morning|good\s+evening)\b)(?:$|[\s,，!！。呀啊呢嘛~～])/i;
 const MOOD_ALERT_RE = /(报错|失败|异常|错误|阻塞|需要你|待确认|无法|超时|崩溃|卡死|卡顿|很卡|太卡|好卡|特别卡|非常卡|丑|bug|error|failed|crash|broken|blocked|warning|timeout|laggy)/i;
 const MOOD_HAPPY_RE = /(谢谢|感谢|太棒|厉害|好看|喜欢|牛|赞|完成|通过|全绿|搞定|成功|已合并|已发布|上线|没问题|好的|哈哈|嘿嘿|nice|awesome|great|thanks|thank\s+you|done|passed|green|merged|ready|fixed|success)/i;
@@ -590,6 +591,8 @@ export function deriveCompanionMood(input: {
     const matched = matchMessageEmotion(convoText);
     if (matched) return matched;
     if (input.lastConversationRole === "user") return "listening";
+    // Neutral assistant conversation turn must stay idle (never leak background notice mood into active chat)
+    return (input.blockedCount ?? 0) > 0 ? "alert" : "idle";
   }
 
   if ((input.blockedCount ?? 0) > 0) return "alert";
