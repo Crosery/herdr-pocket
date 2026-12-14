@@ -467,7 +467,34 @@ describe("Issues #56 & #57: Mobile UI & contract guardrails", () => {
     assert.match(portalSrc, /binaryFrames:\s*true/);
     assert.match(portalSrc, /resolveMobilePortalFrameUri/);
     assert.match(portalSrc, /PortalGestureClassifier/);
+    assert.match(portalSrc, /onPanResponderStart:\s*\(evt\)\s*=>/);
+    assert.match(portalSrc, /if\s*\(gestureClassifierRef\.current\.getTwoFingerMode\(\)\s*!==\s*null\)\s*return;/);
     assert.match(portalSrc, /landscapeRotated/);
+
+    // Staggered second-finger regression: 1st finger grant -> +16ms 2nd finger start (no MOVE) -> right click & zero long-press drag
+    const gStagger = new PortalGestureClassifier();
+    gStagger.setStageSize(360, 240);
+    assert.equal(gStagger.begin([{ x: 100, y: 120 }], 1000).kind, "none");
+    assert.equal(gStagger.getTwoFingerMode(), null);
+    assert.equal(gStagger.begin([{ x: 100, y: 120 }, { x: 160, y: 120 }], 1016).kind, "none");
+    assert.equal(gStagger.getTwoFingerMode(), "undecided");
+    const rightTap = gStagger.end(1080);
+    assert.equal(rightTap.kind, "right_click");
+
+    // Staggered second finger held 400ms still without MOVE -> checkLongPress is a no-op and release sends nothing
+    const gHold = new PortalGestureClassifier();
+    gHold.setStageSize(360, 240);
+    gHold.begin([{ x: 100, y: 120 }], 2000);
+    gHold.begin([{ x: 100, y: 120 }, { x: 160, y: 120 }], 2016);
+    assert.equal(gHold.checkLongPress(2416).kind, "none");
+    assert.equal(gHold.end(2416).kind, "none");
+
+    // Active single-finger long-press drag followed by staggered 2nd finger -> emits drag_end to release left button
+    const gDragRelease = new PortalGestureClassifier();
+    gDragRelease.setStageSize(360, 240);
+    gDragRelease.begin([{ x: 120, y: 120 }], 3000);
+    assert.equal(gDragRelease.checkLongPress(3400).kind, "drag_start");
+    assert.equal(gDragRelease.begin([{ x: 120, y: 120 }, { x: 180, y: 120 }], 3450).kind, "drag_end");
     assert.match(portalSrc, /Ctrl\+C/);
     assert.match(portalSrc, /Cmd\+Tab/);
     assert.match(portalSrc, /Alt\+Tab/);

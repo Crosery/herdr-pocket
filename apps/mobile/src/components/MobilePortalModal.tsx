@@ -1726,8 +1726,14 @@ export function MobilePortalModal({
         const decision = gestureClassifierRef.current.begin(touches, nowMs);
         if (decision.kind === "drag_end") {
           setLongPressDragging(false);
-          const pt = resolveTargetNxNy(decision.x, decision.y);
-          void sendInputRef.current({ type: "pointer", action: "up", nx: pt.nx, ny: pt.ny, button: "left" });
+          if (controlModeRef.current !== "view") {
+            const pt =
+              controlModeRef.current === "trackpad"
+                ? cursorRef.current
+                : resolveTargetNxNy(decision.x, decision.y);
+            pendingMoveRef.current = null;
+            void sendInputRef.current({ type: "pointer", action: "up", nx: pt.nx, ny: pt.ny, button: "left" });
+          }
         }
         if (touches.length === 1 && controlModeRef.current !== "view") {
           longPressTimerRef.current = setTimeout(() => {
@@ -1748,6 +1754,28 @@ export function MobilePortalModal({
               });
             }
           }, PORTAL_LONG_PRESS_DRAG_MS);
+        }
+      },
+      onPanResponderStart: (evt) => {
+        const touches = extractLogicalTouches(evt);
+        if (touches.length < 2) return;
+        // Staggered second finger landing after initial single-finger grant: cancel pending
+        // single-finger long-press immediately and escalate to two-finger session without waiting for MOVE.
+        clearLongPressTimer();
+        if (gestureClassifierRef.current.getTwoFingerMode() !== null) return;
+        gestureClassifierRef.current.setStageSize(stageGeomRef.current.width, stageGeomRef.current.height);
+        gestureClassifierRef.current.setViewport(viewportRef.current);
+        const decision = gestureClassifierRef.current.begin(touches, Date.now());
+        if (decision.kind === "drag_end") {
+          setLongPressDragging(false);
+          if (controlModeRef.current !== "view") {
+            const pt =
+              controlModeRef.current === "trackpad"
+                ? cursorRef.current
+                : resolveTargetNxNy(decision.x, decision.y);
+            pendingMoveRef.current = null;
+            void sendInputRef.current({ type: "pointer", action: "up", nx: pt.nx, ny: pt.ny, button: "left" });
+          }
         }
       },
       onPanResponderMove: (evt) => {
