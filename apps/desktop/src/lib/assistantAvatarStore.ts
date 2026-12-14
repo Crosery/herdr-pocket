@@ -55,16 +55,40 @@ export const ASSISTANT_AVATAR_OPTIONS: readonly AssistantAvatarOption[] = [
     },
   },
   {
-    id: "xiaoyang-geek",
-    label: "极客小羊",
-    tagline: "圆框眼镜",
-    asset: "avatars/xiaoyang-geek.webp",
+    id: "xiaoyang-ink-command",
+    label: "指挥小羊",
+    tagline: "多机指挥",
+    asset: "avatars/xiaoyang-ink-command.webp",
   },
   {
-    id: "xiaoyang-night",
-    label: "夜猫小羊",
-    tagline: "深夜值守",
-    asset: "avatars/xiaoyang-night.webp",
+    id: "xiaoyang-ink-workbench",
+    label: "编码小羊",
+    tagline: "双屏专注",
+    asset: "avatars/xiaoyang-ink-workbench.webp",
+  },
+  {
+    id: "xiaoyang-ink-browser",
+    label: "浏览小羊",
+    tagline: "AI 浏览器",
+    asset: "avatars/xiaoyang-ink-browser.webp",
+  },
+  {
+    id: "xiaoyang-ink-calendar",
+    label: "日程小羊",
+    tagline: "定时排期",
+    asset: "avatars/xiaoyang-ink-calendar.webp",
+  },
+  {
+    id: "xiaoyang-ink-telemetry",
+    label: "遥测小羊",
+    tagline: "主机巡检",
+    asset: "avatars/xiaoyang-ink-telemetry.webp",
+  },
+  {
+    id: "xiaoyang-ink-mobile",
+    label: "随行小羊",
+    tagline: "掌上连接",
+    asset: "avatars/xiaoyang-ink-mobile.webp",
   },
   {
     id: "kuro-cat",
@@ -91,6 +115,59 @@ export const ASSISTANT_AVATAR_OPTIONS: readonly AssistantAvatarOption[] = [
     asset: "avatars/panda-ops.webp",
   },
 ];
+
+export type InkSceneKey = "command" | "workbench" | "browser" | "calendar" | "telemetry" | "mobile";
+
+export interface InkSceneArtEntry {
+  key: InkSceneKey;
+  label: string;
+  alt: string;
+  /** Relative path under `public/assets/`. */
+  asset: string;
+}
+
+export const INK_SCENE_ART: Readonly<Record<InkSceneKey, InkSceneArtEntry>> = {
+  command: {
+    key: "command",
+    label: "多机指挥",
+    alt: "墨线小羊多机编排插画",
+    asset: "avatars/xiaoyang-ink-command.webp",
+  },
+  workbench: {
+    key: "workbench",
+    label: "双屏工作台",
+    alt: "墨线小羊双屏编码插画",
+    asset: "avatars/xiaoyang-ink-workbench.webp",
+  },
+  browser: {
+    key: "browser",
+    label: "浏览器操控",
+    alt: "墨线小羊浏览器操控插画",
+    asset: "avatars/xiaoyang-ink-browser.webp",
+  },
+  calendar: {
+    key: "calendar",
+    label: "日程排期",
+    alt: "墨线小羊任务日程插画",
+    asset: "avatars/xiaoyang-ink-calendar.webp",
+  },
+  telemetry: {
+    key: "telemetry",
+    label: "主机遥测",
+    alt: "墨线小羊主机遥测插画",
+    asset: "avatars/xiaoyang-ink-telemetry.webp",
+  },
+  mobile: {
+    key: "mobile",
+    label: "移动随行",
+    alt: "墨线小羊移动随行插画",
+    asset: "avatars/xiaoyang-ink-mobile.webp",
+  },
+} as const;
+
+export function resolveInkSceneArt(scene: InkSceneKey): InkSceneArtEntry {
+  return INK_SCENE_ART[scene];
+}
 
 const OPTION_BY_ID = new Map(ASSISTANT_AVATAR_OPTIONS.map((o) => [o.id, o]));
 export const DEFAULT_ASSISTANT_AVATAR_ID = ASSISTANT_AVATAR_OPTIONS[0]!.id;

@@ -5172,9 +5172,9 @@ html[data-app-focused="false"] .update-toast-card,
 
 .device-section-head {
   display: flex;
-  align-items: baseline;
+  align-items: center;
   flex-wrap: wrap;
-  gap: 4px 10px;
+  gap: 6px 10px;
   padding-top: 4px;
 }
 
@@ -10365,6 +10365,76 @@ html[data-client="h5"] .mobile-shell {
   display: flex;
   flex-direction: column;
   gap: 3px;
+}
+
+.ext-detail-head.has-ink {
+  flex-direction: row;
+  align-items: center;
+  gap: 12px;
+}
+
+.ext-detail-head-copy {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  min-width: 0;
+}
+
+.ink-scene-badge {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex: none;
+  width: 34px;
+  height: 34px;
+  border-radius: 10px;
+  overflow: hidden;
+  background: var(--surface);
+  border: 1px solid color-mix(in srgb, var(--ink) 14%, var(--divider));
+  box-shadow: 0 1px 2px color-mix(in srgb, var(--ink) 6%, transparent);
+  transition: transform 180ms cubic-bezier(0.22, 1, 0.36, 1), border-color 160ms ease;
+}
+
+.ink-scene-badge.is-sm {
+  width: 30px;
+  height: 30px;
+  border-radius: 9px;
+}
+
+.ink-scene-badge.is-lg {
+  width: 44px;
+  height: 44px;
+  border-radius: 12px;
+}
+
+.ink-scene-badge img {
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+  display: block;
+}
+
+:root[data-theme="dark"] .ink-scene-badge {
+  background: color-mix(in srgb, var(--ink) 92%, var(--surface));
+  border-color: color-mix(in srgb, var(--ink) 22%, var(--divider));
+  box-shadow: 0 2px 6px color-mix(in srgb, var(--bg) 48%, transparent);
+}
+
+@media (hover: hover) {
+  .ink-scene-badge:hover {
+    transform: translateY(-1px) scale(1.04);
+    border-color: color-mix(in srgb, var(--ink) 28%, var(--divider));
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .ink-scene-badge {
+    transition: none;
+  }
+  .ink-scene-badge:hover {
+    transform: none;
+  }
 }
 
 .ext-detail-head h3 {

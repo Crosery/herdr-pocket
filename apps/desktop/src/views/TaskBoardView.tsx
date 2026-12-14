@@ -58,6 +58,8 @@ import {
   type DetailEditableField,
 } from "../lib/taskSyncUi";
 import { isMockServer } from "../lib/mock";
+import { assetUrl } from "../lib/bridge";
+import { resolveInkSceneArt } from "../lib/assistantAvatarStore";
 import { liveStore, settingsStore } from "../lib/store";
 import { openAgentTab } from "../shell/shellStore";
 import { VendorIcon } from "../components/MascotAndVendor";
@@ -549,7 +551,16 @@ export const TaskBoardView = memo(function TaskBoardView() {
       <header className="tb-head">
         <div className="tb-head-left">
           <div className="tb-title-group">
-            <Calendar size={15} />
+            <span className="ink-scene-badge is-sm" aria-hidden="true">
+              <img
+                src={assetUrl(resolveInkSceneArt("calendar").asset)}
+                alt=""
+                width={28}
+                height={28}
+                loading="lazy"
+                decoding="async"
+              />
+            </span>
             <h2>任务</h2>
             <span className="tb-count mono num">{tasks.length}</span>
           </div>
