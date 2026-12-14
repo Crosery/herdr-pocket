@@ -8,16 +8,15 @@
       name="description"
       content="Herdr Pocket 把每台电脑上 herdr 里的 coding agent（Claude Code、Codex、Gemini、OpenCode……）装进 Android、iOS、鸿蒙（HarmonyOS NEXT）手机与 Windows / macOS / Linux 桌面客户端：实时状态、排版好的对话、终端直连，小羊助理主动提醒，支持语音通话，中转服务自己部署。"
     />
-    <meta name="theme-color" content="#FFF6F9" media="(prefers-color-scheme: light)" />
-    <meta name="theme-color" content="#1C1722" media="(prefers-color-scheme: dark)" />
+    <meta name="theme-color" content="#F8F8F7" media="(prefers-color-scheme: light)" />
+    <meta name="theme-color" content="#090A0D" media="(prefers-color-scheme: dark)" />
     <meta property="og:type" content="website" />
     <meta property="og:title" content="Herdr Pocket" />
-    <meta property="og:description" content="Every coding agent on every computer, in your pocket. 开源、自托管的全平台（Android · iOS · HarmonyOS NEXT · Windows · macOS · Linux）agent 遥控器。" />
+    <meta property="og:description" content="Every coding agent on every computer, under one quiet command. Open-source, self-hosted control plane across macOS, Windows, Linux, iOS, Android, and HarmonyOS NEXT." />
     <meta property="og:image" content="og.jpg" />
     <meta name="twitter:card" content="summary_large_image" />
     <link rel="icon" type="image/png" sizes="64x64" href="favicon.png" />
     <link rel="apple-touch-icon" href="apple-touch-icon.png" />
-    <link rel="preload" as="image" href="assets/mascot/idle-poster.webp" fetchpriority="high" />
     <script>
       // Apply theme and language before first paint to avoid a flash.
       (function () {
@@ -43,13 +42,13 @@
           <span>Herdr Pocket</span>
         </a>
         <nav class="nav-links" aria-label="Sections">
+          <a href="#workbench-live" data-i18n="nav.live">在线体验</a>
           <a href="#download" data-i18n="nav.download">下载</a>
           <a href="#how" data-i18n="nav.how">工作原理</a>
           <a href="#views" data-i18n="nav.views">移动视图</a>
           <a href="#desktop" data-i18n="nav.desktop">桌面与插件</a>
           <a href="#assistant" data-i18n="nav.assistant">小羊助理</a>
           <a href="#deploy" data-i18n="nav.deploy">部署</a>
-          <a href="#faq" data-i18n="nav.faq">常见问题</a>
         </nav>
         <div class="nav-actions">
           <button class="icon-btn lang-btn" id="lang-toggle" type="button" aria-label="Switch language">
@@ -74,42 +73,199 @@
         <div class="hero-grain" aria-hidden="true"></div>
         <div class="hero-inner wrap">
           <div class="hero-copy">
-            <p class="pill hero-pill"><span class="pulse-dot"></span><span data-i18n="hero.pill">开源 · 自托管 · 全端支持</span></p>
-            <h1 class="hero-title" data-i18n="hero.title" data-split>所有电脑上的<br />coding agent，<br /><em>都装进你的口袋。</em></h1>
+            <div class="hero-brand-row">
+              <img class="hero-emblem" src="assets/brand/logo-160.webp" width="52" height="52" alt="Herdr Pocket" />
+              <p class="pill hero-pill"><span class="pulse-dot"></span><span data-i18n="hero.pill">开源 · 自托管 · 全端同源</span></p>
+            </div>
+            <h1 class="hero-title" data-i18n="hero.title" data-split>所有电脑上的 Agent，<br /><em>尽在一处从容掌控。</em></h1>
             <p class="hero-sub" data-i18n="hero.sub">
-              Herdr Pocket 把 herdr 里跑着的 Claude Code、Codex、Gemini、OpenCode…… 接到 Android、iOS、鸿蒙手机与 Windows / macOS / Linux 桌面端：看状态、读对话、敲终端。小羊助理替你盯着，谁跑完了、谁卡住了，第一时间告诉你。
+              连接每台电脑上的 Claude Code、Codex、Gemini 与原生终端，加密 P2P 直连，离开工位也能随时接管。
             </p>
             <div class="hero-ctas">
               <a class="btn btn-accent" id="hero-dl-btn" href="#download">
                 <span data-i18n="hero.cta1">下载客户端</span>
                 <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M5 12h14M13 6l6 6-6 6" /></svg>
               </a>
-              <a class="btn btn-ghost" href="#deploy">
-                <span data-i18n="hero.cta3">2 分钟自托管部署</span>
+              <a class="btn btn-ghost" href="#workbench-live">
+                <span data-i18n="hero.ctaLive">在线体验工作台</span>
               </a>
-              <a class="btn btn-ghost" href="#video" data-play-video>
-                <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M8 5.5v13l11-6.5-11-6.5Z" /></svg>
-                <span data-i18n="hero.cta2">看 90 秒介绍</span>
+              <a class="btn btn-ghost" href="#deploy">
+                <span data-i18n="hero.cta3">2 分钟自托管</span>
               </a>
             </div>
             <a class="hero-needs" href="#parts">
-              <span data-i18n="hero.needs">需要三样东西：</span>
-              <b data-i18n="hero.need1">你的服务器</b><b data-i18n="hero.need2">手机或电脑客户端</b><b data-i18n="hero.need3">装了 herdr 的电脑</b>
+              <span data-i18n="hero.needs">三端协同：</span>
+              <b data-i18n="hero.need1">自建中转</b><b data-i18n="hero.need2">全端客户端</b><b data-i18n="hero.need3">受控电脑 hostd</b>
             </a>
           </div>
 
           <div class="stage" id="stage">
-            <div class="stage-glow" aria-hidden="true"></div>
-            <div class="orbit" id="orbit" aria-hidden="true"></div>
-            <button class="mascot-btn" id="mascot" type="button" aria-label="小羊 / Xiaoyang">
-              <img class="mascot-img" src="assets/mascot/idle-poster.webp" data-anim="assets/mascot/idle.webp" data-tap="assets/mascot/tap.webp" width="420" height="420" alt="" />
-            </button>
-            <div class="mascot-cloud" aria-hidden="true"><i></i><i></i><i></i><i></i><i></i></div>
-            <div class="say" id="mascot-say" aria-live="polite"></div>
-            <div class="bubbles" id="bubbles" aria-hidden="true"></div>
+            <!-- Pixel / ASCII-art architectural fallback shown on mobile / reduced-motion / no-WebGL; hidden once hero3d canvas.is-ready mounts -->
+            <div class="stage-fallback" aria-hidden="true">
+              <pre class="stage-ascii-art">┌─ HERDR POCKET · MESH ──────────────────┐
+│  [MacBook Pro]   claude  ▓▓▓▓▓▓▓░  11ms│
+│  [Linux Work]    codex   ▓▓▓▓░░░░  WAIT│
+│  [Cloud Box]     gemini  ▓▓▓▓▓▓▓▓  DONE│
+├────────────────────────────────────────┤
+│  &gt;_ RELAY : SELF-HOSTED · ZERO PORTS   │
+│  ░░░ DIRECT P2P · CHACHA20-POLY1305 ░░░│
+└────────────────────────────────────────┘</pre>
+            </div>
+            <div class="stage-telemetry" aria-hidden="true">
+              <span class="st-pixel" aria-hidden="true"><i></i><i></i><i></i><i></i></span>
+              <span class="st-mono">MESH 3/3 · ⢸⣿⣷⣶ · P2P 11ms · 0B RELAY</span>
+            </div>
           </div>
         </div>
-        <a class="scroll-hint" href="#download" aria-label="Scroll"><span></span></a>
+        <a class="scroll-hint" href="#workbench-live" aria-label="Scroll"><span></span></a>
+      </section>
+
+      <!-- ============================== LIVE INTERACTIVE WEB COCKPIT ============================== -->
+      <section class="live-wb wrap" id="workbench-live">
+        <div class="live-wb-head">
+          <div>
+            <p class="eyebrow" data-i18n="live.eyebrow">实时交互体验</p>
+            <h2 class="h2" data-i18n="live.title">打开网页，<em>直接感受工作台手感</em></h2>
+          </div>
+          <div class="tabs live-wb-tabs" role="tablist" aria-label="Interactive Product Modes">
+            <button class="tab is-on" type="button" role="tab" aria-selected="true" data-live-tab="workbench" data-i18n="live.t.wb">分屏工作台</button>
+            <button class="tab" type="button" role="tab" aria-selected="false" data-live-tab="xiaoyang" data-i18n="live.t.xy">小羊助理</button>
+            <button class="tab" type="button" role="tab" aria-selected="false" data-live-tab="browser" data-i18n="live.t.br">AI 浏览器接管</button>
+            <button class="tab" type="button" role="tab" aria-selected="false" data-live-tab="terminal" data-i18n="live.t.tm">实时终端键条</button>
+          </div>
+        </div>
+
+        <div class="live-wb-shell">
+          <div class="live-wb-chrome">
+            <span class="term-dots" aria-hidden="true"><i></i><i></i><i></i></span>
+            <span class="live-wb-url">herdr-pocket · interactive preview</span>
+            <span class="live-wb-pill"><span class="pulse-dot"></span><span data-i18n="live.p2p">P2P 加密直连</span></span>
+          </div>
+
+          <!-- Mode 1: Split Workbench & iOS Space Folders -->
+          <div class="live-wb-panel" data-live-panel="workbench">
+            <aside class="lwb-side">
+              <div class="lwb-side-sec" data-i18n="live.wb.folders">空间文件夹</div>
+              <button type="button" class="lwb-folder" id="live-folder-toggle" aria-expanded="true">
+                <span class="lwb-folder-dot"></span>
+                <span>release · backend</span>
+                <small>3</small>
+              </button>
+              <div class="lwb-folder-list" id="live-folder-children">
+                <button type="button" class="lwb-agent is-on" data-live-agent="claude">
+                  <img src="assets/vendors/claude-code.webp" alt="" width="24" height="24" />
+                  <div><b>Claude Code</b><small>MacBook Pro</small></div>
+                  <i class="lwb-st is-work"></i>
+                </button>
+                <button type="button" class="lwb-agent" data-live-agent="codex">
+                  <img src="assets/vendors/codex.webp" alt="" width="24" height="24" />
+                  <div><b>Codex</b><small>Linux Work</small></div>
+                  <i class="lwb-st is-wait"></i>
+                </button>
+                <button type="button" class="lwb-agent" data-live-agent="gemini">
+                  <img src="assets/vendors/gemini.webp" alt="" width="24" height="24" />
+                  <div><b>Gemini CLI</b><small>Cloud Box</small></div>
+                  <i class="lwb-st is-done"></i>
+                </button>
+              </div>
+            </aside>
+            <div class="lwb-main">
+              <div class="lwb-main-head">
+                <strong id="live-wb-agent-title">Claude Code · checkout-api</strong>
+                <span id="live-wb-agent-host" class="lwb-meta">MacBook Pro · worktree/feat-retry</span>
+              </div>
+              <div class="lwb-split">
+                <div class="lwb-pane">
+                  <span class="lwb-pane-tag" data-i18n="live.wb.chat">结构化对话</span>
+                  <p class="lwb-chat-msg" id="live-wb-chat"></p>
+                </div>
+                <div class="lwb-pane is-term">
+                  <span class="lwb-pane-tag">PTY · xterm</span>
+                  <pre class="lwb-term-pre" id="live-wb-term"></pre>
+                </div>
+              </div>
+            </div>
+          </div>
+
+          <!-- Mode 2: Xiaoyang Centered Stage -->
+          <div class="live-wb-panel is-hidden" data-live-panel="xiaoyang">
+            <div class="lwb-xy">
+              <div class="lwb-xy-head">
+                <img src="assets/brand/logo-64.webp" alt="Xiaoyang" width="44" height="44" class="lwb-xy-avatar" />
+                <div>
+                  <strong data-i18n="live.xy.name">小羊 · 私人助理</strong>
+                  <span class="lwb-xy-badge" id="live-xy-driver-badge">云端模型 · DeepSeek</span>
+                </div>
+                <div class="lwb-xy-drivers">
+                  <button type="button" class="lwb-pill-btn is-on" data-live-driver="cloud" data-i18n="live.xy.cloud">云端模型</button>
+                  <button type="button" class="lwb-pill-btn" data-live-driver="harness" data-i18n="live.xy.harness">本地 Harness</button>
+                </div>
+              </div>
+              <div class="lwb-xy-thread">
+                <div class="lwb-xy-bubble is-user" id="live-xy-user">谁在等我？</div>
+                <div class="lwb-xy-think is-hidden" id="live-xy-thinking">
+                  <span class="lwb-grok-orb" aria-hidden="true"><i></i><i></i></span>
+                  <span class="lwb-shimmer" data-i18n="live.xy.thinking">正在思考</span>
+                </div>
+                <div class="lwb-xy-bubble is-asst" id="live-xy-reply">
+                  Linux 工作站上的 Codex 跑完压测了，停在推送确认前；MacBook 上的 Claude Code 测试全绿，不需要你管。
+                </div>
+              </div>
+              <div class="lwb-xy-prompts">
+                <button type="button" class="lwb-prompt-chip" data-live-prompt="waiting" data-i18n="live.xy.p1">谁在等我？</button>
+                <button type="button" class="lwb-prompt-chip" data-live-prompt="cost" data-i18n="live.xy.p2">今天花了多少？</button>
+                <button type="button" class="lwb-prompt-chip" data-live-prompt="watch" data-i18n="live.xy.p3">帮我盯紧发布流水线</button>
+              </div>
+            </div>
+          </div>
+
+          <!-- Mode 3: Space AI Browser & Live Virtual Cursor Takeover -->
+          <div class="live-wb-panel is-hidden" data-live-panel="browser">
+            <div class="lwb-br">
+              <div class="lwb-br-bar">
+                <span class="lwb-br-space">Space: release-console</span>
+                <span class="lwb-br-status" id="live-br-status">AI 操作中 · 虚拟光标实时可见</span>
+                <button type="button" class="btn btn-accent btn-sm" id="live-br-takeover" aria-pressed="false">我来接管</button>
+              </div>
+              <div class="lwb-br-stage" id="live-br-stage">
+                <div class="lwb-br-card">
+                  <span>01 · CI Matrix</span>
+                  <b>7 / 7 PASS</b>
+                </div>
+                <div class="lwb-br-card">
+                  <span>02 · Security Gate</span>
+                  <b>SHA-256 Verified</b>
+                </div>
+                <div class="lwb-br-card">
+                  <span>03 · Human Login</span>
+                  <b data-i18n="live.br.wait">遇敏感验证自动退让</b>
+                </div>
+                <div class="lwb-cursor" aria-hidden="true">
+                  <span class="lwb-cursor-dot"></span>
+                  <span class="lwb-cursor-tag">AI</span>
+                </div>
+              </div>
+            </div>
+          </div>
+
+          <!-- Mode 4: Cross-Device Live Terminal & Compact Keybar -->
+          <div class="live-wb-panel is-hidden" data-live-panel="terminal">
+            <div class="lwb-tm">
+              <pre class="lwb-tm-screen" id="live-term-output"></pre>
+              <div class="lwb-tm-keys" role="group" aria-label="Compact Terminal Keys">
+                <button type="button" class="lwb-key" data-live-key="Esc">Esc</button>
+                <button type="button" class="lwb-key" data-live-key="Tab">Tab</button>
+                <button type="button" class="lwb-key" data-live-key="Up">↑</button>
+                <button type="button" class="lwb-key is-hot" data-live-key="Ctrl+C">Ctrl+C</button>
+                <button type="button" class="lwb-key is-enter" data-live-key="Enter">Enter ↵</button>
+              </div>
+            </div>
+          </div>
+        </div>
+
+        <p class="live-wb-caption" id="live-wb-caption">
+          左侧按空间折叠多台电脑，点击切换 Agent 实时查看对话、Diff 与原生终端。
+        </p>
       </section>
 
       <!-- ============================== DOWNLOAD HUB ============================== -->
@@ -220,7 +376,7 @@
                 <span class="dl-rec-tag" data-i18n="dl.recommended">当前系统推荐</span>
               </div>
             </div>
-            <p class="dl-hub-desc" data-i18n="dl.harmony.d">纯血鸿蒙 Stage 模型 ArkTS 原生外壳，复用共享工作台构建包，保留一致的粉色操作体验。</p>
+            <p class="dl-hub-desc" data-i18n="dl.harmony.d">纯血鸿蒙 Stage 模型 ArkTS 原生外壳，复用共享工作台构建包，全端体验一致。</p>
             <div class="dl-hub-links">
               <a class="dl-btn dl-btn-primary" href="https://github.com/Crosery/herdr-pocket/releases/download/v0.3.25/herdr-pocket-0.3.25-harmonyos-arm64.hap" data-asset="-harmonyos-arm64.hap" target="_blank" rel="noopener">
                 <span data-i18n="dl.harmony.hap">下载 HAP</span><code>.hap</code>
@@ -472,7 +628,7 @@
               />
               <figcaption class="desk-cap">
                 <div class="desk-cap-main">
-                  <strong data-i18n="desk.br.t">多空间多标签管理 · 粉色虚拟光标 · 我来接管 / 交还 AI</strong>
+                  <strong data-i18n="desk.br.t">多空间多标签管理 · 虚拟光标 · 我来接管 / 交还 AI</strong>
                   <p data-i18n="desk.br.d">按任务分 Space 隔离网页与标签；开启可选 plugins.aiBrowser 后，AI 操作状态实时可见，遇登录与验证码自动退让人工接管。</p>
                 </div>
                 <code>herdr-pocket browser snapshot --space work</code>
@@ -508,7 +664,7 @@
                 <img src="assets/showcase/ai-browser-portal.webp" alt="Space Browser AI virtual cursor & P2P portal" loading="lazy" />
               </div>
               <h3 data-i18n="desk.g2.t">透明 AI 浏览器操作</h3>
-              <p data-i18n="desk.g2.d">闭合 Shadow DOM 粉色虚拟鼠标精准指明每一步点击与输入，控制权始终握在人手里。</p>
+              <p data-i18n="desk.g2.d">闭合 Shadow DOM 虚拟鼠标精准指明每一步点击与输入，控制权始终握在人手里。</p>
             </article>
             <article class="desk-card">
               <div class="desk-card-img">
@@ -633,8 +789,8 @@
           </article>
           <article class="card" data-tilt>
             <div class="card-art art-theme" aria-hidden="true"><span class="sw sw-l"></span><span class="sw sw-d"></span></div>
-            <h3 data-i18n="ft.9.t">浅色、深色都好看</h3>
-            <p data-i18n="ft.9.d">粉色的界面，半夜看也不刺眼。</p>
+            <h3 data-i18n="ft.9.t">浅色、深色都克制</h3>
+            <p data-i18n="ft.9.d">瓷白与炭黑双主题，深夜看也不刺眼。</p>
           </article>
           <article class="card" data-tilt>
             <div class="card-art art-deflate" aria-hidden="true"><span class="row"><em>raw</em><i></i></span><span class="row"><em>wss</em><i></i></span></div>

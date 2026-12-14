@@ -97,7 +97,7 @@ const setTheme = (next: "light" | "dark") => {
   try {
     localStorage.setItem("hp-theme", next);
   } catch {}
-  themeMeta().forEach((m) => (m.content = next === "dark" ? "#1C1722" : "#FFF6F9"));
+  themeMeta().forEach((m) => (m.content = next === "dark" ? "#090A0D" : "#F8F8F7"));
 };
 const endSwitch = () => root.classList.remove("theme-switching");
 $("#theme-toggle")!.addEventListener("click", () => {

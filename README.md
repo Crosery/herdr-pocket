@@ -1,30 +1,30 @@
 <p align="center">
   <a href="https://crosery.github.io/herdr-pocket/">
-    <img src="docs/readme/logo.png" alt="Herdr Pocket logo" width="112" height="112" />
+    <img src="docs/readme/logo.png" alt="Herdr Pocket logo" width="96" height="96" />
   </a>
 </p>
 
 <h1 align="center">Herdr Pocket</h1>
 
 <p align="center">
-  <strong>Every coding agent on every computer, in your pocket.</strong><br />
-  Remote control Claude Code, Codex, Gemini CLI, OpenCode, OMP, and shells across iOS, Android, HarmonyOS NEXT, macOS, Windows, Linux, and Web.
+  <strong>Every coding agent on every computer, under one quiet command.</strong><br />
+  Observe, steer, and orchestrate Claude Code, Codex, Gemini CLI, OpenCode, OMP, and live shells across macOS, Windows, Linux, iOS, Android, HarmonyOS NEXT, and Web.
 </p>
 
 <p align="center">
-  <a href="https://github.com/Crosery/herdr-pocket/releases"><img alt="Latest Release" src="https://img.shields.io/github/v/release/Crosery/herdr-pocket?style=flat-square&label=release&color=e85d93" /></a>
+  <a href="https://github.com/Crosery/herdr-pocket/releases"><img alt="Latest Release" src="https://img.shields.io/github/v/release/Crosery/herdr-pocket?style=flat-square&label=release&color=111215" /></a>
   <a href="https://github.com/Crosery/herdr-pocket/actions/workflows/ci.yml"><img alt="CI Status" src="https://img.shields.io/github/actions/workflow/status/Crosery/herdr-pocket/ci.yml?branch=main&style=flat-square&label=ci" /></a>
-  <a href="LICENSE"><img alt="License AGPL-3.0-only" src="https://img.shields.io/badge/license-AGPL--3.0--only-241b2c?style=flat-square" /></a>
-  <a href="#downloads"><img alt="Platforms" src="https://img.shields.io/badge/platforms-macOS%20%7C%20Windows%20%7C%20Linux%20%7C%20iOS%20%7C%20Android%20%7C%20HarmonyOS%20NEXT-3b2d4a?style=flat-square" /></a>
+  <a href="LICENSE"><img alt="License AGPL-3.0-only" src="https://img.shields.io/badge/license-AGPL--3.0--only-27272a?style=flat-square" /></a>
+  <a href="#downloads"><img alt="Platforms" src="https://img.shields.io/badge/platforms-macOS%20%7C%20Windows%20%7C%20Linux%20%7C%20iOS%20%7C%20Android%20%7C%20HarmonyOS%20NEXT-3f3f46?style=flat-square" /></a>
 </p>
 
 <p align="center">
   <strong>English</strong> &middot;
   <a href="README.zh-CN.md">简体中文</a> &middot;
+  <a href="https://crosery.github.io/herdr-pocket/">Website</a> &middot;
   <a href="#quickstart">Quickstart</a> &middot;
   <a href="#downloads">Downloads</a> &middot;
-  <a href="docs/deploy/README.md">Self-Hosting</a> &middot;
-  <a href="https://crosery.github.io/herdr-pocket/">Website</a>
+  <a href="docs/deploy/README.md">Self-Hosting</a>
 </p>
 
 <br />
@@ -37,19 +37,27 @@
   </picture>
 </p>
 
-## Highlights
+---
 
-- **Zero-Wrapper CLI Compatibility** — Keep running Claude Code, Codex, Gemini CLI, OpenCode, OMP, or plain shells inside `herdr` on macOS, Linux, and Windows. Pocket attaches via live PTY sockets and Uniflo transcripts with a unified `/` & `\` command palette across mobile and desktop.
-- **v3 Split Workbench & Per-Terminal 60 FPS Portals** — Side-by-side chat diffs and live xterm panes, one-click Git Worktree branch isolation, and pane-scoped floating portals (`SessionPortalPiP`) strictly bound to the originating terminal — including live `ego-browser` TaskSpace status and instant human takeover.
-- **Xiaoyang Assistant & Realtime Voice** — Proactive 7-state completion and blocker notices, non-intrusive `/btw` side queries on live sessions, and walking-friendly voice calls with on-device noise suppression and voiceprint lock.
-- **Space Browser & Opt-In Plugins (`false` by default)** — Isolated multi-space browser tabs with optional Shadow-DOM virtual cursor and CAPTCHA/password guards. Built-in plugins (`browser_act`, `inspect_workspace`, SSRF-safe `fetch_webpage`, sealed-secret webhooks) stay completely disabled until enabled.
-- **Self-Hosted Relay + Encrypted P2P Direct Links** — Controlled computers open zero inbound ports. LAN, Tailscale, and WireGuard peers upgrade automatically to direct ChaCha20-Poly1305 / WebRTC streams, with your self-hosted relay as seamless fallback.
+## Product Tour
+
+| Split Workbench & Space Folders | Space AI Browser | Xiaoyang & Opt-In Plugins |
+| :---: | :---: | :---: |
+| ![Herdr Pocket Split Workbench](apps/site/public/assets/showcase/desktop-light.webp) | ![Herdr Pocket Space AI Browser](apps/site/public/assets/showcase/browser-ai-light.webp) | ![Herdr Pocket Opt-In Plugins](apps/site/public/assets/showcase/plugins-light.webp) |
+| Split chat, native xterm, diffs & drag-to-group Space Folders. | Isolated web spaces with live virtual cursor & 1-click takeover. | Cloud or local Harness assistant; every plugin ships `false` by default. |
+
+| Multi-Device Control Plane | Live Portal & Virtual Cursor | Restrained Architecture |
+| :---: | :---: | :---: |
+| ![Herdr Pocket Multi-Device Ecosystem](apps/site/public/assets/showcase/ecosystem-hero.webp) | ![Herdr Pocket AI Browser Portal](apps/site/public/assets/showcase/ai-browser-portal.webp) | ![Herdr Pocket Xiaoyang Plugin Center](apps/site/public/assets/showcase/xiaoyang-plugins.webp) |
+| Desktop, iOS, Android & HarmonyOS NEXT over encrypted P2P + self-hosted relay. | Watch every agent click live, pause for login/CAPTCHA, and hand control back. | Zero-wrapper CLI orchestration, guarded canary updates & AES-256-GCM sealed keys. |
 
 ## Quickstart
 
-### 1. Deploy Your Relay
+Three parts, under two minutes: **your relay**, **each computer**, and **any client**.
 
-Supports Docker, native Node + systemd, Fly.io, Render, Kubernetes, and Cloudflare Tunnel with no open firewall ports ([Deployment Guide](docs/deploy/README.md)):
+### 1. Deploy Your Self-Hosted Relay
+
+Supports Docker Compose, native Node + systemd, Fly.io, Render, Kubernetes, and Cloudflare Tunnel with zero open firewall ports (see [Deployment Guide](docs/deploy/README.md)):
 
 ```sh
 curl -fsSL https://raw.githubusercontent.com/Crosery/herdr-pocket/main/scripts/install-relay.sh | sudo bash -s -- --domain pocket.example.com
@@ -69,26 +77,26 @@ curl -fsSL https://raw.githubusercontent.com/Crosery/herdr-pocket/main/scripts/i
 & ([scriptblock]::Create((irm https://raw.githubusercontent.com/Crosery/herdr-pocket/main/scripts/install-host.ps1))) -Server https://pocket.example.com
 ```
 
-*Mainland China mirror tip:* prepend `https://ghfast.top/` before the script URL, or run `herdr-pocket update --probe` to benchmark the fastest release mirror automatically.
+> **Mainland China mirror tip:** prepend `https://ghfast.top/` before the script URL, or run `herdr-pocket update --probe` to benchmark and pin the fastest release mirror automatically.
 
 ### 3. Pair Any Client
 
-Install a native build from [Downloads](#downloads), pair once with `herdr-pocket pair` (QR code or invite link), or open `https://<your-relay>/app/` in any browser.
+Install a native app from [Downloads](#downloads), scan the one-time QR code printed by `herdr-pocket pair`, or open `https://<your-relay>/app/` in any desktop or mobile browser.
 
 ## Downloads
 
-Automated builds are published to [GitHub Releases](https://github.com/Crosery/herdr-pocket/releases) with `SHA256SUMS` and Chinese/English release notes.
+Signed desktop installers, mobile packages, `SHA256SUMS`, and full release notes are published automatically on [GitHub Releases](https://github.com/Crosery/herdr-pocket/releases) (including `beta` prereleases for early adopters).
 
-| Platform | Target / Format | Direct Download | Notes |
+| Platform | Target / Format | Stable Direct Download | Notes |
 | --- | --- | --- | --- |
-| **macOS** | Apple Silicon (`arm64`) `.dmg` | [herdr-pocket-0.3.25-macos-arm64.dmg](https://github.com/Crosery/herdr-pocket/releases/download/v0.3.25/herdr-pocket-0.3.25-macos-arm64.dmg) | Tauri v2 desktop app |
-| **macOS** | Intel (`x64`) `.dmg` | [herdr-pocket-0.3.25-macos-x64.dmg](https://github.com/Crosery/herdr-pocket/releases/download/v0.3.25/herdr-pocket-0.3.25-macos-x64.dmg) | Tauri v2 desktop app |
-| **Windows** | `x64` NSIS Installer `.exe` | [herdr-pocket-0.3.25-windows-x64-setup.exe](https://github.com/Crosery/herdr-pocket/releases/download/v0.3.25/herdr-pocket-0.3.25-windows-x64-setup.exe) | Recommended installer |
+| **macOS** | Apple Silicon (`arm64`) `.dmg` | [herdr-pocket-0.3.25-macos-arm64.dmg](https://github.com/Crosery/herdr-pocket/releases/download/v0.3.25/herdr-pocket-0.3.25-macos-arm64.dmg) | Notarized Tauri v2 desktop app |
+| **macOS** | Intel (`x64`) `.dmg` | [herdr-pocket-0.3.25-macos-x64.dmg](https://github.com/Crosery/herdr-pocket/releases/download/v0.3.25/herdr-pocket-0.3.25-macos-x64.dmg) | Notarized Tauri v2 desktop app |
+| **Windows** | `x64` NSIS Installer `.exe` | [herdr-pocket-0.3.25-windows-x64-setup.exe](https://github.com/Crosery/herdr-pocket/releases/download/v0.3.25/herdr-pocket-0.3.25-windows-x64-setup.exe) | Recommended desktop installer |
 | **Windows** | `x64` MSI Package `.msi` | [herdr-pocket-0.3.25-windows-x64.msi](https://github.com/Crosery/herdr-pocket/releases/download/v0.3.25/herdr-pocket-0.3.25-windows-x64.msi) | Silent / enterprise rollout |
-| **Linux** | `x64` `.AppImage` | [herdr-pocket-0.3.25-linux-x64.AppImage](https://github.com/Crosery/herdr-pocket/releases/download/v0.3.25/herdr-pocket-0.3.25-linux-x64.AppImage) | Portable bundle |
+| **Linux** | `x64` `.AppImage` | [herdr-pocket-0.3.25-linux-x64.AppImage](https://github.com/Crosery/herdr-pocket/releases/download/v0.3.25/herdr-pocket-0.3.25-linux-x64.AppImage) | Portable X11 / Wayland bundle |
 | **Linux** | `x64` Debian / Ubuntu `.deb` | [herdr-pocket-0.3.25-linux-x64.deb](https://github.com/Crosery/herdr-pocket/releases/download/v0.3.25/herdr-pocket-0.3.25-linux-x64.deb) | `apt` / `dpkg` package |
-| **Android** | `arm64` `.apk` | [herdr-pocket-0.3.25-android-arm64.apk](https://github.com/Crosery/herdr-pocket/releases/download/v0.3.25/herdr-pocket-0.3.25-android-arm64.apk) | In-app updates & voice calls |
-| **HarmonyOS NEXT** | `arm64` `.hap` | [herdr-pocket-0.3.25-harmonyos-arm64.hap](https://github.com/Crosery/herdr-pocket/releases/download/v0.3.25/herdr-pocket-0.3.25-harmonyos-arm64.hap) | Stage-model ArkTS client |
+| **Android** | `arm64` `.apk` | [herdr-pocket-0.3.25-android-arm64.apk](https://github.com/Crosery/herdr-pocket/releases/download/v0.3.25/herdr-pocket-0.3.25-android-arm64.apk) | Native WebRTC P2P, in-app updates & voice |
+| **HarmonyOS NEXT** | `arm64` `.hap` | [herdr-pocket-0.3.25-harmonyos-arm64.hap](https://github.com/Crosery/herdr-pocket/releases/download/v0.3.25/herdr-pocket-0.3.25-harmonyos-arm64.hap) | Stage-model ArkTS shell |
 | **iOS** | `arm64` `.ipa` | [herdr-pocket-0.3.25-ios-arm64.ipa](https://github.com/Crosery/herdr-pocket/releases/download/v0.3.25/herdr-pocket-0.3.25-ios-arm64.ipa) | AltStore / SideStore / TrollStore |
 | **Relay & Hostd** | Cross-platform `.tar.gz` | [herdr-pocket-0.3.25.tar.gz](https://github.com/Crosery/herdr-pocket/releases/download/v0.3.25/herdr-pocket-0.3.25.tar.gz) | Used by `install-host` & `herdr-pocket update` |
 
@@ -96,25 +104,36 @@ Automated builds are published to [GitHub Releases](https://github.com/Crosery/h
 
 ```mermaid
 flowchart LR
-  Clients["Clients: iOS · Android · HarmonyOS NEXT · Desktop · Web"]
-  Relay["Self-Hosted Relay (wss + Assistant + /app)"]
-  Hostd["Computer hostd (PTY + Uniflo + P2P Portal + Browser)"]
-  Agents["CLI Agents: Claude Code · Codex · Gemini · OpenCode · OMP"]
+  Clients["Clients: macOS · Windows · Linux · iOS · Android · HarmonyOS NEXT · Web"]
+  Relay["Self-Hosted Relay (WSS · Xiaoyang Assistant · Calendar · /app)"]
+  Hostd["Computer hostd (PTY · Uniflo · Guarded Updater · Portal · Browser)"]
+  Agents["CLI Agents: Claude Code · Codex · Gemini · OpenCode · OMP · Shells"]
 
   Clients <-->|"TLS WebSocket (outbound)"| Relay
-  Relay <-->|"TLS WebSocket (outbound, no open PC ports)"| Hostd
-  Clients <-.->|"Direct Encrypted P2P (LAN / Tailscale / WebRTC)" .-> Hostd
+  Relay <-->|"TLS WebSocket (outbound, zero open PC ports)"| Hostd
+  Clients <-.->|"Direct Encrypted P2P (LAN / Tailscale / Native WebRTC)" .-> Hostd
   Hostd <--> Agents
 ```
 
-- **Workspace layout**:
-  - `packages/protocol`: versioned device, agent, conversation, RPC, stream, and portal wire contracts.
-  - `apps/relay`: Node.js + SQLite WebSocket/HTTP relay, hashed (`SHA-256`) device tokens, sealed `<db>.key` assistant settings, and H5 bundle (`/app/`).
-  - `apps/hostd`: per-computer daemon bridging `hc` PTY sockets, Uniflo transcripts, Git worktrees, strict per-terminal Portal streams, and opt-in `herdr-pocket browser` automation.
-  - `apps/desktop`, `apps/mobile`, `apps/harmony`: Tauri v2 desktop, Expo SDK 58 mobile, and HarmonyOS NEXT ArkTS clients.
-- **Security & trust boundaries**:
-  - **Relay trust model**: Traffic is authenticated per device and encrypted over TLS in transit (direct links use encrypted ChaCha20-Poly1305 / DTLS). Because the relay forwards frames when P2P is unavailable, self-hosting keeps every credential and stream strictly under your own infrastructure.
-  - **Zero-trust plugin defaults**: All AI Browser & Xiaoyang plugins ship `false` by default; outbound fetches enforce DNS/IP SSRF validation against loopback, link-local, and private ranges; API keys and webhook secrets are encrypted at rest and masked on read.
+### Repository Layout
+
+| Path | Responsibility |
+| --- | --- |
+| `packages/protocol` | Versioned wire contracts for devices, agents, transcripts, RPC, streams, peer transport, and workspace calendar sync. |
+| `packages/update` | Release manifest verification, mirror probing, and guarded update primitives. |
+| `apps/relay` | Node.js + SQLite relay with `SHA-256` hashed device tokens, AES-256-GCM `<db>.key` sealed assistant & web-search configs, scheduled calendar engine, and `/app/` web bundle. |
+| `apps/hostd` | Per-computer daemon bridging `hc` PTY sockets, Uniflo transcripts, Git worktrees, guarded self-updates with watchdog rollback, Portal streams, and opt-in browser / OpenCU runtimes. |
+| `apps/desktop` | React 19 + Tauri v2 desktop workbench (macOS, Windows, Linux) and shared HarmonyOS web bundle. |
+| `apps/mobile` | Expo SDK 58 mobile client (Android & iOS) with native `PocketRtc` WebRTC P2P modules. |
+| `apps/harmony` | HarmonyOS NEXT Stage-Model ArkTS shell wrapping `apps/desktop`. |
+| `apps/site` | Official landing page built with Vite, Three.js, and GSAP. |
+| `tests/` | Cross-package contracts, guardrails, simulations, E2E resilience suites, and executable regression ledgers (`tests/bugs/`). |
+
+### Trust & Security Boundaries
+
+- **Self-hosted control**: All client and host traffic uses TLS in transit (direct links use ChaCha20-Poly1305 / DTLS). When direct P2P is unavailable, the relay forwards frames in memory rather than blind E2E ciphertext — keeping relay deployment simple so every credential and stream stays on hardware you own.
+- **Revocable identity & sealed secrets**: Device tokens are stored exclusively as `SHA-256` hashes; pairing invites are single-use and expire in 10 minutes; model keys, web-search keys, and webhook secrets are AES-256-GCM sealed at rest and masked on read.
+- **Zero-trust plugin defaults**: AI Browser, OpenCU (`computer-use`), `webfetch`, and webhook tools stay disabled (`false`) out of the box; outbound web fetches enforce DNS/IP SSRF blocking against loopback, link-local, and private ranges; human takeover halts agent automation immediately.
 
 <details>
 <summary>Opt-in Browser CLI (<code>herdr-pocket browser</code>) &amp; Xiaoyang Plugins</summary>
@@ -131,12 +150,28 @@ herdr-pocket browser handoff --space work --reason "Need human SMS verification"
 herdr-pocket browser resume --space work
 ```
 
+Inspect or steer agents across computers from any paired terminal (`--read-only` and `--allow` supported):
+
+```sh
+herdr-pocket agents
+herdr-pocket read macbook/t42
+herdr-pocket send macbook/t42 "run the regression suite"
+herdr-pocket logs --level warn --follow
+```
+
 </details>
 
-## Development
+## Development & Verification
 
 ```sh
 pnpm install
+pnpm verify:fast        # L1+L2 typecheck & unit suites across workspace, desktop, mobile & Rust
+pnpm verify:pr          # Full PR gate: contracts, guardrails, test-guard & hygiene
+```
+
+Package-focused checks:
+
+```sh
 pnpm typecheck
 pnpm --filter @herdr-pocket/relay test
 pnpm --filter @herdr-pocket/hostd test
@@ -144,7 +179,7 @@ pnpm --dir apps/desktop typecheck && pnpm --dir apps/desktop test
 pnpm --dir apps/mobile typecheck
 ```
 
-See [AGENTS.md](AGENTS.md), [docs/README.md](docs/README.md), and [docs/design/ui-component-rules.md](docs/design/ui-component-rules.md) for UI primitive rules, build targets, and release conventions.
+See [AGENTS.md](AGENTS.md), [docs/README.md](docs/README.md), [docs/testing-and-verification.md](docs/testing-and-verification.md), and [docs/design/ui-component-rules.md](docs/design/ui-component-rules.md) for architecture guides, verification gates, and UI guardrails.
 
 ## Third-Party Credits
 
