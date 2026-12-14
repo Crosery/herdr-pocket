@@ -23,11 +23,11 @@
 }
 
 .hm-dot {
-  width: 7px;
-  height: 7px;
-  border-radius: var(--r-pill);
+  width: 2.5px;
+  height: 9px;
+  border-radius: 999px;
   flex-shrink: 0;
-  background: var(--mint-text);
+  background: var(--ink);
 }
 
 .hm-dot.is-warn {

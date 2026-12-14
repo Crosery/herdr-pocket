@@ -1171,21 +1171,23 @@
 /* ── Wave C + Dual-Driver Studio (Cloud Model + Local Agent Harness) ── */
 .pv-studio {
   display: grid;
-  grid-template-columns: 248px minmax(0, 1fr);
+  grid-template-columns: minmax(204px, 232px) minmax(0, 1fr);
   gap: 14px;
   align-items: stretch;
   min-height: 480px;
   min-width: 0;
+  max-width: 100%;
 }
 
-@media (max-width: 780px) {
+@media (max-width: 1120px) {
   .pv-studio {
-    grid-template-columns: 1fr;
+    grid-template-columns: minmax(0, 1fr);
     min-height: 0;
   }
 }
 
 .pv-studio-rail {
+  container-type: inline-size;
   display: flex;
   flex-direction: column;
   gap: 6px;
@@ -1194,17 +1196,19 @@
   border: 1px solid var(--divider);
   background: var(--surface);
   min-width: 0;
+  max-width: 100%;
 }
 
 .pv-driver-seg {
   display: grid;
-  grid-template-columns: 1fr 1fr;
+  grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
   gap: 3px;
   padding: 3px;
   border-radius: 9px;
   background: var(--surface-2);
   border: 1px solid var(--divider);
   margin-bottom: 4px;
+  min-width: 0;
 }
 
 .pv-driver-seg-btn {
@@ -1214,7 +1218,7 @@
   color: var(--muted);
   height: 28px;
   min-width: 0;
-  padding: 0 7px;
+  padding: 0 6px;
   border-radius: 7px;
   display: inline-flex;
   align-items: center;
@@ -1224,8 +1228,15 @@
   font-weight: 600;
   white-space: nowrap;
   overflow: hidden;
+  text-overflow: ellipsis;
   cursor: pointer;
   transition: background 0.14s ease, color 0.14s ease, border-color 0.14s ease, box-shadow 0.14s ease;
+}
+
+@container (max-width: 196px) {
+  .pv-driver-seg {
+    grid-template-columns: minmax(0, 1fr);
+  }
 }
 
 .pv-driver-seg-btn svg {
@@ -1513,7 +1524,22 @@
 }
 
 .pv-studio-main {
+  container-type: inline-size;
   min-width: 0;
+  max-width: 100%;
+}
+
+@container (max-width: 360px) {
+  .pv-studio-main .pv-grid {
+    grid-template-columns: minmax(0, 1fr);
+  }
+  .pv-studio-main .pv-detail-card {
+    padding: 12px;
+  }
+  .pv-studio-main .pv-detail-head-top {
+    flex-wrap: wrap;
+    gap: 8px;
+  }
 }
 
 .pv-detail-card {

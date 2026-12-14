@@ -528,6 +528,11 @@ test("UX-POLISH-01: green status dots removed, Settings segmented buttons never 
 
   // Settings segmented controls & provider rail prevent 2-line orphan wrapping and mid-char clipping
   assert.match(modelsCss, /\.pv-driver-seg-btn\s*\{[^}]*white-space:\s*nowrap/);
+  assert.match(modelsCss, /@container\s*\(max-width:\s*196px\)/);
+  assert.match(modelsCss, /@container\s*\(max-width:\s*360px\)/);
+  assert.match(modelsCss, /@media\s*\(max-width:\s*1120px\)/);
+  assert.doesNotMatch(settingsFrameCss, /\.sf-rtt-pill\.is-good\s*\{[^}]*var\(--mint-text\)/);
+  assert.match(readFileSync(resolve(DESKTOP_ROOT, "src/styles/host-metrics.css"), "utf8"), /\.hm-dot\s*\{[^}]*background:\s*var\(--ink\)/);
   assert.match(modelsCss, /\.pv-rail-meta small\.is-plain\s*\{[^}]*display:\s*block/);
   assert.match(settingsFrameCss, /\.settings-frame\s+\.segmented button\s*\{[^}]*white-space:\s*nowrap/);
   assert.match(appCss, /\.segmented button\s*\{[^}]*white-space:\s*nowrap/);
