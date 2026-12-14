@@ -117,6 +117,7 @@ interface Conn {
 
 /** Number of consecutive missed heartbeats before the relay terminates a silent socket (tolerates 1 cellular hiccup). */
 export const RELAY_MAX_MISSED_PONGS = 2;
+const RELAY_HEARTBEAT_MS = 30_000;
 
 /** Pure heartbeat sweep policy: tolerates transient cellular/load stalls and terminates genuinely dead sockets. */
 export function nextSweepVerdict(missedPongs: number): { action: "ping" | "terminate"; nextMissed: number } {
@@ -260,7 +261,8 @@ export class Relay {
   private challengeRates = new Map<string, { n: number; since: number }>();
   private joins = new Map<string, Join>();
   private challenges = new ChallengeStore();
-  private heartbeat: NodeJS.Timeout;
+  private heartbeat?: NodeJS.Timeout;
+  private heartbeatAnchor: number;
   /** Every line also becomes an event (see eventlog.ts); `journal` is the raw output. */
   private log: (msg: string) => void;
   readonly events: EventLog;
@@ -327,7 +329,7 @@ export class Relay {
       }
     });
     this.notifyWss = new WebSocketServer({ noServer: true, maxPayload: 64 * 1024 });
-    this.heartbeat = setInterval(() => this.sweep(), 30_000);
+    this.heartbeatAnchor = performance.now();
     // Keys and prompt edits are sealed with a key in a file of its own next to the database.
     const memory = opts.dbPath === ":memory:" || opts.dbPath.startsWith("file::memory:");
     const sealer = new Sealer(memory ? null : `${opts.dbPath}.key`);
@@ -363,8 +365,12 @@ export class Relay {
       },
     });
     this.assistant.onNotice((notice) => {
-      const data = JSON.stringify({ type: "notice", notice } satisfies NotifyFrame);
-      for (const s of this.notifySubs) if (s.ws.readyState === WebSocket.OPEN) s.ws.send(data);
+      let data: string | undefined;
+      for (const s of this.notifySubs) {
+        if (s.ws.readyState !== WebSocket.OPEN) continue;
+        data ??= JSON.stringify({ type: "notice", notice } satisfies NotifyFrame);
+        s.ws.send(data);
+      }
     });
   }
 
@@ -421,7 +427,7 @@ export class Relay {
   async close(): Promise<void> {
     // Sockets report their close after the store is gone; they have nothing left to record.
     this.closing = true;
-    clearInterval(this.heartbeat);
+    this.syncHeartbeat();
     this.assistant.close();
     endAllCalls();
     for (const s of this.notifySubs) s.ws.terminate();
@@ -1628,6 +1634,7 @@ export class Relay {
         vc.ws.close(4001, "revoked");
       }
     }
+    this.syncHeartbeat();
     this.agents.delete(id);
     this.broadcast({ type: "device_removed", seq: ++this.seq, id });
     return true;
@@ -1822,10 +1829,14 @@ export class Relay {
   private onNotifyConnection(ws: WebSocket, since: number): void {
     const sub = { ws, missedPongs: 0 };
     this.notifySubs.add(sub);
+    this.syncHeartbeat();
     ws.on("pong", () => (sub.missedPongs = 0));
     ws.on("message", () => (sub.missedPongs = 0));
-    ws.on("close", () => this.notifySubs.delete(sub));
-    ws.on("error", () => this.notifySubs.delete(sub));
+    const remove = () => {
+      if (this.notifySubs.delete(sub)) this.syncHeartbeat();
+    };
+    ws.on("close", remove);
+    ws.on("error", remove);
     const send = (f: NotifyFrame) => ws.readyState === WebSocket.OPEN && ws.send(JSON.stringify(f));
     send({ type: "hello", ts: Date.now() });
     if (since > 0) for (const notice of this.assistant.noticesSince(since)) send({ type: "notice", notice });
@@ -1871,6 +1882,7 @@ export class Relay {
       }
     }
 
+    this.syncHeartbeat();
     ws.on("pong", () => (conn.missedPongs = 0));
     ws.on("message", (data, isBinary) => {
       conn.missedPongs = 0;
@@ -1899,6 +1911,7 @@ export class Relay {
       if (device.kind === "host") {
         if (this.hostConns.get(device.id) !== conn) return; // replaced
         this.hostConns.delete(device.id);
+        this.syncHeartbeat();
         this.store.touch(device.id);
         this.failPendingForHost(device.id, conn);
         this.failPendingForCaller(conn);
@@ -1918,6 +1931,7 @@ export class Relay {
       this.endStreams(conn);
       if (curSet.size === 0) {
         this.viewerConns.delete(device.id);
+        this.syncHeartbeat();
         this.events.record({ kind: "device", msg: `offline ${device.kind} "${device.name}"`, device: device.id });
         const d = this.store.getDevice(device.id);
         if (d) this.broadcast({ type: "device", seq: ++this.seq, device: this.decorate(d) });
@@ -2199,6 +2213,26 @@ export class Relay {
     }
   }
 
+  /** Sleep without sockets. Rejoin the original sweep cadence so the first ping
+   * isn't postponed by a full interval, and later joins never reset live peers. */
+  private syncHeartbeat(): void {
+    if (this.closing || (!this.onlineDeviceCount() && !this.notifySubs.size)) {
+      clearInterval(this.heartbeat);
+      this.heartbeat = undefined;
+      return;
+    }
+    if (this.heartbeat) return;
+    const phase = (performance.now() - this.heartbeatAnchor) % RELAY_HEARTBEAT_MS;
+    const tick = () => {
+      this.heartbeatAnchor = performance.now();
+      this.sweep();
+    };
+    this.heartbeat = setTimeout(() => {
+      this.heartbeat = setInterval(tick, RELAY_HEARTBEAT_MS);
+      tick();
+    }, Math.ceil(RELAY_HEARTBEAT_MS - phase));
+  }
+
   private sweep(): void {
     for (const c of this.allConns()) {
       const verdict = nextSweepVerdict(c.missedPongs);
@@ -2213,7 +2247,7 @@ export class Relay {
       const verdict = nextSweepVerdict(s.missedPongs);
       if (verdict.action === "terminate") {
         s.ws.terminate();
-        this.notifySubs.delete(s);
+        if (this.notifySubs.delete(s)) this.syncHeartbeat();
         continue;
       }
       s.missedPongs = verdict.nextMissed;
