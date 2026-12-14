@@ -475,6 +475,12 @@ export interface HostOptions {
   log?: (msg: string) => void;
 }
 
+/** Base64 encoding consumes the view synchronously. Do not copy its backing image first. */
+function portalBase64(bytes: Uint8Array): string {
+  const view = Buffer.isBuffer(bytes) ? bytes : Buffer.from(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+  return view.toString("base64");
+}
+
 function isExitedToShell(a: Agent): boolean {
   return Boolean((a as Agent & { exitedToShell?: boolean }).exitedToShell);
 }
@@ -2480,12 +2486,8 @@ export class Host {
           const buffered = this.streamPeerBufferedBytes?.get(id)?.() ?? 0;
           if (buffered > 512 * 1024) return;
         }
-        const imageBytes = pf.rawBytes
-          ? (Buffer.isBuffer(pf.rawBytes) ? pf.rawBytes : Buffer.from(pf.rawBytes))
-          : pf.data
-            ? Buffer.from(pf.data, "base64")
-            : Buffer.alloc(0);
-        if (imageBytes.byteLength > 0) {
+        const imageBytes = pf.rawBytes ?? (pf.data ? Buffer.from(pf.data, "base64") : undefined);
+        if (imageBytes?.byteLength) {
           const { kind: _k, data: _d, rawBytes: _r, ...restMeta } = pf;
           const meta: PortalBinaryFrameMeta = { ...restMeta, byteLength: imageBytes.byteLength };
           binTarget.send(encodeBinaryPortalStreamFrame(binTarget.wireId, meta, imageBytes));
@@ -2500,7 +2502,7 @@ export class Host {
       if (pf.rawBytes !== undefined) {
         const { rawBytes, ...jsonEv } = pf;
         if (!jsonEv.data && rawBytes.byteLength > 0) {
-          jsonEv.data = (Buffer.isBuffer(rawBytes) ? rawBytes : Buffer.from(rawBytes)).toString("base64");
+          jsonEv.data = portalBase64(rawBytes);
         }
         if (jsonEv.byteLength === undefined) jsonEv.byteLength = rawBytes.byteLength;
         const frame: ClientFrame = { type: "stream_event", id, event: jsonEv };
@@ -6899,7 +6901,7 @@ export class Host {
       });
       if (res.frame?.rawBytes) {
         const { rawBytes, ...cleanFrame } = res.frame;
-        if (!cleanFrame.data) cleanFrame.data = Buffer.from(rawBytes).toString("base64");
+        if (!cleanFrame.data) cleanFrame.data = portalBase64(rawBytes);
         return { frame: cleanFrame, item: res.item };
       }
       return { frame: res.frame, item: res.item };
