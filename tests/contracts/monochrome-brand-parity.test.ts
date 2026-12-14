@@ -66,12 +66,32 @@ test("CONTRACT-BRAND-PARITY-01: admin, relay web/admin mirrors, and site favicon
   );
 });
 
-test("CONTRACT-BRAND-PARITY-02: docs/brand/logo.svg and apps/relay/src/logo.ts remain monochrome with zero legacy pink/purple colors", () => {
+test("CONTRACT-BRAND-PARITY-02: docs/brand/logo.svg and apps/relay/src/logo.ts ship monochrome anime Pocket Xiaoyang with zero legacy pink or cloud-sheep vector art", () => {
   const legacyPinkHexRe = /#(?:FFEFF4|FFD3E1|FF7EA8|EE5F8E|C9B4FF|FF9EBB|F06C97|FF8FAE|FFC2D6|B49AF5|6A4FB0|4A3B5C)\b/i;
+  assert.equal(existsSync(resolve(ROOT, "docs/brand/logo-mono.svg")), false, "obsolete cloud-sheep logo-mono.svg must be deleted");
+  assert.equal(existsSync(resolve(ROOT, "docs/design/canvas.html")), false, "obsolete legacy pink design canvas.html must be deleted");
   for (const rel of ["docs/brand/logo.svg", "apps/relay/src/logo.ts"]) {
     const content = readFileSync(resolve(ROOT, rel), "utf8");
     assert.match(content, /<svg\b[^>]*viewBox="0 0 512 512"/);
+    assert.match(content, /data:image\/webp;base64,/);
+    assert.doesNotMatch(content, /cy="290\.0"/, `${rel} must not contain legacy cloud-sheep vector geometry`);
     assert.doesNotMatch(content, legacyPinkHexRe, `${rel} must not contain legacy pink/purple brand colors`);
+  }
+  for (const rel of [
+    "apps/desktop/public/assets/avatars/xiaoyang-ink-pocket-wave.webp",
+    "apps/desktop/public/assets/avatars/xiaoyang-ink-pocket-peek.webp",
+    "apps/desktop/public/assets/avatars/xiaoyang-ink-pocket-cheer.webp",
+    "apps/site/public/assets/ink/ink-pocket-wave.webp",
+    "apps/site/public/assets/ink/ink-pocket-peek.webp",
+    "apps/site/public/assets/ink/ink-pocket-cheer.webp",
+  ]) {
+    const buf = readFileSync(resolve(ROOT, rel));
+    assert.ok(
+      buf.length > 4_000 &&
+        buf.subarray(0, 4).toString("ascii") === "RIFF" &&
+        buf.subarray(8, 12).toString("ascii") === "WEBP",
+      `expected valid WebP for ${rel}`,
+    );
   }
 });
 

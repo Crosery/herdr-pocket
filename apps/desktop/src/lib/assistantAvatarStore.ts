@@ -55,6 +55,24 @@ export const ASSISTANT_AVATAR_OPTIONS: readonly AssistantAvatarOption[] = [
     },
   },
   {
+    id: "xiaoyang-ink-pocket-wave",
+    label: "口袋小羊",
+    tagline: "挥手问好",
+    asset: "avatars/xiaoyang-ink-pocket-wave.webp",
+  },
+  {
+    id: "xiaoyang-ink-pocket-peek",
+    label: "探头小羊",
+    tagline: "口袋值守",
+    asset: "avatars/xiaoyang-ink-pocket-peek.webp",
+  },
+  {
+    id: "xiaoyang-ink-pocket-cheer",
+    label: "欢呼小羊",
+    tagline: "构建通过",
+    asset: "avatars/xiaoyang-ink-pocket-cheer.webp",
+  },
+  {
     id: "xiaoyang-ink-command",
     label: "指挥小羊",
     tagline: "多机指挥",
@@ -168,6 +186,29 @@ export const INK_SCENE_ART: Readonly<Record<InkSceneKey, InkSceneArtEntry>> = {
 export function resolveInkSceneArt(scene: InkSceneKey): InkSceneArtEntry {
   return INK_SCENE_ART[scene];
 }
+
+export type PocketInkKey = "wave" | "peek" | "cheer";
+
+export const POCKET_INK_ART: Readonly<Record<PocketInkKey, { key: PocketInkKey; label: string; alt: string; asset: string }>> = {
+  wave: {
+    key: "wave",
+    label: "口袋小羊",
+    alt: "墨线小羊从终端口袋探出挥手插画",
+    asset: "avatars/xiaoyang-ink-pocket-wave.webp",
+  },
+  peek: {
+    key: "peek",
+    label: "探头小羊",
+    alt: "墨线小羊扒着终端口袋边沿探头观察插画",
+    asset: "avatars/xiaoyang-ink-pocket-peek.webp",
+  },
+  cheer: {
+    key: "cheer",
+    label: "欢呼小羊",
+    alt: "墨线小羊从终端口袋举手欢呼插画",
+    asset: "avatars/xiaoyang-ink-pocket-cheer.webp",
+  },
+} as const;
 
 const OPTION_BY_ID = new Map(ASSISTANT_AVATAR_OPTIONS.map((o) => [o.id, o]));
 export const DEFAULT_ASSISTANT_AVATAR_ID = ASSISTANT_AVATAR_OPTIONS[0]!.id;
