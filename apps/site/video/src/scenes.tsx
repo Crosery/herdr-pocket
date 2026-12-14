@@ -1,844 +1,1084 @@
 import React from "react";
-import { AbsoluteFill, AnimatedImage, Img, useCurrentFrame } from "remotion";
-import { Avatar, C, Caption, Chip, FONT_BODY, FONT_DISPLAY, FONT_MONO, Phone, Sky, Sparkle, asset, clamp01, ramp, typed, useIn } from "./kit";
-import { AgentList, Assistant, Call, CALL_TIMELINE, Chat, Term, callStateAt } from "./screens";
-// Repository slug and example server come from the site's single config constant.
+import { AbsoluteFill, useCurrentFrame } from "remotion";
+import {
+  ArchitecturalField,
+  EditorialTitle,
+  FONT_BODY,
+  FONT_DISPLAY,
+  FONT_MONO,
+  InkIllustration,
+  PALETTE,
+  StatusDot,
+  VendorIcon,
+  easeOut,
+  ramp,
+  typed,
+  useIn,
+} from "./kit";
+import { VectorQr } from "./screens";
 import { SITE } from "../../src/config";
 
-const ease = (k: number) => 1 - Math.pow(1 - clamp01(k), 3);
-
-// ------------------------------------------------------------------ shared: terminal window
-const TermWindow: React.FC<{ title: string; v: string; lines: string[]; start: number; x: number; y: number; rot: number; dim?: number; waitAt?: number }> = ({
-  title,
-  v,
-  lines,
-  start,
-  x,
-  y,
-  rot,
-  dim = 0,
-  waitAt,
-}) => {
-  const f = useCurrentFrame();
-  const k = useIn(start, 15);
-  const shown = Math.max(0, Math.floor((f - start - 10) / 9));
-  const w0 = useIn(waitAt ?? 0, 11);
-  const w = waitAt !== undefined ? w0 : 0;
-  return (
-    <div
-      style={{
-        position: "absolute",
-        left: x,
-        top: y,
-        width: 560,
-        borderRadius: 26,
-        background: C.term,
-        color: "#F3E9F2",
-        boxShadow: "0 50px 90px -40px rgba(120,40,90,.55), 0 0 0 1px rgba(255,255,255,.06) inset",
-        transform: `perspective(1600px) rotateY(${rot}deg) translateY(${(1 - k) * 120}px) scale(${0.9 + 0.1 * k})`,
-        opacity: k,
-        filter: `saturate(${1 - dim * 0.6}) brightness(${1 - dim * 0.25})`,
-        overflow: "visible",
-      }}
-    >
-      <div style={{ display: "flex", alignItems: "center", gap: 10, padding: "16px 20px", borderBottom: "1px solid rgba(255,255,255,.07)" }}>
-        {["#FF8299", "#F6D47A", "#7FDBB6"].map((c) => (
-          <span key={c} style={{ width: 13, height: 13, borderRadius: "50%", background: c }} />
-        ))}
-        <Avatar v={v} size={30} style={{ marginLeft: 10 }} />
-        <span style={{ fontFamily: FONT_BODY, fontWeight: 800, fontSize: 20, color: "rgba(255,255,255,.7)" }}>{title}</span>
-      </div>
-      <div style={{ padding: "16px 22px 22px", fontFamily: FONT_MONO, fontSize: 21, lineHeight: 1.65, minHeight: 250 }}>
-        {lines.slice(0, shown).map((l, i) => (
-          <div key={i} style={{ color: l.startsWith("✓") ? "#7FDBB6" : l.startsWith("$") ? "#FF8FB8" : l.startsWith("*") ? "#F6D47A" : "#F3E9F2", whiteSpace: "nowrap", overflow: "hidden" }}>
-            {l}
-          </div>
-        ))}
-        {shown < lines.length ? <span style={{ display: "inline-block", width: 11, height: 22, background: "#FF8FB8", opacity: Math.floor(f / 8) % 2 }} /> : null}
-      </div>
-      {waitAt !== undefined && f >= waitAt ? (
-        <div
-          style={{
-            position: "absolute",
-            right: -30,
-            top: -34,
-            display: "flex",
-            alignItems: "center",
-            gap: 10,
-            padding: "12px 22px 12px 14px",
-            borderRadius: 22,
-            background: "#fff",
-            color: C.deep,
-            fontFamily: FONT_BODY,
-            fontWeight: 900,
-            fontSize: 26,
-            boxShadow: "0 20px 40px -18px rgba(217,87,140,.7)",
-            transform: `scale(${w}) rotate(${(1 - w) * -10}deg)`,
-          }}
-        >
-          <span style={{ width: 14, height: 14, borderRadius: "50%", background: C.accent, boxShadow: `0 0 0 ${6 + Math.sin(f / 4) * 3}px rgba(242,123,166,.25)` }} />
-          等你确认
-        </div>
-      ) : null}
-    </div>
-  );
-};
-
-const WINDOWS = [
-  { title: "MacBook Pro · web-shop", v: "claude-code", lines: ["$ claude", "> 修复结账金额计算", "✓ 读取 src/cart/total.ts", "✓ 24 passed (1.8s)", "* 思考中… (3m 12s)"], x: 140, y: 250, rot: 14 },
-  { title: "Linux 工作站 · api-gateway", v: "gemini", lines: ["$ gemini", "> 补全网关的集成测试", "✓ 新增 18 个用例", "$ pnpm test", "✓ 41 passed (6.2s)"], x: 690, y: 150, rot: 0 },
-  { title: "云主机 · docs-site", v: "codex", lines: ["$ codex", "> 生成 API 文档", "✓ 写入 docs/api.md", "* 要覆盖 README 吗？", "  1. 是   2. 否"], x: 1240, y: 270, rot: -14 },
-];
-
-// ------------------------------------------------------------------ 1. open
+// ------------------------------------------------------------------ 1. Open (Obsidian Title + Command Constellation)
 export const SceneOpen: React.FC = () => {
   const f = useCurrentFrame();
-  return (
-    <AbsoluteFill>
-      <Sky seed={1} />
-      <AbsoluteFill style={{ transform: `scale(${1 + f * 0.0004})` }}>
-        {WINDOWS.map((w, i) => (
-          <TermWindow key={i} {...w} start={6 + i * 8} />
-        ))}
-      </AbsoluteFill>
-      <Caption zh="你的 coding agent，在好几台电脑上跑着。" en="Your coding agents are running on several computers." delay={40} size={70} align="center" style={{ position: "absolute", left: 0, right: 0, bottom: 110 }} />
-    </AbsoluteFill>
-  );
-};
+  const brandIn = useIn(4, 16);
+  const deckIn = useIn(14, 15);
+  const floatY = Math.sin(f * 0.045) * 6;
+  const hosts = [
+    { v: "claude-code", name: "MacBook Pro", sub: "Claude Code · 28/28 green", warn: false, at: 26 },
+    { v: "codex", name: "Linux Workstation", sub: "Codex · waiting for push OK", warn: true, at: 36 },
+    { v: "gemini", name: "Cloud Node", sub: "Gemini CLI · build verified", warn: false, at: 46 },
+  ];
 
-// ------------------------------------------------------------------ 2. problem
-export const SceneProblem: React.FC = () => {
-  const f = useCurrentFrame();
-  const dim = ramp(f, 20, 80);
   return (
     <AbsoluteFill>
-      <Sky seed={2} />
-      <AbsoluteFill style={{ transform: `scale(${1.03 - f * 0.0002})` }}>
-        {WINDOWS.map((w, i) => (
-          <TermWindow key={i} {...w} start={-60} dim={dim} waitAt={18 + i * 16} />
-        ))}
-      </AbsoluteFill>
+      <ArchitecturalField dark index="01 / COMMAND PLANE" />
+
+      {/* Left architectural statement */}
+      <div style={{ position: "absolute", left: 108, top: 205, width: 790 }}>
+        <div
+          style={{
+            display: "inline-flex",
+            alignItems: "center",
+            gap: 14,
+            marginBottom: 34,
+            opacity: brandIn,
+            transform: `translateY(${(1 - brandIn) * 16}px)`,
+          }}
+        >
+          <span
+            style={{
+              display: "inline-grid",
+              placeItems: "center",
+              width: 48,
+              height: 48,
+              borderRadius: 14,
+              border: `1px solid ${PALETTE.obsidianLine}`,
+              background: "rgba(255,255,255,0.06)",
+              fontFamily: FONT_MONO,
+              fontWeight: 700,
+              fontSize: 20,
+              color: PALETTE.inkLight,
+            }}
+          >
+            &gt;_
+          </span>
+          <span
+            style={{
+              fontFamily: FONT_DISPLAY,
+              fontWeight: 760,
+              fontSize: 32,
+              letterSpacing: "-0.025em",
+              color: PALETTE.inkLight,
+            }}
+          >
+            Herdr Pocket
+          </span>
+          <span
+            style={{
+              marginLeft: 10,
+              padding: "6px 14px",
+              borderRadius: 999,
+              border: `1px solid ${PALETTE.obsidianLine}`,
+              fontFamily: FONT_MONO,
+              fontSize: 16,
+              color: PALETTE.inkLight2,
+            }}
+          >
+            DIRECT · 11ms
+          </span>
+        </div>
+
+        <EditorialTitle
+          eyebrow="OPEN SOURCE · SELF-HOSTED"
+          zh={"所有电脑上的 Agent，\n尽在一处从容掌控。"}
+          en={"Every coding agent across macOS, Linux, Windows & mobile,\nunified over an encrypted direct link."}
+          dark
+          size={68}
+          delay={10}
+        />
+
+        <div
+          style={{
+            marginTop: 42,
+            display: "flex",
+            gap: 20,
+            fontFamily: FONT_MONO,
+            fontSize: 19,
+            color: PALETTE.inkLight3,
+            opacity: useIn(48, 16),
+          }}
+        >
+          <span>CHACHA20-POLY1305</span>
+          <span>·</span>
+          <span>ZERO OPEN PORTS</span>
+          <span>·</span>
+          <span>AGPL-3.0</span>
+        </div>
+      </div>
+
+      {/* Right frosted architectural obsidian command deck */}
       <div
         style={{
           position: "absolute",
-          left: 0,
-          right: 0,
-          top: 56,
-          textAlign: "center",
-          fontFamily: FONT_MONO,
-          fontWeight: 700,
-          fontSize: 44,
-          color: C.ink2,
-          opacity: ramp(f, 30, 50),
+          right: 100,
+          top: 175,
+          width: 820,
+          borderRadius: 34,
+          background: PALETTE.obsidianCard,
+          border: `1px solid ${PALETTE.obsidianLine}`,
+          boxShadow: "0 48px 110px -36px rgba(0,0,0,0.9), inset 0 1px 0 rgba(255,255,255,0.09)",
+          padding: "28px 32px",
+          opacity: deckIn,
+          transform: `translateY(${(1 - deckIn) * 44}px)`,
         }}
       >
-        23:{String(40 + Math.floor(f / 30)).padStart(2, "0")}
-      </div>
-      <Caption zh={"可你不在电脑前。\n它们在等，你却不知道。"} en="But you're away from your desk. They wait, and you never hear about it." delay={70} size={66} align="center" style={{ position: "absolute", left: 0, right: 0, bottom: 70 }} />
-    </AbsoluteFill>
-  );
-};
-
-// ------------------------------------------------------------------ 3. reveal
-const ORBIT = ["claude-code", "codex", "gemini", "opencode", "kimi", "qwen", "cursor", "pi"];
-export const SceneReveal: React.FC = () => {
-  const f = useCurrentFrame();
-  const m = useIn(8, 12);
-  const logo = useIn(40, 14);
-  const burst = ramp(f, 4, 50);
-  const orbitIn = ramp(f, 20, 60);
-  return (
-    <AbsoluteFill>
-      <Sky seed={3} />
-      {[0, 1, 2].map((i) => (
         <div
-          key={i}
           style={{
-            position: "absolute",
-            left: 640,
-            top: 540,
-            width: 10,
-            height: 10,
-            borderRadius: "50%",
-            border: `4px solid rgba(242,123,166,${0.6 * (1 - ramp(f, 4 + i * 8, 60 + i * 8))})`,
-            transform: `translate(-50%,-50%) scale(${1 + ease(ramp(f, 4 + i * 8, 60 + i * 8)) * 110})`,
-          }}
-        />
-      ))}
-      {/* orbit behind */}
-      {ORBIT.map((v, i) => {
-        const a = f * 0.012 + (i / ORBIT.length) * Math.PI * 2;
-        const depth = Math.sin(a);
-        const x = 640 + Math.cos(a) * 340 * orbitIn;
-        const y = 640 + depth * 110 * orbitIn - Math.cos(a) * 60;
-        const s = 0.6 + 0.4 * ((depth + 1) / 2);
-        return (
-          <Avatar
-            key={v}
-            v={v}
-            size={96}
-            style={{
-              position: "absolute",
-              left: x - 48,
-              top: y - 48,
-              transform: `scale(${s * orbitIn})`,
-              zIndex: depth > 0 ? 5 : 1,
-              filter: depth < -0.2 ? `blur(${(-depth - 0.2) * 3}px)` : "none",
-              boxShadow: "0 0 0 5px #fff, 0 16px 30px -14px rgba(120,60,110,.6)",
-            }}
-          />
-        );
-      })}
-      <div style={{ position: "absolute", left: 640 - 330, top: 120, width: 660, height: 660, zIndex: 3, transform: `translateY(${(1 - m) * 300}px) scale(${0.7 + 0.3 * m})`, opacity: clamp01(m * 1.5) }}>
-        <div style={{ position: "absolute", inset: "12%", borderRadius: "50%", background: "radial-gradient(circle, #fff 0%, rgba(255,230,240,.7) 40%, transparent 70%)" }} />
-        <AnimatedImage src={asset("mascot/idle.webp")} width={660} height={660} style={{ position: "relative", filter: "drop-shadow(0 30px 40px rgba(217,87,140,.3))" }} />
-      </div>
-      {/* wool cloud */}
-      <div style={{ position: "absolute", left: 640 - 230, top: 800, width: 460, height: 120, zIndex: 4, opacity: m, transform: `translateY(${Math.sin(f / 18) * 6}px)` }}>
-        {[
-          [0, 50, 150, 70],
-          [80, 10, 170, 110],
-          [200, 0, 150, 120],
-          [300, 26, 140, 94],
-          [370, 56, 100, 64],
-        ].map(([l, t, w, h], i) => (
-          <span
-            key={i}
-            style={{
-              position: "absolute",
-              left: l,
-              top: t,
-              width: w,
-              height: h,
-              borderRadius: "50%",
-              background: "radial-gradient(circle at 38% 30%, #fff 0%, #fff4f8 45%, #f7d9e7 100%)",
-              boxShadow: "inset -8px -10px 18px rgba(217,87,140,.12)",
-            }}
-          />
-        ))}
-      </div>
-      <div style={{ position: "absolute", left: 1080, top: 300, width: 760, opacity: logo, transform: `translateX(${(1 - logo) * 80}px)` }}>
-        <div style={{ display: "flex", alignItems: "center", gap: 26 }}>
-          <Img src={asset("brand/logo-512.png")} style={{ width: 120, height: 120, borderRadius: 30, boxShadow: "0 20px 40px -18px rgba(217,87,140,.6)" }} />
-          <span style={{ fontFamily: FONT_BODY, fontWeight: 900, fontSize: 92, color: C.ink, letterSpacing: "-0.02em" }}>Herdr Pocket</span>
-        </div>
-      </div>
-      <Caption
-        zh={"所有电脑上的 coding agent，\n都装进你的口袋。"}
-        en="Every coding agent on every computer, in your pocket."
-        delay={58}
-        size={58}
-        style={{ position: "absolute", left: 1084, top: 470, width: 800 }}
-      />
-      {Array.from({ length: 10 }, (_, i) => {
-        const a = (i / 10) * Math.PI * 2;
-        const r = 120 + ease(burst) * 300;
-        return <Sparkle key={i} x={640 + Math.cos(a) * r - 14} y={420 + Math.sin(a) * r - 14} size={14} opacity={1 - burst} color="#F27BA6" />;
-      })}
-    </AbsoluteFill>
-  );
-};
-
-// ------------------------------------------------------------------ 4. flow
-const bez = (p0: number[], p1: number[], p2: number[], p3: number[], t: number) => {
-  const u = 1 - t;
-  return [0, 1].map((i) => u * u * u * p0[i] + 3 * u * u * t * p1[i] + 3 * u * t * t * p2[i] + t * t * t * p3[i]);
-};
-type Curve = [number[], number[], number[], number[]];
-const curveD = (c: Curve) => `M${c[0]} C${c[1]} ${c[2]} ${c[3]}`;
-
-export const SceneFlow: React.FC = () => {
-  const f = useCurrentFrame();
-  const relay = [960, 560];
-  const comps = [
-    { y: 350, name: "MacBook Pro", vs: ["claude-code", "codex"] },
-    { y: 560, name: "Linux 工作站", vs: ["gemini", "opencode", "kimi"] },
-    { y: 770, name: "云主机", vs: ["qwen", "pi"] },
-  ];
-  const cIn = comps.map((_, i) => ease(ramp(f, 10 + i * 6, 40 + i * 6)));
-  const drawA = ease(ramp(f, 70, 120));
-  const relayIn = ease(ramp(f, 60, 90));
-  const drawB = ease(ramp(f, 150, 190));
-  const phoneIn = ease(ramp(f, 140, 175));
-  const reverseOn = f >= 280;
-  const curvesA: Curve[] = comps.map((c) => [
-    [580, c.y],
-    [730, c.y],
-    [800, relay[1]],
-    [relay[0] - 70, relay[1]],
-  ]);
-  const curveB: Curve = [
-    [relay[0] + 70, relay[1]],
-    [1150, relay[1]],
-    [1250, relay[1]],
-    [1380, relay[1]],
-  ];
-  const lenA = 520;
-  const lenB = 320;
-  const steps = [
-    ["每台电脑装一次", "电脑端在后台常驻", 30],
-    ["你自己的服务端", "WebSocket · 令牌只存哈希", 90],
-    ["手机实时看到", "列表、对话、终端", 170],
-    ["指令沿原路送回", "回一句、按个键、新建 agent", 280],
-  ] as const;
-  const rows = [
-    ["claude-code", "web-shop", C.mint],
-    ["codex", "docs-site", C.accent],
-    ["gemini", "api-gateway", C.mint],
-    ["opencode", "mobile-app", C.ink3],
-    ["kimi", "data-report", C.lavDeep],
-    ["qwen", "infra", C.mint],
-  ];
-  return (
-    <AbsoluteFill>
-      <Sky seed={4} />
-      <Caption eyebrow="工作原理 · How it works" zh="电脑 → 服务端 → 手机" en="Computers → your server → phone, one live line." size={60} style={{ position: "absolute", left: 120, top: 44 }} />
-      <svg style={{ position: "absolute", inset: 0 }} width={1920} height={1080}>
-        <defs>
-          <linearGradient id="g" gradientUnits="userSpaceOnUse" x1="560" y1="0" x2="1400" y2="0">
-            <stop offset="0" stopColor="#F27BA6" />
-            <stop offset="1" stopColor="#B9A2F5" />
-          </linearGradient>
-        </defs>
-        {curvesA.map((c, i) => (
-          <g key={i}>
-            <path d={curveD(c)} fill="none" stroke="rgba(242,123,166,.25)" strokeWidth={3} strokeDasharray="3 10" strokeLinecap="round" />
-            <path d={curveD(c)} fill="none" stroke="url(#g)" strokeWidth={5} strokeLinecap="round" strokeDasharray={lenA} strokeDashoffset={lenA * (1 - drawA)} />
-          </g>
-        ))}
-        <path d={curveD(curveB)} fill="none" stroke="rgba(242,123,166,.25)" strokeWidth={3} strokeDasharray="3 10" />
-        <path d={curveD(curveB)} fill="none" stroke="url(#g)" strokeWidth={5} strokeLinecap="round" strokeDasharray={lenB} strokeDashoffset={lenB * (1 - drawB)} />
-        {drawA >= 1
-          ? curvesA.flatMap((c, i) =>
-              [0, 1, 2].map((k) => {
-                const t = ((f - 120) / 50 + k / 3 + i * 0.17) % 1;
-                const [x, y] = bez(c[0], c[1], c[2], c[3], t);
-                return <circle key={`${i}${k}`} cx={x} cy={y} r={8} fill={["#F27BA6", "#B9A2F5", "#2E8A6A"][i]} opacity={Math.sin(t * Math.PI)} />;
-              }),
-            )
-          : null}
-        {drawB >= 1
-          ? [0, 1, 2, 3].map((k) => {
-              const t = ((f - 190) / 34 + k / 4) % 1;
-              const [x, y] = bez(curveB[0], curveB[1], curveB[2], curveB[3], t);
-              return <circle key={k} cx={x} cy={y} r={8} fill="#F27BA6" opacity={Math.sin(t * Math.PI)} />;
-            })
-          : null}
-        {reverseOn
-          ? [0, 1, 2].map((k) => {
-              const t = ((f - 280) / 60 + k / 3) % 1;
-              const pt = t < 0.4 ? bez(curveB[3], curveB[2], curveB[1], curveB[0], t / 0.4) : (() => {
-                const c = curvesA[k];
-                return bez(c[3], c[2], c[1], c[0], (t - 0.4) / 0.6);
-              })();
-              return <circle key={k} cx={pt[0]} cy={pt[1]} r={10} fill="#7A5CC8" opacity={0.4 + 0.6 * Math.sin(t * Math.PI)} />;
-            })
-          : null}
-      </svg>
-      {comps.map((c, i) => (
-        <div
-          key={i}
-          style={{
-            position: "absolute",
-            left: 160,
-            top: c.y - 88,
-            width: 420,
-            padding: "18px 24px",
-            borderRadius: 28,
-            background: "#fff",
-            boxShadow: "0 20px 50px -26px rgba(160,60,120,.5)",
-            border: "1px solid rgba(74,53,80,.08)",
-            opacity: cIn[i],
-            transform: `translateX(${(1 - cIn[i]) * -60}px)`,
+            display: "flex",
+            justifyContent: "space-between",
+            alignItems: "center",
+            paddingBottom: 20,
+            borderBottom: `1px solid ${PALETTE.obsidianLine}`,
+            fontFamily: FONT_MONO,
+            fontSize: 16,
+            color: PALETTE.inkLight3,
           }}
         >
-          <div style={{ fontFamily: FONT_BODY, fontWeight: 900, fontSize: 30, color: C.ink }}>{c.name}</div>
-          <div style={{ display: "flex", gap: 10, marginTop: 12, alignItems: "center" }}>
-            {c.vs.map((v) => (
-              <Avatar key={v} v={v} size={52} />
-            ))}
-            <span style={{ marginLeft: "auto", fontFamily: FONT_BODY, fontWeight: 800, fontSize: 18, color: C.mint, background: C.mintSoft, padding: "4px 12px", borderRadius: 10, whiteSpace: "nowrap" }}>● 在线</span>
+          <span>COORD · 00.14 / 03.25</span>
+          <span style={{ display: "inline-flex", alignItems: "center", gap: 10, color: PALETTE.inkLight2 }}>
+            <StatusDot dark size={10} />
+            ENCRYPTED DIRECT · 3/3 HOSTS
+          </span>
+        </div>
+
+        <div style={{ display: "flex", alignItems: "center", gap: 24, padding: "24px 0" }}>
+          <div style={{ flex: "0 0 385px", display: "grid", placeItems: "center", transform: `translateY(${floatY}px)` }}>
+            <InkIllustration name="ink-command" size={385} dark />
           </div>
-        </div>
-      ))}
-      <div style={{ position: "absolute", left: relay[0] - 85, top: relay[1] - 85, width: 170, height: 170, opacity: 0.3 + 0.7 * relayIn, transform: `scale(${0.8 + 0.2 * relayIn + (f > 120 ? Math.sin(f / 7) * 0.03 : 0)})` }}>
-        <div style={{ position: "absolute", inset: 0, borderRadius: 52, border: "3px dashed rgba(242,123,166,.4)", transform: `rotate(${f * 0.8}deg)` }} />
-        <div
-          style={{
-            position: "absolute",
-            inset: 25,
-            borderRadius: 38,
-            background: "linear-gradient(145deg, #F27BA6, #E58AD0 55%, #C9B6F7)",
-            display: "grid",
-            placeItems: "center",
-            boxShadow: "0 24px 50px -18px rgba(217,87,140,.75)",
-          }}
-        >
-          <svg viewBox="0 0 24 24" width={60} height={60} fill="none" stroke="#fff" strokeWidth={1.8} strokeLinecap="round" strokeLinejoin="round">
-            <path d="M12 3 4.5 6v5.6c0 4.5 3.1 8.3 7.5 9.4 4.4-1.1 7.5-4.9 7.5-9.4V6L12 3Z" />
-            <path d="m8.8 12 2.2 2.2 4.3-4.4" />
-          </svg>
-        </div>
-        <div style={{ position: "absolute", top: 184, left: "50%", transform: "translateX(-50%)", textAlign: "center", whiteSpace: "nowrap" }}>
-          <div style={{ fontFamily: FONT_BODY, fontWeight: 900, fontSize: 30, color: C.ink }}>服务端 · Server</div>
-          <div style={{ fontFamily: FONT_BODY, fontWeight: 700, fontSize: 20, color: C.ink2 }}>跑在你自己的服务器上</div>
-        </div>
-      </div>
-      <div style={{ position: "absolute", left: 1390, top: 170, opacity: 0.3 + 0.7 * phoneIn, transform: `translateX(${(1 - phoneIn) * 60}px)` }}>
-        <div style={{ width: 330, height: 690, transform: "scale(1.0)", transformOrigin: "0 0" }}>
-          <div className="phone">
-            <div className="phone-screen">
-              <div className="scr">
-                <div style={{ height: 40 }} />
-                <div style={{ padding: "0 14px", fontFamily: FONT_DISPLAY, fontWeight: 900, fontSize: 22, color: C.ink }}>全部 agent</div>
-                <div style={{ padding: "10px 12px", display: "grid", gap: 8 }}>
-                  {rows.map(([v, n, col], i) => {
-                    const k = ease(ramp(f, 175 + i * 7, 190 + i * 7));
-                    const sendHi = reverseOn && i === 0 ? 0.5 + 0.5 * Math.sin(f / 5) : 0;
-                    return (
-                      <div
-                        key={v}
-                        style={{
-                          display: "flex",
-                          alignItems: "center",
-                          gap: 10,
-                          padding: 10,
-                          borderRadius: 16,
-                          background: "#fff",
-                          boxShadow: `0 0 0 ${sendHi * 3}px rgba(122,92,200,.6), 0 6px 14px -8px rgba(160,60,120,.4)`,
-                          opacity: k,
-                          transform: `translateY(${(1 - k) * 16}px)`,
-                          fontFamily: FONT_BODY,
-                          fontWeight: 800,
-                          fontSize: 16,
-                          color: C.ink,
-                        }}
-                      >
-                        <Avatar v={v} size={36} />
-                        <span style={{ flex: 1 }}>{n}</span>
-                        <span style={{ width: 12, height: 12, borderRadius: "50%", background: col }} />
-                      </div>
-                    );
-                  })}
+
+          <div style={{ flex: 1, display: "grid", gap: 16 }}>
+            {hosts.map((h) => {
+              const k = useIn(h.at, 15);
+              return (
+                <div
+                  key={h.name}
+                  style={{
+                    display: "flex",
+                    alignItems: "center",
+                    gap: 14,
+                    padding: "16px 18px",
+                    borderRadius: 18,
+                    background: h.warn ? "rgba(255,255,255,0.085)" : "rgba(255,255,255,0.04)",
+                    border: `1px solid ${h.warn ? "rgba(255,255,255,0.22)" : PALETTE.obsidianLine}`,
+                    opacity: k,
+                    transform: `translateX(${(1 - k) * 36}px)`,
+                  }}
+                >
+                  <VendorIcon name={h.v} size={40} />
+                  <div style={{ flex: 1 }}>
+                    <div style={{ fontFamily: FONT_DISPLAY, fontWeight: 720, fontSize: 22, color: PALETTE.inkLight }}>{h.name}</div>
+                    <div style={{ fontFamily: FONT_MONO, fontSize: 16, color: PALETTE.inkLight2, marginTop: 3 }}>{h.sub}</div>
+                  </div>
+                  <StatusDot warn={h.warn} dark size={12} />
                 </div>
-              </div>
-            </div>
-          </div>
-        </div>
-      </div>
-      <div style={{ position: "absolute", left: 120, right: 120, bottom: 54, display: "flex", gap: 18 }}>
-        {steps.map(([a, b, at], i) => {
-          const k = ease(ramp(f, at, at + 18));
-          const active = f >= at && (i === steps.length - 1 || f < steps[i + 1][2]);
-          return (
+              );
+            })}
+
             <div
-              key={i}
               style={{
-                flex: 1,
-                padding: "16px 20px",
-                borderRadius: 22,
-                background: active ? "#fff" : "rgba(255,255,255,.5)",
-                boxShadow: active ? "0 0 0 3px #F27BA6, 0 18px 36px -20px rgba(217,87,140,.7)" : "none",
-                opacity: 0.25 + 0.75 * k,
-                fontFamily: FONT_BODY,
+                padding: "16px 18px",
+                borderRadius: 18,
+                background: PALETTE.inkLight,
+                color: PALETTE.inkDark,
+                display: "flex",
+                alignItems: "center",
+                gap: 14,
+                opacity: useIn(58, 15),
               }}
             >
-              <div style={{ fontFamily: FONT_MONO, fontSize: 18, color: C.deep, fontWeight: 700 }}>0{i + 1}</div>
-              <div style={{ fontWeight: 900, fontSize: 27, color: C.ink, fontFamily: FONT_DISPLAY }}>{a}</div>
-              <div style={{ fontWeight: 700, fontSize: 20, color: C.ink2 }}>{b}</div>
+              <span
+                style={{
+                  width: 38,
+                  height: 38,
+                  borderRadius: 10,
+                  background: "rgba(17,18,20,0.1)",
+                  display: "grid",
+                  placeItems: "center",
+                  fontFamily: FONT_MONO,
+                  fontWeight: 700,
+                  fontSize: 18,
+                }}
+              >
+                &gt;_
+              </span>
+              <div>
+                <div style={{ fontFamily: FONT_DISPLAY, fontWeight: 760, fontSize: 20 }}>自托管中转 · Self-Hosted Relay</div>
+                <div style={{ fontFamily: FONT_MONO, fontSize: 15, opacity: 0.72 }}>SHA-256 device tokens · 0 B relayed on direct path</div>
+              </div>
             </div>
-          );
-        })}
+          </div>
+        </div>
       </div>
     </AbsoluteFill>
   );
 };
 
-// ------------------------------------------------------------------ 5. agent list
-export const SceneList: React.FC = () => {
-  const p = useIn(0, 16);
-  const legend: [string, string, string][] = [
-    ["需要你", C.pinkSoft, C.deep],
-    ["工作中", C.mintSoft, C.mint],
-    ["已完成", C.lavSoft, C.lavDeep],
-    ["空闲", "rgba(74,53,80,.08)", C.ink2],
-  ];
-  return (
-    <AbsoluteFill>
-      <Sky seed={5} />
-      <Caption eyebrow="Agent 列表" zh={"所有电脑，\n按“要不要你管”排好。"} en={"Every computer, one list,\nsorted by what needs you."} size={72} style={{ position: "absolute", left: 160, top: 250, width: 860 }} />
-      <div style={{ position: "absolute", left: 160, top: 690, display: "flex", gap: 14 }}>
-        {legend.map(([t, bg, c], i) => (
-          <Legend key={t} t={t} bg={bg} c={c} at={30 + i * 6} />
-        ))}
-      </div>
-      <div style={{ position: "absolute", left: 1150, top: 70, transform: `translateY(${(1 - p) * 200}px) rotate(${(1 - p) * 6}deg)`, opacity: p }}>
-        <Phone scale={1.35}>
-          <AgentList
-            events={[
-              [70, 2, "done"],
-              [120, 1, "work"],
-              [170, 0, "wait"],
-              [215, 4, "work"],
-            ]}
-          />
-        </Phone>
-      </div>
-    </AbsoluteFill>
-  );
-};
-const Legend: React.FC<{ t: string; bg: string; c: string; at: number }> = ({ t, bg, c, at }) => {
-  const k = useIn(at, 13);
-  return (
-    <Chip bg={bg} color={c} style={{ transform: `scale(${k})` }}>
-      <span style={{ width: 12, height: 12, borderRadius: "50%", background: c }} />
-      {t}
-    </Chip>
-  );
-};
-
-// ------------------------------------------------------------------ 6. chat + terminal
-export const SceneChatTerm: React.FC = () => {
-  const a = useIn(0, 16);
-  const b = useIn(10, 16);
-  return (
-    <AbsoluteFill>
-      <Sky seed={6} />
-      <Caption zh="排版好的对话，真正的终端。" en="Readable conversations. A real terminal you can type into." size={64} align="center" style={{ position: "absolute", left: 0, right: 0, top: 56 }} />
-      <div style={{ position: "absolute", left: 470, top: 250, transform: `translateY(${(1 - a) * 240}px) rotate(-3deg)`, opacity: a }}>
-        <Phone scale={1.12}>
-          <Chat />
-        </Phone>
-      </div>
-      <div style={{ position: "absolute", left: 1060, top: 230, transform: `translateY(${(1 - b) * 240}px) rotate(3deg)`, opacity: b }}>
-        <Phone scale={1.12}>
-          <Term />
-        </Phone>
-      </div>
-      <Tag text="工具调用收成卡片" x={150} y={460} at={40} />
-      <Tag text="失败的一眼就看到" x={170} y={560} at={60} />
-      <Tag text="按键栏：Esc · Tab · 方向键 · 回车" x={1480} y={760} at={250} />
-    </AbsoluteFill>
-  );
-};
-const Tag: React.FC<{ text: string; x: number; y: number; at: number }> = ({ text, x, y, at }) => {
-  const k = useIn(at, 13);
-  return (
-    <div
-      style={{
-        position: "absolute",
-        left: x,
-        top: y,
-        padding: "14px 24px",
-        borderRadius: 20,
-        background: "#fff",
-        boxShadow: "0 18px 40px -20px rgba(160,60,120,.6)",
-        fontFamily: FONT_BODY,
-        fontWeight: 900,
-        fontSize: 26,
-        color: C.ink,
-        transform: `scale(${k})`,
-        transformOrigin: "50% 100%",
-        whiteSpace: "nowrap",
-      }}
-    >
-      {text}
-    </div>
-  );
-};
-
-// ------------------------------------------------------------------ 7. assistant
-export const SceneAssistant: React.FC = () => {
+// ------------------------------------------------------------------ 2. Split Workbench & Space Folders (Alabaster)
+export const SceneWorkbench: React.FC = () => {
   const f = useCurrentFrame();
-  const p = useIn(0, 16);
-  const n = useIn(186, 13);
-  const st = useIn(20, 12);
-  const points = [
-    ["问一句就知道", "谁在等你、谁跑完了、今天花了多少", 40],
-    ["说了就做", "发消息、按键、开新 agent，结果照实说", 110],
-    ["主动来找你", "盯着 agent，跑完或卡住就叫你", 196],
-  ] as const;
+  const shellIn = useIn(8, 16);
+  const switched = f >= 120;
+  const keyPress = f >= 175 && f < 192;
+
   return (
     <AbsoluteFill>
-      <Sky seed={7} />
-      <div style={{ position: "absolute", left: 260, top: 80, transform: `translateY(${(1 - p) * 200}px)`, opacity: p }}>
-        <Phone scale={1.32}>
-          <Assistant />
-        </Phone>
-      </div>
-      <Img
-        src={asset("mascot/hello.webp")}
-        style={{ position: "absolute", left: 90, top: 700, width: 230, transform: `translateY(${Math.sin(f / 14) * 10}px) scale(${st})`, filter: "drop-shadow(0 16px 24px rgba(217,87,140,.3))" }}
+      <ArchitecturalField dark={false} index="02 / SPLIT WORKBENCH" />
+
+      <EditorialTitle
+        eyebrow="MULTI-COMPUTER WORKSPACE"
+        zh="空间文件夹 · 对话、Diff 与原生终端同屏联动"
+        en="Fold hosts into clean spaces — inspect structured diffs and steer live PTYs in one calm deck."
+        dark={false}
+        size={54}
+        delay={2}
+        style={{ position: "absolute", left: 108, top: 68, width: 1540 }}
       />
+
       <div
         style={{
           position: "absolute",
-          left: 760,
-          top: 70,
-          width: 520,
+          left: 108,
+          right: 108,
+          top: 286,
+          bottom: 76,
+          borderRadius: 32,
+          background: PALETTE.alabasterCard,
+          border: `1px solid ${PALETTE.alabasterLine}`,
+          boxShadow: "0 42px 90px -36px rgba(17,18,20,0.22), inset 0 1px 0 rgba(255,255,255,0.9)",
+          overflow: "hidden",
           display: "flex",
-          gap: 16,
-          padding: "18px 22px",
-          borderRadius: 28,
-          background: "rgba(255,255,255,.92)",
-          boxShadow: "0 30px 60px -28px rgba(160,60,120,.6)",
-          transform: `translateY(${(1 - n) * -120}px)`,
-          opacity: n,
-          fontFamily: FONT_BODY,
+          flexDirection: "column",
+          opacity: shellIn,
+          transform: `translateY(${(1 - shellIn) * 44}px)`,
         }}
       >
-        <Img src={asset("brand/logo-64.webp")} style={{ width: 60, height: 60, borderRadius: 16 }} />
-        <div>
-          <div style={{ fontSize: 19, color: C.ink2, fontWeight: 700 }}>
-            <b style={{ color: C.ink }}>Herdr Pocket</b> · 小羊 · 刚刚
+        {/* Window chrome */}
+        <div
+          style={{
+            display: "flex",
+            alignItems: "center",
+            justifyContent: "space-between",
+            padding: "18px 26px",
+            borderBottom: `1px solid ${PALETTE.alabasterLine}`,
+            background: "rgba(17,18,20,0.03)",
+          }}
+        >
+          <div style={{ display: "flex", gap: 9 }}>
+            {[0, 1, 2].map((i) => (
+              <span key={i} style={{ width: 12, height: 12, borderRadius: "50%", background: "rgba(17,18,20,0.18)" }} />
+            ))}
           </div>
-          <div style={{ fontSize: 24, color: C.ink, fontWeight: 700, lineHeight: 1.4 }}>web-shop 的 Claude Code 跑完了，24 个测试全过。</div>
+          <span style={{ fontFamily: FONT_MONO, fontSize: 18, color: PALETTE.inkDark3 }}>herdr-pocket / split-workbench</span>
+          <span style={{ display: "inline-flex", alignItems: "center", gap: 8, fontFamily: FONT_MONO, fontSize: 17, fontWeight: 700, color: PALETTE.inkDark2 }}>
+            <StatusDot dark={false} size={10} />
+            加密直连 · 11ms
+          </span>
         </div>
-      </div>
-      <Caption eyebrow="小羊助理 · Xiaoyang" zh="说一句，小羊就去办。" en="Say the word: she does it, then tells you how it went." size={74} style={{ position: "absolute", left: 1000, top: 300, width: 820 }} />
-      <div style={{ position: "absolute", left: 1000, top: 590, display: "grid", gap: 22 }}>
-        {points.map(([a, b, at]) => {
-          const k = useIn(at, 14);
-          return (
-            <div key={a} style={{ display: "flex", gap: 18, alignItems: "center", opacity: k, transform: `translateX(${(1 - k) * 40}px)` }}>
-              <span style={{ width: 18, height: 18, borderRadius: 6, background: C.accent, transform: "rotate(45deg)" }} />
-              <div style={{ fontFamily: FONT_BODY }}>
-                <div style={{ fontFamily: FONT_DISPLAY, fontWeight: 900, fontSize: 34, color: C.ink }}>{a}</div>
-                <div style={{ fontWeight: 700, fontSize: 24, color: C.ink2 }}>{b}</div>
+
+        <div style={{ flex: 1, display: "flex" }}>
+          {/* Sidebar */}
+          <div
+            style={{
+              width: 370,
+              padding: 24,
+              borderRight: `1px solid ${PALETTE.alabasterLine}`,
+              background: "rgba(17,18,20,0.025)",
+              display: "flex",
+              flexDirection: "column",
+              justifyContent: "space-between",
+            }}
+          >
+            <div>
+              <div style={{ fontFamily: FONT_MONO, fontSize: 15, fontWeight: 700, letterSpacing: "0.1em", color: PALETTE.inkDark3, marginBottom: 14 }}>
+                SPACE FOLDERS / release · core
+              </div>
+              {[
+                { v: "claude-code", title: "Claude Code", host: "MacBook Pro", on: !switched, warn: false },
+                { v: "codex", title: "Codex", host: "Linux Workstation", on: switched, warn: true },
+                { v: "gemini", title: "Gemini CLI", host: "Cloud Node", on: false, warn: false },
+              ].map((item) => (
+                <div
+                  key={item.title}
+                  style={{
+                    display: "flex",
+                    alignItems: "center",
+                    gap: 14,
+                    padding: "13px 15px",
+                    marginBottom: 10,
+                    borderRadius: 16,
+                    background: item.on ? "#FFFFFF" : "transparent",
+                    border: `1px solid ${item.on ? "rgba(17,18,20,0.16)" : "transparent"}`,
+                    boxShadow: item.on ? "0 10px 24px -14px rgba(17,18,20,0.18)" : "none",
+                  }}
+                >
+                  <VendorIcon name={item.v} size={36} />
+                  <div style={{ flex: 1 }}>
+                    <div style={{ fontFamily: FONT_DISPLAY, fontWeight: 720, fontSize: 20, color: PALETTE.inkDark }}>{item.title}</div>
+                    <div style={{ fontFamily: FONT_MONO, fontSize: 15, color: PALETTE.inkDark3 }}>{item.host}</div>
+                  </div>
+                  <StatusDot warn={item.warn} dark={false} size={10} />
+                </div>
+              ))}
+            </div>
+            <div style={{ display: "grid", placeItems: "center" }}>
+              <InkIllustration name="ink-workbench" size={200} dark={false} />
+            </div>
+          </div>
+
+          {/* Center structured diff pane */}
+          <div style={{ flex: 1, padding: 28, display: "flex", flexDirection: "column", gap: 18 }}>
+            <div style={{ fontFamily: FONT_MONO, fontSize: 15, fontWeight: 700, color: PALETTE.inkDark3 }}>
+              STRUCTURED STREAM &amp; DIFF
+            </div>
+            <div style={{ fontFamily: FONT_BODY, fontSize: 25, lineHeight: 1.55, color: PALETTE.inkDark, fontWeight: 500 }}>
+              {switched
+                ? "加密直连压测完成：P95 延迟从 419ms 降至 86ms，等待确认推送。"
+                : "已补齐 429 指数退避重试与幂等键回归测试，28/28 用例全绿。"}
+            </div>
+            <div
+              style={{
+                marginTop: "auto",
+                padding: "20px 22px",
+                borderRadius: 18,
+                background: "rgba(17,18,20,0.04)",
+                border: `1px solid ${PALETTE.alabasterLine}`,
+                fontFamily: FONT_MONO,
+                fontSize: 19,
+                lineHeight: 1.7,
+                color: PALETTE.inkDark2,
+                whiteSpace: "pre",
+              }}
+            >
+              {switched
+                ? "@@ -102,3 +102,4 @@ flushFrame()\n-  queueMicrotask(dispatch);\n+  frameBus.scheduleCoalesced(dispatch);"
+                : "@@ -41,4 +41,6 @@ charge()\n-  return post(url, payload);\n+  return retryWithBackoff(() => post(url, payload));"}
+            </div>
+          </div>
+
+          {/* Right obsidian PTY pane */}
+          <div
+            style={{
+              width: 630,
+              margin: 22,
+              marginLeft: 0,
+              borderRadius: 22,
+              background: PALETTE.termBg,
+              color: PALETTE.inkLight,
+              padding: "22px 26px",
+              display: "flex",
+              flexDirection: "column",
+              justifyContent: "space-between",
+            }}
+          >
+            <div>
+              <div style={{ fontFamily: FONT_MONO, fontSize: 15, color: PALETTE.inkLight3, marginBottom: 16 }}>
+                LIVE PTY · ENCRYPTED DIRECT
+              </div>
+              <div style={{ fontFamily: FONT_MONO, fontSize: 21, lineHeight: 1.8 }}>
+                <div style={{ color: "#9BA2B2" }}>$ {typed("pnpm --filter @api test", f, 16, 26)}</div>
+                {f >= 54 ? <div style={{ color: PALETTE.okBright }}>✓ retry-idempotency.test.ts (28/28) 312ms</div> : null}
+                {f >= 74 ? <div style={{ color: "#E2E8F0" }}>✓ git diff --stat: 3 files, +148 -19</div> : null}
+                {f >= 122 ? <div style={{ color: PALETTE.warnBright, marginTop: 12 }}>? Push branch to origin [y/N]</div> : null}
+                {f >= 184 ? <div style={{ color: PALETTE.okBright }}>&gt; key(Enter) ✓ pushed · CI triggered</div> : null}
               </div>
             </div>
-          );
-        })}
+
+            <div style={{ display: "flex", gap: 10, paddingTop: 18, borderTop: "1px solid rgba(255,255,255,0.1)" }}>
+              {["Esc", "Tab", "↑", "Ctrl+C", "Enter ↵"].map((k) => {
+                const active = k === "Enter ↵" && keyPress;
+                return (
+                  <span
+                    key={k}
+                    style={{
+                      padding: "10px 18px",
+                      borderRadius: 11,
+                      fontFamily: FONT_MONO,
+                      fontSize: 18,
+                      fontWeight: 700,
+                      marginLeft: k === "Enter ↵" ? "auto" : 0,
+                      background: active ? PALETTE.okBright : k === "Enter ↵" ? "#F4F5F8" : "rgba(255,255,255,0.09)",
+                      color: active || k === "Enter ↵" ? "#090A0D" : "#E8ECF4",
+                      transform: active ? "scale(0.95)" : "none",
+                    }}
+                  >
+                    {k}
+                  </span>
+                );
+              })}
+            </div>
+          </div>
+        </div>
       </div>
     </AbsoluteFill>
   );
 };
 
-// ------------------------------------------------------------------ 8. call
-export const SceneCall: React.FC = () => {
+// ------------------------------------------------------------------ 3. Xiaoyang Monochrome Ink Companion (Obsidian)
+export const SceneXiaoyang: React.FC = () => {
   const f = useCurrentFrame();
-  const p = useIn(0, 16);
-  const s = callStateAt(f);
-  const names: Record<string, string> = { connecting: "连接中", idle: "待机", listening: "在听", thinking: "在想", speaking: "在说", muted: "静音" };
+  const thinking = f >= 68 && f < 118;
+  const replied = f >= 118;
+  const q = typed("谁在等我？", f, 20, 14);
+  const a = typed("Linux 工作站上的 Codex 跑完压测了，停在推送确认前；MacBook 上的 Claude Code 测试全绿。", f, 120, 32);
+
   return (
     <AbsoluteFill>
-      <Sky dusk seed={8} />
-      <Caption eyebrow="语音通话 · Voice" zh={"懒得打字？\n给小羊打个电话。"} en={"Real-time voice calls, MOSS-Live by default,\nmore realtime voice providers on the way."} size={76} light style={{ position: "absolute", left: 150, top: 230, width: 900 }} />
-      <div style={{ position: "absolute", left: 150, top: 760, display: "flex", flexWrap: "wrap", gap: 14, width: 860 }}>
-        {CALL_TIMELINE.map(([, st]) => {
-          const on = st === s;
-          return (
+      <ArchitecturalField dark index="03 / XIAOYANG COMPANION" />
+
+      <EditorialTitle
+        eyebrow="CALM INK COMPANION · SCHEDULED WAKES"
+        zh="云端模型与本地 Harness 随时切换，小羊主动巡检"
+        en="Ask who is blocked, inspect daily spend, or schedule quiet morning digests."
+        dark
+        size={54}
+        delay={2}
+        style={{ position: "absolute", left: 108, top: 68, width: 1580 }}
+      />
+
+      {/* Main companion stage */}
+      <div
+        style={{
+          position: "absolute",
+          left: 108,
+          top: 294,
+          width: 1120,
+          height: 690,
+          borderRadius: 34,
+          background: PALETTE.obsidianCard,
+          border: `1px solid ${PALETTE.obsidianLine}`,
+          padding: "36px 42px",
+          display: "flex",
+          flexDirection: "column",
+          gap: 28,
+          opacity: useIn(10, 16),
+        }}
+      >
+        <div style={{ display: "flex", alignItems: "center", gap: 26, paddingBottom: 24, borderBottom: `1px solid ${PALETTE.obsidianLine}` }}>
+          <InkIllustration name="ink-calendar" size={142} dark />
+          <div style={{ flex: 1 }}>
+            <div style={{ fontFamily: FONT_DISPLAY, fontWeight: 760, fontSize: 32, color: PALETTE.inkLight }}>小羊 · 水墨伴随助理</div>
+            <div style={{ fontFamily: FONT_MONO, fontSize: 19, color: PALETTE.inkLight2, marginTop: 6 }}>
+              {f >= 150 ? "Local Harness · Codex" : "Cloud LLM · DeepSeek"}
+            </div>
+          </div>
+          <div style={{ display: "flex", gap: 10, padding: 6, borderRadius: 999, border: `1px solid ${PALETTE.obsidianLine}` }}>
             <span
-              key={st}
               style={{
+                padding: "9px 20px",
+                borderRadius: 999,
+                fontFamily: FONT_BODY,
+                fontSize: 19,
+                fontWeight: 700,
+                background: f < 150 ? PALETTE.inkLight : "transparent",
+                color: f < 150 ? PALETTE.inkDark : PALETTE.inkLight2,
+              }}
+            >
+              云端模型
+            </span>
+            <span
+              style={{
+                padding: "9px 20px",
+                borderRadius: 999,
+                fontFamily: FONT_BODY,
+                fontSize: 19,
+                fontWeight: 700,
+                background: f >= 150 ? PALETTE.inkLight : "transparent",
+                color: f >= 150 ? PALETTE.inkDark : PALETTE.inkLight2,
+              }}
+            >
+              本地 Harness
+            </span>
+          </div>
+        </div>
+
+        <div style={{ flex: 1, display: "flex", flexDirection: "column", gap: 22 }}>
+          {f >= 20 ? (
+            <div
+              style={{
+                alignSelf: "flex-end",
+                padding: "18px 26px",
+                borderRadius: 22,
+                background: PALETTE.inkLight,
+                color: PALETTE.inkDark,
+                fontFamily: FONT_BODY,
+                fontWeight: 700,
+                fontSize: 26,
+              }}
+            >
+              {q}
+            </div>
+          ) : null}
+
+          {thinking ? (
+            <div
+              style={{
+                alignSelf: "flex-start",
                 display: "inline-flex",
                 alignItems: "center",
-                gap: 12,
-                padding: "8px 22px 8px 8px",
-                borderRadius: 999,
-                background: on ? "#fff" : "rgba(255,255,255,.09)",
-                border: "1px solid rgba(255,255,255,.16)",
-                color: on ? C.ink : "#fff",
-                fontFamily: FONT_BODY,
-                fontWeight: 900,
-                fontSize: 26,
-                transform: `scale(${on ? 1.06 : 1})`,
+                gap: 16,
+                padding: "16px 24px",
+                borderRadius: 20,
+                border: `1px solid ${PALETTE.obsidianLine}`,
+                background: "rgba(255,255,255,0.05)",
+                fontFamily: FONT_MONO,
+                fontSize: 22,
+                color: PALETTE.inkLight2,
               }}
             >
-              <AnimatedImage src={asset(`call/${st}.webp`)} width={50} height={50} style={{ borderRadius: "50%" }} />
-              {names[st]}
+              <span
+                style={{
+                  width: 24,
+                  height: 24,
+                  borderRadius: "50%",
+                  border: "2.5px solid #F4F5F8",
+                  borderTopColor: "transparent",
+                  transform: `rotate(${f * 12}deg)`,
+                }}
+              />
+              正在巡检 3 台主机…
+            </div>
+          ) : null}
+
+          {replied ? (
+            <div
+              style={{
+                alignSelf: "flex-start",
+                maxWidth: "90%",
+                padding: "22px 28px",
+                borderRadius: 22,
+                border: `1px solid ${PALETTE.obsidianLine}`,
+                background: "rgba(255,255,255,0.06)",
+                fontFamily: FONT_BODY,
+                fontSize: 26,
+                lineHeight: 1.6,
+                color: PALETTE.inkLight,
+              }}
+            >
+              {a}
+            </div>
+          ) : null}
+        </div>
+      </div>
+
+      {/* Right scheduled wakes column */}
+      <div style={{ position: "absolute", right: 108, top: 294, width: 540, display: "grid", gap: 20 }}>
+        {[
+          { time: "09:30 · MON–FRI", title: "每日晨间巡检与摘要", desc: "自动扫描全部主机，只汇报真正需要决策的阻塞任务。", at: 32 },
+          { time: "22:00 · DAILY", title: "夜间构建与校验复核", desc: "核对 Release 产物 SHA256SUMS，发现异常立即推送提醒。", at: 48 },
+          { time: "ON DEMAND · VOICE", title: "低延迟实时语音通话", desc: "支持 MOSS-Live 与 OpenAI Realtime，音频与密钥仅过自建中转。", at: 64 },
+        ].map((card) => {
+          const k = useIn(card.at, 15);
+          return (
+            <div
+              key={card.time}
+              style={{
+                padding: "28px 30px",
+                borderRadius: 26,
+                background: PALETTE.obsidianCard,
+                border: `1px solid ${PALETTE.obsidianLine}`,
+                opacity: k,
+                transform: `translateX(${(1 - k) * 40}px)`,
+              }}
+            >
+              <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", fontFamily: FONT_MONO, fontSize: 17, color: PALETTE.inkLight3 }}>
+                <span>{card.time}</span>
+                <StatusDot dark size={10} />
+              </div>
+              <div style={{ fontFamily: FONT_DISPLAY, fontWeight: 740, fontSize: 26, color: PALETTE.inkLight, marginTop: 12 }}>{card.title}</div>
+              <div style={{ fontFamily: FONT_BODY, fontSize: 20, color: PALETTE.inkLight2, lineHeight: 1.5, marginTop: 8 }}>{card.desc}</div>
+            </div>
+          );
+        })}
+      </div>
+    </AbsoluteFill>
+  );
+};
+
+// ------------------------------------------------------------------ 4. Space AI Browser & Instant Human Takeover (Alabaster)
+export const SceneBrowser: React.FC = () => {
+  const f = useCurrentFrame();
+  const human = f >= 148;
+  const p1 = easeOut(ramp(f, 24, 72));
+  const p2 = easeOut(ramp(f, 84, 134));
+  const cursorX = 160 + p1 * 360 + p2 * 360;
+  const cursorY = 188 - Math.sin(p1 * Math.PI) * 32 + Math.sin(p2 * Math.PI) * 24;
+
+  return (
+    <AbsoluteFill>
+      <ArchitecturalField dark={false} index="04 / SPACE AI BROWSER" />
+
+      <EditorialTitle
+        eyebrow="OPT-IN ZERO-TRUST PLUGIN"
+        zh="空间隔离 AI 浏览器，一键「人工接管」即时冻结"
+        en="Watch every virtual cursor click live — step in immediately for logins or verification gates."
+        dark={false}
+        size={54}
+        delay={2}
+        style={{ position: "absolute", left: 108, top: 68, width: 1580 }}
+      />
+
+      <div
+        style={{
+          position: "absolute",
+          left: 108,
+          right: 108,
+          top: 294,
+          bottom: 84,
+          borderRadius: 34,
+          background: PALETTE.alabasterCard,
+          border: `1.5px solid ${human ? PALETTE.warn : PALETTE.alabasterLine}`,
+          boxShadow: "0 42px 90px -36px rgba(17,18,20,0.22)",
+          padding: 30,
+          display: "flex",
+          flexDirection: "column",
+          gap: 24,
+          opacity: useIn(8, 16),
+        }}
+      >
+        {/* Browser top bar */}
+        <div
+          style={{
+            display: "flex",
+            alignItems: "center",
+            gap: 18,
+            padding: "16px 22px",
+            borderRadius: 20,
+            background: "rgba(17,18,20,0.04)",
+            border: `1px solid ${PALETTE.alabasterLine}`,
+          }}
+        >
+          <span style={{ padding: "8px 16px", borderRadius: 12, background: "#FFFFFF", border: `1px solid ${PALETTE.alabasterLine}`, fontFamily: FONT_MONO, fontWeight: 700, fontSize: 18, color: PALETTE.inkDark }}>
+            Space: release-console
+          </span>
+          <span style={{ flex: 1, fontFamily: FONT_MONO, fontSize: 18, color: PALETTE.inkDark3 }}>https://deploy.internal.test/releases</span>
+          <span style={{ fontFamily: FONT_MONO, fontWeight: 700, fontSize: 19, color: human ? PALETTE.warn : PALETTE.ok }}>
+            {human ? "人工接管中 · AI 已立即冻结" : "AI 操作中 · 虚拟光标实时可见"}
+          </span>
+          <span
+            style={{
+              padding: "12px 24px",
+              borderRadius: 999,
+              background: human ? PALETTE.warn : PALETTE.inkDark,
+              color: "#FFFFFF",
+              fontFamily: FONT_DISPLAY,
+              fontWeight: 740,
+              fontSize: 20,
+              transform: f >= 142 && f < 154 ? "scale(0.95)" : "none",
+            }}
+          >
+            {human ? "已人工接管" : "人工接管"}
+          </span>
+        </div>
+
+        {/* Embedded console + Xiaoyang ink illustration */}
+        <div style={{ flex: 1, display: "flex", gap: 26, alignItems: "center" }}>
+          <div
+            style={{
+              position: "relative",
+              flex: 1,
+              height: "100%",
+              borderRadius: 24,
+              background: "#FFFFFF",
+              border: `1px solid ${PALETTE.alabasterLine}`,
+              padding: 34,
+              display: "flex",
+              gap: 22,
+              alignItems: "center",
+              overflow: "hidden",
+            }}
+          >
+            {[
+              { step: "01 · CI MATRIX", value: "7 / 7 PASS", sub: "darwin · linux · win32", gate: false },
+              { step: "02 · CHECKSUM", value: "SHA-256 Verified", sub: "0 mismatches · signed", gate: false },
+              { step: "03 · AUTH GATE", value: human ? "Human Active" : "Awaiting Takeover", sub: "自动退让，绝不越权", gate: true },
+            ].map((c) => (
+              <div
+                key={c.step}
+                style={{
+                  flex: 1,
+                  padding: "30px 26px",
+                  borderRadius: 20,
+                  background: "rgba(17,18,20,0.03)",
+                  border: c.gate ? `2px dashed ${human ? PALETTE.warn : "rgba(17,18,20,0.28)"}` : `1px solid ${PALETTE.alabasterLine}`,
+                }}
+              >
+                <div style={{ fontFamily: FONT_MONO, fontSize: 16, color: PALETTE.inkDark3 }}>{c.step}</div>
+                <div style={{ fontFamily: FONT_DISPLAY, fontWeight: 760, fontSize: 28, color: PALETTE.inkDark, marginTop: 12 }}>{c.value}</div>
+                <div style={{ fontFamily: FONT_MONO, fontSize: 17, color: PALETTE.inkDark2, marginTop: 10 }}>{c.sub}</div>
+              </div>
+            ))}
+
+            {/* Animated Virtual AI Cursor */}
+            <div
+              style={{
+                position: "absolute",
+                left: cursorX,
+                top: cursorY,
+                display: "inline-flex",
+                alignItems: "center",
+                gap: 10,
+                opacity: human ? 0.35 : 1,
+              }}
+            >
+              <span
+                style={{
+                  width: 24,
+                  height: 24,
+                  borderRadius: "4px 16px 16px 16px",
+                  background: PALETTE.inkDark,
+                  boxShadow: "0 0 0 6px #FFFFFF",
+                }}
+              />
+              <span
+                style={{
+                  padding: "5px 14px",
+                  borderRadius: 999,
+                  background: PALETTE.inkDark,
+                  color: "#FFFFFF",
+                  fontFamily: FONT_MONO,
+                  fontWeight: 700,
+                  fontSize: 16,
+                }}
+              >
+                {human ? "PAUSED" : "AI"}
+              </span>
+            </div>
+          </div>
+
+          <div style={{ width: 340, display: "grid", placeItems: "center" }}>
+            <InkIllustration name="ink-browser" size={320} dark={false} />
+          </div>
+        </div>
+      </div>
+    </AbsoluteFill>
+  );
+};
+
+// ------------------------------------------------------------------ 5. Hardware Telemetry & Direct Remote Desktop (Obsidian)
+export const SceneTelemetry: React.FC = () => {
+  const f = useCurrentFrame();
+  const streamOn = f >= 96;
+  const metrics = [
+    { label: "CPU 负载", val: "34%", pct: 34 + Math.sin(f * 0.08) * 3, sub: "16-core · 3.8 GHz" },
+    { label: "内存占用", val: "41 / 64 GB", pct: 64, sub: "Unified · 64%" },
+    { label: "GPU 算力", val: "28%", pct: 28 + Math.cos(f * 0.06) * 4, sub: "Metal · 40-core" },
+    { label: "核心温度", val: "52°C", pct: 52, sub: "Quiet · 1,450 RPM" },
+  ];
+
+  return (
+    <AbsoluteFill>
+      <ArchitecturalField dark index="05 / TELEMETRY & REMOTE DESKTOP" />
+
+      <EditorialTitle
+        eyebrow="LIVE HARDWARE · ENCRYPTED DIRECT STREAM"
+        zh="实时硬件遥测，一键发起低延迟远程桌面"
+        en="Inspect CPU, memory, GPU, and thermals across hosts — open a direct screen stream only when needed."
+        dark
+        size={54}
+        delay={2}
+        style={{ position: "absolute", left: 108, top: 68, width: 1580 }}
+      />
+
+      <div
+        style={{
+          position: "absolute",
+          left: 108,
+          right: 108,
+          top: 294,
+          bottom: 84,
+          display: "flex",
+          gap: 28,
+          opacity: useIn(8, 16),
+        }}
+      >
+        {/* Left gauges + Xiaoyang telemetry illustration */}
+        <div
+          style={{
+            flex: 1.05,
+            borderRadius: 32,
+            background: PALETTE.obsidianCard,
+            border: `1px solid ${PALETTE.obsidianLine}`,
+            padding: 32,
+            display: "flex",
+            flexDirection: "column",
+            justifyContent: "space-between",
+          }}
+        >
+          <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", fontFamily: FONT_MONO, fontSize: 18 }}>
+            <span style={{ color: PALETTE.inkLight, fontWeight: 700 }}>MacBook Pro · M4 Max</span>
+            <span style={{ color: PALETTE.okBright, fontWeight: 700 }}>加密直连 · 9ms</span>
+          </div>
+
+          <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: 18, marginTop: 22 }}>
+            {metrics.map((m) => (
+              <div
+                key={m.label}
+                style={{
+                  padding: "22px 24px",
+                  borderRadius: 20,
+                  background: "rgba(255,255,255,0.04)",
+                  border: `1px solid ${PALETTE.obsidianLine}`,
+                }}
+              >
+                <div style={{ display: "flex", justifyContent: "space-between", alignItems: "baseline" }}>
+                  <span style={{ fontFamily: FONT_BODY, fontSize: 19, color: PALETTE.inkLight2 }}>{m.label}</span>
+                  <span style={{ fontFamily: FONT_MONO, fontWeight: 700, fontSize: 26, color: PALETTE.inkLight }}>{m.val}</span>
+                </div>
+                <div style={{ marginTop: 14, height: 7, borderRadius: 999, background: "rgba(255,255,255,0.1)", overflow: "hidden" }}>
+                  <div style={{ width: `${Math.round(m.pct)}%`, height: "100%", borderRadius: 999, background: PALETTE.inkLight }} />
+                </div>
+                <div style={{ marginTop: 10, fontFamily: FONT_MONO, fontSize: 16, color: PALETTE.inkLight3 }}>{m.sub}</div>
+              </div>
+            ))}
+          </div>
+
+          <div style={{ display: "flex", justifyContent: "flex-end", marginTop: 12 }}>
+            <InkIllustration name="ink-telemetry" size={206} dark />
+          </div>
+        </div>
+
+        {/* Right remote desktop preview */}
+        <div
+          style={{
+            flex: 0.95,
+            borderRadius: 32,
+            background: PALETTE.termBg,
+            border: `1px solid ${streamOn ? "rgba(52,211,153,0.45)" : PALETTE.obsidianLine}`,
+            padding: 32,
+            display: "flex",
+            flexDirection: "column",
+            gap: 22,
+          }}
+        >
+          <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center" }}>
+            <span style={{ fontFamily: FONT_DISPLAY, fontWeight: 740, fontSize: 26, color: PALETTE.inkLight }}>加密直连远程桌面</span>
+            <span
+              style={{
+                padding: "10px 22px",
+                borderRadius: 999,
+                background: streamOn ? PALETTE.okBright : PALETTE.inkLight,
+                color: PALETTE.inkDark,
+                fontFamily: FONT_DISPLAY,
+                fontWeight: 740,
+                fontSize: 19,
+              }}
+            >
+              {streamOn ? "直连推流中 · 60 fps" : "发起直连预览"}
+            </span>
+          </div>
+
+          <div
+            style={{
+              flex: 1,
+              borderRadius: 22,
+              background: "#13161E",
+              border: `1px solid ${PALETTE.obsidianLine}`,
+              padding: 28,
+              display: "flex",
+              flexDirection: "column",
+              justifyContent: streamOn ? "space-between" : "center",
+              alignItems: streamOn ? "stretch" : "center",
+            }}
+          >
+            {streamOn ? (
+              <>
+                <div style={{ display: "flex", justifyContent: "space-between", fontFamily: FONT_MONO, fontSize: 18, color: PALETTE.inkLight2 }}>
+                  <span>MacBook Pro · 2560×1600</span>
+                  <span style={{ color: PALETTE.okBright }}>● 60 fps · 0 B 中转</span>
+                </div>
+                <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: 18, flex: 1, marginTop: 22 }}>
+                  <div style={{ padding: 22, borderRadius: 16, background: "rgba(255,255,255,0.04)", border: `1px solid ${PALETTE.obsidianLine}`, fontFamily: FONT_MONO, fontSize: 18, lineHeight: 1.8 }}>
+                    <div style={{ color: PALETTE.inkLight3 }}>herdr · split</div>
+                    <div style={{ color: PALETTE.okBright }}>claude-code: 28/28 pass</div>
+                    <div style={{ color: PALETTE.inkLight }}>git status: clean</div>
+                  </div>
+                  <div style={{ padding: 22, borderRadius: 16, background: "rgba(255,255,255,0.04)", border: `1px solid ${PALETTE.obsidianLine}`, fontFamily: FONT_MONO, fontSize: 18, lineHeight: 1.8 }}>
+                    <div style={{ color: PALETTE.inkLight3 }}>preview · :5180</div>
+                    <div style={{ color: PALETTE.inkLight }}>render 1.8ms · 0 err</div>
+                    <div style={{ color: PALETTE.okBright }}>direct stream ready</div>
+                  </div>
+                </div>
+              </>
+            ) : (
+              <div style={{ textAlign: "center", fontFamily: FONT_MONO, fontSize: 21, color: PALETTE.inkLight3 }}>
+                画面流默认静默 · 按需在加密直连通道内开启
+              </div>
+            )}
+          </div>
+        </div>
+      </div>
+    </AbsoluteFill>
+  );
+};
+
+// ------------------------------------------------------------------ 6. All Platforms & Self-Host Outro (Alabaster)
+export const SceneOutro: React.FC = () => {
+  const f = useCurrentFrame();
+  const cmd = typed("curl -fsSL …/install-relay.sh | sudo bash -s -- --domain <your-server>", f, 20, 36);
+  const platforms = ["macOS", "Windows", "Linux", "Android", "HarmonyOS NEXT", "iOS"];
+
+  return (
+    <AbsoluteFill>
+      <ArchitecturalField dark={false} index="06 / ALL PLATFORMS" />
+
+      <EditorialTitle
+        eyebrow="SELF-HOSTED · AGPL-3.0-ONLY"
+        zh="六大平台同步构建，三步部署归你所有"
+        en="One shared command plane across desktop, mobile, and HarmonyOS NEXT."
+        dark={false}
+        size={58}
+        delay={4}
+        style={{ position: "absolute", left: 108, top: 88, width: 1320 }}
+      />
+
+      {/* Platform strip */}
+      <div style={{ position: "absolute", left: 108, top: 326, display: "flex", gap: 14 }}>
+        {platforms.map((p, i) => {
+          const k = useIn(18 + i * 5, 15);
+          return (
+            <span
+              key={p}
+              style={{
+                padding: "14px 24px",
+                borderRadius: 16,
+                background: "#FFFFFF",
+                border: `1px solid ${PALETTE.alabasterLine}`,
+                fontFamily: FONT_DISPLAY,
+                fontWeight: 740,
+                fontSize: 22,
+                color: PALETTE.inkDark,
+                opacity: k,
+                transform: `translateY(${(1 - k) * 20}px)`,
+              }}
+            >
+              {p}
             </span>
           );
         })}
       </div>
-      <div style={{ position: "absolute", left: 1200, top: 70, transform: `translateY(${(1 - p) * 200}px)`, opacity: p }}>
-        <Phone scale={1.35}>
-          <Call />
-        </Phone>
-      </div>
-    </AbsoluteFill>
-  );
-};
 
-// ------------------------------------------------------------------ 9. self-host
-const QR: React.FC<{ size: number; seed?: number }> = ({ size, seed = 7 }) => {
-  const n = 21;
-  let s = seed;
-  const rnd = () => {
-    s = (s * 16807) % 2147483647;
-    return s / 2147483647;
-  };
-  const cells: boolean[] = [];
-  for (let y = 0; y < n; y++)
-    for (let x = 0; x < n; x++) {
-      const fd = (ox: number, oy: number) => {
-        const dx = x - ox;
-        const dy = y - oy;
-        if (dx < 0 || dy < 0 || dx > 6 || dy > 6) return null;
-        return dx === 0 || dy === 0 || dx === 6 || dy === 6 || (dx >= 2 && dx <= 4 && dy >= 2 && dy <= 4);
-      };
-      const v = fd(0, 0) ?? fd(n - 7, 0) ?? fd(0, n - 7);
-      cells.push(v ?? rnd() > 0.52);
-    }
-  return (
-    <div style={{ width: size, height: size, padding: size * 0.06, background: "#fff", borderRadius: 14, display: "grid", gridTemplateColumns: `repeat(${n}, 1fr)` }}>
-      {cells.map((on, i) => (
-        <i key={i} style={{ background: on ? C.term : "transparent" }} />
-      ))}
-    </div>
-  );
-};
-
-export const SceneSelfHost: React.FC = () => {
-  const f = useCurrentFrame();
-  const t = useIn(0, 16);
-  // An abbreviated relay install with a placeholder domain, then the setup QR it prints for the first phone.
-  const full = "curl -fsSL …/install-relay.sh | sudo bash -s -- --domain <你的域名>";
-  const cmd = typed(full, f, 20, 30);
-  const qr = useIn(78, 13);
-  // the phone has scanned it: a beat after the code shows
-  const ok = useIn(124, 12);
-  const chips = [
-    ["Docker · Cloudflare · 一键安装", C.pinkSoft, C.deep],
-    ["首次启动打印一次性二维码", C.lavSoft, C.lavDeep],
-    ["二维码是 https 链接，相机一扫就开", C.mintSoft, C.mint],
-    ["日志集中在服务端 · /admin 面板", "#fff", C.ink],
-    ["设备令牌只存哈希 · 只读模式", "#fff", C.ink],
-    ["Anthropic · DeepSeek · Qwen · Kimi · GLM · OpenRouter · Ollama", "#fff", C.ink],
-  ] as const;
-  return (
-    <AbsoluteFill>
-      <Sky seed={9} />
-      <Caption eyebrow="自托管 · Self-hosted" zh="自己的服务器，自己的口袋。" en="Your server, your data, your pocket." size={66} style={{ position: "absolute", left: 140, top: 80 }} />
+      {/* Self-host terminal + QR */}
       <div
         style={{
           position: "absolute",
-          left: 140,
-          top: 380,
-          width: 760,
-          borderRadius: 30,
-          background: C.term,
-          color: "#F3E9F2",
-          padding: "26px 30px",
-          fontFamily: FONT_MONO,
-          fontSize: 26,
-          boxShadow: "0 50px 90px -40px rgba(120,40,90,.55)",
-          opacity: t,
-          transform: `translateY(${(1 - t) * 60}px)`,
+          left: 108,
+          top: 432,
+          width: 1120,
+          borderRadius: 28,
+          background: PALETTE.termBg,
+          color: PALETTE.inkLight,
+          padding: "30px 34px",
+          display: "flex",
+          alignItems: "center",
+          gap: 32,
+          boxShadow: "0 40px 84px -32px rgba(17,18,20,0.35)",
+          opacity: useIn(22, 16),
         }}
       >
-        <div>
-          <span style={{ color: "#FF8FB8" }}>$ </span>
-          {cmd}
-          {cmd.length < full.length ? <span style={{ display: "inline-block", width: 13, height: 26, background: "#FF8FB8", verticalAlign: -4, opacity: Math.floor(f / 8) % 2 }} /> : null}
-        </div>
-        {f >= 66 ? <div style={{ color: "rgba(255,255,255,.55)", marginTop: 10, fontSize: 22 }}>服务端已启动 · 用手机扫这个设置码</div> : null}
-        <div style={{ display: "flex", alignItems: "center", gap: 28, marginTop: 20, opacity: qr, transform: `scale(${0.8 + 0.2 * qr})`, transformOrigin: "0 50%" }}>
-          <QR size={210} />
-          <div style={{ fontFamily: FONT_BODY, fontSize: 26, fontWeight: 800, lineHeight: 1.5, opacity: ok, transform: `translateX(${(1 - ok) * -16}px)` }}>
-            <div style={{ color: "#7FDBB6" }}>✓ 手机已连上</div>
-            <div style={{ color: "rgba(255,255,255,.6)", fontSize: 22 }}>下一步：每台电脑一条命令</div>
+        <div style={{ flex: 1 }}>
+          <div style={{ fontFamily: FONT_MONO, fontSize: 16, color: PALETTE.inkLight3, marginBottom: 14 }}>
+            STEP 01 · SELF-HOSTED RELAY
           </div>
+          <div style={{ fontFamily: FONT_MONO, fontSize: 23, lineHeight: 1.65 }}>
+            <span style={{ color: PALETTE.inkLight3 }}>$ </span>
+            {cmd}
+          </div>
+          {f >= 82 ? (
+            <div style={{ marginTop: 18, fontFamily: FONT_MONO, fontSize: 20, color: PALETTE.okBright }}>
+              ✓ Relay ready · Scan one-time QR to pair every computer
+            </div>
+          ) : null}
+        </div>
+        <div style={{ opacity: useIn(76, 15) }}>
+          <VectorQr size={172} />
         </div>
       </div>
-      <div style={{ position: "absolute", left: 980, top: 380, width: 820, display: "flex", flexWrap: "wrap", gap: 18 }}>
-        {chips.map(([text, bg, c], i) => {
-          const k = useIn(40 + i * 14, 13);
-          return (
-            <Chip key={text} bg={bg} color={c} style={{ fontSize: 30, padding: "18px 28px", borderRadius: 24, boxShadow: "0 16px 34px -20px rgba(160,60,120,.55)", transform: `scale(${k})`, whiteSpace: "normal" }}>
-              {text}
-            </Chip>
-          );
-        })}
-      </div>
-    </AbsoluteFill>
-  );
-};
 
-// ------------------------------------------------------------------ 10. outro
-export const SceneOutro: React.FC = () => {
-  const f = useCurrentFrame();
-  const m = useIn(4, 11);
-  const l = useIn(24, 14);
-  const u = useIn(44, 14);
-  return (
-    <AbsoluteFill>
-      <Sky seed={10} />
-      <div style={{ position: "absolute", left: 960 - 170, top: 70, width: 340, transform: `translateY(${(1 - m) * 200 + Math.sin(f / 12) * 10}px) scale(${m})` }}>
-        <Img src={asset("mascot/yay.webp")} style={{ width: 340, filter: "drop-shadow(0 20px 30px rgba(217,87,140,.35))" }} />
+      {/* Right mobile ink Xiaoyang */}
+      <div style={{ position: "absolute", right: 112, top: 240, opacity: useIn(14, 15) }}>
+        <InkIllustration name="ink-mobile" size={440} dark={false} />
       </div>
-      <div style={{ position: "absolute", left: 0, right: 0, top: 520, display: "flex", justifyContent: "center", alignItems: "center", gap: 26, opacity: l, transform: `translateY(${(1 - l) * 40}px)` }}>
-        <Img src={asset("brand/logo-512.png")} style={{ width: 110, height: 110, borderRadius: 28 }} />
-        <span style={{ fontFamily: FONT_BODY, fontWeight: 900, fontSize: 104, color: C.ink, letterSpacing: "-0.02em" }}>Herdr Pocket</span>
-      </div>
-      <div style={{ position: "absolute", left: 0, right: 0, top: 690, display: "flex", justifyContent: "center", gap: 16, opacity: u }}>
-        <Chip>开源 · Open source</Chip>
-        <Chip bg={C.lavSoft} color={C.lavDeep}>
-          自托管 · Self-hosted
-        </Chip>
-        <Chip bg={C.mintSoft} color={C.mint}>
-          Android
-        </Chip>
-      </div>
+
+      {/* Closing brand lockup */}
       <div
         style={{
           position: "absolute",
-          left: "50%",
-          top: 800,
-          transform: `translateX(-50%) scale(${u})`,
-          padding: "20px 40px",
-          borderRadius: 999,
-          background: C.term,
-          color: "#fff",
-          fontFamily: FONT_MONO,
-          fontSize: 38,
-          whiteSpace: "nowrap",
-          boxShadow: "0 30px 60px -30px rgba(120,40,90,.7)",
+          left: 108,
+          right: 108,
+          bottom: 72,
+          display: "flex",
+          alignItems: "center",
+          justifyContent: "space-between",
+          paddingTop: 26,
+          borderTop: `1px solid ${PALETTE.alabasterLine}`,
+          opacity: useIn(52, 16),
         }}
       >
-        <span style={{ color: "#FF8FB8" }}>github.com/</span>
-        {SITE.repo}
+        <div style={{ display: "flex", alignItems: "center", gap: 18 }}>
+          <span
+            style={{
+              display: "inline-grid",
+              placeItems: "center",
+              width: 48,
+              height: 48,
+              borderRadius: 14,
+              background: PALETTE.inkDark,
+              color: "#FFFFFF",
+              fontFamily: FONT_MONO,
+              fontWeight: 700,
+              fontSize: 20,
+            }}
+          >
+            &gt;_
+          </span>
+          <span style={{ fontFamily: FONT_DISPLAY, fontWeight: 780, fontSize: 38, letterSpacing: "-0.03em", color: PALETTE.inkDark }}>
+            Herdr Pocket
+          </span>
+        </div>
+        <div
+          style={{
+            padding: "16px 32px",
+            borderRadius: 999,
+            background: PALETTE.inkDark,
+            color: "#FFFFFF",
+            fontFamily: FONT_MONO,
+            fontSize: 26,
+            fontWeight: 700,
+          }}
+        >
+          github.com/{SITE.repo}
+        </div>
       </div>
-      {Array.from({ length: 14 }, (_, i) => {
-        const a = (i / 14) * Math.PI * 2 + f * 0.01;
-        const r = 260 + Math.sin(f / 20 + i) * 20;
-        return <Sparkle key={i} x={960 + Math.cos(a) * r * 1.9 - 12} y={330 + Math.sin(a) * r * 0.9 - 12} size={12} opacity={0.4 + 0.5 * Math.abs(Math.sin(f / 10 + i))} color={i % 2 ? "#F27BA6" : "#C9B6F7"} />;
-      })}
     </AbsoluteFill>
   );
 };
 
-// ------------------------------------------------------------------ social card (still)
+// Optional architectural OG still (only rendered if RENDER_OG=1).
 export const OgCard: React.FC = () => (
   <AbsoluteFill>
-    <Sky seed={11} />
-    <div style={{ position: "absolute", right: 40, top: 30, width: 560, height: 560 }}>
-      <div style={{ position: "absolute", inset: "10%", borderRadius: "50%", background: "radial-gradient(circle, #fff 0%, rgba(255,230,240,.7) 40%, transparent 70%)" }} />
-      <Img src={asset("mascot/idle-poster.webp")} style={{ position: "relative", width: 560, height: 560 }} />
+    <ArchitecturalField dark />
+    <div style={{ position: "absolute", left: 76, top: 150, width: 650 }}>
+      <EditorialTitle
+        eyebrow="HERDR POCKET"
+        zh={"所有电脑上的 Agent，\n尽在一处从容掌控。"}
+        en="Every coding agent, one calm command plane."
+        dark
+        size={52}
+      />
     </div>
-    {["claude-code", "codex", "gemini", "kimi"].map((v, i) => (
-      <Avatar key={v} v={v} size={74} style={{ position: "absolute", left: 640 + [0, 420, 30, 400][i], top: [130, 160, 430, 440][i], boxShadow: "0 0 0 5px #fff, 0 14px 26px -12px rgba(120,60,110,.6)" }} />
-    ))}
-    <div style={{ position: "absolute", left: 70, top: 80, width: 640 }}>
-      <div style={{ display: "flex", alignItems: "center", gap: 18 }}>
-        <Img src={asset("brand/logo-512.png")} style={{ width: 76, height: 76, borderRadius: 20 }} />
-        <span style={{ fontFamily: FONT_BODY, fontWeight: 900, fontSize: 54, color: C.ink }}>Herdr Pocket</span>
-      </div>
-      <div style={{ fontFamily: FONT_DISPLAY, fontWeight: 900, fontSize: 58, lineHeight: 1.2, color: C.ink, marginTop: 40 }}>
-        所有 coding agent，
-        <br />
-        <span style={{ color: C.deep }}>装进你的口袋。</span>
-      </div>
-      <div style={{ fontFamily: FONT_BODY, fontWeight: 700, fontSize: 28, color: C.ink2, marginTop: 22 }}>Every coding agent on every computer, in your pocket.</div>
-      <div style={{ display: "flex", gap: 12, marginTop: 34 }}>
-        <Chip style={{ fontSize: 22 }}>Open source</Chip>
-        <Chip bg={C.lavSoft} color={C.lavDeep} style={{ fontSize: 22 }}>
-          Self-hosted
-        </Chip>
-        <Chip bg={C.mintSoft} color={C.mint} style={{ fontSize: 22 }}>
-          Android
-        </Chip>
-      </div>
+    <div style={{ position: "absolute", right: 64, top: 115 }}>
+      <InkIllustration name="ink-command" size={400} dark />
     </div>
   </AbsoluteFill>
 );

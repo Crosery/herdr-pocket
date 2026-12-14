@@ -41,15 +41,27 @@
 
 ## 视觉一览
 
-| 分屏工作台与空间文件夹 | 多空间 AI 浏览器 | 小羊助理与按需插件 |
+| 分屏工作台与空间文件夹 | 多空间 AI 浏览器 | 按需扩展与插件中心 |
 | :---: | :---: | :---: |
 | ![Herdr Pocket 分屏工作台](apps/site/public/assets/showcase/desktop-light.webp) | ![Herdr Pocket 多空间 AI 浏览器](apps/site/public/assets/showcase/browser-ai-light.webp) | ![Herdr Pocket 按需插件中心](apps/site/public/assets/showcase/plugins-light.webp) |
-| 对话、xterm 终端、Diff 同框分屏，支持拖拽合并空间文件夹。 | 按空间隔离网页标签，虚拟光标实时可见，随时人工接管。 | 云端模型 / 本地 Agent 双驱动；所有插件出厂默认关闭（`false`）。 |
+| 对话、原生 `xterm` 终端、Diff、悬浮视窗与拖拽式空间文件夹同框协作。 | 按空间隔离网页与标签，虚拟光标实时可见，一键人工接管。 | 单窗扩展市场统一管理：AI 浏览器、OpenCU 与通知插件出厂默认关闭（`false`）。 |
 
-| 全端协同控制面 | 实时视窗与接管边界 | 克制的工程底座 |
+| 全端协同控制面 | 多空间视窗与接管边界 | 墨线小羊与例行唤醒 |
 | :---: | :---: | :---: |
-| ![Herdr Pocket 全端协同](apps/site/public/assets/showcase/ecosystem-hero.webp) | ![Herdr Pocket AI 浏览器视窗](apps/site/public/assets/showcase/ai-browser-portal.webp) | ![Herdr Pocket 小羊插件体系](apps/site/public/assets/showcase/xiaoyang-plugins.webp) |
-| 桌面端、iOS、Android 与鸿蒙同源同步，加密 P2P 直连 + 自托管中转。 | 遇登录与验证码即时暂停退让，控制权始终握在人手里。 | 零套壳原生 CLI 编排、受守卫金丝雀升级与 AES-256-GCM 密钥密封。 |
+| ![Herdr Pocket 全端协同](apps/site/public/assets/showcase/ecosystem-hero.webp) | ![Herdr Pocket AI 浏览器空间总览](apps/site/public/assets/showcase/ai-browser-portal.webp) | ![Herdr Pocket 墨线小羊与按需插件](apps/site/public/assets/showcase/xiaoyang-plugins.webp) |
+| 桌面端、iOS、Android 与鸿蒙同源同步，加密直连与自建中转无缝切换。 | 遇登录与二次验证自动暂停退让，操作控制权始终握在人手里。 | 云端模型 / 本地 Agent 双驱动，支持定时唤醒且零强制捆绑插件。 |
+
+## 核心能力
+
+| 多端全局指挥 | 分屏工作台与 Worktree | 透明 AI 浏览器与接管 |
+| :---: | :---: | :---: |
+| ![小羊多端协同指挥](apps/site/public/assets/showcase/xiaoyang-command.webp) | ![小羊分屏工作台](apps/site/public/assets/showcase/xiaoyang-workbench.webp) | ![小羊 AI 浏览器与虚拟光标](apps/site/public/assets/showcase/xiaoyang-browser.webp) |
+| **跨电脑一屏掌握。** 聚合 Mac、Linux 与 Windows 上的 `运行中`、`需要你` 与 `已完成` 任务。 | **零套壳原生 CLI 编排。** 结构化对话、真终端分屏、空间文件夹与独立 Git Worktree 开箱即用。 | **每一步点击都清晰可见。** 空间级隔离 Profile、实时虚拟光标提示，随时接管或交还 AI。 |
+
+| 日历定时与例行提醒 | 实时遥测与远程视窗 | 随身口袋移动控制 |
+| :---: | :---: | :---: |
+| ![小羊日历与定时唤醒](apps/site/public/assets/showcase/xiaoyang-calendar.webp) | ![小羊实时遥测与主机状态](apps/site/public/assets/showcase/xiaoyang-telemetry.webp) | ![小羊移动端随身操控](apps/site/public/assets/showcase/xiaoyang-mobile.webp) |
+| **小羊替你盯进度。** 设定周期巡检与日程唤醒，跑完或卡住主动提醒，并汇总今日进展。 | **端口、额度与悬浮回传。** 实时掌握本机监听端口、模型额度、开销统计与低延迟加密直连视窗。 | **离开工位也能从容拍板。** 在 iOS、Android 与鸿蒙随时审批确认、看终端或发起实时语音指挥。 |
 
 ## 快速开始
 
@@ -107,11 +119,11 @@ flowchart LR
   Clients["多端客户端: macOS · Windows · Linux · iOS · Android · HarmonyOS NEXT · Web"]
   Relay["自建中转 Relay (WSS · 小羊助理 · 日历定时 · /app)"]
   Hostd["受控电脑 hostd (PTY · Uniflo · 受守卫更新 · 视窗 · 浏览器)"]
-  Agents["CLI Agent: Claude Code · Codex · Gemini · OpenCode · OMP · Shell"]
+  Agents["CLI Agent: Claude Code · Codex · Gemini CLI · OpenCode · OMP · Shell"]
 
   Clients <-->|"TLS WebSocket 主动外连"| Relay
   Relay <-->|"TLS WebSocket 主动外连（电脑零开放端口）"| Hostd
-  Clients <-.->|"加密 P2P 直连（局域网 / Tailscale / 原生 WebRTC）" .-> Hostd
+  Clients <-.->|"加密直连通道（局域网 / Tailscale / 原生 WebRTC）"| Hostd
   Hostd <--> Agents
 ```
 
@@ -124,14 +136,14 @@ flowchart LR
 | `apps/relay` | Node.js + SQLite 中转服务：`SHA-256` 哈希凭证存储、AES-256-GCM `<db>.key` 密钥密封、小羊助理与日历定时调度引擎、托管 `/app/` H5 客户端。 |
 | `apps/hostd` | 受控电脑守护进程：桥接 `hc` PTY、`Uniflo` 记录、Git Worktree、受守卫自更新与看门狗回滚、终端浮窗流及按需浏览器 / OpenCU 运行时。 |
 | `apps/desktop` | React 19 + Tauri v2 跨平台桌面工作台（macOS / Windows / Linux）与鸿蒙共享前端包。 |
-| `apps/mobile` | Expo SDK 58 移动端（Android & iOS），内置原生 `PocketRtc` WebRTC P2P 模块。 |
+| `apps/mobile` | Expo SDK 58 移动端（Android & iOS），内置原生 `PocketRtc` 加密直连传输模块。 |
 | `apps/harmony` | HarmonyOS NEXT Stage 模型 ArkTS 原生壳。 |
 | `apps/site` | 官方产品着陆页（Vite + Three.js + GSAP）。 |
 | `tests/` | 跨包契约、仓级门禁、大规模压测仿真、E2E 韧性与永久回归用例账本（`tests/bugs/`）。 |
 
 ### 信任与安全边界
 
-- **完全自主掌控的中转模型**：客户端与电脑通信全程 TLS 传输加密（直连路径为 ChaCha20-Poly1305 / DTLS）；中转路径在服务端内存中交换消息，不面向运维方做盲盒端到端密文，因此优先提供两分钟一键自托管，把全部数据与密钥留在你自己的基础设施上。
+- **完全自主掌控的中转模型**：客户端与电脑通信全程 TLS 传输加密（局域网与 WebRTC 直连路径采用 ChaCha20-Poly1305 / DTLS）；中转路径在服务端内存中交换消息，不面向运维方做盲盒端到端密文，因此优先提供两分钟一键自托管，把全部数据与密钥留在你自己的基础设施上。
 - **可吊销身份与落盘加密**：设备令牌仅存 `SHA-256` 哈希；配对邀请一次性有效且 10 分钟过期；模型密钥、搜索密钥与 Webhook 密钥均经 AES-256-GCM 密封落盘并在接口回读中脱敏。
 - **出厂默认零启用**：AI 浏览器、OpenCU（`computer-use`）、`webfetch` 与 Webhook 插件默认全部关闭（`false`）；外发网页请求强制校验 DNS 与目标 IP 阻断私网/回环 SSRF；人工接管即时中止所有自动化操作。
 

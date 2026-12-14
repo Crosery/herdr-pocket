@@ -1,181 +1,212 @@
 import React from "react";
-import { AbsoluteFill, Img, interpolate, random, spring, staticFile, useCurrentFrame, useVideoConfig } from "remotion";
+import { AbsoluteFill, Img, spring, staticFile, useCurrentFrame, useVideoConfig } from "remotion";
 import { loadFont } from "@remotion/fonts";
 
-// Same subset fonts the site ships (copied by scripts/copy-assets.sh).
+// Self-hosted monospace subset matching the website.
 for (const [family, file, weight] of [
-  ["Nunito", "nunito-400", "400"],
-  ["Nunito", "nunito-700", "700"],
-  ["Nunito", "nunito-900", "900"],
-  ["ZCOOL KuaiLe", "zcool-kuaile", "400"],
   ["Maple Mono", "maple-mono-400", "400"],
   ["Maple Mono", "maple-mono-700", "700"],
 ] as const) {
   loadFont({ family, url: staticFile(`fonts/${file}.woff2`), weight });
 }
 
-export const C = {
-  bg: "#FFF6F9",
-  bg2: "#FFEEF4",
-  surface: "#FFFFFF",
-  ink: "#4A3550",
-  ink2: "#9A8AA3",
-  ink3: "#C2B5C9",
-  accent: "#F27BA6",
-  deep: "#D9578C",
-  lav: "#C9B6F7",
-  lavDeep: "#7A5CC8",
-  lavSoft: "#EFE7FF",
-  pinkSoft: "#FFE3EE",
-  mint: "#2E8A6A",
-  mintSoft: "#DDF5EC",
-  term: "#241D2B",
-  plum: "#241A30",
+export const PALETTE = {
+  obsidian: "#090A0D",
+  obsidianCard: "rgba(18, 20, 26, 0.86)",
+  obsidianLine: "rgba(255, 255, 255, 0.11)",
+  obsidianGrid: "rgba(255, 255, 255, 0.048)",
+  alabaster: "#F6F5F1",
+  alabasterCard: "rgba(255, 255, 255, 0.82)",
+  alabasterLine: "rgba(17, 18, 20, 0.11)",
+  alabasterGrid: "rgba(17, 18, 20, 0.05)",
+  inkDark: "#111214",
+  inkDark2: "#555A64",
+  inkDark3: "#858B96",
+  inkLight: "#F4F5F8",
+  inkLight2: "#9BA2B2",
+  inkLight3: "#646C7C",
+  ok: "#059669",
+  okBright: "#34D399",
+  warn: "#D97706",
+  warnBright: "#FBBF24",
+  termBg: "#0D0F14",
 };
 
-export const FONT_BODY = '"Nunito", "PingFang SC", "Noto Sans SC", sans-serif';
-export const FONT_DISPLAY = '"Nunito", "ZCOOL KuaiLe", "PingFang SC", sans-serif';
-export const FONT_MONO = '"Maple Mono", Menlo, monospace';
+export const FONT_DISPLAY =
+  '-apple-system, BlinkMacSystemFont, "SF Pro Display", "PingFang SC", "Noto Sans SC", system-ui, sans-serif';
+export const FONT_BODY =
+  '-apple-system, BlinkMacSystemFont, "SF Pro Text", "PingFang SC", "Noto Sans SC", system-ui, sans-serif';
+export const FONT_MONO = '"Maple Mono", ui-monospace, "SF Mono", Menlo, monospace';
 
 export const asset = (p: string) => staticFile(`assets/${p}`);
 
-/** Spring from 0 to 1 starting at `delay` frames. */
-export function useIn(delay = 0, damping = 14, durationInFrames?: number): number {
-  const f = useCurrentFrame();
-  const { fps } = useVideoConfig();
-  return spring({ frame: f - delay, fps, config: { damping, mass: 0.8 }, durationInFrames });
-}
-
 export const clamp01 = (v: number) => Math.max(0, Math.min(1, v));
 export const ramp = (f: number, a: number, b: number) => clamp01((f - a) / (b - a));
+export const easeOut = (k: number) => 1 - Math.pow(1 - clamp01(k), 3);
 
-/** Characters of `text` visible at frame f when typing starts at `start`. */
-export const typed = (text: string, f: number, start: number, cps = 18, fps = 30) => {
+export function useIn(delay = 0, damping = 16, durationInFrames?: number): number {
+  const f = useCurrentFrame();
+  const { fps } = useVideoConfig();
+  return spring({ frame: Math.max(0, f - delay), fps, config: { damping, mass: 0.78 }, durationInFrames });
+}
+
+export const typed = (text: string, f: number, start: number, cps = 22, fps = 30) => {
   const chars = Array.from(text);
   const n = Math.max(0, Math.min(chars.length, Math.floor(((f - start) / fps) * cps)));
   return chars.slice(0, n).join("");
 };
 
-// ------------------------------------------------------------------ backgrounds
-export const Sky: React.FC<{ dusk?: boolean; seed?: number }> = ({ dusk = false, seed = 1 }) => {
+/** Full-frame architectural drafting field with drifting silver/graphite light beam. */
+export const ArchitecturalField: React.FC<{ dark?: boolean; index?: string }> = ({ dark = true, index }) => {
   const f = useCurrentFrame();
-  const t = f / 30;
-  const blob = (x: number, y: number, r: number, color: string, k: number) => {
-    const dx = Math.sin(t * 0.35 + k) * 60;
-    const dy = Math.cos(t * 0.28 + k * 1.7) * 40;
-    return (
+  const driftX = Math.sin(f * 0.015) * 90;
+  const driftY = Math.cos(f * 0.012) * 50;
+  const bg = dark ? PALETTE.obsidian : PALETTE.alabaster;
+  const grid = dark ? PALETTE.obsidianGrid : PALETTE.alabasterGrid;
+  const rail = dark ? "rgba(255,255,255,0.12)" : "rgba(17,18,20,0.1)";
+  const glowA = dark ? "rgba(240,244,252,0.085)" : "rgba(17,18,20,0.055)";
+  const glowB = dark ? "rgba(154,164,184,0.075)" : "rgba(110,118,134,0.065)";
+
+  return (
+    <AbsoluteFill style={{ background: bg, overflow: "hidden" }}>
       <div
         style={{
           position: "absolute",
-          left: x - r + dx,
-          top: y - r + dy,
-          width: r * 2,
-          height: r * 2,
-          borderRadius: "50%",
-          background: `radial-gradient(circle, ${color} 0%, transparent 68%)`,
+          inset: -64,
+          backgroundImage: `linear-gradient(to right, ${grid} 1px, transparent 1px), linear-gradient(to bottom, ${grid} 1px, transparent 1px)`,
+          backgroundSize: "72px 72px",
+          transform: `translate3d(${(-f * 0.35) % 72}px, 0, 0)`,
         }}
       />
-    );
-  };
-  const sparkles = Array.from({ length: 26 }, (_, i) => {
-    const x = random(`sx${seed}${i}`) * 1920;
-    const y0 = random(`sy${seed}${i}`) * 1080;
-    const sp = 10 + random(`sp${seed}${i}`) * 25;
-    const y = ((y0 - t * sp) % 1080 + 1080) % 1080;
-    const s = 6 + random(`ss${seed}${i}`) * 10;
-    const a = 0.25 + 0.6 * Math.abs(Math.sin(t * (1 + random(`sa${seed}${i}`) * 2) + i));
-    return <Sparkle key={i} x={x} y={y} size={s} opacity={a} color={dusk ? "#FFB3CF" : "#F7A8C6"} />;
-  });
-  return (
-    <AbsoluteFill style={{ background: dusk ? C.plum : C.bg, overflow: "hidden" }}>
-      {dusk ? (
-        <>
-          {blob(300, 200, 700, "rgba(217,87,140,.55)", 0)}
-          {blob(1650, 900, 800, "rgba(138,107,224,.5)", 2)}
-          {blob(1100, 100, 500, "rgba(255,143,184,.25)", 4)}
-        </>
-      ) : (
-        <>
-          {blob(1450, 380, 720, "rgba(255,214,230,.95)", 0)}
-          {blob(350, 860, 640, "rgba(233,222,255,.95)", 2)}
-          {blob(200, 120, 480, "rgba(221,245,236,.9)", 4)}
-          {blob(1000, 1050, 520, "rgba(255,233,221,.8)", 5)}
-        </>
-      )}
-      {sparkles}
+      <div
+        style={{
+          position: "absolute",
+          left: 1020 + driftX - 540,
+          top: 240 + driftY - 380,
+          width: 1080,
+          height: 760,
+          borderRadius: "50%",
+          background: `radial-gradient(circle, ${glowA} 0%, transparent 68%)`,
+        }}
+      />
+      <div
+        style={{
+          position: "absolute",
+          left: 340 - driftX - 460,
+          top: 820 - driftY - 340,
+          width: 920,
+          height: 680,
+          borderRadius: "50%",
+          background: `radial-gradient(circle, ${glowB} 0%, transparent 70%)`,
+        }}
+      />
+      <svg width={1920} height={1080} style={{ position: "absolute", inset: 0, opacity: 0.8 }}>
+        <path d="M -40 160 Q 560 70 1120 190 T 1980 120" fill="none" stroke={rail} strokeWidth={1.2} />
+        <path d="M -40 930 Q 640 1010 1260 880 T 1980 920" fill="none" stroke={rail} strokeWidth={1.2} />
+        <line x1={960} y1={0} x2={960} y2={1080} stroke={rail} strokeWidth={1} strokeDasharray="4 14" />
+      </svg>
+      {index ? (
+        <div
+          style={{
+            position: "absolute",
+            right: 76,
+            top: 52,
+            fontFamily: FONT_MONO,
+            fontSize: 18,
+            fontWeight: 700,
+            letterSpacing: "0.14em",
+            color: dark ? PALETTE.inkLight3 : PALETTE.inkDark3,
+          }}
+        >
+          {index}
+        </div>
+      ) : null}
     </AbsoluteFill>
   );
 };
 
-export const Sparkle: React.FC<{ x: number; y: number; size: number; opacity: number; color: string }> = ({ x, y, size, opacity, color }) => (
-  <svg style={{ position: "absolute", left: x, top: y, width: size * 2, height: size * 2, opacity }} viewBox="0 0 20 20">
-    <path d="M10 0 C11 7 13 9 20 10 C13 11 11 13 10 20 C9 13 7 11 0 10 C7 9 9 7 10 0Z" fill={color} />
-  </svg>
+/** True alpha-transparent monochrome Japanese ink Xiaoyang artwork (zero box edges in any stacking context). */
+export const InkIllustration: React.FC<{
+  name: string;
+  size: number;
+  dark?: boolean;
+  style?: React.CSSProperties;
+}> = ({ name, size, dark = true, style }) => (
+  <Img
+    src={asset(`ink/${name}.webp`)}
+    style={{
+      width: size,
+      height: size,
+      objectFit: "contain",
+      filter: dark ? "invert(1) brightness(1.06)" : "none",
+      ...style,
+    }}
+  />
 );
 
-// ------------------------------------------------------------------ text
-export const Caption: React.FC<{
+export const EditorialTitle: React.FC<{
+  eyebrow: string;
   zh: string;
   en: string;
-  eyebrow?: string;
-  delay?: number;
+  dark?: boolean;
   size?: number;
-  align?: "left" | "center";
-  light?: boolean;
+  delay?: number;
   style?: React.CSSProperties;
-}> = ({ zh, en, eyebrow, delay = 0, size = 76, align = "left", light = false, style }) => {
-  const a = useIn(delay, 16);
-  const b = useIn(delay + 8, 16);
-  const c = useIn(delay - 4, 16);
+}> = ({ eyebrow, zh, en, dark = true, size = 62, delay = 0, style }) => {
+  const k0 = useIn(delay, 16);
+  const k1 = useIn(delay + 6, 16);
+  const k2 = useIn(delay + 12, 16);
+  const fg = dark ? PALETTE.inkLight : PALETTE.inkDark;
+  const muted = dark ? PALETTE.inkLight2 : PALETTE.inkDark2;
+  const dim = dark ? PALETTE.inkLight3 : PALETTE.inkDark3;
+
   return (
-    <div style={{ textAlign: align, ...style }}>
-      {eyebrow ? (
-        <div
-          style={{
-            display: "inline-flex",
-            alignItems: "center",
-            gap: 12,
-            fontFamily: FONT_BODY,
-            fontWeight: 900,
-            fontSize: 26,
-            letterSpacing: "0.08em",
-            textTransform: "uppercase",
-            color: light ? "#FFB3CF" : C.deep,
-            marginBottom: 18,
-            opacity: c,
-            transform: `translateY(${(1 - c) * 20}px)`,
-          }}
-        >
-          <span style={{ width: 28, height: 3, borderRadius: 3, background: "currentColor" }} />
-          {eyebrow}
-        </div>
-      ) : null}
+    <div style={style}>
+      <div
+        style={{
+          display: "inline-flex",
+          alignItems: "center",
+          gap: 12,
+          fontFamily: FONT_MONO,
+          fontWeight: 700,
+          fontSize: 19,
+          letterSpacing: "0.14em",
+          textTransform: "uppercase",
+          color: dim,
+          marginBottom: 16,
+          opacity: k0,
+          transform: `translateY(${(1 - k0) * 16}px)`,
+        }}
+      >
+        <span style={{ width: 24, height: 1.5, background: muted }} />
+        {eyebrow}
+      </div>
       <div
         style={{
           fontFamily: FONT_DISPLAY,
-          fontWeight: 900,
+          fontWeight: 780,
           fontSize: size,
-          lineHeight: 1.18,
-          color: light ? "#fff" : C.ink,
-          opacity: a,
-          transform: `translateY(${(1 - a) * 46}px)`,
+          lineHeight: 1.12,
+          letterSpacing: "-0.03em",
+          color: fg,
           whiteSpace: "pre-line",
-          fontSynthesis: "none",
+          opacity: k1,
+          transform: `translateY(${(1 - k1) * 32}px)`,
         }}
       >
         {zh}
       </div>
       <div
         style={{
+          marginTop: 14,
           fontFamily: FONT_BODY,
-          fontWeight: 700,
-          fontSize: size * 0.4,
-          lineHeight: 1.4,
-          marginTop: 16,
-          color: light ? "rgba(255,255,255,.72)" : C.ink2,
-          opacity: b,
-          transform: `translateY(${(1 - b) * 30}px)`,
+          fontWeight: 500,
+          fontSize: Math.round(size * 0.42),
+          lineHeight: 1.45,
+          color: muted,
           whiteSpace: "pre-line",
+          opacity: k2,
+          transform: `translateY(${(1 - k2) * 20}px)`,
         }}
       >
         {en}
@@ -184,78 +215,23 @@ export const Caption: React.FC<{
   );
 };
 
-export const Chip: React.FC<{ children: React.ReactNode; bg?: string; color?: string; style?: React.CSSProperties }> = ({
-  children,
-  bg = C.pinkSoft,
-  color = C.deep,
-  style,
+export const VendorIcon: React.FC<{ name: string; size?: number }> = ({ name, size = 34 }) => (
+  <Img src={asset(`vendors/${name}.webp`)} style={{ width: size, height: size, borderRadius: 9 }} />
+);
+
+export const StatusDot: React.FC<{ warn?: boolean; dark?: boolean; size?: number }> = ({
+  warn = false,
+  dark = true,
+  size = 11,
 }) => (
   <span
     style={{
-      display: "inline-flex",
-      alignItems: "center",
-      gap: 10,
-      padding: "10px 22px",
-      borderRadius: 999,
-      background: bg,
-      color,
-      fontFamily: FONT_BODY,
-      fontWeight: 900,
-      fontSize: 28,
-      whiteSpace: "nowrap",
-      ...style,
+      display: "inline-block",
+      width: size,
+      height: size,
+      borderRadius: "50%",
+      flex: "none",
+      background: warn ? (dark ? PALETTE.warnBright : PALETTE.warn) : dark ? PALETTE.okBright : PALETTE.ok,
     }}
-  >
-    {children}
-  </span>
+  />
 );
-
-export const Avatar: React.FC<{ v: string; size?: number; style?: React.CSSProperties }> = ({ v, size = 48, style }) => (
-  <Img src={asset(`vendors/${v}.webp`)} style={{ width: size, height: size, borderRadius: "50%", ...style }} />
-);
-
-// ------------------------------------------------------------------ phone frame
-export const Phone: React.FC<{ children: React.ReactNode; scale?: number; style?: React.CSSProperties; dark?: boolean }> = ({
-  children,
-  scale = 1,
-  style,
-}) => (
-  <div style={{ width: 330 * scale, height: 690 * scale, position: "relative", ...style }}>
-    <div className="phone" style={{ transform: `scale(${scale})`, transformOrigin: "0 0", position: "absolute", left: 0, top: 0 }}>
-      <div className="phone-screen">{children}</div>
-    </div>
-  </div>
-);
-
-export const StatusBar: React.FC = () => (
-  <div className="sb">
-    <span>12:00</span>
-    <span className="sb-i">
-      <svg viewBox="0 0 24 24">
-        <path d="M12 19.5a1.6 1.6 0 1 0 0-3.2 1.6 1.6 0 0 0 0 3.2ZM4.2 10.6a11 11 0 0 1 15.6 0l-1.6 1.6a8.8 8.8 0 0 0-12.4 0l-1.6-1.6Zm3.2 3.2a6.5 6.5 0 0 1 9.2 0L15 15.4a4.3 4.3 0 0 0-6 0l-1.6-1.6Z" />
-      </svg>
-      <svg viewBox="0 0 24 24">
-        <rect x="3" y="7" width="16" height="10" rx="2.5" />
-        <rect x="20" y="10" width="1.8" height="4" rx=".9" />
-      </svg>
-    </span>
-  </div>
-);
-
-/** Appear with a soft rise; used for list items inside phone screens. */
-export const Rise: React.FC<{ at: number; children: React.ReactNode; style?: React.CSSProperties; className?: string }> = ({
-  at,
-  children,
-  style,
-  className,
-}) => {
-  const f = useCurrentFrame();
-  const k = interpolate(f, [at, at + 12], [0, 1], { extrapolateLeft: "clamp", extrapolateRight: "clamp" });
-  if (f < at) return null;
-  const e = 1 - Math.pow(1 - k, 3);
-  return (
-    <div className={className} style={{ opacity: e, transform: `translateY(${(1 - e) * 14}px)`, ...style }}>
-      {children}
-    </div>
-  );
-};

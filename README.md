@@ -41,15 +41,27 @@
 
 ## Product Tour
 
-| Split Workbench & Space Folders | Space AI Browser | Xiaoyang & Opt-In Plugins |
+| Split Workbench & Space Folders | Space AI Browser | Opt-In Extensions & Plugins |
 | :---: | :---: | :---: |
 | ![Herdr Pocket Split Workbench](apps/site/public/assets/showcase/desktop-light.webp) | ![Herdr Pocket Space AI Browser](apps/site/public/assets/showcase/browser-ai-light.webp) | ![Herdr Pocket Opt-In Plugins](apps/site/public/assets/showcase/plugins-light.webp) |
-| Split chat, native xterm, diffs & drag-to-group Space Folders. | Isolated web spaces with live virtual cursor & 1-click takeover. | Cloud or local Harness assistant; every plugin ships `false` by default. |
+| Structured chat, native `xterm` splits, inline diffs, live PiP & Space Folders. | Isolated web spaces with live virtual cursor overlays and 1-click takeover. | Single-window extension hub — AI Browser, OpenCU & webhooks stay `false` by default. |
 
-| Multi-Device Control Plane | Live Portal & Virtual Cursor | Restrained Architecture |
+| Multi-Device Control Plane | Live Browser Hub & Handoff | Xiaoyang Companion & Routines |
 | :---: | :---: | :---: |
-| ![Herdr Pocket Multi-Device Ecosystem](apps/site/public/assets/showcase/ecosystem-hero.webp) | ![Herdr Pocket AI Browser Portal](apps/site/public/assets/showcase/ai-browser-portal.webp) | ![Herdr Pocket Xiaoyang Plugin Center](apps/site/public/assets/showcase/xiaoyang-plugins.webp) |
-| Desktop, iOS, Android & HarmonyOS NEXT over encrypted P2P + self-hosted relay. | Watch every agent click live, pause for login/CAPTCHA, and hand control back. | Zero-wrapper CLI orchestration, guarded canary updates & AES-256-GCM sealed keys. |
+| ![Herdr Pocket Multi-Device Control Plane](apps/site/public/assets/showcase/ecosystem-hero.webp) | ![Herdr Pocket Browser Spaces Hub](apps/site/public/assets/showcase/ai-browser-portal.webp) | ![Herdr Pocket Xiaoyang Companion](apps/site/public/assets/showcase/xiaoyang-plugins.webp) |
+| Desktop, iOS, Android & HarmonyOS NEXT synced over encrypted direct link & self-hosted relay. | Watch every agent click live, pause automatically for SSO/CAPTCHA, and hand control back. | Cloud or local Harness companion with scheduled wake and zero forced plugins. |
+
+## Core Capabilities
+
+| Multi-Device Command | Split Workbench & Worktrees | Space Browser & Cursor Takeover |
+| :---: | :---: | :---: |
+| ![Xiaoyang Multi-Device Command](apps/site/public/assets/showcase/xiaoyang-command.webp) | ![Xiaoyang Split Workbench](apps/site/public/assets/showcase/xiaoyang-workbench.webp) | ![Xiaoyang Space AI Browser](apps/site/public/assets/showcase/xiaoyang-browser.webp) |
+| **Orchestrate every machine.** Monitor `working`, `blocked`, and `done` sessions across Mac, Linux, and Windows from one control plane. | **Native CLI, zero lock-in.** Pair formatted chat with live `xterm`, Git diffs, Space Folders, and isolated Git Worktrees. | **Transparent web automation.** Run isolated browser spaces with visible virtual cursors and instant human takeover. |
+
+| Scheduled Wake & Routines | Live Telemetry & Remote Windows | Pocket Mobile On-the-Go |
+| :---: | :---: | :---: |
+| ![Xiaoyang Scheduled Routines](apps/site/public/assets/showcase/xiaoyang-calendar.webp) | ![Xiaoyang Hardware Telemetry](apps/site/public/assets/showcase/xiaoyang-telemetry.webp) | ![Xiaoyang Pocket Mobile](apps/site/public/assets/showcase/xiaoyang-mobile.webp) |
+| **Xiaoyang remembers & wakes.** Set recurring checks, receive proactive alerts when runs finish or stall, and review daily digests. | **Ports, processes & remote PiP.** Track live dev ports, host quotas, spend, and floating remote windows over encrypted LAN direct links. | **Full control from your phone.** Approve prompts, read transcripts, inspect terminals, or jump into voice calls on iOS, Android & HarmonyOS NEXT. |
 
 ## Quickstart
 
@@ -95,7 +107,7 @@ Signed desktop installers, mobile packages, `SHA256SUMS`, and full release notes
 | **Windows** | `x64` MSI Package `.msi` | [herdr-pocket-0.3.25-windows-x64.msi](https://github.com/Crosery/herdr-pocket/releases/download/v0.3.25/herdr-pocket-0.3.25-windows-x64.msi) | Silent / enterprise rollout |
 | **Linux** | `x64` `.AppImage` | [herdr-pocket-0.3.25-linux-x64.AppImage](https://github.com/Crosery/herdr-pocket/releases/download/v0.3.25/herdr-pocket-0.3.25-linux-x64.AppImage) | Portable X11 / Wayland bundle |
 | **Linux** | `x64` Debian / Ubuntu `.deb` | [herdr-pocket-0.3.25-linux-x64.deb](https://github.com/Crosery/herdr-pocket/releases/download/v0.3.25/herdr-pocket-0.3.25-linux-x64.deb) | `apt` / `dpkg` package |
-| **Android** | `arm64` `.apk` | [herdr-pocket-0.3.25-android-arm64.apk](https://github.com/Crosery/herdr-pocket/releases/download/v0.3.25/herdr-pocket-0.3.25-android-arm64.apk) | Native WebRTC P2P, in-app updates & voice |
+| **Android** | `arm64` `.apk` | [herdr-pocket-0.3.25-android-arm64.apk](https://github.com/Crosery/herdr-pocket/releases/download/v0.3.25/herdr-pocket-0.3.25-android-arm64.apk) | Native WebRTC direct link, in-app updates & voice |
 | **HarmonyOS NEXT** | `arm64` `.hap` | [herdr-pocket-0.3.25-harmonyos-arm64.hap](https://github.com/Crosery/herdr-pocket/releases/download/v0.3.25/herdr-pocket-0.3.25-harmonyos-arm64.hap) | Stage-model ArkTS shell |
 | **iOS** | `arm64` `.ipa` | [herdr-pocket-0.3.25-ios-arm64.ipa](https://github.com/Crosery/herdr-pocket/releases/download/v0.3.25/herdr-pocket-0.3.25-ios-arm64.ipa) | AltStore / SideStore / TrollStore |
 | **Relay & Hostd** | Cross-platform `.tar.gz` | [herdr-pocket-0.3.25.tar.gz](https://github.com/Crosery/herdr-pocket/releases/download/v0.3.25/herdr-pocket-0.3.25.tar.gz) | Used by `install-host` & `herdr-pocket update` |
@@ -105,13 +117,13 @@ Signed desktop installers, mobile packages, `SHA256SUMS`, and full release notes
 ```mermaid
 flowchart LR
   Clients["Clients: macOS · Windows · Linux · iOS · Android · HarmonyOS NEXT · Web"]
-  Relay["Self-Hosted Relay (WSS · Xiaoyang Assistant · Calendar · /app)"]
+  Relay["Self-Hosted Relay (WSS · Xiaoyang Companion · Calendar · /app)"]
   Hostd["Computer hostd (PTY · Uniflo · Guarded Updater · Portal · Browser)"]
-  Agents["CLI Agents: Claude Code · Codex · Gemini · OpenCode · OMP · Shells"]
+  Agents["CLI Agents: Claude Code · Codex · Gemini CLI · OpenCode · OMP · Shells"]
 
   Clients <-->|"TLS WebSocket (outbound)"| Relay
   Relay <-->|"TLS WebSocket (outbound, zero open PC ports)"| Hostd
-  Clients <-.->|"Direct Encrypted P2P (LAN / Tailscale / Native WebRTC)" .-> Hostd
+  Clients <-.->|"Encrypted Direct Link (LAN / Tailscale / Native WebRTC)"| Hostd
   Hostd <--> Agents
 ```
 
@@ -119,19 +131,19 @@ flowchart LR
 
 | Path | Responsibility |
 | --- | --- |
-| `packages/protocol` | Versioned wire contracts for devices, agents, transcripts, RPC, streams, peer transport, and workspace calendar sync. |
+| `packages/protocol` | Versioned wire contracts for devices, agents, transcripts, RPC, streams, direct transport, and workspace calendar sync. |
 | `packages/update` | Release manifest verification, mirror probing, and guarded update primitives. |
 | `apps/relay` | Node.js + SQLite relay with `SHA-256` hashed device tokens, AES-256-GCM `<db>.key` sealed assistant & web-search configs, scheduled calendar engine, and `/app/` web bundle. |
-| `apps/hostd` | Per-computer daemon bridging `hc` PTY sockets, Uniflo transcripts, Git worktrees, guarded self-updates with watchdog rollback, Portal streams, and opt-in browser / OpenCU runtimes. |
+| `apps/hostd` | Per-computer daemon bridging `hc` PTY sockets, Uniflo transcripts, Git worktrees, guarded self-updates with watchdog rollback, remote window streams, and opt-in browser / OpenCU runtimes. |
 | `apps/desktop` | React 19 + Tauri v2 desktop workbench (macOS, Windows, Linux) and shared HarmonyOS web bundle. |
-| `apps/mobile` | Expo SDK 58 mobile client (Android & iOS) with native `PocketRtc` WebRTC P2P modules. |
+| `apps/mobile` | Expo SDK 58 mobile client (Android & iOS) with native `PocketRtc` encrypted direct transport modules. |
 | `apps/harmony` | HarmonyOS NEXT Stage-Model ArkTS shell wrapping `apps/desktop`. |
 | `apps/site` | Official landing page built with Vite, Three.js, and GSAP. |
 | `tests/` | Cross-package contracts, guardrails, simulations, E2E resilience suites, and executable regression ledgers (`tests/bugs/`). |
 
 ### Trust & Security Boundaries
 
-- **Self-hosted control**: All client and host traffic uses TLS in transit (direct links use ChaCha20-Poly1305 / DTLS). When direct P2P is unavailable, the relay forwards frames in memory rather than blind E2E ciphertext — keeping relay deployment simple so every credential and stream stays on hardware you own.
+- **Self-hosted control**: All client and host traffic uses TLS in transit (direct LAN and WebRTC links use ChaCha20-Poly1305 / DTLS). When a direct link is unavailable, your self-hosted relay forwards frames in memory rather than blind E2E ciphertext — keeping setup simple so every credential and stream stays on hardware you own.
 - **Revocable identity & sealed secrets**: Device tokens are stored exclusively as `SHA-256` hashes; pairing invites are single-use and expire in 10 minutes; model keys, web-search keys, and webhook secrets are AES-256-GCM sealed at rest and masked on read.
 - **Zero-trust plugin defaults**: AI Browser, OpenCU (`computer-use`), `webfetch`, and webhook tools stay disabled (`false`) out of the box; outbound web fetches enforce DNS/IP SSRF blocking against loopback, link-local, and private ranges; human takeover halts agent automation immediately.
 
