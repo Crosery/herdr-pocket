@@ -568,9 +568,9 @@ const TODO_TOOL_NAMES = new Set([
   "taskcreate",
   "taskupdate",
 ]);
-function isTodoToolName(name: unknown): boolean {
+export function isTodoToolName(name: unknown): boolean {
   if (typeof name !== "string") return false;
-  const norm = name.trim().toLowerCase().split(/[.:/]|__/).pop()?.replace(/_/g, "") ?? "";
+  const norm = name.trim().toLowerCase().split(/[.:/]|__/).pop()?.trim().replace(/_/g, "") ?? "";
   return TODO_TOOL_NAMES.has(norm);
 }
 /** Maximum characters for a single conversation message sent to the client (surrogate-safe). */
@@ -1895,7 +1895,12 @@ export class UnifloAdapter {
   /** Bounded hot-read cache + single-flight map + epoch guard for `events()` (invalidated instantly on SSE). */
   private eventsCache = new Map<
     string,
-    { at: number; limit: number; result: { events: ConvEvent[]; more: boolean; nextBefore: string | null } }
+    {
+      at: number;
+      limit: number;
+      result: { events: ConvEvent[]; more: boolean; nextBefore: string | null };
+      history?: { token: symbol; revision?: string };
+    }
   >();
   private eventsInflight = new Map<string, Promise<{ events: ConvEvent[]; more: boolean; nextBefore: string | null }>>();
   private eventsEpoch = new Map<string, number>();
@@ -3980,6 +3985,30 @@ export class UnifloAdapter {
     return false;
   }
 
+  /**
+   * Identity of the history preceding this cached head. Only an unchanged local
+   * rollout can carry it across head refreshes. Other sources share it for the
+   * lifetime of this exact page. Stream invalidation drops the whole entry.
+   */
+  async historyToken(key: string, limit: number, events: ConvEvent[]): Promise<symbol | undefined> {
+    const cacheKey = `${key}\0${limit}`;
+    const entry = this.eventsCache.get(cacheKey);
+    if (!entry || entry.result.events !== events) return;
+    let revision: string | undefined;
+    if (key.startsWith("codex:") && ["127.0.0.1", "localhost", "[::1]"].includes(new URL(this.base).hostname)) {
+      // Use known metadata only. Never add a session-detail RPC to the read path.
+      const source = this.sessions.find(s => s.key === key)?.source ?? this.named.get(key)?.source;
+      const path = source && resolveTranscriptPath(source);
+      if (path && isAbsolute(path) && path.endsWith(".jsonl")) {
+        const st = await lstat(path, { bigint: true }).catch(() => undefined);
+        if (this.eventsCache.get(cacheKey) !== entry) return;
+        if (st?.isFile()) revision = `${path}\0${st.dev}:${st.ino}:${st.size}:${st.mtimeNs}:${st.ctimeNs}`;
+      }
+    }
+    if (!entry.history || entry.history.revision !== revision) entry.history = { token: Symbol(), revision };
+    return entry.history.token;
+  }
+
   async events(
     sessionKey: string,
     limit = 80,
@@ -4095,8 +4124,14 @@ export class UnifloAdapter {
         } else if (!result.more) {
           this.clearSessionWatermark(sessionKey);
         }
+        const previous = this.eventsCache.get(cacheKey);
+        const history = previous?.history?.revision && previous.result.nextBefore === result.nextBefore &&
+          previous.result.events.length === result.events.length && result.events.every((ev, i) => {
+            const old = previous.result.events[i]!;
+            return ev.id === old.id && ev.pos === old.pos && ev.ts === old.ts && ev.kind === old.kind;
+          }) ? previous.history : undefined;
         this.eventsCache.delete(cacheKey);
-        this.eventsCache.set(cacheKey, { at: Date.now(), limit: clampedLimit, result });
+        this.eventsCache.set(cacheKey, { at: Date.now(), limit: clampedLimit, result, history });
         while (this.eventsCache.size > 32) {
           const oldest = this.eventsCache.keys().next().value;
           if (oldest === undefined) break;
