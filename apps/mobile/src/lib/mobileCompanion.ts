@@ -82,18 +82,32 @@ export interface MobileCompanionCharacter {
   hasMotionClips: boolean;
 }
 
+export const DEFAULT_ASSISTANT_NAME = "小羊";
+export const ASSISTANT_CUSTOM_NAME_MAX_LEN = 24;
+
 /**
- * Curated 8-character mobile companion roster matching Desktop's warm human naming
- * with ZERO third-party brand names.
+ * Resolves the user-facing assistant display name: uses the trimmed custom nickname
+ * when non-empty (grapheme/code-point bounded), otherwise defaults softly to `"小羊"`.
+ */
+export function resolveAssistantDisplayName(customName?: string | null): string {
+  const trimmed = (customName ?? "").trim().replace(/\s+/g, " ");
+  if (!trimmed) return DEFAULT_ASSISTANT_NAME;
+  return [...trimmed].slice(0, ASSISTANT_CUSTOM_NAME_MAX_LEN).join("");
+}
+
+/**
+ * Curated 8-portrait mobile companion roster (soft default `"小羊"`,
+ * ZERO third-party brand names). Picker grid renders visual portraits without
+ * forced character labels; users can optionally set a custom nickname.
  */
 export const MOBILE_COMPANION_CHARACTERS: readonly MobileCompanionCharacter[] = [
-  { id: "xiaoyang", name: "阿墨", tagline: "漫绘小羊", inkPlate: true, hasMotionClips: true },
+  { id: "xiaoyang", name: "小羊", tagline: "漫绘小羊", inkPlate: true, hasMotionClips: true },
   { id: "xiaoyang-color", name: "绵绵", tagline: "彩色小羊", inkPlate: false, hasMotionClips: true },
   { id: "xiaoyang-ink", name: "团子", tagline: "灵动简笔", inkPlate: true, hasMotionClips: true },
   { id: "xiaoyang-pocket", name: "云朵", tagline: "口袋小羊", inkPlate: true, hasMotionClips: true },
   { id: "kuro-cat", name: "小黑", tagline: "值守黑猫", inkPlate: false, hasMotionClips: true },
   { id: "shiba-dev", name: "柴宝", tagline: "元气柴犬", inkPlate: false, hasMotionClips: true },
-  { id: "fox-architect", name: "阿狐", tagline: "冷静智囊", inkPlate: false, hasMotionClips: true },
+  { id: "fox-architect", name: "小狐", tagline: "冷静智囊", inkPlate: false, hasMotionClips: true },
   { id: "panda-ops", name: "滚滚", tagline: "稳重熊猫", inkPlate: false, hasMotionClips: true },
 ] as const;
 

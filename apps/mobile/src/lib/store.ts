@@ -114,6 +114,8 @@ interface SettingsState {
   mobileUiV3: boolean;
   /** Selected mobile living companion character ID (e.g. `xiaoyang`, `xiaoyang-color`, `kuro-cat`). */
   companionId: string;
+  /** Optional user-customizable assistant display name (empty string defaults to `"小羊"`). */
+  assistantCustomName: string;
   hydrated: boolean;
   set: (patch: Partial<Omit<SettingsState, "set" | "hydrated">>) => void;
   signOut: () => void;
@@ -156,6 +158,7 @@ export const useSettings = create<SettingsState>()(
       tutorialStatus: 0,
       mobileUiV3: false,
       companionId: "xiaoyang",
+      assistantCustomName: "",
       hydrated: false,
       set: (patch) => set(patch),
       signOut: () =>

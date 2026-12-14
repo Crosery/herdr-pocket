@@ -267,12 +267,17 @@ describe("0328-1: Universal swipe-down-to-dismiss sheet logic & wiring", () => {
 // ---------------------------------------------------------------------------
 
 describe("0328-2: Living dynamic companion, 12-mood negation guards, notice isolation & Veo WebP assets", () => {
-  test("curated 8-character roster has warm human names, zero third-party brands (no 豆包), and all 25 animated WebP clips exist on disk", () => {
+  test("curated 8-portrait roster defaults softly to 小羊 with custom nickname support, zero 阿墨/豆包, and all 25 animated WebP clips exist on disk", () => {
     const names = companionMod.MOBILE_COMPANION_CHARACTERS.map((c) => c.name);
-    assert.deepEqual(names, ["阿墨", "绵绵", "团子", "云朵", "小黑", "柴宝", "阿狐", "滚滚"]);
-    assert.equal(names.some((n) => n.includes("豆包")), false);
+    assert.deepEqual(names, ["小羊", "绵绵", "团子", "云朵", "小黑", "柴宝", "小狐", "滚滚"]);
+    assert.equal(names.some((n) => n.includes("豆包") || n.includes("阿墨")), false);
     assert.equal(companionMod.resolveMobileCompanionCharacter("xiaoyang-ink-pocket-wave").name, "云朵");
-    assert.equal(companionMod.resolveMobileCompanionCharacter("unknown-id").name, "阿墨");
+    assert.equal(companionMod.resolveMobileCompanionCharacter("unknown-id").name, "小羊");
+    assert.equal(companionMod.resolveAssistantDisplayName(""), "小羊");
+    assert.equal(companionMod.resolveAssistantDisplayName("   \t  "), "小羊");
+    assert.equal(companionMod.resolveAssistantDisplayName(null), "小羊");
+    assert.equal(companionMod.resolveAssistantDisplayName("  小绵羊  "), "小绵羊");
+    assert.equal(companionMod.resolveAssistantDisplayName("a".repeat(40)).length, companionMod.ASSISTANT_CUSTOM_NAME_MAX_LEN);
 
     // Verify all 25 bundled animated WebP clips + key static posters exist and have valid headers
     const requiredWebps = [
@@ -686,10 +691,19 @@ describe("0328-5: Clean Agents Home, Calendar tab, Telemetry overhaul, zero gree
     assert.match(calSrc, /AI 执行记录/);
     assert.match(calSrc, /到点自动唤醒助理/);
 
-    // Companion picker renders static posters only (never concurrent animated WebPs)
+    // Companion picker renders static visual portraits ONLY (nameless 4x2 grid + custom nickname input)
     const pickerBody = compSrc.slice(compSrc.indexOf("export function CompanionPickerSheet"));
     assert.match(pickerBody, /resolveStaticPoster/);
     assert.equal(pickerBody.includes("resolveMotionClip"), false, "CompanionPickerSheet must render static posters only");
+    assert.match(pickerBody, /给助理起个名字，默认/);
+    assert.match(pickerBody, /assistantCustomName/);
+    const avatarGridBody = pickerBody.slice(pickerBody.indexOf("MOBILE_COMPANION_CHARACTERS.map"));
+    assert.equal(avatarGridBody.includes("<Text"), false, "CompanionPickerSheet 8-portrait grid must render visual portraits only with ZERO forced name/tagline text");
+    assert.equal(avatarGridBody.includes("char.name"), false, "CompanionPickerSheet 8-portrait grid must NOT display forced character names");
+    assert.match(avatarGridBody, /accessibilityLabel=/, "CompanionPickerSheet portrait tiles must preserve accessibilityLabel");
+    assert.equal(compSrc.includes("阿墨"), false, "MobileLivingCompanion must not contain 阿墨");
+    assert.equal(readMobileText("src/lib/mobileCompanion.ts").includes("阿墨"), false, "mobileCompanion must not contain 阿墨");
+    assert.match(readMobileText("src/app/(tabs)/index.tsx"), /resolveAssistantDisplayName/);
 
     // DeviceRow uses stable state setters so memo(DeviceRow) skips unchanged rows during metrics polling
     assert.match(devicesSrc, /onMore=\{setMore\}/);

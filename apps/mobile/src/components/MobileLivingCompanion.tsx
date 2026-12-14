@@ -1,8 +1,8 @@
 /**
- * Living Dynamic Mobile Companion portrait + swipe-down character picker sheet.
+ * Living Dynamic Mobile Companion portrait + swipe-down avatar & nickname picker sheet.
  *
- * - Supports all 8 curated characters (阿墨/绵绵/团子/云朵/小黑/柴宝/阿狐/滚滚) with
- *   real Google Flow Veo animated `.webp` clips and crisp static posters.
+ * - Supports all 8 visual companion portraits with real Google Flow Veo animated `.webp`
+ *   clips and crisp static posters (default assistant name `"小羊"`, user-customizable).
  * - Auto-pauses animated WebP playback cleanly to a static poster on app background,
  *   screen blur, reduced-motion, active typing/scrolling, or quiet idle (0% idle jank).
  * - Uses native-driver `Animated` springs (`useNativeDriver: true`) on mood transitions & taps.
@@ -16,6 +16,7 @@ import {
   Image,
   Pressable,
   StyleSheet,
+  TextInput,
   View,
   type ImageSourcePropType,
 } from "react-native";
@@ -24,8 +25,11 @@ import { MaterialCommunityIcons } from "@expo/vector-icons";
 import * as Haptics from "expo-haptics";
 import { useIsFocused } from "expo-router";
 import {
+  ASSISTANT_CUSTOM_NAME_MAX_LEN,
+  DEFAULT_ASSISTANT_NAME,
   MOBILE_COMPANION_CHARACTERS,
   MOBILE_COMPANION_MOOD_META,
+  resolveAssistantDisplayName,
   resolveMobileCompanionCharacter,
   shouldPlayCompanionMotion,
   type MobileCompanionCharacterId,
@@ -238,7 +242,9 @@ export const MobileLivingCompanion = memo(function MobileLivingCompanion({
   const p = usePalette();
   const isFocused = useIsFocused();
   const companionId = useSettings((s) => s.companionId);
+  const assistantCustomName = useSettings((s) => s.assistantCustomName);
   const character = useMemo(() => resolveMobileCompanionCharacter(companionId), [companionId]);
+  const displayName = useMemo(() => resolveAssistantDisplayName(assistantCustomName), [assistantCustomName]);
   const [appActive, setAppActive] = useState(() => AppState.currentState === "active");
   const [reducedMotion, setReducedMotion] = useState(false);
 
@@ -344,7 +350,7 @@ export const MobileLivingCompanion = memo(function MobileLivingCompanion({
   return (
     <Pressable
       accessibilityRole="button"
-      accessibilityLabel={accessibilityLabel ?? `${character.name}，当前状态：${moodMeta.label}，点按切换助理形象`}
+      accessibilityLabel={accessibilityLabel ?? `${displayName}，当前状态：${moodMeta.label}，点按切换助理形象与昵称`}
       onPress={handlePress}
       hitSlop={6}
     >
@@ -354,8 +360,9 @@ export const MobileLivingCompanion = memo(function MobileLivingCompanion({
 });
 
 /**
- * Swipe-down companion character picker sheet.
- * Renders ONLY static posters in the 8-character grid (never mounts concurrent animated WebPs).
+ * Swipe-down companion avatar & custom nickname picker sheet.
+ * Renders ONLY static visual portraits in a clean nameless 4×2 grid
+ * (never mounts concurrent animated WebPs, zero forced character names/taglines).
  */
 export function CompanionPickerSheet({
   visible,
@@ -368,81 +375,144 @@ export function CompanionPickerSheet({
 }) {
   const p = usePalette();
   const companionId = useSettings((s) => s.companionId);
+  const assistantCustomName = useSettings((s) => s.assistantCustomName);
   const setSettings = useSettings((s) => s.set);
   const active = resolveMobileCompanionCharacter(companionId);
+  const displayName = resolveAssistantDisplayName(assistantCustomName);
   const moodMeta = MOBILE_COMPANION_MOOD_META[mood] ?? MOBILE_COMPANION_MOOD_META.idle;
+  const hasCustomName = Boolean(assistantCustomName.trim());
 
   return (
     <PocketSheet
       visible={visible}
       onDismiss={onDismiss}
-      title="切换助理形象"
-      sub={`当前：${active.name} · ${moodMeta.label}（${moodMeta.tagline}）`}
+      title="助理形象"
+      sub={`当前：${displayName} · ${moodMeta.label}（${moodMeta.tagline}）`}
       maxHeight="78%"
     >
-      <View style={{ flexDirection: "row", flexWrap: "wrap", gap: space.sm }}>
-        {MOBILE_COMPANION_CHARACTERS.map((char) => {
-          const selected = char.id === active.id;
-          const poster = resolveStaticPoster(char.id, "idle");
-          return (
+      <View style={{ gap: space.md }}>
+        {/* Clean user-customizable nickname input (defaults softly to 小羊) */}
+        <View
+          style={{
+            flexDirection: "row",
+            alignItems: "center",
+            gap: space.sm,
+            paddingHorizontal: space.md,
+            minHeight: 44,
+            borderRadius: radius.md,
+            backgroundColor: p.surface2,
+            borderWidth: StyleSheet.hairlineWidth,
+            borderColor: p.divider,
+          }}
+        >
+          <MaterialCommunityIcons name="pencil-outline" size={16} color={p.muted} />
+          <TextInput
+            value={assistantCustomName}
+            onChangeText={(next) => setSettings({ assistantCustomName: next })}
+            placeholder={`给助理起个名字，默认${DEFAULT_ASSISTANT_NAME}`}
+            placeholderTextColor={p.faint}
+            maxLength={ASSISTANT_CUSTOM_NAME_MAX_LEN}
+            returnKeyType="done"
+            accessibilityLabel="助理昵称"
+            style={{
+              flex: 1,
+              minWidth: 0,
+              fontFamily: fonts.body,
+              fontSize: 14.5,
+              color: p.ink,
+              paddingVertical: 10,
+            }}
+          />
+          {hasCustomName ? (
             <Pressable
-              key={char.id}
-              accessibilityRole="radio"
-              accessibilityState={{ selected }}
-              accessibilityLabel={`${char.name}，${char.tagline}`}
+              accessibilityRole="button"
+              accessibilityLabel={`恢复默认名字${DEFAULT_ASSISTANT_NAME}`}
+              hitSlop={8}
               onPress={() => {
                 Haptics.selectionAsync().catch(() => undefined);
-                setSettings({ companionId: char.id });
-                onDismiss();
+                setSettings({ assistantCustomName: "" });
               }}
               style={({ pressed }) => ({
-                width: "48%",
-                flexGrow: 1,
-                flexDirection: "row",
-                alignItems: "center",
-                gap: 10,
-                paddingHorizontal: 11,
-                paddingVertical: 10,
-                borderRadius: radius.md,
-                backgroundColor: selected ? p.accentContainer : pressed ? p.surface3 : p.surface,
-                borderWidth: selected ? 1.5 : StyleSheet.hairlineWidth,
-                borderColor: selected ? p.primary : p.divider,
+                paddingHorizontal: 8,
+                paddingVertical: 4,
+                borderRadius: radius.pill,
+                backgroundColor: pressed ? p.surface3 : p.surface,
+                borderWidth: StyleSheet.hairlineWidth,
+                borderColor: p.divider,
               })}
             >
-              <View
-                style={{
-                  width: 44,
-                  height: 44,
-                  borderRadius: 22,
-                  backgroundColor: char.inkPlate ? "#FFFFFF" : p.surface2,
-                  borderWidth: StyleSheet.hairlineWidth,
-                  borderColor: p.divider,
-                  overflow: "hidden",
+              <Text style={{ fontFamily: fonts.bodySemi, fontSize: 12, color: p.muted }}>默认</Text>
+            </Pressable>
+          ) : null}
+        </View>
+
+        {/* Clean nameless 4×2 visual portrait grid */}
+        <View style={{ flexDirection: "row", flexWrap: "wrap", justifyContent: "space-between", rowGap: space.md }}>
+          {MOBILE_COMPANION_CHARACTERS.map((char, idx) => {
+            const selected = char.id === active.id;
+            const poster = resolveStaticPoster(char.id, "idle");
+            return (
+              <Pressable
+                key={char.id}
+                accessibilityRole="radio"
+                accessibilityState={{ selected }}
+                accessibilityLabel={`助理头像 ${idx + 1}：${char.tagline}`}
+                onPress={() => {
+                  Haptics.selectionAsync().catch(() => undefined);
+                  setSettings({ companionId: char.id });
+                }}
+                style={({ pressed }) => ({
+                  width: "23%",
+                  aspectRatio: 1,
                   alignItems: "center",
                   justifyContent: "center",
-                }}
+                  borderRadius: radius.card,
+                  backgroundColor: selected ? p.accentContainer : pressed ? p.surface3 : p.surface,
+                  borderWidth: selected ? 1.5 : StyleSheet.hairlineWidth,
+                  borderColor: selected ? p.primary : p.divider,
+                })}
               >
-                <Image
-                  source={poster}
-                  resizeMode="cover"
-                  fadeDuration={0}
-                  style={{ width: 42, height: 42, borderRadius: 21 }}
-                />
-              </View>
-              <View style={{ flex: 1, minWidth: 0, gap: 2 }}>
-                <View style={{ flexDirection: "row", alignItems: "center", gap: 4 }}>
-                  <Text numberOfLines={1} style={{ fontFamily: fonts.bodyBold, fontSize: 14.5, color: p.ink }}>
-                    {char.name}
-                  </Text>
-                  {selected ? <MaterialCommunityIcons name="check-circle" size={14} color={p.primary} /> : null}
+                <View
+                  style={{
+                    width: 56,
+                    height: 56,
+                    borderRadius: 28,
+                    backgroundColor: char.inkPlate ? "#FFFFFF" : p.surface2,
+                    borderWidth: StyleSheet.hairlineWidth,
+                    borderColor: p.divider,
+                    overflow: "hidden",
+                    alignItems: "center",
+                    justifyContent: "center",
+                  }}
+                >
+                  <Image
+                    source={poster}
+                    resizeMode="cover"
+                    fadeDuration={0}
+                    style={{ width: 54, height: 54, borderRadius: 27 }}
+                  />
                 </View>
-                <Text numberOfLines={1} style={{ fontSize: 11.5, color: p.muted }}>
-                  {char.tagline}
-                </Text>
-              </View>
-            </Pressable>
-          );
-        })}
+                {selected ? (
+                  <View
+                    style={{
+                      position: "absolute",
+                      right: 5,
+                      top: 5,
+                      width: 16,
+                      height: 16,
+                      borderRadius: 8,
+                      backgroundColor: p.primary,
+                      alignItems: "center",
+                      justifyContent: "center",
+                    }}
+                  >
+                    <MaterialCommunityIcons name="check" size={11} color={p.onPrimary} />
+                  </View>
+                ) : null}
+              </Pressable>
+            );
+          })}
+        </View>
       </View>
     </PocketSheet>
   );

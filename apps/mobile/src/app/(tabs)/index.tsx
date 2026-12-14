@@ -51,7 +51,7 @@ import {
   MOBILE_COMPANION_MOOD_META,
   deriveMobileCompanionMood,
   extractCompanionConversationContext,
-  resolveMobileCompanionCharacter,
+  resolveAssistantDisplayName,
   type MobileCompanionMood,
 } from "../../lib/mobileCompanion";
 import { dismissCallMessage, startCall, useVoice } from "../../lib/voice";
@@ -111,7 +111,7 @@ export default function AssistantScreen() {
   const blockedAgentsCount = useLive((s) => countOnlineBlockedAgents(s.agents, s.devices));
   const server = useSettings((s) => s.server);
   const mobileUiV3 = useSettings((s) => s.mobileUiV3);
-  const companionId = useSettings((s) => s.companionId);
+  const assistantCustomName = useSettings((s) => s.assistantCustomName);
   const call = useVoice((s) => s.status);
   const callMessage = useVoice((s) => s.message);
 
@@ -173,7 +173,7 @@ export default function AssistantScreen() {
 
   const pendingActionsCount = useMemo(() => countPendingAssistantActions(items), [items]);
   const needsYouCount = blockedAgentsCount + pendingActionsCount;
-  const companionCharacter = useMemo(() => resolveMobileCompanionCharacter(companionId), [companionId]);
+  const assistantName = useMemo(() => resolveAssistantDisplayName(assistantCustomName), [assistantCustomName]);
   const convoSlice = useMemo(() => extractCompanionConversationContext(items), [items]);
 
   /** Sends `raw`; clears only matching composer text via optimistic generation-fenced assistant store (zero magic throttle). */
@@ -407,7 +407,7 @@ export default function AssistantScreen() {
           padRight={padRight}
           bottomPad={scrollBottomPad}
           refreshing={refreshing}
-          companionName={companionCharacter.name}
+          companionName={assistantName}
           mood={currentMood}
           onRefresh={onRefreshDigest}
           onJumpChat={() => setSegment("chat")}
@@ -434,7 +434,7 @@ export default function AssistantScreen() {
             busy={busy}
             busyLabel={busyLabel}
             voice={voice || isMockServer(server)}
-            companionName={companionCharacter.name}
+            companionName={assistantName}
             mood={currentMood}
             padLeft={padLeft}
             padRight={padRight}
@@ -444,9 +444,9 @@ export default function AssistantScreen() {
             onScrollActiveChange={setScrolling}
           />
 
-          {inCall && !callOpen ? <CallBar name={companionCharacter.name} onExpand={() => setCallOpen(true)} /> : null}
+          {inCall && !callOpen ? <CallBar name={assistantName} onExpand={() => setCallOpen(true)} /> : null}
           <AssistantComposerSlot
-            companionName={companionCharacter.name}
+            companionName={assistantName}
             onSend={send}
             onCall={() => void call_()}
             sending={sending}
@@ -456,7 +456,7 @@ export default function AssistantScreen() {
         </PocketKeyboardAvoidingView>
       )}
 
-      {inCall && callOpen ? <CallScreen name={companionCharacter.name} onMinimize={foldCall} /> : null}
+      {inCall && callOpen ? <CallScreen name={assistantName} onMinimize={foldCall} /> : null}
 
       <PocketDialog
         visible={confirmClear}
@@ -480,7 +480,7 @@ export default function AssistantScreen() {
         ]}
       />
       {showReminders ? (
-        <RemindersSheet visible reminders={reminders} name={companionCharacter.name} onDismiss={() => setShowReminders(false)} />
+        <RemindersSheet visible reminders={reminders} name={assistantName} onDismiss={() => setShowReminders(false)} />
       ) : null}
       {pickerOpen ? (
         <CompanionPickerSheet visible mood={currentMood} onDismiss={() => setPickerOpen(false)} />
