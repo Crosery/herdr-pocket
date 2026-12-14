@@ -127,18 +127,48 @@
 }
 
 .v3-spinner {
-  width: 12px;
-  height: 12px;
+  position: relative;
+  width: 13px;
+  height: 13px;
   flex: none;
+  display: inline-grid;
+  place-items: center;
   border-radius: 50%;
-  border: 1.6px solid color-mix(in srgb, var(--v3-working) 25%, transparent);
-  border-top-color: var(--v3-working);
-  animation: v3-spin 0.9s linear infinite;
+}
+
+.v3-spinner::before {
+  content: "";
+  position: absolute;
+  inset: 0;
+  border-radius: 50%;
+  background: conic-gradient(
+    from 0deg,
+    transparent 18%,
+    color-mix(in srgb, var(--v3-working) 38%, transparent) 62%,
+    var(--v3-working) 100%
+  );
+  -webkit-mask: radial-gradient(farthest-side, transparent calc(100% - 1.9px), currentColor calc(100% - 1.6px));
+  mask: radial-gradient(farthest-side, transparent calc(100% - 1.9px), currentColor calc(100% - 1.6px));
+  animation: v3-spin 1.05s cubic-bezier(0.42, 0.14, 0.58, 0.86) infinite;
+}
+
+.v3-spinner::after {
+  content: "";
+  width: 3.5px;
+  height: 3.5px;
+  border-radius: 50%;
+  background: var(--v3-working);
+  animation: v3-work-core 1.7s ease-in-out infinite;
 }
 
 .v3-spinner.small {
   width: 11px;
   height: 11px;
+}
+
+.v3-spinner.small::after {
+  width: 3px;
+  height: 3px;
 }
 
 /* Energy care: no spinning or endless dot pulsing while hidden, blurred, user-idle, or on low power. */
@@ -149,6 +179,20 @@
 :root[data-window-hidden="1"] .v3-spinner,
 :root[data-window-idle="1"] .v3-spinner,
 .v3-tab-layer.is-hidden .v3-spinner,
+:root[data-idle] .v3-spinner::before,
+:root[data-calm] .v3-spinner::before,
+:root[data-blurred] .v3-spinner::before,
+:root[data-user-idle] .v3-spinner::before,
+:root[data-window-hidden="1"] .v3-spinner::before,
+:root[data-window-idle="1"] .v3-spinner::before,
+.v3-tab-layer.is-hidden .v3-spinner::before,
+:root[data-idle] .v3-spinner::after,
+:root[data-calm] .v3-spinner::after,
+:root[data-blurred] .v3-spinner::after,
+:root[data-user-idle] .v3-spinner::after,
+:root[data-window-hidden="1"] .v3-spinner::after,
+:root[data-window-idle="1"] .v3-spinner::after,
+.v3-tab-layer.is-hidden .v3-spinner::after,
 :root[data-idle] .v3-ego-dot.working,
 :root[data-calm] .v3-ego-dot.working,
 :root[data-blurred] .v3-ego-dot.working,
@@ -160,7 +204,9 @@
 }
 
 @media (prefers-reduced-motion: reduce) {
-  .v3-spinner {
+  .v3-spinner,
+  .v3-spinner::before,
+  .v3-spinner::after {
     animation: none;
   }
 }
@@ -168,6 +214,17 @@
 @keyframes v3-spin {
   to {
     transform: rotate(360deg);
+  }
+}
+
+@keyframes v3-work-core {
+  0%, 100% {
+    transform: scale(0.72);
+    opacity: 0.45;
+  }
+  50% {
+    transform: scale(1.12);
+    opacity: 1;
   }
 }
 
@@ -584,25 +641,51 @@
   cursor: pointer;
   user-select: none;
   position: relative;
+  transition:
+    background-color 140ms cubic-bezier(0.22, 1, 0.36, 1),
+    box-shadow 160ms cubic-bezier(0.22, 1, 0.36, 1),
+    color 120ms ease;
 }
 
 .v3-row:hover {
-  background: var(--v3-hover);
+  background: color-mix(in srgb, var(--ink) 4.5%, transparent);
 }
 
 .v3-row:active {
-  background: var(--v3-selected);
+  background: color-mix(in srgb, var(--ink) 7%, transparent);
   transition: none;
 }
 
+/* Linear / Alma multi-tier selection: crisp elevated surface + whisper hairline + left accent rail (zero garish pastel fill) */
 .v3-row.selected {
-  background: var(--v3-selected);
-  box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--line-pink) 65%, transparent);
+  background: color-mix(in srgb, var(--surface) 92%, var(--ink) 4%);
+  box-shadow:
+    inset 0 0 0 1px color-mix(in srgb, var(--ink) 10%, transparent),
+    0 1px 2px color-mix(in srgb, var(--ink) 5%, transparent);
+}
+
+.v3-row.selected::before {
+  content: "";
+  position: absolute;
+  left: 2px;
+  top: 6px;
+  bottom: 6px;
+  width: 2.5px;
+  border-radius: 999px;
+  background: var(--v3-accent);
+  pointer-events: none;
+}
+
+.v3.collapsed .v3-row.selected::before {
+  left: 1px;
+  top: 8px;
+  bottom: 8px;
 }
 
 .v3-row.selected .v3-row-label,
 .v3-row.selected .v3-agent-title {
   font-weight: 600;
+  color: var(--ink);
 }
 
 .v3-row.dim {
@@ -1455,15 +1538,28 @@
   flex: none;
 }
 
+/* Quiet typographic device metadata: eliminate neon boxed pill clutter on every agent row */
 .v3-dev-chip.is-local {
-  background: var(--mint-soft);
-  border: 1px solid color-mix(in srgb, var(--mint-text) 18%, transparent);
+  background: transparent;
+  border: 0;
+  padding: 0 2px 0 0;
+  color: var(--v3-dim);
+  font-weight: 500;
+}
+
+.v3-dev-chip.is-local svg {
   color: var(--mint-text);
+  opacity: 0.85;
 }
 
 .v3-dev-chip.is-remote {
-  background: var(--lav-soft);
-  border: 1px solid color-mix(in srgb, var(--lav-text) 20%, transparent);
+  background: color-mix(in srgb, var(--ink) 4.5%, transparent);
+  border: 1px solid color-mix(in srgb, var(--ink) 9%, transparent);
+  color: var(--v3-muted);
+  font-weight: 550;
+}
+
+.v3-dev-chip.is-remote svg {
   color: var(--lav-text);
 }
 
@@ -1514,18 +1610,19 @@
   }
 }
 
+/* Multi-level split container: whisper neutral frame so only the focused pane elevates */
 .v3-split-cluster {
   border-radius: 10px;
-  border: 1px solid color-mix(in srgb, var(--line-pink) 44%, var(--v3-border));
-  background: color-mix(in srgb, var(--v3-accent) 4.5%, var(--surface-2));
-  padding: 4px;
+  border: 1px solid color-mix(in srgb, var(--ink) 8%, transparent);
+  background: color-mix(in srgb, var(--ink) 2.4%, transparent);
+  padding: 3px;
   margin: 3px 0 5px;
-  transition: border-color 120ms ease, background 120ms ease;
+  transition: border-color 140ms ease, background-color 140ms ease;
 }
 
 .v3-split-cluster.is-peer-hover {
-  border-color: color-mix(in srgb, var(--line-pink) 80%, transparent);
-  background: color-mix(in srgb, var(--v3-accent) 8%, var(--surface-2));
+  border-color: color-mix(in srgb, var(--ink) 16%, transparent);
+  background: color-mix(in srgb, var(--ink) 4.2%, transparent);
 }
 
 .v3-split-cluster-hd {
@@ -1533,10 +1630,10 @@
   align-items: center;
   gap: 5px;
   min-width: 0;
-  padding: 2px 5px 4px;
+  padding: 2px 6px 4px;
   font-size: calc(10px * var(--ts, 1));
-  font-weight: 650;
-  color: var(--v3-muted);
+  font-weight: 600;
+  color: var(--v3-dim);
 }
 
 .v3-split-cluster-badge {
@@ -1544,16 +1641,16 @@
   margin-left: auto;
   padding: 1px 5px;
   border-radius: 4px;
-  background: var(--accent-soft);
-  color: var(--accent-text);
+  background: color-mix(in srgb, var(--ink) 6%, transparent);
+  color: var(--v3-muted);
   font-size: calc(9.5px * var(--ts, 1));
-  font-weight: 700;
+  font-weight: 600;
   line-height: 1.25;
 }
 
 .v3-split-cluster .v3-row.v3-agent {
   min-height: 38px;
-  padding: 4px 6px;
+  padding: 4px 6px 4px 8px;
   border-radius: 7px;
 }
 
@@ -1566,17 +1663,24 @@
   height: 15px;
   padding: 0 5px;
   border-radius: 4px;
-  background: color-mix(in srgb, var(--ink) 6%, transparent);
-  color: var(--v3-muted);
+  background: color-mix(in srgb, var(--ink) 4.5%, transparent);
+  color: var(--v3-dim);
   font-family: var(--mono);
   font-size: calc(9.5px * var(--ts, 1));
-  font-weight: 700;
+  font-weight: 600;
   line-height: 1;
   white-space: nowrap;
+  transition: background-color 140ms ease, color 140ms ease;
 }
 
 .v3-win-glyph.is-split {
-  background: var(--accent-soft);
+  background: color-mix(in srgb, var(--ink) 5.5%, transparent);
+  color: var(--v3-muted);
+}
+
+.v3-row.selected .v3-win-glyph.is-split,
+.v3-row:hover .v3-win-glyph.is-split {
+  background: color-mix(in srgb, var(--v3-accent) 11%, transparent);
   color: var(--accent-text);
 }
 
@@ -2416,7 +2520,7 @@
 
 .v3-row.in-split:hover,
 .v3-row.is-split-peer-hover {
-  background: color-mix(in srgb, var(--v3-accent) 9%, var(--v3-hover));
+  background: color-mix(in srgb, var(--ink) 5.5%, transparent);
 }
 
 .v3.collapsed .v3-space-pages-pill,
@@ -7055,13 +7159,15 @@ html[data-app-focused="false"] .v3-toolbox-item,
 .v3-space-group {
   margin: 4px 4px;
   border-radius: 9px;
-  border: 1px solid color-mix(in srgb, var(--divider) 85%, transparent);
-  background: color-mix(in srgb, var(--surface-2) 55%, transparent);
+  border: 1px solid color-mix(in srgb, var(--ink) 7.5%, transparent);
+  background: color-mix(in srgb, var(--ink) 2%, transparent);
   overflow: hidden;
+  transition: border-color 140ms ease, background-color 140ms ease;
 }
 
 .v3-space-group.has-selected {
-  border-color: color-mix(in srgb, var(--accent-text) 42%, var(--divider));
+  border-color: color-mix(in srgb, var(--ink) 14%, transparent);
+  background: color-mix(in srgb, var(--ink) 3.2%, transparent);
 }
 
 .v3-space-group.style-folder {

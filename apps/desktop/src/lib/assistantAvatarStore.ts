@@ -1,5 +1,23 @@
 import { createStore } from "./store";
 
+export type CompanionExpression = "idle" | "listening" | "thinking" | "happy" | "alert";
+
+export const COMPANION_EXPRESSIONS: readonly CompanionExpression[] = [
+  "idle",
+  "listening",
+  "thinking",
+  "happy",
+  "alert",
+] as const;
+
+export const COMPANION_EXPRESSION_LABELS: Record<CompanionExpression, string> = {
+  idle: "待机",
+  listening: "倾听",
+  thinking: "思考",
+  happy: "开心",
+  alert: "提醒",
+};
+
 export interface AssistantAvatarOption {
   id: string;
   label: string;
@@ -8,9 +26,12 @@ export interface AssistantAvatarOption {
   asset: string;
   /** Optional active-thinking big-head portrait override (e.g. Xiaoyang call/thinking). */
   thinkingAsset?: string;
+  /** Optional swappable looping video expression pack (relative under `public/assets/` or URL). */
+  motionPack?: Partial<Record<CompanionExpression, string>>;
 }
 
 const STORAGE_KEY = "herdr.assistantAvatarId";
+const CUSTOM_MOTION_STORAGE_KEY = "herdr.assistantCustomMotionPacks";
 
 export const ASSISTANT_AVATAR_OPTIONS: readonly AssistantAvatarOption[] = [
   {
@@ -19,6 +40,19 @@ export const ASSISTANT_AVATAR_OPTIONS: readonly AssistantAvatarOption[] = [
     tagline: "元气经典",
     asset: "mascot/default.webp",
     thinkingAsset: "call/thinking.webp",
+  },
+  {
+    id: "xiaoyang-ink",
+    label: "墨线小羊",
+    tagline: "黑白动态表情",
+    asset: "avatars/xiaoyang-ink.webp",
+    motionPack: {
+      idle: "motion/xiaoyang-ink/idle.mp4",
+      listening: "motion/xiaoyang-ink/listening.mp4",
+      thinking: "motion/xiaoyang-ink/thinking.mp4",
+      happy: "motion/xiaoyang-ink/happy.mp4",
+      alert: "motion/xiaoyang-ink/listening.mp4",
+    },
   },
   {
     id: "xiaoyang-geek",
@@ -71,19 +105,94 @@ function loadSavedAvatarId(): string {
   return DEFAULT_ASSISTANT_AVATAR_ID;
 }
 
-export const assistantAvatarStore = createStore<{ avatarId: string }>({
+type CustomMotionPacks = Record<string, Partial<Record<CompanionExpression, string>>>;
+
+function isSafeMotionUrl(raw: unknown): raw is string {
+  if (typeof raw !== "string") return false;
+  const s = raw.trim();
+  if (!s || s.length > 1024) return false;
+  return /^(?:https?:\/\/|blob:|motion\/|avatars\/)/i.test(s);
+}
+
+function loadCustomMotionPacks(): CustomMotionPacks {
+  try {
+    const raw = typeof localStorage !== "undefined" ? localStorage.getItem(CUSTOM_MOTION_STORAGE_KEY) : null;
+    if (!raw) return {};
+    const parsed = JSON.parse(raw) as unknown;
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return {};
+    const clean: CustomMotionPacks = {};
+    for (const [avatarId, map] of Object.entries(parsed as Record<string, unknown>)) {
+      if (!map || typeof map !== "object" || Array.isArray(map)) continue;
+      const entry: Partial<Record<CompanionExpression, string>> = {};
+      for (const expr of COMPANION_EXPRESSIONS) {
+        const val = (map as Record<string, unknown>)[expr];
+        if (isSafeMotionUrl(val)) entry[expr] = val.trim();
+      }
+      if (Object.keys(entry).length > 0) clean[avatarId] = entry;
+    }
+    return clean;
+  } catch {
+    return {};
+  }
+}
+
+export const assistantAvatarStore = createStore<{
+  avatarId: string;
+  customMotionPacks: CustomMotionPacks;
+}>({
   avatarId: loadSavedAvatarId(),
+  customMotionPacks: loadCustomMotionPacks(),
 });
 
 export function setAssistantAvatarId(nextId: string): AssistantAvatarOption {
   const chosen = OPTION_BY_ID.get(nextId) ?? ASSISTANT_AVATAR_OPTIONS[0]!;
-  assistantAvatarStore.set({ avatarId: chosen.id });
+  assistantAvatarStore.set((prev) => ({ ...prev, avatarId: chosen.id }));
   try {
     if (typeof localStorage !== "undefined") localStorage.setItem(STORAGE_KEY, chosen.id);
   } catch {
     // ignore storage errors
   }
   return chosen;
+}
+
+export function setCustomCompanionMotionClip(
+  avatarId: string,
+  expression: CompanionExpression,
+  url: string,
+): boolean {
+  if (!OPTION_BY_ID.has(avatarId) || !isSafeMotionUrl(url)) return false;
+  const trimmed = url.trim();
+  assistantAvatarStore.set((prev) => {
+    const nextPacks: CustomMotionPacks = {
+      ...prev.customMotionPacks,
+      [avatarId]: { ...(prev.customMotionPacks[avatarId] ?? {}), [expression]: trimmed },
+    };
+    try {
+      if (typeof localStorage !== "undefined") {
+        localStorage.setItem(CUSTOM_MOTION_STORAGE_KEY, JSON.stringify(nextPacks));
+      }
+    } catch {
+      // ignore storage errors
+    }
+    return { ...prev, customMotionPacks: nextPacks };
+  });
+  return true;
+}
+
+export function clearCustomCompanionMotionPack(avatarId: string): void {
+  assistantAvatarStore.set((prev) => {
+    if (!(avatarId in prev.customMotionPacks)) return prev;
+    const nextPacks = { ...prev.customMotionPacks };
+    delete nextPacks[avatarId];
+    try {
+      if (typeof localStorage !== "undefined") {
+        localStorage.setItem(CUSTOM_MOTION_STORAGE_KEY, JSON.stringify(nextPacks));
+      }
+    } catch {
+      // ignore storage errors
+    }
+    return { ...prev, customMotionPacks: nextPacks };
+  });
 }
 
 export function getAssistantAvatarOption(id?: string | null): AssistantAvatarOption {
@@ -95,4 +204,41 @@ export function resolveAssistantAvatarAsset(id?: string | null, busy = false): s
   const opt = getAssistantAvatarOption(id);
   if (busy && opt.thinkingAsset) return opt.thinkingAsset;
   return opt.asset;
+}
+
+export function resolveAssistantMotionAsset(
+  id?: string | null,
+  expression: CompanionExpression = "idle",
+): string | null {
+  const opt = getAssistantAvatarOption(id);
+  const custom = assistantAvatarStore.get().customMotionPacks[opt.id];
+  const fromCustom = custom?.[expression] ?? custom?.idle;
+  if (fromCustom) return fromCustom;
+  return opt.motionPack?.[expression] ?? opt.motionPack?.idle ?? null;
+}
+
+const ALERT_REPLY_RE = /(报错|失败|异常|错误|阻塞|需要你|待确认|无法|超时|error|failed|blocked|warning)/i;
+const HAPPY_REPLY_RE = /(完成|通过|全绿|搞定|成功|已合并|已发布|太棒|没问题|好的|哈哈|done|passed|green|merged|ready|fixed|success)/i;
+
+/**
+ * Pure deterministic message-reactive expression resolver (zero magic time windows).
+ * Reacts directly to busy state, composer typing, pending approvals/errors, and latest reply sentiment.
+ */
+export function deriveCompanionExpression(input: {
+  busy: boolean;
+  userTyping?: boolean;
+  blockedCount?: number;
+  hasError?: boolean;
+  lastMessageRole?: "user" | "assistant" | "notice" | null;
+  lastMessageText?: string | null;
+}): CompanionExpression {
+  if (input.busy) return "thinking";
+  if (input.userTyping) return "listening";
+  if (input.hasError || (input.blockedCount ?? 0) > 0) return "alert";
+  const text = (input.lastMessageText ?? "").trim();
+  if (input.lastMessageRole === "assistant" && text) {
+    if (ALERT_REPLY_RE.test(text)) return "alert";
+    if (HAPPY_REPLY_RE.test(text)) return "happy";
+  }
+  return "idle";
 }

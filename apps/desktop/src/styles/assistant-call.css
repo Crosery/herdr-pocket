@@ -1859,22 +1859,82 @@
   border-radius: 50%;
 }
 
-.asst-avatar-reel {
+.asst-bighead-video {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+  display: block;
+  border-radius: 50%;
+  pointer-events: none;
+  animation: asst-video-fade-in 200ms ease both;
+}
+
+@keyframes asst-video-fade-in {
+  from { opacity: 0; }
+  to { opacity: 1; }
+}
+
+.asst-avatar-stage.is-expr-listening .asst-bighead-frame {
+  transform: scale(1.03) rotate(-2deg);
+}
+
+.asst-avatar-stage.is-expr-happy .asst-bighead-frame {
+  animation: asst-expr-happy-hop 1.4s cubic-bezier(0.34, 1.56, 0.64, 1) 1;
+}
+
+.asst-avatar-stage.is-expr-alert .asst-bighead-frame {
+  box-shadow:
+    0 0 0 2.5px var(--warn-text),
+    0 10px 24px color-mix(in srgb, var(--warn-text) 24%, transparent);
+}
+
+@keyframes asst-expr-happy-hop {
+  0%, 100% { transform: translateY(0) scale(1); }
+  32% { transform: translateY(-5px) scale(1.05); }
+  62% { transform: translateY(1px) scale(0.98); }
+}
+
+.asst-expr-mood-tag {
+  font-size: calc(10px * var(--ts, 1));
+  font-weight: 650;
+  padding: 1px 6px;
+  border-radius: 999px;
+  background: color-mix(in srgb, var(--ink) 7%, transparent);
+  color: var(--muted);
+}
+
+.asst-expr-mood-tag.is-happy {
+  background: var(--mint-soft);
+  color: var(--mint-text);
+}
+
+.asst-expr-mood-tag.is-alert {
+  background: var(--warn-soft);
+  color: var(--warn-text);
+}
+
+.asst-expr-mood-tag.is-thinking,
+.asst-expr-mood-tag.is-listening {
+  background: var(--accent-soft);
+  color: var(--accent-text);
+}
+
+.asst-avatar-reel-pop {
   position: absolute;
   top: calc(100% + 10px);
   left: 50%;
   transform: translateX(calc(-50% + var(--reel-shift-x, 0px)));
   z-index: 45;
   display: flex;
-  align-items: flex-start;
+  flex-direction: column;
+  align-items: center;
   gap: 8px;
   padding: 10px 14px 9px;
   max-width: calc(100vw - 16px);
-  overflow-x: auto;
-  overflow-y: hidden;
-  scrollbar-width: none;
   box-sizing: border-box;
-  border-radius: 28px;
+  border-radius: 24px;
   background: color-mix(in srgb, var(--surface) 94%, var(--surface-2));
   border: 1px solid color-mix(in srgb, var(--divider) 90%, transparent);
   box-shadow:
@@ -1886,8 +1946,76 @@
   animation: asst-reel-tray-in 260ms cubic-bezier(0.22, 1, 0.36, 1) both;
 }
 
+.asst-avatar-reel {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+  max-width: 100%;
+  overflow-x: auto;
+  overflow-y: hidden;
+  scrollbar-width: none;
+  box-sizing: border-box;
+}
+
 .asst-avatar-reel::-webkit-scrollbar {
   display: none;
+}
+
+.asst-avatar-reel-ring {
+  position: relative;
+}
+
+.asst-avatar-motion-dot {
+  position: absolute;
+  right: 1px;
+  bottom: 1px;
+  width: 9px;
+  height: 9px;
+  border-radius: 50%;
+  background: var(--mint-text);
+  border: 1.5px solid var(--surface);
+}
+
+.asst-avatar-expr-bar {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  flex-wrap: wrap;
+  gap: 5px;
+  width: 100%;
+  padding-top: 6px;
+  border-top: 1px solid color-mix(in srgb, var(--divider) 75%, transparent);
+}
+
+.asst-avatar-expr-hint {
+  font-size: calc(10.5px * var(--ts, 1));
+  color: var(--faint);
+  margin-right: 2px;
+}
+
+.asst-avatar-expr-pill {
+  appearance: none;
+  height: 22px;
+  padding: 0 9px;
+  border-radius: 999px;
+  border: 1px solid var(--divider);
+  background: var(--surface);
+  color: var(--muted);
+  font: inherit;
+  font-size: calc(10.5px * var(--ts, 1));
+  font-weight: 600;
+  cursor: pointer;
+  transition: background-color 140ms ease, color 140ms ease, border-color 140ms ease;
+}
+
+.asst-avatar-expr-pill:hover {
+  color: var(--ink);
+}
+
+.asst-avatar-expr-pill.is-active {
+  background: var(--ink);
+  border-color: var(--ink);
+  color: var(--surface);
 }
 
 .asst-avatar-reel-item {
@@ -2062,7 +2190,10 @@
   .asst-dot-welcome-aura,
   .asst-dot-speech-bubble,
   .asst-avatar-reel,
+  .asst-avatar-reel-pop,
   .asst-avatar-reel-item,
+  .asst-bighead-video,
+  .asst-avatar-stage.is-expr-happy .asst-bighead-frame,
   .asst-think-aura,
   .asst-think-ring,
   .asst-think-orbit,
@@ -2085,14 +2216,18 @@ html[data-app-focused="false"] .asst-dot-mascot-anchor,
 html[data-app-focused="false"] .asst-dot-welcome,
 html[data-app-focused="false"] .asst-dot-speech-bubble,
 html[data-app-focused="false"] .asst-avatar-reel,
+html[data-app-focused="false"] .asst-avatar-reel-pop,
 html[data-app-focused="false"] .asst-avatar-reel-item,
+html[data-app-focused="false"] .asst-bighead-video,
 html[data-app-focused="false"] .asst-think-pill,
 :root:is([data-idle], [data-calm], [data-blurred], [data-user-idle]) .asst-drop-veil,
 :root:is([data-idle], [data-calm], [data-blurred], [data-user-idle]) .asst-dot-mascot-anchor,
 :root:is([data-idle], [data-calm], [data-blurred], [data-user-idle]) .asst-dot-welcome,
 :root:is([data-idle], [data-calm], [data-blurred], [data-user-idle]) .asst-dot-speech-bubble,
 :root:is([data-idle], [data-calm], [data-blurred], [data-user-idle]) .asst-avatar-reel,
+:root:is([data-idle], [data-calm], [data-blurred], [data-user-idle]) .asst-avatar-reel-pop,
 :root:is([data-idle], [data-calm], [data-blurred], [data-user-idle]) .asst-avatar-reel-item,
+:root:is([data-idle], [data-calm], [data-blurred], [data-user-idle]) .asst-bighead-video,
 :root:is([data-idle], [data-calm], [data-blurred], [data-user-idle]) .asst-think-pill {
   animation: none !important;
 }

@@ -31,6 +31,7 @@ import {
   evaluateDetailScheduleDraft,
   formatDateKey,
   formatDayColumnLabel,
+  hasValidScheduledTimeOrder,
   moveTaskCard,
   recordTaskExecutionResult,
   resolveBoardConflict,
@@ -61,6 +62,16 @@ import { liveStore, settingsStore } from "../lib/store";
 import { openAgentTab } from "../shell/shellStore";
 import { VendorIcon } from "../components/MascotAndVendor";
 import { PocketBadge, PocketButton, PocketIconButton, PocketInput, PocketModal, PocketSelect, PocketSwitch, PocketTextarea, useToast } from "../components/PocketUI";
+import {
+  TASK_TIME_PRESETS,
+  addMinutesClamped,
+  buildEndTimeOptions,
+  buildStartTimeOptions,
+  computeRangeDurationLabel,
+  formatTaskTimeRange,
+  parseTaskTimeRange,
+  toMinutes,
+} from "../lib/taskTimeRange";
 import "../styles/task-board.css";
 
 type TasksViewMode = "month" | "week";
@@ -196,11 +207,13 @@ export const TaskBoardView = memo(function TaskBoardView() {
   const [newNotes, setNewNotes] = useState("");
   const [newDateKey, setNewDateKey] = useState(todayKey);
   const [newScheduledTime, setNewScheduledTime] = useState("");
+  const [newRangeEnabled, setNewRangeEnabled] = useState(false);
   const [newTriggerAssistant, setNewTriggerAssistant] = useState(false);
   const [newTriggerTouched, setNewTriggerTouched] = useState(false);
   const [newPriority, setNewPriority] = useState<TaskPriority>("p1");
   const [newAssigneeKey, setNewAssigneeKey] = useState("");
   const [detailScheduleDraft, setDetailScheduleDraft] = useState("");
+  const [detailRangeEnabled, setDetailRangeEnabled] = useState(false);
   const [detailWakePref, setDetailWakePref] = useState<boolean | null>(null);
 
   useEffect(() => {
@@ -218,10 +231,12 @@ export const TaskBoardView = memo(function TaskBoardView() {
   useEffect(() => {
     if (!detailTask) {
       setDetailWakePref(null);
+      setDetailRangeEnabled(false);
       return;
     }
     setDispatchAgentKey(detailTask.assigneeAgentKey || "");
     setDetailScheduleDraft(detailTask.scheduledTime || "");
+    setDetailRangeEnabled(Boolean(detailTask.scheduledTime?.trim()));
     setDetailWakePref(
       typeof detailTask.triggerAssistant === "boolean" ? detailTask.triggerAssistant : null,
     );
@@ -231,6 +246,7 @@ export const TaskBoardView = memo(function TaskBoardView() {
   useEffect(() => {
     if (!detailTask) return;
     setDetailScheduleDraft(detailTask.scheduledTime || "");
+    if (detailTask.scheduledTime?.trim()) setDetailRangeEnabled(true);
   }, [detailTask?.scheduledTime]);
 
   const onlineAgents = useMemo<Agent[]>(() => {
@@ -319,11 +335,13 @@ export const TaskBoardView = memo(function TaskBoardView() {
         ? "需先填写触发时段后开启"
         : !TASK_SCHEDULED_TIME_RE.test(trimmedNewSched)
           ? "时段格式应为 HH:MM 或 HH:MM-HH:MM"
-          : !canArmNewWake
-            ? "该日期或时段无效，请调整"
-            : newTriggerAssistant
-              ? "到点自动查看、分析并回复"
-              : "仅记录排期时段，不自动唤醒小羊";
+          : !hasValidScheduledTimeOrder(trimmedNewSched)
+            ? "结束时间必须晚于开始时间"
+            : !canArmNewWake
+              ? "该日期或时段无效，请调整"
+              : newTriggerAssistant
+                ? "到点自动查看、分析并回复"
+                : "仅记录排期时段，不自动唤醒小羊";
 
   const handleSubmitCreate = async () => {
     const title = newTitle.trim();
@@ -361,6 +379,7 @@ export const TaskBoardView = memo(function TaskBoardView() {
     setNewGoal("");
     setNewNotes("");
     setNewScheduledTime("");
+    setNewRangeEnabled(false);
     setNewTriggerAssistant(false);
     setNewTriggerTouched(false);
     setNewAssigneeKey("");
@@ -898,7 +917,7 @@ export const TaskBoardView = memo(function TaskBoardView() {
         }}
         title={detailTask?.title || "任务详情"}
         subtitle={detailTask ? `${detailTask.dateKey === "backlog" ? "待排期" : detailTask.dateKey} · ${STATUS_LABEL[detailTask.status]}` : undefined}
-        width={560}
+        width={640}
       >
         {detailTask ? (() => {
           const liveAgent = detailTask.assigneeAgentKey ? agentByKey.get(detailTask.assigneeAgentKey) : undefined;
@@ -983,54 +1002,133 @@ export const TaskBoardView = memo(function TaskBoardView() {
                     : undefined,
                 });
                 const canArmDetailWake = detailSchedState.canArmWake;
+                const parsedDetailRange = parseTaskTimeRange(detailScheduleDraft);
+                const detailDuration = computeRangeDurationLabel(parsedDetailRange.start, parsedDetailRange.end);
+                const applyDetailScheduleValue = (val: string, opts?: { commitEmpty?: boolean }) => {
+                  setDetailScheduleDraft(val);
+                  const trimmed = val.trim();
+                  if (!trimmed) {
+                    if (opts?.commitEmpty) {
+                      updateTaskCard(detailTask.id, { scheduledTime: "" });
+                    }
+                    return;
+                  }
+                  if (hasValidScheduledTimeOrder(trimmed)) {
+                    if (detailTask.dateKey === "backlog") {
+                      toast("待排期任务没有具体日期，请先填写 YYYY-MM-DD 排期日期", true);
+                      return;
+                    }
+                    if (computeTaskTriggerAt(detailTask.dateKey, trimmed) === undefined) {
+                      toast("该时段在当前时区不存在（如夏令时跳变空窗），请调整时间", true);
+                      return;
+                    }
+                    const nextWake = resolveRetypedWakePreference(
+                      detailWakePref,
+                      detailTask.triggerAssistant,
+                    );
+                    updateTaskCard(detailTask.id, {
+                      scheduledTime: trimmed,
+                      triggerAssistant: nextWake,
+                    });
+                  }
+                };
                 return (
-                  <div className="tb-sched-row" data-testid="task-detail-schedule-row">
-                    <div className="tb-field" style={{ flex: "1 1 180px" }}>
-                      <span>触发时段（HH:MM 或 HH:MM-HH:MM）</span>
-                      <PocketInput
-                        mono
-                        aria-invalid={detailSchedState.isInvalid || undefined}
-                        value={detailScheduleDraft}
-                        onChange={(e) => {
-                          const val = e.target.value;
-                          setDetailScheduleDraft(val);
-                          const trimmed = val.trim();
-                          if (!trimmed) {
-                            updateTaskCard(detailTask.id, { scheduledTime: "" });
-                          } else if (TASK_SCHEDULED_TIME_RE.test(trimmed)) {
-                            if (detailTask.dateKey === "backlog") {
-                              toast("待排期任务没有具体日期，请先填写 YYYY-MM-DD 排期日期", true);
-                              return;
-                            }
-                            if (computeTaskTriggerAt(detailTask.dateKey, trimmed) === undefined) {
-                              toast("该时段在当前时区不存在（如夏令时跳变空窗），请调整时间", true);
-                              return;
-                            }
-                            const nextWake = resolveRetypedWakePreference(
-                              detailWakePref,
-                              detailTask.triggerAssistant,
-                            );
-                            updateTaskCard(detailTask.id, {
-                              scheduledTime: trimmed,
-                              triggerAssistant: nextWake,
-                            });
-                          }
+                  <div className="tb-sched-card" data-testid="task-detail-schedule-row">
+                    <div className="tb-sched-top">
+                      <div className="tb-sched-top-meta">
+                        <strong>指定时间段（可选）</strong>
+                        <small>{detailRangeEnabled ? "支持起止时间段或单一准点" : "未设时段，作为全天任务排期"}</small>
+                      </div>
+                      <PocketSwitch
+                        data-testid="task-detail-range-toggle"
+                        checked={detailRangeEnabled}
+                        label="为该任务启用起止时段"
+                        onCheckedChange={(on) => {
+                          setDetailRangeEnabled(on);
+                          if (!on) applyDetailScheduleValue("", { commitEmpty: true });
+                          else applyDetailScheduleValue(detailTask.scheduledTime || "09:30-10:30");
                         }}
-                        onBlur={() => {
-                          if (!detailSchedState.isInvalid) return;
-                          const bad = detailScheduleDraft.trim();
-                          toast(
-                            detailTask.scheduledTime
-                              ? `触发时段「${bad}」无效（${detailSchedState.helperText}），已恢复为 ${detailTask.scheduledTime}`
-                              : `触发时段「${bad}」无效：${detailSchedState.helperText}`,
-                            true,
-                          );
-                          setDetailScheduleDraft(detailTask.scheduledTime || "");
-                        }}
-                        placeholder="如 09:30 或 14:00-15:00"
                       />
                     </div>
-                    <div className="tb-sched-switch">
+                    {detailRangeEnabled ? (
+                      <div className="tb-sched-body">
+                        <div className="tb-time-presets">
+                          {TASK_TIME_PRESETS.map((preset) => (
+                            <button
+                              key={preset.value}
+                              type="button"
+                              className={`tb-time-preset${detailScheduleDraft.trim() === preset.value ? " is-active" : ""}`}
+                              onClick={() => applyDetailScheduleValue(preset.value)}
+                            >
+                              {preset.label}
+                            </button>
+                          ))}
+                        </div>
+                        <div className="tb-time-range-grid">
+                          <label className="tb-field">
+                            <span>开始时间</span>
+                            <PocketSelect
+                              ariaLabel="开始时间"
+                              value={parsedDetailRange.start || "09:30"}
+                              options={buildStartTimeOptions(parsedDetailRange.start)}
+                              onValueChange={(nextStart) => {
+                                const sMin = toMinutes(nextStart);
+                                const eMin = toMinutes(parsedDetailRange.end);
+                                const nextEnd =
+                                  parsedDetailRange.end && sMin !== null && eMin !== null && eMin <= sMin
+                                    ? addMinutesClamped(nextStart, 60)
+                                    : parsedDetailRange.end;
+                                applyDetailScheduleValue(formatTaskTimeRange(nextStart, nextEnd));
+                              }}
+                            />
+                          </label>
+                          <span className="tb-time-range-sep" aria-hidden="true">→</span>
+                          <label className="tb-field">
+                            <span>结束时间（可选）</span>
+                            <PocketSelect
+                              ariaLabel="结束时间"
+                              value={parsedDetailRange.end}
+                              options={buildEndTimeOptions(parsedDetailRange.start, parsedDetailRange.end)}
+                              onValueChange={(nextEnd) => {
+                                const baseStart = parsedDetailRange.start || "09:30";
+                                applyDetailScheduleValue(formatTaskTimeRange(baseStart, nextEnd));
+                              }}
+                            />
+                          </label>
+                          {detailDuration ? (
+                            <span className="tb-time-dur-pill">{detailDuration}</span>
+                          ) : null}
+                        </div>
+                        <div className="tb-time-custom-row">
+                          <span>自定义微调</span>
+                          <PocketInput
+                            mono
+                            aria-invalid={detailSchedState.isInvalid || undefined}
+                            value={detailScheduleDraft}
+                            onChange={(e) => applyDetailScheduleValue(e.target.value)}
+                            onBlur={() => {
+                              const trimmed = detailScheduleDraft.trim();
+                              if (!trimmed) {
+                                if (detailTask.scheduledTime) {
+                                  setDetailScheduleDraft(detailTask.scheduledTime);
+                                }
+                                return;
+                              }
+                              if (!detailSchedState.isInvalid) return;
+                              toast(
+                                detailTask.scheduledTime
+                                  ? `触发时段「${trimmed}」无效（${detailSchedState.helperText}），已恢复为 ${detailTask.scheduledTime}`
+                                  : `触发时段「${trimmed}」无效：${detailSchedState.helperText}`,
+                                true,
+                              );
+                              setDetailScheduleDraft(detailTask.scheduledTime || "");
+                            }}
+                            placeholder="如 09:30 或 14:00-15:00"
+                          />
+                        </div>
+                      </div>
+                    ) : null}
+                    <div className="tb-sched-wake">
                       <div className="tb-sched-switch-meta">
                         <strong>到点唤醒小羊</strong>
                         <small>{detailSchedState.helperText}</small>
@@ -1267,8 +1365,14 @@ export const TaskBoardView = memo(function TaskBoardView() {
       </PocketModal>
 
       {/* Create Task Modal */}
-      <PocketModal open={createOpen} onOpenChange={setCreateOpen} title="新建任务" width={460}>
-        <div className="stack" style={{ gap: 10 }}>
+      <PocketModal
+        open={createOpen}
+        onOpenChange={setCreateOpen}
+        title="新建任务"
+        subtitle="规划日期与可选起止时段，到点自动唤醒小羊查看、分析或派发 Agent"
+        width={600}
+      >
+        <div className="stack" style={{ gap: 14 }}>
           <PocketInput
             placeholder="任务标题"
             value={newTitle}
@@ -1281,7 +1385,7 @@ export const TaskBoardView = memo(function TaskBoardView() {
             onChange={(e) => setNewGoal(e.target.value)}
           />
           <PocketTextarea
-            rows={2}
+            rows={3}
             placeholder="详细说明或上下文（可选）"
             value={newNotes}
             onChange={(e) => setNewNotes(e.target.value)}
@@ -1315,42 +1419,113 @@ export const TaskBoardView = memo(function TaskBoardView() {
               />
             </label>
           </div>
-          <div className="tb-sched-row">
-            <label className="tb-field" style={{ flex: "1 1 180px" }}>
-              <span>触发时段（可选）</span>
-              <PocketInput
-                mono
-                value={newScheduledTime}
-                onChange={(e) => {
-                  const v = e.target.value;
-                  setNewScheduledTime(v);
-                  const trimmed = v.trim();
-                  if (!trimmed) {
-                    if (!newTriggerTouched) setNewTriggerAssistant(false);
-                  } else if (!newTriggerTouched && canArmTaskScheduleWake(effectiveNewDateKey, trimmed)) {
-                    setNewTriggerAssistant(true);
-                  }
-                }}
-                placeholder="如 09:30 或 14:00-15:00"
-              />
-            </label>
-            <div className="tb-sched-switch">
-              <div className="tb-sched-switch-meta">
-                <strong>到点唤醒小羊</strong>
-                <small>{newWakeHelperText}</small>
+          {(() => {
+            const parsedNewRange = parseTaskTimeRange(newScheduledTime);
+            const newDuration = computeRangeDurationLabel(parsedNewRange.start, parsedNewRange.end);
+            const applyNewScheduleValue = (v: string) => {
+              setNewScheduledTime(v);
+              const trimmed = v.trim();
+              if (!trimmed) {
+                if (!newTriggerTouched) setNewTriggerAssistant(false);
+              } else if (!newTriggerTouched && canArmTaskScheduleWake(effectiveNewDateKey, trimmed)) {
+                setNewTriggerAssistant(true);
+              }
+            };
+            return (
+              <div className="tb-sched-card" data-testid="task-create-schedule-card">
+                <div className="tb-sched-top">
+                  <div className="tb-sched-top-meta">
+                    <strong>指定时间段（可选）</strong>
+                    <small>{newRangeEnabled ? "选择起止时段，或留空结束时间仅设准点" : "默认全天排期，开启后可选择起止时段"}</small>
+                  </div>
+                  <PocketSwitch
+                    data-testid="task-create-range-toggle"
+                    checked={newRangeEnabled}
+                    label="指定起止时间段"
+                    onCheckedChange={(on) => {
+                      setNewRangeEnabled(on);
+                      if (!on) applyNewScheduleValue("");
+                      else applyNewScheduleValue(newScheduledTime.trim() || "09:30-10:30");
+                    }}
+                  />
+                </div>
+                {newRangeEnabled ? (
+                  <div className="tb-sched-body">
+                    <div className="tb-time-presets">
+                      {TASK_TIME_PRESETS.map((preset) => (
+                        <button
+                          key={preset.value}
+                          type="button"
+                          className={`tb-time-preset${newScheduledTime.trim() === preset.value ? " is-active" : ""}`}
+                          onClick={() => applyNewScheduleValue(preset.value)}
+                        >
+                          {preset.label}
+                        </button>
+                      ))}
+                    </div>
+                    <div className="tb-time-range-grid">
+                      <label className="tb-field">
+                        <span>开始时间</span>
+                        <PocketSelect
+                          ariaLabel="新建任务开始时间"
+                          value={parsedNewRange.start || "09:30"}
+                          options={buildStartTimeOptions(parsedNewRange.start)}
+                          onValueChange={(nextStart) => {
+                            const sMin = toMinutes(nextStart);
+                            const eMin = toMinutes(parsedNewRange.end);
+                            const nextEnd =
+                              parsedNewRange.end && sMin !== null && eMin !== null && eMin <= sMin
+                                ? addMinutesClamped(nextStart, 60)
+                                : parsedNewRange.end;
+                            applyNewScheduleValue(formatTaskTimeRange(nextStart, nextEnd));
+                          }}
+                        />
+                      </label>
+                      <span className="tb-time-range-sep" aria-hidden="true">→</span>
+                      <label className="tb-field">
+                        <span>结束时间（可选）</span>
+                        <PocketSelect
+                          ariaLabel="新建任务结束时间"
+                          value={parsedNewRange.end}
+                          options={buildEndTimeOptions(parsedNewRange.start, parsedNewRange.end)}
+                          onValueChange={(nextEnd) => {
+                            const baseStart = parsedNewRange.start || "09:30";
+                            applyNewScheduleValue(formatTaskTimeRange(baseStart, nextEnd));
+                          }}
+                        />
+                      </label>
+                      {newDuration ? <span className="tb-time-dur-pill">{newDuration}</span> : null}
+                    </div>
+                    <div className="tb-time-custom-row">
+                      <span>自定义微调</span>
+                      <PocketInput
+                        mono
+                        value={newScheduledTime}
+                        onChange={(e) => applyNewScheduleValue(e.target.value)}
+                        placeholder="如 09:30 或 14:00-15:00"
+                      />
+                    </div>
+                  </div>
+                ) : null}
+                <div className="tb-sched-wake">
+                  <div className="tb-sched-switch-meta">
+                    <strong>到点唤醒小羊</strong>
+                    <small>{newWakeHelperText}</small>
+                  </div>
+                  <PocketSwitch
+                    data-testid="task-create-trigger-switch"
+                    checked={canArmNewWake && newTriggerAssistant}
+                    disabled={!canArmNewWake}
+                    onCheckedChange={(checked) => {
+                      setNewTriggerTouched(true);
+                      setNewTriggerAssistant(checked);
+                    }}
+                    label="到点唤醒小羊主动处理"
+                  />
+                </div>
               </div>
-              <PocketSwitch
-                data-testid="task-create-trigger-switch"
-                checked={canArmNewWake && newTriggerAssistant}
-                disabled={!canArmNewWake}
-                onCheckedChange={(checked) => {
-                  setNewTriggerTouched(true);
-                  setNewTriggerAssistant(checked);
-                }}
-                label="到点唤醒小羊主动处理"
-              />
-            </div>
-          </div>
+            );
+          })()}
           <label className="tb-field">
             <span>立即指派给 Agent（可选，将通过 HRP 派发）</span>
             <PocketSelect

@@ -39,6 +39,7 @@ import type { Agent, AssistantItem, Notice } from "@herdr-pocket/protocol";
 import { PocketBadge, PocketButton, PocketCard, PocketIconButton, PocketModal, fs, useToast } from "../components/PocketUI";
 import { AssistantThinkingOrb } from "../components/AssistantThinkingOrb";
 import { AssistantAvatarChooser } from "../components/AssistantAvatarChooser";
+import { deriveCompanionExpression } from "../lib/assistantAvatarStore";
 import { VendorIcon, XiaoyangOrb, resolveCallMascotMood } from "../components/MascotAndVendor";
 import { ModelBrandIcon } from "../components/ModelBrandIcon";
 import { assetUrl } from "../lib/bridge";
@@ -618,6 +619,21 @@ export function AssistantView({
                 variant="header"
                 assistantName={assistantName}
                 busy={busy}
+                expression={deriveCompanionExpression({
+                  busy,
+                  userTyping: text.trim().length > 0,
+                  blockedCount,
+                  hasError: Boolean(items.length > 0 && items[items.length - 1]!.error),
+                  lastMessageRole:
+                    items.length > 0
+                      ? items[items.length - 1]!.notice
+                        ? "notice"
+                        : items[items.length - 1]!.role === "user"
+                          ? "user"
+                          : "assistant"
+                      : null,
+                  lastMessageText: items.length > 0 ? items[items.length - 1]!.text : null,
+                })}
                 driverLabel={
                   driverMode === "agent" && effectiveDriverAgent
                     ? effectiveDriverAgent.title || effectiveDriverAgent.localId
@@ -714,6 +730,12 @@ export function AssistantView({
                   variant="welcome"
                   assistantName={assistantName}
                   busy={busy}
+                  expression={deriveCompanionExpression({
+                    busy,
+                    userTyping: text.trim().length > 0,
+                    blockedCount,
+                    hasError: false,
+                  })}
                   greetingBubble={welcomeGreetingBubble}
                 />
               </div>
