@@ -142,6 +142,21 @@
   min-width: 0;
 }
 
+.hero-copy::before {
+  content: "";
+  position: absolute;
+  inset: -40px -48px -32px -52px;
+  border-radius: 44px;
+  background: radial-gradient(
+    ellipse 88% 82% at 44% 46%,
+    color-mix(in srgb, var(--bg) 95%, transparent) 46%,
+    color-mix(in srgb, var(--bg) 74%, transparent) 74%,
+    transparent 100%
+  );
+  pointer-events: none;
+  z-index: -1;
+}
+
 .hero-title {
   font-family: var(--font-display);
   font-weight: 780;
