@@ -146,8 +146,19 @@ try {
   rmSync(tmpDex, { recursive: true, force: true });
 }
 
+const prevApkFlagPresent = hasFlag("--prev-apk");
+if (prevApkFlagPresent && (!prevApkPath || !existsSync(prevApkPath))) {
+  console.error(`Error: --prev-apk path does not exist: ${prevApkPath ?? "(missing)"}`);
+  process.exit(2);
+}
+
 const serial = (() => {
-  if (serialArg) return serialArg;
+  if (serialArg) {
+    if (!/^emulator-\d+$/.test(serialArg)) {
+      throw new Error(`Refusing non-emulator target serial "${serialArg}": emulator-only smoke script`);
+    }
+    return serialArg;
+  }
   const list = run("adb", ["devices"]);
   const m = /^(emulator-\d+)\s+device$/m.exec(list);
   if (!m) throw new Error("No online Android emulator found (pass --serial emulator-5554)");
@@ -156,14 +167,18 @@ const serial = (() => {
 console.log(`[2/4] Target emulator: ${serial}`);
 
 const adb = (a) => run("adb", ["-s", serial, ...a]);
+const isQemu = adb(["shell", "getprop", "ro.kernel.qemu"]).trim();
+if (isQemu !== "1") {
+  throw new Error(`Refusing target ${serial}: ro.kernel.qemu="${isQemu}" (must be "1" emulator before any install/uninstall)`);
+}
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
-if (prevApkPath && existsSync(prevApkPath)) {
+if (prevApkFlagPresent && prevApkPath) {
   const prevBadging = run(aapt2, ["dump", "badging", prevApkPath]).split("\n")[0] || "";
   const prevVc = Number(/versionCode='(\d+)'/.exec(prevBadging)?.[1] || 0);
   console.log(`  upgrade test: prev versionCode=${prevVc} -> new versionCode=${newVersionCode}`);
-  if (newVersionCode < prevVc) {
-    throw new Error(`APK downgrade detected: ${newVersionCode} < ${prevVc}`);
+  if (!prevVc || newVersionCode <= prevVc) {
+    throw new Error(`Strict monotonic upgrade required: new versionCode (${newVersionCode}) must exceed prev (${prevVc})`);
   }
   try { adb(["uninstall", pkg]); } catch {}
   adb(["install", prevApkPath]);

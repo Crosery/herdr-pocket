@@ -319,7 +319,8 @@ export class DirectLink {
           // where OkHttp throws an uncaught IllegalArgumentException on mqt_v_native and crashes Android.
           if (!host || /[\s/\\?#%]/.test(host)) throw new Error("invalid direct host");
           const parsed = new URL(wsUrl);
-          if (parsed.protocol !== "ws:" || Number(parsed.port) !== offer.port) throw new Error("invalid direct url");
+          const effectivePort = parsed.port ? Number(parsed.port) : 80;
+          if (parsed.protocol !== "ws:" || effectivePort !== offer.port) throw new Error("invalid direct url");
           ws = new WebSocket(wsUrl);
         } catch {
           // Guard invalid/scoped IPv6 addresses so remaining valid IPs still dial (CLI-P2-01).

@@ -97,6 +97,8 @@ test("BUG-MOBILE-UPDATE-CONFLICT-01: Android versionCode increases monotonically
   assert.ok(c27 > c27b10, `stable 0.3.27 (${c27}) must exceed beta.10 (${c27b10})`);
   assert.ok(c28b1 > c27, `0.3.28-beta.1 (${c28b1}) must exceed 0.3.27 (${c27})`);
   assert.ok(c100 < 2_147_483_647, `1.0.0 (${c100}) must stay well below Android Int32 max`);
+  assert.throws(() => codeOf("0.3.27-beta.99"), /1\.\.98/, "prerelease >98 must throw rather than colliding with beta.98");
+  assert.throws(() => codeOf("0.3.27-beta.0"), /1\.\.98/, "prerelease <1 must throw");
 
   // Verify scripts/set-version.mjs uses the exact same monotonic formula
   const setVerSrc = readFileSync(new URL("../../../scripts/set-version.mjs", import.meta.url), "utf8");
@@ -228,7 +230,29 @@ test("BUG-MOBILE-DIRECT-WS-URL-01: DirectLink.open rejects malformed port/host/t
       /直连地址无效/,
     );
     assert.deepEqual(constructedUrls, [], "WebSocket constructor must NEVER be invoked with invalid URLs");
+
+    // Valid default ws: port 80 must be accepted even though URL.port is "" for port 80
+    const abortCtrl = new AbortController();
+    const p80 = DirectLink.open(
+      "host-1",
+      { addrs: ["192.0.2.1"], port: 80, ticket: "t80", key: validKey, expiresAt },
+      handlers,
+      abortCtrl.signal,
+    );
+    abortCtrl.abort();
+    await assert.rejects(p80, /直连/);
+    assert.equal(constructedUrls.length, 1, "valid port 80 must reach WebSocket constructor");
+    assert.match(constructedUrls[0]!, /^ws:\/\/192\.0\.2\.1:80\//);
   } finally {
     (globalThis as unknown as { WebSocket: unknown }).WebSocket = origWs;
   }
+});
+
+test("GUARD-MOBILE-SMOKE-01: emulator smoke script refuses non-emulator serials, requires ro.kernel.qemu=1, and enforces strict monotonic --prev-apk", () => {
+  const smokeSrc = readFileSync(new URL("../../../scripts/verify/mobile-release-emulator-smoke.mjs", import.meta.url), "utf8");
+  assert.match(smokeSrc, /\/\^emulator-\\d\+\$\/\.test\(serialArg\)/);
+  assert.match(smokeSrc, /getprop",\s*"ro\.kernel\.qemu"/);
+  assert.match(smokeSrc, /isQemu !== "1"/);
+  assert.match(smokeSrc, /prevApkFlagPresent && \(!prevApkPath \|\| !existsSync\(prevApkPath\)\)/);
+  assert.match(smokeSrc, /newVersionCode <= prevVc/);
 });

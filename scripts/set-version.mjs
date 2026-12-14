@@ -30,7 +30,11 @@ let preSlot = 99;
 if (prePart) {
   const pm = /(\d+)/.exec(prePart);
   const n = pm ? Number.parseInt(pm[1], 10) : 1;
-  preSlot = Math.max(1, Math.min(98, Number.isFinite(n) ? n : 1));
+  if (!Number.isInteger(n) || n < 1 || n > 98) {
+    console.error(`prerelease number in "${version}" must be within 1..98 to keep Android/Harmony versionCode unique`);
+    process.exit(1);
+  }
+  preSlot = n;
 }
 const versionCode = major * 100_000_000 + minor * 100_000 + patch * 100 + preSlot;
 

@@ -23,7 +23,10 @@ function versionCodeOf(version) {
   if (pre) {
     const m = /(\d+)/.exec(pre);
     const n = m ? Number.parseInt(m[1], 10) : 1;
-    slot = Math.max(1, Math.min(98, Number.isFinite(n) ? n : 1));
+    if (!Number.isInteger(n) || n < 1 || n > 98) {
+      throw new Error(`Unsupported Android prerelease number "${pre}" (expected 1..98 for unique versionCode)`);
+    }
+    slot = n;
   }
   return Math.max(1, major * 100_000_000 + minor * 100_000 + patch * 100 + slot);
 }
