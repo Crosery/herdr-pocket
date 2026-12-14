@@ -1,6 +1,6 @@
 import { execFile } from "node:child_process";
 import { existsSync, readFileSync, realpathSync, statSync } from "node:fs";
-import { open, readdir, stat } from "node:fs/promises";
+import { open, readdir, stat, type FileHandle } from "node:fs/promises";
 import { homedir } from "node:os";
 import { delimiter, dirname, join, normalize } from "node:path";
 import { promisify } from "node:util";
@@ -117,6 +117,8 @@ const DEFAULT_CODEX_ROLLOUT_MAX_FILES = 5;
 const MAX_CODEX_ROLLOUT_FILES_LIMIT = 20;
 /** Default tail bytes read per Codex rollout `.jsonl` file (128 KiB). */
 const DEFAULT_CODEX_ROLLOUT_TAIL_BYTES = 128 * 1024;
+/** Probe two 4 KiB pages for the newest token event before reading the rest of the tail budget. */
+const CODEX_ROLLOUT_PROBE_BYTES = 8 * 1024;
 /** Min/max bounds on rollout tail read size. */
 const MIN_CODEX_ROLLOUT_TAIL_BYTES = 1024;
 const MAX_CODEX_ROLLOUT_TAIL_BYTES = 1024 * 1024;
@@ -1267,32 +1269,15 @@ export function parseCodexWhamUsageJson(raw: string, account?: string): AgentQuo
   return parseCodexRateLimits(parsed, account);
 }
 
-async function readFileTailUtf8(
-  filePath: string,
-  tailBytes: number,
-): Promise<{ text: string; truncated: boolean; birthtimeMs: number; ctimeMs: number; mtimeMs: number } | null> {
-  let handle: Awaited<ReturnType<typeof open>> | null = null;
-  try {
-    handle = await open(filePath, "r");
-    const st = await handle.stat();
-    if (!st.isFile() || st.size <= 0) return null;
-    const readLen = Math.min(st.size, tailBytes);
-    const start = Math.max(0, st.size - readLen);
-    const buf = Buffer.allocUnsafe(readLen);
-    const { bytesRead } = await handle.read(buf, 0, readLen, start);
-    if (bytesRead <= 0) return null;
-    return {
-      text: buf.subarray(0, bytesRead).toString("utf8"),
-      truncated: start > 0,
-      birthtimeMs: st.birthtimeMs,
-      ctimeMs: st.ctimeMs,
-      mtimeMs: st.mtimeMs,
-    };
-  } catch {
-    return null;
-  } finally {
-    await handle?.close().catch(() => {});
+/** Positional reads may be short. Never parse a partially filled scratch buffer. */
+async function readRolloutBytes(handle: FileHandle, buffer: Buffer, position: number): Promise<boolean> {
+  let offset = 0;
+  while (offset < buffer.length) {
+    const { bytesRead } = await handle.read(buffer, offset, buffer.length - offset, position + offset);
+    if (!bytesRead) return false;
+    offset += bytesRead;
   }
+  return true;
 }
 
 async function discoverCodexRolloutFiles(
@@ -1303,6 +1288,7 @@ async function discoverCodexRolloutFiles(
 ): Promise<string[]> {
   const discovered: Array<{ path: string; matchedSession: boolean }> = [];
   let inspectedEntries = 0;
+  let fallbackCount = 0;
 
   async function walk(dir: string, depth: number): Promise<void> {
     if (depth > MAX_CODEX_SESSIONS_SCAN_DEPTH || inspectedEntries >= MAX_CODEX_SESSIONS_SCAN_ENTRIES) return;
@@ -1316,13 +1302,19 @@ async function discoverCodexRolloutFiles(
     entries.sort((a, b) => b.name.localeCompare(a.name));
     for (const entry of entries) {
       if (inspectedEntries >= MAX_CODEX_SESSIONS_SCAN_ENTRIES) return;
+      // Only the first fallback candidates compete by mtime. A requested session
+      // may still match deeper in the tree, so keep looking for it up to the usual cap.
+      if (!targetSessionId && fallbackCount >= MAX_CODEX_STAT_CANDIDATES) return;
       inspectedEntries += 1;
-      const fullPath = join(dir, entry.name);
       if (entry.isDirectory()) {
-        await walk(fullPath, depth + 1);
+        await walk(join(dir, entry.name), depth + 1);
       } else if (entry.isFile() && entry.name.startsWith("rollout-") && entry.name.endsWith(".jsonl")) {
         const matchedSession = Boolean(targetSessionId && entry.name.includes(targetSessionId));
-        discovered.push({ path: fullPath, matchedSession });
+        if (!matchedSession) {
+          if (fallbackCount >= MAX_CODEX_STAT_CANDIDATES) continue;
+          fallbackCount++;
+        }
+        discovered.push({ path: join(dir, entry.name), matchedSession });
       }
     }
   }
@@ -1330,12 +1322,8 @@ async function discoverCodexRolloutFiles(
   await walk(sessionsDir, 0);
   if (discovered.length === 0) return [];
 
-  const matched = discovered.filter((d) => d.matchedSession);
-  const rest = discovered.filter((d) => !d.matchedSession).slice(0, MAX_CODEX_STAT_CANDIDATES);
-  const toStat = [...matched, ...rest];
-
   const statted = await Promise.all(
-    toStat.map(async (item) => {
+    discovered.map(async (item) => {
       try {
         const st = await stat(item.path);
         return { path: item.path, matchedSession: item.matchedSession, mtimeMs: st.mtimeMs };
@@ -1366,7 +1354,7 @@ async function discoverCodexRolloutFiles(
 /**
  * Zero-network local reader scanning the active session rollout file (when `sessionId` is provided)
  * or up to `maxFiles` (default 5) most recently modified `rollout-*.jsonl` files under
- * `<codexHome>/sessions/` (depth <= 4, tail <= 128 KiB per file), searching backward for the latest
+ * `<codexHome>/sessions/` (depth <= 4, default tail 128 KiB per file), searching backward for the latest
  * non-null `payload.rate_limits`.
  */
 export async function readCodexRolloutRateLimits(
@@ -1397,57 +1385,103 @@ export async function readCodexRolloutRateLimits(
   const minMtimeMs = Math.max(opts?.minMtimeMs ?? 0, authFile.mtimeMs);
   const files = await discoverCodexRolloutFiles(sessionsDir, maxFiles, targetSessionId, minMtimeMs);
 
+  let probe: Buffer | undefined;
+  let full: Buffer | undefined;
   for (const filePath of files) {
-    const tail = await readFileTailUtf8(filePath, tailBytes);
-    if (!tail || tail.mtimeMs < minMtimeMs) continue;
-    // A cold daemon may never have seen the previous login. A rollout created
-    // before the current auth file changed can carry forward old anonymous events,
-    // even if the file was touched or its saved mtime was skewed into the future.
-    let requireAccountId = opts?.requireAccountId || tail.ctimeMs < authFile.changedMs;
-    if (!requireAccountId && tail.birthtimeMs < authFile.changedMs) {
-      // APFS lowers birthtime to a backdated mtime. For a file installed by
-      // rename, the directory entry also changed at installation. A subsequent
-      // append or touch alone cannot establish that the file is new.
-      const installed = process.platform === "darwin" && tail.birthtimeMs === tail.mtimeMs
-        ? await stat(dirname(filePath)).catch(() => null)
-        : null;
-      requireAccountId = !installed || installed.mtimeMs < tail.ctimeMs;
-    }
-    let text = tail.text;
-    if (tail.truncated) {
-      const nl = text.indexOf("\n");
-      if (nl >= 0) text = text.slice(nl + 1);
-    }
-    const lines = text.split("\n");
-    for (let i = lines.length - 1; i >= 0; i--) {
-      const line = lines[i]?.trim();
-      if (!line || !line.includes("rate_limits")) continue;
-      let parsed: unknown;
-      try {
-        parsed = JSON.parse(line);
-      } catch {
-        continue;
+    let handle: FileHandle | undefined;
+    try {
+      // Keep one descriptor and the original size across reads, even during rename or append.
+      handle = await open(filePath, "r");
+      const tail = await handle.stat();
+      if (!tail.isFile() || tail.size <= 0 || tail.mtimeMs < minMtimeMs) continue;
+      // A cold daemon may never have seen the previous login. A rollout created
+      // before the current auth file changed can carry forward old anonymous events,
+      // even if the file was touched or its saved mtime was skewed into the future.
+      let requireAccountId = opts?.requireAccountId || tail.ctimeMs < authFile.changedMs;
+      if (!requireAccountId && tail.birthtimeMs < authFile.changedMs) {
+        // APFS lowers birthtime to a backdated mtime. For a file installed by
+        // rename, the directory entry also changed at installation. A subsequent
+        // append or touch alone cannot establish that the file is new.
+        const installed = process.platform === "darwin" && tail.birthtimeMs === tail.mtimeMs
+          ? await stat(dirname(filePath)).catch(() => null)
+          : null;
+        requireAccountId = !installed || installed.mtimeMs < tail.ctimeMs;
       }
-      if (!isRecord(parsed)) continue;
-      let rl: unknown;
-      if (parsed.type === "event_msg" && isRecord(parsed.payload)) {
-        const payload = parsed.payload;
-        if (payload.type === "token_count" && isRecord(payload.rate_limits)) {
-          rl = payload.rate_limits;
-        }
-      } else if (parsed.type === "token_count" && isRecord(parsed.rate_limits)) {
-        rl = parsed.rate_limits;
+      if (requireAccountId && !opts?.accountId) continue;
+      const length = Math.min(tail.size, tailBytes);
+      const probeLength = Math.min(length, CODEX_ROLLOUT_PROBE_BYTES);
+      // A pooled suffix can leave a whole shared slab resident after the read.
+      if (!probe || probe.length < probeLength) probe = Buffer.allocUnsafeSlow(probeLength);
+      const suffix = probe.subarray(0, probeLength);
+      if (!await readRolloutBytes(handle, suffix, tail.size - suffix.length)) continue;
+      const remaining = length - suffix.length;
+      const newline = suffix.indexOf(0x0a);
+      if (!remaining || newline >= 0) {
+        // A truncated window discards its first record up to LF. Preserve the
+        // original no-LF case when the window consists of a single JSON value.
+        const start = tail.size > suffix.length ? newline + 1 : 0;
+        const bars = scanRolloutRecords(suffix.subarray(start), minMtimeMs, requireAccountId, opts);
+        if (bars.length) return bars;
       }
-      if (!isRecord(rl)) continue;
-      // Appending unrelated events can make a pre-switch rate limit look recent.
-      const eventMs = parseTimestampMs(parsed.timestamp);
-      if (eventMs !== undefined && eventMs < minMtimeMs) continue;
-      const accountId = nonEmptyString(rl.account_id ?? rl.accountId ?? parsed.account_id ?? parsed.accountId);
-      if (requireAccountId && (!opts?.accountId || !accountId)) continue;
-      if (accountId && opts?.accountId && accountId !== opts.accountId) continue;
-      const bars = parseCodexRateLimits(rl, opts?.account);
-      if (bars.length > 0) return bars;
+      if (!remaining) continue;
+      if (!full || full.length < length) full = Buffer.allocUnsafeSlow(length);
+      if (!await readRolloutBytes(handle, full.subarray(0, remaining), tail.size - length)) continue;
+      // Join only the unfinished record, in bytes, before decoding any split UTF-8.
+      const copied = suffix.copy(full, remaining, 0, newline < 0 ? suffix.length : newline + 1);
+      const older = full.subarray(0, remaining + copied);
+      const start = tail.size > length ? older.indexOf(0x0a) + 1 : 0;
+      const bars = scanRolloutRecords(older.subarray(start), minMtimeMs, requireAccountId, opts);
+      if (bars.length) return bars;
+    } catch {
+      // Missing, replaced or unreadable candidates must not hide the next file.
+      continue;
+    } finally {
+      await handle?.close().catch(() => {});
     }
+  }
+  return [];
+}
+
+/** Search newest-first in bytes, decoding only complete records containing the ASCII marker. */
+function scanRolloutRecords(
+  bytes: Buffer,
+  minMtimeMs: number,
+  requireAccountId: boolean,
+  opts?: { account?: string; accountId?: string },
+): AgentQuotaBar[] {
+  let end = bytes.length;
+  while (end > 0) {
+    const marker = bytes.lastIndexOf("rate_limits", end - 1);
+    if (marker < 0) break;
+    const begin = bytes.lastIndexOf(0x0a, marker) + 1;
+    const next = bytes.indexOf(0x0a, marker);
+    const line = bytes.toString("utf8", begin, next < 0 ? bytes.length : next).trim();
+    end = begin;
+    let parsed: unknown;
+    try {
+      parsed = JSON.parse(line);
+    } catch {
+      continue;
+    }
+    if (!isRecord(parsed)) continue;
+    let rl: unknown;
+    if (parsed.type === "event_msg" && isRecord(parsed.payload)) {
+      const payload = parsed.payload;
+      if (payload.type === "token_count" && isRecord(payload.rate_limits)) {
+        rl = payload.rate_limits;
+      }
+    } else if (parsed.type === "token_count" && isRecord(parsed.rate_limits)) {
+      rl = parsed.rate_limits;
+    }
+    if (!isRecord(rl)) continue;
+    // Appending unrelated events can make a pre-switch rate limit look recent.
+    const eventMs = parseTimestampMs(parsed.timestamp);
+    if (eventMs !== undefined && eventMs < minMtimeMs) continue;
+    const accountId = nonEmptyString(rl.account_id ?? rl.accountId ?? parsed.account_id ?? parsed.accountId);
+    if (requireAccountId && (!opts?.accountId || !accountId)) continue;
+    if (accountId && opts?.accountId && accountId !== opts.accountId) continue;
+    const bars = parseCodexRateLimits(rl, opts?.account);
+    if (bars.length > 0) return bars;
   }
   return [];
 }
