@@ -55,6 +55,8 @@ import {
   guideUnknownAgentsSubcommand,
   guideUnknownCommand,
   guideUnknownTasksSubcommand,
+  isValidHostTasksListResponse,
+  isValidHostTasksWriteResponse,
   newPaneWatch,
   normalizeSplitArgv,
   normalizeTasksArgv,
@@ -2700,33 +2702,69 @@ interface PartialBatchCommitState {
   committedTaskIds: string[];
 }
 
-/** Authenticated HTTP request to `/v1/host/tasks` with actionable status-code mapping and truthful partial-commit reporting. */
+/**
+ * Authenticated HTTP request to `/v1/host/tasks` with:
+ * - Honest post-send transport uncertainty (`uncertain: true, changed: null`) when a POST fails
+ *   after transmission or returns a truncated/malformed HTTP 200 receipt.
+ * - Strict receipt validation before callers iterate `res.tasks`.
+ */
 async function requestHostTasks<T>(
   ctx: OutputContext,
   command: string,
   cfg: HostConfig,
   path: string,
-  init: { method?: "GET" | "POST"; body?: unknown; partial?: PartialBatchCommitState },
+  init: {
+    method?: "GET" | "POST";
+    body?: unknown;
+    expect: "list" | "write";
+    dryRun?: boolean;
+    inFlightChunkSize?: number;
+    partial?: PartialBatchCommitState;
+  },
 ): Promise<T> {
+  const method = init.method ?? (init.body ? "POST" : "GET");
+  const isMutating = method === "POST" && !init.dryRun;
+  const inFlightChunkSize = init.inFlightChunkSize ?? (isMutating ? 1 : 0);
   const partial = init.partial && init.partial.committedBeforeError > 0 ? init.partial : undefined;
-  const errorData: Record<string, unknown> = partial
+  const committedBeforeError = partial?.committedBeforeError ?? 0;
+
+  const definiteErrorData: Record<string, unknown> = partial
     ? {
         changed: true,
-        committedBeforeError: partial.committedBeforeError,
+        uncertain: false,
+        committedBeforeError,
         committedChunks: partial.committedChunks,
         failedChunkIndex: partial.failedChunkIndex,
         remainingCount: partial.remainingCount,
         committedTaskIds: partial.committedTaskIds,
       }
-    : { changed: false };
+    : { changed: false, uncertain: false };
+
+  const uncertainErrorData: Record<string, unknown> = {
+    changed: isMutating ? null : false,
+    uncertain: isMutating,
+    committedBeforeError,
+    ...(isMutating ? { inFlightChunkSize } : {}),
+    ...(partial
+      ? {
+          committedChunks: partial.committedChunks,
+          failedChunkIndex: partial.failedChunkIndex,
+          remainingCount: partial.remainingCount,
+          committedTaskIds: partial.committedTaskIds,
+        }
+      : {}),
+  };
+
   const partialSuffix = partial
-    ? ` (WARNING: ${partial.committedBeforeError} task(s) from ${partial.committedChunks} earlier chunk(s) ALREADY committed before chunk #${partial.failedChunkIndex} failed; do NOT blindly replay already-committed tasks.)`
+    ? ` (WARNING: ${committedBeforeError} task(s) from ${partial.committedChunks} earlier chunk(s) ALREADY committed before chunk #${partial.failedChunkIndex} failed; do NOT blindly replay already-committed tasks.)`
     : "";
+  const uncertainHint =
+    "The in-flight write may have already committed on the relay before the response was lost or truncated. Check `hrp tasks list --json` before retrying to avoid duplicate tasks.";
 
   let res: Response;
   try {
     res = await fetch(cfg.server.replace(/\/+$/, "") + path, {
-      method: init.method ?? (init.body ? "POST" : "GET"),
+      method,
       headers: {
         "Content-Type": "application/json",
         Authorization: `Bearer ${cfg.token}`,
@@ -2735,11 +2773,65 @@ async function requestHostTasks<T>(
       signal: AbortSignal.timeout(20_000),
     });
   } catch (e) {
-    failCtx(ctx, command, "relay_unreachable", `${unreachable(cfg.server, e).message}${partialSuffix}`, EXIT_FAIL, ["hrp status"], errorData);
+    const baseMsg = unreachable(cfg.server, e).message;
+    if (isMutating) {
+      failGuide(
+        ctx,
+        command,
+        {
+          code: "relay_unreachable",
+          message: `${baseMsg} — write outcome for ${inFlightChunkSize} in-flight task(s) is uncertain.${partialSuffix}`,
+          hint: uncertainHint,
+          next: ["hrp tasks list --json", "hrp status"],
+        },
+        EXIT_FAIL,
+        uncertainErrorData,
+      );
+    }
+    failCtx(ctx, command, "relay_unreachable", baseMsg, EXIT_FAIL, ["hrp status"], definiteErrorData);
   }
-  const json = (await res.json().catch(() => ({}))) as { error?: { code?: string; message?: string } };
+
+  let rawText: string;
+  try {
+    rawText = await res.text();
+  } catch (e) {
+    const msg = `response stream dropped while reading HTTP ${res.status}: ${(e as Error).message}`;
+    if (isMutating) {
+      failGuide(
+        ctx,
+        command,
+        {
+          code: "INVALID_RECEIPT",
+          message: `${msg} — write outcome for ${inFlightChunkSize} in-flight task(s) is uncertain.${partialSuffix}`,
+          hint: uncertainHint,
+          next: ["hrp tasks list --json", "hrp status"],
+        },
+        EXIT_FAIL,
+        uncertainErrorData,
+      );
+    }
+    failCtx(ctx, command, "INVALID_RECEIPT", msg, EXIT_FAIL, ["hrp status"], definiteErrorData);
+  }
+
+  let parsed: unknown = null;
+  let parseErr: string | null = null;
+  if (rawText.trim()) {
+    try {
+      parsed = JSON.parse(rawText);
+    } catch (e) {
+      parseErr = (e as Error).message;
+    }
+  } else {
+    parseErr = "empty response body";
+  }
+
+  const errObj =
+    parsed && typeof parsed === "object" && !Array.isArray(parsed)
+      ? ((parsed as Record<string, unknown>).error as { code?: string; message?: string } | undefined)
+      : undefined;
+
   if (res.status === 401) {
-    failCtx(ctx, command, "unauthorized", `${json?.error?.message ?? "relay rejected host token (401)"}${partialSuffix}`, EXIT_AUTH, ["hrp status", "hrp login"], errorData);
+    failCtx(ctx, command, "unauthorized", `${errObj?.message ?? "relay rejected host token (401)"}${partialSuffix}`, EXIT_AUTH, ["hrp status", "hrp login"], definiteErrorData);
   }
   if (res.status === 404) {
     failGuide(
@@ -2752,15 +2844,32 @@ async function requestHostTasks<T>(
         next: ["hrp status", "hrp version --check"],
       },
       EXIT_FAIL,
-      errorData,
+      definiteErrorData,
     );
   }
   if (!res.ok) {
-    const code = json?.error?.code ?? (res.status === 409 ? "conflict" : res.status === 400 ? "bad_request" : `http_${res.status}`);
-    const message = `${json?.error?.message ?? `HTTP ${res.status}`}${partialSuffix}`;
-    failCtx(ctx, command, code, message, res.status === 400 ? EXIT_USAGE : EXIT_FAIL, ["hrp tasks --help"], errorData);
+    const code = errObj?.code ?? (res.status === 409 ? "conflict" : res.status === 400 ? "bad_request" : `http_${res.status}`);
+    const message = `${errObj?.message ?? `HTTP ${res.status}`}${partialSuffix}`;
+    failCtx(ctx, command, code, message, res.status === 400 ? EXIT_USAGE : EXIT_FAIL, ["hrp tasks --help"], definiteErrorData);
   }
-  return json as T;
+
+  const valid = init.expect === "write" ? isValidHostTasksWriteResponse(parsed) : isValidHostTasksListResponse(parsed);
+  if (parseErr || !valid) {
+    const reason = parseErr ? `truncated or malformed JSON receipt (${parseErr})` : "unexpected HTTP 200 receipt shape (missing tasks array)";
+    failGuide(
+      ctx,
+      command,
+      {
+        code: "INVALID_RECEIPT",
+        message: `relay returned HTTP ${res.status} with ${reason}.${partialSuffix}`,
+        ...(isMutating ? { hint: uncertainHint } : {}),
+        next: ["hrp tasks list --json", "hrp status"],
+      },
+      EXIT_FAIL,
+      uncertainErrorData,
+    );
+  }
+  return parsed as T;
 }
 
 function renderTaskListRows(ctx: OutputContext, command: string, res: HostTasksListResponse): void {
@@ -2915,7 +3024,7 @@ async function tasksCommand(argv: string[], leadingFlags: OutputModeFlags): Prom
     if (parsed.values.query) qs.set("query", parsed.values.query);
     if (parsed.values.limit) qs.set("limit", parsed.values.limit);
     const path = qs.size > 0 ? `${HOST_TASKS_PATH}?${qs.toString()}` : HOST_TASKS_PATH;
-    const res = await requestHostTasks<HostTasksListResponse>(ctx, "tasks list", cfg, path, { method: "GET" });
+    const res = await requestHostTasks<HostTasksListResponse>(ctx, "tasks list", cfg, path, { method: "GET", expect: "list" });
     renderTaskListRows(ctx, "tasks list", res);
     return;
   }
@@ -2990,6 +3099,8 @@ async function tasksCommand(argv: string[], leadingFlags: OutputModeFlags): Prom
     const cfg = needConfig(ctx, "tasks add");
     const res = await requestHostTasks<HostTasksWriteResponse>(ctx, "tasks add", cfg, HOST_TASKS_PATH, {
       method: "POST",
+      expect: "write",
+      inFlightChunkSize: 1,
       body: payload,
     });
     renderTasksWriteResult(ctx, "tasks add", {
@@ -3059,11 +3170,57 @@ async function tasksCommand(argv: string[], leadingFlags: OutputModeFlags): Prom
   let updatedCount = 0;
   let lastVersion = 0;
   let chunks = 0;
-  for (let offset = 0; offset < batchParsed.tasks.length; offset += HOST_TASKS_MAX_BATCH) {
+  // Pin one concrete YYYY-MM-DD from the Relay so `"today"` / omitted-date items across chunks 2..N
+  // never split across midnight and always honor the Relay's authoritative timezone.
+  let pinnedTodayKey: string | undefined;
+  const extractTodayKey = (res: HostTasksWriteResponse, chunk: Record<string, unknown>[]): string | undefined => {
+    if (typeof res.todayKey === "string" && /^\d{4}-\d{2}-\d{2}$/.test(res.todayKey)) return res.todayKey;
+    for (let j = 0; j < chunk.length && j < res.tasks.length; j += 1) {
+      const item = chunk[j]!;
+      const rawD = item.dateKey ?? item.date_key ?? item.date;
+      const isToday = rawD === undefined || rawD === "" || rawD === "today";
+      const resolved = res.tasks[j]?.dateKey;
+      if (isToday && typeof resolved === "string" && /^\d{4}-\d{2}-\d{2}$/.test(resolved)) return resolved;
+    }
+    return undefined;
+  };
+
+  // Phase 1: for multi-chunk batches (>60), run zero-write Relay dry-run validation across ALL chunks
+  // BEFORE committing chunk 1 so reverse-TZ DST gaps (e.g. CLI Shanghai -> Relay NY 2026-03-08 02:30)
+  // or 409 conflicts on later chunks fail cleanly with 0 rows persisted.
+  let commitStartOffset = 0;
+  if (batchParsed.tasks.length > HOST_TASKS_MAX_BATCH) {
+    for (let offset = 0; offset < batchParsed.tasks.length; offset += HOST_TASKS_MAX_BATCH) {
+      const chunk = batchParsed.tasks.slice(offset, offset + HOST_TASKS_MAX_BATCH);
+      const pre = await requestHostTasks<HostTasksWriteResponse>(ctx, "tasks batch", cfg, HOST_TASKS_PATH, {
+        method: "POST",
+        expect: "write",
+        dryRun: true,
+        inFlightChunkSize: chunk.length,
+        body: { dryRun: true, ...(pinnedTodayKey ? { todayKey: pinnedTodayKey } : {}), tasks: chunk },
+      });
+      if (!pinnedTodayKey) pinnedTodayKey = extractTodayKey(pre, chunk);
+      // Safety guard: if an older relay ignored `dryRun: true` and actually committed chunk 1,
+      // record it and resume committing from chunk 2 without double-writing.
+      if (pre.dryRun !== true) {
+        allCreated.push(...pre.tasks);
+        createdCount += pre.createdCount ?? pre.tasks.length;
+        updatedCount += pre.updatedCount ?? 0;
+        lastVersion = pre.version;
+        chunks += 1;
+        commitStartOffset = offset + HOST_TASKS_MAX_BATCH;
+        break;
+      }
+    }
+  }
+
+  for (let offset = commitStartOffset; offset < batchParsed.tasks.length; offset += HOST_TASKS_MAX_BATCH) {
     const chunk = batchParsed.tasks.slice(offset, offset + HOST_TASKS_MAX_BATCH);
     const res = await requestHostTasks<HostTasksWriteResponse>(ctx, "tasks batch", cfg, HOST_TASKS_PATH, {
       method: "POST",
-      body: { tasks: chunk },
+      expect: "write",
+      inFlightChunkSize: chunk.length,
+      body: pinnedTodayKey ? { todayKey: pinnedTodayKey, tasks: chunk } : { tasks: chunk },
       ...(allCreated.length > 0
         ? {
             partial: {
@@ -3076,6 +3233,7 @@ async function tasksCommand(argv: string[], leadingFlags: OutputModeFlags): Prom
           }
         : {}),
     });
+    if (!pinnedTodayKey) pinnedTodayKey = extractTodayKey(res, chunk);
     allCreated.push(...res.tasks);
     createdCount += res.createdCount ?? res.tasks.length;
     updatedCount += res.updatedCount ?? 0;

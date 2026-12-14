@@ -38,6 +38,32 @@ export interface TaskExecutionTrace {
 /** Validated wall-clock time or range on a calendar day (`HH:MM` or `HH:MM-HH:MM`). */
 export const TASK_SCHEDULED_TIME_RE = /^(?:[01]\d|2[0-3]):[0-5]\d(?:-(?:[01]\d|2[0-3]):[0-5]\d)?$/;
 
+const TASK_EMOJI_RE = /( ?)[\p{Extended_Pictographic}\u{FE0F}\u{200D}\u{20E3}\u{1F3FB}-\u{1F3FF}]+( ?)/gu;
+const TASK_CONTROL_CHAR_RE = /[\x00-\x08\x0b-\x1f\x7f]/g;
+
+/** Single-source-of-truth emoji stripper shared by Relay (`hostTasks.ts`/`speech.ts`) and Host CLI (`hrpAiErgonomics.ts`). */
+export function stripEmojiText(raw: string): string {
+  return raw.replace(TASK_EMOJI_RE, (_m, a: string, b: string) => (a && b ? " " : "")).trim();
+}
+
+/** Single-source-of-truth single-line sanitizer for calendar task titles & refs (matches Relay `hostTasks.ts`). */
+export function sanitizeTaskSingleLineText(raw: string, maxChars = 160): string {
+  return stripEmojiText(raw)
+    .replace(/[\r\n\t]+/g, " ")
+    .replace(TASK_CONTROL_CHAR_RE, "")
+    .trim()
+    .slice(0, maxChars);
+}
+
+/** Single-source-of-truth multiline sanitizer for calendar task goals & notes (matches Relay `hostTasks.ts`). */
+export function sanitizeTaskMultilineText(raw: string, maxChars = 2000): string {
+  return stripEmojiText(raw)
+    .replace(/\r\n?/g, "\n")
+    .replace(TASK_CONTROL_CHAR_RE, "")
+    .trim()
+    .slice(0, maxChars);
+}
+
 /** Strict calendar date validation: rejects nonexistent dates such as `2026-02-30` or `2025-02-29`. */
 export function isValidCalendarDateKey(dateKey: string): boolean {
   const m = /^(\d{4})-(\d{2})-(\d{2})$/.exec(dateKey.trim());
@@ -211,13 +237,18 @@ export interface HostTasksListResponse {
   tasks: WorkspaceTask[];
   total: number;
   returned: number;
+  todayKey?: string;
+  timeZone?: string;
 }
 export interface HostTasksWriteResponse {
   ok: true;
+  dryRun?: boolean;
   count: number;
   createdCount?: number;
   updatedCount?: number;
   version: number;
+  todayKey?: string;
+  timeZone?: string;
   task?: WorkspaceTask;
   tasks: WorkspaceTask[];
 }

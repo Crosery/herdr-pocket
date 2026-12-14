@@ -1206,11 +1206,27 @@ export class Relay {
           if (!current) throw new ConfigError(401, "unauthorized", "设备权限已失效");
           const callerId = current === "admin" ? "admin" : current.id;
           const callerLabel = current === "admin" ? "admin" : `${current.kind} "${current.name}"`;
-          const { isBatch, tasks, createdCount, updatedCount } = buildHostTasksFromBody(body, {
+          const { isBatch, dryRun, tasks, createdCount, updatedCount, todayKey, timeZone: relayTz } = buildHostTasksFromBody(body, {
             now: Date.now(),
             deviceId: callerId,
             existingTask: (id) => this.workspace.getTask(id)?.task ?? null,
           });
+          if (dryRun) {
+            const preview: HostTasksWriteResponse = {
+              ok: true,
+              dryRun: true,
+              count: tasks.length,
+              createdCount,
+              updatedCount,
+              version: 0,
+              todayKey,
+              timeZone: relayTz,
+              ...(!isBatch && tasks[0] ? { task: tasks[0] } : {}),
+              tasks,
+            };
+            sendJson(res, 200, preview);
+            return;
+          }
           const batchTag = randomBytes(6).toString("hex");
           const rows = this.workspace.upsertTasks(tasks, { mutationPrefix: `hrp-${callerId}-${batchTag}` });
           const lastVersion = rows.length > 0 ? rows[rows.length - 1]!.version : 0;
@@ -1229,6 +1245,8 @@ export class Relay {
             createdCount,
             updatedCount,
             version: lastVersion,
+            todayKey,
+            timeZone: relayTz,
             ...(!isBatch && tasks[0] ? { task: tasks[0] } : {}),
             tasks,
           };

@@ -13,8 +13,11 @@ import {
   HOST_TASKS_MAX_BATCH,
   HOST_TASKS_MAX_LIST_LIMIT,
   TASK_SCHEDULED_TIME_RE,
+  WORKSPACE_LIMITS,
   isValidCalendarDateKey,
   resolveCalendarWallClockToEpochMs,
+  sanitizeTaskMultilineText,
+  sanitizeTaskSingleLineText,
   type HostTasksListResponse,
   type TaskPriority,
   type TaskSource,
@@ -22,7 +25,6 @@ import {
   type WorkspaceTask,
 } from "@herdr-pocket/protocol";
 import { ConfigError } from "./assistant/configstore.ts";
-import { noEmoji } from "./assistant/speech.ts";
 import { timeZone, utcOffset, zonedDateKey } from "./assistant/timezone.ts";
 
 const TASK_ID_RE = /^[a-zA-Z0-9][a-zA-Z0-9_.:-]{0,159}$/;
@@ -66,11 +68,11 @@ function firstDefined(obj: Record<string, unknown>, keys: readonly string[]): un
 }
 
 function cleanSingleLine(raw: string, maxChars: number): string {
-  return noEmoji(raw).replace(/[\r\n\t]+/g, " ").replace(/[\x00-\x08\x0b-\x1f\x7f]/g, "").trim().slice(0, maxChars);
+  return sanitizeTaskSingleLineText(raw, maxChars);
 }
 
 function cleanMultiline(raw: string, maxChars: number): string {
-  return noEmoji(raw).replace(/\r\n?/g, "\n").replace(/[\x00-\x08\x0b-\x1f\x7f]/g, "").trim().slice(0, maxChars);
+  return sanitizeTaskMultilineText(raw, maxChars);
 }
 
 /** Parses and strictly validates query parameters for `GET /v1/host/tasks`. */
@@ -167,7 +169,7 @@ export function filterAndSortHostTasks(
     return a.dateKey.localeCompare(b.dateKey) || da - db || b.updatedAt - a.updatedAt || a.id.localeCompare(b.id);
   });
   const sliced = list.slice(0, filter.limit);
-  return { tasks: sliced, total: list.length, returned: sliced.length };
+  return { tasks: sliced, total: list.length, returned: sliced.length, todayKey: zonedDateKey(Date.now(), tz), timeZone: tz };
 }
 
 function buildOneHostTask(
@@ -387,6 +389,12 @@ function buildOneHostTask(
     createdAt: existing?.createdAt ?? opts.now,
     updatedAt: opts.now,
   };
+  const approxSize = Buffer.byteLength(
+    JSON.stringify({ kind: "task", id: task.id, mutation: "hrp-preflight-000000000000", value: task }),
+  );
+  if (approxSize > WORKSPACE_LIMITS.bytes) {
+    throw new ConfigError(413, "bad_request", `${p}单条日历任务过大`);
+  }
   return { task, isUpdate: existing !== null };
 }
 
@@ -403,11 +411,21 @@ export function buildHostTasksFromBody(
     existingTask: (id: string) => WorkspaceTask | null;
     tz?: string;
   },
-): { isBatch: boolean; tasks: WorkspaceTask[]; createdCount: number; updatedCount: number } {
+): { isBatch: boolean; dryRun: boolean; tasks: WorkspaceTask[]; createdCount: number; updatedCount: number; todayKey: string; timeZone: string } {
   const tz = opts.tz ?? timeZone();
-  const todayKey = zonedDateKey(opts.now, tz);
   if (!isRecord(body)) {
     throw new ConfigError(400, "bad_request", "请求体必须是任务对象或 { tasks: [...] }");
+  }
+  if ("dryRun" in body && body.dryRun !== undefined && typeof body.dryRun !== "boolean") {
+    throw new ConfigError(400, "bad_request", "dryRun 必须是布尔值");
+  }
+  const dryRun = body.dryRun === true;
+  let todayKey = zonedDateKey(opts.now, tz);
+  if ("todayKey" in body && body.todayKey !== undefined) {
+    if (typeof body.todayKey !== "string" || !isValidCalendarDateKey(body.todayKey.trim())) {
+      throw new ConfigError(400, "bad_request", `todayKey "${String(body.todayKey)}" 不是合法日期（需要 YYYY-MM-DD）`);
+    }
+    todayKey = body.todayKey.trim();
   }
 
   if ("tasks" in body) {
@@ -445,7 +463,7 @@ export function buildHostTasksFromBody(
       else createdCount += 1;
       tasks.push(built.task);
     }
-    return { isBatch: true, tasks, createdCount, updatedCount };
+    return { isBatch: true, dryRun, tasks, createdCount, updatedCount, todayKey, timeZone: tz };
   }
 
   const single = buildOneHostTask(body, {
@@ -458,8 +476,11 @@ export function buildHostTasksFromBody(
   });
   return {
     isBatch: false,
+    dryRun,
     tasks: [single.task],
     createdCount: single.isUpdate ? 0 : 1,
     updatedCount: single.isUpdate ? 1 : 0,
+    todayKey,
+    timeZone: tz,
   };
 }

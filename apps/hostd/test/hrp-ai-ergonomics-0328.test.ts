@@ -668,6 +668,192 @@ describe("hrp CLI end to end", () => {
     }
   });
 
+  test("t4ks round-2 QA repro: shared emoji/control sanitizer, cross-TZ DST neutrality, cross-chunk todayKey pinning, post-send drop & truncated HTTP 200 receipt", async () => {
+    // 1. Emoji-only (U+2764 U+FE0F heart, ZWJ family, skin-tone) & control-char-only titles at #61 rejected pre-flight with 0 HTTP calls.
+    let calls = 0;
+    const pinnedRelay = await fakeTaskRelay((method, path, body) => {
+      calls += 1;
+      if (method === "POST" && path === "/v1/host/tasks") {
+        // Simulate midnight passing between chunk 1 and chunk 2: relay returns todayKey="2026-12-14" on dry-run/chunk 1,
+        // and echoes body.todayKey on subsequent chunks (else would have flipped to "2026-12-15").
+        const effectiveToday = typeof body.todayKey === "string" ? body.todayKey : calls === 1 ? "2026-12-14" : "2026-12-15";
+        const created = (body.tasks as any[]).map((t, i) => ({
+          id: t.id ?? `pin-${calls}-${i}`,
+          title: t.title,
+          dateKey: !t.dateKey || t.dateKey === "today" ? effectiveToday : t.dateKey,
+          scheduledTime: t.scheduledTime,
+          priority: "p1",
+          status: "todo",
+          source: "hrp",
+          createdAt: 1,
+          updatedAt: 1,
+        }));
+        if (body.dryRun === true) {
+          return { status: 200, body: { ok: true, dryRun: true, count: created.length, createdCount: created.length, updatedCount: 0, version: 0, todayKey: effectiveToday, tasks: created } };
+        }
+        return { status: 200, body: { ok: true, count: created.length, createdCount: created.length, updatedCount: 0, version: calls, todayKey: effectiveToday, tasks: created } };
+      }
+      return { status: 404, body: {} };
+    });
+    try {
+      for (const badTitle of ["\u2764\uFE0F", "👨‍👩‍👧‍👦", "👍🏽", "\x00\x07\r\n   "]) {
+        const items61 = [
+          ...Array.from({ length: 60 }, (_, i) => ({ title: `Valid ${i + 1}` })),
+          { title: badTitle },
+        ];
+        const r = await runCli(["tasks", "batch", "--stdin", "--json"], pinnedRelay.home, {}, JSON.stringify(items61));
+        assert.equal(r.status, 2, `expected exit 2 for empty-after-sanitize title ${JSON.stringify(badTitle)}`);
+        assert.equal(calls, 0, "must reject emoji/control-only title BEFORE sending chunk 1");
+      }
+
+      // 2. Cross-TZ DST neutrality: CLI in America/New_York sending 2026-03-08 02:30 (valid on Shanghai relay!) MUST NOT fail locally.
+      const nyBatch = [{ title: "Shanghai morning slot", dateKey: "2026-03-08", scheduledTime: "02:30" }];
+      const rNy = await runCli(["tasks", "batch", "--stdin", "--json"], pinnedRelay.home, { TZ: "America/New_York" }, JSON.stringify(nyBatch));
+      assert.equal(rNy.status, 0, `NY CLI must allow valid Shanghai time 2026-03-08 02:30: ${rNy.stderr + rNy.stdout}`);
+
+      // 3. Cross-chunk `"today"` pinning: 61 `"today"` rows send chunk 1's relay todayKey on chunk 2 -> 61/61 on 2026-12-14!
+      calls = 0;
+      const beforeIdx = pinnedRelay.requests.length;
+      const today61 = Array.from({ length: 61 }, (_, i) => ({ title: `Today ${i + 1}`, dateKey: "today" }));
+      const rPin = await runCli(["tasks", "batch", "--stdin", "--json"], pinnedRelay.home, {}, JSON.stringify(today61));
+      assert.equal(rPin.status, 0, rPin.stderr + rPin.stdout);
+      const pinEnv = JSON.parse(rPin.stdout);
+      assert.equal(pinEnv.data.count, 61);
+      assert.deepEqual(new Set(pinEnv.data.tasks.map((t: any) => t.dateKey)), new Set(["2026-12-14"]));
+      const commitReqs = pinnedRelay.requests.slice(beforeIdx).filter((q) => q.body.dryRun !== true);
+      assert.equal(commitReqs.length, 2);
+      assert.equal(commitReqs[0]!.body.todayKey, "2026-12-14", "commit chunk 1 must carry pinned todayKey from dry-run");
+      assert.equal(commitReqs[1]!.body.todayKey, "2026-12-14", "commit chunk 2 must carry pinned todayKey from dry-run");
+    } finally {
+      await pinnedRelay.close();
+    }
+
+    // 3b. Reverse-zone DST gap (CLI Asia/Shanghai -> Relay America/New_York):
+    // 60 valid rows + #61 2026-03-08 02:30 (nonexistent in NY) MUST fail on dry-run chunk 2 with ZERO rows committed!
+    let nyCommittedRows = 0;
+    const nyRelay = await fakeTaskRelay((method, path, body) => {
+      if (method === "POST" && path === "/v1/host/tasks") {
+        const items = body.tasks as any[];
+        for (let i = 0; i < items.length; i += 1) {
+          if (items[i].dateKey === "2026-03-08" && items[i].scheduledTime === "02:30") {
+            return { status: 400, body: { error: { code: "bad_request", message: `第 ${i + 1} 条任务：排期时间 2026-03-08 02:30 在当前时区（America/New_York）不存在` } } };
+          }
+        }
+        const created = items.map((t, i) => ({
+          id: t.id ?? `ny-${i}`,
+          title: t.title,
+          dateKey: t.dateKey ?? "2026-03-08",
+          priority: "p1",
+          status: "todo",
+          source: "hrp",
+          createdAt: 1,
+          updatedAt: 1,
+        }));
+        if (body.dryRun === true) {
+          return { status: 200, body: { ok: true, dryRun: true, count: created.length, version: 0, todayKey: "2026-03-08", timeZone: "America/New_York", tasks: created } };
+        }
+        nyCommittedRows += created.length;
+        return { status: 200, body: { ok: true, count: created.length, version: 1, todayKey: "2026-03-08", timeZone: "America/New_York", tasks: created } };
+      }
+      return { status: 404, body: {} };
+    });
+    try {
+      const shanghaiToNy61 = [
+        ...Array.from({ length: 60 }, (_, i) => ({ title: `Valid ${i + 1}`, dateKey: "2026-03-08", scheduledTime: "10:00" })),
+        { title: "NY DST gap #61", dateKey: "2026-03-08", scheduledTime: "02:30" },
+      ];
+      const rRev = await runCli(["tasks", "batch", "--stdin", "--json"], nyRelay.home, { TZ: "Asia/Shanghai" }, JSON.stringify(shanghaiToNy61));
+      assert.equal(rRev.status, 2, `reverse-zone DST gap at #61 must fail with exit 2: ${rRev.stdout}`);
+      assert.equal(nyCommittedRows, 0, "dry-run preflight MUST prevent chunk 1 from committing before chunk 2 fails on Relay NY");
+      const revEnv = JSON.parse(rRev.stdout);
+      assert.equal(revEnv.data.changed, false);
+      assert.equal(revEnv.data.uncertain, false);
+    } finally {
+      await nyRelay.close();
+    }
+
+    // 4 & 5. Raw HTTP server simulating (a) post-send connection drop on chunk 2, and (b) truncated HTTP 200 JSON receipt.
+    let mode: "drop-chunk2" | "truncated-200" | "missing-tasks-200" = "drop-chunk2";
+    let reqCount = 0;
+    const rawSrv: HttpServer = createHttpServer((req, res) => {
+      const chunks: Buffer[] = [];
+      req.on("data", (c) => chunks.push(Buffer.isBuffer(c) ? c : Buffer.from(c)));
+      req.on("end", () => {
+        reqCount += 1;
+        const body = JSON.parse(Buffer.concat(chunks).toString("utf8"));
+        if (mode === "drop-chunk2" && reqCount === 2) {
+          req.socket.destroy();
+          return;
+        }
+        if (mode === "truncated-200") {
+          res.writeHead(200, { "content-type": "application/json" });
+          res.end('{"ok":true,"count":1,"version":9,"tasks":[{"id":"t1"');
+          return;
+        }
+        if (mode === "missing-tasks-200") {
+          res.writeHead(200, { "content-type": "application/json" });
+          res.end('{"ok":true,"count":1,"version":9}');
+          return;
+        }
+        const created = (body.tasks as any[]).map((t, i) => ({
+          id: t.id ?? `ok-${i + 1}`,
+          title: t.title,
+          dateKey: "2026-12-15",
+          priority: "p1",
+          status: "todo",
+          source: "hrp",
+          createdAt: 1,
+          updatedAt: 1,
+        }));
+        res.writeHead(200, { "content-type": "application/json" });
+        res.end(JSON.stringify({ ok: true, count: created.length, createdCount: created.length, updatedCount: 0, version: 1, todayKey: "2026-12-15", tasks: created }));
+      });
+    });
+    await new Promise<void>((r) => rawSrv.listen(0, "127.0.0.1", r));
+    const addr = rawSrv.address();
+    const port = typeof addr === "object" && addr ? addr.port : 0;
+    const home = mkdtempSync(join(tmpdir(), "hrp-tasks-drop-"));
+    writeFileSync(join(home, "hostd.json"), JSON.stringify({ deviceId: "dev1", name: "workstation", token: "tok", server: `http://127.0.0.1:${port}` }));
+    try {
+      // (a) Post-send drop on chunk 2 (after 60 committed in chunk 1, 5 in-flight): uncertain=true, changed=null!
+      mode = "drop-chunk2";
+      reqCount = 0;
+      const batch65 = Array.from({ length: 65 }, (_, i) => ({ title: `Drop ${i + 1}` }));
+      const rDrop = await runCli(["tasks", "batch", "--stdin", "--json"], home, {}, JSON.stringify(batch65));
+      assert.equal(rDrop.status, 1);
+      const dropEnv = JSON.parse(rDrop.stdout);
+      assert.equal(dropEnv.ok, false);
+      assert.equal(dropEnv.data.uncertain, true);
+      assert.equal(dropEnv.data.changed, null);
+      assert.equal(dropEnv.data.committedBeforeError, 60);
+      assert.equal(dropEnv.data.inFlightChunkSize, 5);
+      assert.match(dropEnv.error.hint, /hrp tasks list/);
+
+      // (b) Truncated HTTP 200 JSON -> valid JSON error with INVALID_RECEIPT & uncertain=true (no crash, valid stdout JSON).
+      mode = "truncated-200";
+      const rTrunc = await runCli(["tasks", "add", "Single task", "--json"], home);
+      assert.equal(rTrunc.status, 1);
+      const truncEnv = JSON.parse(rTrunc.stdout);
+      assert.equal(truncEnv.ok, false);
+      assert.equal(truncEnv.error.code, "INVALID_RECEIPT");
+      assert.equal(truncEnv.data.uncertain, true);
+      assert.equal(truncEnv.data.changed, null);
+      assert.equal(truncEnv.data.inFlightChunkSize, 1);
+
+      // (c) Malformed HTTP 200 receipt missing `tasks` array -> INVALID_RECEIPT (never crashes with "not iterable").
+      mode = "missing-tasks-200";
+      const rMissing = await runCli(["tasks", "batch", "--stdin", "--json"], home, {}, JSON.stringify([{ title: "One" }]));
+      assert.equal(rMissing.status, 1);
+      const missEnv = JSON.parse(rMissing.stdout);
+      assert.equal(missEnv.error.code, "INVALID_RECEIPT");
+      assert.equal(missEnv.data.uncertain, true);
+      assert.doesNotMatch(rMissing.stderr, /not iterable/);
+    } finally {
+      await new Promise<void>((r) => rawSrv.close(() => r()));
+      rmSync(home, { recursive: true, force: true });
+    }
+  });
+
   test("`hrp agents create` points at split; `hrp ls` points at agents list (ai mode shows Hint/Example)", async () => {
     const d = await fakeDaemon(() => ({ ok: false }));
     try {

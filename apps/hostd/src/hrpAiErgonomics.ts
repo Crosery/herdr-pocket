@@ -15,8 +15,10 @@
 import {
   TASK_SCHEDULED_TIME_RE,
   isValidCalendarDateKey,
-  resolveCalendarWallClockToEpochMs,
+  sanitizeTaskSingleLineText,
   type Agent,
+  type HostTasksListResponse,
+  type HostTasksWriteResponse,
 } from "@herdr-pocket/protocol";
 import { LOADING, QUESTION } from "./firsttask.ts";
 import { hasIdleComposerScreen } from "./hc.ts";
@@ -269,7 +271,27 @@ export function normalizeTasksArgv(argv: readonly string[]): string[] {
 const BATCH_TASK_ID_RE = /^[a-zA-Z0-9][a-zA-Z0-9_.:-]{0,159}$/;
 const BATCH_TASK_STATUSES = new Set(["todo", "doing", "review", "done"]);
 const BATCH_TASK_PRIORITIES = new Set(["p0", "p1", "p2"]);
-const BATCH_EMOJI_RE = /\p{Extended_Pictographic}/gu;
+
+/** Strictly validates a `GET /v1/host/tasks` JSON receipt before rendering. */
+export function isValidHostTasksListResponse(v: unknown): v is HostTasksListResponse {
+  if (!v || typeof v !== "object" || Array.isArray(v)) return false;
+  const o = v as Record<string, unknown>;
+  return Array.isArray(o.tasks) && typeof o.total === "number" && Number.isFinite(o.total) && typeof o.returned === "number" && Number.isFinite(o.returned);
+}
+
+/** Strictly validates a `POST /v1/host/tasks` JSON receipt before iterating `res.tasks`. */
+export function isValidHostTasksWriteResponse(v: unknown): v is HostTasksWriteResponse {
+  if (!v || typeof v !== "object" || Array.isArray(v)) return false;
+  const o = v as Record<string, unknown>;
+  return (
+    o.ok === true &&
+    Array.isArray(o.tasks) &&
+    typeof o.count === "number" &&
+    Number.isFinite(o.count) &&
+    typeof o.version === "number" &&
+    Number.isFinite(o.version)
+  );
+}
 
 function firstDefinedKey(obj: Record<string, unknown>, keys: readonly string[]): unknown {
   for (const k of keys) {
@@ -354,11 +376,9 @@ export function parseBatchTasksPayload(rawText: string): { tasks: Record<string,
       return batchItemError(i, 'must be a JSON object with a non-empty string "title"');
     }
     const obj = it as Record<string, unknown>;
-    const rawTitle = typeof obj.title === "string"
-      ? obj.title.replace(BATCH_EMOJI_RE, "").replace(/[\r\n\t]+/g, " ").replace(PEER_TEXT_FORBIDDEN_CHAR_RE, "").trim()
-      : "";
-    if (!rawTitle) {
-      return batchItemError(i, 'is missing a non-empty string "title"');
+    const cleanTitle = typeof obj.title === "string" ? sanitizeTaskSingleLineText(obj.title) : "";
+    if (!cleanTitle) {
+      return batchItemError(i, 'is missing a non-empty string "title" (emoji-only and control-char-only titles are rejected)');
     }
 
     if ("id" in obj && obj.id !== undefined) {
@@ -409,9 +429,11 @@ export function parseBatchTasksPayload(rawText: string): { tasks: Record<string,
         return batchItemError(i, "triggerAt must be a positive epoch ms or ISO timestamp string");
       }
     } else if (scheduledTime && dateKey && dateKey !== "backlog" && dateKey !== "today") {
-      const resolved = resolveCalendarWallClockToEpochMs(dateKey, scheduledTime);
-      if (resolved === null || !Number.isSafeInteger(resolved) || resolved < 0) {
-        return batchItemError(i, `scheduled time ${dateKey} ${scheduledTime} is invalid or before 1970-01-01`);
+      // Timezone-independent epoch floor: any date before 1970-01-01 resolves to negative epoch ms
+      // in EVERY IANA timezone. Do NOT check local-TZ DST gaps here — the CLI's timezone may differ
+      // from the Relay's timezone (e.g. CLI in America/New_York -> Relay in Asia/Shanghai where 2026-03-08 02:30 is valid).
+      if (dateKey < "1970-01-01") {
+        return batchItemError(i, `scheduled time ${dateKey} ${scheduledTime} is before 1970-01-01`);
       }
     }
 

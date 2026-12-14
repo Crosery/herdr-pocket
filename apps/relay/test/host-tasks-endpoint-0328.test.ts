@@ -352,4 +352,39 @@ test("t4ks QA repro: raw POST [valid, pre-1970 1969-12-31 09:30] returns 400 wit
     ]);
   });
   assert.equal(ws.getTask("tx-rollback-1"), null, "single-transaction upsertTasks must roll back item 1 when item 2 fails");
+
+  // 5. Top-level pinned todayKey across chunks (honored for `"today"` / omitted date, rejects invalid todayKey with 400).
+  const pinnedRes = await f.req(HOST_TASKS_PATH, {
+    token: f.host.token,
+    body: { todayKey: "2026-12-14", tasks: [{ id: "pin-1", title: "Chunk 2 today task", dateKey: "today" }, { id: "pin-2", title: "Omitted date" }] },
+  });
+  assert.equal(pinnedRes.status, 200);
+  assert.equal(pinnedRes.body.todayKey, "2026-12-14");
+  assert.deepEqual(pinnedRes.body.tasks.map((x: any) => x.dateKey), ["2026-12-14", "2026-12-14"]);
+
+  const badPinned = await f.req(HOST_TASKS_PATH, {
+    token: f.host.token,
+    body: { todayKey: "2026-02-31", tasks: [{ title: "Bad pinned todayKey" }] },
+  });
+  assert.equal(badPinned.status, 400);
+
+  // 6. Emoji-only title with variation selector (U+2764 U+FE0F) rejected with 400.
+  const emojiOnly = await f.req(HOST_TASKS_PATH, {
+    token: f.host.token,
+    body: { title: "\u2764\uFE0F" },
+  });
+  assert.equal(emojiOnly.status, 400);
+
+  // 7. dryRun: true validates without persisting rows and returns authoritative todayKey & timeZone.
+  const beforeCount = (await f.req(HOST_TASKS_PATH, { token: f.host.token })).body.total;
+  const dryOk = await f.req(HOST_TASKS_PATH, {
+    token: f.host.token,
+    body: { dryRun: true, tasks: [{ id: "dry-only-1", title: "Preview Only", dateKey: "today" }] },
+  });
+  assert.equal(dryOk.status, 200);
+  assert.equal(dryOk.body.dryRun, true);
+  assert.equal(dryOk.body.version, 0);
+  assert.match(dryOk.body.todayKey, /^\d{4}-\d{2}-\d{2}$/);
+  assert.ok(typeof dryOk.body.timeZone === "string" && dryOk.body.timeZone.length > 0);
+  assert.equal((await f.req(HOST_TASKS_PATH, { token: f.host.token })).body.total, beforeCount, "dryRun must persist 0 rows");
 });
