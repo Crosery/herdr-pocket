@@ -297,6 +297,7 @@ export function AssistantView({
   const pinnedToBottomRef = useRef(true);
   const fileInputRef = useRef<HTMLInputElement>(null);
   const dragDepthRef = useRef(0);
+  const composerEditSeqRef = useRef(0);
   const attachmentsRef = useRef<AssistantAttachment[]>([]);
   attachmentsRef.current = attachments;
 
@@ -309,6 +310,7 @@ export function AssistantView({
   const addAttachments = useCallback(
     (incoming: AssistantAttachment[]) => {
       if (incoming.length === 0) return;
+      composerEditSeqRef.current += 1;
       setAttachments((prev) => {
         const room = Math.max(0, ASSISTANT_MAX_ATTACHMENTS - prev.length);
         if (room === 0) {
@@ -329,6 +331,7 @@ export function AssistantView({
   );
 
   const removeAttachment = useCallback((id: string) => {
+    composerEditSeqRef.current += 1;
     setAttachments((prev) => {
       const hit = prev.find((x) => x.id === id);
       if (hit) revokeAttachmentPreviews([hit]);
@@ -509,13 +512,11 @@ export function AssistantView({
     if (!el) return;
     // An empty thread shows the mascot from the top; pinning it to the bottom cut its head off.
     if (items.length === 0 && !busy) {
-      el.scrollTop = 0;
       pinnedToBottomRef.current = true;
       setShowJumpToLatest(false);
-      return;
     }
     if (pinnedToBottomRef.current) {
-      el.scrollTop = el.scrollHeight;
+      el.scrollTop = items.length || busy ? el.scrollHeight : 0;
     }
   }, [threadSig, items.length, busy]);
 
@@ -537,8 +538,17 @@ export function AssistantView({
   const inCall = callStatus === "connecting" || callStatus === "ready";
   const callDuration = useCallClock(callStatus, callStartedAt, inCall);
   const sendLockRef = useRef(false);
+  const sendSeqRef = useRef(0);
   const lastSendRef = useRef<{ text: string; at: number } | null>(null);
   const clearComposerRef = useRef<() => void>(() => {});
+  const readComposerRef = useRef<() => string>(() => "");
+  const restoreComposerRef = useRef<(next: string) => void>(() => {});
+
+  useEffect(() => {
+    sendSeqRef.current += 1;
+    sendLockRef.current = false;
+    setSending(false);
+  }, [server]);
 
   const send = async (raw: string) => {
     const activeAttachments = attachmentsRef.current;
@@ -547,24 +557,29 @@ export function AssistantView({
     const now = Date.now();
     if (!t || sendLockRef.current) return;
     if (lastSendRef.current && lastSendRef.current.text === t && now - lastSendRef.current.at < 500) return;
+    const mySendSeq = ++sendSeqRef.current;
     sendLockRef.current = true;
     lastSendRef.current = { text: t, at: now };
     setSending(true);
     pinnedToBottomRef.current = true;
     setShowJumpToLatest(false);
 
-    // Clear composer immediately for zero-latency feedback; restore only if dispatch fails.
+    // Clear composer immediately for zero-latency feedback; restore only if dispatch fails
+    // AND the user has not edited the composer or attachments or switched server since dispatch.
     const previousDraft = raw;
+    const sendServer = settingsStore.get().server;
     let clearedNow = false;
+    let editSeqAfterClear = composerEditSeqRef.current;
+    let attachmentsRestored = false;
     const clearInputs = () => {
       if (clearedNow) return;
       clearedNow = true;
       setText("");
       clearComposerRef.current();
       if (activeAttachments.length > 0) {
-        revokeAttachmentPreviews(activeAttachments);
         setAttachments([]);
       }
+      editSeqAfterClear = composerEditSeqRef.current;
     };
 
     try {
@@ -588,6 +603,7 @@ export function AssistantView({
             ["解析任务指令", `写入任务 · ${created.dateKey}`],
           );
           clearInputs();
+          if (activeAttachments.length > 0) revokeAttachmentPreviews(activeAttachments);
           requestAnimationFrame(() => scrollToLatest(false));
           return;
         }
@@ -611,20 +627,47 @@ export function AssistantView({
         requestAnimationFrame(() => scrollToLatest(false));
         await sendToAssistant(t);
       }
+      if (activeAttachments.length > 0) revokeAttachmentPreviews(activeAttachments);
       requestAnimationFrame(() => scrollToLatest(false));
     } catch (e) {
-      if (clearedNow && previousDraft) {
-        setText(previousDraft);
+      const sameServer = settingsStore.get().server === sendServer;
+      const composerUntouched =
+        sameServer &&
+        clearedNow &&
+        composerEditSeqRef.current === editSeqAfterClear &&
+        !readComposerRef.current().trim() &&
+        attachmentsRef.current.length === 0;
+      if (composerUntouched) {
+        if (previousDraft) restoreComposerRef.current(previousDraft);
+        if (activeAttachments.length > 0) {
+          attachmentsRestored = true;
+          setAttachments(activeAttachments);
+        }
       }
-      toast((e as Error).message, true);
+      if (clearedNow && !attachmentsRestored && activeAttachments.length > 0) {
+        revokeAttachmentPreviews(activeAttachments);
+      }
+      if (sameServer) toast((e as Error).message, true);
     } finally {
-      sendLockRef.current = false;
-      setSending(false);
+      if (sendSeqRef.current === mySendSeq) {
+        sendLockRef.current = false;
+        setSending(false);
+      }
     }
   };
 
-  const composer = useComposerInput(text, () => void send(composer.readValue()), undefined, undefined, setText);
+  const handleComposerTextChange = useCallback((next: string) => {
+    composerEditSeqRef.current += 1;
+    setText(next);
+  }, []);
+
+  const composer = useComposerInput(text, () => void send(composer.readValue()), undefined, undefined, handleComposerTextChange);
   clearComposerRef.current = composer.clearValue;
+  readComposerRef.current = composer.readValue;
+  restoreComposerRef.current = (next: string) => {
+    setText(next);
+    composer.setValue(next);
+  };
 
   const startCall = async () => {
     setCallExpanded(true);

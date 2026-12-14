@@ -135,40 +135,155 @@ function byTime(items: AssistantItem[]): AssistantItem[] {
 const OPTIMISTIC_ITEM_PREFIX = "__opt_u_";
 const DEFAULT_OPTIMISTIC_BUSY_LABEL = "正在思考";
 
+interface PendingOptimisticSend {
+  optId: string;
+  server: string;
+  epoch: number;
+  text: string;
+  /** Canonical server user-item IDs already present before this send was dispatched. */
+  baselineUserIds: ReadonlySet<string>;
+  /** Set true once a canonical server item (WS or GET) confirms delivery of this send. */
+  reconciled: boolean;
+}
+
 let optimisticSendSeq = 0;
-const pendingOptimisticIds = new Set<string>();
+let threadResetEpoch = 0;
+let liveMutationSeq = 0;
+let serverBusy = false;
+let serverBusyLabel: string | null = null;
+let serverBusyMutationSeq = 0;
+const itemMutationSeqById = new Map<string, number>();
+const pendingOptimisticSends = new Map<string, PendingOptimisticSend>();
 
 function isOptimisticUserItem(item: AssistantItem): boolean {
   return item.role === "user" && item.id.startsWith(OPTIMISTIC_ITEM_PREFIX);
 }
 
-function findMatchingOptimisticIndex(items: readonly AssistantItem[], canonical: AssistantItem): number {
-  if (canonical.role !== "user") return -1;
-  const targetText = canonical.text.trim();
-  for (let i = 0; i < items.length; i += 1) {
-    const candidate = items[i]!;
-    if (isOptimisticUserItem(candidate) && candidate.text.trim() === targetText) {
-      return i;
+function hasActiveUnreconciledSend(server: string | null, epoch: number): boolean {
+  for (const entry of pendingOptimisticSends.values()) {
+    if (!entry.reconciled && entry.server === server && entry.epoch === epoch) {
+      return true;
     }
   }
-  return -1;
+  return false;
 }
 
-export function applyAssistantState(s: AssistantState): void {
+function computeEffectiveBusyState(server: string | null, epoch: number): { busy: boolean; busyLabel: string | null } {
+  const optimisticPending = hasActiveUnreconciledSend(server, epoch);
+  const busy = serverBusy || optimisticPending;
+  const busyLabel = serverBusy
+    ? (serverBusyLabel ?? DEFAULT_OPTIMISTIC_BUSY_LABEL)
+    : optimisticPending
+      ? DEFAULT_OPTIMISTIC_BUSY_LABEL
+      : null;
+  return { busy, busyLabel };
+}
+
+function findMatchingPendingSend(
+  canonical: AssistantItem,
+  server: string | null,
+  epoch: number,
+): PendingOptimisticSend | null {
+  if (canonical.role !== "user" || isOptimisticUserItem(canonical)) return null;
+  const targetText = canonical.text.trim();
+  for (const entry of pendingOptimisticSends.values()) {
+    if (
+      !entry.reconciled &&
+      entry.server === server &&
+      entry.epoch === epoch &&
+      !entry.baselineUserIds.has(canonical.id) &&
+      entry.text.trim() === targetText
+    ) {
+      return entry;
+    }
+  }
+  return null;
+}
+
+function resetAssistantThreadFences(clearStoreItems: boolean): void {
+  threadResetEpoch += 1;
+  pendingOptimisticSends.clear();
+  itemMutationSeqById.clear();
+  serverBusy = false;
+  serverBusyLabel = null;
+  serverBusyMutationSeq = ++liveMutationSeq;
+  if (clearStoreItems) {
+    assistantStore.set({
+      items: [],
+      busy: false,
+      busyLabel: null,
+      reminders: [],
+      loaded: false,
+      error: null,
+      unread: 0,
+    });
+  }
+}
+
+export interface ApplyAssistantStateMeta {
+  startedMutationSeq?: number;
+  epoch?: number;
+  server?: string | null;
+}
+
+export function applyAssistantState(s: AssistantState, meta?: ApplyAssistantStateMeta): void {
+  const activeServer = settingsStore.get().server;
+  const epochAtApply = threadResetEpoch;
+  if (meta?.epoch !== undefined && meta.epoch !== epochAtApply) return;
+  if (meta?.server !== undefined && meta.server !== activeServer) return;
+
+  const startedSeq = meta?.startedMutationSeq;
+  const isStaleBusySnapshot = startedSeq !== undefined && serverBusyMutationSeq > startedSeq;
+  if (!isStaleBusySnapshot) {
+    serverBusy = s.busy;
+    serverBusyLabel = s.busy ? (serverBusyLabel ?? DEFAULT_OPTIMISTIC_BUSY_LABEL) : null;
+  }
+
   assistantStore.set((prev) => {
     const serverItems = byTime(s.items);
-    // Preserve any still-in-flight optimistic user bubbles not yet echoed in the server snapshot.
-    const survivingOptimistic = prev.items.filter((it) => {
-      if (!isOptimisticUserItem(it) || !pendingOptimisticIds.has(it.id)) return false;
-      return !serverItems.some((srv) => srv.role === "user" && srv.text.trim() === it.text.trim());
-    });
-    const merged = survivingOptimistic.length > 0 ? byTime([...serverItems, ...survivingOptimistic]) : serverItems;
-    const stillBusy = s.busy || survivingOptimistic.length > 0;
+    const serverIds = new Set(serverItems.map((it) => it.id));
+
+    // Reconcile any pending optimistic send whose NEW canonical ID is already present in this snapshot.
+    for (const srv of serverItems) {
+      const matched = findMatchingPendingSend(srv, activeServer, epochAtApply);
+      if (matched) {
+        matched.reconciled = true;
+      }
+    }
+
+    // Preserve newer live WS/POST items or streaming drafts mutated strictly after this GET started.
+    const mergedById = new Map<string, AssistantItem>();
+    for (const srv of serverItems) {
+      mergedById.set(srv.id, srv);
+    }
+    if (startedSeq !== undefined) {
+      for (const prevItem of prev.items) {
+        if (isOptimisticUserItem(prevItem)) continue;
+        const seq = itemMutationSeqById.get(prevItem.id) ?? 0;
+        if (seq > startedSeq) {
+          const fromServer = mergedById.get(prevItem.id);
+          if (!fromServer || !serverIds.has(prevItem.id) || prevItem.ts >= fromServer.ts) {
+            mergedById.set(prevItem.id, prevItem);
+          }
+        }
+      }
+    }
+
+    // Preserve only still-unreconciled optimistic user bubbles from the current server & epoch.
+    for (const prevItem of prev.items) {
+      if (!isOptimisticUserItem(prevItem)) continue;
+      const entry = pendingOptimisticSends.get(prevItem.id);
+      if (!entry || entry.reconciled || entry.epoch !== epochAtApply || entry.server !== activeServer) continue;
+      mergedById.set(prevItem.id, prevItem);
+    }
+
+    const merged = byTime([...mergedById.values()]).slice(-200);
+    const { busy, busyLabel } = computeEffectiveBusyState(activeServer, epochAtApply);
     return {
       ...prev,
       items: merged,
-      busy: stillBusy,
-      busyLabel: stillBusy ? (prev.busyLabel ?? DEFAULT_OPTIMISTIC_BUSY_LABEL) : null,
+      busy,
+      busyLabel,
       ready: s.ready,
       voice: s.voice,
       model: s.model ?? null,
@@ -181,6 +296,11 @@ export function applyAssistantState(s: AssistantState): void {
 }
 
 export function upsertAssistantItem(item: AssistantItem): void {
+  const activeServer = settingsStore.get().server;
+  const epochNow = threadResetEpoch;
+  if (!isOptimisticUserItem(item)) {
+    itemMutationSeqById.set(item.id, ++liveMutationSeq);
+  }
   assistantStore.set((prev) => {
     const i = prev.items.findIndex((x) => x.id === item.id);
     if (i >= 0) {
@@ -190,15 +310,31 @@ export function upsertAssistantItem(item: AssistantItem): void {
       return { ...prev, items: moved ? byTime(next) : next };
     }
     // Reconcile a canonical server user item against its pending optimistic bubble in-place.
-    const optIdx = findMatchingOptimisticIndex(prev.items, item);
-    if (optIdx >= 0) {
-      const optId = prev.items[optIdx]!.id;
-      pendingOptimisticIds.delete(optId);
-      const next = prev.items.slice();
-      next[optIdx] = item;
-      return { ...prev, items: byTime(next).slice(-200) };
+    const matched = findMatchingPendingSend(item, activeServer, epochNow);
+    if (matched) {
+      matched.reconciled = true;
+      const optIdx = prev.items.findIndex((x) => x.id === matched.optId);
+      const next = optIdx >= 0 ? prev.items.slice() : [...prev.items, item];
+      if (optIdx >= 0) next[optIdx] = item;
+      const shouldDropBusy = !prev.ready && !serverBusy;
+      return {
+        ...prev,
+        items: byTime(next).slice(-200),
+        ...(shouldDropBusy ? computeEffectiveBusyState(activeServer, epochNow) : {}),
+      };
     }
     const items = [...prev.items, item].sort((a, b) => a.ts - b.ts).slice(-200);
+    if (item.role === "assistant" && item.error) {
+      serverBusy = false;
+      serverBusyLabel = null;
+      serverBusyMutationSeq = liveMutationSeq;
+      const effective = computeEffectiveBusyState(activeServer, epochNow);
+      return {
+        ...prev,
+        items,
+        ...effective,
+      };
+    }
     return {
       ...prev,
       items,
@@ -224,10 +360,16 @@ export function onAssistantFrame(f: ServerFrame): boolean {
     case "assistant_item":
       upsertAssistantItem(f.item);
       return true;
-    case "assistant_busy":
-      assistantStore.set({ busy: f.busy, busyLabel: f.label ?? null });
+    case "assistant_busy": {
+      serverBusy = f.busy;
+      serverBusyLabel = f.busy ? (f.label ?? null) : null;
+      serverBusyMutationSeq = ++liveMutationSeq;
+      const { busy, busyLabel } = computeEffectiveBusyState(settingsStore.get().server, threadResetEpoch);
+      assistantStore.set({ busy, busyLabel });
       return true;
+    }
     case "assistant_reset":
+      resetAssistantThreadFences(false);
       void loadAssistant({ force: true });
       return true;
     case "assistant_config":
@@ -282,6 +424,7 @@ settingsStore.subscribe(() => {
       lastAssistantLoadAt = 0;
       lastAssistantLoadServer = null;
     }
+    resetAssistantThreadFences(true);
   }
 });
 
@@ -377,6 +520,8 @@ export async function loadAssistant(opts: LoadAssistantOptions = {}): Promise<vo
   }
 
   const seq = ++assistantLoadSeq;
+  const startedMutationSeq = liveMutationSeq;
+  const startedEpoch = threadResetEpoch;
   const controller = new AbortController();
   const entry: InFlightAssistantLoad = {
     server,
@@ -389,12 +534,26 @@ export async function loadAssistant(opts: LoadAssistantOptions = {}): Promise<vo
   entry.promise = (async () => {
     try {
       const state = await fetchAssistantStateAbortable(server, token, controller, ASSISTANT_API_TIMEOUT_MS);
-      if (entry.canceled || seq !== assistantLoadSeq || settingsStore.get().server !== server) return;
-      applyAssistantState(state);
+      if (
+        entry.canceled ||
+        seq !== assistantLoadSeq ||
+        threadResetEpoch !== startedEpoch ||
+        settingsStore.get().server !== server
+      ) {
+        return;
+      }
+      applyAssistantState(state, { startedMutationSeq, epoch: startedEpoch, server });
       lastAssistantLoadAt = Date.now();
       lastAssistantLoadServer = server;
     } catch (e) {
-      if (entry.canceled || seq !== assistantLoadSeq || settingsStore.get().server !== server) return;
+      if (
+        entry.canceled ||
+        seq !== assistantLoadSeq ||
+        threadResetEpoch !== startedEpoch ||
+        settingsStore.get().server !== server
+      ) {
+        return;
+      }
       assistantStore.set({ loaded: true, error: (e as Error).message });
       lastAssistantLoadAt = Date.now();
       lastAssistantLoadServer = server;
@@ -410,13 +569,29 @@ export async function loadAssistant(opts: LoadAssistantOptions = {}): Promise<vo
 
 export async function sendToAssistant(text: string): Promise<void> {
   const server = settingsStore.get().server;
-  if (server && isMockServer(server)) {
+  if (!server) throw new Error("还没连上服务器");
+  if (isMockServer(server)) {
     upsertAssistantItem(mockApi.say(text));
     applyAssistantState(mockApi.assistantState());
     return;
   }
   const cleanText = text.slice(0, 4000);
+  const sendEpoch = threadResetEpoch;
   const optId = `${OPTIMISTIC_ITEM_PREFIX}${Date.now().toString(36)}_${++optimisticSendSeq}`;
+  const baselineUserIds = new Set(
+    assistantStore
+      .get()
+      .items.filter((x) => x.role === "user" && !isOptimisticUserItem(x))
+      .map((x) => x.id),
+  );
+  const sendRecord: PendingOptimisticSend = {
+    optId,
+    server,
+    epoch: sendEpoch,
+    text: cleanText,
+    baselineUserIds,
+    reconciled: false,
+  };
   const optimisticItem: AssistantItem = {
     id: optId,
     ts: Date.now(),
@@ -424,32 +599,54 @@ export async function sendToAssistant(text: string): Promise<void> {
     text: cleanText,
     via: "text",
   };
-  pendingOptimisticIds.add(optId);
-  assistantStore.set((prev) => ({
-    ...prev,
-    items: [...prev.items, optimisticItem].sort((a, b) => a.ts - b.ts).slice(-200),
-    busy: true,
-    busyLabel: prev.busyLabel || DEFAULT_OPTIMISTIC_BUSY_LABEL,
-  }));
+  pendingOptimisticSends.set(optId, sendRecord);
+  liveMutationSeq += 1;
+  assistantStore.set((prev) => {
+    const { busy, busyLabel } = computeEffectiveBusyState(server, sendEpoch);
+    return {
+      ...prev,
+      items: [...prev.items, optimisticItem].sort((a, b) => a.ts - b.ts).slice(-200),
+      busy,
+      busyLabel,
+    };
+  });
   try {
     const r = await assistantApi<{ item: AssistantItem }>("/v1/assistant/messages", { body: { text } });
-    pendingOptimisticIds.delete(optId);
+    pendingOptimisticSends.delete(optId);
+    if (threadResetEpoch !== sendEpoch || settingsStore.get().server !== server) {
+      // Thread cleared or server switched while POST was in flight — discard stale reply.
+      return;
+    }
+    itemMutationSeqById.set(r.item.id, ++liveMutationSeq);
     assistantStore.set((prev) => {
       const hasCanonical = prev.items.some((x) => x.id === r.item.id);
       const filtered = prev.items.filter((x) => x.id !== optId);
       const next = hasCanonical
         ? filtered.map((x) => (x.id === r.item.id ? r.item : x))
         : [...filtered, r.item];
-      return { ...prev, items: byTime(next).slice(-200) };
+      const nextBusyPatch = !prev.ready ? computeEffectiveBusyState(server, sendEpoch) : {};
+      return { ...prev, items: byTime(next).slice(-200), ...nextBusyPatch };
     });
   } catch (err) {
-    pendingOptimisticIds.delete(optId);
-    assistantStore.set((prev) => ({
-      ...prev,
-      items: prev.items.filter((x) => x.id !== optId),
-      busy: pendingOptimisticIds.size > 0 ? prev.busy : false,
-      busyLabel: pendingOptimisticIds.size > 0 ? prev.busyLabel : null,
-    }));
+    const current = pendingOptimisticSends.get(optId);
+    pendingOptimisticSends.delete(optId);
+    if (threadResetEpoch !== sendEpoch || settingsStore.get().server !== server) {
+      // Server switched or thread cleared while POST was in flight — never mutate active thread or trigger rollback.
+      return;
+    }
+    if (current?.reconciled) {
+      // Server already confirmed delivery via live WS/GET before HTTP reply failed — keep item & real busy state.
+      return;
+    }
+    assistantStore.set((prev) => {
+      const { busy, busyLabel } = computeEffectiveBusyState(server, sendEpoch);
+      return {
+        ...prev,
+        items: prev.items.filter((x) => x.id !== optId),
+        busy,
+        busyLabel,
+      };
+    });
     throw err;
   }
 }
@@ -462,14 +659,15 @@ export async function decideAssistantAction(id: string, decision: "confirm" | "c
 }
 
 export async function clearAssistantThread(): Promise<void> {
+  resetAssistantThreadFences(false);
+  assistantStore.set({ items: [], busy: false, busyLabel: null });
   const server = settingsStore.get().server;
   if (server && isMockServer(server)) {
     mockApi.clearAssistant();
-    assistantStore.set({ items: [] });
     return;
   }
   await assistantApi("/v1/assistant/thread", { method: "DELETE" });
-  assistantStore.set({ items: [] });
+  assistantStore.set({ items: [], busy: false, busyLabel: null });
 }
 
 export async function deleteAssistantReminder(id: string): Promise<void> {

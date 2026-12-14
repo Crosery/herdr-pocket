@@ -31,9 +31,10 @@ import {
 import {
   applyAssistantState,
   assistantStore,
+  clearAssistantThread,
+  loadAssistant,
   onAssistantFrame,
   sendToAssistant,
-  upsertAssistantItem,
 } from "../src/lib/assistant.ts";
 import { settingsStore } from "../src/lib/store.ts";
 import { formatTransportTrafficSummary } from "../src/lib/transportTraffic.ts";
@@ -221,17 +222,20 @@ test("BUG-ASSISTANT-REALTIME-SCROLL-01: optimistic send deduplicates cleanly, cl
   assert.notEqual(sig1, sig2, "streaming text/steps growth must change thread signature even with identical items.length");
   assert.notEqual(sig2, sig3, "busyLabel phase transitions must change thread signature");
 
-  // AssistantView wires ResizeObserver, onScroll, and jump-to-latest control
+  // AssistantView wires ResizeObserver, onScroll, jump-to-latest control, and draft/attachment-safe rollback
   assert.match(assistantViewSrc, /ResizeObserver/);
   assert.match(assistantViewSrc, /onScroll=\{handleThreadScroll\}/);
   assert.match(assistantViewSrc, /assistant-jump-latest/);
+  assert.match(assistantViewSrc, /el\.scrollTop\s*=\s*items\.length\s*\|\|\s*busy\s*\?\s*el\.scrollHeight\s*:\s*0/);
+  assert.match(assistantViewSrc, /composerEditSeqRef\.current === editSeqAfterClear/);
+  assert.match(assistantViewSrc, /attachmentsRef\.current\.length === 0/);
 
-  // 2) Optimistic user send + out-of-order WS/HTTP deduplication + error rollback
+  // 2) Optimistic user send + full concurrency/race matrix (WS/HTTP dedup, baseline IDs, real busy preservation, server switch, delayed GET, clear fence, unconfigured relay)
   const prevServer = settingsStore.get().server;
   const origFetch = globalThis.fetch;
   try {
-    settingsStore.set({ server: "https://pocket.example.com" });
-    assistantStore.set({ items: [], busy: false, busyLabel: null, loaded: true, error: null });
+    settingsStore.set({ server: "https://pocket-a.example.com" });
+    assistantStore.set({ items: [], busy: false, busyLabel: null, ready: true, loaded: true, error: null });
 
     let resolveFetch!: (res: Response) => void;
     globalThis.fetch = (() =>
@@ -240,14 +244,13 @@ test("BUG-ASSISTANT-REALTIME-SCROLL-01: optimistic send deduplicates cleanly, cl
       })) as typeof fetch;
 
     const sendPromise = sendToAssistant("实时测试消息");
-    // Synchronously visible BEFORE HTTP returns
     const duringFlight = assistantStore.get();
     assert.equal(duringFlight.items.length, 1);
     assert.equal(duringFlight.items[0]!.role, "user");
     assert.equal(duringFlight.items[0]!.text, "实时测试消息");
     assert.equal(duringFlight.busy, true);
 
-    // Simulate WS assistant_item arriving BEFORE HTTP POST resolves
+    // WS echo arrives BEFORE HTTP POST resolves -> in-place dedup
     const canonical: AssistantItem = { id: "u-server-1", ts: Date.now() + 5, role: "user", text: "实时测试消息", via: "text" };
     onAssistantFrame({ type: "assistant_item", item: canonical });
     assert.equal(assistantStore.get().items.length, 1, "WS echo must replace optimistic bubble without duplicating");
@@ -263,7 +266,7 @@ test("BUG-ASSISTANT-REALTIME-SCROLL-01: optimistic send deduplicates cleanly, cl
     assert.equal(assistantStore.get().items.length, 1, "HTTP response must not duplicate already-reconciled item");
 
     // applyAssistantState with busy:false must clear stale busyLabel
-    assistantStore.set({ busy: true, busyLabel: "在整理" });
+    onAssistantFrame({ type: "assistant_busy", busy: true, label: "在整理" });
     const snapshot: AssistantState = {
       items: [canonical],
       busy: false,
@@ -277,15 +280,135 @@ test("BUG-ASSISTANT-REALTIME-SCROLL-01: optimistic send deduplicates cleanly, cl
     assert.equal(assistantStore.get().busy, false);
     assert.equal(assistantStore.get().busyLabel, null);
 
-    // Failed send must roll back optimistic bubble and clear busy state
+    // Race A: WS confirms new user item + real busy="在查 3 项", then HTTP POST fails -> must NOT throw, remove item, or clear busy
+    let rejectLostPost!: (err: Error) => void;
+    globalThis.fetch = (() =>
+      new Promise<Response>((_, reject) => {
+        rejectLostPost = reject;
+      })) as typeof fetch;
+    const lostPostPromise = sendToAssistant("丢包测试");
+    const wsConfirmed: AssistantItem = { id: "u-server-2", ts: Date.now() + 10, role: "user", text: "丢包测试", via: "text" };
+    onAssistantFrame({ type: "assistant_item", item: wsConfirmed });
+    onAssistantFrame({ type: "assistant_busy", busy: true, label: "在查 3 项" });
+    rejectLostPost(new Error("connection reset"));
+    await lostPostPromise; // resolves cleanly because WS already confirmed delivery
+    assert.equal(assistantStore.get().items.some((x) => x.id === "u-server-2"), true);
+    assert.equal(assistantStore.get().busy, true);
+    assert.equal(assistantStore.get().busyLabel, "在查 3 项");
+
+    // Race B: Unrelated failed POST while server is already busy="在查 3 项" must preserve prior real busy
     globalThis.fetch = (async () =>
-      new Response(JSON.stringify({ error: { message: "network fail" } }), {
-        status: 500,
+      new Response(JSON.stringify({ error: { message: "503 unavailable" } }), {
+        status: 503,
         headers: { "content-type": "application/json" },
       })) as typeof fetch;
-    await assert.rejects(() => sendToAssistant("失败回滚消息"), /network fail/);
-    assert.equal(assistantStore.get().items.some((x) => x.text === "失败回滚消息"), false);
+    await assert.rejects(() => sendToAssistant("无关失败消息"), /503 unavailable/);
+    assert.equal(assistantStore.get().items.some((x) => x.text === "无关失败消息"), false);
+    assert.equal(assistantStore.get().busy, true, "unrelated 503 must not kill real server busy");
+    assert.equal(assistantStore.get().busyLabel, "在查 3 项");
+    onAssistantFrame({ type: "assistant_busy", busy: false });
     assert.equal(assistantStore.get().busy, false);
+
+    // Race C: Older identical user text in GET must NOT erase new pending identical send (baselineUserIds invariant)
+    let resolveDupSend!: (res: Response) => void;
+    globalThis.fetch = (() =>
+      new Promise<Response>((resolve) => {
+        resolveDupSend = resolve;
+      })) as typeof fetch;
+    const dupPromise = sendToAssistant("实时测试消息");
+    assert.equal(assistantStore.get().items.filter((x) => x.text === "实时测试消息").length, 2);
+    applyAssistantState({ ...snapshot, items: [canonical, wsConfirmed], busy: false });
+    assert.equal(
+      assistantStore.get().items.filter((x) => x.text === "实时测试消息").length,
+      2,
+      "GET with only older identical user text must preserve new pending optimistic bubble",
+    );
+    const canonicalDup: AssistantItem = { id: "u-server-3", ts: Date.now() + 20, role: "user", text: "实时测试消息", via: "text" };
+    resolveDupSend(new Response(JSON.stringify({ item: canonicalDup }), { status: 200 }));
+    await dupPromise;
+    assert.equal(assistantStore.get().items.some((x) => x.id === "u-server-3"), true);
+
+    // Race D: Delayed GET started BEFORE live WS/POST turn must NOT overwrite newer live items or busy
+    let resolveSlowGet!: (res: Response) => void;
+    globalThis.fetch = ((url: string | URL) => {
+      if (String(url).endsWith("/v1/assistant")) {
+        return new Promise<Response>((resolve) => {
+          resolveSlowGet = resolve;
+        });
+      }
+      return Promise.resolve(new Response(JSON.stringify({ ok: true }), { status: 200 }));
+    }) as typeof fetch;
+    const slowGetPromise = loadAssistant({ force: true });
+    const newerWsItem: AssistantItem = { id: "a-live-9", ts: Date.now() + 30, role: "assistant", text: "最新实时回复" };
+    onAssistantFrame({ type: "assistant_item", item: newerWsItem });
+    onAssistantFrame({ type: "assistant_busy", busy: true, label: "在汇总" });
+    resolveSlowGet(
+      new Response(JSON.stringify({ ...snapshot, items: [canonical], busy: false }), {
+        status: 200,
+        headers: { "content-type": "application/json" },
+      }),
+    );
+    await slowGetPromise;
+    assert.equal(assistantStore.get().items.some((x) => x.id === "a-live-9"), true, "stale GET must not erase newer WS item");
+    assert.equal(assistantStore.get().busy, true, "stale GET must not clear newer WS busy");
+    assert.equal(assistantStore.get().busyLabel, "在汇总");
+
+    // Race E: Late POST response after clearAssistantThread must NOT resurrect cleared bubble
+    let resolveStalePost!: (res: Response) => void;
+    globalThis.fetch = ((url: string | URL, init?: RequestInit) => {
+      if (String(url).includes("/v1/assistant/thread") && init?.method === "DELETE") {
+        return Promise.resolve(new Response(JSON.stringify({ ok: true }), { status: 200 }));
+      }
+      return new Promise<Response>((resolve) => {
+        resolveStalePost = resolve;
+      });
+    }) as typeof fetch;
+    const staleSend = sendToAssistant("清空前发出的消息");
+    await clearAssistantThread();
+    assert.equal(assistantStore.get().items.length, 0);
+    assert.equal(assistantStore.get().busy, false);
+    resolveStalePost(
+      new Response(
+        JSON.stringify({ item: { id: "u-stale-99", ts: Date.now(), role: "user", text: "清空前发出的消息", via: "text" } }),
+        { status: 200, headers: { "content-type": "application/json" } },
+      ),
+    );
+    await staleSend;
+    assert.equal(assistantStore.get().items.length, 0, "late POST echo after clearAssistantThread must not resurrect cleared bubble");
+
+    // Race F: Switching server A -> B isolates pending send A and discards late reply from A
+    let resolveServerASend!: (res: Response) => void;
+    globalThis.fetch = (() =>
+      new Promise<Response>((resolve) => {
+        resolveServerASend = resolve;
+      })) as typeof fetch;
+    const serverASend = sendToAssistant("来自服务器A的消息");
+    assert.equal(assistantStore.get().items.length, 1);
+    settingsStore.set({ server: "https://pocket-b.example.com" });
+    assert.equal(assistantStore.get().items.length, 0, "switching server must clear pending optimistic sends from server A");
+    assert.equal(assistantStore.get().busy, false);
+    resolveServerASend(
+      new Response(
+        JSON.stringify({ item: { id: "u-srv-a", ts: Date.now(), role: "user", text: "来自服务器A的消息", via: "text" } }),
+        { status: 200, headers: { "content-type": "application/json" } },
+      ),
+    );
+    await serverASend;
+    assert.equal(assistantStore.get().items.length, 0, "late reply from server A must never leak into server B");
+
+    // Race G: Unconfigured relay (ready=false) emitting assistant error clears optimistic busy cleanly
+    assistantStore.set({ items: [], busy: false, busyLabel: null, ready: false, loaded: true, error: null });
+    globalThis.fetch = (async () =>
+      new Response(
+        JSON.stringify({ item: { id: "u-unconf-1", ts: Date.now(), role: "user", text: "未配置测试", via: "text" } }),
+        { status: 200, headers: { "content-type": "application/json" } },
+      )) as typeof fetch;
+    await sendToAssistant("未配置测试");
+    onAssistantFrame({
+      type: "assistant_item",
+      item: { id: "a-unconf-err", ts: Date.now() + 1, role: "assistant", text: "还没接上模型", error: true },
+    });
+    assert.equal(assistantStore.get().busy, false, "unconfigured relay must not leave busy stuck true");
     assert.equal(assistantStore.get().busyLabel, null);
   } finally {
     globalThis.fetch = origFetch;
