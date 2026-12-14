@@ -6,6 +6,8 @@ import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { listFiles, readFileSlice, resolveInside } from "../src/files.ts";
 import { PortalManager } from "../src/portal/index.ts";
+import { CdpSession } from "../src/portal/cdpBrowser.ts";
+import { WebSocketServer } from "ws";
 
 const HOSTD_ROOT = resolve(import.meta.dirname, "..");
 
@@ -553,12 +555,16 @@ test("BUG-HOSTD-PORTAL-FIVE-STALE-EDGE-GUARDS-01: OpenCU A->B window switch, And
     assert.equal(pendingCaps.length, beforeCaps, "delayed input resolving after unsubscribe must trigger 0 captures");
   });
 
-  await t.test("5) EGO pending capture re-requests higher quality q90 over pending q54 and drops stale q54 result", async (st) => {
+  await t.test("5) EGO serialized queue respects real egoPage.ts single-flight contract: q90 waits for q54 without tearing down reader, drops q54, then captures q90", async (st) => {
     st.mock.timers.enable({ apis: ["Date", "setTimeout", "setInterval"], now: start });
     const pm = Object.create(PortalManager.prototype) as PortalManager;
     const requestedQualities: number[] = [];
     const pendingReads: Array<(val: unknown) => void> = [];
     const frames: Array<[string, number]> = [];
+    let inFlightCount = 0;
+    let maxConcurrent = 0;
+    let stops = 0;
+    let closed = false;
     const item: Record<string, unknown> = {
       id: "p-ego",
       agentKey: "h/hc:a",
@@ -590,16 +596,33 @@ test("BUG-HOSTD-PORTAL-FIVE-STALE-EDGE-GUARDS-01: OpenCU A->B window switch, And
       deps: {
         onPortalEvent() {},
         openEgoPage: () => ({
-          stop() {},
+          stop() {
+            stops += 1;
+            closed = true;
+          },
+          get closed() {
+            return closed;
+          },
           read: (q: number) => {
+            // Mirrors real egoPage.ts:190 single-flight contract: competing read returns null immediately!
+            if (closed || inFlightCount > 0) return Promise.resolve(null);
+            inFlightCount += 1;
+            maxConcurrent = Math.max(maxConcurrent, inFlightCount);
             requestedQualities.push(q);
-            return new Promise((resolve) => pendingReads.push(resolve));
+            return new Promise((resolve) =>
+              pendingReads.push((val) => {
+                inFlightCount -= 1;
+                resolve(val);
+              }),
+            );
           },
         }),
       },
       ensureWindowDeltaWatcher() {},
       attachBrowserToWatcher() {},
-      stopEgoPage() {},
+      stopEgoPage() {
+        stops += 1;
+      },
     });
 
     const off = pm.subscribe(
@@ -613,23 +636,299 @@ test("BUG-HOSTD-PORTAL-FIVE-STALE-EDGE-GUARDS-01: OpenCU A->B window switch, And
     await flushMicrotasks();
     assert.deepEqual(requestedQualities, [54]);
 
-    // Reconfigure to quality 90 while q54 read is still pending
+    // Reconfigure to quality 90 while q54 read is still pending — MUST serialize (no concurrent read!)
     await pm.sendInput("p-ego", { type: "config", quality: 90 }, "s");
     await flushMicrotasks();
-    assert.deepEqual(requestedQualities, [54, 90], "EGO page preview must issue a fresh q90 read instead of reusing stale q54 promise");
+    assert.deepEqual(requestedQualities, [54], "must not fire a competing concurrent read() against real egoPage.ts");
+    assert.equal(stops, 0, "must never tear down healthy egoPage reader");
 
-    // Stale q54 read resolves first -> MUST be dropped without mutating item.width or emitting frame
+    // Stale q54 read settles -> MUST be dropped cleanly AND immediately trigger serialized q90 read
     pendingReads[0]!({ width: 1280, height: 720, data: "old-q54" });
     await flushMicrotasks();
-    assert.equal(item.width, undefined);
-    assert.deepEqual(frames, []);
+    assert.equal(item.width, undefined, "superseded q54 must not mutate item.width");
+    assert.deepEqual(frames, [], "superseded q54 must not be emitted");
+    assert.deepEqual(requestedQualities, [54, 90], "serialized follow-up q90 read must launch right after q54 settles");
+    assert.equal(maxConcurrent, 1, "real egoPage reader must never observe >1 concurrent read");
+    assert.equal(stops, 0);
 
-    // Fresh q90 read resolves -> updates item.width and delivers frame
+    // Fresh q90 read resolves -> updates item.width and delivers crisp q90 frame
     pendingReads[1]!({ width: 1600, height: 900, data: "new-q90" });
     await flushMicrotasks();
     off();
     assert.equal(item.width, 1600);
     assert.deepEqual(frames, [["s", 1600]]);
+  });
+
+  await t.test("5b) EGO concurrent Q54 + Q90 viewers share serialized highest quality continuously with 0 open/stop churn and 0 starvation", async (st) => {
+    st.mock.timers.enable({ apis: ["Date", "setTimeout", "setInterval"], now: start });
+    const pm = Object.create(PortalManager.prototype) as PortalManager;
+    const requestedQualities: number[] = [];
+    const pendingReads: Array<(val: unknown) => void> = [];
+    const framesA: number[] = [];
+    const framesB: number[] = [];
+    let opens = 0;
+    let stops = 0;
+    let inFlight = 0;
+    let maxConcurrent = 0;
+    const item: Record<string, unknown> = {
+      id: "p-ego-dual",
+      agentKey: "h/hc:a",
+      title: "initial",
+      kind: "window",
+      egoSpace: { pagePreview: true, spaceId: 41, pageLabel: "main", serverName: "srv" },
+    };
+    Object.assign(pm, {
+      items: new Map([["p-ego-dual", item]]),
+      streamWatchers: new Map(),
+      pokeTimers: new Map(),
+      egoPages: new Map(),
+      egoBindings: new Map([
+        [
+          "h/hc:a",
+          {
+            agentKey: "h/hc:a",
+            portalId: "p-ego-dual",
+            taskId: "t1",
+            spaceId: 41,
+            pageLabel: "main",
+            serverName: "srv",
+            updatedAt: start,
+          },
+        ],
+      ]),
+      portalConfigEpochByPortal: new Map(),
+      windowSeq: 0,
+      deps: {
+        onPortalEvent() {},
+        openEgoPage: () => {
+          opens += 1;
+          return {
+            stop() {
+              stops += 1;
+            },
+            closed: false,
+            read: (q: number) => {
+              if (inFlight > 0) return Promise.resolve(null);
+              inFlight += 1;
+              maxConcurrent = Math.max(maxConcurrent, inFlight);
+              requestedQualities.push(q);
+              return new Promise((resolve) =>
+                pendingReads.push((val) => {
+                  inFlight -= 1;
+                  resolve(val);
+                }),
+              );
+            },
+          };
+        },
+      },
+      ensureWindowDeltaWatcher() {},
+      attachBrowserToWatcher() {},
+      stopEgoPage() {
+        stops += 1;
+      },
+    });
+
+    // Viewer A subscribes at Q54; Viewer B joins concurrently at Q90
+    const offA = pm.subscribe(
+      "a",
+      { portalId: "p-ego-dual", fps: 10, quality: 54 },
+      (ev) => {
+        if (ev.kind === "portal_frame") framesA.push(ev.seq);
+      },
+      "a",
+    );
+    await flushMicrotasks();
+    const offB = pm.subscribe(
+      "b",
+      { portalId: "p-ego-dual", fps: 10, quality: 90 },
+      (ev) => {
+        if (ev.kind === "portal_frame") framesB.push(ev.seq);
+      },
+      "b",
+    );
+    await flushMicrotasks();
+    assert.equal(opens, 1);
+    assert.equal(stops, 0);
+    assert.deepEqual(requestedQualities, [54]);
+
+    // Cycle 1: Q54 finishes for live Viewer A -> immediately triggers serialized Q90 for Viewer B
+    pendingReads[0]!({ width: 1280, height: 720, data: "f1" });
+    await flushMicrotasks();
+    assert.equal(framesA.length, 1);
+    assert.deepEqual(requestedQualities, [54, 90]);
+    pendingReads[1]!({ width: 1600, height: 900, data: "f2" });
+    await flushMicrotasks();
+    assert.equal(framesB.length, 1);
+
+    // Cycle 2: Both A and B tick -> share single serialized Q90 read, BOTH get frame f3 with 0 churn!
+    st.mock.timers.tick(100);
+    await flushMicrotasks();
+    assert.deepEqual(requestedQualities, [54, 90, 90]);
+    pendingReads[2]!({ width: 1600, height: 900, data: "f3" });
+    await flushMicrotasks();
+
+    offA();
+    offB();
+    assert.ok(framesA.length >= 2, `Viewer A must keep receiving frames continuously, got ${framesA.length}`);
+    assert.ok(framesB.length >= 2, `Viewer B must keep receiving frames continuously, got ${framesB.length}`);
+    assert.equal(maxConcurrent, 1, "must never call egoPage reader concurrently");
+    assert.equal(opens, 1, "must open egoPage reader exactly once (0 churn)");
+    assert.equal(stops, 1, "only final unsubscribe stops the reader");
+  });
+
+  await t.test("6) Real CdpSession.captureOnce never publishes stale OLD screenshot over newer live screencast, config q90, or replaced viewer", async () => {
+    const startMockCdp = async () => {
+      const captureQueue: Array<{
+        id: number;
+        quality?: number;
+        reply: (data: string) => void;
+      }> = [];
+      let activeWs: import("ws").WebSocket | null = null;
+      const wss = new WebSocketServer({ port: 0, host: "127.0.0.1" });
+      await new Promise<void>((resolve) => wss.once("listening", resolve));
+      const addr = wss.address() as { port: number };
+      wss.on("connection", (ws) => {
+        activeWs = ws;
+        ws.on("message", (raw) => {
+          const msg = JSON.parse(String(raw)) as { id: number; method: string; params?: Record<string, unknown> };
+          if (msg.method === "Page.captureScreenshot") {
+            captureQueue.push({
+              id: msg.id,
+              quality: typeof msg.params?.quality === "number" ? msg.params.quality : undefined,
+              reply: (data: string) => {
+                ws.send(JSON.stringify({ id: msg.id, result: { data } }));
+              },
+            });
+            return;
+          }
+          ws.send(JSON.stringify({ id: msg.id, result: {} }));
+        });
+      });
+      return {
+        wsUrl: `ws://127.0.0.1:${addr.port}`,
+        captureQueue,
+        pushScreencastFrame: (data: string, sessionId = 1) => {
+          activeWs?.send(
+            JSON.stringify({
+              method: "Page.screencastFrame",
+              params: {
+                data,
+                sessionId,
+                metadata: { deviceWidth: 1280, deviceHeight: 720, pageScaleFactor: 1, timestamp: Date.now() / 1000 },
+              },
+            }),
+          );
+        },
+        close: () => new Promise<void>((resolve) => wss.close(() => resolve())),
+      };
+    };
+
+    const waitFor = async (cond: () => boolean, timeoutMs = 2000) => {
+      const end = Date.now() + timeoutMs;
+      while (!cond()) {
+        if (Date.now() > end) throw new Error("waitFor timeout");
+        await new Promise((r) => setTimeout(r, 10));
+      }
+    };
+
+    // Scenario A: live Page.screencastFrame (NEW seq=1) overtakes slow captureOnce (OLD) -> OLD must NOT publish seq=2!
+    {
+      const srv = await startMockCdp();
+      const sess = new CdpSession("ptl-cdp-a", "tgt-a", "https://example.com");
+      try {
+        await sess.connect(srv.wsUrl, { skipInitialNavigate: true });
+        const seen: Array<{ seq: number; data: string }> = [];
+        const off = sess.onFrame((f) => seen.push({ seq: f.seq, data: f.data }));
+        const oldCap = sess.captureOnce(true, 54);
+        await waitFor(() => srv.captureQueue.length === 1);
+        assert.equal(srv.captureQueue[0]!.quality, 54);
+
+        const newB64 = Buffer.from("NEW-LIVE-FRAME").toString("base64");
+        const oldB64 = Buffer.from("OLD-STALE-SHOT").toString("base64");
+        srv.pushScreencastFrame(newB64, 1);
+        await waitFor(() => seen.length === 1);
+        assert.equal(seen[0]!.seq, 1);
+        assert.equal(seen[0]!.data, newB64);
+
+        srv.captureQueue[0]!.reply(oldB64);
+        const res = await oldCap;
+        await new Promise((r) => setTimeout(r, 20));
+        off();
+        assert.equal(seen.length, 1, "stale captureOnce must NEVER emit OLD seq=2 over NEW seq=1");
+        assert.equal(res?.data, newB64);
+        assert.equal(sess.getLatestFrame()?.data, newB64);
+      } finally {
+        sess.close();
+        await srv.close();
+      }
+    }
+
+    // Scenario B: updateScreencastConfig(q90) while q54 captureOnce is in flight -> drops q54, runs q90!
+    {
+      const srv = await startMockCdp();
+      const sess = new CdpSession("ptl-cdp-b", "tgt-b", "https://example.com");
+      try {
+        await sess.connect(srv.wsUrl, { skipInitialNavigate: true });
+        await sess.updateScreencastConfig({ quality: 54, maxWidth: 1280 });
+        const seen: Array<{ seq: number; data: string }> = [];
+        const off = sess.onFrame((f) => seen.push({ seq: f.seq, data: f.data }));
+
+        const cap54 = sess.captureOnce(true);
+        await waitFor(() => srv.captureQueue.length === 1);
+        assert.equal(srv.captureQueue[0]!.quality, 54);
+
+        await sess.updateScreencastConfig({ quality: 90, maxWidth: 1600 });
+        const cap90 = sess.captureOnce(true);
+
+        const old54 = Buffer.from("OLD-Q54").toString("base64");
+        const new90 = Buffer.from("NEW-Q90").toString("base64");
+        srv.captureQueue[0]!.reply(old54);
+        await cap54;
+        await waitFor(() => srv.captureQueue.length === 2);
+        assert.equal(srv.captureQueue[1]!.quality, 90);
+        assert.equal(seen.length, 0, "superseded q54 screenshot must not publish after config changed to q90");
+
+        srv.captureQueue[1]!.reply(new90);
+        const res90 = await cap90;
+        off();
+        assert.equal(res90?.data, new90);
+        assert.deepEqual(
+          seen.map((s) => s.data),
+          [new90],
+        );
+      } finally {
+        sess.close();
+        await srv.close();
+      }
+    }
+
+    // Scenario C: viewer unsubscribe / replacement while captureOnce is in flight -> old screenshot suppressed!
+    {
+      const srv = await startMockCdp();
+      const sess = new CdpSession("ptl-cdp-c", "tgt-c", "https://example.com");
+      try {
+        await sess.connect(srv.wsUrl, { skipInitialNavigate: true });
+        const seenOld: string[] = [];
+        const seenNew: string[] = [];
+        const offOld = sess.onFrame((f) => seenOld.push(f.data));
+        const capOld = sess.captureOnce(true, 54);
+        await waitFor(() => srv.captureQueue.length === 1);
+
+        offOld();
+        const offNew = sess.onFrame((f) => seenNew.push(f.data));
+        srv.captureQueue[0]!.reply(Buffer.from("OLD-VIEWER-SHOT").toString("base64"));
+        await capOld;
+        await new Promise((r) => setTimeout(r, 20));
+        offNew();
+        assert.deepEqual(seenOld, []);
+        assert.deepEqual(seenNew, [], "stale screenshot from prior viewer session must not publish to replacement viewer");
+        assert.equal(sess.getLatestFrame(), null);
+      } finally {
+        sess.close();
+        await srv.close();
+      }
+    }
   });
 });
 

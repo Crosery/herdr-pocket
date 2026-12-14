@@ -276,9 +276,11 @@ export class PortalManager {
     string,
     {
       reader: EgoPageReader;
-      pending?: Promise<PortalFramePayload | null>;
-      pendingQuality?: number;
-      pendingGen?: number;
+      inFlight?: Promise<PortalFramePayload | null>;
+      inFlightQuality?: number;
+      inFlightCallers?: Set<() => boolean>;
+      desiredQuality?: number;
+      desiredGen: number;
     }
   >();
   private egoBindings = new Map<string, AgentEgoSpaceBinding>();
@@ -1394,48 +1396,105 @@ export class PortalManager {
     if (!space?.pagePreview || !binding?.taskId || binding.portalId !== id || space.spaceId === undefined ||
         binding.spaceId !== space.spaceId || binding.pageLabel !== space.pageLabel || binding.serverName !== space.serverName) return null;
     if (isStale?.() || this.items.get(id) !== item) return null;
-    let state = this.egoPages.get(id);
-    if (!state || state.reader.closed) {
-      const open = this.deps.openEgoPage ?? openEgoPage;
-      state = { reader: open({spaceId: space.spaceId, taskId: binding.taskId, pageLabel: space.pageLabel, serverName: space.serverName}) };
-      this.egoPages.set(id, state);
+    const requestedQ = Math.max(40, Math.min(92, Math.round(quality)));
+    const callerStale = () => Boolean(isStale?.()) || this.items.get(id) !== item;
+    const resolvePortalQuality = () => {
+      let best = requestedQ;
+      for (const w of this.streamWatchers.values()) {
+        if (w.portalId === id && w.effectiveQuality > best) {
+          best = w.effectiveQuality;
+        }
+      }
+      return Math.max(40, Math.min(92, Math.round(best)));
+    };
+
+    for (let attempt = 0; attempt < 8; attempt += 1) {
+      if (callerStale()) return null;
+      const targetQ = resolvePortalQuality();
+      let state = this.egoPages.get(id);
+      if (!state || state.reader.closed) {
+        const open = this.deps.openEgoPage ?? openEgoPage;
+        state = {
+          reader: open({
+            spaceId: space.spaceId,
+            taskId: binding.taskId,
+            pageLabel: space.pageLabel,
+            serverName: space.serverName,
+          }),
+          desiredGen: 0,
+        };
+        this.egoPages.set(id, state);
+      }
+
+      if (state.inFlight) {
+        // Coalesce onto an active read whenever its quality already satisfies this caller AND no higher
+        // quality upgrade is queued (prevents ping-pong starvation between concurrent Q54 & Q90 viewers).
+        const inFlightQ = state.inFlightQuality ?? 0;
+        if (inFlightQ >= requestedQ && (state.desiredQuality === undefined || state.desiredQuality <= inFlightQ)) {
+          state.inFlightCallers?.add(callerStale);
+          const shared = await state.inFlight;
+          if (this.egoPages.get(id) !== state || callerStale()) return null;
+          return shared;
+        }
+        // Strictly serialize against egoPage.ts single-flight reader: record desired quality and wait
+        // for the current socket read to settle before issuing ONE fresh read at the upgraded quality.
+        state.desiredQuality = Math.max(state.desiredQuality ?? 0, targetQ);
+        state.desiredGen += 1;
+        await state.inFlight.catch(() => null);
+        continue;
+      }
+
+      const current = state;
+      const callers = new Set<() => boolean>([callerStale]);
+      current.inFlightQuality = targetQ;
+      current.desiredQuality = targetQ;
+      current.inFlightCallers = callers;
+
+      const run = current.reader
+        .read(targetQ)
+        .catch(() => null)
+        .then((frame) => {
+          if (this.egoPages.get(id) !== current) return null;
+          const anyLive = [...callers].some((fn) => !fn());
+          if (!frame) {
+            if (!anyLive) return null;
+            this.stopEgoPage(id);
+            this.syncItemStreamError(item, "等待任务页面");
+            return null;
+          }
+          if (!anyLive) return null;
+          this.syncItemStreamError(item, undefined);
+          item.width = frame.width;
+          item.height = frame.height;
+          if (frame.cursor?.at !== item.aiBrowserCursor?.at) {
+            item.aiBrowserCursor = frame.cursor;
+            item.aiBrowserOwnership = "agentWorking";
+            item.updatedAt = Date.now();
+            this.emitEvent("updated", item);
+          }
+          return {
+            portalId: id,
+            seq: ++this.windowSeq,
+            mime: "image/jpeg" as const,
+            data: frame.data,
+            width: frame.width,
+            height: frame.height,
+            at: Date.now(),
+          };
+        })
+        .finally(() => {
+          if (current.inFlight === run) {
+            current.inFlight = undefined;
+            current.inFlightQuality = undefined;
+            current.inFlightCallers = undefined;
+          }
+        });
+      current.inFlight = run;
+      const res = await run;
+      if (callerStale()) return null;
+      return res;
     }
-    if (state.pending && state.pendingQuality === quality) {
-      const shared = await state.pending;
-      if (isStale?.() || this.items.get(id) !== item) return null;
-      return shared;
-    }
-    const current = state;
-    const reqGen = (current.pendingGen ?? 0) + 1;
-    current.pendingGen = reqGen;
-    current.pendingQuality = quality;
-    const pendingPromise = current.reader.read(quality).catch(() => null).then(frame => {
-      if (this.egoPages.get(id) !== current) return null;
-      const superseded = current.pendingGen !== reqGen;
-      if (!superseded) {
-        current.pending = undefined;
-        current.pendingQuality = undefined;
-      }
-      if (superseded || isStale?.() || this.items.get(id) !== item) return null;
-      if (!frame) {
-        this.stopEgoPage(id);
-        this.syncItemStreamError(item, "等待任务页面");
-        return null;
-      }
-      this.syncItemStreamError(item, undefined);
-      item.width = frame.width;
-      item.height = frame.height;
-      if (frame.cursor?.at !== item.aiBrowserCursor?.at) {
-        item.aiBrowserCursor = frame.cursor;
-        item.aiBrowserOwnership = "agentWorking";
-        item.updatedAt = Date.now();
-        this.emitEvent("updated", item);
-      }
-      return {portalId:id, seq:++this.windowSeq, mime:"image/jpeg" as const, data:frame.data,
-        width:frame.width, height:frame.height, at:Date.now()};
-    });
-    current.pending = pendingPromise;
-    return pendingPromise;
+    return null;
   }
 
   async captureFrame(
