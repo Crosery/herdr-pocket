@@ -1,6 +1,8 @@
 import { useSyncExternalStore } from "react";
 import {
   TASK_SCHEDULED_TIME_RE,
+  isValidCalendarDateKey,
+  resolveCalendarWallClockToEpochMs,
   WORKSPACE_PATH, WorkspaceReplica, createDemoWorkspace,
   type Agent, type AssistantSourceItem, type WorkspaceState, type WorkspaceTask, type WorkspaceWrite,
   type WorkspaceReceipt, type WorkspacePage, type TaskPriority, type TaskStatus, type TaskSource,
@@ -466,18 +468,19 @@ export function ensureDemoTaskSeedIfEmpty(): void {
   persistAndEmit(buildDemoSeed());
 }
 
-/** Computes local epoch ms trigger instant from `YYYY-MM-DD` and `HH:MM` (or start of `HH:MM-HH:MM`). */
-export function computeTaskTriggerAt(dateKey: string, scheduledTime?: string): number | undefined {
+/**
+ * Computes UTC epoch ms trigger instant from `YYYY-MM-DD` and `HH:MM` (or start of `HH:MM-HH:MM`)
+ * using the shared protocol wall-clock resolver (rejecting nonexistent dates and DST gaps,
+ * picking the first valid occurrence on fall-back DST overlap).
+ */
+export function computeTaskTriggerAt(
+  dateKey: string,
+  scheduledTime?: string,
+  timeZone?: string,
+): number | undefined {
   if (!dateKey || dateKey === "backlog" || !scheduledTime) return undefined;
-  const trimmed = scheduledTime.trim();
-  if (!TASK_SCHEDULED_TIME_RE.test(trimmed)) return undefined;
-  const [y, m, d] = dateKey.split("-").map(Number);
-  const startPart = trimmed.split("-")[0] ?? "";
-  const [hh, mm] = startPart.split(":").map(Number);
-  if (!y || !m || !d || !Number.isFinite(hh) || !Number.isFinite(mm)) return undefined;
-  const dt = new Date(y, m - 1, d, hh, mm, 0, 0);
-  const ts = dt.getTime();
-  return Number.isSafeInteger(ts) ? ts : undefined;
+  const resolved = resolveCalendarWallClockToEpochMs(dateKey, scheduledTime, timeZone);
+  return resolved === null ? undefined : resolved;
 }
 
 export function createTaskCard(input: {
@@ -499,13 +502,29 @@ export function createTaskCard(input: {
   trace?: TaskExecutionTrace;
 }): TaskCard {
   const now = Date.now();
-  const dateKey = input.dateKey || formatDateKey(now);
+  const rawDateKey = input.dateKey?.trim();
+  const dateKey =
+    !rawDateKey
+      ? formatDateKey(now)
+      : rawDateKey === "backlog" || isValidCalendarDateKey(rawDateKey)
+        ? rawDateKey
+        : formatDateKey(now);
   const rawSched = input.scheduledTime?.trim();
-  const scheduledTime = rawSched && TASK_SCHEDULED_TIME_RE.test(rawSched) ? rawSched : undefined;
-  const triggerAt =
+  const validFormatSched = rawSched && TASK_SCHEDULED_TIME_RE.test(rawSched) ? rawSched : undefined;
+  const explicitTriggerAt =
     typeof input.triggerAt === "number" && Number.isSafeInteger(input.triggerAt) && input.triggerAt > 0
       ? input.triggerAt
-      : computeTaskTriggerAt(dateKey, scheduledTime);
+      : undefined;
+  const computedTriggerAt =
+    explicitTriggerAt === undefined && validFormatSched
+      ? computeTaskTriggerAt(dateKey, validFormatSched)
+      : undefined;
+  // Reject nonexistent wall-clock times (e.g. DST spring-forward gap) unless an explicit ISO triggerAt was supplied.
+  const scheduledTime =
+    validFormatSched && (dateKey === "backlog" || explicitTriggerAt !== undefined || computedTriggerAt !== undefined)
+      ? validFormatSched
+      : undefined;
+  const triggerAt = explicitTriggerAt ?? computedTriggerAt;
   const triggerAssistant =
     typeof input.triggerAssistant === "boolean"
       ? input.triggerAssistant
@@ -540,7 +559,16 @@ export function updateTaskCard(id: string, patch: Partial<Omit<TaskCard, "id" | 
   const tasks = state.tasks.map((t) => {
     if (t.id !== id) return t;
     const next: TaskCard = { ...t, ...patch, updatedAt: Date.now() };
-    const schedTouched = Object.hasOwn(patch, "dateKey") || Object.hasOwn(patch, "scheduledTime");
+    if (Object.hasOwn(patch, "dateKey")) {
+      const candidate = patch.dateKey?.trim() || "backlog";
+      if (candidate !== "backlog" && !isValidCalendarDateKey(candidate)) {
+        next.dateKey = t.dateKey;
+      } else {
+        next.dateKey = candidate;
+      }
+    }
+    const dateActuallyChanged = next.dateKey !== t.dateKey;
+    const schedTouched = dateActuallyChanged || Object.hasOwn(patch, "scheduledTime");
     if (Object.hasOwn(patch, "scheduledTime")) {
       const s = patch.scheduledTime?.trim();
       if (s && TASK_SCHEDULED_TIME_RE.test(s)) next.scheduledTime = s;
@@ -549,7 +577,15 @@ export function updateTaskCard(id: string, patch: Partial<Omit<TaskCard, "id" | 
     if (schedTouched && !Object.hasOwn(patch, "triggerAt")) {
       const recomputed = computeTaskTriggerAt(next.dateKey, next.scheduledTime);
       if (recomputed !== undefined) next.triggerAt = recomputed;
-      else delete next.triggerAt;
+      else {
+        delete next.triggerAt;
+        if (next.dateKey !== "backlog" && next.scheduledTime) {
+          // Nonexistent wall-clock time (e.g. DST gap): revert invalid schedule instead of shifting silently.
+          if (t.scheduledTime) next.scheduledTime = t.scheduledTime;
+          else delete next.scheduledTime;
+          if (t.triggerAt !== undefined) next.triggerAt = t.triggerAt;
+        }
+      }
     }
     if (next.triggerAt !== undefined && next.lastTriggeredAt !== undefined && next.triggerAt > next.lastTriggeredAt) {
       delete next.lastTriggeredAt;

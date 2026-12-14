@@ -18,11 +18,12 @@ import {
   Target,
   Trash2,
 } from "lucide-react";
-import { TASK_SCHEDULED_TIME_RE, type Agent } from "@herdr-pocket/protocol";
+import { TASK_SCHEDULED_TIME_RE, isValidCalendarDateKey, type Agent } from "@herdr-pocket/protocol";
 import {
   assignAndDispatchTaskViaHrp,
   buildCalendarDayKeys,
   buildMonthGridDays,
+  computeTaskTriggerAt,
   createTaskCard,
   deleteTaskCard,
   ensureDemoTaskSeedIfEmpty,
@@ -299,9 +300,18 @@ export const TaskBoardView = memo(function TaskBoardView() {
   const handleSubmitCreate = async () => {
     const title = newTitle.trim();
     if (!title) return;
+    const targetDateKey = (newDateKey || selectedDateKey || todayKey).trim();
+    if (targetDateKey !== "backlog" && !isValidCalendarDateKey(targetDateKey)) {
+      toast("排期日期无效，请填写合法的 YYYY-MM-DD 或 backlog", true);
+      return;
+    }
     const rawSched = newScheduledTime.trim();
     if (rawSched && !TASK_SCHEDULED_TIME_RE.test(rawSched)) {
       toast("触发时段格式应为 HH:MM 或 HH:MM-HH:MM，如 09:30 或 14:00-15:00", true);
+      return;
+    }
+    if (rawSched && targetDateKey !== "backlog" && computeTaskTriggerAt(targetDateKey, rawSched) === undefined) {
+      toast("该时段在当前时区不存在（如夏令时跳变空窗），请调整时间", true);
       return;
     }
     const assignedAgent = newAssigneeKey ? agentByKey.get(newAssigneeKey) : undefined;
@@ -309,7 +319,7 @@ export const TaskBoardView = memo(function TaskBoardView() {
       title,
       goal: newGoal,
       notes: newNotes,
-      dateKey: newDateKey || selectedDateKey || todayKey,
+      dateKey: targetDateKey,
       ...(rawSched ? { scheduledTime: rawSched } : {}),
       triggerAssistant: newTriggerAssistant || Boolean(rawSched),
       priority: newPriority,

@@ -30,6 +30,131 @@ export interface TaskExecutionTrace {
 /** Validated wall-clock time or range on a calendar day (`HH:MM` or `HH:MM-HH:MM`). */
 export const TASK_SCHEDULED_TIME_RE = /^(?:[01]\d|2[0-3]):[0-5]\d(?:-(?:[01]\d|2[0-3]):[0-5]\d)?$/;
 
+/** Strict calendar date validation: rejects nonexistent dates such as `2026-02-30` or `2025-02-29`. */
+export function isValidCalendarDateKey(dateKey: string): boolean {
+  const m = /^(\d{4})-(\d{2})-(\d{2})$/.exec(dateKey.trim());
+  if (!m) return false;
+  const y = Number(m[1]);
+  const mo = Number(m[2]);
+  const d = Number(m[3]);
+  const utc = Date.UTC(y, mo - 1, d, 0, 0, 0, 0);
+  if (!Number.isFinite(utc)) return false;
+  const check = new Date(utc);
+  return check.getUTCFullYear() === y && check.getUTCMonth() === mo - 1 && check.getUTCDate() === d;
+}
+
+const wallClockFormatters = new Map<string, Intl.DateTimeFormat>();
+
+function getWallClockFormatter(timeZone: string): Intl.DateTimeFormat | null {
+  let fmt = wallClockFormatters.get(timeZone);
+  if (fmt) return fmt;
+  try {
+    fmt = new Intl.DateTimeFormat("en-US", {
+      timeZone,
+      year: "numeric",
+      month: "2-digit",
+      day: "2-digit",
+      hour: "2-digit",
+      minute: "2-digit",
+      hourCycle: "h23",
+    });
+    wallClockFormatters.set(timeZone, fmt);
+    return fmt;
+  } catch {
+    return null;
+  }
+}
+
+function readZonedWallParts(
+  ts: number,
+  fmt: Intl.DateTimeFormat,
+): { year: number; month: number; day: number; hour: number; minute: number } {
+  let year = 0;
+  let month = 0;
+  let day = 0;
+  let hour = 0;
+  let minute = 0;
+  for (const p of fmt.formatToParts(ts)) {
+    if (p.type === "year") year = Number(p.value);
+    else if (p.type === "month") month = Number(p.value);
+    else if (p.type === "day") day = Number(p.value);
+    else if (p.type === "hour") hour = Number(p.value) % 24;
+    else if (p.type === "minute") minute = Number(p.value);
+  }
+  return { year, month, day, hour, minute };
+}
+
+/**
+ * Shared single-source-of-truth wall-clock resolver for Relay and Desktop.
+ *
+ * Converts a validated calendar `dateKey` (`YYYY-MM-DD`) and `scheduledTime` (`HH:MM` or start of
+ * `HH:MM-HH:MM`) in `timeZone` into an exact UTC epoch ms timestamp:
+ * - Rejects invalid/nonexistent calendar dates (`2026-02-30`, `2025-02-29`) -> `null`.
+ * - Rejects nonexistent spring-forward DST gap times (e.g. `America/New_York 2026-03-08 02:30`) -> `null`.
+ * - Deterministically picks the FIRST (earliest) valid instant for fall-back DST overlaps
+ *   (e.g. `Europe/Berlin 2026-10-25 02:30`, `Australia/Lord_Howe 2026-04-05 01:45`).
+ */
+export function resolveCalendarWallClockToEpochMs(
+  dateKey: string,
+  scheduledTime: string,
+  timeZone: string = Intl.DateTimeFormat().resolvedOptions().timeZone,
+): number | null {
+  const cleanDate = dateKey.trim();
+  if (!isValidCalendarDateKey(cleanDate)) return null;
+  const tm = /^([01]\d|2[0-3]):([0-5]\d)(?:-(?:[01]\d|2[0-3]):[0-5]\d)?$/.exec(scheduledTime.trim());
+  if (!tm) return null;
+  const fmt = getWallClockFormatter(timeZone);
+  if (!fmt) return null;
+
+  const [y, mo, d] = cleanDate.split("-").map(Number) as [number, number, number];
+  const hh = Number(tm[1]);
+  const mm = Number(tm[2]);
+  const targetUtc = Date.UTC(y, mo - 1, d, hh, mm, 0, 0);
+  if (!Number.isFinite(targetUtc)) return null;
+
+  const offsetAt = (probeTs: number): number => {
+    const p = readZonedWallParts(probeTs, fmt);
+    const asUtc = Date.UTC(p.year, p.month - 1, p.day, p.hour, p.minute, 0, 0);
+    return asUtc - Math.floor(probeTs / 60_000) * 60_000;
+  };
+
+  // Probe across a wide ±18h bracket to discover every UTC offset active around the target date
+  // (covers 30-min, 45-min, 60-min, and 120-min DST transitions in either direction).
+  const HOUR_MS = 3_600_000;
+  const probeOffsets = new Set<number>();
+  for (const deltaHours of [-18, -3, 0, 3, 18]) {
+    probeOffsets.add(offsetAt(targetUtc + deltaHours * HOUR_MS));
+  }
+  // One refinement pass from the first-pass candidates ensures transitions right on the boundary are captured.
+  for (const off of [...probeOffsets]) {
+    const cand = targetUtc - off;
+    probeOffsets.add(offsetAt(cand));
+    probeOffsets.add(offsetAt(cand - HOUR_MS));
+    probeOffsets.add(offsetAt(cand + HOUR_MS));
+  }
+
+  const exactMatches: number[] = [];
+  const seenCand = new Set<number>();
+  for (const off of probeOffsets) {
+    const cand = targetUtc - off;
+    if (!Number.isSafeInteger(cand) || seenCand.has(cand)) continue;
+    seenCand.add(cand);
+    const actual = readZonedWallParts(cand, fmt);
+    if (
+      actual.year === y &&
+      actual.month === mo &&
+      actual.day === d &&
+      actual.hour === hh &&
+      actual.minute === mm
+    ) {
+      exactMatches.push(cand);
+    }
+  }
+  if (exactMatches.length === 0) return null;
+  exactMatches.sort((a, b) => a - b);
+  return exactMatches[0]!;
+}
+
 export interface WorkspaceTask {
   id: string;
   title: string;

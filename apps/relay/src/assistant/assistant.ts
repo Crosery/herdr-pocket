@@ -14,6 +14,7 @@ import { randomUUID } from "node:crypto";
 import {
   HERDR_COMMANDS,
   TASK_SCHEDULED_TIME_RE,
+  isValidCalendarDateKey,
   noticeIdentity,
   type Agent,
   type AgentStatus,
@@ -1582,10 +1583,10 @@ export class Assistant {
             ? "backlog"
             : rawDate === "today" || !rawDate
               ? zonedDateKey(now)
-              : /^\d{4}-\d{2}-\d{2}$/.test(rawDate)
+              : isValidCalendarDateKey(rawDate)
                 ? rawDate
                 : (() => {
-                    throw new Error("date_key 需要是 YYYY-MM-DD、today 或 backlog");
+                    throw new Error("date_key 需要是合法的 YYYY-MM-DD 日期、today 或 backlog");
                   })();
         const rawSched = typeof input.scheduled_time === "string" ? input.scheduled_time.trim() : "";
         if (rawSched && !TASK_SCHEDULED_TIME_RE.test(rawSched)) {
@@ -1601,7 +1602,11 @@ export class Assistant {
           }
           triggerAt = Math.round(parsed);
         } else if (rawSched && dateKey !== "backlog") {
-          triggerAt = zonedDateTimeToEpochMs(dateKey, rawSched) ?? undefined;
+          const resolved = zonedDateTimeToEpochMs(dateKey, rawSched);
+          if (resolved === null) {
+            throw new Error(`排期时间 ${dateKey} ${rawSched} 在当前时区（${timeZone()}）不存在，请调整时间或传精确 ISO trigger_at`);
+          }
+          triggerAt = resolved;
         }
         const triggerAssistant =
           typeof input.trigger_assistant === "boolean"
@@ -1656,8 +1661,8 @@ export class Assistant {
         if (typeof input.date_key === "string" && input.date_key.trim()) {
           const d = input.date_key.trim();
           const normalized = d === "today" ? zonedDateKey(now) : d;
-          if (normalized !== "backlog" && !/^\d{4}-\d{2}-\d{2}$/.test(normalized)) {
-            throw new Error("date_key 需要是 YYYY-MM-DD、today 或 backlog");
+          if (normalized !== "backlog" && !isValidCalendarDateKey(normalized)) {
+            throw new Error("date_key 需要是合法的 YYYY-MM-DD 日期、today 或 backlog");
           }
           if (normalized !== cur.dateKey) scheduleMoved = true;
           next.dateKey = normalized;
@@ -1687,7 +1692,10 @@ export class Assistant {
         } else if (scheduleMoved) {
           if (next.dateKey !== "backlog" && next.scheduledTime) {
             const computed = zonedDateTimeToEpochMs(next.dateKey, next.scheduledTime);
-            if (computed !== null) next.triggerAt = computed;
+            if (computed === null) {
+              throw new Error(`排期时间 ${next.dateKey} ${next.scheduledTime} 在当前时区（${timeZone()}）不存在，请调整时间或传精确 ISO trigger_at`);
+            }
+            next.triggerAt = computed;
           } else {
             delete next.triggerAt;
           }

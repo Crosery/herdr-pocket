@@ -2,6 +2,7 @@ import { randomUUID } from "node:crypto";
 import type { DatabaseSync } from "node:sqlite";
 import {
   TASK_SCHEDULED_TIME_RE,
+  isValidCalendarDateKey,
   WORKSPACE_LIMITS,
   type WorkspacePage,
   type WorkspaceReceipt,
@@ -46,7 +47,7 @@ function validChange(p: unknown): p is WorkspaceWrite {
       (v.feedKind === undefined || (v.kind === "rss" && v.feedKind === "rss") || (v.kind === "github" && oneOf(v.feedKind, "github-issues github-releases")));
   }
   return only(v, "id title goal notes dateKey scheduledTime triggerAt triggerAssistant lastTriggeredAt status priority assigneeAgentKey assigneeLabel spaceKey source sourceRef sourceUrl dispatchedAt createdAt updatedAt trace") &&
-    text(v.title) && text(v.dateKey) && /^(?:backlog|\d{4}-\d{2}-\d{2})$/.test(v.dateKey) &&
+    text(v.title) && text(v.dateKey) && (v.dateKey === "backlog" || isValidCalendarDateKey(v.dateKey)) &&
     (v.scheduledTime === undefined || (text(v.scheduledTime) && (v.scheduledTime === "" || TASK_SCHEDULED_TIME_RE.test(v.scheduledTime)))) &&
     (v.triggerAt === undefined || timestamp(v.triggerAt)) &&
     (v.triggerAssistant === undefined || typeof v.triggerAssistant === "boolean") &&

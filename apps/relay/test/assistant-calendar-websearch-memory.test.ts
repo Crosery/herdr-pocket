@@ -55,10 +55,41 @@ describe("Track B Relay: Personal Memory, Dynamic Calendar CRUD, Scheduled Wake,
     // Summer DST in New York (-04:00)
     const dstTask: WorkspaceTask = { ...taskSh, dateKey: "2026-07-14", scheduledTime: "09:30" };
     assert.equal(resolveScheduledTaskDueAt(dstTask, "America/New_York"), Date.parse("2026-07-14T09:30:00-04:00"));
-    // Explicit triggerAt wins
-    assert.equal(resolveScheduledTaskDueAt({ ...taskSh, triggerAt: 1_790_000_000_000 }, "Asia/Shanghai"), 1_790_000_000_000);
+    // Explicit triggerAt wins (including explicit 2nd occurrence of a DST overlap)
+    const berlinSecond = Date.parse("2026-10-25T02:30:00+01:00");
+    assert.equal(
+      resolveScheduledTaskDueAt({ ...taskSh, dateKey: "2026-10-25", scheduledTime: "02:30", triggerAt: berlinSecond }, "Europe/Berlin"),
+      berlinSecond,
+    );
+    // Without explicit triggerAt, DST overlap deterministically chooses FIRST instant across Berlin & Lord Howe
+    assert.equal(
+      resolveScheduledTaskDueAt({ ...taskSh, dateKey: "2026-10-25", scheduledTime: "02:30" }, "Europe/Berlin"),
+      Date.parse("2026-10-25T02:30:00+02:00"),
+    );
+    assert.equal(
+      resolveScheduledTaskDueAt({ ...taskSh, dateKey: "2026-04-05", scheduledTime: "01:45" }, "Australia/Lord_Howe"),
+      Date.parse("2026-04-05T01:45:00+11:00"),
+    );
+    // Spring-forward nonexistent gap and invalid calendar date return null
+    assert.equal(
+      resolveScheduledTaskDueAt({ ...taskSh, dateKey: "2026-03-08", scheduledTime: "02:30" }, "America/New_York"),
+      null,
+    );
+    assert.equal(
+      resolveScheduledTaskDueAt({ ...taskSh, dateKey: "2026-02-30", scheduledTime: "09:00" }, "Asia/Shanghai"),
+      null,
+    );
     // Backlog without triggerAt returns null
     assert.equal(resolveScheduledTaskDueAt({ ...taskSh, dateKey: "backlog", scheduledTime: undefined }, "Asia/Shanghai"), null);
+
+    // WorkspaceStore rejects nonexistent calendar dates (2026-02-30)
+    const { store, sealer } = makeTempStore();
+    try {
+      const ws = store.workspace(sealer);
+      assert.throws(() => ws.upsertTask({ ...taskSh, dateKey: "2026-02-30" }), /无效的日历任务数据/);
+    } finally {
+      store.close();
+    }
   });
 
   test("Assistant personal memory & dynamic calendar CRUD tools persist, broadcast and survive restart", async () => {

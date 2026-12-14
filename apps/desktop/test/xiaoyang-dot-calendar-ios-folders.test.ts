@@ -114,6 +114,30 @@ describe("Track B Desktop: ChatGPT/Dot Stage, iOS Space Folders, Calendar Schedu
     assert.equal(typeof ts, "number");
     assert.equal(computeTaskTriggerAt("backlog", "09:30"), undefined);
     assert.equal(computeTaskTriggerAt("2026-12-14", "99:99"), undefined);
+    // Exact parity with Relay/Protocol across DST gaps, overlaps (60m & 30m) and nonexistent dates
+    assert.equal(computeTaskTriggerAt("2026-02-30", "09:00", "Asia/Shanghai"), undefined);
+    assert.equal(computeTaskTriggerAt("2026-03-08", "02:30", "America/New_York"), undefined);
+    assert.equal(
+      computeTaskTriggerAt("2026-10-25", "02:30", "Europe/Berlin"),
+      Date.parse("2026-10-25T02:30:00+02:00"),
+    );
+    assert.equal(
+      computeTaskTriggerAt("2026-04-05", "01:45", "Australia/Lord_Howe"),
+      Date.parse("2026-04-05T01:45:00+11:00"),
+    );
+    // Explicit ISO instant is preserved verbatim on createTaskCard
+    const explicitSecondBerlin = Date.parse("2026-10-25T02:30:00+01:00");
+    const explicitCard = createTaskCard({
+      title: "显式重叠瞬时测试",
+      dateKey: "2026-10-25",
+      scheduledTime: "02:30",
+      triggerAt: explicitSecondBerlin,
+    });
+    assert.equal(explicitCard.triggerAt, explicitSecondBerlin);
+    // Invalid dateKey never silently rolls into March 2
+    const invalidDateCard = createTaskCard({ title: "无效日期守卫", dateKey: "2026-02-30" });
+    assert.notEqual(invalidDateCard.dateKey, "2026-02-30");
+    assert.notEqual(invalidDateCard.dateKey, "2026-03-02");
 
     const card = createTaskCard({
       title: "检查线上日志",
