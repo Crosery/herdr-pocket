@@ -465,7 +465,6 @@ const SidebarAgentRow = memo(function SidebarAgentRow({
   placement,
   joinRole,
   splitPeerHover,
-  spaceColorFg,
   onHoverSplit,
   onOpenAgent,
   onContextMenuAgent,
@@ -487,7 +486,6 @@ const SidebarAgentRow = memo(function SidebarAgentRow({
   placement?: AgentTopologyPlacement;
   joinRole: AgentRowJoinRole;
   splitPeerHover: boolean;
-  spaceColorFg?: string | null;
   onHoverSplit: (tabId: string | null) => void;
   onOpenAgent: (agent: Agent, mods: { altKey: boolean; shiftKey: boolean }) => void;
   onContextMenuAgent: (x: number, y: number, agent: Agent) => void;
@@ -612,8 +610,8 @@ const SidebarAgentRow = memo(function SidebarAgentRow({
               <span className="v3-agent-sub-main">
                 {subLabel ? (
                   <span className="v3-agent-space-group" title={subLabel}>
-                    {showTopology && spaceColorFg ? (
-                      <span className="v3-space-dot" style={{ backgroundColor: spaceColorFg }} aria-hidden="true" />
+                    {showDeviceChip && deviceChip ? (
+                      <span className="v3-agent-meta-sep" aria-hidden="true" />
                     ) : null}
                     <span className="v3-agent-space-name truncate">{subLabel}</span>
                   </span>
@@ -1447,7 +1445,6 @@ export const ShellSidebar = memo(function ShellSidebar({
     const g = meta?.group ?? listGroup(a, devices);
     const primary = meta?.primary ?? spacedTitle(a);
     const secondary = opts?.isSpaceGroup && !opts?.isUnassignedSpace ? null : (meta?.spaceSecondary ?? null);
-    const spaceColorFg = opts?.isSpaceGroup ? null : spaceColorVars(placement.spaceColor)?.fg ?? null;
     const devBadge = meta?.deviceBadge ?? formatCompactDeviceBadge(a.deviceId, devices, localHostId);
     const showRowDeviceChip =
       styleScheme === "b"
@@ -1481,7 +1478,6 @@ export const ShellSidebar = memo(function ShellSidebar({
         placement={placement}
         joinRole={joinRole}
         splitPeerHover={splitPeerHover}
-        spaceColorFg={spaceColorFg}
         onHoverSplit={setHoveredSplitTabId}
         onOpenAgent={handleOpenAgent}
         onContextMenuAgent={handleAgentContextMenu}
@@ -1537,7 +1533,6 @@ export const ShellSidebar = memo(function ShellSidebar({
           const first = clusterItems[0]!;
           const clusterMeta = agentMetaByKey.get(first.agent.key);
           const clusterSpace = clusterMeta?.spaceSecondary || first.placement.spaceName || "同一窗口";
-          const clusterColorFg = spaceColorVars(first.placement.spaceColor)?.fg ?? null;
           const clusterDev = clusterMeta?.deviceBadge ?? formatCompactDeviceBadge(first.agent.deviceId, devices, localHostId);
           const isClusterPeerHover = hoveredSplitTabId === tabId;
           nodes.push(
@@ -1549,10 +1544,10 @@ export const ShellSidebar = memo(function ShellSidebar({
             >
               <div className="v3-split-cluster-hd">
                 {styleScheme === "a" && !isSpaceGroup ? (
-                  <SidebarDeviceChip label={clusterDev.label} fullLabel={clusterDev.fullLabel} isLocal={clusterDev.isLocal} />
-                ) : null}
-                {clusterColorFg && !isSpaceGroup ? (
-                  <span className="v3-space-dot" style={{ backgroundColor: clusterColorFg }} aria-hidden="true" />
+                  <>
+                    <SidebarDeviceChip label={clusterDev.label} fullLabel={clusterDev.fullLabel} isLocal={clusterDev.isLocal} />
+                    <span className="v3-agent-meta-sep" aria-hidden="true" />
+                  </>
                 ) : null}
                 <span className="truncate">
                   {isSpaceGroup ? `第${first.placement.pageNumber ?? 1}页` : clusterSpace}
@@ -2223,7 +2218,6 @@ export const ShellSidebar = memo(function ShellSidebar({
               const isFolded = folded.includes(id) && g.groupKey !== "recent";
               const isSpaceGroup = g.kind === "space";
               const isUnassignedSpace = g.groupKey === "space:__unassigned__";
-              const spColor = isSpaceGroup ? spaceColorVars(g.spaceColor)?.fg : undefined;
               const spaceDevBadge =
                 isSpaceGroup && !isUnassignedSpace && g.items[0]
                   ? formatCompactDeviceBadge(g.items[0].agent.deviceId, devices, localHostId)
@@ -2242,7 +2236,6 @@ export const ShellSidebar = memo(function ShellSidebar({
                       {isSpaceGroup ? (
                         <span
                           className="v3-space-dot lg"
-                          style={spColor ? { backgroundColor: spColor } : undefined}
                           aria-hidden="true"
                         />
                       ) : null}

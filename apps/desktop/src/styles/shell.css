@@ -19,8 +19,8 @@
   --v3-dim: var(--faint);
   --v3-accent: var(--primary);
   --v3-blocked: var(--blush-text);
-  --v3-done: var(--mint-text);
-  --v3-working: var(--accent-text);
+  --v3-done: color-mix(in srgb, var(--ink) 74%, transparent);
+  --v3-working: color-mix(in srgb, var(--ink) 74%, transparent);
   --v3-text: calc(13px * var(--ts, 1));
   --v3-small: calc(11px * var(--ts, 1));
 }
@@ -152,8 +152,8 @@
 
 .v3-spinner {
   position: relative;
-  width: 13px;
-  height: 13px;
+  width: 12px;
+  height: 12px;
   flex: none;
   display: inline-grid;
   place-items: center;
@@ -166,33 +166,57 @@
   inset: 0;
   border-radius: 50%;
   background: conic-gradient(
-    from 0deg,
-    transparent 18%,
-    color-mix(in srgb, var(--v3-working) 38%, transparent) 62%,
-    var(--v3-working) 100%
+    from 215deg,
+    color-mix(in srgb, var(--v3-working) 12%, transparent) 0%,
+    color-mix(in srgb, var(--v3-working) 24%, transparent) 44%,
+    color-mix(in srgb, var(--v3-working) 88%, transparent) 100%
   );
-  -webkit-mask: radial-gradient(farthest-side, transparent calc(100% - 1.9px), currentColor calc(100% - 1.6px));
-  mask: radial-gradient(farthest-side, transparent calc(100% - 1.9px), currentColor calc(100% - 1.6px));
-  animation: v3-spin 1.05s cubic-bezier(0.42, 0.14, 0.58, 0.86) infinite;
+  -webkit-mask: radial-gradient(farthest-side, transparent calc(100% - 1.45px), currentColor calc(100% - 1.2px));
+  mask: radial-gradient(farthest-side, transparent calc(100% - 1.45px), currentColor calc(100% - 1.2px));
+  animation: v3-spin 2.1s linear infinite;
 }
 
 .v3-spinner::after {
   content: "";
-  width: 3.5px;
-  height: 3.5px;
+  width: 3px;
+  height: 3px;
   border-radius: 50%;
   background: var(--v3-working);
-  animation: v3-work-core 1.7s ease-in-out infinite;
+  opacity: 0.84;
+  animation: v3-work-core 2.2s ease-in-out infinite;
 }
 
 .v3-spinner.small {
-  width: 11px;
-  height: 11px;
+  width: 10.5px;
+  height: 10.5px;
 }
 
 .v3-spinner.small::after {
-  width: 3px;
-  height: 3px;
+  width: 2.6px;
+  height: 2.6px;
+}
+
+/* Performance + visual calm: non-focused sidebar agent rows, all space rows, and background tabs
+   render as crisp zero-CPU static monochrome ink glyphs; only the single focused working row or
+   active tab animates via lightweight compositor transform/opacity. */
+.v3-sidebar .v3-row:not(.selected) .v3-spinner::before,
+.v3-sidebar .v3-row:not(.selected) .v3-spinner::after,
+.v3-sidebar .v3-space .v3-spinner::before,
+.v3-sidebar .v3-space .v3-spinner::after,
+.v3-tab:not(.active) .v3-spinner::before,
+.v3-tab:not(.active) .v3-spinner::after {
+  animation: none;
+}
+
+.v3-sidebar .v3-row:not(.selected) .v3-spinner::after,
+.v3-sidebar .v3-space .v3-spinner::after,
+.v3-tab:not(.active) .v3-spinner::after {
+  opacity: 0.72;
+}
+
+.v3-sidebar .v3-agent.selected .v3-spinner::before,
+.v3-tab.active .v3-spinner::before {
+  will-change: transform;
 }
 
 /* Energy care: no spinning or endless dot pulsing while hidden, blurred, user-idle, or on low power. */
@@ -225,6 +249,7 @@
 :root[data-window-idle="1"] .v3-ego-dot.working,
 .v3-tab-layer.is-hidden .v3-ego-dot.working {
   animation: none;
+  will-change: auto;
 }
 
 @media (prefers-reduced-motion: reduce) {
@@ -885,8 +910,8 @@
 }
 
 .v3-machine-attn.is-working {
-  background: var(--accent-soft);
-  color: var(--accent-text);
+  background: color-mix(in srgb, var(--ink) 8%, transparent);
+  color: var(--v3-fg);
 }
 
 .v3-machine-count {
@@ -1100,13 +1125,21 @@
   height: 9px;
   border-radius: 2px;
   flex: none;
-  background: var(--v3-accent);
+  background: color-mix(in srgb, var(--ink) 26%, transparent);
   opacity: 0.72;
 }
 
 .v3-space-dot.lg {
   width: 3px;
   height: 11px;
+}
+
+.v3-agent-meta-sep {
+  width: 1px;
+  height: 9px;
+  border-radius: 1px;
+  flex: none;
+  background: color-mix(in srgb, var(--ink) 16%, transparent);
 }
 
 .v3-seg-mini {
@@ -1405,9 +1438,9 @@
 }
 
 .v3-dev-inline.is-local {
-  background: var(--mint-soft);
-  border: 1px solid color-mix(in srgb, var(--mint-text) 18%, transparent);
-  color: var(--mint-text);
+  background: transparent;
+  border: 0;
+  color: var(--v3-dim);
 }
 
 .v3-dev-inline.is-remote {
@@ -1574,7 +1607,7 @@
 }
 
 .v3-dev-chip.is-local svg {
-  color: var(--mint-text);
+  color: var(--v3-dim);
   opacity: 0.85;
 }
 
@@ -3194,7 +3227,7 @@
   height: 6px;
   border-radius: 50%;
   flex: none;
-  background: var(--mint-text);
+  background: color-mix(in srgb, var(--v3-fg) 68%, transparent);
 }
 
 .v3-ego-dot.working {
@@ -3495,24 +3528,24 @@
 
 .v3-quota-chip.tone-ok,
 .v3-quota-chip.is-ok {
-  border-color: color-mix(in srgb, var(--mint-text) 28%, var(--divider));
-  background: color-mix(in srgb, var(--mint-soft) 44%, var(--surface-2));
+  border-color: var(--divider);
+  background: var(--surface-2);
   color: var(--ink);
 }
 
 .v3-quota-chip.tone-ok:hover,
 .v3-quota-chip.is-ok:hover {
-  border-color: color-mix(in srgb, var(--mint-text) 56%, var(--divider));
-  background: color-mix(in srgb, var(--mint-soft) 68%, var(--surface-2));
+  border-color: color-mix(in srgb, var(--ink) 24%, var(--divider));
+  background: var(--surface-3);
   color: var(--ink);
 }
 
 .v3-quota-chip.tone-ok.is-active,
 .v3-quota-chip.is-ok.is-active {
-  border-color: var(--mint-text);
-  background: color-mix(in srgb, var(--mint-soft) 84%, var(--surface));
-  color: var(--mint-text);
-  box-shadow: 0 0 0 1px color-mix(in srgb, var(--mint-text) 32%, transparent), 0 1px 4px color-mix(in srgb, var(--mint-text) 16%, transparent);
+  border-color: color-mix(in srgb, var(--ink) 38%, var(--divider));
+  background: var(--surface);
+  color: var(--ink);
+  box-shadow: 0 0 0 1px color-mix(in srgb, var(--ink) 16%, transparent), 0 1px 4px color-mix(in srgb, var(--ink) 8%, transparent);
 }
 
 .v3-quota-chip.tone-warn,
@@ -3576,8 +3609,8 @@
 
 .v3-quota-chip.is-account-only.tone-ok,
 .v3-quota-chip.is-account-only.is-ok {
-  border-color: color-mix(in srgb, var(--mint-text) 24%, var(--divider));
-  background: color-mix(in srgb, var(--mint-soft) 28%, var(--surface-2));
+  border-color: var(--divider);
+  background: var(--surface-2);
   color: var(--ink);
 }
 
@@ -3624,7 +3657,7 @@
 }
 
 .v3-quota-ring-arc.tone-ok {
-  stroke: var(--mint-text);
+  stroke: color-mix(in srgb, var(--ink) 74%, transparent);
 }
 
 .v3-quota-ring-arc.tone-warn {
@@ -3654,7 +3687,7 @@
   align-items: center;
   gap: 5px;
   min-width: 0;
-  flex: 0 1 auto;
+  flex: 0 0 auto;
 }
 
 .v3-quota-win-seg {
@@ -3761,24 +3794,24 @@
 
 .v3-quota-aggregate-btn.tone-ok,
 .v3-quota-aggregate-btn.is-ok {
-  border-color: color-mix(in srgb, var(--mint-text) 28%, var(--divider));
-  background: color-mix(in srgb, var(--mint-soft) 44%, var(--surface-2));
+  border-color: var(--divider);
+  background: var(--surface-2);
   color: var(--ink);
 }
 
 .v3-quota-aggregate-btn.tone-ok:hover,
 .v3-quota-aggregate-btn.is-ok:hover {
-  border-color: color-mix(in srgb, var(--mint-text) 56%, var(--divider));
-  background: color-mix(in srgb, var(--mint-soft) 68%, var(--surface-2));
+  border-color: color-mix(in srgb, var(--ink) 24%, var(--divider));
+  background: var(--surface-3);
   color: var(--ink);
 }
 
 .v3-quota-aggregate-btn.tone-ok.is-active,
 .v3-quota-aggregate-btn.is-ok.is-active {
-  border-color: var(--mint-text);
-  background: color-mix(in srgb, var(--mint-soft) 84%, var(--surface));
-  color: var(--mint-text);
-  box-shadow: 0 0 0 1px color-mix(in srgb, var(--mint-text) 32%, transparent);
+  border-color: color-mix(in srgb, var(--ink) 38%, var(--divider));
+  background: var(--surface);
+  color: var(--ink);
+  box-shadow: 0 0 0 1px color-mix(in srgb, var(--ink) 16%, transparent);
 }
 
 .v3-quota-aggregate-btn.tone-warn,
@@ -4169,7 +4202,7 @@
 }
 
 .qov-bar-remain.tone-ok {
-  color: var(--mint-text);
+  color: var(--ink);
 }
 
 .qov-bar-remain.tone-warn {
@@ -4208,7 +4241,7 @@
 }
 
 .qov-bar-fill.tone-ok {
-  background: var(--mint-text);
+  background: color-mix(in srgb, var(--ink) 72%, transparent);
 }
 
 .qov-bar-fill.tone-warn {
@@ -4348,8 +4381,8 @@
 }
 
 .qov-account-status.status-ok {
-  background: var(--mint-soft);
-  color: var(--mint-text);
+  background: color-mix(in srgb, var(--ink) 7%, transparent);
+  color: var(--ink);
 }
 
 .qov-account-status.status-warn {
@@ -4598,7 +4631,7 @@
   position: relative;
 }
 
-.composer-model-btn.has-hint,
+:root[data-shortcut-hints] .composer-model-btn.has-hint,
 .composer-hud-pill.has-hint,
 .composer-stop-btn.has-hint {
   overflow: visible;
@@ -5974,7 +6007,7 @@ html[data-app-focused="false"] .v3-toolbox-item,
   flex: none;
 }
 
-.v3-rt-card-row > b.is-ok { color: var(--mint-text); }
+.v3-rt-card-row > b.is-ok { color: var(--ink); }
 .v3-rt-card-row > b.is-off { color: var(--faint); }
 
 .v3-rt-row-ic {
@@ -6016,7 +6049,7 @@ html[data-app-focused="false"] .v3-toolbox-item,
   flex: none;
 }
 
-.v3-qh-pct.tone-ok { color: var(--mint-text); }
+.v3-qh-pct.tone-ok { color: var(--ink); }
 .v3-qh-pct.tone-warn { color: var(--warn-text); }
 .v3-qh-pct.tone-bad { color: var(--blush-text); }
 
@@ -6212,8 +6245,8 @@ html[data-app-focused="false"] .v3-toolbox-item,
   font-weight: 650;
   padding: 0 5px;
   border-radius: 999px;
-  background: var(--mint-soft);
-  color: var(--mint-text);
+  background: color-mix(in srgb, var(--ink) 8%, transparent);
+  color: var(--ink);
   flex: none;
 }
 

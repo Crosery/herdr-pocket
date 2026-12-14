@@ -5,11 +5,14 @@ import type { IncomingMessage, ServerResponse } from "node:http";
 import { homedir } from "node:os";
 import { basename, dirname, extname, isAbsolute, join, relative, sep } from "node:path";
 import { DIRECT_PORTAL_FS_PREFIX, FILES_LIMITS, type FileEntry, type PortalFileTicket } from "@herdr-pocket/protocol";
+import { boundedMap, FS_READ_WIDTH } from "../boundedMap.ts";
 import {
+  compareFileNames,
   FilesError,
   inside,
   isPrivateAgentCredentialsPath,
   isPrivateName,
+  readEntryMetadata,
   resolveInside,
   smartResolveFile,
   type FilesOptions,
@@ -593,14 +596,12 @@ export async function listDirectoryForPortal(opts: {
   if (!st.isDirectory()) throw new FilesError("bad_request", "目标不是目录");
 
   const dirents = await readdir(resolved.real, { withFileTypes: true });
-  const byName = (a: string, b: string) => a.localeCompare(b, "en", { numeric: true, sensitivity: "base" });
   const visible = dirents
     .filter((d) => (d.isFile() || d.isDirectory() || d.isSymbolicLink()) && (opts.hidden || !d.name.startsWith(".")))
-    .sort((a, b) => Number(b.isDirectory()) - Number(a.isDirectory()) || byName(a.name, b.name));
+    .sort((a, b) => Number(b.isDirectory()) - Number(a.isDirectory()) || compareFileNames(a.name, b.name));
 
   const limit = FILES_LIMITS.list;
-  const entries: FileEntry[] = [];
-  for (const d of visible.slice(0, limit)) {
+  const entries = await boundedMap(visible.slice(0, limit), FS_READ_WIDTH, (d) => {
     const full = join(resolved.real, d.name);
     const e: FileEntry = {
       name: d.name,
@@ -609,16 +610,8 @@ export async function listDirectoryForPortal(opts: {
     };
     if (d.name.startsWith(".")) e.hidden = true;
     if (isPrivateName(d.name) || isPrivateAgentCredentialsPath(full)) e.private = true;
-    try {
-      const s = await stat(full);
-      e.kind = s.isDirectory() ? "dir" : "file";
-      if (e.kind === "file") e.size = s.size;
-      e.mtime = Math.round(s.mtimeMs);
-    } catch {
-      // keep minimal metadata
-    }
-    entries.push(e);
-  }
+    return readEntryMetadata(full, e);
+  });
 
   const up = dirname(resolved.real);
   const parentDir = up && up !== resolved.real ? up : null;

@@ -1113,6 +1113,17 @@ export class CdpSession {
   private loadErrorWaiters = new Set<(err: Error) => void>();
   private postLoadTimer: NodeJS.Timeout | null = null;
   private captureInflight: Promise<PortalFramePayload | null> | null = null;
+  private captureInflightMeta: {
+    promise: Promise<PortalFramePayload | null>;
+    quality: number;
+    format: "jpeg" | "png";
+    configGen: number;
+    listenerGen: number;
+    hadListeners: boolean;
+    seq: number;
+  } | null = null;
+  private screencastConfigGen = 0;
+  private listenerSessionGen = 0;
   private screenshotInflight = new Map<string, Promise<string>>();
   private captureQueue: Promise<void> = Promise.resolve();
   private mainFrameId: string | null = null;
@@ -1263,7 +1274,9 @@ export class CdpSession {
   }
 
   onFrame(cb: (frame: PortalFramePayload) => void): () => void {
+    const wasEmpty = this.listeners.size === 0;
     this.listeners.add(cb);
+    if (wasEmpty) this.listenerSessionGen += 1;
     if (this.screencastStopTimer) {
       clearTimeout(this.screencastStopTimer);
       this.screencastStopTimer = null;
@@ -1274,8 +1287,11 @@ export class CdpSession {
     if (this.latestFrame) cb(this.latestFrame);
     return () => {
       this.listeners.delete(cb);
-      if (this.listeners.size === 0 && !this.closed) {
-        this.scheduleScreencastStop();
+      if (this.listeners.size === 0) {
+        this.listenerSessionGen += 1;
+        if (!this.closed) {
+          this.scheduleScreencastStop();
+        }
       }
     };
   }
@@ -2873,6 +2889,7 @@ export class CdpSession {
       return;
     }
     this.applyViewport(nextW, nextH, nextDpr);
+    this.screencastConfigGen += 1;
     await this.enqueueCapture(async () => {
       if (this.closed || !this.ws) return;
       if (this.managedExternally && this.externalResizeHandler) {
@@ -2919,6 +2936,7 @@ export class CdpSession {
     const nextEffective = this.screencastTarget(nextW);
     this.screencastQuality = nextQ;
     this.screencastMaxW = nextW;
+    this.screencastConfigGen += 1;
     if (
       this.screencastActive &&
       (nextEffective.width !== this.activeScreencastW ||
@@ -2945,15 +2963,37 @@ export class CdpSession {
     if (!force && this.latestFrame && Date.now() - this.latestFrame.at < 220) {
       return this.latestFrame;
     }
-    if (this.captureInflight) return this.captureInflight;
     const q = Math.min(92, Math.max(40, Math.round(qualityOverride ?? this.screencastQuality)));
     const wantPng = formatOverride === "png";
+    const startConfigGen = this.screencastConfigGen;
+    const startSeq = this.seq;
+    const hadListeners = this.listeners.size > 0;
+    const startListenerGen = this.listenerSessionGen;
+    if (
+      this.captureInflight &&
+      this.captureInflightMeta &&
+      this.captureInflightMeta.configGen === startConfigGen &&
+      this.captureInflightMeta.listenerGen === startListenerGen &&
+      this.captureInflightMeta.hadListeners === hadListeners &&
+      this.captureInflightMeta.seq === startSeq &&
+      this.captureInflightMeta.quality === q &&
+      this.captureInflightMeta.format === formatOverride
+    ) {
+      return this.captureInflight;
+    }
+    const isScreenshotStale = () =>
+      this.closed ||
+      this.screencastConfigGen !== startConfigGen ||
+      (hadListeners && (this.listeners.size === 0 || this.listenerSessionGen !== startListenerGen)) ||
+      (idleSource !== undefined ? idleSource !== this.latestFrame : this.seq > startSeq);
     const safeScale =
       typeof scaleOverride === "number" && Number.isFinite(scaleOverride) && scaleOverride > 1
         ? Math.min(2, scaleOverride)
         : 1;
     const run = this.enqueueCapture(async () => {
-      if (this.closed || !this.ws || this.ws.readyState !== WebSocket.OPEN) return this.latestFrame;
+      if (this.closed || !this.ws || this.ws.readyState !== WebSocket.OPEN || isScreenshotStale()) {
+        return this.latestFrame;
+      }
       try {
         let mime: "image/jpeg" | "image/png" = wantPng ? "image/png" : "image/jpeg";
         let r: { data?: string } | undefined;
@@ -2977,8 +3017,8 @@ export class CdpSession {
             this.cdp("Page.captureScreenshot", { format: "jpeg", quality: q }),
           );
         }
-        // A live update that overtook a slow idle encode owns the screen.
-        if (idleSource !== undefined && idleSource !== this.latestFrame) return this.latestFrame;
+        // A newer live frame, config/quality change, or viewer unsubscribe/replacement supersedes this slow encode.
+        if (isScreenshotStale()) return this.latestFrame;
         if (typeof r?.data === "string" && r.data) {
           const rawBytes = Buffer.from(r.data, "base64");
           const now = Date.now();
@@ -3034,9 +3074,21 @@ export class CdpSession {
       }
       return this.latestFrame;
     }).finally(() => {
-      if (this.captureInflight === run) this.captureInflight = null;
+      if (this.captureInflight === run) {
+        this.captureInflight = null;
+        this.captureInflightMeta = null;
+      }
     });
     this.captureInflight = run;
+    this.captureInflightMeta = {
+      promise: run,
+      quality: q,
+      format: formatOverride,
+      configGen: startConfigGen,
+      listenerGen: startListenerGen,
+      hadListeners,
+      seq: startSeq,
+    };
     return run;
   }
 

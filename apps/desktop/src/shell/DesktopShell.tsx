@@ -1,4 +1,5 @@
 import { canInterruptFocused } from "../lib/interactionScope";
+import { installPlainCopyGuard } from "../lib/plainCopyGuard";
 import { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type CSSProperties } from "react";
 import {
   ArrowDown,
@@ -1832,6 +1833,8 @@ export function DesktopShell({
 
   const jumpUrgentRef = useRef(jumpUrgentAgent);
   jumpUrgentRef.current = jumpUrgentAgent;
+
+  useEffect(() => installPlainCopyGuard(), []);
 
   useEffect(() => {
     const onToggleHelp = () => setHelpOpen((prev) => !prev);

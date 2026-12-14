@@ -1,0 +1,701 @@
+/* ── Multi-Mode Execution Trace: DeepSeek Harness Viewport & T3 Code Minimal Rail ── */
+
+.ctv-root {
+  --ctv-ink: var(--ink);
+  --ctv-muted: var(--muted);
+  --ctv-faint: var(--faint);
+  --ctv-phase-live: #4f67d6;
+  --ctv-phase-live-soft: rgba(79, 103, 214, 0.11);
+  --ctv-diff-add: #b45309;
+  --ctv-diff-add-bg: rgba(217, 119, 6, 0.11);
+  --ctv-diff-del: var(--blush-text);
+  --ctv-diff-del-bg: var(--blush-soft);
+  --ctv-scroll-thumb: rgba(113, 113, 122, 0.28);
+  --ctv-scroll-thumb-hover: rgba(113, 113, 122, 0.46);
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  margin: 4px 0 8px;
+  min-width: 0;
+  container-type: inline-size;
+  container-name: ctv-trace;
+}
+
+:root[data-theme="dark"] .ctv-root {
+  --ctv-phase-live: #8fa6ff;
+  --ctv-phase-live-soft: rgba(143, 166, 255, 0.14);
+  --ctv-diff-add: #fbbf24;
+  --ctv-diff-add-bg: rgba(245, 158, 11, 0.15);
+  --ctv-scroll-thumb: rgba(161, 161, 170, 0.28);
+  --ctv-scroll-thumb-hover: rgba(161, 161, 170, 0.48);
+}
+
+/* ── Inline 3-Mode Switcher Pill (`精简流` / `极简` / `完整`) ───────────── */
+.ctv-mode-switch {
+  display: inline-flex;
+  align-items: center;
+  gap: 1px;
+  padding: 2px;
+  border-radius: 7px;
+  border: 1px solid color-mix(in srgb, var(--divider) 78%, transparent);
+  background: color-mix(in srgb, var(--surface-2) 72%, var(--surface));
+  flex: none;
+  opacity: 0.72;
+  transition: opacity 0.14s ease, border-color 0.14s ease;
+}
+
+.ctv-root:hover .ctv-mode-switch,
+.ctv-root:focus-within .ctv-mode-switch,
+.t3-work-block:hover .ctv-mode-switch,
+.t3-work-block:focus-within .ctv-mode-switch {
+  opacity: 1;
+}
+
+.ctv-mode-btn {
+  appearance: none;
+  border: 0;
+  background: transparent;
+  color: var(--faint);
+  font-size: calc(10px * var(--ts, 1));
+  font-weight: 500;
+  line-height: 1;
+  padding: 3px 6px;
+  border-radius: 5px;
+  cursor: pointer;
+  white-space: nowrap;
+  transition: background 0.12s ease, color 0.12s ease;
+}
+
+.ctv-mode-btn:hover {
+  color: var(--ink);
+  background: color-mix(in srgb, var(--surface) 70%, transparent);
+}
+
+.ctv-mode-btn.is-active {
+  color: var(--ink);
+  background: var(--surface);
+  font-weight: 600;
+  box-shadow: 0 1px 2px rgba(15, 23, 42, 0.08);
+}
+
+/* ── DeepSeek Harness Mode (image-52.png) ───────────────────────────────── */
+.ctv-ds-head-bar {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+}
+
+.ctv-ds-head-btn {
+  appearance: none;
+  border: 0;
+  background: transparent;
+  padding: 2px 0;
+  margin: 0;
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  flex: 1 1 auto;
+  min-width: 0;
+  text-align: left;
+  cursor: pointer;
+  color: var(--ctv-muted);
+  font-size: calc(13px * var(--ts, 1));
+  line-height: 1.45;
+  transition: color 0.14s ease;
+}
+
+.ctv-ds-head-btn:hover {
+  color: var(--ctv-ink);
+}
+
+.ctv-ds-head-chev {
+  flex: none;
+  color: var(--ctv-faint);
+  transition: transform 0.16s ease, color 0.14s ease;
+}
+
+.ctv-ds-head-btn:hover .ctv-ds-head-chev {
+  color: var(--ctv-ink);
+}
+
+.ctv-ds-head-lead {
+  color: var(--ctv-muted);
+  font-weight: 500;
+  flex: 0 1 auto;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.ctv-ds-head-dot {
+  color: var(--ctv-faint);
+  flex: none;
+}
+
+.ctv-ds-head-snippet {
+  color: var(--ctv-faint);
+  font-weight: 400;
+  flex: 1 1 80px;
+  min-width: 0;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.ctv-ds-stage {
+  position: relative;
+  min-width: 0;
+}
+
+.ctv-ds-viewport {
+  max-height: 276px;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  padding: 4px 10px 6px 2px;
+  min-width: 0;
+  scrollbar-width: thin;
+  scrollbar-color: var(--ctv-scroll-thumb) transparent;
+}
+
+.ctv-ds-viewport::-webkit-scrollbar {
+  width: 5px;
+}
+
+.ctv-ds-viewport::-webkit-scrollbar-track {
+  background: transparent;
+}
+
+.ctv-ds-viewport::-webkit-scrollbar-thumb {
+  background: var(--ctv-scroll-thumb);
+  border-radius: 999px;
+}
+
+.ctv-ds-viewport::-webkit-scrollbar-thumb:hover {
+  background: var(--ctv-scroll-thumb-hover);
+}
+
+.ctv-ds-viewport.has-fade-top {
+  -webkit-mask-image: linear-gradient(to bottom, transparent 0%, rgba(15, 23, 42, 0.99) 24px, rgba(15, 23, 42, 0.99) 100%);
+  mask-image: linear-gradient(to bottom, transparent 0%, rgba(15, 23, 42, 0.99) 24px, rgba(15, 23, 42, 0.99) 100%);
+}
+
+.ctv-ds-viewport.has-fade-bottom {
+  -webkit-mask-image: linear-gradient(to bottom, rgba(15, 23, 42, 0.99) 0%, rgba(15, 23, 42, 0.99) calc(100% - 24px), transparent 100%);
+  mask-image: linear-gradient(to bottom, rgba(15, 23, 42, 0.99) 0%, rgba(15, 23, 42, 0.99) calc(100% - 24px), transparent 100%);
+}
+
+.ctv-ds-viewport.has-fade-both {
+  -webkit-mask-image: linear-gradient(
+    to bottom,
+    transparent 0%,
+    rgba(15, 23, 42, 0.99) 22px,
+    rgba(15, 23, 42, 0.99) calc(100% - 22px),
+    transparent 100%
+  );
+  mask-image: linear-gradient(
+    to bottom,
+    transparent 0%,
+    rgba(15, 23, 42, 0.99) 22px,
+    rgba(15, 23, 42, 0.99) calc(100% - 22px),
+    transparent 100%
+  );
+}
+
+.ctv-ds-item {
+  display: flex;
+  flex-direction: column;
+  flex: none;
+  min-width: 0;
+}
+
+.ctv-ds-row {
+  appearance: none;
+  border: 0;
+  background: transparent;
+  padding: 5px 6px;
+  margin: 0;
+  border-radius: 7px;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  width: 100%;
+  min-width: 0;
+  text-align: left;
+  cursor: pointer;
+  color: var(--ctv-muted);
+  font-size: calc(12.5px * var(--ts, 1));
+  line-height: 1.45;
+  transition: background 0.12s ease, color 0.12s ease;
+}
+
+.ctv-ds-row:hover {
+  background: color-mix(in srgb, var(--surface-2) 82%, transparent);
+  color: var(--ctv-ink);
+}
+
+.ctv-ds-row.is-open {
+  color: var(--ctv-ink);
+  background: color-mix(in srgb, var(--surface-2) 66%, transparent);
+}
+
+.ctv-ds-row.is-running .ctv-ds-verb {
+  color: var(--ctv-ink);
+  font-weight: 600;
+}
+
+.ctv-ds-row.is-error .ctv-ds-ic,
+.ctv-ds-row.is-error .ctv-ds-verb {
+  color: var(--blush-text);
+}
+
+.ctv-ds-ic {
+  width: 15px;
+  height: 15px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex: none;
+  color: var(--ctv-faint);
+}
+
+.ctv-ds-row.is-running .ctv-ds-ic {
+  color: var(--ctv-phase-live);
+}
+
+.ctv-ds-verb {
+  flex: none;
+  font-weight: 500;
+  color: var(--ctv-muted);
+  white-space: nowrap;
+}
+
+.ctv-ds-sep {
+  flex: none;
+  color: var(--ctv-faint);
+  opacity: 0.7;
+}
+
+.ctv-ds-summary {
+  flex: 1 1 auto;
+  min-width: 0;
+  color: var(--ctv-faint);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.ctv-ds-row:hover .ctv-ds-summary,
+.ctv-ds-row.is-open .ctv-ds-summary {
+  color: var(--ctv-muted);
+}
+
+.ctv-ds-row-live-dot {
+  width: 5px;
+  height: 5px;
+  border-radius: 50%;
+  background: var(--ctv-phase-live);
+  flex: none;
+  animation: ctvLivePulse 1.6s ease-in-out infinite;
+}
+
+@keyframes ctvLivePulse {
+  0%,
+  100% {
+    opacity: 0.38;
+    transform: scale(0.88);
+  }
+  50% {
+    opacity: 1;
+    transform: scale(1.1);
+  }
+}
+
+/* Inline Expanded Step Body inside DeepSeek Viewport */
+.ctv-ds-detail {
+  margin: 2px 0 6px 24px;
+  padding: 8px 10px;
+  border-left: 2px solid color-mix(in srgb, var(--divider) 90%, transparent);
+  background: color-mix(in srgb, var(--surface-2) 60%, var(--surface));
+  border-radius: 0 8px 8px 0;
+  font-size: calc(12px * var(--ts, 1));
+  color: var(--ctv-muted);
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
+.ctv-ds-detail-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  margin-bottom: 5px;
+  font-size: calc(11px * var(--ts, 1));
+  color: var(--ctv-faint);
+}
+
+.ctv-ds-detail-pre {
+  margin: 4px 0 0;
+  padding: 6px 8px;
+  border-radius: 6px;
+  background: var(--surface);
+  border: 1px solid color-mix(in srgb, var(--divider) 78%, transparent);
+  font-family: var(--font-mono);
+  font-size: calc(11px * var(--ts, 1));
+  line-height: 1.45;
+  color: var(--ctv-ink);
+  white-space: pre-wrap;
+  word-break: break-word;
+  max-height: 180px;
+  overflow: auto;
+}
+
+.ctv-ds-detail-pre.is-error {
+  border-color: color-mix(in srgb, var(--blush-text) 35%, var(--divider));
+  color: var(--blush-text);
+}
+
+.ctv-ds-open-file-btn {
+  appearance: none;
+  border: 1px solid var(--divider);
+  background: var(--surface);
+  color: var(--ctv-muted);
+  font-size: calc(10.5px * var(--ts, 1));
+  padding: 2px 7px;
+  border-radius: 6px;
+  cursor: pointer;
+  flex: none;
+}
+
+.ctv-ds-open-file-btn:hover {
+  color: var(--ctv-ink);
+  border-color: color-mix(in srgb, var(--ink) 25%, var(--divider));
+}
+
+.ctv-ds-jump-bottom {
+  position: absolute;
+  right: 14px;
+  bottom: 8px;
+  appearance: none;
+  border: 1px solid color-mix(in srgb, var(--ctv-phase-live) 32%, var(--divider));
+  background: var(--surface);
+  color: var(--ctv-phase-live);
+  font-size: calc(10.5px * var(--ts, 1));
+  font-weight: 600;
+  padding: 3px 9px;
+  border-radius: 999px;
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  cursor: pointer;
+  box-shadow: var(--shadow-sm);
+}
+
+/* DeepSeek Bottom Phase Status Footer (image-52.png) */
+.ctv-ds-footer {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 2px 2px 0;
+  font-size: calc(12.5px * var(--ts, 1));
+  line-height: 1.4;
+  color: var(--ctv-faint);
+  min-width: 0;
+}
+
+.ctv-ds-footer.is-live {
+  color: var(--ctv-phase-live);
+  font-weight: 500;
+}
+
+.ctv-ds-footer.is-error {
+  color: var(--blush-text);
+}
+
+.ctv-ds-footer-ic {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex: none;
+}
+
+.ctv-ds-footer.is-live .ctv-ds-footer-ic {
+  animation: ctvPhasePulse 2.2s ease-in-out infinite;
+}
+
+@keyframes ctvPhasePulse {
+  0%,
+  100% {
+    opacity: 0.65;
+  }
+  50% {
+    opacity: 1;
+  }
+}
+
+/* ── T3 Code Minimal Grouped Rail Mode (`mode-t3`) ─────────────────────── */
+.ctv-t3-bar-wrap {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+  max-width: 100%;
+}
+
+.ctv-t3-bar {
+  appearance: none;
+  border: 1px solid color-mix(in srgb, var(--divider) 84%, transparent);
+  background: color-mix(in srgb, var(--surface-2) 68%, var(--surface));
+  border-radius: 9px;
+  padding: 6px 10px;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex: 1 1 auto;
+  min-width: 0;
+  max-width: 100%;
+  overflow: hidden;
+  text-align: left;
+  cursor: pointer;
+  color: var(--ctv-muted);
+  font-size: calc(12px * var(--ts, 1));
+  transition: border-color 0.14s ease, background 0.14s ease, color 0.14s ease;
+}
+
+.ctv-t3-bar:hover {
+  border-color: color-mix(in srgb, var(--ink) 20%, var(--divider));
+  background: var(--surface-2);
+  color: var(--ctv-ink);
+}
+
+.ctv-t3-bar.is-live {
+  border-color: color-mix(in srgb, var(--ctv-phase-live) 30%, var(--divider));
+}
+
+.ctv-t3-bar.is-error {
+  border-color: color-mix(in srgb, var(--blush-text) 34%, var(--divider));
+}
+
+.ctv-t3-ic {
+  width: 15px;
+  height: 15px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex: none;
+  color: var(--ctv-muted);
+}
+
+.ctv-t3-bar.is-live .ctv-t3-ic {
+  color: var(--ctv-phase-live);
+}
+
+.ctv-t3-bar.is-error .ctv-t3-ic {
+  color: var(--blush-text);
+}
+
+.ctv-t3-title {
+  color: var(--ctv-ink);
+  font-weight: 600;
+  flex: 0 1 auto;
+  min-width: 0;
+  max-width: 44%;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.ctv-t3-count {
+  font-size: calc(10.5px * var(--ts, 1));
+  font-weight: 600;
+  padding: 1px 6px;
+  border-radius: 999px;
+  background: var(--surface);
+  border: 1px solid color-mix(in srgb, var(--divider) 85%, transparent);
+  color: var(--ctv-muted);
+  flex: none;
+}
+
+.ctv-t3-pills {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  min-width: 0;
+  overflow: hidden;
+  flex: 1 1 auto;
+}
+
+.ctv-t3-file-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  font-size: calc(10.5px * var(--ts, 1));
+  padding: 1px 6px;
+  border-radius: 6px;
+  background: var(--surface);
+  border: 1px solid color-mix(in srgb, var(--divider) 78%, transparent);
+  color: var(--ctv-muted);
+  max-width: 170px;
+  min-width: 0;
+  overflow: hidden;
+  flex: 0 1 auto;
+}
+
+.ctv-t3-diff-add {
+  color: var(--ctv-diff-add);
+  font-weight: 600;
+  flex: none;
+}
+
+.ctv-t3-diff-del {
+  color: var(--ctv-diff-del);
+  font-weight: 600;
+  flex: none;
+}
+
+.ctv-t3-elapsed {
+  margin-left: auto;
+  font-size: calc(11px * var(--ts, 1));
+  color: var(--ctv-faint);
+  flex: none;
+  white-space: nowrap;
+}
+
+.ctv-t3-chev {
+  color: var(--ctv-faint);
+  flex: none;
+  transition: transform 0.16s ease;
+}
+
+/* Compact/narrow panes (<= 580px, including 560/480/400/360/320/280/240px splits): stack switcher
+   cleanly & give file/diff pills a dedicated full-width sub-row inside .ctv-t3-bar so 0px overflow & 0 collapsed pills */
+@container ctv-trace (max-width: 580px) {
+  .ctv-t3-bar-wrap {
+    flex-wrap: wrap;
+    justify-content: flex-end;
+    row-gap: 4px;
+  }
+
+  .ctv-t3-bar {
+    flex: 1 1 100%;
+    width: 100%;
+    flex-wrap: wrap;
+    padding: 6px 8px;
+    column-gap: 6px;
+    row-gap: 5px;
+  }
+
+  .ctv-t3-title {
+    flex: 1 1 64px;
+    max-width: none;
+  }
+
+  .ctv-t3-pills {
+    order: 10;
+    flex: 1 1 100%;
+    width: 100%;
+    flex-wrap: wrap;
+    gap: 4px;
+  }
+
+  .ctv-t3-file-pill {
+    max-width: 100%;
+    flex: 0 1 auto;
+  }
+}
+
+@container ctv-trace (max-width: 280px) {
+  .ctv-t3-elapsed {
+    display: none;
+  }
+}
+
+.ctv-t3-chev.is-open {
+  transform: rotate(90deg);
+}
+
+.ctv-t3-cards {
+  margin-left: 10px;
+  padding-left: 12px;
+  padding-right: 4px;
+  border-left: 1.5px solid color-mix(in srgb, var(--divider) 86%, transparent);
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  max-height: 290px;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  scrollbar-width: thin;
+  scrollbar-color: var(--ctv-scroll-thumb) transparent;
+  min-width: 0;
+}
+
+.ctv-t3-step-card {
+  flex: none;
+  border: 1px solid color-mix(in srgb, var(--divider) 80%, transparent);
+  background: var(--surface);
+  border-radius: 8px;
+  overflow: hidden;
+  min-width: 0;
+}
+
+.ctv-t3-step-head {
+  appearance: none;
+  border: 0;
+  background: transparent;
+  width: 100%;
+  padding: 6px 9px;
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  text-align: left;
+  cursor: pointer;
+  font-size: calc(12px * var(--ts, 1));
+  color: var(--ctv-muted);
+  min-width: 0;
+}
+
+.ctv-t3-step-head:hover {
+  background: color-mix(in srgb, var(--surface-2) 72%, transparent);
+  color: var(--ctv-ink);
+}
+
+.ctv-t3-step-body {
+  padding: 0 10px 8px;
+  border-top: 1px solid color-mix(in srgb, var(--divider) 65%, transparent);
+  font-size: calc(12px * var(--ts, 1));
+  color: var(--ctv-muted);
+  min-width: 0;
+}
+
+/* ── Pause All Trace Animations Under Idle / Hidden / Blur / Reduced Motion ── */
+:root[data-app-focused="false"] .ctv-ds-row-live-dot,
+:root[data-app-focused="false"] .ctv-ds-footer.is-live .ctv-ds-footer-ic,
+:root[data-window-hidden="1"] .ctv-ds-row-live-dot,
+:root[data-window-hidden="1"] .ctv-ds-footer.is-live .ctv-ds-footer-ic,
+:root[data-window-idle="1"] .ctv-ds-row-live-dot,
+:root[data-window-idle="1"] .ctv-ds-footer.is-live .ctv-ds-footer-ic,
+:root[data-idle] .ctv-ds-row-live-dot,
+:root[data-idle] .ctv-ds-footer.is-live .ctv-ds-footer-ic,
+:root[data-calm] .ctv-ds-row-live-dot,
+:root[data-calm] .ctv-ds-footer.is-live .ctv-ds-footer-ic,
+:root[data-blurred] .ctv-ds-row-live-dot,
+:root[data-blurred] .ctv-ds-footer.is-live .ctv-ds-footer-ic,
+:root[data-user-idle] .ctv-ds-row-live-dot,
+:root[data-user-idle] .ctv-ds-footer.is-live .ctv-ds-footer-ic,
+.chat-pane-layer.is-hidden .ctv-ds-row-live-dot,
+.chat-pane-layer.is-hidden .ctv-ds-footer.is-live .ctv-ds-footer-ic,
+.v3-tab-layer.is-hidden .ctv-ds-row-live-dot,
+.v3-tab-layer.is-hidden .ctv-ds-footer.is-live .ctv-ds-footer-ic {
+  animation: none !important;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .ctv-ds-row-live-dot,
+  .ctv-ds-footer.is-live .ctv-ds-footer-ic {
+    animation: none !important;
+  }
+}

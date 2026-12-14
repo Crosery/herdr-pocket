@@ -6795,7 +6795,9 @@ export const AgentDetailPanel = memo(function AgentDetailPanel({
               ) : null}
             </div>
           </div>
-          <div className="composer-foot">
+          <div
+            className={`composer-foot${isTurnBusy && !isBtwDraft && !agent.isShell && !activeSub && (composer.hasText || attachments.length > 0) ? " has-steer" : ""}`}
+          >
             <div className="composer-tools">
               <button
                 type="button"

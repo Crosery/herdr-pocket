@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 import { createServer } from "node:net";
 import { setTimeout as delay } from "node:timers/promises";
-import { existsSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { hostname, platform, tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -9,10 +9,20 @@ import { parseArgs } from "node:util";
 import { WebSocket } from "ws";
 import { createInterface } from "node:readline/promises";
 import QRCode from "qrcode";
-import { DIRECT_LOCAL_BOOTSTRAP_FILE, compareVersions, parsePairInput, parsePairLink, updateCheckDelays } from "@herdr-pocket/protocol";
+import {
+  DIRECT_LOCAL_BOOTSTRAP_FILE,
+  HOST_TASKS_MAX_BATCH,
+  HOST_TASKS_PATH,
+  compareVersions,
+  parsePairInput,
+  parsePairLink,
+  updateCheckDelays,
+} from "@herdr-pocket/protocol";
 import type {
   Agent,
   Device,
+  HostTasksListResponse,
+  HostTasksWriteResponse,
   JoinClaim,
   JoinTicket,
   LogEntry,
@@ -24,12 +34,41 @@ import type {
   ServerFrame,
   SpaceInfo,
   ToolUpdateJobSnapshot,
+  WorkspaceTask,
 } from "@herdr-pocket/protocol";
 import { CONFIG_DIR, CONFIG_PATH, CONTROL_SOCKET, loadConfig, saveConfig, type HostConfig } from "./config.ts";
 import { Host, HOSTD_VERSION, formatHostdLogLine } from "./host.ts";
 import { clipChars, redactLine } from "./logbuf.ts";
 import { IS_WINDOWS } from "./platform.ts";
 import { lineSplitter } from "./util.ts";
+import {
+  AGENT_WAIT_DEFAULT_TIMEOUT_MS,
+  HRP_POLL_MS,
+  READINESS_SCREEN_LINES,
+  SPLIT_READY_DEFAULT_TIMEOUT_MS,
+  SPLIT_VALID_FLAGS,
+  TASKS_ADD_VALID_FLAGS,
+  TASKS_BATCH_VALID_FLAGS,
+  TASKS_LIST_VALID_FLAGS,
+  agentWaitOutcome,
+  guideParseError,
+  guideUnknownAgentsSubcommand,
+  guideUnknownCommand,
+  guideUnknownTasksSubcommand,
+  isLegacyHostTasksCommitFallback,
+  isValidHostTasksListResponse,
+  isValidHostTasksWriteResponse,
+  newPaneWatch,
+  normalizeSplitArgv,
+  normalizeTasksArgv,
+  observePane,
+  paneRecoveryNext,
+  parseBatchTasksPayload,
+  parseTimeoutSeconds,
+  preflightPeerText,
+  type CliGuide,
+  type PaneWatch,
+} from "./hrpAiErgonomics.ts";
 import { SERVICE_HELP, control as controlAt, serviceCommand } from "./winservice.ts";
 import { UPDATE_HELP, currentRegion, readClientConfig, updateCommand, versionCommand, watchForUpdates } from "@herdr-pocket/update";
 import { CONFIG_HELP, configCommand } from "./configcmd.ts";
@@ -150,7 +189,7 @@ const SPATIAL_INTENT_SPECS = [
     targetKind: "bound-tab",
     defaultScope: "caller-bound-tab",
     kind: "write" as const,
-    usage: "hrp split [--panes TOTAL] [--harness self|ID|shell] [--grid COLSxROWS] [--dry-run] [--request-id ID]",
+    usage: "hrp split [--panes TOTAL] [--harness self|ID|shell] [--grid COLSxROWS] [--dry-run] [--request-id ID] [--wait-ready] [--task TEXT] [--timeout S]",
     example: "hrp split --panes 4",
     summary: "TOTAL includes existing panes; new panes default to shells. Adds panes in your bound tab and rebalances all panes to exact 1/N equal area.",
     aliases: [],
@@ -213,7 +252,7 @@ const COMMAND_CATALOG: readonly CommandMeta[] = [
     usage: "hrp split [--panes TOTAL] [--harness self|ID|shell] [--grid COLSxROWS]",
     kind: "write",
     summary: "在当前绑定 Tab 内等分新增分屏（省略 --panes 默认 +1；TOTAL 含现有窗格；self=自身 harness，默认空 shell；自动等面积网格如 4→2×2、5→3+2）",
-    extra: "--dry-run --request-id",
+    extra: "--dry-run --request-id --wait-ready --task --timeout",
     verb: "split",
     targetKind: "bound-tab",
     defaultScope: "caller-bound-tab",
@@ -244,12 +283,24 @@ const COMMAND_CATALOG: readonly CommandMeta[] = [
     example: "hrp agents read <thread-pointer>",
   },
   {
+    id: "tasks",
+    group: "manage",
+    usage: "hrp tasks [list|add|batch]",
+    kind: "write",
+    summary: "查看、创建或批量导入日历任务（alias: hrp task；直连 /v1/host/tasks，秒级同步到桌面/手机日历）",
+    extra: "list add batch --date --time --priority --goal --notes --wake --file",
+    verb: "tasks",
+    targetKind: "relay-tasks",
+    defaultScope: "host-tasks",
+    example: "hrp tasks add '<title>' --date 2026-12-15 --time 09:30-10:30 --priority p0",
+  },
+  {
     id: "agents",
     group: "manage",
     usage: "hrp agents [subcmd]",
     kind: "write",
-    summary: "查看或操控跨主机 Agent（list/self/find/tell/reply/receipt/send/keys/stop）",
-    extra: "list self find tell reply receipt read send keys stop",
+    summary: "查看或操控跨主机 Agent（list/self/find/tell/reply/receipt/wait/send/keys/stop）",
+    extra: "list self find tell reply receipt wait read send keys stop",
     verb: "agents",
     targetKind: "agent-or-thread-pointer",
     defaultScope: "target-agent",
@@ -436,6 +487,9 @@ async function main(): Promise<void> {
       return devicesCommand(rest, leadingFlags);
     case "spaces":
       return spacesCommand(rest, leadingFlags);
+    case "tasks":
+    case "task":
+      return tasksCommand(rest, leadingFlags);
     case "where":
       return peerCommand("where", rest, leadingFlags);
     case "whoami":
@@ -488,8 +542,8 @@ async function main(): Promise<void> {
     case "update":
       return updateCli(rest);
     default: {
-      const ctx = resolveOutputContext(leadingFlags);
-      failCtx(ctx, cmd, "usage", `unknown command: ${cmd}`, EXIT_USAGE, ["hrp --help", "hrp capabilities --json"]);
+      const ctx = resolveOutputContext(extractOutputFlags(rest, leadingFlags).flags);
+      failGuide(ctx, cmd, guideUnknownCommand(cmd), EXIT_USAGE, { changed: false });
     }
   }
 }
@@ -680,6 +734,10 @@ async function helpCommand(argv: string[], leadingFlags: OutputModeFlags): Promi
       { prefix: "hrp plugin computer-use", leadingFlags: flags, viaPluginNamespace: true },
       { isHelp: true, subcommand: rest[1] },
     );
+    return;
+  }
+  if (topic === "tasks" || topic === "task") {
+    printTasksHelp(ctx);
     return;
   }
   if (topic === "logs") {
@@ -1635,7 +1693,14 @@ function printSplitHelp(ctx: OutputContext): void {
         "--grid <COLSxROWS>": "Explicit columns × rows target grid (e.g. 3x2 = 3 columns, 2 rows; must equal TOTAL).",
         "--dry-run": "Preview exact planned equal-area layout and ASCII map with 0 spawns and 0 writes.",
         "--request-id <ID>": "Idempotency key so retries return the original receipt without double-spawning.",
+        "--wait-ready": "Return only after every new pane can take input (composer drawn or idle + still screen); exits 1 with PANE_NOT_READY and a startup diagnosis if a program falls back to its shell, stops on a question, or times out.",
+        "--task <TEXT>": "First instruction for each new agent pane (implies --wait-ready; delivered with hrp agents tell; aliases --prompt/--message/--text; <= 4096 chars).",
+        "--timeout <S>": `Readiness budget in seconds (default ${SPLIT_READY_DEFAULT_TIMEOUT_MS / 1000}; 2m also works).`,
       },
+      notes: [
+        "New panes start in your own working directory; there is no --cwd. For another directory or harness flags: --harness shell --wait-ready, then hrp agents send --raw <pane> 'cd <dir> && codex -m <model>'.",
+        "Without --wait-ready, readiness is a snapshot taken right after spawning (readinessVerified: false).",
+      ],
       example: spec.example,
     });
     return;
@@ -1649,9 +1714,14 @@ function printSplitHelp(ctx: OutputContext): void {
     "  --grid <COLSxROWS>      explicit columns × rows layout (e.g. 3x2 = 3 cols, 2 rows)",
     "  --dry-run               preview exact layout with 0 spawns and 0 writes",
     "  --request-id <ID>       safe retry key (returns original receipt without double-spawning)",
+    "  --wait-ready            return only when each new pane can take input; PANE_NOT_READY + diagnosis if it exits/blocks/times out",
+    "  --task <TEXT>           first instruction for each new agent pane (implies --wait-ready; alias --prompt/--message)",
+    `  --timeout <S>           readiness budget (default ${SPLIT_READY_DEFAULT_TIMEOUT_MS / 1000}s)`,
+    "  new panes start in your cwd (no --cwd): use --harness shell, then hrp agents send --raw <pane> 'cd <dir> && codex'",
     "examples:",
     "  hrp split --panes 4",
-    "  hrp split --panes 3 --harness codex",
+    "  hrp split --panes 3 --harness codex --wait-ready",
+    "  hrp split --panes 2 --harness codex --task 'Read SPEC.md and start step 1'",
     "  hrp split --panes 4 --dry-run",
   ];
   process.stdout.write(`${lines.join("\n")}\n`);
@@ -1701,6 +1771,7 @@ function printAgentsHelp(ctx: OutputContext): void {
         "hrp agents tell [--mode auto|steer|restart|queue] [--interrupt|--restart] [--queue] [--wait] <agent-key> <text>",
         "hrp agents reply <message-id> <text>",
         "hrp agents receipt <message-id>",
+        "hrp agents wait <device>/<agent> [--timeout 600|10m]",
         "hrp agents [list] [--all] [--device <name|id>]",
         "hrp agents send [--mode auto|steer|restart|queue] [--interrupt|--restart] [--queue] <device>/<agent> <text...>",
         "hrp agents keys <device>/<agent> <key...>",
@@ -1715,6 +1786,8 @@ function printAgentsHelp(ctx: OutputContext): void {
     "  hrp agents read TARGET [--view terminal|thread] [--lines N] [--max-bytes B] [--before CURSOR]",
     "  hrp agents tell [--mode auto|steer|restart|queue] [--interrupt|--restart] [--queue] [--wait] <agent-key> <text>  (auto-steers busy peers mid-turn; --interrupt/--mode restart interrupts & sends immediately; --queue waits until turn ends)",
     "  hrp agents reply <message-id> <text> | hrp agents receipt <message-id>",
+    "  hrp agents wait <device>/<agent> [--timeout 600]  (blocks until the peer stops working: idle|blocked|exited|missing)",
+    "  New agents: hrp split --panes N --harness codex --task '<text>' (there is no agents create). Messages: <= 4096 chars; --json works anywhere.",
     "  hrp agents [list] [--all] [--device <name|id>] [--json|--ai|--human]",
     "  hrp agents send [--raw] [--mode auto|steer|restart|queue] [--interrupt|--restart] [--queue] <device>/<agent> <text...>",
     "  Shell recovery: inspect `hrp --json agents list --all`, then `hrp agents send --raw <key> 'codex resume <session-id>'`.",
@@ -1780,13 +1853,15 @@ function renderSpatialMutationOutput(
     createdPaneIds?: string[];
     unchangedPaneIds?: string[];
     createdTargets?: string[];
-    readiness?: Array<{ paneId: string; target: string; harness: string; ready: boolean; status?: string }>;
+    readiness?: Array<{ paneId: string; target: string; harness: string; ready: boolean; status?: string; reason?: string }>;
     layout?: SpatialTabLayout | null;
+    readinessVerified?: boolean;
   },
+  extraNext?: string[],
 ): void {
   const next = receipt.dryRun
     ? [command === "split" ? "hrp split --panes " + (receipt.targetPaneCount ?? "") : "hrp tab rebalance"]
-    : ["hrp where"];
+    : [...(extraNext ?? []), "hrp where"];
 
   if (ctx.mode === "json") {
     printJsonEnvelope(command, receipt, { next });
@@ -1811,9 +1886,12 @@ function renderSpatialMutationOutput(
     lines.push(
       "new_panes: " +
         receipt.readiness
-          .map((r) => `${r.paneId}=${r.target}(${r.harness},${r.ready ? "ready" : r.status ?? "starting"})`)
+          .map((r) => `${r.paneId}=${r.target}(${r.harness},${r.ready ? "ready" : r.status ?? "starting"}${r.reason ? `: ${r.reason}` : ""})`)
           .join(" | "),
     );
+    if (receipt.readinessVerified === false) {
+      lines.push("readiness: snapshot only (program may still be starting or may exit); verify with: " + (extraNext ?? []).join(" | "));
+    }
   }
   process.stdout.write(`${lines.join("\n")}\n`);
 }
@@ -1834,10 +1912,13 @@ async function splitCommand(argv: string[], leadingFlags: OutputModeFlags): Prom
     );
   }
 
+  const normalized = normalizeSplitArgv(rest);
+  if ("error" in normalized) failGuide(ctx, "split", normalized.error, EXIT_USAGE, { changed: false });
+
   let parsed;
   try {
     parsed = parseArgs({
-      args: rest,
+      args: normalized.argv,
       allowPositionals: true,
       options: {
         panes: { type: "string" },
@@ -1845,17 +1926,30 @@ async function splitCommand(argv: string[], leadingFlags: OutputModeFlags): Prom
         grid: { type: "string" },
         "dry-run": { type: "boolean", default: false },
         "request-id": { type: "string" },
+        "wait-ready": { type: "boolean", default: false },
+        timeout: { type: "string" },
+        task: { type: "string" },
         help: { type: "boolean", short: "h", default: false },
       },
     });
   } catch (err) {
-    failCtx(ctx, "split", "usage", (err as Error).message, EXIT_USAGE, ["hrp split --help"], { changed: false });
+    failGuide(ctx, "split", guideParseError("split", err, SPLIT_VALID_FLAGS), EXIT_USAGE, { changed: false });
   }
 
   const { values, positionals } = parsed;
   if (values.help) {
     printSplitHelp(ctx);
     return;
+  }
+  const task = values.task;
+  if (task !== undefined) {
+    const bad = preflightPeerText(task, "split --task");
+    if (bad) failGuide(ctx, "split", bad, EXIT_USAGE, { changed: false });
+  }
+  const waitReady = Boolean(values["wait-ready"]) || task !== undefined;
+  const readyTimeoutMs = values.timeout === undefined ? SPLIT_READY_DEFAULT_TIMEOUT_MS : parseTimeoutSeconds(values.timeout);
+  if (readyTimeoutMs === null) {
+    failCtx(ctx, "split", "usage", `--timeout must be seconds like 45 or 2m (got "${values.timeout}"). Nothing changed.`, EXIT_USAGE, ["hrp split --help"], { changed: false });
   }
   if (positionals.length > 0) {
     failCtx(
@@ -1920,7 +2014,117 @@ async function splitCommand(argv: string[], leadingFlags: OutputModeFlags): Prom
     dryRun: Boolean(values["dry-run"]),
     ...(values["request-id"] ? { requestId: values["request-id"] } : {}),
   });
-  renderSpatialMutationOutput(ctx, "split", receipt);
+  const aliasNote = normalized.aliased.length ? { aliasedFlags: normalized.aliased } : {};
+  const created = Array.isArray(receipt?.readiness) ? (receipt.readiness as SplitReadiness[]) : [];
+  if (!waitReady || receipt?.dryRun || created.length === 0) {
+    const unverified = created.some((r) => r.harness !== "shell");
+    renderSpatialMutationOutput(ctx, "split", {
+      ...receipt,
+      ...aliasNote,
+      ...(unverified ? { readinessVerified: false } : {}),
+    }, unverified ? created.filter((r) => r.harness !== "shell").map((r) => `hrp agents wait ${r.target}`) : undefined);
+    return;
+  }
+
+  const watches = await waitForSplitPanes(created, readyTimeoutMs);
+  const readiness = created.map((r, i) => {
+    const w = watches[i]!;
+    return {
+      ...r,
+      ready: w.state === "ready",
+      status: w.state,
+      ...(w.how ? { readyBy: w.how } : {}),
+      ...(w.reason ? { reason: w.reason } : {}),
+      ...(w.diagnosis ? { diagnosis: w.diagnosis } : {}),
+    };
+  });
+  const deliveries: Array<Record<string, unknown>> = [];
+  if (task !== undefined) {
+    for (const w of watches) {
+      if (w.state !== "ready" || w.harness === "shell") {
+        deliveries.push({ target: w.target, ok: false, skipped: w.harness === "shell" ? "shell pane takes no peer prose" : `pane ${w.state}` });
+        continue;
+      }
+      try {
+        const r = await control({ op: "peer", action: "tell", hint: selfHintFromEnv(), target: w.target, id: w.target, text: task });
+        deliveries.push(r?.ok ? { target: w.target, ok: true, id: r.result?.id, delivery: r.result?.delivery } : { target: w.target, ok: false, error: r?.error ?? "tell failed" });
+      } catch (err) {
+        deliveries.push({ target: w.target, ok: false, error: (err as Error).message });
+      }
+    }
+  }
+  const failed = watches.filter((w) => w.state !== "ready");
+  const undelivered = deliveries.filter((d) => !d.ok && !d.skipped);
+  const data = {
+    ...receipt,
+    ...aliasNote,
+    readinessVerified: true,
+    readiness,
+    ...(task !== undefined ? { taskDeliveries: deliveries } : {}),
+  };
+  if (failed.length || undelivered.length) {
+    const first = failed[0];
+    failGuide(
+      ctx,
+      "split",
+      {
+        code: failed.length ? "PANE_NOT_READY" : "TASK_NOT_DELIVERED",
+        message: failed.length
+          ? `${failed.length}/${watches.length} new pane(s) did not become ready: ${failed.map((w) => `${w.target} ${w.state}${w.reason ? ` (${w.reason})` : ""}`).join("; ")}. The layout change is kept.`
+          : `task was not delivered to ${undelivered.map((d) => String(d.target)).join(", ")}.`,
+        ...(first?.diagnosis ? { hint: first.diagnosis.hint } : {}),
+        next: first ? paneRecoveryNext(first) : ["hrp where --json"],
+      },
+      EXIT_FAIL,
+      data,
+    );
+  }
+  renderSpatialMutationOutput(ctx, "split", data);
+}
+
+interface SplitReadiness {
+  paneId: string;
+  terminalId?: string;
+  target: string;
+  harness: string;
+  ready: boolean;
+  status?: string;
+}
+
+/** Watches freshly split panes until each can take input, exits, blocks on a question, or times out. */
+async function waitForSplitPanes(created: SplitReadiness[], timeoutMs: number): Promise<PaneWatch[]> {
+  const startedAt = Date.now();
+  let watches = created.map((r) => newPaneWatch(r.target, r.harness, startedAt));
+  for (;;) {
+    const now = Date.now();
+    const daemon = await control({ op: "state" }, 2000).catch(() => null);
+    const agents: Agent[] = Array.isArray(daemon?.agents) ? (daemon.agents as Agent[]) : [];
+    const selfDevice = typeof daemon?.deviceId === "string" ? daemon.deviceId : undefined;
+    watches = await Promise.all(
+      watches.map(async (w) => {
+        if (w.state !== "starting" && w.state !== "missing") return w;
+        const agent = agents.find((a) => a.key === w.target);
+        let screen = "";
+        if (selfDevice && w.harness !== "shell") {
+          const r = await control(
+            { op: "call", to: selfDevice, method: "terminal.read", params: { agent: w.target, lines: READINESS_SCREEN_LINES } },
+            4000,
+          ).catch(() => null);
+          screen = typeof r?.result?.text === "string" ? r.result.text : "";
+        }
+        return observePane(w, agent, screen, now, startedAt);
+      }),
+    );
+    if (watches.every((w) => w.state !== "starting" && w.state !== "missing")) return watches;
+    if (now - startedAt >= timeoutMs) {
+      return watches.map((w) =>
+        w.state === "starting" || w.state === "missing"
+          ? { ...w, reason: `not ready after ${Math.round(timeoutMs / 1000)}s (${w.reason ?? "still starting"})` }
+          : w,
+      );
+    }
+    await delay(HRP_POLL_MS);
+  }
 }
 
 async function tabCommand(argv: string[], leadingFlags: OutputModeFlags): Promise<void> {
@@ -2025,10 +2229,8 @@ async function peerCommand(
   invocation?: string,
 ) {
   const { flags, rest } = extractLeadingOutputFlags(argv);
-  const extracted =
-    action === "where" || action === "find" || action === "receipt"
-      ? extractOutputFlags(rest, { ...leadingFlags, ...flags })
-      : { flags: { ...leadingFlags, ...flags }, rest };
+  // `--json` / `--ai` / `--human` work anywhere before `--` (AI callers append them: `hrp agents tell X msg --json`).
+  const extracted = extractOutputFlags(rest, { ...leadingFlags, ...flags });
   const ctx = resolveOutputContext(extracted.flags);
 
   let parsed;
@@ -2047,9 +2249,14 @@ async function peerCommand(
       },
     });
   } catch (err) {
-    failCtx(ctx, action === "where" ? "where" : `agents ${action}`, "usage", (err as Error).message, EXIT_USAGE, [
-      action === "where" ? "hrp where --help" : "hrp agents --help",
-    ]);
+    failGuide(
+      ctx,
+      action === "where" ? "where" : `agents ${action}`,
+      guideParseError(action === "where" ? "where" : `agents ${action}`, err, [
+        "--mode", "--interrupt", "--restart", "--steer", "--queue", "--wait", "--json", "--ai", "--help",
+      ]),
+      EXIT_USAGE,
+    );
   }
   const { positionals, values } = parsed;
   if (values.help) {
@@ -2129,6 +2336,8 @@ async function peerCommand(
     return emit(await callLocalPeerControl(ctx, cmdName, "status", { id: target, includeMeta: true }));
   }
   if (!words.length) failCtx(ctx, cmdName, "usage", "missing peer message text", EXIT_USAGE);
+  const badText = preflightPeerText(words.join(" "), cmdName);
+  if (badText) failGuide(ctx, cmdName, badText, EXIT_USAGE, { changed: false });
   let deliveryFlags: ReturnType<typeof resolvePeerDeliveryFlags>;
   try {
     deliveryFlags = resolvePeerDeliveryFlags({
@@ -2199,6 +2408,7 @@ async function boundShellTarget(args: string[]): Promise<string | undefined> {
 async function agentsCommand(argv: string[], leadingFlags: OutputModeFlags): Promise<void> {
   const first = argv[0];
   if (first === "self") return peerCommand("where", argv.slice(1), leadingFlags, "agents self");
+  if (first === "wait") return agentsWaitCommand(argv.slice(1), leadingFlags);
   if (first && ["find", "tell", "reply", "receipt"].includes(first)) return peerCommand(first, argv.slice(1), leadingFlags);
   if (first === "send") {
     const sendArgs = argv.slice(1);
@@ -2232,10 +2442,7 @@ async function agentsCommand(argv: string[], leadingFlags: OutputModeFlags): Pro
       },
     });
   } catch (err) {
-    failCtx(ctx, "agents", "usage", (err as Error).message, EXIT_USAGE, [
-      "hrp agents list [--all]",
-      "hrp agents read <device>/<agent>",
-    ]);
+    failGuide(ctx, "agents", guideParseError("agents list", err, ["--all", "--device", "--json", "--ai", "--help"]), EXIT_USAGE);
   }
   const { values, positionals } = parsed;
   if (values.help) {
@@ -2243,14 +2450,7 @@ async function agentsCommand(argv: string[], leadingFlags: OutputModeFlags): Pro
     return;
   }
   if (positionals.length > 0) {
-    failCtx(
-      ctx,
-      "agents",
-      "usage",
-      `unknown agents subcommand: ${positionals[0]} (expected list|read|send|keys|stop)`,
-      EXIT_USAGE,
-      ["hrp agents list", "hrp agents read <device>/<agent>"],
-    );
+    failGuide(ctx, "agents", guideUnknownAgentsSubcommand(positionals[0]!), EXIT_USAGE, { changed: false });
   }
 
   needConfig(ctx, "agents list");
@@ -2339,6 +2539,751 @@ async function agentsCommand(argv: string[], leadingFlags: OutputModeFlags): Pro
     }
   }
   process.stdout.write(`${lines.join("\n")}\n`);
+}
+
+/** Resolves `<device-name|id>/<local|key>` (or a full agent key) against a state snapshot. */
+function resolveAgentKey(s: State, target: string): string | undefined {
+  if (s.agents.some((a) => a.key === target)) return target;
+  const slash = target.lastIndexOf("/");
+  if (slash <= 0) {
+    const byLocal = s.agents.filter((a) => a.localId === target || a.key.endsWith(`/hc:${target}`));
+    return byLocal.length === 1 ? byLocal[0]!.key : undefined;
+  }
+  const device = target.slice(0, slash);
+  const local = target.slice(slash + 1);
+  const ids = s.devices.some((d) => d.id === device) ? [device] : s.devices.filter((d) => d.name === device).map((d) => d.id);
+  if (ids.length !== 1) return undefined;
+  return `${ids[0]}/${local.includes(":") ? local : `hc:${local}`}`;
+}
+
+/**
+ * `hrp agents wait <target>`: blocks until the peer is not `working` (finished its turn, blocked
+ * on a prompt, exited to its shell, or gone). Replaces `herdr-core wait` + repeated screen reads.
+ */
+async function agentsWaitCommand(argv: string[], leadingFlags: OutputModeFlags): Promise<void> {
+  const { flags, rest } = extractOutputFlags(argv, leadingFlags);
+  const ctx = resolveOutputContext(flags);
+  let parsed;
+  try {
+    parsed = parseArgs({
+      args: rest,
+      allowPositionals: true,
+      options: { timeout: { type: "string" }, help: { type: "boolean", short: "h", default: false } },
+    });
+  } catch (err) {
+    failGuide(ctx, "agents wait", guideParseError("agents wait", err, ["--timeout", "--json", "--ai", "--help"]), EXIT_USAGE);
+  }
+  const usage = "hrp agents wait <device>/<agent> [--timeout 600|10m]";
+  if (parsed.values.help) {
+    if (ctx.mode === "json") {
+      printJsonEnvelope("agents wait help", {
+        usage,
+        summary: "Block until the peer is not working: idle (turn finished), blocked (needs input), exited (back to shell) or missing.",
+        defaults: { timeoutSeconds: AGENT_WAIT_DEFAULT_TIMEOUT_MS / 1000 },
+        exitCodes: { idle: 0, blocked: 0, exited: 1, missing: 1, timeout: 1 },
+      });
+    } else {
+      process.stdout.write(`${usage}\n  returns when the peer stops working: idle | blocked | exited | missing (timeout default ${AGENT_WAIT_DEFAULT_TIMEOUT_MS / 1000}s)\n`);
+    }
+    return;
+  }
+  const target = parsed.positionals[0];
+  if (!target) failCtx(ctx, "agents wait", "usage", `usage: ${usage}`, EXIT_USAGE, ["hrp agents list"]);
+  const timeoutMs = parsed.values.timeout === undefined ? AGENT_WAIT_DEFAULT_TIMEOUT_MS : parseTimeoutSeconds(parsed.values.timeout);
+  if (timeoutMs === null) failCtx(ctx, "agents wait", "usage", `--timeout must be seconds like 600 or 10m (got "${parsed.values.timeout}").`, EXIT_USAGE, [usage]);
+  needConfig(ctx, "agents wait");
+  const startedAt = Date.now();
+  let first = await state();
+  const key = resolveAgentKey(first, target);
+  if (!key) failCtx(ctx, "agents wait", "not_found", `no agent matches "${target}".`, EXIT_FAIL, ["hrp agents list --all"]);
+  let sawWorking = false;
+  for (;;) {
+    const agent = first.agents.find((a) => a.key === key);
+    const outcome = agentWaitOutcome(agent);
+    if (outcome === "working") sawWorking = true;
+    const waitedMs = Date.now() - startedAt;
+    if (outcome !== "working" || waitedMs >= timeoutMs) {
+      const timedOut = outcome === "working";
+      const pointer = agent?.sessionKey ? encodeThreadPointer({ deviceId: agent.deviceId, agentKey: key, sessionKey: agent.sessionKey }) : undefined;
+      const data = {
+        target: key,
+        outcome: timedOut ? "timeout" : outcome,
+        status: agent?.status ?? null,
+        turn: agent?.turn ?? null,
+        sawWorking,
+        waitedMs,
+        ...(pointer ? { threadPointer: pointer } : {}),
+      };
+      const readFlag = agent?.deviceId === first.deviceId ? " --local" : "";
+      const next =
+        outcome === "exited"
+          ? [`hrp agents read ${key}${readFlag} --lines 40`, `hrp agents send --raw ${key} '<harness>'`]
+          : outcome === "missing"
+            ? ["hrp agents list --all"]
+            : timedOut
+              ? [`hrp agents wait ${key}`, `hrp agents read ${key}${readFlag} --lines 40`]
+              : [pointer ? `hrp agents read ${pointer}` : `hrp agents read ${key}${readFlag} --lines 80`];
+      if (timedOut || outcome === "exited" || outcome === "missing") process.exitCode = EXIT_FAIL;
+      if (ctx.mode === "json") {
+        const okOutcome = !timedOut && outcome !== "exited" && outcome !== "missing";
+        printJsonEnvelope("agents wait", data, {
+          ok: okOutcome,
+          ...(okOutcome
+            ? {}
+            : {
+                error: {
+                  code: timedOut ? "WAIT_TIMEOUT" : outcome === "exited" ? "AGENT_EXITED" : "AGENT_MISSING",
+                  message: timedOut
+                    ? `${key} was still working after ${Math.round(waitedMs / 1000)}s`
+                    : outcome === "exited"
+                      ? `${key} exited back to its shell`
+                      : `${key} is no longer listed`,
+                },
+              }),
+          next,
+        });
+      } else {
+        process.stdout.write(`hrp agents wait · ${key} · ${data.outcome} after ${Math.round(waitedMs / 1000)}s${sawWorking ? "" : " (was not working when the wait started)"}\nnext: ${next.join(" | ")}\n`);
+      }
+      return;
+    }
+    await delay(HRP_POLL_MS);
+    first = await state();
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Calendar tasks (`hrp tasks list|add|batch`, alias `hrp task`)
+// ---------------------------------------------------------------------------
+
+function printTasksHelp(ctx: OutputContext): void {
+  const examples = [
+    "hrp tasks list --date today --json",
+    "hrp tasks add '对齐首店包体' --date 2026-12-15 --time 09:30-10:30 --priority p0 --goal '确认发版窗口' --wake",
+    "hrp tasks batch --file tasks.json --json",
+    "cat tasks.json | hrp tasks batch --json",
+  ];
+  if (ctx.mode === "json") {
+    printJsonEnvelope(
+      "tasks help",
+      {
+        command: "tasks",
+        aliases: ["hrp task"],
+        endpoint: HOST_TASKS_PATH,
+        maxBatchPerRequest: HOST_TASKS_MAX_BATCH,
+        subcommands: [
+          "hrp tasks [list] [--date YYYY-MM-DD|today|backlog] [--status todo|doing|review|done] [--priority p0|p1|p2] [--source hrp|manual|assistant|upstream] [--query TEXT] [--limit N]",
+          "hrp tasks add <title> [--title TEXT] [--date YYYY-MM-DD|today|backlog] [--time HH:MM|HH:MM-HH:MM] [--priority p0|p1|p2] [--status todo|doing|review|done] [--goal TEXT] [--notes TEXT] [--wake|--no-wake] [--id ID] [--ref TEXT] [--url URL] [--space KEY] [--assignee KEY]",
+          "hrp tasks batch [--file <path.json> | --stdin]  (JSON array `[...]` or `{ \"tasks\": [...] }`; auto-chunks >60)",
+        ],
+        examples,
+      },
+      { next: examples.slice(0, 3) },
+    );
+    return;
+  }
+  const lines = [
+    "hrp tasks — list, create, or batch-import calendar tasks directly via /v1/host/tasks (alias: hrp task)",
+    "usage:",
+    "  hrp tasks [list] [--date YYYY-MM-DD|today|backlog] [--status todo|doing|review|done] [--priority p0|p1|p2] [--query TEXT] [--limit N]",
+    "  hrp tasks add <title> [--date YYYY-MM-DD|today|backlog] [--time HH:MM|HH:MM-HH:MM] [--priority p0|p1|p2] [--goal TEXT] [--notes TEXT] [--wake|--no-wake] [--id ID]",
+    `  hrp tasks batch [--file <path.json> | --stdin]   (JSON array or { "tasks": [...] }; auto-chunks in batches of ${HOST_TASKS_MAX_BATCH})`,
+    "aliases: ls -> list · create|new -> add · import -> batch · --date_key/--scheduled-time/--note/--q accepted",
+    "examples:",
+    ...examples.map((e) => `  ${e}`),
+  ];
+  process.stdout.write(`${lines.join("\n")}\n`);
+}
+
+interface PartialBatchCommitState {
+  committedBeforeError: number;
+  committedChunks: number;
+  failedChunkIndex: number;
+  remainingCount: number;
+  committedTaskIds: string[];
+}
+
+/**
+ * Authenticated HTTP request to `/v1/host/tasks` with:
+ * - Honest post-send transport uncertainty (`uncertain: true, changed: null`) when a POST fails
+ *   after transmission or returns a truncated/malformed HTTP 200 receipt.
+ * - Strict receipt validation before callers iterate `res.tasks`.
+ */
+async function requestHostTasks<T>(
+  ctx: OutputContext,
+  command: string,
+  cfg: HostConfig,
+  path: string,
+  init: {
+    method?: "GET" | "POST";
+    body?: unknown;
+    expect: "list" | "write";
+    dryRun?: boolean;
+    allowLegacyWriteFallback?: boolean;
+    inFlightChunkSize?: number;
+    partial?: PartialBatchCommitState;
+  },
+): Promise<T> {
+  const method = init.method ?? (init.body ? "POST" : "GET");
+  // Every POST — including `dryRun: true` preflights, because an older relay ignoring `dryRun` could have committed —
+  // must report `uncertain: true, changed: null` on transport drops, 5xx, or invalid/truncated HTTP 200 receipts.
+  const mayHaveMutated = method === "POST";
+  const inFlightChunkSize = init.inFlightChunkSize ?? (mayHaveMutated ? 1 : 0);
+  const partial = init.partial && init.partial.committedBeforeError > 0 ? init.partial : undefined;
+  const committedBeforeError = partial?.committedBeforeError ?? 0;
+
+  const definiteErrorData: Record<string, unknown> = partial
+    ? {
+        changed: true,
+        uncertain: false,
+        committedBeforeError,
+        committedChunks: partial.committedChunks,
+        failedChunkIndex: partial.failedChunkIndex,
+        remainingCount: partial.remainingCount,
+        committedTaskIds: partial.committedTaskIds,
+      }
+    : { changed: false, uncertain: false };
+
+  const uncertainErrorData: Record<string, unknown> = {
+    changed: mayHaveMutated ? null : false,
+    uncertain: mayHaveMutated,
+    committedBeforeError,
+    ...(mayHaveMutated ? { inFlightChunkSize } : {}),
+    ...(partial
+      ? {
+          committedChunks: partial.committedChunks,
+          failedChunkIndex: partial.failedChunkIndex,
+          remainingCount: partial.remainingCount,
+          committedTaskIds: partial.committedTaskIds,
+        }
+      : {}),
+  };
+
+  const partialSuffix = partial
+    ? ` (WARNING: ${committedBeforeError} task(s) from ${partial.committedChunks} earlier chunk(s) ALREADY committed before chunk #${partial.failedChunkIndex} failed; do NOT blindly replay already-committed tasks.)`
+    : "";
+  const uncertainHint = init.dryRun
+    ? "A dry-run preflight POST failed ambiguously; an older relay that ignores `dryRun` may have already committed this chunk. Check `hrp tasks list --json` before retrying to avoid duplicate tasks."
+    : "The in-flight write may have already committed on the relay before the response was lost or truncated. Check `hrp tasks list --json` before retrying to avoid duplicate tasks.";
+
+  let res: Response;
+  try {
+    res = await fetch(cfg.server.replace(/\/+$/, "") + path, {
+      method,
+      headers: {
+        "Content-Type": "application/json",
+        Authorization: `Bearer ${cfg.token}`,
+      },
+      body: init.body ? JSON.stringify(init.body) : undefined,
+      signal: AbortSignal.timeout(20_000),
+    });
+  } catch (e) {
+    const baseMsg = unreachable(cfg.server, e).message;
+    if (mayHaveMutated) {
+      failGuide(
+        ctx,
+        command,
+        {
+          code: "relay_unreachable",
+          message: `${baseMsg} — write outcome for ${inFlightChunkSize} in-flight task(s) is uncertain.${partialSuffix}`,
+          hint: uncertainHint,
+          next: ["hrp tasks list --json", "hrp status"],
+        },
+        EXIT_FAIL,
+        uncertainErrorData,
+      );
+    }
+    failCtx(ctx, command, "relay_unreachable", baseMsg, EXIT_FAIL, ["hrp status"], definiteErrorData);
+  }
+
+  let rawText: string;
+  try {
+    rawText = await res.text();
+  } catch (e) {
+    const msg = `response stream dropped while reading HTTP ${res.status}: ${(e as Error).message}`;
+    if (mayHaveMutated) {
+      failGuide(
+        ctx,
+        command,
+        {
+          code: "INVALID_RECEIPT",
+          message: `${msg} — write outcome for ${inFlightChunkSize} in-flight task(s) is uncertain.${partialSuffix}`,
+          hint: uncertainHint,
+          next: ["hrp tasks list --json", "hrp status"],
+        },
+        EXIT_FAIL,
+        uncertainErrorData,
+      );
+    }
+    failCtx(ctx, command, "INVALID_RECEIPT", msg, EXIT_FAIL, ["hrp status"], definiteErrorData);
+  }
+
+  let parsed: unknown = null;
+  let parseErr: string | null = null;
+  if (rawText.trim()) {
+    try {
+      parsed = JSON.parse(rawText);
+    } catch (e) {
+      parseErr = (e as Error).message;
+    }
+  } else {
+    parseErr = "empty response body";
+  }
+
+  const errObj =
+    parsed && typeof parsed === "object" && !Array.isArray(parsed)
+      ? ((parsed as Record<string, unknown>).error as { code?: string; message?: string } | undefined)
+      : undefined;
+
+  if (res.status === 401) {
+    failCtx(ctx, command, "unauthorized", `${errObj?.message ?? "relay rejected host token (401)"}${partialSuffix}`, EXIT_AUTH, ["hrp status", "hrp login"], definiteErrorData);
+  }
+  if (res.status === 404) {
+    failGuide(
+      ctx,
+      command,
+      {
+        code: "HOST_TASKS_UNSUPPORTED",
+        message: `relay does not expose ${HOST_TASKS_PATH} yet (HTTP 404).${partialSuffix}`,
+        hint: "Upgrade the relay server to a build that supports `/v1/host/tasks` (v0.3.28+).",
+        next: ["hrp status", "hrp version --check"],
+      },
+      EXIT_FAIL,
+      definiteErrorData,
+    );
+  }
+  if (!res.ok) {
+    const code = errObj?.code ?? (res.status === 409 ? "conflict" : res.status === 400 ? "bad_request" : `http_${res.status}`);
+    if (mayHaveMutated && res.status >= 500) {
+      const message = `${errObj?.message ?? `HTTP ${res.status}`} — write outcome for ${inFlightChunkSize} in-flight task(s) is uncertain.${partialSuffix}`;
+      failGuide(
+        ctx,
+        command,
+        {
+          code,
+          message,
+          hint: uncertainHint,
+          next: ["hrp tasks list --json", "hrp status"],
+        },
+        EXIT_FAIL,
+        uncertainErrorData,
+      );
+    }
+    const message = `${errObj?.message ?? `HTTP ${res.status}`}${partialSuffix}`;
+    failCtx(ctx, command, code, message, res.status === 400 || res.status === 422 ? EXIT_USAGE : EXIT_FAIL, ["hrp tasks --help"], definiteErrorData);
+  }
+
+  let valid = false;
+  if (init.expect === "list") {
+    valid = isValidHostTasksListResponse(parsed);
+  } else if (init.dryRun) {
+    valid =
+      isValidHostTasksWriteResponse(parsed, { expectedCount: inFlightChunkSize, expectDryRun: true }) ||
+      (init.allowLegacyWriteFallback === true && isLegacyHostTasksCommitFallback(parsed, inFlightChunkSize));
+  } else {
+    valid = isValidHostTasksWriteResponse(parsed, { expectedCount: inFlightChunkSize, expectDryRun: false });
+  }
+  if (parseErr || !valid) {
+    const reason = parseErr
+      ? `truncated or malformed JSON receipt (${parseErr})`
+      : init.expect === "list"
+        ? "invalid HTTP 200 task list receipt"
+        : init.dryRun
+          ? `invalid dry-run receipt (expected ${inFlightChunkSize} distinct task(s) with dryRun: true or a valid legacy commit receipt)`
+          : `invalid write receipt (expected ${inFlightChunkSize} distinct valid task(s) with matching count and positive version)`;
+    failGuide(
+      ctx,
+      command,
+      {
+        code: "INVALID_RECEIPT",
+        message: `relay returned HTTP ${res.status} with ${reason}.${partialSuffix}`,
+        ...(mayHaveMutated ? { hint: uncertainHint } : {}),
+        next: ["hrp tasks list --json", "hrp status"],
+      },
+      EXIT_FAIL,
+      uncertainErrorData,
+    );
+  }
+  return parsed as T;
+}
+
+function renderTaskListRows(ctx: OutputContext, command: string, res: HostTasksListResponse): void {
+  const next = res.tasks.length
+    ? ["hrp tasks add '<title>' --date today --time 10:00-11:00", "hrp tasks batch --file tasks.json"]
+    : ["hrp tasks add '<title>' --date today --priority p1", "hrp tasks batch --file tasks.json"];
+  if (ctx.mode === "json") {
+    printJsonEnvelope(command, res, { next });
+    return;
+  }
+  if (ctx.mode === "ai") {
+    const lines = [`hrp tasks · ok · ${res.returned}/${res.total} task(s)`];
+    if (!res.tasks.length) {
+      lines.push("no tasks matched.");
+    } else {
+      lines.push(
+        formatMarkdownTable(
+          ["id", "date", "time", "prio", "status", "wake", "source", "title"],
+          res.tasks.map((t) => [
+            t.id,
+            t.dateKey,
+            t.scheduledTime ?? "-",
+            t.priority.toUpperCase(),
+            t.status,
+            t.triggerAssistant ? "yes" : "-",
+            t.source,
+            t.title.slice(0, 64),
+          ]),
+        ),
+      );
+    }
+    lines.push(`next: ${next.join(" | ")}`);
+    process.stdout.write(`${lines.join("\n")}\n`);
+    return;
+  }
+  const st = createStyle(ctx);
+  if (!res.tasks.length) {
+    process.stdout.write(`${st.dot("off")} 暂无匹配的日历任务\n`);
+    return;
+  }
+  const lines = [st.section("日历任务", "cyan", `${res.returned}/${res.total} 条`)];
+  for (const t of res.tasks) {
+    const when = t.scheduledTime ? `${t.dateKey} ${t.scheduledTime}` : t.dateKey;
+    const wakeTag = t.triggerAssistant ? ` ${st.amber("[唤醒]")}` : "";
+    lines.push(`  ${st.cyan(t.id.padEnd(18))} ${when.padEnd(23)} ${t.priority.toUpperCase()} ${t.status.padEnd(6)} ${t.title}${wakeTag}`);
+  }
+  process.stdout.write(`${lines.join("\n")}\n`);
+}
+
+function renderTasksWriteResult(
+  ctx: OutputContext,
+  command: string,
+  data: { count: number; createdCount?: number; updatedCount?: number; version: number; chunks?: number; task?: WorkspaceTask; tasks: WorkspaceTask[] },
+): void {
+  const next = ["hrp tasks list --json"];
+  if (ctx.mode === "json") {
+    printJsonEnvelope(command, data, { next });
+    return;
+  }
+  if (ctx.mode === "ai") {
+    const lines = [`hrp ${command} · ok · ${data.count} task(s) synced (version=${data.version})`];
+    lines.push(
+      formatMarkdownTable(
+        ["id", "date", "time", "prio", "wake", "title"],
+        data.tasks.slice(0, 20).map((t) => [
+          t.id,
+          t.dateKey,
+          t.scheduledTime ?? "-",
+          t.priority.toUpperCase(),
+          t.triggerAssistant ? "yes" : "-",
+          t.title.slice(0, 64),
+        ]),
+      ),
+    );
+    if (data.tasks.length > 20) lines.push(`...and ${data.tasks.length - 20} more (use --json for full list).`);
+    lines.push(`next: ${next.join(" | ")}`);
+    process.stdout.write(`${lines.join("\n")}\n`);
+    return;
+  }
+  const st = createStyle(ctx);
+  const lines = [`${st.dot("ok")} 已同步 ${data.count} 条日历任务 ${st.dim(`(version ${data.version})`)}`];
+  for (const t of data.tasks.slice(0, 12)) {
+    const when = t.scheduledTime ? `${t.dateKey} ${t.scheduledTime}` : t.dateKey;
+    lines.push(`  ${st.cyan(t.id)} · ${when} · ${t.priority.toUpperCase()} · ${t.title}`);
+  }
+  if (data.tasks.length > 12) lines.push(st.dim(`  … 以及另外 ${data.tasks.length - 12} 条`));
+  process.stdout.write(`${lines.join("\n")}\n`);
+}
+
+async function tasksCommand(argv: string[], leadingFlags: OutputModeFlags): Promise<void> {
+  const lead = extractLeadingOutputFlags(argv);
+  const mergedLead: OutputModeFlags = { ...leadingFlags, ...lead.flags };
+  const [rawFirst, ...afterFirst] = lead.rest;
+  if (rawFirst === "help" || rawFirst === "-h" || rawFirst === "--help") {
+    const { flags } = extractOutputFlags(afterFirst, mergedLead);
+    printTasksHelp(resolveOutputContext(flags));
+    return;
+  }
+
+  const subLower = rawFirst?.toLowerCase();
+  const canonicalSub =
+    !rawFirst || rawFirst.startsWith("-") || subLower === "list" || subLower === "ls"
+      ? "list"
+      : subLower === "add" || subLower === "create" || subLower === "new"
+        ? "add"
+        : subLower === "batch" || subLower === "import"
+          ? "batch"
+          : null;
+
+  if (!canonicalSub) {
+    const { flags } = extractOutputFlags(afterFirst, mergedLead);
+    failGuide(resolveOutputContext(flags), `tasks ${rawFirst}`, guideUnknownTasksSubcommand(rawFirst!), EXIT_USAGE, { changed: false });
+  }
+
+  const subArgv =
+    !rawFirst || rawFirst.startsWith("-") ? lead.rest : afterFirst;
+  const { flags, rest } = extractOutputFlags(subArgv, mergedLead);
+  const ctx = resolveOutputContext(flags);
+
+  if (canonicalSub === "list") {
+    let parsed;
+    try {
+      parsed = parseArgs({
+        args: normalizeTasksArgv(rest),
+        allowPositionals: true,
+        options: {
+          date: { type: "string", short: "d" },
+          status: { type: "string" },
+          priority: { type: "string", short: "p" },
+          source: { type: "string" },
+          query: { type: "string", short: "q" },
+          limit: { type: "string" },
+          help: { type: "boolean", short: "h", default: false },
+        },
+      });
+    } catch (err) {
+      failGuide(ctx, "tasks list", guideParseError("tasks list", err, TASKS_LIST_VALID_FLAGS), EXIT_USAGE);
+    }
+    if (parsed.values.help) {
+      printTasksHelp(ctx);
+      return;
+    }
+    if (parsed.positionals.length > 0) {
+      failCtx(ctx, "tasks list", "usage", `unexpected positional argument "${parsed.positionals[0]}" (use --query <text> to search).`, EXIT_USAGE, ["hrp tasks --help"]);
+    }
+    const cfg = needConfig(ctx, "tasks list");
+    const qs = new URLSearchParams();
+    if (parsed.values.date) qs.set("date", parsed.values.date);
+    if (parsed.values.status) qs.set("status", parsed.values.status);
+    if (parsed.values.priority) qs.set("priority", parsed.values.priority);
+    if (parsed.values.source) qs.set("source", parsed.values.source);
+    if (parsed.values.query) qs.set("query", parsed.values.query);
+    if (parsed.values.limit) qs.set("limit", parsed.values.limit);
+    const path = qs.size > 0 ? `${HOST_TASKS_PATH}?${qs.toString()}` : HOST_TASKS_PATH;
+    const res = await requestHostTasks<HostTasksListResponse>(ctx, "tasks list", cfg, path, { method: "GET", expect: "list" });
+    renderTaskListRows(ctx, "tasks list", res);
+    return;
+  }
+
+  if (canonicalSub === "add") {
+    let parsed;
+    try {
+      parsed = parseArgs({
+        args: normalizeTasksArgv(rest),
+        allowPositionals: true,
+        options: {
+          title: { type: "string" },
+          date: { type: "string", short: "d" },
+          time: { type: "string", short: "t" },
+          "trigger-at": { type: "string" },
+          priority: { type: "string", short: "p" },
+          status: { type: "string" },
+          goal: { type: "string" },
+          notes: { type: "string" },
+          wake: { type: "boolean", default: false },
+          "no-wake": { type: "boolean", default: false },
+          id: { type: "string" },
+          ref: { type: "string" },
+          url: { type: "string" },
+          space: { type: "string" },
+          assignee: { type: "string" },
+          help: { type: "boolean", short: "h", default: false },
+        },
+      });
+    } catch (err) {
+      failGuide(ctx, "tasks add", guideParseError("tasks add", err, TASKS_ADD_VALID_FLAGS), EXIT_USAGE, { changed: false });
+    }
+    const { values, positionals } = parsed;
+    if (values.help) {
+      printTasksHelp(ctx);
+      return;
+    }
+    if (values.wake && values["no-wake"]) {
+      failCtx(ctx, "tasks add", "usage", "cannot pass both --wake and --no-wake.", EXIT_USAGE, ["hrp tasks --help"], { changed: false });
+    }
+    const title = (values.title ?? positionals.join(" ")).trim();
+    if (!title) {
+      failGuide(
+        ctx,
+        "tasks add",
+        {
+          code: "usage",
+          message: "missing task title: pass `<title>` or `--title <text>`.",
+          example: "hrp tasks add '对齐首店包体' --date 2026-12-15 --time 09:30-10:30 --priority p0",
+          next: ["hrp tasks --help"],
+        },
+        EXIT_USAGE,
+        { changed: false },
+      );
+    }
+    const payload: Record<string, unknown> = { title };
+    if (values.date !== undefined) payload.dateKey = values.date;
+    if (values.time !== undefined) payload.scheduledTime = values.time;
+    if (values["trigger-at"] !== undefined) payload.triggerAt = values["trigger-at"];
+    if (values.priority !== undefined) payload.priority = values.priority;
+    if (values.status !== undefined) payload.status = values.status;
+    if (values.goal !== undefined) payload.goal = values.goal;
+    if (values.notes !== undefined) payload.notes = values.notes;
+    if (values.wake) payload.triggerAssistant = true;
+    else if (values["no-wake"]) payload.triggerAssistant = false;
+    if (values.id !== undefined) payload.id = values.id;
+    if (values.ref !== undefined) payload.sourceRef = values.ref;
+    if (values.url !== undefined) payload.sourceUrl = values.url;
+    if (values.space !== undefined) payload.spaceKey = values.space;
+    if (values.assignee !== undefined) payload.assigneeAgentKey = values.assignee;
+
+    const cfg = needConfig(ctx, "tasks add");
+    const res = await requestHostTasks<HostTasksWriteResponse>(ctx, "tasks add", cfg, HOST_TASKS_PATH, {
+      method: "POST",
+      expect: "write",
+      inFlightChunkSize: 1,
+      body: payload,
+    });
+    renderTasksWriteResult(ctx, "tasks add", {
+      count: res.count,
+      ...(res.createdCount !== undefined ? { createdCount: res.createdCount } : {}),
+      ...(res.updatedCount !== undefined ? { updatedCount: res.updatedCount } : {}),
+      version: res.version,
+      ...(res.task ? { task: res.task } : {}),
+      tasks: res.tasks,
+    });
+    return;
+  }
+
+  // canonicalSub === "batch"
+  let parsed;
+  try {
+    parsed = parseArgs({
+      args: normalizeTasksArgv(rest),
+      allowPositionals: true,
+      options: {
+        file: { type: "string", short: "f" },
+        stdin: { type: "boolean", default: false },
+        help: { type: "boolean", short: "h", default: false },
+      },
+    });
+  } catch (err) {
+    failGuide(ctx, "tasks batch", guideParseError("tasks batch", err, TASKS_BATCH_VALID_FLAGS), EXIT_USAGE, { changed: false });
+  }
+  const { values, positionals } = parsed;
+  if (values.help) {
+    printTasksHelp(ctx);
+    return;
+  }
+  const filePath = values.file ?? positionals[0];
+  let rawJson: string;
+  if (filePath && filePath !== "-") {
+    try {
+      rawJson = readFileSync(filePath, "utf8");
+    } catch (e) {
+      failCtx(ctx, "tasks batch", "read_failed", `cannot read "${filePath}": ${(e as Error).message}`, EXIT_FAIL, ["hrp tasks --help"], { changed: false });
+    }
+  } else if (values.stdin || filePath === "-" || !process.stdin.isTTY) {
+    rawJson = await readAllStdin();
+  } else {
+    failGuide(
+      ctx,
+      "tasks batch",
+      {
+        code: "usage",
+        message: "pass `--file <tasks.json>` or pipe JSON via stdin.",
+        example: "hrp tasks batch --file tasks.json --json",
+        next: ["hrp tasks --help"],
+      },
+      EXIT_USAGE,
+      { changed: false },
+    );
+  }
+
+  const batchParsed = parseBatchTasksPayload(rawJson);
+  if ("error" in batchParsed) {
+    failGuide(ctx, "tasks batch", batchParsed.error, EXIT_USAGE, { changed: false });
+  }
+
+  const cfg = needConfig(ctx, "tasks batch");
+  const allCreated: WorkspaceTask[] = [];
+  let createdCount = 0;
+  let updatedCount = 0;
+  let lastVersion = 0;
+  let chunks = 0;
+  // Pin one concrete YYYY-MM-DD from the Relay so `"today"` / omitted-date items across chunks 2..N
+  // never split across midnight and always honor the Relay's authoritative timezone.
+  let pinnedTodayKey: string | undefined;
+  const extractTodayKey = (res: HostTasksWriteResponse, chunk: Record<string, unknown>[]): string | undefined => {
+    if (typeof res.todayKey === "string" && /^\d{4}-\d{2}-\d{2}$/.test(res.todayKey)) return res.todayKey;
+    for (let j = 0; j < chunk.length && j < res.tasks.length; j += 1) {
+      const item = chunk[j]!;
+      const rawD = item.dateKey ?? item.date_key ?? item.date;
+      const isToday = rawD === undefined || rawD === "" || rawD === "today";
+      const resolved = res.tasks[j]?.dateKey;
+      if (isToday && typeof resolved === "string" && /^\d{4}-\d{2}-\d{2}$/.test(resolved)) return resolved;
+    }
+    return undefined;
+  };
+
+  // Phase 1: for multi-chunk batches (>60), run zero-write Relay dry-run validation across ALL chunks
+  // BEFORE committing chunk 1 so reverse-TZ DST gaps (e.g. CLI Shanghai -> Relay NY 2026-03-08 02:30)
+  // or 409 conflicts on later chunks fail cleanly with 0 rows persisted.
+  let commitStartOffset = 0;
+  if (batchParsed.tasks.length > HOST_TASKS_MAX_BATCH) {
+    for (let offset = 0; offset < batchParsed.tasks.length; offset += HOST_TASKS_MAX_BATCH) {
+      const chunk = batchParsed.tasks.slice(offset, offset + HOST_TASKS_MAX_BATCH);
+      const pre = await requestHostTasks<HostTasksWriteResponse>(ctx, "tasks batch", cfg, HOST_TASKS_PATH, {
+        method: "POST",
+        expect: "write",
+        dryRun: true,
+        allowLegacyWriteFallback: offset === 0,
+        inFlightChunkSize: chunk.length,
+        body: { dryRun: true, ...(pinnedTodayKey ? { todayKey: pinnedTodayKey } : {}), tasks: chunk },
+      });
+      if (!pinnedTodayKey) pinnedTodayKey = extractTodayKey(pre, chunk);
+      // Safety guard: if an older relay ignored `dryRun: true` and actually committed chunk 1,
+      // record it and resume committing from chunk 2 without double-writing.
+      if (pre.dryRun !== true) {
+        allCreated.push(...pre.tasks);
+        createdCount += pre.createdCount ?? pre.tasks.length;
+        updatedCount += pre.updatedCount ?? 0;
+        lastVersion = pre.version;
+        chunks += 1;
+        commitStartOffset = offset + HOST_TASKS_MAX_BATCH;
+        break;
+      }
+    }
+  }
+
+  for (let offset = commitStartOffset; offset < batchParsed.tasks.length; offset += HOST_TASKS_MAX_BATCH) {
+    const chunk = batchParsed.tasks.slice(offset, offset + HOST_TASKS_MAX_BATCH);
+    const res = await requestHostTasks<HostTasksWriteResponse>(ctx, "tasks batch", cfg, HOST_TASKS_PATH, {
+      method: "POST",
+      expect: "write",
+      inFlightChunkSize: chunk.length,
+      body: pinnedTodayKey ? { todayKey: pinnedTodayKey, tasks: chunk } : { tasks: chunk },
+      ...(allCreated.length > 0
+        ? {
+            partial: {
+              committedBeforeError: allCreated.length,
+              committedChunks: chunks,
+              failedChunkIndex: chunks + 1,
+              remainingCount: batchParsed.tasks.length - offset,
+              committedTaskIds: allCreated.map((t) => t.id),
+            },
+          }
+        : {}),
+    });
+    if (!pinnedTodayKey) pinnedTodayKey = extractTodayKey(res, chunk);
+    allCreated.push(...res.tasks);
+    createdCount += res.createdCount ?? res.tasks.length;
+    updatedCount += res.updatedCount ?? 0;
+    lastVersion = res.version;
+    chunks += 1;
+  }
+  renderTasksWriteResult(ctx, "tasks batch", {
+    count: allCreated.length,
+    createdCount,
+    updatedCount,
+    version: lastVersion,
+    chunks,
+    tasks: allCreated,
+  });
 }
 
 function printLogsHelp(ctx: OutputContext): void {
@@ -2614,6 +3559,7 @@ async function talk(cmd: "read" | "send" | "keys" | "stop", argv: string[], lead
         lines: { type: "string" },
         view: { type: "string" },
         "max-bytes": { type: "string" },
+        ...(cmd === "read" ? { local: { type: "boolean" as const, default: false } } : {}),
         ...(cmd === "send" ? { raw: { type: "boolean" as const } } : {}),
         before: { type: "string" },
         mode: { type: "string", short: "m" },
@@ -2773,8 +3719,20 @@ async function talk(cmd: "read" | "send" | "keys" | "stop", argv: string[], lead
   const s = await state();
   const d = s.devices.find((x) => x.id === devName) ?? s.devices.find((x) => x.name === devName);
   if (!d) failCtx(ctx, `agents ${cmd}`, "not_found", `no device "${devName}". Try \`hrp devices\`.`, EXIT_FAIL, ["hrp devices"]);
-  if (cmd === "read" && d.id === s.deviceId) {
-    failCtx(ctx, `agents ${cmd}`, "local_target", "that is this computer: use `hc read` directly (or `--view thread` for conversation history).", EXIT_FAIL);
+  if (cmd === "read" && d.id === s.deviceId && !values.local) {
+    const localId = local.replace(/^hc:/, "");
+    failCtx(
+      ctx,
+      `agents ${cmd}`,
+      "local_target",
+      `that is this computer: use \`hc read ${localId}\` directly (or \`--view thread\` for conversation history, or \`--local\` to read via hostd).`,
+      EXIT_FAIL,
+      [
+        `hc read ${localId}`,
+        `hrp agents read ${target} --local --lines ${values.lines ?? DEFAULT_TERMINAL_READ_LINES}`,
+        `hrp agents read ${target} --view thread`,
+      ],
+    );
   }
   const agent = `${d.id}/${local.includes(":") ? local : `hc:${local}`}`;
   if (expectedShell && (agent !== expectedShell || !s.agents.some((a) => a.key === agent && (a.isShell || a.exitedToShell)))) {
@@ -4885,6 +5843,36 @@ function failCtx(
   process.exit(exitCode);
 }
 
+/** Like `failCtx`, but carries the structured `hint` / `example` / `didYouMean` an AI caller needs. */
+function failGuide(
+  ctx: OutputContext,
+  command: string,
+  guide: CliGuide,
+  exitCode = EXIT_USAGE,
+  extraData?: Record<string, unknown>,
+): never {
+  if (ctx.mode === "json") {
+    printJsonEnvelope(command, extraData ?? null, {
+      ok: false,
+      error: {
+        code: guide.code,
+        message: guide.message,
+        ...(guide.hint ? { hint: guide.hint } : {}),
+        ...(guide.example ? { example: guide.example } : {}),
+        ...(guide.didYouMean?.length ? { didYouMean: guide.didYouMean } : {}),
+      },
+      next: guide.next,
+    });
+    process.exit(exitCode);
+  }
+  const lines = [guide.message];
+  if (guide.hint) lines.push(`Hint: ${guide.hint}`);
+  if (guide.example) lines.push(`Example: ${guide.example}`);
+  if (guide.next.length) lines.push(`Next: ${guide.next.join(" · ")}`);
+  console.error(lines.join("\n"));
+  process.exit(exitCode);
+}
+
 function isDirectEntry(): boolean {
   const arg1 = process.argv[1];
   if (!arg1) return false;
@@ -4897,5 +5885,10 @@ function isDirectEntry(): boolean {
 }
 
 if (isDirectEntry()) {
+  // `hrp ... | head` must end quietly, not with an unhandled EPIPE stack trace.
+  process.stdout.on("error", (e: NodeJS.ErrnoException) => {
+    if (e.code === "EPIPE") process.exit(process.exitCode ?? 0);
+    throw e;
+  });
   main().catch((e) => fail(e instanceof Error ? e.message : String(e)));
 }

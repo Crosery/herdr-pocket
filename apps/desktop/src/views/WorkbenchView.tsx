@@ -70,7 +70,7 @@ import { detectCodeLanguage, tokenizeCodeLines } from "../lib/syntaxHighlight";
 import { VirtualizedCodeViewer } from "../components/VirtualizedCodeViewer";
 import { PaneFindBar } from "../components/PaneFindBar";
 import { FileTypeIcon } from "../components/FileTypeIcon";
-import { copyToClipboard, detectPlatform, openExternalUrl } from "../lib/bridge";
+import { copyToClipboard, detectPlatform, isTauri, openExternalUrl } from "../lib/bridge";
 import {
   buildSafeSearchMatcher,
   DEFAULT_PANE_FIND_OPTIONS,
@@ -3394,8 +3394,13 @@ export function FileViewer({
                 }}
                 onCopy={(ev) => {
                   const el = ev.currentTarget;
+                  const useNativeMacOffload = isTauri() && detectPlatform() === "macos";
                   if (editorAllSelectedRef.current) {
                     ev.preventDefault();
+                    if (useNativeMacOffload && el.value.length >= LARGE_EDITOR_FAST_COPY_CHARS) {
+                      void copyToClipboard(el.value).then((ok) => toast(ok ? "已复制全部源码" : "复制失败", !ok));
+                      return;
+                    }
                     try {
                       ev.clipboardData.setData("text/plain", el.value);
                     } catch {
@@ -3410,12 +3415,43 @@ export function FileViewer({
                   if (len >= LARGE_EDITOR_FAST_COPY_CHARS) {
                     ev.preventDefault();
                     const slice = el.value.slice(start, end);
+                    if (useNativeMacOffload) {
+                      void copyToClipboard(slice).then((ok) => toast(ok ? "已复制选中源码" : "复制失败", !ok));
+                      return;
+                    }
                     try {
                       ev.clipboardData.setData("text/plain", slice);
                     } catch {
                       void copyToClipboard(slice);
                     }
                   }
+                }}
+                onCut={(ev) => {
+                  if (!editorAllSelectedRef.current) return;
+                  ev.preventDefault();
+                  const el = ev.currentTarget;
+                  const snapshot = el.value;
+                  const cutGen = ++logicalCutGenRef.current;
+                  const cutTabKey = editorTabKeyRef.current;
+                  void runGuardedLogicalCut({
+                    snapshot,
+                    cutGen,
+                    tabKey: cutTabKey,
+                    writeClipboard: copyToClipboard,
+                    isStillMounted: () => editorMountedRef.current,
+                    isStillEditingSameTab: (key) => editingStateRef.current && editorTabKeyRef.current === key,
+                    getCurrentGen: () => logicalCutGenRef.current,
+                    getCurrentDraft: () => draftStateRef.current,
+                    applyCut: (snap) => {
+                      applyLogicalDraftMutation(snap, "");
+                    },
+                  }).then((outcome) => {
+                    if (outcome === "cut") {
+                      toast("已剪切全部源码");
+                    } else if (outcome === "copy_failed") {
+                      toast("复制失败，已保留原内容", true);
+                    }
+                  });
                 }}
                 onScroll={(ev) => {
                   if (editorGutterRef.current) {

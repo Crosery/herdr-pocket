@@ -1511,7 +1511,7 @@ export interface RpcMethods {
    * `unsupported`; `not_found` when the agent has no working folder or the path is not there.
    */
   "files.list": {
-    params: { agent: string; path?: string; hidden?: boolean; all?: boolean; limit?: number };
+    params: { agent?: string; cwd?: string; path?: string; hidden?: boolean; all?: boolean; limit?: number };
     /** `root`: the working folder as the computer names it (for display only). */
     result: { root: string; path: string; entries: FileEntry[]; truncated: boolean };
   };
@@ -1524,7 +1524,8 @@ export interface RpcMethods {
  */
   "files.read": {
     params: {
-      agent: string;
+      agent?: string;
+      cwd?: string;
       path: string;
       maxBytes?: number;
       offset?: number;
@@ -3920,17 +3921,28 @@ function scrolledBy(prev: readonly string[], next: readonly string[]): number {
     for (let i = 0; i < prev.length; i++) if (prev[i] !== next[i] && ++misses > 1) break;
     if (misses <= 1) return 0;
   }
-  // Where sampled new lines sat before; a scroll moves them all by the same amount.
+  // A complete one-line scroll beats every larger shift. Row zero is
+  // sampled, so a non-empty match at index one is always eligible.
+  if (prev.length <= next.length && next[0] && prev[1] === next[0]) {
+    let i = 2;
+    while (i < prev.length && prev[i] === next[i - 1]) i++;
+    if (i === prev.length) return 1;
+  }
+  // Only sampled new rows can nominate shifts. Index those names instead of
+  // retaining an array for every distinct row in the entire scrollback.
   const where = new Map<string, number[]>();
-  for (let j = 0; j < prev.length; j++) {
-    const line = prev[j]!;
-    if (!line) continue;
-    const at = where.get(line);
-    if (!at) where.set(line, [j]);
-    else if (at.length < 4) at.push(j);
+  const step = Math.max(1, Math.floor(next.length / 16));
+  for (let i = 0; i < next.length; i += step) {
+    const line = next[i]!;
+    if (line && !where.has(line)) where.set(line, []);
+  }
+  if (!where.size) return 0;
+  let remaining = where.size;
+  for (let j = 0; j < prev.length && remaining; j++) {
+    const at = where.get(prev[j]!);
+    if (at && at.length < 4 && at.push(j) === 4) remaining--;
   }
   const candidates = new Set<number>([0]);
-  const step = Math.max(1, Math.floor(next.length / 16));
   for (let i = 0; i < next.length; i += step) {
     for (const j of where.get(next[i]!) ?? []) if (j > i) candidates.add(j - i);
   }
@@ -3939,6 +3951,7 @@ function scrolledBy(prev: readonly string[], next: readonly string[]): number {
   for (const k of candidates) {
     let hits = 0;
     const n = Math.min(next.length, prev.length - k);
+    if (n < bestHits || (n === bestHits && k >= best)) continue;
     for (let i = 0; i < n; i++) if (next[i] === prev[i + k]) hits++;
     if (hits > bestHits || (hits === bestHits && k < best)) {
       best = k;
@@ -3965,8 +3978,13 @@ export function rowsChange(prev: readonly string[] | null, next: readonly string
   const d = diffRows(prev, next);
   if (!d.shift && !d.set && d.length === prev.length) return null;
   const diffSize = (d.set ?? []).reduce((n, [, line]) => n + line.length + 8, 24);
-  const fullSize = next.reduce((n, line) => n + line.length + 3, 0);
-  return diffSize < fullSize ? d : { lines: [...next] };
+  // Stop as soon as the full frame would exceed the delta. Ties still send lines.
+  let fullSize = 0;
+  for (let i = 0; i < next.length; i++) {
+    if (i in next) fullSize += next[i]!.length + 3;
+    if (fullSize > diffSize) return d;
+  }
+  return { lines: [...next] };
 }
 
 /** Applies a `RowsChange` (a `terminal_rows` event) to the lines it was made against. */
@@ -6472,91 +6490,47 @@ interface Utf8BoundaryState {
 const UTF8_CONT_MIN = 0x80;
 const UTF8_CONT_MAX = 0xbf;
 
+// At most three bytes of an incomplete four-byte scalar can be buffered.
+// An earlier lead is either complete or invalid. For shorter chunks preserve
+// restrictions from the previous lead (notably E0, ED, F0 and F4).
+const UTF8_MAX_PENDING = 3;
+
 function advanceUtf8BoundaryState(state: Utf8BoundaryState, chunk: Uint8Array): void {
-  let needed = state.expectedContBytes;
-  let lower = state.contLower;
-  let upper = state.contUpper;
-  const len = chunk.length;
-  for (let i = 0; i < len; i += 1) {
+  const start = Math.max(0, chunk.length - UTF8_MAX_PENDING);
+  if (start > 0) state.expectedContBytes = 0;
+  for (let i = start; i < chunk.length; i++) {
     const b = chunk[i]!;
-    if (needed === 0) {
-      if (b < 0x80) continue;
-      if (b >= 0xc2 && b <= 0xdf) {
-        needed = 1;
-        lower = UTF8_CONT_MIN;
-        upper = UTF8_CONT_MAX;
-      } else if (b >= 0xe0 && b <= 0xef) {
-        needed = 2;
-        lower = b === 0xe0 ? 0xa0 : UTF8_CONT_MIN;
-        upper = b === 0xed ? 0x9f : UTF8_CONT_MAX;
-      } else if (b >= 0xf0 && b <= 0xf4) {
-        needed = 3;
-        lower = b === 0xf0 ? 0x90 : UTF8_CONT_MIN;
-        upper = b === 0xf4 ? 0x8f : UTF8_CONT_MAX;
-      }
-      continue;
-    }
-    if (b >= lower && b <= upper) {
-      needed -= 1;
-      lower = UTF8_CONT_MIN;
-      upper = UTF8_CONT_MAX;
-      continue;
-    }
-    // Invalid continuation byte aborts the pending sequence and re-processes `b` as a fresh byte
-    // per the WHATWG UTF-8 decoder algorithm.
-    needed = 0;
-    lower = UTF8_CONT_MIN;
-    upper = UTF8_CONT_MAX;
-    if (b < 0x80) continue;
-    if (b >= 0xc2 && b <= 0xdf) {
-      needed = 1;
+    const continuation = state.expectedContBytes && b >= state.contLower && b <= state.contUpper;
+    state.contLower = UTF8_CONT_MIN;
+    state.contUpper = UTF8_CONT_MAX;
+    // A malformed continuation has to be reconsidered as a possible new lead.
+    if (continuation) {
+      state.expectedContBytes--;
+    } else if (b >= 0xc2 && b <= 0xdf) {
+      state.expectedContBytes = 1;
     } else if (b >= 0xe0 && b <= 0xef) {
-      needed = 2;
-      lower = b === 0xe0 ? 0xa0 : UTF8_CONT_MIN;
-      upper = b === 0xed ? 0x9f : UTF8_CONT_MAX;
+      state.expectedContBytes = 2;
+      if (b === 0xe0) state.contLower = 0xa0;
+      if (b === 0xed) state.contUpper = 0x9f;
     } else if (b >= 0xf0 && b <= 0xf4) {
-      needed = 3;
-      lower = b === 0xf0 ? 0x90 : UTF8_CONT_MIN;
-      upper = b === 0xf4 ? 0x8f : UTF8_CONT_MAX;
+      state.expectedContBytes = 3;
+      if (b === 0xf0) state.contLower = 0x90;
+      if (b === 0xf4) state.contUpper = 0x8f;
+    } else {
+      state.expectedContBytes = 0;
     }
   }
-  state.expectedContBytes = needed;
-  state.contLower = lower;
-  state.contUpper = upper;
 }
 
-/**
- * True when `b` does not end inside an incomplete trailing UTF-8 multibyte sequence,
- * so a streaming `TextDecoder` has zero buffered lead bytes and can be rotated safely.
- */
+/** True if no bytes are pending in the streaming decoder after this chunk. */
 export function endsOnCompleteUtf8Boundary(b: Uint8Array, priorPendingCont = 0): boolean {
-  const pending = Number.isInteger(priorPendingCont) && priorPendingCont > 0 ? Math.min(priorPendingCont, 3) : 0;
-  const len = b.length;
-  if (len === 0) return pending === 0;
-  const last = b[len - 1]!;
-  if (last < 0x80) return true;
-  let cont = 0;
-  let idx = len - 1;
-  while (idx >= 0 && cont < 3 && (b[idx]! & 0xc0) === 0x80) {
-    cont += 1;
-    idx -= 1;
-  }
-  if (idx < 0) return pending === 0 || cont >= pending;
-  const lead = b[idx]!;
-  if (lead >= 0xc2 && lead <= 0xdf) return cont >= 1;
-  if (lead >= 0xe0 && lead <= 0xef) {
-    if (cont === 0) return false;
-    const b1 = b[idx + 1]!;
-    const validB1 = lead === 0xe0 ? b1 >= 0xa0 && b1 <= 0xbf : lead === 0xed ? b1 >= 0x80 && b1 <= 0x9f : b1 >= 0x80 && b1 <= 0xbf;
-    return validB1 ? cont >= 2 : true;
-  }
-  if (lead >= 0xf0 && lead <= 0xf4) {
-    if (cont === 0) return false;
-    const b1 = b[idx + 1]!;
-    const validB1 = lead === 0xf0 ? b1 >= 0x90 && b1 <= 0xbf : lead === 0xf4 ? b1 >= 0x80 && b1 <= 0x8f : b1 >= 0x80 && b1 <= 0xbf;
-    return validB1 ? cont >= 3 : true;
-  }
-  return true;
+  const state = {
+    expectedContBytes: Number.isInteger(priorPendingCont) ? Math.max(0, Math.min(priorPendingCont, UTF8_MAX_PENDING)) : 0,
+    contLower: UTF8_CONT_MIN,
+    contUpper: UTF8_CONT_MAX,
+  };
+  advanceUtf8BoundaryState(state, b);
+  return state.expectedContBytes === 0;
 }
 
 /**
@@ -7150,7 +7124,6 @@ const OPTIMISTIC_MODEL_COMMANDS = new Set([
   "/reasoning",
   "/reasoning-effort",
 ]);
-const OPTIMISTIC_EFFORT_COMMANDS = new Set(["/effort", "/thinking", "/reasoning", "/reasoning-effort"]);
 const OPTIMISTIC_COMPACT_COMMANDS = new Set(["/compact", "/compress", "/smol", "/shake", "/handoff"]);
 const OPTIMISTIC_SESSION_RESET_COMMANDS = new Set(["/clear", "/new", "/reset", "/fresh", "/newtask"]);
 
@@ -7205,81 +7178,57 @@ export function matchesOptimisticCommand(
   sentText: string,
   candidate: OptimisticCommandCandidate,
 ): boolean {
-  const trimmed = sentText.trim();
-  if (!trimmed.startsWith("/")) return false;
-  const parts = trimmed.split(/\s+/);
-  const cmdName = (parts[0] ?? "").toLowerCase();
-  const cmdArgs = parts.slice(1).join(" ").trim();
-  const norm = (s: string) => s.trim().toLowerCase().replace(/\s+/g, " ");
-  const targetFull = norm(trimmed);
-
-  if (candidate.kind === "model_switch" || candidate.subtype === "model_switch") {
-    if (OPTIMISTIC_MODEL_COMMANDS.has(cmdName)) {
-      if (!cmdArgs) return true;
-      const hay = norm(`${candidate.label ?? ""} ${candidate.summary ?? ""} ${candidate.text ?? ""}`);
-      if (hay.includes(cmdArgs.toLowerCase())) return true;
-      // Effort words translate in UI summary (e.g. `high` -> `高`, `xhigh` -> `超高`).
-      if (OPTIMISTIC_EFFORT_COMMANDS.has(cmdName)) {
-        const effortKey = cmdArgs.toLowerCase();
-        const cn = Object.hasOwn(SWITCH_EFFORT_LABELS, effortKey) ? SWITCH_EFFORT_LABELS[effortKey] : undefined;
-        if (cn && hay.includes(cn.toLowerCase())) return true;
-      }
-      return true;
-    }
-    return false;
-  }
-
-  if (
-    candidate.kind === "compact_notice" ||
-    candidate.subtype === "compact_notice" ||
-    candidate.subtype === "compact_boundary" ||
-    candidate.subtype === "compact" ||
-    candidate.subtype === "checkpoint"
-  ) {
-    return OPTIMISTIC_COMPACT_COMMANDS.has(cmdName);
-  }
-
-  if (candidate.kind === "session_reset" || candidate.subtype === "session_reset") {
-    return OPTIMISTIC_SESSION_RESET_COMMANDS.has(cmdName);
-  }
-
-  if (candidate.kind === "system" || candidate.kind === "command_result") {
-    const text = candidate.text ?? "";
-    const tag = parseSlashCommandTag(text);
-    if (tag) {
-      if (norm(tag.full) === targetFull) return true;
-      if (tag.name.toLowerCase() === cmdName && (!cmdArgs || tag.args.toLowerCase() === cmdArgs.toLowerCase())) return true;
-    }
-    const sum = norm((candidate.summary ?? "").replace(/^命令\s+/, "").replace(/^已取消\s+/, ""));
-    if (sum === targetFull || sum === cmdName) return true;
-    if (candidate.subtype === "command_error" || candidate.subtype === "command_output" || candidate.subtype === "command") {
-      if (sum.startsWith(cmdName)) return true;
-    }
-  }
-  return false;
+  const command = optimisticCommand(sentText);
+  return command !== null && matchesCommand(command, candidate, candidate.kind);
 }
 
-/**
- * Checks whether an optimistic slash send matches any folded note inside an
- * `activity_group` or `tools` timeline row.
- */
+function normalizeCommand(s: string): string {
+  return s.trim().toLowerCase().replace(/\s+/g, " ");
+}
+
+function optimisticCommand(text: string) {
+  const trimmed = text.trim();
+  if (!trimmed.startsWith("/")) return null;
+  // Tag arguments collapse whitespace before casing. Full summaries do
+  // the reverse, which matters for context-sensitive Unicode case folding.
+  const parts = trimmed.split(/\s+/);
+  return {
+    name: parts[0]!.toLowerCase(),
+    args: parts.slice(1).join(" ").toLowerCase(),
+    full: normalizeCommand(trimmed),
+  };
+}
+
+function matchesCommand(
+  { name, args, full }: NonNullable<ReturnType<typeof optimisticCommand>>,
+  candidate: Partial<OptimisticCommandCandidate>,
+  kind: string,
+): boolean {
+  const subtype = candidate.subtype;
+  // A model switch acknowledges the entire command family. Its translated
+  // label, summary and arguments were never required to match.
+  if (kind === "model_switch" || subtype === "model_switch") return OPTIMISTIC_MODEL_COMMANDS.has(name);
+  if (kind === "compact_notice" || subtype === "compact_notice" || subtype === "compact_boundary" ||
+      subtype === "compact" || subtype === "checkpoint") return OPTIMISTIC_COMPACT_COMMANDS.has(name);
+  if (kind === "session_reset" || subtype === "session_reset") return OPTIMISTIC_SESSION_RESET_COMMANDS.has(name);
+  if (kind !== "system" && kind !== "command_result") return false;
+
+  const tag = parseSlashCommandTag(candidate.text ?? "");
+  if (tag && (normalizeCommand(tag.full) === full ||
+      (tag.name.toLowerCase() === name && (!args || tag.args.toLowerCase() === args)))) return true;
+  const sum = normalizeCommand((candidate.summary ?? "").replace(/^命令\s+/, "").replace(/^已取消\s+/, ""));
+  if (sum === full || sum === name) return true;
+  return (subtype === "command_error" || subtype === "command_output" || subtype === "command") && sum.startsWith(name);
+}
+
+/** Match folded activity_group/tools notes, normalizing the sent command once per group. */
 export function matchesOptimisticCommandInNotes(
   sentText: string,
   notes: readonly Partial<OptimisticCommandCandidate>[] | null | undefined,
 ): boolean {
   if (!Array.isArray(notes) || notes.length === 0) return false;
-  for (const note of notes) {
-    if (!note) continue;
-    const candidate: OptimisticCommandCandidate = {
-      kind: note.kind ?? "system",
-      ...(note.subtype !== undefined ? { subtype: note.subtype } : {}),
-      ...(note.summary !== undefined ? { summary: note.summary } : {}),
-      ...(note.text !== undefined ? { text: note.text } : {}),
-      ...(note.label !== undefined ? { label: note.label } : {}),
-    };
-    if (matchesOptimisticCommand(sentText, candidate)) return true;
-  }
-  return false;
+  const command = optimisticCommand(sentText);
+  return command !== null && notes.some(note => note && matchesCommand(command, note, note.kind ?? "system"));
 }
 
 const SWITCH_EFFORT_LABELS: Record<string, string> = {

@@ -182,6 +182,44 @@ export class WorkspaceStore {
     }
   }
 
+  /** Server-side atomic batch upsert of calendar tasks inside a single SQLite transaction (all-or-nothing). */
+  upsertTasks(tasks: readonly WorkspaceTask[], opts?: { mutationPrefix?: string }): WorkspaceRow[] {
+    if (tasks.length === 0) return [];
+    const prefix = opts?.mutationPrefix || `asst-${randomUUID()}`;
+    this.db.exec("BEGIN IMMEDIATE");
+    try {
+      const selectStmt = this.db.prepare("SELECT version, saved_at, payload, size FROM assistant_workspace WHERE doc = ?");
+      const insertStmt = this.db.prepare("INSERT OR REPLACE INTO assistant_workspace (doc, saved_at, payload, size) VALUES (?, ?, ?, ?)");
+      const rows: WorkspaceRow[] = [];
+      for (let i = 0; i < tasks.length; i += 1) {
+        const task = tasks[i]!;
+        const mutation = `${prefix}-${i}`;
+        const key = this.sealer.hmacSha256(`task:${task.id}`);
+        const current = selectStmt.get(key);
+        const existing = current ? this.unpack(current as StoredRow) : null;
+        const base = existing?.version ?? 0;
+        const change: WorkspaceWrite = { kind: "task", id: task.id, base, mutation, value: task };
+        if (!validChange(change)) {
+          throw new ConfigError(400, "bad_request", `第 ${i + 1} 条任务：无效的日历任务数据`);
+        }
+        const { base: _base, ...doc } = change;
+        const json = JSON.stringify(doc);
+        const size = Buffer.byteLength(json);
+        if (size > WORKSPACE_LIMITS.bytes) {
+          throw new ConfigError(413, "bad_request", `第 ${i + 1} 条任务：单条日历任务过大`);
+        }
+        const savedAt = Date.now();
+        const result = insertStmt.run(key, savedAt, JSON.stringify(this.sealer.seal(json)), size);
+        rows.push({ ...doc, version: Number(result.lastInsertRowid), savedAt });
+      }
+      this.db.exec("COMMIT");
+      return rows;
+    } catch (error) {
+      this.db.exec("ROLLBACK");
+      throw error;
+    }
+  }
+
   /** Server-side atomic tombstone delete of a calendar task, or null when not found / already deleted. */
   deleteTask(taskId: string, opts?: { mutation?: string }): WorkspaceRow | null {
     if (!id(taskId)) return null;

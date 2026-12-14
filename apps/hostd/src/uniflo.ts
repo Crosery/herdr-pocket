@@ -2493,83 +2493,126 @@ export class UnifloAdapter {
   }
 
   private recomputeSubtreeCount(parentKey: string): void {
-    const direct = this.childByParent.get(parentKey);
-    if (!direct || direct.size === 0) {
-      this.childCounts.delete(parentKey);
-      return;
-    }
-    let total = 0;
+    // Set iteration visits newly added children once, including on cyclic input.
+    const seen = new Set([parentKey]);
     let working = 0;
-    const visited = new Set<string>([parentKey]);
-    const queue: string[] = [parentKey];
-    while (queue.length > 0) {
-      const cur = queue.shift()!;
-      const kids = this.childByParent.get(cur);
-      if (!kids) continue;
-      for (const [childKey, status] of kids) {
-        if (visited.has(childKey)) continue;
-        visited.add(childKey);
-        total += 1;
-        if (status === "work") working += 1;
-        queue.push(childKey);
+    for (const key of seen) {
+      const children = this.childByParent.get(key);
+      if (!children) continue;
+      for (const [child, status] of children) {
+        if (seen.has(child)) continue;
+        seen.add(child);
+        if (status === "work") working++;
       }
     }
-    if (total === 0) {
-      this.childCounts.delete(parentKey);
-    } else {
-      this.childCounts.set(parentKey, [total, working]);
+    if (seen.size === 1) this.childCounts.delete(parentKey);
+    else this.childCounts.set(parentKey, [seen.size - 1, working]);
+  }
+
+  /** Full snapshot: count each edge once, then roll completed subtrees up to
+   * their parent. Seed in index order so out-of-order children do not reorder the result. */
+  private rebuildChildCounts(): void {
+    const pending = new Map<string, number>();
+    const ready: string[] = [];
+    for (const [parent, children] of this.childByParent) {
+      let nested = 0;
+      let working = 0;
+      for (const [child, status] of children) {
+        if (this.childByParent.has(child)) nested++;
+        if (status === "work") working++;
+      }
+      this.childCounts.set(parent, [children.size, working]);
+      if (nested) pending.set(parent, nested);
+      else ready.push(parent);
+    }
+    for (const child of ready) {
+      const parent = this.parentBySession.get(child);
+      if (!parent) continue;
+      const total = this.childCounts.get(parent)!;
+      const [n, working] = this.childCounts.get(child)!;
+      total[0] += n;
+      total[1] += working;
+      const left = pending.get(parent)! - 1;
+      if (left) pending.set(parent, left);
+      else {
+        pending.delete(parent);
+        ready.push(parent);
+      }
+    }
+
+    // Each child has one parent. Only cycles remain, with each attached tree
+    // already counted once. Every member sees the same group except itself.
+    for (const first of pending.keys()) {
+      const cycle = new Set([first]);
+      let total = 0;
+      let working = 0;
+      for (const key of cycle) {
+        pending.delete(key);
+        const counts = this.childCounts.get(key)!;
+        total += counts[0];
+        working += counts[1];
+        cycle.add(this.parentBySession.get(key)!);
+      }
+      for (const key of cycle) {
+        const self = this.subSessionsByKey.get(key)!.status === "work" ? 1 : 0;
+        this.childCounts.set(key, [total - 1, working - self]);
+      }
     }
   }
 
-  private recomputeAncestors(startParentKey: string): void {
-    let cur: string | undefined = startParentKey;
-    const visited = new Set<string>();
-    while (cur && !visited.has(cur)) {
-      visited.add(cur);
-      this.recomputeSubtreeCount(cur);
-      cur = this.parentBySession.get(cur);
+  /** Only a structural change needs a recount. A status change contributes
+   * exactly once to each ancestor, never to the changed child itself. */
+  private updateAncestors(parent: string, change?: { child: string; delta: number }): void {
+    const seen = new Set(change ? [change.child] : []);
+    let key: string | undefined = parent;
+    while (key && !seen.has(key)) {
+      seen.add(key);
+      const counts = this.childCounts.get(key);
+      if (change && counts) this.childCounts.set(key, [counts[0], counts[1] + change.delta]);
+      else this.recomputeSubtreeCount(key);
+      key = this.parentBySession.get(key);
     }
   }
 
   private markChildActive(childKey: string): void {
-    const parentKey = this.parentBySession.get(childKey);
-    if (!parentKey) return;
-    let kids = this.childByParent.get(parentKey);
-    if (!kids) {
-      kids = new Map();
-      this.childByParent.set(parentKey, kids);
+    const child = this.subSessionsByKey.get(childKey);
+    if (child && child.status !== "work" && this.recordChildSession({ ...child, status: "work" })) {
+      this.onChange();
     }
-    if (kids.get(childKey) === "work") return;
-    const before = this.sig();
-    kids.set(childKey, "work");
-    const existingSub = this.subSessionsByKey.get(childKey);
-    if (existingSub && existingSub.status !== "work") {
-      this.subSessionsByKey.set(childKey, { ...existingSub, status: "work" });
-    }
-    this.recomputeAncestors(parentKey);
-    if (this.sig() !== before) this.onChange();
   }
 
-  private recordChildSession(s: UnifloSession, deferRecompute = false): void {
-    if (!s.parent || s.parent === s.key) return;
-    const prevParent = this.parentBySession.get(s.key);
-    if (prevParent && prevParent !== s.parent) {
-      const prevKids = this.childByParent.get(prevParent);
-      if (prevKids) {
-        prevKids.delete(s.key);
-        if (prevKids.size === 0) this.childByParent.delete(prevParent);
-      }
-      if (!deferRecompute) this.recomputeAncestors(prevParent);
+  /** Keep the full child record fresh even if the visible counters did not change. */
+  private recordChildSession(s: UnifloSession, deferRecompute = false): boolean {
+    const { key, parent } = s;
+    const prevParent = this.parentBySession.get(key);
+    if (!prevParent && !parent) return false;
+    if (parent === key) return true; // Ignore a self-link but still notify about the incoming session.
+    if (prevParent && prevParent !== parent) {
+      const previous = this.childByParent.get(prevParent);
+      previous?.delete(key);
+      if (!previous?.size) this.childByParent.delete(prevParent);
+      if (!deferRecompute) this.updateAncestors(prevParent);
     }
-    this.parentBySession.set(s.key, s.parent);
-    this.subSessionsByKey.set(s.key, s);
-    let kids = this.childByParent.get(s.parent);
-    if (!kids) {
-      kids = new Map();
-      this.childByParent.set(s.parent, kids);
+    if (!parent) {
+      this.parentBySession.delete(key);
+      this.subSessionsByKey.delete(key);
+      return true;
     }
-    kids.set(s.key, s.status === "work" ? "work" : "idle");
-    if (!deferRecompute) this.recomputeAncestors(s.parent);
+    if (prevParent !== parent) this.parentBySession.set(key, parent);
+    this.subSessionsByKey.set(key, s);
+    let children = this.childByParent.get(parent);
+    if (!children) {
+      children = new Map();
+      this.childByParent.set(parent, children);
+    }
+    const previous = children.get(key);
+    const status = s.status === "work" ? "work" : "idle";
+    if (previous === status) return false;
+    children.set(key, status);
+    if (!deferRecompute) {
+      this.updateAncestors(parent, previous ? { child: key, delta: status === "work" ? 1 : -1 } : undefined);
+    }
+    return true;
   }
 
   private liveSessionSig(s: UnifloSession): string {
@@ -2577,22 +2620,10 @@ export class UnifloAdapter {
   }
 
   private applyLiveSession(s: UnifloSession): void {
-    // H4: compare only the affected session/ancestor counters instead of building two 30KB `sig()` strings.
+    // H4: compare only the affected session and ancestor counters.
     this.known.set(s.key, sessionSig(s));
-    let changed = false;
+    let changed = this.recordChildSession(s);
     if (!s.parent) {
-      const prevParent = this.parentBySession.get(s.key);
-      if (prevParent) {
-        this.parentBySession.delete(s.key);
-        this.subSessionsByKey.delete(s.key);
-        const prevKids = this.childByParent.get(prevParent);
-        if (prevKids) {
-          prevKids.delete(s.key);
-          if (prevKids.size === 0) this.childByParent.delete(prevParent);
-        }
-        this.recomputeAncestors(prevParent);
-        changed = true;
-      }
       const existingIdx = this.sessions.findIndex((x) => x.key === s.key);
       const prevEntrySig = existingIdx >= 0 ? this.liveSessionSig(this.sessions[existingIdx]!) : null;
       const nextEntrySig = this.liveSessionSig(s);
@@ -2607,29 +2638,14 @@ export class UnifloAdapter {
         if (idx !== existingIdx) changed = true;
       }
       this.sessions = next;
-      for (const [k, old] of this.named) {
-        if (k === s.key) this.named.delete(k);
-        else if (old.key === s.key) this.named.set(k, s);
-      }
-    } else {
-      const prevParent = this.parentBySession.get(s.key);
-      const prevCount = this.childCounts.get(s.parent);
-      const prevTuple = prevCount ? `${prevCount[0]}/${prevCount[1]}` : "";
-      const prevOldCount = prevParent && prevParent !== s.parent ? this.childCounts.get(prevParent) : undefined;
-      const prevOldTuple = prevOldCount ? `${prevOldCount[0]}/${prevOldCount[1]}` : "";
-      this.recordChildSession(s);
-      const nextCount = this.childCounts.get(s.parent);
-      const nextTuple = nextCount ? `${nextCount[0]}/${nextCount[1]}` : "";
-      const nextOldCount = prevParent && prevParent !== s.parent ? this.childCounts.get(prevParent) : undefined;
-      const nextOldTuple = nextOldCount ? `${nextOldCount[0]}/${nextOldCount[1]}` : "";
-      if (prevParent !== s.parent || prevTuple !== nextTuple || prevOldTuple !== nextOldTuple) {
-        changed = true;
-      }
-      for (const [k, old] of this.named) {
-        if (k === s.key || old.key === s.key) {
-          if (this.liveSessionSig(old) !== this.liveSessionSig(s)) changed = true;
-          this.named.set(k, s);
-        }
+    }
+    for (const [key, old] of this.named) {
+      if (key !== s.key && old.key !== s.key) continue;
+      if (!s.parent && key === s.key) {
+        this.named.delete(key);
+      } else {
+        if (s.parent && this.liveSessionSig(old) !== this.liveSessionSig(s)) changed = true;
+        this.named.set(key, s);
       }
     }
     if (changed) this.onChange();
@@ -2695,7 +2711,8 @@ export class UnifloAdapter {
       ]);
       const rootsList = Array.isArray(rawRoots) ? rawRoots : [];
       const roots = rootsList.filter((s) => !s.parent).slice(0, 300);
-      const before = this.sig();
+      const previousRoots = this.sessions;
+      let previousCounts = this.childCounts;
       this.sessions = roots;
 
       const nextKnown = new Map<string, string>();
@@ -2722,9 +2739,7 @@ export class UnifloAdapter {
           this.recordChildSession(s, true);
           nextKnown.set(s.key, sessionSig(s));
         }
-        for (const parentKey of this.childByParent.keys()) {
-          this.recomputeSubtreeCount(parentKey);
-        }
+        this.rebuildChildCounts();
         this.subSessionsLoaded = true;
       } else {
         if (shouldRefreshSubs) {
@@ -2738,9 +2753,9 @@ export class UnifloAdapter {
       }
       this.known = nextKnown;
 
-      const rootsByKey = new Map(this.sessions.map((s) => [s.key, s]));
+      const rootsByKey = this.named.size ? new Map(this.sessions.map((s) => [s.key, s])) : undefined;
       for (const [key, old] of this.named) {
-        const current = rootsByKey.get(old.key);
+        const current = rootsByKey?.get(old.key);
         if (current && key === current.key) this.named.delete(key);
         else if (current) this.named.set(key, current);
         else {
@@ -2752,6 +2767,9 @@ export class UnifloAdapter {
       // Named sessions outside the recent list go stale too: refresh concurrently at most once per minute.
       let namedChanged = false;
       if (this.named.size > 0 && now - this.lastNamedRefreshAt >= 60_000) {
+        // A roots-only refresh shares the live count map. Capture it before
+        // allowing SSE updates during this await. Live writes replace tuples.
+        if (previousCounts === this.childCounts) previousCounts = new Map(previousCounts);
         this.lastNamedRefreshAt = now;
         const entries = [...this.named.entries()];
         const results = await Promise.allSettled(
@@ -2769,25 +2787,22 @@ export class UnifloAdapter {
           this.named.set(key, s);
         }
       }
-      if (this.sig() !== before || namedChanged) this.onChange();
+      if (namedChanged || this.snapshotChanged(previousRoots, previousCounts)) this.onChange();
     } catch {
       /* uniflo is optional */
     }
   }
 
-  private sig(): string {
-    const kids = [...this.childCounts]
-      .sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0))
-      .map(([k, [n, w]]) => `${k}=${n}/${w}`)
-      .join(",");
-    return (
-      this.sessions
-        .map(
-          (s) =>
-            `${s.key}:${s.updated_at}:${s.status}:${s.pid ?? ""}:${s.title ?? ""}:${s.usage?.last_context_tokens ?? ""}:${s.usage?.cache_read ?? ""}`,
-        )
-        .join("|") + kids
-    );
+  /** Root order matters; subtree counters are keyed independently of response order. */
+  private snapshotChanged(roots: UnifloSession[], counts: Map<string, [number, number]>): boolean {
+    if (roots.length !== this.sessions.length || counts.size !== this.childCounts.size) return true;
+    if (roots.some((s, i) => this.liveSessionSig(s) !== this.liveSessionSig(this.sessions[i]!))) return true;
+    if (counts === this.childCounts) return false;
+    for (const [key, [total, working]] of counts) {
+      const current = this.childCounts.get(key);
+      if (!current || current[0] !== total || current[1] !== working) return true;
+    }
+    return false;
   }
 
   private async requestText(

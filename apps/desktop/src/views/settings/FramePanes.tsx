@@ -8,6 +8,8 @@ import { PocketBadge, PocketButton, PocketInput, PocketSelect, PocketSwitch, use
 import { LocalHostDeps } from "../../components/LocalHostDeps";
 import { HrpCliSection } from "../../components/HrpCliSection";
 import { ActiveFileIconThemeRow, ActiveThemeRow } from "../../components/ThemeStorePanel";
+import { CompactTraceStyleControl } from "../../components/CompactTraceViewport";
+import { COMPACT_TRACE_STYLE_OPTIONS, useCompactTraceStyle } from "../../lib/compactTraceMode";
 import { PermissionCards, prettyHotkey } from "../../components/VoiceInput";
 import { serverLabel } from "../../components/Sidebar";
 import { appVersion, copyToClipboard, detectPlatform } from "../../lib/bridge";
@@ -136,6 +138,16 @@ export function ChatDisplayModeRow() {
   return (
     <SetRow title="对话展示模式" about={about}>
       <ChatDisplayModeControl />
+    </SetRow>
+  );
+}
+
+export function CompactTraceStyleRow() {
+  const style = useCompactTraceStyle();
+  const about = COMPACT_TRACE_STYLE_OPTIONS.find((o) => o.value === style)?.note ?? "切换执行流展示风格";
+  return (
+    <SetRow title="执行流样式" about={about}>
+      <CompactTraceStyleControl />
     </SetRow>
   );
 }
@@ -630,7 +642,7 @@ function PreviewAgentLine({
   running,
   device,
   spaceName,
-  spaceColor,
+  spaceColor: _spaceColor,
   subOverride,
   placement,
   scheme,
@@ -670,7 +682,7 @@ function PreviewAgentLine({
               <span className="truncate">{subOverride}</span>
             ) : spaceName ? (
               <>
-                {spaceColor ? <span className="v3-space-dot" style={{ backgroundColor: spaceColor }} aria-hidden="true" /> : null}
+                {device ? <span className="v3-agent-meta-sep" aria-hidden="true" /> : null}
                 <span className="truncate">{spaceName}</span>
               </>
             ) : null}
@@ -711,7 +723,6 @@ function SidebarSchemePreview({ scheme }: { scheme: SidebarStyleScheme }) {
             </div>
             <div className="v3-split-cluster">
               <div className="v3-split-cluster-hd">
-                <span className="v3-space-dot" style={{ backgroundColor: "#3b82f6" }} aria-hidden="true" />
                 <span className="truncate">伊吹工坊</span>
                 <span className="v3-split-cluster-badge">同窗 2分屏</span>
               </div>
@@ -813,7 +824,7 @@ function SidebarSchemePreview({ scheme }: { scheme: SidebarStyleScheme }) {
             <div className="v3-split-cluster">
               <div className="v3-split-cluster-hd">
                 <SidebarDeviceChip label="本机" fullLabel="本机 · MacBook" isLocal />
-                <span className="v3-space-dot" style={{ backgroundColor: "#3b82f6" }} aria-hidden="true" />
+                <span className="v3-agent-meta-sep" aria-hidden="true" />
                 <span className="truncate">伊吹工坊</span>
                 <span className="v3-split-cluster-badge">同窗 2分屏</span>
               </div>
@@ -935,6 +946,7 @@ export function LookPane() {
       <UiFontSettingsSection />
       <SetHeading>对话与浮窗</SetHeading>
       <ChatDisplayModeRow />
+      <CompactTraceStyleRow />
       <PortalDisplayModeRow />
       <TerminalSettingsSection />
       <SetHeading>侧边栏与空间拓扑</SetHeading>

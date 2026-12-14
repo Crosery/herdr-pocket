@@ -1,0 +1,598 @@
+/* ── Peer-to-Peer Swarm Hive Mesh Graph & Warm Honey-Amber Editorial Palette ── */
+
+.swarm-roster-panel,
+.v3-swarm-tree {
+  --hive-honey: #d97706;
+  --hive-honey-bright: #f59e0b;
+  --hive-honey-deep: #92400e;
+  --hive-honey-soft: rgba(217, 119, 6, 0.12);
+  --hive-honey-halo: rgba(245, 158, 11, 0.22);
+  --hive-honey-ring: rgba(217, 119, 6, 0.56);
+  --hive-gold-spoke: rgba(180, 83, 9, 0.54);
+  --hive-peer-active: rgba(217, 119, 6, 0.78);
+  --hive-peer-recent: rgba(180, 83, 9, 0.34);
+  --hive-peer-idle: color-mix(in srgb, var(--divider) 78%, transparent);
+  --hive-spark-core: #f59e0b;
+  --hive-spark-trail: rgba(245, 158, 11, 0.36);
+  --hive-wait: #a16207;
+  --hive-wait-soft: rgba(161, 98, 7, 0.14);
+  --hive-slate-idle: var(--faint);
+  --hive-canvas-mist: rgba(245, 158, 11, 0.08);
+  --hive-hex-grid: rgba(180, 83, 9, 0.055);
+}
+
+:root[data-theme="dark"] .swarm-roster-panel,
+:root[data-theme="dark"] .v3-swarm-tree {
+  --hive-honey: #f59e0b;
+  --hive-honey-bright: #fbbf24;
+  --hive-honey-deep: #fcd34d;
+  --hive-honey-soft: rgba(245, 158, 11, 0.16);
+  --hive-honey-halo: rgba(251, 191, 36, 0.24);
+  --hive-honey-ring: rgba(251, 191, 36, 0.62);
+  --hive-gold-spoke: rgba(245, 158, 11, 0.52);
+  --hive-peer-active: rgba(251, 191, 36, 0.82);
+  --hive-peer-recent: rgba(245, 158, 11, 0.36);
+  --hive-peer-idle: color-mix(in srgb, var(--divider) 84%, transparent);
+  --hive-spark-core: #fde68a;
+  --hive-spark-trail: rgba(251, 191, 36, 0.42);
+  --hive-wait: #d97706;
+  --hive-wait-soft: rgba(217, 119, 6, 0.18);
+  --hive-slate-idle: var(--faint);
+  --hive-canvas-mist: rgba(245, 158, 11, 0.11);
+  --hive-hex-grid: rgba(251, 191, 36, 0.065);
+}
+
+/* ── Replace legacy bright green status dots across roster & sidebar tree ── */
+.swarm-roster-panel .swarm-hive-dot.status-working,
+.v3-swarm-tree .swarm-hive-dot.status-working {
+  background: var(--hive-honey);
+  box-shadow: 0 0 0 2px var(--hive-honey-soft);
+}
+
+.swarm-roster-panel .swarm-hive-dot.status-waiting,
+.swarm-roster-panel .swarm-hive-dot.status-approval,
+.swarm-roster-panel .swarm-hive-dot.status-review,
+.v3-swarm-tree .swarm-hive-dot.status-waiting,
+.v3-swarm-tree .swarm-hive-dot.status-approval,
+.v3-swarm-tree .swarm-hive-dot.status-review {
+  background: var(--hive-wait);
+}
+
+.swarm-roster-panel .swarm-hive-dot.status-idle,
+.swarm-roster-panel .swarm-hive-dot.status-done,
+.v3-swarm-tree .swarm-hive-dot.status-idle,
+.v3-swarm-tree .swarm-hive-dot.status-done {
+  background: var(--hive-slate-idle);
+}
+
+.swarm-roster-panel .swarm-hive-dot.status-failed,
+.v3-swarm-tree .swarm-hive-dot.status-failed {
+  background: var(--blush-text);
+}
+
+.swarm-roster-panel .swarm-roster-coord svg {
+  color: var(--hive-honey);
+}
+
+.swarm-roster-panel .swarm-roster-row.is-hovered {
+  background: color-mix(in srgb, var(--hive-honey-soft) 65%, var(--surface-2));
+}
+
+.swarm-roster-panel .swarm-roster-row.is-current {
+  background: color-mix(in srgb, var(--hive-honey-soft) 72%, transparent);
+  border-left-color: var(--hive-honey);
+}
+
+.swarm-roster-panel .swarm-roster-peer-chip {
+  font-size: calc(9.5px * var(--ts, 1));
+  font-weight: 600;
+  color: var(--hive-honey-deep);
+  background: var(--hive-honey-soft);
+  padding: 0 5px;
+  border-radius: 999px;
+  flex: none;
+}
+
+/* ── Editorial Mesh Graph Stage ─────────────────────────────────────────── */
+.swarm-roster-panel .swarm-graph-wrap.is-mesh {
+  flex: none;
+  padding: 8px 10px 8px;
+  border-radius: 11px;
+  border: 1px solid color-mix(in srgb, var(--hive-honey) 16%, var(--divider));
+  background:
+    radial-gradient(ellipse 64% 58% at 50% 46%, var(--hive-canvas-mist) 0%, transparent 72%),
+    color-mix(in srgb, var(--surface-2) 66%, var(--surface));
+  overflow: hidden;
+}
+
+.swarm-roster-panel .swarm-graph-wrap.is-mesh .swarm-graph-svg {
+  display: block;
+  width: 100%;
+  height: auto;
+  max-height: 336px;
+  overflow: visible;
+  user-select: none;
+}
+
+.swarm-hive-bg-hex {
+  fill: none;
+  stroke: var(--hive-hex-grid);
+  stroke-width: 0.85;
+}
+
+/* ── Queen <-> Worker Spokes ────────────────────────────────────────────── */
+.swarm-roster-panel .swarm-graph-edge {
+  fill: none;
+  stroke: var(--hive-peer-idle);
+  stroke-width: 1.15;
+  stroke-linecap: round;
+  transition: stroke 0.18s ease, stroke-width 0.18s ease, opacity 0.18s ease;
+}
+
+.swarm-roster-panel .swarm-graph-edge.status-working,
+.swarm-roster-panel .swarm-graph-edge.activity-queen-active {
+  stroke: var(--hive-gold-spoke);
+  stroke-width: 1.4;
+  stroke-dasharray: 4 3.5;
+}
+
+.swarm-roster-panel .swarm-graph-edge.status-working.is-flow {
+  animation: swarmGoldSpokeFlow 2.4s linear infinite;
+}
+
+@keyframes swarmGoldSpokeFlow {
+  to {
+    stroke-dashoffset: -15;
+  }
+}
+
+.swarm-roster-panel .swarm-graph-edge.is-hot {
+  stroke: var(--hive-honey);
+  stroke-width: 2.1;
+  stroke-dasharray: none;
+  animation: none;
+}
+
+/* ── Bee <-> Bee Peer-to-Peer Mesh Chords ───────────────────────────────── */
+.swarm-roster-panel .swarm-graph-mesh-edge {
+  fill: none;
+  stroke: var(--hive-peer-idle);
+  stroke-width: 0.95;
+  stroke-linecap: round;
+  stroke-dasharray: 2.5 3.5;
+  transition: stroke 0.18s ease, stroke-width 0.18s ease, opacity 0.18s ease;
+}
+
+.swarm-roster-panel .swarm-graph-mesh-edge.is-chord {
+  stroke-dasharray: 3.5 3.2;
+}
+
+.swarm-roster-panel .swarm-graph-mesh-edge.activity-recent-peer {
+  stroke: var(--hive-peer-recent);
+  stroke-width: 1.25;
+  stroke-dasharray: 4.5 3.2;
+}
+
+.swarm-roster-panel .swarm-graph-mesh-edge.activity-active-peer {
+  stroke: var(--hive-peer-active);
+  stroke-width: 1.55;
+  stroke-dasharray: none;
+}
+
+.swarm-roster-panel .swarm-graph-mesh-edge.reason-mention,
+.swarm-roster-panel .swarm-graph-mesh-edge.reason-spawn {
+  stroke: var(--hive-honey);
+  stroke-width: 1.75;
+  stroke-dasharray: none;
+}
+
+.swarm-roster-panel .swarm-graph-mesh-edge.is-hot {
+  stroke: var(--hive-honey-bright);
+  stroke-width: 2.25;
+  stroke-dasharray: none;
+  opacity: 1;
+}
+
+/* ── Animated Honey-Spark Signal Pulses (Queen<->Bee & Bee<->Bee) ───────── */
+.swarm-spark-trail,
+.swarm-spark-packet {
+  fill: none;
+  stroke-linecap: round;
+  pointer-events: none;
+}
+
+.swarm-spark-trail {
+  stroke: var(--hive-spark-trail);
+  stroke-width: 4.2;
+  stroke-dasharray: 9 91;
+  stroke-dashoffset: 100;
+  animation: swarmSparkGlide var(--spark-dur, 2.5s) linear var(--spark-delay, 0s) infinite;
+}
+
+.swarm-spark-packet {
+  stroke: var(--hive-spark-core);
+  stroke-width: 2.3;
+  stroke-dasharray: 2.4 97.6;
+  stroke-dashoffset: 100;
+  animation: swarmSparkGlide var(--spark-dur, 2.5s) linear var(--spark-delay, 0s) infinite;
+}
+
+.swarm-spark-trail.is-peer {
+  stroke-width: 4.6;
+}
+
+.swarm-spark-packet.is-peer {
+  stroke-width: 2.6;
+}
+
+.swarm-spark-trail.is-reverse,
+.swarm-spark-packet.is-reverse {
+  animation-name: swarmSparkGlideRev;
+}
+
+.swarm-spark-trail.is-hot {
+  stroke-width: 5.4;
+}
+
+.swarm-spark-packet.is-hot {
+  stroke-width: 3.1;
+}
+
+@keyframes swarmSparkGlide {
+  from {
+    stroke-dashoffset: 104;
+  }
+  to {
+    stroke-dashoffset: -4;
+  }
+}
+
+@keyframes swarmSparkGlideRev {
+  from {
+    stroke-dashoffset: -4;
+  }
+  to {
+    stroke-dashoffset: 104;
+  }
+}
+
+/* ── Central Queen Bee Node ─────────────────────────────────────────────── */
+.swarm-roster-panel .swarm-queen-halo {
+  fill: var(--hive-honey-soft);
+  stroke: var(--hive-honey-ring);
+  stroke-width: 1;
+  transform-box: fill-box;
+  transform-origin: center;
+}
+
+.swarm-roster-panel .swarm-queen-orbit {
+  fill: none;
+  stroke: color-mix(in srgb, var(--hive-honey) 44%, transparent);
+  stroke-width: 1;
+  stroke-dasharray: 3.2 4.2;
+  transform-box: fill-box;
+  transform-origin: center;
+}
+
+.swarm-roster-panel .swarm-queen-ring {
+  fill: var(--surface);
+  stroke: var(--hive-honey);
+  stroke-width: 1.9;
+}
+
+.swarm-roster-panel .swarm-graph-queen.is-live .swarm-queen-halo {
+  animation: swarmQueenCrownBreathe 2.9s ease-in-out infinite;
+}
+
+.swarm-roster-panel .swarm-graph-queen.is-live .swarm-queen-orbit {
+  animation: swarmQueenOrbitSpin 16s linear infinite;
+}
+
+@keyframes swarmQueenCrownBreathe {
+  0%,
+  100% {
+    opacity: 0.68;
+    transform: scale(1);
+  }
+  50% {
+    opacity: 1;
+    transform: scale(1.075);
+  }
+}
+
+@keyframes swarmQueenOrbitSpin {
+  to {
+    transform: rotate(360deg);
+  }
+}
+
+.swarm-roster-panel .swarm-queen-pill-bg {
+  fill: var(--surface);
+  stroke: color-mix(in srgb, var(--hive-honey) 54%, var(--divider));
+  stroke-width: 1;
+}
+
+.swarm-roster-panel .swarm-hex-txt.is-queen {
+  font-size: 9px;
+  font-weight: 700;
+  fill: var(--hive-honey-deep);
+}
+
+/* ── Expressive Live Worker Bee Nodes ───────────────────────────────────── */
+.swarm-roster-panel .swarm-graph-worker {
+  cursor: pointer;
+  outline: none;
+  transition: opacity 0.18s ease;
+}
+
+.swarm-worker-hit {
+  fill: transparent;
+  stroke: none;
+}
+
+.swarm-worker-bob {
+  transform-box: fill-box;
+  transform-origin: center;
+  transition: transform 0.16s var(--ease-out, ease);
+}
+
+.swarm-roster-panel .swarm-graph-worker.status-working .swarm-worker-bob {
+  animation: swarmBeeHoverBob var(--bee-bob-dur, 3.2s) ease-in-out var(--bee-bob-delay, 0s) infinite;
+}
+
+@keyframes swarmBeeHoverBob {
+  0%,
+  100% {
+    transform: translateY(0px) rotate(0deg);
+  }
+  35% {
+    transform: translateY(-1.8px) rotate(-1.4deg);
+  }
+  70% {
+    transform: translateY(0.8px) rotate(1.2deg);
+  }
+}
+
+.swarm-worker-halo {
+  fill: var(--hive-honey-halo);
+  stroke: none;
+  transform-box: fill-box;
+  transform-origin: center;
+}
+
+.swarm-roster-panel .swarm-graph-worker.status-working .swarm-worker-halo {
+  animation: swarmWorkerHaloPulse 2.6s ease-in-out var(--bee-bob-delay, 0s) infinite;
+}
+
+@keyframes swarmWorkerHaloPulse {
+  0%,
+  100% {
+    opacity: 0.42;
+    transform: scale(0.97);
+  }
+  50% {
+    opacity: 0.92;
+    transform: scale(1.1);
+  }
+}
+
+.swarm-roster-panel .swarm-worker-ring {
+  fill: var(--surface);
+  stroke: var(--divider);
+  stroke-width: 1.4;
+  transition: stroke 0.16s ease, stroke-width 0.16s ease;
+}
+
+.swarm-roster-panel .swarm-graph-worker.status-working .swarm-worker-ring {
+  stroke: var(--hive-honey);
+  stroke-width: 1.9;
+}
+
+.swarm-roster-panel .swarm-graph-worker.status-waiting .swarm-worker-ring,
+.swarm-roster-panel .swarm-graph-worker.status-approval .swarm-worker-ring,
+.swarm-roster-panel .swarm-graph-worker.status-review .swarm-worker-ring {
+  stroke: color-mix(in srgb, var(--hive-wait) 58%, var(--divider));
+  stroke-width: 1.5;
+}
+
+.swarm-roster-panel .swarm-graph-worker.is-peer-linked .swarm-worker-ring {
+  stroke: var(--hive-honey-bright);
+  stroke-width: 2;
+}
+
+.swarm-roster-panel .swarm-graph-worker.is-hot .swarm-worker-ring,
+.swarm-roster-panel .swarm-graph-worker:focus-visible .swarm-worker-ring {
+  stroke: var(--hive-honey-deep);
+  stroke-width: 2.3;
+}
+
+.swarm-roster-panel .swarm-graph-worker.is-hot .swarm-worker-bob {
+  transform: scale(1.07);
+}
+
+.swarm-roster-panel .swarm-worker-pulse {
+  fill: var(--hive-slate-idle);
+  stroke: var(--surface);
+  stroke-width: 1.4;
+}
+
+.swarm-roster-panel .swarm-worker-pulse.status-working {
+  fill: var(--hive-honey);
+}
+
+.swarm-roster-panel .swarm-worker-pulse.status-waiting,
+.swarm-roster-panel .swarm-worker-pulse.status-approval,
+.swarm-roster-panel .swarm-worker-pulse.status-review {
+  fill: var(--hive-wait);
+}
+
+.swarm-roster-panel .swarm-worker-pulse.status-failed {
+  fill: var(--blush-text);
+}
+
+.swarm-roster-panel .swarm-hex-name {
+  font-size: 8.8px;
+  font-weight: 500;
+  fill: var(--muted);
+  paint-order: stroke;
+  stroke: var(--surface);
+  stroke-width: 3.4px;
+  stroke-linejoin: round;
+  transition: fill 0.16s ease, opacity 0.16s ease;
+}
+
+.swarm-roster-panel .swarm-graph-worker.status-working .swarm-hex-name {
+  fill: var(--ink);
+  font-weight: 600;
+}
+
+.swarm-roster-panel .swarm-graph-worker.is-hot .swarm-hex-name,
+.swarm-roster-panel .swarm-graph-worker.is-peer-linked .swarm-hex-name {
+  fill: var(--hive-honey-deep);
+  font-weight: 700;
+}
+
+/* ── Hover / Focus Spotlight Mode ───────────────────────────────────────── */
+.swarm-graph-wrap.is-spotlight .swarm-graph-edge.is-dimmed,
+.swarm-graph-wrap.is-spotlight .swarm-graph-mesh-edge.is-dimmed,
+.swarm-graph-wrap.is-spotlight .swarm-spark-trail.is-dimmed,
+.swarm-graph-wrap.is-spotlight .swarm-spark-packet.is-dimmed {
+  opacity: 0.14;
+}
+
+.swarm-graph-wrap.is-spotlight .swarm-graph-worker.is-dimmed {
+  opacity: 0.34;
+}
+
+/* ── Inline Status Caption Pill ─────────────────────────────────────────── */
+.swarm-roster-panel .swarm-graph-caption {
+  margin-top: 6px;
+  padding: 5px 9px;
+  border-radius: 8px;
+  background: var(--surface);
+  border: 1px solid color-mix(in srgb, var(--hive-honey) 18%, var(--divider));
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  font-size: calc(11px * var(--ts, 1));
+  color: var(--ink);
+  min-width: 0;
+}
+
+.swarm-roster-panel .swarm-graph-caption.is-hint {
+  border-color: color-mix(in srgb, var(--divider) 80%, transparent);
+  color: var(--muted);
+  justify-content: center;
+}
+
+.swarm-roster-panel .swarm-graph-cap-peer {
+  font-size: calc(10px * var(--ts, 1));
+  font-weight: 600;
+  padding: 0 6px;
+  border-radius: 999px;
+  background: var(--hive-honey-soft);
+  color: var(--hive-honey-deep);
+  flex: none;
+}
+
+.swarm-roster-panel .swarm-graph-cap-meta {
+  font-size: calc(10px * var(--ts, 1));
+  color: var(--faint);
+  flex: none;
+}
+
+/* ── Zero Background CPU Drain: Pause ALL Animations When Hidden/Blurred/Idle/Reduced ── */
+.swarm-graph-wrap.is-motion-paused .swarm-graph-edge,
+.swarm-graph-wrap.is-motion-paused .swarm-spark-trail,
+.swarm-graph-wrap.is-motion-paused .swarm-spark-packet,
+.swarm-graph-wrap.is-motion-paused .swarm-queen-halo,
+.swarm-graph-wrap.is-motion-paused .swarm-queen-orbit,
+.swarm-graph-wrap.is-motion-paused .swarm-worker-bob,
+.swarm-graph-wrap.is-motion-paused .swarm-worker-halo,
+:root[data-app-focused="false"] .swarm-graph-edge,
+:root[data-app-focused="false"] .swarm-spark-trail,
+:root[data-app-focused="false"] .swarm-spark-packet,
+:root[data-app-focused="false"] .swarm-queen-halo,
+:root[data-app-focused="false"] .swarm-queen-orbit,
+:root[data-app-focused="false"] .swarm-worker-bob,
+:root[data-app-focused="false"] .swarm-worker-halo,
+:root[data-window-hidden="1"] .swarm-graph-edge,
+:root[data-window-hidden="1"] .swarm-spark-trail,
+:root[data-window-hidden="1"] .swarm-spark-packet,
+:root[data-window-hidden="1"] .swarm-queen-halo,
+:root[data-window-hidden="1"] .swarm-queen-orbit,
+:root[data-window-hidden="1"] .swarm-worker-bob,
+:root[data-window-hidden="1"] .swarm-worker-halo,
+:root[data-window-idle="1"] .swarm-graph-edge,
+:root[data-window-idle="1"] .swarm-spark-trail,
+:root[data-window-idle="1"] .swarm-spark-packet,
+:root[data-window-idle="1"] .swarm-queen-halo,
+:root[data-window-idle="1"] .swarm-queen-orbit,
+:root[data-window-idle="1"] .swarm-worker-bob,
+:root[data-window-idle="1"] .swarm-worker-halo,
+:root[data-idle] .swarm-graph-edge,
+:root[data-idle] .swarm-spark-trail,
+:root[data-idle] .swarm-spark-packet,
+:root[data-idle] .swarm-queen-halo,
+:root[data-idle] .swarm-queen-orbit,
+:root[data-idle] .swarm-worker-bob,
+:root[data-idle] .swarm-worker-halo,
+:root[data-calm] .swarm-graph-edge,
+:root[data-calm] .swarm-spark-trail,
+:root[data-calm] .swarm-spark-packet,
+:root[data-calm] .swarm-queen-halo,
+:root[data-calm] .swarm-queen-orbit,
+:root[data-calm] .swarm-worker-bob,
+:root[data-calm] .swarm-worker-halo,
+:root[data-blurred] .swarm-graph-edge,
+:root[data-blurred] .swarm-spark-trail,
+:root[data-blurred] .swarm-spark-packet,
+:root[data-blurred] .swarm-queen-halo,
+:root[data-blurred] .swarm-queen-orbit,
+:root[data-blurred] .swarm-worker-bob,
+:root[data-blurred] .swarm-worker-halo,
+:root[data-user-idle] .swarm-graph-edge,
+:root[data-user-idle] .swarm-spark-trail,
+:root[data-user-idle] .swarm-spark-packet,
+:root[data-user-idle] .swarm-queen-halo,
+:root[data-user-idle] .swarm-queen-orbit,
+:root[data-user-idle] .swarm-worker-bob,
+:root[data-user-idle] .swarm-worker-halo,
+.chat-pane-layer.is-hidden .swarm-graph-edge,
+.chat-pane-layer.is-hidden .swarm-spark-trail,
+.chat-pane-layer.is-hidden .swarm-spark-packet,
+.chat-pane-layer.is-hidden .swarm-queen-halo,
+.chat-pane-layer.is-hidden .swarm-queen-orbit,
+.chat-pane-layer.is-hidden .swarm-worker-bob,
+.chat-pane-layer.is-hidden .swarm-worker-halo,
+.v3-tab-layer.is-hidden .swarm-graph-edge,
+.v3-tab-layer.is-hidden .swarm-spark-trail,
+.v3-tab-layer.is-hidden .swarm-spark-packet,
+.v3-tab-layer.is-hidden .swarm-queen-halo,
+.v3-tab-layer.is-hidden .swarm-queen-orbit,
+.v3-tab-layer.is-hidden .swarm-worker-bob,
+.v3-tab-layer.is-hidden .swarm-worker-halo {
+  animation: none !important;
+}
+
+.swarm-graph-wrap.is-motion-paused .swarm-spark-trail,
+.swarm-graph-wrap.is-motion-paused .swarm-spark-packet {
+  opacity: 0;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .swarm-graph-edge,
+  .swarm-spark-trail,
+  .swarm-spark-packet,
+  .swarm-queen-halo,
+  .swarm-queen-orbit,
+  .swarm-worker-bob,
+  .swarm-worker-halo {
+    animation: none !important;
+  }
+
+  .swarm-spark-trail,
+  .swarm-spark-packet {
+    opacity: 0;
+  }
+}

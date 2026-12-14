@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { Copy, RefreshCw, Smartphone } from "lucide-react";
 import { matchedViewer } from "../lib/onboarding";
 import type { DeviceKind, PairCode } from "@herdr-pocket/protocol";
@@ -9,6 +9,72 @@ import { isMockServer } from "../lib/mock";
 import { liveStore, settingsStore } from "../lib/store";
 import { subscribeSecondTick } from "../lib/energyClock";
 import { useWindowHidden } from "../lib/layout";
+
+/** Hold duration (ms) showing the pairing success confirmation before fade-out begins. */
+export const PAIR_SUCCESS_HOLD_MS = 1_100;
+/** Fade-out transition duration (ms) matching `.pk-dialog.is-pair-closing` before closing the modal. */
+export const PAIR_SUCCESS_FADE_MS = 300;
+/** Total auto-dismiss duration (~1.4s = 1100ms hold + 300ms smooth fade-out). */
+export const PAIR_SUCCESS_AUTO_CLOSE_MS = PAIR_SUCCESS_HOLD_MS + PAIR_SUCCESS_FADE_MS;
+/** Reduced-motion auto-dismiss delay (ms): crisp static confirmation without fade animation. */
+export const PAIR_SUCCESS_REDUCED_MOTION_CLOSE_MS = 900;
+
+export interface PairSuccessAutoDismissOptions {
+  reducedMotion: boolean;
+  onStartFade: () => void;
+  onClose: () => void;
+  setTimer?: (fn: () => void, ms: number) => ReturnType<typeof setTimeout>;
+  clearTimer?: (id: ReturnType<typeof setTimeout>) => void;
+}
+
+/**
+ * Schedules the post-pairing modal fade-out and auto-close sequence with strict cancellation on
+ * unmount/early close and instant reduced-motion fallback (zero dangling timers).
+ */
+export function schedulePairSuccessAutoDismiss(opts: PairSuccessAutoDismissOptions): () => void {
+  const schedule = opts.setTimer ?? ((fn, ms) => setTimeout(fn, ms));
+  const cancel = opts.clearTimer ?? ((id) => clearTimeout(id));
+  let cancelled = false;
+  let primaryTimer: ReturnType<typeof setTimeout> | null = null;
+  let fadeTimer: ReturnType<typeof setTimeout> | null = null;
+
+  if (opts.reducedMotion) {
+    primaryTimer = schedule(() => {
+      primaryTimer = null;
+      if (!cancelled) opts.onClose();
+    }, PAIR_SUCCESS_REDUCED_MOTION_CLOSE_MS);
+  } else {
+    primaryTimer = schedule(() => {
+      primaryTimer = null;
+      if (cancelled) return;
+      opts.onStartFade();
+      fadeTimer = schedule(() => {
+        fadeTimer = null;
+        if (!cancelled) opts.onClose();
+      }, PAIR_SUCCESS_FADE_MS);
+    }, PAIR_SUCCESS_HOLD_MS);
+  }
+
+  return () => {
+    cancelled = true;
+    if (primaryTimer !== null) {
+      cancel(primaryTimer);
+      primaryTimer = null;
+    }
+    if (fadeTimer !== null) {
+      cancel(fadeTimer);
+      fadeTimer = null;
+    }
+  };
+}
+
+function prefersReducedMotion(): boolean {
+  return (
+    typeof window !== "undefined" &&
+    typeof window.matchMedia === "function" &&
+    window.matchMedia("(prefers-reduced-motion: reduce)").matches
+  );
+}
 
 function useCountdown(until: number | null): number {
   const hidden = useWindowHidden();
@@ -58,17 +124,57 @@ export function useInvitation(kind: DeviceKind, open = true) {
   return { server, pair, qr: current?.qr, error: current?.error, loading: !!server && open && !current, issue, expired, remaining };
 }
 
-export function PairPhonePanel({ onNeedRelay, onPaired }: { onNeedRelay?: () => void; onPaired?: (name: string) => void }) {
+export function PairPhonePanel({
+  onNeedRelay,
+  onPaired,
+  onDone,
+}: {
+  onNeedRelay?: () => void;
+  onPaired?: (name: string) => void;
+  onDone?: () => void;
+}) {
   const toast = useToast();
   const link = liveStore.use((s) => s.link);
   const { server, pair, qr, error, loading, issue, expired, remaining } = useInvitation("viewer");
   const deviceId = settingsStore.use(s => s.deviceId);
   const devices = liveStore.use(s => s.devices);
   const matched = matchedViewer(Object.values(devices), pair?.invitationId, deviceId);
+  const pairedIdRef = useRef<string | null>(null);
   useEffect(() => {
-    if (matched) onPaired?.(matched.name);
+    if (!matched) {
+      pairedIdRef.current = null;
+      return;
+    }
+    const key = matched.id || matched.name;
+    if (pairedIdRef.current === key) return;
+    pairedIdRef.current = key;
+    onPaired?.(matched.name);
   }, [matched, onPaired]);
-  if (matched) return <div className="choice-card primary">已配对 · {matched.name}</div>;
+  if (matched) {
+    return (
+      <div className="pair-success-card" data-testid="pair-success-card" role="status" aria-live="polite">
+        <div className="pair-success-badge" aria-hidden="true">
+          <svg className="pair-success-svg" viewBox="0 0 28 28" fill="none">
+            <circle className="pair-success-ring" cx="14" cy="14" r="11" strokeWidth="1.75" />
+            <path
+              className="pair-success-check"
+              d="M9.2 14.3 12.6 17.6 19.1 10.8"
+              strokeWidth="2.1"
+              strokeLinecap="round"
+              strokeLinejoin="round"
+            />
+          </svg>
+        </div>
+        <div className="pair-success-title">已配对 · {matched.name}</div>
+        <div className="pair-success-sub">手机已接入当前中转，正在返回工作台…</div>
+        {onDone ? (
+          <PocketButton size="sm" variant="ghost" onClick={onDone}>
+            立即返回
+          </PocketButton>
+        ) : null}
+      </div>
+    );
+  }
 
   if (!server) {
     return (
@@ -144,9 +250,71 @@ export function PairPhoneModal({
   onOpenChange: (v: boolean) => void;
   onNeedRelay?: () => void;
 }) {
+  const toast = useToast();
+  const [closingAfterPair, setClosingAfterPair] = useState(false);
+  const cancelAutoDismissRef = useRef<(() => void) | null>(null);
+  const openRef = useRef(open);
+  openRef.current = open;
+
+  const clearAutoDismiss = useCallback(() => {
+    cancelAutoDismissRef.current?.();
+    cancelAutoDismissRef.current = null;
+  }, []);
+
+  useEffect(() => {
+    if (!open) {
+      clearAutoDismiss();
+      setClosingAfterPair(false);
+    }
+    return () => {
+      clearAutoDismiss();
+    };
+  }, [open, clearAutoDismiss]);
+
+  const handleCloseNow = useCallback(() => {
+    clearAutoDismiss();
+    setClosingAfterPair(false);
+    onOpenChange(false);
+  }, [clearAutoDismiss, onOpenChange]);
+
+  const handlePaired = useCallback(
+    (name: string) => {
+      if (!openRef.current) return;
+      toast(`已连接手机 · ${name}`);
+      clearAutoDismiss();
+      cancelAutoDismissRef.current = schedulePairSuccessAutoDismiss({
+        reducedMotion: prefersReducedMotion(),
+        onStartFade: () => {
+          if (openRef.current) setClosingAfterPair(true);
+        },
+        onClose: () => {
+          cancelAutoDismissRef.current = null;
+          setClosingAfterPair(false);
+          if (openRef.current) onOpenChange(false);
+        },
+      });
+    },
+    [clearAutoDismiss, onOpenChange, toast],
+  );
+
   return (
-    <PocketModal open={open} onOpenChange={onOpenChange} title="扫码连接手机" subtitle="手机扫码后就能随时查看、回复所有电脑上的 Agent" width={600} dataTour="pair-phone-modal">
-      {open ? <PairPhonePanel onNeedRelay={onNeedRelay} /> : null}
+    <PocketModal
+      open={open}
+      onOpenChange={(next) => {
+        if (!next) {
+          clearAutoDismiss();
+          setClosingAfterPair(false);
+        }
+        onOpenChange(next);
+      }}
+      title="扫码连接手机"
+      subtitle="手机扫码后就能随时查看、回复所有电脑上的 Agent"
+      width={600}
+      className={closingAfterPair ? "is-pair-closing" : ""}
+      overlayClassName={closingAfterPair ? "is-pair-closing" : ""}
+      dataTour="pair-phone-modal"
+    >
+      {open ? <PairPhonePanel onNeedRelay={onNeedRelay} onPaired={handlePaired} onDone={handleCloseNow} /> : null}
     </PocketModal>
   );
 }

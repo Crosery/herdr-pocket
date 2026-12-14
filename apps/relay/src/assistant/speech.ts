@@ -3,7 +3,7 @@
  * "line / notes" hand-over to the voice and the wake-up verdict. No model, no
  * state. Design: docs/design/assistant-persona-harness.md (4.2, 4.6, 4.7).
  */
-import { clipCodePoints as clip, type NoticeVerdict } from "@herdr-pocket/protocol";
+import { clipCodePoints as clip, stripEmojiText, type NoticeVerdict } from "@herdr-pocket/protocol";
 import { timeZone, zonedParts } from "./timezone.ts";
 
 export const MAX_SAY = 90;
@@ -32,7 +32,7 @@ export function taskTitle(objective: string): string {
 
 /** The app speaks without emoji; models sometimes add them anyway. */
 export function noEmoji(s: string): string {
-  return s.replace(/( ?)[\p{Extended_Pictographic}\u{FE0F}\u{200D}\u{20E3}\u{1F3FB}-\u{1F3FF}]+( ?)/gu, (_m, a: string, b: string) => (a && b ? " " : "")).trim();
+  return stripEmojiText(s);
 }
 
 export function stripMd(s: string): string {

@@ -79,6 +79,7 @@ const ABR_MIN_WIDTH = 960;
 const ABR_COOLDOWN_MS = 4_000;
 const ABR_SLOW_WIDTH_FACTOR = 0.82;
 const ABR_BROWSER_MIN_QUALITY = 40; // Page.startScreencast clamps JPEGs at 40.
+const ABR_WINDOW_MIN_QUALITY = 38;
 const AUTO_DEDUP_MS = 4000;
 const PENDING_WINDOW_INTENT_TTL_MS = 8000;
 const EGO_SPACE_SYNC_MS = 2500;
@@ -219,6 +220,7 @@ interface PortalWatcher {
   lastSentSeq: number;
   lastAckedSeq: number;
   sentAtBySeq: Map<number, number>;
+  pumpGen?: number;
   rttEwmaMs: number;
   effectiveQuality: number;
   effectiveMaxWidth: number;
@@ -270,7 +272,17 @@ export class PortalManager {
   private autoWindowMeta = new Map<string, { portalId: string; windowId: string; openedAt: number; missCount: number }>();
   private lastTerminalFgPid = new Map<string, number>();
   private pendingWindowIntents = new Map<string, PendingWindowIntent[]>();
-  private egoPages = new Map<string, { reader: EgoPageReader; pending?: Promise<PortalFramePayload | null> }>();
+  private egoPages = new Map<
+    string,
+    {
+      reader: EgoPageReader;
+      inFlight?: Promise<PortalFramePayload | null>;
+      inFlightQuality?: number;
+      inFlightCallers?: Set<() => boolean>;
+      desiredQuality?: number;
+      desiredGen: number;
+    }
+  >();
   private egoBindings = new Map<string, AgentEgoSpaceBinding>();
   private egoSyncTimer: NodeJS.Timeout | null = null;
   private egoSyncInFlight = new Map<string, Promise<PortalItem | null>>();
@@ -298,29 +310,32 @@ export class PortalManager {
   private cuLastFrames = new Map<string, PortalFramePayload>();
   private controlEpochByPortal = new Map<string, number>();
   private geometryEpochByPortal = new Map<string, number>();
+  private portalConfigEpochByPortal = new Map<string, number>();
 
   private getControlEpoch(portalId: string): number {
-    return this.controlEpochByPortal.get(portalId) ?? 1;
+    return this.controlEpochByPortal?.get(portalId) ?? 1;
   }
 
   private bumpControlEpoch(portalId: string): number {
-    const next = this.getControlEpoch(portalId) + 1;
-    this.controlEpochByPortal.set(portalId, next);
+    const map = (this.controlEpochByPortal ??= new Map());
+    const next = (map.get(portalId) ?? 1) + 1;
+    map.set(portalId, next);
     // Any takeover / resume / stop / window-change immediately fences queued pointer moves.
-    this.inputMoveQueued.delete(portalId);
+    this.inputMoveQueued?.delete(portalId);
     const item = this.items.get(portalId);
     if (item) item.controlEpoch = next;
     return next;
   }
 
   private getGeometryEpoch(portalId: string): number {
-    return this.geometryEpochByPortal.get(portalId) ?? 1;
+    return this.geometryEpochByPortal?.get(portalId) ?? 1;
   }
 
   private bumpGeometryEpoch(portalId: string): number {
-    const next = this.getGeometryEpoch(portalId) + 1;
-    this.geometryEpochByPortal.set(portalId, next);
-    this.cuLastFrames.delete(portalId);
+    const map = (this.geometryEpochByPortal ??= new Map());
+    const next = (map.get(portalId) ?? 1) + 1;
+    map.set(portalId, next);
+    this.cuLastFrames?.delete(portalId);
     const item = this.items.get(portalId);
     if (item) {
       item.geometryEpoch = next;
@@ -328,6 +343,17 @@ export class PortalManager {
       item.logicalHeight = undefined;
       item.displayScale = undefined;
     }
+    return next;
+  }
+
+  private getPortalConfigEpoch(portalId: string): number {
+    return this.portalConfigEpochByPortal?.get(portalId) ?? 0;
+  }
+
+  private bumpPortalConfigEpoch(portalId: string): number {
+    const map = (this.portalConfigEpochByPortal ??= new Map());
+    const next = (map.get(portalId) ?? 0) + 1;
+    map.set(portalId, next);
     return next;
   }
 
@@ -1361,60 +1387,139 @@ export class PortalManager {
     return req;
   }
 
-  private async readEgoPage(item: PortalItem, quality: number): Promise<PortalFramePayload | null> {
+  private async readEgoPage(
+    item: PortalItem,
+    quality: number,
+    isStale?: () => boolean,
+  ): Promise<PortalFramePayload | null> {
     const { id, egoSpace: space } = item;
     const binding = item.agentKey ? this.egoBindings.get(item.agentKey) : undefined;
     if (!space?.pagePreview || !binding?.taskId || binding.portalId !== id || space.spaceId === undefined ||
         binding.spaceId !== space.spaceId || binding.pageLabel !== space.pageLabel || binding.serverName !== space.serverName) return null;
-    let state = this.egoPages.get(id);
-    if (!state || state.reader.closed) {
-      const open = this.deps.openEgoPage ?? openEgoPage;
-      state = { reader: open({spaceId: space.spaceId, taskId: binding.taskId, pageLabel: space.pageLabel, serverName: space.serverName}) };
-      this.egoPages.set(id, state);
+    if (isStale?.() || this.items.get(id) !== item) return null;
+    const requestedQ = Math.max(40, Math.min(92, Math.round(quality)));
+    const callerStale = () => Boolean(isStale?.()) || this.items.get(id) !== item;
+    const resolvePortalQuality = () => {
+      let best = requestedQ;
+      for (const w of this.streamWatchers.values()) {
+        if (w.portalId === id && w.effectiveQuality > best) {
+          best = w.effectiveQuality;
+        }
+      }
+      return Math.max(40, Math.min(92, Math.round(best)));
+    };
+
+    for (let attempt = 0; attempt < 8; attempt += 1) {
+      if (callerStale()) return null;
+      const targetQ = resolvePortalQuality();
+      let state = this.egoPages.get(id);
+      if (!state || state.reader.closed) {
+        const open = this.deps.openEgoPage ?? openEgoPage;
+        state = {
+          reader: open({
+            spaceId: space.spaceId,
+            taskId: binding.taskId,
+            pageLabel: space.pageLabel,
+            serverName: space.serverName,
+          }),
+          desiredGen: 0,
+        };
+        this.egoPages.set(id, state);
+      }
+
+      if (state.inFlight) {
+        // Coalesce onto an active read whenever its quality already satisfies this caller AND no higher
+        // quality upgrade is queued (prevents ping-pong starvation between concurrent Q54 & Q90 viewers).
+        const inFlightQ = state.inFlightQuality ?? 0;
+        if (inFlightQ >= requestedQ && (state.desiredQuality === undefined || state.desiredQuality <= inFlightQ)) {
+          state.inFlightCallers?.add(callerStale);
+          const shared = await state.inFlight;
+          if (this.egoPages.get(id) !== state || callerStale()) return null;
+          return shared;
+        }
+        // Strictly serialize against egoPage.ts single-flight reader: record desired quality and wait
+        // for the current socket read to settle before issuing ONE fresh read at the upgraded quality.
+        state.desiredQuality = Math.max(state.desiredQuality ?? 0, targetQ);
+        state.desiredGen += 1;
+        await state.inFlight.catch(() => null);
+        continue;
+      }
+
+      const current = state;
+      const callers = new Set<() => boolean>([callerStale]);
+      current.inFlightQuality = targetQ;
+      current.desiredQuality = targetQ;
+      current.inFlightCallers = callers;
+
+      const run = current.reader
+        .read(targetQ)
+        .catch(() => null)
+        .then((frame) => {
+          if (this.egoPages.get(id) !== current) return null;
+          const anyLive = [...callers].some((fn) => !fn());
+          if (!frame) {
+            if (!anyLive) return null;
+            this.stopEgoPage(id);
+            this.syncItemStreamError(item, "等待任务页面");
+            return null;
+          }
+          if (!anyLive) return null;
+          this.syncItemStreamError(item, undefined);
+          item.width = frame.width;
+          item.height = frame.height;
+          if (frame.cursor?.at !== item.aiBrowserCursor?.at) {
+            item.aiBrowserCursor = frame.cursor;
+            item.aiBrowserOwnership = "agentWorking";
+            item.updatedAt = Date.now();
+            this.emitEvent("updated", item);
+          }
+          return {
+            portalId: id,
+            seq: ++this.windowSeq,
+            mime: "image/jpeg" as const,
+            data: frame.data,
+            width: frame.width,
+            height: frame.height,
+            at: Date.now(),
+          };
+        })
+        .finally(() => {
+          if (current.inFlight === run) {
+            current.inFlight = undefined;
+            current.inFlightQuality = undefined;
+            current.inFlightCallers = undefined;
+          }
+        });
+      current.inFlight = run;
+      const res = await run;
+      if (callerStale()) return null;
+      return res;
     }
-    if (state.pending) return state.pending;
-    const current = state;
-    current.pending = current.reader.read(quality).catch(() => null).then(frame => {
-      if (this.egoPages.get(id) !== current) return null;
-      current.pending = undefined;
-      if (!frame) {
-        this.stopEgoPage(id);
-        this.syncItemStreamError(item, "等待任务页面");
-        return null;
-      }
-      this.syncItemStreamError(item, undefined);
-      item.width = frame.width;
-      item.height = frame.height;
-      if (frame.cursor?.at !== item.aiBrowserCursor?.at) {
-        item.aiBrowserCursor = frame.cursor;
-        item.aiBrowserOwnership = "agentWorking";
-        item.updatedAt = Date.now();
-        this.emitEvent("updated", item);
-      }
-      return {portalId:id, seq:++this.windowSeq, mime:"image/jpeg" as const, data:frame.data,
-        width:frame.width, height:frame.height, at:Date.now()};
-    });
-    return current.pending;
+    return null;
   }
 
   async captureFrame(
     portalId: string,
     opts?: { maxWidth?: number; quality?: number; showCursor?: boolean; fps?: number; sinceNativeSeq?: string; skipBase64?: boolean },
+    isStale?: () => boolean,
   ): Promise<{ frame: PortalFramePayload | null; item: PortalItem | null; unchanged?: boolean; nativeSeq?: string }> {
     const item = this.items.get(portalId) ?? null;
-    if (!item) return { frame: null, item: null };
+    if (!item || isStale?.()) return { frame: null, item };
     if (item.kind === "browser") {
       let sess = this.resolveBrowserSession(portalId);
       if (!sess && !item.aiBrowserSpaceId && item.url) {
         try {
           await this.reviveBrowserSession(item);
+          if (isStale?.() || this.items.get(portalId) !== item) return { frame: null, item };
           sess = this.browser.get(portalId);
         } catch (err) {
+          if (isStale?.() || this.items.get(portalId) !== item) return { frame: null, item };
           this.syncItemStreamError(item, (err as Error)?.message || "远端浏览器未启动或当前环境未安装 Chromium/Chrome");
           return { frame: null, item };
         }
       }
       const rawFrame = sess ? await sess.captureOnce() : null;
+      if (isStale?.() || this.items.get(portalId) !== item) return { frame: null, item };
       if (sess && this.resolveBrowserSession(portalId) !== sess) return { frame: null, item };
       const frame = rawFrame && sess ? this.bindBrowserFrame(portalId, sess, rawFrame) : null;
       if (frame) {
@@ -1436,14 +1541,23 @@ export class PortalManager {
     }
     if (item.kind === "window") {
       if (item.egoSpace?.pagePreview) {
-        const frame = await this.readEgoPage(item, opts?.quality ?? 70);
+        const frame = await this.readEgoPage(item, opts?.quality ?? 70, isStale);
         return { frame, item };
       }
       if (item.egoSpace && !item.windowId) {
         return { frame: null, item };
       }
       if (item.computerUse?.platform === "android") {
-        const androidCap = await this.computerUseEngine?.captureAndroidFrame(item.computerUse.sessionId).catch(() => null);
+        const sessionId = item.computerUse.sessionId;
+        const androidCap = await this.computerUseEngine?.captureAndroidFrame(sessionId).catch(() => null);
+        if (
+          isStale?.() ||
+          this.items.get(portalId) !== item ||
+          item.computerUse?.platform !== "android" ||
+          item.computerUse.sessionId !== sessionId
+        ) {
+          return { frame: null, item };
+        }
         if (androidCap) {
           const frame: PortalFramePayload = {
             portalId,
@@ -1489,16 +1603,29 @@ export class PortalManager {
           return { frame: null, item };
         }
       }
-      const cap = await this.capture.captureWindow(item.windowId || "screen:0", opts);
+      const targetWindowId = item.windowId || "screen:0";
+      const startGeomEpoch = this.getGeometryEpoch(portalId);
+      const isWindowCaptureStale = () =>
+        Boolean(isStale?.()) ||
+        this.items.get(portalId) !== item ||
+        (item.windowId || "screen:0") !== targetWindowId ||
+        this.getGeometryEpoch(portalId) !== startGeomEpoch;
+      const cap = await this.capture.captureWindow(targetWindowId, opts);
+      if (isWindowCaptureStale()) {
+        return { frame: null, item };
+      }
       if (!cap) {
         if (item.computerUse) {
           const cached = this.cuLastFrames.get(portalId);
-          if (cached && cached.geometryEpoch === this.getGeometryEpoch(portalId)) {
+          if (cached && cached.geometryEpoch === startGeomEpoch) {
             this.syncItemStreamError(item, undefined);
             return { frame: cached, item };
           }
         }
         const permNote = await this.capture.checkPermissionNote().catch(() => null);
+        if (isWindowCaptureStale()) {
+          return { frame: null, item };
+        }
         this.syncItemStreamError(item, permNote ?? WINDOW_CAPTURE_UNAVAILABLE_FALLBACK);
         return { frame: null, item };
       }
@@ -1596,40 +1723,49 @@ export class PortalManager {
       clearTimeout(w.timer);
       w.timer = undefined;
     }
+    const myGen = (w.pumpGen ?? 0) + 1;
+    w.pumpGen = myGen;
     const portalId = w.portalId;
     if (!portalId) return;
     let lastErrCapAt = 0;
     const intervalMs = Math.max(2, Math.floor(1000 / Math.max(1, w.fps)));
     const pump = () => {
-      if (this.streamWatchers.get(streamId) !== w) return;
+      if (this.streamWatchers.get(streamId) !== w || w.pumpGen !== myGen) return;
       const curItem = this.items.get(portalId);
       if (curItem?.streamError && Date.now() - lastErrCapAt < 2000) {
         w.timer = setTimeout(pump, 200);
         w.timer.unref?.();
         return;
       }
-      // TigerVNC ContinuousUpdates / RustDesk-style BDP sliding credit window (up to 6 frames inflight).
-      const maxInflight = w.fps >= 30 ? 6 : 4;
-      if (w.hasAck && w.lastSentSeq - w.lastAckedSeq >= maxInflight) {
+      // Per-watcher outstanding credit window (immune to global windowSeq advancement from other portals/viewers).
+      const maxInflight = w.fps >= 30 ? 4 : 3;
+      if (w.hasAck && w.sentAtBySeq.size >= maxInflight) {
         const stalledFor = Date.now() - (w.lastSentAt ?? 0);
-        if (stalledFor < 120) {
-          w.timer = setTimeout(pump, 6);
+        if (stalledFor < 180) {
+          w.timer = setTimeout(pump, 8);
           w.timer.unref?.();
           return;
         }
-        w.lastAckedSeq = Math.max(w.lastAckedSeq, w.lastSentSeq - 2);
+        // Release oldest unacked credit cleanly without starving concurrent streams.
+        const oldest = w.sentAtBySeq.keys().next().value;
+        if (oldest !== undefined) w.sentAtBySeq.delete(oldest);
       }
       const startedAt = Date.now();
-      void this.captureFrame(portalId, {
-        maxWidth: w.effectiveMaxWidth,
-        quality: w.effectiveQuality,
-        showCursor: w.showCursor,
-        fps: w.fps,
-        sinceNativeSeq: w.lastNativeSeq,
-        skipBase64: Boolean(w.binaryFrames),
-      })
+      const isCaptureStale = () => this.streamWatchers.get(streamId) !== w || w.pumpGen !== myGen;
+      void this.captureFrame(
+        portalId,
+        {
+          maxWidth: w.effectiveMaxWidth,
+          quality: w.effectiveQuality,
+          showCursor: w.showCursor,
+          fps: w.fps,
+          sinceNativeSeq: w.lastNativeSeq,
+          skipBase64: Boolean(w.binaryFrames),
+        },
+        isCaptureStale,
+      )
         .then(({ frame, unchanged, nativeSeq }) => {
-          if (this.streamWatchers.get(streamId) !== w) return;
+          if (isCaptureStale()) return;
           if (unchanged) {
             if (nativeSeq) w.lastNativeSeq = nativeSeq;
             return;
@@ -1643,7 +1779,7 @@ export class PortalManager {
         })
         .catch(() => {})
         .finally(() => {
-          if (this.streamWatchers.get(streamId) !== w) return;
+          if (this.streamWatchers.get(streamId) !== w || w.pumpGen !== myGen) return;
           const waitMs = Math.max(1, intervalMs - (Date.now() - startedAt));
           w.timer = setTimeout(pump, waitMs);
           w.timer.unref?.();
@@ -1654,23 +1790,41 @@ export class PortalManager {
 
   private scheduleInputPoke(portalId: string): void {
     if (this.pokeTimers.has(portalId)) return;
+    if (![...this.streamWatchers.values()].some((w) => w.portalId === portalId)) return;
     const t = setTimeout(() => {
       this.pokeTimers.delete(portalId);
       const item = this.items.get(portalId);
       if (!item || item.kind !== "window") return;
-      const watchers = [...this.streamWatchers.values()].filter((w) => w.portalId === portalId);
-      if (!watchers.length) return;
-      const lead = watchers[0]!;
-      void this.captureFrame(portalId, {
-        maxWidth: lead.effectiveMaxWidth,
-        quality: lead.effectiveQuality,
-        showCursor: lead.showCursor,
-        fps: lead.fps,
-      })
+      const targets = [...this.streamWatchers.entries()]
+        .filter(([, w]) => w.portalId === portalId)
+        .map(([streamId, w]) => ({ streamId, w, gen: w.pumpGen ?? 0 }));
+      if (!targets.length) return;
+      const leadTarget = targets[0]!;
+      const startPortalConfigEpoch = this.getPortalConfigEpoch(portalId);
+      const isTargetLive = (target: { streamId: string; w: PortalWatcher; gen: number }) =>
+        this.streamWatchers.get(target.streamId) === target.w &&
+        target.w.portalId === portalId &&
+        (target.w.pumpGen ?? 0) === target.gen;
+      const isPokeStale = () =>
+        !isTargetLive(leadTarget) ||
+        this.getPortalConfigEpoch(portalId) !== startPortalConfigEpoch ||
+        !targets.some(isTargetLive);
+      const lead = leadTarget.w;
+      void this.captureFrame(
+        portalId,
+        {
+          maxWidth: lead.effectiveMaxWidth,
+          quality: lead.effectiveQuality,
+          showCursor: lead.showCursor,
+          fps: lead.fps,
+        },
+        isPokeStale,
+      )
         .then(({ frame }) => {
-          if (!frame) return;
-          for (const w of watchers) {
-            this.sendFrameToWatcher(w, frame, false);
+          if (!frame || isPokeStale()) return;
+          for (const target of targets) {
+            if (!isTargetLive(target)) continue;
+            this.sendFrameToWatcher(target.w, frame, false);
           }
         })
         .catch(() => {});
@@ -1736,7 +1890,7 @@ export class PortalManager {
           }
           let abrChanged = false;
           const isHighFpsLocal = w.fps >= HIGH_RATE_FPS;
-          const slowThresholdMs = isHighFpsLocal ? 180 : 105;
+          const slowThresholdMs = isHighFpsLocal ? 200 : 145;
           const slowStreakNeed = isHighFpsLocal ? 5 : 3;
           const canResize = now < w.lastAbrChangeAt || now - w.lastAbrChangeAt >= ABR_COOLDOWN_MS;
           const motionScale = takeMotionScale(w);
@@ -1744,7 +1898,8 @@ export class PortalManager {
             w.slowStreak += 1;
             w.fastStreak = 0;
             if (motionScale < 1 || (w.slowStreak >= slowStreakNeed && canResize)) {
-              const nextQ = Math.max(w.browser ? ABR_BROWSER_MIN_QUALITY : 38, w.effectiveQuality - 10);
+              const floorQ = Math.min(w.quality, w.browser ? ABR_BROWSER_MIN_QUALITY : ABR_WINDOW_MIN_QUALITY);
+              const nextQ = Math.min(w.effectiveQuality, Math.max(floorQ, w.effectiveQuality - 8));
               const scale = motionScale < 1 ? motionScale : ABR_SLOW_WIDTH_FACTOR;
               const width = Math.min(w.effectiveMaxWidth, w.browser?.session.motionWidth ?? w.effectiveMaxWidth);
               const nextW = Math.min(w.maxWidth, Math.max(ABR_MIN_WIDTH, Math.round(width * scale)));
@@ -1756,12 +1911,12 @@ export class PortalManager {
               }
               w.slowStreak = 0;
             }
-          } else if (rtt < 55 && !w.browser?.replaced) {
+          } else if (rtt < 75 && !w.browser?.replaced) {
             w.fastStreak += 1;
             w.slowStreak = 0;
-            if (w.fastStreak >= 8 && canResize) {
-              const nextQ = Math.min(w.quality, w.effectiveQuality + 6);
-              const nextW = Math.min(w.maxWidth, Math.round(w.effectiveMaxWidth * 1.12));
+            if (w.fastStreak >= 4 && canResize) {
+              const nextQ = Math.min(w.quality, w.effectiveQuality + 8);
+              const nextW = Math.min(w.maxWidth, Math.round(w.effectiveMaxWidth * 1.15));
               if (nextQ !== w.effectiveQuality || nextW !== w.effectiveMaxWidth) {
                 w.effectiveQuality = nextQ;
                 w.effectiveMaxWidth = nextW;
@@ -1783,6 +1938,7 @@ export class PortalManager {
     }
 
     if (input.type === "config") {
+      const configEpoch = this.bumpPortalConfigEpoch(portalId);
       for (const [streamId, w] of this.streamWatchers) {
         if (w.portalId !== portalId || w.viewerId !== viewerId) continue;
         if (typeof input.fps === "number" && Number.isFinite(input.fps)) {
@@ -1807,11 +1963,20 @@ export class PortalManager {
         if (item.kind === "window") {
           this.startWindowWatcherLoop(streamId, w);
         } else if (item.kind === "browser") {
+          w.pumpGen = (w.pumpGen ?? 0) + 1;
           this.syncBestBrowserScreencastConfig(portalId);
         }
       }
       if (item.kind === "browser") {
-        void this.captureFrame(portalId).catch(() => {});
+        const prevLiveSeq = this.resolveBrowserSession(portalId)?.getLatestFrame()?.seq ?? 0;
+        void this.captureFrame(
+          portalId,
+          undefined,
+          () =>
+            this.getPortalConfigEpoch(portalId) !== configEpoch ||
+            ![...this.streamWatchers.values()].some((w) => w.portalId === portalId) ||
+            (this.resolveBrowserSession(portalId)?.getLatestFrame()?.seq ?? 0) > prevLiveSeq,
+        ).catch(() => {});
       }
       return { title: item.title };
     }
@@ -1916,8 +2081,10 @@ export class PortalManager {
       }
       this.inputMoveQueued.delete(portalId);
       await this.capture.injectInput(targetWin, input);
-      item.updatedAt = Date.now();
-      this.scheduleInputPoke(portalId);
+      if (this.items.get(portalId) === item && this.getControlEpoch(portalId) === dispatchEpoch) {
+        item.updatedAt = Date.now();
+        this.scheduleInputPoke(portalId);
+      }
       return { title: item.title };
     }
     throw new Error("当前回传类型不支持远程键鼠交互");
@@ -2003,11 +2170,18 @@ export class PortalManager {
           // to synchronous Page.captureScreenshot (avoids 3s captureChain stalls on open).
           entry.initialCaptureTimer = setTimeout(() => {
             entry.initialCaptureTimer = undefined;
-            if (this.streamWatchers.get(streamId) !== entry) return;
-            if (entry.lastSentSeq > 0 || this.resolveBrowserSession(pid)?.getLatestFrame()) return;
-            void this.captureFrame(pid)
+            const startGen = entry.pumpGen ?? 0;
+            const startPortalConfigEpoch = this.getPortalConfigEpoch(pid);
+            const isInitialStale = () =>
+              this.streamWatchers.get(streamId) !== entry ||
+              (entry.pumpGen ?? 0) !== startGen ||
+              this.getPortalConfigEpoch(pid) !== startPortalConfigEpoch ||
+              entry.lastSentSeq > 0 ||
+              Boolean(this.resolveBrowserSession(pid)?.getLatestFrame());
+            if (isInitialStale()) return;
+            void this.captureFrame(pid, undefined, isInitialStale)
               .then(({ frame }) => {
-                if (frame && this.streamWatchers.get(streamId) === entry && entry.lastSentSeq === 0) {
+                if (frame && !isInitialStale()) {
                   this.sendFrameToWatcher(entry, frame, false);
                 }
               })
@@ -2070,7 +2244,14 @@ export class PortalManager {
     w.browser = undefined;
     w.offBrowser?.();
     if (w.portalId) {
-      if (![...this.streamWatchers.values()].some(other => other.portalId === w.portalId)) this.stopEgoPage(w.portalId);
+      if (![...this.streamWatchers.values()].some(other => other.portalId === w.portalId)) {
+        this.stopEgoPage(w.portalId);
+        const pokeTimer = this.pokeTimers?.get(w.portalId);
+        if (pokeTimer) {
+          clearTimeout(pokeTimer);
+          this.pokeTimers.delete(w.portalId);
+        }
+      }
       const item = this.items.get(w.portalId);
       if (item?.kind === "browser") {
         this.syncBestBrowserScreencastConfig(w.portalId);

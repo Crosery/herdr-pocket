@@ -1497,11 +1497,50 @@
 
 .asst-think-orb {
   position: relative;
-  width: 28px;
-  height: 28px;
+  width: 34px;
+  height: 34px;
   display: inline-grid;
   place-items: center;
   flex: none;
+}
+
+.asst-think-pill.is-compact .asst-think-orb {
+  width: 28px;
+  height: 28px;
+}
+
+.asst-think-media-ring {
+  position: relative;
+  z-index: 1;
+  width: 100%;
+  height: 100%;
+  border-radius: 50%;
+  overflow: hidden;
+  background: var(--surface);
+  border: 1px solid var(--divider);
+  display: block;
+  box-shadow: 0 2px 8px color-mix(in srgb, var(--ink) 8%, transparent);
+}
+
+.asst-think-media-img,
+.asst-think-media-video {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+  border-radius: 50%;
+  display: block;
+  pointer-events: none;
+}
+
+.asst-think-media-video {
+  animation: asst-video-fade-in 180ms ease both;
+}
+
+html[data-app-focused="false"] .asst-think-media-video,
+:root:is([data-idle], [data-calm], [data-blurred], [data-user-idle]) .asst-think-media-video {
+  animation: none !important;
 }
 
 .asst-think-aura {
@@ -2138,6 +2177,64 @@
   border-radius: 18px;
 }
 
+.asst-avatar-name-row {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  width: 100%;
+}
+
+.asst-avatar-name-input {
+  appearance: none;
+  flex: 1 1 auto;
+  min-width: 0;
+  height: 30px;
+  padding: 0 10px;
+  border-radius: 9px;
+  border: 1px solid color-mix(in srgb, var(--divider) 90%, transparent);
+  background: var(--surface);
+  color: var(--ink);
+  font: inherit;
+  font-size: calc(12px * var(--ts, 1));
+  font-weight: 500;
+  outline: none;
+  transition: border-color 140ms ease, box-shadow 140ms ease, background-color 140ms ease;
+}
+
+.asst-avatar-name-input::placeholder {
+  color: var(--faint);
+}
+
+.asst-avatar-name-input:focus {
+  border-color: var(--ink);
+  background: var(--surface);
+  box-shadow: 0 0 0 2px color-mix(in srgb, var(--ink) 12%, transparent);
+}
+
+.asst-avatar-name-reset {
+  appearance: none;
+  flex: none;
+  height: 30px;
+  padding: 0 9px;
+  border-radius: 9px;
+  border: 1px solid color-mix(in srgb, var(--divider) 90%, transparent);
+  background: var(--surface-2);
+  color: var(--muted);
+  font: inherit;
+  font-size: calc(11px * var(--ts, 1));
+  font-weight: 600;
+  cursor: pointer;
+  white-space: nowrap;
+  transition: color 140ms ease, border-color 140ms ease, background-color 140ms ease;
+}
+
+.asst-avatar-name-reset:hover,
+.asst-avatar-name-reset:focus-visible {
+  color: var(--ink);
+  border-color: color-mix(in srgb, var(--ink) 32%, transparent);
+  outline: none;
+}
+
 .asst-companion-grid {
   display: grid;
   grid-template-columns: repeat(4, minmax(0, 1fr));
@@ -2155,12 +2252,11 @@
   appearance: none;
   border: 1px solid color-mix(in srgb, var(--divider) 85%, transparent);
   background: var(--surface);
-  border-radius: 12px;
-  padding: 8px 6px 7px;
+  border-radius: 14px;
+  padding: 10px 6px;
   display: flex;
-  flex-direction: column;
   align-items: center;
-  gap: 4px;
+  justify-content: center;
   cursor: pointer;
   color: var(--ink);
   transition: transform 0.16s ease, border-color 0.16s ease, background-color 0.16s ease, box-shadow 0.16s ease;
@@ -2181,8 +2277,8 @@
 }
 
 .asst-companion-card-ring {
-  width: 46px;
-  height: 46px;
+  width: 52px;
+  height: 52px;
   border-radius: 50%;
   overflow: hidden;
   display: grid;
@@ -2194,21 +2290,6 @@
 
 .asst-companion-card.is-active .asst-companion-card-ring {
   box-shadow: 0 0 0 2px var(--ink);
-}
-
-.asst-companion-card-name {
-  font-size: calc(12px * var(--ts, 1));
-  font-weight: 700;
-  line-height: 1.2;
-  color: var(--ink);
-  white-space: nowrap;
-}
-
-.asst-companion-card-sub {
-  font-size: calc(10px * var(--ts, 1));
-  line-height: 1.2;
-  color: var(--muted);
-  white-space: nowrap;
 }
 
 .asst-mood-strip {

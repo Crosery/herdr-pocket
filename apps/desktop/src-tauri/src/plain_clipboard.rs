@@ -3,6 +3,8 @@ use tauri::ipc::{InvokeBody, Request};
 
 // Keep the one clipboard job within the desktop's 16 MiB transient buffer budget.
 const MAX_CLIPBOARD_BYTES: usize = 16 * 1024 * 1024;
+#[cfg(target_os = "macos")]
+const CLIPBOARD_LOCK_WAIT_MS: u64 = 1_500;
 
 fn clipboard_text<'a>(label: &str, body: &'a InvokeBody) -> Result<&'a str, String> {
     if label != "main" {
@@ -27,14 +29,29 @@ pub async fn write_plain_clipboard(
     {
         use objc2_app_kit::{NSPasteboard, NSPasteboardTypeString};
         use objc2_foundation::NSString;
-        // Never enqueue multiple full documents while the pasteboard server is busy.
+        use std::sync::atomic::{AtomicU64, Ordering};
+        use std::time::Duration;
+        // Serialize pasteboard writes with latest-wins superseding so rapid Cmd+C bursts never
+        // reject with "clipboard busy" and fall back to slow WebKit execCommand("copy").
         static WRITER: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(1);
-        let permit = WRITER
-            .try_acquire()
-            .map_err(|_| "clipboard busy".to_owned())?;
+        static LATEST_GEN: AtomicU64 = AtomicU64::new(0);
+        let my_gen = LATEST_GEN.fetch_add(1, Ordering::AcqRel) + 1;
+        let permit = tokio::time::timeout(
+            Duration::from_millis(CLIPBOARD_LOCK_WAIT_MS),
+            WRITER.acquire(),
+        )
+        .await
+        .map_err(|_| "clipboard busy".to_owned())?
+        .map_err(|_| "clipboard unavailable".to_owned())?;
+        if LATEST_GEN.load(Ordering::Acquire) != my_gen {
+            return Ok(true);
+        }
         let owned = text.to_owned();
         tokio::task::spawn_blocking(move || {
             let _permit = permit;
+            if LATEST_GEN.load(Ordering::Acquire) != my_gen {
+                return true;
+            }
             objc2::rc::autoreleasepool(|_| {
                 let string = NSString::from_str(&owned);
                 let pb = NSPasteboard::generalPasteboard();

@@ -32,6 +32,12 @@ export interface OutputContext {
 export interface CliJsonError {
   code: string;
   message: string;
+  /** One actionable sentence for an AI caller (what to do instead). */
+  hint?: string;
+  /** One exact, copy-pasteable command that does what the caller most likely wanted. */
+  example?: string;
+  /** Closest valid commands/flags for a near-miss. */
+  didYouMean?: string[];
 }
 
 export interface CliJsonEnvelope<T = unknown> {
