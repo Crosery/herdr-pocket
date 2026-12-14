@@ -37,26 +37,35 @@ const COMMAND_TOOLS = new Set([
   "terminal",
 ]);
 
-const recentEventsByAgent = new Map<string, readonly ConvEvent[]>();
+// The mounted chat owns the array. A second strong tail outlived history
+// eviction and kept tool results and inline media alive for closed tabs.
+const recentEventsByAgent = new Map<string, {
+  sessionKey: string | null | undefined;
+  events: WeakRef<readonly ConvEvent[]>;
+}>();
 
-/** Caches recent ChatUI ConvEvents per agent for instant client-side command output correlation. */
+/** Borrow the original array. Only allocate a short tail when a process is opened. */
 export function publishAgentRecentEventsForProcessDetail(
   agentKey: string | null | undefined,
   events: readonly ConvEvent[],
+  sessionKey?: string | null,
 ): void {
   const key = agentKey?.trim();
   if (!key) return;
-  if (!events || events.length === 0) {
-    recentEventsByAgent.delete(key);
-    return;
-  }
-  const tail = events.length > RECENT_EVENTS_MAX_PER_AGENT ? events.slice(-RECENT_EVENTS_MAX_PER_AGENT) : events;
   recentEventsByAgent.delete(key);
-  recentEventsByAgent.set(key, tail);
+  if (!events?.length || typeof WeakRef === "undefined") return;
+  recentEventsByAgent.set(key, { sessionKey, events: new WeakRef(events) });
   if (recentEventsByAgent.size > RECENT_EVENTS_CACHE_MAX_AGENTS) {
     const oldest = recentEventsByAgent.keys().next().value;
     if (oldest !== undefined) recentEventsByAgent.delete(oldest);
   }
+}
+
+export function recentProcessEvents(agentKey: string, sessionKey?: string | null): readonly ConvEvent[] {
+  const entry = recentEventsByAgent.get(agentKey);
+  if (!entry || entry.sessionKey !== sessionKey) return [];
+  const events = entry.events.deref();
+  return events?.slice(-RECENT_EVENTS_MAX_PER_AGENT) ?? [];
 }
 
 /** Dispatches a targeted request to open the pane-centered Process Detail Modal for one instance. */
@@ -421,7 +430,7 @@ export function ProcessDetailModalHost({ agent }: { agent: Agent }) {
       setError(null);
 
       // Immediate client-side command correlation so something useful renders with 0ms flash
-      const clientMatch = correlateClientCommandOutput(proc, recentEventsByAgent.get(agent.key) ?? []);
+      const clientMatch = correlateClientCommandOutput(proc, recentProcessEvents(agent.key, agent.sessionKey));
       if (clientMatch) {
         setDetail((prev) =>
           prev && prev.pid === proc.pid && prev.output
@@ -473,7 +482,7 @@ export function ProcessDetailModalHost({ agent }: { agent: Agent }) {
         if (reqIdRef.current === reqId) setLoading(false);
       }
     },
-    [agent.deviceId, agent.key],
+    [agent.deviceId, agent.key, agent.sessionKey],
   );
 
   useEffect(() => {

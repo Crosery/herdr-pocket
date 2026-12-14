@@ -1551,6 +1551,13 @@ function renderAstNode(node: HtmlAstNode, ctx: RenderContext, key: string): Reac
 
 const MARKDOWN_PARSE_CACHE_MAX = 512;
 const MARKDOWN_PARSE_CACHE_MAX_CHARS = 120_000;
+// Match the background history allowance (1/32 of the 512 MiB warning level).
+// Budget estimates, not heap measurements: UTF-16 text plus object storage for
+// each text node, element (including child array and attrs), and attribute.
+const MARKDOWN_PARSE_CACHE_BYTES = 16 * 1024 ** 2;
+const TEXT_NODE_BYTES = 64;
+const ELEMENT_NODE_BYTES = 192;
+const ATTRIBUTE_BYTES = 32;
 
 interface ParsedRichMarkdownEntry {
   ast: HtmlAstNode[];
@@ -1558,7 +1565,28 @@ interface ParsedRichMarkdownEntry {
   footnotes: Array<{ num: number; id: string; ast: HtmlAstNode[] }>;
 }
 
-const markdownParseCache = new Map<string, ParsedRichMarkdownEntry>();
+function astBytes(nodes: readonly HtmlAstNode[]): number {
+  let bytes = 0;
+  for (const node of nodes) {
+    if (node.type === "text") {
+      bytes += TEXT_NODE_BYTES + node.value.length * 2;
+    } else {
+      bytes += ELEMENT_NODE_BYTES + node.tag.length * 2 + astBytes(node.children);
+      for (const key in node.attrs) bytes += ATTRIBUTE_BYTES + (key.length + node.attrs[key]!.length) * 2;
+    }
+  }
+  return bytes;
+}
+
+function entryBytes(key: string, entry: ParsedRichMarkdownEntry): number {
+  let bytes = key.length * 2 + astBytes(entry.ast);
+  for (const { lang, code } of entry.fences) bytes += TEXT_NODE_BYTES + (lang.length + code.length) * 2;
+  for (const { id, ast } of entry.footnotes) bytes += ELEMENT_NODE_BYTES + id.length * 2 + astBytes(ast);
+  return bytes;
+}
+
+const markdownParseCache = new Map<string, { entry: ParsedRichMarkdownEntry; bytes: number }>();
+let markdownParseCacheBytes = 0;
 let markdownParseCacheHits = 0;
 let markdownParseCacheMisses = 0;
 
@@ -1592,7 +1620,7 @@ function parseRichMarkdownCached(text: string, variant: "chat" | "document"): Pa
       // Refresh LRU recency in O(1).
       markdownParseCache.delete(cacheKey);
       markdownParseCache.set(cacheKey, hit);
-      return hit;
+      return hit.entry;
     }
   }
   markdownParseCacheMisses += 1;
@@ -1627,10 +1655,11 @@ function parseRichMarkdownCached(text: string, variant: "chat" | "document"): Pa
   const entry: ParsedRichMarkdownEntry = { ast, fences, footnotes: parsedFootnotes };
 
   if (canCache) {
-    markdownParseCache.set(cacheKey, entry);
-    if (markdownParseCache.size > MARKDOWN_PARSE_CACHE_MAX) {
-      const oldestKey = markdownParseCache.keys().next().value;
-      if (oldestKey !== undefined) markdownParseCache.delete(oldestKey);
+    const bytes = entryBytes(cacheKey, entry);
+    if (bytes <= MARKDOWN_PARSE_CACHE_BYTES) {
+      markdownParseCache.set(cacheKey, { entry, bytes });
+      markdownParseCacheBytes += bytes;
+      trimMarkdownParseCache(MARKDOWN_PARSE_CACHE_MAX);
     }
   }
   return entry;
@@ -1650,22 +1679,25 @@ export function trimMarkdownParseCache(maxEntries: number): number {
   if (cap === 0) {
     const removed = markdownParseCache.size;
     markdownParseCache.clear();
+    markdownParseCacheBytes = 0;
     return removed;
   }
   let removed = 0;
-  while (markdownParseCache.size > cap) {
-    const oldestKey = markdownParseCache.keys().next().value;
-    if (oldestKey === undefined) break;
-    markdownParseCache.delete(oldestKey);
+  while (markdownParseCache.size > cap || markdownParseCacheBytes > MARKDOWN_PARSE_CACHE_BYTES) {
+    const oldest = markdownParseCache.entries().next().value;
+    if (!oldest) break;
+    markdownParseCache.delete(oldest[0]);
+    markdownParseCacheBytes -= oldest[1].bytes;
     removed += 1;
   }
   return removed;
 }
 
 /** Exposes Markdown parse LRU cache stats for performance regression tests. */
-export function getMarkdownParseCacheStatsForTest(): { size: number; max: number; hits: number; misses: number } {
+export function getMarkdownParseCacheStatsForTest(): { size: number; bytes: number; max: number; hits: number; misses: number } {
   return {
     size: markdownParseCache.size,
+    bytes: markdownParseCacheBytes,
     max: MARKDOWN_PARSE_CACHE_MAX,
     hits: markdownParseCacheHits,
     misses: markdownParseCacheMisses,
@@ -1674,7 +1706,7 @@ export function getMarkdownParseCacheStatsForTest(): { size: number; max: number
 
 /** Clears the Markdown parse LRU cache (for deterministic tests). */
 export function clearMarkdownParseCacheForTest(): void {
-  markdownParseCache.clear();
+  trimMarkdownParseCache(0);
   markdownParseCacheHits = 0;
   markdownParseCacheMisses = 0;
 }

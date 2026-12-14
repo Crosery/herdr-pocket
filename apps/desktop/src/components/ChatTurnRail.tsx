@@ -205,9 +205,21 @@ export const ChatTurnRail = memo(function ChatTurnRail({
     updateTrackFades();
     const track = trackRef.current;
     if (!track || typeof ResizeObserver === "undefined") return;
-    const ro = new ResizeObserver(updateTrackFades);
+    // Reading the track during observer delivery forces layout of the adjacent
+    // lazy transcript too. Coalesce resize notifications outside that pass.
+    let frame = 0;
+    const ro = new ResizeObserver(() => {
+      if (frame) return;
+      frame = requestAnimationFrame(() => {
+        frame = 0;
+        updateTrackFades();
+      });
+    });
     ro.observe(track);
-    return () => ro.disconnect();
+    return () => {
+      ro.disconnect();
+      if (frame) cancelAnimationFrame(frame);
+    };
   }, [turns.length, updateTrackFades]);
 
   useEffect(() => {

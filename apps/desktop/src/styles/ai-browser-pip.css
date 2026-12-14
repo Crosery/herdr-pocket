@@ -246,7 +246,6 @@
     var(--shadow-lg),
     0 0 0 2px color-mix(in srgb, var(--warn-text) 28%, transparent),
     0 0 18px color-mix(in srgb, var(--warn-text) 24%, transparent);
-  animation: aibPipHandoffBreathe 1.8s ease-in-out infinite;
 }
 
 .aib-pip.is-handoff .aib-pip-stage::after {
@@ -255,6 +254,7 @@
   inset: 0;
   z-index: 5;
   pointer-events: none;
+  animation: aibPipHandoffBreathe 1.8s ease-in-out infinite;
   box-shadow:
     inset 0 0 16px color-mix(in srgb, var(--warn-text) 22%, transparent),
     inset 0 0 0 1.5px color-mix(in srgb, var(--warn-text) 44%, transparent);
@@ -303,16 +303,10 @@
 
 @keyframes aibPipHandoffBreathe {
   0%, 100% {
-    box-shadow:
-      var(--shadow-lg),
-      0 0 0 1.5px color-mix(in srgb, var(--warn-text) 24%, transparent),
-      0 0 12px color-mix(in srgb, var(--warn-text) 16%, transparent);
+    opacity: 0.6;
   }
   50% {
-    box-shadow:
-      var(--shadow-lg),
-      0 0 0 3px color-mix(in srgb, var(--warn-text) 44%, transparent),
-      0 0 22px color-mix(in srgb, var(--warn-text) 34%, transparent);
+    opacity: 1;
   }
 }
 
@@ -671,7 +665,7 @@
 
 @media (prefers-reduced-motion: reduce) {
   .aib-pip.is-working::before,
-  .aib-pip.is-handoff,
+  .aib-pip.is-handoff .aib-pip-stage::after,
   .aib-pip-status-dot,
   .btab-strip-ai-dot {
     animation: none;
@@ -680,11 +674,11 @@
 
 /* Release GPU compositor layers and halt infinite PiP animations when window/layer is hidden. */
 :root[data-window-hidden="1"] .aib-pip.is-working::before,
-:root[data-window-hidden="1"] .aib-pip.is-handoff,
+:root[data-window-hidden="1"] .aib-pip.is-handoff .aib-pip-stage::after,
 :root[data-window-hidden="1"] .aib-pip-status-dot,
 :root[data-window-hidden="1"] .btab-strip-ai-dot,
 .v3-tab-layer.is-hidden .aib-pip.is-working::before,
-.v3-tab-layer.is-hidden .aib-pip.is-handoff,
+.v3-tab-layer.is-hidden .aib-pip.is-handoff .aib-pip-stage::after,
 .v3-tab-layer.is-hidden .aib-pip-status-dot,
 .v3-tab-layer.is-hidden .btab-strip-ai-dot {
   animation: none !important;
@@ -693,7 +687,7 @@
 
 /* Pause unfocused-but-visible PiP animations and drop rotating conic-gradient will-change promotion. */
 :root[data-window-idle="1"] .aib-pip.is-working::before,
-:root[data-window-idle="1"] .aib-pip.is-handoff,
+:root[data-window-idle="1"] .aib-pip.is-handoff .aib-pip-stage::after,
 :root[data-window-idle="1"] .aib-pip-status-dot,
 :root[data-window-idle="1"] .btab-strip-ai-dot {
   animation-play-state: paused !important;

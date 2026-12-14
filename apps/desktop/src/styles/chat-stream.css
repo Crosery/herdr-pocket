@@ -340,7 +340,9 @@
     -webkit-background-clip: text;
     background-clip: text;
     -webkit-text-fill-color: transparent;
-    animation: chatStreamSheen 1.8s linear infinite;
+    /* Moving a text-clipped gradient repaints the transcript in WebKit.
+       Sweep once when the row starts streaming, then keep the text still. */
+    animation: chatStreamSheen 1.8s linear 1;
   }
 
   /* Dark theme monochrome sheen contrast tuning */

@@ -202,6 +202,7 @@ import {
   bufferedChatPosition,
   captureReadingAnchor,
   foregroundTailKeep,
+  pressureTailPosition,
   rememberChatTailSizes,
   restoreReadingAnchor,
   shouldPageHistory,
@@ -971,7 +972,9 @@ export const AgentDetailPanel = memo(function AgentDetailPanel({
     () => getCachedSessionEvents(agent.key, agent.sessionKey)?.olderCursor ?? null,
   );
   const olderCursorRef = useRef(olderCursor);
-  olderCursorRef.current = olderCursor;
+  useLayoutEffect(() => {
+    olderCursorRef.current = olderCursor;
+  }, [olderCursor, eventsState.sessionKey]);
   const [loadingOlder, setLoadingOlder] = useState(false);
   const loadingOlderRef = useRef(loadingOlder);
   loadingOlderRef.current = loadingOlder;
@@ -2502,8 +2505,8 @@ export const AgentDetailPanel = memo(function AgentDetailPanel({
   }, [activeSub, agent.isShell, agent.key, agent.sessionKey, agentExitedToShell, eventsState.sessionKey, fallbackTodoList]);
   useEffect(() => {
     if (activeSub) return;
-    publishAgentRecentEventsForProcessDetail(agent.key, displayedEvents);
-  }, [activeSub, agent.key, displayedEvents]);
+    publishAgentRecentEventsForProcessDetail(agent.key, displayedEvents, eventsState.sessionKey ?? agent.sessionKey);
+  }, [activeSub, agent.key, agent.sessionKey, displayedEvents, eventsState.sessionKey]);
   const activeSubOptimistic = useMemo(
     () => (activeSub ? subOptimisticNotices.filter((n) => n.subKey === activeSub.key) : []),
     [activeSub, subOptimisticNotices],
@@ -3039,18 +3042,6 @@ export const AgentDetailPanel = memo(function AgentDetailPanel({
     return () => window.clearTimeout(timer);
   }, [activeSub, eventsState.events.length, findOpen, trimTailWindowNow, visible]);
 
-  // Under host memory pressure, immediately trim hidden tabs without waiting for the 15s delay.
-  useEffect(() => {
-    if (visible) return;
-    const onMemoryPressure = () => {
-      if (!visibleRef.current) {
-        trimTailWindowNow(CHAT_HIDDEN_TRIM_MAX_EVENTS, CHAT_HIDDEN_TRIM_KEEP_EVENTS);
-      }
-    };
-    window.addEventListener("pocket:memory-pressure", onMemoryPressure);
-    return () => window.removeEventListener("pocket:memory-pressure", onMemoryPressure);
-  }, [trimTailWindowNow, visible]);
-
   const smoothScrollUntilRef = useRef(0);
   const userWheelUpUntilRef = useRef(0);
 
@@ -3060,6 +3051,28 @@ export const AgentDetailPanel = memo(function AgentDetailPanel({
     if (!sel || sel.isCollapsed) return false;
     return el.contains(sel.anchorNode) || el.contains(sel.focusNode);
   }, []);
+
+  // Soft pressure only trims background tabs. At hard pressure a split view
+  // can be the only tab left. Reuse the warm window in pinned panes, preserving
+  // the visible rows, the refill buffer and a lossless shared-pos cursor.
+  useEffect(() => {
+    const onMemoryPressure = (event: Event) => {
+      if (!visibleRef.current) {
+        trimTailWindowNow(CHAT_HIDDEN_TRIM_MAX_EVENTS, CHAT_HIDDEN_TRIM_KEEP_EVENTS);
+        return;
+      }
+      if ((event as CustomEvent).detail?.level !== "hard" || !stickRef.current || !atBottom || !isChatVisible) return;
+      const { events } = eventsStateRef.current;
+      if (events.length <= CHAT_HIDDEN_TRIM_MAX_EVENTS || findOpenRef.current || loadingOlderRef.current || activeSubRef.current) return;
+      const el = chatScrollRef.current;
+      const column = chatColumnRef.current;
+      if (!el || !column || hasChatSelectionInside(el)) return;
+      const pos = pressureTailPosition(el, column, events);
+      if (pos) trimTailWindowNow(CHAT_HIDDEN_TRIM_MAX_EVENTS, CHAT_HIDDEN_TRIM_KEEP_EVENTS, pos);
+    };
+    window.addEventListener("pocket:memory-pressure", onMemoryPressure);
+    return () => window.removeEventListener("pocket:memory-pressure", onMemoryPressure);
+  }, [atBottom, hasChatSelectionInside, isChatVisible, trimTailWindowNow]);
 
   const firstChatRow = foldedRows[0]?.id;
   useLayoutEffect(() => {
@@ -3130,13 +3143,16 @@ export const AgentDetailPanel = memo(function AgentDetailPanel({
     }
   }, [clampAndPinBottom]);
 
+  // Only callbacks from the current page may start a read. An auto-fill burst
+  // owns all its intermediate cursors, including after a partial paint.
   const loadOlderEvents = useCallback(async (opts?: { autoFill?: boolean }) => {
-    const startCursor = olderCursorRef.current;
-    if (!startCursor || inFlightCursorRef.current === startCursor) return;
+    const startCursor = olderCursor;
+    if (!startCursor || startCursor !== olderCursorRef.current || inFlightCursorRef.current !== null) return;
     inFlightCursorRef.current = startCursor;
     const isAutoFill = Boolean(opts?.autoFill);
     // A later return-to-bottom must win over a slow page response.
     if (!isAutoFill) {
+      historyInputRef.current = false;
       stickRef.current = false;
       setAtBottom(false);
       if (chatScrollRef.current) syncReadingPosition(chatScrollRef.current, true);
@@ -3195,6 +3211,8 @@ export const AgentDetailPanel = memo(function AgentDetailPanel({
             };
           });
         }
+        // Retire the cursor before the same wheel's scroll callback can reuse it.
+        olderCursorRef.current = curCursor;
         setOlderCursor(curCursor);
         // Stop on the first page for normal conversations; only burst extra pages inside autoFill
         // when an ultra-dense tool streak folds 300 raw events into < 10 compact rows.
@@ -3217,7 +3235,7 @@ export const AgentDetailPanel = memo(function AgentDetailPanel({
         setLoadingOlder(false);
       }
     }
-  }, [agent.deviceId, agent.key, agent.sessionKey, chatDisplayMode, syncReadingPosition, toast]);
+  }, [agent.deviceId, agent.key, agent.sessionKey, chatDisplayMode, olderCursor, syncReadingPosition, toast]);
   const loadOlderEventsRef = useRef(loadOlderEvents);
   loadOlderEventsRef.current = loadOlderEvents;
 
@@ -3463,9 +3481,9 @@ export const AgentDetailPanel = memo(function AgentDetailPanel({
       }
     };
     const ro = new ResizeObserver(() => {
-      // Pin synchronously inside ResizeObserver (before paint) so streaming rows/markdown/tool cards
-      // never lag 1+ frames behind scrollHeight and trigger pinned_bottom_drift before the next rAF.
-      syncPinnedBottomNow();
+      // Pin streams before paint. In history, even reading the anchor here can
+      // remeasure lazy rows during observer delivery. Use the shared frame below.
+      if (stickRef.current || !initialPositionedRef.current) syncPinnedBottomNow();
       if (rafId) return;
       rafId = requestAnimationFrame(() => {
         rafId = 0;
