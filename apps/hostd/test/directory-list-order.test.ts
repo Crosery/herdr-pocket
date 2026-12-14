@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
-import { mkdirSync, mkdtempSync, readdirSync, realpathSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readdirSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { realpath } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
@@ -10,7 +11,7 @@ import { listDirectoryForPortal } from "../src/portal/p2pFiles.ts";
 const natural = (a: string, b: string) => a.localeCompare(b, "en", { numeric: true, sensitivity: "base" });
 
 test("folder picker keeps numeric order and deterministic ties while excluding hidden and private folders", async (t) => {
-  const root = realpathSync(mkdtempSync(join(tmpdir(), "folder-sort-")));
+  const root = await realpath(mkdtempSync(join(tmpdir(), "folder-sort-")));
   t.after(() => rmSync(root, { recursive: true, force: true }));
   const names = ["part-9", "part-009", "part-10", "caf\u00e9-3", "cafe-2", "\u9879\u76ee-28", "\u9879\u76ee-4"];
   for (const name of [...names, ".hidden", "node_modules", ".ssh"]) mkdirSync(join(root, name));
@@ -23,7 +24,7 @@ test("folder picker keeps numeric order and deterministic ties while excluding h
 });
 
 test("portal listing preserves directory priority, stable equal names and ordered metadata through truncation", async (t) => {
-  const root = realpathSync(mkdtempSync(join(tmpdir(), "portal-sort-")));
+  const root = await realpath(mkdtempSync(join(tmpdir(), "portal-sort-")));
   t.after(() => rmSync(root, { recursive: true, force: true }));
   for (const name of ["work-10", "work-3", "work-003"]) mkdirSync(join(root, name));
   for (let i = 0; i <= FILES_LIMITS.list; i++) writeFileSync(join(root, `item-${i}`), String(i));

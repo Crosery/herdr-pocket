@@ -1,6 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { realpath } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { listFiles, readFileSlice, resolveInside } from "../src/files.ts";
@@ -40,12 +41,15 @@ test("BUG-HOSTD-QUOTA-PARTIAL-WINDOW-01: Codex partial WHAM response preserves s
 });
 
 test("BUG-HOSTD-FILES-HOST-LEVEL-01: host-level files.list and files.read work without agent while strictly enforcing privateDirs and credential boundaries", async () => {
-  const dir = mkdtempSync(join(tmpdir(), "pocket-host-files-0328-"));
+  const dir = await realpath(mkdtempSync(join(tmpdir(), "pocket-host-files-0328-")));
+  const outsideDir = await realpath(mkdtempSync(join(tmpdir(), "pocket-host-files-outside-0328-")));
+  const outsideFile = join(outsideDir, "outside-secret.txt");
   const privateDir = join(dir, "pocket-config");
   mkdirSync(privateDir, { recursive: true });
   writeFileSync(join(dir, "tasks.md"), "# 排期清单\n1. 修复复制卡顿\n2. 补齐日历批量录入\n", "utf8");
   writeFileSync(join(dir, ".env"), "SECRET=topsecret", "utf8");
   writeFileSync(join(privateDir, "hostd.json"), "{\"token\":\"secret\"}", "utf8");
+  writeFileSync(outsideFile, "outside-root", "utf8");
 
   const opts = { privateDirs: [privateDir], extraRoots: [dir] };
   try {
@@ -67,7 +71,7 @@ test("BUG-HOSTD-FILES-HOST-LEVEL-01: host-level files.list and files.read work w
       (e: Error & { code?: string }) => e.code === "forbidden",
     );
     await assert.rejects(
-      resolveInside(dir, "/etc/hosts", opts),
+      resolveInside(safeRoot, outsideFile, opts),
       (e: Error & { code?: string }) => e.code === "forbidden",
     );
 
@@ -77,5 +81,6 @@ test("BUG-HOSTD-FILES-HOST-LEVEL-01: host-level files.list and files.read work w
     assert.match(hostSrc, /files\.read host/);
   } finally {
     rmSync(dir, { recursive: true, force: true });
+    rmSync(outsideDir, { recursive: true, force: true });
   }
 });
