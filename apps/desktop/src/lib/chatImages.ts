@@ -728,39 +728,94 @@ function unescapeShellSpaces(raw: string): string {
   return raw.replace(/\\([ ()[\]'"])/g, "$1");
 }
 
-function extractOrderedMatchesFromLine(line: string): Array<{ index: number; end: number; target: string }> {
+/** Whether a cleaned target is an explicit absolute, tilde, or file-URI local path rather than a bare cwd-relative path. */
+export function isAbsoluteImageTarget(target: string): boolean {
+  return /^(?:file:\/\/|\/(?!\/)|~\/|[A-Za-z]:[\\/])/i.test(target);
+}
+
+/** Masks CommonMark inline code spans (`` `...` ``) with equal-length spaces so code references are not misparsed as media. */
+function maskInlineCodeSpans(line: string): string {
+  if (!line.includes("`")) return line;
+  let out = "";
+  let i = 0;
+  const len = line.length;
+  while (i < len) {
+    if (line[i] !== "`") {
+      out += line[i]!;
+      i += 1;
+      continue;
+    }
+    let tickEnd = i;
+    while (tickEnd < len && line[tickEnd] === "`") tickEnd += 1;
+    const tickCount = tickEnd - i;
+    let search = tickEnd;
+    let closeStart = -1;
+    while (search < len) {
+      const next = line.indexOf("`", search);
+      if (next < 0) break;
+      let runEnd = next;
+      while (runEnd < len && line[runEnd] === "`") runEnd += 1;
+      if (runEnd - next === tickCount) {
+        closeStart = next;
+        break;
+      }
+      search = runEnd;
+    }
+    if (closeStart >= 0) {
+      const spanEnd = closeStart + tickCount;
+      out += " ".repeat(spanEnd - i);
+      i = spanEnd;
+    } else {
+      out += line.slice(i, tickEnd);
+      i = tickEnd;
+    }
+  }
+  return out;
+}
+
+interface LineImageMatchOptions {
+  ignoreInlineCode?: boolean;
+  relativeMarkdownOnly?: boolean;
+}
+
+function extractOrderedMatchesFromLine(
+  line: string,
+  opts: LineImageMatchOptions = {},
+): Array<{ index: number; end: number; target: string }> {
+  const scanLine = opts.ignoreInlineCode ? maskInlineCodeSpans(line) : line;
+  const relativeMarkdownOnly = Boolean(opts.relativeMarkdownOnly);
   const hits: Array<{ index: number; end: number; target: string }> = [];
 
-  for (const m of line.matchAll(MD_IMAGE_RE)) {
+  for (const m of scanLine.matchAll(MD_IMAGE_RE)) {
     const target = m[1] ? cleanImageTarget(m[1]) : null;
     if (target && m.index !== undefined) {
       hits.push({ index: m.index, end: m.index + m[0].length, target });
     }
   }
 
-  for (const m of line.matchAll(QUOTED_IMAGE_RE)) {
+  for (const m of scanLine.matchAll(QUOTED_IMAGE_RE)) {
     const raw = m[1];
     const target = raw ? cleanImageTarget(raw) : null;
-    if (target && m.index !== undefined) {
+    if (target && m.index !== undefined && (!relativeMarkdownOnly || isAbsoluteImageTarget(target))) {
       hits.push({ index: m.index, end: m.index + m[0].length, target });
     }
   }
 
   // Handle shell-escaped paths with spaces (e.g. `/Users/me/Screen\ Shot.png`)
-  for (const m of line.matchAll(ESCAPED_PATH_RE)) {
+  for (const m of scanLine.matchAll(ESCAPED_PATH_RE)) {
     const raw = m[1];
     if (!raw || !raw.includes("\\ ")) continue;
     const target = cleanImageTarget(unescapeShellSpaces(raw));
-    if (target && m.index !== undefined) {
+    if (target && m.index !== undefined && (!relativeMarkdownOnly || isAbsoluteImageTarget(target))) {
       const start = m.index + m[0].indexOf(raw);
       hits.push({ index: start, end: start + raw.length, target });
     }
   }
 
-  for (const m of line.matchAll(PATH_IMAGE_RE)) {
+  for (const m of scanLine.matchAll(PATH_IMAGE_RE)) {
     const raw = m[1] || m[2] || m[3];
     const target = raw ? cleanImageTarget(raw) : null;
-    if (raw && target && m.index !== undefined) {
+    if (raw && target && m.index !== undefined && (!relativeMarkdownOnly || isAbsoluteImageTarget(target))) {
       const start = m.index + m[0].indexOf(raw);
       hits.push({ index: start, end: start + raw.length, target });
     }
@@ -784,28 +839,36 @@ function extractOrderedMatchesFromLine(line: string): Array<{ index: number; end
  * (containing only image path(s) / markdown image(s) / optional `[Image #n]` prefix)
  * or a prose line that references image path(s) inline.
  */
-function inspectLineImages(line: string): { targets: string[]; standalone: boolean } {
-  const trimmed = line.trim();
-  if (!trimmed) return { targets: [], standalone: false };
+function inspectLineImages(
+  line: string,
+  opts: LineImageMatchOptions = {},
+): { targets: string[]; standalone: boolean } {
+  const rawTrimmed = line.trim();
+  if (!rawTrimmed) return { targets: [], standalone: false };
+  const effectiveLine = opts.ignoreInlineCode ? maskInlineCodeSpans(line) : line;
+  if (!effectiveLine.trim()) return { targets: [], standalone: false };
 
-  const withoutPrefix = trimmed.replace(IMAGE_PREFIX_TAG_RE, "").trim();
-  const unwrapped = withoutPrefix
+  const rawWithoutPrefix = rawTrimmed.replace(IMAGE_PREFIX_TAG_RE, "").trim();
+  const unwrapped = rawWithoutPrefix
     .replace(/^@/, "")
     .replace(/^["'`<]+|["'`>]+$/g, "")
     .trim();
 
   // Whole-line local image path (including unquoted macOS screenshot names containing spaces).
+  // When `ignoreInlineCode` is active, a backtick-wrapped code span must never be treated as a standalone image.
+  const isBacktickWrapped = rawWithoutPrefix.startsWith("`") && rawWithoutPrefix.endsWith("`");
   if (
+    !(opts.ignoreInlineCode && isBacktickWrapped) &&
     STANDALONE_SPACED_PATH_RE.test(unwrapped) &&
     !/^https?:\/\//i.test(unwrapped) &&
     !unwrapped.startsWith("//")
   ) {
     const target = cleanImageTarget(unescapeShellSpaces(unwrapped));
-    if (target) {
+    if (target && (!opts.relativeMarkdownOnly || isAbsoluteImageTarget(target))) {
       // Ensure this isn't actually two space-separated image paths glued together.
-      const multiHits = extractOrderedMatchesFromLine(withoutPrefix);
+      const multiHits = extractOrderedMatchesFromLine(rawWithoutPrefix, opts);
       if (multiHits.length > 1) {
-        const residual = stripMatchedSpans(withoutPrefix, multiHits);
+        const residual = stripMatchedSpans(rawWithoutPrefix, multiHits);
         if (!residual) {
           return { targets: multiHits.map((h) => h.target), standalone: true };
         }
@@ -814,10 +877,10 @@ function inspectLineImages(line: string): { targets: string[]; standalone: boole
     }
   }
 
-  const hits = extractOrderedMatchesFromLine(line);
+  const hits = extractOrderedMatchesFromLine(line, opts);
   if (hits.length === 0) return { targets: [], standalone: false };
 
-  const residual = stripMatchedSpans(withoutPrefix, extractOrderedMatchesFromLine(withoutPrefix));
+  const residual = stripMatchedSpans(rawWithoutPrefix, extractOrderedMatchesFromLine(rawWithoutPrefix, opts));
   return {
     targets: hits.map((h) => h.target),
     standalone: residual.length === 0,
@@ -875,6 +938,131 @@ function trimBlankBoundaryLinesFast(raw: string): string {
   return start === 0 && end === len ? text : text.slice(start, end);
 }
 
+export interface ToolStepImageLike {
+  name?: string;
+  category?: string;
+  input?: unknown;
+  summary?: string;
+  result?: { output?: string } | null;
+}
+
+const TOOL_FILE_INPUT_KEYS = [
+  "file_path",
+  "filePath",
+  "path",
+  "Path",
+  "target_file",
+  "TargetFile",
+  "AbsolutePath",
+  "absolutePath",
+  "file",
+  "filename",
+] as const;
+
+const TOOL_PARTIAL_FILE_KEY_RE =
+  /"(?:file_path|filePath|path|Path|target_file|TargetFile|AbsolutePath|absolutePath|file|filename)"\s*:\s*"((?:\\.|[^"])*)"/i;
+
+const EXPLICIT_MEDIA_TOOL_RE =
+  /(?:^|[._:/-])(?:screenshot|screen_?shot|capture_(?:web|adb|native|desktop)?_?screen(?:shot)?|take_?screenshot|generate_?image|image_?gen(?:erator)?|edit_?image|render_?image|save_?image|browser_?screenshot|snap(?:shot)?_?image)(?:$|[._:/-])/i;
+
+const IMAGE_SUBAGENT_TYPE_RE = /(?:^|[_-])image[-_]?gen(?:erator)?(?:$|[_-])/i;
+
+function extractStructuredToolFilePath(input: unknown): string | null {
+  if (input == null) return null;
+  if (typeof input === "string") {
+    const trimmed = input.trim();
+    if (!trimmed) return null;
+    if (trimmed.startsWith("{") || trimmed.startsWith("[")) {
+      try {
+        const parsed = JSON.parse(trimmed) as unknown;
+        if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+          return extractStructuredToolFilePath(parsed);
+        }
+      } catch {
+        const m = TOOL_PARTIAL_FILE_KEY_RE.exec(trimmed);
+        if (m?.[1]) {
+          return m[1].replace(/\\"/g, '"').replace(/\\\\/g, "\\").trim() || null;
+        }
+      }
+    }
+    return null;
+  }
+  if (typeof input !== "object" || Array.isArray(input)) return null;
+  const obj = input as Record<string, unknown>;
+  for (const key of TOOL_FILE_INPUT_KEYS) {
+    const val = obj[key];
+    if (typeof val === "string" && val.trim()) {
+      return val.trim();
+    }
+  }
+  return null;
+}
+
+function isImageGeneratorSubagentInput(input: unknown): boolean {
+  if (input == null) return false;
+  if (typeof input === "string") {
+    const trimmed = input.trim();
+    if (trimmed.startsWith("{")) {
+      try {
+        return isImageGeneratorSubagentInput(JSON.parse(trimmed));
+      } catch {
+        return /"(?:TypeName|typeName|subagent_type)"\s*:\s*"image[-_]?gen/i.test(trimmed);
+      }
+    }
+    return false;
+  }
+  if (typeof input !== "object" || Array.isArray(input)) return false;
+  const obj = input as Record<string, unknown>;
+  for (const key of ["TypeName", "typeName", "subagent_type", "agentType"] as const) {
+    const val = obj[key];
+    if (typeof val === "string" && IMAGE_SUBAGENT_TYPE_RE.test(val.trim())) {
+      return true;
+    }
+  }
+  return false;
+}
+
+/**
+ * Extracts inline image previews ONLY when a tool step genuinely reads, writes, captures, or generates an image.
+ *
+ * Never scrapes raw shell (`run`), search (`rg`/`grep`/`find`), web, or text-file bodies: doing so turns
+ * arbitrary grep hits, test titles (`docs/brand/logo.svg`), or paths from another `cd <worktree>` into
+ * phantom image cards resolved against a mismatched session `cwd`.
+ */
+export function extractToolStepImages(step: ToolStepImageLike): string[] {
+  const category = (step.category ?? "").trim().toLowerCase();
+  const name = (step.name ?? "").trim().toLowerCase();
+
+  if (category === "read" || category === "edit") {
+    const explicitPath = extractStructuredToolFilePath(step.input);
+    if (explicitPath !== null) {
+      const cleaned = cleanImageTarget(unescapeShellSpaces(explicitPath));
+      return cleaned ? [cleaned] : [];
+    }
+    if (step.summary) {
+      const { targets, standalone } = inspectLineImages(step.summary);
+      if (standalone && targets.length > 0) return targets;
+    }
+    return [];
+  }
+
+  if (category === "run" || category === "search" || category === "web") {
+    return [];
+  }
+
+  const isExplicitMediaTool =
+    EXPLICIT_MEDIA_TOOL_RE.test(name) ||
+    (category === "agent" && isImageGeneratorSubagentInput(step.input));
+
+  if (!isExplicitMediaTool) {
+    return [];
+  }
+
+  const output = step.result?.output;
+  if (!output) return [];
+  return extractImageTargets([output]).filter((target) => isAbsoluteImageTarget(target));
+}
+
 export function extractImageTargets(sources: Array<string | undefined>): string[] {
   const out: string[] = [];
   const seen = new Set<string>();
@@ -905,7 +1093,13 @@ export function extractImageTargets(sources: Array<string | undefined>): string[
  */
 export function parseMessageImageSegments(
   rawText: string,
-  opts: { respectCodeFences?: boolean; splitInlinePaths?: boolean; limit?: number } = {},
+  opts: {
+    respectCodeFences?: boolean;
+    splitInlinePaths?: boolean;
+    ignoreInlineCode?: boolean;
+    relativeMarkdownOnly?: boolean;
+    limit?: number;
+  } = {},
 ): ParsedMessageImageSegments {
   if (!rawText) return { segments: [], targets: [], hasInlineImages: false };
   if (!hasPotentialImageExt(rawText)) {
@@ -919,6 +1113,10 @@ export function parseMessageImageSegments(
   const limit = opts.limit ?? INLINE_IMAGE_LIMIT;
   const respectCodeFences = Boolean(opts.respectCodeFences);
   const splitInlinePaths = Boolean(opts.splitInlinePaths);
+  const lineOpts: LineImageMatchOptions = {
+    ignoreInlineCode: Boolean(opts.ignoreInlineCode),
+    relativeMarkdownOnly: Boolean(opts.relativeMarkdownOnly),
+  };
   const lines = rawText.replace(/\r\n?/g, "\n").split("\n");
 
   const segments: MessageImageSegment[] = [];
@@ -988,7 +1186,7 @@ export function parseMessageImageSegments(
       }
     }
 
-    const { targets, standalone } = inspectLineImages(line);
+    const { targets, standalone } = inspectLineImages(line, lineOpts);
     if (targets.length === 0) {
       textBuf.push(line);
       continue;
@@ -1009,7 +1207,7 @@ export function parseMessageImageSegments(
     } else if (splitInlinePaths) {
       // User messages: split mixed lines right at each image path so every image appears at its exact position
       // (e.g. `/path/image-10.png？这里面没有删除按钮` renders `[image]` then `？这里面没有删除按钮`).
-      const hits = extractOrderedMatchesFromLine(line);
+      const hits = extractOrderedMatchesFromLine(line, lineOpts);
       if (hits.length > 0) {
         let cursor = 0;
         for (const h of hits) {

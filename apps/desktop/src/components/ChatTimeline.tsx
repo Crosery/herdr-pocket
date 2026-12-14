@@ -39,6 +39,7 @@ import {
 import { copyToClipboard } from "../lib/bridge";
 import {
   extractImageTargets,
+  extractToolStepImages,
   extractVideoTargets,
   isChatImageKnownMissing,
   markChatImageMissing,
@@ -1506,11 +1507,8 @@ const ToolStepItem = memo(function ToolStepItem({
     return step.summary ? extractTargetFromLine(step.summary) : null;
   }, [onOpenFile, step.category, step.input, step.summary]);
   const toolImages = useMemo(
-    () =>
-      step.category === "read" || step.category === "edit" || step.result?.output
-        ? extractImageTargets([step.summary, step.result?.output])
-        : [],
-    [step.category, step.result?.output, step.summary],
+    () => extractToolStepImages(step),
+    [step],
   );
 
   return (
@@ -2253,7 +2251,12 @@ const StreamingAssistantBody = memo(function StreamingAssistantBody({
   }, [displayedText]);
 
   const parsedInline = useMemo(
-    () => parseMessageImageSegments(displayedText, { respectCodeFences: true }),
+    () =>
+      parseMessageImageSegments(displayedText, {
+        respectCodeFences: true,
+        ignoreInlineCode: true,
+        relativeMarkdownOnly: true,
+      }),
     [displayedText],
   );
 
@@ -2331,7 +2334,14 @@ const AssistantRowItem = memo(function AssistantRowItem({
   const activeStreaming = !explicitlyFinalized && (explicitPartial || isLiveTail);
   const useLiveStream = Boolean(animateFromStart) || activeStreaming;
   const parsedInline = useMemo(
-    () => (useLiveStream ? null : parseMessageImageSegments(row.text, { respectCodeFences: true })),
+    () =>
+      useLiveStream
+        ? null
+        : parseMessageImageSegments(row.text, {
+            respectCodeFences: true,
+            ignoreInlineCode: true,
+            relativeMarkdownOnly: true,
+          }),
     [row.text, useLiveStream],
   );
   const assistantVideoTargets = useMemo(() => extractVideoTargets(row.text), [row.text]);
