@@ -1,7 +1,17 @@
 import { useCallback, useEffect, useRef, useState } from "react";
-import { ArrowUpCircle, Check, RefreshCw } from "lucide-react";
+import {
+  AlertTriangle,
+  ArrowUpCircle,
+  Check,
+  Clock,
+  PackageCheck,
+  PauseCircle,
+  RefreshCw,
+  ShieldCheck,
+} from "lucide-react";
 import {
   compareVersions,
+  supportsGuardedUpdates,
   type Device,
   type HostToolId,
   type HostTools,
@@ -11,23 +21,38 @@ import { PocketButton, useToast } from "../../components/PocketUI";
 import { appVersion } from "../../lib/bridge";
 import { useClientConfig } from "../../lib/config";
 import {
+  dispatchFleetUpdates,
   dispatchHostToolUpdate,
+  fleetUpdateStore,
   hostUpgradeStore,
   isHostUpgradeActive,
+  type FleetUpdateEntry,
+  type FleetUpdateResult,
   type NonHostdToolId,
 } from "../../lib/hostUpgrade";
 import { rpcCall } from "../../lib/relay";
 import { liveStore, relTime } from "../../lib/store";
 import { ConfigSwitch, SetHeading, SetRow } from "./rows";
-
-type DisplayToolId = "app" | "herdr" | "hc" | "uniflo";
-
-const TOOLS: Array<{ id: DisplayToolId; label: string }> = [
-  { id: "app", label: "Herdr 桌面版" },
-  { id: "herdr", label: "Herdr 终端" },
-  { id: "hc", label: "hc" },
-  { id: "uniflo", label: "uniflo" },
-];
+import {
+  bareVersionLabel,
+  computeOutdatedToolIds,
+  describeFleetResult,
+  describeHostGuard,
+  describeHostdTerminal,
+  describeToolItemResult,
+  DISPLAY_TOOLS,
+  fleetPlanStore,
+  hostUpgradeRefreshKey,
+  newerVersionOf,
+  recordFleetPlan,
+  resolveDisplayedHostVersion,
+  stagedVersionOf,
+  summarizeFleetBanner,
+  summarizeFleetToast,
+  summarizeJobToast,
+  type StatusBadge,
+  type StatusTone,
+} from "./toolVersionsModel";
 
 const PLATFORM_BADGE: Record<string, string> = {
   darwin: "macOS",
@@ -35,16 +60,30 @@ const PLATFORM_BADGE: Record<string, string> = {
   linux: "Linux",
 };
 
-/** "hc 0.9.1 (abc)" -> "0.9.1", so a label around the number doesn't break the comparison. */
-function bare(v: string): string {
-  return v.match(/\d+(?:\.\d+)+(?:-[\w.]+)?/)?.[0] ?? v;
-}
+const TONE_CLASS: Record<StatusTone, string> = {
+  ok: "tool-status-ok",
+  busy: "tool-status-busy",
+  warn: "tool-status-warn",
+  staged: "tool-status-staged",
+  err: "tool-status-err",
+  legacy: "tool-status-legacy",
+};
 
-/** The newer upstream version of a tool, or null when it is current or nothing is known. */
-function newerOf(tools: HostTools, id: DisplayToolId): string | null {
-  const have = tools[id];
-  const latest = tools.latest?.[id];
-  return have && latest && compareVersions(bare(latest), bare(have)) > 0 ? bare(latest) : null;
+function StatusBadgeView({ badge, testId }: { badge: StatusBadge; testId?: string }) {
+  return (
+    <span className={TONE_CLASS[badge.tone]} title={badge.title} data-testid={testId}>
+      {badge.showCheck ? (
+        <Check size={12} />
+      ) : badge.tone === "staged" ? (
+        <PackageCheck size={12} />
+      ) : badge.tone === "warn" ? (
+        <Clock size={12} />
+      ) : badge.tone === "err" || badge.tone === "legacy" ? (
+        <AlertTriangle size={12} />
+      ) : null}
+      <span>{badge.label}</span>
+    </span>
+  );
 }
 
 interface HostToolEntry {
@@ -92,10 +131,14 @@ function useHostTools(hosts: Device[]): {
 function HostToolCard({
   host,
   entry,
+  fleetRunning,
+  fleetResult,
   onRefresh,
 }: {
   host: Device;
   entry: Answer | undefined;
+  fleetRunning: boolean;
+  fleetResult: FleetUpdateResult | undefined;
   onRefresh: (activeCheck?: boolean) => Promise<void>;
 }) {
   const toast = useToast();
@@ -106,16 +149,15 @@ function HostToolCard({
   const hostUpgradeActive = isHostUpgradeActive(hostUpgrade);
   const pollRef = useRef<number | null>(null);
   const finishedJobIdRef = useRef<string | null>(null);
-
-  const TOOL_LABELS: Record<string, string> = {
-    app: "Herdr 桌面版",
-    herdr: "Herdr CLI",
-    hc: "Herdr Core",
-    hostd: "Pocket 守护进程",
-    uniflo: "Uniflo",
-  };
-
   const pollResolveRef = useRef<(() => void) | null>(null);
+  const lastRefreshedTerminalRef = useRef<string | null>(null);
+  const terminalRefreshKey = hostUpgradeRefreshKey(hostUpgrade);
+
+  useEffect(() => {
+    if (!terminalRefreshKey || lastRefreshedTerminalRef.current === terminalRefreshKey) return;
+    lastRefreshedTerminalRef.current = terminalRefreshKey;
+    void onRefresh(false);
+  }, [onRefresh, terminalRefreshKey]);
 
   const stopPolling = () => {
     if (pollRef.current !== null) {
@@ -139,15 +181,8 @@ function HostToolCard({
     if (finishedJobIdRef.current === snap.jobId) return;
     finishedJobIdRef.current = snap.jobId;
     void onRefresh(false);
-    const failed = snap.completed.filter((c) => !c.ok);
-    const updated = snap.completed.filter((c) => c.ok && (c.status === "updated" || c.status === "restarting"));
-    if (failed.length > 0) {
-      toast(failed.map((f) => `${TOOL_LABELS[f.id] ?? f.id}：${f.message}`).join("；"), true);
-    } else if (updated.length > 0) {
-      toast(updated.map((u) => u.message).join(" · "));
-    } else if (snap.completed.length > 0) {
-      toast("所选组件已是最新版本");
-    }
+    const feedback = summarizeJobToast(snap);
+    if (feedback) toast(feedback.text, feedback.isError);
   };
 
   const runNonHostdTargets = async (nonHostdTargets: NonHostdToolId[]): Promise<void> => {
@@ -199,17 +234,45 @@ function HostToolCard({
     }
   };
 
-  const runUpdate = async (targets: HostToolId[]) => {
-    if (!targets.length || job?.running) return;
+  /** Explicit single-component manual update: preserves manual semantics (omits mode). */
+  const runSingleTarget = async (id: HostToolId) => {
+    if (job?.running || fleetRunning || (id === "hostd" && hostUpgradeActive)) return;
     await dispatchHostToolUpdate({
       hostId: host.id,
       hostName: host.name,
-      targets,
+      targets: [id],
       fromVersion: hostVer || host.version,
       targetVersion: hostTargetVer,
       onToast: toast,
       runNonHostd: runNonHostdTargets,
     });
+  };
+
+  /** Per-host batched "一键更新 (N)" (even when 1 target): always routes through guarded fleet dispatch. */
+  const runHostBatchUpdate = async () => {
+    if (!outdatedIds.length || job?.running || hostUpgradeActive || fleetRunning) return;
+    if (!supportsGuardedUpdates(tools)) {
+      toast("该电脑后台版本较旧，不支持安全批量更新，请先手动更新后台服务", true);
+      return;
+    }
+    const batchEntry: FleetUpdateEntry = {
+      hostId: host.id,
+      hostName: host.name,
+      tools,
+      targets: outdatedIds,
+      fromVersion: hostVer || host.version,
+      targetVersion: hostTargetVer,
+    };
+    recordFleetPlan([batchEntry]);
+    const results = await dispatchFleetUpdates([batchEntry], {
+      onResult(res) {
+        if (res.status === "completed" || res.status === "deferred") {
+          void onRefresh(false);
+        }
+      },
+    });
+    const feedback = summarizeFleetToast(results);
+    if (feedback) toast(feedback.text, feedback.isError);
   };
 
   const handleCheck = async () => {
@@ -224,17 +287,28 @@ function HostToolCard({
   const platLabel = PLATFORM_BADGE[host.platform ?? ""] ?? host.platform ?? "";
   const data = entry && entry !== "loading" && entry !== "error" ? entry : null;
   const tools = data?.tools;
-  const hostVer = data?.hostVersion;
+  const hostVer = resolveDisplayedHostVersion({
+    entryHostVersion: data?.hostVersion,
+    deviceVersion: host.version,
+    tools,
+    hostUpgrade,
+    fleetResult,
+  });
   const hostTargetVer = tools?.latest?.hostd ?? appVersion();
-  const hostOutdated = Boolean(hostVer && hostTargetVer && compareVersions(bare(hostTargetVer), bare(hostVer)) > 0);
-  const installed = tools ? TOOLS.filter((t) => tools[t.id]) : [];
-  const outdatedIds: HostToolId[] = [
-    ...(tools ? installed.filter((t) => newerOf(tools, t.id)).map((t) => t.id) : []),
-    ...(hostOutdated ? (["hostd"] as HostToolId[]) : []),
-  ];
+  const hostOutdated = Boolean(
+    hostVer &&
+      hostTargetVer &&
+      compareVersions(bareVersionLabel(hostTargetVer), bareVersionLabel(hostVer)) > 0,
+  );
+  const installed = tools ? DISPLAY_TOOLS.filter((t) => tools[t.id]) : [];
+  const outdatedIds = computeOutdatedToolIds(tools, hostVer, hostTargetVer);
+  const guardView = describeHostGuard(tools);
+  const fleetBadge = fleetResult ? describeFleetResult(fleetResult) : null;
 
   const renderStatus = (id: HostToolId, newer: string | null, known: string | undefined) => {
-    const done = job?.completed.find((c) => c.id === id);
+    const done =
+      job?.completed.find((c) => c.id === id) ??
+      fleetResult?.snapshot?.completed.find((c) => c.id === id);
     const active = (job?.running && job.current === id) || (id === "hostd" && hostUpgradeActive);
     const queued = job?.running && job.targets.includes(id) && !done && !active;
     const busyText =
@@ -244,70 +318,101 @@ function HostToolCard({
           ? job.currentMessage || "正在更新…"
           : "正在更新…";
     const hostdTerminal = id === "hostd" && !hostUpgradeActive ? hostUpgrade : undefined;
+    const stagedVer = stagedVersionOf(tools, id);
+    const deferredInGuard = Boolean(tools?.guard?.deferred?.includes(id));
+    const hasNewerBeyondStaged = Boolean(
+      newer && (!stagedVer || compareVersions(newer, stagedVer) > 0),
+    );
 
     const showStaticStatus = !active && !queued && !hostdTerminal && !done;
     return (
       <span className="tool-actions">
         {showStaticStatus ? (
-          newer ? (
-            <span className="tool-newer">可更新到 {newer}</span>
-          ) : known ? (
-            <span className="faint">最新</span>
-          ) : null
+          <>
+            {deferredInGuard ? (
+              <span className="tool-status-warn" title="该组件因电脑繁忙已延后，空闲后自动重试">
+                <Clock size={12} />
+                <span>已延后</span>
+              </span>
+            ) : null}
+            {stagedVer ? (
+              <span
+                className="tool-status-staged"
+                title={`v${stagedVer} 已校验并暂存，下次启动生效，不中断当前运行中的进程`}
+              >
+                <PackageCheck size={12} />
+                <span>已暂存 v{stagedVer}（下次启动生效）</span>
+              </span>
+            ) : null}
+            {hasNewerBeyondStaged && newer ? (
+              <span className="tool-newer">可更新到 {newer}</span>
+            ) : !stagedVer && !deferredInGuard && known ? (
+              <span className="faint">最新</span>
+            ) : null}
+          </>
         ) : null}
         {active ? (
-          <span className="tool-status-busy" title={busyText}>{busyText}</span>
+          <span className="tool-status-busy" title={busyText}>
+            {busyText}
+          </span>
         ) : queued ? (
           <span className="faint">排队中…</span>
         ) : hostdTerminal ? (
-          <span className={hostdTerminal.phase === "done" ? "tool-status-ok" : "tool-status-err"} title={hostdTerminal.message}>
-            {hostdTerminal.phase === "done" ? (
-              <>
-                <Check size={12} />
-                <span>已更新</span>
-              </>
-            ) : (
-              "失败"
-            )}
-          </span>
+          <StatusBadgeView badge={describeHostdTerminal(hostdTerminal)} />
         ) : done ? (
-          <span className={done.ok ? "tool-status-ok" : "tool-status-err"} title={done.message}>
-            {done.ok ? (
-              <>
-                <Check size={12} />
-                <span>{done.status === "restarting" ? "重启中" : done.status === "updated" ? "已更新" : "最新"}</span>
-              </>
-            ) : (
-              "失败"
-            )}
-          </span>
+          <StatusBadgeView badge={describeToolItemResult(done)} />
         ) : null}
         <PocketButton
           size="sm"
-          variant={newer ? "primary" : "soft"}
-          disabled={Boolean(job?.running) || checking || (id === "hostd" && hostUpgradeActive)}
-          onClick={() => void runUpdate([id])}
-          title={newer ? `直接更新 ${id} 到 ${newer}` : `检查并更新 ${id}`}
+          variant={hasNewerBeyondStaged ? "primary" : "soft"}
+          disabled={Boolean(job?.running) || checking || fleetRunning || (id === "hostd" && hostUpgradeActive)}
+          onClick={() => void runSingleTarget(id)}
+          title={hasNewerBeyondStaged && newer ? `手动更新 ${id} 到 ${newer}` : `手动检查并更新 ${id}`}
         >
           <ArrowUpCircle size={12} className={active ? "pk-spin" : undefined} />
-          <span>{active ? "升级中…" : newer ? "更新" : "检查/更新"}</span>
+          <span>{active ? "升级中…" : hasNewerBeyondStaged ? "更新" : "检查/更新"}</span>
         </PocketButton>
       </span>
     );
   };
 
   return (
-    <div className="tool-host">
+    <div className="tool-host" data-testid={`tool-host-card-${host.id}`}>
       <div className="tool-host-head">
         <div className="tool-host-title-wrap">
           <span className="tool-host-name">{host.name}</span>
           {platLabel ? <span className="tool-platform-chip">{platLabel}</span> : null}
+          {data ? (
+            guardView.supported ? (
+              <span
+                className={`tool-guard-chip ${guardView.autoInstall ? "is-auto" : "is-manual"}`}
+                data-testid={`host-guard-auto-${host.id}`}
+                title={
+                  guardView.autoInstall
+                    ? "该电脑已开启本机空闲自动更新，仅对这台电脑生效"
+                    : "该电脑未开启本机空闲自动更新，仅接受手动或批量触发"
+                }
+              >
+                <ShieldCheck size={11.5} />
+                <span>{guardView.autoInstall ? "本机自动更新：已开启" : "本机自动更新：未开启"}</span>
+              </span>
+            ) : (
+              <span
+                className="tool-guard-chip is-legacy"
+                data-testid={`host-guard-legacy-${host.id}`}
+                title="旧版后台未提供安全更新能力，批量更新会自动跳过此电脑"
+              >
+                <AlertTriangle size={11.5} />
+                <span>旧版后台</span>
+              </span>
+            )
+          ) : null}
         </div>
         <div className="tool-host-btns">
           <PocketButton
             size="sm"
             variant="ghost"
-            disabled={checking || Boolean(job?.running)}
+            disabled={checking || Boolean(job?.running) || fleetRunning}
             onClick={() => void handleCheck()}
           >
             <RefreshCw size={12} className={checking ? "pk-spin" : undefined} />
@@ -317,15 +422,78 @@ function HostToolCard({
             <PocketButton
               size="sm"
               variant="primary"
-              disabled={Boolean(job?.running) || hostUpgradeActive}
-              onClick={() => void runUpdate(outdatedIds)}
+              data-testid={`host-batch-update-btn-${host.id}`}
+              disabled={Boolean(job?.running) || hostUpgradeActive || fleetRunning || !guardView.supported}
+              title={
+                !guardView.supported
+                  ? "旧版后台不支持安全批量更新，请先手动更新「Herdr Pocket 后台」或在本机运行 hrp update"
+                  : `通过安全批量队列更新 ${outdatedIds.length} 个过期组件`
+              }
+              onClick={() => void runHostBatchUpdate()}
             >
-              <ArrowUpCircle size={12} />
+              <ArrowUpCircle size={12} className={fleetRunning && hostUpgradeActive ? "pk-spin" : undefined} />
               <span>一键更新 ({outdatedIds.length})</span>
             </PocketButton>
           ) : null}
         </div>
       </div>
+
+      {fleetBadge && fleetResult ? (
+        <div
+          className={`tool-host-fleet-note is-${fleetBadge.tone}`}
+          data-testid={`host-fleet-result-${host.id}`}
+        >
+          <StatusBadgeView badge={fleetBadge} />
+          <span className="tool-host-fleet-msg">{fleetResult.message}</span>
+        </div>
+      ) : null}
+
+      {data && !guardView.supported ? (
+        <div className="tool-guard-strip is-legacy" data-testid={`host-legacy-hint-${host.id}`}>
+          <AlertTriangle size={12.5} />
+          <span>
+            该电脑后台版本较旧，不支持安全批量更新与回执核验。请先手动点击下方「Herdr Pocket 后台」更新，或在该电脑运行{" "}
+            <span className="mono">hrp update</span>。
+          </span>
+        </div>
+      ) : null}
+
+      {data &&
+      guardView.supported &&
+      (guardView.hostdReceipt ||
+        guardView.stagedEntries.length > 0 ||
+        guardView.deferredEntries.length > 0) ? (
+        <div className="tool-guard-strip" data-testid={`host-guard-details-${host.id}`}>
+          {guardView.hostdReceipt ? (
+            <div className="tool-guard-item" data-testid={`host-guard-receipt-${host.id}`}>
+              <StatusBadgeView badge={guardView.hostdReceipt} />
+              <span className="faint">{guardView.hostdReceipt.title}</span>
+            </div>
+          ) : null}
+          {guardView.stagedEntries.length > 0 ? (
+            <div className="tool-guard-item" data-testid={`host-guard-staged-${host.id}`}>
+              <span className="tool-status-staged">
+                <PackageCheck size={12} />
+                <span>
+                  待下次启动生效：
+                  {guardView.stagedEntries.map((s) => `${s.label} v${s.version}`).join("、")}
+                </span>
+              </span>
+            </div>
+          ) : null}
+          {guardView.deferredEntries.length > 0 ? (
+            <div className="tool-guard-item" data-testid={`host-guard-deferred-${host.id}`}>
+              <span className="tool-status-warn">
+                <Clock size={12} />
+                <span>
+                  繁忙已推迟（待空闲重试）：
+                  {guardView.deferredEntries.map((d) => d.label).join("、")}
+                </span>
+              </span>
+            </div>
+          ) : null}
+        </div>
+      ) : null}
 
       {entry === undefined || entry === "loading" ? (
         <SetRow title="正在读取…" />
@@ -339,12 +507,16 @@ function HostToolCard({
             <SetRow title="Herdr Pocket 后台">
               <span className="tool-version">
                 <span className="mono">{hostVer}</span>
-                {renderStatus("hostd", hostOutdated ? bare(hostTargetVer) : null, bare(hostTargetVer))}
+                {renderStatus(
+                  "hostd",
+                  hostOutdated ? bareVersionLabel(hostTargetVer) : null,
+                  bareVersionLabel(hostTargetVer),
+                )}
               </span>
             </SetRow>
           ) : null}
           {installed.map((t) => {
-            const newer = tools ? newerOf(tools, t.id) : null;
+            const newer = tools ? newerVersionOf(tools, t.id) : null;
             const known = tools?.latest?.[t.id];
             return (
               <SetRow key={t.id} title={t.label}>
@@ -371,73 +543,139 @@ export function ToolVersionsSection() {
   const toast = useToast();
   const devices = liveStore.use((s) => s.devices);
   const autoCheck = useClientConfig().update.autoCheck;
-  const [fleetUpdating, setFleetUpdating] = useState(false);
+  const fleetRunning = fleetUpdateStore.use((s) => s.running);
+  const fleetResults = fleetUpdateStore.use((s) => s.results);
+  const hostUpgrades = hostUpgradeStore.use((s) => s.byHost);
+  const fleetPlan = fleetPlanStore.use((s) => s);
   const hosts = Object.values(devices)
     .filter((d) => d.kind === "host" && d.online)
     .sort((a, b) => a.name.localeCompare(b.name));
   const { byHost, refreshHost } = useHostTools(hosts);
+
+  const fleetResultByHost = new Map<string, FleetUpdateResult>();
+  for (const res of fleetResults) {
+    fleetResultByHost.set(res.hostId, res);
+  }
+
+  const hostNamesFallback: Record<string, string> = {};
+  for (const h of hosts) hostNamesFallback[h.id] = h.name;
 
   const fleetOutdated = hosts
     .map((h) => {
       const entry = byHost[h.id];
       if (!entry || entry === "loading" || entry === "error") return null;
       const tools = entry.tools;
-      const hostVer = entry.hostVersion;
+      const hostVer = resolveDisplayedHostVersion({
+        entryHostVersion: entry.hostVersion,
+        deviceVersion: h.version,
+        tools,
+        hostUpgrade: hostUpgrades[h.id],
+        fleetResult: fleetResultByHost.get(h.id),
+      });
       const hostTargetVer = tools.latest?.hostd ?? appVersion();
-      const hostOutdated = Boolean(hostVer && hostTargetVer && compareVersions(bare(hostTargetVer), bare(hostVer)) > 0);
-      const installed = TOOLS.filter((t) => tools[t.id]);
-      const targets: HostToolId[] = [
-        ...installed.filter((t) => newerOf(tools, t.id)).map((t) => t.id),
-        ...(hostOutdated ? (["hostd"] as HostToolId[]) : []),
-      ];
+      const targets = computeOutdatedToolIds(tools, hostVer, hostTargetVer);
       if (!targets.length) return null;
-      return { host: h, targets, hostVer, hostTargetVer };
+      return {
+        host: h,
+        tools,
+        targets,
+        hostVer,
+        hostTargetVer,
+        guarded: supportsGuardedUpdates(tools),
+      };
     })
     .filter((x): x is NonNullable<typeof x> => x !== null);
 
+  const guardedFleetOutdated = fleetOutdated.filter((item) => item.guarded);
+  const legacyFleetOutdated = fleetOutdated.filter((item) => !item.guarded);
+  const banner = summarizeFleetBanner(fleetRunning, fleetResults, fleetPlan, hostNamesFallback);
+
   const handleUpdateAllHosts = async () => {
-    if (fleetUpdating || fleetOutdated.length === 0) return;
-    setFleetUpdating(true);
-    try {
-      await Promise.allSettled(
-        fleetOutdated.map(async ({ host, targets, hostVer, hostTargetVer }) => {
-          await dispatchHostToolUpdate({
-            hostId: host.id,
-            hostName: host.name,
-            targets,
-            fromVersion: hostVer || host.version,
-            targetVersion: hostTargetVer,
-            onToast: toast,
-            runNonHostd: async (nonHostdTargets) => {
-              await rpcCall(host.id, "tools.update", { targets: nonHostdTargets, waitMs: 12_000 }, 20_000);
-            },
-          });
-          await refreshHost(host.id, false);
-        }),
-      );
-      toast(`已向 ${fleetOutdated.length} 台在线电脑下发更新`);
-    } finally {
-      setFleetUpdating(false);
+    if (fleetRunning || fleetOutdated.length === 0) return;
+    if (guardedFleetOutdated.length === 0) {
+      toast("当前待更新电脑的后台版本均较旧，不支持安全批量更新，请先手动升级各电脑后台服务", true);
+      return;
     }
+    const entries: FleetUpdateEntry[] = fleetOutdated.map(
+      ({ host, tools, targets, hostVer, hostTargetVer }) => ({
+        hostId: host.id,
+        hostName: host.name,
+        tools,
+        targets,
+        fromVersion: hostVer || host.version,
+        targetVersion: hostTargetVer,
+      }),
+    );
+    recordFleetPlan(entries);
+    const results = await dispatchFleetUpdates(entries, {
+      onResult(res) {
+        if (res.status === "completed" || res.status === "deferred") {
+          void refreshHost(res.hostId, false);
+        }
+      },
+    });
+    const feedback = summarizeFleetToast(results);
+    if (feedback) toast(feedback.text, feedback.isError);
   };
 
   return (
     <>
       <div className="between wrap" style={{ gap: 8, alignItems: "center" }}>
         <SetHeading>电脑端组件（hc、Herdr、uniflo）</SetHeading>
-        {fleetOutdated.length > 1 ? (
+        {fleetRunning || fleetOutdated.length > 1 ? (
           <PocketButton
             size="sm"
             variant="primary"
-            disabled={fleetUpdating}
+            disabled={fleetRunning || guardedFleetOutdated.length === 0}
             data-testid="fleet-update-all-btn"
+            title={
+              fleetRunning
+                ? "安全批量更新正在按金丝雀与每批最多 3 台的节奏执行"
+                : guardedFleetOutdated.length === 0
+                  ? "所有待更新电脑均为旧版后台，请先手动升级后台服务"
+                  : legacyFleetOutdated.length > 0
+                    ? `先验证 1 台金丝雀，通过后每批最多 3 台；${legacyFleetOutdated.length} 台旧版后台将自动跳过并标记为不支持`
+                    : "先验证 1 台金丝雀，通过后每批最多 3 台；任一失败将暂停后续批次"
+            }
             onClick={() => void handleUpdateAllHosts()}
           >
-            <ArrowUpCircle size={12.5} className={fleetUpdating ? "pk-spin" : undefined} />
-            <span>{fleetUpdating ? "正在下发全设备更新…" : `一键更新全部设备 (${fleetOutdated.length} 台)`}</span>
+            <ArrowUpCircle size={12.5} className={fleetRunning ? "pk-spin" : undefined} />
+            <span>
+              {fleetRunning
+                ? "正在分批安全更新…"
+                : legacyFleetOutdated.length > 0 && guardedFleetOutdated.length > 0
+                  ? `一键更新全部设备 (${guardedFleetOutdated.length}/${fleetOutdated.length} 台)`
+                  : `一键更新全部设备 (${fleetOutdated.length} 台)`}
+            </span>
           </PocketButton>
         ) : null}
       </div>
+
+      {banner ? (
+        <div
+          className={`tool-fleet-banner is-${banner.tone}`}
+          data-testid="fleet-update-banner"
+          data-kind={banner.kind}
+          role="status"
+        >
+          {banner.kind === "paused_on_failure" || banner.kind === "paused" ? (
+            <PauseCircle size={15} />
+          ) : banner.tone === "err" ? (
+            <AlertTriangle size={15} />
+          ) : banner.tone === "warn" ? (
+            <Clock size={15} />
+          ) : banner.tone === "ok" ? (
+            <ShieldCheck size={15} />
+          ) : (
+            <RefreshCw size={15} className="pk-spin" />
+          )}
+          <div className="tool-fleet-banner-body">
+            <div className="tool-fleet-banner-title">{banner.title}</div>
+            {banner.detail ? <div className="tool-fleet-banner-detail">{banner.detail}</div> : null}
+          </div>
+        </div>
+      ) : null}
+
       {hosts.length === 0 ? (
         <SetRow title="没有在线电脑" />
       ) : (
@@ -446,6 +684,8 @@ export function ToolVersionsSection() {
             key={h.id}
             host={h}
             entry={byHost[h.id]}
+            fleetRunning={fleetRunning}
+            fleetResult={fleetResultByHost.get(h.id)}
             onRefresh={(active) => refreshHost(h.id, active)}
           />
         ))
@@ -454,6 +694,15 @@ export function ToolVersionsSection() {
         k="update.checkTools"
         disabled={!autoCheck}
         about={autoCheck ? "每日自动检查各台电脑上的组件新版本" : "需开启自动检查更新"}
+      />
+      <ConfigSwitch
+        k="update.autoInstall"
+        disabled={!autoCheck}
+        about={
+          autoCheck
+            ? "仅对当前这台电脑生效：空闲时自动安装已校验更新，不打断运行中的会话；不会联动其他电脑"
+            : "需开启自动检查更新（仅对当前这台电脑生效，不联动其他电脑）"
+        }
       />
     </>
   );
