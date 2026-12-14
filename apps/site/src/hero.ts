@@ -28,28 +28,77 @@ export function initHero(): void {
 }
 
 function initAtmosphere(): void {
-  if (reducedMotion()) return;
   const root = document.documentElement;
-  let pointerRaf = 0;
-  let nextX = 52;
-  let nextY = 28;
+  if (reducedMotion()) {
+    root.style.setProperty("--px", "0");
+    root.style.setProperty("--py", "0");
+    root.style.setProperty("--scroll-p", "0");
+    return;
+  }
+
+  let targetX = 0;
+  let targetY = 0;
+  let curX = 0;
+  let curY = 0;
+  let pointerActive = false;
+  let lastMoveAt = 0;
+  let rafId = 0;
+  let lastTs = 0;
+
+  const tick = (now: number) => {
+    rafId = 0;
+    if (document.hidden) return;
+    const dt = lastTs ? Math.min(0.08, (now - lastTs) / 1000) : 0.016;
+    lastTs = now;
+
+    // Gentle autonomous naked-eye 3D breathing when pointer is idle so depth is immediately felt.
+    const idle = !pointerActive || now - lastMoveAt > 3600;
+    const tx = idle ? Math.sin(now * 0.00062) * 0.34 : targetX;
+    const ty = idle ? Math.cos(now * 0.00048) * 0.24 : targetY;
+    const ease = 1 - Math.exp(-5.5 * dt);
+    curX += (tx - curX) * ease;
+    curY += (ty - curY) * ease;
+
+    root.style.setProperty("--px", curX.toFixed(4));
+    root.style.setProperty("--py", curY.toFixed(4));
+    root.style.setProperty("--mx", `${(50 + curX * 32).toFixed(1)}%`);
+    root.style.setProperty("--my", `${(36 + curY * 26).toFixed(1)}%`);
+
+    rafId = requestAnimationFrame(tick);
+  };
+
+  const kick = () => {
+    if (!rafId && !document.hidden) {
+      lastTs = 0;
+      rafId = requestAnimationFrame(tick);
+    }
+  };
 
   if (finePointer()) {
     window.addEventListener(
       "pointermove",
       (e) => {
         if (e.pointerType === "touch") return;
-        nextX = (e.clientX / Math.max(1, window.innerWidth)) * 100;
-        nextY = (e.clientY / Math.max(1, window.innerHeight)) * 100;
-        if (pointerRaf) return;
-        pointerRaf = requestAnimationFrame(() => {
-          pointerRaf = 0;
-          root.style.setProperty("--mx", `${nextX.toFixed(1)}%`);
-          root.style.setProperty("--my", `${nextY.toFixed(1)}%`);
-        });
+        pointerActive = true;
+        lastMoveAt = performance.now();
+        targetX = Math.max(-1, Math.min(1, (e.clientX / Math.max(1, window.innerWidth)) * 2 - 1));
+        targetY = Math.max(-1, Math.min(1, (e.clientY / Math.max(1, window.innerHeight)) * 2 - 1));
+        kick();
       },
       { passive: true },
     );
+    document.documentElement.addEventListener("pointerleave", () => {
+      pointerActive = false;
+    });
+    document.addEventListener("visibilitychange", () => {
+      if (document.hidden) {
+        cancelAnimationFrame(rafId);
+        rafId = 0;
+      } else {
+        kick();
+      }
+    });
+    kick();
   }
 
   let scrollRaf = 0;
@@ -76,29 +125,42 @@ function initLiveWorkbench(): void {
   const tabs = $$<HTMLButtonElement>("[data-live-tab]", root);
   const panels = $$<HTMLElement>("[data-live-panel]", root);
   const captionEl = $("#live-wb-caption");
+  const scrollyEl = $("#wb-scrolly", root);
+  const storyStepEl = $("#wb-story-step", root);
+  const shellEl = $("#wb-shell", root);
+  const brCards = $$<HTMLElement>("[data-br-step]", root);
+  const schedCards = $$<HTMLElement>(".lwb-sched-card", root);
+  const modeOrder: LiveMode[] = ["workbench", "xiaoyang", "browser", "hardware"];
   let activeMode: LiveMode = "workbench";
+  let manualRealLock = false;
+  let manualHwHostLock = false;
+  let manualScreenLock = false;
+  let isRealShot = false;
 
   const captions = (): Record<LiveMode, string> => ({
     workbench: t(
-      "左侧按空间折叠多台电脑，点击切换 Agent 实时查看对话、Diff 与原生终端快捷键条。",
-      "Group multi-computer spaces into folders; inspect structured streams, diffs, and live PTY keys side by side.",
+      "01 / 04 · 左侧按空间折叠多台电脑，继续下滑将无缝切换至实机桌面视图与后续模块。",
+      "01 / 04 · Group multi-computer spaces into folders; keep scrolling for the live Retina desktop view and next acts.",
     ),
     xiaoyang: t(
-      "云端模型与本地 Agent Harness 自由切换；点击快捷提问，体验水墨小羊思考态与日程定时唤醒。",
-      "Switch between cloud LLMs and a local Agent Harness on one calm monochrome ink stage with scheduled wakes.",
+      "02 / 04 · 云端模型与本地 Agent Harness 自由切换，配水墨小羊思考态与日程定时唤醒。",
+      "02 / 04 · Switch between cloud LLMs and a local Agent Harness on one calm monochrome ink stage with scheduled wakes.",
     ),
     browser: t(
-      "按空间隔离网页标签，虚拟光标实时可见；遇登录或验证码，一键「人工接管」即时暂停 AI。",
-      "Space-isolated web tabs with a live AI cursor — click Take Over to freeze automation immediately.",
+      "03 / 04 · 按空间隔离网页标签，虚拟光标实时可见；遇登录或验证码，一键人工接管即刻暂停 AI。",
+      "03 / 04 · Space-isolated web tabs with a live AI cursor — click Take Over to freeze automation immediately.",
     ),
     hardware: t(
-      "实时掌握每台主机的 CPU、内存、GPU 与核心温度，按需一键发起加密直连远程桌面预览。",
-      "Monitor live CPU, memory, GPU, and thermal telemetry across hosts and open an encrypted direct desktop preview on demand.",
+      "04 / 04 · 实时掌握每台主机 CPU、内存、GPU 与温度，继续下滑自动点亮加密直连远程桌面。",
+      "04 / 04 · Monitor live CPU, memory, GPU, and thermal telemetry across hosts and stream an encrypted direct desktop on demand.",
     ),
   });
 
   const setMode = (next: LiveMode) => {
     activeMode = next;
+    const idx = Math.max(0, modeOrder.indexOf(next));
+    document.documentElement.dataset.scrollyAct = String(idx);
+    if (storyStepEl) storyStepEl.textContent = `0${idx + 1} / 04`;
     tabs.forEach((btn) => {
       const on = btn.dataset.liveTab === next;
       btn.classList.toggle("is-on", on);
@@ -113,7 +175,18 @@ function initLiveWorkbench(): void {
   tabs.forEach((btn) => {
     btn.addEventListener("click", () => {
       const next = btn.dataset.liveTab as LiveMode;
-      if (next) setMode(next);
+      if (!next) return;
+      setMode(next);
+      // When desktop sticky scrolly track is active, align scroll offset cleanly with clicked chapter.
+      if (scrollyEl && window.innerWidth > 900 && !reducedMotion()) {
+        const trackSpan = scrollyEl.offsetHeight - window.innerHeight;
+        if (trackSpan > 220) {
+          const anchors = [0.04, 0.34, 0.62, 0.86];
+          const idx = Math.max(0, modeOrder.indexOf(next));
+          const top = scrollyEl.getBoundingClientRect().top + window.scrollY;
+          window.scrollTo({ top: top + trackSpan * anchors[idx], behavior: "smooth" });
+        }
+      }
     });
   });
 
@@ -173,7 +246,7 @@ function initLiveWorkbench(): void {
         "旧回调允许空 state 参数，已补齐严格校验与 28/28 回归测试。请选择下一步兼容策略：",
         "Legacy callback accepted empty state. Added strict guard + 28/28 regressions. Pick rollout policy:",
       ),
-      diff: "@@ -41,4 +41,6 @@ export async function verifyCallback()\n-  if (!params.state) return next();\n+  if (!params.state) throw new AuthError(\"MISSING_STATE\");\n+  await assertNonceFresh(params.state);",
+      diff: "@@ -41,4 +41,6 @@ export async function verifyOAuth(req)\n-  if (!req.state) return next();\n+  if (!req.state) throw new AuthError(\"MISSING_STATE\");\n+  await assertNonceFresh(req.state);",
       askQ: t("确认 OAuth state 空参数兼容策略", "Confirm OAuth empty-state policy"),
       opt1: t("严格校验 state 并拒绝旧令牌", "Reject empty state & old tokens strictly"),
       opt2: t("开启 7 天兼容过渡期并记录告警日志", "7-day grace window with audit warnings"),
@@ -318,18 +391,24 @@ function initLiveWorkbench(): void {
     });
   });
 
+  const setRealView = (nextReal: boolean) => {
+    if (!realToggle || !interactiveView || !realShotView) return;
+    isRealShot = nextReal;
+    realToggle.setAttribute("aria-pressed", String(nextReal));
+    realToggle.classList.toggle("is-on", nextReal);
+    realToggle.textContent = nextReal ? t("返回交互演练", "Live Interactive") : t("实机截图", "Real Capture");
+    interactiveView.classList.toggle("is-hidden", nextReal);
+    realShotView.classList.toggle("is-hidden", !nextReal);
+    const side = $(".lwb-side", root);
+    side?.classList.toggle("is-hidden", nextReal);
+    const panel = $('[data-live-panel="workbench"]', root);
+    panel?.classList.toggle("is-real-shot", nextReal);
+  };
+
   if (realToggle && interactiveView && realShotView) {
     realToggle.addEventListener("click", () => {
-      const nextReal = realToggle.getAttribute("aria-pressed") !== "true";
-      realToggle.setAttribute("aria-pressed", String(nextReal));
-      realToggle.classList.toggle("is-on", nextReal);
-      realToggle.textContent = nextReal ? t("返回交互演练", "Live Interactive") : t("实机截图", "Real Capture");
-      interactiveView.classList.toggle("is-hidden", nextReal);
-      realShotView.classList.toggle("is-hidden", !nextReal);
-      const side = $(".lwb-side", root);
-      side?.classList.toggle("is-hidden", nextReal);
-      const panel = $('[data-live-panel="workbench"]', root);
-      panel?.classList.toggle("is-real-shot", nextReal);
+      manualRealLock = true;
+      setRealView(!isRealShot);
     });
   }
 
@@ -577,6 +656,7 @@ function initLiveWorkbench(): void {
     btn.addEventListener("click", () => {
       const next = btn.dataset.hwHost as HardwareHost;
       if (next) {
+        manualHwHostLock = true;
         activeHwHost = next;
         renderHardware();
       }
@@ -584,8 +664,104 @@ function initLiveWorkbench(): void {
   });
 
   hwScreenBtn?.addEventListener("click", () => {
+    manualScreenLock = true;
     screenOpen = !screenOpen;
     renderHardware();
+  });
+
+  // ---- Scroll-Choreographed Zero-Click Story Engine (desktop >= 901px, reduced-motion safe)
+  let scrollyRaf = 0;
+  const syncScrolly = () => {
+    scrollyRaf = 0;
+    if (!scrollyEl || reducedMotion() || window.innerWidth <= 900) {
+      if (shellEl) shellEl.style.transform = "";
+      tabs.forEach((tab) => tab.style.setProperty("--tab-p", "1"));
+      return;
+    }
+    const rect = scrollyEl.getBoundingClientRect();
+    const span = rect.height - window.innerHeight;
+    if (span <= 160) return;
+
+    // Gentle 3D entrance settle right before sticky pin locks into viewport.
+    if (shellEl) {
+      if (rect.top > 0 && rect.top < window.innerHeight * 0.72) {
+        const approach = Math.max(0, Math.min(1, rect.top / (window.innerHeight * 0.72)));
+        shellEl.style.transform = `perspective(1400px) rotateX(${(approach * 4.5).toFixed(2)}deg) scale(${(1 - approach * 0.028).toFixed(4)})`;
+      } else {
+        shellEl.style.transform = "";
+      }
+    }
+
+    // Only auto-drive acts once user enters the scrolly track.
+    if (rect.top > 120) {
+      tabs.forEach((tab, i) => tab.style.setProperty("--tab-p", i === 0 ? "0.18" : "0"));
+      return;
+    }
+
+    const p = Math.max(0, Math.min(1, -rect.top / span));
+    let actIdx = 0;
+    let local = 0;
+    if (p < 0.28) {
+      actIdx = 0;
+      local = p / 0.28;
+    } else if (p < 0.54) {
+      actIdx = 1;
+      local = (p - 0.28) / 0.26;
+    } else if (p < 0.78) {
+      actIdx = 2;
+      local = (p - 0.54) / 0.24;
+    } else {
+      actIdx = 3;
+      local = (p - 0.78) / 0.22;
+    }
+
+    const targetMode = modeOrder[actIdx];
+    if (activeMode !== targetMode) setMode(targetMode);
+    tabs.forEach((tab, i) => {
+      const val = i < actIdx ? 1 : i === actIdx ? Math.max(0.08, Math.min(1, local)) : 0;
+      tab.style.setProperty("--tab-p", val.toFixed(3));
+    });
+
+    // Sub-act animated reveals — zero clicks required!
+    if (actIdx === 0 && !manualRealLock) {
+      const wantReal = local >= 0.54;
+      if (isRealShot !== wantReal) setRealView(wantReal);
+    } else if (actIdx === 1 && schedCards.length >= 2) {
+      const secondActive = local >= 0.52;
+      schedCards[0]?.classList.toggle("is-active", !secondActive);
+      schedCards[1]?.classList.toggle("is-active", secondActive);
+    } else if (actIdx === 2 && brCards.length > 0) {
+      const focusIdx = local < 0.34 ? 0 : local < 0.68 ? 1 : 2;
+      brCards.forEach((c, i) => c.classList.toggle("is-focus", i === focusIdx));
+    } else if (actIdx === 3) {
+      let dirty = false;
+      if (!manualHwHostLock) {
+        const wantHost: HardwareHost = local >= 0.44 ? "linux" : "mac";
+        if (activeHwHost !== wantHost) {
+          activeHwHost = wantHost;
+          dirty = true;
+        }
+      }
+      if (!manualScreenLock) {
+        const wantScreen = local >= 0.44;
+        if (screenOpen !== wantScreen) {
+          screenOpen = wantScreen;
+          dirty = true;
+        }
+      }
+      if (dirty) renderHardware();
+    }
+  };
+
+  window.addEventListener(
+    "scroll",
+    () => {
+      if (!scrollyRaf) scrollyRaf = requestAnimationFrame(syncScrolly);
+    },
+    { passive: true },
+  );
+  window.addEventListener("resize", () => {
+    if (!scrollyRaf) scrollyRaf = requestAnimationFrame(syncScrolly);
   });
 
   // Initial render + language sync
@@ -595,6 +771,8 @@ function initLiveWorkbench(): void {
   syncBrowserState();
   renderHardware();
   setMode(activeMode);
+  setRealView(isRealShot);
+  syncScrolly();
 
   onLang(() => {
     renderAgent(activeAgent);
@@ -603,5 +781,6 @@ function initLiveWorkbench(): void {
     syncBrowserState();
     renderHardware();
     setMode(activeMode);
+    setRealView(isRealShot);
   });
 }
