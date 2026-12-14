@@ -147,6 +147,8 @@ function initLiveWorkbench(): void {
   const xyThinking = $("#live-xy-thinking", root);
   const xyReply = $("#live-xy-reply", root);
   let activeDriver: "cloud" | "harness" = "cloud";
+  let activePromptKey = "waiting";
+  let isThinking = false;
   let thinkTimer = 0;
 
   const setDriver = (d: "cloud" | "harness") => {
@@ -190,19 +192,25 @@ function initLiveWorkbench(): void {
     },
   });
 
-  const askPrompt = (key: string) => {
-    const entry = promptAnswers()[key] ?? promptAnswers().waiting;
-    clearTimeout(thinkTimer);
+  const renderActivePrompt = () => {
+    const entry = promptAnswers()[activePromptKey] ?? promptAnswers().waiting;
     if (xyUser) xyUser.textContent = entry.q;
-    if (xyThinking) xyThinking.classList.remove("is-hidden");
-    if (xyReply) xyReply.classList.add("is-hidden");
+    if (xyThinking) xyThinking.classList.toggle("is-hidden", !isThinking);
+    if (xyReply) {
+      xyReply.textContent = entry.a;
+      xyReply.classList.toggle("is-hidden", isThinking);
+    }
+  };
+
+  const askPrompt = (key: string) => {
+    activePromptKey = key;
+    clearTimeout(thinkTimer);
+    isThinking = true;
+    renderActivePrompt();
     const delay = reducedMotion() ? 60 : 620;
     thinkTimer = window.setTimeout(() => {
-      if (xyThinking) xyThinking.classList.add("is-hidden");
-      if (xyReply) {
-        xyReply.textContent = entry.a;
-        xyReply.classList.remove("is-hidden");
-      }
+      isThinking = false;
+      renderActivePrompt();
     }, delay);
   };
   xyPromptBtns.forEach((b) => {
@@ -269,6 +277,7 @@ function initLiveWorkbench(): void {
   // Initial render + language sync
   renderAgent(activeAgent);
   setDriver(activeDriver);
+  renderActivePrompt();
   syncBrowserState();
   syncTerm();
   setMode(activeMode);
@@ -276,6 +285,7 @@ function initLiveWorkbench(): void {
   onLang(() => {
     renderAgent(activeAgent);
     setDriver(activeDriver);
+    renderActivePrompt();
     syncBrowserState();
     setMode(activeMode);
   });
