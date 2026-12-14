@@ -62,6 +62,16 @@ test("CONTRACT-SITE-MANGA-01: site locks to manga paper light theme, removes gre
     /\.wb-shell\.wb-real-stage\s*\{[\s\S]*100cqh\s*\*\s*1\.6[\s\S]*aspect-ratio:\s*16\s*\/\s*10/,
     "workbench stage must keep exact 16:10 ratio within remaining container height",
   );
+  assert.match(
+    sectionsCss,
+    /\.wb-xy-dock-prompts\s*\{[\s\S]*flex-wrap:\s*wrap[\s\S]*max-width:\s*100%/,
+    "Xiaoyang quick-ask prompt chips must shrink/wrap within the stage width on 320px/375px/430px viewports",
+  );
+  assert.doesNotMatch(
+    sectionsCss,
+    /\.wb-xy-dock-prompts\s*\{[^}]*flex:\s*none/,
+    "Xiaoyang quick-ask prompt container must not use flex:none (clips chips inside overflow:hidden stage on narrow mobile)",
+  );
   assert.match(heroTs, /syncScrolly/);
   assert.match(heroTs, /dataset\.scrollyAct/);
   assert.match(
