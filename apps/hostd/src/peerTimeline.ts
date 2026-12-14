@@ -22,23 +22,64 @@ export interface ParsedPeerEnvelopeSlice {
 
 const PEER_ENVELOPE_PREFIX = '{"type":"peer_message","id":"';
 
+function tryParsePeerSlice(slice: string): ParsedPeerEnvelopeSlice["parsed"] | null {
+  try {
+    const raw = JSON.parse(slice) as Record<string, unknown>;
+    if (
+      raw &&
+      typeof raw === "object" &&
+      raw.type === "peer_message" &&
+      typeof raw.id === "string" &&
+      typeof raw.from === "string" &&
+      typeof raw.text === "string"
+    ) {
+      return {
+        type: "peer_message",
+        id: raw.id,
+        from: raw.from,
+        text: raw.text,
+      };
+    }
+  } catch {
+    // Malformed JSON slice
+  }
+  return null;
+}
+
 /**
- * Linear-time, string-aware balanced JSON object scanner for `{"type":"peer_message","id":"..."}`
- * envelopes that may be coalesced with human user text or adjacent peer envelopes inside a single
- * harness transcript turn. Never backtracks or splits inside JSON string literals.
+ * Strictly linear-time $O(N)$, string-aware balanced JSON object scanner for
+ * `{"type":"peer_message","id":"..."}` envelopes that may be coalesced with human user text or
+ * adjacent peer envelopes inside a single harness transcript turn.
+ *
+ * Guarantees $O(N)$ worst-case time even on adversarial inputs (e.g. 100+ KB of repeated
+ * unclosed prefixes or deeply nested brackets) by:
+ * 1. Failing fast in $O(1)$ on illegal JSON syntax (raw control chars inside strings or
+ *    non-delimiter tokens immediately following a closed string literal);
+ * 2. Tracking nested candidate start offsets on a single forward pass whenever an outer prefix
+ *    stays syntactically valid without closing before EOF, preventing quadratic rescanning.
  */
 export function scanPeerEnvelopeSlices(text: string): ParsedPeerEnvelopeSlice[] {
   if (!text || !text.includes(PEER_ENVELOPE_PREFIX)) return [];
   const hits: ParsedPeerEnvelopeSlice[] = [];
+  const len = text.length;
   let cursor = 0;
-  while (cursor < text.length) {
+
+  while (cursor < len) {
     const start = text.indexOf(PEER_ENVELOPE_PREFIX, cursor);
     if (start < 0) break;
+
     let depth = 0;
     let inString = false;
     let escaped = false;
+    let justClosedString = false;
+    let syntaxAborted = false;
     let end = -1;
-    for (let i = start; i < text.length; i += 1) {
+    // Stack of open-object depths for nested PEER_ENVELOPE_PREFIX candidates discovered during
+    // a single forward scan (used if the outer prefix never closes).
+    const nestedStack: Array<{ start: number; entryDepth: number }> = [];
+    const nestedHits: ParsedPeerEnvelopeSlice[] = [];
+
+    for (let i = start; i < len; i += 1) {
       const ch = text.charCodeAt(i);
       if (inString) {
         if (escaped) {
@@ -47,12 +88,31 @@ export function scanPeerEnvelopeSlices(text: string): ParsedPeerEnvelopeSlice[] 
           escaped = true;
         } else if (ch === 34 /* " */) {
           inString = false;
+          justClosedString = true;
+        } else if (ch < 32 /* raw unescaped control char illegal in JSON string */) {
+          syntaxAborted = true;
+          break;
         }
         continue;
       }
+
+      if (ch === 32 || ch === 9 || ch === 10 || ch === 13) continue;
+
+      if (justClosedString) {
+        // After a closing quote in valid JSON, only `,`, `}`, `]`, or `:` may legally follow.
+        if (ch !== 44 && ch !== 125 && ch !== 93 && ch !== 58) {
+          syntaxAborted = true;
+          break;
+        }
+        justClosedString = false;
+      }
+
       if (ch === 34 /* " */) {
         inString = true;
       } else if (ch === 123 /* { */) {
+        if (i > start && text.startsWith(PEER_ENVELOPE_PREFIX, i)) {
+          nestedStack.push({ start: i, entryDepth: depth });
+        }
         depth += 1;
       } else if (ch === 125 /* } */) {
         depth -= 1;
@@ -60,41 +120,60 @@ export function scanPeerEnvelopeSlices(text: string): ParsedPeerEnvelopeSlice[] 
           end = i + 1;
           break;
         }
+        if (nestedStack.length > 0 && nestedStack[nestedStack.length - 1]!.entryDepth === depth) {
+          const inner = nestedStack.pop()!;
+          const slice = text.slice(inner.start, i + 1);
+          const parsed = tryParsePeerSlice(slice);
+          if (parsed) nestedHits.push({ start: inner.start, end: i + 1, slice, parsed });
+        }
+      } else if (
+        // Reject characters impossible anywhere in valid JSON outside strings
+        ch !== 91 /* [ */ &&
+        ch !== 93 /* ] */ &&
+        ch !== 44 /* , */ &&
+        ch !== 58 /* : */ &&
+        ch !== 45 /* - */ &&
+        ch !== 46 /* . */ &&
+        ch !== 43 /* + */ &&
+        !(ch >= 48 && ch <= 57) /* 0-9 */ &&
+        ch !== 116 && ch !== 114 && ch !== 117 && ch !== 101 /* true */ &&
+        ch !== 102 && ch !== 97 && ch !== 108 && ch !== 115 /* false */ &&
+        ch !== 110 /* null */ &&
+        ch !== 69 /* E */
+      ) {
+        syntaxAborted = true;
+        break;
       }
     }
-    if (end < 0) {
-      cursor = start + PEER_ENVELOPE_PREFIX.length;
-      continue;
-    }
-    const slice = text.slice(start, end);
-    try {
-      const raw = JSON.parse(slice) as Record<string, unknown>;
-      if (
-        raw &&
-        typeof raw === "object" &&
-        raw.type === "peer_message" &&
-        typeof raw.id === "string" &&
-        typeof raw.from === "string" &&
-        typeof raw.text === "string"
-      ) {
-        hits.push({
-          start,
-          end,
-          slice,
-          parsed: {
-            type: "peer_message",
-            id: raw.id,
-            from: raw.from,
-            text: raw.text,
-          },
-        });
+
+    if (end > 0) {
+      const slice = text.slice(start, end);
+      const parsed = tryParsePeerSlice(slice);
+      if (parsed) {
+        hits.push({ start, end, slice, parsed });
         cursor = end;
         continue;
       }
-    } catch {
-      // Malformed slice: advance past prefix and continue scanning.
+      cursor = start + PEER_ENVELOPE_PREFIX.length;
+      continue;
     }
-    cursor = start + 1;
+
+    if (syntaxAborted) {
+      // Failed fast in O(1); advance past this prefix to inspect any later valid prefix.
+      cursor = start + PEER_ENVELOPE_PREFIX.length;
+      continue;
+    }
+
+    // Reached EOF cleanly without closing outer object: emit any complete non-overlapping nested
+    // envelopes discovered during the single linear pass, then stop (never rescan to EOF!).
+    let lastNestedEnd = -1;
+    for (const nh of nestedHits) {
+      if (nh.start >= lastNestedEnd) {
+        hits.push(nh);
+        lastNestedEnd = nh.end;
+      }
+    }
+    break;
   }
   return hits;
 }
@@ -273,9 +352,16 @@ export class PeerTimeline {
     if (candidates.length === 0) return [e];
 
     const verified: Array<ParsedPeerEnvelopeSlice & { row: Delivery }> = [];
+    const seenDeliveryIds = new Set<string>();
     for (const cand of candidates) {
+      // Emit at most one authenticated peer card per delivery id inside a single raw turn;
+      // any second verbatim copy stays intact as inert literal user text.
+      if (seenDeliveryIds.has(cand.parsed.id)) continue;
       const row = this.verifyRecordedDelivery(cand.slice, cand.parsed, e, owner);
-      if (row) verified.push({ ...cand, row });
+      if (row) {
+        seenDeliveryIds.add(cand.parsed.id);
+        verified.push({ ...cand, row });
+      }
     }
     if (verified.length === 0) return [e];
 

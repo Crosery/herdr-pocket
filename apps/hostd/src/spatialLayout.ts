@@ -9,7 +9,6 @@
 
 import type { Agent, ConvEvent, HerdrDoc, HerdrDocNode, HerdrDocSpace, HerdrDocTab } from "@herdr-pocket/protocol";
 import { redactLine } from "./logbuf.ts";
-import { scanPeerEnvelopeSlices } from "./peerTimeline.ts";
 
 // ---------------------------------------------------------------------------
 // Named constants (zero bare magic numbers)
@@ -1387,6 +1386,7 @@ function tryParsePeerEnvelope(text: string): { from: string; text: string } | nu
 function projectPublicThreadEvents(
   ev: ConvEvent,
   assistantSender: string,
+  trustedProjected = false,
 ): ThreadReadEvent[] {
   // Never output partial in-flight streams, hidden reasoning, usage ticks, or turn markers.
   if (ev.partial === true) return [];
@@ -1395,40 +1395,10 @@ function projectPublicThreadEvents(
   }
   if (ev.kind === "user_message") {
     if (ev.synthetic) return [];
-    const slices = scanPeerEnvelopeSlices(ev.text);
-    if (slices.length > 0) {
-      type Seg = { sender: string; text: string; isUser: boolean };
-      const segs: Seg[] = [];
-      let cursor = 0;
-      for (const hit of slices) {
-        const before = sanitizeThreadText(ev.text.slice(cursor, hit.start)).trim();
-        if (before) segs.push({ sender: "user", text: before, isUser: true });
-        const peerText = sanitizeThreadText(hit.parsed.text).trim();
-        if (peerText) segs.push({ sender: hit.parsed.from, text: peerText, isUser: false });
-        cursor = hit.end;
-      }
-      const after = sanitizeThreadText(ev.text.slice(cursor)).trim();
-      if (after) segs.push({ sender: "user", text: after, isUser: true });
-      if (segs.length === 0) return [];
-      const hasUser = segs.some((s) => s.isUser);
-      let primaryAssigned = false;
-      let derivedIdx = 0;
-      return segs.map((seg) => {
-        const usePrimary = seg.isUser ? !primaryAssigned : !hasUser && !primaryAssigned;
-        if (usePrimary) primaryAssigned = true;
-        else derivedIdx += 1;
-        return {
-          eventId: usePrimary ? ev.id : `${ev.id}#${derivedIdx}`,
-          role: "user" as const,
-          kind: ev.kind,
-          sender: seg.sender,
-          ts: ev.ts,
-          text: seg.text,
-          ...(ev.pos ? { pos: ev.pos } : {}),
-        };
-      });
-    }
-    const peer = tryParsePeerEnvelope(ev.text);
+    // When events have already passed through `PeerTimeline.projectMany` (all production Host paths),
+    // any remaining `user_message` is strictly untrusted human text and MUST NEVER be relabeled by
+    // parsing raw JSON envelopes (standalone or mixed).
+    const peer = trustedProjected ? null : tryParsePeerEnvelope(ev.text);
     const text = sanitizeThreadText(peer ? peer.text : ev.text).trim();
     if (!text) return [];
     return [
@@ -1538,6 +1508,8 @@ export function formatBudgetedThreadEvents(opts: {
   upstreamNextBefore?: string | null;
   maxBytes?: number;
   before?: string;
+  /** True when `rawEvents` were already cryptographically projected via `PeerTimeline.projectMany`. */
+  trustedProjected?: boolean;
 }): ThreadReadResult {
   const effectiveMaxBytes =
     opts.maxBytes !== undefined && Number.isFinite(opts.maxBytes)
@@ -1550,7 +1522,7 @@ export function formatBudgetedThreadEvents(opts: {
 
   const projected: ThreadReadEvent[] = [];
   for (const ev of opts.rawEvents) {
-    const items = projectPublicThreadEvents(ev, assistantSender);
+    const items = projectPublicThreadEvents(ev, assistantSender, Boolean(opts.trustedProjected));
     if (items.length > 0) projected.push(...items);
   }
 

@@ -2721,6 +2721,10 @@ export class Host {
 
       const sessionKey = pinnedSessionKey ?? liveAgent.sessionKey!;
       const page = await this.uniflo.events(sessionKey, THREAD_READ_DEFAULT_FETCH_LIMIT, upstreamBefore);
+      const recipient = peerRef(liveAgent);
+      const projectedEvents = page.events.flatMap((e) =>
+        this.peerTimeline.projectMany(e, recipient, (k, id) => this.resolvePeerSender(k, id)),
+      );
       const threadPointer = encodeThreadPointer({
         deviceId: this.deviceId,
         agentKey: liveAgent.key,
@@ -2735,11 +2739,12 @@ export class Host {
           ...(liveAgent.name ?? liveAgent.title ? { title: liveAgent.name ?? liveAgent.title } : {}),
           threadPointer,
         },
-        rawEvents: page.events,
+        rawEvents: projectedEvents,
         hasMoreUpstream: page.more,
         upstreamNextBefore: page.nextBefore,
         maxBytes: req.maxBytes,
         before: req.before,
+        trustedProjected: true,
       });
     }
 
@@ -2787,6 +2792,7 @@ export class Host {
       upstreamNextBefore: remoteRes.nextBefore ?? null,
       maxBytes: req.maxBytes,
       before: req.before,
+      trustedProjected: true,
     });
   }
 
