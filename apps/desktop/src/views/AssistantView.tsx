@@ -216,6 +216,7 @@ export function AssistantView({
   const relayItems = assistantStore.use((s) => s.items);
   const relayBusy = assistantStore.use((s) => s.busy);
   const busyLabel = assistantStore.use((s) => s.busyLabel);
+  const resetSeq = assistantStore.use((s) => s.resetSeq);
   const ready = assistantStore.use((s) => s.ready);
   const voice = assistantStore.use((s) => s.voice);
   const loaded = assistantStore.use((s) => s.loaded);
@@ -559,7 +560,7 @@ export function AssistantView({
     sendSeqRef.current += 1;
     sendLockRef.current = false;
     setSending(false);
-  }, [server]);
+  }, [server, resetSeq]);
 
   const send = async (raw: string) => {
     const activeAttachments = attachmentsRef.current;
@@ -579,6 +580,7 @@ export function AssistantView({
     // AND the user has not edited the composer or attachments or switched server since dispatch.
     const previousDraft = raw;
     const sendServer = settingsStore.get().server;
+    const sendResetSeq = assistantStore.get().resetSeq;
     let clearedNow = false;
     let editSeqAfterClear = composerEditSeqRef.current;
     let attachmentsRestored = false;
@@ -640,9 +642,11 @@ export function AssistantView({
       }
       if (activeAttachments.length > 0) revokeAttachmentPreviews(activeAttachments);
     } catch (e) {
-      const sameServer = settingsStore.get().server === sendServer;
+      const sameContext =
+        settingsStore.get().server === sendServer &&
+        assistantStore.get().resetSeq === sendResetSeq;
       const composerUntouched =
-        sameServer &&
+        sameContext &&
         clearedNow &&
         composerEditSeqRef.current === editSeqAfterClear &&
         !readComposerRef.current().trim() &&
@@ -657,7 +661,7 @@ export function AssistantView({
       if (clearedNow && !attachmentsRestored && activeAttachments.length > 0) {
         revokeAttachmentPreviews(activeAttachments);
       }
-      if (sameServer) toast((e as Error).message, true);
+      if (sameContext) toast((e as Error).message, true);
     } finally {
       if (sendSeqRef.current === mySendSeq) {
         sendLockRef.current = false;

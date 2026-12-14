@@ -402,6 +402,57 @@ test("BUG-ASSISTANT-REALTIME-SCROLL-01: optimistic send deduplicates cleanly, cl
     await serverASend;
     assert.equal(assistantStore.get().items.length, 0, "late reply from server A must never leak into server B");
 
+    // Race H: Failed DELETE (503) must preserve existing history untouched
+    const keep1: AssistantItem = { id: "u-keep-1", ts: 100, role: "user", text: "旧消息 1", via: "text" };
+    const keep2: AssistantItem = { id: "a-keep-2", ts: 101, role: "assistant", text: "旧回复 2", via: "text" };
+    applyAssistantState({ ...snapshot, items: [keep1, keep2], busy: false });
+    globalThis.fetch = (async () =>
+      new Response(JSON.stringify({ error: { message: "503 delete failed" } }), { status: 503 })) as typeof fetch;
+    await assert.rejects(() => clearAssistantThread(), /503 delete failed/);
+    assert.equal(assistantStore.get().items.length, 2, "failed DELETE must preserve existing messages");
+
+    // Race I: Delayed successful DELETE after WS assistant_reset + new post-reset turns must NOT wipe newer turns
+    let resolveDelayedDelete!: (res: Response) => void;
+    globalThis.fetch = ((url: string | URL, init?: RequestInit) => {
+      if (String(url).includes("/v1/assistant/thread") && init?.method === "DELETE") {
+        return new Promise<Response>((resolve) => {
+          resolveDelayedDelete = resolve;
+        });
+      }
+      return Promise.resolve(new Response(JSON.stringify({ ...snapshot, items: [], busy: false }), { status: 200 }));
+    }) as typeof fetch;
+    const delayedDelete = clearAssistantThread();
+    const resetBefore = assistantStore.get().resetSeq;
+    onAssistantFrame({ type: "assistant_reset" });
+    assert.ok(assistantStore.get().resetSeq > resetBefore, "remote reset must advance resetSeq to release local send lock");
+    const postResetTurn: AssistantItem = { id: "u-after-reset", ts: Date.now() + 50, role: "user", text: "清空后新消息" };
+    onAssistantFrame({ type: "assistant_item", item: postResetTurn });
+    resolveDelayedDelete(new Response(JSON.stringify({ ok: true }), { status: 200 }));
+    await delayedDelete;
+    assert.equal(
+      assistantStore.get().items.some((x) => x.id === "u-after-reset"),
+      true,
+      "delayed DELETE HTTP reply must not wipe turns posted after WS assistant_reset",
+    );
+
+    // Race J: Delayed successful DELETE from server A resolving after switch to server B must NOT wipe server B
+    let resolveDeleteA!: (res: Response) => void;
+    globalThis.fetch = (() =>
+      new Promise<Response>((resolve) => {
+        resolveDeleteA = resolve;
+      })) as typeof fetch;
+    const deleteA = clearAssistantThread();
+    settingsStore.set({ server: "https://pocket-c.example.com" });
+    const itemOnC: AssistantItem = { id: "u-srv-c", ts: Date.now() + 60, role: "user", text: "服务器 C 的消息" };
+    onAssistantFrame({ type: "assistant_item", item: itemOnC });
+    resolveDeleteA(new Response(JSON.stringify({ ok: true }), { status: 200 }));
+    await deleteA;
+    assert.equal(
+      assistantStore.get().items.some((x) => x.id === "u-srv-c"),
+      true,
+      "delayed DELETE from previous server must never wipe the newly selected server",
+    );
+
     // Race G: Unconfigured relay (ready=false) emitting assistant error clears optimistic busy cleanly
     assistantStore.set({ items: [], busy: false, busyLabel: null, ready: false, loaded: true, error: null });
     globalThis.fetch = (async () =>

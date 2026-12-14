@@ -59,6 +59,7 @@ export interface AssistantStoreState {
   loaded: boolean;
   error: string | null;
   unread: number;
+  resetSeq: number;
 }
 
 export const assistantStore = createStore<AssistantStoreState>({
@@ -73,6 +74,7 @@ export const assistantStore = createStore<AssistantStoreState>({
   loaded: false,
   error: null,
   unread: 0,
+  resetSeq: 0,
 });
 
 export interface AssistantConfigState {
@@ -200,15 +202,16 @@ function findMatchingPendingSend(
   return null;
 }
 
-function resetAssistantThreadFences(clearStoreItems: boolean): void {
+function resetAssistantThreadFences(mode: "server-switch" | "reset-clear" | "remote-reset"): void {
   threadResetEpoch += 1;
   pendingOptimisticSends.clear();
   itemMutationSeqById.clear();
   serverBusy = false;
   serverBusyLabel = null;
   serverBusyMutationSeq = ++liveMutationSeq;
-  if (clearStoreItems) {
-    assistantStore.set({
+  if (mode === "server-switch") {
+    assistantStore.set((prev) => ({
+      ...prev,
       items: [],
       busy: false,
       busyLabel: null,
@@ -216,7 +219,24 @@ function resetAssistantThreadFences(clearStoreItems: boolean): void {
       loaded: false,
       error: null,
       unread: 0,
-    });
+      resetSeq: prev.resetSeq + 1,
+    }));
+  } else if (mode === "reset-clear") {
+    assistantStore.set((prev) => ({
+      ...prev,
+      items: [],
+      busy: false,
+      busyLabel: null,
+      resetSeq: prev.resetSeq + 1,
+    }));
+  } else {
+    assistantStore.set((prev) => ({
+      ...prev,
+      items: prev.items.filter((x) => !isOptimisticUserItem(x)),
+      busy: false,
+      busyLabel: null,
+      resetSeq: prev.resetSeq + 1,
+    }));
   }
 }
 
@@ -369,7 +389,7 @@ export function onAssistantFrame(f: ServerFrame): boolean {
       return true;
     }
     case "assistant_reset":
-      resetAssistantThreadFences(false);
+      resetAssistantThreadFences("remote-reset");
       void loadAssistant({ force: true });
       return true;
     case "assistant_config":
@@ -424,7 +444,7 @@ settingsStore.subscribe(() => {
       lastAssistantLoadAt = 0;
       lastAssistantLoadServer = null;
     }
-    resetAssistantThreadFences(true);
+    resetAssistantThreadFences("server-switch");
   }
 });
 
@@ -659,15 +679,19 @@ export async function decideAssistantAction(id: string, decision: "confirm" | "c
 }
 
 export async function clearAssistantThread(): Promise<void> {
-  resetAssistantThreadFences(false);
-  assistantStore.set({ items: [], busy: false, busyLabel: null });
   const server = settingsStore.get().server;
+  const clearEpoch = threadResetEpoch;
   if (server && isMockServer(server)) {
     mockApi.clearAssistant();
+    resetAssistantThreadFences("reset-clear");
     return;
   }
   await assistantApi("/v1/assistant/thread", { method: "DELETE" });
-  assistantStore.set({ items: [], busy: false, busyLabel: null });
+  if (settingsStore.get().server !== server || threadResetEpoch !== clearEpoch) {
+    // Either switched server or a WS assistant_reset already cleared and possibly accepted newer turns.
+    return;
+  }
+  resetAssistantThreadFences("reset-clear");
 }
 
 export async function deleteAssistantReminder(id: string): Promise<void> {
