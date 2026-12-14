@@ -22,161 +22,87 @@ export interface ParsedPeerEnvelopeSlice {
 
 const PEER_ENVELOPE_PREFIX = '{"type":"peer_message","id":"';
 
-function tryParsePeerSlice(slice: string): ParsedPeerEnvelopeSlice["parsed"] | null {
-  try {
-    const raw = JSON.parse(slice) as Record<string, unknown>;
-    if (
-      raw &&
-      typeof raw === "object" &&
-      raw.type === "peer_message" &&
-      typeof raw.id === "string" &&
-      typeof raw.from === "string" &&
-      typeof raw.text === "string"
-    ) {
-      return {
-        type: "peer_message",
-        id: raw.id,
-        from: raw.from,
-        text: raw.text,
-      };
-    }
-  } catch {
-    // Malformed JSON slice
-  }
-  return null;
+interface OpenEnvelope {
+  start: number;
+  depth: number;
+  firstHit: number;
+  partStart: number;
+  parts: string[];
+  invalid: boolean;
 }
 
 /**
- * Strictly linear-time $O(N)$, string-aware balanced JSON object scanner for
- * `{"type":"peer_message","id":"..."}` envelopes that may be coalesced with human user text or
- * adjacent peer envelopes inside a single harness transcript turn.
- *
- * Guarantees $O(N)$ worst-case time even on adversarial inputs (e.g. 100+ KB of repeated
- * unclosed prefixes or deeply nested brackets) by:
- * 1. Failing fast in $O(1)$ on illegal JSON syntax (raw control chars inside strings or
- *    non-delimiter tokens immediately following a closed string literal);
- * 2. Tracking nested candidate start offsets on a single forward pass whenever an outer prefix
- *    stays syntactically valid without closing before EOF, preventing quadratic rescanning.
+ * Scan forward once. A nested candidate is a JSON object, so after validating it we can
+ * substitute `{}` in its parent without changing any of the four string fields we read.
+ * This keeps the total input to JSON.parse linear even for fully closed nested objects.
+ * Defer slicing the original bytes for delivery verification until the hits are disjoint.
  */
 export function scanPeerEnvelopeSlices(text: string): ParsedPeerEnvelopeSlice[] {
-  if (!text || !text.includes(PEER_ENVELOPE_PREFIX)) return [];
-  const hits: ParsedPeerEnvelopeSlice[] = [];
-  const len = text.length;
-  let cursor = 0;
-
-  while (cursor < len) {
-    const start = text.indexOf(PEER_ENVELOPE_PREFIX, cursor);
-    if (start < 0) break;
-
-    let depth = 0;
-    let inString = false;
-    let escaped = false;
-    let justClosedString = false;
-    let syntaxAborted = false;
-    let end = -1;
-    // Stack of open-object depths for nested PEER_ENVELOPE_PREFIX candidates discovered during
-    // a single forward scan (used if the outer prefix never closes).
-    const nestedStack: Array<{ start: number; entryDepth: number }> = [];
-    const nestedHits: ParsedPeerEnvelopeSlice[] = [];
-
-    for (let i = start; i < len; i += 1) {
-      const ch = text.charCodeAt(i);
-      if (inString) {
-        if (escaped) {
-          escaped = false;
-        } else if (ch === 92 /* \ */) {
-          escaped = true;
-        } else if (ch === 34 /* " */) {
-          inString = false;
-          justClosedString = true;
-        } else if (ch < 32 /* raw unescaped control char illegal in JSON string */) {
-          syntaxAborted = true;
-          break;
-        }
-        continue;
-      }
-
-      if (ch === 32 || ch === 9 || ch === 10 || ch === 13) continue;
-
-      if (justClosedString) {
-        // After a closing quote in valid JSON, only `,`, `}`, `]`, or `:` may legally follow.
-        if (ch !== 44 && ch !== 125 && ch !== 93 && ch !== 58) {
-          syntaxAborted = true;
-          break;
-        }
-        justClosedString = false;
-      }
-
-      if (ch === 34 /* " */) {
-        inString = true;
-      } else if (ch === 123 /* { */) {
-        if (i > start && text.startsWith(PEER_ENVELOPE_PREFIX, i)) {
-          nestedStack.push({ start: i, entryDepth: depth });
-        }
-        depth += 1;
-      } else if (ch === 125 /* } */) {
-        depth -= 1;
-        if (depth === 0) {
-          end = i + 1;
-          break;
-        }
-        if (nestedStack.length > 0 && nestedStack[nestedStack.length - 1]!.entryDepth === depth) {
-          const inner = nestedStack.pop()!;
-          const slice = text.slice(inner.start, i + 1);
-          const parsed = tryParsePeerSlice(slice);
-          if (parsed) nestedHits.push({ start: inner.start, end: i + 1, slice, parsed });
-        }
-      } else if (
-        // Reject characters impossible anywhere in valid JSON outside strings
-        ch !== 91 /* [ */ &&
-        ch !== 93 /* ] */ &&
-        ch !== 44 /* , */ &&
-        ch !== 58 /* : */ &&
-        ch !== 45 /* - */ &&
-        ch !== 46 /* . */ &&
-        ch !== 43 /* + */ &&
-        !(ch >= 48 && ch <= 57) /* 0-9 */ &&
-        ch !== 116 && ch !== 114 && ch !== 117 && ch !== 101 /* true */ &&
-        ch !== 102 && ch !== 97 && ch !== 108 && ch !== 115 /* false */ &&
-        ch !== 110 /* null */ &&
-        ch !== 69 /* E */
-      ) {
-        syntaxAborted = true;
-        break;
-      }
-    }
-
-    if (end > 0) {
-      const slice = text.slice(start, end);
-      const parsed = tryParsePeerSlice(slice);
-      if (parsed) {
-        hits.push({ start, end, slice, parsed });
-        cursor = end;
-        continue;
-      }
-      cursor = start + PEER_ENVELOPE_PREFIX.length;
+  if (!text) return [];
+  const first = text.indexOf(PEER_ENVELOPE_PREFIX);
+  if (first < 0) return [];
+  const stack: OpenEnvelope[] = [];
+  const hits: Omit<ParsedPeerEnvelopeSlice, "slice">[] = [];
+  let inString = false;
+  let escaped = false;
+  for (let i = first; i < text.length; i++) {
+    const ch = text.charCodeAt(i);
+    if (ch === 123 /* { */ && text.startsWith(PEER_ENVELOPE_PREFIX, i)) {
+      // A raw prefix cannot occur inside a valid JSON string (its quotes would be escaped).
+      // Recover the next receipt even after a truncated string or dangling backslash.
+      if (inString) stack.length = 0;
+      stack.push({ start: i, depth: 1, firstHit: hits.length, partStart: i, parts: [], invalid: false });
+      i += PEER_ENVELOPE_PREFIX.length - 1;
+      inString = true; // The prefix includes the opening quote of the id.
+      escaped = false;
       continue;
     }
-
-    if (syntaxAborted) {
-      // Failed fast in O(1); advance past this prefix to inspect any later valid prefix.
-      cursor = start + PEER_ENVELOPE_PREFIX.length;
+    const frame = stack.at(-1);
+    if (!frame) continue;
+    if (inString) {
+      if (escaped) escaped = false;
+      else if (ch === 92 /* backslash */) escaped = true;
+      else if (ch === 34 /* quote */) inString = false;
       continue;
     }
+    if (ch === 34) inString = true;
+    else if (ch === 123) frame.depth++;
+    if (ch !== 125 /* } */) continue;
+    frame.depth--;
+    if (frame.depth !== 0) continue;
 
-    // Reached EOF cleanly without closing outer object: emit any complete non-overlapping nested
-    // envelopes discovered during the single linear pass, then stop (never rescan to EOF!).
-    let lastNestedEnd = -1;
-    for (const nh of nestedHits) {
-      if (nh.start >= lastNestedEnd) {
-        hits.push(nh);
-        lastNestedEnd = nh.end;
+    stack.pop();
+    const end = i + 1;
+    if (!frame.invalid) {
+      const tail = text.slice(frame.partStart, end);
+      if (frame.parts.length) frame.parts.push(tail);
+      try {
+        const raw = JSON.parse(frame.parts.length ? frame.parts.join("") : tail) as Record<string, unknown>;
+        const { type, id, from, text: body } = raw;
+        if (type === "peer_message" && typeof id === "string" && typeof from === "string" && typeof body === "string") {
+          // A valid outer envelope takes precedence. If it fails, keep its completed children.
+          hits.length = frame.firstHit;
+          hits.push({ start: frame.start, end, parsed: { type, id, from, text: body } });
+        }
+      } catch {
+        frame.invalid = true;
       }
     }
-    break;
+    const parent = stack.at(-1);
+    if (!parent) {
+      const next = text.indexOf(PEER_ENVELOPE_PREFIX, end);
+      if (next < 0) break;
+      i = next - 1;
+    } else if (frame.invalid) {
+      parent.invalid = true;
+    } else if (!parent.invalid) {
+      parent.parts.push(text.slice(parent.partStart, frame.start), "{}");
+      parent.partStart = end;
+    }
   }
-  return hits;
+  return hits.map((hit) => ({ ...hit, slice: text.slice(hit.start, hit.end) }));
 }
+
 interface Delivery {
   peer: PeerDelivery;
   recipient: PeerAgentRef;
