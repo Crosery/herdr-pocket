@@ -187,6 +187,7 @@ export function resolveFastMobilePortalFrameUri(
 
 export interface PortalBufferFrame {
   portalId: string;
+  deviceId?: string;
   seq: number;
   uri: string;
   width?: number;
@@ -201,6 +202,7 @@ export interface PortalBufferSlot {
 
 export interface PortalDoubleBufferState {
   portalId: string | null;
+  deviceId: string | null;
   frontIndex: 0 | 1;
   frontReady: boolean;
   slots: [PortalBufferSlot, PortalBufferSlot];
@@ -223,6 +225,7 @@ export interface PortalBufferTransition {
 export function createInitialPortalDoubleBufferState(nextGen = 1): PortalDoubleBufferState {
   return {
     portalId: null,
+    deviceId: null,
     frontIndex: 0,
     frontReady: false,
     slots: [
@@ -308,6 +311,7 @@ function startDecodeOnIdleState(
       state: {
         ...state,
         portalId: incoming.portalId,
+        deviceId: incoming.deviceId ?? state.deviceId,
         frontIndex: 0,
         frontReady: false,
         slots,
@@ -366,6 +370,7 @@ function startDecodeOnIdleState(
     state: {
       ...state,
       portalId: incoming.portalId,
+      deviceId: incoming.deviceId ?? state.deviceId,
       slots: nextSlots,
       loadingSlot: backIndex,
       loadingGen: gen,
@@ -388,7 +393,9 @@ export function enqueuePortalBufferFrame(
   state: PortalDoubleBufferState,
   incoming: PortalBufferFrame,
 ): PortalBufferTransition {
-  if (state.portalId !== null && state.portalId !== incoming.portalId) {
+  const deviceSwitched =
+    state.deviceId !== null && incoming.deviceId !== undefined && state.deviceId !== incoming.deviceId;
+  if ((state.portalId !== null && state.portalId !== incoming.portalId) || deviceSwitched) {
     const resetState = resetPortalDoubleBufferState(state);
     return startDecodeOnIdleState(resetState, incoming);
   }
@@ -510,10 +517,11 @@ export interface PortalFrameStageHandle {
 }
 
 interface PortalFrameStageProps {
+  deviceId?: string;
   zoom: number;
   panOffsetX: number;
   panOffsetY: number;
-  onAckFrame: (seq: number, bytes: number, portalId?: string | null) => void;
+  onAckFrame: (seq: number, bytes: number, portalId?: string | null, deviceId?: string | null) => void;
   onFrameVisualReady: (frame: { width?: number; height?: number }) => void;
 }
 
@@ -525,25 +533,27 @@ interface PortalFrameStageProps {
  */
 export const PortalFrameStage = memo(
   forwardRef<PortalFrameStageHandle, PortalFrameStageProps>(function PortalFrameStage(
-    { zoom, panOffsetX, panOffsetY, onAckFrame, onFrameVisualReady },
+    { deviceId, zoom, panOffsetX, panOffsetY, onAckFrame, onFrameVisualReady },
     ref,
   ) {
     const [buf, setBuf] = useState<PortalDoubleBufferState>(() => createInitialPortalDoubleBufferState());
     const bufRef = useRef<PortalDoubleBufferState>(buf);
+    const deviceIdRef = useRef(deviceId);
     const bytesBySeqRef = useRef<Map<number, number>>(new Map());
     const onAckRef = useRef(onAckFrame);
     const onVisualReadyRef = useRef(onFrameVisualReady);
     useLayoutEffect(() => {
+      deviceIdRef.current = deviceId;
       onAckRef.current = onAckFrame;
       onVisualReadyRef.current = onFrameVisualReady;
-    }, [onAckFrame, onFrameVisualReady]);
+    }, [deviceId, onAckFrame, onFrameVisualReady]);
 
     const emitAck = useCallback((seq: number | null, state: PortalDoubleBufferState) => {
       if (seq === null) return;
       const bytes = bytesBySeqRef.current.get(seq) ?? 0;
       bytesBySeqRef.current.delete(seq);
       prunePortalFrameBytesMap(bytesBySeqRef.current, state);
-      onAckRef.current(seq, bytes, state.portalId);
+      onAckRef.current(seq, bytes, state.portalId, state.deviceId);
     }, []);
 
     useImperativeHandle(
@@ -556,6 +566,7 @@ export const PortalFrameStage = memo(
           bytesBySeqRef.current.set(seq, measurePortalFrameBytes(frame));
           const res = enqueuePortalBufferFrame(bufRef.current, {
             portalId: frame.portalId,
+            deviceId: deviceIdRef.current,
             seq,
             uri,
             width: frame.width,
@@ -716,7 +727,9 @@ function PortalDrawerSheet({
   const insets = useSafeAreaInsets();
   const translateY = useRef(new Animated.Value(0)).current;
   const onDismissRef = useRef(onDismiss);
-  onDismissRef.current = onDismiss;
+  useLayoutEffect(() => {
+    onDismissRef.current = onDismiss;
+  }, [onDismiss]);
 
   useEffect(() => {
     if (visible) {
@@ -728,7 +741,14 @@ function PortalDrawerSheet({
     () =>
       PanResponder.create({
         onStartShouldSetPanResponder: () => true,
+        onStartShouldSetPanResponderCapture: () => false,
         onMoveShouldSetPanResponder: (_, g) => Math.abs(g.dy) > 4,
+        onMoveShouldSetPanResponderCapture: (_, g) => g.dy > 6 && g.dy > Math.abs(g.dx),
+        onPanResponderTerminationRequest: () => false,
+        onShouldBlockNativeResponder: () => true,
+        onPanResponderGrant: () => {
+          translateY.stopAnimation();
+        },
         onPanResponderMove: (_, g) => {
           translateY.setValue(Math.max(0, g.dy));
         },
@@ -780,6 +800,7 @@ function PortalDrawerSheet({
           }}
         />
         <Animated.View
+          collapsable={false}
           accessibilityViewIsModal
           style={{
             maxHeight: "82%",
@@ -792,7 +813,7 @@ function PortalDrawerSheet({
             transform: [{ translateY }],
           }}
         >
-          <View {...handlePan.panHandlers} style={{ paddingTop: space.sm, paddingBottom: space.xs }}>
+          <View collapsable={false} {...handlePan.panHandlers} style={{ backgroundColor: "transparent", paddingTop: space.sm, paddingBottom: space.xs }}>
             <View style={{ alignItems: "center", paddingBottom: space.sm }}>
               <View style={{ width: 40, height: 4, borderRadius: 2, backgroundColor: p.sheetHandle }} />
             </View>
@@ -1935,14 +1956,18 @@ function MobilePortalModalContent({
     setMetrics((prev) => (prev.fps === fps && prev.kbps === kbps ? prev : { fps, kbps }));
   }, []);
 
-  const handleStageAckFrame = useCallback((seq: number, bytes: number, portalId?: string | null) => {
-    if (portalId && portalId !== activeTargetRef.current.portalId) return;
-    if (seq !== lastFrameSeqRef.current) {
-      lastFrameSeqRef.current = seq;
-      statSamplesRef.current.push({ at: Date.now(), bytes });
-    }
-    ackSinkRef.current?.(seq);
-  }, []);
+  const handleStageAckFrame = useCallback(
+    (seq: number, bytes: number, portalId?: string | null, ackDeviceId?: string | null) => {
+      if (portalId && portalId !== activeTargetRef.current.portalId) return;
+      if (ackDeviceId && ackDeviceId !== activeTargetRef.current.deviceId) return;
+      if (seq !== lastFrameSeqRef.current) {
+        lastFrameSeqRef.current = seq;
+        statSamplesRef.current.push({ at: Date.now(), bytes });
+      }
+      ackSinkRef.current?.(seq);
+    },
+    [],
+  );
 
   const handleStageVisualReady = useCallback((dims: { width?: number; height?: number }) => {
     frameSizeRef.current = dims;
@@ -2022,7 +2047,7 @@ function MobilePortalModalContent({
     lastRawCursorByKeyRef.current.clear();
     stageRef.current?.reset();
     setMetrics({ fps: 0, kbps: 0 });
-  }, [active?.id, resetViewport]);
+  }, [active?.id, deviceId, resetViewport]);
 
   useEffect(() => {
     if (!visible || !active || (active.kind !== "browser" && active.kind !== "window")) return;
@@ -2947,6 +2972,7 @@ function MobilePortalModalContent({
         >
           <PortalFrameStage
             ref={stageRef}
+            deviceId={deviceId}
             zoom={zoom}
             panOffsetX={panOffsetX}
             panOffsetY={panOffsetY}

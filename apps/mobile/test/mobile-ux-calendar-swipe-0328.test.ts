@@ -259,6 +259,25 @@ describe("0328-1: Universal swipe-down-to-dismiss sheet logic & wiring", () => {
     assert.match(metricsSrc, /<PocketSheet\b/);
     assert.match(toolsSrc, /<PocketSheet\b/);
     assert.match(v3Src, /<PocketSheet\b[\s\S]*?切换电脑与空间/);
+
+    // Android Fabric <Modal> touch-routing guardrails (T4KS real API 34 emulator catch):
+    // Grab-handle PanResponders MUST claim ACTION_DOWN on bubble phase, capture downward moves,
+    // resist termination, and attach to non-flattened `collapsable={false}` Views.
+    const detailSrc = readMobileText("src/components/detail.tsx");
+    for (const [label, src] of [
+      ["pocket.tsx", pocketSrc],
+      ["reminders.tsx", remindersSrc],
+      ["detail.tsx", detailSrc],
+    ] as const) {
+      assert.match(src, /onStartShouldSetPanResponderCapture:\s*\(\)\s*=>\s*false/, `${label} must keep bubble-phase button taps working`);
+      assert.match(src, /onMoveShouldSetPanResponderCapture:/, `${label} must capture downward drag moves`);
+      assert.match(src, /onPanResponderTerminationRequest:\s*\(\)\s*=>\s*false/, `${label} must not lose active drag mid-gesture`);
+      assert.match(src, /onShouldBlockNativeResponder:\s*\(\)\s*=>\s*true/, `${label} must block Android native responder steal`);
+      assert.match(src, /onPanResponderGrant:/, `${label} must stop in-flight animations on drag start`);
+      assert.match(src, /collapsable=\{false\}[\s\S]{0,120}\.panHandlers/, `${label} must attach panHandlers on non-flattened collapsable={false} View`);
+      assert.doesNotMatch(src, /onStartShouldSetPanResponder:\s*\(\)\s*=>\s*false/, `${label} must NOT return constant false for handle ACTION_DOWN (breaks Android Fabric Modal touch dispatch)`);
+    }
+    assert.doesNotMatch(pocketSrc, /if\s*\(finished\)\s*onDismissRef\.current\(\)/, "PocketSheet dismissSmoothly must still call onDismiss even if Android animator scale finishes early");
   });
 });
 

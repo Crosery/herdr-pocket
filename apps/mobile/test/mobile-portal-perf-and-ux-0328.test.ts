@@ -631,6 +631,41 @@ describe("Double-buffered PortalFrameStage state machine", () => {
     assert.match(modalSrc, /resetPortalDoubleBufferState\(bufRef\.current\)/);
     assert.match(modalSrc, /prunePortalFrameBytesMap\(bytesBySeqRef\.current/);
     assert.match(modalSrc, /isPortalFrameResponseCurrent\(/);
+    assert.match(modalSrc, /ackDeviceId\s*!==\s*activeTargetRef\.current\.deviceId/);
+    assert.match(modalSrc, /\[active\?\.id,\s*deviceId,\s*resetViewport\]/);
+  });
+
+  test("T4KS-PORTAL-04: switching deviceId with identical portalId (screen:0) advances generation and blocks cross-device ACK", () => {
+    let s = portalMod.createInitialPortalDoubleBufferState();
+    const enqA = portalMod.enqueuePortalBufferFrame(s, {
+      portalId: "screen:0",
+      deviceId: "mac-a",
+      seq: 1,
+      uri: "data:image/jpeg;base64,MAC_A_1",
+    });
+    s = enqA.state;
+    const genA = s.loadingGen;
+    assert.equal(s.deviceId, "mac-a");
+
+    // Dynamic switch to mac-b with IDENTICAL portalId "screen:0" and seq=1 MUST reset and bump nextGen
+    const enqB = portalMod.enqueuePortalBufferFrame(s, {
+      portalId: "screen:0",
+      deviceId: "mac-b",
+      seq: 1,
+      uri: "data:image/jpeg;base64,MAC_B_1",
+    });
+    s = enqB.state;
+    assert.equal(s.deviceId, "mac-b");
+    assert.ok(s.loadingGen > genA, "mac-b generation must strictly exceed mac-a generation");
+
+    // Stale mac-a onLoad/onError callback at genA must NOT ACK mac-b
+    assert.equal(portalMod.completePortalBufferLoad(s, 0, genA, 1).ackSeq, null);
+    assert.equal(portalMod.failPortalBufferLoad(s, 0, genA, 1).ackSeq, null);
+
+    // Genuine mac-b completion succeeds
+    const doneB = portalMod.completePortalBufferLoad(s, 0, s.loadingGen, 1);
+    assert.equal(doneB.ackSeq, 1);
+    assert.equal(doneB.state.deviceId, "mac-b");
   });
 });
 

@@ -3,7 +3,7 @@
  * sheet. Each reminder says what it will tell you, when (a countdown plus the
  * day and time), and which agent it watches; the only action is cancelling one.
  */
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import {
   ActivityIndicator,
   Animated as RNAnimated,
@@ -71,13 +71,17 @@ function Sheet({ reminders, name, onDismiss }: { reminders: Reminder[]; name: st
   }, [timed]);
 
   const dismissTravel = Math.max(screen * 0.72, SHEET_SWIPE_DEFAULT_HEIGHT_PX);
+  const dismissTravelRef = useRef(dismissTravel);
   const translateY = useRef(new RNAnimated.Value(dismissTravel)).current;
   const scrimOpacity = useRef(new RNAnimated.Value(0)).current;
   const sheetHeightRef = useRef(SHEET_SWIPE_DEFAULT_HEIGHT_PX);
   const scrollOffsetYRef = useRef(0);
   const closing = useRef(false);
   const onDismissRef = useRef(onDismiss);
-  onDismissRef.current = onDismiss;
+  useLayoutEffect(() => {
+    onDismissRef.current = onDismiss;
+    dismissTravelRef.current = dismissTravel;
+  }, [dismissTravel, onDismiss]);
 
   useEffect(() => {
     RNAnimated.parallel([
@@ -99,7 +103,15 @@ function Sheet({ reminders, name, onDismiss }: { reminders: Reminder[]; name: st
   const close = useCallback(() => {
     if (closing.current) return;
     closing.current = true;
-    const exitTo = Math.max(sheetHeightRef.current + 36, dismissTravel);
+    let settled = false;
+    const finish = () => {
+      if (settled) return;
+      settled = true;
+      onDismissRef.current();
+    };
+    const exitTo = Math.max(sheetHeightRef.current + 36, dismissTravelRef.current);
+    translateY.stopAnimation();
+    scrimOpacity.stopAnimation();
     RNAnimated.parallel([
       RNAnimated.timing(translateY, {
         toValue: exitTo,
@@ -112,10 +124,8 @@ function Sheet({ reminders, name, onDismiss }: { reminders: Reminder[]; name: st
         duration: 190,
         useNativeDriver: true,
       }),
-    ]).start(({ finished }) => {
-      if (finished) onDismissRef.current();
-    });
-  }, [dismissTravel, scrimOpacity, translateY]);
+    ]).start(finish);
+  }, [scrimOpacity, translateY]);
 
   const springBack = useCallback(() => {
     RNAnimated.parallel([
@@ -137,17 +147,32 @@ function Sheet({ reminders, name, onDismiss }: { reminders: Reminder[]; name: st
   const makePan = useCallback(
     (fromHandle: boolean) =>
       PanResponder.create({
-        onStartShouldSetPanResponder: () => false,
+        onStartShouldSetPanResponder: () => fromHandle && !closing.current,
+        onStartShouldSetPanResponderCapture: () => false,
         onMoveShouldSetPanResponder: (_evt, g) =>
           !closing.current &&
           canStartSheetSwipeDown({
             dy: g.dy,
             dx: g.dx,
-            scrollOffsetY: scrollOffsetYRef.current,
+            scrollOffsetY: fromHandle ? 0 : scrollOffsetYRef.current,
             fromHandle,
           }),
+        onMoveShouldSetPanResponderCapture: (_evt, g) =>
+          !closing.current &&
+          canStartSheetSwipeDown({
+            dy: g.dy,
+            dx: g.dx,
+            scrollOffsetY: fromHandle ? 0 : scrollOffsetYRef.current,
+            fromHandle,
+          }),
+        onPanResponderTerminationRequest: () => false,
+        onShouldBlockNativeResponder: () => true,
+        onPanResponderGrant: () => {
+          translateY.stopAnimation();
+          scrimOpacity.stopAnimation();
+        },
         onPanResponderMove: (_evt, g) => {
-          const offset = clampSheetDragOffset(g.dy, Math.max(sheetHeightRef.current, dismissTravel));
+          const offset = clampSheetDragOffset(g.dy, Math.max(sheetHeightRef.current, dismissTravelRef.current));
           translateY.setValue(offset);
           const ratio = Math.min(1, offset / Math.max(sheetHeightRef.current, SHEET_SWIPE_DEFAULT_HEIGHT_PX));
           scrimOpacity.setValue(Math.max(0.12, 1 - ratio * 0.88));
@@ -158,7 +183,7 @@ function Sheet({ reminders, name, onDismiss }: { reminders: Reminder[]; name: st
         },
         onPanResponderTerminate: () => springBack(),
       }),
-    [close, dismissTravel, scrimOpacity, springBack, translateY],
+    [close, scrimOpacity, springBack, translateY],
   );
   const handlePan = useMemo(() => makePan(true), [makePan]);
   const bodyPan = useMemo(() => makePan(false), [makePan]);
@@ -173,6 +198,7 @@ function Sheet({ reminders, name, onDismiss }: { reminders: Reminder[]; name: st
           <Pressable accessibilityRole="button" accessibilityLabel="关闭提醒" onPress={close} style={{ flex: 1 }} />
         </RNAnimated.View>
         <RNAnimated.View
+          collapsable={false}
           accessibilityViewIsModal
           onLayout={(e) => {
             const h = e.nativeEvent.layout.height;
@@ -190,11 +216,12 @@ function Sheet({ reminders, name, onDismiss }: { reminders: Reminder[]; name: st
             transform: [{ translateY }],
           }}
         >
-          <View {...handlePan.panHandlers}>
+          <View collapsable={false} style={{ backgroundColor: "transparent" }} {...handlePan.panHandlers}>
             <View
+              collapsable={false}
               accessibilityRole="adjustable"
               accessibilityLabel="向下滑动关闭提醒面板"
-              style={{ alignItems: "center", paddingTop: space.sm + 2, paddingBottom: space.xs }}
+              style={{ alignItems: "center", justifyContent: "center", minHeight: 28, paddingTop: space.sm + 4, paddingBottom: space.xs + 2 }}
             >
               <View style={{ width: 42, height: 5, borderRadius: 3, backgroundColor: p.sheetHandle }} />
             </View>
@@ -217,7 +244,7 @@ function Sheet({ reminders, name, onDismiss }: { reminders: Reminder[]; name: st
             ) : null}
           </View>
 
-          <View style={{ flexShrink: 1 }} {...bodyPan.panHandlers}>
+          <View collapsable={false} style={{ flexShrink: 1 }} {...bodyPan.panHandlers}>
             <ScrollView
               onScroll={handleScroll}
               scrollEventThrottle={16}

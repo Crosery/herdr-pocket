@@ -1823,9 +1823,17 @@ export function Composer({
   const usageSheetPan = useMemo(
     () =>
       PanResponder.create({
-        onStartShouldSetPanResponder: () => false,
+        onStartShouldSetPanResponder: () => true,
+        onStartShouldSetPanResponderCapture: () => false,
         onMoveShouldSetPanResponder: (_evt, g) =>
-          canStartSheetSwipeDown({ dy: g.dy, dx: g.dx, scrollOffsetY: usageSheetScrollYRef.current, fromHandle: true }),
+          canStartSheetSwipeDown({ dy: g.dy, dx: g.dx, scrollOffsetY: 0, fromHandle: true }),
+        onMoveShouldSetPanResponderCapture: (_evt, g) =>
+          canStartSheetSwipeDown({ dy: g.dy, dx: g.dx, scrollOffsetY: 0, fromHandle: true }),
+        onPanResponderTerminationRequest: () => false,
+        onShouldBlockNativeResponder: () => true,
+        onPanResponderGrant: () => {
+          usageSheetTranslateY.stopAnimation();
+        },
         onPanResponderMove: (_evt, g) => {
           usageSheetTranslateY.setValue(clampSheetDragOffset(g.dy, 520));
         },
@@ -3340,6 +3348,7 @@ export function Composer({
           style={{ position: "absolute", top: 0, left: 0, right: 0, bottom: 0, backgroundColor: p.scrim }}
         />
         <Animated.View
+          collapsable={false}
           accessibilityViewIsModal
           accessibilityLabel="用量与上下文"
           style={{
@@ -3353,11 +3362,12 @@ export function Composer({
             transform: [{ translateY: usageSheetTranslateY }],
           }}
         >
-          <View {...usageSheetPan.panHandlers}>
+          <View collapsable={false} style={{ backgroundColor: "transparent" }} {...usageSheetPan.panHandlers}>
             <View
+              collapsable={false}
               accessibilityRole="adjustable"
               accessibilityLabel="向下滑动关闭用量卡片"
-              style={{ alignItems: "center", paddingTop: space.sm + 2, paddingBottom: space.xs }}
+              style={{ alignItems: "center", justifyContent: "center", minHeight: 28, paddingTop: space.sm + 4, paddingBottom: space.xs + 2 }}
             >
               <View style={{ width: 42, height: 5, borderRadius: 3, backgroundColor: p.sheetHandle }} />
             </View>

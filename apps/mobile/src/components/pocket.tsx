@@ -5,7 +5,7 @@
  * pressable is at least 44 pt tall (or reaches it with hitSlop) and keeps its
  * accessibility role, label and state.
  */
-import { useCallback, useEffect, useMemo, useRef, useState, type ComponentProps, type ReactNode } from "react";
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type ComponentProps, type ReactNode } from "react";
 import {
   ActivityIndicator,
   Animated,
@@ -331,18 +331,24 @@ export function PocketSheet({
   const closedBottom = keyboardOpen ? 0 : insets.bottom;
 
   const dismissTravel = Math.max(windowHeight * 0.72, SHEET_SWIPE_DEFAULT_HEIGHT_PX);
+  const dismissTravelRef = useRef(dismissTravel);
   const translateY = useRef(new Animated.Value(dismissTravel)).current;
   const scrimOpacity = useRef(new Animated.Value(0)).current;
   const sheetHeightRef = useRef(SHEET_SWIPE_DEFAULT_HEIGHT_PX);
   const scrollOffsetYRef = useRef(0);
   const closingRef = useRef(false);
   const onDismissRef = useRef(onDismiss);
-  onDismissRef.current = onDismiss;
+  useLayoutEffect(() => {
+    onDismissRef.current = onDismiss;
+    dismissTravelRef.current = dismissTravel;
+  }, [dismissTravel, onDismiss]);
 
   const animateOpen = useCallback(() => {
     closingRef.current = false;
     scrollOffsetYRef.current = 0;
-    translateY.setValue(Math.max(sheetHeightRef.current, dismissTravel));
+    translateY.stopAnimation();
+    scrimOpacity.stopAnimation();
+    translateY.setValue(Math.max(sheetHeightRef.current, dismissTravelRef.current));
     scrimOpacity.setValue(0);
     Animated.parallel([
       Animated.timing(translateY, {
@@ -358,7 +364,7 @@ export function PocketSheet({
         useNativeDriver: true,
       }),
     ]).start();
-  }, [dismissTravel, scrimOpacity, translateY]);
+  }, [scrimOpacity, translateY]);
 
   useEffect(() => {
     if (visible) animateOpen();
@@ -367,7 +373,16 @@ export function PocketSheet({
   const dismissSmoothly = useCallback(() => {
     if (closingRef.current) return;
     closingRef.current = true;
-    const exitTo = Math.max(sheetHeightRef.current + 36, dismissTravel);
+    let settled = false;
+    const finish = () => {
+      if (settled) return;
+      settled = true;
+      closingRef.current = false;
+      onDismissRef.current();
+    };
+    const exitTo = Math.max(sheetHeightRef.current + 36, dismissTravelRef.current);
+    translateY.stopAnimation();
+    scrimOpacity.stopAnimation();
     Animated.parallel([
       Animated.timing(translateY, {
         toValue: exitTo,
@@ -380,11 +395,8 @@ export function PocketSheet({
         duration: SHEET_EXIT_MS,
         useNativeDriver: true,
       }),
-    ]).start(({ finished }) => {
-      closingRef.current = false;
-      if (finished) onDismissRef.current();
-    });
-  }, [dismissTravel, scrimOpacity, translateY]);
+    ]).start(finish);
+  }, [scrimOpacity, translateY]);
 
   const springBack = useCallback(() => {
     Animated.parallel([
@@ -404,19 +416,37 @@ export function PocketSheet({
   }, [scrimOpacity, translateY]);
 
   const makePanResponder = useCallback(
-    (fromHandle: boolean) =>
+    (fromHandle: boolean, claimStartOnBubble: boolean) =>
       PanResponder.create({
-        onStartShouldSetPanResponder: () => false,
+        // Android Fabric drops ACTION_MOVE/ACTION_UP inside <Modal> when no view claims ACTION_DOWN.
+        // Bubble-phase start claim lets child Pressable buttons handle taps first while grab-handle
+        // and header drags claim ACTION_DOWN immediately and follow the finger smoothly.
+        onStartShouldSetPanResponder: () => claimStartOnBubble && !closingRef.current,
+        onStartShouldSetPanResponderCapture: () => false,
         onMoveShouldSetPanResponder: (_evt, gesture) =>
           !closingRef.current &&
           canStartSheetSwipeDown({
             dy: gesture.dy,
             dx: gesture.dx,
-            scrollOffsetY: scrollOffsetYRef.current,
+            scrollOffsetY: fromHandle ? 0 : scrollOffsetYRef.current,
             fromHandle,
           }),
+        onMoveShouldSetPanResponderCapture: (_evt, gesture) =>
+          !closingRef.current &&
+          canStartSheetSwipeDown({
+            dy: gesture.dy,
+            dx: gesture.dx,
+            scrollOffsetY: fromHandle ? 0 : scrollOffsetYRef.current,
+            fromHandle,
+          }),
+        onPanResponderTerminationRequest: () => false,
+        onShouldBlockNativeResponder: () => true,
+        onPanResponderGrant: () => {
+          translateY.stopAnimation();
+          scrimOpacity.stopAnimation();
+        },
         onPanResponderMove: (_evt, gesture) => {
-          const offset = clampSheetDragOffset(gesture.dy, Math.max(sheetHeightRef.current, dismissTravel));
+          const offset = clampSheetDragOffset(gesture.dy, Math.max(sheetHeightRef.current, dismissTravelRef.current));
           translateY.setValue(offset);
           const ratio = Math.min(1, offset / Math.max(sheetHeightRef.current, SHEET_SWIPE_DEFAULT_HEIGHT_PX));
           scrimOpacity.setValue(Math.max(0.12, 1 - ratio * 0.88));
@@ -432,11 +462,11 @@ export function PocketSheet({
           springBack();
         },
       }),
-    [dismissSmoothly, dismissTravel, scrimOpacity, springBack, translateY],
+    [dismissSmoothly, scrimOpacity, springBack, translateY],
   );
 
-  const handlePan = useMemo(() => makePanResponder(true), [makePanResponder]);
-  const bodyPan = useMemo(() => makePanResponder(false), [makePanResponder]);
+  const handlePan = useMemo(() => makePanResponder(true, true), [makePanResponder]);
+  const bodyPan = useMemo(() => makePanResponder(false, !scroll), [makePanResponder, scroll]);
 
   const handleScroll = useCallback((e: NativeSyntheticEvent<NativeScrollEvent>) => {
     scrollOffsetYRef.current = Math.max(0, e.nativeEvent.contentOffset.y);
@@ -461,6 +491,7 @@ export function PocketSheet({
           <Pressable accessibilityLabel="关闭" onPress={dismissSmoothly} style={{ flex: 1 }} />
         </Animated.View>
         <Animated.View
+          collapsable={false}
           accessibilityViewIsModal
           onLayout={(e) => {
             const h = e.nativeEvent.layout.height;
@@ -475,11 +506,12 @@ export function PocketSheet({
             transform: [{ translateY }],
           }}
         >
-          <View {...handlePan.panHandlers}>
+          <View collapsable={false} style={{ backgroundColor: "transparent" }} {...handlePan.panHandlers}>
             <View
+              collapsable={false}
               accessibilityRole="adjustable"
               accessibilityLabel="向下滑动关闭面板"
-              style={{ alignItems: "center", paddingTop: space.sm + 2, paddingBottom: space.xs }}
+              style={{ alignItems: "center", justifyContent: "center", minHeight: 28, paddingTop: space.sm + 4, paddingBottom: space.xs + 2 }}
             >
               <View style={{ width: 42, height: 5, borderRadius: 3, backgroundColor: p.sheetHandle }} />
             </View>
@@ -500,7 +532,7 @@ export function PocketSheet({
             </View>
           </View>
           {scroll ? (
-            <View style={{ flexShrink: 1 }} {...bodyPan.panHandlers}>
+            <View collapsable={false} style={{ flexShrink: 1 }} {...bodyPan.panHandlers}>
               <ScrollView
                 onScroll={handleScroll}
                 scrollEventThrottle={16}
@@ -511,7 +543,7 @@ export function PocketSheet({
               </ScrollView>
             </View>
           ) : (
-            <View style={{ flexShrink: 1, paddingBottom: footer ? 0 : closedBottom }} {...bodyPan.panHandlers}>
+            <View collapsable={false} style={{ flexShrink: 1, paddingBottom: footer ? 0 : closedBottom }} {...bodyPan.panHandlers}>
               {children}
             </View>
           )}
