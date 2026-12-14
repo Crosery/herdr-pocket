@@ -222,13 +222,19 @@ test("BUG-ASSISTANT-REALTIME-SCROLL-01: optimistic send deduplicates cleanly, cl
   assert.notEqual(sig1, sig2, "streaming text/steps growth must change thread signature even with identical items.length");
   assert.notEqual(sig2, sig3, "busyLabel phase transitions must change thread signature");
 
-  // AssistantView wires ResizeObserver, onScroll, jump-to-latest control, and draft/attachment-safe rollback
-  assert.match(assistantViewSrc, /ResizeObserver/);
+  // AssistantView wires ResizeObserver on BOTH column and scroll container (handles multiline composer & viewport shrink),
+  // respects user scroll-up during in-flight POST, and guards draft/attachment rollback.
+  assert.match(assistantViewSrc, /if \(col\) ro\.observe\(col\);\s*if \(el\) ro\.observe\(el\);/);
   assert.match(assistantViewSrc, /onScroll=\{handleThreadScroll\}/);
   assert.match(assistantViewSrc, /assistant-jump-latest/);
   assert.match(assistantViewSrc, /el\.scrollTop\s*=\s*items\.length\s*\|\|\s*busy\s*\?\s*el\.scrollHeight\s*:\s*0/);
   assert.match(assistantViewSrc, /composerEditSeqRef\.current === editSeqAfterClear/);
   assert.match(assistantViewSrc, /attachmentsRef\.current\.length === 0/);
+  assert.doesNotMatch(
+    assistantViewSrc,
+    /await sendToAssistant\(t\);[\s\S]{0,180}scrollToLatest/,
+    "post-await send completion must not yank user back to bottom if they scrolled up while waiting",
+  );
 
   // 2) Optimistic user send + full concurrency/race matrix (WS/HTTP dedup, baseline IDs, real busy preservation, server switch, delayed GET, clear fence, unconfigured relay)
   const prevServer = settingsStore.get().server;

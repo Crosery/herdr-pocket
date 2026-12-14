@@ -520,18 +520,29 @@ export function AssistantView({
     }
   }, [threadSig, items.length, busy]);
 
-  // Re-pin smoothly when streaming markdown, tool chains, or images grow column height asynchronously.
+  // Re-pin smoothly when streaming markdown, tool chains, images, composer growth, or window resize change layout.
   useEffect(() => {
+    const el = listRef.current;
     const col = columnRef.current;
-    if (!col || typeof ResizeObserver === "undefined") return;
+    if ((!el && !col) || typeof ResizeObserver === "undefined") return;
     const ro = new ResizeObserver(() => {
-      const el = listRef.current;
-      if (!el || !pinnedToBottomRef.current) return;
-      if (items.length > 0 || busy) {
-        el.scrollTop = el.scrollHeight;
+      const scroller = listRef.current;
+      if (!scroller) return;
+      if (items.length === 0 && !busy) return;
+      if (pinnedToBottomRef.current) {
+        scroller.scrollTop = scroller.scrollHeight;
+      } else {
+        const nearBottom = isNearScrollBottom({
+          scrollTop: scroller.scrollTop,
+          clientHeight: scroller.clientHeight,
+          scrollHeight: scroller.scrollHeight,
+        });
+        pinnedToBottomRef.current = nearBottom;
+        setShowJumpToLatest(!nearBottom);
       }
     });
-    ro.observe(col);
+    if (col) ro.observe(col);
+    if (el) ro.observe(el);
     return () => ro.disconnect();
   }, [items.length, busy]);
 
@@ -628,7 +639,6 @@ export function AssistantView({
         await sendToAssistant(t);
       }
       if (activeAttachments.length > 0) revokeAttachmentPreviews(activeAttachments);
-      requestAnimationFrame(() => scrollToLatest(false));
     } catch (e) {
       const sameServer = settingsStore.get().server === sendServer;
       const composerUntouched =
