@@ -275,8 +275,8 @@ describe("B-319-MOB-02: Semantic agent status colors across all 12 themes (light
         assert.equal(workingStyle.bg, pal.skyContainer);
 
         const doneStyle = resolveMobileAgentStatusStyle("done", pal);
-        assert.equal(doneStyle.dot, pal.mint);
-        assert.equal(doneStyle.bg, pal.mintContainer);
+        assert.equal(doneStyle.dot, pal.muted);
+        assert.equal(doneStyle.bg, pal.idleContainer);
 
         const idleStyle = resolveMobileAgentStatusStyle("idle", pal);
         assert.equal(idleStyle.dot, pal.idle);

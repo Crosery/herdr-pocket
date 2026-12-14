@@ -160,6 +160,7 @@ function MainDetail({ agent, initialTab }: { agent: Agent; initialTab?: Tab }) {
   // Narrow primitive selectors so unrelated agent heartbeats NEVER re-render MainDetail/ChatView/Composer.
   const v3HostName = useLive((s) => s.devices[agent.deviceId]?.name ?? agent.deviceId);
   const switcherCount = useLive((s) => (mobileUiV3 ? countSwitcherAgents(s.agents, agent.key) : 0));
+  const switcherAgents = useMemo(() => ({ length: switcherCount }), [switcherCount]);
   const chatAllowed = canUseMobileChatUi(agent as Agent & { exitedToShell?: boolean });
   const [tab, setTab] = useState<Tab>(
     !chatAllowed ? (initialTab && initialTab !== "chat" ? initialTab : "terminal") : (initialTab ?? "chat"),
@@ -346,7 +347,7 @@ function MainDetail({ agent, initialTab }: { agent: Agent; initialTab?: Tab }) {
             </Pressable>
             <Pressable
               accessibilityRole="button"
-              accessibilityLabel={`切换 Agent（共 ${switcherCount} 个）`}
+              accessibilityLabel={`切换 Agent（共 ${switcherAgents.length} 个）`}
               onPress={() => setV3SwitcherOpen(true)}
               style={({ pressed }) => ({
                 height: 36,
