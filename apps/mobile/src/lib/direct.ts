@@ -4,7 +4,20 @@
  * a one-use direct.offer key and DirectCipher. WebRTC uses relay-authenticated SDP and DTLS.
  */
 import { chacha20poly1305 } from "@noble/ciphers/chacha.js";
-import { DIRECT_FROM_PHONE, DIRECT_PATH, DirectCipher, portalFrameAckBudgetMs, type DirectAead, type DirectOffer, type RpcError, type RpcMethod, type StreamKind, type TransportTraffic } from "@herdr-pocket/protocol";
+import {
+  DIRECT_FROM_PHONE,
+  DIRECT_PATH,
+  DirectCipher,
+  decodeBinaryPortalStreamFrame,
+  portalFrameAckBudgetMs,
+  utf8Decode,
+  type DirectAead,
+  type DirectOffer,
+  type RpcError,
+  type RpcMethod,
+  type StreamKind,
+  type TransportTraffic,
+} from "@herdr-pocket/protocol";
 
 import type { MobileRtc } from "./mobileRtc";
 
@@ -176,16 +189,40 @@ export class DirectLink {
           : ArrayBuffer.isView(ev.data)
             ? new Uint8Array(ev.data.buffer, ev.data.byteOffset, ev.data.byteLength)
             : new Uint8Array(ev.data as ArrayBuffer);
-      let text: string | null;
+      let plain: Uint8Array | null;
       try {
-        text = this.cipher.open(bytes);
+        plain = this.cipher.openBytes(bytes);
       } catch {
         return this.close();
       }
-      if (text === null) return this.close();
+      if (plain === null) return this.close();
+      if (
+        plain.byteLength >= 4 &&
+        plain[0] === 0x50 &&
+        plain[1] === 0x4b &&
+        plain[2] === 0x46 &&
+        plain[3] === 0x31
+      ) {
+        const decoded = decodeBinaryPortalStreamFrame(plain);
+        if (decoded && decoded.bytes.byteLength > 0) {
+          this.onFrame({
+            type: "stream_event",
+            id: decoded.id,
+            event: {
+              ...decoded.meta,
+              kind: "portal_frame",
+              data: "",
+              rawBytes: decoded.bytes,
+              byteLength: decoded.bytes.byteLength,
+              transport: this.kind,
+            },
+          });
+          return;
+        }
+      }
       let f: Frame;
       try {
-        const parsed = JSON.parse(text) as unknown;
+        const parsed = JSON.parse(utf8Decode(plain)) as unknown;
         if (!parsed || typeof parsed !== "object") return;
         f = parsed as Frame;
       } catch {
@@ -488,7 +525,7 @@ export class DirectLink {
   }
 
   subscribe(id: string, stream: StreamKind, params: unknown): boolean {
-    if (this.rtc && stream === "portal" && params && typeof params === "object") {
+    if (stream === "portal" && params && typeof params === "object") {
       params = { ...params, binaryFrames: true };
     }
     if (this.rtc) {
