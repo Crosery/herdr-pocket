@@ -1934,6 +1934,12 @@ export class UnifloAdapter {
     }
   }
 
+  /** `uniflo --version` describes the file, not the daemon already serving this socket. */
+  async runningVersion(): Promise<string | undefined> {
+    const health = await this.get("/v1/health").catch(() => undefined);
+    return health?.ok === true && typeof health.version === "string" ? health.version.trim() || undefined : undefined;
+  }
+
   start(onChange: () => void, onLiveToolCall?: (sessionKey: string, ev: ConvEvent) => void): void {
     this.asyncTranscriptMeta = true;
     this.onChange = onChange;

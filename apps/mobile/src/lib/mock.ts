@@ -3,6 +3,7 @@
  * Lets the whole UI be demoed without a relay or a computer.
  */
 import {
+  createDemoToolUpdates,
   livePeer,
   matchesSwitchTarget,
   OMP_MODEL_ROLES,
@@ -35,8 +36,6 @@ import {
   type HostPortalCapabilities,
   type HostQuotasResult,
   type HostSubscriptionAccount,
-  type HostToolId,
-  type HostTools,
   type JoinRequest,
   type Notice,
   type PairCode,
@@ -49,12 +48,11 @@ import {
   type PortalStreamEvent,
   type RemoteWindowInfo,
   type RpcMethod,
+  type RpcParams,
   type StreamKind,
   type SubSession,
   type TerminalRowsEvent,
   type TerminalStreamParams,
-  type ToolUpdateItemResult,
-  type ToolUpdateJobSnapshot,
 } from "@herdr-pocket/protocol";
 import { useLive, useSettings } from "./store";
 import { isWide } from "./ansi";
@@ -849,7 +847,7 @@ export function mockLink(): Link {
   }, 350);
   // Gentle liveliness: the working agent's turn ticks. The perf demo sends every agent anew, as a relay snapshot does.
   const perf = perfDemo();
-  const demoToolsByHost: Record<string, HostTools> = {
+  const demoToolUpdates = createDemoToolUpdates({
     [HOST_A]: {
       app: "0.9.4",
       herdr: "0.6.2",
@@ -862,9 +860,8 @@ export function mockLink(): Link {
       uniflo: "1.2.1",
       latest: { hc: "0.7.0", uniflo: "1.3.0", hostd: "0.2.25", checkedAt: now() - 12 * MIN },
     },
-  };
+  });
   const modelRoles = new Map<string, Record<string, string>>();
-  const demoToolJobs: Record<string, ToolUpdateJobSnapshot> = {};
   const firstMacAgent = agents.find((a) => a.deviceId === HOST_A);
   const demoPortals: PortalItem[] = [
     ...(firstMacAgent
@@ -925,10 +922,6 @@ export function mockLink(): Link {
           hasCdpBrowser: true,
           directPort: null,
         };
-  const ensureHostTools = (hostId: string): HostTools => {
-    const cur = (demoToolsByHost[hostId] ??= { hc: "0.7.0", uniflo: "1.3.0", latest: { hc: "0.7.0", uniflo: "1.3.0", hostd: "0.2.25", checkedAt: now() } });
-    return { ...cur, latest: cur.latest ? { ...cur.latest } : undefined };
-  };
   const tick = setInterval(() => {
     agents = agents.map((a) => (a.status === "working" ? { ...a, updatedAt: now() } : perf ? { ...a } : a));
     publish();
@@ -1012,7 +1005,7 @@ export function mockLink(): Link {
             platform: d?.platform ?? "darwin",
             sources: d?.sources ?? ["hc"],
             version: d?.version ?? "0.2.25",
-            tools: ensureHostTools(_to),
+            tools: demoToolUpdates.inventory(_to),
             files: true,
             portal: capsForHost(_to),
           };
@@ -1425,55 +1418,19 @@ export function mockLink(): Link {
           }
           return { ports: hit.listeningPorts ?? [] };
         }
-        case "tools.check": {
-          const t = ensureHostTools(_to);
-          t.latest = {
-            ...(t.latest ?? {}),
-            ...(t.hc ? { hc: t.latest?.hc ?? t.hc } : {}),
-            ...(t.herdr ? { herdr: t.latest?.herdr ?? t.herdr } : {}),
-            ...(t.app ? { app: t.latest?.app ?? t.app } : {}),
-            ...(t.uniflo ? { uniflo: t.latest?.uniflo ?? t.uniflo } : {}),
-            hostd: "0.2.25",
-            checkedAt: now(),
-          };
-          demoToolsByHost[_to] = t;
-          return { tools: ensureHostTools(_to), hostVersion: "0.2.25" };
-        }
+        case "tools.check":
+          return demoToolUpdates.check(_to, devices.find((d) => d.id === _to)?.version ?? "0.2.25");
         case "tools.update": {
-          const raw = (params ?? {}) as { targets?: HostToolId[] };
-          const tools = demoToolsByHost[_to] ?? ensureHostTools(_to);
-          const valid: HostToolId[] = ["hc", "herdr", "app", "uniflo", "hostd"];
-          const targets = Array.isArray(raw.targets) && raw.targets.length
-            ? raw.targets.filter((x): x is HostToolId => valid.includes(x))
-            : (valid.filter((id) => id !== "hostd" && Boolean(tools[id])) as HostToolId[]);
-          const completed: ToolUpdateItemResult[] = targets.map((id) => {
-            if (id === "hostd") {
-              return { id, ok: true, status: "up_to_date", fromVersion: "0.2.25", toVersion: "0.2.25", message: "Pocket 守护进程已是最新 0.2.25" };
-            }
-            const cur = tools[id];
-            const nxt = tools.latest?.[id] ?? cur;
-            if (cur && nxt && cur !== nxt) {
-              tools[id] = nxt;
-              return { id, ok: true, status: "updated", fromVersion: cur, toVersion: nxt, message: `已更新到 ${nxt}` };
-            }
-            return { id, ok: true, status: "up_to_date", fromVersion: cur, toVersion: nxt ?? cur, message: `${id} 已是最新版本` };
-          });
-          demoToolsByHost[_to] = tools;
-          const job: ToolUpdateJobSnapshot = {
-            jobId: `tu-m-${now().toString(36)}`,
-            running: false,
-            targets,
-            completed,
-            tools: ensureHostTools(_to),
-            hostVersion: "0.2.25",
-            startedAt: now(),
-            finishedAt: now(),
-          };
-          demoToolJobs[_to] = job;
-          return job;
+          const device = devices.find((d) => d.id === _to);
+          const { snapshot, version } = demoToolUpdates.update(_to, device?.version ?? "0.2.25", params as RpcParams<"tools.update">);
+          if (device && device.version !== version) {
+            devices = devices.map((d) => d === device ? { ...d, version } : d);
+            publish();
+          }
+          return snapshot;
         }
         case "tools.updateStatus":
-          return demoToolJobs[_to] ?? null;
+          return demoToolUpdates.status(_to, params as RpcParams<"tools.updateStatus">);
         case "webrtc.offer":
           throw new Error("演示模式不支持 WebRTC 直连");
         case "files.list": {

@@ -1301,6 +1301,10 @@ export class AiBrowserEngine {
     if (logBuffer !== undefined) this.logBuffer = logBuffer;
   }
 
+  hasOpenSpaces(): boolean {
+    return this.spaces.size > 0;
+  }
+
   hasLogger(): boolean {
     return Boolean(this.logFn || this.logBuffer || this.hooks.onLog);
   }

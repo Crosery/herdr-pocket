@@ -964,7 +964,7 @@ export class HcAdapter extends EventEmitter {
    * the subscribed one answers nothing else. Refreshes `version` (after an `hc update`).
    * Undefined when the core does not answer within `timeoutMs`.
    */
-  hello(timeoutMs = 4000): Promise<{ version?: string; generation?: number } | undefined> {
+  hello(timeoutMs = 4000, { refreshVersion = true } = {}): Promise<{ version?: string; generation?: number } | undefined> {
     return new Promise((resolve) => {
       let child: ChildProcess;
       try {
@@ -993,7 +993,7 @@ export class HcAdapter extends EventEmitter {
           if (!msg || typeof msg !== "object" || msg.id !== 0) return;
           const r = msg.result ?? {};
           const version = typeof r.version === "string" ? r.version : undefined;
-          if (version) this.version = version;
+          if (version && refreshVersion) this.version = version;
           done({ version, generation: typeof r.generation === "number" ? r.generation : undefined });
         }),
       );

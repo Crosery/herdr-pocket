@@ -1,0 +1,297 @@
+// Guarded fleet installs must not run `hc update` or `uniflo update`: both can restart
+// the user's daemon. Stage a verified binary on the destination volume for its next start.
+import { createHash, randomUUID } from "node:crypto";
+import {
+  createReadStream,
+  existsSync,
+  linkSync,
+  lstatSync,
+  readFileSync,
+  realpathSync,
+  renameSync,
+  rmSync,
+  statSync,
+  writeFileSync,
+} from "node:fs";
+import { chmod, mkdtemp, rm } from "node:fs/promises";
+import { homedir } from "node:os";
+import { basename, dirname, isAbsolute, join } from "node:path";
+import { pipeline } from "node:stream/promises";
+import { compareVersions, isReleaseEligibleForChannel, type ToolUpdateItemResult } from "@herdr-pocket/protocol";
+import { extractTarGz, isValidReleaseVersion, sourcesFor, sumFor } from "@herdr-pocket/update";
+import type { ToolUpdateDeps } from "./toolUpdate.ts";
+import { releasesUrl, UNIFLO_CHECK_MS, UPSTREAM_REQUEST_MS } from "./upstream.ts";
+
+const VERSION_TIMEOUT_MS = 6_000;
+const INSTALL_TIMEOUT_MS = 60_000;
+const UNIFLO_RELEASES = "https://github.com/Crosery/uniflo/releases";
+const BUNDLE_EXECUTABLE = "Contents/MacOS/herdr-core";
+const HERDR_BUNDLE = "Herdr Core.app";
+export type StageId = "hc" | "uniflo";
+type Run = NonNullable<ToolUpdateDeps["runCmd"]>;
+interface Options {
+  deps: ToolUpdateDeps;
+  id: StageId;
+  bin: string;
+  run: Run;
+  fetchText: NonNullable<ToolUpdateDeps["fetchText"]>;
+  canCommit: () => boolean;
+}
+export function secureUrl(url: string): string {
+  const u = new URL(url);
+  if (u.protocol !== "https:" || u.username || u.password) throw new Error("只支持 HTTPS 更新源");
+  return u.href;
+}
+export async function downloadVerified(deps: ToolUpdateDeps, url: string, file: string, digest: string) {
+  if (!/^[a-f0-9]{64}$/i.test(digest)) throw new Error("更新包缺少 SHA-256 校验");
+  const download = deps.download ?? (await import("./computerUseRuntime.ts")).downloadWithResilience;
+  await download({
+    mirrors: sourcesFor(secureUrl(url)).filter((u) => u.startsWith("https://")),
+    destPath: file,
+    expectedSha256: digest,
+    requireChecksum: true,
+  });
+  const hash = createHash("sha256");
+  await pipeline(createReadStream(file), hash);
+  if (hash.digest("hex") !== digest.toLowerCase()) throw new Error("更新包 SHA-256 校验不匹配");
+}
+function identity(path: string): string {
+  const stat = statSync(path, { bigint: true });
+  if (!stat.isFile() || stat.nlink !== 1n) throw new Error("非常规安装或多重硬链接，请手动更新");
+  return [realpathSync(path), stat.dev, stat.ino, stat.size, stat.ctimeNs, stat.mtimeNs].join("|");
+}
+function installedVersion(raw: string | undefined): string {
+  return (
+    raw
+      ?.trim()
+      .replace(/^(hc|herdr-core|uniflo)\s+/i, "")
+      .replace(/^v/, "")
+      .split(/\s+/)[0] ?? ""
+  );
+}
+async function binaryVersion(run: Run, bin: string, id: StageId): Promise<string> {
+  const r = await run(bin, ["--version"], VERSION_TIMEOUT_MS);
+  const version = installedVersion(r.stdout);
+  if (r.code !== 0 || !r.stdout.trim().startsWith(`${id} `) || !isValidReleaseVersion(version))
+    throw new Error(`${id} 无法确认磁盘版本`);
+  return version;
+}
+export async function verifySignature(run: Run, current: string, candidate: string, core = true) {
+  // Match the current signed application's requirement without embedding signing IDs.
+  const read = await run("/usr/bin/codesign", ["-d", "-r-", current], VERSION_TIMEOUT_MS);
+  const requirement = /^designated => (.+)$/m.exec(`${read.stderr}\n${read.stdout}`)?.[1];
+  if (
+    read.code !== 0 ||
+    !requirement?.includes(core ? 'identifier "dev.herdr.core"' : 'identifier "') ||
+    !requirement.includes("anchor apple")
+  )
+    throw new Error("无法确认原程序签名");
+  const valid = await run(
+    "/usr/bin/codesign",
+    ["--verify", "--strict", "-R", `=${requirement}`, candidate],
+    VERSION_TIMEOUT_MS,
+  );
+  if (valid.code !== 0) throw new Error("候选程序签名不匹配");
+}
+function unifloRecord(env: NodeJS.ProcessEnv, home: string, platform: NodeJS.Platform) {
+  const base = env.UNIFLO_HOME || home;
+  const dir =
+    platform === "darwin"
+      ? join(base, "Library/Application Support")
+      : platform === "win32"
+      ? env.APPDATA || join(base, "AppData/Roaming")
+      : env.XDG_CONFIG_HOME || join(base, ".config");
+  return join(env.UNIFLO_CONFIG_DIR || join(dir, "uniflo"), "install.json");
+}
+function updateRecord(file: string, source: string, version: string, target: string) {
+  const temp = `${file}.${randomUUID()}`;
+  try {
+    if (readFileSync(file, "utf8") !== source) throw new Error("uniflo 安装记录已变化");
+    writeFileSync(temp, JSON.stringify({ ...JSON.parse(source), version, target }, null, 2) + "\n", {
+      mode: 0o600,
+      flag: "wx",
+    });
+    renameSync(temp, file);
+  } finally {
+    rmSync(temp, { force: true });
+  }
+}
+
+export async function stageTool({ deps, id, bin, run, fetchText, canCommit }: Options): Promise<ToolUpdateItemResult> {
+  const env = deps.env ?? process.env,
+    home = deps.home ?? homedir();
+  const platform = deps.platform ?? process.platform,
+    arch = deps.arch ?? process.arch;
+  const cpu = arch === "arm64" ? "aarch64" : arch === "x64" ? "x86_64" : undefined;
+  if (
+    !cpu ||
+    !["linux", "darwin", "win32"].includes(platform) ||
+    (platform === "win32" && (arch !== "x64" || id === "hc"))
+  ) {
+    throw new Error(`该 ${platform}-${arch} 安装不支持安全暂存 ${id}，请在电脑上手动更新`);
+  }
+  if (!isAbsolute(bin) || !existsSync(bin)) throw new Error(`未确认 ${id} 安装位置`);
+  const dest = realpathSync(bin),
+    proof = identity(bin);
+  const installed = await binaryVersion(run, bin, id);
+  let fromVersion = installed;
+  let version: string, url: string, digest: string, member: string;
+  let record: { file: string; source: string; target: string } | undefined;
+  let bundle: { current: string; entry: string } | undefined;
+  if (id === "hc") {
+    const dir = env.HC_INSTALL_DIR || join(home, ".local/bin");
+    const entry = join(dir, "herdr-core");
+    if (realpathSync(entry) !== dest) throw new Error("hc 由其他安装器管理，请手动更新");
+    const app = join(home, ".local/share/herdr-core/current");
+    if (
+      platform === "darwin" &&
+      existsSync(join(app, BUNDLE_EXECUTABLE)) &&
+      realpathSync(join(app, BUNDLE_EXECUTABLE)) === dest
+    ) {
+      bundle = { current: app, entry };
+    } else if (join(realpathSync(dir), "herdr-core") !== dest || platform === "darwin") {
+      throw new Error("无法验证 hc 安装布局，已保持原状");
+    }
+    const hello = await deps.hc?.hello();
+    fromVersion = installedVersion(hello?.version);
+    if (!Number.isSafeInteger(hello?.generation) || !isValidReleaseVersion(fromVersion))
+      throw new Error("无法确认 hc 运行版本和协议代次");
+    const manifest = JSON.parse(
+      await fetchText(secureUrl(`${releasesUrl(env)}/core/latest.json`), UPSTREAM_REQUEST_MS),
+    );
+    if (manifest?.generation !== hello!.generation) throw new Error("hc 协议代次不匹配");
+    version = manifest?.version;
+    const item = manifest?.targets?.[`${platform === "darwin" ? "macos" : platform}-${cpu}`];
+    if (!item?.url) throw new Error("hc 缺少对应平台的更新包");
+    digest = item.sha256;
+    url = secureUrl(item.url);
+    member = bundle ? join(HERDR_BUNDLE, BUNDLE_EXECUTABLE) : "herdr-core";
+  } else {
+    const target =
+      cpu +
+      (platform === "darwin" ? "-apple-darwin" : platform === "linux" ? "-unknown-linux-musl" : "-pc-windows-msvc");
+    const file = unifloRecord(env, home, platform);
+    if (!existsSync(file) || !lstatSync(file).isFile())
+      throw new Error("uniflo 未登记独立安装包，请使用原包管理器更新");
+    const source = readFileSync(file, "utf8"),
+      metadata = JSON.parse(source);
+    if (
+      metadata?.method !== "binary" ||
+      (metadata.target && metadata.target !== target) ||
+      typeof metadata.path !== "string" ||
+      !isAbsolute(metadata.path) ||
+      realpathSync(metadata.path) !== dest ||
+      basename(dest) !== (platform === "win32" ? "uniflo.exe" : "uniflo")
+    )
+      throw new Error("uniflo 安装记录不匹配，请使用原包管理器更新");
+    const live = installedVersion(deps.getTools().uniflo);
+    if (isValidReleaseVersion(live)) fromVersion = live;
+    const advertised = deps.getTools().latest?.uniflo;
+    if (advertised === installed && compareVersions(installed, fromVersion) > 0 && metadata.version === installed) {
+      return {
+        id,
+        ok: true,
+        status: "staged",
+        fromVersion,
+        toVersion: installed,
+        message: `${id} ${installed} 已暂存，下次启动生效`,
+      };
+    }
+    const r = await run(bin, ["update", "--check", "--json"], UNIFLO_CHECK_MS);
+    const report = JSON.parse(r.stdout);
+    if ((r.code !== 0 && r.code !== 10) || report?.error || report?.current !== installed || report.method !== "binary")
+      throw new Error("uniflo 无法确认更新目标");
+    version = report.latest;
+    if (!isValidReleaseVersion(version)) throw new Error("uniflo 版本无效");
+    const prefix = `uniflo-${version}-${target}`;
+    const archive = prefix + (platform === "win32" ? ".zip" : ".tar.gz");
+    const base = `${(env.UNIFLO_RELEASE_BASE_URL || UNIFLO_RELEASES).replace(/\/+$/, "")}/download/v${version}`;
+    digest = sumFor(await fetchText(secureUrl(`${base}/SHA256SUMS`), UPSTREAM_REQUEST_MS), archive) ?? "";
+    url = secureUrl(`${base}/${archive}`);
+    member = `${prefix}/${basename(dest)}`;
+    record = { file, source, target };
+  }
+  if (!isValidReleaseVersion(version) || !isReleaseEligibleForChannel(version, deps.channel?.() ?? "stable"))
+    throw new Error(`${id} 更新版本不符合当前通道`);
+  if (!/^[a-f0-9]{64}$/i.test(digest)) throw new Error("更新包缺少 SHA-256 校验");
+  if (compareVersions(installed, version) >= 0 || compareVersions(fromVersion, version) >= 0) {
+    const staged = compareVersions(installed, fromVersion) > 0;
+    return {
+      id,
+      ok: true,
+      status: staged ? "staged" : "up_to_date",
+      fromVersion,
+      toVersion: installed,
+      message: staged ? `${id} ${installed} 已暂存，下次启动生效` : `${id} 已是最新 ${fromVersion}`,
+    };
+  }
+  const workspace = await mkdtemp(join(bundle ? dirname(bundle.current) : dirname(dest), ".pocket-stage-"));
+  try {
+    const file = join(workspace, platform === "win32" ? "tool.zip" : "tool.tar.gz");
+    await downloadVerified(deps, url, file, digest);
+    const destDir = join(workspace, "out");
+    if (platform === "win32") {
+      const { mkdir } = await import("node:fs/promises");
+      await mkdir(destDir);
+      const tar = join(env.SystemRoot || "C:\\Windows", "System32", "tar.exe");
+      const unpack = await run(tar, ["-xf", file, "-C", destDir, member], INSTALL_TIMEOUT_MS);
+      if (unpack.code !== 0) throw new Error("解压更新包失败");
+    } else extractTarGz(file, destDir);
+    const staged = join(destDir, member);
+    if (!lstatSync(staged).isFile() || realpathSync(staged) !== join(realpathSync(destDir), member))
+      throw new Error("安装包不包含预期的可执行文件");
+    if (bundle) await verifySignature(run, bundle.current, join(destDir, HERDR_BUNDLE));
+    else if (platform !== "win32") await chmod(staged, 0o755);
+    if ((await binaryVersion(run, staged, id)) !== version) throw new Error("候选程序版本与清单不符");
+    if (!canCommit() || identity(bin) !== proof) throw new Error("更新策略或安装文件已变化，取消替换");
+    if (bundle) {
+      const result = await run(staged, ["--hc-install-bundle", staged, bundle.entry], INSTALL_TIMEOUT_MS);
+      if (result.code !== 0 || (await binaryVersion(run, bin, id)) !== version)
+        throw new Error("hc 整包安装未通过版本回读");
+    } else {
+      // A hard link keeps the previous inode for rollback and any children still executing it.
+      const backup = join(workspace, "original");
+      const original = statSync(dest, { bigint: true });
+      linkSync(dest, backup);
+      const saved = statSync(backup, { bigint: true });
+      const fresh = statSync(bin, { bigint: true });
+      if (
+        !canCommit() ||
+        original.ino !== saved.ino ||
+        original.dev !== saved.dev ||
+        fresh.ino !== saved.ino ||
+        fresh.dev !== saved.dev ||
+        realpathSync(bin) !== dest
+      )
+        throw new Error("程序已被其他安装器替换");
+      const replacement = statSync(staged, { bigint: true });
+      renameSync(staged, dest);
+      try {
+        if ((await binaryVersion(run, bin, id)) !== version) throw new Error("安装后版本回读失败");
+        const current = statSync(bin, { bigint: true });
+        if (
+          !canCommit() ||
+          current.ino !== replacement.ino ||
+          current.dev !== replacement.dev ||
+          realpathSync(bin) !== dest
+        )
+          throw new Error("回读期间安装或更新策略已变化");
+        if (record) updateRecord(record.file, record.source, version, record.target);
+      } catch (error) {
+        const live = statSync(dest, { bigint: true });
+        if (live.ino === replacement.ino && live.dev === replacement.dev) renameSync(backup, dest);
+        throw error;
+      }
+    }
+    return {
+      id,
+      ok: true,
+      status: "staged",
+      fromVersion,
+      toVersion: version,
+      message: `${id} ${version} 已暂存，下次启动生效`,
+    };
+  } finally {
+    await rm(workspace, { force: true, recursive: true });
+  }
+}

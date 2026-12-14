@@ -1,18 +1,26 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { Modal, Pressable, ScrollView, View } from "react-native";
 import { Text } from "react-native-paper";
 import { useSafeAreaInsets } from "react-native-safe-area-context";
 import { MaterialCommunityIcons } from "@expo/vector-icons";
 import {
+  supportsGuardedUpdates,
   type Device,
   type HostToolId,
   type HostTools,
   type ToolUpdateJobSnapshot,
 } from "@herdr-pocket/protocol";
-import { call } from "../lib/relay";
+import { call, currentLinkLifetime } from "../lib/relay";
 import { friendlyError } from "../lib/session";
 import { relTime } from "../lib/format";
-import { DISPLAY_TOOLS, computeHostToolUpdates, newerToolVersion, pickNewerVersion } from "../lib/hostTools";
+import {
+  DISPLAY_TOOLS,
+  computeHostToolUpdates,
+  createHostToolSession,
+  newerToolVersion,
+  pendingToolMessage,
+  pickNewerVersion,
+} from "../lib/hostTools";
 import { useLive, useSettings } from "../lib/store";
 import { currentVersion } from "../lib/update";
 import { usePalette } from "../theme/theme";
@@ -38,7 +46,6 @@ export function HostToolsSheet({
   const p = usePalette();
   const insets = useSafeAreaInsets();
   const devices = useLive((s) => s.devices);
-  const updateReleaseVersion = useSettings((s) => s.updateRelease?.version);
   const hostList = useMemo(
     () =>
       Object.values(devices)
@@ -47,144 +54,8 @@ export function HostToolsSheet({
     [devices],
   );
   const [pickedId, setPickedId] = useState<string>("");
-  const activeHost = host ?? hostList.find((h) => h.id === pickedId) ?? hostList[0] ?? null;
-
-  const [tools, setTools] = useState<HostTools | null>(null);
-  const [hostVersion, setHostVersion] = useState<string>("");
-  const [loading, setLoading] = useState(false);
-  const [checking, setChecking] = useState(false);
-  const [error, setError] = useState<string | null>(null);
-  const [job, setJob] = useState<ToolUpdateJobSnapshot | null>(null);
-  const [note, setNote] = useState<string | null>(null);
-  const pollRef = useRef<ReturnType<typeof setInterval> | null>(null);
-
-  const stopPolling = useCallback(() => {
-    if (pollRef.current !== null) {
-      clearInterval(pollRef.current);
-      pollRef.current = null;
-    }
-  }, []);
-
-  useEffect(() => () => stopPolling(), [stopPolling]);
-
-  const loadHost = useCallback(
-    async (target: Device | null, activeCheck = false) => {
-      if (!target || !target.online) {
-        setTools(null);
-        setHostVersion(target?.version ?? "");
-        return;
-      }
-      if (activeCheck) setChecking(true);
-      else setLoading(true);
-      setError(null);
-      try {
-        if (activeCheck) {
-          try {
-            const res = await call(target.id, "tools.check", {}, 15_000);
-            setTools(res.tools ?? {});
-            setHostVersion(res.hostVersion ?? target.version ?? "");
-            return;
-          } catch {
-            // Fall back to host.info on older daemons.
-          }
-        }
-        const info = await call(target.id, "host.info", {}, 8_000);
-        setTools(info.tools ?? {});
-        setHostVersion(info.version ?? target.version ?? "");
-      } catch (e) {
-        setError(friendlyError(e));
-      } finally {
-        setLoading(false);
-        setChecking(false);
-      }
-    },
-    [],
-  );
-
-  useEffect(() => {
-    if (!visible) {
-      stopPolling();
-      return;
-    }
-    setJob(null);
-    setNote(null);
-    void loadHost(activeHost, false);
-  }, [activeHost?.id, activeHost?.online, loadHost, stopPolling, visible]);
-
-  const finishJob = useCallback(
-    (snap: ToolUpdateJobSnapshot) => {
-      stopPolling();
-      setJob(snap);
-      if (snap.tools) setTools(snap.tools);
-      if (snap.hostVersion) setHostVersion(snap.hostVersion);
-      const failed = snap.completed.filter((c) => !c.ok);
-      const updated = snap.completed.filter((c) => c.ok && (c.status === "updated" || c.status === "restarting"));
-      if (failed.length > 0) {
-        setNote(failed.map((f) => `${f.id}: ${f.message}`).join("；"));
-      } else if (updated.length > 0) {
-        setNote(updated.map((u) => `${u.id}: ${u.message}`).join("；"));
-      } else {
-        setNote("所有选定组件已是最新版本");
-      }
-      void loadHost(activeHost, false);
-    },
-    [activeHost, loadHost, stopPolling],
-  );
-
-  const runUpdate = useCallback(
-    async (targets: HostToolId[]) => {
-      if (!activeHost || !activeHost.online || job?.running) return;
-      stopPolling();
-      setError(null);
-      setNote(null);
-      setJob({
-        jobId: "pending",
-        running: true,
-        targets,
-        completed: [],
-        current: targets[0],
-        tools: tools ?? {},
-        hostVersion: hostVersion || activeHost.version || "",
-        startedAt: Date.now(),
-      });
-      try {
-        const snap = await call(activeHost.id, "tools.update", { targets, waitMs: 4000 }, 20_000);
-        setJob(snap);
-        if (!snap.running) {
-          finishJob(snap);
-          return;
-        }
-        pollRef.current = setInterval(() => {
-          void call(activeHost.id, "tools.updateStatus", { jobId: snap.jobId }, 8_000)
-            .then((next) => {
-              if (!next) return;
-              setJob(next);
-              if (!next.running) finishJob(next);
-            })
-            .catch(() => {});
-        }, 1200);
-      } catch (e) {
-        stopPolling();
-        setJob(null);
-        setError(friendlyError(e));
-      }
-    },
-    [activeHost, finishJob, hostVersion, job?.running, stopPolling, tools],
-  );
-
-  const appVer = currentVersion();
-  const fallbackVersion = pickNewerVersion(
-    updateReleaseVersion,
-    appVer && appVer !== "0.0.0" ? appVer : null,
-  );
-  const installedTools = tools ? DISPLAY_TOOLS.filter((t) => tools[t.id]) : [];
-  const { hostdLatest, hostdUpdatable, updateTargets } = computeHostToolUpdates({
-    tools,
-    hostVersion,
-    fallbackVersion,
-  });
-  const isJobRunning = Boolean(job?.running);
-  const hostdResult = job?.completed.find((c) => c.id === "hostd");
+  const activeHost = host ? devices[host.id] ?? host : hostList.find((h) => h.id === pickedId) ?? hostList[0] ?? null;
+  const link = currentLinkLifetime();
 
   return (
     <Modal visible={visible} animationType="slide" presentationStyle="pageSheet" onRequestClose={onDismiss}>
@@ -258,128 +129,272 @@ export function HostToolsSheet({
             <Card style={{ padding: space.lg }}>
               <Text style={{ color: p.muted, fontSize: 14 }}>还没有已配对的电脑设备。</Text>
             </Card>
-          ) : !activeHost.online ? (
-            <Card style={{ padding: space.lg }}>
-              <Text style={{ color: p.muted, fontSize: 14 }}>{activeHost.name} 当前离线，电脑上线后可检查并更新组件。</Text>
-            </Card>
-          ) : (
-            <>
-              <View style={{ flexDirection: "row", flexWrap: "wrap", gap: space.sm }}>
-                <PocketButton
-                  size="sm"
-                  variant="ghost"
-                  icon="refresh"
-                  loading={checking}
-                  disabled={isJobRunning}
-                  onPress={() => void loadHost(activeHost, true)}
-                >
-                  检查更新
-                </PocketButton>
-                {updateTargets.length > 0 ? (
-                  <PocketButton
-                    size="sm"
-                    variant="primary"
-                    icon="update"
-                    loading={isJobRunning}
-                    onPress={() => void runUpdate(updateTargets)}
-                  >
-                    {`一键更新 (${updateTargets.length})`}
-                  </PocketButton>
-                ) : null}
-              </View>
-
-              {error ? (
-                <Card style={{ padding: space.md, backgroundColor: p.errorContainer }}>
-                  <Text style={{ color: p.error, fontSize: 13.5 }}>{error}</Text>
-                </Card>
-              ) : null}
-
-              {note ? (
-                <Card style={{ padding: space.md, backgroundColor: p.accentContainer }}>
-                  <Text style={{ color: p.accentText, fontSize: 13.5 }}>{note}</Text>
-                </Card>
-              ) : null}
-
-              {loading && !tools ? (
-                <View style={{ paddingVertical: space.xl, alignItems: "center", gap: space.sm }}>
-                  <PocketSpinner size={24} />
-                  <Text style={{ color: p.muted, fontSize: 13 }}>正在读取组件版本…</Text>
-                </View>
-              ) : (
-                <Card style={{ padding: space.md, gap: space.sm }}>
-                  <View style={{ flexDirection: "row", justifyContent: "space-between", alignItems: "center", paddingVertical: 6 }}>
-                    <View style={{ flex: 1, minWidth: 0, gap: 2 }}>
-                      <Text style={{ fontFamily: fonts.bodyBold, fontSize: 15, color: p.ink }}>hrp 后台服务 (hostd)</Text>
-                      <Text style={{ fontSize: 13, color: p.muted }}>
-                        当前 {hostVersion || "未知"}
-                        {hostdLatest ? ` · 最新 ${hostdLatest}` : ""}
-                      </Text>
-                      {hostdResult ? (
-                        <Text style={{ fontSize: 12, color: hostdResult.ok ? p.accentText : p.error }}>{hostdResult.message}</Text>
-                      ) : null}
-                    </View>
-                    <PocketButton
-                      size="sm"
-                      variant={hostdUpdatable ? "primary" : "soft"}
-                      loading={isJobRunning && job?.current === "hostd"}
-                      disabled={isJobRunning}
-                      onPress={() => void runUpdate(["hostd"])}
-                    >
-                      {hostdUpdatable ? "升级" : "检查/重装"}
-                    </PocketButton>
-                  </View>
-
-                  {installedTools.map((t) => {
-                    const ver = tools?.[t.id] ?? "";
-                    const newer = newerToolVersion(tools, t.id);
-                    const busyThis = isJobRunning && job?.current === t.id;
-                    const done = job?.completed.find((c) => c.id === t.id);
-                    return (
-                      <View
-                        key={t.id}
-                        style={{
-                          flexDirection: "row",
-                          justifyContent: "space-between",
-                          alignItems: "center",
-                          paddingTop: space.sm,
-                          borderTopWidth: 1,
-                          borderTopColor: p.divider,
-                          gap: space.sm,
-                        }}
-                      >
-                        <View style={{ flex: 1, minWidth: 0, gap: 2 }}>
-                          <Text style={{ fontFamily: fonts.bodyBold, fontSize: 15, color: p.ink }}>{t.label}</Text>
-                          <Text style={{ fontSize: 13, color: newer ? p.accentText : p.muted }}>
-                            {newer ? `${ver} → ${newer}` : ver}
-                          </Text>
-                          {done ? (
-                            <Text style={{ fontSize: 12, color: done.ok ? p.accentText : p.error }}>{done.message}</Text>
-                          ) : null}
-                        </View>
-                        <PocketButton
-                          size="sm"
-                          variant={newer ? "primary" : "ghost"}
-                          loading={busyThis}
-                          disabled={isJobRunning}
-                          onPress={() => void runUpdate([t.id])}
-                        >
-                          {newer ? `升级 ${newer}` : "检查/更新"}
-                        </PocketButton>
-                      </View>
-                    );
-                  })}
-
-                  {tools?.latest?.checkedAt ? (
-                    <Text style={{ fontSize: 11.5, color: p.faint, paddingTop: space.xs }}>
-                      上次检查：{relTime(tools.latest.checkedAt)}
-                    </Text>
-                  ) : null}
-                </Card>
-              )}
-            </>
-          )}
+          ) : visible ? (
+            <HostToolPanel
+              key={`${link.generation}/${activeHost.id}`}
+              activeHost={activeHost}
+              link={link.signal}
+              selectHost={host ? undefined : setPickedId}
+            />
+          ) : null}
         </ScrollView>
       </PageBackground>
     </Modal>
+  );
+}
+
+// A change of computer or viewer registration remounts this panel. Network blips preserve its job.
+function HostToolPanel({ activeHost, link, selectHost }: {
+  activeHost: Device;
+  link: AbortSignal;
+  selectHost?: (id: string) => void;
+}) {
+  const p = usePalette();
+  const { id: hostId, online } = activeHost;
+  const updateReleaseVersion = useSettings((s) => s.updateRelease?.version);
+  const [tools, setTools] = useState<HostTools | null>(null);
+  const [hostVersion, setHostVersion] = useState<string>("");
+  const [checking, setChecking] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+  const [job, setJob] = useState<ToolUpdateJobSnapshot | null>(null);
+  const [note, setNote] = useState<string | null>(null);
+  const [updateError, setUpdateError] = useState<string | null>(null);
+  const sessionRef = useRef<ReturnType<typeof createHostToolSession> | null>(null);
+
+  useLayoutEffect(() => {
+    const session = createHostToolSession(hostId, link, call);
+    sessionRef.current = session;
+    return () => {
+      session.close();
+      sessionRef.current = null;
+    };
+  }, [hostId, link]);
+
+  const loadHost = useCallback((refresh = false) => {
+    const session = sessionRef.current;
+    if (!session || session.closed || session.updating) return;
+    return session.load(refresh).then(
+      (info) => {
+        if (!info || session.closed) return;
+        setError(null);
+        setTools(info.tools);
+        setHostVersion(info.hostVersion);
+        setChecking(false);
+      },
+      (err) => {
+        if (session.closed) return;
+        setError(friendlyError(err));
+        setChecking(false);
+      },
+    );
+  }, []);
+
+  useEffect(() => {
+    if (online) void loadHost();
+  }, [online, loadHost]);
+
+  const refreshHost = () => {
+    setNote(null);
+    setUpdateError(null);
+    setChecking(true);
+    void loadHost(true);
+  };
+
+  const runUpdate = async (targets: HostToolId[], batch = false) => {
+    const session = sessionRef.current;
+    if (!online || !session || session.closed || session.updating) return;
+    // Hold the selected computer even if it goes offline and the list reorders during restart.
+    selectHost?.(hostId);
+    setError(null);
+    setUpdateError(null);
+    setNote(null);
+    setChecking(false);
+    const fromVersion = hostVersion || activeHost.version || "";
+    setJob({
+      jobId: "pending",
+      running: true,
+      targets,
+      completed: [],
+      current: targets[0],
+      tools: tools ?? {},
+      hostVersion: fromVersion,
+      startedAt: Date.now(),
+    });
+    const outcome = await session.update({
+      batch,
+      tools: tools ?? undefined,
+      targets,
+      fromVersion,
+      onProgress: (snap, restarting) => {
+        if (session.closed) return;
+        setJob({ ...snap, running: true, current: restarting ? "hostd" : snap.current });
+        if (restarting) setNote("正在等待后台重连并核验重启结果…");
+      },
+    });
+    if (!outcome || session.closed) return;
+    const { snapshot } = outcome;
+    // Only the final summary is authoritative. The last running snapshot may predate a rollback.
+    setJob(null);
+    if (outcome.status === "failed" || outcome.status === "unsupported") {
+      setNote(null);
+      setUpdateError(outcome.message);
+      void loadHost();
+      return;
+    }
+    if (snapshot) {
+      setTools(snapshot.tools);
+      setHostVersion(snapshot.hostVersion);
+    }
+    setNote(outcome.message);
+  };
+
+  const appVer = currentVersion();
+  const fallbackVersion = pickNewerVersion(
+    updateReleaseVersion,
+    appVer && appVer !== "0.0.0" ? appVer : null,
+  );
+  const installedTools = tools ? DISPLAY_TOOLS.filter((t) => tools[t.id]) : [];
+  const { hostdLatest, hostdUpdatable, updateTargets } = computeHostToolUpdates({
+    tools,
+    hostVersion,
+    fallbackVersion,
+  });
+  const isJobRunning = Boolean(job?.running);
+  const hostdResult = job?.completed.find((c) => c.id === "hostd" && c.status !== "restarting");
+  const hostdPending = pendingToolMessage(tools, "hostd");
+  const canBatch = supportsGuardedUpdates(tools);
+  const loading = !tools && !error;
+  const busy = isJobRunning || checking || loading;
+  const restarting = tools?.guard?.hostd?.status === "armed" || !!tools?.guard?.hostd?.rollbackPending;
+
+  return !online && !isJobRunning && !updateError ? (
+    <Card style={{ padding: space.lg }}>
+      <Text style={{ color: p.muted, fontSize: 14 }}>{activeHost.name} 当前离线，电脑上线后可检查并更新组件。</Text>
+    </Card>
+  ) : (
+    <>
+      <View style={{ flexDirection: "row", flexWrap: "wrap", gap: space.sm }}>
+        <PocketButton
+          size="sm"
+          variant="ghost"
+          icon="refresh"
+          loading={checking}
+          disabled={busy || !online}
+          onPress={refreshHost}
+        >
+          检查更新
+        </PocketButton>
+        {canBatch && updateTargets.length > 0 ? (
+          <PocketButton
+            size="sm"
+            variant="primary"
+            icon="update"
+            loading={isJobRunning}
+            disabled={busy || restarting || !online}
+            onPress={() => void runUpdate(updateTargets, true)}
+          >
+            {`一键更新 (${updateTargets.length})`}
+          </PocketButton>
+        ) : null}
+      </View>
+
+      {tools && !canBatch && updateTargets.length > 0 ? (
+        <Text style={{ color: p.muted, fontSize: 13 }}>此电脑暂不支持安全批量更新，可单独更新组件。</Text>
+      ) : null}
+
+      {updateError || error ? (
+        <Card style={{ padding: space.md, backgroundColor: p.errorContainer }}>
+          <Text style={{ color: p.error, fontSize: 13.5 }}>{updateError ?? error}</Text>
+        </Card>
+      ) : null}
+
+      {note ? (
+        <Card style={{ padding: space.md, backgroundColor: p.accentContainer }}>
+          <Text style={{ color: p.accentText, fontSize: 13.5 }}>{note}</Text>
+        </Card>
+      ) : null}
+
+      {loading ? (
+        <View style={{ paddingVertical: space.xl, alignItems: "center", gap: space.sm }}>
+          <PocketSpinner size={24} />
+          <Text style={{ color: p.muted, fontSize: 13 }}>正在读取组件版本…</Text>
+        </View>
+      ) : (
+        <Card style={{ padding: space.md, gap: space.sm }}>
+          <View style={{ flexDirection: "row", justifyContent: "space-between", alignItems: "center", paddingVertical: 6 }}>
+            <View style={{ flex: 1, minWidth: 0, gap: 2 }}>
+              <Text style={{ fontFamily: fonts.bodyBold, fontSize: 15, color: p.ink }}>hrp 后台服务 (hostd)</Text>
+              <Text style={{ fontSize: 13, color: p.muted }}>
+                当前 {hostVersion || "未知"}
+                {hostdLatest ? ` · 最新 ${hostdLatest}` : ""}
+              </Text>
+              {hostdPending || hostdResult ? (
+                <Text style={{ fontSize: 12, color: hostdResult?.status === "failed" ? p.error : p.accentText }}>
+                  {hostdPending ?? hostdResult?.message}
+                </Text>
+              ) : null}
+            </View>
+            <PocketButton
+              size="sm"
+              variant={hostdUpdatable ? "primary" : "soft"}
+              loading={isJobRunning && job?.current === "hostd"}
+              disabled={busy || !!hostdPending || !online}
+              onPress={() => void runUpdate(["hostd"])}
+            >
+              {hostdUpdatable ? "升级" : "检查/重装"}
+            </PocketButton>
+          </View>
+
+          {installedTools.map((t) => {
+            const ver = tools?.[t.id] ?? "";
+            const newer = newerToolVersion(tools, t.id);
+            const pending = pendingToolMessage(tools, t.id);
+            const busyThis = isJobRunning && job?.current === t.id;
+            const done = job?.completed.find((c) => c.id === t.id);
+            return (
+              <View
+                key={t.id}
+                style={{
+                  flexDirection: "row",
+                  justifyContent: "space-between",
+                  alignItems: "center",
+                  paddingTop: space.sm,
+                  borderTopWidth: 1,
+                  borderTopColor: p.divider,
+                  gap: space.sm,
+                }}
+              >
+                <View style={{ flex: 1, minWidth: 0, gap: 2 }}>
+                  <Text style={{ fontFamily: fonts.bodyBold, fontSize: 15, color: p.ink }}>{t.label}</Text>
+                  <Text style={{ fontSize: 13, color: newer ? p.accentText : p.muted }}>
+                    {newer ? `${ver} → ${newer}` : ver}
+                  </Text>
+                  {pending || done ? (
+                    <Text style={{ fontSize: 12, color: done?.status === "failed" ? p.error : p.accentText }}>
+                      {pending ?? done?.message}
+                    </Text>
+                  ) : null}
+                </View>
+                <PocketButton
+                  size="sm"
+                  variant={newer ? "primary" : "ghost"}
+                  loading={busyThis}
+                  disabled={busy || restarting || (!!pending && !newer) || !online}
+                  onPress={() => void runUpdate([t.id])}
+                >
+                  {newer ? `升级 ${newer}` : "检查/更新"}
+                </PocketButton>
+              </View>
+            );
+          })}
+
+          {tools?.latest?.checkedAt ? (
+            <Text style={{ fontSize: 11.5, color: p.faint, paddingTop: space.xs }}>
+              上次检查：{relTime(tools.latest.checkedAt)}
+            </Text>
+          ) : null}
+        </Card>
+      )}
+    </>
   );
 }

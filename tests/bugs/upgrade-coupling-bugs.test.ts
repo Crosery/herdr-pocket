@@ -123,6 +123,7 @@ const desktopRelayMod = await import("../../apps/desktop/src/lib/relay.ts");
 const desktopStoreMod = await import("../../apps/desktop/src/lib/store.ts");
 const desktopFontsMod = await import("../../apps/desktop/src/lib/fonts.ts");
 const desktopHostUpgradeMod = await import("../../apps/desktop/src/lib/hostUpgrade.ts");
+const desktopConfigMod = await import("../../apps/desktop/src/lib/config.ts");
 
 const tempDirs: string[] = [];
 function makeTempDir(prefix: string): string {
@@ -736,8 +737,14 @@ describe("Co-Upgrade & Release-Coupling Bug Reproductions (Failing-First TDD)", 
     const prevSettings = desktopStoreMod.settingsStore.get();
     const prevLive = desktopStoreMod.liveStore.get();
     const prevLocalId = desktopFontsMod.localHostIdStore.get();
+    const prevConfig = desktopConfigMod.clientConfigStore.get();
 
     const rpcSent: Array<{ to: string; method: string; params: any }> = [];
+    let currentVersion = "0.2.74";
+    let handoffSeq = 0;
+    let hostdReceipt:
+      | { id: string; fromVersion: string; toVersion: string; status: "healthy" }
+      | undefined;
     let relayWs: FakeDesktopRelayWs | null = null;
     let resolveWelcomed!: () => void;
     const welcomed = new Promise<void>((r) => {
@@ -806,14 +813,37 @@ describe("Co-Upgrade & Release-Coupling Bug Reproductions (Failing-First TDD)", 
           );
           return;
         }
-        if (msg.method === "tools.update") {
-          const targetVer = String((g.window as { __POCKET_APP_VERSION__?: string } | undefined)?.__POCKET_APP_VERSION__ ?? "0.2.76");
+        if (msg.method === "host.info") {
+          const version = currentVersion;
+          const guard = {
+            autoInstall: true,
+            staged: {},
+            deferred: [],
+            ...(hostdReceipt ? { hostd: { ...hostdReceipt } } : {}),
+          };
           queueMicrotask(() =>
             this.emit({
               type: "rpc_result",
               id: msg.id,
               result: {
+                version,
+                tools: { guard },
+              },
+            }),
+          );
+          return;
+        }
+        if (msg.method === "tools.update") {
+          const fromVersion = currentVersion;
+          const targetVer = String((g.window as { __POCKET_APP_VERSION__?: string } | undefined)?.__POCKET_APP_VERSION__ ?? "0.2.76");
+          const handoffId = `handoff-${++handoffSeq}`;
+          queueMicrotask(() => {
+            this.emit({
+              type: "rpc_result",
+              id: msg.id,
+              result: {
                 jobId: `job-${rpcSent.length}`,
+                handoffId,
                 running: false,
                 targets: msg.params?.targets ?? ["hostd"],
                 completed: [
@@ -821,18 +851,21 @@ describe("Co-Upgrade & Release-Coupling Bug Reproductions (Failing-First TDD)", 
                     id: "hostd",
                     ok: true,
                     status: "restarting",
-                    fromVersion: "0.2.74",
+                    handoffId,
+                    fromVersion,
                     toVersion: targetVer,
                     message: `restarting to ${targetVer}`,
                   },
                 ],
-                tools: {},
-                hostVersion: "0.2.74",
+                tools: { guard: { autoInstall: true, staged: {}, deferred: [] } },
+                hostVersion: fromVersion,
                 startedAt: Date.now(),
                 finishedAt: Date.now(),
               },
-            }),
-          );
+            });
+            currentVersion = targetVer;
+            hostdReceipt = { id: handoffId, fromVersion, toVersion: targetVer, status: "healthy" };
+          });
         }
       }
 
@@ -867,6 +900,20 @@ describe("Co-Upgrade & Release-Coupling Bug Reproductions (Failing-First TDD)", 
         token: "desktop-test-token",
         deviceId: "viewer-desktop",
         deviceName: "desktop-a",
+      });
+      desktopConfigMod.clientConfigStore.set({
+        ...prevConfig,
+        loaded: true,
+        error: null,
+        problems: [],
+        config: {
+          ...prevConfig.config,
+          update: {
+            ...prevConfig.config.update,
+            autoCheck: true,
+            autoInstall: true,
+          },
+        },
       });
 
       desktopRelayMod.startRelayLink("https://pocket.example.com", "desktop-test-token");
@@ -978,6 +1025,7 @@ describe("Co-Upgrade & Release-Coupling Bug Reproductions (Failing-First TDD)", 
       desktopHostUpgradeMod.dismissHostUpgrade("host-offline");
       desktopHostUpgradeMod.dismissHostUpgrade("host-current");
       desktopFontsMod.localHostIdStore.set(prevLocalId);
+      desktopConfigMod.clientConfigStore.set(prevConfig);
       desktopStoreMod.liveStore.set(prevLive);
       desktopStoreMod.settingsStore.set(prevSettings);
       globalThis.WebSocket = origWebSocket;

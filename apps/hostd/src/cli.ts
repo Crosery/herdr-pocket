@@ -1,5 +1,6 @@
 #!/usr/bin/env node
 import { createServer } from "node:net";
+import { setTimeout as delay } from "node:timers/promises";
 import { existsSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { hostname, platform, tmpdir } from "node:os";
 import { join, resolve } from "node:path";
@@ -8,7 +9,7 @@ import { parseArgs } from "node:util";
 import { WebSocket } from "ws";
 import { createInterface } from "node:readline/promises";
 import QRCode from "qrcode";
-import { DIRECT_LOCAL_BOOTSTRAP_FILE, compareVersions, parsePairInput, parsePairLink } from "@herdr-pocket/protocol";
+import { DIRECT_LOCAL_BOOTSTRAP_FILE, compareVersions, parsePairInput, parsePairLink, updateCheckDelays } from "@herdr-pocket/protocol";
 import type {
   Agent,
   Device,
@@ -1042,6 +1043,8 @@ async function runDaemon(argv: string[]): Promise<void> {
   const cfg = needConfig();
   const host = new Host({
     config: cfg,
+    // Spread release announcements across the same window as the initial background check.
+    waitForAutoUpgrade: () => delay(updateCheckDelays(readClientConfig().config.update.checkIntervalHours).firstMs, undefined, { ref: false }),
     directBootstrapPath: join(CONFIG_DIR, DIRECT_LOCAL_BOOTSTRAP_FILE),
     readOnly: values["read-only"],
     allow: values.allow?.split(",").map((s) => s.trim()).filter(Boolean),
@@ -1065,7 +1068,9 @@ async function runDaemon(argv: string[]): Promise<void> {
         }
         let res: unknown;
         try {
-          if (req.op === "state") {
+          if (req.op === "upgrade-health") {
+            res = await host.upgradeHealth();
+          } else if (req.op === "state") {
             const agents = host.stateAgents();
             res = {
               ok: true,
@@ -1157,8 +1162,8 @@ async function runDaemon(argv: string[]): Promise<void> {
     const latest = data && typeof data.latest === "string" ? data.latest : undefined;
     if (latest) host.recordRelayRelease(latest);
   }, "hrp update");
-  // Report only: newer hc / Herdr app / uniflo releases, a few minutes after start, then daily.
-  watchUpstream(() => host.checkUpstream());
+  // Report by default. Only this computer's explicit policy may schedule guarded installation.
+  watchUpstream(() => host.checkAndInstallUpstream());
   const shutdown = () => {
     setBrowserPluginLogger(null);
     getResidentAiBrowserEngine().setLogger(null);

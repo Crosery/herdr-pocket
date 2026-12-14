@@ -331,9 +331,10 @@ Who reads it: CLI = `herdr-pocket` commands, daemon = `herdr-pocket run`, app = 
 | `update.region` | `"auto"` | `auto`, `cn`, `global` | CLI, daemon, app | where downloads come from first, see [Regions and download sources](#regions-and-download-sources). `HERDR_POCKET_MIRROR=1` / `0` wins |
 | `update.preferredSource` | `"auto"` | `"auto"`, `"direct"`, or a mirror prefix | CLI, daemon, app | `"auto"`: recommend by time zone and pick the lowest-latency reachable source. `"direct"`: try GitHub directly first. Or pin a specific mirror prefix (falls back to others if unreachable) |
 | `update.autoCheck` | `true` | boolean | CLI, daemon, app | look for a new release now and then. `HERDR_POCKET_UPDATE_CHECK=0` wins |
+| `update.autoInstall` | `false` | boolean | daemon, app | opt this computer into guarded installation. Requires `update.autoCheck`. See [Guarded component updates](#guarded-component-updates) |
 | `update.checkIntervalHours` | `0.5` | 0.25–168 | daemon, app | hours between automatic checks (supports decimals such as `0.25` for 15 minutes and `0.5` for 30 minutes), ±10% at random |
 | `update.mirrors` | `[]` | up to 20 prefixes | CLI, daemon, app | your own GitHub mirrors, e.g. `https://mirror.example.com/`: https, ending in `/`, put in front of a `https://github.com/…` address (plain `http://` only for `localhost` / `127.0.0.1`). Raced first, before the built-in ones |
-| `update.checkTools` | `true` | boolean | daemon | once a day, look for newer hc, Herdr app and uniflo releases; report only, see [Updates of hc, the Herdr app and uniflo](#updates-of-hc-the-herdr-app-and-uniflo). Off as well when `update.autoCheck` is off |
+| `update.checkTools` | `true` | boolean | daemon | once a day, look for newer hc, Herdr app and uniflo releases. See [Updates of hc, the Herdr app and uniflo](#updates-of-hc-the-herdr-app-and-uniflo). Off as well when `update.autoCheck` is off |
 | `logging.level` | `"info"` | `debug`, `info`, `warn`, `error` | daemon, app | lowest level kept and uploaded. `debug` adds every file-view request |
 | `logging.upload` | `true` | boolean | daemon, app | send this device's log lines to the relay, where `herdr-pocket logs` reads them |
 | `logging.keepDays` | `7` | 1–90 | app | days of local log files the desktop app keeps |
@@ -398,13 +399,22 @@ Automatic checks run a few minutes after the daemon starts, then every `update.c
 
 ### Updates of hc, the Herdr app and uniflo
 
-The daemon also looks for newer releases of the programs it works with, a few minutes after it starts and then about once a day (both jittered). It only reports; it never installs anything:
+The daemon also looks for newer releases of the programs it works with, a few minutes after it starts and then about once a day (both jittered). By default it only reports available versions. The manual **Check for updates** action always checks without installing.
 
 - hc (herdr-core): `core/latest.json` on Herdr's release server, offered only when its `generation` is the one the running core speaks, as Herdr's own app does (`hc update` stays within a generation);
 - the Herdr app, only where it is installed (`/Applications/Herdr.app` or `~/Applications/Herdr.app` on macOS, `~/.local/share/herdr-app` on Linux, `%LOCALAPPDATA%\Programs\herdr-app` on Windows): `app/latest.json`;
 - uniflo: `uniflo update --check --json`, which asks crates.io itself (10 s).
 
 The release server is `HERDR_RELEASES_URL` if set (as for Herdr), else `https://releases.herdr.dev`; each request gets 4 s. Offline, the last answers stay. Each check is one `update` line in the log (`herdr-pocket logs --kind update`), and the answers are kept in the state folder (`upstream.json`). `herdr-pocket status` shows them, e.g. `upstream hc 0.1.21 → 0.1.22 可更新 · uniflo 0.2.8 (最新)`, or `未检查` before the first answer; phones and the desktop app get them in `host.info` (`tools.latest`). `update.checkTools: false`, `update.autoCheck: false` or `HERDR_POCKET_UPDATE_CHECK=0` turns it off.
+
+### Guarded component updates
+
+Each computer decides whether to install automatically. The default is off. Set `update.autoInstall` to `true` on a computer that should follow its selected release channel. The daemon requires `update.autoCheck` for automatic updates and also requires `update.checkTools` for hc, uniflo, Herdr Terminal and Herdr Desktop. `HERDR_POCKET_AUTO_UPGRADE=1` can opt in the daemon. Either `HERDR_POCKET_AUTO_UPGRADE=0` or `HERDR_POCKET_UPDATE_CHECK=0` disables automatic installs. Read-only hosts and invalid configurations cannot opt in.
+
+- A release notice or a scheduled Pocket release check can trigger an eligible managed hostd upgrade. The daily tool check can install eligible tool updates. Computers handle these triggers independently. The desktop viewer can also request an automatic update of its own hostd only after loading a valid local configuration with both `autoCheck` and `autoInstall` enabled and checking that the daemon reports `tools.guard.autoInstall: true`.
+- Explicit batch updates work even with automatic installation off. The desktop dispatcher waits for the first computer to finish successfully and then proceeds in groups of at most three. A failed group pauses subsequent computers. The phone's batch action applies to the selected computer. Both viewers skip batch writes to older hosts without `tools.guard`. Explicit single-component actions retain the manual update path.
+- Supported hc and standalone uniflo installations receive a verified, atomically replaced file for the next launch. The running process keeps its current version. `tools.guard.staged` reports the version on disk. Unsupported layouts such as Windows hc and package-manager installations of uniflo need a manual update with their original installer.
+- Busy Herdr Desktop and Terminal updates wait for idle. The host reports queued components in `tools.guard.deferred` and processes them before hostd. A managed hostd upgrade requires a verified service supervisor. An independent watcher checks the new process, version, local RPC and relay connection. On failure it restores the previous release and waits for active work to drain before a recovery restart. The viewer confirms success only with a matching healthy restart receipt and running version. It retries status reads without resubmitting the install.
 
 ## Sources
 

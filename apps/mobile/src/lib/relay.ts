@@ -1043,6 +1043,12 @@ const PONG_WAIT_MS = 9000;
 export const REVOKED_CLOSE_CODE = 4001;
 
 let current: Link | null = null;
+// A replacement pairing can reuse both the relay URL and device id. Network reconnects keep this link.
+let linkLifetime = new AbortController();
+let linkGeneration = 0;
+export function currentLinkLifetime() {
+  return { generation: linkGeneration, signal: linkLifetime.signal };
+}
 
 export function startLink(server: string, token: string) {
   stopLink();
@@ -1051,6 +1057,9 @@ export function startLink(server: string, token: string) {
 }
 
 export function stopLink() {
+  linkLifetime.abort();
+  linkLifetime = new AbortController();
+  linkGeneration++;
   current?.close();
   current = null;
   useLive.getState().reset();

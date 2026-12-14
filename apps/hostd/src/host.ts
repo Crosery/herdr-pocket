@@ -35,6 +35,7 @@ import {
   type AgentStatus,
   type ConvEvent,
   type HerdrDoc,
+  type HostToolId,
   type HostUsageResult,
   type HostUsageWindow,
   type LayoutSpace,
@@ -76,9 +77,10 @@ import { DirectServer, directAddrs, type DirectPeer } from "./direct.ts";
 import { WebRtcDirectServer } from "./webrtc.ts";
 import { PortalManager } from "./portal/index.ts";
 import { extractCommandFromTerminalScreenLine } from "./portal/shims.ts";
+import { blocksAutomaticUpgrade, readHostdHandoff, resumeRollback } from "./hostdWatchdog.ts";
 import { ToolUpdateManager, type ToolUpdateDeps } from "./toolUpdate.ts";
 import { UnifloAdapter, harnessId } from "./uniflo.ts";
-import { UnifloDaemonSupervisor } from "./unifloSupervisor.ts";
+import { parseLoopbackUnifloBind, UnifloDaemonSupervisor } from "./unifloSupervisor.ts";
 import { SessionHints, isFdSupportedHarness, type DarwinFdProbeTarget } from "./sessionhint.ts";
 import { ProcessStarts } from "./procstart.ts";
 import { AgentSessionRestorer } from "./sessionRestore.ts";
@@ -177,7 +179,7 @@ import {
 } from "./computerUsePlugin.ts";
 import { run } from "./util.ts";
 import { changedKeys, maybeSyncInstalledSkillForPluginKeys, skillSyncKeys } from "./configcmd.ts";
-import { stateDir, VERSION, clientConfigPath, findLayout, readClientConfig, setClientConfigValue, type LoadedClientConfig } from "@herdr-pocket/update";
+import { APP_ROOT, stateDir, VERSION, clientConfigPath, findLayout, readClientConfig, setClientConfigValue, type LoadedClientConfig } from "@herdr-pocket/update";
 import { compareVersions, effectiveUpdateChannel, getConfigValue, isReleaseEligibleForChannel, type ClientConfig, type HostTools, type LogLevel, type UpstreamLatest } from "@herdr-pocket/protocol";
 import { checkUpstream, herdrAppVersion, readUpstreamCache, writeUpstreamCache, type UpstreamDeps } from "./upstream.ts";
 
@@ -249,6 +251,9 @@ export function computeJitteredBackoff(
 }
 
 const QUIET_READ_RPCS = new Set(["portal.frame", "terminal.read", "session.events", "terminal.putChunk"]);
+const UPLOAD_RPCS = new Set<RpcMethod>([
+  "terminal.put", "terminal.putBegin", "terminal.putChunk", "terminal.putFinish", "terminal.putAbort",
+]);
 
 /** Maximum live PTY terminals allowed on a single host to prevent Cmd+T / RPC fork-bombs. */
 export const MAX_CONCURRENT_PTYS = 128;
@@ -453,6 +458,8 @@ export interface HostOptions {
   directBootstrapPath?: string | null;
   /** Enable managed (non-git-checkout) co-upgrade when Relay announces a newer release. */
   autoUpgrade?: boolean;
+  /** The daemon supplies its jittered release scheduler. Embedded callers may coordinate their own rollout. */
+  waitForAutoUpgrade?: () => Promise<void>;
   /** Override managed-install detection (defaults to `findLayout()`). */
   isManagedInstall?: () => boolean;
   /** Override hostd self-update hook (forwarded to `ToolUpdateManager`). */
@@ -553,6 +560,7 @@ export class Host {
   remoteAgents = new Map<string, Agent[]>();
 
   private ws: WebSocket | null = null;
+  private welcomedSocket: WebSocket | null = null;
   private calls = new Map<string, { resolve: (v: unknown) => void; reject: (e: Error) => void; timer: NodeJS.Timeout }>();
   private callSeq = 0;
   private streamStops = new Map<string, () => void>();
@@ -587,6 +595,9 @@ export class Host {
   webrtc: WebRtcDirectServer;
   portal: PortalManager;
   chunkedPut: ChunkedPutManager;
+  // A session only covers the interval between begin and finish. Track the RPC
+  // through the final hc handoff, local copy and cleanup, including one-shot puts.
+  private activeUploadRpcs = 0;
   toolUpdater: ToolUpdateManager;
   sessionRestorer: AgentSessionRestorer;
   unifloSupervisor: UnifloDaemonSupervisor;
@@ -602,7 +613,7 @@ export class Host {
   private lastSendAtByAgent = new Map<string, number>();
   private reconnectTimer: NodeJS.Timeout | null = null;
   private resetRefreshTimers = new Set<NodeJS.Timeout>();
-  private settingsFileStat: { exists: boolean; mtimeMs: number; size: number; ino: number } | null = null;
+  private settingsFileStat: ReturnType<Host["statSettingsFile"]> | null = null;
   /** Keys whose raw `hc` non-error `"blocked"` state was verified against live screen as idle/finished. */
   private falseReviewBlockedByAgent = new Map<string, string>();
   /** Keys whose raw `hc` `antigravity` "working" state was verified against live screen as idle/finished (background tasks only). */
@@ -908,6 +919,8 @@ export class Host {
   private toolBins: { herdr?: string; uniflo?: string } = {};
   /** Newer upstream releases, from `<state>/upstream.json` and the daily check (cli.ts schedules it). */
   private upstream: UpstreamLatest | undefined;
+  /** Local probes and release checks form one snapshot. Only the newest request may publish it. */
+  private upstreamGeneration = 0;
   /** Target release versions for which managed co-upgrade has already been triggered (deduped). */
   private coUpgradedVersions = new Set<string>();
   /** Serializes managed co-upgrade runs so strictly newer releases execute cleanly after prior ones. */
@@ -966,13 +979,25 @@ export class Host {
         }
       },
     });
+    let managedRoot: string | undefined;
+    try {
+      managedRoot = findLayout().root;
+    } catch {
+      // Source checkouts and containers have no local installation ticket.
+    }
     this.toolUpdater = new ToolUpdateManager({
       hostVersion: HOSTD_VERSION,
+      hostdHandoff: () => managedRoot ? readHostdHandoff(managedRoot, this.deviceId, `releases/${basename(APP_ROOT)}`) : undefined,
+      resumeRollback: managedRoot ? (id) => resumeRollback(managedRoot, this.deviceId, id) : undefined,
       hcBin: () => defaultHcBin(),
       hc: this.hc,
       app: this.app,
       getTools: () => this.tools(),
+      automaticEnabled: (id) => this.shouldAutoUpgrade(id),
+      channel: () => effectiveUpdateChannel(this.settings.config.update.channel, HOSTD_VERSION),
+      busy: (id) => this.busyForUpdate(id),
       setToolVersion: (id, ver) => {
+        this.upstreamGeneration++;
         if (id === "hc") {
           this.hc.version = ver;
         } else if (ver) {
@@ -1171,12 +1196,12 @@ export class Host {
     return JSON.stringify([c.exists, c.blank, c.config, c.problems.map((p) => p.key + p.message)]);
   }
 
-  private statSettingsFile(filePath: string): { exists: boolean; mtimeMs: number; size: number; ino: number } {
+  private statSettingsFile(filePath: string) {
     try {
       const st = statSync(filePath);
-      return { exists: true, mtimeMs: st.mtimeMs, size: st.size, ino: st.ino };
+      return { exists: true, mtimeMs: st.mtimeMs, ctimeMs: st.ctimeMs, size: st.size, ino: st.ino };
     } catch {
-      return { exists: false, mtimeMs: 0, size: 0, ino: 0 };
+      return { exists: false, mtimeMs: 0, ctimeMs: 0, size: 0, ino: 0 };
     }
   }
 
@@ -1188,6 +1213,7 @@ export class Host {
     if (
       prevStat &&
       prevStat.exists === st.exists &&
+      prevStat.ctimeMs === st.ctimeMs &&
       prevStat.mtimeMs === st.mtimeMs &&
       prevStat.size === st.size &&
       prevStat.ino === st.ino
@@ -1218,6 +1244,9 @@ export class Host {
   /** Sends what the ring holds, at most a few batches at a time (none with `logging.upload: false`). */
   flushLogs(): void {
     this.checkSettings();
+    if (!this.stopped) {
+      void this.toolUpdater.retryDeferred(this.connected).catch((e) => this.note("warn", "update", `idle retry skipped: ${e.message}`));
+    }
     if (!this.settings.config.logging.upload) return;
     for (let i = 0; i < 5 && this.logs.size && this.connected; i++) {
       const entries = this.logs.take(200);
@@ -2157,6 +2186,7 @@ export class Host {
     // A handshake that never gets an answer must not wait forever either.
     const ws = new WebSocket(url, { headers: { Authorization: `Bearer ${token}` }, handshakeTimeout: 15_000 });
     this.ws = ws;
+    this.welcomedSocket = null;
     // The relay can vanish without a close (server restart behind a proxy, sleep, network
     // switch): tolerate 1 transient missed ping on weak uplinks, drop on 2nd consecutive miss.
     let missedPongs = 0;
@@ -2196,7 +2226,8 @@ export class Host {
         return;
       }
       if (f.type === "welcome") {
-        if (!f.device || typeof f.device.id !== "string") return;
+        if (this.ws !== ws || !f.device || typeof f.device.id !== "string") return;
+        if (f.device.kind === "host") this.welcomedSocket = ws;
         const changed = this.deviceId !== f.device.id;
         this.deviceId = f.device.id;
         if (changed) this.direct.publishLocalBootstrap();
@@ -2253,6 +2284,7 @@ export class Host {
       clearInterval(beat);
       if (this.ws !== ws) return;
       this.ws = null;
+      this.welcomedSocket = null;
       // EB-21: fail pending relay RPC calls immediately rather than stranding callers until timeout.
       this.failAllCalls("offline: relay connection closed");
       // Streams of direct links do not need the relay.
@@ -2273,6 +2305,44 @@ export class Host {
       this.reconnectTimer.unref?.();
     });
     ws.on("error", () => {});
+  }
+
+  /** Local-only service probe. Never publish the PID or installation path to a viewer. */
+  async upgradeHealth() {
+    const info = this.opts.allow?.length
+      ? await this.handlers["host.info"]({}, this.deviceId)
+      : await this.callLocal("host.info", {});
+    return {
+      ok: !this.stopped && info.version === HOSTD_VERSION,
+      version: HOSTD_VERSION,
+      release: `releases/${basename(APP_ROOT)}`,
+      deviceId: this.deviceId,
+      pid: process.pid,
+      relayReady: this.connected && this.ws === this.welcomedSocket,
+      busy: this.hasActiveWork() || this.toolUpdater.hasComponentWork(),
+    };
+  }
+
+  private hasActiveWork(): boolean {
+    return this.creatingPtys > 0 || this.sendQueues.size > 0 ||
+      this.agents.some((agent) => agent.status === "working" || agent.status === "blocked") ||
+      this.activeUploadRpcs > 0 || this.chunkedPut.hasActiveUploads() || this.portal.hasActiveWatchers() ||
+      getResidentAiBrowserEngine().hasOpenSpaces() ||
+      (isResidentComputerUseBridgeRunning() && getResidentComputerUseEngine().listSessions().length > 0);
+  }
+
+  private async busyForUpdate(id: HostToolId): Promise<boolean> {
+    if (this.stopped || this.hasActiveWork()) return true;
+    if (id === "herdr") return this.herdr.panes.length > 0 || await this.herdr.available(true) || this.hasActiveWork();
+    if (id === "app") {
+      try {
+        await this.app.ls(true);
+        return true;
+      } catch (error) {
+        return !(error instanceof NoDesktopApp || isHerdrWindowClosedError(error)) || this.hasActiveWork();
+      }
+    }
+    return false;
   }
 
   get connected(): boolean {
@@ -2338,6 +2408,8 @@ export class Host {
   private async handleRpc(f: Extract<ServerFrame, { type: "rpc" }>, reply: (x: ClientFrame) => void = (x) => this.send(x)): Promise<void> {
     const t0 = Date.now();
     const logParams = f.method === "agent.peerMessage" || f.method === "agent.operatorMessage" ? undefined : f.params;
+    const upload = UPLOAD_RPCS.has(f.method);
+    if (upload) this.activeUploadRpcs++;
     try {
       const allow = this.opts.allow ?? [];
       if (allow.length && !allow.includes(f.from)) throw new RpcFailure("forbidden", "这台电脑没有授权给你");
@@ -2371,6 +2443,8 @@ export class Host {
           ms: Date.now() - t0,
         });
       }
+    } finally {
+      if (upload) this.activeUploadRpcs--;
     }
   }
 
@@ -4818,11 +4892,15 @@ export class Host {
     return { ...this.toolVersions, ...(this.hc.version ? { hc: this.hc.version } : {}), ...(this.upstream ? { latest: this.upstream } : {}) };
   }
 
-  private shouldAutoUpgrade(): boolean {
-    if (this.opts.autoUpgrade !== undefined) return this.opts.autoUpgrade;
-    if (/^(0|false|off|no)$/i.test(process.env.HERDR_POCKET_AUTO_UPGRADE ?? "")) return false;
-    if (process.env.NODE_TEST_CONTEXT) return false;
-    return true;
+  private shouldAutoUpgrade(id: HostToolId = "hostd"): boolean {
+    if (this.stopped || this.opts.readOnly || this.opts.autoUpgrade === false) return false;
+    const disabled = /^(0|false|off|no)$/i;
+    const env = process.env.HERDR_POCKET_AUTO_UPGRADE ?? "";
+    if (disabled.test(env) || disabled.test(process.env.HERDR_POCKET_UPDATE_CHECK ?? "")) return false;
+    this.checkSettings();
+    const { config: { update }, problems } = this.settings;
+    if (!update.autoCheck || (id !== "hostd" && !update.checkTools) || problems.some((p) => p.level === "error")) return false;
+    return this.opts.autoUpgrade === true || /^(1|true|on|yes)$/i.test(env) || update.autoInstall;
   }
 
   private isManagedInstall(): boolean {
@@ -4853,19 +4931,45 @@ export class Host {
     if (compareVersions(target, HOSTD_VERSION) <= 0) return;
     if (!this.shouldAutoUpgrade()) return;
     if (!this.isManagedInstall()) return;
+    if (!this.opts.isManagedInstall && blocksAutomaticUpgrade(findLayout().root, target)) return;
     if (this.coUpgradedVersions.has(target)) return;
     this.coUpgradedVersions.add(target);
     this.coUpgradeChain = this.coUpgradeChain
       .catch(() => {})
       .then(async () => {
         if (this.stopped) return;
+        await this.opts.waitForAutoUpgrade?.();
+        if (!this.shouldAutoUpgrade()) {
+          this.coUpgradedVersions.delete(target);
+          return;
+        }
         const latestNow = this.upstream?.hostd;
         if (latestNow && compareVersions(latestNow, target) > 0) return;
-        await this.toolUpdater.startOrJoinUpdate({ targets: ["hostd"], waitMs: 15_000 });
+        await this.toolUpdater.scheduleAutomatic(["hostd"]);
       })
       .catch((err) => {
+        this.coUpgradedVersions.delete(target);
         this.note("warn", "update", `managed co-upgrade to v${target} skipped: ${(err as Error)?.message ?? String(err)}`);
       });
+  }
+
+  /** Only the daily scheduler may turn an upstream check into an installation. */
+  async checkAndInstallUpstream(): Promise<void> {
+    const check = this.checkUpstream();
+    const generation = this.upstreamGeneration;
+    await check;
+    if (generation !== this.upstreamGeneration || !this.shouldAutoUpgrade("hc")) return;
+    const tools = this.tools();
+    const { staged } = this.toolUpdater.guardState();
+    const channel = effectiveUpdateChannel(this.settings.config.update.channel, HOSTD_VERSION);
+    const targets = (["hc", "uniflo", "herdr", "app"] as const).filter((id) => {
+      const have = tools[id];
+      const ready = id === "hc" || id === "uniflo" ? staged[id] : undefined;
+      const next = tools.latest?.[id];
+      return have && next && isReleaseEligibleForChannel(next, channel) &&
+        compareVersions(next, have) > 0 && (!ready || compareVersions(next, ready) > 0);
+    });
+    if (targets.length) await this.toolUpdater.scheduleAutomatic(targets);
   }
 
   /**
@@ -4874,13 +4978,17 @@ export class Host {
    * go to `<state>/upstream.json`. Report only.
    */
   async checkUpstream(deps?: UpstreamDeps & { cachePath?: string; appVersion?: () => Promise<string | undefined> }): Promise<void> {
-    const hello = this.hc.version ? await this.hc.hello() : undefined;
-    const app = await (deps?.appVersion ?? herdrAppVersion)();
-    if (app) this.toolVersions.app = app;
-    else delete this.toolVersions.app;
+    const generation = ++this.upstreamGeneration;
+    const [hello, app, runtime] = await Promise.all([
+      this.hc.version ? this.hc.hello(undefined, { refreshVersion: false }) : undefined,
+      (deps?.appVersion ?? herdrAppVersion)(),
+      this.toolVersions.uniflo && this.sources.includes("uniflo") && parseLoopbackUnifloBind(this.uniflo.baseUrl)
+        ? this.uniflo.runningVersion() : undefined,
+    ]);
+    if (generation !== this.upstreamGeneration) return;
     const r = await checkUpstream(
       {
-        hc: this.hc.version,
+        hc: hello?.version || this.hc.version,
         hcGeneration: hello?.generation,
         app,
         ...(this.toolVersions.herdr ? { herdr: this.toolVersions.herdr } : {}),
@@ -4890,8 +4998,22 @@ export class Host {
       this.upstream,
       deps,
     );
-    if (r.uniflo?.current) this.toolVersions.uniflo = r.uniflo.current;
-    this.upstream = r.latest;
+    if (generation !== this.upstreamGeneration) return;
+    if (hello?.version) {
+      this.hc.version = hello.version;
+      this.toolUpdater.observeRuntime("hc", hello.version);
+    }
+    if (app) this.toolVersions.app = app;
+    else delete this.toolVersions.app;
+    if (runtime && SEMVER_RE.test(runtime)) {
+      this.toolUpdater.observeRuntime("uniflo", runtime, r.uniflo?.current);
+      this.toolVersions.uniflo = runtime;
+    } else if (r.uniflo?.current && !this.toolUpdater.guardState().staged.uniflo) {
+      this.toolVersions.uniflo = r.uniflo.current;
+    }
+    // A relay release can arrive while a slow tool check is still in flight.
+    const hostd = pickNewerSemver(this.upstream?.hostd, r.latest.hostd);
+    this.upstream = hostd ? { ...r.latest, hostd } : r.latest;
     const { latest, ...have } = this.tools();
     writeUpstreamCache({ latest: latest ?? {}, have }, deps?.cachePath);
     this.note(r.level, "update", r.message, { ...r.latest, ms: r.ms, asked: r.asked, answered: r.answered, ...(r.uniflo?.method ? { unifloMethod: r.uniflo.method } : {}), ...(hello?.generation !== undefined ? { hcGeneration: hello.generation } : {}) });
@@ -5708,7 +5830,7 @@ export class Host {
       sources: this.sources,
       version: HOSTD_VERSION,
       hcVersion: this.hc.version,
-      tools: this.tools(),
+      tools: { ...this.tools(), guard: this.toolUpdater.guardState() },
       files: true,
     }),
     "files.list": async (p) => {
@@ -6679,7 +6801,11 @@ export class Host {
     "tools.check": async () => this.toolUpdater.checkNow(),
     "tools.update": async (p) => {
       this.writable();
-      return this.toolUpdater.startOrJoinUpdate({ targets: p?.targets, waitMs: p?.waitMs });
+      if (p?.mode !== undefined && p.mode !== "fleet" && p.mode !== "automatic") {
+        throw new RpcFailure("bad_request", "未知的更新模式");
+      }
+      if (p?.mode === "automatic" && !this.shouldAutoUpgrade()) throw new RpcFailure("forbidden", "这台电脑未开启自动安装");
+      return this.toolUpdater.startOrJoinUpdate({ targets: p?.targets, waitMs: p?.waitMs, mode: p?.mode });
     },
     "tools.updateStatus": async (p) => this.toolUpdater.getStatus(p?.jobId),
     "files.readChunk": async (p) => {
