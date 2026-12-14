@@ -545,6 +545,78 @@ export function validateCreateTaskSchedule(input: {
   };
 }
 
+export type DetailScheduleDraftState = {
+  canArmWake: boolean;
+  isInvalid: boolean;
+  helperText: string;
+};
+
+/**
+ * Evaluates live draft validity for the detail modal schedule input so invalid text
+ * (e.g. `28:67`, backlog time, DST gap) immediately disables the wake switch instead
+ * of reflecting a stale stored schedule behind an invalid draft.
+ */
+export function evaluateDetailScheduleDraft(input: {
+  dateKey: string;
+  draftTime: string;
+  triggerAssistant?: boolean;
+  lastTriggeredLabel?: string;
+  timeZone?: string;
+}): DetailScheduleDraftState {
+  const dateKey = input.dateKey.trim();
+  const trimmed = input.draftTime.trim();
+  if (dateKey === "backlog") {
+    return {
+      canArmWake: false,
+      isInvalid: trimmed.length > 0,
+      helperText: "待排期任务需先指定具体日期和时段",
+    };
+  }
+  if (!trimmed) {
+    return {
+      canArmWake: false,
+      isInvalid: false,
+      helperText: "需先填写触发时段后开启",
+    };
+  }
+  if (!TASK_SCHEDULED_TIME_RE.test(trimmed)) {
+    return {
+      canArmWake: false,
+      isInvalid: true,
+      helperText: "时段格式应为 HH:MM 或 HH:MM-HH:MM",
+    };
+  }
+  if (!canArmTaskScheduleWake(dateKey, trimmed, input.timeZone)) {
+    return {
+      canArmWake: false,
+      isInvalid: true,
+      helperText: "该时段在当前时区不存在，请调整",
+    };
+  }
+  return {
+    canArmWake: true,
+    isInvalid: false,
+    helperText: input.lastTriggeredLabel
+      ? `已于 ${input.lastTriggeredLabel} 触发`
+      : input.triggerAssistant
+        ? "到点自动查看、调研并回复"
+        : "仅记录排期时段，不自动唤醒小羊",
+  };
+}
+
+/**
+ * Preserves an explicit OFF (or ON) wake choice across clearing and retyping a time
+ * inside the same dialog session; only defaults to ON for previously unscheduled tasks.
+ */
+export function resolveRetypedWakePreference(
+  sessionWakePref: boolean | null,
+  currentTriggerAssistant: boolean | undefined,
+): boolean {
+  if (sessionWakePref !== null) return sessionWakePref;
+  if (currentTriggerAssistant === false) return false;
+  return true;
+}
+
 export function createTaskCard(input: {
   title: string;
   goal?: string;

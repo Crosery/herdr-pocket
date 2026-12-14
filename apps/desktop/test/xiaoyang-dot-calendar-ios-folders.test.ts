@@ -27,6 +27,8 @@ import {
   canArmTaskScheduleWake,
   computeTaskTriggerAt,
   createTaskCard,
+  evaluateDetailScheduleDraft,
+  resolveRetypedWakePreference,
   taskBoardStore,
   updateTaskCard,
   validateCreateTaskSchedule,
@@ -338,6 +340,59 @@ describe("Track B Desktop: ChatGPT/Dot Stage, iOS Space Folders, Calendar Schedu
     if (normalOnPlan.ok) {
       assert.equal(normalOnPlan.triggerAssistant, true);
     }
+
+    // Detail draft validity: invalid draft (e.g. 28:67) immediately disables wake switch even if old 11:30 is still stored
+    const invalidDetailDraft = evaluateDetailScheduleDraft({
+      dateKey: "2027-02-23",
+      draftTime: "28:67",
+      triggerAssistant: true,
+      timeZone: "Asia/Shanghai",
+    });
+    assert.equal(invalidDetailDraft.canArmWake, false);
+    assert.equal(invalidDetailDraft.isInvalid, true);
+
+    const dstGapDetailDraft = evaluateDetailScheduleDraft({
+      dateKey: "2026-03-08",
+      draftTime: "02:30",
+      triggerAssistant: true,
+      timeZone: "America/New_York",
+    });
+    assert.equal(dstGapDetailDraft.canArmWake, false);
+    assert.equal(dstGapDetailDraft.isInvalid, true);
+
+    const emptyDetailDraft = evaluateDetailScheduleDraft({
+      dateKey: "2027-02-23",
+      draftTime: "",
+      triggerAssistant: false,
+      timeZone: "Asia/Shanghai",
+    });
+    assert.equal(emptyDetailDraft.canArmWake, false);
+    assert.equal(emptyDetailDraft.isInvalid, false);
+
+    // Detail clear-and-retype: explicit OFF preserved across clearing time & retyping 14:00 in same dialog
+    assert.equal(resolveRetypedWakePreference(false, undefined), false);
+    assert.equal(resolveRetypedWakePreference(true, undefined), true);
+    assert.equal(resolveRetypedWakePreference(null, false), false);
+    assert.equal(resolveRetypedWakePreference(null, undefined), true);
+
+    const offBeforeClear = createTaskCard({
+      title: "详情清空重输保持关闭",
+      dateKey: "2027-02-23",
+      scheduledTime: "12:00",
+      triggerAssistant: false,
+    });
+    assert.equal(offBeforeClear.triggerAssistant, false);
+    const sessionPref: boolean | null =
+      typeof offBeforeClear.triggerAssistant === "boolean" ? offBeforeClear.triggerAssistant : null;
+    const afterClear = updateTaskCard(offBeforeClear.id, { scheduledTime: "" });
+    assert.equal(afterClear?.scheduledTime, undefined);
+    assert.equal(afterClear?.triggerAssistant, undefined);
+    const afterRetype = updateTaskCard(offBeforeClear.id, {
+      scheduledTime: "14:00",
+      triggerAssistant: resolveRetypedWakePreference(sessionPref, afterClear?.triggerAssistant),
+    });
+    assert.equal(afterRetype?.scheduledTime, "14:00");
+    assert.equal(afterRetype?.triggerAssistant, false);
   });
 
   test("ChatGPT/Dot unified sidebar, centered stage, Grok thinking orb, Calendar source, Web Search config & Swarm stickers invariants", () => {
@@ -400,5 +455,7 @@ describe("Track B Desktop: ChatGPT/Dot Stage, iOS Space Folders, Calendar Schedu
     assert.doesNotMatch(taskBoardView, /newTriggerAssistant\s*\|\|\s*Boolean\(rawSched\)/);
     assert.match(taskBoardView, /disabled=\{!canArmNewWake\}/);
     assert.match(taskBoardView, /disabled=\{!canArmDetailWake\}/);
+    assert.match(taskBoardView, /evaluateDetailScheduleDraft/);
+    assert.match(taskBoardView, /resolveRetypedWakePreference/);
   });
 });
