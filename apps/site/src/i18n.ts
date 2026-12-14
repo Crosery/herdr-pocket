@@ -18,14 +18,14 @@ const en: Record<string, string> = {
 
   "live.eyebrow": "01 / Inside the Cockpit",
   "live.title": "Every machine, every agent, one real cockpit",
-  "live.sub": "Split agent sessions and native terminals, scheduled AI assistant check-ins, space-isolated browser takeover, and live host telemetry — all in one app.",
+  "live.sub": "Split agent sessions and native terminals, scheduled AI assistant check-ins, browser space takeover, and live host telemetry — all in one app.",
   "live.t.wb": "Split Workbench",
   "live.t.xy": "Xiaoyang Assistant",
   "live.t.br": "Space AI Browser",
   "live.t.hw": "Hardware & Desktop",
   "live.d.wb": "Group computers by space; inspect chats, diffs, and PTYs side by side",
   "live.d.xy": "Ask who is blocked or what today cost, with scheduled routine checks",
-  "live.d.br": "Isolated web spaces with visible AI cursor and instant takeover",
+  "live.d.br": "Dedicated browser spaces with visible AI cursor and one-click takeover",
   "live.d.hw": "On-demand CPU, GPU & thermal telemetry with direct desktop stream",
 
   "live.xy.thinking": "Thinking",

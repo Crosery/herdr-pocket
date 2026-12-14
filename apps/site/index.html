@@ -200,7 +200,7 @@
                   <span class="wb-chap-num">03</span>
                   <strong data-i18n="live.t.br">空间 AI 浏览器</strong>
                 </div>
-                <span class="wb-chap-desc" data-i18n="live.d.br">按任务隔离网页，虚拟光标可见、一键接管</span>
+                <span class="wb-chap-desc" data-i18n="live.d.br">独立浏览器空间，虚拟光标可见、一键接管</span>
               </button>
               <button class="wb-chap" type="button" role="tab" aria-selected="false" data-live-tab="hardware">
                 <i class="wb-chap-bar" aria-hidden="true"></i>
@@ -213,69 +213,71 @@
             </div>
 
             <!-- Full-Width Real v0.3.26 Desktop Application Frame -->
-            <div class="wb-shell wb-real-stage" id="wb-shell" data-reveal>
-              <!-- Act 01: Real Split Workbench -->
-              <div class="wb-panel wb-scene" data-live-panel="workbench">
-                <img
-                  class="wb-scene-img"
-                  src="assets/showcase/desktop-light.webp"
-                  width="1440"
-                  height="900"
-                  alt="Herdr Pocket real split workbench with space folders, structured approval card, and live PTY terminal"
-                />
-              </div>
+            <div class="wb-stage-slot">
+              <div class="wb-shell wb-real-stage" id="wb-shell" data-reveal>
+                <!-- Act 01: Real Split Workbench -->
+                <div class="wb-panel wb-scene" data-live-panel="workbench">
+                  <img
+                    class="wb-scene-img"
+                    src="assets/showcase/desktop-light.webp"
+                    width="1440"
+                    height="900"
+                    alt="Herdr Pocket real split workbench with space folders, structured approval card, and live PTY terminal"
+                  />
+                </div>
 
-              <!-- Act 02: Real Xiaoyang Assistant + Optional Live Quick-Ask Bar -->
-              <div class="wb-panel wb-scene is-hidden" data-live-panel="xiaoyang">
-                <img
-                  class="wb-scene-img"
-                  src="assets/showcase/assistant-light.webp"
-                  width="1440"
-                  height="900"
-                  alt="Herdr Pocket Xiaoyang AI assistant summarizing blocked agents and scheduled checks"
-                  loading="lazy"
-                />
-                <div class="wb-xy-dock" aria-label="Try asking Xiaoyang">
-                  <div class="wb-xy-dock-row">
-                    <div class="wb-xy-dock-q" id="live-xy-user">谁在等我？</div>
-                    <div class="wb-xy-dock-think is-hidden" id="live-xy-thinking">
-                      <span class="ind-spin" aria-hidden="true"></span>
-                      <span data-i18n="live.xy.thinking">正在思考</span>
+                <!-- Act 02: Real Xiaoyang Assistant + Optional Live Quick-Ask Bar -->
+                <div class="wb-panel wb-scene is-hidden" data-live-panel="xiaoyang">
+                  <img
+                    class="wb-scene-img"
+                    src="assets/showcase/assistant-light.webp"
+                    width="1440"
+                    height="900"
+                    alt="Herdr Pocket Xiaoyang AI assistant summarizing blocked agents and scheduled checks"
+                    loading="lazy"
+                  />
+                  <div class="wb-xy-dock" aria-label="Try asking Xiaoyang">
+                    <div class="wb-xy-dock-row">
+                      <div class="wb-xy-dock-q" id="live-xy-user">谁在等我？</div>
+                      <div class="wb-xy-dock-think is-hidden" id="live-xy-thinking">
+                        <span class="ind-spin" aria-hidden="true"></span>
+                        <span data-i18n="live.xy.thinking">正在思考</span>
+                      </div>
+                      <div class="wb-xy-dock-a" id="live-xy-reply">
+                        Linux 工作站上的 Codex 跑完压测了，停在推送确认前；MacBook 上的 Claude Code 测试全绿，不需要你管。
+                      </div>
                     </div>
-                    <div class="wb-xy-dock-a" id="live-xy-reply">
-                      Linux 工作站上的 Codex 跑完压测了，停在推送确认前；MacBook 上的 Claude Code 测试全绿，不需要你管。
+                    <div class="wb-xy-dock-prompts">
+                      <button type="button" class="wb-xy-chip" data-live-prompt="waiting" data-i18n="live.xy.p1">谁在等我？</button>
+                      <button type="button" class="wb-xy-chip" data-live-prompt="cost" data-i18n="live.xy.p2">今天花了多少？</button>
+                      <button type="button" class="wb-xy-chip" data-live-prompt="watch" data-i18n="live.xy.p3">帮我盯紧发布流水线</button>
                     </div>
-                  </div>
-                  <div class="wb-xy-dock-prompts">
-                    <button type="button" class="wb-xy-chip" data-live-prompt="waiting" data-i18n="live.xy.p1">谁在等我？</button>
-                    <button type="button" class="wb-xy-chip" data-live-prompt="cost" data-i18n="live.xy.p2">今天花了多少？</button>
-                    <button type="button" class="wb-xy-chip" data-live-prompt="watch" data-i18n="live.xy.p3">帮我盯紧发布流水线</button>
                   </div>
                 </div>
-              </div>
 
-              <!-- Act 03: Real Space AI Browser -->
-              <div class="wb-panel wb-scene is-hidden" data-live-panel="browser">
-                <img
-                  class="wb-scene-img"
-                  src="assets/showcase/browser-ai-light.webp"
-                  width="1440"
-                  height="900"
-                  alt="Herdr Pocket space-isolated AI browser with visible virtual cursor and one-click human takeover"
-                  loading="lazy"
-                />
-              </div>
+                <!-- Act 03: Real Space AI Browser -->
+                <div class="wb-panel wb-scene is-hidden" data-live-panel="browser">
+                  <img
+                    class="wb-scene-img"
+                    src="assets/showcase/browser-ai-light.webp"
+                    width="1440"
+                    height="900"
+                    alt="Herdr Pocket space-isolated AI browser with visible virtual cursor and one-click human takeover"
+                    loading="lazy"
+                  />
+                </div>
 
-              <!-- Act 04: Real Host Hardware Telemetry & Direct Remote Desktop -->
-              <div class="wb-panel wb-scene is-hidden" data-live-panel="hardware">
-                <img
-                  class="wb-scene-img"
-                  src="assets/showcase/telemetry-light.webp"
-                  width="1440"
-                  height="900"
-                  alt="Herdr Pocket real-time multi-host CPU, memory, GPU, disk, thermal telemetry and direct remote desktop"
-                  loading="lazy"
-                />
+                <!-- Act 04: Real Host Hardware Telemetry & Direct Remote Desktop -->
+                <div class="wb-panel wb-scene is-hidden" data-live-panel="hardware">
+                  <img
+                    class="wb-scene-img"
+                    src="assets/showcase/telemetry-light.webp"
+                    width="1440"
+                    height="900"
+                    alt="Herdr Pocket real-time multi-host CPU, memory, GPU, disk, thermal telemetry and direct remote desktop"
+                    loading="lazy"
+                  />
+                </div>
               </div>
             </div>
           </div>

@@ -43,11 +43,37 @@ test("CONTRACT-SITE-MANGA-01: site locks to manga paper light theme, removes gre
   assert.match(html, /class="hero-spec-bar"/);
   assert.match(sectionsCss, /\.hero-3d-stage\s*\{[\s\S]*transform-style:\s*preserve-3d/);
 
-  // 6) Scroll-choreographed 4-chapter editorial ledger + 4 real v0.3.26 desktop showcase captures
+  // 6) Scroll-choreographed 4-chapter editorial ledger + viewport-bounded 16:10 stage + 4 real v0.3.26 captures
   assert.match(html, /id="wb-scrolly"/);
   assert.match(html, /class="wb-chapters"/);
+  assert.match(html, /class="wb-stage-slot"/);
+  assert.match(
+    sectionsCss,
+    /\.wb-sticky\s*\{[\s\S]*height:\s*calc\(100dvh\s*-\s*\d+px\)[\s\S]*display:\s*flex[\s\S]*flex-direction:\s*column/,
+    "sticky workbench must bound its height to the viewport so Xiaoyang quick-ask chips never drop offscreen on 720px/768px/800px displays",
+  );
+  assert.match(
+    sectionsCss,
+    /\.wb-stage-slot\s*\{[\s\S]*container-type:\s*size/,
+    "workbench stage slot must size dynamically from remaining viewport container height",
+  );
+  assert.match(
+    sectionsCss,
+    /\.wb-shell\.wb-real-stage\s*\{[\s\S]*100cqh\s*\*\s*1\.6[\s\S]*aspect-ratio:\s*16\s*\/\s*10/,
+    "workbench stage must keep exact 16:10 ratio within remaining container height",
+  );
   assert.match(heroTs, /syncScrolly/);
   assert.match(heroTs, /dataset\.scrollyAct/);
+  assert.match(
+    heroTs,
+    /watchMediaQuery\(\s*"\(prefers-reduced-motion:\s*reduce\)"\s*,\s*syncAtmosphereState\s*\)/,
+    "atmosphere pointer/scroll parallax must dynamically bind/unbind and reset CSS vars on live prefers-reduced-motion changes",
+  );
+  assert.match(
+    heroTs,
+    /removeEventListener\(\s*"pointermove"/,
+    "atmosphere must detach pointermove when prefers-reduced-motion turns on",
+  );
   for (const shot of ["desktop-light.webp", "assistant-light.webp", "browser-ai-light.webp", "telemetry-light.webp"]) {
     const p = resolve(ROOT, "apps/site/public/assets/showcase", shot);
     assert.ok(existsSync(p), `missing fresh real desktop capture: ${shot}`);

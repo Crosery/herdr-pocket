@@ -25,15 +25,15 @@ export function initHero(): void {
   initLiveWorkbench();
 }
 
+function watchMediaQuery(query: string, onChange: () => void): void {
+  if (typeof window.matchMedia !== "function") return;
+  const mq = window.matchMedia(query);
+  if (typeof mq.addEventListener === "function") mq.addEventListener("change", onChange);
+  else if (typeof mq.addListener === "function") mq.addListener(onChange);
+}
+
 function initAtmosphere(): void {
   const root = document.documentElement;
-  if (reducedMotion()) {
-    root.style.setProperty("--px", "0");
-    root.style.setProperty("--py", "0");
-    root.style.setProperty("--scroll-p", "0");
-    return;
-  }
-
   let targetX = 0;
   let targetY = 0;
   let curX = 0;
@@ -42,10 +42,26 @@ function initAtmosphere(): void {
   let lastMoveAt = 0;
   let rafId = 0;
   let lastTs = 0;
+  let scrollRaf = 0;
+  let scrollBound = false;
+  let pointerBound = false;
+
+  const resetVars = () => {
+    targetX = 0;
+    targetY = 0;
+    curX = 0;
+    curY = 0;
+    pointerActive = false;
+    root.style.setProperty("--px", "0");
+    root.style.setProperty("--py", "0");
+    root.style.setProperty("--mx", "50%");
+    root.style.setProperty("--my", "36%");
+    root.style.setProperty("--scroll-p", "0");
+  };
 
   const tick = (now: number) => {
     rafId = 0;
-    if (document.hidden) return;
+    if (document.hidden || reducedMotion() || !pointerBound) return;
     const dt = lastTs ? Math.min(0.08, (now - lastTs) / 1000) : 0.016;
     lastTs = now;
 
@@ -66,54 +82,113 @@ function initAtmosphere(): void {
   };
 
   const kick = () => {
-    if (!rafId && !document.hidden) {
+    if (!rafId && !document.hidden && !reducedMotion() && pointerBound) {
       lastTs = 0;
       rafId = requestAnimationFrame(tick);
     }
   };
 
-  if (finePointer()) {
-    window.addEventListener(
-      "pointermove",
-      (e) => {
-        if (e.pointerType === "touch") return;
-        pointerActive = true;
-        lastMoveAt = performance.now();
-        targetX = Math.max(-1, Math.min(1, (e.clientX / Math.max(1, window.innerWidth)) * 2 - 1));
-        targetY = Math.max(-1, Math.min(1, (e.clientY / Math.max(1, window.innerHeight)) * 2 - 1));
-        kick();
-      },
-      { passive: true },
-    );
-    document.documentElement.addEventListener("pointerleave", () => {
-      pointerActive = false;
-    });
-    document.addEventListener("visibilitychange", () => {
-      if (document.hidden) {
+  const onPointerMove = (e: PointerEvent) => {
+    if (e.pointerType === "touch" || reducedMotion()) return;
+    pointerActive = true;
+    lastMoveAt = performance.now();
+    targetX = Math.max(-1, Math.min(1, (e.clientX / Math.max(1, window.innerWidth)) * 2 - 1));
+    targetY = Math.max(-1, Math.min(1, (e.clientY / Math.max(1, window.innerHeight)) * 2 - 1));
+    kick();
+  };
+
+  const onPointerLeave = () => {
+    pointerActive = false;
+  };
+
+  const onVisibilityChange = () => {
+    if (document.hidden) {
+      if (rafId) {
         cancelAnimationFrame(rafId);
         rafId = 0;
-      } else {
-        kick();
       }
-    });
-    kick();
-  }
+    } else {
+      kick();
+    }
+  };
 
-  let scrollRaf = 0;
   const syncScroll = () => {
     scrollRaf = 0;
+    if (reducedMotion()) {
+      root.style.setProperty("--scroll-p", "0");
+      return;
+    }
     const max = Math.max(1, document.documentElement.scrollHeight - window.innerHeight);
     const p = Math.max(0, Math.min(1, window.scrollY / max));
     root.style.setProperty("--scroll-p", p.toFixed(4));
   };
-  window.addEventListener(
-    "scroll",
-    () => {
-      if (!scrollRaf) scrollRaf = requestAnimationFrame(syncScroll);
-    },
-    { passive: true },
-  );
-  syncScroll();
+
+  const onScroll = () => {
+    if (!scrollRaf && !reducedMotion()) scrollRaf = requestAnimationFrame(syncScroll);
+  };
+
+  const unbindPointer = () => {
+    if (rafId) {
+      cancelAnimationFrame(rafId);
+      rafId = 0;
+    }
+    if (pointerBound) {
+      window.removeEventListener("pointermove", onPointerMove);
+      document.documentElement.removeEventListener("pointerleave", onPointerLeave);
+      document.removeEventListener("visibilitychange", onVisibilityChange);
+      pointerBound = false;
+    }
+  };
+
+  const unbindScroll = () => {
+    if (scrollRaf) {
+      cancelAnimationFrame(scrollRaf);
+      scrollRaf = 0;
+    }
+    if (scrollBound) {
+      window.removeEventListener("scroll", onScroll);
+      scrollBound = false;
+    }
+  };
+
+  const syncAtmosphereState = () => {
+    if (reducedMotion()) {
+      unbindPointer();
+      unbindScroll();
+      resetVars();
+      return;
+    }
+    if (!scrollBound) {
+      window.addEventListener("scroll", onScroll, { passive: true });
+      scrollBound = true;
+    }
+    syncScroll();
+
+    if (finePointer()) {
+      if (!pointerBound) {
+        window.addEventListener("pointermove", onPointerMove, { passive: true });
+        document.documentElement.addEventListener("pointerleave", onPointerLeave);
+        document.addEventListener("visibilitychange", onVisibilityChange);
+        pointerBound = true;
+      }
+      kick();
+    } else {
+      unbindPointer();
+      targetX = 0;
+      targetY = 0;
+      curX = 0;
+      curY = 0;
+      pointerActive = false;
+      root.style.setProperty("--px", "0");
+      root.style.setProperty("--py", "0");
+      root.style.setProperty("--mx", "50%");
+      root.style.setProperty("--my", "36%");
+    }
+  };
+
+  syncAtmosphereState();
+  watchMediaQuery("(prefers-reduced-motion: reduce)", syncAtmosphereState);
+  watchMediaQuery("(pointer: fine)", syncAtmosphereState);
 }
 
 function initLiveWorkbench(): void {
@@ -268,6 +343,13 @@ function initLiveWorkbench(): void {
   );
   window.addEventListener("resize", () => {
     if (!scrollyRaf) scrollyRaf = requestAnimationFrame(syncScrolly);
+  });
+  watchMediaQuery("(prefers-reduced-motion: reduce)", () => {
+    if (scrollyRaf) {
+      cancelAnimationFrame(scrollyRaf);
+      scrollyRaf = 0;
+    }
+    syncScrolly();
   });
 
   // Initial render + language sync
