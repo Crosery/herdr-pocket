@@ -254,6 +254,385 @@ test("BUG-HOSTD-PORTAL-ABR-STALE-CAPTURE-AND-POKE-01: slow ACKs never raise qual
   });
 });
 
+test("BUG-HOSTD-PORTAL-FIVE-STALE-EDGE-GUARDS-01: OpenCU A->B window switch, Android cancel/config, Browser initial capture, shared poke lead config, and EGO quality upgrade", async (t) => {
+  const start = Date.UTC(2026, 0, 1);
+
+  await t.test("1) OpenCU native window A->B switch drops in-flight A capture without stamping B geometryEpoch", async (st) => {
+    st.mock.timers.enable({ apis: ["Date", "setTimeout", "setInterval"], now: start });
+    const pm = Object.create(PortalManager.prototype) as PortalManager;
+    const pendingCaps: Array<{ winId: string; resolve: (val: unknown) => void }> = [];
+    const frames: Array<{ width: number; geometryEpoch?: number }> = [];
+    const item: Record<string, unknown> = {
+      id: "ptl-cu-s1",
+      title: "old",
+      kind: "window",
+      windowId: "win-A",
+      geometryEpoch: 1,
+      computerUse: { sessionId: "s1", platform: "macos", ownership: "agent" },
+    };
+    Object.assign(pm, {
+      items: new Map([["ptl-cu-s1", item]]),
+      streamWatchers: new Map(),
+      pokeTimers: new Map(),
+      inputMoveQueued: new Map(),
+      cuLastFrames: new Map(),
+      geometryEpochByPortal: new Map([["ptl-cu-s1", 1]]),
+      controlEpochByPortal: new Map([["ptl-cu-s1", 1]]),
+      portalConfigEpochByPortal: new Map(),
+      windowSeq: 0,
+      deps: { onPortalEvent() {} },
+      capture: {
+        captureWindow: (winId: string) => new Promise((resolve) => pendingCaps.push({ winId, resolve })),
+        checkPermissionNote: async () => null,
+      },
+      ensureWindowDeltaWatcher() {},
+      attachBrowserToWatcher() {},
+      stopEgoPage() {},
+    });
+
+    const off = pm.subscribe(
+      "s",
+      { portalId: "ptl-cu-s1", fps: 30, maxWidth: 1280, quality: 72 },
+      (ev) => {
+        if (ev.kind === "portal_frame") frames.push({ width: ev.width, geometryEpoch: ev.geometryEpoch });
+      },
+      "s",
+    );
+    await flushMicrotasks();
+    assert.equal(pendingCaps.length, 1);
+    assert.equal(pendingCaps[0]!.winId, "win-A");
+
+    // In-place window switch A -> B + bumpGeometryEpoch (mirrors onSessionChanged)
+    item.windowId = "win-B";
+    (pm as unknown as { bumpGeometryEpoch: (id: string) => number }).bumpGeometryEpoch("ptl-cu-s1");
+    assert.equal(item.geometryEpoch, 2);
+
+    // Late A capture resolves -> MUST be dropped cleanly (zero frame, zero width mutation)
+    pendingCaps[0]!.resolve({ mime: "image/jpeg", data: "old-A", width: 1280, height: 720 });
+    await flushMicrotasks();
+    off();
+    assert.deepEqual(frames, []);
+    assert.equal(item.width, undefined);
+  });
+
+  await t.test("2) Android capture respects unsubscribe and config change without mutating item/cache", async (st) => {
+    st.mock.timers.enable({ apis: ["Date", "setTimeout", "setInterval"], now: start });
+    const makeAndroidPortal = () => {
+      const pm = Object.create(PortalManager.prototype) as PortalManager;
+      const pending: Array<(val: unknown) => void> = [];
+      const frames: Array<[string, number]> = [];
+      const item: Record<string, unknown> = {
+        id: "p-and",
+        title: "initial",
+        kind: "window",
+        computerUse: { sessionId: "and-1", platform: "android", ownership: "agent" },
+      };
+      const cuLastFrames = new Map<string, unknown>();
+      Object.assign(pm, {
+        items: new Map([["p-and", item]]),
+        streamWatchers: new Map(),
+        pokeTimers: new Map(),
+        inputMoveQueued: new Map(),
+        cuLastFrames,
+        geometryEpochByPortal: new Map(),
+        portalConfigEpochByPortal: new Map(),
+        windowSeq: 0,
+        deps: { onPortalEvent() {} },
+        computerUseEngine: {
+          captureAndroidFrame: () => new Promise((resolve) => pending.push(resolve)),
+        },
+        ensureWindowDeltaWatcher() {},
+        attachBrowserToWatcher() {},
+        stopEgoPage() {},
+      });
+      return { pm, pending, frames, item, cuLastFrames };
+    };
+
+    // Case A: unsubscribe while Android capture is in flight
+    {
+      const { pm, pending, frames, item, cuLastFrames } = makeAndroidPortal();
+      const off = pm.subscribe(
+        "s",
+        { portalId: "p-and", fps: 30, maxWidth: 1280 },
+        (ev) => {
+          if (ev.kind === "portal_frame") frames.push(["s", ev.width]);
+        },
+        "s",
+      );
+      await flushMicrotasks();
+      assert.equal(pending.length, 1);
+      off();
+      pending[0]!({ mime: "image/jpeg", data: "old-1", width: 1280, height: 720, at: Date.now() });
+      await flushMicrotasks();
+      assert.equal(item.width, undefined);
+      assert.equal(cuLastFrames.size, 0);
+      assert.deepEqual(frames, []);
+    }
+
+    // Case B: config 1280 -> 1600 while old Android capture is in flight
+    {
+      const { pm, pending, frames, item, cuLastFrames } = makeAndroidPortal();
+      const off = pm.subscribe(
+        "s",
+        { portalId: "p-and", fps: 30, maxWidth: 1280 },
+        (ev) => {
+          if (ev.kind === "portal_frame") frames.push(["s", ev.width]);
+        },
+        "s",
+      );
+      await flushMicrotasks();
+      await pm.sendInput("p-and", { type: "config", maxWidth: 1600 }, "s");
+      await flushMicrotasks();
+      assert.equal(pending.length, 2);
+      pending[1]!({ mime: "image/jpeg", data: "new-1600", width: 1600, height: 900, at: Date.now() });
+      await flushMicrotasks();
+      pending[0]!({ mime: "image/jpeg", data: "old-1280", width: 1280, height: 720, at: Date.now() });
+      await flushMicrotasks();
+      off();
+      assert.equal(item.width, 1600);
+      assert.equal((cuLastFrames.get("p-and") as { data?: string })?.data, "new-1600");
+      assert.deepEqual(frames, [["s", 1600]]);
+    }
+  });
+
+  await t.test("3) Browser initialCaptureTimer respects unsubscribe, config, and newer live frame without overwriting metadata", async (st) => {
+    st.mock.timers.enable({ apis: ["Date", "setTimeout", "setInterval"], now: start });
+    for (const scenario of ["cancel", "config", "live"] as const) {
+      const pm = Object.create(PortalManager.prototype) as PortalManager;
+      const pendingOnce: Array<(val: unknown) => void> = [];
+      let latestFrame: { seq: number; width: number } | null = null;
+      const frames: Array<number> = [];
+      const item: Record<string, unknown> = {
+        id: "p-br",
+        title: "initial",
+        kind: "browser",
+      };
+      const sess = {
+        getLatestFrame: () => latestFrame,
+        captureOnce: () => new Promise((resolve) => pendingOnce.push(resolve)),
+      };
+      Object.assign(pm, {
+        items: new Map([["p-br", item]]),
+        streamWatchers: new Map(),
+        pokeTimers: new Map(),
+        portalConfigEpochByPortal: new Map(),
+        windowSeq: 0,
+        deps: { onPortalEvent() {} },
+        resolveBrowserSession: () => sess,
+        bindBrowserFrame: (_pid: string, _s: unknown, raw: { width: number; height: number; title?: string }) => ({
+          portalId: "p-br",
+          seq: ++(pm as unknown as { windowSeq: number }).windowSeq,
+          mime: "image/jpeg",
+          data: "img",
+          width: raw.width,
+          height: raw.height,
+          title: raw.title,
+          at: Date.now(),
+        }),
+        syncItemStreamError() {},
+        syncBestBrowserScreencastConfig() {},
+        ensureWindowDeltaWatcher() {},
+        attachBrowserToWatcher() {},
+        stopEgoPage() {},
+      });
+      const off = pm.subscribe(
+        "s",
+        { portalId: "p-br", fps: 30, maxWidth: 1280 },
+        (ev) => {
+          if (ev.kind === "portal_frame") frames.push(ev.width);
+        },
+        "s",
+      );
+      st.mock.timers.tick(250);
+      await flushMicrotasks();
+      assert.equal(pendingOnce.length, 1);
+
+      if (scenario === "cancel") {
+        off();
+      } else if (scenario === "config") {
+        await pm.sendInput("p-br", { type: "config", maxWidth: 1600 }, "s");
+        await flushMicrotasks();
+      } else {
+        latestFrame = { seq: 2, width: 1600 };
+        item.width = 1600;
+        item.title = "fresh";
+      }
+
+      pendingOnce[0]!({ width: 1280, height: 720, title: "old" });
+      await flushMicrotasks();
+      off();
+      if (scenario === "live") {
+        assert.equal(item.title, "fresh");
+        assert.equal(item.width, 1600);
+      } else {
+        assert.equal(item.title, "initial", `scenario=${scenario} must not overwrite item.title with stale "old"`);
+        assert.equal(item.width, undefined, `scenario=${scenario} must not overwrite item.width with stale 1280`);
+      }
+      assert.deepEqual(frames, []);
+    }
+  });
+
+  await t.test("4) Shared scheduleInputPoke drops stale lead capture after lead reconfigures & delayed pre-unsubscribe input triggers zero captures", async (st) => {
+    st.mock.timers.enable({ apis: ["Date", "setTimeout", "setInterval"], now: start });
+    const pm = Object.create(PortalManager.prototype) as PortalManager;
+    const pendingCaps: Array<{ opts: { maxWidth?: number } | undefined; resolve: (val: unknown) => void }> = [];
+    const frames: Array<[string, number]> = [];
+    const item: Record<string, unknown> = { id: "p-sh", title: "initial", kind: "window", windowId: "win-1" };
+    let resolveInject!: () => void;
+    Object.assign(pm, {
+      items: new Map([["p-sh", item]]),
+      streamWatchers: new Map(),
+      pokeTimers: new Map(),
+      inputMoveQueued: new Map(),
+      inputMoveInFlight: new Set(),
+      cuLastFrames: new Map(),
+      geometryEpochByPortal: new Map(),
+      controlEpochByPortal: new Map(),
+      portalConfigEpochByPortal: new Map(),
+      windowSeq: 0,
+      deps: { onPortalEvent() {} },
+      capture: {
+        injectInput: () => new Promise<void>((r) => { resolveInject = r; }),
+        captureWindow: (_w: string, opts?: { maxWidth?: number }) =>
+          new Promise((resolve) => pendingCaps.push({ opts, resolve })),
+        checkPermissionNote: async () => null,
+      },
+      ensureWindowDeltaWatcher() {},
+      attachBrowserToWatcher() {},
+      stopEgoPage() {},
+    });
+
+    const offLead = pm.subscribe(
+      "s",
+      { portalId: "p-sh", fps: 30, maxWidth: 1280 },
+      (ev) => {
+        if (ev.kind === "portal_frame") frames.push(["s", ev.width]);
+      },
+      "s",
+    );
+    const offOther = pm.subscribe(
+      "other",
+      { portalId: "p-sh", fps: 30, maxWidth: 1280 },
+      (ev) => {
+        if (ev.kind === "portal_frame") frames.push(["other", ev.width]);
+      },
+      "other",
+    );
+    await flushMicrotasks();
+
+    // Trigger input poke while both s and other are subscribed
+    const inputPromise = pm.sendInput("p-sh", { type: "key", key: "a", action: "down" }, "s");
+    resolveInject();
+    await inputPromise;
+    st.mock.timers.tick(18);
+    await flushMicrotasks();
+    const pokeCapIdx = pendingCaps.length - 1;
+
+    // Lead watcher s reconfigures to 1600 and delivers 1600
+    await pm.sendInput("p-sh", { type: "config", maxWidth: 1600 }, "s");
+    await flushMicrotasks();
+    pendingCaps.at(-1)!.resolve({ mime: "image/jpeg", data: "new1600", width: 1600, height: 900 });
+    await flushMicrotasks();
+    assert.equal(item.width, 1600);
+
+    // Late shared poke capture resolves with old 1280 -> MUST NOT clobber item.width back to 1280
+    pendingCaps[pokeCapIdx]!.resolve({ mime: "image/jpeg", data: "poke1280", width: 1280, height: 720 });
+    await flushMicrotasks();
+    assert.equal(item.width, 1600);
+    assert.deepEqual(frames, [["s", 1600]]);
+
+    // Delayed input that finishes AFTER all watchers unsubscribe must trigger 0 extra captures
+    const beforeCaps = pendingCaps.length;
+    const delayedInput = pm.sendInput("p-sh", { type: "key", key: "b", action: "down" }, "s");
+    offLead();
+    offOther();
+    resolveInject();
+    await delayedInput;
+    st.mock.timers.tick(50);
+    await flushMicrotasks();
+    assert.equal(pendingCaps.length, beforeCaps, "delayed input resolving after unsubscribe must trigger 0 captures");
+  });
+
+  await t.test("5) EGO pending capture re-requests higher quality q90 over pending q54 and drops stale q54 result", async (st) => {
+    st.mock.timers.enable({ apis: ["Date", "setTimeout", "setInterval"], now: start });
+    const pm = Object.create(PortalManager.prototype) as PortalManager;
+    const requestedQualities: number[] = [];
+    const pendingReads: Array<(val: unknown) => void> = [];
+    const frames: Array<[string, number]> = [];
+    const item: Record<string, unknown> = {
+      id: "p-ego",
+      agentKey: "h/hc:a",
+      title: "initial",
+      kind: "window",
+      egoSpace: { pagePreview: true, spaceId: 41, pageLabel: "main", serverName: "srv" },
+    };
+    Object.assign(pm, {
+      items: new Map([["p-ego", item]]),
+      streamWatchers: new Map(),
+      pokeTimers: new Map(),
+      egoPages: new Map(),
+      egoBindings: new Map([
+        [
+          "h/hc:a",
+          {
+            agentKey: "h/hc:a",
+            portalId: "p-ego",
+            taskId: "t1",
+            spaceId: 41,
+            pageLabel: "main",
+            serverName: "srv",
+            updatedAt: start,
+          },
+        ],
+      ]),
+      portalConfigEpochByPortal: new Map(),
+      windowSeq: 0,
+      deps: {
+        onPortalEvent() {},
+        openEgoPage: () => ({
+          stop() {},
+          read: (q: number) => {
+            requestedQualities.push(q);
+            return new Promise((resolve) => pendingReads.push(resolve));
+          },
+        }),
+      },
+      ensureWindowDeltaWatcher() {},
+      attachBrowserToWatcher() {},
+      stopEgoPage() {},
+    });
+
+    const off = pm.subscribe(
+      "s",
+      { portalId: "p-ego", fps: 10, quality: 54 },
+      (ev) => {
+        if (ev.kind === "portal_frame") frames.push(["s", ev.width]);
+      },
+      "s",
+    );
+    await flushMicrotasks();
+    assert.deepEqual(requestedQualities, [54]);
+
+    // Reconfigure to quality 90 while q54 read is still pending
+    await pm.sendInput("p-ego", { type: "config", quality: 90 }, "s");
+    await flushMicrotasks();
+    assert.deepEqual(requestedQualities, [54, 90], "EGO page preview must issue a fresh q90 read instead of reusing stale q54 promise");
+
+    // Stale q54 read resolves first -> MUST be dropped without mutating item.width or emitting frame
+    pendingReads[0]!({ width: 1280, height: 720, data: "old-q54" });
+    await flushMicrotasks();
+    assert.equal(item.width, undefined);
+    assert.deepEqual(frames, []);
+
+    // Fresh q90 read resolves -> updates item.width and delivers frame
+    pendingReads[1]!({ width: 1600, height: 900, data: "new-q90" });
+    await flushMicrotasks();
+    off();
+    assert.equal(item.width, 1600);
+    assert.deepEqual(frames, [["s", 1600]]);
+  });
+});
+
 test("BUG-HOSTD-QUOTA-PARTIAL-WINDOW-01: Codex partial WHAM response preserves same-account missing window bars as stale without dropping them", () => {
   const usageSrc = readFileSync(resolve(HOSTD_ROOT, "src/usage.ts"), "utf8");
   assert.match(usageSrc, /const presentKeys = new Set\(rawBars\.map\(barKey\)\);/);
