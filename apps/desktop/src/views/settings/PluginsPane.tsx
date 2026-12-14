@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useMemo, useRef, useState, type CSSProperties } from "react";
 import {
+  ArrowLeft,
   ArrowRight,
   Bell,
   Blocks,
@@ -33,7 +34,6 @@ import {
   PocketCard,
   PocketIconButton,
   PocketInput,
-  PocketModal,
   PocketSelect,
   PocketSwitch,
   useToast,
@@ -899,9 +899,72 @@ export function PluginsPane({ embedded = false, initialTab = "all" }: { embedded
   const showPlugins = tab === "all" || tab === "plugins" || tab === "installed";
   const showSources = tab === "sources";
   const showSectionTitles = tab === "all" || tab === "installed";
+  const activeDetail: "computer-use" | "ai-browser" | null = cuModalOpen
+    ? "computer-use"
+    : cliModalOpen
+      ? "ai-browser"
+      : null;
+
+  useEffect(() => {
+    if (!activeDetail) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === "Escape") {
+        e.stopPropagation();
+        e.preventDefault();
+        setCuModalOpen(false);
+        setCliModalOpen(false);
+      }
+    };
+    window.addEventListener("keydown", onKeyDown, true);
+    return () => window.removeEventListener("keydown", onKeyDown, true);
+  }, [activeDetail]);
+
+  const closeDetailView = () => {
+    setCuModalOpen(false);
+    setCliModalOpen(false);
+  };
+
+  const renderDetailBar = () => (
+    <div className="ext-detail-bar">
+      <button type="button" className="ext-detail-back" onClick={closeDetailView}>
+        <ArrowLeft size={13} aria-hidden />
+        <span>返回扩展市场</span>
+      </button>
+      <div className="ext-detail-tabs" role="tablist" aria-label="插件详情视图切换">
+        <button
+          type="button"
+          role="tab"
+          aria-selected={activeDetail === "computer-use"}
+          className={`ext-detail-tab${activeDetail === "computer-use" ? " active" : ""}`}
+          onClick={() => {
+            setCliModalOpen(false);
+            setCuModalOpen(true);
+          }}
+        >
+          <Monitor size={13} aria-hidden />
+          <span>跨端桌面操控 (OpenCU)</span>
+        </button>
+        <button
+          type="button"
+          role="tab"
+          aria-selected={activeDetail === "ai-browser"}
+          className={`ext-detail-tab${activeDetail === "ai-browser" ? " active" : ""}`}
+          onClick={() => {
+            setCuModalOpen(false);
+            setCliModalOpen(true);
+          }}
+        >
+          <Globe size={13} aria-hidden />
+          <span>AI 浏览器引擎</span>
+        </button>
+      </div>
+    </div>
+  );
 
   return (
     <div className={embedded ? "ext-mkt" : "pane ext-mkt"}>
+      {!activeDetail ? (
+        <>
       <div className="ext-mkt-head">
         {!showSources ? (
           <div className="ts-search">
@@ -1402,14 +1465,16 @@ export function PluginsPane({ embedded = false, initialTab = "all" }: { embedded
       ) : null}
 
       {showSources ? <ExtensionSourcesSection /> : null}
+        </>
+      ) : null}
 
-      <PocketModal
-        open={cuModalOpen}
-        onOpenChange={setCuModalOpen}
-        title="跨端桌面操控 (OpenCU)"
-        subtitle="Powered by Daily-AC/opencu · MIT"
-        width={540}
-      >
+      {activeDetail === "computer-use" ? (
+        <div key="computer-use" className="ext-detail-stage" data-testid="ext-detail-computer-use">
+          {renderDetailBar()}
+          <div className="ext-detail-head">
+            <h3>跨端桌面操控 (OpenCU)</h3>
+            <p>Powered by Daily-AC/opencu · MIT</p>
+          </div>
         <div style={{ display: "flex", flexDirection: "column", gap: 12 }}>
           <PocketCard soft>
             <div style={{ display: "flex", flexDirection: "column", gap: 8 }}>
@@ -1743,20 +1808,21 @@ export function PluginsPane({ embedded = false, initialTab = "all" }: { embedded
           </div>
 
           <div style={{ display: "flex", justifyContent: "flex-end", gap: 8, paddingTop: 4 }}>
-            <PocketButton size="sm" variant="ghost" onClick={() => setCuModalOpen(false)}>
-              关闭
+            <PocketButton size="sm" variant="ghost" onClick={closeDetailView}>
+              返回扩展市场
             </PocketButton>
           </div>
         </div>
-      </PocketModal>
+        </div>
+      ) : null}
 
-      <PocketModal
-        open={cliModalOpen}
-        onOpenChange={setCliModalOpen}
-        title="AI 浏览器详情"
-        subtitle="内置 CEF 158 引擎与可选 hrp CLI / 动态索引 Skill"
-        width={500}
-      >
+      {activeDetail === "ai-browser" ? (
+        <div key="ai-browser" className="ext-detail-stage" data-testid="ext-detail-ai-browser">
+          {renderDetailBar()}
+          <div className="ext-detail-head">
+            <h3>AI 浏览器详情</h3>
+            <p>内置 CEF 158 引擎与可选 hrp CLI / 动态索引 Skill</p>
+          </div>
         <div style={{ display: "flex", flexDirection: "column", gap: 12 }}>
           {cefStatus || native.cefSupported() ? (
             <PocketCard soft>
@@ -1927,12 +1993,13 @@ export function PluginsPane({ embedded = false, initialTab = "all" }: { embedded
               <span>前往 CLI 与 Skill 设置</span>
               <ArrowRight size={12} />
             </PocketButton>
-            <PocketButton size="sm" variant="ghost" onClick={() => setCliModalOpen(false)}>
-              关闭
+            <PocketButton size="sm" variant="ghost" onClick={closeDetailView}>
+              返回扩展市场
             </PocketButton>
           </div>
         </div>
-      </PocketModal>
+        </div>
+      ) : null}
     </div>
   );
 }

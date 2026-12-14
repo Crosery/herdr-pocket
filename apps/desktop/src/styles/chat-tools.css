@@ -4049,13 +4049,19 @@ html[data-app-focused="false"] .effort-cosmic-star,
   gap: 3px;
   height: 16px;
   padding: 0 5px;
-  border-radius: 4px;
-  background: var(--mint-soft);
-  color: var(--mint-text);
+  border-radius: 5px;
+  background: color-mix(in srgb, var(--ink) 3.8%, transparent);
+  border: 1px solid color-mix(in srgb, var(--ink) 8.5%, transparent);
+  color: var(--muted);
   font-family: var(--font-mono);
   font-size: 10px;
-  font-weight: 700;
+  font-weight: 600;
   flex-shrink: 0;
+  transition: border-color 140ms ease, color 140ms ease;
+}
+
+.v3-port-chip svg {
+  color: var(--mint-text);
 }
 
 .inst-pop-head {
