@@ -9,7 +9,7 @@ import {
 } from "../lib/browserDiagTelemetry";
 import { createStreamMeter, decodePortalJpeg } from "../lib/portalFramePipeline";
 import { displayRefreshRateStore } from "../lib/displayRefreshRate";
-import { createLocalWheelQueue, wheelPixels } from "../lib/browserUx";
+import { createStageWheelQueue, wheelPixels } from "../lib/browserUx";
 import { localHostIdStore } from "../lib/fonts";
 import {
   portalStore,
@@ -126,10 +126,7 @@ export function PortalRemoteStage({
   const lastMoveCoordRef = useRef<{ nx: number; ny: number } | null>(null);
   const pendingMoveRef = useRef<{ nx: number; ny: number; button: "left" | "right" | "middle"; action: "move" | "drag"; mods: string[] } | null>(null);
   const moveRafRef = useRef<number | null>(null);
-  const wheelRafRef = useRef<number | null>(null);
-  const [localWheel] = useState(createLocalWheelQueue);
-  const lastWheelSentAtRef = useRef(0);
-  const pendingWheelRef = useRef<{ nx: number; ny: number; deltaX: number; deltaY: number; mods: string[] } | null>(null);
+  const [stageWheel] = useState(createStageWheelQueue);
   const composingRef = useRef(false);
   const lastPasteAtRef = useRef(0);
   const onViewportChangeRef = useRef(onViewportChange);
@@ -498,10 +495,7 @@ export function PortalRemoteStage({
     lastSeqRef.current = -1;
 
     if (switchedPortal) {
-      localWheel.clear();
-      pendingWheelRef.current = null;
-      if (wheelRafRef.current !== null) cancelAnimationFrame(wheelRafRef.current);
-      wheelRafRef.current = null;
+      stageWheel.clear();
       // Cancel any in-flight decode from the previous space/tab and drop its bitmap + canvas pixels
       // so a previous tab's frame NEVER leaks onto a blank or loading destination space.
       decodeSeqRef.current += 1;
@@ -547,7 +541,7 @@ export function PortalRemoteStage({
       setLiveDims(liveDimsRef.current);
     }
     return subscribePortalFrameDirect(item.hostId, item.id, decodeIncomingFrame);
-  }, [decodeIncomingFrame, item.hostId, item.id, localWheel]);
+  }, [decodeIncomingFrame, item.hostId, item.id, stageWheel]);
 
   useEffect(() => {
     if (frame) decodeIncomingFrame(frame);
@@ -557,8 +551,7 @@ export function PortalRemoteStage({
     return () => {
       if (leaveTimerRef.current !== null) clearTimeout(leaveTimerRef.current);
       if (moveRafRef.current !== null) cancelAnimationFrame(moveRafRef.current);
-      if (wheelRafRef.current !== null) cancelAnimationFrame(wheelRafRef.current);
-      localWheel.clear();
+      stageWheel.clear();
       decodeSeqRef.current += 1;
       decodingInFlightRef.current = false;
       pendingDecodeFrameRef.current = null;
@@ -567,7 +560,7 @@ export function PortalRemoteStage({
       latestSourceRef.current = null;
       if (prev && "close" in prev && typeof prev.close === "function") prev.close();
     };
-  }, [localWheel]);
+  }, [stageWheel]);
 
   const mergeMods = (e?: { metaKey?: boolean; ctrlKey?: boolean; altKey?: boolean; shiftKey?: boolean }): string[] => {
     const out = new Set<string>(latchedMods);
@@ -630,57 +623,15 @@ export function PortalRemoteStage({
     scheduleMoveFlush();
   };
 
-  // Coalesce wheel deltas per animation frame WITHOUT blocking on previous network RPC RTT.
-  const scheduleWheelFlush = () => {
-    if (wheelRafRef.current !== null) return;
-    wheelRafRef.current = requestAnimationFrame(() => {
-      wheelRafRef.current = null;
-      const pend = pendingWheelRef.current;
-      if (!pend || (pend.deltaX === 0 && pend.deltaY === 0)) {
-        pendingWheelRef.current = null;
-        return;
-      }
-      const now = Date.now();
-      const localId = localHostIdStore.get();
-      const transport = resolvePortalTransport(item.hostId, localId, liveFrameRef.current);
-      const isLocal = Boolean((localId && localId === item.hostId) || transport.kind === "local");
-      const minInterval = isLocal ? 0 : transport.isDirect ? 8 : 28;
-      if (minInterval > 0 && now - lastWheelSentAtRef.current < minInterval) {
-        scheduleWheelFlush();
-        return;
-      }
-      lastWheelSentAtRef.current = now;
-      pendingWheelRef.current = null;
-      void Promise.resolve(
-        onSendInput({
-          type: "wheel",
-          nx: pend.nx,
-          ny: pend.ny,
-          deltaX: pend.deltaX,
-          deltaY: pend.deltaY,
-          ...(pend.mods.length ? { modifiers: pend.mods } : {}),
-        }),
-      ).catch(() => {});
-    });
-  };
-
   const queueWheelInput = (nx: number, ny: number, deltaX: number, deltaY: number, mods: string[]) => {
     const localId = localHostIdStore.get();
-    if (item.kind === "browser" && (localId === item.hostId || resolvePortalTransport(item.hostId, localId, liveFrameRef.current).kind === "local")) {
-      localWheel.push({ type: "wheel", nx, ny, deltaX, deltaY, ...(mods.length ? { modifiers: mods } : {}) }, onSendInput);
-      return;
-    }
-    const prev = pendingWheelRef.current;
-    if (prev) {
-      prev.nx = nx;
-      prev.ny = ny;
-      prev.deltaX += deltaX;
-      prev.deltaY += deltaY;
-      prev.mods = mods;
-    } else {
-      pendingWheelRef.current = { nx, ny, deltaX, deltaY, mods };
-    }
-    scheduleWheelFlush();
+    const transport = localId === item.hostId ? "local" : resolvePortalTransport(item.hostId, localId, liveFrameRef.current).kind;
+    stageWheel.push(
+      { type: "wheel", nx, ny, deltaX, deltaY, ...(mods.length ? { modifiers: mods } : {}) },
+      onSendInput,
+      transport,
+      item.kind === "browser",
+    );
   };
 
   const clientToNormalized = (clientX: number, clientY: number) => {

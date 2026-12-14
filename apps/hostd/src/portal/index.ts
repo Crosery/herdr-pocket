@@ -3,6 +3,7 @@ import { randomBytes } from "node:crypto";
 import { existsSync, readdirSync } from "node:fs";
 import { stat } from "node:fs/promises";
 import { basename, dirname, resolve } from "node:path";
+import { PORTAL_HEARTBEAT_MS } from "@herdr-pocket/protocol";
 import type {
   Agent,
   HostPortalCapabilities,
@@ -62,6 +63,22 @@ export interface PortalManagerDeps {
 }
 
 const MAX_PORTAL_ITEMS = 40;
+// The non-LAN desktop path batches ACKs in pairs. One pair keeps it moving without
+// filling the network queue with stale JPEGs. Only ACK-capable browser watchers participate.
+const BROWSER_FRAME_WINDOW = 2;
+const PORTAL_RTT_HISTORY = 32;
+// Observe eight pairs before resizing. With at least one in three frames superseded,
+// the requested rate already exceeds delivery by 50%, so react after half a sample.
+const BROWSER_MOTION_SAMPLE = 8 * BROWSER_FRAME_WINDOW;
+const BROWSER_REPLACEMENT_RATIO = 0.2;
+const BROWSER_SEVERE_REPLACEMENT_RATIO = 1 / 3;
+// Preserve the existing high-rate local profile, motion quality floor and recovery
+// cadence. Only observed replacement pressure can bypass the RTT-based cooldown.
+const HIGH_RATE_FPS = 60;
+const ABR_MIN_WIDTH = 960;
+const ABR_COOLDOWN_MS = 4_000;
+const ABR_SLOW_WIDTH_FACTOR = 0.82;
+const ABR_BROWSER_MIN_QUALITY = 40; // Page.startScreencast clamps JPEGs at 40.
 const AUTO_DEDUP_MS = 4000;
 const PENDING_WINDOW_INTENT_TTL_MS = 8000;
 const EGO_SPACE_SYNC_MS = 2500;
@@ -175,12 +192,21 @@ function frameFingerprint(frame: PortalFramePayload): string {
 }
 
 interface PortalWatcher {
+  viewerId?: string;
   portalId?: string;
   agentKey?: string;
   send: (ev: PortalStreamEvent) => void;
   timer?: NodeJS.Timeout;
   heartbeatTimer?: NodeJS.Timeout;
   offBrowser?: () => void;
+  browser?: {
+    session: CdpSession;
+    pending?: PortalFramePayload;
+    probe?: NodeJS.Timeout;
+    resizedAfter?: number;
+    sent: number;
+    replaced: number;
+  };
   fps: number;
   maxWidth: number;
   quality: number;
@@ -200,6 +226,28 @@ interface PortalWatcher {
   fastStreak: number;
   lastAbrChangeAt: number;
   initialCaptureTimer?: NodeJS.Timeout;
+}
+
+function resetMotionSample(w: PortalWatcher): void {
+  if (!w.browser) return;
+  w.browser.sent = w.browser.replaced = 0;
+  // Backlog of the old size can otherwise cause another downgrade before the first
+  // frame of the new size reaches the viewer. Wait for a post-change ACK, not a timer.
+  w.browser.resizedAfter = w.browser.pending?.seq ?? w.lastSentSeq;
+}
+
+// A bounded queue can keep RTT low while replacing half the motion. Scale pixel area
+// by the delivered fraction. Never count PNG settles or the unacknowledged startup.
+function takeMotionScale(w: PortalWatcher): number {
+  const cast = w.browser;
+  if (!cast || cast.sent < 2 * BROWSER_FRAME_WINDOW) return 1;
+  const total = cast.sent + cast.replaced;
+  const loss = cast.replaced / total;
+  const severe = loss >= BROWSER_SEVERE_REPLACEMENT_RATIO;
+  if (total < (severe ? BROWSER_MOTION_SAMPLE / 2 : BROWSER_MOTION_SAMPLE)) return 1;
+  const scale = w.fps < HIGH_RATE_FPS && loss >= BROWSER_REPLACEMENT_RATIO ? Math.sqrt(cast.sent / total) : 1;
+  cast.sent = cast.replaced = 0;
+  return scale;
 }
 
 export class PortalManager {
@@ -1010,15 +1058,25 @@ export class PortalManager {
     return p;
   }
 
-  private computeBestBrowserScreencastConfig(portalId: string): { maxWidth: number; quality: number } | null {
+  private computeBestBrowserScreencastConfig(portalId: string) {
     let bestW = 0;
     let bestQ = 0;
+    let idleWidth = 0;
+    let idleQuality = 0;
     for (const w of this.streamWatchers.values()) {
       if (w.portalId !== portalId) continue;
       if (w.effectiveMaxWidth > bestW) bestW = w.effectiveMaxWidth;
       if (w.effectiveQuality > bestQ) bestQ = w.effectiveQuality;
+      idleWidth = Math.max(idleWidth, w.maxWidth);
+      idleQuality = Math.max(idleQuality, w.quality);
     }
-    return bestW > 0 && bestQ > 0 ? { maxWidth: bestW, quality: bestQ } : null;
+    if (!bestW || !bestQ) return null;
+    const reduced = idleWidth > bestW || idleQuality > bestQ;
+    return {
+      maxWidth: bestW,
+      quality: bestQ,
+      ...(reduced ? { idle: { maxWidth: idleWidth, quality: idleQuality } } : {}),
+    };
   }
 
   private syncBestBrowserScreencastConfig(portalId: string): void {
@@ -1035,6 +1093,11 @@ export class PortalManager {
     w.offBrowser?.();
     w.offBrowser = undefined;
     const sess = this.resolveBrowserSession(w.portalId);
+    if (w.browser?.session !== sess) {
+      if (w.browser?.probe) clearTimeout(w.browser.probe);
+      w.browser = sess ? { session: sess, sent: 0, replaced: 0 } : undefined;
+      w.sentAtBySeq.clear();
+    }
     if (sess) {
       const portalId = w.portalId;
       this.syncBestBrowserScreencastConfig(portalId);
@@ -1468,9 +1531,42 @@ export class PortalManager {
     return { frame: null, item };
   }
 
+  private flushBrowserFrame(w: PortalWatcher): void {
+    const cast = w.browser;
+    if (!cast?.pending || w.sentAtBySeq.size >= BROWSER_FRAME_WINDOW) return;
+    const frame = cast.pending;
+    cast.pending = undefined;
+    if (cast.probe) clearTimeout(cast.probe);
+    cast.probe = undefined;
+    if (
+      !w.portalId || this.resolveBrowserSession(w.portalId) !== cast.session ||
+      cast.session.closed || cast.session.isAuthBlackout?.()
+    ) return;
+    this.sendFrameToWatcher(w, frame, false);
+  }
+
   private sendFrameToWatcher(w: PortalWatcher, frame: PortalFramePayload, allowDedup = true): void {
     // Cached replay, explicit capture and a running screencast may race.
     if (w.lastSentSeq > 0 && frame.seq <= w.lastSentSeq) return;
+    const cast = w.browser;
+    if (cast && w.hasAck && w.sentAtBySeq.size >= BROWSER_FRAME_WINDOW) {
+      if (cast.pending && frame.seq <= cast.pending.seq) return;
+      if (cast.pending?.mime === "image/jpeg" && frame.mime === "image/jpeg") cast.replaced++;
+      cast.pending = frame;
+      if (!cast.probe) {
+        cast.probe = setTimeout(() => {
+          if (w.browser !== cast) return;
+          // More than one pair may predate the first proof that this viewer ACKs.
+          for (const seq of w.sentAtBySeq.keys()) {
+            if (w.sentAtBySeq.size < BROWSER_FRAME_WINDOW) break;
+            w.sentAtBySeq.delete(seq);
+          }
+          this.flushBrowserFrame(w);
+        }, PORTAL_HEARTBEAT_MS);
+        cast.probe.unref?.();
+      }
+      return;
+    }
     const now = Date.now();
     if (allowDedup) {
       const fp = frameFingerprint(frame);
@@ -1479,9 +1575,16 @@ export class PortalManager {
     }
     w.lastSentAt = now;
     w.lastSentSeq = frame.seq;
+    if (cast && w.hasAck && frame.mime === "image/jpeg") cast.sent++;
     w.sentAtBySeq.set(frame.seq, now);
-    if (w.sentAtBySeq.size > 32) {
-      const oldest = w.sentAtBySeq.keys().next().value;
+    if (w.sentAtBySeq.size > PORTAL_RTT_HISTORY) {
+      const history = w.sentAtBySeq.keys();
+      // Keep the opening pair until we know this viewer sends ACKs. A slow initial
+      // round trip can otherwise age out the only evidence of feedback capability.
+      if (cast && !w.hasAck) {
+        for (let i = 0; i < BROWSER_FRAME_WINDOW; i++) history.next();
+      }
+      const oldest = history.next().value;
       if (oldest !== undefined) w.sentAtBySeq.delete(oldest);
     }
     w.send({ kind: "portal_frame", ...frame });
@@ -1602,32 +1705,48 @@ export class PortalManager {
       });
   }
 
-  async sendInput(portalId: string, input: PortalInputAction): Promise<{ url?: string; title?: string; clipboardText?: string }> {
+  async sendInput(portalId: string, input: PortalInputAction, viewerId?: string): Promise<{ url?: string; title?: string; clipboardText?: string }> {
     const item = this.items.get(portalId);
     if (!item) throw new Error("回传窗口不存在或已关闭");
 
     if (input.type === "ack") {
       const now = Date.now();
       for (const w of this.streamWatchers.values()) {
-        if (w.portalId !== portalId) continue;
-        w.hasAck = true;
-        if (input.seq > w.lastAckedSeq) w.lastAckedSeq = input.seq;
+        if (w.portalId !== portalId || w.viewerId !== viewerId) continue;
         const sentAt = w.sentAtBySeq.get(input.seq);
         if (sentAt !== undefined) {
-          w.sentAtBySeq.delete(input.seq);
+          // ACKs are cumulative and can skip dropped, coalesced or superseded frames.
+          // The identity is from the authenticated connection, never the RPC payload.
+          w.hasAck = true;
+          w.lastAckedSeq = Math.max(w.lastAckedSeq, input.seq);
+          for (const seq of w.sentAtBySeq.keys()) {
+            if (seq > input.seq) break;
+            w.sentAtBySeq.delete(seq);
+          }
+          this.flushBrowserFrame(w);
           const rtt = Math.max(1, now - sentAt);
           w.rttEwmaMs = w.rttEwmaMs > 0 ? Math.round(w.rttEwmaMs * 0.7 + rtt * 0.3) : rtt;
+          if (w.browser?.resizedAfter !== undefined) {
+            if (input.seq > w.browser.resizedAfter) {
+              w.browser.resizedAfter = undefined;
+              w.browser.sent = w.browser.replaced = 0;
+            }
+            continue;
+          }
           let abrChanged = false;
-          const isHighFpsLocal = w.fps >= 60;
+          const isHighFpsLocal = w.fps >= HIGH_RATE_FPS;
           const slowThresholdMs = isHighFpsLocal ? 180 : 105;
           const slowStreakNeed = isHighFpsLocal ? 5 : 3;
-          const abrCooldownMs = 4_000;
-          if (rtt > slowThresholdMs) {
+          const canResize = now < w.lastAbrChangeAt || now - w.lastAbrChangeAt >= ABR_COOLDOWN_MS;
+          const motionScale = takeMotionScale(w);
+          if (motionScale < 1 || rtt > slowThresholdMs) {
             w.slowStreak += 1;
             w.fastStreak = 0;
-            if (w.slowStreak >= slowStreakNeed && now - w.lastAbrChangeAt >= abrCooldownMs) {
-              const nextQ = Math.max(38, w.effectiveQuality - 10);
-              const nextW = Math.max(960, Math.round(w.effectiveMaxWidth * 0.82));
+            if (motionScale < 1 || (w.slowStreak >= slowStreakNeed && canResize)) {
+              const nextQ = Math.max(w.browser ? ABR_BROWSER_MIN_QUALITY : 38, w.effectiveQuality - 10);
+              const scale = motionScale < 1 ? motionScale : ABR_SLOW_WIDTH_FACTOR;
+              const width = Math.min(w.effectiveMaxWidth, w.browser?.session.motionWidth ?? w.effectiveMaxWidth);
+              const nextW = Math.min(w.maxWidth, Math.max(ABR_MIN_WIDTH, Math.round(width * scale)));
               if (nextQ !== w.effectiveQuality || nextW !== w.effectiveMaxWidth) {
                 w.effectiveQuality = nextQ;
                 w.effectiveMaxWidth = nextW;
@@ -1636,10 +1755,10 @@ export class PortalManager {
               }
               w.slowStreak = 0;
             }
-          } else if (rtt < 55) {
+          } else if (rtt < 55 && !w.browser?.replaced) {
             w.fastStreak += 1;
             w.slowStreak = 0;
-            if (w.fastStreak >= 8 && now - w.lastAbrChangeAt >= abrCooldownMs) {
+            if (w.fastStreak >= 8 && canResize) {
               const nextQ = Math.min(w.quality, w.effectiveQuality + 6);
               const nextW = Math.min(w.maxWidth, Math.round(w.effectiveMaxWidth * 1.12));
               if (nextQ !== w.effectiveQuality || nextW !== w.effectiveMaxWidth) {
@@ -1654,6 +1773,7 @@ export class PortalManager {
             w.slowStreak = 0;
           }
           if (abrChanged && item.kind === "browser") {
+            resetMotionSample(w);
             this.syncBestBrowserScreencastConfig(portalId);
           }
         }
@@ -1663,7 +1783,7 @@ export class PortalManager {
 
     if (input.type === "config") {
       for (const [streamId, w] of this.streamWatchers) {
-        if (w.portalId !== portalId) continue;
+        if (w.portalId !== portalId || w.viewerId !== viewerId) continue;
         if (typeof input.fps === "number" && Number.isFinite(input.fps)) {
           w.fps = Math.min(480, Math.max(1, Math.round(input.fps)));
         }
@@ -1680,6 +1800,7 @@ export class PortalManager {
         }
         w.slowStreak = 0;
         w.fastStreak = 0;
+        resetMotionSample(w);
         w.lastHash = undefined;
         w.lastNativeSeq = undefined;
         if (item.kind === "window") {
@@ -1839,12 +1960,14 @@ export class PortalManager {
     streamId: string,
     params: { portalId?: string; agent?: string; fps?: number; maxWidth?: number; quality?: number; showCursor?: boolean; binaryFrames?: boolean },
     send: (ev: PortalStreamEvent) => void,
+    viewerId?: string,
   ): () => void {
     const fps = Math.min(480, Math.max(1, Number(params.fps ?? (params.portalId ? 30 : 0)) || (params.portalId ? 30 : 0)));
     const maxWidth = Math.min(3840, Math.max(480, Number(params.maxWidth ?? 1600) || 1600));
     const quality = Math.min(92, Math.max(40, Number(params.quality ?? 72) || 72));
     const showCursor = typeof params.showCursor === "boolean" ? params.showCursor : true;
     const entry: PortalWatcher = {
+      viewerId,
       portalId: params.portalId,
       agentKey: params.agent,
       send,
@@ -1897,7 +2020,7 @@ export class PortalManager {
       entry.heartbeatTimer = setInterval(() => {
         if (this.streamWatchers.get(streamId) !== entry) return;
         const curItem = this.items.get(pid);
-        if (!curItem || curItem.streamError || entry.lastSentSeq <= 0) return;
+        if (!curItem || curItem.streamError || entry.lastSentSeq <= 0 || entry.browser?.pending) return;
         if (Date.now() - (entry.lastSentAt ?? 0) >= 550) {
           entry.send({
             kind: "portal_heartbeat",
@@ -1912,7 +2035,7 @@ export class PortalManager {
             at: Date.now(),
           });
         }
-      }, 400);
+      }, PORTAL_HEARTBEAT_MS);
       entry.heartbeatTimer.unref?.();
     }
 
@@ -1935,6 +2058,8 @@ export class PortalManager {
     if (w.timer) clearTimeout(w.timer);
     if (w.heartbeatTimer) clearInterval(w.heartbeatTimer);
     if (w.initialCaptureTimer) clearTimeout(w.initialCaptureTimer);
+    if (w.browser?.probe) clearTimeout(w.browser.probe);
+    w.browser = undefined;
     w.offBrowser?.();
     if (w.portalId) {
       if (![...this.streamWatchers.values()].some(other => other.portalId === w.portalId)) this.stopEgoPage(w.portalId);

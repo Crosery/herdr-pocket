@@ -1,6 +1,7 @@
 import { DirectDialPool, transportTraffic } from "./transportTraffic";
 import {
   PROTOCOL_VERSION,
+  portalFrameAckBudgetMs,
   type Agent,
   type ClientFrame,
   type Device,
@@ -1996,6 +1997,8 @@ class SocketClient {
     }
     const id = `r${++this.seq}`;
     const startedAt = Date.now();
+    const ackBudget = portalFrameAckBudgetMs(method, params, "relay");
+    if (ackBudget !== null) timeoutMs = Math.min(timeoutMs, ackBudget);
     return new Promise((resolve, reject) => {
       let dueAt = startedAt + timeoutMs;
       let wakeExtended = false;
@@ -2007,7 +2010,7 @@ class SocketClient {
       const onTimeout = () => {
         if (this.pending.get(id) !== entry) return;
         const firedAt = Date.now();
-        if (directRpcTimeoutVerdict({ firedAt, dueAt, wakeExtended }) === "extend_wake_grace") {
+        if (ackBudget === null && directRpcTimeoutVerdict({ firedAt, dueAt, wakeExtended }) === "extend_wake_grace") {
           const overrunS = Math.max(1, Math.round((firedAt - dueAt) / 1000));
           wakeExtended = true;
           dueAt = firedAt + DIRECT_RPC_WAKE_GRACE_MS;

@@ -2650,6 +2650,19 @@ export interface PortalFramePayload {
   at: number;
 }
 
+/** hostd sends one probe with the latest pending frame per heartbeat when feedback is missing. */
+export const PORTAL_HEARTBEAT_MS = 400;
+
+// Only cumulative frame receipts can be superseded. Reserve half a probe period
+// on short paths for the next ACK to reach hostd, and allow the full period on
+// longer paths. Choose by the actual RPC route, which may have changed since RX.
+export function portalFrameAckBudgetMs(method: RpcMethod, params: unknown, route: PortalFrameTransport): number | null {
+  if (method !== "portal.input") return null;
+  const input = (params as RpcParams<"portal.input"> | null)?.input;
+  if (input?.type !== "ack" || !Number.isSafeInteger(input.seq) || input.seq <= 0) return null;
+  return route === "lan-p2p" || route === "local" ? PORTAL_HEARTBEAT_MS / 2 : PORTAL_HEARTBEAT_MS;
+}
+
 // A quiet stream can lose the final image even when the control channel stays
 // healthy. Retry once per subsequent idle signal, with two retries for a lost
 // response. Repeated heartbeats for the same sequence never start a poll loop.

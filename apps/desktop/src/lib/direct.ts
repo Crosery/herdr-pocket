@@ -14,6 +14,7 @@ import {
   WEBRTC_RPC_CHANNEL,
   formatDirectWsHost,
   isSafeIdempotentReadRpc,
+  portalFrameAckBudgetMs,
   selectWebRtcStunUrls,
   WEBRTC_GATHER_BUDGET_MS,
   decodeBinaryPortalStreamFrame,
@@ -2562,6 +2563,8 @@ export class DirectLink {
     }
     const id = `d${++this.seq}`;
     const startedAt = Date.now();
+    const ackBudget = portalFrameAckBudgetMs(method, params, this.linkKind);
+    if (ackBudget !== null) timeoutMs = Math.min(timeoutMs, ackBudget);
     const lane: "fast" | "bulk" = WEBRTC_FAST_LANE_METHODS.has(method) ? "fast" : "bulk";
     const sentAuxChannel: "fast" | "bulk" | null =
       this.transportKind === "webrtc"
@@ -2584,6 +2587,13 @@ export class DirectLink {
       };
       const onTimeout = () => {
         if (this.pending.get(id) !== entry) return;
+        // A later receipt supersedes this one. Its short deadline says nothing
+        // about socket health. Keep the ordinary ping and input watchdogs intact.
+        if (ackBudget !== null) {
+          this.pending.delete(id);
+          reject(new DirectError("timeout", "画面确认超时", true));
+          return;
+        }
         const firedAt = Date.now();
         if (directRpcTimeoutVerdict({ firedAt, dueAt, wakeExtended }) === "extend_wake_grace") {
           const overrunS = Math.max(1, Math.round((firedAt - dueAt) / 1000));

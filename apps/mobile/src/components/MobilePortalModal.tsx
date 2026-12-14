@@ -1041,7 +1041,8 @@ export function MobilePortalModal({
       const seq = pendingAckSeq;
       ackInFlight = true;
       lastAckedSeq = seq;
-      void call(agent.deviceId, "portal.input", { portalId: active.id, input: { type: "ack", seq } }, 4000)
+      // The active transport bounds this receipt by the host's next probe.
+      void call(agent.deviceId, "portal.input", { portalId: active.id, input: { type: "ack", seq } })
         .catch(() => {})
         .finally(() => {
           ackInFlight = false;

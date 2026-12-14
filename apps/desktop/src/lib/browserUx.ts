@@ -7,7 +7,7 @@
  *
  * Zero React or DOM globals required at import time.
  */
-import type { PortalInputAction } from "@herdr-pocket/protocol";
+import type { PortalFrameTransport, PortalInputAction } from "@herdr-pocket/protocol";
 
 type WheelInput = Extract<PortalInputAction, { type: "wheel" }>;
 type SendWheel = (input: WheelInput) => Promise<unknown> | void;
@@ -19,37 +19,142 @@ export function wheelPixels(dx: number, dy: number, mode: number, line: number, 
   return [dx, dy];
 }
 
-/** Start immediately on loopback. Overlap one RPC with the previous one and
- * retain just one accumulated delta at the latest pointer when both are busy. */
+// Overlap a pair of local dispatches. Four remote credits cover two 60 Hz frames
+// of round-trip delay on a 120 Hz display. Merge excess motion instead of replaying it.
+const LOCAL_WHEEL_CREDIT = 2;
+const REMOTE_WHEEL_CREDIT = 4;
+// Keep the existing display-paced limits for OS windows, VPN, WebRTC and relay.
+const DIRECT_WHEEL_INTERVAL_MS = 8;
+const RELAY_WHEEL_INTERVAL_MS = 28;
+// Allow a full 30 Hz display interval (two 60 Hz frames) before draining input
+// without a paint. WebKit can suspend rAF while still delivering wheel events.
+const WHEEL_FRAME_DEADLINE_MS = Math.ceil(1000 / 30);
+
+function mergeWheel(previous: WheelInput | undefined, next: WheelInput): WheelInput {
+  return previous
+    ? { ...next, deltaX: previous.deltaX + next.deltaX, deltaY: previous.deltaY + next.deltaY }
+    : next;
+}
+
+/** One accumulated delta at the latest pointer even if the transport stops responding. */
 export function createLocalWheelQueue() {
-  const capacity = 2;
   let active = 0;
-  let pending: { input: WheelInput; send: SendWheel } | undefined;
+  let generation = 0;
+  let pending: { input: WheelInput; send: SendWheel; capacity: number } | undefined;
   const drain = async () => {
-    if (!pending || active >= capacity) return;
+    if (!pending || active >= pending.capacity) return;
     const { input, send } = pending;
     pending = undefined;
     if (!input.deltaX && !input.deltaY) return;
+    const owner = generation;
     active++;
     try {
       await send(input);
     } catch {
       // A failed RPC may have reached the browser. Never replay its delta.
     } finally {
-      active--;
-      if (pending) void drain();
+      if (generation === owner) {
+        active--;
+        if (pending) void drain();
+      }
     }
   };
   return {
-    push(input: WheelInput, send: SendWheel) {
+    push(input: WheelInput, send: SendWheel, capacity = LOCAL_WHEEL_CREDIT) {
       if (!Number.isFinite(input.deltaX) || !Number.isFinite(input.deltaY)) return;
-      if (pending) {
-        input = { ...input, deltaX: pending.input.deltaX + input.deltaX, deltaY: pending.input.deltaY + input.deltaY };
-      }
-      pending = { input, send };
+      pending = { input: mergeWheel(pending?.input, input), send, capacity };
       if (active < capacity) void drain();
     },
-    clear() { pending = undefined; },
+    clear() {
+      generation++;
+      active = 0;
+      pending = undefined;
+    },
+  };
+}
+
+/** Start browser scroll immediately on loopback and LAN. A promotion absorbs any
+ * unflushed relay delta and cancels its tick, so switching paths cannot double-scroll. */
+export function createStageWheelQueue(
+  schedule: (fn: () => void) => number = fn => requestAnimationFrame(fn),
+  cancel: (id: number) => void = id => cancelAnimationFrame(id),
+) {
+  const queue = createLocalWheelQueue();
+  type WheelTick = { frame: number; deadline?: ReturnType<typeof setTimeout> };
+  let tick: WheelTick | undefined;
+  let lastSent = -Infinity;
+  let pending: { input: WheelInput; send: SendWheel; transport: PortalFrameTransport; browser: boolean } | undefined;
+  const cancelTick = () => {
+    if (!tick) return;
+    cancel(tick.frame);
+    if (tick.deadline !== undefined) clearTimeout(tick.deadline);
+    tick = undefined;
+  };
+  const scheduleTick = () => {
+    if (!tick) {
+      const owner: WheelTick = {
+        frame: schedule(() => {
+          if (tick !== owner) return;
+          if (owner.deadline !== undefined) clearTimeout(owner.deadline);
+          tick = undefined;
+          flush();
+        }),
+      };
+      tick = owner;
+    }
+    // Arm once for real queued input, never for the idle tick following a LAN
+    // send. Neither an old frame nor a late timeout may drain a new tab.
+    if (pending?.browser && tick.deadline === undefined) {
+      const owner = tick;
+      owner.deadline = setTimeout(() => {
+        if (tick !== owner) return;
+        cancelTick();
+        flush();
+      }, WHEEL_FRAME_DEADLINE_MS);
+    }
+  };
+  const flush = () => {
+    if (!pending) return;
+    const { input, send, transport, browser } = pending;
+    const lanBrowser = browser && transport === "lan-p2p";
+    const interval = transport === "local" || lanBrowser
+      ? 0
+      : transport === "relay" ? RELAY_WHEEL_INTERVAL_MS : DIRECT_WHEEL_INTERVAL_MS;
+    const now = performance.now();
+    if (now - lastSent < interval) {
+      scheduleTick();
+      return;
+    }
+    pending = undefined;
+    if (!input.deltaX && !input.deltaY) return;
+    lastSent = now;
+    if (browser) queue.push(input, send, REMOTE_WHEEL_CREDIT);
+    else void Promise.resolve(send(input)).catch(() => {});
+    if (lanBrowser) scheduleTick();
+  };
+  return {
+    push(input: WheelInput, send: SendWheel, transport: PortalFrameTransport, browser: boolean) {
+      if (!Number.isFinite(input.deltaX) || !Number.isFinite(input.deltaY)) return;
+      input = mergeWheel(pending?.input, input);
+      // Leading edge is immediate. Subsequent LAN samples share the next display
+      // tick so a high-rate trackpad doesn't generate unseen full-screen JPEGs.
+      const startLan = transport === "lan-p2p" && (tick === undefined || (pending && pending.transport !== transport));
+      if (browser && (transport === "local" || startLan)) {
+        cancelTick();
+        pending = undefined;
+        if (startLan) scheduleTick();
+        queue.push(input, send, transport === "local" ? LOCAL_WHEEL_CREDIT : REMOTE_WHEEL_CREDIT);
+      } else {
+        pending = { input, send, transport, browser };
+        scheduleTick();
+      }
+    },
+    clear() {
+      cancelTick();
+      pending = undefined;
+      lastSent = -Infinity;
+      queue.clear();
+    },
   };
 }
 
