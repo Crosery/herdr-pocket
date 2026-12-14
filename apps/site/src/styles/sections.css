@@ -547,7 +547,7 @@
   margin-top: 10px;
 }
 
-/* ================= Section 2: Scroll-Choreographed Zero-Click Product Workbench ================= */
+/* ================= Section 2: Scroll-Choreographed Real Product Showcase ================= */
 .workbench {
   padding-top: clamp(36px, 5vh, 64px);
   padding-bottom: clamp(44px, 6vh, 72px);
@@ -563,130 +563,217 @@
 
 @media (min-width: 901px) and (prefers-reduced-motion: no-preference) {
   .wb-scrolly {
-    min-height: 340vh;
+    min-height: 320vh;
   }
   .wb-sticky {
     position: sticky;
-    top: 66px;
-    padding-top: 12px;
-    padding-bottom: 16px;
+    top: 62px;
+    padding-top: 8px;
+    padding-bottom: 14px;
   }
 }
 
-.wb-sec-head {
+.wb-head {
+  max-width: 720px;
   margin-bottom: 18px;
 }
 
-.wb-eyebrow-row {
-  display: flex;
-  flex-wrap: wrap;
-  align-items: center;
-  gap: 10px;
-  margin-bottom: 12px;
+.wb-head .lead {
+  margin-top: 8px;
+  max-width: 680px;
 }
 
-.wb-eyebrow-row .eyebrow {
-  margin-bottom: 0;
+/* 4-Column Editorial Scroll-Sync Chapter Ledger (replaces capsule pills) */
+.wb-chapters {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 14px;
+  margin-bottom: 16px;
 }
 
-.wb-story-pill {
-  display: inline-flex;
-  align-items: center;
-  gap: 7px;
-  padding: 3px 10px;
-  border-radius: 999px;
-  border: 1px solid var(--line-2);
-  background: var(--surface-strong);
-  font-family: var(--font-mono);
-  font-size: 11px;
-  font-weight: 700;
-  letter-spacing: 0.04em;
-  color: var(--ink-2);
-}
-
-.wb-story-step {
-  color: var(--ink);
-}
-
-.mode-tabs {
-  display: inline-flex;
-  flex-wrap: wrap;
-  gap: 5px;
-  padding: 5px;
-  border-radius: 999px;
-  background: var(--surface);
-  border: 1px solid var(--line);
-  -webkit-backdrop-filter: blur(18px);
-  backdrop-filter: blur(18px);
-  box-shadow: var(--specular), var(--shadow-sm);
-}
-
-.mode-tab {
+.wb-chap {
   position: relative;
-  overflow: hidden;
-  padding: 8px 15px;
-  border-radius: 999px;
-  font-size: 13.5px;
-  font-weight: 650;
-  color: var(--ink-2);
-  white-space: nowrap;
-  transition: background-color 0.2s ease, color 0.2s ease, box-shadow 0.2s ease;
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 4px;
+  padding: 12px 4px 8px;
+  text-align: left;
+  border-top: 1px solid var(--line-2);
+  color: var(--ink-3);
+  transition: color 0.22s ease, opacity 0.22s ease;
 }
 
-.mode-tab:hover {
+.wb-chap:hover {
+  color: var(--ink-2);
+}
+
+.wb-chap.is-on {
   color: var(--ink);
 }
 
-.mode-tab.is-on {
-  background: var(--accent);
-  color: var(--accent-ink);
-  box-shadow: var(--shadow-sm);
-}
-
-.mode-tab-prog {
+.wb-chap-bar {
   position: absolute;
-  left: 12px;
-  right: 12px;
-  bottom: 3px;
+  top: -1.5px;
+  left: 0;
+  right: 0;
   height: 2px;
-  border-radius: 999px;
-  background: rgba(246, 245, 241, 0.65);
+  background: var(--ink);
   transform-origin: left center;
-  transform: scaleX(var(--tab-p, 0));
-  opacity: 0;
-  transition: opacity 0.2s ease;
+  transform: scaleX(var(--chap-p, 0));
+  transition: transform 0.12s linear;
   pointer-events: none;
 }
 
-.mode-tab.is-on .mode-tab-prog {
-  opacity: 1;
+.wb-chap-head {
+  display: inline-flex;
+  align-items: baseline;
+  gap: 7px;
 }
 
-.wb-shell {
-  border-radius: var(--r-xl);
-  background: var(--surface-strong);
-  border: 1px solid var(--line-2);
-  -webkit-backdrop-filter: blur(24px) saturate(1.18);
-  backdrop-filter: blur(24px) saturate(1.18);
-  box-shadow: var(--specular), var(--shadow-lg);
+.wb-chap-num {
+  font-family: var(--font-mono);
+  font-size: 11px;
+  font-weight: 700;
+  opacity: 0.65;
+}
+
+.wb-chap-head strong {
+  font-family: var(--font-display);
+  font-size: 14px;
+  font-weight: 720;
+  letter-spacing: -0.015em;
+}
+
+.wb-chap-desc {
+  font-size: 12px;
+  line-height: 1.45;
+  color: var(--ink-3);
+  transition: color 0.22s ease;
+}
+
+.wb-chap.is-on .wb-chap-desc {
+  color: var(--ink-2);
+}
+
+/* Full-Bleed Real Desktop Application Frame */
+.wb-shell.wb-real-stage {
+  border-radius: 18px;
+  background: #ffffff;
+  border: 1px solid color-mix(in srgb, var(--ink) 14%, transparent);
+  box-shadow:
+    0 1px 2px rgba(17, 18, 20, 0.06),
+    0 28px 68px -28px rgba(17, 18, 20, 0.22);
   overflow: hidden;
   transform-origin: center top;
-  transition: transform 0.35s var(--ease-out), box-shadow 0.35s var(--ease-out);
+  transition: transform 0.35s var(--ease-out);
 }
 
-.wb-panel {
-  animation: wb-panel-enter 0.38s var(--ease-out);
+.wb-scene {
+  position: relative;
+  width: 100%;
+  animation: wb-scene-in 0.42s var(--ease-out);
 }
 
-@keyframes wb-panel-enter {
+@keyframes wb-scene-in {
   from {
     opacity: 0;
-    transform: translateY(8px);
+    transform: scale(1.012);
   }
   to {
     opacity: 1;
-    transform: translateY(0);
+    transform: scale(1);
   }
+}
+
+.wb-scene-img {
+  width: 100%;
+  height: auto;
+  max-height: min(64vh, 620px);
+  object-fit: cover;
+  object-position: top center;
+  display: block;
+}
+
+/* Compact Floating Interactive Quick-Ask Dock for Scene 02 (Xiaoyang Assistant) */
+.wb-xy-dock {
+  position: absolute;
+  left: 22px;
+  right: 22px;
+  bottom: 16px;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px 16px;
+  padding: 12px 16px;
+  border-radius: 14px;
+  background: rgba(253, 252, 250, 0.94);
+  border: 1px solid color-mix(in srgb, var(--ink) 14%, transparent);
+  -webkit-backdrop-filter: blur(16px);
+  backdrop-filter: blur(16px);
+  box-shadow: 0 14px 36px -14px rgba(17, 18, 20, 0.22);
+}
+
+.wb-xy-dock-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px 12px;
+  flex: 1 1 420px;
+  min-width: 0;
+}
+
+.wb-xy-dock-q {
+  padding: 4px 10px;
+  border-radius: 8px;
+  background: var(--ink);
+  color: var(--bg);
+  font-size: 12.5px;
+  font-weight: 650;
+  white-space: nowrap;
+}
+
+.wb-xy-dock-think {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  font-family: var(--font-mono);
+  font-size: 12px;
+  color: var(--ink-2);
+}
+
+.wb-xy-dock-a {
+  font-size: 13px;
+  line-height: 1.48;
+  color: var(--ink);
+  min-width: 0;
+  flex: 1;
+}
+
+.wb-xy-dock-prompts {
+  display: inline-flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  flex: none;
+}
+
+.wb-xy-chip {
+  padding: 5px 11px;
+  border-radius: 999px;
+  border: 1px solid var(--line-2);
+  background: #ffffff;
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--ink-2);
+  transition: border-color 0.16s ease, color 0.16s ease, background-color 0.16s ease;
+}
+
+.wb-xy-chip:hover,
+.wb-xy-chip.is-on {
+  border-color: var(--ink);
+  color: var(--ink);
+  background: var(--surface-subtle);
 }
 
 .wb-chrome {
@@ -2879,11 +2966,14 @@ html[data-theme="dark"] .lwb-xy-portrait-wrap {
   .nav-links {
     display: none;
   }
-  .wb-panel[data-live-panel="workbench"],
-  .lwb-split,
-  .lwb-xy-grid,
-  .lwb-br-layout,
-  .lwb-hw-body,
+  .wb-chapters {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 10px 14px;
+  }
+  .wb-xy-dock {
+    position: static;
+    margin: 10px;
+  }
   .dl-hero {
     grid-template-columns: 1fr;
   }
