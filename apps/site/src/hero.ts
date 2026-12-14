@@ -206,10 +206,12 @@ function initLiveWorkbench(): void {
     activeMode = next;
     const idx = Math.max(0, modeOrder.indexOf(next));
     document.documentElement.dataset.scrollyAct = String(idx);
+    const manualMode = !scrollyEl || reducedMotion() || window.innerWidth <= 900;
     tabs.forEach((btn) => {
       const on = btn.dataset.liveTab === next;
       btn.classList.toggle("is-on", on);
       btn.setAttribute("aria-selected", String(on));
+      if (manualMode) btn.style.setProperty("--chap-p", on ? "1" : "0");
     });
     panels.forEach((p) => {
       p.classList.toggle("is-hidden", p.dataset.livePanel !== next);

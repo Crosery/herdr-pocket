@@ -84,6 +84,11 @@ test("CONTRACT-SITE-MANGA-01: site locks to manga paper light theme, removes gre
     /removeEventListener\(\s*"pointermove"/,
     "atmosphere must detach pointermove when prefers-reduced-motion turns on",
   );
+  assert.match(
+    heroTs,
+    /const manualMode\s*=\s*!scrollyEl\s*\|\|\s*reducedMotion\(\)\s*\|\|\s*window\.innerWidth\s*<=\s*900;[\s\S]*if\s*\(manualMode\)\s*btn\.style\.setProperty\("--chap-p",\s*on\s*\?\s*"1"\s*:\s*"0"\)/,
+    "manual mode (<=900px or reduced-motion) must immediately sync the black --chap-p indicator bar when tapping chapters 02/03/04",
+  );
   for (const shot of ["desktop-light.webp", "assistant-light.webp", "browser-ai-light.webp", "telemetry-light.webp"]) {
     const p = resolve(ROOT, "apps/site/public/assets/showcase", shot);
     assert.ok(existsSync(p), `missing fresh real desktop capture: ${shot}`);
