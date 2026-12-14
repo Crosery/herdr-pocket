@@ -2515,7 +2515,7 @@
 }
 
 .v3-row.in-split {
-  background: color-mix(in srgb, var(--ink) 2.5%, transparent);
+  background: transparent;
 }
 
 .v3-row.in-split:hover,

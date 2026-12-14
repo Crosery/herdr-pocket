@@ -10397,3 +10397,8 @@ html[data-client="h5"] .mobile-shell {
     animation: none;
   }
 }
+
+html[data-app-focused="false"] .ext-detail-stage,
+:root:is([data-idle], [data-calm], [data-blurred], [data-user-idle]) .ext-detail-stage {
+  animation: none !important;
+}
