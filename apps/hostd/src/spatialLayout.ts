@@ -1383,84 +1383,113 @@ function tryParsePeerEnvelope(text: string): { from: string; text: string } | nu
   return null;
 }
 
-function projectPublicThreadEvent(
+function projectPublicThreadEvents(
   ev: ConvEvent,
   assistantSender: string,
-): ThreadReadEvent | null {
+  trustedProjected = false,
+): ThreadReadEvent[] {
   // Never output partial in-flight streams, hidden reasoning, usage ticks, or turn markers.
-  if (ev.partial === true) return null;
+  if (ev.partial === true) return [];
   if (ev.kind === "reasoning" || ev.kind === "usage" || ev.kind === "turn_start" || ev.kind === "turn_end") {
-    return null;
+    return [];
   }
   if (ev.kind === "user_message") {
-    if (ev.synthetic) return null;
-    const peer = tryParsePeerEnvelope(ev.text);
+    if (ev.synthetic) return [];
+    // When events have already passed through `PeerTimeline.projectMany` (all production Host paths),
+    // any remaining `user_message` is strictly untrusted human text and MUST NEVER be relabeled by
+    // parsing raw JSON envelopes (standalone or mixed).
+    const peer = trustedProjected ? null : tryParsePeerEnvelope(ev.text);
     const text = sanitizeThreadText(peer ? peer.text : ev.text).trim();
-    if (!text) return null;
-    return {
-      eventId: ev.id,
-      role: "user",
-      kind: ev.kind,
-      sender: peer ? peer.from : "user",
-      ts: ev.ts,
-      text,
-      ...(ev.pos ? { pos: ev.pos } : {}),
-    };
+    if (!text) return [];
+    return [
+      {
+        eventId: ev.id,
+        role: "user",
+        kind: ev.kind,
+        sender: peer ? peer.from : "user",
+        ts: ev.ts,
+        text,
+        ...(ev.pos ? { pos: ev.pos } : {}),
+      },
+    ];
   }
   if (ev.kind === "assistant_message") {
     const text = sanitizeThreadText(ev.text).trim();
-    if (!text) return null;
-    return {
-      eventId: ev.id,
-      role: "assistant",
-      kind: ev.kind,
-      sender: assistantSender,
-      ts: ev.ts,
-      text,
-      ...(ev.pos ? { pos: ev.pos } : {}),
-    };
+    if (!text) return [];
+    return [
+      {
+        eventId: ev.id,
+        role: "assistant",
+        kind: ev.kind,
+        sender: assistantSender,
+        ts: ev.ts,
+        text,
+        ...(ev.pos ? { pos: ev.pos } : {}),
+      },
+    ];
   }
   if (ev.kind === "tool_call") {
     // Strip ALL private tool inputs; keep only the public tool name summary.
-    return {
-      eventId: ev.id,
-      role: "tool",
-      kind: ev.kind,
-      sender: assistantSender,
-      ts: ev.ts,
-      text: `[tool_call: ${ev.name}]`,
-      ...(ev.pos ? { pos: ev.pos } : {}),
-    };
+    return [
+      {
+        eventId: ev.id,
+        role: "tool",
+        kind: ev.kind,
+        sender: assistantSender,
+        ts: ev.ts,
+        text: `[tool_call: ${ev.name}]`,
+        ...(ev.pos ? { pos: ev.pos } : {}),
+      },
+    ];
   }
   if (ev.kind === "tool_result") {
     const text = sanitizeThreadText(ev.output ?? "").trim();
-    if (!text) return null;
-    return {
-      eventId: ev.id,
-      role: "tool",
-      kind: ev.kind,
-      sender: ev.name ? `tool:${ev.name}` : "tool",
-      ts: ev.ts,
-      text,
-      ...(ev.pos ? { pos: ev.pos } : {}),
-    };
+    if (!text) return [];
+    return [
+      {
+        eventId: ev.id,
+        role: "tool",
+        kind: ev.kind,
+        sender: ev.name ? `tool:${ev.name}` : "tool",
+        ts: ev.ts,
+        text,
+        ...(ev.pos ? { pos: ev.pos } : {}),
+      },
+    ];
   }
   if (ev.kind === "system") {
+    if (ev.subtype === "peer" && ev.peer) {
+      const text = sanitizeThreadText(ev.text).trim();
+      if (!text) return [];
+      return [
+        {
+          eventId: ev.id,
+          role: "user",
+          kind: ev.kind,
+          sender: ev.peer.sender.agent,
+          ts: ev.ts,
+          text,
+          ...(ev.pos ? { pos: ev.pos } : {}),
+        },
+      ];
+    }
     const allowedSubtypes = new Set(["compact", "model_switch", "command_output", "command_error"]);
-    if (!ev.subtype || !allowedSubtypes.has(ev.subtype)) return null;
+    if (!ev.subtype || !allowedSubtypes.has(ev.subtype)) return [];
     const text = sanitizeThreadText(ev.summary || ev.text).trim();
-    if (!text) return null;
-    return {
-      eventId: ev.id,
-      role: "system",
-      kind: ev.kind,
-      sender: "system",
-      ts: ev.ts,
-      text,
-      ...(ev.pos ? { pos: ev.pos } : {}),
-    };
+    if (!text) return [];
+    return [
+      {
+        eventId: ev.id,
+        role: "system",
+        kind: ev.kind,
+        sender: "system",
+        ts: ev.ts,
+        text,
+        ...(ev.pos ? { pos: ev.pos } : {}),
+      },
+    ];
   }
-  return null;
+  return [];
 }
 
 function measureSerializedBytes(obj: unknown): number {
@@ -1479,6 +1508,8 @@ export function formatBudgetedThreadEvents(opts: {
   upstreamNextBefore?: string | null;
   maxBytes?: number;
   before?: string;
+  /** True when `rawEvents` were already cryptographically projected via `PeerTimeline.projectMany`. */
+  trustedProjected?: boolean;
 }): ThreadReadResult {
   const effectiveMaxBytes =
     opts.maxBytes !== undefined && Number.isFinite(opts.maxBytes)
@@ -1491,8 +1522,8 @@ export function formatBudgetedThreadEvents(opts: {
 
   const projected: ThreadReadEvent[] = [];
   for (const ev of opts.rawEvents) {
-    const p = projectPublicThreadEvent(ev, assistantSender);
-    if (p) projected.push(p);
+    const items = projectPublicThreadEvents(ev, assistantSender, Boolean(opts.trustedProjected));
+    if (items.length > 0) projected.push(...items);
   }
 
   // Apply explicit cursor slicing when paging backward (supports both `ev:<id>` and `msg:<id>:<offset>`).
