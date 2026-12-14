@@ -19,6 +19,29 @@ function prefersReducedMotion(): boolean {
   return typeof window !== "undefined" && Boolean(window.matchMedia?.("(prefers-reduced-motion: reduce)").matches);
 }
 
+function usePrefersReducedMotion(): boolean {
+  const [reduced, setReduced] = useState<boolean>(() => prefersReducedMotion());
+  useEffect(() => {
+    if (typeof window === "undefined" || typeof window.matchMedia !== "function") return;
+    const mq = window.matchMedia("(prefers-reduced-motion: reduce)");
+    const sync = (ev?: MediaQueryListEvent) => {
+      setReduced(typeof ev?.matches === "boolean" ? ev.matches : mq.matches);
+    };
+    sync();
+    if (typeof mq.addEventListener === "function") {
+      mq.addEventListener("change", sync);
+      return () => mq.removeEventListener("change", sync);
+    }
+    const legacy = mq as MediaQueryList & {
+      addListener?: (cb: (ev: MediaQueryListEvent) => void) => void;
+      removeListener?: (cb: (ev: MediaQueryListEvent) => void) => void;
+    };
+    legacy.addListener?.(sync);
+    return () => legacy.removeListener?.(sync);
+  }, []);
+  return reduced;
+}
+
 /**
  * Centered Big-Head Companion Portrait + Rolling-Out Avatar Reel Chooser.
  * Clicking the big-head portrait smoothly rolls out all companion personas horizontally
@@ -62,7 +85,8 @@ export const AssistantAvatarChooser = memo(function AssistantAvatarChooser({
       ? rawMotionPath
       : assetUrl(rawMotionPath)
     : null;
-  const playMotion = Boolean(motionSrc && !prefersReducedMotion());
+  const reducedMotion = usePrefersReducedMotion();
+  const playMotion = Boolean(motionSrc && !reducedMotion);
 
   // Pause/resume motion video cleanly when tab hides or window blurs to keep idle GPU at 0%.
   useEffect(() => {
@@ -96,7 +120,7 @@ export const AssistantAvatarChooser = memo(function AssistantAvatarChooser({
   }, [open]);
 
   const playPop = useCallback(() => {
-    if (prefersReducedMotion()) return;
+    if (reducedMotion || prefersReducedMotion()) return;
     portraitRef.current?.animate?.(
       [
         { transform: "scale(0.84) rotate(-8deg)" },
@@ -105,7 +129,7 @@ export const AssistantAvatarChooser = memo(function AssistantAvatarChooser({
       ],
       { duration: 420, easing: "cubic-bezier(0.34, 1.56, 0.64, 1)" },
     );
-  }, []);
+  }, [reducedMotion]);
 
   const syncTrayBounds = useCallback(() => {
     if (typeof window === "undefined") return;
