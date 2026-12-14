@@ -475,6 +475,12 @@ export interface HostOptions {
   log?: (msg: string) => void;
 }
 
+/** Base64 encoding consumes the view synchronously. Do not copy its backing image first. */
+function portalBase64(bytes: Uint8Array): string {
+  const view = Buffer.isBuffer(bytes) ? bytes : Buffer.from(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+  return view.toString("base64");
+}
+
 function isExitedToShell(a: Agent): boolean {
   return Boolean((a as Agent & { exitedToShell?: boolean }).exitedToShell);
 }
@@ -922,7 +928,7 @@ export class Host {
   logs = new LogBuffer();
   private logTimer: NodeJS.Timeout | null = null;
   private urgentLogTimer: NodeJS.Timeout | null = null;
-  private stopTelemetry: (() => void) | null = null;
+  private stopTelemetry: ReturnType<typeof startHostTelemetry> | null = null;
   /** How often the log ring is uploaded. */
   logEveryMs = 5_000;
   /** How long agent.create waits for a program before typing its first task (tests shorten it). */
@@ -1048,11 +1054,15 @@ export class Host {
     this.direct = new DirectServer({
       port: opts.config.directPort,
       hostId: () => this.deviceId,
-      onOpen: (peer) => this.note("info", "direct", `direct peer open ${this.who(peer.deviceId)} (${peer.tag})`),
+      onOpen: (peer) => {
+        this.note("info", "direct", `direct peer open ${this.who(peer.deviceId)} (${peer.tag})`);
+        this.stopTelemetry?.notifyActivity();
+      },
       onFrame: (peer, f) => this.onDirectFrame(peer, f),
       onClose: (peer) => {
         this.note("info", "direct", `direct peer closed ${this.who(peer.deviceId)} (${peer.tag})`);
         this.stopStreams((id) => id.startsWith(peer.tag));
+        this.stopTelemetry?.notifyActivity();
       },
       onHttpRequest: async (req, res) =>
         (await this.chunkedPut.handleHttpRequest(req, res)) ||
@@ -2480,12 +2490,8 @@ export class Host {
           const buffered = this.streamPeerBufferedBytes?.get(id)?.() ?? 0;
           if (buffered > 512 * 1024) return;
         }
-        const imageBytes = pf.rawBytes
-          ? (Buffer.isBuffer(pf.rawBytes) ? pf.rawBytes : Buffer.from(pf.rawBytes))
-          : pf.data
-            ? Buffer.from(pf.data, "base64")
-            : Buffer.alloc(0);
-        if (imageBytes.byteLength > 0) {
+        const imageBytes = pf.rawBytes ?? (pf.data ? Buffer.from(pf.data, "base64") : undefined);
+        if (imageBytes?.byteLength) {
           const { kind: _k, data: _d, rawBytes: _r, ...restMeta } = pf;
           const meta: PortalBinaryFrameMeta = { ...restMeta, byteLength: imageBytes.byteLength };
           binTarget.send(encodeBinaryPortalStreamFrame(binTarget.wireId, meta, imageBytes));
@@ -2500,7 +2506,7 @@ export class Host {
       if (pf.rawBytes !== undefined) {
         const { rawBytes, ...jsonEv } = pf;
         if (!jsonEv.data && rawBytes.byteLength > 0) {
-          jsonEv.data = (Buffer.isBuffer(rawBytes) ? rawBytes : Buffer.from(rawBytes)).toString("base64");
+          jsonEv.data = portalBase64(rawBytes);
         }
         if (jsonEv.byteLength === undefined) jsonEv.byteLength = rawBytes.byteLength;
         const frame: ClientFrame = { type: "stream_event", id, event: jsonEv };
@@ -3457,6 +3463,7 @@ export class Host {
         );
         partialStop = stop;
         this.streamStops.set(f.id, stop);
+        this.stopTelemetry?.notifyActivity();
         partialStop = null;
         this.note("info", "stream", `portal stream open from ${this.who(f.from)}`, { direct: Boolean(reply), binary: Boolean(p.binaryFrames === true && replyBinary), agent: agentObj?.key });
         out({
@@ -3650,6 +3657,7 @@ export class Host {
           throw new RpcFailure("not_found", earlyClose.error.message || "终端流已关闭");
         }
         this.streamStops.set(f.id, stop);
+        this.stopTelemetry?.notifyActivity();
         partialStop = null;
         opened = true;
         this.note("info", "stream", `terminal stream open ${a.key} from ${this.who(f.from)}`, { direct: Boolean(reply), raw: openedRaw });
@@ -3893,6 +3901,7 @@ export class Host {
         offLive?.();
         offLive = null;
       });
+      this.stopTelemetry?.notifyActivity();
       this.note("info", "stream", `session stream open ${a.key} from ${this.who(f.from)}`, { direct: Boolean(reply), sub: typeof p.sub === "string" ? p.sub : undefined });
       out({ type: "stream_open", id: f.id, result: { kind: "session", sessionKey } });
     } catch (e) {
@@ -3909,6 +3918,7 @@ export class Host {
         const stopFn = this.streamStops.get(f.id);
         if (stopFn) {
           this.streamStops.delete(f.id);
+          this.stopTelemetry?.notifyActivity();
           try {
             stopFn();
           } catch {
@@ -3957,6 +3967,7 @@ export class Host {
     const meta = this.streamMeta.get(id);
     this.streamStops.get(id)?.();
     this.streamStops.delete(id);
+    this.stopTelemetry?.notifyActivity();
     this.streamMeta.delete(id);
     this.streamReply.delete(id);
     this.streamReplyBinary?.delete(id);
@@ -6899,7 +6910,7 @@ export class Host {
       });
       if (res.frame?.rawBytes) {
         const { rawBytes, ...cleanFrame } = res.frame;
-        if (!cleanFrame.data) cleanFrame.data = Buffer.from(rawBytes).toString("base64");
+        if (!cleanFrame.data) cleanFrame.data = portalBase64(rawBytes);
         return { frame: cleanFrame, item: res.item };
       }
       return { frame: res.frame, item: res.item };

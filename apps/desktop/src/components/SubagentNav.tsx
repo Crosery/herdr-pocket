@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useId, useMemo, useRef, useState, type KeyboardEvent as ReactKeyboardEvent } from "react";
 import { createPortal } from "react-dom";
+import { subscribeSecondTick } from "../lib/energyClock";
 import {
   ArrowLeft,
   Bot,
@@ -450,8 +451,8 @@ export function SubagentCatalogTrigger({
 
   useEffect(() => {
     if (!open || workingCount === 0) return;
-    const t = window.setInterval(() => setNow(Date.now()), 1000);
-    return () => window.clearInterval(t);
+    setNow(Date.now());
+    return subscribeSecondTick((ts) => setNow(ts));
   }, [open, workingCount]);
 
   const fetchRoot = useCallback(async () => {

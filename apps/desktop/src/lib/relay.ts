@@ -50,6 +50,7 @@ import { logger, registerWebLogUploader } from "./log";
 import { maybeAutoUpgradeLocalHost, resetLocalHostCoUpgradeDedup } from "./hostUpgrade";
 import { createReadCoalescer } from "./rpcCoalesce";
 import { native, onNativeEvent } from "./native";
+import { isWindowEffectivelyHidden } from "./energyClock";
 import { recordClientRpcSample } from "./perfTelemetry";
 import { notifyReleaseAvailable } from "./updates";
 
@@ -1566,7 +1567,9 @@ class SocketClient {
    */
   private pollAgentsOverDirect(): void {
     if (this.closed) return;
+    if (this.direct.size === 0) return;
     const relayUp = this.isRelayUp();
+    if (relayUp && isWindowEffectivelyHidden()) return;
     for (const [to, link] of this.direct) {
       if (!link.open) continue;
       if (relayUp && this.relayOnlineByHost.get(to) !== false) continue;

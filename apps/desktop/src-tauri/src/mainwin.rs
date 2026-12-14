@@ -1122,6 +1122,7 @@ pub fn clear_linux_webkit_cache(app: &AppHandle) {
 }
 
 #[cfg(not(target_os = "linux"))]
+#[allow(dead_code)]
 pub fn clear_linux_webkit_cache(_app: &AppHandle) {}
 
 /// macOS 14+: WebKit's default for a page nobody can see is to suspend its process within
@@ -1219,6 +1220,9 @@ pub(crate) fn apply_wkwebview_frame_rate_policy(
 #[cfg(target_os = "macos")]
 pub fn apply_frame_rate_policy(app: &AppHandle) {
     let is_low_power = is_low_power_mode();
+    let visible = resources::window_visible();
+    let focused = crate::energy::window_focused();
+    let cap_60fps = crate::energy::should_cap_frame_rate_60fps(is_low_power, visible, focused);
     if let Some(webview) = app.get_webview("main") {
         let _ = webview.with_webview(move |pw| {
             let p = pw.inner();
@@ -1227,19 +1231,21 @@ pub fn apply_frame_rate_policy(app: &AppHandle) {
             }
             // SAFETY: wry's WKWebView on the main thread (with_webview dispatches there).
             let wk = unsafe { &*(p as *const objc2_web_kit::WKWebView) };
-            let applied = apply_wkwebview_frame_rate_policy(wk, is_low_power);
-            logging::info(
+            let applied = apply_wkwebview_frame_rate_policy(wk, cap_60fps);
+            logging::debug(
                 "app.window",
                 "frame rate policy set",
                 json!({
                     "lowPower": is_low_power,
-                    "capNear60Fps": applied && is_low_power,
+                    "visible": visible,
+                    "focused": focused,
+                    "capNear60Fps": applied && cap_60fps,
                     "featureFound": applied
                 }),
             );
         });
     }
-    crate::browser::apply_frame_rate_policy_to_all_panels(app, is_low_power);
+    crate::browser::apply_frame_rate_policy_to_all_panels(app, cap_60fps);
 }
 
 #[cfg(target_os = "macos")]
@@ -1348,12 +1354,29 @@ pub fn visibility_changed(app: &AppHandle) {
         },
         Value::Null,
     );
+    let focused = crate::energy::window_focused();
+    crate::energy::emit_window_visibility(app, after, focused);
+    #[cfg(target_os = "macos")]
+    apply_frame_rate_policy(app);
     if after {
         wake(app, "shown");
     } else {
         crate::relaylog::upload_soon();
         crate::browser::on_main_hidden(app);
+        let _ = crate::portal_bridge::reap_idle_workers(false);
     }
+}
+
+/// Called on main window focus/blur so macOS caps unfocused ProMotion 120Hz -> 60Hz and
+/// frontend schedulers receive unified native visibility + focus notifications.
+pub fn focus_changed(app: &AppHandle, focused: bool) {
+    if !crate::energy::set_window_focused(focused) {
+        return;
+    }
+    let visible = resources::window_visible();
+    crate::energy::emit_window_visibility(app, visible, focused);
+    #[cfg(target_os = "macos")]
+    apply_frame_rate_policy(app);
 }
 
 /// macOS: AppKit's notifications for what can be seen of a window (occlusion), the app being

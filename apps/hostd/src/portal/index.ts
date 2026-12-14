@@ -806,6 +806,7 @@ export class PortalManager {
     if (this.windowDeltaTimer) {
       clearInterval(this.windowDeltaTimer);
       this.windowDeltaTimer = null;
+      this.windowDeltaIntervalMs = 0;
     }
     if (this.egoSyncTimer) {
       clearInterval(this.egoSyncTimer);
@@ -2049,11 +2050,18 @@ export class PortalManager {
     if (!w) return;
     this.streamWatchers.delete(streamId);
     // The host hook also owns OS window discovery when no remote viewer is connected.
-    if (this.windowDeltaTimer && !this.hasActiveWatchers() && !this.isHookRunning()) {
-      clearInterval(this.windowDeltaTimer);
-      this.windowDeltaTimer = null;
-      this.knownWindows.clear();
-      this.windowBaselineSeeded = false;
+    if (this.windowDeltaTimer && !this.hasActiveWatchers()) {
+      if (!this.isHookRunning()) {
+        clearInterval(this.windowDeltaTimer);
+        this.windowDeltaTimer = null;
+        this.windowDeltaIntervalMs = 0;
+        this.knownWindows.clear();
+        this.windowBaselineSeeded = false;
+      } else {
+        // Back off from 850ms active cadence to 5s idle-hook cadence so hostd does not wake
+        // desktop-portal.sock / hp-mac-portal-v3 every 850ms while no viewer is watching.
+        this.syncWindowDeltaWatcherCadence();
+      }
     }
     if (w.timer) clearTimeout(w.timer);
     if (w.heartbeatTimer) clearInterval(w.heartbeatTimer);
@@ -2102,6 +2110,7 @@ export class PortalManager {
     });
     if (list.length > 16) list.splice(0, list.length - 16);
     this.pendingWindowIntents.set(agentKey, list);
+    this.syncWindowDeltaWatcherCadence();
   }
 
   private prunePendingWindowIntents(now = Date.now()): void {
@@ -2275,13 +2284,45 @@ export class PortalManager {
     return undefined;
   }
 
-  private ensureWindowDeltaWatcher(): void {
-    if (this.windowDeltaTimer) return;
-    const plat = this.deps.captureDeps?.platform ?? process.platform;
-    if (plat === "linux" && !process.env.DISPLAY && !process.env.WAYLAND_DISPLAY) return;
+  private static readonly WINDOW_DELTA_ACTIVE_POLL_MS = 850;
+  private static readonly WINDOW_DELTA_IDLE_HOOK_POLL_MS = 5_000;
+  private windowDeltaIntervalMs = 0;
+
+  private resolveWindowDeltaPollMs(): number {
+    if (this.hasActiveWatchers() || this.hasUnexpiredPendingIntents()) {
+      return PortalManager.WINDOW_DELTA_ACTIVE_POLL_MS;
+    }
+    return PortalManager.WINDOW_DELTA_IDLE_HOOK_POLL_MS;
+  }
+
+  private syncWindowDeltaWatcherCadence(): void {
+    if (!this.windowDeltaTimer) return;
+    const desired = this.resolveWindowDeltaPollMs();
+    if (desired === this.windowDeltaIntervalMs) return;
+    clearInterval(this.windowDeltaTimer);
+    this.windowDeltaIntervalMs = desired;
     this.windowDeltaTimer = setInterval(() => {
       void this.pollWindowDeltas().catch(() => {});
-    }, 850);
+      this.syncWindowDeltaWatcherCadence();
+    }, desired);
+    this.windowDeltaTimer.unref?.();
+  }
+
+  private ensureWindowDeltaWatcher(): void {
+    const desired = this.resolveWindowDeltaPollMs();
+    if (this.windowDeltaTimer) {
+      if (desired < this.windowDeltaIntervalMs) {
+        this.syncWindowDeltaWatcherCadence();
+      }
+      return;
+    }
+    const plat = this.deps.captureDeps?.platform ?? process.platform;
+    if (plat === "linux" && !process.env.DISPLAY && !process.env.WAYLAND_DISPLAY) return;
+    this.windowDeltaIntervalMs = desired;
+    this.windowDeltaTimer = setInterval(() => {
+      void this.pollWindowDeltas().catch(() => {});
+      this.syncWindowDeltaWatcherCadence();
+    }, desired);
     this.windowDeltaTimer.unref?.();
   }
 

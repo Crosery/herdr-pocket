@@ -10,6 +10,7 @@ import {
 } from "react";
 import { createPortal } from "react-dom";
 import { AlertTriangle, ChevronDown, ChevronRight, Gauge, RefreshCw, Settings, X } from "lucide-react";
+import { isWindowEffectivelyHidden, subscribeWindowVisibility } from "../lib/energyClock";
 import {
   QUOTA_ALERT_THRESHOLD_OPTIONS,
   filterMultiHostQuotasByHost,
@@ -1464,7 +1465,7 @@ export const StatusQuotaStrip = memo(function StatusQuotaStrip({
 
     const pollIfVisible = () => {
       if (cancelled) return;
-      if (typeof document !== "undefined" && document.hidden) return;
+      if (isWindowEffectivelyHidden()) return;
       void fetchMultiHostQuotas(effectiveHosts);
     };
 
@@ -1474,7 +1475,7 @@ export const StatusQuotaStrip = memo(function StatusQuotaStrip({
       coldRetryTimer = setTimeout(() => {
         coldRetryTimer = null;
         if (cancelled) return;
-        if (typeof document !== "undefined" && document.hidden) return;
+        if (isWindowEffectivelyHidden()) return;
         if (getMultiHostQuotasSnapshot(effectiveHosts).aggregated.bars.length === 0) {
           void fetchMultiHostQuotas(effectiveHosts);
         }
@@ -1483,8 +1484,8 @@ export const StatusQuotaStrip = memo(function StatusQuotaStrip({
 
     const interval = setInterval(pollIfVisible, HOST_QUOTAS_POLL_MS);
 
-    const onVisibilityChange = () => {
-      if (cancelled || typeof document === "undefined" || document.hidden) return;
+    const offVisibility = subscribeWindowVisibility((hiddenNow) => {
+      if (cancelled || hiddenNow) return;
       const snap = getMultiHostQuotasSnapshot(effectiveHosts);
       if (
         !snap.anyLoaded ||
@@ -1493,18 +1494,13 @@ export const StatusQuotaStrip = memo(function StatusQuotaStrip({
       ) {
         void fetchMultiHostQuotas(effectiveHosts);
       }
-    };
-    if (typeof document !== "undefined") {
-      document.addEventListener("visibilitychange", onVisibilityChange);
-    }
+    });
 
     return () => {
       cancelled = true;
       clearInterval(interval);
       if (coldRetryTimer !== null) clearTimeout(coldRetryTimer);
-      if (typeof document !== "undefined") {
-        document.removeEventListener("visibilitychange", onVisibilityChange);
-      }
+      offVisibility();
     };
   }, [effectiveHosts]);
 

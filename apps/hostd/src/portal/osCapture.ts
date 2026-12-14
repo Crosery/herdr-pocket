@@ -3,6 +3,7 @@ import { accessSync, constants, existsSync, mkdirSync, readFileSync, readdirSync
 import { connect as connectSocket, type Socket } from "node:net";
 import { homedir, tmpdir } from "node:os";
 import { basename, join, posix } from "node:path";
+import { performance } from "node:perf_hooks";
 import type {
   HostPortalCapabilities,
   PortalDisplaySession,
@@ -37,6 +38,8 @@ export interface OsCaptureDeps {
   pathExists?: (p: string) => boolean;
   readDir?: (p: string) => string[];
   execBin?: (cmd: string, args: string[], timeoutMs?: number, env?: NodeJS.ProcessEnv) => Promise<CaptureExecResult>;
+  /** Monotonic millisecond clock used for short-lived frame cache TTLs (defaults to `performance.now()`). */
+  monotonicNowMs?: () => number;
   /** Custom execution environments must explicitly opt into persistent child processes. */
   spawnX11?: X11Spawn;
   listProcesses?: () => Promise<ProcessParentEntry[]>;
@@ -201,6 +204,7 @@ export function resolveLinuxGuiEnv(deps: OsCaptureDeps = {}): NodeJS.ProcessEnv 
 // the window list's 5 s cache. Socket discovery below is live even on a miss.
 const USER_ENV_REFRESH_MS = 5_000;
 const USER_ENV_TIMEOUT_MS = 1_000; // Bound the optional local bus call below the list-windows RPC deadline.
+const X11_WINDOW_QUERY_MS = 1_200; // Shared by a chained read and its compatibility fallback.
 const userEnvironments = new WeakMap<NodeJS.ProcessEnv, { key?: string; at: number; result: Promise<NodeJS.ProcessEnv> }>();
 
 async function queryUserDisplay(deps: OsCaptureDeps, env: NodeJS.ProcessEnv): Promise<NodeJS.ProcessEnv> {
@@ -2375,16 +2379,107 @@ export class OsCaptureDriver {
     }
     this.windowsInflight = this.windowsCache = null;
     this.displayBoundsCache.clear();
-    this.lastFrameCache.clear();
+    this.clearLastFrameCache();
     this.captureInflight.clear();
   }
+  /** Maximum cached portal frames retained for short coalescing reuse. */
+  private static readonly LAST_FRAME_CACHE_MAX_ENTRIES = 32;
+  /** Aggregate byte ceiling across cached portal frames to prevent multi-megabyte retention. */
+  private static readonly LAST_FRAME_CACHE_MAX_BYTES = 16 * 1024 * 1024;
+  /** Idle eviction TTL (ms): frames are only reused within <=45ms; evict stale buffers after 2s idle. */
+  private static readonly LAST_FRAME_CACHE_RETAIN_TTL_MS = 2_000;
   private captureInflight = new Map<string, Promise<CaptureWindowResult | null>>();
-  private lastFrameCache = new Map<string, { at: number; frame: CaptureWindowResult | null }>();
+  private lastFrameCache = new Map<string, { at: number; bytes: number; frame: CaptureWindowResult | null }>();
+  private lastFrameCacheBytes = 0;
+  private lastFrameCacheSweepTimer: ReturnType<typeof setTimeout> | null = null;
   private bridgeCapture = new PersistBridgeSocket();
   private bridgeControl = new PersistBridgeSocket();
   private macServeCaptureBin = new PersistServeChild("bin");
   private macServeCapture = new PersistServeChild("json");
   private macServeControl = new PersistServeChild("json");
+
+  private static estimateFrameBytes(frame: CaptureWindowResult | null): number {
+    if (!frame) return 0;
+    const raw = frame.rawBytes ? frame.rawBytes.byteLength : 0;
+    const b64 = frame.data ? frame.data.length : 0;
+    return raw + b64;
+  }
+
+  private clearLastFrameCache(): void {
+    if (this.lastFrameCacheSweepTimer) {
+      clearTimeout(this.lastFrameCacheSweepTimer);
+      this.lastFrameCacheSweepTimer = null;
+    }
+    this.lastFrameCache.clear();
+    this.lastFrameCacheBytes = 0;
+  }
+
+  private deleteLastFrameCacheKey(key: string): void {
+    const existing = this.lastFrameCache.get(key);
+    if (!existing) return;
+    this.lastFrameCache.delete(key);
+    this.lastFrameCacheBytes = Math.max(0, this.lastFrameCacheBytes - existing.bytes);
+    if (this.lastFrameCache.size === 0 && this.lastFrameCacheSweepTimer) {
+      clearTimeout(this.lastFrameCacheSweepTimer);
+      this.lastFrameCacheSweepTimer = null;
+    }
+  }
+
+  private monotonicNowMs(): number {
+    return this.deps.monotonicNowMs ? this.deps.monotonicNowMs() : performance.now();
+  }
+
+  private evictExpiredLastFrames(now = this.monotonicNowMs()): void {
+    let minRemainingMs = OsCaptureDriver.LAST_FRAME_CACHE_RETAIN_TTL_MS;
+    for (const [k, v] of this.lastFrameCache) {
+      const age = now - v.at;
+      if (age >= OsCaptureDriver.LAST_FRAME_CACHE_RETAIN_TTL_MS) {
+        this.lastFrameCache.delete(k);
+        this.lastFrameCacheBytes = Math.max(0, this.lastFrameCacheBytes - v.bytes);
+      } else {
+        const remaining = OsCaptureDriver.LAST_FRAME_CACHE_RETAIN_TTL_MS - Math.max(0, age);
+        if (remaining < minRemainingMs) minRemainingMs = remaining;
+      }
+    }
+    if (this.lastFrameCache.size > 0) {
+      this.armLastFrameSweepTimer(Math.max(1, Math.ceil(minRemainingMs)));
+    } else if (this.lastFrameCacheSweepTimer) {
+      clearTimeout(this.lastFrameCacheSweepTimer);
+      this.lastFrameCacheSweepTimer = null;
+    }
+  }
+
+  private armLastFrameSweepTimer(delayMs = OsCaptureDriver.LAST_FRAME_CACHE_RETAIN_TTL_MS): void {
+    if (this.lastFrameCacheSweepTimer || this.lastFrameCache.size === 0 || this.disposed) return;
+    this.lastFrameCacheSweepTimer = setTimeout(() => {
+      this.lastFrameCacheSweepTimer = null;
+      this.evictExpiredLastFrames();
+    }, delayMs);
+    this.lastFrameCacheSweepTimer.unref?.();
+  }
+
+  private putLastFrameCache(key: string, frame: CaptureWindowResult): void {
+    const now = this.monotonicNowMs();
+    this.evictExpiredLastFrames(now);
+    this.deleteLastFrameCacheKey(key);
+    const bytes = OsCaptureDriver.estimateFrameBytes(frame);
+    if (bytes > OsCaptureDriver.LAST_FRAME_CACHE_MAX_BYTES) {
+      // Single frame exceeds the entire aggregate cache budget: never retain it.
+      return;
+    }
+    while (
+      this.lastFrameCache.size > 0 &&
+      (this.lastFrameCache.size >= OsCaptureDriver.LAST_FRAME_CACHE_MAX_ENTRIES ||
+        this.lastFrameCacheBytes + bytes > OsCaptureDriver.LAST_FRAME_CACHE_MAX_BYTES)
+    ) {
+      const oldest = this.lastFrameCache.keys().next().value;
+      if (!oldest) break;
+      this.deleteLastFrameCacheKey(oldest);
+    }
+    this.lastFrameCache.set(key, { at: now, bytes, frame });
+    this.lastFrameCacheBytes += bytes;
+    this.armLastFrameSweepTimer();
+  }
   private winServeCapture = new PersistServeChild("tsv");
   private winServeControl = new PersistServeChild("tsv");
 
@@ -2396,7 +2491,7 @@ export class OsCaptureDriver {
     this.disposed = true;
     this.closeX11();
     this.captureInflight.clear();
-    this.lastFrameCache.clear();
+    this.clearLastFrameCache();
     this.bridgeCapture.dispose();
     this.bridgeControl.dispose();
     this.macServeCaptureBin.dispose();
@@ -2820,6 +2915,36 @@ export class OsCaptureDriver {
     return p;
   }
 
+  /** xdotool prints one PID, then --shell geometry, then the arbitrary multiline title.
+   * Keep the title last so its contents can never supply a missing PID or geometry. */
+  private async x11WindowInfo(id: string, env: NodeJS.ProcessEnv) {
+    const deadline = performance.now() + X11_WINDOW_QUERY_MS;
+    const args = ["getwindowpid", id, "getwindowgeometry", "--shell", id, "getwindowname", id];
+    const result = await this.exec("xdotool", args, X11_WINDOW_QUERY_MS, env).catch(() => null);
+    if (result?.code === 0) {
+      const fields = /^([1-9]\d*)\n(WINDOW=(\d+)\nX=-?\d+\nY=-?\d+\nWIDTH=\d+\nHEIGHT=\d+\nSCREEN=\d+\n)([\s\S]*\n)$/.exec(
+        result.stdout.toString("utf8"),
+      );
+      if (fields && fields[3] === id) {
+        return { pid: Number(fields[1]), geometry: fields[2]!, title: fields[4]!.trim() };
+      }
+    }
+
+    // Older helpers and windows without _NET_WM_PID may stop the chain early.
+    const remaining = Math.floor(deadline - performance.now());
+    if (remaining <= 0) return;
+    const [geomR, nameR, pidR] = await Promise.all([
+      this.exec("xdotool", ["getwindowgeometry", "--shell", id], remaining, env).catch(() => null),
+      this.exec("xdotool", ["getwindowname", id], remaining, env).catch(() => null),
+      this.exec("xdotool", ["getwindowpid", id], remaining, env).catch(() => null),
+    ]);
+    return {
+      geometry: geomR?.code === 0 ? geomR.stdout.toString("utf8") : "",
+      title: nameR?.code === 0 ? nameR.stdout.toString("utf8").trim() : "",
+      pid: pidR?.code === 0 ? Number(pidR.stdout.toString("utf8").trim()) || undefined : undefined,
+    };
+  }
+
   private async listWindowsUncached(): Promise<RemoteWindowInfo[]> {
     const info = await detectActivePortalSession(this.deps);
     if (info.sessionType === "macos") {
@@ -3020,19 +3145,14 @@ export class OsCaptureDriver {
         const nId = Number(dec);
         if (!Number.isFinite(nId) || nId <= 0) continue;
         const hexId = `0x${nId.toString(16)}`;
-        const [geomR, nameR, pidR] = await Promise.all([
-          this.exec("xdotool", ["getwindowgeometry", "--shell", dec], 1200, info.env).catch(() => null),
-          this.exec("xdotool", ["getwindowname", dec], 1200, info.env).catch(() => null),
-          this.exec("xdotool", ["getwindowpid", dec], 1200, info.env).catch(() => null),
-        ]);
-        const gTxt = geomR?.code === 0 ? geomR.stdout.toString("utf8") : "";
+        const metadata = await this.x11WindowInfo(dec, info.env);
+        if (!metadata) continue;
+        const { geometry: gTxt, title, pid } = metadata;
         const gx = Number(/X=(-?\d+)/.exec(gTxt)?.[1] ?? 0);
         const gy = Number(/Y=(-?\d+)/.exec(gTxt)?.[1] ?? 0);
         const gw = Number(/WIDTH=(\d+)/.exec(gTxt)?.[1] ?? 0);
         const gh = Number(/HEIGHT=(\d+)/.exec(gTxt)?.[1] ?? 0);
         if (gw < 80 || gh < 60) continue;
-        const title = nameR?.code === 0 ? nameR.stdout.toString("utf8").trim() : hexId;
-        const pid = pidR?.code === 0 ? Number(pidR.stdout.toString("utf8").trim()) || undefined : undefined;
         out.push({
           id: hexId,
           appName: "X11",
@@ -3098,9 +3218,12 @@ export class OsCaptureDriver {
     const cacheTtlMs = explicitFps === undefined ? 45 : fps >= 120 ? 1 : fps >= 45 ? 3 : fps >= 25 ? 6 : 16;
 
     const cached = !sinceNativeSeq ? this.lastFrameCache.get(cacheKey) : undefined;
-    if (cached && cached.frame && !cached.frame.unchanged && Date.now() - cached.at < cacheTtlMs) {
-      const f = cached.frame;
-      return !skipBase64 && !f.data && f.rawBytes ? { ...f, data: f.rawBytes.toString("base64") } : f;
+    if (cached && cached.frame && !cached.frame.unchanged) {
+      const ageMs = this.monotonicNowMs() - cached.at;
+      if (ageMs >= 0 && ageMs < cacheTtlMs) {
+        const f = cached.frame;
+        return !skipBase64 && !f.data && f.rawBytes ? { ...f, data: f.rawBytes.toString("base64") } : f;
+      }
     }
 
     const inflightKey = sinceNativeSeq ? `${cacheKey}:s${sinceNativeSeq}` : cacheKey;
@@ -3124,13 +3247,9 @@ export class OsCaptureDriver {
         this.refreshDisplay();
         if (this.captureInflight.get(inflightKey) !== p) return null;
         if (frame && !frame.unchanged) {
-          this.lastFrameCache.set(cacheKey, { at: Date.now(), frame });
-          if (this.lastFrameCache.size > 32) {
-            const oldest = this.lastFrameCache.keys().next().value;
-            if (oldest) this.lastFrameCache.delete(oldest);
-          }
+          this.putLastFrameCache(cacheKey, frame);
         } else if (!frame) {
-          this.lastFrameCache.delete(cacheKey);
+          this.deleteLastFrameCacheKey(cacheKey);
         }
         return frame;
       })

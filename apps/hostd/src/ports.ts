@@ -1686,19 +1686,28 @@ export async function scanAgentListeningPorts(
   }
 
   // --- Tier 4: Strictly Fenced Orphan-Daemon CWD Fallback ---
-  if (unmatchedAfterTier3.length > 0 && agentCwdInputs.length > 0) {
+  const canReadCwds = Boolean(deps.listProcessCwds) ||
+    (!hasSyntheticProcessMocks && plat !== "win32" && !(plat === "darwin" && isLsofInCooldown()));
+  if (canReadCwds && unmatchedAfterTier3.length > 0 && agentCwdInputs.length > 0) {
     const orphanCandidates = unmatchedAfterTier3.filter((listener) =>
       isDetachedOrphanLineage(listener.pid, listener.processName, procs),
     );
     if (orphanCandidates.length > 0) {
-      const candidatePids = orphanCandidates.map((l) => l.pid);
-      const cwdByPid = deps.listProcessCwds
-        ? await deps.listProcessCwds(candidatePids)
-        : hasSyntheticProcessMocks
-          ? new Map<number, string>()
-          : await defaultListProcessCwds(candidatePids, plat);
-
-      if (cwdByPid.size > 0) {
+      // Missing timestamps cannot prove that a listener predates its terminal.
+      const earliestStart = (terminal?: PortTerminalRef) => {
+        const created = terminal?.createdMs ?? terminal?.created_ms;
+        return typeof created === "number" && Number.isFinite(created) && created > 0
+          ? created - CWD_START_TIME_GRACE_MS
+          : -Infinity;
+      };
+      const predates = (pid: number, start: number) => {
+        const elapsed = procs.get(pid)?.etimeSeconds;
+        return typeof elapsed === "number" && Number.isFinite(elapsed) && elapsed >= 0 && nowMs - elapsed * 1000 < start;
+      };
+      let oldest = Infinity;
+      for (const item of agentCwdInputs) oldest = Math.min(oldest, earliestStart(item.terminal));
+      const candidates = orphanCandidates.filter(({ pid }) => !predates(pid, oldest));
+      if (candidates.length > 0) {
         const realpathCache = new Map<string, string>();
         const resolveCanonical = async (rawDir: string): Promise<string> => {
           const norm = normalizeDir(rawDir);
@@ -1741,77 +1750,52 @@ export async function scanAgentListeningPorts(
           return cached;
         };
 
-        const canonicalAgentCwds: Array<{
-          agent: Agent;
-          rawCwd: string;
-          cwd: string;
-          terminal?: PortTerminalRef;
-          verifiedProjectRoot: boolean;
-        }> = [];
+        // Index owners before the OS query. A shared root must still block
+        // attribution to a shorter, unambiguous ancestor of that directory.
+        type Owner = { agent: Agent; start: number };
+        const roots = new Map<string, Owner | null>();
         for (const item of agentCwdInputs) {
           const canon = await resolveCanonical(item.rawCwd);
           if (!canon || canonicalGenericDirs.has(canon) || canonicalGenericDirs.has(item.rawCwd)) continue;
           const rootHasGit = checkGitDir(canon) || (item.rawCwd !== canon && checkGitDir(item.rawCwd));
           if (isScratchTempDir(canon, () => rootHasGit) || isScratchTempDir(item.rawCwd, () => rootHasGit)) continue;
-          const verifiedProjectRoot =
-            checkProjectRoot(canon) || (item.rawCwd !== canon && checkProjectRoot(item.rawCwd));
-          canonicalAgentCwds.push({
-            agent: item.agent,
-            rawCwd: item.rawCwd,
-            cwd: canon,
-            terminal: item.terminal,
-            verifiedProjectRoot,
-          });
+          if (!checkProjectRoot(canon) && (item.rawCwd === canon || !checkProjectRoot(item.rawCwd))) continue;
+          const owner = roots.get(canon);
+          if (owner === null || (owner && owner.agent.key !== item.agent.key)) roots.set(canon, null);
+          else roots.set(canon, { agent: item.agent, start: earliestStart(item.terminal) });
         }
 
-        for (const listener of orphanCandidates) {
+        // Only unique, verified owners can qualify. Re-read every eligible PID
+        // on each scan (including a stop request), even if the socket is unchanged.
+        let oldestOwner = Infinity;
+        for (const owner of roots.values()) if (owner) oldestOwner = Math.min(oldestOwner, owner.start);
+        const candidatePids = new Set<number>();
+        for (const { pid } of candidates) {
+          if (oldestOwner !== Infinity && !predates(pid, oldestOwner)) candidatePids.add(pid);
+        }
+        const cwdByPid = !candidatePids.size
+          ? new Map<number, string>()
+          : deps.listProcessCwds
+            ? await deps.listProcessCwds([...candidatePids])
+            : await defaultListProcessCwds([...candidatePids], plat);
+        for (const listener of candidates) {
           const rawLcwd = normalizeDir(cwdByPid.get(listener.pid));
           if (!rawLcwd) continue;
           const lcwd = await resolveCanonical(rawLcwd);
           if (!lcwd || canonicalGenericDirs.has(lcwd) || canonicalGenericDirs.has(rawLcwd)) continue;
 
           let bestLen = 0;
-          const ownersByKey = new Map<string, { agent: Agent; terminal?: PortTerminalRef }>();
-          for (const item of canonicalAgentCwds) {
-            // Require verified project root for BOTH exact AND subpath matches!
-            if (!item.verifiedProjectRoot) continue;
-            const exact = lcwd === item.cwd;
-            const subpath =
-              !exact &&
-              (lcwd.startsWith(`${item.cwd}/`) || lcwd.startsWith(`${item.cwd}\\`)) &&
-              !hasGitBoundaryBetween(lcwd, item.cwd, checkGitDir);
-            if (!exact && !subpath) continue;
-            if (item.cwd.length > bestLen) {
-              bestLen = item.cwd.length;
-              ownersByKey.clear();
-              ownersByKey.set(item.agent.key, { agent: item.agent, terminal: item.terminal });
-            } else if (item.cwd.length === bestLen) {
-              ownersByKey.set(item.agent.key, { agent: item.agent, terminal: item.terminal });
+          let owner: Owner | null = null;
+          for (const [root, candidate] of roots) {
+            if (root.length <= bestLen) continue;
+            if (lcwd !== root) {
+              if (!lcwd.startsWith(`${root}/`) && !lcwd.startsWith(`${root}\\`)) continue;
+              if (hasGitBoundaryBetween(lcwd, root, checkGitDir)) continue;
             }
+            bestLen = root.length;
+            owner = candidate;
           }
-
-          // Zero multi-agent fanout: require exactly 1 unambiguous owning agent!
-          if (ownersByKey.size !== 1) continue;
-          const sole = [...ownersByKey.values()][0]!;
-
-          // Start-time guard: reject pre-existing daemons started > 5s before the terminal was created.
-          const termCreatedMs = sole.terminal?.createdMs ?? sole.terminal?.created_ms;
-          const etimeSeconds = procs.get(listener.pid)?.etimeSeconds;
-          if (
-            typeof termCreatedMs === "number" &&
-            Number.isFinite(termCreatedMs) &&
-            termCreatedMs > 0 &&
-            typeof etimeSeconds === "number" &&
-            Number.isFinite(etimeSeconds) &&
-            etimeSeconds >= 0
-          ) {
-            const procStartedMs = nowMs - etimeSeconds * 1000;
-            if (procStartedMs < termCreatedMs - CWD_START_TIME_GRACE_MS) {
-              continue;
-            }
-          }
-
-          recordMatch(sole.agent, listener, "cwd");
+          if (owner && !predates(listener.pid, owner.start)) recordMatch(owner.agent, listener, "cwd");
         }
       }
     }

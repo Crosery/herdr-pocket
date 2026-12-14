@@ -180,7 +180,8 @@ pub fn write(level: Level, src: &str, kind: &str, msg: &str, data: Value) {
     }
     send_line(json);
     if lg.upload.load(Ordering::Relaxed) && relay_worthy(level, &kind) {
-        if let Ok(mut q) = lg.relay.lock() {
+        let transitioned_non_empty = if let Ok(mut q) = lg.relay.lock() {
+            let was_empty = q.is_empty();
             q.push_back(RelayEntry {
                 ts,
                 level,
@@ -191,9 +192,14 @@ pub fn write(level: Level, src: &str, kind: &str, msg: &str, data: Value) {
             while q.len() > RELAY_QUEUE_MAX {
                 q.pop_front();
             }
-        }
+            was_empty
+        } else {
+            false
+        };
         if level >= Level::Warn {
             crate::relaylog::upload_soon();
+        } else if transitioned_non_empty {
+            crate::relaylog::notify_queued();
         }
     }
 }

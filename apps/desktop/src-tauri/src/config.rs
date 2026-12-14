@@ -188,12 +188,22 @@ impl Native {
     }
 }
 
+/// High-resolution file identity stamp (nanosecond timestamps, byte length, and Unix `(dev, ino)`
+/// when available) so rapid same-millisecond, same-length, or atomic-rename edits never collide.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct FileStamp {
+    mtime_ns: i128,
+    ctime_ns: i128,
+    len: u64,
+    dev_ino: Option<(u64, u64)>,
+}
+
 struct State {
     native: RwLock<Native>,
     /// Serialises read-modify-write within this process.
     write: Mutex<()>,
-    /// mtime + size of the file as last seen, to notice outside edits.
-    seen: Mutex<Option<(i64, u64)>>,
+    /// High-resolution stamp of the file as last seen, to notice outside edits.
+    seen: Mutex<Option<FileStamp>>,
 }
 
 fn state() -> &'static State {
@@ -221,9 +231,35 @@ fn mtime_ms(meta: &fs::Metadata) -> Option<i64> {
         .map(|d| d.as_millis() as i64)
 }
 
-fn stamp(p: &Path) -> Option<(i64, u64)> {
+fn stamp(p: &Path) -> Option<FileStamp> {
     let meta = fs::metadata(p).ok()?;
-    Some((mtime_ms(&meta).unwrap_or(0), meta.len()))
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let mtime_ns = (meta.mtime() as i128) * 1_000_000_000 + (meta.mtime_nsec() as i128);
+        let ctime_ns = (meta.ctime() as i128) * 1_000_000_000 + (meta.ctime_nsec() as i128);
+        Some(FileStamp {
+            mtime_ns,
+            ctime_ns,
+            len: meta.len(),
+            dev_ino: Some((meta.dev(), meta.ino())),
+        })
+    }
+    #[cfg(not(unix))]
+    {
+        let mtime_ns = meta
+            .modified()
+            .ok()
+            .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+            .map(|d| d.as_nanos() as i128)
+            .unwrap_or(0);
+        Some(FileStamp {
+            mtime_ns,
+            ctime_ns: 0,
+            len: meta.len(),
+            dev_ino: None,
+        })
+    }
 }
 
 /// The file now. Never fails: problems are in `error`.
@@ -510,34 +546,417 @@ pub fn load_at_startup() -> ConfigFile {
     file
 }
 
-/// Notices edits by the CLI or by hand: every 5 s while the window is visible, every 30 s otherwise.
+/// Fallback polling interval (seconds) on non-kqueue platforms while the main window is visible.
+const CONFIG_POLL_VISIBLE_SECS: u64 = 15;
+/// Fallback polling interval (seconds) on non-kqueue platforms while the main window is hidden.
+const CONFIG_POLL_HIDDEN_SECS: u64 = 120;
+/// Maximum consecutive re-read passes if `config.json` changes mid-read.
+const CONFIG_ADOPT_CONVERGENCE_PASSES: usize = 4;
+
+fn check_and_adopt_external_change(app: &AppHandle, p: &Path) {
+    for _ in 0..CONFIG_ADOPT_CONVERGENCE_PASSES {
+        let before = stamp(p);
+        let changed = match state().seen.lock() {
+            Ok(mut seen) if *seen != before => {
+                *seen = before;
+                true
+            }
+            _ => false,
+        };
+        if !changed {
+            break;
+        }
+        let file = read_at(p);
+        logging::info(
+            "config",
+            "config.json changed outside the app",
+            json!({ "exists": file.exists }),
+        );
+        adopt(Some(app), &file, true);
+        if stamp(p) == before {
+            break;
+        }
+    }
+}
+
+/// Watches `config.json` via macOS `kqueue(EVFILT_VNODE)` on both its parent directory and the
+/// current live inode so atomic renames, deletes, recreations, and in-place writes are noticed
+/// immediately with **0 polling wakeups/s** when idle.
+///
+/// Key concurrency invariant: whenever `file_fd` is bound (at startup or after any directory/file
+/// event), we compare `fstat(fd)` against `stat(file_path)` *after* `EV_ADD` completes, retrying
+/// until the watched fd's `(dev, ino)` matches the live path on disk. Dropping the watcher wakes
+/// `kevent()` cleanly via `EVFILT_USER`, joins the thread, and closes every descriptor without leaks.
+#[cfg(target_os = "macos")]
+pub struct MacosConfigWatcher {
+    kq: libc::c_int,
+    stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    thread: Option<std::thread::JoinHandle<()>>,
+}
+
+#[cfg(target_os = "macos")]
+const KQUEUE_STOP_IDENT: libc::uintptr_t = 1;
+#[cfg(target_os = "macos")]
+const KQUEUE_REBIND_MAX_ATTEMPTS: usize = 16;
+/// Single-shot convergence timeout (ms) used ONLY when 16 consecutive rebind attempts raced with
+/// an ongoing atomic-rename storm; steady-state idle always blocks with `timeout = NULL` (0 wakes/s).
+#[cfg(target_os = "macos")]
+const KQUEUE_UNSTABLE_RETRY_MS: i64 = 25;
+
+#[cfg(target_os = "macos")]
+impl MacosConfigWatcher {
+    fn stat_dev_ino(path: &Path) -> Option<(u64, u64)> {
+        use std::os::unix::fs::MetadataExt;
+        let meta = fs::metadata(path).ok()?;
+        Some((meta.dev(), meta.ino()))
+    }
+
+    fn fstat_dev_ino(fd: libc::c_int) -> Option<(u64, u64)> {
+        if fd < 0 {
+            return None;
+        }
+        let mut st: libc::stat = unsafe { std::mem::zeroed() };
+        if unsafe { libc::fstat(fd, &mut st) } != 0 {
+            return None;
+        }
+        Some((st.st_dev as u64, st.st_ino as u64))
+    }
+
+    fn register_vnode(kq: libc::c_int, fd: libc::c_int) -> bool {
+        let ev = libc::kevent {
+            ident: fd as libc::uintptr_t,
+            filter: libc::EVFILT_VNODE,
+            flags: libc::EV_ADD | libc::EV_CLEAR | libc::EV_ENABLE,
+            fflags: libc::NOTE_WRITE
+                | libc::NOTE_RENAME
+                | libc::NOTE_DELETE
+                | libc::NOTE_ATTRIB
+                | libc::NOTE_EXTEND
+                | libc::NOTE_LINK
+                | libc::NOTE_REVOKE,
+            data: 0,
+            udata: std::ptr::null_mut(),
+        };
+        unsafe { libc::kevent(kq, &ev, 1, std::ptr::null_mut(), 0, std::ptr::null()) >= 0 }
+    }
+
+    fn register_stop_event(kq: libc::c_int) -> bool {
+        let ev = libc::kevent {
+            ident: KQUEUE_STOP_IDENT,
+            filter: libc::EVFILT_USER,
+            flags: libc::EV_ADD | libc::EV_CLEAR,
+            fflags: 0,
+            data: 0,
+            udata: std::ptr::null_mut(),
+        };
+        unsafe { libc::kevent(kq, &ev, 1, std::ptr::null_mut(), 0, std::ptr::null()) >= 0 }
+    }
+
+    fn sync_dir_watch(
+        kq: libc::c_int,
+        dir_path: &Path,
+        dir_fd: &mut libc::c_int,
+        dir_id: &mut Option<(u64, u64)>,
+        force_rebind: bool,
+    ) -> bool {
+        use std::ffi::CString;
+        use std::os::unix::ffi::OsStrExt;
+
+        let disk_id = Self::stat_dev_ino(dir_path);
+        if !force_rebind && *dir_id == disk_id && *dir_fd >= 0 {
+            return true;
+        }
+        let Ok(cstr) = CString::new(dir_path.as_os_str().as_bytes()) else {
+            return false;
+        };
+        let fd = unsafe { libc::open(cstr.as_ptr(), libc::O_EVTONLY | libc::O_CLOEXEC) };
+        if fd < 0 {
+            return false;
+        }
+        let opened_id = Self::fstat_dev_ino(fd);
+        if !Self::register_vnode(kq, fd) {
+            unsafe { libc::close(fd) };
+            return false;
+        }
+        if *dir_fd >= 0 {
+            unsafe { libc::close(*dir_fd) };
+        }
+        *dir_fd = fd;
+        *dir_id = opened_id;
+        true
+    }
+
+    /// Synchronizes `file_fd` with the live `(dev, ino)` currently at `file_path`.
+    /// Returns `true` when `file_fd` is verified against `stat(file_path)` after `EV_ADD`
+    /// (or the file is absent), or `false` if concurrent atomic renames raced past the retry cap.
+    fn sync_file_watch(
+        kq: libc::c_int,
+        file_path: &Path,
+        file_fd: &mut libc::c_int,
+        file_id: &mut Option<(u64, u64)>,
+        force_rebind: bool,
+    ) -> bool {
+        use std::ffi::CString;
+        use std::os::unix::ffi::OsStrExt;
+
+        let disk_id = Self::stat_dev_ino(file_path);
+        if !force_rebind && *file_id == disk_id && (disk_id.is_none() || *file_fd >= 0) {
+            return true;
+        }
+        for _ in 0..KQUEUE_REBIND_MAX_ATTEMPTS {
+            if *file_fd >= 0 {
+                unsafe { libc::close(*file_fd) };
+                *file_fd = -1;
+                *file_id = None;
+            }
+            if Self::stat_dev_ino(file_path).is_none() {
+                return true;
+            }
+            let Ok(cstr) = CString::new(file_path.as_os_str().as_bytes()) else {
+                return true;
+            };
+            let fd = unsafe { libc::open(cstr.as_ptr(), libc::O_EVTONLY | libc::O_CLOEXEC) };
+            if fd < 0 {
+                if Self::stat_dev_ino(file_path).is_none() {
+                    return true;
+                }
+                continue;
+            }
+            let Some(opened_id) = Self::fstat_dev_ino(fd) else {
+                unsafe { libc::close(fd) };
+                continue;
+            };
+            if !Self::register_vnode(kq, fd) {
+                unsafe { libc::close(fd) };
+                return false;
+            }
+            // Re-verify path inode AFTER registering EVFILT_VNODE so a concurrent atomic rename
+            // between `open()` and `kevent(EV_ADD)` can NEVER strand `file_fd` on an unlinked inode.
+            if Self::stat_dev_ino(file_path) == Some(opened_id) {
+                *file_fd = fd;
+                *file_id = Some(opened_id);
+                return true;
+            }
+            unsafe { libc::close(fd) };
+        }
+        false
+    }
+
+    pub fn start_with_callback<F>(file_path: PathBuf, mut on_change: F) -> Option<Self>
+    where
+        F: FnMut(&Path) + Send + 'static,
+    {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::sync::Arc;
+
+        let dir_path = file_path.parent()?.to_path_buf();
+        let _ = fs::create_dir_all(&dir_path);
+
+        let kq = unsafe { libc::kqueue() };
+        if kq < 0 {
+            return None;
+        }
+        if !Self::register_stop_event(kq) {
+            unsafe { libc::close(kq) };
+            return None;
+        }
+
+        let mut dir_fd: libc::c_int = -1;
+        let mut dir_id: Option<(u64, u64)> = None;
+        if !Self::sync_dir_watch(kq, &dir_path, &mut dir_fd, &mut dir_id, true) {
+            unsafe { libc::close(kq) };
+            return None;
+        }
+
+        let mut file_fd: libc::c_int = -1;
+        let mut file_id: Option<(u64, u64)> = None;
+        let initial_file_stable =
+            Self::sync_file_watch(kq, &file_path, &mut file_fd, &mut file_id, true);
+
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_worker = Arc::clone(&stop);
+
+        let spawned = std::thread::Builder::new()
+            .name("pocket-cfg-watch".into())
+            .spawn(move || {
+                let _ = crate::qos::set_current_thread_qos(crate::qos::QosClass::Background);
+                let mut rebind_unstable = !initial_file_stable;
+                let mut events = [libc::kevent {
+                    ident: 0,
+                    filter: 0,
+                    flags: 0,
+                    fflags: 0,
+                    data: 0,
+                    udata: std::ptr::null_mut(),
+                }; 8];
+
+                loop {
+                    if stop_worker.load(Ordering::Acquire) {
+                        break;
+                    }
+                    let timeout_spec = libc::timespec {
+                        tv_sec: 0,
+                        tv_nsec: KQUEUE_UNSTABLE_RETRY_MS * 1_000_000,
+                    };
+                    let timeout_ptr = if rebind_unstable {
+                        &timeout_spec as *const libc::timespec
+                    } else {
+                        std::ptr::null()
+                    };
+                    let n = unsafe {
+                        libc::kevent(
+                            kq,
+                            std::ptr::null(),
+                            0,
+                            events.as_mut_ptr(),
+                            events.len() as libc::c_int,
+                            timeout_ptr,
+                        )
+                    };
+                    if n < 0 {
+                        let err = std::io::Error::last_os_error();
+                        if err.kind() == std::io::ErrorKind::Interrupted {
+                            continue;
+                        }
+                        break;
+                    }
+
+                    let mut should_stop = stop_worker.load(Ordering::Acquire);
+                    let mut dir_force_rebind = false;
+                    let mut file_force_rebind = false;
+                    for ev in &events[..(n as usize)] {
+                        if ev.filter == libc::EVFILT_USER && ev.ident == KQUEUE_STOP_IDENT {
+                            should_stop = true;
+                            break;
+                        }
+                        let evicted = (ev.fflags
+                            & (libc::NOTE_DELETE | libc::NOTE_RENAME | libc::NOTE_REVOKE))
+                            != 0;
+                        if evicted && dir_fd >= 0 && ev.ident == dir_fd as libc::uintptr_t {
+                            dir_force_rebind = true;
+                        }
+                        if evicted && file_fd >= 0 && ev.ident == file_fd as libc::uintptr_t {
+                            file_force_rebind = true;
+                        }
+                    }
+                    if should_stop {
+                        break;
+                    }
+
+                    let dir_ok = Self::sync_dir_watch(
+                        kq,
+                        &dir_path,
+                        &mut dir_fd,
+                        &mut dir_id,
+                        dir_force_rebind,
+                    );
+                    let file_ok = Self::sync_file_watch(
+                        kq,
+                        &file_path,
+                        &mut file_fd,
+                        &mut file_id,
+                        file_force_rebind,
+                    );
+                    rebind_unstable = !dir_ok || !file_ok;
+
+                    // Invoke change adoption AFTER the live inode watch is armed so any write
+                    // during or after `on_change` posts a fresh kevent on the live fd.
+                    on_change(&file_path);
+                }
+
+                if file_fd >= 0 {
+                    unsafe { libc::close(file_fd) };
+                }
+                if dir_fd >= 0 {
+                    unsafe { libc::close(dir_fd) };
+                }
+            });
+
+        match spawned {
+            Ok(handle) => Some(Self {
+                kq,
+                stop,
+                thread: Some(handle),
+            }),
+            Err(_) => {
+                if file_fd >= 0 {
+                    unsafe { libc::close(file_fd) };
+                }
+                if dir_fd >= 0 {
+                    unsafe { libc::close(dir_fd) };
+                }
+                unsafe { libc::close(kq) };
+                None
+            }
+        }
+    }
+}
+
+#[cfg(target_os = "macos")]
+impl Drop for MacosConfigWatcher {
+    fn drop(&mut self) {
+        use std::sync::atomic::Ordering;
+
+        self.stop.store(true, Ordering::Release);
+        let wake_ev = libc::kevent {
+            ident: KQUEUE_STOP_IDENT,
+            filter: libc::EVFILT_USER,
+            flags: 0,
+            fflags: libc::NOTE_TRIGGER,
+            data: 0,
+            udata: std::ptr::null_mut(),
+        };
+        unsafe {
+            let _ = libc::kevent(
+                self.kq,
+                &wake_ev,
+                1,
+                std::ptr::null_mut(),
+                0,
+                std::ptr::null(),
+            );
+        }
+        if let Some(handle) = self.thread.take() {
+            let _ = handle.join();
+        }
+        unsafe { libc::close(self.kq) };
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn start_macos_kqueue_watch(app: AppHandle, file_path: PathBuf) -> bool {
+    static WATCHER: OnceLock<MacosConfigWatcher> = OnceLock::new();
+    if WATCHER.get().is_some() {
+        return true;
+    }
+    let Some(watcher) = MacosConfigWatcher::start_with_callback(file_path, move |p| {
+        check_and_adopt_external_change(&app, p);
+    }) else {
+        return false;
+    };
+    let _ = WATCHER.set(watcher);
+    true
+}
+
+/// Notices edits by the CLI or by hand: event-driven `kqueue(EVFILT_VNODE)` on macOS
+/// (0 polling wakeups/s), falling back to a coarse visibility-aware timer elsewhere.
 pub fn start_watch(app: AppHandle) {
+    #[cfg(target_os = "macos")]
+    if let Some(p) = path() {
+        if start_macos_kqueue_watch(app.clone(), p) {
+            return;
+        }
+    }
     tauri::async_runtime::spawn(async move {
         loop {
             let every = if crate::resources::window_visible() {
-                5
+                CONFIG_POLL_VISIBLE_SECS
             } else {
-                30
+                CONFIG_POLL_HIDDEN_SECS
             };
             tokio::time::sleep(Duration::from_secs(every)).await;
             let Some(p) = path() else { continue };
-            let now = stamp(&p);
-            let changed = match state().seen.lock() {
-                Ok(mut seen) if *seen != now => {
-                    *seen = now;
-                    true
-                }
-                _ => false,
-            };
-            if changed {
-                let file = read_at(&p);
-                logging::info(
-                    "config",
-                    "config.json changed outside the app",
-                    json!({ "exists": file.exists }),
-                );
-                adopt(Some(&app), &file, true);
-            }
+            check_and_adopt_external_change(&app, &p);
         }
     });
 }

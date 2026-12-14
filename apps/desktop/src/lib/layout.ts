@@ -3,7 +3,12 @@ import { IS_HARMONY_TARGET, isH5Web, isHarmony, isTauri } from "./bridge";
 import { recognizeWebDevice } from "./h5Identity";
 import { createStore, settingsStore, type H5LayoutMode } from "./store";
 import { clientConfigStore } from "./config";
-import { native } from "./native";
+import {
+  NATIVE_POWER_STATE_EVENT,
+  isWindowEffectivelyHidden,
+  subscribeWindowVisibility,
+} from "./energyClock";
+import { native, onNativeEvent, type PowerState } from "./native";
 
 /**
  * The one breakpoint table for JS and CSS (docs/design/desktop-v2.md section 3).
@@ -110,13 +115,12 @@ export function useViewport(): Viewport {
   return vp;
 }
 
-/** True while the window is hidden or minimised; nothing should tick or animate then. */
+/** True while the window is hidden, minimised, or natively occluded; nothing should tick or animate then. */
 export function useWindowHidden(): boolean {
-  const [hidden, setHidden] = useState(() => typeof document !== "undefined" && document.hidden);
+  const [hidden, setHidden] = useState(() => isWindowEffectivelyHidden());
   useEffect(() => {
-    const on = () => setHidden(document.hidden);
-    document.addEventListener("visibilitychange", on);
-    return () => document.removeEventListener("visibilitychange", on);
+    setHidden(isWindowEffectivelyHidden());
+    return subscribeWindowVisibility((nextHidden) => setHidden(nextHidden));
   }, []);
   return hidden;
 }
@@ -272,19 +276,28 @@ export function useLowPower(): boolean {
 export function useEnergyAttributes(): void {
   const hidden = useWindowHidden();
   const saver = useLowPower();
-  // Battery state comes with the resource sample; one look a minute while visible is enough.
+  // Read lightweight zero-disk-I/O power state on show and let Rust push `pocket:power-state`
+  // updates on battery/low-power changes (eliminates the redundant 60s full `getResourceUsage` walk).
   useEffect(() => {
-    if (hidden) return;
     let alive = true;
-    const look = () =>
-      void native.getResourceUsage().then((u) => {
-        if (alive && u) powerStore.set({ onBattery: Boolean(u.onBattery), systemLowPower: Boolean(u.systemLowPower) });
+    const apply = (u: Pick<PowerState, "onBattery" | "systemLowPower"> | null | undefined) => {
+      if (!alive || !u) return;
+      const nextBattery = Boolean(u.onBattery);
+      const nextLow = Boolean(u.systemLowPower);
+      const cur = powerStore.get();
+      if (cur.onBattery !== nextBattery || cur.systemLowPower !== nextLow) {
+        powerStore.set({ onBattery: nextBattery, systemLowPower: nextLow });
+      }
+    };
+    const offPush = onNativeEvent<PowerState>(NATIVE_POWER_STATE_EVENT, (p) => apply(p));
+    if (!hidden) {
+      void native.getPowerState().then((p) => {
+        if (p) apply(p);
       });
-    look();
-    const t = setInterval(look, 60_000);
+    }
     return () => {
       alive = false;
-      clearInterval(t);
+      offPush();
     };
   }, [hidden]);
   useEffect(() => {

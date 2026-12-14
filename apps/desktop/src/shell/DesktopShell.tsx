@@ -57,6 +57,12 @@ import { SettingsFrame, SETTINGS_ITEMS } from "../views/settings/SettingsFrame";
 import { openInteractiveTutorialReplay } from "../components/TutorialSandboxStage";
 import { useClientConfig, clientConfigStore } from "../lib/config";
 import { overlayStore, useToast } from "../components/PocketUI";
+import {
+  NATIVE_WINDOW_VISIBILITY_EVENT,
+  isWindowEffectivelyHidden,
+  setNativeWindowVisibility,
+  type NativeWindowVisibilityPayload,
+} from "../lib/energyClock";
 import { applyMemoryPressureCacheTrim, parseMemoryPressureLevel } from "../lib/memoryPressureCleanup";
 import { browserSpacesStore, installBrowserAiBridgeListeners } from "../lib/browserSpaces";
 import { evictBrowserHubSpace, findStaleActiveHubHosts } from "../lib/browserHubEvict";
@@ -1241,10 +1247,11 @@ export function DesktopShell({
   useEffect(() => {
     const WINDOW_IDLE_CLEANUP_MS = 30_000;
     let hiddenCleanupTimer: number | null = null;
-    const syncFocusAttr = (focusedOverride?: boolean) => {
+    const syncFocusAttr = (focusedOverride?: boolean, visibleOverride?: boolean) => {
       if (typeof document === "undefined") return;
-      const isHidden = document.hidden;
-      const isUnfocused = focusedOverride !== undefined ? !focusedOverride : !document.hasFocus();
+      const isHidden = visibleOverride === false || isWindowEffectivelyHidden();
+      const isUnfocused =
+        isHidden || (focusedOverride !== undefined ? !focusedOverride : !document.hasFocus());
       const isInactive = isHidden || isUnfocused;
       document.documentElement.dataset.appFocused = isInactive ? "false" : "true";
       if (isHidden) {
@@ -1261,7 +1268,7 @@ export function DesktopShell({
         if (hiddenCleanupTimer === null) {
           hiddenCleanupTimer = window.setTimeout(() => {
             hiddenCleanupTimer = null;
-            if (typeof document !== "undefined" && (document.hidden || !document.hasFocus())) {
+            if (typeof document !== "undefined" && (isWindowEffectivelyHidden() || !document.hasFocus())) {
               releaseInactiveWebglOnHide();
               trimSessionEventsCacheForBackground();
               window.dispatchEvent(new CustomEvent("pocket:window-idle"));
@@ -1274,7 +1281,7 @@ export function DesktopShell({
       }
     };
     const syncSpaces = () => {
-      if (typeof document !== "undefined" && (document.hidden || !document.hasFocus())) return;
+      if (typeof document !== "undefined" && (isWindowEffectivelyHidden() || !document.hasFocus())) return;
       refreshHostSpaces();
     };
     const onFocus = () => {
@@ -1298,6 +1305,7 @@ export function DesktopShell({
     let cancelled = false;
     let unlistenMemoryPressure: (() => void) | null = null;
     let unlistenMemoryPressureClear: (() => void) | null = null;
+    let unlistenWindowVisibility: (() => void) | null = null;
     if (native.available()) {
       void import("@tauri-apps/api/event")
         .then(({ listen }) =>
@@ -1311,15 +1319,24 @@ export function DesktopShell({
             listen("pocket:memory-pressure-clear", (ev) => {
               window.dispatchEvent(new CustomEvent("pocket:memory-pressure-clear", { detail: ev.payload }));
             }),
+            listen<NativeWindowVisibilityPayload>(NATIVE_WINDOW_VISIBILITY_EVENT, (ev) => {
+              const visible = ev.payload?.visible !== false;
+              const focused = typeof ev.payload?.focused === "boolean" ? ev.payload.focused : undefined;
+              setNativeWindowVisibility(visible, focused);
+              syncFocusAttr(focused, visible);
+              if (visible && focused !== false) syncSpaces();
+            }),
           ]),
         )
-        .then(([unlistenPressure, unlistenClear]) => {
+        .then(([unlistenPressure, unlistenClear, unlistenVis]) => {
           if (cancelled) {
             unlistenPressure();
             unlistenClear();
+            unlistenVis();
           } else {
             unlistenMemoryPressure = unlistenPressure;
             unlistenMemoryPressureClear = unlistenClear;
+            unlistenWindowVisibility = unlistenVis;
           }
         })
         .catch(() => {});
@@ -1331,6 +1348,8 @@ export function DesktopShell({
       unlistenMemoryPressure = null;
       unlistenMemoryPressureClear?.();
       unlistenMemoryPressureClear = null;
+      unlistenWindowVisibility?.();
+      unlistenWindowVisibility = null;
       if (hiddenCleanupTimer !== null) window.clearTimeout(hiddenCleanupTimer);
       window.clearInterval(timer);
       window.removeEventListener("focus", onFocus);

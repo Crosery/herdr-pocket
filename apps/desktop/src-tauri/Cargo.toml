@@ -34,7 +34,7 @@ url = "2"
 flate2 = "1"
 # OS TLS (Security.framework / SChannel / OpenSSL on Linux) and the system proxy.
 reqwest = { version = "0.13", default-features = false, features = ["native-tls", "json", "system-proxy"] }
-tokio = { version = "1", features = ["time", "sync", "macros"] }
+tokio = { version = "1", features = ["rt-multi-thread", "time", "sync", "macros"] }
 # Same version tauri uses for Webview::set_cookie.
 cookie = "0.18"
 # Chromium cookie decryption (pure Rust; the reader itself is macOS/Windows only).

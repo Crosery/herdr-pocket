@@ -7,6 +7,7 @@ import { copyToClipboard } from "../lib/bridge";
 import { createPairCode, getActiveToken } from "../lib/relay";
 import { isMockServer } from "../lib/mock";
 import { liveStore, settingsStore } from "../lib/store";
+import { subscribeSecondTick } from "../lib/energyClock";
 import { useWindowHidden } from "../lib/layout";
 
 function useCountdown(until: number | null): number {
@@ -15,8 +16,7 @@ function useCountdown(until: number | null): number {
   useEffect(() => {
     if (!until || hidden) return;
     setNow(Date.now());
-    const t = setInterval(() => setNow(Date.now()), 1000);
-    return () => clearInterval(t);
+    return subscribeSecondTick((ts) => setNow(ts));
   }, [until, hidden]);
   return until ? Math.max(0, until - now) : 0;
 }
