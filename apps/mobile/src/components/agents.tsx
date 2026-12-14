@@ -1,5 +1,5 @@
 import { memo } from "react";
-import { Keyboard, Pressable, View } from "react-native";
+import { Keyboard, Pressable, StyleSheet, View } from "react-native";
 import { Text } from "react-native-paper";
 import { useSafeAreaInsets } from "react-native-safe-area-context";
 import { router } from "expo-router";
@@ -74,6 +74,8 @@ type AgentRowProps = {
   minute?: number;
   /** The row sits under its space's header: the title goes without the "space ·" prefix. */
   plainTitle?: boolean;
+  /** True for the last row in a hairline section (omits trailing bottom divider). */
+  lastInSection?: boolean;
   /** Long press: quick actions. Pass a stable function (the row does not re-render for it). */
   onLongPress?: (a: Agent) => void;
 };
@@ -83,7 +85,16 @@ type AgentRowProps = {
  * something it shows changed (all Agent fields are plain values), or when the minute ticks.
  */
 function sameRow(a: AgentRowProps, b: AgentRowProps): boolean {
-  if (a.offline !== b.offline || a.deviceName !== b.deviceName || a.minute !== b.minute || a.plainTitle !== b.plainTitle || a.onLongPress !== b.onLongPress) return false;
+  if (
+    a.offline !== b.offline ||
+    a.deviceName !== b.deviceName ||
+    a.minute !== b.minute ||
+    a.plainTitle !== b.plainTitle ||
+    a.lastInSection !== b.lastInSection ||
+    a.onLongPress !== b.onLongPress
+  ) {
+    return false;
+  }
   if (a.agent === b.agent) return true;
   const x = a.agent as unknown as Record<string, unknown>;
   const y = b.agent as unknown as Record<string, unknown>;
@@ -91,53 +102,63 @@ function sameRow(a: AgentRowProps, b: AgentRowProps): boolean {
   return keys.length === Object.keys(y).length && keys.every((k) => x[k] === y[k]);
 }
 
-export const AgentRow = memo(function AgentRow({ agent, offline, deviceName, plainTitle, onLongPress }: AgentRowProps) {
+export const AgentRow = memo(function AgentRow({ agent, offline, deviceName, plainTitle, lastInSection, onLongPress }: AgentRowProps) {
   const p = usePalette();
-  const sub = [harnessLook(agent.harness, agent.isShell).label, deviceName, agent.turn ? `第 ${agent.turn} 轮` : null]
+  const sp = agentSpace(agent);
+  const sub = [
+    !plainTitle ? sp : null,
+    harnessLook(agent.harness, agent.isShell).label,
+    deviceName,
+    agent.turn ? `第 ${agent.turn} 轮` : null,
+  ]
     .filter(Boolean)
     .join(" · ");
   const effStatus = effectiveAgentStatus(agent);
-  const needsYou = effStatus === "blocked" && !offline;
   const workingColors = statusColors("working", p);
-  const title = plainTitle ? agentTitle(agent) : spacedTitle(agent);
+  const title = agentTitle(agent);
+  const statusText = effStatus === "blocked" && !agent.errored ? "等你处理" : agentStatusLabel(agent);
   const hasBadges = Boolean(agent.listeningPorts?.length || agent.subagents || (!offline && agent.queued));
   return (
-    <Card
+    <Pressable
+      accessibilityRole="button"
       onPress={() => openAgent(agent.key)}
       onLongPress={onLongPress ? () => onLongPress(agent) : undefined}
       accessibilityLabel={`${title}，${harnessLook(agent.harness, agent.isShell).label}，${offline ? "电脑离线" : agentStatusLabel(agent)}${onLongPress ? "，长按有更多操作" : ""}`}
-      style={{
+      style={({ pressed }) => ({
         flexDirection: "row",
         alignItems: "center",
-        paddingVertical: space.md,
-        paddingHorizontal: space.lg,
-        gap: space.md,
-        minHeight: 72,
-        backgroundColor: needsYou ? p.errorContainer : offline ? p.surface2 : p.surface,
-        ...(needsYou ? { borderWidth: 1.5, borderColor: p.errorBorder } : {}),
-      }}
+        paddingVertical: 13,
+        paddingHorizontal: space.xs,
+        gap: 11,
+        minHeight: 62,
+        backgroundColor: pressed ? p.surface2 : "transparent",
+        borderBottomWidth: lastInSection ? 0 : StyleSheet.hairlineWidth,
+        borderBottomColor: p.divider,
+        opacity: offline ? 0.65 : 1,
+      })}
     >
-      <HarnessAvatar harness={agent.harness} isShell={agent.isShell} dim={offline} size={48} />
-      <View style={{ flex: 1, minWidth: 0, gap: 4 }}>
+      <HarnessAvatar harness={agent.harness} isShell={agent.isShell} dim={offline} size={34} />
+      <View style={{ flex: 1, minWidth: 0, gap: 3 }}>
         <View style={{ flexDirection: "row", alignItems: "center", gap: space.sm, minWidth: 0 }}>
-          <Text numberOfLines={1} style={{ flex: 1, minWidth: 0, fontFamily: fonts.bodyBold, fontSize: 16, color: offline ? p.muted : p.ink }}>
+          <Text numberOfLines={1} style={{ flex: 1, minWidth: 0, fontFamily: fonts.bodyBold, fontSize: 15.5, color: offline ? p.muted : p.ink }}>
             {title}
           </Text>
           <View style={{ flexShrink: 0 }}>
             {offline ? (
-              <View style={{ backgroundColor: p.surface3, borderRadius: radius.pill, paddingHorizontal: 9, paddingVertical: 3 }}>
-                <Text style={{ color: p.muted, fontFamily: fonts.bodyBold, fontSize: 12 }}>离线</Text>
+              <View style={{ flexDirection: "row", alignItems: "center", gap: 4 }}>
+                <Text style={{ color: p.faint, fontFamily: fonts.bodySemi, fontSize: 12 }}>离线</Text>
+                <MaterialCommunityIcons name="chevron-right" size={16} color={p.faint} />
               </View>
             ) : (
-              <StatusPill status={effStatus} label={agentStatusLabel(agent)} compact />
+              <StatusPill status={effStatus} label={statusText} errored={agent.errored} compact alma />
             )}
           </View>
         </View>
         <View style={{ flexDirection: "row", alignItems: "center", gap: space.sm, minWidth: 0 }}>
-          <Text numberOfLines={1} style={{ flex: 1, minWidth: 0, fontSize: 13, color: offline ? p.faint : p.muted }}>
+          <Text numberOfLines={1} style={{ flex: 1, minWidth: 0, fontSize: 12.5, color: offline ? p.faint : p.muted }}>
             {sub}
           </Text>
-          <Text numberOfLines={1} style={{ flexShrink: 0, fontSize: 12, color: p.faint }}>
+          <Text numberOfLines={1} style={{ flexShrink: 0, fontFamily: fonts.mono, fontSize: 11.5, color: p.faint }}>
             {relTime(agent.statusSince ?? agent.updatedAt)}
           </Text>
         </View>
@@ -151,14 +172,16 @@ export const AgentRow = memo(function AgentRow({ agent, offline, deviceName, pla
                   flexDirection: "row",
                   alignItems: "center",
                   gap: 3,
-                  backgroundColor: workingColors.bg,
+                  backgroundColor: p.surface2,
+                  borderWidth: StyleSheet.hairlineWidth,
+                  borderColor: p.divider,
                   borderRadius: radius.pill,
                   paddingHorizontal: 6,
                   paddingVertical: 2,
                 }}
               >
                 <MaterialCommunityIcons name="access-point" size={11} color={workingColors.fg} />
-                <Text numberOfLines={1} style={{ flexShrink: 1, color: workingColors.fg, fontFamily: fonts.monoBold, fontSize: 11 }}>
+                <Text numberOfLines={1} style={{ flexShrink: 1, color: p.muted, fontFamily: fonts.monoBold, fontSize: 10.5 }}>
                   :{agent.listeningPorts[0]?.port}
                   {agent.listeningPorts.length > 1 ? ` +${agent.listeningPorts.length - 1}` : ""}
                 </Text>
@@ -172,15 +195,17 @@ export const AgentRow = memo(function AgentRow({ agent, offline, deviceName, pla
                   flexDirection: "row",
                   alignItems: "center",
                   gap: 4,
-                  backgroundColor: agent.subagentsWorking ? workingColors.bg : p.lavenderContainer,
+                  backgroundColor: p.surface2,
+                  borderWidth: StyleSheet.hairlineWidth,
+                  borderColor: p.divider,
                   borderRadius: radius.pill,
                   paddingHorizontal: 7,
                   paddingVertical: 2,
                 }}
               >
-                <MaterialCommunityIcons name="robot-outline" size={12} color={agent.subagentsWorking ? workingColors.fg : p.dusk} />
-                {agent.subagentsWorking ? <View style={{ width: 6, height: 6, borderRadius: 3, flexShrink: 0, backgroundColor: workingColors.fg }} /> : null}
-                <Text numberOfLines={1} style={{ flexShrink: 1, color: agent.subagentsWorking ? workingColors.fg : p.dusk, fontFamily: fonts.bodySemi, fontSize: 11.5 }}>
+                <MaterialCommunityIcons name="robot-outline" size={11.5} color={agent.subagentsWorking ? p.almaDotWorking : p.muted} />
+                {agent.subagentsWorking ? <View style={{ width: 5, height: 5, borderRadius: 3, flexShrink: 0, backgroundColor: p.almaDotWorking }} /> : null}
+                <Text numberOfLines={1} style={{ flexShrink: 1, color: agent.subagentsWorking ? p.almaWorkingText : p.muted, fontFamily: fonts.bodySemi, fontSize: 11 }}>
                   {agent.subagentsWorking ? `子任务 ${agent.subagentsWorking}/${agent.subagents} 运行中` : `子 agent ${agent.subagents}`}
                 </Text>
               </View>
@@ -189,7 +214,7 @@ export const AgentRow = memo(function AgentRow({ agent, offline, deviceName, pla
           </View>
         ) : null}
       </View>
-    </Card>
+    </Pressable>
   );
 }, sameRow);
 

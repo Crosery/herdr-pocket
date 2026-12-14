@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useMemo, useState } from "react";
-import { FlatList, Keyboard, Modal, Pressable, RefreshControl, ScrollView, View } from "react-native";
+import { FlatList, Keyboard, Modal, Pressable, RefreshControl, ScrollView, StyleSheet, View } from "react-native";
 import { Text } from "react-native-paper";
 import { useSafeAreaInsets } from "react-native-safe-area-context";
 import { router, useLocalSearchParams } from "expo-router";
@@ -11,12 +11,13 @@ import { EmptyState, HarnessAvatar, IconTile, PageBackground, PocketToast } from
 import { PocketActionSheet, PocketButton, PocketSearch, type SheetAction } from "./pocket";
 import { CreateAgentSheet, type CreateTarget } from "./CreateAgentSheet";
 import { allAgents, useLive, useSettings } from "../lib/store";
-import { agentSpace, agentTitle, canUseMobileChatUi, relTime } from "../lib/format";
+import { buildAlmaSpacePills } from "../lib/almaMobile";
+import { agentSpace, agentTitle, canUseMobileChatUi, relTime, stableHash } from "../lib/format";
 import { computeV3TabBarMetrics, horizontalPad } from "../lib/layoutMetrics";
 import { resolveMobileAgentStatusKey, resolveMobileAgentStatusStyle } from "../lib/mobileUiHelpers";
 import { pingNow } from "../lib/relay";
 import { usePalette } from "../theme/theme";
-import { agentStatusLabel, effectiveAgentStatus, fonts, radius, space } from "../theme/tokens";
+import { agentStatusLabel, effectiveAgentStatus, fonts, radius, space, spaceColors } from "../theme/tokens";
 
 export { resolveMobileAgentStatusStyle };
 
@@ -55,6 +56,7 @@ export function AgentsHubV3() {
   const [create, setCreate] = useState<CreateTarget | null>(null);
   const [menu, setMenu] = useState<Agent | null>(null);
   const [toast, setToast] = useState<string | null>(null);
+  const [folded, setFolded] = useState<Record<string, boolean>>({});
 
   useEffect(() => {
     if (host) {
@@ -91,18 +93,13 @@ export function AgentsHubV3() {
   }, [all, isOnline]);
 
   const onHost = useMemo(() => all.filter((a) => !hostFilter || a.deviceId === hostFilter), [all, hostFilter]);
+  const spacePills = useMemo(() => buildAlmaSpacePills(onHost, isOnline), [onHost, isOnline]);
   const spaces = useMemo(() => {
-    const m = new Map<string, { count: number; blocked: number; deviceId: string }>();
-    for (const a of onHost) {
-      const sp = agentSpace(a);
-      if (!sp) continue;
-      const cur = m.get(sp) ?? { count: 0, blocked: 0, deviceId: a.deviceId };
-      cur.count += 1;
-      if (isOnline(a) && effectiveAgentStatus(a) === "blocked") cur.blocked += 1;
-      m.set(sp, cur);
-    }
-    return [...m.entries()].sort((a, b) => b[1].blocked - a[1].blocked || b[1].count - a[1].count || a[0].localeCompare(b[0]));
-  }, [isOnline, onHost]);
+    return spacePills.map((sp): [string, { count: number; blocked: number; deviceId: string }] => [
+      sp.name,
+      { count: sp.count, blocked: sp.blocked, deviceId: sp.deviceId },
+    ]);
+  }, [spacePills]);
 
   const activeSpace = spaceFilter && spaces.some(([s]) => s === spaceFilter) ? spaceFilter : null;
   const inScope = useMemo(() => onHost.filter((a) => !activeSpace || agentSpace(a) === activeSpace), [onHost, activeSpace]);
@@ -131,6 +128,27 @@ export function AgentsHubV3() {
         return (ox ? RANK[effectiveAgentStatus(x)] - RANK[effectiveAgentStatus(y)] : 0) || byRecent(x, y);
       });
   }, [inScope, isOnline, q, statusFilter]);
+
+  const almaSections = useMemo(() => {
+    const buckets: { key: string; title: string; list: Agent[] }[] = [
+      { key: "blocked", title: "需要你", list: [] },
+      { key: "working", title: "进行中", list: [] },
+      { key: "done", title: "已完成", list: [] },
+      { key: "other", title: "空闲与离线", list: [] },
+    ];
+    for (const a of visibleAgents) {
+      if (!isOnline(a)) {
+        buckets[3]!.list.push(a);
+        continue;
+      }
+      const st = effectiveAgentStatus(a);
+      if (st === "blocked") buckets[0]!.list.push(a);
+      else if (st === "working") buckets[1]!.list.push(a);
+      else if (st === "done") buckets[2]!.list.push(a);
+      else buckets[3]!.list.push(a);
+    }
+    return buckets.filter((b) => b.list.length > 0);
+  }, [isOnline, visibleAgents]);
 
   const spaceGroups = useMemo(() => {
     const map = new Map<string, { key: string; label: string; deviceId: string; list: Agent[]; blocked: number }>();
@@ -191,9 +209,9 @@ export function AgentsHubV3() {
           gap: 11,
           paddingHorizontal: 13,
           paddingVertical: 11,
-          borderTopWidth: idx === 0 ? 0 : 1,
+          borderTopWidth: idx === 0 ? 0 : StyleSheet.hairlineWidth,
           borderTopColor: p.divider,
-          backgroundColor: pressed ? p.surface3 : "transparent",
+          backgroundColor: pressed ? p.surface2 : "transparent",
         })}
       >
         <View style={{ position: "relative", flexShrink: 0 }}>
@@ -395,72 +413,85 @@ export function AgentsHubV3() {
         }}
         renderItem={() => (
           <View style={{ gap: space.md }}>
-            {searching ? <PocketSearch autoFocus placeholder="搜标题、项目、目录" value={query} onChangeText={setQuery} /> : null}
+            {searching ? <PocketSearch autoFocus placeholder="搜索 Agent 或空间..." value={query} onChangeText={setQuery} /> : null}
 
-            {activeSpace ? (
-              <View style={{ flexDirection: "row" }}>
-                <Pressable
-                  onPress={() => setSpaceFilter(null)}
-                  style={{
-                    flexDirection: "row",
-                    alignItems: "center",
-                    gap: 6,
-                    paddingLeft: 7,
-                    paddingRight: 10,
-                    minHeight: 32,
-                    borderRadius: radius.pill,
-                    backgroundColor: p.accentContainer,
-                    borderWidth: 1,
-                    borderColor: p.accentBorder,
-                  }}
-                >
-                  <SpaceBadge name={activeSpace} size={20} />
-                  <Text style={{ fontFamily: fonts.bodyBold, fontSize: 12.5, color: p.accentText }}>{activeSpace}</Text>
-                  <MaterialCommunityIcons name="close" size={14} color={p.accentText} />
-                </Pressable>
-              </View>
-            ) : null}
-
-            {/* Light inline status filter + active/space view toggle (ZERO KPI boxes, ZERO host pills) */}
+            {/* Alma horizontal status + space pill strip (solid charcoal active pill + subtle semantic dots) */}
             <View style={{ flexDirection: "row", alignItems: "center", justifyContent: "space-between", gap: 6, minWidth: 0 }}>
-              <ScrollView
-                horizontal
-                showsHorizontalScrollIndicator={false}
-                style={{ flex: 1, minWidth: 0 }}
-                contentContainerStyle={{ flexDirection: "row", alignItems: "center", gap: 4, paddingRight: 4 }}
-              >
+              <ScrollView horizontal showsHorizontalScrollIndicator={false} style={{ flex: 1, minWidth: 0 }} contentContainerStyle={{ flexDirection: "row", alignItems: "center", gap: 6, paddingRight: 4 }}>
                 {(
                   [
-                    { key: null, label: "全部", count: 0, tone: p.ink },
-                    { key: "blocked" as const, label: "需要你", count: counts.blocked, tone: p.warn },
-                    { key: "working" as const, label: "工作中", count: counts.working, tone: p.sky },
-                    { key: "done" as const, label: "已完成", count: counts.done, tone: p.mint },
+                    { key: null, label: "全部", count: 0, dot: null },
+                    { key: "blocked" as const, label: "需要你", count: counts.blocked, dot: p.almaDotBlocked },
+                    { key: "working" as const, label: "进行中", count: counts.working, dot: p.almaDotWorking },
+                    { key: "done" as const, label: "已完成", count: counts.done, dot: p.almaDotDone },
                   ] as const
                 ).map((item) => {
-                  const on = statusFilter === item.key;
+                  const on = item.key === null ? statusFilter === null && !activeSpace : statusFilter === item.key;
                   return (
                     <Pressable
                       key={item.label}
-                      onPress={() => setStatusFilter(item.key === null ? null : on ? null : item.key)}
+                      onPress={() => {
+                        if (item.key === null) {
+                          setStatusFilter(null);
+                          setSpaceFilter(null);
+                        } else {
+                          setStatusFilter(on ? null : item.key);
+                        }
+                      }}
                       style={{
                         flexShrink: 0,
                         flexDirection: "row",
                         alignItems: "center",
-                        gap: 4,
-                        minHeight: 32,
-                        paddingHorizontal: 9,
-                        borderRadius: 10,
-                        backgroundColor: on ? p.surface : "transparent",
-                        borderWidth: on ? 1 : 0,
+                        gap: 5,
+                        height: 32,
+                        paddingHorizontal: 12,
+                        borderRadius: radius.pill,
+                        backgroundColor: on ? p.primary : p.surface2,
+                        borderWidth: on ? 0 : StyleSheet.hairlineWidth,
                         borderColor: p.divider,
                       }}
                     >
-                      <Text style={{ fontFamily: on ? fonts.bodyBold : fonts.bodySemi, fontSize: 13, color: on ? p.ink : p.muted }}>
+                      {item.dot ? <View style={{ width: 6, height: 6, borderRadius: 3, backgroundColor: item.dot }} /> : null}
+                      <Text style={{ fontFamily: fonts.bodySemi, fontSize: 12.5, color: on ? p.onPrimary : p.ink }}>
                         {item.label}
                       </Text>
                       {item.count > 0 ? (
-                        <Text style={{ fontFamily: fonts.monoBold, fontSize: 12, color: item.tone }}>{item.count}</Text>
+                        <Text style={{ fontFamily: fonts.monoBold, fontSize: 11.5, color: on ? p.onPrimary : p.muted }}>{item.count}</Text>
                       ) : null}
+                    </Pressable>
+                  );
+                })}
+                {spacePills.map((sp) => {
+                  const on = activeSpace === sp.name;
+                  const dot =
+                    sp.tone === "blocked"
+                      ? p.almaDotBlocked
+                      : sp.tone === "working"
+                        ? p.almaDotWorking
+                        : sp.tone === "done"
+                          ? p.almaDotDone
+                          : spaceColors(sp.name, p, stableHash).fg;
+                  return (
+                    <Pressable
+                      key={`sp:${sp.name}`}
+                      onPress={() => setSpaceFilter((cur) => (cur === sp.name ? null : sp.name))}
+                      style={{
+                        flexShrink: 0,
+                        flexDirection: "row",
+                        alignItems: "center",
+                        gap: 5,
+                        height: 32,
+                        paddingHorizontal: 12,
+                        borderRadius: radius.pill,
+                        backgroundColor: on ? p.primary : p.surface2,
+                        borderWidth: on ? 0 : StyleSheet.hairlineWidth,
+                        borderColor: p.divider,
+                      }}
+                    >
+                      <View style={{ width: 6, height: 6, borderRadius: 3, backgroundColor: dot }} />
+                      <Text numberOfLines={1} style={{ maxWidth: 120, fontFamily: fonts.bodySemi, fontSize: 12.5, color: on ? p.onPrimary : p.ink }}>
+                        {sp.name}
+                      </Text>
                     </Pressable>
                   );
                 })}
@@ -473,8 +504,8 @@ export function AgentsHubV3() {
                   flexDirection: "row",
                   alignItems: "center",
                   gap: 4,
-                  minHeight: 30,
-                  paddingHorizontal: 9,
+                  minHeight: 32,
+                  paddingHorizontal: 10,
                   borderRadius: radius.pill,
                   backgroundColor: p.surface,
                   borderWidth: 1,
@@ -487,7 +518,7 @@ export function AgentsHubV3() {
                   color={p.muted}
                 />
                 <Text style={{ fontFamily: fonts.bodySemi, fontSize: 11.5, color: p.muted }}>
-                  {viewMode === "active" ? "按空间" : "最近"}
+                  {viewMode === "active" ? "按空间" : "按状态"}
                 </Text>
               </Pressable>
             </View>
@@ -506,60 +537,40 @@ export function AgentsHubV3() {
               )
             ) : viewMode === "active" ? (
               <View style={{ gap: space.md }}>
-                <View style={{ gap: 6 }}>
-                  <View style={{ flexDirection: "row", justifyContent: "space-between", paddingHorizontal: 2 }}>
-                    <Text style={{ fontFamily: fonts.bodyBold, fontSize: 12.5, color: p.muted }}>最近活跃</Text>
-                    <Text style={{ fontFamily: fonts.monoBold, fontSize: 12, color: p.faint }}>{visibleAgents.length}</Text>
-                  </View>
-                  <View style={{ backgroundColor: p.surface, borderRadius: 18, borderWidth: 1, borderColor: p.divider, overflow: "hidden" }}>
-                    {visibleAgents.map((a, idx) => renderTaskRow(a, idx, true))}
-                  </View>
-                </View>
-
-                {!activeSpace && spaces.length > 0 ? (
-                  <View style={{ gap: 6 }}>
-                    <View style={{ flexDirection: "row", justifyContent: "space-between", paddingHorizontal: 2 }}>
-                      <Text style={{ fontFamily: fonts.bodyBold, fontSize: 12.5, color: p.muted }}>工作空间</Text>
-                      <Text style={{ fontFamily: fonts.monoBold, fontSize: 12, color: p.faint }}>{spaces.length}</Text>
-                    </View>
-                    <View style={{ backgroundColor: p.surface, borderRadius: 18, borderWidth: 1, borderColor: p.divider, overflow: "hidden" }}>
-                      {spaces.map(([sp, info], idx) => (
-                        <View
-                          key={sp}
-                          style={{
-                            flexDirection: "row",
-                            alignItems: "center",
-                            gap: 10,
-                            paddingHorizontal: 12,
-                            paddingVertical: 10,
-                            borderTopWidth: idx === 0 ? 0 : 1,
-                            borderTopColor: p.divider,
-                          }}
-                        >
-                          <Pressable
-                            onPress={() => setSpaceFilter(sp)}
-                            style={{ flex: 1, minWidth: 0, flexDirection: "row", alignItems: "center", gap: 10 }}
-                          >
-                            <SpaceBadge name={sp} size={26} />
-                            <Text numberOfLines={1} style={{ flex: 1, fontFamily: fonts.bodyBold, fontSize: 14, color: p.ink }}>
-                              {sp}
-                            </Text>
-                            <Text
-                              style={{
-                                fontFamily: info.blocked > 0 ? fonts.bodyBold : fonts.mono,
-                                fontSize: 12,
-                                color: info.blocked > 0 ? p.accentText : p.faint,
-                              }}
-                            >
-                              {info.blocked > 0 ? `${info.blocked} 待批准` : `${info.count} 个任务`}
-                            </Text>
-                          </Pressable>
-                          <IconTile icon="plus" tone="soft" size={30} iconSize={15} onPress={() => setCreate({ host: info.deviceId, spaceName: sp })} a11y={`在 ${sp} 新建`} />
+                {almaSections.map((sec) => {
+                  const isFolded = Boolean(folded[sec.key]) && !q && !statusFilter;
+                  return (
+                    <View key={sec.key} style={{ gap: 4 }}>
+                      <Pressable
+                        accessibilityRole="button"
+                        accessibilityState={{ expanded: !isFolded }}
+                        onPress={() => setFolded((prev) => ({ ...prev, [sec.key]: !prev[sec.key] }))}
+                        style={{
+                          flexDirection: "row",
+                          alignItems: "center",
+                          justifyContent: "space-between",
+                          paddingHorizontal: 2,
+                          paddingVertical: 4,
+                        }}
+                      >
+                        <View style={{ flexDirection: "row", alignItems: "center", gap: 6 }}>
+                          <Text style={{ fontFamily: fonts.bodySemi, fontSize: 12.5, color: p.muted }}>{sec.title}</Text>
+                          <Text style={{ fontFamily: fonts.mono, fontSize: 11.5, color: p.faint }}>{sec.list.length}</Text>
                         </View>
-                      ))}
+                        <MaterialCommunityIcons
+                          name={isFolded ? "chevron-right" : "chevron-down"}
+                          size={16}
+                          color={p.faint}
+                        />
+                      </Pressable>
+                      {!isFolded ? (
+                        <View style={{ backgroundColor: p.surface, borderRadius: 14, borderWidth: StyleSheet.hairlineWidth, borderColor: p.divider, overflow: "hidden" }}>
+                          {sec.list.map((a, idx) => renderTaskRow(a, idx, true))}
+                        </View>
+                      ) : null}
                     </View>
-                  </View>
-                ) : null}
+                  );
+                })}
               </View>
             ) : (
               <View style={{ gap: space.md }}>

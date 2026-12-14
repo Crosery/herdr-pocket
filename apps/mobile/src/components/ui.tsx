@@ -239,7 +239,19 @@ function TypingDot({ t, i, size, color }: { t: SharedValue<number>; i: number; s
 const STATUS_ICON: Record<AgentStatus, CuteIconName> = { working: "working", blocked: "blocked", done: "done", idle: "idle", unknown: "idle" };
 
 /** Status chip: a little icon in the status colour, the word, a tinted pill. Working and waiting breathe. */
-export function StatusPill({ status, compact, label = statusLabel[status] }: { status: AgentStatus; compact?: boolean; label?: string }) {
+export function StatusPill({
+  status,
+  compact,
+  label = statusLabel[status],
+  alma,
+  errored,
+}: {
+  status: AgentStatus;
+  compact?: boolean;
+  label?: string;
+  alma?: boolean;
+  errored?: boolean;
+}) {
   const p = usePalette();
   const c = statusColors(status, p);
   const live = status === "working" || status === "blocked";
@@ -250,6 +262,49 @@ export function StatusPill({ status, compact, label = statusLabel[status] }: { s
     return () => cancelAnimation(v);
   }, [live, v]);
   const icon = useAnimatedStyle(() => ({ transform: [{ scale: v.value }, { rotate: `${(1 - v.value) * (status === "working" ? 120 : 0)}deg` }] }));
+  const dotAnim = useAnimatedStyle(() => ({ opacity: live ? 0.45 + v.value * 0.55 : 1, transform: [{ scale: live ? 0.88 + v.value * 0.12 : 1 }] }));
+
+  if (alma) {
+    const dotColor = errored
+      ? p.error
+      : status === "blocked"
+        ? p.almaDotBlocked
+        : status === "working"
+          ? p.almaDotWorking
+          : status === "done"
+            ? p.almaDotDone
+            : p.faint;
+    const textColor = errored
+      ? p.error
+      : status === "blocked"
+        ? p.almaBlockedText
+        : status === "working"
+          ? p.almaWorkingText
+          : status === "done"
+            ? p.almaDoneText
+            : p.muted;
+    const showText = Boolean(errored || status === "blocked" || label === "子任务中");
+    return (
+      <View
+        accessibilityLabel={label}
+        style={{
+          flexDirection: "row",
+          alignItems: "center",
+          flexShrink: 0,
+          gap: 5,
+        }}
+      >
+        <Animated.View style={[{ width: 7, height: 7, borderRadius: 4, backgroundColor: dotColor }, dotAnim]} />
+        {showText ? (
+          <Text numberOfLines={1} style={{ color: textColor, fontFamily: fonts.bodySemi, fontSize: compact ? 12 : 13 }}>
+            {label}
+          </Text>
+        ) : null}
+        <MaterialCommunityIcons name="chevron-right" size={16} color={p.faint} />
+      </View>
+    );
+  }
+
   const size = compact ? 13 : 15;
   return (
     <View

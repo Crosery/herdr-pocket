@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useMemo, useState, useSyncExternalStore } from "react";
-import { Pressable, RefreshControl, ScrollView, useWindowDimensions, View } from "react-native";
+import { Pressable, RefreshControl, ScrollView, StyleSheet, TextInput, View } from "react-native";
 import { Text } from "react-native-paper";
 import { useSafeAreaInsets } from "react-native-safe-area-context";
 import { useIsFocused, useLocalSearchParams, useNavigation, router } from "expo-router";
@@ -10,24 +10,33 @@ import { useQueryClient } from "@tanstack/react-query";
 import type { Agent, AgentStatus, Device } from "@herdr-pocket/protocol";
 import { AgentRow, ConnectionBanner, SpaceBadge } from "../../components/agents";
 import { EmptyState, HarnessAvatar, IconTile, PageBackground, PocketToast } from "../../components/ui";
-import { PocketActionSheet, PocketDialog, PocketSearch, PocketSegmented, type SheetAction } from "../../components/pocket";
-import { LiveMascot } from "../../components/LiveMascot";
+import { PocketActionSheet, PocketDialog, type SheetAction } from "../../components/pocket";
 import { CuteIcon } from "../../components/icons";
 import { Sidebar, useSidebar } from "../../components/Sidebar";
 import { AgentsHubV3 } from "../../components/AgentsHubV3";
 import { CreateAgentSheet, type CreateTarget } from "../../components/CreateAgentSheet";
+import { buildAlmaSpacePills, type AlmaSpaceDotTone } from "../../lib/almaMobile";
 import { allAgents, useLive, useSettings } from "../../lib/store";
-import { agentSpace, agentTitle, canUseMobileChatUi, greeting } from "../../lib/format";
+import { agentSpace, agentTitle, canUseMobileChatUi, stableHash } from "../../lib/format";
 import { horizontalPad } from "../../lib/layoutMetrics";
 import { call, pingNow } from "../../lib/relay";
 import { usePalette } from "../../theme/theme";
-import { agentStatusLabel, effectiveAgentStatus, fonts, radius, space, statusColors } from "../../theme/tokens";
+import {
+  agentStatusLabel,
+  effectiveAgentStatus,
+  fonts,
+  radius,
+  space,
+  spaceColors,
+  statusColors,
+  type Palette,
+} from "../../theme/tokens";
 
 /** Every agent is in exactly one group; all are listed, and a group folds when its header is tapped. */
 type GroupKey = "blocked" | "working" | "done" | "idle" | "offline";
 const GROUPS: { key: GroupKey; title: string }[] = [
   { key: "blocked", title: "需要你" },
-  { key: "working", title: "工作中" },
+  { key: "working", title: "进行中" },
   { key: "done", title: "已完成" },
   { key: "idle", title: "空闲" },
   { key: "offline", title: "离线" },
@@ -81,80 +90,14 @@ function useMinute(active: boolean): number {
   return useSyncExternalStore(active ? onMinute : noopSubscribe, minuteNow);
 }
 
-/** One compact row of three counts (需要你 / 工作中 / 已完成); tap one to filter. */
-function StatRow({ counts, active, onPick }: { counts: Record<AgentStatus, number>; active: AgentStatus | null; onPick: (s: AgentStatus | null) => void }) {
-  const p = usePalette();
-  const { width } = useWindowDimensions();
-  const narrow = width < 390;
-  const items: { s: AgentStatus; label: string }[] = [
-    { s: "blocked", label: "需要你" },
-    { s: "working", label: "工作中" },
-    { s: "done", label: "已完成" },
-  ];
-  return (
-    <View style={{ flexDirection: "row", gap: width < 360 ? 6 : space.sm }}>
-      {items.map(({ s, label }) => {
-        const c = statusColors(s, p);
-        const on = active === s;
-        return (
-          <Pressable
-            key={s}
-            accessibilityRole="button"
-            accessibilityState={{ selected: on }}
-            accessibilityLabel={`${label} ${counts[s]} 个，点按${on ? "取消" : ""}筛选`}
-            onPress={() => onPick(on ? null : s)}
-            style={({ pressed }) => ({
-              flex: 1,
-              minWidth: 0,
-              minHeight: 64,
-              paddingHorizontal: narrow ? 9 : space.md,
-              paddingVertical: space.sm,
-              borderRadius: radius.card,
-              backgroundColor: c.bg,
-              borderWidth: 2,
-              borderColor: on ? c.fg : "transparent",
-              flexDirection: "row",
-              alignItems: "center",
-              justifyContent: "space-between",
-              gap: space.xs,
-              transform: [{ scale: pressed ? 0.97 : 1 }],
-            })}
-          >
-            <View style={{ gap: 2, flexShrink: 1, minWidth: 0 }}>
-              <CuteIcon name={s === "blocked" ? "blocked" : s === "working" ? "working" : "done"} size={17} color={c.fg} fill={p.dark ? "transparent" : "#FFFFFF"} strokeWidth={2.3} />
-              <Text numberOfLines={1} style={{ fontFamily: fonts.bodyBold, fontSize: narrow ? 12 : 12.5, color: c.fg }}>
-                {label}
-              </Text>
-            </View>
-            <Text style={{ flexShrink: 0, fontFamily: fonts.cute, fontSize: narrow ? 24 : 28, lineHeight: narrow ? 30 : 34, color: c.fg }}>{counts[s]}</Text>
-          </Pressable>
-        );
-      })}
-    </View>
-  );
+function spaceDotColor(name: string, tone: AlmaSpaceDotTone, p: Palette): string {
+  if (tone === "blocked") return p.almaDotBlocked;
+  if (tone === "working") return p.almaDotWorking;
+  if (tone === "done") return p.almaDotDone;
+  return spaceColors(name, p, stableHash).fg;
 }
 
-/** Removable small tag showing an active sidebar filter. */
-function FilterTag({ label, lead, onClear }: { label: string; lead?: React.ReactNode; onClear: () => void }) {
-  const p = usePalette();
-  return (
-    <Pressable
-      accessibilityRole="button"
-      accessibilityLabel={`筛选：${label}，点按取消`}
-      onPress={onClear}
-      hitSlop={{ top: 5, bottom: 5 }}
-      style={{ flexDirection: "row", alignItems: "center", gap: 6, minHeight: 34, paddingLeft: lead ? 6 : 12, paddingRight: 10, borderRadius: radius.pill, backgroundColor: p.accentContainer }}
-    >
-      {lead}
-      <Text numberOfLines={1} style={{ maxWidth: 160, color: p.ink, fontFamily: fonts.bodyBold, fontSize: 13 }}>
-        {label}
-      </Text>
-      <CuteIcon name="close" size={14} color={p.accentText} strokeWidth={2.6} />
-    </Pressable>
-  );
-}
-
-/** Tiny status counts for a space header: only the ones that are there, each in its colour. */
+/** Tiny status counts for a space/host header: only non-zero counts, in crisp theme-derived tokens. */
 function StatusDots({ counts }: { counts: Record<AgentStatus, number> }) {
   const p = usePalette();
   const shown = (["blocked", "working", "done"] as const).filter((s) => counts[s] > 0);
@@ -163,10 +106,24 @@ function StatusDots({ counts }: { counts: Record<AgentStatus, number> }) {
     <View style={{ flexDirection: "row", gap: 4 }}>
       {shown.map((s) => {
         const c = statusColors(s, p);
+        const dot = s === "blocked" ? p.almaDotBlocked : s === "working" ? p.almaDotWorking : p.almaDotDone;
         return (
-          <View key={s} style={{ flexDirection: "row", alignItems: "center", gap: 3, backgroundColor: c.bg, borderRadius: radius.pill, paddingHorizontal: 7, paddingVertical: 1 }}>
-            <View style={{ width: 6, height: 6, borderRadius: 3, backgroundColor: c.fg }} />
-            <Text style={{ color: c.fg, fontFamily: fonts.bodyBold, fontSize: 11.5 }}>{counts[s]}</Text>
+          <View
+            key={s}
+            style={{
+              flexDirection: "row",
+              alignItems: "center",
+              gap: 3,
+              backgroundColor: p.surface2,
+              borderWidth: StyleSheet.hairlineWidth,
+              borderColor: p.divider,
+              borderRadius: radius.pill,
+              paddingHorizontal: 6,
+              paddingVertical: 1,
+            }}
+          >
+            <View style={{ width: 6, height: 6, borderRadius: 3, backgroundColor: dot }} />
+            <Text style={{ color: c.fg, fontFamily: fonts.monoBold, fontSize: 11 }}>{counts[s]}</Text>
           </View>
         );
       })}
@@ -175,7 +132,9 @@ function StatusDots({ counts }: { counts: Record<AgentStatus, number> }) {
 }
 
 function countsLine(c: Record<AgentStatus, number>): string {
-  return [c.blocked ? `${c.blocked} 个需要你` : null, c.working ? `${c.working} 个工作中` : null, c.done ? `${c.done} 个已完成` : null].filter(Boolean).join("，");
+  return [c.blocked ? `${c.blocked} 个需要你` : null, c.working ? `${c.working} 个工作中` : null, c.done ? `${c.done} 个已完成` : null]
+    .filter(Boolean)
+    .join("，");
 }
 
 export default function AgentsHub() {
@@ -194,20 +153,27 @@ function ClassicAgentsHub() {
   const showShellsDefault = useSettings((s) => s.showShells);
   const hostFilterSaved = useSettings((s) => s.hostFilter);
   const foldedGroups = useSettings((s) => s.foldedGroups);
-  const grouping = useSettings((s) => s.agentGrouping) ?? "space";
+  const grouping = useSettings((s) => s.agentGrouping) ?? "status";
   const setSettings = useSettings((s) => s.set);
   const sidebar = useSidebar();
   const focused = useIsFocused();
   const navigation = useNavigation();
   // The sidebar is a full-height overlay: hide the tab bar while it is open.
   useEffect(() => {
-    navigation.setOptions({ tabBarStyle: { borderTopWidth: 0, backgroundColor: p.surface, elevation: 0, display: sidebar.open ? "none" : "flex" } });
-  }, [navigation, sidebar.open, p.surface]);
+    navigation.setOptions({
+      tabBarStyle: {
+        borderTopWidth: StyleSheet.hairlineWidth,
+        borderTopColor: p.divider,
+        backgroundColor: p.surface,
+        elevation: 0,
+        display: sidebar.open ? "none" : "flex",
+      },
+    });
+  }, [navigation, sidebar.open, p.surface, p.divider]);
 
   const [filter, setFilter] = useState<AgentStatus | null>(null);
   const [spaceFilter, setSpaceFilter] = useState<string | null>(null);
   const [query, setQuery] = useState("");
-  const [searching, setSearching] = useState(false);
   const [showShells, setShowShells] = useState(showShellsDefault);
   const [refreshing, setRefreshing] = useState(false);
   const [create, setCreate] = useState<CreateTarget | null>(null);
@@ -227,7 +193,9 @@ function ClassicAgentsHub() {
 
   const hosts = useMemo(() => {
     const list = Object.values(devices).filter((d) => d.kind === "host");
-    for (const id of Object.keys(agentsByHost)) if (!devices[id]) list.push({ id, name: id, kind: "host", online: false, createdAt: 0, lastSeenAt: 0 });
+    for (const id of Object.keys(agentsByHost)) {
+      if (!devices[id]) list.push({ id, name: id, kind: "host", online: false, createdAt: 0, lastSeenAt: 0 });
+    }
     return list.sort((a, b) => Number(b.online) - Number(a.online) || a.name.localeCompare(b.name));
   }, [devices, agentsByHost]);
   const hostFilter = hostFilterSaved && hosts.some((h) => h.id === hostFilterSaved) ? hostFilterSaved : null;
@@ -249,14 +217,11 @@ function ClassicAgentsHub() {
     return m;
   }, [all, isOnline]);
   const onHost = useMemo(() => all.filter((a) => !hostFilter || a.deviceId === hostFilter), [all, hostFilter]);
-  const spaces = useMemo(() => {
-    const m = new Map<string, number>();
-    for (const a of onHost) {
-      const sp = agentSpace(a);
-      if (sp) m.set(sp, (m.get(sp) ?? 0) + 1);
-    }
-    return [...m.entries()].sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0]));
-  }, [onHost]);
+  const spacePills = useMemo(() => buildAlmaSpacePills(onHost, isOnline), [onHost, isOnline]);
+  const spaces = useMemo(
+    () => spacePills.map((sp): [string, number] => [sp.name, sp.count]),
+    [spacePills],
+  );
   const activeSpace = spaceFilter && spaces.some(([s]) => s === spaceFilter) ? spaceFilter : null;
   const inScope = useMemo(() => onHost.filter((a) => !activeSpace || agentSpace(a) === activeSpace), [onHost, activeSpace]);
 
@@ -267,7 +232,10 @@ function ClassicAgentsHub() {
   }, [inScope, isOnline]);
 
   const q = query.trim().toLowerCase();
-  const match = useCallback((a: Agent) => !q || [agentTitle(a), a.harness, a.where, a.cwd, a.preview].some((s) => s?.toLowerCase().includes(q)), [q]);
+  const match = useCallback(
+    (a: Agent) => !q || [agentTitle(a), agentSpace(a), a.harness, a.where, a.cwd, a.preview].some((s) => s?.toLowerCase().includes(q)),
+    [q],
+  );
   // A search or a picked status always shows what it found; folding is for browsing.
   const canFold = !q && !filter;
   const shown = useCallback(
@@ -364,7 +332,6 @@ function ClassicAgentsHub() {
   }, [canFold, foldedGroups, grouping, hosts, inScope, shown]);
 
   const multiHost = hosts.length > 1 && !hostFilter;
-  const allHostsFolded = multiHost && spaceGroups.length > 1 && spaceGroups.every((h) => h.folded);
 
   const rows = useMemo<AgentListRow[]>(() => {
     const out: AgentListRow[] = [];
@@ -401,17 +368,6 @@ function ClassicAgentsHub() {
     (key: string) => setSettings({ foldedGroups: foldedGroups.includes(key) ? foldedGroups.filter((k) => k !== key) : [...foldedGroups, key] }),
     [foldedGroups, setSettings],
   );
-  const toggleAllHostsFold = useCallback(() => {
-    const hostKeys = spaceGroups.map((h) => h.fold);
-    if (!hostKeys.length) return;
-    if (allHostsFolded) {
-      setSettings({ foldedGroups: foldedGroups.filter((k) => !hostKeys.includes(k)) });
-    } else {
-      const next = new Set(foldedGroups);
-      for (const k of hostKeys) next.add(k);
-      setSettings({ foldedGroups: [...next] });
-    }
-  }, [allHostsFolded, foldedGroups, setSettings, spaceGroups]);
 
   const onRefresh = useCallback(() => {
     setRefreshing(true);
@@ -436,17 +392,20 @@ function ClassicAgentsHub() {
               flexDirection: "row",
               alignItems: "center",
               gap: space.xs,
-              minHeight: 44,
-              marginTop: space.sm,
-              marginBottom: section.folded ? space.xs : 0,
+              minHeight: 38,
+              marginTop: space.md,
               paddingHorizontal: space.xs,
-              borderRadius: radius.card,
-              backgroundColor: pressed ? p.surface3 : "transparent",
+              paddingBottom: 6,
+              borderBottomWidth: StyleSheet.hairlineWidth,
+              borderBottomColor: p.divider,
+              backgroundColor: pressed ? p.surface2 : "transparent",
             })}
           >
-            <Text style={{ fontFamily: fonts.bodyBold, color: p.muted, fontSize: 14 }}>{section.title}</Text>
-            <Text style={{ flex: 1, fontFamily: fonts.bodyBold, color: p.faint, fontSize: 13 }}>{section.count}</Text>
-            {canFold ? <CuteIcon name={section.folded ? "chevronRight" : "chevronDown"} size={18} color={p.faint} /> : null}
+            <Text style={{ fontFamily: fonts.bodySemi, color: p.muted, fontSize: 12.5, letterSpacing: 0.2 }}>
+              {section.title}
+            </Text>
+            <Text style={{ flex: 1, fontFamily: fonts.mono, color: p.faint, fontSize: 12 }}>{section.count}</Text>
+            {canFold ? <CuteIcon name={section.folded ? "chevronRight" : "chevronDown"} size={16} color={p.faint} strokeWidth={2} /> : null}
           </Pressable>
         );
       }
@@ -464,60 +423,81 @@ function ClassicAgentsHub() {
               flexDirection: "row",
               alignItems: "center",
               gap: space.sm,
-              minHeight: 46,
+              minHeight: 42,
               marginTop: space.md,
-              marginBottom: item.folded ? space.xs : 2,
-              paddingHorizontal: space.md,
-              borderRadius: radius.card,
-              backgroundColor: pressed ? p.surface3 : item.folded ? p.surface2 : "transparent",
-              opacity: h.online ? 1 : 0.78,
+              paddingHorizontal: space.xs,
+              paddingBottom: 6,
+              borderBottomWidth: StyleSheet.hairlineWidth,
+              borderBottomColor: p.divider,
+              backgroundColor: pressed ? p.surface2 : "transparent",
+              opacity: h.online ? 1 : 0.72,
             })}
           >
-            <View style={{ flex: 1, minWidth: 0, flexDirection: "row", alignItems: "center", gap: space.sm, overflow: "hidden" }}>
-              <CuteIcon name="laptop" size={18} color={p.ink} fill={p.accentContainer} />
-              <Text numberOfLines={1} style={{ flexShrink: 1, minWidth: 0, fontFamily: fonts.cute, fontSize: 16.5, lineHeight: 22, color: p.ink }}>
+            <View style={{ flex: 1, minWidth: 0, flexDirection: "row", alignItems: "center", gap: 7, overflow: "hidden" }}>
+              <View style={{ width: 7, height: 7, borderRadius: 4, flexShrink: 0, backgroundColor: h.online ? p.almaDotDone : p.faint }} />
+              <Text numberOfLines={1} style={{ flexShrink: 1, minWidth: 0, fontFamily: fonts.bodyBold, fontSize: 14.5, color: p.ink }}>
                 {h.name}
               </Text>
-              <View style={{ width: 8, height: 8, borderRadius: 4, flexShrink: 0, backgroundColor: h.online ? p.mint : p.faint }} />
-              <Text numberOfLines={1} style={{ flexShrink: 0, color: p.faint, fontFamily: fonts.bodyBold, fontSize: 12 }}>
+              <Text numberOfLines={1} style={{ flexShrink: 0, color: p.faint, fontFamily: fonts.mono, fontSize: 11.5 }}>
                 {h.online ? `${item.spaceCount} 空间 · ${item.count}` : `离线 · ${item.count}`}
               </Text>
             </View>
             <View style={{ flexShrink: 0, flexDirection: "row", alignItems: "center", gap: space.xs }}>
               <StatusDots counts={item.counts} />
-              {canFold ? <CuteIcon name={item.folded ? "chevronRight" : "chevronDown"} size={18} color={p.faint} /> : null}
+              {canFold ? <CuteIcon name={item.folded ? "chevronRight" : "chevronDown"} size={16} color={p.faint} strokeWidth={2} /> : null}
             </View>
           </Pressable>
         );
       }
       if (item.kind === "space") {
         const g = item.group;
-        const name = g.space ?? "不在空间里";
+        const name = g.space ?? "未分空间";
         const summary = countsLine(g.counts);
         return (
-          <View style={{ flexDirection: "row", alignItems: "center", gap: space.xs, marginTop: space.sm, marginBottom: g.folded ? space.xs : 2 }}>
+          <View
+            style={{
+              flexDirection: "row",
+              alignItems: "center",
+              gap: space.xs,
+              marginTop: space.sm,
+              borderBottomWidth: StyleSheet.hairlineWidth,
+              borderBottomColor: p.divider,
+              paddingBottom: 4,
+            }}
+          >
             <Pressable
               disabled={!canFold}
               accessibilityRole={canFold ? "button" : "header"}
               accessibilityState={canFold ? { expanded: !g.folded } : undefined}
               accessibilityLabel={`空间 ${name}，${g.total} 个${summary ? `，${summary}` : ""}${canFold ? `，点按${g.folded ? "展开" : "收起"}` : ""}`}
               onPress={() => toggleFold(g.fold)}
-              style={({ pressed }) => ({ flex: 1, minWidth: 0, flexDirection: "row", alignItems: "center", gap: space.sm, minHeight: 44, paddingHorizontal: space.xs, borderRadius: radius.card, backgroundColor: pressed ? p.surface3 : "transparent", opacity: g.offline ? 0.7 : 1 })}
+              style={({ pressed }) => ({
+                flex: 1,
+                minWidth: 0,
+                flexDirection: "row",
+                alignItems: "center",
+                gap: space.sm,
+                minHeight: 38,
+                paddingHorizontal: space.xs,
+                borderRadius: radius.xs,
+                backgroundColor: pressed ? p.surface2 : "transparent",
+                opacity: g.offline ? 0.68 : 1,
+              })}
             >
               <View style={{ flex: 1, minWidth: 0, flexDirection: "row", alignItems: "center", gap: space.sm, overflow: "hidden" }}>
-                {g.space ? <SpaceBadge name={g.space} size={24} /> : <CuteIcon name="terminal" size={20} color={p.muted} />}
-                <Text numberOfLines={1} style={{ flexShrink: 1, minWidth: 0, fontFamily: fonts.bodyBold, color: p.ink, fontSize: 15 }}>
+                {g.space ? <SpaceBadge name={g.space} size={20} /> : <MaterialCommunityIcons name="console" size={16} color={p.muted} />}
+                <Text numberOfLines={1} style={{ flexShrink: 1, minWidth: 0, fontFamily: fonts.bodySemi, color: p.ink, fontSize: 13.5 }}>
                   {name}
                 </Text>
-                <Text style={{ flexShrink: 0, color: p.faint, fontFamily: fonts.bodyBold, fontSize: 13 }}>{g.total}</Text>
+                <Text style={{ flexShrink: 0, color: p.faint, fontFamily: fonts.mono, fontSize: 12 }}>{g.total}</Text>
               </View>
               <View style={{ flexShrink: 0, flexDirection: "row", alignItems: "center", gap: space.xs }}>
                 <StatusDots counts={g.counts} />
-                {canFold ? <CuteIcon name={g.folded ? "chevronRight" : "chevronDown"} size={18} color={p.faint} /> : null}
+                {canFold ? <CuteIcon name={g.folded ? "chevronRight" : "chevronDown"} size={16} color={p.faint} strokeWidth={2} /> : null}
               </View>
             </Pressable>
             {g.offline ? null : (
-              <View style={{ flexShrink: 0, flexDirection: "row", alignItems: "center", gap: space.xs }}>
+              <View style={{ flexShrink: 0, flexDirection: "row", alignItems: "center", gap: 2 }}>
                 {g.space ? (
                   <Pressable
                     accessibilityRole="button"
@@ -525,116 +505,61 @@ function ClassicAgentsHub() {
                     onPress={() => setDeleteSpaceTarget({ host: g.host, name: g.space!, count: g.total })}
                     hitSlop={6}
                     style={({ pressed }) => ({
-                      width: 34,
-                      height: 34,
-                      borderRadius: 17,
+                      width: 32,
+                      height: 32,
+                      borderRadius: 16,
                       alignItems: "center",
                       justifyContent: "center",
                       backgroundColor: pressed ? p.surface3 : "transparent",
                     })}
                   >
-                    <MaterialCommunityIcons name="trash-can-outline" size={17} color={p.muted} />
+                    <MaterialCommunityIcons name="trash-can-outline" size={15} color={p.faint} />
                   </Pressable>
                 ) : null}
-                <IconTile icon="plus" tone="soft" size={36} iconSize={18} onPress={() => setCreate({ host: g.host, spaceName: g.space })} a11y={g.space ? `在空间 ${g.space} 新建 agent` : "在这台电脑上新建 agent"} />
+                <IconTile
+                  icon="plus"
+                  tone="plain"
+                  size={30}
+                  iconSize={15}
+                  onPress={() => setCreate({ host: g.host, spaceName: g.space })}
+                  a11y={g.space ? `在空间 ${g.space} 新建 agent` : "在这台电脑上新建 agent"}
+                />
               </View>
             )}
           </View>
         );
       }
       return (
-        <View style={{ paddingBottom: item.lastInSection ? space.xs : space.sm }}>
-          <AgentRow
-            agent={item.agent}
-            offline={!isOnline(item.agent)}
-            deviceName={multiHost && !item.inSpace ? devices[item.agent.deviceId]?.name : undefined}
-            minute={minute}
-            plainTitle={item.inSpace}
-            onLongPress={openMenu}
-          />
-        </View>
+        <AgentRow
+          agent={item.agent}
+          offline={!isOnline(item.agent)}
+          deviceName={multiHost && !item.inSpace ? devices[item.agent.deviceId]?.name : undefined}
+          minute={minute}
+          plainTitle={item.inSpace}
+          lastInSection={item.lastInSection}
+          onLongPress={openMenu}
+        />
       );
     },
     [canFold, devices, isOnline, minute, multiHost, openMenu, p, toggleFold],
   );
   const rowKey = useCallback((r: AgentListRow) => r.key, []);
   const rowType = useCallback((r: AgentListRow) => r.kind, []);
-  const allDone = counts.blocked === 0 && counts.working === 0 && counts.done > 0;
-  const headline = counts.blocked ? `有 ${counts.blocked} 个 agent 在等你` : counts.working ? `${counts.working} 个 agent 正在忙` : allDone ? "大家都忙完啦" : "大家都歇着呢";
 
-  const scopeTitle = activeSpace || (hostFilter ? devices[hostFilter]?.name ?? hostFilter : multiHost ? "全部电脑" : "Agents");
-
-  const header = (
-    <View style={{ gap: space.md, paddingBottom: space.xs }}>
-      {/* Raised so the mascot's speech bubble draws over the stat cards below. */}
-      <View style={{ flexDirection: "row", alignItems: "center", gap: space.md, zIndex: 5, elevation: 5 }}>
-        <View style={{ flex: 1, minWidth: 0, gap: 2 }}>
-          <Text numberOfLines={1} style={{ fontFamily: fonts.cute, fontSize: 24, lineHeight: 32, color: p.ink }}>{greeting()}</Text>
-          <Text numberOfLines={1} style={{ color: p.muted, fontSize: 13.5 }}>
-            {headline}
-          </Text>
-        </View>
-        <LiveMascot counts={counts} mood={allDone ? "yay" : counts.blocked ? "waiting" : "hello"} size={56} onLongPress={() => router.navigate("/")} />
-      </View>
-
-      <StatRow counts={counts} active={filter} onPick={setFilter} />
-
-      <View style={{ flexDirection: "row", alignItems: "center", gap: space.sm }}>
-        <PocketSegmented
-          style={{ flex: 1 }}
-          value={grouping}
-          onChange={(v) => setSettings({ agentGrouping: v })}
-          segments={[
-            { value: "space", label: "按空间", icon: "folder-outline", a11y: "按电脑和空间分组" },
-            { value: "status", label: "按状态", icon: "list-status", a11y: "按状态分组" },
-          ]}
-        />
-        {multiHost && grouping === "space" && spaceGroups.length > 1 && canFold ? (
-          <Pressable
-            accessibilityRole="button"
-            accessibilityLabel={allHostsFolded ? "展开全部设备" : "收起全部设备"}
-            onPress={toggleAllHostsFold}
-            style={({ pressed }) => ({
-              minHeight: 44,
-              paddingHorizontal: 10,
-              borderRadius: radius.pill,
-              backgroundColor: pressed ? p.surface3 : p.surface,
-              borderWidth: 1,
-              borderColor: p.divider,
-              flexDirection: "row",
-              alignItems: "center",
-              gap: 4,
-            })}
-          >
-            <MaterialCommunityIcons
-              name={allHostsFolded ? "unfold-more-horizontal" : "unfold-less-horizontal"}
-              size={16}
-              color={p.muted}
-            />
-            <Text style={{ fontFamily: fonts.bodySemi, fontSize: 12.5, color: p.muted }}>
-              {allHostsFolded ? "展开" : "收起"}
-            </Text>
-          </Pressable>
-        ) : null}
-        <IconTile icon="terminal" tone="plain" size={44} active={showShells} onPress={() => setShowShells((v) => !v)} a11y={showShells ? "隐藏普通终端" : "显示普通终端"} />
-      </View>
-
-      {activeSpace ? (
-        <View style={{ flexDirection: "row", flexWrap: "wrap", gap: space.sm }}>
-          <FilterTag label={activeSpace} lead={<SpaceBadge name={activeSpace} size={22} />} onClear={() => setSpaceFilter(null)} />
-        </View>
-      ) : null}
-      {searching ? <PocketSearch autoFocus placeholder="搜标题、项目、目录" value={query} onChangeText={setQuery} /> : null}
-    </View>
-  );
+  const scopeTitle = hostFilter ? devices[hostFilter]?.name ?? hostFilter : "Agents";
+  const allSelected = !activeSpace && !filter;
 
   const empty =
     link !== "online" ? (
-      <EmptyState mood="sleepy" title="还在连服务器" body="连上以后，各台电脑上的 agent 会出现在这里。" />
+      <EmptyState mood="sleepy" title="还在连服务器" body="连上以后，各台电脑上的 Agent 会出现在这里。" />
     ) : hosts.length === 0 ? (
       <EmptyState mood="sleepy" title="还没有电脑加入" body="在电脑上运行 hrp up，再到“设备”页点“扫一扫”扫它显示的二维码。" />
     ) : (
-      <EmptyState mood="sleepy" title={filter || q ? "这里空空的" : "还没有 agent"} body={filter || q ? "换个筛选条件试试。" : "点右上角的“新建”开一个。"} />
+      <EmptyState
+        mood="sleepy"
+        title={filter || activeSpace || q ? "这里空空的" : "还没有 Agent"}
+        body={filter || activeSpace || q ? "换个空间或关键词试试。" : "点右上角的“+”开一个。"}
+      />
     );
 
   const menuSpace = menu ? agentSpace(menu) : null;
@@ -674,57 +599,260 @@ function ClassicAgentsHub() {
       <View style={{ paddingTop: insets.top + space.xs }}>
         <ConnectionBanner />
       </View>
-      {/* Non-overlapping pinned top bar: sidebar, scope title, search, and "+ 新建" (never floats over cards). */}
+
+      {/* Alma architectural monochrome header: clean scope title + subtle circular action controls */}
       <View
         style={{
           flexDirection: "row",
           alignItems: "center",
-          gap: space.sm,
+          gap: 8,
           paddingLeft: padLeft,
           paddingRight: padRight,
           paddingTop: space.xs,
-          paddingBottom: space.xs,
+          paddingBottom: space.sm,
         }}
       >
-        <IconTile icon="menu" tone="plain" size={40} onPress={sidebar.show} a11y="打开侧栏：电脑和空间" />
-        <Text numberOfLines={1} style={{ flex: 1, minWidth: 0, fontFamily: fonts.bodyBold, fontSize: 16, color: p.ink }}>
-          {scopeTitle}
-        </Text>
-        <IconTile icon="search" tone="plain" size={40} active={searching} onPress={() => setSearching((v) => !v)} a11y={searching ? "收起搜索" : "搜索"} />
+        <IconTile icon="menu" tone="plain" size={36} iconSize={18} onPress={sidebar.show} a11y="打开侧栏：电脑和空间" />
         <Pressable
           accessibilityRole="button"
-          accessibilityLabel={activeSpace ? `在空间 ${activeSpace} 新建 agent` : "新建 agent 或空间"}
-          onPress={() => setCreate({ host: hostFilter, spaceName: activeSpace })}
+          accessibilityLabel={`当前视图 ${scopeTitle}，点按切换电脑或空间`}
+          onPress={sidebar.show}
           style={({ pressed }) => ({
-            flexShrink: 0,
+            flex: 1,
+            minWidth: 0,
             flexDirection: "row",
             alignItems: "center",
             justifyContent: "center",
             gap: 4,
-            height: 38,
-            paddingHorizontal: 13,
-            borderRadius: radius.pill,
-            backgroundColor: pressed ? p.primaryPressed : p.primary,
-            transform: [{ scale: pressed ? 0.96 : 1 }],
+            opacity: pressed ? 0.65 : 1,
           })}
         >
-          <CuteIcon name="plus" size={16} color={p.onPrimary} strokeWidth={2.8} />
-          <Text style={{ color: p.onPrimary, fontFamily: fonts.bodyBold, fontSize: 13.5 }}>新建</Text>
+          <Text numberOfLines={1} style={{ flexShrink: 1, fontFamily: fonts.bodyBold, fontSize: 17, color: p.ink, letterSpacing: -0.2 }}>
+            {scopeTitle}
+          </Text>
+          <MaterialCommunityIcons name="chevron-down" size={16} color={p.muted} />
         </Pressable>
+        <View style={{ flexDirection: "row", alignItems: "center", gap: 6, flexShrink: 0 }}>
+          <Pressable
+            accessibilityRole="button"
+            accessibilityLabel={grouping === "status" ? "切换为按空间分组" : "切换为按状态分组"}
+            onPress={() => setSettings({ agentGrouping: grouping === "status" ? "space" : "status" })}
+            hitSlop={4}
+            style={({ pressed }) => ({
+              width: 36,
+              height: 36,
+              borderRadius: 18,
+              alignItems: "center",
+              justifyContent: "center",
+              backgroundColor: pressed ? p.surface3 : p.surface,
+              borderWidth: 1,
+              borderColor: p.divider,
+            })}
+          >
+            <MaterialCommunityIcons
+              name={grouping === "status" ? "folder-outline" : "format-list-bulleted"}
+              size={17}
+              color={p.ink}
+            />
+          </Pressable>
+          <IconTile
+            icon="terminal"
+            tone="plain"
+            size={36}
+            iconSize={17}
+            active={showShells}
+            onPress={() => setShowShells((v) => !v)}
+            a11y={showShells ? "隐藏普通终端" : "显示普通终端"}
+          />
+          <Pressable
+            accessibilityRole="button"
+            accessibilityLabel={activeSpace ? `在空间 ${activeSpace} 新建 agent` : "新建 agent 或空间"}
+            onPress={() => setCreate({ host: hostFilter, spaceName: activeSpace })}
+            hitSlop={4}
+            style={({ pressed }) => ({
+              width: 36,
+              height: 36,
+              flexShrink: 0,
+              borderRadius: 18,
+              alignItems: "center",
+              justifyContent: "center",
+              backgroundColor: pressed ? p.primaryPressed : p.primary,
+              transform: [{ scale: pressed ? 0.94 : 1 }],
+            })}
+          >
+            <CuteIcon name="plus" size={17} color={p.onPrimary} strokeWidth={2.6} />
+          </Pressable>
+        </View>
       </View>
+
+      {/* Alma horizontal space filter pill strip: solid charcoal [全部] + subtle space pills with semantic dots */}
+      <View style={{ paddingBottom: space.xs }}>
+        <ScrollView
+          horizontal
+          showsHorizontalScrollIndicator={false}
+          contentContainerStyle={{
+            paddingLeft: padLeft,
+            paddingRight: padRight,
+            flexDirection: "row",
+            alignItems: "center",
+            gap: 7,
+          }}
+        >
+          <Pressable
+            accessibilityRole="button"
+            accessibilityState={{ selected: allSelected }}
+            accessibilityLabel="全部 Agent"
+            onPress={() => {
+              setSpaceFilter(null);
+              setFilter(null);
+            }}
+            style={({ pressed }) => ({
+              height: 32,
+              paddingHorizontal: 14,
+              borderRadius: radius.pill,
+              alignItems: "center",
+              justifyContent: "center",
+              backgroundColor: allSelected ? p.primary : pressed ? p.surface3 : p.surface2,
+              borderWidth: allSelected ? 0 : StyleSheet.hairlineWidth,
+              borderColor: p.divider,
+            })}
+          >
+            <Text style={{ fontFamily: fonts.bodySemi, fontSize: 13, color: allSelected ? p.onPrimary : p.ink }}>
+              全部
+            </Text>
+          </Pressable>
+
+          {counts.blocked > 0 ? (
+            <Pressable
+              accessibilityRole="button"
+              accessibilityState={{ selected: filter === "blocked" }}
+              accessibilityLabel={`需要你 ${counts.blocked} 个`}
+              onPress={() => setFilter((cur) => (cur === "blocked" ? null : "blocked"))}
+              style={({ pressed }) => ({
+                height: 32,
+                paddingHorizontal: 12,
+                borderRadius: radius.pill,
+                flexDirection: "row",
+                alignItems: "center",
+                gap: 6,
+                backgroundColor: filter === "blocked" ? p.primary : pressed ? p.surface3 : p.surface2,
+                borderWidth: filter === "blocked" ? 0 : StyleSheet.hairlineWidth,
+                borderColor: p.divider,
+              })}
+            >
+              <View style={{ width: 6, height: 6, borderRadius: 3, backgroundColor: p.almaDotBlocked }} />
+              <Text style={{ fontFamily: fonts.bodySemi, fontSize: 13, color: filter === "blocked" ? p.onPrimary : p.ink }}>
+                需要你 {counts.blocked}
+              </Text>
+            </Pressable>
+          ) : null}
+
+          {spacePills.map((sp) => {
+            const on = activeSpace === sp.name;
+            const dot = spaceDotColor(sp.name, sp.tone, p);
+            return (
+              <Pressable
+                key={sp.name}
+                accessibilityRole="button"
+                accessibilityState={{ selected: on }}
+                accessibilityLabel={`空间 ${sp.name}，${sp.count} 个 Agent`}
+                onPress={() => setSpaceFilter((cur) => (cur === sp.name ? null : sp.name))}
+                style={({ pressed }) => ({
+                  height: 32,
+                  paddingHorizontal: 12,
+                  borderRadius: radius.pill,
+                  flexDirection: "row",
+                  alignItems: "center",
+                  gap: 6,
+                  backgroundColor: on ? p.primary : pressed ? p.surface3 : p.surface2,
+                  borderWidth: on ? 0 : StyleSheet.hairlineWidth,
+                  borderColor: p.divider,
+                })}
+              >
+                <View style={{ width: 6, height: 6, borderRadius: 3, backgroundColor: dot }} />
+                <Text numberOfLines={1} style={{ maxWidth: 132, fontFamily: fonts.bodySemi, fontSize: 13, color: on ? p.onPrimary : p.ink }}>
+                  {sp.name}
+                </Text>
+              </Pressable>
+            );
+          })}
+        </ScrollView>
+      </View>
+
       <FlashList
         data={rows}
         keyExtractor={rowKey}
         getItemType={rowType}
         renderItem={renderRow}
-        ListHeaderComponent={header}
         ListEmptyComponent={empty}
         removeClippedSubviews={false}
         drawDistance={500}
-        contentContainerStyle={{ paddingLeft: padLeft, paddingRight: padRight, paddingBottom: space.xxl, paddingTop: space.xs }}
+        contentContainerStyle={{ paddingLeft: padLeft, paddingRight: padRight, paddingBottom: space.xl, paddingTop: 2 }}
         refreshControl={<RefreshControl refreshing={refreshing} onRefresh={onRefresh} colors={[p.primary]} />}
         keyboardShouldPersistTaps="handled"
       />
+
+      {/* Alma clean docked pill search bar (normal flow below list — zero overlap, zero layout jump) */}
+      <View
+        style={{
+          paddingLeft: padLeft,
+          paddingRight: padRight,
+          paddingTop: space.xs,
+          paddingBottom: space.sm,
+          backgroundColor: p.page,
+        }}
+      >
+        <View
+          style={{
+            flexDirection: "row",
+            alignItems: "center",
+            gap: 8,
+            height: 40,
+            paddingLeft: 13,
+            paddingRight: query ? 6 : 13,
+            borderRadius: radius.pill,
+            backgroundColor: p.surface2,
+            borderWidth: 1,
+            borderColor: p.divider,
+          }}
+        >
+          <MaterialCommunityIcons name="magnify" size={18} color={p.faint} />
+          <TextInput
+            value={query}
+            onChangeText={setQuery}
+            placeholder="搜索 Agent 或空间..."
+            placeholderTextColor={p.faint}
+            returnKeyType="search"
+            accessibilityLabel="搜索 Agent 或空间"
+            style={{
+              flex: 1,
+              minWidth: 0,
+              fontFamily: fonts.body,
+              fontSize: 14,
+              color: p.ink,
+              paddingVertical: 0,
+            }}
+          />
+          {query ? (
+            <Pressable
+              accessibilityRole="button"
+              accessibilityLabel="清除搜索"
+              onPress={() => setQuery("")}
+              hitSlop={8}
+              style={({ pressed }) => ({
+                width: 28,
+                height: 28,
+                borderRadius: 14,
+                alignItems: "center",
+                justifyContent: "center",
+                backgroundColor: pressed ? p.surface3 : "transparent",
+              })}
+            >
+              <MaterialCommunityIcons name="close-circle" size={16} color={p.faint} />
+            </Pressable>
+          ) : null}
+        </View>
+      </View>
 
       <Sidebar
         s={sidebar}
@@ -761,7 +889,9 @@ function ClassicAgentsHub() {
       />
       <PocketDialog
         visible={!!deleteSpaceTarget}
-        onDismiss={() => { if (!deletingSpace) setDeleteSpaceTarget(null); }}
+        onDismiss={() => {
+          if (!deletingSpace) setDeleteSpaceTarget(null);
+        }}
         title={deleteSpaceTarget ? `关闭空间「${deleteSpaceTarget.name}」？` : ""}
         body={
           deleteSpaceTarget

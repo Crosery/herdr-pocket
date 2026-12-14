@@ -4,8 +4,9 @@
  * `size` is the side of the square box the sticker is fitted into (aspect ratio kept).
  */
 import { memo } from "react";
-import { Image } from "react-native";
+import { Image, View } from "react-native";
 import Svg, { Circle, Path } from "react-native-svg";
+import { usePalette } from "../theme/theme";
 import { brand } from "../theme/tokens";
 
 export type MascotMood = "default" | "hello" | "waiting" | "sleepy" | "yay";
@@ -25,6 +26,48 @@ const LABEL: Record<MascotMood, string> = {
   sleepy: "小羊抱着枕头睡着了",
   yay: "小羊在欢呼",
 };
+
+export const XIAOYANG_MONO_AVATAR = require("../../assets/brand/xiaoyang-mono.png");
+
+/**
+ * Monochrome Japanese ink-line Xiaoyang portrait framed in an Alma circular badge.
+ * Uses a crisp pure-white inner plate so ink lines stay razor-sharp in both light and dark modes.
+ */
+export const XiaoyangMonoAvatar = memo(function XiaoyangMonoAvatar({
+  size = 50,
+  active = false,
+  accessibilityLabel = "小羊",
+}: {
+  size?: number;
+  active?: boolean;
+  accessibilityLabel?: string;
+}) {
+  const p = usePalette();
+  return (
+    <View
+      accessible
+      accessibilityRole="image"
+      accessibilityLabel={accessibilityLabel}
+      style={{
+        width: size,
+        height: size,
+        borderRadius: size / 2,
+        backgroundColor: "#FFFFFF",
+        borderWidth: active ? 1.5 : 1,
+        borderColor: active ? p.primary : p.divider,
+        overflow: "hidden",
+        alignItems: "center",
+        justifyContent: "center",
+      }}
+    >
+      <Image
+        source={XIAOYANG_MONO_AVATAR}
+        resizeMode="cover"
+        style={{ width: size - 2, height: size - 2, borderRadius: (size - 2) / 2 }}
+      />
+    </View>
+  );
+});
 
 export const Mascot = memo(function Mascot({ mood = "default", size = 64 }: { mood?: MascotMood; size?: number }) {
   return (
