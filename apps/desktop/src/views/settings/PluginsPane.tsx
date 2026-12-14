@@ -39,7 +39,8 @@ import {
   useToast,
 } from "../../components/PocketUI";
 import { ExtensionSourcesSection, FileIconThemeStorePanel, ThemeStorePanel } from "../../components/ThemeStorePanel";
-import { openExternalUrl } from "../../lib/bridge";
+import { assetUrl, openExternalUrl } from "../../lib/bridge";
+import { resolveInkSceneArt } from "../../lib/assistantAvatarStore";
 import { AI_BROWSER_HRP_SNIPPETS } from "../../lib/hrpOptional";
 import {
   assistantStore,
@@ -1025,9 +1026,22 @@ export function PluginsPane({ embedded = false, initialTab = "all" }: { embedded
                 return (
                   <article key={item.id} role="listitem" className={`ts-card is-unified${item.installed ? " is-active" : ""}`}>
                     <div className="ts-uni-top">
-                      <span className="ext-plugin-icon is-uni" aria-hidden="true">
-                        <Icon size={17} />
-                      </span>
+                      {isAiBrowser || isComputerUse ? (
+                        <span className="ink-scene-badge is-sm" aria-hidden="true">
+                          <img
+                            src={assetUrl(resolveInkSceneArt(isAiBrowser ? "browser" : "command").asset)}
+                            alt=""
+                            width={32}
+                            height={32}
+                            loading="lazy"
+                            decoding="async"
+                          />
+                        </span>
+                      ) : (
+                        <span className="ext-plugin-icon is-uni" aria-hidden="true">
+                          <Icon size={17} />
+                        </span>
+                      )}
                       <div className="ts-uni-meta">
                         <div className="ts-card-title">
                           <span className="truncate" title={item.nameZh}>{item.nameZh}</span>
@@ -1147,9 +1161,22 @@ export function PluginsPane({ embedded = false, initialTab = "all" }: { embedded
                 return (
                   <article key={item.id} role="listitem" className={`ext-plugin-card${item.installed ? " is-installed" : ""}`}>
                     <div className="ext-plugin-top">
-                      <span className="ext-plugin-icon" aria-hidden="true">
-                        <Icon size={16} />
-                      </span>
+                      {isAiBrowser || isComputerUse ? (
+                        <span className="ink-scene-badge is-sm" aria-hidden="true">
+                          <img
+                            src={assetUrl(resolveInkSceneArt(isAiBrowser ? "browser" : "command").asset)}
+                            alt=""
+                            width={32}
+                            height={32}
+                            loading="lazy"
+                            decoding="async"
+                          />
+                        </span>
+                      ) : (
+                        <span className="ext-plugin-icon" aria-hidden="true">
+                          <Icon size={16} />
+                        </span>
+                      )}
                       <div className="ext-plugin-meta">
                         <div className="ext-plugin-title">
                           <span className="truncate" title={item.nameZh}>{item.nameZh}</span>
@@ -1476,9 +1503,21 @@ export function PluginsPane({ embedded = false, initialTab = "all" }: { embedded
       {activeDetail === "computer-use" ? (
         <div key="computer-use" className="ext-detail-stage" data-testid="ext-detail-computer-use">
           {renderDetailBar()}
-          <div className="ext-detail-head">
-            <h3>跨端桌面操控 (OpenCU)</h3>
-            <p>Powered by Daily-AC/opencu · MIT</p>
+          <div className="ext-detail-head has-ink">
+            <span className="ink-scene-badge is-lg" aria-hidden="true">
+              <img
+                src={assetUrl(resolveInkSceneArt("command").asset)}
+                alt=""
+                width={44}
+                height={44}
+                loading="lazy"
+                decoding="async"
+              />
+            </span>
+            <div className="ext-detail-head-copy">
+              <h3>跨端桌面操控 (OpenCU)</h3>
+              <p>Powered by Daily-AC/opencu · MIT</p>
+            </div>
           </div>
         <div style={{ display: "flex", flexDirection: "column", gap: 12 }}>
           <PocketCard soft>
@@ -1824,9 +1863,21 @@ export function PluginsPane({ embedded = false, initialTab = "all" }: { embedded
       {activeDetail === "ai-browser" ? (
         <div key="ai-browser" className="ext-detail-stage" data-testid="ext-detail-ai-browser">
           {renderDetailBar()}
-          <div className="ext-detail-head">
-            <h3>AI 浏览器详情</h3>
-            <p>内置 CEF 158 引擎与可选 hrp CLI / 动态索引 Skill</p>
+          <div className="ext-detail-head has-ink">
+            <span className="ink-scene-badge is-lg" aria-hidden="true">
+              <img
+                src={assetUrl(resolveInkSceneArt("browser").asset)}
+                alt=""
+                width={44}
+                height={44}
+                loading="lazy"
+                decoding="async"
+              />
+            </span>
+            <div className="ext-detail-head-copy">
+              <h3>AI 浏览器详情</h3>
+              <p>内置 CEF 158 引擎与可选 hrp CLI / 动态索引 Skill</p>
+            </div>
           </div>
         <div style={{ display: "flex", flexDirection: "column", gap: 12 }}>
           {cefStatus || native.cefSupported() ? (

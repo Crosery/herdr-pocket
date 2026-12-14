@@ -4,7 +4,8 @@ import type { Device, DeviceKind } from "@herdr-pocket/protocol";
 import { EmptyState, PocketBadge, PocketButton, PocketCard, PocketIconButton, PocketModal, fs, useToast } from "../components/PocketUI";
 import { HostMetricsDetailPanel, HostMetricsSummaryStrip, useHostMetricsPoller } from "../components/HostMetricsPanel";
 import { PortalViewerModal } from "../components/PortalViewerModal";
-import { copyToClipboard, isH5Web } from "../lib/bridge";
+import { assetUrl, copyToClipboard, isH5Web } from "../lib/bridge";
+import { resolveInkSceneArt } from "../lib/assistantAvatarStore";
 import { partitionDevices, type ClassifiedDevice } from "../lib/deviceRole";
 import { useLocalHostDeviceId } from "../lib/fonts";
 import { buildDirectRemoteDesktopOpenParams } from "../lib/hostMetricsFormat";
@@ -234,6 +235,16 @@ export function DevicesView({
           <div className="stack" style={{ gap: 18 }}>
             <div className="stack" style={{ gap: 10 }}>
               <div className="device-section-head">
+                <span className="ink-scene-badge is-sm" aria-hidden="true">
+                  <img
+                    src={assetUrl(resolveInkSceneArt("telemetry").asset)}
+                    alt=""
+                    width={30}
+                    height={30}
+                    loading="lazy"
+                    decoding="async"
+                  />
+                </span>
                 <span className="device-section-title">桌面端 · 运行载体</span>
                 <span className="faint device-section-sub">可直接运行终端/Agent 并本地直连，也可互相远程联调</span>
               </div>
@@ -246,6 +257,16 @@ export function DevicesView({
 
             <div className="stack" style={{ gap: 10 }}>
               <div className="device-section-head">
+                <span className="ink-scene-badge is-sm" aria-hidden="true">
+                  <img
+                    src={assetUrl(resolveInkSceneArt("mobile").asset)}
+                    alt=""
+                    width={30}
+                    height={30}
+                    loading="lazy"
+                    decoding="async"
+                  />
+                </span>
                 <span className="device-section-title">移动端 · 便携控制</span>
                 <span className="faint device-section-sub">随时随地查看消息、排队发送并控制任意在线桌面端</span>
               </div>
