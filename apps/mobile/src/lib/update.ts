@@ -47,7 +47,9 @@ import {
   type GithubReleaseListItem,
 } from "./updateChannel";
 
-export type UpdatePhase = "idle" | "checking" | "latest" | "available" | "downloading" | "ready" | "permission";
+export type UpdatePhase = "idle" | "checking" | "latest" | "available" | "downloading" | "ready" | "permission" | "conflict";
+
+export type UpdateConflictKind = "signature_mismatch" | "downgrade" | "invalid_apk" | "installer_error";
 
 interface UpdateState {
   phase: UpdatePhase;
@@ -57,6 +59,8 @@ interface UpdateState {
   path: string | null;
   /** Version belonging to `path` so a newer release supersedes a staged old APK. */
   downloadedVersion: string | null;
+  /** Non-null when pre-install verification detects a signature/version conflict or installer refusal. */
+  conflict: UpdateConflictKind | null;
   /** One quiet line for the settings row; null for the default wording. */
   note: string | null;
 }
@@ -66,6 +70,7 @@ export const useUpdate = create<UpdateState>()(() => ({
   progress: 0,
   path: null,
   downloadedVersion: null,
+  conflict: null,
   note: null,
 }));
 
@@ -303,6 +308,7 @@ async function fetchFromApi(channel: UpdateChannel = "stable"): Promise<Latest> 
 export function notifyReleaseAvailable(version?: string): void {
   if (!updatesSupported) return;
   const s = useSettings.getState();
+  if (!s.updateAutoPrompt) return;
   if (isMockServer(s.server)) return;
   const channel = activeMobileUpdateChannel(s.updateChannel, currentVersion());
   if (
@@ -407,7 +413,7 @@ export async function downloadUpdate(): Promise<void> {
     return;
   }
   if (useUpdate.getState().phase === "downloading") return;
-  set({ phase: "downloading", progress: 0, downloadedVersion: null, note: null });
+  set({ phase: "downloading", progress: 0, downloadedVersion: null, conflict: null, note: null });
   const sub = native.addListener("onUpdateProgress", (e) => {
     if (e.total > 0) set({ progress: Math.min(1, e.received / e.total) });
   });
@@ -442,17 +448,72 @@ export async function downloadUpdate(): Promise<void> {
   }
 }
 
-/** Opens the system installer; the first time, Android asks to allow installing from this app. */
+/** Opens the system installer safely; pre-install conflict checks prevent cryptic OEM crashes or overwrites. */
 export function installUpdate(): void {
   const { path } = useUpdate.getState();
   if (!path || !PocketNative?.installUpdate) return;
-  const r = PocketNative.installUpdate(path);
-  if (r === "permission") set({ phase: "permission", note: null });
-  else if (r === "missing") set({ phase: "available", path: null, note: null });
-  else set({ phase: "ready", note: "按系统提示完成安装" });
+  let r: string;
+  try {
+    r = PocketNative.installUpdate(path);
+  } catch (e) {
+    applog("warn", "update", `installUpdate threw: ${(e as Error)?.message ?? String(e)}`);
+    set({
+      phase: "conflict",
+      conflict: "installer_error",
+      note: "调用系统安装器失败，可点这里前往发布页手动下载安装",
+    });
+    return;
+  }
+  if (r === "permission") {
+    set({ phase: "permission", conflict: null, note: null });
+  } else if (r === "missing") {
+    set({ phase: "available", path: null, downloadedVersion: null, conflict: null, note: null });
+  } else if (r === "signature_mismatch") {
+    applog("warn", "update", "APK install blocked before handoff: signature_mismatch");
+    set({
+      phase: "conflict",
+      conflict: "signature_mismatch",
+      note: "新包签名与当前安装版本不一致（例如测试签名与正式版切换），直接覆盖会冲突。云端数据不会丢失，请先卸载旧版再从发布页安装",
+    });
+  } else if (r === "downgrade") {
+    applog("warn", "update", "APK install blocked before handoff: downgrade");
+    set({
+      phase: "conflict",
+      conflict: "downgrade",
+      note: "安装包版本号低于当前已安装版本，无法直接覆盖。如需降级请先卸载当前版本",
+    });
+  } else if (r === "invalid_apk") {
+    applog("warn", "update", "APK install blocked before handoff: invalid_apk");
+    set({
+      phase: "available",
+      path: null,
+      downloadedVersion: null,
+      conflict: "invalid_apk",
+      note: "下载的安装包校验不完整，请点这里重新下载",
+    });
+  } else if (r.startsWith("error:")) {
+    applog("warn", "update", `installer handoff failed: ${r}`);
+    set({
+      phase: "conflict",
+      conflict: "installer_error",
+      note: "系统未打开安装器，可检查系统安装权限或点这里从发布页手动下载",
+    });
+  } else {
+    set({ phase: "ready", conflict: null, note: "按系统提示完成安装" });
+  }
+}
+
+/** Opens the release download page in browser for manual clean-reinstall conflict recovery. */
+export function openReleaseDownloadPage(): void {
+  const page = useSettings.getState().updateRelease?.page || `https://github.com/${RELEASE_REPO}/releases`;
+  void Linking.openURL(page).catch(() => undefined);
 }
 
 /** Back from the "install unknown apps" settings page: carry on if it was allowed. */
 export function resumeInstallIfAllowed(): void {
-  if (useUpdate.getState().phase === "permission" && PocketNative?.canInstallUpdates?.()) installUpdate();
+  try {
+    if (useUpdate.getState().phase === "permission" && PocketNative?.canInstallUpdates?.()) installUpdate();
+  } catch (e) {
+    applog("warn", "update", `resumeInstallIfAllowed failed: ${(e as Error)?.message ?? String(e)}`);
+  }
 }

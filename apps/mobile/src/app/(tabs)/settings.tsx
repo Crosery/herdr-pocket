@@ -21,7 +21,7 @@ import { isMockServer } from "../../lib/mock";
 import { loadAssistant, setAssistantConfirm, useAssistant } from "../../lib/assistant";
 import { useAssistantConfig, useConfigWatch, VOICE_LABEL } from "../../lib/assistantConfig";
 import { alertsInBackground, alertsSupported, askNotificationPermission, refreshAlertState, useAlerts } from "../../lib/alerts";
-import { checkForUpdate, currentVersion, downloadUpdate, installUpdate, resumeInstallIfAllowed, updatesSupported, useNewRelease, useUpdate } from "../../lib/update";
+import { checkForUpdate, currentVersion, downloadUpdate, installUpdate, openReleaseDownloadPage, resumeInstallIfAllowed, updatesSupported, useNewRelease, useUpdate } from "../../lib/update";
 import { isVoiceprintLegacy, syncNativeVoice, voiceprintSupported } from "../../lib/voice";
 import { useMobileVoiceModelDownload } from "../../lib/voiceModelDownload";
 import { computeV3TabBarMetrics, horizontalPad } from "../../lib/layoutMetrics";
@@ -296,6 +296,8 @@ export default function SettingsScreen() {
           {updatesSupported ? (
             <>
               <UpdateRow demo={demo} />
+              <Divider />
+              <AutoUpdatePromptRow demo={demo} />
               <Divider />
               <BetaChannelRow demo={demo} />
             </>
@@ -629,17 +631,20 @@ function AssistantConfigCard() {
   const installedPluginsCount = useExtensions((x) => x.installedPlugins.length);
   const installedThemesCount = getAvailableMobileThemes({ ...useExtensions.getState(), installedThemes }).length;
   const marketLine = `${installedThemesCount} 主题 · ${installedPluginsCount} 插件`;
-  const main = config?.models[0];
-  const spare = (config?.models.length ?? 1) - 1;
+  const models = Array.isArray(config?.models) ? config.models : [];
+  const warnings = Array.isArray(config?.warnings) ? config.warnings : [];
+  const main = models[0];
+  const spare = Math.max(0, models.length - 1);
   const modelsLine = config
     ? main
-      ? `${main.model}${spare ? ` · 另有 ${spare} 个备用` : " · 没有备用"}${config.warnings.length ? ` · ${config.warnings.length} 处要看一下` : ""}`
+      ? `${main.model}${spare ? ` · 另有 ${spare} 个备用` : " · 没有备用"}${warnings.length ? ` · ${warnings.length} 处要看一下` : ""}`
       : "还没有模型，小羊没法回话"
     : (configError ?? "正在读取…");
   const v = config?.voice;
-  const voiceLine = v ? (v.provider ? `${VOICE_LABEL[v.provider]}${v.voice ? ` · ${v.voice}` : ""}${v.key.set ? "" : " · 还没有密钥"}` : "关着：不能打电话") : (configError ?? "正在读取…");
-  const edited = prompts?.filter((x) => x.edited).length ?? 0;
-  const promptsLine = prompts ? (edited ? `改过 ${edited} 段，共 ${prompts.length} 段` : `共 ${prompts.length} 段，都是默认的`) : (promptsError ?? "正在读取…");
+  const voiceLine = v ? (v.provider ? `${VOICE_LABEL[v.provider] ?? v.provider}${v.voice ? ` · ${v.voice}` : ""}${v.key?.set ? "" : " · 还没有密钥"}` : "关着：不能打电话") : (configError ?? "正在读取…");
+  const promptsList = Array.isArray(prompts) ? prompts : null;
+  const edited = promptsList?.filter((x) => x.edited).length ?? 0;
+  const promptsLine = promptsList ? (edited ? `改过 ${edited} 段，共 ${promptsList.length} 段` : `共 ${promptsList.length} 段，都是默认的`) : (promptsError ?? "正在读取…");
   return (
     <Card style={{ paddingVertical: space.xs }}>
       <Row icon="brain" title="模型" sub={modelsLine} dim={!config} onPress={() => router.push("/assistant-config/models")} />
@@ -661,7 +666,7 @@ function AssistantConfigCard() {
 /** Check for a new version, download it with progress, then install. */
 function UpdateRow({ demo }: { demo: boolean }) {
   const p = usePalette();
-  const { phase, progress, note } = useUpdate();
+  const { phase, progress, note, conflict } = useUpdate();
   const updateChannel = useSettings((x) => x.updateChannel);
   const release = useNewRelease();
   const version = currentVersion();
@@ -680,28 +685,41 @@ function UpdateRow({ demo }: { demo: boolean }) {
           ? `正在下载 v${release?.version ?? ""}，${Math.round(progress * 100)}%`
           : phase === "permission"
             ? "先在系统设置里允许 Herdr Pocket 安装应用，回来就会接着装"
-            : phase === "ready"
-              ? (note ?? "下载好了，点这里安装")
-              : release
-                ? (note ?? `${releaseIsBeta ? "有新测试版（Beta）" : "有新版本"} v${release.version}${mb}，点这里更新`)
-                : (note ??
-                    (phase === "latest"
-                      ? `已经是最新${optedBeta || runningBeta ? "测试" : "正式"}版 v${version}`
-                      : `当前 v${version}${runningBeta ? "（Beta 测试版）" : ""}，点一下检查更新`));
+            : phase === "conflict"
+              ? (note ?? "安装包存在版本或签名冲突，请卸载旧版后从发布页安装")
+              : phase === "ready"
+                ? (note ?? "下载好了，点这里安装")
+                : release
+                  ? (note ?? `${releaseIsBeta ? "有新测试版（Beta）" : "有新版本"} v${release.version}${mb}，点这里更新`)
+                  : (note ??
+                      (phase === "latest"
+                        ? `已经是最新${optedBeta || runningBeta ? "测试" : "正式"}版 v${version}`
+                        : `当前 v${version}${runningBeta ? "（Beta 测试版）" : ""}，点一下检查更新`));
   const onPress =
     phase === "checking" || phase === "downloading"
       ? undefined
-      : phase === "ready" || phase === "permission"
-        ? installUpdate
-        : release
-          ? () => void downloadUpdate()
-          : () => void checkForUpdate(true);
-  const badge = release && phase === "available" ? (releaseIsBeta ? "更新 Beta" : "更新") : phase === "ready" ? "安装" : null;
+      : phase === "conflict"
+        ? openReleaseDownloadPage
+        : phase === "ready" || phase === "permission"
+          ? installUpdate
+          : release
+            ? () => void downloadUpdate()
+            : () => void checkForUpdate(true);
+  const badge =
+    phase === "conflict"
+      ? conflict === "signature_mismatch" || conflict === "downgrade"
+        ? "去发布页"
+        : "手动下载"
+      : release && phase === "available"
+        ? (releaseIsBeta ? "更新 Beta" : "更新")
+        : phase === "ready"
+          ? "安装"
+          : null;
   const right =
     phase === "checking" || phase === "downloading" ? (
       <PocketSpinner size={18} />
     ) : badge ? (
-      <View style={{ backgroundColor: p.primary, borderRadius: radius.pill, paddingHorizontal: 12, paddingVertical: 5 }}>
+      <View style={{ backgroundColor: phase === "conflict" ? p.error : p.primary, borderRadius: radius.pill, paddingHorizontal: 12, paddingVertical: 5 }}>
         <Text style={{ color: p.onPrimary, fontFamily: fonts.bodyBold, fontSize: 12.5 }}>{badge}</Text>
       </View>
     ) : runningBeta || optedBeta ? (
@@ -711,8 +729,9 @@ function UpdateRow({ demo }: { demo: boolean }) {
     ) : undefined;
   return (
     <Row
-      icon={release ? "cellphone-arrow-down" : "update"}
-      title={release ? (releaseIsBeta ? "有新测试版" : "有新版本") : "检查更新"}
+      icon={phase === "conflict" ? "alert-circle-outline" : release ? "cellphone-arrow-down" : "update"}
+      tone={phase === "conflict" ? "error" : undefined}
+      title={phase === "conflict" ? "安装前检测到冲突" : release ? (releaseIsBeta ? "有新测试版" : "有新版本") : "检查更新"}
       sub={sub}
       right={right}
       onPress={onPress}
@@ -725,6 +744,34 @@ function UpdateRow({ demo }: { demo: boolean }) {
         </Text>
       ) : null}
     </Row>
+  );
+}
+
+/** Mobile automatic update reminder toggle — default OFF so updates never interrupt users unexpectedly. */
+function AutoUpdatePromptRow({ demo }: { demo: boolean }) {
+  const updateAutoPrompt = useSettings((x) => x.updateAutoPrompt);
+  const set = useSettings((x) => x.set);
+  return (
+    <Row
+      icon="bell-check-outline"
+      title="自动弹出更新提醒"
+      sub={
+        updateAutoPrompt
+          ? "已开启：发现新正式版时自动弹窗提示（仍可随时手动检查）"
+          : "默认关闭：不会主动弹窗打扰，需要升级时在上方点「检查更新」即可"
+      }
+      right={
+        <Toggle
+          label="自动弹出更新提醒"
+          value={updateAutoPrompt}
+          disabled={demo}
+          onChange={(v) => {
+            set({ updateAutoPrompt: v });
+            if (v) void checkForUpdate(false);
+          }}
+        />
+      }
+    />
   );
 }
 

@@ -100,7 +100,7 @@ interface PocketNativeModule {
   downloadUpdate?(url: string, fileName: string, size: number, sha256: string): Promise<string>;
   downloadUpdateUrls?(urls: string[], fileName: string, size: number, sha256: string): Promise<string>;
   cancelUpdate?(): void;
-  installUpdate?(path: string): "started" | "permission" | "missing";
+  installUpdate?(path: string): "started" | "permission" | "missing" | "signature_mismatch" | "downgrade" | "invalid_apk" | (string & {});
   canInstallUpdates?(): boolean;
   /** Relay-fallback media cache & native OS player launcher (Android FileProvider / iOS QuickLook). */
   mediaCacheHas?(cacheKey: string, fileName: string, expectedSize: number): boolean;

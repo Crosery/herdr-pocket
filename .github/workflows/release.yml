@@ -242,12 +242,69 @@ jobs:
           mkdir -p "$GITHUB_WORKSPACE/dist"
           apk="$GITHUB_WORKSPACE/dist/herdr-pocket-$VERSION-android-arm64.apk"
           cp app/build/outputs/apk/release/app-release.apk "$apk"
-          apksigner=$(find "$ANDROID_HOME/build-tools" -name apksigner | sort -V | tail -n 1)
-          certs=$("$apksigner" verify --print-certs "$apk")
+          bt_dir=$(find "$ANDROID_HOME/build-tools" -mindepth 1 -maxdepth 1 -type d | sort -V | tail -n 1)
+          apksigner="$bt_dir/apksigner"
+          zipalign="$bt_dir/zipalign"
+          dexdump="$bt_dir/dexdump"
+          # Re-sign release APKs with v1 + v2 + v3 schemes using the exact same keystore so strict OEM
+          # installers (vivo OriginOS, Huawei, ColorOS) recognize the developer certificate while
+          # keeping 100% upgrade compatibility with existing installs.
+          if [ -n "$KEYSTORE_BASE64" ]; then
+            if ! "$zipalign" -c -P 16 4 "$apk" >/dev/null 2>&1; then
+              "$zipalign" -f -p -P 16 4 "$apk" "$RUNNER_TEMP/aligned.apk"
+              mv -f "$RUNNER_TEMP/aligned.apk" "$apk"
+            fi
+            "$apksigner" sign \
+              --ks "$RUNNER_TEMP/release.jks" \
+              --ks-key-alias "$KEY_ALIAS" \
+              --ks-pass "pass:$KEYSTORE_PASSWORD" \
+              --key-pass "pass:${KEY_PASSWORD:-$KEYSTORE_PASSWORD}" \
+              --v1-signing-enabled true \
+              --v2-signing-enabled true \
+              --v3-signing-enabled true \
+              "$apk"
+            "$zipalign" -c -P 16 4 "$apk"
+          fi
+          if [ -n "$KEYSTORE_BASE64" ]; then
+            certs=$("$apksigner" verify --min-sdk-version 21 --verbose --print-certs "$apk")
+          else
+            certs=$("$apksigner" verify --verbose --print-certs "$apk")
+          fi
+          echo "$certs"
+          if [ -n "$KEYSTORE_BASE64" ]; then
+            grep -q "Verified using v1 scheme (JAR signing): true" <<<"$certs" || { echo "::error::APK missing v1 signature scheme"; exit 1; }
+            grep -q "Verified using v2 scheme (APK Signature Scheme v2): true" <<<"$certs" || { echo "::error::APK missing v2 signature scheme"; exit 1; }
+            grep -q "Verified using v3 scheme (APK Signature Scheme v3): true" <<<"$certs" || { echo "::error::APK missing v3 signature scheme"; exit 1; }
+          fi
+          # R8 JNI survival gate: fail the release build before shipping if WebRTC jni_zero / J.N or updater
+          # manifest classes were stripped (root cause of SIGABRT on Android connect in v0.3.26).
+          dex_dir="$RUNNER_TEMP/apk-dex-check"
+          rm -rf "$dex_dir" && mkdir -p "$dex_dir"
+          unzip -qo "$apk" 'classes*.dex' -d "$dex_dir"
+          dex_classes="$RUNNER_TEMP/apk-dex-classes.txt"
+          : > "$dex_classes"
+          for dex in "$dex_dir"/classes*.dex; do
+            "$dexdump" -f "$dex" 2>/dev/null | grep "Class descriptor" >> "$dex_classes" || true
+          done
+          for req_cls in \
+            "Lorg/jni_zero/JniZero;" \
+            "Lorg/jni_zero/GEN_JNI;" \
+            "LJ/N;" \
+            "Lorg/webrtc/PeerConnectionFactory;" \
+            "Ldev/crosery/pocket/UpdateFileProvider;" \
+            "Ldev/crosery/pocket/BootReceiver;" \
+            "Ldev/crosery/pocket/PocketService;"
+          do
+            grep -qF "$req_cls" "$dex_classes" || {
+              echo "::error::Release APK is missing required R8-kept class $req_cls"
+              exit 1
+            }
+          done
+          rm -rf "$dex_dir" "$dex_classes"
           {
             echo "### APK signer"
             echo '```'
-            grep -E "certificate (DN|SHA-256 digest):" <<<"$certs" | sed -E 's/^.*certificate /certificate /' | sort -u || true
+            grep -E "(Verified using v[123]|certificate (DN|SHA-256 digest):)" <<<"$certs" | sed -E 's/^.*certificate /certificate /' | sort -u || true
             echo '```'
           } >> "$GITHUB_STEP_SUMMARY"
           rm -f "$RUNNER_TEMP/release.jks"

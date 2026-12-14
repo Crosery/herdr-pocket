@@ -161,9 +161,13 @@ class PocketNativeModule : Module() {
       Updater.cancel()
     }
 
-    /** "started" | "permission" | "missing" (see Updater.install). */
+    /** "started" | "permission" | "missing" | "signature_mismatch" | "downgrade" | "invalid_apk" | "error:..." */
     Function("installUpdate") { path: String ->
-      Updater.install(context, appContext.currentActivity, path)
+      try {
+        Updater.install(context, appContext.currentActivity, path)
+      } catch (e: Throwable) {
+        "error:${e.javaClass.simpleName}:${e.message ?: "install_failed"}"
+      }
     }
 
     Function("canInstallUpdates") {

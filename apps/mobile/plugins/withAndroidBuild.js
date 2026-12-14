@@ -13,12 +13,19 @@ const SET = {
 };
 
 function versionCodeOf(version) {
-  const [major = 0, minor = 0, patch = 0] = String(version ?? "0.0.0")
-    .replace(/^v/i, "")
-    .split("-")[0]
+  const raw = String(version ?? "0.0.0").replace(/^v/i, "").trim();
+  const [core = "0.0.0", pre = ""] = raw.split("-", 2);
+  const [major = 0, minor = 0, patch = 0] = core
     .split(".")
     .map((x) => Number.parseInt(x, 10) || 0);
-  return Math.max(1, major * 1000000 + minor * 1000 + patch);
+  // Monotonic across beta.1..beta.98 -> stable (99), strictly > legacy 3026 scheme and << Int32 max.
+  let slot = 99;
+  if (pre) {
+    const m = /(\d+)/.exec(pre);
+    const n = m ? Number.parseInt(m[1], 10) : 1;
+    slot = Math.max(1, Math.min(98, Number.isFinite(n) ? n : 1));
+  }
+  return Math.max(1, major * 100_000_000 + minor * 100_000 + patch * 100 + slot);
 }
 
 module.exports = (config) => {

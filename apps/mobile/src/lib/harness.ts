@@ -160,10 +160,12 @@ const SHELL: HarnessLook = { label: "终端", ...GREY, glyph: ">_", mono: true, 
 const FALLBACKS = [ROSE, SKY, MINT, PEACH];
 
 /** Uniflo harness id for a herdr/hc program name or a Uniflo id (claude-code -> claude, mcode -> minimax, mimo -> mimocode, droid -> factory). */
-export function unifloHarnessId(harness: string): string {
-  const canonical = canonicalUnifloHarnessId(harness);
+export function unifloHarnessId(harness?: string | null): string {
+  const raw = typeof harness === "string" ? harness.trim() : "";
+  if (!raw) return "unknown";
+  const canonical = canonicalUnifloHarnessId(raw);
   if (canonical) return canonical;
-  const name = harness.toLowerCase();
+  const name = raw.toLowerCase();
   return ALIASES[name] ?? name;
 }
 
@@ -172,9 +174,10 @@ const UNIFLO_ID = /^[a-z0-9][a-z0-9_-]{0,31}$/;
 
 const cache = new Map<string, HarnessLook>();
 
-export function harnessLook(harness: string, isShell: boolean): HarnessLook {
+export function harnessLook(harness?: string | null, isShell = false): HarnessLook {
   if (isShell) return SHELL;
-  const id = unifloHarnessId(harness);
+  const raw = typeof harness === "string" && harness.trim() ? harness.trim() : "unknown";
+  const id = unifloHarnessId(raw);
   let look = cache.get(id);
   if (!look) {
     const known = LOOKS[id];
@@ -182,8 +185,8 @@ export function harnessLook(harness: string, isShell: boolean): HarnessLook {
     if (known) look = known.image || known.svg ? known : { ...known, remoteId };
     else {
       let h = 0;
-      for (const ch of harness) h = (h * 31 + ch.charCodeAt(0)) >>> 0;
-      look = { label: harness, ...FALLBACKS[h % FALLBACKS.length]!, glyph: (harness[0] ?? "?").toUpperCase(), image: IMG.unknown, remoteId, generic: true };
+      for (const ch of raw) h = (h * 31 + ch.charCodeAt(0)) >>> 0;
+      look = { label: raw, ...FALLBACKS[h % FALLBACKS.length]!, glyph: (raw[0] ?? "?").toUpperCase(), image: IMG.unknown, remoteId, generic: true };
     }
     cache.set(id, look);
   }

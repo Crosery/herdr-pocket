@@ -20,12 +20,14 @@ export function UpdatePrompt() {
   const phase = useUpdate((s) => s.phase);
   const prompted = useSettings((s) => s.updatePrompted);
   const updateChannel = useSettings((s) => s.updateChannel);
+  const updateAutoPrompt = useSettings((s) => s.updateAutoPrompt);
 
   useEffect(() => {
+    if (!updateAutoPrompt) return;
     void checkForUpdate();
     const sub = AppState.addEventListener("change", (st) => st === "active" && void checkForUpdate());
     return () => sub.remove();
-  }, []);
+  }, [updateAutoPrompt]);
 
   const current = currentVersion();
   const activeChannel = activeMobileUpdateChannel(updateChannel, current);
@@ -35,6 +37,7 @@ export function UpdatePrompt() {
     promptedVersion: prompted,
     channel: activeChannel,
     currentVersion: current,
+    autoPromptEnabled: updateAutoPrompt,
   });
   const isBeta = Boolean(release && (release.prerelease || isPrereleaseVersion(release.version)));
   const close = () => release && useSettings.getState().set({ updatePrompted: release.version });
