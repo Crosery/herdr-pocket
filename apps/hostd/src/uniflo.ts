@@ -578,7 +578,37 @@ const MESSAGE_TEXT_MAX = 64_000;
 
 /** Matches Antigravity compact-transcript middle truncation markers (`\n<truncated N bytes>\n`). */
 const ANTIGRAVITY_TRUNCATED_RE = /\r?\n<truncated (\d+) bytes>\r?\n/;
-const ANTIGRAVITY_EVENT_ID_RE = /^s(\d+):([aur])$/;
+/** Matches both bare Uniflo Antigravity event IDs (`s3103` for user inputs) and suffixed IDs (`s3103:a`, `s3103:r`, `s3103:u`). */
+const ANTIGRAVITY_EVENT_ID_RE = /^s(\d+)(?::([aur]))?$/;
+
+function resolveAntigravityEventSlot(explicitSlot: string | undefined, kind: unknown): "a" | "u" | "r" {
+  if (explicitSlot === "a" || explicitSlot === "u" || explicitSlot === "r") return explicitSlot;
+  if (kind === "reasoning") return "r";
+  if (kind === "assistant_message") return "a";
+  return "u";
+}
+
+/**
+ * Extracts the inner prompt body from Antigravity's outer `<USER_REQUEST>\n...\n</USER_REQUEST>`
+ * wrapper in `transcript_full.jsonl` (stripping trailing `<ADDITIONAL_METADATA>...</ADDITIONAL_METADATA>`
+ * while tolerating literal `</USER_REQUEST>` mentions inside the prompt body via `lastIndexOf`).
+ */
+function unwrapAntigravityUserRequest(raw: string): string | null {
+  const openTag = "<USER_REQUEST>";
+  const closeTag = "</USER_REQUEST>";
+  const trimmedStart = raw.trimStart();
+  if (!trimmedStart.startsWith(openTag)) return null;
+  let end = trimmedStart.lastIndexOf(closeTag);
+  if (end < openTag.length) return null;
+  const trailing = trimmedStart.slice(end + closeTag.length).trim();
+  if (trailing && !trailing.startsWith("<ADDITIONAL_METADATA>")) return null;
+  let inner = trimmedStart.slice(openTag.length, end);
+  if (inner.startsWith("\r\n")) inner = inner.slice(2);
+  else if (inner.startsWith("\n")) inner = inner.slice(1);
+  if (inner.endsWith("\r\n")) inner = inner.slice(0, -2);
+  else if (inner.endsWith("\n")) inner = inner.slice(0, -1);
+  return inner;
+}
 const MAX_FULL_TRANSCRIPT_LINE_BYTES = 4 * 1024 * 1024;
 const MAX_FULL_TRANSCRIPT_INDEX_CACHE = 8;
 
@@ -1012,15 +1042,20 @@ function applyFullTextMatch(
   if (!fullText || typeof e.text !== "string") return e;
   const head = e.text.slice(0, truncMatch.index);
   const tail = e.text.slice(truncMatch.index + truncMatch[0].length);
-  const exactMatch = (!head || fullText.startsWith(head)) && (!tail || fullText.endsWith(tail));
-  const trimmedFull = fullText.trim();
   const trimmedHead = head.trim();
   const trimmedTail = tail.trim();
-  const trimmedMatch =
-    (!trimmedHead || trimmedFull.startsWith(trimmedHead)) &&
-    (!trimmedTail || trimmedFull.endsWith(trimmedTail));
-  if (!exactMatch && !trimmedMatch) return e;
-  return { ...e, text: fullText };
+  const unwrapped = unwrapAntigravityUserRequest(fullText);
+  const candidates = unwrapped !== null ? [unwrapped, fullText] : [fullText];
+  for (const candidate of candidates) {
+    const exactMatch = (!head || candidate.startsWith(head)) && (!tail || candidate.endsWith(tail));
+    if (exactMatch) return { ...e, text: candidate };
+    const trimmedCand = candidate.trim();
+    const trimmedMatch =
+      (!trimmedHead || trimmedCand.startsWith(trimmedHead)) &&
+      (!trimmedTail || trimmedCand.endsWith(trimmedTail));
+    if (trimmedMatch) return { ...e, text: trimmedCand };
+  }
+  return e;
 }
 
 /**
@@ -1073,7 +1108,7 @@ export function hydrateAntigravityEvents(
       const idMatch = ANTIGRAVITY_EVENT_ID_RE.exec(e.id);
       if (!idMatch) return e;
       const stepIndex = Number(idMatch[1]);
-      const slot = idMatch[2] as "a" | "u" | "r";
+      const slot = resolveAntigravityEventSlot(idMatch[2], e.kind);
       const fullText = readFullTranscriptStepFieldFd(fd, entry, stepIndex, slot);
       return applyFullTextMatch(e, truncMatch, fullText);
     });
@@ -1261,7 +1296,7 @@ export async function hydrateAntigravityEventsAsync(
         continue;
       }
       const stepIndex = Number(idMatch[1]);
-      const slot = idMatch[2] as "a" | "u" | "r";
+      const slot = resolveAntigravityEventSlot(idMatch[2], e.kind);
       const loc = entry.offsets.get(stepIndex);
       let fullText: string | null = null;
       if (loc && loc.length > 0 && loc.length <= MAX_FULL_TRANSCRIPT_LINE_BYTES) {
