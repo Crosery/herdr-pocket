@@ -39,6 +39,7 @@ mod mac {
     static INPUT_WORKER: OnceLock<Mutex<WorkerSlot>> = OnceLock::new();
     static CAPTURE_WORKER_PID: AtomicU32 = AtomicU32::new(0);
     static INPUT_WORKER_PID: AtomicU32 = AtomicU32::new(0);
+    static REAPER_RUNNING: AtomicBool = AtomicBool::new(false);
 
     #[derive(Debug, Deserialize)]
     #[serde(rename_all = "camelCase")]
@@ -67,6 +68,7 @@ mod mac {
         child: Child,
         stdin: ChildStdin,
         stdout: BufReader<ChildStdout>,
+        last_used: Instant,
     }
 
     impl PersistentWorker {
@@ -148,7 +150,85 @@ mod mac {
             child,
             stdin,
             stdout: BufReader::new(stdout),
+            last_used: Instant::now(),
         })
+    }
+
+    fn ensure_idle_reaper_started() {
+        if !RUNNING.load(Ordering::Acquire) {
+            return;
+        }
+        if REAPER_RUNNING.swap(true, Ordering::AcqRel) {
+            return;
+        }
+        let check_every = Duration::from_secs(crate::energy::PORTAL_REAPER_CHECK_SECS);
+        let spawned = std::thread::Builder::new()
+            .name("pocket-portal-reaper".into())
+            .spawn(move || {
+                let _ = crate::qos::set_current_thread_qos(crate::qos::QosClass::Background);
+                loop {
+                    std::thread::sleep(check_every);
+                    if !RUNNING.load(Ordering::Acquire) {
+                        break;
+                    }
+                    let _ = reap_idle_workers(false);
+                    let any_alive = CAPTURE_WORKER_PID.load(Ordering::Acquire) != 0
+                        || INPUT_WORKER_PID.load(Ordering::Acquire) != 0;
+                    if !any_alive {
+                        break;
+                    }
+                }
+                REAPER_RUNNING.store(false, Ordering::Release);
+            });
+        if spawned.is_err() {
+            REAPER_RUNNING.store(false, Ordering::Release);
+        }
+    }
+
+    /// Reaps persistent `hp-mac-portal-v3` workers that have been idle longer than the visibility
+    /// TTL (or immediately when `force` is true, e.g. under hard memory pressure).
+    /// Returns the number of worker processes stopped.
+    pub fn reap_idle_workers(force: bool) -> usize {
+        let now = Instant::now();
+        let window_visible = crate::resources::window_visible();
+        let mut reaped = 0usize;
+        for (cell, pid_slot, label) in [
+            (&CAPTURE_WORKER, &CAPTURE_WORKER_PID, "capture"),
+            (&INPUT_WORKER, &INPUT_WORKER_PID, "input"),
+        ] {
+            let Some(m) = cell.get() else {
+                continue;
+            };
+            let Ok(mut slot) = m.try_lock() else {
+                continue;
+            };
+            let should_reap = slot.worker.as_ref().is_some_and(|w| {
+                crate::energy::should_reap_portal_worker(
+                    now.saturating_duration_since(w.last_used),
+                    force,
+                    window_visible,
+                )
+            });
+            if should_reap {
+                if let Some(old) = slot.worker.take() {
+                    let idle_secs = now.saturating_duration_since(old.last_used).as_secs();
+                    pid_slot.store(0, Ordering::Release);
+                    old.stop();
+                    reaped += 1;
+                    logging::info(
+                        "portal_bridge",
+                        "reaped idle portal worker",
+                        json!({
+                            "slot": label,
+                            "idleSecs": idle_secs,
+                            "force": force,
+                            "windowVisible": window_visible,
+                        }),
+                    );
+                }
+            }
+        }
+        reaped
     }
 
     fn read_bin_packet(stdout: &mut BufReader<ChildStdout>) -> Option<(i32, Vec<u8>, String)> {
@@ -222,6 +302,7 @@ mod mac {
                     Ok(w) => {
                         pid_slot.store(w.child.id(), Ordering::Release);
                         slot.worker = Some(w);
+                        ensure_idle_reaper_started();
                     }
                     Err(_) => {
                         if want_bin {
@@ -236,6 +317,7 @@ mod mac {
             let Some(w) = slot.worker.as_mut() else {
                 return Ok(None);
             };
+            w.last_used = Instant::now();
             let req_line = match serde_json::to_string(&json!({ "args": args })) {
                 Ok(s) => s,
                 Err(_) => return Ok(None),
@@ -701,6 +783,18 @@ pub fn start(app: &AppHandle) {
 pub fn shutdown() {
     #[cfg(target_os = "macos")]
     mac::shutdown();
+}
+
+pub fn reap_idle_workers(force: bool) -> usize {
+    #[cfg(target_os = "macos")]
+    {
+        mac::reap_idle_workers(force)
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = force;
+        0
+    }
 }
 
 #[tauri::command]

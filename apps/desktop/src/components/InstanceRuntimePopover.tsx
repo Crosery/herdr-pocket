@@ -8,6 +8,7 @@ import {
   type KeyboardEvent as ReactKeyboardEvent,
 } from "react";
 import { createPortal } from "react-dom";
+import { subscribeSecondTick } from "../lib/energyClock";
 import {
   Activity,
   Bot,
@@ -1161,8 +1162,8 @@ export function InstanceRuntimePopover({
 
   useEffect(() => {
     if (!open || workingCount === 0) return;
-    const t = window.setInterval(() => setNow(Date.now()), SUB_TIMER_TICK_MS);
-    return () => window.clearInterval(t);
+    setNow(Date.now());
+    return subscribeSecondTick((ts) => setNow(ts));
   }, [open, workingCount]);
 
   const refreshPorts = useCallback(

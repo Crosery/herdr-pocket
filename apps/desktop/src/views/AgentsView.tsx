@@ -1,4 +1,5 @@
 import { canInterruptFocused } from "../lib/interactionScope";
+import { subscribeSecondTick } from "../lib/energyClock";
 import { resolveChatCtrlCDomContext, shouldForwardChatCtrlC } from "../lib/chatCtrlC";
 import { memo, useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState, type CSSProperties, type DragEvent } from "react";
 import {
@@ -657,8 +658,7 @@ const ElapsedDurationText = memo(function ElapsedDurationText({
   useEffect(() => {
     if (!active || since === null) return;
     setNowMs(Date.now());
-    const timer = window.setInterval(() => setNowMs(Date.now()), ELAPSED_DURATION_TICK_MS);
-    return () => window.clearInterval(timer);
+    return subscribeSecondTick((ts) => setNowMs(ts));
   }, [active, since]);
 
   if (since === null) return null;
@@ -1314,8 +1314,7 @@ export const AgentDetailPanel = memo(function AgentDetailPanel({
   useEffect(() => {
     if (activeMode !== "chat" || !visible || (outgoing.length === 0 && !sending)) return;
     setNowTick(Date.now());
-    const timer = window.setInterval(() => setNowTick(Date.now()), ELAPSED_DURATION_TICK_MS);
-    return () => window.clearInterval(timer);
+    return subscribeSecondTick((ts) => setNowTick(ts));
   }, [activeMode, outgoing.length, sending, visible]);
 
   const sessionStreamPaused = !chatVisited || streamHibernated;

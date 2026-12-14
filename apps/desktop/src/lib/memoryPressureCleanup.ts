@@ -1,3 +1,4 @@
+import { clearBrowserSpacePreviews } from "./browserSpaces";
 import {
   clearInlineVideoPosterCache,
   inlineVideoSlotPool,
@@ -30,6 +31,7 @@ export function parseMemoryPressureLevel(payload: unknown): MemoryPressureLevel 
 export function applyMemoryPressureCacheTrim(level: MemoryPressureLevel): {
   evictedMarkdownEntries: number;
   evictedMediaEntries: number;
+  evictedBrowserPreviews: number;
 } {
   if (level === "hard") {
     const evictedMarkdownEntries = trimMarkdownParseCache(MARKDOWN_CACHE_HARD_PRESSURE_MAX);
@@ -37,9 +39,10 @@ export function applyMemoryPressureCacheTrim(level: MemoryPressureLevel): {
     clearDesktopMediaCache();
     inlineVideoSlotPool.evictAll();
     clearInlineVideoPosterCache();
-    return { evictedMarkdownEntries, evictedMediaEntries };
+    const evictedBrowserPreviews = clearBrowserSpacePreviews();
+    return { evictedMarkdownEntries, evictedMediaEntries, evictedBrowserPreviews };
   }
   const evictedMarkdownEntries = trimMarkdownParseCache(MARKDOWN_CACHE_SOFT_PRESSURE_MAX);
   const evictedMediaEntries = trimDesktopMediaCache(DESKTOP_THUMB_SOFT_PRESSURE_MAX);
-  return { evictedMarkdownEntries, evictedMediaEntries };
+  return { evictedMarkdownEntries, evictedMediaEntries, evictedBrowserPreviews: 0 };
 }

@@ -9,11 +9,18 @@ use std::time::Duration;
 use tauri::AppHandle;
 use tokio::sync::{Mutex, Notify};
 
-const EVERY: Duration = Duration::from_secs(5);
+/// Coalescing delay once info-level logs enter an empty queue while the window is visible.
+const COALESCE_VISIBLE: Duration = Duration::from_secs(5);
+/// Longer coalescing delay when logs arrive while the main window is hidden.
+const COALESCE_HIDDEN: Duration = Duration::from_secs(30);
+/// Retry backoff when an upload attempt fails and leaves queued lines behind.
+const RETRY_BACKOFF: Duration = Duration::from_secs(15);
 const BATCH: usize = 300;
 
 /// An older relay without /v1/logs: stop until the app restarts.
 static UNSUPPORTED: AtomicBool = AtomicBool::new(false);
+/// True when a caller requested an immediate flush (Warn/Error log or window hidden).
+static URGENT: AtomicBool = AtomicBool::new(false);
 
 fn wake() -> &'static Notify {
     static N: OnceLock<Notify> = OnceLock::new();
@@ -25,19 +32,82 @@ fn busy() -> &'static Mutex<()> {
     M.get_or_init(|| Mutex::new(()))
 }
 
-/// Asks the background task to upload now.
-pub fn upload_soon() {
+/// Wakes the idle uploader after info-level logs transition the queue from empty -> non-empty,
+/// allowing a short coalesce window before sending (0 timer wakeups when queue is empty).
+pub fn notify_queued() {
     wake().notify_one();
+}
+
+/// Asks the background task to upload immediately (Warn/Error log or window hidden).
+pub fn upload_soon() {
+    URGENT.store(true, Ordering::Release);
+    wake().notify_one();
+}
+
+/// Resolves the next wait duration for the event-driven uploader:
+/// - `None` when no upload is needed (park indefinitely on `Notify` -> 0 idle wakeups/s).
+/// - `Some(ZERO)` when an urgent flush was requested.
+/// - `Some(delay)` to batch bursty info logs or back off after a failed attempt.
+pub(crate) fn next_upload_delay(
+    queue_len: usize,
+    upload_enabled: bool,
+    unsupported: bool,
+    urgent: bool,
+    window_visible: bool,
+    last_failed: bool,
+) -> Option<Duration> {
+    if unsupported || !upload_enabled || queue_len == 0 {
+        return None;
+    }
+    if urgent {
+        return Some(Duration::ZERO);
+    }
+    if last_failed {
+        return Some(RETRY_BACKOFF);
+    }
+    Some(if window_visible {
+        COALESCE_VISIBLE
+    } else {
+        COALESCE_HIDDEN
+    })
 }
 
 pub fn start(app: AppHandle) {
     tauri::async_runtime::spawn(async move {
+        let mut last_failed = false;
         loop {
-            tokio::select! {
-                _ = tokio::time::sleep(EVERY) => {}
-                _ = wake().notified() => {}
+            let urgent = URGENT.swap(false, Ordering::AcqRel);
+            let delay = next_upload_delay(
+                logging::relay_queue_len(),
+                logging::upload_enabled(),
+                UNSUPPORTED.load(Ordering::Relaxed),
+                urgent,
+                crate::resources::window_visible(),
+                last_failed,
+            );
+            match delay {
+                None => {
+                    // Queue is empty (or uploads disabled): sleep indefinitely on Notify with 0 timer wakeups.
+                    wake().notified().await;
+                    continue;
+                }
+                Some(d) if !d.is_zero() => {
+                    tokio::select! {
+                        _ = tokio::time::sleep(d) => {}
+                        _ = wake().notified() => {
+                            // If a non-urgent notify arrived while coalescing, keep waiting unless urgent.
+                            if !URGENT.swap(false, Ordering::AcqRel) && last_failed {
+                                continue;
+                            }
+                        }
+                    }
+                }
+                Some(_) => {}
             }
-            upload(&app).await;
+            let before = logging::relay_queue_len();
+            let sent = upload(&app).await;
+            let after = logging::relay_queue_len();
+            last_failed = before > 0 && sent == 0 && after > 0;
         }
     });
 }

@@ -437,6 +437,28 @@ export function updateBrowserSpacePreview(panelIdOrSpaceId: string, previewDataU
   if (changed) browserSpacesStore.set({ ...cur, spaces });
 }
 
+/**
+ * Releases retained in-memory screenshot data URLs (`previewDataUrl`) and thumbnail-quality cache
+ * entries under memory pressure without altering spaces, tabs, URLs, or bookmarks.
+ * Returns the count of space previews evicted.
+ */
+export function clearBrowserSpacePreviews(): number {
+  previewQualityCache.clear();
+  const cur = browserSpacesStore.get();
+  let evicted = 0;
+  const spaces = cur.spaces.map((sp) => {
+    if (!sp.previewDataUrl) return sp;
+    evicted += 1;
+    const next = { ...sp };
+    delete next.previewDataUrl;
+    return next;
+  });
+  if (evicted > 0) {
+    browserSpacesStore.set({ ...cur, spaces });
+  }
+  return evicted;
+}
+
 const PREVIEW_QUALITY_CACHE_MAX = 64;
 
 export interface CachedPreviewQuality {

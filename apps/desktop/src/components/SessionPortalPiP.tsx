@@ -18,6 +18,7 @@ import {
 } from "lucide-react";
 import type { Agent, EgoSpacePhase, PortalFramePayload, PortalItem } from "@herdr-pocket/protocol";
 import { detectPlatform, isTauri } from "../lib/bridge";
+import { subscribeSecondTick } from "../lib/energyClock";
 import { decodeBase64Fast } from "../lib/filePreview";
 import {
   FLOATING_DOCK_WORKSPACE_KEY,
@@ -274,8 +275,7 @@ function PortalMiniCard({
 
   useEffect(() => {
     if (!visible || collapsed) return;
-    const timer = setInterval(() => setTransportTick((n) => n + 1), 1000);
-    return () => clearInterval(timer);
+    return subscribeSecondTick(() => setTransportTick((n) => n + 1));
   }, [collapsed, item.id, visible]);
 
   const htmlPath = item.kind === "html" ? item.targetPath : undefined;

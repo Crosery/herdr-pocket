@@ -11,6 +11,7 @@ import {
   Thermometer,
 } from "lucide-react";
 import type { Device, HostMetrics } from "@herdr-pocket/protocol";
+import { isWindowEffectivelyHidden } from "../lib/energyClock";
 import {
   HOST_METRIC_THRESHOLDS,
   HOST_METRICS_POLL_INTERVAL_MS,
@@ -50,8 +51,7 @@ function hostVersionSig(host: Pick<Device, "id" | "version">): string {
 }
 
 function isDocumentVisible(): boolean {
-  if (typeof document === "undefined") return true;
-  return document.visibilityState === "visible";
+  return !isWindowEffectivelyHidden();
 }
 
 function formatSampleClock(ts: number): string {

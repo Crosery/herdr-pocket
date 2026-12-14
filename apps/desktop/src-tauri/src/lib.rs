@@ -17,6 +17,7 @@ mod config;
 pub mod cookies;
 pub mod diagnostics;
 mod drag_paths;
+pub mod energy;
 mod fonts;
 mod local_btw;
 pub mod local_media;
@@ -567,6 +568,7 @@ fn on_setup(app: &mut tauri::App) -> Result<(), Box<dyn std::error::Error>> {
             perms::log_states("startup");
         });
     resources::start_telemetry(handle.clone());
+    energy::start_os_monitors(&handle);
     config::start_watch(handle.clone());
     portal_bridge::start(&handle);
     voice::init(&handle);
@@ -634,16 +636,18 @@ fn on_window_event(window: &tauri::Window, event: &tauri::WindowEvent) {
         tauri::WindowEvent::Moved(_) => {
             mainwin::record_window_geometry_change(window.app_handle());
         }
-        tauri::WindowEvent::Focused(_) | tauri::WindowEvent::Resized(_) => {
-            if matches!(event, tauri::WindowEvent::Resized(_)) {
-                mainwin::record_window_geometry_change(window.app_handle());
-                mainwin::sync_traffic_light_metrics(window.app_handle());
-            }
+        tauri::WindowEvent::Focused(focused) => {
+            mainwin::focus_changed(window.app_handle(), *focused);
             mainwin::visibility_changed(window.app_handle());
-            if matches!(event, tauri::WindowEvent::Focused(true)) {
+            if *focused {
                 mainwin::sync_traffic_light_metrics(window.app_handle());
                 mainwin::wake(window.app_handle(), "focus");
             }
+        }
+        tauri::WindowEvent::Resized(_) => {
+            mainwin::record_window_geometry_change(window.app_handle());
+            mainwin::sync_traffic_light_metrics(window.app_handle());
+            mainwin::visibility_changed(window.app_handle());
         }
         _ => {}
     }
@@ -709,6 +713,14 @@ fn webview_permission_response(
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
+    // Cap Tokio worker threads (2..=4 with Apple Silicon Utility QoS) BEFORE Tauri creates
+    // its default runtime (which otherwise spawns one worker per logical core, e.g. 14 on M4 Pro).
+    static BOUNDED_TOKIO_RT: std::sync::OnceLock<tokio::runtime::Runtime> =
+        std::sync::OnceLock::new();
+    if let Ok(rt) = energy::build_bounded_tokio_runtime() {
+        let rt_ref = BOUNDED_TOKIO_RT.get_or_init(|| rt);
+        tauri::async_runtime::set(rt_ref.handle().clone());
+    }
     let context = tauri::generate_context!();
     let version = context.package_info().version.to_string();
     let local_host_id = local_host_device_id();
@@ -798,6 +810,7 @@ pub fn run() {
             commands::reset_mac_permission,
             commands::relaunch_app,
             commands::resource_usage,
+            energy::get_power_state,
             commands::clear_caches,
             commands::update_env,
             commands::update_fetch_sums,
@@ -958,9 +971,10 @@ pub fn run() {
 }
 
 pub use commands::{
-    issue_local_preview_url, issue_mem_html_preview_url, read_local_file_sync,
-    resolve_safe_local_file, resolve_safe_local_reveal_target, stage_local_attachment_to_dir,
-    LocalFileSlice, ResolvedLocalFile,
+    issue_local_preview_url, issue_mem_html_preview_url, mem_html_preview_stats,
+    read_local_file_sync, resolve_safe_local_file, resolve_safe_local_reveal_target,
+    stage_local_attachment_to_dir, trim_mem_html_previews, LocalFileSlice, ResolvedLocalFile,
+    MEM_HTML_PRESSURE_MAX_BYTES, MEM_HTML_TOTAL_MAX_BYTES,
 };
 pub use drag_paths::DraggedOsItem;
 
@@ -1085,7 +1099,7 @@ pub fn serve_pocket_local_for_method(
                 .header("content-length", len.to_string())
                 .header("cache-control", "no-store")
                 .header("access-control-allow-origin", "*")
-                .body(if is_head { Vec::new() } else { bytes })
+                .body(if is_head { Vec::new() } else { (*bytes).clone() })
                 .unwrap();
         }
     }

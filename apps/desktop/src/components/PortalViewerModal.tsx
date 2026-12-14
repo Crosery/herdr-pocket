@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { subscribeSecondTick } from "../lib/energyClock";
 import {
   AlertTriangle,
   AppWindow,
@@ -283,8 +284,7 @@ export function PortalViewerModal({
 
   useEffect(() => {
     if (!open) return;
-    const timer = setInterval(() => setTransportTick((n) => n + 1), 1000);
-    return () => clearInterval(timer);
+    return subscribeSecondTick(() => setTransportTick((n) => n + 1));
   }, [open]);
   const isRemoteHost = !isTauri() || !localHostId || (item ? item.hostId !== localHostId : hostId !== localHostId);
   const canOpenUrlLocally = Boolean(item?.url && (!isRemoteHost || !isLoopbackPortalUrl(item.url)));

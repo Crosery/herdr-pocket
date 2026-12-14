@@ -308,6 +308,7 @@ pub async fn clear_caches(app: AppHandle) -> Result<u64, String> {
         }
     }
     freed += crate::browser::clear_data(&app).await?;
+    resources::invalidate_dir_size_cache();
     logging::info(
         "app.cache",
         "caches cleared",
@@ -1987,10 +1988,47 @@ pub async fn register_local_preview_token(
 
 const MEM_HTML_CAP_MAX: usize = 32;
 const MEM_HTML_MAX_BYTES: usize = 32 * 1024 * 1024;
+/// Aggregate byte budget across all retained in-memory HTML previews so repeated large previews
+/// cannot grow unboundedly toward `32 * 32 MiB = 1 GiB`.
+pub const MEM_HTML_TOTAL_MAX_BYTES: usize = 64 * 1024 * 1024;
+/// Tighter aggregate byte ceiling applied during hard memory pressure (always keeps newest entry).
+pub const MEM_HTML_PRESSURE_MAX_BYTES: usize = 16 * 1024 * 1024;
 
 struct MemHtmlPreviewRegistry {
     order: VecDeque<String>,
-    entries: HashMap<String, (String, Vec<u8>)>,
+    entries: HashMap<String, (String, std::sync::Arc<Vec<u8>>)>,
+    total_bytes: usize,
+}
+
+impl MemHtmlPreviewRegistry {
+    fn touch_lru(&mut self, token: &str) {
+        if let Some(pos) = self.order.iter().position(|t| t == token) {
+            self.order.remove(pos);
+            self.order.push_back(token.to_string());
+        }
+    }
+
+    fn evict_oldest(&mut self) -> Option<usize> {
+        let old = self.order.pop_front()?;
+        let removed_bytes = self
+            .entries
+            .remove(&old)
+            .map(|(_, bytes)| bytes.len())
+            .unwrap_or(0);
+        self.total_bytes = self.total_bytes.saturating_sub(removed_bytes);
+        Some(removed_bytes)
+    }
+
+    fn evict_to_budget(&mut self, incoming_bytes: usize, max_entries: usize, max_total_bytes: usize) {
+        while !self.order.is_empty()
+            && (self.order.len() >= max_entries
+                || self.total_bytes.saturating_add(incoming_bytes) > max_total_bytes)
+        {
+            if self.evict_oldest().is_none() {
+                break;
+            }
+        }
+    }
 }
 
 static MEM_HTML_PREVIEWS: OnceLock<Mutex<MemHtmlPreviewRegistry>> = OnceLock::new();
@@ -2000,6 +2038,7 @@ fn mem_html_registry() -> &'static Mutex<MemHtmlPreviewRegistry> {
         Mutex::new(MemHtmlPreviewRegistry {
             order: VecDeque::new(),
             entries: HashMap::new(),
+            total_bytes: 0,
         })
     })
 }
@@ -2015,26 +2054,27 @@ pub fn issue_mem_html_preview_url(file_name: &str, html: &str) -> Result<String,
         .map(|s| s.to_string_lossy().into_owned())
         .filter(|s| !s.is_empty() && s != "." && s != ".." && !s.contains('\0'))
         .unwrap_or_else(|| "preview.html".to_string());
-    let bytes = raw_bytes.to_vec();
     let token = {
         let mut guard = mem_html_registry()
             .lock()
             .map_err(|_| "内存预览注册表锁定失败".to_string())?;
-        if let Some((existing, _)) = guard
+        // Check dedup against borrowed `raw_bytes` BEFORE allocating a copy.
+        let existing_token = guard
             .entries
             .iter()
-            .find(|(_, (n, b))| n == &base_name && b == &bytes)
-        {
-            existing.clone()
+            .find(|(_, (n, b))| n == &base_name && b.as_slice() == raw_bytes)
+            .map(|(k, _)| k.clone());
+        if let Some(existing) = existing_token {
+            guard.touch_lru(&existing);
+            existing
         } else {
             let tok = format!("mem-{}", next_cap_token());
-            if guard.order.len() >= MEM_HTML_CAP_MAX {
-                if let Some(old) = guard.order.pop_front() {
-                    guard.entries.remove(&old);
-                }
-            }
+            guard.evict_to_budget(raw_bytes.len(), MEM_HTML_CAP_MAX, MEM_HTML_TOTAL_MAX_BYTES);
+            let bytes = std::sync::Arc::new(raw_bytes.to_vec());
+            let len = bytes.len();
             guard.order.push_back(tok.clone());
             guard.entries.insert(tok.clone(), (base_name.clone(), bytes));
+            guard.total_bytes = guard.total_bytes.saturating_add(len);
             tok
         }
     };
@@ -2046,7 +2086,9 @@ pub fn issue_mem_html_preview_url(file_name: &str, html: &str) -> Result<String,
     Ok(format!("{origin}/cap/{token}/{}", encode_uri_segment(&base_name)))
 }
 
-pub(crate) fn get_mem_html_preview(token: &str, rel_path: &str) -> Option<Vec<u8>> {
+/// Returns the shared payload bytes without cloning on lookup (callers only clone when building
+/// a GET body; HEAD requests inspect `len()` with zero heap copy).
+pub(crate) fn get_mem_html_preview(token: &str, rel_path: &str) -> Option<std::sync::Arc<Vec<u8>>> {
     let hex = token.strip_prefix("mem-")?;
     if hex.is_empty() || !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
         return None;
@@ -2060,7 +2102,31 @@ pub(crate) fn get_mem_html_preview(token: &str, rel_path: &str) -> Option<Vec<u8
             return None;
         }
     }
-    Some(bytes.clone())
+    Some(std::sync::Arc::clone(bytes))
+}
+
+/// Trims older in-memory HTML previews under memory pressure down to `max_bytes`, preserving at
+/// least the most recently opened preview so an active tab never 404s. Returns bytes reclaimed.
+pub fn trim_mem_html_previews(max_bytes: usize) -> usize {
+    let Ok(mut guard) = mem_html_registry().lock() else {
+        return 0;
+    };
+    let mut reclaimed = 0usize;
+    while guard.order.len() > 1 && guard.total_bytes > max_bytes {
+        match guard.evict_oldest() {
+            Some(bytes) => reclaimed = reclaimed.saturating_add(bytes),
+            None => break,
+        }
+    }
+    reclaimed
+}
+
+/// Snapshot of `(entry_count, total_bytes)` for tests and diagnostics.
+pub fn mem_html_preview_stats() -> (usize, usize) {
+    mem_html_registry()
+        .lock()
+        .map(|g| (g.entries.len(), g.total_bytes))
+        .unwrap_or((0, 0))
 }
 
 #[tauri::command]

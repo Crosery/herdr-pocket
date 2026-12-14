@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type ClipboardEvent, type DragEvent, type ReactElement } from "react";
+import { subscribeSecondTick } from "../lib/energyClock";
 import {
   AlertTriangle,
   ArrowDown,
@@ -185,8 +186,7 @@ function useCallClock(status: VoiceCallState["status"], startedAtRaw: number | n
   useEffect(() => {
     if (!enabled || startedAt === null) return;
     setNow(Date.now());
-    const timer = setInterval(() => setNow(Date.now()), 1000);
-    return () => clearInterval(timer);
+    return subscribeSecondTick((ts) => setNow(ts));
   }, [enabled, startedAt]);
 
   return enabled ? formatCallDuration(startedAt, now) : "";

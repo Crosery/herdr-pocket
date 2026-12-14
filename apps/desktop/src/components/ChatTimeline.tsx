@@ -1,4 +1,5 @@
 import { PeerMessageRow } from "./PeerMessageRow";
+import { subscribeSecondTick } from "../lib/energyClock";
 import { memo, useCallback, useEffect, useMemo, useRef, useState, type CSSProperties } from "react";
 import {
   AlertCircle,
@@ -1083,10 +1084,9 @@ const StreamingElapsed = memo(function StreamingElapsed({ active }: { active: bo
     if (!active) return;
     startedAtRef.current = Date.now();
     setSec(0);
-    const id = window.setInterval(() => {
-      setSec(Math.max(1, Math.floor((Date.now() - startedAtRef.current) / 1000)));
-    }, 1000);
-    return () => window.clearInterval(id);
+    return subscribeSecondTick((nowMs) => {
+      setSec(Math.max(1, Math.floor((nowMs - startedAtRef.current) / 1000)));
+    });
   }, [active]);
   if (!active || sec < 1) return null;
   const label = sec >= 60 ? `${Math.floor(sec / 60)}m ${sec % 60}s` : `${sec}s`;

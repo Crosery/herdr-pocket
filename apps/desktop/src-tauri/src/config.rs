@@ -510,34 +510,175 @@ pub fn load_at_startup() -> ConfigFile {
     file
 }
 
-/// Notices edits by the CLI or by hand: every 5 s while the window is visible, every 30 s otherwise.
+/// Fallback polling interval (seconds) on non-kqueue platforms while the main window is visible.
+const CONFIG_POLL_VISIBLE_SECS: u64 = 15;
+/// Fallback polling interval (seconds) on non-kqueue platforms while the main window is hidden.
+const CONFIG_POLL_HIDDEN_SECS: u64 = 120;
+
+fn check_and_adopt_external_change(app: &AppHandle, p: &Path) {
+    let now = stamp(p);
+    let changed = match state().seen.lock() {
+        Ok(mut seen) if *seen != now => {
+            *seen = now;
+            true
+        }
+        _ => false,
+    };
+    if changed {
+        let file = read_at(p);
+        logging::info(
+            "config",
+            "config.json changed outside the app",
+            json!({ "exists": file.exists }),
+        );
+        adopt(Some(app), &file, true);
+    }
+}
+
+/// Watches `config.json` via macOS `kqueue(EVFILT_VNODE)` on its parent directory (and file
+/// when present) so external CLI/editor changes are noticed instantly with **0 polling wakeups/s**.
+#[cfg(target_os = "macos")]
+fn start_macos_kqueue_watch(app: AppHandle, file_path: PathBuf) -> bool {
+    use std::ffi::CString;
+    use std::os::unix::ffi::OsStrExt;
+
+    let Some(dir_path) = file_path.parent().map(Path::to_path_buf) else {
+        return false;
+    };
+    let _ = fs::create_dir_all(&dir_path);
+    let Ok(dir_cstr) = CString::new(dir_path.as_os_str().as_bytes()) else {
+        return false;
+    };
+    let kq = unsafe { libc::kqueue() };
+    if kq < 0 {
+        return false;
+    }
+    let dir_fd = unsafe { libc::open(dir_cstr.as_ptr(), libc::O_EVTONLY | libc::O_CLOEXEC) };
+    if dir_fd < 0 {
+        unsafe { libc::close(kq) };
+        return false;
+    }
+    let register_vnode = |kq: libc::c_int, fd: libc::c_int| -> bool {
+        let ev = libc::kevent {
+            ident: fd as libc::uintptr_t,
+            filter: libc::EVFILT_VNODE,
+            flags: libc::EV_ADD | libc::EV_CLEAR | libc::EV_ENABLE,
+            fflags: libc::NOTE_WRITE
+                | libc::NOTE_RENAME
+                | libc::NOTE_DELETE
+                | libc::NOTE_ATTRIB
+                | libc::NOTE_EXTEND
+                | libc::NOTE_LINK,
+            data: 0,
+            udata: std::ptr::null_mut(),
+        };
+        unsafe { libc::kevent(kq, &ev, 1, std::ptr::null_mut(), 0, std::ptr::null()) >= 0 }
+    };
+    if !register_vnode(kq, dir_fd) {
+        unsafe {
+            libc::close(dir_fd);
+            libc::close(kq);
+        }
+        return false;
+    }
+
+    let spawned = std::thread::Builder::new()
+        .name("pocket-cfg-watch".into())
+        .spawn(move || {
+            let _ = crate::qos::set_current_thread_qos(crate::qos::QosClass::Background);
+            let open_file_watch = |path: &Path| -> libc::c_int {
+                let Ok(cstr) = CString::new(path.as_os_str().as_bytes()) else {
+                    return -1;
+                };
+                let fd = unsafe { libc::open(cstr.as_ptr(), libc::O_EVTONLY | libc::O_CLOEXEC) };
+                if fd >= 0 && !register_vnode(kq, fd) {
+                    unsafe { libc::close(fd) };
+                    return -1;
+                }
+                fd
+            };
+            let mut file_fd = open_file_watch(&file_path);
+            let mut events = [libc::kevent {
+                ident: 0,
+                filter: 0,
+                flags: 0,
+                fflags: 0,
+                data: 0,
+                udata: std::ptr::null_mut(),
+            }; 4];
+            loop {
+                let n = unsafe {
+                    libc::kevent(
+                        kq,
+                        std::ptr::null(),
+                        0,
+                        events.as_mut_ptr(),
+                        events.len() as libc::c_int,
+                        std::ptr::null(),
+                    )
+                };
+                if n < 0 {
+                    let err = std::io::Error::last_os_error();
+                    if err.kind() == std::io::ErrorKind::Interrupted {
+                        continue;
+                    }
+                    break;
+                }
+                // Re-attach file watch after atomic rename/delete or initial creation.
+                let mut rebind_file = file_fd < 0;
+                for ev in &events[..(n as usize)] {
+                    if file_fd >= 0
+                        && ev.ident == file_fd as libc::uintptr_t
+                        && (ev.fflags & (libc::NOTE_DELETE | libc::NOTE_RENAME)) != 0
+                    {
+                        rebind_file = true;
+                    }
+                }
+                if rebind_file {
+                    if file_fd >= 0 {
+                        unsafe { libc::close(file_fd) };
+                    }
+                    file_fd = open_file_watch(&file_path);
+                }
+                check_and_adopt_external_change(&app, &file_path);
+            }
+            if file_fd >= 0 {
+                unsafe { libc::close(file_fd) };
+            }
+            unsafe {
+                libc::close(dir_fd);
+                libc::close(kq);
+            }
+        });
+    if spawned.is_err() {
+        unsafe {
+            libc::close(dir_fd);
+            libc::close(kq);
+        }
+        return false;
+    }
+    true
+}
+
+/// Notices edits by the CLI or by hand: event-driven `kqueue(EVFILT_VNODE)` on macOS
+/// (0 polling wakeups/s), falling back to a coarse visibility-aware timer elsewhere.
 pub fn start_watch(app: AppHandle) {
+    #[cfg(target_os = "macos")]
+    if let Some(p) = path() {
+        if start_macos_kqueue_watch(app.clone(), p) {
+            return;
+        }
+    }
     tauri::async_runtime::spawn(async move {
         loop {
             let every = if crate::resources::window_visible() {
-                5
+                CONFIG_POLL_VISIBLE_SECS
             } else {
-                30
+                CONFIG_POLL_HIDDEN_SECS
             };
             tokio::time::sleep(Duration::from_secs(every)).await;
             let Some(p) = path() else { continue };
-            let now = stamp(&p);
-            let changed = match state().seen.lock() {
-                Ok(mut seen) if *seen != now => {
-                    *seen = now;
-                    true
-                }
-                _ => false,
-            };
-            if changed {
-                let file = read_at(&p);
-                logging::info(
-                    "config",
-                    "config.json changed outside the app",
-                    json!({ "exists": file.exists }),
-                );
-                adopt(Some(&app), &file, true);
-            }
+            check_and_adopt_external_change(&app, &p);
         }
     });
 }

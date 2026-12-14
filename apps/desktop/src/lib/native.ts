@@ -166,6 +166,15 @@ export interface Permissions {
   notes: string[];
 }
 
+/** get_power_state in src-tauri/src/energy.rs (zero disk I/O). */
+export interface PowerState {
+  onBattery?: boolean;
+  systemLowPower?: boolean;
+  lowPower: boolean;
+  windowVisible: boolean;
+  windowFocused: boolean;
+}
+
 /** resource_usage in src-tauri/src/resources.rs. */
 export interface ResourceUsage {
   process: { rssBytes: number; footprintBytes?: number; cpuSeconds: number; wakeups?: number; webviewBytes?: number };
@@ -1063,6 +1072,8 @@ export const native = {
 
   // Resources ----------------------------------------------------------------
   getResourceUsage: async (): Promise<ResourceUsage | null> => (inTauri() ? invoke<ResourceUsage>("resource_usage").catch(() => null) : null),
+  /** Lightweight zero-disk-I/O battery/low-power/visibility snapshot. */
+  getPowerState: async (): Promise<PowerState | null> => (inTauri() ? invoke<PowerState>("get_power_state").catch(() => null) : null),
   /** Bytes freed. */
   clearCaches: (): Promise<number> => (inTauri() ? invoke<number>("clear_caches") : Promise.resolve(0)),
 

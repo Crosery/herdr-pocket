@@ -289,6 +289,7 @@ impl OscTitleThrottleBook {
 /// Receives the next framed item from `rx`, flushing any due trailing-edge pure-OSC titles
 /// before blocking and on idle `recv_timeout` expiry. Returns `None` once `rx` disconnects
 /// (after all queued items are drained) or if `on_due` returns `false`.
+#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn recv_next_with_osc_flush<T, F>(
     rx: &mpsc::Receiver<T>,
     osc_throttles: &mut OscTitleThrottleBook,
@@ -321,6 +322,70 @@ where
             }
             None => return rx.recv().ok(),
         }
+    }
+}
+
+/// Receives the next framed item from `rx`, flushing both due trailing-edge pure-OSC titles
+/// and due coalesced `local-term://` metadata notifications before blocking and on timeout.
+fn recv_next_with_osc_and_event_flush<T, F, E>(
+    rx: &mpsc::Receiver<T>,
+    osc_throttles: &mut OscTitleThrottleBook,
+    osc_min_interval: Duration,
+    event_coalescer: &mut crate::energy::LocalTermEventCoalescer,
+    mut on_osc_due: F,
+    mut on_events_due: E,
+) -> Option<T>
+where
+    F: FnMut(Vec<(u32, Vec<u8>)>, &mut OscTitleThrottleBook) -> bool,
+    E: FnMut(crate::energy::LocalTermCoalescedEmit),
+{
+    loop {
+        let now = Instant::now();
+        let osc_deadline = if osc_throttles.has_pending() {
+            let (due, next_dl) = osc_throttles.flush_due_and_next_deadline(now, osc_min_interval);
+            if !due.is_empty() && !on_osc_due(due, osc_throttles) {
+                return None;
+            }
+            next_dl
+        } else {
+            None
+        };
+
+        let event_interval = crate::energy::LocalTermEventCoalescer::interval_for_visibility(
+            crate::resources::window_visible(),
+        );
+        if let Some(emit) = event_coalescer.flush_if_due(now, event_interval) {
+            on_events_due(emit);
+        }
+        let event_deadline = event_coalescer.next_flush_deadline(event_interval);
+
+        let next_deadline = match (osc_deadline, event_deadline) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (Some(a), None) => Some(a),
+            (None, Some(b)) => Some(b),
+            (None, None) => None,
+        };
+
+        match next_deadline {
+            Some(deadline) => {
+                let wait = deadline.saturating_duration_since(Instant::now());
+                match rx.recv_timeout(wait) {
+                    Ok(item) => return Some(item),
+                    Err(mpsc::RecvTimeoutError::Timeout) => continue,
+                    Err(mpsc::RecvTimeoutError::Disconnected) => return None,
+                }
+            }
+            None => return rx.recv().ok(),
+        }
+    }
+}
+
+fn emit_coalesced_local_term_events(app: &AppHandle, emit: crate::energy::LocalTermCoalescedEmit) {
+    if emit.doc_changed {
+        let _ = app.emit("local-term://doc-changed", json!({}));
+    }
+    if emit.terminals_changed {
+        let _ = app.emit("local-term://terminals-changed", json!({}));
     }
 }
 
@@ -933,7 +998,7 @@ fn parse_size_event(msg: &Value) -> Option<SizeEvent> {
     })
 }
 
-fn process_event_lines(buf: &mut Vec<u8>, bytes: &[u8], app: &AppHandle) -> Vec<SizeEvent> {
+fn parse_event_lines_raw(buf: &mut Vec<u8>, bytes: &[u8]) -> (bool, bool, Vec<SizeEvent>) {
     buf.extend_from_slice(bytes);
     let mut consumed = 0usize;
     let mut emit_doc = false;
@@ -974,11 +1039,36 @@ fn process_event_lines(buf: &mut Vec<u8>, bytes: &[u8], app: &AppHandle) -> Vec<
     if buf.len() > 2 * 1024 * 1024 {
         buf.clear();
     }
-    if emit_doc {
-        let _ = app.emit("local-term://doc-changed", json!({}));
+    (emit_doc, emit_terms, size_events)
+}
+
+fn process_event_lines(buf: &mut Vec<u8>, bytes: &[u8], app: &AppHandle) -> Vec<SizeEvent> {
+    let (emit_doc, emit_terms, size_events) = parse_event_lines_raw(buf, bytes);
+    emit_coalesced_local_term_events(
+        app,
+        crate::energy::LocalTermCoalescedEmit {
+            doc_changed: emit_doc,
+            terminals_changed: emit_terms,
+        },
+    );
+    for ev in &size_events {
+        let _ = app.emit("local-term://size", ev.clone());
     }
-    if emit_terms {
-        let _ = app.emit("local-term://terminals-changed", json!({}));
+    size_events
+}
+
+fn process_event_lines_coalesced(
+    buf: &mut Vec<u8>,
+    bytes: &[u8],
+    app: &AppHandle,
+    coalescer: &mut crate::energy::LocalTermEventCoalescer,
+) -> Vec<SizeEvent> {
+    let (emit_doc, emit_terms, size_events) = parse_event_lines_raw(buf, bytes);
+    let interval = crate::energy::LocalTermEventCoalescer::interval_for_visibility(
+        crate::resources::window_visible(),
+    );
+    if let Some(emit) = coalescer.record(emit_doc, emit_terms, Instant::now(), interval) {
+        emit_coalesced_local_term_events(app, emit);
     }
     for ev in &size_events {
         let _ = app.emit("local-term://size", ev.clone());
@@ -1284,12 +1374,14 @@ fn spawn_client(app: &AppHandle) -> Result<Arc<ClientHandle>, String> {
             let _ = set_current_thread_qos(QosClass::UserInteractive);
             let mut apc_parsers: HashMap<u32, ChannelApcStream> = HashMap::new();
             let mut osc_throttles = OscTitleThrottleBook::default();
+            let mut event_coalescer = crate::energy::LocalTermEventCoalescer::default();
             let mut events_buf: Vec<u8> = Vec::new();
             let mut events_consumed: usize = 0;
-            while let Some((channel, kind, payload)) = recv_next_with_osc_flush(
+            while let Some((channel, kind, payload)) = recv_next_with_osc_and_event_flush(
                 &frame_rx,
                 &mut osc_throttles,
                 OSC_ONLY_TITLE_MIN_INTERVAL,
+                &mut event_coalescer,
                 |due, throttles| {
                     let to_emit: Vec<(String, Vec<u8>, Option<Channel<InvokeResponseBody>>)> = {
                         let Ok(s) = state.lock() else {
@@ -1316,6 +1408,7 @@ fn spawn_client(app: &AppHandle) -> Result<Arc<ClientHandle>, String> {
                     }
                     true
                 },
+                |emit| emit_coalesced_local_term_events(&app_clone, emit),
             ) {
                 if channel == 0 {
                     if kind == KIND_DATA {
@@ -1361,6 +1454,7 @@ fn spawn_client(app: &AppHandle) -> Result<Arc<ClientHandle>, String> {
                             ok
                         });
                         if closed {
+                            let _ = event_coalescer.flush_now(Instant::now());
                             let _ = app_clone.emit("local-term://doc-changed", json!({}));
                             let _ = app_clone.emit("local-term://terminals-changed", json!({}));
                             if let Some(strong) = weak_handle.upgrade() {
@@ -1376,8 +1470,12 @@ fn spawn_client(app: &AppHandle) -> Result<Arc<ClientHandle>, String> {
                                 let _ = s.write_frame(channel, KIND_CREDIT, &ack.to_le_bytes());
                             }
                         }
-                        let size_events =
-                            process_event_lines(&mut events_buf, &payload, &app_clone);
+                        let size_events = process_event_lines_coalesced(
+                            &mut events_buf,
+                            &payload,
+                            &app_clone,
+                            &mut event_coalescer,
+                        );
                         if !size_events.is_empty() {
                             if let Ok(mut s) = state.lock() {
                                 for ev in &size_events {
@@ -1742,6 +1840,12 @@ fn spawn_one_warm_shell(client: &ClientHandle) -> Option<WarmShellEntry> {
 }
 
 fn spawn_warm_pool_refill(client: Arc<ClientHandle>) {
+    if !crate::energy::should_allow_warm_pool_refill(
+        crate::resources::window_visible(),
+        crate::energy::is_memory_pressured(),
+    ) {
+        return;
+    }
     let should_start = {
         let Ok(mut s) = client.state.lock() else {
             return;
@@ -2809,6 +2913,37 @@ pub async fn local_term_detach(id: String) -> Result<(), String> {
     .map_err(|e| e.to_string())
 }
 
+/// Reclaims idle standby shells and trims large in-memory terminal images under hard memory
+/// pressure so background shells and cached Kitty/iTerm2 frames do not pin RAM.
+pub fn drain_warm_pool_on_pressure() {
+    let drained_entries = global_client()
+        .lock()
+        .ok()
+        .and_then(|g| g.clone())
+        .and_then(|client| {
+            client.state.lock().ok().map(|mut s| {
+                let drained = s.warm_pool.drain_all();
+                for entry in &drained {
+                    s.early.remove(&entry.channel);
+                }
+                (client.clone(), drained)
+            })
+        });
+    if let Some((client, drained)) = drained_entries {
+        if !drained.is_empty() {
+            let _ = thread::Builder::new()
+                .name("hc-warm-drain".into())
+                .spawn(move || {
+                    let _ = set_current_thread_qos(QosClass::Background);
+                    for entry in drained {
+                        kill_standby_entry(&client, entry);
+                    }
+                });
+        }
+    }
+    let _ = trim_mem_term_images(MEM_TERM_IMAGE_PRESSURE_MAX_BYTES);
+}
+
 pub fn shutdown() {
     SHUTDOWN_EPOCH.fetch_add(1, Ordering::AcqRel);
     let client = global_client()
@@ -2853,6 +2988,7 @@ const MAX_LOCAL_IMAGE_BYTES: u64 = 128 * 1024 * 1024;
 const IMAGE_STAGE_DIR_NAME: &str = "herdr-pocket-term-img";
 const MAX_MEM_TERM_IMAGES: usize = 64;
 const MAX_MEM_TERM_BYTES: usize = 128 * 1024 * 1024;
+const MEM_TERM_IMAGE_PRESSURE_MAX_BYTES: usize = 16 * 1024 * 1024;
 const MAX_SINGLE_APC_BYTES: usize = 96 * 1024 * 1024;
 
 struct MemTermImage {
@@ -2914,6 +3050,25 @@ pub fn get_mem_image(id: u64) -> Option<(&'static str, Arc<Vec<u8>>)> {
     let entry = cache.entries.get_mut(&id)?;
     entry.last_used = tick;
     Some((entry.mime, Arc::clone(&entry.data)))
+}
+
+/// Evicts oldest LRU in-memory terminal images until `total_bytes <= max_bytes`.
+pub fn trim_mem_term_images(max_bytes: usize) -> usize {
+    let Ok(mut cache) = mem_image_cache().lock() else {
+        return 0;
+    };
+    let mut reclaimed = 0usize;
+    while cache.total_bytes > max_bytes {
+        let Some((&lru_id, _)) = cache.entries.iter().min_by_key(|(_, v)| v.last_used) else {
+            break;
+        };
+        if let Some(removed) = cache.entries.remove(&lru_id) {
+            let len = removed.data.len();
+            cache.total_bytes = cache.total_bytes.saturating_sub(len);
+            reclaimed = reclaimed.saturating_add(len);
+        }
+    }
+    reclaimed
 }
 
 const fn make_b64_decode_table() -> [u8; 256] {

@@ -910,6 +910,73 @@ fn last() -> &'static Mutex<Option<Last>> {
     L.get_or_init(|| Mutex::new(None))
 }
 
+/// Separate delta tracker for the 60s background telemetry pulse so UI `resource_usage` polls
+/// (e.g. Settings Resources pane) never corrupt background CPU/wakeup rate windows.
+fn telemetry_last() -> &'static Mutex<Option<Last>> {
+    static TL: OnceLock<Mutex<Option<Last>>> = OnceLock::new();
+    TL.get_or_init(|| Mutex::new(None))
+}
+
+#[derive(Clone, Copy)]
+struct CachedDirSizes {
+    at: Instant,
+    log_bytes: u64,
+    cache_bytes: u64,
+    browser_data_bytes: u64,
+}
+
+fn dir_size_cache() -> &'static Mutex<Option<CachedDirSizes>> {
+    static C: OnceLock<Mutex<Option<CachedDirSizes>>> = OnceLock::new();
+    C.get_or_init(|| Mutex::new(None))
+}
+
+/// Clears the cached Settings directory-size scan (called after `clear_caches`).
+pub fn invalidate_dir_size_cache() {
+    if let Ok(mut g) = dir_size_cache().lock() {
+        *g = None;
+    }
+}
+
+fn read_dir_sizes_cached(app: &AppHandle) -> (u64, u64, u64) {
+    let ttl = std::time::Duration::from_secs(crate::energy::RESOURCE_DIR_SIZE_CACHE_TTL_SECS);
+    if let Ok(g) = dir_size_cache().lock() {
+        if let Some(entry) = *g {
+            if entry.at.elapsed() < ttl {
+                return (entry.log_bytes, entry.cache_bytes, entry.browser_data_bytes);
+            }
+        }
+    }
+    let (cache, browser) = data_dirs(app);
+    let log_bytes = crate::logging::log_dir()
+        .map(|d| dir_size(&d, 100))
+        .unwrap_or(0);
+    let cache_bytes = cache.map(|d| dir_size(&d, 20_000)).unwrap_or(0);
+    let browser_data_bytes = browser.map(|d| dir_size(&d, 20_000)).unwrap_or(0);
+    if let Ok(mut g) = dir_size_cache().lock() {
+        *g = Some(CachedDirSizes {
+            at: Instant::now(),
+            log_bytes,
+            cache_bytes,
+            browser_data_bytes,
+        });
+    }
+    (log_bytes, cache_bytes, browser_data_bytes)
+}
+
+/// Lightweight zero-disk-I/O power & visibility snapshot for frontend energy gating.
+pub fn power_state() -> crate::energy::PowerState {
+    let cfg = crate::config::native();
+    let on_battery = power::on_battery();
+    let system_low_power = power::system_low_power();
+    crate::energy::PowerState {
+        on_battery,
+        system_low_power,
+        low_power: low_power_active(&cfg.low_power, on_battery, system_low_power),
+        window_visible: window_visible(),
+        window_focused: crate::energy::window_focused(),
+    }
+}
+
 pub fn low_power_active(setting: &str, on_battery: Option<bool>, system_low: Option<bool>) -> bool {
     match setting {
         "on" => true,
@@ -926,10 +993,21 @@ fn data_dirs(app: &AppHandle) -> (Option<PathBuf>, Option<PathBuf>) {
 }
 
 pub fn usage(app: &AppHandle) -> Usage {
-    usage_inner(app, true)
+    usage_inner(app, true, true, last())
 }
 
-fn usage_inner(app: &AppHandle, trigger_pid_refresh: bool) -> Usage {
+/// Slim telemetry snapshot used by the 60s background pulse: skips `dir_size` filesystem
+/// traversals (0 disk walks) and uses its own dedicated CPU/wakeup delta window.
+pub(crate) fn pulse_usage(app: &AppHandle) -> Usage {
+    usage_inner(app, false, false, telemetry_last())
+}
+
+fn usage_inner(
+    app: &AppHandle,
+    trigger_pid_refresh: bool,
+    include_dir_sizes: bool,
+    delta_slot: &Mutex<Option<Last>>,
+) -> Usage {
     #[cfg(target_os = "macos")]
     if trigger_pid_refresh {
         refresh_macos_webview_pids(app);
@@ -939,7 +1017,7 @@ fn usage_inner(app: &AppHandle, trigger_pid_refresh: bool) -> Usage {
     let process = process_usage();
     let now = Instant::now();
     let (cpu_percent, wakeups_per_sec) = {
-        let mut guard = last().lock().ok();
+        let mut guard = delta_slot.lock().ok();
         let prev = guard.as_mut().and_then(|g| g.take());
         let out = match prev {
             Some(p) => {
@@ -970,17 +1048,24 @@ fn usage_inner(app: &AppHandle, trigger_pid_refresh: bool) -> Usage {
         out
     };
     let cfg = crate::config::native();
-    let (cache, browser) = data_dirs(app);
-    let base = app.path().app_data_dir().ok().or_else(|| cache.clone());
-    let disk = base.as_deref().and_then(|p| {
-        let mut probe = p.to_path_buf();
-        while !probe.exists() {
-            if !probe.pop() {
-                break;
+    let disk = if include_dir_sizes {
+        let base = app
+            .path()
+            .app_data_dir()
+            .ok()
+            .or_else(|| app.path().app_cache_dir().ok());
+        base.as_deref().and_then(|p| {
+            let mut probe = p.to_path_buf();
+            while !probe.exists() {
+                if !probe.pop() {
+                    break;
+                }
             }
-        }
-        disk_space(&probe)
-    });
+            disk_space(&probe)
+        })
+    } else {
+        None
+    };
     let on_battery = power::on_battery();
     let system_low_power = power::system_low_power();
     let mut warnings = Vec::new();
@@ -1002,6 +1087,11 @@ fn usage_inner(app: &AppHandle, trigger_pid_refresh: bool) -> Usage {
             ));
         }
     }
+    let (log_bytes, cache_bytes, browser_data_bytes) = if include_dir_sizes {
+        read_dir_sizes_cached(app)
+    } else {
+        (0, 0, 0)
+    };
     Usage {
         process,
         cpu_percent,
@@ -1011,11 +1101,9 @@ fn usage_inner(app: &AppHandle, trigger_pid_refresh: bool) -> Usage {
         on_battery,
         system_low_power,
         low_power: low_power_active(&cfg.low_power, on_battery, system_low_power),
-        log_bytes: crate::logging::log_dir()
-            .map(|d| dir_size(&d, 100))
-            .unwrap_or(0),
-        cache_bytes: cache.map(|d| dir_size(&d, 20_000)).unwrap_or(0),
-        browser_data_bytes: browser.map(|d| dir_size(&d, 20_000)).unwrap_or(0),
+        log_bytes,
+        cache_bytes,
+        browser_data_bytes,
         window_visible: window_visible(),
         warnings,
     }
@@ -1038,15 +1126,32 @@ pub fn start_telemetry(app: AppHandle) {
         tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         tick.tick().await;
         let mut was_pressured = false;
+        let mut last_power_sig: Option<(Option<bool>, Option<bool>, bool)> = None;
         loop {
             tick.tick().await;
             #[cfg(target_os = "macos")]
             refresh_macos_webview_pids_async(&app).await;
             let app_clone = app.clone();
-            let Ok(u) = tokio::task::spawn_blocking(move || usage_inner(&app_clone, false)).await
+            let Ok(u) = tokio::task::spawn_blocking(move || pulse_usage(&app_clone)).await
             else {
                 continue;
             };
+            let power_sig = (u.on_battery, u.system_low_power, u.low_power);
+            if last_power_sig != Some(power_sig) {
+                last_power_sig = Some(power_sig);
+                crate::energy::emit_power_state(
+                    &app,
+                    crate::energy::PowerState {
+                        on_battery: u.on_battery,
+                        system_low_power: u.system_low_power,
+                        low_power: u.low_power,
+                        window_visible: u.window_visible,
+                        window_focused: crate::energy::window_focused(),
+                    },
+                );
+                #[cfg(target_os = "macos")]
+                crate::mainwin::apply_frame_rate_policy(&app);
+            }
             let rss_mb = u.process.rss_bytes / BYTES_PER_MIB;
             let footprint_mb = u
                 .process
@@ -1072,6 +1177,7 @@ pub fn start_telemetry(app: AppHandle) {
                 if level == "hard" {
                     crate::mainwin::clear_linux_webkit_cache(&app);
                 }
+                crate::energy::handle_memory_pressure(&app, level, "telemetry");
                 let _ = app.emit(
                     "pocket:memory-pressure",
                     serde_json::json!({
@@ -1084,6 +1190,7 @@ pub fn start_telemetry(app: AppHandle) {
                 );
             } else if should_clear_memory_pressure(was_pressured, wv_mb, footprint_mb) {
                 was_pressured = false;
+                crate::energy::handle_memory_pressure_clear();
                 let _ = app.emit(
                     "pocket:memory-pressure-clear",
                     serde_json::json!({

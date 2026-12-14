@@ -3,6 +3,7 @@ import { createPortal } from "react-dom";
 import { Activity, Coins, Cpu, Monitor } from "lucide-react";
 import type { Agent, Device } from "@herdr-pocket/protocol";
 import type { HostQuotaTarget } from "../lib/hostQuotasStore";
+import { isWindowEffectivelyHidden } from "../lib/energyClock";
 import { HOST_USAGE_POLL_MS, fetchMultiHostUsage, useMultiHostUsage } from "../lib/hostUsageStore";
 import { liveStore } from "../lib/store";
 import { openSettingsFrame } from "../shell/shellStore";
@@ -82,7 +83,7 @@ export const StatusRightTelemetry = memo(function StatusRightTelemetry({
     let cancelled = false;
     const poll = () => {
       if (cancelled) return;
-      if (typeof document !== "undefined" && document.hidden) return;
+      if (isWindowEffectivelyHidden()) return;
       void fetchMultiHostUsage(hosts, "24h");
     };
     poll();

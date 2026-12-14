@@ -2375,16 +2375,94 @@ export class OsCaptureDriver {
     }
     this.windowsInflight = this.windowsCache = null;
     this.displayBoundsCache.clear();
-    this.lastFrameCache.clear();
+    this.clearLastFrameCache();
     this.captureInflight.clear();
   }
+  /** Maximum cached portal frames retained for short coalescing reuse. */
+  private static readonly LAST_FRAME_CACHE_MAX_ENTRIES = 32;
+  /** Aggregate byte ceiling across cached portal frames to prevent multi-megabyte retention. */
+  private static readonly LAST_FRAME_CACHE_MAX_BYTES = 16 * 1024 * 1024;
+  /** Idle eviction TTL (ms): frames are only reused within <=45ms; evict stale buffers after 2s idle. */
+  private static readonly LAST_FRAME_CACHE_RETAIN_TTL_MS = 2_000;
   private captureInflight = new Map<string, Promise<CaptureWindowResult | null>>();
-  private lastFrameCache = new Map<string, { at: number; frame: CaptureWindowResult | null }>();
+  private lastFrameCache = new Map<string, { at: number; bytes: number; frame: CaptureWindowResult | null }>();
+  private lastFrameCacheBytes = 0;
+  private lastFrameCacheSweepTimer: ReturnType<typeof setTimeout> | null = null;
   private bridgeCapture = new PersistBridgeSocket();
   private bridgeControl = new PersistBridgeSocket();
   private macServeCaptureBin = new PersistServeChild("bin");
   private macServeCapture = new PersistServeChild("json");
   private macServeControl = new PersistServeChild("json");
+
+  private static estimateFrameBytes(frame: CaptureWindowResult | null): number {
+    if (!frame) return 0;
+    const raw = frame.rawBytes ? frame.rawBytes.byteLength : 0;
+    const b64 = frame.data ? frame.data.length : 0;
+    return raw + b64;
+  }
+
+  private clearLastFrameCache(): void {
+    if (this.lastFrameCacheSweepTimer) {
+      clearTimeout(this.lastFrameCacheSweepTimer);
+      this.lastFrameCacheSweepTimer = null;
+    }
+    this.lastFrameCache.clear();
+    this.lastFrameCacheBytes = 0;
+  }
+
+  private deleteLastFrameCacheKey(key: string): void {
+    const existing = this.lastFrameCache.get(key);
+    if (!existing) return;
+    this.lastFrameCache.delete(key);
+    this.lastFrameCacheBytes = Math.max(0, this.lastFrameCacheBytes - existing.bytes);
+    if (this.lastFrameCache.size === 0 && this.lastFrameCacheSweepTimer) {
+      clearTimeout(this.lastFrameCacheSweepTimer);
+      this.lastFrameCacheSweepTimer = null;
+    }
+  }
+
+  private evictExpiredLastFrames(now = Date.now()): void {
+    for (const [k, v] of this.lastFrameCache) {
+      if (now - v.at >= OsCaptureDriver.LAST_FRAME_CACHE_RETAIN_TTL_MS) {
+        this.lastFrameCache.delete(k);
+        this.lastFrameCacheBytes = Math.max(0, this.lastFrameCacheBytes - v.bytes);
+      }
+    }
+    if (this.lastFrameCache.size > 0) {
+      this.armLastFrameSweepTimer();
+    } else if (this.lastFrameCacheSweepTimer) {
+      clearTimeout(this.lastFrameCacheSweepTimer);
+      this.lastFrameCacheSweepTimer = null;
+    }
+  }
+
+  private armLastFrameSweepTimer(): void {
+    if (this.lastFrameCacheSweepTimer || this.lastFrameCache.size === 0 || this.disposed) return;
+    this.lastFrameCacheSweepTimer = setTimeout(() => {
+      this.lastFrameCacheSweepTimer = null;
+      this.evictExpiredLastFrames();
+    }, OsCaptureDriver.LAST_FRAME_CACHE_RETAIN_TTL_MS);
+    this.lastFrameCacheSweepTimer.unref?.();
+  }
+
+  private putLastFrameCache(key: string, frame: CaptureWindowResult): void {
+    const now = Date.now();
+    this.evictExpiredLastFrames(now);
+    this.deleteLastFrameCacheKey(key);
+    const bytes = OsCaptureDriver.estimateFrameBytes(frame);
+    while (
+      this.lastFrameCache.size > 0 &&
+      (this.lastFrameCache.size >= OsCaptureDriver.LAST_FRAME_CACHE_MAX_ENTRIES ||
+        this.lastFrameCacheBytes + bytes > OsCaptureDriver.LAST_FRAME_CACHE_MAX_BYTES)
+    ) {
+      const oldest = this.lastFrameCache.keys().next().value;
+      if (!oldest) break;
+      this.deleteLastFrameCacheKey(oldest);
+    }
+    this.lastFrameCache.set(key, { at: now, bytes, frame });
+    this.lastFrameCacheBytes += bytes;
+    this.armLastFrameSweepTimer();
+  }
   private winServeCapture = new PersistServeChild("tsv");
   private winServeControl = new PersistServeChild("tsv");
 
@@ -2396,7 +2474,7 @@ export class OsCaptureDriver {
     this.disposed = true;
     this.closeX11();
     this.captureInflight.clear();
-    this.lastFrameCache.clear();
+    this.clearLastFrameCache();
     this.bridgeCapture.dispose();
     this.bridgeControl.dispose();
     this.macServeCaptureBin.dispose();
@@ -3124,13 +3202,9 @@ export class OsCaptureDriver {
         this.refreshDisplay();
         if (this.captureInflight.get(inflightKey) !== p) return null;
         if (frame && !frame.unchanged) {
-          this.lastFrameCache.set(cacheKey, { at: Date.now(), frame });
-          if (this.lastFrameCache.size > 32) {
-            const oldest = this.lastFrameCache.keys().next().value;
-            if (oldest) this.lastFrameCache.delete(oldest);
-          }
+          this.putLastFrameCache(cacheKey, frame);
         } else if (!frame) {
-          this.lastFrameCache.delete(cacheKey);
+          this.deleteLastFrameCacheKey(cacheKey);
         }
         return frame;
       })
