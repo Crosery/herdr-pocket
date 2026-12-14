@@ -262,7 +262,7 @@ export function CreateAgentSheet({ visible, onDismiss, target, hosts }: { visibl
               }}
               label={h.online ? h.name : `${h.name}（离线）`}
               a11y={`${h.name}，${h.online ? "在线" : "离线"}`}
-              lead={<View style={{ width: 8, height: 8, borderRadius: 4, marginLeft: 6, backgroundColor: h.online ? p.mint : p.faint }} />}
+              lead={<View style={{ width: 8, height: 8, borderRadius: 4, marginLeft: 6, backgroundColor: h.online ? p.ink : p.faint }} />}
             />
           ))}
         </View>

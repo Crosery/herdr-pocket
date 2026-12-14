@@ -1,5 +1,5 @@
 import { useEffect, useState } from "react";
-import { AppState, Image, Modal, Pressable, ScrollView, useWindowDimensions, View } from "react-native";
+import { AppState, Image, Pressable, ScrollView, useWindowDimensions, View } from "react-native";
 import { Text } from "react-native-paper";
 import { router, type Href } from "expo-router";
 import { useSafeAreaInsets } from "react-native-safe-area-context";
@@ -8,7 +8,7 @@ import { PROTOCOL_VERSION, isPrereleaseVersion, type PortalDisplayMode } from "@
 import { Card, PageBackground, PageTitle, SectionHeader } from "../../components/ui";
 import { Row, RowDivider as Divider, Toggle, type RowIcon as IconName } from "../../components/rows";
 import { ConfigSnackbar } from "../../components/configParts";
-import { PocketDialog, PocketProgress, PocketSpinner } from "../../components/pocket";
+import { PocketDialog, PocketProgress, PocketSheet, PocketSpinner } from "../../components/pocket";
 import { HostToolsSheet } from "../../components/HostToolsSheet";
 import { MobileQuotasModal, useMobileMultiHostQuotas } from "../../components/MobileQuotasModal";
 import { Mascot } from "../../components/Mascot";
@@ -78,7 +78,7 @@ export default function SettingsScreen() {
 
   const demo = isMockServer(server);
   const serverMode = classifyMobileServerMode(server);
-  const linkColor = link === "online" ? p.mint : link === "connecting" ? p.warn : p.error;
+  const linkColor = link === "online" ? p.ink : link === "connecting" ? p.warn : p.error;
   const padLeft = horizontalPad(space.lg, insets.left);
   const padRight = horizontalPad(space.lg, insets.right);
 
@@ -353,8 +353,8 @@ export default function SettingsScreen() {
       />
       {/* A save made on a config screen just closed, or another phone's change. */}
       <ConfigSnackbar message={null} onDismiss={() => undefined} />
-      <HostToolsSheet visible={hostToolsOpen} onDismiss={() => setHostToolsOpen(false)} />
-      <MobileQuotasModal visible={quotasOpen} onDismiss={() => setQuotasOpen(false)} state={quotasState} />
+      {hostToolsOpen ? <HostToolsSheet visible onDismiss={() => setHostToolsOpen(false)} /> : null}
+      {quotasOpen ? <MobileQuotasModal visible onDismiss={() => setQuotasOpen(false)} state={quotasState} /> : null}
     </PageBackground>
   );
 }
@@ -424,96 +424,86 @@ function ColorThemePickerRow() {
         }
         onPress={() => setOpen(true)}
       />
-      <Modal visible={open} transparent animationType="fade" onRequestClose={() => setOpen(false)}>
-        <Pressable
-          style={{ flex: 1, backgroundColor: p.scrim, justifyContent: "flex-end" }}
-          onPress={() => setOpen(false)}
-        >
+      <PocketSheet
+        visible={open}
+        onDismiss={() => setOpen(false)}
+        title="配色主题"
+        sub={`共 ${all.length} 套主题 · 向下滑动关闭`}
+        maxHeight="78%"
+        headerRight={
           <Pressable
-            style={{
-              backgroundColor: p.surface,
-              borderTopLeftRadius: radius.xl,
-              borderTopRightRadius: radius.xl,
-              padding: space.lg,
-              maxHeight: "74%",
-              gap: space.md,
+            accessibilityRole="button"
+            accessibilityLabel="更多主题"
+            onPress={() => {
+              setOpen(false);
+              router.push("/assistant-config/plugins?tab=themes" as Href);
             }}
-            onPress={(e) => e.stopPropagation()}
+            style={({ pressed }) => ({
+              paddingHorizontal: 10,
+              paddingVertical: 6,
+              borderRadius: radius.pill,
+              backgroundColor: pressed ? p.surface3 : p.accentContainer,
+            })}
           >
-            <View style={{ flexDirection: "row", alignItems: "center", justifyContent: "space-between" }}>
-              <Text style={{ fontFamily: fonts.bodyBold, fontSize: 16, color: p.ink }}>配色主题</Text>
+            <Text style={{ fontFamily: fonts.bodyBold, fontSize: 12.5, color: p.accentText }}>更多主题</Text>
+          </Pressable>
+        }
+      >
+        <View style={{ gap: 6 }}>
+          {all.map(({ pack, source }) => {
+            const selected = pack.id === activeThemeId;
+            const sw = pack.preview[mode] ?? pack.preview[pack.defaultMode];
+            return (
               <Pressable
+                key={pack.id}
                 onPress={() => {
+                  setActiveTheme(pack.id);
                   setOpen(false);
-                  router.push("/assistant-config/plugins?tab=themes" as Href);
                 }}
                 style={{
-                  paddingHorizontal: 10,
-                  paddingVertical: 5,
-                  borderRadius: radius.pill,
-                  backgroundColor: p.accentContainer,
+                  flexDirection: "row",
+                  alignItems: "center",
+                  gap: 10,
+                  paddingHorizontal: 12,
+                  paddingVertical: 11,
+                  borderRadius: radius.md,
+                  backgroundColor: selected ? p.accentContainer : p.surface2,
+                  borderWidth: 1,
+                  borderColor: selected ? p.primary : p.divider,
                 }}
               >
-                <Text style={{ fontFamily: fonts.bodyBold, fontSize: 12.5, color: p.accentText }}>更多主题</Text>
+                {sw ? (
+                  <View style={{ flexDirection: "row", alignItems: "center" }}>
+                    {[sw.page, sw.primary, sw.accent].map((c, idx) => (
+                      <View
+                        key={`${c}-${idx}`}
+                        style={{
+                          width: 13,
+                          height: 13,
+                          borderRadius: 7,
+                          backgroundColor: c,
+                          borderWidth: 1,
+                          borderColor: p.divider,
+                          marginLeft: idx === 0 ? 0 : -3,
+                        }}
+                      />
+                    ))}
+                  </View>
+                ) : null}
+                <View style={{ flex: 1, minWidth: 0 }}>
+                  <Text numberOfLines={1} style={{ fontFamily: fonts.bodyBold, fontSize: 14, color: p.ink }}>
+                    {pack.nameZh}
+                  </Text>
+                  <Text numberOfLines={1} style={{ fontSize: 11.5, color: p.muted }}>
+                    {pack.name} · {source === "builtin" ? "内置" : source === "store" ? "商店" : "本地"} · v{pack.version}
+                  </Text>
+                </View>
+                {selected ? <MaterialCommunityIcons name="check" size={18} color={p.primary} /> : null}
               </Pressable>
-            </View>
-            <ScrollView style={{ maxHeight: 400 }} contentContainerStyle={{ gap: 6, paddingBottom: space.md }}>
-              {all.map(({ pack, source }) => {
-                const selected = pack.id === activeThemeId;
-                const sw = pack.preview[mode] ?? pack.preview[pack.defaultMode];
-                return (
-                  <Pressable
-                    key={pack.id}
-                    onPress={() => {
-                      setActiveTheme(pack.id);
-                      setOpen(false);
-                    }}
-                    style={{
-                      flexDirection: "row",
-                      alignItems: "center",
-                      gap: 10,
-                      paddingHorizontal: 12,
-                      paddingVertical: 11,
-                      borderRadius: radius.md,
-                      backgroundColor: selected ? p.accentContainer : p.surface2,
-                      borderWidth: 1,
-                      borderColor: selected ? p.primary : p.divider,
-                    }}
-                  >
-                    {sw ? (
-                      <View style={{ flexDirection: "row", alignItems: "center" }}>
-                        {[sw.page, sw.primary, sw.accent].map((c, idx) => (
-                          <View
-                            key={`${c}-${idx}`}
-                            style={{
-                              width: 13,
-                              height: 13,
-                              borderRadius: 7,
-                              backgroundColor: c,
-                              borderWidth: 1,
-                              borderColor: p.divider,
-                              marginLeft: idx === 0 ? 0 : -3,
-                            }}
-                          />
-                        ))}
-                      </View>
-                    ) : null}
-                    <View style={{ flex: 1, minWidth: 0 }}>
-                      <Text numberOfLines={1} style={{ fontFamily: fonts.bodyBold, fontSize: 14, color: p.ink }}>
-                        {pack.nameZh}
-                      </Text>
-                      <Text numberOfLines={1} style={{ fontSize: 11.5, color: p.muted }}>
-                        {pack.name} · {source === "builtin" ? "内置" : source === "store" ? "商店" : "本地"} · v{pack.version}
-                      </Text>
-                    </View>
-                    {selected ? <MaterialCommunityIcons name="check" size={18} color={p.primary} /> : null}
-                  </Pressable>
-                );
-              })}
-            </ScrollView>
-          </Pressable>
-        </Pressable>
-      </Modal>
+            );
+          })}
+        </View>
+      </PocketSheet>
     </>
   );
 }

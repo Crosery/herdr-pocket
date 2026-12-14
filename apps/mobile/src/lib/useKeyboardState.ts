@@ -11,6 +11,7 @@ import {
   type ScaledSize,
 } from "react-native";
 import { sanitizeKeyboardCoordinates } from "./keyboardMetrics";
+import { shouldIgnoreForeignKeyboardEvent } from "./keyboardAvoidance";
 import { resolveKeyboardFrameTransition, resolveNextKeyboardShowSeq } from "./mobileKeyboardLayout";
 
 export interface KeyboardState {
@@ -174,6 +175,9 @@ export function bumpKeyboardShowSeq(): void {
 }
 
 function handleShowOrChange(e: KeyboardEvent, eventName: string) {
+  if (shouldIgnoreForeignKeyboardEvent(Platform.OS, e as KeyboardEvent & { isEventFromThisApp?: boolean })) {
+    return;
+  }
   const { width: winW, height: winH, screenHeight } = readWindowBounds();
   const parsed = sanitizeKeyboardCoordinates(e?.endCoordinates, winW, winH, Platform.OS, screenHeight);
   const visible = typeof Keyboard.isVisible === "function" ? Keyboard.isVisible() : undefined;
@@ -351,6 +355,7 @@ function ensureStarted() {
         ]
       : [
           Keyboard.addListener("keyboardDidShow", (e) => handleShowOrChange(e, "keyboardDidShow")),
+          Keyboard.addListener("keyboardDidChangeFrame", (e) => handleShowOrChange(e, "keyboardDidChangeFrame")),
           Keyboard.addListener("keyboardDidHide", (e) => handleHide(e, "keyboardDidHide")),
         ];
 

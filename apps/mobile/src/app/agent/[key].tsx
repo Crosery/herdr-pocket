@@ -35,18 +35,32 @@ type Tab = "chat" | "terminal" | "files" | "subs" | "info";
 /** Finished turns already reported as looked at (agent key + turn), so each is sent once. */
 const seenSent = new Set<string>();
 
+function countSwitcherAgents(agentsByHost: Record<string, Agent[]>, currentKey: string): number {
+  let n = 0;
+  for (const hostId in agentsByHost) {
+    const list = agentsByHost[hostId];
+    if (!list) continue;
+    for (let i = 0; i < list.length; i++) {
+      const a = list[i]!;
+      if (!a.isShell || a.key === currentKey) n += 1;
+    }
+  }
+  return n;
+}
+
 function DeviceLine({ agent }: { agent: Agent }) {
   const p = usePalette();
   const device = useLive((s) => s.devices[agent.deviceId]);
   const online = device?.online ?? false;
-  const workingColor = statusColors("working", p).fg;
   return (
     <View accessibilityLabel={`所在电脑 ${device?.name ?? agent.deviceId}，${online ? "在线" : "离线"}`} style={{ flexDirection: "row", alignItems: "center", gap: 5, minWidth: 0 }}>
-      <CuteIcon name="laptop" size={15} color={p.muted} strokeWidth={2.4} />
+      <CuteIcon name="laptop" size={14} color={p.muted} strokeWidth={2.2} />
       <Text numberOfLines={1} style={{ flexShrink: 1, minWidth: 0, color: p.ink, fontFamily: fonts.bodySemi, fontSize: 13 }}>
         {device?.name ?? agent.deviceId}
       </Text>
-      <View style={{ width: 7, height: 7, borderRadius: 4, flexShrink: 0, backgroundColor: online ? workingColor : p.faint }} />
+      {!online ? (
+        <Text style={{ flexShrink: 0, color: p.faint, fontFamily: fonts.bodySemi, fontSize: 11 }}>离线</Text>
+      ) : null}
     </View>
   );
 }
@@ -143,8 +157,9 @@ function MainDetail({ agent, initialTab }: { agent: Agent; initialTab?: Tab }) {
   const insets = useSafeAreaInsets();
   const headerHeight = useHeaderHeight();
   const mobileUiV3 = useSettings((s) => s.mobileUiV3);
-  const agentsByHost = useLive((s) => s.agents);
-  const devices = useLive((s) => s.devices);
+  // Narrow primitive selectors so unrelated agent heartbeats NEVER re-render MainDetail/ChatView/Composer.
+  const v3HostName = useLive((s) => s.devices[agent.deviceId]?.name ?? agent.deviceId);
+  const switcherCount = useLive((s) => (mobileUiV3 ? countSwitcherAgents(s.agents, agent.key) : 0));
   const chatAllowed = canUseMobileChatUi(agent as Agent & { exitedToShell?: boolean });
   const [tab, setTab] = useState<Tab>(
     !chatAllowed ? (initialTab && initialTab !== "chat" ? initialTab : "terminal") : (initialTab ?? "chat"),
@@ -191,10 +206,6 @@ function MainDetail({ agent, initialTab }: { agent: Agent; initialTab?: Tab }) {
   const todoCount = runtimeSnap?.todoList?.items?.length ?? 0;
   const runtimeTotal = ports.length + subs + procCount + todoCount;
   const showRuntimeTab = runtimeTotal > 0;
-  const switcherAgents = useMemo(() => {
-    const list = allAgents(agentsByHost).filter((a) => !a.isShell || a.key === agent.key);
-    return list.sort((a, b) => Number(b.key === agent.key) - Number(a.key === agent.key) || (b.updatedAt ?? 0) - (a.updatedAt ?? 0));
-  }, [agentsByHost, agent.key]);
 
   // Opening a finished agent is looking at it: herdr stops counting it as "已完成", on the desktop too.
   useEffect(() => {
@@ -212,10 +223,8 @@ function MainDetail({ agent, initialTab }: { agent: Agent; initialTab?: Tab }) {
   }, [agent.key, agent.deviceId, agent.status, agent.turn]);
 
   const meta = [agent.where, money(agent.costUsd)].filter(Boolean).join(" · ");
-  const v3HostName = devices[agent.deviceId]?.name ?? agent.deviceId;
   const v3WorkspaceLabel = agent.where || basename(agent.cwd) || "";
   const v3Subtitle = [v3HostName, v3WorkspaceLabel].filter(Boolean).join(" · ");
-  const good = statusColors("working", p);
   // Four or five tabs stay compact without icons so every label fits cleanly on a phone.
   const buttons: { value: Tab; label: string }[] = [
     ...(chatAllowed ? [{ value: "chat" as const, label: "对话" }] : []),
@@ -337,7 +346,7 @@ function MainDetail({ agent, initialTab }: { agent: Agent; initialTab?: Tab }) {
             </Pressable>
             <Pressable
               accessibilityRole="button"
-              accessibilityLabel={`切换 Agent（共 ${switcherAgents.length} 个）`}
+              accessibilityLabel={`切换 Agent（共 ${switcherCount} 个）`}
               onPress={() => setV3SwitcherOpen(true)}
               style={({ pressed }) => ({
                 height: 36,
@@ -354,7 +363,7 @@ function MainDetail({ agent, initialTab }: { agent: Agent; initialTab?: Tab }) {
             >
               <MaterialCommunityIcons name="layers-outline" size={15} color={p.muted} />
               <Text style={{ fontFamily: fonts.monoBold, fontSize: 12.5, color: p.ink, lineHeight: 16 }}>
-                {switcherAgents.length}
+                {switcherCount}
               </Text>
             </Pressable>
           </View>
@@ -416,15 +425,17 @@ function MainDetail({ agent, initialTab }: { agent: Agent; initialTab?: Tab }) {
                       flexDirection: "row",
                       alignItems: "center",
                       gap: 3,
-                      backgroundColor: good.bg,
+                      backgroundColor: p.surface2,
+                      borderWidth: 1,
+                      borderColor: p.divider,
                       borderRadius: radius.pill,
                       paddingHorizontal: 7,
                       paddingVertical: 3,
                       opacity: pressed ? 0.7 : 1,
                     })}
                   >
-                    <MaterialCommunityIcons name="access-point" size={12} color={good.fg} />
-                    <Text style={{ color: good.fg, fontFamily: fonts.monoBold, fontSize: 11.5 }}>
+                    <MaterialCommunityIcons name="access-point" size={12} color={p.muted} />
+                    <Text style={{ color: p.ink, fontFamily: fonts.monoBold, fontSize: 11.5 }}>
                       :{ports[0]?.port}
                       {ports.length > 1 ? ` +${ports.length - 1}` : ""}
                     </Text>
@@ -505,88 +516,121 @@ function MainDetail({ agent, initialTab }: { agent: Agent; initialTab?: Tab }) {
           />
         ) : null}
       </PocketKeyboardAvoidingView>
-      <PocketActionSheet
-        visible={v3MenuOpen}
-        onDismiss={() => setV3MenuOpen(false)}
-        title={agentTitle(agent)}
-        sub={v3Subtitle || undefined}
-        actions={v3MenuActions}
-      />
-      <PocketSheet
-        visible={v3SwitcherOpen}
-        onDismiss={() => setV3SwitcherOpen(false)}
-        title={`切换会话 (${switcherAgents.length})`}
-        sub="点按快速切到其他运行中的 Agent"
-        scroll={false}
-      >
-        <ScrollView style={{ maxHeight: 420 }} contentContainerStyle={{ padding: space.md, gap: space.xs }}>
-          {switcherAgents.map((a) => {
-            const active = a.key === agent.key;
-            const st = statusColors(effectiveAgentStatus(a), p);
-            const hostName = devices[a.deviceId]?.name ?? a.deviceId;
-            return (
-              <Pressable
-                key={a.key}
-                accessibilityRole="button"
-                accessibilityState={{ selected: active }}
-                onPress={() => {
-                  setV3SwitcherOpen(false);
-                  if (!active) router.replace({ pathname: "/agent/[key]", params: { key: encodeURIComponent(a.key) } });
-                }}
-                style={({ pressed }) => ({
-                  flexDirection: "row",
-                  alignItems: "center",
-                  gap: 10,
-                  paddingHorizontal: 12,
-                  paddingVertical: 10,
-                  borderRadius: radius.md,
-                  backgroundColor: active ? p.accentContainer : pressed ? p.surface3 : p.surface,
-                  borderWidth: 1,
-                  borderColor: active ? p.primary : p.divider,
-                })}
-              >
-                <HarnessAvatar harness={a.harness} isShell={a.isShell} size={26} />
-                <View style={{ flex: 1, minWidth: 0, gap: 2 }}>
-                  <Text numberOfLines={1} style={{ fontFamily: active ? fonts.bodyBold : fonts.bodySemi, fontSize: 14, color: active ? p.accentText : p.ink }}>
-                    {agentTitle(a)}
-                  </Text>
-                  <Text numberOfLines={1} style={{ fontSize: 11.5, color: p.muted }}>
-                    {[hostName, a.where || basename(a.cwd)].filter(Boolean).join(" · ")}
-                  </Text>
-                </View>
-                <View style={{ width: 8, height: 8, borderRadius: 4, backgroundColor: st.fg }} />
-              </Pressable>
-            );
-          })}
-        </ScrollView>
-      </PocketSheet>
-      <MobilePortalModal
-        visible={portalOpen}
-        agent={agent}
-        items={portalItems}
-        initialItem={portalFocus}
-        onDismiss={() => setPortalOpen(false)}
-        onChanged={refreshPortals}
-      />
-      <MobileFileViewerModal
-        visible={fileTarget !== null}
-        agent={agent}
-        target={fileTarget}
-        siblingImages={fileGallery}
-        onSelectTarget={setFileTarget}
-        onDismiss={() => {
-          setFileTarget(null);
-          setFileGallery([]);
-        }}
-        onOpenFolder={(dirPath) => {
-          setFileTarget(null);
-          setFileGallery([]);
-          setJumpDir((prev) => ({ path: dirPath, seq: (prev?.seq ?? 0) + 1 }));
-          setFilesVisited(true);
-          setTab("files");
-        }}
-      />
+      {v3MenuOpen ? (
+        <PocketActionSheet
+          visible
+          onDismiss={() => setV3MenuOpen(false)}
+          title={agentTitle(agent)}
+          sub={v3Subtitle || undefined}
+          actions={v3MenuActions}
+        />
+      ) : null}
+      {v3SwitcherOpen ? (
+        <V3SessionSwitcherSheet
+          currentAgentKey={agent.key}
+          onDismiss={() => setV3SwitcherOpen(false)}
+        />
+      ) : null}
+      {portalOpen ? (
+        <MobilePortalModal
+          visible
+          agent={agent}
+          items={portalItems}
+          initialItem={portalFocus}
+          onDismiss={() => setPortalOpen(false)}
+          onChanged={refreshPortals}
+        />
+      ) : null}
+      {fileTarget !== null ? (
+        <MobileFileViewerModal
+          visible
+          agent={agent}
+          target={fileTarget}
+          siblingImages={fileGallery}
+          onSelectTarget={setFileTarget}
+          onDismiss={() => {
+            setFileTarget(null);
+            setFileGallery([]);
+          }}
+          onOpenFolder={(dirPath) => {
+            setFileTarget(null);
+            setFileGallery([]);
+            setJumpDir((prev) => ({ path: dirPath, seq: (prev?.seq ?? 0) + 1 }));
+            setFilesVisited(true);
+            setTab("files");
+          }}
+        />
+      ) : null}
     </PageBackground>
+  );
+}
+
+/** Mounted ONLY while the V3 session switcher sheet is open, isolating `useLive.agents` from MainDetail. */
+function V3SessionSwitcherSheet({
+  currentAgentKey,
+  onDismiss,
+}: {
+  currentAgentKey: string;
+  onDismiss: () => void;
+}) {
+  const p = usePalette();
+  const agentsByHost = useLive((s) => s.agents);
+  const devices = useLive((s) => s.devices);
+  const switcherAgents = useMemo(() => {
+    const list = allAgents(agentsByHost).filter((a) => !a.isShell || a.key === currentAgentKey);
+    return list.sort((a, b) => Number(b.key === currentAgentKey) - Number(a.key === currentAgentKey) || (b.updatedAt ?? 0) - (a.updatedAt ?? 0));
+  }, [agentsByHost, currentAgentKey]);
+
+  return (
+    <PocketSheet
+      visible
+      onDismiss={onDismiss}
+      title={`切换会话 (${switcherAgents.length})`}
+      sub="点按快速切到其他运行中的 Agent"
+      scroll={false}
+    >
+      <ScrollView style={{ maxHeight: 420 }} contentContainerStyle={{ padding: space.md, gap: space.xs }}>
+        {switcherAgents.map((a) => {
+          const active = a.key === currentAgentKey;
+          const eff = effectiveAgentStatus(a);
+          const dotColor = eff === "blocked" ? p.almaDotBlocked : eff === "working" ? p.almaDotWorking : p.faint;
+          const hostName = devices[a.deviceId]?.name ?? a.deviceId;
+          return (
+            <Pressable
+              key={a.key}
+              accessibilityRole="button"
+              accessibilityState={{ selected: active }}
+              onPress={() => {
+                onDismiss();
+                if (!active) router.replace({ pathname: "/agent/[key]", params: { key: encodeURIComponent(a.key) } });
+              }}
+              style={({ pressed }) => ({
+                flexDirection: "row",
+                alignItems: "center",
+                gap: 10,
+                paddingHorizontal: 12,
+                paddingVertical: 10,
+                borderRadius: radius.md,
+                backgroundColor: active ? p.accentContainer : pressed ? p.surface3 : p.surface,
+                borderWidth: 1,
+                borderColor: active ? p.primary : p.divider,
+              })}
+            >
+              <HarnessAvatar harness={a.harness} isShell={a.isShell} size={26} />
+              <View style={{ flex: 1, minWidth: 0, gap: 2 }}>
+                <Text numberOfLines={1} style={{ fontFamily: active ? fonts.bodyBold : fonts.bodySemi, fontSize: 14, color: active ? p.accentText : p.ink }}>
+                  {agentTitle(a)}
+                </Text>
+                <Text numberOfLines={1} style={{ fontSize: 11.5, color: p.muted }}>
+                  {[hostName, a.where || basename(a.cwd)].filter(Boolean).join(" · ")}
+                </Text>
+              </View>
+              <View style={{ width: 8, height: 8, borderRadius: 4, backgroundColor: dotColor }} />
+            </Pressable>
+          );
+        })}
+      </ScrollView>
+    </PocketSheet>
   );
 }
 
@@ -625,7 +669,10 @@ function SubDetail({ agent, sub, trail }: { agent: Agent; sub: string; trail: Cr
   const me = siblings.data?.sessions.find((s) => s.key === sub);
   const title = trail[trail.length - 1]?.t ?? me?.title ?? "子 agent";
   const kids = me?.children ?? 0;
-  const c = statusColors(me?.status === "working" ? "working" : "idle", p);
+  const subWorking = me?.status === "working";
+  const subIdleColors = statusColors("idle", p);
+  const subStatusBg = subWorking ? p.surface3 : subIdleColors.bg;
+  const subStatusFg = subWorking ? p.ink : subIdleColors.fg;
   const meta = [me?.model, money(me?.costUsd), me ? relTime(me.statusSince ?? me.updatedAt) : null].filter(Boolean).join(" · ");
   const target = useMemo(
     () =>
@@ -708,9 +755,22 @@ function SubDetail({ agent, sub, trail }: { agent: Agent; sub: string; trail: Cr
               ) : null}
             </View>
             {me ? (
-              <View style={{ flexShrink: 0, flexDirection: "row", alignItems: "center", gap: 5, backgroundColor: c.bg, borderRadius: radius.pill, paddingHorizontal: 10, paddingVertical: 4 }}>
-                <View style={{ width: 7, height: 7, borderRadius: 4, backgroundColor: c.fg }} />
-                <Text style={{ color: c.fg, fontFamily: fonts.bodyBold, fontSize: 13 }}>{SUB_STATUS[me.status]}</Text>
+              <View
+                style={{
+                  flexShrink: 0,
+                  flexDirection: "row",
+                  alignItems: "center",
+                  gap: 5,
+                  backgroundColor: subStatusBg,
+                  borderWidth: 1,
+                  borderColor: p.divider,
+                  borderRadius: radius.pill,
+                  paddingHorizontal: 10,
+                  paddingVertical: 4,
+                }}
+              >
+                <View style={{ width: 6, height: 6, borderRadius: 3, backgroundColor: subStatusFg }} />
+                <Text style={{ color: subStatusFg, fontFamily: fonts.bodyBold, fontSize: 12.5 }}>{SUB_STATUS[me.status]}</Text>
               </View>
             ) : null}
           </View>
@@ -797,7 +857,7 @@ function SubDetail({ agent, sub, trail }: { agent: Agent; sub: string; trail: Cr
                 borderColor: target.kind === "swarm_worker" ? p.primary : p.divider,
               }}
             >
-              <View style={{ width: 6, height: 6, borderRadius: 3, backgroundColor: c.fg }} />
+              <View style={{ width: 6, height: 6, borderRadius: 3, backgroundColor: subStatusFg }} />
               <Text numberOfLines={1} style={{ flex: 1, minWidth: 0, fontSize: 11.5, fontFamily: fonts.bodySemi, color: target.kind === "swarm_worker" ? p.accentText : p.ink }}>
                 {target.pillLabel}
               </Text>

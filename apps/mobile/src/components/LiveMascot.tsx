@@ -4,7 +4,7 @@
  * agents are doing. A long press opens the assistant.
  */
 import { useEffect, useRef, useState } from "react";
-import { Image, Pressable, View } from "react-native";
+import { AccessibilityInfo, AppState, Image, Pressable, View } from "react-native";
 import { Text } from "react-native-paper";
 import * as Haptics from "expo-haptics";
 import Animated, { cancelAnimation, Easing, FadeIn, FadeOut, useAnimatedStyle, useSharedValue, withRepeat, withSequence, withSpring, withTiming } from "react-native-reanimated";
@@ -37,15 +37,34 @@ export function LiveMascot({ counts, mood, size = 64, onLongPress }: { counts: M
   const [say, setSay] = useState<string | null>(null);
   const [happy, setHappy] = useState(false);
   const [taps, setTaps] = useState(0);
+  const [appActive, setAppActive] = useState(() => AppState.currentState === "active");
+  const [reducedMotion, setReducedMotion] = useState(false);
   const timer = useRef<ReturnType<typeof setTimeout> | null>(null);
 
   useEffect(() => {
-    // Start each loop from rest: the tab pauses this while hidden, and a reversed repeat swings
-    // between where it starts and 1, so resuming near 1 would leave the mascot all but still.
+    const sub = AppState.addEventListener("change", (next) => setAppActive(next === "active"));
+    let mounted = true;
+    AccessibilityInfo.isReduceMotionEnabled()
+      .then((v) => {
+        if (mounted) setReducedMotion(Boolean(v));
+      })
+      .catch(() => undefined);
+    const rmSub = AccessibilityInfo.addEventListener("reduceMotionChanged", (v) => setReducedMotion(Boolean(v)));
+    return () => {
+      mounted = false;
+      sub.remove();
+      rmSub.remove();
+    };
+  }, []);
+
+  const canAnimate = appActive && !reducedMotion;
+
+  useEffect(() => {
     breath.set(0);
+    if (!canAnimate || !happy) return () => cancelAnimation(breath);
     breath.set(withRepeat(withTiming(1, { duration: 1800, easing: Easing.inOut(Easing.sin) }), -1, true));
     return () => cancelAnimation(breath);
-  }, [breath]);
+  }, [breath, canAnimate, happy]);
   useEffect(() => () => {
     if (timer.current) clearTimeout(timer.current);
   }, []);
@@ -61,7 +80,9 @@ export function LiveMascot({ counts, mood, size = 64, onLongPress }: { counts: M
 
   function tap() {
     Haptics.selectionAsync().catch(() => undefined);
-    hop.set(withSequence(withTiming(1, { duration: 160, easing: Easing.out(Easing.quad) }), withSpring(0, { damping: 6, stiffness: 180 })));
+    if (canAnimate) {
+      hop.set(withSequence(withTiming(1, { duration: 160, easing: Easing.out(Easing.quad) }), withSpring(0, { damping: 6, stiffness: 180 })));
+    }
     const all = lines(counts);
     setSay(all[taps % all.length]!);
     setTaps((n) => n + 1);
@@ -84,11 +105,9 @@ export function LiveMascot({ counts, mood, size = 64, onLongPress }: { counts: M
         hitSlop={6}
       >
         <Animated.View style={body}>
-          {/* The moving sticker for the everyday moods; the still ones say something specific. */}
-          {happy ? (
+          {/* Static crisp sticker at rest (0% Android WebP jank); plays animated WebP on tap burst when active. */}
+          {happy && canAnimate ? (
             <Image key={`tap-${taps}`} source={MASCOT_ANIM.tap} resizeMode="contain" style={{ width: size, height: size }} accessibilityLabel="小羊开心地挥手" />
-          ) : mood === "hello" ? (
-            <Image source={MASCOT_ANIM.idle} resizeMode="contain" style={{ width: size, height: size }} accessibilityLabel="小羊" />
           ) : (
             <Mascot mood={mood} size={size} />
           )}

@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useMemo, useState, useSyncExternalStore } from "react";
-import { Pressable, RefreshControl, ScrollView, StyleSheet, TextInput, View } from "react-native";
+import { Pressable, RefreshControl, StyleSheet, View } from "react-native";
 import { Text } from "react-native-paper";
 import { useSafeAreaInsets } from "react-native-safe-area-context";
 import { useIsFocused, useLocalSearchParams, useNavigation, router } from "expo-router";
@@ -10,14 +10,14 @@ import { useQueryClient } from "@tanstack/react-query";
 import type { Agent, AgentStatus, Device } from "@herdr-pocket/protocol";
 import { AgentRow, ConnectionBanner, SpaceBadge } from "../../components/agents";
 import { EmptyState, HarnessAvatar, IconTile, PageBackground, PocketToast } from "../../components/ui";
-import { PocketActionSheet, PocketDialog, type SheetAction } from "../../components/pocket";
+import { PocketActionSheet, PocketDialog, PocketSearch, type SheetAction } from "../../components/pocket";
 import { CuteIcon } from "../../components/icons";
 import { Sidebar, useSidebar } from "../../components/Sidebar";
 import { AgentsHubV3 } from "../../components/AgentsHubV3";
 import { CreateAgentSheet, type CreateTarget } from "../../components/CreateAgentSheet";
-import { buildAlmaSpacePills, type AlmaSpaceDotTone } from "../../lib/almaMobile";
+import { buildAlmaSpacePills } from "../../lib/almaMobile";
 import { allAgents, useLive, useSettings } from "../../lib/store";
-import { agentSpace, agentTitle, canUseMobileChatUi, stableHash } from "../../lib/format";
+import { agentSpace, agentTitle, canUseMobileChatUi } from "../../lib/format";
 import { horizontalPad } from "../../lib/layoutMetrics";
 import { call, pingNow } from "../../lib/relay";
 import { usePalette } from "../../theme/theme";
@@ -27,9 +27,7 @@ import {
   fonts,
   radius,
   space,
-  spaceColors,
   statusColors,
-  type Palette,
 } from "../../theme/tokens";
 
 /** Every agent is in exactly one group; all are listed, and a group folds when its header is tapped. */
@@ -90,14 +88,7 @@ function useMinute(active: boolean): number {
   return useSyncExternalStore(active ? onMinute : noopSubscribe, minuteNow);
 }
 
-function spaceDotColor(name: string, tone: AlmaSpaceDotTone, p: Palette): string {
-  if (tone === "blocked") return p.almaDotBlocked;
-  if (tone === "working") return p.almaDotWorking;
-  if (tone === "done") return p.almaDotDone;
-  return spaceColors(name, p, stableHash).fg;
-}
-
-/** Tiny status counts for a space/host header: only non-zero counts, in crisp theme-derived tokens. */
+/** Tiny status counts for a space/host header: only non-zero counts, monochrome + amber/indigo accents (zero green). */
 function StatusDots({ counts }: { counts: Record<AgentStatus, number> }) {
   const p = usePalette();
   const shown = (["blocked", "working", "done"] as const).filter((s) => counts[s] > 0);
@@ -106,7 +97,8 @@ function StatusDots({ counts }: { counts: Record<AgentStatus, number> }) {
     <View style={{ flexDirection: "row", gap: 4 }}>
       {shown.map((s) => {
         const c = statusColors(s, p);
-        const dot = s === "blocked" ? p.almaDotBlocked : s === "working" ? p.almaDotWorking : p.almaDotDone;
+        const dot = s === "blocked" ? p.almaDotBlocked : s === "working" ? p.almaDotWorking : p.muted;
+        const textColor = s === "done" ? p.muted : s === "working" ? p.almaWorkingText : c.fg;
         return (
           <View
             key={s}
@@ -123,7 +115,7 @@ function StatusDots({ counts }: { counts: Record<AgentStatus, number> }) {
             }}
           >
             <View style={{ width: 6, height: 6, borderRadius: 3, backgroundColor: dot }} />
-            <Text style={{ color: c.fg, fontFamily: fonts.monoBold, fontSize: 11 }}>{counts[s]}</Text>
+            <Text style={{ color: textColor, fontFamily: fonts.monoBold, fontSize: 11 }}>{counts[s]}</Text>
           </View>
         );
       })}
@@ -173,6 +165,7 @@ function ClassicAgentsHub() {
 
   const [filter, setFilter] = useState<AgentStatus | null>(null);
   const [spaceFilter, setSpaceFilter] = useState<string | null>(null);
+  const [searching, setSearching] = useState(false);
   const [query, setQuery] = useState("");
   const [showShells, setShowShells] = useState(showShellsDefault);
   const [refreshing, setRefreshing] = useState(false);
@@ -434,7 +427,7 @@ function ClassicAgentsHub() {
             })}
           >
             <View style={{ flex: 1, minWidth: 0, flexDirection: "row", alignItems: "center", gap: 7, overflow: "hidden" }}>
-              <View style={{ width: 7, height: 7, borderRadius: 4, flexShrink: 0, backgroundColor: h.online ? p.almaDotDone : p.faint }} />
+              <View style={{ width: 7, height: 7, borderRadius: 4, flexShrink: 0, backgroundColor: h.online ? p.ink : p.faint }} />
               <Text numberOfLines={1} style={{ flexShrink: 1, minWidth: 0, fontFamily: fonts.bodyBold, fontSize: 14.5, color: p.ink }}>
                 {h.name}
               </Text>
@@ -600,7 +593,7 @@ function ClassicAgentsHub() {
         <ConnectionBanner />
       </View>
 
-      {/* Alma architectural monochrome header: clean scope title + subtle circular action controls */}
+      {/* Clean monochrome header: drawer trigger, non-duplicated title, top-right search + view + shells + create */}
       <View
         style={{
           flexDirection: "row",
@@ -609,30 +602,31 @@ function ClassicAgentsHub() {
           paddingLeft: padLeft,
           paddingRight: padRight,
           paddingTop: space.xs,
-          paddingBottom: space.sm,
+          paddingBottom: space.xs,
         }}
       >
         <IconTile icon="menu" tone="plain" size={36} iconSize={18} onPress={sidebar.show} a11y="打开侧栏：电脑和空间" />
-        <Pressable
-          accessibilityRole="button"
-          accessibilityLabel={`当前视图 ${scopeTitle}，点按切换电脑或空间`}
-          onPress={sidebar.show}
-          style={({ pressed }) => ({
-            flex: 1,
-            minWidth: 0,
-            flexDirection: "row",
-            alignItems: "center",
-            justifyContent: "center",
-            gap: 4,
-            opacity: pressed ? 0.65 : 1,
-          })}
-        >
+        <View style={{ flex: 1, minWidth: 0, flexDirection: "row", alignItems: "center", gap: 6 }}>
           <Text numberOfLines={1} style={{ flexShrink: 1, fontFamily: fonts.bodyBold, fontSize: 17, color: p.ink, letterSpacing: -0.2 }}>
             {scopeTitle}
           </Text>
-          <MaterialCommunityIcons name="chevron-down" size={16} color={p.muted} />
-        </Pressable>
+          <Text style={{ fontFamily: fonts.mono, fontSize: 12, color: p.faint }}>{onHost.length}</Text>
+        </View>
         <View style={{ flexDirection: "row", alignItems: "center", gap: 6, flexShrink: 0 }}>
+          <IconTile
+            icon="search"
+            tone="plain"
+            size={36}
+            iconSize={17}
+            active={searching || Boolean(query)}
+            onPress={() => {
+              setSearching((v) => {
+                if (v) setQuery("");
+                return !v;
+              });
+            }}
+            a11y={searching ? "收起搜索" : "搜索 Agent 或空间"}
+          />
           <Pressable
             accessibilityRole="button"
             accessibilityLabel={grouping === "status" ? "切换为按空间分组" : "切换为按状态分组"}
@@ -685,43 +679,80 @@ function ClassicAgentsHub() {
         </View>
       </View>
 
-      {/* Alma horizontal space filter pill strip: solid charcoal [全部] + subtle space pills with semantic dots */}
-      <View style={{ paddingBottom: space.xs }}>
-        <ScrollView
-          horizontal
-          showsHorizontalScrollIndicator={false}
-          contentContainerStyle={{
+      {/* Top-anchored expandable search bar (never occluded by keyboard) */}
+      {searching ? (
+        <View
+          style={{
             paddingLeft: padLeft,
             paddingRight: padRight,
+            paddingTop: 2,
+            paddingBottom: space.xs,
             flexDirection: "row",
             alignItems: "center",
-            gap: 7,
+            gap: space.xs,
           }}
         >
+          <PocketSearch
+            autoFocus
+            value={query}
+            onChangeText={setQuery}
+            placeholder="搜索 Agent 或空间..."
+            style={{ flex: 1, minHeight: 40 }}
+          />
           <Pressable
             accessibilityRole="button"
-            accessibilityState={{ selected: allSelected }}
-            accessibilityLabel="全部 Agent"
+            accessibilityLabel="取消搜索"
             onPress={() => {
-              setSpaceFilter(null);
-              setFilter(null);
+              setQuery("");
+              setSearching(false);
             }}
+            hitSlop={6}
             style={({ pressed }) => ({
-              height: 32,
-              paddingHorizontal: 14,
-              borderRadius: radius.pill,
-              alignItems: "center",
+              paddingHorizontal: 8,
+              minHeight: 36,
               justifyContent: "center",
-              backgroundColor: allSelected ? p.primary : pressed ? p.surface3 : p.surface2,
-              borderWidth: allSelected ? 0 : StyleSheet.hairlineWidth,
-              borderColor: p.divider,
+              opacity: pressed ? 0.6 : 1,
             })}
           >
-            <Text style={{ fontFamily: fonts.bodySemi, fontSize: 13, color: allSelected ? p.onPrimary : p.ink }}>
-              全部
-            </Text>
+            <Text style={{ fontFamily: fonts.bodySemi, fontSize: 13.5, color: p.muted }}>取消</Text>
           </Pressable>
+        </View>
+      ) : null}
 
+      {/* Compact active filter context strip (only shown when attention-needed or sidebar space filter is active) */}
+      {(activeSpace || counts.blocked > 0 || filter) ? (
+        <View
+          style={{
+            flexDirection: "row",
+            flexWrap: "wrap",
+            alignItems: "center",
+            gap: 6,
+            paddingLeft: padLeft,
+            paddingRight: padRight,
+            paddingBottom: space.xs,
+          }}
+        >
+          {activeSpace ? (
+            <Pressable
+              accessibilityRole="button"
+              accessibilityLabel={`清除空间筛选 ${activeSpace}`}
+              onPress={() => setSpaceFilter(null)}
+              style={({ pressed }) => ({
+                height: 28,
+                paddingHorizontal: 10,
+                borderRadius: radius.pill,
+                flexDirection: "row",
+                alignItems: "center",
+                gap: 5,
+                backgroundColor: pressed ? p.surface3 : p.primary,
+              })}
+            >
+              <Text numberOfLines={1} style={{ maxWidth: 160, fontFamily: fonts.bodySemi, fontSize: 12, color: p.onPrimary }}>
+                空间 · {activeSpace}
+              </Text>
+              <MaterialCommunityIcons name="close" size={13} color={p.onPrimary} />
+            </Pressable>
+          ) : null}
           {counts.blocked > 0 ? (
             <Pressable
               accessibilityRole="button"
@@ -729,55 +760,44 @@ function ClassicAgentsHub() {
               accessibilityLabel={`需要你 ${counts.blocked} 个`}
               onPress={() => setFilter((cur) => (cur === "blocked" ? null : "blocked"))}
               style={({ pressed }) => ({
-                height: 32,
-                paddingHorizontal: 12,
+                height: 28,
+                paddingHorizontal: 10,
                 borderRadius: radius.pill,
                 flexDirection: "row",
                 alignItems: "center",
-                gap: 6,
+                gap: 5,
                 backgroundColor: filter === "blocked" ? p.primary : pressed ? p.surface3 : p.surface2,
                 borderWidth: filter === "blocked" ? 0 : StyleSheet.hairlineWidth,
                 borderColor: p.divider,
               })}
             >
               <View style={{ width: 6, height: 6, borderRadius: 3, backgroundColor: p.almaDotBlocked }} />
-              <Text style={{ fontFamily: fonts.bodySemi, fontSize: 13, color: filter === "blocked" ? p.onPrimary : p.ink }}>
+              <Text style={{ fontFamily: fonts.bodySemi, fontSize: 12, color: filter === "blocked" ? p.onPrimary : p.ink }}>
                 需要你 {counts.blocked}
               </Text>
             </Pressable>
           ) : null}
-
-          {spacePills.map((sp) => {
-            const on = activeSpace === sp.name;
-            const dot = spaceDotColor(sp.name, sp.tone, p);
-            return (
-              <Pressable
-                key={sp.name}
-                accessibilityRole="button"
-                accessibilityState={{ selected: on }}
-                accessibilityLabel={`空间 ${sp.name}，${sp.count} 个 Agent`}
-                onPress={() => setSpaceFilter((cur) => (cur === sp.name ? null : sp.name))}
-                style={({ pressed }) => ({
-                  height: 32,
-                  paddingHorizontal: 12,
-                  borderRadius: radius.pill,
-                  flexDirection: "row",
-                  alignItems: "center",
-                  gap: 6,
-                  backgroundColor: on ? p.primary : pressed ? p.surface3 : p.surface2,
-                  borderWidth: on ? 0 : StyleSheet.hairlineWidth,
-                  borderColor: p.divider,
-                })}
-              >
-                <View style={{ width: 6, height: 6, borderRadius: 3, backgroundColor: dot }} />
-                <Text numberOfLines={1} style={{ maxWidth: 132, fontFamily: fonts.bodySemi, fontSize: 13, color: on ? p.onPrimary : p.ink }}>
-                  {sp.name}
-                </Text>
-              </Pressable>
-            );
-          })}
-        </ScrollView>
-      </View>
+          {!allSelected && filter && filter !== "blocked" ? (
+            <Pressable
+              accessibilityRole="button"
+              onPress={() => setFilter(null)}
+              style={({ pressed }) => ({
+                height: 28,
+                paddingHorizontal: 10,
+                borderRadius: radius.pill,
+                flexDirection: "row",
+                alignItems: "center",
+                gap: 4,
+                backgroundColor: pressed ? p.surface3 : p.surface2,
+                borderWidth: StyleSheet.hairlineWidth,
+                borderColor: p.divider,
+              })}
+            >
+              <Text style={{ fontFamily: fonts.bodySemi, fontSize: 12, color: p.muted }}>显示全部</Text>
+            </Pressable>
+          ) : null}
+        </View>
+      ) : null}
 
       <FlashList
         data={rows}
@@ -791,68 +811,6 @@ function ClassicAgentsHub() {
         refreshControl={<RefreshControl refreshing={refreshing} onRefresh={onRefresh} colors={[p.primary]} />}
         keyboardShouldPersistTaps="handled"
       />
-
-      {/* Alma clean docked pill search bar (normal flow below list — zero overlap, zero layout jump) */}
-      <View
-        style={{
-          paddingLeft: padLeft,
-          paddingRight: padRight,
-          paddingTop: space.xs,
-          paddingBottom: space.sm,
-          backgroundColor: p.page,
-        }}
-      >
-        <View
-          style={{
-            flexDirection: "row",
-            alignItems: "center",
-            gap: 8,
-            height: 40,
-            paddingLeft: 13,
-            paddingRight: query ? 6 : 13,
-            borderRadius: radius.pill,
-            backgroundColor: p.surface2,
-            borderWidth: 1,
-            borderColor: p.divider,
-          }}
-        >
-          <MaterialCommunityIcons name="magnify" size={18} color={p.faint} />
-          <TextInput
-            value={query}
-            onChangeText={setQuery}
-            placeholder="搜索 Agent 或空间..."
-            placeholderTextColor={p.faint}
-            returnKeyType="search"
-            accessibilityLabel="搜索 Agent 或空间"
-            style={{
-              flex: 1,
-              minWidth: 0,
-              fontFamily: fonts.body,
-              fontSize: 14,
-              color: p.ink,
-              paddingVertical: 0,
-            }}
-          />
-          {query ? (
-            <Pressable
-              accessibilityRole="button"
-              accessibilityLabel="清除搜索"
-              onPress={() => setQuery("")}
-              hitSlop={8}
-              style={({ pressed }) => ({
-                width: 28,
-                height: 28,
-                borderRadius: 14,
-                alignItems: "center",
-                justifyContent: "center",
-                backgroundColor: pressed ? p.surface3 : "transparent",
-              })}
-            >
-              <MaterialCommunityIcons name="close-circle" size={16} color={p.faint} />
-            </Pressable>
-          ) : null}
-        </View>
-      </View>
 
       <Sidebar
         s={sidebar}
@@ -922,15 +880,17 @@ function ClassicAgentsHub() {
           },
         ]}
       />
-      <PocketActionSheet
-        visible={!!menu}
-        onDismiss={() => setMenu(null)}
-        title={menu ? agentTitle(menu) : ""}
-        sub={menu ? [menuSpace, devices[menu.deviceId]?.name, menuOnline ? agentStatusLabel(menu) : "电脑离线"].filter(Boolean).join(" · ") : undefined}
-        lead={menu ? <HarnessAvatar harness={menu.harness} isShell={menu.isShell} size={40} /> : undefined}
-        actions={menuActions}
-      />
-      <CreateAgentSheet visible={!!create} onDismiss={() => setCreate(null)} target={create ?? {}} hosts={hosts} />
+      {menu ? (
+        <PocketActionSheet
+          visible
+          onDismiss={() => setMenu(null)}
+          title={agentTitle(menu)}
+          sub={[menuSpace, devices[menu.deviceId]?.name, menuOnline ? agentStatusLabel(menu) : "电脑离线"].filter(Boolean).join(" · ")}
+          lead={<HarnessAvatar harness={menu.harness} isShell={menu.isShell} size={40} />}
+          actions={menuActions}
+        />
+      ) : null}
+      {create ? <CreateAgentSheet visible onDismiss={() => setCreate(null)} target={create} hosts={hosts} /> : null}
       <PocketToast visible={!!toast} message={toast} onDismiss={() => setToast(null)} bottom={space.lg} />
     </PageBackground>
   );

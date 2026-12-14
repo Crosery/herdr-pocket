@@ -27,6 +27,7 @@ import {
   type Agent,
   type ConvEvent,
 } from "@herdr-pocket/protocol";
+import { fitPersistenceBudget } from "./persistenceBudget.ts";
 import type { Attachment } from "./attach";
 import { markMobilePendingDelivery } from "./mobileChatDedup";
 import { forgetAllForAgent, sendOut, useCapturedCommands, type SendResult } from "./outbox";
@@ -87,7 +88,6 @@ interface MobileQueueState {
 
 const DRAIN_COOLDOWN_MS = 2500;
 const STEER_SETTLE_MS = 180;
-const QUEUE_PERSIST_MAX_CHARS = 1_500_000;
 
 let idSeq = 0;
 const nextId = () => `mq-${Date.now()}-${++idSeq}`;
@@ -115,45 +115,12 @@ function compactMobileQueue(byAgent: Record<string, MobileQueuedPrompt[]>): Reco
     }
     if (cleanList.length) out[agentKey] = cleanList;
   }
-  if (JSON.stringify({ byAgent: out }).length <= QUEUE_PERSIST_MAX_CHARS) {
-    return out;
-  }
-  // Convert oversized picture payloads gracefully so queued prompts still survive restarts.
-  const withPics: Array<{ item: MobileQueuedPrompt }> = [];
-  for (const list of Object.values(out)) {
-    for (const item of list) {
-      if (item.pictures.length) withPics.push({ item });
-    }
-  }
-  withPics.sort((a, b) => a.item.createdAt - b.item.createdAt);
-  for (const { item } of withPics) {
+  return fitPersistenceBudget(out, item => item.createdAt, item => {
     item.pictures = [];
     if (!item.text) {
       item.text = "（原附带图片体积过大未持久化，请补充后发送）";
     }
-    if (JSON.stringify({ byAgent: out }).length <= QUEUE_PERSIST_MAX_CHARS) {
-      return out;
-    }
-  }
-  const keys = Object.keys(out);
-  while (JSON.stringify({ byAgent: out }).length > QUEUE_PERSIST_MAX_CHARS && keys.length) {
-    let oldestKey: string | null = null;
-    let oldestAt = Infinity;
-    for (const k of keys) {
-      const head = out[k]?.[0];
-      if (head && head.createdAt < oldestAt) {
-        oldestAt = head.createdAt;
-        oldestKey = k;
-      }
-    }
-    if (!oldestKey) break;
-    out[oldestKey]!.shift();
-    if (!out[oldestKey]!.length) {
-      delete out[oldestKey];
-      keys.splice(keys.indexOf(oldestKey), 1);
-    }
-  }
-  return out;
+  });
 }
 
 export function sanitizeMobileQueueByAgent(raw: unknown): Record<string, MobileQueuedPrompt[]> {

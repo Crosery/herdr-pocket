@@ -276,9 +276,9 @@ export function resolveMobileAgentStatusStyle(
     case "done":
       return {
         tone: "done",
-        dot: p.mint,
-        fg: readableOnBg(p.mint, p.mintContainer),
-        bg: p.mintContainer,
+        dot: p.muted,
+        fg: readableOnBg(p.muted, p.idleContainer),
+        bg: p.idleContainer,
         border: p.divider,
       };
     case "offline":

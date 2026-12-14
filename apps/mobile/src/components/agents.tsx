@@ -114,7 +114,6 @@ export const AgentRow = memo(function AgentRow({ agent, offline, deviceName, pla
     .filter(Boolean)
     .join(" · ");
   const effStatus = effectiveAgentStatus(agent);
-  const workingColors = statusColors("working", p);
   const title = agentTitle(agent);
   const statusText = effStatus === "blocked" && !agent.errored ? "等你处理" : agentStatusLabel(agent);
   const hasBadges = Boolean(agent.listeningPorts?.length || agent.subagents || (!offline && agent.queued));
@@ -180,7 +179,7 @@ export const AgentRow = memo(function AgentRow({ agent, offline, deviceName, pla
                   paddingVertical: 2,
                 }}
               >
-                <MaterialCommunityIcons name="access-point" size={11} color={workingColors.fg} />
+                <MaterialCommunityIcons name="access-point" size={11} color={p.muted} />
                 <Text numberOfLines={1} style={{ flexShrink: 1, color: p.muted, fontFamily: fonts.monoBold, fontSize: 10.5 }}>
                   :{agent.listeningPorts[0]?.port}
                   {agent.listeningPorts.length > 1 ? ` +${agent.listeningPorts.length - 1}` : ""}

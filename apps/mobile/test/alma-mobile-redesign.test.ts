@@ -383,7 +383,7 @@ test("500-trial seeded PBT: summarizeTodayDigest partitions every non-shell agen
 // 4. Structural Guardrails on Redesigned Alma Screens
 // ---------------------------------------------------------------------------
 
-test("Alma redesigned screens wire centered XiaoyangMonoAvatar, 对话|今日|例行 switcher, hairline Agents list, space pills, and contain ZERO emojis or legacy pink chrome", () => {
+test("Alma redesigned screens wire MobileLivingCompanion, 对话|今日|日历 switcher, hairline Agents list, top-anchored search, and contain ZERO emojis or legacy pink chrome", () => {
   const indexSrc = readMobileText("src/app/(tabs)/index.tsx");
   const agentsTabSrc = readMobileText("src/app/(tabs)/agents.tsx");
   const agentsCompSrc = readMobileText("src/components/agents.tsx");
@@ -395,24 +395,23 @@ test("Alma redesigned screens wire centered XiaoyangMonoAvatar, 对话|今日|�
   assert.match(mascotSrc, /export const XiaoyangMonoAvatar\b/);
   assert.match(mascotSrc, /assets\/brand\/xiaoyang-mono\.png/);
 
-  // 2. Centered header + 3-segment switcher (对话 | 今日 | 例行) in index.tsx
+  // 2. Editorial header + 3-segment switcher (对话 | 今日 | 日历) in index.tsx
   assert.deepEqual(
     almaMod.ASSISTANT_SEGMENTS.map((s) => s.label),
-    ["对话", "今日", "例行"],
+    ["对话", "今日", "日历"],
   );
-  assert.match(indexSrc, /<XiaoyangMonoAvatar\b/);
+  assert.match(indexSrc, /<MobileLivingCompanion\b/);
   assert.match(indexSrc, /ASSISTANT_SEGMENTS/);
   assert.match(indexSrc, /function AlmaTodayView\b/);
-  assert.match(indexSrc, /function AlmaRoutinesView\b/);
+  assert.match(indexSrc, /<MobileCalendarTab\b/);
   assert.match(indexSrc, /<RemindersSheet\b/);
 
-  // 3. Alma Agents Home: space filter pills, hairline dividers, docked pill search, amber 等你处理
-  assert.match(agentsTabSrc, /buildAlmaSpacePills/);
-  assert.match(agentsTabSrc, /搜索 Agent 或空间\.\.\./);
+  // 3. Clean Agents Home: hairline dividers, top-anchored PocketSearch, amber 等你处理 (no top space bar / bottom search)
+  assert.match(agentsTabSrc, /<PocketSearch\b/);
   assert.match(agentsTabSrc, /StyleSheet\.hairlineWidth/);
   assert.match(agentsCompSrc, /StyleSheet\.hairlineWidth/);
   assert.match(agentsCompSrc, /等你处理/);
-  assert.match(agentsV3Src, /buildAlmaSpacePills/);
+  assert.match(agentsV3Src, /<PocketSearch\b/);
 
   // 4. Zero emoji & zero legacy Sakura/Plum hex literals across all Alma touched files
   const EMOJI_RE = /\p{Extended_Pictographic}/u;
@@ -469,11 +468,11 @@ test("Assistant composer draft survives Chat -> Today -> Chat and Chat -> Routin
   st = almaMod.reduceAssistantDraftState(st, { type: "new_chat" });
   assert.equal(st.draft, "");
 
-  // Structural verification: draft is lifted in AssistantScreen and controlled into Composer
+  // Structural verification: draft is isolated in `useAssistantDraft` so segment switches keep unsent drafts without re-rendering message rows
   const indexSrc = readMobileText("src/app/(tabs)/index.tsx");
-  assert.match(indexSrc, /const \[draft, setDraft\] = useState\(""\);/);
-  assert.match(indexSrc, /<Composer[\s\S]*?value=\{draft\}[\s\S]*?onChangeText=\{setDraft\}[\s\S]*?onSend=\{sendFromComposer\}/);
-  assert.match(indexSrc, /await clearAssistant\(\);\s*setDraft\(""\);/);
+  assert.match(indexSrc, /useAssistantDraft/);
+  assert.match(indexSrc, /useAssistantDraft\.getState\(\)\.applySendResult\(raw,\s*true\)/);
+  assert.match(indexSrc, /await clearAssistant\(\);\s*useAssistantDraft\.getState\(\)\.clearDraft\(\);/);
 
   const composerBody = indexSrc.slice(indexSrc.indexOf("function Composer("));
   assert.doesNotMatch(

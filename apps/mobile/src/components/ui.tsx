@@ -238,7 +238,7 @@ function TypingDot({ t, i, size, color }: { t: SharedValue<number>; i: number; s
 
 const STATUS_ICON: Record<AgentStatus, CuteIconName> = { working: "working", blocked: "blocked", done: "done", idle: "idle", unknown: "idle" };
 
-/** Status chip: a little icon in the status colour, the word, a tinted pill. Working and waiting breathe. */
+/** Status chip: quiet monochrome/editorial indicators without per-row infinite animation loops. */
 export function StatusPill({
   status,
   compact,
@@ -254,15 +254,6 @@ export function StatusPill({
 }) {
   const p = usePalette();
   const c = statusColors(status, p);
-  const live = status === "working" || status === "blocked";
-  const v = useSharedValue(1);
-  useEffect(() => {
-    v.set(1);
-    if (live) v.set(withRepeat(withSequence(withTiming(0.82, { duration: motion.breathe / 2 }), withTiming(1, { duration: motion.breathe / 2 })), -1));
-    return () => cancelAnimation(v);
-  }, [live, v]);
-  const icon = useAnimatedStyle(() => ({ transform: [{ scale: v.value }, { rotate: `${(1 - v.value) * (status === "working" ? 120 : 0)}deg` }] }));
-  const dotAnim = useAnimatedStyle(() => ({ opacity: live ? 0.45 + v.value * 0.55 : 1, transform: [{ scale: live ? 0.88 + v.value * 0.12 : 1 }] }));
 
   if (alma) {
     const dotColor = errored
@@ -272,7 +263,7 @@ export function StatusPill({
         : status === "working"
           ? p.almaDotWorking
           : status === "done"
-            ? p.almaDotDone
+            ? p.muted
             : p.faint;
     const textColor = errored
       ? p.error
@@ -280,9 +271,7 @@ export function StatusPill({
         ? p.almaBlockedText
         : status === "working"
           ? p.almaWorkingText
-          : status === "done"
-            ? p.almaDoneText
-            : p.muted;
+          : p.muted;
     const showText = Boolean(errored || status === "blocked" || label === "子任务中");
     return (
       <View
@@ -294,7 +283,7 @@ export function StatusPill({
           gap: 5,
         }}
       >
-        <Animated.View style={[{ width: 7, height: 7, borderRadius: 4, backgroundColor: dotColor }, dotAnim]} />
+        <View style={{ width: 7, height: 7, borderRadius: 4, backgroundColor: dotColor }} />
         {showText ? (
           <Text numberOfLines={1} style={{ color: textColor, fontFamily: fonts.bodySemi, fontSize: compact ? 12 : 13 }}>
             {label}
@@ -306,6 +295,8 @@ export function StatusPill({
   }
 
   const size = compact ? 13 : 15;
+  const pillBg = status === "working" ? p.surface2 : c.bg;
+  const pillFg = status === "working" ? p.almaWorkingText : c.fg;
   return (
     <View
       accessibilityLabel={label}
@@ -314,17 +305,15 @@ export function StatusPill({
         alignItems: "center",
         flexShrink: 0,
         gap: 4,
-        backgroundColor: c.bg,
+        backgroundColor: pillBg,
         borderRadius: radius.pill,
         paddingLeft: compact ? 7 : 8,
         paddingRight: compact ? 9 : 11,
         paddingVertical: compact ? 3 : 4,
       }}
     >
-      <Animated.View style={icon}>
-        <CuteIcon name={STATUS_ICON[status]} size={size} color={c.fg} fill={p.dark ? "transparent" : "#FFFFFF"} strokeWidth={2.4} />
-      </Animated.View>
-      <Text style={{ color: c.fg, fontFamily: fonts.bodyBold, fontSize: compact ? 12 : 13 }}>{label}</Text>
+      <CuteIcon name={STATUS_ICON[status]} size={size} color={pillFg} fill={p.dark ? "transparent" : "#FFFFFF"} strokeWidth={2.4} />
+      <Text style={{ color: pillFg, fontFamily: fonts.bodyBold, fontSize: compact ? 12 : 13 }}>{label}</Text>
     </View>
   );
 }

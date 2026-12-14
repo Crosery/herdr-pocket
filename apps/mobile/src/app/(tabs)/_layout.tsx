@@ -3,7 +3,7 @@ import { BottomTabBar, type BottomTabBarButtonProps, type BottomTabBarProps } fr
 import { Platform, Pressable, StyleSheet, Text, View } from "react-native";
 import { useSafeAreaInsets } from "react-native-safe-area-context";
 import { CuteIcon, type CuteIconName } from "../../components/icons";
-import { useSettings, useLive, allAgents } from "../../lib/store";
+import { useSettings, useLive } from "../../lib/store";
 import { useAssistant } from "../../lib/assistant";
 import { computeV3TabBarMetrics } from "../../lib/layoutMetrics";
 import { useKeyboardState } from "../../lib/useKeyboardState";
@@ -49,7 +49,7 @@ function TabIcon({
             width: 7,
             height: 7,
             borderRadius: 4,
-            backgroundColor: p.mint,
+            backgroundColor: p.primary,
             borderWidth: 1.5,
             borderColor: p.surface,
           }}
@@ -135,15 +135,45 @@ function V3TabBarWithBackdrop(props: BottomTabBarProps) {
   );
 }
 
+/** Zero-allocation selectors so agent/device snapshots do not allocate arrays on every heartbeat. */
+function countBlockedAgents(agentsByHost: Record<string, import("@herdr-pocket/protocol").Agent[]>): number {
+  let n = 0;
+  for (const hostId in agentsByHost) {
+    const list = agentsByHost[hostId];
+    if (!list) continue;
+    for (let i = 0; i < list.length; i++) {
+      if (list[i]!.status === "blocked") n += 1;
+    }
+  }
+  return n;
+}
+
+function countOnlineHosts(devices: Record<string, import("@herdr-pocket/protocol").Device>): number {
+  let n = 0;
+  for (const id in devices) {
+    const d = devices[id];
+    if (d && d.kind === "host" && d.online) n += 1;
+  }
+  return n;
+}
+
+function countPendingAssistantBadge(items: readonly import("@herdr-pocket/protocol").AssistantItem[], unread: number): number {
+  let n = unread;
+  for (let i = 0; i < items.length; i++) {
+    if (items[i]!.action?.state === "pending") n += 1;
+  }
+  return n;
+}
+
 export default function TabsLayout() {
   const p = usePalette();
   const insets = useSafeAreaInsets();
   const server = useSettings((s) => s.server);
   const mobileUiV3 = useSettings((s) => s.mobileUiV3);
-  const needsYou = useLive((s) => allAgents(s.agents).filter((a) => a.status === "blocked").length);
-  const onlineHostsCount = useLive((s) => Object.values(s.devices).filter((d) => d.kind === "host" && d.online).length);
+  const needsYou = useLive((s) => countBlockedAgents(s.agents));
+  const onlineHostsCount = useLive((s) => countOnlineHosts(s.devices));
   // Waiting for a yes/no, plus what the assistant said on its own while this tab was not open.
-  const pendingActions = useAssistant((s) => s.items.filter((i) => i.action?.state === "pending").length + s.unread);
+  const pendingActions = useAssistant((s) => countPendingAssistantBadge(s.items, s.unread));
   if (!server) return <Redirect href="/connect" />;
 
   const v3Bar = computeV3TabBarMetrics(insets.bottom);

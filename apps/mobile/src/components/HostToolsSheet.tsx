@@ -1,8 +1,6 @@
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
-import { Modal, Pressable, ScrollView, View } from "react-native";
+import { Pressable, ScrollView, View } from "react-native";
 import { Text } from "react-native-paper";
-import { useSafeAreaInsets } from "react-native-safe-area-context";
-import { MaterialCommunityIcons } from "@expo/vector-icons";
 import {
   supportsGuardedUpdates,
   type Device,
@@ -25,8 +23,8 @@ import { useLive, useSettings } from "../lib/store";
 import { currentVersion } from "../lib/update";
 import { usePalette } from "../theme/theme";
 import { fonts, radius, space } from "../theme/tokens";
-import { PocketButton, PocketSpinner } from "./pocket";
-import { Card, PageBackground } from "./ui";
+import { PocketButton, PocketSheet, PocketSpinner } from "./pocket";
+import { Card } from "./ui";
 
 const PLATFORM_LABEL: Record<string, string> = {
   darwin: "macOS",
@@ -43,8 +41,18 @@ export function HostToolsSheet({
   host?: Device | null;
   onDismiss: () => void;
 }) {
+  if (!visible) return null;
+  return <HostToolsSheetInner host={host} onDismiss={onDismiss} />;
+}
+
+function HostToolsSheetInner({
+  host,
+  onDismiss,
+}: {
+  host?: Device | null;
+  onDismiss: () => void;
+}) {
   const p = usePalette();
-  const insets = useSafeAreaInsets();
   const devices = useLive((s) => s.devices);
   const hostList = useMemo(
     () =>
@@ -56,90 +64,51 @@ export function HostToolsSheet({
   const [pickedId, setPickedId] = useState<string>("");
   const activeHost = host ? devices[host.id] ?? host : hostList.find((h) => h.id === pickedId) ?? hostList[0] ?? null;
   const link = currentLinkLifetime();
+  const sub = activeHost
+    ? `${activeHost.name} · ${PLATFORM_LABEL[activeHost.platform ?? ""] ?? activeHost.platform ?? "未知平台"}${activeHost.online ? " · 在线" : " · 离线"}`
+    : undefined;
 
   return (
-    <Modal visible={visible} animationType="slide" presentationStyle="pageSheet" onRequestClose={onDismiss}>
-      <PageBackground>
-        <View
-          style={{
-            flexDirection: "row",
-            alignItems: "center",
-            justifyContent: "space-between",
-            paddingTop: Math.max(insets.top, space.md),
-            paddingHorizontal: space.lg,
-            paddingBottom: space.md,
-            borderBottomWidth: 1,
-            borderBottomColor: p.divider,
-          }}
-        >
-          <View style={{ flex: 1, minWidth: 0 }}>
-            <Text style={{ fontFamily: fonts.cute, fontSize: 20, color: p.ink }}>电脑组件版本与更新</Text>
-            {activeHost ? (
-              <Text numberOfLines={1} style={{ fontSize: 12.5, color: p.muted }}>
-                {activeHost.name} · {PLATFORM_LABEL[activeHost.platform ?? ""] ?? activeHost.platform ?? "未知平台"}
-                {activeHost.online ? " · 在线" : " · 离线"}
-              </Text>
-            ) : null}
-          </View>
-          <Pressable
-            accessibilityRole="button"
-            accessibilityLabel="关闭"
-            onPress={onDismiss}
-            style={({ pressed }) => ({
-              width: 40,
-              height: 40,
-              borderRadius: 20,
-              alignItems: "center",
-              justifyContent: "center",
-              backgroundColor: pressed ? p.surface3 : p.surface2,
-            })}
-          >
-            <MaterialCommunityIcons name="close" size={20} color={p.ink} />
-          </Pressable>
-        </View>
-
-        <ScrollView contentContainerStyle={{ padding: space.lg, paddingBottom: insets.bottom + space.xxl, gap: space.md }}>
-          {!host && hostList.length > 1 ? (
-            <ScrollView horizontal showsHorizontalScrollIndicator={false} contentContainerStyle={{ gap: space.sm }}>
-              {hostList.map((h) => {
-                const selected = h.id === activeHost?.id;
-                return (
-                  <Pressable
-                    key={h.id}
-                    onPress={() => setPickedId(h.id)}
-                    style={{
-                      paddingHorizontal: space.md,
-                      paddingVertical: 8,
-                      borderRadius: radius.pill,
-                      backgroundColor: selected ? p.primary : p.surface,
-                      borderWidth: 1,
-                      borderColor: selected ? p.primary : p.divider,
-                    }}
-                  >
-                    <Text style={{ fontFamily: fonts.bodyBold, fontSize: 13, color: selected ? p.onPrimary : p.ink }}>
-                      {h.name}
-                    </Text>
-                  </Pressable>
-                );
-              })}
-            </ScrollView>
-          ) : null}
-
-          {!activeHost ? (
-            <Card style={{ padding: space.lg }}>
-              <Text style={{ color: p.muted, fontSize: 14 }}>还没有已配对的电脑设备。</Text>
-            </Card>
-          ) : visible ? (
-            <HostToolPanel
-              key={`${link.generation}/${activeHost.id}`}
-              activeHost={activeHost}
-              link={link.signal}
-              selectHost={host ? undefined : setPickedId}
-            />
-          ) : null}
+    <PocketSheet visible onDismiss={onDismiss} title="电脑组件版本与更新" sub={sub} maxHeight="90%">
+      {!host && hostList.length > 1 ? (
+        <ScrollView horizontal showsHorizontalScrollIndicator={false} contentContainerStyle={{ gap: space.sm }}>
+          {hostList.map((h) => {
+            const selected = h.id === activeHost?.id;
+            return (
+              <Pressable
+                key={h.id}
+                onPress={() => setPickedId(h.id)}
+                style={{
+                  paddingHorizontal: space.md,
+                  paddingVertical: 8,
+                  borderRadius: radius.pill,
+                  backgroundColor: selected ? p.primary : p.surface,
+                  borderWidth: 1,
+                  borderColor: selected ? p.primary : p.divider,
+                }}
+              >
+                <Text style={{ fontFamily: fonts.bodyBold, fontSize: 13, color: selected ? p.onPrimary : p.ink }}>
+                  {h.name}
+                </Text>
+              </Pressable>
+            );
+          })}
         </ScrollView>
-      </PageBackground>
-    </Modal>
+      ) : null}
+
+      {!activeHost ? (
+        <Card style={{ padding: space.lg }}>
+          <Text style={{ color: p.muted, fontSize: 14 }}>还没有已配对的电脑设备。</Text>
+        </Card>
+      ) : (
+        <HostToolPanel
+          key={`${link.generation}/${activeHost.id}`}
+          activeHost={activeHost}
+          link={link.signal}
+          selectHost={host ? undefined : setPickedId}
+        />
+      )}
+    </PocketSheet>
   );
 }
 

@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { memo, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { AppState, FlatList, Pressable, View } from "react-native";
 import { Text } from "react-native-paper";
 import { router, useIsFocused } from "expo-router";
@@ -44,12 +44,14 @@ interface HostMetricsPreview {
   unsupported: boolean;
 }
 
+/** Max concurrent `host.metrics` summary RPCs across paired computers (prevents 12-host burst jank). */
+const MAX_CONCURRENT_HOST_METRICS_POLLS = 2;
+
 const unsupportedDevicesMetricsHosts = new Map<string, string>();
 
-function DeviceRow({
+const DeviceRow = memo(function DeviceRow({
   d,
   isSelf,
-  agentCount,
   metricsPreview,
   onMore,
   onOpenMetrics,
@@ -57,15 +59,15 @@ function DeviceRow({
 }: {
   d: Device;
   isSelf: boolean;
-  agentCount: number;
   metricsPreview?: HostMetricsPreview;
-  onMore: () => void;
-  onOpenMetrics?: () => void;
-  onOpenRemoteDesktop?: () => void;
+  onMore: (d: Device) => void;
+  onOpenMetrics: (d: Device) => void;
+  onOpenRemoteDesktop: (d: Device) => void;
 }) {
   const p = usePalette();
   const icon = PLATFORM_ICON[d.platform ?? ""] ?? (d.kind === "host" ? "laptop" : "cellphone");
-  // A phone on the same network (or VPN) as the computer talks to it directly.
+  // Narrow per-host selectors so unrelated agent heartbeats NEVER re-render DevicesScreen or other DeviceRows.
+  const agentCount = useLive((x) => (d.kind === "host" ? (x.agents[d.id]?.length ?? 0) : 0));
   const direct = useLive((x) => x.direct[d.id]);
   const sub = [PLATFORM_LABEL[d.platform ?? ""] ?? d.platform, d.kind === "host" ? `${agentCount} 个 agent` : "手机端", d.online ? "在线" : `离线 · ${relTime(d.lastSeenAt)}`, direct ? "直连" : null]
     .filter(Boolean)
@@ -79,7 +81,7 @@ function DeviceRow({
       : metricsSeverity === "warn"
         ? p.warn
         : metricsSeverity === "normal"
-          ? p.mint
+          ? p.ink
           : p.faint;
 
   return (
@@ -91,7 +93,7 @@ function DeviceRow({
       <View style={{ flexDirection: "row", alignItems: "center", gap: space.md, minHeight: 50 }}>
         <View style={{ width: 42, height: 42, borderRadius: 21, backgroundColor: d.kind === "host" ? p.lavenderContainer : p.accentContainer, alignItems: "center", justifyContent: "center", opacity: d.online ? 1 : 0.55 }}>
           <MaterialCommunityIcons name={icon} size={21} color={p.ink} />
-          <View style={{ position: "absolute", right: -1, bottom: -1, width: 12, height: 12, borderRadius: 6, borderWidth: 2, borderColor: p.surface, backgroundColor: d.online ? p.mint : p.faint }} />
+          <View style={{ position: "absolute", right: -1, bottom: -1, width: 12, height: 12, borderRadius: 6, borderWidth: 2, borderColor: p.surface, backgroundColor: d.online ? p.ink : p.faint }} />
         </View>
         <View style={{ flex: 1, minWidth: 0, gap: 3 }}>
           <View style={{ flexDirection: "row", alignItems: "center", gap: 6 }}>
@@ -134,7 +136,7 @@ function DeviceRow({
           <Pressable
             accessibilityRole="button"
             accessibilityLabel={`${d.name} 的更多操作`}
-            onPress={onMore}
+            onPress={() => onMore(d)}
             style={({ pressed }) => ({ width: 44, height: 44, borderRadius: 22, alignItems: "center", justifyContent: "center", backgroundColor: pressed ? p.surface3 : "transparent" })}
           >
             <MaterialCommunityIcons name="dots-horizontal" size={22} color={p.muted} />
@@ -142,62 +144,57 @@ function DeviceRow({
         )}
       </View>
 
-      {isOnlineHost && (onOpenRemoteDesktop || onOpenMetrics) ? (
+      {isOnlineHost ? (
         <View style={{ flexDirection: "row", alignItems: "center", gap: space.xs, paddingRight: space.md }}>
-          {onOpenRemoteDesktop ? (
-            <Pressable
-              accessibilityRole="button"
-              accessibilityLabel={`打开 ${d.name} 远程桌面`}
-              onPress={onOpenRemoteDesktop}
-              style={({ pressed }) => ({
-                flexDirection: "row",
-                alignItems: "center",
-                gap: 5,
-                paddingHorizontal: 12,
-                paddingVertical: 6,
-                borderRadius: radius.pill,
-                backgroundColor: pressed ? p.surface3 : p.accentContainer,
-                borderWidth: 1,
-                borderColor: p.accentBorder,
-              })}
-            >
-              <MaterialCommunityIcons name="monitor" size={14} color={p.accentText} />
-              <Text style={{ fontFamily: fonts.bodyBold, fontSize: 12.5, color: p.accentText }}>远程桌面</Text>
-            </Pressable>
-          ) : null}
-          {onOpenMetrics ? (
-            <Pressable
-              accessibilityRole="button"
-              accessibilityLabel={`查看 ${d.name} 实时硬件`}
-              onPress={onOpenMetrics}
-              style={({ pressed }) => ({
-                flexDirection: "row",
-                alignItems: "center",
-                gap: 5,
-                paddingHorizontal: 12,
-                paddingVertical: 6,
-                borderRadius: radius.pill,
-                backgroundColor: pressed ? p.surface3 : p.surface2,
-                borderWidth: 1,
-                borderColor: p.divider,
-              })}
-            >
-              <MaterialCommunityIcons name="chip" size={14} color={p.ink} />
-              <Text style={{ fontFamily: fonts.bodyBold, fontSize: 12.5, color: p.ink }}>实时硬件</Text>
-            </Pressable>
-          ) : null}
+          <Pressable
+            accessibilityRole="button"
+            accessibilityLabel={`打开 ${d.name} 远程桌面`}
+            onPress={() => onOpenRemoteDesktop(d)}
+            style={({ pressed }) => ({
+              flexDirection: "row",
+              alignItems: "center",
+              gap: 5,
+              paddingHorizontal: 12,
+              paddingVertical: 6,
+              borderRadius: radius.pill,
+              backgroundColor: pressed ? p.surface3 : p.accentContainer,
+              borderWidth: 1,
+              borderColor: p.accentBorder,
+            })}
+          >
+            <MaterialCommunityIcons name="monitor" size={14} color={p.accentText} />
+            <Text style={{ fontFamily: fonts.bodyBold, fontSize: 12.5, color: p.accentText }}>远程桌面</Text>
+          </Pressable>
+          <Pressable
+            accessibilityRole="button"
+            accessibilityLabel={`查看 ${d.name} 实时硬件`}
+            onPress={() => onOpenMetrics(d)}
+            style={({ pressed }) => ({
+              flexDirection: "row",
+              alignItems: "center",
+              gap: 5,
+              paddingHorizontal: 12,
+              paddingVertical: 6,
+              borderRadius: radius.pill,
+              backgroundColor: pressed ? p.surface3 : p.surface2,
+              borderWidth: 1,
+              borderColor: p.divider,
+            })}
+          >
+            <MaterialCommunityIcons name="chip" size={14} color={p.ink} />
+            <Text style={{ fontFamily: fonts.bodyBold, fontSize: 12.5, color: p.ink }}>实时硬件</Text>
+          </Pressable>
         </View>
       ) : null}
     </Card>
   );
-}
+});
 
 export default function DevicesScreen() {
   const p = usePalette();
   const insets = useSafeAreaInsets();
   const isFocused = useIsFocused();
   const devices = useLive((s) => s.devices);
-  const agents = useLive((s) => s.agents);
   const self = useLive((s) => s.self);
   const server = useSettings((s) => s.server);
   const mobileUiV3 = useSettings((s) => s.mobileUiV3);
@@ -247,8 +244,8 @@ export default function DevicesScreen() {
   hostsByIdRef.current = new Map(hosts.map((h) => [h.id, h]));
   const onlineHostsRef = useRef<Device[]>(onlineHosts);
   onlineHostsRef.current = onlineHosts;
-  const viewers = list.filter((d) => d.kind === "viewer");
-  const online = list.filter((d) => d.online).length;
+  const viewers = useMemo(() => list.filter((d) => d.kind === "viewer"), [list]);
+  const online = useMemo(() => list.filter((d) => d.online).length, [list]);
 
   const reconcileHostMetricsNow = useCallback(() => {
     const invalidated = metricsFenceRef.current.reconcile(allHostsRef.current);
@@ -273,20 +270,19 @@ export default function DevicesScreen() {
     reconcileHostMetricsNow();
   }, [allHostsSig, reconcileHostMetricsNow]);
 
-  const pollOneHostMetrics = useCallback((h: Device) => {
-    reconcileHostMetricsNow();
+  const pollOneHostMetrics = useCallback((h: Device): Promise<void> => {
     const liveHost = hostsByIdRef.current.get(h.id);
-    if (!liveHost || !liveHost.online) return;
+    if (!liveHost || !liveHost.online) return Promise.resolve();
     const verSig = `${liveHost.id}:${liveHost.version ?? ""}`;
     if (unsupportedDevicesMetricsHosts.get(liveHost.id) === verSig) {
       setMetricsByHost((prev) =>
         prev[liveHost.id]?.unsupported ? prev : { ...prev, [liveHost.id]: { metrics: null, unsupported: true } },
       );
-      return;
+      return Promise.resolve();
     }
     const token = metricsFenceRef.current.begin(liveHost.id, verSig, false);
-    if (!token) return;
-    void call(liveHost.id, "host.metrics", {}, HOST_METRICS_RPC_TIMEOUT_MS)
+    if (!token) return Promise.resolve();
+    return call(liveHost.id, "host.metrics", {}, HOST_METRICS_RPC_TIMEOUT_MS)
       .then((res) => {
         if (!aliveRef.current) return;
         const latestHost = hostsByIdRef.current.get(liveHost.id) ?? null;
@@ -312,26 +308,37 @@ export default function DevicesScreen() {
       .finally(() => {
         metricsFenceRef.current.finish(token);
       });
-  }, [reconcileHostMetricsNow]);
+  }, []);
 
-  // Zero-idle polling: only poll host summaries while Devices tab is focused, app is active,
-  // and no detail modal (HostMetricsSheet / MobilePortalModal) is covering the screen.
+  // Zero-idle polling with bounded concurrency (max 2 hosts at once so 12-host fleets stay jank-free).
   const canPollSummary = isFocused && appActive && !metricsHost && !remoteHost;
   useEffect(() => {
     if (!canPollSummary || onlineHosts.length === 0) return;
+    let cancelled = false;
     const run = () => {
       reconcileHostMetricsNow();
-      for (const h of onlineHostsRef.current) {
+      const queue = onlineHostsRef.current.filter((h) => {
         const verSig = `${h.id}:${h.version ?? ""}`;
         const unsupported = unsupportedDevicesMetricsHosts.get(h.id) === verSig;
-        if (shouldPollHostMetrics({ visible: true, hostOnline: h.online, unsupported })) {
-          pollOneHostMetrics(h);
+        return shouldPollHostMetrics({ visible: true, hostOnline: h.online, unsupported });
+      });
+      if (queue.length === 0) return;
+      let cursor = 0;
+      const worker = async () => {
+        while (!cancelled && cursor < queue.length) {
+          const next = queue[cursor++]!;
+          await pollOneHostMetrics(next);
         }
-      }
+      };
+      const workerCount = Math.min(MAX_CONCURRENT_HOST_METRICS_POLLS, queue.length);
+      for (let i = 0; i < workerCount; i++) void worker();
     };
     run();
     const timer = setInterval(run, HOST_METRICS_POLL_INTERVAL_MS);
-    return () => clearInterval(timer);
+    return () => {
+      cancelled = true;
+      clearInterval(timer);
+    };
   }, [canPollSummary, onlineHosts.length, onlineHostsKey, pollOneHostMetrics, reconcileHostMetricsNow]);
 
   async function revoke() {
@@ -349,10 +356,32 @@ export default function DevicesScreen() {
     }
   }
 
-  const rows: Array<{ kind: "header"; title: string } | { kind: "device"; d: Device }> = [
-    ...(hosts.length ? [{ kind: "header" as const, title: "电脑" }, ...hosts.map((d) => ({ kind: "device" as const, d }))] : []),
-    ...(viewers.length ? [{ kind: "header" as const, title: "手机和其他客户端" }, ...viewers.map((d) => ({ kind: "device" as const, d }))] : []),
-  ];
+  const rows = useMemo<Array<{ kind: "header"; title: string } | { kind: "device"; d: Device }>>(
+    () => [
+      ...(hosts.length ? [{ kind: "header" as const, title: "电脑" }, ...hosts.map((d) => ({ kind: "device" as const, d }))] : []),
+      ...(viewers.length ? [{ kind: "header" as const, title: "手机和其他客户端" }, ...viewers.map((d) => ({ kind: "device" as const, d }))] : []),
+    ],
+    [hosts, viewers],
+  );
+  const selfId = self?.id;
+  const renderDeviceItem = useCallback(
+    ({ item }: { item: { kind: "header"; title: string } | { kind: "device"; d: Device } }) =>
+      item.kind === "header" ? (
+        <SectionHeader title={item.title} />
+      ) : (
+        <View style={{ marginBottom: space.sm }}>
+          <DeviceRow
+            d={item.d}
+            isSelf={item.d.id === selfId}
+            metricsPreview={item.d.kind === "host" && item.d.online ? metricsByHost[item.d.id] : undefined}
+            onMore={setMore}
+            onOpenMetrics={setMetricsHost}
+            onOpenRemoteDesktop={setRemoteHost}
+          />
+        </View>
+      ),
+    [metricsByHost, selfId],
+  );
 
   return (
     <PageBackground>
@@ -362,23 +391,7 @@ export default function DevicesScreen() {
       <FlatList
         data={rows}
         keyExtractor={(r, i) => (r.kind === "header" ? `h${i}` : r.d.id)}
-        renderItem={({ item }) =>
-          item.kind === "header" ? (
-            <SectionHeader title={item.title} />
-          ) : (
-            <View style={{ marginBottom: space.sm }}>
-              <DeviceRow
-                d={item.d}
-                isSelf={item.d.id === self?.id}
-                agentCount={agents[item.d.id]?.length ?? 0}
-                metricsPreview={item.d.kind === "host" && item.d.online ? metricsByHost[item.d.id] : undefined}
-                onMore={() => setMore(item.d)}
-                onOpenMetrics={item.d.kind === "host" && item.d.online ? () => setMetricsHost(item.d) : undefined}
-                onOpenRemoteDesktop={item.d.kind === "host" && item.d.online ? () => setRemoteHost(item.d) : undefined}
-              />
-            </View>
-          )
-        }
+        renderItem={renderDeviceItem}
         ListHeaderComponent={
           <View style={{ gap: space.lg }}>
             <PageTitle sub={`${list.length} 台设备，${online} 台在线`}>我的设备</PageTitle>
@@ -399,39 +412,49 @@ export default function DevicesScreen() {
         scrollIndicatorInsets={{ bottom: mobileUiV3 ? computeV3TabBarMetrics(insets.bottom).scrollBottomPadding : 0 }}
         contentContainerStyle={{ paddingLeft: horizontalPad(space.lg, insets.left), paddingRight: horizontalPad(space.lg, insets.right), paddingTop: space.sm, paddingBottom: mobileUiV3 ? computeV3TabBarMetrics(insets.bottom).scrollBottomPadding + space.lg : space.xxl }}
       />
-      <PocketActionSheet
-        visible={!!more}
-        onDismiss={() => setMore(null)}
-        title={more?.name ?? ""}
-        sub={more ? `${more.kind === "host" ? "电脑" : "手机或其他客户端"} · ${more.online ? "在线" : "离线"}` : undefined}
-        actions={
-          more
-            ? [
-                ...(more.kind === "host"
-                  ? [
-                      ...(more.online
-                        ? [
-                            { key: "remote", label: "远程桌面", sub: "直连主机屏幕，无需运行 Agent", icon: "monitor" as const, onPress: () => setRemoteHost(more) },
-                            { key: "metrics", label: "实时硬件状态", sub: "查看 CPU、内存、磁盘、温度与显卡负载", icon: "chip" as const, onPress: () => setMetricsHost(more) },
-                          ]
-                        : []),
-                      { key: "show", label: "只看它的 agent", icon: "filter-variant" as const, onPress: () => router.navigate({ pathname: "/agents", params: { host: more.id } }) },
-                      { key: "tools", label: "查看与更新组件", sub: "直接更新 hc、Herdr、uniflo 与守护进程", icon: "update" as const, onPress: () => setToolsHost(more) },
-                    ]
-                  : []),
-                { key: "revoke", label: "移除这台设备", sub: "断开并作废授权", icon: "link-off" as const, danger: true, onPress: () => setTarget(more) },
-              ]
-            : []
-        }
-      />
-      <HostToolsSheet visible={!!toolsHost} host={toolsHost} onDismiss={() => setToolsHost(null)} />
-      <HostMetricsSheet visible={!!metricsHost} host={metricsHost} onDismiss={() => setMetricsHost(null)} />
-      <MobilePortalModal
-        visible={!!remoteHost}
-        host={remoteHost}
-        autoOpenScreen
-        onDismiss={() => setRemoteHost(null)}
-      />
+      {more ? (
+        <PocketActionSheet
+          visible
+          onDismiss={() => setMore(null)}
+          title={more.name}
+          sub={`${more.kind === "host" ? "电脑" : "手机或其他客户端"} · ${more.online ? "在线" : "离线"}`}
+          actions={[
+            ...(more.kind === "host"
+              ? [
+                  ...(more.online
+                    ? [
+                        { key: "remote", label: "远程桌面", sub: "直连主机屏幕，无需运行 Agent", icon: "monitor" as const, onPress: () => setRemoteHost(more) },
+                        { key: "metrics", label: "实时硬件状态", sub: "查看 CPU、内存、磁盘、温度与显卡负载", icon: "chip" as const, onPress: () => setMetricsHost(more) },
+                      ]
+                    : []),
+                  { key: "show", label: "只看它的 agent", icon: "filter-variant" as const, onPress: () => router.navigate({ pathname: "/agents", params: { host: more.id } }) },
+                  { key: "tools", label: "查看与更新组件", sub: "直接更新 hc、Herdr、uniflo 与守护进程", icon: "update" as const, onPress: () => setToolsHost(more) },
+                ]
+              : []),
+            { key: "revoke", label: "移除这台设备", sub: "断开并作废授权", icon: "link-off" as const, danger: true, onPress: () => setTarget(more) },
+          ]}
+        />
+      ) : null}
+      {toolsHost ? <HostToolsSheet visible host={toolsHost} onDismiss={() => setToolsHost(null)} /> : null}
+      {metricsHost ? (
+        <HostMetricsSheet
+          visible
+          host={metricsHost}
+          onDismiss={() => setMetricsHost(null)}
+          onOpenRemoteDesktop={(h) => {
+            setMetricsHost(null);
+            setRemoteHost(h);
+          }}
+        />
+      ) : null}
+      {remoteHost ? (
+        <MobilePortalModal
+          visible
+          host={remoteHost}
+          autoOpenScreen
+          onDismiss={() => setRemoteHost(null)}
+        />
+      ) : null}
       <PocketDialog
         visible={!!target}
         onDismiss={() => setTarget(null)}

@@ -1,5 +1,18 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { Animated, Dimensions, Easing, Image, Linking, Modal, PanResponder, Pressable, ScrollView, TextInput, View } from "react-native";
+import { forwardRef, memo, useCallback, useEffect, useImperativeHandle, useMemo, useRef, useState, type ReactNode } from "react";
+import {
+  Animated,
+  Dimensions,
+  Easing,
+  Image,
+  Linking,
+  Modal,
+  PanResponder,
+  Pressable,
+  ScrollView,
+  StyleSheet,
+  TextInput,
+  View,
+} from "react-native";
 import { Text } from "react-native-paper";
 import { useSafeAreaInsets } from "react-native-safe-area-context";
 import * as Clipboard from "expo-clipboard";
@@ -23,6 +36,7 @@ import {
   type PortalStreamEvent,
   type RemoteWindowInfo,
 } from "@herdr-pocket/protocol";
+import { encodeBytesToBase64Native } from "../lib/direct";
 import { HTML_SNIPPET_BYTES, mobileHtmlSummary } from "../lib/portalHtml";
 import { isAbortError, loadFileFull } from "../lib/fileFullLoad";
 import {
@@ -41,7 +55,14 @@ import {
   type PortalViewportTransform,
   type TouchSample,
 } from "../lib/portalGestures";
-import { call, ensureDirectLinkNow, getDirectEndpoint, getDirectTransportInfo, subscribe } from "../lib/relay";
+import {
+  call,
+  ensureDirectLinkNow,
+  getDirectEndpoint,
+  getDirectTransportInfo,
+  subscribe,
+  type StreamSubscription,
+} from "../lib/relay";
 import { friendlyError } from "../lib/session";
 import { useLive, useSettings } from "../lib/store";
 import { usePalette } from "../theme/theme";
@@ -49,21 +70,735 @@ import { fonts, radius, space, type Palette } from "../theme/tokens";
 import { PocketButton, PocketSpinner } from "./pocket";
 import { Card, PageBackground } from "./ui";
 
-const MOBILE_PRESETS: Array<{ id: string; label: string; fps: number; maxWidth: number; quality: number }> = [
-  { id: "smooth", label: "流畅 60帧", fps: 60, maxWidth: 1080, quality: 54 },
-  { id: "hd30", label: "高清 30帧", fps: 30, maxWidth: 1280, quality: 68 },
-  { id: "hd60", label: "超清 60帧", fps: 60, maxWidth: 1600, quality: 66 },
-];
+// ---------------------------------------------------------------------------
+// Named Presets & Protocol / Interaction Constants
+// ---------------------------------------------------------------------------
 
-const MOBILE_MODS: Array<{ id: string; label: string }> = [
+export interface MobilePortalPreset {
+  readonly id: "crisp30" | "ultra24" | "saver15";
+  readonly label: string;
+  readonly shortLabel: string;
+  readonly desc: string;
+  readonly fps: number;
+  readonly maxWidth: number;
+  readonly quality: number;
+}
+
+export const DEFAULT_MOBILE_PORTAL_PRESET_ID: MobilePortalPreset["id"] = "crisp30";
+
+export const MOBILE_PRESETS: readonly MobilePortalPreset[] = [
+  {
+    id: "crisp30",
+    label: "清晰 30帧",
+    shortLabel: "清晰",
+    desc: "默认推荐 · 1440p 清晰流畅平衡",
+    fps: 30,
+    maxWidth: 1440,
+    quality: 78,
+  },
+  {
+    id: "ultra24",
+    label: "超清 24帧",
+    shortLabel: "超清",
+    desc: "1920p 文字更锐利 · 适合代码与文档",
+    fps: 24,
+    maxWidth: 1920,
+    quality: 86,
+  },
+  {
+    id: "saver15",
+    label: "省流 15帧",
+    shortLabel: "省流",
+    desc: "1080p 弱网稳定 · 降低流量消耗",
+    fps: 15,
+    maxWidth: 1080,
+    quality: 68,
+  },
+] as const;
+
+const MOBILE_MODS: ReadonlyArray<{ id: string; label: string }> = [
   { id: "meta", label: "Cmd" },
   { id: "ctrl", label: "Ctrl" },
   { id: "alt", label: "Opt" },
   { id: "shift", label: "Shift" },
 ];
 
+/** Maximum age (ms) an AI remote cursor overlay stays visible without fresh movement. */
 const AI_CURSOR_STALE_MS = 5_500;
+/** Threshold (ms) above which a host cursor timestamp is normalized to local mobile clock. */
+const MOBILE_CURSOR_CLOCK_SKEW_CLAMP_MS = 500;
+/** Minimum spacing (ms) between coalesced two-finger wheel RPCs. */
+const WHEEL_FLUSH_INTERVAL_MS = 32;
+/** Minimum spacing (ms) between coalesced pointer moves over direct vs relay transports. */
+const POINTER_MOVE_INTERVAL_DIRECT_MS = 14;
+const POINTER_MOVE_INTERVAL_RELAY_MS = 26;
+/** Sliding window (ms) for computing displayed FPS and KB/s stream throughput. */
+const STREAM_METRICS_WINDOW_MS = 1_000;
+/** Refresh cadence (ms) for top-bar RTT and throughput stats while modal is open. */
+const STREAM_STATS_POLL_INTERVAL_MS = 1_000;
+/** RPC timeouts (ms) for single-frame capture and interactive input commands. */
+const PORTAL_FRAME_CAPTURE_TIMEOUT_MS = 12_000;
+const PORTAL_INPUT_RPC_TIMEOUT_MS = 10_000;
+/** Swipe-down sheet dismiss thresholds (distance in dp or downward fling velocity). */
+export const PORTAL_DRAWER_DISMISS_DISTANCE_PX = 96;
+export const PORTAL_DRAWER_DISMISS_VELOCITY = 0.65;
+const PORTAL_DRAWER_ANIM_MS = 180;
+const PORTAL_DRAWER_OFFSCREEN_Y = 640;
 const OPENCU_DEFAULT_REPO_URL = "https://github.com/Daily-AC/opencu";
+const INITIAL_VIEWPORT: PortalViewportTransform = { zoom: PORTAL_ZOOM_MIN, panX: 0, panY: 0 };
+
+export function shouldDismissPortalDrawer(dy: number, vy: number): boolean {
+  return dy >= PORTAL_DRAWER_DISMISS_DISTANCE_PX || (dy > 16 && vy >= PORTAL_DRAWER_DISMISS_VELOCITY);
+}
+
+/** Formats the truthful top-bar transport pill (直连/中继). */
+export function formatMobileTransportPill(
+  transport: { isDirect: boolean },
+  effectiveRttMs: number | null,
+): string {
+  const base = transport.isDirect ? "直连" : "中继";
+  if (typeof effectiveRttMs === "number" && Number.isFinite(effectiveRttMs) && effectiveRttMs >= 0) {
+    return `${base} ${Math.round(effectiveRttMs)}ms`;
+  }
+  return base;
+}
+
+/**
+ * Resolves a `<Image source={{ uri }}>` URI using native Android/iOS Base64 encoding when
+ * available (~8x faster on Hermes) and seamlessly falls back to `resolveMobilePortalFrameUri`.
+ */
+export function resolveFastMobilePortalFrameUri(
+  frame: Pick<PortalFramePayload, "mime" | "data" | "rawBytes"> | null | undefined,
+): string | null {
+  if (!frame) return null;
+  if (frame.rawBytes && frame.rawBytes.byteLength > 0) {
+    const nativeB64 = encodeBytesToBase64Native(frame.rawBytes);
+    if (nativeB64 !== null) {
+      const mime = frame.mime && frame.mime.trim() ? frame.mime.trim() : "image/jpeg";
+      return `data:${mime};base64,${nativeB64}`;
+    }
+  }
+  return resolveMobilePortalFrameUri(frame);
+}
+
+// ---------------------------------------------------------------------------
+// Double-Buffered Frame Stage State Machine (Pure, Deterministic, Zero Blanks)
+// ---------------------------------------------------------------------------
+
+export interface PortalBufferFrame {
+  portalId: string;
+  seq: number;
+  uri: string;
+  width?: number;
+  height?: number;
+}
+
+export interface PortalBufferSlot {
+  frame: PortalBufferFrame | null;
+  generation: number;
+  loaded: boolean;
+}
+
+export interface PortalDoubleBufferState {
+  portalId: string | null;
+  frontIndex: 0 | 1;
+  frontReady: boolean;
+  slots: [PortalBufferSlot, PortalBufferSlot];
+  loadingSlot: 0 | 1 | null;
+  loadingGen: number;
+  pending: PortalBufferFrame | null;
+  maxEnqueuedSeq: number;
+  lastAckedSeq: number;
+  nextGen: number;
+}
+
+export interface PortalBufferTransition {
+  state: PortalDoubleBufferState;
+  /** Frame sequence ready to ACK (emitted strictly after onLoad / decode recovery / identical-frame hit). */
+  ackSeq: number | null;
+  /** True when the visible front slot changed or became ready. */
+  swapped: boolean;
+}
+
+export function createInitialPortalDoubleBufferState(): PortalDoubleBufferState {
+  return {
+    portalId: null,
+    frontIndex: 0,
+    frontReady: false,
+    slots: [
+      { frame: null, generation: 0, loaded: false },
+      { frame: null, generation: 0, loaded: false },
+    ],
+    loadingSlot: null,
+    loadingGen: 0,
+    pending: null,
+    maxEnqueuedSeq: -1,
+    lastAckedSeq: -1,
+    nextGen: 1,
+  };
+}
+
+function startDecodeOnIdleState(
+  state: PortalDoubleBufferState,
+  incoming: PortalBufferFrame,
+): PortalBufferTransition {
+  const gen = state.nextGen;
+
+  if (!state.frontReady) {
+    const slots: [PortalBufferSlot, PortalBufferSlot] = [
+      { frame: incoming, generation: gen, loaded: false },
+      state.slots[1],
+    ];
+    return {
+      state: {
+        ...state,
+        portalId: incoming.portalId,
+        frontIndex: 0,
+        frontReady: false,
+        slots,
+        loadingSlot: 0,
+        loadingGen: gen,
+        pending: null,
+        maxEnqueuedSeq: Math.max(state.maxEnqueuedSeq, incoming.seq),
+        nextGen: gen + 1,
+      },
+      ackSeq: null,
+      swapped: false,
+    };
+  }
+
+  const frontSlot = state.slots[state.frontIndex];
+  if (frontSlot.loaded && frontSlot.frame?.uri === incoming.uri) {
+    const nextSlots: [PortalBufferSlot, PortalBufferSlot] = [state.slots[0], state.slots[1]];
+    nextSlots[state.frontIndex] = { ...frontSlot, frame: incoming };
+    return {
+      state: {
+        ...state,
+        slots: nextSlots,
+        maxEnqueuedSeq: Math.max(state.maxEnqueuedSeq, incoming.seq),
+        lastAckedSeq: Math.max(state.lastAckedSeq, incoming.seq),
+      },
+      ackSeq: incoming.seq,
+      swapped: false,
+    };
+  }
+
+  const backIndex: 0 | 1 = state.frontIndex === 0 ? 1 : 0;
+  const backSlot = state.slots[backIndex];
+  if (backSlot.loaded && backSlot.frame?.uri === incoming.uri) {
+    // Frame matches the already-decoded back buffer (e.g., A -> B -> A): flip immediately without stalling onLoad.
+    const nextSlots: [PortalBufferSlot, PortalBufferSlot] = [state.slots[0], state.slots[1]];
+    nextSlots[backIndex] = { ...backSlot, frame: incoming };
+    return {
+      state: {
+        ...state,
+        frontIndex: backIndex,
+        frontReady: true,
+        slots: nextSlots,
+        loadingSlot: null,
+        loadingGen: 0,
+        maxEnqueuedSeq: Math.max(state.maxEnqueuedSeq, incoming.seq),
+        lastAckedSeq: Math.max(state.lastAckedSeq, incoming.seq),
+      },
+      ackSeq: incoming.seq,
+      swapped: true,
+    };
+  }
+
+  const nextSlots: [PortalBufferSlot, PortalBufferSlot] = [state.slots[0], state.slots[1]];
+  nextSlots[backIndex] = { frame: incoming, generation: gen, loaded: false };
+  return {
+    state: {
+      ...state,
+      portalId: incoming.portalId,
+      slots: nextSlots,
+      loadingSlot: backIndex,
+      loadingGen: gen,
+      pending: null,
+      maxEnqueuedSeq: Math.max(state.maxEnqueuedSeq, incoming.seq),
+      nextGen: gen + 1,
+    },
+    ackSeq: null,
+    swapped: false,
+  };
+}
+
+/**
+ * Enqueues an incoming decoded-URI frame into the double buffer.
+ * - Never mutates the visible front slot.
+ * - Never cancels an in-flight back-buffer decode: coalesces burst arrivals into a single `pending` latest frame.
+ * - Resets cleanly when switching to a different `portalId`.
+ */
+export function enqueuePortalBufferFrame(
+  state: PortalDoubleBufferState,
+  incoming: PortalBufferFrame,
+): PortalBufferTransition {
+  if (state.portalId !== null && state.portalId !== incoming.portalId) {
+    const resetState: PortalDoubleBufferState = {
+      ...createInitialPortalDoubleBufferState(),
+      nextGen: state.nextGen,
+    };
+    return startDecodeOnIdleState(resetState, incoming);
+  }
+  if (state.portalId === incoming.portalId && incoming.seq <= state.maxEnqueuedSeq) {
+    return { state, ackSeq: null, swapped: false };
+  }
+  if (state.loadingSlot !== null) {
+    return {
+      state: {
+        ...state,
+        pending: incoming,
+        maxEnqueuedSeq: Math.max(state.maxEnqueuedSeq, incoming.seq),
+      },
+      ackSeq: null,
+      swapped: false,
+    };
+  }
+  return startDecodeOnIdleState(state, incoming);
+}
+
+/**
+ * Called when `<Image>` fires `onLoad` for `slotIndex` at `generation`.
+ * Flips the visible front layer atomically, emits the frame ACK, and immediately starts
+ * decoding any coalesced `pending` frame on the other layer.
+ */
+export function completePortalBufferLoad(
+  state: PortalDoubleBufferState,
+  slotIndex: 0 | 1,
+  generation: number,
+  expectedSeq?: number,
+): PortalBufferTransition {
+  if (state.loadingSlot !== slotIndex || state.loadingGen !== generation) {
+    return { state, ackSeq: null, swapped: false };
+  }
+  const slot = state.slots[slotIndex];
+  const loadedFrame = slot.frame;
+  if (!loadedFrame) {
+    return {
+      state: { ...state, loadingSlot: null, loadingGen: 0 },
+      ackSeq: null,
+      swapped: false,
+    };
+  }
+  if (expectedSeq !== undefined && loadedFrame.seq !== expectedSeq) {
+    return { state, ackSeq: null, swapped: false };
+  }
+  const nextSlots: [PortalBufferSlot, PortalBufferSlot] = [state.slots[0], state.slots[1]];
+  nextSlots[slotIndex] = { ...slot, loaded: true };
+  const ackSeq = loadedFrame.seq;
+  const promoted: PortalDoubleBufferState = {
+    ...state,
+    frontIndex: slotIndex,
+    frontReady: true,
+    slots: nextSlots,
+    loadingSlot: null,
+    loadingGen: 0,
+    pending: null,
+    lastAckedSeq: Math.max(state.lastAckedSeq, ackSeq),
+  };
+  if (state.pending) {
+    const follow = startDecodeOnIdleState(promoted, state.pending);
+    return {
+      state: follow.state,
+      ackSeq: follow.ackSeq !== null ? Math.max(ackSeq, follow.ackSeq) : ackSeq,
+      swapped: true,
+    };
+  }
+  return { state: promoted, ackSeq, swapped: true };
+}
+
+/**
+ * Called when `<Image>` fires `onError` (or settles via `onLoadEnd` without `onLoad`) for the
+ * in-flight back buffer. Preserves the last valid visible front layer (zero blank flash),
+ * unblocks hostd's ACK window, and immediately advances to any coalesced `pending` frame.
+ */
+export function failPortalBufferLoad(
+  state: PortalDoubleBufferState,
+  slotIndex: 0 | 1,
+  generation: number,
+  expectedSeq?: number,
+): PortalBufferTransition {
+  if (state.loadingSlot !== slotIndex || state.loadingGen !== generation) {
+    return { state, ackSeq: null, swapped: false };
+  }
+  const failedFrame = state.slots[slotIndex].frame;
+  if (expectedSeq !== undefined && failedFrame && failedFrame.seq !== expectedSeq) {
+    return { state, ackSeq: null, swapped: false };
+  }
+  const nextSlots: [PortalBufferSlot, PortalBufferSlot] = [state.slots[0], state.slots[1]];
+  nextSlots[slotIndex] = { frame: null, generation: state.nextGen, loaded: false };
+  const ackSeq = failedFrame ? failedFrame.seq : null;
+  const recovered: PortalDoubleBufferState = {
+    ...state,
+    slots: nextSlots,
+    loadingSlot: null,
+    loadingGen: 0,
+    pending: null,
+    lastAckedSeq: ackSeq !== null ? Math.max(state.lastAckedSeq, ackSeq) : state.lastAckedSeq,
+    nextGen: state.nextGen + 1,
+  };
+  if (state.pending) {
+    const follow = startDecodeOnIdleState(recovered, state.pending);
+    const mergedAck =
+      ackSeq !== null && follow.ackSeq !== null
+        ? Math.max(ackSeq, follow.ackSeq)
+        : (follow.ackSeq ?? ackSeq);
+    return {
+      state: follow.state,
+      ackSeq: mergedAck,
+      swapped: follow.swapped,
+    };
+  }
+  return { state: recovered, ackSeq, swapped: false };
+}
+
+export interface PortalFrameStageHandle {
+  pushFrame: (frame: PortalFramePayload) => void;
+  reset: () => void;
+}
+
+interface PortalFrameStageProps {
+  zoom: number;
+  panOffsetX: number;
+  panOffsetY: number;
+  onAckFrame: (seq: number, bytes: number) => void;
+  onFrameVisualReady: (frame: { width?: number; height?: number }) => void;
+}
+
+/**
+ * Isolated `React.memo` double-buffered remote desktop frame renderer.
+ * Maintains two stacked `<Image fadeDuration={0} resizeMode="contain">` layers: the front layer
+ * stays untouched with referentially stable `source` while the back layer decodes the next frame,
+ * swapping atomically on `onLoad` and gating hostd frame ACKs strictly on decode completion.
+ */
+export const PortalFrameStage = memo(
+  forwardRef<PortalFrameStageHandle, PortalFrameStageProps>(function PortalFrameStage(
+    { zoom, panOffsetX, panOffsetY, onAckFrame, onFrameVisualReady },
+    ref,
+  ) {
+    const [buf, setBuf] = useState<PortalDoubleBufferState>(createInitialPortalDoubleBufferState);
+    const bufRef = useRef<PortalDoubleBufferState>(buf);
+    const bytesBySeqRef = useRef<Map<number, number>>(new Map());
+    const onAckRef = useRef(onAckFrame);
+    onAckRef.current = onAckFrame;
+    const onVisualReadyRef = useRef(onFrameVisualReady);
+    onVisualReadyRef.current = onFrameVisualReady;
+
+    const emitAck = useCallback((seq: number | null) => {
+      if (seq === null) return;
+      const bytes = bytesBySeqRef.current.get(seq) ?? 0;
+      bytesBySeqRef.current.delete(seq);
+      if (bytesBySeqRef.current.size > 8) {
+        for (const k of bytesBySeqRef.current.keys()) {
+          if (k <= seq) bytesBySeqRef.current.delete(k);
+        }
+      }
+      onAckRef.current(seq, bytes);
+    }, []);
+
+    useImperativeHandle(
+      ref,
+      () => ({
+        pushFrame(frame: PortalFramePayload) {
+          const uri = resolveFastMobilePortalFrameUri(frame);
+          if (!uri) return;
+          const seq = typeof frame.seq === "number" ? frame.seq : 0;
+          bytesBySeqRef.current.set(seq, measurePortalFrameBytes(frame));
+          const res = enqueuePortalBufferFrame(bufRef.current, {
+            portalId: frame.portalId,
+            seq,
+            uri,
+            width: frame.width,
+            height: frame.height,
+          });
+          if (res.state !== bufRef.current) {
+            bufRef.current = res.state;
+            setBuf(res.state);
+          }
+          if (res.swapped) {
+            const visible = res.state.slots[res.state.frontIndex].frame;
+            if (visible) onVisualReadyRef.current({ width: visible.width, height: visible.height });
+          }
+          emitAck(res.ackSeq);
+        },
+        reset() {
+          bytesBySeqRef.current.clear();
+          const fresh = createInitialPortalDoubleBufferState();
+          bufRef.current = fresh;
+          setBuf(fresh);
+        },
+      }),
+      [emitAck],
+    );
+
+    const handleLoad = useCallback(
+      (slotIndex: 0 | 1, generation: number, slotSeq?: number) => {
+        const res = completePortalBufferLoad(bufRef.current, slotIndex, generation, slotSeq);
+        if (res.state !== bufRef.current) {
+          bufRef.current = res.state;
+          setBuf(res.state);
+        }
+        if (res.swapped) {
+          const visible = res.state.slots[res.state.frontIndex].frame;
+          if (visible) onVisualReadyRef.current({ width: visible.width, height: visible.height });
+        }
+        emitAck(res.ackSeq);
+      },
+      [emitAck],
+    );
+
+    const handleError = useCallback(
+      (slotIndex: 0 | 1, generation: number, slotSeq?: number) => {
+        const res = failPortalBufferLoad(bufRef.current, slotIndex, generation, slotSeq);
+        if (res.state !== bufRef.current) {
+          bufRef.current = res.state;
+          setBuf(res.state);
+        }
+        if (res.swapped) {
+          const visible = res.state.slots[res.state.frontIndex].frame;
+          if (visible) onVisualReadyRef.current({ width: visible.width, height: visible.height });
+        }
+        emitAck(res.ackSeq);
+      },
+      [emitAck],
+    );
+
+    const handleLoadEnd = useCallback(
+      (slotIndex: 0 | 1, generation: number, slotSeq?: number) => {
+        // Defensive recovery: if RN completes a decode cycle without firing onLoad or onError,
+        // settle the in-flight slot so the double buffer can never deadlock.
+        if (bufRef.current.loadingSlot === slotIndex && bufRef.current.loadingGen === generation) {
+          handleError(slotIndex, generation, slotSeq);
+        }
+      },
+      [handleError],
+    );
+
+    const slot0 = buf.slots[0];
+    const slot1 = buf.slots[1];
+    const seq0 = slot0.frame?.seq;
+    const seq1 = slot1.frame?.seq;
+    const uri0 = slot0.frame?.uri ?? null;
+    const uri1 = slot1.frame?.uri ?? null;
+    const source0 = useMemo(() => (uri0 ? { uri: uri0 } : undefined), [uri0]);
+    const source1 = useMemo(() => (uri1 ? { uri: uri1 } : undefined), [uri1]);
+
+    const frontIs0 = buf.frontIndex === 0;
+    const opacity0 = buf.frontReady ? (frontIs0 ? 1 : 0) : 1;
+    const opacity1 = buf.frontReady ? (frontIs0 ? 0 : 1) : 0;
+
+    return (
+      <View
+        collapsable={false}
+        pointerEvents="none"
+        style={{
+          width: "100%",
+          height: "100%",
+          transform: [{ translateX: panOffsetX }, { translateY: panOffsetY }, { scale: zoom }],
+        }}
+      >
+        {source0 ? (
+          <Image
+            source={source0}
+            fadeDuration={0}
+            resizeMode="contain"
+            onLoad={() => handleLoad(0, slot0.generation, seq0)}
+            onError={() => handleError(0, slot0.generation, seq0)}
+            onLoadEnd={() => handleLoadEnd(0, slot0.generation, seq0)}
+            style={[
+              portalStageStyles.layer,
+              { opacity: opacity0, zIndex: frontIs0 ? 2 : 1 },
+            ]}
+          />
+        ) : null}
+        {source1 ? (
+          <Image
+            source={source1}
+            fadeDuration={0}
+            resizeMode="contain"
+            onLoad={() => handleLoad(1, slot1.generation, seq1)}
+            onError={() => handleError(1, slot1.generation, seq1)}
+            onLoadEnd={() => handleLoadEnd(1, slot1.generation, seq1)}
+            style={[
+              portalStageStyles.layer,
+              { opacity: opacity1, zIndex: frontIs0 ? 1 : 2 },
+            ]}
+          />
+        ) : null}
+      </View>
+    );
+  }),
+);
+
+const portalStageStyles = StyleSheet.create({
+  layer: {
+    position: "absolute",
+    top: 0,
+    left: 0,
+    right: 0,
+    bottom: 0,
+    width: "100%",
+    height: "100%",
+  },
+});
+
+// ---------------------------------------------------------------------------
+// Swipe-Down Bottom Drawer Sheet (Native-Driver Finger Tracking)
+// ---------------------------------------------------------------------------
+
+function PortalDrawerSheet({
+  visible,
+  title,
+  sub,
+  onDismiss,
+  children,
+}: {
+  visible: boolean;
+  title: string;
+  sub?: string;
+  onDismiss: () => void;
+  children: ReactNode;
+}) {
+  const p = usePalette();
+  const insets = useSafeAreaInsets();
+  const translateY = useRef(new Animated.Value(0)).current;
+  const onDismissRef = useRef(onDismiss);
+  onDismissRef.current = onDismiss;
+
+  useEffect(() => {
+    if (visible) {
+      translateY.setValue(0);
+    }
+  }, [translateY, visible]);
+
+  const handlePan = useMemo(
+    () =>
+      PanResponder.create({
+        onStartShouldSetPanResponder: () => true,
+        onMoveShouldSetPanResponder: (_, g) => Math.abs(g.dy) > 4,
+        onPanResponderMove: (_, g) => {
+          translateY.setValue(Math.max(0, g.dy));
+        },
+        onPanResponderRelease: (_, g) => {
+          if (shouldDismissPortalDrawer(g.dy, g.vy)) {
+            Animated.timing(translateY, {
+              toValue: PORTAL_DRAWER_OFFSCREEN_Y,
+              duration: PORTAL_DRAWER_ANIM_MS,
+              easing: Easing.out(Easing.cubic),
+              useNativeDriver: true,
+            }).start(() => onDismissRef.current());
+          } else {
+            Animated.timing(translateY, {
+              toValue: 0,
+              duration: PORTAL_DRAWER_ANIM_MS,
+              easing: Easing.out(Easing.cubic),
+              useNativeDriver: true,
+            }).start();
+          }
+        },
+        onPanResponderTerminate: () => {
+          Animated.timing(translateY, {
+            toValue: 0,
+            duration: PORTAL_DRAWER_ANIM_MS,
+            easing: Easing.out(Easing.cubic),
+            useNativeDriver: true,
+          }).start();
+        },
+      }),
+    [translateY],
+  );
+
+  if (!visible) return null;
+
+  return (
+    <Modal visible transparent animationType="fade" onRequestClose={onDismiss}>
+      <View style={{ flex: 1, justifyContent: "flex-end" }}>
+        <Pressable
+          accessibilityRole="button"
+          accessibilityLabel="关闭面板"
+          onPress={onDismiss}
+          style={{
+            position: "absolute",
+            top: 0,
+            left: 0,
+            right: 0,
+            bottom: 0,
+            backgroundColor: p.scrim,
+          }}
+        />
+        <Animated.View
+          accessibilityViewIsModal
+          style={{
+            maxHeight: "82%",
+            backgroundColor: p.page,
+            borderTopLeftRadius: radius.card,
+            borderTopRightRadius: radius.card,
+            borderTopWidth: 1,
+            borderColor: p.divider,
+            overflow: "hidden",
+            transform: [{ translateY }],
+          }}
+        >
+          <View {...handlePan.panHandlers} style={{ paddingTop: space.sm, paddingBottom: space.xs }}>
+            <View style={{ alignItems: "center", paddingBottom: space.sm }}>
+              <View style={{ width: 40, height: 4, borderRadius: 2, backgroundColor: p.sheetHandle }} />
+            </View>
+            <View
+              style={{
+                flexDirection: "row",
+                alignItems: "center",
+                justifyContent: "space-between",
+                paddingHorizontal: space.lg,
+                gap: space.md,
+              }}
+            >
+              <View style={{ flex: 1, minWidth: 0 }}>
+                <Text numberOfLines={1} style={{ fontFamily: fonts.bodyBold, fontSize: 17, color: p.ink }}>
+                  {title}
+                </Text>
+                {sub ? (
+                  <Text numberOfLines={1} style={{ fontSize: 12, color: p.muted, marginTop: 2 }}>
+                    {sub}
+                  </Text>
+                ) : null}
+              </View>
+              <Pressable
+                accessibilityRole="button"
+                accessibilityLabel="关闭"
+                onPress={onDismiss}
+                style={({ pressed }) => ({
+                  width: 34,
+                  height: 34,
+                  borderRadius: 17,
+                  alignItems: "center",
+                  justifyContent: "center",
+                  backgroundColor: pressed ? p.surface3 : p.surface2,
+                })}
+              >
+                <MaterialCommunityIcons name="close" size={18} color={p.ink} />
+              </Pressable>
+            </View>
+          </View>
+          <ScrollView
+            keyboardShouldPersistTaps="handled"
+            contentContainerStyle={{
+              paddingHorizontal: space.lg,
+              paddingTop: space.sm,
+              paddingBottom: Math.max(insets.bottom, space.md) + space.lg,
+              gap: space.md,
+            }}
+          >
+            {children}
+          </ScrollView>
+        </Animated.View>
+      </View>
+    </Modal>
+  );
+}
+
+// ---------------------------------------------------------------------------
+// Portal Helpers & OpenCU Exported Contracts
+// ---------------------------------------------------------------------------
 
 function portalItemIcon(
   item: Pick<PortalItem, "kind" | "egoSpace" | "computerUse">,
@@ -133,11 +868,11 @@ function cuOwnershipTone(
     case "agentHandoff":
       return { bg: p.warnContainer, fg: p.warn, border: p.warn };
     case "user":
-      return { bg: p.mintContainer, fg: p.mint, border: p.mint };
+      return { bg: p.accentContainer, fg: p.accentText, border: p.accentBorder };
     case "stoppedByPerson":
       return { bg: p.errorContainer, fg: p.error, border: p.errorBorder };
     default:
-      return { bg: p.accentContainer, fg: p.accentText, border: p.accentBorder };
+      return { bg: p.surface2, fg: p.ink, border: p.divider };
   }
 }
 
@@ -197,8 +932,6 @@ export function isFreshAiCursor(
   if (!Number.isFinite(cursor.x) || !Number.isFinite(cursor.y) || !Number.isFinite(cursor.at)) return false;
   return nowMs - cursor.at <= AI_CURSOR_STALE_MS;
 }
-
-const MOBILE_CURSOR_CLOCK_SKEW_CLAMP_MS = 500;
 
 export interface MobileCursorClockEntry {
   sig: string;
@@ -781,7 +1514,7 @@ export function MobilePortalBanner({
       <View style={{ flexDirection: "row", alignItems: "center", justifyContent: "flex-end", paddingHorizontal: space.lg, paddingTop: 2 }}>
         <Pressable
           accessibilityRole="button"
-          accessibilityLabel={top ? `展开跨端回传画面 (${items.length})` : "打开跨端回传画面"}
+          accessibilityLabel={top ? `展开远程画面 (${items.length})` : "打开远程画面"}
           onPress={() => onOpenModal(top ?? undefined)}
           style={({ pressed }) => ({
             flexDirection: "row",
@@ -802,8 +1535,8 @@ export function MobilePortalBanner({
                 ? `${cuPlatformModeLabel(top.computerUse)} · ${cuOwnershipLabel(top.computerUse.ownership)}`
                 : top.egoSpace
                   ? `EG · ${egoPhaseText(top.egoSpace.phase)}`
-                  : `回传窗口 · ${items.length}`
-              : "回传窗口"}
+                  : `远程画面 · ${items.length}`
+              : "远程画面"}
           </Text>
         </Pressable>
       </View>
@@ -832,7 +1565,7 @@ export function MobilePortalBanner({
   return (
     <Pressable
       accessibilityRole="button"
-      accessibilityLabel={`展开回传窗口 ${top.title}`}
+      accessibilityLabel={`展开远程画面 ${top.title}`}
       onPress={() => onOpenModal(top)}
       style={({ pressed }) => ({
         marginHorizontal: space.lg,
@@ -873,7 +1606,7 @@ export function MobilePortalBanner({
           ) : null}
         </View>
         <Text numberOfLines={1} style={{ fontSize: 11.5, color: p.muted }}>
-          {items.length > 1 ? `${items.length} 个回传会话 · ` : ""}
+          {items.length > 1 ? `${items.length} 个会话 · ` : ""}
           {top.computerUse
             ? `${cuPlatformModeLabel(top.computerUse)}${cuBannerSummary ? ` · ${cuBannerSummary}` : " · 点击展开操作"}`
             : top.egoSpace
@@ -886,20 +1619,11 @@ export function MobilePortalBanner({
   );
 }
 
-const WHEEL_FLUSH_INTERVAL_MS = 32;
-const INITIAL_VIEWPORT: PortalViewportTransform = { zoom: PORTAL_ZOOM_MIN, panX: 0, panY: 0 };
+// ---------------------------------------------------------------------------
+// Main Modal (Hidden Short-Circuit Prevents Background Re-Renders)
+// ---------------------------------------------------------------------------
 
-export function MobilePortalModal({
-  visible,
-  agent,
-  host,
-  items: propItems,
-  initialItem,
-  initialWindowId,
-  autoOpenScreen = false,
-  onDismiss,
-  onChanged,
-}: {
+export interface MobilePortalModalProps {
   visible: boolean;
   agent?: Agent | null;
   host?: Device | null;
@@ -909,7 +1633,24 @@ export function MobilePortalModal({
   autoOpenScreen?: boolean;
   onDismiss: () => void;
   onChanged?: () => void;
-}) {
+}
+
+export function MobilePortalModal(props: MobilePortalModalProps) {
+  if (!props.visible) return null;
+  return <MobilePortalModalContent {...props} />;
+}
+
+function MobilePortalModalContent({
+  visible,
+  agent,
+  host,
+  items: propItems,
+  initialItem,
+  initialWindowId,
+  autoOpenScreen = false,
+  onDismiss,
+  onChanged,
+}: MobilePortalModalProps) {
   const p = usePalette();
   const insets = useSafeAreaInsets();
   const deviceId = agent?.deviceId ?? host?.id ?? "";
@@ -921,13 +1662,14 @@ export function MobilePortalModal({
   const items = propItems ?? hostItems;
   const [selectedId, setSelectedId] = useState<string | null>(initialItem?.id ?? null);
   const [itemPatch, setItemPatch] = useState<PortalItem | null>(null);
-  const [frame, setFrame] = useState<PortalFramePayload | null>(null);
+  const [hasFrame, setHasFrame] = useState(false);
+  const [frameDims, setFrameDims] = useState<{ width?: number; height?: number }>({});
   const [heartbeat, setHeartbeat] = useState<PortalHeartbeatPayload | null>(null);
   const [metrics, setMetrics] = useState<{ fps: number; kbps: number }>({ fps: 0, kbps: 0 });
   const [, setTransportTick] = useState(0);
   const [boxSize, setBoxSize] = useState(() => {
     const win = Dimensions.get("window");
-    return { width: Math.max(320, win.width || 360), height: 320 };
+    return { width: Math.max(320, win.width || 360), height: Math.max(360, (win.height || 720) - 180) };
   });
   const [urlInput, setUrlInput] = useState("");
   const [textInput, setTextInput] = useState("");
@@ -937,22 +1679,24 @@ export function MobilePortalModal({
   const [cuActionBusy, setCuActionBusy] = useState<"takeover" | "resume" | "stop" | null>(null);
   const [aiCursorActive, setAiCursorActive] = useState(false);
 
-  // Remote desktop controls, fullscreen & multi-touch viewport
+  // Remote desktop controls, sheets, fullscreen & multi-touch viewport
   const [windows, setWindows] = useState<RemoteWindowInfo[]>([]);
   const [caps, setCaps] = useState<HostPortalCapabilities | null>(null);
   const [controlMode, setControlMode] = useState<"trackpad" | "touch" | "view">("trackpad");
-  const [presetId, setPresetId] = useState<string>("hd30");
+  const [presetId, setPresetId] = useState<MobilePortalPreset["id"]>(DEFAULT_MOBILE_PORTAL_PRESET_ID);
   const [viewport, setViewport] = useState<PortalViewportTransform>(INITIAL_VIEWPORT);
   const [fullscreen, setFullscreen] = useState(false);
   const [landscapeRotated, setLandscapeRotated] = useState(false);
   const [fullscreenToolbarVisible, setFullscreenToolbarVisible] = useState(true);
-  const [fullscreenKeyboardOpen, setFullscreenKeyboardOpen] = useState(false);
+  const [keyboardOpen, setKeyboardOpen] = useState(false);
+  const [qualitySheetOpen, setQualitySheetOpen] = useState(false);
+  const [moreSheetOpen, setMoreSheetOpen] = useState(false);
   const [longPressDragging, setLongPressDragging] = useState(false);
   const [cursorNxNy, setCursorNxNy] = useState<{ nx: number; ny: number }>({ nx: 0.5, ny: 0.5 });
   const [dragLocked, setDragLocked] = useState(false);
   const [stageTouching, setStageTouching] = useState(false);
   const [latchedMods, setLatchedMods] = useState<string[]>([]);
-  const [clipInfo, setClipInfo] = useState<string | null>(null);
+  const [statusNotice, setStatusNotice] = useState<string | null>(null);
 
   // Reveal / file preview state
   const [dirPath, setDirPath] = useState(agent?.cwd || "~");
@@ -961,7 +1705,12 @@ export function MobilePortalModal({
   const [previewTitle, setPreviewTitle] = useState<string | null>(null);
   const [previewText, setPreviewText] = useState<string | null>(null);
   const [previewImg, setPreviewImg] = useState<string | null>(null);
-  const [p2pUrl, setP2pUrl] = useState<string | null>(null);
+  const [directFileUrl, setDirectFileUrl] = useState<string | null>(null);
+
+  const stageRef = useRef<PortalFrameStageHandle | null>(null);
+  const lastFrameRef = useRef<PortalFramePayload | null>(null);
+  const streamSubRef = useRef<StreamSubscription | null>(null);
+  const ackSinkRef = useRef<((seq: number) => void) | null>(null);
   const previewLoadAbortRef = useRef<AbortController | null>(null);
   const lastRawCursorByKeyRef = useRef<Map<string, MobileCursorClockEntry>>(new Map());
   const autoOpenedForRef = useRef<string | null>(null);
@@ -976,7 +1725,7 @@ export function MobilePortalModal({
   }, []);
 
   useEffect(() => {
-    if (!visible) {
+    return () => {
       previewLoadAbortRef.current?.abort();
       previewLoadAbortRef.current = null;
       lastRawCursorByKeyRef.current.clear();
@@ -986,22 +1735,8 @@ export function MobilePortalModal({
         longPressTimerRef.current = null;
       }
       gestureClassifierRef.current.reset();
-      setLongPressDragging(false);
-      setFullscreen(false);
-      setLandscapeRotated(false);
-      setFullscreenKeyboardOpen(false);
-      setFullscreenToolbarVisible(true);
-      resetViewport();
-    }
-    return () => {
-      previewLoadAbortRef.current?.abort();
-      previewLoadAbortRef.current = null;
-      if (longPressTimerRef.current) {
-        clearTimeout(longPressTimerRef.current);
-        longPressTimerRef.current = null;
-      }
     };
-  }, [resetViewport, visible]);
+  }, []);
 
   useEffect(() => {
     if (!visible) return;
@@ -1012,7 +1747,7 @@ export function MobilePortalModal({
   useEffect(() => {
     if (!visible || !deviceId) return;
     ensureDirectLinkNow(deviceId);
-    const timer = setInterval(() => setTransportTick((n) => n + 1), 1000);
+    const timer = setInterval(() => setTransportTick((n) => n + 1), STREAM_STATS_POLL_INTERVAL_MS);
     return () => clearInterval(timer);
   }, [deviceId, visible]);
 
@@ -1105,9 +1840,39 @@ export function MobilePortalModal({
   const baseActive = items.find((x) => x.id === selectedId) ?? items[0] ?? null;
   const active = baseActive && itemPatch && itemPatch.id === baseActive.id ? itemPatch : baseActive;
 
-  const activePreset = MOBILE_PRESETS.find((x) => x.id === presetId) ?? MOBILE_PRESETS[1]!;
-  const presetRef = useRef(activePreset);
+  const activePreset = MOBILE_PRESETS.find((x) => x.id === presetId) ?? MOBILE_PRESETS[0]!;
+  const presetRef = useRef<MobilePortalPreset>(activePreset);
   presetRef.current = activePreset;
+
+  const frameSizeRef = useRef<{ width?: number; height?: number }>({});
+  const statSamplesRef = useRef<Array<{ at: number; bytes: number }>>([]);
+  const lastFrameSeqRef = useRef(-1);
+
+  const recomputeMetrics = useCallback(() => {
+    const now = Date.now();
+    const kept = statSamplesRef.current.filter((s) => now - s.at <= STREAM_METRICS_WINDOW_MS);
+    statSamplesRef.current = kept;
+    const fps = kept.length;
+    const totalBytes = kept.reduce((acc, s) => acc + s.bytes, 0);
+    const kbps = Math.round(totalBytes / 1024);
+    setMetrics((prev) => (prev.fps === fps && prev.kbps === kbps ? prev : { fps, kbps }));
+  }, []);
+
+  const handleStageAckFrame = useCallback((seq: number, bytes: number) => {
+    if (seq !== lastFrameSeqRef.current) {
+      lastFrameSeqRef.current = seq;
+      statSamplesRef.current.push({ at: Date.now(), bytes });
+    }
+    ackSinkRef.current?.(seq);
+  }, []);
+
+  const handleStageVisualReady = useCallback((dims: { width?: number; height?: number }) => {
+    frameSizeRef.current = dims;
+    setHasFrame(true);
+    setFrameDims((prev) =>
+      prev.width === dims.width && prev.height === dims.height ? prev : dims,
+    );
+  }, []);
 
   const fetchFrameOnce = useCallback(async () => {
     if (!active || !deviceId) return;
@@ -1117,45 +1882,41 @@ export function MobilePortalModal({
         deviceId,
         "portal.frame",
         { portalId: active.id, maxWidth: cfg.maxWidth, quality: cfg.quality, showCursor: true },
-        12_000,
+        PORTAL_FRAME_CAPTURE_TIMEOUT_MS,
       );
       if (res.item) setItemPatch(normalizeIncomingPortalItemCursor(res.item, lastRawCursorByKeyRef.current));
-      if (res.frame && (res.frame.data || res.frame.rawBytes?.byteLength)) setFrame(res.frame);
+      if (res.frame && (res.frame.data || res.frame.rawBytes?.byteLength)) {
+        lastFrameRef.current = res.frame;
+        frameSizeRef.current = { width: res.frame.width, height: res.frame.height };
+        stageRef.current?.pushFrame(res.frame);
+      }
     } catch (e) {
       setErr(friendlyError(e));
     }
   }, [active, deviceId]);
 
-  const statSamplesRef = useRef<Array<{ at: number; bytes: number }>>([]);
-  const lastFrameSeqRef = useRef(-1);
-
-  const recomputeMetrics = useCallback(() => {
-    const now = Date.now();
-    const kept = statSamplesRef.current.filter((s) => now - s.at <= 1000);
-    statSamplesRef.current = kept;
-    const fps = kept.length;
-    const totalBytes = kept.reduce((acc, s) => acc + s.bytes, 0);
-    const kbps = Math.round(totalBytes / 1024);
-    setMetrics((prev) => (prev.fps === fps && prev.kbps === kbps ? prev : { fps, kbps }));
-  }, []);
-
   useEffect(() => {
     setDragLocked(false);
     setLongPressDragging(false);
     setLatchedMods([]);
-    setClipInfo(null);
+    setStatusNotice(null);
     setCuActionBusy(null);
     resetViewport();
     setHeartbeat(null);
+    setHasFrame(false);
+    setFrameDims({});
+    lastFrameRef.current = null;
+    frameSizeRef.current = {};
     statSamplesRef.current = [];
     lastFrameSeqRef.current = -1;
     lastRawCursorByKeyRef.current.clear();
+    stageRef.current?.reset();
     setMetrics({ fps: 0, kbps: 0 });
   }, [active?.id, resetViewport]);
 
   useEffect(() => {
     if (!visible || !active || (active.kind !== "browser" && active.kind !== "window")) return;
-    const timer = setInterval(recomputeMetrics, 500);
+    const timer = setInterval(recomputeMetrics, STREAM_STATS_POLL_INTERVAL_MS);
     return () => clearInterval(timer);
   }, [active?.id, active?.kind, recomputeMetrics, visible]);
 
@@ -1165,21 +1926,21 @@ export function MobilePortalModal({
     setItemPatch(null);
     setUrlInput(active.url ?? "");
     if (active.kind !== "browser" && active.kind !== "window") {
-      setFrame(null);
+      stageRef.current?.reset();
+      setHasFrame(false);
       return;
     }
     let alive = true;
     let ackInFlight = false;
     let pendingAckSeq = 0;
     let lastAckedSeq = 0;
-    const cfg = presetRef.current;
 
     const flushAck = () => {
       if (!alive || ackInFlight || pendingAckSeq <= lastAckedSeq) return;
       const seq = pendingAckSeq;
       ackInFlight = true;
       lastAckedSeq = seq;
-      // The active transport bounds this receipt by the host's next probe.
+      // Frame ACK is gated by PortalFrameStage onLoad so hostd paces capture to real decode speed.
       void call(deviceId, "portal.input", { portalId: active.id, input: { type: "ack", seq } })
         .catch(() => {})
         .finally(() => {
@@ -1188,16 +1949,24 @@ export function MobilePortalModal({
         });
     };
 
+    ackSinkRef.current = (seq: number) => {
+      if (!alive || seq <= pendingAckSeq) return;
+      pendingAckSeq = seq;
+      flushAck();
+    };
+
     const progress = new PortalFrameProgress();
     let capturing = false;
     const capture = () => {
       if (capturing || !alive) return;
       capturing = true;
+      // Always read the latest presetRef so idle tail repairs never revert to the initial preset.
+      const latestCfg = presetRef.current;
       void call(
         deviceId,
         "portal.frame",
-        { portalId: active.id, maxWidth: cfg.maxWidth, quality: cfg.quality, showCursor: true },
-        12_000,
+        { portalId: active.id, maxWidth: latestCfg.maxWidth, quality: latestCfg.quality, showCursor: true },
+        PORTAL_FRAME_CAPTURE_TIMEOUT_MS,
       )
         .then((res) => {
           if (!alive) return;
@@ -1208,24 +1977,34 @@ export function MobilePortalModal({
             (res.frame.data || res.frame.rawBytes?.byteLength) &&
             progress.accept(res.frame.seq)
           ) {
-            setFrame(res.frame);
+            lastFrameRef.current = res.frame;
+            frameSizeRef.current = { width: res.frame.width, height: res.frame.height };
+            stageRef.current?.pushFrame(res.frame);
           }
         })
         .catch(() => {})
-        .finally(() => { capturing = false; });
+        .finally(() => {
+          capturing = false;
+        });
     };
     capture();
+
+    const buildStreamParams = () => {
+      const latestCfg = presetRef.current;
+      return {
+        portalId: active.id,
+        fps: latestCfg.fps,
+        maxWidth: latestCfg.maxWidth,
+        quality: latestCfg.quality,
+        showCursor: true,
+        binaryFrames: true,
+      };
+    };
+
     const unsub = subscribe(
       deviceId,
       "portal",
-      {
-        portalId: active.id,
-        fps: cfg.fps,
-        maxWidth: cfg.maxWidth,
-        quality: cfg.quality,
-        showCursor: true,
-        binaryFrames: true,
-      },
+      buildStreamParams,
       (raw) => {
         const ev = raw as Partial<PortalStreamEvent>;
         if (!alive || !ev) return;
@@ -1245,27 +2024,20 @@ export function MobilePortalModal({
         ) {
           const f = ev as PortalFramePayload;
           if (!progress.accept(f.seq)) return;
-          setFrame(f);
-          if (typeof f.seq === "number") {
-            if (f.seq !== lastFrameSeqRef.current) {
-              lastFrameSeqRef.current = f.seq;
-              const bytes = measurePortalFrameBytes(f);
-              statSamplesRef.current.push({ at: Date.now(), bytes });
-              recomputeMetrics();
-            }
-            if (f.seq > pendingAckSeq) {
-              pendingAckSeq = f.seq;
-              flushAck();
-            }
-          }
+          lastFrameRef.current = f;
+          frameSizeRef.current = { width: f.width, height: f.height };
+          stageRef.current?.pushFrame(f);
         }
       },
     );
+    streamSubRef.current = unsub;
     return () => {
       alive = false;
+      ackSinkRef.current = null;
+      streamSubRef.current = null;
       unsub();
     };
-  }, [active?.id, active?.kind, active?.url, deviceId, recomputeMetrics, visible]);
+  }, [active?.id, active?.kind, active?.url, deviceId, visible]);
 
   const loadPreviewFile = useCallback(
     async (relOrAbs: string) => {
@@ -1276,7 +2048,7 @@ export function MobilePortalModal({
       setPreviewTitle(relOrAbs.split(/[\\/]/).pop() || relOrAbs);
       setPreviewText(null);
       setPreviewImg(null);
-      setP2pUrl(null);
+      setDirectFileUrl(null);
       try {
         const ep = getDirectEndpoint(deviceId);
         const html = /\.html?$/i.test(relOrAbs);
@@ -1284,13 +2056,18 @@ export function MobilePortalModal({
           const ticket = await call(deviceId, "portal.fileTicket", { agent: agentKey, path: relOrAbs }).catch(() => null);
           if (ctrl.signal.aborted) return;
           if (ticket) {
-            const host = ep.addr.includes(":") ? `[${ep.addr}]` : ep.addr;
+            const hostAddr = ep.addr.includes(":") ? `[${ep.addr}]` : ep.addr;
             const entry = ticket.entryPath ? `/${encodeURIComponent(ticket.entryPath)}` : "";
-            setP2pUrl(`http://${host}:${ep.port}${DIRECT_PORTAL_FS_PREFIX}/${encodeURIComponent(ticket.token)}${entry}`);
+            setDirectFileUrl(`http://${hostAddr}:${ep.port}${DIRECT_PORTAL_FS_PREFIX}/${encodeURIComponent(ticket.token)}${entry}`);
             if (html) {
-              const prefix = ticket.size ? await call(deviceId, "files.read", {
-                agent: agentKey, path: relOrAbs, offset: 0, maxBytes: HTML_SNIPPET_BYTES,
-              }).catch(() => null) : null;
+              const prefix = ticket.size
+                ? await call(deviceId, "files.read", {
+                    agent: agentKey,
+                    path: relOrAbs,
+                    offset: 0,
+                    maxBytes: HTML_SNIPPET_BYTES,
+                  }).catch(() => null)
+                : null;
               if (!ctrl.signal.aborted) setPreviewText(mobileHtmlSummary(prefix?.text ?? "", ticket.size > 0));
               return;
             }
@@ -1354,7 +2131,7 @@ export function MobilePortalModal({
     async (input: PortalInputAction): Promise<{ clipboardText?: string } | null> => {
       if (!active || !deviceId || !canSendMobilePortalInput(active, input)) return null;
       try {
-        const res = await call(deviceId, "portal.input", { portalId: active.id, input }, 10_000);
+        const res = await call(deviceId, "portal.input", { portalId: active.id, input }, PORTAL_INPUT_RPC_TIMEOUT_MS);
         if (res.url) setUrlInput(res.url);
         return res;
       } catch (e) {
@@ -1376,13 +2153,16 @@ export function MobilePortalModal({
         const res = await call(deviceId, "portal.open", {
           ...(agentKey ? { agent: agentKey } : {}),
           kind,
-          ...(kind === "browser" ? { url: target } : { windowId: target || DIRECT_REMOTE_DESKTOP_WINDOW_ID, ...(customTitle ? { title: customTitle } : {}) }),
+          ...(kind === "browser"
+            ? { url: target }
+            : { windowId: target || DIRECT_REMOTE_DESKTOP_WINDOW_ID, ...(customTitle ? { title: customTitle } : {}) }),
         });
         if (propItems === undefined) {
           const norm = normalizeIncomingPortalItemCursor(res.item, lastRawCursorByKeyRef.current);
           setHostItems((prev) => [norm, ...prev.filter((x) => x.id !== norm.id)]);
         }
         setSelectedId(res.item.id);
+        setMoreSheetOpen(false);
         onChanged?.();
       } catch (e) {
         const errObj = e as { code?: string; message?: string };
@@ -1400,6 +2180,7 @@ export function MobilePortalModal({
 
   const closeCurrent = useCallback(async () => {
     if (!active || !deviceId) return;
+    setMoreSheetOpen(false);
     await call(deviceId, "portal.close", { portalId: active.id }).catch(() => {});
     if (propItems === undefined) {
       setHostItems((prev) => prev.filter((x) => x.id !== active.id));
@@ -1415,7 +2196,7 @@ export function MobilePortalModal({
     setCuActionBusy("takeover");
     setErr(null);
     try {
-      const res = await call(deviceId, "cu.takeover", { sessionId: cu.sessionId, actor: "user" }, 10_000);
+      const res = await call(deviceId, "cu.takeover", { sessionId: cu.sessionId, actor: "user" }, PORTAL_INPUT_RPC_TIMEOUT_MS);
       setItemPatch((prev) => {
         const base = prev && prev.id === active.id ? prev : active;
         if (!base.computerUse) return base;
@@ -1427,7 +2208,7 @@ export function MobilePortalModal({
       if (controlMode === "view") {
         setControlMode(cu.platform === "android" ? "touch" : "trackpad");
       }
-      setClipInfo("已接管，可直接操作远端画面");
+      setStatusNotice("已接管，可直接操作远端画面");
       onChanged?.();
     } catch (e) {
       setErr(friendlyError(e));
@@ -1442,7 +2223,7 @@ export function MobilePortalModal({
     setCuActionBusy("resume");
     setErr(null);
     try {
-      const res = await call(deviceId, "cu.resume", { sessionId: cu.sessionId, actor: "user" }, 10_000);
+      const res = await call(deviceId, "cu.resume", { sessionId: cu.sessionId, actor: "user" }, PORTAL_INPUT_RPC_TIMEOUT_MS);
       setItemPatch((prev) => {
         const base = prev && prev.id === active.id ? prev : active;
         if (!base.computerUse) return base;
@@ -1451,7 +2232,7 @@ export function MobilePortalModal({
           computerUse: { ...base.computerUse, ownership: res.ownership },
         };
       });
-      setClipInfo("已交还 AI 继续执行");
+      setStatusNotice("已交还 AI 继续执行");
       onChanged?.();
     } catch (e) {
       setErr(friendlyError(e));
@@ -1466,7 +2247,7 @@ export function MobilePortalModal({
     setCuActionBusy("stop");
     setErr(null);
     try {
-      const res = await call(deviceId, "cu.stop", { sessionId: cu.sessionId, actor: "user" }, 10_000);
+      const res = await call(deviceId, "cu.stop", { sessionId: cu.sessionId, actor: "user" }, PORTAL_INPUT_RPC_TIMEOUT_MS);
       setItemPatch((prev) => {
         const base = prev && prev.id === active.id ? prev : active;
         if (!base.computerUse) return base;
@@ -1480,7 +2261,7 @@ export function MobilePortalModal({
           },
         };
       });
-      setClipInfo("已人工急停，AI 操作已终止");
+      setStatusNotice("已人工急停，AI 操作已终止");
       onChanged?.();
     } catch (e) {
       setErr(friendlyError(e));
@@ -1518,10 +2299,21 @@ export function MobilePortalModal({
     });
   };
 
-  const handleSelectPreset = (nextId: string) => {
-    setPresetId(nextId);
+  const handleSelectPreset = (nextId: MobilePortalPreset["id"]) => {
     const next = MOBILE_PRESETS.find((x) => x.id === nextId);
-    if (!next || !active) return;
+    if (!next) return;
+    // Update ref synchronously before config RPC & stream param sync so rehome never sees a stale preset.
+    presetRef.current = next;
+    setPresetId(next.id);
+    if (!active) return;
+    streamSubRef.current?.updateParams?.({
+      portalId: active.id,
+      fps: next.fps,
+      maxWidth: next.maxWidth,
+      quality: next.quality,
+      showCursor: true,
+      binaryFrames: true,
+    });
     void sendInput({
       type: "config",
       fps: next.fps,
@@ -1529,6 +2321,7 @@ export function MobilePortalModal({
       quality: next.quality,
       showCursor: true,
     });
+    setStatusNotice(`画质已切换为「${next.label}」`);
   };
 
   const handlePushClipboard = async () => {
@@ -1536,11 +2329,12 @@ export function MobilePortalModal({
     try {
       const local = (await Clipboard.getStringAsync()) || textInput;
       if (!local) {
-        setClipInfo("本机剪贴板为空，可先输入文字后再同步");
+        setStatusNotice("本机剪贴板为空，可先输入文字后再同步");
         return;
       }
       await sendInput({ type: "clipboard", action: "set", text: local });
-      setClipInfo(`已同步到远端剪贴板（${local.length} 字符）`);
+      setStatusNotice(`已发送到远端剪贴板（${local.length} 字符）`);
+      setMoreSheetOpen(false);
     } catch (e) {
       setErr(friendlyError(e));
     }
@@ -1552,12 +2346,13 @@ export function MobilePortalModal({
       const res = await sendInput({ type: "clipboard", action: "get" });
       const txt = res?.clipboardText;
       if (!txt) {
-        setClipInfo("远端剪贴板暂无文本内容");
+        setStatusNotice("远端剪贴板暂无文本内容");
         return;
       }
       await Clipboard.setStringAsync(txt);
       const preview = txt.replace(/\s+/g, " ").slice(0, 28);
-      setClipInfo(`已拉取远端剪贴板：${preview}${txt.length > 28 ? "…" : ""}`);
+      setStatusNotice(`已拉取远端剪贴板：${preview}${txt.length > 28 ? "…" : ""}`);
+      setMoreSheetOpen(false);
     } catch (e) {
       setErr(friendlyError(e));
     }
@@ -1593,8 +2388,6 @@ export function MobilePortalModal({
   stageGeomRef.current = stageGeom;
   const viewportRef = useRef(viewport);
   viewportRef.current = viewport;
-  const frameSizeRef = useRef<{ width?: number; height?: number }>({ width: frame?.width, height: frame?.height });
-  frameSizeRef.current = { width: frame?.width, height: frame?.height };
   const dragLockRef = useRef(dragLocked);
   dragLockRef.current = dragLocked;
   const latchedModsRef = useRef(latchedMods);
@@ -1612,7 +2405,9 @@ export function MobilePortalModal({
     const pend = pendingMoveRef.current;
     if (!pend) return;
     const now = Date.now();
-    const minInterval = getDirectTransportInfo(deviceIdRef.current).isDirect ? 14 : 26;
+    const minInterval = getDirectTransportInfo(deviceIdRef.current).isDirect
+      ? POINTER_MOVE_INTERVAL_DIRECT_MS
+      : POINTER_MOVE_INTERVAL_RELAY_MS;
     const wait = minInterval - (now - lastMoveSentAtRef.current);
     if (wait > 0) {
       setTimeout(flushTrackpadMove, wait);
@@ -1945,11 +2740,10 @@ export function MobilePortalModal({
     });
   }, [clearLongPressTimer]);
 
-  const frameUri = useMemo(() => resolveMobilePortalFrameUri(frame), [frame]);
   const zoom = viewport.zoom;
   const panOffsetX = viewport.panX;
   const panOffsetY = viewport.panY;
-  const containedBox = computeContainedBox(stageGeom.width, stageGeom.height, frame?.width, frame?.height);
+  const containedBox = computeContainedBox(stageGeom.width, stageGeom.height, frameDims.width, frameDims.height);
   const cursorBoxX =
     stageGeom.width / 2 + panOffsetX + (containedBox.drawX + cursorNxNy.nx * containedBox.drawW - stageGeom.width / 2) * zoom;
   const cursorBoxY =
@@ -1958,23 +2752,27 @@ export function MobilePortalModal({
   const primaryCopyMod = isRemoteMac ? ["meta"] : ["ctrl"];
   const transport = getDirectTransportInfo(deviceId);
   const effectiveRtt = transport.rttMs ?? (typeof relayRttMs === "number" ? relayRttMs : null);
-  const streamMetricsText =
-    active && (active.kind === "browser" || active.kind === "window")
-      ? metrics.fps > 0
-        ? ` · ${metrics.fps}fps · ${metrics.kbps}KB/s`
-        : frame
-          ? ` · 静止省流 (${heartbeat?.fps ?? activePreset.fps}fps 就绪)`
-          : " · 等待首帧"
-      : "";
+  const transportPillText = formatMobileTransportPill(transport, effectiveRtt);
 
   const activeCu = active?.computerUse ?? null;
   const activeCuTone = activeCu ? cuOwnershipTone(activeCu.ownership, p) : null;
   const activeAiCursor = activeCu ? activeCu.cursor : active?.aiBrowserCursor;
   const activeAiOwnership = activeCu ? activeCu.ownership : active?.aiBrowserOwnership;
-  const canFullscreen = Boolean(active && (active.kind === "browser" || active.kind === "window"));
-  const showFullscreen = fullscreen && canFullscreen;
+  const isRemoteStageKind = Boolean(active && (active.kind === "browser" || active.kind === "window"));
+  const showFullscreen = fullscreen && isRemoteStageKind;
 
-  const enterFullscreen = (rotated = false) => {
+  // Re-seed the newly mounted PortalFrameStage immediately when toggling fullscreen/landscape
+  // so a static desktop stays visible without waiting for the host to emit a fresh frame.
+  useEffect(() => {
+    const cached = lastFrameRef.current;
+    if (isRemoteStageKind && active && cached && cached.portalId === active.id) {
+      stageRef.current?.pushFrame(cached);
+    }
+  }, [active?.id, isRemoteStageKind, showFullscreen]);
+
+  const enterFullscreen = (rotated = true) => {
+    setQualitySheetOpen(false);
+    setMoreSheetOpen(false);
     setLandscapeRotated(rotated);
     setFullscreenToolbarVisible(true);
     setFullscreen(true);
@@ -1983,8 +2781,13 @@ export function MobilePortalModal({
   const exitFullscreen = () => {
     setFullscreen(false);
     setLandscapeRotated(false);
-    setFullscreenKeyboardOpen(false);
+    setKeyboardOpen(false);
     resetViewport();
+  };
+
+  const toggleControlMode = () => {
+    if (!cuInteractive) return;
+    setControlMode((prev) => (prev === "trackpad" ? "touch" : "trackpad"));
   };
 
   const toggleQuickZoom = () => {
@@ -1994,8 +2797,17 @@ export function MobilePortalModal({
     setViewport(clamped);
   };
 
+  const sendTypedText = () => {
+    if (!canSendMobilePortalInput(active, { type: "text" })) return;
+    const txt = textInput;
+    if (!txt) return;
+    setTextInput("");
+    void sendInput({ type: "text", text: txt });
+  };
+
   const renderRemoteStageSurface = (isFull: boolean) => {
     const rotated = isFull && stageGeom.rotateDeg === 90;
+    const showPlaceholder = !hasFrame;
     return (
       <View
         onLayout={(e) => {
@@ -2003,112 +2815,116 @@ export function MobilePortalModal({
           if (width > 0 && height > 0) setBoxSize({ width, height });
         }}
         {...stageResponder.panHandlers}
-        style={
-          isFull
-            ? {
-                flex: 1,
-                width: "100%",
-                height: "100%",
-                overflow: "hidden",
-                backgroundColor: p.termBg,
-                alignItems: "center",
-                justifyContent: "center",
-              }
-            : {
-                width: "100%",
-                height: 320,
-                borderRadius: radius.card,
-                overflow: "hidden",
-                backgroundColor: p.surface2,
-                borderWidth: activeCuTone ? 1.5 : 1,
-                borderColor: activeCuTone ? activeCuTone.border : p.divider,
-                alignItems: "center",
-                justifyContent: "center",
-              }
-        }
+        style={{
+          flex: 1,
+          width: "100%",
+          height: "100%",
+          overflow: "hidden",
+          backgroundColor: p.termBg,
+          alignItems: "center",
+          justifyContent: "center",
+        }}
       >
-        {frame && frameUri ? (
+        <View
+          pointerEvents="none"
+          style={{
+            width: stageGeom.width,
+            height: stageGeom.height,
+            position: "relative",
+            overflow: "hidden",
+            transform: rotated ? [{ rotate: "90deg" }] : undefined,
+          }}
+        >
+          <PortalFrameStage
+            ref={stageRef}
+            zoom={zoom}
+            panOffsetX={panOffsetX}
+            panOffsetY={panOffsetY}
+            onAckFrame={handleStageAckFrame}
+            onFrameVisualReady={handleStageVisualReady}
+          />
+          {hasFrame && active ? (
+            <MobileAiCursorOverlay
+              portalId={active.id}
+              cursor={activeAiCursor}
+              ownership={activeAiOwnership}
+              boxW={stageGeom.width}
+              boxH={stageGeom.height}
+              imgW={frameDims.width}
+              imgH={frameDims.height}
+              zoom={zoom}
+              panOffsetX={panOffsetX}
+              panOffsetY={panOffsetY}
+              onActiveChange={setAiCursorActive}
+            />
+          ) : null}
+          {hasFrame && effectiveControlMode === "trackpad" && (!aiCursorActive || stageTouching) ? (
+            <View
+              pointerEvents="none"
+              style={{
+                position: "absolute",
+                left: Math.max(0, Math.min(stageGeom.width - 18, cursorBoxX)),
+                top: Math.max(0, Math.min(stageGeom.height - 18, cursorBoxY)),
+              }}
+            >
+              <Svg width={20} height={20} viewBox="0 0 24 24" fill="none">
+                <Path
+                  d="M5 3L19 12.2L12.1 13.7L8.6 20L5 3Z"
+                  fill="#FFFFFF"
+                  stroke="#18121E"
+                  strokeWidth={2}
+                  strokeLinejoin="round"
+                />
+              </Svg>
+            </View>
+          ) : null}
+        </View>
+
+        {showPlaceholder ? (
           <View
-            pointerEvents="none"
+            pointerEvents="box-none"
             style={{
-              width: stageGeom.width,
-              height: stageGeom.height,
-              position: "relative",
-              overflow: "hidden",
-              transform: rotated ? [{ rotate: "90deg" }] : undefined,
+              position: "absolute",
+              top: 0,
+              left: 0,
+              right: 0,
+              bottom: 0,
+              alignItems: "center",
+              justifyContent: "center",
+              paddingHorizontal: space.lg,
             }}
           >
-            <Image
-              source={{ uri: frameUri }}
-              resizeMode="contain"
-              style={{
-                width: "100%",
-                height: "100%",
-                transform: [{ translateX: panOffsetX }, { translateY: panOffsetY }, { scale: zoom }],
-              }}
-            />
-            {active ? (
-              <MobileAiCursorOverlay
-                portalId={active.id}
-                cursor={activeAiCursor}
-                ownership={activeAiOwnership}
-                boxW={stageGeom.width}
-                boxH={stageGeom.height}
-                imgW={frame.width}
-                imgH={frame.height}
-                zoom={zoom}
-                panOffsetX={panOffsetX}
-                panOffsetY={panOffsetY}
-                onActiveChange={setAiCursorActive}
-              />
-            ) : null}
-            {effectiveControlMode === "trackpad" && (!aiCursorActive || stageTouching) ? (
-              <View
-                pointerEvents="none"
-                style={{
-                  position: "absolute",
-                  left: Math.max(0, Math.min(stageGeom.width - 18, cursorBoxX)),
-                  top: Math.max(0, Math.min(stageGeom.height - 18, cursorBoxY)),
-                }}
-              >
-                <Svg width={20} height={20} viewBox="0 0 24 24" fill="none">
-                  <Path
-                    d="M5 3L19 12.2L12.1 13.7L8.6 20L5 3Z"
-                    fill="#FFFFFF"
-                    stroke="#18121E"
-                    strokeWidth={2}
-                    strokeLinejoin="round"
-                  />
-                </Svg>
+            {active?.streamError ? (
+              <View style={{ alignItems: "center", gap: space.sm }}>
+                <Text style={{ color: p.error, fontSize: 13.5, fontFamily: fonts.bodyBold, textAlign: "center" }}>
+                  暂时无法获取远端画面
+                </Text>
+                <Text style={{ color: p.termChromeMuted, fontSize: 12, textAlign: "center" }}>
+                  {active.streamError}
+                </Text>
+                <PocketButton size="sm" variant="soft" icon="refresh" onPress={() => void fetchFrameOnce()}>
+                  重试连接
+                </PocketButton>
               </View>
-            ) : null}
+            ) : active?.egoSpace && !active.windowId ? (
+              <View style={{ alignItems: "center", gap: space.xs }}>
+                <MaterialCommunityIcons name="compass-outline" size={26} color={p.accentText} />
+                <Text style={{ color: p.termFg, fontSize: 13.5, fontFamily: fonts.bodyBold, textAlign: "center" }}>
+                  {`EG 空间「${active.egoSpace.spaceName}」· ${egoPhaseText(active.egoSpace.phase)}`}
+                </Text>
+                <Text style={{ color: p.termChromeMuted, fontSize: 12, textAlign: "center" }}>
+                  {[active.egoSpace.activeTabTitle, active.egoSpace.lastAction].filter(Boolean).join(" · ") ||
+                    "当前仅同步 EG 空间状态"}
+                </Text>
+              </View>
+            ) : (
+              <View style={{ alignItems: "center", gap: space.sm }}>
+                <PocketSpinner size={24} />
+                <Text style={{ color: p.termChromeMuted, fontSize: 13 }}>正在连接远端画面…</Text>
+              </View>
+            )}
           </View>
-        ) : active?.streamError ? (
-          <View style={{ alignItems: "center", gap: space.sm, paddingHorizontal: space.lg }}>
-            <Text style={{ color: p.error, fontSize: 13, fontFamily: fonts.bodyBold, textAlign: "center" }}>
-              暂时无法获取远端画面
-            </Text>
-            <Text style={{ color: p.muted, fontSize: 12, textAlign: "center" }}>{active.streamError}</Text>
-            <PocketButton size="sm" variant="soft" icon="refresh" onPress={() => void fetchFrameOnce()}>
-              重试捕获
-            </PocketButton>
-          </View>
-        ) : active?.egoSpace && !active.windowId ? (
-          <View style={{ alignItems: "center", gap: space.xs, paddingHorizontal: space.lg }}>
-            <MaterialCommunityIcons name="compass-outline" size={26} color={p.accentText} />
-            <Text style={{ color: p.ink, fontSize: 13.5, fontFamily: fonts.bodyBold, textAlign: "center" }}>
-              {`EG 空间「${active.egoSpace.spaceName}」· ${egoPhaseText(active.egoSpace.phase)}`}
-            </Text>
-            <Text style={{ color: p.muted, fontSize: 12, textAlign: "center" }}>
-              {[active.egoSpace.activeTabTitle, active.egoSpace.lastAction].filter(Boolean).join(" · ") || "当前仅同步 EG 空间状态"}
-            </Text>
-          </View>
-        ) : (
-          <View style={{ alignItems: "center", gap: space.sm }}>
-            <PocketSpinner size={24} />
-            <Text style={{ color: p.muted, fontSize: 13 }}>正在等待远端画面…</Text>
-          </View>
-        )}
+        ) : null}
 
         {longPressDragging ? (
           <View
@@ -2130,9 +2946,112 @@ export function MobilePortalModal({
             <Text style={{ fontSize: 11.5, fontFamily: fonts.bodyBold, color: p.onPrimary }}>长按拖拽中</Text>
           </View>
         ) : null}
+
+        {zoom > PORTAL_ZOOM_MIN + 0.05 && !isFull ? (
+          <Pressable
+            accessibilityRole="button"
+            accessibilityLabel="重置画面缩放"
+            onPress={resetViewport}
+            style={{
+              position: "absolute",
+              top: 10,
+              right: 12,
+              flexDirection: "row",
+              alignItems: "center",
+              gap: 4,
+              paddingHorizontal: 10,
+              paddingVertical: 5,
+              borderRadius: radius.pill,
+              backgroundColor: p.glass,
+              borderWidth: 1,
+              borderColor: p.divider,
+            }}
+          >
+            <MaterialCommunityIcons name="fit-to-screen-outline" size={13} color={p.ink} />
+            <Text style={{ fontSize: 11.5, fontFamily: fonts.mono, color: p.ink }}>{`${zoom.toFixed(1)}x`}</Text>
+          </Pressable>
+        ) : null}
       </View>
     );
   };
+
+  const renderKeyboardDock = (insideFullscreen: boolean) => {
+    if (!keyboardOpen || readOnlySpace) return null;
+    return (
+      <View
+        style={{
+          gap: space.xs,
+          paddingHorizontal: space.md,
+          paddingVertical: space.sm,
+          borderRadius: insideFullscreen ? radius.md : 0,
+          backgroundColor: insideFullscreen ? p.glass : p.surface,
+          borderTopWidth: insideFullscreen ? 1 : 1,
+          borderWidth: insideFullscreen ? 1 : 0,
+          borderColor: p.divider,
+        }}
+      >
+        <View style={{ flexDirection: "row", alignItems: "center", gap: space.xs }}>
+          <TextInput
+            value={textInput}
+            onChangeText={setTextInput}
+            editable={cuInteractive}
+            autoFocus={!insideFullscreen}
+            returnKeyType="send"
+            onSubmitEditing={sendTypedText}
+            placeholder={cuInteractive ? "输入文字发送到远端…" : "请先点击「接管」后再输入"}
+            placeholderTextColor={p.faint}
+            style={{
+              flex: 1,
+              height: 38,
+              paddingHorizontal: 12,
+              borderRadius: radius.sm,
+              backgroundColor: p.surface2,
+              borderWidth: 1,
+              borderColor: p.divider,
+              color: p.ink,
+              fontSize: 13.5,
+            }}
+          />
+          <PocketButton size="sm" disabled={!cuInteractive || !textInput} onPress={sendTypedText}>
+            发送
+          </PocketButton>
+          <PocketButton size="sm" variant="soft" disabled={!cuInteractive} onPress={() => sendQuickKey("Enter")}>
+            回车
+          </PocketButton>
+          <Pressable
+            accessibilityRole="button"
+            accessibilityLabel="退格"
+            disabled={!cuInteractive}
+            onPress={() => sendQuickKey("Backspace")}
+            style={({ pressed }) => ({
+              width: 36,
+              height: 36,
+              borderRadius: radius.sm,
+              alignItems: "center",
+              justifyContent: "center",
+              backgroundColor: pressed ? p.surface3 : p.surface2,
+              borderWidth: 1,
+              borderColor: p.divider,
+              opacity: cuInteractive ? 1 : 0.45,
+            })}
+          >
+            <MaterialCommunityIcons name="backspace-outline" size={17} color={p.ink} />
+          </Pressable>
+        </View>
+      </View>
+    );
+  };
+
+  const controlActionLabel = !cuInteractive
+    ? "只读"
+    : controlMode === "trackpad"
+      ? "触控板"
+      : "直点";
+  const controlActionIcon = !cuInteractive
+    ? "eye-outline"
+    : controlMode === "trackpad"
+      ? "gesture-tap-box"
+      : "cursor-default-click-outline";
 
   return (
     <Modal
@@ -2140,7 +3059,9 @@ export function MobilePortalModal({
       animationType="slide"
       presentationStyle="fullScreen"
       onRequestClose={() => {
-        if (showFullscreen) exitFullscreen();
+        if (qualitySheetOpen) setQualitySheetOpen(false);
+        else if (moreSheetOpen) setMoreSheetOpen(false);
+        else if (showFullscreen) exitFullscreen();
         else onDismiss();
       }}
     >
@@ -2179,9 +3100,7 @@ export function MobilePortalModal({
                 size={15}
                 color={p.ink}
               />
-              <Text style={{ fontSize: 11.5, fontFamily: fonts.mono, color: p.ink }}>
-                {`${zoom.toFixed(1)}x`}
-              </Text>
+              <Text style={{ fontSize: 11.5, fontFamily: fonts.mono, color: p.ink }}>{`${zoom.toFixed(1)}x`}</Text>
             </Pressable>
             <Pressable
               accessibilityRole="button"
@@ -2212,55 +3131,7 @@ export function MobilePortalModal({
                 gap: space.xs,
               }}
             >
-              {fullscreenKeyboardOpen && !readOnlySpace ? (
-                <View
-                  style={{
-                    flexDirection: "row",
-                    alignItems: "center",
-                    gap: space.xs,
-                    padding: 8,
-                    borderRadius: radius.md,
-                    backgroundColor: p.glass,
-                    borderWidth: 1,
-                    borderColor: p.divider,
-                  }}
-                >
-                  <TextInput
-                    value={textInput}
-                    onChangeText={setTextInput}
-                    editable={cuInteractive}
-                    placeholder={cuInteractive ? "输入文字发送到远端…" : "当前只读"}
-                    placeholderTextColor={p.faint}
-                    style={{
-                      flex: 1,
-                      height: 36,
-                      paddingHorizontal: 10,
-                      borderRadius: radius.sm,
-                      backgroundColor: p.surface,
-                      borderWidth: 1,
-                      borderColor: p.divider,
-                      color: p.ink,
-                      fontSize: 13,
-                    }}
-                  />
-                  <PocketButton
-                    size="sm"
-                    disabled={!cuInteractive || !textInput}
-                    onPress={() => {
-                      if (!canSendMobilePortalInput(active, { type: "text" })) return;
-                      const txt = textInput;
-                      if (!txt) return;
-                      setTextInput("");
-                      void sendInput({ type: "text", text: txt });
-                    }}
-                  >
-                    发送
-                  </PocketButton>
-                  <PocketButton size="sm" variant="soft" disabled={!cuInteractive} onPress={() => sendQuickKey("Enter")}>
-                    回车
-                  </PocketButton>
-                </View>
-              ) : null}
+              {renderKeyboardDock(true)}
 
               <View
                 style={{
@@ -2344,7 +3215,7 @@ export function MobilePortalModal({
                       <Pressable
                         accessibilityRole="button"
                         accessibilityLabel="切换键盘输入"
-                        onPress={() => setFullscreenKeyboardOpen((v) => !v)}
+                        onPress={() => setKeyboardOpen((v) => !v)}
                         style={({ pressed }) => ({
                           flexDirection: "row",
                           alignItems: "center",
@@ -2352,21 +3223,21 @@ export function MobilePortalModal({
                           paddingHorizontal: 10,
                           paddingVertical: 6,
                           borderRadius: radius.pill,
-                          backgroundColor: fullscreenKeyboardOpen ? p.primary : pressed ? p.surface3 : p.surface,
+                          backgroundColor: keyboardOpen ? p.primary : pressed ? p.surface3 : p.surface,
                           borderWidth: 1,
-                          borderColor: fullscreenKeyboardOpen ? p.primary : p.divider,
+                          borderColor: keyboardOpen ? p.primary : p.divider,
                         })}
                       >
                         <MaterialCommunityIcons
                           name="keyboard-outline"
                           size={14}
-                          color={fullscreenKeyboardOpen ? p.onPrimary : p.ink}
+                          color={keyboardOpen ? p.onPrimary : p.ink}
                         />
                         <Text
                           style={{
                             fontSize: 11.5,
                             fontFamily: fonts.bodyBold,
-                            color: fullscreenKeyboardOpen ? p.onPrimary : p.ink,
+                            color: keyboardOpen ? p.onPrimary : p.ink,
                           }}
                         >
                           键盘
@@ -2452,222 +3323,254 @@ export function MobilePortalModal({
           ) : null}
         </View>
       ) : (
-      <PageBackground>
-        <View
-          style={{
-            flexDirection: "row",
-            alignItems: "center",
-            justifyContent: "space-between",
-            paddingTop: Math.max(insets.top, space.md),
-            paddingHorizontal: space.lg,
-            paddingBottom: space.sm,
-            borderBottomWidth: 1,
-            borderBottomColor: p.divider,
-            gap: space.sm,
-          }}
-        >
-          <View style={{ flex: 1, minWidth: 0 }}>
-            <Text numberOfLines={1} style={{ fontFamily: fonts.cute, fontSize: 18, color: p.ink }}>
-              {active ? active.title : "跨端窗口与文件回传"}
-            </Text>
+        <PageBackground>
+          {/* Clean Apple-grade Top Bar: Crisp Title + Truthful Transport Pill + Close */}
+          <View
+            style={{
+              flexDirection: "row",
+              alignItems: "center",
+              paddingTop: Math.max(insets.top, space.sm) + 4,
+              paddingHorizontal: space.lg,
+              paddingBottom: space.sm,
+              borderBottomWidth: 1,
+              borderBottomColor: p.divider,
+              gap: space.sm,
+            }}
+          >
+            <View style={{ flex: 1, minWidth: 0 }}>
+              <Text numberOfLines={1} style={{ fontFamily: fonts.bodyBold, fontSize: 16.5, color: p.ink }}>
+                {active ? active.title : hostName ? `${hostName} · 远程桌面` : "远程桌面"}
+              </Text>
+            </View>
+
             <Pressable
+              accessibilityRole="button"
+              accessibilityLabel={`当前链路 ${transportPillText}`}
               disabled={transport.isDirect || !deviceId}
               onPress={() => {
                 if (!transport.isDirect && deviceId) {
                   ensureDirectLinkNow(deviceId);
-                  setClipInfo("正在尝试建立 P2P 直连…");
+                  setStatusNotice("正在尝试建立直连…");
                 }
               }}
+              style={({ pressed }) => ({
+                flexDirection: "row",
+                alignItems: "center",
+                gap: 5,
+                paddingHorizontal: 10,
+                paddingVertical: 5,
+                borderRadius: radius.pill,
+                backgroundColor: pressed
+                  ? p.surface3
+                  : transport.isDirect
+                    ? p.accentContainer
+                    : p.surface2,
+                borderWidth: 1,
+                borderColor: transport.isDirect ? p.accentBorder : p.divider,
+              })}
             >
-              <Text numberOfLines={1} style={{ fontSize: 12, color: transport.isDirect ? p.accentText : p.muted }}>
-                {active
-                  ? activeCu
-                    ? `${[
-                        cuPlatformModeLabel(activeCu),
-                        cuOwnershipLabel(activeCu.ownership),
-                        activeCu.targetApp,
-                      ]
-                        .filter(Boolean)
-                        .join(" · ")} · ${transport.label}${streamMetricsText}`
-                    : active.egoSpace
-                      ? `${[
-                          egoPhaseText(active.egoSpace.phase),
-                          active.egoSpace.spaceId !== undefined ? `#${active.egoSpace.spaceId}` : undefined,
-                          active.egoSpace.activeTabTitle || active.egoSpace.lastAction,
-                        ]
-                          .filter(Boolean)
-                          .join(" · ")}${active.egoSpace?.pagePreview || active.canInteract ? ` · ${transport.label}${streamMetricsText}` : " · 仅同步 EG 空间状态"}`
-                      : `${transport.label}${streamMetricsText}${effectiveRtt !== null ? ` · ${effectiveRtt}ms` : ""}${!transport.isDirect ? " · 点此重连 P2P" : ""}`
-                  : "投屏 remote 浏览器 / 桌面窗口 / 文件"}
+              <MaterialCommunityIcons
+                name={transport.isDirect ? "lan-connect" : "cloud-outline"}
+                size={13}
+                color={transport.isDirect ? p.accentText : p.muted}
+              />
+              <Text
+                numberOfLines={1}
+                style={{
+                  fontSize: 12,
+                  fontFamily: fonts.mono,
+                  color: transport.isDirect ? p.accentText : p.ink,
+                }}
+              >
+                {transportPillText}
               </Text>
             </Pressable>
-          </View>
-          {active ? (
-            <PocketButton size="sm" variant="danger" onPress={() => void closeCurrent()}>
-              关闭回传
-            </PocketButton>
-          ) : null}
-          <Pressable
-            accessibilityRole="button"
-            accessibilityLabel="收起"
-            onPress={onDismiss}
-            style={({ pressed }) => ({
-              width: 38,
-              height: 38,
-              borderRadius: 19,
-              alignItems: "center",
-              justifyContent: "center",
-              backgroundColor: pressed ? p.surface3 : p.surface2,
-            })}
-          >
-            <MaterialCommunityIcons name="close" size={20} color={p.ink} />
-          </Pressable>
-        </View>
 
-        <ScrollView
-          scrollEnabled={!stageTouching}
-          contentContainerStyle={{ padding: space.lg, paddingBottom: insets.bottom + space.xxl, gap: space.md }}
-        >
-          {items.length > 0 ? (
-            <ScrollView horizontal showsHorizontalScrollIndicator={false} contentContainerStyle={{ gap: space.sm }}>
-              {items.map((it) => {
-                const sel = it.id === active?.id;
-                return (
-                  <Pressable
-                    key={it.id}
-                    onPress={() => setSelectedId(it.id)}
-                    style={{
-                      flexDirection: "row",
-                      alignItems: "center",
-                      gap: 6,
-                      paddingHorizontal: 12,
-                      paddingVertical: 7,
-                      borderRadius: radius.pill,
-                      backgroundColor: sel ? p.primary : p.surface,
-                      borderWidth: 1,
-                      borderColor: sel ? p.primary : p.divider,
-                    }}
-                  >
-                    <MaterialCommunityIcons name={portalItemIcon(it)} size={14} color={sel ? p.onPrimary : p.accentText} />
-                    <Text numberOfLines={1} style={{ maxWidth: 140, fontSize: 12.5, fontFamily: fonts.bodyBold, color: sel ? p.onPrimary : p.ink }}>
-                      {it.title}
-                    </Text>
-                  </Pressable>
-                );
+            <Pressable
+              accessibilityRole="button"
+              accessibilityLabel="关闭"
+              onPress={onDismiss}
+              style={({ pressed }) => ({
+                width: 36,
+                height: 36,
+                borderRadius: 18,
+                alignItems: "center",
+                justifyContent: "center",
+                backgroundColor: pressed ? p.surface3 : p.surface2,
               })}
-            </ScrollView>
-          ) : null}
+            >
+              <MaterialCommunityIcons name="close" size={19} color={p.ink} />
+            </Pressable>
+          </View>
 
-          {caps?.inputPermissionNote ? (
-            <Card style={{ padding: space.md, backgroundColor: p.accentContainer, gap: space.xs }}>
-              <Text style={{ color: p.ink, fontSize: 12.5 }}>{caps.inputPermissionNote}</Text>
-              <View style={{ flexDirection: "row" }}>
-                <PocketButton
-                  size="sm"
-                  onPress={() => void sendInput({ type: "promptPermission", kind: "accessibility" })}
-                >
-                  触发远端辅助功能授权
-                </PocketButton>
-              </View>
-            </Card>
-          ) : null}
-
-          {err ? (
-            <Card style={{ padding: space.md, backgroundColor: p.errorContainer }}>
-              <Text style={{ color: p.error, fontSize: 13 }}>{err}</Text>
-            </Card>
-          ) : null}
-
-          {active && (active.kind === "browser" || active.kind === "window") ? (
-            <View style={{ gap: space.sm }}>
-              {activeCu && activeCuTone ? (
-                <Card
-                  style={{
-                    paddingHorizontal: space.md,
-                    paddingVertical: space.sm,
-                    gap: space.xs,
-                    borderWidth: 1,
-                    borderColor: activeCuTone.border,
-                  }}
-                >
-                  <View style={{ flexDirection: "row", alignItems: "center", flexWrap: "wrap", gap: 6 }}>
-                    <View
+          {/* Optional Multi-Session Switcher (only shown when > 1 session exists) */}
+          {items.length > 1 ? (
+            <View
+              style={{
+                borderBottomWidth: 1,
+                borderBottomColor: p.divider,
+                paddingVertical: space.xs,
+              }}
+            >
+              <ScrollView
+                horizontal
+                showsHorizontalScrollIndicator={false}
+                contentContainerStyle={{ paddingHorizontal: space.lg, gap: space.xs }}
+              >
+                {items.map((it) => {
+                  const sel = it.id === active?.id;
+                  return (
+                    <Pressable
+                      key={it.id}
+                      onPress={() => setSelectedId(it.id)}
                       style={{
                         flexDirection: "row",
                         alignItems: "center",
-                        gap: 4,
-                        paddingHorizontal: 8,
-                        paddingVertical: 3,
+                        gap: 5,
+                        paddingHorizontal: 11,
+                        paddingVertical: 5,
                         borderRadius: radius.pill,
-                        backgroundColor: p.surface2,
+                        backgroundColor: sel ? p.primary : p.surface,
                         borderWidth: 1,
-                        borderColor: p.divider,
+                        borderColor: sel ? p.primary : p.divider,
                       }}
                     >
                       <MaterialCommunityIcons
-                        name={activeCu.platform === "android" ? "cellphone" : "monitor"}
-                        size={12}
-                        color={p.accentText}
+                        name={portalItemIcon(it)}
+                        size={13}
+                        color={sel ? p.onPrimary : p.accentText}
                       />
-                      <Text style={{ fontSize: 11.5, fontFamily: fonts.bodyBold, color: p.ink }}>
-                        {cuPlatformModeLabel(activeCu)}
-                      </Text>
-                    </View>
-                    <View
-                      style={{
-                        paddingHorizontal: 8,
-                        paddingVertical: 3,
-                        borderRadius: radius.pill,
-                        backgroundColor: activeCuTone.bg,
-                        borderWidth: 1,
-                        borderColor: activeCuTone.border,
-                      }}
-                    >
-                      <Text style={{ fontSize: 11.5, fontFamily: fonts.bodyBold, color: activeCuTone.fg }}>
-                        {cuOwnershipLabel(activeCu.ownership)}
-                      </Text>
-                    </View>
-                    {activeCu.targetApp ? (
-                      <View
+                      <Text
+                        numberOfLines={1}
                         style={{
-                          paddingHorizontal: 8,
-                          paddingVertical: 3,
-                          borderRadius: radius.pill,
-                          backgroundColor: p.surface2,
+                          maxWidth: 140,
+                          fontSize: 12,
+                          fontFamily: fonts.bodyBold,
+                          color: sel ? p.onPrimary : p.ink,
                         }}
                       >
-                        <Text numberOfLines={1} style={{ fontSize: 11.5, color: p.muted }}>
-                          {activeCu.targetApp}
-                        </Text>
-                      </View>
-                    ) : null}
-                    {activeCu.consentPending ? (
-                      <View
-                        style={{
-                          paddingHorizontal: 8,
-                          paddingVertical: 3,
-                          borderRadius: radius.pill,
-                          backgroundColor: p.warnContainer,
-                          borderWidth: 1,
-                          borderColor: p.warn,
-                        }}
-                      >
-                        <Text numberOfLines={1} style={{ fontSize: 11.5, fontFamily: fonts.bodyBold, color: p.warn }}>
-                          {`待授权 · ${activeCu.consentPending.app}`}
-                        </Text>
-                      </View>
-                    ) : null}
+                        {it.title}
+                      </Text>
+                    </Pressable>
+                  );
+                })}
+              </ScrollView>
+            </View>
+          ) : null}
+
+          {/* Optional Compact Status / Permission / Error Strip */}
+          {caps?.inputPermissionNote ? (
+            <View
+              style={{
+                flexDirection: "row",
+                alignItems: "center",
+                justifyContent: "space-between",
+                paddingHorizontal: space.lg,
+                paddingVertical: space.xs,
+                backgroundColor: p.accentContainer,
+                borderBottomWidth: 1,
+                borderBottomColor: p.accentBorder,
+                gap: space.sm,
+              }}
+            >
+              <Text numberOfLines={2} style={{ flex: 1, color: p.ink, fontSize: 12 }}>
+                {caps.inputPermissionNote}
+              </Text>
+              <PocketButton
+                size="sm"
+                onPress={() => void sendInput({ type: "promptPermission", kind: "accessibility" })}
+              >
+                授权
+              </PocketButton>
+            </View>
+          ) : null}
+
+          {err ? (
+            <View
+              style={{
+                flexDirection: "row",
+                alignItems: "center",
+                justifyContent: "space-between",
+                paddingHorizontal: space.lg,
+                paddingVertical: space.xs,
+                backgroundColor: p.errorContainer,
+                gap: space.sm,
+              }}
+            >
+              <Text numberOfLines={2} style={{ flex: 1, color: p.error, fontSize: 12.5 }}>
+                {err}
+              </Text>
+              <Pressable accessibilityRole="button" accessibilityLabel="关闭错误提示" onPress={() => setErr(null)}>
+                <MaterialCommunityIcons name="close" size={16} color={p.error} />
+              </Pressable>
+            </View>
+          ) : null}
+
+          {statusNotice ? (
+            <View
+              style={{
+                flexDirection: "row",
+                alignItems: "center",
+                justifyContent: "space-between",
+                paddingHorizontal: space.lg,
+                paddingVertical: 6,
+                backgroundColor: p.surface2,
+                borderBottomWidth: 1,
+                borderBottomColor: p.divider,
+                gap: space.sm,
+              }}
+            >
+              <Text numberOfLines={1} style={{ flex: 1, fontSize: 12, color: p.accentText }}>
+                {statusNotice}
+              </Text>
+              <Pressable accessibilityRole="button" accessibilityLabel="关闭提示" onPress={() => setStatusNotice(null)}>
+                <MaterialCommunityIcons name="close" size={15} color={p.muted} />
+              </Pressable>
+            </View>
+          ) : null}
+
+          {/* Main Area: Edge-to-Edge Remote Stage OR File Preview / Empty Launcher */}
+          {isRemoteStageKind && active ? (
+            <View style={{ flex: 1 }}>
+              {/* Compact OpenCU Ownership Strip (only shown during AI Computer Use sessions) */}
+              {activeCu && activeCuTone ? (
+                <View
+                  style={{
+                    flexDirection: "row",
+                    alignItems: "center",
+                    flexWrap: "wrap",
+                    gap: space.xs,
+                    paddingHorizontal: space.lg,
+                    paddingVertical: space.xs,
+                    backgroundColor: p.surface,
+                    borderBottomWidth: 1,
+                    borderBottomColor: p.divider,
+                  }}
+                >
+                  <View
+                    style={{
+                      paddingHorizontal: 8,
+                      paddingVertical: 3,
+                      borderRadius: radius.pill,
+                      backgroundColor: activeCuTone.bg,
+                      borderWidth: 1,
+                      borderColor: activeCuTone.border,
+                    }}
+                  >
+                    <Text style={{ fontSize: 11.5, fontFamily: fonts.bodyBold, color: activeCuTone.fg }}>
+                      {`${cuPlatformModeLabel(activeCu)} · ${cuOwnershipLabel(activeCu.ownership)}`}
+                    </Text>
                   </View>
-                  {activeCu.ownership === "agentHandoff" && activeCu.handoffReason ? (
-                    <Text numberOfLines={2} style={{ fontSize: 12, color: p.warn }}>
+                  {activeCu.consentPending ? (
+                    <Text numberOfLines={1} style={{ fontSize: 11.5, fontFamily: fonts.bodyBold, color: p.warn }}>
+                      {`待授权 · ${activeCu.consentPending.app}`}
+                    </Text>
+                  ) : activeCu.ownership === "agentHandoff" && activeCu.handoffReason ? (
+                    <Text numberOfLines={1} style={{ flex: 1, fontSize: 12, color: p.warn }}>
                       {activeCu.handoffReason}
                     </Text>
-                  ) : activeCu.statusText ? (
-                    <Text numberOfLines={2} style={{ fontSize: 12, color: p.muted }}>
-                      {activeCu.statusText}
-                    </Text>
                   ) : null}
-                  <View style={{ flexDirection: "row", alignItems: "center", flexWrap: "wrap", gap: space.xs, paddingTop: 2 }}>
+                  <View style={{ flexDirection: "row", alignItems: "center", gap: space.xs, marginLeft: "auto" }}>
                     {activeCu.ownership === "agentWorking" || activeCu.ownership === "agentHandoff" ? (
                       <PocketButton
                         size="sm"
@@ -2704,205 +3607,434 @@ export function MobilePortalModal({
                         停止
                       </PocketButton>
                     ) : null}
-                    <Pressable
-                      accessibilityRole="link"
-                      accessibilityLabel="Powered by Daily-AC/opencu (MIT)"
-                      onPress={() => {
-                        const targetUrl =
-                          activeCu.upstreamRepoUrl && /^https:\/\//.test(activeCu.upstreamRepoUrl)
-                            ? activeCu.upstreamRepoUrl
-                            : OPENCU_DEFAULT_REPO_URL;
-                        void Linking.openURL(targetUrl).catch(() => {});
-                      }}
-                      hitSlop={6}
-                      style={{ marginLeft: "auto", flexDirection: "row", alignItems: "center", gap: 3, paddingVertical: 4 }}
-                    >
-                      <MaterialCommunityIcons name="open-in-new" size={11} color={p.faint} />
-                      <Text style={{ fontSize: 11, color: p.faint }}>Daily-AC/opencu · MIT</Text>
-                    </Pressable>
                   </View>
-                </Card>
+                </View>
               ) : null}
 
+              {/* Compact Browser Address Bar (only shown for remote browser portals) */}
               {active.kind === "browser" ? (
-                <View style={{ flexDirection: "row", alignItems: "center", gap: space.xs }}>
-                  <PocketButton size="sm" variant="ghost" icon="arrow-left" onPress={() => void sendInput({ type: "navigate", action: "back" })}>
-                    后退
-                  </PocketButton>
-                  <PocketButton size="sm" variant="ghost" icon="refresh" onPress={() => void sendInput({ type: "navigate", action: "reload" })}>
-                    刷新
-                  </PocketButton>
+                <View
+                  style={{
+                    flexDirection: "row",
+                    alignItems: "center",
+                    gap: space.xs,
+                    paddingHorizontal: space.md,
+                    paddingVertical: space.xs,
+                    backgroundColor: p.surface,
+                    borderBottomWidth: 1,
+                    borderBottomColor: p.divider,
+                  }}
+                >
+                  <Pressable
+                    accessibilityRole="button"
+                    accessibilityLabel="后退"
+                    onPress={() => void sendInput({ type: "navigate", action: "back" })}
+                    style={({ pressed }) => ({
+                      width: 34,
+                      height: 34,
+                      borderRadius: radius.sm,
+                      alignItems: "center",
+                      justifyContent: "center",
+                      backgroundColor: pressed ? p.surface3 : p.surface2,
+                    })}
+                  >
+                    <MaterialCommunityIcons name="arrow-left" size={17} color={p.ink} />
+                  </Pressable>
+                  <Pressable
+                    accessibilityRole="button"
+                    accessibilityLabel="刷新"
+                    onPress={() => void sendInput({ type: "navigate", action: "reload" })}
+                    style={({ pressed }) => ({
+                      width: 34,
+                      height: 34,
+                      borderRadius: radius.sm,
+                      alignItems: "center",
+                      justifyContent: "center",
+                      backgroundColor: pressed ? p.surface3 : p.surface2,
+                    })}
+                  >
+                    <MaterialCommunityIcons name="refresh" size={17} color={p.ink} />
+                  </Pressable>
                   <TextInput
                     value={urlInput}
                     onChangeText={setUrlInput}
+                    returnKeyType="go"
+                    onSubmitEditing={() => void sendInput({ type: "navigate", action: "goto", url: urlInput.trim() })}
                     placeholder="https://..."
                     placeholderTextColor={p.faint}
                     style={{
                       flex: 1,
-                      height: 36,
+                      height: 34,
                       paddingHorizontal: 10,
                       borderRadius: radius.sm,
-                      backgroundColor: p.surface,
+                      backgroundColor: p.surface2,
                       borderWidth: 1,
                       borderColor: p.divider,
                       color: p.ink,
                       fontSize: 12.5,
                     }}
                   />
-                  <PocketButton size="sm" onPress={() => void sendInput({ type: "navigate", action: "goto", url: urlInput.trim() })}>
+                  <PocketButton
+                    size="sm"
+                    onPress={() => void sendInput({ type: "navigate", action: "goto", url: urlInput.trim() })}
+                  >
                     前往
                   </PocketButton>
                 </View>
-              ) : !readOnlySpace && windows.length > 0 ? (
-                <ScrollView horizontal showsHorizontalScrollIndicator={false} contentContainerStyle={{ gap: space.xs }}>
-                  {windows.map((w) => {
-                    const selected = (active.windowId || "screen:0") === w.id;
-                    return (
-                      <Pressable
-                        key={w.id}
-                        onPress={() => void openNew("window", w.id, `${w.appName} · ${w.title}`)}
-                        style={{
-                          paddingHorizontal: 10,
-                          paddingVertical: 6,
-                          borderRadius: radius.pill,
-                          backgroundColor: selected ? p.accentContainer : p.surface,
-                          borderWidth: 1,
-                          borderColor: selected ? p.primary : p.divider,
-                        }}
-                      >
-                        <Text numberOfLines={1} style={{ fontSize: 12, color: selected ? p.accentText : p.ink, fontFamily: selected ? fonts.bodyBold : undefined }}>
-                          {w.appName} · {w.title}
-                        </Text>
-                      </Pressable>
-                    );
-                  })}
-                </ScrollView>
               ) : null}
 
-              <ScrollView horizontal showsHorizontalScrollIndicator={false} contentContainerStyle={{ gap: space.xs, alignItems: "center" }}>
-                {readOnlySpace ? <Text style={{ color:p.muted }}>只读</Text> : (
-                  [
-                    { id: "trackpad", label: "触控板" },
-                    { id: "touch", label: "直点" },
-                    { id: "view", label: "只读" },
-                  ] as const
-                ).map((m) => {
-                  const sel = controlMode === m.id;
-                  return (
-                    <Pressable
-                      key={m.id}
-                      onPress={() => setControlMode(m.id)}
+              {/* Edge-to-Edge Double-Buffered Stage */}
+              <View style={{ flex: 1 }}>{renderRemoteStageSurface(false)}</View>
+
+              {/* Inline Keyboard Input Dock (only visible when user taps 键盘) */}
+              {renderKeyboardDock(false)}
+
+              {/* Single Clean 5-Button Chinese-Labeled Bottom Action Bar */}
+              <View
+                style={{
+                  flexDirection: "row",
+                  alignItems: "center",
+                  justifyContent: "space-between",
+                  paddingHorizontal: space.sm,
+                  paddingTop: space.xs,
+                  paddingBottom: Math.max(insets.bottom, space.sm),
+                  backgroundColor: p.surface,
+                  borderTopWidth: 1,
+                  borderTopColor: p.divider,
+                  gap: space.xs,
+                }}
+              >
+                {[
+                  {
+                    key: "control",
+                    label: controlActionLabel,
+                    icon: controlActionIcon as "gesture-tap-box" | "cursor-default-click-outline" | "eye-outline",
+                    active: cuInteractive && controlMode === "touch",
+                    disabled: !cuInteractive,
+                    a11y: controlMode === "trackpad" ? "切换为直点模式" : "切换为触控板模式",
+                    onPress: toggleControlMode,
+                  },
+                  {
+                    key: "keyboard",
+                    label: "键盘",
+                    icon: "keyboard-outline" as const,
+                    active: keyboardOpen,
+                    disabled: readOnlySpace || !cuInteractive,
+                    a11y: "切换文字输入键盘",
+                    onPress: () => setKeyboardOpen((v) => !v),
+                  },
+                  {
+                    key: "landscape",
+                    label: "横屏",
+                    icon: "phone-rotate-landscape" as const,
+                    active: false,
+                    disabled: false,
+                    a11y: "横屏全屏查看",
+                    onPress: () => enterFullscreen(true),
+                  },
+                  {
+                    key: "quality",
+                    label: "画质",
+                    icon: "tune-variant" as const,
+                    active: qualitySheetOpen,
+                    disabled: false,
+                    a11y: "调整清晰度与帧率",
+                    onPress: () => setQualitySheetOpen(true),
+                  },
+                  {
+                    key: "more",
+                    label: "更多",
+                    icon: "dots-horizontal-circle-outline" as const,
+                    active: moreSheetOpen || latchedMods.length > 0 || dragLocked,
+                    disabled: false,
+                    a11y: "更多操作与快捷键",
+                    onPress: () => setMoreSheetOpen(true),
+                  },
+                ].map((btn) => (
+                  <Pressable
+                    key={btn.key}
+                    accessibilityRole="button"
+                    accessibilityLabel={btn.a11y}
+                    accessibilityState={{ selected: btn.active, disabled: btn.disabled }}
+                    disabled={btn.disabled}
+                    onPress={btn.onPress}
+                    style={({ pressed }) => ({
+                      flex: 1,
+                      minHeight: 50,
+                      alignItems: "center",
+                      justifyContent: "center",
+                      gap: 3,
+                      borderRadius: radius.md,
+                      backgroundColor: btn.active
+                        ? p.accentContainer
+                        : pressed
+                          ? p.surface3
+                          : "transparent",
+                      opacity: btn.disabled ? 0.42 : 1,
+                    })}
+                  >
+                    <MaterialCommunityIcons
+                      name={btn.icon}
+                      size={20}
+                      color={btn.active ? p.accentText : p.ink}
+                    />
+                    <Text
+                      numberOfLines={1}
                       style={{
-                        paddingHorizontal: 10,
-                        paddingVertical: 6,
-                        borderRadius: radius.pill,
-                        backgroundColor: sel ? p.primary : p.surface2,
-                        borderWidth: 1,
-                        borderColor: sel ? p.primary : p.divider,
+                        fontSize: 11.5,
+                        fontFamily: fonts.bodyBold,
+                        color: btn.active ? p.accentText : p.muted,
                       }}
                     >
-                      <Text style={{ fontSize: 12, fontFamily: fonts.bodyBold, color: sel ? p.onPrimary : p.ink }}>{m.label}</Text>
-                    </Pressable>
-                  );
-                })}
-                {MOBILE_PRESETS.map((pr) => {
-                  const sel = presetId === pr.id;
-                  return (
-                    <Pressable
-                      key={pr.id}
-                      onPress={() => handleSelectPreset(pr.id)}
-                      style={{
-                        paddingHorizontal: 10,
-                        paddingVertical: 6,
-                        borderRadius: radius.pill,
-                        backgroundColor: sel ? p.accentContainer : p.surface,
-                        borderWidth: 1,
-                        borderColor: sel ? p.primary : p.divider,
-                      }}
-                    >
-                      <Text style={{ fontSize: 11.5, color: sel ? p.accentText : p.muted }}>{pr.label}</Text>
-                    </Pressable>
-                  );
-                })}
-                <Pressable
-                  onPress={toggleQuickZoom}
-                  style={{
-                    paddingHorizontal: 10,
-                    paddingVertical: 6,
-                    borderRadius: radius.pill,
-                    backgroundColor: zoom > PORTAL_ZOOM_MIN + 0.05 ? p.accentContainer : p.surface,
-                    borderWidth: 1,
-                    borderColor: zoom > PORTAL_ZOOM_MIN + 0.05 ? p.primary : p.divider,
-                  }}
-                >
-                  <Text style={{ fontSize: 11.5, fontFamily: fonts.mono, color: zoom > PORTAL_ZOOM_MIN + 0.05 ? p.accentText : p.ink }}>
-                    {`${zoom.toFixed(1)}x`}
-                  </Text>
-                </Pressable>
-                <Pressable
-                  accessibilityRole="button"
-                  accessibilityLabel="全屏沉浸模式"
-                  onPress={() => enterFullscreen(false)}
-                  style={{
-                    flexDirection: "row",
-                    alignItems: "center",
-                    gap: 4,
-                    paddingHorizontal: 10,
-                    paddingVertical: 6,
-                    borderRadius: radius.pill,
-                    backgroundColor: p.accentContainer,
-                    borderWidth: 1,
-                    borderColor: p.accentBorder,
-                  }}
-                >
-                  <MaterialCommunityIcons name="fullscreen" size={14} color={p.accentText} />
-                  <Text style={{ fontSize: 11.5, fontFamily: fonts.bodyBold, color: p.accentText }}>全屏</Text>
-                </Pressable>
-                <Pressable
-                  accessibilityRole="button"
-                  accessibilityLabel="横屏全屏模式"
-                  onPress={() => enterFullscreen(true)}
-                  style={{
-                    flexDirection: "row",
-                    alignItems: "center",
-                    gap: 4,
-                    paddingHorizontal: 10,
-                    paddingVertical: 6,
-                    borderRadius: radius.pill,
-                    backgroundColor: p.surface,
-                    borderWidth: 1,
-                    borderColor: p.divider,
-                  }}
-                >
-                  <MaterialCommunityIcons name="phone-rotate-landscape" size={14} color={p.ink} />
-                  <Text style={{ fontSize: 11.5, color: p.ink }}>横屏</Text>
-                </Pressable>
-              </ScrollView>
+                      {btn.label}
+                    </Text>
+                  </Pressable>
+                ))}
+              </View>
+            </View>
+          ) : (
+            <ScrollView
+              scrollEnabled={!stageTouching}
+              contentContainerStyle={{
+                padding: space.lg,
+                paddingBottom: insets.bottom + space.xxl,
+                gap: space.md,
+              }}
+            >
+              {active ? (
+                <View style={{ gap: space.md }}>
+                  {active.kind === "reveal" ? (
+                    <Card style={{ padding: space.md, gap: space.xs }}>
+                      <View style={{ flexDirection: "row", alignItems: "center", gap: space.xs }}>
+                        {parentDir ? (
+                          <PocketButton
+                            size="sm"
+                            variant="ghost"
+                            icon="arrow-up"
+                            onPress={() => {
+                              if (!deviceId || !agentKey) return;
+                              void call(deviceId, "portal.dirList", { portalId: active.id, agent: agentKey, path: parentDir })
+                                .then((res) => {
+                                  setDirPath(res.dirPath);
+                                  setParentDir(res.parentDir);
+                                  setEntries(res.entries);
+                                })
+                                .catch((e) => setErr(friendlyError(e)));
+                            }}
+                          >
+                            上级
+                          </PocketButton>
+                        ) : null}
+                        <Text numberOfLines={1} style={{ flex: 1, fontSize: 12.5, color: p.muted }}>
+                          {dirPath}
+                        </Text>
+                      </View>
+                      {entries.map((ent) => {
+                        const hl = active.highlightName && ent.name === active.highlightName;
+                        return (
+                          <Pressable
+                            key={ent.path}
+                            onPress={() => {
+                              if (ent.kind === "dir") {
+                                if (!deviceId || !agentKey) return;
+                                void call(deviceId, "portal.dirList", { portalId: active.id, agent: agentKey, path: ent.path })
+                                  .then((res) => {
+                                    setDirPath(res.dirPath);
+                                    setParentDir(res.parentDir);
+                                    setEntries(res.entries);
+                                  })
+                                  .catch((e) => setErr(friendlyError(e)));
+                              } else {
+                                void loadPreviewFile(ent.path);
+                              }
+                            }}
+                            style={{
+                              flexDirection: "row",
+                              alignItems: "center",
+                              gap: space.sm,
+                              paddingVertical: 8,
+                              paddingHorizontal: 8,
+                              borderRadius: radius.sm,
+                              backgroundColor: hl ? p.accentContainer : "transparent",
+                            }}
+                          >
+                            <MaterialCommunityIcons
+                              name={ent.kind === "dir" ? "folder-outline" : "file-document-outline"}
+                              size={18}
+                              color={hl ? p.accentText : p.muted}
+                            />
+                            <Text
+                              numberOfLines={1}
+                              style={{
+                                flex: 1,
+                                fontSize: 13.5,
+                                fontFamily: hl ? fonts.bodyBold : undefined,
+                                color: p.ink,
+                              }}
+                            >
+                              {ent.name}
+                            </Text>
+                          </Pressable>
+                        );
+                      })}
+                    </Card>
+                  ) : null}
 
-              {renderRemoteStageSurface(false)}
+                  <Card style={{ padding: space.md, gap: space.sm }}>
+                    <View style={{ flexDirection: "row", justifyContent: "space-between", alignItems: "center", gap: space.sm }}>
+                      <Text numberOfLines={1} style={{ fontFamily: fonts.bodyBold, fontSize: 14, color: p.ink, flex: 1 }}>
+                        {previewTitle || active.title}
+                      </Text>
+                      {directFileUrl ? (
+                        <PocketButton size="sm" variant="soft" icon="open-in-new" onPress={() => void Linking.openURL(directFileUrl)}>
+                          直连原文件
+                        </PocketButton>
+                      ) : null}
+                    </View>
+                    {previewImg ? <Image source={{ uri: previewImg }} resizeMode="contain" style={{ width: "100%", height: 220 }} /> : null}
+                    {previewText ? (
+                      <Text selectable style={{ fontSize: 12.5, lineHeight: 19, color: p.ink }}>
+                        {previewText}
+                      </Text>
+                    ) : !previewImg ? (
+                      <Text style={{ color: p.muted, fontSize: 13 }}>点选文件即可查看内容或通过直连打开。</Text>
+                    ) : null}
+                  </Card>
+                </View>
+              ) : null}
 
-              {effectiveControlMode !== "view" ? (
-                <ScrollView horizontal showsHorizontalScrollIndicator={false} contentContainerStyle={{ gap: space.xs }}>
+              <Card style={{ padding: space.md, gap: space.sm }}>
+                <Text style={{ fontFamily: fonts.bodyBold, fontSize: 15, color: p.ink }}>打开远端画面</Text>
+                <PocketButton size="md" icon="monitor" loading={busy} onPress={() => void openNew("window")}>
+                  连接电脑主屏幕
+                </PocketButton>
+                <View style={{ flexDirection: "row", alignItems: "center", gap: space.xs }}>
+                  <TextInput
+                    value={newUrlInput}
+                    onChangeText={setNewUrlInput}
+                    placeholder="输入远端机 localhost 或内网 URL…"
+                    placeholderTextColor={p.faint}
+                    style={{
+                      flex: 1,
+                      height: 38,
+                      paddingHorizontal: 10,
+                      borderRadius: radius.sm,
+                      backgroundColor: p.surface2,
+                      borderWidth: 1,
+                      borderColor: p.divider,
+                      color: p.ink,
+                      fontSize: 13,
+                    }}
+                  />
                   <PocketButton
                     size="sm"
                     variant="soft"
+                    loading={busy}
                     onPress={() => {
-                      void sendInput({
-                        type: "pointer",
-                        action: "click",
-                        nx: cursorNxNy.nx,
-                        ny: cursorNxNy.ny,
-                        button: "left",
-                        ...(latchedMods.length ? { modifiers: latchedMods } : {}),
-                      });
-                      if (latchedMods.length) setLatchedMods([]);
+                      const u = newUrlInput.trim();
+                      if (!u) return;
+                      void openNew("browser", u);
                     }}
                   >
-                    左键
+                    打开网页
                   </PocketButton>
+                </View>
+              </Card>
+            </ScrollView>
+          )}
+
+          {/* Swipe-Down Sheet: 画质 (Quality Preset + Live Stream Diagnostics + Zoom) */}
+          <PortalDrawerSheet
+            visible={qualitySheetOpen}
+            title="画质与显示"
+            sub={`${transport.label}${effectiveRtt !== null ? ` · ${effectiveRtt}ms` : ""}${metrics.fps > 0 ? ` · ${metrics.fps}fps · ${metrics.kbps}KB/s` : hasFrame ? ` · 静止省流 (${heartbeat?.fps ?? activePreset.fps}fps 就绪)` : ""}`}
+            onDismiss={() => setQualitySheetOpen(false)}
+          >
+            <View style={{ gap: space.sm }}>
+              {MOBILE_PRESETS.map((pr) => {
+                const selected = presetId === pr.id;
+                return (
+                  <Pressable
+                    key={pr.id}
+                    accessibilityRole="radio"
+                    accessibilityState={{ checked: selected }}
+                    onPress={() => {
+                      handleSelectPreset(pr.id);
+                      setQualitySheetOpen(false);
+                    }}
+                    style={({ pressed }) => ({
+                      flexDirection: "row",
+                      alignItems: "center",
+                      justifyContent: "space-between",
+                      paddingHorizontal: space.md,
+                      paddingVertical: space.md,
+                      borderRadius: radius.md,
+                      backgroundColor: selected
+                        ? p.accentContainer
+                        : pressed
+                          ? p.surface3
+                          : p.surface,
+                      borderWidth: 1,
+                      borderColor: selected ? p.primary : p.divider,
+                      gap: space.sm,
+                    })}
+                  >
+                    <View style={{ flex: 1, minWidth: 0, gap: 2 }}>
+                      <Text style={{ fontFamily: fonts.bodyBold, fontSize: 14.5, color: selected ? p.accentText : p.ink }}>
+                        {pr.label}
+                      </Text>
+                      <Text style={{ fontSize: 12, color: p.muted }}>{pr.desc}</Text>
+                    </View>
+                    <MaterialCommunityIcons
+                      name={selected ? "check-circle" : "circle-outline"}
+                      size={20}
+                      color={selected ? p.accentText : p.faint}
+                    />
+                  </Pressable>
+                );
+              })}
+            </View>
+
+            <View style={{ flexDirection: "row", gap: space.sm }}>
+              <PocketButton
+                grow
+                size="sm"
+                variant="ghost"
+                icon="magnify-plus-outline"
+                onPress={() => {
+                  toggleQuickZoom();
+                  setQualitySheetOpen(false);
+                }}
+              >
+                {zoom > PORTAL_ZOOM_MIN + 0.05 ? "恢复 1.0x" : "放大 2.0x"}
+              </PocketButton>
+              <PocketButton
+                grow
+                size="sm"
+                variant="ghost"
+                icon="fullscreen"
+                onPress={() => enterFullscreen(false)}
+              >
+                竖屏全屏
+              </PocketButton>
+            </View>
+          </PortalDrawerSheet>
+
+          {/* Swipe-Down Sheet: 更多 (Clean Chinese-Labeled Secondary Tools) */}
+          <PortalDrawerSheet
+            visible={moreSheetOpen}
+            title="更多工具"
+            sub="鼠标辅助、常用快捷键、剪贴板与屏幕切换"
+            onDismiss={() => setMoreSheetOpen(false)}
+          >
+            {effectiveControlMode !== "view" ? (
+              <View style={{ gap: space.xs }}>
+                <Text style={{ fontFamily: fonts.bodyBold, fontSize: 12.5, color: p.muted }}>鼠标与画面</Text>
+                <View style={{ flexDirection: "row", flexWrap: "wrap", gap: space.xs }}>
                   <PocketButton
                     size="sm"
                     variant="soft"
+                    icon="cursor-default-click-outline"
                     onPress={() => {
                       void sendInput({
                         type: "pointer",
@@ -2913,104 +4045,186 @@ export function MobilePortalModal({
                         ...(latchedMods.length ? { modifiers: latchedMods } : {}),
                       });
                       if (latchedMods.length) setLatchedMods([]);
+                      setMoreSheetOpen(false);
                     }}
                   >
-                    右键
+                    右键点击
                   </PocketButton>
                   <PocketButton
                     size="sm"
                     variant={dragLocked ? "primary" : "ghost"}
-                    onPress={handleToggleDragLock}
+                    icon="drag"
+                    onPress={() => {
+                      handleToggleDragLock();
+                      setMoreSheetOpen(false);
+                    }}
                   >
                     {dragLocked ? "松开拖拽" : "拖拽锁定"}
                   </PocketButton>
                   <PocketButton
                     size="sm"
                     variant="ghost"
+                    icon="arrow-up"
                     onPress={() => void sendInput({ type: "wheel", nx: cursorNxNy.nx, ny: cursorNxNy.ny, deltaX: 0, deltaY: -180 })}
                   >
-                    上滚
+                    向上滚动
                   </PocketButton>
                   <PocketButton
                     size="sm"
                     variant="ghost"
+                    icon="arrow-down"
                     onPress={() => void sendInput({ type: "wheel", nx: cursorNxNy.nx, ny: cursorNxNy.ny, deltaX: 0, deltaY: 180 })}
                   >
-                    下滚
+                    向下滚动
                   </PocketButton>
-                </ScrollView>
-              ) : null}
+                  <PocketButton
+                    size="sm"
+                    variant="ghost"
+                    icon="refresh"
+                    onPress={() => {
+                      void fetchFrameOnce();
+                      setMoreSheetOpen(false);
+                    }}
+                  >
+                    刷新画面
+                  </PocketButton>
+                </View>
+              </View>
+            ) : null}
 
-              {!readOnlySpace && <>
-              <ScrollView horizontal showsHorizontalScrollIndicator={false} contentContainerStyle={{ gap: space.xs }}>
-                {MOBILE_MODS.map((m) => {
-                  const sel = latchedMods.includes(m.id);
-                  return (
-                    <Pressable
-                      key={m.id}
-                      onPress={() => toggleMod(m.id)}
-                      style={{
-                        paddingHorizontal: 10,
-                        paddingVertical: 5,
-                        borderRadius: radius.pill,
-                        backgroundColor: sel ? p.primary : p.surface,
-                        borderWidth: 1,
-                        borderColor: sel ? p.primary : p.divider,
-                      }}
-                    >
-                      <Text style={{ fontSize: 11.5, fontFamily: fonts.mono, color: sel ? p.onPrimary : p.ink }}>{m.label}</Text>
-                    </Pressable>
-                  );
-                })}
-                <PocketButton size="sm" variant="ghost" onPress={() => sendQuickKey("Escape")}>
-                  Esc
-                </PocketButton>
-                <PocketButton size="sm" variant="ghost" onPress={() => sendQuickKey("Tab")}>
-                  Tab
-                </PocketButton>
-                <PocketButton size="sm" variant="ghost" onPress={() => sendQuickKey("Tab", isRemoteMac ? ["meta"] : ["alt"])}>
-                  切换应用
-                </PocketButton>
-                <PocketButton size="sm" variant="ghost" onPress={() => sendQuickKey("a", primaryCopyMod)}>
-                  全选
-                </PocketButton>
-                <PocketButton size="sm" variant="ghost" onPress={() => sendQuickKey("c", primaryCopyMod)}>
-                  复制
-                </PocketButton>
-                <PocketButton size="sm" variant="ghost" onPress={() => sendQuickKey("v", primaryCopyMod)}>
-                  粘贴
-                </PocketButton>
-                <PocketButton size="sm" variant="ghost" onPress={() => sendQuickKey("z", primaryCopyMod)}>
-                  撤销
-                </PocketButton>
-                <PocketButton size="sm" variant="ghost" onPress={() => sendQuickKey("Backspace")}>
-                  退格
-                </PocketButton>
-                <PocketButton size="sm" variant="ghost" onPress={() => void handlePushClipboard()}>
-                  推送剪贴板
-                </PocketButton>
-                <PocketButton size="sm" variant="ghost" onPress={() => void handlePullClipboard()}>
-                  拉取剪贴板
-                </PocketButton>
-              </ScrollView>
+            {!readOnlySpace && cuInteractive ? (
+              <View style={{ gap: space.xs }}>
+                <Text style={{ fontFamily: fonts.bodyBold, fontSize: 12.5, color: p.muted }}>常用快捷键</Text>
+                <View style={{ flexDirection: "row", flexWrap: "wrap", gap: space.xs }}>
+                  <PocketButton size="sm" variant="ghost" onPress={() => { sendQuickKey("Escape"); setMoreSheetOpen(false); }}>
+                    Esc
+                  </PocketButton>
+                  <PocketButton size="sm" variant="ghost" onPress={() => { sendQuickKey("Tab"); setMoreSheetOpen(false); }}>
+                    Tab
+                  </PocketButton>
+                  <PocketButton size="sm" variant="ghost" onPress={() => { sendQuickKey("c", ["ctrl"]); setMoreSheetOpen(false); }}>
+                    Ctrl+C
+                  </PocketButton>
+                  <PocketButton
+                    size="sm"
+                    variant="ghost"
+                    onPress={() => {
+                      sendQuickKey("Tab", isRemoteMac ? ["meta"] : ["alt"]);
+                      setMoreSheetOpen(false);
+                    }}
+                  >
+                    {isRemoteMac ? "Cmd+Tab 切应用" : "Alt+Tab 切应用"}
+                  </PocketButton>
+                  <PocketButton size="sm" variant="ghost" onPress={() => { sendQuickKey("a", primaryCopyMod); setMoreSheetOpen(false); }}>
+                    全选
+                  </PocketButton>
+                  <PocketButton size="sm" variant="ghost" onPress={() => { sendQuickKey("c", primaryCopyMod); setMoreSheetOpen(false); }}>
+                    复制
+                  </PocketButton>
+                  <PocketButton size="sm" variant="ghost" onPress={() => { sendQuickKey("v", primaryCopyMod); setMoreSheetOpen(false); }}>
+                    粘贴
+                  </PocketButton>
+                  <PocketButton size="sm" variant="ghost" onPress={() => { sendQuickKey("z", primaryCopyMod); setMoreSheetOpen(false); }}>
+                    撤销
+                  </PocketButton>
+                </View>
+                <View style={{ flexDirection: "row", alignItems: "center", flexWrap: "wrap", gap: space.xs, paddingTop: 4 }}>
+                  <Text style={{ fontSize: 11.5, color: p.faint }}>组合修饰键：</Text>
+                  {MOBILE_MODS.map((m) => {
+                    const sel = latchedMods.includes(m.id);
+                    return (
+                      <Pressable
+                        key={m.id}
+                        onPress={() => toggleMod(m.id)}
+                        style={{
+                          paddingHorizontal: 10,
+                          paddingVertical: 5,
+                          borderRadius: radius.pill,
+                          backgroundColor: sel ? p.primary : p.surface,
+                          borderWidth: 1,
+                          borderColor: sel ? p.primary : p.divider,
+                        }}
+                      >
+                        <Text style={{ fontSize: 11.5, fontFamily: fonts.mono, color: sel ? p.onPrimary : p.ink }}>
+                          {m.label}
+                        </Text>
+                      </Pressable>
+                    );
+                  })}
+                </View>
+              </View>
+            ) : null}
 
-              {clipInfo ? (
-                <Text style={{ fontSize: 12, color: p.accentText }}>{clipInfo}</Text>
-              ) : null}
+            {!readOnlySpace && cuInteractive ? (
+              <View style={{ gap: space.xs }}>
+                <Text style={{ fontFamily: fonts.bodyBold, fontSize: 12.5, color: p.muted }}>剪贴板同步</Text>
+                <View style={{ flexDirection: "row", gap: space.sm }}>
+                  <PocketButton grow size="sm" variant="soft" icon="clipboard-arrow-up-outline" onPress={() => void handlePushClipboard()}>
+                    发送到电脑
+                  </PocketButton>
+                  <PocketButton grow size="sm" variant="ghost" icon="clipboard-arrow-down-outline" onPress={() => void handlePullClipboard()}>
+                    拉取到手机
+                  </PocketButton>
+                </View>
+              </View>
+            ) : null}
 
+            {!readOnlySpace && windows.length > 0 ? (
+              <View style={{ gap: space.xs }}>
+                <Text style={{ fontFamily: fonts.bodyBold, fontSize: 12.5, color: p.muted }}>切换屏幕 / 窗口</Text>
+                <View style={{ gap: space.xs }}>
+                  {windows.map((w) => {
+                    const selected = (active?.windowId || DIRECT_REMOTE_DESKTOP_WINDOW_ID) === w.id;
+                    return (
+                      <Pressable
+                        key={w.id}
+                        onPress={() => void openNew("window", w.id, `${w.appName} · ${w.title}`)}
+                        style={({ pressed }) => ({
+                          flexDirection: "row",
+                          alignItems: "center",
+                          justifyContent: "space-between",
+                          paddingHorizontal: space.md,
+                          paddingVertical: 10,
+                          borderRadius: radius.sm,
+                          backgroundColor: selected ? p.accentContainer : pressed ? p.surface3 : p.surface,
+                          borderWidth: 1,
+                          borderColor: selected ? p.primary : p.divider,
+                          gap: space.sm,
+                        })}
+                      >
+                        <Text
+                          numberOfLines={1}
+                          style={{
+                            flex: 1,
+                            fontSize: 13,
+                            color: selected ? p.accentText : p.ink,
+                            fontFamily: selected ? fonts.bodyBold : undefined,
+                          }}
+                        >
+                          {`${w.appName} · ${w.title}`}
+                        </Text>
+                        {selected ? <MaterialCommunityIcons name="check" size={16} color={p.accentText} /> : null}
+                      </Pressable>
+                    );
+                  })}
+                </View>
+              </View>
+            ) : null}
+
+            <View style={{ gap: space.xs }}>
+              <Text style={{ fontFamily: fonts.bodyBold, fontSize: 12.5, color: p.muted }}>打开远端网页</Text>
               <View style={{ flexDirection: "row", alignItems: "center", gap: space.xs }}>
                 <TextInput
-                  value={textInput}
-                  onChangeText={setTextInput}
-                  editable={cuInteractive}
-                  placeholder={cuInteractive ? "向远端窗口输入文字…" : "请先点击「接管」后再操作远端画面"}
+                  value={newUrlInput}
+                  onChangeText={setNewUrlInput}
+                  placeholder="输入远端机 localhost 或内网 URL…"
                   placeholderTextColor={p.faint}
                   style={{
                     flex: 1,
                     height: 38,
                     paddingHorizontal: 10,
                     borderRadius: radius.sm,
-                    backgroundColor: p.surface,
+                    backgroundColor: p.surface2,
                     borderWidth: 1,
                     borderColor: p.divider,
                     color: p.ink,
@@ -3019,155 +4233,61 @@ export function MobilePortalModal({
                 />
                 <PocketButton
                   size="sm"
-                  disabled={!cuInteractive || !textInput}
+                  loading={busy}
                   onPress={() => {
-                    if (!canSendMobilePortalInput(active, { type: "text" })) return;
-                    const txt = textInput;
-                    if (!txt) return;
-                    setTextInput("");
-                    void sendInput({ type: "text", text: txt });
+                    const u = newUrlInput.trim();
+                    if (!u) return;
+                    void openNew("browser", u);
                   }}
                 >
-                  输入
-                </PocketButton>
-                <PocketButton size="sm" variant="soft" disabled={!cuInteractive} onPress={() => sendQuickKey("Enter")}>
-                  回车
+                  打开
                 </PocketButton>
               </View>
-              </>}
             </View>
-          ) : active ? (
-            <View style={{ gap: space.md }}>
-              {active.kind === "reveal" ? (
-                <Card style={{ padding: space.md, gap: space.xs }}>
-                  <View style={{ flexDirection: "row", alignItems: "center", gap: space.xs }}>
-                    {parentDir ? (
-                      <PocketButton
-                        size="sm"
-                        variant="ghost"
-                        icon="arrow-up"
-                        onPress={() => {
-                          if (!deviceId || !agentKey) return;
-                          void call(deviceId, "portal.dirList", { portalId: active.id, agent: agentKey, path: parentDir })
-                            .then((res) => {
-                              setDirPath(res.dirPath);
-                              setParentDir(res.parentDir);
-                              setEntries(res.entries);
-                            })
-                            .catch((e) => setErr(friendlyError(e)));
-                        }}
-                      >
-                        上级
-                      </PocketButton>
-                    ) : null}
-                    <Text numberOfLines={1} style={{ flex: 1, fontSize: 12.5, color: p.muted }}>
-                      {dirPath}
-                    </Text>
-                  </View>
-                  {entries.map((ent) => {
-                    const hl = active.highlightName && ent.name === active.highlightName;
-                    return (
-                      <Pressable
-                        key={ent.path}
-                        onPress={() => {
-                          if (ent.kind === "dir") {
-                            if (!deviceId || !agentKey) return;
-                            void call(deviceId, "portal.dirList", { portalId: active.id, agent: agentKey, path: ent.path })
-                              .then((res) => {
-                                setDirPath(res.dirPath);
-                                setParentDir(res.parentDir);
-                                setEntries(res.entries);
-                              })
-                              .catch((e) => setErr(friendlyError(e)));
-                          } else {
-                            void loadPreviewFile(ent.path);
-                          }
-                        }}
-                        style={{
-                          flexDirection: "row",
-                          alignItems: "center",
-                          gap: space.sm,
-                          paddingVertical: 8,
-                          paddingHorizontal: 8,
-                          borderRadius: radius.sm,
-                          backgroundColor: hl ? p.accentContainer : "transparent",
-                        }}
-                      >
-                        <MaterialCommunityIcons
-                          name={ent.kind === "dir" ? "folder-outline" : "file-document-outline"}
-                          size={18}
-                          color={hl ? p.accentText : p.muted}
-                        />
-                        <Text numberOfLines={1} style={{ flex: 1, fontSize: 13.5, fontFamily: hl ? fonts.bodyBold : undefined, color: p.ink }}>
-                          {ent.name}
-                        </Text>
-                      </Pressable>
-                    );
-                  })}
-                </Card>
-              ) : null}
 
-              <Card style={{ padding: space.md, gap: space.sm }}>
-                <View style={{ flexDirection: "row", justifyContent: "space-between", alignItems: "center" }}>
-                  <Text numberOfLines={1} style={{ fontFamily: fonts.bodyBold, fontSize: 14, color: p.ink, flex: 1 }}>
-                    {previewTitle || active.title}
-                  </Text>
-                  {p2pUrl ? (
-                    <PocketButton size="sm" variant="soft" icon="open-in-new" onPress={() => void Linking.openURL(p2pUrl)}>
-                      P2P 原文
-                    </PocketButton>
-                  ) : null}
-                </View>
-                {previewImg ? <Image source={{ uri: previewImg }} resizeMode="contain" style={{ width: "100%", height: 220 }} /> : null}
-                {previewText ? (
-                  <Text selectable style={{ fontSize: 12.5, lineHeight: 19, color: p.ink }}>
-                    {previewText}
-                  </Text>
-                ) : !previewImg ? (
-                  <Text style={{ color: p.muted, fontSize: 13 }}>点选文件即可查看内容或通过 P2P 直连打开。</Text>
+            <View style={{ gap: space.xs }}>
+              <Text style={{ fontFamily: fonts.bodyBold, fontSize: 12.5, color: p.muted }}>连接与会话</Text>
+              <View style={{ flexDirection: "row", flexWrap: "wrap", gap: space.xs }}>
+                {!transport.isDirect && deviceId ? (
+                  <PocketButton
+                    size="sm"
+                    variant="soft"
+                    icon="lan-connect"
+                    onPress={() => {
+                      ensureDirectLinkNow(deviceId);
+                      setStatusNotice("正在尝试建立直连…");
+                      setMoreSheetOpen(false);
+                    }}
+                  >
+                    重连直连
+                  </PocketButton>
                 ) : null}
-              </Card>
+                {active ? (
+                  <PocketButton size="sm" variant="danger" icon="close-circle-outline" onPress={() => void closeCurrent()}>
+                    结束此远程会话
+                  </PocketButton>
+                ) : null}
+              </View>
+              {activeCu ? (
+                <Pressable
+                  accessibilityRole="link"
+                  accessibilityLabel="Powered by Daily-AC/opencu (MIT)"
+                  onPress={() => {
+                    const targetUrl =
+                      activeCu.upstreamRepoUrl && /^https:\/\//.test(activeCu.upstreamRepoUrl)
+                        ? activeCu.upstreamRepoUrl
+                        : OPENCU_DEFAULT_REPO_URL;
+                    void Linking.openURL(targetUrl).catch(() => {});
+                  }}
+                  style={{ flexDirection: "row", alignItems: "center", gap: 4, paddingTop: 4 }}
+                >
+                  <MaterialCommunityIcons name="open-in-new" size={12} color={p.faint} />
+                  <Text style={{ fontSize: 11.5, color: p.faint }}>Powered by Daily-AC/opencu · MIT</Text>
+                </Pressable>
+              ) : null}
             </View>
-          ) : null}
-
-          <Card style={{ padding: space.md, gap: space.sm }}>
-            <Text style={{ fontFamily: fonts.bodyBold, fontSize: 14, color: p.ink }}>主动拉起远端回传</Text>
-            <View style={{ flexDirection: "row", alignItems: "center", gap: space.xs }}>
-              <TextInput
-                value={newUrlInput}
-                onChangeText={setNewUrlInput}
-                placeholder="输入远端机 localhost/内网 URL…"
-                placeholderTextColor={p.faint}
-                style={{
-                  flex: 1,
-                  height: 38,
-                  paddingHorizontal: 10,
-                  borderRadius: radius.sm,
-                  backgroundColor: p.surface2,
-                  borderWidth: 1,
-                  borderColor: p.divider,
-                  color: p.ink,
-                  fontSize: 13,
-                }}
-              />
-              <PocketButton
-                size="sm"
-                loading={busy}
-                onPress={() => {
-                  const u = newUrlInput.trim();
-                  if (!u) return;
-                  void openNew("browser", u);
-                }}
-              >
-                远端浏览器
-              </PocketButton>
-            </View>
-            <PocketButton size="sm" variant="soft" icon="monitor" loading={busy} onPress={() => void openNew("window")}>
-              抓取对端主屏幕画面
-            </PocketButton>
-          </Card>
-        </ScrollView>
-      </PageBackground>
+          </PortalDrawerSheet>
+        </PageBackground>
       )}
     </Modal>
   );

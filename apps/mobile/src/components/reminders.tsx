@@ -4,13 +4,30 @@
  * day and time), and which agent it watches; the only action is cancelling one.
  */
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { ActivityIndicator, Modal, Pressable, ScrollView, View, useWindowDimensions } from "react-native";
+import {
+  ActivityIndicator,
+  Animated as RNAnimated,
+  Easing as RNEasing,
+  Modal,
+  PanResponder,
+  Pressable,
+  ScrollView,
+  View,
+  useWindowDimensions,
+  type NativeScrollEvent,
+  type NativeSyntheticEvent,
+} from "react-native";
 import { Text } from "react-native-paper";
 import { useSafeAreaInsets } from "react-native-safe-area-context";
-import Animated, { Easing, FadeOut, LinearTransition, useAnimatedStyle, useSharedValue, withTiming } from "react-native-reanimated";
-import { scheduleOnRN } from "react-native-worklets";
+import Animated, { FadeOut, LinearTransition } from "react-native-reanimated";
 import type { Agent, Reminder } from "@herdr-pocket/protocol";
 import { cancelReminder } from "../lib/assistant";
+import {
+  SHEET_SWIPE_DEFAULT_HEIGHT_PX,
+  canStartSheetSwipeDown,
+  clampSheetDragOffset,
+  shouldDismissSheetSwipe,
+} from "../lib/sheetSwipe";
 import { useLive, useSettings } from "../lib/store";
 import { agentTitle, dueTime } from "../lib/format";
 import { usePalette } from "../theme/theme";
@@ -53,81 +70,168 @@ function Sheet({ reminders, name, onDismiss }: { reminders: Reminder[]; name: st
     return () => clearInterval(t);
   }, [timed]);
 
-  // 0 = closed (below the screen, scrim clear), 1 = open.
-  const shown = useSharedValue(0);
-  const height = useSharedValue(0);
+  const dismissTravel = Math.max(screen * 0.72, SHEET_SWIPE_DEFAULT_HEIGHT_PX);
+  const translateY = useRef(new RNAnimated.Value(dismissTravel)).current;
+  const scrimOpacity = useRef(new RNAnimated.Value(0)).current;
+  const sheetHeightRef = useRef(SHEET_SWIPE_DEFAULT_HEIGHT_PX);
+  const scrollOffsetYRef = useRef(0);
   const closing = useRef(false);
+  const onDismissRef = useRef(onDismiss);
+  onDismissRef.current = onDismiss;
+
   useEffect(() => {
-    shown.set(withTiming(1, { duration: motion.standard + 40, easing: motion.glide }));
-  }, [shown]);
+    RNAnimated.parallel([
+      RNAnimated.timing(translateY, {
+        toValue: 0,
+        duration: motion.standard + 20,
+        easing: RNEasing.out(RNEasing.cubic),
+        useNativeDriver: true,
+      }),
+      RNAnimated.timing(scrimOpacity, {
+        toValue: 1,
+        duration: motion.standard,
+        easing: RNEasing.out(RNEasing.quad),
+        useNativeDriver: true,
+      }),
+    ]).start();
+  }, [scrimOpacity, translateY]);
+
   const close = useCallback(() => {
     if (closing.current) return;
     closing.current = true;
-    shown.set(
-      withTiming(0, { duration: 200, easing: Easing.in(Easing.cubic) }, () => {
-        scheduleOnRN(onDismiss);
+    const exitTo = Math.max(sheetHeightRef.current + 36, dismissTravel);
+    RNAnimated.parallel([
+      RNAnimated.timing(translateY, {
+        toValue: exitTo,
+        duration: 190,
+        easing: RNEasing.in(RNEasing.cubic),
+        useNativeDriver: true,
       }),
-    );
-  }, [shown, onDismiss]);
-  const scrimStyle = useAnimatedStyle(() => ({ opacity: shown.get() }));
-  // Until the sheet is measured it waits a full screen below, so the first frame never flashes in place.
-  const sheetStyle = useAnimatedStyle(() => ({ transform: [{ translateY: (1 - shown.get()) * (height.get() || screen) }] }));
+      RNAnimated.timing(scrimOpacity, {
+        toValue: 0,
+        duration: 190,
+        useNativeDriver: true,
+      }),
+    ]).start(({ finished }) => {
+      if (finished) onDismissRef.current();
+    });
+  }, [dismissTravel, scrimOpacity, translateY]);
+
+  const springBack = useCallback(() => {
+    RNAnimated.parallel([
+      RNAnimated.spring(translateY, {
+        toValue: 0,
+        damping: 24,
+        stiffness: 280,
+        mass: 0.9,
+        useNativeDriver: true,
+      }),
+      RNAnimated.timing(scrimOpacity, {
+        toValue: 1,
+        duration: 160,
+        useNativeDriver: true,
+      }),
+    ]).start();
+  }, [scrimOpacity, translateY]);
+
+  const makePan = useCallback(
+    (fromHandle: boolean) =>
+      PanResponder.create({
+        onStartShouldSetPanResponder: () => false,
+        onMoveShouldSetPanResponder: (_evt, g) =>
+          !closing.current &&
+          canStartSheetSwipeDown({
+            dy: g.dy,
+            dx: g.dx,
+            scrollOffsetY: scrollOffsetYRef.current,
+            fromHandle,
+          }),
+        onPanResponderMove: (_evt, g) => {
+          const offset = clampSheetDragOffset(g.dy, Math.max(sheetHeightRef.current, dismissTravel));
+          translateY.setValue(offset);
+          const ratio = Math.min(1, offset / Math.max(sheetHeightRef.current, SHEET_SWIPE_DEFAULT_HEIGHT_PX));
+          scrimOpacity.setValue(Math.max(0.12, 1 - ratio * 0.88));
+        },
+        onPanResponderRelease: (_evt, g) => {
+          if (shouldDismissSheetSwipe({ dy: g.dy, vy: g.vy })) close();
+          else springBack();
+        },
+        onPanResponderTerminate: () => springBack(),
+      }),
+    [close, dismissTravel, scrimOpacity, springBack, translateY],
+  );
+  const handlePan = useMemo(() => makePan(true), [makePan]);
+  const bodyPan = useMemo(() => makePan(false), [makePan]);
+  const handleScroll = useCallback((e: NativeSyntheticEvent<NativeScrollEvent>) => {
+    scrollOffsetYRef.current = Math.max(0, e.nativeEvent.contentOffset.y);
+  }, []);
 
   return (
     <Modal visible transparent animationType="none" onRequestClose={close} statusBarTranslucent navigationBarTranslucent>
       <View style={{ flex: 1, justifyContent: "flex-end" }}>
-        <Animated.View style={[{ position: "absolute", top: 0, left: 0, right: 0, bottom: 0, backgroundColor: p.scrim }, scrimStyle]}>
+        <RNAnimated.View style={{ position: "absolute", top: 0, left: 0, right: 0, bottom: 0, backgroundColor: p.scrim, opacity: scrimOpacity }}>
           <Pressable accessibilityRole="button" accessibilityLabel="关闭提醒" onPress={close} style={{ flex: 1 }} />
-        </Animated.View>
-        <Animated.View
+        </RNAnimated.View>
+        <RNAnimated.View
           accessibilityViewIsModal
-          onLayout={(e) => height.set(e.nativeEvent.layout.height)}
-          style={[
-            {
-              width: "100%",
-              maxWidth: MAX_WIDTH,
-              alignSelf: "center",
-              maxHeight: "85%",
-              backgroundColor: p.page,
-              borderTopLeftRadius: radius.xl,
-              borderTopRightRadius: radius.xl,
-              overflow: "hidden",
-            },
-            sheetStyle,
-          ]}
+          onLayout={(e) => {
+            const h = e.nativeEvent.layout.height;
+            if (h > 0) sheetHeightRef.current = h;
+          }}
+          style={{
+            width: "100%",
+            maxWidth: MAX_WIDTH,
+            alignSelf: "center",
+            maxHeight: "85%",
+            backgroundColor: p.page,
+            borderTopLeftRadius: radius.xl,
+            borderTopRightRadius: radius.xl,
+            overflow: "hidden",
+            transform: [{ translateY }],
+          }}
         >
-          <View style={{ alignItems: "center", paddingTop: space.sm }}>
-            <View style={{ width: 40, height: 5, borderRadius: 3, backgroundColor: p.sheetHandle }} />
-          </View>
-          <View style={{ flexDirection: "row", alignItems: "center", gap: space.sm, paddingLeft: space.xl, paddingRight: space.md, paddingTop: space.xs }}>
-            <Text accessibilityRole="header" style={{ fontFamily: fonts.cute, fontSize: 22, lineHeight: 30, color: p.ink }}>
-              提醒
-            </Text>
+          <View {...handlePan.panHandlers}>
+            <View
+              accessibilityRole="adjustable"
+              accessibilityLabel="向下滑动关闭提醒面板"
+              style={{ alignItems: "center", paddingTop: space.sm + 2, paddingBottom: space.xs }}
+            >
+              <View style={{ width: 42, height: 5, borderRadius: 3, backgroundColor: p.sheetHandle }} />
+            </View>
+            <View style={{ flexDirection: "row", alignItems: "center", gap: space.sm, paddingLeft: space.xl, paddingRight: space.md, paddingTop: space.xs }}>
+              <Text accessibilityRole="header" style={{ fontFamily: fonts.cute, fontSize: 22, lineHeight: 30, color: p.ink }}>
+                提醒
+              </Text>
+              {list.length ? (
+                <View style={{ minWidth: 24, paddingHorizontal: 8, paddingVertical: 2, borderRadius: radius.pill, backgroundColor: p.accentContainer, alignItems: "center" }}>
+                  <Text accessibilityLabel={`${list.length} 个`} style={{ color: p.accentText, fontFamily: fonts.bodyBold, fontSize: 12.5 }}>
+                    {list.length}
+                  </Text>
+                </View>
+              ) : null}
+              <View style={{ flex: 1 }} />
+              <IconTile icon="close" tone="plain" size={44} iconSize={20} onPress={close} a11y="关闭" />
+            </View>
             {list.length ? (
-              <View style={{ minWidth: 24, paddingHorizontal: 8, paddingVertical: 2, borderRadius: radius.pill, backgroundColor: p.accentContainer, alignItems: "center" }}>
-                <Text accessibilityLabel={`${list.length} 个`} style={{ color: p.accentText, fontFamily: fonts.bodyBold, fontSize: 12.5 }}>
-                  {list.length}
-                </Text>
-              </View>
+              <Text style={{ color: p.muted, fontSize: 13.5, lineHeight: 20, paddingHorizontal: space.xl, paddingBottom: space.sm }}>到时候{name}会在聊天里叫你。</Text>
             ) : null}
-            <View style={{ flex: 1 }} />
-            <IconTile icon="close" tone="plain" size={44} iconSize={20} onPress={close} a11y="关闭" />
           </View>
-          {list.length ? (
-            <Text style={{ color: p.muted, fontSize: 13.5, lineHeight: 20, paddingHorizontal: space.xl, paddingBottom: space.sm }}>到时候{name}会在聊天里叫你。</Text>
-          ) : null}
 
-          <ScrollView
-            style={{ flexShrink: 1 }}
-            contentContainerStyle={{ paddingHorizontal: space.lg, paddingTop: space.sm, paddingBottom: insets.bottom + space.xl, gap: space.md }}
-          >
-            {list.length ? (
-              list.map((r) => <ReminderCard key={r.id} r={r} now={now} scale={scale} agent={r.agent ? byKey.get(r.agent) : undefined} deviceName={(id) => devices[id]?.name} />)
-            ) : (
-              <Empty name={name} scale={scale} />
-            )}
-          </ScrollView>
-        </Animated.View>
+          <View style={{ flexShrink: 1 }} {...bodyPan.panHandlers}>
+            <ScrollView
+              onScroll={handleScroll}
+              scrollEventThrottle={16}
+              style={{ flexShrink: 1 }}
+              contentContainerStyle={{ paddingHorizontal: space.lg, paddingTop: space.sm, paddingBottom: insets.bottom + space.xl, gap: space.md }}
+            >
+              {list.length ? (
+                list.map((r) => <ReminderCard key={r.id} r={r} now={now} scale={scale} agent={r.agent ? byKey.get(r.agent) : undefined} deviceName={(id) => devices[id]?.name} />)
+              ) : (
+                <Empty name={name} scale={scale} />
+              )}
+            </ScrollView>
+          </View>
+        </RNAnimated.View>
       </View>
     </Modal>
   );

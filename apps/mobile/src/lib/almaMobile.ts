@@ -9,12 +9,12 @@ import type { Agent, AssistantItem, Device, Reminder } from "@herdr-pocket/proto
 import { agentSpace } from "./format";
 import { effectiveAgentStatus } from "../theme/tokens";
 
-export type AssistantSegment = "chat" | "today" | "routines";
+export type AssistantSegment = "chat" | "today" | "calendar" | "routines";
 
-export const ASSISTANT_SEGMENTS: readonly { key: AssistantSegment; label: string; a11y: string }[] = [
-  { key: "chat", label: "对话", a11y: "和小羊对话" },
+export const ASSISTANT_SEGMENTS: readonly { key: "chat" | "today" | "calendar"; label: string; a11y: string }[] = [
+  { key: "chat", label: "对话", a11y: "和助理对话" },
   { key: "today", label: "今日", a11y: "今日 Agent 与动态总览" },
-  { key: "routines", label: "例行", a11y: "定时提醒与例行任务" },
+  { key: "calendar", label: "日历", a11y: "任务日历与定时日程" },
 ];
 
 export type AlmaSpaceDotTone = "blocked" | "working" | "done" | "neutral";
@@ -299,14 +299,14 @@ export function sortAlmaRoutines(reminders: readonly Reminder[]): Reminder[] {
   });
 }
 
-export interface AssistantDraftState {
-  segment: AssistantSegment;
+export interface AssistantDraftState<S extends AssistantSegment = AssistantSegment> {
+  segment: S;
   draft: string;
 }
 
-export type AssistantDraftAction =
+export type AssistantDraftAction<S extends AssistantSegment = AssistantSegment> =
   | { type: "change"; text: string }
-  | { type: "switch_segment"; segment: AssistantSegment }
+  | { type: "switch_segment"; segment: S }
   | { type: "send_result"; sentText: string; sent: boolean }
   | { type: "new_chat" };
 
@@ -321,13 +321,13 @@ export function nextAssistantDraftAfterSend(currentDraft: string, sentText: stri
 
 /**
  * Deterministic reducer for AssistantScreen's lifted composer draft across segment switches.
- * Switching between `chat`, `today`, and `routines` MUST preserve any unsent draft;
+ * Switching between `chat`, `today`, and `calendar` (or legacy `routines`) MUST preserve any unsent draft;
  * confirmed sends and explicit new-chat clears reset the draft cleanly.
  */
-export function reduceAssistantDraftState(
-  state: AssistantDraftState,
-  action: AssistantDraftAction,
-): AssistantDraftState {
+export function reduceAssistantDraftState<S extends AssistantSegment = AssistantSegment>(
+  state: AssistantDraftState<S>,
+  action: AssistantDraftAction<S>,
+): AssistantDraftState<S> {
   switch (action.type) {
     case "change":
       return { ...state, draft: action.text };
