@@ -510,6 +510,116 @@ describe("0328-3: Interactive Calendar domain, Task Detail editing & WorkspaceTa
     const afterDelete = calendarMod.extractWorkspaceTasks(workspaceMod.useAssistantWorkspace.getState().entries);
     assert.equal(afterDelete.some((t) => t.id === patched.id), false);
   });
+
+  test("T4KS-CAL: 1:1 Relay workspace.ts:50-54 contract parity — triggerAt-only preservation, cross-TZ stability, backlog edits, and strict builder validation", () => {
+    const isRelayValidTask = (v: WorkspaceTask): boolean => {
+      const tsOk = (n: unknown): n is number => typeof n === "number" && Number.isSafeInteger(n) && n >= 0;
+      const dateOk = typeof v.dateKey === "string" && (v.dateKey === "backlog" || /^\d{4}-\d{2}-\d{2}$/.test(v.dateKey));
+      const timeOk = v.scheduledTime === undefined || v.scheduledTime === "" || /^([01]\d|2[0-3]):[0-5]\d(?:-([01]\d|2[0-3]):[0-5]\d)?$/.test(v.scheduledTime);
+      const triggerAtOk = v.triggerAt === undefined || tsOk(v.triggerAt);
+      const wakeOk =
+        v.triggerAssistant !== true ||
+        tsOk(v.triggerAt) ||
+        (v.dateKey !== "backlog" && typeof v.scheduledTime === "string" && /^([01]\d|2[0-3]):[0-5]\d/.test(v.scheduledTime));
+      return Boolean(v.title && dateOk && timeOk && triggerAtOk && wakeOk && tsOk(v.createdAt) && tsOk(v.updatedAt));
+    };
+
+    // 1. Builder MUST reject empty dateKey and triggerAssistant=true without schedule/triggerAt (matching Relay workspace.ts:50-54)
+    assert.throws(() => calendarMod.buildNewWorkspaceTask({ title: "空日期", dateKey: "" }));
+    assert.throws(() => calendarMod.buildNewWorkspaceTask({ title: "空日期空格", dateKey: "   " }));
+    assert.throws(() =>
+      calendarMod.buildNewWorkspaceTask({ title: "无时间唤醒", dateKey: "2027-01-02", triggerAssistant: true }),
+    );
+    assert.throws(() =>
+      calendarMod.buildNewWorkspaceTask({ title: "待排期无时间戳唤醒", dateKey: "backlog", triggerAssistant: true }),
+    );
+    // Builder ACCEPTS valid backlog & valid triggerAt-only tasks
+    const backlogTask = calendarMod.buildNewWorkspaceTask({
+      id: "t-backlog",
+      title: "待排期需求",
+      dateKey: "backlog",
+      now: 1_797_300_000_000,
+    });
+    assert.equal(backlogTask.dateKey, "backlog");
+    assert.equal(isRelayValidTask(backlogTask), true);
+
+    const wakeAtMs = Date.UTC(2027, 0, 2, 4, 0, 0);
+    const triggerAtOnly = calendarMod.buildNewWorkspaceTask({
+      id: "t-trigger-only",
+      title: "定点巡检",
+      dateKey: "backlog",
+      triggerAssistant: true,
+      triggerAt: wakeAtMs,
+      now: 1_797_300_000_000,
+    });
+    assert.equal(triggerAtOnly.triggerAt, wakeAtMs);
+    assert.equal(isRelayValidTask(triggerAtOnly), true);
+
+    // 2. Editing status/priority on a triggerAt-only task MUST preserve triggerAt (never dropped!)
+    const statusEdited = calendarMod.applyWorkspaceTaskPatch(triggerAtOnly, { status: "doing" }, 1_797_300_050_000);
+    assert.equal(statusEdited.status, "doing");
+    assert.equal(statusEdited.triggerAssistant, true);
+    assert.equal(statusEdited.triggerAt, wakeAtMs);
+    assert.equal(isRelayValidTask(statusEdited), true);
+
+    // 3. Cross-timezone priority-only edit MUST NOT shift triggerAt (2027-01-02 12:00 Shanghai = 04:00Z stays 04:00Z in Los Angeles!)
+    const shanghaiTask = calendarMod.buildNewWorkspaceTask({
+      id: "t-shanghai-tz",
+      title: "跨时区任务",
+      dateKey: "2027-01-02",
+      scheduledTime: "12:00",
+      priority: "p1",
+      triggerAssistant: true,
+      now: 1_797_300_000_000,
+      timeZone: "Asia/Shanghai",
+    });
+    assert.equal(shanghaiTask.triggerAt, Date.UTC(2027, 0, 2, 4, 0, 0));
+
+    const laPriorityEdit = calendarMod.applyWorkspaceTaskPatch(
+      shanghaiTask,
+      { priority: "p0" },
+      1_797_300_100_000,
+      "America/Los_Angeles",
+    );
+    assert.equal(laPriorityEdit.priority, "p0");
+    assert.equal(laPriorityEdit.triggerAt, Date.UTC(2027, 0, 2, 4, 0, 0), "priority-only edit in LA must NOT shift Shanghai 04:00Z to 20:00Z");
+    assert.equal(isRelayValidTask(laPriorityEdit), true);
+
+    // Even a full-form save with identical dateKey/scheduledTime in LA preserves 04:00Z!
+    const laFormNoScheduleChange = calendarMod.applyWorkspaceTaskPatch(
+      shanghaiTask,
+      { title: "跨时区任务（改名）", dateKey: "2027-01-02", scheduledTime: "12:00", priority: "p0" },
+      1_797_300_200_000,
+      "America/Los_Angeles",
+    );
+    assert.equal(laFormNoScheduleChange.triggerAt, Date.UTC(2027, 0, 2, 4, 0, 0));
+
+    // Actually changing scheduledTime in LA DOES recompute triggerAt in LA (13:00 PST = 21:00Z)
+    const laRescheduled = calendarMod.applyWorkspaceTaskPatch(
+      shanghaiTask,
+      { scheduledTime: "13:00" },
+      1_797_300_300_000,
+      "America/Los_Angeles",
+    );
+    assert.equal(laRescheduled.triggerAt, Date.UTC(2027, 0, 2, 21, 0, 0));
+
+    // 4. Editing priority on a valid backlog task (or legacy absent/null dateKey) succeeds as `"backlog"`
+    const backlogEdited = calendarMod.applyWorkspaceTaskPatch(backlogTask, { priority: "p0" }, 1_797_300_400_000);
+    assert.equal(backlogEdited.priority, "p0");
+    assert.equal(backlogEdited.dateKey, "backlog");
+    assert.equal(isRelayValidTask(backlogEdited), true);
+
+    const legacyAbsentDate = { ...backlogTask, dateKey: undefined as unknown as string };
+    const legacyEdited = calendarMod.applyWorkspaceTaskPatch(legacyAbsentDate, { priority: "p0" }, 1_797_300_500_000);
+    assert.equal(legacyEdited.priority, "p0");
+    assert.equal(legacyEdited.dateKey, "backlog");
+    assert.equal(isRelayValidTask(legacyEdited), true);
+
+    // Explicitly patching dateKey to empty string MUST be rejected
+    assert.throws(() => calendarMod.applyWorkspaceTaskPatch(backlogTask, { dateKey: "" }));
+    // Turning on triggerAssistant without time/triggerAt MUST be rejected
+    assert.throws(() => calendarMod.applyWorkspaceTaskPatch(backlogTask, { triggerAssistant: true }));
+  });
 });
 
 // ---------------------------------------------------------------------------

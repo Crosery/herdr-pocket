@@ -1108,7 +1108,7 @@ function TaskDetailSheet({
   const [title, setTitle] = useState(task.title);
   const [goal, setGoal] = useState(task.goal ?? "");
   const [notes, setNotes] = useState(task.notes ?? "");
-  const [dateKey, setDateKey] = useState(task.dateKey ?? "");
+  const [dateKey, setDateKey] = useState(task.dateKey || "backlog");
   const [scheduledTime, setScheduledTime] = useState(task.scheduledTime ?? "");
   const [saving, setSaving] = useState(false);
   const [confirmDelete, setConfirmDelete] = useState(false);
@@ -1119,7 +1119,7 @@ function TaskDetailSheet({
       setTitle(task.title);
       setGoal(task.goal ?? "");
       setNotes(task.notes ?? "");
-      setDateKey(task.dateKey ?? "");
+      setDateKey(task.dateKey || "backlog");
       setScheduledTime(task.scheduledTime ?? "");
     }
   }, [editing, task.dateKey, task.goal, task.notes, task.scheduledTime, task.title]);
@@ -1392,9 +1392,11 @@ function TaskDetailSheet({
                   {task.lastTriggeredAt
                     ? `上次唤醒：${formatFullTimestamp(task.lastTriggeredAt)}`
                     : task.triggerAssistant
-                      ? task.scheduledTime
-                        ? `将于 ${task.dateKey} ${task.scheduledTime} 唤醒助理`
-                        : "请补充具体时间（HH:MM）以触发定时唤醒"
+                      ? typeof task.triggerAt === "number"
+                        ? `将于 ${formatFullTimestamp(task.triggerAt)} 唤醒助理`
+                        : task.scheduledTime && task.dateKey !== "backlog"
+                          ? `将于 ${task.dateKey} ${task.scheduledTime} 唤醒助理`
+                          : "请补充具体时间（HH:MM）以触发定时唤醒"
                       : "开启后到点由助理自动检查与汇报"}
                 </Text>
               </View>

@@ -239,7 +239,17 @@ export function getTasksForDate(tasks: readonly WorkspaceTask[], dateKey: string
 
 /** Returns tasks without a valid calendar `dateKey` (unscheduled backlog). */
 export function getUnscheduledTasks(tasks: readonly WorkspaceTask[]): WorkspaceTask[] {
-  return tasks.filter((t) => !t.dateKey || !isValidCalendarDateKey(t.dateKey)).sort(compareWorkspaceTasks);
+  return tasks.filter((t) => !t.dateKey || t.dateKey === "backlog" || !isValidCalendarDateKey(t.dateKey)).sort(compareWorkspaceTasks);
+}
+
+/** Matches Relay `workspace.ts` non-negative safe-integer epoch timestamp validation. */
+export function isValidWorkspaceTimestamp(value: unknown): value is number {
+  return typeof value === "number" && Number.isSafeInteger(value) && value >= 0;
+}
+
+/** Matches Relay `workspace.ts:50` `dateKey` contract: `"backlog"` or strict `YYYY-MM-DD`. */
+export function isValidWorkspaceDateKey(raw: string): boolean {
+  return raw === "backlog" || isValidCalendarDateKey(raw);
 }
 
 /** Returns reminders falling on `dateKey` (watcher-only reminders without `dueAt` attach to `todayKey`). */
@@ -274,29 +284,47 @@ export interface NewWorkspaceTaskInput {
   priority?: TaskPriority;
   status?: TaskStatus;
   triggerAssistant?: boolean;
+  triggerAt?: number;
   source?: TaskSource;
   now?: number;
   timeZone?: string;
 }
 
-/** Builds a protocol-valid `WorkspaceTask` with deterministic wall-clock `triggerAt` resolution. */
+/**
+ * Builds a Relay-contract-valid `WorkspaceTask` (1:1 parity with `apps/relay/src/assistant/workspace.ts:50-54`):
+ * - `dateKey` MUST be `"backlog"` or strict `YYYY-MM-DD` (never empty string).
+ * - `triggerAssistant: true` MUST have either a valid `triggerAt` timestamp OR a concrete `dateKey !== "backlog"` + `scheduledTime`.
+ */
 export function buildNewWorkspaceTask(input: NewWorkspaceTaskInput): WorkspaceTask {
   const title = input.title.trim();
   if (!title) throw new Error("任务标题不能为空");
-  const dateKey = input.dateKey.trim();
-  if (dateKey && !isValidCalendarDateKey(dateKey)) {
-    throw new Error("日期格式无效，请使用 YYYY-MM-DD");
+  const dateKey = typeof input.dateKey === "string" ? input.dateKey.trim() : "";
+  if (!dateKey || !isValidWorkspaceDateKey(dateKey)) {
+    throw new Error("日期格式无效，请使用 YYYY-MM-DD 或设为 backlog");
   }
   const scheduledTime = input.scheduledTime?.trim() || undefined;
   if (scheduledTime && !TASK_SCHEDULED_TIME_RE.test(scheduledTime)) {
     throw new Error("时间格式无效，请使用 HH:MM（例如 09:30）");
   }
-  const now = typeof input.now === "number" && Number.isFinite(input.now) ? input.now : Date.now();
+  const rawNow = typeof input.now === "number" && Number.isFinite(input.now) ? input.now : Date.now();
+  const now = Math.max(0, Math.trunc(rawNow));
   const triggerAssistant = Boolean(input.triggerAssistant);
-  const triggerAt =
-    triggerAssistant && dateKey && scheduledTime
-      ? (resolveCalendarWallClockToEpochMs(dateKey, scheduledTime, input.timeZone) ?? undefined)
-      : undefined;
+  let triggerAt: number | undefined;
+  if (input.triggerAt !== undefined) {
+    if (!isValidWorkspaceTimestamp(input.triggerAt)) {
+      throw new Error("唤醒时间戳无效");
+    }
+    triggerAt = input.triggerAt;
+  } else if (triggerAssistant && dateKey !== "backlog" && scheduledTime) {
+    const resolved = resolveCalendarWallClockToEpochMs(dateKey, scheduledTime, input.timeZone);
+    triggerAt = isValidWorkspaceTimestamp(resolved) ? resolved : undefined;
+  }
+  const hasValidWakeTarget =
+    isValidWorkspaceTimestamp(triggerAt) ||
+    (dateKey !== "backlog" && Boolean(scheduledTime && TASK_SCHEDULED_TIME_RE.test(scheduledTime)));
+  if (triggerAssistant && !hasValidWakeTarget) {
+    throw new Error("开启自动唤醒助理时，必须设置有效的排期日期与时间");
+  }
   const id = input.id?.trim() || `task-${now.toString(36)}-${Math.random().toString(36).slice(2, 8)}`;
   return {
     id,
@@ -324,9 +352,14 @@ export interface WorkspaceTaskPatch {
   status?: TaskStatus;
   priority?: TaskPriority;
   triggerAssistant?: boolean;
+  triggerAt?: number | null;
 }
 
-/** Applies a validated edit patch to an existing `WorkspaceTask`, preserving trace & metadata. */
+/**
+ * Applies a validated edit patch to an existing `WorkspaceTask`, preserving trace, metadata,
+ * backlog semantics, and existing `triggerAt` across non-schedule edits (zero cross-timezone drift
+ * and 1:1 parity with `apps/relay/src/assistant/workspace.ts:50-54`).
+ */
 export function applyWorkspaceTaskPatch(
   task: WorkspaceTask,
   patch: WorkspaceTaskPatch,
@@ -335,31 +368,81 @@ export function applyWorkspaceTaskPatch(
 ): WorkspaceTask {
   const nextTitle = patch.title !== undefined ? patch.title.trim() : task.title;
   if (!nextTitle) throw new Error("任务标题不能为空");
-  const nextDateKey = patch.dateKey !== undefined ? patch.dateKey.trim() : task.dateKey;
-  if (nextDateKey && !isValidCalendarDateKey(nextDateKey)) {
-    throw new Error("日期格式无效，请使用 YYYY-MM-DD");
+
+  const existingDateKeyRaw = typeof task.dateKey === "string" ? task.dateKey.trim() : "";
+  const prevDateKey = existingDateKeyRaw && isValidWorkspaceDateKey(existingDateKeyRaw) ? existingDateKeyRaw : "backlog";
+  let nextDateKey: string;
+  if (patch.dateKey !== undefined) {
+    const trimmed = typeof patch.dateKey === "string" ? patch.dateKey.trim() : "";
+    if (!trimmed || !isValidWorkspaceDateKey(trimmed)) {
+      throw new Error("日期格式无效，请使用 YYYY-MM-DD 或设为 backlog");
+    }
+    nextDateKey = trimmed;
+  } else {
+    nextDateKey = prevDateKey;
   }
+
+  const prevScheduledTime = task.scheduledTime?.trim() || undefined;
   const nextScheduledTime =
-    patch.scheduledTime !== undefined ? patch.scheduledTime.trim() || undefined : task.scheduledTime;
+    patch.scheduledTime !== undefined ? patch.scheduledTime.trim() || undefined : prevScheduledTime;
   if (nextScheduledTime && !TASK_SCHEDULED_TIME_RE.test(nextScheduledTime)) {
     throw new Error("时间格式无效，请使用 HH:MM（例如 09:30）");
   }
+
+  const scheduleChanged =
+    (patch.dateKey !== undefined && nextDateKey !== prevDateKey) ||
+    (patch.scheduledTime !== undefined && nextScheduledTime !== prevScheduledTime);
+
   const nextGoal = patch.goal !== undefined ? patch.goal.trim() || undefined : task.goal;
   const nextNotes = patch.notes !== undefined ? patch.notes.trim() || undefined : task.notes;
   const nextTriggerAssistant =
     patch.triggerAssistant !== undefined ? patch.triggerAssistant : Boolean(task.triggerAssistant);
-  const nextTriggerAt =
-    nextTriggerAssistant && nextDateKey && nextScheduledTime
-      ? (resolveCalendarWallClockToEpochMs(nextDateKey, nextScheduledTime, timeZone) ?? undefined)
-      : undefined;
+  const existingTriggerAt = isValidWorkspaceTimestamp(task.triggerAt) ? task.triggerAt : undefined;
 
+  let nextTriggerAt: number | undefined;
+  if (patch.triggerAt !== undefined) {
+    if (patch.triggerAt === null) {
+      nextTriggerAt = undefined;
+    } else if (!isValidWorkspaceTimestamp(patch.triggerAt)) {
+      throw new Error("唤醒时间戳无效");
+    } else {
+      nextTriggerAt = patch.triggerAt;
+    }
+  } else if (patch.triggerAssistant === false) {
+    nextTriggerAt = undefined;
+  } else if (scheduleChanged) {
+    if (nextTriggerAssistant && nextDateKey !== "backlog" && nextScheduledTime) {
+      const resolved = resolveCalendarWallClockToEpochMs(nextDateKey, nextScheduledTime, timeZone);
+      nextTriggerAt = isValidWorkspaceTimestamp(resolved) ? resolved : undefined;
+    } else {
+      nextTriggerAt = undefined;
+    }
+  } else if (existingTriggerAt !== undefined) {
+    // Schedule did not change: preserve existing `triggerAt` untouched (prevents losing triggerAt-only
+    // wake targets and prevents shifting `triggerAt` when editing priority/status in another timezone).
+    nextTriggerAt = existingTriggerAt;
+  } else if (nextTriggerAssistant && nextDateKey !== "backlog" && nextScheduledTime) {
+    const resolved = resolveCalendarWallClockToEpochMs(nextDateKey, nextScheduledTime, timeZone);
+    nextTriggerAt = isValidWorkspaceTimestamp(resolved) ? resolved : undefined;
+  } else {
+    nextTriggerAt = undefined;
+  }
+
+  const hasValidWakeTarget =
+    isValidWorkspaceTimestamp(nextTriggerAt) ||
+    (nextDateKey !== "backlog" && Boolean(nextScheduledTime && TASK_SCHEDULED_TIME_RE.test(nextScheduledTime)));
+  if (nextTriggerAssistant && !hasValidWakeTarget) {
+    throw new Error("开启自动唤醒助理时，必须设置有效的排期日期与时间");
+  }
+
+  const updatedAt = Math.max(0, Math.trunc(Number.isFinite(now) ? now : Date.now()));
   const updated: WorkspaceTask = {
     ...task,
     title: nextTitle,
     dateKey: nextDateKey,
     status: patch.status ?? task.status,
     priority: patch.priority ?? task.priority,
-    updatedAt: now,
+    updatedAt,
   };
   if (nextGoal) updated.goal = nextGoal;
   else delete updated.goal;

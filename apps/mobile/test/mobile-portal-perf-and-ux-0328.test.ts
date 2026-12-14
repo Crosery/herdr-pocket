@@ -486,6 +486,152 @@ describe("Double-buffered PortalFrameStage state machine", () => {
     }
     assert.ok(lastAckForPortal > 0);
   });
+
+  test("T4KS-PORTAL-01: resetPortalDoubleBufferState monotonically advances nextGen so stale window A callbacks never ACK window B at seq=1", () => {
+    let s = portalMod.createInitialPortalDoubleBufferState();
+    const enqA = portalMod.enqueuePortalBufferFrame(s, { portalId: "win-A", seq: 1, uri: "data:image/jpeg;base64,WIN_A_1" });
+    s = enqA.state;
+    const genA = s.loadingGen;
+    assert.equal(genA, 1);
+
+    // Switch window A -> B triggers reset(); nextGen MUST NEVER revert to 1
+    s = portalMod.resetPortalDoubleBufferState(s);
+    assert.ok(s.nextGen > genA, `reset nextGen (${s.nextGen}) must be strictly greater than prior gen (${genA})`);
+
+    // Window B also starts at seq=1 on slot 0
+    const enqB = portalMod.enqueuePortalBufferFrame(s, { portalId: "win-B", seq: 1, uri: "data:image/jpeg;base64,WIN_B_1" });
+    s = enqB.state;
+    const genB = s.loadingGen;
+    assert.ok(genB > genA, "window B generation must never collide with window A generation");
+    assert.equal(s.loadingSlot, 0);
+
+    // Late window A onLoad / onError / onLoadEnd carrying (slot=0, genA=1, seq=1) MUST be ignored
+    const staleLoad = portalMod.completePortalBufferLoad(s, 0, genA, 1);
+    assert.equal(staleLoad.ackSeq, null, "stale window A onLoad must NOT ACK window B");
+    assert.equal(staleLoad.swapped, false);
+    assert.equal(staleLoad.state.loadingGen, genB);
+
+    const staleErr = portalMod.failPortalBufferLoad(s, 0, genA, 1);
+    assert.equal(staleErr.ackSeq, null, "stale window A onError/onLoadEnd must NOT fail/ACK window B");
+    assert.equal(staleErr.state.loadingGen, genB);
+
+    // Genuine window B onLoad succeeds and ACKs B seq=1
+    const okB = portalMod.completePortalBufferLoad(s, 0, genB, 1);
+    assert.equal(okB.ackSeq, 1);
+    assert.equal(okB.swapped, true);
+    assert.equal(okB.state.slots[0].frame?.portalId, "win-B");
+  });
+
+  test("T4KS-PORTAL-02: 50,000 coalesced frames during stalled decode keep bytesBySeq map strictly bounded (<= 3 entries)", () => {
+    let s = portalMod.createInitialPortalDoubleBufferState();
+    const bytesMap = new Map<number, number>();
+
+    // Frame 1 starts decoding and stalls
+    bytesMap.set(1, 2048);
+    let tr = portalMod.enqueuePortalBufferFrame(s, { portalId: "win-stall", seq: 1, uri: "data:image/jpeg;base64,F1" });
+    s = tr.state;
+    portalMod.prunePortalFrameBytesMap(bytesMap, s, tr.ackSeq);
+    assert.equal(bytesMap.size, 1);
+
+    // 50,000 frames arrive while slot 0 is stalled decoding
+    for (let seq = 2; seq <= 50_001; seq += 1) {
+      bytesMap.set(seq, 4096 + (seq % 128));
+      tr = portalMod.enqueuePortalBufferFrame(s, { portalId: "win-stall", seq, uri: `data:image/jpeg;base64,F${seq}` });
+      s = tr.state;
+      portalMod.prunePortalFrameBytesMap(bytesMap, s, tr.ackSeq);
+      assert.ok(bytesMap.size <= 3, `bytesMap grew unbounded at seq=${seq}: size=${bytesMap.size}`);
+    }
+
+    assert.equal(bytesMap.size, 2, "only in-flight frame 1 and latest coalesced frame 50001 may remain");
+    assert.equal(bytesMap.get(1), 2048);
+    assert.equal(bytesMap.get(50_001), 4096 + (50_001 % 128));
+
+    // Recovering stalled decode promotes 1 and immediately starts 50,001 with its byte entry intact
+    const done1 = portalMod.completePortalBufferLoad(s, 0, s.loadingGen, 1);
+    assert.equal(done1.ackSeq, 1);
+    bytesMap.delete(1);
+    portalMod.prunePortalFrameBytesMap(bytesMap, done1.state);
+    assert.equal(done1.state.slots[1].frame?.seq, 50_001);
+    assert.equal(bytesMap.get(50_001), 4096 + (50_001 % 128));
+  });
+
+  test("T4KS-PORTAL-03: Refresh A -> Switch B RPC fence rejects stale responses & MobilePortalModal wires all 3 guards", () => {
+    // Current match passes
+    assert.equal(
+      portalMod.isPortalFrameResponseCurrent({
+        requestEpoch: 4,
+        currentEpoch: 4,
+        requestDeviceId: "host-1",
+        currentDeviceId: "host-1",
+        requestPortalId: "win-A",
+        currentPortalId: "win-A",
+        responsePortalId: "win-A",
+        visible: true,
+      }),
+      true,
+    );
+    // Late Refresh A (seq=23) resolving after switch to Window B (seq=12) MUST be dropped
+    assert.equal(
+      portalMod.isPortalFrameResponseCurrent({
+        requestEpoch: 4,
+        currentEpoch: 5,
+        requestDeviceId: "host-1",
+        currentDeviceId: "host-1",
+        requestPortalId: "win-A",
+        currentPortalId: "win-B",
+        responsePortalId: "win-A",
+        visible: true,
+      }),
+      false,
+    );
+    // ABA switch (A -> B -> A) increments epoch so old A RPC is still rejected
+    assert.equal(
+      portalMod.isPortalFrameResponseCurrent({
+        requestEpoch: 4,
+        currentEpoch: 6,
+        requestDeviceId: "host-1",
+        currentDeviceId: "host-1",
+        requestPortalId: "win-A",
+        currentPortalId: "win-A",
+        responsePortalId: "win-A",
+        visible: true,
+      }),
+      false,
+    );
+    // Closed modal rejects late RPC
+    assert.equal(
+      portalMod.isPortalFrameResponseCurrent({
+        requestEpoch: 4,
+        currentEpoch: 4,
+        requestDeviceId: "host-1",
+        currentDeviceId: "host-1",
+        requestPortalId: "win-A",
+        currentPortalId: "win-A",
+        responsePortalId: "win-A",
+        visible: false,
+      }),
+      false,
+    );
+    // Mismatched response portalId rejected even on same epoch
+    assert.equal(
+      portalMod.isPortalFrameResponseCurrent({
+        requestEpoch: 4,
+        currentEpoch: 4,
+        requestDeviceId: "host-1",
+        currentDeviceId: "host-1",
+        requestPortalId: "win-B",
+        currentPortalId: "win-B",
+        responsePortalId: "win-A",
+        visible: true,
+      }),
+      false,
+    );
+
+    const modalSrc = readFileSync(new URL("../src/components/MobilePortalModal.tsx", import.meta.url), "utf8");
+    assert.match(modalSrc, /resetPortalDoubleBufferState\(bufRef\.current\)/);
+    assert.match(modalSrc, /prunePortalFrameBytesMap\(bytesBySeqRef\.current/);
+    assert.match(modalSrc, /isPortalFrameResponseCurrent\(/);
+  });
 });
 
 // ---------------------------------------------------------------------------
