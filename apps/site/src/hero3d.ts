@@ -22,14 +22,16 @@ function makeField() {
   const plane = new THREE.PlaneGeometry();
   const extent = { value: 1 };
   const portrait = { value: 0 };
+  const contentEdge = { value: -1 };
   let turn = 1;
+  let drift = 0;
 
   // The lines, engraved registration crosses and pin lights use pixel distances
   // from the projected grid, so even the fine divisions stay quiet under motion.
   const ground = new THREE.Mesh(
     plane,
     new THREE.ShaderMaterial({
-      uniforms: { dark, time, extent, portrait },
+      uniforms: { dark, time, extent, portrait, contentEdge },
       transparent: true,
       depthWrite: false,
       vertexShader: /* glsl */ `
@@ -41,13 +43,14 @@ function makeField() {
         screenPos = gl_Position.xy;
       }`,
       fragmentShader: /* glsl */ `
-      uniform float dark, time, portrait;
+      uniform float dark, time, portrait, contentEdge;
       varying vec2 cell, screenPos;
       void main() {
         vec2 stepSize = fwidth(cell);
         vec2 offset = fract(cell + .5) - .5;
         vec2 px = abs(offset) / stepSize;
         float edge = smoothstep(.32, 1.08, length(screenPos * vec2(1. - portrait * .28, .9)));
+        edge *= mix(.19, 1., smoothstep(-.06,.05,abs(screenPos.x) - contentEdge));
         float axis = min(px.x, px.y);
         float line = 1. - smoothstep(.0, .72, axis);
         float tick = (1. - smoothstep(.1, 1.05, axis)) * (1. - smoothstep(2., 3.4, max(px.x, px.y)));
@@ -187,8 +190,7 @@ function makeField() {
     gauge.renderOrder = -2;
     base.add(gauge);
     base.add(body);
-    base.scale.setScalar(size);
-    return { x, y, base, body };
+    return { x, y, size, base, body };
   }
   function server(count: number) {
     const body = new THREE.Group();
@@ -242,7 +244,17 @@ function makeField() {
     const fibre = new THREE.Mesh(
       ribbon,
       new THREE.ShaderMaterial({
-        uniforms: { a: { value: a }, b: { value: b }, bend: { value: bend }, screen, dark, time, phase, portrait },
+        uniforms: {
+          a: { value: a },
+          b: { value: b },
+          bend: { value: bend },
+          screen,
+          dark,
+          time,
+          phase,
+          portrait,
+          contentEdge,
+        },
         transparent: true,
         depthWrite: false,
         vertexShader: /* glsl */ `
@@ -263,7 +275,7 @@ function makeField() {
           screenPos = gl_Position.xy;
         }`,
         fragmentShader: /* glsl */ `
-        uniform float dark, time, phase, portrait;
+        uniform float dark, time, phase, portrait, contentEdge;
         varying vec2 along, screenPos;
         varying float span;
         void main() {
@@ -271,6 +283,8 @@ function makeField() {
           float distanceToPulse = (fract(time * .14 + phase) - t) * span;
           float taper = sin(t * 3.141593);
           float edges = smoothstep(.26, .94, length(screenPos * vec2(1. - portrait * .58, 1.)));
+          float margin = smoothstep(-.02,.05,abs(screenPos.x) - contentEdge);
+          edges *= mix(.10, 1., max(margin, smoothstep(.64, 1., screenPos.y)));
           float filament = 1. - smoothstep(.02, .94, y);
           float strands = 1. - smoothstep(0., .78, abs(y - 14. * taper));
           float trail = smoothstep(-2., 1., distanceToPulse) * (1. - smoothstep(0., min(96.,span * .18), distanceToPulse));
@@ -301,16 +315,20 @@ function makeField() {
   return {
     field,
     dark,
-    layout(camera: THREE.OrthographicCamera, width: number, height: number) {
+    layout(camera: THREE.OrthographicCamera, width: number, height: number, margin: number) {
       screen.value.set(width, height);
       const tall = THREE.MathUtils.smoothstep(height / width, 0.8, 1.6);
       portrait.value = tall;
-      // On very wide or tall screens the long edge magnifies even a slight
-      // rotation. Limit travel across the short edge to keep the devices in view.
-      turn = Math.min(1 - 0.75 * tall, (0.67 * width) / height, (2.15 * height) / width);
       const unit = Math.min(width / (14 - 2 * tall), height / 9);
       const w = width / unit,
         h = height / unit;
+      // Fit each silhouette inside the free space beside the reading column.
+      // The widest projected plate takes about 1.8 units. Reserve the rest of
+      // the gutter for the extra travel from camera rotation and translation.
+      const gutter = margin / unit;
+      contentEdge.value = 1 - (2 * margin) / width;
+      turn = Math.min(1 - 0.75 * tall, (0.67 * width) / height, (2.15 * height) / width, (0.64 * gutter) / h);
+      drift = Math.min(0.16, 0.055 * gutter);
       const radius = Math.hypot(w, h) / Math.cos(PITCH);
       camera.left = -w / 2;
       camera.right = w / 2;
@@ -321,13 +339,15 @@ function makeField() {
       camera.updateProjectionMatrix();
       ground.scale.setScalar(radius * 1.5);
       extent.value = ground.scale.x * (1 - 0.39 * tall);
-      for (const { x, y, base } of machines) {
-        const column = (x - 0.5) * (1 - 0.08 * tall);
+      for (const { x, y, size, base } of machines) {
+        const column = (x - 0.5) * (1 - 0.08 * tall) * w;
+        const anchor = Math.sign(column) * Math.max(Math.abs(column), (w - gutter) / 2);
         const row = y < 0.5 ? y * (1 - 0.38 * tall) : y;
-        floor(base.position, column * w, (0.5 - row) * h);
+        base.scale.setScalar(Math.min(size, 0.39 * gutter));
+        floor(base.position, anchor, (0.5 - row) * h);
       }
       for (const { bend, sideways, lift } of links) {
-        floor(bend, sideways * w, 0);
+        floor(bend, THREE.MathUtils.clamp(sideways * w, -0.28 * gutter, 0.28 * gutter), 0);
         bend.z = (lift * h * (1 - 0.52 * tall)) / Math.sin(PITCH);
       }
     },
@@ -336,7 +356,7 @@ function makeField() {
       const yaw = (x * 0.032 + depth * 0.082) * turn;
       field.rotation.set(-PITCH + y * 0.025 + depth * 0.06, x * 0.028 * turn, BEARING + yaw);
       field.position.y = -y * 0.1 + depth * 0.35;
-      field.position.x = -x * 0.16;
+      field.position.x = -x * drift;
       for (const [i, { body }] of machines.entries()) body.position.z = 0.29 + 0.07 * Math.sin(0.68 * t + i * 1.7);
     },
   };
@@ -378,6 +398,7 @@ function mount(host: HTMLElement) {
   // fraction of the document traversed, independent of its language or height.
   const target = new THREE.Vector3(),
     position = new THREE.Vector3();
+  const wrap = document.querySelector<HTMLElement>("main .wrap");
   let width = 0,
     height = 0,
     range = 0;
@@ -424,7 +445,16 @@ function mount(host: HTMLElement) {
       if (canvas.width !== Math.floor(width * dpr) || canvas.height !== Math.floor(height * dpr)) {
         renderer.setDrawingBufferSize(width, height, dpr);
       }
-      view.layout(camera, width, height);
+      let margin = width;
+      if (wrap?.clientWidth) {
+        const box = wrap.getBoundingClientRect();
+        const style = getComputedStyle(wrap);
+        const left = box.left + parseFloat(style.paddingLeft);
+        const right = width - box.right + parseFloat(style.paddingRight);
+        // A full-bleed container gives no column to frame. Keep the free layout.
+        if (left > 0 && right > 0) margin = Math.min(left, right);
+      }
+      view.layout(camera, width, height, margin);
     }
     refresh();
   }
@@ -463,12 +493,13 @@ function mount(host: HTMLElement) {
   );
   canvas.addEventListener("webglcontextrestored", resize, { signal });
   const dimensions = new ResizeObserver((entries) => {
-    if (entries.some((entry) => entry.target === canvas)) resize();
+    if (entries.some((entry) => entry.target === canvas || entry.target === wrap)) resize();
     else measureScroll();
   });
   const appearance = new MutationObserver(theme);
   dimensions.observe(canvas);
   dimensions.observe(document.body);
+  if (wrap) dimensions.observe(wrap);
   appearance.observe(document.documentElement, { attributes: true, attributeFilter: ["data-theme"] });
   theme();
   resize();
