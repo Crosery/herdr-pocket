@@ -202,6 +202,7 @@ import {
   bufferedChatPosition,
   captureReadingAnchor,
   foregroundTailKeep,
+  pressureTailPosition,
   rememberChatTailSizes,
   restoreReadingAnchor,
   shouldPageHistory,
@@ -2502,8 +2503,8 @@ export const AgentDetailPanel = memo(function AgentDetailPanel({
   }, [activeSub, agent.isShell, agent.key, agent.sessionKey, agentExitedToShell, eventsState.sessionKey, fallbackTodoList]);
   useEffect(() => {
     if (activeSub) return;
-    publishAgentRecentEventsForProcessDetail(agent.key, displayedEvents);
-  }, [activeSub, agent.key, displayedEvents]);
+    publishAgentRecentEventsForProcessDetail(agent.key, displayedEvents, eventsState.sessionKey ?? agent.sessionKey);
+  }, [activeSub, agent.key, agent.sessionKey, displayedEvents, eventsState.sessionKey]);
   const activeSubOptimistic = useMemo(
     () => (activeSub ? subOptimisticNotices.filter((n) => n.subKey === activeSub.key) : []),
     [activeSub, subOptimisticNotices],
@@ -3039,18 +3040,6 @@ export const AgentDetailPanel = memo(function AgentDetailPanel({
     return () => window.clearTimeout(timer);
   }, [activeSub, eventsState.events.length, findOpen, trimTailWindowNow, visible]);
 
-  // Under host memory pressure, immediately trim hidden tabs without waiting for the 15s delay.
-  useEffect(() => {
-    if (visible) return;
-    const onMemoryPressure = () => {
-      if (!visibleRef.current) {
-        trimTailWindowNow(CHAT_HIDDEN_TRIM_MAX_EVENTS, CHAT_HIDDEN_TRIM_KEEP_EVENTS);
-      }
-    };
-    window.addEventListener("pocket:memory-pressure", onMemoryPressure);
-    return () => window.removeEventListener("pocket:memory-pressure", onMemoryPressure);
-  }, [trimTailWindowNow, visible]);
-
   const smoothScrollUntilRef = useRef(0);
   const userWheelUpUntilRef = useRef(0);
 
@@ -3060,6 +3049,28 @@ export const AgentDetailPanel = memo(function AgentDetailPanel({
     if (!sel || sel.isCollapsed) return false;
     return el.contains(sel.anchorNode) || el.contains(sel.focusNode);
   }, []);
+
+  // Soft pressure only trims background tabs. At hard pressure a split view
+  // can be the only tab left. Reuse the warm window in pinned panes, preserving
+  // the visible rows, the refill buffer and a lossless shared-pos cursor.
+  useEffect(() => {
+    const onMemoryPressure = (event: Event) => {
+      if (!visibleRef.current) {
+        trimTailWindowNow(CHAT_HIDDEN_TRIM_MAX_EVENTS, CHAT_HIDDEN_TRIM_KEEP_EVENTS);
+        return;
+      }
+      if ((event as CustomEvent).detail?.level !== "hard" || !stickRef.current || !atBottom || !isChatVisible) return;
+      const { events } = eventsStateRef.current;
+      if (events.length <= CHAT_HIDDEN_TRIM_MAX_EVENTS || findOpenRef.current || loadingOlderRef.current || activeSubRef.current) return;
+      const el = chatScrollRef.current;
+      const column = chatColumnRef.current;
+      if (!el || !column || hasChatSelectionInside(el)) return;
+      const pos = pressureTailPosition(el, column, events);
+      if (pos) trimTailWindowNow(CHAT_HIDDEN_TRIM_MAX_EVENTS, CHAT_HIDDEN_TRIM_KEEP_EVENTS, pos);
+    };
+    window.addEventListener("pocket:memory-pressure", onMemoryPressure);
+    return () => window.removeEventListener("pocket:memory-pressure", onMemoryPressure);
+  }, [atBottom, hasChatSelectionInside, isChatVisible, trimTailWindowNow]);
 
   const firstChatRow = foldedRows[0]?.id;
   useLayoutEffect(() => {

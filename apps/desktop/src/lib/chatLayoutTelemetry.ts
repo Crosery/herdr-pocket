@@ -41,6 +41,22 @@ export function bufferedChatPosition(el: HTMLElement, column: HTMLElement): stri
   }
 }
 
+/** Under pressure never guess a smaller visible window. Require the actual
+ * viewport to be at the bottom and the folded row to belong to this history. */
+export function pressureTailPosition(
+  el: HTMLElement,
+  column: HTMLElement,
+  events: readonly ConvEvent[],
+): string | undefined {
+  if (el.clientHeight <= 0 || el.scrollHeight <= el.clientHeight + CHAT_AUTO_FILL_BUFFER_PX) return;
+  const gap = el.scrollHeight - el.clientHeight - el.scrollTop;
+  if (Math.abs(gap) > CHAT_USER_SCROLL_UP_SLOP_PX) return;
+  const pos = bufferedChatPosition(el, column);
+  if (!pos) return;
+  const start = events.findIndex(event => event.pos === pos);
+  if (start > 0 && events.length - start <= KEEP_EVENTS) return pos;
+}
+
 export const CHAT_HISTORY_LOAD_EDGE_PX = 180;
 
 export function shouldPageHistory(top: number, prevTop: number, pinned: boolean, userInput: boolean): boolean {

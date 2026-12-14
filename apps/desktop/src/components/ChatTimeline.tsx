@@ -2569,6 +2569,51 @@ export function findLastContentRowIndex(rows: readonly Pick<ChatRow, "kind">[]):
   return -1;
 }
 
+interface ChatTimelineRowsProps {
+  rows: ChatRow[];
+  subs: SubSession[];
+  isWorking?: boolean;
+  isVisible?: boolean;
+  isTailSegment?: boolean;
+  activeQuestionCallId?: string | null;
+  sessionScopeKey?: string;
+  freshLiveIds?: ReadonlySet<string>;
+  agentKey?: string;
+  deviceId?: string;
+  cwd?: string;
+  onOpenSub?: (sub: SubSession) => void;
+  onOpenSubAside?: (sub: SubSession) => void;
+  onOpenFile?: (target: string) => void;
+  onSwitchToTerminal?: () => void;
+  onDismissCommandPanel?: () => void;
+  onRewindToMessage?: (eventId: string) => void;
+}
+
+function sameTimelineProps(prev: ChatTimelineRowsProps, next: ChatTimelineRowsProps): boolean {
+  // The parent keeps the subscription, unread count and live-arrival tracker
+  // current. Only a hidden, parent-tracked segment may defer an append. Never
+  // ignore changed callbacks, scope, visibility, edits, or a history trim.
+  const canDefer = prev.isVisible === false && next.isVisible === false &&
+    prev.sessionScopeKey && prev.freshLiveIds && next.freshLiveIds;
+  const keys = Object.keys(prev) as (keyof ChatTimelineRowsProps)[];
+  if (keys.length !== Object.keys(next).length) return false;
+  for (const key of keys) {
+    if (!Object.hasOwn(next, key)) return false;
+    if (canDefer && (key === "rows" || key === "freshLiveIds")) continue;
+    if (!Object.is(prev[key], next[key])) return false;
+  }
+  if (prev.rows === next.rows) return true;
+  const length = prev.rows.length;
+  if (!canDefer || !length || next.rows.length < length) return false;
+  if (next.rows.length === length) {
+    const tail = prev.rows[length - 1]!;
+    const update = next.rows[length - 1]!;
+    if ((tail.kind !== "assistant" && tail.kind !== "thinking") || update.kind !== tail.kind ||
+        update.text.length <= tail.text.length || !update.text.startsWith(tail.text)) return false;
+  }
+  return prev.rows.every((row, i) => row.id === next.rows[i]!.id && row.kind === next.rows[i]!.kind);
+}
+
 export const ChatTimelineRows = memo(function ChatTimelineRows({
   rows,
   subs,
@@ -2587,25 +2632,7 @@ export const ChatTimelineRows = memo(function ChatTimelineRows({
   onSwitchToTerminal,
   onDismissCommandPanel,
   onRewindToMessage,
-}: {
-  rows: ChatRow[];
-  subs: SubSession[];
-  isWorking?: boolean;
-  isVisible?: boolean;
-  isTailSegment?: boolean;
-  activeQuestionCallId?: string | null;
-  sessionScopeKey?: string;
-  freshLiveIds?: ReadonlySet<string>;
-  agentKey?: string;
-  deviceId?: string;
-  cwd?: string;
-  onOpenSub?: (sub: SubSession) => void;
-  onOpenSubAside?: (sub: SubSession) => void;
-  onOpenFile?: (target: string) => void;
-  onSwitchToTerminal?: () => void;
-  onDismissCommandPanel?: () => void;
-  onRewindToMessage?: (eventId: string) => void;
-}) {
+}: ChatTimelineRowsProps) {
   const subsByCall = useMemo(() => {
     const m = new Map<string, SubSession>();
     for (const s of subs) {
@@ -2792,4 +2819,4 @@ export const ChatTimelineRows = memo(function ChatTimelineRows({
       })}
     </>
   );
-});
+}, sameTimelineProps);
