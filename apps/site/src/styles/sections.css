@@ -399,7 +399,13 @@
 }
 
 .wb-caption {
+  display: inline-block;
   margin-top: 14px;
+  padding: 5px 14px;
+  border-radius: 999px;
+  background: color-mix(in srgb, var(--bg) 82%, transparent);
+  -webkit-backdrop-filter: blur(10px);
+  backdrop-filter: blur(10px);
   font-size: 14px;
   color: var(--ink-2);
 }
@@ -710,6 +716,11 @@
   border: 1px solid var(--line-2);
   overflow: hidden;
   box-shadow: var(--shadow-sm);
+}
+
+html[data-theme="dark"] .lwb-xy-portrait-wrap {
+  background: #eeede8;
+  border-color: rgba(255, 255, 255, 0.22);
 }
 
 .lwb-xy-video {
