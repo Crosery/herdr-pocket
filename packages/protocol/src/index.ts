@@ -7576,3 +7576,4 @@ export * from "./turnTelemetry.ts";
 
 export * from "./assistantWorkspace.ts";
 export * from "./toolUpdateClient.ts";
+export * from "./toolUpdateMock.ts";

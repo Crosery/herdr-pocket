@@ -1,4 +1,13 @@
-import { compareVersions, type HostToolId, type HostTools } from "@herdr-pocket/protocol";
+import {
+  compareVersions,
+  runToolUpdate,
+  type HostToolId,
+  type HostTools,
+  type RpcParams,
+  type RpcResult,
+  type ToolUpdateClientOptions,
+  type ToolUpdateRpc,
+} from "@herdr-pocket/protocol";
 
 export type DisplayToolId = "app" | "herdr" | "hc" | "uniflo";
 
@@ -34,10 +43,28 @@ export function pickNewerVersion(...candidates: (string | null | undefined)[]): 
   return best;
 }
 
-/** Returns the newer upstream version for a display tool, or null when current or unknown. */
+/** A staged binary is on disk. Keep the displayed live version until the host observes it running. */
+function stagedVersion(tools: HostTools, id: HostToolId): string | null {
+  if (id !== "hc" && id !== "uniflo") return null;
+  const staged = normalizedVersion(tools.guard?.staged?.[id]);
+  const live = normalizedVersion(tools[id]);
+  return staged && (!live || compareVersions(staged, live) > 0) ? staged : null;
+}
+
+export function pendingToolMessage(tools: HostTools | null | undefined, id: HostToolId): string | null {
+  const guard = tools?.guard;
+  if (!tools || !guard) return null;
+  if (id === "hostd" && guard.hostd?.rollbackPending) return "等待空闲后回滚";
+  if (id === "hostd" && guard.hostd?.status === "armed") return "正在核验后台重启";
+  if (guard.deferred?.includes(id)) return "等待空闲后更新";
+  const staged = stagedVersion(tools, id);
+  return staged ? `v${staged} 已暂存，下次启动生效` : null;
+}
+
+/** Returns a newer release that has not already been staged or scheduled. */
 export function newerToolVersion(tools: HostTools | null | undefined, id: DisplayToolId): string | null {
-  if (!tools) return null;
-  const have = normalizedVersion(tools[id]);
+  if (!tools || tools.guard?.deferred?.includes(id)) return null;
+  const have = pickNewerVersion(tools[id], stagedVersion(tools, id));
   const latest = normalizedVersion(tools.latest?.[id]);
   if (!have || !latest) return null;
   return compareVersions(latest, have) > 0 ? latest : null;
@@ -69,7 +96,7 @@ export function computeHostToolUpdates({
   const currentHostd = normalizedVersion(hostVersion);
   const hostdLatest = pickNewerVersion(tools?.latest?.hostd, fallbackVersion);
   const hostdUpdatable = Boolean(
-    currentHostd && hostdLatest && compareVersions(hostdLatest, currentHostd) > 0,
+    !pendingToolMessage(tools, "hostd") && currentHostd && hostdLatest && compareVersions(hostdLatest, currentHostd) > 0,
   );
 
   const updateTargets: HostToolId[] = [];
@@ -88,5 +115,77 @@ export function computeHostToolUpdates({
     hostdLatest,
     hostdUpdatable,
     updateTargets,
+  };
+}
+
+type ToolMethod = "tools.check" | "host.info" | "tools.update" | "tools.updateStatus";
+type ToolCall = (id: string, method: ToolMethod, params: RpcParams<ToolMethod>, timeoutMs: number) => Promise<unknown>;
+type UpdateOptions = Pick<ToolUpdateClientOptions, "tools" | "targets" | "fromVersion" | "onProgress" | "sleep"> & {
+  batch: boolean;
+};
+
+// Preserve the sheet's inventory read budgets. Only an explicit refresh asks the host to probe upstream.
+const CHECK_TIMEOUT_MS = 15_000;
+const INVENTORY_TIMEOUT_MS = 8_000;
+
+/** One visible host on one paired link. A host restart does not replace the viewer's link. */
+export function createHostToolSession(hostId: string, link: AbortSignal, rpc: ToolCall) {
+  const controller = new AbortController();
+  const { signal } = controller;
+  let revision = 0;
+  let updating = false;
+  function close() {
+    link.removeEventListener("abort", close);
+    controller.abort();
+  }
+  if (link.aborted) close();
+  else link.addEventListener("abort", close, { once: true });
+
+  async function load(refresh = false): Promise<RpcResult<"tools.check"> | undefined> {
+    if (signal.aborted || updating) return;
+    const read = ++revision;
+    const current = () => !signal.aborted && read === revision;
+    if (refresh) {
+      try {
+        const result = await rpc(hostId, "tools.check", {}, CHECK_TIMEOUT_MS) as RpcResult<"tools.check">;
+        return current() ? result : undefined;
+      } catch {
+        // Older hosts may only support host.info. Do not fall back on a different link.
+        if (!current()) return;
+      }
+    }
+    try {
+      const info = await rpc(hostId, "host.info", {}, INVENTORY_TIMEOUT_MS) as RpcResult<"host.info">;
+      if (current()) return { tools: info.tools ?? {}, hostVersion: info.version };
+    } catch (error) {
+      if (current()) throw error;
+    }
+  }
+
+  async function update({ batch, ...options }: UpdateOptions) {
+    if (signal.aborted || updating) return;
+    updating = true;
+    revision++;
+    try {
+      const result = await runToolUpdate({
+        ...options,
+        hostId,
+        rpc: rpc as ToolUpdateRpc,
+        signal,
+        ...(batch ? { mode: "fleet" } : {}),
+      });
+      if (!signal.aborted) return result;
+    } finally {
+      updating = false;
+    }
+  }
+
+  return {
+    hostId,
+    close,
+    load,
+    update,
+    get updating() { return updating; },
+    get closed() { return signal.aborted; },
   };
 }

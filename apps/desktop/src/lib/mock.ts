@@ -1,4 +1,5 @@
 import {
+  createDemoToolUpdates,
   livePeer,
   matchesSwitchTarget,
   FILES_LIMITS,
@@ -32,8 +33,6 @@ import {
   type HostUsageResult,
   type HostUsageWindow,
   type UsageRow,
-  type HostToolId,
-  type HostTools,
   type PairCode,
   type PairResponse,
   type PortalFileTicket,
@@ -49,8 +48,6 @@ import {
   type RpcMethod,
   type StreamKind,
   type SubSession,
-  type ToolUpdateItemResult,
-  type ToolUpdateJobSnapshot,
 } from "@herdr-pocket/protocol";
 import { demoChoice, demoEvents } from "./onboarding";
 import { clientConfigStore } from "./config";
@@ -684,7 +681,7 @@ function demoSpacesForHost(hostId: string) {
   }));
 }
 
-const DEMO_HOST_TOOLS_STATE: Record<string, HostTools> = {
+const demoToolUpdates = createDemoToolUpdates({
   "dev-mac": {
     app: "0.9.4",
     herdr: "0.6.2",
@@ -709,23 +706,8 @@ const DEMO_HOST_TOOLS_STATE: Record<string, HostTools> = {
       checkedAt: now - 15 * min,
     },
   },
-};
+});
 
-function demoEnsureHostTools(hostId: string): HostTools {
-  const existing = DEMO_HOST_TOOLS_STATE[hostId];
-  if (existing) {
-    return { ...existing, latest: existing.latest ? { ...existing.latest } : undefined };
-  }
-  const created: HostTools = {
-    hc: "0.7.0",
-    uniflo: "1.3.0",
-    latest: { hc: "0.7.0", uniflo: "1.3.0", checkedAt: Date.now() },
-  };
-  DEMO_HOST_TOOLS_STATE[hostId] = created;
-  return { ...created, latest: { ...created.latest } };
-}
-
-const demoToolJobs: Record<string, ToolUpdateJobSnapshot> = {};
 let demoPortalSeq = 10;
 let demoFrameSeq = 1;
 
@@ -1519,7 +1501,7 @@ export const mockApi = {
   async call(to: string, method: RpcMethod, params: any): Promise<any> {
     if (method === "host.info") {
       const d = DEMO_DEVICES.find((x) => x.id === to);
-      const tools = demoEnsureHostTools(to);
+      const tools = demoToolUpdates.inventory(to);
       return {
         name: d?.name ?? "demo",
         platform: d?.platform ?? "darwin",
@@ -2778,76 +2760,19 @@ export const mockApi = {
       return { ok: true };
     }
     if (method === "tools.check") {
-      const tools = DEMO_HOST_TOOLS_STATE[to] ?? demoEnsureHostTools(to);
-      tools.latest = {
-        ...(tools.latest ?? {}),
-        ...(tools.hc ? { hc: tools.latest?.hc ?? tools.hc } : {}),
-        ...(tools.herdr ? { herdr: tools.latest?.herdr ?? tools.herdr } : {}),
-        ...(tools.app ? { app: tools.latest?.app ?? tools.app } : {}),
-        ...(tools.uniflo ? { uniflo: tools.latest?.uniflo ?? tools.uniflo } : {}),
-        hostd: "0.2.25",
-        checkedAt: Date.now(),
-      };
-      DEMO_HOST_TOOLS_STATE[to] = tools;
-      return { tools: demoEnsureHostTools(to), hostVersion: "0.2.25" };
+      return demoToolUpdates.check(to, DEMO_DEVICES.find((d) => d.id === to)?.version ?? "0.2.25");
     }
     if (method === "tools.update") {
-      const tools = DEMO_HOST_TOOLS_STATE[to] ?? demoEnsureHostTools(to);
-      const validIds: HostToolId[] = ["hc", "herdr", "app", "uniflo", "hostd"];
-      const reqTargets: HostToolId[] =
-        Array.isArray(params?.targets) && params.targets.length > 0
-          ? params.targets.filter((x: unknown): x is HostToolId => validIds.includes(x as HostToolId))
-          : (validIds.filter((id) => id !== "hostd" && Boolean(tools[id])) as HostToolId[]);
-      const startedAt = Date.now();
-      const completed: ToolUpdateItemResult[] = reqTargets.map((id) => {
-        if (id === "hostd") {
-          return {
-            id,
-            ok: true,
-            status: "up_to_date",
-            fromVersion: "0.2.25",
-            toVersion: "0.2.25",
-            message: "Pocket 守护进程已是最新 0.2.25",
-          };
-        }
-        const cur = tools[id];
-        const next = tools.latest?.[id] ?? cur;
-        if (cur && next && cur !== next) {
-          tools[id] = next;
-          return {
-            id,
-            ok: true,
-            status: "updated",
-            fromVersion: cur,
-            toVersion: next,
-            message: `已更新到 ${next}`,
-          };
-        }
-        return {
-          id,
-          ok: true,
-          status: "up_to_date",
-          fromVersion: cur,
-          toVersion: next ?? cur,
-          message: `${id} 已是最新版本`,
-        };
-      });
-      const snap: ToolUpdateJobSnapshot = {
-        jobId: `tu-demo-${Date.now().toString(36)}`,
-        running: false,
-        targets: reqTargets,
-        completed,
-        tools: demoEnsureHostTools(to),
-        hostVersion: "0.2.25",
-        startedAt,
-        finishedAt: Date.now(),
-      };
-      demoToolJobs[to] = snap;
-      return snap;
+      const index = DEMO_DEVICES.findIndex((d) => d.id === to);
+      const device = DEMO_DEVICES[index];
+      const { snapshot, version } = demoToolUpdates.update(to, device?.version ?? "0.2.25", params);
+      if (device && device.version !== version) {
+        DEMO_DEVICES[index] = { ...device, version };
+        mockApi.connect();
+      }
+      return snapshot;
     }
-    if (method === "tools.updateStatus") {
-      return demoToolJobs[to] ?? null;
-    }
+    if (method === "tools.updateStatus") return demoToolUpdates.status(to, params);
     if (method === "files.readChunk") {
       const hit = demoFindFile(String(params?.path ?? ""));
       if (!hit || hit.kind !== "file") throw new Error("没有这个文件");
