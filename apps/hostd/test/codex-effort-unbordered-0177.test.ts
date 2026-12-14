@@ -180,3 +180,46 @@ test("BUG-CODEX-EFFORT-0177-02: supports rotating dim follow-up placeholder whil
     assert.deepEqual(f.writes, []);
   }
 });
+
+test("BUG-CODEX-EFFORT-0177-03: footer boundary cannot swallow multiline draft containing '? for shortcuts', rejects SGR RGB/256 false dim, and rechecks active state before Enter", async () => {
+  // 1. Multiline draft whose 2nd line contains "? for shortcuts" before blank + footer
+  const sneakyDraft = buildCodex0177Screen({
+    promptText: "\n  Press ? for shortcuts to continue",
+    dimHint: false,
+  });
+  const f1 = createFixture(sneakyDraft);
+  await assert.rejects(f1.change("xhigh"), /草稿|空闲/);
+  assert.deepEqual(f1.writes, []);
+
+  // 2. Active "Working · esc interrupt" (without "to") rejected both before paste and before Enter
+  const f2 = createFixture(buildCodex0177Screen({ activeFooter: "Working · esc interrupt" }));
+  await assert.rejects(f2.change("xhigh"), /草稿|空闲/);
+  assert.deepEqual(f2.writes, []);
+
+  // 3. Non-dim typed placeholder with RGB (38;2;254;254;254) or 256-color (48;5;2) or cancelled dim (2;22) MUST NOT pass as dim
+  for (const fakeAnsiPrefix of ["\u001b[38;2;254;254;254m", "\u001b[48;5;2m", "\u001b[0;2;22m"]) {
+    const base = buildCodex0177Screen({ promptText: "Ask Codex to do anything", dimHint: false });
+    const fakeAnsi = base.ansi.replace("Ask Codex to do anything", `${fakeAnsiPrefix}Ask Codex to do anything\u001b[0m`);
+    const fFake = createFixture({ ...base, ansi: fakeAnsi });
+    await assert.rejects(fFake.change("xhigh"), /草稿|空闲/);
+    assert.deepEqual(fFake.writes, []);
+  }
+
+  // 4. Mid-flight appearance of either continuation draft OR "Working · esc interrupt" between paste and beforeEnter aborts Enter
+  for (const midState of [
+    (line: string) =>
+      buildCodex0177Screen({ promptText: `${line}\n  Press ? for shortcuts to continue`, dimHint: false }),
+    (line: string) =>
+      buildCodex0177Screen({ promptText: line, dimHint: false, activeFooter: "Working · esc interrupt" }),
+  ]) {
+    const fMid = createFixture();
+    let enters = 0;
+    fMid.host.hc.send = async (_id, line, _enter, opts) => {
+      fMid.setState(midState(line), line.length + 2);
+      await opts?.beforeEnter?.();
+      enters++;
+    };
+    await assert.rejects(fMid.change("xhigh"), /未按回车/);
+    assert.equal(enters, 0);
+  }
+});
