@@ -4,10 +4,12 @@ const MAX_DPR = 1.25;
 const MAX_PIXELS = 2560 * 1440; // Cap the fixed backing store, including on ultra-wide displays.
 const AMBIENT_HZ = 30;
 const FOLLOW_HZ = 60;
+// Allow a quarter of one interactive frame for timestamp jitter. Keep this
+// below half a frame so a 120 Hz display can't submit two adjacent ticks.
+const FRAME_TOLERANCE_MS = 1000 / FOLLOW_HZ / 4;
 const DAMPING = 6; // Exponential decay per second, independent of display frequency.
 const MAX_STEP = 0.1; // Resume gently after a suspended tab or long main-thread task.
 const SETTLED_SQ = 1e-5; // Subpixel residual parallax at normal desktop sizes.
-const FRAME_SLACK_MS = 1; // Allow for refresh quantization near 60 Hz.
 
 // Order follows the four chapters of the live workbench. Depth is measured
 // from the page towards the eye as a fraction of the neutral eye distance.
@@ -564,9 +566,11 @@ function mount(host: HTMLElement) {
   canvas.style.cssText = "position:fixed;inset:0;width:100%;height:100%;display:block;pointer-events:none";
   let renderer: THREE.WebGLRenderer;
   try {
-    const context = canvas.getContext("webgl2", { alpha: true, antialias: true, powerPreference: "low-power" });
+    // The ink shaders already smooth edges analytically. The ordered, transparent
+    // layers need neither a full-screen multisample resolve nor a depth buffer.
+    const context = canvas.getContext("webgl2", { alpha: true, antialias: false, depth: false, powerPreference: "low-power" });
     if (!context) return;
-    renderer = new THREE.WebGLRenderer({ canvas, context });
+    renderer = new THREE.WebGLRenderer({ canvas, context, depth: false });
   } catch {
     // Context creation can throw when disabled by browser policy.
     return;
@@ -596,6 +600,7 @@ function mount(host: HTMLElement) {
     range = 0;
   let raf = 0,
     last = 0,
+    phase = 0,
     seconds = 0;
   let disposed = false;
   let act = -1;
@@ -607,8 +612,13 @@ function mount(host: HTMLElement) {
     raf = 0;
     if (disposed || document.hidden || !width || !height || renderer.getContext().isContextLost()) return;
     const active = position.distanceToSquared(target) > SETTLED_SQ;
-    const elapsed = last ? now - last : 0;
-    if (!last || elapsed >= 1000 / (active ? FOLLOW_HZ : AMBIENT_HZ) - FRAME_SLACK_MS) {
+    const interval = 1000 / (active ? FOLLOW_HZ : AMBIENT_HZ);
+    // Keep a phase target across refresh jitter. Measuring from each actual
+    // callback dropped every slightly early WebKit frame for a whole refresh.
+    const due = phase + interval;
+    if (!last || now + FRAME_TOLERANCE_MS >= due) {
+      const elapsed = last ? now - last : 0;
+      phase = !last || now - due > interval / 2 ? now : due;
       last = now;
       const dt = Math.min(MAX_STEP, elapsed / 1000);
       seconds += dt;
