@@ -2611,14 +2611,15 @@ async function agentsWaitCommand(argv: string[], leadingFlags: OutputModeFlags):
         waitedMs,
         ...(pointer ? { threadPointer: pointer } : {}),
       };
+      const readFlag = agent?.deviceId === first.deviceId ? " --local" : "";
       const next =
         outcome === "exited"
-          ? [`hrp agents read ${key} --lines 40`, `hrp agents send --raw ${key} '<harness>'`]
+          ? [`hrp agents read ${key}${readFlag} --lines 40`, `hrp agents send --raw ${key} '<harness>'`]
           : outcome === "missing"
             ? ["hrp agents list --all"]
             : timedOut
-              ? [`hrp agents wait ${key}`, `hrp agents read ${key} --lines 40`]
-              : [pointer ? `hrp agents read ${pointer}` : `hrp agents read ${key} --lines 80`];
+              ? [`hrp agents wait ${key}`, `hrp agents read ${key}${readFlag} --lines 40`]
+              : [pointer ? `hrp agents read ${pointer}` : `hrp agents read ${key}${readFlag} --lines 80`];
       if (timedOut || outcome === "exited" || outcome === "missing") process.exitCode = EXIT_FAIL;
       if (ctx.mode === "json") {
         const okOutcome = !timedOut && outcome !== "exited" && outcome !== "missing";
@@ -3322,6 +3323,7 @@ async function talk(cmd: "read" | "send" | "keys" | "stop", argv: string[], lead
         lines: { type: "string" },
         view: { type: "string" },
         "max-bytes": { type: "string" },
+        ...(cmd === "read" ? { local: { type: "boolean" as const, default: false } } : {}),
         ...(cmd === "send" ? { raw: { type: "boolean" as const } } : {}),
         before: { type: "string" },
         mode: { type: "string", short: "m" },
@@ -3481,9 +3483,20 @@ async function talk(cmd: "read" | "send" | "keys" | "stop", argv: string[], lead
   const s = await state();
   const d = s.devices.find((x) => x.id === devName) ?? s.devices.find((x) => x.name === devName);
   if (!d) failCtx(ctx, `agents ${cmd}`, "not_found", `no device "${devName}". Try \`hrp devices\`.`, EXIT_FAIL, ["hrp devices"]);
-  if (cmd === "read" && d.id === s.deviceId && !(await control({ op: "state" }, 1200).catch(() => null))) {
-    // Local terminal reads go through the running daemon (`Host.call` to self); without it, fall back to hc.
-    failCtx(ctx, `agents ${cmd}`, "local_target", "that is this computer and its hostd daemon is not running: use `hc read` directly (or `--view thread` for conversation history).", EXIT_FAIL, ["hrp status", "hrp run"]);
+  if (cmd === "read" && d.id === s.deviceId && !values.local) {
+    const localId = local.replace(/^hc:/, "");
+    failCtx(
+      ctx,
+      `agents ${cmd}`,
+      "local_target",
+      `that is this computer: use \`hc read ${localId}\` directly (or \`--view thread\` for conversation history, or \`--local\` to read via hostd).`,
+      EXIT_FAIL,
+      [
+        `hc read ${localId}`,
+        `hrp agents read ${target} --local --lines ${values.lines ?? DEFAULT_TERMINAL_READ_LINES}`,
+        `hrp agents read ${target} --view thread`,
+      ],
+    );
   }
   const agent = `${d.id}/${local.includes(":") ? local : `hc:${local}`}`;
   if (expectedShell && (agent !== expectedShell || !s.agents.some((a) => a.key === agent && (a.isShell || a.exitedToShell)))) {

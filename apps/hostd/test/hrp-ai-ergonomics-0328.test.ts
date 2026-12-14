@@ -323,7 +323,7 @@ describe("pane readiness state machine (image-51 false `ready: true`)", () => {
     assert.equal(w.state, "exited");
     assert.equal(w.diagnosis?.kind, "codex_account_routing");
     assert.match(w.reason ?? "", /exited back to the shell/);
-    assert.deepEqual(paneRecoveryNext(w), ["hrp agents read dev1/hc:t3 --lines 40", "hrp agents send --raw dev1/hc:t3 'codex'"]);
+    assert.deepEqual(paneRecoveryNext(w), ["hrp agents read dev1/hc:t3 --local --lines 40", "hrp agents send --raw dev1/hc:t3 'codex'"]);
     assert.equal(observePane(w, agent("t3"), CODEX_COMPOSER_SCREEN, T0 + 9_000, T0).state, "exited", "final states are sticky");
   });
 
@@ -372,7 +372,7 @@ describe("pane readiness state machine (image-51 false `ready: true`)", () => {
     let w = newPaneWatch("dev1/hc:t9", "claude", T0);
     w = observePane(w, agent("t9", { harness: "claude" }), "Do you trust the files in this folder?\n❯ 1. Yes, proceed", T0 + 200, T0);
     assert.equal(w.state, "blocked");
-    assert.deepEqual(paneRecoveryNext(w), ["hrp agents read dev1/hc:t9 --lines 40", "hrp agents keys dev1/hc:t9 Enter"]);
+    assert.deepEqual(paneRecoveryNext(w), ["hrp agents read dev1/hc:t9 --local --lines 40", "hrp agents keys dev1/hc:t9 Enter"]);
   });
 
   test("shell panes are ready as soon as they are listed", () => {
@@ -658,7 +658,7 @@ describe("hrp CLI end to end", () => {
       assert.equal(env.data.readiness[0].ready, false);
       assert.equal(env.data.readiness[0].status, "exited");
       assert.equal(env.data.readiness[0].diagnosis.kind, "codex_account_routing");
-      assert.ok(env.next.includes("hrp agents read dev1/hc:t3 --lines 40"));
+      assert.ok(env.next.includes("hrp agents read dev1/hc:t3 --local --lines 40"));
     } finally {
       await d.close();
     }
@@ -733,20 +733,28 @@ describe("hrp CLI end to end", () => {
       assert.equal(r.status, 1);
       const env = JSON.parse(r.stdout);
       assert.equal(env.error.code, "AGENT_EXITED");
-      assert.ok(env.next.includes("hrp agents read dev1/hc:t7 --lines 40"));
+      assert.ok(env.next.includes("hrp agents read dev1/hc:t7 --local --lines 40"));
     } finally {
       await d.close();
     }
   });
 
-  test("`hrp agents read <this-computer>/<pane>` reads through the daemon instead of refusing with local_target", async () => {
+  test("bare local `hrp agents read` keeps the Windows/v0.3.14 `hc read` contract; `--local` reads through hostd", async () => {
     const d = await fakeDaemon((req) => {
       if (req.op === "state") return stateOf([agent("t8")]);
       if (req.op === "call" && req.method === "terminal.read") return { ok: true, result: { text: "codex output line" } };
       return { ok: false, error: "unexpected" };
     });
     try {
-      const r = await runCli(["agents", "read", "workstation/t8", "--lines", "20"], d.home);
+      const bare = await runCli(["agents", "read", "workstation/t8", "--json"], d.home);
+      assert.equal(bare.status, 1);
+      const bareEnv = JSON.parse(bare.stdout);
+      assert.equal(bareEnv.error.code, "local_target");
+      assert.match(bareEnv.error.message, /that is this computer/);
+      assert.ok(bareEnv.next.includes("hc read t8"));
+      assert.ok(bareEnv.next.some((s: string) => s.includes("--local")));
+
+      const r = await runCli(["agents", "read", "workstation/t8", "--local", "--lines", "20"], d.home);
       assert.equal(r.status, 0, r.stderr);
       assert.match(r.stdout, /codex output line/);
       const call = d.requests.find((q) => q.op === "call");

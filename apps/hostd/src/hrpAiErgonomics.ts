@@ -606,7 +606,7 @@ export function observePane(
 
 /** Recovery commands for a pane that did not become ready. */
 export function paneRecoveryNext(w: PaneWatch): string[] {
-  const read = `hrp agents read ${w.target} --lines 40`;
+  const read = `hrp agents read ${w.target} --local --lines 40`;
   if (w.state === "exited") return [read, `hrp agents send --raw ${w.target} '${w.harness}'`];
   if (w.state === "blocked") return [read, `hrp agents keys ${w.target} Enter`];
   return [read, `hrp agents wait ${w.target}`];

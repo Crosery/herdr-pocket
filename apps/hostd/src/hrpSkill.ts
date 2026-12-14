@@ -223,7 +223,7 @@ function renderPlatformReferenceMd(): string {
     "- `hrp agents read <device>/<agent> [--lines 80]` — read recent terminal tail (default `--view terminal`).",
     "- `hrp agents tell [--mode auto|steer|restart|queue] [--interrupt|--restart] [--queue] [--wait] <target-key> <text>` delivers a structured message to any local or remote peer and immediately auto-steers supported busy peers mid-turn with verified queue drain (`--mode restart` / `--interrupt` interrupts the active turn and sends immediately; `--mode queue` / `--queue` waits until turn ends; `--wait` waits for reply).",
     "- Reply with `hrp agents reply <message-id> <text>`. Retrieve a late reply with `hrp agents receipt <message-id>`.",
-    "- `hrp agents wait <device>/<agent> [--timeout 600]` — block until the peer stops working (`idle` | `blocked` | `exited` | `missing`); use it instead of polling screens. Local panes can be read with `hrp agents read <device>/<agent> --lines 40` too.",
+    "- `hrp agents wait <device>/<agent> [--timeout 600]` — block until the peer stops working (`idle` | `blocked` | `exited` | `missing`); use it instead of polling screens. Local terminal tails can be read via `hc read <id>` or `hrp agents read <device>/<agent> --local --lines 40`.",
     "- One peer message holds at most 4096 characters (`MESSAGE_TOO_LONG` otherwise): put long briefs in a file and send its absolute path. `--json`/`--ai` work anywhere in the command.",
     "- There is no `agents create`: new agents are new panes (`hrp split --task`).",
     "",
