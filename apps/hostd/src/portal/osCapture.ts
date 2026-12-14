@@ -10,6 +10,9 @@ import type {
   RemoteWindowInfo,
 } from "@herdr-pocket/protocol";
 import { stateDir } from "@herdr-pocket/update";
+import { sniffJpegDimensions } from "../jpeg.ts";
+import { X11Capture, spawnX11, type X11Spawn } from "./x11Workers.ts";
+import { X11Input, validX11Target } from "./x11Input.ts";
 
 export interface CaptureExecResult {
   code: number | null;
@@ -34,6 +37,8 @@ export interface OsCaptureDeps {
   pathExists?: (p: string) => boolean;
   readDir?: (p: string) => string[];
   execBin?: (cmd: string, args: string[], timeoutMs?: number, env?: NodeJS.ProcessEnv) => Promise<CaptureExecResult>;
+  /** Custom execution environments must explicitly opt into persistent child processes. */
+  spawnX11?: X11Spawn;
   listProcesses?: () => Promise<ProcessParentEntry[]>;
 }
 
@@ -2350,11 +2355,24 @@ export class OsCaptureDriver {
   private displayBoundsCache = new Map<string, { at: number; info: RemoteWindowInfo }>();
   private windowsInflight: Promise<RemoteWindowInfo[]> | null = null;
   private displayKey?: string;
+  private x11?: { capture?: X11Capture; input: X11Input };
+  private disposed = false;
+
+  private closeX11(): void {
+    this.x11?.capture?.dispose();
+    this.x11?.input.dispose();
+    this.x11 = undefined;
+  }
 
   private refreshDisplay(): void {
     const key = linuxDisplayKey(this.deps);
     if (this.displayKey === key) return;
     this.displayKey = key;
+    this.closeX11();
+    if (key !== undefined && !this.disposed) {
+      const start = this.deps.spawnX11 ?? (this.deps.execBin ? undefined : spawnX11);
+      this.x11 = { capture: start && new X11Capture(start), input: new X11Input(start) };
+    }
     this.windowsInflight = this.windowsCache = null;
     this.displayBoundsCache.clear();
     this.lastFrameCache.clear();
@@ -2375,6 +2393,10 @@ export class OsCaptureDriver {
   }
 
   dispose(): void {
+    this.disposed = true;
+    this.closeX11();
+    this.captureInflight.clear();
+    this.lastFrameCache.clear();
     this.bridgeCapture.dispose();
     this.bridgeControl.dispose();
     this.macServeCaptureBin.dispose();
@@ -3063,6 +3085,7 @@ export class OsCaptureDriver {
   }
 
   async captureWindow(windowId: string, opts?: CaptureWindowOptions): Promise<CaptureWindowResult | null> {
+    if (this.disposed) return null;
     this.refreshDisplay();
     const maxWidth = Math.max(480, Math.min(2560, Math.round(opts?.maxWidth ?? 1600)));
     const quality = Math.max(40, Math.min(92, Math.round(opts?.quality ?? 72)));
@@ -3127,6 +3150,7 @@ export class OsCaptureDriver {
     opts: { maxWidth: number; quality: number; showCursor: boolean; fps: number; sinceNativeSeq?: string; skipBase64: boolean },
   ): Promise<CaptureWindowResult | null> {
     const t0 = Date.now();
+    const x11 = this.x11;
     const info = await detectActivePortalSession(this.deps);
     let list: RemoteWindowInfo[] = [];
     if (this.windowsCache && Date.now() - this.windowsCache.at < 5_000) {
@@ -3337,6 +3361,19 @@ export class OsCaptureDriver {
 
     if (info.sessionType === "headless") return null;
 
+    // Binary subscriptions skip Base64 even when a worker failed to start.
+    // The encoded size can differ from the logical window (especially on HiDPI).
+    const image = (bytes: Buffer, mime: CaptureWindowResult["mime"] = "image/jpeg"): CaptureWindowResult => {
+      const [w, h] = mime === "image/jpeg" ? sniffJpegDimensions(bytes)
+        : bytes.length >= 24 && bytes.toString("ascii", 12, 16) === "IHDR"
+          ? [bytes.readUInt32BE(16), bytes.readUInt32BE(20)] : [0, 0];
+      return {
+        mime, rawBytes: bytes, data: opts.skipBase64 ? "" : bytes.toString("base64"),
+        width: w || bounds?.width || 1280, height: h || bounds?.height || 800,
+        captureMs: Math.max(1, Date.now() - t0), bounds, pid: target?.pid,
+      };
+    };
+
     if (info.sessionType === "wayland-wlroots" && this.hasCmd("grim", info.env)) {
       const args =
         bounds && !windowId.startsWith("screen:")
@@ -3344,16 +3381,7 @@ export class OsCaptureDriver {
           : ["-t", "jpeg", "-q", String(opts.quality), "-"];
       const r = await this.exec("grim", args, 5000, info.env).catch(() => null);
       if (r?.code === 0 && r.stdout.length > 0) {
-        return {
-          mime: "image/jpeg",
-          data: r.stdout.toString("base64"),
-          rawBytes: r.stdout,
-          width: bounds?.width ?? 1280,
-          height: bounds?.height ?? 800,
-          captureMs: Math.max(1, Date.now() - t0),
-          bounds,
-          pid: target?.pid,
-        };
+        return image(r.stdout);
       }
     }
 
@@ -3364,7 +3392,7 @@ export class OsCaptureDriver {
         const r = await this.exec("spectacle", args, 5000, info.env).catch(() => null);
         if (r?.code === 0 && existsSync(tmp)) {
           const buf = readFileSync(tmp);
-          return { mime: "image/jpeg", data: buf.toString("base64"), width: bounds?.width ?? 1280, height: bounds?.height ?? 800, bounds, pid: target?.pid };
+          return image(buf);
         }
       } finally {
         rmSync(tmp, { force: true });
@@ -3378,42 +3406,46 @@ export class OsCaptureDriver {
         const r = await this.exec("gnome-screenshot", args, 5000, info.env).catch(() => null);
         if (r?.code === 0 && existsSync(tmp)) {
           const buf = readFileSync(tmp);
-          return { mime: "image/png", data: buf.toString("base64"), width: bounds?.width ?? 1280, height: bounds?.height ?? 800, bounds, pid: target?.pid };
+          return image(buf, "image/png");
         }
       } finally {
         rmSync(tmp, { force: true });
       }
     }
 
-    // X11 / XWayland capture chain: maim -> imagemagick import -> scrot -> ffmpeg -> xwd
+    // Preserve native Wayland priority. For X targets, prefer a shared live producer
+    // and keep the one-shot chain for systems without usable ffmpeg/x11grab.
     if (info.env.DISPLAY) {
-      const isWin = !windowId.startsWith("screen:") && /^0x[0-9a-f]+$/i.test(windowId);
+      if (!validX11Target(windowId) || this.disposed || this.x11 !== x11) return null;
+      const isWin = windowId !== "screen:0";
+      if (x11?.capture && this.hasCmd("ffmpeg", info.env)) {
+        const frame = await x11.capture.read(info.env, windowId, opts, bounds);
+        if (this.x11 !== x11 || frame === null) return null;
+        if (frame) return { ...frame, bounds, pid: target?.pid, captureMs: Math.max(1, Date.now() - t0) };
+      }
       if (this.hasCmd("maim", info.env)) {
         const args = isWin ? ["-i", windowId, "-f", "jpg"] : ["-f", "jpg"];
         const r = await this.exec("maim", args, 5000, info.env).catch(() => null);
         if (r?.code === 0 && r.stdout.length > 0) {
-          return { mime: "image/jpeg", data: r.stdout.toString("base64"), width: bounds?.width ?? 1280, height: bounds?.height ?? 800, bounds, pid: target?.pid };
+          return image(r.stdout);
         }
       }
       if (this.hasCmd("import", info.env)) {
         const args = ["-silent", "-window", isWin ? windowId : "root", "-quality", String(opts.quality), "jpeg:-"];
         const r = await this.exec("import", args, 5000, info.env).catch(() => null);
         if (r?.code === 0 && r.stdout.length > 0) {
-          return { mime: "image/jpeg", data: r.stdout.toString("base64"), width: bounds?.width ?? 1280, height: bounds?.height ?? 800, bounds, pid: target?.pid };
+          return image(r.stdout);
         }
       }
-      if (this.hasCmd("scrot", info.env)) {
+      if ((!isWin || bounds) && this.hasCmd("scrot", info.env)) {
         const tmp = join(tmpdir(), `hp-x11-${process.pid}-${Date.now()}.jpg`);
         try {
-          let r = isWin && bounds
-            ? await this.exec("scrot", ["-a", `${bounds.x},${bounds.y},${bounds.width},${bounds.height}`, "-q", String(opts.quality), "-o", tmp], 5000, info.env).catch(() => null)
-            : null;
-          if (!r || r.code !== 0 || !existsSync(tmp)) {
-            r = await this.exec("scrot", ["-q", String(opts.quality), "-o", tmp], 5000, info.env).catch(() => null);
-          }
+          // A failed or missing window must never turn into a full-screen capture.
+          const region = isWin && bounds ? ["-a", `${bounds.x},${bounds.y},${bounds.width},${bounds.height}`] : [];
+          const r = await this.exec("scrot", [...region, "-q", String(opts.quality), "-o", tmp], 5000, info.env).catch(() => null);
           if (r?.code === 0 && existsSync(tmp)) {
             const buf = readFileSync(tmp);
-            return { mime: "image/jpeg", data: buf.toString("base64"), width: bounds?.width ?? 1280, height: bounds?.height ?? 800, bounds, pid: target?.pid };
+            return image(buf);
           }
         } finally {
           rmSync(tmp, { force: true });
@@ -3453,7 +3485,7 @@ export class OsCaptureDriver {
           r = await this.exec("ffmpeg", regionArgs, 5000, info.env).catch(() => null);
         }
         if (r?.code === 0 && r.stdout.length > 0) {
-          return { mime: "image/jpeg", data: r.stdout.toString("base64"), width: bounds?.width ?? 1280, height: bounds?.height ?? 800, bounds, pid: target?.pid };
+          return image(r.stdout);
         }
       }
       if (this.hasCmd("xwd", info.env) && (this.hasCmd("convert", info.env) || this.hasCmd("ffmpeg", info.env))) {
@@ -3471,7 +3503,7 @@ export class OsCaptureDriver {
             }
             if (conv?.code === 0 && existsSync(tmpJpg)) {
               const buf = readFileSync(tmpJpg);
-              return { mime: "image/jpeg", data: buf.toString("base64"), width: bounds?.width ?? 1280, height: bounds?.height ?? 800, bounds, pid: target?.pid };
+              return image(buf);
             }
           }
         } finally {
@@ -3620,6 +3652,7 @@ export class OsCaptureDriver {
   }
 
   async injectInput(windowId: string, input: PortalInputAction): Promise<void> {
+    if (this.disposed) return;
     if (input.type === "ack" || input.type === "config" || input.type === "navigate") return;
     if (input.type === "clipboard") {
       await this.handleClipboard(input.action, input.text);
@@ -3630,8 +3663,23 @@ export class OsCaptureDriver {
       return;
     }
     this.refreshDisplay();
+    const x11 = this.x11;
+    if (x11) return x11.input.enqueue(windowId, input, async () => {
+      this.refreshDisplay();
+      if (this.x11 === x11) await this.applyInput(windowId, input);
+    });
+    return this.applyInput(windowId, input);
+  }
+
+  private async applyInput(windowId: string, input: PortalInputAction): Promise<void> {
+    const x11 = this.x11;
     const info = await detectActivePortalSession(this.deps);
-    const target = await this.resolveTargetWindowSyncOrCached(windowId);
+    const target = x11 && windowId === "screen:0" && info.sessionType === "x11"
+      ? undefined : await this.resolveTargetWindowSyncOrCached(windowId);
+    if (x11) {
+      this.refreshDisplay();
+      if (this.x11 !== x11) return;
+    }
     const bounds = target?.bounds ?? { x: 0, y: 0, width: 1280, height: 800 };
     const absPoint = (nx: number, ny: number) => ({
       x: Math.round(bounds.x + Math.min(1, Math.max(0, nx)) * bounds.width),
@@ -3738,38 +3786,14 @@ export class OsCaptureDriver {
 
     // Linux X11 & Wayland
     if (info.sessionType === "x11" || (info.env.DISPLAY && this.hasCmd("xdotool", info.env) && !this.hasCmd("ydotool", info.env))) {
-      if (!this.hasCmd("xdotool", info.env)) return;
-      const isWin = !windowId.startsWith("screen:") && /^0x[0-9a-f]+$/i.test(windowId);
-      if (isWin && input.type !== "pointer") {
-        await this.exec("xdotool", ["windowactivate", windowId], 2000, info.env).catch(() => {});
-      }
-      if (input.type === "pointer") {
-        const { x, y } = absPoint(input.nx, input.ny);
-        const btn = input.button === "right" ? "3" : input.button === "middle" ? "2" : "1";
-        await this.exec("xdotool", ["mousemove", "--sync", String(x), String(y)], 1500, info.env).catch(() => {});
-        if (input.action === "down") {
-          await this.exec("xdotool", ["mousedown", btn], 1500, info.env).catch(() => {});
-        } else if (input.action === "up") {
-          await this.exec("xdotool", ["mouseup", btn], 1500, info.env).catch(() => {});
-        } else if (input.action === "click") {
-          await this.exec("xdotool", ["click", btn], 1500, info.env).catch(() => {});
-        } else if (input.action === "dblclick") {
-          await this.exec("xdotool", ["click", "--repeat", "2", "--delay", "60", btn], 1500, info.env).catch(() => {});
-        }
-      } else if (input.type === "wheel") {
-        const dir = input.deltaY > 0 ? "5" : "4";
-        await this.exec("xdotool", ["click", "--repeat", "3", dir], 1500, info.env).catch(() => {});
-      } else if (input.type === "text") {
-        await this.exec("xdotool", ["type", "--delay", "0", "--", input.text], 3000, info.env).catch(() => {});
-      } else if (input.type === "key") {
-        const keyMap: Record<string, string> = { Enter: "Return", Backspace: "BackSpace", Escape: "Escape", ArrowUp: "Up", ArrowDown: "Down", ArrowLeft: "Left", ArrowRight: "Right", Tab: "Tab", " ": "space" };
-        const xKey = keyMap[input.key] ?? input.key;
-        const modPrefix = (input.modifiers ?? [])
-          .map((m) => (m === "meta" ? "super" : m === "ctrl" ? "ctrl" : m === "alt" ? "alt" : m === "shift" ? "shift" : ""))
-          .filter(Boolean);
-        const combo = modPrefix.length ? `${modPrefix.join("+")}+${xKey}` : xKey;
-        await this.exec("xdotool", ["key", combo], 2000, info.env).catch(() => {});
-      }
+      if (!this.hasCmd("xdotool", info.env) || !x11) return;
+      await x11.input.send(info.env, windowId, input, target?.bounds,
+        (args) => this.exec("xdotool", args, 3000, info.env),
+        () => {
+          // The script's readiness query can straddle a logout or display replacement.
+          this.refreshDisplay();
+          return this.x11 === x11;
+        });
       return;
     }
 
