@@ -1945,7 +1945,7 @@ export class Host {
     const agent = this.agents.find((x) => x.sessionKey === sessionKey || x.sessionKey === rootKey);
     if (!agent) return;
     if (agent.sessionKey === sessionKey) {
-      if (ev.kind === "user_message") this.peerTimeline.project(ev, peerRef(agent), (k, id) => this.resolvePeerSender(k, id));
+      if (ev.kind === "user_message") this.peerTimeline.projectMany(ev, peerRef(agent), (k, id) => this.resolvePeerSender(k, id));
       if (this.todoFor(agent)?.observe(ev)) this.publish();
       const isForegroundWorkEvent =
         ev.kind === "turn_start" ||
@@ -3640,8 +3640,8 @@ export class Host {
       const liveAt = new Map<string, number>();
       let lastPageSnap: SessionPageSnapshot | null = null;
       let clock = 0;
-      const project = (event: ConvEvent) =>
-        this.peerTimeline.project(
+      const projectMany = (event: ConvEvent) =>
+        this.peerTimeline.projectMany(
           event,
           p.sub ? undefined : peerRef(this.selfByKey.get(a.key) ?? a),
           (k, id) => this.resolvePeerSender(k, id),
@@ -3656,7 +3656,10 @@ export class Host {
           seen.delete(old);
           liveAt.delete(old);
         }
-        this.sendStream(f.id, { kind: "session", event: project(e), at: Date.now() });
+        const at = Date.now();
+        for (const pe of projectMany(e)) {
+          this.sendStream(f.id, { kind: "session", event: pe, at });
+        }
         if (fromLive && e.kind === "tool_call") {
           this.portal.inspectToolCallForPortal(a, e.name, e.input);
         }
@@ -3715,7 +3718,7 @@ export class Host {
             this.sendStream(f.id, {
               kind: "session_replace",
               sessionKey: curKey,
-              events: mergedEvents.map(project),
+              events: mergedEvents.flatMap(projectMany),
               more: r.more,
               nextBefore: r.nextBefore,
               reason,
@@ -3749,7 +3752,7 @@ export class Host {
               this.sendStream(f.id, {
                 kind: "session_replace",
                 sessionKey: curKey,
-                events: replacePage.events.map(project),
+                events: replacePage.events.flatMap(projectMany),
                 more: replacePage.more,
                 nextBefore: replacePage.nextBefore,
                 reason: rewindVerdict === "clear" ? "clear" : "rewind",
@@ -5454,7 +5457,7 @@ export class Host {
       const recipient = owner ? peerRef(owner) : undefined;
       return {
         sessionKey: key,
-        events: r.events.map((e) => this.peerTimeline.project(e, recipient, (k, id) => this.resolvePeerSender(k, id))),
+        events: r.events.flatMap((e) => this.peerTimeline.projectMany(e, recipient, (k, id) => this.resolvePeerSender(k, id))),
         more: r.more,
         nextBefore: r.nextBefore,
       };
@@ -6760,7 +6763,7 @@ export class Host {
       const r = await this.uniflo.events(p.session, p.limit ?? 40, p.before);
       return {
         session: { ...session, agent: this.agents.find((a) => a.sessionKey === session.key)?.key },
-        events: r.events.map((e) => this.peerTimeline.project(e, undefined, (k, id) => this.resolvePeerSender(k, id))),
+        events: r.events.flatMap((e) => this.peerTimeline.projectMany(e, undefined, (k, id) => this.resolvePeerSender(k, id))),
         more: r.more,
         nextBefore: r.nextBefore,
       };
