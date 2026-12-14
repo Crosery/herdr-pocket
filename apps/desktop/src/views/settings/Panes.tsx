@@ -1276,7 +1276,7 @@ export function PerformancePane() {
       ) : null}
       {u?.warnings.length ? <div className="inline-alert">{u.warnings.join("；")}</div> : null}
       <SetHeading>传输通道</SetHeading>
-      <SetRow title="直连 / P2P 分流（启动后累计）" about={trafficSummary.detailLine}>
+      <SetRow title="直连 / 中继分流（启动后累计）" about={trafficSummary.detailLine.replace(/直连\/P2P/g, "加密直连")}>
         <PocketBadge tone={trafficSummary.badgeTone}>{trafficSummary.badgeLabel}</PocketBadge>
       </SetRow>
       <SetHeading>省电</SetHeading>

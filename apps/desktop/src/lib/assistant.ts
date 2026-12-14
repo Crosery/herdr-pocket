@@ -132,17 +132,51 @@ function byTime(items: AssistantItem[]): AssistantItem[] {
   return items.slice().sort((a, b) => a.ts - b.ts);
 }
 
+const OPTIMISTIC_ITEM_PREFIX = "__opt_u_";
+const DEFAULT_OPTIMISTIC_BUSY_LABEL = "正在思考";
+
+let optimisticSendSeq = 0;
+const pendingOptimisticIds = new Set<string>();
+
+function isOptimisticUserItem(item: AssistantItem): boolean {
+  return item.role === "user" && item.id.startsWith(OPTIMISTIC_ITEM_PREFIX);
+}
+
+function findMatchingOptimisticIndex(items: readonly AssistantItem[], canonical: AssistantItem): number {
+  if (canonical.role !== "user") return -1;
+  const targetText = canonical.text.trim();
+  for (let i = 0; i < items.length; i += 1) {
+    const candidate = items[i]!;
+    if (isOptimisticUserItem(candidate) && candidate.text.trim() === targetText) {
+      return i;
+    }
+  }
+  return -1;
+}
+
 export function applyAssistantState(s: AssistantState): void {
-  assistantStore.set({
-    items: byTime(s.items),
-    busy: s.busy,
-    ready: s.ready,
-    voice: s.voice,
-    model: s.model ?? null,
-    reminders: s.reminders,
-    settings: normalizeAssistantSettings(s.settings),
-    loaded: true,
-    error: null,
+  assistantStore.set((prev) => {
+    const serverItems = byTime(s.items);
+    // Preserve any still-in-flight optimistic user bubbles not yet echoed in the server snapshot.
+    const survivingOptimistic = prev.items.filter((it) => {
+      if (!isOptimisticUserItem(it) || !pendingOptimisticIds.has(it.id)) return false;
+      return !serverItems.some((srv) => srv.role === "user" && srv.text.trim() === it.text.trim());
+    });
+    const merged = survivingOptimistic.length > 0 ? byTime([...serverItems, ...survivingOptimistic]) : serverItems;
+    const stillBusy = s.busy || survivingOptimistic.length > 0;
+    return {
+      ...prev,
+      items: merged,
+      busy: stillBusy,
+      busyLabel: stillBusy ? (prev.busyLabel ?? DEFAULT_OPTIMISTIC_BUSY_LABEL) : null,
+      ready: s.ready,
+      voice: s.voice,
+      model: s.model ?? null,
+      reminders: s.reminders,
+      settings: normalizeAssistantSettings(s.settings),
+      loaded: true,
+      error: null,
+    };
   });
 }
 
@@ -154,6 +188,15 @@ export function upsertAssistantItem(item: AssistantItem): void {
       const moved = next[i]!.ts !== item.ts;
       next[i] = item;
       return { ...prev, items: moved ? byTime(next) : next };
+    }
+    // Reconcile a canonical server user item against its pending optimistic bubble in-place.
+    const optIdx = findMatchingOptimisticIndex(prev.items, item);
+    if (optIdx >= 0) {
+      const optId = prev.items[optIdx]!.id;
+      pendingOptimisticIds.delete(optId);
+      const next = prev.items.slice();
+      next[optIdx] = item;
+      return { ...prev, items: byTime(next).slice(-200) };
     }
     const items = [...prev.items, item].sort((a, b) => a.ts - b.ts).slice(-200);
     return {
@@ -372,8 +415,43 @@ export async function sendToAssistant(text: string): Promise<void> {
     applyAssistantState(mockApi.assistantState());
     return;
   }
-  const r = await assistantApi<{ item: AssistantItem }>("/v1/assistant/messages", { body: { text } });
-  upsertAssistantItem(r.item);
+  const cleanText = text.slice(0, 4000);
+  const optId = `${OPTIMISTIC_ITEM_PREFIX}${Date.now().toString(36)}_${++optimisticSendSeq}`;
+  const optimisticItem: AssistantItem = {
+    id: optId,
+    ts: Date.now(),
+    role: "user",
+    text: cleanText,
+    via: "text",
+  };
+  pendingOptimisticIds.add(optId);
+  assistantStore.set((prev) => ({
+    ...prev,
+    items: [...prev.items, optimisticItem].sort((a, b) => a.ts - b.ts).slice(-200),
+    busy: true,
+    busyLabel: prev.busyLabel || DEFAULT_OPTIMISTIC_BUSY_LABEL,
+  }));
+  try {
+    const r = await assistantApi<{ item: AssistantItem }>("/v1/assistant/messages", { body: { text } });
+    pendingOptimisticIds.delete(optId);
+    assistantStore.set((prev) => {
+      const hasCanonical = prev.items.some((x) => x.id === r.item.id);
+      const filtered = prev.items.filter((x) => x.id !== optId);
+      const next = hasCanonical
+        ? filtered.map((x) => (x.id === r.item.id ? r.item : x))
+        : [...filtered, r.item];
+      return { ...prev, items: byTime(next).slice(-200) };
+    });
+  } catch (err) {
+    pendingOptimisticIds.delete(optId);
+    assistantStore.set((prev) => ({
+      ...prev,
+      items: prev.items.filter((x) => x.id !== optId),
+      busy: pendingOptimisticIds.size > 0 ? prev.busy : false,
+      busyLabel: pendingOptimisticIds.size > 0 ? prev.busyLabel : null,
+    }));
+    throw err;
+  }
 }
 
 export async function decideAssistantAction(id: string, decision: "confirm" | "cancel"): Promise<void> {

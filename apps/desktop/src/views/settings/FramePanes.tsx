@@ -1508,7 +1508,7 @@ export function MachinesPane({
         <div className="sf-net-stat">
           <span className="sf-net-stat-label">
             <Radio size={12} aria-hidden />
-            <span>P2P / 直连通道</span>
+            <span>加密直连通道</span>
           </span>
           <div className="sf-net-stat-val">
             <span className="mono">
@@ -1525,10 +1525,10 @@ export function MachinesPane({
                   const relayCount = Math.max(0, onlineHosts.length - directHostCount);
                   const localOrLanCount = Math.max(0, directHostCount - webrtcP2pCount);
                   if (webrtcP2pCount > 0 && localOrLanCount > 0) {
-                    return `${webrtcP2pCount} 台 P2P · ${localOrLanCount} 台直连 · ${relayCount} 台经中继`;
+                    return `${webrtcP2pCount} 台穿透直连 · ${localOrLanCount} 台局域网直连 · ${relayCount} 台经中继`;
                   }
                   if (webrtcP2pCount > 0) {
-                    return `${directHostCount} 台直连（含 ${webrtcP2pCount} 台 P2P）· ${relayCount} 台经中继`;
+                    return `${directHostCount} 台加密直连 · ${relayCount} 台经中继`;
                   }
                   return `${directHostCount} 台直连 · ${relayCount} 台经中继`;
                 })()}

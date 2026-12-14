@@ -1,6 +1,7 @@
-import { useCallback, useEffect, useMemo, useRef, useState, type ClipboardEvent, type DragEvent, type ReactElement } from "react";
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type ClipboardEvent, type DragEvent, type ReactElement } from "react";
 import {
   AlertTriangle,
+  ArrowDown,
   ArrowUp,
   ArrowUpRight,
   Bell,
@@ -39,7 +40,12 @@ import type { Agent, AssistantItem, Notice } from "@herdr-pocket/protocol";
 import { PocketBadge, PocketButton, PocketCard, PocketIconButton, PocketModal, fs, useToast } from "../components/PocketUI";
 import { AssistantThinkingOrb } from "../components/AssistantThinkingOrb";
 import { AssistantAvatarChooser } from "../components/AssistantAvatarChooser";
-import { deriveCompanionExpression } from "../lib/assistantAvatarStore";
+import { deriveCompanionExpression, deriveCompanionMood, moodToCompanionExpression } from "../lib/assistantAvatarStore";
+import {
+  computeAssistantThreadSignature,
+  isNearScrollBottom,
+  selectLatestConversationContext,
+} from "../lib/assistantScrollFocus";
 import { VendorIcon, XiaoyangOrb, resolveCallMascotMood } from "../components/MascotAndVendor";
 import { ModelBrandIcon } from "../components/ModelBrandIcon";
 import { assetUrl } from "../lib/bridge";
@@ -285,7 +291,10 @@ export function AssistantView({
   const [confirmClear, setConfirmClear] = useState(false);
   const [showReminders, setShowReminders] = useState(false);
   const [callExpanded, setCallExpanded] = useState(initialCallExpanded);
+  const [showJumpToLatest, setShowJumpToLatest] = useState(false);
   const listRef = useRef<HTMLDivElement>(null);
+  const columnRef = useRef<HTMLDivElement>(null);
+  const pinnedToBottomRef = useRef(true);
   const fileInputRef = useRef<HTMLInputElement>(null);
   const dragDepthRef = useRef(0);
   const attachmentsRef = useRef<AssistantAttachment[]>([]);
@@ -441,7 +450,7 @@ export function AssistantView({
   useEffect(() => {
     if (link === "online" || isMockServer(server)) {
       const controller = new AbortController();
-      void loadAssistant({ signal: controller.signal });
+      void loadAssistant({ force: true, signal: controller.signal });
       return () => controller.abort();
     }
   }, [link, server]);
@@ -459,12 +468,70 @@ export function AssistantView({
     return [...relayItems, ...mapped].sort((a, b) => a.ts - b.ts);
   }, [driverMessages, driverMode, relayItems]);
 
-  const busy = relayBusy || (driverMode === "agent" && driverBusy);
+  const busy = relayBusy || sending || (driverMode === "agent" && driverBusy);
+  const threadSig = useMemo(
+    () => computeAssistantThreadSignature(items, busy, busyLabel),
+    [items, busy, busyLabel],
+  );
 
-  useEffect(() => {
+  const scrollToLatest = useCallback((smooth = false) => {
     const el = listRef.current;
+    if (!el) return;
+    pinnedToBottomRef.current = true;
+    setShowJumpToLatest(false);
+    if (smooth && typeof el.scrollTo === "function") {
+      el.scrollTo({ top: el.scrollHeight, behavior: "smooth" });
+    } else {
+      el.scrollTop = el.scrollHeight;
+    }
+  }, []);
+
+  const handleThreadScroll = useCallback(() => {
+    const el = listRef.current;
+    if (!el) return;
+    if (items.length === 0 && !busy) {
+      pinnedToBottomRef.current = true;
+      setShowJumpToLatest(false);
+      return;
+    }
+    const nearBottom = isNearScrollBottom({
+      scrollTop: el.scrollTop,
+      clientHeight: el.clientHeight,
+      scrollHeight: el.scrollHeight,
+    });
+    pinnedToBottomRef.current = nearBottom;
+    setShowJumpToLatest(!nearBottom);
+  }, [items.length, busy]);
+
+  // Keep message focus pinned to the latest streaming message, execution steps, and thinking indicator.
+  useLayoutEffect(() => {
+    const el = listRef.current;
+    if (!el) return;
     // An empty thread shows the mascot from the top; pinning it to the bottom cut its head off.
-    if (el) el.scrollTop = items.length || busy ? el.scrollHeight : 0;
+    if (items.length === 0 && !busy) {
+      el.scrollTop = 0;
+      pinnedToBottomRef.current = true;
+      setShowJumpToLatest(false);
+      return;
+    }
+    if (pinnedToBottomRef.current) {
+      el.scrollTop = el.scrollHeight;
+    }
+  }, [threadSig, items.length, busy]);
+
+  // Re-pin smoothly when streaming markdown, tool chains, or images grow column height asynchronously.
+  useEffect(() => {
+    const col = columnRef.current;
+    if (!col || typeof ResizeObserver === "undefined") return;
+    const ro = new ResizeObserver(() => {
+      const el = listRef.current;
+      if (!el || !pinnedToBottomRef.current) return;
+      if (items.length > 0 || busy) {
+        el.scrollTop = el.scrollHeight;
+      }
+    });
+    ro.observe(col);
+    return () => ro.disconnect();
   }, [items.length, busy]);
 
   const inCall = callStatus === "connecting" || callStatus === "ready";
@@ -483,6 +550,23 @@ export function AssistantView({
     sendLockRef.current = true;
     lastSendRef.current = { text: t, at: now };
     setSending(true);
+    pinnedToBottomRef.current = true;
+    setShowJumpToLatest(false);
+
+    // Clear composer immediately for zero-latency feedback; restore only if dispatch fails.
+    const previousDraft = raw;
+    let clearedNow = false;
+    const clearInputs = () => {
+      if (clearedNow) return;
+      clearedNow = true;
+      setText("");
+      clearComposerRef.current();
+      if (activeAttachments.length > 0) {
+        revokeAttachmentPreviews(activeAttachments);
+        setAttachments([]);
+      }
+    };
+
     try {
       // Instant task capture directly from Xiaoyang chat (`/task ...` or natural Chinese)
       const parsedTask = parseAssistantQuickTaskCommand(t);
@@ -503,12 +587,8 @@ export function AssistantView({
             `好啦，已经帮你把「${created.title}」记到 ${created.dateKey.slice(5)} 的任务里了，点开任务页就能看或者直接派给对应 Agent。`,
             ["解析任务指令", `写入任务 · ${created.dateKey}`],
           );
-          setText("");
-          clearComposerRef.current();
-          if (activeAttachments.length > 0) {
-            revokeAttachmentPreviews(activeAttachments);
-            setAttachments([]);
-          }
+          clearInputs();
+          requestAnimationFrame(() => scrollToLatest(false));
           return;
         }
       }
@@ -523,17 +603,19 @@ export function AssistantView({
           );
           return;
         }
+        clearInputs();
+        requestAnimationFrame(() => scrollToLatest(false));
         await sendViaAgentDriver(t, effectiveDriverAgent);
       } else {
+        clearInputs();
+        requestAnimationFrame(() => scrollToLatest(false));
         await sendToAssistant(t);
       }
-      setText("");
-      clearComposerRef.current();
-      if (activeAttachments.length > 0) {
-        revokeAttachmentPreviews(activeAttachments);
-        setAttachments([]);
-      }
+      requestAnimationFrame(() => scrollToLatest(false));
     } catch (e) {
+      if (clearedNow && previousDraft) {
+        setText(previousDraft);
+      }
       toast((e as Error).message, true);
     } finally {
       sendLockRef.current = false;
@@ -573,6 +655,46 @@ export function AssistantView({
   const showCallBtn = (voice || isMockServer(server)) && !inCall;
   const hasHeaderActions = reminders.length > 0 || showCallBtn || items.length > 0;
   const canSendNow = composer.hasText || attachments.length > 0;
+  const convoCtx = useMemo(() => selectLatestConversationContext(items), [items]);
+  const liveMood = useMemo(
+    () =>
+      deriveCompanionMood({
+        busy,
+        busyLabel,
+        userTyping: text.trim().length > 0,
+        draftText: text,
+        blockedCount,
+        hasError: convoCtx.latestHasError,
+        lastConversationRole:
+          convoCtx.lastConversation?.role === "user"
+            ? "user"
+            : convoCtx.lastConversation
+              ? "assistant"
+              : null,
+        lastConversationText: convoCtx.lastConversation?.text ?? null,
+        lastNoticeText: convoCtx.lastNotice?.notice?.title || convoCtx.lastNotice?.text || null,
+      }),
+    [busy, busyLabel, text, blockedCount, convoCtx],
+  );
+  const liveExpression = useMemo(
+    () =>
+      deriveCompanionExpression({
+        busy,
+        userTyping: text.trim().length > 0,
+        blockedCount,
+        hasError: convoCtx.latestHasError,
+        lastMessageRole:
+          convoCtx.lastConversation?.role === "user"
+            ? "user"
+            : convoCtx.lastConversation
+              ? "assistant"
+              : convoCtx.lastNotice
+                ? "notice"
+                : null,
+        lastMessageText: convoCtx.lastConversation?.text ?? convoCtx.lastNotice?.text ?? null,
+      }) || moodToCompanionExpression(liveMood),
+    [busy, text, blockedCount, convoCtx, liveMood],
+  );
 
   return (
     <div
@@ -619,21 +741,8 @@ export function AssistantView({
                 variant="header"
                 assistantName={assistantName}
                 busy={busy}
-                expression={deriveCompanionExpression({
-                  busy,
-                  userTyping: text.trim().length > 0,
-                  blockedCount,
-                  hasError: Boolean(items.length > 0 && items[items.length - 1]!.error),
-                  lastMessageRole:
-                    items.length > 0
-                      ? items[items.length - 1]!.notice
-                        ? "notice"
-                        : items[items.length - 1]!.role === "user"
-                          ? "user"
-                          : "assistant"
-                      : null,
-                  lastMessageText: items.length > 0 ? items[items.length - 1]!.text : null,
-                })}
+                mood={liveMood}
+                expression={liveExpression}
                 driverLabel={
                   driverMode === "agent" && effectiveDriverAgent
                     ? effectiveDriverAgent.title || effectiveDriverAgent.localId
@@ -721,8 +830,12 @@ export function AssistantView({
       ) : null}
 
       {/* Thread (ChatGPT Dot centered rhythm) */}
-      <div ref={listRef} className={`chat-scroll asst-chat-scroll${isEmptyWelcome ? " is-welcome" : ""}`}>
-        <div className={`asst-chat-column${isEmptyWelcome ? " is-welcome" : ""}`}>
+      <div
+        ref={listRef}
+        className={`chat-scroll asst-chat-scroll${isEmptyWelcome ? " is-welcome" : ""}`}
+        onScroll={handleThreadScroll}
+      >
+        <div ref={columnRef} className={`asst-chat-column${isEmptyWelcome ? " is-welcome" : ""}`}>
           {isEmptyWelcome ? (
             <div className="asst-dot-welcome" data-testid="assistant-dot-welcome">
               <div className="asst-dot-welcome-mascot-wrap">
@@ -730,12 +843,8 @@ export function AssistantView({
                   variant="welcome"
                   assistantName={assistantName}
                   busy={busy}
-                  expression={deriveCompanionExpression({
-                    busy,
-                    userTyping: text.trim().length > 0,
-                    blockedCount,
-                    hasError: false,
-                  })}
+                  mood={liveMood}
+                  expression={liveExpression}
                   greetingBubble={welcomeGreetingBubble}
                 />
               </div>
@@ -781,11 +890,28 @@ export function AssistantView({
           )}
           {busy ? (
             <div className="bubble-row assistant is-thinking-row">
-              <AssistantThinkingOrb label={busyLabel || (driverMode === "agent" ? "正在转交并盯紧进度…" : "正在想…")} />
+              <AssistantThinkingOrb
+                label={busyLabel || (driverMode === "agent" ? "正在转交并盯紧进度…" : "正在想…")}
+                mood={liveMood}
+              />
             </div>
           ) : null}
         </div>
       </div>
+
+      {showJumpToLatest && !isEmptyWelcome ? (
+        <div className="asst-jump-latest-wrap">
+          <button
+            type="button"
+            className="asst-jump-latest-btn"
+            data-testid="assistant-jump-latest"
+            onClick={() => scrollToLatest(true)}
+          >
+            <ArrowDown size={13} />
+            <span>{busy ? "回到最新进展" : "回到最新消息"}</span>
+          </button>
+        </div>
+      ) : null}
 
       {/* Folded Call Bar */}
       {inCall && !callExpanded ? (

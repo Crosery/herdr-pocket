@@ -929,7 +929,45 @@
 }
 
 .assistant-pane-root[data-chatui-parity="1"] .asst-chat-scroll {
-  padding: 14px 18px 18px;
+  padding: 14px 18px 28px;
+}
+
+.asst-jump-latest-wrap {
+  position: relative;
+  height: 0;
+  display: flex;
+  justify-content: center;
+  z-index: 20;
+  pointer-events: none;
+}
+
+.asst-jump-latest-btn {
+  pointer-events: auto;
+  position: relative;
+  top: -40px;
+  appearance: none;
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  height: 30px;
+  padding: 0 12px;
+  border-radius: 999px;
+  border: 1px solid color-mix(in srgb, var(--ink) 14%, var(--divider));
+  background: color-mix(in srgb, var(--surface) 94%, var(--surface-2));
+  color: var(--ink);
+  font-family: inherit;
+  font-size: calc(12px * var(--ts, 1));
+  font-weight: 600;
+  white-space: nowrap;
+  cursor: pointer;
+  box-shadow: 0 6px 18px color-mix(in srgb, var(--ink) 12%, transparent);
+  transition: transform 0.14s ease, background 0.14s ease, border-color 0.14s ease;
+}
+
+.asst-jump-latest-btn:hover {
+  transform: translateY(-1px);
+  border-color: color-mix(in srgb, var(--ink) 28%, var(--divider));
+  background: var(--surface);
 }
 
 .assistant-pane-root[data-chatui-parity="1"] .asst-chat-column {
@@ -1459,8 +1497,8 @@
 
 .asst-think-orb {
   position: relative;
-  width: 26px;
-  height: 26px;
+  width: 28px;
+  height: 28px;
   display: inline-grid;
   place-items: center;
   flex: none;
@@ -1472,8 +1510,8 @@
   border-radius: 50%;
   background: radial-gradient(
     circle,
-    color-mix(in srgb, var(--ink) 12%, transparent) 0%,
-    color-mix(in srgb, var(--primary) 12%, transparent) 46%,
+    color-mix(in srgb, var(--ink) 10%, transparent) 0%,
+    color-mix(in srgb, var(--primary) 10%, transparent) 46%,
     transparent 74%
   );
   animation: asst-orb-breathe 2.8s ease-in-out infinite;
@@ -1483,10 +1521,62 @@
 .asst-think-svg {
   position: relative;
   z-index: 1;
-  width: 26px;
-  height: 26px;
+  width: 28px;
+  height: 28px;
   overflow: visible;
   display: block;
+}
+
+/* Living procedural Xiaoyang SVG palette (adapts seamlessly to light & dark paper/ink themes) */
+.xy-living-svg,
+.xy-think-sheep-svg {
+  display: block;
+  overflow: visible;
+}
+
+.xy-paper-hi { stop-color: var(--surface); }
+.xy-paper-lo { stop-color: color-mix(in srgb, var(--surface-2) 86%, var(--surface)); }
+.xy-wool-hi { stop-color: var(--surface); }
+.xy-wool-lo { stop-color: color-mix(in srgb, var(--ink) 5%, var(--surface)); }
+.xy-backdrop-disc {
+  fill: color-mix(in srgb, var(--ink) 3.5%, var(--surface));
+}
+.xy-ink-stroke { stroke: var(--ink); }
+.xy-collar-stroke { stroke: color-mix(in srgb, var(--ink) 55%, transparent); }
+.xy-ear-inner { stroke: color-mix(in srgb, var(--ink) 36%, transparent); }
+.xy-wool-accent { stroke: color-mix(in srgb, var(--ink) 42%, transparent); }
+.xy-eye-fill,
+.xy-mini-eye { fill: var(--ink); }
+.xy-eye-stroke { stroke: var(--ink); }
+.xy-eye-spark { fill: var(--surface); }
+.xy-mouth-fill {
+  fill: color-mix(in srgb, var(--ink) 86%, var(--surface));
+  stroke: var(--ink);
+}
+.xy-cheek-blush { stroke: color-mix(in srgb, var(--ink) 38%, transparent); }
+.xy-ornament-fill { fill: color-mix(in srgb, var(--ink) 78%, transparent); }
+.xy-ornament-stroke { stroke: color-mix(in srgb, var(--ink) 78%, transparent); }
+.xy-ornament-alert { stroke: var(--warn-text); }
+.xy-ornament-alert-fill { fill: var(--warn-text); }
+.xy-orbit-spark {
+  fill: color-mix(in srgb, var(--ink) 72%, transparent);
+}
+
+.asst-bighead-svg {
+  width: 100%;
+  height: 100%;
+  display: block;
+}
+
+/* Override static CSS transforms on the spring-driven Xiaoyang mini head so 120Hz SVG physics owns motion cleanly. */
+.xy-think-sheep-svg .asst-grok-head,
+.xy-think-sheep-svg .asst-grok-gaze,
+.xy-think-sheep-svg .asst-grok-blink {
+  animation: none;
+}
+
+.xy-think-sheep-svg .asst-grok-eye {
+  fill: var(--ink);
 }
 
 .asst-grok-stop-hi { stop-color: color-mix(in srgb, var(--ink) 72%, var(--surface)); }
@@ -1855,6 +1945,7 @@
   width: 100%;
   height: 100%;
   object-fit: cover;
+  object-position: center 18%;
   display: block;
   border-radius: 50%;
 }
@@ -1903,11 +1994,12 @@
   border-radius: 999px;
   background: color-mix(in srgb, var(--ink) 7%, transparent);
   color: var(--muted);
+  white-space: nowrap;
 }
 
 .asst-expr-mood-tag.is-happy {
-  background: var(--mint-soft);
-  color: var(--mint-text);
+  background: color-mix(in srgb, var(--ink) 9%, transparent);
+  color: var(--ink);
 }
 
 .asst-expr-mood-tag.is-alert {
@@ -1917,8 +2009,33 @@
 
 .asst-expr-mood-tag.is-thinking,
 .asst-expr-mood-tag.is-listening {
-  background: var(--accent-soft);
-  color: var(--accent-text);
+  background: color-mix(in srgb, var(--ink) 8%, transparent);
+  color: var(--ink);
+}
+
+.asst-avatar-style-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 8px;
+  width: 100%;
+  padding-bottom: 7px;
+  border-bottom: 1px solid color-mix(in srgb, var(--divider) 75%, transparent);
+}
+
+.asst-avatar-style-title {
+  font-size: calc(11px * var(--ts, 1));
+  font-weight: 650;
+  color: var(--muted);
+  white-space: nowrap;
+}
+
+.asst-avatar-style-seg {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  flex-wrap: nowrap;
 }
 
 .asst-avatar-reel-pop {
@@ -1969,10 +2086,10 @@
   position: absolute;
   right: 1px;
   bottom: 1px;
-  width: 9px;
-  height: 9px;
+  width: 8px;
+  height: 8px;
   border-radius: 50%;
-  background: var(--mint-text);
+  background: var(--ink);
   border: 1.5px solid var(--surface);
 }
 

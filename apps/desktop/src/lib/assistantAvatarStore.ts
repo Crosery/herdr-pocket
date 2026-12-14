@@ -339,6 +339,197 @@ const ALERT_REPLY_RE = /(报错|失败|异常|错误|阻塞|需要你|待确认|
 const HAPPY_REPLY_RE = /(完成|通过|全绿|搞定|成功|已合并|已发布|太棒|没问题|好的|哈哈|done|passed|green|merged|ready|fixed|success)/i;
 
 /**
+ * Rich 12-mood dynamic emotion & action states for the unified Xiaoyang character.
+ * Every mood maps both to the procedural SVG spring rig and to a cohesive monochrome ink pose.
+ */
+export type CompanionMood =
+  | "idle"
+  | "greeting"
+  | "happy"
+  | "curious"
+  | "listening"
+  | "thinking"
+  | "searching"
+  | "coding"
+  | "schedule"
+  | "telemetry"
+  | "alert"
+  | "sleepy";
+
+export interface CompanionMoodMeta {
+  mood: CompanionMood;
+  label: string;
+  tagline: string;
+  expression: CompanionExpression;
+  /** Cohesive monochrome ink Xiaoyang pose asset under `public/assets/`. */
+  inkAsset: string;
+}
+
+export const COMPANION_MOODS: readonly CompanionMood[] = [
+  "idle",
+  "greeting",
+  "happy",
+  "curious",
+  "listening",
+  "thinking",
+  "searching",
+  "coding",
+  "schedule",
+  "telemetry",
+  "alert",
+  "sleepy",
+] as const;
+
+export const COMPANION_MOOD_META: Readonly<Record<CompanionMood, CompanionMoodMeta>> = {
+  idle: {
+    mood: "idle",
+    label: "待机",
+    tagline: "轻柔呼吸值守",
+    expression: "idle",
+    inkAsset: "avatars/xiaoyang-ink.webp",
+  },
+  greeting: {
+    mood: "greeting",
+    label: "打招呼",
+    tagline: "挥手问好",
+    expression: "happy",
+    inkAsset: "avatars/xiaoyang-ink-pocket-wave.webp",
+  },
+  happy: {
+    mood: "happy",
+    label: "开心",
+    tagline: "欢呼点赞",
+    expression: "happy",
+    inkAsset: "avatars/xiaoyang-ink-pocket-cheer.webp",
+  },
+  curious: {
+    mood: "curious",
+    label: "好奇",
+    tagline: "歪头探看",
+    expression: "listening",
+    inkAsset: "avatars/xiaoyang-ink-pocket-peek.webp",
+  },
+  listening: {
+    mood: "listening",
+    label: "倾听",
+    tagline: "专注看你输入",
+    expression: "listening",
+    inkAsset: "call/listening.webp",
+  },
+  thinking: {
+    mood: "thinking",
+    label: "思考",
+    tagline: "推演整理思路",
+    expression: "thinking",
+    inkAsset: "call/thinking.webp",
+  },
+  searching: {
+    mood: "searching",
+    label: "查阅",
+    tagline: "翻找网页资料",
+    expression: "thinking",
+    inkAsset: "avatars/xiaoyang-ink-browser.webp",
+  },
+  coding: {
+    mood: "coding",
+    label: "编码",
+    tagline: "双屏专注写码",
+    expression: "thinking",
+    inkAsset: "avatars/xiaoyang-ink-workbench.webp",
+  },
+  schedule: {
+    mood: "schedule",
+    label: "排期",
+    tagline: "梳理日程任务",
+    expression: "listening",
+    inkAsset: "avatars/xiaoyang-ink-calendar.webp",
+  },
+  telemetry: {
+    mood: "telemetry",
+    label: "巡检",
+    tagline: "紧盯主机状态",
+    expression: "listening",
+    inkAsset: "avatars/xiaoyang-ink-telemetry.webp",
+  },
+  alert: {
+    mood: "alert",
+    label: "提醒",
+    tagline: "异常与待确认",
+    expression: "alert",
+    inkAsset: "avatars/xiaoyang-ink-command.webp",
+  },
+  sleepy: {
+    mood: "sleepy",
+    label: "犯困",
+    tagline: "安静打盹值班",
+    expression: "idle",
+    inkAsset: "mascot/sleepy.webp",
+  },
+} as const;
+
+export const XIAOYANG_STYLE_IDS = ["xiaoyang", "xiaoyang-ink"] as const;
+export type XiaoyangStyleId = (typeof XIAOYANG_STYLE_IDS)[number];
+
+export interface XiaoyangStyleOption {
+  id: XiaoyangStyleId;
+  label: string;
+  tagline: string;
+}
+
+/** Single cohesive character ("小羊") with 2 rendering styles: anime monochrome ink poses (default) vs. procedural living vector chibi. */
+export const XIAOYANG_STYLE_OPTIONS: readonly XiaoyangStyleOption[] = [
+  { id: "xiaoyang", label: "漫绘小羊", tagline: "二次元动态表情" },
+  { id: "xiaoyang-ink", label: "灵动简笔", tagline: "实时弹簧动效" },
+] as const;
+
+/** Normalizes any legacy/pose avatar ID onto the unified single-character Xiaoyang style. */
+export function resolveUnifiedXiaoyangStyle(avatarId?: string | null): XiaoyangStyleId {
+  const id = (avatarId ?? assistantAvatarStore.get().avatarId ?? DEFAULT_ASSISTANT_AVATAR_ID).trim();
+  if (id === "xiaoyang-ink") return "xiaoyang-ink";
+  return "xiaoyang";
+}
+
+export function resolveXiaoyangMoodAsset(mood: CompanionMood): string {
+  return (COMPANION_MOOD_META[mood] ?? COMPANION_MOOD_META.idle).inkAsset;
+}
+
+export function moodToCompanionExpression(mood: CompanionMood): CompanionExpression {
+  return (COMPANION_MOOD_META[mood] ?? COMPANION_MOOD_META.idle).expression;
+}
+
+const NEGATED_HAPPY_RE = /(没完成|未完成|还没完成|没通过|未通过|不开心|不好看|太丑|不满意|没成功|失败|not\s+done|not\s+fixed|didn['’]?t\s+pass)/i;
+const MOOD_GREETING_RE = /(?:^|[\s,，!！。])(?:你好|您好|嗨|哈喽|早安|早上好|下午好|晚上好|在吗|\b(?:hello|hi|hey|yo|good\s+morning|good\s+evening)\b)(?:$|[\s,，!！。呀啊呢嘛~～])/i;
+const MOOD_ALERT_RE = /(报错|失败|异常|错误|阻塞|需要你|待确认|无法|超时|崩溃|卡死|卡顿|很卡|太卡|好卡|特别卡|非常卡|丑|bug|error|failed|crash|broken|blocked|warning|timeout|laggy)/i;
+const MOOD_HAPPY_RE = /(谢谢|感谢|太棒|厉害|好看|喜欢|牛|赞|完成|通过|全绿|搞定|成功|已合并|已发布|上线|没问题|好的|哈哈|嘿嘿|nice|awesome|great|thanks|thank\s+you|done|passed|green|merged|ready|fixed|success)/i;
+const MOOD_SCHEDULE_RE = /(日程|日历|任务列表|任务|待办|提醒|排期|明天|定时|闹钟|计划|schedule|calendar|task|todo|remind)/i;
+const MOOD_TELEMETRY_RE = /(内存|cpu|占用|负载|监控|遥测|性能|主机|服务器|延迟|掉帧|唤醒|metrics|memory|ram|perf|telemetry|latency|host)/i;
+const MOOD_CODING_RE = /(代码|重构|修复|测试|编译|提交|分支|合并|发版|工作台|终端|pr\b|commit|diff|git|build|test|refactor|fix|deploy|code)/i;
+const MOOD_SEARCHING_RE = /(调研|搜索|查一下|帮我查|查查|看看|网页|浏览器|github|开源|项目|资料|文档|新闻|search|research|browse|check|lookup|trending)/i;
+const MOOD_SLEEPY_RE = /(好困|困了|累了|下课|休息|睡觉|晚安|摸鱼|sleepy|tired|goodnight)/i;
+const MOOD_CURIOUS_RE = /(吗[？?]?$|呢[？?]?$|怎么|为什么|啥|什么|哪里|哪个|是不是|有没有|能不能|[？?])/;
+
+/**
+ * Pure zero-compute local message emotion & intent matcher (<0.05 ms, zero network/LLM).
+ * Handles both Chinese and English messages with negation guards so negative phrasing
+ * like "还没完成" never triggers a false happy expression.
+ */
+export function matchMessageEmotion(rawText?: string | null): CompanionMood | null {
+  const text = (rawText ?? "").trim();
+  if (!text) return null;
+
+  if (MOOD_ALERT_RE.test(text) || NEGATED_HAPPY_RE.test(text)) return "alert";
+  if (MOOD_GREETING_RE.test(text)) return "greeting";
+  if (MOOD_SLEEPY_RE.test(text)) return "sleepy";
+  if (MOOD_HAPPY_RE.test(text)) return "happy";
+  if (MOOD_SCHEDULE_RE.test(text)) return "schedule";
+  if (MOOD_TELEMETRY_RE.test(text)) return "telemetry";
+  if (MOOD_SEARCHING_RE.test(text)) return "searching";
+  if (MOOD_CODING_RE.test(text)) return "coding";
+  if (MOOD_CURIOUS_RE.test(text)) return "curious";
+  return null;
+}
+
+/**
  * Pure deterministic message-reactive expression resolver (zero magic time windows).
  * Reacts directly to busy state, composer typing, pending approvals/errors, and latest reply sentiment.
  */
@@ -358,5 +549,56 @@ export function deriveCompanionExpression(input: {
     if (ALERT_REPLY_RE.test(text)) return "alert";
     if (HAPPY_REPLY_RE.test(text)) return "happy";
   }
+  return "idle";
+}
+
+/**
+ * Unified 12-mood real-time companion mood resolver.
+ * Reacts immediately to active busy phases, live composer draft text, alerts, and the latest
+ * real conversation turn (both user and assistant messages, without background notices drowning it out).
+ */
+export function deriveCompanionMood(input: {
+  busy: boolean;
+  busyLabel?: string | null;
+  userTyping?: boolean;
+  draftText?: string | null;
+  blockedCount?: number;
+  hasError?: boolean;
+  lastConversationRole?: "user" | "assistant" | null;
+  lastConversationText?: string | null;
+  lastNoticeText?: string | null;
+}): CompanionMood {
+  if (input.busy) {
+    const lbl = (input.busyLabel ?? "").trim();
+    if (/(查|搜|浏览|网页|读|看|找|检索|search|browse|read|fetch|look)/i.test(lbl)) return "searching";
+    if (/(编|写|改|测|构建|编译|修|code|build|test|fix|edit)/i.test(lbl)) return "coding";
+    if (/(日程|任务|提醒|排期|日历|calendar|task|schedule)/i.test(lbl)) return "schedule";
+    if (/(遥测|主机|监控|巡检|内存|CPU|metrics|host)/i.test(lbl)) return "telemetry";
+    return "thinking";
+  }
+
+  if (input.userTyping) {
+    const draftMood = matchMessageEmotion(input.draftText);
+    if (draftMood) return draftMood;
+    return "listening";
+  }
+
+  if (input.hasError) return "alert";
+
+  const convoText = (input.lastConversationText ?? "").trim();
+  if (convoText) {
+    const matched = matchMessageEmotion(convoText);
+    if (matched) return matched;
+    if (input.lastConversationRole === "user") return "listening";
+  }
+
+  if ((input.blockedCount ?? 0) > 0) return "alert";
+
+  const noticeText = (input.lastNoticeText ?? "").trim();
+  if (noticeText) {
+    if (MOOD_ALERT_RE.test(noticeText)) return "alert";
+    if (MOOD_HAPPY_RE.test(noticeText) && !NEGATED_HAPPY_RE.test(noticeText)) return "happy";
+  }
+
   return "idle";
 }

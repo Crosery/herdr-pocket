@@ -125,48 +125,50 @@ function AgentHarnessDriverPanel() {
   return (
     <div className="pv-detail-card pv-harness-studio" data-testid="assistant-harness-driver-panel">
       <div className="pv-detail-head">
-        <div className="pv-detail-ident">
-          <span className="pv-detail-ic is-accent">
-            <Terminal size={16} />
-          </span>
-          <div className="pv-detail-titles">
-            <div className="pv-detail-title-row">
-              <h3>本地 Agent Harness 驱动</h3>
-              <PocketBadge tone={driverMode === "agent" ? "mint" : "neutral"}>
-                {driverMode === "agent" ? "当前启用" : "待命"}
-              </PocketBadge>
-            </div>
-            <div className="pv-detail-sub">
-              <span>让本机已有的 Coding Agent 直接驱动小羊，免额外云端 API 费用，且天然拥有本地文件与终端能力</span>
+        <div className="pv-detail-head-top">
+          <div className="pv-detail-ident">
+            <span className="pv-detail-ic is-accent">
+              <Terminal size={16} />
+            </span>
+            <div className="pv-detail-titles">
+              <div className="pv-detail-title-row">
+                <h3>本地 Agent Harness 驱动</h3>
+                <PocketBadge tone={driverMode === "agent" ? "mint" : "neutral"}>
+                  {driverMode === "agent" ? "当前启用" : "待命"}
+                </PocketBadge>
+              </div>
             </div>
           </div>
+          <div className="pv-detail-head-actions">
+            {driverMode === "agent" ? (
+              <PocketButton
+                size="sm"
+                variant="soft"
+                onClick={() => {
+                  setAssistantDriverMode("model");
+                  toast("已切回云端模型驱动");
+                }}
+              >
+                <Cpu size={13} />
+                <span>切回云端模型</span>
+              </PocketButton>
+            ) : (
+              <PocketButton
+                size="sm"
+                variant="primary"
+                onClick={() => {
+                  setAssistantDriverMode("agent", effectiveAgent?.key ?? null);
+                  toast("已切换为本地 Agent Harness 驱动");
+                }}
+              >
+                <Sparkles size={13} />
+                <span>启用 Agent 驱动</span>
+              </PocketButton>
+            )}
+          </div>
         </div>
-        <div className="pv-detail-head-actions">
-          {driverMode === "agent" ? (
-            <PocketButton
-              size="sm"
-              variant="soft"
-              onClick={() => {
-                setAssistantDriverMode("model");
-                toast("已切回云端模型驱动");
-              }}
-            >
-              <Cpu size={13} />
-              <span>切回云端模型</span>
-            </PocketButton>
-          ) : (
-            <PocketButton
-              size="sm"
-              variant="primary"
-              onClick={() => {
-                setAssistantDriverMode("agent", effectiveAgent?.key ?? null);
-                toast("已切换为本地 Agent Harness 驱动");
-              }}
-            >
-              <Sparkles size={13} />
-              <span>启用 Agent 驱动</span>
-            </PocketButton>
-          )}
+        <div className="pv-detail-sub">
+          <span>让本机已有的 Coding Agent 直接驱动小羊，免额外云端 API 费用，且天然拥有本地文件与终端能力</span>
         </div>
       </div>
 
@@ -398,7 +400,7 @@ export function ProviderMasterDetailWorkbench({
           </span>
           <span className="pv-rail-meta">
             <strong className="truncate">模型回退链</strong>
-            <small className="truncate">拖拽排序 · 故障顺延</small>
+            <small className="truncate is-plain">拖拽排序 · 故障顺延</small>
           </span>
           <span className="pv-rail-count mono num">{cfg.models.length}</span>
         </button>
@@ -796,49 +798,51 @@ function ProviderEditor({
   return (
     <div className="pv-detail-card" role="group" aria-label={current ? `编辑服务商：${title}` : "添加服务商"}>
       <div className="pv-detail-head">
-        <div className="pv-detail-ident">
-          <span className="pv-detail-ic">
-            {current ? (
-              <ModelBrandIcon model={current.label || current.id} provider={current.protocol} size={18} />
-            ) : (
-              <AppWindow size={17} />
-            )}
-          </span>
-          <div className="pv-detail-titles">
-            <div className="pv-detail-title-row">
-              <h3 className="truncate">{title}</h3>
-            </div>
-            {k ? (
-              <div className="pv-detail-sub">
-                <PocketBadge tone="neutral">{PROTOCOL_LABEL[protocol]}</PocketBadge>
-                {current?.from === "server" ? <PocketBadge tone="sky">服务器默认</PocketBadge> : null}
-                <span className={`pv-key${k.ok ? " ok" : " bad"}`}>
-                  <KeyRound size={11} />
-                  {k.text}
-                </span>
-                <span className="pv-detail-used">· 在用 {users.length} 个模型</span>
+        <div className="pv-detail-head-top">
+          <div className="pv-detail-ident">
+            <span className="pv-detail-ic">
+              {current ? (
+                <ModelBrandIcon model={current.label || current.id} provider={current.protocol} size={18} />
+              ) : (
+                <AppWindow size={17} />
+              )}
+            </span>
+            <div className="pv-detail-titles">
+              <div className="pv-detail-title-row">
+                <h3 className="truncate">{title}</h3>
               </div>
+            </div>
+          </div>
+          <div className="pv-detail-head-actions">
+            {current ? (
+              <PocketButton
+                size="sm"
+                variant="danger"
+                disabled={saving}
+                data-testid="provider-detail-delete"
+                onClick={() => (ask === "remove" ? void removeIt() : setAsk("remove"))}
+              >
+                <Trash2 size={13} />
+                <span>{ask === "remove" ? "确认删除" : "删除"}</span>
+              </PocketButton>
             ) : (
-              <div className="pv-detail-sub">选择平台预设或填写兼容 API 地址与密钥</div>
+              <PocketButton size="sm" variant="ghost" onClick={onClose}>取消</PocketButton>
             )}
           </div>
         </div>
-        <div className="pv-detail-head-actions">
-          {current ? (
-            <PocketButton
-              size="sm"
-              variant="danger"
-              disabled={saving}
-              data-testid="provider-detail-delete"
-              onClick={() => (ask === "remove" ? void removeIt() : setAsk("remove"))}
-            >
-              <Trash2 size={13} />
-              <span>{ask === "remove" ? "确认删除" : "删除"}</span>
-            </PocketButton>
-          ) : (
-            <PocketButton size="sm" variant="ghost" onClick={onClose}>取消</PocketButton>
-          )}
-        </div>
+        {k ? (
+          <div className="pv-detail-sub">
+            <PocketBadge tone="neutral">{PROTOCOL_LABEL[protocol]}</PocketBadge>
+            {current?.from === "server" ? <PocketBadge tone="sky">服务器默认</PocketBadge> : null}
+            <span className={`pv-key${k.ok ? " ok" : " bad"}`}>
+              <KeyRound size={11} />
+              {k.text}
+            </span>
+            <PocketBadge tone="neutral">在用 {users.length} 个模型</PocketBadge>
+          </div>
+        ) : (
+          <div className="pv-detail-sub">选择平台预设或填写兼容 API 地址与密钥</div>
+        )}
       </div>
 
       {ask ? (

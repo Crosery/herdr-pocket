@@ -379,11 +379,21 @@ export const PureAssistantStage = memo(function PureAssistantStage() {
           </button>
           <button
             type="button"
-            className={`v3-asst-status-chip${fleet.blocked.length > 0 ? " is-blocked" : ""}`}
+            className={`v3-asst-status-chip${fleet.blocked.length > 0 ? " is-blocked" : fleet.working.length > 0 ? " is-working" : ""}`}
             onClick={() => setActiveSheet("sources")}
             title="查看实时来源与各机 Agent 进展"
           >
-            <span className={`v3-asst-status-dot${fleet.blocked.length > 0 ? " is-blocked" : fleet.working.length > 0 ? " is-working" : ""}`} />
+            {fleet.blocked.length > 0 ? (
+              <span className="v3-asst-status-dot is-blocked" aria-hidden="true" />
+            ) : fleet.working.length > 0 ? (
+              <span className="v3-asst-status-eq" aria-hidden="true">
+                <i />
+                <i />
+                <i />
+              </span>
+            ) : (
+              <span className="v3-asst-status-dot" aria-hidden="true" />
+            )}
             <span>{liveBadgeText}</span>
           </button>
         </div>
