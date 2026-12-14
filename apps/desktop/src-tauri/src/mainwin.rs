@@ -1274,10 +1274,46 @@ pub fn set_voice_call_active(app: &AppHandle, active: bool) {
     let _ = app;
 }
 
+#[cfg(target_os = "macos")]
+fn refresh_macos_dock_icon(app: &AppHandle) {
+    let _ = app.run_on_main_thread(|| {
+        use objc2::{AnyThread, MainThreadMarker};
+        use objc2_app_kit::{NSApplication, NSImage, NSWorkspace};
+        use objc2_foundation::NSString;
+
+        let Some(mtm) = MainThreadMarker::new() else {
+            return;
+        };
+        let Some(bundle) = crate::perms::current_app_bundle() else {
+            return;
+        };
+        let icns = bundle.join("Contents/Resources/icon.icns");
+        let Some(icns_str) = icns.to_str() else {
+            return;
+        };
+        if !icns.is_file() {
+            return;
+        }
+        let ns_icns = NSString::from_str(icns_str);
+        if let Some(img) = NSImage::initWithContentsOfFile(NSImage::alloc(), &ns_icns) {
+            let ns_app = NSApplication::sharedApplication(mtm);
+            unsafe {
+                ns_app.setApplicationIconImage(Some(&img));
+            }
+        }
+        if let Some(bundle_str) = bundle.to_str() {
+            let ns_bundle = NSString::from_str(bundle_str);
+            #[allow(deprecated)]
+            NSWorkspace::sharedWorkspace().noteFileSystemChanged_(&ns_bundle);
+        }
+    });
+}
+
 pub fn init(app: &AppHandle) {
     let _ = app_cell().set(app.clone());
     #[cfg(target_os = "macos")]
     {
+        refresh_macos_dock_icon(app);
         keep_page_running_when_hidden(app);
         apply_frame_rate_policy(app);
     }

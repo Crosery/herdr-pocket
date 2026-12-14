@@ -9,6 +9,69 @@ const REPAINT_MS = 40;
 const CONFIRM_DEADLINE_MS = 2800;
 const effortWord = /^(?:none|minimal|low|medium|high|xhigh|max|ultra|persistent)$/;
 const rule = /^[─━]{4,}$/;
+const promptLineRe = /^[›»❯](?:\s|$)/;
+const emptyPlaceholderRe = /^[›»❯](?:\s+(?:Ask Codex to do anything|Ask a follow-up question))?$/;
+const activeInterruptRe = /\besc\s+(?:to\s+)?(?:interrupt|cancel)\b/i;
+
+function isCodexFooterLine(line: string): boolean {
+  if (!line) return false;
+  if (/^(?:←\s+for agents\s+·\s+)?\?\s+for shortcuts(?:\s|$)/i.test(line)) return true;
+  if (/^←\s+for agents(?:\s|$)/i.test(line)) return true;
+  if (/^\d+%\s+context\s+left\b/i.test(line)) return true;
+  if (/^(?:tab|enter|esc)\s+to\s+(?:queue|send|submit|cancel|interrupt|edit|dismiss)(?:\s+message)?$/i.test(line)) return true;
+  if (/·\s*esc\s+(?:to\s+)?(?:interrupt|cancel)\b/i.test(line)) return true;
+  return Boolean(parseTerminalModelAndThinking("codex", line).currentModel);
+}
+
+/**
+ * Parses actual ANSI SGR state along a single terminal row so extended color sequences
+ * (`38;2;r;g;b`, `48;2;r;g;b`, `38;5;2`, `48;5;2`) or cancelled dim (`2;22`) can never
+ * be misclassified as a real SGR dim (`2`) placeholder hint.
+ */
+function hasRealSgrDimPlaceholder(ansiLine: string): boolean {
+  let dim = false;
+  let plain = "";
+  let i = 0;
+  while (i < ansiLine.length) {
+    if (ansiLine[i] === "\x1b" && ansiLine[i + 1] === "[") {
+      const end = ansiLine.indexOf("m", i + 2);
+      if (end > i) {
+        const body = ansiLine.slice(i + 2, end);
+        if (/^[0-9;]*$/.test(body)) {
+          const codes = body === "" ? [0] : body.split(";").map((part) => (part === "" ? 0 : Number(part)));
+          for (let k = 0; k < codes.length; k++) {
+            const c = codes[k]!;
+            if (c === 0 || c === 22) {
+              dim = false;
+            } else if (c === 2) {
+              dim = true;
+            } else if (c === 38 || c === 48 || c === 58) {
+              const mode = codes[k + 1];
+              if (mode === 2) k += 4; // 24-bit RGB: 38;2;r;g;b
+              else if (mode === 5) k += 2; // 256-color: 38;5;n
+            }
+          }
+          i = end + 1;
+          continue;
+        }
+      }
+    }
+    const ch = ansiLine[i]!;
+    plain += ch;
+    const trimmed = plain.trimStart();
+    if (/^[›»❯]\s+(?:Ask Codex|Ask a follow-up)$/.test(trimmed)) {
+      return dim;
+    }
+    i++;
+  }
+  return false;
+}
+
+function hasActiveInterruptHint(screen: string, row: number): boolean {
+  const lines = screen.split(/\r?\n/);
+  const tail = lines.slice(Math.max(0, row - 4)).join("\n");
+  return activeInterruptRe.test(tail);
+}
 
 function composer(screen: string) {
   const lines = screen
@@ -17,17 +80,61 @@ function composer(screen: string) {
     .map((line) => line.trim());
   const end = lines.findLastIndex((line) => rule.test(line));
   const start = lines.findLastIndex((line, i) => i < end && rule.test(line));
-  const prompt = lines.slice(start + 1, end).join("\n");
-  const empty = start >= 0 && end === start + 2 && /^[›»❯](?:\s+Ask Codex to do anything)?$/.test(prompt);
-  const footer = parseTerminalModelAndThinking("codex", lines.slice(end + 1).join("\n"));
-  const messages = lines.slice(0, start).filter(Boolean);
-  // A long model id can cause the confirmation to wrap onto the next line.
+  // Modern codex-cli (e.g. 0.177+) renders a shaded unbordered composer without `─━` dividers.
+  // Only treat `─━` rules as composer borders when no live prompt line appears below them
+  // (preventing Markdown table borders in chat output from hijacking composer detection).
+  const hasPromptAfterEnd = end >= 0 && lines.slice(end + 1).some((line) => promptLineRe.test(line));
+  if (start >= 0 && end > start && !hasPromptAfterEnd) {
+    const prompt = lines.slice(start + 1, end).join("\n");
+    const empty = end === start + 2 && emptyPlaceholderRe.test(prompt);
+    const footer = parseTerminalModelAndThinking("codex", lines.slice(end + 1).join("\n"));
+    const messages = lines.slice(0, start).filter(Boolean);
+    // A long model id can cause the confirmation to wrap onto the next line.
+    const marker = messages.findLastIndex((line) => /^[•■]\s+/.test(line));
+    const last = marker < 0 ? "" : messages.slice(marker).join(" ");
+    return {
+      empty,
+      prompt,
+      row: start + 1,
+      footer,
+      last,
+      count: messages.filter((line) => /^• Model changed to /.test(line)).length,
+    };
+  }
+
+  // Anchor footer strictly to the contiguous non-empty footer block at the bottom of the screen.
+  // Never cross a blank padding row into the composer area so multiline drafts cannot be swallowed.
+  let endIdx = lines.length;
+  while (endIdx > 0 && !lines[endIdx - 1]) endIdx--;
+  let footerStart = endIdx;
+  while (footerStart > 0 && lines[footerStart - 1] && isCodexFooterLine(lines[footerStart - 1]!)) {
+    footerStart--;
+  }
+  let contentEnd = footerStart;
+  while (contentEnd > 0 && !lines[contentEnd - 1]) contentEnd--;
+
+  const promptIdx = lines.slice(0, contentEnd).findLastIndex((line) => promptLineRe.test(line));
+  if (promptIdx < 0) {
+    return {
+      empty: false,
+      prompt: "",
+      row: -1,
+      footer: parseTerminalModelAndThinking("codex", lines.slice(footerStart, endIdx).join("\n")),
+      last: "",
+      count: 0,
+    };
+  }
+  const promptSlice = lines.slice(promptIdx, contentEnd);
+  const prompt = promptSlice.join("\n");
+  const empty = promptSlice.length === 1 && emptyPlaceholderRe.test(prompt);
+  const footer = parseTerminalModelAndThinking("codex", lines.slice(footerStart, endIdx).join("\n"));
+  const messages = lines.slice(0, promptIdx).filter(Boolean);
   const marker = messages.findLastIndex((line) => /^[•■]\s+/.test(line));
   const last = marker < 0 ? "" : messages.slice(marker).join(" ");
   return {
     empty,
     prompt,
-    row: start + 1,
+    row: promptIdx,
     footer,
     last,
     count: messages.filter((line) => /^• Model changed to /.test(line)).length,
@@ -67,12 +174,13 @@ export async function switchCodexEffort(
   const cursor = snapshot?.cursor;
   if (
     !cursor?.visible ||
+    before.row < 0 ||
     cursor.y !== before.row ||
     cursor.x !== 2 ||
     !before.empty ||
-    (before.prompt.length > 1 && !/\x1b\[(?:\d+;)*2(?:;\d+)*mAsk Codex/.test(hint)) ||
+    (before.prompt.length > 1 && !hasRealSgrDimPlaceholder(hint)) ||
     endsInPanel(screen) ||
-    /esc to (?:interrupt|cancel)/i.test(screen)
+    hasActiveInterruptHint(screen, before.row)
   ) {
     throw new Error("请先处理终端草稿或等待空闲，再重试");
   }
@@ -87,10 +195,12 @@ export async function switchCodexEffort(
     const input = composer(current?.text ?? "");
     if (
       !current?.cursor?.visible ||
+      input.row < 0 ||
       current.cursor.y !== input.row ||
       current.cursor.x !== command.length + 2 ||
       input.prompt !== `${before.prompt[0]} ${command}` ||
-      endsInPanel(current.text)
+      endsInPanel(current.text) ||
+      hasActiveInterruptHint(current.text, input.row)
     ) {
       throw new Error("终端输入已变化，未按回车");
     }
