@@ -1,363 +1,559 @@
 import * as THREE from "three";
-import { RoundedBoxGeometry } from "three/examples/jsm/geometries/RoundedBoxGeometry.js";
 
-// A drafting table seen in axonometric projection.
-// Machines, footprints and both ends of every fibre share the same Z-up space.
-const PITCH = 1.08;
-const BEARING = -Math.PI / 4;
 const MAX_DPR = 1.25;
-const MAX_PIXELS = 2560 * 1440; // Bound the fixed backing store on large displays.
+const MAX_PIXELS = 2560 * 1440; // Cap the fixed backing store, including on ultra-wide displays.
 const AMBIENT_HZ = 30;
 const FOLLOW_HZ = 60;
-const DAMPING = 5; // Exponential decay per second, independent of display frequency.
+const DAMPING = 6; // Exponential decay per second, independent of display frequency.
 const MAX_STEP = 0.1; // Resume gently after a suspended tab or long main-thread task.
-const SETTLED_SQ = 1e-5; // Residual parallax falls below a pixel at desktop sizes.
+const SETTLED_SQ = 1e-5; // Subpixel residual parallax at normal desktop sizes.
 const FRAME_SLACK_MS = 1; // Allow for refresh quantization near 60 Hz.
 
-function makeField() {
+// Order follows the four chapters of the live workbench. Depth is measured
+// from the page towards the eye as a fraction of the neutral eye distance.
+const PANELS = [
+  { name: "workbench", side: -1, row: 0.31, depth: 0.21, tilt: 0.11, height: 176 },
+  { name: "orbit", side: 1, row: 0.386, depth: 0.17, tilt: -0.13, height: 240 },
+  { name: "browser", side: 1, row: 0.773, depth: 0.23, tilt: -0.09, height: 176 },
+  { name: "telemetry", side: -1, row: 0.683, depth: 0.19, tilt: 0.12, height: 176 },
+] as const;
+type Panel = (typeof PANELS)[number];
+const PLATE_WIDTH = 240;
+const FOREGROUND = 0.51;
+
+// Print the fine, stationary line work once. The backing, moving ink and
+// highlights stay on the GPU. No per-frame texture uploads, fonts or images.
+function printPlate({ name, height }: Panel) {
+  const sheet = document.createElement("canvas");
+  sheet.width = PLATE_WIDTH * 2;
+  sheet.height = height * 2;
+  const context = sheet.getContext("2d");
+  if (!context) throw new Error("Canvas drawing unavailable");
+  const pen = context;
+  pen.scale(2, 2);
+  pen.lineCap = pen.lineJoin = "round";
+  const ink = "#181a20";
+  const steel = "#596673";
+  const grey = "#99a0a5";
+  const white = "#faf9f5";
+  function path(d: string, width = 2, color = ink, fill?: string) {
+    const shape = new Path2D(d);
+    if (fill) {
+      pen.fillStyle = fill;
+      pen.fill(shape);
+    }
+    if (width) {
+      pen.strokeStyle = color;
+      pen.lineWidth = width;
+      pen.stroke(shape);
+    }
+  }
+  function line(x: number, y: number, end: number, thickness = 3, color = steel) {
+    path(`M${x} ${y} H${end}`, thickness, color);
+  }
+  function arc(x: number, y: number, r: number, width: number, color: string, from = 0, to = Math.PI * 2) {
+    pen.beginPath();
+    pen.strokeStyle = color;
+    pen.lineWidth = width;
+    pen.arc(x, y, r, from, to);
+    pen.stroke();
+  }
+  function dial(x: number, y: number, radius: number, steps: number, sweep: number) {
+    pen.save();
+    pen.translate(x, y);
+    for (let i = 0; i <= steps; i++) {
+      const angle = (i / steps - 0.5) * sweep;
+      const major = i % 5 === 0;
+      pen.save();
+      pen.rotate(angle);
+      path(`M0 ${-radius}v${major ? 10 : 5}`, major ? 2.8 : 1.4, major ? ink : steel);
+      pen.restore();
+    }
+    pen.restore();
+  }
+  if (name === "orbit") {
+    // A clock inside the schedule ring. The outer sectors are appointment
+    // blocks. The orbiting marker and the fine seconds hand share a bearing.
+    arc(120, 120, 105, 1.3, steel);
+    dial(120, 120, 99, 60, Math.PI * 2);
+    arc(120, 120, 82, 2, grey);
+    arc(120, 120, 73, 5, ink, 3.5, 4.7);
+    arc(120, 120, 73, 5, steel, 5.1, 5.8);
+    arc(120, 120, 73, 5, steel, 0.1, 1.35);
+    arc(120, 120, 58, 1.6, steel);
+    for (let i = 0; i < 12; i++) {
+      pen.save();
+      pen.translate(120, 120);
+      pen.rotate((i * Math.PI) / 6);
+      path(i % 3 === 0 ? "M0 -53v8" : "M0 -53v3", i % 3 === 0 ? 3.8 : 2.2);
+      pen.restore();
+    }
+    path("M94 105L120 120", 6.5);
+    path("M120 120L151 94", 4.4);
+    arc(120, 120, 4.7, 4.5, ink);
+    arc(120, 120, 1.5, 2.7, white);
+  } else {
+    // Window chrome, cut marks and a split indicator shared by the three panes.
+    path("M9 37H231M194 19v9h13v-9zM200 19v9M215 19l7 8m0-8-7 8", 1.9, steel);
+    for (let i = 0; i < 3; i++) arc(22 + 11 * i, 24, 1.7, 2.8, i ? steel : ink);
+    if (name === "workbench") {
+      path("M75 37V166M75 104H231M158 37V104", 1.8, steel);
+      path("M88 52l10 8-10 8m16 0h12M169 53l8 6-8 6m14 0h9", 3.8);
+      line(62, 24, 122, 4, ink);
+      for (const y of [54, 106]) {
+        path(`M19 ${y}v-6h9l4 4h9v12H19z`, 2.4, ink, "#e5e7e6");
+        line(48, y + 4, 62);
+        path(`M26 ${y + 17}v22h7m-7-12h7`, 1.7, grey);
+        line(41, y + 27, 57, 3.5);
+        line(41, y + 39, 63, 3, grey);
+      }
+      line(88, 80, 135);
+      line(88, 90, 114, 3, grey);
+      line(169, 80, 217);
+      line(169, 90, 190, 3, grey);
+      path("M90 119l6 5-6 5", 3.4);
+    } else if (name === "browser") {
+      path("M54 36l5-15q1-4 6-4h58q5 0 7 5l4 14m11-12h13m-6-6v12", 2.6);
+      line(72, 27, 108, 3, ink);
+      path("M26 49l-6 6 6 6m10-12 6 6-6 6M11 71H229", 2, steel);
+      line(64, 55, 216, 14, "#dce0df");
+      line(73, 55, 140, 2.6, steel);
+      // A tiny ink landscape inside the viewport and a live pointer above it.
+      path("M20 85h99v67H20z", 1.6, steel);
+      arc(91, 104, 8, 4, steel);
+      path("M21 141l22-22 8 6 17-24 43 49H21Z", 2.2, ink, "#d9dde0");
+      path("M21 148l21-25 10 10 17-28-6 24 8-3-15 24H21Z", 0, ink, steel);
+      path("M58 118l9-15 14 15-11-5-5 7-1-5Z", 1, ink, white);
+      line(135, 89, 207, 5, ink);
+      line(135, 103, 216, 3);
+      line(135, 113, 193, 3, grey);
+      line(142, 142, 185, 16, ink);
+      line(146, 142, 178, 2, white);
+    } else {
+      line(61, 24, 117, 4, ink);
+      dial(69, 99, 44, 30, Math.PI * 1.5);
+      arc(69, 99, 50, 1.5, steel, Math.PI * 0.75, Math.PI * 2.25);
+      arc(69, 99, 29, 6, grey, Math.PI * 0.75, Math.PI * 2.25);
+      arc(69, 99, 29, 6, ink, Math.PI * 0.75, Math.PI * 1.59);
+      line(54, 138, 84, 4, ink);
+      line(48, 148, 90, 2, grey);
+      path("M128 48V155M140 68H219M140 92H219M140 116H219M140 140H219", 1.6, grey);
+      line(140, 54, 163, 3, ink);
+      line(195, 54, 219, 2.5);
+    }
+  }
+  return new THREE.CanvasTexture(sheet);
+}
+
+// Every layer uses the same measured reading boundary, including transparent
+// fragments between the moving objects. Nothing is painted over the copy.
+const ink = /* glsl */ `
+  uniform float time, margin;
+  uniform vec2 bufferSize;
+  const vec3 graphite = vec3(.094, .102, .125);
+  const vec3 slate = vec3(.31, .36, .42);
+  const vec3 paper = vec3(.980, .976, .961);
+  float bank() {
+    float u = gl_FragCoord.x / bufferSize.x;
+    return 1. - smoothstep(.86 * margin, margin, min(u, 1. - u));
+  }
+  float stroke(float d, float w, float px) {
+    return 1. - smoothstep(w - .55 * px, w + .55 * px, abs(d));
+  }
+`;
+const flatVertex = /* glsl */ `
+  varying vec2 coord;
+  void main() {
+    coord = uv;
+    gl_Position = projectionMatrix * modelViewMatrix * vec4(position, 1.);
+  }
+`;
+
+// Two physical surfaces per print. A thin second edge and hatch sit behind
+// the frosted face, visibly separating as the eye moves past the glass.
+const plateFragment = /* glsl */ `
+  ${ink}
+  varying vec2 coord;
+  uniform vec2 plate;
+  uniform float focus;
+  uniform sampler2D drawing;
+  void main() {
+    vec2 p = vec2(coord.x, 1. - coord.y) * plate;
+    vec2 q = p - .5 * plate;
+    float px = max(.4, length(vec2(dFdx(p.x),dFdy(p.x))));
+    #ifdef ORBIT
+      float d = length(q) - 111.;
+    #else
+      vec2 box = abs(q) - .5 * plate + 15.;
+      float d = length(max(box,0.)) + min(max(box.x,box.y),0.) - 7.;
+    #endif
+    float hull = 1. - smoothstep(-.5*px,.5*px,d);
+    float rim = stroke(d, max(1.05, .42*px), px);
+    #ifdef BACK
+      float hatch = stroke(fract((p.x + p.y) * .13) - .5, .095, min(.5, px*.14));
+      gl_FragColor = vec4(slate, (.17 * hull + .15 * hatch * hull + .39 * rim) * bank());
+    #else
+      vec4 art = texture2D(drawing, coord);
+      float glass = .78 + focus * .13;
+      float sheen = 1. - smoothstep(.02,.27,abs(coord.x - coord.y * .32 - .32 - .5 * sin(time * .45)));
+      vec3 surface = mix(paper, vec3(1.), .1 + sheen * .78);
+      float a = hull * glass + (1. - glass) * art.a;
+      vec3 color = mix(surface, art.rgb, min(1., art.a / max(a, .001)));
+      float moving = 0.;
+      #ifdef WORKBENCH
+        // The command and its two output rows stream in order.
+        float row = floor((p.y - 118.) / 13.);
+        if (row >= 0. && row < 3.) {
+          float left = row < 1. ? 106. : 90.;
+          float pen = clamp(fract(time * .19) * 3.8 - row, 0., 1.);
+          float end = left + pen * (row > 1. ? 81. : 108.);
+          float y = abs(p.y - 124. - row * 13.);
+          float gap = step(3., mod(p.x + 12.*row, 30.));
+          moving = step(left,p.x) * step(p.x,end) * stroke(y,1.9,px) * (.48 + .52 * gap);
+          if (pen > 0. && pen < 1.) moving = max(moving, stroke(p.x-end,2.,px)*step(y,5.));
+        }
+      #elif defined(ORBIT)
+        vec2 arm = vec2(cos(time * .48), sin(time * .48));
+        float station = length(q - 82.*arm);
+        float hand = length(q - arm*clamp(dot(q,arm), 6., 52.));
+        moving = stroke(station, 6., px) + stroke(length(q + 105.*arm), 3.6, px) + .78*stroke(hand, 1., px);
+        moving = max(moving, stroke(length(q) - 64., 1., px) * smoothstep(50., 63., dot(q,arm)));
+      #elif defined(BROWSER)
+        vec2 cursor = vec2(124. + 45.*sin(time*.82), 107. + 20.*sin(time*1.64+.65));
+        vec2 b = p - cursor;
+        float arrow = max(max(-b.x+.13*b.y, .65*b.x-b.y), min(b.x+1.3*b.y-42., 1.3*b.x+b.y-43.));
+        float tail = max(abs(b.x-.57*b.y)-3.2, abs(b.y-23.)-9.);
+        float pointer = min(arrow,tail);
+        color = mix(color, paper, 1.-smoothstep(2.,2.+px,pointer));
+        moving = 1. - smoothstep(-.5*px,.5*px,pointer);
+        float click = fract(time*.41);
+        moving += stroke(length(b)-click*21., 1.25,px)*(1.-click);
+      #elif defined(TELEMETRY)
+        vec2 v = p - vec2(69.,99.);
+        float angle = .43 + .65 * sin(time*1.06) + .21*cos(time*2.53);
+        vec2 hand = vec2(sin(angle), -cos(angle));
+        moving = stroke(length(v - hand*clamp(dot(v,hand),0.,36.)), 2.1, px);
+        moving = max(moving, stroke(length(v),6.,px));
+        float x = p.x - 140.;
+        if (x >= 0. && x <= 80.) {
+          float phase = x*.125 - time*1.6;
+          float wave = 91. - 12.*sin(phase) - 6.*sin(phase*2.12);
+          float bar = abs(mod(x,8.)-4.);
+          float peak = 134. - 10.*sin(floor(x/8.) + time*2.);
+          moving = max(stroke(p.y-wave,2.1,px*1.4), stroke(bar,2.4,px)*step(peak,p.y)*step(p.y,151.));
+        }
+      #endif
+      color = mix(color, graphite, max(rim,clamp(moving,0.,1.)));
+      gl_FragColor = vec4(color, max(a,rim*.86) * (.78 + .22*focus) * bank());
+    #endif
+  }
+`;
+
+// The two side elevations recede behind the page; rails at equal world
+// intervals run to the moving vanishing point. Fog dissolves their far ends.
+const elevationFragment = /* glsl */ `
+  ${ink}
+  varying vec2 coord;
+  uniform vec2 divisions;
+  void main() {
+    vec2 rail = coord * divisions;
+    vec2 cell = fract(rail + .5) - .5;
+    vec2 px = abs(cell) / max(fwidth(rail), vec2(.0001));
+    float horizontal = 1. - smoothstep(.05,.94,px.y);
+    float vertical = 1. - smoothstep(.0,.82,px.x);
+    float major = 1. - step(.5, mod(floor(rail.y+.5), 4.));
+    float pair = 1. - smoothstep(0., .9, abs(px.y - 4.));
+    float ticks = stroke(fract(rail.x * 8.)-.5, .065, .08) * (1.-smoothstep(1.,4.,px.y));
+    float joint = (1. - smoothstep(.2, 1., min(px.x,px.y))) * (1. - smoothstep(2., 4., max(px.x,px.y)));
+    float line = horizontal * mix(.093,.24,major) + vertical*.095 + .11*pair*major + .24*joint + .17*ticks;
+    float edge = abs(gl_FragCoord.x / bufferSize.x - .5);
+    float fade = smoothstep(.5 - margin,.5 - .4*margin,edge) * smoothstep(.15,.86,coord.x);
+    gl_FragColor = vec4(slate, line * fade * bank());
+  }
+`;
+
+// Raised quadratic rails. Extruding in projected pixels keeps their nibs
+// hairline thin at both ends of a curve and on different pixel densities.
+const fibreVertex = /* glsl */ `
+  uniform vec3 startPoint, endPoint, bow;
+  uniform vec2 viewport;
+  varying vec2 along;
+  void main() {
+    float t = uv.x;
+    vec3 p = mix(startPoint,endPoint,t) + bow*(4.*t*(1.-t));
+    vec3 tangent = endPoint - startPoint + bow*(4.-8.*t);
+    mat4 vp = projectionMatrix * modelViewMatrix;
+    vec4 clip = vp * vec4(p,1.);
+    vec4 slope = vp * vec4(tangent,0.);
+    vec2 dir = normalize((slope.xy * clip.w - clip.xy * slope.w) * viewport);
+    along = vec2(t,position.y*30.);
+    clip.xy += vec2(-dir.y,dir.x) * along.y * clip.w * 2. / viewport;
+    gl_Position = clip;
+  }
+`;
+const fibreFragment = /* glsl */ `
+  ${ink}
+  varying vec2 along;
+  uniform float span, phase;
+  void main() {
+    float y = abs(along.y);
+    float travel = (fract(time*.155+phase) - along.x)*span;
+    float trail = smoothstep(-1.,1.,travel) * (1.-smoothstep(.0,70.,travel));
+    float head = abs(travel)*.56+y;
+    float pulse = 1.-smoothstep(1.5,3.1,head);
+    float edge = 1.-smoothstep(.05,.96,y);
+    float copy = stroke(y - 6.*sin(3.14159 * along.x),.24,1.);
+    float glow = exp(-.012*(travel*travel + y*y));
+    float a = edge*(.50 + .46*trail) + .19*copy + .84*glow + pulse;
+    vec3 rgb = mix(slate, paper, min(1., glow*2. + .86*trail));
+    gl_FragColor = vec4(mix(rgb,graphite,pulse), min(1.,a)*bank());
+  }
+`;
+
+// A single instanced draw for prompt signs, lens registration and dust.
+const marksFragment = /* glsl */ `
+  ${ink}
+  varying vec2 coord;
+  varying float kind;
+  float bar(vec2 p, vec2 size, float px) {
+    return 1. - smoothstep(-px*.5,px*.5,max(abs(p.x)-size.x,abs(p.y)-size.y));
+  }
+  void main() {
+    vec2 p = coord*2.-1.;
+    float px = fwidth(p.x);
+    float a;
+    if (kind < .5) {
+      float nib = abs(abs(p.y) + (p.x+.13)*.88);
+      a = stroke(nib,.11,px)*step(-.75,p.x)*step(p.x,-.06);
+      a = max(a, bar(p-vec2(.45,-.49),vec2(.31,.085),px))*.73;
+    } else if (kind < 1.5) {
+      a = max(bar(p,vec2(.96,.048),px),bar(p,vec2(.048,.96),px));
+      a = (a + stroke(length(p)-.52, .032, px)*.64) * .55;
+    } else {
+      a = (1.-smoothstep(.18,.77,abs(p.x)+abs(p.y))) * (.34+.15*sin(time*1.5+kind));
+    }
+    gl_FragColor = vec4(graphite, a * bank());
+  }
+`;
+
+function makeField(camera: THREE.PerspectiveCamera) {
   const field = new THREE.Group();
-  const dark = { value: 0 };
+  const viewport = new THREE.Vector2();
+  const bufferSize = new THREE.Vector2();
   const time = { value: 0 };
-  const screen = { value: new THREE.Vector2() };
+  const margin = { value: 0 };
   const plane = new THREE.PlaneGeometry();
-  const extent = { value: 1 };
-  const portrait = { value: 0 };
-  const contentEdge = { value: -1 };
-  let turn = 1;
-  let drift = 0;
-
-  // The lines, engraved registration crosses and pin lights use pixel distances
-  // from the projected grid, so even the fine divisions stay quiet under motion.
-  const ground = new THREE.Mesh(
-    plane,
-    new THREE.ShaderMaterial({
-      uniforms: { dark, time, extent, portrait, contentEdge },
+  const resources = new Set<THREE.BufferGeometry | THREE.Material | THREE.Texture>([plane]);
+  const shader = (
+    fragmentShader: string,
+    uniforms: Record<string, THREE.IUniform>,
+    vertexShader = flatVertex,
+    defines: Record<string, number> = {},
+  ) => {
+    const material = new THREE.ShaderMaterial({
+      uniforms: { time, margin, bufferSize: { value: bufferSize }, ...uniforms },
+      defines,
+      vertexShader,
+      fragmentShader,
       transparent: true,
+      depthTest: false,
       depthWrite: false,
-      vertexShader: /* glsl */ `
-      uniform float extent;
-      varying vec2 cell, screenPos;
-      void main() {
-        cell = position.xy * extent;
-        gl_Position = projectionMatrix * modelViewMatrix * vec4(position, 1.);
-        screenPos = gl_Position.xy;
-      }`,
-      fragmentShader: /* glsl */ `
-      uniform float dark, time, portrait, contentEdge;
-      varying vec2 cell, screenPos;
-      void main() {
-        vec2 stepSize = fwidth(cell);
-        vec2 offset = fract(cell + .5) - .5;
-        vec2 px = abs(offset) / stepSize;
-        float edge = smoothstep(.32, 1.08, length(screenPos * vec2(1. - portrait * .28, .9)));
-        edge *= mix(.19, 1., smoothstep(-.06,.05,abs(screenPos.x) - contentEdge));
-        float axis = min(px.x, px.y);
-        float line = 1. - smoothstep(.0, .72, axis);
-        float tick = (1. - smoothstep(.1, 1.05, axis)) * (1. - smoothstep(2., 3.4, max(px.x, px.y)));
-        float pin = length(offset / stepSize);
-        vec2 index = floor(cell + .5);
-        float seed = fract(dot(index, vec2(.31831, .75488)));
-        float light = step(.92, seed) * (.68 + .32 * sin(time * 1.24 + dot(index, vec2(.9, .42))));
-        float mark = .15 * tick + .24 * (1. - smoothstep(.15, 1.4, pin));
-        float sparkle = light * (.84 * (1. - smoothstep(.5, 2.4, pin)) + .28 * exp(-.032 * pin * pin));
-        float density = (.115 * line + mark + sparkle) * (.06 + .94 * edge);
-        vec3 ink = mix(vec3(.34, .41, .48), vec3(.61, .74, .83), dark);
-        // Grazing pools of light drift diagonally across the two outer banks.
-        vec2 window = abs(screenPos) - vec2(.83, .48 + .15 * sin(time * .18));
-        float bank = exp(-4. * dot(window, window)) * (.6 - .38 * screenPos.x * screenPos.y);
-        float haze = bank * mix(.17, .22, dark);
-        vec3 air = mix(vec3(.61,.71,.79), vec3(.35,.47,.60), dark);
-        float markAlpha = min(1., density * mix(.90,.76,dark));
-        float alpha = haze + markAlpha * (1. - haze);
-        gl_FragColor = vec4(mix(air,ink,markAlpha/max(alpha,.001)), alpha);
-      }`,
-    }),
-  );
-  ground.renderOrder = -3;
-  field.add(ground);
-
-  // A contact shadow and a fine measuring dial directly below each machine.
-  const dial = new THREE.ShaderMaterial({
-    uniforms: { dark },
-    transparent: true,
-    depthWrite: false,
-    vertexShader: /* glsl */ `
-      varying vec2 xy;
-      void main() {
-        xy = position.xy * 4.;
-        gl_Position = projectionMatrix * modelViewMatrix * vec4(position, 1.);
-      }`,
-    fragmentShader: /* glsl */ `
-      uniform float dark;
-      varying vec2 xy;
-      void main() {
-        float r = length(xy);
-        float pixel = max(.001, fwidth(r));
-        float circle = 1. - smoothstep(.0, pixel, abs(r - 1.15));
-        float angle = atan(xy.y, xy.x);
-        float ticks = smoothstep(.94, 1., cos(angle * 64.)) * (1. - smoothstep(.02, .025 + pixel, abs(r - 1.23)));
-        float pad = max(abs(xy.x), abs(xy.y));
-        float corners = smoothstep(.52, .54, min(abs(xy.x), abs(xy.y))) * (1. - smoothstep(.0, pixel, abs(pad - .74)));
-        float shadow = exp(-2.8 * r * r) * mix(.21, .86, dark);
-        float stroke = circle * .24 + ticks * .38 + corners * .7;
-        vec3 ink = mix(vec3(.25,.34,.42), vec3(.71,.85,.96), dark);
-        gl_FragColor = vec4(mix(vec3(.04,.07,.1), ink, smoothstep(.0,.22,stroke)), shadow + stroke);
-      }`,
+    });
+    resources.add(material);
+    return material;
+  };
+  const divisions = new THREE.Vector2();
+  const elevation = shader(elevationFragment, { divisions: { value: divisions } });
+  elevation.side = THREE.DoubleSide;
+  elevation.forceSinglePass = true;
+  const walls = [-1, 1].map((side) => {
+    const wall = new THREE.Mesh(plane, elevation);
+    wall.rotation.y = -Math.PI / 2;
+    wall.renderOrder = -3;
+    field.add(wall);
+    return { side, wall };
+  });
+  const panels = PANELS.map((spec) => {
+    const group = new THREE.Group();
+    group.name = spec.name;
+    const drawing = printPlate(spec);
+    resources.add(drawing);
+    const focus = { value: 0 };
+    const uniforms = {
+      drawing: { value: drawing },
+      plate: { value: new THREE.Vector2(PLATE_WIDTH, spec.height) },
+      focus,
+    };
+    const mode = { [spec.name.toUpperCase()]: 1 };
+    const back = new THREE.Mesh(plane, shader(plateFragment, uniforms, flatVertex, { ...mode, BACK: 1 }));
+    back.position.set(-spec.side * 0.006, -0.047, -0.052);
+    back.renderOrder = -1;
+    const face = new THREE.Mesh(plane, shader(plateFragment, uniforms, flatVertex, mode));
+    group.add(back, face);
+    field.add(group);
+    return { group, spec, focus };
   });
 
-  // Brushed ceramic caps over smoked metal blades. Edge reflections track the
-  // camera without loading an environment texture or a separate lighting pass.
-  function finish(part: "BLADE" | "CAP" | "DISPLAY" | "KEYBOARD") {
-    return new THREE.ShaderMaterial({
-      defines: { [part]: 1 },
-      uniforms: { dark, time },
-      vertexShader: /* glsl */ `
-        varying vec3 normalView, local, face;
-        void main() {
-          normalView = normalMatrix * normal;
-          local = position;
-          face = normal;
-          gl_Position = projectionMatrix * modelViewMatrix * vec4(position, 1.);
-        }`,
-      fragmentShader: /* glsl */ `
-        varying vec3 normalView, local, face;
-        uniform float dark, time;
-        float segment(vec2 p, vec2 a, vec2 b) {
-          vec2 ab = b - a;
-          return length(p - a - ab * clamp(dot(p-a, ab) / dot(ab, ab), 0., 1.));
-        }
-        void main() {
-          vec3 n = normalize(normalView);
-          vec3 ray = reflect(vec3(0., 0., -1.), n);
-          float bevel = pow(1. - clamp(n.z, 0., 1.), 3.);
-          float strip = 1. - smoothstep(.03, .38, abs(ray.x + .35 * ray.y - local.x * .55));
-          float key = .37 + .36 * n.y - .23 * n.x + .16 * local.y - .14 * local.x;
-          float silver = mix(.61 + .35 * key, .055 + .31 * key, dark);
-          float core = mix(.22 + .33 * key, .035 + .13 * key, dark);
-          #ifdef BLADE
-            float value = core + strip * .075 + bevel * .42;
-          #else
-            float value = silver + strip * .1 + bevel * .42;
-          #endif
-          vec3 color = vec3(value) * vec3(.975, 1., 1.035);
-          #ifdef BLADE
-            float slot = 1. - smoothstep(.1,.37,abs(fract(local.x * 16. + .5) - .5));
-            if (face.y < -.98 && abs(local.x) < .36 && abs(local.z) < .045) color *= 1. - slot * .45;
-            float led = length(vec2(local.y + .28, local.z));
-            if (face.x > .98) color += vec3(.54,.86,1.) * (.80 + .2 * sin(time * 2.)) * (1. - smoothstep(.01,.029,led));
-          #endif
-          float pixel = fwidth(local.y);
-          if (face.z > .99) {
-            vec2 p = local.xy;
-          #ifdef CAP
-            float chevron = segment(vec2(p.x, abs(p.y)), vec2(-.18,.105), vec2(-.06,0.));
-            float cursor = segment(p, vec2(.012,-.109), vec2(.166,-.109));
-            float stamp = 1. - smoothstep(.016,.016 + pixel,min(chevron,cursor));
-            color = mix(color, mix(vec3(.31,.35,.39), vec3(.83,.90,.96), dark), stamp);
-          #endif
-          #ifdef KEYBOARD
-            vec2 keys = abs(fract((p + vec2(.42,.05)) * vec2(15.5,11.)) - .5);
-            if (abs(p.x) < .42 && p.y > -.05 && p.y < .401) color *= .32 + .55 * smoothstep(.29,.46,max(keys.x,keys.y));
-            if (abs(p.x) < .15 && abs(p.y + .263) < .126) color *= .84;
-          #endif
-          #ifdef DISPLAY
-            if (max(abs(p.x), abs(p.y)) < .462) {
-              color = vec3(.068,.082,.1) + .11 * value + .06 * p.y;
-              float row = (.25 - p.y) * 9.;
-              float len = .035 + .27 * sin(2. + floor(row + .5) * 2.4);
-              if (p.x > -.35 && p.x < len && row > -.45 && row < 4.45) {
-                float bar = 1. - smoothstep(.07, .07 + pixel * 9., abs(fract(row+.5)-.5));
-                color += bar * (row < .5 ? vec3(.44,.76,.94) : vec3(.46));
-              }
-              if (abs(p.y + .384) < .009 && abs(p.x) < .15) color += .42;
-            }
-          #endif
-          }
-          gl_FragColor = vec4(color, 1.);
-        }`,
-    });
-  }
-  const ceramic = finish("CAP"),
-    graphite = finish("BLADE"),
-    display = finish("DISPLAY");
-  const blade = new RoundedBoxGeometry(1, 1, 0.18, 2, 0.035);
-  const lid = new RoundedBoxGeometry(1, 1, 0.09, 2, 0.03);
-  function machine(x: number, y: number, size: number, body: THREE.Group) {
-    const base = new THREE.Group();
-    field.add(base);
-    const gauge = new THREE.Mesh(plane, dial);
-    gauge.scale.setScalar(4);
-    gauge.renderOrder = -2;
-    base.add(gauge);
-    base.add(body);
-    return { x, y, size, base, body };
-  }
-  function server(count: number) {
-    const body = new THREE.Group();
-    for (let i = 0; i < count; i++) {
-      const part = new THREE.Mesh(blade, graphite);
-      part.position.z = i * 0.24;
-      body.add(part);
-    }
-    const top = new THREE.Mesh(lid, ceramic);
-    top.position.z = count * 0.24 - 0.055;
-    body.add(top);
-    return body;
-  }
-  function viewer(kind: "phone" | "laptop") {
-    const body = new THREE.Group();
-    const panel = new THREE.Mesh(lid, display);
-    body.add(panel);
-    if (kind === "phone") {
-      body.rotation.z = 1.29;
-      panel.scale.set(0.74, 1.43, 0.94);
-      panel.rotation.x = 1.24;
-      panel.position.z = 0.58;
-    } else {
-      const deck = new THREE.Mesh(lid, finish("KEYBOARD"));
-      deck.scale.set(1.5, 0.94, 0.72);
-      body.add(deck);
-      body.rotation.z = 0.18;
-      panel.scale.set(1.5, 0.95, 0.52);
-      panel.rotation.x = 1.32;
-      panel.position.set(0, 0.57, 0.49);
-    }
-    return body;
-  }
-  const machines = [
-    machine(0.115, 0.41, 1.13, server(2)),
-    machine(0.865, 0.344, 0.83, viewer("laptop")),
-    machine(0.815, 0.849, 1.26, server(3)),
-    machine(0.174, 0.89, 0.71, viewer("phone")),
-  ];
-
-  // A ribbon follows a raised cable. Extrude across its projected tangent in
-  // CSS pixels, keeping the hairline and travelling light the same width at any DPR.
-  const ribbon = new THREE.PlaneGeometry(1, 1, 96, 1);
-  const links: { bend: THREE.Vector3; sideways: number; lift: number }[] = [];
-  function connect(from: number, to: number, sideways: number, lift: number) {
-    const a = machines[from].base.position,
-      b = machines[to].base.position;
-    const bend = new THREE.Vector3();
-    const phase = { value: links.length * 0.382 };
-    links.push({ bend, sideways, lift });
-    const fibre = new THREE.Mesh(
-      ribbon,
-      new THREE.ShaderMaterial({
-        uniforms: {
-          a: { value: a },
-          b: { value: b },
-          bend: { value: bend },
-          screen,
-          dark,
-          time,
-          phase,
-          portrait,
-          contentEdge,
+  const strip = new THREE.PlaneGeometry(1, 1, 96, 1);
+  resources.add(strip);
+  const links = panels.map(({ group }, i) => {
+    const next = panels[(i + 1) % panels.length].group;
+    const bow = new THREE.Vector3();
+    const span = { value: 1 };
+    const mesh = new THREE.Mesh(
+      strip,
+      shader(
+        fibreFragment,
+        {
+          startPoint: { value: group.position },
+          endPoint: { value: next.position },
+          bow: { value: bow },
+          span,
+          viewport: { value: viewport },
+          phase: { value: i * 0.38 },
         },
-        transparent: true,
-        depthWrite: false,
-        vertexShader: /* glsl */ `
-        uniform vec3 a, b, bend;
-        uniform vec2 screen;
-        varying vec2 along, screenPos;
-        varying float span;
-        void main() {
-          float t = uv.x;
-          mat4 vp = projectionMatrix * modelViewMatrix;
-          vec3 p = mix(a, b, t) + bend * (4. * t * (1. - t));
-          vec3 tangent = b - a + bend * (4. - 8. * t);
-          vec2 direction = normalize((vp * vec4(tangent, 0.)).xy * screen);
-          along = vec2(t, position.y * 42.);
-          span = length((vp * vec4(b - a, 0.)).xy * screen) * .5;
-          gl_Position = vp * vec4(p, 1.);
-          gl_Position.xy += vec2(-direction.y, direction.x) * along.y * 2. / screen;
-          screenPos = gl_Position.xy;
-        }`,
-        fragmentShader: /* glsl */ `
-        uniform float dark, time, phase, portrait, contentEdge;
-        varying vec2 along, screenPos;
-        varying float span;
-        void main() {
-          float t = along.x, y = abs(along.y);
-          float distanceToPulse = (fract(time * .14 + phase) - t) * span;
-          float taper = sin(t * 3.141593);
-          float edges = smoothstep(.26, .94, length(screenPos * vec2(1. - portrait * .58, 1.)));
-          float margin = smoothstep(-.02,.05,abs(screenPos.x) - contentEdge);
-          edges *= mix(.10, 1., max(margin, smoothstep(.64, 1., screenPos.y)));
-          float filament = 1. - smoothstep(.02, .94, y);
-          float strands = 1. - smoothstep(0., .78, abs(y - 14. * taper));
-          float trail = smoothstep(-2., 1., distanceToPulse) * (1. - smoothstep(0., min(96.,span * .18), distanceToPulse));
-          float head = length(vec2(distanceToPulse * .72, y));
-          float spark = 1. - smoothstep(.9, 2.4, head);
-          float halo = exp(-.014 * head * head) + trail * exp(-.06 * y * y) * .6;
-          float alpha = (.46 + .54 * trail) * filament + .18 * strands * taper + spark + .37 * halo;
-          vec3 wire = mix(vec3(.32,.39,.46), vec3(.64,.76,.85), dark);
-          vec3 glow = mix(vec3(.09,.45,.62), vec3(.77,.94,1.), dark);
-          gl_FragColor = vec4(mix(wire, glow, min(1.,spark + halo + trail)), min(1.,alpha) * (.12 + .88 * edges));
-        }`,
-      }),
+        fibreVertex,
+      ),
     );
-    fibre.renderOrder = -1;
-    field.add(fibre);
-  }
-  connect(0, 1, -0.04, 0.24);
-  connect(1, 2, 0.085, 0.07);
-  connect(2, 3, 0.05, 0.105);
-  connect(3, 0, -0.106, 0.05);
+    mesh.renderOrder = -2;
+    mesh.frustumCulled = false; // Vertices follow the actual panels in the shader.
+    field.add(mesh);
+    return { bow, span };
+  });
 
-  // Unproject viewport anchors onto the neutral drafting plane. Only a resize
-  // changes the layout. Pointer and scroll move the whole physical assembly.
-  function floor(p: THREE.Vector3, x: number, y: number) {
-    const depth = y / Math.cos(PITCH);
-    p.set((x - depth) * Math.SQRT1_2, (x + depth) * Math.SQRT1_2, 0);
-  }
+  const marks = [
+    // Horizontal position within the gutter, viewport row, width and glyph.
+    [-0.52, 0.49, 31, 0],
+    [0.43, 0.575, 26, 0],
+    [-0.29, 0.105, 20, 1],
+    [-0.76, 0.91, 16, 1],
+    [0.7, 0.89, 22, 1],
+    [0.39, 0.166, 18, 1],
+    ...Array.from({ length: 32 }, (_, i) => [
+      (i % 2 ? 1 : -1) * (0.05 + 0.86 * ((i * 0.618) % 1)),
+      (i * 0.413) % 1,
+      4 + (i % 5),
+      i + 2,
+    ]),
+  ];
+  const points = plane.clone();
+  points.setAttribute(
+    "glyph",
+    new THREE.InstancedBufferAttribute(new Float32Array(marks.map(([, , , glyph]) => glyph)), 1),
+  );
+  resources.add(points);
+  const stamps = new THREE.InstancedMesh(
+    points,
+    shader(
+      marksFragment,
+      {},
+      /* glsl */ `
+    uniform float time;
+    attribute float glyph;
+    varying vec2 coord;
+    varying float kind;
+    void main(){
+      kind = glyph;
+      coord = uv;
+      vec4 p = instanceMatrix * vec4(position,1.);
+      p.y += 3. * sin(time*.54+float(gl_InstanceID)*2.);
+      gl_Position = projectionMatrix * modelViewMatrix * p;
+    }
+  `,
+    ),
+    marks.length,
+  );
+  stamps.renderOrder = 1;
+  stamps.frustumCulled = false;
+  field.add(stamps);
+
+  let focal = 1,
+    gutter = 0,
+    plateWidth = 0,
+    rightWidth = 0,
+    orbitRow = 0;
   return {
     field,
-    dark,
-    layout(camera: THREE.OrthographicCamera, width: number, height: number, margin: number) {
-      screen.value.set(width, height);
-      const tall = THREE.MathUtils.smoothstep(height / width, 0.8, 1.6);
-      portrait.value = tall;
-      const unit = Math.min(width / (14 - 2 * tall), height / 9);
-      const w = width / unit,
-        h = height / unit;
-      // Fit each silhouette inside the free space beside the reading column.
-      // The widest projected plate takes about 1.8 units. Reserve the rest of
-      // the gutter for the extra travel from camera rotation and translation.
-      const gutter = margin / unit;
-      contentEdge.value = 1 - (2 * margin) / width;
-      turn = Math.min(1 - 0.75 * tall, (0.67 * width) / height, (2.15 * height) / width, (0.64 * gutter) / h);
-      drift = Math.min(0.16, 0.055 * gutter);
-      const radius = Math.hypot(w, h) / Math.cos(PITCH);
-      camera.left = -w / 2;
-      camera.right = w / 2;
-      camera.bottom = -h / 2;
-      camera.top = h / 2;
-      camera.position.z = radius;
-      camera.far = 2 * radius;
-      camera.updateProjectionMatrix();
-      ground.scale.setScalar(radius * 1.5);
-      extent.value = ground.scale.x * (1 - 0.39 * tall);
-      for (const { x, y, size, base } of machines) {
-        const column = (x - 0.5) * (1 - 0.08 * tall) * w;
-        const anchor = Math.sign(column) * Math.max(Math.abs(column), (w - gutter) / 2);
-        const row = y < 0.5 ? y * (1 - 0.38 * tall) : y;
-        base.scale.setScalar(Math.min(size, 0.39 * gutter));
-        floor(base.position, anchor, (0.5 - row) * h);
-      }
-      for (const { bend, sideways, lift } of links) {
-        floor(bend, THREE.MathUtils.clamp(sideways * w, -0.28 * gutter, 0.28 * gutter), 0);
-        bend.z = (lift * h * (1 - 0.52 * tall)) / Math.sin(PITCH);
-      }
+    bufferSize,
+    releaseBindings() {
+      stamps.dispose();
+      for (const resource of resources) resource.dispose();
     },
-    pose(t: number, x: number, y: number, depth: number) {
+    layout(width: number, height: number, space: number, badgeBottom = 0) {
+      viewport.set(width, height);
+      gutter = space;
+      margin.value = gutter / width;
+      // One world unit at z=0 is exactly one CSS pixel. Keep a comfortable
+      // horizontal field of view on extremely wide and extremely tall screens.
+      focal = Math.max(0.89 * width, 1.06 * height);
+      camera.near = focal * 0.12;
+      camera.far = focal * 4;
+      divisions.set(28, Math.max(18, Math.round(height / 19)));
+      for (const { side, wall } of walls) {
+        wall.position.set(side * width * 0.53, 0, -1.04 * focal);
+        wall.scale.set(2.52 * focal, height * 3.5, 1);
+      }
+      // Keep the outer 14% on either side free for the tilted extra edge and
+      // eye travel. Height limits preserve the space between the two prints.
+      plateWidth = Math.min(0.72 * gutter, height * 0.216, 244);
+      // A status badge on the hero can project out of the column into the
+      // right bank. Allow for its lower edge plus half the dial and eye travel.
+      const top = Math.min(height * 0.49, badgeBottom);
+      rightWidth = Math.min(plateWidth, (height - top) * 0.3);
+      orbitRow = Math.max(PANELS[1].row, (top + rightWidth * 0.58) / height + 0.047);
+      for (const [i, { bow, span }] of links.entries()) {
+        const wall = i % 2 === 1;
+        const direction = i < 2 ? 1 : -1;
+        bow.set(
+          wall ? direction * 0.052 * gutter : 0,
+          wall ? 0 : direction * 0.13 * height,
+          wall ? 0.024 * focal : -0.16 * focal,
+        );
+        span.value = wall ? 0.44 * height : width - gutter;
+      }
+      const matrix = new THREE.Matrix4();
+      const scale = 1 - FOREGROUND;
+      for (const [i, [x, row, size]] of marks.entries()) {
+        const pixels = Math.min(size, gutter * 0.31) * scale;
+        matrix.makeScale(pixels, pixels, 1);
+        matrix.setPosition(
+          ((Math.sign(x) * width) / 2 - x * gutter) * scale,
+          (0.5 - row) * height * scale,
+          FOREGROUND * focal,
+        );
+        stamps.setMatrixAt(i, matrix);
+      }
+      stamps.instanceMatrix.needsUpdate = true;
+    },
+    pose(t: number, x: number, y: number, depth: number, act: number, dt: number) {
       time.value = t;
-      const yaw = (x * 0.032 + depth * 0.082) * turn;
-      field.rotation.set(-PITCH + y * 0.025 + depth * 0.06, x * 0.028 * turn, BEARING + yaw);
-      field.position.y = -y * 0.1 + depth * 0.35;
-      field.position.x = -x * drift;
-      for (const [i, { body }] of machines.entries()) body.position.z = 0.29 + 0.07 * Math.sin(0.68 * t + i * 1.7);
+      const { x: width, y: height } = viewport;
+      // Off-axis projection through a stationary window. Moving the eye by e
+      // shifts a point at z by -e*z/(distance-z). The printed page stays put.
+      const eye = camera.position;
+      const breathing = Math.sin(0.39 * t);
+      const distance = focal * (1.04 - 0.08 * depth + 0.007 * breathing);
+      eye.set(
+        Math.min(0.28 * gutter, 0.072 * width) * (x + 0.08 * Math.sin(0.31 * t)),
+        height * (0.105 * y + 0.175 * (0.34 - depth) + 0.012 * breathing),
+        distance,
+      );
+      camera.fov = THREE.MathUtils.radToDeg(2 * Math.atan((0.5 * height) / distance));
+      camera.setViewOffset(width, height, -eye.x, eye.y, width, height);
+      stamps.scale.x = (1 - (FOREGROUND * focal) / distance) / (1 - FOREGROUND);
+      for (const [i, { group, spec, focus }] of panels.entries()) {
+        focus.value = THREE.MathUtils.damp(focus.value, Number(act === i), DAMPING, dt);
+        const wave = Math.sin(t * 0.54 + i * 1.83);
+        const z = focal * (spec.depth + 0.046 * focus.value + 0.006 * wave);
+        // Anchor the neutral projection to the live column as the eye travels
+        // in Z. Do not cancel its lateral perspective shift or scale change.
+        const anchor = spec.side * (width - gutter) * 0.5;
+        const row = spec.name === "orbit" ? orbitRow : spec.row;
+        group.position.set(anchor * (1 - z / distance), height * (0.5 - row + 0.009 * wave) * (1 - spec.depth), z);
+        group.rotation.set(0.13 + 0.04 * y + 0.028 * wave, spec.side * 0.27 + 0.08 * x, spec.tilt + 0.018 * wave);
+        const size = (spec.side === 1 ? rightWidth : plateWidth) * (1 - spec.depth);
+        group.scale.set(size, (size * spec.height) / PLATE_WIDTH, size);
+      }
     },
   };
 }
@@ -376,29 +572,25 @@ function mount(host: HTMLElement) {
     return;
   }
   const scene = new THREE.Scene();
-  const camera = new THREE.OrthographicCamera();
-  const view = makeField();
+  const camera = new THREE.PerspectiveCamera();
+  let view: ReturnType<typeof makeField>;
+  try {
+    view = makeField(camera);
+  } catch {
+    // Some privacy policies allow WebGL but block the 2D drawings.
+    renderer.dispose();
+    renderer.forceContextLoss();
+    return;
+  }
   scene.add(view.field);
   host.appendChild(canvas);
-
-  // Share each mesh resource within a context generation. Release the old
-  // bindings while the context is lost, before the renderer uploads them again.
-  const resources = new Set<THREE.BufferGeometry | THREE.Material>();
-  scene.traverse((object) => {
-    if (object instanceof THREE.Mesh) {
-      resources.add(object.geometry);
-      resources.add(object.material);
-    }
-  });
-  function releaseBindings() {
-    for (const resource of resources) resource.dispose();
-  }
 
   // Keep layout reads out of pointer, scroll and render callbacks. Z is the
   // fraction of the document traversed, independent of its language or height.
   const target = new THREE.Vector3(),
     position = new THREE.Vector3();
   const wrap = document.querySelector<HTMLElement>("main .wrap");
+  const badge = document.querySelector<HTMLElement>("#stage .h3d-float.is-right");
   let width = 0,
     height = 0,
     range = 0;
@@ -406,6 +598,11 @@ function mount(host: HTMLElement) {
     last = 0,
     seconds = 0;
   let disposed = false;
+  let act = -1;
+  function chapter() {
+    const value = document.documentElement.dataset.scrollyAct;
+    act = value ? Number(value) : -1;
+  }
   function draw(now: number) {
     raf = 0;
     if (disposed || document.hidden || !width || !height || renderer.getContext().isContextLost()) return;
@@ -416,7 +613,7 @@ function mount(host: HTMLElement) {
       const dt = Math.min(MAX_STEP, elapsed / 1000);
       seconds += dt;
       position.lerp(target, 1 - Math.exp(-DAMPING * dt));
-      view.pose(seconds, position.x, position.y, position.z);
+      view.pose(seconds, position.x, position.y, position.z, act, dt);
       renderer.render(scene, camera);
       if (!canvas.classList.contains("is-ready")) canvas.classList.add("is-ready");
     }
@@ -445,7 +642,7 @@ function mount(host: HTMLElement) {
       if (canvas.width !== Math.floor(width * dpr) || canvas.height !== Math.floor(height * dpr)) {
         renderer.setDrawingBufferSize(width, height, dpr);
       }
-      let margin = width;
+      let margin = width * 0.18;
       if (wrap?.clientWidth) {
         const box = wrap.getBoundingClientRect();
         const style = getComputedStyle(wrap);
@@ -454,12 +651,11 @@ function mount(host: HTMLElement) {
         // A full-bleed container gives no column to frame. Keep the free layout.
         if (left > 0 && right > 0) margin = Math.min(left, right);
       }
-      view.layout(camera, width, height, margin);
+      renderer.getDrawingBufferSize(view.bufferSize);
+      const bounds = badge?.getBoundingClientRect();
+      const badgeBottom = bounds && bounds.right > width - margin ? bounds.bottom + window.scrollY : 0;
+      view.layout(width, height, margin, badgeBottom);
     }
-    refresh();
-  }
-  function theme() {
-    view.dark.value = Number(document.documentElement.dataset.theme === "dark");
     refresh();
   }
   const events = new AbortController();
@@ -487,21 +683,22 @@ function mount(host: HTMLElement) {
       event.preventDefault();
       cancelAnimationFrame(raf);
       canvas.classList.remove("is-ready");
-      releaseBindings();
+      view.releaseBindings();
     },
     { signal },
   );
   canvas.addEventListener("webglcontextrestored", resize, { signal });
   const dimensions = new ResizeObserver((entries) => {
-    if (entries.some((entry) => entry.target === canvas || entry.target === wrap)) resize();
+    if (entries.some((entry) => entry.target === canvas || entry.target === wrap || entry.target === badge)) resize();
     else measureScroll();
   });
-  const appearance = new MutationObserver(theme);
+  const chapters = new MutationObserver(chapter);
   dimensions.observe(canvas);
   dimensions.observe(document.body);
   if (wrap) dimensions.observe(wrap);
-  appearance.observe(document.documentElement, { attributes: true, attributeFilter: ["data-theme"] });
-  theme();
+  if (badge) dimensions.observe(badge);
+  chapters.observe(document.documentElement, { attributes: true, attributeFilter: ["data-scrolly-act"] });
+  chapter();
   resize();
   position.copy(target);
   return () => {
@@ -509,15 +706,15 @@ function mount(host: HTMLElement) {
     cancelAnimationFrame(raf);
     events.abort();
     dimensions.disconnect();
-    appearance.disconnect();
-    releaseBindings();
+    chapters.disconnect();
+    view.releaseBindings();
     renderer.dispose();
     if (!renderer.getContext().isContextLost()) renderer.forceContextLoss();
     canvas.remove();
   };
 }
 
-// The page's static gradient remains available during context loss, on devices
+// The page's static paper backdrop remains available during context loss, on devices
 // without WebGL and whenever reduced motion is enabled, even after first paint.
 const mounts = new WeakMap<HTMLElement, () => void>();
 export function startHero3D(host: HTMLElement): () => void {

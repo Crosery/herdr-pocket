@@ -41,25 +41,12 @@ if (!reducedMotion() && finePointer()) {
   });
 }
 
-// ---- instant, stutter-free theme + language switches
+// ---- lock site to pure Japanese manga paper light theme + instant language switch
 const root = document.documentElement;
-const themeMeta = () => document.querySelectorAll<HTMLMetaElement>('meta[name="theme-color"]');
-const setTheme = (next: "light" | "dark") => {
-  root.dataset.theme = next;
-  try {
-    localStorage.setItem("hp-theme", next);
-  } catch {}
-  themeMeta().forEach((m) => (m.content = next === "dark" ? "#090A0D" : "#F6F5F1"));
-};
-
-$("#theme-toggle")?.addEventListener("click", () => {
-  const next = root.dataset.theme === "dark" ? "light" : "dark";
-  if (document.startViewTransition && finePointer() && !reducedMotion()) {
-    document.startViewTransition(() => setTheme(next));
-  } else {
-    setTheme(next);
-  }
-});
+root.dataset.theme = "light";
+try {
+  localStorage.removeItem("hp-theme");
+} catch {}
 
 $("#lang-toggle")?.addEventListener("click", () => setLang(getLang() === "zh" ? "en" : "zh"));
 
