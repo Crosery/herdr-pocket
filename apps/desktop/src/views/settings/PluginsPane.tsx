@@ -908,12 +908,17 @@ export function PluginsPane({ embedded = false, initialTab = "all" }: { embedded
   useEffect(() => {
     if (!activeDetail) return;
     const onKeyDown = (e: KeyboardEvent) => {
-      if (e.key === "Escape") {
-        e.stopPropagation();
-        e.preventDefault();
-        setCuModalOpen(false);
-        setCliModalOpen(false);
-      }
+      if (e.key !== "Escape" || e.defaultPrevented) return;
+      const hasOpenNestedPopup = Boolean(
+        document.querySelector(
+          '[role="listbox"], [role="menu"][data-state="open"], [data-radix-popper-content-wrapper], [aria-expanded="true"][aria-haspopup="listbox"]',
+        ),
+      );
+      if (hasOpenNestedPopup) return;
+      e.stopPropagation();
+      e.preventDefault();
+      setCuModalOpen(false);
+      setCliModalOpen(false);
     };
     window.addEventListener("keydown", onKeyDown, true);
     return () => window.removeEventListener("keydown", onKeyDown, true);
