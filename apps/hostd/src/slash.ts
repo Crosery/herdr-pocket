@@ -10,6 +10,7 @@ const MAX_FRONTMATTER_READ_BYTES = 4096;
 const SAFE_HARNESS_DIR_RE = /^[a-z0-9][a-z0-9_-]{0,63}$/;
 const cache = new Map<string, { at: number; commands: SlashCommandItem[] }>();
 const inflight = new Map<string, Promise<SlashCommandItem[]>>();
+const directoryScans = new Map<string, Promise<SlashCommandItem[]>>();
 
 async function readTextPrefix(filePath: string, maxBytes = MAX_FRONTMATTER_READ_BYTES): Promise<string> {
   try {
@@ -119,23 +120,33 @@ async function walkSkillFolders(
   } catch {
     return out;
   }
-  for (const d of dirents) {
-    if (out.length >= limit) break;
-    if (!d.isDirectory() && !d.isSymbolicLink()) continue;
-    if (d.name.startsWith(".")) continue;
-    const sub = join(dir, d.name);
-    const directSkill = join(sub, "SKILL.md");
-    const skillStat = await stat(directSkill).catch(() => null);
-    if (skillStat?.isFile()) {
-      out.push({ name: d.name, skillFile: directSkill });
-      continue;
-    }
-    if (depth < maxDepth) {
-      const nested = await walkSkillFolders(sub, depth + 1, maxDepth, limit - out.length);
-      out.push(...nested);
+  // Probe siblings together, then descend in directory order so nested bundles
+  // keep their precedence and we stop scheduling work at the existing limit.
+  for (let i = 0; i < dirents.length && out.length < limit; i += FS_READ_WIDTH) {
+    const batch = dirents.slice(i, i + FS_READ_WIDTH)
+      .filter(d => !d.name.startsWith(".") && (d.isDirectory() || d.isSymbolicLink()));
+    const probes = await Promise.all(batch.map(async ({ name }) => {
+      const sub = join(dir, name), skillFile = join(sub, "SKILL.md");
+      const st = await stat(skillFile).catch(() => null);
+      return { name, sub, skillFile, direct: st?.isFile() };
+    }));
+    for (const { name, sub, skillFile, direct } of probes) {
+      if (out.length >= limit) break;
+      if (direct) out.push({ name, skillFile });
+      else if (depth < maxDepth) out.push(...await walkSkillFolders(sub, depth + 1, maxDepth, limit - out.length));
     }
   }
   return out;
+}
+
+/** Concurrent workspaces share only the matching directory read. Each still merges its own overrides. */
+function sharedScan(spec: ScanDirSpec): Promise<SlashCommandItem[]> {
+  const key = JSON.stringify([spec.dir, spec.mode, spec.source, spec.category, spec.prefix]);
+  const pending = directoryScans.get(key);
+  if (pending) return pending;
+  const task = scanSpec(spec).finally(() => directoryScans.delete(key));
+  directoryScans.set(key, task);
+  return task;
 }
 
 async function scanSpec(spec: ScanDirSpec): Promise<SlashCommandItem[]> {
@@ -363,7 +374,7 @@ export async function scanAgentSlashCommands(harness: string, cwd?: string, home
       addHome(".agents/skills", "skill-folder", "skill");
     }
 
-    const results = await boundedMap(specs, FS_READ_WIDTH, scanSpec);
+    const results = await boundedMap(specs, FS_READ_WIDTH, sharedScan);
     const merged: SlashCommandItem[] = [];
     const seen = new Set<string>();
     for (const list of results) {
@@ -371,7 +382,7 @@ export async function scanAgentSlashCommands(harness: string, cwd?: string, home
         const k = cmd.name.toLowerCase();
         if (seen.has(k)) continue;
         seen.add(k);
-        merged.push(cmd);
+        merged.push({ ...cmd });
       }
     }
     const ts = Date.now();

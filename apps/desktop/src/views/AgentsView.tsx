@@ -3177,30 +3177,31 @@ export const AgentDetailPanel = memo(function AgentDetailPanel({
         if (verdict.action === "discard") return;
         latestOwner = verdict.nextOwner;
         curCursor = verdict.olderCursor ?? null;
+        eventsOwnerRef.current = latestOwner;
+        setHasLoadedOlder(true);
         if (res.events.length > 0) {
           accumulated = accumulated.length
             ? mergeConvEvents(accumulated, res.events, { maxEvents: Math.max(4000, accumulated.length + res.events.length) })
             : res.events;
+          // Flush each page incrementally so dense autoFill bursts eliminate bottom white space
+          // as soon as page 1 arrives instead of blocking behind up to 4 sequential RPCs.
+          const pageEvents = res.events;
+          const committedSessionKey = latestOwner.sessionKey;
+          setEventsState((prev) => {
+            const base = prev.sessionKey === committedSessionKey ? prev.events : [];
+            return {
+              sessionKey: committedSessionKey,
+              events: mergeConvEvents(base, pageEvents, { maxEvents: Math.max(4000, base.length + pageEvents.length) }),
+            };
+          });
         }
+        setOlderCursor(curCursor);
         // Stop on the first page for normal conversations; only burst extra pages inside autoFill
         // when an ultra-dense tool streak folds 300 raw events into < 10 compact rows.
         if (!isAutoFill || !curCursor || foldConvEvents(accumulated, chatDisplayMode).length >= 10) {
           break;
         }
       }
-
-      eventsOwnerRef.current = latestOwner;
-      setHasLoadedOlder(true);
-      if (accumulated.length > 0) {
-        setEventsState((prev) => {
-          const base = prev.sessionKey === latestOwner.sessionKey ? prev.events : [];
-          return {
-            sessionKey: latestOwner.sessionKey,
-            events: mergeConvEvents(base, accumulated, { maxEvents: Math.max(4000, base.length + accumulated.length) }),
-          };
-        });
-      }
-      setOlderCursor(curCursor);
     } catch (e) {
       if (
         reqEpoch === sessionEpochRef.current &&

@@ -35,6 +35,7 @@ import {
   isHttpsOrigin,
   isSafeToRetryOnRelay,
   resolveDirectCallTimeoutMs,
+  shouldFailoverDirectErrorToRelay,
   shouldPreserveVerifiedDirectOnRelayHostOffline,
 } from "./direct";
 import { createIdentityProof } from "./h5Identity";
@@ -2119,7 +2120,16 @@ class SocketClient {
       if (!(err instanceof DirectError)) {
         throw err;
       }
-      if ((err.code === "offline" || err.code === "timeout") && (isSafeToRetryOnRelay(method, params) || err.uncertain === false)) {
+      if (
+        shouldFailoverDirectErrorToRelay({
+          linkKind: link.linkKind,
+          linkOpen: link.open,
+          method,
+          errCode: err.code,
+          errUncertain: err.uncertain,
+          safeToRetry: isSafeToRetryOnRelay(method, params),
+        })
+      ) {
         const MIN_RELAY_FAILOVER_TIMEOUT_MS = 3_000;
         const failoverTimeoutMs = timerThrottled
           ? Math.max(MIN_RELAY_FAILOVER_TIMEOUT_MS, Math.min(timeoutMs, DIRECT_RPC_WAKE_GRACE_MS))

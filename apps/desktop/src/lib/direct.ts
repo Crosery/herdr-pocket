@@ -163,6 +163,7 @@ export const WEBRTC_LONG_SERVER_METHODS = new Set<RpcMethod>([
   "sessions.read",
   "sessions.usage",
   "agent.usage",
+  "agent.runtime",
   "host.quotas",
   "host.usage",
   "agent.models",
@@ -307,6 +308,8 @@ export function resolveDirectCallTimeoutMs(
   return requestedTimeoutMs;
 }
 const WEBRTC_CONGESTED_BYTES = 64 * 1024;
+/** Maximum WS send buffer (bytes) considered uncongested for long-backend-RPC stall immunity. */
+export const WS_LONG_RPC_HEALTHY_BUFFER_BYTES = WEBRTC_CONGESTED_BYTES;
 const WEBRTC_INTERACTIVE_CONGESTED_BYTES = 32 * 1024;
 export const WEBRTC_SLOW_RPC_MS = 600;
 const WEBRTC_SLOW_DECAY_MS = 30_000;
@@ -468,6 +471,69 @@ export function shouldSkipWebRtcStallPenaltyForLongRpc(input: WebRtcLongRpcTimeo
     input.lastIceStatsAt > 0 &&
     input.firedAt - input.lastIceStatsAt <= WEBRTC_BIDIRECTIONAL_STALE_MS;
   return freshPong || freshBidirectionalSinceStart || freshHealthyIce;
+}
+
+export interface DirectWsLongRpcTimeoutInput {
+  transportKind: "ws" | "webrtc";
+  linkKind: DirectLinkKind;
+  method: RpcMethod;
+  wsOpen: boolean;
+  missedPongs: number;
+  bufferedBytes: number;
+  startedAt: number;
+  firedAt: number;
+  lastBidirectionalRxAt: number;
+  lastRealBidirectionalRxAt: number;
+  lastPongAt: number;
+}
+
+/**
+ * True when a timeout on a heavy backend read/scan RPC (`WEBRTC_LONG_SERVER_METHODS`) occurred
+ * over an actively healthy WS direct link (especially `127.0.0.1` loopback: open socket, low send
+ * buffer, zero missed pongs, and fresh pong / bidirectional activity within `WS_BIDIRECTIONAL_STALE_MS`).
+ * Prevents slow local host reads (`agent.runtime`, `agent.usage`, `agent.commands`, `session.events`)
+ * from falsely evicting `127.0.0.1` loopback and dumping interactive local sends onto the remote Relay.
+ */
+export function shouldSkipWsStallPenaltyForLongRpc(input: DirectWsLongRpcTimeoutInput): boolean {
+  if (input.transportKind !== "ws") return false;
+  if (!WEBRTC_LONG_SERVER_METHODS.has(input.method)) return false;
+  if (!input.wsOpen) return false;
+  if (input.missedPongs > 0) return false;
+  if (input.bufferedBytes > WS_LONG_RPC_HEALTHY_BUFFER_BYTES) return false;
+  if (input.firedAt - input.lastBidirectionalRxAt > WS_BIDIRECTIONAL_STALE_MS) return false;
+  const freshPong = input.lastPongAt > 0 && input.firedAt - input.lastPongAt <= WS_BIDIRECTIONAL_STALE_MS;
+  const freshBidirectionalSinceStart =
+    input.lastRealBidirectionalRxAt > 0 && input.lastRealBidirectionalRxAt >= input.startedAt;
+  return freshPong || freshBidirectionalSinceStart;
+}
+
+export interface DirectRelayFailoverInput {
+  linkKind: DirectLinkKind;
+  linkOpen: boolean;
+  method: RpcMethod;
+  errCode: DirectError["code"];
+  errUncertain?: boolean;
+  safeToRetry: boolean;
+}
+
+/**
+ * Decides whether a failed direct RPC should fail over to the remote Relay.
+ * When a long backend read/scan RPC times out over a still-open `127.0.0.1` loopback link,
+ * retrying the exact same slow read through a remote Relay only adds internet RTT and duplicates
+ * load on the same local `hostd` process, amplifying read storms.
+ */
+export function shouldFailoverDirectErrorToRelay(input: DirectRelayFailoverInput): boolean {
+  if (input.errCode !== "offline" && input.errCode !== "timeout") return false;
+  if (!input.safeToRetry && input.errUncertain !== false) return false;
+  if (
+    input.linkKind === "local" &&
+    input.linkOpen &&
+    input.errCode === "timeout" &&
+    WEBRTC_LONG_SERVER_METHODS.has(input.method)
+  ) {
+    return false;
+  }
+  return true;
 }
 
 /**
@@ -2643,6 +2709,29 @@ export class DirectLink {
           logger.info(
             "link.direct",
             `long backend RPC ${method} timed out on healthy ${this.displayAddr} (iceRtt=${this.iceRttMs ?? "n/a"}ms, appRtt=${this.rttMs ?? "n/a"}ms, loss=${(this.udpLossRate * 100).toFixed(1)}%, buf=${buffered}B); keeping P2P link open and probing liveness`,
+          );
+          reject(new DirectError("timeout", "直连请求超时", true, timerThrottled || undefined));
+          this.sendPing(true);
+          return;
+        }
+        if (
+          shouldSkipWsStallPenaltyForLongRpc({
+            transportKind: this.transportKind,
+            linkKind: this.linkKind,
+            method,
+            wsOpen: this.open,
+            missedPongs: this.missedPongs,
+            bufferedBytes: buffered,
+            startedAt,
+            firedAt,
+            lastBidirectionalRxAt: this.lastBidirectionalRxAt,
+            lastRealBidirectionalRxAt: this.lastRealBidirectionalRxAt,
+            lastPongAt: this.lastPongAt,
+          })
+        ) {
+          logger.info(
+            "link.direct",
+            `long backend RPC ${method} timed out on healthy ${this.displayAddr} (${this.linkKind}, appRtt=${this.rttMs ?? "n/a"}ms, buf=${buffered}B); keeping direct link open and probing liveness`,
           );
           reject(new DirectError("timeout", "直连请求超时", true, timerThrottled || undefined));
           this.sendPing(true);

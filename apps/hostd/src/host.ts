@@ -15,6 +15,7 @@ import {
   encodeBinaryPortalStreamFrame,
   extractTerminalQueuedMessages,
   getRewindCapabilityInfo,
+  isAntigravityHarness,
   isQuestionToolName,
   isKnownAgentHarness,
   parseAgentKey,
@@ -79,7 +80,7 @@ import { PortalManager } from "./portal/index.ts";
 import { extractCommandFromTerminalScreenLine } from "./portal/shims.ts";
 import { blocksAutomaticUpgrade, readHostdHandoff, resumeRollback } from "./hostdWatchdog.ts";
 import { ToolUpdateManager, type ToolUpdateDeps } from "./toolUpdate.ts";
-import { UnifloAdapter, harnessId } from "./uniflo.ts";
+import { UnifloAdapter, harnessId, isTodoToolName } from "./uniflo.ts";
 import { parseLoopbackUnifloBind, UnifloDaemonSupervisor } from "./unifloSupervisor.ts";
 import { SessionHints, isFdSupportedHarness, type DarwinFdProbeTarget } from "./sessionhint.ts";
 import { ProcessStarts } from "./procstart.ts";
@@ -486,6 +487,8 @@ interface CodexScreenHint {
 
 const MODEL_FOOTER_LINES = 6; // status footer, never the terminal scrollback
 const RUNTIME_REFRESH_MS = 15_000; // share the port discovery cadence
+const TODO_HISTORY_FETCH_LIMIT = 300; // largest events page accepted by the adapter
+const TODO_HISTORY_BACKFILL_MAX_PAGES = 8; // bound recovery of plans older than the current page
 const PEER_QUEUE_LIMIT = 16; // bounded steering work per targeted terminal
 const MODEL_READ_TTL_MS = 5000; // one normal screen scan
 const MAX_CODEX_SCREEN_PROBES = 4;
@@ -702,6 +705,7 @@ export class Host {
   private processReads = new HotRead<Awaited<ReturnType<typeof defaultListProcessParents>>>(5_000); // coalesce inspector refreshes
   private processViews = new Map<string, { identity: string; processes: AgentProcessInfo[] }>();
   private todos = new Map<string, TodoProjection>();
+  private emptyTodoHistory = new WeakMap<TodoProjection, symbol>();
   private runtimeReads = new HotRead<void>(RUNTIME_REFRESH_MS); // fall back to polling at the ports refresh cadence
   private modelReadKey(a: Agent) { return JSON.stringify([binding(a), a.model, a.thinkingLevel]); }
   private todoFor(a: Agent) {
@@ -730,12 +734,59 @@ export class Host {
       }
     });
   }
+  private async backfillTodos(todo: TodoProjection, head: ConvEvent[], cursor: string, native?: ConvEvent) {
+    const { session, harness, generation } = todo;
+    const token = native ? undefined : await this.uniflo.historyToken?.(session, TODO_HISTORY_FETCH_LIMIT, head);
+    if (token && this.emptyTodoHistory.get(todo) === token) return;
+
+    // A tool result can complete a TaskCreate on an older page. Keep it until
+    // then, but never retain whole message bodies or replay unrelated pages.
+    const perTurn = isAntigravityHarness(harness);
+    const relevant = (ev: ConvEvent) => ev.kind === "tool_result" ||
+      (ev.kind === "tool_call" && isTodoToolName(ev.name)) ||
+      (perTurn && (ev.kind === "user_message" || ev.kind === "system"));
+    const tail = head.filter(relevant);
+    const pages: ConvEvent[][] = [];
+    const visited = new Set<string>();
+    let reusable = head.length > 0 && !head.some(ev => ev.partial || ev.session !== session);
+    let best: TodoProjection | undefined;
+    for (let step = 0; step < TODO_HISTORY_BACKFILL_MAX_PAGES; ++step) {
+      visited.add(cursor);
+      const older = await this.uniflo.events(session, TODO_HISTORY_FETCH_LIMIT, cursor).catch(() => undefined);
+      // A live update, a turn boundary or a replacement session owns the newer state.
+      if (this.stopped || this.todos.get(session) !== todo || todo.generation !== generation || todo.hasTurnBoundary()) return;
+      if (!older?.events.length) {
+        reusable = false;
+        break;
+      }
+      const candidates = older.events.filter(relevant);
+      if (candidates.length) pages.push(candidates);
+      const addsState = candidates.some(ev => ev.kind !== "tool_result");
+      if (addsState || older.events.some(ev => ev.partial || ev.session !== session)) reusable = false;
+      if (addsState || (!best && (tail.length || native))) {
+        const probe = new TodoProjection(session, harness);
+        for (let i = pages.length - 1; i >= 0; --i) {
+          for (const ev of pages[i]!) probe.observe(ev);
+        }
+        for (const ev of tail) probe.observe(ev);
+        if (native) probe.observe(native);
+        best = probe;
+        if (probe.hasFullSnapshot() || probe.hasTurnBoundary()) break;
+      }
+      if (!older.more) break;
+      if (!older.nextBefore || visited.has(older.nextBefore)) {
+        reusable = false;
+        break;
+      }
+      cursor = older.nextBefore;
+    }
+    if (reusable && token) this.emptyTodoHistory.set(todo, token);
+    if (best && (best.list || best.hasTurnBoundary())) todo.adoptFrom(best);
+  }
   private readTodos(a: Agent) {
     return this.runtimeReads.get(binding(a), async () => {
       const todo = this.todoFor(a);
       if (!todo || !a.sessionKey) return;
-      const TODO_HISTORY_FETCH_LIMIT = 300;
-      const TODO_HISTORY_BACKFILL_MAX_PAGES = 8;
       const canUseUniflo = this.sources.includes("uniflo");
       const [page, native] = await Promise.all([
         canUseUniflo ? this.uniflo.events(a.sessionKey, TODO_HISTORY_FETCH_LIMIT).catch(() => undefined) : undefined,
@@ -747,42 +798,10 @@ export class Host {
       for (const ev of pageEvents) todo.observe(ev);
       if (native) todo.observe(native);
       const isAgySession = /^(?:antigravity|agy):/.test(a.sessionKey);
-      const stopBackfillAtBoundary =
-        isAgySession &&
-        typeof todo.hasTurnBoundary === "function" &&
-        todo.hasTurnBoundary();
-      const needsHistoryBackfill =
-        !todo.hasFullSnapshot() &&
-        !stopBackfillAtBoundary &&
-        canUseUniflo &&
-        Boolean(page?.more && page.nextBefore);
-      if (needsHistoryBackfill && page?.nextBefore) {
-        const olderPages: ConvEvent[][] = [];
-        let cursor: string | null = page.nextBefore;
-        let bestProbe: TodoProjection | undefined;
-        for (let step = 0; step < TODO_HISTORY_BACKFILL_MAX_PAGES && cursor; step += 1) {
-          const older: { events: ConvEvent[]; more: boolean; nextBefore: string | null } | undefined = await this.uniflo
-            .events(a.sessionKey, TODO_HISTORY_FETCH_LIMIT, cursor)
-            .catch(() => undefined);
-          if (!older || older.events.length === 0) break;
-          olderPages.push(older.events);
-          const probe = new TodoProjection(a.sessionKey, a.harness);
-          for (let p = olderPages.length - 1; p >= 0; p -= 1) {
-            for (const ev of olderPages[p]!) probe.observe(ev);
-          }
-          for (const ev of pageEvents) probe.observe(ev);
-          if (native) probe.observe(native);
-          bestProbe = probe;
-          if (probe.hasFullSnapshot() || (typeof probe.hasTurnBoundary === "function" && probe.hasTurnBoundary())) {
-            break;
-          }
-          if (!older.more || !older.nextBefore || older.nextBefore === cursor) break;
-          cursor = older.nextBefore;
-        }
-        if (bestProbe && (bestProbe.list || (typeof bestProbe.hasTurnBoundary === "function" && bestProbe.hasTurnBoundary()))) {
-          todo.adoptFrom(bestProbe);
-        }
+      if (!todo.hasFullSnapshot() && !todo.hasTurnBoundary() && page?.more && page.nextBefore) {
+        await this.backfillTodos(todo, pageEvents, page.nextBefore, native);
       }
+      const stopBackfillAtBoundary = isAgySession && todo.hasTurnBoundary();
       let hasTruncatedAgySteps = false;
       if (isAgySession && !stopBackfillAtBoundary) {
         for (let i = pageEvents.length - 1; i >= 0; i -= 1) {
