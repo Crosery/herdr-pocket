@@ -378,6 +378,50 @@ test("parseMessageImageSegments assistant options ignore inline code and bare re
   });
   assert.deepEqual(streamingCompletedWithStrayTick.targets, ["/tmp/final-ok.png"]);
 
+  // Single trailing LF during streaming must stay masked (not treated as a closed blank-line paragraph break).
+  const streamingTrailingLf = parseMessageImageSegments("In code `cat /tmp/trailing.png\n", {
+    ...opts,
+    maskUnclosedInlineCode: true,
+  });
+  assert.equal(streamingTrailingLf.hasInlineImages, false);
+  assert.deepEqual(streamingTrailingLf.targets, []);
+
+  // Literal `> ``` ` inside a top-level 3-tick fence must NOT prematurely close the fence.
+  const literalQuotedTicksInFence = parseMessageImageSegments(
+    "```md\n> ```\n/tmp/inside-fence.png\n```\n/tmp/outside-fence.png",
+    opts,
+  );
+  assert.deepEqual(literalQuotedTicksInFence.targets, ["/tmp/outside-fence.png"]);
+
+  // Escaped literal backtick (`\``) before a real inline code span must NOT mispair and unmask the code span.
+  const escapedBacktickBeforeCode = parseMessageImageSegments(
+    "Use \\`not-code and `cat /tmp/real-code.png` then /tmp/after-code.png",
+    opts,
+  );
+  assert.deepEqual(escapedBacktickBeforeCode.targets, ["/tmp/after-code.png"]);
+  // Double backslash before backtick (`\\``) is a literal backslash followed by a real opening backtick.
+  const doubleBackslashOpensCode = parseMessageImageSegments(
+    "Path \\\\`cat /tmp/masked-after-bs.png` then /tmp/visible-after-bs.png",
+    opts,
+  );
+  assert.deepEqual(doubleBackslashOpensCode.targets, ["/tmp/visible-after-bs.png"]);
+
+  // User/assistant indented or [图片 #1]/[Image #1]-prefixed multi-image lines must split cleanly into 2 separate targets.
+  const userIndentedPair = parseMessageImageSegments(
+    "Question\n  /tmp/indented.png /tmp/second.png\nEnd",
+    { respectCodeFences: true, splitInlinePaths: true },
+  );
+  assert.deepEqual(userIndentedPair.targets, ["/tmp/indented.png", "/tmp/second.png"]);
+
+  const userTagPair = parseMessageImageSegments(
+    "[图片 #1] /tmp/foo2.png /tmp/bar2.png",
+    { respectCodeFences: true, splitInlinePaths: true },
+  );
+  assert.deepEqual(userTagPair.targets, ["/tmp/foo2.png", "/tmp/bar2.png"]);
+
+  const assistantTagPair = parseMessageImageSegments("[Image #1] /tmp/asst1.png /tmp/asst2.png", opts);
+  assert.deepEqual(assistantTagPair.targets, ["/tmp/asst1.png", "/tmp/asst2.png"]);
+
   assert.equal(isAbsoluteImageTarget("/tmp/a.png"), true);
   assert.equal(isAbsoluteImageTarget("~/Desktop/a.png"), true);
   assert.equal(isAbsoluteImageTarget("file:///Users/demo/a.png"), true);

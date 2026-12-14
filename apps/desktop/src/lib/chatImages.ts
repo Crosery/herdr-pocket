@@ -790,7 +790,7 @@ function maskMarkdownCode(
         fenceQuoteDepth = 0;
       } else {
         const closeRe = fenceChar === "`" ? /^(`{3,})\s*$/ : /^(~{3,})\s*$/;
-        const closeMatch = closeRe.exec(rest);
+        const closeMatch = quoteDepth === fenceQuoteDepth ? closeRe.exec(rest) : null;
         maskedLines[i] = " ".repeat(line.length);
         blankLine[i] = true;
         if (closeMatch && closeMatch[1]!.length >= fenceLen) {
@@ -839,6 +839,14 @@ function maskMarkdownCode(
         i += 1;
         continue;
       }
+      // CommonMark §2.4: an odd run of preceding backslashes escapes a literal backtick outside code spans.
+      let bsCount = 0;
+      for (let b = i - 1; b >= 0 && para[b] === "\\"; b -= 1) bsCount += 1;
+      if (bsCount % 2 === 1) {
+        out += "`";
+        i += 1;
+        continue;
+      }
       let tickEnd = i;
       while (tickEnd < len && para[tickEnd] === "`") tickEnd += 1;
       const tickCount = tickEnd - i;
@@ -875,6 +883,14 @@ function maskMarkdownCode(
     return out;
   };
 
+  // A single trailing `\n` at EOF is not a blank-line paragraph break; keep the tail paragraph live while streaming.
+  const trailingContentEnd =
+    maskedLines.length > 1 &&
+    maskedLines[maskedLines.length - 1] === "" &&
+    !blankLine[maskedLines.length - 2]
+      ? maskedLines.length - 1
+      : maskedLines.length;
+
   const outLines = new Array<string>(maskedLines.length);
   let pStart = 0;
   while (pStart < maskedLines.length) {
@@ -886,9 +902,10 @@ function maskMarkdownCode(
     let pEnd = pStart;
     while (pEnd < maskedLines.length && !blankLine[pEnd]) pEnd += 1;
     const chunk = maskedLines.slice(pStart, pEnd).join("\n");
-    const maskedChunk = maskParagraphInlineCode(chunk, maskUnclosedInlineCode && pEnd === maskedLines.length).split(
-      "\n",
-    );
+    const maskedChunk = maskParagraphInlineCode(
+      chunk,
+      maskUnclosedInlineCode && pEnd >= trailingContentEnd,
+    ).split("\n");
     for (let k = 0; k < maskedChunk.length; k += 1) {
       outLines[pStart + k] = maskedChunk[k]!;
     }
@@ -1001,6 +1018,11 @@ function inspectLineImages(
   // Whole-line local image path (including unquoted macOS screenshot names containing spaces).
   // When code masking modified this line (e.g. a backtick span or partial fence), never treat it as standalone.
   const lineWasMasked = effectiveLine !== line;
+  // Rescans on trimmed substrings (`rawWithoutPrefix`) must NOT reuse whole-line `preMaskedLine` offsets.
+  const subOpts: LineImageMatchOptions =
+    opts.preMaskedLine !== undefined
+      ? { ignoreInlineCode: opts.ignoreInlineCode, relativeMarkdownOnly: opts.relativeMarkdownOnly }
+      : opts;
   if (
     !lineWasMasked &&
     STANDALONE_SPACED_PATH_RE.test(unwrapped) &&
@@ -1010,7 +1032,7 @@ function inspectLineImages(
     const target = cleanImageTarget(unescapeShellSpaces(unwrapped));
     if (target && (!opts.relativeMarkdownOnly || isAbsoluteImageTarget(target))) {
       // Ensure this isn't actually two space-separated image paths glued together.
-      const multiHits = extractOrderedMatchesFromLine(rawWithoutPrefix, opts);
+      const multiHits = extractOrderedMatchesFromLine(rawWithoutPrefix, subOpts);
       if (multiHits.length > 1) {
         const residual = stripMatchedSpans(rawWithoutPrefix, multiHits);
         if (!residual) {
@@ -1031,7 +1053,7 @@ function inspectLineImages(
     };
   }
 
-  const residual = stripMatchedSpans(rawWithoutPrefix, extractOrderedMatchesFromLine(rawWithoutPrefix, opts));
+  const residual = stripMatchedSpans(rawWithoutPrefix, extractOrderedMatchesFromLine(rawWithoutPrefix, subOpts));
   return {
     targets: hits.map((h) => h.target),
     standalone: residual.length === 0,
@@ -1333,7 +1355,7 @@ export function parseMessageImageSegments(
     const lineOpts: LineImageMatchOptions = {
       ignoreInlineCode,
       relativeMarkdownOnly: Boolean(opts.relativeMarkdownOnly),
-      preMaskedLine,
+      ...(preMaskedLine !== undefined && preMaskedLine !== line ? { preMaskedLine } : {}),
     };
     const { targets, standalone } = inspectLineImages(line, lineOpts);
     if (targets.length === 0) {
