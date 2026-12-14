@@ -67,6 +67,18 @@ export const ASSISTANT_AVATAR_OPTIONS: readonly AssistantAvatarOption[] = [
     asset: "avatars/xiaoyang-ink-workbench.webp",
   },
   {
+    id: "xiaoyang-ink-browser",
+    label: "浏览小羊",
+    tagline: "AI 浏览器",
+    asset: "avatars/xiaoyang-ink-browser.webp",
+  },
+  {
+    id: "xiaoyang-ink-calendar",
+    label: "日程小羊",
+    tagline: "定时排期",
+    asset: "avatars/xiaoyang-ink-calendar.webp",
+  },
+  {
     id: "xiaoyang-ink-telemetry",
     label: "遥测小羊",
     tagline: "主机巡检",
@@ -77,18 +89,6 @@ export const ASSISTANT_AVATAR_OPTIONS: readonly AssistantAvatarOption[] = [
     label: "随行小羊",
     tagline: "掌上连接",
     asset: "avatars/xiaoyang-ink-mobile.webp",
-  },
-  {
-    id: "xiaoyang-geek",
-    label: "极客小羊",
-    tagline: "圆框眼镜",
-    asset: "avatars/xiaoyang-geek.webp",
-  },
-  {
-    id: "xiaoyang-night",
-    label: "夜猫小羊",
-    tagline: "深夜值守",
-    asset: "avatars/xiaoyang-night.webp",
   },
   {
     id: "kuro-cat",

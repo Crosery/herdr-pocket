@@ -46,15 +46,19 @@ test("FEAT-INK-SCENE-01: all 6 monochrome ink Xiaoyang scene illustrations exist
   assert.equal(Object.keys(INK_SCENE_ART).length, expectedKeys.length);
 });
 
-test("FEAT-INK-SCENE-02: expressive monochrome ink Xiaoyang poses are selectable in the rolling avatar catalog", () => {
+test("FEAT-INK-SCENE-02: expressive monochrome ink Xiaoyang poses are selectable in the rolling avatar catalog and replace legacy mascot/call art", () => {
   const expectedPoseIds = [
     "xiaoyang-ink",
     "xiaoyang-ink-command",
     "xiaoyang-ink-workbench",
+    "xiaoyang-ink-browser",
+    "xiaoyang-ink-calendar",
     "xiaoyang-ink-telemetry",
     "xiaoyang-ink-mobile",
   ];
   const catalogIds = new Set(ASSISTANT_AVATAR_OPTIONS.map((o) => o.id));
+  assert.equal(catalogIds.has("xiaoyang-geek"), false, "legacy purple xiaoyang-geek must be removed");
+  assert.equal(catalogIds.has("xiaoyang-night"), false, "legacy purple xiaoyang-night must be removed");
   for (const id of expectedPoseIds) {
     assert.ok(catalogIds.has(id), `expected ink avatar pose in catalog: ${id}`);
     const picked = setAssistantAvatarId(id);
@@ -63,6 +67,23 @@ test("FEAT-INK-SCENE-02: expressive monochrome ink Xiaoyang poses are selectable
     const asset = resolveAssistantAvatarAsset(id, false);
     const fullPath = resolve(DESKTOP_ROOT, "public/assets", asset);
     assert.ok(isValidWebpFile(fullPath), `avatar ${id} asset must be valid WebP: ${asset}`);
+  }
+  for (const rel of [
+    "mascot/default.webp",
+    "mascot/hello.webp",
+    "mascot/working.webp",
+    "mascot/waiting.webp",
+    "mascot/sleepy.webp",
+    "mascot/yay.webp",
+    "call/idle.webp",
+    "call/connecting.webp",
+    "call/listening.webp",
+    "call/thinking.webp",
+    "call/speaking.webp",
+    "call/muted.webp",
+  ]) {
+    const fullPath = resolve(DESKTOP_ROOT, "public/assets", rel);
+    assert.ok(isValidWebpFile(fullPath), `replaced monochrome mascot/call asset must be valid WebP: ${rel}`);
   }
   // Reset default selection so later tests stay deterministic
   setAssistantAvatarId("xiaoyang");
