@@ -1628,6 +1628,7 @@ export function subscribePortalFrames(
     let ackInFlight = false;
     let ackTimer: ReturnType<typeof setTimeout> | null = null;
     let pendingAckSeq = 0;
+    let pendingLanAck = false;
     let lastAckedSeq = 0;
     let consecutiveAckTimeouts = 0;
     let lastAckDegradedLogAt = 0;
@@ -1755,7 +1756,7 @@ export function subscribePortalFrames(
             ackTimer = setTimeout(flushAck, backoffMs);
             return;
           }
-          if (pendingAckSeq - lastAckedSeq >= 2) {
+          if (pendingLanAck || pendingAckSeq - lastAckedSeq >= 2) {
             flushAck();
           } else {
             ackTimer = setTimeout(flushAck, isLocalLoopbackHost ? 20 : 28);
@@ -1802,12 +1803,15 @@ export function subscribePortalFrames(
         if (ev?.kind === "portal_frame" && ev.portalId === portalId && typeof ev.seq === "number") {
           if (ev.seq > pendingAckSeq) {
             pendingAckSeq = ev.seq;
+            // On LAN, return credit on receipt instead of waiting a display frame for a pair.
+            // A slow ACK still leaves just one request and the latest cumulative sequence.
+            pendingLanAck = ev.transport === "lan-p2p";
             if (consecutiveAckTimeouts >= 2) {
               if (ackTimer === null && !ackInFlight) {
                 const backoffMs = Math.min(2_000, 150 * consecutiveAckTimeouts);
                 ackTimer = setTimeout(flushAck, backoffMs);
               }
-            } else if (pendingAckSeq - lastAckedSeq >= 2) {
+            } else if (pendingLanAck || pendingAckSeq - lastAckedSeq >= 2) {
               flushAck();
             } else if (ackTimer === null && !ackInFlight) {
               ackTimer = setTimeout(flushAck, isLocalLoopbackHost || ev.transport === "local" ? 20 : 28);

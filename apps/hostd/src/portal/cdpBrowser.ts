@@ -1122,6 +1122,7 @@ export class CdpSession {
   private authBlackout = false;
   private screencastMaxW = MAX_SCREENCAST_WIDTH;
   private screencastQuality = 68;
+  private idleScreencast?: { maxWidth: number; quality: number };
   private screencastActive = false;
   private activeScreencastW = 0;
   private activeScreencastH = 0;
@@ -1130,6 +1131,7 @@ export class CdpSession {
   private screencastStopTimer: NodeJS.Timeout | null = null;
   private settleSharpTimer: NodeJS.Timeout | null = null;
   private sharpenedJpeg?: string;
+  private lastCastTime?: { source: number; received: number };
   private readonly backingScale: 1 | 2;
   private hasExplicitViewport = false;
   private moveInFlight = false;
@@ -1205,7 +1207,7 @@ export class CdpSession {
     }
   }
 
-  private dropBlankFrame(byteLength: number, now: number, sessionId: number): boolean {
+  private dropBlankFrame(byteLength: number, now: number): boolean {
     if (
       this.transitionStartedAt > 0 &&
       shouldSuppressBlankTransitionFrame({
@@ -1219,7 +1221,6 @@ export class CdpSession {
       })
     ) {
       this.suppressedBlankFrames += 1;
-      void this.cdp("Page.screencastFrameAck", { sessionId }).catch(() => {});
       return true;
     }
     // Keep the blank-frame gate armed while navigation is still loading (or on about:blank) so a
@@ -1236,8 +1237,15 @@ export class CdpSession {
     return false;
   }
 
-  private ackScreencastFrame(sessionId: number): void {
-    void this.cdp("Page.screencastFrameAck", { sessionId }).catch(() => {});
+  // Parallel JPEG encodes can complete in reverse capture order. Chromium supplies
+  // wall time, so accept a local clock rollback and never pin the watermark to a
+  // future timestamp. Missing/equal times retain arrival order.
+  private isLateScreencast(source: unknown, now: number): boolean {
+    if (typeof source !== "number" || !(source > 0) || Math.floor(source * 1000) > now) return false;
+    const last = this.lastCastTime;
+    if (last && source < last.source && now >= last.received) return true;
+    this.lastCastTime = { source, received: now };
+    return false;
   }
 
   private syncExternalFrameViewport(meta: unknown): void {
@@ -1303,8 +1311,14 @@ export class CdpSession {
     });
   }
 
+  /** ABR must start from actual pixels, even when the viewer requests a wider stream. */
+  get motionWidth(): number {
+    return this.activeScreencastW || this.screencastTarget(this.screencastMaxW).width;
+  }
+
   private async startScreencastNow(): Promise<void> {
     if (this.closed || !this.ws) return;
+    this.lastCastTime = undefined;
     this.screencastActive = true;
     const safeQuality = Number.isFinite(this.screencastQuality) ? Math.min(90, Math.max(40, Math.round(this.screencastQuality))) : 68;
     const { width: targetW, height: targetH } = this.screencastTarget(this.screencastMaxW);
@@ -1342,7 +1356,7 @@ export class CdpSession {
 
   private scheduleIdleSharpFrame(): void {
     if (this.closed || this.listeners.size === 0) return;
-    const highQuality = this.screencastQuality >= IDLE_SHARP_HIGH_QUALITY_THRESHOLD;
+    const highQuality = (this.idleScreencast?.quality ?? this.screencastQuality) >= IDLE_SHARP_HIGH_QUALITY_THRESHOLD;
     const delayMs = highQuality ? IDLE_SHARP_PNG_DELAY_MS : IDLE_SHARP_JPEG_DELAY_MS;
     if (this.settleSharpTimer) {
       if (delayMs === this.settleSharpDelayMs && this.settleSharpTimer.refresh) {
@@ -1357,14 +1371,14 @@ export class CdpSession {
       if (this.closed || this.listeners.size === 0) return;
       const source = this.latestFrame;
       if (source?.mime === "image/jpeg") this.sharpenedJpeg = source.data;
-      if (this.screencastQuality >= IDLE_SHARP_HIGH_QUALITY_THRESHOLD) {
+      if ((this.idleScreencast?.quality ?? this.screencastQuality) >= IDLE_SHARP_HIGH_QUALITY_THRESHOLD) {
         // Local loopback / high-quality direct LAN: settle to a lossless PNG (2x Retina clip
         // when the viewer requested HiDPI width on a 1x headless viewport) so thin UI fonts
         // render with zero 4:2:0 JPEG chroma blur and zero macOS headless 1/4-frame shrink.
         const maxViewportDim = Math.max(this.viewportW, this.viewportH);
         const wantsRetinaPng =
           this.viewportDpr <= 1 &&
-          this.screencastMaxW >= Math.round(this.viewportW * IDLE_SHARP_RETINA_WIDTH_RATIO) &&
+          (this.idleScreencast?.maxWidth ?? this.screencastMaxW) >= Math.round(this.viewportW * IDLE_SHARP_RETINA_WIDTH_RATIO) &&
           maxViewportDim > 0 &&
           maxViewportDim * 2 <= IDLE_SHARP_PNG_MAX_DIM;
         void this.captureOnce(true, undefined, "png", wantsRetinaPng ? 2 : 1, source).catch(() => {});
@@ -1992,18 +2006,15 @@ export class CdpSession {
 
       if (msg.method === "Page.screencastFrame" && msg.params?.data) {
         const sessionId = Number(msg.params.sessionId ?? 0);
-        if (this.listeners.size === 0) {
-          this.ackScreencastFrame(sessionId);
-          this.scheduleScreencastStop();
-          return;
-        }
+        void this.cdp("Page.screencastFrameAck", { sessionId }).catch(() => {});
+        if (this.listeners.size === 0) return this.scheduleScreencastStop();
+        const now = Date.now();
+        if (this.isLateScreencast(msg.params.metadata?.timestamp, now)) return;
         const dataStr = String(msg.params.data);
         if (!this.hasExplicitViewport && this.managedExternally) {
           this.syncExternalFrameViewport(msg.params.metadata);
         }
-        const now = Date.now();
-        if (this.dropBlankFrame(approxBase64ByteLen(dataStr), now, sessionId)) return;
-        void this.cdp("Page.screencastFrameAck", { sessionId }).catch(() => {});
+        if (this.dropBlankFrame(approxBase64ByteLen(dataStr), now)) return;
         if (!this.acceptMotionFrame(dataStr)) return;
         const rawBytes = Buffer.from(dataStr, "base64");
         this.emitFrame({
@@ -2862,7 +2873,11 @@ export class CdpSession {
     void this.captureOnce(true).catch(() => {});
   }
 
-  async updateScreencastConfig(opts: { maxWidth?: number; quality?: number }): Promise<void> {
+  async updateScreencastConfig(opts: {
+    maxWidth?: number;
+    quality?: number;
+    idle?: { maxWidth: number; quality: number };
+  }): Promise<void> {
     if (this.closed) return;
     const rawQ = typeof opts.quality === "number" && Number.isFinite(opts.quality) ? opts.quality : this.screencastQuality;
     const rawW =
@@ -2873,7 +2888,11 @@ export class CdpSession {
     const nextW = Math.min(MAX_SCREENCAST_WIDTH, Math.max(640, Math.round(rawW)));
     const prevQ = this.screencastQuality;
     const prevW = this.screencastMaxW;
-    if (nextQ === prevQ && nextW === prevW) return;
+    const prevIdleQ = this.idleScreencast?.quality ?? prevQ;
+    const prevIdleW = this.idleScreencast?.maxWidth ?? prevW;
+    this.idleScreencast = opts.idle;
+    const sharpen = (opts.idle?.quality ?? nextQ) > prevIdleQ || (opts.idle?.maxWidth ?? nextW) > prevIdleW;
+    if (nextQ === prevQ && nextW === prevW && !sharpen) return;
     const nextEffective = this.screencastTarget(nextW);
     this.screencastQuality = nextQ;
     this.screencastMaxW = nextW;
@@ -2886,7 +2905,7 @@ export class CdpSession {
       await this.cdp("Page.stopScreencast", {}).catch(() => {});
       await this.startScreencastNow();
     }
-    if ((nextQ > prevQ || nextW > prevW) && this.listeners.size > 0) {
+    if (sharpen && this.listeners.size > 0) {
       // Deferred idle settle sharpen (never synchronous captureScreenshot) so upgrading from PiP
       // to an expanded full tab sharpens static pages immediately without stalling live motion.
       this.scheduleIdleSharpFrame();

@@ -3352,6 +3352,7 @@ export class Host {
             ...(p.binaryFrames === true && replyBinary ? { binaryFrames: true } : {}),
           },
           (ev) => { if (this.streamMeta.get(f.id) === meta) this.sendStream(f.id, ev); },
+          f.from,
         );
         partialStop = stop;
         this.streamStops.set(f.id, stop);
@@ -6741,10 +6742,10 @@ export class Host {
       }
       return { frame: res.frame, item: res.item };
     },
-    "portal.input": async (p) => {
+    "portal.input": async (p, from) => {
       this.writable();
       if (typeof p.portalId !== "string" || !p.portalId || !p.input) throw new RpcFailure("bad_request", "portalId and input are required");
-      const r = await this.portal.sendInput(p.portalId, p.input);
+      const r = await this.portal.sendInput(p.portalId, p.input, from);
       return { ok: true as const, ...r };
     },
     "portal.fileTicket": async (p) => {
