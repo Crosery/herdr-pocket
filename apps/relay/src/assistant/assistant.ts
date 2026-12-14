@@ -1258,8 +1258,10 @@ export class Assistant {
           return { out: `文件 ${label}（${r.size}B）是二进制/媒体文件（${r.kind ?? "binary"}），未展开文本内容。`, step: `检查了文件 ${clip(path, 24)}` };
         }
         const text = r.text ?? "";
+        const actualOffset = typeof r.offset === "number" && Number.isFinite(r.offset) && r.offset >= 0 ? Math.floor(r.offset) : offset;
+        const nextOffset = actualOffset + r.bytes;
         const more = r.truncated
-          ? `\n…（已读 ${offset}..${offset + r.bytes} / 共 ${r.size} 字节，传 offset=${offset + r.bytes} 可继续读后面内容）`
+          ? `\n…（已读 ${actualOffset}..${nextOffset} / 共 ${r.size} 字节，传 offset=${nextOffset} 可继续读后面内容）`
           : "";
         return {
           out: `文件 ${label}（${r.size}B）：\n${text}${more}`,
@@ -1663,6 +1665,8 @@ export class Assistant {
           throw new Error(`单次批量最多创建 ${MAX_BATCH_CALENDAR_TASKS} 条任务（当前传入 ${rawList.length} 条），请分批调用`);
         }
         const now = this.now();
+        // Pin one calendar date key for the whole batch so `now + i` across 23:59:59.990 never splits `"today"` into two days.
+        const todayKey = zonedDateKey(now);
         const created: string[] = [];
         const errors: string[] = [];
         let lastVersion: number | null = null;
@@ -1673,7 +1677,7 @@ export class Assistant {
             continue;
           }
           try {
-            const { task, schedSummary } = buildCalendarTaskFromInput(item as Record<string, unknown>, now + i);
+            const { task, schedSummary } = buildCalendarTaskFromInput(item as Record<string, unknown>, now + i, todayKey);
             const row = this.workspace.upsertTask(task);
             lastVersion = row.version;
             created.push(`${task.id} | ${task.title} ${schedSummary}`);
@@ -3432,6 +3436,7 @@ export function titleOf(a: Agent): string {
 function buildCalendarTaskFromInput(
   input: Record<string, unknown>,
   now: number,
+  pinnedTodayKey?: string,
 ): { task: WorkspaceTask; schedSummary: string } {
   const title = typeof input.title === "string" ? noEmoji(input.title).trim().slice(0, 160) : "";
   if (!title) throw new Error("任务标题不能为空");
@@ -3440,7 +3445,7 @@ function buildCalendarTaskFromInput(
     rawDate === "backlog"
       ? "backlog"
       : rawDate === "today" || !rawDate
-        ? zonedDateKey(now)
+        ? (pinnedTodayKey ?? zonedDateKey(now))
         : isValidCalendarDateKey(rawDate)
           ? rawDate
           : (() => {
@@ -3455,14 +3460,14 @@ function buildCalendarTaskFromInput(
     triggerAt = input.trigger_at;
   } else if (typeof input.trigger_at === "string" && input.trigger_at.trim()) {
     const parsed = Date.parse(input.trigger_at.trim());
-    if (!Number.isFinite(parsed)) {
+    if (!Number.isFinite(parsed) || parsed <= 0) {
       throw new Error(`trigger_at 不是合法 ISO 时间，例如 2026-12-14T09:30:00${utcOffset(now)}`);
     }
     triggerAt = Math.round(parsed);
   } else if (rawSched && dateKey !== "backlog") {
     const resolved = zonedDateTimeToEpochMs(dateKey, rawSched);
-    if (resolved === null) {
-      throw new Error(`排期时间 ${dateKey} ${rawSched} 在当前时区（${timeZone()}）不存在，请调整时间或传精确 ISO trigger_at`);
+    if (resolved === null || !Number.isSafeInteger(resolved) || resolved < 0) {
+      throw new Error(`排期时间 ${dateKey} ${rawSched} 在当前时区（${timeZone()}）不存在或超出有效时间戳范围，请调整时间或传精确 ISO trigger_at`);
     }
     triggerAt = resolved;
   }

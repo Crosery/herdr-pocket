@@ -15,6 +15,7 @@ import { join } from "node:path";
 import test from "node:test";
 import { WebSocket } from "ws";
 import { HOST_TASKS_MAX_BATCH, HOST_TASKS_PATH, WORKSPACE_PATH } from "@herdr-pocket/protocol";
+import { buildHostTasksFromBody } from "../src/hostTasks.ts";
 import { Relay } from "../src/server.ts";
 
 async function setupRelay(t: test.TestContext) {
@@ -278,4 +279,77 @@ test("strict validation rejects invalid dates, times, wake without schedule, >60
   const list = await f.req(HOST_TASKS_PATH, { token: f.host.token });
   assert.equal(list.status, 200);
   assert.equal(list.body.total, 0);
+});
+
+test("t4ks QA repro: raw POST [valid, pre-1970 1969-12-31 09:30] returns 400 with ZERO rows saved, midnight today stays single day, and upsertTasks rolls back atomically", async (t) => {
+  const f = await setupRelay(t);
+
+  // 1. Exact raw POST repro: item 1 is valid, item 2 resolves to negative epoch ms (< 0).
+  const pre1970 = await f.req(HOST_TASKS_PATH, {
+    token: f.host.token,
+    body: {
+      tasks: [
+        { id: "valid-first", title: "Valid First Task", dateKey: "2026-12-15" },
+        { id: "old-second", title: "old", dateKey: "1969-12-31", scheduledTime: "09:30" },
+      ],
+    },
+  });
+  assert.equal(pre1970.status, 400);
+  assert.equal((await f.req(HOST_TASKS_PATH, { token: f.host.token })).body.total, 0, "valid first item must NOT leak on 400");
+
+  // 2. Midnight boundary: 60 `"today"` tasks at 23:59:59.990 Asia/Shanghai all land on the same calendar day.
+  const midnightNow = Date.parse("2026-12-14T23:59:59.990+08:00");
+  const built = buildHostTasksFromBody(
+    { tasks: Array.from({ length: 60 }, (_, i) => ({ title: `Midnight ${i + 1}`, dateKey: "today" })) },
+    { now: midnightNow, deviceId: "dev1", existingTask: () => null, tz: "Asia/Shanghai" },
+  );
+  assert.equal(built.tasks.length, 60);
+  assert.deepEqual(new Set(built.tasks.map((x) => x.dateKey)), new Set(["2026-12-14"]));
+
+  // 3. Truthful createdCount vs updatedCount on upsert.
+  const r1 = await f.req(HOST_TASKS_PATH, {
+    token: f.host.token,
+    body: { tasks: [{ id: "id-a", title: "A1" }, { id: "id-b", title: "B1" }] },
+  });
+  assert.equal(r1.status, 200);
+  assert.equal(r1.body.createdCount, 2);
+  assert.equal(r1.body.updatedCount, 0);
+
+  const r2 = await f.req(HOST_TASKS_PATH, {
+    token: f.host.token,
+    body: { tasks: [{ id: "id-a", title: "A2" }, { id: "id-c", title: "C1" }] },
+  });
+  assert.equal(r2.status, 200);
+  assert.equal(r2.body.count, 2);
+  assert.equal(r2.body.createdCount, 1);
+  assert.equal(r2.body.updatedCount, 1);
+
+  // 4. SQLite transaction rollback inside workspace.upsertTasks if item 2 fails validation/size.
+  const ws = (f.relay as any).workspace;
+  assert.throws(() => {
+    ws.upsertTasks([
+      {
+        id: "tx-rollback-1",
+        title: "should roll back",
+        dateKey: "2026-12-15",
+        status: "todo",
+        priority: "p1",
+        source: "hrp",
+        createdAt: 100,
+        updatedAt: 100,
+      },
+      {
+        id: "tx-rollback-2",
+        title: "invalid negative triggerAt",
+        dateKey: "2026-12-15",
+        triggerAt: -500,
+        status: "todo",
+        priority: "p1",
+        source: "hrp",
+        createdAt: 100,
+        updatedAt: 100,
+      },
+    ]);
+  });
+  assert.equal(ws.getTask("tx-rollback-1"), null, "single-transaction upsertTasks must roll back item 1 when item 2 fails");
 });

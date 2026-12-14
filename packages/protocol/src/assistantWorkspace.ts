@@ -215,6 +215,8 @@ export interface HostTasksListResponse {
 export interface HostTasksWriteResponse {
   ok: true;
   count: number;
+  createdCount?: number;
+  updatedCount?: number;
   version: number;
   task?: WorkspaceTask;
   tasks: WorkspaceTask[];

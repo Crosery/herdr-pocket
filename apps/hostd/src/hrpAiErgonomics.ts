@@ -12,7 +12,12 @@
  * - A >4096-char `tell` failed as an opaque `invalid peer message`.
  * - "通过 hrp 记录任务" found no task verb at all and ended in a 450-line OpenCU GUI script.
  */
-import type { Agent } from "@herdr-pocket/protocol";
+import {
+  TASK_SCHEDULED_TIME_RE,
+  isValidCalendarDateKey,
+  resolveCalendarWallClockToEpochMs,
+  type Agent,
+} from "@herdr-pocket/protocol";
 import { LOADING, QUESTION } from "./firsttask.ts";
 import { hasIdleComposerScreen } from "./hc.ts";
 
@@ -261,7 +266,35 @@ export function normalizeTasksArgv(argv: readonly string[]): string[] {
   return out;
 }
 
-/** Parses a JSON array or `{ tasks: [...] }` for `hrp tasks batch`, validating structure before sending anything. */
+const BATCH_TASK_ID_RE = /^[a-zA-Z0-9][a-zA-Z0-9_.:-]{0,159}$/;
+const BATCH_TASK_STATUSES = new Set(["todo", "doing", "review", "done"]);
+const BATCH_TASK_PRIORITIES = new Set(["p0", "p1", "p2"]);
+const BATCH_EMOJI_RE = /\p{Extended_Pictographic}/gu;
+
+function firstDefinedKey(obj: Record<string, unknown>, keys: readonly string[]): unknown {
+  for (const k of keys) {
+    if (k in obj && obj[k] !== undefined) return obj[k];
+  }
+  return undefined;
+}
+
+function batchItemError(index: number, detail: string): { error: CliGuide } {
+  return {
+    error: {
+      code: "usage",
+      message: `batch item #${index + 1}: ${detail}. Nothing was sent.`,
+      example: TASKS_BATCH_EXAMPLE,
+      next: ["hrp tasks --help"],
+    },
+  };
+}
+
+/**
+ * Parses and strictly pre-validates a JSON array or `{ tasks: [...] }` for `hrp tasks batch`.
+ * Validates EVERY item (dates, times, epoch bounds, wake rules, statuses, priorities, URLs,
+ * and cross-chunk duplicate IDs) BEFORE sending chunk 1 so multi-chunk batches cannot partially commit
+ * on malformed later items.
+ */
 export function parseBatchTasksPayload(rawText: string): { tasks: Record<string, unknown>[] } | { error: CliGuide } {
   const trimmed = rawText.trim();
   if (!trimmed) {
@@ -314,29 +347,118 @@ export function parseBatchTasksPayload(rawText: string): { tasks: Record<string,
     };
   }
   const tasks: Record<string, unknown>[] = [];
+  const seenIds = new Set<string>();
   for (let i = 0; i < items.length; i += 1) {
     const it = items[i];
     if (!it || typeof it !== "object" || Array.isArray(it)) {
-      return {
-        error: {
-          code: "usage",
-          message: `batch item #${i + 1} must be a JSON object with a non-empty string "title". Nothing was sent.`,
-          example: TASKS_BATCH_EXAMPLE,
-          next: ["hrp tasks --help"],
-        },
-      };
+      return batchItemError(i, 'must be a JSON object with a non-empty string "title"');
     }
     const obj = it as Record<string, unknown>;
-    if (typeof obj.title !== "string" || !obj.title.trim()) {
-      return {
-        error: {
-          code: "usage",
-          message: `batch item #${i + 1} is missing a non-empty string "title". Nothing was sent.`,
-          example: TASKS_BATCH_EXAMPLE,
-          next: ["hrp tasks --help"],
-        },
-      };
+    const rawTitle = typeof obj.title === "string"
+      ? obj.title.replace(BATCH_EMOJI_RE, "").replace(/[\r\n\t]+/g, " ").replace(PEER_TEXT_FORBIDDEN_CHAR_RE, "").trim()
+      : "";
+    if (!rawTitle) {
+      return batchItemError(i, 'is missing a non-empty string "title"');
     }
+
+    if ("id" in obj && obj.id !== undefined) {
+      if (typeof obj.id !== "string" || !BATCH_TASK_ID_RE.test(obj.id.trim())) {
+        return batchItemError(i, `invalid id "${String(obj.id)}"`);
+      }
+      const cleanId = obj.id.trim();
+      if (seenIds.has(cleanId)) {
+        return batchItemError(i, `duplicate id "${cleanId}" within the same batch`);
+      }
+      seenIds.add(cleanId);
+    }
+
+    const rawDateVal = firstDefinedKey(obj, ["dateKey", "date_key", "date"]);
+    if (rawDateVal !== undefined && typeof rawDateVal !== "string") {
+      return batchItemError(i, "dateKey must be a string (YYYY-MM-DD, today, or backlog)");
+    }
+    const rawDate = typeof rawDateVal === "string" ? rawDateVal.trim() : "";
+    let dateKey = rawDate;
+    if (rawDate && rawDate !== "backlog" && rawDate !== "today" && !isValidCalendarDateKey(rawDate)) {
+      return batchItemError(i, `invalid dateKey "${rawDate}" (expected YYYY-MM-DD, today, or backlog)`);
+    }
+
+    const rawSchedVal = firstDefinedKey(obj, ["scheduledTime", "scheduled_time", "time"]);
+    if (rawSchedVal !== undefined && typeof rawSchedVal !== "string") {
+      return batchItemError(i, "scheduledTime must be a string (HH:MM or HH:MM-HH:MM)");
+    }
+    const scheduledTime = typeof rawSchedVal === "string" ? rawSchedVal.trim() : "";
+    if (scheduledTime && !TASK_SCHEDULED_TIME_RE.test(scheduledTime)) {
+      return batchItemError(i, `invalid scheduledTime "${scheduledTime}" (expected HH:MM or HH:MM-HH:MM)`);
+    }
+
+    const rawTriggerAt = firstDefinedKey(obj, ["triggerAt", "trigger_at"]);
+    let hasTriggerAt = false;
+    if (rawTriggerAt !== undefined && rawTriggerAt !== null) {
+      if (typeof rawTriggerAt === "number") {
+        if (!Number.isSafeInteger(rawTriggerAt) || rawTriggerAt <= 0) {
+          return batchItemError(i, "triggerAt must be a positive safe integer epoch ms");
+        }
+        hasTriggerAt = true;
+      } else if (typeof rawTriggerAt === "string" && rawTriggerAt.trim()) {
+        const parsedTs = Date.parse(rawTriggerAt.trim());
+        if (!Number.isFinite(parsedTs) || parsedTs <= 0) {
+          return batchItemError(i, `invalid ISO triggerAt "${rawTriggerAt}"`);
+        }
+        hasTriggerAt = true;
+      } else {
+        return batchItemError(i, "triggerAt must be a positive epoch ms or ISO timestamp string");
+      }
+    } else if (scheduledTime && dateKey && dateKey !== "backlog" && dateKey !== "today") {
+      const resolved = resolveCalendarWallClockToEpochMs(dateKey, scheduledTime);
+      if (resolved === null || !Number.isSafeInteger(resolved) || resolved < 0) {
+        return batchItemError(i, `scheduled time ${dateKey} ${scheduledTime} is invalid or before 1970-01-01`);
+      }
+    }
+
+    if (dateKey === "backlog" && scheduledTime && !hasTriggerAt) {
+      return batchItemError(i, "backlog task cannot set scheduledTime without an explicit dateKey or triggerAt");
+    }
+
+    const rawWake = firstDefinedKey(obj, ["triggerAssistant", "trigger_assistant", "wake"]);
+    if (rawWake !== undefined && typeof rawWake !== "boolean") {
+      return batchItemError(i, "triggerAssistant / wake must be a boolean");
+    }
+    const hasScheduleTarget = Boolean(hasTriggerAt || (dateKey !== "backlog" && scheduledTime));
+    if (rawWake === true && !hasScheduleTarget) {
+      return batchItemError(i, "triggerAssistant / wake=true requires a valid dateKey + scheduledTime or triggerAt");
+    }
+
+    const rawStatus = firstDefinedKey(obj, ["status"]);
+    if (rawStatus !== undefined && (typeof rawStatus !== "string" || !BATCH_TASK_STATUSES.has(rawStatus.trim().toLowerCase()))) {
+      return batchItemError(i, `invalid status "${String(rawStatus)}" (expected todo|doing|review|done)`);
+    }
+
+    const rawPriority = firstDefinedKey(obj, ["priority"]);
+    if (rawPriority !== undefined && (typeof rawPriority !== "string" || !BATCH_TASK_PRIORITIES.has(rawPriority.trim().toLowerCase()))) {
+      return batchItemError(i, `invalid priority "${String(rawPriority)}" (expected p0|p1|p2)`);
+    }
+
+    const rawUrl = firstDefinedKey(obj, ["sourceUrl", "source_url", "url"]);
+    if (rawUrl !== undefined) {
+      if (typeof rawUrl !== "string" || (rawUrl.trim() && !/^https?:\/\//i.test(rawUrl.trim()))) {
+        return batchItemError(i, "sourceUrl must be an http:// or https:// string");
+      }
+    }
+
+    for (const [label, keys] of [
+      ["goal", ["goal"]],
+      ["notes", ["notes", "note", "description"]],
+      ["sourceRef", ["sourceRef", "source_ref", "ref"]],
+      ["spaceKey", ["spaceKey", "space_key"]],
+      ["assigneeAgentKey", ["assigneeAgentKey", "assignee_agent_key", "assignee"]],
+      ["assigneeLabel", ["assigneeLabel", "assignee_label"]],
+    ] as const) {
+      const val = firstDefinedKey(obj, keys);
+      if (val !== undefined && typeof val !== "string") {
+        return batchItemError(i, `${label} must be a string`);
+      }
+    }
+
     tasks.push(obj);
   }
   return { tasks };

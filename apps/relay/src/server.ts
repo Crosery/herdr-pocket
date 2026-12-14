@@ -1206,17 +1206,14 @@ export class Relay {
           if (!current) throw new ConfigError(401, "unauthorized", "设备权限已失效");
           const callerId = current === "admin" ? "admin" : current.id;
           const callerLabel = current === "admin" ? "admin" : `${current.kind} "${current.name}"`;
-          const { isBatch, tasks } = buildHostTasksFromBody(body, {
+          const { isBatch, tasks, createdCount, updatedCount } = buildHostTasksFromBody(body, {
             now: Date.now(),
             deviceId: callerId,
             existingTask: (id) => this.workspace.getTask(id)?.task ?? null,
           });
-          let lastVersion = 0;
           const batchTag = randomBytes(6).toString("hex");
-          for (let i = 0; i < tasks.length; i += 1) {
-            const row = this.workspace.upsertTask(tasks[i]!, { mutation: `hrp-${callerId}-${batchTag}-${i}` });
-            lastVersion = row.version;
-          }
+          const rows = this.workspace.upsertTasks(tasks, { mutationPrefix: `hrp-${callerId}-${batchTag}` });
+          const lastVersion = rows.length > 0 ? rows[rows.length - 1]!.version : 0;
           if (lastVersion > 0) {
             this.toViewers({ type: "assistant_workspace", version: lastVersion });
           }
@@ -1224,11 +1221,13 @@ export class Relay {
             kind: "task",
             level: "info",
             ...(current === "admin" ? {} : { device: current.id }),
-            msg: `${callerLabel} upserted ${tasks.length} hrp task(s)`,
+            msg: `${callerLabel} upserted ${tasks.length} hrp task(s) (${createdCount} created, ${updatedCount} updated)`,
           });
           const out: HostTasksWriteResponse = {
             ok: true,
             count: tasks.length,
+            createdCount,
+            updatedCount,
             version: lastVersion,
             ...(!isBatch && tasks[0] ? { task: tasks[0] } : {}),
             tasks,

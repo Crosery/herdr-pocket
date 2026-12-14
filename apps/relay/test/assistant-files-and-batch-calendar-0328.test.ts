@@ -205,3 +205,115 @@ test("BUG-ASSISTANT-FILES-02: inspect_workspace read_file forwards offset and ex
   assert.equal((seenParams as Record<string, unknown> | null)?.offset, 2048);
   assert.match(res.out, /offset=3072/);
 });
+
+test("t4ks QA repro: UTF-8 mid-char offset=1 -> actual=3 advances nextOffset to 1027 (not 1025) in both Assistant read_file and inspect_workspace", async () => {
+  // 1. Plugin inspect_workspace read_file
+  const pluginRes = await executePluginTool(
+    "inspect_workspace",
+    { action: "read_file", cwd: "/repo", path: "zh.md", offset: 1, device: "dev-mac" },
+    {
+      plugins: { ...DEFAULT_PLUGINS, workspace: true },
+      webhooks: [],
+      resolveDevice: () => "dev-mac",
+      deviceName: () => "MacBook Pro",
+      requireConfirm: () => null,
+      callHost: async <T = unknown>(): Promise<T> =>
+        ({ text: "中文内容片段", binary: false, truncated: true, offset: 3, bytes: 1024, size: 3000 }) as T,
+    },
+  );
+  assert.ok(pluginRes);
+  assert.match(pluginRes.out, /offset=1027/, "must advance from actual UTF-8 start offset 3 + 1024 = 1027");
+  assert.doesNotMatch(pluginRes.out, /offset=1025/);
+
+  // 2. Core Assistant read_file
+  let turnStep = 0;
+  let observedToolResult = "";
+  const h = makeAssistantHarness(
+    (req) => {
+      turnStep += 1;
+      if (turnStep === 1) {
+        return {
+          stopReason: "tool_use",
+          model: "test-model",
+          content: [{ type: "tool_use", id: "r1", name: "read_file", input: { path: "/repo/zh.md", offset: 1, max_bytes: 1024 } }],
+        };
+      }
+      observedToolResult = JSON.stringify(req.messages);
+      return { stopReason: "end_turn", model: "test-model", content: [{ type: "text", text: "已读取" }] };
+    },
+    (_device, method) => {
+      assert.equal(method, "files.read");
+      return { path: "/repo/zh.md", size: 3000, mtime: 1, binary: false, truncated: true, offset: 3, bytes: 1024, text: "中文内容片段" };
+    },
+  );
+  try {
+    await runChatTurn(h.assistant, "读取 zh.md offset 1");
+    assert.match(observedToolResult, /已读 3\.\.1027/);
+    assert.match(observedToolResult, /offset=1027/);
+    assert.doesNotMatch(observedToolResult, /offset=1025/);
+  } finally {
+    h.cleanup();
+  }
+});
+
+test("t4ks QA repro: Assistant batch_create_calendar_tasks at 23:59:59.990 pins ONE todayKey across all 60 tasks (zero midnight split)", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "pocket-assistant-midnight-0328-"));
+  const store = new Store(join(dir, "relay.db"));
+  const sealer = new Sealer(join(dir, "relay.db.key"));
+  const workspace = store.workspace(sealer);
+  // 10ms before local midnight in the active runtime timezone (guaranteed to cross midnight if `now + i` is used for `dateKey`!).
+  const localMidnight = new Date(2026, 11, 15, 0, 0, 0, 0).getTime();
+  const nowBeforeMidnight = localMidnight - 10;
+  let step = 0;
+  const assistant = new Assistant({
+    store,
+    workspace,
+    host: {
+      agents: () => [],
+      devices: () => [],
+      call: async () => {
+        throw new Error("unexpected rpc");
+      },
+      toViewers: () => {},
+      log: () => {},
+    },
+    llm: async () => {
+      step += 1;
+      if (step === 1) {
+        return {
+          stopReason: "tool_use",
+          model: "test-model",
+          content: [
+            {
+              type: "tool_use",
+              id: "b60",
+              name: "batch_create_calendar_tasks",
+              input: {
+                tasks: Array.from({ length: 60 }, (_, i) => ({
+                  title: `跨零点任务 #${i + 1}`,
+                  date_key: "today",
+                  priority: "p1",
+                })),
+              },
+            },
+          ],
+        };
+      }
+      return { stopReason: "end_turn", model: "test-model", content: [{ type: "text", text: "已创建 60 条" }] };
+    },
+    promptEpoch: 0,
+    reminderTickMs: 600_000,
+    now: () => nowBeforeMidnight,
+  });
+  try {
+    await runChatTurn(assistant, "批量建 60 条今天的任务");
+    const all = workspace.listTasks();
+    assert.equal(all.length, 60);
+    const distinctDates = new Set(all.map((e) => e.task.dateKey));
+    assert.equal(distinctDates.size, 1, `expected all 60 tasks on one calendar day, got ${[...distinctDates].join(", ")}`);
+  } finally {
+    assistant.close();
+    store.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});

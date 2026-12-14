@@ -593,6 +593,81 @@ describe("hrp CLI end to end", () => {
     }
   });
 
+  test("t4ks QA repro: 60 valid + #61 bad date/pre-1970/dup-ID fails locally with 0 HTTP calls, and chunk-2 relay failure reports committedBeforeError truthfully", async () => {
+    let calls = 0;
+    const relay = await fakeTaskRelay((method, path, body) => {
+      calls += 1;
+      if (method === "POST" && path === "/v1/host/tasks") {
+        // Simulate chunk 2 hitting a 409 conflict after chunk 1 committed 60 items.
+        if (calls === 2) {
+          return { status: 409, body: { error: { code: "conflict", message: "任务 manual-1 来源为 manual" } } };
+        }
+        const created = (body.tasks as any[]).map((t, i) => ({
+          id: t.id ?? `task-c-${calls}-${i}`,
+          title: t.title,
+          dateKey: t.dateKey ?? "2026-12-15",
+          priority: "p1",
+          status: "todo",
+          source: "hrp",
+          createdAt: 1,
+          updatedAt: 1,
+        }));
+        return { status: 200, body: { ok: true, count: created.length, createdCount: created.length, updatedCount: 0, version: calls, tasks: created } };
+      }
+      return { status: 404, body: {} };
+    });
+    try {
+      // 1. 60 valid + #61 bad date 2026-02-31 -> exit 2, ZERO HTTP requests (0 partial writes!).
+      const badDate61 = [
+        ...Array.from({ length: 60 }, (_, i) => ({ title: `Valid ${i + 1}` })),
+        { title: "Bad date #61", dateKey: "2026-02-31" },
+      ];
+      const rBadDate = await runCli(["tasks", "batch", "--stdin", "--json"], relay.home, {}, JSON.stringify(badDate61));
+      assert.equal(rBadDate.status, 2);
+      assert.equal(calls, 0, "must reject #61 bad date BEFORE sending chunk 1");
+      assert.equal(JSON.parse(rBadDate.stdout).data.changed, false);
+
+      // 2. Duplicate ID at #1 and #61 across chunks -> exit 2, ZERO HTTP requests!
+      const dup61 = [
+        { id: "dup-x", title: "First" },
+        ...Array.from({ length: 59 }, (_, i) => ({ id: `ok-${i + 2}`, title: `Mid ${i + 2}` })),
+        { id: "dup-x", title: "Dup at #61" },
+      ];
+      const rDup = await runCli(["tasks", "batch", "--stdin", "--json"], relay.home, {}, JSON.stringify(dup61));
+      assert.equal(rDup.status, 2);
+      assert.equal(calls, 0, "must reject cross-chunk duplicate ID BEFORE sending chunk 1");
+      assert.match(JSON.parse(rDup.stdout).error.message, /duplicate id "dup-x"/);
+
+      // 3. Pre-1970 scheduled time at #61 -> exit 2, ZERO HTTP requests!
+      const pre1970 = [
+        ...Array.from({ length: 60 }, (_, i) => ({ title: `Valid ${i + 1}` })),
+        { title: "old", dateKey: "1969-12-31", scheduledTime: "09:30" },
+      ];
+      const rOld = await runCli(["tasks", "batch", "--stdin", "--json"], relay.home, {}, JSON.stringify(pre1970));
+      assert.equal(rOld.status, 2);
+      assert.equal(calls, 0, "must reject pre-1970 scheduled time BEFORE sending chunk 1");
+
+      // 4. Server-side failure on chunk 2 (e.g. 409 conflict on existing manual task) MUST report changed=true & committedBeforeError=60!
+      const conflict65 = [
+        ...Array.from({ length: 60 }, (_, i) => ({ id: `ok-${i + 1}`, title: `Chunk1 ${i + 1}` })),
+        ...Array.from({ length: 5 }, (_, i) => ({ id: `manual-${i + 1}`, title: `Chunk2 ${i + 1}` })),
+      ];
+      const rConflict = await runCli(["tasks", "batch", "--stdin", "--json"], relay.home, {}, JSON.stringify(conflict65));
+      assert.equal(rConflict.status, 1);
+      assert.equal(calls, 2);
+      const env = JSON.parse(rConflict.stdout);
+      assert.equal(env.data.changed, true, "must NOT lie with changed:false after chunk 1 committed");
+      assert.equal(env.data.committedBeforeError, 60);
+      assert.equal(env.data.committedChunks, 1);
+      assert.equal(env.data.failedChunkIndex, 2);
+      assert.equal(env.data.remainingCount, 5);
+      assert.equal(env.data.committedTaskIds.length, 60);
+      assert.match(env.error.message, /60 task\(s\).*ALREADY committed/);
+    } finally {
+      await relay.close();
+    }
+  });
+
   test("`hrp agents create` points at split; `hrp ls` points at agents list (ai mode shows Hint/Example)", async () => {
     const d = await fakeDaemon(() => ({ ok: false }));
     try {

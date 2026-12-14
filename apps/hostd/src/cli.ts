@@ -2692,14 +2692,37 @@ function printTasksHelp(ctx: OutputContext): void {
   process.stdout.write(`${lines.join("\n")}\n`);
 }
 
-/** Authenticated HTTP request to `/v1/host/tasks` with actionable status-code mapping. */
+interface PartialBatchCommitState {
+  committedBeforeError: number;
+  committedChunks: number;
+  failedChunkIndex: number;
+  remainingCount: number;
+  committedTaskIds: string[];
+}
+
+/** Authenticated HTTP request to `/v1/host/tasks` with actionable status-code mapping and truthful partial-commit reporting. */
 async function requestHostTasks<T>(
   ctx: OutputContext,
   command: string,
   cfg: HostConfig,
   path: string,
-  init: { method?: "GET" | "POST"; body?: unknown },
+  init: { method?: "GET" | "POST"; body?: unknown; partial?: PartialBatchCommitState },
 ): Promise<T> {
+  const partial = init.partial && init.partial.committedBeforeError > 0 ? init.partial : undefined;
+  const errorData: Record<string, unknown> = partial
+    ? {
+        changed: true,
+        committedBeforeError: partial.committedBeforeError,
+        committedChunks: partial.committedChunks,
+        failedChunkIndex: partial.failedChunkIndex,
+        remainingCount: partial.remainingCount,
+        committedTaskIds: partial.committedTaskIds,
+      }
+    : { changed: false };
+  const partialSuffix = partial
+    ? ` (WARNING: ${partial.committedBeforeError} task(s) from ${partial.committedChunks} earlier chunk(s) ALREADY committed before chunk #${partial.failedChunkIndex} failed; do NOT blindly replay already-committed tasks.)`
+    : "";
+
   let res: Response;
   try {
     res = await fetch(cfg.server.replace(/\/+$/, "") + path, {
@@ -2712,11 +2735,11 @@ async function requestHostTasks<T>(
       signal: AbortSignal.timeout(20_000),
     });
   } catch (e) {
-    failCtx(ctx, command, "relay_unreachable", unreachable(cfg.server, e).message, EXIT_FAIL, ["hrp status"]);
+    failCtx(ctx, command, "relay_unreachable", `${unreachable(cfg.server, e).message}${partialSuffix}`, EXIT_FAIL, ["hrp status"], errorData);
   }
   const json = (await res.json().catch(() => ({}))) as { error?: { code?: string; message?: string } };
   if (res.status === 401) {
-    failCtx(ctx, command, "unauthorized", json?.error?.message ?? "relay rejected host token (401)", EXIT_AUTH, ["hrp status", "hrp login"]);
+    failCtx(ctx, command, "unauthorized", `${json?.error?.message ?? "relay rejected host token (401)"}${partialSuffix}`, EXIT_AUTH, ["hrp status", "hrp login"], errorData);
   }
   if (res.status === 404) {
     failGuide(
@@ -2724,18 +2747,18 @@ async function requestHostTasks<T>(
       command,
       {
         code: "HOST_TASKS_UNSUPPORTED",
-        message: `relay does not expose ${HOST_TASKS_PATH} yet (HTTP 404).`,
+        message: `relay does not expose ${HOST_TASKS_PATH} yet (HTTP 404).${partialSuffix}`,
         hint: "Upgrade the relay server to a build that supports `/v1/host/tasks` (v0.3.28+).",
         next: ["hrp status", "hrp version --check"],
       },
       EXIT_FAIL,
-      { changed: false },
+      errorData,
     );
   }
   if (!res.ok) {
     const code = json?.error?.code ?? (res.status === 409 ? "conflict" : res.status === 400 ? "bad_request" : `http_${res.status}`);
-    const message = json?.error?.message ?? `HTTP ${res.status}`;
-    failCtx(ctx, command, code, message, res.status === 400 ? EXIT_USAGE : EXIT_FAIL, ["hrp tasks --help"], { changed: false });
+    const message = `${json?.error?.message ?? `HTTP ${res.status}`}${partialSuffix}`;
+    failCtx(ctx, command, code, message, res.status === 400 ? EXIT_USAGE : EXIT_FAIL, ["hrp tasks --help"], errorData);
   }
   return json as T;
 }
@@ -2790,7 +2813,7 @@ function renderTaskListRows(ctx: OutputContext, command: string, res: HostTasksL
 function renderTasksWriteResult(
   ctx: OutputContext,
   command: string,
-  data: { count: number; version: number; chunks?: number; task?: WorkspaceTask; tasks: WorkspaceTask[] },
+  data: { count: number; createdCount?: number; updatedCount?: number; version: number; chunks?: number; task?: WorkspaceTask; tasks: WorkspaceTask[] },
 ): void {
   const next = ["hrp tasks list --json"];
   if (ctx.mode === "json") {
@@ -2971,6 +2994,8 @@ async function tasksCommand(argv: string[], leadingFlags: OutputModeFlags): Prom
     });
     renderTasksWriteResult(ctx, "tasks add", {
       count: res.count,
+      ...(res.createdCount !== undefined ? { createdCount: res.createdCount } : {}),
+      ...(res.updatedCount !== undefined ? { updatedCount: res.updatedCount } : {}),
       version: res.version,
       ...(res.task ? { task: res.task } : {}),
       tasks: res.tasks,
@@ -3030,6 +3055,8 @@ async function tasksCommand(argv: string[], leadingFlags: OutputModeFlags): Prom
 
   const cfg = needConfig(ctx, "tasks batch");
   const allCreated: WorkspaceTask[] = [];
+  let createdCount = 0;
+  let updatedCount = 0;
   let lastVersion = 0;
   let chunks = 0;
   for (let offset = 0; offset < batchParsed.tasks.length; offset += HOST_TASKS_MAX_BATCH) {
@@ -3037,13 +3064,28 @@ async function tasksCommand(argv: string[], leadingFlags: OutputModeFlags): Prom
     const res = await requestHostTasks<HostTasksWriteResponse>(ctx, "tasks batch", cfg, HOST_TASKS_PATH, {
       method: "POST",
       body: { tasks: chunk },
+      ...(allCreated.length > 0
+        ? {
+            partial: {
+              committedBeforeError: allCreated.length,
+              committedChunks: chunks,
+              failedChunkIndex: chunks + 1,
+              remainingCount: batchParsed.tasks.length - offset,
+              committedTaskIds: allCreated.map((t) => t.id),
+            },
+          }
+        : {}),
     });
     allCreated.push(...res.tasks);
+    createdCount += res.createdCount ?? res.tasks.length;
+    updatedCount += res.updatedCount ?? 0;
     lastVersion = res.version;
     chunks += 1;
   }
   renderTasksWriteResult(ctx, "tasks batch", {
     count: allCreated.length,
+    createdCount,
+    updatedCount,
     version: lastVersion,
     chunks,
     tasks: allCreated,

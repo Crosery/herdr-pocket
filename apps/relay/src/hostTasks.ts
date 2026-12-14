@@ -174,12 +174,13 @@ function buildOneHostTask(
   raw: unknown,
   opts: {
     now: number;
+    todayKey: string;
     deviceId: string;
     existingTask: (id: string) => WorkspaceTask | null;
     tz: string;
     labelPrefix: string;
   },
-): WorkspaceTask {
+): { task: WorkspaceTask; isUpdate: boolean } {
   const p = opts.labelPrefix;
   if (!isRecord(raw)) {
     throw new ConfigError(400, "bad_request", `${p}任务项必须是 JSON 对象`);
@@ -219,7 +220,7 @@ function buildOneHostTask(
   if (rawDate === "backlog") {
     dateKey = "backlog";
   } else if (!rawDate || rawDate === "today") {
-    dateKey = zonedDateKey(opts.now);
+    dateKey = opts.todayKey;
   } else if (isValidCalendarDateKey(rawDate)) {
     dateKey = rawDate;
   } else {
@@ -254,11 +255,11 @@ function buildOneHostTask(
     }
   } else if (scheduledTime && dateKey !== "backlog") {
     const resolved = resolveCalendarWallClockToEpochMs(dateKey, scheduledTime, opts.tz);
-    if (resolved === null) {
+    if (resolved === null || !Number.isSafeInteger(resolved) || resolved < 0) {
       throw new ConfigError(
         400,
         "bad_request",
-        `${p}排期时间 ${dateKey} ${scheduledTime} 在当前时区（${opts.tz}）不存在，请调整时间或提供精确 ISO triggerAt`,
+        `${p}排期时间 ${dateKey} ${scheduledTime} 在当前时区（${opts.tz}）无效或超出有效时间戳范围（需 1970-01-01 之后）`,
       );
     }
     triggerAt = resolved;
@@ -360,7 +361,7 @@ function buildOneHostTask(
     (existing.scheduledTime ?? "") === scheduledTime &&
     existing.triggerAt === triggerAt;
 
-  return {
+  const task: WorkspaceTask = {
     id: taskId,
     title,
     ...(goal ? { goal } : {}),
@@ -386,11 +387,13 @@ function buildOneHostTask(
     createdAt: existing?.createdAt ?? opts.now,
     updatedAt: opts.now,
   };
+  return { task, isUpdate: existing !== null };
 }
 
 /**
  * Validates a single-task or batch `{ tasks: [...] }` payload for `POST /v1/host/tasks`.
- * All items are validated before any write occurs (all-or-nothing validation).
+ * All items are validated before any write occurs (all-or-nothing validation), and `todayKey`
+ * is pinned once for the entire batch so midnight transitions never split `"today"` tasks.
  */
 export function buildHostTasksFromBody(
   body: unknown,
@@ -400,8 +403,9 @@ export function buildHostTasksFromBody(
     existingTask: (id: string) => WorkspaceTask | null;
     tz?: string;
   },
-): { isBatch: boolean; tasks: WorkspaceTask[] } {
+): { isBatch: boolean; tasks: WorkspaceTask[]; createdCount: number; updatedCount: number } {
   const tz = opts.tz ?? timeZone();
+  const todayKey = zonedDateKey(opts.now, tz);
   if (!isRecord(body)) {
     throw new ConfigError(400, "bad_request", "请求体必须是任务对象或 { tasks: [...] }");
   }
@@ -422,29 +426,40 @@ export function buildHostTasksFromBody(
     }
     const seenIds = new Set<string>();
     const tasks: WorkspaceTask[] = [];
+    let createdCount = 0;
+    let updatedCount = 0;
     for (let i = 0; i < body.tasks.length; i += 1) {
       const built = buildOneHostTask(body.tasks[i], {
         now: opts.now + i,
+        todayKey,
         deviceId: opts.deviceId,
         existingTask: opts.existingTask,
         tz,
         labelPrefix: `第 ${i + 1} 条任务：`,
       });
-      if (seenIds.has(built.id)) {
-        throw new ConfigError(400, "bad_request", `第 ${i + 1} 条任务：批量请求内存在重复 id "${built.id}"`);
+      if (seenIds.has(built.task.id)) {
+        throw new ConfigError(400, "bad_request", `第 ${i + 1} 条任务：批量请求内存在重复 id "${built.task.id}"`);
       }
-      seenIds.add(built.id);
-      tasks.push(built);
+      seenIds.add(built.task.id);
+      if (built.isUpdate) updatedCount += 1;
+      else createdCount += 1;
+      tasks.push(built.task);
     }
-    return { isBatch: true, tasks };
+    return { isBatch: true, tasks, createdCount, updatedCount };
   }
 
   const single = buildOneHostTask(body, {
     now: opts.now,
+    todayKey,
     deviceId: opts.deviceId,
     existingTask: opts.existingTask,
     tz,
     labelPrefix: "",
   });
-  return { isBatch: false, tasks: [single] };
+  return {
+    isBatch: false,
+    tasks: [single.task],
+    createdCount: single.isUpdate ? 0 : 1,
+    updatedCount: single.isUpdate ? 1 : 0,
+  };
 }
