@@ -7,7 +7,7 @@
     "orientation": "portrait",
     "icon": "./assets/brand/icon-1024.png",
     "userInterfaceStyle": "automatic",
-    "backgroundColor": "#FEE9F2",
+    "backgroundColor": "#FFFFFF",
     "ios": {
       "bundleIdentifier": "dev.crosery.herdrpocket",
       "supportsTablet": false,
@@ -25,7 +25,8 @@
       "package": "dev.crosery.herdrpocket",
       "adaptiveIcon": {
         "foregroundImage": "./assets/brand/adaptive-foreground.png",
-        "backgroundColor": "#FEE9F2"
+        "monochromeImage": "./assets/android-icon-monochrome.png",
+        "backgroundColor": "#FFFFFF"
       },
       "predictiveBackGestureEnabled": false,
       "softwareKeyboardLayoutMode": "resize",
@@ -82,10 +83,10 @@
           "image": "./assets/brand/logo.png",
           "imageWidth": 200,
           "resizeMode": "contain",
-          "backgroundColor": "#FEE9F2",
+          "backgroundColor": "#FFFFFF",
           "dark": {
             "image": "./assets/brand/logo.png",
-            "backgroundColor": "#1E1A26"
+            "backgroundColor": "#0E0F12"
           }
         }
       ],

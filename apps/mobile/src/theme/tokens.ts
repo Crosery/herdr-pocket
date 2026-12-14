@@ -116,6 +116,13 @@ export interface Palette {
   status: Record<AgentStatus, ColorPair>;
   spaceSwatches: readonly ColorPair[];
   syntax: SyntaxPalette;
+  /** Alma architectural monochrome semantic status dots & WCAG-AA readable labels on `surface`. */
+  almaDotBlocked: string;
+  almaDotWorking: string;
+  almaDotDone: string;
+  almaBlockedText: string;
+  almaDoneText: string;
+  almaWorkingText: string;
 }
 
 const HEX6_RE = /^#[0-9a-fA-F]{6}$/;
@@ -190,8 +197,8 @@ export function makePalette(dark: boolean, pack?: MobileThemePackV1 | null): Pal
   const surface = pickHex("surface", effectiveDark ? "#16171C" : "#FFFFFF");
   const surface2 = pickHex("surface-2", effectiveDark ? "#1E2027" : "#F8F9FA");
   const surface3 = pickHex("surface-3", effectiveDark ? "#272932" : "#F1F3F5");
-  const ink = pickHex("ink", effectiveDark ? "#F4F4F5" : "#111827");
-  const muted = pickHex("muted", effectiveDark ? "#A1A1AA" : "#52525B");
+  const ink = pickHex("ink", effectiveDark ? "#F4F5F8" : "#111214");
+  const muted = pickHex("muted", effectiveDark ? "#A1A6B2" : "#686D78");
   const faint = pickHex("faint", "#71717A");
   const divider = pickHex("divider", effectiveDark ? "#2A2D37" : "#E5E7EB");
   const lineSoft = pickCss("line-soft", effectiveDark ? "rgba(244, 244, 245, 0.09)" : "rgba(15, 23, 42, 0.08)");
@@ -271,6 +278,14 @@ export function makePalette(dark: boolean, pack?: MobileThemePackV1 | null): Pal
     punctuation: synPunct,
   };
 
+  const surfaceHex6 = toHex6(surface, effectiveDark ? "#16171C" : "#FFFFFF");
+  const almaDotBlocked = effectiveDark ? "#F59E0B" : "#D97706";
+  const almaDotWorking = effectiveDark ? "#818CF8" : "#4F46E5";
+  const almaDotDone = effectiveDark ? "#10B981" : "#059669";
+  const almaBlockedText = ensureReadable(effectiveDark ? "#FBBF24" : "#B45309", surfaceHex6);
+  const almaDoneText = ensureReadable(effectiveDark ? "#34D399" : "#047857", surfaceHex6);
+  const almaWorkingText = ensureReadable(effectiveDark ? "#A5B4FC" : "#4338CA", surfaceHex6);
+
   return {
     dark: effectiveDark,
     pageTop,
@@ -323,6 +338,12 @@ export function makePalette(dark: boolean, pack?: MobileThemePackV1 | null): Pal
     status,
     spaceSwatches,
     syntax,
+    almaDotBlocked,
+    almaDotWorking,
+    almaDotDone,
+    almaBlockedText,
+    almaDoneText,
+    almaWorkingText,
   };
 }
 

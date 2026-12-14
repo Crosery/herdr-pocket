@@ -129,7 +129,7 @@ export const useSettings = create<SettingsState>()(
       showShells: false,
       hostFilter: null,
       foldedGroups: [],
-      agentGrouping: "space",
+      agentGrouping: "status",
       lastCreateHost: null,
       termKeys: null,
       termInput: "pad",
