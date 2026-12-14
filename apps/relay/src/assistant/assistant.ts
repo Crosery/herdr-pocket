@@ -308,6 +308,7 @@ export class Assistant {
   private items: AssistantItem[];
   private reminders: Reminder[];
   private activeCalendarTriggers = new Set<string>();
+  private calendarScan?: { token: string; zone: string; nextDueAt: number };
   private chain: Promise<unknown> = Promise.resolve();
   private busy = false;
   private queued = false;
@@ -2433,13 +2434,20 @@ export class Assistant {
   tickCalendarTasks(): Promise<void>[] {
     if (this.closed || !this.workspace) return [];
     const now = this.now();
+    // Read before scanning so any concurrent edit or trigger watermark invalidates this scan.
+    const token = this.workspace.changeToken();
+    const zone = timeZone();
+    const last = this.calendarScan;
+    if (last?.token === token && last.zone === zone && now < last.nextDueAt) return [];
+    let nextDueAt = Infinity;
     const launched: Promise<void>[] = [];
     for (const { task } of this.workspace.listTasks()) {
       if (!task.triggerAssistant || task.status === "done") continue;
-      const dueAt = resolveScheduledTaskDueAt(task);
-      if (dueAt === null || dueAt > now) continue;
-      if ((task.lastTriggeredAt ?? 0) >= dueAt) continue;
-      if (this.activeCalendarTriggers.has(task.id)) continue;
+      const dueAt = resolveScheduledTaskDueAt(task, zone);
+      if (dueAt === null || (task.lastTriggeredAt ?? 0) >= dueAt) continue;
+      // Leave due work eligible for the next tick if in flight or the watermark write fails.
+      nextDueAt = Math.min(nextDueAt, dueAt);
+      if (dueAt > now || this.activeCalendarTriggers.has(task.id)) continue;
 
       this.activeCalendarTriggers.add(task.id);
       // Persist watermark before launching async analysis so concurrent ticks or crashes never double-fire.
@@ -2464,6 +2472,7 @@ export class Assistant {
       });
       launched.push(job);
     }
+    this.calendarScan = { token, zone, nextDueAt };
     return launched;
   }
 

@@ -121,6 +121,16 @@ export class WorkspaceStore {
     }
   }
 
+  /** Local writes (including tombstones) always advance version. SQLite's data_version
+   * also catches commits from other connections, even edits to older rows in place. */
+  changeToken(): string {
+    const row = this.db.prepare(`
+      SELECT data_version || ':' || COALESCE((SELECT MAX(version) FROM assistant_workspace), 0) AS token
+      FROM pragma_data_version
+    `).get()!;
+    return row.token as string;
+  }
+
   /** Lists all active (non-deleted) calendar tasks directly from the sealed workspace store. */
   listTasks(): Array<{ task: WorkspaceTask; version: number; savedAt: number }> {
     const out: Array<{ task: WorkspaceTask; version: number; savedAt: number }> = [];
