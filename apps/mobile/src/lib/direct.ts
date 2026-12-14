@@ -4,7 +4,7 @@
  * a one-use direct.offer key and DirectCipher. WebRTC uses relay-authenticated SDP and DTLS.
  */
 import { chacha20poly1305 } from "@noble/ciphers/chacha.js";
-import { DIRECT_FROM_PHONE, DIRECT_PATH, DirectCipher, type DirectAead, type DirectOffer, type RpcError, type RpcMethod, type StreamKind, type TransportTraffic } from "@herdr-pocket/protocol";
+import { DIRECT_FROM_PHONE, DIRECT_PATH, DirectCipher, portalFrameAckBudgetMs, type DirectAead, type DirectOffer, type RpcError, type RpcMethod, type StreamKind, type TransportTraffic } from "@herdr-pocket/protocol";
 
 import type { MobileRtc } from "./mobileRtc";
 
@@ -428,6 +428,8 @@ export class DirectLink {
     }
     const id = `d${Date.now().toString(36)}${(this.seq++).toString(36)}`;
     const startedAt = Date.now();
+    const ackBudget = portalFrameAckBudgetMs(method, params, this.kind);
+    if (ackBudget !== null) timeoutMs = Math.min(timeoutMs, ackBudget);
     return new Promise((resolve, reject) => {
       let dueAt = startedAt + timeoutMs;
       let wakeExtended = false;
@@ -439,6 +441,13 @@ export class DirectLink {
       };
       const onTimeout = () => {
         if (this.pending.get(id) !== entry) return;
+        // A frame receipt can expire before a normal round trip. Leave link
+        // health to pings and ordinary RPCs, even when resuming from background.
+        if (ackBudget !== null) {
+          this.pending.delete(id);
+          reject(new DirectError("timeout", "画面确认超时", true));
+          return;
+        }
         const firedAt = Date.now();
         if (directRpcTimeoutVerdict({ firedAt, dueAt, wakeExtended }) === "extend_wake_grace") {
           wakeExtended = true;

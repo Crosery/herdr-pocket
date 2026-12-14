@@ -4,6 +4,7 @@ import {
   TransportTraffic,
   type WebRtcAnswerResult,
   PROTOCOL_VERSION,
+  portalFrameAckBudgetMs,
   SAFE_IDEMPOTENT_READ_RPCS,
   type Agent,
   type ClientFrame,
@@ -985,6 +986,8 @@ class SocketLink implements Link {
 
   private relayCall(to: string, method: RpcMethod, params: unknown, timeoutMs: number, signal?: AbortSignal): Promise<unknown> {
     const id = `m${Date.now().toString(36)}${(this.seq++).toString(36)}`;
+    const ackBudget = portalFrameAckBudgetMs(method, params, "relay");
+    if (ackBudget !== null) timeoutMs = Math.min(timeoutMs, ackBudget);
     return new Promise((resolve, reject) => {
       const detach = () => signal?.removeEventListener("abort", cancel);
       const timer = setTimeout(() => {

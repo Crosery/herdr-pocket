@@ -3,6 +3,7 @@ import { randomBytes } from "node:crypto";
 import { existsSync, readdirSync } from "node:fs";
 import { stat } from "node:fs/promises";
 import { basename, dirname, resolve } from "node:path";
+import { PORTAL_HEARTBEAT_MS } from "@herdr-pocket/protocol";
 import type {
   Agent,
   HostPortalCapabilities,
@@ -78,9 +79,6 @@ const ABR_MIN_WIDTH = 960;
 const ABR_COOLDOWN_MS = 4_000;
 const ABR_SLOW_WIDTH_FACTOR = 0.82;
 const ABR_BROWSER_MIN_QUALITY = 40; // Page.startScreencast clamps JPEGs at 40.
-// A missing ACK must not strand the last still. Allow one fresh frame per heartbeat
-// while feedback is unavailable, without starting a polling loop on a quiet page.
-const PORTAL_HEARTBEAT_MS = 400;
 const AUTO_DEDUP_MS = 4000;
 const PENDING_WINDOW_INTENT_TTL_MS = 8000;
 const EGO_SPACE_SYNC_MS = 2500;

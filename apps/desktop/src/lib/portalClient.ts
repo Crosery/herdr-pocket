@@ -1716,7 +1716,8 @@ export function subscribePortalFrames(
       const seq = pendingAckSeq;
       ackInFlight = true;
       lastAckedSeq = seq;
-      void rpcCall(hostId, "portal.input", { portalId, input: { type: "ack", seq } }, 4000)
+      // The active transport bounds this receipt by the host's next probe.
+      void rpcCall(hostId, "portal.input", { portalId, input: { type: "ack", seq } })
         .then(() => {
           consecutiveAckTimeouts = 0;
         })
@@ -1756,7 +1757,7 @@ export function subscribePortalFrames(
             ackTimer = setTimeout(flushAck, backoffMs);
             return;
           }
-          if (pendingLanAck || pendingAckSeq - lastAckedSeq >= 2) {
+          if (consecutiveAckTimeouts || pendingLanAck || pendingAckSeq - lastAckedSeq >= 2) {
             flushAck();
           } else {
             ackTimer = setTimeout(flushAck, isLocalLoopbackHost ? 20 : 28);
