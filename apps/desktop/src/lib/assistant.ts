@@ -517,3 +517,55 @@ export async function updateAssistantSettings(patch: Partial<AssistantSettings>)
   assistantStore.set({ settings: next });
   return next;
 }
+
+export interface AssistantWebSearchProviderView {
+  id: "brave" | "exa" | "tavily" | "perplexity" | "firecrawl" | "jina" | "searxng" | "duckduckgo";
+  configured: boolean;
+  keyless?: boolean;
+  hint?: string | null;
+  source: "server" | "override" | null;
+}
+
+export interface AssistantWebSearchView {
+  order: AssistantWebSearchProviderView["id"][];
+  fetchMode: "auto" | "direct";
+  providers: AssistantWebSearchProviderView[];
+}
+
+const DEMO_WEB_SEARCH_VIEW: AssistantWebSearchView = {
+  order: ["brave", "exa", "tavily", "perplexity", "firecrawl", "jina", "searxng", "duckduckgo"],
+  fetchMode: "auto",
+  providers: [
+    { id: "brave", configured: true, hint: "demo", source: "server" },
+    { id: "exa", configured: true, hint: "demo", source: "server" },
+    { id: "firecrawl", configured: true, hint: "demo", source: "server" },
+    { id: "tavily", configured: false, hint: null, source: null },
+    { id: "perplexity", configured: false, hint: null, source: null },
+    { id: "jina", configured: false, hint: null, source: null },
+    { id: "searxng", configured: false, hint: null, source: null },
+    { id: "duckduckgo", configured: true, keyless: true, hint: null, source: "server" },
+  ],
+};
+
+export async function loadAssistantWebSearch(): Promise<AssistantWebSearchView> {
+  const server = settingsStore.get().server;
+  if (server && isMockServer(server)) {
+    return DEMO_WEB_SEARCH_VIEW;
+  }
+  return assistantApi<AssistantWebSearchView>("/v1/assistant/web-search");
+}
+
+export async function saveAssistantWebSearch(patch: {
+  order?: string[];
+  fetchMode?: "auto" | "direct";
+  keys?: Record<string, string | null>;
+}): Promise<AssistantWebSearchView> {
+  const server = settingsStore.get().server;
+  if (server && isMockServer(server)) {
+    return {
+      ...DEMO_WEB_SEARCH_VIEW,
+      ...(patch.fetchMode ? { fetchMode: patch.fetchMode } : {}),
+    };
+  }
+  return assistantApi<AssistantWebSearchView>("/v1/assistant/web-search", { body: patch });
+}

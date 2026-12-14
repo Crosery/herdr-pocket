@@ -1166,18 +1166,20 @@
 }
 
 
-/* ── Wave C: Cherry Studio / LobeChat Master-Detail Providers Studio ── */
+/* ── Wave C + Dual-Driver Studio (Cloud Model + Local Agent Harness) ── */
 .pv-studio {
   display: grid;
-  grid-template-columns: 200px minmax(0, 1fr);
-  gap: 12px;
-  align-items: start;
+  grid-template-columns: 224px minmax(0, 1fr);
+  gap: 14px;
+  align-items: stretch;
+  min-height: 480px;
   min-width: 0;
 }
 
 @media (max-width: 780px) {
   .pv-studio {
     grid-template-columns: 1fr;
+    min-height: 0;
   }
 }
 
@@ -1190,6 +1192,56 @@
   border: 1px solid var(--divider);
   background: var(--surface);
   min-width: 0;
+}
+
+.pv-driver-seg {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 3px;
+  padding: 3px;
+  border-radius: 9px;
+  background: var(--surface-2);
+  border: 1px solid var(--divider);
+  margin-bottom: 4px;
+}
+
+.pv-driver-seg-btn {
+  appearance: none;
+  border: 1px solid transparent;
+  background: transparent;
+  color: var(--muted);
+  height: 27px;
+  padding: 0 6px;
+  border-radius: 7px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 4px;
+  font-size: calc(11.5px * var(--ts, 1));
+  font-weight: 600;
+  cursor: pointer;
+  transition: background 0.14s ease, color 0.14s ease, border-color 0.14s ease, box-shadow 0.14s ease;
+}
+
+.pv-driver-seg-btn:hover {
+  color: var(--ink);
+}
+
+.pv-driver-seg-btn.is-active {
+  background: var(--surface);
+  border-color: var(--divider);
+  color: var(--ink);
+  box-shadow: 0 1px 2px color-mix(in srgb, var(--ink) 8%, transparent);
+}
+
+.pv-rail-live-tag {
+  padding: 1px 6px;
+  border-radius: 999px;
+  background: var(--mint-soft);
+  color: var(--mint-text);
+  font-size: calc(10px * var(--ts, 1));
+  font-weight: 700;
+  flex: none;
 }
 
 .pv-rail-sep {
@@ -1396,12 +1448,12 @@
 }
 
 .pv-rail-foot {
-  margin-top: 4px;
-  padding-top: 8px;
+  margin-top: auto;
+  padding-top: 10px;
   border-top: 1px solid var(--divider);
   display: flex;
   flex-direction: column;
-  gap: 4px;
+  gap: 5px;
 }
 
 .pv-rail-reset {
@@ -1551,4 +1603,150 @@
   flex-wrap: wrap;
   padding-top: 12px;
   border-top: 1px solid var(--divider);
+}
+
+/* Local Agent Harness Driver Studio */
+.pv-detail-ic.is-accent {
+  background: var(--accent-soft);
+  border-color: color-mix(in srgb, var(--line-pink) 65%, transparent);
+  color: var(--accent-text);
+}
+
+.pv-harness-sec {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.pv-harness-sec-hd {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+  font-size: calc(12px * var(--ts, 1));
+  font-weight: 700;
+  color: var(--ink);
+}
+
+.pv-harness-sec-hd .faint {
+  font-size: calc(11px * var(--ts, 1));
+  font-weight: 450;
+}
+
+.pv-harness-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(176px, 1fr));
+  gap: 8px;
+}
+
+.pv-harness-card {
+  appearance: none;
+  border: 1px solid var(--divider);
+  background: var(--surface-2);
+  color: var(--ink);
+  padding: 9px 10px;
+  border-radius: 10px;
+  display: flex;
+  align-items: center;
+  gap: 9px;
+  text-align: left;
+  cursor: pointer;
+  min-width: 0;
+  transition: border-color 0.14s ease, background 0.14s ease, transform 0.12s ease;
+}
+
+.pv-harness-card:hover {
+  border-color: var(--line-pink);
+  background: var(--surface);
+}
+
+.pv-harness-card.is-active {
+  border-color: var(--primary);
+  background: color-mix(in srgb, var(--accent-soft) 68%, var(--surface));
+}
+
+.pv-harness-ic {
+  width: 28px;
+  height: 28px;
+  border-radius: 8px;
+  background: var(--surface);
+  border: 1px solid var(--divider);
+  display: grid;
+  place-items: center;
+  flex: none;
+}
+
+.pv-harness-meta {
+  flex: 1 1 auto;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+}
+
+.pv-harness-meta strong {
+  font-size: calc(12.5px * var(--ts, 1));
+  font-weight: 650;
+}
+
+.pv-harness-meta small {
+  font-size: calc(11px * var(--ts, 1));
+  color: var(--muted);
+}
+
+.pv-harness-check {
+  color: var(--accent-text);
+  flex: none;
+}
+
+.pv-harness-sessions {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  max-height: 220px;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+}
+
+.pv-harness-session-row {
+  appearance: none;
+  border: 1px solid var(--divider);
+  background: var(--surface);
+  color: var(--ink);
+  padding: 8px 10px;
+  border-radius: 9px;
+  display: flex;
+  align-items: center;
+  gap: 9px;
+  text-align: left;
+  cursor: pointer;
+  min-width: 0;
+  transition: border-color 0.14s ease, background 0.14s ease;
+}
+
+.pv-harness-session-row:hover {
+  border-color: var(--line-pink);
+  background: var(--surface-2);
+}
+
+.pv-harness-session-row.is-active {
+  border-color: var(--primary);
+  background: color-mix(in srgb, var(--accent-soft) 55%, var(--surface));
+}
+
+.pv-harness-pick {
+  font-size: calc(11px * var(--ts, 1));
+  color: var(--muted);
+  flex: none;
+}
+
+.pv-harness-empty {
+  padding: 14px 12px;
+  border-radius: 9px;
+  border: 1px dashed var(--divider);
+  background: var(--surface-2);
+  color: var(--muted);
+  font-size: calc(12px * var(--ts, 1));
+  text-align: center;
 }

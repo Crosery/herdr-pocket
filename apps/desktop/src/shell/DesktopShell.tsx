@@ -2366,21 +2366,24 @@ export function DesktopShell({
       className={`v3${collapsed ? " collapsed" : ""}${workbenchMode === "assistant" ? " is-assistant-mode" : ""}`}
       style={{ "--v3-sidebar-effective": collapsed ? "48px" : `${sidebarWidth}px` } as CSSProperties}
     >
-      {workbenchMode === "assistant" ? (
-        <PureAssistantStage />
-      ) : (
-        <>
-          <ShellSidebar
-            collapsed={collapsed}
-            canToggle={canToggleSidebar}
-            onToggle={onToggleSidebar}
-            onConnectRelay={onConnectRelay}
-            onPairPhone={onPairPhone}
-            onNewAgent={newAgent}
-            onNewSpace={newSpace}
-            onNewTerminal={handleSidebarNewTerminal}
-          />
-          <div className="v3-work">
+      {/* Unified ChatGPT/Dot-style persistent left sidebar across both Work & Xiaoyang Assistant */}
+      <ShellSidebar
+        collapsed={collapsed}
+        canToggle={canToggleSidebar}
+        onToggle={onToggleSidebar}
+        onConnectRelay={onConnectRelay}
+        onPairPhone={onPairPhone}
+        onNewAgent={newAgent}
+        onNewSpace={newSpace}
+        onNewTerminal={handleSidebarNewTerminal}
+      />
+      <div className="v3-work">
+        {workbenchMode === "assistant" ? (
+          <div key="stage-assistant" className="v3-stage-surface is-assistant-enter">
+            <PureAssistantStage />
+          </div>
+        ) : (
+          <div key="stage-work" className="v3-stage-surface is-work-enter">
             <ShellTabs onNewTerminal={handleShellNewTerminal} onNewAgent={handleShellNewAgent} padForLights={collapsed} />
             <div className="v3-body">
               <ShellMain
@@ -2393,8 +2396,8 @@ export function DesktopShell({
             </div>
             <ShellStatus onConnectRelay={onConnectRelay} />
           </div>
-        </>
-      )}
+        )}
+      </div>
 
       <DesktopShellLiveSync />
       {palette ? (

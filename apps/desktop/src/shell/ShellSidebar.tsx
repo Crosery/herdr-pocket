@@ -1,4 +1,4 @@
-import { memo, useCallback, useEffect, useMemo, useRef, useState, type CSSProperties, type DragEvent as ReactDragEvent, type ReactNode } from "react";
+import { memo, useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore, type CSSProperties, type DragEvent as ReactDragEvent, type ReactNode } from "react";
 import { createPortal } from "react-dom";
 import { Bot, Calendar, Check, ChevronDown, ChevronRight, Cloud, Columns2, FolderKanban, Laptop, ListFilter, PanelLeft, Pencil, Plus, QrCode, Radio, Rows2, Search, Server, Settings, Sparkles, SquareArrowOutUpRight, Terminal, Trash2, Ungroup, Wifi, X } from "lucide-react";
 import { buildSwarmHiveOverview, type Agent, type SubSession } from "@herdr-pocket/protocol";
@@ -32,7 +32,20 @@ import {
 import { setInteractiveResizeActive } from "./splitMotion";
 import { isDesktopUpdateBadgeVisible, updateStore } from "../lib/updates";
 import { useVisibleTick } from "../lib/layout";
-import { endPanelDrag, endTabDrag, hasTabDrag, readTabDrag, startPanelDrag } from "../lib/fileDrag";
+import {
+  endPanelDrag,
+  endSpaceDrag,
+  endTabDrag,
+  getActiveSpaceDrag,
+  hasSpaceDrag,
+  hasTabDrag,
+  readSpaceDrag,
+  readTabDrag,
+  startPanelDrag,
+  startSpaceDrag,
+  subscribeSpaceDrag,
+} from "../lib/fileDrag";
+import { assistantStore } from "../lib/assistant";
 import { hasWorkingSubagents, isOnlySubagentsWorking, lastChange, listGroup, shortAgo, type ListGroup } from "./agentInfo";
 import { pullHostDocNow } from "./herdrDocSync";
 import { formatSidebarAgentRow } from "./sidebarAgentRow";
@@ -51,6 +64,7 @@ import { SPACE_ICON_PRESETS, SpaceTileIcon, setCustomSpaceIcon, spaceIconStore }
 import {
   combineSpacesIntoGroup,
   inferSpaceGroupVisual,
+  moveSpaceIntoGroup,
   removeSpaceFromGroup,
   renameSpaceGroup,
   spaceGroupsStore,
@@ -692,8 +706,6 @@ const SidebarAgentRow = memo(function SidebarAgentRow({
   );
 });
 
-const SPACE_DRAG_MIME = "application/x-herdr-pocket-space-key";
-
 const SidebarSpaceRow = memo(function SidebarSpaceRow({
   space,
   machineName,
@@ -708,6 +720,7 @@ const SidebarSpaceRow = memo(function SidebarSpaceRow({
   isSplitPeerHover,
   spaceGroupsEnabled,
   inGroupId,
+  isBeingDragged,
   onSelectSpace,
   onToggleDrawer,
   onContextMenuSpace,
@@ -727,13 +740,13 @@ const SidebarSpaceRow = memo(function SidebarSpaceRow({
   isSplitPeerHover: boolean;
   spaceGroupsEnabled?: boolean;
   inGroupId?: string;
+  isBeingDragged?: boolean;
   onSelectSpace: (spaceId: string) => void;
   onToggleDrawer: (space: SidebarSpace) => void;
   onContextMenuSpace: (x: number, y: number, space: SidebarSpace) => void;
   onDropTabToSpace: (tabId: string, space: SidebarSpace) => void;
   onCombineSpace?: (sourceSpaceKey: string, targetSpaceKey: string) => void;
 }) {
-  const pointerActivatedAtRef = useRef(0);
   const [tabDropOver, setTabDropOver] = useState(false);
   const [spaceDropOver, setSpaceDropOver] = useState(false);
   const label = space.name;
@@ -756,13 +769,19 @@ const SidebarSpaceRow = memo(function SidebarSpaceRow({
 
   const handleDragStart = (e: ReactDragEvent<HTMLDivElement>) => {
     if (!spaceGroupsEnabled) return;
-    e.dataTransfer.setData(SPACE_DRAG_MIME, space.id);
-    e.dataTransfer.effectAllowed = "move";
+    startSpaceDrag(e, space.id, inGroupId ?? null);
+  };
+
+  const handleDragEnd = () => {
+    endSpaceDrag();
   };
 
   const handleDragOver = (e: ReactDragEvent<HTMLDivElement>) => {
-    if (spaceGroupsEnabled && e.dataTransfer.types.includes(SPACE_DRAG_MIME)) {
+    if (spaceGroupsEnabled && hasSpaceDrag(e)) {
+      const dragged = readSpaceDrag(e);
+      if (dragged && dragged.spaceKey === space.id) return;
       e.preventDefault();
+      e.stopPropagation();
       e.dataTransfer.dropEffect = "move";
       if (!spaceDropOver) setSpaceDropOver(true);
       return;
@@ -781,13 +800,14 @@ const SidebarSpaceRow = memo(function SidebarSpaceRow({
   };
 
   const handleDrop = (e: ReactDragEvent<HTMLDivElement>) => {
-    if (spaceGroupsEnabled && e.dataTransfer.types.includes(SPACE_DRAG_MIME)) {
-      const srcKey = e.dataTransfer.getData(SPACE_DRAG_MIME);
+    if (spaceGroupsEnabled && hasSpaceDrag(e)) {
+      const dragged = readSpaceDrag(e);
       setSpaceDropOver(false);
-      if (srcKey && srcKey !== space.id) {
+      if (dragged && dragged.spaceKey !== space.id) {
         e.preventDefault();
         e.stopPropagation();
-        onCombineSpace?.(srcKey, space.id);
+        endSpaceDrag();
+        onCombineSpace?.(dragged.spaceKey, space.id);
       }
       return;
     }
@@ -807,26 +827,15 @@ const SidebarSpaceRow = memo(function SidebarSpaceRow({
       tabIndex={0}
       aria-pressed={selected}
       draggable={Boolean(spaceGroupsEnabled && !collapsed)}
-      className={`v3-row v3-space${space.count === 0 ? " empty" : ""}${selected ? " selected" : ""}${isSplitPeerHover ? " is-split-peer-hover" : ""}${tabDropOver || spaceDropOver ? " is-tab-drop-over" : ""}${inGroupId ? " is-in-group" : ""}`}
+      className={`v3-row v3-space${space.count === 0 ? " empty" : ""}${selected ? " selected" : ""}${isSplitPeerHover ? " is-split-peer-hover" : ""}${tabDropOver ? " is-tab-drop-over" : ""}${spaceDropOver ? " is-space-merge-over" : ""}${inGroupId ? " is-in-group" : ""}${isBeingDragged ? " is-space-dragging" : ""}`}
       title={collapsed ? `${machineName} · ${label}` : space.folder || undefined}
       onDragStart={handleDragStart}
+      onDragEnd={handleDragEnd}
       onDragOver={handleDragOver}
       onDragLeave={handleDragLeave}
       onDrop={handleDrop}
-      onPointerDown={(e) => {
-        if (e.button !== 0 || e.ctrlKey || e.metaKey || e.altKey) return;
-        if ((e.target as HTMLElement | null)?.closest("button")) return;
-        pointerActivatedAtRef.current = typeof performance !== "undefined" ? performance.now() : Date.now();
-        onSelectSpace(space.id);
-      }}
       onClick={(e) => {
         if ((e.target as HTMLElement | null)?.closest("button")) return;
-        const nowTs = typeof performance !== "undefined" ? performance.now() : Date.now();
-        if (e.detail > 0 && nowTs - pointerActivatedAtRef.current < 2000) {
-          pointerActivatedAtRef.current = 0;
-          return;
-        }
-        pointerActivatedAtRef.current = 0;
         onSelectSpace(space.id);
       }}
       onContextMenu={(e) => {
@@ -849,6 +858,9 @@ const SidebarSpaceRow = memo(function SidebarSpaceRow({
       {collapsed ? null : (
         <>
           <span className="v3-row-label truncate">{label}</span>
+          {spaceDropOver ? (
+            <span className="v3-space-drop-pill">{inGroupId ? "放入文件夹" : "合并为文件夹"}</span>
+          ) : null}
           <div className="v3-space-meta">
             {hasPagesPill ? (
               <button
@@ -983,8 +995,13 @@ export const ShellSidebar = memo(function ShellSidebar({
   const [renameGroupTarget, setRenameGroupTarget] = useState<SpaceGroup | null>(null);
   const [renameGroupDraft, setRenameGroupDraft] = useState("");
   const [renameGroupStyle, setRenameGroupStyle] = useState<SpaceGroupVisualStyle>("stack");
-  const spaceGroupsEnabled = useClientConfig().experimental?.spaceGroups === true;
+  const spaceGroupsEnabled = useClientConfig().experimental?.spaceGroups !== false;
   const spaceGroups = spaceGroupsStore.use((s) => s.groups);
+  const workbenchMode = shellStore.use((s) => s.workbenchMode);
+  const assistantUnread = assistantStore.use((s) => s.unread);
+  const activeSpaceDrag = useSyncExternalStore(subscribeSpaceDrag, getActiveSpaceDrag, () => null);
+  const [folderDropOverId, setFolderDropOverId] = useState<string | null>(null);
+  const [dragOutOverMachineId, setDragOutOverMachineId] = useState<string | null>(null);
   const [spaceMenu, setSpaceMenu] = useState<{ x: number; y: number; space: SidebarSpace } | null>(null);
   const [agentMenu, setAgentMenu] = useState<{ x: number; y: number; agent: Agent } | null>(null);
   const [hoverFreeze, setHoverFreeze] = useState(false);
@@ -1007,6 +1024,7 @@ export const ShellSidebar = memo(function ShellSidebar({
     setSelectedSpace(next, (k) => allByKeyRef.current.get(k), spacesMapRef.current);
   }, []);
   const handleOpenAgent = useCallback((a: Agent, mods: { altKey: boolean; shiftKey: boolean }) => {
+    setWorkbenchMode("work");
     if (mods.altKey) {
       splitActivePaneWithContent(mods.shiftKey ? "down" : "right", {
         kind: "agent",
@@ -1025,21 +1043,37 @@ export const ShellSidebar = memo(function ShellSidebar({
     setAgentMenu(null);
     setSpaceMenu({ x, y, space });
   }, []);
+  const lookupSpaceName = useCallback((key: string) => {
+    for (const [devId, list] of Object.entries(spacesMapRef.current)) {
+      const hit = list.find((sp) => `${devId}/${sp.id}` === key || sp.id === key);
+      if (hit) return hit.name;
+    }
+    return key.split("/").pop() || key;
+  }, []);
   const handleCombineSpaces = useCallback(
     (sourceKey: string, targetKey: string) => {
-      const lookup = (key: string) => {
-        for (const [devId, list] of Object.entries(spacesMapRef.current)) {
-          const hit = list.find((sp) => `${devId}/${sp.id}` === key || sp.id === key);
-          if (hit) return hit.name;
-        }
-        return key.split("/").pop() || key;
-      };
-      const grp = combineSpacesIntoGroup(sourceKey, targetKey, lookup);
+      const grp = combineSpacesIntoGroup(sourceKey, targetKey, lookupSpaceName);
       if (grp) {
-        toast(`已组合空间：${grp.name}（双击可改名）`);
+        toast(`已组合空间文件夹：${grp.name}（双击可改名）`);
       }
     },
-    [toast],
+    [lookupSpaceName, toast],
+  );
+  const handleMoveSpaceToFolder = useCallback(
+    (sourceKey: string, targetGroupId: string) => {
+      const grp = moveSpaceIntoGroup(sourceKey, targetGroupId, lookupSpaceName);
+      if (grp) {
+        toast(`已放入文件夹「${grp.name}」`);
+      }
+    },
+    [lookupSpaceName, toast],
+  );
+  const handleExtractSpaceFromFolder = useCallback(
+    (groupId: string, spaceKey: string) => {
+      removeSpaceFromGroup(groupId, spaceKey, lookupSpaceName);
+      toast(`已将「${lookupSpaceName(spaceKey)}」移出文件夹`);
+    },
+    [lookupSpaceName, toast],
   );
   const handleDropTabToSpace = useCallback(
     (tabId: string, space: SidebarSpace) => {
@@ -1601,6 +1635,39 @@ export const ShellSidebar = memo(function ShellSidebar({
         ) : null}
       </div>
 
+      {/* ChatGPT / Dot style top primary navigation — left sidebar stays persistent across Xiaoyang & Work */}
+      <nav className="v3-primary-nav" aria-label="快捷入口">
+        <button
+          type="button"
+          className={`v3-primary-row is-assistant${workbenchMode === "assistant" ? " is-active" : ""}`}
+          data-testid="mode-switch-assistant"
+          aria-current={workbenchMode === "assistant" ? "page" : undefined}
+          title={collapsed ? "小羊助理" : "打开小羊助理（左侧边栏保持常驻）"}
+          onClick={() => setWorkbenchMode("assistant")}
+        >
+          <span className="v3-primary-mascot" aria-hidden="true">
+            <img src={assetUrl("mascot/default.webp")} alt="" width={18} height={18} />
+          </span>
+          {collapsed ? null : <span className="grow truncate">小羊助理</span>}
+          {!collapsed && assistantUnread > 0 ? (
+            <span className="v3-primary-badge mono num">{assistantUnread}</span>
+          ) : null}
+        </button>
+        <button
+          type="button"
+          className={`v3-primary-row${workbenchMode === "work" && activeTab?.kind === "tasks" ? " is-active" : ""}`}
+          data-testid="sidebar-tasks-entry"
+          aria-current={workbenchMode === "work" && activeTab?.kind === "tasks" ? "page" : undefined}
+          title="打开任务"
+          onClick={() => openTasksTab()}
+        >
+          <span className="v3-primary-ic" aria-hidden="true">
+            <Calendar size={14} />
+          </span>
+          {collapsed ? null : <span className="grow truncate">任务</span>}
+        </button>
+      </nav>
+
       <div ref={listsRef} className="v3-lists">
         <section
           ref={spacesBlockRef}
@@ -1787,6 +1854,7 @@ export const ShellSidebar = memo(function ShellSidebar({
                                 isSplitPeerHover={isSpacePeerHovered}
                                 spaceGroupsEnabled={spaceGroupsEnabled}
                                 inGroupId={inGroupId}
+                                isBeingDragged={activeSpaceDrag?.spaceKey === s.id}
                                 onSelectSpace={handleSelectSpace}
                                 onToggleDrawer={(sp) => toggleSpaceDrawer(sp, hasLocalPages)}
                                 onContextMenuSpace={handleSpaceContextMenu}
@@ -1849,29 +1917,47 @@ export const ShellSidebar = memo(function ShellSidebar({
                           );
                         };
 
+                        const isDraggingFromGroupInMachine = Boolean(
+                          spaceGroupsEnabled &&
+                            activeSpaceDrag?.fromGroupId &&
+                            m.spaces.some((sp) => sp.id === activeSpaceDrag.spaceKey),
+                        );
+
                         return (
                           <>
                             {activeGroups.map(({ group, members }) => {
                               const visual = inferSpaceGroupVisual(group.name);
                               const totalAgents = members.reduce((sum, sp) => sum + sp.count, 0);
                               const hasSelectedMember = members.some((sp) => sp.id === selected);
+                              const isFolderDropOver = folderDropOverId === group.id;
                               return (
                                 <div
                                   key={group.id}
-                                  className={`v3-space-group style-${group.style} accent-${group.accent ?? visual.accent}${hasSelectedMember ? " has-selected" : ""}`}
+                                  className={`v3-space-group style-${group.style} accent-${group.accent ?? visual.accent}${hasSelectedMember ? " has-selected" : ""}${isFolderDropOver ? " is-folder-drop-over" : ""}`}
                                   data-testid="sidebar-space-group"
                                   onDragOver={(e) => {
-                                    if (!e.dataTransfer.types.includes(SPACE_DRAG_MIME)) return;
+                                    if (!spaceGroupsEnabled || !hasSpaceDrag(e)) return;
+                                    const dragged = readSpaceDrag(e);
+                                    if (!dragged || group.spaceKeys.includes(dragged.spaceKey)) return;
                                     e.preventDefault();
+                                    e.stopPropagation();
                                     e.dataTransfer.dropEffect = "move";
+                                    if (folderDropOverId !== group.id) setFolderDropOverId(group.id);
+                                  }}
+                                  onDragLeave={(e) => {
+                                    if (!e.currentTarget.contains(e.relatedTarget as Node | null) && folderDropOverId === group.id) {
+                                      setFolderDropOverId(null);
+                                    }
                                   }}
                                   onDrop={(e) => {
-                                    if (!e.dataTransfer.types.includes(SPACE_DRAG_MIME)) return;
-                                    const srcKey = e.dataTransfer.getData(SPACE_DRAG_MIME);
-                                    if (srcKey && members[0] && !group.spaceKeys.includes(srcKey)) {
+                                    if (!spaceGroupsEnabled || !hasSpaceDrag(e)) return;
+                                    const dragged = readSpaceDrag(e);
+                                    setFolderDropOverId(null);
+                                    if (dragged && !group.spaceKeys.includes(dragged.spaceKey)) {
                                       e.preventDefault();
                                       e.stopPropagation();
-                                      handleCombineSpaces(srcKey, members[0].id);
+                                      endSpaceDrag();
+                                      handleMoveSpaceToFolder(dragged.spaceKey, group.id);
                                     }
                                   }}
                                 >
@@ -1885,22 +1971,22 @@ export const ShellSidebar = memo(function ShellSidebar({
                                       setRenameGroupStyle(group.style);
                                     }}
                                   >
-                                    <span className="v3-space-group-stack" aria-hidden="true">
-                                      {members.slice(0, 2).map((sp) => (
-                                        <SpaceTileIcon
-                                          key={sp.id}
-                                          spaceKey={sp.id}
-                                          name={sp.name}
-                                          folder={sp.folder}
-                                          isWorktree={sp.isWorktree}
-                                          color={sp.color}
-                                          selected={selected === sp.id}
-                                          blocked={sp.blocked > 0}
-                                          size="sm"
-                                        />
-                                      ))}
+                                    <span className="v3-space-folder-grid" aria-hidden="true">
+                                      {members.slice(0, 4).map((sp) => {
+                                        const swatch = spaceColorVars(sp.color)?.fg;
+                                        return (
+                                          <span
+                                            key={sp.id}
+                                            className={`v3-space-folder-cell${sp.blocked > 0 ? " is-blocked" : ""}`}
+                                            style={swatch ? { backgroundColor: swatch } : undefined}
+                                          />
+                                        );
+                                      })}
                                     </span>
                                     <span className="v3-space-group-name truncate">{group.name}</span>
+                                    {isFolderDropOver ? (
+                                      <span className="v3-space-drop-pill">放入</span>
+                                    ) : null}
                                     {group.style === "badge" ? (
                                       <span className="v3-space-group-tag">{visual.tag}</span>
                                     ) : null}
@@ -1926,7 +2012,7 @@ export const ShellSidebar = memo(function ShellSidebar({
                                       onClick={(e) => {
                                         e.stopPropagation();
                                         ungroupSpaces(group.id);
-                                        toast(`已解散组合「${group.name}」`);
+                                        toast(`已解散文件夹「${group.name}」`);
                                       }}
                                     >
                                       <Ungroup size={11} />
@@ -1941,7 +2027,63 @@ export const ShellSidebar = memo(function ShellSidebar({
                                 </div>
                               );
                             })}
-                            {standaloneSpaces.map((s) => renderOneSpace(s))}
+                            {isDraggingFromGroupInMachine ? (
+                              <div
+                                className={`v3-space-dragout-zone${dragOutOverMachineId === m.id ? " is-over" : ""}`}
+                                data-testid="space-dragout-zone"
+                                onDragOver={(e) => {
+                                  if (!hasSpaceDrag(e)) return;
+                                  const dragged = readSpaceDrag(e);
+                                  if (!dragged?.fromGroupId) return;
+                                  e.preventDefault();
+                                  e.stopPropagation();
+                                  e.dataTransfer.dropEffect = "move";
+                                  if (dragOutOverMachineId !== m.id) setDragOutOverMachineId(m.id);
+                                }}
+                                onDragLeave={(e) => {
+                                  if (!e.currentTarget.contains(e.relatedTarget as Node | null) && dragOutOverMachineId === m.id) {
+                                    setDragOutOverMachineId(null);
+                                  }
+                                }}
+                                onDrop={(e) => {
+                                  if (!hasSpaceDrag(e)) return;
+                                  const dragged = readSpaceDrag(e);
+                                  setDragOutOverMachineId(null);
+                                  if (dragged?.fromGroupId) {
+                                    e.preventDefault();
+                                    e.stopPropagation();
+                                    endSpaceDrag();
+                                    handleExtractSpaceFromFolder(dragged.fromGroupId, dragged.spaceKey);
+                                  }
+                                }}
+                              >
+                                <Ungroup size={12} />
+                                <span>松手移出文件夹</span>
+                              </div>
+                            ) : null}
+                            <div
+                              className="v3-space-standalone-zone"
+                              onDragOver={(e) => {
+                                if (!spaceGroupsEnabled || !hasSpaceDrag(e)) return;
+                                const dragged = readSpaceDrag(e);
+                                if (!dragged?.fromGroupId) return;
+                                if ((e.target as HTMLElement | null)?.closest(".v3-space")) return;
+                                e.preventDefault();
+                                e.dataTransfer.dropEffect = "move";
+                              }}
+                              onDrop={(e) => {
+                                if (!spaceGroupsEnabled || !hasSpaceDrag(e)) return;
+                                const dragged = readSpaceDrag(e);
+                                if (!dragged?.fromGroupId) return;
+                                if ((e.target as HTMLElement | null)?.closest(".v3-space")) return;
+                                e.preventDefault();
+                                e.stopPropagation();
+                                endSpaceDrag();
+                                handleExtractSpaceFromFolder(dragged.fromGroupId, dragged.spaceKey);
+                              }}
+                            >
+                              {standaloneSpaces.map((s) => renderOneSpace(s))}
+                            </div>
                           </>
                         );
                       })()}
@@ -2117,19 +2259,6 @@ export const ShellSidebar = memo(function ShellSidebar({
       </div>
 
       <div className="v3-footer">
-        <button
-          className="v3-foot-row v3-foot-assistant"
-          data-testid="mode-switch-assistant"
-          title="切换到小羊助理模式"
-          onClick={() => setWorkbenchMode("assistant")}
-        >
-          <Sparkles size={14} />
-          {collapsed ? null : <span className="grow truncate">小羊助理</span>}
-        </button>
-        <button className="v3-foot-row" data-testid="sidebar-tasks-entry" title="打开任务" onClick={() => openTasksTab()}>
-          <Calendar size={14} />
-          {collapsed ? null : <span className="grow truncate">任务</span>}
-        </button>
         <button className="v3-foot-row has-hint" data-tour="sidebar-settings" title={collapsed ? "设置" : `设置（${shortcutText("settings")}）`} onClick={() => openSettingsFrame(updateReady ? "updates" : "look")}>
           <Settings size={14} />
           {collapsed ? null : <span className="grow truncate">设置</span>}

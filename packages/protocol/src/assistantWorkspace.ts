@@ -27,12 +27,23 @@ export interface TaskExecutionTrace {
   messages: TaskTraceMessage[];
   executionResult?: string;
 }
+/** Validated wall-clock time or range on a calendar day (`HH:MM` or `HH:MM-HH:MM`). */
+export const TASK_SCHEDULED_TIME_RE = /^(?:[01]\d|2[0-3]):[0-5]\d(?:-(?:[01]\d|2[0-3]):[0-5]\d)?$/;
+
 export interface WorkspaceTask {
   id: string;
   title: string;
   goal?: string;
   notes?: string;
   dateKey: string;
+  /** Optional scheduled time or window on `dateKey`, e.g. `"09:30"` or `"14:00-15:00"`. */
+  scheduledTime?: string;
+  /** Optional explicit trigger instant (epoch ms) for waking Xiaoyang proactively. */
+  triggerAt?: number;
+  /** When true, arriving at `triggerAt` (or `dateKey` + `scheduledTime`) wakes Xiaoyang to inspect, analyze and reply. */
+  triggerAssistant?: boolean;
+  /** Deterministic idempotency watermark recorded by Relay when this scheduled trigger fired. */
+  lastTriggeredAt?: number;
   status: TaskStatus;
   priority: TaskPriority;
   assigneeAgentKey?: string;

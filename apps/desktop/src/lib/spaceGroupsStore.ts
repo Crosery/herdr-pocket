@@ -150,6 +150,48 @@ export function combineSpacesIntoGroup(
   return createdOrUpdated;
 }
 
+export function moveSpaceIntoGroup(
+  sourceKey: string,
+  targetGroupId: string,
+  nameLookup: (key: string) => string,
+): SpaceGroup | null {
+  if (!sourceKey || !targetGroupId) return null;
+  let updatedGroup: SpaceGroup | null = null;
+  commit((prev) => {
+    const target = prev.groups.find((g) => g.id === targetGroupId);
+    if (!target) return prev;
+    if (target.spaceKeys.includes(sourceKey)) {
+      updatedGroup = target;
+      return prev;
+    }
+    const nextGroups: SpaceGroup[] = [];
+    for (const g of prev.groups) {
+      if (g.id === targetGroupId) {
+        const nextKeys = [...g.spaceKeys, sourceKey];
+        const nextName = g.customNamed ? g.name : buildDefaultSpaceGroupName(nextKeys.map(nameLookup));
+        const visual = inferSpaceGroupVisual(nextName);
+        const nextGrp: SpaceGroup = {
+          ...g,
+          spaceKeys: nextKeys,
+          name: nextName,
+          accent: g.accent ?? visual.accent,
+          expanded: true,
+        };
+        updatedGroup = nextGrp;
+        nextGroups.push(nextGrp);
+        continue;
+      }
+      const filtered = g.spaceKeys.filter((k) => k !== sourceKey);
+      if (filtered.length >= 2) {
+        const nextName = g.customNamed ? g.name : buildDefaultSpaceGroupName(filtered.map(nameLookup));
+        nextGroups.push({ ...g, spaceKeys: filtered, name: nextName });
+      }
+    }
+    return { groups: nextGroups };
+  });
+  return updatedGroup;
+}
+
 export function renameSpaceGroup(
   groupId: string,
   nextName: string,

@@ -1,5 +1,6 @@
 import { useSyncExternalStore } from "react";
 import {
+  TASK_SCHEDULED_TIME_RE,
   WORKSPACE_PATH, WorkspaceReplica, createDemoWorkspace,
   type Agent, type AssistantSourceItem, type WorkspaceState, type WorkspaceTask, type WorkspaceWrite,
   type WorkspaceReceipt, type WorkspacePage, type TaskPriority, type TaskStatus, type TaskSource,
@@ -174,6 +175,8 @@ function buildDemoSeed(): TaskBoardState {
         title: "整理右上角工具栏收纳动画与日历看板验收",
         notes: "小羊助理自动从今日对话提取并排入今日日程",
         dateKey: today,
+        scheduledTime: "10:30",
+        triggerAssistant: true,
         status: "todo",
         priority: "p1",
         source: "assistant",
@@ -463,11 +466,28 @@ export function ensureDemoTaskSeedIfEmpty(): void {
   persistAndEmit(buildDemoSeed());
 }
 
+/** Computes local epoch ms trigger instant from `YYYY-MM-DD` and `HH:MM` (or start of `HH:MM-HH:MM`). */
+export function computeTaskTriggerAt(dateKey: string, scheduledTime?: string): number | undefined {
+  if (!dateKey || dateKey === "backlog" || !scheduledTime) return undefined;
+  const trimmed = scheduledTime.trim();
+  if (!TASK_SCHEDULED_TIME_RE.test(trimmed)) return undefined;
+  const [y, m, d] = dateKey.split("-").map(Number);
+  const startPart = trimmed.split("-")[0] ?? "";
+  const [hh, mm] = startPart.split(":").map(Number);
+  if (!y || !m || !d || !Number.isFinite(hh) || !Number.isFinite(mm)) return undefined;
+  const dt = new Date(y, m - 1, d, hh, mm, 0, 0);
+  const ts = dt.getTime();
+  return Number.isSafeInteger(ts) ? ts : undefined;
+}
+
 export function createTaskCard(input: {
   title: string;
   goal?: string;
   notes?: string;
   dateKey?: string;
+  scheduledTime?: string;
+  triggerAt?: number;
+  triggerAssistant?: boolean;
   status?: TaskStatus;
   priority?: TaskPriority;
   assigneeAgentKey?: string;
@@ -479,12 +499,26 @@ export function createTaskCard(input: {
   trace?: TaskExecutionTrace;
 }): TaskCard {
   const now = Date.now();
+  const dateKey = input.dateKey || formatDateKey(now);
+  const rawSched = input.scheduledTime?.trim();
+  const scheduledTime = rawSched && TASK_SCHEDULED_TIME_RE.test(rawSched) ? rawSched : undefined;
+  const triggerAt =
+    typeof input.triggerAt === "number" && Number.isSafeInteger(input.triggerAt) && input.triggerAt > 0
+      ? input.triggerAt
+      : computeTaskTriggerAt(dateKey, scheduledTime);
+  const triggerAssistant =
+    typeof input.triggerAssistant === "boolean"
+      ? input.triggerAssistant
+      : Boolean(scheduledTime || triggerAt);
   const card: TaskCard = {
     id: makeId("task"),
     title: input.title.trim(),
     ...(input.goal?.trim() ? { goal: input.goal.trim() } : {}),
     ...(input.notes?.trim() ? { notes: input.notes.trim() } : {}),
-    dateKey: input.dateKey || formatDateKey(now),
+    dateKey,
+    ...(scheduledTime ? { scheduledTime } : {}),
+    ...(triggerAt !== undefined ? { triggerAt } : {}),
+    ...(triggerAssistant ? { triggerAssistant: true } : {}),
     status: input.status ?? "todo",
     priority: input.priority ?? "p1",
     ...(input.assigneeAgentKey ? { assigneeAgentKey: input.assigneeAgentKey } : {}),
@@ -505,7 +539,22 @@ export function updateTaskCard(id: string, patch: Partial<Omit<TaskCard, "id" | 
   let updated: TaskCard | null = null;
   const tasks = state.tasks.map((t) => {
     if (t.id !== id) return t;
-    updated = { ...t, ...patch, updatedAt: Date.now() };
+    const next: TaskCard = { ...t, ...patch, updatedAt: Date.now() };
+    const schedTouched = Object.hasOwn(patch, "dateKey") || Object.hasOwn(patch, "scheduledTime");
+    if (Object.hasOwn(patch, "scheduledTime")) {
+      const s = patch.scheduledTime?.trim();
+      if (s && TASK_SCHEDULED_TIME_RE.test(s)) next.scheduledTime = s;
+      else delete next.scheduledTime;
+    }
+    if (schedTouched && !Object.hasOwn(patch, "triggerAt")) {
+      const recomputed = computeTaskTriggerAt(next.dateKey, next.scheduledTime);
+      if (recomputed !== undefined) next.triggerAt = recomputed;
+      else delete next.triggerAt;
+    }
+    if (next.triggerAt !== undefined && next.lastTriggeredAt !== undefined && next.triggerAt > next.lastTriggeredAt) {
+      delete next.lastTriggeredAt;
+    }
+    updated = next;
     return updated;
   });
   if (!updated) return null;

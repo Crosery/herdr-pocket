@@ -64,3 +64,43 @@ export function zoneName(z = zone): string {
 export function zoneLabel(ts: number, z = zone): string {
   return z === DEFAULT_TIME_ZONE ? "北京时间" : `当地时间，UTC${utcOffset(ts, z)}，写带时区的时间就用它`;
 }
+
+/** Local `YYYY-MM-DD` date key in the relay's active time zone. */
+export function zonedDateKey(ts: number, z = zone): string {
+  const parts = format(z, "ymd", { year: "numeric", month: "2-digit", day: "2-digit" }).formatToParts(ts);
+  const get = (type: string) => parts.find((p) => p.type === type)?.value ?? "";
+  return `${get("year")}-${get("month")}-${get("day")}`;
+}
+
+function offsetToMs(offset: string): number {
+  const m = /^([+-])(\d{2}):(\d{2})$/.exec(offset);
+  if (!m) return 0;
+  const sign = m[1] === "-" ? -1 : 1;
+  return sign * (Number(m[2]) * 60 + Number(m[3])) * 60_000;
+}
+
+/**
+ * Converts a calendar day (`YYYY-MM-DD`) and wall-clock time (`HH:MM` or start of `HH:MM-HH:MM`)
+ * in the relay's configured IANA time zone into an exact UTC epoch ms timestamp.
+ */
+export function zonedDateTimeToEpochMs(dateKey: string, scheduledTime: string, z = zone): number | null {
+  const dm = /^(\d{4})-(\d{2})-(\d{2})$/.exec(dateKey.trim());
+  const tm = /^([01]\d|2[0-3]):([0-5]\d)(?:-(?:[01]\d|2[0-3]):[0-5]\d)?$/.exec(scheduledTime.trim());
+  if (!dm || !tm) return null;
+  const y = Number(dm[1]);
+  const m = Number(dm[2]);
+  const d = Number(dm[3]);
+  const hh = Number(tm[1]);
+  const mm = Number(tm[2]);
+  const utcGuess = Date.UTC(y, m - 1, d, hh, mm, 0, 0);
+  if (!Number.isFinite(utcGuess)) return null;
+  const checkDate = new Date(utcGuess);
+  if (checkDate.getUTCFullYear() !== y || checkDate.getUTCMonth() !== m - 1 || checkDate.getUTCDate() !== d) {
+    return null;
+  }
+  const off1 = offsetToMs(utcOffset(utcGuess, z));
+  const cand1 = utcGuess - off1;
+  const off2 = offsetToMs(utcOffset(cand1, z));
+  const finalTs = off2 === off1 ? cand1 : utcGuess - off2;
+  return Number.isSafeInteger(finalTs) ? finalTs : null;
+}

@@ -2,6 +2,12 @@ import dns from "node:dns/promises";
 import net from "node:net";
 import type { AssistantPluginId, AssistantWebhookTool } from "@herdr-pocket/protocol";
 import type { ToolDef } from "./llm.ts";
+import {
+  fetchWebpageSmart,
+  formatWebSearchResponse,
+  runWebSearch,
+  type WebSearchConfig,
+} from "./websearch.ts";
 
 export type AssistantPluginMap = Record<AssistantPluginId, boolean>;
 
@@ -40,7 +46,7 @@ export const UNIFLO_PLUGIN_TOOLS = new Set([
   "usage",
 ]);
 
-export const PLUGIN_READ_ONLY_TOOLS = new Set(["inspect_workspace", "fetch_webpage", "browser_net"]);
+export const PLUGIN_READ_ONLY_TOOLS = new Set(["inspect_workspace", "web_search", "fetch_webpage", "browser_net"]);
 
 const MAX_WEBHOOKS = 16;
 const MAX_OUTPUT_CHARS = 8000;
@@ -471,17 +477,32 @@ export function pluginToolDefs(plugins: AssistantPluginMap, webhooks: AssistantW
   }
 
   if (plugins.webfetch) {
-    defs.push({
-      name: "fetch_webpage",
-      description: "只读抓取公开网页正文并转为纯文本（禁止内网与本机地址，最多返回 8KB）。",
-      input_schema: {
-        type: "object",
-        properties: {
-          url: { type: "string", description: "公开的 http:// 或 https:// 网址" },
+    defs.push(
+      {
+        name: "web_search",
+        description:
+          "实时搜索公开互联网资料（按配置的引擎链自动回退：Brave / Exa / Tavily / Perplexity / Firecrawl / Jina / SearXNG / DuckDuckGo），返回标题、链接与摘要。",
+        input_schema: {
+          type: "object",
+          properties: {
+            query: { type: "string", description: "搜索关键词或问题" },
+            limit: { type: "number", description: "返回条数（1-8，默认 5）" },
+          },
+          required: ["query"],
         },
-        required: ["url"],
       },
-    });
+      {
+        name: "fetch_webpage",
+        description: "只读抓取公开网页正文并转为纯文本/Markdown（禁止内网与本机地址，最多返回 8KB；动态页面自动回退 Firecrawl/Jina）。",
+        input_schema: {
+          type: "object",
+          properties: {
+            url: { type: "string", description: "公开的 http:// 或 https:// 网址" },
+          },
+          required: ["url"],
+        },
+      },
+    );
   }
 
   if (plugins.webhooks) {
@@ -508,7 +529,7 @@ export function pluginPromptHints(plugins: AssistantPluginMap): string {
   const parts: string[] = [];
   if (plugins.browser) parts.push("browser_act / browser_run / browser_net（内置 AI 浏览器与网络抓包：登录/验证码必 handoff，不绕过）");
   if (plugins.workspace) parts.push("inspect_workspace（代码与 Git 只读巡检）");
-  if (plugins.webfetch) parts.push("fetch_webpage（网页阅读）");
+  if (plugins.webfetch) parts.push("web_search / fetch_webpage（全网实时搜索与公开网页阅读）");
   if (plugins.webhooks) parts.push("webhook_*（自定义 Webhook 工具）");
   return parts.length ? `\n\n## 已启用的扩展工具包\n${parts.join("；")}。` : "";
 }
@@ -523,6 +544,7 @@ export interface PluginExecDeps {
   requireConfirm: (opKey: string, summary: string, confirmedArg: boolean) => string | null;
   fetchImpl?: typeof fetch;
   lookup?: LookupFn;
+  webSearchConfig?: WebSearchConfig;
 }
 
 export async function executePluginTool(
@@ -681,19 +703,34 @@ export async function executePluginTool(
     throw new Error(`不支持的 inspect_workspace 动作：${action}`);
   }
 
+  if (name === "web_search") {
+    if (!deps.plugins.webfetch) throw new Error("网络搜索与网页查阅插件未开启，请先在「设置 › 插件中心」或小羊工具面板启用");
+    const query = typeof input.query === "string" ? input.query.trim() : "";
+    if (!query) throw new Error("需要 query");
+    const limit = typeof input.limit === "number" ? input.limit : undefined;
+    const res = await runWebSearch(query, {
+      limit,
+      config: deps.webSearchConfig,
+      fetchImpl: deps.fetchImpl,
+      lookup: deps.lookup,
+    });
+    return {
+      out: formatWebSearchResponse(res),
+      step: `搜索了「${query.slice(0, 24)}」`,
+    };
+  }
+
   if (name === "fetch_webpage") {
     if (!deps.plugins.webfetch) throw new Error("公开网页查阅插件未开启，请先在「设置 › 插件中心」启用");
     const url = typeof input.url === "string" ? input.url.trim() : "";
     if (!url) throw new Error("需要 url");
-    const res = await safeFetchPublic(url, {
-      method: "GET",
-      headers: { "User-Agent": "HerdrPocketAssistant/1.0 (+https://github.com/Crosery/herdr-pocket)" },
+    const res = await fetchWebpageSmart(url, {
+      config: deps.webSearchConfig,
       lookup: deps.lookup,
       fetchImpl: deps.fetchImpl,
     });
-    const clean = htmlToPlainText(res.text, res.contentType);
     return {
-      out: `URL: ${res.finalUrl}\nHTTP ${res.status}\n---\n${clean || "（页面正文为空）"}`,
+      out: `URL: ${res.finalUrl}\nHTTP ${res.status}${res.via !== "direct" ? ` (via ${res.via})` : ""}\n---\n${res.content}`,
       step: "查阅了公开网页",
     };
   }

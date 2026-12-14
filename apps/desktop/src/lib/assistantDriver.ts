@@ -19,6 +19,7 @@ export interface AgentDriverMessage {
 export interface AssistantDriverState {
   mode: AssistantDriverMode;
   agentKey: string | null;
+  preferredHarness: string | null;
   messages: AgentDriverMessage[];
   busy: boolean;
 }
@@ -26,18 +27,20 @@ export interface AssistantDriverState {
 const STORAGE_KEY = "herdr-pocket-assistant-driver-v1";
 const AGENT_DRIVER_RPC_TIMEOUT_MS = 12_000;
 
-function loadPrefs(): Pick<AssistantDriverState, "mode" | "agentKey"> {
-  if (typeof localStorage === "undefined") return { mode: "model", agentKey: null };
+function loadPrefs(): Pick<AssistantDriverState, "mode" | "agentKey" | "preferredHarness"> {
+  if (typeof localStorage === "undefined") return { mode: "model", agentKey: null, preferredHarness: null };
   try {
     const raw = localStorage.getItem(STORAGE_KEY);
-    if (!raw) return { mode: "model", agentKey: null };
+    if (!raw) return { mode: "model", agentKey: null, preferredHarness: null };
     const parsed = JSON.parse(raw) as Partial<AssistantDriverState>;
     return {
       mode: parsed.mode === "agent" ? "agent" : "model",
       agentKey: typeof parsed.agentKey === "string" && parsed.agentKey ? parsed.agentKey : null,
+      preferredHarness:
+        typeof parsed.preferredHarness === "string" && parsed.preferredHarness ? parsed.preferredHarness : null,
     };
   } catch {
-    return { mode: "model", agentKey: null };
+    return { mode: "model", agentKey: null, preferredHarness: null };
   }
 }
 
@@ -45,6 +48,7 @@ const initialPrefs = loadPrefs();
 let state: AssistantDriverState = {
   mode: initialPrefs.mode,
   agentKey: initialPrefs.agentKey,
+  preferredHarness: initialPrefs.preferredHarness,
   messages: [],
   busy: false,
 };
@@ -55,7 +59,14 @@ function emit(next: AssistantDriverState, savePrefs = false): void {
   state = next;
   if (savePrefs && typeof localStorage !== "undefined") {
     try {
-      localStorage.setItem(STORAGE_KEY, JSON.stringify({ mode: next.mode, agentKey: next.agentKey }));
+      localStorage.setItem(
+        STORAGE_KEY,
+        JSON.stringify({
+          mode: next.mode,
+          agentKey: next.agentKey,
+          preferredHarness: next.preferredHarness,
+        }),
+      );
     } catch {
       // ignore
     }
@@ -91,6 +102,10 @@ export function setAssistantDriverMode(mode: AssistantDriverMode, agentKey?: str
 
 export function setAssistantDriverAgent(agentKey: string | null): void {
   emit({ ...state, agentKey }, true);
+}
+
+export function setAssistantPreferredHarness(preferredHarness: string | null): void {
+  emit({ ...state, preferredHarness }, true);
 }
 
 export function appendAgentDriverNotice(text: string, steps?: string[]): void {

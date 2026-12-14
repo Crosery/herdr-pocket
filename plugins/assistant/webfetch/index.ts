@@ -4,10 +4,10 @@ export const manifest: PluginManifest = {
   id: "webfetch",
   scope: "assistant",
   category: "tools",
-  name: "网页阅读",
-  summary: "抓取公开网页正文供小羊阅读参考",
+  name: "网络搜索与网页阅读",
+  summary: "支持多引擎网络搜索与公开网页正文抓取，供小羊实时调研参考",
   defaultEnabled: false,
-  tools: ["fetch_webpage"],
+  tools: ["web_search", "fetch_webpage"],
   icon: "book-open",
 };
 

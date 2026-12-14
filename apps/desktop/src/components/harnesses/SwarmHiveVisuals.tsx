@@ -1,6 +1,7 @@
-import { memo, useMemo, useState } from "react";
+import { memo, useId, useMemo, useState } from "react";
 import { AtSign, Columns2, GitBranch } from "lucide-react";
 import type { SubSession, SwarmHiveOverview, SwarmHiveWorkerSummary } from "@herdr-pocket/protocol";
+import { assetUrl } from "../../lib/bridge";
 
 /**
  * Crisp geometric SVG honeycomb/hexagon cluster glyph for Antigravity `/swarm` Hive UI.
@@ -73,13 +74,17 @@ function formatWorkerCost(costUsd?: number): string {
  * Fixes the Antigravity `self` subagent wall where 6 workers all reported `rosterName: "self"`
  * while preserving genuine roster names like `ui-craft` or `watchdog` untouched.
  */
+function stripWrappingQuotes(raw: string): string {
+  return raw.trim().replace(/^["'“”‘’`]+|["'“”‘’`]+$/g, "").trim();
+}
+
 export function resolveDistinctWorkerName(
   worker: SwarmHiveWorkerSummary,
   sub: SubSession | undefined,
   index: number,
   nameCounts: ReadonlyMap<string, number>,
 ): { displayName: string; isGenericFallback: boolean } {
-  const rawName = (worker.rosterName || "").trim();
+  const rawName = stripWrappingQuotes(worker.rosterName || "");
   const norm = rawName.toLowerCase();
   const isDuplicateOrGeneric = GENERIC_WORKER_NAMES.has(norm) || (nameCounts.get(norm) ?? 0) > 1;
   if (rawName && !isDuplicateOrGeneric) {
@@ -88,9 +93,9 @@ export function resolveDistinctWorkerName(
 
   // Try extracting a meaningful distinct title from the sub-session title or headline
   const candidates = [
-    sub?.title?.trim(),
-    worker.headline?.trim(),
-    sub?.model?.trim(),
+    sub?.title ? stripWrappingQuotes(sub.title) : "",
+    worker.headline ? stripWrappingQuotes(worker.headline) : "",
+    sub?.model ? stripWrappingQuotes(sub.model) : "",
   ].filter((c): c is string => Boolean(c && !GENERIC_WORKER_NAMES.has(c.toLowerCase())));
 
   if (candidates.length > 0) {
@@ -177,16 +182,6 @@ export function resolveDistinctWorkerNameMap(
   return result;
 }
 
-/** Generates SVG polygon points for a regular hexagon centered at (cx, cy). */
-function hexPoints(cx: number, cy: number, r: number): string {
-  const pts: string[] = [];
-  for (let i = 0; i < 6; i += 1) {
-    const angle = (Math.PI / 180) * (60 * i - 30);
-    pts.push(`${(cx + r * Math.cos(angle)).toFixed(1)},${(cy + r * Math.sin(angle)).toFixed(1)}`);
-  }
-  return pts.join(" ");
-}
-
 /**
  * Interactive Queen-to-Workers Hub & Mesh Network Graph (expanded by default when opening Swarm Hive).
  * Renders the Queen (`蜂王`) at center with distinct radially arranged Worker nodes, directed links,
@@ -207,12 +202,15 @@ const HoneycombTopologySvg = memo(function HoneycombTopologySvg({
   onHover: (key: string | null) => void;
   onSelectKey: (key: string) => void;
 }) {
+  const svgUid = useId().replace(/[^a-zA-Z0-9_-]/g, "");
   const shownWorkers = overview.workers.slice(0, MAX_GRAPH_WORKERS);
   const hiddenGraphCount = Math.max(0, overview.workers.length - shownWorkers.length);
   const width = 388;
-  const height = shownWorkers.length > 6 ? 228 : 196;
+  const height = shownWorkers.length > 6 ? 244 : 212;
   const queenX = width / 2;
   const queenY = height / 2;
+  const queenArt = assetUrl("swarm/queen.webp");
+  const workerArt = assetUrl("swarm/worker.webp");
 
   const nodes = useMemo(() => {
     const n = shownWorkers.length;
@@ -240,6 +238,16 @@ const HoneycombTopologySvg = memo(function HoneycombTopologySvg({
         role="img"
         aria-label={`Antigravity 工蜂网状拓扑：${overview.workingCount} 作业 / ${overview.totalCount} 工蜂`}
       >
+        <defs>
+          <clipPath id={`${svgUid}-queen-clip`}>
+            <circle cx={queenX} cy={queenY} r={22} />
+          </clipPath>
+          {nodes.map(({ worker, x, y }, idx) => (
+            <clipPath key={`clip-${worker.key}`} id={`${svgUid}-w-${idx}`}>
+              <circle cx={x} cy={y} r={14.5} />
+            </clipPath>
+          ))}
+        </defs>
         {/* Subtle outer mesh ring connecting adjacent workers */}
         {nodes.length >= 3
           ? nodes.map((node, idx) => {
@@ -272,23 +280,34 @@ const HoneycombTopologySvg = memo(function HoneycombTopologySvg({
           );
         })}
 
-        {/* Central Queen Node */}
+        {/* Central Queen Node (Herdr Pocket brand-style pastel Queen Bee sticker) */}
         <g className={`swarm-graph-queen${overview.workingCount > 0 ? " is-live" : ""}`}>
-          <circle cx={queenX} cy={queenY} r={24} className="swarm-queen-halo" />
-          <polygon points={hexPoints(queenX, queenY, 19)} className="swarm-hex-core" />
-          <text x={queenX} y={queenY + 3.5} textAnchor="middle" className="swarm-hex-txt is-queen">
+          <circle cx={queenX} cy={queenY} r={27} className="swarm-queen-halo" />
+          <circle cx={queenX} cy={queenY} r={23.5} className="swarm-queen-ring" />
+          <image
+            href={queenArt}
+            x={queenX - 22}
+            y={queenY - 22}
+            width={44}
+            height={44}
+            clipPath={`url(#${svgUid}-queen-clip)`}
+            preserveAspectRatio="xMidYMid slice"
+          />
+          <rect x={queenX - 18} y={queenY + 20} width={36} height={14} rx={7} className="swarm-queen-pill-bg" />
+          <text x={queenX} y={queenY + 30} textAnchor="middle" className="swarm-hex-txt is-queen">
             蜂王
           </text>
         </g>
 
-        {/* Distinct Worker Nodes */}
-        {nodes.map(({ worker, x, y }) => {
+        {/* Distinct Worker Nodes (matching pastel Worker Bee stickers) */}
+        {nodes.map(({ worker, x, y }, idx) => {
           const isHot = hoveredKey === worker.key || activeSubKey === worker.key;
           const labelInfo = resolvedNames.get(worker.key);
           const rawLabel = labelInfo?.displayName || worker.rosterName;
           const shortName = labelInfo?.graphLabel || formatSwarmGraphLabel(rawLabel);
           const placeAbove = y < queenY - 30;
-          const labelY = placeAbove ? y - 18 : y + 23;
+          const labelY = placeAbove ? y - 20 : y + 27;
+          const r = isHot ? 16 : 14.5;
           return (
             <g
               key={worker.key}
@@ -308,8 +327,17 @@ const HoneycombTopologySvg = memo(function HoneycombTopologySvg({
                 }
               }}
             >
-              <polygon points={hexPoints(x, y, isHot ? 14.5 : 12.5)} className="swarm-worker-hex" />
-              <circle cx={x} cy={y} r={3} className={`swarm-worker-pulse status-${worker.status}`} />
+              <circle cx={x} cy={y} r={r + 1.5} className="swarm-worker-ring" />
+              <image
+                href={workerArt}
+                x={x - 14.5}
+                y={y - 14.5}
+                width={29}
+                height={29}
+                clipPath={`url(#${svgUid}-w-${idx})`}
+                preserveAspectRatio="xMidYMid slice"
+              />
+              <circle cx={x + 11} cy={y - 11} r={4} className={`swarm-worker-pulse status-${worker.status}`} />
               <text x={x} y={labelY} textAnchor="middle" className="swarm-hex-name">
                 {shortName}
               </text>
@@ -417,7 +445,10 @@ export const SwarmHiveMapStrip = memo(function SwarmHiveMapStrip({
           title={`进入工蜂 ${displayHandle} 对话`}
           onClick={() => onSelectWorker(sub)}
         >
-          <span className={`swarm-hive-dot status-${w.status}`} aria-hidden="true" />
+          <span className="swarm-roster-avatar-wrap" aria-hidden="true">
+            <img src={assetUrl("swarm/worker.webp")} alt="" width={18} height={18} className="swarm-roster-avatar" />
+            <span className={`swarm-hive-dot status-${w.status}`} />
+          </span>
           <div className="swarm-roster-body">
             <div className="swarm-roster-line1">
               <span className="swarm-roster-name mono truncate">{displayHandle}</span>
@@ -462,7 +493,8 @@ export const SwarmHiveMapStrip = memo(function SwarmHiveMapStrip({
     <div className="swarm-roster-panel" data-testid="swarm-hive-map" role="group" aria-label="Antigravity 工蜂群列表">
       <div className="swarm-roster-head">
         <span className="swarm-roster-coord">
-          <SwarmHexIcon size={13} />
+          <img src={assetUrl("swarm/queen.webp")} alt="" width={18} height={18} className="swarm-roster-avatar is-queen" aria-hidden="true" />
+          <SwarmHexIcon size={12} className="swarm-coord-hex" />
           <span>{overview.coordinatorLabel}</span>
         </span>
         <span className="swarm-roster-summary mono num">

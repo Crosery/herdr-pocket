@@ -36,7 +36,7 @@ export function ExperimentalPane() {
   const aiBrowserOn = Boolean(cfg.plugins?.aiBrowser);
   const openCuOn = Boolean(cfg.plugins?.computerUse);
   const chatTurnRail = cfg.experimental?.chatTurnRail !== false;
-  const spaceGroups = cfg.experimental?.spaceGroups === true;
+  const spaceGroups = cfg.experimental?.spaceGroups !== false;
 
   // Graduated built-in capabilities (kept in collapsed disclosure for advanced overrides)
   const hrpAutoCollab = cfg.experimental?.hrpAutoCollab !== false;
@@ -227,7 +227,7 @@ export function ExperimentalPane() {
               <FolderKanban size={15} />
               <span>空间组合</span>
               <PocketBadge tone={spaceGroups ? "mint" : "neutral"}>
-                {spaceGroups ? "已开启" : "默认关闭"}
+                {spaceGroups ? "已开启" : "已关闭"}
               </PocketBadge>
             </div>
             <div className="sf-net-card-meta">

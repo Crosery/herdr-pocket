@@ -1,5 +1,14 @@
+import { randomUUID } from "node:crypto";
 import type { DatabaseSync } from "node:sqlite";
-import { WORKSPACE_LIMITS, type WorkspacePage, type WorkspaceReceipt, type WorkspaceRow, type WorkspaceWrite } from "@herdr-pocket/protocol";
+import {
+  TASK_SCHEDULED_TIME_RE,
+  WORKSPACE_LIMITS,
+  type WorkspacePage,
+  type WorkspaceReceipt,
+  type WorkspaceRow,
+  type WorkspaceTask,
+  type WorkspaceWrite,
+} from "@herdr-pocket/protocol";
 import { ConfigError, type Sealer } from "./configstore.ts";
 
 const record = (v: unknown): v is Record<string, unknown> => v != null && typeof v === "object" && !Array.isArray(v);
@@ -36,8 +45,12 @@ function validChange(p: unknown): p is WorkspaceWrite {
       optionalTexts(v, "description") && (v.linkedFeedId === undefined || id(v.linkedFeedId)) &&
       (v.feedKind === undefined || (v.kind === "rss" && v.feedKind === "rss") || (v.kind === "github" && oneOf(v.feedKind, "github-issues github-releases")));
   }
-  return only(v, "id title goal notes dateKey status priority assigneeAgentKey assigneeLabel spaceKey source sourceRef sourceUrl dispatchedAt createdAt updatedAt trace") &&
+  return only(v, "id title goal notes dateKey scheduledTime triggerAt triggerAssistant lastTriggeredAt status priority assigneeAgentKey assigneeLabel spaceKey source sourceRef sourceUrl dispatchedAt createdAt updatedAt trace") &&
     text(v.title) && text(v.dateKey) && /^(?:backlog|\d{4}-\d{2}-\d{2})$/.test(v.dateKey) &&
+    (v.scheduledTime === undefined || (text(v.scheduledTime) && (v.scheduledTime === "" || TASK_SCHEDULED_TIME_RE.test(v.scheduledTime)))) &&
+    (v.triggerAt === undefined || timestamp(v.triggerAt)) &&
+    (v.triggerAssistant === undefined || typeof v.triggerAssistant === "boolean") &&
+    (v.lastTriggeredAt === undefined || timestamp(v.lastTriggeredAt)) &&
     oneOf(v.status, "todo doing review done") && oneOf(v.priority, "p0 p1 p2") && oneOf(v.source, "manual assistant hrp upstream") &&
     optionalTexts(v, "goal notes assigneeAgentKey assigneeLabel spaceKey sourceRef sourceUrl") && timestamp(v.updatedAt) &&
     (v.dispatchedAt === undefined || timestamp(v.dispatchedAt)) && (v.trace === undefined || validTrace(v.trace));
@@ -100,6 +113,84 @@ export class WorkspaceStore {
         .run(key, savedAt, JSON.stringify(this.sealer.seal(json)), size);
       this.db.exec("COMMIT");
       return { receipt: { saved: true, row: { ...doc, version: Number(result.lastInsertRowid), savedAt } }, changed: true };
+    } catch (error) {
+      this.db.exec("ROLLBACK");
+      throw error;
+    }
+  }
+
+  /** Lists all active (non-deleted) calendar tasks directly from the sealed workspace store. */
+  listTasks(): Array<{ task: WorkspaceTask; version: number; savedAt: number }> {
+    const out: Array<{ task: WorkspaceTask; version: number; savedAt: number }> = [];
+    const stmt = this.db.prepare("SELECT version, saved_at, payload, size FROM assistant_workspace ORDER BY version ASC");
+    for (const raw of stmt.iterate()) {
+      const row = this.unpack(raw as StoredRow);
+      if (row.kind === "task" && row.value) {
+        out.push({ task: row.value, version: row.version, savedAt: row.savedAt });
+      }
+    }
+    return out;
+  }
+
+  /** Reads one active calendar task by id, or null when missing/deleted. */
+  getTask(taskId: string): { task: WorkspaceTask; version: number; savedAt: number } | null {
+    if (!id(taskId)) return null;
+    const key = this.sealer.hmacSha256(`task:${taskId}`);
+    const current = this.db.prepare("SELECT version, saved_at, payload, size FROM assistant_workspace WHERE doc = ?").get(key);
+    if (!current) return null;
+    const row = this.unpack(current as StoredRow);
+    return row.kind === "task" && row.value ? { task: row.value, version: row.version, savedAt: row.savedAt } : null;
+  }
+
+  /** Server-side atomic upsert of a calendar task, returning the new monotonic row for viewer broadcast. */
+  upsertTask(task: WorkspaceTask, opts?: { mutation?: string }): WorkspaceRow {
+    const mutation = opts?.mutation || `asst-${randomUUID()}`;
+    const key = this.sealer.hmacSha256(`task:${task.id}`);
+    this.db.exec("BEGIN IMMEDIATE");
+    try {
+      const current = this.db.prepare("SELECT version, saved_at, payload, size FROM assistant_workspace WHERE doc = ?").get(key);
+      const existing = current ? this.unpack(current as StoredRow) : null;
+      const base = existing?.version ?? 0;
+      const change: WorkspaceWrite = { kind: "task", id: task.id, base, mutation, value: task };
+      if (!validChange(change)) {
+        throw new ConfigError(400, "bad_request", "无效的日历任务数据");
+      }
+      const { base: _base, ...doc } = change;
+      const json = JSON.stringify(doc);
+      const size = Buffer.byteLength(json);
+      if (size > WORKSPACE_LIMITS.bytes) throw new ConfigError(413, "bad_request", "单条日历任务过大");
+      const savedAt = Date.now();
+      const result = this.db.prepare("INSERT OR REPLACE INTO assistant_workspace (doc, saved_at, payload, size) VALUES (?, ?, ?, ?)")
+        .run(key, savedAt, JSON.stringify(this.sealer.seal(json)), size);
+      this.db.exec("COMMIT");
+      return { ...doc, version: Number(result.lastInsertRowid), savedAt };
+    } catch (error) {
+      this.db.exec("ROLLBACK");
+      throw error;
+    }
+  }
+
+  /** Server-side atomic tombstone delete of a calendar task, or null when not found / already deleted. */
+  deleteTask(taskId: string, opts?: { mutation?: string }): WorkspaceRow | null {
+    if (!id(taskId)) return null;
+    const mutation = opts?.mutation || `asst-${randomUUID()}`;
+    const key = this.sealer.hmacSha256(`task:${taskId}`);
+    this.db.exec("BEGIN IMMEDIATE");
+    try {
+      const current = this.db.prepare("SELECT version, saved_at, payload, size FROM assistant_workspace WHERE doc = ?").get(key);
+      const existing = current ? this.unpack(current as StoredRow) : null;
+      if (!existing || existing.kind !== "task" || !existing.value) {
+        this.db.exec("COMMIT");
+        return null;
+      }
+      const doc = { kind: "task" as const, id: taskId, mutation, value: null };
+      const json = JSON.stringify(doc);
+      const size = Buffer.byteLength(json);
+      const savedAt = Date.now();
+      const result = this.db.prepare("INSERT OR REPLACE INTO assistant_workspace (doc, saved_at, payload, size) VALUES (?, ?, ?, ?)")
+        .run(key, savedAt, JSON.stringify(this.sealer.seal(json)), size);
+      this.db.exec("COMMIT");
+      return { ...doc, version: Number(result.lastInsertRowid), savedAt };
     } catch (error) {
       this.db.exec("ROLLBACK");
       throw error;

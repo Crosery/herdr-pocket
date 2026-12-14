@@ -13,6 +13,7 @@
 import { randomUUID } from "node:crypto";
 import {
   HERDR_COMMANDS,
+  TASK_SCHEDULED_TIME_RE,
   noticeIdentity,
   type Agent,
   type AgentStatus,
@@ -37,6 +38,9 @@ import {
   type RpcResult,
   type ServerFrame,
   type SessionInfo,
+  type TaskPriority,
+  type TaskStatus,
+  type WorkspaceTask,
 } from "@herdr-pocket/protocol";
 import type { EventQuery, Store } from "../store.ts";
 import type { EventInput } from "../eventlog.ts";
@@ -58,7 +62,33 @@ import {
   type AssistantPluginMap,
 } from "./plugins.ts";
 import { MAX_KEEP, clip, clockTime, cnNumber, filterTalk, noEmoji, normName, oneLine, parseWake, splitScript, spokenFor, spokenTime, stripMd } from "./speech.ts";
-import { timeZone, utcOffset, zoneLabel, zoneName } from "./timezone.ts";
+import { timeZone, utcOffset, zoneLabel, zoneName, zonedDateKey, zonedDateTimeToEpochMs } from "./timezone.ts";
+import type { WebSearchConfig } from "./websearch.ts";
+import type { WorkspaceStore } from "./workspace.ts";
+
+/** Resolves the exact trigger epoch ms for a calendar task, or null if not scheduled to a specific time. */
+export function resolveScheduledTaskDueAt(task: WorkspaceTask, tz = timeZone()): number | null {
+  if (typeof task.triggerAt === "number" && Number.isSafeInteger(task.triggerAt) && task.triggerAt > 0) {
+    return task.triggerAt;
+  }
+  if (task.dateKey && task.dateKey !== "backlog" && task.scheduledTime && TASK_SCHEDULED_TIME_RE.test(task.scheduledTime)) {
+    return zonedDateTimeToEpochMs(task.dateKey, task.scheduledTime, tz);
+  }
+  return null;
+}
+
+const OPENCU_READ_ONLY_TOOLS = new Set([
+  "screenshot",
+  "capture",
+  "list_windows",
+  "get_windows",
+  "list_apps",
+  "ui_tree",
+  "get_ui_tree",
+  "inspect",
+  "status",
+  "devices",
+]);
 
 export { clip, noEmoji } from "./speech.ts";
 
@@ -110,6 +140,10 @@ export interface AssistantHost {
 export interface AssistantOptions {
   store: Store;
   host: AssistantHost;
+  /** Shared sealed calendar & sources workspace store. */
+  workspace?: WorkspaceStore;
+  /** Resolves live multi-provider web search / fetch configuration. */
+  webSearch?: () => WebSearchConfig;
   /** Text model; without it the assistant explains that it is not set up. */
   llm?: Llm;
   model?: string;
@@ -174,6 +208,37 @@ interface Turn {
 const SETTING_CONFIRM = "assistant.confirm";
 const SETTING_PLUGINS = "assistant.plugins";
 const SETTING_WEBHOOKS = "assistant.webhooks";
+const SETTING_USER_MEMORY = "assistant.userMemory";
+
+export interface AssistantUserMemoryEntry {
+  id: string;
+  fact: string;
+  category?: string;
+  updatedAt: number;
+}
+
+const MAX_USER_MEMORY_ITEMS = 40;
+const MAX_USER_MEMORY_TEXT_CHARS = 240;
+const MAX_USER_MEMORY_CATEGORY_CHARS = 24;
+
+function normalizeUserMemory(raw: unknown): AssistantUserMemoryEntry[] {
+  if (!Array.isArray(raw)) return [];
+  const out: AssistantUserMemoryEntry[] = [];
+  for (const item of raw) {
+    if (!item || typeof item !== "object") continue;
+    const rec = item as Record<string, unknown>;
+    const id = typeof rec.id === "string" ? rec.id.trim() : "";
+    const fact = typeof rec.fact === "string" ? rec.fact.trim().slice(0, MAX_USER_MEMORY_TEXT_CHARS) : "";
+    if (!id || !fact) continue;
+    const category =
+      typeof rec.category === "string" && rec.category.trim()
+        ? rec.category.trim().slice(0, MAX_USER_MEMORY_CATEGORY_CHARS)
+        : undefined;
+    const updatedAt = typeof rec.updatedAt === "number" && Number.isFinite(rec.updatedAt) ? rec.updatedAt : 0;
+    out.push({ id, fact, ...(category ? { category } : {}), updatedAt });
+  }
+  return out.slice(-MAX_USER_MEMORY_ITEMS);
+}
 
 const MAX_ITEMS = 400;
 const CONTEXT_ITEMS = 30;
@@ -206,7 +271,19 @@ const READ_ONLY_TOOLS = new Set([
   "costs",
   "read_logs",
   "list_reminders",
+  "list_user_memory",
+  "list_calendar_tasks",
+  "computer_devices",
   ...PLUGIN_READ_ONLY_TOOLS,
+]);
+
+const CALENDAR_TRIGGER_TOOLS = new Set([
+  ...READ_ONLY_TOOLS,
+  "create_calendar_task",
+  "update_calendar_task",
+  "remember_about_user",
+  "browser_act",
+  "browser_net",
 ]);
 
 /** Detects when the model promised to check agents ("我先去看看 / 读一遍") without actually calling any tool. */
@@ -224,10 +301,12 @@ const STATUS_ZH: Record<AgentStatus, string> = { blocked: "需要你", working: 
 export class Assistant {
   private store: Store;
   private host: AssistantHost;
+  private workspace?: WorkspaceStore;
   private llm?: Llm;
   private opts: AssistantOptions;
   private items: AssistantItem[];
   private reminders: Reminder[];
+  private activeCalendarTriggers = new Set<string>();
   private chain: Promise<unknown> = Promise.resolve();
   private busy = false;
   private queued = false;
@@ -261,6 +340,7 @@ export class Assistant {
     this.opts = opts;
     this.store = opts.store;
     this.host = opts.host;
+    this.workspace = opts.workspace;
     this.llm = opts.llm;
     this.name = opts.name ?? "小羊";
     this.items = this.store.listAssistantItems<AssistantItem>(MAX_ITEMS);
@@ -324,6 +404,62 @@ export class Assistant {
 
   storedWebhooks(): AssistantWebhookTool[] {
     return normalizeWebhooks(this.store.getSetting(SETTING_WEBHOOKS));
+  }
+
+  userMemory(): AssistantUserMemoryEntry[] {
+    return normalizeUserMemory(this.store.getSetting(SETTING_USER_MEMORY));
+  }
+
+  rememberUserFact(factRaw: string, categoryRaw?: string): { entry: AssistantUserMemoryEntry; replaced: boolean } {
+    const fact = noEmoji(factRaw).trim().slice(0, MAX_USER_MEMORY_TEXT_CHARS);
+    if (!fact) throw new Error("要记住的内容是空的");
+    const category =
+      typeof categoryRaw === "string" && categoryRaw.trim()
+        ? noEmoji(categoryRaw).trim().slice(0, MAX_USER_MEMORY_CATEGORY_CHARS)
+        : undefined;
+    const cur = this.userMemory();
+    const norm = fact.toLowerCase();
+    const existingIdx = cur.findIndex((m) => m.fact.toLowerCase() === norm);
+    const now = this.now();
+    if (existingIdx >= 0) {
+      const updated: AssistantUserMemoryEntry = {
+        ...cur[existingIdx]!,
+        fact,
+        ...(category ? { category } : {}),
+        updatedAt: now,
+      };
+      const next = [...cur.slice(0, existingIdx), ...cur.slice(existingIdx + 1), updated].slice(-MAX_USER_MEMORY_ITEMS);
+      this.store.putSetting(SETTING_USER_MEMORY, next);
+      return { entry: updated, replaced: true };
+    }
+    const entry: AssistantUserMemoryEntry = {
+      id: newId("mem"),
+      fact,
+      ...(category ? { category } : {}),
+      updatedAt: now,
+    };
+    const next = [...cur, entry].slice(-MAX_USER_MEMORY_ITEMS);
+    this.store.putSetting(SETTING_USER_MEMORY, next);
+    return { entry, replaced: false };
+  }
+
+  forgetUserFact(idOrKeywordRaw: string): number {
+    const q = idOrKeywordRaw.trim().toLowerCase();
+    if (!q) return 0;
+    const cur = this.userMemory();
+    const next = cur.filter((m) => m.id.toLowerCase() !== q && !m.fact.toLowerCase().includes(q));
+    const removed = cur.length - next.length;
+    if (removed > 0) this.store.putSetting(SETTING_USER_MEMORY, next);
+    return removed;
+  }
+
+  private userMemoryPromptBlock(): string {
+    const entries = this.userMemory();
+    if (entries.length === 0) {
+      return "\n\n# 关于你我记着的事\n目前还没记下你的个人偏好或日常习惯；聊到合适的空档时，可以像熟悉你的朋友那样轻带半句自然了解一下，再用 remember_about_user 记下来。";
+    }
+    const lines = entries.map((m) => `- ${m.category ? `[${m.category}] ` : ""}${m.fact}（${m.id}）`).join("\n");
+    return `\n\n# 关于你我记着的事\n${lines}`;
   }
 
   settings(): AssistantSettings {
@@ -661,6 +797,7 @@ export class Assistant {
     const webhooks = this.storedWebhooks();
     const system =
       systemPrompt(this.name, opts.occasion, this.backendBoard(), { confirm: !this.direct(turn) }) +
+      this.userMemoryPromptBlock() +
       pluginPromptHints(plugins);
     const allTools = [...filterBuiltinToolsByPlugins(TOOLS, plugins), ...pluginToolDefs(plugins, webhooks)];
     const tools = opts.allow ? allTools.filter((t) => opts.allow!.has(t.name)) : allTools;
@@ -1376,10 +1513,323 @@ export class Assistant {
         const ok = typeof input.id === "string" && this.cancelReminder(input.id);
         return { out: ok ? "取消了" : "没有这个提醒", step: ok ? "取消了一个提醒" : undefined };
       }
+      case "remember_about_user": {
+        const fact = typeof input.fact === "string" ? input.fact : "";
+        const category = typeof input.category === "string" ? input.category : undefined;
+        const { entry, replaced } = this.rememberUserFact(fact, category);
+        return {
+          out: replaced ? `已更新记忆（${entry.id}）：${entry.fact}` : `记下来了（${entry.id}）：${entry.fact}`,
+          step: "记下了你的偏好",
+        };
+      }
+      case "list_user_memory": {
+        const entries = this.userMemory();
+        const out = entries.length
+          ? entries.map((m) => `${m.id} | ${m.category ?? "通用"} | ${m.fact}`).join("\n")
+          : "目前还没记下任何个人偏好";
+        return { out, step: "看了记下的个人偏好" };
+      }
+      case "forget_about_user": {
+        const key = typeof input.id_or_keyword === "string" ? input.id_or_keyword : "";
+        const removed = this.forgetUserFact(key);
+        return {
+          out: removed > 0 ? `已忘掉 ${removed} 条相关记忆` : "没找到对应的记忆条目",
+          step: removed > 0 ? "清理了一条记忆" : undefined,
+        };
+      }
+      case "list_calendar_tasks": {
+        if (!this.workspace) throw new Error("日历任务空间未启用");
+        const rawDate = typeof input.date_key === "string" ? input.date_key.trim() : "";
+        const filterDate = rawDate === "today" ? zonedDateKey(this.now()) : rawDate;
+        const filterStatus = typeof input.status === "string" ? input.status.trim() : "";
+        const onlyScheduled = input.only_scheduled === true;
+        const q = typeof input.query === "string" ? input.query.trim().toLowerCase() : "";
+        let list = this.workspace.listTasks().map((e) => e.task);
+        if (filterDate) list = list.filter((t) => t.dateKey === filterDate);
+        if (filterStatus) list = list.filter((t) => t.status === filterStatus);
+        if (onlyScheduled) list = list.filter((t) => Boolean(t.triggerAssistant || t.scheduledTime || t.triggerAt));
+        if (q) {
+          list = list.filter((t) =>
+            `${t.title} ${t.goal ?? ""} ${t.notes ?? ""} ${t.sourceRef ?? ""}`.toLowerCase().includes(q),
+          );
+        }
+        list.sort((a, b) => {
+          const da = resolveScheduledTaskDueAt(a) ?? Number.MAX_SAFE_INTEGER;
+          const db = resolveScheduledTaskDueAt(b) ?? Number.MAX_SAFE_INTEGER;
+          return a.dateKey.localeCompare(b.dateKey) || da - db || b.updatedAt - a.updatedAt;
+        });
+        if (!list.length) return { out: "当前筛选条件下没有日历任务。", step: "查看了日历任务" };
+        const lines = list.slice(0, 40).map((t) => {
+          const sched = t.scheduledTime
+            ? `定时 ${t.scheduledTime}${t.triggerAssistant ? "（到点唤醒小羊）" : ""}`
+            : t.triggerAt
+              ? `定时 ${fmtTime(t.triggerAt)}${t.triggerAssistant ? "（到点唤醒小羊）" : ""}`
+              : "";
+          const goalPart = t.goal ? ` | 目标：${clip(oneLine(t.goal), 60)}` : "";
+          const resPart = t.trace?.executionResult ? ` | 进展：${clip(oneLine(t.trace.executionResult), 60)}` : "";
+          return `${t.id} | ${t.dateKey}${sched ? ` ${sched}` : ""} | ${t.status} | ${t.priority.toUpperCase()} | ${t.title}${goalPart}${resPart}`;
+        });
+        return { out: lines.join("\n"), step: `查看了 ${list.length} 条日历任务` };
+      }
+      case "create_calendar_task": {
+        if (!this.workspace) throw new Error("日历任务空间未启用");
+        const title = typeof input.title === "string" ? noEmoji(input.title).trim().slice(0, 160) : "";
+        if (!title) throw new Error("任务标题不能为空");
+        const now = this.now();
+        const rawDate = typeof input.date_key === "string" ? input.date_key.trim() : "";
+        const dateKey =
+          rawDate === "backlog"
+            ? "backlog"
+            : rawDate === "today" || !rawDate
+              ? zonedDateKey(now)
+              : /^\d{4}-\d{2}-\d{2}$/.test(rawDate)
+                ? rawDate
+                : (() => {
+                    throw new Error("date_key 需要是 YYYY-MM-DD、today 或 backlog");
+                  })();
+        const rawSched = typeof input.scheduled_time === "string" ? input.scheduled_time.trim() : "";
+        if (rawSched && !TASK_SCHEDULED_TIME_RE.test(rawSched)) {
+          throw new Error("scheduled_time 需要是 HH:MM 或 HH:MM-HH:MM，如 09:30 或 14:00-15:00");
+        }
+        let triggerAt: number | undefined;
+        if (typeof input.trigger_at === "number" && Number.isSafeInteger(input.trigger_at) && input.trigger_at > 0) {
+          triggerAt = input.trigger_at;
+        } else if (typeof input.trigger_at === "string" && input.trigger_at.trim()) {
+          const parsed = Date.parse(input.trigger_at.trim());
+          if (!Number.isFinite(parsed)) {
+            throw new Error(`trigger_at 不是合法 ISO 时间，例如 2026-12-14T09:30:00${utcOffset(now)}`);
+          }
+          triggerAt = Math.round(parsed);
+        } else if (rawSched && dateKey !== "backlog") {
+          triggerAt = zonedDateTimeToEpochMs(dateKey, rawSched) ?? undefined;
+        }
+        const triggerAssistant =
+          typeof input.trigger_assistant === "boolean"
+            ? input.trigger_assistant
+            : Boolean(rawSched || triggerAt);
+        const status: TaskStatus =
+          input.status === "doing" || input.status === "review" || input.status === "done" ? input.status : "todo";
+        const priority: TaskPriority =
+          input.priority === "p0" || input.priority === "p2" ? input.priority : "p1";
+        const goal = typeof input.goal === "string" && input.goal.trim() ? noEmoji(input.goal).trim().slice(0, 400) : undefined;
+        const notes = typeof input.notes === "string" && input.notes.trim() ? noEmoji(input.notes).trim().slice(0, 2000) : undefined;
+        const task: WorkspaceTask = {
+          id: newId("task"),
+          title,
+          ...(goal ? { goal } : {}),
+          ...(notes ? { notes } : {}),
+          dateKey,
+          ...(rawSched ? { scheduledTime: rawSched } : {}),
+          ...(triggerAt !== undefined ? { triggerAt } : {}),
+          ...(triggerAssistant ? { triggerAssistant: true } : {}),
+          status,
+          priority,
+          source: "assistant",
+          createdAt: now,
+          updatedAt: now,
+        };
+        const row = this.workspace.upsertTask(task);
+        this.host.toViewers({ type: "assistant_workspace", version: row.version });
+        const schedSummary = rawSched
+          ? `（${dateKey} ${rawSched}${triggerAssistant ? "，到点会自动唤醒我查看并回复" : ""}）`
+          : triggerAt
+            ? `（${fmtTime(triggerAt)}${triggerAssistant ? "，到点会自动唤醒我查看并回复" : ""}）`
+            : `（${dateKey === "backlog" ? "待排期" : dateKey}）`;
+        return {
+          out: `已在日历中创建任务 ${task.id}：${task.title} ${schedSummary}`,
+          step: `在日历创建了「${clip(task.title, 20)}」`,
+        };
+      }
+      case "update_calendar_task": {
+        if (!this.workspace) throw new Error("日历任务空间未启用");
+        const taskId = typeof input.id === "string" ? input.id.trim() : "";
+        if (!taskId) throw new Error("需要提供任务 id");
+        const existing = this.workspace.getTask(taskId);
+        if (!existing) throw new Error(`日历里没有找到任务 ${taskId}`);
+        const cur = existing.task;
+        const now = this.now();
+        const next: WorkspaceTask = { ...cur, updatedAt: now };
+        if (typeof input.title === "string" && input.title.trim()) {
+          next.title = noEmoji(input.title).trim().slice(0, 160);
+        }
+        let scheduleMoved = false;
+        if (typeof input.date_key === "string" && input.date_key.trim()) {
+          const d = input.date_key.trim();
+          const normalized = d === "today" ? zonedDateKey(now) : d;
+          if (normalized !== "backlog" && !/^\d{4}-\d{2}-\d{2}$/.test(normalized)) {
+            throw new Error("date_key 需要是 YYYY-MM-DD、today 或 backlog");
+          }
+          if (normalized !== cur.dateKey) scheduleMoved = true;
+          next.dateKey = normalized;
+        }
+        if (input.scheduled_time !== undefined) {
+          const s = typeof input.scheduled_time === "string" ? input.scheduled_time.trim() : "";
+          if (s && !TASK_SCHEDULED_TIME_RE.test(s)) {
+            throw new Error("scheduled_time 需要是 HH:MM 或 HH:MM-HH:MM");
+          }
+          if (s) next.scheduledTime = s;
+          else delete next.scheduledTime;
+          scheduleMoved = true;
+        }
+        if (input.trigger_at === null) {
+          delete next.triggerAt;
+          scheduleMoved = true;
+        } else if (typeof input.trigger_at === "number" && Number.isSafeInteger(input.trigger_at) && input.trigger_at > 0) {
+          next.triggerAt = input.trigger_at;
+          scheduleMoved = true;
+        } else if (typeof input.trigger_at === "string" && input.trigger_at.trim()) {
+          const parsed = Date.parse(input.trigger_at.trim());
+          if (!Number.isFinite(parsed)) {
+            throw new Error(`trigger_at 不是合法 ISO 时间，例如 2026-12-14T09:30:00${utcOffset(now)}`);
+          }
+          next.triggerAt = Math.round(parsed);
+          scheduleMoved = true;
+        } else if (scheduleMoved) {
+          if (next.dateKey !== "backlog" && next.scheduledTime) {
+            const computed = zonedDateTimeToEpochMs(next.dateKey, next.scheduledTime);
+            if (computed !== null) next.triggerAt = computed;
+          } else {
+            delete next.triggerAt;
+          }
+        }
+        if (typeof input.trigger_assistant === "boolean") {
+          next.triggerAssistant = input.trigger_assistant;
+        }
+        if (scheduleMoved) {
+          const nextDue = resolveScheduledTaskDueAt(next);
+          if (nextDue !== null && next.lastTriggeredAt !== undefined && nextDue > next.lastTriggeredAt) {
+            delete next.lastTriggeredAt;
+          }
+        }
+        if (input.status === "todo" || input.status === "doing" || input.status === "review" || input.status === "done") {
+          next.status = input.status;
+        }
+        if (input.priority === "p0" || input.priority === "p1" || input.priority === "p2") {
+          next.priority = input.priority;
+        }
+        if (typeof input.goal === "string") {
+          const g = noEmoji(input.goal).trim().slice(0, 400);
+          if (g) next.goal = g;
+          else delete next.goal;
+        }
+        if (typeof input.notes === "string") {
+          const n = noEmoji(input.notes).trim().slice(0, 2000);
+          if (n) next.notes = n;
+          else delete next.notes;
+        }
+        if (typeof input.execution_result === "string") {
+          const resText = noEmoji(input.execution_result).trim().slice(0, 2000);
+          const prevTrace = next.trace ?? { messages: [] };
+          next.trace = {
+            ...prevTrace,
+            ...(resText ? { executionResult: resText } : {}),
+            messages: resText
+              ? [...prevTrace.messages, { id: newId("tm"), role: "result" as const, text: resText, ts: now }].slice(-200)
+              : prevTrace.messages,
+          };
+        }
+        const row = this.workspace.upsertTask(next);
+        this.host.toViewers({ type: "assistant_workspace", version: row.version });
+        return {
+          out: `已更新日历任务 ${next.id}（${next.title} · ${next.dateKey}${next.scheduledTime ? ` ${next.scheduledTime}` : ""} · ${next.status}）`,
+          step: `更新了日历任务「${clip(next.title, 20)}」`,
+        };
+      }
+      case "delete_calendar_task": {
+        if (!this.workspace) throw new Error("日历任务空间未启用");
+        const taskId = typeof input.id === "string" ? input.id.trim() : "";
+        if (!taskId) throw new Error("需要提供任务 id");
+        const row = this.workspace.deleteTask(taskId);
+        if (!row) return { out: `日历里没有找到任务 ${taskId}` };
+        this.host.toViewers({ type: "assistant_workspace", version: row.version });
+        return { out: `已从日历删除任务 ${taskId}`, step: "删除了一条日历任务" };
+      }
+      case "computer_devices": {
+        const id = this.resolveDevice(input.device);
+        const status = await this.ask(id, "cu.status", { includeDevices: true }, 15_000);
+        if (!status.enabled) {
+          return {
+            out: `「${this.deviceName(id)}」的 OpenCU 桌面操控插件尚未开启。可在桌面端「设置 › 实验能力 / 插件中心」开启 OpenCU，或在电脑终端运行 hrp config set plugins.computerUse true。`,
+            step: "检查了电脑 OpenCU 状态",
+          };
+        }
+        const devs = await this.ask(id, "cu.devices", {} as Record<string, never>, 15_000);
+        const lines = [
+          `电脑：${this.deviceName(id)} | platform=${status.platform} | installed=${status.installed ? "yes" : "no"}${status.version ? ` v${status.version}` : ""}`,
+          `桌面目标：${devs.host.id} (${devs.host.label}, online=${devs.host.online ? "yes" : "no"}, supported=${devs.host.supported ? "yes" : "no"})`,
+          ...(devs.android.length
+            ? devs.android.map((a) => `Android 设备：${a.id} (${a.label}, online=${a.online ? "yes" : "no"}, supported=${a.supported ? "yes" : "no"})`)
+            : ["Android 设备：无"]),
+        ];
+        return { out: lines.join("\n"), step: "查看了 OpenCU 可操控设备" };
+      }
+      case "computer_act": {
+        const toolName = typeof input.tool === "string" ? input.tool.trim() : "";
+        if (!toolName) throw new Error("需要提供 OpenCU tool 名称，例如 screenshot / list_windows / click / type / hotkey");
+        const id = this.resolveDevice(input.device);
+        const isReadOnly = OPENCU_READ_ONLY_TOOLS.has(toolName.toLowerCase());
+        if (!isReadOnly && !this.direct(turn)) {
+          const opKey = `cu:${id}:${toolName}:${typeof input.target === "string" ? input.target : "host"}`;
+          const proposedAt = this.pendingPluginConfirms.get(opKey);
+          const userAgreedAfter =
+            proposedAt !== undefined &&
+            this.items.some((x) => x.role === "user" && x.ts > proposedAt);
+          if (input.confirmed === true && userAgreedAfter) {
+            this.pendingPluginConfirms.delete(opKey);
+          } else {
+            this.pendingPluginConfirms.set(opKey, this.now());
+            return {
+              out: `尚未执行，需要你先确认：在「${this.deviceName(id)}」上通过 OpenCU 执行 ${toolName}。先用一句话问用户是否允许；得到同意后再带 confirmed=true 调用。`,
+              step: "等待确认桌面操控",
+            };
+          }
+        }
+        const argsObj =
+          input.args && typeof input.args === "object" && !Array.isArray(input.args)
+            ? (input.args as Record<string, unknown>)
+            : undefined;
+        const r = await this.ask(
+          id,
+          "cu.act",
+          {
+            tool: toolName,
+            ...(argsObj ? { args: argsObj } : {}),
+            ...(typeof input.target === "string" && input.target.trim() ? { target: input.target.trim() } : {}),
+            ...(typeof input.session_id === "string" && input.session_id.trim() ? { sessionId: input.session_id.trim() } : {}),
+            actor: "agent",
+          },
+          45_000,
+        );
+        if (r.ownership === "agentHandoff") {
+          return {
+            out: `OpenCU 会话 ${r.sessionId} 已暂停并请求人工接管（${r.errorMessage || "遇到需要确认或敏感验证的界面"}）。请让用户在桌面端完成后再继续。`,
+            step: "等待人工接管桌面",
+          };
+        }
+        if (r.ownership === "stoppedByPerson") {
+          return {
+            out: `OpenCU 会话 ${r.sessionId} 已被用户人工急停，已停止后续操控。`,
+            step: "桌面操控已人工急停",
+          };
+        }
+        const textParts = (r.content ?? [])
+          .map((c) => (typeof c.text === "string" ? c.text : c.mimeType ? `[${c.mimeType}]` : ""))
+          .filter(Boolean);
+        const body = [
+          `sessionId=${r.sessionId} ok=${r.ok} platform=${r.platform} mode=${r.mode} ownership=${r.ownership}`,
+          r.errorMessage ? `error=${r.errorMessage}` : "",
+          ...textParts,
+        ]
+          .filter(Boolean)
+          .join("\n")
+          .slice(0, 8000);
+        return { out: body || "ok", step: `OpenCU ${toolName}` };
+      }
       default: {
         const pluginResult = await executePluginTool(name, input, {
           plugins: this.pluginMap(),
           webhooks: this.storedWebhooks(),
+          webSearchConfig: this.opts.webSearch?.(),
           resolveDevice: (ref) => this.resolveDevice(ref),
           deviceName: (id) => this.deviceName(id),
           callHost: <T = unknown>(id: string, method: string, params: Record<string, unknown>, timeoutMs?: number) =>
@@ -1946,6 +2396,117 @@ export class Assistant {
       // A reminder at a time is the person's own sentence: said as it is, nobody looks at anything.
       void this.emit({ kind: "reminder", title: "提醒", body: `到点了：${clip(r.text, 52)}`, details: r.agent ? `关于 ${this.handleByKey(r.agent)}` : undefined, agent: r.agent });
     }
+    void this.tickCalendarTasks();
+  }
+
+  /**
+   * Checks scheduled calendar tasks (`triggerAssistant === true`) and wakes Xiaoyang
+   * once per scheduled instant (`lastTriggeredAt < dueAt`, deterministic, zero magic windows).
+   */
+  tickCalendarTasks(): Promise<void>[] {
+    if (this.closed || !this.workspace) return [];
+    const now = this.now();
+    const launched: Promise<void>[] = [];
+    for (const { task } of this.workspace.listTasks()) {
+      if (!task.triggerAssistant || task.status === "done") continue;
+      const dueAt = resolveScheduledTaskDueAt(task);
+      if (dueAt === null || dueAt > now) continue;
+      if ((task.lastTriggeredAt ?? 0) >= dueAt) continue;
+      if (this.activeCalendarTriggers.has(task.id)) continue;
+
+      this.activeCalendarTriggers.add(task.id);
+      // Persist watermark before launching async analysis so concurrent ticks or crashes never double-fire.
+      const marked: WorkspaceTask = { ...task, lastTriggeredAt: now, updatedAt: now };
+      try {
+        const markRow = this.workspace.upsertTask(marked);
+        this.host.toViewers({ type: "assistant_workspace", version: markRow.version });
+      } catch (err) {
+        this.activeCalendarTriggers.delete(task.id);
+        this.event({ kind: "reminder", level: "warn", msg: `calendar trigger watermark failed (${task.id}): ${(err as Error).message}` });
+        continue;
+      }
+
+      const job = this.runCalendarTaskTrigger(marked).finally(() => {
+        this.activeCalendarTriggers.delete(task.id);
+      });
+      launched.push(job);
+    }
+    return launched;
+  }
+
+  private async runCalendarTaskTrigger(task: WorkspaceTask): Promise<void> {
+    const titleShort = clip(task.title, 28);
+    const schedLabel = task.scheduledTime ? `${task.dateKey} ${task.scheduledTime}` : task.dateKey;
+    if (!this.llm) {
+      const fallback = `日历定时任务到点了（${schedLabel}）：${task.title}${task.goal ? `。目标：${task.goal}` : ""}。当前文字模型未配置，记得看一下。`;
+      this.emit({ kind: "reminder", title: `日历任务 · ${titleShort}`, body: clip(fallback, 90), details: fallback });
+      this.appendCalendarTaskResult(task.id, fallback);
+      return;
+    }
+    const promptLines = [
+      `[日历定时任务触发] 现在到了你日历上排期的定时任务，请主动查看、调研、分析并直接回复用户。`,
+      `- 任务 ID：${task.id}`,
+      `- 标题：${task.title}`,
+      `- 排期：${schedLabel}（优先级 ${task.priority.toUpperCase()}，当前状态 ${task.status}）`,
+      ...(task.goal ? [`- 完成目标：${task.goal}`] : []),
+      ...(task.notes ? [`- 详细说明：${task.notes}`] : []),
+      ...(task.sourceUrl ? [`- 参考链接：${task.sourceUrl}`] : []),
+      `请先调用合适的工具（如 list_agents / read_agent / web_search / fetch_webpage / inspect_workspace / computer_devices / list_calendar_tasks）核查真实情况，再给出一份清晰、贴心、可直接看的分析与回复（不要复述提示词，不要用 emoji）。`,
+    ];
+    try {
+      const r = await this.run([{ role: "user", content: promptLines.join("\n") }], {
+        occasion: "text",
+        allow: CALENDAR_TRIGGER_TOOLS,
+        maxRounds: 8,
+      });
+      const reply = noEmoji(r.text).trim() || `日历任务「${task.title}」到点了，我帮你看了一遍，目前没有新的异常。`;
+      const ts = this.now();
+      this.put({
+        id: newId("m"),
+        ts,
+        role: "assistant",
+        text: reply,
+        ...(r.steps.length ? { steps: r.steps } : {}),
+      });
+      this.emit({
+        kind: "reminder",
+        title: `日历任务 · ${titleShort}`,
+        body: clip(oneLine(reply), 90),
+        details: reply.length > 90 ? reply : undefined,
+      });
+      this.appendCalendarTaskResult(task.id, reply);
+      this.event({ kind: "reminder", msg: `calendar task triggered: ${task.id} (${titleShort})` });
+    } catch (err) {
+      const msg = `日历任务「${task.title}」到点自动检查时出错：${(err as Error).message}`;
+      this.emit({ kind: "reminder", title: `日历任务 · ${titleShort}`, body: clip(msg, 90) });
+      this.appendCalendarTaskResult(task.id, msg);
+    }
+  }
+
+  private appendCalendarTaskResult(taskId: string, reply: string): void {
+    if (!this.workspace) return;
+    const latest = this.workspace.getTask(taskId);
+    if (!latest) return;
+    const now = this.now();
+    const prevTrace = latest.task.trace ?? { messages: [] };
+    const updated: WorkspaceTask = {
+      ...latest.task,
+      updatedAt: now,
+      trace: {
+        ...prevTrace,
+        executionResult: clip(reply, 1200),
+        messages: [
+          ...prevTrace.messages,
+          { id: newId("tm"), role: "assistant" as const, text: clip(reply, 2000), ts: now },
+        ].slice(-200),
+      },
+    };
+    try {
+      const row = this.workspace.upsertTask(updated);
+      this.host.toViewers({ type: "assistant_workspace", version: row.version });
+    } catch {
+      // ignore trace write failure on closed/full store
+    }
   }
 
   // -------------------------------------------------------------------------
@@ -2065,8 +2626,29 @@ export class Assistant {
       ...section("等我的：", g.blocked, 6, (a) => `等了 ${forMs(a)}`),
       ...section("在跑的：", g.working, 6, (a) => `跑了 ${forMs(a)}`),
       ...section("跑完还没看的：", g.done, 4, (a) => `${forMs(a)}前停的`),
+      ...this.calendarBoardLines(t),
       "空闲的没有列出，要看用 list_agents。",
     ].join("\n");
+  }
+
+  private calendarBoardLines(now: number): string[] {
+    if (!this.workspace) return [];
+    const today = zonedDateKey(now);
+    const active = this.workspace
+      .listTasks()
+      .map((e) => e.task)
+      .filter((t) => t.status !== "done" && (t.dateKey === today || t.triggerAssistant || (t.dateKey !== "backlog" && t.dateKey > today)))
+      .sort((a, b) => a.dateKey.localeCompare(b.dateKey) || (a.scheduledTime ?? "").localeCompare(b.scheduledTime ?? ""))
+      .slice(0, 6);
+    if (!active.length) return [];
+    return [
+      "日历近期任务：",
+      ...active.map((t) => {
+        const sched = t.scheduledTime ? ` ${t.scheduledTime}` : "";
+        const auto = t.triggerAssistant ? " [到点唤醒小羊]" : "";
+        return `- ${t.dateKey}${sched} | ${t.title}${auto} (id=${t.id})`;
+      }),
+    ];
   }
 
   /** Notices a phone missed while its push channel was down. */
@@ -2346,6 +2928,122 @@ const TOOLS: ToolDef[] = [
     name: "cancel_reminder",
     description: "取消一个提醒。",
     input_schema: { type: "object", properties: { id: { type: "string" } }, required: ["id"] },
+  },
+  {
+    name: "remember_about_user",
+    description:
+      "顺手记下用户的个人偏好、习惯、称呼、作息、常用项目或沟通风格，以后对话会自动带上。只记真实说过的，简短一句。",
+    input_schema: {
+      type: "object",
+      properties: {
+        fact: { type: "string", description: "简短一句话，比如“晚上 11 点后不急的事不要提醒”或“喜欢先看结论再看细节”" },
+        category: { type: "string", description: "可选分类，如 作息 / 习惯 / 项目 / 沟通" },
+      },
+      required: ["fact"],
+    },
+  },
+  {
+    name: "list_user_memory",
+    description: "查看目前记下的关于用户的偏好与习惯。",
+    input_schema: { type: "object", properties: {} },
+  },
+  {
+    name: "forget_about_user",
+    description: "当用户纠正、改口或要求忘记某条个人习惯/偏好时，按记忆 id 或关键词删除。",
+    input_schema: {
+      type: "object",
+      properties: { id_or_keyword: { type: "string", description: "记忆 id（如 mem_xxx）或关键词" } },
+      required: ["id_or_keyword"],
+    },
+  },
+  {
+    name: "list_calendar_tasks",
+    description: "查看云端日历上的任务项（可按日期、状态、是否开启定时唤醒或关键词筛选）。",
+    input_schema: {
+      type: "object",
+      properties: {
+        date_key: { type: "string", description: "YYYY-MM-DD、today 或 backlog；不传列全部" },
+        status: { type: "string", enum: ["todo", "doing", "review", "done"] },
+        only_scheduled: { type: "boolean", description: "true 时只看带定时触发或时间段的任务" },
+        query: { type: "string", description: "按标题、目标或说明关键词筛选" },
+      },
+    },
+  },
+  {
+    name: "create_calendar_task",
+    description: "动态在云端日历中创建一条新任务；支持排期日期、触发时段（如 09:30 或 14:00-15:00）以及到点自动唤醒小羊主动查看、调研、分析并回复。",
+    input_schema: {
+      type: "object",
+      properties: {
+        title: { type: "string", description: "任务标题" },
+        date_key: { type: "string", description: "YYYY-MM-DD、today（默认今天）或 backlog" },
+        scheduled_time: { type: "string", description: "可选，HH:MM 或 HH:MM-HH:MM（如 09:30 或 14:00-15:00）" },
+        trigger_at: { type: "string", description: "可选，精确触发 ISO 时间（带时区）" },
+        trigger_assistant: { type: "boolean", description: "到点是否主动唤醒小羊查看、分析并回复（填了 scheduled_time 或 trigger_at 时默认 true）" },
+        priority: { type: "string", enum: ["p0", "p1", "p2"] },
+        status: { type: "string", enum: ["todo", "doing", "review", "done"] },
+        goal: { type: "string", description: "完成目标或验收标准" },
+        notes: { type: "string", description: "详细说明、上下文或调研要点" },
+      },
+      required: ["title"],
+    },
+  },
+  {
+    name: "update_calendar_task",
+    description: "动态修改日历任务（改标题、挪日期、改触发时间、开关自动唤醒、改状态/优先级、写回执行结果）。",
+    input_schema: {
+      type: "object",
+      properties: {
+        id: { type: "string", description: "任务 id" },
+        title: { type: "string" },
+        date_key: { type: "string", description: "YYYY-MM-DD、today 或 backlog" },
+        scheduled_time: { type: "string", description: "HH:MM 或 HH:MM-HH:MM；传空字符串清除" },
+        trigger_at: { type: "string", description: "精确触发 ISO 时间" },
+        trigger_assistant: { type: "boolean" },
+        status: { type: "string", enum: ["todo", "doing", "review", "done"] },
+        priority: { type: "string", enum: ["p0", "p1", "p2"] },
+        goal: { type: "string" },
+        notes: { type: "string" },
+        execution_result: { type: "string", description: "追加并更新 AI 执行结论" },
+      },
+      required: ["id"],
+    },
+  },
+  {
+    name: "delete_calendar_task",
+    description: "从云端日历删除一条任务。",
+    input_schema: {
+      type: "object",
+      properties: { id: { type: "string", description: "任务 id" } },
+      required: ["id"],
+    },
+  },
+  {
+    name: "computer_devices",
+    description: "查看某台在线电脑的 OpenCU 桌面操控插件状态及可操控的桌面与 Android 设备列表。",
+    input_schema: {
+      type: "object",
+      properties: {
+        device: { type: "string", description: "目标电脑名或 id；只有一台在线电脑时可省略" },
+      },
+    },
+  },
+  {
+    name: "computer_act",
+    description:
+      "通过 OpenCU 操控已授权开启 OpenCU 的电脑桌面或已连接 Android 设备（如 screenshot、list_windows、ui_tree、click、type、hotkey、scroll、launch_app、open_url）。遇到登录、密码、支付或人工接管立即停下，绝不绕过。",
+    input_schema: {
+      type: "object",
+      properties: {
+        device: { type: "string", description: "目标电脑名或 id；只有一台在线电脑时可省略" },
+        tool: { type: "string", description: "OpenCU 工具名，如 screenshot / list_windows / ui_tree / click / type / hotkey / scroll / launch_app" },
+        args: { type: "object", description: "传给该 OpenCU 工具的参数对象" },
+        target: { type: "string", description: "可选目标（默认 host，或 Android 设备序列号）" },
+        session_id: { type: "string", description: "复用既有 OpenCU 会话 id" },
+        confirmed: { type: "boolean", description: "开启“动手前先问”时，用户明确同意后传 true" },
+      },
+      required: ["tool"],
+    },
   },
 ];
 

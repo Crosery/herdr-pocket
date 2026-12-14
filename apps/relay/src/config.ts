@@ -8,6 +8,7 @@ import type { AuthStyle, LlmTarget, Protocol } from "./assistant/llm.ts";
 import type { LiveConfig } from "./assistant/live.ts";
 import { MOSS_DEFAULTS, REALTIME_DEFAULTS, TEXT_PRESETS, VOICE_PROVIDERS, type VoiceProvider } from "./assistant/providers.ts";
 import { DEFAULT_TIME_ZONE, validTimeZone } from "./assistant/timezone.ts";
+import { loadWebSearchConfigFromEnv, type WebSearchConfig } from "./assistant/websearch.ts";
 
 export interface AssistantSetup {
   targets: LlmTarget[];
@@ -18,6 +19,7 @@ export interface AssistantSetup {
 export interface ModelSetup {
   assistant?: AssistantSetup;
   live?: LiveConfig;
+  webSearch?: WebSearchConfig;
   /** IANA zone the assistant tells and takes times in. */
   timeZone: string;
   /** Not fatal: something is off or incomplete. */
@@ -66,6 +68,17 @@ interface FileConfig {
     inputRate?: number;
     outputRate?: number;
   };
+  webSearch?: {
+    order?: string[] | string;
+    fetchMode?: string;
+    braveApiKey?: string;
+    exaApiKey?: string;
+    tavilyApiKey?: string;
+    perplexityApiKey?: string;
+    firecrawlApiKey?: string;
+    jinaApiKey?: string;
+    searxngUrl?: string;
+  };
 }
 
 type Env = Record<string, string | undefined>;
@@ -100,6 +113,7 @@ export function loadModelSetup(env: Env, read: (path: string) => string = (p) =>
   }
   assistantSetup(e, file, out);
   voiceSetup(e, file, out);
+  out.webSearch = loadWebSearchConfigFromEnv(env, file.webSearch);
   return out;
 }
 
