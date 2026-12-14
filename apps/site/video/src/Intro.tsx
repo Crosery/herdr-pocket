@@ -4,34 +4,32 @@ import { fade } from "@remotion/transitions/fade";
 import { slide } from "@remotion/transitions/slide";
 import {
   SceneOpen,
-  SceneProblem,
-  SceneReveal,
-  SceneFlow,
-  SceneList,
-  SceneChatTerm,
-  SceneAssistant,
-  SceneCall,
-  SceneSelfHost,
+  SceneWorkbench,
+  SceneXiaoyang,
+  SceneBrowser,
+  SceneTelemetry,
   SceneOutro,
 } from "./scenes";
 
 export const T = 16;
 export const SCENES: [React.FC, number][] = [
-  [SceneOpen, 180],
-  [SceneProblem, 210],
-  [SceneReveal, 220],
-  [SceneFlow, 390],
-  [SceneList, 270],
-  [SceneChatTerm, 340],
-  [SceneAssistant, 380],
-  [SceneCall, 280],
-  [SceneSelfHost, 260],
-  [SceneOutro, 230],
+  [SceneOpen, 210],
+  [SceneWorkbench, 250],
+  [SceneXiaoyang, 240],
+  [SceneBrowser, 250],
+  [SceneTelemetry, 230],
+  [SceneOutro, 250],
 ];
 export const INTRO_FRAMES = SCENES.reduce((a, [, d]) => a + d, 0) - T * (SCENES.length - 1);
 
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
-const presentations: TransitionPresentation<any>[] = [fade(), fade(), slide({ direction: "from-right" }), fade(), slide({ direction: "from-bottom" }), fade(), fade(), fade(), slide({ direction: "from-right" })];
+const presentations: TransitionPresentation<any>[] = [
+  fade(),
+  slide({ direction: "from-right" }),
+  fade(),
+  slide({ direction: "from-bottom" }),
+  fade(),
+];
 
 export const Intro: React.FC = () => (
   <TransitionSeries>
@@ -42,7 +40,14 @@ export const Intro: React.FC = () => (
         </TransitionSeries.Sequence>
       );
       if (i === SCENES.length - 1) return [seq];
-      return [seq, <TransitionSeries.Transition key={`t${i}`} presentation={presentations[i]} timing={linearTiming({ durationInFrames: T })} />];
+      return [
+        seq,
+        <TransitionSeries.Transition
+          key={`t${i}`}
+          presentation={presentations[i]}
+          timing={linearTiming({ durationInFrames: T })}
+        />,
+      ];
     })}
   </TransitionSeries>
 );

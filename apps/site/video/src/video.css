@@ -1,16 +1,16 @@
-/* Remotion renders frame by frame: CSS animations and transitions would run on
-   wall-clock time and jitter, so the film drives all motion from the frame. */
+/* Remotion renders deterministically frame by frame; disable CSS time-based animations. */
 *,
 *::before,
 *::after {
   animation: none !important;
   transition: none !important;
+  box-sizing: border-box;
 }
+
 html,
 body {
   margin: 0;
-  background: #fff6f9;
-}
-.phone-screen {
-  font-size: 13px;
+  background: #090a0d;
+  color: #f4f5f8;
+  -webkit-font-smoothing: antialiased;
 }

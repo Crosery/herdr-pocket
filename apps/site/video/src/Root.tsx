@@ -1,5 +1,3 @@
-import "../../src/styles/base.css";
-import "../../src/styles/phone.css";
 import "./video.css";
 import React from "react";
 import { Composition, Still } from "remotion";
