@@ -27,6 +27,8 @@ export interface HostUpgradeEntry {
   /** The shared job tracker owns these entries. A relay snapshot cannot confirm a guarded install. */
   guarded?: boolean;
   handoffId?: string;
+  /** Monotonic inventory sequence assigned when this upgrade reached a terminal phase. */
+  settledSeq?: number;
 }
 
 export interface HostUpgradeState {
@@ -40,6 +42,18 @@ const RECONNECT_SAME_VERSION_GRACE_MS = 12_000;
 const DONE_BANNER_LINGER_MS = 8_000;
 
 export const hostUpgradeStore = createStore<HostUpgradeState>({ byHost: {}, tick: 0 });
+
+let hostInventorySeq = 0;
+
+/**
+ * Monotonic logical sequence shared across host inventory RPC dispatches (`host.info` / `tools.check`),
+ * relay device-version observations, and update settlement records so late older reads can never
+ * overwrite or supersede newer authoritative state.
+ */
+export function nextHostInventorySeq(): number {
+  hostInventorySeq += 1;
+  return hostInventorySeq;
+}
 
 export function bareVersion(raw: string | undefined): string {
   if (!raw) return "";
@@ -180,9 +194,13 @@ function sweepAllHosts(now = Date.now()): void {
     if (!isHostUpgradeActive(entry)) continue;
     const res = evaluateHostUpgradeDevice(entry, devices[hostId], now);
     if (!res) continue;
-    if (!isHostUpgradeActive(res.next)) stopPoll(hostId);
-    patchEntry(hostId, res.next);
-    if (res.next.phase === "done") scheduleDoneClear(hostId, res.next.updatedAt);
+    let next = res.next;
+    if (!isHostUpgradeActive(next)) {
+      stopPoll(hostId);
+      next = { ...next, settledSeq: nextHostInventorySeq() };
+    }
+    patchEntry(hostId, next);
+    if (next.phase === "done") scheduleDoneClear(hostId, next.updatedAt);
     if (res.toast) emitToast(hostId, res.toast.text, res.toast.isError);
   }
 }
@@ -218,14 +236,27 @@ function applySnapshot(hostId: string, snap: ToolUpdateJobSnapshot): void {
     stopPoll(hostId);
     if (!item.ok || item.status === "failed") {
       const msg = item.message || "升级失败";
-      patchEntry(hostId, { ...cur, phase: "failed", message: msg, updatedAt: now });
+      patchEntry(hostId, {
+        ...cur,
+        phase: "failed",
+        message: msg,
+        updatedAt: now,
+        settledSeq: nextHostInventorySeq(),
+      });
       emitToast(hostId, `${cur.hostName} hostd 升级失败：${msg}`, true);
       return;
     }
     if (item.status === "up_to_date") {
       const ver = bareVersion(item.toVersion || cur.fromVersion);
       const msg = ver ? `已是最新版本 v${ver}` : item.message || "已是最新版本";
-      patchEntry(hostId, { ...cur, phase: "done", targetVersion: ver || undefined, message: msg, updatedAt: now });
+      patchEntry(hostId, {
+        ...cur,
+        phase: "done",
+        targetVersion: ver || undefined,
+        message: msg,
+        updatedAt: now,
+        settledSeq: nextHostInventorySeq(),
+      });
       scheduleDoneClear(hostId, now);
       emitToast(hostId, `${cur.hostName} hostd ${msg}`);
       return;
@@ -393,6 +424,7 @@ export async function startHostdUpgrade(
       startedAt: now,
       updatedAt: Date.now(),
       sawOffline: false,
+      settledSeq: nextHostInventorySeq(),
     });
     emitToast(hostId, `${hostName} 升级 hostd 失败：${msg}`, true);
   }
@@ -410,6 +442,8 @@ export interface FleetUpdateEntry {
 export interface FleetUpdateResult extends Omit<ToolUpdateOutcome, "status"> {
   hostId: string;
   status: ToolUpdateOutcome["status"] | "paused";
+  /** Monotonic inventory sequence assigned when this fleet host result settled. */
+  settledSeq?: number;
 }
 
 export interface FleetUpdateOptions {
@@ -450,9 +484,21 @@ async function trackUpdate(
   const targetVersion = bareVersion(entry.targetVersion);
   const startedAt = Date.now();
   if (trackHost && !initial && isHostUpgradeActive(hostUpgradeStore.get().byHost[hostId])) {
-    return { hostId, status: "deferred", message: "后台已有更新任务，请等待核验结果" };
+    return {
+      hostId,
+      status: "deferred",
+      message: "后台已有更新任务，请等待核验结果",
+      settledSeq: nextHostInventorySeq(),
+    };
   }
-  if (signal.aborted) return { hostId, status: "paused", message: "连接已更改，未下发更新" };
+  if (signal.aborted) {
+    return {
+      hostId,
+      status: "paused",
+      message: "连接已更改，未下发更新",
+      settledSeq: nextHostInventorySeq(),
+    };
+  }
   const controller = new AbortController();
   const stop = () => controller.abort();
   signal.addEventListener("abort", stop, { once: true });
@@ -504,6 +550,7 @@ async function trackUpdate(
   signal.removeEventListener("abort", stop);
   const current = hostUpgradeStore.get().byHost[hostId];
   if (trackedHosts.get(hostId) === controller) trackedHosts.delete(hostId);
+  const settledSeq = nextHostInventorySeq();
   if (!controller.signal.aborted && trackHost && current?.guarded) {
     const phase = outcome.status === "completed" ? "done" : outcome.status === "deferred" ? "deferred" : "failed";
     const updatedAt = Date.now();
@@ -511,6 +558,7 @@ async function trackUpdate(
       ...current,
       phase,
       updatedAt,
+      settledSeq,
       message: outcome.message,
       handoffId: outcome.receipt?.id ?? outcome.snapshot?.handoffId,
       jobId: outcome.snapshot?.jobId,
@@ -519,7 +567,7 @@ async function trackUpdate(
     if (phase === "done") scheduleDoneClear(hostId, updatedAt);
     if (mode !== "fleet") emitToast(hostId, `${hostName}：${outcome.message}`, phase === "failed");
   }
-  return { hostId, ...outcome };
+  return { hostId, ...outcome, settledSeq };
 }
 
 /** One guarded job per computer, including hostd last. No speculative writes to old hosts. */
@@ -562,7 +610,12 @@ export function dispatchFleetUpdates(
     const ready: FleetUpdateEntry[] = [];
     for (const host of hosts) {
       if (!supportsGuardedUpdates(host.tools)) {
-        record({ hostId: host.hostId, status: "unsupported", message: "请先在该电脑手动升级后台服务" });
+        record({
+          hostId: host.hostId,
+          status: "unsupported",
+          message: "请先在该电脑手动升级后台服务",
+          settledSeq: nextHostInventorySeq(),
+        });
       } else ready.push(host);
     }
     let verified = false;
@@ -574,6 +627,7 @@ export function dispatchFleetUpdates(
             hostId,
             status: "paused",
             message: signal.aborted ? "连接已更改，未下发更新" : "前一批更新未通过，已暂停",
+            settledSeq: nextHostInventorySeq(),
           });
         }
         break;

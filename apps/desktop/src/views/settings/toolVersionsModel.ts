@@ -55,6 +55,25 @@ export interface FleetUiPlan {
   hostNames: Record<string, string>;
 }
 
+export interface HostInventoryEntry {
+  tools: HostTools;
+  hostVersion?: string;
+  /** Monotonic sequence captured when the inventory RPC (`host.info` / `tools.check`) was dispatched. */
+  seq: number;
+}
+
+export type HostInventoryAnswer = HostInventoryEntry | "loading" | "error";
+
+export interface HostInventoryState {
+  entry: HostInventoryAnswer;
+  /** Highest request sequence whose authoritative reply has been accepted for this host. */
+  appliedSeq: number;
+}
+
+export type HostInventoryReply =
+  | { seq: number; ok: true; tools: HostTools; hostVersion?: string }
+  | { seq: number; ok: false };
+
 export interface FleetBannerState {
   kind:
     | "canary"
@@ -150,10 +169,152 @@ export function recordFleetPlan(entries: readonly FleetUpdateEntry[]): FleetUiPl
 }
 
 /**
+ * Monotonic reducer for host inventory RPC replies (`host.info` / `tools.check`).
+ * Drops late older replies (`reply.seq < appliedSeq`) and pre-settlement replies
+ * (`reply.seq < settledFloorSeq`) so out-of-order responses can never clobber newer
+ * authoritative inventory or revert a host to stale pre-upgrade state.
+ */
+export function applyHostInventoryReply(
+  prev: HostInventoryState | undefined,
+  reply: HostInventoryReply,
+  settledFloorSeq = 0,
+): HostInventoryState | undefined {
+  const prevApplied = prev?.appliedSeq ?? 0;
+  if (reply.seq < prevApplied) return prev;
+  if (reply.seq < settledFloorSeq && prev && prev.entry !== "loading" && prev.entry !== "error") {
+    return prev;
+  }
+  if (!reply.ok) {
+    if (reply.seq < settledFloorSeq) return prev;
+    return { entry: "error", appliedSeq: reply.seq };
+  }
+  return {
+    entry: {
+      tools: reply.tools,
+      hostVersion: reply.hostVersion,
+      seq: reply.seq,
+    },
+    appliedSeq: reply.seq,
+  };
+}
+
+/**
+ * Returns true when a causally newer authoritative host inventory (`inventory.seq > fleetResult.settledSeq`)
+ * contradicts or moves past a retained `FleetUpdateResult` for the current host row, while leaving
+ * `fleetUpdateStore` history intact.
+ */
+export function isFleetResultSupersededByInventory(
+  fleetResult: FleetUpdateResult | undefined,
+  inventory: Pick<HostInventoryEntry, "tools" | "hostVersion" | "seq"> | undefined,
+  hostTargetVersion?: string,
+): boolean {
+  if (!fleetResult || !inventory) return false;
+  if (typeof fleetResult.settledSeq !== "number" || inventory.seq <= fleetResult.settledSeq) {
+    return false;
+  }
+
+  const liveHostVer = bareVersionLabel(inventory.hostVersion);
+  const outdated = computeOutdatedToolIds(inventory.tools, inventory.hostVersion, hostTargetVersion);
+
+  if (fleetResult.status === "completed") {
+    const completedHostItem = fleetResult.snapshot?.completed.find((c) => c.id === "hostd");
+    const completedHostVer = bareVersionLabel(
+      fleetResult.receipt?.toVersion || completedHostItem?.toVersion || fleetResult.snapshot?.hostVersion,
+    );
+    if (completedHostVer && liveHostVer && compareVersions(liveHostVer, completedHostVer) !== 0) {
+      return true;
+    }
+    if (fleetResult.receipt?.id) {
+      const liveReceipt = inventory.tools.guard?.hostd;
+      if (
+        !liveReceipt ||
+        liveReceipt.id !== fleetResult.receipt.id ||
+        liveReceipt.status !== "healthy" ||
+        Boolean(liveReceipt.rollbackPending)
+      ) {
+        return true;
+      }
+    }
+    if (fleetResult.snapshot?.completed.some((item) => outdated.includes(item.id))) {
+      return true;
+    }
+    return false;
+  }
+
+  if (fleetResult.status === "unsupported") {
+    return supportsGuardedUpdates(inventory.tools);
+  }
+
+  if (fleetResult.status === "deferred") {
+    const deferredIds = new Set(inventory.tools.guard?.deferred ?? []);
+    const trackedIds = fleetResult.snapshot?.completed.map((c) => c.id) ?? [];
+    if (trackedIds.length > 0) {
+      return !trackedIds.some((id) => deferredIds.has(id) || outdated.includes(id));
+    }
+    return outdated.length === 0 && deferredIds.size === 0;
+  }
+
+  return false;
+}
+
+/**
+ * Returns true when a causally newer authoritative host inventory (`inventory.seq > hostUpgrade.settledSeq`)
+ * supersedes a terminal `hostUpgrade` entry (`done` / `deferred` / `failed`) for the current host row.
+ * In-flight upgrades (`starting` / `running` / `restarting`) are never superseded by inventory reads.
+ */
+export function isHostUpgradeTerminalSupersededByInventory(
+  hostUpgrade: HostUpgradeEntry | undefined,
+  inventory: Pick<HostInventoryEntry, "tools" | "hostVersion" | "seq"> | undefined,
+  hostTargetVersion?: string,
+): boolean {
+  if (!hostUpgrade || !inventory || isHostUpgradeActive(hostUpgrade)) return false;
+  if (typeof hostUpgrade.settledSeq !== "number" || inventory.seq <= hostUpgrade.settledSeq) {
+    return false;
+  }
+
+  const liveHostVer = bareVersionLabel(inventory.hostVersion);
+  const targetVer = bareVersionLabel(hostTargetVersion);
+  const hostOutdated = Boolean(
+    liveHostVer && targetVer && compareVersions(targetVer, liveHostVer) > 0,
+  );
+
+  if (hostUpgrade.phase === "done") {
+    const completedVer = bareVersionLabel(hostUpgrade.targetVersion);
+    if (completedVer && liveHostVer && compareVersions(liveHostVer, completedVer) !== 0) {
+      return true;
+    }
+    if (hostUpgrade.handoffId) {
+      const liveReceipt = inventory.tools.guard?.hostd;
+      if (
+        !liveReceipt ||
+        liveReceipt.id !== hostUpgrade.handoffId ||
+        liveReceipt.status !== "healthy" ||
+        Boolean(liveReceipt.rollbackPending)
+      ) {
+        return true;
+      }
+    }
+    return hostOutdated;
+  }
+
+  if (hostUpgrade.phase === "deferred") {
+    const stillDeferred = Boolean(inventory.tools.guard?.deferred?.includes("hostd"));
+    return !stillDeferred && !hostOutdated && Boolean(liveHostVer);
+  }
+
+  if (hostUpgrade.phase === "failed") {
+    return !hostOutdated && Boolean(liveHostVer);
+  }
+
+  return false;
+}
+
+/**
  * Resolves the hostd version to display and compare against upstream latest.
- * Never trusts an unconfirmed in-flight guarded restart, while immediately surfacing
- * verified `done` / `completed` upgrades and post-settlement live device versions so
- * rows never stay stuck at an outdated pre-upgrade version.
+ * Never trusts an unconfirmed in-flight guarded restart, immediately surfaces
+ * verified `done` / `completed` upgrades over older reads, and lets a causally
+ * newer authoritative inventory (`inventorySeq > settledSeq`) supersede retained
+ * upgrade results even when the host was reinstalled or downgraded to a lower version.
  */
 export function resolveDisplayedHostVersion(params: {
   entryHostVersion?: string;
@@ -161,10 +322,13 @@ export function resolveDisplayedHostVersion(params: {
   tools?: HostTools;
   hostUpgrade?: HostUpgradeEntry;
   fleetResult?: FleetUpdateResult;
+  inventorySeq?: number;
+  deviceVersionSeq?: number;
 }): string | undefined {
   const baseRaw = params.entryHostVersion?.trim() || undefined;
   let best = baseRaw ? bareVersionLabel(baseRaw) : "";
   let bestDisplay = baseRaw;
+  const hasAuthoritativeInventory = Boolean(best && typeof params.inventorySeq === "number");
 
   const consider = (candidate: string | undefined) => {
     const clean = bareVersionLabel(candidate);
@@ -176,17 +340,32 @@ export function resolveDisplayedHostVersion(params: {
   };
 
   if (params.hostUpgrade?.phase === "done") {
-    consider(params.hostUpgrade.targetVersion);
+    const superseded =
+      hasAuthoritativeInventory &&
+      typeof params.hostUpgrade.settledSeq === "number" &&
+      params.inventorySeq! > params.hostUpgrade.settledSeq;
+    if (!superseded) {
+      consider(params.hostUpgrade.targetVersion);
+    }
   }
   if (params.fleetResult?.status === "completed") {
-    consider(params.fleetResult.receipt?.toVersion || params.fleetResult.snapshot?.hostVersion);
+    const superseded =
+      hasAuthoritativeInventory &&
+      typeof params.fleetResult.settledSeq === "number" &&
+      params.inventorySeq! > params.fleetResult.settledSeq;
+    if (!superseded) {
+      consider(params.fleetResult.receipt?.toVersion || params.fleetResult.snapshot?.hostVersion);
+    }
   }
 
   const upgradeActive = isHostUpgradeActive(params.hostUpgrade);
   const receiptUnsettled =
     params.tools?.guard?.hostd?.status === "armed" ||
     Boolean(params.tools?.guard?.hostd?.rollbackPending);
-  if (baseRaw && !upgradeActive && !receiptUnsettled) {
+  const deviceNewerThanInventory =
+    !hasAuthoritativeInventory ||
+    (typeof params.deviceVersionSeq === "number" && params.deviceVersionSeq > params.inventorySeq!);
+  if (baseRaw && !upgradeActive && !receiptUnsettled && deviceNewerThanInventory) {
     consider(params.deviceVersion);
   }
 

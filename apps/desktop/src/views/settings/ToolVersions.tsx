@@ -26,6 +26,7 @@ import {
   fleetUpdateStore,
   hostUpgradeStore,
   isHostUpgradeActive,
+  nextHostInventorySeq,
   type FleetUpdateEntry,
   type FleetUpdateResult,
   type NonHostdToolId,
@@ -34,6 +35,7 @@ import { rpcCall } from "../../lib/relay";
 import { liveStore, relTime } from "../../lib/store";
 import { ConfigSwitch, SetHeading, SetRow } from "./rows";
 import {
+  applyHostInventoryReply,
   bareVersionLabel,
   computeOutdatedToolIds,
   describeFleetResult,
@@ -43,6 +45,8 @@ import {
   DISPLAY_TOOLS,
   fleetPlanStore,
   hostUpgradeRefreshKey,
+  isFleetResultSupersededByInventory,
+  isHostUpgradeTerminalSupersededByInventory,
   newerVersionOf,
   recordFleetPlan,
   resolveDisplayedHostVersion,
@@ -50,6 +54,8 @@ import {
   summarizeFleetBanner,
   summarizeFleetToast,
   summarizeJobToast,
+  type HostInventoryAnswer,
+  type HostInventoryState,
   type StatusBadge,
   type StatusTone,
 } from "./toolVersionsModel";
@@ -86,36 +92,92 @@ function StatusBadgeView({ badge, testId }: { badge: StatusBadge; testId?: strin
   );
 }
 
-interface HostToolEntry {
-  tools: HostTools;
-  hostVersion?: string;
+function latestSettledSeqForHost(hostId: string): number {
+  let floor = hostUpgradeStore.get().byHost[hostId]?.settledSeq ?? 0;
+  for (const res of fleetUpdateStore.get().results) {
+    if (res.hostId === hostId && typeof res.settledSeq === "number" && res.settledSeq > floor) {
+      floor = res.settledSeq;
+    }
+  }
+  return floor;
 }
 
-type Answer = HostToolEntry | "loading" | "error";
+function useDeviceVersionSeqs(hosts: Device[]): Record<string, number> {
+  const ref = useRef<Record<string, { version: string; seq: number }>>({});
+  const syncDevices = (list: Iterable<Device>) => {
+    for (const dev of list) {
+      if (dev.kind !== "host") continue;
+      const ver = bareVersionLabel(dev.version);
+      const prev = ref.current[dev.id];
+      if (!prev || prev.version !== ver) {
+        ref.current[dev.id] = { version: ver, seq: nextHostInventorySeq() };
+      }
+    }
+  };
+  syncDevices(hosts);
+
+  useEffect(() => {
+    return liveStore.subscribe(() => {
+      syncDevices(Object.values(liveStore.get().devices));
+    });
+  }, []);
+
+  const seqs: Record<string, number> = {};
+  for (const h of hosts) {
+    const rec = ref.current[h.id];
+    if (rec) seqs[h.id] = rec.seq;
+  }
+  return seqs;
+}
 
 function useHostTools(hosts: Device[]): {
-  byHost: Record<string, Answer>;
+  byHost: Record<string, HostInventoryAnswer>;
   refreshHost: (hostId: string, activeCheck?: boolean) => Promise<void>;
 } {
-  const [byHost, setByHost] = useState<Record<string, Answer>>({});
+  const [stateByHost, setStateByHost] = useState<Record<string, HostInventoryState>>({});
   const ids = hosts.map((h) => h.id).join(",");
 
   const fetchOne = useCallback(async (id: string, activeCheck = false) => {
-    setByHost((p) => ({ ...p, [id]: p[id] && p[id] !== "error" ? p[id] : "loading" }));
+    const reqSeq = nextHostInventorySeq();
+    setStateByHost((p) => {
+      const prev = p[id];
+      if (prev && prev.entry !== "error") return p;
+      return { ...p, [id]: { entry: "loading", appliedSeq: prev?.appliedSeq ?? 0 } };
+    });
     try {
       if (activeCheck) {
         try {
           const checked = await rpcCall(id, "tools.check", {}, 15_000);
-          setByHost((p) => ({ ...p, [id]: { tools: checked.tools ?? {}, hostVersion: checked.hostVersion } }));
+          const floor = latestSettledSeqForHost(id);
+          setStateByHost((p) => {
+            const next = applyHostInventoryReply(
+              p[id],
+              { seq: reqSeq, ok: true, tools: checked.tools ?? {}, hostVersion: checked.hostVersion },
+              floor,
+            );
+            return next === p[id] || !next ? p : { ...p, [id]: next };
+          });
           return;
         } catch {
           // Fall back to host.info on older daemons.
         }
       }
       const r = await rpcCall(id, "host.info", {}, 8_000);
-      setByHost((p) => ({ ...p, [id]: { tools: r.tools ?? {}, hostVersion: r.version } }));
+      const floor = latestSettledSeqForHost(id);
+      setStateByHost((p) => {
+        const next = applyHostInventoryReply(
+          p[id],
+          { seq: reqSeq, ok: true, tools: r.tools ?? {}, hostVersion: r.version },
+          floor,
+        );
+        return next === p[id] || !next ? p : { ...p, [id]: next };
+      });
     } catch {
-      setByHost((p) => ({ ...p, [id]: "error" }));
+      const floor = latestSettledSeqForHost(id);
+      setStateByHost((p) => {
+        const next = applyHostInventoryReply(p[id], { seq: reqSeq, ok: false }, floor);
+        return next === p[id] || !next ? p : { ...p, [id]: next };
+      });
     }
   }, []);
 
@@ -125,18 +187,24 @@ function useHostTools(hosts: Device[]): {
     }
   }, [fetchOne, ids]);
 
+  const byHost: Record<string, HostInventoryAnswer> = {};
+  for (const [id, st] of Object.entries(stateByHost)) {
+    byHost[id] = st.entry;
+  }
   return { byHost, refreshHost: fetchOne };
 }
 
 function HostToolCard({
   host,
   entry,
+  deviceVersionSeq,
   fleetRunning,
   fleetResult,
   onRefresh,
 }: {
   host: Device;
-  entry: Answer | undefined;
+  entry: HostInventoryAnswer | undefined;
+  deviceVersionSeq: number | undefined;
   fleetRunning: boolean;
   fleetResult: FleetUpdateResult | undefined;
   onRefresh: (activeCheck?: boolean) => Promise<void>;
@@ -149,6 +217,7 @@ function HostToolCard({
   const hostUpgradeActive = isHostUpgradeActive(hostUpgrade);
   const pollRef = useRef<number | null>(null);
   const finishedJobIdRef = useRef<string | null>(null);
+  const jobSettledSeqRef = useRef(0);
   const pollResolveRef = useRef<(() => void) | null>(null);
   const lastRefreshedTerminalRef = useRef<string | null>(null);
   const terminalRefreshKey = hostUpgradeRefreshKey(hostUpgrade);
@@ -177,6 +246,7 @@ function HostToolCard({
 
   const finishJob = (snap: ToolUpdateJobSnapshot) => {
     stopPolling();
+    jobSettledSeqRef.current = nextHostInventorySeq();
     setJob(snap);
     if (finishedJobIdRef.current === snap.jobId) return;
     finishedJobIdRef.current = snap.jobId;
@@ -187,6 +257,7 @@ function HostToolCard({
 
   const runNonHostdTargets = async (nonHostdTargets: NonHostdToolId[]): Promise<void> => {
     stopPolling();
+    jobSettledSeqRef.current = 0;
     try {
       const snap = await rpcCall(host.id, "tools.update", { targets: nonHostdTargets, waitMs: 12_000 }, 20_000);
       setJob(snap);
@@ -287,14 +358,30 @@ function HostToolCard({
   const platLabel = PLATFORM_BADGE[host.platform ?? ""] ?? host.platform ?? "";
   const data = entry && entry !== "loading" && entry !== "error" ? entry : null;
   const tools = data?.tools;
+  const hostTargetVer = tools?.latest?.hostd ?? appVersion();
+  const effectiveHostUpgrade = isHostUpgradeTerminalSupersededByInventory(
+    hostUpgrade,
+    data ?? undefined,
+    hostTargetVer,
+  )
+    ? undefined
+    : hostUpgrade;
+  const effectiveFleetResult = isFleetResultSupersededByInventory(
+    fleetResult,
+    data ?? undefined,
+    hostTargetVer,
+  )
+    ? undefined
+    : fleetResult;
   const hostVer = resolveDisplayedHostVersion({
     entryHostVersion: data?.hostVersion,
     deviceVersion: host.version,
     tools,
-    hostUpgrade,
-    fleetResult,
+    hostUpgrade: effectiveHostUpgrade,
+    fleetResult: effectiveFleetResult,
+    inventorySeq: data?.seq,
+    deviceVersionSeq,
   });
-  const hostTargetVer = tools?.latest?.hostd ?? appVersion();
   const hostOutdated = Boolean(
     hostVer &&
       hostTargetVer &&
@@ -303,12 +390,19 @@ function HostToolCard({
   const installed = tools ? DISPLAY_TOOLS.filter((t) => tools[t.id]) : [];
   const outdatedIds = computeOutdatedToolIds(tools, hostVer, hostTargetVer);
   const guardView = describeHostGuard(tools);
-  const fleetBadge = fleetResult ? describeFleetResult(fleetResult) : null;
+  const fleetBadge = effectiveFleetResult ? describeFleetResult(effectiveFleetResult) : null;
 
   const renderStatus = (id: HostToolId, newer: string | null, known: string | undefined) => {
-    const done =
-      job?.completed.find((c) => c.id === id) ??
-      fleetResult?.snapshot?.completed.find((c) => c.id === id);
+    const jobItem =
+      job &&
+      (!job.running &&
+      data &&
+      jobSettledSeqRef.current > 0 &&
+      data.seq > jobSettledSeqRef.current &&
+      outdatedIds.includes(id)
+        ? undefined
+        : job.completed.find((c) => c.id === id));
+    const done = jobItem ?? effectiveFleetResult?.snapshot?.completed.find((c) => c.id === id);
     const active = (job?.running && job.current === id) || (id === "hostd" && hostUpgradeActive);
     const queued = job?.running && job.targets.includes(id) && !done && !active;
     const busyText =
@@ -317,7 +411,7 @@ function HostToolCard({
         : job?.running && job.current === id
           ? job.currentMessage || "正在更新…"
           : "正在更新…";
-    const hostdTerminal = id === "hostd" && !hostUpgradeActive ? hostUpgrade : undefined;
+    const hostdTerminal = id === "hostd" && !hostUpgradeActive ? effectiveHostUpgrade : undefined;
     const stagedVer = stagedVersionOf(tools, id);
     const deferredInGuard = Boolean(tools?.guard?.deferred?.includes(id));
     const hasNewerBeyondStaged = Boolean(
@@ -438,13 +532,13 @@ function HostToolCard({
         </div>
       </div>
 
-      {fleetBadge && fleetResult ? (
+      {fleetBadge && effectiveFleetResult ? (
         <div
           className={`tool-host-fleet-note is-${fleetBadge.tone}`}
           data-testid={`host-fleet-result-${host.id}`}
         >
           <StatusBadgeView badge={fleetBadge} />
-          <span className="tool-host-fleet-msg">{fleetResult.message}</span>
+          <span className="tool-host-fleet-msg">{effectiveFleetResult.message}</span>
         </div>
       ) : null}
 
@@ -550,6 +644,7 @@ export function ToolVersionsSection() {
   const hosts = Object.values(devices)
     .filter((d) => d.kind === "host" && d.online)
     .sort((a, b) => a.name.localeCompare(b.name));
+  const deviceVersionSeqByHost = useDeviceVersionSeqs(hosts);
   const { byHost, refreshHost } = useHostTools(hosts);
 
   const fleetResultByHost = new Map<string, FleetUpdateResult>();
@@ -565,14 +660,32 @@ export function ToolVersionsSection() {
       const entry = byHost[h.id];
       if (!entry || entry === "loading" || entry === "error") return null;
       const tools = entry.tools;
+      const hostTargetVer = tools.latest?.hostd ?? appVersion();
+      const rawHostUpgrade = hostUpgrades[h.id];
+      const rawFleetResult = fleetResultByHost.get(h.id);
+      const effectiveHostUpgrade = isHostUpgradeTerminalSupersededByInventory(
+        rawHostUpgrade,
+        entry,
+        hostTargetVer,
+      )
+        ? undefined
+        : rawHostUpgrade;
+      const effectiveFleetResult = isFleetResultSupersededByInventory(
+        rawFleetResult,
+        entry,
+        hostTargetVer,
+      )
+        ? undefined
+        : rawFleetResult;
       const hostVer = resolveDisplayedHostVersion({
         entryHostVersion: entry.hostVersion,
         deviceVersion: h.version,
         tools,
-        hostUpgrade: hostUpgrades[h.id],
-        fleetResult: fleetResultByHost.get(h.id),
+        hostUpgrade: effectiveHostUpgrade,
+        fleetResult: effectiveFleetResult,
+        inventorySeq: entry.seq,
+        deviceVersionSeq: deviceVersionSeqByHost[h.id],
       });
-      const hostTargetVer = tools.latest?.hostd ?? appVersion();
       const targets = computeOutdatedToolIds(tools, hostVer, hostTargetVer);
       if (!targets.length) return null;
       return {
@@ -684,6 +797,7 @@ export function ToolVersionsSection() {
             key={h.id}
             host={h}
             entry={byHost[h.id]}
+            deviceVersionSeq={deviceVersionSeqByHost[h.id]}
             fleetRunning={fleetRunning}
             fleetResult={fleetResultByHost.get(h.id)}
             onRefresh={(active) => refreshHost(h.id, active)}
