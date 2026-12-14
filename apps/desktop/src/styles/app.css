@@ -8145,11 +8145,11 @@ html[data-app-focused="false"] .usage-vial-bubble,
 
 @container composer (max-width: 235px) {
   .composer-hud-pct,
-  .composer-model-btn > .truncate,
-  .composer-model-btn > svg:last-of-type {
+  .composer-model-btn:not(.composer-effort-btn) > .truncate,
+  .composer-model-btn:not(.composer-effort-btn) > svg:last-of-type {
     display: none;
   }
-  .composer-model-btn {
+  .composer-model-btn:not(.composer-effort-btn) {
     width: 26px;
     min-width: 26px;
     flex-shrink: 0;
@@ -8166,7 +8166,7 @@ html[data-app-focused="false"] .usage-vial-bubble,
   }
 }
 
-@container composer (max-width: 195px) {
+@container composer (max-width: 175px) {
   .composer-effort-btn {
     display: none;
   }

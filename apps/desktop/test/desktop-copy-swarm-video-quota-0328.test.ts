@@ -350,6 +350,20 @@ test("BUG-DESKTOP-COMPOSER-PILL-OVERLAP-01 (image-49.png): composer model label 
   assert.match(agentsSrc, /composer-foot\$\{[\s\S]{0,160}has-steer/);
   assert.match(chatToolsCss, /\.composer-foot\.has-steer\s+\.composer-steer-full\s*\{\s*display:\s*none;/);
   assert.doesNotMatch(chatToolsCss, /:has\(/);
+
+  // 6) Tight 3-pane split composers (1280px/1440px -> cq 200..330px) never hide/crush .composer-effort-btn onto Interrupt
+  const appCss = readFileSync(resolve(DESKTOP_ROOT, "src/styles/app.css"), "utf8");
+  const cq235 = appCss.match(/@container\s+composer\s*\(max-width:\s*235px\)\s*\{[\s\S]*?\n\}/)?.[0] ?? "";
+  assert.ok(cq235.length > 0, "expected @container composer (max-width: 235px) block in app.css");
+  assert.match(cq235, /\.composer-model-btn:not\(\.composer-effort-btn\)\s*>\s*\.truncate/);
+  assert.match(cq235, /\.composer-model-btn:not\(\.composer-effort-btn\)\s*\{/);
+  assert.doesNotMatch(
+    cq235,
+    /\.composer-model-btn\s*>\s*\.truncate/,
+    "app.css <=235px must never hide .composer-effort-btn > .truncate",
+  );
+  assert.match(chatToolsCss, /@container\s+composer\s*\(max-width:\s*330px\)[\s\S]*?\.composer-foot\.has-steer\s+\.composer-telemetry-group,\s*\n\s*\.composer-foot\.has-steer\s+\.composer-auto-resume-btn\s*\{\s*display:\s*none;/);
+  assert.match(chatToolsCss, /@container\s+composer\s*\(max-width:\s*250px\)[\s\S]*?\.composer-model-combo\s+\.composer-effort-btn/);
 });
 
 test("BUG-DESKTOP-SIDEBAR-GREEN-BAR-AND-SPINNER-01 (image-5.jpg): zero green vertical bars/status indicators in sidebar & status bar, and zero infinite animations on unfocused sidebar rows", () => {

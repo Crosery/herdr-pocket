@@ -2354,7 +2354,7 @@
   background: transparent;
   border-radius: 999px 0 0 999px;
   padding-right: 6px;
-  min-width: 28px;
+  min-width: 24px;
   flex: 0 1 auto;
   overflow: hidden;
 }
@@ -2386,7 +2386,7 @@
   color: var(--muted);
   flex: 0 0 auto;
   flex-shrink: 0;
-  min-width: 28px;
+  min-width: 32px;
   justify-content: center;
   white-space: nowrap;
 }
@@ -2538,6 +2538,111 @@
   }
   .composer-foot.has-steer .composer-steer-pill {
     padding: 0 7px;
+  }
+}
+
+/* Tight 3-pane split composers (1280px..1600px viewports -> 200px..330px pane width):
+   shed secondary telemetry/auto-resume pills first while typing so Model + Effort combo
+   and Interrupt/Send actions NEVER clip or overlap each other. */
+@container composer (max-width: 330px) {
+  .composer-foot.has-steer {
+    gap: 4px;
+  }
+  .composer-foot.has-steer .composer-telemetry-group,
+  .composer-foot.has-steer .composer-auto-resume-btn {
+    display: none;
+  }
+  .composer-foot.has-steer .composer-actions {
+    gap: 3px;
+  }
+  .composer-foot.has-steer .composer-steer-pill {
+    padding: 0 6px;
+    height: 26px;
+    font-size: calc(11px * var(--ts, 1));
+  }
+  .composer-foot.has-steer .composer-send,
+  .composer-foot.has-steer .composer-stop-btn {
+    width: 26px;
+    height: 26px;
+    min-width: 26px;
+  }
+}
+
+@container composer (max-width: 290px) {
+  .composer-auto-resume-short {
+    display: none;
+  }
+  .composer-auto-resume-btn {
+    width: 24px;
+    padding: 0;
+    gap: 0;
+    justify-content: center;
+  }
+}
+
+@container composer (max-width: 250px) {
+  .composer-card {
+    margin: 4px 4px 5px;
+    padding: 6px 5px 5px;
+  }
+  .composer-foot {
+    gap: 3px;
+  }
+  .composer-tools {
+    gap: 3px;
+  }
+  .composer-tool-btn {
+    width: 22px;
+    height: 22px;
+  }
+  .composer-hud-pill {
+    width: 24px;
+    min-width: 24px;
+    height: 24px;
+  }
+  .composer-foot .composer-send,
+  .composer-foot .composer-stop-btn {
+    width: 26px;
+    height: 26px;
+    min-width: 26px;
+  }
+  .composer-model-combo .composer-model-btn:not(.composer-effort-btn) {
+    width: 24px;
+    min-width: 24px;
+    padding: 0;
+    gap: 0;
+    justify-content: center;
+  }
+  .composer-model-combo .composer-model-label {
+    min-width: 0;
+    display: none;
+  }
+  .composer-model-combo .composer-effort-btn {
+    padding: 0 5px;
+    min-width: 32px;
+  }
+  .composer-foot.has-steer {
+    gap: 2px;
+  }
+  .composer-foot.has-steer .composer-tools {
+    gap: 2px;
+  }
+  .composer-foot.has-steer .composer-actions {
+    gap: 2px;
+  }
+  .composer-foot.has-steer .composer-tool-btn {
+    width: 20px;
+    height: 20px;
+  }
+  .composer-foot.has-steer .composer-steer-pill {
+    height: 24px;
+    padding: 0 5px;
+  }
+  .composer-foot.has-steer .composer-send,
+  .composer-foot.has-steer .composer-stop-btn {
+    width: 24px;
+    height: 24px;
+    min-width: 24px;
   }
 }
 

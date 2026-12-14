@@ -79,6 +79,7 @@ const ABR_MIN_WIDTH = 960;
 const ABR_COOLDOWN_MS = 4_000;
 const ABR_SLOW_WIDTH_FACTOR = 0.82;
 const ABR_BROWSER_MIN_QUALITY = 40; // Page.startScreencast clamps JPEGs at 40.
+const ABR_WINDOW_MIN_QUALITY = 38;
 const AUTO_DEDUP_MS = 4000;
 const PENDING_WINDOW_INTENT_TTL_MS = 8000;
 const EGO_SPACE_SYNC_MS = 2500;
@@ -1400,21 +1401,25 @@ export class PortalManager {
   async captureFrame(
     portalId: string,
     opts?: { maxWidth?: number; quality?: number; showCursor?: boolean; fps?: number; sinceNativeSeq?: string; skipBase64?: boolean },
+    isStale?: () => boolean,
   ): Promise<{ frame: PortalFramePayload | null; item: PortalItem | null; unchanged?: boolean; nativeSeq?: string }> {
     const item = this.items.get(portalId) ?? null;
-    if (!item) return { frame: null, item: null };
+    if (!item || isStale?.()) return { frame: null, item };
     if (item.kind === "browser") {
       let sess = this.resolveBrowserSession(portalId);
       if (!sess && !item.aiBrowserSpaceId && item.url) {
         try {
           await this.reviveBrowserSession(item);
+          if (isStale?.() || this.items.get(portalId) !== item) return { frame: null, item };
           sess = this.browser.get(portalId);
         } catch (err) {
+          if (isStale?.() || this.items.get(portalId) !== item) return { frame: null, item };
           this.syncItemStreamError(item, (err as Error)?.message || "远端浏览器未启动或当前环境未安装 Chromium/Chrome");
           return { frame: null, item };
         }
       }
       const rawFrame = sess ? await sess.captureOnce() : null;
+      if (isStale?.() || this.items.get(portalId) !== item) return { frame: null, item };
       if (sess && this.resolveBrowserSession(portalId) !== sess) return { frame: null, item };
       const frame = rawFrame && sess ? this.bindBrowserFrame(portalId, sess, rawFrame) : null;
       if (frame) {
@@ -1490,6 +1495,9 @@ export class PortalManager {
         }
       }
       const cap = await this.capture.captureWindow(item.windowId || "screen:0", opts);
+      if (isStale?.() || this.items.get(portalId) !== item) {
+        return { frame: null, item };
+      }
       if (!cap) {
         if (item.computerUse) {
           const cached = this.cuLastFrames.get(portalId);
@@ -1499,6 +1507,9 @@ export class PortalManager {
           }
         }
         const permNote = await this.capture.checkPermissionNote().catch(() => null);
+        if (isStale?.() || this.items.get(portalId) !== item) {
+          return { frame: null, item };
+        }
         this.syncItemStreamError(item, permNote ?? WINDOW_CAPTURE_UNAVAILABLE_FALLBACK);
         return { frame: null, item };
       }
@@ -1624,16 +1635,21 @@ export class PortalManager {
         if (oldest !== undefined) w.sentAtBySeq.delete(oldest);
       }
       const startedAt = Date.now();
-      void this.captureFrame(portalId, {
-        maxWidth: w.effectiveMaxWidth,
-        quality: w.effectiveQuality,
-        showCursor: w.showCursor,
-        fps: w.fps,
-        sinceNativeSeq: w.lastNativeSeq,
-        skipBase64: Boolean(w.binaryFrames),
-      })
+      const isCaptureStale = () => this.streamWatchers.get(streamId) !== w || w.pumpGen !== myGen;
+      void this.captureFrame(
+        portalId,
+        {
+          maxWidth: w.effectiveMaxWidth,
+          quality: w.effectiveQuality,
+          showCursor: w.showCursor,
+          fps: w.fps,
+          sinceNativeSeq: w.lastNativeSeq,
+          skipBase64: Boolean(w.binaryFrames),
+        },
+        isCaptureStale,
+      )
         .then(({ frame, unchanged, nativeSeq }) => {
-          if (this.streamWatchers.get(streamId) !== w || w.pumpGen !== myGen) return;
+          if (isCaptureStale()) return;
           if (unchanged) {
             if (nativeSeq) w.lastNativeSeq = nativeSeq;
             return;
@@ -1662,19 +1678,30 @@ export class PortalManager {
       this.pokeTimers.delete(portalId);
       const item = this.items.get(portalId);
       if (!item || item.kind !== "window") return;
-      const watchers = [...this.streamWatchers.values()].filter((w) => w.portalId === portalId);
-      if (!watchers.length) return;
-      const lead = watchers[0]!;
-      void this.captureFrame(portalId, {
-        maxWidth: lead.effectiveMaxWidth,
-        quality: lead.effectiveQuality,
-        showCursor: lead.showCursor,
-        fps: lead.fps,
-      })
+      const targets = [...this.streamWatchers.entries()]
+        .filter(([, w]) => w.portalId === portalId)
+        .map(([streamId, w]) => ({ streamId, w, gen: w.pumpGen ?? 0 }));
+      if (!targets.length) return;
+      const isTargetLive = (target: { streamId: string; w: PortalWatcher; gen: number }) =>
+        this.streamWatchers.get(target.streamId) === target.w &&
+        target.w.portalId === portalId &&
+        (target.w.pumpGen ?? 0) === target.gen;
+      const lead = targets[0]!.w;
+      void this.captureFrame(
+        portalId,
+        {
+          maxWidth: lead.effectiveMaxWidth,
+          quality: lead.effectiveQuality,
+          showCursor: lead.showCursor,
+          fps: lead.fps,
+        },
+        () => !targets.some(isTargetLive),
+      )
         .then(({ frame }) => {
           if (!frame) return;
-          for (const w of watchers) {
-            this.sendFrameToWatcher(w, frame, false);
+          for (const target of targets) {
+            if (!isTargetLive(target)) continue;
+            this.sendFrameToWatcher(target.w, frame, false);
           }
         })
         .catch(() => {});
@@ -1748,7 +1775,8 @@ export class PortalManager {
             w.slowStreak += 1;
             w.fastStreak = 0;
             if (motionScale < 1 || (w.slowStreak >= slowStreakNeed && canResize)) {
-              const nextQ = Math.max(w.browser ? ABR_BROWSER_MIN_QUALITY : 56, w.effectiveQuality - 8);
+              const floorQ = Math.min(w.quality, w.browser ? ABR_BROWSER_MIN_QUALITY : ABR_WINDOW_MIN_QUALITY);
+              const nextQ = Math.min(w.effectiveQuality, Math.max(floorQ, w.effectiveQuality - 8));
               const scale = motionScale < 1 ? motionScale : ABR_SLOW_WIDTH_FACTOR;
               const width = Math.min(w.effectiveMaxWidth, w.browser?.session.motionWidth ?? w.effectiveMaxWidth);
               const nextW = Math.min(w.maxWidth, Math.max(ABR_MIN_WIDTH, Math.round(width * scale)));
@@ -2067,7 +2095,14 @@ export class PortalManager {
     w.browser = undefined;
     w.offBrowser?.();
     if (w.portalId) {
-      if (![...this.streamWatchers.values()].some(other => other.portalId === w.portalId)) this.stopEgoPage(w.portalId);
+      if (![...this.streamWatchers.values()].some(other => other.portalId === w.portalId)) {
+        this.stopEgoPage(w.portalId);
+        const pokeTimer = this.pokeTimers?.get(w.portalId);
+        if (pokeTimer) {
+          clearTimeout(pokeTimer);
+          this.pokeTimers.delete(w.portalId);
+        }
+      }
       const item = this.items.get(w.portalId);
       if (item?.kind === "browser") {
         this.syncBestBrowserScreencastConfig(w.portalId);
