@@ -169,6 +169,8 @@ function initLiveWorkbench(): void {
     panels.forEach((p) => {
       p.classList.toggle("is-hidden", p.dataset.livePanel !== next);
     });
+    const rt = $("#live-wb-real-toggle", root);
+    rt?.classList.toggle("is-hidden", next !== "workbench");
     if (captionEl) captionEl.textContent = captions()[next];
   };
 
@@ -246,7 +248,7 @@ function initLiveWorkbench(): void {
         "旧回调允许空 state 参数，已补齐严格校验与 28/28 回归测试。请选择下一步兼容策略：",
         "Legacy callback accepted empty state. Added strict guard + 28/28 regressions. Pick rollout policy:",
       ),
-      diff: "@@ -41,4 +41,6 @@ export async function verifyOAuth(req)\n-  if (!req.state) return next();\n+  if (!req.state) throw new AuthError(\"MISSING_STATE\");\n+  await assertNonceFresh(req.state);",
+      diff: "@@ -41,4 +41,6 @@ function verifyOAuth(req)\n-  if (!req.state) return next();\n+  if (!req.state) throw new AuthError(\"NO_STATE\");\n+  await assertNonceFresh(req.state);",
       askQ: t("确认 OAuth state 空参数兼容策略", "Confirm OAuth empty-state policy"),
       opt1: t("严格校验 state 并拒绝旧令牌", "Reject empty state & old tokens strictly"),
       opt2: t("开启 7 天兼容过渡期并记录告警日志", "7-day grace window with audit warnings"),
