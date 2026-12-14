@@ -139,11 +139,11 @@ describe("B-380-OCC-04: V3 filter bar, task rows & group headers narrow-screen c
   test("Mobile RN AgentsHubV3 filter bar scrolls horizontally and space headers clip/shrink cleanly", () => {
     const src = readRepo("apps/mobile/src/components/AgentsHubV3.tsx");
 
-    // Status filters inside V3 must scroll horizontally so they never collide with the mode chip at 320-375pt
+    // Status filters inside V3 wrap cleanly inside a flexShrink/minWidth:0 container (no clunky top horizontal space swipe bar)
     assert.match(
       src,
-      /<ScrollView[\s\S]{0,160}horizontal[\s\S]{0,400}需要你/,
-      "B-380-OCC-04: AgentsHubV3 status filter pills must use horizontal ScrollView to avoid colliding with '按空间' toggle",
+      /flex:\s*1,\s*minWidth:\s*0,\s*flexDirection:\s*"row",\s*flexWrap:\s*"wrap"[\s\S]{0,400}需要你/,
+      "B-380-OCC-04: AgentsHubV3 status filter pills must wrap cleanly inside a bounded flex row without colliding with '按空间' toggle",
     );
 
     // V3 task row timestamp must never shrink/collide

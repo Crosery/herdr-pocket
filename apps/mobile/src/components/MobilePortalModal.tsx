@@ -1,4 +1,4 @@
-import { forwardRef, memo, useCallback, useEffect, useImperativeHandle, useMemo, useRef, useState, type ReactNode } from "react";
+import { forwardRef, memo, useCallback, useEffect, useImperativeHandle, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import {
   Animated,
   Dimensions,
@@ -532,9 +532,11 @@ export const PortalFrameStage = memo(
     const bufRef = useRef<PortalDoubleBufferState>(buf);
     const bytesBySeqRef = useRef<Map<number, number>>(new Map());
     const onAckRef = useRef(onAckFrame);
-    onAckRef.current = onAckFrame;
     const onVisualReadyRef = useRef(onFrameVisualReady);
-    onVisualReadyRef.current = onFrameVisualReady;
+    useLayoutEffect(() => {
+      onAckRef.current = onAckFrame;
+      onVisualReadyRef.current = onFrameVisualReady;
+    }, [onAckFrame, onFrameVisualReady]);
 
     const emitAck = useCallback((seq: number | null, state: PortalDoubleBufferState) => {
       if (seq === null) return;
@@ -1893,30 +1895,35 @@ function MobilePortalModalContent({
 
   const activePreset = MOBILE_PRESETS.find((x) => x.id === presetId) ?? MOBILE_PRESETS[0]!;
   const presetRef = useRef<MobilePortalPreset>(activePreset);
-  presetRef.current = activePreset;
+  useLayoutEffect(() => {
+    presetRef.current = activePreset;
+  }, [activePreset]);
 
   const frameSizeRef = useRef<{ width?: number; height?: number }>({});
   const statSamplesRef = useRef<Array<{ at: number; bytes: number }>>([]);
   const lastFrameSeqRef = useRef(-1);
-  const activeTargetRef = useRef<{ epoch: number; visible: boolean; deviceId: string; portalId: string }>({
-    epoch: 0,
-    visible: false,
-    deviceId: "",
-    portalId: "",
-  });
   const currentPortalId = active?.id ?? "";
-  if (
-    activeTargetRef.current.visible !== visible ||
-    activeTargetRef.current.deviceId !== deviceId ||
-    activeTargetRef.current.portalId !== currentPortalId
-  ) {
-    activeTargetRef.current = {
-      epoch: activeTargetRef.current.epoch + 1,
-      visible,
-      deviceId,
-      portalId: currentPortalId,
-    };
-  }
+  const activeTargetRef = useRef<{ epoch: number; visible: boolean; deviceId: string; portalId: string }>({
+    epoch: 1,
+    visible,
+    deviceId,
+    portalId: currentPortalId,
+  });
+  useLayoutEffect(() => {
+    const prev = activeTargetRef.current;
+    if (
+      prev.visible !== visible ||
+      prev.deviceId !== deviceId ||
+      prev.portalId !== currentPortalId
+    ) {
+      activeTargetRef.current = {
+        epoch: prev.epoch + 1,
+        visible,
+        deviceId,
+        portalId: currentPortalId,
+      };
+    }
+  }, [currentPortalId, deviceId, visible]);
 
   const recomputeMetrics = useCallback(() => {
     const now = Date.now();

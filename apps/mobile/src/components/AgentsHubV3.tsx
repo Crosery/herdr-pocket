@@ -644,7 +644,7 @@ export function AgentsHubV3() {
         )}
       />
 
-      {/* Swipe-down Host & Space Switcher PocketSheet */}
+      {/* Grounded Host Switcher Modal (swipe-down PocketSheet) */}
       <PocketSheet
         visible={hostSheetOpen}
         onDismiss={() => setHostSheetOpen(false)}
