@@ -111,7 +111,6 @@ export default function AssistantScreen() {
   // Keep relative timestamps & reminder countdowns fresh while viewing Today / Routines.
   useEffect(() => {
     if (segment === "chat") return;
-    setNow(Date.now());
     const t = setInterval(() => setNow(Date.now()), 20_000);
     return () => clearInterval(t);
   }, [segment]);

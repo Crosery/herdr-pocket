@@ -25,6 +25,7 @@
       "package": "dev.crosery.herdrpocket",
       "adaptiveIcon": {
         "foregroundImage": "./assets/brand/adaptive-foreground.png",
+        "monochromeImage": "./assets/android-icon-monochrome.png",
         "backgroundColor": "#FFFFFF"
       },
       "predictiveBackGestureEnabled": false,
