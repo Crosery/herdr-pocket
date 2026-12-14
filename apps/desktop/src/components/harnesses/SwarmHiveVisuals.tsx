@@ -57,7 +57,8 @@ const WORKER_STATUS_LABEL: Readonly<Record<string, string>> = {
 
 const MAX_GRAPH_WORKERS = 12;
 const SIDEBAR_SWARM_MAX_INLINE = 6;
-const SWARM_GRAPH_LABEL_MAX_CHARS = 10;
+const SWARM_GRAPH_LABEL_MAX_VISUAL_UNITS = 10;
+const SWARM_GRAPH_LABEL_CJK_UNIT = 1.65;
 const GENERIC_WORKER_NAMES = new Set(["self", "agent", "subagent", "worker", "task", "default", "unnamed"]);
 
 export interface ResolvedWorkerLabel {
@@ -66,10 +67,29 @@ export interface ResolvedWorkerLabel {
   isGenericFallback: boolean;
 }
 
+/**
+ * Truncates worker graph labels by visual width units (CJK/fullwidth = 1.65, ASCII = 1.0)
+ * so 10-char ASCII handles stay intact while dense Chinese names stay compact (~5-6 glyphs)
+ * and never collide with neighboring bee rings on 12-node hives.
+ */
 function formatSwarmGraphLabel(label: string): string {
-  return label.length > SWARM_GRAPH_LABEL_MAX_CHARS
-    ? `${label.slice(0, SWARM_GRAPH_LABEL_MAX_CHARS - 1)}…`
-    : label;
+  const chars = Array.from(label);
+  let totalUnits = 0;
+  for (const ch of chars) {
+    totalUnits += ch.charCodeAt(0) > 0x7f ? SWARM_GRAPH_LABEL_CJK_UNIT : 1;
+  }
+  if (totalUnits <= SWARM_GRAPH_LABEL_MAX_VISUAL_UNITS) return label;
+
+  let acc = 0;
+  let out = "";
+  const budget = SWARM_GRAPH_LABEL_MAX_VISUAL_UNITS - 1; // reserve 1 unit for ellipsis
+  for (const ch of chars) {
+    const u = ch.charCodeAt(0) > 0x7f ? SWARM_GRAPH_LABEL_CJK_UNIT : 1;
+    if (acc + u > budget) break;
+    out += ch;
+    acc += u;
+  }
+  return out ? `${out}…` : `${chars[0] ?? ""}…`;
 }
 
 function formatWorkerCost(costUsd?: number): string {
@@ -269,11 +289,11 @@ const HoneycombTopologySvg = memo(function HoneycombTopologySvg({
   const hiddenGraphCount = Math.max(0, overview.workers.length - shownWorkers.length);
   const n = shownWorkers.length;
 
-  // Explicit radial dimensions (generous top/bottom/side clearance so labels like `monitor` never clip)
-  const width = 440;
-  const height = shownWorkers.length > 6 ? 296 : 252;
-  const rx = n > 6 ? 148 : 132;
-  const ry = n > 6 ? 90 : 70;
+  // Explicit radial dimensions (generous top/bottom/side clearance so 12 long CJK or ASCII labels never clip or cover rings)
+  const width = 500;
+  const height = shownWorkers.length > 6 ? 336 : 264;
+  const rx = n > 6 ? 150 : 134;
+  const ry = n > 6 ? 106 : 74;
   const queenX = width / 2;
   const queenY = height / 2;
   const queenArt = assetUrl("swarm/queen.webp");
@@ -542,7 +562,7 @@ const HoneycombTopologySvg = memo(function HoneycombTopologySvg({
                 />
                 <circle cx={x + 11} cy={y - 11} r={4} className={`swarm-worker-pulse status-${worker.status}`} />
               </g>
-              <text x={node.labelX} y={node.labelY} textAnchor="middle" className="swarm-hex-name">
+              <text x={node.labelX} y={node.labelY} textAnchor={node.labelAnchor} className="swarm-hex-name">
                 {shortName}
               </text>
             </g>

@@ -53,7 +53,8 @@ export interface SwarmMeshNode {
   angle: number;
   labelX: number;
   labelY: number;
-  labelPlacement: "above" | "below";
+  labelAnchor: "start" | "middle" | "end";
+  labelPlacement: "above" | "below" | "left" | "right";
   labelEstimatedHalfWidth: number;
   cluster: SwarmRoleCluster;
   displayName: string;
@@ -101,26 +102,33 @@ export interface SwarmMeshTopology extends SwarmMeshDimensions {
 // Semantic layout, clearance, and animation-pacing constants (zero magic numbers)
 // ---------------------------------------------------------------------------
 
-export const SWARM_MESH_VIEWBOX_WIDTH = 440;
-export const SWARM_MESH_VIEWBOX_HEIGHT_COMPACT = 252;
-export const SWARM_MESH_VIEWBOX_HEIGHT_WIDE = 296;
+export const SWARM_MESH_VIEWBOX_WIDTH = 500;
+export const SWARM_MESH_VIEWBOX_HEIGHT_COMPACT = 264;
+export const SWARM_MESH_VIEWBOX_HEIGHT_WIDE = 336;
 export const SWARM_MESH_WIDE_THRESHOLD = 6;
-export const SWARM_MESH_RADIUS_X_COMPACT = 132;
-export const SWARM_MESH_RADIUS_X_WIDE = 148;
-export const SWARM_MESH_RADIUS_Y_COMPACT = 70;
-export const SWARM_MESH_RADIUS_Y_WIDE = 90;
+export const SWARM_MESH_RADIUS_X_COMPACT = 134;
+export const SWARM_MESH_RADIUS_X_WIDE = 150;
+export const SWARM_MESH_RADIUS_Y_COMPACT = 74;
+export const SWARM_MESH_RADIUS_Y_WIDE = 106;
 
 export const SWARM_MESH_QUEEN_CLEARANCE_RADIUS = 46;
-export const SWARM_MESH_WORKER_RING_RADIUS = 16;
+export const SWARM_MESH_WORKER_RING_RADIUS = 17.5;
 export const SWARM_MESH_LABEL_ABOVE_THRESHOLD_Y = 30;
 export const SWARM_MESH_LABEL_OFFSET_ABOVE = 24;
 export const SWARM_MESH_LABEL_OFFSET_BELOW = 28;
-export const SWARM_MESH_LABEL_EDGE_MARGIN_X = 12;
+export const SWARM_MESH_LABEL_SIDE_OFFSET_X = 21;
+export const SWARM_MESH_LABEL_DIAGONAL_Y_SHIFT_UP = -6;
+export const SWARM_MESH_LABEL_DIAGONAL_Y_SHIFT_DOWN = 12;
+export const SWARM_MESH_LABEL_SIDE_BASELINE_Y = 3;
+export const SWARM_MESH_LABEL_TOP_BOTTOM_SIN_THRESHOLD = 0.82;
+export const SWARM_MESH_LABEL_DIAGONAL_SIN_THRESHOLD = 0.45;
+export const SWARM_MESH_LABEL_EDGE_MARGIN_X = 8;
 export const SWARM_MESH_LABEL_MIN_Y = 18;
 export const SWARM_MESH_LABEL_BOTTOM_MARGIN_Y = 14;
-export const SWARM_MESH_LABEL_CJK_CHAR_PX = 9.2;
+export const SWARM_MESH_LABEL_TEXT_HEIGHT_PX = 12;
+export const SWARM_MESH_LABEL_CJK_CHAR_PX = 9.0;
 export const SWARM_MESH_LABEL_ASCII_CHAR_PX = 5.4;
-export const SWARM_MESH_LABEL_PILL_PAD_X = 6;
+export const SWARM_MESH_LABEL_PILL_PAD_X = 4;
 
 const SWARM_MESH_CHORD_INWARD_PULL = 0.26;
 const SWARM_MESH_ADJACENT_OUTWARD_BOW = 0.08;
@@ -265,6 +273,40 @@ export function estimateSvgLabelHalfWidth(label: string): number {
     widthPx += ch.charCodeAt(0) > 0x7f ? SWARM_MESH_LABEL_CJK_CHAR_PX : SWARM_MESH_LABEL_ASCII_CHAR_PX;
   }
   return Math.ceil(widthPx * 0.5 + SWARM_MESH_LABEL_PILL_PAD_X);
+}
+
+export interface SwarmLabelRect {
+  left: number;
+  right: number;
+  top: number;
+  bottom: number;
+}
+
+/**
+ * Computes the estimated SVG bounding box of a node's label taking `labelAnchor` into account.
+ */
+export function computeSwarmLabelRect(
+  node: Pick<SwarmMeshNode, "labelX" | "labelY" | "labelAnchor" | "labelEstimatedHalfWidth">,
+): SwarmLabelRect {
+  const fullWidth = node.labelEstimatedHalfWidth * 2;
+  let left: number;
+  let right: number;
+  if (node.labelAnchor === "start") {
+    left = node.labelX;
+    right = node.labelX + fullWidth;
+  } else if (node.labelAnchor === "end") {
+    left = node.labelX - fullWidth;
+    right = node.labelX;
+  } else {
+    left = node.labelX - node.labelEstimatedHalfWidth;
+    right = node.labelX + node.labelEstimatedHalfWidth;
+  }
+  return {
+    left,
+    right,
+    top: node.labelY - SWARM_MESH_LABEL_TEXT_HEIGHT_PX + 2,
+    bottom: node.labelY + 2,
+  };
 }
 
 /**
@@ -667,14 +709,67 @@ export function buildSwarmMeshTopology(input: BuildSwarmMeshInput): SwarmMeshTop
     const graphLabel = labelInfo?.graphLabel || displayName;
     const labelEstimatedHalfWidth = estimateSvgLabelHalfWidth(graphLabel);
 
-    const placeAbove = y < dims.queenY - SWARM_MESH_LABEL_ABOVE_THRESHOLD_Y;
-    const rawLabelY = placeAbove ? y - SWARM_MESH_LABEL_OFFSET_ABOVE : y + SWARM_MESH_LABEL_OFFSET_BELOW;
+    const cosA = Math.cos(angle);
+    const sinA = Math.sin(angle);
+    const estWidth = labelEstimatedHalfWidth * 2;
+
+    let labelAnchor: "start" | "middle" | "end";
+    let labelPlacement: "above" | "below" | "left" | "right";
+    let rawLabelX: number;
+    let rawLabelY: number;
+
+    if (n <= 4 || sinA <= -SWARM_MESH_LABEL_TOP_BOTTOM_SIN_THRESHOLD) {
+      if (sinA <= 0) {
+        labelAnchor = "middle";
+        labelPlacement = "above";
+        rawLabelX = x;
+        rawLabelY = y - SWARM_MESH_LABEL_OFFSET_ABOVE;
+      } else {
+        labelAnchor = "middle";
+        labelPlacement = "below";
+        rawLabelX = x;
+        rawLabelY = y + SWARM_MESH_LABEL_OFFSET_BELOW;
+      }
+    } else if (sinA >= SWARM_MESH_LABEL_TOP_BOTTOM_SIN_THRESHOLD) {
+      labelAnchor = "middle";
+      labelPlacement = "below";
+      rawLabelX = x;
+      rawLabelY = y + SWARM_MESH_LABEL_OFFSET_BELOW;
+    } else if (cosA >= 0) {
+      // Right hemisphere: radiate label cleanly outward to the right of the bee ring
+      labelAnchor = "start";
+      labelPlacement = "right";
+      rawLabelX = x + SWARM_MESH_LABEL_SIDE_OFFSET_X;
+      rawLabelY =
+        sinA <= -SWARM_MESH_LABEL_DIAGONAL_SIN_THRESHOLD
+          ? y + SWARM_MESH_LABEL_DIAGONAL_Y_SHIFT_UP
+          : sinA >= SWARM_MESH_LABEL_DIAGONAL_SIN_THRESHOLD
+            ? y + SWARM_MESH_LABEL_DIAGONAL_Y_SHIFT_DOWN
+            : y + SWARM_MESH_LABEL_SIDE_BASELINE_Y;
+    } else {
+      // Left hemisphere: radiate label cleanly outward to the left of the bee ring
+      labelAnchor = "end";
+      labelPlacement = "left";
+      rawLabelX = x - SWARM_MESH_LABEL_SIDE_OFFSET_X;
+      rawLabelY =
+        sinA <= -SWARM_MESH_LABEL_DIAGONAL_SIN_THRESHOLD
+          ? y + SWARM_MESH_LABEL_DIAGONAL_Y_SHIFT_UP
+          : sinA >= SWARM_MESH_LABEL_DIAGONAL_SIN_THRESHOLD
+            ? y + SWARM_MESH_LABEL_DIAGONAL_Y_SHIFT_DOWN
+            : y + SWARM_MESH_LABEL_SIDE_BASELINE_Y;
+    }
+
     const labelY = clamp(rawLabelY, SWARM_MESH_LABEL_MIN_Y, dims.height - SWARM_MESH_LABEL_BOTTOM_MARGIN_Y);
-    const labelX = clamp(
-      x,
-      SWARM_MESH_LABEL_EDGE_MARGIN_X + labelEstimatedHalfWidth,
-      dims.width - SWARM_MESH_LABEL_EDGE_MARGIN_X - labelEstimatedHalfWidth,
-    );
+    const labelX =
+      labelAnchor === "start"
+        ? clamp(rawLabelX, SWARM_MESH_LABEL_EDGE_MARGIN_X, Math.max(SWARM_MESH_LABEL_EDGE_MARGIN_X, dims.width - SWARM_MESH_LABEL_EDGE_MARGIN_X - estWidth))
+        : labelAnchor === "end"
+          ? clamp(rawLabelX, Math.min(dims.width - SWARM_MESH_LABEL_EDGE_MARGIN_X, SWARM_MESH_LABEL_EDGE_MARGIN_X + estWidth), dims.width - SWARM_MESH_LABEL_EDGE_MARGIN_X)
+          : clamp(
+              rawLabelX,
+              SWARM_MESH_LABEL_EDGE_MARGIN_X + labelEstimatedHalfWidth,
+              dims.width - SWARM_MESH_LABEL_EDGE_MARGIN_X - labelEstimatedHalfWidth,
+            );
 
     return {
       worker,
@@ -685,7 +780,8 @@ export function buildSwarmMeshTopology(input: BuildSwarmMeshInput): SwarmMeshTop
       angle,
       labelX: roundCoord(labelX),
       labelY: roundCoord(labelY),
-      labelPlacement: placeAbove ? "above" : "below",
+      labelAnchor,
+      labelPlacement,
       labelEstimatedHalfWidth,
       cluster: classifySwarmRoleCluster(worker, sub),
       displayName,

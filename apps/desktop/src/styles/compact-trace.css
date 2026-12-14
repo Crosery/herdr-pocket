@@ -17,6 +17,8 @@
   gap: 6px;
   margin: 4px 0 8px;
   min-width: 0;
+  container-type: inline-size;
+  container-name: ctv-trace;
 }
 
 :root[data-theme="dark"] .ctv-root {
@@ -440,6 +442,7 @@
   align-items: center;
   gap: 6px;
   min-width: 0;
+  max-width: 100%;
 }
 
 .ctv-t3-bar {
@@ -453,6 +456,8 @@
   gap: 8px;
   flex: 1 1 auto;
   min-width: 0;
+  max-width: 100%;
+  overflow: hidden;
   text-align: left;
   cursor: pointer;
   color: var(--ctv-muted);
@@ -495,7 +500,8 @@
 .ctv-t3-title {
   color: var(--ctv-ink);
   font-weight: 600;
-  flex: 0 0 auto;
+  flex: 0 1 auto;
+  min-width: 0;
   max-width: 44%;
   white-space: nowrap;
   overflow: hidden;
@@ -534,6 +540,7 @@
   color: var(--ctv-muted);
   max-width: 170px;
   min-width: 0;
+  overflow: hidden;
   flex: 0 1 auto;
 }
 
@@ -561,6 +568,49 @@
   color: var(--ctv-faint);
   flex: none;
   transition: transform 0.16s ease;
+}
+
+/* Compact/narrow panes (<= 580px, including 560/480/400/360/320/280/240px splits): stack switcher
+   cleanly & give file/diff pills a dedicated full-width sub-row inside .ctv-t3-bar so 0px overflow & 0 collapsed pills */
+@container ctv-trace (max-width: 580px) {
+  .ctv-t3-bar-wrap {
+    flex-wrap: wrap;
+    justify-content: flex-end;
+    row-gap: 4px;
+  }
+
+  .ctv-t3-bar {
+    flex: 1 1 100%;
+    width: 100%;
+    flex-wrap: wrap;
+    padding: 6px 8px;
+    column-gap: 6px;
+    row-gap: 5px;
+  }
+
+  .ctv-t3-title {
+    flex: 1 1 64px;
+    max-width: none;
+  }
+
+  .ctv-t3-pills {
+    order: 10;
+    flex: 1 1 100%;
+    width: 100%;
+    flex-wrap: wrap;
+    gap: 4px;
+  }
+
+  .ctv-t3-file-pill {
+    max-width: 100%;
+    flex: 0 1 auto;
+  }
+}
+
+@container ctv-trace (max-width: 280px) {
+  .ctv-t3-elapsed {
+    display: none;
+  }
 }
 
 .ctv-t3-chev.is-open {

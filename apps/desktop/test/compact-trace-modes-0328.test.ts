@@ -284,6 +284,13 @@ describe("Multi-Mode Execution Trace Viewport (DeepSeek Harness + T3 Code + Deta
     assert.match(css, /\.ctv-ds-viewport\s*\{[^}]*max-height:\s*276px[^}]*overflow-y:\s*auto/s);
     assert.match(css, /\.ctv-ds-item\s*\{[^}]*flex:\s*none/s, "DeepSeek rows must never flex-shrink inside fixed viewport");
     assert.match(css, /\.ctv-t3-step-card\s*\{[^}]*flex:\s*none/s, "T3 step cards must never flex-shrink inside scrollable rail");
+    // BUG-TRACE-COLD-OPEN-AND-T3-NARROW-01: frame-0 inline maxHeight + ResizeObserver + CSS-ready settle + narrow T3 container query
+    assert.match(tsx, /style=\{\{\s*maxHeight:\s*`\$\{COMPACT_TRACE_VIEWPORT_MAX_HEIGHT_PX\}px`,\s*overflowY:\s*"auto"\s*\}\}/);
+    assert.match(tsx, /new ResizeObserver\(/);
+    assert.match(tsx, /compactTraceCssReady/);
+    assert.match(css, /container-type:\s*inline-size/);
+    assert.match(css, /@container\s+ctv-trace\s*\(max-width:\s*580px\)/);
+    assert.match(css, /\.ctv-t3-bar\s*\{[^}]*overflow:\s*hidden/s);
     assert.match(css, /\.ctv-ds-viewport\.has-fade-top/);
     assert.match(css, /\.ctv-ds-viewport\.has-fade-bottom/);
     assert.match(css, /\.ctv-ds-viewport\.has-fade-both/);

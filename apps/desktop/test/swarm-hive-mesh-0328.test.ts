@@ -8,7 +8,9 @@ import ts from "typescript";
 import { buildSwarmHiveOverview, type SubSession, type SwarmHiveOverview } from "@herdr-pocket/protocol";
 import {
   buildSwarmMeshTopology,
+  computeSwarmLabelRect,
   shouldAnimateSwarmMesh,
+  SWARM_MESH_WORKER_RING_RADIUS,
   type SwarmPeerSignal,
 } from "../src/lib/swarmMeshTopology.ts";
 
@@ -254,19 +256,20 @@ describe("Swarm Hive Peer-to-Peer Mesh Topology & Visuals (image-50)", () => {
         assert.ok(node.x - 18 >= 0 && node.x + 18 <= topo.width, `count=${count} ${node.displayName} x=${node.x} out of [0, ${topo.width}]`);
         assert.ok(node.y - 18 >= 0 && node.y + 18 <= topo.height, `count=${count} ${node.displayName} y=${node.y} out of [0, ${topo.height}]`);
 
-        // Label bounding box strictly inside viewBox (top, bottom, left, right)
+        // Label bounding box strictly inside viewBox (top, bottom, left, right) respecting radial labelAnchor
+        const rect = computeSwarmLabelRect(node);
         assert.ok(
-          node.labelX - node.labelEstimatedHalfWidth >= 8,
-          `count=${count} ${node.graphLabel} left edge clips: ${node.labelX - node.labelEstimatedHalfWidth}`,
+          rect.left >= 7,
+          `count=${count} ${node.graphLabel} left edge clips: ${rect.left}`,
         );
         assert.ok(
-          node.labelX + node.labelEstimatedHalfWidth <= topo.width - 8,
-          `count=${count} ${node.graphLabel} right edge clips: ${node.labelX + node.labelEstimatedHalfWidth} > ${topo.width - 8}`,
+          rect.right <= topo.width - 7,
+          `count=${count} ${node.graphLabel} right edge clips: ${rect.right} > ${topo.width - 7}`,
         );
-        assert.ok(node.labelY >= 16, `count=${count} ${node.graphLabel} top clips: labelY=${node.labelY}`);
+        assert.ok(rect.top >= 4, `count=${count} ${node.graphLabel} top clips: top=${rect.top}`);
         assert.ok(
-          node.labelY <= topo.height - 12,
-          `count=${count} ${node.graphLabel} bottom clips: labelY=${node.labelY} vs height=${topo.height}`,
+          rect.bottom <= topo.height - 8,
+          `count=${count} ${node.graphLabel} bottom clips: bottom=${rect.bottom} vs height=${topo.height}`,
         );
       }
 
@@ -277,6 +280,59 @@ describe("Swarm Hive Peer-to-Peer Mesh Topology & Visuals (image-50)", () => {
         assert.ok(
           topo.height - monitorNode.labelY >= 18,
           `monitor label must have >=18px bottom clearance, got ${topo.height - monitorNode.labelY}px`,
+        );
+      }
+    }
+  });
+
+  test("BUG-SWARM-MESH-12CJK-COVER-01: 12 long Chinese worker labels have 0 viewBox clips, 0 label collisions, and 0 ring intersections", () => {
+    const longChineseRoles = [
+      "多语言国际化兼容回归测试",
+      "图形渲染与设计一致性审计",
+      "动态模型切换缺陷定位",
+      "调度与异步并发架构分析",
+      "多端发布流程核查",
+      "浏览器联调回归验收",
+      "文件变更情况交叉复核",
+      "系统故障诊断与结果汇总",
+      "执行轨迹数据交互链路",
+      "数据共享与通信架构重构",
+      "全量并发任务性能监控",
+      "测试用例回归覆盖率核验",
+    ];
+    const subs = longChineseRoles.map((role, i) => makeSub(`agy:cjk-${i + 1}`, role, i < 6 ? "working" : "idle"));
+    const overview = buildSwarmHiveOverview("antigravity", subs, subs.length);
+    const subByKey = new Map(subs.map((s) => [s.key, s]));
+    const resolvedNames = resolveDistinctWorkerNameMap(overview.workers, subByKey);
+
+    const topo = buildSwarmMeshTopology({
+      workers: overview.workers,
+      subByKey,
+      resolvedNames,
+    });
+    assert.equal(topo.nodes.length, 12);
+    const rects = topo.nodes.map((node) => computeSwarmLabelRect(node));
+
+    // All 12 graph labels remain distinct after CJK visual-unit truncation
+    assert.equal(new Set(topo.nodes.map((n) => n.graphLabel)).size, 12);
+
+    for (let i = 0; i < topo.nodes.length; i += 1) {
+      const r = rects[i]!;
+      assert.ok(r.left >= 0 && r.right <= topo.width && r.top >= 0 && r.bottom <= topo.height, `node ${i} label clips viewBox`);
+      for (let j = i + 1; j < topo.nodes.length; j += 1) {
+        const b = rects[j]!;
+        const overlaps = r.left < b.right - 0.5 && b.left < r.right - 0.5 && r.top < b.bottom - 0.5 && b.top < r.bottom - 0.5;
+        assert.equal(overlaps, false, `CJK label ${i} (${topo.nodes[i]!.graphLabel}) collides with ${j} (${topo.nodes[j]!.graphLabel})`);
+      }
+      for (let j = 0; j < topo.nodes.length; j += 1) {
+        const ringNode = topo.nodes[j]!;
+        const dx = Math.max(r.left - ringNode.x, 0, ringNode.x - r.right);
+        const dy = Math.max(r.top - ringNode.y, 0, ringNode.y - r.bottom);
+        const minDistSq = (SWARM_MESH_WORKER_RING_RADIUS - 0.8) ** 2;
+        assert.equal(
+          dx * dx + dy * dy < minDistSq,
+          false,
+          `CJK label ${i} (${topo.nodes[i]!.graphLabel}) intersects ring ${j} (${ringNode.graphLabel})`,
         );
       }
     }

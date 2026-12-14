@@ -2,6 +2,7 @@ import {
   memo,
   useCallback,
   useEffect,
+  useLayoutEffect,
   useMemo,
   useRef,
   useState,
@@ -39,6 +40,7 @@ import {
   classifyTraceEntry,
   COMPACT_TRACE_ELAPSED_TICK_MS,
   COMPACT_TRACE_STYLE_OPTIONS,
+  COMPACT_TRACE_VIEWPORT_MAX_HEIGHT_PX,
   extractT3FileDiffPills,
   formatCompactDuration,
   setCompactTraceStyle,
@@ -51,9 +53,8 @@ import {
 } from "../lib/compactTraceMode";
 import { looksLikeClickableFilePath } from "../lib/openFileTarget";
 
-if (typeof document !== "undefined") {
-  void import("../styles/compact-trace.css");
-}
+const compactTraceCssReady: Promise<unknown> | null =
+  typeof document !== "undefined" ? import("../styles/compact-trace.css").catch(() => {}) : null;
 
 const TRACE_IO_PREVIEW_LIMIT = 3600;
 
@@ -383,19 +384,22 @@ export const CompactTraceViewport = memo(function CompactTraceViewport({
 
   const elapsedSec = useTraceElapsedSeconds(row, groupActive, isVisible);
 
-  // Smart auto-follow scroll + soft top/bottom fade masks for DeepSeek fixed-height viewport
+  // Smart auto-follow scroll + soft top/bottom fade masks for DeepSeek fixed-height viewport.
+  // Combines inline maxHeight (frame-0 clamp), dynamic CSS-ready settle, and ResizeObserver so
+  // cold-open / slow CSS / resize ALWAYS snaps to bottom unless the user scrolled up.
   const viewportRef = useRef<HTMLDivElement | null>(null);
-  const autoFollowRef = useRef(true);
+  const userPausedRef = useRef(false);
+  const programmaticScrollRef = useRef(false);
   const [pausedUp, setPausedUp] = useState(false);
   const [fadeMask, setFadeMask] = useState<"none" | "top" | "bottom" | "both">("none");
 
-  const syncScrollMasks = useCallback(() => {
+  const syncScrollMasks = useCallback((fromUserScroll = false) => {
     const el = viewportRef.current;
     if (!el) return;
     const overflow = el.scrollHeight - el.clientHeight > 6;
     if (!overflow) {
       setFadeMask("none");
-      autoFollowRef.current = true;
+      userPausedRef.current = false;
       setPausedUp(false);
       return;
     }
@@ -405,36 +409,106 @@ export const CompactTraceViewport = memo(function CompactTraceViewport({
       scrollHeight: el.scrollHeight,
       clientHeight: el.clientHeight,
     });
-    autoFollowRef.current = atBottom;
-    setPausedUp(!atBottom);
+    if (fromUserScroll && !programmaticScrollRef.current) {
+      userPausedRef.current = !atBottom;
+    } else if (atBottom) {
+      userPausedRef.current = false;
+    }
+    setPausedUp(userPausedRef.current);
     if (!atTop && !atBottom) setFadeMask("both");
     else if (!atTop) setFadeMask("top");
     else if (!atBottom) setFadeMask("bottom");
     else setFadeMask("none");
   }, []);
 
+  const snapToBottomIfFollowing = useCallback(() => {
+    const el = viewportRef.current;
+    if (!el) return;
+    if (!userPausedRef.current) {
+      const target = Math.max(0, el.scrollHeight - el.clientHeight);
+      if (Math.abs(el.scrollTop - target) > 1) {
+        programmaticScrollRef.current = true;
+        el.scrollTop = el.scrollHeight;
+        if (typeof requestAnimationFrame === "function") {
+          requestAnimationFrame(() => {
+            programmaticScrollRef.current = false;
+          });
+        } else {
+          programmaticScrollRef.current = false;
+        }
+      }
+    }
+    syncScrollMasks(false);
+  }, [syncScrollMasks]);
+
+  const handleViewportScroll = useCallback(() => {
+    syncScrollMasks(true);
+  }, [syncScrollMasks]);
+
   const lastEntryFingerprint = useMemo(() => {
     const last = classified[classified.length - 1];
     return `${classified.length}:${last?.id ?? ""}:${last?.summary.length ?? 0}`;
   }, [classified]);
 
+  const useIsomorphicLayoutEffect = typeof window !== "undefined" ? useLayoutEffect : useEffect;
+
+  useIsomorphicLayoutEffect(() => {
+    if (mode !== "deepseek" || !open) return;
+    snapToBottomIfFollowing();
+    if (typeof requestAnimationFrame !== "function") return;
+    const rafId = requestAnimationFrame(() => {
+      snapToBottomIfFollowing();
+    });
+    return () => cancelAnimationFrame(rafId);
+  }, [lastEntryFingerprint, mode, open, snapToBottomIfFollowing]);
+
   useEffect(() => {
     if (mode !== "deepseek" || !open) return;
-    const el = viewportRef.current;
-    if (!el) return;
-    if (autoFollowRef.current) {
-      el.scrollTop = el.scrollHeight;
+    let alive = true;
+    const settleAfterCss = () => {
+      if (!alive) return;
+      snapToBottomIfFollowing();
+      if (typeof requestAnimationFrame === "function") {
+        requestAnimationFrame(() => {
+          if (alive) snapToBottomIfFollowing();
+        });
+      }
+    };
+    void compactTraceCssReady?.then(settleAfterCss);
+    if (typeof document !== "undefined" && document.fonts?.ready) {
+      void document.fonts.ready.then(settleAfterCss);
     }
-    syncScrollMasks();
-  }, [lastEntryFingerprint, mode, open, syncScrollMasks]);
+    const vp = viewportRef.current;
+    if (!vp || typeof ResizeObserver === "undefined") {
+      return () => {
+        alive = false;
+      };
+    }
+    const ro = new ResizeObserver(() => {
+      if (alive) snapToBottomIfFollowing();
+    });
+    ro.observe(vp);
+    return () => {
+      alive = false;
+      ro.disconnect();
+    };
+  }, [mode, open, snapToBottomIfFollowing]);
 
   const jumpToBottom = useCallback(() => {
     const el = viewportRef.current;
     if (!el) return;
-    autoFollowRef.current = true;
+    userPausedRef.current = false;
     setPausedUp(false);
+    programmaticScrollRef.current = true;
     el.scrollTop = el.scrollHeight;
-    syncScrollMasks();
+    if (typeof requestAnimationFrame === "function") {
+      requestAnimationFrame(() => {
+        programmaticScrollRef.current = false;
+      });
+    } else {
+      programmaticScrollRef.current = false;
+    }
+    syncScrollMasks(false);
   }, [syncScrollMasks]);
 
   const dsHeader = useMemo(
@@ -612,9 +686,10 @@ export const CompactTraceViewport = memo(function CompactTraceViewport({
           <div
             ref={viewportRef}
             className={`ctv-ds-viewport${fadeCls}`}
+            style={{ maxHeight: `${COMPACT_TRACE_VIEWPORT_MAX_HEIGHT_PX}px`, overflowY: "auto" }}
             data-testid="compact-trace-deepseek-viewport"
             data-autofollow-paused={pausedUp ? "true" : "false"}
-            onScroll={syncScrollMasks}
+            onScroll={handleViewportScroll}
           >
             {classified.map((item, idx) => {
               const isItemOpen = expandedIds.has(item.id);
