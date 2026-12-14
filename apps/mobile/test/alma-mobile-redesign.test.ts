@@ -431,3 +431,54 @@ test("Alma redesigned screens wire centered XiaoyangMonoAvatar, 对话|今日|�
     }
   }
 });
+
+// ---------------------------------------------------------------------------
+// 5. Regression: Assistant Composer Draft Survives Segment Switches (QA #67)
+// ---------------------------------------------------------------------------
+
+test("Assistant composer draft survives Chat -> Today -> Chat and Chat -> Routines -> Chat, clears on confirmed send & new chat", () => {
+  // Pure state reducer checks across both segment round-trips
+  let st: { segment: "chat" | "today" | "routines"; draft: string } = { segment: "chat", draft: "" };
+  st = almaMod.reduceAssistantDraftState(st, { type: "change", text: "Draft67" });
+  st = almaMod.reduceAssistantDraftState(st, { type: "switch_segment", segment: "today" });
+  assert.equal(st.segment, "today");
+  assert.equal(st.draft, "Draft67");
+  st = almaMod.reduceAssistantDraftState(st, { type: "switch_segment", segment: "chat" });
+  assert.equal(st.draft, "Draft67", "Chat -> Today -> Chat must preserve unsent draft");
+
+  st = almaMod.reduceAssistantDraftState(st, { type: "change", text: "Keep67" });
+  st = almaMod.reduceAssistantDraftState(st, { type: "switch_segment", segment: "routines" });
+  st = almaMod.reduceAssistantDraftState(st, { type: "switch_segment", segment: "today" });
+  st = almaMod.reduceAssistantDraftState(st, { type: "switch_segment", segment: "chat" });
+  assert.equal(st.draft, "Keep67", "Chat -> Routines -> Today -> Chat must preserve unsent draft");
+
+  // Failed send must keep draft intact
+  st = almaMod.reduceAssistantDraftState(st, { type: "send_result", sentText: "Keep67", sent: false });
+  assert.equal(st.draft, "Keep67");
+
+  // Confirmed send clears matching draft
+  st = almaMod.reduceAssistantDraftState(st, { type: "send_result", sentText: "Keep67", sent: true });
+  assert.equal(st.draft, "");
+
+  // Confirmed send must not wipe newer text typed while previous send was in flight
+  st = almaMod.reduceAssistantDraftState(st, { type: "change", text: "FollowUp67" });
+  st = almaMod.reduceAssistantDraftState(st, { type: "send_result", sentText: "Keep67", sent: true });
+  assert.equal(st.draft, "FollowUp67");
+
+  // Explicit new-chat clear resets draft
+  st = almaMod.reduceAssistantDraftState(st, { type: "new_chat" });
+  assert.equal(st.draft, "");
+
+  // Structural verification: draft is lifted in AssistantScreen and controlled into Composer
+  const indexSrc = readMobileText("src/app/(tabs)/index.tsx");
+  assert.match(indexSrc, /const \[draft, setDraft\] = useState\(""\);/);
+  assert.match(indexSrc, /<Composer[\s\S]*?value=\{draft\}[\s\S]*?onChangeText=\{setDraft\}[\s\S]*?onSend=\{sendFromComposer\}/);
+  assert.match(indexSrc, /await clearAssistant\(\);\s*setDraft\(""\);/);
+
+  const composerBody = indexSrc.slice(indexSrc.indexOf("function Composer("));
+  assert.doesNotMatch(
+    composerBody,
+    /useState\(""\)/,
+    "Composer must be controlled by AssistantScreen so segment switches never wipe unsent drafts",
+  );
+});

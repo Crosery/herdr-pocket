@@ -298,3 +298,44 @@ export function sortAlmaRoutines(reminders: readonly Reminder[]): Reminder[] {
     return a.id.localeCompare(b.id);
   });
 }
+
+export interface AssistantDraftState {
+  segment: AssistantSegment;
+  draft: string;
+}
+
+export type AssistantDraftAction =
+  | { type: "change"; text: string }
+  | { type: "switch_segment"; segment: AssistantSegment }
+  | { type: "send_result"; sentText: string; sent: boolean }
+  | { type: "new_chat" };
+
+/**
+ * Pure draft updater after a composer send resolves.
+ * Clears the draft on a confirmed send unless the user has already started typing a newer draft.
+ */
+export function nextAssistantDraftAfterSend(currentDraft: string, sentText: string, sent: boolean): string {
+  if (!sent) return currentDraft;
+  return currentDraft === sentText ? "" : currentDraft;
+}
+
+/**
+ * Deterministic reducer for AssistantScreen's lifted composer draft across segment switches.
+ * Switching between `chat`, `today`, and `routines` MUST preserve any unsent draft;
+ * confirmed sends and explicit new-chat clears reset the draft cleanly.
+ */
+export function reduceAssistantDraftState(
+  state: AssistantDraftState,
+  action: AssistantDraftAction,
+): AssistantDraftState {
+  switch (action.type) {
+    case "change":
+      return { ...state, draft: action.text };
+    case "switch_segment":
+      return { ...state, segment: action.segment };
+    case "send_result":
+      return { ...state, draft: nextAssistantDraftAfterSend(state.draft, action.sentText, action.sent) };
+    case "new_chat":
+      return { ...state, draft: "" };
+  }
+}

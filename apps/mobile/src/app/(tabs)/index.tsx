@@ -42,6 +42,7 @@ import {
   ROUTINE_QUICK_PROMPTS,
   formatAlmaTimePeriod,
   formatAlmaTodayDate,
+  nextAssistantDraftAfterSend,
   sortAlmaRoutines,
   summarizeTodayDigest,
   type AlmaTodayDigest,
@@ -86,6 +87,7 @@ export default function AssistantScreen() {
   const callMessage = useVoice((s) => s.message);
 
   const [segment, setSegment] = useState<AssistantSegment>("chat");
+  const [draft, setDraft] = useState("");
   const [sending, setSending] = useState(false);
   const sendingRef = useRef(false);
   const lastSentRef = useRef<{ text: string; at: number } | null>(null);
@@ -176,6 +178,17 @@ export default function AssistantScreen() {
       setSending(false);
     }
   }, []);
+
+  const sendFromComposer = useCallback(
+    async (raw: string): Promise<boolean> => {
+      const ok = await send(raw);
+      if (ok) {
+        setDraft((cur) => nextAssistantDraftAfterSend(cur, raw, true));
+      }
+      return ok;
+    },
+    [send],
+  );
 
   const sendAndOpenChat = useCallback(
     (prompt: string) => {
@@ -450,7 +463,9 @@ export default function AssistantScreen() {
 
           {inCall && !callOpen ? <CallBar name={NAME} onExpand={() => setCallOpen(true)} /> : null}
           <Composer
-            onSend={send}
+            value={draft}
+            onChangeText={setDraft}
+            onSend={sendFromComposer}
             onCall={() => void call_()}
             sending={sending}
             voice={voice || isMockServer(server)}
@@ -474,6 +489,7 @@ export default function AssistantScreen() {
               setConfirmClear(false);
               try {
                 await clearAssistant();
+                setDraft("");
               } catch (e) {
                 setToast((e as Error).message);
               }
@@ -1484,12 +1500,16 @@ function SaidLine({ said }: { said: string }) {
 
 /** Holds what is being typed itself, so a keystroke re-renders only the composer, not the chat. */
 function Composer({
+  value,
+  onChangeText,
   onSend,
   onCall,
   sending,
   voice,
   inCall,
 }: {
+  value: string;
+  onChangeText: (text: string) => void;
   onSend: (text: string) => Promise<boolean>;
   onCall: () => void;
   sending: boolean;
@@ -1503,8 +1523,7 @@ function Composer({
   const mobileUiV3 = useSettings((x) => x.mobileUiV3);
   const focused = useIsFocused();
   const { keyboardOpen } = useKeyboardState();
-  const [text, setText] = useState("");
-  const empty = !text.trim();
+  const empty = !value.trim();
   const metrics = computeComposerBarMetrics(width, textScale);
   const v3Bar = computeV3TabBarMetrics(insets.bottom);
   const padLeft = horizontalPad(metrics.outerMargin, insets.left);
@@ -1534,8 +1553,8 @@ function Composer({
       }}
     >
       <TextInput
-        value={text}
-        onChangeText={setText}
+        value={value}
+        onChangeText={onChangeText}
         onFocus={bumpKeyboardShowSeq}
         placeholder={`和${NAME}说点什么…`}
         placeholderTextColor={p.faint}
@@ -1558,7 +1577,7 @@ function Composer({
           width={metrics.sendWidth}
           height={metrics.actionHeight}
           disabled={empty || sending}
-          onPress={() => void onSend(text).then((sent) => sent && setText(""))}
+          onPress={() => void onSend(value)}
         />
       )}
     </View>
