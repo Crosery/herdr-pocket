@@ -307,7 +307,7 @@ if [ "$SWAPPED" -ne 1 ]; then
 fi
 
 xattr -dr com.apple.quarantine "$TARGET_APP" 2>/dev/null || true
-touch "$TARGET_APP" 2>/dev/null || true
+touch "$TARGET_APP" "$TARGET_APP/Contents/Info.plist" "$TARGET_APP/Contents/Resources/icon.icns" 2>/dev/null || true
 
 rm -rf "$STAGED_APP" 2>/dev/null || true
 if [ -n "$DMG_PATH" ]; then
