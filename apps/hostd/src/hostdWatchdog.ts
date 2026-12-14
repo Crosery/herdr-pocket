@@ -63,6 +63,40 @@ function entrypoints(cli: string): string[] {
   return [cli, posix.join(bin, "herdr-pocket"), posix.join(bin, "hrp")];
 }
 
+// The watcher runs from a real path, while launchd/systemd may preserve the installer’s alias.
+// Resolve only the installation root. Following `current` would also accept pinned releases or
+// another installation temporarily pointing at the same files, neither of which follows our swaps.
+const CLI_SUFFIX = "/current/apps/hostd/src/cli.ts";
+function matchesEntry(cli: string, candidate: string): boolean {
+  if (!posix.isAbsolute(candidate)) return false;
+  const allowed = entrypoints(cli);
+  if (allowed.includes(candidate)) return true;
+  if (!cli.endsWith(CLI_SUFFIX)) return false;
+  const root = cli.slice(0, -CLI_SUFFIX.length);
+  const suffix = allowed.map((entry) => entry.slice(root.length)).find((end) => candidate.endsWith(end));
+  if (!suffix) return false;
+  try {
+    return realpathSync(root || "/") === realpathSync(candidate.slice(0, -suffix.length) || "/");
+  } catch {
+    return false;
+  }
+}
+
+function runsEntry(cli: string, args: string): boolean {
+  const command = args.match(/(?:^|\s)(?:"([^"]+)"|'([^']+)'|(\S+))\s+run(?:\s|$)/);
+  return !!command && matchesEntry(cli, command[1] ?? command[2] ?? command[3]!);
+}
+
+function configuredEntry(file: string, cli: string): boolean {
+  const text = readFileSync(file, "utf8").trim();
+  if (matchesEntry(cli, text)) return true;
+  for (const [, raw] of text.matchAll(/<string>([^<]+)<\/string>/g)) {
+    const path = raw!.replaceAll("&lt;", "<").replaceAll("&gt;", ">").replaceAll("&amp;", "&");
+    if (matchesEntry(cli, path)) return true;
+  }
+  return text.split(/\r?\n/).some((line) => line.startsWith("ExecStart=") && runsEntry(cli, line.slice("ExecStart=".length)));
+}
+
 export function serviceIsOwner(platform: NodeJS.Platform, status: unknown, cli: string, pid: number): boolean {
   if (!Number.isSafeInteger(pid) || pid <= 0) return false;
   if (platform === "win32") {
@@ -83,7 +117,7 @@ export function serviceIsOwner(platform: NodeJS.Platform, status: unknown, cli: 
     const args = lines.indexOf("arguments = {");
     const end = lines.indexOf("}", args + 1);
     const command = lines.slice(args + 1, end);
-    const pos = command.findIndex((arg) => entrypoints(cli).includes(arg));
+    const pos = command.findIndex((arg) => matchesEntry(cli, arg));
     return (
       args >= 0 &&
       end > args &&
@@ -103,7 +137,7 @@ export function serviceIsOwner(platform: NodeJS.Platform, status: unknown, cli: 
       (line) =>
         line.startsWith("ExecStart=") &&
         line.includes("argv[]=") &&
-        entrypoints(cli).some((entry) => ` ${line.split("argv[]=")[1]} `.includes(` ${entry} run `)),
+        runsEntry(cli, line.split("argv[]=")[1]!),
     )
   );
 }
@@ -119,7 +153,7 @@ export async function supervised(root: string, pid: number): Promise<boolean> {
     }
     if (process.platform === "darwin") {
       const file = join(homedir(), "Library", "LaunchAgents", `${SERVICES.hostLaunchd}.plist`);
-      if (!entrypoints(cli).some((entry) => fileMentions(file, entry))) return false;
+      if (!configuredEntry(file, cli)) return false;
       const { stdout } = await run("launchctl", ["print", `gui/${process.getuid!()}/${SERVICES.hostLaunchd}`], opts);
       return serviceIsOwner("darwin", stdout, cli, pid);
     }
@@ -130,7 +164,7 @@ export async function supervised(root: string, pid: number): Promise<boolean> {
         "user",
         SERVICES.hostSystemd,
       );
-      if (!entrypoints(cli).some((entry) => fileMentions(file, entry))) return false;
+      if (!configuredEntry(file, cli)) return false;
       const { stdout } = await run(
         "systemctl",
         ["--user", "show", SERVICES.hostSystemd, "--property=MainPID,ActiveState,Restart,ExecStart"],
