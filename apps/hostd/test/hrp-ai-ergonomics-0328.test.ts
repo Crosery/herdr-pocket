@@ -15,6 +15,7 @@
  */
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
+import { randomUUID } from "node:crypto";
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { createServer as createHttpServer, type Server as HttpServer } from "node:http";
 import { createServer, type Server } from "node:net";
@@ -37,6 +38,9 @@ import {
   guideUnknownAgentsSubcommand,
   guideUnknownCommand,
   guideUnknownTasksSubcommand,
+  isLegacyHostTasksCommitFallback,
+  isValidHostTasksListResponse,
+  isValidHostTasksWriteResponse,
   newPaneWatch,
   normalizeSplitArgv,
   normalizeTasksArgv,
@@ -434,6 +438,63 @@ describe("agents wait + timeouts + named constants", () => {
     assert.ok("error" in parseBatchTasksPayload("[]"));
     assert.ok("error" in parseBatchTasksPayload('[{"title":"ok"},{"notes":"missing title"}]'));
   });
+
+  test("strict host tasks receipt validator rejects malformed tasks, duplicates, count drift & stripped dryRun", () => {
+    const mkTask = (id: string) => ({
+      id,
+      title: `Task ${id}`,
+      dateKey: "2026-12-15",
+      priority: "p1",
+      status: "todo",
+      source: "hrp",
+      createdAt: 1,
+      updatedAt: 1,
+    });
+    const validWrite = { ok: true, count: 2, createdCount: 1, updatedCount: 1, version: 5, tasks: [mkTask("a"), mkTask("b")] };
+    assert.equal(isValidHostTasksWriteResponse(validWrite, { expectedCount: 2, expectDryRun: false }), true);
+    assert.equal(isValidHostTasksWriteResponse(validWrite, { expectedCount: 3, expectDryRun: false }), false);
+    assert.equal(isValidHostTasksWriteResponse(validWrite, { expectedCount: 2, expectDryRun: true }), false);
+
+    // Null element, empty array with count: 60, duplicate task IDs, empty ID, missing required fields.
+    assert.equal(isValidHostTasksWriteResponse({ ok: true, count: 1, version: 1, tasks: [null] }, { expectedCount: 1, expectDryRun: false }), false);
+    assert.equal(isValidHostTasksWriteResponse({ ok: true, count: 60, version: 60, tasks: [] }, { expectedCount: 60, expectDryRun: false }), false);
+    assert.equal(
+      isValidHostTasksWriteResponse({ ok: true, count: 2, version: 2, tasks: [mkTask("dup"), mkTask("dup")] }, { expectedCount: 2, expectDryRun: false }),
+      false,
+    );
+    assert.equal(
+      isValidHostTasksWriteResponse({ ok: true, count: 1, version: 1, tasks: [{ ...mkTask("x"), id: "   " }] }, { expectedCount: 1, expectDryRun: false }),
+      false,
+    );
+    assert.equal(
+      isValidHostTasksWriteResponse({ ok: true, count: 1, version: 1, tasks: [{ id: "only-id" }] }, { expectedCount: 1, expectDryRun: false }),
+      false,
+    );
+    // createdCount + updatedCount mismatch or single-sided count.
+    assert.equal(
+      isValidHostTasksWriteResponse({ ...validWrite, createdCount: 2, updatedCount: 1 }, { expectedCount: 2, expectDryRun: false }),
+      false,
+    );
+    assert.equal(
+      isValidHostTasksWriteResponse({ ok: true, count: 2, createdCount: 2, version: 5, tasks: [mkTask("a"), mkTask("b")] }, { expectedCount: 2, expectDryRun: false }),
+      false,
+    );
+    // dryRun: true cannot impersonate a real commit, and version: 0 cannot impersonate a real commit.
+    const validPreview = { ok: true, dryRun: true, count: 2, createdCount: 2, updatedCount: 0, version: 0, todayKey: "2026-12-15", timeZone: "Asia/Shanghai", tasks: [mkTask("a"), mkTask("b")] };
+    assert.equal(isValidHostTasksWriteResponse(validPreview, { expectedCount: 2, expectDryRun: true }), true);
+    assert.equal(isValidHostTasksWriteResponse(validPreview, { expectedCount: 2, expectDryRun: false }), false);
+    const strippedPreview = { ok: true, count: 2, createdCount: 2, updatedCount: 0, version: 0, todayKey: "2026-12-15", timeZone: "Asia/Shanghai", tasks: [mkTask("a"), mkTask("b")] };
+    assert.equal(isValidHostTasksWriteResponse(strippedPreview, { expectedCount: 2, expectDryRun: true }), false);
+    assert.equal(isLegacyHostTasksCommitFallback(strippedPreview, 2), false);
+    assert.equal(isLegacyHostTasksCommitFallback({ ...strippedPreview, version: 2 }, 2), false);
+    // Genuine legacy relay (f764e860 / 28d84ee3) commits with version >= 1 and no dryRun/todayKey/timeZone.
+    assert.equal(isLegacyHostTasksCommitFallback(validWrite, 2), true);
+    // List receipt rejects null entries, duplicate IDs, and returned !== tasks.length.
+    assert.equal(isValidHostTasksListResponse({ tasks: [mkTask("a")], total: 1, returned: 1 }), true);
+    assert.equal(isValidHostTasksListResponse({ tasks: [null], total: 1, returned: 1 }), false);
+    assert.equal(isValidHostTasksListResponse({ tasks: [mkTask("a"), mkTask("a")], total: 2, returned: 2 }), false);
+    assert.equal(isValidHostTasksListResponse({ tasks: [], total: 5, returned: 1 }), false);
+  });
 });
 
 // ---------------------------------------------------------------------------
@@ -442,14 +503,31 @@ describe("agents wait + timeouts + named constants", () => {
 
 async function fakeTaskRelay(
   handler: (method: string, path: string, body: any, auth: string | undefined) => { status: number; body: unknown },
-): Promise<{ home: string; requests: Array<{ method: string; path: string; body: any; auth: string | undefined }>; close(): Promise<void> }> {
+): Promise<{ home: string; token: string; requests: Array<{ method: string; path: string; body: any; auth: string | undefined }>; close(): Promise<void> }> {
+  const token = `host-fixture-${randomUUID()}`;
+  const expectedAuth = `Bearer ${token}`;
   const requests: Array<{ method: string; path: string; body: any; auth: string | undefined }> = [];
   const server: HttpServer = createHttpServer((req, res) => {
     const chunks: Buffer[] = [];
+    req.on("error", () => {});
+    res.on("error", () => {});
     req.on("data", (c) => chunks.push(Buffer.isBuffer(c) ? c : Buffer.from(c)));
     req.on("end", () => {
+      // Ignore stray localhost port probes from unrelated processes on the host.
+      if (req.headers.authorization !== expectedAuth || !(req.url ?? "").startsWith("/v1/host/tasks")) {
+        res.writeHead(404, { "content-type": "application/json" });
+        res.end("{}");
+        return;
+      }
       const raw = Buffer.concat(chunks).toString("utf8");
-      const parsed = raw ? JSON.parse(raw) : undefined;
+      let parsed: any = undefined;
+      if (raw) {
+        try {
+          parsed = JSON.parse(raw);
+        } catch {
+          parsed = undefined;
+        }
+      }
       const out = handler(req.method ?? "GET", req.url ?? "/", parsed, req.headers.authorization);
       requests.push({ method: req.method ?? "GET", path: req.url ?? "/", body: parsed, auth: req.headers.authorization });
       res.writeHead(out.status, { "content-type": "application/json" });
@@ -462,12 +540,14 @@ async function fakeTaskRelay(
   const home = mkdtempSync(join(tmpdir(), "hrp-tasks-cli-"));
   writeFileSync(
     join(home, "hostd.json"),
-    JSON.stringify({ deviceId: "dev1", name: "workstation", token: "host-fixture-token", server: `http://127.0.0.1:${port}` }),
+    JSON.stringify({ deviceId: "dev1", name: "workstation", token, server: `http://127.0.0.1:${port}` }),
   );
   return {
     home,
+    token,
     requests,
     close: async () => {
+      server.closeAllConnections?.();
       await new Promise<void>((r) => server.close(() => r()));
       rmSync(home, { recursive: true, force: true });
     },
@@ -478,7 +558,7 @@ describe("hrp CLI end to end", () => {
   test("`hrp calendar --json` guides cleanly to `hrp tasks`; `hrp tasks list|add|batch` works end-to-end with auto-chunking", async () => {
     let version = 10;
     const relay = await fakeTaskRelay((method, path, body, auth) => {
-      assert.equal(auth, "Bearer host-fixture-token");
+      assert.equal(auth, `Bearer ${relay.token}`);
       if (method === "GET" && path.startsWith("/v1/host/tasks")) {
         return {
           status: 200,
@@ -703,7 +783,11 @@ describe("hrp CLI end to end", () => {
         ];
         const r = await runCli(["tasks", "batch", "--stdin", "--json"], pinnedRelay.home, {}, JSON.stringify(items61));
         assert.equal(r.status, 2, `expected exit 2 for empty-after-sanitize title ${JSON.stringify(badTitle)}`);
-        assert.equal(calls, 0, "must reject emoji/control-only title BEFORE sending chunk 1");
+        assert.equal(
+          calls,
+          0,
+          `must reject emoji/control-only title BEFORE sending chunk 1; requests=${JSON.stringify(pinnedRelay.requests)}`,
+        );
       }
 
       // 2. Cross-TZ DST neutrality + UTC-west 1969-12-31 23:30 (+16,200,000ms in America/New_York):
@@ -779,10 +863,18 @@ describe("hrp CLI end to end", () => {
     // 4 & 5. Raw HTTP server simulating (a) post-send drop, (b) truncated 200, (c) missing tasks 200, (d) HTTP 504 on chunk 1 & chunk 2.
     let mode: "drop-chunk2" | "truncated-200" | "missing-tasks-200" | "504-chunk1" | "504-chunk2" = "drop-chunk2";
     let reqCount = 0;
+    const rawToken = `raw-tok-${randomUUID()}`;
     const rawSrv: HttpServer = createHttpServer((req, res) => {
       const chunks: Buffer[] = [];
+      req.on("error", () => {});
+      res.on("error", () => {});
       req.on("data", (c) => chunks.push(Buffer.isBuffer(c) ? c : Buffer.from(c)));
       req.on("end", () => {
+        if (req.headers.authorization !== `Bearer ${rawToken}` || !(req.url ?? "").startsWith("/v1/host/tasks")) {
+          res.writeHead(404, { "content-type": "application/json" });
+          res.end("{}");
+          return;
+        }
         reqCount += 1;
         const rawBody = Buffer.concat(chunks).toString("utf8");
         let body: any = {};
@@ -791,8 +883,9 @@ describe("hrp CLI end to end", () => {
         } catch {
           body = {};
         }
+        const taskList = Array.isArray(body.tasks) ? body.tasks : [];
         if (body.dryRun === true) {
-          const preview = (body.tasks as any[]).map((t, i) => ({
+          const preview = taskList.map((t: any, i: number) => ({
             id: t.id ?? `dry-${i + 1}`,
             title: t.title,
             dateKey: "2026-12-15",
@@ -830,7 +923,7 @@ describe("hrp CLI end to end", () => {
           res.end('{"ok":true,"count":1,"version":9}');
           return;
         }
-        const created = (body.tasks as any[]).map((t, i) => ({
+        const created = taskList.map((t: any, i: number) => ({
           id: t.id ?? `ok-${i + 1}`,
           title: t.title,
           dateKey: "2026-12-15",
@@ -848,7 +941,7 @@ describe("hrp CLI end to end", () => {
     const addr = rawSrv.address();
     const port = typeof addr === "object" && addr ? addr.port : 0;
     const home = mkdtempSync(join(tmpdir(), "hrp-tasks-drop-"));
-    writeFileSync(join(home, "hostd.json"), JSON.stringify({ deviceId: "dev1", name: "workstation", token: "tok", server: `http://127.0.0.1:${port}` }));
+    writeFileSync(join(home, "hostd.json"), JSON.stringify({ deviceId: "dev1", name: "workstation", token: rawToken, server: `http://127.0.0.1:${port}` }));
     try {
       // (a) Post-send drop on chunk 2 (after 60 committed in chunk 1, 5 in-flight): uncertain=true, changed=null!
       mode = "drop-chunk2";
@@ -907,7 +1000,244 @@ describe("hrp CLI end to end", () => {
       assert.equal(env504Chunk2.data.inFlightChunkSize, 5);
       assert.match(env504Chunk2.error.hint, /hrp tasks list/);
     } finally {
+      rawSrv.closeAllConnections?.();
       await new Promise<void>((r) => rawSrv.close(() => r()));
+      rmSync(home, { recursive: true, force: true });
+    }
+  });
+
+  test("t4ks pm-11 QA repro: malformed 200 write/preview receipts, stripped dryRun vs legacy relay, preview 5xx/drop uncertainty & definite 4xx", async () => {
+    type CaseMode =
+      | "null-task"
+      | "empty-tasks-count60"
+      | "dup-task-ids"
+      | "created-updated-mismatch"
+      | "stripped-dryrun-chunk1"
+      | "stripped-dryrun-chunk2"
+      | "legacy-relay-commits"
+      | "preview-drop"
+      | "preview-truncated"
+      | "preview-500"
+      | "preview-502"
+      | "preview-503"
+      | "preview-504"
+      | "preview-403"
+      | "preview-422";
+    let mode: CaseMode = "null-task";
+    let reqCount = 0;
+    let dbCount = 0;
+    const pm11Token = `pm11-tok-${randomUUID()}`;
+    const mkTask = (id: string, title = `Task ${id}`) => ({
+      id,
+      title,
+      dateKey: "2026-12-15",
+      priority: "p1",
+      status: "todo",
+      source: "hrp",
+      createdAt: 1,
+      updatedAt: 1,
+    });
+    const srv: HttpServer = createHttpServer((req, res) => {
+      const chunks: Buffer[] = [];
+      req.on("error", () => {});
+      res.on("error", () => {});
+      req.on("data", (c) => chunks.push(Buffer.isBuffer(c) ? c : Buffer.from(c)));
+      req.on("end", () => {
+        if (req.headers.authorization !== `Bearer ${pm11Token}` || !(req.url ?? "").startsWith("/v1/host/tasks")) {
+          res.writeHead(404, { "content-type": "application/json" });
+          res.end("{}");
+          return;
+        }
+        reqCount += 1;
+        const rawBody = Buffer.concat(chunks).toString("utf8");
+        let body: any = {};
+        try {
+          body = rawBody ? JSON.parse(rawBody) : {};
+        } catch {
+          body = {};
+        }
+        const items = Array.isArray(body.tasks) ? body.tasks : [];
+
+        if (mode === "null-task") {
+          res.writeHead(200, { "content-type": "application/json" });
+          res.end(JSON.stringify({ ok: true, count: 1, version: 1, tasks: [null] }));
+          return;
+        }
+        if (mode === "empty-tasks-count60") {
+          res.writeHead(200, { "content-type": "application/json" });
+          res.end(JSON.stringify({ ok: true, count: 60, version: 60, tasks: [] }));
+          return;
+        }
+        if (mode === "dup-task-ids") {
+          const dup = mkTask("same-id", "Duplicated");
+          res.writeHead(200, { "content-type": "application/json" });
+          res.end(JSON.stringify({ ok: true, count: 2, createdCount: 2, updatedCount: 0, version: 2, tasks: [dup, dup] }));
+          return;
+        }
+        if (mode === "created-updated-mismatch") {
+          res.writeHead(200, { "content-type": "application/json" });
+          res.end(JSON.stringify({ ok: true, count: 2, createdCount: 1, updatedCount: 0, version: 2, tasks: [mkTask("a"), mkTask("b")] }));
+          return;
+        }
+        if (mode === "stripped-dryrun-chunk1") {
+          // Real new relay returned a dry-run preview (DB=0, version=0, todayKey/timeZone set),
+          // and a corrupted gateway stripped ONLY `dryRun: true`.
+          const preview = items.map((t: any, i: number) => mkTask(t.id ?? `pre-${i + 1}`, t.title));
+          res.writeHead(200, { "content-type": "application/json" });
+          res.end(
+            JSON.stringify({
+              ok: true,
+              count: preview.length,
+              createdCount: preview.length,
+              updatedCount: 0,
+              version: 0,
+              todayKey: "2026-12-15",
+              timeZone: "Asia/Shanghai",
+              tasks: preview,
+            }),
+          );
+          return;
+        }
+        if (mode === "stripped-dryrun-chunk2") {
+          const preview = items.map((t: any, i: number) => mkTask(t.id ?? `pre-${reqCount}-${i + 1}`, t.title));
+          res.writeHead(200, { "content-type": "application/json" });
+          if (reqCount === 1) {
+            res.end(JSON.stringify({ ok: true, dryRun: true, count: preview.length, version: 0, todayKey: "2026-12-15", tasks: preview }));
+          } else {
+            // Even with forged version=1 and no todayKey, chunk 2 of dry-run MUST require dryRun: true!
+            res.end(JSON.stringify({ ok: true, count: preview.length, version: 1, tasks: preview }));
+          }
+          return;
+        }
+        if (mode === "legacy-relay-commits") {
+          // Actual older relay (f764e860): ignores dryRun, commits directly to SQLite (version >= 1, no dryRun/todayKey/timeZone).
+          dbCount += items.length;
+          const created = items.map((t: any, i: number) => mkTask(t.id ?? `leg-${reqCount}-${i + 1}`, t.title));
+          res.writeHead(200, { "content-type": "application/json" });
+          res.end(
+            JSON.stringify({
+              ok: true,
+              count: created.length,
+              createdCount: created.length,
+              updatedCount: 0,
+              version: dbCount,
+              tasks: created,
+            }),
+          );
+          return;
+        }
+        if (mode === "preview-drop") {
+          req.socket.destroy();
+          return;
+        }
+        if (mode === "preview-truncated") {
+          res.writeHead(200, { "content-type": "application/json" });
+          res.end('{"ok":true,"dryRun":true,"count":60,"tasks":[{"id":"a"');
+          return;
+        }
+        if (mode === "preview-500" || mode === "preview-502" || mode === "preview-503" || mode === "preview-504") {
+          const status = Number(mode.slice(-3));
+          res.writeHead(status, { "content-type": "application/json" });
+          res.end(JSON.stringify({ error: { code: `http_${status}`, message: `proxy error ${status}` } }));
+          return;
+        }
+        if (mode === "preview-403" || mode === "preview-422") {
+          const status = Number(mode.slice(-3));
+          res.writeHead(status, { "content-type": "application/json" });
+          res.end(JSON.stringify({ error: { code: `http_${status}`, message: `definite client error ${status}` } }));
+          return;
+        }
+      });
+    });
+    await new Promise<void>((r) => srv.listen(0, "127.0.0.1", r));
+    const addr = srv.address();
+    const port = typeof addr === "object" && addr ? addr.port : 0;
+    const home = mkdtempSync(join(tmpdir(), "hrp-tasks-pm11-"));
+    writeFileSync(join(home, "hostd.json"), JSON.stringify({ deviceId: "dev1", name: "workstation", token: pm11Token, server: `http://127.0.0.1:${port}` }));
+    const batch61 = Array.from({ length: 61 }, (_, i) => ({ title: `Batch ${i + 1}` }));
+    try {
+      // 1. Corrupted HTTP 200 receipts on writes -> INVALID_RECEIPT + uncertain=true, changed=null.
+      for (const [caseMode, payload] of [
+        ["null-task", [{ title: "One" }]],
+        ["empty-tasks-count60", Array.from({ length: 60 }, (_, i) => ({ title: `T${i + 1}` }))],
+        ["dup-task-ids", [{ title: "A" }, { title: "B" }]],
+        ["created-updated-mismatch", [{ title: "A" }, { title: "B" }]],
+      ] as const) {
+        mode = caseMode;
+        reqCount = 0;
+        const r = await runCli(["tasks", "batch", "--stdin", "--json"], home, {}, JSON.stringify(payload));
+        assert.equal(r.status, 1, `${caseMode} must exit 1`);
+        const env = JSON.parse(r.stdout);
+        assert.equal(env.error.code, "INVALID_RECEIPT", caseMode);
+        assert.equal(env.data.uncertain, true, caseMode);
+        assert.equal(env.data.changed, null, caseMode);
+      }
+
+      // 2. Corrupted gateway stripping `dryRun` from new-relay preview on chunk 1 -> INVALID_RECEIPT + uncertain=true, ZERO chunk-2 write, DB=0!
+      mode = "stripped-dryrun-chunk1";
+      reqCount = 0;
+      dbCount = 0;
+      const rStrip1 = await runCli(["tasks", "batch", "--stdin", "--json"], home, {}, JSON.stringify(batch61));
+      assert.equal(rStrip1.status, 1);
+      assert.equal(reqCount, 1, "must NOT proceed to commit chunk 2 after stripped dryRun on chunk 1");
+      assert.equal(dbCount, 0);
+      const strip1Env = JSON.parse(rStrip1.stdout);
+      assert.equal(strip1Env.error.code, "INVALID_RECEIPT");
+      assert.equal(strip1Env.data.uncertain, true);
+      assert.equal(strip1Env.data.changed, null);
+      assert.equal(strip1Env.data.inFlightChunkSize, 60);
+
+      // 3. Corrupted gateway stripping `dryRun` on chunk 2 of dry-run -> INVALID_RECEIPT + uncertain=true, 0 commits!
+      mode = "stripped-dryrun-chunk2";
+      reqCount = 0;
+      const rStrip2 = await runCli(["tasks", "batch", "--stdin", "--json"], home, {}, JSON.stringify(batch61));
+      assert.equal(rStrip2.status, 1);
+      assert.equal(reqCount, 2, "must fail on dry-run chunk 2 and NEVER commit");
+      const strip2Env = JSON.parse(rStrip2.stdout);
+      assert.equal(strip2Env.error.code, "INVALID_RECEIPT");
+      assert.equal(strip2Env.data.uncertain, true);
+      assert.equal(strip2Env.data.changed, null);
+
+      // 4. Real older relay (f764e860) ignoring dryRun & committing chunk 1 -> resumes from chunk 2 without double-writing (DB=61, count=61)!
+      mode = "legacy-relay-commits";
+      reqCount = 0;
+      dbCount = 0;
+      const rLegacy = await runCli(["tasks", "batch", "--stdin", "--json"], home, {}, JSON.stringify(batch61));
+      assert.equal(rLegacy.status, 0, rLegacy.stderr + rLegacy.stdout);
+      assert.equal(reqCount, 2, "must commit chunk 1 (legacy fallback) + chunk 2 = 2 requests total");
+      assert.equal(dbCount, 61, "exact 61 rows persisted, zero duplicates");
+      const legacyEnv = JSON.parse(rLegacy.stdout);
+      assert.equal(legacyEnv.data.count, 61);
+      assert.equal(legacyEnv.data.chunks, 2);
+
+      // 5. Preview POST transport drop, truncated JSON, and 500/502/503/504 -> uncertain=true, changed=null!
+      for (const caseMode of ["preview-drop", "preview-truncated", "preview-500", "preview-502", "preview-503", "preview-504"] as const) {
+        mode = caseMode;
+        reqCount = 0;
+        const r = await runCli(["tasks", "batch", "--stdin", "--json"], home, {}, JSON.stringify(batch61));
+        assert.equal(r.status, 1, `${caseMode} must exit 1`);
+        const env = JSON.parse(r.stdout);
+        assert.equal(env.data.uncertain, true, `${caseMode} must report uncertain=true`);
+        assert.equal(env.data.changed, null, `${caseMode} must report changed=null`);
+        assert.equal(env.data.inFlightChunkSize, 60, caseMode);
+      }
+
+      // 6. Definite 4xx (403, 422) on preview POST -> uncertain=false, changed=false!
+      for (const [caseMode, expectedExit] of [
+        ["preview-403", 1],
+        ["preview-422", 2],
+      ] as const) {
+        mode = caseMode;
+        reqCount = 0;
+        const r = await runCli(["tasks", "batch", "--stdin", "--json"], home, {}, JSON.stringify(batch61));
+        assert.equal(r.status, expectedExit, `${caseMode} exit`);
+        const env = JSON.parse(r.stdout);
+        assert.equal(env.data.uncertain, false, `${caseMode} must report uncertain=false`);
+        assert.equal(env.data.changed, false, `${caseMode} must report changed=false`);
+      }
+    } finally {
+      srv.closeAllConnections?.();
+      await new Promise<void>((r) => srv.close(() => r()));
       rmSync(home, { recursive: true, force: true });
     }
   });

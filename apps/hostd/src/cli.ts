@@ -55,6 +55,7 @@ import {
   guideUnknownAgentsSubcommand,
   guideUnknownCommand,
   guideUnknownTasksSubcommand,
+  isLegacyHostTasksCommitFallback,
   isValidHostTasksListResponse,
   isValidHostTasksWriteResponse,
   newPaneWatch,
@@ -2718,13 +2719,16 @@ async function requestHostTasks<T>(
     body?: unknown;
     expect: "list" | "write";
     dryRun?: boolean;
+    allowLegacyWriteFallback?: boolean;
     inFlightChunkSize?: number;
     partial?: PartialBatchCommitState;
   },
 ): Promise<T> {
   const method = init.method ?? (init.body ? "POST" : "GET");
-  const isMutating = method === "POST" && !init.dryRun;
-  const inFlightChunkSize = init.inFlightChunkSize ?? (isMutating ? 1 : 0);
+  // Every POST — including `dryRun: true` preflights, because an older relay ignoring `dryRun` could have committed —
+  // must report `uncertain: true, changed: null` on transport drops, 5xx, or invalid/truncated HTTP 200 receipts.
+  const mayHaveMutated = method === "POST";
+  const inFlightChunkSize = init.inFlightChunkSize ?? (mayHaveMutated ? 1 : 0);
   const partial = init.partial && init.partial.committedBeforeError > 0 ? init.partial : undefined;
   const committedBeforeError = partial?.committedBeforeError ?? 0;
 
@@ -2741,10 +2745,10 @@ async function requestHostTasks<T>(
     : { changed: false, uncertain: false };
 
   const uncertainErrorData: Record<string, unknown> = {
-    changed: isMutating ? null : false,
-    uncertain: isMutating,
+    changed: mayHaveMutated ? null : false,
+    uncertain: mayHaveMutated,
     committedBeforeError,
-    ...(isMutating ? { inFlightChunkSize } : {}),
+    ...(mayHaveMutated ? { inFlightChunkSize } : {}),
     ...(partial
       ? {
           committedChunks: partial.committedChunks,
@@ -2758,8 +2762,9 @@ async function requestHostTasks<T>(
   const partialSuffix = partial
     ? ` (WARNING: ${committedBeforeError} task(s) from ${partial.committedChunks} earlier chunk(s) ALREADY committed before chunk #${partial.failedChunkIndex} failed; do NOT blindly replay already-committed tasks.)`
     : "";
-  const uncertainHint =
-    "The in-flight write may have already committed on the relay before the response was lost or truncated. Check `hrp tasks list --json` before retrying to avoid duplicate tasks.";
+  const uncertainHint = init.dryRun
+    ? "A dry-run preflight POST failed ambiguously; an older relay that ignores `dryRun` may have already committed this chunk. Check `hrp tasks list --json` before retrying to avoid duplicate tasks."
+    : "The in-flight write may have already committed on the relay before the response was lost or truncated. Check `hrp tasks list --json` before retrying to avoid duplicate tasks.";
 
   let res: Response;
   try {
@@ -2774,7 +2779,7 @@ async function requestHostTasks<T>(
     });
   } catch (e) {
     const baseMsg = unreachable(cfg.server, e).message;
-    if (isMutating) {
+    if (mayHaveMutated) {
       failGuide(
         ctx,
         command,
@@ -2796,7 +2801,7 @@ async function requestHostTasks<T>(
     rawText = await res.text();
   } catch (e) {
     const msg = `response stream dropped while reading HTTP ${res.status}: ${(e as Error).message}`;
-    if (isMutating) {
+    if (mayHaveMutated) {
       failGuide(
         ctx,
         command,
@@ -2849,7 +2854,7 @@ async function requestHostTasks<T>(
   }
   if (!res.ok) {
     const code = errObj?.code ?? (res.status === 409 ? "conflict" : res.status === 400 ? "bad_request" : `http_${res.status}`);
-    if (isMutating && res.status >= 500) {
+    if (mayHaveMutated && res.status >= 500) {
       const message = `${errObj?.message ?? `HTTP ${res.status}`} — write outcome for ${inFlightChunkSize} in-flight task(s) is uncertain.${partialSuffix}`;
       failGuide(
         ctx,
@@ -2865,19 +2870,34 @@ async function requestHostTasks<T>(
       );
     }
     const message = `${errObj?.message ?? `HTTP ${res.status}`}${partialSuffix}`;
-    failCtx(ctx, command, code, message, res.status === 400 ? EXIT_USAGE : EXIT_FAIL, ["hrp tasks --help"], definiteErrorData);
+    failCtx(ctx, command, code, message, res.status === 400 || res.status === 422 ? EXIT_USAGE : EXIT_FAIL, ["hrp tasks --help"], definiteErrorData);
   }
 
-  const valid = init.expect === "write" ? isValidHostTasksWriteResponse(parsed) : isValidHostTasksListResponse(parsed);
+  let valid = false;
+  if (init.expect === "list") {
+    valid = isValidHostTasksListResponse(parsed);
+  } else if (init.dryRun) {
+    valid =
+      isValidHostTasksWriteResponse(parsed, { expectedCount: inFlightChunkSize, expectDryRun: true }) ||
+      (init.allowLegacyWriteFallback === true && isLegacyHostTasksCommitFallback(parsed, inFlightChunkSize));
+  } else {
+    valid = isValidHostTasksWriteResponse(parsed, { expectedCount: inFlightChunkSize, expectDryRun: false });
+  }
   if (parseErr || !valid) {
-    const reason = parseErr ? `truncated or malformed JSON receipt (${parseErr})` : "unexpected HTTP 200 receipt shape (missing tasks array)";
+    const reason = parseErr
+      ? `truncated or malformed JSON receipt (${parseErr})`
+      : init.expect === "list"
+        ? "invalid HTTP 200 task list receipt"
+        : init.dryRun
+          ? `invalid dry-run receipt (expected ${inFlightChunkSize} distinct task(s) with dryRun: true or a valid legacy commit receipt)`
+          : `invalid write receipt (expected ${inFlightChunkSize} distinct valid task(s) with matching count and positive version)`;
     failGuide(
       ctx,
       command,
       {
         code: "INVALID_RECEIPT",
         message: `relay returned HTTP ${res.status} with ${reason}.${partialSuffix}`,
-        ...(isMutating ? { hint: uncertainHint } : {}),
+        ...(mayHaveMutated ? { hint: uncertainHint } : {}),
         next: ["hrp tasks list --json", "hrp status"],
       },
       EXIT_FAIL,
@@ -3211,6 +3231,7 @@ async function tasksCommand(argv: string[], leadingFlags: OutputModeFlags): Prom
         method: "POST",
         expect: "write",
         dryRun: true,
+        allowLegacyWriteFallback: offset === 0,
         inFlightChunkSize: chunk.length,
         body: { dryRun: true, ...(pinnedTodayKey ? { todayKey: pinnedTodayKey } : {}), tasks: chunk },
       });

@@ -272,25 +272,120 @@ const BATCH_TASK_ID_RE = /^[a-zA-Z0-9][a-zA-Z0-9_.:-]{0,159}$/;
 const BATCH_TASK_STATUSES = new Set(["todo", "doing", "review", "done"]);
 const BATCH_TASK_PRIORITIES = new Set(["p0", "p1", "p2"]);
 
+export interface HostTasksWriteReceiptExpectation {
+  expectedCount?: number;
+  expectDryRun?: boolean;
+}
+
+function isValidHostTaskRecord(v: unknown): boolean {
+  if (!v || typeof v !== "object" || Array.isArray(v)) return false;
+  const t = v as Record<string, unknown>;
+  return (
+    typeof t.id === "string" &&
+    t.id.trim().length > 0 &&
+    typeof t.title === "string" &&
+    typeof t.dateKey === "string" &&
+    t.dateKey.trim().length > 0 &&
+    typeof t.priority === "string" &&
+    typeof t.status === "string"
+  );
+}
+
 /** Strictly validates a `GET /v1/host/tasks` JSON receipt before rendering. */
 export function isValidHostTasksListResponse(v: unknown): v is HostTasksListResponse {
   if (!v || typeof v !== "object" || Array.isArray(v)) return false;
   const o = v as Record<string, unknown>;
-  return Array.isArray(o.tasks) && typeof o.total === "number" && Number.isFinite(o.total) && typeof o.returned === "number" && Number.isFinite(o.returned);
+  if (
+    !Array.isArray(o.tasks) ||
+    typeof o.total !== "number" ||
+    !Number.isSafeInteger(o.total) ||
+    o.total < 0 ||
+    typeof o.returned !== "number" ||
+    !Number.isSafeInteger(o.returned) ||
+    o.returned < 0 ||
+    o.returned !== o.tasks.length ||
+    o.returned > o.total
+  ) {
+    return false;
+  }
+  const seen = new Set<string>();
+  for (const item of o.tasks) {
+    if (!isValidHostTaskRecord(item)) return false;
+    const id = (item as { id: string }).id;
+    if (seen.has(id)) return false;
+    seen.add(id);
+  }
+  return true;
 }
 
-/** Strictly validates a `POST /v1/host/tasks` JSON receipt before iterating `res.tasks`. */
-export function isValidHostTasksWriteResponse(v: unknown): v is HostTasksWriteResponse {
+/**
+ * Strictly validates a `POST /v1/host/tasks` JSON receipt before trusting or iterating `res.tasks`:
+ * - Requires `ok === true`, exact `count` (and `createdCount + updatedCount === count` when present),
+ *   and `tasks` containing `count` non-null task records with distinct non-empty string `id`s.
+ * - Enforces `dryRun === true && version === 0` for dry-run preview receipts and
+ *   `dryRun !== true && version >= 1` for committed write receipts.
+ */
+export function isValidHostTasksWriteResponse(
+  v: unknown,
+  opts?: HostTasksWriteReceiptExpectation,
+): v is HostTasksWriteResponse {
   if (!v || typeof v !== "object" || Array.isArray(v)) return false;
   const o = v as Record<string, unknown>;
-  return (
-    o.ok === true &&
-    Array.isArray(o.tasks) &&
-    typeof o.count === "number" &&
-    Number.isFinite(o.count) &&
-    typeof o.version === "number" &&
-    Number.isFinite(o.version)
-  );
+  if (o.ok !== true) return false;
+  if (typeof o.count !== "number" || !Number.isSafeInteger(o.count) || o.count < 1) return false;
+  if (opts?.expectedCount !== undefined && o.count !== opts.expectedCount) return false;
+  if (typeof o.version !== "number" || !Number.isSafeInteger(o.version) || o.version < 0) return false;
+
+  const isDry = o.dryRun === true;
+  if (opts?.expectDryRun === true) {
+    if (!isDry || o.version !== 0) return false;
+  } else if (opts?.expectDryRun === false) {
+    if (isDry || o.version < 1) return false;
+  } else if (isDry ? o.version !== 0 : o.version < 1) {
+    return false;
+  }
+
+  const hasCreated = o.createdCount !== undefined;
+  const hasUpdated = o.updatedCount !== undefined;
+  if (hasCreated !== hasUpdated) return false;
+  if (hasCreated && hasUpdated) {
+    if (
+      typeof o.createdCount !== "number" ||
+      !Number.isSafeInteger(o.createdCount) ||
+      o.createdCount < 0 ||
+      typeof o.updatedCount !== "number" ||
+      !Number.isSafeInteger(o.updatedCount) ||
+      o.updatedCount < 0 ||
+      o.createdCount + o.updatedCount !== o.count
+    ) {
+      return false;
+    }
+  }
+
+  if (!Array.isArray(o.tasks) || o.tasks.length !== o.count) return false;
+  const seen = new Set<string>();
+  for (const item of o.tasks) {
+    if (!isValidHostTaskRecord(item)) return false;
+    const id = (item as { id: string }).id;
+    if (seen.has(id)) return false;
+    seen.add(id);
+  }
+  if (o.task !== undefined) {
+    if (!isValidHostTaskRecord(o.task)) return false;
+    if (o.count === 1 && (o.task as { id: string }).id !== (o.tasks[0] as { id: string }).id) return false;
+  }
+  return true;
+}
+
+/**
+ * Distinguishes a genuine older relay (which ignores `dryRun`, commits to SQLite with monotonic
+ * `version >= 1`, and never emits `dryRun`/`todayKey`/`timeZone`) from a corrupted gateway that
+ * stripped `dryRun` off a modern preview response (`version: 0` and/or `todayKey`/`timeZone` present).
+ */
+export function isLegacyHostTasksCommitFallback(v: unknown, expectedCount: number): v is HostTasksWriteResponse {
+  if (!isValidHostTasksWriteResponse(v, { expectedCount, expectDryRun: false })) return false;
+  const o = v as unknown as Record<string, unknown>;
+  return o.dryRun === undefined && o.todayKey === undefined && o.timeZone === undefined;
 }
 
 function firstDefinedKey(obj: Record<string, unknown>, keys: readonly string[]): unknown {
