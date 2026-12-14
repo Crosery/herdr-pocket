@@ -82,16 +82,23 @@ export function beginGlobalShellDrag(): void {
       clearGlobalDragIfIdle();
       clearDomSelectionSafe();
     };
-    // Preserve module fallback state across target & React bubble `drop` handlers (critical when
-    // macOS WKWebView omits custom MIME types), then clear right after dispatch completes.
-    const forceEndAfterDrop = () => {
+    // HTML spec runs a microtask checkpoint between individual listeners on trusted browser events
+    // (Chromium / WKWebView native drag-drop), so a capture-phase `queueMicrotask` would wipe
+    // `activeSpaceDrag` BEFORE the target or React `#root` bubble `onDrop` executes.
+    // Instead:
+    // 1. Bubble-phase `drop` clears synchronously AFTER target & React `#root` `onDrop` finish.
+    // 2. Capture-phase `drop` schedules a macrotask (`setTimeout(..., 0)`) guarded by `dragGeneration`
+    //    only as a post-dispatch safety net when an unrelated target stops propagation without ending drag.
+    // 3. `dragend` clears immediately on cancellation or normal drag completion.
+    const forceEndAfterDropTask = () => {
       const gen = dragGeneration;
-      queueMicrotask(() => {
+      setTimeout(() => {
         if (dragGeneration === gen) forceEnd();
-      });
+      }, 0);
     };
     window.addEventListener("dragend", forceEnd, false);
-    window.addEventListener("drop", forceEndAfterDrop, true);
+    window.addEventListener("drop", forceEnd, false);
+    window.addEventListener("drop", forceEndAfterDropTask, true);
   }
 }
 

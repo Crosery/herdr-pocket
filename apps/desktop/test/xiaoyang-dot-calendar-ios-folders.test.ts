@@ -131,13 +131,24 @@ describe("Track B Desktop: ChatGPT/Dot Stage, iOS Space Folders, Calendar Schedu
         dataTransfer: { effectAllowed: "", setData: () => {}, types: [] as string[], getData: () => "" },
       } as unknown as React.DragEvent<HTMLElement>;
       startSpaceDrag(emptyEvent, kA1, grpA.id);
-      // Simulate window capture-phase drop firing BEFORE React target onDrop
+      // Simulate trusted browser `drop` dispatch: capture listener runs, then browser flushes microtask checkpoint
+      // BEFORE target / React `#root` bubble `onDrop` executes!
       for (const fn of listeners.get("drop:capture") ?? []) fn();
-      // Synchronously inside React target/bubble onDrop, fallback MUST still be readable!
+      await new Promise((r) => queueMicrotask(() => r(undefined)));
+      await Promise.resolve();
+      // Even after microtask checkpoints flush, fallback MUST STILL be alive for target & React bubble onDrop!
       assert.equal(hasSpaceDrag(emptyEvent), true);
       assert.deepEqual(readSpaceDrag(emptyEvent), { spaceKey: kA1, fromGroupId: grpA.id });
-      // After microtask (post-dispatch), fallback cleans up automatically
+      // Bubble-phase window drop clears synchronously after target/React bubble completes
+      for (const fn of listeners.get("drop:bubble") ?? []) fn();
+      assert.equal(hasSpaceDrag(emptyEvent), false);
+
+      // Even if a target calls stopPropagation() (skipping window bubble drop), the post-dispatch macrotask cleans up!
+      startSpaceDrag(emptyEvent, kA1, grpA.id);
+      for (const fn of listeners.get("drop:capture") ?? []) fn();
       await new Promise((r) => queueMicrotask(() => r(undefined)));
+      assert.equal(hasSpaceDrag(emptyEvent), true);
+      await new Promise((r) => setTimeout(r, 0));
       assert.equal(hasSpaceDrag(emptyEvent), false);
 
       // Cancellation via dragend clears immediately
