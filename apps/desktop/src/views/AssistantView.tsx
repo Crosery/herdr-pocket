@@ -1,6 +1,7 @@
-import { useEffect, useMemo, useRef, useState, type ReactElement } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState, type ClipboardEvent, type DragEvent, type ReactElement } from "react";
 import {
   AlertTriangle,
+  ArrowUp,
   ArrowUpRight,
   Bell,
   CalendarPlus,
@@ -9,8 +10,13 @@ import {
   ChevronDown,
   ChevronRight,
   Cpu,
+  Eye,
+  FileCode2,
+  FileText,
   Flag,
+  Folder,
   Hand,
+  Image as ImageIcon,
   Mic,
   MicOff,
   Minimize2,
@@ -18,17 +24,38 @@ import {
   PauseCircle,
   Phone,
   PhoneOff,
+  Plus,
+  Search,
   Send,
   Settings,
   Sparkles,
+  Terminal,
   Trash2,
+  Upload,
   Wrench,
   X,
 } from "lucide-react";
 import type { Agent, AssistantItem, Notice } from "@herdr-pocket/protocol";
-import { EmptyState, PocketBadge, PocketButton, PocketCard, PocketIconButton, PocketModal, fs, useToast } from "../components/PocketUI";
-import { VendorIcon, XiaoyangOrb, resolveCallMascotMood } from "../components/MascotAndVendor";
+import { PocketBadge, PocketButton, PocketCard, PocketIconButton, PocketModal, fs, useToast } from "../components/PocketUI";
+import { AssistantThinkingOrb } from "../components/AssistantThinkingOrb";
+import { VendorIcon, XiaoyangOrb, mascotAssetPath, resolveCallMascotMood, type MascotMood } from "../components/MascotAndVendor";
 import { ModelBrandIcon } from "../components/ModelBrandIcon";
+import { assetUrl } from "../lib/bridge";
+import {
+  ASSISTANT_MAX_ATTACHMENTS,
+  buildAssistantMessageWithAttachments,
+  createAttachmentFromBrowserFile,
+  createAttachmentFromDroppedText,
+  createAttachmentFromOsPath,
+  createAttachmentFromWorkspaceDrag,
+  formatAttachmentSize,
+  isReferenceOnlyAttachment,
+  revokeAttachmentPreviews,
+  type AssistantAttachment,
+} from "../lib/assistantAttachments";
+import { endWorkspaceDrag, hasPaneDrag, hasPanelDrag, hasSpaceDrag, hasTabDrag, hasWorkspaceDrag, readWorkspaceDrag } from "../lib/fileDrag";
+import { collectDroppedFilesSafe, readOsDraggedPaths, snapshotDroppedDataTransfer } from "../lib/finderDrop";
+import { native } from "../lib/native";
 import {
   acquireAssistantWatch,
   assistantConfigStore,
@@ -45,6 +72,7 @@ import {
   appendAgentDriverNotice,
   assistantDriverStore,
   clearAgentDriverThread,
+  resolveEffectiveDriverAgent,
   sendViaAgentDriver,
   setAssistantDriverMode,
 } from "../lib/assistantDriver";
@@ -59,7 +87,12 @@ import { isMockServer } from "../lib/mock";
 import { liveStore, settingsStore } from "../lib/store";
 import "../styles/assistant-call.css";
 
-const SUGGESTIONS = ["谁在等我？", "大家都在忙什么？", "最近谁跑完了，结果怎么样？", "10 分钟后提醒我看一下进度"];
+const SUGGESTIONS = [
+  "嗨，先认识一下我的工作习惯？",
+  "帮我看看现在谁在等我",
+  "今天哪些活最要紧？",
+  "10 分钟后提醒我看一下进度",
+];
 
 export type CallStateView = VoiceCallState & { startedAt?: number | null };
 
@@ -160,10 +193,16 @@ export function AssistantView({
   onOpenAgent,
   initialCallExpanded = true,
   fullStage = false,
+  blockedCount = 0,
+  workingCount = 0,
+  onOpenSources,
 }: {
   onOpenAgent: (key: string) => void;
   initialCallExpanded?: boolean;
   fullStage?: boolean;
+  blockedCount?: number;
+  workingCount?: number;
+  onOpenSources?: () => void;
 }) {
   const toast = useToast();
   const relayItems = assistantStore.use((s) => s.items);
@@ -232,17 +271,169 @@ export function AssistantView({
     return out;
   }, [agentsMap, devicesMap]);
 
-  const effectiveDriverAgent = useMemo(
-    () => onlineAgents.find((a) => a.key === driverAgentKey) ?? onlineAgents[0] ?? null,
+  const { agent: effectiveDriverAgent, explicitBindingOffline } = useMemo(
+    () => resolveEffectiveDriverAgent(driverAgentKey, onlineAgents),
     [driverAgentKey, onlineAgents],
   );
 
   const [text, setText] = useState("");
+  const [attachments, setAttachments] = useState<AssistantAttachment[]>([]);
+  const [dragOver, setDragOver] = useState(false);
   const [sending, setSending] = useState(false);
   const [confirmClear, setConfirmClear] = useState(false);
   const [showReminders, setShowReminders] = useState(false);
   const [callExpanded, setCallExpanded] = useState(initialCallExpanded);
   const listRef = useRef<HTMLDivElement>(null);
+  const fileInputRef = useRef<HTMLInputElement>(null);
+  const dragDepthRef = useRef(0);
+  const attachmentsRef = useRef<AssistantAttachment[]>([]);
+  attachmentsRef.current = attachments;
+  const mascotHeroRef = useRef<HTMLButtonElement>(null);
+
+  useEffect(() => {
+    return () => {
+      revokeAttachmentPreviews(attachmentsRef.current);
+    };
+  }, []);
+
+  const addAttachments = useCallback(
+    (incoming: AssistantAttachment[]) => {
+      if (incoming.length === 0) return;
+      setAttachments((prev) => {
+        const room = Math.max(0, ASSISTANT_MAX_ATTACHMENTS - prev.length);
+        if (room === 0) {
+          revokeAttachmentPreviews(incoming);
+          toast(`单次最多附带 ${ASSISTANT_MAX_ATTACHMENTS} 个项目`, true);
+          return prev;
+        }
+        const accepted = incoming.slice(0, room);
+        const overflow = incoming.slice(room);
+        if (overflow.length > 0) {
+          revokeAttachmentPreviews(overflow);
+          toast(`已加入前 ${accepted.length} 项（单次上限 ${ASSISTANT_MAX_ATTACHMENTS} 项）`);
+        }
+        return [...prev, ...accepted];
+      });
+    },
+    [toast],
+  );
+
+  const removeAttachment = useCallback((id: string) => {
+    setAttachments((prev) => {
+      const hit = prev.find((x) => x.id === id);
+      if (hit) revokeAttachmentPreviews([hit]);
+      return prev.filter((x) => x.id !== id);
+    });
+  }, []);
+
+  const attachBrowserFiles = useCallback(
+    async (files: File[]) => {
+      if (files.length === 0) return;
+      const built = await Promise.all(files.slice(0, ASSISTANT_MAX_ATTACHMENTS).map(createAttachmentFromBrowserFile));
+      addAttachments(built);
+    },
+    [addAttachments],
+  );
+
+  const isIgnoredInternalDrag = (e: DragEvent<HTMLDivElement>): boolean =>
+    hasTabDrag(e) || hasPanelDrag(e) || hasPaneDrag(e) || hasSpaceDrag(e);
+
+  const hasAcceptedDropType = (e: DragEvent<HTMLDivElement>): boolean => {
+    if (hasWorkspaceDrag(e)) return true;
+    const types = Array.from(e.dataTransfer?.types ?? []);
+    return types.includes("Files") || types.includes("text/uri-list") || types.includes("text/plain");
+  };
+
+  const onDragEnter = (e: DragEvent<HTMLDivElement>) => {
+    if (isIgnoredInternalDrag(e) || !hasAcceptedDropType(e)) return;
+    e.preventDefault();
+    dragDepthRef.current += 1;
+    setDragOver(true);
+  };
+
+  const onDragOver = (e: DragEvent<HTMLDivElement>) => {
+    if (isIgnoredInternalDrag(e) || !hasAcceptedDropType(e)) return;
+    e.preventDefault();
+    e.dataTransfer.dropEffect = "copy";
+  };
+
+  const onDragLeave = (e: DragEvent<HTMLDivElement>) => {
+    if (isIgnoredInternalDrag(e)) return;
+    dragDepthRef.current = Math.max(0, dragDepthRef.current - 1);
+    if (dragDepthRef.current === 0) setDragOver(false);
+  };
+
+  const onDrop = (e: DragEvent<HTMLDivElement>) => {
+    if (isIgnoredInternalDrag(e)) return;
+    dragDepthRef.current = 0;
+    setDragOver(false);
+
+    const wsItem = readWorkspaceDrag(e);
+    if (wsItem) {
+      e.preventDefault();
+      e.stopPropagation();
+      endWorkspaceDrag();
+      addAttachments([createAttachmentFromWorkspaceDrag(wsItem)]);
+      return;
+    }
+
+    const snap = snapshotDroppedDataTransfer(e.dataTransfer);
+    const droppedText = e.dataTransfer?.getData("text/uri-list") || e.dataTransfer?.getData("text/plain") || "";
+    const hasFilesPayload =
+      snap.entries.length > 0 ||
+      snap.files.length > 0 ||
+      Boolean(e.dataTransfer?.types?.includes("Files"));
+
+    if (!hasFilesPayload) {
+      const snip = createAttachmentFromDroppedText(droppedText);
+      if (snip) {
+        e.preventDefault();
+        e.stopPropagation();
+        addAttachments([snip]);
+      }
+      return;
+    }
+
+    e.preventDefault();
+    e.stopPropagation();
+    void (async () => {
+      if (native.available()) {
+        const osItems = await readOsDraggedPaths();
+        if (osItems.length > 0) {
+          const built = osItems
+            .slice(0, ASSISTANT_MAX_ATTACHMENTS)
+            .map((it) => createAttachmentFromOsPath(it.path, it.isDir));
+          addAttachments(built);
+          return;
+        }
+      }
+      const collected = await collectDroppedFilesSafe(snap, { maxFiles: ASSISTANT_MAX_ATTACHMENTS });
+      if (collected.files.length > 0) {
+        await attachBrowserFiles(collected.files);
+      } else if (collected.skippedDirs.length > 0) {
+        const dirs = collected.skippedDirs
+          .slice(0, ASSISTANT_MAX_ATTACHMENTS)
+          .map((d) => createAttachmentFromOsPath(d, true));
+        addAttachments(dirs);
+      }
+    })();
+  };
+
+  const onComposerPaste = (e: ClipboardEvent<HTMLTextAreaElement>) => {
+    const dt = e.clipboardData;
+    if (!dt) return;
+    const files: File[] = [];
+    for (const item of Array.from(dt.items ?? [])) {
+      if (item.kind === "file") {
+        const f = item.getAsFile();
+        if (f) files.push(f);
+      }
+    }
+    if (files.length > 0) {
+      e.preventDefault();
+      void attachBrowserFiles(files);
+    }
+  };
 
   useEffect(() => acquireAssistantWatch(), []);
 
@@ -282,7 +473,9 @@ export function AssistantView({
   const clearComposerRef = useRef<() => void>(() => {});
 
   const send = async (raw: string) => {
-    const t = raw.trim();
+    const activeAttachments = attachmentsRef.current;
+    const composed = buildAssistantMessageWithAttachments(raw, activeAttachments);
+    const t = composed.trim();
     const now = Date.now();
     if (!t || sendLockRef.current) return;
     if (lastSendRef.current && lastSendRef.current.text === t && now - lastSendRef.current.at < 500) return;
@@ -306,18 +499,27 @@ export function AssistantView({
         toast(`已添加任务：${created.title}`);
         if (driverMode === "agent") {
           appendAgentDriverNotice(
-            `好啦，已经帮你把「${created.title}」记到 ${created.dateKey.slice(5)} 的任务列表里了，点开任务页可以查看详情或通过 HRP 派发给对应 Agent。`,
+            `好啦，已经帮你把「${created.title}」记到 ${created.dateKey.slice(5)} 的任务里了，点开任务页就能看或者直接派给对应 Agent。`,
             ["解析任务指令", `写入任务 · ${created.dateKey}`],
           );
           setText("");
           clearComposerRef.current();
+          if (activeAttachments.length > 0) {
+            revokeAttachmentPreviews(activeAttachments);
+            setAttachments([]);
+          }
           return;
         }
       }
 
       if (driverMode === "agent") {
         if (!effectiveDriverAgent) {
-          toast("当前没有可绑定的在线 Agent，请先启动一个 Agent 或切回模型驱动", true);
+          toast(
+            explicitBindingOffline
+              ? "已绑定的 Agent 会话当前不在线，已保留草稿；请重新选择在线 Agent 或切回模型驱动"
+              : "当前没有可绑定的在线 Agent，请先启动一个 Agent 或切回模型驱动",
+            true,
+          );
           return;
         }
         await sendViaAgentDriver(t, effectiveDriverAgent);
@@ -326,6 +528,10 @@ export function AssistantView({
       }
       setText("");
       clearComposerRef.current();
+      if (activeAttachments.length > 0) {
+        revokeAttachmentPreviews(activeAttachments);
+        setAttachments([]);
+      }
     } catch (e) {
       toast((e as Error).message, true);
     } finally {
@@ -346,8 +552,32 @@ export function AssistantView({
     }
   };
 
+  const assistantName = assistantCfg?.name || "小羊";
+  const isEmptyWelcome = loaded && items.length === 0 && !busy;
+  const heroMood: MascotMood = busy
+    ? "working"
+    : blockedCount > 0
+      ? "waiting"
+      : "hello";
+  const welcomeGreetingBubble =
+    blockedCount > 0
+      ? `有 ${blockedCount} 个在等你点头呢`
+      : workingCount > 0
+        ? `正盯着 ${workingCount} 个在跑的活`
+        : "嗨！";
+  const bounceHeroMascot = () => {
+    mascotHeroRef.current?.animate?.(
+      [
+        { transform: "translateY(0) scale(1)" },
+        { transform: "translateY(-6px) scale(1.06) rotate(-3deg)" },
+        { transform: "translateY(2px) scale(0.96) rotate(2deg)" },
+        { transform: "translateY(0) scale(1) rotate(0deg)" },
+      ],
+      { duration: 460, easing: "cubic-bezier(0.34, 1.56, 0.64, 1)" },
+    );
+  };
   const headerSub = busy
-    ? busyLabel || (driverMode === "agent" ? "Agent 驱动执行中…" : "正在查看并整理…")
+    ? busyLabel || (driverMode === "agent" ? "Agent 驱动执行中…" : "正在帮你看一眼…")
     : driverMode === "agent"
       ? effectiveDriverAgent
         ? `由 ${effectiveDriverAgent.title || effectiveDriverAgent.localId} 驱动`
@@ -357,59 +587,142 @@ export function AssistantView({
         : "盯着所有电脑";
   const showCallBtn = (voice || isMockServer(server)) && !inCall;
   const hasHeaderActions = reminders.length > 0 || showCallBtn || items.length > 0;
+  const canSendNow = composer.hasText || attachments.length > 0;
 
   return (
-    <div className={fullStage ? "assistant-pane-root is-full-stage" : "assistant-pane-root"} data-chatui-parity="1">
-      {/* Calm ChatUI-aligned Header */}
-      <div className="assistant-pane-header">
-        <div className="assistant-pane-meta">
-          <div className="row" style={{ gap: 8, alignItems: "center" }}>
-            <h2 className="cute-font assistant-pane-title">{assistantCfg?.name || "小羊"}</h2>
-            {driverMode === "agent" && effectiveDriverAgent ? (
-              <button
-                type="button"
-                className="asst-header-agent-link"
-                title="点击跳转到当前驱动 Agent 会话"
-                onClick={() => onOpenAgent(effectiveDriverAgent.key)}
-              >
-                <VendorIcon harness={effectiveDriverAgent.harness || "agent"} isShell={false} size={12} />
-                <span className="truncate">{effectiveDriverAgent.title || effectiveDriverAgent.localId}</span>
-                <ArrowUpRight size={11} />
-              </button>
-            ) : null}
-          </div>
-          <div className="faint assistant-pane-sub" title={headerSub}>
-            {headerSub}
+    <div
+      className={`${fullStage ? "assistant-pane-root is-full-stage is-dot-stage" : "assistant-pane-root"}${dragOver ? " is-drag-over" : ""}`}
+      data-chatui-parity="1"
+      onDragEnter={onDragEnter}
+      onDragOver={onDragOver}
+      onDragLeave={onDragLeave}
+      onDrop={onDrop}
+    >
+      {/* Hidden native file picker triggered via `+` button */}
+      <input
+        ref={fileInputRef}
+        type="file"
+        multiple
+        style={{ display: "none" }}
+        onChange={(e) => {
+          const picked = Array.from(e.target.files ?? []);
+          if (picked.length > 0) void attachBrowserFiles(picked);
+          e.target.value = "";
+        }}
+      />
+
+      {/* Full-stage frosted drag-drop veil */}
+      {dragOver ? (
+        <div className="asst-drop-veil" data-testid="assistant-drop-veil" aria-live="polite">
+          <div className="asst-drop-card">
+            <span className="asst-drop-ic">
+              <Upload size={20} />
+            </span>
+            <strong>松手发给{assistantName}</strong>
+            <span>支持拖入文件、图片、文件夹、工作区代码或文本片段</span>
           </div>
         </div>
-        {hasHeaderActions ? (
-          <div className="assistant-pane-actions">
-            {reminders.length > 0 ? (
-              <PocketButton size="sm" variant="soft" onClick={() => setShowReminders(true)}>
-                <Bell size={13} />
-                <span>提醒 {reminders.length}</span>
-              </PocketButton>
-            ) : null}
-            {showCallBtn ? (
-              <PocketButton size="sm" variant="soft" onClick={() => void startCall()}>
-                <Phone size={13} />
-                <span>语音通话</span>
-              </PocketButton>
-            ) : null}
-            {items.length > 0 ? (
-              <PocketIconButton tooltip="清空对话" size="sm" onClick={() => setConfirmClear(true)}>
-                <Trash2 size={14} />
-              </PocketIconButton>
-            ) : null}
+      ) : null}
+
+      {/* Header: ChatGPT Dot-style Centered Top Floating Mascot when active in fullStage; compact header in side panel */}
+      {fullStage ? (
+        !isEmptyWelcome ? (
+          <div className="asst-dot-top-bar" data-testid="assistant-dot-top-hero">
+            <div className="asst-dot-top-spacer" aria-hidden="true" />
+            <button
+              ref={mascotHeroRef}
+              type="button"
+              className={`asst-dot-mascot-anchor${busy ? " is-thinking" : ""}`}
+              onClick={bounceHeroMascot}
+              title={`点一下和${assistantName}打招呼`}
+            >
+              <span className="asst-dot-mascot-halo" aria-hidden="true" />
+              <img
+                src={assetUrl(mascotAssetPath(heroMood))}
+                alt={assistantName}
+                className="asst-dot-mascot-img"
+                width={46}
+                height={46}
+              />
+              <span className="asst-dot-name-pill">
+                <span>{assistantName}</span>
+                {driverMode === "agent" && effectiveDriverAgent ? (
+                  <span className="asst-dot-driver-chip truncate">
+                    {effectiveDriverAgent.title || effectiveDriverAgent.localId}
+                  </span>
+                ) : null}
+              </span>
+            </button>
+            <div className="asst-dot-top-actions">
+              {reminders.length > 0 ? (
+                <PocketIconButton size="sm" tooltip={`提醒（${reminders.length}）`} onClick={() => setShowReminders(true)}>
+                  <Bell size={14} />
+                </PocketIconButton>
+              ) : null}
+              {showCallBtn ? (
+                <PocketIconButton size="sm" tooltip="语音通话" onClick={() => void startCall()}>
+                  <Phone size={14} />
+                </PocketIconButton>
+              ) : null}
+              {items.length > 0 ? (
+                <PocketIconButton tooltip="开始新对话" size="sm" onClick={() => setConfirmClear(true)}>
+                  <Trash2 size={14} />
+                </PocketIconButton>
+              ) : null}
+            </div>
           </div>
-        ) : null}
-      </div>
+        ) : null
+      ) : (
+        <div className="assistant-pane-header">
+          <div className="assistant-pane-meta">
+            <div className="row" style={{ gap: 8, alignItems: "center" }}>
+              <h2 className="cute-font assistant-pane-title">{assistantName}</h2>
+              {driverMode === "agent" && effectiveDriverAgent ? (
+                <button
+                  type="button"
+                  className="asst-header-agent-link"
+                  title="点击跳转到当前驱动 Agent 会话"
+                  onClick={() => onOpenAgent(effectiveDriverAgent.key)}
+                >
+                  <VendorIcon harness={effectiveDriverAgent.harness || "agent"} isShell={false} size={12} />
+                  <span className="truncate">{effectiveDriverAgent.title || effectiveDriverAgent.localId}</span>
+                  <ArrowUpRight size={11} />
+                </button>
+              ) : null}
+            </div>
+            <div className="faint assistant-pane-sub" title={headerSub}>
+              {headerSub}
+            </div>
+          </div>
+          {hasHeaderActions ? (
+            <div className="assistant-pane-actions">
+              {reminders.length > 0 ? (
+                <PocketButton size="sm" variant="soft" onClick={() => setShowReminders(true)}>
+                  <Bell size={13} />
+                  <span>提醒 {reminders.length}</span>
+                </PocketButton>
+              ) : null}
+              {showCallBtn ? (
+                <PocketButton size="sm" variant="soft" onClick={() => void startCall()}>
+                  <Phone size={13} />
+                  <span>语音通话</span>
+                </PocketButton>
+              ) : null}
+              {items.length > 0 ? (
+                <PocketIconButton tooltip="清空对话" size="sm" onClick={() => setConfirmClear(true)}>
+                  <Trash2 size={14} />
+                </PocketIconButton>
+              ) : null}
+            </div>
+          ) : null}
+        </div>
+      )}
 
       {loaded && !ready && driverMode === "model" && !isMockServer(server) ? (
         <div className="assistant-pane-notice">
           <PocketCard soft>
             <div className="between wrap" style={{ gap: 8 }}>
-              <div className="faint">尚未配置云端文字模型，可在设置中添加服务商，或在下方输入框切换为本地 Agent 驱动。</div>
+              <div className="faint">尚未配置云端文字模型，可在设置中添加服务商，或在下方切换为本地 Agent Harness 驱动。</div>
               <PocketButton size="sm" variant="soft" onClick={() => openSettingsFrame("assistant")}>
                 <Settings size={12.5} />
                 <span>配置模型</span>
@@ -419,24 +732,55 @@ export function AssistantView({
         </div>
       ) : null}
 
-      {/* Thread (ChatUI reading rhythm) */}
-      <div ref={listRef} className="chat-scroll asst-chat-scroll">
-        <div className="asst-chat-column">
-          {loaded && items.length === 0 && !busy ? (
-            <EmptyState
-              mood="hello"
-              title={`我是${assistantCfg?.name || "小羊"}`}
-              body={`直接像普通聊天一样问我所有电脑上的进展、派发跨会话任务，或输入「/task 某件事」快速记入任务${voice ? "；点右侧电话也能直接语音聊" : ""}。`}
-              action={
-                <div className="row wrap" style={{ justifyContent: "center", marginTop: 8 }}>
-                  {SUGGESTIONS.map((s) => (
-                    <PocketButton key={s} size="sm" variant="ghost" onClick={() => void send(s)}>
-                      {s}
-                    </PocketButton>
-                  ))}
-                </div>
-              }
-            />
+      {/* Thread (ChatGPT Dot centered rhythm) */}
+      <div ref={listRef} className={`chat-scroll asst-chat-scroll${isEmptyWelcome ? " is-welcome" : ""}`}>
+        <div className={`asst-chat-column${isEmptyWelcome ? " is-welcome" : ""}`}>
+          {isEmptyWelcome ? (
+            <div className="asst-dot-welcome" data-testid="assistant-dot-welcome">
+              <div className="asst-dot-welcome-mascot-wrap">
+                <span className="asst-dot-speech-bubble">{welcomeGreetingBubble}</span>
+                <button
+                  ref={mascotHeroRef}
+                  type="button"
+                  className="asst-dot-welcome-mascot"
+                  onClick={bounceHeroMascot}
+                  title={`点一下和${assistantName}打招呼`}
+                >
+                  <span className="asst-dot-welcome-aura" aria-hidden="true" />
+                  <img
+                    src={assetUrl(mascotAssetPath(heroMood))}
+                    alt={assistantName}
+                    width={96}
+                    height={96}
+                  />
+                </button>
+              </div>
+              <h1 className="asst-dot-welcome-title">认识一下你的{assistantName}</h1>
+              <p className="asst-dot-welcome-sub">
+                全天候在线的私人助理，慢慢熟悉你的习惯、替你盯着每台电脑上的进度；随时直接聊，或拖进文件、图片和片段。
+              </p>
+              <div className="asst-dot-suggestions">
+                {SUGGESTIONS.map((s) => (
+                  <button
+                    key={s}
+                    type="button"
+                    className="asst-dot-suggestion-pill"
+                    onClick={() => void send(s)}
+                  >
+                    <span>{s}</span>
+                  </button>
+                ))}
+                {onOpenSources && blockedCount > 0 ? (
+                  <button
+                    type="button"
+                    className="asst-dot-suggestion-pill is-highlight"
+                    onClick={onOpenSources}
+                  >
+                    <span>查看 {blockedCount} 个待确认 Agent</span>
+                  </button>
+                ) : null}
+              </div>
+            </div>
           ) : (
             items.map((item) => (
               <AssistantBubble
@@ -452,11 +796,8 @@ export function AssistantView({
             ))
           )}
           {busy ? (
-            <div className="bubble-row assistant">
-              <div className="bubble assistant row" style={{ gap: 8 }}>
-                <span className="status-dot breathe" style={{ color: "var(--accent-text)" }} />
-                <span className="muted">{busyLabel || "小羊正在查看并整理…"}</span>
-              </div>
+            <div className="bubble-row assistant is-thinking-row">
+              <AssistantThinkingOrb label={busyLabel || (driverMode === "agent" ? "正在转交并盯紧进度…" : "正在想…")} />
             </div>
           ) : null}
         </div>
@@ -472,34 +813,109 @@ export function AssistantView({
         />
       ) : null}
 
-      {/* ChatUI-identical Composer with integrated Model / Agent Driver Picker */}
+      {/* ChatGPT-style floating rounded pill composer with full drag-and-drop & attachment chips */}
       <div className="asst-composer-wrap">
-        <div className="composer-card">
+        <div className="composer-card is-dot-pill">
+          {attachments.length > 0 ? (
+            <div className="asst-att-strip" data-testid="assistant-attachments-strip">
+              {attachments.map((att) => {
+                const refOnly = isReferenceOnlyAttachment(att);
+                const subText = [
+                  att.size ? formatAttachmentSize(att.size) : "",
+                  refOnly ? "仅本地预览/文件名参考" : "",
+                ]
+                  .filter(Boolean)
+                  .join(" · ");
+                return (
+                <div
+                  key={att.id}
+                  className="asst-att-chip"
+                  data-reference-only={refOnly ? "1" : "0"}
+                  title={
+                    att.path ||
+                    (refOnly
+                      ? `${att.name}（仅本地预览与文件名参考，当前文本通道不会上传像素/二进制内容）`
+                      : att.name)
+                  }
+                >
+                  {att.kind === "image" && att.previewUrl ? (
+                    <img src={att.previewUrl} alt={att.name} className="asst-att-thumb" />
+                  ) : (
+                    <span className="asst-att-ic" aria-hidden="true">
+                      {att.kind === "dir" ? (
+                        <Folder size={13} />
+                      ) : att.kind === "image" ? (
+                        <ImageIcon size={13} />
+                      ) : att.kind === "text-file" ? (
+                        <FileCode2 size={13} />
+                      ) : (
+                        <FileText size={13} />
+                      )}
+                    </span>
+                  )}
+                  <span className="asst-att-meta">
+                    <strong className="truncate">{att.name}</strong>
+                    {subText ? <small className="mono truncate">{subText}</small> : null}
+                  </span>
+                  <button
+                    type="button"
+                    className="asst-att-remove"
+                    aria-label={`移除 ${att.name}`}
+                    onClick={() => removeAttachment(att.id)}
+                  >
+                    <X size={11} />
+                  </button>
+                </div>
+                );
+              })}
+            </div>
+          ) : null}
+
           <div className="composer-input-wrap">
             <textarea
               {...composer.textareaProps}
-              placeholder={`给${assistantCfg?.name || "小羊"}发消息，或输入 /task 快速记录任务…`}
+              onPaste={onComposerPaste}
+              placeholder={`给${assistantName}发消息，或直接拖进文件、图片、片段…`}
             />
           </div>
           <div className="composer-foot">
             <div className="composer-tools">
+              <button
+                type="button"
+                className="asst-attach-btn"
+                data-testid="assistant-attach-btn"
+                title="添加文件或图片（也可直接拖进窗口或粘贴）"
+                aria-label="添加附件"
+                onClick={() => fileInputRef.current?.click()}
+              >
+                <Plus size={14} />
+              </button>
               <div className="asst-driver-picker-wrap" ref={driverMenuRef}>
                 <button
                   type="button"
                   className={`composer-model-btn asst-driver-trigger${driverMenuOpen ? " open" : ""}`}
                   data-testid="assistant-driver-switcher"
+                  data-binding-offline={driverMode === "agent" && explicitBindingOffline ? "1" : "0"}
                   aria-haspopup="menu"
                   aria-expanded={driverMenuOpen}
-                  title="切换驱动方式：云端文字模型或本地 Agent"
+                  title={
+                    driverMode === "agent" && explicitBindingOffline
+                      ? "已绑定的 Agent 当前离线，请点击重新选择或切回云端模型"
+                      : "切换驱动方式：云端文字模型或本地 Agent"
+                  }
                   onClick={() => setDriverMenuOpen((v) => !v)}
                 >
                   {driverMode === "agent" ? (
                     <>
                       <VendorIcon harness={effectiveDriverAgent?.harness || "agent"} isShell={false} size={13} />
                       <span className="composer-model-label truncate">
-                        {effectiveDriverAgent ? (effectiveDriverAgent.title || effectiveDriverAgent.localId) : "选择 Agent"}
+                        {effectiveDriverAgent
+                          ? (effectiveDriverAgent.title || effectiveDriverAgent.localId)
+                          : explicitBindingOffline
+                            ? "绑定会话已离线"
+                            : "选择 Agent"}
                       </span>
-                      <span className="asst-driver-kind-tag">Agent</span>
+                      <span className="asst-driver-kind-tag">{explicitBindingOffline ? "离线" : "Agent"}</span>
                     </>
                   ) : (
                     <>
@@ -611,13 +1027,19 @@ export function AssistantView({
               </button>
             </div>
             <div className="composer-actions">
-              {!composer.hasText && (voice || isMockServer(server)) && !inCall ? (
-                <PocketIconButton active className="composer-send" tooltip="语音通话" onClick={() => void startCall()}>
+              {!canSendNow && (voice || isMockServer(server)) && !inCall ? (
+                <PocketIconButton active className="composer-send is-dot-action" tooltip="语音通话" onClick={() => void startCall()}>
                   <Phone size={15} />
                 </PocketIconButton>
               ) : (
-                <PocketButton size="sm" className="composer-send" disabled={!composer.hasText || sending} aria-label="发送" onClick={() => void send(composer.readValue())}>
-                  <Send size={14} />
+                <PocketButton
+                  size="sm"
+                  className="composer-send is-dot-action"
+                  disabled={!canSendNow || sending}
+                  aria-label="发送"
+                  onClick={() => void send(composer.readValue())}
+                >
+                  <ArrowUp size={15} />
                 </PocketButton>
               )}
             </div>
@@ -680,29 +1102,46 @@ export function AssistantView({
   );
 }
 
+function stepSemanticIcon(step: string): ReactElement {
+  if (/搜|检索|查会话|查日志/.test(step)) return <Search size={11.5} aria-hidden="true" />;
+  if (/读|看|翻/.test(step)) return <Eye size={11.5} aria-hidden="true" />;
+  if (/发|投递|传话|通知/.test(step)) return <Send size={11.5} aria-hidden="true" />;
+  if (/任务|提醒/.test(step)) return <CalendarPlus size={11.5} aria-hidden="true" />;
+  if (/记下|记忆|偏好/.test(step)) return <Sparkles size={11.5} aria-hidden="true" />;
+  if (/终端|执行|运行|绑定|连接/.test(step)) return <Terminal size={11.5} aria-hidden="true" />;
+  return <Wrench size={11.5} aria-hidden="true" />;
+}
+
 function AssistantExecChain({ steps }: { steps: readonly string[] }) {
   const [open, setOpen] = useState(false);
   if (!steps.length) return null;
   const preview = steps.slice(0, 2).join(" · ");
   return (
-    <div className={`asst-exec-chain${open ? " is-open" : ""}`} data-testid="assistant-exec-chain">
+    <div className={`asst-exec-chain is-timeline${open ? " is-open" : ""}`} data-testid="assistant-exec-chain">
       <button
         type="button"
         className="asst-exec-head"
         aria-expanded={open}
         onClick={() => setOpen((v) => !v)}
       >
-        <Wrench size={11.5} aria-hidden="true" />
-        <span className="asst-exec-title">已执行 {steps.length} 步</span>
+        <span className="asst-exec-lead-ic" aria-hidden="true">
+          <Sparkles size={11.5} />
+        </span>
+        <span className="asst-exec-title">已查阅 {steps.length} 步</span>
         <span className="asst-exec-preview truncate">{preview}</span>
-        {open ? <ChevronDown size={12} aria-hidden="true" /> : <ChevronRight size={12} aria-hidden="true" />}
+        <span className={`asst-exec-chev${open ? " is-open" : ""}`} aria-hidden="true">
+          <ChevronRight size={12} />
+        </span>
       </button>
       {open ? (
         <div className="asst-exec-steps">
           {steps.map((s, i) => (
             <div key={i} className="asst-exec-step">
-              <span className="asst-exec-dot" aria-hidden="true" />
-              <span>{s}</span>
+              <span className="asst-exec-rail" aria-hidden="true">
+                <span className="asst-exec-node">{stepSemanticIcon(s)}</span>
+                {i < steps.length - 1 ? <span className="asst-exec-line" /> : null}
+              </span>
+              <span className="asst-exec-text">{s}</span>
             </div>
           ))}
         </div>

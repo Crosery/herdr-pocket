@@ -18,19 +18,32 @@ export interface PaneDragItem {
   paneId: string;
 }
 
+export interface SpaceDragItem {
+  spaceKey: string;
+  fromGroupId: string | null;
+}
+
 export const WORKSPACE_FILE_MIME = "application/x-herdr-pocket-file";
 export const TAB_DRAG_MIME = "application/x-herdr-pocket-tab";
 export const PANEL_DRAG_MIME = "application/x-herdr-pocket-panel";
 export const PANE_DRAG_MIME = "application/x-herdr-pocket-pane";
+export const SPACE_DRAG_MIME = "application/x-herdr-pocket-space-key";
 
 let activeWorkspaceDrag: WorkspaceDragItem | null = null;
 let activeTabDragId: string | null = null;
 let activePanelDrag: PanelDragItem | null = null;
 let activePaneDrag: PaneDragItem | null = null;
+let activeSpaceDrag: SpaceDragItem | null = null;
+const spaceDragListeners = new Set<() => void>();
 let globalDragBound = false;
+let dragGeneration = 0;
+
+function emitSpaceDrag(): void {
+  for (const fn of [...spaceDragListeners]) fn();
+}
 
 function hasAnyActiveDrag(): boolean {
-  return Boolean(activeWorkspaceDrag || activeTabDragId || activePanelDrag || activePaneDrag);
+  return Boolean(activeWorkspaceDrag || activeTabDragId || activePanelDrag || activePaneDrag || activeSpaceDrag);
 }
 
 function clearDomSelectionSafe(): void {
@@ -50,6 +63,7 @@ function clearGlobalDragIfIdle(): void {
 }
 
 export function beginGlobalShellDrag(): void {
+  dragGeneration += 1;
   clearDomSelectionSafe();
   if (typeof document !== "undefined") {
     document.documentElement.dataset.shellDragging = "true";
@@ -61,11 +75,30 @@ export function beginGlobalShellDrag(): void {
       activeTabDragId = null;
       activePanelDrag = null;
       activePaneDrag = null;
+      if (activeSpaceDrag !== null) {
+        activeSpaceDrag = null;
+        emitSpaceDrag();
+      }
       clearGlobalDragIfIdle();
       clearDomSelectionSafe();
     };
-    window.addEventListener("dragend", forceEnd, true);
-    window.addEventListener("drop", forceEnd, true);
+    // HTML spec runs a microtask checkpoint between individual listeners on trusted browser events
+    // (Chromium / WKWebView native drag-drop), so a capture-phase `queueMicrotask` would wipe
+    // `activeSpaceDrag` BEFORE the target or React `#root` bubble `onDrop` executes.
+    // Instead:
+    // 1. Bubble-phase `drop` clears synchronously AFTER target & React `#root` `onDrop` finish.
+    // 2. Capture-phase `drop` schedules a macrotask (`setTimeout(..., 0)`) guarded by `dragGeneration`
+    //    only as a post-dispatch safety net when an unrelated target stops propagation without ending drag.
+    // 3. `dragend` clears immediately on cancellation or normal drag completion.
+    const forceEndAfterDropTask = () => {
+      const gen = dragGeneration;
+      setTimeout(() => {
+        if (dragGeneration === gen) forceEnd();
+      }, 0);
+    };
+    window.addEventListener("dragend", forceEnd, false);
+    window.addEventListener("drop", forceEnd, false);
+    window.addEventListener("drop", forceEndAfterDropTask, true);
   }
 }
 
@@ -227,4 +260,62 @@ export function readPaneDrag(e: DragEvent<HTMLElement>): PaneDragItem | null {
     // fall back to module singleton
   }
   return activePaneDrag;
+}
+
+export function getActiveSpaceDrag(): SpaceDragItem | null {
+  return activeSpaceDrag;
+}
+
+export function subscribeSpaceDrag(fn: () => void): () => void {
+  spaceDragListeners.add(fn);
+  return () => {
+    spaceDragListeners.delete(fn);
+  };
+}
+
+export function startSpaceDrag(e: DragEvent<HTMLElement>, spaceKey: string, fromGroupId: string | null): void {
+  activeSpaceDrag = { spaceKey, fromGroupId };
+  beginGlobalShellDrag();
+  emitSpaceDrag();
+  try {
+    e.dataTransfer.effectAllowed = "move";
+    e.dataTransfer.setData(SPACE_DRAG_MIME, JSON.stringify({ spaceKey, fromGroupId }));
+    e.dataTransfer.setData("text/plain", spaceKey);
+  } catch {
+    // WebKit fallback via module singleton
+  }
+}
+
+export function endSpaceDrag(): void {
+  if (activeSpaceDrag !== null) {
+    activeSpaceDrag = null;
+    emitSpaceDrag();
+  }
+  endGlobalShellDrag();
+}
+
+export function hasSpaceDrag(e: DragEvent<HTMLElement>): boolean {
+  if (activeSpaceDrag) return true;
+  const types = e.dataTransfer?.types;
+  return Boolean(types && Array.from(types).includes(SPACE_DRAG_MIME));
+}
+
+export function readSpaceDrag(e: DragEvent<HTMLElement>): SpaceDragItem | null {
+  if (activeSpaceDrag) return activeSpaceDrag;
+  try {
+    const raw = e.dataTransfer?.getData(SPACE_DRAG_MIME);
+    if (raw) {
+      if (raw.startsWith("{")) {
+        const parsed = JSON.parse(raw) as Partial<SpaceDragItem>;
+        if (typeof parsed.spaceKey === "string" && parsed.spaceKey) {
+          return { spaceKey: parsed.spaceKey, fromGroupId: parsed.fromGroupId ?? null };
+        }
+      } else {
+        return { spaceKey: raw, fromGroupId: null };
+      }
+    }
+  } catch {
+    // fall back to module singleton
+  }
+  return activeSpaceDrag;
 }

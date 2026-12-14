@@ -1087,6 +1087,7 @@ export function setSelectedSpace(
       selectedSpace,
       activeBySpace,
       active: nextActive,
+      ...(opts?.trigger !== "auto" ? { workbenchMode: "work" as WorkbenchMode } : {}),
       ...panelPatch,
     };
   });

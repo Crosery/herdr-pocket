@@ -7149,3 +7149,422 @@ html[data-app-focused="false"] .v3-toolbox-item,
   padding: 2px 4px 4px 8px;
   border-top: 1px solid color-mix(in srgb, var(--divider) 65%, transparent);
 }
+
+/* ── ChatGPT / Dot Unified Top Primary Nav + Silky Stage Transitions ── */
+.v3-primary-nav {
+  flex: none;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  padding: 4px 8px 6px;
+  border-bottom: 1px solid color-mix(in srgb, var(--v3-border) 70%, transparent);
+}
+
+.v3.collapsed .v3-primary-nav {
+  padding: 4px 5px 6px;
+  align-items: center;
+}
+
+.v3-primary-row {
+  appearance: none;
+  border: 1px solid transparent;
+  background: transparent;
+  color: var(--v3-fg);
+  height: 32px;
+  padding: 0 9px;
+  border-radius: 9px;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  font-size: calc(13px * var(--ts, 1));
+  font-weight: 560;
+  text-align: left;
+  cursor: pointer;
+  transition: background 0.14s ease, color 0.14s ease, border-color 0.14s ease, transform 0.12s ease;
+}
+
+.v3.collapsed .v3-primary-row {
+  width: 34px;
+  height: 32px;
+  padding: 0;
+  justify-content: center;
+}
+
+.v3-primary-row:hover {
+  background: var(--v3-hover);
+}
+
+.v3-primary-row.is-active {
+  background: var(--v3-selected);
+  color: var(--ink);
+  font-weight: 650;
+}
+
+.v3-primary-row.is-assistant.is-active {
+  background: color-mix(in srgb, var(--accent-soft) 72%, var(--surface));
+  border-color: color-mix(in srgb, var(--line-pink) 65%, transparent);
+  color: var(--ink);
+}
+
+.v3-primary-mascot {
+  width: 20px;
+  height: 20px;
+  border-radius: 50%;
+  overflow: hidden;
+  display: inline-grid;
+  place-items: center;
+  background: var(--accent-soft);
+  border: 1px solid color-mix(in srgb, var(--line-pink) 55%, transparent);
+  flex: none;
+}
+
+.v3-primary-mascot img {
+  width: 18px;
+  height: 18px;
+  object-fit: cover;
+  display: block;
+}
+
+.v3-primary-ic {
+  width: 20px;
+  height: 20px;
+  display: inline-grid;
+  place-items: center;
+  color: var(--muted);
+  flex: none;
+}
+
+.v3-primary-row.is-active .v3-primary-ic {
+  color: var(--accent-text);
+}
+
+.v3-primary-badge {
+  min-width: 17px;
+  height: 17px;
+  padding: 0 5px;
+  border-radius: 999px;
+  background: var(--primary);
+  color: var(--on-primary);
+  font-size: calc(10px * var(--ts, 1));
+  font-weight: 700;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+}
+
+/* Choreographed Stage Overture Transitions (Work <-> Centered Xiaoyang) */
+.v3-stage-surface {
+  display: flex;
+  flex-direction: column;
+  flex: 1 1 auto;
+  min-width: 0;
+  min-height: 0;
+  width: 100%;
+  height: 100%;
+}
+
+.v3-stage-surface.is-assistant-enter {
+  animation: v3-stage-dot-enter 340ms cubic-bezier(0.22, 1, 0.36, 1) both;
+}
+
+.v3-stage-surface.is-work-enter {
+  animation: v3-stage-work-enter 260ms cubic-bezier(0.22, 1, 0.36, 1) both;
+}
+
+@keyframes v3-stage-dot-enter {
+  0% {
+    opacity: 0;
+    transform: translateY(10px) scale(0.985);
+  }
+  100% {
+    opacity: 1;
+    transform: translateY(0) scale(1);
+  }
+}
+
+@keyframes v3-stage-work-enter {
+  0% {
+    opacity: 0;
+    transform: translateY(5px) scale(0.992);
+  }
+  100% {
+    opacity: 1;
+    transform: translateY(0) scale(1);
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .v3-stage-surface.is-assistant-enter,
+  .v3-stage-surface.is-work-enter {
+    animation: none;
+  }
+}
+
+/* Whisper-quiet Centered Xiaoyang Stage (no permanent right-side rail) */
+.v3-assistant-stage.is-centered-dot {
+  background: var(--bg);
+}
+
+.v3-asst-topbar.is-quiet {
+  height: 44px;
+  padding: 0 16px;
+  border-bottom: 0;
+  background: transparent;
+}
+
+.v3-asst-quiet-pill {
+  appearance: none;
+  border: 1px solid transparent;
+  background: transparent;
+  color: var(--muted);
+  height: 28px;
+  padding: 0 9px 0 7px;
+  border-radius: 999px;
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  font-size: calc(12px * var(--ts, 1));
+  font-weight: 560;
+  cursor: pointer;
+  transition: background 0.14s ease, color 0.14s ease, border-color 0.14s ease;
+}
+
+.v3-asst-quiet-pill:hover {
+  background: var(--surface-2);
+  border-color: var(--divider);
+  color: var(--ink);
+}
+
+.v3-asst-status-chip {
+  appearance: none;
+  border: 1px solid color-mix(in srgb, var(--divider) 80%, transparent);
+  background: color-mix(in srgb, var(--surface) 88%, transparent);
+  color: var(--muted);
+  height: 26px;
+  padding: 0 10px;
+  border-radius: 999px;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: calc(11.5px * var(--ts, 1));
+  cursor: pointer;
+  transition: border-color 0.14s ease, color 0.14s ease, background 0.14s ease;
+}
+
+.v3-asst-status-chip:hover {
+  color: var(--ink);
+  border-color: var(--line-pink);
+  background: var(--accent-soft);
+}
+
+.v3-asst-status-chip.is-blocked {
+  border-color: color-mix(in srgb, var(--warn-text) 42%, var(--divider));
+  color: var(--warn-text);
+  background: var(--warn-soft);
+}
+
+.v3-asst-status-dot {
+  width: 6.5px;
+  height: 6.5px;
+  border-radius: 50%;
+  background: var(--faint);
+  flex: none;
+}
+
+.v3-asst-status-dot.is-working {
+  background: var(--mint-text);
+}
+
+.v3-asst-status-dot.is-blocked {
+  background: var(--warn-text);
+}
+
+.v3-asst-body.is-centered {
+  flex: 1 1 auto;
+  min-height: 0;
+  display: flex;
+  justify-content: center;
+  overflow: hidden;
+}
+
+.v3-asst-sheet-tabs {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 4px;
+  padding: 3px;
+  border-radius: 10px;
+  background: var(--surface-2);
+  border: 1px solid var(--divider);
+  margin-bottom: 12px;
+}
+
+.v3-asst-sheet-scroll {
+  max-height: min(62vh, 520px);
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  padding-right: 2px;
+}
+
+/* ── iOS App-Folder Space Drag-In / Drag-Out / Recombine UX ── */
+.v3-space-folder-grid {
+  width: 20px;
+  height: 20px;
+  border-radius: 6px;
+  padding: 2.5px;
+  display: grid;
+  grid-template-columns: repeat(2, 1fr);
+  grid-template-rows: repeat(2, 1fr);
+  gap: 2px;
+  background: color-mix(in srgb, var(--surface) 82%, var(--accent-soft));
+  border: 1px solid color-mix(in srgb, var(--line-pink) 48%, var(--divider));
+  flex: none;
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.28);
+}
+
+.v3-space-folder-cell {
+  border-radius: 2px;
+  background: var(--accent-text);
+  opacity: 0.85;
+}
+
+.v3-space-folder-cell.is-blocked {
+  background: var(--warn-text);
+  opacity: 1;
+}
+
+.v3-space.is-space-dragging {
+  opacity: 0.45;
+  transform: scale(0.97);
+}
+
+.v3-space.is-space-merge-over {
+  background: color-mix(in srgb, var(--accent-soft) 75%, var(--surface));
+  outline: 1.5px dashed var(--primary);
+  outline-offset: -1.5px;
+  transform: scale(1.015);
+  transition: transform 0.14s cubic-bezier(0.34, 1.56, 0.64, 1), background 0.12s ease;
+}
+
+.v3-space-group.is-folder-drop-over {
+  border-color: var(--primary);
+  background: color-mix(in srgb, var(--accent-soft) 55%, var(--surface));
+  box-shadow: 0 0 0 2px color-mix(in srgb, var(--primary) 24%, transparent);
+  transform: scale(1.012);
+  transition: transform 0.14s cubic-bezier(0.34, 1.56, 0.64, 1), border-color 0.12s ease, box-shadow 0.12s ease;
+}
+
+.v3-space-drop-pill {
+  padding: 1px 6px;
+  border-radius: 999px;
+  background: var(--primary);
+  color: var(--on-primary);
+  font-size: calc(9.5px * var(--ts, 1));
+  font-weight: 700;
+  white-space: nowrap;
+  flex: none;
+}
+
+.v3-space-dragout-zone {
+  margin: 4px 6px 5px;
+  padding: 6px 10px;
+  border-radius: 9px;
+  border: 1.5px dashed color-mix(in srgb, var(--accent-text) 55%, var(--divider));
+  background: color-mix(in srgb, var(--accent-soft) 45%, transparent);
+  color: var(--accent-text);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  font-size: calc(11.5px * var(--ts, 1));
+  font-weight: 600;
+  animation: v3-dragout-pop 180ms cubic-bezier(0.22, 1, 0.36, 1) both;
+}
+
+.v3-space-dragout-zone.is-over {
+  border-style: solid;
+  border-color: var(--primary);
+  background: var(--accent-soft);
+  transform: scale(1.02);
+}
+
+.v3-space-standalone-zone {
+  min-height: 4px;
+}
+
+@keyframes v3-dragout-pop {
+  from {
+    opacity: 0;
+    transform: translateY(-4px) scale(0.97);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0) scale(1);
+  }
+}
+
+/* Web search engine status pills & sealed key config panel inside Tools sheet */
+.v3-websearch-meta {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+  margin-top: 6px;
+}
+
+.v3-websearch-meta .v3-tool-link-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  white-space: nowrap;
+}
+
+.v3-websearch-pills {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 4px;
+}
+
+.v3-websearch-pill {
+  padding: 1px 6px;
+  border-radius: 999px;
+  background: var(--accent-soft);
+  border: 1px solid color-mix(in srgb, var(--line-pink) 42%, transparent);
+  color: var(--accent-text);
+  font-size: calc(10px * var(--ts, 1));
+  font-weight: 600;
+}
+
+.v3-websearch-form {
+  margin-top: 8px;
+  padding: 8px 10px;
+  border-radius: 9px;
+  border: 1px solid var(--divider);
+  background: var(--surface);
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.v3-websearch-row {
+  display: grid;
+  grid-template-columns: 78px minmax(0, 1fr);
+  align-items: center;
+  gap: 8px;
+  font-size: calc(11px * var(--ts, 1));
+  color: var(--muted);
+}
+
+/* Skip one-shot fade-in entrances in every pause state so they never freeze invisible. */
+html[data-app-focused="false"] .v3-stage-surface.is-assistant-enter,
+html[data-app-focused="false"] .v3-stage-surface.is-work-enter,
+html[data-app-focused="false"] .v3-space-dragout-zone,
+:root:is([data-idle], [data-calm], [data-blurred], [data-user-idle]) .v3-stage-surface.is-assistant-enter,
+:root:is([data-idle], [data-calm], [data-blurred], [data-user-idle]) .v3-stage-surface.is-work-enter,
+:root:is([data-idle], [data-calm], [data-blurred], [data-user-idle]) .v3-space-dragout-zone {
+  animation: none !important;
+}

@@ -14,25 +14,31 @@ import {
   Plus,
   RefreshCw,
   Send,
+  Sparkles,
   Target,
   Trash2,
 } from "lucide-react";
-import type { Agent } from "@herdr-pocket/protocol";
+import { TASK_SCHEDULED_TIME_RE, type Agent } from "@herdr-pocket/protocol";
 import {
   assignAndDispatchTaskViaHrp,
   buildCalendarDayKeys,
   buildMonthGridDays,
+  canArmTaskScheduleWake,
+  computeTaskTriggerAt,
   createTaskCard,
   deleteTaskCard,
   ensureDemoTaskSeedIfEmpty,
+  evaluateDetailScheduleDraft,
   formatDateKey,
   formatDayColumnLabel,
   moveTaskCard,
   recordTaskExecutionResult,
   resolveBoardConflict,
+  resolveRetypedWakePreference,
   syncTaskBoard,
   taskBoardStore,
   updateTaskCard,
+  validateCreateTaskSchedule,
   type TaskCard,
   type TaskPriority,
   type TaskStatus,
@@ -54,7 +60,7 @@ import { isMockServer } from "../lib/mock";
 import { liveStore, settingsStore } from "../lib/store";
 import { openAgentTab } from "../shell/shellStore";
 import { VendorIcon } from "../components/MascotAndVendor";
-import { PocketBadge, PocketButton, PocketIconButton, PocketInput, PocketModal, PocketSelect, PocketTextarea, useToast } from "../components/PocketUI";
+import { PocketBadge, PocketButton, PocketIconButton, PocketInput, PocketModal, PocketSelect, PocketSwitch, PocketTextarea, useToast } from "../components/PocketUI";
 import "../styles/task-board.css";
 
 type TasksViewMode = "month" | "week";
@@ -189,8 +195,13 @@ export const TaskBoardView = memo(function TaskBoardView() {
   const [newGoal, setNewGoal] = useState("");
   const [newNotes, setNewNotes] = useState("");
   const [newDateKey, setNewDateKey] = useState(todayKey);
+  const [newScheduledTime, setNewScheduledTime] = useState("");
+  const [newTriggerAssistant, setNewTriggerAssistant] = useState(false);
+  const [newTriggerTouched, setNewTriggerTouched] = useState(false);
   const [newPriority, setNewPriority] = useState<TaskPriority>("p1");
   const [newAssigneeKey, setNewAssigneeKey] = useState("");
+  const [detailScheduleDraft, setDetailScheduleDraft] = useState("");
+  const [detailWakePref, setDetailWakePref] = useState<boolean | null>(null);
 
   useEffect(() => {
     if (!detailTask) {
@@ -205,10 +216,22 @@ export const TaskBoardView = memo(function TaskBoardView() {
   }, [detailTask]);
 
   useEffect(() => {
-    if (!detailTask) return;
+    if (!detailTask) {
+      setDetailWakePref(null);
+      return;
+    }
     setDispatchAgentKey(detailTask.assigneeAgentKey || "");
+    setDetailScheduleDraft(detailTask.scheduledTime || "");
+    setDetailWakePref(
+      typeof detailTask.triggerAssistant === "boolean" ? detailTask.triggerAssistant : null,
+    );
     setShowAllTraceMsgs(false);
   }, [detailTask?.id]);
+
+  useEffect(() => {
+    if (!detailTask) return;
+    setDetailScheduleDraft(detailTask.scheduledTime || "");
+  }, [detailTask?.scheduledTime]);
 
   const onlineAgents = useMemo<Agent[]>(() => {
     const list: Agent[] = [];
@@ -286,15 +309,42 @@ export const TaskBoardView = memo(function TaskBoardView() {
     setQuickTitle("");
   };
 
+  const effectiveNewDateKey = (newDateKey || selectedDateKey || todayKey).trim();
+  const trimmedNewSched = newScheduledTime.trim();
+  const canArmNewWake = canArmTaskScheduleWake(effectiveNewDateKey, trimmedNewSched);
+  const newWakeHelperText =
+    effectiveNewDateKey === "backlog"
+      ? "待排期任务需先指定具体日期和时段"
+      : !trimmedNewSched
+        ? "需先填写触发时段后开启"
+        : !TASK_SCHEDULED_TIME_RE.test(trimmedNewSched)
+          ? "时段格式应为 HH:MM 或 HH:MM-HH:MM"
+          : !canArmNewWake
+            ? "该日期或时段无效，请调整"
+            : newTriggerAssistant
+              ? "到点自动查看、分析并回复"
+              : "仅记录排期时段，不自动唤醒小羊";
+
   const handleSubmitCreate = async () => {
     const title = newTitle.trim();
     if (!title) return;
+    const schedule = validateCreateTaskSchedule({
+      dateKey: effectiveNewDateKey,
+      scheduledTime: newScheduledTime,
+      triggerAssistant: trimmedNewSched ? newTriggerAssistant : false,
+    });
+    if (!schedule.ok) {
+      toast(schedule.error, true);
+      return;
+    }
     const assignedAgent = newAssigneeKey ? agentByKey.get(newAssigneeKey) : undefined;
     const created = createTaskCard({
       title,
       goal: newGoal,
       notes: newNotes,
-      dateKey: newDateKey || selectedDateKey || todayKey,
+      dateKey: schedule.dateKey,
+      ...(schedule.scheduledTime ? { scheduledTime: schedule.scheduledTime } : {}),
+      ...(schedule.triggerAssistant !== undefined ? { triggerAssistant: schedule.triggerAssistant } : {}),
       priority: newPriority,
       assigneeAgentKey: assignedAgent?.key,
       assigneeLabel: assignedAgent ? assignedAgent.title || assignedAgent.localId : undefined,
@@ -304,12 +354,15 @@ export const TaskBoardView = memo(function TaskBoardView() {
       const res = await assignAndDispatchTaskViaHrp(created.id, assignedAgent);
       toast(res.ok ? `已创建并派发给 ${assignedAgent.title || assignedAgent.localId}` : `已创建（派发失败：${res.error}）`, !res.ok);
     } else {
-      toast("任务已创建");
+      toast(created.triggerAssistant ? "已创建定时任务，到点将唤醒小羊" : "任务已创建");
     }
     setCreateOpen(false);
     setNewTitle("");
     setNewGoal("");
     setNewNotes("");
+    setNewScheduledTime("");
+    setNewTriggerAssistant(false);
+    setNewTriggerTouched(false);
     setNewAssigneeKey("");
   };
 
@@ -323,6 +376,22 @@ export const TaskBoardView = memo(function TaskBoardView() {
 
   const handleSaveDetailEdits = (forceOverwrite = false) => {
     if (!detailTask || !detailDraft) return;
+    const detailSchedState = evaluateDetailScheduleDraft({
+      dateKey: detailTask.dateKey,
+      draftTime: detailScheduleDraft,
+      triggerAssistant: detailTask.triggerAssistant,
+    });
+    if (detailSchedState.isInvalid) {
+      const bad = detailScheduleDraft.trim();
+      toast(
+        detailTask.scheduledTime
+          ? `触发时段「${bad}」无效（${detailSchedState.helperText}），已恢复为 ${detailTask.scheduledTime}`
+          : `触发时段「${bad}」无效：${detailSchedState.helperText}`,
+        true,
+      );
+      setDetailScheduleDraft(detailTask.scheduledTime || "");
+      return;
+    }
     const plan = computeDetailSavePlan(detailDraft, detailTask, { forceOverwrite });
     if (plan.blockedByConcurrentFields.length > 0) {
       setDetailDraft((prev) => (prev ? reconcileDetailDraftOnRemoteUpdate(prev, detailTask) : prev));
@@ -417,6 +486,17 @@ export const TaskBoardView = memo(function TaskBoardView() {
           ) : null}
           <div className="tb-day-item-meta">
             <span className={`tb-status-mini status-${task.status}`}>{STATUS_LABEL[task.status]}</span>
+            {task.scheduledTime || task.triggerAssistant ? (
+              <span
+                className={`tb-sched-mini${task.triggerAssistant ? " is-auto" : ""}`}
+                data-testid="task-card-schedule-pill"
+                title={task.triggerAssistant ? "到点自动唤醒小羊主动查看、分析并回复" : "排期时段"}
+              >
+                {task.triggerAssistant ? <Sparkles size={10} /> : <Clock size={10} />}
+                <span className="mono">{task.scheduledTime || "定时"}</span>
+                {task.triggerAssistant ? <span>· 小羊</span> : null}
+              </span>
+            ) : null}
             {task.assigneeLabel ? (
               <span className="tb-agent-mini truncate">
                 <VendorIcon harness={liveAgent?.harness || task.trace?.sessionSnapshot?.harness || "agent"} isShell={false} size={10.5} />
@@ -540,6 +620,9 @@ export const TaskBoardView = memo(function TaskBoardView() {
             data-testid="task-board-new-btn"
             onClick={() => {
               setNewDateKey(selectedDateKey || todayKey);
+              setNewScheduledTime("");
+              setNewTriggerAssistant(false);
+              setNewTriggerTouched(false);
               setCreateOpen(true);
             }}
           >
@@ -890,6 +973,83 @@ export const TaskBoardView = memo(function TaskBoardView() {
                 </div>
               </div>
 
+              {(() => {
+                const detailSchedState = evaluateDetailScheduleDraft({
+                  dateKey: detailTask.dateKey,
+                  draftTime: detailScheduleDraft,
+                  triggerAssistant: detailTask.triggerAssistant,
+                  lastTriggeredLabel: detailTask.lastTriggeredAt
+                    ? fmtTraceTime(detailTask.lastTriggeredAt)
+                    : undefined,
+                });
+                const canArmDetailWake = detailSchedState.canArmWake;
+                return (
+                  <div className="tb-sched-row" data-testid="task-detail-schedule-row">
+                    <div className="tb-field" style={{ flex: "1 1 180px" }}>
+                      <span>触发时段（HH:MM 或 HH:MM-HH:MM）</span>
+                      <PocketInput
+                        mono
+                        aria-invalid={detailSchedState.isInvalid || undefined}
+                        value={detailScheduleDraft}
+                        onChange={(e) => {
+                          const val = e.target.value;
+                          setDetailScheduleDraft(val);
+                          const trimmed = val.trim();
+                          if (!trimmed) {
+                            updateTaskCard(detailTask.id, { scheduledTime: "" });
+                          } else if (TASK_SCHEDULED_TIME_RE.test(trimmed)) {
+                            if (detailTask.dateKey === "backlog") {
+                              toast("待排期任务没有具体日期，请先填写 YYYY-MM-DD 排期日期", true);
+                              return;
+                            }
+                            if (computeTaskTriggerAt(detailTask.dateKey, trimmed) === undefined) {
+                              toast("该时段在当前时区不存在（如夏令时跳变空窗），请调整时间", true);
+                              return;
+                            }
+                            const nextWake = resolveRetypedWakePreference(
+                              detailWakePref,
+                              detailTask.triggerAssistant,
+                            );
+                            updateTaskCard(detailTask.id, {
+                              scheduledTime: trimmed,
+                              triggerAssistant: nextWake,
+                            });
+                          }
+                        }}
+                        onBlur={() => {
+                          if (!detailSchedState.isInvalid) return;
+                          const bad = detailScheduleDraft.trim();
+                          toast(
+                            detailTask.scheduledTime
+                              ? `触发时段「${bad}」无效（${detailSchedState.helperText}），已恢复为 ${detailTask.scheduledTime}`
+                              : `触发时段「${bad}」无效：${detailSchedState.helperText}`,
+                            true,
+                          );
+                          setDetailScheduleDraft(detailTask.scheduledTime || "");
+                        }}
+                        placeholder="如 09:30 或 14:00-15:00"
+                      />
+                    </div>
+                    <div className="tb-sched-switch">
+                      <div className="tb-sched-switch-meta">
+                        <strong>到点唤醒小羊</strong>
+                        <small>{detailSchedState.helperText}</small>
+                      </div>
+                      <PocketSwitch
+                        data-testid="task-detail-trigger-switch"
+                        checked={canArmDetailWake && Boolean(detailTask.triggerAssistant)}
+                        disabled={!canArmDetailWake}
+                        onCheckedChange={(checked) => {
+                          setDetailWakePref(checked);
+                          updateTaskCard(detailTask.id, { triggerAssistant: checked });
+                        }}
+                        label="到点唤醒小羊主动处理"
+                      />
+                    </div>
+                  </div>
+                );
+              })()}
+
               <div className="tb-field">
                 <span>完成目标</span>
                 <PocketInput
@@ -1132,7 +1292,13 @@ export const TaskBoardView = memo(function TaskBoardView() {
               <PocketInput
                 mono
                 value={newDateKey}
-                onChange={(e) => setNewDateKey(e.target.value)}
+                onChange={(e) => {
+                  const nextDate = e.target.value;
+                  setNewDateKey(nextDate);
+                  if (!newTriggerTouched && canArmTaskScheduleWake(nextDate.trim(), newScheduledTime.trim())) {
+                    setNewTriggerAssistant(true);
+                  }
+                }}
                 placeholder="YYYY-MM-DD 或 backlog"
               />
             </label>
@@ -1148,6 +1314,42 @@ export const TaskBoardView = memo(function TaskBoardView() {
                 ]}
               />
             </label>
+          </div>
+          <div className="tb-sched-row">
+            <label className="tb-field" style={{ flex: "1 1 180px" }}>
+              <span>触发时段（可选）</span>
+              <PocketInput
+                mono
+                value={newScheduledTime}
+                onChange={(e) => {
+                  const v = e.target.value;
+                  setNewScheduledTime(v);
+                  const trimmed = v.trim();
+                  if (!trimmed) {
+                    if (!newTriggerTouched) setNewTriggerAssistant(false);
+                  } else if (!newTriggerTouched && canArmTaskScheduleWake(effectiveNewDateKey, trimmed)) {
+                    setNewTriggerAssistant(true);
+                  }
+                }}
+                placeholder="如 09:30 或 14:00-15:00"
+              />
+            </label>
+            <div className="tb-sched-switch">
+              <div className="tb-sched-switch-meta">
+                <strong>到点唤醒小羊</strong>
+                <small>{newWakeHelperText}</small>
+              </div>
+              <PocketSwitch
+                data-testid="task-create-trigger-switch"
+                checked={canArmNewWake && newTriggerAssistant}
+                disabled={!canArmNewWake}
+                onCheckedChange={(checked) => {
+                  setNewTriggerTouched(true);
+                  setNewTriggerAssistant(checked);
+                }}
+                label="到点唤醒小羊主动处理"
+              />
+            </div>
           </div>
           <label className="tb-field">
             <span>立即指派给 Agent（可选，将通过 HRP 派发）</span>

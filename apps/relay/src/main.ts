@@ -62,6 +62,8 @@ const relay = new Relay({
   assistantConfirm: env.POCKET_ASSISTANT_CONFIRM === "always" ? "always" : "never",
   // Live voice; the key stays here and never reaches the phone.
   live: models.live,
+  // Web search & smart fetch engines (OMP-compatible fallback chain; keys stay sealed on relay).
+  webSearch: models.webSearch,
   transcribe: dictation.settings,
 });
 console.log(`[relay] assistant: ${models.summary.assistant.join(", ") || "off"}  voice: ${models.summary.voice ?? "off"}`);

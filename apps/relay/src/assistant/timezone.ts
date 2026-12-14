@@ -3,6 +3,8 @@
  * spoken times and reminders are in. Set once at startup from POCKET_TIMEZONE.
  */
 
+import { resolveCalendarWallClockToEpochMs } from "@herdr-pocket/protocol";
+
 export const DEFAULT_TIME_ZONE = "Asia/Shanghai";
 
 let zone = DEFAULT_TIME_ZONE;
@@ -63,4 +65,20 @@ export function zoneName(z = zone): string {
 /** For the model's "现在" line: away from Beijing it also gets the offset, so the times it writes carry the right one. */
 export function zoneLabel(ts: number, z = zone): string {
   return z === DEFAULT_TIME_ZONE ? "北京时间" : `当地时间，UTC${utcOffset(ts, z)}，写带时区的时间就用它`;
+}
+
+/** Local `YYYY-MM-DD` date key in the relay's active time zone. */
+export function zonedDateKey(ts: number, z = zone): string {
+  const parts = format(z, "ymd", { year: "numeric", month: "2-digit", day: "2-digit" }).formatToParts(ts);
+  const get = (type: string) => parts.find((p) => p.type === type)?.value ?? "";
+  return `${get("year")}-${get("month")}-${get("day")}`;
+}
+
+/**
+ * Converts a calendar day (`YYYY-MM-DD`) and wall-clock time (`HH:MM` or start of `HH:MM-HH:MM`)
+ * in the relay's configured IANA time zone into an exact UTC epoch ms timestamp using the shared
+ * protocol resolver (rejecting nonexistent dates/DST gaps, picking first occurrence on overlap).
+ */
+export function zonedDateTimeToEpochMs(dateKey: string, scheduledTime: string, z = zone): number | null {
+  return resolveCalendarWallClockToEpochMs(dateKey, scheduledTime, z);
 }

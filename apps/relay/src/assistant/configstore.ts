@@ -33,6 +33,17 @@ import type { LlmTarget } from "./llm.ts";
 import type { LiveConfig } from "./live.ts";
 import type { PromptEdit } from "./prompts.ts";
 import { MOSS_DEFAULTS, REALTIME_DEFAULTS } from "./providers.ts";
+import {
+  ALL_WEB_SEARCH_PROVIDERS,
+  buildWebSearchView,
+  loadWebSearchConfigFromEnv,
+  parseWebSearchOrder,
+  type WebFetchMode,
+  type WebSearchConfig,
+  type WebSearchKeys,
+  type WebSearchProviderId,
+  type WebSearchSettingsView,
+} from "./websearch.ts";
 
 /** What the server's own settings give (src/config.ts). */
 export interface ServerSetup {
@@ -40,6 +51,7 @@ export interface ServerSetup {
   name?: string;
   firstByteMs?: number;
   live?: LiveConfig;
+  webSearch?: WebSearchConfig;
 }
 
 /** The configuration in force: what the relay runs with, and what phones are shown. */
@@ -105,6 +117,15 @@ type SavedPrompts = Partial<Record<PromptId, { sealed: Sealed; updatedAt: number
 
 const CONFIG_KEY = "assistant.config";
 const PROMPTS_KEY = "assistant.prompts";
+const WEB_SEARCH_KEY = "assistant.webSearch";
+
+interface SavedWebSearch {
+  order?: WebSearchProviderId[];
+  fetchMode?: WebFetchMode;
+  keys?: Partial<Record<keyof WebSearchKeys, Sealed>>;
+  updatedAt?: number;
+  updatedBy?: string;
+}
 const PROVIDER_ID = /^[a-z][a-z0-9-]{0,31}$/;
 const PROTOCOLS: ModelProtocol[] = ["openai", "openai-responses", "anthropic", "gemini", "ollama"];
 const AUTHS: ModelAuth[] = ["bearer", "x-api-key", "api-key", "x-goog-api-key", "none"];
@@ -561,5 +582,95 @@ export class ConfigStore {
       saved[id] = { sealed: this.sealer.seal(value.replace(/\r\n/g, "\n")), updatedAt: Date.now(), updatedBy: by };
     }
     this.store.putSetting(PROMPTS_KEY, saved);
+  }
+
+  // ---------------------------------------------------------------------------
+  // Sealed Web Search & Web Fetch settings (keys never leave the relay)
+  // ---------------------------------------------------------------------------
+
+  webSearch(): { effective: WebSearchConfig; view: WebSearchSettingsView } {
+    const serverCfg = this.base.webSearch ?? loadWebSearchConfigFromEnv({});
+    const saved = this.store.getSetting<SavedWebSearch>(WEB_SEARCH_KEY) ?? {};
+    const overrideKeys: WebSearchKeys = {};
+    const keyFields: Array<keyof WebSearchKeys> = [
+      "brave",
+      "exa",
+      "tavily",
+      "perplexity",
+      "firecrawl",
+      "jina",
+      "searxngUrl",
+    ];
+    for (const field of keyFields) {
+      const opened = this.sealer.open(saved.keys?.[field]);
+      if (opened) overrideKeys[field] = opened;
+    }
+    const effectiveOrder = saved.order?.length ? parseWebSearchOrder(saved.order) : serverCfg.order;
+    const effectiveFetchMode: WebFetchMode = saved.fetchMode ?? serverCfg.fetchMode;
+    const effective: WebSearchConfig = {
+      order: effectiveOrder,
+      fetchMode: effectiveFetchMode,
+      keys: {
+        ...serverCfg.keys,
+        ...overrideKeys,
+      },
+    };
+    return {
+      effective,
+      view: buildWebSearchView(serverCfg, overrideKeys, effectiveOrder, effectiveFetchMode),
+    };
+  }
+
+  saveWebSearch(
+    patch: {
+      order?: string[] | string;
+      fetchMode?: string;
+      keys?: Record<string, string | null | undefined>;
+    },
+    by: string,
+  ): WebSearchSettingsView {
+    const prev = this.store.getSetting<SavedWebSearch>(WEB_SEARCH_KEY) ?? {};
+    const next: SavedWebSearch = {
+      ...(prev.order ? { order: [...prev.order] } : {}),
+      ...(prev.fetchMode ? { fetchMode: prev.fetchMode } : {}),
+      keys: { ...(prev.keys ?? {}) },
+      updatedAt: Date.now(),
+      updatedBy: by,
+    };
+    if (patch.order !== undefined) {
+      next.order = parseWebSearchOrder(patch.order);
+    }
+    if (patch.fetchMode !== undefined) {
+      if (patch.fetchMode !== "auto" && patch.fetchMode !== "direct") {
+        throw new ConfigError(400, "bad_request", "fetchMode 只能是 auto 或 direct");
+      }
+      next.fetchMode = patch.fetchMode;
+    }
+    if (patch.keys && typeof patch.keys === "object") {
+      const allowed = new Set<string>([...ALL_WEB_SEARCH_PROVIDERS.filter((p) => p !== "duckduckgo"), "searxngUrl"]);
+      for (const [rawKey, rawVal] of Object.entries(patch.keys)) {
+        if (!allowed.has(rawKey)) continue;
+        const field = (rawKey === "searxng" ? "searxngUrl" : rawKey) as keyof WebSearchKeys;
+        if (rawVal === null || rawVal === "") {
+          delete next.keys![field];
+          continue;
+        }
+        if (typeof rawVal !== "string") continue;
+        const trimmed = rawVal.trim();
+        if (!trimmed) {
+          delete next.keys![field];
+          continue;
+        }
+        if (field === "searxngUrl" && !urlOk(trimmed, ["http:", "https:"])) {
+          throw new ConfigError(400, "bad_request", "SearXNG 地址必须以 http:// 或 https:// 开头");
+        }
+        if (field !== "searxngUrl" && (trimmed.length > 500 || /\s/.test(trimmed))) {
+          throw new ConfigError(400, "bad_request", `${field} 密钥格式无效`);
+        }
+        next.keys![field] = this.sealer.seal(trimmed);
+      }
+    }
+    this.store.putSetting(WEB_SEARCH_KEY, next);
+    return this.webSearch().view;
   }
 }

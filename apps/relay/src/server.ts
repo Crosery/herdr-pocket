@@ -46,6 +46,7 @@ import { listModels, makeLlm, testModel, type Llm, type LlmTarget } from "./assi
 import { ConfigError, ConfigStore, Sealer, type EffectiveConfig } from "./assistant/configstore.ts";
 import { isPromptId, promptView, promptViews, setPromptEdits } from "./assistant/prompts.ts";
 import { startCall, endAllCalls, type LiveConfig } from "./assistant/live.ts";
+import type { WebSearchConfig } from "./assistant/websearch.ts";
 import { EventLog, levelsFrom, parseSince, type EventInput } from "./eventlog.ts";
 import { adminPage, adminAsset, setAdminDistDir } from "./admin.ts";
 import { webAsset, webPage, setWebDistDir } from "./web/index.ts";
@@ -82,6 +83,8 @@ export interface RelayOptions {
   llm?: Llm;
   /** Live voice (MOSS-Live or an OpenAI Realtime service); off when unset. Phones can change it. */
   live?: LiveConfig;
+  /** Optional server-configured multi-provider web search / smart fetch settings. */
+  webSearch?: WebSearchConfig;
   /** Timing overrides for tests. */
   assistantTiming?: Omit<AssistantOptions, "store" | "host" | "llm" | "model" | "name" | "voice" | "confirm">;
   /** Whether the assistant asks before acting until the app changes it (POCKET_ASSISTANT_CONFIRM). Default `never`. */
@@ -334,12 +337,15 @@ export class Relay {
       name: opts.assistant?.name,
       firstByteMs: opts.assistant?.firstByteMs,
       live: opts.live,
+      webSearch: opts.webSearch,
     });
     setPromptEdits(this.config.promptEdits());
     this.eff = this.config.effective();
     if (this.eff.view.edited) for (const w of this.eff.view.warnings) this.log(`config: ${w}`);
     this.assistant = new Assistant({
       store: this.store,
+      workspace: this.workspace,
+      webSearch: () => this.config.webSearch().effective,
       llm: this.buildLlm(),
       model: opts.llm ? "test" : (this.eff.targets[0]?.model ?? this.eff.fallbackTargets?.[0]?.model),
       name: this.eff.name,
@@ -1352,6 +1358,40 @@ export class Relay {
       this.assistant.clear();
       sendJson(res, 200, { ok: true });
       return;
+    }
+    if (path === "/v1/assistant/web-search") {
+      if (req.method === "GET") {
+        sendJson(res, 200, this.config.webSearch().view);
+        return;
+      }
+      if (req.method === "POST") {
+        let body: Record<string, unknown>;
+        try {
+          body = (await readJson(req, 32 * 1024)) ?? {};
+        } catch (err) {
+          sendError(res, 400, "bad_request", (err as Error).message);
+          return;
+        }
+        try {
+          const actorName = auth === "admin" ? "admin" : auth.name;
+          const view = this.config.saveWebSearch(
+            {
+              order: Array.isArray(body.order) || typeof body.order === "string" ? (body.order as string[] | string) : undefined,
+              fetchMode: typeof body.fetchMode === "string" ? body.fetchMode : undefined,
+              keys: body.keys && typeof body.keys === "object" && !Array.isArray(body.keys)
+                ? (body.keys as Record<string, string | null | undefined>)
+                : undefined,
+            },
+            actorName,
+          );
+          this.events.record({ kind: "config", level: "info", msg: `${actorName}: updated assistant web search settings` });
+          sendJson(res, 200, view);
+        } catch (err) {
+          if (err instanceof ConfigError) sendError(res, err.status, err.code, err.message);
+          else sendError(res, 500, "internal", (err as Error).message);
+        }
+        return;
+      }
     }
     const rm = /^\/v1\/assistant\/reminders\/([A-Za-z0-9_-]{1,40})$/.exec(path);
     if (rm && req.method === "DELETE") {

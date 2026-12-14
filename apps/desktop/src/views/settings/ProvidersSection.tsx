@@ -1,7 +1,9 @@
 import { useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import {
   AppWindow,
+  Check,
   CloudDownload,
+  Cpu,
   KeyRound,
   Layers,
   Loader2,
@@ -10,11 +12,13 @@ import {
   Save,
   Server,
   Sparkles,
+  Terminal,
   Trash2,
   Zap,
 } from "lucide-react";
 import {
   PROVIDER_PRESETS,
+  type Agent,
   type AssistantConfigView,
   type ModelAuth,
   type ModelProtocol,
@@ -24,11 +28,17 @@ import {
   type ProviderPresetItem,
   type ProviderView,
 } from "@herdr-pocket/protocol";
+import { VendorIcon } from "../../components/MascotAndVendor";
 import { ModelBrandIcon } from "../../components/ModelBrandIcon";
 import { PocketBadge, PocketButton, PocketCheckbox, PocketInput, PocketSelect, PocketSwitch, useToast } from "../../components/PocketUI";
 import { fetchAssistantProviderModels, saveAssistantConfig } from "../../lib/assistant";
+import {
+  assistantDriverStore,
+  setAssistantDriverMode,
+  setAssistantPreferredHarness,
+} from "../../lib/assistantDriver";
 import { modelErrorText } from "../../lib/modelErrors";
-import { relTime } from "../../lib/store";
+import { liveStore, relTime } from "../../lib/store";
 import { SOTA_TEXT_PRESETS } from "../../lib/voicePresets";
 import { keyState, MAX_MODELS, PROTOCOL_LABEL, providerName, speedLine, testDraft, testModel, URL_HINTS } from "./modelTests";
 import "../../styles/models.css";
@@ -61,10 +71,188 @@ function deriveProviderId(presetId: string | null, label: string, url: string, e
   return `gw-${Date.now().toString(36).slice(-4)}`;
 }
 
+const HARNESS_DRIVER_PRESETS: ReadonlyArray<{ id: string; label: string; desc: string }> = [
+  { id: "claude-code", label: "Claude Code", desc: "本机 Claude Code 会话与工具链" },
+  { id: "codex", label: "Codex", desc: "OpenAI Codex 本地终端代理" },
+  { id: "antigravity", label: "Antigravity", desc: "AGY 蜂群协同与多工具代理" },
+  { id: "omp", label: "OMP", desc: "Oh-My-Pi 轻量本地代理" },
+  { id: "opencode", label: "OpenCode", desc: "开源本地编码代理" },
+  { id: "gemini", label: "Gemini CLI", desc: "Google Gemini 本地代理" },
+  { id: "kimi", label: "Kimi CLI", desc: "Kimi 本地命令行代理" },
+  { id: "dsh", label: "DeepSeek Harness", desc: "dsh-tui 本地代理" },
+];
+
+function AgentHarnessDriverPanel() {
+  const toast = useToast();
+  const driverMode = assistantDriverStore.use((s) => s.mode);
+  const driverAgentKey = assistantDriverStore.use((s) => s.agentKey);
+  const preferredHarness = assistantDriverStore.use((s) => s.preferredHarness);
+  const agentsMap = liveStore.use((s) => s.agents);
+  const devicesMap = liveStore.use((s) => s.devices);
+
+  const onlineAgents = useMemo<Agent[]>(() => {
+    const list: Agent[] = [];
+    for (const arr of Object.values(agentsMap)) {
+      for (const a of arr) {
+        if (!a.isShell && !a.exitedToShell && devicesMap[a.deviceId]?.online !== false) {
+          list.push(a);
+        }
+      }
+    }
+    return list;
+  }, [agentsMap, devicesMap]);
+
+  const harnessCounts = useMemo(() => {
+    const map = new Map<string, number>();
+    for (const a of onlineAgents) {
+      const h = (a.harness || "").toLowerCase();
+      if (h) map.set(h, (map.get(h) ?? 0) + 1);
+    }
+    return map;
+  }, [onlineAgents]);
+
+  const matchingAgents = useMemo(() => {
+    if (!preferredHarness) return onlineAgents;
+    const filtered = onlineAgents.filter((a) => (a.harness || "").toLowerCase().includes(preferredHarness));
+    return filtered.length > 0 ? filtered : onlineAgents;
+  }, [onlineAgents, preferredHarness]);
+
+  const effectiveAgent = useMemo(
+    () => onlineAgents.find((a) => a.key === driverAgentKey) ?? matchingAgents[0] ?? null,
+    [driverAgentKey, matchingAgents, onlineAgents],
+  );
+
+  return (
+    <div className="pv-detail-card pv-harness-studio" data-testid="assistant-harness-driver-panel">
+      <div className="pv-detail-head">
+        <div className="pv-detail-ident">
+          <span className="pv-detail-ic is-accent">
+            <Terminal size={16} />
+          </span>
+          <div className="pv-detail-titles">
+            <div className="pv-detail-title-row">
+              <h3>本地 Agent Harness 驱动</h3>
+              <PocketBadge tone={driverMode === "agent" ? "mint" : "neutral"}>
+                {driverMode === "agent" ? "当前启用" : "待命"}
+              </PocketBadge>
+            </div>
+            <div className="pv-detail-sub">
+              <span>让本机已有的 Coding Agent 直接驱动小羊，免额外云端 API 费用，且天然拥有本地文件与终端能力</span>
+            </div>
+          </div>
+        </div>
+        <div className="pv-detail-head-actions">
+          {driverMode === "agent" ? (
+            <PocketButton
+              size="sm"
+              variant="soft"
+              onClick={() => {
+                setAssistantDriverMode("model");
+                toast("已切回云端模型驱动");
+              }}
+            >
+              <Cpu size={13} />
+              <span>切回云端模型</span>
+            </PocketButton>
+          ) : (
+            <PocketButton
+              size="sm"
+              variant="primary"
+              onClick={() => {
+                setAssistantDriverMode("agent", effectiveAgent?.key ?? null);
+                toast("已切换为本地 Agent Harness 驱动");
+              }}
+            >
+              <Sparkles size={13} />
+              <span>启用 Agent 驱动</span>
+            </PocketButton>
+          )}
+        </div>
+      </div>
+
+      <div className="pv-harness-sec">
+        <div className="pv-harness-sec-hd">
+          <span>首选本地 Agent Harness</span>
+          <span className="faint">选择小羊优先绑定的本地工具类型</span>
+        </div>
+        <div className="pv-harness-grid">
+          {HARNESS_DRIVER_PRESETS.map((preset) => {
+            const count = harnessCounts.get(preset.id) ?? 0;
+            const active = preferredHarness === preset.id;
+            return (
+              <button
+                key={preset.id}
+                type="button"
+                className={`pv-harness-card${active ? " is-active" : ""}`}
+                onClick={() => {
+                  setAssistantPreferredHarness(active ? null : preset.id);
+                  const firstMatch = onlineAgents.find((a) => (a.harness || "").toLowerCase().includes(preset.id));
+                  if (!active && firstMatch) {
+                    setAssistantDriverMode("agent", firstMatch.key);
+                    toast(`已优先使用 ${preset.label}（已绑定 ${firstMatch.title || firstMatch.localId}）`);
+                  }
+                }}
+              >
+                <span className="pv-harness-ic">
+                  <VendorIcon harness={preset.id} isShell={false} size={18} />
+                </span>
+                <span className="pv-harness-meta">
+                  <strong className="truncate">{preset.label}</strong>
+                  <small className="truncate">{count > 0 ? `${count} 个在线会话` : preset.desc}</small>
+                </span>
+                {active ? <Check size={14} className="pv-harness-check" /> : null}
+              </button>
+            );
+          })}
+        </div>
+      </div>
+
+      <div className="pv-harness-sec">
+        <div className="pv-harness-sec-hd">
+          <span>绑定在线会话（{onlineAgents.length}）</span>
+          <span className="faint">小羊收到的消息与拖入文件会直达所选会话</span>
+        </div>
+        {matchingAgents.length === 0 ? (
+          <div className="pv-harness-empty">当前没有在线 Agent 会话；在任意电脑启动一个 Agent 后即可一键绑定。</div>
+        ) : (
+          <div className="pv-harness-sessions">
+            {matchingAgents.slice(0, 10).map((a) => {
+              const selected = driverMode === "agent" && effectiveAgent?.key === a.key;
+              const hostName = devicesMap[a.deviceId]?.name || a.deviceId;
+              return (
+                <button
+                  key={a.key}
+                  type="button"
+                  className={`pv-harness-session-row${selected ? " is-active" : ""}`}
+                  onClick={() => {
+                    setAssistantDriverMode("agent", a.key);
+                    toast(`已绑定驱动会话：${a.title || a.localId}`);
+                  }}
+                >
+                  <VendorIcon harness={a.harness || "agent"} isShell={false} size={15} />
+                  <span className="pv-harness-meta">
+                    <strong className="truncate">{a.title || a.localId}</strong>
+                    <small className="truncate">{hostName}{a.where ? ` · ${a.where}` : ""}</small>
+                  </span>
+                  {selected ? (
+                    <PocketBadge tone="mint">已绑定</PocketBadge>
+                  ) : (
+                    <span className="pv-harness-pick">选择</span>
+                  )}
+                </button>
+              );
+            })}
+          </div>
+        )}
+      </div>
+    </div>
+  );
+}
+
 /**
- * Cherry Studio / LobeChat-inspired Two-Column Master-Detail Workbench for Assistant Providers & Models:
- * - Left column: Dedicated Providers Rail (brand icon, key status dot, model count, hover delete, + Add) + Fallback Queue entry
- * - Right column: Selected provider's crisp config + live model toggles, or Drag-to-Reorder Fallback Queue
+ * Orca / Cherry Studio inspired Dual-Driver Two-Column Master-Detail Workbench for Xiaoyang Assistant:
+ * - Left column: Active Driver Switcher (Cloud Model vs Local Agent Harness) + Local Agent Harness entry + Cloud Model Fallback Queue + Providers Rail + pinned footer (zero awkward void)
+ * - Right column: Local Agent Harness Studio, Fallback Queue, or Selected Provider Detail
  */
 export function ProviderMasterDetailWorkbench({
   cfg,
@@ -74,14 +262,23 @@ export function ProviderMasterDetailWorkbench({
   queuePanel: ReactNode;
 }) {
   const toast = useToast();
-  const [selected, setSelected] = useState<string>(() => cfg.providers[0]?.id ?? "__queue__");
+  const driverMode = assistantDriverStore.use((s) => s.mode);
+  const preferredHarness = assistantDriverStore.use((s) => s.preferredHarness);
+  const [selected, setSelected] = useState<string>(() =>
+    driverMode === "agent" ? "__agent_driver__" : (cfg.providers[0]?.id ?? "__queue__"),
+  );
   const [confirmDeleteId, setConfirmDeleteId] = useState<string | null>(null);
   const [deletingId, setDeletingId] = useState<string | null>(null);
   const [askResetAll, setAskResetAll] = useState(false);
   const [resettingAll, setResettingAll] = useState(false);
 
   useEffect(() => {
-    if (selected !== "__queue__" && selected !== "__new__" && !cfg.providers.some((p) => p.id === selected)) {
+    if (
+      selected !== "__queue__" &&
+      selected !== "__new__" &&
+      selected !== "__agent_driver__" &&
+      !cfg.providers.some((p) => p.id === selected)
+    ) {
       setSelected(cfg.providers[0]?.id ?? "__queue__");
     }
   }, [cfg.providers, selected]);
@@ -134,8 +331,59 @@ export function ProviderMasterDetailWorkbench({
 
   return (
     <div className="pv-studio" data-testid="assistant-providers-studio">
-      {/* Left Rail: Dedicated Providers Column */}
-      <aside className="pv-studio-rail" aria-label="服务商列">
+      {/* Left Rail: Unified Dual-Driver Column (Cloud Model + Local Agent Harness) */}
+      <aside className="pv-studio-rail" aria-label="助理驱动与服务商列">
+        <div className="pv-driver-seg" role="tablist" aria-label="私人助理驱动方式">
+          <button
+            type="button"
+            role="tab"
+            aria-selected={driverMode === "model"}
+            className={`pv-driver-seg-btn${driverMode === "model" ? " is-active" : ""}`}
+            onClick={() => {
+              setAssistantDriverMode("model");
+              if (selected === "__agent_driver__") setSelected(cfg.providers[0]?.id ?? "__queue__");
+            }}
+          >
+            <Cpu size={12.5} />
+            <span>模型驱动</span>
+          </button>
+          <button
+            type="button"
+            role="tab"
+            aria-selected={driverMode === "agent"}
+            className={`pv-driver-seg-btn${driverMode === "agent" ? " is-active" : ""}`}
+            onClick={() => {
+              setAssistantDriverMode("agent");
+              setSelected("__agent_driver__");
+            }}
+          >
+            <Terminal size={12.5} />
+            <span>Agent 驱动</span>
+          </button>
+        </div>
+
+        <button
+          type="button"
+          className={`pv-rail-item is-queue${selected === "__agent_driver__" ? " is-active" : ""}`}
+          data-testid="provider-rail-agent-driver"
+          onClick={() => {
+            setConfirmDeleteId(null);
+            setSelected("__agent_driver__");
+          }}
+        >
+          <span className="pv-rail-ic is-accent">
+            <Terminal size={14} />
+          </span>
+          <span className="pv-rail-meta">
+            <strong className="truncate">本地 Agent Harness</strong>
+            <small className="truncate">
+              <span className={`pv-rail-dot${driverMode === "agent" ? " ok" : ""}`} aria-hidden="true" />
+              <span>{preferredHarness ? `首选 ${preferredHarness}` : "Claude / Codex / AGY"}</span>
+            </small>
+          </span>
+          {driverMode === "agent" ? <span className="pv-rail-live-tag">启用</span> : null}
+        </button>
+
         <button
           type="button"
           className={`pv-rail-item is-queue${selected === "__queue__" ? " is-active" : ""}`}
@@ -253,9 +501,11 @@ export function ProviderMasterDetailWorkbench({
         </div>
       </aside>
 
-      {/* Right Workspace: Selected Provider Detail or Fallback Queue */}
+      {/* Right Workspace: Agent Harness Driver Studio, Fallback Queue, or Selected Provider Detail */}
       <div className="pv-studio-main">
-        {selected === "__queue__" ? (
+        {selected === "__agent_driver__" ? (
+          <AgentHarnessDriverPanel />
+        ) : selected === "__queue__" ? (
           queuePanel
         ) : selected === "__new__" ? (
           <ProviderEditor

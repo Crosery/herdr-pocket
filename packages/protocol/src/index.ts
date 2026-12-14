@@ -5176,10 +5176,10 @@ export const CLIENT_CONFIG_KEYS: readonly ConfigKeySpec[] = [
   {
     key: "experimental.spaceGroups",
     type: "boolean",
-    default: false,
+    default: true,
     usedBy: ["desktop"],
-    label: "空间组合（多空间分组）",
-    doc: "Experimental (off by default): allow combining multiple related spaces into a named space group with custom presentation and drag-to-group organization.",
+    label: "空间文件夹组合（拖拽入组与拖出）",
+    doc: "Allow dragging spaces onto each other like phone app folders to combine, drag into existing folders, drag out to ungroup, or recombine across folders.",
   },
 ];
 

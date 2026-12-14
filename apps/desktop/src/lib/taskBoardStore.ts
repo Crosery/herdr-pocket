@@ -1,5 +1,8 @@
 import { useSyncExternalStore } from "react";
 import {
+  TASK_SCHEDULED_TIME_RE,
+  isValidCalendarDateKey,
+  resolveCalendarWallClockToEpochMs,
   WORKSPACE_PATH, WorkspaceReplica, createDemoWorkspace,
   type Agent, type AssistantSourceItem, type WorkspaceState, type WorkspaceTask, type WorkspaceWrite,
   type WorkspaceReceipt, type WorkspacePage, type TaskPriority, type TaskStatus, type TaskSource,
@@ -174,6 +177,8 @@ function buildDemoSeed(): TaskBoardState {
         title: "整理右上角工具栏收纳动画与日历看板验收",
         notes: "小羊助理自动从今日对话提取并排入今日日程",
         dateKey: today,
+        scheduledTime: "10:30",
+        triggerAssistant: true,
         status: "todo",
         priority: "p1",
         source: "assistant",
@@ -463,11 +468,163 @@ export function ensureDemoTaskSeedIfEmpty(): void {
   persistAndEmit(buildDemoSeed());
 }
 
+/**
+ * Computes UTC epoch ms trigger instant from `YYYY-MM-DD` and `HH:MM` (or start of `HH:MM-HH:MM`)
+ * using the shared protocol wall-clock resolver (rejecting nonexistent dates and DST gaps,
+ * picking the first valid occurrence on fall-back DST overlap).
+ */
+export function computeTaskTriggerAt(
+  dateKey: string,
+  scheduledTime?: string,
+  timeZone?: string,
+): number | undefined {
+  if (!dateKey || dateKey === "backlog" || !scheduledTime) return undefined;
+  const resolved = resolveCalendarWallClockToEpochMs(dateKey, scheduledTime, timeZone);
+  return resolved === null ? undefined : resolved;
+}
+
+/**
+ * Returns whether the given `(dateKey, scheduledTime)` pair resolves to a real wall-clock
+ * trigger instant that can arm automatic assistant wake.
+ */
+export function canArmTaskScheduleWake(
+  dateKey: string,
+  scheduledTime?: string,
+  timeZone?: string,
+): boolean {
+  const normalizedDate = dateKey.trim();
+  const normalizedTime = (scheduledTime ?? "").trim();
+  if (!normalizedDate || normalizedDate === "backlog" || !isValidCalendarDateKey(normalizedDate)) {
+    return false;
+  }
+  if (!normalizedTime || !TASK_SCHEDULED_TIME_RE.test(normalizedTime)) {
+    return false;
+  }
+  return computeTaskTriggerAt(normalizedDate, normalizedTime, timeZone) !== undefined;
+}
+
+export type CreateTaskScheduleValidation =
+  | { ok: true; dateKey: string; scheduledTime?: string; triggerAssistant?: boolean }
+  | { ok: false; error: string };
+
+/**
+ * Validates create-dialog schedule fields without silently overriding an explicit
+ * `triggerAssistant: false` or silently disarming a checked wake switch on empty time.
+ */
+export function validateCreateTaskSchedule(input: {
+  dateKey: string;
+  scheduledTime: string;
+  triggerAssistant: boolean;
+  timeZone?: string;
+}): CreateTaskScheduleValidation {
+  const dateKey = input.dateKey.trim();
+  if (!dateKey || (dateKey !== "backlog" && !isValidCalendarDateKey(dateKey))) {
+    return { ok: false, error: "排期日期无效，请填写合法的 YYYY-MM-DD 或 backlog" };
+  }
+  const rawSched = input.scheduledTime.trim();
+  if (rawSched && !TASK_SCHEDULED_TIME_RE.test(rawSched)) {
+    return { ok: false, error: "触发时段格式应为 HH:MM 或 HH:MM-HH:MM，如 09:30 或 14:00-15:00" };
+  }
+  if (dateKey === "backlog" && (rawSched || input.triggerAssistant)) {
+    return { ok: false, error: "待排期任务没有具体日期，无法开启定时自动唤醒；请先选择具体排期日期" };
+  }
+  if (!rawSched) {
+    if (input.triggerAssistant) {
+      return { ok: false, error: "开启到点唤醒小羊需要先填写触发时段（如 09:30）" };
+    }
+    return { ok: true, dateKey };
+  }
+  if (computeTaskTriggerAt(dateKey, rawSched, input.timeZone) === undefined) {
+    return { ok: false, error: "该时段在当前时区不存在（如夏令时跳变空窗），请调整时间" };
+  }
+  return {
+    ok: true,
+    dateKey,
+    scheduledTime: rawSched,
+    triggerAssistant: input.triggerAssistant,
+  };
+}
+
+export type DetailScheduleDraftState = {
+  canArmWake: boolean;
+  isInvalid: boolean;
+  helperText: string;
+};
+
+/**
+ * Evaluates live draft validity for the detail modal schedule input so invalid text
+ * (e.g. `28:67`, backlog time, DST gap) immediately disables the wake switch instead
+ * of reflecting a stale stored schedule behind an invalid draft.
+ */
+export function evaluateDetailScheduleDraft(input: {
+  dateKey: string;
+  draftTime: string;
+  triggerAssistant?: boolean;
+  lastTriggeredLabel?: string;
+  timeZone?: string;
+}): DetailScheduleDraftState {
+  const dateKey = input.dateKey.trim();
+  const trimmed = input.draftTime.trim();
+  if (dateKey === "backlog") {
+    return {
+      canArmWake: false,
+      isInvalid: trimmed.length > 0,
+      helperText: "待排期任务需先指定具体日期和时段",
+    };
+  }
+  if (!trimmed) {
+    return {
+      canArmWake: false,
+      isInvalid: false,
+      helperText: "需先填写触发时段后开启",
+    };
+  }
+  if (!TASK_SCHEDULED_TIME_RE.test(trimmed)) {
+    return {
+      canArmWake: false,
+      isInvalid: true,
+      helperText: "时段格式应为 HH:MM 或 HH:MM-HH:MM",
+    };
+  }
+  if (!canArmTaskScheduleWake(dateKey, trimmed, input.timeZone)) {
+    return {
+      canArmWake: false,
+      isInvalid: true,
+      helperText: "该时段在当前时区不存在，请调整",
+    };
+  }
+  return {
+    canArmWake: true,
+    isInvalid: false,
+    helperText: input.lastTriggeredLabel
+      ? `已于 ${input.lastTriggeredLabel} 触发`
+      : input.triggerAssistant
+        ? "到点自动查看、调研并回复"
+        : "仅记录排期时段，不自动唤醒小羊",
+  };
+}
+
+/**
+ * Preserves an explicit OFF (or ON) wake choice across clearing and retyping a time
+ * inside the same dialog session; only defaults to ON for previously unscheduled tasks.
+ */
+export function resolveRetypedWakePreference(
+  sessionWakePref: boolean | null,
+  currentTriggerAssistant: boolean | undefined,
+): boolean {
+  if (sessionWakePref !== null) return sessionWakePref;
+  if (currentTriggerAssistant === false) return false;
+  return true;
+}
+
 export function createTaskCard(input: {
   title: string;
   goal?: string;
   notes?: string;
   dateKey?: string;
+  scheduledTime?: string;
+  triggerAt?: number;
+  triggerAssistant?: boolean;
   status?: TaskStatus;
   priority?: TaskPriority;
   assigneeAgentKey?: string;
@@ -479,12 +636,46 @@ export function createTaskCard(input: {
   trace?: TaskExecutionTrace;
 }): TaskCard {
   const now = Date.now();
+  const rawDateKey = input.dateKey?.trim();
+  const dateKey =
+    !rawDateKey
+      ? formatDateKey(now)
+      : rawDateKey === "backlog" || isValidCalendarDateKey(rawDateKey)
+        ? rawDateKey
+        : formatDateKey(now);
+  const rawSched = input.scheduledTime?.trim();
+  const validFormatSched = rawSched && TASK_SCHEDULED_TIME_RE.test(rawSched) ? rawSched : undefined;
+  const explicitTriggerAt =
+    typeof input.triggerAt === "number" && Number.isSafeInteger(input.triggerAt) && input.triggerAt > 0
+      ? input.triggerAt
+      : undefined;
+  const computedTriggerAt =
+    explicitTriggerAt === undefined && validFormatSched
+      ? computeTaskTriggerAt(dateKey, validFormatSched)
+      : undefined;
+  // Reject nonexistent wall-clock times (e.g. DST spring-forward gap) and undated backlog schedules unless explicit triggerAt exists.
+  const canSchedule = explicitTriggerAt !== undefined || computedTriggerAt !== undefined;
+  const scheduledTime = validFormatSched && canSchedule ? validFormatSched : undefined;
+  const triggerAt = explicitTriggerAt ?? computedTriggerAt;
+  const explicitTriggerFalse = canSchedule && input.triggerAssistant === false;
+  const triggerAssistant =
+    canSchedule &&
+    (typeof input.triggerAssistant === "boolean"
+      ? input.triggerAssistant
+      : Boolean(scheduledTime || triggerAt));
   const card: TaskCard = {
     id: makeId("task"),
     title: input.title.trim(),
     ...(input.goal?.trim() ? { goal: input.goal.trim() } : {}),
     ...(input.notes?.trim() ? { notes: input.notes.trim() } : {}),
-    dateKey: input.dateKey || formatDateKey(now),
+    dateKey,
+    ...(scheduledTime ? { scheduledTime } : {}),
+    ...(triggerAt !== undefined ? { triggerAt } : {}),
+    ...(triggerAssistant
+      ? { triggerAssistant: true }
+      : explicitTriggerFalse
+        ? { triggerAssistant: false }
+        : {}),
     status: input.status ?? "todo",
     priority: input.priority ?? "p1",
     ...(input.assigneeAgentKey ? { assigneeAgentKey: input.assigneeAgentKey } : {}),
@@ -505,7 +696,46 @@ export function updateTaskCard(id: string, patch: Partial<Omit<TaskCard, "id" | 
   let updated: TaskCard | null = null;
   const tasks = state.tasks.map((t) => {
     if (t.id !== id) return t;
-    updated = { ...t, ...patch, updatedAt: Date.now() };
+    const next: TaskCard = { ...t, ...patch, updatedAt: Date.now() };
+    if (Object.hasOwn(patch, "dateKey")) {
+      const candidate = patch.dateKey?.trim() || "backlog";
+      if (candidate !== "backlog" && !isValidCalendarDateKey(candidate)) {
+        next.dateKey = t.dateKey;
+      } else {
+        next.dateKey = candidate;
+      }
+    }
+    const dateActuallyChanged = next.dateKey !== t.dateKey;
+    const schedTouched = dateActuallyChanged || Object.hasOwn(patch, "scheduledTime");
+    if (Object.hasOwn(patch, "scheduledTime")) {
+      const s = patch.scheduledTime?.trim();
+      if (s && TASK_SCHEDULED_TIME_RE.test(s)) next.scheduledTime = s;
+      else delete next.scheduledTime;
+    }
+    if (schedTouched && !Object.hasOwn(patch, "triggerAt")) {
+      const recomputed = computeTaskTriggerAt(next.dateKey, next.scheduledTime);
+      if (recomputed !== undefined) next.triggerAt = recomputed;
+      else {
+        delete next.triggerAt;
+        if (next.dateKey === "backlog") {
+          // Moving to backlog has no date: disarm automatic wake so card never promises an unfireable trigger.
+          delete next.triggerAssistant;
+          delete next.scheduledTime;
+        } else if (next.scheduledTime) {
+          // Nonexistent wall-clock time (e.g. DST gap): revert invalid schedule instead of shifting silently.
+          if (t.scheduledTime) next.scheduledTime = t.scheduledTime;
+          else delete next.scheduledTime;
+          if (t.triggerAt !== undefined) next.triggerAt = t.triggerAt;
+        }
+      }
+    }
+    if (next.triggerAssistant !== undefined && next.triggerAt === undefined && !(next.dateKey !== "backlog" && next.scheduledTime)) {
+      delete next.triggerAssistant;
+    }
+    if (next.triggerAt !== undefined && next.lastTriggeredAt !== undefined && next.triggerAt > next.lastTriggeredAt) {
+      delete next.lastTriggeredAt;
+    }
+    updated = next;
     return updated;
   });
   if (!updated) return null;

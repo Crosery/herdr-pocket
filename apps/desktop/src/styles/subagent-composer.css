@@ -841,3 +841,92 @@
   color: var(--muted);
   min-width: 0;
 }
+
+/* Brand Queen / Worker sticker styling & strict bounded height so roster never grows infinitely */
+.swarm-roster-panel {
+  max-height: min(520px, 68vh);
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+}
+
+.swarm-roster-list {
+  flex: 1 1 auto;
+  min-height: 0;
+  max-height: 220px;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+}
+
+.swarm-roster-avatar-wrap {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 20px;
+  height: 20px;
+  flex: none;
+}
+
+.swarm-roster-avatar {
+  width: 18px;
+  height: 18px;
+  border-radius: 50%;
+  object-fit: cover;
+  display: block;
+  flex: none;
+}
+
+.swarm-roster-avatar-wrap .swarm-hive-dot {
+  position: absolute;
+  right: -1px;
+  bottom: -1px;
+  width: 7px;
+  height: 7px;
+  border: 1.5px solid var(--surface);
+}
+
+.swarm-queen-ring {
+  fill: var(--surface);
+  stroke: color-mix(in srgb, var(--accent-text) 52%, var(--divider));
+  stroke-width: 1.8;
+}
+
+.swarm-graph-queen.is-live .swarm-queen-halo {
+  animation: swarm-queen-breathe 2.6s ease-in-out infinite;
+  transform-box: fill-box;
+  transform-origin: center;
+}
+
+@keyframes swarm-queen-breathe {
+  0%, 100% { opacity: 0.65; transform: scale(1); }
+  50% { opacity: 1; transform: scale(1.07); }
+}
+
+.swarm-queen-pill-bg {
+  fill: var(--surface);
+  stroke: color-mix(in srgb, var(--line-pink) 75%, var(--divider));
+  stroke-width: 0.9;
+}
+
+.swarm-worker-ring {
+  fill: var(--surface);
+  stroke: var(--divider);
+  stroke-width: 1.4;
+  transition: stroke 0.14s ease, transform 0.14s ease;
+}
+
+.swarm-graph-worker.status-working .swarm-worker-ring {
+  stroke: color-mix(in srgb, var(--mint-text) 72%, var(--divider));
+  stroke-width: 1.8;
+}
+
+.swarm-graph-worker.is-hot .swarm-worker-ring {
+  stroke: var(--accent-text);
+  stroke-width: 2;
+}
+
+.swarm-worker-pulse {
+  stroke: var(--surface);
+  stroke-width: 1.4;
+}

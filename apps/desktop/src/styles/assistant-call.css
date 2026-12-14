@@ -1138,3 +1138,727 @@
   background: var(--surface-2);
   color: var(--ink);
 }
+
+/* ── ChatGPT Dot Centered Hero + Top Floating Mascot + Grok Orbital Thinking + Drag-Drop ── */
+.assistant-pane-root.is-dot-stage {
+  position: relative;
+  max-width: none;
+  width: 100%;
+}
+
+.asst-drop-veil {
+  position: absolute;
+  inset: 12px;
+  z-index: 80;
+  border-radius: 20px;
+  border: 2px dashed var(--primary);
+  background: color-mix(in srgb, var(--bg) 82%, var(--accent-soft));
+  backdrop-filter: blur(10px);
+  display: grid;
+  place-items: center;
+  pointer-events: none;
+  animation: asst-fade-in 160ms ease both;
+}
+
+.asst-drop-card {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 8px;
+  padding: 24px 32px;
+  border-radius: 18px;
+  background: var(--surface);
+  border: 1px solid var(--line-pink);
+  box-shadow: var(--shadow-lg);
+  text-align: center;
+}
+
+.asst-drop-ic {
+  width: 44px;
+  height: 44px;
+  border-radius: 14px;
+  background: var(--accent-soft);
+  color: var(--accent-text);
+  display: grid;
+  place-items: center;
+}
+
+.asst-drop-card strong {
+  font-size: calc(15px * var(--ts, 1));
+  color: var(--ink);
+}
+
+.asst-drop-card span {
+  font-size: calc(12px * var(--ts, 1));
+  color: var(--muted);
+}
+
+/* Top-Center Floating Mascot Anchor during active chat (ChatGPT Dot red-box parity) */
+.asst-dot-top-bar {
+  flex: none;
+  width: 100%;
+  max-width: 780px;
+  margin: 0 auto;
+  padding: 2px 18px 8px;
+  display: grid;
+  grid-template-columns: 1fr auto 1fr;
+  align-items: center;
+  gap: 8px;
+}
+
+.asst-dot-top-actions {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 6px;
+}
+
+.asst-dot-mascot-anchor {
+  appearance: none;
+  border: 0;
+  background: transparent;
+  padding: 4px 10px 2px;
+  display: inline-flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 2px;
+  position: relative;
+  cursor: pointer;
+  animation: asst-dot-float-in 380ms cubic-bezier(0.22, 1, 0.36, 1) both;
+}
+
+.asst-dot-mascot-halo {
+  position: absolute;
+  top: 2px;
+  width: 52px;
+  height: 52px;
+  border-radius: 50%;
+  background: radial-gradient(circle, color-mix(in srgb, var(--primary) 26%, transparent) 0%, transparent 72%);
+  pointer-events: none;
+  transition: transform 0.3s ease, opacity 0.3s ease;
+}
+
+.asst-dot-mascot-anchor.is-thinking .asst-dot-mascot-halo {
+  animation: asst-mascot-aura-pulse 1.8s ease-in-out infinite;
+}
+
+.asst-dot-mascot-img {
+  position: relative;
+  z-index: 1;
+  width: 46px;
+  height: 46px;
+  object-fit: contain;
+  filter: drop-shadow(0 6px 12px color-mix(in srgb, var(--ink) 12%, transparent));
+  animation: asst-gentle-levitate 4.4s ease-in-out infinite;
+}
+
+.asst-dot-name-pill {
+  position: relative;
+  z-index: 1;
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 2px 10px;
+  border-radius: 999px;
+  background: color-mix(in srgb, var(--surface) 88%, var(--surface-2));
+  border: 1px solid color-mix(in srgb, var(--divider) 80%, transparent);
+  color: var(--ink);
+  font-size: calc(12px * var(--ts, 1));
+  font-weight: 650;
+  box-shadow: 0 2px 8px color-mix(in srgb, var(--ink) 5%, transparent);
+  max-width: 240px;
+}
+
+.asst-dot-driver-chip {
+  font-size: calc(10.5px * var(--ts, 1));
+  font-weight: 550;
+  color: var(--accent-text);
+  padding-left: 5px;
+  border-left: 1px solid var(--divider);
+  max-width: 120px;
+}
+
+/* Welcome / Idle Centered Dot Hero (image-39 parity) */
+.assistant-pane-root[data-chatui-parity="1"] .asst-chat-scroll.is-welcome {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+}
+
+.assistant-pane-root[data-chatui-parity="1"] .asst-chat-column.is-welcome {
+  align-items: center;
+  justify-content: center;
+  min-height: 100%;
+  padding: 16px 0 24px;
+}
+
+.asst-dot-welcome {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  text-align: center;
+  max-width: 520px;
+  gap: 12px;
+  animation: asst-dot-float-in 420ms cubic-bezier(0.22, 1, 0.36, 1) both;
+}
+
+.asst-dot-welcome-mascot-wrap {
+  position: relative;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  margin-bottom: 4px;
+}
+
+.asst-dot-speech-bubble {
+  position: relative;
+  margin-bottom: 8px;
+  padding: 6px 14px;
+  border-radius: 16px;
+  background: var(--surface-2);
+  border: 1px solid color-mix(in srgb, var(--divider) 75%, transparent);
+  color: var(--ink);
+  font-size: calc(13px * var(--ts, 1));
+  font-weight: 600;
+  box-shadow: 0 4px 14px color-mix(in srgb, var(--ink) 6%, transparent);
+  animation: asst-bubble-pop 460ms cubic-bezier(0.34, 1.56, 0.64, 1) 120ms both;
+}
+
+.asst-dot-speech-bubble::after {
+  content: "";
+  position: absolute;
+  left: 50%;
+  bottom: -5px;
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  background: var(--surface-2);
+  border: 1px solid color-mix(in srgb, var(--divider) 75%, transparent);
+  transform: translateX(-50%);
+}
+
+.asst-dot-welcome-mascot {
+  appearance: none;
+  border: 0;
+  background: transparent;
+  position: relative;
+  width: 112px;
+  height: 112px;
+  display: grid;
+  place-items: center;
+  cursor: pointer;
+}
+
+.asst-dot-welcome-aura {
+  position: absolute;
+  inset: 4px;
+  border-radius: 50%;
+  background: radial-gradient(
+    circle,
+    color-mix(in srgb, var(--primary) 24%, transparent) 0%,
+    color-mix(in srgb, var(--accent-soft) 55%, transparent) 46%,
+    transparent 74%
+  );
+  animation: asst-mascot-aura-pulse 3.6s ease-in-out infinite;
+}
+
+.asst-dot-welcome-mascot img {
+  position: relative;
+  z-index: 1;
+  width: 96px;
+  height: 96px;
+  object-fit: contain;
+  filter: drop-shadow(0 12px 22px color-mix(in srgb, var(--ink) 14%, transparent));
+  animation: asst-gentle-levitate 4s ease-in-out infinite;
+}
+
+.asst-dot-welcome-title {
+  margin: 0;
+  font-size: calc(24px * var(--ts, 1));
+  font-weight: 750;
+  letter-spacing: -0.02em;
+  color: var(--ink);
+}
+
+.asst-dot-welcome-sub {
+  margin: 0;
+  font-size: calc(13.5px * var(--ts, 1));
+  line-height: 1.6;
+  color: var(--muted);
+  max-width: 440px;
+}
+
+.asst-dot-suggestions {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: center;
+  gap: 8px;
+  margin-top: 6px;
+}
+
+.asst-dot-suggestion-pill {
+  appearance: none;
+  border: 1px solid var(--divider);
+  background: var(--surface);
+  color: var(--ink);
+  padding: 7px 14px;
+  border-radius: 999px;
+  font-size: calc(12.5px * var(--ts, 1));
+  font-weight: 520;
+  cursor: pointer;
+  box-shadow: 0 2px 6px color-mix(in srgb, var(--ink) 4%, transparent);
+  transition: border-color 0.14s ease, background 0.14s ease, transform 0.14s cubic-bezier(0.34, 1.56, 0.64, 1);
+}
+
+.asst-dot-suggestion-pill:hover {
+  border-color: var(--line-pink);
+  background: color-mix(in srgb, var(--accent-soft) 65%, var(--surface));
+  transform: translateY(-1px);
+}
+
+.asst-dot-suggestion-pill.is-highlight {
+  border-color: color-mix(in srgb, var(--warn-text) 40%, var(--divider));
+  background: var(--warn-soft);
+  color: var(--warn-text);
+  font-weight: 600;
+}
+
+/* Grok Orbital Constellation + ChatGPT Dot Thinking Pill (replaces flat static dot) */
+.bubble-row.assistant.is-thinking-row {
+  padding-top: 2px;
+}
+
+.asst-think-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 10px;
+  padding: 8px 14px 8px 10px;
+  border-radius: 999px;
+  background: color-mix(in srgb, var(--surface) 88%, var(--surface-2));
+  border: 1px solid color-mix(in srgb, var(--line-pink) 42%, var(--divider));
+  box-shadow: 0 4px 16px color-mix(in srgb, var(--primary) 10%, transparent);
+  max-width: 100%;
+  animation: asst-fade-in 200ms cubic-bezier(0.22, 1, 0.36, 1) both;
+}
+
+.asst-think-pill.is-compact {
+  padding: 5px 11px 5px 8px;
+  gap: 8px;
+}
+
+.asst-think-orb {
+  position: relative;
+  width: 24px;
+  height: 24px;
+  display: inline-grid;
+  place-items: center;
+  flex: none;
+}
+
+.asst-think-aura {
+  position: absolute;
+  inset: -2px;
+  border-radius: 50%;
+  background: radial-gradient(circle, color-mix(in srgb, var(--primary) 42%, transparent) 0%, transparent 72%);
+  animation: asst-orb-breathe 2.2s ease-in-out infinite;
+}
+
+.asst-think-ring {
+  position: absolute;
+  inset: 1px;
+  border-radius: 50%;
+  background: conic-gradient(
+    from 0deg,
+    transparent 0deg,
+    var(--primary) 110deg,
+    color-mix(in srgb, var(--sky-text) 85%, var(--primary)) 220deg,
+    transparent 330deg
+  );
+  -webkit-mask: radial-gradient(farthest-side, transparent calc(100% - 2px), black calc(100% - 1.5px));
+  mask: radial-gradient(farthest-side, transparent calc(100% - 2px), black calc(100% - 1.5px));
+  animation: asst-orb-spin 1.8s linear infinite;
+}
+
+.asst-think-orbit {
+  position: absolute;
+  inset: 0;
+  animation: asst-orb-spin 3.2s linear infinite reverse;
+}
+
+.asst-think-spark {
+  position: absolute;
+  width: 3.5px;
+  height: 3.5px;
+  border-radius: 50%;
+  background: var(--primary);
+  box-shadow: 0 0 6px color-mix(in srgb, var(--primary) 65%, transparent);
+}
+
+.asst-think-spark.s1 { top: 0; left: 50%; transform: translateX(-50%); }
+.asst-think-spark.s2 { bottom: 2px; left: 2px; opacity: 0.78; background: var(--sky-text); }
+.asst-think-spark.s3 { bottom: 2px; right: 2px; opacity: 0.65; background: var(--accent-text); }
+
+.asst-think-core {
+  position: relative;
+  width: 9px;
+  height: 9px;
+  border-radius: 50%;
+  background: linear-gradient(135deg, var(--primary), color-mix(in srgb, var(--sky-text) 65%, var(--primary)));
+  animation: asst-core-morph 1.9s ease-in-out infinite;
+}
+
+.asst-think-text {
+  font-size: calc(13px * var(--ts, 1));
+  font-weight: 560;
+  background: linear-gradient(
+    90deg,
+    var(--muted) 0%,
+    var(--ink) 42%,
+    var(--accent-text) 52%,
+    var(--muted) 100%
+  );
+  background-size: 220% 100%;
+  -webkit-background-clip: text;
+  background-clip: text;
+  color: transparent;
+  animation: asst-text-shimmer 2.1s linear infinite;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.asst-think-dots {
+  display: inline-flex;
+  align-items: center;
+  gap: 3.5px;
+  padding: 2px 2px 0;
+  flex: none;
+}
+
+.asst-think-dots > span {
+  width: 4.5px;
+  height: 4.5px;
+  border-radius: 50%;
+  background: var(--accent-text);
+  animation: asst-dot-wave 1.15s cubic-bezier(0.45, 0.05, 0.55, 0.95) infinite;
+}
+
+.asst-think-dots > span:nth-child(2) { animation-delay: 0.16s; }
+.asst-think-dots > span:nth-child(3) { animation-delay: 0.32s; }
+
+/* Refined Semantic Timeline Execution Chain (image-42 upgrade) */
+.asst-exec-chain.is-timeline {
+  border: 1px solid color-mix(in srgb, var(--divider) 78%, transparent);
+  background: color-mix(in srgb, var(--surface) 76%, var(--surface-2));
+  border-radius: 12px;
+  overflow: hidden;
+  max-width: min(100%, 620px);
+}
+
+.asst-exec-chain.is-timeline .asst-exec-head {
+  width: 100%;
+  padding: 7px 10px;
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  border: 0;
+  background: transparent;
+  color: var(--muted);
+  font-size: calc(12px * var(--ts, 1));
+  cursor: pointer;
+  text-align: left;
+}
+
+.asst-exec-chain.is-timeline .asst-exec-head:hover {
+  background: color-mix(in srgb, var(--surface-2) 70%, transparent);
+  color: var(--ink);
+}
+
+.asst-exec-lead-ic {
+  width: 20px;
+  height: 20px;
+  border-radius: 6px;
+  background: var(--accent-soft);
+  color: var(--accent-text);
+  display: inline-grid;
+  place-items: center;
+  flex: none;
+}
+
+.asst-exec-chev {
+  display: inline-flex;
+  color: var(--faint);
+  transition: transform 0.18s cubic-bezier(0.22, 1, 0.36, 1);
+  flex: none;
+}
+
+.asst-exec-chev.is-open {
+  transform: rotate(90deg);
+}
+
+.asst-exec-chain.is-timeline .asst-exec-steps {
+  padding: 4px 12px 10px;
+  border-top: 1px solid color-mix(in srgb, var(--divider) 65%, transparent);
+  display: flex;
+  flex-direction: column;
+  gap: 0;
+}
+
+.asst-exec-chain.is-timeline .asst-exec-step {
+  display: flex;
+  align-items: stretch;
+  gap: 9px;
+  min-height: 26px;
+}
+
+.asst-exec-rail {
+  width: 18px;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  flex: none;
+}
+
+.asst-exec-node {
+  width: 18px;
+  height: 18px;
+  border-radius: 50%;
+  background: var(--surface);
+  border: 1px solid color-mix(in srgb, var(--line-pink) 45%, var(--divider));
+  color: var(--accent-text);
+  display: inline-grid;
+  place-items: center;
+  flex: none;
+  margin-top: 3px;
+}
+
+.asst-exec-line {
+  width: 1.5px;
+  flex: 1 1 auto;
+  min-height: 8px;
+  background: linear-gradient(180deg, color-mix(in srgb, var(--line-pink) 55%, var(--divider)), var(--divider));
+  margin: 2px 0;
+}
+
+.asst-exec-text {
+  padding: 3px 0 6px;
+  font-size: calc(12px * var(--ts, 1));
+  line-height: 1.45;
+  color: var(--muted);
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
+/* Floating Rounded Pill Composer + Attachment Chips */
+.assistant-pane-root[data-chatui-parity="1"] .asst-composer-wrap .composer-card.is-dot-pill {
+  border-radius: 22px;
+  padding: 6px 10px 8px;
+  border: 1px solid color-mix(in srgb, var(--divider) 90%, transparent);
+  background: var(--surface);
+  box-shadow: 0 6px 24px color-mix(in srgb, var(--ink) 6%, transparent), 0 1px 2px color-mix(in srgb, var(--ink) 4%, transparent);
+  transition: border-color 0.16s ease, box-shadow 0.16s ease;
+}
+
+.assistant-pane-root[data-chatui-parity="1"] .asst-composer-wrap .composer-card.is-dot-pill:focus-within {
+  border-color: color-mix(in srgb, var(--primary) 55%, var(--divider));
+  box-shadow: 0 8px 28px color-mix(in srgb, var(--primary) 10%, transparent), var(--ring-focus);
+}
+
+.asst-attach-btn {
+  appearance: none;
+  width: 28px;
+  height: 28px;
+  border-radius: 50%;
+  border: 1px solid var(--divider);
+  background: var(--surface-2);
+  color: var(--ink);
+  display: inline-grid;
+  place-items: center;
+  cursor: pointer;
+  flex: none;
+  transition: background 0.14s ease, border-color 0.14s ease, color 0.14s ease, transform 0.12s ease;
+}
+
+.asst-attach-btn:hover {
+  border-color: var(--line-pink);
+  background: var(--accent-soft);
+  color: var(--accent-text);
+  transform: scale(1.04);
+}
+
+.asst-att-strip {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  padding: 6px 6px 2px;
+}
+
+.asst-att-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  max-width: 220px;
+  padding: 4px 6px 4px 5px;
+  border-radius: 10px;
+  border: 1px solid var(--divider);
+  background: var(--surface-2);
+  color: var(--ink);
+}
+
+.asst-att-thumb {
+  width: 28px;
+  height: 28px;
+  border-radius: 6px;
+  object-fit: cover;
+  flex: none;
+}
+
+.asst-att-ic {
+  width: 26px;
+  height: 26px;
+  border-radius: 7px;
+  background: var(--surface);
+  border: 1px solid var(--divider);
+  color: var(--accent-text);
+  display: inline-grid;
+  place-items: center;
+  flex: none;
+}
+
+.asst-att-meta {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+  gap: 1px;
+}
+
+.asst-att-meta strong {
+  font-size: calc(11.5px * var(--ts, 1));
+  font-weight: 600;
+}
+
+.asst-att-meta small {
+  font-size: calc(10px * var(--ts, 1));
+  color: var(--muted);
+}
+
+.asst-att-remove {
+  appearance: none;
+  border: 0;
+  background: transparent;
+  color: var(--faint);
+  width: 18px;
+  height: 18px;
+  border-radius: 50%;
+  display: inline-grid;
+  place-items: center;
+  cursor: pointer;
+  flex: none;
+}
+
+.asst-att-remove:hover {
+  background: var(--surface);
+  color: var(--ink);
+}
+
+.composer-send.is-dot-action {
+  width: 32px;
+  height: 32px;
+  padding: 0;
+  border-radius: 50%;
+  display: inline-grid;
+  place-items: center;
+}
+
+@keyframes asst-fade-in {
+  from { opacity: 0; transform: translateY(4px); }
+  to { opacity: 1; transform: translateY(0); }
+}
+
+@keyframes asst-dot-float-in {
+  0% { opacity: 0; transform: translateY(12px) scale(0.96); }
+  100% { opacity: 1; transform: translateY(0) scale(1); }
+}
+
+@keyframes asst-bubble-pop {
+  0% { opacity: 0; transform: translateY(6px) scale(0.88); }
+  100% { opacity: 1; transform: translateY(0) scale(1); }
+}
+
+@keyframes asst-gentle-levitate {
+  0%, 100% { transform: translateY(0); }
+  50% { transform: translateY(-4px); }
+}
+
+@keyframes asst-mascot-aura-pulse {
+  0%, 100% { opacity: 0.55; transform: scale(0.95); }
+  50% { opacity: 1; transform: scale(1.12); }
+}
+
+@keyframes asst-orb-breathe {
+  0%, 100% { opacity: 0.45; transform: scale(0.88); }
+  50% { opacity: 0.95; transform: scale(1.22); }
+}
+
+@keyframes asst-orb-spin {
+  to { transform: rotate(360deg); }
+}
+
+@keyframes asst-core-morph {
+  0%, 100% { transform: scale(0.92); border-radius: 50%; }
+  50% { transform: scale(1.12); border-radius: 42% 58% 54% 46% / 48% 44% 56% 52%; }
+}
+
+@keyframes asst-text-shimmer {
+  0% { background-position: 200% 0; }
+  100% { background-position: -200% 0; }
+}
+
+@keyframes asst-dot-wave {
+  0%, 65%, 100% { transform: translateY(0); opacity: 0.35; }
+  32% { transform: translateY(-4px); opacity: 1; }
+}
+
+:root[data-calm] .asst-dot-mascot-img,
+:root[data-blurred] .asst-dot-mascot-img,
+:root[data-calm] .asst-dot-welcome-mascot img,
+:root[data-blurred] .asst-dot-welcome-mascot img,
+:root[data-calm] .asst-dot-welcome-aura,
+:root[data-blurred] .asst-dot-welcome-aura {
+  animation-play-state: paused;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .asst-dot-mascot-anchor,
+  .asst-dot-mascot-img,
+  .asst-dot-welcome,
+  .asst-dot-welcome-mascot img,
+  .asst-dot-welcome-aura,
+  .asst-dot-speech-bubble,
+  .asst-think-aura,
+  .asst-think-ring,
+  .asst-think-orbit,
+  .asst-think-core,
+  .asst-think-text,
+  .asst-think-dots > span {
+    animation: none;
+  }
+  .asst-think-text {
+    color: var(--muted);
+    background: none;
+  }
+}
+
+/* Skip one-shot fade-in entrances in every pause state so they never freeze invisible. */
+html[data-app-focused="false"] .asst-drop-veil,
+html[data-app-focused="false"] .asst-dot-mascot-anchor,
+html[data-app-focused="false"] .asst-dot-welcome,
+html[data-app-focused="false"] .asst-dot-speech-bubble,
+html[data-app-focused="false"] .asst-think-pill,
+:root:is([data-idle], [data-calm], [data-blurred], [data-user-idle]) .asst-drop-veil,
+:root:is([data-idle], [data-calm], [data-blurred], [data-user-idle]) .asst-dot-mascot-anchor,
+:root:is([data-idle], [data-calm], [data-blurred], [data-user-idle]) .asst-dot-welcome,
+:root:is([data-idle], [data-calm], [data-blurred], [data-user-idle]) .asst-dot-speech-bubble,
+:root:is([data-idle], [data-calm], [data-blurred], [data-user-idle]) .asst-think-pill {
+  animation: none !important;
+}
