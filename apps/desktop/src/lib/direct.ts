@@ -504,9 +504,7 @@ export function shouldSkipWsStallPenaltyForLongRpc(input: DirectWsLongRpcTimeout
   const freshPong = input.lastPongAt > 0 && input.firedAt - input.lastPongAt <= WS_BIDIRECTIONAL_STALE_MS;
   const freshBidirectionalSinceStart =
     input.lastRealBidirectionalRxAt > 0 && input.lastRealBidirectionalRxAt >= input.startedAt;
-  const freshLoopbackSocket =
-    input.linkKind === "local" && input.firedAt - input.lastBidirectionalRxAt <= WS_BIDIRECTIONAL_STALE_MS;
-  return freshPong || freshBidirectionalSinceStart || freshLoopbackSocket;
+  return freshPong || freshBidirectionalSinceStart;
 }
 
 export interface DirectRelayFailoverInput {

@@ -90,6 +90,15 @@ test("LOOPBACK-STALL-01: healthy 127.0.0.1 loopback & WS links never suffer fals
     false,
   );
   assert.equal(shouldSkipWsStallPenaltyForLongRpc({ ...healthyLoopback, transportKind: "webrtc" }), false);
+  // Zombie loopback socket with zero pong and zero real bidirectional RPC replies MUST still evict
+  assert.equal(
+    shouldSkipWsStallPenaltyForLongRpc({
+      ...healthyLoopback,
+      lastPongAt: 0,
+      lastRealBidirectionalRxAt: 0,
+    }),
+    false,
+  );
 
   // High-load storm test: 1,000 concurrent/burst read timeouts across 24h uptime on healthy loopback
   // produce 0 false evictions, while injected missedPong or socket close immediately detects stall.
