@@ -1,11 +1,19 @@
 import { memo, useEffect, useId, useRef, useState } from "react";
-import type { CompanionMood } from "../lib/assistantAvatarStore";
+import {
+  assistantAvatarStore,
+  resolveCompanionCharacter,
+  resolveCompanionMoodAsset,
+  resolveCompanionMoodMotionVideo,
+  type CompanionMood,
+} from "../lib/assistantAvatarStore";
+import { assetUrl } from "../lib/bridge";
 import {
   createXiaoyangRig,
   deriveBusyMoodFromLabel,
   evaluateXiaoyangFrame,
   impulseXiaoyangMoodShift,
 } from "../lib/xiaoyangMotionEngine";
+import { useEnvironmentMotionPaused } from "./XiaoyangLivingSvg";
 
 const DEFAULT_THINKING_LABEL = "正在思考";
 const TERSE_THINKING_LABELS = new Set(["在想", "正在想"]);
@@ -56,7 +64,24 @@ export const AssistantThinkingOrb = memo(function AssistantThinkingOrb({
   const cleanLabel =
     !rawLabel || TERSE_THINKING_LABELS.has(rawLabel) ? DEFAULT_THINKING_LABEL : rawLabel;
   const activeMood: CompanionMood = mood ?? deriveBusyMoodFromLabel(cleanLabel);
+  const avatarId = assistantAvatarStore.use((s) => s.avatarId);
+  const character = resolveCompanionCharacter(avatarId);
+  const reducedMotion =
+    typeof window !== "undefined" && Boolean(window.matchMedia?.("(prefers-reduced-motion: reduce)").matches);
+  const motionPaused = useEnvironmentMotionPaused(reducedMotion);
+  const portraitSrc = assetUrl(resolveCompanionMoodAsset(character.id, activeMood, { staticOnly: motionPaused }));
+  const rawMotionVideo = resolveCompanionMoodMotionVideo(character.id, activeMood, { staticOnly: motionPaused });
+  const motionVideoSrc = rawMotionVideo
+    ? /^(?:https?:|blob:)/i.test(rawMotionVideo)
+      ? rawMotionVideo
+      : assetUrl(rawMotionVideo)
+    : null;
+  const [mediaFailed, setMediaFailed] = useState(false);
   const [elapsedSec, setElapsedSec] = useState(0);
+
+  useEffect(() => {
+    setMediaFailed(false);
+  }, [portraitSrc, motionVideoSrc]);
 
   const headRef = useRef<SVGGElement>(null);
   const earLRef = useRef<SVGGElement>(null);
@@ -173,6 +198,32 @@ export const AssistantThinkingOrb = memo(function AssistantThinkingOrb({
     >
       <span className="asst-think-orb" aria-hidden="true">
         <span className="asst-think-aura" />
+        {!mediaFailed ? (
+          <span className="asst-think-media-ring">
+            <img
+              src={portraitSrc}
+              alt=""
+              width={compact ? 26 : 32}
+              height={compact ? 26 : 32}
+              className="asst-think-media-img"
+              onError={() => setMediaFailed(true)}
+            />
+            {motionVideoSrc && !motionPaused ? (
+              <video
+                key={motionVideoSrc}
+                src={motionVideoSrc}
+                poster={portraitSrc}
+                className="asst-think-media-video"
+                autoPlay
+                loop
+                muted
+                playsInline
+                preload="metadata"
+                aria-hidden="true"
+              />
+            ) : null}
+          </span>
+        ) : (
         <svg className="asst-think-svg xy-think-sheep-svg" viewBox="0 0 32 32" width="28" height="28">
           <defs>
             <radialGradient id={faceGradId} cx="36%" cy="28%" r="74%">
@@ -271,6 +322,7 @@ export const AssistantThinkingOrb = memo(function AssistantThinkingOrb({
             />
           </g>
         </svg>
+        )}
       </span>
 
       <span className="asst-think-text">{cleanLabel}</span>

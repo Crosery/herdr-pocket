@@ -1,0 +1,776 @@
+/**
+ * Regression suite: hrp AI-friendliness (2026-12-14, branch fix/desktop-copy-swarm-video-portal-0328).
+ *
+ * Every case reproduces a real friction point an AI agent hit:
+ * - image-51: `hrp split --panes 4 --harness codex` reported `ready: true, status: "idle"`, then Codex
+ *   died with `account/read failed: workspace routing discovery timed out (code -32603)` and fell
+ *   back to zsh. (`hrp split` returned before readiness and never noticed the exit.)
+ * - "测试" space, omp:01a26fd7: after the split pane died the agent fell back to `herdr-core send|read|wait`
+ *   because hrp had no `--cwd`/`--model`, refused local terminal reads, and had no peer wait.
+ * - "测试" space, antigravity:82bf4d46: "通过 hrp 记录" tasks found no task verb (`NO_DIRECT_CLI_VERB`),
+ *   ended in a 450-line OpenCU GUI script, and hit Node's raw "Unknown option '--index'".
+ * - Taproom antigravity:4bf08e06: `hrp ls || hrp list` -> bare `unknown command`.
+ * - gpt-hook-supervisor (#24): `hrp agents tell X <text> --json` -> "Unknown option '--json'", and a
+ *   >4096-char tell -> opaque `invalid peer message`.
+ */
+import assert from "node:assert/strict";
+import { spawn } from "node:child_process";
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { createServer as createHttpServer, type Server as HttpServer } from "node:http";
+import { createServer, type Server } from "node:net";
+import { tmpdir } from "node:os";
+import { dirname, join } from "node:path";
+import test, { describe } from "node:test";
+import { fileURLToPath } from "node:url";
+import type { Agent } from "@herdr-pocket/protocol";
+import {
+  AGENT_WAIT_DEFAULT_TIMEOUT_MS,
+  PEER_TEXT_FORBIDDEN_CHAR_RE,
+  PEER_TEXT_MAX_CHARS,
+  SPLIT_READY_DEFAULT_TIMEOUT_MS,
+  SPLIT_READY_MIN_MS,
+  SPLIT_READY_STABLE_MS,
+  agentWaitOutcome,
+  closestMatches,
+  diagnoseStartupFailure,
+  guideParseError,
+  guideUnknownAgentsSubcommand,
+  guideUnknownCommand,
+  guideUnknownTasksSubcommand,
+  newPaneWatch,
+  normalizeSplitArgv,
+  normalizeTasksArgv,
+  observePane,
+  paneRecoveryNext,
+  parseBatchTasksPayload,
+  parseTimeoutSeconds,
+  preflightPeerText,
+} from "../src/hrpAiErgonomics.ts";
+import { renderHrpSkillBundle } from "../src/hrpSkill.ts";
+import { controlAddress } from "../src/platform.ts";
+import { lineSplitter } from "../src/util.ts";
+
+const HERE = dirname(fileURLToPath(import.meta.url));
+const CLI_PATH = join(HERE, "../src/cli.ts");
+
+/** Exact terminal text from image-51 (pane 3 after `hrp split --panes 4 --harness codex`). */
+const IMAGE_51_SCREEN = [
+  "Error: account/read failed: account/read failed: workspace routing discovery timed out (code -32603)",
+  "Using Node v26.13.0",
+  "",
+  " crosery  …/herdr-pocket  fix/issue-47-non-oauth-quotas-consumption !?  v26.7.0",
+  "→",
+].join("\n");
+
+const CODEX_COMPOSER_SCREEN = [
+  ">_ OpenAI Codex (v0.9)",
+  "model: gpt-x   directory: ~/repo",
+  "──────────────────────────────────────────────────────────────",
+  "›",
+  "──────────────────────────────────────────────────────────────",
+  "  ? for shortcuts                                 100% context left",
+].join("\n");
+
+function agent(localId: string, over: Partial<Agent> = {}): Agent {
+  return {
+    deviceId: "dev1",
+    key: `dev1/hc:${localId}`,
+    localId,
+    source: "hc",
+    harness: "codex",
+    status: "idle",
+    isShell: false,
+    updatedAt: 1_700_000_000_000,
+    cwd: "/repo",
+    ...over,
+  };
+}
+
+// ---------------------------------------------------------------------------
+// CLI harness: real cli.ts process + fake hostd control socket
+// ---------------------------------------------------------------------------
+
+interface FakeDaemon {
+  home: string;
+  requests: any[];
+  close(): Promise<void>;
+}
+
+async function fakeDaemon(handler: (req: any, n: Record<string, number>) => unknown): Promise<FakeDaemon> {
+  const home = mkdtempSync(join(tmpdir(), "hrp-ai-dx-"));
+  writeFileSync(join(home, "hostd.json"), JSON.stringify({ deviceId: "dev1", name: "workstation", token: "fixture-token", server: "http://127.0.0.1:9" }));
+  const requests: any[] = [];
+  const counts: Record<string, number> = {};
+  const server: Server = createServer((sock) => {
+    sock.on(
+      "data",
+      lineSplitter((line) => {
+        const req = JSON.parse(line);
+        requests.push(req);
+        const k = req.op === "peer" ? `peer:${req.action}` : req.op === "call" ? `call:${req.method}` : req.op;
+        counts[k] = (counts[k] ?? 0) + 1;
+        sock.end(`${JSON.stringify(handler(req, counts))}\n`);
+      }),
+    );
+    sock.on("error", () => {});
+  });
+  await new Promise<void>((r) => server.listen(controlAddress(home), r));
+  return {
+    home,
+    requests,
+    close: async () => {
+      await new Promise<void>((r) => server.close(() => r()));
+      rmSync(home, { recursive: true, force: true });
+    },
+  };
+}
+
+function runCli(
+  args: string[],
+  home: string,
+  extraEnv: Record<string, string> = {},
+  stdinText?: string,
+): Promise<{ status: number | null; stdout: string; stderr: string }> {
+  return new Promise((resolve, reject) => {
+    const env: Record<string, string> = {};
+    for (const [k, v] of Object.entries(process.env)) {
+      if (v === undefined) continue;
+      if (/^(HERDR_|HC_|UNIFLO_SESSION|HRP_OUTPUT)/.test(k)) continue;
+      env[k] = v;
+    }
+    Object.assign(env, { HERDR_POCKET_HOME: home, HERDR_POCKET_TERMINAL: "tself", ...extraEnv });
+    const child = spawn(process.execPath, [CLI_PATH, ...args], { env });
+    let stdout = "";
+    let stderr = "";
+    child.stdout.setEncoding("utf8").on("data", (c) => (stdout += c));
+    child.stderr.setEncoding("utf8").on("data", (c) => (stderr += c));
+    child.on("error", reject);
+    child.on("close", (status) => resolve({ status, stdout, stderr }));
+    if (stdinText !== undefined) {
+      child.stdin.end(stdinText);
+    } else {
+      child.stdin.end();
+    }
+  });
+}
+
+const stateOf = (agents: Agent[]) => ({
+  ok: true,
+  deviceId: "dev1",
+  connected: true,
+  sources: ["hc"],
+  local: agents.length,
+  tools: {},
+  devices: [{ id: "dev1", name: "workstation", kind: "host", online: true, lastSeenAt: 1 }],
+  agents,
+});
+
+function splitReceipt(harness: string, targets: string[]) {
+  return {
+    dryRun: false,
+    changed: true,
+    layoutCommitted: true,
+    spaceId: "sp1",
+    tabId: "tb1",
+    beforeRevision: 1,
+    afterRevision: 2,
+    requestId: null,
+    existingPaneCount: 1,
+    targetPaneCount: 1 + targets.length,
+    panesToCreate: targets.length,
+    harness,
+    gridPlan: { gridLabel: "2x1", totalPanes: 1 + targets.length },
+    createdPaneIds: targets.map((_, i) => `p${i}`),
+    unchangedPaneIds: ["p-self"],
+    createdTargets: targets,
+    // The host snapshot that lied in image-51: ready:true / idle right after spawning.
+    readiness: targets.map((t, i) => ({ paneId: `p${i}`, terminalId: t.split(":")[1], target: t, harness, ready: true, status: "idle" })),
+    layout: null,
+  };
+}
+
+// ---------------------------------------------------------------------------
+// Pure guidance
+// ---------------------------------------------------------------------------
+
+describe("near-miss commands answer with the command the AI meant", () => {
+  test("calendar/todo/board near-misses route straight to `hrp tasks` (测试 space: no more 450-line OpenCU GUI clicker)", () => {
+    for (const word of ["todo", "todos", "calendar", "schedule", "board", "kanban"]) {
+      const g = guideUnknownCommand(word);
+      assert.equal(g.code, "usage", word);
+      assert.deepEqual(g.didYouMean, ["hrp tasks"]);
+      assert.match(g.hint ?? "", /hrp tasks batch/);
+      assert.ok(g.example?.startsWith("hrp tasks add"));
+    }
+    assert.deepEqual(guideUnknownAgentsSubcommand("tasks").didYouMean, ["hrp tasks"]);
+    assert.deepEqual(guideUnknownTasksSubcommand("ad").didYouMean, ["hrp tasks add"]);
+  });
+
+  test("`hrp ls` / `hrp list` (Taproom session) route to `hrp agents list`", () => {
+    for (const word of ["ls", "list", "ps"]) {
+      const g = guideUnknownCommand(word);
+      assert.deepEqual(g.didYouMean, ["hrp agents list"]);
+      assert.match(g.example ?? "", /^hrp agents list/);
+    }
+  });
+
+  test("spawn-like verbs route to split with --task, peer verbs route under agents", () => {
+    for (const word of ["spawn", "create", "new", "launch", "start"]) {
+      const g = guideUnknownCommand(word);
+      assert.deepEqual(g.didYouMean, ["hrp split"]);
+      assert.match(g.example ?? "", /hrp split .*--harness .*--task/);
+    }
+    assert.deepEqual(guideUnknownCommand("tell").didYouMean, ["hrp agents tell"]);
+    assert.deepEqual(guideUnknownCommand("wait").didYouMean, ["hrp agents wait"]);
+    assert.deepEqual(guideUnknownAgentsSubcommand("create").didYouMean, ["hrp split"]);
+    assert.deepEqual(guideUnknownAgentsSubcommand("spawn").didYouMean, ["hrp split"]);
+  });
+
+  test("typos get did-you-mean, nonsense gets the help route, never a guess", () => {
+    assert.deepEqual(guideUnknownCommand("splt").didYouMean, ["hrp split"]);
+    assert.ok(guideUnknownCommand("whre").didYouMean?.includes("hrp where"));
+    assert.ok(guideUnknownAgentsSubcommand("wiat").didYouMean?.includes("hrp agents wait"));
+    const none = guideUnknownCommand("zzqqxx");
+    assert.equal(none.didYouMean, undefined);
+    assert.ok(none.next.includes("hrp --help"));
+    assert.deepEqual(closestMatches("", ["split"]), []);
+  });
+
+  test("Node parseArgs errors are rewritten: closest flag, valid list, no '-- \"--x\"' boilerplate (OpenCU `--index` evidence)", () => {
+    let err: unknown;
+    try {
+      throw new TypeError("Unknown option '--pane'. To specify a positional argument starting with a '-', place it at the end of the command after '--', as in '-- \"--pane\"");
+    } catch (e) {
+      err = e;
+    }
+    const g = guideParseError("split", err, ["--panes", "--harness", "--grid"]);
+    assert.deepEqual(g.didYouMean, ["--panes"]);
+    assert.doesNotMatch(g.message, /To specify a positional/);
+    assert.match(g.message, /Valid: --panes --harness --grid/);
+    const missing = guideParseError("split", new TypeError("Option '--panes <value>' argument missing"), ["--panes"]);
+    assert.match(missing.message, /--panes needs a value/);
+  });
+});
+
+describe("hrp split flag aliases", () => {
+  test("guessed aliases map onto real flags (both `--x v` and `--x=v`)", () => {
+    const r = normalizeSplitArgv(["--prompt", "do it", "--agent=codex", "--wait", "--message=hi", "--", "--prompt"]);
+    assert.ok(!("error" in r));
+    assert.deepEqual(r.argv, ["--task", "do it", "--harness=codex", "--wait-ready", "--task=hi", "--", "--prompt"]);
+    assert.deepEqual(r.aliased.map((a) => a.from), ["--prompt", "--agent", "--wait", "--message"]);
+  });
+
+  test("--cwd / --dir / --model answer with the composite that works (omp fell back to herdr-core send)", () => {
+    for (const flag of ["--cwd", "--dir=/tmp/x", "--workdir", "--model"]) {
+      const r = normalizeSplitArgv(["--panes", "2", flag]);
+      assert.ok("error" in r, flag);
+      assert.match(r.error.example ?? "", /--harness shell --wait-ready && hrp agents send --raw/);
+      assert.match(r.error.message, /Nothing changed/);
+    }
+  });
+});
+
+describe("peer message preflight mirrors peers.ts", () => {
+  test("limit and forbidden characters are exactly the host's (peers.ts validateText)", () => {
+    const src = readFileSync(join(HERE, "../src/peers.ts"), "utf8");
+    assert.ok(src.includes(`text.length > ${PEER_TEXT_MAX_CHARS}`), "PEER_TEXT_MAX_CHARS drifted from peers.ts");
+    assert.ok(src.includes(PEER_TEXT_FORBIDDEN_CHAR_RE.source), "forbidden-char regex drifted from peers.ts");
+  });
+
+  test(">4096 chars says how long and what to do instead (was opaque `invalid peer message`)", () => {
+    assert.equal(preflightPeerText("x".repeat(PEER_TEXT_MAX_CHARS), "agents tell"), null);
+    const g = preflightPeerText("x".repeat(PEER_TEXT_MAX_CHARS + 1), "agents tell");
+    assert.equal(g?.code, "MESSAGE_TOO_LONG");
+    assert.match(g!.message, /4097 characters/);
+    assert.match(g!.message, /4096/);
+    assert.match(g!.hint ?? "", /file/);
+  });
+
+  test("CR and other control characters are named with their position; empty text is caught", () => {
+    const cr = preflightPeerText("line one\r\nline two", "agents tell");
+    assert.equal(cr?.code, "MESSAGE_INVALID_CHARS");
+    assert.match(cr!.message, /U\+000D at index 8 \(carriage return/);
+    assert.equal(preflightPeerText("tab\tand\nnewline ok", "agents tell"), null);
+    assert.equal(preflightPeerText("   ", "agents tell")?.code, "MESSAGE_EMPTY");
+  });
+});
+
+describe("startup failure diagnosis", () => {
+  test("image-51 screen is classified as a Codex account/workspace routing failure", () => {
+    const d = diagnoseStartupFailure(IMAGE_51_SCREEN, "codex");
+    assert.equal(d.kind, "codex_account_routing");
+    assert.match(d.lastLine, /account\/read failed/);
+    assert.match(d.hint, /proxy|login/);
+  });
+
+  test("other startup failures are told apart", () => {
+    assert.equal(diagnoseStartupFailure("zsh: command not found: kimi", "kimi").kind, "launcher_not_found");
+    assert.equal(diagnoseStartupFailure("Error: 401 Unauthorized", "claude").kind, "auth_required");
+    assert.equal(diagnoseStartupFailure("You've hit your usage limit", "codex").kind, "quota");
+    assert.equal(diagnoseStartupFailure("connect ECONNREFUSED 127.0.0.1:7897", "codex").kind, "network");
+    assert.equal(diagnoseStartupFailure("bye", "omp").kind, "exited");
+    assert.equal(diagnoseStartupFailure("", "omp").lastLine, "");
+  });
+});
+
+describe("pane readiness state machine (image-51 false `ready: true`)", () => {
+  const T0 = 1_000_000;
+  test("an idle status right after spawn is NOT ready; the later shell fallback is `exited` with a diagnosis", () => {
+    let w = newPaneWatch("dev1/hc:t3", "codex", T0);
+    w = observePane(w, agent("t3"), "", T0 + 100, T0);
+    assert.equal(w.state, "starting", "the host snapshot said ready:true here");
+    w = observePane(w, agent("t3", { exitedToShell: true }), IMAGE_51_SCREEN, T0 + 3_000, T0);
+    assert.equal(w.state, "exited");
+    assert.equal(w.diagnosis?.kind, "codex_account_routing");
+    assert.match(w.reason ?? "", /exited back to the shell/);
+    assert.deepEqual(paneRecoveryNext(w), ["hrp agents read dev1/hc:t3 --lines 40", "hrp agents send --raw dev1/hc:t3 'codex'"]);
+    assert.equal(observePane(w, agent("t3"), CODEX_COMPOSER_SCREEN, T0 + 9_000, T0).state, "exited", "final states are sticky");
+  });
+
+  test("a pane that disappears after being seen is exited (测试 space: t4m3 vanished from agents list)", () => {
+    let w = newPaneWatch("dev1/hc:t4m3", "codex", T0);
+    w = observePane(w, undefined, "", T0 + 100, T0);
+    assert.equal(w.state, "missing");
+    w = observePane(w, agent("t4m3"), "", T0 + 600, T0);
+    assert.equal(w.state, "starting");
+    w = observePane(w, undefined, "", T0 + 1_200, T0);
+    assert.equal(w.state, "exited");
+    assert.match(w.reason ?? "", /closed/);
+  });
+
+  test("ready by drawn composer, never before the splash window", () => {
+    let w = newPaneWatch("dev1/hc:t5", "codex", T0);
+    w = observePane(w, agent("t5"), CODEX_COMPOSER_SCREEN, T0 + SPLIT_READY_MIN_MS - 1, T0);
+    assert.equal(w.state, "starting");
+    w = observePane(w, agent("t5"), CODEX_COMPOSER_SCREEN, T0 + SPLIT_READY_MIN_MS, T0);
+    assert.equal(w.state, "ready");
+    assert.equal(w.how, "composer");
+  });
+
+  test("ready by idle status + still screen; a loading banner or a changing screen keeps waiting", () => {
+    const still = "Welcome to omp\nmodel gemini · /help";
+    let w = newPaneWatch("dev1/hc:t6", "omp", T0);
+    w = observePane(w, agent("t6", { harness: "omp" }), still, T0 + SPLIT_READY_MIN_MS, T0);
+    assert.equal(w.state, "starting");
+    w = observePane(w, agent("t6", { harness: "omp" }), still, T0 + SPLIT_READY_MIN_MS + SPLIT_READY_STABLE_MS, T0);
+    assert.equal(w.state, "ready");
+    assert.equal(w.how, "stable");
+
+    let l = newPaneWatch("dev1/hc:t7", "omp", T0);
+    const loading = "omp\nLoading extensions…";
+    l = observePane(l, agent("t7", { harness: "omp" }), loading, T0 + SPLIT_READY_MIN_MS, T0);
+    l = observePane(l, agent("t7", { harness: "omp" }), loading, T0 + SPLIT_READY_MIN_MS * 4, T0);
+    assert.equal(l.state, "starting");
+
+    let busy = newPaneWatch("dev1/hc:t8", "omp", T0);
+    busy = observePane(busy, agent("t8", { harness: "omp", status: "working" }), still, T0 + SPLIT_READY_MIN_MS, T0);
+    busy = observePane(busy, agent("t8", { harness: "omp", status: "working" }), still, T0 + SPLIT_READY_MIN_MS * 4, T0);
+    assert.equal(busy.state, "starting", "working at startup is not ready");
+  });
+
+  test("a startup question blocks instead of being answered by the task's Enter", () => {
+    let w = newPaneWatch("dev1/hc:t9", "claude", T0);
+    w = observePane(w, agent("t9", { harness: "claude" }), "Do you trust the files in this folder?\n❯ 1. Yes, proceed", T0 + 200, T0);
+    assert.equal(w.state, "blocked");
+    assert.deepEqual(paneRecoveryNext(w), ["hrp agents read dev1/hc:t9 --lines 40", "hrp agents keys dev1/hc:t9 Enter"]);
+  });
+
+  test("shell panes are ready as soon as they are listed", () => {
+    const w = observePane(newPaneWatch("dev1/hc:t10", "shell", T0), agent("t10", { harness: "zsh", isShell: true }), "", T0, T0);
+    assert.equal(w.state, "ready");
+    assert.equal(w.how, "shell");
+  });
+});
+
+describe("agents wait + timeouts + named constants", () => {
+  test("only `working` keeps waiting", () => {
+    assert.equal(agentWaitOutcome(undefined), "missing");
+    assert.equal(agentWaitOutcome({ status: "working" }), "working");
+    assert.equal(agentWaitOutcome({ status: "idle" }), "idle");
+    assert.equal(agentWaitOutcome({ status: "done" }), "idle");
+    assert.equal(agentWaitOutcome({ status: "blocked" }), "blocked");
+    assert.equal(agentWaitOutcome({ status: "working", exitedToShell: true }), "exited");
+  });
+
+  test("--timeout accepts seconds and minutes, rejects junk", () => {
+    assert.equal(parseTimeoutSeconds("45"), 45_000);
+    assert.equal(parseTimeoutSeconds("90s"), 90_000);
+    assert.equal(parseTimeoutSeconds("2m"), 120_000);
+    assert.equal(parseTimeoutSeconds("0"), null);
+    assert.equal(parseTimeoutSeconds("-3"), null);
+    assert.equal(parseTimeoutSeconds("soon"), null);
+    assert.equal(parseTimeoutSeconds(undefined), null);
+  });
+
+  test("readiness budgets reuse hostd's first-task constants instead of new magic windows", () => {
+    const src = readFileSync(join(HERE, "../src/firsttask.ts"), "utf8");
+    assert.ok(src.includes(`o.timeoutMs ?? ${SPLIT_READY_DEFAULT_TIMEOUT_MS.toLocaleString("en-US").replace(/,/g, "_")}`));
+    assert.ok(src.includes(`o.minMs ?? ${SPLIT_READY_MIN_MS}`));
+    assert.ok(src.includes(`o.stableMs ?? ${SPLIT_READY_STABLE_MS}`));
+    assert.equal(AGENT_WAIT_DEFAULT_TIMEOUT_MS, 600_000);
+  });
+
+  test("skill reference documents the new paths and SKILL.md stays within its 40-line budget", () => {
+    const bundle = renderHrpSkillBundle();
+    assert.ok(bundle.lines <= 40);
+    const platform = bundle.references["reference/platform.md"] ?? "";
+    assert.ok(platform.length > 0, "platform.md rendered");
+    for (const needle of ["--wait-ready", "--task", "PANE_NOT_READY", "codex_account_routing", "hrp agents wait", "4096", "hrp tasks batch", "/v1/host/tasks", "no `--cwd`"]) {
+      assert.ok(platform.includes(needle), `platform.md missing ${needle}`);
+    }
+  });
+
+  test("tasks flag alias normalization & batch payload preflight", () => {
+    assert.deepEqual(
+      normalizeTasksArgv(["--date_key", "2026-12-15", "--scheduled-time=09:30", "--note", "hi", "--q", "foo"]),
+      ["--date", "2026-12-15", "--time=09:30", "--notes", "hi", "--query", "foo"],
+    );
+    const arrOk = parseBatchTasksPayload('[{"title":"A"},{"title":"B"}]');
+    assert.ok("tasks" in arrOk && arrOk.tasks.length === 2);
+    const objOk = parseBatchTasksPayload('{"tasks":[{"title":"C"}]}');
+    assert.ok("tasks" in objOk && objOk.tasks.length === 1);
+    assert.ok("error" in parseBatchTasksPayload(""));
+    assert.ok("error" in parseBatchTasksPayload("{not json"));
+    assert.ok("error" in parseBatchTasksPayload("[]"));
+    assert.ok("error" in parseBatchTasksPayload('[{"title":"ok"},{"notes":"missing title"}]'));
+  });
+});
+
+// ---------------------------------------------------------------------------
+// End to end through the real CLI
+// ---------------------------------------------------------------------------
+
+async function fakeTaskRelay(
+  handler: (method: string, path: string, body: any, auth: string | undefined) => { status: number; body: unknown },
+): Promise<{ home: string; requests: Array<{ method: string; path: string; body: any; auth: string | undefined }>; close(): Promise<void> }> {
+  const requests: Array<{ method: string; path: string; body: any; auth: string | undefined }> = [];
+  const server: HttpServer = createHttpServer((req, res) => {
+    const chunks: Buffer[] = [];
+    req.on("data", (c) => chunks.push(Buffer.isBuffer(c) ? c : Buffer.from(c)));
+    req.on("end", () => {
+      const raw = Buffer.concat(chunks).toString("utf8");
+      const parsed = raw ? JSON.parse(raw) : undefined;
+      const out = handler(req.method ?? "GET", req.url ?? "/", parsed, req.headers.authorization);
+      requests.push({ method: req.method ?? "GET", path: req.url ?? "/", body: parsed, auth: req.headers.authorization });
+      res.writeHead(out.status, { "content-type": "application/json" });
+      res.end(JSON.stringify(out.body));
+    });
+  });
+  await new Promise<void>((r) => server.listen(0, "127.0.0.1", r));
+  const addr = server.address();
+  const port = typeof addr === "object" && addr ? addr.port : 0;
+  const home = mkdtempSync(join(tmpdir(), "hrp-tasks-cli-"));
+  writeFileSync(
+    join(home, "hostd.json"),
+    JSON.stringify({ deviceId: "dev1", name: "workstation", token: "host-fixture-token", server: `http://127.0.0.1:${port}` }),
+  );
+  return {
+    home,
+    requests,
+    close: async () => {
+      await new Promise<void>((r) => server.close(() => r()));
+      rmSync(home, { recursive: true, force: true });
+    },
+  };
+}
+
+describe("hrp CLI end to end", () => {
+  test("`hrp calendar --json` guides cleanly to `hrp tasks`; `hrp tasks list|add|batch` works end-to-end with auto-chunking", async () => {
+    let version = 10;
+    const relay = await fakeTaskRelay((method, path, body, auth) => {
+      assert.equal(auth, "Bearer host-fixture-token");
+      if (method === "GET" && path.startsWith("/v1/host/tasks")) {
+        return {
+          status: 200,
+          body: {
+            tasks: [{ id: "task-1", title: "首店对齐", dateKey: "2026-12-15", scheduledTime: "09:30-10:30", priority: "p0", status: "todo", source: "hrp", triggerAssistant: true, createdAt: 1, updatedAt: 1 }],
+            total: 1,
+            returned: 1,
+          },
+        };
+      }
+      if (method === "POST" && path === "/v1/host/tasks") {
+        version += 1;
+        if (Array.isArray(body?.tasks)) {
+          const created = body.tasks.map((t: any, i: number) => ({
+            id: t.id ?? `task-b-${version}-${i}`,
+            title: t.title,
+            dateKey: t.dateKey ?? "2026-12-15",
+            priority: t.priority ?? "p1",
+            status: "todo",
+            source: "hrp",
+            createdAt: 1,
+            updatedAt: 1,
+          }));
+          return { status: 200, body: { ok: true, count: created.length, version, tasks: created } };
+        }
+        const one = {
+          id: body.id ?? "task-one",
+          title: body.title,
+          dateKey: body.dateKey ?? "2026-12-15",
+          scheduledTime: body.scheduledTime,
+          priority: body.priority ?? "p1",
+          status: body.status ?? "todo",
+          triggerAssistant: body.triggerAssistant,
+          source: "hrp",
+          createdAt: 1,
+          updatedAt: 1,
+        };
+        return { status: 200, body: { ok: true, count: 1, version, task: one, tasks: [one] } };
+      }
+      return { status: 404, body: { error: { code: "not_found", message: "not found" } } };
+    });
+    try {
+      const cal = await runCli(["calendar", "--json"], relay.home);
+      assert.equal(cal.status, 2);
+      assert.deepEqual(JSON.parse(cal.stdout).error.didYouMean, ["hrp tasks"]);
+
+      // Single add via alias `hrp task create` + flag aliases + trailing `--json`.
+      const add = await runCli(
+        ["task", "create", "首店开业对齐", "--date_key", "2026-12-15", "--scheduled-time", "09:30-10:30", "--priority", "p0", "--goal", "核对包体", "--wake", "--json"],
+        relay.home,
+      );
+      assert.equal(add.status, 0, add.stderr + add.stdout);
+      const addEnv = JSON.parse(add.stdout);
+      assert.equal(addEnv.ok, true);
+      assert.equal(addEnv.data.count, 1);
+      assert.equal(addEnv.data.task.title, "首店开业对齐");
+      assert.equal(relay.requests[0]!.body.triggerAssistant, true);
+
+      // List with filters.
+      const list = await runCli(["tasks", "list", "--date", "2026-12-15", "--priority", "p0", "--q", "首店", "--json"], relay.home);
+      assert.equal(list.status, 0, list.stderr);
+      assert.equal(JSON.parse(list.stdout).data.total, 1);
+      assert.match(relay.requests[1]!.path, /date=2026-12-15.*priority=p0.*query=/);
+
+      // Batch via --file with 75 tasks -> auto-chunked into 60 + 15 = 2 POST requests!
+      const batchFile = join(relay.home, "batch75.json");
+      writeFileSync(
+        batchFile,
+        JSON.stringify(Array.from({ length: 75 }, (_, i) => ({ title: `T${i + 1} 批量任务`, dateKey: "2026-12-16" }))),
+      );
+      const batch = await runCli(["tasks", "batch", "--file", batchFile, "--json"], relay.home);
+      assert.equal(batch.status, 0, batch.stderr + batch.stdout);
+      const batchEnv = JSON.parse(batch.stdout);
+      assert.equal(batchEnv.data.count, 75);
+      assert.equal(batchEnv.data.chunks, 2);
+      const postChunks = relay.requests.slice(2);
+      assert.equal(postChunks.length, 2);
+      assert.equal(postChunks[0]!.body.tasks.length, 60);
+      assert.equal(postChunks[1]!.body.tasks.length, 15);
+
+      // Batch via stdin pipe.
+      const piped = await runCli(["tasks", "batch", "--stdin", "--json"], relay.home, {}, JSON.stringify([{ title: "stdin 任务" }]));
+      assert.equal(piped.status, 0, piped.stderr + piped.stdout);
+      assert.equal(JSON.parse(piped.stdout).data.count, 1);
+
+      // Invalid batch JSON fails locally before touching relay.
+      const beforeReqs = relay.requests.length;
+      const bad = await runCli(["tasks", "batch", "--stdin", "--json"], relay.home, {}, '[{"notes":"no title"}]');
+      assert.equal(bad.status, 2);
+      assert.equal(relay.requests.length, beforeReqs);
+    } finally {
+      await relay.close();
+    }
+  });
+
+  test("`hrp tasks` maps relay 401 -> exit 4 and 404 -> HOST_TASKS_UNSUPPORTED with upgrade hint", async () => {
+    const r401 = await fakeTaskRelay(() => ({ status: 401, body: { error: { code: "unauthorized", message: "invalid token" } } }));
+    const r404 = await fakeTaskRelay(() => ({ status: 404, body: { error: { code: "not_found", message: "not found" } } }));
+    try {
+      const unauth = await runCli(["tasks", "list", "--json"], r401.home);
+      assert.equal(unauth.status, 4);
+      assert.equal(JSON.parse(unauth.stdout).error.code, "unauthorized");
+
+      const oldRelay = await runCli(["tasks", "add", "Test", "--json"], r404.home);
+      assert.equal(oldRelay.status, 1);
+      const env = JSON.parse(oldRelay.stdout);
+      assert.equal(env.error.code, "HOST_TASKS_UNSUPPORTED");
+      assert.match(env.error.hint, /v0\.3\.28/);
+    } finally {
+      await r401.close();
+      await r404.close();
+    }
+  });
+
+  test("`hrp agents create` points at split; `hrp ls` points at agents list (ai mode shows Hint/Example)", async () => {
+    const d = await fakeDaemon(() => ({ ok: false }));
+    try {
+      const create = await runCli(["--json", "agents", "create"], d.home);
+      assert.equal(create.status, 2);
+      assert.deepEqual(JSON.parse(create.stdout).error.didYouMean, ["hrp split"]);
+      const ls = await runCli(["ls", "--ai"], d.home);
+      assert.equal(ls.status, 2);
+      assert.match(ls.stderr, /Use `hrp agents list`/);
+      assert.match(ls.stderr, /Example: hrp agents list --json/);
+    } finally {
+      await d.close();
+    }
+  });
+
+  test("`hrp split --cwd` and `--pane` fail fast with actionable guidance and spawn nothing", async () => {
+    const d = await fakeDaemon(() => ({ ok: false }));
+    try {
+      const cwd = await runCli(["split", "--panes", "2", "--cwd", "/tmp/x", "--json"], d.home);
+      assert.equal(cwd.status, 2);
+      assert.match(JSON.parse(cwd.stdout).error.example, /hrp agents send --raw/);
+      const typo = await runCli(["split", "--pane", "3", "--json"], d.home);
+      assert.equal(typo.status, 2);
+      const err = JSON.parse(typo.stdout).error;
+      assert.deepEqual(err.didYouMean, ["--panes"]);
+      assert.doesNotMatch(err.message, /To specify a positional/);
+      assert.equal(d.requests.filter((q) => q.op === "peer").length, 0);
+    } finally {
+      await d.close();
+    }
+  });
+
+  test("`hrp agents tell X <4097 chars> --json`: trailing --json is honored and the message is stopped locally", async () => {
+    const d = await fakeDaemon(() => ({ ok: true, result: { id: "m1" } }));
+    try {
+      const r = await runCli(["agents", "tell", "dev1/hc:t2", "x".repeat(4097), "--json"], d.home);
+      assert.equal(r.status, 2);
+      const env = JSON.parse(r.stdout);
+      assert.equal(env.error.code, "MESSAGE_TOO_LONG");
+      assert.equal(d.requests.filter((q) => q.op === "peer").length, 0);
+      const ok = await runCli(["agents", "tell", "dev1/hc:t2", "hello", "--json"], d.home);
+      assert.equal(ok.status, 0, ok.stderr);
+      assert.equal(JSON.parse(ok.stdout).data.id, "m1");
+    } finally {
+      await d.close();
+    }
+  });
+
+  test("image-51 replay: `hrp split --harness codex --wait-ready` reports PANE_NOT_READY + diagnosis instead of ready:true", async () => {
+    const d = await fakeDaemon((req, n) => {
+      if (req.op === "peer" && req.action === "split") return { ok: true, result: splitReceipt("codex", ["dev1/hc:t3"]) };
+      if (req.op === "state") return stateOf([agent("tself", { harness: "antigravity" }), agent("t3", { exitedToShell: (n.state ?? 0) > 1 })]);
+      if (req.op === "call") return { ok: true, result: { text: (n.state ?? 0) > 1 ? IMAGE_51_SCREEN : "" } };
+      return { ok: false, error: "unexpected" };
+    });
+    try {
+      const r = await runCli(["split", "--panes", "2", "--harness", "codex", "--wait-ready", "--json"], d.home);
+      assert.equal(r.status, 1, r.stderr);
+      const env = JSON.parse(r.stdout);
+      assert.equal(env.error.code, "PANE_NOT_READY");
+      assert.match(env.error.hint, /ChatGPT account/);
+      assert.equal(env.data.readinessVerified, true);
+      assert.equal(env.data.readiness[0].ready, false);
+      assert.equal(env.data.readiness[0].status, "exited");
+      assert.equal(env.data.readiness[0].diagnosis.kind, "codex_account_routing");
+      assert.ok(env.next.includes("hrp agents read dev1/hc:t3 --lines 40"));
+    } finally {
+      await d.close();
+    }
+  });
+
+  test("`hrp split --prompt <text>` waits for readiness, then delivers the first instruction exactly once", async () => {
+    const d = await fakeDaemon((req) => {
+      if (req.op === "peer" && req.action === "split") return { ok: true, result: splitReceipt("codex", ["dev1/hc:t4"]) };
+      if (req.op === "peer" && req.action === "tell") return { ok: true, result: { id: "msg-1", delivery: "submitted" } };
+      if (req.op === "state") return stateOf([agent("tself"), agent("t4")]);
+      if (req.op === "call") return { ok: true, result: { text: CODEX_COMPOSER_SCREEN } };
+      return { ok: false, error: "unexpected" };
+    });
+    try {
+      const r = await runCli(["split", "--panes", "2", "--harness", "codex", "--prompt", "Read SPEC.md and start step 1", "--json"], d.home);
+      assert.equal(r.status, 0, r.stderr + r.stdout);
+      const env = JSON.parse(r.stdout);
+      assert.equal(env.data.readiness[0].status, "ready");
+      assert.equal(env.data.readiness[0].readyBy, "composer");
+      assert.deepEqual(env.data.aliasedFlags, [{ from: "--prompt", to: "--task" }]);
+      assert.deepEqual(env.data.taskDeliveries, [{ target: "dev1/hc:t4", ok: true, id: "msg-1", delivery: "submitted" }]);
+      const tells = d.requests.filter((q) => q.op === "peer" && q.action === "tell");
+      assert.equal(tells.length, 1);
+      assert.equal(tells[0].target, "dev1/hc:t4");
+      assert.equal(tells[0].text, "Read SPEC.md and start step 1");
+      const splitIdx = d.requests.findIndex((q) => q.action === "split");
+      const tellIdx = d.requests.findIndex((q) => q.action === "tell");
+      const readsBetween = d.requests.slice(splitIdx, tellIdx).filter((q) => q.op === "call" && q.method === "terminal.read");
+      assert.ok(readsBetween.length >= 1, "screen was checked before the task was typed");
+    } finally {
+      await d.close();
+    }
+  });
+
+  test("plain `hrp split --harness codex` marks the snapshot unverified and points at `hrp agents wait`", async () => {
+    const d = await fakeDaemon((req) =>
+      req.op === "peer" && req.action === "split" ? { ok: true, result: splitReceipt("codex", ["dev1/hc:t5"]) } : { ok: false, error: "unexpected" },
+    );
+    try {
+      const r = await runCli(["split", "--panes", "2", "--harness", "codex", "--json"], d.home);
+      assert.equal(r.status, 0, r.stderr);
+      const env = JSON.parse(r.stdout);
+      assert.equal(env.data.readinessVerified, false);
+      assert.ok(env.next.includes("hrp agents wait dev1/hc:t5"));
+      assert.equal(d.requests.filter((q) => q.op === "state").length, 0, "no polling without --wait-ready");
+    } finally {
+      await d.close();
+    }
+  });
+
+  test("`hrp agents wait` blocks through `working` and returns when the peer goes idle (replaces herdr-core wait)", async () => {
+    const d = await fakeDaemon((req, n) =>
+      req.op === "state" ? stateOf([agent("t6", { status: (n.state ?? 0) < 3 ? "working" : "idle", sessionKey: "codex:s6" })]) : { ok: false },
+    );
+    try {
+      const r = await runCli(["agents", "wait", "workstation/t6", "--timeout", "20", "--json"], d.home);
+      assert.equal(r.status, 0, r.stderr);
+      const env = JSON.parse(r.stdout);
+      assert.equal(env.data.outcome, "idle");
+      assert.equal(env.data.sawWorking, true);
+      assert.equal(env.data.target, "dev1/hc:t6");
+      assert.match(env.next[0], /^hrp agents read thread:/);
+    } finally {
+      await d.close();
+    }
+  });
+
+  test("`hrp agents wait` reports an exited peer with exit 1 and recovery steps", async () => {
+    const d = await fakeDaemon((req) => (req.op === "state" ? stateOf([agent("t7", { exitedToShell: true })]) : { ok: false }));
+    try {
+      const r = await runCli(["agents", "wait", "dev1/hc:t7", "--json"], d.home);
+      assert.equal(r.status, 1);
+      const env = JSON.parse(r.stdout);
+      assert.equal(env.error.code, "AGENT_EXITED");
+      assert.ok(env.next.includes("hrp agents read dev1/hc:t7 --lines 40"));
+    } finally {
+      await d.close();
+    }
+  });
+
+  test("`hrp agents read <this-computer>/<pane>` reads through the daemon instead of refusing with local_target", async () => {
+    const d = await fakeDaemon((req) => {
+      if (req.op === "state") return stateOf([agent("t8")]);
+      if (req.op === "call" && req.method === "terminal.read") return { ok: true, result: { text: "codex output line" } };
+      return { ok: false, error: "unexpected" };
+    });
+    try {
+      const r = await runCli(["agents", "read", "workstation/t8", "--lines", "20"], d.home);
+      assert.equal(r.status, 0, r.stderr);
+      assert.match(r.stdout, /codex output line/);
+      const call = d.requests.find((q) => q.op === "call");
+      assert.deepEqual(call.params, { agent: "dev1/hc:t8", lines: 20 });
+      assert.equal(call.to, "dev1");
+    } finally {
+      await d.close();
+    }
+  });
+
+  test("closing the read end of a pipe early does not crash with an unhandled EPIPE", async () => {
+    const home = mkdtempSync(join(tmpdir(), "hrp-ai-dx-epipe-"));
+    try {
+      const r = await new Promise<{ stderr: string }>((resolve, reject) => {
+        const child = spawn(process.execPath, [CLI_PATH, "--json", "help"], { env: { ...process.env, HERDR_POCKET_HOME: home } });
+        child.stdout.destroy();
+        let stderr = "";
+        child.stderr.setEncoding("utf8").on("data", (c) => (stderr += c));
+        child.on("error", reject);
+        child.on("close", () => resolve({ stderr }));
+      });
+      assert.doesNotMatch(r.stderr, /Unhandled 'error' event|EPIPE/);
+    } finally {
+      rmSync(home, { recursive: true, force: true });
+    }
+  });
+});

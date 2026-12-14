@@ -3308,6 +3308,111 @@ html[data-app-focused="false"] .update-toast-card,
   }
 }
 
+.pair-success-card {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 10px;
+  padding: 26px 18px 22px;
+  border-radius: var(--r-md);
+  border: 1px solid var(--divider);
+  background: var(--surface-2);
+  text-align: center;
+  animation: pairSuccessEnter 220ms var(--ease-out) both;
+}
+
+.pair-success-badge {
+  width: 48px;
+  height: 48px;
+  border-radius: 50%;
+  display: grid;
+  place-items: center;
+  background: color-mix(in srgb, var(--ink) 7%, var(--surface));
+  border: 1px solid color-mix(in srgb, var(--ink) 14%, var(--divider));
+  color: var(--ink);
+}
+
+.pair-success-svg {
+  width: 28px;
+  height: 28px;
+  display: block;
+}
+
+.pair-success-ring {
+  stroke: color-mix(in srgb, var(--ink) 26%, transparent);
+  stroke-dasharray: 69.12;
+  stroke-dashoffset: 69.12;
+  animation: pairCheckDraw 360ms var(--ease-out) forwards;
+}
+
+.pair-success-check {
+  stroke: var(--ink);
+  stroke-dasharray: 24;
+  stroke-dashoffset: 24;
+  animation: pairCheckDraw 280ms var(--ease-out) 140ms forwards;
+}
+
+.pair-success-title {
+  font-size: calc(15px * var(--ts, 1));
+  font-weight: 700;
+  color: var(--ink);
+  letter-spacing: -0.01em;
+}
+
+.pair-success-sub {
+  font-size: calc(12.5px * var(--ts, 1));
+  color: var(--muted);
+}
+
+.pk-overlay.is-pair-closing {
+  opacity: 0;
+  pointer-events: none;
+  transition: opacity 300ms var(--ease-out);
+}
+
+.pk-dialog.is-pair-closing {
+  opacity: 0;
+  transform: translate(-50%, -48%) scale(0.97);
+  pointer-events: none;
+  transition: opacity 300ms var(--ease-out), transform 300ms var(--ease-out);
+}
+
+@keyframes pairSuccessEnter {
+  from {
+    opacity: 0;
+    transform: translateY(4px) scale(0.985);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0) scale(1);
+  }
+}
+
+@keyframes pairCheckDraw {
+  to {
+    stroke-dashoffset: 0;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .pair-success-card,
+  .pair-success-ring,
+  .pair-success-check {
+    animation: none;
+    stroke-dashoffset: 0;
+  }
+  .pk-overlay.is-pair-closing,
+  .pk-dialog.is-pair-closing {
+    transition: none;
+  }
+}
+
+html[data-app-focused="false"] .pair-success-card,
+:root:is([data-idle], [data-calm], [data-blurred], [data-user-idle]) .pair-success-card {
+  animation: none !important;
+}
+
 /* Onboarding */
 .onboard-root {
   height: 100%;

@@ -692,13 +692,17 @@ export async function executePluginTool(
     }
     if (action === "read_file") {
       if (!path) throw new Error("read_file 需要传 path");
-      const r = await deps.callHost<{ text?: string; binary?: boolean }>(id, "files.read", {
+      const offset = typeof input.offset === "number" && Number.isFinite(input.offset) && input.offset > 0 ? Math.floor(input.offset) : 0;
+      const r = await deps.callHost<{ text?: string; binary?: boolean; truncated?: boolean; bytes?: number; size?: number }>(id, "files.read", {
         cwd,
         path,
+        offset,
         maxBytes: MAX_OUTPUT_CHARS,
       });
       if (r.binary) return { out: "（该文件为二进制文件，未展开内容）", step: `检查了 ${path}` };
-      return { out: (r.text ?? "").slice(0, MAX_OUTPUT_CHARS), step: `读取了 ${path}` };
+      const body = (r.text ?? "").slice(0, MAX_OUTPUT_CHARS);
+      const more = r.truncated ? `\n…（文件共 ${r.size ?? "?"} 字节，传 offset=${offset + (r.bytes ?? body.length)} 接着读）` : "";
+      return { out: `${body}${more}`, step: `读取了 ${path}` };
     }
     throw new Error(`不支持的 inspect_workspace 动作：${action}`);
   }

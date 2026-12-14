@@ -1,5 +1,13 @@
 /** Shared by a relay's authenticated viewers. Hosts do not receive this data. */
 export const WORKSPACE_PATH = "/v1/assistant/workspace";
+/** Narrow host-callable task endpoint: scoped strictly to `WorkspaceTask` rows (writes forced to `source: "hrp"`). */
+export const HOST_TASKS_PATH = "/v1/host/tasks";
+/** Maximum number of tasks accepted in one `POST /v1/host/tasks` batch request. */
+export const HOST_TASKS_MAX_BATCH = 60;
+/** Maximum number of tasks returned by one `GET /v1/host/tasks` request. */
+export const HOST_TASKS_MAX_LIST_LIMIT = 200;
+/** Default number of tasks returned by `GET /v1/host/tasks` when `limit` is omitted. */
+export const HOST_TASKS_DEFAULT_LIST_LIMIT = 100;
 // Keep a single mutation and each response page bounded on slow viewer links.
 export const WORKSPACE_LIMITS = { bytes: 512 * 1024, pageRows: 64, pageBytes: 1024 * 1024, messages: 2048 } as const;
 export type TaskStatus = "todo" | "doing" | "review" | "done";
@@ -181,6 +189,35 @@ export interface WorkspaceTask {
   trace?: TaskExecutionTrace;
   createdAt: number;
   updatedAt: number;
+}
+export interface HostTaskInput {
+  id?: string;
+  title: string;
+  goal?: string;
+  notes?: string;
+  dateKey?: string;
+  scheduledTime?: string;
+  triggerAt?: number | string;
+  triggerAssistant?: boolean;
+  status?: TaskStatus;
+  priority?: TaskPriority;
+  assigneeAgentKey?: string;
+  assigneeLabel?: string;
+  spaceKey?: string;
+  sourceRef?: string;
+  sourceUrl?: string;
+}
+export interface HostTasksListResponse {
+  tasks: WorkspaceTask[];
+  total: number;
+  returned: number;
+}
+export interface HostTasksWriteResponse {
+  ok: true;
+  count: number;
+  version: number;
+  task?: WorkspaceTask;
+  tasks: WorkspaceTask[];
 }
 export type AssistantSourceKind = "pocket" | "qq" | "webhook" | "custom" | "github" | "rss";
 export interface AssistantSourceItem {

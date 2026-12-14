@@ -98,6 +98,8 @@ import { PocketLightbox, type LightboxItem } from "./PocketLightbox";
 import { PocketVideoPlayer } from "./PocketMediaPlayer";
 import { PocketCheckbox } from "./PocketUI";
 import { subLabel } from "./SubagentNav";
+import { CompactTraceModeSwitcher, CompactTraceViewport } from "./CompactTraceViewport";
+import { useCompactTraceStyle } from "../lib/compactTraceMode";
 import "../styles/chat-tools.css";
 import "../styles/chat-video.css";
 import "../styles/chat-stream.css";
@@ -1705,6 +1707,7 @@ const ActivityGroupItem = memo(function ActivityGroupItem({
   onOpenSubAside?: (sub: SubSession) => void;
   onOpenFile?: (target: string) => void;
 }) {
+  const traceStyle = useCompactTraceStyle();
   const hasPromotedOpenThought = row.entries.some(
     (en) => en.kind === "thinking" && readThinkingToggleChoice(agentKey, en.id) === true,
   );
@@ -1777,6 +1780,41 @@ const ActivityGroupItem = memo(function ActivityGroupItem({
         : "思考中…"
       : row.headline;
 
+  if (traceStyle === "deepseek" || traceStyle === "t3") {
+    const extras =
+      latestTodos.length > 0 || (subSessions.length > 0 && onOpenSub) ? (
+        <>
+          {latestTodos.length > 0 ? (
+            <div style={{ padding: "2px 0 2px 4px" }}>
+              <TodoChecklistCard items={latestTodos} />
+            </div>
+          ) : null}
+          {subSessions.length > 0 && onOpenSub
+            ? subSessions.map((s) => (
+                <SubLinkCard key={s.key} sub={s} onOpenSub={onOpenSub} onOpenSubAside={onOpenSubAside} inset />
+              ))
+            : null}
+        </>
+      ) : null;
+
+    return (
+      <CompactTraceViewport
+        mode={traceStyle}
+        row={row}
+        groupActive={groupActive}
+        isVisible={isVisible}
+        onOpenFile={onOpenFile}
+        renderThinkingBody={(text) => (
+          <RichMarkdown
+            text={normalizeReasoningText(text)}
+            onOpenFile={onOpenFile}
+          />
+        )}
+        renderExtras={extras}
+      />
+    );
+  }
+
   return (
     <div data-chat-pos={row.pos} className={`t3-work-block${groupActive ? " running" : row.failedCount > 0 ? " error" : ""}`}>
       <div className="t3-work-row-wrap">
@@ -1811,6 +1849,7 @@ const ActivityGroupItem = memo(function ActivityGroupItem({
           ) : null}
           <ChevronRight size={13} className={`act-chev t3-work-chev${open ? " open" : ""}`} />
         </button>
+        <CompactTraceModeSwitcher value="detailed" />
       </div>
 
       {!open && groupActive && livePreview ? (

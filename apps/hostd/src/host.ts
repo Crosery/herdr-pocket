@@ -96,7 +96,7 @@ import { LogBuffer, clipChars, levelOf } from "./logbuf.ts";
 import { startHostTelemetry } from "./sysTelemetry.ts";
 import { CONFIG_DIR, type HostConfig } from "./config.ts";
 import { defaultHcBin } from "./platform.ts";
-import { FilesError, deleteFileEntry, listFiles, listFolders, readFileSlice, writeFileContent } from "./files.ts";
+import { FilesError, deleteFileEntry, listFiles, listFolders, readFileSlice, resolveInside, writeFileContent } from "./files.ts";
 import { getGitDiff, getGitLog, getGitStatus, gitCheckout, gitCommit, gitDiscard, gitPull, gitPush, gitStage, gitUnstage } from "./git.ts";
 import { scanAgentSlashCommands } from "./slash.ts";
 import { askAgentBtw } from "./btw.ts";
@@ -5871,6 +5871,27 @@ export class Host {
       files: true,
     }),
     "files.list": async (p) => {
+      const hasAgent = typeof p.agent === "string" && p.agent.trim().length > 0;
+      const t0 = Date.now();
+      if (!hasAgent) {
+        const cwdRaw = typeof p.cwd === "string" ? p.cwd.trim() : "";
+        const pathRaw = typeof p.path === "string" ? p.path.trim() : "";
+        if (!cwdRaw && !pathRaw) {
+          throw new RpcFailure("bad_request", "需要提供 agent、cwd 或 path");
+        }
+        const extraRoots = [this.filesDir, homedir(), tmpdir(), "/tmp"];
+        const privateDirs = [
+          ...this.privateDirs,
+          join(homedir(), ".agents", "credentials"),
+          join(homedir(), "Library", "Keychains"),
+        ];
+        const safeRoot = cwdRaw
+          ? (await this.files(() => resolveInside(homedir(), cwdRaw, { privateDirs, extraRoots }))).real
+          : homedir();
+        const r = await this.files(() => listFiles(safeRoot, p, { privateDirs, extraRoots }));
+        this.note("debug", "files", `files.list host "${r.path || "."}" ${r.entries.length}${r.truncated ? "+" : ""} entries ${Date.now() - t0}ms`);
+        return r;
+      }
       let a: Agent;
       try {
         a = this.resolve(p.agent);
@@ -5896,13 +5917,12 @@ export class Host {
           throw e;
         }
       }
-      const t0 = Date.now();
       const r = await this.files(() => listFiles(a.cwd, p, { privateDirs: this.privateDirs }));
       this.note("debug", "files", `files.list ${a.localId} "${r.path || "."}" ${r.entries.length}${r.truncated ? "+" : ""} entries ${Date.now() - t0}ms`, { agent: a.key });
       return r;
     },
     "files.read": async (p) => {
-      const a = this.resolve(p.agent);
+      const hasAgent = typeof p.agent === "string" && p.agent.trim().length > 0;
       const t0 = Date.now();
       const extraRoots = [this.filesDir, homedir(), tmpdir(), "/tmp"];
       const privateDirs = [
@@ -5910,6 +5930,20 @@ export class Host {
         join(homedir(), ".agents", "credentials"),
         join(homedir(), "Library", "Keychains"),
       ];
+      if (!hasAgent) {
+        const cwdRaw = typeof p.cwd === "string" ? p.cwd.trim() : "";
+        const pathRaw = typeof p.path === "string" ? p.path.trim() : "";
+        if (!pathRaw) {
+          throw new RpcFailure("bad_request", "需要提供 path");
+        }
+        const safeRoot = cwdRaw
+          ? (await this.files(() => resolveInside(homedir(), cwdRaw, { privateDirs, extraRoots }))).real
+          : homedir();
+        const r = await this.files(() => readFileSlice(safeRoot, p, { privateDirs, extraRoots }));
+        this.note("debug", "files", `files.read host "${r.path}" ${r.bytes}/${r.size} bytes${r.binary ? " binary" : ""} ${Date.now() - t0}ms`);
+        return r;
+      }
+      const a = this.resolve(p.agent);
       const r = await this.files(() => readFileSlice(a.cwd, p, { privateDirs, extraRoots }));
       this.note("debug", "files", `files.read ${a.localId} "${r.path}" ${r.bytes}/${r.size} bytes${r.binary ? " binary" : ""} ${Date.now() - t0}ms`, { agent: a.key });
       return r;

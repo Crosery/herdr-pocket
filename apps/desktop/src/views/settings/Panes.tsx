@@ -54,6 +54,7 @@ import { openSettingsFrame } from "../../shell/shellStore";
 import { ConfigSelect, ConfigSwitch, PaneTitle, SetHeading, SetRow } from "./rows";
 import {
   ChatDisplayModeRow,
+  CompactTraceStyleRow,
   PortalDisplayModeRow,
   SidebarWorkspaceUxRows,
   TerminalSettingsSection,
@@ -298,6 +299,7 @@ export function GeneralPane({ onReopenGuide }: { onReopenGuide: () => void }) {
       </SetRow>
       <UiFontSettingsSection />
       <ChatDisplayModeRow />
+      <CompactTraceStyleRow />
       <PortalDisplayModeRow />
       <SidebarWorkspaceUxRows />
       <ConfigSwitch k="general.showShells" about="列出普通 Shell 终端" />

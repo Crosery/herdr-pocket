@@ -6,7 +6,7 @@
  */
 
 // Row identity survives scrolling. A cached paint dies with its row; cell writes invalidate it.
-type Row = Cell[] & { ansi?: string };
+type Row = Cell[] & { ansi?: string; text?: string; end?: number };
 
 interface Cell {
   ch: string;
@@ -129,8 +129,16 @@ export class Screen {
     return { x: this.x, y: this.y, visible: this._cursorVisible };
   }
 
-  private blankRow(): Cell[] {
-    return Array.from({ length: this.cols }, () => BLANK);
+  private blankRow(): Row {
+    const row: Row = Array.from({ length: this.cols }, () => BLANK);
+    row.end = 0;
+    return row;
+  }
+
+  private editRow(y = this.y): Row {
+    const row: Row = this.grid[y]!;
+    row.ansi = row.text = row.end = undefined;
+    return row;
   }
 
   private blankGrid(): Cell[][] {
@@ -195,9 +203,9 @@ export class Screen {
     if (w === 0) {
       // Combining mark: attach to the previous cell.
       const px = this.x > 0 ? this.x - 1 : 0;
-      const cell = this.grid[this.y]![px]!;
-      (this.grid[this.y]! as Row).ansi = undefined;
-      this.grid[this.y]![px] = { ...cell, ch: cell.ch + ch };
+      const row = this.editRow();
+      const cell = row[px]!;
+      row[px] = { ...cell, ch: cell.ch + ch };
       return;
     }
     if (this.wrapNext || this.x + w > this.cols) {
@@ -205,8 +213,7 @@ export class Screen {
       this.lineFeed();
       this.wrapNext = false;
     }
-    const row: Row = this.grid[this.y]!;
-    row.ansi = undefined;
+    const row = this.editRow();
     row[this.x] = { ch, sgr: this.sgr };
     if (w === 2 && this.x + 1 < this.cols) row[this.x + 1] = { ch: "", sgr: this.sgr };
     this.x += w;
@@ -393,26 +400,25 @@ export class Screen {
         this.wrapNext = false;
         break;
       case "X": {
-        const row: Row = this.grid[this.y]!;
-        row.ansi = undefined;
-        for (let x = this.x; x < Math.min(this.cols, this.x + n(0)); x++) row[x] = this.blankStyled();
+        const row = this.editRow();
+        const blank = this.blankStyled();
+        for (let x = this.x; x < Math.min(this.cols, this.x + n(0)); x++) row[x] = blank;
         this.wrapNext = false;
         break;
       }
       case "P": {
-        const row: Row = this.grid[this.y]!;
-        row.ansi = undefined;
+        const row = this.editRow();
         const count = Math.min(n(0), Math.max(0, this.cols - this.x));
         if (count > 0) {
           row.splice(this.x, count);
-          while (row.length < this.cols) row.push(this.blankStyled());
+          const blank = this.blankStyled();
+          while (row.length < this.cols) row.push(blank);
         }
         this.wrapNext = false;
         break;
       }
       case "@": {
-        const row: Row = this.grid[this.y]!;
-        row.ansi = undefined;
+        const row = this.editRow();
         const count = Math.min(n(0), Math.max(0, this.cols - this.x));
         if (count > 0) {
           const blank = this.blankStyled();
@@ -489,10 +495,10 @@ export class Screen {
   }
 
   private eraseLine(mode: number): void {
-    const row: Row = this.grid[this.y]!;
-    row.ansi = undefined;
+    const row = this.editRow();
     const [a, b] = mode === 1 ? [0, this.x + 1] : mode === 2 ? [0, this.cols] : [this.x, this.cols];
-    for (let x = a; x < b; x++) row[x] = this.blankStyled();
+    const blank = this.blankStyled();
+    for (let x = a; x < b; x++) row[x] = blank;
   }
 
   private eraseDisplay(mode: number): void {
@@ -500,10 +506,10 @@ export class Screen {
       this.scrollback = [];
       return;
     }
+    const blank = this.blankStyled();
     const fill = (y: number, a: number, b: number) => {
-      const row: Row = this.grid[y]!;
-      row.ansi = undefined;
-      for (let x = a; x < b; x++) row[x] = this.blankStyled();
+      const row = this.editRow(y);
+      for (let x = a; x < b; x++) row[x] = blank;
     };
     if (mode === 0) {
       fill(this.y, this.x, this.cols);
@@ -620,15 +626,17 @@ export class Screen {
 
   /** The lines of `toAnsi`, each with its own colors (none carries over to the next). */
   ansiLines(historyLines = 0): string[] {
-    const rows = [...this.scrollback.slice(Math.max(0, this.scrollback.length - historyLines)), ...this.grid];
-    while (rows.length && isBlank(rows[rows.length - 1]!)) rows.pop();
-    return rows.map((row: Row) => row.ansi ??= rowToAnsi(row));
+    return this.visibleRows(historyLines).map((row) => row.ansi ??= rowToAnsi(row));
   }
 
   toText(historyLines = 0): string {
-    const rows = [...this.scrollback.slice(Math.max(0, this.scrollback.length - historyLines)), ...this.grid];
-    while (rows.length && isBlank(rows[rows.length - 1]!)) rows.pop();
-    return rows.map((r) => r.map((c) => c.ch).join("").trimEnd()).join("\n");
+    return this.visibleRows(historyLines).map((row) => row.text ??= row.map((c) => c.ch).join("").trimEnd()).join("\n");
+  }
+
+  private visibleRows(historyLines: number): Row[] {
+    const rows = this.scrollback.slice(Math.max(0, this.scrollback.length - historyLines)).concat(this.grid);
+    while (rows.length && rowEnd(rows[rows.length - 1]!) === 0) rows.pop();
+    return rows;
   }
 }
 
@@ -680,8 +688,9 @@ function formatSgr(st: SgrState): string {
 }
 
 function bgOnly(sgr: string): string {
-  const b = sgr.split("|").find((p) => p.startsWith("b"));
-  return b ?? "";
+  // formatSgr appends the background last, and no other token contains "b".
+  const start = sgr.indexOf("b");
+  return start < 0 ? "" : sgr.slice(start);
 }
 
 function toEscape(sgr: string): string {
@@ -700,14 +709,17 @@ function toEscape(sgr: string): string {
   return `\x1b[0;${codes.join(";")}m`;
 }
 
-function isBlank(row: Cell[]): boolean {
-  return row.every((c) => (c.ch === " " || c.ch === "") && !bgOnly(c.sgr));
-}
-
-function rowToAnsi(row: Cell[]): string {
-  // Trim trailing cells that are blank and have no background.
+/** Background-colored spaces occupy the row, even when its plain text is empty. */
+function rowEnd(row: Row): number {
+  if (row.end !== undefined) return row.end;
   let end = row.length;
   while (end > 0 && (row[end - 1]!.ch === " " || row[end - 1]!.ch === "") && !bgOnly(row[end - 1]!.sgr)) end--;
+  row.end = end;
+  return end;
+}
+
+function rowToAnsi(row: Row): string {
+  const end = rowEnd(row);
   let out = "";
   let cur = "";
   for (let x = 0; x < end; x++) {

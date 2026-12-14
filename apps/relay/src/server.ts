@@ -5,7 +5,9 @@ import QRCode from "qrcode";
 import {
   PROTOCOL_VERSION,
   WORKSPACE_PATH,
+  HOST_TASKS_PATH,
   WORKSPACE_LIMITS,
+  type HostTasksWriteResponse,
   isJoinId,
   isPairCode,
   joinLink,
@@ -42,6 +44,7 @@ import { Store, type PairCodeRow } from "./store.ts";
 import { issueSetupCode, type SetupInfo } from "./setup.ts";
 import { joinLanding, notFoundLanding, pairLanding, type LandingPage } from "./landing.ts";
 import { Assistant, type AssistantOptions } from "./assistant/assistant.ts";
+import { buildHostTasksFromBody, filterAndSortHostTasks, parseHostTaskListQuery } from "./hostTasks.ts";
 import { listModels, makeLlm, testModel, type Llm, type LlmTarget } from "./assistant/llm.ts";
 import { ConfigError, ConfigStore, Sealer, type EffectiveConfig } from "./assistant/configstore.ts";
 import { isPromptId, promptView, promptViews, setPromptEdits } from "./assistant/prompts.ts";
@@ -227,6 +230,9 @@ const MAX_RELAY_PENDING_RPCS = 4_096;
 const MAX_RELAY_ACTIVE_STREAMS = 2_048;
 const MAX_STREAMS_PER_CALLER = 256;
 const MAX_VIEWER_CONNS_PER_DEVICE = 8;
+// With ws framing of 4–280 KiB UTF-8 snapshots, shared encoding first won at
+// 24 recipients (16 was still slower). Count devices as a lower bound on sockets.
+const SHARED_FRAME_MIN_DEVICES = 24;
 const PAIR_FAIL_LIMIT = 10;
 const PAIR_FAIL_WINDOW_MS = 10 * 60 * 1000;
 const MAX_PAIR_FAIL_ENTRIES = 10_000;
@@ -614,7 +620,7 @@ export class Relay {
         name: "herdr-pocket-relay",
         version: VERSION,
         protocol: PROTOCOL_VERSION,
-        devices: this.store.listDevices().length,
+        devices: this.store.deviceCount(),
         online: this.onlineDeviceCount(),
         // Which services are configured (names only, never keys or addresses).
         assistant: [...new Set(this.eff.targets.map((t) => t.provider))],
@@ -1178,6 +1184,66 @@ export class Relay {
       return;
     }
 
+    if (path === HOST_TASKS_PATH) {
+      // Narrow host-callable task API: strictly scoped to WorkspaceTask rows (writes forced to source="hrp").
+      // Never exposes assistant chat, memory, prompts, API keys, or source rows; /v1/assistant/* stays viewer-only.
+      if (!auth) {
+        sendError(res, 401, "unauthorized", "需要有效的设备令牌");
+        return;
+      }
+      try {
+        if (req.method === "GET") {
+          const filter = parseHostTaskListQuery(url.searchParams, Date.now());
+          const allTasks = this.workspace.listTasks().map((entry) => entry.task);
+          sendJson(res, 200, filterAndSortHostTasks(allTasks, filter));
+          return;
+        }
+        if (req.method === "POST") {
+          const body = await readJson(req, WORKSPACE_LIMITS.bytes);
+          if (!body) throw new ConfigError(400, "bad_request", "请求无效或记录过大");
+          // Re-verify caller token after reading the body.
+          const current = this.authenticate(req, url);
+          if (!current) throw new ConfigError(401, "unauthorized", "设备权限已失效");
+          const callerId = current === "admin" ? "admin" : current.id;
+          const callerLabel = current === "admin" ? "admin" : `${current.kind} "${current.name}"`;
+          const { isBatch, tasks } = buildHostTasksFromBody(body, {
+            now: Date.now(),
+            deviceId: callerId,
+            existingTask: (id) => this.workspace.getTask(id)?.task ?? null,
+          });
+          let lastVersion = 0;
+          const batchTag = randomBytes(6).toString("hex");
+          for (let i = 0; i < tasks.length; i += 1) {
+            const row = this.workspace.upsertTask(tasks[i]!, { mutation: `hrp-${callerId}-${batchTag}-${i}` });
+            lastVersion = row.version;
+          }
+          if (lastVersion > 0) {
+            this.toViewers({ type: "assistant_workspace", version: lastVersion });
+          }
+          this.events.record({
+            kind: "task",
+            level: "info",
+            ...(current === "admin" ? {} : { device: current.id }),
+            msg: `${callerLabel} upserted ${tasks.length} hrp task(s)`,
+          });
+          const out: HostTasksWriteResponse = {
+            ok: true,
+            count: tasks.length,
+            version: lastVersion,
+            ...(!isBatch && tasks[0] ? { task: tasks[0] } : {}),
+            tasks,
+          };
+          sendJson(res, 200, out);
+          return;
+        }
+        sendError(res, 405, "bad_request", "method not allowed");
+      } catch (error) {
+        if (error instanceof ConfigError) sendError(res, error.status, error.code, error.message);
+        else throw error;
+      }
+      return;
+    }
+
     if (path === "/v1/assistant" || path.startsWith("/v1/assistant/")) {
       // The assistant belongs to the person: phones (and the admin), not computers.
       if (!auth || (auth !== "admin" && auth.kind !== "viewer")) {
@@ -1538,7 +1604,8 @@ export class Relay {
     const a = this.eff;
     const live = this.eff.live;
     const dayAgo = Date.now() - 86_400_000;
-    const trouble = this.events.query({ since: dayAgo, levels: ["warn", "error"], limit: 5000 });
+    const last24h = this.store.troubleSince(dayAgo);
+    const assistant = this.assistant.state();
     const hostOf = (u: string) => {
       try {
         return new URL(u).host;
@@ -1562,28 +1629,24 @@ export class Relay {
       agentList: agents.map((ag) => ({ ...ag, deviceName: deviceNames.get(ag.deviceId) ?? ag.deviceId })),
       joins,
       assistant: {
-        ready: this.assistant.state().ready,
+        ready: assistant.ready,
         models: this.opts.llm ? ["test"] : (a?.targets ?? []).map((t) => `${t.provider}:${t.model}`),
         endpoint: host,
         confirm: this.assistant.confirmMode(),
-        busy: this.assistant.state().busy,
+        busy: assistant.busy,
       },
       voice: live?.apiKey ? { provider: live.provider ?? "moss-live", model: live.model, ...(live.voice ? { voice: live.voice } : {}), endpoint: hostOf(live.url) } : null,
-      last24h: { warn: trouble.filter((e) => e.level === "warn").length, error: trouble.filter((e) => e.level === "error").length },
-      actions: this.assistant
-        .state()
-        .items.filter((i) => i.action)
+      last24h,
+      actions: assistant.items.filter((i) => i.action)
         .slice(-30)
         .reverse()
         .map((i) => i.action),
     };
   }
 
-  private *allConns(): IterableIterator<Conn> {
-    for (const c of this.hostConns.values()) yield c;
-    for (const set of this.viewerConns.values()) {
-      for (const c of set) yield c;
-    }
+  private *allConns(audience: "all" | "viewers" = "all"): IterableIterator<Conn> {
+    if (audience === "all") yield* this.hostConns.values();
+    for (const set of this.viewerConns.values()) yield* set;
   }
 
   private onlineDeviceCount(): number {
@@ -1599,11 +1662,7 @@ export class Relay {
   }
 
   private toViewers(frame: ServerFrame): void {
-    if (!this.viewerConns.size) return;
-    const data = JSON.stringify(frame);
-    for (const set of this.viewerConns.values()) {
-      for (const c of set) this.sendData(c, data, frame.type);
-    }
+    this.broadcast(frame, undefined, "viewers");
   }
 
   /** Deletes a device, drops its live connection(s) and tells everyone. */
@@ -2246,57 +2305,38 @@ export class Relay {
     const lists: Agent[][] = [];
     let total = 0;
     for (const list of this.agents.values()) {
-      if (list.length > 0) {
-        lists.push(list);
-        total += list.length;
-      }
+      if (!list.length) continue;
+      lists.push(list);
+      total += list.length;
+      // Later hosts would receive no slots even in the first round.
+      if (lists.length === MAX_GLOBAL_SNAPSHOT_AGENTS) break;
     }
-    if (total === 0) return [];
-    if (total <= MAX_GLOBAL_SNAPSHOT_AGENTS) {
-      const out: Agent[] = [];
+    if (total <= MAX_GLOBAL_SNAPSHOT_AGENTS) return ([] as Agent[]).concat(...lists);
+
+    // Max-min fairness: redistribute unused slots from short lists equally.
+    // At least one host still needs slots because total exceeds the budget.
+    let share = Math.floor(MAX_GLOBAL_SNAPSHOT_AGENTS / lists.length);
+    let spare: number;
+    for (;;) {
+      spare = MAX_GLOBAL_SNAPSHOT_AGENTS;
+      let remainingHosts = 0;
       for (const list of lists) {
-        for (const a of list) out.push(a);
+        spare -= Math.min(list.length, share);
+        if (list.length > share) remainingHosts++;
       }
-      return out;
+      if (spare < remainingHosts) break;
+      share += Math.floor(spare / remainingHosts);
     }
 
-    // Max-min fair per-host quota allocation so high-volume hosts never starve other hosts.
-    const hostCount = lists.length;
-    const quotas = new Int32Array(hostCount);
-    const active = lists.map((list, idx) => ({ idx, len: list.length })).sort((a, b) => a.len - b.len);
-    let remainingBudget = MAX_GLOBAL_SNAPSHOT_AGENTS;
-    let remainingHosts = hostCount;
-
-    for (let i = 0; i < active.length; i += 1) {
-      const entry = active[i]!;
-      const fairShare = Math.floor(remainingBudget / remainingHosts);
-      if (entry.len <= fairShare) {
-        quotas[entry.idx] = entry.len;
-        remainingBudget -= entry.len;
-        remainingHosts -= 1;
-      } else {
-        const rem = remainingBudget - fairShare * remainingHosts;
-        for (let j = i; j < active.length; j += 1) {
-          quotas[active[j]!.idx] = fairShare;
-        }
-        let left = rem;
-        for (let idx = 0; idx < hostCount && left > 0; idx += 1) {
-          if (quotas[idx]! < lists[idx]!.length) {
-            quotas[idx]! += 1;
-            left -= 1;
-          }
-        }
-        break;
-      }
-    }
-
+    // The original host order breaks ties for the final, incomplete round.
     const out: Agent[] = [];
-    for (let idx = 0; idx < hostCount; idx += 1) {
-      const list = lists[idx]!;
-      const take = quotas[idx]!;
-      for (let k = 0; k < take; k += 1) {
-        out.push(list[k]!);
+    for (const list of lists) {
+      let take = Math.min(list.length, share);
+      if (take < list.length && spare > 0) {
+        take++;
+        spare--;
       }
+      for (let i = 0; i < take; i++) out.push(list[i]!);
     }
     return out;
   }
@@ -2305,30 +2345,37 @@ export class Relay {
     if (conn.ws.readyState === WebSocket.OPEN) this.sendData(conn, JSON.stringify(frame), frame.type);
   }
 
-  private broadcast(frame: ServerFrame, exceptId?: string): void {
-    // A lone daemon still publishes agent snapshots while every viewer is offline.
-    if (!this.viewerConns.size && (!this.hostConns.size ||
-      (this.hostConns.size === 1 && exceptId !== undefined && this.hostConns.has(exceptId)))) return;
-    const data = JSON.stringify(frame);
-    for (const c of this.allConns()) {
-      if (c.device.id !== exceptId) this.sendData(c, data, frame.type);
+  private broadcast(frame: ServerFrame, exceptId?: string, audience: "all" | "viewers" = "all"): void {
+    // Encode only for a real recipient. For large audiences, share the bytes so
+    // neither the relay nor ws repeatedly measures the same string.
+    let data: string | Buffer | undefined;
+    for (const c of this.allConns(audience)) {
+      if (c.device.id === exceptId) continue;
+      if (data === undefined) {
+        const text = JSON.stringify(frame);
+        const devices = audience === "viewers" ? this.viewerConns.size : this.onlineDeviceCount();
+        data = devices >= SHARED_FRAME_MIN_DEVICES && frame.type !== "stream_event" ? Buffer.from(text) : text;
+      }
+      this.sendData(c, data, frame.type);
     }
   }
 
   /** Sends one encoded frame unless the socket is too far behind (`sendVerdict`). */
-  private sendData(conn: Conn, data: string, frameType: string, parsedEventKind?: string | null): void {
+  private sendData(conn: Conn, data: string | Buffer, frameType: string, parsedEventKind?: string | null): void {
     if (conn.ws.readyState !== WebSocket.OPEN) return;
     const limit = this.opts.connBufferBytes ?? DEFAULT_CONN_BUFFER_BYTES;
     const buffered = conn.ws.bufferedAmount;
     // Fast path: any UTF-16 code unit encodes to at most 3 UTF-8 bytes; only scan exact UTF-8 byte length near/above limit.
-    const frameBytes = buffered + data.length * 3 <= limit ? data.length : Buffer.byteLength(data, "utf8");
+    const frameBytes = typeof data === "string" && buffered + data.length * 3 > limit ? Buffer.byteLength(data) : data.length;
     const verdict = sendVerdict(buffered, frameBytes, frameType, limit);
     if (verdict === "send") {
       if (conn.dropped) {
         this.log(`${conn.device.name} (${conn.device.id}) caught up; ${conn.dropped} stream events were dropped while it was behind`);
         conn.dropped = 0;
       }
-      if (shouldBypassWsCompression(frameType, data, parsedEventKind)) {
+      if (typeof data !== "string") {
+        conn.ws.send(data, { binary: false });
+      } else if (shouldBypassWsCompression(frameType, data, parsedEventKind)) {
         conn.ws.send(data, { compress: false });
       } else {
         conn.ws.send(data);

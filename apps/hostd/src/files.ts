@@ -900,7 +900,22 @@ export async function smartResolveFile(
   }
 }
 
-const byName = (a: string, b: string) => a.localeCompare(b, "en", { numeric: true, sensitivity: "base" }) || (a < b ? -1 : a > b ? 1 : 0);
+// Portal preserves directory order on ties; the file browser breaks ties by code unit.
+export const compareFileNames = new Intl.Collator("en", { numeric: true, sensitivity: "base" }).compare;
+const byName = (a: string, b: string) => compareFileNames(a, b) || (a < b ? -1 : a > b ? 1 : 0);
+
+/** Called after the listing's path and symlink checks. Keep unreadable entries without details. */
+export async function readEntryMetadata(full: string, entry: FileEntry): Promise<FileEntry> {
+  try {
+    const info = await stat(full);
+    entry.kind = info.isDirectory() ? "dir" : "file";
+    if (entry.kind === "file") entry.size = info.size;
+    entry.mtime = Math.round(info.mtimeMs);
+  } catch {
+    // The item may have disappeared since readdir.
+  }
+  return entry;
+}
 
 export async function listFiles(
   root: string | undefined,
@@ -930,23 +945,15 @@ export async function listFiles(
     if (hidden) e.hidden = true;
     if (ignored) e.ignored = true;
     if (isPrivateName(d.name) || isPrivateAgentCredentialsPath(full)) e.private = true;
-    try {
-      if (d.isSymbolicLink()) {
-        const target = await realpath(full).catch(() => undefined);
-        if (!target || !inside(realRoot, target)) {
-          e.kind = "link";
-          return e;
-        }
-        e.symlink = true;
+    if (d.isSymbolicLink()) {
+      const target = await realpath(full).catch(() => undefined);
+      if (!target || !inside(realRoot, target)) {
+        e.kind = "link";
+        return e;
       }
-      const s = await stat(full);
-      e.kind = s.isDirectory() ? "dir" : "file";
-      if (e.kind === "file") e.size = s.size;
-      e.mtime = Math.round(s.mtimeMs);
-    } catch {
-      // Gone between the listing and the look, or not readable: listed without details.
+      e.symlink = true;
     }
-    return e;
+    return readEntryMetadata(full, e);
   });
   await annotateEntriesGitStatus(realRoot, rel, entries).catch(() => {});
   return { root: realRoot, path: rel, entries, truncated: shown.length > limit };
@@ -1626,10 +1633,9 @@ export async function listFolders(
   for (const d of dirents) {
     if (!hidden && (d.name.startsWith(".") || d.name === "node_modules")) continue;
     if (isPrivateName(d.name)) continue;
-    const full = join(real, d.name);
     let isDir = d.isDirectory();
     if (d.isSymbolicLink()) {
-      const linkTarget = await realpath(full).catch(() => undefined);
+      const linkTarget = await realpath(join(real, d.name)).catch(() => undefined);
       if (!linkTarget || isRestricted(linkTarget)) continue;
       const lst = await stat(linkTarget).catch(() => null);
       isDir = Boolean(lst?.isDirectory());

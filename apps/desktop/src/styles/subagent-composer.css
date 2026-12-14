@@ -202,18 +202,19 @@
   flex: none;
 }
 
-/* Antigravity Swarm Hive & DeepSeek Harness Team visuals */
+/* Antigravity Swarm Hive & DeepSeek Harness Team visuals (crisp neutral monochrome, never yellow) */
 .sub-cat-btn.is-swarm-hive {
-  border-color: color-mix(in srgb, var(--warn-text) 36%, var(--divider));
-  background: color-mix(in srgb, var(--warn-soft) 54%, var(--surface));
-  color: var(--warn-text);
+  border-color: var(--divider);
+  background: var(--surface-2);
+  color: var(--ink);
   font-weight: 700;
 }
 
 .sub-cat-btn.is-swarm-hive:hover,
 .sub-cat-btn.is-swarm-hive.is-open {
-  border-color: color-mix(in srgb, var(--warn-text) 62%, var(--divider));
-  background: color-mix(in srgb, var(--warn-soft) 78%, var(--surface));
+  border-color: var(--accent-border, var(--divider));
+  background: var(--accent-soft);
+  color: var(--accent-text);
 }
 
 .sub-cat-btn.is-team-mode {
@@ -224,7 +225,7 @@
 }
 
 .sub-pop.is-swarm-hive .inst-pop-head {
-  background: color-mix(in srgb, var(--warn-soft) 24%, var(--surface));
+  background: var(--surface-2);
 }
 
 .swarm-hive-map {
@@ -255,9 +256,9 @@
 }
 
 .swarm-hive-node.is-queen {
-  border-color: color-mix(in srgb, var(--warn-text) 44%, var(--divider));
-  background: color-mix(in srgb, var(--warn-soft) 45%, var(--surface));
-  color: var(--warn-text);
+  border-color: var(--divider);
+  background: var(--surface-2);
+  color: var(--ink);
 }
 
 .swarm-hive-node.is-worker {
@@ -768,8 +769,13 @@
   color: var(--faint);
 }
 
-/* Pane header Swarm hex tint (restrained accent, never garish yellow) */
+/* Pane header Swarm hex tint: quiet muted when idle, restrained accent only while workers are actively running */
 .inst-rail-btn.is-swarm-hive {
+  color: var(--muted);
+}
+
+.inst-rail-btn.is-swarm-hive.is-live,
+.inst-rail-btn.is-swarm-hive.is-open {
   color: var(--accent-text);
 }
 

@@ -1497,11 +1497,50 @@
 
 .asst-think-orb {
   position: relative;
-  width: 28px;
-  height: 28px;
+  width: 34px;
+  height: 34px;
   display: inline-grid;
   place-items: center;
   flex: none;
+}
+
+.asst-think-pill.is-compact .asst-think-orb {
+  width: 28px;
+  height: 28px;
+}
+
+.asst-think-media-ring {
+  position: relative;
+  z-index: 1;
+  width: 100%;
+  height: 100%;
+  border-radius: 50%;
+  overflow: hidden;
+  background: var(--surface);
+  border: 1px solid var(--divider);
+  display: block;
+  box-shadow: 0 2px 8px color-mix(in srgb, var(--ink) 8%, transparent);
+}
+
+.asst-think-media-img,
+.asst-think-media-video {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+  border-radius: 50%;
+  display: block;
+  pointer-events: none;
+}
+
+.asst-think-media-video {
+  animation: asst-video-fade-in 180ms ease both;
+}
+
+html[data-app-focused="false"] .asst-think-media-video,
+:root:is([data-idle], [data-calm], [data-blurred], [data-user-idle]) .asst-think-media-video {
+  animation: none !important;
 }
 
 .asst-think-aura {

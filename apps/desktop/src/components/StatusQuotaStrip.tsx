@@ -90,6 +90,8 @@ const QUOTA_CHIP_GAP_PX = 6;
 const QUOTA_STRIP_SAFETY_PAD_PX = 4;
 /** Strip width threshold (px) below which dual-window chips compact to the tightest single window. */
 const QUOTA_CHIP_DUAL_MIN_WIDTH_PX = 200;
+/** Strip width threshold (px) below which the secondary host badge collapses first so dual 5h+week numbers never overlap. */
+const QUOTA_CHIP_HOST_BADGE_MIN_WIDTH_PX = 256;
 const RESIZE_EPSILON_PX = 2;
 
 const BAR_TONE_BAD_BELOW_PCT = 20;
@@ -1722,8 +1724,11 @@ export const StatusQuotaStrip = memo(function StatusQuotaStrip({
                 ]
               : allWindows;
             const hostNames = g.hostNames ?? [];
-            const hostBadge =
-              isMultiHost && hostNames.length > 1
+            const hideHostBadgeForTightWidth =
+              stripWidth > 0 && stripWidth < QUOTA_CHIP_HOST_BADGE_MIN_WIDTH_PX && visibleWindows.length > 1;
+            const hostBadge = hideHostBadgeForTightWidth
+              ? ""
+              : isMultiHost && hostNames.length > 1
                 ? `${hostNames.length}设备`
                 : isMultiHost && hostNames.length === 1
                   ? compactHostTag(hostNames[0]!)

@@ -12,6 +12,8 @@ export function hashToken(token: string): string {
 const WORDS = ["MEOW", "BAAA", "MOOO", "WOOF", "PEEP", "HONK", "QUAK", "PURR"];
 /** `created_by` of the first-run setup code. */
 const SETUP = "setup";
+/** Both event queries and the overview are capped at the newest matching rows. */
+const MAX_EVENT_ROWS = 5_000;
 
 export interface PairCodeRow {
   code: string;
@@ -120,6 +122,7 @@ export class Store {
       );
       CREATE INDEX IF NOT EXISTS events_ts ON events (ts);
       CREATE INDEX IF NOT EXISTS events_device ON events (device, ts);
+      CREATE INDEX IF NOT EXISTS events_trouble ON events (id, ts, level) WHERE level IN ('warn', 'error');
     `);
     this.ensureDeviceIdentityColumns();
     this.deviceByIdStmt = this.db.prepare("SELECT * FROM devices WHERE id = ?");
@@ -210,13 +213,25 @@ export class Store {
       where.push("(msg LIKE ? ESCAPE '\\' OR data LIKE ? ESCAPE '\\')");
       args.push(like, like);
     }
-    const limit = Math.min(Math.max(q.limit ?? 200, 1), 5000);
+    const limit = Math.min(Math.max(q.limit ?? 200, 1), MAX_EVENT_ROWS);
     // Following (`after`) reads forward; otherwise the newest `limit` lines are what matters.
     const order = q.after !== undefined ? "ASC" : "DESC";
     const sql = `SELECT id, ts, source, device, kind, level, msg, data FROM events ${where.length ? `WHERE ${where.join(" AND ")}` : ""} ORDER BY id ${order} LIMIT ?`;
     const rows = this.db.prepare(sql).all(...args, limit) as unknown as Array<Omit<EventRow, "device" | "data"> & { id: number; device: string | null; data: string | null }>;
     const out = rows.map((r) => ({ ...r, device: r.device ?? undefined, data: r.data ?? undefined }));
     return order === "DESC" ? out.reverse() : out;
+  }
+
+  /** Match queryEvents order and its shared cap before counting either level. */
+  troubleSince(since: number): { warn: number; error: number } {
+    const row = this.db.prepare(`
+      SELECT count(*) FILTER (WHERE level = 'warn') AS warn, count(*) FILTER (WHERE level = 'error') AS error
+      FROM (
+        SELECT level FROM events WHERE ts >= ? AND level IN ('warn', 'error')
+        ORDER BY id DESC LIMIT ?
+      )
+    `).get(since, MAX_EVENT_ROWS) as { warn: number; error: number };
+    return { warn: row.warn, error: row.error };
   }
 
   /** Drops lines older than `before`, then all but the newest `keep`. */

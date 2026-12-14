@@ -3641,7 +3641,8 @@ function startSourceRefresh(
             : { bars: [], expired: false };
           if (!current()) return [];
           // Only an authoritative login failure invalidates previously verified
-          // windows. A failed read must not replace them with anonymous history.
+          // windows. A failed or partial read must not drop previously verified
+          // same-account windows (e.g. HTTP 200 with primary 5h present and secondary week null).
           const previous = sourceQuotaCache.get("codex");
           if (!wham.expired && !wham.bars.length && previous?.bars.length) {
             result = {
@@ -3652,13 +3653,27 @@ function startSourceRefresh(
             };
             break;
           }
-          const bars = wham.expired || wham.bars.length ? wham.bars : await readCodexRolloutRateLimits(codexHome, {
+          const rawBars = wham.expired || wham.bars.length ? wham.bars : await readCodexRolloutRateLimits(codexHome, {
             sessionId: opts?.codexSessionId,
             account: auth.accountLabel,
             accountId: auth.accountId,
             requireAccountId: codexAuth?.requireAccountId,
             minMtimeMs: codexAuth?.mtimeMs,
           });
+          const bars = (() => {
+            if (wham.expired || !previous?.bars.length || rawBars.length === 0) return rawBars;
+            const barKey = (b: AgentQuotaBar): string =>
+              `${b.provider}:${b.source ?? ""}:${b.windowMinutes ?? b.label}`;
+            const presentKeys = new Set(rawBars.map(barKey));
+            const missingPrev = previous.bars
+              .filter(
+                (b) =>
+                  !presentKeys.has(barKey(b)) &&
+                  (!auth.accountLabel || !b.account || b.account === auth.accountLabel),
+              )
+              .map((b) => ({ ...b, stale: true }));
+            return missingPrev.length > 0 ? [...rawBars, ...missingPrev] : rawBars;
+          })();
           const plan = sanitizeSafeText(bars[0]?.note ?? auth.plan, MAX_ACCOUNT_PLAN_LEN);
           const codexAccount: HostSubscriptionAccount = {
             id: auth.accountLabel ? `codex:${auth.accountLabel}` : "codex:openai",

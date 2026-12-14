@@ -47,6 +47,13 @@ export const ASSISTANT_AVATAR_OPTIONS: readonly AssistantAvatarOption[] = [
     tagline: "彩色小羊",
     asset: "companions/color-xiaoyang/default.webp",
     thinkingAsset: "companions/color-xiaoyang/working.webp",
+    motionPack: {
+      idle: "motion/xiaoyang-color/idle.mp4",
+      listening: "motion/xiaoyang-color/idle.mp4",
+      thinking: "motion/xiaoyang-color/thinking.mp4",
+      happy: "motion/xiaoyang-color/happy.mp4",
+      alert: "motion/xiaoyang-color/thinking.mp4",
+    },
   },
   {
     id: "xiaoyang-ink",
@@ -58,14 +65,21 @@ export const ASSISTANT_AVATAR_OPTIONS: readonly AssistantAvatarOption[] = [
       listening: "motion/xiaoyang-ink/listening.mp4",
       thinking: "motion/xiaoyang-ink/thinking.mp4",
       happy: "motion/xiaoyang-ink/happy.mp4",
-      alert: "motion/xiaoyang-ink/listening.mp4",
+      alert: "motion/xiaoyang-ink/alert.mp4",
     },
   },
   {
     id: "xiaoyang-ink-pocket-wave",
-    label: "豆包",
+    label: "云朵",
     tagline: "口袋小羊",
     asset: "avatars/xiaoyang-ink-pocket-wave.webp",
+    motionPack: {
+      idle: "motion/xiaoyang-ink/greeting.mp4",
+      listening: "motion/xiaoyang-ink/listening.mp4",
+      thinking: "motion/xiaoyang-ink/thinking.mp4",
+      happy: "motion/xiaoyang-ink/happy.mp4",
+      alert: "motion/xiaoyang-ink/alert.mp4",
+    },
   },
   {
     id: "xiaoyang-ink-pocket-peek",
@@ -120,24 +134,52 @@ export const ASSISTANT_AVATAR_OPTIONS: readonly AssistantAvatarOption[] = [
     label: "小黑",
     tagline: "值守黑猫",
     asset: "avatars/kuro-cat.webp",
+    motionPack: {
+      idle: "motion/kuro-cat/idle.mp4",
+      listening: "motion/kuro-cat/idle.mp4",
+      thinking: "motion/kuro-cat/thinking.mp4",
+      happy: "motion/kuro-cat/happy.mp4",
+      alert: "motion/kuro-cat/thinking.mp4",
+    },
   },
   {
     id: "shiba-dev",
     label: "柴宝",
     tagline: "元气柴犬",
     asset: "avatars/shiba-dev.webp",
+    motionPack: {
+      idle: "motion/shiba-dev/idle.mp4",
+      listening: "motion/shiba-dev/idle.mp4",
+      thinking: "motion/shiba-dev/thinking.mp4",
+      happy: "motion/shiba-dev/happy.mp4",
+      alert: "motion/shiba-dev/thinking.mp4",
+    },
   },
   {
     id: "fox-architect",
     label: "阿狐",
     tagline: "冷静智囊",
     asset: "avatars/fox-architect.webp",
+    motionPack: {
+      idle: "motion/fox-architect/idle.mp4",
+      listening: "motion/fox-architect/idle.mp4",
+      thinking: "motion/fox-architect/thinking.mp4",
+      happy: "motion/fox-architect/happy.mp4",
+      alert: "motion/fox-architect/thinking.mp4",
+    },
   },
   {
     id: "panda-ops",
     label: "滚滚",
     tagline: "稳重熊猫",
     asset: "avatars/panda-ops.webp",
+    motionPack: {
+      idle: "motion/panda-ops/idle.mp4",
+      listening: "motion/panda-ops/idle.mp4",
+      thinking: "motion/panda-ops/thinking.mp4",
+      happy: "motion/panda-ops/happy.mp4",
+      alert: "motion/panda-ops/thinking.mp4",
+    },
   },
 ];
 
@@ -513,8 +555,8 @@ export interface CompanionCharacterEntry {
 export const COMPANION_CHARACTERS: readonly CompanionCharacterEntry[] = [
   { id: "xiaoyang", name: "阿墨", tagline: "漫绘小羊", previewAsset: "avatars/xiaoyang-ink.webp", kind: "ink-poses" },
   { id: "xiaoyang-color", name: "绵绵", tagline: "彩色小羊", previewAsset: "companions/color-xiaoyang/default.webp", kind: "color-animated" },
-  { id: "xiaoyang-ink", name: "团子", tagline: "灵动简笔", previewAsset: "avatars/xiaoyang-ink.webp", kind: "living-svg" },
-  { id: "xiaoyang-ink-pocket-wave", name: "豆包", tagline: "口袋小羊", previewAsset: "avatars/xiaoyang-ink-pocket-wave.webp", kind: "pocket-poses" },
+  { id: "xiaoyang-ink", name: "团子", tagline: "墨影动绘", previewAsset: "avatars/xiaoyang-ink.webp", kind: "ink-poses" },
+  { id: "xiaoyang-ink-pocket-wave", name: "云朵", tagline: "口袋小羊", previewAsset: "avatars/xiaoyang-ink-pocket-wave.webp", kind: "pocket-poses" },
   { id: "kuro-cat", name: "小黑", tagline: "值守黑猫", previewAsset: "avatars/kuro-cat.webp", kind: "kinetic-portrait" },
   { id: "shiba-dev", name: "柴宝", tagline: "元气柴犬", previewAsset: "avatars/shiba-dev.webp", kind: "kinetic-portrait" },
   { id: "fox-architect", name: "阿狐", tagline: "冷静智囊", previewAsset: "avatars/fox-architect.webp", kind: "kinetic-portrait" },
@@ -586,7 +628,7 @@ export function resolveCompanionMoodAsset(
   opts?: { staticOnly?: boolean },
 ): string {
   let asset: string;
-  if (characterId === "xiaoyang") asset = resolveXiaoyangMoodAsset(mood);
+  if (characterId === "xiaoyang" || characterId === "xiaoyang-ink") asset = resolveXiaoyangMoodAsset(mood);
   else if (characterId === "xiaoyang-color") asset = COLOR_XIAOYANG_MOOD_ASSET[mood] ?? COLOR_XIAOYANG_MOOD_ASSET.idle;
   else if (characterId === "xiaoyang-ink-pocket-wave") asset = POCKET_XIAOYANG_MOOD_ASSET[mood] ?? POCKET_XIAOYANG_MOOD_ASSET.idle;
   else asset = COMPANION_BY_ID.get(characterId)?.previewAsset ?? resolveXiaoyangMoodAsset(mood);
@@ -594,6 +636,42 @@ export function resolveCompanionMoodAsset(
     return ANIMATED_ASSET_STILL_FALLBACK[asset]!;
   }
   return asset;
+}
+
+const XIAOYANG_INK_MOOD_VIDEO: Readonly<Record<CompanionMood, string>> = {
+  idle: "motion/xiaoyang-ink/idle.mp4",
+  greeting: "motion/xiaoyang-ink/greeting.mp4",
+  happy: "motion/xiaoyang-ink/happy.mp4",
+  curious: "motion/xiaoyang-ink/searching.mp4",
+  listening: "motion/xiaoyang-ink/listening.mp4",
+  thinking: "motion/xiaoyang-ink/thinking.mp4",
+  searching: "motion/xiaoyang-ink/searching.mp4",
+  coding: "motion/xiaoyang-ink/coding.mp4",
+  schedule: "motion/xiaoyang-ink/schedule.mp4",
+  telemetry: "motion/xiaoyang-ink/thinking.mp4",
+  alert: "motion/xiaoyang-ink/alert.mp4",
+  sleepy: "motion/xiaoyang-ink/sleepy.mp4",
+};
+
+/**
+ * Resolves a real Veo/video motion clip for a companion + mood (checking user custom packs first,
+ * then built-in character mood/expression packs). Returns `null` when `staticOnly` is true or
+ * no clip is registered for this companion yet.
+ */
+export function resolveCompanionMoodMotionVideo(
+  characterId: CompanionCharacterId,
+  mood: CompanionMood,
+  opts?: { staticOnly?: boolean },
+): string | null {
+  if (opts?.staticOnly) return null;
+  const expr = moodToCompanionExpression(mood);
+  const custom = assistantAvatarStore.get().customMotionPacks[characterId];
+  const fromCustom = custom?.[expr] ?? custom?.idle;
+  if (fromCustom) return fromCustom;
+  if (characterId === "xiaoyang" || characterId === "xiaoyang-ink") {
+    return XIAOYANG_INK_MOOD_VIDEO[mood] ?? XIAOYANG_INK_MOOD_VIDEO.idle;
+  }
+  return resolveAssistantMotionAsset(characterId, expr);
 }
 
 export function moodToCompanionExpression(mood: CompanionMood): CompanionExpression {

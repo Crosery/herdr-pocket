@@ -8,6 +8,7 @@ import {
   resolveAssistantMotionAsset,
   resolveCompanionCharacter,
   resolveCompanionMoodAsset,
+  resolveCompanionMoodMotionVideo,
   setAssistantAvatarId,
   type CompanionCharacterId,
   type CompanionExpression,
@@ -77,7 +78,7 @@ function resolveDisplayName(assistantName: string, characterName: string): strin
 /**
  * Dynamic Companion Portrait + Effortless 1-Click Character & Mood Picker.
  *
- * - Curated 8-character roster with warm human names (阿墨, 绵绵, 团子, 豆包, 小黑, 柴宝, 阿狐, 滚滚),
+ * - Curated 8-character roster with warm human names (阿墨, 绵绵, 团子, 云朵, 小黑, 柴宝, 阿狐, 滚滚),
  *   including both monochrome manga Xiaoyang and the restored colorful animated Xiaoyang.
  * - EVERY character animates dynamically (120Hz spring SVG for 团子, animated WebPs for 绵绵,
  *   GPU-composited living kinetic motion + mood-reactive poses for all illustrated characters,
@@ -129,19 +130,20 @@ export const AssistantAvatarChooser = memo(function AssistantAvatarChooser({
   //Chromium/WebKit stop decoding frames, and resume automatically when eligible again.
   const portraitSrc = assetUrl(resolveCompanionMoodAsset(character.id, effectiveMood, { staticOnly: motionPaused }));
 
-  // Only decode a looping video clip if the user explicitly configured a custom motion clip;
-  // default companions use zero-video living kinetic motion / animated WebP / procedural SVG.
+  // Play real Veo/video motion clips whenever the companion ships a motionPack (or user custom pack),
+  // automatically suspending to the crisp static manga poster on blur/hidden/idle/reduced-motion
+  // so idle CPU & decoder footprint stay zero when inactive.
   const customPack = customMotionPacks[character.id] ?? customMotionPacks[avatarId];
-  const rawCustomMotion = customPack
+  const rawMotion = customPack
     ? resolveAssistantMotionAsset(customPack === customMotionPacks[character.id] ? character.id : avatarId, effectiveExpression)
-    : null;
-  const motionSrc = rawCustomMotion
-    ? /^(?:https?:|blob:)/i.test(rawCustomMotion)
-      ? rawCustomMotion
-      : assetUrl(rawCustomMotion)
+    : resolveCompanionMoodMotionVideo(character.id, effectiveMood, { staticOnly: motionPaused });
+  const motionSrc = rawMotion
+    ? /^(?:https?:|blob:)/i.test(rawMotion)
+      ? rawMotion
+      : assetUrl(rawMotion)
     : null;
 
-  const playCustomMotion = Boolean(motionSrc && !reducedMotion);
+  const playCustomMotion = Boolean(motionSrc && !motionPaused && !reducedMotion);
 
   useEffect(() => {
     if (!playCustomMotion) return;
@@ -380,17 +382,13 @@ export const AssistantAvatarChooser = memo(function AssistantAvatarChooser({
                   onClick={() => handleCharacterPick(ch.id)}
                 >
                   <span className="asst-companion-card-ring">
-                    {ch.kind === "living-svg" ? (
-                      <XiaoyangLivingSvg mood={effectiveMood} size={46} animated={false} reducedMotion />
-                    ) : (
-                      <img
-                        src={assetUrl(ch.previewAsset)}
-                        alt={ch.name}
-                        width={46}
-                        height={46}
-                        className="asst-avatar-reel-img"
-                      />
-                    )}
+                    <img
+                      src={assetUrl(ch.previewAsset)}
+                      alt={ch.name}
+                      width={46}
+                      height={46}
+                      className="asst-avatar-reel-img"
+                    />
                   </span>
                   <span className="asst-companion-card-name">{ch.name}</span>
                   <span className="asst-companion-card-sub">{ch.tagline}</span>

@@ -23,7 +23,7 @@ import {
   type Agent,
   type TerminalDisplay,
 } from "@herdr-pocket/protocol";
-import { copyToClipboard, detectPlatform, openExternalUrl } from "../lib/bridge";
+import { copyToClipboard, detectPlatform, isTauri, openExternalUrl } from "../lib/bridge";
 import { hasFileJumpModifier, openAgentFileTarget } from "../lib/openFileTarget";
 import { setConfig, useClientConfig } from "../lib/config";
 import {
@@ -2721,8 +2721,12 @@ export function TerminalSurface({
       if (!sel) return;
       e.preventDefault();
       e.stopPropagation();
-      e.clipboardData?.setData("text/plain", sel);
-      void copyToClipboard(sel);
+      const offloadLargeMac = sel.length >= 4_096 && isTauri() && detectPlatform() === "macos";
+      if (offloadLargeMac || !e.clipboardData) {
+        void copyToClipboard(sel);
+      } else {
+        e.clipboardData.setData("text/plain", sel);
+      }
     };
     document.addEventListener("copy", onDocumentCopy, true);
 
