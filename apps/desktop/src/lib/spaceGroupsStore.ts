@@ -85,6 +85,34 @@ export function inferSpaceGroupVisual(name: string): { accent: NonNullable<Space
   return { accent: "pink", tag: "组合" };
 }
 
+/** Extracts the canonical owning device ID from a NUL-separated (`hostId\0name`) or slash-separated (`hostId/id`) space key. */
+export function spaceKeyDeviceId(spaceKey: string): string | null {
+  if (!spaceKey) return null;
+  const nulIdx = spaceKey.indexOf("\u0000");
+  if (nulIdx > 0) return spaceKey.slice(0, nulIdx);
+  const slashIdx = spaceKey.indexOf("/");
+  if (slashIdx > 0) return spaceKey.slice(0, slashIdx);
+  return null;
+}
+
+/** Extracts the human-readable space name from a canonical space key, never exposing the owning machine ID prefix. */
+export function spaceKeyDisplayName(spaceKey: string): string {
+  if (!spaceKey) return "";
+  const nulIdx = spaceKey.indexOf("\u0000");
+  if (nulIdx >= 0) return spaceKey.slice(nulIdx + 1) || spaceKey;
+  const slashIdx = spaceKey.indexOf("/");
+  if (slashIdx >= 0) return spaceKey.slice(slashIdx + 1) || spaceKey;
+  return spaceKey;
+}
+
+/** Returns true when two space keys belong to the same device (or when neither carries a device prefix). */
+export function areSpacesSameDevice(a: string, b: string): boolean {
+  const da = spaceKeyDeviceId(a);
+  const db = spaceKeyDeviceId(b);
+  if (!da || !db) return true;
+  return da === db;
+}
+
 export function findGroupForSpace(spaceKey: string, state = spaceGroupsStore.get()): SpaceGroup | null {
   return state.groups.find((g) => g.spaceKeys.includes(spaceKey)) ?? null;
 }
@@ -99,6 +127,7 @@ export function combineSpacesIntoGroup(
   nameLookup: (key: string) => string,
 ): SpaceGroup | null {
   if (!sourceKey || !targetKey || sourceKey === targetKey) return null;
+  if (!areSpacesSameDevice(sourceKey, targetKey)) return null;
   let createdOrUpdated: SpaceGroup | null = null;
   commit((prev) => {
     const targetGroup = prev.groups.find((g) => g.spaceKeys.includes(targetKey));
@@ -160,6 +189,9 @@ export function moveSpaceIntoGroup(
   commit((prev) => {
     const target = prev.groups.find((g) => g.id === targetGroupId);
     if (!target) return prev;
+    if (target.spaceKeys.length > 0 && !areSpacesSameDevice(sourceKey, target.spaceKeys[0]!)) {
+      return prev;
+    }
     if (target.spaceKeys.includes(sourceKey)) {
       updatedGroup = target;
       return prev;

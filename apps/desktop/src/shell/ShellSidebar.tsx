@@ -62,12 +62,15 @@ import {
 } from "./sidebarTopology";
 import { SPACE_ICON_PRESETS, SpaceTileIcon, setCustomSpaceIcon, spaceIconStore } from "./spaceIcon";
 import {
+  areSpacesSameDevice,
   combineSpacesIntoGroup,
   inferSpaceGroupVisual,
   moveSpaceIntoGroup,
   removeSpaceFromGroup,
   renameSpaceGroup,
   spaceGroupsStore,
+  spaceKeyDeviceId,
+  spaceKeyDisplayName,
   toggleSpaceGroupExpanded,
   ungroupSpaces,
   type SpaceGroup,
@@ -779,7 +782,7 @@ const SidebarSpaceRow = memo(function SidebarSpaceRow({
   const handleDragOver = (e: ReactDragEvent<HTMLDivElement>) => {
     if (spaceGroupsEnabled && hasSpaceDrag(e)) {
       const dragged = readSpaceDrag(e);
-      if (dragged && dragged.spaceKey === space.id) return;
+      if (dragged && (dragged.spaceKey === space.id || !areSpacesSameDevice(dragged.spaceKey, space.id))) return;
       e.preventDefault();
       e.stopPropagation();
       e.dataTransfer.dropEffect = "move";
@@ -803,7 +806,7 @@ const SidebarSpaceRow = memo(function SidebarSpaceRow({
     if (spaceGroupsEnabled && hasSpaceDrag(e)) {
       const dragged = readSpaceDrag(e);
       setSpaceDropOver(false);
-      if (dragged && dragged.spaceKey !== space.id) {
+      if (dragged && dragged.spaceKey !== space.id && areSpacesSameDevice(dragged.spaceKey, space.id)) {
         e.preventDefault();
         e.stopPropagation();
         endSpaceDrag();
@@ -1044,11 +1047,20 @@ export const ShellSidebar = memo(function ShellSidebar({
     setSpaceMenu({ x, y, space });
   }, []);
   const lookupSpaceName = useCallback((key: string) => {
+    const devPrefix = spaceKeyDeviceId(key);
+    const displayTail = spaceKeyDisplayName(key);
     for (const [devId, list] of Object.entries(spacesMapRef.current)) {
-      const hit = list.find((sp) => `${devId}/${sp.id}` === key || sp.id === key);
+      const hit = list.find(
+        (sp) =>
+          `${devId}\u0000${sp.name}` === key ||
+          `${devId}\u0000${sp.id}` === key ||
+          `${devId}/${sp.id}` === key ||
+          sp.id === key ||
+          (devPrefix === devId && (sp.name === displayTail || sp.id === displayTail)),
+      );
       if (hit) return hit.name;
     }
-    return key.split("/").pop() || key;
+    return displayTail || key;
   }, []);
   const handleCombineSpaces = useCallback(
     (sourceKey: string, targetKey: string) => {
@@ -1938,7 +1950,11 @@ export const ShellSidebar = memo(function ShellSidebar({
                                   onDragOver={(e) => {
                                     if (!spaceGroupsEnabled || !hasSpaceDrag(e)) return;
                                     const dragged = readSpaceDrag(e);
-                                    if (!dragged || group.spaceKeys.includes(dragged.spaceKey)) return;
+                                    if (
+                                      !dragged ||
+                                      group.spaceKeys.includes(dragged.spaceKey) ||
+                                      !areSpacesSameDevice(dragged.spaceKey, `${m.id}\u0000`)
+                                    ) return;
                                     e.preventDefault();
                                     e.stopPropagation();
                                     e.dataTransfer.dropEffect = "move";
@@ -1953,7 +1969,11 @@ export const ShellSidebar = memo(function ShellSidebar({
                                     if (!spaceGroupsEnabled || !hasSpaceDrag(e)) return;
                                     const dragged = readSpaceDrag(e);
                                     setFolderDropOverId(null);
-                                    if (dragged && !group.spaceKeys.includes(dragged.spaceKey)) {
+                                    if (
+                                      dragged &&
+                                      !group.spaceKeys.includes(dragged.spaceKey) &&
+                                      areSpacesSameDevice(dragged.spaceKey, `${m.id}\u0000`)
+                                    ) {
                                       e.preventDefault();
                                       e.stopPropagation();
                                       endSpaceDrag();
@@ -2034,7 +2054,7 @@ export const ShellSidebar = memo(function ShellSidebar({
                                 onDragOver={(e) => {
                                   if (!hasSpaceDrag(e)) return;
                                   const dragged = readSpaceDrag(e);
-                                  if (!dragged?.fromGroupId) return;
+                                  if (!dragged?.fromGroupId || !areSpacesSameDevice(dragged.spaceKey, `${m.id}\u0000`)) return;
                                   e.preventDefault();
                                   e.stopPropagation();
                                   e.dataTransfer.dropEffect = "move";
@@ -2049,7 +2069,7 @@ export const ShellSidebar = memo(function ShellSidebar({
                                   if (!hasSpaceDrag(e)) return;
                                   const dragged = readSpaceDrag(e);
                                   setDragOutOverMachineId(null);
-                                  if (dragged?.fromGroupId) {
+                                  if (dragged?.fromGroupId && areSpacesSameDevice(dragged.spaceKey, `${m.id}\u0000`)) {
                                     e.preventDefault();
                                     e.stopPropagation();
                                     endSpaceDrag();

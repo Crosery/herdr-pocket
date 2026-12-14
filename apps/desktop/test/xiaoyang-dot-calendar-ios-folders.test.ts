@@ -3,20 +3,25 @@ import { existsSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 import { describe, test } from "node:test";
 import { fileURLToPath } from "node:url";
-import { defaultClientConfig } from "@herdr-pocket/protocol";
+import { defaultClientConfig, type Agent } from "@herdr-pocket/protocol";
+import { resolveEffectiveDriverAgent } from "../src/lib/assistantDriver.ts";
 import {
   buildAssistantMessageWithAttachments,
   createAttachmentFromDroppedText,
   createAttachmentFromOsPath,
+  isReferenceOnlyAttachment,
   type AssistantAttachment,
 } from "../src/lib/assistantAttachments.ts";
 import { endSpaceDrag, getActiveSpaceDrag, hasSpaceDrag, readSpaceDrag, startSpaceDrag } from "../src/lib/fileDrag.ts";
 import {
+  areSpacesSameDevice,
   combineSpacesIntoGroup,
   moveSpaceIntoGroup,
   removeSpaceFromGroup,
   resetSpaceGroupsForTest,
   spaceGroupsStore,
+  spaceKeyDeviceId,
+  spaceKeyDisplayName,
 } from "../src/lib/spaceGroupsStore.ts";
 import {
   computeTaskTriggerAt,
@@ -85,6 +90,70 @@ describe("Track B Desktop: ChatGPT/Dot Stage, iOS Space Folders, Calendar Schedu
     assert.equal(getActiveSpaceDrag(), null);
   });
 
+  test("WKWebView capture-phase drop preserves activeSpaceDrag through target/bubble, rejects cross-host drags without ghost folders, and strips NUL machine IDs", async () => {
+    resetSpaceGroupsForTest([]);
+
+    // 1. Canonical NUL-separated spaceKey parsing never exposes machine IDs
+    const kA1 = "32bfdcc1f909\u0000backend";
+    const kA2 = "32bfdcc1f909\u0000release";
+    const kB1 = "1b96cf2d0005\u0000sandbox";
+    assert.equal(spaceKeyDeviceId(kA1), "32bfdcc1f909");
+    assert.equal(spaceKeyDisplayName(kA1), "backend");
+    assert.equal(areSpacesSameDevice(kA1, kA2), true);
+    assert.equal(areSpacesSameDevice(kA1, kB1), false);
+
+    // Same-host combine uses display names, zero machine IDs in group name
+    const grpA = combineSpacesIntoGroup(kA1, kA2, spaceKeyDisplayName);
+    assert.ok(grpA);
+    assert.equal(grpA.name.includes("32bfdcc1f909"), false);
+    assert.match(grpA.name, /release|backend/);
+
+    // Cross-host combine & moveIntoGroup are rejected BEFORE mutating existing groups (zero ghost folders!)
+    assert.equal(combineSpacesIntoGroup(kA1, kB1, spaceKeyDisplayName), null);
+    assert.equal(moveSpaceIntoGroup(kB1, grpA.id, spaceKeyDisplayName), null);
+    assert.equal(spaceGroupsStore.get().groups.length, 1);
+    assert.deepEqual(spaceGroupsStore.get().groups[0]?.spaceKeys, [kA2, kA1]);
+
+    // 2. Capture-phase window drop listener keeps fallback alive during synchronous target/bubble dispatch, then clears via microtask
+    const listeners = new Map<string, Array<() => void>>();
+    const prevWindow = (globalThis as Record<string, unknown>).window;
+    const prevDoc = (globalThis as Record<string, unknown>).document;
+    (globalThis as Record<string, unknown>).document = { documentElement: { dataset: {} } };
+    (globalThis as Record<string, unknown>).window = {
+      addEventListener: (type: string, fn: () => void, capture?: boolean) => {
+        const key = `${type}:${capture ? "capture" : "bubble"}`;
+        listeners.set(key, [...(listeners.get(key) ?? []), fn]);
+      },
+      getSelection: () => null,
+    };
+    try {
+      const emptyEvent = {
+        dataTransfer: { effectAllowed: "", setData: () => {}, types: [] as string[], getData: () => "" },
+      } as unknown as React.DragEvent<HTMLElement>;
+      startSpaceDrag(emptyEvent, kA1, grpA.id);
+      // Simulate window capture-phase drop firing BEFORE React target onDrop
+      for (const fn of listeners.get("drop:capture") ?? []) fn();
+      // Synchronously inside React target/bubble onDrop, fallback MUST still be readable!
+      assert.equal(hasSpaceDrag(emptyEvent), true);
+      assert.deepEqual(readSpaceDrag(emptyEvent), { spaceKey: kA1, fromGroupId: grpA.id });
+      // After microtask (post-dispatch), fallback cleans up automatically
+      await new Promise((r) => queueMicrotask(() => r(undefined)));
+      assert.equal(hasSpaceDrag(emptyEvent), false);
+
+      // Cancellation via dragend clears immediately
+      startSpaceDrag(emptyEvent, kA2, grpA.id);
+      assert.equal(hasSpaceDrag(emptyEvent), true);
+      for (const fn of listeners.get("dragend:bubble") ?? []) fn();
+      assert.equal(hasSpaceDrag(emptyEvent), false);
+    } finally {
+      endSpaceDrag();
+      if (prevWindow === undefined) delete (globalThis as Record<string, unknown>).window;
+      else (globalThis as Record<string, unknown>).window = prevWindow;
+      if (prevDoc === undefined) delete (globalThis as Record<string, unknown>).document;
+      else (globalThis as Record<string, unknown>).document = prevDoc;
+    }
+  });
+
   test("Assistant flexible attachments format dropped files, workspace paths, images, and text snippets cleanly", () => {
     const fileAtt = createAttachmentFromOsPath("/Users/demo/project/README.md", false);
     const txtAtt = createAttachmentFromDroppedText("ERROR: connection refused on 7421");
@@ -97,15 +166,41 @@ describe("Track B Desktop: ChatGPT/Dot Stage, iOS Space Folders, Calendar Schedu
       size: 12_345,
       previewUrl: "data:image/png;base64,AAAA",
     };
+    assert.equal(isReferenceOnlyAttachment(fileAtt), false);
+    assert.equal(isReferenceOnlyAttachment(txtAtt), false);
+    assert.equal(isReferenceOnlyAttachment(imgAtt), true);
+
     const payload = buildAssistantMessageWithAttachments("帮我看看这几个东西", [fileAtt, txtAtt, imgAtt]);
     assert.match(payload, /帮我看看这几个东西/);
     assert.match(payload, /\/Users\/demo\/project\/README\.md/);
     assert.match(payload, /ERROR: connection refused on 7421/);
     assert.match(payload, /mockup\.png/);
+    assert.match(payload, /仅本地预览\/文件名参考，当前文本通道未上传图片像素/);
 
     // Attachments without typed text still produce a clear non-empty message
     const attachOnly = buildAssistantMessageWithAttachments("", [fileAtt]);
     assert.match(attachOnly, /README\.md/);
+  });
+
+  test("resolveEffectiveDriverAgent keeps a missing explicit binding offline instead of silently routing to another online Agent", () => {
+    const claudeAgent = { key: "mac/hc:claude-1", deviceId: "mac", localId: "claude-1", harness: "claude-code", title: "Claude Auth" } as Agent;
+    const codexAgent = { key: "mac/hc:codex-1", deviceId: "mac", localId: "codex-1", harness: "codex", title: "Codex Worker" } as Agent;
+
+    // Bound Codex is online -> resolves exact Codex
+    assert.deepEqual(resolveEffectiveDriverAgent(codexAgent.key, [claudeAgent, codexAgent]), {
+      agent: codexAgent,
+      explicitBindingOffline: false,
+    });
+    // Bound Codex goes offline while Claude stays online -> MUST stay offline, NEVER fall through to claudeAgent!
+    assert.deepEqual(resolveEffectiveDriverAgent(codexAgent.key, [claudeAgent]), {
+      agent: null,
+      explicitBindingOffline: true,
+    });
+    // Unbound (null/empty) may default to first online agent
+    assert.deepEqual(resolveEffectiveDriverAgent(null, [claudeAgent]), {
+      agent: claudeAgent,
+      explicitBindingOffline: false,
+    });
   });
 
   test("Calendar task store computes triggerAt from dateKey + scheduledTime and resets watermark on forward reschedule", () => {
@@ -138,6 +233,16 @@ describe("Track B Desktop: ChatGPT/Dot Stage, iOS Space Folders, Calendar Schedu
     const invalidDateCard = createTaskCard({ title: "无效日期守卫", dateKey: "2026-02-30" });
     assert.notEqual(invalidDateCard.dateKey, "2026-02-30");
     assert.notEqual(invalidDateCard.dateKey, "2026-03-02");
+    // Undated backlog + scheduledTime never promises an automatic wake
+    const backlogCard = createTaskCard({ title: "待排期不自动唤醒", dateKey: "backlog", scheduledTime: "09:30", triggerAssistant: true });
+    assert.equal(backlogCard.triggerAssistant, undefined);
+    assert.equal(backlogCard.triggerAt, undefined);
+    // Moving a scheduled task into backlog disarms automatic wake
+    const armed = createTaskCard({ title: "有日期定时", dateKey: "2026-12-14", scheduledTime: "09:30" });
+    assert.equal(armed.triggerAssistant, true);
+    const disarmed = updateTaskCard(armed.id, { dateKey: "backlog" });
+    assert.equal(disarmed?.triggerAssistant, undefined);
+    assert.equal(disarmed?.triggerAt, undefined);
 
     const card = createTaskCard({
       title: "检查线上日志",

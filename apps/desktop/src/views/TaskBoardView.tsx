@@ -310,6 +310,10 @@ export const TaskBoardView = memo(function TaskBoardView() {
       toast("触发时段格式应为 HH:MM 或 HH:MM-HH:MM，如 09:30 或 14:00-15:00", true);
       return;
     }
+    if (targetDateKey === "backlog" && (rawSched || newTriggerAssistant)) {
+      toast("待排期任务没有具体日期，无法开启定时自动唤醒；请先选择具体排期日期", true);
+      return;
+    }
     if (rawSched && targetDateKey !== "backlog" && computeTaskTriggerAt(targetDateKey, rawSched) === undefined) {
       toast("该时段在当前时区不存在（如夏令时跳变空窗），请调整时间", true);
       return;

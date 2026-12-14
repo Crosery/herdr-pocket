@@ -36,6 +36,7 @@ let activePaneDrag: PaneDragItem | null = null;
 let activeSpaceDrag: SpaceDragItem | null = null;
 const spaceDragListeners = new Set<() => void>();
 let globalDragBound = false;
+let dragGeneration = 0;
 
 function emitSpaceDrag(): void {
   for (const fn of [...spaceDragListeners]) fn();
@@ -62,6 +63,7 @@ function clearGlobalDragIfIdle(): void {
 }
 
 export function beginGlobalShellDrag(): void {
+  dragGeneration += 1;
   clearDomSelectionSafe();
   if (typeof document !== "undefined") {
     document.documentElement.dataset.shellDragging = "true";
@@ -80,8 +82,16 @@ export function beginGlobalShellDrag(): void {
       clearGlobalDragIfIdle();
       clearDomSelectionSafe();
     };
-    window.addEventListener("dragend", forceEnd, true);
-    window.addEventListener("drop", forceEnd, true);
+    // Preserve module fallback state across target & React bubble `drop` handlers (critical when
+    // macOS WKWebView omits custom MIME types), then clear right after dispatch completes.
+    const forceEndAfterDrop = () => {
+      const gen = dragGeneration;
+      queueMicrotask(() => {
+        if (dragGeneration === gen) forceEnd();
+      });
+    };
+    window.addEventListener("dragend", forceEnd, false);
+    window.addEventListener("drop", forceEndAfterDrop, true);
   }
 }
 

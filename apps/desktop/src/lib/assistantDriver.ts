@@ -104,6 +104,24 @@ export function setAssistantDriverAgent(agentKey: string | null): void {
   emit({ ...state, agentKey }, true);
 }
 
+/**
+ * Resolves the active Agent target for Agent-driven assistant mode.
+ * Routing safety invariant: an explicit `driverAgentKey` binding MUST NEVER silently fall through
+ * to `onlineAgents[0]` when that bound session exits or goes offline — keep it offline until
+ * the session returns or the user explicitly picks another agent / switches back to cloud model.
+ */
+export function resolveEffectiveDriverAgent(
+  driverAgentKey: string | null | undefined,
+  onlineAgents: readonly Agent[],
+): { agent: Agent | null; explicitBindingOffline: boolean } {
+  const boundKey = typeof driverAgentKey === "string" ? driverAgentKey.trim() : "";
+  if (boundKey) {
+    const exact = onlineAgents.find((a) => a.key === boundKey) ?? null;
+    return { agent: exact, explicitBindingOffline: exact === null };
+  }
+  return { agent: onlineAgents[0] ?? null, explicitBindingOffline: false };
+}
+
 export function setAssistantPreferredHarness(preferredHarness: string | null): void {
   emit({ ...state, preferredHarness }, true);
 }

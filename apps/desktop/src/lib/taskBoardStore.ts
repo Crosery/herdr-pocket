@@ -519,16 +519,15 @@ export function createTaskCard(input: {
     explicitTriggerAt === undefined && validFormatSched
       ? computeTaskTriggerAt(dateKey, validFormatSched)
       : undefined;
-  // Reject nonexistent wall-clock times (e.g. DST spring-forward gap) unless an explicit ISO triggerAt was supplied.
-  const scheduledTime =
-    validFormatSched && (dateKey === "backlog" || explicitTriggerAt !== undefined || computedTriggerAt !== undefined)
-      ? validFormatSched
-      : undefined;
+  // Reject nonexistent wall-clock times (e.g. DST spring-forward gap) and undated backlog schedules unless explicit triggerAt exists.
+  const canSchedule = explicitTriggerAt !== undefined || computedTriggerAt !== undefined;
+  const scheduledTime = validFormatSched && canSchedule ? validFormatSched : undefined;
   const triggerAt = explicitTriggerAt ?? computedTriggerAt;
   const triggerAssistant =
-    typeof input.triggerAssistant === "boolean"
+    canSchedule &&
+    (typeof input.triggerAssistant === "boolean"
       ? input.triggerAssistant
-      : Boolean(scheduledTime || triggerAt);
+      : Boolean(scheduledTime || triggerAt));
   const card: TaskCard = {
     id: makeId("task"),
     title: input.title.trim(),
@@ -579,13 +578,20 @@ export function updateTaskCard(id: string, patch: Partial<Omit<TaskCard, "id" | 
       if (recomputed !== undefined) next.triggerAt = recomputed;
       else {
         delete next.triggerAt;
-        if (next.dateKey !== "backlog" && next.scheduledTime) {
+        if (next.dateKey === "backlog") {
+          // Moving to backlog has no date: disarm automatic wake so card never promises an unfireable trigger.
+          delete next.triggerAssistant;
+          delete next.scheduledTime;
+        } else if (next.scheduledTime) {
           // Nonexistent wall-clock time (e.g. DST gap): revert invalid schedule instead of shifting silently.
           if (t.scheduledTime) next.scheduledTime = t.scheduledTime;
           else delete next.scheduledTime;
           if (t.triggerAt !== undefined) next.triggerAt = t.triggerAt;
         }
       }
+    }
+    if (next.triggerAssistant && next.triggerAt === undefined && !(next.dateKey !== "backlog" && next.scheduledTime)) {
+      delete next.triggerAssistant;
     }
     if (next.triggerAt !== undefined && next.lastTriggeredAt !== undefined && next.triggerAt > next.lastTriggeredAt) {
       delete next.lastTriggeredAt;

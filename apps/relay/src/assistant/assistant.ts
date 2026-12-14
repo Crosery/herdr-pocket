@@ -1608,10 +1608,17 @@ export class Assistant {
           }
           triggerAt = resolved;
         }
+        const hasScheduleTarget = Boolean(triggerAt !== undefined || (dateKey !== "backlog" && rawSched));
+        if (dateKey === "backlog" && rawSched && triggerAt === undefined) {
+          throw new Error("待排期（backlog）任务没有具体日期，不能只填时间段来开启自动唤醒；请指定 YYYY-MM-DD 日期或精确 ISO trigger_at");
+        }
         const triggerAssistant =
           typeof input.trigger_assistant === "boolean"
             ? input.trigger_assistant
-            : Boolean(rawSched || triggerAt);
+            : hasScheduleTarget;
+        if (triggerAssistant && !hasScheduleTarget) {
+          throw new Error("开启到点自动唤醒需要指定合法日期+时段（date_key + scheduled_time）或精确 ISO trigger_at");
+        }
         const status: TaskStatus =
           input.status === "doing" || input.status === "review" || input.status === "done" ? input.status : "todo";
         const priority: TaskPriority =
@@ -1703,9 +1710,17 @@ export class Assistant {
         if (typeof input.trigger_assistant === "boolean") {
           next.triggerAssistant = input.trigger_assistant;
         }
+        const nextDueAfterEdit = resolveScheduledTaskDueAt(next);
+        if (nextDueAfterEdit === null) {
+          if (input.trigger_assistant === true || (next.dateKey === "backlog" && typeof input.scheduled_time === "string" && input.scheduled_time.trim() && next.triggerAt === undefined)) {
+            throw new Error("待排期或无具体触发时间的任务无法开启自动唤醒；请先指定 YYYY-MM-DD 日期+时段或精确 ISO trigger_at");
+          }
+          // Moving a scheduled task to backlog / clearing its time disarms automatic wake deterministically.
+          delete next.triggerAssistant;
+          delete next.triggerAt;
+        }
         if (scheduleMoved) {
-          const nextDue = resolveScheduledTaskDueAt(next);
-          if (nextDue !== null && next.lastTriggeredAt !== undefined && nextDue > next.lastTriggeredAt) {
+          if (nextDueAfterEdit !== null && next.lastTriggeredAt !== undefined && nextDueAfterEdit > next.lastTriggeredAt) {
             delete next.lastTriggeredAt;
           }
         }
@@ -2434,7 +2449,13 @@ export class Assistant {
         continue;
       }
 
-      const job = this.runCalendarTaskTrigger(marked).finally(() => {
+      const job = this.runCalendarTaskTrigger(marked, {
+        taskId: marked.id,
+        createdAt: marked.createdAt,
+        dueAt,
+        triggerWatermark: marked.lastTriggeredAt!,
+        baselineResult: marked.trace?.executionResult,
+      }).finally(() => {
         this.activeCalendarTriggers.delete(task.id);
       });
       launched.push(job);
@@ -2442,13 +2463,46 @@ export class Assistant {
     return launched;
   }
 
-  private async runCalendarTaskTrigger(task: WorkspaceTask): Promise<void> {
+  private isCalendarOccurrenceCurrent(fence: {
+    taskId: string;
+    createdAt: number;
+    dueAt: number;
+    triggerWatermark: number;
+    baselineResult?: string;
+  }): { latest: WorkspaceTask; resultChanged: boolean } | null {
+    if (!this.workspace) return null;
+    const found = this.workspace.getTask(fence.taskId);
+    if (!found) return null;
+    const cur = found.task;
+    // Fence 1: deleted & recreated with the same id -> different createdAt
+    if (cur.createdAt !== fence.createdAt) return null;
+    // Fence 2: disarmed or completed while wake was in flight
+    if (!cur.triggerAssistant || cur.status === "done") return null;
+    // Fence 3: rescheduled to a different instant (e.g. moved 09:30 -> 10:30)
+    if (resolveScheduledTaskDueAt(cur) !== fence.dueAt) return null;
+    // Fence 4: watermark cleared or superseded by another trigger
+    if (cur.lastTriggeredAt !== fence.triggerWatermark) return null;
+    const resultChanged = (cur.trace?.executionResult ?? "") !== (fence.baselineResult ?? "");
+    return { latest: cur, resultChanged };
+  }
+
+  private async runCalendarTaskTrigger(
+    task: WorkspaceTask,
+    fence: {
+      taskId: string;
+      createdAt: number;
+      dueAt: number;
+      triggerWatermark: number;
+      baselineResult?: string;
+    },
+  ): Promise<void> {
     const titleShort = clip(task.title, 28);
     const schedLabel = task.scheduledTime ? `${task.dateKey} ${task.scheduledTime}` : task.dateKey;
     if (!this.llm) {
-      const fallback = `日历定时任务到点了（${schedLabel}）：${task.title}${task.goal ? `。目标：${task.goal}` : ""}。当前文字模型未配置，记得看一下。`;
+      const fallback = `日历定时任务到点了（${schedLabel}）：${task.title}${task.goal ? `。目标：${task.goal}` : ""}。当前文字模型未配置，尚未核查。`;
+      if (!this.isCalendarOccurrenceCurrent(fence)) return;
       this.emit({ kind: "reminder", title: `日历任务 · ${titleShort}`, body: clip(fallback, 90), details: fallback });
-      this.appendCalendarTaskResult(task.id, fallback);
+      this.appendCalendarTaskResult(fence, fallback, { persistExecutionResult: false });
       return;
     }
     const promptLines = [
@@ -2467,42 +2521,97 @@ export class Assistant {
         allow: CALENDAR_TRIGGER_TOOLS,
         maxRounds: 8,
       });
-      const reply = noEmoji(r.text).trim() || `日历任务「${task.title}」到点了，我帮你看了一遍，目前没有新的异常。`;
+      // Re-verify occurrence fence AFTER async LLM work finishes: if the task was rescheduled,
+      // deleted/recreated, disarmed, or completed in the meantime, discard stale output cleanly.
+      const currentCheck = this.isCalendarOccurrenceCurrent(fence);
+      if (!currentCheck) {
+        this.event({
+          kind: "reminder",
+          level: "info",
+          msg: `calendar trigger fenced (stale occurrence dropped): ${fence.taskId} (${titleShort})`,
+        });
+        return;
+      }
+      const latestTitleShort = clip(currentCheck.latest.title, 28);
+      const rawReply = noEmoji(r.text).trim();
+      if (!rawReply) {
+        const honestEmpty = `日历任务「${currentCheck.latest.title}」已到点触发，但本次模型未返回有效回复，尚未得出核查结论，请手动查看或重试。`;
+        const ts = this.now();
+        this.put({
+          id: newId("m"),
+          ts,
+          role: "assistant",
+          text: honestEmpty,
+          ...(r.steps.length ? { steps: r.steps } : {}),
+        });
+        this.emit({
+          kind: "reminder",
+          title: `日历任务未得出结果 · ${latestTitleShort}`,
+          body: clip(honestEmpty, 90),
+        });
+        // Never persist a fabricated all-clear into executionResult on an empty model reply.
+        this.appendCalendarTaskResult(fence, honestEmpty, { persistExecutionResult: false });
+        this.event({ kind: "reminder", level: "warn", msg: `calendar task empty reply: ${task.id} (${latestTitleShort})` });
+        return;
+      }
       const ts = this.now();
       this.put({
         id: newId("m"),
         ts,
         role: "assistant",
-        text: reply,
+        text: rawReply,
         ...(r.steps.length ? { steps: r.steps } : {}),
       });
       this.emit({
         kind: "reminder",
-        title: `日历任务 · ${titleShort}`,
-        body: clip(oneLine(reply), 90),
-        details: reply.length > 90 ? reply : undefined,
+        title: `日历任务 · ${latestTitleShort}`,
+        body: clip(oneLine(rawReply), 90),
+        details: rawReply.length > 90 ? rawReply : undefined,
       });
-      this.appendCalendarTaskResult(task.id, reply);
-      this.event({ kind: "reminder", msg: `calendar task triggered: ${task.id} (${titleShort})` });
+      this.appendCalendarTaskResult(fence, rawReply, { persistExecutionResult: true });
+      this.event({ kind: "reminder", msg: `calendar task triggered: ${task.id} (${latestTitleShort})` });
     } catch (err) {
+      if (!this.isCalendarOccurrenceCurrent(fence)) {
+        this.event({
+          kind: "reminder",
+          level: "info",
+          msg: `calendar trigger error fenced (stale occurrence dropped): ${fence.taskId}`,
+        });
+        return;
+      }
       const msg = `日历任务「${task.title}」到点自动检查时出错：${(err as Error).message}`;
-      this.emit({ kind: "reminder", title: `日历任务 · ${titleShort}`, body: clip(msg, 90) });
-      this.appendCalendarTaskResult(task.id, msg);
+      this.emit({ kind: "reminder", title: `日历任务出错 · ${titleShort}`, body: clip(msg, 90) });
+      this.appendCalendarTaskResult(fence, msg, { persistExecutionResult: false });
     }
   }
 
-  private appendCalendarTaskResult(taskId: string, reply: string): void {
-    if (!this.workspace) return;
-    const latest = this.workspace.getTask(taskId);
-    if (!latest) return;
+  private appendCalendarTaskResult(
+    fence: {
+      taskId: string;
+      createdAt: number;
+      dueAt: number;
+      triggerWatermark: number;
+      baselineResult?: string;
+    },
+    reply: string,
+    opts: { persistExecutionResult: boolean },
+  ): void {
+    const check = this.isCalendarOccurrenceCurrent(fence);
+    if (!check || !this.workspace) return;
+    const { latest, resultChanged } = check;
     const now = this.now();
-    const prevTrace = latest.task.trace ?? { messages: [] };
+    const prevTrace = latest.trace ?? { messages: [] };
+    // Keep legitimate edits (title/goal/notes) on the same occurrence, and NEVER overwrite a newer manual executionResult.
+    const nextExecutionResult =
+      opts.persistExecutionResult && !resultChanged
+        ? clip(reply, 1200)
+        : prevTrace.executionResult;
     const updated: WorkspaceTask = {
-      ...latest.task,
+      ...latest,
       updatedAt: now,
       trace: {
         ...prevTrace,
-        executionResult: clip(reply, 1200),
+        ...(nextExecutionResult ? { executionResult: nextExecutionResult } : {}),
         messages: [
           ...prevTrace.messages,
           { id: newId("tm"), role: "assistant" as const, text: clip(reply, 2000), ts: now },

@@ -154,8 +154,17 @@ export function revokeAttachmentPreviews(items: readonly AssistantAttachment[]):
 }
 
 /**
+ * Returns true when an attachment only carries local preview/filename metadata without readable
+ * text content or a local OS path (e.g., an image or binary file dropped in browser/cloud text mode).
+ */
+export function isReferenceOnlyAttachment(att: AssistantAttachment): boolean {
+  return att.excerpt === undefined && !att.path;
+}
+
+/**
  * Formats user text + attached files/folders/snippets cleanly for Xiaoyang (both Model & Agent drivers)
- * so dropped content is directly readable without noisy boilerplate.
+ * so dropped content is directly readable without noisy boilerplate, and honestly marks pathless
+ * binary/image files as reference-only when the text channel cannot transmit raw pixels/bytes.
  */
 export function buildAssistantMessageWithAttachments(
   userText: string,
@@ -185,8 +194,10 @@ export function buildAssistantMessageWithAttachments(
       blocks.push(`${header}\n\`\`\`\n${att.excerpt}${suffix}\n\`\`\``);
     } else if (att.path) {
       refs.push(`- ${att.name}（${meta}）：\`${att.path}\``);
+    } else if (att.kind === "image") {
+      refs.push(`- ${att.name}（${meta} · 仅本地预览/文件名参考，当前文本通道未上传图片像素）`);
     } else {
-      refs.push(`- ${att.name}（${meta}）`);
+      refs.push(`- ${att.name}（${meta} · 仅文件名参考，当前文本通道未上传二进制内容）`);
     }
   }
 

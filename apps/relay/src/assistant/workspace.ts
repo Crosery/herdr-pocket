@@ -51,6 +51,7 @@ function validChange(p: unknown): p is WorkspaceWrite {
     (v.scheduledTime === undefined || (text(v.scheduledTime) && (v.scheduledTime === "" || TASK_SCHEDULED_TIME_RE.test(v.scheduledTime)))) &&
     (v.triggerAt === undefined || timestamp(v.triggerAt)) &&
     (v.triggerAssistant === undefined || typeof v.triggerAssistant === "boolean") &&
+    (v.triggerAssistant !== true || timestamp(v.triggerAt) || (v.dateKey !== "backlog" && text(v.scheduledTime) && TASK_SCHEDULED_TIME_RE.test(v.scheduledTime))) &&
     (v.lastTriggeredAt === undefined || timestamp(v.lastTriggeredAt)) &&
     oneOf(v.status, "todo doing review done") && oneOf(v.priority, "p0 p1 p2") && oneOf(v.source, "manual assistant hrp upstream") &&
     optionalTexts(v, "goal notes assigneeAgentKey assigneeLabel spaceKey sourceRef sourceUrl") && timestamp(v.updatedAt) &&

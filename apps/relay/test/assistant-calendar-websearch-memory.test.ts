@@ -312,6 +312,217 @@ describe("Track B Relay: Personal Memory, Dynamic Calendar CRUD, Scheduled Wake,
     }
   });
 
+  test("Calendar trigger fences stale late replies (reschedule, manual result, delete/recreate), keeps legitimate edits, stays honest on empty replies & rejects undated backlog schedules", async () => {
+    const { dir, store, sealer } = makeTempStore();
+    const workspace = store.workspace(sealer);
+    const notices: Notice[] = [];
+    let currentTime = Date.parse("2026-12-14T09:30:00+08:00");
+
+    // Helper deferred LLM controller so we can pause an in-flight 09:30 wake deterministically
+    const gates: Array<{ resolve: (res: LlmResult) => void }> = [];
+    const llm: Llm = async (): Promise<LlmResult> =>
+      new Promise<LlmResult>((resolve) => {
+        gates.push({ resolve });
+      });
+
+    const asst = new Assistant({
+      store,
+      workspace,
+      host: {
+        devices: () => [],
+        agents: () => [],
+        call: async () => {
+          throw new Error("unexpected rpc");
+        },
+        toViewers: () => {},
+        log: () => {},
+      },
+      llm,
+      promptEpoch: 0,
+      reminderTickMs: 600_000,
+      now: () => currentTime,
+    });
+    asst.onNotice((n) => notices.push(n));
+
+    try {
+      // Scenario A: 09:30 wakes -> pause LLM -> move task to 10:30 + update title/goal -> finish 09:30 -> MUST NOT pollute 10:30
+      workspace.upsertTask({
+        id: "fence-reschedule",
+        title: "旧标题",
+        goal: "旧目标",
+        dateKey: "2026-12-14",
+        scheduledTime: "09:30",
+        triggerAssistant: true,
+        status: "todo",
+        priority: "p1",
+        source: "manual",
+        createdAt: currentTime - 60_000,
+        updatedAt: currentTime - 60_000,
+      });
+      const jobsA = asst.tickCalendarTasks();
+      assert.equal(jobsA.length, 1);
+      assert.equal(gates.length, 1);
+
+      const curA = workspace.getTask("fence-reschedule")!.task;
+      workspace.upsertTask({
+        ...curA,
+        title: "改期后 10:30 标题",
+        goal: "改期后新目标",
+        scheduledTime: "10:30",
+        triggerAt: Date.parse("2026-12-14T10:30:00+08:00"),
+        lastTriggeredAt: undefined,
+        updatedAt: currentTime + 1000,
+      });
+      gates.shift()!.resolve({
+        model: "test",
+        stopReason: "end_turn",
+        content: [{ type: "text", text: "这是 09:30 的旧结论" }],
+      });
+      await Promise.all(jobsA);
+
+      const afterA = workspace.getTask("fence-reschedule")!.task;
+      assert.equal(afterA.title, "改期后 10:30 标题");
+      assert.equal(afterA.scheduledTime, "10:30");
+      assert.equal(afterA.trace?.executionResult, undefined);
+      assert.equal(afterA.trace?.messages?.length ?? 0, 0);
+      assert.equal(notices.length, 0);
+
+      // Scenario B: Same occurrence legitimate title/notes edit preserved AND newer manual result NEVER overwritten
+      workspace.upsertTask({
+        id: "fence-manual",
+        title: "人工结果保护",
+        dateKey: "2026-12-14",
+        scheduledTime: "09:30",
+        triggerAssistant: true,
+        status: "todo",
+        priority: "p1",
+        source: "manual",
+        createdAt: currentTime - 50_000,
+        updatedAt: currentTime - 50_000,
+      });
+      const jobsB = asst.tickCalendarTasks();
+      assert.equal(jobsB.length, 1);
+      const curB = workspace.getTask("fence-manual")!.task;
+      workspace.upsertTask({
+        ...curB,
+        title: "人工结果保护（用户刚改过标题）",
+        trace: {
+          messages: [{ id: "m-manual", role: "result", text: "人工最新结论", ts: currentTime + 500 }],
+          executionResult: "人工最新结论",
+        },
+        updatedAt: currentTime + 500,
+      });
+      gates.shift()!.resolve({
+        model: "test",
+        stopReason: "end_turn",
+        content: [{ type: "text", text: "AI 晚到的旧分析" }],
+      });
+      await Promise.all(jobsB);
+      const afterB = workspace.getTask("fence-manual")!.task;
+      assert.equal(afterB.title, "人工结果保护（用户刚改过标题）");
+      assert.equal(afterB.trace?.executionResult, "人工最新结论");
+
+      // Scenario C: Delete & recreate same-ID task while wake is in flight -> recreated task NOT polluted
+      workspace.upsertTask({
+        id: "fence-recreate",
+        title: "原任务",
+        dateKey: "2026-12-14",
+        scheduledTime: "09:30",
+        triggerAssistant: true,
+        status: "todo",
+        priority: "p1",
+        source: "manual",
+        createdAt: currentTime - 40_000,
+        updatedAt: currentTime - 40_000,
+      });
+      const jobsC = asst.tickCalendarTasks();
+      assert.equal(jobsC.length, 1);
+      workspace.deleteTask("fence-recreate");
+      workspace.upsertTask({
+        id: "fence-recreate",
+        title: "删后重建的全新任务",
+        dateKey: "2026-12-14",
+        scheduledTime: "11:00",
+        triggerAssistant: true,
+        status: "todo",
+        priority: "p1",
+        source: "manual",
+        createdAt: currentTime + 2000,
+        updatedAt: currentTime + 2000,
+      });
+      gates.shift()!.resolve({
+        model: "test",
+        stopReason: "end_turn",
+        content: [{ type: "text", text: "旧任务的回答" }],
+      });
+      await Promise.all(jobsC);
+      const afterC = workspace.getTask("fence-recreate")!.task;
+      assert.equal(afterC.title, "删后重建的全新任务");
+      assert.equal(afterC.trace?.executionResult, undefined);
+
+      // Scenario D: Empty / whitespace model reply gives honest no-result feedback (never fabricates all-clear!)
+      workspace.upsertTask({
+        id: "fence-empty-reply",
+        title: "空白回复核验",
+        dateKey: "2026-12-14",
+        scheduledTime: "09:30",
+        triggerAssistant: true,
+        status: "todo",
+        priority: "p1",
+        source: "manual",
+        createdAt: currentTime - 30_000,
+        updatedAt: currentTime - 30_000,
+      });
+      const noticesBeforeD = notices.length;
+      const jobsD = asst.tickCalendarTasks();
+      assert.equal(jobsD.length, 1);
+      gates.shift()!.resolve({
+        model: "test",
+        stopReason: "end_turn",
+        content: [{ type: "text", text: "   \n\t  " }],
+      });
+      await Promise.all(jobsD);
+      const afterD = workspace.getTask("fence-empty-reply")!.task;
+      assert.equal(afterD.trace?.executionResult, undefined);
+      const emptyNotice = notices[noticesBeforeD];
+      assert.ok(emptyNotice);
+      assert.match(emptyNotice.body, /未返回有效回复|尚未得出核查结论/);
+      assert.doesNotMatch(emptyNotice.body, /没有新的异常|一切正常/);
+
+      // Scenario E: Undated backlog + 09:30 rejected by WorkspaceStore
+      assert.throws(
+        () =>
+          workspace.upsertTask({
+            id: "backlog-bad-trigger",
+            title: "无日期定时",
+            dateKey: "backlog",
+            scheduledTime: "09:30",
+            triggerAssistant: true,
+            status: "todo",
+            priority: "p1",
+            source: "manual",
+            createdAt: currentTime,
+            updatedAt: currentTime,
+          }),
+        /无效的日历任务数据/,
+      );
+
+      // Verify persisted cleanly across a real Store reopen (restart)
+      const reopened = new Store(join(dir, "relay.db"));
+      try {
+        const ws2 = reopened.workspace(sealer);
+        const persistedA = ws2.getTask("fence-reschedule")!.task;
+        assert.equal(persistedA.scheduledTime, "10:30");
+        assert.equal(persistedA.trace?.executionResult, undefined);
+      } finally {
+        reopened.close();
+      }
+    } finally {
+      asst.close();
+      store.close();
+    }
+  });
+
   test("Web Search OMP fallback chain, DuckDuckGo parser, Firecrawl smart fetch, SSRF guard & sealed ConfigStore", async () => {
     // 1. OMP fallback chain normalization
     assert.deepEqual(parseWebSearchOrder(["web/brave", "web/duckduckgo", "web/exa", "web/unknown", "web/brave"]), [

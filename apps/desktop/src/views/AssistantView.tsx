@@ -49,6 +49,7 @@ import {
   createAttachmentFromOsPath,
   createAttachmentFromWorkspaceDrag,
   formatAttachmentSize,
+  isReferenceOnlyAttachment,
   revokeAttachmentPreviews,
   type AssistantAttachment,
 } from "../lib/assistantAttachments";
@@ -71,6 +72,7 @@ import {
   appendAgentDriverNotice,
   assistantDriverStore,
   clearAgentDriverThread,
+  resolveEffectiveDriverAgent,
   sendViaAgentDriver,
   setAssistantDriverMode,
 } from "../lib/assistantDriver";
@@ -269,8 +271,8 @@ export function AssistantView({
     return out;
   }, [agentsMap, devicesMap]);
 
-  const effectiveDriverAgent = useMemo(
-    () => onlineAgents.find((a) => a.key === driverAgentKey) ?? onlineAgents[0] ?? null,
+  const { agent: effectiveDriverAgent, explicitBindingOffline } = useMemo(
+    () => resolveEffectiveDriverAgent(driverAgentKey, onlineAgents),
     [driverAgentKey, onlineAgents],
   );
 
@@ -512,7 +514,12 @@ export function AssistantView({
 
       if (driverMode === "agent") {
         if (!effectiveDriverAgent) {
-          toast("当前没有可绑定的在线 Agent，请先启动一个 Agent 或切回模型驱动", true);
+          toast(
+            explicitBindingOffline
+              ? "已绑定的 Agent 会话当前不在线，已保留草稿；请重新选择在线 Agent 或切回模型驱动"
+              : "当前没有可绑定的在线 Agent，请先启动一个 Agent 或切回模型驱动",
+            true,
+          );
           return;
         }
         await sendViaAgentDriver(t, effectiveDriverAgent);
@@ -811,8 +818,26 @@ export function AssistantView({
         <div className="composer-card is-dot-pill">
           {attachments.length > 0 ? (
             <div className="asst-att-strip" data-testid="assistant-attachments-strip">
-              {attachments.map((att) => (
-                <div key={att.id} className="asst-att-chip" title={att.path || att.name}>
+              {attachments.map((att) => {
+                const refOnly = isReferenceOnlyAttachment(att);
+                const subText = [
+                  att.size ? formatAttachmentSize(att.size) : "",
+                  refOnly ? "仅本地预览/文件名参考" : "",
+                ]
+                  .filter(Boolean)
+                  .join(" · ");
+                return (
+                <div
+                  key={att.id}
+                  className="asst-att-chip"
+                  data-reference-only={refOnly ? "1" : "0"}
+                  title={
+                    att.path ||
+                    (refOnly
+                      ? `${att.name}（仅本地预览与文件名参考，当前文本通道不会上传像素/二进制内容）`
+                      : att.name)
+                  }
+                >
                   {att.kind === "image" && att.previewUrl ? (
                     <img src={att.previewUrl} alt={att.name} className="asst-att-thumb" />
                   ) : (
@@ -830,7 +855,7 @@ export function AssistantView({
                   )}
                   <span className="asst-att-meta">
                     <strong className="truncate">{att.name}</strong>
-                    {att.size ? <small className="mono">{formatAttachmentSize(att.size)}</small> : null}
+                    {subText ? <small className="mono truncate">{subText}</small> : null}
                   </span>
                   <button
                     type="button"
@@ -841,7 +866,8 @@ export function AssistantView({
                     <X size={11} />
                   </button>
                 </div>
-              ))}
+                );
+              })}
             </div>
           ) : null}
 
@@ -869,18 +895,27 @@ export function AssistantView({
                   type="button"
                   className={`composer-model-btn asst-driver-trigger${driverMenuOpen ? " open" : ""}`}
                   data-testid="assistant-driver-switcher"
+                  data-binding-offline={driverMode === "agent" && explicitBindingOffline ? "1" : "0"}
                   aria-haspopup="menu"
                   aria-expanded={driverMenuOpen}
-                  title="切换驱动方式：云端文字模型或本地 Agent"
+                  title={
+                    driverMode === "agent" && explicitBindingOffline
+                      ? "已绑定的 Agent 当前离线，请点击重新选择或切回云端模型"
+                      : "切换驱动方式：云端文字模型或本地 Agent"
+                  }
                   onClick={() => setDriverMenuOpen((v) => !v)}
                 >
                   {driverMode === "agent" ? (
                     <>
                       <VendorIcon harness={effectiveDriverAgent?.harness || "agent"} isShell={false} size={13} />
                       <span className="composer-model-label truncate">
-                        {effectiveDriverAgent ? (effectiveDriverAgent.title || effectiveDriverAgent.localId) : "选择 Agent"}
+                        {effectiveDriverAgent
+                          ? (effectiveDriverAgent.title || effectiveDriverAgent.localId)
+                          : explicitBindingOffline
+                            ? "绑定会话已离线"
+                            : "选择 Agent"}
                       </span>
-                      <span className="asst-driver-kind-tag">Agent</span>
+                      <span className="asst-driver-kind-tag">{explicitBindingOffline ? "离线" : "Agent"}</span>
                     </>
                   ) : (
                     <>
