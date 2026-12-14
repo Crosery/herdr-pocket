@@ -124,7 +124,7 @@ function webp(src, { w = "", h = "", trim = false, q = 80 }) {
   const [pw, ph] = execFileSync("magick", ["identify", "-format", "%w %h", `${base}.png`]).toString().trim().split(" ").map(Number);
   return { href: `data:image/webp;base64,${fs.readFileSync(`${base}.webp`).toString("base64")}`, w: pw, h: ph };
 }
-const MASCOT = webp(path.join(ROOT, "docs/brand/stickers/yay.png"), { h: 440, trim: true, q: 78 });
+const MASCOT = webp(path.join(ROOT, "apps/desktop/public/assets/avatars/xiaoyang-ink-command.webp"), { h: 440, trim: true, q: 78 });
 const vendor = (name) => webp(path.join(ROOT, `apps/site/public/assets/vendors/${name}.webp`), { w: 96, q: 82 });
 const AV = { claude: vendor("claude-code"), codex: vendor("codex"), gemini: vendor("gemini"), kimi: vendor("kimi") };
 

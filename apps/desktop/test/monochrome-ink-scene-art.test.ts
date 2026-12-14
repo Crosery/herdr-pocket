@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { createHash } from "node:crypto";
 import { existsSync, readFileSync, statSync } from "node:fs";
 import { resolve } from "node:path";
 import test from "node:test";
@@ -108,4 +109,84 @@ test("FEAT-INK-SCENE-03: Devices, Tasks, and Extensions views mount distinct ink
   const badgeSection = appCss.slice(appCss.indexOf(".ink-scene-badge {"));
   assert.doesNotMatch(badgeSection, /#(?:fff|ffffff|000|000000)\b/i);
   assert.doesNotMatch(badgeSection, /:has\(/);
+});
+
+function countWebpAnmfFrames(absPath: string): { hasAnimChunk: boolean; anmfCount: number } {
+  const buf = readFileSync(absPath);
+  if (
+    buf.length < 16 ||
+    buf.subarray(0, 4).toString("ascii") !== "RIFF" ||
+    buf.subarray(8, 12).toString("ascii") !== "WEBP"
+  ) {
+    return { hasAnimChunk: false, anmfCount: 0 };
+  }
+  let hasAnimChunk = false;
+  let anmfCount = 0;
+  let offset = 12;
+  while (offset + 8 <= buf.length) {
+    const fourcc = buf.subarray(offset, offset + 4).toString("ascii");
+    const size = buf.readUInt32LE(offset + 4);
+    if (fourcc === "ANIM") hasAnimChunk = true;
+    else if (fourcc === "ANMF") anmfCount += 1;
+    offset += 8 + size + (size % 2);
+  }
+  return { hasAnimChunk, anmfCount };
+}
+
+test("BUG-INK-PACK-MOTION-01: animated mascot/call WebP surfaces preserve multi-frame motion, unique digests, and valid README generator asset paths", () => {
+  const repoRoot = resolve(DESKTOP_ROOT, "../..");
+
+  // 1) README SVG generator must point to an existing shipped monochrome asset (never deleted docs/brand/stickers/)
+  const generatorSrc = readFileSync(resolve(repoRoot, "docs/readme/build/generate.mjs"), "utf8");
+  assert.doesNotMatch(generatorSrc, /docs\/brand\/stickers\//);
+  const mascotMatch = generatorSrc.match(/const\s+MASCOT\s*=\s*webp\(path\.join\(ROOT,\s*"([^"]+)"\)/);
+  assert.ok(mascotMatch, "expected MASCOT path declaration in docs/readme/build/generate.mjs");
+  const mascotSrcPath = resolve(repoRoot, mascotMatch[1]!);
+  assert.ok(existsSync(mascotSrcPath), `missing generate.mjs MASCOT source on disk: ${mascotMatch[1]}`);
+
+  // 2) All 31 active animated WebP paths across desktop, mobile, admin, and relay must remain multi-frame animated WebPs
+  const animatedRelPaths = [
+    "apps/mobile/assets/mascot/anim/idle.webp",
+    "apps/mobile/assets/mascot/anim/tap.webp",
+    "apps/mobile/assets/mascot/anim/working.webp",
+    "apps/desktop/public/assets/mascot/working.webp",
+    "apps/admin/public/admin-assets/mascot/working.webp",
+    "apps/relay/src/admin/dist/admin-assets/mascot/working.webp",
+    "apps/relay/src/web/dist/assets/mascot/working.webp",
+    ...["idle", "connecting", "listening", "thinking", "speaking", "muted"].flatMap((s) => [
+      `apps/desktop/public/assets/call/${s}.webp`,
+      `apps/mobile/assets/mascot/call/${s}.webp`,
+      `apps/relay/src/web/dist/assets/call/${s}.webp`,
+    ]),
+    ...["idle", "listening", "speaking"].flatMap((s) => [
+      `apps/admin/public/admin-assets/call/${s}.webp`,
+      `apps/relay/src/admin/dist/admin-assets/call/${s}.webp`,
+    ]),
+  ];
+  assert.equal(animatedRelPaths.length, 31);
+  for (const rel of animatedRelPaths) {
+    const abs = resolve(repoRoot, rel);
+    assert.ok(existsSync(abs), `missing animated WebP: ${rel}`);
+    const { hasAnimChunk, anmfCount } = countWebpAnmfFrames(abs);
+    assert.equal(hasAnimChunk, true, `expected ANIM chunk in ${rel}`);
+    assert.ok(anmfCount >= 12, `expected >= 12 frames in ${rel}, got ${anmfCount}`);
+  }
+
+  // 3) Distinct mascot moods (especially waiting vs sleepy) and distinct call states must never collapse to identical bytes
+  const mascotHashes = new Set<string>();
+  for (const mood of ["default", "hello", "working", "waiting", "sleepy", "yay"]) {
+    const hash = createHash("sha256")
+      .update(readFileSync(resolve(DESKTOP_ROOT, "public/assets/mascot", `${mood}.webp`)))
+      .digest("hex");
+    assert.ok(!mascotHashes.has(hash), `duplicate mascot bytes detected for mood=${mood}`);
+    mascotHashes.add(hash);
+  }
+  const callHashes = new Set<string>();
+  for (const state of ["idle", "connecting", "listening", "thinking", "speaking", "muted"]) {
+    const hash = createHash("sha256")
+      .update(readFileSync(resolve(DESKTOP_ROOT, "public/assets/call", `${state}.webp`)))
+      .digest("hex");
+    assert.ok(!callHashes.has(hash), `duplicate call bytes detected for state=${state}`);
+    callHashes.add(hash);
+  }
 });
