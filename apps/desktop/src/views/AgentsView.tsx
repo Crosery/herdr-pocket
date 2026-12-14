@@ -972,7 +972,9 @@ export const AgentDetailPanel = memo(function AgentDetailPanel({
     () => getCachedSessionEvents(agent.key, agent.sessionKey)?.olderCursor ?? null,
   );
   const olderCursorRef = useRef(olderCursor);
-  olderCursorRef.current = olderCursor;
+  useLayoutEffect(() => {
+    olderCursorRef.current = olderCursor;
+  }, [olderCursor, eventsState.sessionKey]);
   const [loadingOlder, setLoadingOlder] = useState(false);
   const loadingOlderRef = useRef(loadingOlder);
   loadingOlderRef.current = loadingOlder;
@@ -3141,13 +3143,16 @@ export const AgentDetailPanel = memo(function AgentDetailPanel({
     }
   }, [clampAndPinBottom]);
 
+  // Only callbacks from the current page may start a read. An auto-fill burst
+  // owns all its intermediate cursors, including after a partial paint.
   const loadOlderEvents = useCallback(async (opts?: { autoFill?: boolean }) => {
-    const startCursor = olderCursorRef.current;
-    if (!startCursor || inFlightCursorRef.current === startCursor) return;
+    const startCursor = olderCursor;
+    if (!startCursor || startCursor !== olderCursorRef.current || inFlightCursorRef.current !== null) return;
     inFlightCursorRef.current = startCursor;
     const isAutoFill = Boolean(opts?.autoFill);
     // A later return-to-bottom must win over a slow page response.
     if (!isAutoFill) {
+      historyInputRef.current = false;
       stickRef.current = false;
       setAtBottom(false);
       if (chatScrollRef.current) syncReadingPosition(chatScrollRef.current, true);
@@ -3206,6 +3211,8 @@ export const AgentDetailPanel = memo(function AgentDetailPanel({
             };
           });
         }
+        // Retire the cursor before the same wheel's scroll callback can reuse it.
+        olderCursorRef.current = curCursor;
         setOlderCursor(curCursor);
         // Stop on the first page for normal conversations; only burst extra pages inside autoFill
         // when an ultra-dense tool streak folds 300 raw events into < 10 compact rows.
@@ -3228,7 +3235,7 @@ export const AgentDetailPanel = memo(function AgentDetailPanel({
         setLoadingOlder(false);
       }
     }
-  }, [agent.deviceId, agent.key, agent.sessionKey, chatDisplayMode, syncReadingPosition, toast]);
+  }, [agent.deviceId, agent.key, agent.sessionKey, chatDisplayMode, olderCursor, syncReadingPosition, toast]);
   const loadOlderEventsRef = useRef(loadOlderEvents);
   loadOlderEventsRef.current = loadOlderEvents;
 
@@ -3474,9 +3481,9 @@ export const AgentDetailPanel = memo(function AgentDetailPanel({
       }
     };
     const ro = new ResizeObserver(() => {
-      // Pin synchronously inside ResizeObserver (before paint) so streaming rows/markdown/tool cards
-      // never lag 1+ frames behind scrollHeight and trigger pinned_bottom_drift before the next rAF.
-      syncPinnedBottomNow();
+      // Pin streams before paint. In history, even reading the anchor here can
+      // remeasure lazy rows during observer delivery. Use the shared frame below.
+      if (stickRef.current || !initialPositionedRef.current) syncPinnedBottomNow();
       if (rafId) return;
       rafId = requestAnimationFrame(() => {
         rafId = 0;
