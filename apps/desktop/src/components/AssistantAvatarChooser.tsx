@@ -3,13 +3,17 @@ import { assetUrl } from "../lib/bridge";
 import {
   COMPANION_CHARACTERS,
   COMPANION_MOOD_META,
+  DEFAULT_ASSISTANT_CUSTOM_NAME,
+  MAX_ASSISTANT_CUSTOM_NAME_LEN,
   assistantAvatarStore,
   moodToCompanionExpression,
+  resolveAssistantDisplayName,
   resolveAssistantMotionAsset,
   resolveCompanionCharacter,
   resolveCompanionMoodAsset,
   resolveCompanionMoodMotionVideo,
   setAssistantAvatarId,
+  setAssistantCustomName,
   type CompanionCharacterId,
   type CompanionExpression,
   type CompanionMood,
@@ -67,22 +71,12 @@ function expressionToDefaultMood(expr?: CompanionExpression, busy = false): Comp
   return "idle";
 }
 
-function resolveDisplayName(assistantName: string, characterName: string): string {
-  const trimmed = assistantName.trim();
-  if (!trimmed || trimmed === "小羊" || trimmed === "墨线小羊" || trimmed === "小羊助理") {
-    return characterName;
-  }
-  return trimmed;
-}
-
 /**
- * Dynamic Companion Portrait + Effortless 1-Click Character & Mood Picker.
+ * Dynamic Companion Portrait + Effortless 1-Click Avatar, Nickname & Mood Picker.
  *
- * - Curated 8-character roster with warm human names (阿墨, 绵绵, 团子, 云朵, 小黑, 柴宝, 阿狐, 滚滚),
- *   including both monochrome manga Xiaoyang and the restored colorful animated Xiaoyang.
- * - EVERY character animates dynamically (120Hz spring SVG for 团子, animated WebPs for 绵绵,
- *   GPU-composited living kinetic motion + mood-reactive poses for all illustrated characters,
- *   automatically paused when unfocused, hidden, idle, or under reduced-motion).
+ * - Clean nameless 8-avatar visual grid (including monochrome manga & restored colorful Xiaoyang).
+ * - Assistant display name defaults to `小羊` and supports persisted user-editable nickname.
+ * - Every avatar animates dynamically and pauses automatically when unfocused, hidden, idle, or under reduced-motion.
  */
 export const AssistantAvatarChooser = memo(function AssistantAvatarChooser({
   variant,
@@ -102,16 +96,19 @@ export const AssistantAvatarChooser = memo(function AssistantAvatarChooser({
   greetingBubble?: string;
 }) {
   const avatarId = assistantAvatarStore.use((s) => s.avatarId);
+  const customName = assistantAvatarStore.use((s) => s.customName);
   const customMotionPacks = assistantAvatarStore.use((s) => s.customMotionPacks);
   const character = resolveCompanionCharacter(avatarId);
 
   const [open, setOpen] = useState(false);
   const [previewMood, setPreviewMood] = useState<CompanionMood | null>(null);
+  const [nameDraft, setNameDraft] = useState<string>(customName);
   const [trayBounds, setTrayBounds] = useState<{ maxWidth: number; shiftX: number } | null>(null);
   const wrapRef = useRef<HTMLDivElement>(null);
   const portraitRef = useRef<HTMLButtonElement>(null);
   const reelRef = useRef<HTMLDivElement>(null);
   const videoRef = useRef<HTMLVideoElement>(null);
+  const composingRef = useRef(false);
 
   const autoMood: CompanionMood = mood ?? expressionToDefaultMood(expression, busy);
   const effectiveMood: CompanionMood = previewMood ?? autoMood;
@@ -120,7 +117,13 @@ export const AssistantAvatarChooser = memo(function AssistantAvatarChooser({
       ? moodToCompanionExpression(effectiveMood)
       : (expression ?? moodToCompanionExpression(effectiveMood));
   const moodMeta = COMPANION_MOOD_META[effectiveMood] ?? COMPANION_MOOD_META.idle;
-  const displayName = resolveDisplayName(assistantName, character.name);
+  const displayName = resolveAssistantDisplayName(customName, assistantName);
+
+  useEffect(() => {
+    if (!composingRef.current) {
+      setNameDraft(customName);
+    }
+  }, [customName, open]);
 
   const reducedMotion = usePrefersReducedMotion();
   const motionPaused = useEnvironmentMotionPaused(reducedMotion);
@@ -275,7 +278,7 @@ export const AssistantAvatarChooser = memo(function AssistantAvatarChooser({
         aria-expanded={open}
         aria-haspopup="listbox"
         data-testid="assistant-avatar-trigger"
-        title={`${displayName} · 当前情绪：${moodMeta.label}（点击一键切换搭档形象与动态表情）`}
+        title={`${displayName} · 当前情绪：${moodMeta.label}（点击切换头像与名称）`}
         onClick={handleToggle}
       >
         <span className={variant === "welcome" ? "asst-dot-welcome-aura" : "asst-dot-mascot-halo"} aria-hidden="true" />
@@ -341,7 +344,7 @@ export const AssistantAvatarChooser = memo(function AssistantAvatarChooser({
         >
           <div className="asst-avatar-style-bar">
             <span className="asst-avatar-style-title">
-              选择搭档 · {character.name}（{previewMood ? `预览${moodMeta.label}` : moodMeta.label}）
+              选择头像{previewMood ? ` · 预览${moodMeta.label}` : ""}
             </span>
             {previewMood ? (
               <button
@@ -354,10 +357,63 @@ export const AssistantAvatarChooser = memo(function AssistantAvatarChooser({
             ) : null}
           </div>
 
+          <div className="asst-avatar-name-row">
+            <input
+              type="text"
+              className="pk-input asst-avatar-name-input"
+              data-testid="assistant-custom-name-input"
+              aria-label="助理昵称"
+              placeholder={`给助理起个名字（默认${DEFAULT_ASSISTANT_CUSTOM_NAME}）`}
+              maxLength={MAX_ASSISTANT_CUSTOM_NAME_LEN}
+              value={nameDraft}
+              onCompositionStart={() => {
+                composingRef.current = true;
+              }}
+              onCompositionEnd={(e) => {
+                composingRef.current = false;
+                const next = e.currentTarget.value;
+                setNameDraft(next);
+                setAssistantCustomName(next);
+              }}
+              onChange={(e) => {
+                const next = e.currentTarget.value;
+                setNameDraft(next);
+                if (!composingRef.current) {
+                  setAssistantCustomName(next);
+                }
+              }}
+              onBlur={() => {
+                const saved = setAssistantCustomName(nameDraft);
+                setNameDraft(saved);
+              }}
+              onKeyDown={(e) => {
+                if (e.key === "Enter") {
+                  e.preventDefault();
+                  const saved = setAssistantCustomName(nameDraft);
+                  setNameDraft(saved);
+                  e.currentTarget.blur();
+                }
+              }}
+            />
+            {nameDraft.trim().length > 0 ? (
+              <button
+                type="button"
+                className="asst-avatar-name-reset"
+                data-testid="assistant-custom-name-reset"
+                onClick={() => {
+                  setNameDraft("");
+                  setAssistantCustomName("");
+                }}
+              >
+                恢复默认
+              </button>
+            ) : null}
+          </div>
+
           <div
             className="asst-companion-grid"
             role="listbox"
-            aria-label="选择助理搭档形象"
+            aria-label="选择助理头像"
             data-testid="assistant-avatar-reel"
           >
             {COMPANION_CHARACTERS.map((ch, idx) => {
@@ -371,6 +427,7 @@ export const AssistantAvatarChooser = memo(function AssistantAvatarChooser({
                   type="button"
                   role="option"
                   aria-selected={active}
+                  aria-label={`选择头像 ${idx + 1}`}
                   data-style-id={ch.id}
                   className={`asst-companion-card${active ? " is-active" : ""}`}
                   style={{
@@ -378,20 +435,17 @@ export const AssistantAvatarChooser = memo(function AssistantAvatarChooser({
                     ["--reel-rot" as string]: `${rollDeg}deg`,
                     ["--reel-delay" as string]: `${Math.round(Math.abs(colOffset) * 24)}ms`,
                   }}
-                  title={`${ch.name} · ${ch.tagline}（带动态表情）`}
                   onClick={() => handleCharacterPick(ch.id)}
                 >
                   <span className="asst-companion-card-ring">
                     <img
                       src={assetUrl(ch.previewAsset)}
-                      alt={ch.name}
-                      width={46}
-                      height={46}
+                      alt={`头像 ${idx + 1}`}
+                      width={52}
+                      height={52}
                       className="asst-avatar-reel-img"
                     />
                   </span>
-                  <span className="asst-companion-card-name">{ch.name}</span>
-                  <span className="asst-companion-card-sub">{ch.tagline}</span>
                 </button>
               );
             })}

@@ -244,7 +244,7 @@ test("FEAT-XIAOYANG-UNIFIED-01: avatar chooser renders effortless 8-companion li
   // 8 dynamic human-named companions including restored colorful anime Xiaoyang ("绵绵")
   assert.equal(COMPANION_CHARACTERS.length, 8);
   assert.equal(resolveCompanionCharacter("xiaoyang-color").name, "绵绵");
-  assert.equal(resolveCompanionCharacter("xiaoyang").name, "阿墨");
+  assert.equal(resolveCompanionCharacter("xiaoyang").name, "小羊");
   assert.equal(resolveCompanionCharacter("xiaoyang-ink").name, "团子");
   for (const ch of COMPANION_CHARACTERS) {
     const previewPath = resolve(DESKTOP_ROOT, "public/assets", ch.previewAsset);

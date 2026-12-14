@@ -32,11 +32,15 @@ export interface AssistantAvatarOption {
 
 const STORAGE_KEY = "herdr.assistantAvatarId";
 const CUSTOM_MOTION_STORAGE_KEY = "herdr.assistantCustomMotionPacks";
+const CUSTOM_NAME_STORAGE_KEY = "herdr.assistantCustomName";
+
+export const DEFAULT_ASSISTANT_CUSTOM_NAME = "小羊";
+export const MAX_ASSISTANT_CUSTOM_NAME_LEN = 20;
 
 export const ASSISTANT_AVATAR_OPTIONS: readonly AssistantAvatarOption[] = [
   {
     id: "xiaoyang",
-    label: "阿墨",
+    label: "小羊",
     tagline: "漫绘小羊",
     asset: "mascot/default.webp",
     thinkingAsset: "call/thinking.webp",
@@ -157,7 +161,7 @@ export const ASSISTANT_AVATAR_OPTIONS: readonly AssistantAvatarOption[] = [
   },
   {
     id: "fox-architect",
-    label: "阿狐",
+    label: "小狐",
     tagline: "冷静智囊",
     asset: "avatars/fox-architect.webp",
     motionPack: {
@@ -303,13 +307,54 @@ function loadCustomMotionPacks(): CustomMotionPacks {
   }
 }
 
+export function normalizeAssistantCustomName(raw?: string | null): string {
+  const trimmed = (raw ?? "").trim();
+  if (!trimmed) return "";
+  return Array.from(trimmed).slice(0, MAX_ASSISTANT_CUSTOM_NAME_LEN).join("");
+}
+
+function loadSavedCustomName(): string {
+  try {
+    const raw = typeof localStorage !== "undefined" ? localStorage.getItem(CUSTOM_NAME_STORAGE_KEY) : null;
+    return normalizeAssistantCustomName(raw);
+  } catch {
+    return "";
+  }
+}
+
 export const assistantAvatarStore = createStore<{
   avatarId: string;
+  customName: string;
   customMotionPacks: CustomMotionPacks;
 }>({
   avatarId: loadSavedAvatarId(),
+  customName: loadSavedCustomName(),
   customMotionPacks: loadCustomMotionPacks(),
 });
+
+export function setAssistantCustomName(nextName: string): string {
+  const normalized = normalizeAssistantCustomName(nextName);
+  assistantAvatarStore.set((prev) => (prev.customName === normalized ? prev : { ...prev, customName: normalized }));
+  try {
+    if (typeof localStorage !== "undefined") {
+      if (normalized) localStorage.setItem(CUSTOM_NAME_STORAGE_KEY, normalized);
+      else localStorage.removeItem(CUSTOM_NAME_STORAGE_KEY);
+    }
+  } catch {
+    // ignore storage errors
+  }
+  return normalized;
+}
+
+export function resolveAssistantDisplayName(customName?: string | null, assistantName?: string | null): string {
+  const custom = normalizeAssistantCustomName(customName);
+  if (custom) return custom;
+  const configured = normalizeAssistantCustomName(assistantName);
+  if (configured && configured !== "墨线小羊" && configured !== "小羊助理" && configured !== "阿墨") {
+    return configured;
+  }
+  return DEFAULT_ASSISTANT_CUSTOM_NAME;
+}
 
 export function setAssistantAvatarId(nextId: string): AssistantAvatarOption {
   const chosen = OPTION_BY_ID.get(nextId) ?? ASSISTANT_AVATAR_OPTIONS[0]!;
@@ -527,7 +572,7 @@ export interface XiaoyangStyleOption {
 
 /** Legacy 2-style projection preserved for backwards compatibility. */
 export const XIAOYANG_STYLE_OPTIONS: readonly XiaoyangStyleOption[] = [
-  { id: "xiaoyang", label: "阿墨", tagline: "漫绘小羊" },
+  { id: "xiaoyang", label: "小羊", tagline: "漫绘小羊" },
   { id: "xiaoyang-ink", label: "团子", tagline: "灵动简笔" },
 ] as const;
 
@@ -551,15 +596,15 @@ export interface CompanionCharacterEntry {
   kind: "ink-poses" | "color-animated" | "living-svg" | "pocket-poses" | "kinetic-portrait";
 }
 
-/** Curated 8-character dynamic companion roster with warm human names (every character animates dynamically). */
+/** Curated 8-avatar dynamic companion roster (every avatar animates dynamically; display name defaults to 小羊). */
 export const COMPANION_CHARACTERS: readonly CompanionCharacterEntry[] = [
-  { id: "xiaoyang", name: "阿墨", tagline: "漫绘小羊", previewAsset: "avatars/xiaoyang-ink.webp", kind: "ink-poses" },
+  { id: "xiaoyang", name: "小羊", tagline: "漫绘小羊", previewAsset: "avatars/xiaoyang-ink.webp", kind: "ink-poses" },
   { id: "xiaoyang-color", name: "绵绵", tagline: "彩色小羊", previewAsset: "companions/color-xiaoyang/default.webp", kind: "color-animated" },
   { id: "xiaoyang-ink", name: "团子", tagline: "墨影动绘", previewAsset: "avatars/xiaoyang-ink.webp", kind: "ink-poses" },
   { id: "xiaoyang-ink-pocket-wave", name: "云朵", tagline: "口袋小羊", previewAsset: "avatars/xiaoyang-ink-pocket-wave.webp", kind: "pocket-poses" },
   { id: "kuro-cat", name: "小黑", tagline: "值守黑猫", previewAsset: "avatars/kuro-cat.webp", kind: "kinetic-portrait" },
   { id: "shiba-dev", name: "柴宝", tagline: "元气柴犬", previewAsset: "avatars/shiba-dev.webp", kind: "kinetic-portrait" },
-  { id: "fox-architect", name: "阿狐", tagline: "冷静智囊", previewAsset: "avatars/fox-architect.webp", kind: "kinetic-portrait" },
+  { id: "fox-architect", name: "小狐", tagline: "冷静智囊", previewAsset: "avatars/fox-architect.webp", kind: "kinetic-portrait" },
   { id: "panda-ops", name: "滚滚", tagline: "稳重熊猫", previewAsset: "avatars/panda-ops.webp", kind: "kinetic-portrait" },
 ] as const;
 

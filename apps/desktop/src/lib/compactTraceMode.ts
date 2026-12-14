@@ -29,19 +29,19 @@ export interface CompactTraceStyleOption {
 export const COMPACT_TRACE_STYLE_OPTIONS: readonly CompactTraceStyleOption[] = Object.freeze([
   {
     value: "deepseek",
-    label: "DeepSeek 精简流",
-    shortLabel: "DS 流",
+    label: "精简流",
+    shortLabel: "精简流",
     note: "固定高度可滚动步骤流 + 顶部实时摘要与底部阶段计时",
   },
   {
     value: "t3",
-    label: "T3 极简轨",
-    shortLabel: "T3 轨",
+    label: "极简",
+    shortLabel: "极简",
     note: "极简单行状态条 + 文件变更胶囊，点击展开分步卡片",
   },
   {
     value: "detailed",
-    label: "完整展开",
+    label: "完整",
     shortLabel: "完整",
     note: "保留原有完整分组折叠与逐条展开视图",
   },

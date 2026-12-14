@@ -14,11 +14,18 @@ import {
   handlePlainCopyEvent,
 } from "../src/lib/plainCopyGuard";
 import {
+  ASSISTANT_AVATAR_OPTIONS,
   COMPANION_CHARACTERS,
+  DEFAULT_ASSISTANT_CUSTOM_NAME,
+  MAX_ASSISTANT_CUSTOM_NAME_LEN,
+  assistantAvatarStore,
+  resolveAssistantDisplayName,
   resolveAssistantMotionAsset,
   resolveCompanionCharacter,
   resolveCompanionMoodMotionVideo,
+  setAssistantCustomName,
 } from "../src/lib/assistantAvatarStore";
+import { COMPACT_TRACE_STYLE_OPTIONS } from "../src/lib/compactTraceMode";
 
 registerHooks({
   load(url, context, nextLoad) {
@@ -494,4 +501,93 @@ test("BUG-DESKTOP-QR-PAIR-AUTO-DISMISS-01 (1797258953618-2.jpg): QR Pair modal s
   assert.match(pairSrc, /pair-success-check/);
   assert.match(appCss, /\.pk-dialog\.is-pair-closing\s*\{[^}]*opacity:\s*0/);
   assert.match(appCss, /@media\s*\(prefers-reduced-motion:\s*reduce\)[\s\S]*?\.pair-success-check/);
+});
+
+test("FEAT-DESKTOP-NAMING-AND-AVATAR-GRID-POLISH-01: default 小羊 + customizable nickname, nameless 8-avatar grid, and plain Chinese trace labels", () => {
+  // 1) Default companion name is 小羊, 阿狐 softened to 小狐, zero 阿墨/阿狐 left in catalog
+  assert.equal(DEFAULT_ASSISTANT_CUSTOM_NAME, "小羊");
+  assert.equal(resolveCompanionCharacter("xiaoyang").name, "小羊");
+  assert.equal(resolveCompanionCharacter("fox-architect").name, "小狐");
+  for (const ch of COMPANION_CHARACTERS) {
+    assert.notEqual(ch.name, "阿墨");
+    assert.notEqual(ch.name, "阿狐");
+  }
+  for (const opt of ASSISTANT_AVATAR_OPTIONS) {
+    assert.notEqual(opt.label, "阿墨");
+    assert.notEqual(opt.label, "阿狐");
+  }
+
+  // 2) Custom nickname persistence, trim, length cap, and clean fallback to 小羊
+  const memStorage = new Map<string, string>();
+  const prevLocalStorage = globalThis.localStorage;
+  Object.defineProperty(globalThis, "localStorage", {
+    configurable: true,
+    value: {
+      getItem: (k: string) => memStorage.get(k) ?? null,
+      setItem: (k: string, v: string) => {
+        memStorage.set(k, String(v));
+      },
+      removeItem: (k: string) => {
+        memStorage.delete(k);
+      },
+    },
+  });
+  try {
+    setAssistantCustomName("");
+    assert.equal(assistantAvatarStore.get().customName, "");
+    assert.equal(resolveAssistantDisplayName("", ""), "小羊");
+    assert.equal(resolveAssistantDisplayName("", "阿墨"), "小羊");
+    assert.equal(resolveAssistantDisplayName("", "墨线小羊"), "小羊");
+    assert.equal(resolveAssistantDisplayName("", "小羊助理"), "小羊");
+
+    const saved = setAssistantCustomName("  咩咩管家  ");
+    assert.equal(saved, "咩咩管家");
+    assert.equal(assistantAvatarStore.get().customName, "咩咩管家");
+    assert.equal(memStorage.get("herdr.assistantCustomName"), "咩咩管家");
+    assert.equal(resolveAssistantDisplayName(saved, "小羊"), "咩咩管家");
+
+    const longInput = "一二三四五六七八九十一二三四五六七八九十超出部分";
+    const capped = setAssistantCustomName(longInput);
+    assert.equal(Array.from(capped).length, MAX_ASSISTANT_CUSTOM_NAME_LEN);
+
+    const reset = setAssistantCustomName("   ");
+    assert.equal(reset, "");
+    assert.equal(assistantAvatarStore.get().customName, "");
+    assert.equal(memStorage.has("herdr.assistantCustomName"), false);
+    assert.equal(resolveAssistantDisplayName(reset, null), "小羊");
+  } finally {
+    setAssistantCustomName("");
+    Object.defineProperty(globalThis, "localStorage", {
+      configurable: true,
+      value: prevLocalStorage,
+    });
+  }
+
+  // 3) Clean nameless 8-avatar grid + inline custom-nickname input + AssistantView wiring
+  const chooserSrc = readFileSync(resolve(DESKTOP_ROOT, "src/components/AssistantAvatarChooser.tsx"), "utf8");
+  const assistantViewSrc = readFileSync(resolve(DESKTOP_ROOT, "src/views/AssistantView.tsx"), "utf8");
+  assert.doesNotMatch(chooserSrc, /asst-companion-card-name|asst-companion-card-sub/);
+  assert.doesNotMatch(chooserSrc, /阿墨|阿狐/);
+  assert.match(chooserSrc, /data-testid="assistant-custom-name-input"/);
+  assert.match(chooserSrc, /给助理起个名字（默认/);
+  assert.match(chooserSrc, /resolveAssistantDisplayName/);
+  assert.match(assistantViewSrc, /resolveAssistantDisplayName/);
+
+  // 4) Plain Chinese execution trace mode labels (精简流 / 极简 / 完整), zero cryptic DS 流 / T3 轨
+  assert.deepEqual(
+    COMPACT_TRACE_STYLE_OPTIONS.map((o) => [o.value, o.label, o.shortLabel]),
+    [
+      ["deepseek", "精简流", "精简流"],
+      ["t3", "极简", "极简"],
+      ["detailed", "完整", "完整"],
+    ],
+  );
+  for (const rel of [
+    "src/lib/compactTraceMode.ts",
+    "src/components/CompactTraceViewport.tsx",
+    "src/styles/compact-trace.css",
+  ]) {
+    const src = readFileSync(resolve(DESKTOP_ROOT, rel), "utf8");
+    assert.doesNotMatch(src, /DS 流|T3 轨|DeepSeek 精简流|T3 极简轨/, `${rel} must not contain legacy DS 流 / T3 轨 labels`);
+  }
 });

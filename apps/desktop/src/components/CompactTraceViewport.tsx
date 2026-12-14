@@ -149,7 +149,7 @@ function useTraceElapsedSeconds(row: ActivityGroupRow, groupActive: boolean, isV
 }
 
 /**
- * Compact inline 3-mode trace switcher (`DS 流` / `T3 轨` / `完整`) placed cleanly inside trace headers.
+ * Compact inline 3-mode trace switcher (`精简流` / `极简` / `完整`) placed cleanly inside trace headers.
  */
 export const CompactTraceModeSwitcher = memo(function CompactTraceModeSwitcher({
   value,
@@ -192,7 +192,7 @@ export const CompactTraceModeSwitcher = memo(function CompactTraceModeSwitcher({
 });
 
 /**
- * Full segmented Settings control for Execution Trace Style (`DeepSeek 精简流` / `T3 极简轨` / `完整展开`).
+ * Full segmented Settings control for Execution Trace Style (`精简流` / `极简` / `完整`).
  */
 export const CompactTraceStyleControl = memo(function CompactTraceStyleControl({
   className = "segmented",

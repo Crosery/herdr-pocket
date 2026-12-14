@@ -28,7 +28,7 @@
   --ctv-scroll-thumb-hover: rgba(161, 161, 170, 0.48);
 }
 
-/* ── Inline 3-Mode Switcher Pill (`DS 流` / `T3 轨` / `完整`) ───────────── */
+/* ── Inline 3-Mode Switcher Pill (`精简流` / `极简` / `完整`) ───────────── */
 .ctv-mode-switch {
   display: inline-flex;
   align-items: center;

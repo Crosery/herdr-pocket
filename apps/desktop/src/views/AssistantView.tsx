@@ -40,7 +40,13 @@ import type { Agent, AssistantItem, Notice } from "@herdr-pocket/protocol";
 import { PocketBadge, PocketButton, PocketCard, PocketIconButton, PocketModal, fs, useToast } from "../components/PocketUI";
 import { AssistantThinkingOrb } from "../components/AssistantThinkingOrb";
 import { AssistantAvatarChooser } from "../components/AssistantAvatarChooser";
-import { deriveCompanionExpression, deriveCompanionMood, moodToCompanionExpression } from "../lib/assistantAvatarStore";
+import {
+  assistantAvatarStore,
+  deriveCompanionExpression,
+  deriveCompanionMood,
+  moodToCompanionExpression,
+  resolveAssistantDisplayName,
+} from "../lib/assistantAvatarStore";
 import {
   computeAssistantThreadSignature,
   isNearScrollBottom,
@@ -688,7 +694,8 @@ export function AssistantView({
     }
   };
 
-  const assistantName = assistantCfg?.name || "小羊";
+  const customAssistantName = assistantAvatarStore.use((s) => s.customName);
+  const assistantName = resolveAssistantDisplayName(customAssistantName, assistantCfg?.name);
   const isEmptyWelcome = loaded && items.length === 0 && !busy;
   const welcomeGreetingBubble =
     blockedCount > 0

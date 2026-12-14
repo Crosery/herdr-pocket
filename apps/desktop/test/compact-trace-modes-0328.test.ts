@@ -269,9 +269,11 @@ describe("Multi-Mode Execution Trace Viewport (DeepSeek Harness + T3 Code + Deta
     assert.match(t3Html, /data-thinking-streaming="true"/);
 
     const settingsHtml = renderToStaticMarkup(createElement(CompactTraceStyleControl));
-    assert.match(settingsHtml, /DeepSeek 精简流/);
-    assert.match(settingsHtml, /T3 极简轨/);
-    assert.match(settingsHtml, /完整展开/);
+    assert.match(settingsHtml, /精简流/);
+    assert.match(settingsHtml, /极简/);
+    assert.match(settingsHtml, /完整/);
+    assert.doesNotMatch(settingsHtml, /DS 流|T3 轨|DeepSeek 精简流|T3 极简轨/);
+    assert.doesNotMatch(dsHtml, /DS 流|T3 轨/);
   });
 
   test("CSS/UI guardrails & 500-step high-load stress check (fixed 276px viewport, fade masks, pause states, zero green/emoji/:has)", () => {
