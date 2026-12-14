@@ -38,7 +38,8 @@ import {
 import type { Agent, AssistantItem, Notice } from "@herdr-pocket/protocol";
 import { PocketBadge, PocketButton, PocketCard, PocketIconButton, PocketModal, fs, useToast } from "../components/PocketUI";
 import { AssistantThinkingOrb } from "../components/AssistantThinkingOrb";
-import { VendorIcon, XiaoyangOrb, mascotAssetPath, resolveCallMascotMood, type MascotMood } from "../components/MascotAndVendor";
+import { AssistantAvatarChooser } from "../components/AssistantAvatarChooser";
+import { VendorIcon, XiaoyangOrb, resolveCallMascotMood } from "../components/MascotAndVendor";
 import { ModelBrandIcon } from "../components/ModelBrandIcon";
 import { assetUrl } from "../lib/bridge";
 import {
@@ -288,7 +289,6 @@ export function AssistantView({
   const dragDepthRef = useRef(0);
   const attachmentsRef = useRef<AssistantAttachment[]>([]);
   attachmentsRef.current = attachments;
-  const mascotHeroRef = useRef<HTMLButtonElement>(null);
 
   useEffect(() => {
     return () => {
@@ -554,28 +554,12 @@ export function AssistantView({
 
   const assistantName = assistantCfg?.name || "小羊";
   const isEmptyWelcome = loaded && items.length === 0 && !busy;
-  const heroMood: MascotMood = busy
-    ? "working"
-    : blockedCount > 0
-      ? "waiting"
-      : "hello";
   const welcomeGreetingBubble =
     blockedCount > 0
       ? `有 ${blockedCount} 个在等你点头呢`
       : workingCount > 0
         ? `正盯着 ${workingCount} 个在跑的活`
         : "嗨！";
-  const bounceHeroMascot = () => {
-    mascotHeroRef.current?.animate?.(
-      [
-        { transform: "translateY(0) scale(1)" },
-        { transform: "translateY(-6px) scale(1.06) rotate(-3deg)" },
-        { transform: "translateY(2px) scale(0.96) rotate(2deg)" },
-        { transform: "translateY(0) scale(1) rotate(0deg)" },
-      ],
-      { duration: 460, easing: "cubic-bezier(0.34, 1.56, 0.64, 1)" },
-    );
-  };
   const headerSub = busy
     ? busyLabel || (driverMode === "agent" ? "Agent 驱动执行中…" : "正在帮你看一眼…")
     : driverMode === "agent"
@@ -629,30 +613,18 @@ export function AssistantView({
         !isEmptyWelcome ? (
           <div className="asst-dot-top-bar" data-testid="assistant-dot-top-hero">
             <div className="asst-dot-top-spacer" aria-hidden="true" />
-            <button
-              ref={mascotHeroRef}
-              type="button"
-              className={`asst-dot-mascot-anchor${busy ? " is-thinking" : ""}`}
-              onClick={bounceHeroMascot}
-              title={`点一下和${assistantName}打招呼`}
-            >
-              <span className="asst-dot-mascot-halo" aria-hidden="true" />
-              <img
-                src={assetUrl(mascotAssetPath(heroMood))}
-                alt={assistantName}
-                className="asst-dot-mascot-img"
-                width={46}
-                height={46}
+            <div className="asst-dot-mascot-anchor-host" data-anchor="asst-dot-mascot-anchor">
+              <AssistantAvatarChooser
+                variant="header"
+                assistantName={assistantName}
+                busy={busy}
+                driverLabel={
+                  driverMode === "agent" && effectiveDriverAgent
+                    ? effectiveDriverAgent.title || effectiveDriverAgent.localId
+                    : null
+                }
               />
-              <span className="asst-dot-name-pill">
-                <span>{assistantName}</span>
-                {driverMode === "agent" && effectiveDriverAgent ? (
-                  <span className="asst-dot-driver-chip truncate">
-                    {effectiveDriverAgent.title || effectiveDriverAgent.localId}
-                  </span>
-                ) : null}
-              </span>
-            </button>
+            </div>
             <div className="asst-dot-top-actions">
               {reminders.length > 0 ? (
                 <PocketIconButton size="sm" tooltip={`提醒（${reminders.length}）`} onClick={() => setShowReminders(true)}>
@@ -738,22 +710,12 @@ export function AssistantView({
           {isEmptyWelcome ? (
             <div className="asst-dot-welcome" data-testid="assistant-dot-welcome">
               <div className="asst-dot-welcome-mascot-wrap">
-                <span className="asst-dot-speech-bubble">{welcomeGreetingBubble}</span>
-                <button
-                  ref={mascotHeroRef}
-                  type="button"
-                  className="asst-dot-welcome-mascot"
-                  onClick={bounceHeroMascot}
-                  title={`点一下和${assistantName}打招呼`}
-                >
-                  <span className="asst-dot-welcome-aura" aria-hidden="true" />
-                  <img
-                    src={assetUrl(mascotAssetPath(heroMood))}
-                    alt={assistantName}
-                    width={96}
-                    height={96}
-                  />
-                </button>
+                <AssistantAvatarChooser
+                  variant="welcome"
+                  assistantName={assistantName}
+                  busy={busy}
+                  greetingBubble={welcomeGreetingBubble}
+                />
               </div>
               <h1 className="asst-dot-welcome-title">认识一下你的{assistantName}</h1>
               <p className="asst-dot-welcome-sub">

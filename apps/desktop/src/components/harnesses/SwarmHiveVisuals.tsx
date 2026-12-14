@@ -205,8 +205,8 @@ const HoneycombTopologySvg = memo(function HoneycombTopologySvg({
   const svgUid = useId().replace(/[^a-zA-Z0-9_-]/g, "");
   const shownWorkers = overview.workers.slice(0, MAX_GRAPH_WORKERS);
   const hiddenGraphCount = Math.max(0, overview.workers.length - shownWorkers.length);
-  const width = 388;
-  const height = shownWorkers.length > 6 ? 244 : 212;
+  const width = 408;
+  const height = shownWorkers.length > 6 ? 268 : 228;
   const queenX = width / 2;
   const queenY = height / 2;
   const queenArt = assetUrl("swarm/queen.webp");
@@ -215,8 +215,8 @@ const HoneycombTopologySvg = memo(function HoneycombTopologySvg({
   const nodes = useMemo(() => {
     const n = shownWorkers.length;
     if (n === 0) return [];
-    const rx = n > 6 ? 136 : 128;
-    const ry = n > 6 ? 78 : 66;
+    const rx = n > 6 ? 140 : 128;
+    const ry = n > 6 ? 82 : 66;
     return shownWorkers.map((w, idx) => {
       const angle = -Math.PI / 2 + (2 * Math.PI * idx) / n;
       const x = queenX + Math.cos(angle) * rx;

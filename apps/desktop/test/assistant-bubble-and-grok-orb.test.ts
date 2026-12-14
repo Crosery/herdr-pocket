@@ -1,11 +1,23 @@
 import assert from "node:assert/strict";
-import { readFileSync } from "node:fs";
+import { existsSync, readFileSync, statSync } from "node:fs";
 import { resolve } from "node:path";
 import test from "node:test";
+import {
+  ASSISTANT_AVATAR_OPTIONS,
+  DEFAULT_ASSISTANT_AVATAR_ID,
+  getAssistantAvatarOption,
+  resolveAssistantAvatarAsset,
+  setAssistantAvatarId,
+} from "../src/lib/assistantAvatarStore.ts";
 
 const DESKTOP_ROOT = resolve(import.meta.dirname, "..");
 const assistantCallCss = readFileSync(resolve(DESKTOP_ROOT, "src/styles/assistant-call.css"), "utf8");
+const subagentCss = readFileSync(resolve(DESKTOP_ROOT, "src/styles/subagent-composer.css"), "utf8");
+const dropRailCss = readFileSync(resolve(DESKTOP_ROOT, "src/styles/drop-rail.css"), "utf8");
 const thinkingOrbSrc = readFileSync(resolve(DESKTOP_ROOT, "src/components/AssistantThinkingOrb.tsx"), "utf8");
+const avatarChooserSrc = readFileSync(resolve(DESKTOP_ROOT, "src/components/AssistantAvatarChooser.tsx"), "utf8");
+const swarmVisualsSrc = readFileSync(resolve(DESKTOP_ROOT, "src/components/harnesses/SwarmHiveVisuals.tsx"), "utf8");
+const runtimePopoverSrc = readFileSync(resolve(DESKTOP_ROOT, "src/components/InstanceRuntimePopover.tsx"), "utf8");
 
 test("BUG-XIAOYANG-BUBBLE-01: user bubble never constrains inner percentage width inside shrink-wrapped row", () => {
   const rowBlock = assistantCallCss.match(
@@ -32,11 +44,9 @@ test("BUG-XIAOYANG-ORB-01: AssistantThinkingOrb uses borderless Grok-Bot living 
   assert.match(pillBlock[1]!, /border:\s*0/);
   assert.match(pillBlock[1]!, /box-shadow:\s*none/);
 
-  // Zero legacy bouncing dots
   assert.ok(!assistantCallCss.includes(".asst-think-dots"), "legacy bouncing .asst-think-dots must be removed");
   assert.ok(!thinkingOrbSrc.includes("asst-think-dots"), "AssistantThinkingOrb must not render legacy bouncing dots");
 
-  // Authentic Grok Bot living sphere + spherical gazing/blinking eyes + orbital slash ring
   assert.match(thinkingOrbSrc, /asst-grok-head/);
   assert.match(thinkingOrbSrc, /asst-grok-gaze/);
   assert.match(thinkingOrbSrc, /asst-grok-blink/);
@@ -44,16 +54,98 @@ test("BUG-XIAOYANG-ORB-01: AssistantThinkingOrb uses borderless Grok-Bot living 
   assert.match(thinkingOrbSrc, /asst-think-ring/);
   assert.match(thinkingOrbSrc, /asst-think-orbit/);
 
-  // Normalizes terse relay label "在想" into natural "正在思考" while preserving custom labels
   assert.match(thinkingOrbSrc, /TERSE_THINKING_LABELS/);
   assert.match(thinkingOrbSrc, /"在想"/);
   assert.match(thinkingOrbSrc, /DEFAULT_THINKING_LABEL\s*=\s*"正在思考"/);
 
-  // Reduced-motion & idle/blurred pause compliance
   assert.match(assistantCallCss, /@keyframes\s+asst-grok-bob/);
   assert.match(assistantCallCss, /@keyframes\s+asst-grok-gaze/);
   assert.match(assistantCallCss, /@keyframes\s+asst-grok-blink/);
   assert.match(assistantCallCss, /@keyframes\s+asst-text-shimmer/);
   assert.match(assistantCallCss, /\[data-user-idle\]\)\s+\.asst-grok-head/);
   assert.match(assistantCallCss, /@media\s*\(prefers-reduced-motion:\s*reduce\)[\s\S]*?\.asst-grok-head/);
+});
+
+test("BUG-SWARM-MESH-CLIP-01: Swarm mesh topology never flex-shrinks or clips lower workers/caption in popover for 1..10 workers", () => {
+  // CSS non-shrink & popover height guards
+  assert.match(subagentCss, /\.sub-pop\.is-swarm-hive\s*\{[^}]*max-height:\s*min\(600px/);
+  assert.match(subagentCss, /\.swarm-graph-wrap\.is-mesh\s*\{[^}]*flex:\s*none/);
+  assert.match(subagentCss, /\.swarm-roster-head\s*\{[^}]*flex:\s*none/);
+  assert.match(subagentCss, /\.swarm-roster-panel\s*\{[^}]*overflow:\s*visible/);
+  assert.match(subagentCss, /\.swarm-roster-list\s*\{[^}]*max-height:\s*220px[^}]*overflow-y:\s*auto/s);
+  assert.match(runtimePopoverSrc, /is-swarm-hive/, "InstanceRuntimePopover must apply is-swarm-hive to .sub-pop");
+
+  // Mathematical geometry verification for n = 1..10 workers: every node ring AND label strictly inside viewBox
+  const widthMatch = swarmVisualsSrc.match(/const\s+width\s*=\s*(\d+)/);
+  const heightMatch = swarmVisualsSrc.match(/const\s+height\s*=\s*shownWorkers\.length\s*>\s*6\s*\?\s*(\d+)\s*:\s*(\d+)/);
+  const rxMatch = swarmVisualsSrc.match(/const\s+rx\s*=\s*n\s*>\s*6\s*\?\s*(\d+)\s*:\s*(\d+)/);
+  const ryMatch = swarmVisualsSrc.match(/const\s+ry\s*=\s*n\s*>\s*6\s*\?\s*(\d+)\s*:\s*(\d+)/);
+  assert.ok(widthMatch && heightMatch && rxMatch && ryMatch, "expected explicit radial topology dimensions");
+  const w = Number(widthMatch[1]);
+  for (let n = 1; n <= 10; n += 1) {
+    const h = n > 6 ? Number(heightMatch[1]) : Number(heightMatch[2]);
+    const rx = n > 6 ? Number(rxMatch[1]) : Number(rxMatch[2]);
+    const ry = n > 6 ? Number(ryMatch[1]) : Number(ryMatch[2]);
+    const qx = w / 2;
+    const qy = h / 2;
+    for (let idx = 0; idx < n; idx += 1) {
+      const angle = -Math.PI / 2 + (2 * Math.PI * idx) / n;
+      const x = qx + Math.cos(angle) * rx;
+      const y = qy + Math.sin(angle) * ry;
+      const placeAbove = y < qy - 30;
+      const labelY = placeAbove ? y - 20 : y + 27;
+      assert.ok(x - 24 >= 0 && x + 24 <= w, `n=${n} idx=${idx} x=${x} out of [0, ${w}]`);
+      assert.ok(y - 18 >= 0 && y + 18 <= h, `n=${n} idx=${idx} y=${y} out of [0, ${h}]`);
+      assert.ok(labelY >= 12 && labelY <= h - 6, `n=${n} idx=${idx} labelY=${labelY} clips viewBox height ${h}`);
+    }
+  }
+});
+
+test("BUG-DROPRAIL-WEBKIT-01: composer DropRail image/video thumbnails fill edge-to-edge without WebKit grid pillarboxing", () => {
+  const thumbBlock = dropRailCss.match(/\.hp-drop-thumb\s*\{([^}]+)\}/);
+  assert.ok(thumbBlock, "expected .hp-drop-thumb block");
+  assert.match(thumbBlock[1]!, /display:\s*block/, "must not use display:grid on <button> wrapping <img> (causes WebKit pillarbox)");
+  assert.match(thumbBlock[1]!, /overflow:\s*hidden/);
+
+  const mediaBlock = dropRailCss.match(/\.hp-drop-thumb\s+img,\s*\.hp-drop-thumb\s+video\s*\{([^}]+)\}/);
+  assert.ok(mediaBlock, "expected .hp-drop-thumb img/video rule");
+  assert.match(mediaBlock[1]!, /position:\s*absolute/);
+  assert.match(mediaBlock[1]!, /inset:\s*0/);
+  assert.match(mediaBlock[1]!, /width:\s*100%/);
+  assert.match(mediaBlock[1]!, /height:\s*100%/);
+  assert.match(mediaBlock[1]!, /object-fit:\s*cover/);
+});
+
+test("FEAT-AVATAR-REEL-01: companion big-head portrait catalog has real WebP assets, persists selection, and rolls out smoothly", () => {
+  assert.ok(ASSISTANT_AVATAR_OPTIONS.length >= 6, "must offer at least 6 big-head companion avatars");
+  const seenIds = new Set<string>();
+  for (const opt of ASSISTANT_AVATAR_OPTIONS) {
+    assert.ok(!seenIds.has(opt.id), `duplicate avatar id ${opt.id}`);
+    seenIds.add(opt.id);
+    const full = resolve(DESKTOP_ROOT, "public/assets", opt.asset);
+    assert.ok(existsSync(full), `missing avatar asset on disk: ${opt.asset}`);
+    assert.ok(statSync(full).size > 2_000, `avatar asset too small/corrupt: ${opt.asset}`);
+    if (opt.thinkingAsset) {
+      const thinkFull = resolve(DESKTOP_ROOT, "public/assets", opt.thinkingAsset);
+      assert.ok(existsSync(thinkFull), `missing thinkingAsset on disk: ${opt.thinkingAsset}`);
+    }
+  }
+
+  // Round-trip selection & fallback on invalid id
+  const picked = setAssistantAvatarId("kuro-cat");
+  assert.equal(picked.id, "kuro-cat");
+  assert.equal(getAssistantAvatarOption().id, "kuro-cat");
+  assert.equal(resolveAssistantAvatarAsset("kuro-cat", true), "avatars/kuro-cat.webp");
+  assert.equal(resolveAssistantAvatarAsset("xiaoyang", true), "call/thinking.webp");
+  assert.equal(resolveAssistantAvatarAsset("xiaoyang", false), "mascot/default.webp");
+  const fallback = setAssistantAvatarId("nonexistent-id");
+  assert.equal(fallback.id, DEFAULT_ASSISTANT_AVATAR_ID);
+
+  // Roll-out spring reel & pause/reduced-motion guardrails
+  assert.match(avatarChooserSrc, /asst-avatar-reel/);
+  assert.match(avatarChooserSrc, /--reel-x/);
+  assert.match(avatarChooserSrc, /--reel-rot/);
+  assert.match(assistantCallCss, /@keyframes\s+asst-avatar-roll-out/);
+  assert.match(assistantCallCss, /@keyframes\s+asst-reel-tray-in/);
+  assert.match(assistantCallCss, /html\[data-app-focused="false"\]\s+\.asst-avatar-reel-item/);
 });

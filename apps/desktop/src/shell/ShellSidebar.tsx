@@ -46,6 +46,7 @@ import {
   subscribeSpaceDrag,
 } from "../lib/fileDrag";
 import { assistantStore } from "../lib/assistant";
+import { assistantAvatarStore, resolveAssistantAvatarAsset } from "../lib/assistantAvatarStore";
 import { hasWorkingSubagents, isOnlySubagentsWorking, lastChange, listGroup, shortAgo, type ListGroup } from "./agentInfo";
 import { pullHostDocNow } from "./herdrDocSync";
 import { formatSidebarAgentRow } from "./sidebarAgentRow";
@@ -1002,6 +1003,7 @@ export const ShellSidebar = memo(function ShellSidebar({
   const spaceGroups = spaceGroupsStore.use((s) => s.groups);
   const workbenchMode = shellStore.use((s) => s.workbenchMode);
   const assistantUnread = assistantStore.use((s) => s.unread);
+  const assistantAvatarId = assistantAvatarStore.use((s) => s.avatarId);
   const activeSpaceDrag = useSyncExternalStore(subscribeSpaceDrag, getActiveSpaceDrag, () => null);
   const [folderDropOverId, setFolderDropOverId] = useState<string | null>(null);
   const [dragOutOverMachineId, setDragOutOverMachineId] = useState<string | null>(null);
@@ -1658,7 +1660,7 @@ export const ShellSidebar = memo(function ShellSidebar({
           onClick={() => setWorkbenchMode("assistant")}
         >
           <span className="v3-primary-mascot" aria-hidden="true">
-            <img src={assetUrl("mascot/default.webp")} alt="" width={18} height={18} />
+            <img src={assetUrl(resolveAssistantAvatarAsset(assistantAvatarId))} alt="" width={18} height={18} />
           </span>
           {collapsed ? null : <span className="grow truncate">小羊助理</span>}
           {!collapsed && assistantUnread > 0 ? (

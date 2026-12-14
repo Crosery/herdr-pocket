@@ -1097,6 +1097,13 @@ export function InstanceRuntimePopover({
     if (subs.length > 0) setSwarmSubsSnapshot(agent.key, subs);
   }, [agent.key, subs]);
   const subTotalCount = Math.max(subHead?.knownCount ?? agent.subagents ?? 0, subs.length);
+  const clientCfgOuter = useClientConfig();
+  const isSwarmHiveOuter = useMemo(
+    () =>
+      clientCfgOuter.experimental?.swarmHiveView !== false &&
+      buildSwarmHiveOverview(agent.harness, subs, subTotalCount).isSwarmHive,
+    [agent.harness, clientCfgOuter.experimental?.swarmHiveView, subTotalCount, subs],
+  );
   const workingCount =
     subs.length > 0 ? subs.filter((s) => s.status === "working").length : (agent.subagentsWorking ?? 0);
   const isLocalHost = Boolean(isTauri() && localHostId && agent.deviceId === localHostId);
@@ -1662,7 +1669,7 @@ export function InstanceRuntimePopover({
               id={popId}
               role="dialog"
               aria-label="实例运行态检查器"
-              className="sub-pop"
+              className={`sub-pop${activeTab === "subs" && isSwarmHiveOuter ? " is-swarm-hive" : ""}`}
               style={{ top: coords.top, left: coords.left, width: coords.maxWidth }}
               onKeyDown={onTreeKeyDown}
             >
