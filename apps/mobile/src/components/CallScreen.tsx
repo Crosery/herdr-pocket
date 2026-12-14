@@ -119,9 +119,9 @@ export function CallScreen({ name, onMinimize }: { name: string; onMinimize: () 
         <View style={{ flex: 1, minWidth: 0, alignItems: "center", paddingHorizontal: space.xs }}>
           <View
             accessibilityLabel={phase === "connecting" ? "正在接通" : `通话中 ${clock}`}
-            style={{ flexDirection: "row", alignItems: "center", gap: 7, backgroundColor: phase === "connecting" ? p.lavenderContainer : p.mintContainer, borderRadius: radius.pill, paddingHorizontal: 14, paddingVertical: 7 }}
+            style={{ flexDirection: "row", alignItems: "center", gap: 7, backgroundColor: phase === "connecting" ? p.lavenderContainer : p.surface2, borderWidth: 1, borderColor: p.divider, borderRadius: radius.pill, paddingHorizontal: 14, paddingVertical: 7 }}
           >
-            <View style={{ width: 8, height: 8, borderRadius: 4, backgroundColor: phase === "connecting" ? p.lavender : p.mint }} />
+            <View style={{ width: 8, height: 8, borderRadius: 4, backgroundColor: phase === "connecting" ? p.lavender : p.primary }} />
             <Text style={{ fontFamily: fonts.bodyBold, fontSize: 14, color: p.ink, fontVariant: ["tabular-nums"] }}>{phase === "connecting" ? "正在接通" : `通话中 ${clock}`}</Text>
           </View>
         </View>

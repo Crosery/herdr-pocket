@@ -111,6 +111,11 @@ export function systemSummary(text: string): string {
 }
 
 const MODEL_SWITCH_COALESCE_MS = 15_000;
+const DEDUP_WHITESPACE_RE = /[\s\u200B-\u200D\uFEFF]+/g;
+
+function normalizeAssistantDedupText(text: string): string {
+  return text.replace(DEDUP_WHITESPACE_RE, "");
+}
 
 /**
  * Appends a `model_switch` pill, coalescing within 15s ONLY when complementing
@@ -478,6 +483,7 @@ export interface MobileIncrementalFoldCache {
   mode: ChatDisplayMode;
   isAskResult: typeof isAskQuestionResultOutput;
   lastEvents: readonly ConvEvent[];
+  lastEventCount: number;
   lastRows: Row[];
   prefixEventCount: number;
   prefixEvents: ConvEvent[];
@@ -485,6 +491,8 @@ export interface MobileIncrementalFoldCache {
   prefixCallIds: Set<string>;
   prefixResultIds: Set<string>;
   barrierAssistantTs: number;
+  barrierAssistantId: string;
+  barrierAssistantNormText: string;
 }
 
 export interface MobileIncrementalFoldResult {
@@ -499,6 +507,8 @@ interface InternalFoldEventsResult extends FoldEventsStats {
   barrierCallIds: Set<string>;
   barrierResultIds: Set<string>;
   barrierAssistantTs: number;
+  barrierAssistantId: string;
+  barrierAssistantNormText: string;
 }
 
 function foldEventsInternal(
@@ -523,6 +533,8 @@ function foldEventsInternal(
   let lastBarrierEventIdx = -1;
   let lastBarrierRawRowCount = 0;
   let lastBarrierAssistantTs = 0;
+  let lastBarrierAssistantId = "";
+  let lastBarrierAssistantNormText = "";
   const seenCallIdsList: string[] = [];
   let lastBarrierCallIdCount = 0;
   const seenResultIdsList: string[] = [];
@@ -755,7 +767,7 @@ function foldEventsInternal(
             !prevAsst.partial &&
             prevAsst.id !== e.id &&
             Math.abs((e.ts || 0) - (prevAsst.ts || 0)) <= MODEL_SWITCH_COALESCE_MS &&
-            prevAsst.text.replace(/[\s\u200B-\u200D\uFEFF]+/g, "") === answer.replace(/[\s\u200B-\u200D\uFEFF]+/g, "")
+            normalizeAssistantDedupText(prevAsst.text) === normalizeAssistantDedupText(answer)
           ) {
             if (e.model && !prevAsst.model) prevAsst.model = e.model;
             if (collectBarrierIds && lastBarrierEventIdx >= 0 && lastBarrierRawRowCount === rows.length) {
@@ -764,9 +776,14 @@ function foldEventsInternal(
                 lastBarrierCallIdCount = seenCallIdsList.length;
                 lastBarrierResultIdCount = seenResultIdsList.length;
                 lastBarrierAssistantTs = prevAsst.ts || 0;
+                lastBarrierAssistantId = prevAsst.id;
+                lastBarrierAssistantNormText = normalizeAssistantDedupText(prevAsst.text);
               } else {
                 lastBarrierEventIdx = -1;
                 lastBarrierRawRowCount = 0;
+                lastBarrierAssistantTs = 0;
+                lastBarrierAssistantId = "";
+                lastBarrierAssistantNormText = "";
               }
             }
             break;
@@ -790,6 +807,8 @@ function foldEventsInternal(
             lastBarrierCallIdCount = seenCallIdsList.length;
             lastBarrierResultIdCount = seenResultIdsList.length;
             lastBarrierAssistantTs = e.ts || 0;
+            lastBarrierAssistantId = e.id;
+            lastBarrierAssistantNormText = normalizeAssistantDedupText(answer);
           }
         }
         break;
@@ -1022,6 +1041,8 @@ function foldEventsInternal(
     barrierCallIds,
     barrierResultIds,
     barrierAssistantTs: lastBarrierEventIdx >= 0 ? lastBarrierAssistantTs : 0,
+    barrierAssistantId: lastBarrierEventIdx >= 0 ? lastBarrierAssistantId : "",
+    barrierAssistantNormText: lastBarrierEventIdx >= 0 ? lastBarrierAssistantNormText : "",
   };
 }
 
@@ -1063,6 +1084,7 @@ export function foldMobileConvEventsIncremental(
   if (
     prevCache &&
     prevCache.lastEvents === events &&
+    prevCache.lastEventCount === events.length &&
     prevCache.mode === mode &&
     prevCache.isAskResult === matchAskResult
   ) {
@@ -1098,31 +1120,64 @@ export function foldMobileConvEventsIncremental(
     }
     if (canReuse) {
       // Guard dual-ID duplicate finalized `assistant_message` coalescing across the barrier boundary.
+      // Matches the exact full-fold dedup predicate (id, 15s window, AND normalized answer text)
+      // so distinct adjacent assistant messages <=15s apart reuse the prefix cache without false misses.
       for (let k = prevCache.prefixEventCount; k < events.length; k += 1) {
         const ev = events[k]!;
         if (ev.kind === "assistant_message") {
           if (!ev.text.trim()) continue;
-          if (!ev.partial && Math.abs((ev.ts || 0) - prevCache.barrierAssistantTs) <= MODEL_SWITCH_COALESCE_MS) {
+          const splitRes = splitMobileInlineThinkingInternal(ev.text, { partial: ev.partial });
+          const answer = stripMobileInternalAssistantMetaTags(splitRes.answer);
+          if (splitRes.thoughts.length === 0 && !answer.trim()) continue;
+          // If inline thinking rows are emitted first, `rows[rows.length - 1]` becomes `"thinking"`,
+          // breaking adjacency with the barrier assistant row (no coalescing possible).
+          if (splitRes.thoughts.length > 0) break;
+          if (
+            !ev.partial &&
+            ev.id !== prevCache.barrierAssistantId &&
+            Math.abs((ev.ts || 0) - prevCache.barrierAssistantTs) <= MODEL_SWITCH_COALESCE_MS &&
+            normalizeAssistantDedupText(answer) === prevCache.barrierAssistantNormText
+          ) {
             canReuse = false;
           }
           break;
         }
-        if (
-          ev.kind === "user_message" ||
-          ev.kind === "tool_call" ||
-          ev.kind === "tool_result" ||
-          ev.kind === "reasoning" ||
-          ev.kind === "turn_end"
-        ) {
+        if (ev.kind === "reasoning") {
+          if (ev.text.trim()) break;
+          continue;
+        }
+        if (ev.kind === "user_message") {
+          if (!ev.synthetic && parseHcPeerEnvelope(ev.text)) break;
+          const sw = parseModelSwitchEvent(ev);
+          if (sw) {
+            // Model-switch user events may be suppressed by ackOnly or lookahead error/dismissed;
+            // continue scanning conservatively rather than prematurely stopping before a duplicate assistant.
+            continue;
+          }
+          if (ev.synthetic) {
+            if (ev.text.trim() && (mode === "expanded" || !isMobileHiddenNoise(ev.text, "自动插入"))) break;
+            continue;
+          }
+          if (ev.text.trim() || ev.injected?.trim()) break;
+          continue;
+        }
+        if (ev.kind === "tool_call" || ev.kind === "tool_result" || ev.kind === "turn_end") {
           break;
         }
         if (ev.kind === "system") {
+          if (ev.subtype === "peer" && ev.peer) break;
           const parsedOut = parseLocalCommandOutputTag(ev.text);
           const cleanBody = (parsedOut?.body ?? ev.text).trim();
           if (!cleanBody || isDismissedCommandOutput(cleanBody)) continue;
           if (mode !== "expanded" && isMobileHiddenNoise(cleanBody, ev.subtype)) continue;
           const cmdTag = parseSlashCommandTag(ev.text);
           if (ev.subtype === "command" || cmdTag) continue;
+          if (ev.subtype === "model_switch") {
+            const sw = parseModelSwitchEvent(ev);
+            if (sw && sw.ackOnly && !sw.model && !sw.thinking) continue;
+            break;
+          }
+          if (parseModelSwitchEvent(ev)) continue;
           break;
         }
       }
@@ -1155,6 +1210,7 @@ export function foldMobileConvEventsIncremental(
           mode,
           isAskResult: matchAskResult,
           lastEvents: events,
+          lastEventCount: events.length,
           lastRows: combinedRows,
           prefixEventCount: newPrefixEventCount,
           prefixEvents: events.slice(0, newPrefixEventCount),
@@ -1162,11 +1218,14 @@ export function foldMobileConvEventsIncremental(
           prefixCallIds: mergedCallIds,
           prefixResultIds: mergedResultIds,
           barrierAssistantTs: tailRes.barrierAssistantTs,
+          barrierAssistantId: tailRes.barrierAssistantId,
+          barrierAssistantNormText: tailRes.barrierAssistantNormText,
         };
       } else {
         nextCache = {
           ...prevCache,
           lastEvents: events,
+          lastEventCount: events.length,
           lastRows: combinedRows,
         };
       }
@@ -1184,6 +1243,7 @@ export function foldMobileConvEventsIncremental(
     mode,
     isAskResult: matchAskResult,
     lastEvents: events,
+    lastEventCount: events.length,
     lastRows: full.rows,
     prefixEventCount,
     prefixEvents: prefixEventCount > 0 ? events.slice(0, prefixEventCount) : [],
@@ -1191,6 +1251,8 @@ export function foldMobileConvEventsIncremental(
     prefixCallIds: prefixEventCount > 0 ? full.barrierCallIds : new Set(),
     prefixResultIds: prefixEventCount > 0 ? full.barrierResultIds : new Set(),
     barrierAssistantTs: prefixEventCount > 0 ? full.barrierAssistantTs : 0,
+    barrierAssistantId: prefixEventCount > 0 ? full.barrierAssistantId : "",
+    barrierAssistantNormText: prefixEventCount > 0 ? full.barrierAssistantNormText : "",
   };
   return {
     rows: full.rows,

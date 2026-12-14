@@ -183,7 +183,7 @@ export function Sidebar({ s, d }: { s: ReturnType<typeof useSidebar>; d: Sidebar
   const [drawerQuery, setDrawerQuery] = useState("");
   const [hostsFolded, setHostsFolded] = useState(false);
   const scrim = s.x.interpolate({ inputRange: [-s.panelW, 0], outputRange: [0, 1], extrapolate: "clamp" });
-  const dot = (online: boolean) => <View style={{ width: 9, height: 9, borderRadius: 5, backgroundColor: online ? p.mint : p.faint }} />;
+  const dot = (online: boolean) => <View style={{ width: 9, height: 9, borderRadius: 5, backgroundColor: online ? p.ink : p.faint }} />;
   const go = (fn: () => void) => {
     s.hide();
     fn();

@@ -102,7 +102,7 @@ function directAddrPriority(addr: string, lastGoodAddr: string | null | undefine
   const h = addr.trim().toLowerCase().replace(/^\[|\]$/g, "");
   if (lastGoodAddr && h === lastGoodAddr.trim().toLowerCase().replace(/^\[|\]$/g, "")) return 0;
   if (h === "127.0.0.1" || h === "::1" || h === "localhost") return 1;
-  // Private RFC1918 LAN IPv4 (fastest local Wi-Fi P2P)
+  // Private RFC1918 LAN IPv4 (fastest local Wi-Fi direct link)
   if (/^(192\.168\.|10\.|172\.(1[6-9]|2\d|3[01])\.)/.test(h)) return 2;
   // Tailscale CGNAT IPv4 / ULA IPv6
   const m = /^100\.(\d+)\.\d+\.\d+$/.exec(h);

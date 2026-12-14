@@ -4,12 +4,12 @@ import { Dimensions, Keyboard, Platform, useWindowDimensions, type LayoutChangeE
 import { useSafeAreaInsets } from "react-native-safe-area-context";
 import Animated, { cancelAnimation, useAnimatedStyle, useSharedValue, withTiming } from "react-native-reanimated";
 import {
-  computeKeyboardAvoidingPadding,
   initialKeyboardFocusGuard,
   stepKeyboardFocusGuard,
   type KeyboardFocusGuardState,
   type RawKeyboardFrameLayout,
 } from "../lib/keyboardMetrics";
+import { IME_MEASURE_SETTLE_DELAY_MS, resolveAndroidImeAvoidance } from "../lib/keyboardAvoidance";
 import { useKeyboardState } from "../lib/useKeyboardState";
 import { motion } from "../theme/tokens";
 
@@ -35,11 +35,16 @@ function PocketKeyboardAvoidingInner({
   enabled = true,
   active,
   skipStaleGuard,
+  insideModal = false,
   style,
   children,
   onLayout,
   ...rest
-}: Omit<PocketKeyboardAvoidingViewProps, "insideModal"> & { active: boolean; skipStaleGuard: boolean }) {
+}: Omit<PocketKeyboardAvoidingViewProps, "insideModal"> & {
+  active: boolean;
+  skipStaleGuard: boolean;
+  insideModal?: boolean;
+}) {
   const viewRef = useRef<ComponentRef<typeof Animated.View>>(null);
   const [frame, setFrame] = useState<RawKeyboardFrameLayout | null>(null);
   const [windowFrame, setWindowFrame] = useState<RawKeyboardFrameLayout | null>(null);
@@ -109,30 +114,35 @@ function PocketKeyboardAvoidingInner({
     if (!active) return;
     measureSelfInWindow();
     const raf = requestAnimationFrame(measureSelfInWindow);
-    return () => cancelAnimationFrame(raf);
-  }, [active, kb.keyboardOpen, kb.keyboardHeight, kb.showSeq, windowHeight, measureSelfInWindow]);
+    // Re-measure once Android adjustResize or Gboard frame transitions finish settling.
+    const settleTimer =
+      Platform.OS === "android"
+        ? setTimeout(measureSelfInWindow, IME_MEASURE_SETTLE_DELAY_MS)
+        : null;
+    return () => {
+      cancelAnimationFrame(raf);
+      if (settleTimer !== null) clearTimeout(settleTimer);
+    };
+  }, [active, kb.keyboardOpen, kb.keyboardHeight, kb.keyboardScreenY, kb.showSeq, windowHeight, measureSelfInWindow]);
 
-  const effectiveFrame = windowFrame
-    ? frame && Math.abs(windowFrame.height - frame.height) > 1
-      ? { ...windowFrame, width: frame.width, height: frame.height }
-      : windowFrame
-    : frame;
-  const effectiveOffset = windowFrame ? 0 : keyboardVerticalOffset;
-
-  const bottomPadding =
+  const avoidance =
     enabled && guardResult.allowPadding
-      ? computeKeyboardAvoidingPadding({
-          frame: effectiveFrame,
+      ? resolveAndroidImeAvoidance({
+          platform: Platform.OS,
+          frame,
+          windowFrame,
           keyboard:
             kb.keyboardOpen && kb.keyboardHeight > 0
               ? { kind: "shown", screenY: kb.keyboardScreenY, height: kb.keyboardHeight }
               : { kind: "hidden" },
-          keyboardVerticalOffset: effectiveOffset,
+          keyboardVerticalOffset,
           windowHeight,
           screenHeight,
           bottomInset: Platform.OS === "android" ? insets.bottom : 0,
+          insideModal,
         })
-      : 0;
+      : { effectiveFrame: windowFrame ?? frame, effectiveOffset: 0, paddingBottom: 0, alreadyResized: false };
+  const bottomPadding = avoidance.paddingBottom;
 
   const pad = useSharedValue(bottomPadding);
   const prevKbRef = useRef(kb);
@@ -167,6 +177,7 @@ function PocketKeyboardAvoidingInner({
   return (
     <Animated.View
       ref={viewRef}
+      collapsable={false}
       {...rest}
       onLayout={handleLayout}
       style={[style, animStyle]}
@@ -189,7 +200,7 @@ function FocusedPocketKeyboardAvoiding(props: Omit<PocketKeyboardAvoidingViewPro
  */
 export function PocketKeyboardAvoidingView({ insideModal, ...rest }: PocketKeyboardAvoidingViewProps) {
   if (insideModal) {
-    return <PocketKeyboardAvoidingInner {...rest} active skipStaleGuard />;
+    return <PocketKeyboardAvoidingInner {...rest} active skipStaleGuard insideModal />;
   }
   return <FocusedPocketKeyboardAvoiding {...rest} />;
 }

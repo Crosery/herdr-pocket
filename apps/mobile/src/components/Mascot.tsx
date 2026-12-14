@@ -3,8 +3,8 @@
  * Each mood maps to a trimmed transparent sticker (≤512px) in assets/mascot/.
  * `size` is the side of the square box the sticker is fitted into (aspect ratio kept).
  */
-import { memo } from "react";
-import { Image, View } from "react-native";
+import { memo, useEffect, useState } from "react";
+import { AccessibilityInfo, AppState, Image, View } from "react-native";
 import Svg, { Circle, Path } from "react-native-svg";
 import { usePalette } from "../theme/theme";
 import { brand } from "../theme/tokens";
@@ -89,9 +89,38 @@ export const MASCOT_ANIM = {
   working: require("../../assets/mascot/anim/working.webp"),
 } as const;
 
-/** The mascot hard at work, on a loop (the agent is busy). */
-export const BusyMascot = memo(function BusyMascot({ size = 30 }: { size?: number }) {
-  return <Image source={MASCOT_ANIM.working} resizeMode="contain" style={{ width: size, height: size }} accessible accessibilityRole="image" accessibilityLabel="小羊在忙" />;
+/** The mascot hard at work (auto-pauses animated WebP on background/reduced-motion/paused). */
+export const BusyMascot = memo(function BusyMascot({ size = 30, paused = false }: { size?: number; paused?: boolean }) {
+  const [appActive, setAppActive] = useState(() => AppState.currentState === "active");
+  const [reduced, setReduced] = useState(false);
+
+  useEffect(() => {
+    let alive = true;
+    void AccessibilityInfo.isReduceMotionEnabled()
+      .then((v) => {
+        if (alive) setReduced(Boolean(v));
+      })
+      .catch(() => {});
+    const rmSub = AccessibilityInfo.addEventListener?.("reduceMotionChanged", (v) => setReduced(Boolean(v)));
+    const appSub = AppState.addEventListener("change", (next) => setAppActive(next === "active"));
+    return () => {
+      alive = false;
+      rmSub?.remove?.();
+      appSub.remove();
+    };
+  }, []);
+
+  const animate = !paused && appActive && !reduced;
+  return (
+    <Image
+      source={animate ? MASCOT_ANIM.working : STICKERS.default}
+      resizeMode="contain"
+      style={{ width: size, height: size }}
+      accessible
+      accessibilityRole="image"
+      accessibilityLabel="小羊在忙"
+    />
+  );
 });
 
 const PLUM = "#4A3B5C";

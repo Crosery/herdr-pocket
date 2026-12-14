@@ -5,15 +5,21 @@
  * pressable is at least 44 pt tall (or reaches it with hitSlop) and keeps its
  * accessibility role, label and state.
  */
-import { useState, type ComponentProps, type ReactNode } from "react";
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type ComponentProps, type ReactNode } from "react";
 import {
   ActivityIndicator,
+  Animated,
+  Easing,
   Modal,
+  PanResponder,
   Platform,
   Pressable,
   ScrollView,
   TextInput,
+  useWindowDimensions,
   View,
+  type NativeScrollEvent,
+  type NativeSyntheticEvent,
   type StyleProp,
   type TextInputProps,
   type ViewStyle,
@@ -24,6 +30,12 @@ import { MaterialCommunityIcons } from "@expo/vector-icons";
 import { usePalette } from "../theme/theme";
 import { fonts, radius, space, type Palette } from "../theme/tokens";
 import { horizontalPad } from "../lib/layoutMetrics";
+import {
+  SHEET_SWIPE_DEFAULT_HEIGHT_PX,
+  canStartSheetSwipeDown,
+  clampSheetDragOffset,
+  shouldDismissSheetSwipe,
+} from "../lib/sheetSwipe";
 import { useKeyboardState } from "../lib/useKeyboardState";
 import { CuteIcon } from "./icons";
 import { PocketKeyboardAvoidingView } from "./PocketKeyboardAvoidingView";
@@ -276,9 +288,16 @@ export function PocketSegmented<T extends string>({
   );
 }
 
+const SHEET_ENTER_MS = 230;
+const SHEET_EXIT_MS = 180;
+const SHEET_SPRING_DAMPING = 24;
+const SHEET_SPRING_STIFFNESS = 280;
+
 /**
- * Bottom sheet: a scrim, a grab handle, a cute title with a close button, the
- * body (scrolling by default) and an optional footer pinned above the gesture bar.
+ * Bottom sheet with real finger-following swipe-down-to-dismiss:
+ * dragging the top grab handle/header (or pulling down while the ScrollView is at y<=2)
+ * tracks the finger via `Animated.Value` (`useNativeDriver: true`), fades the scrim,
+ * and smoothly dismisses on >=96px travel or >=0.65 release velocity.
  */
 export function PocketSheet({
   visible,
@@ -286,6 +305,7 @@ export function PocketSheet({
   title,
   sub,
   lead,
+  headerRight,
   footer,
   children,
   scroll = true,
@@ -296,6 +316,7 @@ export function PocketSheet({
   title: string;
   sub?: string;
   lead?: ReactNode;
+  headerRight?: ReactNode;
   footer?: ReactNode;
   children: ReactNode;
   scroll?: boolean;
@@ -303,43 +324,233 @@ export function PocketSheet({
 }) {
   const p = usePalette();
   const insets = useSafeAreaInsets();
+  const { height: windowHeight } = useWindowDimensions();
   const { keyboardOpen } = useKeyboardState();
   const padLeft = horizontalPad(space.lg, insets.left);
   const padRight = horizontalPad(space.lg, insets.right);
   const closedBottom = keyboardOpen ? 0 : insets.bottom;
+
+  const dismissTravel = Math.max(windowHeight * 0.72, SHEET_SWIPE_DEFAULT_HEIGHT_PX);
+  const dismissTravelRef = useRef(dismissTravel);
+  const translateY = useRef(new Animated.Value(dismissTravel)).current;
+  const scrimOpacity = useRef(new Animated.Value(0)).current;
+  const sheetHeightRef = useRef(SHEET_SWIPE_DEFAULT_HEIGHT_PX);
+  const scrollOffsetYRef = useRef(0);
+  const closingRef = useRef(false);
+  const onDismissRef = useRef(onDismiss);
+  useLayoutEffect(() => {
+    onDismissRef.current = onDismiss;
+    dismissTravelRef.current = dismissTravel;
+  }, [dismissTravel, onDismiss]);
+
+  const animateOpen = useCallback(() => {
+    closingRef.current = false;
+    scrollOffsetYRef.current = 0;
+    translateY.stopAnimation();
+    scrimOpacity.stopAnimation();
+    translateY.setValue(Math.max(sheetHeightRef.current, dismissTravelRef.current));
+    scrimOpacity.setValue(0);
+    Animated.parallel([
+      Animated.timing(translateY, {
+        toValue: 0,
+        duration: SHEET_ENTER_MS,
+        easing: Easing.out(Easing.cubic),
+        useNativeDriver: true,
+      }),
+      Animated.timing(scrimOpacity, {
+        toValue: 1,
+        duration: SHEET_ENTER_MS,
+        easing: Easing.out(Easing.quad),
+        useNativeDriver: true,
+      }),
+    ]).start();
+  }, [scrimOpacity, translateY]);
+
+  useEffect(() => {
+    if (visible) animateOpen();
+  }, [visible, animateOpen]);
+
+  const dismissSmoothly = useCallback(() => {
+    if (closingRef.current) return;
+    closingRef.current = true;
+    let settled = false;
+    const finish = () => {
+      if (settled) return;
+      settled = true;
+      closingRef.current = false;
+      onDismissRef.current();
+    };
+    const exitTo = Math.max(sheetHeightRef.current + 36, dismissTravelRef.current);
+    translateY.stopAnimation();
+    scrimOpacity.stopAnimation();
+    Animated.parallel([
+      Animated.timing(translateY, {
+        toValue: exitTo,
+        duration: SHEET_EXIT_MS,
+        easing: Easing.in(Easing.cubic),
+        useNativeDriver: true,
+      }),
+      Animated.timing(scrimOpacity, {
+        toValue: 0,
+        duration: SHEET_EXIT_MS,
+        useNativeDriver: true,
+      }),
+    ]).start(finish);
+  }, [scrimOpacity, translateY]);
+
+  const springBack = useCallback(() => {
+    Animated.parallel([
+      Animated.spring(translateY, {
+        toValue: 0,
+        damping: SHEET_SPRING_DAMPING,
+        stiffness: SHEET_SPRING_STIFFNESS,
+        mass: 0.9,
+        useNativeDriver: true,
+      }),
+      Animated.timing(scrimOpacity, {
+        toValue: 1,
+        duration: 160,
+        useNativeDriver: true,
+      }),
+    ]).start();
+  }, [scrimOpacity, translateY]);
+
+  const makePanResponder = useCallback(
+    (fromHandle: boolean, claimStartOnBubble: boolean) =>
+      PanResponder.create({
+        // Android Fabric drops ACTION_MOVE/ACTION_UP inside <Modal> when no view claims ACTION_DOWN.
+        // Bubble-phase start claim lets child Pressable buttons handle taps first while grab-handle
+        // and header drags claim ACTION_DOWN immediately and follow the finger smoothly.
+        onStartShouldSetPanResponder: () => claimStartOnBubble && !closingRef.current,
+        onStartShouldSetPanResponderCapture: () => false,
+        onMoveShouldSetPanResponder: (_evt, gesture) =>
+          !closingRef.current &&
+          canStartSheetSwipeDown({
+            dy: gesture.dy,
+            dx: gesture.dx,
+            scrollOffsetY: fromHandle ? 0 : scrollOffsetYRef.current,
+            fromHandle,
+          }),
+        onMoveShouldSetPanResponderCapture: (_evt, gesture) =>
+          !closingRef.current &&
+          canStartSheetSwipeDown({
+            dy: gesture.dy,
+            dx: gesture.dx,
+            scrollOffsetY: fromHandle ? 0 : scrollOffsetYRef.current,
+            fromHandle,
+          }),
+        onPanResponderTerminationRequest: () => false,
+        onShouldBlockNativeResponder: () => true,
+        onPanResponderGrant: () => {
+          translateY.stopAnimation();
+          scrimOpacity.stopAnimation();
+        },
+        onPanResponderMove: (_evt, gesture) => {
+          const offset = clampSheetDragOffset(gesture.dy, Math.max(sheetHeightRef.current, dismissTravelRef.current));
+          translateY.setValue(offset);
+          const ratio = Math.min(1, offset / Math.max(sheetHeightRef.current, SHEET_SWIPE_DEFAULT_HEIGHT_PX));
+          scrimOpacity.setValue(Math.max(0.12, 1 - ratio * 0.88));
+        },
+        onPanResponderRelease: (_evt, gesture) => {
+          if (shouldDismissSheetSwipe({ dy: gesture.dy, vy: gesture.vy })) {
+            dismissSmoothly();
+          } else {
+            springBack();
+          }
+        },
+        onPanResponderTerminate: () => {
+          springBack();
+        },
+      }),
+    [dismissSmoothly, scrimOpacity, springBack, translateY],
+  );
+
+  const handlePan = useMemo(() => makePanResponder(true, true), [makePanResponder]);
+  const bodyPan = useMemo(() => makePanResponder(false, !scroll), [makePanResponder, scroll]);
+
+  const handleScroll = useCallback((e: NativeSyntheticEvent<NativeScrollEvent>) => {
+    scrollOffsetYRef.current = Math.max(0, e.nativeEvent.contentOffset.y);
+  }, []);
+
+  if (!visible) return null;
+
   return (
-    <Modal visible={visible} transparent animationType="slide" onRequestClose={onDismiss} statusBarTranslucent navigationBarTranslucent>
+    <Modal visible transparent animationType="none" onRequestClose={dismissSmoothly} statusBarTranslucent navigationBarTranslucent>
       <PocketKeyboardAvoidingView insideModal style={{ flex: 1, justifyContent: "flex-end" }}>
-        <Pressable accessibilityLabel="关闭" onPress={onDismiss} style={{ position: "absolute", top: 0, left: 0, right: 0, bottom: 0, backgroundColor: p.scrim }} />
-        <View accessibilityViewIsModal style={{ maxHeight, backgroundColor: p.page, borderTopLeftRadius: radius.xl, borderTopRightRadius: radius.xl, overflow: "hidden" }}>
-          <View style={{ alignItems: "center", paddingTop: space.sm }}>
-            <View style={{ width: 40, height: 5, borderRadius: 3, backgroundColor: p.sheetHandle }} />
-          </View>
-          <View style={{ flexDirection: "row", alignItems: "center", gap: space.md, paddingLeft: padLeft, paddingRight: horizontalPad(space.md, insets.right), paddingTop: space.sm, paddingBottom: space.xs }}>
-            {lead}
-            <View style={{ flex: 1, minWidth: 0, gap: 2 }}>
-              <Text accessibilityRole="header" numberOfLines={1} style={{ fontFamily: fonts.cute, fontSize: 22, lineHeight: 30, color: p.ink }}>
-                {title}
-              </Text>
-              {sub ? (
-                <Text numberOfLines={2} style={{ color: p.muted, fontSize: 13, lineHeight: 18 }}>
-                  {sub}
-                </Text>
-              ) : null}
+        <Animated.View
+          style={{
+            position: "absolute",
+            top: 0,
+            left: 0,
+            right: 0,
+            bottom: 0,
+            backgroundColor: p.scrim,
+            opacity: scrimOpacity,
+          }}
+        >
+          <Pressable accessibilityLabel="关闭" onPress={dismissSmoothly} style={{ flex: 1 }} />
+        </Animated.View>
+        <Animated.View
+          collapsable={false}
+          accessibilityViewIsModal
+          onLayout={(e) => {
+            const h = e.nativeEvent.layout.height;
+            if (h > 0) sheetHeightRef.current = h;
+          }}
+          style={{
+            maxHeight,
+            backgroundColor: p.page,
+            borderTopLeftRadius: radius.xl,
+            borderTopRightRadius: radius.xl,
+            overflow: "hidden",
+            transform: [{ translateY }],
+          }}
+        >
+          <View collapsable={false} style={{ backgroundColor: "transparent" }} {...handlePan.panHandlers}>
+            <View
+              collapsable={false}
+              accessibilityRole="adjustable"
+              accessibilityLabel="向下滑动关闭面板"
+              style={{ alignItems: "center", justifyContent: "center", minHeight: 28, paddingTop: space.sm + 4, paddingBottom: space.xs + 2 }}
+            >
+              <View style={{ width: 42, height: 5, borderRadius: 3, backgroundColor: p.sheetHandle }} />
             </View>
-            <IconTile icon="close" tone="plain" size={40} onPress={onDismiss} a11y="关闭" />
+            <View style={{ flexDirection: "row", alignItems: "center", gap: space.md, paddingLeft: padLeft, paddingRight: horizontalPad(space.md, insets.right), paddingTop: space.xs, paddingBottom: space.xs }}>
+              {lead}
+              <View style={{ flex: 1, minWidth: 0, gap: 2 }}>
+                <Text accessibilityRole="header" numberOfLines={1} style={{ fontFamily: fonts.cute, fontSize: 22, lineHeight: 30, color: p.ink }}>
+                  {title}
+                </Text>
+                {sub ? (
+                  <Text numberOfLines={2} style={{ color: p.muted, fontSize: 13, lineHeight: 18 }}>
+                    {sub}
+                  </Text>
+                ) : null}
+              </View>
+              {headerRight}
+              <IconTile icon="close" tone="plain" size={40} onPress={dismissSmoothly} a11y="关闭" />
+            </View>
           </View>
           {scroll ? (
-            <ScrollView keyboardShouldPersistTaps="handled" contentContainerStyle={{ paddingTop: space.lg, paddingLeft: padLeft, paddingRight: padRight, gap: space.lg, paddingBottom: footer ? space.lg : closedBottom + space.lg }}>
-              {children}
-            </ScrollView>
+            <View collapsable={false} style={{ flexShrink: 1 }} {...bodyPan.panHandlers}>
+              <ScrollView
+                onScroll={handleScroll}
+                scrollEventThrottle={16}
+                keyboardShouldPersistTaps="handled"
+                contentContainerStyle={{ paddingTop: space.lg, paddingLeft: padLeft, paddingRight: padRight, gap: space.lg, paddingBottom: footer ? space.lg : closedBottom + space.lg }}
+              >
+                {children}
+              </ScrollView>
+            </View>
           ) : (
-            <View style={{ paddingBottom: footer ? 0 : closedBottom }}>{children}</View>
+            <View collapsable={false} style={{ flexShrink: 1, paddingBottom: footer ? 0 : closedBottom }} {...bodyPan.panHandlers}>
+              {children}
+            </View>
           )}
           {footer ? (
             <View style={{ paddingLeft: padLeft, paddingRight: padRight, paddingTop: space.sm, paddingBottom: closedBottom + space.md, gap: space.xs, borderTopWidth: 1, borderTopColor: p.divider }}>{footer}</View>
           ) : null}
-        </View>
+        </Animated.View>
       </PocketKeyboardAvoidingView>
     </Modal>
   );

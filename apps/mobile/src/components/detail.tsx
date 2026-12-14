@@ -1,5 +1,5 @@
 import { memo, useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore, type ComponentRef } from "react";
-import { Dimensions, Image, Platform, Pressable, ScrollView, TextInput as RNTextInput, useWindowDimensions, View, type TextStyle } from "react-native";
+import { Animated, Dimensions, Image, Modal, PanResponder, Platform, Pressable, ScrollView, TextInput as RNTextInput, useWindowDimensions, View, type TextStyle } from "react-native";
 import { Text } from "react-native-paper";
 import { useSafeAreaInsets } from "react-native-safe-area-context";
 import * as Clipboard from "expo-clipboard";
@@ -128,7 +128,17 @@ import {
   reconcileMobileGuardOnAgentUpdate,
   mergeFetchedModelDataWithGuard,
 } from "../lib/mobileModelSelection";
-import { computeComposerBarMetrics, computePopupMaxHeight, horizontalPad, MOBILE_ACTION_SIZE, quotaResetLabel, usageCardMaxHeight } from "../lib/layoutMetrics";
+import { computeComposerBarMetrics, computePopupMaxHeight, horizontalPad, MOBILE_ACTION_SIZE, quotaResetLabel } from "../lib/layoutMetrics";
+import {
+  computeAgentComposerRowFit,
+  resolveAgentQuotaChipTone,
+  resolveAndroidAlreadyResized,
+  resolveContextProgressColor,
+  resolveQuotaPaceBadgeTone,
+  resolveQuotaProgressColor,
+} from "../lib/keyboardAvoidance";
+import { canStartSheetSwipeDown, clampSheetDragOffset, shouldDismissSheetSwipe } from "../lib/sheetSwipe";
+import { PocketKeyboardAvoidingView } from "./PocketKeyboardAvoidingView";
 import { bumpKeyboardShowSeq, useKeyboardState } from "../lib/useKeyboardState";
 import { TermKeyboard } from "./TermKeyboard";
 import { EmptyState, IconTile, PocketToast, SendPill } from "./ui";
@@ -206,6 +216,7 @@ function mobileSlashGlyph(kind: SlashIconKind): keyof typeof MaterialCommunityIc
 const TERM_PAD = 12;
 const READ_SIZE = 12.5;
 const EMPTY_MOBILE_QUEUE: ReturnType<typeof useMobileQueue.getState>["byAgent"][string] = [];
+const EMPTY_TERMINAL_QUEUED: readonly string[] = [];
 const WAITING_CARD_CHROME_RESERVE_PX = 210;
 const WAITING_CARD_MIN_HEIGHT_DEFAULT = 176;
 const WAITING_CARD_MIN_HEIGHT_COMPACT = 136;
@@ -214,7 +225,6 @@ const WAITING_CARD_MAX_HEIGHT_DEFAULT = 340;
 const WAITING_CARD_MAX_HEIGHT_COMPACT = 236;
 const WAITING_CARD_HEIGHT_RATIO_OPEN = 0.45;
 const WAITING_CARD_HEIGHT_RATIO_KEYBOARD = 0.48;
-const ANDROID_ADJUST_RESIZE_RATIO = 0.65;
 /** Debounce delay after a turn completes (`working` -> `idle`/`done`) before issuing a background `agent.usage` (`lite: true`) refresh. */
 const INLINE_QUOTA_POST_TURN_DEBOUNCE_MS = 600;
 /** Single follow-up `lite: true` fetch delay when hostd's OAuth SWR cache starts cold (aligned with hostd's 3.5s CLI probe timeout). */
@@ -226,9 +236,7 @@ const NARROW_TERMINAL_HEADER_WIDTH = 380;
 const TERMINAL_QUOTA_PILL_MAX_W_NARROW = 108;
 const TERMINAL_QUOTA_PILL_MAX_W = 148;
 const CHAT_QUOTA_COMPACT_MIN_WIDTH = 390;
-/** Remaining-percentage thresholds and rounding constants for quota card health/progress indicators (matching protocol `quotaSummary.ts`). */
-const QUOTA_HEALTH_OK_MIN_PCT = 50;
-const QUOTA_HEALTH_WARN_MIN_PCT = DEFAULT_QUOTA_WARN_REMAINING_PCT;
+/** Percentage denominator for normalized progress bar values (0..1). */
 const QUOTA_PCT_MAX = 100;
 
 interface MobileBtwCard {
@@ -421,16 +429,9 @@ function requestUsageCardToggle(agentKey: string): void {
 function inlineQuotaToneStyle(
   tone: InlineQuotaTone,
   p: Palette,
-): { fg: string; bg: string; border: string } {
-  if (tone === "bad") {
-    const pair = statusColors("blocked", p);
-    return { fg: pair.fg, bg: pair.bg, border: p.errorBorder };
-  }
-  if (tone === "warn") {
-    return { fg: p.warn, bg: p.warnContainer, border: p.divider };
-  }
-  const pair = statusColors("working", p);
-  return { fg: pair.fg, bg: pair.bg, border: p.divider };
+  active = false,
+): { fg: string; icon: string; bg: string; border: string } {
+  return resolveAgentQuotaChipTone(tone, p, active);
 }
 
 function quotaAlertBannerStyle(
@@ -448,10 +449,7 @@ function quotaPaceToneStyle(
   status: QuotaPaceStatus,
   p: Palette,
 ): { fg: string; bg: string } {
-  if (status === "exhausted") return statusColors("blocked", p);
-  if (status === "fast") return { fg: p.warn, bg: p.warnContainer };
-  if (status === "relaxed") return statusColors("working", p);
-  return { fg: p.muted, bg: p.surface2 };
+  return resolveQuotaPaceBadgeTone(status, p);
 }
 
 const InlineQuotaPill = memo(function InlineQuotaPill({
@@ -470,7 +468,7 @@ const InlineQuotaPill = memo(function InlineQuotaPill({
   onPress: () => void;
 }) {
   const p = usePalette();
-  const tone = inlineQuotaToneStyle(summary.tone, p);
+  const tone = inlineQuotaToneStyle(summary.tone, p, active);
   const text = label ?? summary.shortText;
   const a11yLabel = summary.tooltip.replace(/\n+/g, "；");
   const isLowQuota = summary.tone === "warn" || summary.tone === "bad";
@@ -489,19 +487,19 @@ const InlineQuotaPill = memo(function InlineQuotaPill({
         alignItems: "center",
         gap: compact ? 3 : 4,
         minHeight: compact ? 26 : 28,
-        paddingHorizontal: compact ? 7 : 9,
+        paddingHorizontal: compact ? 8 : 10,
         paddingVertical: compact ? 3 : 4,
         borderRadius: radius.pill,
         backgroundColor: pressed ? p.surface3 : tone.bg,
         borderWidth: 1,
-        borderColor: active ? p.primary : tone.border,
+        borderColor: tone.border,
         opacity: pressed ? 0.85 : 1,
       })}
     >
       <MaterialCommunityIcons
         name={isLowQuota ? "alert-outline" : "gauge"}
         size={compact ? 12 : 13}
-        color={tone.fg}
+        color={tone.icon}
         style={{ flexShrink: 0 }}
       />
       <Text
@@ -859,7 +857,7 @@ export function TerminalView({ agent, active }: { agent: Agent; active: boolean 
         ) : null}
         <View style={{ flexShrink: 0, flexDirection: "row", alignItems: "center" }}>
           <View style={{ flexDirection: "row", alignItems: "center", gap: 4, marginRight: 4 }}>
-            <View style={{ width: 7, height: 7, borderRadius: 4, backgroundColor: shown === "live" ? p.mint : shown === "stale" ? p.warn : p.error }} />
+            <View style={{ width: 7, height: 7, borderRadius: 4, backgroundColor: shown === "live" ? p.termChromeInk : shown === "stale" ? p.warn : p.error }} />
             <Text style={{ color: p.termChromeMuted, fontSize: 10 }}>{shown === "live" ? "实时" : shown === "stale" ? "重连中" : shown === "connecting" ? "连接中" : "轮询"}</Text>
           </View>
           {q.isFetching ? <PocketSpinner size={12} color={p.termChromeMuted} style={{ marginRight: 8 }} /> : null}
@@ -978,7 +976,7 @@ function useScreenTail(
   }, [q.data?.ansi, q.data?.text, lines]);
 }
 
-function WaitingCard({
+const WaitingCard = memo(function WaitingCard({
   agent,
   events,
   onKey,
@@ -1013,8 +1011,7 @@ function WaitingCard({
     Platform.OS === "android"
       ? Math.max(winHeight, Dimensions.get("screen").height || winHeight)
       : winHeight;
-  const androidAlreadyResized =
-    Platform.OS === "android" && keyboardHeight > 0 && screenH - winHeight >= keyboardHeight * ANDROID_ADJUST_RESIZE_RATIO;
+  const androidAlreadyResized = resolveAndroidAlreadyResized(Platform.OS, winHeight, screenH, keyboardHeight);
   const effectiveKb = androidAlreadyResized ? 0 : keyboardHeight;
   const availableAboveComposer = Math.max(
     WAITING_CARD_MIN_HEIGHT_KEYBOARD,
@@ -1478,7 +1475,7 @@ function WaitingCard({
       )}
     </View>
   );
-}
+});
 
 // ---------------------------------------------------------------------------
 // Composer
@@ -1778,11 +1775,15 @@ export function Composer({
   const pendingSwitch = useMobileQueue((s) => s.pendingSwitchByAgent[agent.key]);
   const isSteering = useMobileQueue((s) => Boolean(s.steering[agent.key]));
   const hostHeldCount = Math.max(0, (agent.queued ?? 0) - mineWaiting);
-  const rawTerminalQueued = agent.queuedItems?.length
-    ? agent.queuedItems
-    : hostHeldCount > 0 && agent.queuedText
-      ? [agent.queuedText]
-      : [];
+  const rawTerminalQueued = useMemo(
+    () =>
+      agent.queuedItems?.length
+        ? agent.queuedItems
+        : hostHeldCount > 0 && agent.queuedText
+          ? [agent.queuedText]
+          : EMPTY_TERMINAL_QUEUED,
+    [agent.queuedItems, agent.queuedText, hostHeldCount],
+  );
   const terminalQueuedItems = useMemo(() => {
     if (!rawTerminalQueued.length) return [];
     const recentEvents = getMobileSessionEvents(agent.key) ?? [];
@@ -1807,6 +1808,54 @@ export function Composer({
   const usageData = agent.sessionKey && snapshot?.sessionKey && agent.sessionKey !== snapshot.sessionKey ? null : snapshot;
   const [showUsageDetails, setShowUsageDetails] = useState(false);
   const [usageError, setUsageError] = useState<string | null>(null);
+  const usageSheetTranslateY = useRef(new Animated.Value(0)).current;
+  const usageSheetScrollYRef = useRef(0);
+  const dismissUsageSheet = useCallback(() => {
+    Animated.timing(usageSheetTranslateY, {
+      toValue: 480,
+      duration: 180,
+      useNativeDriver: true,
+    }).start(() => {
+      usageSheetTranslateY.setValue(0);
+      setUsageOpen(false);
+    });
+  }, [usageSheetTranslateY]);
+  const usageSheetPan = useMemo(
+    () =>
+      PanResponder.create({
+        onStartShouldSetPanResponder: () => true,
+        onStartShouldSetPanResponderCapture: () => false,
+        onMoveShouldSetPanResponder: (_evt, g) =>
+          canStartSheetSwipeDown({ dy: g.dy, dx: g.dx, scrollOffsetY: 0, fromHandle: true }),
+        onMoveShouldSetPanResponderCapture: (_evt, g) =>
+          canStartSheetSwipeDown({ dy: g.dy, dx: g.dx, scrollOffsetY: 0, fromHandle: true }),
+        onPanResponderTerminationRequest: () => false,
+        onShouldBlockNativeResponder: () => true,
+        onPanResponderGrant: () => {
+          usageSheetTranslateY.stopAnimation();
+        },
+        onPanResponderMove: (_evt, g) => {
+          usageSheetTranslateY.setValue(clampSheetDragOffset(g.dy, 520));
+        },
+        onPanResponderRelease: (_evt, g) => {
+          if (shouldDismissSheetSwipe({ dy: g.dy, vy: g.vy })) {
+            dismissUsageSheet();
+          } else {
+            Animated.spring(usageSheetTranslateY, { toValue: 0, useNativeDriver: true }).start();
+          }
+        },
+        onPanResponderTerminate: () => {
+          Animated.spring(usageSheetTranslateY, { toValue: 0, useNativeDriver: true }).start();
+        },
+      }),
+    [dismissUsageSheet, usageSheetTranslateY],
+  );
+  useEffect(() => {
+    if (usageOpen) {
+      usageSheetScrollYRef.current = 0;
+      usageSheetTranslateY.setValue(0);
+    }
+  }, [usageOpen, usageSheetTranslateY]);
   const [usageRequests] = useState(createUsageRequests);
   useEffect(() => {
     setUsageLoading(false);
@@ -1913,7 +1962,6 @@ export function Composer({
   const termKeys = useSettings((x) => x.termKeys);
   const keys = useMemo(() => visibleTermKeys(normalizeTermKeyLayout(termKeys)), [termKeys]);
   const online = useLive((s) => s.devices[agent.deviceId]?.online ?? false);
-  const allAgentsByHost = useLive((s) => s.agents);
   const isOmp = !agent.isShell && normalizeSwitchHarness(agent.harness) === "omp";
   const isCodex = normalizeSwitchHarness(agent.harness) === "codex";
   const effectiveHasReasoning = useMemo(() => {
@@ -1923,7 +1971,10 @@ export function Composer({
     });
     return queries.some(([, data]) => Array.isArray(data?.events) && data.events.some((e) => e.kind === "reasoning"));
   }, [hasReasoningEvents, qc, agent.key, modelOpen]);
+  // Read peer models lazily when the model sheet opens (never subscribe Composer to the entire useLive.agents map).
   const peerModels = useMemo(() => {
+    if (!modelOpen) return [];
+    const allAgentsByHost = useLive.getState().agents;
     const targetHarness = normalizeSwitchHarness(agent.harness);
     const allowCross = targetHarness === "omp" || targetHarness === "pi" || targetHarness === "opencode" || targetHarness === "hermes" || targetHarness === "aider" || targetHarness === "goose";
     const same: string[] = [];
@@ -1942,7 +1993,7 @@ export function Composer({
       }
     }
     return [...same, ...other];
-  }, [allAgentsByHost, agent.harness, agent.model]);
+  }, [modelOpen, agent.harness, agent.model]);
   const inferredMeta = useMemo(
     () =>
       agent.isShell
@@ -3080,8 +3131,8 @@ export function Composer({
     () => getMobileSessionEvents(agent.key) ?? EMPTY_MOBILE_EVENTS,
   );
   const openQuestionCall = useMemo(
-    () => findOpenMobileQuestionToolCall(liveSessionEvents),
-    [liveSessionEvents],
+    () => (online && agent.status === "working" && !agent.interaction ? findOpenMobileQuestionToolCall(liveSessionEvents) : null),
+    [agent.interaction, agent.status, liveSessionEvents, online],
   );
   const showWaitingCard =
     online &&
@@ -3155,8 +3206,8 @@ export function Composer({
   const agyVersion = cmdQ.data?.agyVersion;
   const mobileRewindCap = useMemo(() => getRewindCapabilityInfo(agent.harness, agyVersion), [agent.harness, agyVersion]);
   const mobileRewindChronTurns = useMemo(
-    () => extractRewindTurns(liveSessionEvents ?? []),
-    [liveSessionEvents],
+    () => (rewindOpen ? extractRewindTurns(liveSessionEvents ?? []) : []),
+    [liveSessionEvents, rewindOpen],
   );
   const {
     visible: mobileRewindTurns, selected: selectedRewindTurn, priorCount: mobileRewindPriorCount,
@@ -3246,287 +3297,539 @@ export function Composer({
     }
   }, [agent.deviceId, agent.key, agyVersion, canReset, rewindNoMatch, mobileRewindCap.resetCommand, mobileRewindCap.supportsUndoSteps, mobileRewindChronTurns, mobileRewindPriorCount, mobileRewindStepsBack, onOpenTerminal, qc, refreshSoon, rewindBusy, rewindIncludePrior, selectedRewindTurn, setText]);
 
+  const stopOnly = online && agent.status === "working" && !text.trim() && !pictures.length;
   const stopBesideSend = online && agent.status === "working" && Boolean(text.trim() || pictures.length);
   const metrics = computeComposerBarMetrics(width, textScale, stopBesideSend);
+  const effectiveEffortText = effectiveCurrentThinking ? formatEffortLabel(effectiveCurrentThinking, true) : "思考";
+  const hasModelControl = !agent.isShell && (agent.source === "hc" || agent.source === "herdr");
+  const hasThinkingControl = hasModelControl && effectiveThinkingLevels.length > 0;
+  const rowFit = computeAgentComposerRowFit({
+    windowWidth: width,
+    textScale,
+    hasModelPill: hasModelControl,
+    hasThinkingPill: hasThinkingControl,
+    hasUsagePill: !agent.isShell,
+    stopBesideSend,
+    stopOnly,
+    thinkingLabelLength: effectiveEffortText.length,
+  });
   const screenH =
     Platform.OS === "android"
       ? Math.max(height, Dimensions.get("screen").height || height)
       : height;
   // On Android <=14 adjustResize, `height` already excludes the IME; avoid subtracting `keyboardHeight` twice.
-  const androidAlreadyResized =
-    Platform.OS === "android" && keyboardHeight > 0 && screenH - height >= keyboardHeight * 0.65;
+  const androidAlreadyResized = resolveAndroidAlreadyResized(Platform.OS, height, screenH, keyboardHeight);
   const popupMaxHeight = computePopupMaxHeight(height, androidAlreadyResized ? 0 : keyboardHeight);
   const padLeft = horizontalPad(metrics.outerMargin, insets.left);
   const padRight = horizontalPad(metrics.outerMargin, insets.right);
 
-  const telemetry = computeTurnTelemetry(liveSessionEvents, usageData, agent);
+  const telemetry = useMemo(
+    () => computeTurnTelemetry(liveSessionEvents, usageData, agent),
+    [liveSessionEvents, usageData, agent],
+  );
   const { usedPct, contextLimit, contextTokens, cacheHitPct, tps, ttftMs } = telemetry;
   const contextLabel = usedPct !== null ? `${Math.round(usedPct)}%` : contextTokens ? contextTokenLabel(contextTokens) : "CTX";
   const speed = tps === null ? "— tok/s" : formatOutputRate(tps);
   const usageModel = usageData?.model || effectiveCurrentModel;
   const usageCardNode = usageOpen ? (
-    <View
-      accessibilityLabel="用量与上下文"
-      style={{
-        marginLeft: padLeft,
-        marginRight: padRight,
-        marginBottom: space.xs,
-        padding: space.md,
-        borderRadius: radius.card,
-        backgroundColor: p.surface,
-        borderWidth: 1,
-        borderColor: p.divider,
-        maxHeight: usageCardMaxHeight(height, androidAlreadyResized ? 0 : keyboardHeight),
-        overflow: "hidden",
-        gap: space.sm,
-      }}
+    <Modal
+      visible
+      transparent
+      animationType="fade"
+      onRequestClose={dismissUsageSheet}
+      statusBarTranslucent
+      navigationBarTranslucent
     >
-      <View style={{ flexDirection: "row", alignItems: "center", gap: 6, marginVertical: -space.xs, marginRight: -space.sm }}>
-        <MaterialCommunityIcons name="gauge" size={16} color={p.accentText} />
-        <Text numberOfLines={1} style={{ fontFamily: fonts.bodyBold, fontSize: 13.5, color: p.ink, flex: 1, minWidth: 0 }}>
-          上下文窗口 · {usageData?.harness || agent.harness}
-        </Text>
-        <Pressable accessibilityRole="button" accessibilityLabel="刷新用量" disabled={usageLoading} accessibilityState={{ busy: usageLoading, disabled: usageLoading }} onPress={openUsageCard} style={usageActionStyle}>
-          {usageLoading ? <PocketSpinner size={16} /> : <MaterialCommunityIcons name="refresh" size={18} color={p.muted} />}
-        </Pressable>
-        <Pressable accessibilityRole="button" accessibilityLabel="关闭用量卡片" onPress={() => setUsageOpen(false)} style={usageActionStyle}>
-          <MaterialCommunityIcons name="close" size={18} color={p.muted} />
-        </Pressable>
-      </View>
-      <ScrollView nestedScrollEnabled keyboardShouldPersistTaps="always" contentContainerStyle={{ gap: space.sm }}>
-        {usageError ? <Text style={{ fontSize: 12, color: p.error }}>{usageError}</Text> : null}
-        {usageLoading && !usageData ? (
-          <View style={{ paddingVertical: 8, alignItems: "center" }}>
-            <PocketSpinner size={18} />
-          </View>
-        ) : usageData ? (() => {
-          const summary = usageQuotaSummary(
-            usageData.quotas, agent.harness, usageData.model ?? agent.model, DEFAULT_QUOTA_WARN_REMAINING_PCT,
-          );
-          const { groups: list } = summary;
-          const { active: current, alerts: quotaAlerts, hint } = selectUsageProvider(summary, quotaTab);
-          const primaryAlert = quotaAlerts[0] ?? null;
-          return (
-          <>
-            <View style={{ gap: 6 }}>
-              <View style={{ flexDirection: "row", justifyContent: "space-between", flexWrap: "wrap", gap: 6 }}>
-                <Text style={{ fontFamily: fonts.monoBold, fontSize: 12.5, color: p.ink }}>
-                  {usedPct !== null ? `${fmtPctClean(usedPct)} 已用` : "用量"}
-                </Text>
-                <Text style={{ fontFamily: fonts.mono, fontSize: 11.5, color: p.muted }}>
-                  {contextLimit ? `${contextTokenLabel(contextTokens)} / ${telemetry.contextLimitInferred ? "~" : ""}${contextTokenLabel(contextLimit)}` : contextTokens ? `${contextTokenLabel(contextTokens)} tok` : "暂无读数"}
-                </Text>
-              </View>
-              {usedPct !== null && (
-                <PocketProgress progress={usedPct / QUOTA_PCT_MAX} color={usedPct >= 85 ? p.error : usedPct >= 65 ? p.warn : p.primary} height={6} />
-              )}
-              <View style={{ flexDirection: "row", justifyContent: "space-between", alignItems: "center", flexWrap: "wrap", gap: 6 }}>
-                <Text style={{ fontFamily: fonts.monoBold, fontSize: 12, color: p.accentText }}>
-                  {telemetry.speedSource === "events" ? "生成" : "轮均"} {speed}
-                </Text>
-                {ttftMs !== null && <Text style={{ fontFamily: fonts.mono, fontSize: 11, color: p.muted }}>首响 {fmtLatencyClean(ttftMs)}</Text>}
-                {cacheHitPct !== null && (
-                  <View style={{ flexDirection: "row", alignItems: "center", flexWrap: "wrap", gap: 6, maxWidth: "100%",
-                    paddingHorizontal: space.sm, paddingVertical: 3, borderRadius: radius.pill,
-                    backgroundColor: p.surface2, borderWidth: 1, borderColor: p.divider }}>
-                    <MaterialCommunityIcons name="lightning-bolt" size={12} color={p.sky} />
-                    <Text style={{ fontFamily: fonts.mono, fontSize: 11, color: p.muted }}>缓存</Text>
-                    <PocketProgress progress={cacheHitPct / QUOTA_PCT_MAX} color={p.sky} height={5} style={{ width: 34 }} />
-                    <Text style={{ fontFamily: fonts.monoBold, fontSize: 11, color: p.ink }}>{fmtPctClean(cacheHitPct)}</Text>
-                  </View>
-                )}
-              </View>
+      <PocketKeyboardAvoidingView insideModal style={{ flex: 1, justifyContent: "flex-end" }}>
+        <Pressable
+          accessibilityRole="button"
+          accessibilityLabel="点击空白处关闭用量卡片"
+          onPress={dismissUsageSheet}
+          style={{ position: "absolute", top: 0, left: 0, right: 0, bottom: 0, backgroundColor: p.scrim }}
+        />
+        <Animated.View
+          collapsable={false}
+          accessibilityViewIsModal
+          accessibilityLabel="用量与上下文"
+          style={{
+            maxHeight: "86%",
+            borderTopLeftRadius: radius.xl,
+            borderTopRightRadius: radius.xl,
+            backgroundColor: p.page,
+            borderTopWidth: 1,
+            borderColor: p.divider,
+            overflow: "hidden",
+            transform: [{ translateY: usageSheetTranslateY }],
+          }}
+        >
+          <View collapsable={false} style={{ backgroundColor: "transparent" }} {...usageSheetPan.panHandlers}>
+            <View
+              collapsable={false}
+              accessibilityRole="adjustable"
+              accessibilityLabel="向下滑动关闭用量卡片"
+              style={{ alignItems: "center", justifyContent: "center", minHeight: 28, paddingTop: space.sm + 4, paddingBottom: space.xs + 2 }}
+            >
+              <View style={{ width: 42, height: 5, borderRadius: 3, backgroundColor: p.sheetHandle }} />
             </View>
-            {usageModel ? (
+            <View
+              style={{
+                flexDirection: "row",
+                alignItems: "center",
+                gap: 8,
+                paddingLeft: padLeft,
+                paddingRight: Math.max(space.xs, insets.right),
+                paddingBottom: space.xs,
+              }}
+            >
               <View
                 style={{
-                  flexDirection: "row",
+                  width: 30,
+                  height: 30,
+                  borderRadius: 15,
                   alignItems: "center",
-                  justifyContent: "space-between",
-                  gap: 8,
-                  paddingHorizontal: 10,
-                  paddingVertical: 7,
-                  borderRadius: radius.sm,
+                  justifyContent: "center",
                   backgroundColor: p.surface2,
                   borderWidth: 1,
                   borderColor: p.divider,
                 }}
               >
-                <Text style={{ fontSize: 11.5, color: p.muted }}>当前模型</Text>
-                <View style={{ flex: 1, minWidth: 0, flexDirection: "row", alignItems: "center", justifyContent: "flex-end", gap: 6 }}>
-                  <ModelBrandIcon model={usageModel} size={13} color={p.accentText} />
-                  <Text style={{ fontFamily: fonts.monoBold, fontSize: 11.5, color: p.ink, flexShrink: 1, textAlign: "right" }}>
-                    {usageModel.split("/").pop()}
-                  </Text>
-                </View>
+                <MaterialCommunityIcons name="gauge" size={16} color={p.ink} />
               </View>
-            ) : null}
-            {current ? (() => {
+              <Text numberOfLines={1} style={{ fontFamily: fonts.bodyBold, fontSize: 15, color: p.ink, flex: 1, minWidth: 0 }}>
+                上下文窗口 · {usageData?.harness || agent.harness}
+              </Text>
+              <Pressable
+                accessibilityRole="button"
+                accessibilityLabel="刷新用量"
+                disabled={usageLoading}
+                accessibilityState={{ busy: usageLoading, disabled: usageLoading }}
+                onPress={openUsageCard}
+                style={usageActionStyle}
+              >
+                {usageLoading ? <PocketSpinner size={16} /> : <MaterialCommunityIcons name="refresh" size={19} color={p.muted} />}
+              </Pressable>
+              <Pressable
+                accessibilityRole="button"
+                accessibilityLabel="关闭用量卡片"
+                onPress={dismissUsageSheet}
+                style={usageActionStyle}
+              >
+                <MaterialCommunityIcons name="close" size={19} color={p.muted} />
+              </Pressable>
+            </View>
+          </View>
+          <ScrollView
+            nestedScrollEnabled
+            keyboardShouldPersistTaps="always"
+            scrollEventThrottle={16}
+            onScroll={(e) => {
+              usageSheetScrollYRef.current = Math.max(0, e.nativeEvent.contentOffset.y);
+            }}
+            contentContainerStyle={{
+              paddingLeft: padLeft,
+              paddingRight: padRight,
+              paddingTop: space.xs,
+              paddingBottom: Math.max(space.xl, insets.bottom + space.md),
+              gap: space.md,
+            }}
+          >
+            {usageError ? <Text style={{ fontSize: 12.5, color: p.error }}>{usageError}</Text> : null}
+            {usageLoading && !usageData ? (
+              <View style={{ paddingVertical: space.lg, alignItems: "center" }}>
+                <PocketSpinner size={20} />
+              </View>
+            ) : usageData ? (() => {
+              const summary = usageQuotaSummary(
+                usageData.quotas, agent.harness, usageData.model ?? agent.model, DEFAULT_QUOTA_WARN_REMAINING_PCT,
+              );
+              const { groups: list } = summary;
+              const { active: current, alerts: quotaAlerts, hint } = selectUsageProvider(summary, quotaTab);
+              const primaryAlert = quotaAlerts[0] ?? null;
               return (
-                <View style={{ gap: 6, paddingTop: 6, borderTopWidth: 1, borderTopColor: p.divider }}>
-                  <View style={{ flexDirection: "row", flexWrap: "wrap", columnGap: space.sm }}>
-                    {list.map((g) => {
-                      const on = g === current;
-                      return (
-                        <Pressable key={g.providerKey} onPress={() => setQuotaTab(g.providerKey)}
-                          accessibilityRole="tab" accessibilityState={{ selected: on }}
-                          style={{ minHeight: MOBILE_ACTION_SIZE, minWidth: MOBILE_ACTION_SIZE, maxWidth: "100%", alignItems: "center", justifyContent: "center", borderBottomWidth: 2, borderBottomColor: on ? p.accentText : "transparent" }}>
-                          <Text style={{ fontSize: 12, fontFamily: fonts.bodyBold, color: on ? p.accentText : p.muted }}>{g.title}</Text>
-                        </Pressable>
-                      );
-                    })}
+              <>
+                {/* Section 1: Context Window Hero + Aligned 2-Column Metric Grid (Desktop Editorial Parity) */}
+                <View
+                  style={{
+                    padding: space.md,
+                    borderRadius: radius.card,
+                    backgroundColor: p.surface,
+                    borderWidth: 1,
+                    borderColor: p.divider,
+                    gap: space.md,
+                  }}
+                >
+                  <View style={{ gap: 7 }}>
+                    <View style={{ flexDirection: "row", alignItems: "baseline", justifyContent: "space-between", gap: space.sm }}>
+                      <Text style={{ fontFamily: fonts.monoBold, fontSize: 15, color: p.ink }}>
+                        {usedPct !== null ? `${fmtPctClean(usedPct)} 已用` : "上下文用量"}
+                      </Text>
+                      <Text style={{ fontFamily: fonts.mono, fontSize: 12, color: p.muted }}>
+                        {contextLimit
+                          ? `${contextTokenLabel(contextTokens)} / ${telemetry.contextLimitInferred ? "~" : ""}${contextTokenLabel(contextLimit)}`
+                          : contextTokens
+                            ? `${contextTokenLabel(contextTokens)} tok`
+                            : "暂无读数"}
+                      </Text>
+                    </View>
+                    {usedPct !== null ? (
+                      <PocketProgress
+                        progress={usedPct / QUOTA_PCT_MAX}
+                        color={resolveContextProgressColor(usedPct, p)}
+                        height={6}
+                      />
+                    ) : null}
                   </View>
-                  {primaryAlert ? (() => {
-                    const alertStyle = quotaAlertBannerStyle(primaryAlert.severity, p);
-                    return (
-                      <View
-                        accessibilityRole="alert"
-                        accessibilityLabel={`低额度预警：${primaryAlert.headline}`}
-                        style={{
-                          flexDirection: "row",
-                          alignItems: "center",
-                          gap: 6,
-                          paddingHorizontal: 10,
-                          paddingVertical: 7,
-                          borderRadius: radius.sm,
-                          backgroundColor: alertStyle.bg,
-                          borderWidth: 1,
-                          borderColor: alertStyle.border,
-                        }}
-                      >
-                        <MaterialCommunityIcons
-                          name="alert-outline"
-                          size={15}
-                          color={alertStyle.fg}
-                          style={{ flexShrink: 0 }}
-                        />
-                        <Text
-                          style={{
-                            flex: 1,
-                            minWidth: 0,
-                            fontFamily: fonts.bodyBold,
-                            fontSize: 11.5,
-                            lineHeight: 16,
-                            color: alertStyle.fg,
-                          }}
-                        >
-                          {hint}
+
+                  {/* Aligned 2-column metric tiles: Speed (left) & Cache Hit (right) — never wraps awkwardly */}
+                  <View style={{ flexDirection: "row", gap: space.sm }}>
+                    <View
+                      style={{
+                        flex: 1,
+                        minWidth: 0,
+                        paddingHorizontal: space.md,
+                        paddingVertical: space.sm + 2,
+                        borderRadius: radius.md,
+                        backgroundColor: p.surface2,
+                        borderWidth: 1,
+                        borderColor: p.divider,
+                        gap: 4,
+                      }}
+                    >
+                      <Text numberOfLines={1} style={{ fontSize: 11, fontFamily: fonts.bodySemi, color: p.muted }}>
+                        {telemetry.speedSource === "events" ? "生成速率" : "轮均速率"}
+                      </Text>
+                      <Text numberOfLines={1} style={{ fontFamily: fonts.monoBold, fontSize: 13.5, color: p.ink }}>
+                        {speed}
+                      </Text>
+                      {ttftMs !== null ? (
+                        <Text numberOfLines={1} style={{ fontFamily: fonts.mono, fontSize: 10.5, color: p.muted }}>
+                          首响 {fmtLatencyClean(ttftMs)}
+                        </Text>
+                      ) : null}
+                    </View>
+                    <View
+                      style={{
+                        flex: 1,
+                        minWidth: 0,
+                        paddingHorizontal: space.md,
+                        paddingVertical: space.sm + 2,
+                        borderRadius: radius.md,
+                        backgroundColor: p.surface2,
+                        borderWidth: 1,
+                        borderColor: p.divider,
+                        justifyContent: "space-between",
+                        gap: 6,
+                      }}
+                    >
+                      <View style={{ flexDirection: "row", alignItems: "center", justifyContent: "space-between", gap: 4 }}>
+                        <View style={{ flexDirection: "row", alignItems: "center", gap: 4, minWidth: 0 }}>
+                          <MaterialCommunityIcons name="lightning-bolt" size={12} color={p.muted} />
+                          <Text numberOfLines={1} style={{ fontSize: 11, fontFamily: fonts.bodySemi, color: p.muted }}>
+                            缓存命中
+                          </Text>
+                        </View>
+                        <Text numberOfLines={1} style={{ fontFamily: fonts.monoBold, fontSize: 13, color: p.ink }}>
+                          {cacheHitPct !== null ? fmtPctClean(cacheHitPct) : "—"}
                         </Text>
                       </View>
-                    );
-                  })() : null}
-                  {current.bars.map((b, bi) => {
-                    const paceStyle = b.pace ? quotaPaceToneStyle(b.pace.status, p) : null;
-                    return (
-                      <View key={bi} style={{ gap: 3 }}>
-                        <View style={{ flexDirection: "row", alignItems: "center", justifyContent: "space-between", flexWrap: "wrap", gap: 4 }}>
-                          <Text style={{ minWidth: 0, flexShrink: 1, fontSize: 11, color: p.muted }}>
-                            {b.windowLabel}
+                      <PocketProgress
+                        progress={cacheHitPct !== null ? cacheHitPct / QUOTA_PCT_MAX : 0}
+                        color={p.ink}
+                        height={4}
+                      />
+                    </View>
+                  </View>
+
+                  {usageModel ? (
+                    <View
+                      style={{
+                        flexDirection: "row",
+                        alignItems: "center",
+                        justifyContent: "space-between",
+                        gap: space.sm,
+                        paddingTop: space.xs,
+                        borderTopWidth: 1,
+                        borderTopColor: p.divider,
+                      }}
+                    >
+                      <Text style={{ fontSize: 12, color: p.muted }}>当前模型</Text>
+                      <View style={{ flex: 1, minWidth: 0, flexDirection: "row", alignItems: "center", justifyContent: "flex-end", gap: 6 }}>
+                        <ModelBrandIcon model={usageModel} size={13} color={p.ink} />
+                        <Text numberOfLines={1} ellipsizeMode="middle" style={{ fontFamily: fonts.monoBold, fontSize: 12, color: p.ink, flexShrink: 1 }}>
+                          {usageModel.split("/").pop()}
+                        </Text>
+                      </View>
+                    </View>
+                  ) : null}
+                </View>
+
+                {/* Section 2: Multi-Provider Quotas (Monochrome Editorial Tabs & Bars) */}
+                {current ? (
+                  <View
+                    style={{
+                      padding: space.md,
+                      borderRadius: radius.card,
+                      backgroundColor: p.surface,
+                      borderWidth: 1,
+                      borderColor: p.divider,
+                      gap: space.md,
+                    }}
+                  >
+                    <View
+                      style={{
+                        flexDirection: "row",
+                        flexWrap: "wrap",
+                        gap: 4,
+                        padding: 3,
+                        borderRadius: radius.md,
+                        backgroundColor: p.surface2,
+                        borderWidth: 1,
+                        borderColor: p.divider,
+                      }}
+                    >
+                      {list.map((g) => {
+                        const on = g === current;
+                        return (
+                          <Pressable
+                            key={g.providerKey}
+                            onPress={() => setQuotaTab(g.providerKey)}
+                            accessibilityRole="tab"
+                            accessibilityState={{ selected: on }}
+                            style={{
+                              flexGrow: 1,
+                              minHeight: 34,
+                              paddingHorizontal: 10,
+                              borderRadius: radius.sm,
+                              alignItems: "center",
+                              justifyContent: "center",
+                              backgroundColor: on ? p.surface : "transparent",
+                              borderWidth: on ? 1 : 0,
+                              borderColor: on ? p.divider : "transparent",
+                            }}
+                          >
+                            <Text numberOfLines={1} style={{ fontSize: 12, fontFamily: on ? fonts.bodyBold : fonts.bodySemi, color: on ? p.ink : p.muted }}>
+                              {g.title}
+                            </Text>
+                          </Pressable>
+                        );
+                      })}
+                    </View>
+
+                    {primaryAlert ? (() => {
+                      const alertStyle = quotaAlertBannerStyle(primaryAlert.severity, p);
+                      return (
+                        <View
+                          accessibilityRole="alert"
+                          accessibilityLabel={`低额度预警：${primaryAlert.headline}`}
+                          style={{
+                            flexDirection: "row",
+                            alignItems: "center",
+                            gap: 6,
+                            paddingHorizontal: 10,
+                            paddingVertical: 8,
+                            borderRadius: radius.sm,
+                            backgroundColor: alertStyle.bg,
+                            borderWidth: 1,
+                            borderColor: alertStyle.border,
+                          }}
+                        >
+                          <MaterialCommunityIcons
+                            name="alert-outline"
+                            size={15}
+                            color={alertStyle.fg}
+                            style={{ flexShrink: 0 }}
+                          />
+                          <Text
+                            style={{
+                              flex: 1,
+                              minWidth: 0,
+                              fontFamily: fonts.bodyBold,
+                              fontSize: 11.5,
+                              lineHeight: 16,
+                              color: alertStyle.fg,
+                            }}
+                          >
+                            {hint}
                           </Text>
-                          <Text style={{ fontFamily: fonts.monoBold, fontSize: 12, color: p.ink }}>剩 {fmtPctClean(b.remainPct)}</Text>
                         </View>
-                        <PocketProgress
-                          progress={b.remainPct / QUOTA_PCT_MAX}
-                          color={b.remainPct < QUOTA_HEALTH_WARN_MIN_PCT ? p.error : b.remainPct < QUOTA_HEALTH_OK_MIN_PCT ? p.warn : p.sky}
-                          height={5}
-                        />
-                        {!!b.resetText && (
-                          <Text style={{ textAlign: "right", fontFamily: fonts.mono, fontSize: 11, color: p.muted }}>{quotaResetLabel(b.resetText)}</Text>
-                        )}
-                        {b.pace && paceStyle && (showUsageDetails || b.pace.status === "fast" || b.pace.status === "exhausted") ? (
+                      );
+                    })() : null}
+
+                    <View style={{ gap: space.md }}>
+                      {current.bars.map((b, bi) => {
+                        const paceStyle = b.pace ? quotaPaceToneStyle(b.pace.status, p) : null;
+                        const showPace = Boolean(b.pace && paceStyle && (showUsageDetails || b.pace.status === "fast" || b.pace.status === "exhausted"));
+                        return (
+                          <View key={bi} style={{ gap: 6 }}>
+                            <View style={{ flexDirection: "row", alignItems: "center", justifyContent: "space-between", gap: space.sm }}>
+                              <Text numberOfLines={1} style={{ minWidth: 0, flexShrink: 1, fontSize: 12, fontFamily: fonts.bodySemi, color: p.muted }}>
+                                {b.windowLabel}
+                              </Text>
+                              <Text style={{ fontFamily: fonts.monoBold, fontSize: 12.5, color: p.ink }}>
+                                剩 {fmtPctClean(b.remainPct)}
+                              </Text>
+                            </View>
+                            <PocketProgress
+                              progress={b.remainPct / QUOTA_PCT_MAX}
+                              color={resolveQuotaProgressColor(b.remainPct, p)}
+                              height={5}
+                            />
+                            {(showPace || b.resetText) ? (
+                              <View
+                                style={{
+                                  flexDirection: "row",
+                                  alignItems: "center",
+                                  justifyContent: "space-between",
+                                  flexWrap: "wrap",
+                                  gap: 6,
+                                }}
+                              >
+                                <View style={{ flexDirection: "row", alignItems: "center", flexWrap: "wrap", gap: 6, flexShrink: 1, minWidth: 0 }}>
+                                  {showPace && b.pace && paceStyle ? (
+                                    <View
+                                      style={{
+                                        paddingHorizontal: 7,
+                                        paddingVertical: 2,
+                                        borderRadius: radius.pill,
+                                        backgroundColor: paceStyle.bg,
+                                      }}
+                                    >
+                                      <Text
+                                        numberOfLines={1}
+                                        style={{
+                                          fontFamily: fonts.monoBold,
+                                          fontSize: 10.5,
+                                          color: paceStyle.fg,
+                                        }}
+                                      >
+                                        {b.pace.label}
+                                      </Text>
+                                    </View>
+                                  ) : null}
+                                  {showPace && b.pace?.projectedExhaustText && b.pace.projectedExhaustText !== primaryAlert?.pace?.projectedExhaustText ? (
+                                    <Text
+                                      numberOfLines={1}
+                                      style={{
+                                        flexShrink: 1,
+                                        minWidth: 0,
+                                        fontFamily: fonts.mono,
+                                        fontSize: 10.5,
+                                        color: p.warn,
+                                      }}
+                                    >
+                                      {b.pace.projectedExhaustText}
+                                    </Text>
+                                  ) : null}
+                                </View>
+                                {!!b.resetText ? (
+                                  <Text style={{ fontFamily: fonts.mono, fontSize: 11, color: p.muted, marginLeft: "auto" }}>
+                                    {quotaResetLabel(b.resetText)}
+                                  </Text>
+                                ) : null}
+                              </View>
+                            ) : null}
+                          </View>
+                        );
+                      })}
+                    </View>
+                  </View>
+                ) : null}
+
+                {/* Section 3: Session Cost & Token Breakdown */}
+                <View
+                  style={{
+                    padding: space.md,
+                    borderRadius: radius.card,
+                    backgroundColor: p.surface,
+                    borderWidth: 1,
+                    borderColor: p.divider,
+                    gap: space.sm,
+                  }}
+                >
+                  {usageData.session ? (() => {
+                    const s = usageData.session;
+                    const t = sessionTotals(s);
+                    const cost = (value: number, unpriced: number, steps: number) =>
+                      value === 0 && steps > 0 && unpriced >= steps ? "未计价" : money(value) ?? "$0.00";
+                    return (
+                      <>
+                        <Pressable
+                          accessibilityRole="button"
+                          accessibilityState={{ expanded: showUsageDetails }}
+                          onPress={() => setShowUsageDetails((open) => !open)}
+                          style={{ flexDirection: "row", alignItems: "center", justifyContent: "space-between", gap: 8, minHeight: 34 }}
+                        >
+                          <View style={{ flexDirection: "row", alignItems: "baseline", flexWrap: "wrap", gap: 8, flex: 1, minWidth: 0 }}>
+                            {t.costScope === "both" ? (
+                              <Text style={{ fontFamily: fonts.monoBold, fontSize: 12.5, color: p.ink }}>
+                                今日 {cost(t.todayCost, s.todayUnpricedSteps ?? s.unpricedSteps, t.todaySteps)}
+                              </Text>
+                            ) : null}
+                            <Text style={{ fontFamily: fonts.monoBold, fontSize: 12.5, color: p.ink }}>
+                              {t.costScope === "same" ? "今日与会话" : "会话"} {cost(t.cost, t.unpriced, t.steps)}
+                            </Text>
+                            <Text style={{ fontFamily: fonts.mono, fontSize: 11.5, color: p.muted }}>
+                              {compactNum(t.input + t.output)} tok
+                            </Text>
+                          </View>
                           <View
                             style={{
                               flexDirection: "row",
                               alignItems: "center",
-                              justifyContent: "flex-end",
-                              flexWrap: "wrap",
-                              gap: 6,
+                              gap: 2,
+                              paddingHorizontal: 8,
+                              paddingVertical: 4,
+                              borderRadius: radius.pill,
+                              backgroundColor: p.surface2,
+                              borderWidth: 1,
+                              borderColor: p.divider,
                             }}
                           >
-                            <View
-                              style={{
-                                paddingHorizontal: 6,
-                                paddingVertical: 1.5,
-                                borderRadius: radius.pill,
-                                backgroundColor: paceStyle.bg,
-                              }}
-                            >
-                              <Text
-                                numberOfLines={1}
-                                style={{
-                                  fontFamily: fonts.monoBold,
-                                  fontSize: 10,
-                                  color: paceStyle.fg,
-                                }}
-                              >
-                                {b.pace.label}
-                              </Text>
-                            </View>
-                            {b.pace.projectedExhaustText && b.pace.projectedExhaustText !== primaryAlert?.pace?.projectedExhaustText ? (
-                              <Text
-                                numberOfLines={1}
-                                style={{
-                                  flexShrink: 1,
-                                  minWidth: 0,
-                                  fontFamily: fonts.mono,
-                                  fontSize: 10,
-                                  color: p.warn,
-                                }}
-                              >
-                                {b.pace.projectedExhaustText}
-                              </Text>
-                            ) : null}
+                            <Text style={{ fontSize: 11, fontFamily: fonts.bodySemi, color: p.ink }}>
+                              {showUsageDetails ? "收起" : "明细"}
+                            </Text>
+                            <MaterialCommunityIcons
+                              name={showUsageDetails ? "chevron-up" : "chevron-down"}
+                              size={13}
+                              color={p.muted}
+                            />
+                          </View>
+                        </Pressable>
+                        {showUsageDetails ? (
+                          <View style={{ gap: 4, paddingTop: space.xs, borderTopWidth: 1, borderTopColor: p.divider }}>
+                            <Text style={{ fontFamily: fonts.mono, fontSize: 11.5, color: p.muted }}>
+                              {`${s.turns} 轮 · ${t.steps} 步${t.costScope === "both" ? ` · 今日 ${t.todaySteps} 步` : ""}${s.subagentCount ? ` · 含 ${s.subagentCount} 个子 Agent` : ""}`}
+                            </Text>
+                            <Text style={{ fontFamily: fonts.mono, fontSize: 11.5, color: p.muted }}>
+                              {`入 ${compactNum(t.input)} · 出 ${compactNum(t.output)}${t.cache ? ` · 缓存 ${compactNum(t.cache)}` : ""}`}
+                            </Text>
                           </View>
                         ) : null}
-                      </View>
+                      </>
                     );
-                  })}
-                </View>
-              );
-            })() : null}
-            {usageData.session ? (() => {
-              const s = usageData.session;
-              const t = sessionTotals(s);
-              const cost = (value: number, unpriced: number, steps: number) =>
-                value === 0 && steps > 0 && unpriced >= steps ? "未计价" : money(value) ?? "$0.00";
-              return (
-                <>
-                  <Pressable accessibilityRole="button" accessibilityState={{ expanded: showUsageDetails }}
-                    onPress={() => setShowUsageDetails((open) => !open)}
-                    style={{ flexDirection: "row", flexWrap: "wrap", alignItems: "center", justifyContent: "space-between", gap: 6, minHeight: MOBILE_ACTION_SIZE, paddingVertical: 8, borderTopWidth: 1, borderTopColor: p.divider }}>
-                    {t.costScope === "both" && <Text style={{ fontFamily: fonts.monoBold, fontSize: 11.5, color: p.ink }}>今日 {cost(t.todayCost, s.todayUnpricedSteps ?? s.unpricedSteps, t.todaySteps)}</Text>}
-                    <Text style={{ fontFamily: fonts.monoBold, fontSize: 11.5, color: p.ink }}>{t.costScope === "same" ? "今日与会话" : "会话"} {cost(t.cost, t.unpriced, t.steps)}</Text>
-                    <Text style={{ fontFamily: fonts.mono, fontSize: 11, color: p.muted }}>{compactNum(t.input + t.output)} tok</Text>
-                    <Text style={{ fontSize: 11, color: p.accentText }}>{showUsageDetails ? "收起" : "明细"}</Text>
-                  </Pressable>
-                  {showUsageDetails && (
-                    <View style={{ gap: 4 }}>
-                      <Text style={{ fontFamily: fonts.mono, fontSize: 11, color: p.muted }}>
-                        {`${s.turns} 轮 · ${t.steps} 步${t.costScope === "both" ? ` · 今日 ${t.todaySteps} 步` : ""}${s.subagentCount ? ` · 含 ${s.subagentCount} 个子 Agent` : ""}`}
+                  })() : (
+                    <Text style={{ fontSize: 12, color: p.faint }}>暂无会话统计</Text>
+                  )}
+                  {(showUsageDetails || !usageData.session) && usageData.models.slice(0, 4).map((m) => (
+                    <View key={m.model} style={{ flexDirection: "row", alignItems: "center", gap: 8, paddingTop: 2 }}>
+                      <ModelBrandIcon model={m.model} size={13} color={p.muted} />
+                      <Text numberOfLines={1} style={{ flex: 1, minWidth: 0, fontFamily: fonts.mono, fontSize: 11.5, color: p.ink }}>
+                        {m.model}
                       </Text>
-                      <Text style={{ fontFamily: fonts.mono, fontSize: 11, color: p.muted }}>
-                        {`入 ${compactNum(t.input)} · 出 ${compactNum(t.output)}${t.cache ? ` · 缓存 ${compactNum(t.cache)}` : ""}`}
+                      <Text style={{ fontFamily: fonts.mono, fontSize: 11, color: p.muted }}>{m.steps} 步</Text>
+                      <Text style={{ fontFamily: fonts.monoBold, fontSize: 11.5, color: p.ink }}>
+                        {m.steps > 0 && m.unpricedSteps >= m.steps && m.costUsd === 0 ? "未计价" : money(m.costUsd) ?? "$0.00"}
                       </Text>
                     </View>
-                  )}
-                </>
+                  ))}
+                </View>
+              </>
               );
-            })() : <Text style={{ fontSize: 12, color: p.faint }}>暂无会话统计</Text>}
-            {(showUsageDetails || !usageData.session) && usageData.models.slice(0, 4).map((m) => (
-              <View key={m.model} style={{ flexDirection: "row", alignItems: "center", gap: 8 }}>
-                <ModelBrandIcon model={m.model} size={13} color={p.muted} />
-                <Text numberOfLines={1} style={{ flex: 1, minWidth: 0, fontFamily: fonts.mono, fontSize: 11.5, color: p.ink }}>{m.model}</Text>
-                <Text style={{ fontFamily: fonts.mono, fontSize: 11, color: p.muted }}>{m.steps} 步</Text>
-                <Text style={{ fontFamily: fonts.monoBold, fontSize: 11.5, color: p.accentText }}>
-                  {m.steps > 0 && m.unpricedSteps >= m.steps && m.costUsd === 0 ? "未计价" : money(m.costUsd) ?? "$0.00"}
-                </Text>
-              </View>
-            ))}
-          </>
-          );
-        })() : null}
-      </ScrollView>
-    </View>
+            })() : null}
+          </ScrollView>
+        </Animated.View>
+      </PocketKeyboardAvoidingView>
+    </Modal>
   ) : null;
 
   return (
@@ -3612,7 +3915,6 @@ export function Composer({
           marginRight={padRight}
         />
       ) : null}
-      {mode === "terminal" ? usageCardNode : null}
       {showKeys ? (
       <View style={{ flexDirection: "row", alignItems: "center" }}>
       <ScrollView horizontal style={{ flex: 1 }} showsHorizontalScrollIndicator={false} contentContainerStyle={{ gap: space.sm, paddingLeft: padLeft, paddingRight: space.xs, paddingVertical: space.xs }} keyboardShouldPersistTaps="always">
@@ -4180,7 +4482,6 @@ export function Composer({
           </View>
         );
       })() : null}
-      {mode === "chat" ? usageCardNode : null}
       {mode === "chat" && slashQuery !== null && slashMatches.length > 0 && slashDismissedFor !== text ? (
         <View
           accessibilityLabel="斜杠命令推荐"
@@ -5166,13 +5467,15 @@ export function Composer({
                 </Pressable>
               )}
             </View>
-            <PocketActionSheet
-              visible={v3PlusOpen}
-              onDismiss={() => setV3PlusOpen(false)}
-              title="输入工具"
-              sub="图片、快捷按键、模型与用量"
-              actions={v3PlusActions}
-            />
+            {v3PlusOpen ? (
+              <PocketActionSheet
+                visible
+                onDismiss={() => setV3PlusOpen(false)}
+                title="输入工具"
+                sub="图片、快捷按键、模型与用量"
+                actions={v3PlusActions}
+              />
+            ) : null}
           </>
         );
       })() : (
@@ -5222,27 +5525,29 @@ export function Composer({
           accessibilityLabel="发送给 agent 的内容"
         />
         {mode === "chat" ? (
-          <View style={{ flexDirection: "row", alignItems: "center", gap: metrics.itemGap }}>
+          <View style={{ flexDirection: "row", alignItems: "center", gap: rowFit.gap }}>
             {/* Fixed left action icons: keyboard + image attachment */}
-            <View style={{ flexShrink: 0, flexDirection: "row", alignItems: "center", gap: metrics.itemGap }}>
+            <View style={{ flexShrink: 0, flexDirection: "row", alignItems: "center", gap: rowFit.gap }}>
               <IconTile
                 icon={extra ? "keyboardDown" : "keyboard"}
-                size={metrics.iconBtnSize}
+                size={rowFit.iconSize}
                 active={extra}
                 onPress={() => setExtra((v) => !v)}
                 a11y={extra ? "收起快捷按键" : "显示回车、Esc、方向键等快捷按键"}
               />
-              <IconTile icon="image" size={metrics.iconBtnSize} disabled={!online || picking} onPress={attach} a11y="添加图片，和消息一起发给它" />
+              <IconTile icon="image" size={rowFit.iconSize} disabled={!online || picking} onPress={attach} a11y="添加图片，和消息一起发给它" />
             </View>
-            {/* Scrollable middle metadata strip: model + thinking + usage/cache pills never collide or crush */}
-            <ScrollView
-              horizontal
-              showsHorizontalScrollIndicator={false}
-              keyboardShouldPersistTaps="always"
-              style={{ flex: 1, minWidth: 0, overflow: "hidden" }}
-              contentContainerStyle={{ flexDirection: "row", alignItems: "center", gap: metrics.itemGap, paddingRight: 2 }}
+            {/* Strictly budgeted middle metadata strip: ZERO horizontal clipping behind Send across 320-430dp+ */}
+            <View
+              style={{
+                flex: 1,
+                minWidth: 0,
+                flexDirection: "row",
+                alignItems: "center",
+                gap: rowFit.gap,
+              }}
             >
-              {!agent.isShell && (agent.source === "hc" || agent.source === "herdr") ? (
+              {hasModelControl ? (
                 <>
                   <Pressable
                     disabled={!online}
@@ -5250,34 +5555,35 @@ export function Composer({
                     accessibilityRole="button"
                     accessibilityLabel={effectiveCurrentModel ? `当前模型 ${effectiveCurrentModel}，点击切换` : "切换模型"}
                     style={({ pressed }) => ({
-                      flexShrink: 0,
-                      minWidth: metrics.modelMinW,
-                      maxWidth: metrics.modelMaxW,
-                      height: metrics.pillHeight,
+                      flexShrink: 1,
+                      flexGrow: 1,
+                      minWidth: rowFit.modelMinWidth,
+                      maxWidth: rowFit.modelMaxWidth,
+                      height: rowFit.pillHeight,
                       overflow: "hidden",
-                      paddingHorizontal: metrics.pillPadX,
-                      borderRadius: Math.round(metrics.pillHeight / 2),
+                      paddingHorizontal: rowFit.pillPadX,
+                      borderRadius: Math.round(rowFit.pillHeight / 2),
                       flexDirection: "row",
                       alignItems: "center",
                       gap: 4,
-                      backgroundColor: pressed ? p.surface3 : modelOpen === "model" ? p.accentContainer : p.surface2,
+                      backgroundColor: pressed ? p.surface3 : modelOpen === "model" ? p.surface3 : p.surface2,
                       borderWidth: 1,
-                      borderColor: modelOpen === "model" ? p.primary : p.divider,
+                      borderColor: modelOpen === "model" ? p.ink : p.divider,
                       opacity: online ? 1 : 0.45,
                     })}
                   >
-                    {metrics.showModelIcon ? (
-                      <ModelBrandIcon model={effectiveCurrentModel} size={14} color={p.accentText} />
+                    {rowFit.showModelIcon ? (
+                      <ModelBrandIcon model={effectiveCurrentModel} size={14} color={p.ink} />
                     ) : null}
                     <Text
                       numberOfLines={1}
                       ellipsizeMode="middle"
                       style={{
-                        flexShrink: 1,
+                        flex: 1,
                         minWidth: 0,
                         fontFamily: fonts.mono,
-                        fontSize: metrics.showModelIcon ? 12 : 11.5,
-                        color: modelOpen === "model" ? p.accentText : p.ink,
+                        fontSize: rowFit.showModelIcon ? 12 : 11.5,
+                        color: p.ink,
                       }}
                     >
                       {effectiveCurrentModel ? effectiveCurrentModel.split("/").pop() : "模型"}
@@ -5285,11 +5591,11 @@ export function Composer({
                     <MaterialCommunityIcons
                       name={modelOpen === "model" ? "chevron-up" : "chevron-down"}
                       size={13}
-                      color={modelOpen === "model" ? p.accentText : p.muted}
+                      color={modelOpen === "model" ? p.ink : p.muted}
                       style={{ flexShrink: 0 }}
                     />
                   </Pressable>
-                  {effectiveThinkingLevels.length > 0 ? (
+                  {hasThinkingControl ? (
                     <Pressable
                       disabled={!online}
                       onPress={() => (modelOpen === "thinking" ? setModelOpen(false) : openModelPicker("thinking"))}
@@ -5297,94 +5603,86 @@ export function Composer({
                       accessibilityLabel="切换思考等级"
                       style={({ pressed }) => ({
                         flexShrink: 0,
-                        minWidth: metrics.thinkingMinW,
-                        maxWidth: metrics.thinkingMaxW,
-                        height: metrics.pillHeight,
-                        overflow: "hidden",
-                        paddingHorizontal: metrics.pillPadX,
-                        borderRadius: Math.round(metrics.pillHeight / 2),
+                        height: rowFit.pillHeight,
+                        paddingHorizontal: rowFit.pillPadX,
+                        borderRadius: Math.round(rowFit.pillHeight / 2),
                         flexDirection: "row",
                         alignItems: "center",
                         gap: 4,
-                        backgroundColor: pressed ? p.surface3 : modelOpen === "thinking" ? p.accentContainer : p.surface2,
+                        backgroundColor: pressed ? p.surface3 : modelOpen === "thinking" ? p.surface3 : p.surface2,
                         borderWidth: 1,
-                        borderColor: modelOpen === "thinking" ? p.primary : p.divider,
+                        borderColor: modelOpen === "thinking" ? p.ink : p.divider,
                         opacity: online ? 1 : 0.45,
                       })}
                     >
-                      <MaterialCommunityIcons name="brain" size={14} color={p.accentText} style={{ flexShrink: 0 }} />
+                      <MaterialCommunityIcons name="brain" size={13} color={modelOpen === "thinking" ? p.ink : p.muted} style={{ flexShrink: 0 }} />
                       <Text
                         numberOfLines={1}
                         style={{
-                          flexShrink: 1,
-                          minWidth: 0,
                           fontFamily: fonts.bodySemi,
                           fontSize: 11.5,
-                          color: modelOpen === "thinking" ? p.accentText : p.ink,
+                          color: p.ink,
                         }}
                       >
-                        {effectiveCurrentThinking ? formatEffortLabel(effectiveCurrentThinking, true) : "思考"}
+                        {effectiveEffortText}
                       </Text>
                     </Pressable>
                   ) : null}
                 </>
               ) : null}
-              {!agent.isShell ? (() => {
-                const cacheHit = cacheHitPct !== null ? Math.round(cacheHitPct) : null;
-                return (
-                  <Pressable
-                    accessibilityRole="button"
-                    accessibilityLabel="查看上下文窗口与用量"
-                    onPress={() => {
-                      if (usageOpen) setUsageOpen(false);
-                      else openUsageCard();
-                    }}
-                    style={({ pressed }) => ({
-                      flexShrink: 0,
-                      height: metrics.pillHeight,
-                      paddingHorizontal: metrics.pillPadX,
-                      borderRadius: Math.round(metrics.pillHeight / 2),
-                      flexDirection: "row",
-                      alignItems: "center",
-                      justifyContent: "center",
-                      gap: 5,
-                      backgroundColor: pressed ? p.surface3 : usageOpen ? p.accentContainer : p.surface2,
-                      borderWidth: 1,
-                      borderColor: usageOpen ? p.primary : p.divider,
-                    })}
-                  >
-                    <Text style={{ fontFamily: fonts.monoBold, fontSize: 11, color: usageOpen ? p.accentText : p.muted }}>
-                      {contextLabel}
-                    </Text>
-                    {tps !== null ? (
-                      <Text style={{ fontFamily: fonts.mono, fontSize: 10.5, color: p.accentText }}>{speed}</Text>
-                    ) : cacheHit !== null ? (
-                      <>
-                        <View style={{ width: 1, height: 10, backgroundColor: p.divider }} />
-                        <View style={{ flexDirection: "row", alignItems: "center", gap: 2 }}>
-                          <MaterialCommunityIcons name="lightning-bolt" size={11} color={usageOpen ? p.accentText : p.sky} />
-                          <Text style={{ fontFamily: fonts.mono, fontSize: 10.5, color: usageOpen ? p.accentText : p.muted }}>
-                            {`${cacheHit}%`}
-                          </Text>
-                        </View>
-                      </>
-                    ) : null}
-                  </Pressable>
-                );
-              })() : null}
-            </ScrollView>
+              {!agent.isShell ? (
+                <Pressable
+                  accessibilityRole="button"
+                  accessibilityLabel="查看上下文窗口与用量"
+                  onPress={() => {
+                    if (usageOpen) setUsageOpen(false);
+                    else openUsageCard();
+                  }}
+                  style={({ pressed }) => ({
+                    flexShrink: 0,
+                    height: rowFit.pillHeight,
+                    ...(rowFit.usageMode === "icon"
+                      ? { width: rowFit.pillHeight, paddingHorizontal: 0 }
+                      : { paddingHorizontal: rowFit.pillPadX }),
+                    borderRadius: Math.round(rowFit.pillHeight / 2),
+                    flexDirection: "row",
+                    alignItems: "center",
+                    justifyContent: "center",
+                    gap: 4,
+                    backgroundColor: pressed ? p.surface3 : usageOpen ? p.surface3 : p.surface2,
+                    borderWidth: 1,
+                    borderColor: usageOpen ? p.ink : p.divider,
+                  })}
+                >
+                  {rowFit.usageMode === "icon" ? (
+                    <MaterialCommunityIcons name="gauge" size={15} color={usageOpen ? p.ink : p.muted} />
+                  ) : (
+                    <>
+                      <Text numberOfLines={1} style={{ fontFamily: fonts.monoBold, fontSize: 11, color: usageOpen ? p.ink : p.muted }}>
+                        {contextLabel}
+                      </Text>
+                      {rowFit.usageMode === "full" && tps !== null ? (
+                        <Text numberOfLines={1} style={{ fontFamily: fonts.mono, fontSize: 10.5, color: p.muted }}>
+                          {speed}
+                        </Text>
+                      ) : null}
+                    </>
+                  )}
+                </Pressable>
+              ) : null}
+            </View>
             {/* Fixed right primary action: Stop / Send */}
-            <View style={{ flexShrink: 0, flexDirection: "row", alignItems: "center", gap: 6 }}>
-              {online && agent.status === "working" && !text.trim() && !pictures.length ? (
+            <View style={{ flexShrink: 0, flexDirection: "row", alignItems: "center", gap: 5 }}>
+              {stopOnly ? (
                 <Pressable
                   accessibilityRole="button"
                   accessibilityLabel="中断当前运行"
                   disabled={stopping}
                   onPress={stopAgent}
                   style={({ pressed }) => ({
-                    width: metrics.actionHeight,
-                    height: metrics.actionHeight,
-                    borderRadius: Math.round(metrics.actionHeight / 2),
+                    width: rowFit.actionHeight,
+                    height: rowFit.actionHeight,
+                    borderRadius: Math.round(rowFit.actionHeight / 2),
                     alignItems: "center",
                     justifyContent: "center",
                     backgroundColor: pressed ? p.primaryPressed : p.primary,
@@ -5395,28 +5693,30 @@ export function Composer({
                 </Pressable>
               ) : (
                 <>
-                  {online && agent.status === "working" ? (
+                  {stopBesideSend ? (
                     <Pressable
                       accessibilityRole="button"
                       accessibilityLabel="中断当前运行"
                       disabled={stopping}
                       onPress={stopAgent}
                       style={({ pressed }) => ({
-                        width: Math.max(30, metrics.actionHeight - 4),
-                        height: Math.max(30, metrics.actionHeight - 4),
-                        borderRadius: Math.round(Math.max(30, metrics.actionHeight - 4) / 2),
+                        width: rowFit.stopWidth,
+                        height: rowFit.stopWidth,
+                        borderRadius: Math.round(rowFit.stopWidth / 2),
                         alignItems: "center",
                         justifyContent: "center",
-                        backgroundColor: pressed ? p.surface3 : p.accentContainer,
+                        backgroundColor: pressed ? p.surface3 : p.surface2,
+                        borderWidth: 1,
+                        borderColor: p.divider,
                         opacity: stopping ? 0.55 : 1,
                       })}
                     >
-                      <View style={{ width: 9, height: 9, borderRadius: 2, backgroundColor: p.accentText }} />
+                      <View style={{ width: 9, height: 9, borderRadius: 2, backgroundColor: p.ink }} />
                     </Pressable>
                   ) : null}
                   <SendPill
-                    width={metrics.sendWidth}
-                    height={metrics.actionHeight}
+                    width={rowFit.sendWidth}
+                    height={rowFit.actionHeight}
                     disabled={
                       !online ||
                       (isBtwDraft
@@ -5437,14 +5737,16 @@ export function Composer({
             </View>
           </View>
         ) : (
-          <SendPill width={metrics.sendWidth} height={metrics.actionHeight} disabled={!text.trim() || !online} onPress={send} />
+          <SendPill width={rowFit.sendWidth} height={rowFit.actionHeight} disabled={!text.trim() || !online} onPress={send} />
         )}
       </View>
       )
       ) : null}
-      <KeyLayoutDialog visible={tuning} onDismiss={() => setTuning(false)} />
+      {usageCardNode}
+      {tuning ? <KeyLayoutDialog visible onDismiss={() => setTuning(false)} /> : null}
+      {resumeOpen ? (
       <PocketSheet
-        visible={resumeOpen}
+        visible
         onDismiss={() => {
           if (!resumeBusyId) setResumeOpen(false);
         }}
@@ -5530,8 +5832,10 @@ export function Composer({
           )}
         </View>
       </PocketSheet>
+      ) : null}
+      {rewindOpen ? (
       <PocketSheet
-        visible={rewindOpen}
+        visible
         onDismiss={() => {
           if (!rewindBusy) setRewindOpen(false);
         }}
@@ -5657,13 +5961,16 @@ export function Composer({
           )}
         </View>
       </PocketSheet>
-      <MobileLightboxModal
-        visible={previewGallery !== null}
-        items={previewGallery?.items ?? []}
-        index={previewGallery?.index ?? 0}
-        onIndexChange={(next) => setPreviewGallery((prev) => (prev ? { ...prev, index: next } : prev))}
-        onClose={() => setPreviewGallery(null)}
-      />
+      ) : null}
+      {previewGallery !== null ? (
+        <MobileLightboxModal
+          visible
+          items={previewGallery.items}
+          index={previewGallery.index}
+          onIndexChange={(next) => setPreviewGallery((prev) => (prev ? { ...prev, index: next } : prev))}
+          onClose={() => setPreviewGallery(null)}
+        />
+      ) : null}
       <PocketToast visible={!!toast} message={toast} tone="info" bottom={140} onDismiss={() => setToast(null)} />
     </View>
   );
@@ -5715,7 +6022,7 @@ export function InfoView({ agent, bottomInset }: { agent: Agent; bottomInset: nu
               {contextTokenLabel(agent.contextTokens)} / {contextTokenLabel(effectiveLimit)}
             </Text>
           </View>
-          <PocketProgress progress={Math.min(1, ratio)} color={ratio > 0.8 ? p.error : p.lavender} height={8} />
+          <PocketProgress progress={Math.min(1, ratio)} color={resolveContextProgressColor(ratio * 100, p)} height={8} />
         </View>
       ) : null}
       <View style={{ backgroundColor: p.surface, borderRadius: radius.card, overflow: "hidden", paddingVertical: space.xs }}>

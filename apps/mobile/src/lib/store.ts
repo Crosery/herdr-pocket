@@ -2,6 +2,7 @@ import AsyncStorage from "@react-native-async-storage/async-storage";
 import { create } from "zustand";
 import { createJSONStorage, persist, type StateStorage } from "zustand/middleware";
 import type { Agent, ChatDisplayMode, Device, PortalDisplayMode, TutorialStatus, UpdateChannel } from "@herdr-pocket/protocol";
+import { fitPersistenceBudget } from "./persistenceBudget.ts";
 import type { TermKeyLayout } from "./termkeys";
 
 export const safeAsyncStorage: StateStorage = {
@@ -111,6 +112,10 @@ interface SettingsState {
   tutorialStatus: TutorialStatus;
   /** Opt-in experimental Mobile UI v3 (focused Agents hub, floating pill nav, Muse assistant pulse). */
   mobileUiV3: boolean;
+  /** Selected mobile living companion character ID (e.g. `xiaoyang`, `xiaoyang-color`, `kuro-cat`). */
+  companionId: string;
+  /** Optional user-customizable assistant display name (empty string defaults to `"小羊"`). */
+  assistantCustomName: string;
   hydrated: boolean;
   set: (patch: Partial<Omit<SettingsState, "set" | "hydrated">>) => void;
   signOut: () => void;
@@ -152,6 +157,8 @@ export const useSettings = create<SettingsState>()(
       voiceprint: null,
       tutorialStatus: 0,
       mobileUiV3: false,
+      companionId: "xiaoyang",
+      assistantCustomName: "",
       hydrated: false,
       set: (patch) => set(patch),
       signOut: () =>
@@ -229,13 +236,32 @@ export function allAgents(agents: Record<string, Agent[]>): Agent[] {
   return Object.values(agents).flat();
 }
 
+// Each relay update replaces the host map. Keep one-off lookups cheap and
+// build a first-match index only if the same snapshot is queried again.
+const agentIndexes = new WeakMap<Record<string, Agent[]>, Map<string, Agent> | null>();
+
 export function findAgent(key: string): Agent | undefined {
   const { agents } = useLive.getState();
-  for (const list of Object.values(agents)) {
-    const a = list.find((x) => x.key === key);
-    if (a) return a;
+  let index = agentIndexes.get(agents);
+  if (index === undefined) {
+    agentIndexes.set(agents, null);
+    for (const list of Object.values(agents)) {
+      const agent = list.find((a) => a.key === key);
+      if (agent) return agent;
+    }
+    return undefined;
   }
-  return undefined;
+  if (index === null) {
+    index = new Map();
+    for (const list of Object.values(agents)) {
+      for (const agent of list) {
+        const id = agent.key;
+        if (!index.has(id)) index.set(id, agent);
+      }
+    }
+    agentIndexes.set(agents, index);
+  }
+  return index.get(key);
 }
 
 /**
@@ -288,7 +314,6 @@ interface PendingState {
   clearAgent: (agentKey: string) => void;
 }
 
-const PENDING_PERSIST_MAX_CHARS = 1_500_000;
 const INTERRUPTED_PENDING_ERROR = "应用重启前结果待确认";
 
 function compactPendingByAgent(byAgent: Record<string, PendingSend[]>): Record<string, PendingSend[]> {
@@ -308,43 +333,9 @@ function compactPendingByAgent(byAgent: Record<string, PendingSend[]>): Record<s
       });
     if (keep.length) out[agentKey] = keep;
   }
-  if (JSON.stringify({ byAgent: out }).length <= PENDING_PERSIST_MAX_CHARS) {
-    return out;
-  }
-  // Strip inline picture URIs oldest-first so message text/state survives under Android CursorWindow limits.
-  const refs: Array<{ agentKey: string; item: PendingSend }> = [];
-  for (const [agentKey, list] of Object.entries(out)) {
-    for (const item of list) {
-      if (item.pictures?.length) refs.push({ agentKey, item });
-    }
-  }
-  refs.sort((a, b) => a.item.ts - b.item.ts);
-  for (const { item } of refs) {
+  return fitPersistenceBudget(out, item => item.ts, item => {
     delete item.pictures;
-    if (JSON.stringify({ byAgent: out }).length <= PENDING_PERSIST_MAX_CHARS) {
-      return out;
-    }
-  }
-  // Still over budget: trim oldest entries across agents.
-  const keys = Object.keys(out);
-  while (JSON.stringify({ byAgent: out }).length > PENDING_PERSIST_MAX_CHARS && keys.length) {
-    let oldestKey: string | null = null;
-    let oldestTs = Infinity;
-    for (const k of keys) {
-      const head = out[k]?.[0];
-      if (head && head.ts < oldestTs) {
-        oldestTs = head.ts;
-        oldestKey = k;
-      }
-    }
-    if (!oldestKey) break;
-    out[oldestKey]!.shift();
-    if (!out[oldestKey]!.length) {
-      delete out[oldestKey];
-      keys.splice(keys.indexOf(oldestKey), 1);
-    }
-  }
-  return out;
+  });
 }
 
 export function rehydratePendingByAgent(byAgent: unknown): Record<string, PendingSend[]> {

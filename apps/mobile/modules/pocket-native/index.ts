@@ -80,6 +80,11 @@ interface PocketNativeModule {
   rtcConsumed?(id: string, count: number): void;
   addListener(event: "onRtc", fn: (event: PocketRtcEvent) => void): EventSubscription;
   readonly supportsHtmlPreview?: boolean;
+  /** Verified native RFC 8439 ChaCha20-Poly1305 AEAD (Android API 28+ BoringSSL / iOS CryptoKit) and fast Base64. */
+  readonly supportsNativeChaCha20Poly1305?: boolean;
+  chacha20Poly1305Seal?(key: Uint8Array, nonce: Uint8Array, plain: Uint8Array): Uint8Array;
+  chacha20Poly1305Open?(key: Uint8Array, nonce: Uint8Array, sealed: Uint8Array): Uint8Array | null;
+  bytesToBase64?(bytes: Uint8Array): string;
   startCall(server: string, token: string): void;
   hangup(): void;
   setMuted(muted: boolean): void;

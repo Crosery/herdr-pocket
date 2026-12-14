@@ -10,6 +10,8 @@
 -keep class dev.crosery.pocket.BootReceiver { *; }
 -keep class dev.crosery.pocket.PocketService { *; }
 -keep class dev.crosery.pocket.PocketRtc** { *; }
+-keep class dev.crosery.pocket.PocketNativeModule { *; }
+-keep class dev.crosery.pocket.DirectCrypto** { *; }
 # org.jitsi:webrtc:155.0.1 references optional Dav1dDecoder$Natives from Dav1dDecoderJni without shipping that class.
 -dontwarn org.webrtc.Dav1dDecoder$Natives
 -dontwarn org.jni_zero.**

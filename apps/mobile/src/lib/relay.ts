@@ -213,6 +213,54 @@ export function reconcileAgentList(prevList: Agent[] | undefined, nextList: Agen
   return allSame ? prevList : out;
 }
 
+function shallowEqualDevice(a: Device, b: Device): boolean {
+  if (a === b) return true;
+  const ak = Object.keys(a) as (keyof Device)[];
+  if (ak.length !== Object.keys(b).length) return false;
+  for (const k of ak) {
+    const x = a[k];
+    const y = b[k];
+    if (x === y) continue;
+    if (Array.isArray(x) && Array.isArray(y) && x.length === y.length && x.every((v, i) => v === y[i])) continue;
+    return false;
+  }
+  return true;
+}
+
+/** Structural sharing for a snapshot's device list: returns `prev` itself when nothing changed. */
+export function reconcileDeviceMap(prev: Record<string, Device> | undefined, nextList: Device[]): Record<string, Device> {
+  const prevMap = prev ?? {};
+  const next: Record<string, Device> = {};
+  let same = Object.keys(prevMap).length === nextList.length;
+  for (const d of nextList) {
+    const old = prevMap[d.id];
+    if (old && shallowEqualDevice(old, d)) {
+      next[d.id] = old;
+    } else {
+      next[d.id] = d;
+      same = false;
+    }
+  }
+  if (same && Object.keys(next).length !== nextList.length) same = false;
+  return same ? prevMap : next;
+}
+
+/** Structural sharing for a snapshot's agents grouped by device: returns `prev` itself when nothing changed. */
+export function reconcileAgentsRecord(prev: Record<string, Agent[]> | undefined, list: Agent[]): Record<string, Agent[]> {
+  const prevRec = prev ?? {};
+  const grouped: Record<string, Agent[]> = {};
+  for (const a of list) (grouped[a.deviceId] ??= []).push(a);
+  const next: Record<string, Agent[]> = {};
+  const ids = Object.keys(grouped);
+  let same = Object.keys(prevRec).length === ids.length;
+  for (const id of ids) {
+    const merged = reconcileAgentList(prevRec[id], grouped[id]!);
+    next[id] = merged;
+    if (merged !== prevRec[id]) same = false;
+  }
+  return same ? prevRec : next;
+}
+
 export class RelayError extends Error {
   code: RpcError["code"];
   readonly uncertain: boolean;
@@ -225,9 +273,13 @@ export class RelayError extends Error {
 
 /** Minimal surface both the real socket and the mock implement. */
 export type StreamEvent = (event: any) => void;
+export type StreamSubscription = (() => void) & {
+  /** Updates the stored stream params used when rehoming or reconnecting this subscription. */
+  updateParams?: (nextParams: unknown) => void;
+};
 export interface Link {
   call(to: string, method: RpcMethod, params: unknown, timeoutMs: number): Promise<unknown>;
-  subscribe(to: string, stream: StreamKind, params: unknown, onEvent: StreamEvent, onState?: StreamEvent): () => void;
+  subscribe(to: string, stream: StreamKind, params: unknown, onEvent: StreamEvent, onState?: StreamEvent): StreamSubscription;
   directEndpoint?(to: string): { addr: string; port: number } | null;
   ping(): void;
   close(): void;
@@ -340,7 +392,46 @@ export async function revokeDevice(server: string, token: string, id: string): P
 
 type Pending = { resolve: (v: unknown) => void; reject: (e: Error) => void; timer: ReturnType<typeof setTimeout>; method?: string; to?: string };
 /** `via`: the direct link carrying it; none means the relay. */
-type Stream = { id: string; to: string; stream: StreamKind; params: unknown; onEvent: StreamEvent; onState?: StreamEvent; via?: DirectLink };
+type Stream = {
+  id: string;
+  to: string;
+  stream: StreamKind;
+  params: unknown;
+  getParams?: () => unknown;
+  onEvent: StreamEvent;
+  onState?: StreamEvent;
+  via?: DirectLink;
+};
+
+/**
+ * Merges a `portal.input` `{ type: "config" }` update into a subscribed portal stream's params
+ * so subsequent `SocketLink.rehome` or reconnect resubscriptions never revert to an old preset.
+ */
+export function mergePortalStreamConfigParams(existing: unknown, rpcParams: unknown): unknown {
+  if (!existing || typeof existing !== "object" || !rpcParams || typeof rpcParams !== "object") {
+    return existing;
+  }
+  const cur = existing as Record<string, unknown>;
+  const req = rpcParams as { portalId?: unknown; input?: Record<string, unknown> };
+  if (typeof req.portalId !== "string" || !req.portalId || cur.portalId !== req.portalId) {
+    return existing;
+  }
+  const input = req.input;
+  if (!input || typeof input !== "object" || input.type !== "config") {
+    return existing;
+  }
+  const patch: Record<string, unknown> = {};
+  if (typeof input.fps === "number" && Number.isFinite(input.fps) && input.fps > 0) patch.fps = input.fps;
+  if (typeof input.maxWidth === "number" && Number.isFinite(input.maxWidth) && input.maxWidth > 0) {
+    patch.maxWidth = input.maxWidth;
+  }
+  if (typeof input.quality === "number" && Number.isFinite(input.quality) && input.quality > 0) {
+    patch.quality = input.quality;
+  }
+  if (typeof input.showCursor === "boolean") patch.showCursor = input.showCursor;
+  if (Object.keys(patch).length === 0) return existing;
+  return { ...cur, ...patch };
+}
 
 /** Reads or idempotent RPCs that may safely replay through the relay when a direct link dies under them. */
 const SAFE_AGAIN = new Set<RpcMethod>([
@@ -469,7 +560,7 @@ class SocketLink implements Link {
         this.streams.delete(s.id);
         s.id = this.streamId();
         this.streams.set(s.id, s);
-        this.send({ type: "stream_subscribe", id: s.id, to: s.to, stream: s.stream, params: s.params });
+        this.send({ type: "stream_subscribe", id: s.id, to: s.to, stream: s.stream, params: this.resolveStreamParams(s) });
       }
       this.ping();
     };
@@ -610,19 +701,18 @@ class SocketLink implements Link {
         notifyReleaseAvailable(f.version);
         break;
       case "snapshot": {
-        const devices = Object.fromEntries(f.devices.map((d) => [d.id, d]));
-        const grouped: Record<string, Agent[]> = {};
-        for (const a of f.agents) (grouped[a.deviceId] ??= []).push(a);
-        const prevAgents = useLive.getState().agents;
-        const agents: Record<string, Agent[]> = {};
-        for (const [devId, list] of Object.entries(grouped)) {
-          agents[devId] = reconcileAgentList(prevAgents[devId], list);
-        }
+        const live = useLive.getState();
+        const devices = reconcileDeviceMap(live.devices, f.devices);
+        const agents = reconcileAgentsRecord(live.agents, f.agents);
         for (const id of this.directTry.keys()) {
           if (devices[id]?.kind !== "host") this.removeDirect(id);
           else if (!devices[id].online) this.hostOffline(id);
         }
-        useLive.setState({ devices, agents, link: "online", hasSnapshot: true });
+        // An identical snapshot keeps every store reference, so subscribers do not rerender.
+        const after = useLive.getState();
+        if (after.devices !== devices || after.agents !== agents || after.link !== "online" || !after.hasSnapshot) {
+          useLive.setState({ devices, agents, link: "online", hasSnapshot: true });
+        }
         this.tryDirectAll(false);
         break;
       }
@@ -733,13 +823,50 @@ class SocketLink implements Link {
     return `s${Date.now().toString(36)}${(this.seq++).toString(36)}`;
   }
 
-  subscribe(to: string, stream: StreamKind, params: unknown, onEvent: StreamEvent, onState?: StreamEvent): () => void {
+  private resolveStreamParams(s: Stream): unknown {
+    if (s.getParams) {
+      try {
+        s.params = s.getParams();
+      } catch {
+        // Keep last valid snapshot if dynamic getter throws.
+      }
+    }
+    return s.params;
+  }
+
+  private syncPortalStreamConfig(to: string, rpcParams: unknown): void {
+    for (const s of this.streams.values()) {
+      if (s.to !== to || s.stream !== "portal" || s.getParams) continue;
+      const merged = mergePortalStreamConfigParams(s.params, rpcParams);
+      if (merged !== s.params) s.params = merged;
+    }
+  }
+
+  subscribe(to: string, stream: StreamKind, params: unknown, onEvent: StreamEvent, onState?: StreamEvent): StreamSubscription {
     const link = this.direct.get(to);
-    const entry: Stream = { id: this.streamId(), to, stream, params, onEvent, onState, via: link?.open ? link : undefined };
+    const getParams = typeof params === "function" ? (params as () => unknown) : undefined;
+    let initialParams: unknown = params;
+    if (getParams) {
+      try {
+        initialParams = getParams();
+      } catch {
+        initialParams = {};
+      }
+    }
+    const entry: Stream = {
+      id: this.streamId(),
+      to,
+      stream,
+      params: initialParams,
+      getParams,
+      onEvent,
+      onState,
+      via: link?.open ? link : undefined,
+    };
     this.streams.set(entry.id, entry);
     this.openStream(entry);
     if (!entry.via) this.tryDirect(to, false);
-    return () => {
+    const unsub: StreamSubscription = () => {
       if (this.streams.get(entry.id) === entry) this.streams.delete(entry.id);
       const attempt = this.directTry.get(to);
       if (attempt?.retry && !this.subscribed(to)) {
@@ -749,6 +876,16 @@ class SocketLink implements Link {
       if (entry.via) entry.via.unsubscribe(entry.id);
       else this.send({ type: "stream_unsubscribe", id: entry.id, to });
     };
+    unsub.updateParams = (nextParams: unknown) => {
+      if (typeof nextParams === "function") {
+        entry.getParams = nextParams as () => unknown;
+        this.resolveStreamParams(entry);
+      } else {
+        entry.getParams = undefined;
+        entry.params = nextParams;
+      }
+    };
+    return unsub;
   }
 
   directEndpoint(to: string): { addr: string; port: number } | null {
@@ -757,15 +894,16 @@ class SocketLink implements Link {
   }
 
   private openStream(s: Stream) {
+    const latestParams = this.resolveStreamParams(s);
     if (s.via) {
       const id = s.id;
-      if (s.via.subscribe(id, s.stream, s.params)) return;
+      if (s.via.subscribe(id, s.stream, latestParams)) return;
       // A synchronous close may already have moved this stream under a new id.
       if (this.streams.get(id) !== s) return;
       // No bytes were accepted on a congested peer. Only this stream needs the relay.
       s.via = undefined;
     }
-    const sent = this.send({ type: "stream_subscribe", id: s.id, to: s.to, stream: s.stream, params: s.params });
+    const sent = this.send({ type: "stream_subscribe", id: s.id, to: s.to, stream: s.stream, params: latestParams });
     if (!sent) s.onState?.({ status: "error", message: "还没连上服务器" });
   }
 
@@ -953,6 +1091,9 @@ class SocketLink implements Link {
   }
 
   call(to: string, method: RpcMethod, params: unknown, timeoutMs: number): Promise<unknown> {
+    if (method === "portal.input") {
+      this.syncPortalStreamConfig(to, params);
+    }
     return this.readCoalescer.run(to, method, params, () => this.callOnce(to, method, params, timeoutMs).catch((err: unknown) => {
       if (this.closed || !isTransientRetryableRpc(method, err as { code?: string })) throw err;
       // One fast retry after brief cellular handoff if a socket is already open or reconnecting.
@@ -1068,12 +1209,16 @@ export function stopLink() {
   useLive.getState().reset();
 }
 
-export function subscribe(to: string, stream: StreamKind, params: unknown, onEvent: StreamEvent, onState?: StreamEvent): () => void {
+export function subscribe(to: string, stream: StreamKind, params: unknown, onEvent: StreamEvent, onState?: StreamEvent): StreamSubscription {
   if (!current) {
     onState?.({ status: "error", message: "还没连上服务器" });
     return () => undefined;
   }
-  return current.subscribe(to, stream, params, onEvent, onState);
+  if (current instanceof SocketLink) {
+    return current.subscribe(to, stream, params, onEvent, onState);
+  }
+  const resolved = typeof params === "function" ? (params as () => unknown)() : params;
+  return current.subscribe(to, stream, resolved, onEvent, onState);
 }
 
 export function getDirectEndpoint(to: string): { addr: string; port: number } | null {
@@ -1102,7 +1247,7 @@ export function getDirectTransportInfo(to: string): {
       kind: link.kind,
       traffic,
       isDirect: true,
-      label: isRtc ? "WebRTC P2P" : classifyDirectAddr(link.addr).label,
+      label: isRtc ? "WebRTC 直连" : classifyDirectAddr(link.addr).label,
       addr: isRtc ? null : link.addr,
       rttMs: link.getRttMs(),
     };

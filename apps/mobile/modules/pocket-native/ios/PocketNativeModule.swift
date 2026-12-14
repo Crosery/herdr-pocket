@@ -16,6 +16,7 @@ public class PocketNativeModule: Module {
     Name("PocketNative")
 
     Constant("supportsHtmlPreview") { true }
+    Constant("supportsNativeChaCha20Poly1305") { true }
     View(PocketHtmlPreview.self) {
       Events("onPreviewError")
       Prop("html") { (view, html: String) in view.render(html) }
@@ -50,6 +51,17 @@ public class PocketNativeModule: Module {
     Function("rtcSend") { (id: String, text: String) in self.rtc.send(id, text: text) }
     Function("rtcConsumed") { (id: String, count: Int) in self.rtc.consumed(id, count: count) }
     Function("rtcClose") { (id: String) in self.rtc.close(id) }
+
+    /// Verified ChaCha20-Poly1305 AEAD & fast Base64 for direct LAN/VPN portal frames.
+    Function("chacha20Poly1305Seal") { (key: Data, nonce: Data, plain: Data) -> Data in
+      try DirectCrypto.seal(key: key, nonce: nonce, plain: plain)
+    }
+    Function("chacha20Poly1305Open") { (key: Data, nonce: Data, sealed: Data) -> Data? in
+      DirectCrypto.open(key: key, nonce: nonce, sealed: sealed)
+    }
+    Function("bytesToBase64") { (bytes: Data) -> String in
+      DirectCrypto.bytesToBase64(bytes)
+    }
 
     /// Starts a voice call (needs the microphone allowed first: requestMicrophone).
     Function("startCall") { (server: String, token: String) in

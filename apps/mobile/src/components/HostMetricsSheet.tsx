@@ -1,7 +1,6 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { AppState, Modal, Pressable, ScrollView, View } from "react-native";
+import { AppState, Pressable, ScrollView, StyleSheet, View } from "react-native";
 import { Text } from "react-native-paper";
-import { useSafeAreaInsets } from "react-native-safe-area-context";
 import { MaterialCommunityIcons } from "@expo/vector-icons";
 import type { Device, HostMetrics } from "@herdr-pocket/protocol";
 import {
@@ -30,8 +29,8 @@ import { friendlyError } from "../lib/session";
 import { useLive } from "../lib/store";
 import { usePalette } from "../theme/theme";
 import { fonts, radius, space, type Palette } from "../theme/tokens";
-import { PocketButton, PocketSpinner } from "./pocket";
-import { Card, PageBackground } from "./ui";
+import { PocketButton, PocketSheet, PocketSpinner } from "./pocket";
+import { Card } from "./ui";
 
 const PLATFORM_LABEL: Record<string, string> = {
   darwin: "macOS",
@@ -45,6 +44,7 @@ function hostVersionKey(host: Pick<Device, "id" | "version">): string {
   return `${host.id}:${host.version ?? ""}`;
 }
 
+/** Monochrome + amber/red severity scale (zero bright green bars or dots). */
 function severityColors(
   severity: HostMetricSeverity,
   p: Palette,
@@ -55,7 +55,7 @@ function severityColors(
   if (severity === "warn") {
     return { fg: p.warn, bg: p.warnContainer, bar: p.warn };
   }
-  return { fg: p.mint, bg: p.mintContainer, bar: p.mint };
+  return { fg: p.ink, bg: p.surface2, bar: p.primary };
 }
 
 function formatClock(ts: number): string {
@@ -70,7 +70,7 @@ function formatClock(ts: number): string {
 function ProgressTrack({ pct, color, bg }: { pct: number; color: string; bg: string }) {
   const safe = clampPct(pct);
   return (
-    <View style={{ height: 7, borderRadius: radius.pill, backgroundColor: bg, overflow: "hidden" }}>
+    <View style={{ height: 6, borderRadius: radius.pill, backgroundColor: bg, overflow: "hidden" }}>
       <View style={{ height: "100%", width: `${safe}%`, borderRadius: radius.pill, backgroundColor: color }} />
     </View>
   );
@@ -80,13 +80,33 @@ export function HostMetricsSheet({
   visible,
   host,
   onDismiss,
+  onOpenRemoteDesktop,
 }: {
   visible: boolean;
   host?: Device | null;
   onDismiss: () => void;
+  onOpenRemoteDesktop?: (host: Device) => void;
+}) {
+  if (!visible) return null;
+  return (
+    <HostMetricsSheetInner
+      host={host}
+      onDismiss={onDismiss}
+      onOpenRemoteDesktop={onOpenRemoteDesktop}
+    />
+  );
+}
+
+function HostMetricsSheetInner({
+  host,
+  onDismiss,
+  onOpenRemoteDesktop,
+}: {
+  host?: Device | null;
+  onDismiss: () => void;
+  onOpenRemoteDesktop?: (host: Device) => void;
 }) {
   const p = usePalette();
-  const insets = useSafeAreaInsets();
   const devices = useLive((s) => s.devices);
   const hostList = useMemo(
     () =>
@@ -104,97 +124,136 @@ export function HostMetricsSheet({
     }
   }, [host, removedExplicitHost]);
 
+  const sub = activeHost
+    ? `${activeHost.name} · ${PLATFORM_LABEL[activeHost.platform ?? ""] ?? activeHost.platform ?? "未知平台"}${activeHost.online ? " · 在线" : " · 离线"}`
+    : undefined;
+
+  const canOpenRemote = Boolean(activeHost?.online && onOpenRemoteDesktop);
+
   return (
-    <Modal visible={visible} animationType="slide" presentationStyle="pageSheet" onRequestClose={onDismiss}>
-      <PageBackground>
-        <View
-          style={{
-            flexDirection: "row",
-            alignItems: "center",
-            justifyContent: "space-between",
-            paddingTop: Math.max(insets.top, space.md),
-            paddingHorizontal: space.lg,
-            paddingBottom: space.md,
-            borderBottomWidth: 1,
-            borderBottomColor: p.divider,
-          }}
-        >
-          <View style={{ flex: 1, minWidth: 0 }}>
-            <Text style={{ fontFamily: fonts.cute, fontSize: 20, color: p.ink }}>实时硬件状态</Text>
-            {activeHost ? (
-              <Text numberOfLines={1} style={{ fontSize: 12.5, color: p.muted }}>
-                {activeHost.name} · {PLATFORM_LABEL[activeHost.platform ?? ""] ?? activeHost.platform ?? "未知平台"}
-                {activeHost.online ? " · 在线" : " · 离线"}
-              </Text>
-            ) : null}
-          </View>
-          <Pressable
-            accessibilityRole="button"
-            accessibilityLabel="关闭"
-            onPress={onDismiss}
-            style={({ pressed }) => ({
-              width: 40,
-              height: 40,
-              borderRadius: 20,
-              alignItems: "center",
-              justifyContent: "center",
-              backgroundColor: pressed ? p.surface3 : p.surface2,
-            })}
+    <PocketSheet
+      visible
+      onDismiss={onDismiss}
+      title="实时硬件状态"
+      sub={sub}
+      maxHeight="90%"
+      footer={
+        canOpenRemote && activeHost ? (
+          <PocketButton
+            variant="primary"
+            icon="monitor"
+            block
+            onPress={() => {
+              onDismiss();
+              onOpenRemoteDesktop?.(activeHost);
+            }}
           >
-            <MaterialCommunityIcons name="close" size={20} color={p.ink} />
-          </Pressable>
-        </View>
-
-        <ScrollView contentContainerStyle={{ padding: space.lg, paddingBottom: insets.bottom + space.xxl, gap: space.md }}>
-          {!host && hostList.length > 1 ? (
-            <ScrollView horizontal showsHorizontalScrollIndicator={false} contentContainerStyle={{ gap: space.sm }}>
-              {hostList.map((h) => {
-                const selected = h.id === activeHost?.id;
-                return (
-                  <Pressable
-                    key={h.id}
-                    onPress={() => setPickedId(h.id)}
-                    style={{
-                      paddingHorizontal: space.md,
-                      paddingVertical: 8,
-                      borderRadius: radius.pill,
-                      backgroundColor: selected ? p.primary : p.surface,
-                      borderWidth: 1,
-                      borderColor: selected ? p.primary : p.divider,
-                    }}
-                  >
-                    <Text style={{ fontFamily: fonts.bodyBold, fontSize: 13, color: selected ? p.onPrimary : p.ink }}>
-                      {h.name}
-                    </Text>
-                  </Pressable>
-                );
-              })}
-            </ScrollView>
-          ) : null}
-
-          {removedExplicitHost ? (
-            <Card style={{ padding: space.lg, gap: space.sm }}>
-              <Text style={{ color: p.muted, fontSize: 14 }}>
-                {host?.name ? `${host.name} 已从设备列表移除，已停止实时硬件轮询。` : "该电脑已移除，已停止实时硬件轮询。"}
-              </Text>
-              <PocketButton onPress={onDismiss}>关闭</PocketButton>
-            </Card>
-          ) : !activeHost ? (
-            <Card style={{ padding: space.lg }}>
-              <Text style={{ color: p.muted, fontSize: 14 }}>还没有已配对的电脑设备。</Text>
-            </Card>
-          ) : visible ? (
-            <HostMetricsBody key={activeHost.id} host={activeHost} visible={visible} />
-          ) : null}
+            打开远程桌面
+          </PocketButton>
+        ) : undefined
+      }
+    >
+      {!host && hostList.length > 1 ? (
+        <ScrollView horizontal showsHorizontalScrollIndicator={false} contentContainerStyle={{ gap: space.sm }}>
+          {hostList.map((h) => {
+            const selected = h.id === activeHost?.id;
+            return (
+              <Pressable
+                key={h.id}
+                onPress={() => setPickedId(h.id)}
+                style={{
+                  paddingHorizontal: space.md,
+                  paddingVertical: 8,
+                  borderRadius: radius.pill,
+                  backgroundColor: selected ? p.primary : p.surface,
+                  borderWidth: 1,
+                  borderColor: selected ? p.primary : p.divider,
+                }}
+              >
+                <Text style={{ fontFamily: fonts.bodyBold, fontSize: 13, color: selected ? p.onPrimary : p.ink }}>
+                  {h.name}
+                </Text>
+              </Pressable>
+            );
+          })}
         </ScrollView>
-      </PageBackground>
-    </Modal>
+      ) : null}
+
+      {removedExplicitHost ? (
+        <Card style={{ padding: space.lg, gap: space.sm }}>
+          <Text style={{ color: p.muted, fontSize: 14 }}>
+            {host?.name ? `${host.name} 已从设备列表移除，已停止实时硬件轮询。` : "该电脑已移除，已停止实时硬件轮询。"}
+          </Text>
+          <PocketButton onPress={onDismiss}>关闭</PocketButton>
+        </Card>
+      ) : !activeHost ? (
+        <Card style={{ padding: space.lg }}>
+          <Text style={{ color: p.muted, fontSize: 14 }}>还没有已配对的电脑设备。</Text>
+        </Card>
+      ) : (
+        <HostMetricsBody key={activeHost.id} host={activeHost} visible />
+      )}
+    </PocketSheet>
+  );
+}
+
+function HeroMetricTile({
+  icon,
+  label,
+  value,
+  sub,
+  pct,
+  barColor,
+  valueColor,
+}: {
+  icon: "chip" | "memory" | "harddisk" | "lan";
+  label: string;
+  value: string;
+  sub: string;
+  pct?: number | null;
+  barColor?: string;
+  valueColor?: string;
+}) {
+  const p = usePalette();
+  return (
+    <View
+      style={{
+        width: "48%",
+        flexGrow: 1,
+        backgroundColor: p.surface,
+        borderRadius: radius.md,
+        borderWidth: StyleSheet.hairlineWidth,
+        borderColor: p.divider,
+        padding: space.md,
+        gap: 6,
+      }}
+    >
+      <View style={{ flexDirection: "row", alignItems: "center", justifyContent: "space-between" }}>
+        <View style={{ flexDirection: "row", alignItems: "center", gap: 5 }}>
+          <MaterialCommunityIcons name={icon} size={15} color={p.muted} />
+          <Text style={{ fontFamily: fonts.bodySemi, fontSize: 12, color: p.muted }}>{label}</Text>
+        </View>
+      </View>
+      <Text numberOfLines={1} style={{ fontFamily: fonts.monoBold, fontSize: 22, letterSpacing: -0.5, color: valueColor ?? p.ink }}>
+        {value}
+      </Text>
+      {typeof pct === "number" && barColor ? (
+        <ProgressTrack pct={pct} color={barColor} bg={p.surface3} />
+      ) : (
+        <View style={{ height: 6 }} />
+      )}
+      <Text numberOfLines={1} style={{ fontFamily: fonts.mono, fontSize: 11, color: p.faint }}>
+        {sub}
+      </Text>
+    </View>
   );
 }
 
 function HostMetricsBody({ host, visible }: { host: Device; visible: boolean }) {
   const p = usePalette();
   const verKey = hostVersionKey(host);
+  const directAddr = useLive((s) => s.direct[host.id]);
+  const rttMs = useLive((s) => s.rttMs);
   const [appActive, setAppActive] = useState(() => AppState.currentState === "active");
   const [metrics, setMetrics] = useState<HostMetrics | null>(null);
   const [loading, setLoading] = useState(false);
@@ -350,26 +409,54 @@ function HostMetricsBody({ host, visible }: { host: Device; visible: boolean }) 
     HOST_METRIC_THRESHOLDS.memoryHotPct,
   );
   const memTone = severityColors(memSev, p);
+  const primaryDisk = metrics.disks.find((d) => d.mount === "/") ?? metrics.disks[0] ?? null;
+  const diskPct = primaryDisk ? clampPct(primaryDisk.usagePct) : null;
+  const diskSev =
+    diskPct !== null
+      ? evaluatePctSeverity(diskPct, HOST_METRIC_THRESHOLDS.diskWarnPct, HOST_METRIC_THRESHOLDS.diskHotPct)
+      : "normal";
+  const diskTone = severityColors(diskSev, p);
   const swapPct = computeSwapUsagePct(metrics.memory);
   const thermalText = thermalStateLabel(metrics.thermalState);
+  const netLabel = directAddr ? "直连" : "中继";
+  const netValue = rttMs != null ? `${rttMs}ms` : netLabel;
 
   return (
-    <>
-      <Card style={{ padding: space.md, gap: space.sm }}>
-        <View style={{ flexDirection: "row", alignItems: "center", justifyContent: "space-between", gap: space.sm }}>
-          <View style={{ flexDirection: "row", alignItems: "center", flexWrap: "wrap", gap: 6, flex: 1 }}>
-            <View
-              style={{
-                paddingHorizontal: 10,
-                paddingVertical: 3,
-                borderRadius: radius.pill,
-                backgroundColor: overallTone.bg,
-              }}
-            >
-              <Text style={{ fontFamily: fonts.bodyBold, fontSize: 12, color: overallTone.fg }}>
-                {severityLabel(overall)}
-              </Text>
-            </View>
+    <View style={{ gap: space.md }}>
+      {/* Status Summary Bar */}
+      <View style={{ flexDirection: "row", alignItems: "center", justifyContent: "space-between", gap: space.sm }}>
+        <View style={{ flexDirection: "row", alignItems: "center", flexWrap: "wrap", gap: 6, flex: 1 }}>
+          <View
+            style={{
+              paddingHorizontal: 10,
+              paddingVertical: 3,
+              borderRadius: radius.pill,
+              backgroundColor: overallTone.bg,
+              borderWidth: StyleSheet.hairlineWidth,
+              borderColor: p.divider,
+            }}
+          >
+            <Text style={{ fontFamily: fonts.bodyBold, fontSize: 12, color: overallTone.fg }}>
+              {severityLabel(overall)}
+            </Text>
+          </View>
+          <View
+            style={{
+              flexDirection: "row",
+              alignItems: "center",
+              gap: 4,
+              paddingHorizontal: 8,
+              paddingVertical: 3,
+              borderRadius: radius.pill,
+              backgroundColor: p.surface2,
+            }}
+          >
+            <MaterialCommunityIcons name="clock-outline" size={13} color={p.muted} />
+            <Text style={{ fontFamily: fonts.mono, fontSize: 11.5, color: p.muted }}>
+              {formatUptimeCompact(metrics.uptimeSec)}
+            </Text>
+          </View>
+          {typeof metrics.batteryPct === "number" && Number.isFinite(metrics.batteryPct) ? (
             <View
               style={{
                 flexDirection: "row",
@@ -381,90 +468,81 @@ function HostMetricsBody({ host, visible }: { host: Device; visible: boolean }) 
                 backgroundColor: p.surface2,
               }}
             >
-              <MaterialCommunityIcons name="clock-outline" size={13} color={p.muted} />
+              <MaterialCommunityIcons name="battery-charging-medium" size={13} color={p.muted} />
               <Text style={{ fontFamily: fonts.mono, fontSize: 11.5, color: p.muted }}>
-                {formatUptimeCompact(metrics.uptimeSec)}
+                {Math.round(clampPct(metrics.batteryPct))}%
               </Text>
             </View>
-            {typeof metrics.batteryPct === "number" && Number.isFinite(metrics.batteryPct) ? (
-              <View
-                style={{
-                  flexDirection: "row",
-                  alignItems: "center",
-                  gap: 4,
-                  paddingHorizontal: 8,
-                  paddingVertical: 3,
-                  borderRadius: radius.pill,
-                  backgroundColor: p.surface2,
-                }}
-              >
-                <MaterialCommunityIcons name="battery-charging-medium" size={13} color={p.muted} />
-                <Text style={{ fontFamily: fonts.mono, fontSize: 11.5, color: p.muted }}>
-                  {Math.round(clampPct(metrics.batteryPct))}%
-                </Text>
-              </View>
-            ) : null}
-            {thermalText ? (
-              <View
-                style={{
-                  paddingHorizontal: 8,
-                  paddingVertical: 3,
-                  borderRadius: radius.pill,
-                  backgroundColor: overallTone.bg,
-                }}
-              >
-                <Text style={{ fontFamily: fonts.bodyBold, fontSize: 11.5, color: overallTone.fg }}>
-                  {thermalText}
-                </Text>
-              </View>
-            ) : null}
-          </View>
-          <PocketButton size="sm" variant="ghost" icon="refresh" loading={loading} onPress={() => fetchMetrics(true)}>
-            刷新
-          </PocketButton>
+          ) : null}
+          {thermalText ? (
+            <View
+              style={{
+                paddingHorizontal: 8,
+                paddingVertical: 3,
+                borderRadius: radius.pill,
+                backgroundColor: overallTone.bg,
+              }}
+            >
+              <Text style={{ fontFamily: fonts.bodyBold, fontSize: 11.5, color: overallTone.fg }}>
+                {thermalText}
+              </Text>
+            </View>
+          ) : null}
         </View>
-        <Text style={{ fontFamily: fonts.mono, fontSize: 11.5, color: p.faint }}>
-          每 2.5s 自动刷新（切后台自动暂停） · 采样 {formatClock(metrics.sampledAt)}
-        </Text>
-      </Card>
+        <PocketButton size="sm" variant="ghost" icon="refresh" loading={loading} onPress={() => fetchMetrics(true)}>
+          刷新
+        </PocketButton>
+      </View>
 
-      <Card style={{ padding: space.md, gap: space.sm }}>
-        <View style={{ flexDirection: "row", alignItems: "center", justifyContent: "space-between" }}>
-          <View style={{ flexDirection: "row", alignItems: "center", gap: 6 }}>
-            <MaterialCommunityIcons name="chip" size={17} color={p.accentText} />
-            <Text style={{ fontFamily: fonts.bodyBold, fontSize: 14.5, color: p.ink }}>处理器 CPU</Text>
-          </View>
-          <Text style={{ fontFamily: fonts.monoBold, fontSize: 16, color: cpuSev === "normal" ? p.ink : cpuTone.fg }}>
-            {cpuPct !== null ? `${Math.round(cpuPct)}%` : `${metrics.cpu.cores} 核`}
-          </Text>
-        </View>
-        {cpuPct !== null ? <ProgressTrack pct={cpuPct} color={cpuTone.bar} bg={p.surface3} /> : null}
-        <Text numberOfLines={1} style={{ fontSize: 12.5, color: p.muted }}>
+      {/* Crisp 2×2 Hero Telemetry Tiles (CPU / Memory / Disk / Net) */}
+      <View style={{ flexDirection: "row", flexWrap: "wrap", gap: space.sm }}>
+        <HeroMetricTile
+          icon="chip"
+          label="处理器 CPU"
+          value={cpuPct !== null ? `${Math.round(cpuPct)}%` : `${metrics.cpu.cores} 核`}
+          sub={[`${metrics.cpu.cores} 核`, metrics.cpu.loadAvg ? `负载 ${metrics.cpu.loadAvg[0].toFixed(1)}` : null].filter(Boolean).join(" · ")}
+          pct={cpuPct}
+          barColor={cpuTone.bar}
+          valueColor={cpuSev === "normal" ? p.ink : cpuTone.fg}
+        />
+        <HeroMetricTile
+          icon="memory"
+          label="内存"
+          value={`${Math.round(memPct)}%`}
+          sub={formatBytesPairCompact(metrics.memory.usedBytes, metrics.memory.totalBytes)}
+          pct={memPct}
+          barColor={memTone.bar}
+          valueColor={memSev === "normal" ? p.ink : memTone.fg}
+        />
+        <HeroMetricTile
+          icon="harddisk"
+          label="磁盘"
+          value={diskPct !== null ? `${Math.round(diskPct)}%` : "—"}
+          sub={primaryDisk ? `${primaryDisk.mount} · ${formatBytesPairCompact(primaryDisk.usedBytes, primaryDisk.totalBytes)}` : "暂无卷信息"}
+          pct={diskPct}
+          barColor={diskTone.bar}
+          valueColor={diskSev === "normal" ? p.ink : diskTone.fg}
+        />
+        <HeroMetricTile
+          icon="lan"
+          label="网络链路"
+          value={netValue}
+          sub={`${netLabel} · 采样 ${formatClock(metrics.sampledAt)}`}
+        />
+      </View>
+
+      {/* Detailed CPU & Swap Card */}
+      <Card flat style={{ padding: space.md, gap: space.sm, borderWidth: StyleSheet.hairlineWidth, borderColor: p.divider }}>
+        <Text numberOfLines={1} style={{ fontFamily: fonts.bodySemi, fontSize: 13, color: p.ink }}>
           {[metrics.cpu.model, `${metrics.cpu.cores} 核`].filter(Boolean).join(" · ")}
         </Text>
         {metrics.cpu.loadAvg ? (
-          <Text style={{ fontFamily: fonts.mono, fontSize: 12, color: p.faint }}>
+          <Text style={{ fontFamily: fonts.mono, fontSize: 12, color: p.muted }}>
             平均负载：{metrics.cpu.loadAvg.map((v) => v.toFixed(2)).join(" / ")}
           </Text>
         ) : null}
-      </Card>
-
-      <Card style={{ padding: space.md, gap: space.sm }}>
-        <View style={{ flexDirection: "row", alignItems: "center", justifyContent: "space-between" }}>
-          <View style={{ flexDirection: "row", alignItems: "center", gap: 6 }}>
-            <MaterialCommunityIcons name="memory" size={17} color={p.accentText} />
-            <Text style={{ fontFamily: fonts.bodyBold, fontSize: 14.5, color: p.ink }}>内存与交换区</Text>
-          </View>
-          <Text style={{ fontFamily: fonts.monoBold, fontSize: 16, color: memSev === "normal" ? p.ink : memTone.fg }}>
-            {Math.round(memPct)}%
-          </Text>
-        </View>
-        <ProgressTrack pct={memPct} color={memTone.bar} bg={p.surface3} />
-        <Text style={{ fontFamily: fonts.mono, fontSize: 12.5, color: p.muted }}>
-          已用 {formatBytesPairCompact(metrics.memory.usedBytes, metrics.memory.totalBytes)}
-        </Text>
         {swapPct !== null && typeof metrics.memory.swapTotalBytes === "number" ? (
-          <View style={{ gap: 5, paddingTop: 4, borderTopWidth: 1, borderTopColor: p.divider }}>
+          <View style={{ gap: 5, paddingTop: 6, borderTopWidth: StyleSheet.hairlineWidth, borderTopColor: p.divider }}>
             <View style={{ flexDirection: "row", justifyContent: "space-between" }}>
               <Text style={{ fontSize: 12, color: p.muted }}>Swap 交换区</Text>
               <Text style={{ fontFamily: fonts.mono, fontSize: 12, color: p.muted }}>
@@ -483,13 +561,10 @@ function HostMetricsBody({ host, visible }: { host: Device; visible: boolean }) 
         ) : null}
       </Card>
 
-      {metrics.disks.length > 0 ? (
-        <Card style={{ padding: space.md, gap: space.sm }}>
+      {metrics.disks.length > 1 ? (
+        <Card flat style={{ padding: space.md, gap: space.sm, borderWidth: StyleSheet.hairlineWidth, borderColor: p.divider }}>
           <View style={{ flexDirection: "row", alignItems: "center", justifyContent: "space-between" }}>
-            <View style={{ flexDirection: "row", alignItems: "center", gap: 6 }}>
-              <MaterialCommunityIcons name="harddisk" size={17} color={p.accentText} />
-              <Text style={{ fontFamily: fonts.bodyBold, fontSize: 14.5, color: p.ink }}>磁盘空间</Text>
-            </View>
+            <Text style={{ fontFamily: fonts.bodyBold, fontSize: 14, color: p.ink }}>全部磁盘卷</Text>
             <Text style={{ fontFamily: fonts.mono, fontSize: 12, color: p.faint }}>{metrics.disks.length} 卷</Text>
           </View>
           {metrics.disks.map((disk) => {
@@ -518,10 +593,10 @@ function HostMetricsBody({ host, visible }: { host: Device; visible: boolean }) 
       ) : null}
 
       {metrics.temperatures.length > 0 ? (
-        <Card style={{ padding: space.md, gap: space.sm }}>
+        <Card flat style={{ padding: space.md, gap: space.sm, borderWidth: StyleSheet.hairlineWidth, borderColor: p.divider }}>
           <View style={{ flexDirection: "row", alignItems: "center", gap: 6 }}>
-            <MaterialCommunityIcons name="thermometer" size={17} color={p.accentText} />
-            <Text style={{ fontFamily: fonts.bodyBold, fontSize: 14.5, color: p.ink }}>温度传感器</Text>
+            <MaterialCommunityIcons name="thermometer" size={16} color={p.muted} />
+            <Text style={{ fontFamily: fonts.bodyBold, fontSize: 14, color: p.ink }}>温度传感器</Text>
           </View>
           <View style={{ flexDirection: "row", flexWrap: "wrap", gap: space.xs }}>
             {metrics.temperatures.map((sensor) => {
@@ -538,7 +613,7 @@ function HostMetricsBody({ host, visible }: { host: Device; visible: boolean }) 
                     paddingVertical: 5,
                     borderRadius: radius.sm,
                     backgroundColor: sev === "normal" ? p.surface2 : tone.bg,
-                    borderWidth: 1,
+                    borderWidth: StyleSheet.hairlineWidth,
                     borderColor: p.divider,
                   }}
                 >
@@ -554,10 +629,10 @@ function HostMetricsBody({ host, visible }: { host: Device; visible: boolean }) 
       ) : null}
 
       {metrics.gpus.length > 0 ? (
-        <Card style={{ padding: space.md, gap: space.sm }}>
+        <Card flat style={{ padding: space.md, gap: space.sm, borderWidth: StyleSheet.hairlineWidth, borderColor: p.divider }}>
           <View style={{ flexDirection: "row", alignItems: "center", gap: 6 }}>
-            <MaterialCommunityIcons name="expansion-card" size={17} color={p.accentText} />
-            <Text style={{ fontFamily: fonts.bodyBold, fontSize: 14.5, color: p.ink }}>显卡 GPU</Text>
+            <MaterialCommunityIcons name="expansion-card" size={16} color={p.muted} />
+            <Text style={{ fontFamily: fonts.bodyBold, fontSize: 14, color: p.ink }}>显卡 GPU</Text>
           </View>
           {metrics.gpus.map((gpu) => {
             const gpuPct = typeof gpu.usagePct === "number" ? clampPct(gpu.usagePct) : null;
@@ -620,7 +695,7 @@ function HostMetricsBody({ host, visible }: { host: Device; visible: boolean }) 
                         {formatBytesPairCompact(gpu.memoryUsedBytes ?? 0, gpu.memoryTotalBytes)} ({Math.round(vramPct)}%)
                       </Text>
                     </View>
-                    <ProgressTrack pct={vramPct} color={p.accentText} bg={p.surface3} />
+                    <ProgressTrack pct={vramPct} color={p.primary} bg={p.surface3} />
                   </View>
                 ) : null}
               </View>
@@ -628,6 +703,10 @@ function HostMetricsBody({ host, visible }: { host: Device; visible: boolean }) 
           })}
         </Card>
       ) : null}
-    </>
+
+      <Text style={{ fontFamily: fonts.mono, fontSize: 11, color: p.faint, textAlign: "center" }}>
+        每 2.5s 自动刷新（切后台自动暂停） · 向下滑动关闭
+      </Text>
+    </View>
   );
 }

@@ -1,4 +1,4 @@
-import { useEffect } from "react";
+import { memo, useEffect } from "react";
 import { Platform, View } from "react-native";
 import { Stack, usePathname, useSegments, type ErrorBoundaryProps } from "expo-router";
 import { StatusBar } from "expo-status-bar";
@@ -69,14 +69,8 @@ function useRelayLink() {
   }, [hydrated, server, deviceId]);
 }
 
-function Navigator() {
-  const p = usePalette();
-  const insets = useSafeAreaInsets();
-  const toastId = useAppToast((s) => s.id);
-  const toastMessage = useAppToast((s) => s.message);
-  const toastTone = useAppToast((s) => s.tone);
-  const toastDuration = useAppToast((s) => s.duration);
-  const dismissToast = useAppToast((s) => s.dismiss);
+/** Isolated side-effect controller so route/alert/relay store changes never re-render the root Stack. */
+const RootServices = memo(function RootServices() {
   useRelayLink();
   useRoutePageTelemetry();
   useAlertSync();
@@ -84,8 +78,35 @@ function Navigator() {
   useEffect(() => {
     ensureMobileQueueWatcher();
   }, []);
+  return null;
+});
+
+/** Isolated toast overlay so showing/dismissing a toast never re-renders the root Stack. */
+const AppToastHost = memo(function AppToastHost() {
+  const insets = useSafeAreaInsets();
+  const toastId = useAppToast((s) => s.id);
+  const toastMessage = useAppToast((s) => s.message);
+  const toastTone = useAppToast((s) => s.tone);
+  const toastDuration = useAppToast((s) => s.duration);
+  const dismissToast = useAppToast((s) => s.dismiss);
+  return (
+    <PocketToast
+      key={toastId}
+      visible={!!toastMessage}
+      message={toastMessage}
+      tone={toastTone}
+      duration={toastDuration}
+      bottom={Math.max(86, insets.bottom + 72)}
+      onDismiss={dismissToast}
+    />
+  );
+});
+
+function Navigator() {
+  const p = usePalette();
   return (
     <>
+      <RootServices />
       <StatusBar style={p.dark ? "light" : "dark"} />
       <Stack
         screenOptions={{
@@ -109,15 +130,7 @@ function Navigator() {
         <Stack.Screen name="display-settings" options={{ title: "显示与排版" }} />
         <Stack.Screen name="assistant" options={{ headerShown: false, animation: "none" }} />
       </Stack>
-      <PocketToast
-        key={toastId}
-        visible={!!toastMessage}
-        message={toastMessage}
-        tone={toastTone}
-        duration={toastDuration}
-        bottom={Math.max(86, insets.bottom + 72)}
-        onDismiss={dismissToast}
-      />
+      <AppToastHost />
     </>
   );
 }

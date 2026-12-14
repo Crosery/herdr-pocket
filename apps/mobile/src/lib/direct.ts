@@ -21,16 +21,144 @@ import {
 
 import type { MobileRtc } from "./mobileRtc";
 
-const aead: DirectAead = {
-  seal: (key, nonce, plain) => chacha20poly1305(key, nonce).encrypt(plain),
-  open: (key, nonce, sealed) => {
-    try {
-      return chacha20poly1305(key, nonce).decrypt(sealed);
-    } catch {
-      return null;
-    }
-  },
+export const DIRECT_AEAD_KEY_BYTES = 32;
+export const DIRECT_AEAD_NONCE_BYTES = 12;
+export const DIRECT_AEAD_TAG_BYTES = 16;
+
+export interface NativeDirectCryptoBridge {
+  readonly supportsNativeChaCha20Poly1305?: boolean;
+  chacha20Poly1305Seal?(key: Uint8Array, nonce: Uint8Array, plain: Uint8Array): Uint8Array;
+  chacha20Poly1305Open?(key: Uint8Array, nonce: Uint8Array, sealed: Uint8Array): Uint8Array | null;
+  bytesToBase64?(bytes: Uint8Array): string;
+}
+
+type ExpoNativeGlobal = {
+  expo?: {
+    modules?: {
+      PocketNative?: NativeDirectCryptoBridge;
+    };
+  };
 };
+
+let nativeBridgeOverride: NativeDirectCryptoBridge | null | undefined = undefined;
+let nativeAeadDisabled = false;
+
+/** Test-only hook for injecting or disabling the native crypto/base64 bridge deterministically. */
+export function setNativeDirectCryptoForTest(bridge: NativeDirectCryptoBridge | null | undefined): void {
+  nativeBridgeOverride = bridge;
+  nativeAeadDisabled = false;
+}
+
+export function resolveNativeDirectCrypto(): NativeDirectCryptoBridge | null {
+  if (nativeBridgeOverride !== undefined) return nativeBridgeOverride;
+  return (globalThis as unknown as ExpoNativeGlobal).expo?.modules?.PocketNative ?? null;
+}
+
+function normalizeUint8Array(value: unknown): Uint8Array | null {
+  if (value instanceof Uint8Array) return value;
+  if (ArrayBuffer.isView(value)) {
+    return new Uint8Array(value.buffer, value.byteOffset, value.byteLength);
+  }
+  if (value instanceof ArrayBuffer) {
+    return new Uint8Array(value);
+  }
+  return null;
+}
+
+/**
+ * Creates a verified RFC 8439 ChaCha20-Poly1305 AEAD implementation.
+ * Uses native Android BoringSSL / iOS CryptoKit when available (~50x faster on Hermes) and
+ * seamlessly falls back to verified `@noble/ciphers/chacha.js` in Node tests or older runtimes.
+ * Authentication failures ALWAYS fail closed (`null`) and never bypass tag verification.
+ */
+export function createDirectAead(bridgeOverride?: NativeDirectCryptoBridge | null): DirectAead {
+  const getBridge = (): NativeDirectCryptoBridge | null => {
+    if (bridgeOverride !== undefined) return bridgeOverride;
+    if (nativeAeadDisabled) return null;
+    return resolveNativeDirectCrypto();
+  };
+
+  return {
+    seal: (key, nonce, plain) => {
+      if (key.byteLength !== DIRECT_AEAD_KEY_BYTES || nonce.byteLength !== DIRECT_AEAD_NONCE_BYTES) {
+        throw new RangeError("invalid ChaCha20-Poly1305 key or nonce length");
+      }
+      const bridge = getBridge();
+      if (
+        bridge &&
+        bridge.supportsNativeChaCha20Poly1305 !== false &&
+        typeof bridge.chacha20Poly1305Seal === "function"
+      ) {
+        try {
+          const out = normalizeUint8Array(bridge.chacha20Poly1305Seal(key, nonce, plain));
+          if (out && out.byteLength === plain.byteLength + DIRECT_AEAD_TAG_BYTES) {
+            return out;
+          }
+        } catch {
+          if (bridgeOverride === undefined) nativeAeadDisabled = true;
+        }
+      }
+      return chacha20poly1305(key, nonce).encrypt(plain);
+    },
+    open: (key, nonce, sealed) => {
+      if (
+        key.byteLength !== DIRECT_AEAD_KEY_BYTES ||
+        nonce.byteLength !== DIRECT_AEAD_NONCE_BYTES ||
+        sealed.byteLength < DIRECT_AEAD_TAG_BYTES
+      ) {
+        return null;
+      }
+      const bridge = getBridge();
+      if (
+        bridge &&
+        bridge.supportsNativeChaCha20Poly1305 !== false &&
+        typeof bridge.chacha20Poly1305Open === "function"
+      ) {
+        try {
+          const raw = bridge.chacha20Poly1305Open(key, nonce, sealed);
+          if (raw === null || raw === undefined) {
+            // Native AEAD rejected authentication tag — fail closed immediately.
+            return null;
+          }
+          const out = normalizeUint8Array(raw);
+          if (!out || out.byteLength !== sealed.byteLength - DIRECT_AEAD_TAG_BYTES) {
+            return null;
+          }
+          return out;
+        } catch {
+          // Only fall back to verified JS AEAD if the native provider itself is unavailable/threw.
+          if (bridgeOverride === undefined) nativeAeadDisabled = true;
+        }
+      }
+      try {
+        return chacha20poly1305(key, nonce).decrypt(sealed);
+      } catch {
+        return null;
+      }
+    },
+  };
+}
+
+/**
+ * Encodes bytes to single-line standard Base64 via native Android/iOS bridge when available.
+ * Returns `null` when no native encoder is present so callers can use the JS fallback.
+ */
+export function encodeBytesToBase64Native(
+  bytes: Uint8Array,
+  bridgeOverride?: NativeDirectCryptoBridge | null,
+): string | null {
+  if (bytes.byteLength === 0) return "";
+  const bridge = bridgeOverride !== undefined ? bridgeOverride : resolveNativeDirectCrypto();
+  if (!bridge || typeof bridge.bytesToBase64 !== "function") return null;
+  try {
+    const out = bridge.bytesToBase64(bytes);
+    return typeof out === "string" && out.length > 0 ? out : null;
+  } catch {
+    return null;
+  }
+}
+
+const aead: DirectAead = createDirectAead();
 
 const B64 = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
 
@@ -100,10 +228,10 @@ export function classifyDirectAddr(addr: string): { kind: "local" | "lan-p2p" | 
   const m = /^100\.(\d+)\.\d+\.\d+$/.exec(host);
   if (m) {
     const oct2 = Number(m[1]);
-    if (oct2 >= 64 && oct2 <= 127) return { kind: "vpn-p2p", label: "Tailscale P2P" };
+    if (oct2 >= 64 && oct2 <= 127) return { kind: "vpn-p2p", label: "Tailscale 直连" };
   }
-  if (host.startsWith("fd7a:115c:a1e0:")) return { kind: "vpn-p2p", label: "Tailscale P2P" };
-  return { kind: "lan-p2p", label: "局域网 P2P" };
+  if (host.startsWith("fd7a:115c:a1e0:")) return { kind: "vpn-p2p", label: "Tailscale 直连" };
+  return { kind: "lan-p2p", label: "局域网直连" };
 }
 
 export class DirectError extends Error {

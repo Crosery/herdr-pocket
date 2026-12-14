@@ -960,12 +960,13 @@ describe("V0310-MOB-TOOLBAR-01: Bottom composer toolbar guarantees zero pill ove
       }
     }
 
-    // Source wiring check on detail.tsx Classic toolbar
+    // Source wiring check on detail.tsx Classic toolbar (strictly budgeted flex row — zero clipping behind Send)
     const detailSrc = readRepo("apps/mobile/src/components/detail.tsx");
-    const stripMarker = detailSrc.indexOf("Scrollable middle metadata strip");
-    assert.ok(stripMarker > 0, "detail.tsx Classic composer must include the scrollable middle metadata strip");
+    assert.match(detailSrc, /computeAgentComposerRowFit\(/, "detail.tsx must budget toolbar widths via computeAgentComposerRowFit");
+    const stripMarker = detailSrc.indexOf("Strictly budgeted middle metadata strip");
+    assert.ok(stripMarker > 0, "detail.tsx Classic composer must include the strictly budgeted middle metadata strip");
     const stripSlice = detailSrc.slice(stripMarker, stripMarker + 6500);
-    assert.match(stripSlice, /<ScrollView[\s\S]{0,220}horizontal[\s\S]{0,220}overflow:\s*"hidden"/, "middle metadata strip must be a clipped horizontal ScrollView");
+    assert.match(stripSlice, /flex:\s*1,[\s\S]{0,80}minWidth:\s*0/, "middle metadata strip must flex/shrink cleanly without clipping");
     assert.match(stripSlice, /切换模型/, "middle metadata strip must contain model pill");
     assert.match(stripSlice, /切换思考等级/, "middle metadata strip must contain thinking pill");
     assert.match(stripSlice, /查看上下文窗口与用量/, "middle metadata strip must contain usage/cache pill");
