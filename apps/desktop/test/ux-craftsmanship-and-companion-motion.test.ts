@@ -10,6 +10,16 @@ import {
   setCustomCompanionMotionClip,
 } from "../src/lib/assistantAvatarStore.ts";
 import {
+  canArmTaskScheduleWake,
+  computeTaskTriggerAt,
+  createTaskCard,
+  evaluateDetailScheduleDraft,
+  hasValidScheduledTimeOrder,
+  taskBoardStore,
+  updateTaskCard,
+  validateCreateTaskSchedule,
+} from "../src/lib/taskBoardStore.ts";
+import {
   addMinutesClamped,
   buildEndTimeOptions,
   buildStartTimeOptions,
@@ -65,6 +75,57 @@ test("UX-CRAFT-03: Calendar New/Edit Task modal uses generous width and optional
   assert.equal(addMinutesClamped("23:30", 60), "23:45");
   assert.ok(buildStartTimeOptions("09:17").some((o) => o.value === "09:17"));
   assert.ok(buildEndTimeOptions("14:00", "15:00").every((o) => o.value === "" || o.value > "14:00"));
+
+  // Reverse and zero-length ranges must NEVER validate, arm wake, or persist triggerAt
+  for (const bad of ["15:00-14:00", "11:11-11:11", "18:30-14:00"]) {
+    assert.equal(hasValidScheduledTimeOrder(bad), false);
+    assert.equal(computeTaskTriggerAt("2027-02-23", bad), undefined);
+    assert.equal(canArmTaskScheduleWake("2027-02-23", bad), false);
+    const createdCheck = validateCreateTaskSchedule({
+      dateKey: "2027-02-23",
+      scheduledTime: bad,
+      triggerAssistant: true,
+    });
+    assert.equal(createdCheck.ok, false);
+    const detailCheck = evaluateDetailScheduleDraft({
+      dateKey: "2027-02-23",
+      draftTime: bad,
+      triggerAssistant: true,
+    });
+    assert.equal(detailCheck.canArmWake, false);
+    assert.equal(detailCheck.isInvalid, true);
+  }
+
+  // Valid single points, forward ranges, and explicit opt-out remain intact; store rejects reverse edits
+  assert.equal(hasValidScheduledTimeOrder("09:30"), true);
+  assert.equal(hasValidScheduledTimeOrder("09:17-10:45"), true);
+  taskBoardStore.resetForTest();
+  const validTask = createTaskCard({
+    title: "Range order guard",
+    dateKey: "2027-02-23",
+    scheduledTime: "09:17-10:45",
+    triggerAssistant: false,
+  });
+  assert.equal(validTask.scheduledTime, "09:17-10:45");
+  assert.equal(validTask.triggerAssistant, false);
+  assert.ok(typeof validTask.triggerAt === "number");
+  const afterBadEdit = updateTaskCard(validTask.id, { scheduledTime: "18:30-14:00" });
+  assert.equal(afterBadEdit?.scheduledTime, "09:17-10:45");
+  assert.equal(afterBadEdit?.triggerAssistant, false);
+  const badCreated = createTaskCard({
+    title: "Bad reverse create",
+    dateKey: "2027-02-23",
+    scheduledTime: "15:00-14:00",
+    triggerAssistant: true,
+  });
+  assert.equal(badCreated.scheduledTime, undefined);
+  assert.equal(badCreated.triggerAt, undefined);
+  assert.equal(badCreated.triggerAssistant, undefined);
+
+  // Explicit switch state prevents Backspace inside custom field from unmounting editor
+  assert.match(taskBoardSrc, /const \[newRangeEnabled, setNewRangeEnabled\]/);
+  assert.match(taskBoardSrc, /const \[detailRangeEnabled, setDetailRangeEnabled\]/);
+  assert.match(taskBoardSrc, /commitEmpty\?: boolean/);
 });
 
 test("UX-CRAFT-04: Message-reactive companion expressions, Flow monochrome ink MP4 pack, and safe swappable custom clips", () => {

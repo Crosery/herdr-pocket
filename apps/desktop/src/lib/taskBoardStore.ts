@@ -468,10 +468,26 @@ export function ensureDemoTaskSeedIfEmpty(): void {
   persistAndEmit(buildDemoSeed());
 }
 
+const TASK_RANGE_TIME_RE = /^([01]\d|2[0-3]):([0-5]\d)\s*[-~～]\s*([01]\d|2[0-3]):([0-5]\d)$/;
+
+/**
+ * Validates that a `HH:MM` or `HH:MM-HH:MM` schedule string has valid syntax AND,
+ * when an end time is present, strictly satisfies `end > start` (rejecting reverse or zero-length ranges).
+ */
+export function hasValidScheduledTimeOrder(scheduledTime?: string | null): boolean {
+  const trimmed = (scheduledTime ?? "").trim();
+  if (!trimmed || !TASK_SCHEDULED_TIME_RE.test(trimmed)) return false;
+  const range = TASK_RANGE_TIME_RE.exec(trimmed);
+  if (!range) return true;
+  const startMin = Number(range[1]) * 60 + Number(range[2]);
+  const endMin = Number(range[3]) * 60 + Number(range[4]);
+  return endMin > startMin;
+}
+
 /**
  * Computes UTC epoch ms trigger instant from `YYYY-MM-DD` and `HH:MM` (or start of `HH:MM-HH:MM`)
- * using the shared protocol wall-clock resolver (rejecting nonexistent dates and DST gaps,
- * picking the first valid occurrence on fall-back DST overlap).
+ * using the shared protocol wall-clock resolver (rejecting nonexistent dates, reversed/zero-length ranges,
+ * and DST gaps, picking the first valid occurrence on fall-back DST overlap).
  */
 export function computeTaskTriggerAt(
   dateKey: string,
@@ -479,6 +495,7 @@ export function computeTaskTriggerAt(
   timeZone?: string,
 ): number | undefined {
   if (!dateKey || dateKey === "backlog" || !scheduledTime) return undefined;
+  if (!hasValidScheduledTimeOrder(scheduledTime)) return undefined;
   const resolved = resolveCalendarWallClockToEpochMs(dateKey, scheduledTime, timeZone);
   return resolved === null ? undefined : resolved;
 }
@@ -497,7 +514,7 @@ export function canArmTaskScheduleWake(
   if (!normalizedDate || normalizedDate === "backlog" || !isValidCalendarDateKey(normalizedDate)) {
     return false;
   }
-  if (!normalizedTime || !TASK_SCHEDULED_TIME_RE.test(normalizedTime)) {
+  if (!normalizedTime || !hasValidScheduledTimeOrder(normalizedTime)) {
     return false;
   }
   return computeTaskTriggerAt(normalizedDate, normalizedTime, timeZone) !== undefined;
@@ -524,6 +541,9 @@ export function validateCreateTaskSchedule(input: {
   const rawSched = input.scheduledTime.trim();
   if (rawSched && !TASK_SCHEDULED_TIME_RE.test(rawSched)) {
     return { ok: false, error: "触发时段格式应为 HH:MM 或 HH:MM-HH:MM，如 09:30 或 14:00-15:00" };
+  }
+  if (rawSched && !hasValidScheduledTimeOrder(rawSched)) {
+    return { ok: false, error: "结束时间必须晚于开始时间，请调整时间段" };
   }
   if (dateKey === "backlog" && (rawSched || input.triggerAssistant)) {
     return { ok: false, error: "待排期任务没有具体日期，无法开启定时自动唤醒；请先选择具体排期日期" };
@@ -553,8 +573,8 @@ export type DetailScheduleDraftState = {
 
 /**
  * Evaluates live draft validity for the detail modal schedule input so invalid text
- * (e.g. `28:67`, backlog time, DST gap) immediately disables the wake switch instead
- * of reflecting a stale stored schedule behind an invalid draft.
+ * (e.g. `28:67`, reversed range `15:00-14:00`, equal range `11:11-11:11`, backlog time, DST gap)
+ * immediately disables the wake switch instead of reflecting a stale stored schedule behind an invalid draft.
  */
 export function evaluateDetailScheduleDraft(input: {
   dateKey: string;
@@ -584,6 +604,13 @@ export function evaluateDetailScheduleDraft(input: {
       canArmWake: false,
       isInvalid: true,
       helperText: "时段格式应为 HH:MM 或 HH:MM-HH:MM",
+    };
+  }
+  if (!hasValidScheduledTimeOrder(trimmed)) {
+    return {
+      canArmWake: false,
+      isInvalid: true,
+      helperText: "结束时间必须晚于开始时间",
     };
   }
   if (!canArmTaskScheduleWake(dateKey, trimmed, input.timeZone)) {
@@ -644,7 +671,7 @@ export function createTaskCard(input: {
         ? rawDateKey
         : formatDateKey(now);
   const rawSched = input.scheduledTime?.trim();
-  const validFormatSched = rawSched && TASK_SCHEDULED_TIME_RE.test(rawSched) ? rawSched : undefined;
+  const validFormatSched = rawSched && hasValidScheduledTimeOrder(rawSched) ? rawSched : undefined;
   const explicitTriggerAt =
     typeof input.triggerAt === "number" && Number.isSafeInteger(input.triggerAt) && input.triggerAt > 0
       ? input.triggerAt
@@ -709,8 +736,15 @@ export function updateTaskCard(id: string, patch: Partial<Omit<TaskCard, "id" | 
     const schedTouched = dateActuallyChanged || Object.hasOwn(patch, "scheduledTime");
     if (Object.hasOwn(patch, "scheduledTime")) {
       const s = patch.scheduledTime?.trim();
-      if (s && TASK_SCHEDULED_TIME_RE.test(s)) next.scheduledTime = s;
-      else delete next.scheduledTime;
+      if (!s) {
+        delete next.scheduledTime;
+      } else if (hasValidScheduledTimeOrder(s)) {
+        next.scheduledTime = s;
+      } else {
+        // Invalid syntax or reversed/equal range: preserve previous valid schedule instead of persisting bad data.
+        if (t.scheduledTime) next.scheduledTime = t.scheduledTime;
+        else delete next.scheduledTime;
+      }
     }
     if (schedTouched && !Object.hasOwn(patch, "triggerAt")) {
       const recomputed = computeTaskTriggerAt(next.dateKey, next.scheduledTime);

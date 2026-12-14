@@ -31,6 +31,7 @@ import {
   evaluateDetailScheduleDraft,
   formatDateKey,
   formatDayColumnLabel,
+  hasValidScheduledTimeOrder,
   moveTaskCard,
   recordTaskExecutionResult,
   resolveBoardConflict,
@@ -206,11 +207,13 @@ export const TaskBoardView = memo(function TaskBoardView() {
   const [newNotes, setNewNotes] = useState("");
   const [newDateKey, setNewDateKey] = useState(todayKey);
   const [newScheduledTime, setNewScheduledTime] = useState("");
+  const [newRangeEnabled, setNewRangeEnabled] = useState(false);
   const [newTriggerAssistant, setNewTriggerAssistant] = useState(false);
   const [newTriggerTouched, setNewTriggerTouched] = useState(false);
   const [newPriority, setNewPriority] = useState<TaskPriority>("p1");
   const [newAssigneeKey, setNewAssigneeKey] = useState("");
   const [detailScheduleDraft, setDetailScheduleDraft] = useState("");
+  const [detailRangeEnabled, setDetailRangeEnabled] = useState(false);
   const [detailWakePref, setDetailWakePref] = useState<boolean | null>(null);
 
   useEffect(() => {
@@ -228,10 +231,12 @@ export const TaskBoardView = memo(function TaskBoardView() {
   useEffect(() => {
     if (!detailTask) {
       setDetailWakePref(null);
+      setDetailRangeEnabled(false);
       return;
     }
     setDispatchAgentKey(detailTask.assigneeAgentKey || "");
     setDetailScheduleDraft(detailTask.scheduledTime || "");
+    setDetailRangeEnabled(Boolean(detailTask.scheduledTime?.trim()));
     setDetailWakePref(
       typeof detailTask.triggerAssistant === "boolean" ? detailTask.triggerAssistant : null,
     );
@@ -241,6 +246,7 @@ export const TaskBoardView = memo(function TaskBoardView() {
   useEffect(() => {
     if (!detailTask) return;
     setDetailScheduleDraft(detailTask.scheduledTime || "");
+    if (detailTask.scheduledTime?.trim()) setDetailRangeEnabled(true);
   }, [detailTask?.scheduledTime]);
 
   const onlineAgents = useMemo<Agent[]>(() => {
@@ -329,11 +335,13 @@ export const TaskBoardView = memo(function TaskBoardView() {
         ? "需先填写触发时段后开启"
         : !TASK_SCHEDULED_TIME_RE.test(trimmedNewSched)
           ? "时段格式应为 HH:MM 或 HH:MM-HH:MM"
-          : !canArmNewWake
-            ? "该日期或时段无效，请调整"
-            : newTriggerAssistant
-              ? "到点自动查看、分析并回复"
-              : "仅记录排期时段，不自动唤醒小羊";
+          : !hasValidScheduledTimeOrder(trimmedNewSched)
+            ? "结束时间必须晚于开始时间"
+            : !canArmNewWake
+              ? "该日期或时段无效，请调整"
+              : newTriggerAssistant
+                ? "到点自动查看、分析并回复"
+                : "仅记录排期时段，不自动唤醒小羊";
 
   const handleSubmitCreate = async () => {
     const title = newTitle.trim();
@@ -371,6 +379,7 @@ export const TaskBoardView = memo(function TaskBoardView() {
     setNewGoal("");
     setNewNotes("");
     setNewScheduledTime("");
+    setNewRangeEnabled(false);
     setNewTriggerAssistant(false);
     setNewTriggerTouched(false);
     setNewAssigneeKey("");
@@ -995,14 +1004,16 @@ export const TaskBoardView = memo(function TaskBoardView() {
                 const canArmDetailWake = detailSchedState.canArmWake;
                 const parsedDetailRange = parseTaskTimeRange(detailScheduleDraft);
                 const detailDuration = computeRangeDurationLabel(parsedDetailRange.start, parsedDetailRange.end);
-                const applyDetailScheduleValue = (val: string) => {
+                const applyDetailScheduleValue = (val: string, opts?: { commitEmpty?: boolean }) => {
                   setDetailScheduleDraft(val);
                   const trimmed = val.trim();
                   if (!trimmed) {
-                    updateTaskCard(detailTask.id, { scheduledTime: "" });
+                    if (opts?.commitEmpty) {
+                      updateTaskCard(detailTask.id, { scheduledTime: "" });
+                    }
                     return;
                   }
-                  if (TASK_SCHEDULED_TIME_RE.test(trimmed)) {
+                  if (hasValidScheduledTimeOrder(trimmed)) {
                     if (detailTask.dateKey === "backlog") {
                       toast("待排期任务没有具体日期，请先填写 YYYY-MM-DD 排期日期", true);
                       return;
@@ -1026,18 +1037,20 @@ export const TaskBoardView = memo(function TaskBoardView() {
                     <div className="tb-sched-top">
                       <div className="tb-sched-top-meta">
                         <strong>指定时间段（可选）</strong>
-                        <small>{parsedDetailRange.enabled ? "支持起止时间段或单一准点" : "未设时段，作为全天任务排期"}</small>
+                        <small>{detailRangeEnabled ? "支持起止时间段或单一准点" : "未设时段，作为全天任务排期"}</small>
                       </div>
                       <PocketSwitch
-                        checked={parsedDetailRange.enabled}
+                        data-testid="task-detail-range-toggle"
+                        checked={detailRangeEnabled}
                         label="为该任务启用起止时段"
                         onCheckedChange={(on) => {
-                          if (!on) applyDetailScheduleValue("");
-                          else applyDetailScheduleValue("09:30-10:30");
+                          setDetailRangeEnabled(on);
+                          if (!on) applyDetailScheduleValue("", { commitEmpty: true });
+                          else applyDetailScheduleValue(detailTask.scheduledTime || "09:30-10:30");
                         }}
                       />
                     </div>
-                    {parsedDetailRange.enabled ? (
+                    {detailRangeEnabled ? (
                       <div className="tb-sched-body">
                         <div className="tb-time-presets">
                           {TASK_TIME_PRESETS.map((preset) => (
@@ -1094,12 +1107,18 @@ export const TaskBoardView = memo(function TaskBoardView() {
                             value={detailScheduleDraft}
                             onChange={(e) => applyDetailScheduleValue(e.target.value)}
                             onBlur={() => {
+                              const trimmed = detailScheduleDraft.trim();
+                              if (!trimmed) {
+                                if (detailTask.scheduledTime) {
+                                  setDetailScheduleDraft(detailTask.scheduledTime);
+                                }
+                                return;
+                              }
                               if (!detailSchedState.isInvalid) return;
-                              const bad = detailScheduleDraft.trim();
                               toast(
                                 detailTask.scheduledTime
-                                  ? `触发时段「${bad}」无效（${detailSchedState.helperText}），已恢复为 ${detailTask.scheduledTime}`
-                                  : `触发时段「${bad}」无效：${detailSchedState.helperText}`,
+                                  ? `触发时段「${trimmed}」无效（${detailSchedState.helperText}），已恢复为 ${detailTask.scheduledTime}`
+                                  : `触发时段「${trimmed}」无效：${detailSchedState.helperText}`,
                                 true,
                               );
                               setDetailScheduleDraft(detailTask.scheduledTime || "");
@@ -1417,19 +1436,20 @@ export const TaskBoardView = memo(function TaskBoardView() {
                 <div className="tb-sched-top">
                   <div className="tb-sched-top-meta">
                     <strong>指定时间段（可选）</strong>
-                    <small>{parsedNewRange.enabled ? "选择起止时段，或留空结束时间仅设准点" : "默认全天排期，开启后可选择起止时段"}</small>
+                    <small>{newRangeEnabled ? "选择起止时段，或留空结束时间仅设准点" : "默认全天排期，开启后可选择起止时段"}</small>
                   </div>
                   <PocketSwitch
                     data-testid="task-create-range-toggle"
-                    checked={parsedNewRange.enabled}
+                    checked={newRangeEnabled}
                     label="指定起止时间段"
                     onCheckedChange={(on) => {
+                      setNewRangeEnabled(on);
                       if (!on) applyNewScheduleValue("");
-                      else applyNewScheduleValue("09:30-10:30");
+                      else applyNewScheduleValue(newScheduledTime.trim() || "09:30-10:30");
                     }}
                   />
                 </div>
-                {parsedNewRange.enabled ? (
+                {newRangeEnabled ? (
                   <div className="tb-sched-body">
                     <div className="tb-time-presets">
                       {TASK_TIME_PRESETS.map((preset) => (
