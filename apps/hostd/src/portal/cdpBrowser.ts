@@ -1131,6 +1131,7 @@ export class CdpSession {
   private screencastStopTimer: NodeJS.Timeout | null = null;
   private settleSharpTimer: NodeJS.Timeout | null = null;
   private sharpenedJpeg?: string;
+  private lastCastMatchedViewport = false;
   private lastCastTime?: { source: number; received: number };
   private readonly backingScale: 1 | 2;
   private hasExplicitViewport = false;
@@ -1191,6 +1192,7 @@ export class CdpSession {
   private applyViewport(width: number, height: number, dpr: number): void {
     // CDP input and portal metadata use CSS pixels. Only the stream is sized in physical pixels.
     this.sharpenedJpeg = undefined;
+    this.lastCastMatchedViewport = false;
     this.viewportW = width;
     this.viewportH = height;
     this.viewportDpr = dpr;
@@ -1337,6 +1339,22 @@ export class CdpSession {
       this.activeScreencastH = 0;
       this.activeScreencastQ = 0;
     });
+  }
+
+  // During captureScreenshot Chromium can briefly report the screenshot's backing
+  // surface in device-independent pixels (e.g. 1280 * 1.5 / 2 = 960). It encodes a
+  // different JPEG, sometimes delivered after the screenshot. Only filter this
+  // exact geometry when the live stream proved the emulated viewport beforehand.
+  private isScreenshotSurface(meta?: { deviceWidth?: number; deviceHeight?: number }): boolean {
+    if (!this.sharpenedJpeg || !this.lastCastMatchedViewport || this.managedExternally || this.isLoading) return false;
+    const scale = this.viewportDpr / this.backingScale;
+    return (
+      scale < 1 &&
+      meta?.deviceWidth === Math.round(this.viewportW * scale) &&
+      meta.deviceHeight === Math.round(this.viewportH * scale) &&
+      meta.deviceWidth < this.viewportW &&
+      meta.deviceHeight < this.viewportH
+    );
   }
 
   // captureScreenshot can re-emit the preceding JPEG. Acknowledge it without replacing
@@ -2008,14 +2026,17 @@ export class CdpSession {
         const sessionId = Number(msg.params.sessionId ?? 0);
         void this.cdp("Page.screencastFrameAck", { sessionId }).catch(() => {});
         if (this.listeners.size === 0) return this.scheduleScreencastStop();
+        const meta = msg.params.metadata;
+        if (this.isScreenshotSurface(meta)) return;
         const now = Date.now();
-        if (this.isLateScreencast(msg.params.metadata?.timestamp, now)) return;
+        if (this.isLateScreencast(meta?.timestamp, now)) return;
         const dataStr = String(msg.params.data);
         if (!this.hasExplicitViewport && this.managedExternally) {
-          this.syncExternalFrameViewport(msg.params.metadata);
+          this.syncExternalFrameViewport(meta);
         }
         if (this.dropBlankFrame(approxBase64ByteLen(dataStr), now)) return;
         if (!this.acceptMotionFrame(dataStr)) return;
+        this.lastCastMatchedViewport = meta?.deviceWidth === this.viewportW && meta.deviceHeight === this.viewportH;
         const rawBytes = Buffer.from(dataStr, "base64");
         this.emitFrame({
           portalId: this.portalId,
