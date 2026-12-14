@@ -1656,13 +1656,13 @@ export const ShellSidebar = memo(function ShellSidebar({
           className={`v3-primary-row is-assistant${workbenchMode === "assistant" ? " is-active" : ""}`}
           data-testid="mode-switch-assistant"
           aria-current={workbenchMode === "assistant" ? "page" : undefined}
-          title={collapsed ? "小羊助理" : "打开小羊助理（左侧边栏保持常驻）"}
+          title={collapsed ? "助理" : "打开助理（左侧边栏保持常驻）"}
           onClick={() => setWorkbenchMode("assistant")}
         >
           <span className="v3-primary-mascot" aria-hidden="true">
             <img src={assetUrl(resolveAssistantAvatarAsset(assistantAvatarId))} alt="" width={18} height={18} />
           </span>
-          {collapsed ? null : <span className="grow truncate">小羊助理</span>}
+          {collapsed ? null : <span className="grow truncate">助理</span>}
           {!collapsed && assistantUnread > 0 ? (
             <span className="v3-primary-badge mono num">{assistantUnread}</span>
           ) : null}

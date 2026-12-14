@@ -36,15 +36,22 @@ const CUSTOM_MOTION_STORAGE_KEY = "herdr.assistantCustomMotionPacks";
 export const ASSISTANT_AVATAR_OPTIONS: readonly AssistantAvatarOption[] = [
   {
     id: "xiaoyang",
-    label: "小羊",
-    tagline: "元气经典",
+    label: "阿墨",
+    tagline: "漫绘小羊",
     asset: "mascot/default.webp",
     thinkingAsset: "call/thinking.webp",
   },
   {
+    id: "xiaoyang-color",
+    label: "绵绵",
+    tagline: "彩色小羊",
+    asset: "companions/color-xiaoyang/default.webp",
+    thinkingAsset: "companions/color-xiaoyang/working.webp",
+  },
+  {
     id: "xiaoyang-ink",
-    label: "墨线小羊",
-    tagline: "黑白动态表情",
+    label: "团子",
+    tagline: "灵动简笔",
     asset: "avatars/xiaoyang-ink.webp",
     motionPack: {
       idle: "motion/xiaoyang-ink/idle.mp4",
@@ -56,8 +63,8 @@ export const ASSISTANT_AVATAR_OPTIONS: readonly AssistantAvatarOption[] = [
   },
   {
     id: "xiaoyang-ink-pocket-wave",
-    label: "口袋小羊",
-    tagline: "挥手问好",
+    label: "豆包",
+    tagline: "口袋小羊",
     asset: "avatars/xiaoyang-ink-pocket-wave.webp",
   },
   {
@@ -111,25 +118,25 @@ export const ASSISTANT_AVATAR_OPTIONS: readonly AssistantAvatarOption[] = [
   {
     id: "kuro-cat",
     label: "小黑",
-    tagline: "灵动猫娘",
+    tagline: "值守黑猫",
     asset: "avatars/kuro-cat.webp",
   },
   {
     id: "shiba-dev",
-    label: "柴柴",
-    tagline: "元气搭子",
+    label: "柴宝",
+    tagline: "元气柴犬",
     asset: "avatars/shiba-dev.webp",
   },
   {
     id: "fox-architect",
-    label: "灵狐",
-    tagline: "冷静架构",
+    label: "阿狐",
+    tagline: "冷静智囊",
     asset: "avatars/fox-architect.webp",
   },
   {
     id: "panda-ops",
-    label: "团子",
-    tagline: "稳重运维",
+    label: "滚滚",
+    tagline: "稳重熊猫",
     asset: "avatars/panda-ops.webp",
   },
 ];
@@ -476,11 +483,56 @@ export interface XiaoyangStyleOption {
   tagline: string;
 }
 
-/** Single cohesive character ("小羊") with 2 rendering styles: anime monochrome ink poses (default) vs. procedural living vector chibi. */
+/** Legacy 2-style projection preserved for backwards compatibility. */
 export const XIAOYANG_STYLE_OPTIONS: readonly XiaoyangStyleOption[] = [
-  { id: "xiaoyang", label: "漫绘小羊", tagline: "二次元动态表情" },
-  { id: "xiaoyang-ink", label: "灵动简笔", tagline: "实时弹簧动效" },
+  { id: "xiaoyang", label: "阿墨", tagline: "漫绘小羊" },
+  { id: "xiaoyang-ink", label: "团子", tagline: "灵动简笔" },
 ] as const;
+
+export const COMPANION_CHARACTER_IDS = [
+  "xiaoyang",
+  "xiaoyang-color",
+  "xiaoyang-ink",
+  "xiaoyang-ink-pocket-wave",
+  "kuro-cat",
+  "shiba-dev",
+  "fox-architect",
+  "panda-ops",
+] as const;
+export type CompanionCharacterId = (typeof COMPANION_CHARACTER_IDS)[number];
+
+export interface CompanionCharacterEntry {
+  id: CompanionCharacterId;
+  name: string;
+  tagline: string;
+  previewAsset: string;
+  kind: "ink-poses" | "color-animated" | "living-svg" | "pocket-poses" | "kinetic-portrait";
+}
+
+/** Curated 8-character dynamic companion roster with warm human names (every character animates dynamically). */
+export const COMPANION_CHARACTERS: readonly CompanionCharacterEntry[] = [
+  { id: "xiaoyang", name: "阿墨", tagline: "漫绘小羊", previewAsset: "avatars/xiaoyang-ink.webp", kind: "ink-poses" },
+  { id: "xiaoyang-color", name: "绵绵", tagline: "彩色小羊", previewAsset: "companions/color-xiaoyang/default.webp", kind: "color-animated" },
+  { id: "xiaoyang-ink", name: "团子", tagline: "灵动简笔", previewAsset: "avatars/xiaoyang-ink.webp", kind: "living-svg" },
+  { id: "xiaoyang-ink-pocket-wave", name: "豆包", tagline: "口袋小羊", previewAsset: "avatars/xiaoyang-ink-pocket-wave.webp", kind: "pocket-poses" },
+  { id: "kuro-cat", name: "小黑", tagline: "值守黑猫", previewAsset: "avatars/kuro-cat.webp", kind: "kinetic-portrait" },
+  { id: "shiba-dev", name: "柴宝", tagline: "元气柴犬", previewAsset: "avatars/shiba-dev.webp", kind: "kinetic-portrait" },
+  { id: "fox-architect", name: "阿狐", tagline: "冷静智囊", previewAsset: "avatars/fox-architect.webp", kind: "kinetic-portrait" },
+  { id: "panda-ops", name: "滚滚", tagline: "稳重熊猫", previewAsset: "avatars/panda-ops.webp", kind: "kinetic-portrait" },
+] as const;
+
+const COMPANION_BY_ID = new Map<string, CompanionCharacterEntry>(COMPANION_CHARACTERS.map((c) => [c.id, c]));
+
+/** Resolves any stored avatarId onto one of the 8 curated living companion characters. */
+export function resolveCompanionCharacter(avatarId?: string | null): CompanionCharacterEntry {
+  const id = (avatarId ?? assistantAvatarStore.get().avatarId ?? DEFAULT_ASSISTANT_AVATAR_ID).trim();
+  const direct = COMPANION_BY_ID.get(id);
+  if (direct) return direct;
+  if (id === "xiaoyang-ink-pocket-peek" || id === "xiaoyang-ink-pocket-cheer") {
+    return COMPANION_BY_ID.get("xiaoyang-ink-pocket-wave")!;
+  }
+  return COMPANION_CHARACTERS[0]!;
+}
 
 /** Normalizes any legacy/pose avatar ID onto the unified single-character Xiaoyang style. */
 export function resolveUnifiedXiaoyangStyle(avatarId?: string | null): XiaoyangStyleId {
@@ -491,6 +543,44 @@ export function resolveUnifiedXiaoyangStyle(avatarId?: string | null): XiaoyangS
 
 export function resolveXiaoyangMoodAsset(mood: CompanionMood): string {
   return (COMPANION_MOOD_META[mood] ?? COMPANION_MOOD_META.idle).inkAsset;
+}
+
+const COLOR_XIAOYANG_MOOD_ASSET: Readonly<Record<CompanionMood, string>> = {
+  idle: "companions/color-xiaoyang/default.webp",
+  greeting: "companions/color-xiaoyang/hello.webp",
+  happy: "companions/color-xiaoyang/yay.webp",
+  curious: "companions/color-xiaoyang/hello.webp",
+  listening: "companions/color-xiaoyang/default.webp",
+  thinking: "companions/color-xiaoyang/working.webp",
+  searching: "companions/color-xiaoyang/working.webp",
+  coding: "companions/color-xiaoyang/working.webp",
+  schedule: "companions/color-xiaoyang/default.webp",
+  telemetry: "companions/color-xiaoyang/working.webp",
+  alert: "companions/color-xiaoyang/waiting.webp",
+  sleepy: "companions/color-xiaoyang/sleepy.webp",
+};
+
+const POCKET_XIAOYANG_MOOD_ASSET: Readonly<Record<CompanionMood, string>> = {
+  idle: "avatars/xiaoyang-ink-pocket-peek.webp",
+  greeting: "avatars/xiaoyang-ink-pocket-wave.webp",
+  happy: "avatars/xiaoyang-ink-pocket-cheer.webp",
+  curious: "avatars/xiaoyang-ink-pocket-peek.webp",
+  listening: "avatars/xiaoyang-ink-pocket-peek.webp",
+  thinking: "avatars/xiaoyang-ink-pocket-peek.webp",
+  searching: "avatars/xiaoyang-ink-pocket-peek.webp",
+  coding: "avatars/xiaoyang-ink-pocket-cheer.webp",
+  schedule: "avatars/xiaoyang-ink-pocket-wave.webp",
+  telemetry: "avatars/xiaoyang-ink-pocket-peek.webp",
+  alert: "avatars/xiaoyang-ink-pocket-wave.webp",
+  sleepy: "mascot/sleepy.webp",
+};
+
+/** Resolves the live mood portrait asset for any of the 8 dynamic companions. */
+export function resolveCompanionMoodAsset(characterId: CompanionCharacterId, mood: CompanionMood): string {
+  if (characterId === "xiaoyang") return resolveXiaoyangMoodAsset(mood);
+  if (characterId === "xiaoyang-color") return COLOR_XIAOYANG_MOOD_ASSET[mood] ?? COLOR_XIAOYANG_MOOD_ASSET.idle;
+  if (characterId === "xiaoyang-ink-pocket-wave") return POCKET_XIAOYANG_MOOD_ASSET[mood] ?? POCKET_XIAOYANG_MOOD_ASSET.idle;
+  return COMPANION_BY_ID.get(characterId)?.previewAsset ?? resolveXiaoyangMoodAsset(mood);
 }
 
 export function moodToCompanionExpression(mood: CompanionMood): CompanionExpression {

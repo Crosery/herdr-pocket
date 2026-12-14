@@ -551,7 +551,6 @@ export function AssistantView({
   const callDuration = useCallClock(callStatus, callStartedAt, inCall);
   const sendLockRef = useRef(false);
   const sendSeqRef = useRef(0);
-  const lastSendRef = useRef<{ text: string; at: number } | null>(null);
   const clearComposerRef = useRef<() => void>(() => {});
   const readComposerRef = useRef<() => string>(() => "");
   const restoreComposerRef = useRef<(next: string) => void>(() => {});
@@ -566,12 +565,9 @@ export function AssistantView({
     const activeAttachments = attachmentsRef.current;
     const composed = buildAssistantMessageWithAttachments(raw, activeAttachments);
     const t = composed.trim();
-    const now = Date.now();
     if (!t || sendLockRef.current) return;
-    if (lastSendRef.current && lastSendRef.current.text === t && now - lastSendRef.current.at < 500) return;
     const mySendSeq = ++sendSeqRef.current;
     sendLockRef.current = true;
-    lastSendRef.current = { text: t, at: now };
     setSending(true);
     pinnedToBottomRef.current = true;
     setShowJumpToLatest(false);

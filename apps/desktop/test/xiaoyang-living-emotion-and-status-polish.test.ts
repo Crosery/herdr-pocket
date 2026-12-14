@@ -4,11 +4,14 @@ import { resolve } from "node:path";
 import test from "node:test";
 import type { AssistantItem, AssistantState } from "@herdr-pocket/protocol";
 import {
+  COMPANION_CHARACTERS,
   COMPANION_MOODS,
   COMPANION_MOOD_META,
   XIAOYANG_STYLE_OPTIONS,
   deriveCompanionMood,
   matchMessageEmotion,
+  resolveCompanionCharacter,
+  resolveCompanionMoodAsset,
   resolveUnifiedXiaoyangStyle,
   resolveXiaoyangMoodAsset,
 } from "../src/lib/assistantAvatarStore.ts";
@@ -228,7 +231,7 @@ test("FEAT-XIAOYANG-MOTION-01: original procedural SVG spring engine is numerica
   assert.doesNotMatch(thinkingOrbSrc, /asst-grok-sphere/);
 });
 
-test("FEAT-XIAOYANG-UNIFIED-01: avatar chooser renders single cohesive Xiaoyang character with zero multi-pet clutter or idle video decode", () => {
+test("FEAT-XIAOYANG-UNIFIED-01: avatar chooser renders effortless 8-companion living grid including restored color Xiaoyang and sidebar says 助理", () => {
   assert.deepEqual(
     XIAOYANG_STYLE_OPTIONS.map((o) => o.id),
     ["xiaoyang", "xiaoyang-ink"],
@@ -238,10 +241,30 @@ test("FEAT-XIAOYANG-UNIFIED-01: avatar chooser renders single cohesive Xiaoyang 
   assert.equal(resolveUnifiedXiaoyangStyle("kuro-cat"), "xiaoyang");
   assert.equal(resolveUnifiedXiaoyangStyle("xiaoyang"), "xiaoyang");
 
+  // 8 dynamic human-named companions including restored colorful anime Xiaoyang ("绵绵")
+  assert.equal(COMPANION_CHARACTERS.length, 8);
+  assert.equal(resolveCompanionCharacter("xiaoyang-color").name, "绵绵");
+  assert.equal(resolveCompanionCharacter("xiaoyang").name, "阿墨");
+  assert.equal(resolveCompanionCharacter("xiaoyang-ink").name, "团子");
+  for (const ch of COMPANION_CHARACTERS) {
+    const previewPath = resolve(DESKTOP_ROOT, "public/assets", ch.previewAsset);
+    assert.ok(existsSync(previewPath), `missing companion preview asset for ${ch.id}: ${ch.previewAsset}`);
+    for (const mood of COMPANION_MOODS) {
+      const moodAsset = resolveCompanionMoodAsset(ch.id, mood);
+      assert.ok(existsSync(resolve(DESKTOP_ROOT, "public/assets", moodAsset)), `missing mood asset ${moodAsset}`);
+    }
+  }
+
   assert.match(avatarChooserSrc, /XiaoyangLivingSvg/);
+  assert.match(avatarChooserSrc, /COMPANION_CHARACTERS/);
+  assert.match(avatarChooserSrc, /is-living-anim/);
   assert.match(avatarChooserSrc, /REEL_MOODS/);
   assert.doesNotMatch(avatarChooserSrc, /ASSISTANT_AVATAR_OPTIONS\.map/);
-  assert.match(avatarChooserSrc, /customMotionPacks\[styleId\]/);
+  assert.match(avatarChooserSrc, /customMotionPacks\[character\.id\]/);
+  const sidebarSrc = readFileSync(resolve(DESKTOP_ROOT, "src/shell/ShellSidebar.tsx"), "utf8");
+  assert.match(sidebarSrc, /<span className="grow truncate">助理<\/span>/);
+  assert.doesNotMatch(sidebarSrc, /<span className="grow truncate">小羊助理<\/span>/);
+  assert.doesNotMatch(assistantViewSrc, /lastSendRef/, "must not throttle retries with 500ms magic-number wall clock");
 });
 
 test("BUG-ASSISTANT-REALTIME-SCROLL-01: optimistic send deduplicates cleanly, clears stale busyLabel, and tracks streaming scroll signatures", async () => {
@@ -491,6 +514,28 @@ test("BUG-ASSISTANT-REALTIME-SCROLL-01: optimistic send deduplicates cleanly, cl
       true,
       "delayed DELETE from previous server must never wipe the newly selected server",
     );
+
+    // Race K: Optimistic send at exact 200-item canonical cap must NOT evict oldest canonical item on 503 failure
+    const snapshot120: AssistantItem[] = Array.from({ length: 120 }, (_, i) => ({
+      id: `snap-${i}`,
+      ts: 1000 + i,
+      role: i % 2 === 0 ? "user" : "assistant",
+      text: `snap ${i}`,
+    }));
+    applyAssistantState({ ...snapshot, items: snapshot120, busy: false });
+    for (let i = 0; i < 80; i += 1) {
+      onAssistantFrame({
+        type: "assistant_item",
+        item: { id: `ws-${i}`, ts: 2000 + i, role: i % 2 === 0 ? "user" : "assistant", text: `ws ${i}` },
+      });
+    }
+    assert.equal(assistantStore.get().items.length, 200);
+    assert.equal(assistantStore.get().items[0]!.id, "snap-0");
+    globalThis.fetch = (async () =>
+      new Response(JSON.stringify({ error: { message: "503 cap test" } }), { status: 503 })) as typeof fetch;
+    await assert.rejects(() => sendToAssistant("cap boundary send"), /503 cap test/);
+    assert.equal(assistantStore.get().items.length, 200, "503 optimistic rollback must keep all 200 canonical items");
+    assert.equal(assistantStore.get().items[0]!.id, "snap-0", "oldest canonical ID must never be evicted by optimistic send");
 
     // Race G: Unconfigured relay (ready=false) emitting assistant error clears optimistic busy cleanly
     assistantStore.set({ items: [], busy: false, busyLabel: null, ready: false, loaded: true, error: null });

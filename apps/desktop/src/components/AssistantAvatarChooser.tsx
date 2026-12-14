@@ -1,14 +1,15 @@
 import { memo, useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
 import { assetUrl } from "../lib/bridge";
 import {
+  COMPANION_CHARACTERS,
   COMPANION_MOOD_META,
-  XIAOYANG_STYLE_OPTIONS,
   assistantAvatarStore,
   moodToCompanionExpression,
   resolveAssistantMotionAsset,
-  resolveUnifiedXiaoyangStyle,
-  resolveXiaoyangMoodAsset,
+  resolveCompanionCharacter,
+  resolveCompanionMoodAsset,
   setAssistantAvatarId,
+  type CompanionCharacterId,
   type CompanionExpression,
   type CompanionMood,
 } from "../lib/assistantAvatarStore";
@@ -17,7 +18,7 @@ import { XiaoyangLivingSvg } from "./XiaoyangLivingSvg";
 import { computeAvatarTrayBounds } from "../lib/popoverLayout";
 export { computeAvatarTrayBounds };
 
-/** Core interactive mood states showcased inside the single-character Xiaoyang reel. */
+/** Core interactive mood states showcased inside the compact mood preview strip. */
 const REEL_MOODS: readonly CompanionMood[] = [
   "greeting",
   "happy",
@@ -65,13 +66,22 @@ function expressionToDefaultMood(expr?: CompanionExpression, busy = false): Comp
   return "idle";
 }
 
+function resolveDisplayName(assistantName: string, characterName: string): string {
+  const trimmed = assistantName.trim();
+  if (!trimmed || trimmed === "小羊" || trimmed === "墨线小羊" || trimmed === "小羊助理") {
+    return characterName;
+  }
+  return trimmed;
+}
+
 /**
- * Unified Single-Character Dynamic Xiaoyang Portrait + Live Emotion Reel.
+ * Dynamic Companion Portrait + Effortless 1-Click Character & Mood Picker.
  *
- * One cohesive character ("小羊") whose expression and action posture respond dynamically
- * to live conversation messages (zero-compute lexical emotion matching). Clicking opens a
- * clean reel of Xiaoyang's live expression states plus a style toggle between procedural
- * living vector motion (zero video-decoder overhead) and monochrome manga ink illustrations.
+ * - Curated 8-character roster with warm human names (阿墨, 绵绵, 团子, 豆包, 小黑, 柴宝, 阿狐, 滚滚),
+ *   including both monochrome manga Xiaoyang and the restored colorful animated Xiaoyang.
+ * - EVERY character animates dynamically (120Hz spring SVG for 团子, animated WebPs for 绵绵,
+ *   GPU-composited living kinetic motion + mood-reactive poses for all illustrated characters,
+ *   automatically paused when unfocused, hidden, idle, or under reduced-motion).
  */
 export const AssistantAvatarChooser = memo(function AssistantAvatarChooser({
   variant,
@@ -92,7 +102,7 @@ export const AssistantAvatarChooser = memo(function AssistantAvatarChooser({
 }) {
   const avatarId = assistantAvatarStore.use((s) => s.avatarId);
   const customMotionPacks = assistantAvatarStore.use((s) => s.customMotionPacks);
-  const styleId = resolveUnifiedXiaoyangStyle(avatarId);
+  const character = resolveCompanionCharacter(avatarId);
 
   const [open, setOpen] = useState(false);
   const [previewMood, setPreviewMood] = useState<CompanionMood | null>(null);
@@ -109,15 +119,16 @@ export const AssistantAvatarChooser = memo(function AssistantAvatarChooser({
       ? moodToCompanionExpression(effectiveMood)
       : (expression ?? moodToCompanionExpression(effectiveMood));
   const moodMeta = COMPANION_MOOD_META[effectiveMood] ?? COMPANION_MOOD_META.idle;
+  const displayName = resolveDisplayName(assistantName, character.name);
 
-  // Cohesive monochrome ink pose matching the live message mood
-  const inkSrc = assetUrl(resolveXiaoyangMoodAsset(effectiveMood));
+  // Live mood-reactive asset for the selected companion (monochrome poses, colorful animated WebP, or portrait)
+  const portraitSrc = assetUrl(resolveCompanionMoodAsset(character.id, effectiveMood));
 
   // Only decode a looping video clip if the user explicitly configured a custom motion clip;
-  // default Xiaoyang runs as a zero-decoder procedural SVG spring rig to keep WebView RAM/CPU low.
-  const customPackForStyle = customMotionPacks[styleId] ?? customMotionPacks[avatarId];
-  const rawCustomMotion = customPackForStyle
-    ? resolveAssistantMotionAsset(customPackForStyle === customMotionPacks[styleId] ? styleId : avatarId, effectiveExpression)
+  // default companions use zero-video living kinetic motion / animated WebP / procedural SVG.
+  const customPack = customMotionPacks[character.id] ?? customMotionPacks[avatarId];
+  const rawCustomMotion = customPack
+    ? resolveAssistantMotionAsset(customPack === customMotionPacks[character.id] ? character.id : avatarId, effectiveExpression)
     : null;
   const motionSrc = rawCustomMotion
     ? /^(?:https?:|blob:)/i.test(rawCustomMotion)
@@ -128,7 +139,6 @@ export const AssistantAvatarChooser = memo(function AssistantAvatarChooser({
   const reducedMotion = usePrefersReducedMotion();
   const playCustomMotion = Boolean(motionSrc && !reducedMotion);
 
-  // Pause/resume any custom motion video cleanly when tab hides or window blurs to keep idle GPU at 0%.
   useEffect(() => {
     if (!playCustomMotion) return;
     const syncPlayback = () => {
@@ -163,11 +173,11 @@ export const AssistantAvatarChooser = memo(function AssistantAvatarChooser({
     if (reducedMotion || prefersReducedMotion()) return;
     portraitRef.current?.animate?.(
       [
-        { transform: "scale(0.88) rotate(-6deg)" },
-        { transform: "scale(1.06) rotate(2.5deg)" },
+        { transform: "scale(0.88) rotate(-5deg)" },
+        { transform: "scale(1.06) rotate(2deg)" },
         { transform: "scale(1) rotate(0deg)" },
       ],
-      { duration: 380, easing: "cubic-bezier(0.34, 1.56, 0.64, 1)" },
+      { duration: 360, easing: "cubic-bezier(0.34, 1.56, 0.64, 1)" },
     );
   }, [reducedMotion]);
 
@@ -187,7 +197,7 @@ export const AssistantAvatarChooser = memo(function AssistantAvatarChooser({
       anchor.closest<HTMLElement>(".asst-dot-stage, .asst-chat, .v3-pane-body, main") ?? anchor.parentElement;
     const anchorRect = anchor.getBoundingClientRect();
     const containerRect = container?.getBoundingClientRect() ?? { left: 0, right: window.innerWidth };
-    const naturalWidth = reelRef.current?.scrollWidth || 444;
+    const naturalWidth = reelRef.current?.scrollWidth || 384;
     setTrayBounds(computeAvatarTrayBounds(anchorRect, containerRect, window.innerWidth, naturalWidth));
   }, []);
 
@@ -227,8 +237,8 @@ export const AssistantAvatarChooser = memo(function AssistantAvatarChooser({
     setOpen((v) => !v);
   };
 
-  const handleStylePick = (nextStyleId: "xiaoyang" | "xiaoyang-ink") => {
-    setAssistantAvatarId(nextStyleId);
+  const handleCharacterPick = (nextId: CompanionCharacterId) => {
+    setAssistantAvatarId(nextId);
     playPop();
   };
 
@@ -238,15 +248,14 @@ export const AssistantAvatarChooser = memo(function AssistantAvatarChooser({
   };
 
   const portraitPx = variant === "welcome" ? 104 : 58;
-  const centerIdx = (REEL_MOODS.length - 1) / 2;
 
   return (
     <div
       ref={wrapRef}
-      className={`asst-avatar-stage is-${variant} is-expr-${effectiveExpression} is-mood-${effectiveMood}${open ? " is-open" : ""}${busy ? " is-thinking" : ""}${playCustomMotion ? " has-motion" : ""}`}
+      className={`asst-avatar-stage is-${variant} is-expr-${effectiveExpression} is-mood-${effectiveMood}${open ? " is-open" : ""}${busy ? " is-thinking" : ""}${playCustomMotion ? " has-motion" : ""} has-living-motion`}
       data-expression={effectiveExpression}
       data-mood={effectiveMood}
-      data-avatar-style={styleId}
+      data-avatar-style={character.id}
       data-testid={variant === "welcome" ? "assistant-avatar-welcome" : "assistant-avatar-header"}
     >
       {variant === "welcome" && greetingBubble ? (
@@ -260,12 +269,12 @@ export const AssistantAvatarChooser = memo(function AssistantAvatarChooser({
         aria-expanded={open}
         aria-haspopup="listbox"
         data-testid="assistant-avatar-trigger"
-        title={`${assistantName} · 当前情绪：${moodMeta.label}（${moodMeta.tagline}，点击查看动态表情与切换风格）`}
+        title={`${displayName} · 当前情绪：${moodMeta.label}（点击一键切换搭档形象与动态表情）`}
         onClick={handleToggle}
       >
         <span className={variant === "welcome" ? "asst-dot-welcome-aura" : "asst-dot-mascot-halo"} aria-hidden="true" />
-        <span className="asst-bighead-frame">
-          {styleId === "xiaoyang-ink" && !playCustomMotion ? (
+        <span className={`asst-bighead-frame is-living-anim is-anim-${effectiveMood}`}>
+          {character.kind === "living-svg" && !playCustomMotion ? (
             <XiaoyangLivingSvg
               mood={effectiveMood}
               size={portraitPx}
@@ -275,9 +284,9 @@ export const AssistantAvatarChooser = memo(function AssistantAvatarChooser({
             />
           ) : (
             <img
-              src={inkSrc}
-              alt={`${assistantName}（${moodMeta.label}）`}
-              className="asst-bighead-img"
+              src={portraitSrc}
+              alt={`${displayName}（${moodMeta.label}）`}
+              className="asst-bighead-img is-living-img"
               width={portraitPx}
               height={portraitPx}
             />
@@ -287,7 +296,7 @@ export const AssistantAvatarChooser = memo(function AssistantAvatarChooser({
               ref={videoRef}
               key={motionSrc}
               src={motionSrc}
-              poster={inkSrc}
+              poster={portraitSrc}
               className="asst-bighead-video"
               autoPlay
               loop
@@ -300,7 +309,7 @@ export const AssistantAvatarChooser = memo(function AssistantAvatarChooser({
         </span>
         {variant === "header" ? (
           <span className="asst-dot-name-pill">
-            <span>{assistantName}</span>
+            <span>{displayName}</span>
             {effectiveMood !== "idle" ? (
               <span className={`asst-expr-mood-tag is-${effectiveExpression} is-mood-${effectiveMood}`}>
                 {moodMeta.label}
@@ -314,7 +323,7 @@ export const AssistantAvatarChooser = memo(function AssistantAvatarChooser({
       {open ? (
         <div
           ref={reelRef}
-          className="asst-avatar-reel-pop"
+          className="asst-avatar-reel-pop is-companion-picker"
           style={
             trayBounds
               ? {
@@ -324,82 +333,83 @@ export const AssistantAvatarChooser = memo(function AssistantAvatarChooser({
               : undefined
           }
         >
-          <div className="asst-avatar-style-bar" role="group" aria-label="小羊表现风格">
+          <div className="asst-avatar-style-bar">
             <span className="asst-avatar-style-title">
-              {assistantName} · {previewMood ? `预览「${moodMeta.label}」` : `自动感知（${moodMeta.label}）`}
+              选择搭档 · {character.name}（{previewMood ? `预览${moodMeta.label}` : moodMeta.label}）
             </span>
-            <div className="asst-avatar-style-seg">
-              {XIAOYANG_STYLE_OPTIONS.map((st) => {
-                const active = st.id === styleId;
-                return (
-                  <button
-                    key={st.id}
-                    type="button"
-                    data-style-id={st.id}
-                    aria-pressed={active}
-                    className={`asst-avatar-expr-pill${active ? " is-active" : ""}`}
-                    title={st.tagline}
-                    onClick={() => handleStylePick(st.id)}
-                  >
-                    {st.label}
-                  </button>
-                );
-              })}
-              {previewMood ? (
-                <button
-                  type="button"
-                  className="asst-avatar-expr-pill"
-                  onClick={() => setPreviewMood(null)}
-                >
-                  恢复自动
-                </button>
-              ) : null}
-            </div>
+            {previewMood ? (
+              <button
+                type="button"
+                className="asst-avatar-expr-pill"
+                onClick={() => setPreviewMood(null)}
+              >
+                恢复自动
+              </button>
+            ) : null}
           </div>
 
           <div
-            className="asst-avatar-reel"
+            className="asst-companion-grid"
             role="listbox"
-            aria-label="小羊动态表情与动作状态"
+            aria-label="选择助理搭档形象"
             data-testid="assistant-avatar-reel"
           >
-            {REEL_MOODS.map((m, idx) => {
-              const meta = COMPANION_MOOD_META[m];
-              const active = effectiveMood === m;
-              const offset = idx - centerIdx;
-              const dist = Math.abs(offset);
-              const rollX = Math.round(-offset * 34);
-              const rollDeg = Math.round(-offset * 22);
+            {COMPANION_CHARACTERS.map((ch, idx) => {
+              const active = ch.id === character.id;
+              const colOffset = (idx % 4) - 1.5;
+              const rollX = Math.round(-colOffset * 18);
+              const rollDeg = Math.round(-colOffset * 6);
               return (
                 <button
-                  key={m}
+                  key={ch.id}
                   type="button"
                   role="option"
                   aria-selected={active}
-                  data-mood-id={m}
-                  className={`asst-avatar-reel-item${active ? " is-active" : ""}`}
+                  data-style-id={ch.id}
+                  className={`asst-companion-card${active ? " is-active" : ""}`}
                   style={{
                     ["--reel-x" as string]: `${rollX}px`,
                     ["--reel-rot" as string]: `${rollDeg}deg`,
-                    ["--reel-delay" as string]: `${Math.round(dist * 28)}ms`,
+                    ["--reel-delay" as string]: `${Math.round(Math.abs(colOffset) * 24)}ms`,
                   }}
-                  title={`${meta.label} · ${meta.tagline}`}
-                  onClick={() => handleMoodPreview(m)}
+                  title={`${ch.name} · ${ch.tagline}（带动态表情）`}
+                  onClick={() => handleCharacterPick(ch.id)}
                 >
-                  <span className="asst-avatar-reel-ring">
-                    {styleId === "xiaoyang-ink" ? (
-                      <XiaoyangLivingSvg mood={m} size={46} animated={false} reducedMotion />
+                  <span className="asst-companion-card-ring">
+                    {ch.kind === "living-svg" ? (
+                      <XiaoyangLivingSvg mood={effectiveMood} size={46} animated={false} reducedMotion />
                     ) : (
                       <img
-                        src={assetUrl(meta.inkAsset)}
-                        alt={meta.label}
+                        src={assetUrl(ch.previewAsset)}
+                        alt={ch.name}
                         width={46}
                         height={46}
                         className="asst-avatar-reel-img"
                       />
                     )}
                   </span>
-                  <span className="asst-avatar-reel-label">{meta.label}</span>
+                  <span className="asst-companion-card-name">{ch.name}</span>
+                  <span className="asst-companion-card-sub">{ch.tagline}</span>
+                </button>
+              );
+            })}
+          </div>
+
+          <div className="asst-mood-strip" role="group" aria-label="动态表情预览">
+            {REEL_MOODS.map((m) => {
+              const meta = COMPANION_MOOD_META[m];
+              const active = effectiveMood === m;
+              return (
+                <button
+                  key={m}
+                  type="button"
+                  data-mood-id={m}
+                  aria-pressed={active}
+                  className={`asst-avatar-expr-pill${active ? " is-active" : ""}`}
+                  title={`${meta.label} · ${meta.tagline}`}
+                  onClick={() => handleMoodPreview(m)}
+                >
+                  {meta.label}
                 </button>
               );
             })}

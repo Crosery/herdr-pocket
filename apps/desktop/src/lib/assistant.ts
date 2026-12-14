@@ -157,6 +157,25 @@ let serverBusyMutationSeq = 0;
 const itemMutationSeqById = new Map<string, number>();
 const pendingOptimisticSends = new Map<string, PendingOptimisticSend>();
 
+const CANONICAL_HISTORY_LIMIT = 200;
+
+/**
+ * Caps ONLY canonical server items to `CANONICAL_HISTORY_LIMIT` while keeping in-flight
+ * optimistic entries outside the confirmed quota so a failed optimistic send never evicts
+ * an existing canonical message from local history.
+ */
+function capAssistantItems(items: readonly AssistantItem[]): AssistantItem[] {
+  const canonical: AssistantItem[] = [];
+  const optimistic: AssistantItem[] = [];
+  for (const item of items) {
+    if (isOptimisticUserItem(item)) optimistic.push(item);
+    else canonical.push(item);
+  }
+  const keptCanonical = byTime(canonical).slice(-CANONICAL_HISTORY_LIMIT);
+  if (optimistic.length === 0) return keptCanonical;
+  return byTime([...keptCanonical, ...optimistic]);
+}
+
 function isOptimisticUserItem(item: AssistantItem): boolean {
   return item.role === "user" && item.id.startsWith(OPTIMISTIC_ITEM_PREFIX);
 }
@@ -297,7 +316,7 @@ export function applyAssistantState(s: AssistantState, meta?: ApplyAssistantStat
       mergedById.set(prevItem.id, prevItem);
     }
 
-    const merged = byTime([...mergedById.values()]).slice(-200);
+    const merged = capAssistantItems([...mergedById.values()]);
     const { busy, busyLabel } = computeEffectiveBusyState(activeServer, epochAtApply);
     return {
       ...prev,
@@ -339,11 +358,11 @@ export function upsertAssistantItem(item: AssistantItem): void {
       const shouldDropBusy = !prev.ready && !serverBusy;
       return {
         ...prev,
-        items: byTime(next).slice(-200),
+        items: capAssistantItems(next),
         ...(shouldDropBusy ? computeEffectiveBusyState(activeServer, epochNow) : {}),
       };
     }
-    const items = [...prev.items, item].sort((a, b) => a.ts - b.ts).slice(-200);
+    const items = capAssistantItems([...prev.items, item]);
     if (item.role === "assistant" && item.error) {
       serverBusy = false;
       serverBusyLabel = null;
@@ -625,7 +644,7 @@ export async function sendToAssistant(text: string): Promise<void> {
     const { busy, busyLabel } = computeEffectiveBusyState(server, sendEpoch);
     return {
       ...prev,
-      items: [...prev.items, optimisticItem].sort((a, b) => a.ts - b.ts).slice(-200),
+      items: capAssistantItems([...prev.items, optimisticItem]),
       busy,
       busyLabel,
     };
@@ -645,7 +664,7 @@ export async function sendToAssistant(text: string): Promise<void> {
         ? filtered.map((x) => (x.id === r.item.id ? r.item : x))
         : [...filtered, r.item];
       const nextBusyPatch = !prev.ready ? computeEffectiveBusyState(server, sendEpoch) : {};
-      return { ...prev, items: byTime(next).slice(-200), ...nextBusyPatch };
+      return { ...prev, items: capAssistantItems(next), ...nextBusyPatch };
     });
   } catch (err) {
     const current = pendingOptimisticSends.get(optId);
