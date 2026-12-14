@@ -976,6 +976,9 @@ pub use commands::{
     stage_local_attachment_to_dir, trim_mem_html_previews, LocalFileSlice, ResolvedLocalFile,
     MEM_HTML_PRESSURE_MAX_BYTES, MEM_HTML_TOTAL_MAX_BYTES,
 };
+#[cfg(target_os = "macos")]
+pub use config::MacosConfigWatcher;
+pub use config::write_atomic as write_config_atomic;
 pub use drag_paths::DraggedOsItem;
 
 pub(crate) const MAX_UNRANGED_LOCAL_GET_BYTES: u64 = 128 * 1024 * 1024;

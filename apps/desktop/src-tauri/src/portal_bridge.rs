@@ -39,7 +39,7 @@ mod mac {
     static INPUT_WORKER: OnceLock<Mutex<WorkerSlot>> = OnceLock::new();
     static CAPTURE_WORKER_PID: AtomicU32 = AtomicU32::new(0);
     static INPUT_WORKER_PID: AtomicU32 = AtomicU32::new(0);
-    static REAPER_RUNNING: AtomicBool = AtomicBool::new(false);
+    static REAPER_HANDOFF: crate::energy::ReaperHandoff = crate::energy::ReaperHandoff::new();
 
     #[derive(Debug, Deserialize)]
     #[serde(rename_all = "camelCase")]
@@ -154,11 +154,16 @@ mod mac {
         })
     }
 
+    fn has_live_workers() -> bool {
+        CAPTURE_WORKER_PID.load(Ordering::SeqCst) != 0
+            || INPUT_WORKER_PID.load(Ordering::SeqCst) != 0
+    }
+
     fn ensure_idle_reaper_started() {
-        if !RUNNING.load(Ordering::Acquire) {
+        if !RUNNING.load(Ordering::SeqCst) {
             return;
         }
-        if REAPER_RUNNING.swap(true, Ordering::AcqRel) {
+        if !REAPER_HANDOFF.try_claim_start() {
             return;
         }
         let check_every = Duration::from_secs(crate::energy::PORTAL_REAPER_CHECK_SECS);
@@ -168,20 +173,21 @@ mod mac {
                 let _ = crate::qos::set_current_thread_qos(crate::qos::QosClass::Background);
                 loop {
                     std::thread::sleep(check_every);
-                    if !RUNNING.load(Ordering::Acquire) {
-                        break;
+                    if !RUNNING.load(Ordering::SeqCst) {
+                        REAPER_HANDOFF.force_release();
+                        return;
                     }
                     let _ = reap_idle_workers(false);
-                    let any_alive = CAPTURE_WORKER_PID.load(Ordering::Acquire) != 0
-                        || INPUT_WORKER_PID.load(Ordering::Acquire) != 0;
-                    if !any_alive {
-                        break;
+                    if !has_live_workers()
+                        && REAPER_HANDOFF
+                            .try_release_if_idle(|| RUNNING.load(Ordering::SeqCst) && has_live_workers())
+                    {
+                        return;
                     }
                 }
-                REAPER_RUNNING.store(false, Ordering::Release);
             });
         if spawned.is_err() {
-            REAPER_RUNNING.store(false, Ordering::Release);
+            REAPER_HANDOFF.force_release();
         }
     }
 
@@ -212,7 +218,7 @@ mod mac {
             if should_reap {
                 if let Some(old) = slot.worker.take() {
                     let idle_secs = now.saturating_duration_since(old.last_used).as_secs();
-                    pid_slot.store(0, Ordering::Release);
+                    pid_slot.store(0, Ordering::SeqCst);
                     old.stop();
                     reaped += 1;
                     logging::info(
@@ -295,12 +301,14 @@ mod mac {
             };
             if need_respawn {
                 if let Some(old) = slot.worker.take() {
-                    pid_slot.store(0, Ordering::Release);
+                    pid_slot.store(0, Ordering::SeqCst);
                     old.stop();
                 }
                 match spawn_worker(helper, sig.clone(), want_bin) {
                     Ok(w) => {
-                        pid_slot.store(w.child.id(), Ordering::Release);
+                        // Publish worker PID with SeqCst BEFORE claiming reaper ownership so the
+                        // Dekker handoff in `REAPER_HANDOFF` can never strand a live worker.
+                        pid_slot.store(w.child.id(), Ordering::SeqCst);
                         slot.worker = Some(w);
                         ensure_idle_reaper_started();
                     }
@@ -327,7 +335,7 @@ mod mac {
                 || w.stdin.flush().is_err()
             {
                 if let Some(old) = slot.worker.take() {
-                    pid_slot.store(0, Ordering::Release);
+                    pid_slot.store(0, Ordering::SeqCst);
                     old.stop();
                 }
                 continue;

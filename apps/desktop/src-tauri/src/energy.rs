@@ -119,6 +119,61 @@ pub fn should_reap_portal_worker(idle_for: Duration, force: bool, window_visible
     idle_for >= Duration::from_secs(ttl_secs)
 }
 
+/// Lock-free Dekker (`SeqCst`) lifecycle coordinator for a self-terminating background reaper.
+///
+/// Prevents the TOCTOU race where a reaper observes 0 live workers and prepares to exit while a
+/// concurrent spawner publishes a new worker, sees `running == true`, and skips spawning a
+/// replacement reaper. Callers MUST publish worker liveness (`SeqCst`) before calling
+/// [`Self::try_claim_start`], and the exiting reaper MUST call [`Self::try_release_if_idle`]
+/// instead of blindly storing `false`.
+#[derive(Debug)]
+pub struct ReaperHandoff {
+    running: AtomicBool,
+}
+
+impl Default for ReaperHandoff {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl ReaperHandoff {
+    pub const fn new() -> Self {
+        Self {
+            running: AtomicBool::new(false),
+        }
+    }
+
+    /// Attempts to claim ownership to spawn a reaper thread (`false -> true`, `SeqCst`).
+    pub fn try_claim_start(&self) -> bool {
+        self.running
+            .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+            .is_ok()
+    }
+
+    /// Attempts to exit when the reaper thinks no live work remains.
+    /// Publishes `running = false` (`SeqCst`), then re-checks `has_live_work()`. If new live
+    /// work arrived concurrently and we win `false -> true`, returns `false` so the caller stays
+    /// in its loop and never leaves a live worker unreaped.
+    pub fn try_release_if_idle<F: Fn() -> bool>(&self, has_live_work: F) -> bool {
+        self.running.store(false, Ordering::SeqCst);
+        if has_live_work() && self.try_claim_start() {
+            false
+        } else {
+            true
+        }
+    }
+
+    /// Unconditionally releases ownership (on process shutdown or thread spawn failure).
+    pub fn force_release(&self) {
+        self.running.store(false, Ordering::SeqCst);
+    }
+
+    pub fn is_running(&self) -> bool {
+        self.running.load(Ordering::SeqCst)
+    }
+}
+
 /// Decides whether background `warm_pool` standby shell refills are permitted right now.
 /// Refills pause while the window is hidden or memory pressure is active to avoid spawning
 /// idle login shells in the background; on-demand `Cmd+T` still works immediately via fallback.
@@ -293,6 +348,87 @@ pub enum KernelMemoryPressure {
     Critical,
 }
 
+impl KernelMemoryPressure {
+    /// Strict numeric severity rank (`Normal < Warn < Critical`) for escalation checks.
+    pub const fn severity_rank(self) -> u8 {
+        match self {
+            Self::Normal => 0,
+            Self::Warn => 1,
+            Self::Critical => 2,
+        }
+    }
+}
+
+/// Decision emitted by [`KernelMemoryPressureGate`] for each kernel pressure transition.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum KernelPressureAction {
+    /// Kernel returned to normal pressure: clear active flags and emit clear event.
+    Clear,
+    /// Activate, escalate (`Warn -> Critical`), start a fresh episode after `Normal`, or
+    /// refresh after cooldown elapsed during sustained pressure.
+    Trigger(KernelMemoryPressure),
+    /// Duplicate same-or-lower severity burst within the active episode cooldown window.
+    Suppress,
+}
+
+/// Episode- and severity-aware rate-limiting gate for kernel memory-pressure signals.
+///
+/// Invariants:
+/// - `Normal` immediately clears the active episode so any subsequent pressure episode
+///   (`Warn` or `Critical`) triggers immediately without waiting for a prior cooldown.
+/// - Severity escalation (`Warn -> Critical`) ALWAYS triggers immediately inside cooldown.
+/// - Repeated same-or-lower severity signals (`Warn -> Warn`, `Critical -> Critical`, or
+///   `Critical -> Warn`) within the same ongoing episode are coalesced for `cooldown`
+///   without lowering the recorded active severity (preventing `Critical -> Warn -> Critical`
+///   cooldown bypasses).
+#[derive(Debug)]
+pub struct KernelMemoryPressureGate {
+    cooldown: Duration,
+    active_level: Option<KernelMemoryPressure>,
+    last_emitted: Option<Instant>,
+}
+
+impl KernelMemoryPressureGate {
+    pub const fn new(cooldown: Duration) -> Self {
+        Self {
+            cooldown,
+            active_level: None,
+            last_emitted: None,
+        }
+    }
+
+    pub const fn active_level(&self) -> Option<KernelMemoryPressure> {
+        self.active_level
+    }
+
+    pub fn on_signal(&mut self, kind: KernelMemoryPressure, now: Instant) -> KernelPressureAction {
+        match kind {
+            KernelMemoryPressure::Normal => {
+                self.active_level = None;
+                self.last_emitted = None;
+                KernelPressureAction::Clear
+            }
+            KernelMemoryPressure::Warn | KernelMemoryPressure::Critical => {
+                let is_fresh_episode = self.active_level.is_none();
+                let is_escalation = self
+                    .active_level
+                    .is_some_and(|prev| kind.severity_rank() > prev.severity_rank());
+                let cooldown_elapsed = self
+                    .last_emitted
+                    .map(|prev| now.saturating_duration_since(prev) >= self.cooldown)
+                    .unwrap_or(true);
+                if is_fresh_episode || is_escalation || cooldown_elapsed {
+                    self.active_level = Some(kind);
+                    self.last_emitted = Some(now);
+                    KernelPressureAction::Trigger(kind)
+                } else {
+                    KernelPressureAction::Suppress
+                }
+            }
+        }
+    }
+}
+
 /// Bitmask constants from `<dispatch/source.h>`.
 pub const DISPATCH_MEMORYPRESSURE_NORMAL: usize = 0x01;
 pub const DISPATCH_MEMORYPRESSURE_WARN: usize = 0x02;
@@ -459,9 +595,9 @@ pub fn start_os_monitors(app: &AppHandle) {
 mod mac_pressure {
     use super::{
         classify_kernel_memory_pressure_flags, handle_memory_pressure, handle_memory_pressure_clear,
-        CooldownGate, KernelMemoryPressure, DISPATCH_MEMORYPRESSURE_CRITICAL,
-        DISPATCH_MEMORYPRESSURE_NORMAL, DISPATCH_MEMORYPRESSURE_WARN,
-        KERNEL_MEMORY_PRESSURE_COOLDOWN_SECS,
+        KernelMemoryPressure, KernelMemoryPressureGate, KernelPressureAction,
+        DISPATCH_MEMORYPRESSURE_CRITICAL, DISPATCH_MEMORYPRESSURE_NORMAL,
+        DISPATCH_MEMORYPRESSURE_WARN, KERNEL_MEMORY_PRESSURE_COOLDOWN_SECS,
     };
     use serde_json::json;
     use std::ffi::c_void;
@@ -473,7 +609,7 @@ mod mac_pressure {
     static STARTED: AtomicBool = AtomicBool::new(false);
     static APP: OnceLock<AppHandle> = OnceLock::new();
     static SOURCE_PTR: OnceLock<usize> = OnceLock::new();
-    static COOLDOWN: OnceLock<Mutex<CooldownGate>> = OnceLock::new();
+    static PRESSURE_GATE: OnceLock<Mutex<KernelMemoryPressureGate>> = OnceLock::new();
 
     extern "C" {
         static _dispatch_source_type_memorypressure: c_void;
@@ -493,6 +629,7 @@ mod mac_pressure {
         );
         fn dispatch_source_get_data(source: *mut c_void) -> usize;
         fn dispatch_resume(object: *mut c_void);
+        fn dispatch_release(object: *mut c_void);
     }
 
     extern "C" fn on_kernel_memory_pressure(_ctx: *mut c_void) {
@@ -506,28 +643,25 @@ mod mac_pressure {
         let Some(kind) = classify_kernel_memory_pressure_flags(flags) else {
             return;
         };
-        match kind {
-            KernelMemoryPressure::Normal => {
+        let gate = PRESSURE_GATE.get_or_init(|| {
+            Mutex::new(KernelMemoryPressureGate::new(Duration::from_secs(
+                KERNEL_MEMORY_PRESSURE_COOLDOWN_SECS,
+            )))
+        });
+        let action = gate
+            .lock()
+            .map(|mut g| g.on_signal(kind, Instant::now()))
+            .unwrap_or(KernelPressureAction::Suppress);
+        match action {
+            KernelPressureAction::Clear => {
                 handle_memory_pressure_clear();
                 let _ = app.emit(
                     "pocket:memory-pressure-clear",
                     json!({ "source": "macos-kernel" }),
                 );
             }
-            KernelMemoryPressure::Warn | KernelMemoryPressure::Critical => {
-                let gate = COOLDOWN.get_or_init(|| {
-                    Mutex::new(CooldownGate::new(Duration::from_secs(
-                        KERNEL_MEMORY_PRESSURE_COOLDOWN_SECS,
-                    )))
-                });
-                let allowed = gate
-                    .lock()
-                    .map(|mut g| g.try_acquire(Instant::now()))
-                    .unwrap_or(false);
-                if !allowed {
-                    return;
-                }
-                let level = if kind == KernelMemoryPressure::Critical {
+            KernelPressureAction::Trigger(triggered) => {
+                let level = if triggered == KernelMemoryPressure::Critical {
                     "hard"
                 } else {
                     "soft"
@@ -546,6 +680,7 @@ mod mac_pressure {
                     }),
                 );
             }
+            KernelPressureAction::Suppress => {}
         }
     }
 
@@ -569,6 +704,7 @@ mod mac_pressure {
                 queue,
             );
             if src.is_null() {
+                dispatch_release(queue);
                 return;
             }
             let _ = SOURCE_PTR.set(src as usize);

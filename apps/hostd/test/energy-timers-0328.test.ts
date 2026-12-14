@@ -62,6 +62,74 @@ describe("Hostd Energy, Idle Wakeup & Portal Frame Cache Eviction (0328)", () =>
     }
   });
 
+  it("activates 20ms histogram immediately via notifyActivity() for sub-interval sessions and resists +24h Date.now() jumps", async (t) => {
+    let activeStreams = 0;
+    let wallMs = Date.now();
+    let monoMs = 1_000;
+    t.mock.method(Date, "now", () => wallMs);
+
+    const events: Array<{ kind: string; data: Record<string, unknown> }> = [];
+    // Large pulse interval (120ms) simulates the production 60s pulse window.
+    const telemetry = startHostTelemetry(
+      (_level, kind, _msg, data) => events.push({ kind, data }),
+      () => ({ agentCount: 2, activeStreams, directPeers: 0 }),
+      120,
+      { monotonicNowMs: () => monoMs },
+    );
+
+    try {
+      // Starts idle with histogram disabled (0 idle wakeups/s).
+      assert.equal(telemetry.isHistogramEnabled(), false);
+
+      // Jump wall-clock FORWARD by +24 hours while idle; monotonic clock advances normally (+120ms).
+      wallMs += 86_400_000;
+      monoMs += 120;
+      await new Promise((r) => setTimeout(r, 150));
+      const idlePulses = events.filter((e) => e.kind === "sys.host_pulse" && e.data.elSampleMode === "idle");
+      assert.ok(idlePulses.length >= 1, "expected idle pulse after +24h Date.now() jump");
+      const idlePulse = idlePulses[idlePulses.length - 1]!;
+      assert.equal(idlePulse.data.elMaxMs, 0, "+24h wall-clock step must NEVER fabricate an 86400000ms idle stall");
+      assert.equal(idlePulse.data.elP99Ms, 0);
+      assert.equal(idlePulse.data.elMeanMs, 0);
+
+      // Sub-interval active session: starts AND finishes before the next pulse tick.
+      // notifyActivity() must activate the 20ms histogram IMMEDIATELY instead of waiting for the next tick.
+      activeStreams = 1;
+      telemetry.notifyActivity();
+      assert.equal(telemetry.isHistogramEnabled(), true, "histogram must enable immediately when activity starts");
+      await new Promise((r) => setTimeout(r, 45));
+
+      // Session finishes before next pulse: notifyActivity() disables histogram immediately (back to 0 idle wakeups),
+      // while preserving recorded samples until the upcoming pulse reports them.
+      activeStreams = 0;
+      telemetry.notifyActivity();
+      assert.equal(telemetry.isHistogramEnabled(), false, "histogram must disable immediately once activity stops");
+
+      monoMs += 120;
+      const beforePulse = events.length;
+      await new Promise((r) => setTimeout(r, 160));
+      const postSessionPulses = events.slice(beforePulse).filter((e) => e.kind === "sys.host_pulse");
+      assert.ok(postSessionPulses.length >= 1, "expected pulse after short sub-interval session");
+      assert.equal(
+        postSessionPulses[0]!.data.elSampleMode,
+        "active",
+        "sub-interval active session must be reported with active 20ms histogram stats on next pulse",
+      );
+      assert.equal(postSessionPulses[0]!.data.elResolutionMs, EVENT_LOOP_HISTOGRAM_RESOLUTION_MS);
+
+      // Subsequent pulse while still idle returns cleanly to idle mode.
+      monoMs += 120;
+      const beforeNextIdle = events.length;
+      await new Promise((r) => setTimeout(r, 160));
+      const nextIdlePulses = events
+        .slice(beforeNextIdle)
+        .filter((e) => e.kind === "sys.host_pulse" && e.data.elSampleMode === "idle");
+      assert.ok(nextIdlePulses.length >= 1, "must return to idle mode after draining active session samples");
+    } finally {
+      telemetry();
+    }
+  });
+
   it("empirically cuts idle OS interrupt wakeups to near-zero on macOS when startHostTelemetry runs idle", () => {
     if (process.platform !== "darwin") return;
     const sysTelPath = resolve(import.meta.dirname, "../src/sysTelemetry.ts");
@@ -154,9 +222,136 @@ print(f"{measure(0):.2f},{measure(1):.2f}")
       assert.ok(priv.lastFrameCache.size <= 16, `expected <= 16 1MiB frames, got ${priv.lastFrameCache.size}`);
 
       // Advancing past 2s retain TTL must evict all idle frame buffers down to 0 bytes.
-      priv.evictExpiredLastFrames(Date.now() + 5_000);
+      priv.evictExpiredLastFrames(performance.now() + 5_000);
       assert.equal(priv.lastFrameCache.size, 0, "idle frame cache must evict to 0 entries");
       assert.equal(priv.lastFrameCacheBytes, 0, "idle frame cache must evict to 0 bytes");
+    } finally {
+      driver.dispose();
+    }
+  });
+
+  it("OsCaptureDriver skips caching oversized single frames (> 16 MiB) even when cache is empty", async () => {
+    const driver = new OsCaptureDriver({
+      platform: "darwin",
+      hasCmd: () => false,
+    });
+    const priv = driver as unknown as {
+      captureWindowUncached: (id: string) => Promise<{
+        width: number;
+        height: number;
+        mime: string;
+        rawBytes?: Buffer;
+        data?: string;
+        at: number;
+      }>;
+      lastFrameCache: Map<string, { at: number; bytes: number; frame: unknown }>;
+      lastFrameCacheBytes: number;
+    };
+
+    try {
+      // Seed a normal 1 MiB cached frame for win-big.
+      priv.captureWindowUncached = async () => ({
+        width: 1280,
+        height: 720,
+        mime: "image/jpeg",
+        rawBytes: Buffer.alloc(1024 * 1024, 0x11),
+        at: Date.now(),
+      });
+      await driver.captureWindow("win-big", { maxWidth: 1280, quality: 70, skipBase64: true });
+      assert.equal(priv.lastFrameCache.size, 1);
+
+      // Oversized 17 MiB rawBytes frame on same key must evict the old key and NEVER be inserted.
+      priv.captureWindowUncached = async () => ({
+        width: 2560,
+        height: 1440,
+        mime: "image/jpeg",
+        rawBytes: Buffer.alloc(17 * 1024 * 1024, 0x22),
+        at: Date.now(),
+      });
+      const bigRes = await driver.captureWindow("win-big", {
+        maxWidth: 1280,
+        quality: 70,
+        skipBase64: true,
+        sinceNativeSeq: "1",
+      });
+      assert.equal(bigRes?.rawBytes?.byteLength, 17 * 1024 * 1024);
+      assert.equal(priv.lastFrameCache.size, 0, "oversized raw frame must not enter empty cache");
+      assert.equal(priv.lastFrameCacheBytes, 0, "oversized raw frame must leave 0 cached bytes");
+
+      // Combined rawBytes (9 MiB) + base64 data (8 MiB) = 17 MiB > 16 MiB must also be skipped.
+      priv.captureWindowUncached = async () => ({
+        width: 2560,
+        height: 1440,
+        mime: "image/jpeg",
+        rawBytes: Buffer.alloc(9 * 1024 * 1024, 0x33),
+        data: "A".repeat(8 * 1024 * 1024),
+        at: Date.now(),
+      });
+      const comboRes = await driver.captureWindow("win-combo", { maxWidth: 1280, quality: 70, skipBase64: true });
+      assert.ok(comboRes?.rawBytes && comboRes?.data);
+      assert.equal(priv.lastFrameCache.size, 0, "oversized combined raw+base64 frame must not enter cache");
+      assert.equal(priv.lastFrameCacheBytes, 0);
+    } finally {
+      driver.dispose();
+    }
+  });
+
+  it("OsCaptureDriver lastFrameCache TTL uses monotonic clock and resists -24h backward Date.now() jumps", async (t) => {
+    let monoMs = 10_000;
+    let wallMs = Date.now();
+    t.mock.method(Date, "now", () => wallMs);
+
+    const driver = new OsCaptureDriver({
+      platform: "darwin",
+      hasCmd: () => false,
+      monotonicNowMs: () => monoMs,
+    });
+    const priv = driver as unknown as {
+      captureWindowUncached: (id: string) => Promise<{
+        width: number;
+        height: number;
+        mime: string;
+        rawBytes: Buffer;
+        at: number;
+      }>;
+      lastFrameCache: Map<string, { at: number; bytes: number; frame: unknown }>;
+      lastFrameCacheBytes: number;
+      evictExpiredLastFrames: (now?: number) => void;
+    };
+
+    let captureCalls = 0;
+    priv.captureWindowUncached = async () => {
+      captureCalls += 1;
+      return {
+        width: 1280,
+        height: 720,
+        mime: "image/jpeg",
+        rawBytes: Buffer.alloc(64 * 1024, captureCalls),
+        at: wallMs,
+      };
+    };
+
+    try {
+      await driver.captureWindow("win-clock", { maxWidth: 1280, quality: 70, skipBase64: true });
+      assert.equal(captureCalls, 1);
+      assert.equal(priv.lastFrameCache.size, 1);
+
+      // Step wall-clock BACKWARD by 24 hours; monotonic clock advances by only 10ms (< 45ms TTL) => cache hit.
+      wallMs -= 86_400_000;
+      monoMs += 10;
+      await driver.captureWindow("win-clock", { maxWidth: 1280, quality: 70, skipBase64: true });
+      assert.equal(captureCalls, 1, "cache hit must follow monotonic age even after -24h wall-clock step");
+
+      // Advance monotonic clock past 45ms short reuse TTL (wall-clock still -24h!) => MUST miss cache.
+      monoMs += 100;
+      await driver.captureWindow("win-clock", { maxWidth: 1280, quality: 70, skipBase64: true });
+      assert.equal(captureCalls, 2, "cache must expire monotonically despite -24h wall-clock step");
+
+      // Advance monotonic clock past 2s retain TTL (wall-clock still -24h!) => MUST evict to 0 bytes.
+      monoMs += 2_500;
+      priv.evictExpiredLastFrames();
+      assert.equal(priv.lastFrameCache.size, 0, "retain TTL must evict monotonically despite -24h wall-clock step");
+      assert.equal(priv.lastFrameCacheBytes, 0);
     } finally {
       driver.dispose();
     }

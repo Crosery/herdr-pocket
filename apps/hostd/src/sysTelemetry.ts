@@ -1,5 +1,5 @@
 import { arch, cpus, freemem, loadavg, release, totalmem } from "node:os";
-import { monitorEventLoopDelay } from "node:perf_hooks";
+import { monitorEventLoopDelay, performance } from "node:perf_hooks";
 import type { LogLevel } from "@herdr-pocket/protocol";
 
 export interface HostSystemProfile {
@@ -78,23 +78,61 @@ function roundMs(ms: number): number {
   return Number.isFinite(ms) && ms > 0 ? Math.round(ms * 10) / 10 : 0;
 }
 
+export interface HostTelemetryOptions {
+  /** Monotonic millisecond clock used for idle overrun math (defaults to `performance.now()`). */
+  monotonicNowMs?: () => number;
+}
+
+export interface HostTelemetryController {
+  (): void;
+  /**
+   * Synchronizes the 20ms event-loop histogram immediately when stream/peer activity changes so
+   * short sessions (< 60s) start sampling immediately instead of waiting for the next pulse tick.
+   */
+  notifyActivity: () => void;
+  /** Inspects whether the 20ms event-loop histogram is currently enabled. */
+  isHistogramEnabled: () => boolean;
+}
+
 export function startHostTelemetry(
   emit: (level: LogLevel, kind: string, msg: string, data: Record<string, unknown>) => void,
   readStats: () => HostTelemetryStats,
   intervalMs = 60_000,
-): () => void {
+  opts: HostTelemetryOptions = {},
+): HostTelemetryController {
   const boot = collectHostSystemProfile();
   emit("info", "sys.host_boot", `hostd ${boot.os} (${boot.arch}, ${boot.displayServer})`, { ...boot });
 
+  const monotonicNowMs = opts.monotonicNowMs ?? (() => performance.now());
   const histogram = monitorEventLoopDelay({ resolution: EVENT_LOOP_HISTOGRAM_RESOLUTION_MS });
+  let stopped = false;
   let histogramEnabled = shouldEnableEventLoopHistogram(readStats());
+  let hadActiveWindow = histogramEnabled;
   if (histogramEnabled) {
     histogram.enable();
   }
-  let lastTickAt = Date.now();
+  let lastTickAt = monotonicNowMs();
+
+  const syncHistogramState = (): void => {
+    if (stopped) return;
+    const active = shouldEnableEventLoopHistogram(readStats());
+    if (active && !histogramEnabled) {
+      if (!hadActiveWindow) {
+        histogram.reset();
+      }
+      histogram.enable();
+      histogramEnabled = true;
+      hadActiveWindow = true;
+    } else if (!active && histogramEnabled) {
+      // Disable immediately to return to 0 idle wakeups/s, but preserve collected samples
+      // until the next pulse emits and resets them so sub-minute active sessions are reported.
+      histogram.disable();
+      histogramEnabled = false;
+    }
+  };
 
   const timer = setInterval(() => {
-    const now = Date.now();
+    const now = monotonicNowMs();
     const overrunMs = Math.max(0, now - lastTickAt - intervalMs);
     lastTickAt = now;
 
@@ -106,9 +144,10 @@ export function startHostTelemetry(
     let elP99Ms = 0;
     let elMaxMs = 0;
     let elExcessP99Ms = 0;
-    let elSampleMode: "active" | "idle" = histogramEnabled ? "active" : "idle";
+    const reportActiveHistogram = histogramEnabled || hadActiveWindow || histogram.count > 0;
+    const elSampleMode: "active" | "idle" = reportActiveHistogram ? "active" : "idle";
 
-    if (histogramEnabled) {
+    if (reportActiveHistogram) {
       const hasSamples = histogram.count > 0;
       elMeanMs = hasSamples ? roundDelayMs(histogram.mean) : 0;
       elP99Ms = hasSamples ? roundDelayMs(histogram.percentile(99)) : 0;
@@ -116,7 +155,7 @@ export function startHostTelemetry(
       elExcessP99Ms = hasSamples ? roundMs(Math.max(0, elP99Ms - EVENT_LOOP_HISTOGRAM_RESOLUTION_MS)) : 0;
       histogram.reset();
     } else if (overrunMs > 0) {
-      // Zero-wakeup idle stall fallback: reports coarse timer overrun if the event loop actually stalled while idle.
+      // Monotonic zero-wakeup idle stall fallback: immune to +/-24h wall-clock steps.
       elMeanMs = roundMs(overrunMs);
       elP99Ms = roundMs(overrunMs);
       elMaxMs = roundMs(overrunMs);
@@ -131,8 +170,8 @@ export function startHostTelemetry(
       histogram.disable();
       histogram.reset();
       histogramEnabled = false;
-      elSampleMode = "active";
     }
+    hadActiveWindow = histogramEnabled;
 
     emit("info", "sys.host_pulse", `hostd rss=${pulse.rssMb}MB load=${pulse.load1m} elP99=${elP99Ms}ms`, {
       ...pulse,
@@ -146,11 +185,16 @@ export function startHostTelemetry(
   }, intervalMs);
   timer.unref?.();
 
-  return () => {
+  const stop = (() => {
+    stopped = true;
     clearInterval(timer);
     if (histogramEnabled) {
       histogram.disable();
       histogramEnabled = false;
     }
-  };
+    hadActiveWindow = false;
+  }) as HostTelemetryController;
+  stop.notifyActivity = syncHistogramState;
+  stop.isHistogramEnabled = () => histogramEnabled;
+  return stop;
 }

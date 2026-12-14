@@ -3,6 +3,7 @@ import { accessSync, constants, existsSync, mkdirSync, readFileSync, readdirSync
 import { connect as connectSocket, type Socket } from "node:net";
 import { homedir, tmpdir } from "node:os";
 import { basename, join, posix } from "node:path";
+import { performance } from "node:perf_hooks";
 import type {
   HostPortalCapabilities,
   PortalDisplaySession,
@@ -37,6 +38,8 @@ export interface OsCaptureDeps {
   pathExists?: (p: string) => boolean;
   readDir?: (p: string) => string[];
   execBin?: (cmd: string, args: string[], timeoutMs?: number, env?: NodeJS.ProcessEnv) => Promise<CaptureExecResult>;
+  /** Monotonic millisecond clock used for short-lived frame cache TTLs (defaults to `performance.now()`). */
+  monotonicNowMs?: () => number;
   /** Custom execution environments must explicitly opt into persistent child processes. */
   spawnX11?: X11Spawn;
   listProcesses?: () => Promise<ProcessParentEntry[]>;
@@ -2422,35 +2425,48 @@ export class OsCaptureDriver {
     }
   }
 
-  private evictExpiredLastFrames(now = Date.now()): void {
+  private monotonicNowMs(): number {
+    return this.deps.monotonicNowMs ? this.deps.monotonicNowMs() : performance.now();
+  }
+
+  private evictExpiredLastFrames(now = this.monotonicNowMs()): void {
+    let minRemainingMs = OsCaptureDriver.LAST_FRAME_CACHE_RETAIN_TTL_MS;
     for (const [k, v] of this.lastFrameCache) {
-      if (now - v.at >= OsCaptureDriver.LAST_FRAME_CACHE_RETAIN_TTL_MS) {
+      const age = now - v.at;
+      if (age >= OsCaptureDriver.LAST_FRAME_CACHE_RETAIN_TTL_MS) {
         this.lastFrameCache.delete(k);
         this.lastFrameCacheBytes = Math.max(0, this.lastFrameCacheBytes - v.bytes);
+      } else {
+        const remaining = OsCaptureDriver.LAST_FRAME_CACHE_RETAIN_TTL_MS - Math.max(0, age);
+        if (remaining < minRemainingMs) minRemainingMs = remaining;
       }
     }
     if (this.lastFrameCache.size > 0) {
-      this.armLastFrameSweepTimer();
+      this.armLastFrameSweepTimer(Math.max(1, Math.ceil(minRemainingMs)));
     } else if (this.lastFrameCacheSweepTimer) {
       clearTimeout(this.lastFrameCacheSweepTimer);
       this.lastFrameCacheSweepTimer = null;
     }
   }
 
-  private armLastFrameSweepTimer(): void {
+  private armLastFrameSweepTimer(delayMs = OsCaptureDriver.LAST_FRAME_CACHE_RETAIN_TTL_MS): void {
     if (this.lastFrameCacheSweepTimer || this.lastFrameCache.size === 0 || this.disposed) return;
     this.lastFrameCacheSweepTimer = setTimeout(() => {
       this.lastFrameCacheSweepTimer = null;
       this.evictExpiredLastFrames();
-    }, OsCaptureDriver.LAST_FRAME_CACHE_RETAIN_TTL_MS);
+    }, delayMs);
     this.lastFrameCacheSweepTimer.unref?.();
   }
 
   private putLastFrameCache(key: string, frame: CaptureWindowResult): void {
-    const now = Date.now();
+    const now = this.monotonicNowMs();
     this.evictExpiredLastFrames(now);
     this.deleteLastFrameCacheKey(key);
     const bytes = OsCaptureDriver.estimateFrameBytes(frame);
+    if (bytes > OsCaptureDriver.LAST_FRAME_CACHE_MAX_BYTES) {
+      // Single frame exceeds the entire aggregate cache budget: never retain it.
+      return;
+    }
     while (
       this.lastFrameCache.size > 0 &&
       (this.lastFrameCache.size >= OsCaptureDriver.LAST_FRAME_CACHE_MAX_ENTRIES ||
@@ -3202,9 +3218,12 @@ export class OsCaptureDriver {
     const cacheTtlMs = explicitFps === undefined ? 45 : fps >= 120 ? 1 : fps >= 45 ? 3 : fps >= 25 ? 6 : 16;
 
     const cached = !sinceNativeSeq ? this.lastFrameCache.get(cacheKey) : undefined;
-    if (cached && cached.frame && !cached.frame.unchanged && Date.now() - cached.at < cacheTtlMs) {
-      const f = cached.frame;
-      return !skipBase64 && !f.data && f.rawBytes ? { ...f, data: f.rawBytes.toString("base64") } : f;
+    if (cached && cached.frame && !cached.frame.unchanged) {
+      const ageMs = this.monotonicNowMs() - cached.at;
+      if (ageMs >= 0 && ageMs < cacheTtlMs) {
+        const f = cached.frame;
+        return !skipBase64 && !f.data && f.rawBytes ? { ...f, data: f.rawBytes.toString("base64") } : f;
+      }
     }
 
     const inflightKey = sinceNativeSeq ? `${cacheKey}:s${sinceNativeSeq}` : cacheKey;

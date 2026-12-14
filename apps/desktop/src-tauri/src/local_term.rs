@@ -344,6 +344,9 @@ where
         let osc_deadline = if osc_throttles.has_pending() {
             let (due, next_dl) = osc_throttles.flush_due_and_next_deadline(now, osc_min_interval);
             if !due.is_empty() && !on_osc_due(due, osc_throttles) {
+                if let Some(emit) = event_coalescer.flush_now(now) {
+                    on_events_due(emit);
+                }
                 return None;
             }
             next_dl
@@ -372,10 +375,23 @@ where
                 match rx.recv_timeout(wait) {
                     Ok(item) => return Some(item),
                     Err(mpsc::RecvTimeoutError::Timeout) => continue,
-                    Err(mpsc::RecvTimeoutError::Disconnected) => return None,
+                    Err(mpsc::RecvTimeoutError::Disconnected) => {
+                        if let Some(emit) = event_coalescer.flush_now(Instant::now()) {
+                            on_events_due(emit);
+                        }
+                        return None;
+                    }
                 }
             }
-            None => return rx.recv().ok(),
+            None => match rx.recv() {
+                Ok(item) => return Some(item),
+                Err(_) => {
+                    if let Some(emit) = event_coalescer.flush_now(Instant::now()) {
+                        on_events_due(emit);
+                    }
+                    return None;
+                }
+            },
         }
     }
 }
@@ -1625,6 +1641,9 @@ fn spawn_client(app: &AppHandle) -> Result<Arc<ClientHandle>, String> {
                 }
             }
 
+            if let Some(emit) = event_coalescer.flush_now(Instant::now()) {
+                emit_coalesced_local_term_events(&app_clone, emit);
+            }
             let pending_on_exit = osc_throttles.drain_all_pending();
             let (final_osc_emits, closed_entries, child_to_reap) = {
                 if let Ok(mut s) = state.lock() {
@@ -6293,5 +6312,56 @@ mod tests {
                 "channel {ch} dropped or reordered non-OSC bytes"
             );
         }
+    }
+
+    #[test]
+    fn recv_next_with_osc_and_event_flush_flushes_pending_terminals_changed_on_eof() {
+        use super::{
+            recv_next_with_osc_and_event_flush, OscTitleThrottleBook, OSC_ONLY_TITLE_MIN_INTERVAL,
+        };
+        use std::sync::mpsc;
+        use std::time::{Duration, Instant};
+
+        let (tx, rx) = mpsc::channel::<()>();
+        let mut osc_throttles = OscTitleThrottleBook::default();
+        let mut coalescer = crate::energy::LocalTermEventCoalescer::default();
+        let interval = Duration::from_millis(crate::energy::LOCAL_TERM_EVENT_COALESCE_VISIBLE_MS);
+        let t0 = Instant::now();
+
+        // Leading-edge `doc` emits immediately; trailing `status`/`size` stays buffered.
+        assert_eq!(
+            coalescer.record(true, false, t0, interval),
+            Some(crate::energy::LocalTermCoalescedEmit {
+                doc_changed: true,
+                terminals_changed: false,
+            })
+        );
+        assert_eq!(
+            coalescer.record(false, true, t0 + Duration::from_millis(1), interval),
+            None
+        );
+
+        // Sender drops immediately (EOF) BEFORE the 120ms coalescing deadline elapses.
+        drop(tx);
+
+        let mut flushed = Vec::new();
+        let next = recv_next_with_osc_and_event_flush(
+            &rx,
+            &mut osc_throttles,
+            OSC_ONLY_TITLE_MIN_INTERVAL,
+            &mut coalescer,
+            |_, _| true,
+            |emit| flushed.push(emit),
+        );
+        assert!(next.is_none(), "disconnected receiver must return None");
+        assert_eq!(
+            flushed,
+            vec![crate::energy::LocalTermCoalescedEmit {
+                doc_changed: false,
+                terminals_changed: true,
+            }],
+            "pending terminals_changed MUST flush on EOF before dispatcher exits"
+        );
+        assert_eq!(coalescer.flush_now(Instant::now()), None);
     }
 }
