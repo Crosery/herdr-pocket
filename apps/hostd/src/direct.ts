@@ -47,7 +47,11 @@ export const nodeAead: DirectAead = {
     try {
       const d = createDecipheriv("chacha20-poly1305", key, nonce, { authTagLength: 16 });
       d.setAuthTag(sealed.subarray(sealed.length - 16));
-      return Buffer.concat([d.update(sealed.subarray(0, sealed.length - 16)), d.final()]);
+      const plain = d.update(sealed.subarray(0, sealed.length - 16));
+      // Authenticate before publishing any bytes. A stream cipher normally
+      // has no buffered output to append after verification.
+      const tail = d.final();
+      return tail.length ? Buffer.concat([plain, tail]) : plain;
     } catch {
       return null;
     }
@@ -596,7 +600,9 @@ export class DirectServer {
     this.peers.set(ws, peer);
     this.opts.onOpen?.(peer);
     ws.on("message", (data, isBinary) => {
-      const text = isBinary ? cipher.open(new Uint8Array(data as Buffer)) : null;
+      // ws supplies a Buffer by default. The cipher consumes its exact view synchronously.
+      const bytes = data instanceof ArrayBuffer ? new Uint8Array(data) : data;
+      const text = isBinary && bytes instanceof Uint8Array ? cipher.open(bytes) : null;
       if (text === null) {
         // Not sealed with this link's key, or out of order: nothing more from this socket is trusted.
         ws.close(4003, "bad frame");
