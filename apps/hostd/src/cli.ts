@@ -2849,6 +2849,21 @@ async function requestHostTasks<T>(
   }
   if (!res.ok) {
     const code = errObj?.code ?? (res.status === 409 ? "conflict" : res.status === 400 ? "bad_request" : `http_${res.status}`);
+    if (isMutating && res.status >= 500) {
+      const message = `${errObj?.message ?? `HTTP ${res.status}`} — write outcome for ${inFlightChunkSize} in-flight task(s) is uncertain.${partialSuffix}`;
+      failGuide(
+        ctx,
+        command,
+        {
+          code,
+          message,
+          hint: uncertainHint,
+          next: ["hrp tasks list --json", "hrp status"],
+        },
+        EXIT_FAIL,
+        uncertainErrorData,
+      );
+    }
     const message = `${errObj?.message ?? `HTTP ${res.status}`}${partialSuffix}`;
     failCtx(ctx, command, code, message, res.status === 400 ? EXIT_USAGE : EXIT_FAIL, ["hrp tasks --help"], definiteErrorData);
   }

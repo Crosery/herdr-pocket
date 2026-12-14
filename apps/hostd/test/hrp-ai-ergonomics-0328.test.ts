@@ -638,14 +638,14 @@ describe("hrp CLI end to end", () => {
       assert.equal(calls, 0, "must reject cross-chunk duplicate ID BEFORE sending chunk 1");
       assert.match(JSON.parse(rDup.stdout).error.message, /duplicate id "dup-x"/);
 
-      // 3. Pre-1970 scheduled time at #61 -> exit 2, ZERO HTTP requests!
-      const pre1970 = [
+      // 3. Clearly pre-epoch date (1969-12-30) at #61 -> exit 2, ZERO HTTP requests!
+      const preEpoch = [
         ...Array.from({ length: 60 }, (_, i) => ({ title: `Valid ${i + 1}` })),
-        { title: "old", dateKey: "1969-12-31", scheduledTime: "09:30" },
+        { title: "old", dateKey: "1969-12-30", scheduledTime: "09:30" },
       ];
-      const rOld = await runCli(["tasks", "batch", "--stdin", "--json"], relay.home, {}, JSON.stringify(pre1970));
+      const rOld = await runCli(["tasks", "batch", "--stdin", "--json"], relay.home, {}, JSON.stringify(preEpoch));
       assert.equal(rOld.status, 2);
-      assert.equal(calls, 0, "must reject pre-1970 scheduled time BEFORE sending chunk 1");
+      assert.equal(calls, 0, "must reject pre-1969-12-31 scheduled time BEFORE sending chunk 1");
 
       // 4. Server-side failure on chunk 2 (e.g. 409 conflict on existing manual task) MUST report changed=true & committedBeforeError=60!
       const conflict65 = [
@@ -706,10 +706,14 @@ describe("hrp CLI end to end", () => {
         assert.equal(calls, 0, "must reject emoji/control-only title BEFORE sending chunk 1");
       }
 
-      // 2. Cross-TZ DST neutrality: CLI in America/New_York sending 2026-03-08 02:30 (valid on Shanghai relay!) MUST NOT fail locally.
-      const nyBatch = [{ title: "Shanghai morning slot", dateKey: "2026-03-08", scheduledTime: "02:30" }];
+      // 2. Cross-TZ DST neutrality + UTC-west 1969-12-31 23:30 (+16,200,000ms in America/New_York):
+      // Neither may be rejected locally by CLI pre-flight!
+      const nyBatch = [
+        { title: "Shanghai morning slot", dateKey: "2026-03-08", scheduledTime: "02:30" },
+        { title: "NY Eve UTC+0 valid", dateKey: "1969-12-31", scheduledTime: "23:30" },
+      ];
       const rNy = await runCli(["tasks", "batch", "--stdin", "--json"], pinnedRelay.home, { TZ: "America/New_York" }, JSON.stringify(nyBatch));
-      assert.equal(rNy.status, 0, `NY CLI must allow valid Shanghai time 2026-03-08 02:30: ${rNy.stderr + rNy.stdout}`);
+      assert.equal(rNy.status, 0, `NY CLI must allow 2026-03-08 02:30 & 1969-12-31 23:30: ${rNy.stderr + rNy.stdout}`);
 
       // 3. Cross-chunk `"today"` pinning: 61 `"today"` rows send chunk 1's relay todayKey on chunk 2 -> 61/61 on 2026-12-14!
       calls = 0;
@@ -772,17 +776,48 @@ describe("hrp CLI end to end", () => {
       await nyRelay.close();
     }
 
-    // 4 & 5. Raw HTTP server simulating (a) post-send connection drop on chunk 2, and (b) truncated HTTP 200 JSON receipt.
-    let mode: "drop-chunk2" | "truncated-200" | "missing-tasks-200" = "drop-chunk2";
+    // 4 & 5. Raw HTTP server simulating (a) post-send drop, (b) truncated 200, (c) missing tasks 200, (d) HTTP 504 on chunk 1 & chunk 2.
+    let mode: "drop-chunk2" | "truncated-200" | "missing-tasks-200" | "504-chunk1" | "504-chunk2" = "drop-chunk2";
     let reqCount = 0;
     const rawSrv: HttpServer = createHttpServer((req, res) => {
       const chunks: Buffer[] = [];
       req.on("data", (c) => chunks.push(Buffer.isBuffer(c) ? c : Buffer.from(c)));
       req.on("end", () => {
         reqCount += 1;
-        const body = JSON.parse(Buffer.concat(chunks).toString("utf8"));
-        if (mode === "drop-chunk2" && reqCount === 2) {
+        const rawBody = Buffer.concat(chunks).toString("utf8");
+        let body: any = {};
+        try {
+          body = rawBody ? JSON.parse(rawBody) : {};
+        } catch {
+          body = {};
+        }
+        if (body.dryRun === true) {
+          const preview = (body.tasks as any[]).map((t, i) => ({
+            id: t.id ?? `dry-${i + 1}`,
+            title: t.title,
+            dateKey: "2026-12-15",
+            priority: "p1",
+            status: "todo",
+            source: "hrp",
+            createdAt: 1,
+            updatedAt: 1,
+          }));
+          res.writeHead(200, { "content-type": "application/json" });
+          res.end(JSON.stringify({ ok: true, dryRun: true, count: preview.length, version: 0, todayKey: "2026-12-15", tasks: preview }));
+          return;
+        }
+        if (mode === "drop-chunk2" && reqCount === 4) {
           req.socket.destroy();
+          return;
+        }
+        if (mode === "504-chunk1") {
+          res.writeHead(504, { "content-type": "application/json" });
+          res.end(JSON.stringify({ error: { code: "gateway_timeout", message: "upstream timed out" } }));
+          return;
+        }
+        if (mode === "504-chunk2" && reqCount === 4) {
+          res.writeHead(504, { "content-type": "application/json" });
+          res.end(JSON.stringify({ error: { code: "gateway_timeout", message: "chunk 2 gateway timeout" } }));
           return;
         }
         if (mode === "truncated-200") {
@@ -848,6 +883,29 @@ describe("hrp CLI end to end", () => {
       assert.equal(missEnv.error.code, "INVALID_RECEIPT");
       assert.equal(missEnv.data.uncertain, true);
       assert.doesNotMatch(rMissing.stderr, /not iterable/);
+
+      // (d) HTTP 504 gateway timeout on mutating chunk 1 & chunk 2 -> uncertain: true, changed: null (proxy timeout may follow SQLite commit!).
+      mode = "504-chunk1";
+      reqCount = 0;
+      const r504Single = await runCli(["tasks", "add", "May have committed", "--json"], home);
+      assert.equal(r504Single.status, 1);
+      const env504Single = JSON.parse(r504Single.stdout);
+      assert.equal(env504Single.data.uncertain, true);
+      assert.equal(env504Single.data.changed, null);
+      assert.equal(env504Single.data.committedBeforeError, 0);
+      assert.equal(env504Single.data.inFlightChunkSize, 1);
+      assert.match(env504Single.error.hint, /hrp tasks list/);
+
+      mode = "504-chunk2";
+      reqCount = 0;
+      const r504Chunk2 = await runCli(["tasks", "batch", "--stdin", "--json"], home, {}, JSON.stringify(batch65));
+      assert.equal(r504Chunk2.status, 1);
+      const env504Chunk2 = JSON.parse(r504Chunk2.stdout);
+      assert.equal(env504Chunk2.data.uncertain, true);
+      assert.equal(env504Chunk2.data.changed, null);
+      assert.equal(env504Chunk2.data.committedBeforeError, 60);
+      assert.equal(env504Chunk2.data.inFlightChunkSize, 5);
+      assert.match(env504Chunk2.error.hint, /hrp tasks list/);
     } finally {
       await new Promise<void>((r) => rawSrv.close(() => r()));
       rmSync(home, { recursive: true, force: true });

@@ -429,11 +429,12 @@ export function parseBatchTasksPayload(rawText: string): { tasks: Record<string,
         return batchItemError(i, "triggerAt must be a positive epoch ms or ISO timestamp string");
       }
     } else if (scheduledTime && dateKey && dateKey !== "backlog" && dateKey !== "today") {
-      // Timezone-independent epoch floor: any date before 1970-01-01 resolves to negative epoch ms
-      // in EVERY IANA timezone. Do NOT check local-TZ DST gaps here — the CLI's timezone may differ
-      // from the Relay's timezone (e.g. CLI in America/New_York -> Relay in Asia/Shanghai where 2026-03-08 02:30 is valid).
-      if (dateKey < "1970-01-01") {
-        return batchItemError(i, `scheduled time ${dateKey} ${scheduledTime} is before 1970-01-01`);
+      // Timezone-independent epoch floor: dates strictly before 1969-12-31 are negative epoch ms
+      // in EVERY IANA timezone (even UTC-12). Keep 1969-12-31 open locally because e.g.
+      // 1969-12-31 23:30 in America/New_York is 1970-01-01T04:30Z (+16,200,000 ms); Relay's
+      // dryRun/hostTasks authoritatively checks `resolved >= 0` in the Relay's timezone.
+      if (dateKey < "1969-12-31") {
+        return batchItemError(i, `scheduled time ${dateKey} ${scheduledTime} is before 1969-12-31`);
       }
     }
 
