@@ -19,6 +19,7 @@ import { relTime } from "../../lib/format";
 import {
   HOST_METRICS_POLL_INTERVAL_MS,
   HOST_METRICS_RPC_TIMEOUT_MS,
+  HostMetricsRequestFence,
   LEGACY_HOST_METRICS_NOTICE,
   evaluateMetricSeverity,
   formatMetricsSummaryLine,
@@ -209,7 +210,7 @@ export default function DevicesScreen() {
   const [appActive, setAppActive] = useState(() => AppState.currentState === "active");
   const [error, setError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
-  const inflightMetricsRef = useRef<Set<string>>(new Set());
+  const metricsFenceRef = useRef<HostMetricsRequestFence>(new HostMetricsRequestFence());
   const aliveRef = useRef(true);
 
   useEffect(() => {
@@ -231,49 +232,87 @@ export default function DevicesScreen() {
     [devices],
   );
   const hosts = useMemo(() => list.filter((d) => d.kind === "host"), [list]);
+  const allHostsSig = useMemo(
+    () => hosts.map((h) => `${h.id}:${h.online ? 1 : 0}:${h.version ?? ""}`).join("|"),
+    [hosts],
+  );
   const onlineHosts = useMemo(() => hosts.filter((d) => d.online), [hosts]);
   const onlineHostsKey = useMemo(
     () => onlineHosts.map((h) => `${h.id}@${h.version ?? ""}`).join("|"),
     [onlineHosts],
   );
+  const allHostsRef = useRef<Device[]>(hosts);
+  allHostsRef.current = hosts;
+  const hostsByIdRef = useRef<Map<string, Device>>(new Map());
+  hostsByIdRef.current = new Map(hosts.map((h) => [h.id, h]));
   const onlineHostsRef = useRef<Device[]>(onlineHosts);
   onlineHostsRef.current = onlineHosts;
   const viewers = list.filter((d) => d.kind === "viewer");
   const online = list.filter((d) => d.online).length;
 
+  const reconcileHostMetricsNow = useCallback(() => {
+    const invalidated = metricsFenceRef.current.reconcile(allHostsRef.current);
+    if (invalidated.length === 0) return;
+    for (const id of invalidated) {
+      unsupportedDevicesMetricsHosts.delete(id);
+    }
+    setMetricsByHost((prev) => {
+      let changed = false;
+      const next = { ...prev };
+      for (const id of invalidated) {
+        if (id in next) {
+          delete next[id];
+          changed = true;
+        }
+      }
+      return changed ? next : prev;
+    });
+  }, []);
+
+  useEffect(() => {
+    reconcileHostMetricsNow();
+  }, [allHostsSig, reconcileHostMetricsNow]);
+
   const pollOneHostMetrics = useCallback((h: Device) => {
-    const verSig = `${h.id}:${h.version ?? ""}`;
-    if (unsupportedDevicesMetricsHosts.get(h.id) === verSig) {
+    reconcileHostMetricsNow();
+    const liveHost = hostsByIdRef.current.get(h.id);
+    if (!liveHost || !liveHost.online) return;
+    const verSig = `${liveHost.id}:${liveHost.version ?? ""}`;
+    if (unsupportedDevicesMetricsHosts.get(liveHost.id) === verSig) {
       setMetricsByHost((prev) =>
-        prev[h.id]?.unsupported ? prev : { ...prev, [h.id]: { metrics: null, unsupported: true } },
+        prev[liveHost.id]?.unsupported ? prev : { ...prev, [liveHost.id]: { metrics: null, unsupported: true } },
       );
       return;
     }
-    if (inflightMetricsRef.current.has(h.id)) return;
-    inflightMetricsRef.current.add(h.id);
-    void call(h.id, "host.metrics", {}, HOST_METRICS_RPC_TIMEOUT_MS)
+    const token = metricsFenceRef.current.begin(liveHost.id, verSig, false);
+    if (!token) return;
+    void call(liveHost.id, "host.metrics", {}, HOST_METRICS_RPC_TIMEOUT_MS)
       .then((res) => {
         if (!aliveRef.current) return;
-        unsupportedDevicesMetricsHosts.delete(h.id);
+        const latestHost = hostsByIdRef.current.get(liveHost.id) ?? null;
+        if (!metricsFenceRef.current.isCurrent(token, latestHost)) return;
+        unsupportedDevicesMetricsHosts.delete(liveHost.id);
         setMetricsByHost((prev) => ({
           ...prev,
-          [h.id]: { metrics: res, unsupported: false },
+          [liveHost.id]: { metrics: res, unsupported: false },
         }));
       })
       .catch((err: unknown) => {
         if (!aliveRef.current) return;
+        const latestHost = hostsByIdRef.current.get(liveHost.id) ?? null;
+        if (!metricsFenceRef.current.isCurrent(token, latestHost)) return;
         if (isUnsupportedMetricsError(err)) {
-          unsupportedDevicesMetricsHosts.set(h.id, verSig);
+          unsupportedDevicesMetricsHosts.set(liveHost.id, token.verSig);
           setMetricsByHost((prev) => ({
             ...prev,
-            [h.id]: { metrics: null, unsupported: true },
+            [liveHost.id]: { metrics: null, unsupported: true },
           }));
         }
       })
       .finally(() => {
-        inflightMetricsRef.current.delete(h.id);
+        metricsFenceRef.current.finish(token);
       });
-  }, []);
+  }, [reconcileHostMetricsNow]);
 
   // Zero-idle polling: only poll host summaries while Devices tab is focused, app is active,
   // and no detail modal (HostMetricsSheet / MobilePortalModal) is covering the screen.
@@ -281,6 +320,7 @@ export default function DevicesScreen() {
   useEffect(() => {
     if (!canPollSummary || onlineHosts.length === 0) return;
     const run = () => {
+      reconcileHostMetricsNow();
       for (const h of onlineHostsRef.current) {
         const verSig = `${h.id}:${h.version ?? ""}`;
         const unsupported = unsupportedDevicesMetricsHosts.get(h.id) === verSig;
@@ -292,7 +332,7 @@ export default function DevicesScreen() {
     run();
     const timer = setInterval(run, HOST_METRICS_POLL_INTERVAL_MS);
     return () => clearInterval(timer);
-  }, [canPollSummary, onlineHosts.length, onlineHostsKey, pollOneHostMetrics]);
+  }, [canPollSummary, onlineHosts.length, onlineHostsKey, pollOneHostMetrics, reconcileHostMetricsNow]);
 
   async function revoke() {
     if (!target || !server) return;

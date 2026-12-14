@@ -8,6 +8,7 @@ import {
   HOST_METRIC_THRESHOLDS,
   HOST_METRICS_POLL_INTERVAL_MS,
   HOST_METRICS_RPC_TIMEOUT_MS,
+  HostMetricsRequestFence,
   LEGACY_HOST_METRICS_NOTICE,
   clampPct,
   computeMemoryUsagePct,
@@ -185,7 +186,9 @@ function HostMetricsBody({ host, visible }: { host: Device; visible: boolean }) 
   const [loading, setLoading] = useState(false);
   const [unsupported, setUnsupported] = useState(() => unsupportedMetricsHosts.get(host.id) === verKey);
   const [error, setError] = useState<string | null>(null);
-  const inflightRef = useRef(false);
+  const fenceRef = useRef<HostMetricsRequestFence>(new HostMetricsRequestFence());
+  const hostRef = useRef<Device>(host);
+  hostRef.current = host;
   const aliveRef = useRef(true);
 
   useEffect(() => {
@@ -203,32 +206,46 @@ function HostMetricsBody({ host, visible }: { host: Device; visible: boolean }) 
   }, []);
 
   useEffect(() => {
+    const invalidated = fenceRef.current.reconcile([hostRef.current]);
+    if (invalidated.length > 0) {
+      unsupportedMetricsHosts.delete(host.id);
+    }
     setUnsupported(unsupportedMetricsHosts.get(host.id) === verKey);
     setMetrics(null);
     setError(null);
-  }, [host.id, verKey]);
+    setLoading(false);
+  }, [host.id, host.online, verKey]);
 
   const fetchMetrics = useCallback(
     (force = false) => {
-      if (!host.online || inflightRef.current) return;
-      if (!force && unsupportedMetricsHosts.get(host.id) === verKey) {
+      const liveHost = hostRef.current;
+      const invalidated = fenceRef.current.reconcile([liveHost]);
+      if (invalidated.length > 0) {
+        unsupportedMetricsHosts.delete(liveHost.id);
+      }
+      if (!liveHost.online) return;
+      const liveVerKey = hostVersionKey(liveHost);
+      if (!force && unsupportedMetricsHosts.get(liveHost.id) === liveVerKey) {
         setUnsupported(true);
         return;
       }
-      inflightRef.current = true;
+      const token = fenceRef.current.begin(liveHost.id, liveVerKey, force);
+      if (!token) return;
       setLoading(true);
-      void call(host.id, "host.metrics", {}, HOST_METRICS_RPC_TIMEOUT_MS)
+      void call(liveHost.id, "host.metrics", {}, HOST_METRICS_RPC_TIMEOUT_MS)
         .then((res) => {
           if (!aliveRef.current) return;
-          unsupportedMetricsHosts.delete(host.id);
+          if (!fenceRef.current.isCurrent(token, hostRef.current)) return;
+          unsupportedMetricsHosts.delete(liveHost.id);
           setUnsupported(false);
           setError(null);
           setMetrics(res);
         })
         .catch((err: unknown) => {
           if (!aliveRef.current) return;
+          if (!fenceRef.current.isCurrent(token, hostRef.current)) return;
           if (isUnsupportedMetricsError(err)) {
-            unsupportedMetricsHosts.set(host.id, verKey);
+            unsupportedMetricsHosts.set(liveHost.id, token.verSig);
             setUnsupported(true);
             setError(null);
             setMetrics(null);
@@ -237,11 +254,11 @@ function HostMetricsBody({ host, visible }: { host: Device; visible: boolean }) 
           setError(friendlyError(err));
         })
         .finally(() => {
-          inflightRef.current = false;
-          if (aliveRef.current) setLoading(false);
+          const cleared = fenceRef.current.finish(token);
+          if (aliveRef.current && cleared) setLoading(false);
         });
     },
-    [host.id, host.online, verKey],
+    [],
   );
 
   useEffect(() => {
@@ -257,7 +274,7 @@ function HostMetricsBody({ host, visible }: { host: Device; visible: boolean }) 
     fetchMetrics(false);
     const timer = setInterval(() => fetchMetrics(false), HOST_METRICS_POLL_INTERVAL_MS);
     return () => clearInterval(timer);
-  }, [appActive, fetchMetrics, host.online, unsupported, visible]);
+  }, [appActive, fetchMetrics, host.online, unsupported, verKey, visible]);
 
   if (!host.online) {
     return (

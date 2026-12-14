@@ -6,6 +6,7 @@ import {
   DIRECT_REMOTE_DESKTOP_WINDOW_ID,
   HOST_METRIC_THRESHOLDS,
   HOST_METRICS_POLL_INTERVAL_MS,
+  HostMetricsRequestFence,
   LEGACY_HOST_METRICS_NOTICE,
   buildDirectRemoteDesktopOpenParams,
   computeMemoryUsagePct,
@@ -262,7 +263,57 @@ describe("Issues #56 & #57: Desktop UI & CSS guardrails", () => {
 
     // Visibility-aware polling & legacy fallback notice
     assert.match(panelSrc, /visibilitychange/);
+    assert.match(panelSrc, /HostMetricsRequestFence/);
+    assert.match(panelSrc, /fenceRef\.current\.isCurrent\(token,/);
+    assert.match(panelSrc, /fenceRef\.current\.finish\(token\)/);
     assert.match(panelSrc, /LEGACY_HOST_METRICS_NOTICE/);
     assert.equal(LEGACY_HOST_METRICS_NOTICE, "主机版本较旧，升级 hostd 后可查看实时硬件状态");
+  });
+
+  test("HostMetricsRequestFence blocks late 99% sample after offline/reconnect/version upgrade and never suppresses fresh poll", () => {
+    const fence = new HostMetricsRequestFence();
+    const hV1 = { id: "host-a", online: true, version: "0.3.25" };
+    assert.deepEqual(fence.reconcile([hV1]), []);
+    const oldReq = fence.begin("host-a", "host-a:0.3.25");
+    assert.ok(oldReq, "first poll starts cleanly");
+    assert.equal(fence.begin("host-a", "host-a:0.3.25"), null, "duplicate poll in same generation is coalesced");
+
+    // Host goes offline while oldReq (99%) is still hung
+    assert.deepEqual(fence.reconcile([{ id: "host-a", online: false, version: "0.3.25" }]), ["host-a"]);
+    assert.equal(fence.isCurrent(oldReq, { id: "host-a", online: false, version: "0.3.25" }), false);
+
+    // Same host ID reconnects on upgraded version at 17%
+    const hV2 = { id: "host-a", online: true, version: "0.3.26" };
+    assert.deepEqual(fence.reconcile([hV2]), ["host-a"]);
+
+    // New poll MUST NOT be suppressed by hung oldReq
+    const freshReq = fence.begin("host-a", "host-a:0.3.26");
+    assert.ok(freshReq, "post-reconnect poll must not be suppressed by pre-offline inflight request");
+    assert.ok(freshReq.gen > oldReq.gen);
+
+    // Late oldReq resolves BEFORE or AFTER freshReq: must be rejected and must NOT clear freshReq inflight lock
+    assert.equal(fence.isCurrent(oldReq, hV2), false, "late 99% sample must be discarded");
+    assert.equal(fence.finish(oldReq), false, "late finally must NOT release freshReq inflight slot");
+
+    // freshReq resolves cleanly
+    assert.equal(fence.isCurrent(freshReq, hV2), true);
+    assert.equal(fence.finish(freshReq), true);
+
+    // Same-version offline -> online also fences late pre-offline sample
+    const nextReq = fence.begin("host-a", "host-a:0.3.26");
+    assert.ok(nextReq);
+    assert.deepEqual(fence.reconcile([{ id: "host-a", online: false, version: "0.3.26" }]), ["host-a"]);
+    assert.deepEqual(fence.reconcile([hV2]), ["host-a"]);
+    assert.equal(fence.isCurrent(nextReq, hV2), false, "same-version reconnect still fences pre-offline response");
+
+    // Forced manual refresh supersedes prior in-flight request in the same generation
+    const slowSameGen = fence.begin("host-a", "host-a:0.3.26");
+    assert.ok(slowSameGen);
+    const forced = fence.begin("host-a", "host-a:0.3.26", true);
+    assert.ok(forced);
+    assert.equal(fence.isCurrent(slowSameGen, hV2), false);
+    assert.equal(fence.finish(slowSameGen), false);
+    assert.equal(fence.isCurrent(forced, hV2), true);
+    assert.equal(fence.finish(forced), true);
   });
 });

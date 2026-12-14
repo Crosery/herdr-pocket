@@ -322,3 +322,103 @@ export function buildDirectRemoteDesktopOpenParams(host: Pick<Device, "id" | "na
     title: `${label} · 主屏幕`,
   };
 }
+
+export interface HostMetricsSnapshotHost {
+  id: string;
+  online: boolean;
+  version?: string;
+}
+
+export interface HostMetricsRequestToken {
+  hostId: string;
+  gen: number;
+  reqId: number;
+  verSig: string;
+}
+
+/**
+ * Per-host monotonic generation & active-request fence for `host.metrics` polling.
+ * Reconciling host presence bumps generation and clears the inflight slot whenever a host
+ * goes offline, reconnects, changes version, or disappears—so hung responses from a prior
+ * connection can never overwrite fresher telemetry, poison `unsupported`, or suppress polls.
+ */
+export class HostMetricsRequestFence {
+  private seq = 0;
+  private genByHost = new Map<string, number>();
+  private lastHostState = new Map<string, { online: boolean; verSig: string }>();
+  private inflightByHost = new Map<string, HostMetricsRequestToken>();
+
+  /** Reconciles latest host list; returns host IDs whose cached metrics/unsupported state must be evicted. */
+  reconcile(hosts: readonly HostMetricsSnapshotHost[]): string[] {
+    const invalidated: string[] = [];
+    const seen = new Set<string>();
+    for (const h of hosts) {
+      seen.add(h.id);
+      const verSig = `${h.id}:${h.version ?? ""}`;
+      const prev = this.lastHostState.get(h.id);
+      if (!prev) {
+        this.lastHostState.set(h.id, { online: h.online, verSig });
+        if (!this.genByHost.has(h.id)) this.genByHost.set(h.id, 1);
+        if (!h.online) invalidated.push(h.id);
+        continue;
+      }
+      if (prev.online !== h.online || prev.verSig !== verSig) {
+        this.lastHostState.set(h.id, { online: h.online, verSig });
+        this.bump(h.id);
+        invalidated.push(h.id);
+      }
+    }
+    for (const hostId of [...this.lastHostState.keys()]) {
+      if (!seen.has(hostId)) {
+        this.lastHostState.delete(hostId);
+        this.bump(hostId);
+        invalidated.push(hostId);
+      }
+    }
+    return invalidated;
+  }
+
+  /** Invalidates any in-flight request for `hostId` and releases its inflight slot. */
+  bump(hostId: string): number {
+    const next = (this.genByHost.get(hostId) ?? 0) + 1;
+    this.genByHost.set(hostId, next);
+    this.inflightByHost.delete(hostId);
+    return next;
+  }
+
+  /** Starts a request for `hostId` unless one in the current generation is already in flight (unless `force`). */
+  begin(hostId: string, verSig: string, force = false): HostMetricsRequestToken | null {
+    const gen = this.genByHost.get(hostId) ?? 1;
+    this.genByHost.set(hostId, gen);
+    const existing = this.inflightByHost.get(hostId);
+    if (!force && existing && existing.gen === gen) {
+      return null;
+    }
+    const token: HostMetricsRequestToken = { hostId, gen, reqId: ++this.seq, verSig };
+    this.inflightByHost.set(hostId, token);
+    return token;
+  }
+
+  /** True only when `token` matches the host's current generation, active request, and live online/version state. */
+  isCurrent(token: HostMetricsRequestToken, currentHost?: HostMetricsSnapshotHost | null): boolean {
+    if ((this.genByHost.get(token.hostId) ?? 0) !== token.gen) return false;
+    const active = this.inflightByHost.get(token.hostId);
+    if (!active || active.reqId !== token.reqId) return false;
+    if (currentHost !== undefined) {
+      if (!currentHost || !currentHost.online) return false;
+      const curSig = `${currentHost.id}:${currentHost.version ?? ""}`;
+      if (curSig !== token.verSig) return false;
+    }
+    return true;
+  }
+
+  /** Releases the inflight slot ONLY if `token` is still the active request for `token.hostId`. */
+  finish(token: HostMetricsRequestToken): boolean {
+    const active = this.inflightByHost.get(token.hostId);
+    if (active && active.reqId === token.reqId) {
+      this.inflightByHost.delete(token.hostId);
+      return true;
+    }
+    return false;
+  }
+}

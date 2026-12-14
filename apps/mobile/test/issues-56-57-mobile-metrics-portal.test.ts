@@ -29,6 +29,7 @@ const {
 const {
   DIRECT_REMOTE_DESKTOP_WINDOW_ID,
   HOST_METRICS_POLL_INTERVAL_MS,
+  HostMetricsRequestFence,
   LEGACY_HOST_METRICS_NOTICE,
   buildDirectRemoteDesktopOpenParams,
   evaluateMetricSeverity,
@@ -434,11 +435,33 @@ describe("Issues #56 & #57: Mobile UI & contract guardrails", () => {
     assert.match(devicesSrc, /运行 hrp up/);
     assert.match(devicesSrc, /computeV3TabBarMetrics\(insets\.bottom\)\.scrollBottomPadding \+ space\.lg/);
 
-    // HostMetricsSheet polling & legacy fallback
+    // HostMetricsSheet & devices.tsx generation-fenced polling & legacy fallback
+    assert.match(devicesSrc, /HostMetricsRequestFence/);
+    assert.match(devicesSrc, /metricsFenceRef\.current\.isCurrent\(token,/);
+    assert.match(devicesSrc, /metricsFenceRef\.current\.finish\(token\)/);
+    assert.match(sheetSrc, /HostMetricsRequestFence/);
+    assert.match(sheetSrc, /fenceRef\.current\.isCurrent\(token,/);
+    assert.match(sheetSrc, /fenceRef\.current\.finish\(token\)/);
     assert.match(sheetSrc, /HOST_METRICS_POLL_INTERVAL_MS/);
     assert.match(sheetSrc, /LEGACY_HOST_METRICS_NOTICE/);
     assert.match(sheetSrc, /shouldPollHostMetrics/);
     assert.match(sheetSrc, /AppState/);
+
+    // Behavioral parity for Mobile HostMetricsRequestFence (offline -> reconnect new version -> late 99% ignored)
+    const fence = new HostMetricsRequestFence();
+    const hOld = { id: "m-host", online: true, version: "0.3.25" };
+    fence.reconcile([hOld]);
+    const stale = fence.begin("m-host", "m-host:0.3.25");
+    assert.ok(stale);
+    assert.deepEqual(fence.reconcile([{ id: "m-host", online: false, version: "0.3.25" }]), ["m-host"]);
+    const hNew = { id: "m-host", online: true, version: "0.3.26" };
+    assert.deepEqual(fence.reconcile([hNew]), ["m-host"]);
+    const current = fence.begin("m-host", "m-host:0.3.26");
+    assert.ok(current);
+    assert.equal(fence.isCurrent(stale, hNew), false);
+    assert.equal(fence.finish(stale), false);
+    assert.equal(fence.isCurrent(current, hNew), true);
+    assert.equal(fence.finish(current), true);
 
     // MobilePortalModal binaryFrames, fullscreen landscape, gestures & floating shortcut bar
     assert.match(portalSrc, /binaryFrames:\s*true/);

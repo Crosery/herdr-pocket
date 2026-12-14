@@ -15,6 +15,7 @@ import {
   HOST_METRIC_THRESHOLDS,
   HOST_METRICS_POLL_INTERVAL_MS,
   HOST_METRICS_RPC_TIMEOUT_MS,
+  HostMetricsRequestFence,
   LEGACY_HOST_METRICS_NOTICE,
   clampPct,
   computeMemoryUsagePct,
@@ -83,7 +84,7 @@ export function useHostMetricsPoller(
   const enabled = opts.enabled ?? true;
   const [visible, setVisible] = useState<boolean>(isDocumentVisible);
   const [byHost, setByHost] = useState<Record<string, HostMetricsEntry>>({});
-  const inflightRef = useRef<Set<string>>(new Set());
+  const fenceRef = useRef<HostMetricsRequestFence>(new HostMetricsRequestFence());
   const aliveRef = useRef(true);
 
   useEffect(() => {
@@ -100,18 +101,52 @@ export function useHostMetricsPoller(
     return () => document.removeEventListener("visibilitychange", onVis);
   }, []);
 
-  const onlineHosts = useMemo(
-    () => hosts.filter((h) => h.kind === "host" && h.online),
+  const allHostDevices = useMemo(
+    () => hosts.filter((h) => h.kind === "host"),
     [hosts],
+  );
+  const allHostsSig = useMemo(
+    () => allHostDevices.map((h) => `${h.id}:${h.online ? 1 : 0}:${h.version ?? ""}`).join("|"),
+    [allHostDevices],
+  );
+  const onlineHosts = useMemo(
+    () => allHostDevices.filter((h) => h.online),
+    [allHostDevices],
   );
   const onlineKey = useMemo(
     () => onlineHosts.map((h) => `${h.id}@${h.version ?? ""}`).join("|"),
     [onlineHosts],
   );
+  const allHostsRef = useRef<Device[]>(allHostDevices);
+  allHostsRef.current = allHostDevices;
   const hostsByIdRef = useRef<Map<string, Device>>(new Map());
-  hostsByIdRef.current = new Map(onlineHosts.map((h) => [h.id, h]));
+  hostsByIdRef.current = new Map(allHostDevices.map((h) => [h.id, h]));
+
+  const reconcileHostsNow = useCallback(() => {
+    const invalidated = fenceRef.current.reconcile(allHostsRef.current);
+    if (invalidated.length === 0) return;
+    for (const id of invalidated) {
+      unsupportedHostVersions.delete(id);
+    }
+    setByHost((prev) => {
+      let changed = false;
+      const next = { ...prev };
+      for (const id of invalidated) {
+        if (id in next) {
+          delete next[id];
+          changed = true;
+        }
+      }
+      return changed ? next : prev;
+    });
+  }, []);
+
+  useEffect(() => {
+    reconcileHostsNow();
+  }, [allHostsSig, reconcileHostsNow]);
 
   const fetchOne = useCallback((hostId: string, force = false) => {
+    reconcileHostsNow();
     const host = hostsByIdRef.current.get(hostId);
     if (!host || !host.online) return;
     const verSig = hostVersionSig(host);
@@ -126,8 +161,8 @@ export function useHostMetricsPoller(
       });
       return;
     }
-    if (inflightRef.current.has(hostId)) return;
-    inflightRef.current.add(hostId);
+    const token = fenceRef.current.begin(hostId, verSig, force);
+    if (!token) return;
 
     setByHost((prev) => {
       const cur = prev[hostId];
@@ -146,6 +181,8 @@ export function useHostMetricsPoller(
     void rpcCall(hostId, "host.metrics", {}, HOST_METRICS_RPC_TIMEOUT_MS)
       .then((res) => {
         if (!aliveRef.current) return;
+        const latestHost = hostsByIdRef.current.get(hostId) ?? null;
+        if (!fenceRef.current.isCurrent(token, latestHost)) return;
         unsupportedHostVersions.delete(hostId);
         setByHost((prev) => ({
           ...prev,
@@ -159,8 +196,10 @@ export function useHostMetricsPoller(
       })
       .catch((err: unknown) => {
         if (!aliveRef.current) return;
+        const latestHost = hostsByIdRef.current.get(hostId) ?? null;
+        if (!fenceRef.current.isCurrent(token, latestHost)) return;
         if (isUnsupportedMetricsError(err)) {
-          unsupportedHostVersions.set(hostId, verSig);
+          unsupportedHostVersions.set(hostId, token.verSig);
           setByHost((prev) => ({
             ...prev,
             [hostId]: {
@@ -184,15 +223,17 @@ export function useHostMetricsPoller(
         }));
       })
       .finally(() => {
-        inflightRef.current.delete(hostId);
+        fenceRef.current.finish(token);
       });
-  }, []);
+  }, [reconcileHostsNow]);
 
   useEffect(() => {
     if (!enabled || !visible || onlineHosts.length === 0) return;
 
     const pollEligibleHosts = () => {
+      reconcileHostsNow();
       for (const host of hostsByIdRef.current.values()) {
+        if (!host.online) continue;
         const verSig = hostVersionSig(host);
         const unsupported = unsupportedHostVersions.get(host.id) === verSig;
         if (
@@ -210,7 +251,7 @@ export function useHostMetricsPoller(
     pollEligibleHosts();
     const timer = setInterval(pollEligibleHosts, HOST_METRICS_POLL_INTERVAL_MS);
     return () => clearInterval(timer);
-  }, [enabled, visible, onlineKey, onlineHosts.length, fetchOne]);
+  }, [enabled, visible, onlineKey, onlineHosts.length, fetchOne, reconcileHostsNow]);
 
   const refreshHost = useCallback(
     (hostId: string) => {
