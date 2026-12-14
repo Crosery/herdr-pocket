@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { appendFileSync, mkdirSync, mkdtempSync, renameSync, rmSync, utimesSync, writeFileSync } from "node:fs";
+import { appendFileSync, mkdirSync, mkdtempSync, renameSync, rmSync, symlinkSync, unlinkSync, utimesSync, writeFileSync } from "node:fs";
 import { open, type FileHandle } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -29,8 +29,9 @@ async function watchReads(t: TestContext, file: string, maxRead = Infinity, afte
   const proto = Object.getPrototypeOf(handle);
   await handle.close();
   const original = proto.read;
-  const io = { calls: 0, bytes: 0, backingBytes: 0, requested: 0 };
+  const io = { calls: 0, bytes: 0, backingBytes: 0, requested: 0, handles: new Set<FileHandle>() };
   t.mock.method(proto, "read", async function (this: FileHandle, buf: Buffer, offset: number, length: number, pos: number) {
+    io.handles.add(this);
     io.backingBytes = Math.max(io.backingBytes, buf.buffer.byteLength);
     io.requested = Math.max(io.requested, length);
     const result = await original.call(this, buf, offset, Math.min(length, maxRead), pos);
@@ -93,15 +94,29 @@ test("an unexpected EOF abandons that snapshot and does not parse a partially fi
 
 for (const rotate of [false, true]) {
   test(`a mid-read ${rotate ? "replacement" : "append"} affects the next snapshot only`, async t => {
-    const { file, read } = setup(t);
+    const { file, sessions, read } = setup(t);
+    const useJunction = rotate && process.platform === "win32";
+    if (useJunction) {
+      // Windows can refuse to replace an open file. Redirect the same path
+      // through a junction so the first handle can keep reading the old file.
+      const original = sessions + ".original";
+      renameSync(sessions, original);
+      symlinkSync(original, sessions, "junction");
+    }
     writeFileSync(file, noise + event(25) + "\n" + "x".repeat(tailBytes / 2));
     const io = await watchReads(t, file, Infinity, () => {
       if (rotate) {
+        if (useJunction) {
+          unlinkSync(sessions);
+          mkdirSync(sessions);
+        }
         writeFileSync(file + ".next", noise + event(77));
         renameSync(file + ".next", file);
       } else appendFileSync(file, `\n${event(77)}`);
     });
     assert.equal(await read(), 25);
+    assert.ok(io.calls >= 2, "the change must fall between the suffix and the older data");
+    assert.equal(io.handles.size, 1, "both parts of the snapshot must use the original handle");
     assert.equal(io.bytes, tailBytes);
     assert.equal(await read(), 77);
   });
