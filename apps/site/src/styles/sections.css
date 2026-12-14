@@ -125,6 +125,7 @@
 /* ================= Section 1: Atmospheric Full-Viewport Hero ================= */
 .hero {
   position: relative;
+  overflow-x: clip;
   padding-top: clamp(104px, 12.5vh, 136px);
   padding-bottom: clamp(44px, 6vh, 72px);
 }
@@ -154,6 +155,12 @@
   );
   pointer-events: none;
   z-index: -1;
+}
+
+@media (max-width: 1040px) {
+  .hero-copy::before {
+    inset: -32px -12px -24px -12px;
+  }
 }
 
 .hero-title {

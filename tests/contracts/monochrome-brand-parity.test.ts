@@ -124,8 +124,9 @@ test("CONTRACT-SITE-README-03: public READMEs, site, and promo film omit legacy 
     assert.ok(existsSync(resolve(ROOT, m[1]!)), `showcase.mjs references missing still: ${m[1]}`);
   }
 
-  // Hero copy must include local contrast veil over the fixed 3D field, and main.ts must re-evaluate 3D eligibility reactively
+  // Hero copy must include local contrast veil over the fixed 3D field without horizontal overflow, and main.ts must re-evaluate 3D eligibility reactively
   const siteSectionsCss = readFileSync(resolve(ROOT, "apps/site/src/styles/sections.css"), "utf8");
+  assert.match(siteSectionsCss, /\.hero\s*\{[^}]*overflow-x:\s*clip;/);
   assert.match(siteSectionsCss, /\.hero-copy::before\s*\{[\s\S]*?radial-gradient\(/);
   const siteMainTs = readFileSync(resolve(ROOT, "apps/site/src/main.ts"), "utf8");
   assert.match(siteMainTs, /watchMedia\("\(\s*prefers-reduced-motion:\s*reduce\s*\)"\)/);
