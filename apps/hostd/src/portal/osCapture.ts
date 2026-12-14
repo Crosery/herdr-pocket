@@ -201,6 +201,7 @@ export function resolveLinuxGuiEnv(deps: OsCaptureDeps = {}): NodeJS.ProcessEnv 
 // the window list's 5 s cache. Socket discovery below is live even on a miss.
 const USER_ENV_REFRESH_MS = 5_000;
 const USER_ENV_TIMEOUT_MS = 1_000; // Bound the optional local bus call below the list-windows RPC deadline.
+const X11_WINDOW_QUERY_MS = 1_200; // Shared by a chained read and its compatibility fallback.
 const userEnvironments = new WeakMap<NodeJS.ProcessEnv, { key?: string; at: number; result: Promise<NodeJS.ProcessEnv> }>();
 
 async function queryUserDisplay(deps: OsCaptureDeps, env: NodeJS.ProcessEnv): Promise<NodeJS.ProcessEnv> {
@@ -2898,6 +2899,36 @@ export class OsCaptureDriver {
     return p;
   }
 
+  /** xdotool prints one PID, then --shell geometry, then the arbitrary multiline title.
+   * Keep the title last so its contents can never supply a missing PID or geometry. */
+  private async x11WindowInfo(id: string, env: NodeJS.ProcessEnv) {
+    const deadline = performance.now() + X11_WINDOW_QUERY_MS;
+    const args = ["getwindowpid", id, "getwindowgeometry", "--shell", id, "getwindowname", id];
+    const result = await this.exec("xdotool", args, X11_WINDOW_QUERY_MS, env).catch(() => null);
+    if (result?.code === 0) {
+      const fields = /^([1-9]\d*)\n(WINDOW=(\d+)\nX=-?\d+\nY=-?\d+\nWIDTH=\d+\nHEIGHT=\d+\nSCREEN=\d+\n)([\s\S]*\n)$/.exec(
+        result.stdout.toString("utf8"),
+      );
+      if (fields && fields[3] === id) {
+        return { pid: Number(fields[1]), geometry: fields[2]!, title: fields[4]!.trim() };
+      }
+    }
+
+    // Older helpers and windows without _NET_WM_PID may stop the chain early.
+    const remaining = Math.floor(deadline - performance.now());
+    if (remaining <= 0) return;
+    const [geomR, nameR, pidR] = await Promise.all([
+      this.exec("xdotool", ["getwindowgeometry", "--shell", id], remaining, env).catch(() => null),
+      this.exec("xdotool", ["getwindowname", id], remaining, env).catch(() => null),
+      this.exec("xdotool", ["getwindowpid", id], remaining, env).catch(() => null),
+    ]);
+    return {
+      geometry: geomR?.code === 0 ? geomR.stdout.toString("utf8") : "",
+      title: nameR?.code === 0 ? nameR.stdout.toString("utf8").trim() : "",
+      pid: pidR?.code === 0 ? Number(pidR.stdout.toString("utf8").trim()) || undefined : undefined,
+    };
+  }
+
   private async listWindowsUncached(): Promise<RemoteWindowInfo[]> {
     const info = await detectActivePortalSession(this.deps);
     if (info.sessionType === "macos") {
@@ -3098,19 +3129,14 @@ export class OsCaptureDriver {
         const nId = Number(dec);
         if (!Number.isFinite(nId) || nId <= 0) continue;
         const hexId = `0x${nId.toString(16)}`;
-        const [geomR, nameR, pidR] = await Promise.all([
-          this.exec("xdotool", ["getwindowgeometry", "--shell", dec], 1200, info.env).catch(() => null),
-          this.exec("xdotool", ["getwindowname", dec], 1200, info.env).catch(() => null),
-          this.exec("xdotool", ["getwindowpid", dec], 1200, info.env).catch(() => null),
-        ]);
-        const gTxt = geomR?.code === 0 ? geomR.stdout.toString("utf8") : "";
+        const metadata = await this.x11WindowInfo(dec, info.env);
+        if (!metadata) continue;
+        const { geometry: gTxt, title, pid } = metadata;
         const gx = Number(/X=(-?\d+)/.exec(gTxt)?.[1] ?? 0);
         const gy = Number(/Y=(-?\d+)/.exec(gTxt)?.[1] ?? 0);
         const gw = Number(/WIDTH=(\d+)/.exec(gTxt)?.[1] ?? 0);
         const gh = Number(/HEIGHT=(\d+)/.exec(gTxt)?.[1] ?? 0);
         if (gw < 80 || gh < 60) continue;
-        const title = nameR?.code === 0 ? nameR.stdout.toString("utf8").trim() : hexId;
-        const pid = pidR?.code === 0 ? Number(pidR.stdout.toString("utf8").trim()) || undefined : undefined;
         out.push({
           id: hexId,
           appName: "X11",
