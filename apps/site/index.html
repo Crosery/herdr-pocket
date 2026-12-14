@@ -8,8 +8,7 @@
       name="description"
       content="Herdr Pocket 把每台电脑上 herdr 里的 coding agent（Claude Code、Codex、Gemini、OpenCode……）统一装进 macOS、Windows、Linux、Android、iOS 与 HarmonyOS NEXT 客户端：自托管加密直连、分屏工作台、小羊伴随、空间 AI 浏览器与实时硬件遥测。"
     />
-    <meta name="theme-color" content="#F6F5F1" media="(prefers-color-scheme: light)" />
-    <meta name="theme-color" content="#090A0D" media="(prefers-color-scheme: dark)" />
+    <meta name="theme-color" content="#F8F7F3" />
     <meta property="og:type" content="website" />
     <meta property="og:title" content="Herdr Pocket" />
     <meta
@@ -21,12 +20,10 @@
     <link rel="icon" type="image/png" sizes="64x64" href="favicon.png" />
     <link rel="apple-touch-icon" href="apple-touch-icon.png" />
     <script>
-      // Apply saved theme and language before first paint.
+      // Lock site strictly to Japanese manga paper light theme; apply saved language before first paint.
       (function () {
         try {
-          var t = localStorage.getItem("hp-theme");
-          if (!t) t = matchMedia("(prefers-color-scheme: dark)").matches ? "dark" : "light";
-          document.documentElement.dataset.theme = t;
+          document.documentElement.dataset.theme = "light";
           var q = new URLSearchParams(location.search).get("lang");
           var l = q || localStorage.getItem("hp-lang");
           if (!l) l = /^zh\b/i.test(navigator.language || "") ? "zh" : "en";
@@ -36,8 +33,10 @@
     </script>
   </head>
   <body>
-    <!-- Solid theme ground -->
-    <div class="atmo-field" aria-hidden="true"></div>
+    <!-- Japanese manga paper ground + ethereal black-and-white manga sky & rooftop horizon -->
+    <div class="atmo-field" aria-hidden="true">
+      <img class="atmo-manga-sky" src="assets/ink/manga-sky-bg.webp" alt="" width="1920" height="1080" decoding="async" />
+    </div>
 
     <!-- Full-viewport 3D spatial command field host (direct child of <body> for hero3d.ts) -->
     <div id="hero-canvas" class="hero-canvas" aria-hidden="true"></div>
@@ -72,15 +71,6 @@
         <div class="nav-actions">
           <button class="icon-btn lang-btn" id="lang-toggle" type="button" aria-label="Switch language">
             <span class="lang-zh">中</span><span class="lang-sep">/</span><span class="lang-en">EN</span>
-          </button>
-          <button class="icon-btn" id="theme-toggle" type="button" aria-label="Toggle dark mode">
-            <svg class="i-sun" viewBox="0 0 24 24" aria-hidden="true">
-              <circle cx="12" cy="12" r="4.2" />
-              <path d="M12 2.5v2.2M12 19.3v2.2M4.6 4.6l1.6 1.6M17.8 17.8l1.6 1.6M2.5 12h2.2M19.3 12h2.2M4.6 19.4l1.6-1.6M17.8 6.2l1.6-1.6" />
-            </svg>
-            <svg class="i-moon" viewBox="0 0 24 24" aria-hidden="true">
-              <path d="M20 14.6A8.3 8.3 0 0 1 9.4 4a8.3 8.3 0 1 0 10.6 10.6Z" />
-            </svg>
           </button>
           <a class="btn btn-ink btn-sm gh-link" href="#" data-href="githubUrl" target="_blank" rel="noopener">
             <svg viewBox="0 0 24 24" aria-hidden="true">
@@ -122,33 +112,25 @@
             <div class="hero-ink-heroine">
               <div class="hero-ink-aura" aria-hidden="true"></div>
               <img
-                class="ink-art hero-ink-art"
+                class="ink-sticker hero-ink-art"
                 src="assets/ink/ink-command.webp"
-                width="460"
-                height="460"
+                width="392"
+                height="523"
                 alt="Herdr Pocket · Xiaoyang orchestrating laptop, split code workspace, and mobile devices"
               />
             </div>
 
-            <!-- Compact frosted telemetry strip anchored below Xiaoyang -->
-            <div class="hero-telemetry-dock">
-              <div class="htd-chip">
-                <img src="assets/vendors/claude-code.webp" width="18" height="18" alt="" />
-                <span>MacBook Pro</span>
-                <i class="status-dot"></i>
+            <!-- Restrained monochrome architectural drafting baseline anchored flush under Xiaoyang -->
+            <div class="hero-spec-bar" aria-label="Connected workspace topology">
+              <div class="hero-spec-nodes">
+                <span class="hero-spec-node"><i class="spec-dot is-on" aria-hidden="true"></i>MacBook Pro</span>
+                <span class="hero-spec-sep" aria-hidden="true">/</span>
+                <span class="hero-spec-node"><i class="spec-dot is-warn" aria-hidden="true"></i>Linux Work</span>
+                <span class="hero-spec-sep" aria-hidden="true">/</span>
+                <span class="hero-spec-node"><i class="spec-dot is-on" aria-hidden="true"></i>Cloud Node</span>
               </div>
-              <div class="htd-chip">
-                <img src="assets/vendors/codex.webp" width="18" height="18" alt="" />
-                <span>Linux Work</span>
-                <i class="status-dot is-warn"></i>
-              </div>
-              <div class="htd-chip">
-                <img src="assets/vendors/gemini.webp" width="18" height="18" alt="" />
-                <span>Cloud Node</span>
-                <i class="status-dot"></i>
-              </div>
-              <div class="htd-chip is-meta">
-                <i class="status-dot is-pulse"></i>
+              <div class="hero-spec-link">
+                <i class="status-dot is-pulse" aria-hidden="true"></i>
                 <span data-i18n="hero.stage.caption">加密直连 · 11ms</span>
               </div>
             </div>
@@ -175,68 +157,130 @@
         <div class="wb-shell" data-reveal>
           <div class="wb-chrome">
             <span class="wb-dots" aria-hidden="true"><i></i><i></i><i></i></span>
-            <span class="wb-crumb">herdr-pocket / live-cockpit</span>
-            <span class="wb-link-pill"><i class="status-dot is-pulse"></i><span data-i18n="live.linkBadge">加密直连 · 11ms</span></span>
+            <div class="wb-tabs-strip" role="tablist" aria-label="Open workbench sessions">
+              <button type="button" class="wb-win-tab is-on" data-live-agent="claude">
+                <i class="status-dot is-warn"></i>
+                <span data-i18n="live.wb.tab1">重构登录回调与权限校验</span>
+              </button>
+              <button type="button" class="wb-win-tab" data-live-agent="codex">
+                <i class="status-dot"></i>
+                <span data-i18n="live.wb.tab2">补充集成测试与 CI 检查</span>
+              </button>
+              <button type="button" class="wb-win-tab" data-live-agent="gemini">
+                <i class="status-dot"></i>
+                <span data-i18n="live.wb.tab3">OMP 模型角色与思考适配</span>
+              </button>
+            </div>
+            <div class="wb-chrome-right">
+              <button type="button" class="wb-view-switch" id="live-wb-real-toggle" aria-pressed="false" data-i18n="live.wb.realToggle">
+                实机截图
+              </button>
+              <span class="wb-link-pill"><i class="status-dot is-pulse"></i><span data-i18n="live.linkBadge">加密直连 · 11ms</span></span>
+            </div>
           </div>
 
-          <!-- Mode 1: Split Workbench & Space Folders -->
+          <!-- Mode 1: Realistic Split Workbench & Space Folders -->
           <div class="wb-panel" data-live-panel="workbench">
             <aside class="lwb-side">
               <div class="lwb-side-top">
-                <div class="lwb-side-sec" data-i18n="live.wb.folders">空间文件夹</div>
+                <div class="lwb-side-nav">
+                  <span class="lwb-nav-item"><img src="assets/brand/logo-64.webp" width="16" height="16" alt="" /> <span data-i18n="live.wb.navXy">小羊助理</span></span>
+                  <span class="lwb-nav-item"><span class="mono">04</span> <span data-i18n="live.wb.navTasks">日程任务</span></span>
+                </div>
+                <div class="lwb-side-sec" data-i18n="live.wb.folders">空间 4 · 文件夹</div>
                 <button type="button" class="lwb-folder" id="live-folder-toggle" aria-expanded="true">
                   <span class="lwb-chevron" aria-hidden="true"></span>
-                  <span>release · core</span>
+                  <span>workstation · 核心服务</span>
                   <small>3</small>
                 </button>
                 <div class="lwb-folder-list" id="live-folder-children">
                   <button type="button" class="lwb-agent is-on" data-live-agent="claude">
-                    <img src="assets/vendors/claude-code.webp" alt="" width="24" height="24" />
-                    <div><b>Claude Code</b><small>MacBook Pro</small></div>
-                    <i class="status-dot"></i>
-                  </button>
-                  <button type="button" class="lwb-agent" data-live-agent="codex">
-                    <img src="assets/vendors/codex.webp" alt="" width="24" height="24" />
-                    <div><b>Codex</b><small>Linux Work</small></div>
+                    <img src="assets/vendors/claude-code.webp" alt="" width="22" height="22" />
+                    <div><b>重构登录回调与权限校验</b><small>MacBook Pro · :5173 · 需要你</small></div>
                     <i class="status-dot is-warn"></i>
                   </button>
+                  <button type="button" class="lwb-agent" data-live-agent="codex">
+                    <img src="assets/vendors/codex.webp" alt="" width="22" height="22" />
+                    <div><b>加密直连与 CI 回归</b><small>Linux Work · :3000 · 2分钟前</small></div>
+                    <i class="status-dot"></i>
+                  </button>
                   <button type="button" class="lwb-agent" data-live-agent="gemini">
-                    <img src="assets/vendors/gemini.webp" alt="" width="24" height="24" />
-                    <div><b>Gemini CLI</b><small>Cloud Node</small></div>
+                    <img src="assets/vendors/gemini.webp" alt="" width="22" height="22" />
+                    <div><b>多端 UI 与构建验收</b><small>Cloud Node · 子任务 2/3</small></div>
                     <i class="status-dot"></i>
                   </button>
                 </div>
                 <button type="button" class="lwb-folder is-sub" id="live-folder-infra" aria-expanded="false">
                   <span class="lwb-chevron" aria-hidden="true"></span>
-                  <span>infra · cloud</span>
+                  <span>buildbox · release</span>
                   <small>1</small>
                 </button>
                 <div class="lwb-folder-list is-collapsed" id="live-folder-infra-list">
                   <button type="button" class="lwb-agent" data-live-agent="opencode">
-                    <img src="assets/vendors/opencode.webp" alt="" width="24" height="24" />
-                    <div><b>OpenCode</b><small>Edge Relay</small></div>
+                    <img src="assets/vendors/opencode.webp" alt="" width="22" height="22" />
+                    <div><b>OpenCode · 边缘中继巡检</b><small>Edge Relay · 直连 0B</small></div>
                     <i class="status-dot"></i>
                   </button>
                 </div>
               </div>
-              <div class="lwb-side-art" aria-hidden="true">
-                <img class="ink-art" src="assets/ink/ink-workbench.webp" width="160" height="160" alt="" loading="lazy" />
+              <div class="lwb-side-foot" aria-hidden="true">
+                <i class="status-dot"></i>
+                <span data-i18n="live.wb.sideFoot">2 台主机在线 · 加密直连</span>
               </div>
             </aside>
 
-            <div class="lwb-main">
+            <div class="lwb-main" id="live-wb-interactive">
               <div class="lwb-main-head">
-                <strong id="live-wb-agent-title">Claude Code · checkout-api</strong>
-                <span id="live-wb-agent-host" class="lwb-meta">MacBook Pro · worktree/feat-retry</span>
+                <div class="lwb-head-left">
+                  <strong id="live-wb-agent-title">backend · 重构登录回调与权限校验</strong>
+                  <span id="live-wb-agent-host" class="lwb-meta">~/work/demo-app · MacBook Pro</span>
+                </div>
+                <div class="lwb-head-pills">
+                  <span class="lwb-mini-pill">5</span>
+                  <span class="lwb-mini-pill is-ok">2/4</span>
+                </div>
               </div>
               <div class="lwb-split">
-                <div class="lwb-pane">
-                  <span class="lwb-pane-tag" data-i18n="live.wb.chat">结构化对话与 Diff</span>
+                <div class="lwb-pane is-chat">
+                  <div class="lwb-tool-row">
+                    <span class="lwb-tool-caret">▸</span>
+                    <span id="live-wb-tool">读取文件 auth/callback.ts · 校验 state 空参数与令牌重放</span>
+                    <span class="lwb-tool-link mono">auth/callback.ts</span>
+                  </div>
                   <p class="lwb-chat-msg" id="live-wb-chat"></p>
                   <pre class="lwb-diff" id="live-wb-diff"></pre>
+                  <div class="lwb-ask-card" id="live-wb-ask">
+                    <div class="lwb-ask-head">
+                      <span class="lwb-ask-badge" id="live-wb-ask-badge">需要你确认</span>
+                      <span class="lwb-ask-title" id="live-wb-ask-q">确认 OAuth state 空参数兼容策略</span>
+                    </div>
+                    <div class="lwb-ask-opts">
+                      <button type="button" class="lwb-ask-opt is-rec" data-live-approve="1">
+                        <span class="lwb-ask-num">1</span>
+                        <span class="lwb-ask-text"><b id="live-wb-opt1">严格校验 state 并拒绝旧令牌</b><em data-i18n="live.wb.rec">推荐</em></span>
+                        <span class="lwb-ask-arrow">→</span>
+                      </button>
+                      <button type="button" class="lwb-ask-opt" data-live-approve="2">
+                        <span class="lwb-ask-num">2</span>
+                        <span class="lwb-ask-text"><b id="live-wb-opt2">开启 7 天兼容过渡期并记录告警日志</b></span>
+                        <span class="lwb-ask-arrow">→</span>
+                      </button>
+                    </div>
+                  </div>
+                  <div class="lwb-composer" aria-hidden="true">
+                    <span class="lwb-composer-ph" data-i18n="live.wb.composerPh">直接输入回复或指令（Enter 立即送入终端）</span>
+                    <div class="lwb-composer-bar">
+                      <span class="lwb-model-chip">opus-5-5 · 高</span>
+                      <span class="lwb-model-chip">⚡ 自动续跑</span>
+                      <span class="lwb-ctx-chip mono">CTX 37% · 78%</span>
+                    </div>
+                  </div>
                 </div>
                 <div class="lwb-pane is-term">
-                  <span class="lwb-pane-tag" data-i18n="live.wb.term">原生终端 · 快捷键条</span>
+                  <div class="lwb-term-head">
+                    <span class="lwb-pane-tag" data-i18n="live.wb.term">backend · 本地日志监控终端</span>
+                    <span class="lwb-pip-pill"><i class="status-dot is-warn"></i><span data-i18n="live.wb.pipTag">浮窗 · OAuth 授权确认</span></span>
+                  </div>
                   <pre class="lwb-term-pre" id="live-wb-term"></pre>
                   <div class="lwb-inline-keys" role="group" aria-label="Compact PTY Keys">
                     <button type="button" class="lwb-key" data-live-key="Esc">Esc</button>
@@ -247,6 +291,16 @@
                   </div>
                 </div>
               </div>
+              <div class="lwb-statusbar" aria-hidden="true">
+                <span class="lwb-sb-item is-warn"><i class="status-dot is-warn"></i><span id="live-wb-sb-pending">1 条待处理</span></span>
+                <span class="lwb-sb-item mono">Claude 5h 65% · 周 82%</span>
+                <span class="lwb-sb-item mono">CTX 37% · 今日 $13.8</span>
+                <span class="lwb-sb-item is-right"><i class="status-dot"></i><span>2/2 设备直连</span></span>
+              </div>
+            </div>
+
+            <div class="lwb-real-shot is-hidden" id="live-wb-real-shot">
+              <img src="assets/showcase/desktop-light.webp" alt="Herdr Pocket real desktop split workbench capture" loading="lazy" />
             </div>
           </div>
 
@@ -300,7 +354,7 @@
 
               <aside class="lwb-xy-sched">
                 <div class="lwb-sched-art" aria-hidden="true">
-                  <img class="ink-art" src="assets/ink/ink-calendar.webp" width="144" height="144" alt="" loading="lazy" />
+                  <img class="ink-sticker" src="assets/ink/ink-calendar.webp" width="144" height="144" alt="" loading="lazy" />
                 </div>
                 <div class="lwb-side-sec" data-i18n="live.xy.schedTitle">日程定时唤醒预览</div>
                 <div class="lwb-sched-card is-active">
@@ -355,7 +409,7 @@
                   </div>
                 </div>
                 <div class="lwb-br-art" aria-hidden="true">
-                  <img class="ink-art" src="assets/ink/ink-browser.webp" width="210" height="210" alt="" loading="lazy" />
+                  <img class="ink-sticker" src="assets/ink/ink-browser.webp" width="210" height="210" alt="" loading="lazy" />
                 </div>
               </div>
             </div>
@@ -410,8 +464,9 @@
                       <small id="hw-temp-sub">Quiet · 1,450 RPM</small>
                     </div>
                   </div>
-                  <div class="lwb-hw-art" aria-hidden="true">
-                    <img class="ink-art" src="assets/ink/ink-telemetry.webp" width="160" height="160" alt="" loading="lazy" />
+                  <div class="lwb-hw-foot" aria-hidden="true">
+                    <span class="mono">hostd · on-demand 200ms tick</span>
+                    <span class="mono">0 idle timers</span>
                   </div>
                 </div>
 
@@ -470,7 +525,7 @@
           <article class="pillar">
             <div class="pillar-top">
               <span class="pillar-num">01</span>
-              <img class="ink-art pillar-ink" src="assets/ink/ink-command.webp" width="92" height="92" alt="" loading="lazy" />
+              <img class="ink-sticker pillar-ink" src="assets/ink/ink-pocket-wave.webp" width="96" height="96" alt="" loading="lazy" />
             </div>
             <h3 data-i18n="craft.p1.t">自托管与加密直连</h3>
             <p data-i18n="craft.p1.d">轻量中转运行在你自己的服务器上，设备令牌仅存哈希，终端与画面自动升级低延迟加密直连通道。</p>
@@ -478,7 +533,7 @@
           <article class="pillar">
             <div class="pillar-top">
               <span class="pillar-num">02</span>
-              <img class="ink-art pillar-ink" src="assets/ink/ink-workbench.webp" width="92" height="92" alt="" loading="lazy" />
+              <img class="ink-sticker pillar-ink" src="assets/ink/ink-pocket-cheer.webp" width="96" height="96" alt="" loading="lazy" />
             </div>
             <h3 data-i18n="craft.p2.t">零封装多 CLI 编排</h3>
             <p data-i18n="craft.p2.d">直接桥接原生 herdr 会话与真实 PTY，覆盖 Claude Code、Codex、Gemini、OpenCode、Kimi、Qwen、DevEco Code 等 30+ 编程 CLI。</p>

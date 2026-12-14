@@ -133,82 +133,141 @@ function initLiveWorkbench(): void {
   const agentRows = $$<HTMLButtonElement>("[data-live-agent]", root);
   const wbTitle = $("#live-wb-agent-title", root);
   const wbHost = $("#live-wb-agent-host", root);
+  const wbTool = $("#live-wb-tool", root);
   const wbChat = $("#live-wb-chat", root);
   const wbDiff = $("#live-wb-diff", root);
   const wbTerm = $("#live-wb-term", root);
+  const wbAsk = $("#live-wb-ask", root);
+  const wbAskBadge = $("#live-wb-ask-badge", root);
+  const wbAskQ = $("#live-wb-ask-q", root);
+  const wbOpt1 = $("#live-wb-opt1", root);
+  const wbOpt2 = $("#live-wb-opt2", root);
+  const wbSbPending = $("#live-wb-sb-pending", root);
+  const approveBtns = $$<HTMLButtonElement>("[data-live-approve]", root);
+  const realToggle = $<HTMLButtonElement>("#live-wb-real-toggle", root);
+  const interactiveView = $("#live-wb-interactive", root);
+  const realShotView = $("#live-wb-real-shot", root);
   const keyBtns = $$<HTMLButtonElement>("[data-live-key]", root);
 
   const agentSpecs = (): Record<
     string,
-    { title: string; host: string; status: string; chat: string; diff: string; term: string[] }
+    {
+      title: string;
+      host: string;
+      status: string;
+      tool: string;
+      chat: string;
+      diff: string;
+      askQ: string;
+      opt1: string;
+      opt2: string;
+      term: string[];
+    }
   > => ({
     claude: {
-      title: "Claude Code · checkout-api",
-      host: "MacBook Pro · worktree/feat-retry",
-      status: t("运行中", "Running"),
+      title: t("backend · 重构登录回调与权限校验", "backend · OAuth callback & token guard"),
+      host: "~/work/demo-app · MacBook Pro",
+      status: t("需要你", "Needs OK"),
+      tool: t("读取文件 auth/callback.ts · 校验 state 空参数与令牌重放", "Read auth/callback.ts · empty state & replay audit"),
       chat: t(
-        "已补齐 429 指数退避重试与幂等键回归测试，28/28 用例全绿，准备整理变更摘要。",
-        "Added 429 exponential backoff and idempotency regression suite — 28/28 tests green.",
+        "旧回调允许空 state 参数，已补齐严格校验与 28/28 回归测试。请选择下一步兼容策略：",
+        "Legacy callback accepted empty state. Added strict guard + 28/28 regressions. Pick rollout policy:",
       ),
-      diff: "@@ -41,4 +41,6 @@ export async function charge()\n-  return post(url, payload);\n+  return retryWithBackoff(() => post(url, payload), {\n+    idempotencyKey: order.id,\n+  });",
+      diff: "@@ -41,4 +41,6 @@ export async function verifyCallback()\n-  if (!params.state) return next();\n+  if (!params.state) throw new AuthError(\"MISSING_STATE\");\n+  await assertNonceFresh(params.state);",
+      askQ: t("确认 OAuth state 空参数兼容策略", "Confirm OAuth empty-state policy"),
+      opt1: t("严格校验 state 并拒绝旧令牌", "Reject empty state & old tokens strictly"),
+      opt2: t("开启 7 天兼容过渡期并记录告警日志", "7-day grace window with audit warnings"),
       term: [
-        "$ pnpm --filter @api test",
-        "✓ retry-idempotency.test.ts (28/28) 312ms",
+        "$ pnpm --filter @api test auth/callback.test.ts",
+        "✓ rejects empty state & replayed nonce (28/28) 312ms",
         "✓ git diff --stat: 3 files changed, +148 -19",
+        "────────────────────────────────────────────",
+        "~/work/demo-app $ tail -f relay.log",
+        "[info] listening on :7420 · 2 hosts online",
+        "[direct] ChaCha20-Poly1305 · 11ms · relay 0 B",
+        "● waiting for confirmation [1/2] _",
       ],
     },
     codex: {
-      title: "Codex · direct-stream",
+      title: t("direct-stream · 加密直连压测与 CI 回归", "direct-stream · Encrypted direct bench & CI"),
       host: t("Linux 工作站 · 直连 11ms", "Linux Workstation · direct 11ms"),
-      status: t("待确认", "Needs OK"),
+      status: t("运行中", "Running"),
+      tool: t("运行命令 node bench/direct-stream.mjs · 60Mbps/8ms 回环压测", "Run node bench/direct-stream.mjs · 60Mbps/8ms"),
       chat: t(
-        "加密直连压测完成：P95 延迟从 419ms 降至 86ms，是否执行 git push 触发发布流水线？",
-        "Encrypted direct link bench done: P95 latency 419ms → 86ms. Approve git push to trigger CI?",
+        "加密直连压测完成：P95 延迟从 419ms 降至 86ms，4800px 滚动无丢帧。是否推送分支触发 CI？",
+        "Direct link bench complete: P95 419ms → 86ms, zero drops over 4800px scroll. Push to CI?",
       ),
       diff: "@@ -102,3 +102,4 @@ export function flushFrame()\n-  queueMicrotask(dispatch);\n+  if (!pending) frameBus.scheduleCoalesced(dispatch);",
+      askQ: t("是否推送压测分支并触发 7 平台 CI？", "Push branch to trigger 7-platform CI?"),
+      opt1: t("立即 git push 并监听全部 CI 作业", "Push now and watch all 7 CI jobs"),
+      opt2: t("先在本地跑完 200 轮混沌断线复测", "Run 200 local disconnect rounds first"),
       term: [
-        "$ node bench/direct-stream.mjs",
+        "$ node bench/direct-stream.mjs --runs 12",
         "[direct] ChaCha20-Poly1305 · p95 85.9ms · relay 0 B",
+        "[scroll] 12/12 runs exact 4800px · 0 reversals",
+        "[idle]   8/8 stationary captures · 1 frame then quiet",
+        "────────────────────────────────────────────",
+        "$ git status -sb",
+        "## perf/direct-stream  M apps/hostd/src/direct.ts",
         "? Push branch to origin [y/N] _",
       ],
     },
     gemini: {
-      title: "Gemini CLI · site-command",
+      title: t("site-command · 日漫极简官网与全端验收", "site-command · Manga light site & parity"),
       host: "Cloud Node · Tokyo",
       status: t("已完成", "Done"),
+      tool: t("构建校验 pnpm --dir apps/site build · 9 组视口溢出检测", "Build apps/site · 9 viewport overflow sweep"),
       chat: t(
-        "全视口建筑极简官网与亮暗双主题构建完成，390px 窄屏与无障碍检查全部通过。",
-        "Full-viewport architectural site and Light/Dark themes verified cleanly across desktop and 390px mobile.",
+        "黑白日漫风官网与 45 秒宣传片构建通过，320–1920px 全视口 0px 溢出，可直接发布至 Pages。",
+        "Monochrome manga site & 45s promo built cleanly — 0px overflow across 320–1920px.",
       ),
-      diff: "@@ -14,3 +14,4 @@ export const THEME_TOKENS\n-  bg: \"#FAFAFA\",\n+  bg: \"#F6F5F1\", // Alabaster porcelain",
+      diff: "@@ -14,3 +14,4 @@ export const PAPER_TOKENS\n-  bg: \"#FAFAFA\",\n+  bg: \"#F8F7F3\", // Warm manga washi paper",
+      askQ: t("确认发布新版官网并同步版本说明？", "Publish updated site and release notes?"),
+      opt1: t("立即合入主分支并发布 GitHub Pages", "Merge to main and publish Pages"),
+      opt2: t("先导出 1440px 与 390px 对比截图", "Capture 1440px & 390px stills first"),
       term: [
         "$ pnpm --dir apps/site build",
-        "✓ dist/index.html built in 1.18s",
-        "✓ 0 errors · 0 horizontal overflow",
+        "✓ dist/index.html built in 1.08s",
+        "✓ 48/48 viewport checks · 0px horizontal overflow",
+        "✓ 15/15 brand mirrors SHA-256 parity PASS",
+        "────────────────────────────────────────────",
+        "$ pnpm verify:hygiene",
+        "PASS: 0 leak findings · 0 test-quality violations",
+        "● ready to merge _",
       ],
     },
     opencode: {
-      title: "OpenCode · edge-relay",
+      title: t("edge-relay · 自托管中继与令牌健康巡检", "edge-relay · Self-hosted relay & token health"),
       host: "Edge Relay · Frankfurt",
       status: t("在线巡检", "Monitoring"),
+      tool: t("执行巡检 herdr-pocket status --hosts · 校验证书与直连率", "Run herdr-pocket status --hosts"),
       chat: t(
-        "中转证书与令牌哈希校验正常，当前 3 台电脑全部升级至加密直连通道，中转流量 0 B。",
-        "Relay TLS and hashed device tokens healthy; all 3 hosts upgraded to encrypted direct channels (0 B relayed).",
+        "中转证书与设备令牌哈希校验正常，3 台受控电脑已全部升级为加密直连通道，中转流量 0 B。",
+        "TLS & hashed device tokens healthy; all 3 hosts upgraded to encrypted direct channels (0 B relayed).",
       ),
       diff: "@@ -8,2 +8,3 @@ relay.health()\n   active_hosts: 3\n+  direct_upgraded: 3/3",
+      askQ: t("是否将本轮巡检报告写入今日例行汇总？", "Archive health report into Today digest?"),
+      opt1: t("写入汇总并同步小羊助理", "Save digest & notify Xiaoyang"),
+      opt2: t("仅保留中继本地审计日志", "Keep local relay audit log only"),
       term: [
         "$ herdr-pocket status --hosts",
-        "macbook-pro   direct 9ms   [ok]",
-        "linux-work    direct 11ms  [wait]",
+        "macbook-pro   direct 9ms    v0.3.26  [online]",
+        "linux-work    direct 11ms   v0.3.26  [online]",
+        "cloud-node    direct 18ms   v0.3.26  [online]",
+        "────────────────────────────────────────────",
+        "[relay] hashed tokens: 5/5 valid · 0 plaintext",
+        "[relay] relayed media bytes: 0 B",
+        "● watching fleet health _",
       ],
     },
   });
 
   let activeAgent = "claude";
   let liveTermLines: string[] = [];
+  const approvedAgents = new Set<string>();
 
   const renderTerm = () => {
-    if (wbTerm) wbTerm.textContent = liveTermLines.slice(-6).join("\n");
+    if (wbTerm) wbTerm.textContent = liveTermLines.slice(-8).join("\n");
   };
 
   const renderAgent = (id: string) => {
@@ -217,8 +276,22 @@ function initLiveWorkbench(): void {
     agentRows.forEach((r) => r.classList.toggle("is-on", r.dataset.liveAgent === id));
     if (wbTitle) wbTitle.textContent = spec.title;
     if (wbHost) wbHost.textContent = `${spec.host} · ${spec.status}`;
+    if (wbTool) wbTool.textContent = spec.tool;
     if (wbChat) wbChat.textContent = spec.chat;
     if (wbDiff) wbDiff.textContent = spec.diff;
+    if (wbAskQ) wbAskQ.textContent = spec.askQ;
+    if (wbOpt1) wbOpt1.textContent = spec.opt1;
+    if (wbOpt2) wbOpt2.textContent = spec.opt2;
+    const done = approvedAgents.has(id);
+    wbAsk?.classList.toggle("is-approved", done);
+    if (wbAskBadge) {
+      wbAskBadge.textContent = done ? t("已确认 · 执行中", "Approved · Running") : t("需要你确认", "Needs Approval");
+    }
+    if (wbSbPending) {
+      const remaining = approvedAgents.has("claude") ? 0 : 1;
+      wbSbPending.textContent =
+        remaining === 0 ? t("0 条待处理 · 全部畅通", "0 pending · All clear") : t("1 条待处理", "1 pending");
+    }
     liveTermLines = [...spec.term];
     renderTerm();
   };
@@ -228,6 +301,37 @@ function initLiveWorkbench(): void {
       if (r.dataset.liveAgent) renderAgent(r.dataset.liveAgent);
     });
   });
+
+  approveBtns.forEach((btn) => {
+    btn.addEventListener("click", () => {
+      const choice = btn.dataset.liveApprove || "1";
+      approvedAgents.add(activeAgent);
+      wbAsk?.classList.add("is-approved");
+      if (wbAskBadge) wbAskBadge.textContent = t(`已选方案 ${choice} · 继续执行`, `Option ${choice} sent · Running`);
+      if (wbSbPending && activeAgent === "claude") {
+        wbSbPending.textContent = t("0 条待处理 · 全部畅通", "0 pending · All clear");
+      }
+      liveTermLines.push(
+        t(`> approve(#${choice})  ✓ 已送入原生终端，继续执行任务`, `> approve(#${choice})  ✓ delivered to PTY, resuming run`),
+      );
+      renderTerm();
+    });
+  });
+
+  if (realToggle && interactiveView && realShotView) {
+    realToggle.addEventListener("click", () => {
+      const nextReal = realToggle.getAttribute("aria-pressed") !== "true";
+      realToggle.setAttribute("aria-pressed", String(nextReal));
+      realToggle.classList.toggle("is-on", nextReal);
+      realToggle.textContent = nextReal ? t("返回交互演练", "Live Interactive") : t("实机截图", "Real Capture");
+      interactiveView.classList.toggle("is-hidden", nextReal);
+      realShotView.classList.toggle("is-hidden", !nextReal);
+      const side = $(".lwb-side", root);
+      side?.classList.toggle("is-hidden", nextReal);
+      const panel = $('[data-live-panel="workbench"]', root);
+      panel?.classList.toggle("is-real-shot", nextReal);
+    });
+  }
 
   keyBtns.forEach((btn) => {
     btn.addEventListener("click", () => {

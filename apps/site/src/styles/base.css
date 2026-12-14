@@ -241,6 +241,32 @@ kbd {
   z-index: -2;
   pointer-events: none;
   background: var(--bg);
+  overflow: hidden;
+}
+
+.atmo-manga-sky {
+  position: absolute;
+  inset: -24px 0 0 0;
+  width: 100%;
+  height: calc(100% + 48px);
+  object-fit: cover;
+  object-position: center bottom;
+  opacity: 0.54;
+  transform: translate3d(0, calc(var(--scroll-p) * -28px), 0);
+  -webkit-mask-image: linear-gradient(
+    to bottom,
+    rgba(0, 0, 0, 0.72) 0%,
+    rgba(0, 0, 0, 0.38) 46%,
+    rgba(0, 0, 0, 0.78) 84%,
+    rgba(0, 0, 0, 0.94) 100%
+  );
+  mask-image: linear-gradient(
+    to bottom,
+    rgba(0, 0, 0, 0.72) 0%,
+    rgba(0, 0, 0, 0.38) 46%,
+    rgba(0, 0, 0, 0.78) 84%,
+    rgba(0, 0, 0, 0.94) 100%
+  );
 }
 
 .atmo-overlay {
@@ -260,17 +286,15 @@ footer {
 .atmo-grid {
   position: absolute;
   inset: -64px;
-  background-image:
-    linear-gradient(to right, var(--grid-line) 1px, transparent 1px),
-    linear-gradient(to bottom, var(--grid-line) 1px, transparent 1px);
-  background-size: 64px 64px;
-  transform: translate3d(0, calc(var(--scroll-p) * -36px), 0);
-  -webkit-mask-image: radial-gradient(ellipse 92% 84% at 50% 34%, #000 36%, transparent 96%);
-  mask-image: radial-gradient(ellipse 92% 84% at 50% 34%, #000 36%, transparent 96%);
+  background-image: radial-gradient(circle, rgba(17, 18, 20, 0.068) 1px, transparent 1.15px);
+  background-size: 14px 14px;
+  transform: translate3d(0, calc(var(--scroll-p) * -20px), 0);
+  -webkit-mask-image: radial-gradient(ellipse 96% 86% at 50% 24%, rgba(0, 0, 0, 0.42) 0%, rgba(0, 0, 0, 0.9) 72%, transparent 100%);
+  mask-image: radial-gradient(ellipse 96% 86% at 50% 24%, rgba(0, 0, 0, 0.42) 0%, rgba(0, 0, 0, 0.9) 72%, transparent 100%);
 }
 
 html.has-webgl .atmo-grid {
-  opacity: 0.72;
+  opacity: 0.6;
 }
 
 .atmo-beams {
