@@ -40,6 +40,7 @@ import {
 import {
   ASSISTANT_SEGMENTS,
   ROUTINE_QUICK_PROMPTS,
+  computeAlmaWelcomeLayout,
   formatAlmaTimePeriod,
   formatAlmaTodayDate,
   nextAssistantDraftAfterSend,
@@ -1274,37 +1275,55 @@ function AlmaRoutinesView({
 
 function Welcome({ onPick, voice }: { onPick: (s: string) => void; voice: boolean }) {
   const p = usePalette();
+  const { width, height } = useWindowDimensions();
+  const layout = computeAlmaWelcomeLayout(width, height);
   return (
-    <Pressable
-      accessible={false}
-      onPress={Keyboard.dismiss}
-      style={{ flex: 1, alignItems: "center", justifyContent: "center", gap: space.md, paddingVertical: space.xxl, paddingHorizontal: space.lg }}
+    <ScrollView
+      style={{ flex: 1, overflow: "hidden" }}
+      contentContainerStyle={{
+        flexGrow: 1,
+        alignItems: "center",
+        justifyContent: layout.justify,
+        paddingTop: layout.paddingTop,
+        paddingBottom: layout.paddingBottom,
+        paddingHorizontal: space.lg,
+      }}
+      keyboardShouldPersistTaps="handled"
+      keyboardDismissMode={Platform.OS === "ios" ? "interactive" : "on-drag"}
+      showsVerticalScrollIndicator={false}
+      bounces={false}
     >
-      <XiaoyangMonoAvatar size={88} />
-      <Text style={{ fontFamily: fonts.bodyBold, fontSize: 20, color: p.ink, letterSpacing: -0.2 }}>我是{NAME}</Text>
-      <Text style={{ color: p.muted, textAlign: "center", lineHeight: 21, paddingHorizontal: space.lg, fontSize: 14 }}>
-        你所有电脑上的 Agent 我都盯着。问我谁在等你、谁跑完了，或者让我替你回一句{voice ? "；按麦克风可以直接说话" : ""}。
-      </Text>
-      <View style={{ flexDirection: "row", flexWrap: "wrap", justifyContent: "center", gap: space.sm, paddingTop: space.sm }}>
-        {SUGGESTIONS.map((s) => (
-          <Pressable
-            key={s}
-            accessibilityRole="button"
-            onPress={() => onPick(s)}
-            style={({ pressed }) => ({
-              paddingHorizontal: space.md,
-              paddingVertical: space.sm,
-              borderRadius: radius.pill,
-              backgroundColor: pressed ? p.surface3 : p.surface2,
-              borderWidth: StyleSheet.hairlineWidth,
-              borderColor: p.divider,
-            })}
-          >
-            <Text style={{ color: p.ink, fontSize: 13.5, fontFamily: fonts.bodySemi }}>{s}</Text>
-          </Pressable>
-        ))}
-      </View>
-    </Pressable>
+      <Pressable
+        accessible={false}
+        onPress={Keyboard.dismiss}
+        style={{ width: "100%", alignItems: "center", gap: layout.gap }}
+      >
+        <XiaoyangMonoAvatar size={layout.avatarSize} />
+        <Text style={{ fontFamily: fonts.bodyBold, fontSize: layout.titleSize, color: p.ink, letterSpacing: -0.2 }}>我是{NAME}</Text>
+        <Text style={{ color: p.muted, textAlign: "center", lineHeight: 20, paddingHorizontal: layout.compact ? space.xs : space.lg, fontSize: layout.compact ? 13.5 : 14 }}>
+          你所有电脑上的 Agent 我都盯着。问我谁在等你、谁跑完了，或者让我替你回一句{voice ? "；按麦克风可以直接说话" : ""}。
+        </Text>
+        <View style={{ flexDirection: "row", flexWrap: "wrap", justifyContent: "center", gap: space.sm, paddingTop: layout.compact ? 4 : space.sm }}>
+          {SUGGESTIONS.map((s) => (
+            <Pressable
+              key={s}
+              accessibilityRole="button"
+              onPress={() => onPick(s)}
+              style={({ pressed }) => ({
+                paddingHorizontal: space.md,
+                paddingVertical: space.sm,
+                borderRadius: radius.pill,
+                backgroundColor: pressed ? p.surface3 : p.surface2,
+                borderWidth: StyleSheet.hairlineWidth,
+                borderColor: p.divider,
+              })}
+            >
+              <Text style={{ color: p.ink, fontSize: 13.5, fontFamily: fonts.bodySemi }}>{s}</Text>
+            </Pressable>
+          ))}
+        </View>
+      </Pressable>
+    </ScrollView>
   );
 }
 

@@ -339,3 +339,43 @@ export function reduceAssistantDraftState(
       return { ...state, draft: "" };
   }
 }
+
+export interface AlmaWelcomeLayout {
+  compact: boolean;
+  avatarSize: number;
+  titleSize: number;
+  gap: number;
+  paddingTop: number;
+  paddingBottom: number;
+  justify: "flex-start" | "center";
+}
+
+/**
+ * Responsive metrics for the Assistant empty-state Welcome view so small/narrow phones
+ * (e.g. 320x569dp Android) stay bounded inside a scrollable container without overlapping
+ * the segment switcher above or hiding quick prompts behind the composer below.
+ */
+export function computeAlmaWelcomeLayout(viewportWidth: number, viewportHeight: number): AlmaWelcomeLayout {
+  const w = Number.isFinite(viewportWidth) && viewportWidth > 0 ? viewportWidth : 390;
+  const h = Number.isFinite(viewportHeight) && viewportHeight > 0 ? viewportHeight : 844;
+  const compact = w < 360 || h < 660;
+  return compact
+    ? {
+        compact: true,
+        avatarSize: 64,
+        titleSize: 18,
+        gap: 10,
+        paddingTop: 12,
+        paddingBottom: 20,
+        justify: "flex-start",
+      }
+    : {
+        compact: false,
+        avatarSize: 84,
+        titleSize: 20,
+        gap: 12,
+        paddingTop: 24,
+        paddingBottom: 28,
+        justify: "center",
+      };
+}

@@ -482,3 +482,29 @@ test("Assistant composer draft survives Chat -> Today -> Chat and Chat -> Routin
     "Composer must be controlled by AssistantScreen so segment switches never wipe unsent drafts",
   );
 });
+
+// ---------------------------------------------------------------------------
+// 6. Regression: Narrow/Short Viewport Welcome Bounded Scrollable Layout (QA #67)
+// ---------------------------------------------------------------------------
+
+test("Welcome uses bounded scrollable layout and compact metrics on narrow/short phones (320x569dp)", () => {
+  const narrow = almaMod.computeAlmaWelcomeLayout(320, 569);
+  assert.equal(narrow.compact, true);
+  assert.equal(narrow.justify, "flex-start");
+  assert.ok(narrow.avatarSize <= 64, "narrow phone avatar must scale down to prevent vertical crowding");
+
+  const standard = almaMod.computeAlmaWelcomeLayout(390, 844);
+  assert.equal(standard.compact, false);
+  assert.equal(standard.justify, "center");
+  assert.ok(standard.avatarSize > narrow.avatarSize);
+
+  const indexSrc = readMobileText("src/app/(tabs)/index.tsx");
+  const welcomeStart = indexSrc.indexOf("function Welcome(");
+  const welcomeEnd = indexSrc.indexOf("function Thinking(");
+  assert.ok(welcomeStart > 0 && welcomeEnd > welcomeStart);
+  const welcomeBody = indexSrc.slice(welcomeStart, welcomeEnd);
+  assert.match(welcomeBody, /<ScrollView\b/);
+  assert.match(welcomeBody, /overflow:\s*"hidden"/);
+  assert.match(welcomeBody, /computeAlmaWelcomeLayout\(/);
+  assert.match(welcomeBody, /keyboardShouldPersistTaps="handled"/);
+});
