@@ -911,7 +911,7 @@ export function PluginsPane({ embedded = false, initialTab = "all" }: { embedded
       if (e.key !== "Escape" || e.defaultPrevented) return;
       const hasOpenNestedPopup = Boolean(
         document.querySelector(
-          '[role="listbox"], [role="menu"][data-state="open"], [data-radix-popper-content-wrapper], [aria-expanded="true"][aria-haspopup="listbox"]',
+          '[data-radix-popper-content-wrapper], [role="listbox"][data-state="open"], [role="menu"][data-state="open"], .ext-detail-stage [aria-expanded="true"][aria-haspopup="listbox"]',
         ),
       );
       if (hasOpenNestedPopup) return;
