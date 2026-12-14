@@ -13,7 +13,7 @@ import {
   type CompanionExpression,
   type CompanionMood,
 } from "../lib/assistantAvatarStore";
-import { XiaoyangLivingSvg } from "./XiaoyangLivingSvg";
+import { XiaoyangLivingSvg, useEnvironmentMotionPaused } from "./XiaoyangLivingSvg";
 
 import { computeAvatarTrayBounds } from "../lib/popoverLayout";
 export { computeAvatarTrayBounds };
@@ -121,8 +121,13 @@ export const AssistantAvatarChooser = memo(function AssistantAvatarChooser({
   const moodMeta = COMPANION_MOOD_META[effectiveMood] ?? COMPANION_MOOD_META.idle;
   const displayName = resolveDisplayName(assistantName, character.name);
 
-  // Live mood-reactive asset for the selected companion (monochrome poses, colorful animated WebP, or portrait)
-  const portraitSrc = assetUrl(resolveCompanionMoodAsset(character.id, effectiveMood));
+  const reducedMotion = usePrefersReducedMotion();
+  const motionPaused = useEnvironmentMotionPaused(reducedMotion);
+
+  // Live mood-reactive asset for the selected companion (monochrome poses, colorful animated WebP, or portrait).
+  // Swap multi-frame animated WebPs to a static frame when inactive/blurred/idle/reduced-motion so
+  //Chromium/WebKit stop decoding frames, and resume automatically when eligible again.
+  const portraitSrc = assetUrl(resolveCompanionMoodAsset(character.id, effectiveMood, { staticOnly: motionPaused }));
 
   // Only decode a looping video clip if the user explicitly configured a custom motion clip;
   // default companions use zero-video living kinetic motion / animated WebP / procedural SVG.
@@ -136,7 +141,6 @@ export const AssistantAvatarChooser = memo(function AssistantAvatarChooser({
       : assetUrl(rawCustomMotion)
     : null;
 
-  const reducedMotion = usePrefersReducedMotion();
   const playCustomMotion = Boolean(motionSrc && !reducedMotion);
 
   useEffect(() => {

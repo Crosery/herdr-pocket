@@ -1,4 +1,4 @@
-import { memo, useEffect, useId, useRef } from "react";
+import { memo, useEffect, useId, useRef, useState } from "react";
 import type { CompanionMood } from "../lib/assistantAvatarStore";
 import {
   XIAOYANG_MOOD_PRESETS,
@@ -17,7 +17,7 @@ const PAUSE_ROOT_ATTRS = [
   "data-window-idle",
 ] as const;
 
-function isMotionPausedInEnvironment(reducedMotion: boolean): boolean {
+export function isMotionPausedInEnvironment(reducedMotion: boolean): boolean {
   if (reducedMotion) return true;
   if (typeof document === "undefined") return true;
   if (document.visibilityState !== "visible") return true;
@@ -28,6 +28,57 @@ function isMotionPausedInEnvironment(reducedMotion: boolean): boolean {
     if (val !== null && val !== "0" && val !== "false") return true;
   }
   return false;
+}
+
+/**
+ * React hook mirroring XiaoyangLivingSvg's exact pause conditions (prefers-reduced-motion,
+ * hidden tab, window blur / data-app-focused="false", and 45s idle attributes) so animated
+ * image sources (like multi-frame WebPs) swap to a static frame when inactive and resume
+ * immediately when active again.
+ */
+export function useEnvironmentMotionPaused(reducedMotion: boolean): boolean {
+  const [paused, setPaused] = useState<boolean>(() =>
+    typeof window === "undefined" ? reducedMotion : isMotionPausedInEnvironment(reducedMotion),
+  );
+
+  useEffect(() => {
+    if (typeof window === "undefined" || typeof document === "undefined") {
+      setPaused(reducedMotion);
+      return;
+    }
+    let eventBlurred = false;
+    const sync = () => {
+      setPaused(eventBlurred || isMotionPausedInEnvironment(reducedMotion));
+    };
+    const onBlur = () => {
+      eventBlurred = true;
+      sync();
+    };
+    const onFocus = () => {
+      eventBlurred = false;
+      sync();
+    };
+    sync();
+    const obs =
+      typeof MutationObserver !== "undefined"
+        ? new MutationObserver(sync)
+        : null;
+    obs?.observe(document.documentElement, {
+      attributes: true,
+      attributeFilter: ["data-app-focused", ...PAUSE_ROOT_ATTRS],
+    });
+    document.addEventListener("visibilitychange", sync);
+    window.addEventListener("focus", onFocus);
+    window.addEventListener("blur", onBlur);
+    return () => {
+      obs?.disconnect();
+      document.removeEventListener("visibilitychange", sync);
+      window.removeEventListener("focus", onFocus);
+      window.removeEventListener("blur", onBlur);
+    };
+  }, [reducedMotion]);
+
+  return paused;
 }
 
 function applyPoseToRefs(

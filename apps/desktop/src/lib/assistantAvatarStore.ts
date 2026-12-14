@@ -575,12 +575,25 @@ const POCKET_XIAOYANG_MOOD_ASSET: Readonly<Record<CompanionMood, string>> = {
   sleepy: "mascot/sleepy.webp",
 };
 
+const ANIMATED_ASSET_STILL_FALLBACK: Readonly<Record<string, string>> = {
+  "companions/color-xiaoyang/working.webp": "companions/color-xiaoyang/working-still.webp",
+};
+
 /** Resolves the live mood portrait asset for any of the 8 dynamic companions. */
-export function resolveCompanionMoodAsset(characterId: CompanionCharacterId, mood: CompanionMood): string {
-  if (characterId === "xiaoyang") return resolveXiaoyangMoodAsset(mood);
-  if (characterId === "xiaoyang-color") return COLOR_XIAOYANG_MOOD_ASSET[mood] ?? COLOR_XIAOYANG_MOOD_ASSET.idle;
-  if (characterId === "xiaoyang-ink-pocket-wave") return POCKET_XIAOYANG_MOOD_ASSET[mood] ?? POCKET_XIAOYANG_MOOD_ASSET.idle;
-  return COMPANION_BY_ID.get(characterId)?.previewAsset ?? resolveXiaoyangMoodAsset(mood);
+export function resolveCompanionMoodAsset(
+  characterId: CompanionCharacterId,
+  mood: CompanionMood,
+  opts?: { staticOnly?: boolean },
+): string {
+  let asset: string;
+  if (characterId === "xiaoyang") asset = resolveXiaoyangMoodAsset(mood);
+  else if (characterId === "xiaoyang-color") asset = COLOR_XIAOYANG_MOOD_ASSET[mood] ?? COLOR_XIAOYANG_MOOD_ASSET.idle;
+  else if (characterId === "xiaoyang-ink-pocket-wave") asset = POCKET_XIAOYANG_MOOD_ASSET[mood] ?? POCKET_XIAOYANG_MOOD_ASSET.idle;
+  else asset = COMPANION_BY_ID.get(characterId)?.previewAsset ?? resolveXiaoyangMoodAsset(mood);
+  if (opts?.staticOnly && ANIMATED_ASSET_STILL_FALLBACK[asset]) {
+    return ANIMATED_ASSET_STILL_FALLBACK[asset]!;
+  }
+  return asset;
 }
 
 export function moodToCompanionExpression(mood: CompanionMood): CompanionExpression {

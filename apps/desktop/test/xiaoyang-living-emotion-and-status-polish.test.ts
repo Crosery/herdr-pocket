@@ -595,3 +595,25 @@ test("UX-POLISH-01: green status dots removed, Settings segmented buttons never 
   });
   assert.doesNotMatch(summary.detailLine.replace(/直连\/P2P/g, "加密直连"), /\bP2P\b/i);
 });
+
+test("BUG-COMPANION-WEBP-PAUSE-01: animated color-xiaoyang working.webp swaps to static single-frame working-still.webp when inactive or reduced-motion", () => {
+  const animPath = resolve(DESKTOP_ROOT, "public/assets/companions/color-xiaoyang/working.webp");
+  const stillPath = resolve(DESKTOP_ROOT, "public/assets/companions/color-xiaoyang/working-still.webp");
+  assert.ok(existsSync(animPath), "missing animated working.webp");
+  assert.ok(existsSync(stillPath), "missing static working-still.webp");
+
+  const animBytes = readFileSync(animPath);
+  const stillBytes = readFileSync(stillPath);
+  assert.equal(animBytes.subarray(0, 4).toString("ascii"), "RIFF");
+  assert.equal(stillBytes.subarray(0, 4).toString("ascii"), "RIFF");
+  assert.ok(animBytes.includes(Buffer.from("ANIM")), "working.webp must remain multi-frame animated WebP");
+  assert.equal(stillBytes.includes(Buffer.from("ANIM")), false, "working-still.webp must be a genuine single-frame static WebP");
+
+  for (const mood of ["thinking", "searching", "coding", "telemetry"] as const) {
+    assert.equal(resolveCompanionMoodAsset("xiaoyang-color", mood, { staticOnly: false }), "companions/color-xiaoyang/working.webp");
+    assert.equal(resolveCompanionMoodAsset("xiaoyang-color", mood, { staticOnly: true }), "companions/color-xiaoyang/working-still.webp");
+  }
+  assert.equal(resolveCompanionMoodAsset("xiaoyang-color", "greeting", { staticOnly: true }), "companions/color-xiaoyang/hello.webp");
+  assert.match(avatarChooserSrc, /useEnvironmentMotionPaused\(reducedMotion\)/);
+  assert.match(avatarChooserSrc, /resolveCompanionMoodAsset\(character\.id,\s*effectiveMood,\s*\{\s*staticOnly:\s*motionPaused\s*\}\)/);
+});
