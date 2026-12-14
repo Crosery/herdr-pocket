@@ -1,259 +1,282 @@
-// Hero stage: mascot interactions, orbiting agent avatars, status bubbles.
+// Hero stage bridge (for hero3d.ts WebGL canvas + architectural fallback)
+// & Interactive Live Herdr Pocket Web Cockpit (#workbench-live).
 import { onLang, t } from "./i18n";
-import { reducedMotion, finePointer, slowNetwork, afterLoad, h, $ } from "./util";
+import { $, $$, reducedMotion } from "./util";
 
-const VENDORS: [string, string, "work" | "wait" | "done"][] = [
-  ["claude-code", "Claude Code", "work"],
-  ["codex", "Codex", "wait"],
-  ["gemini", "Gemini", "work"],
-  ["opencode", "OpenCode", "done"],
-  ["kimi", "Kimi", "work"],
-  ["qwen", "Qwen", "done"],
-  ["cursor", "Cursor", "work"],
-  ["pi", "pi", "wait"],
-];
+type LiveMode = "workbench" | "xiaoyang" | "browser" | "terminal";
 
 export function initHero(): void {
-  const stage = $("#stage")!;
-  const orbit = $("#orbit")!;
-  const mascotBtn = $<HTMLButtonElement>("#mascot")!;
-  const img = mascotBtn.querySelector<HTMLImageElement>("img")!;
-  const say = $("#mascot-say")!;
-  const bubbles = $("#bubbles")!;
-  const still = reducedMotion();
+  const stage = $("#stage");
+  const canvasHost = $("#hero-canvas");
 
-  // ---- Swap the static poster for the animated loop (about 1 MB) once the page
-  // has loaded and the stage is on screen. Data saver and 2G/3G keep the poster.
-  const idleUrl = img.dataset.anim!;
-  const tapUrl = img.dataset.tap!;
-  if (!still && !slowNetwork()) {
-    afterLoad(() => {
-      const io = new IntersectionObserver(([e]) => {
-        if (!e.isIntersecting) return;
-        io.disconnect();
-        const pre = new Image();
-        pre.decoding = "async";
-        pre.src = idleUrl;
-        pre.onload = () => {
-          img.src = idleUrl;
-        };
-      });
-      io.observe(stage);
-    });
-  }
-
-  // ---- Orbit
-  const items = VENDORS.map(([v, name, st]) => {
-    const el = h(`<div class="orbit-item" title="${name}"><img src="assets/vendors/${v}.webp" alt="" width="62" height="62" /><b class="${st}"></b></div>`);
-    orbit.appendChild(el);
-    return el;
-  });
-  let visible = true;
-  const TAU = Math.PI * 2;
-  const PERIOD = TAU / 0.00018; // ms per revolution, about 35 s
-  const STEPS = 48;
-  const tilt = (-14 * Math.PI) / 180;
-  // Position, size and fade of an avatar at angle `a` on a stage `w` px wide.
-  const pose = (a: number, w: number) => {
-    const ex = Math.cos(a) * w * 0.47;
-    const ey = Math.sin(a) * w * 0.13;
-    const x = ex * Math.cos(tilt) - ey * Math.sin(tilt);
-    const y = ex * Math.sin(tilt) + ey * Math.cos(tilt);
-    const depth = Math.sin(a); // +1 front, -1 back
-    const s = 0.62 + 0.38 * ((depth + 1) / 2);
-    return {
-      transform: `translate3d(${x.toFixed(1)}px, ${(w * 0.14 + y).toFixed(1)}px, 0) scale(${s.toFixed(3)})`,
-      opacity: (0.55 + 0.45 * ((depth + 1) / 2)).toFixed(2),
+  // Automatically fade out the non-WebGL architectural fallback once hero3d.ts mounts canvas.is-ready.
+  if (stage && canvasHost) {
+    const syncWebGL = () => {
+      const ready = Boolean(canvasHost.querySelector("canvas.is-ready"));
+      stage.classList.toggle("has-webgl", ready);
     };
-  };
-  const angleOf = (i: number, ms: number) => (ms / PERIOD) * TAU + (i / items.length) * TAU;
-  // Front avatars pass over the mascot, back ones under it, slightly out of focus.
-  const layer = (ms: number) =>
-    items.forEach((el, i) => {
-      const depth = Math.sin(angleOf(i, ms));
-      const z = depth > 0.05 ? "5" : "2";
-      const blur = depth < -0.2 ? `blur(${((-depth - 0.2) * 2.2).toFixed(1)}px)` : "none";
-      if (el.style.zIndex !== z) el.style.zIndex = z;
-      if (el.style.filter !== blur) el.style.filter = blur;
-    });
-
-  // The orbit is a precomputed Web Animation of transform and opacity, which the
-  // browser runs on the compositor: no script or layout per frame. Stacking order
-  // and blur (which Chrome can't animate on the compositor) are set from script
-  // four times a second; over 250 ms the blur moves by at most 0.1 px.
-  let anims: Animation[] = [];
-  let builtFor = 0;
-  let layerTimer = 0;
-  const now = () => Number(anims[0]?.currentTime ?? 0);
-  const build = () => {
-    const w = stage.clientWidth;
-    if (!w || w === builtFor) return;
-    builtFor = w;
-    if (still) {
-      items.forEach((el, i) => Object.assign(el.style, pose(angleOf(i, 0), w)));
-      layer(0);
-      return;
-    }
-    const t = now();
-    anims.forEach((a) => a.cancel());
-    anims = items.map((el, i) => {
-      const frames = Array.from({ length: STEPS + 1 }, (_, k) => pose(angleOf(i, 0) + (k / STEPS) * TAU, w));
-      const anim = el.animate(frames, { duration: PERIOD, iterations: Infinity });
-      anim.currentTime = t;
-      if (!visible) anim.pause();
-      return anim;
-    });
-    layer(t);
-  };
-  build();
-  window.addEventListener("resize", build);
-
-  // Runs only while the stage is on screen.
-  new IntersectionObserver(([e]) => {
-    visible = e.isIntersecting;
-    clearInterval(layerTimer);
-    if (still) return;
-    if (!builtFor) build();
-    anims.forEach((a) => (visible ? a.play() : a.pause()));
-    if (visible) layerTimer = window.setInterval(() => layer(now()), 250);
-  }).observe(stage);
-
-  // ---- Parallax tilt toward the pointer
-  if (finePointer() && !still) {
-    const hero = stage.closest(".hero") as HTMLElement;
-    hero.addEventListener("pointermove", (e) => {
-      const r = stage.getBoundingClientRect();
-      const mx = Math.max(-1, Math.min(1, (e.clientX - (r.left + r.width / 2)) / (r.width * 0.9)));
-      const my = Math.max(-1, Math.min(1, (e.clientY - (r.top + r.height / 2)) / (r.height * 0.9)));
-      stage.style.setProperty("--mx", mx.toFixed(3));
-      stage.style.setProperty("--my", my.toFixed(3));
-    });
+    syncWebGL();
+    const mo = new MutationObserver(syncWebGL);
+    mo.observe(canvasHost, { childList: true, subtree: true, attributes: true, attributeFilter: ["class"] });
   }
 
-  // ---- Speech bubble lines
-  const lines = () => [
-    t("要我帮你看看谁在等你吗？", "Want me to check who's waiting on you?"),
-    t("Codex 刚跑完，测试全过。", "Codex just finished. All tests pass."),
-    t("我在盯着 3 台电脑哦。", "I'm keeping an eye on 3 computers."),
-    t("说一声，我直接去办。", "Say the word and I'll do it."),
-    t("戳我一下试试？", "Go on, give me a poke."),
-  ];
-  let li = 0;
-  let sayTimer = 0;
-  const showSay = (text: string, ms = 3200) => {
-    say.textContent = text;
-    say.classList.add("is-on");
-    clearTimeout(sayTimer);
-    sayTimer = window.setTimeout(() => say.classList.remove("is-on"), ms);
-  };
-  if (!still) {
-    setTimeout(() => showSay(lines()[0]), 1600);
-    setInterval(() => {
-      if (!visible || document.hidden) return;
-      li = (li + 1) % lines().length;
-      showSay(lines()[li]);
-    }, 6500);
-  }
-  onLang(() => say.classList.remove("is-on"));
+  initLiveWorkbench();
+}
 
-  // ---- Tap: play the tap animation, burst hearts
-  let tapBlob: Blob | null = null;
-  let busy = false;
-  const heartSvg =
-    '<svg viewBox="0 0 24 24" fill="currentColor"><path d="M12 20.5s-7.5-4.6-7.5-10.1A4.3 4.3 0 0 1 12 7.6a4.3 4.3 0 0 1 7.5 2.8c0 5.5-7.5 10.1-7.5 10.1Z"/></svg>';
-  mascotBtn.addEventListener("click", async () => {
-    showSay(
-      [t("嘿嘿，在呢！", "Hehe, I'm here!"), t("我会盯好它们的。", "I'll keep watch."), t("有事随时叫我～", "Call me anytime.")][
-        Math.floor(Math.random() * 3)
-      ],
-      2200,
-    );
-    if (still) return;
-    // hearts
-    for (let i = 0; i < 6; i++) {
-      const el = h(`<span class="heart">${heartSvg}</span>`);
-      stage.appendChild(el);
-      const a = -Math.PI / 2 + (Math.random() - 0.5) * 1.8;
-      const d = 90 + Math.random() * 80;
-      el.style.left = "50%";
-      el.style.top = "26%";
-      el.animate(
-        [
-          { transform: "translate(-50%,-50%) scale(.3)", opacity: 0 },
-          { transform: "translate(-50%,-50%) scale(1)", opacity: 1, offset: 0.2 },
-          {
-            transform: `translate(calc(-50% + ${Math.cos(a) * d}px), calc(-50% + ${Math.sin(a) * d}px)) scale(${0.6 + Math.random() * 0.6}) rotate(${(Math.random() - 0.5) * 60}deg)`,
-            opacity: 0,
-          },
-        ],
-        { duration: 1100 + Math.random() * 500, easing: "cubic-bezier(.22,1,.36,1)" },
-      ).onfinish = () => el.remove();
-    }
-    if (busy) return;
-    busy = true;
-    try {
-      tapBlob ??= await (await fetch(tapUrl)).blob();
-      const url = URL.createObjectURL(tapBlob);
-      img.src = url;
-      setTimeout(() => {
-        img.src = idleUrl;
-        URL.revokeObjectURL(url);
-        busy = false;
-      }, 2350);
-    } catch {
-      busy = false;
-    }
+function initLiveWorkbench(): void {
+  const root = $("#workbench-live");
+  if (!root) return;
+
+  const tabs = $$<HTMLButtonElement>("[data-live-tab]", root);
+  const panels = $$<HTMLElement>("[data-live-panel]", root);
+  const captionEl = $("#live-wb-caption");
+  let activeMode: LiveMode = "workbench";
+
+  const captions = (): Record<LiveMode, string> => ({
+    workbench: t(
+      "左侧按空间折叠多台电脑，点击切换 Agent 实时查看对话、Diff 与原生终端。",
+      "Group multi-computer spaces into folders; click any agent to inspect chat, diffs, and live PTY.",
+    ),
+    xiaoyang: t(
+      "云端模型与本地 Agent Harness 自由切换；点击快捷提问，体验小羊居中舞台与思考态。",
+      "Switch between cloud LLMs and a bound local Agent Harness on one calm centered stage.",
+    ),
+    browser: t(
+      "按空间隔离网页标签，虚拟光标实时可见；遇登录或验证码，一键「我来接管」即时暂停 AI。",
+      "Space-isolated web tabs with a live AI cursor — click Take Over to freeze automation instantly.",
+    ),
+    terminal: t(
+      "电脑与手机同源直连 PTY，点击紧凑键条直接向远端 Agent 发送 Esc、Tab、Ctrl+C 与回车。",
+      "Stream real PTY sessions across desktop and phone; tap compact keys to steer remote agents.",
+    ),
   });
 
-  // ---- Status bubbles popping around the stage
-  const narrow = window.matchMedia("(max-width: 520px)").matches;
-  const slots = narrow
-    ? [
-        { left: "0%", top: "14%" },
-        { left: "60%", top: "34%" },
-        { left: "0%", top: "48%" },
-      ]
-    : [
-        { left: "-8%", top: "16%" },
-        { left: "70%", top: "30%" },
-        { left: "-10%", top: "52%" },
-      ];
-  const msgs = () => [
-    ["claude-code", "Claude Code", "st-wait", t("等你确认", "Needs your OK")],
-    ["codex", "Codex", "st-done", t("跑完了 · 测试全过", "Done · tests pass")],
-    ["gemini", "Gemini", "st-work", t("工作中 · 第 41 轮", "Working · turn 41")],
-    ["kimi", "Kimi", "st-done", t("报表生成好了", "Report is ready")],
-    ["opencode", "OpenCode", "st-work", t("工作中 · 组件迁移", "Working · migration")],
-    ["qwen", "Qwen", "st-wait", t("想跑 rm -rf dist，等你批准", "Wants to run rm -rf dist")],
-  ];
-  const live: (HTMLElement | null)[] = [null, null, null];
-  let mi = 0;
-  const pop = (slot: number) => {
-    const [v, name, cls, text] = msgs()[mi % msgs().length];
-    mi++;
-    const el = h(`<div class="bubble"><img src="assets/vendors/${v}.webp" alt="" /><div><b>${name}</b><small class="${cls}">${text}</small></div></div>`);
-    Object.assign(el.style, slots[slot]);
-    bubbles.appendChild(el);
-    if (!still) el.animate([{ opacity: 0, transform: "translateY(14px) scale(.85)" }, { opacity: 1, transform: "none" }], { duration: 600, easing: "cubic-bezier(.34,1.56,.64,1)" });
-    const old = live[slot];
-    if (old) {
-      if (still) old.remove();
-      else old.animate([{ opacity: 1 }, { opacity: 0, transform: "translateY(-12px) scale(.9)" }], { duration: 350, fill: "forwards" }).onfinish = () => old.remove();
-    }
-    live[slot] = el;
+  const setMode = (next: LiveMode) => {
+    activeMode = next;
+    tabs.forEach((btn) => {
+      const on = btn.dataset.liveTab === next;
+      btn.classList.toggle("is-on", on);
+      btn.setAttribute("aria-selected", String(on));
+    });
+    panels.forEach((p) => {
+      p.classList.toggle("is-hidden", p.dataset.livePanel !== next);
+    });
+    if (captionEl) captionEl.textContent = captions()[next];
   };
-  pop(0);
-  pop(1);
-  pop(2);
-  let si = 0;
-  if (!still) {
-    setInterval(() => {
-      if (!visible || document.hidden) return;
-      pop(si % 3);
-      si++;
-    }, 2600);
+
+  tabs.forEach((btn) => {
+    btn.addEventListener("click", () => {
+      const next = btn.dataset.liveTab as LiveMode;
+      if (next) setMode(next);
+    });
+  });
+
+  // ---- Panel 1: Split Workbench & Space Folders
+  const folderBtn = $<HTMLButtonElement>("#live-folder-toggle", root);
+  const folderList = $("#live-folder-children", root);
+  if (folderBtn && folderList) {
+    folderBtn.addEventListener("click", () => {
+      const collapsed = folderList.classList.toggle("is-collapsed");
+      folderBtn.setAttribute("aria-expanded", String(!collapsed));
+    });
   }
+
+  const agentRows = $$<HTMLButtonElement>("[data-live-agent]", root);
+  const wbTitle = $("#live-wb-agent-title", root);
+  const wbHost = $("#live-wb-agent-host", root);
+  const wbChat = $("#live-wb-chat", root);
+  const wbTerm = $("#live-wb-term", root);
+
+  const agentSpecs = (): Record<
+    string,
+    { title: string; host: string; status: string; chat: string; term: string }
+  > => ({
+    claude: {
+      title: "Claude Code · checkout-api",
+      host: "MacBook Pro · worktree/feat-retry",
+      status: t("运行中", "Running"),
+      chat: t(
+        "已补齐 429 指数退避重试与幂等键回归测试，28/28 用例全绿，准备整理变更摘要。",
+        "Added 429 exponential backoff and idempotency regression suite — 28/28 tests green.",
+      ),
+      term: "$ pnpm --filter @api test\n✔ retry-idempotency.test.ts (28/28) 312ms\n✔ git diff --stat: 3 files changed, +148 -19",
+    },
+    codex: {
+      title: "Codex · ai-browser-stream",
+      host: "Linux Workstation · P2P 11ms",
+      status: t("待确认", "Needs OK"),
+      chat: t(
+        "轮询压测完成：P95 延迟从 419ms 降至 86ms，是否执行 git push 触发发布流水线？",
+        "Loopback bench done: wheel-to-draw P95 419ms → 86ms. Approve git push to trigger CI?",
+      ),
+      term: "$ node bench/lan-wheel.mjs\n[p95] 85.9ms · draws/s 55.3 · relay 0 B\n? Push branch to origin [y/N] ▌",
+    },
+    gemini: {
+      title: "Gemini CLI · site-redesign",
+      host: "Cloud Box · Tokyo",
+      status: t("已完成", "Done"),
+      chat: t(
+        "极简建筑风落地页与 3D 模型场景构建完成，亮暗双主题与窄屏布局验收通过。",
+        "Architectural landing page and 3D hero stage built and verified in Light, Dark & narrow viewports.",
+      ),
+      term: "$ pnpm --dir apps/site build\n✓ dist/index.html 24.8 kB\n✓ built in 1.42s · zero warnings",
+    },
+  });
+
+  let activeAgent = "claude";
+  const renderAgent = (id: string) => {
+    activeAgent = id;
+    const spec = agentSpecs()[id] ?? agentSpecs().claude;
+    agentRows.forEach((r) => r.classList.toggle("is-on", r.dataset.liveAgent === id));
+    if (wbTitle) wbTitle.textContent = spec.title;
+    if (wbHost) wbHost.textContent = `${spec.host} · ${spec.status}`;
+    if (wbChat) wbChat.textContent = spec.chat;
+    if (wbTerm) wbTerm.textContent = spec.term;
+  };
+  agentRows.forEach((r) => {
+    r.addEventListener("click", () => {
+      if (r.dataset.liveAgent) renderAgent(r.dataset.liveAgent);
+    });
+  });
+
+  // ---- Panel 2: Xiaoyang Centered Assistant (Cloud vs Local Harness + Grok-Bot Thinking)
+  const driverBtns = $$<HTMLButtonElement>("[data-live-driver]", root);
+  const driverBadge = $("#live-xy-driver-badge", root);
+  const xyPromptBtns = $$<HTMLButtonElement>("[data-live-prompt]", root);
+  const xyUser = $("#live-xy-user", root);
+  const xyThinking = $("#live-xy-thinking", root);
+  const xyReply = $("#live-xy-reply", root);
+  let activeDriver: "cloud" | "harness" = "cloud";
+  let thinkTimer = 0;
+
+  const setDriver = (d: "cloud" | "harness") => {
+    activeDriver = d;
+    driverBtns.forEach((b) => b.classList.toggle("is-on", b.dataset.liveDriver === d));
+    if (driverBadge) {
+      driverBadge.textContent =
+        d === "cloud"
+          ? t("云端模型 · DeepSeek", "Cloud · DeepSeek")
+          : t("本地 Agent · Codex", "Local Harness · Codex");
+    }
+  };
+  driverBtns.forEach((b) => {
+    b.addEventListener("click", () => {
+      const d = b.dataset.liveDriver === "harness" ? "harness" : "cloud";
+      setDriver(d);
+    });
+  });
+
+  const promptAnswers = (): Record<string, { q: string; a: string }> => ({
+    waiting: {
+      q: t("谁在等我？", "Who's waiting on me?"),
+      a: t(
+        "Linux 工作站上的 Codex 跑完压测了，停在推送确认前；MacBook 上的 Claude Code 测试全绿，不需要你管。",
+        "Codex on Linux Workstation finished benchmarks and is waiting to push; Claude Code on MacBook passed 28/28 tests.",
+      ),
+    },
+    cost: {
+      q: t("今天花了多少？", "What did today cost?"),
+      a: t(
+        "今日累计 $3.40：checkout-api $1.90（Claude Code）、ai-browser $0.95（Codex）、site-redesign $0.55（Gemini CLI）。",
+        "Today's total is $3.40: checkout-api $1.90 (Claude Code), ai-browser $0.95 (Codex), site-redesign $0.55 (Gemini CLI).",
+      ),
+    },
+    watch: {
+      q: t("帮我盯紧发布流水线", "Watch the release pipeline"),
+      a: t(
+        "好，已挂载定时巡检与状态监听。CI 7/7 通过或出现任何红灯，我第一时间发卡片叫你。",
+        "On it — watching the CI matrix and release artifacts. I'll alert you the moment it turns green or hits an error.",
+      ),
+    },
+  });
+
+  const askPrompt = (key: string) => {
+    const entry = promptAnswers()[key] ?? promptAnswers().waiting;
+    clearTimeout(thinkTimer);
+    if (xyUser) xyUser.textContent = entry.q;
+    if (xyThinking) xyThinking.classList.remove("is-hidden");
+    if (xyReply) xyReply.classList.add("is-hidden");
+    const delay = reducedMotion() ? 60 : 620;
+    thinkTimer = window.setTimeout(() => {
+      if (xyThinking) xyThinking.classList.add("is-hidden");
+      if (xyReply) {
+        xyReply.textContent = entry.a;
+        xyReply.classList.remove("is-hidden");
+      }
+    }, delay);
+  };
+  xyPromptBtns.forEach((b) => {
+    b.addEventListener("click", () => {
+      if (b.dataset.livePrompt) askPrompt(b.dataset.livePrompt);
+    });
+  });
+
+  // ---- Panel 3: Space AI Browser & Instant Human Takeover
+  const takeoverBtn = $<HTMLButtonElement>("#live-br-takeover", root);
+  const brStatus = $("#live-br-status", root);
+  const brStage = $("#live-br-stage", root);
+  let humanTakeover = false;
+
+  const syncBrowserState = () => {
+    if (brStage) brStage.classList.toggle("is-human", humanTakeover);
+    if (brStatus) {
+      brStatus.textContent = humanTakeover
+        ? t("人工接管中 · AI 已立即冻结", "Human control · AI paused")
+        : t("AI 操作中 · 虚拟光标实时可见", "AI active · virtual cursor live");
+      brStatus.classList.toggle("is-human", humanTakeover);
+    }
+    if (takeoverBtn) {
+      takeoverBtn.textContent = humanTakeover
+        ? t("交还 AI 继续", "Resume AI")
+        : t("我来接管", "Take Over");
+      takeoverBtn.setAttribute("aria-pressed", String(humanTakeover));
+    }
+  };
+  takeoverBtn?.addEventListener("click", () => {
+    humanTakeover = !humanTakeover;
+    syncBrowserState();
+  });
+
+  // ---- Panel 4: Live Cross-Device Terminal & Compact Keybar
+  const termLog = $("#live-term-output", root);
+  const keyBtns = $$<HTMLButtonElement>("[data-live-key]", root);
+  const termLines: string[] = [
+    "$ herdr-pocket attach macbook/codex --p2p",
+    "[p2p] ChaCha20-Poly1305 direct · 11ms RTT",
+    "▶ Running release gate (7/7 suites)...",
+  ];
+  const syncTerm = () => {
+    if (termLog) termLog.textContent = termLines.slice(-6).join("\n");
+  };
+  keyBtns.forEach((btn) => {
+    btn.addEventListener("click", () => {
+      const k = btn.dataset.liveKey || "Enter";
+      const response =
+        k === "Ctrl+C"
+          ? "^C [sent SIGINT to macbook/codex]"
+          : k === "Esc"
+            ? "[ESC] dismissed menu · returned to prompt"
+            : k === "Tab"
+              ? "[TAB] autocomplete → pnpm verify:pr"
+              : k === "Up"
+                ? "[↑] recall: herdr-pocket status --json"
+                : "[↵] confirmed · continuing execution";
+      termLines.push(`> key(${k})  ${response}`);
+      syncTerm();
+    });
+  });
+
+  // Initial render + language sync
+  renderAgent(activeAgent);
+  setDriver(activeDriver);
+  syncBrowserState();
+  syncTerm();
+  setMode(activeMode);
+
   onLang(() => {
-    for (let s = 0; s < 3; s++) pop(s);
+    renderAgent(activeAgent);
+    setDriver(activeDriver);
+    syncBrowserState();
+    setMode(activeMode);
   });
 }

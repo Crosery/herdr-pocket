@@ -63,8 +63,8 @@ export function initFlow(lenis: Lenis | null): void {
     // userSpaceOnUse: a perfectly straight path has a zero-height bounding box,
     // which would make an objectBoundingBox gradient (and the stroke) vanish.
     defs.innerHTML = isNarrow()
-      ? `<linearGradient id="flow-grad" gradientUnits="userSpaceOnUse" x1="0" y1="0" x2="0" y2="${dh}"><stop offset="0" stop-color="#f27ba6"/><stop offset="1" stop-color="#b9a2f5"/></linearGradient>`
-      : `<linearGradient id="flow-grad" gradientUnits="userSpaceOnUse" x1="0" y1="0" x2="${dw}" y2="0"><stop offset="0" stop-color="#f27ba6"/><stop offset="1" stop-color="#b9a2f5"/></linearGradient>`;
+      ? `<linearGradient id="flow-grad" gradientUnits="userSpaceOnUse" x1="0" y1="0" x2="0" y2="${dh}"><stop offset="0" stop-color="#2563eb"/><stop offset="1" stop-color="#10b981"/></linearGradient>`
+      : `<linearGradient id="flow-grad" gradientUnits="userSpaceOnUse" x1="0" y1="0" x2="${dw}" y2="0"><stop offset="0" stop-color="#2563eb"/><stop offset="1" stop-color="#10b981"/></linearGradient>`;
     svg.appendChild(defs);
     const narrow = isNarrow();
     const rc = center(relay.querySelector(".relay-core")!);
@@ -100,7 +100,7 @@ export function initFlow(lenis: Lenis | null): void {
       const d = narrow
         ? `M${sx},${sy} C${sx},${sy + 60} ${ex},${ey - 60} ${ex},${ey}`
         : `M${sx},${sy} C${sx + 90},${sy} ${ex - 90},${ey} ${ex},${ey}`;
-      return mk(d, 3, ["#f27ba6", "#b9a2f5", "#2e8a6a"][i]);
+      return mk(d, 3, ["#2563eb", "#6366f1", "#10b981"][i]);
     });
     const p = center(phone.querySelector(".mini-phone")!);
     const sx = narrow ? rc.x : rc.x + 40;
@@ -108,12 +108,12 @@ export function initFlow(lenis: Lenis | null): void {
     const ex = narrow ? p.x : p.l;
     const ey = narrow ? p.t : p.y;
     const d = narrow ? `M${sx},${sy} C${sx},${sy + 50} ${ex},${ey - 50} ${ex},${ey}` : `M${sx},${sy} C${sx + 70},${sy} ${ex - 70},${ey} ${ex},${ey}`;
-    paths.push(mk(d, 4, "#f27ba6"));
+    paths.push(mk(d, 4, "#2563eb"));
     reverse = [];
     for (let i = 0; i < 3; i++) {
       const c = document.createElementNS(NS, "circle");
       c.setAttribute("r", "5");
-      c.setAttribute("fill", "#7a5cc8");
+      c.setAttribute("fill", "#10b981");
       c.setAttribute("class", "packet");
       c.style.opacity = "0";
       svg.appendChild(c);
