@@ -19,6 +19,7 @@ import {
   formatBytesPairCompact,
   formatUptimeCompact,
   isUnsupportedMetricsError,
+  resolveActiveMetricsSheetHost,
   severityLabel,
   shouldPollHostMetrics,
   thermalStateLabel,
@@ -95,7 +96,13 @@ export function HostMetricsSheet({
     [devices],
   );
   const [pickedId, setPickedId] = useState<string>("");
-  const activeHost = host ? devices[host.id] ?? host : hostList.find((h) => h.id === pickedId) ?? hostList[0] ?? null;
+  const { activeHost, removedExplicitHost } = resolveActiveMetricsSheetHost(host, devices, hostList, pickedId);
+
+  useEffect(() => {
+    if (removedExplicitHost && host) {
+      unsupportedMetricsHosts.delete(host.id);
+    }
+  }, [host, removedExplicitHost]);
 
   return (
     <Modal visible={visible} animationType="slide" presentationStyle="pageSheet" onRequestClose={onDismiss}>
@@ -165,7 +172,14 @@ export function HostMetricsSheet({
             </ScrollView>
           ) : null}
 
-          {!activeHost ? (
+          {removedExplicitHost ? (
+            <Card style={{ padding: space.lg, gap: space.sm }}>
+              <Text style={{ color: p.muted, fontSize: 14 }}>
+                {host?.name ? `${host.name} 已从设备列表移除，已停止实时硬件轮询。` : "该电脑已移除，已停止实时硬件轮询。"}
+              </Text>
+              <PocketButton onPress={onDismiss}>关闭</PocketButton>
+            </Card>
+          ) : !activeHost ? (
             <Card style={{ padding: space.lg }}>
               <Text style={{ color: p.muted, fontSize: 14 }}>还没有已配对的电脑设备。</Text>
             </Card>
@@ -193,8 +207,10 @@ function HostMetricsBody({ host, visible }: { host: Device; visible: boolean }) 
 
   useEffect(() => {
     aliveRef.current = true;
+    const fence = fenceRef.current;
     return () => {
       aliveRef.current = false;
+      fence.bump(hostRef.current.id);
     };
   }, []);
 

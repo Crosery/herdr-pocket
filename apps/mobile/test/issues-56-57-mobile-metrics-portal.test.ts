@@ -38,6 +38,7 @@ const {
   formatMetricsSummaryLine,
   formatUptimeCompact,
   isUnsupportedMetricsError,
+  resolveActiveMetricsSheetHost,
   shouldPollHostMetrics,
 } = await import("../src/lib/hostMetricsFormat.ts");
 const {
@@ -440,8 +441,58 @@ describe("Issues #56 & #57: Mobile UI & contract guardrails", () => {
     assert.match(devicesSrc, /metricsFenceRef\.current\.isCurrent\(token,/);
     assert.match(devicesSrc, /metricsFenceRef\.current\.finish\(token\)/);
     assert.match(sheetSrc, /HostMetricsRequestFence/);
+    assert.match(sheetSrc, /resolveActiveMetricsSheetHost/);
+    assert.match(sheetSrc, /fence\.bump\(hostRef\.current\.id\)/);
     assert.match(sheetSrc, /fenceRef\.current\.isCurrent\(token,/);
     assert.match(sheetSrc, /fenceRef\.current\.finish\(token\)/);
+
+    // Explicit host removal (device_removed) must return null without reusing stale prop or switching hosts
+    const hA = {
+      id: "host-a",
+      name: "Mac A",
+      kind: "host" as const,
+      online: true,
+      version: "0.3.26",
+      createdAt: 1_700_000_000_000,
+      lastSeenAt: 1_700_000_000_000,
+    };
+    const hB = {
+      id: "host-b",
+      name: "Mac B",
+      kind: "host" as const,
+      online: true,
+      version: "0.3.26",
+      createdAt: 1_700_000_000_000,
+      lastSeenAt: 1_700_000_000_000,
+    };
+    assert.deepEqual(resolveActiveMetricsSheetHost(hA, { "host-a": hA, "host-b": hB }, [hA, hB], ""), {
+      activeHost: hA,
+      removedExplicitHost: false,
+    });
+    assert.deepEqual(resolveActiveMetricsSheetHost(hA, { "host-b": hB }, [hB], ""), {
+      activeHost: null,
+      removedExplicitHost: true,
+    });
+    assert.deepEqual(resolveActiveMetricsSheetHost(null, { "host-b": hB }, [hB], ""), {
+      activeHost: hB,
+      removedExplicitHost: false,
+    });
+
+    // Delayed method_not_found after explicit removal + same-ID same-version return must NEVER poison unsupported or suppress fresh reads
+    const rmFence = new HostMetricsRequestFence();
+    rmFence.reconcile([hA, hB]);
+    const staleBeforeRemove = rmFence.begin(hA.id, `${hA.id}:${hA.version}`);
+    assert.ok(staleBeforeRemove);
+    assert.deepEqual(rmFence.reconcile([hB]), [hA.id]);
+    assert.equal(rmFence.isCurrent(staleBeforeRemove, null), false);
+    assert.equal(rmFence.finish(staleBeforeRemove), false);
+    // Same-ID same-version returns later
+    assert.deepEqual(rmFence.reconcile([hA, hB]), []);
+    const freshAfterReturn = rmFence.begin(hA.id, `${hA.id}:${hA.version}`);
+    assert.ok(freshAfterReturn, "same-ID same-version return after removal must allow fresh poll immediately");
+    assert.equal(rmFence.isCurrent(staleBeforeRemove, hA), false, "delayed method_not_found must not poison returned host");
+    assert.equal(rmFence.isCurrent(freshAfterReturn, hA), true);
+    assert.equal(rmFence.finish(freshAfterReturn), true);
     assert.match(sheetSrc, /HOST_METRICS_POLL_INTERVAL_MS/);
     assert.match(sheetSrc, /LEGACY_HOST_METRICS_NOTICE/);
     assert.match(sheetSrc, /shouldPollHostMetrics/);
