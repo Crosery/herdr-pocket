@@ -2250,17 +2250,18 @@ const StreamingAssistantBody = memo(function StreamingAssistantBody({
     return cached;
   }, [displayedText]);
 
+  const showCaret = explicitPartial || (streaming && isAnimating);
+
   const parsedInline = useMemo(
     () =>
       parseMessageImageSegments(displayedText, {
         respectCodeFences: true,
         ignoreInlineCode: true,
         relativeMarkdownOnly: true,
+        maskUnclosedInlineCode: showCaret || streaming,
       }),
-    [displayedText],
+    [displayedText, showCaret, streaming],
   );
-
-  const showCaret = explicitPartial || (streaming && isAnimating);
 
   if (parsedInline.hasInlineImages) {
     return (

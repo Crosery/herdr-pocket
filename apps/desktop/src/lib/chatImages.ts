@@ -733,56 +733,191 @@ export function isAbsoluteImageTarget(target: string): boolean {
   return /^(?:file:\/\/|\/(?!\/)|~\/|[A-Za-z]:[\\/])/i.test(target);
 }
 
-/** Masks CommonMark inline code spans (`` `...` ``) with equal-length spaces so code references are not misparsed as media. */
-function maskInlineCodeSpans(line: string): string {
-  if (!line.includes("`")) return line;
-  let out = "";
-  let i = 0;
-  const len = line.length;
-  while (i < len) {
-    if (line[i] !== "`") {
-      out += line[i]!;
-      i += 1;
+/**
+ * Masks Markdown fenced code blocks (supporting CommonMark blockquote prefixes `>` and variable-length
+ * nested backtick/tilde fences) and CommonMark inline code spans (including multi-line spans within a
+ * paragraph, plus unclosed streaming spans when `maskUnclosedInlineCode` is true).
+ *
+ * Preserves `\n` characters verbatim so line indices match `rawText.split("\n")` 1:1 while keeping every
+ * masked code character replaced with `" "`.
+ */
+function maskMarkdownCode(
+  normalizedText: string,
+  opts: {
+    respectCodeFences: boolean;
+    ignoreInlineCode: boolean;
+    maskUnclosedInlineCode: boolean;
+  },
+): string {
+  const { respectCodeFences, ignoreInlineCode, maskUnclosedInlineCode } = opts;
+  if (!respectCodeFences && !ignoreInlineCode) return normalizedText;
+
+  const lines = normalizedText.split("\n");
+  const maskedLines = new Array<string>(lines.length);
+  const blankLine = new Array<boolean>(lines.length);
+  let inFence = false;
+  let fenceChar = "";
+  let fenceLen = 0;
+  let fenceQuoteDepth = 0;
+
+  const countQuoteDepth = (prefix: string): number => {
+    let n = 0;
+    for (let i = 0; i < prefix.length; i += 1) {
+      if (prefix[i] === ">") n += 1;
+    }
+    return n;
+  };
+
+  for (let i = 0; i < lines.length; i += 1) {
+    const line = lines[i]!;
+    if (!respectCodeFences) {
+      maskedLines[i] = line;
+      blankLine[i] = /^\s*(?:>\s*)*$/.test(line);
       continue;
     }
-    let tickEnd = i;
-    while (tickEnd < len && line[tickEnd] === "`") tickEnd += 1;
-    const tickCount = tickEnd - i;
-    let search = tickEnd;
-    let closeStart = -1;
-    while (search < len) {
-      const next = line.indexOf("`", search);
-      if (next < 0) break;
-      let runEnd = next;
-      while (runEnd < len && line[runEnd] === "`") runEnd += 1;
-      if (runEnd - next === tickCount) {
-        closeStart = next;
-        break;
+
+    const qMatch = /^((?:\s*>)*)\s*(.*)$/.exec(line);
+    const quotePrefix = qMatch?.[1] ?? "";
+    const quoteDepth = countQuoteDepth(quotePrefix);
+    const rest = qMatch?.[2] ?? line;
+
+    if (inFence) {
+      if (quoteDepth < fenceQuoteDepth) {
+        // Leaving the enclosing blockquote terminates the fenced code block per CommonMark.
+        inFence = false;
+        fenceChar = "";
+        fenceLen = 0;
+        fenceQuoteDepth = 0;
+      } else {
+        const closeRe = fenceChar === "`" ? /^(`{3,})\s*$/ : /^(~{3,})\s*$/;
+        const closeMatch = closeRe.exec(rest);
+        maskedLines[i] = " ".repeat(line.length);
+        blankLine[i] = true;
+        if (closeMatch && closeMatch[1]!.length >= fenceLen) {
+          inFence = false;
+          fenceChar = "";
+          fenceLen = 0;
+          fenceQuoteDepth = 0;
+        }
+        continue;
       }
-      search = runEnd;
     }
-    if (closeStart >= 0) {
-      const spanEnd = closeStart + tickCount;
-      out += " ".repeat(spanEnd - i);
-      i = spanEnd;
-    } else {
-      out += line.slice(i, tickEnd);
-      i = tickEnd;
+
+    const openMatch = /^(`{3,}|~{3,})(.*)$/.exec(rest);
+    if (openMatch) {
+      const ch = openMatch[1]![0]!;
+      const info = openMatch[2] ?? "";
+      // CommonMark §4.5: backtick fence info strings cannot contain backticks (that's an inline code span).
+      if (ch === "~" || !info.includes("`")) {
+        inFence = true;
+        fenceChar = ch;
+        fenceLen = openMatch[1]!.length;
+        fenceQuoteDepth = quoteDepth;
+        maskedLines[i] = " ".repeat(line.length);
+        blankLine[i] = true;
+        continue;
+      }
     }
+
+    maskedLines[i] = line;
+    blankLine[i] = /^\s*(?:>\s*)*$/.test(line);
   }
-  return out;
+
+  if (!ignoreInlineCode) {
+    return maskedLines.join("\n");
+  }
+
+  // Mask CommonMark inline backtick code spans across lines within each paragraph (bounded by blank lines).
+  const maskParagraphInlineCode = (para: string, maskTailUnclosed: boolean): string => {
+    if (!para.includes("`")) return para;
+    let out = "";
+    let i = 0;
+    const len = para.length;
+    while (i < len) {
+      if (para[i] !== "`") {
+        out += para[i]!;
+        i += 1;
+        continue;
+      }
+      let tickEnd = i;
+      while (tickEnd < len && para[tickEnd] === "`") tickEnd += 1;
+      const tickCount = tickEnd - i;
+      let search = tickEnd;
+      let closeStart = -1;
+      while (search < len) {
+        const next = para.indexOf("`", search);
+        if (next < 0) break;
+        let runEnd = next;
+        while (runEnd < len && para[runEnd] === "`") runEnd += 1;
+        if (runEnd - next === tickCount) {
+          closeStart = next;
+          break;
+        }
+        search = runEnd;
+      }
+      if (closeStart >= 0) {
+        const spanEnd = closeStart + tickCount;
+        for (let k = i; k < spanEnd; k += 1) {
+          out += para[k] === "\n" ? "\n" : " ";
+        }
+        i = spanEnd;
+      } else if (maskTailUnclosed) {
+        // Active streaming partial: treat an unclosed backtick span at the tail paragraph as still-open code.
+        for (let k = i; k < len; k += 1) {
+          out += para[k] === "\n" ? "\n" : " ";
+        }
+        i = len;
+      } else {
+        out += para.slice(i, tickEnd);
+        i = tickEnd;
+      }
+    }
+    return out;
+  };
+
+  const outLines = new Array<string>(maskedLines.length);
+  let pStart = 0;
+  while (pStart < maskedLines.length) {
+    if (blankLine[pStart]) {
+      outLines[pStart] = maskedLines[pStart]!;
+      pStart += 1;
+      continue;
+    }
+    let pEnd = pStart;
+    while (pEnd < maskedLines.length && !blankLine[pEnd]) pEnd += 1;
+    const chunk = maskedLines.slice(pStart, pEnd).join("\n");
+    const maskedChunk = maskParagraphInlineCode(chunk, maskUnclosedInlineCode && pEnd === maskedLines.length).split(
+      "\n",
+    );
+    for (let k = 0; k < maskedChunk.length; k += 1) {
+      outLines[pStart + k] = maskedChunk[k]!;
+    }
+    pStart = pEnd;
+  }
+
+  return outLines.join("\n");
 }
 
 interface LineImageMatchOptions {
   ignoreInlineCode?: boolean;
   relativeMarkdownOnly?: boolean;
+  preMaskedLine?: string;
 }
 
 function extractOrderedMatchesFromLine(
   line: string,
   opts: LineImageMatchOptions = {},
 ): Array<{ index: number; end: number; target: string }> {
-  const scanLine = opts.ignoreInlineCode ? maskInlineCodeSpans(line) : line;
+  const scanLine =
+    opts.preMaskedLine !== undefined
+      ? opts.preMaskedLine
+      : opts.ignoreInlineCode
+        ? maskMarkdownCode(line, {
+            respectCodeFences: false,
+            ignoreInlineCode: true,
+            maskUnclosedInlineCode: false,
+          })
+        : line;
   const relativeMarkdownOnly = Boolean(opts.relativeMarkdownOnly);
   const hits: Array<{ index: number; end: number; target: string }> = [];
 
@@ -845,7 +980,16 @@ function inspectLineImages(
 ): { targets: string[]; standalone: boolean } {
   const rawTrimmed = line.trim();
   if (!rawTrimmed) return { targets: [], standalone: false };
-  const effectiveLine = opts.ignoreInlineCode ? maskInlineCodeSpans(line) : line;
+  const effectiveLine =
+    opts.preMaskedLine !== undefined
+      ? opts.preMaskedLine
+      : opts.ignoreInlineCode
+        ? maskMarkdownCode(line, {
+            respectCodeFences: false,
+            ignoreInlineCode: true,
+            maskUnclosedInlineCode: false,
+          })
+        : line;
   if (!effectiveLine.trim()) return { targets: [], standalone: false };
 
   const rawWithoutPrefix = rawTrimmed.replace(IMAGE_PREFIX_TAG_RE, "").trim();
@@ -855,10 +999,10 @@ function inspectLineImages(
     .trim();
 
   // Whole-line local image path (including unquoted macOS screenshot names containing spaces).
-  // When `ignoreInlineCode` is active, a backtick-wrapped code span must never be treated as a standalone image.
-  const isBacktickWrapped = rawWithoutPrefix.startsWith("`") && rawWithoutPrefix.endsWith("`");
+  // When code masking modified this line (e.g. a backtick span or partial fence), never treat it as standalone.
+  const lineWasMasked = effectiveLine !== line;
   if (
-    !(opts.ignoreInlineCode && isBacktickWrapped) &&
+    !lineWasMasked &&
     STANDALONE_SPACED_PATH_RE.test(unwrapped) &&
     !/^https?:\/\//i.test(unwrapped) &&
     !unwrapped.startsWith("//")
@@ -879,6 +1023,13 @@ function inspectLineImages(
 
   const hits = extractOrderedMatchesFromLine(line, opts);
   if (hits.length === 0) return { targets: [], standalone: false };
+
+  if (lineWasMasked) {
+    return {
+      targets: hits.map((h) => h.target),
+      standalone: false,
+    };
+  }
 
   const residual = stripMatchedSpans(rawWithoutPrefix, extractOrderedMatchesFromLine(rawWithoutPrefix, opts));
   return {
@@ -1098,6 +1249,7 @@ export function parseMessageImageSegments(
     splitInlinePaths?: boolean;
     ignoreInlineCode?: boolean;
     relativeMarkdownOnly?: boolean;
+    maskUnclosedInlineCode?: boolean;
     limit?: number;
   } = {},
 ): ParsedMessageImageSegments {
@@ -1113,18 +1265,23 @@ export function parseMessageImageSegments(
   const limit = opts.limit ?? INLINE_IMAGE_LIMIT;
   const respectCodeFences = Boolean(opts.respectCodeFences);
   const splitInlinePaths = Boolean(opts.splitInlinePaths);
-  const lineOpts: LineImageMatchOptions = {
-    ignoreInlineCode: Boolean(opts.ignoreInlineCode),
-    relativeMarkdownOnly: Boolean(opts.relativeMarkdownOnly),
-  };
-  const lines = rawText.replace(/\r\n?/g, "\n").split("\n");
+  const ignoreInlineCode = Boolean(opts.ignoreInlineCode);
+  const maskUnclosedInlineCode = Boolean(opts.maskUnclosedInlineCode);
+  const normalized = rawText.replace(/\r\n?/g, "\n");
+  const lines = normalized.split("\n");
+  const maskedLines =
+    respectCodeFences || ignoreInlineCode
+      ? maskMarkdownCode(normalized, {
+          respectCodeFences,
+          ignoreInlineCode,
+          maskUnclosedInlineCode,
+        }).split("\n")
+      : null;
 
   const segments: MessageImageSegment[] = [];
   const allTargets: string[] = [];
   const seenAll = new Set<string>();
   let textBuf: string[] = [];
-  let inFence = false;
-  let fenceChar = "";
 
   const flushText = () => {
     if (!textBuf.length) return;
@@ -1165,27 +1322,19 @@ export function parseMessageImageSegments(
     }
   };
 
-  for (const line of lines) {
-    if (respectCodeFences) {
-      const fenceMatch = /^\s*(`{3,}|~{3,})/.exec(line);
-      if (fenceMatch) {
-        const ch = fenceMatch[1]![0]!;
-        if (!inFence) {
-          inFence = true;
-          fenceChar = ch;
-        } else if (ch === fenceChar) {
-          inFence = false;
-          fenceChar = "";
-        }
-        textBuf.push(line);
-        continue;
-      }
-      if (inFence) {
-        textBuf.push(line);
-        continue;
-      }
+  for (let i = 0; i < lines.length; i += 1) {
+    const line = lines[i]!;
+    const preMaskedLine = maskedLines ? maskedLines[i]! : undefined;
+    if (preMaskedLine !== undefined && !preMaskedLine.trim()) {
+      textBuf.push(line);
+      continue;
     }
 
+    const lineOpts: LineImageMatchOptions = {
+      ignoreInlineCode,
+      relativeMarkdownOnly: Boolean(opts.relativeMarkdownOnly),
+      preMaskedLine,
+    };
     const { targets, standalone } = inspectLineImages(line, lineOpts);
     if (targets.length === 0) {
       textBuf.push(line);

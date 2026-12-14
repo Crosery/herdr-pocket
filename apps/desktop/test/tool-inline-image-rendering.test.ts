@@ -335,9 +335,48 @@ test("parseMessageImageSegments assistant options ignore inline code and bare re
   const mixedLineSeg = parsed.segments.find((s) => s.kind === "text" && s.text.includes("`apps/site/old.webp`"));
   assert.ok(mixedLineSeg, "text containing backticked code span must not be swallowed when another image is on the line");
 
-  // Unmatched single backtick must not suppress a genuine absolute path later on the same line.
+  // Unmatched single backtick in finalized prose must not suppress a genuine absolute path later on the same line.
   const unmatched = parseMessageImageSegments("It's ready at /tmp/unmatched-ok.png", opts);
   assert.deepEqual(unmatched.targets, ["/tmp/unmatched-ok.png"]);
+  const finalizedStrayTick = parseMessageImageSegments("Note ` stray tick then /tmp/finalized-real.png", opts);
+  assert.deepEqual(finalizedStrayTick.targets, ["/tmp/finalized-real.png"]);
+
+  // Multi-line inline code span across real LF inside a paragraph must NOT extract either path.
+  const multilineCode = parseMessageImageSegments("The command `cat /tmp/a.png\n/tmp/b.png` produced no files.", opts);
+  assert.equal(multilineCode.hasInlineImages, false);
+  assert.deepEqual(multilineCode.targets, []);
+
+  // Blockquoted fenced code blocks (`> ```sh ... > ``` `) must NOT extract paths inside.
+  const quotedFence = parseMessageImageSegments("> ```sh\n> cat /tmp/q.png\n> ```", opts);
+  assert.equal(quotedFence.hasInlineImages, false);
+  assert.deepEqual(quotedFence.targets, []);
+
+  // Nested 4-backtick outer fence containing ```sh inside must stay fenced until matching 4+ closing ticks.
+  const nestedFence = parseMessageImageSegments("````md\n```sh\ncat /tmp/nested.png\n```\n/tmp/still-inside.png\n````", opts);
+  assert.equal(nestedFence.hasInlineImages, false);
+  assert.deepEqual(nestedFence.targets, []);
+
+  // Active streaming partial with unclosed backtick must suppress premature phantom thumbnail fetches.
+  const streamingPartial = parseMessageImageSegments("In code `cat /tmp/only-code.png", {
+    ...opts,
+    maskUnclosedInlineCode: true,
+  });
+  assert.equal(streamingPartial.hasInlineImages, false);
+  assert.deepEqual(streamingPartial.targets, []);
+
+  // Streaming partial still renders a finalized real image in an earlier completed paragraph before `\n\n`.
+  const streamingMultiPara = parseMessageImageSegments(
+    "Completed preview:\n/tmp/real-before.png\n\nIn code `cat /tmp/pending-code.png",
+    { ...opts, maskUnclosedInlineCode: true },
+  );
+  assert.deepEqual(streamingMultiPara.targets, ["/tmp/real-before.png"]);
+
+  // Once the streaming turn finalizes, a genuine unmatched tick in prose still allows real image preview.
+  const streamingCompletedWithStrayTick = parseMessageImageSegments("Note ` stray tick /tmp/final-ok.png", {
+    ...opts,
+    maskUnclosedInlineCode: false,
+  });
+  assert.deepEqual(streamingCompletedWithStrayTick.targets, ["/tmp/final-ok.png"]);
 
   assert.equal(isAbsoluteImageTarget("/tmp/a.png"), true);
   assert.equal(isAbsoluteImageTarget("~/Desktop/a.png"), true);
@@ -440,6 +479,42 @@ test("ChatTimeline SSR & wiring: shell rg/test commands render 0 inline images w
     }),
   );
   assert.match(htmlWithRealImg, /chat-img-strip/, "real read_file on an image must continue rendering inline thumbnail strip");
+
+  // Streaming partial with unclosed inline code, blockquoted fence, nested 4-tick fence, and multi-line code span -> 0 strips.
+  const trickyAssistantRows: ChatRow[] = [
+    {
+      kind: "assistant",
+      id: "a-multiline",
+      pos: 10,
+      ts: 3001,
+      text: "The command `cat /tmp/a.png\n/tmp/b.png` produced no files.\n\n> ```sh\n> cat /tmp/q.png\n> ```\n\n````md\n```sh\ncat /tmp/nested.png\n```\n````",
+      partial: false,
+    },
+    {
+      kind: "assistant",
+      id: "a-streaming-partial",
+      pos: 11,
+      ts: 3002,
+      text: "In code `cat /tmp/only-code.png",
+      partial: true,
+      streaming: true,
+    },
+  ];
+  const htmlTricky = renderToStaticMarkup(
+    React.createElement(ChatTimelineRows, {
+      rows: trickyAssistantRows,
+      subs: [],
+      agentKey: "demo/agent",
+      deviceId: "dev-1",
+      cwd: "/Users/demo/stale-checkout",
+      isWorking: true,
+    }),
+  );
+  assert.doesNotMatch(
+    htmlTricky,
+    /chat-img-strip/,
+    "multi-line backticks, blockquoted fences, 4-tick nested fences, and streaming unclosed inline code must render 0 image strips",
+  );
 });
 
 test("stress: 500 noisy shell/search/edit/assistant payloads produce zero phantom images and stay fast", () => {
