@@ -1,6 +1,7 @@
-import { useCallback, useEffect, useMemo, useRef, useState, type ClipboardEvent, type DragEvent, type ReactElement } from "react";
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type ClipboardEvent, type DragEvent, type ReactElement } from "react";
 import {
   AlertTriangle,
+  ArrowDown,
   ArrowUp,
   ArrowUpRight,
   Bell,
@@ -39,7 +40,12 @@ import type { Agent, AssistantItem, Notice } from "@herdr-pocket/protocol";
 import { PocketBadge, PocketButton, PocketCard, PocketIconButton, PocketModal, fs, useToast } from "../components/PocketUI";
 import { AssistantThinkingOrb } from "../components/AssistantThinkingOrb";
 import { AssistantAvatarChooser } from "../components/AssistantAvatarChooser";
-import { deriveCompanionExpression } from "../lib/assistantAvatarStore";
+import { deriveCompanionExpression, deriveCompanionMood, moodToCompanionExpression } from "../lib/assistantAvatarStore";
+import {
+  computeAssistantThreadSignature,
+  isNearScrollBottom,
+  selectLatestConversationContext,
+} from "../lib/assistantScrollFocus";
 import { VendorIcon, XiaoyangOrb, resolveCallMascotMood } from "../components/MascotAndVendor";
 import { ModelBrandIcon } from "../components/ModelBrandIcon";
 import { assetUrl } from "../lib/bridge";
@@ -210,6 +216,7 @@ export function AssistantView({
   const relayItems = assistantStore.use((s) => s.items);
   const relayBusy = assistantStore.use((s) => s.busy);
   const busyLabel = assistantStore.use((s) => s.busyLabel);
+  const resetSeq = assistantStore.use((s) => s.resetSeq);
   const ready = assistantStore.use((s) => s.ready);
   const voice = assistantStore.use((s) => s.voice);
   const loaded = assistantStore.use((s) => s.loaded);
@@ -285,9 +292,13 @@ export function AssistantView({
   const [confirmClear, setConfirmClear] = useState(false);
   const [showReminders, setShowReminders] = useState(false);
   const [callExpanded, setCallExpanded] = useState(initialCallExpanded);
+  const [showJumpToLatest, setShowJumpToLatest] = useState(false);
   const listRef = useRef<HTMLDivElement>(null);
+  const columnRef = useRef<HTMLDivElement>(null);
+  const pinnedToBottomRef = useRef(true);
   const fileInputRef = useRef<HTMLInputElement>(null);
   const dragDepthRef = useRef(0);
+  const composerEditSeqRef = useRef(0);
   const attachmentsRef = useRef<AssistantAttachment[]>([]);
   attachmentsRef.current = attachments;
 
@@ -300,6 +311,7 @@ export function AssistantView({
   const addAttachments = useCallback(
     (incoming: AssistantAttachment[]) => {
       if (incoming.length === 0) return;
+      composerEditSeqRef.current += 1;
       setAttachments((prev) => {
         const room = Math.max(0, ASSISTANT_MAX_ATTACHMENTS - prev.length);
         if (room === 0) {
@@ -320,6 +332,7 @@ export function AssistantView({
   );
 
   const removeAttachment = useCallback((id: string) => {
+    composerEditSeqRef.current += 1;
     setAttachments((prev) => {
       const hit = prev.find((x) => x.id === id);
       if (hit) revokeAttachmentPreviews([hit]);
@@ -441,7 +454,7 @@ export function AssistantView({
   useEffect(() => {
     if (link === "online" || isMockServer(server)) {
       const controller = new AbortController();
-      void loadAssistant({ signal: controller.signal });
+      void loadAssistant({ force: true, signal: controller.signal });
       return () => controller.abort();
     }
   }, [link, server]);
@@ -459,30 +472,125 @@ export function AssistantView({
     return [...relayItems, ...mapped].sort((a, b) => a.ts - b.ts);
   }, [driverMessages, driverMode, relayItems]);
 
-  const busy = relayBusy || (driverMode === "agent" && driverBusy);
+  const busy = relayBusy || sending || (driverMode === "agent" && driverBusy);
+  const threadSig = useMemo(
+    () => computeAssistantThreadSignature(items, busy, busyLabel),
+    [items, busy, busyLabel],
+  );
 
+  const scrollToLatest = useCallback((smooth = false) => {
+    const el = listRef.current;
+    if (!el) return;
+    pinnedToBottomRef.current = true;
+    setShowJumpToLatest(false);
+    if (smooth && typeof el.scrollTo === "function") {
+      el.scrollTo({ top: el.scrollHeight, behavior: "smooth" });
+    } else {
+      el.scrollTop = el.scrollHeight;
+    }
+  }, []);
+
+  const handleThreadScroll = useCallback(() => {
+    const el = listRef.current;
+    if (!el) return;
+    if (items.length === 0 && !busy) {
+      pinnedToBottomRef.current = true;
+      setShowJumpToLatest(false);
+      return;
+    }
+    const nearBottom = isNearScrollBottom({
+      scrollTop: el.scrollTop,
+      clientHeight: el.clientHeight,
+      scrollHeight: el.scrollHeight,
+    });
+    pinnedToBottomRef.current = nearBottom;
+    setShowJumpToLatest(!nearBottom);
+  }, [items.length, busy]);
+
+  // Keep message focus pinned to the latest streaming message, execution steps, and thinking indicator.
+  useLayoutEffect(() => {
+    const el = listRef.current;
+    if (!el) return;
+    // An empty thread shows the mascot from the top; pinning it to the bottom cut its head off.
+    if (items.length === 0 && !busy) {
+      pinnedToBottomRef.current = true;
+      setShowJumpToLatest(false);
+    }
+    if (pinnedToBottomRef.current) {
+      el.scrollTop = items.length || busy ? el.scrollHeight : 0;
+    }
+  }, [threadSig, items.length, busy]);
+
+  // Re-pin smoothly when streaming markdown, tool chains, images, composer growth, or window resize change layout.
   useEffect(() => {
     const el = listRef.current;
-    // An empty thread shows the mascot from the top; pinning it to the bottom cut its head off.
-    if (el) el.scrollTop = items.length || busy ? el.scrollHeight : 0;
+    const col = columnRef.current;
+    if ((!el && !col) || typeof ResizeObserver === "undefined") return;
+    const ro = new ResizeObserver(() => {
+      const scroller = listRef.current;
+      if (!scroller) return;
+      if (items.length === 0 && !busy) return;
+      if (pinnedToBottomRef.current) {
+        scroller.scrollTop = scroller.scrollHeight;
+      } else {
+        const nearBottom = isNearScrollBottom({
+          scrollTop: scroller.scrollTop,
+          clientHeight: scroller.clientHeight,
+          scrollHeight: scroller.scrollHeight,
+        });
+        pinnedToBottomRef.current = nearBottom;
+        setShowJumpToLatest(!nearBottom);
+      }
+    });
+    if (col) ro.observe(col);
+    if (el) ro.observe(el);
+    return () => ro.disconnect();
   }, [items.length, busy]);
 
   const inCall = callStatus === "connecting" || callStatus === "ready";
   const callDuration = useCallClock(callStatus, callStartedAt, inCall);
   const sendLockRef = useRef(false);
-  const lastSendRef = useRef<{ text: string; at: number } | null>(null);
+  const sendSeqRef = useRef(0);
   const clearComposerRef = useRef<() => void>(() => {});
+  const readComposerRef = useRef<() => string>(() => "");
+  const restoreComposerRef = useRef<(next: string) => void>(() => {});
+
+  useEffect(() => {
+    sendSeqRef.current += 1;
+    sendLockRef.current = false;
+    setSending(false);
+  }, [server, resetSeq]);
 
   const send = async (raw: string) => {
     const activeAttachments = attachmentsRef.current;
     const composed = buildAssistantMessageWithAttachments(raw, activeAttachments);
     const t = composed.trim();
-    const now = Date.now();
     if (!t || sendLockRef.current) return;
-    if (lastSendRef.current && lastSendRef.current.text === t && now - lastSendRef.current.at < 500) return;
+    const mySendSeq = ++sendSeqRef.current;
     sendLockRef.current = true;
-    lastSendRef.current = { text: t, at: now };
     setSending(true);
+    pinnedToBottomRef.current = true;
+    setShowJumpToLatest(false);
+
+    // Clear composer immediately for zero-latency feedback; restore only if dispatch fails
+    // AND the user has not edited the composer or attachments or switched server since dispatch.
+    const previousDraft = raw;
+    const sendServer = settingsStore.get().server;
+    const sendResetSeq = assistantStore.get().resetSeq;
+    let clearedNow = false;
+    let editSeqAfterClear = composerEditSeqRef.current;
+    let attachmentsRestored = false;
+    const clearInputs = () => {
+      if (clearedNow) return;
+      clearedNow = true;
+      setText("");
+      clearComposerRef.current();
+      if (activeAttachments.length > 0) {
+        setAttachments([]);
+      }
+      editSeqAfterClear = composerEditSeqRef.current;
+    };
+
     try {
       // Instant task capture directly from Xiaoyang chat (`/task ...` or natural Chinese)
       const parsedTask = parseAssistantQuickTaskCommand(t);
@@ -503,12 +611,9 @@ export function AssistantView({
             `好啦，已经帮你把「${created.title}」记到 ${created.dateKey.slice(5)} 的任务里了，点开任务页就能看或者直接派给对应 Agent。`,
             ["解析任务指令", `写入任务 · ${created.dateKey}`],
           );
-          setText("");
-          clearComposerRef.current();
-          if (activeAttachments.length > 0) {
-            revokeAttachmentPreviews(activeAttachments);
-            setAttachments([]);
-          }
+          clearInputs();
+          if (activeAttachments.length > 0) revokeAttachmentPreviews(activeAttachments);
+          requestAnimationFrame(() => scrollToLatest(false));
           return;
         }
       }
@@ -523,26 +628,56 @@ export function AssistantView({
           );
           return;
         }
+        clearInputs();
+        requestAnimationFrame(() => scrollToLatest(false));
         await sendViaAgentDriver(t, effectiveDriverAgent);
       } else {
+        clearInputs();
+        requestAnimationFrame(() => scrollToLatest(false));
         await sendToAssistant(t);
       }
-      setText("");
-      clearComposerRef.current();
-      if (activeAttachments.length > 0) {
-        revokeAttachmentPreviews(activeAttachments);
-        setAttachments([]);
-      }
+      if (activeAttachments.length > 0) revokeAttachmentPreviews(activeAttachments);
     } catch (e) {
-      toast((e as Error).message, true);
+      const sameContext =
+        settingsStore.get().server === sendServer &&
+        assistantStore.get().resetSeq === sendResetSeq;
+      const composerUntouched =
+        sameContext &&
+        clearedNow &&
+        composerEditSeqRef.current === editSeqAfterClear &&
+        !readComposerRef.current().trim() &&
+        attachmentsRef.current.length === 0;
+      if (composerUntouched) {
+        if (previousDraft) restoreComposerRef.current(previousDraft);
+        if (activeAttachments.length > 0) {
+          attachmentsRestored = true;
+          setAttachments(activeAttachments);
+        }
+      }
+      if (clearedNow && !attachmentsRestored && activeAttachments.length > 0) {
+        revokeAttachmentPreviews(activeAttachments);
+      }
+      if (sameContext) toast((e as Error).message, true);
     } finally {
-      sendLockRef.current = false;
-      setSending(false);
+      if (sendSeqRef.current === mySendSeq) {
+        sendLockRef.current = false;
+        setSending(false);
+      }
     }
   };
 
-  const composer = useComposerInput(text, () => void send(composer.readValue()), undefined, undefined, setText);
+  const handleComposerTextChange = useCallback((next: string) => {
+    composerEditSeqRef.current += 1;
+    setText(next);
+  }, []);
+
+  const composer = useComposerInput(text, () => void send(composer.readValue()), undefined, undefined, handleComposerTextChange);
   clearComposerRef.current = composer.clearValue;
+  readComposerRef.current = composer.readValue;
+  restoreComposerRef.current = (next: string) => {
+    setText(next);
+    composer.setValue(next);
+  };
 
   const startCall = async () => {
     setCallExpanded(true);
@@ -573,6 +708,46 @@ export function AssistantView({
   const showCallBtn = (voice || isMockServer(server)) && !inCall;
   const hasHeaderActions = reminders.length > 0 || showCallBtn || items.length > 0;
   const canSendNow = composer.hasText || attachments.length > 0;
+  const convoCtx = useMemo(() => selectLatestConversationContext(items), [items]);
+  const liveMood = useMemo(
+    () =>
+      deriveCompanionMood({
+        busy,
+        busyLabel,
+        userTyping: text.trim().length > 0,
+        draftText: text,
+        blockedCount,
+        hasError: convoCtx.latestHasError,
+        lastConversationRole:
+          convoCtx.lastConversation?.role === "user"
+            ? "user"
+            : convoCtx.lastConversation
+              ? "assistant"
+              : null,
+        lastConversationText: convoCtx.lastConversation?.text ?? null,
+        lastNoticeText: convoCtx.lastNotice?.notice?.title || convoCtx.lastNotice?.text || null,
+      }),
+    [busy, busyLabel, text, blockedCount, convoCtx],
+  );
+  const liveExpression = useMemo(
+    () =>
+      deriveCompanionExpression({
+        busy,
+        userTyping: text.trim().length > 0,
+        blockedCount,
+        hasError: convoCtx.latestHasError,
+        lastMessageRole:
+          convoCtx.lastConversation?.role === "user"
+            ? "user"
+            : convoCtx.lastConversation
+              ? "assistant"
+              : convoCtx.lastNotice
+                ? "notice"
+                : null,
+        lastMessageText: convoCtx.lastConversation?.text ?? convoCtx.lastNotice?.text ?? null,
+      }) || moodToCompanionExpression(liveMood),
+    [busy, text, blockedCount, convoCtx, liveMood],
+  );
 
   return (
     <div
@@ -619,21 +794,8 @@ export function AssistantView({
                 variant="header"
                 assistantName={assistantName}
                 busy={busy}
-                expression={deriveCompanionExpression({
-                  busy,
-                  userTyping: text.trim().length > 0,
-                  blockedCount,
-                  hasError: Boolean(items.length > 0 && items[items.length - 1]!.error),
-                  lastMessageRole:
-                    items.length > 0
-                      ? items[items.length - 1]!.notice
-                        ? "notice"
-                        : items[items.length - 1]!.role === "user"
-                          ? "user"
-                          : "assistant"
-                      : null,
-                  lastMessageText: items.length > 0 ? items[items.length - 1]!.text : null,
-                })}
+                mood={liveMood}
+                expression={liveExpression}
                 driverLabel={
                   driverMode === "agent" && effectiveDriverAgent
                     ? effectiveDriverAgent.title || effectiveDriverAgent.localId
@@ -721,8 +883,12 @@ export function AssistantView({
       ) : null}
 
       {/* Thread (ChatGPT Dot centered rhythm) */}
-      <div ref={listRef} className={`chat-scroll asst-chat-scroll${isEmptyWelcome ? " is-welcome" : ""}`}>
-        <div className={`asst-chat-column${isEmptyWelcome ? " is-welcome" : ""}`}>
+      <div
+        ref={listRef}
+        className={`chat-scroll asst-chat-scroll${isEmptyWelcome ? " is-welcome" : ""}`}
+        onScroll={handleThreadScroll}
+      >
+        <div ref={columnRef} className={`asst-chat-column${isEmptyWelcome ? " is-welcome" : ""}`}>
           {isEmptyWelcome ? (
             <div className="asst-dot-welcome" data-testid="assistant-dot-welcome">
               <div className="asst-dot-welcome-mascot-wrap">
@@ -730,12 +896,8 @@ export function AssistantView({
                   variant="welcome"
                   assistantName={assistantName}
                   busy={busy}
-                  expression={deriveCompanionExpression({
-                    busy,
-                    userTyping: text.trim().length > 0,
-                    blockedCount,
-                    hasError: false,
-                  })}
+                  mood={liveMood}
+                  expression={liveExpression}
                   greetingBubble={welcomeGreetingBubble}
                 />
               </div>
@@ -781,11 +943,28 @@ export function AssistantView({
           )}
           {busy ? (
             <div className="bubble-row assistant is-thinking-row">
-              <AssistantThinkingOrb label={busyLabel || (driverMode === "agent" ? "正在转交并盯紧进度…" : "正在想…")} />
+              <AssistantThinkingOrb
+                label={busyLabel || (driverMode === "agent" ? "正在转交并盯紧进度…" : "正在想…")}
+                mood={liveMood}
+              />
             </div>
           ) : null}
         </div>
       </div>
+
+      {showJumpToLatest && !isEmptyWelcome ? (
+        <div className="asst-jump-latest-wrap">
+          <button
+            type="button"
+            className="asst-jump-latest-btn"
+            data-testid="assistant-jump-latest"
+            onClick={() => scrollToLatest(true)}
+          >
+            <ArrowDown size={13} />
+            <span>{busy ? "回到最新进展" : "回到最新消息"}</span>
+          </button>
+        </div>
+      ) : null}
 
       {/* Folded Call Bar */}
       {inCall && !callExpanded ? (

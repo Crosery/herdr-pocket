@@ -36,15 +36,22 @@ const CUSTOM_MOTION_STORAGE_KEY = "herdr.assistantCustomMotionPacks";
 export const ASSISTANT_AVATAR_OPTIONS: readonly AssistantAvatarOption[] = [
   {
     id: "xiaoyang",
-    label: "小羊",
-    tagline: "元气经典",
+    label: "阿墨",
+    tagline: "漫绘小羊",
     asset: "mascot/default.webp",
     thinkingAsset: "call/thinking.webp",
   },
   {
+    id: "xiaoyang-color",
+    label: "绵绵",
+    tagline: "彩色小羊",
+    asset: "companions/color-xiaoyang/default.webp",
+    thinkingAsset: "companions/color-xiaoyang/working.webp",
+  },
+  {
     id: "xiaoyang-ink",
-    label: "墨线小羊",
-    tagline: "黑白动态表情",
+    label: "团子",
+    tagline: "灵动简笔",
     asset: "avatars/xiaoyang-ink.webp",
     motionPack: {
       idle: "motion/xiaoyang-ink/idle.mp4",
@@ -56,8 +63,8 @@ export const ASSISTANT_AVATAR_OPTIONS: readonly AssistantAvatarOption[] = [
   },
   {
     id: "xiaoyang-ink-pocket-wave",
-    label: "口袋小羊",
-    tagline: "挥手问好",
+    label: "豆包",
+    tagline: "口袋小羊",
     asset: "avatars/xiaoyang-ink-pocket-wave.webp",
   },
   {
@@ -111,25 +118,25 @@ export const ASSISTANT_AVATAR_OPTIONS: readonly AssistantAvatarOption[] = [
   {
     id: "kuro-cat",
     label: "小黑",
-    tagline: "灵动猫娘",
+    tagline: "值守黑猫",
     asset: "avatars/kuro-cat.webp",
   },
   {
     id: "shiba-dev",
-    label: "柴柴",
-    tagline: "元气搭子",
+    label: "柴宝",
+    tagline: "元气柴犬",
     asset: "avatars/shiba-dev.webp",
   },
   {
     id: "fox-architect",
-    label: "灵狐",
-    tagline: "冷静架构",
+    label: "阿狐",
+    tagline: "冷静智囊",
     asset: "avatars/fox-architect.webp",
   },
   {
     id: "panda-ops",
-    label: "团子",
-    tagline: "稳重运维",
+    label: "滚滚",
+    tagline: "稳重熊猫",
     asset: "avatars/panda-ops.webp",
   },
 ];
@@ -339,6 +346,294 @@ const ALERT_REPLY_RE = /(报错|失败|异常|错误|阻塞|需要你|待确认|
 const HAPPY_REPLY_RE = /(完成|通过|全绿|搞定|成功|已合并|已发布|太棒|没问题|好的|哈哈|done|passed|green|merged|ready|fixed|success)/i;
 
 /**
+ * Rich 12-mood dynamic emotion & action states for the unified Xiaoyang character.
+ * Every mood maps both to the procedural SVG spring rig and to a cohesive monochrome ink pose.
+ */
+export type CompanionMood =
+  | "idle"
+  | "greeting"
+  | "happy"
+  | "curious"
+  | "listening"
+  | "thinking"
+  | "searching"
+  | "coding"
+  | "schedule"
+  | "telemetry"
+  | "alert"
+  | "sleepy";
+
+export interface CompanionMoodMeta {
+  mood: CompanionMood;
+  label: string;
+  tagline: string;
+  expression: CompanionExpression;
+  /** Cohesive monochrome ink Xiaoyang pose asset under `public/assets/`. */
+  inkAsset: string;
+}
+
+export const COMPANION_MOODS: readonly CompanionMood[] = [
+  "idle",
+  "greeting",
+  "happy",
+  "curious",
+  "listening",
+  "thinking",
+  "searching",
+  "coding",
+  "schedule",
+  "telemetry",
+  "alert",
+  "sleepy",
+] as const;
+
+export const COMPANION_MOOD_META: Readonly<Record<CompanionMood, CompanionMoodMeta>> = {
+  idle: {
+    mood: "idle",
+    label: "待机",
+    tagline: "轻柔呼吸值守",
+    expression: "idle",
+    inkAsset: "avatars/xiaoyang-ink.webp",
+  },
+  greeting: {
+    mood: "greeting",
+    label: "打招呼",
+    tagline: "挥手问好",
+    expression: "happy",
+    inkAsset: "avatars/xiaoyang-ink-pocket-wave.webp",
+  },
+  happy: {
+    mood: "happy",
+    label: "开心",
+    tagline: "欢呼点赞",
+    expression: "happy",
+    inkAsset: "avatars/xiaoyang-ink-pocket-cheer.webp",
+  },
+  curious: {
+    mood: "curious",
+    label: "好奇",
+    tagline: "歪头探看",
+    expression: "listening",
+    inkAsset: "avatars/xiaoyang-ink-pocket-peek.webp",
+  },
+  listening: {
+    mood: "listening",
+    label: "倾听",
+    tagline: "专注看你输入",
+    expression: "listening",
+    inkAsset: "call/listening.webp",
+  },
+  thinking: {
+    mood: "thinking",
+    label: "思考",
+    tagline: "推演整理思路",
+    expression: "thinking",
+    inkAsset: "call/thinking.webp",
+  },
+  searching: {
+    mood: "searching",
+    label: "查阅",
+    tagline: "翻找网页资料",
+    expression: "thinking",
+    inkAsset: "avatars/xiaoyang-ink-browser.webp",
+  },
+  coding: {
+    mood: "coding",
+    label: "编码",
+    tagline: "双屏专注写码",
+    expression: "thinking",
+    inkAsset: "avatars/xiaoyang-ink-workbench.webp",
+  },
+  schedule: {
+    mood: "schedule",
+    label: "排期",
+    tagline: "梳理日程任务",
+    expression: "listening",
+    inkAsset: "avatars/xiaoyang-ink-calendar.webp",
+  },
+  telemetry: {
+    mood: "telemetry",
+    label: "巡检",
+    tagline: "紧盯主机状态",
+    expression: "listening",
+    inkAsset: "avatars/xiaoyang-ink-telemetry.webp",
+  },
+  alert: {
+    mood: "alert",
+    label: "提醒",
+    tagline: "异常与待确认",
+    expression: "alert",
+    inkAsset: "avatars/xiaoyang-ink-command.webp",
+  },
+  sleepy: {
+    mood: "sleepy",
+    label: "犯困",
+    tagline: "安静打盹值班",
+    expression: "idle",
+    inkAsset: "mascot/sleepy.webp",
+  },
+} as const;
+
+export const XIAOYANG_STYLE_IDS = ["xiaoyang", "xiaoyang-ink"] as const;
+export type XiaoyangStyleId = (typeof XIAOYANG_STYLE_IDS)[number];
+
+export interface XiaoyangStyleOption {
+  id: XiaoyangStyleId;
+  label: string;
+  tagline: string;
+}
+
+/** Legacy 2-style projection preserved for backwards compatibility. */
+export const XIAOYANG_STYLE_OPTIONS: readonly XiaoyangStyleOption[] = [
+  { id: "xiaoyang", label: "阿墨", tagline: "漫绘小羊" },
+  { id: "xiaoyang-ink", label: "团子", tagline: "灵动简笔" },
+] as const;
+
+export const COMPANION_CHARACTER_IDS = [
+  "xiaoyang",
+  "xiaoyang-color",
+  "xiaoyang-ink",
+  "xiaoyang-ink-pocket-wave",
+  "kuro-cat",
+  "shiba-dev",
+  "fox-architect",
+  "panda-ops",
+] as const;
+export type CompanionCharacterId = (typeof COMPANION_CHARACTER_IDS)[number];
+
+export interface CompanionCharacterEntry {
+  id: CompanionCharacterId;
+  name: string;
+  tagline: string;
+  previewAsset: string;
+  kind: "ink-poses" | "color-animated" | "living-svg" | "pocket-poses" | "kinetic-portrait";
+}
+
+/** Curated 8-character dynamic companion roster with warm human names (every character animates dynamically). */
+export const COMPANION_CHARACTERS: readonly CompanionCharacterEntry[] = [
+  { id: "xiaoyang", name: "阿墨", tagline: "漫绘小羊", previewAsset: "avatars/xiaoyang-ink.webp", kind: "ink-poses" },
+  { id: "xiaoyang-color", name: "绵绵", tagline: "彩色小羊", previewAsset: "companions/color-xiaoyang/default.webp", kind: "color-animated" },
+  { id: "xiaoyang-ink", name: "团子", tagline: "灵动简笔", previewAsset: "avatars/xiaoyang-ink.webp", kind: "living-svg" },
+  { id: "xiaoyang-ink-pocket-wave", name: "豆包", tagline: "口袋小羊", previewAsset: "avatars/xiaoyang-ink-pocket-wave.webp", kind: "pocket-poses" },
+  { id: "kuro-cat", name: "小黑", tagline: "值守黑猫", previewAsset: "avatars/kuro-cat.webp", kind: "kinetic-portrait" },
+  { id: "shiba-dev", name: "柴宝", tagline: "元气柴犬", previewAsset: "avatars/shiba-dev.webp", kind: "kinetic-portrait" },
+  { id: "fox-architect", name: "阿狐", tagline: "冷静智囊", previewAsset: "avatars/fox-architect.webp", kind: "kinetic-portrait" },
+  { id: "panda-ops", name: "滚滚", tagline: "稳重熊猫", previewAsset: "avatars/panda-ops.webp", kind: "kinetic-portrait" },
+] as const;
+
+const COMPANION_BY_ID = new Map<string, CompanionCharacterEntry>(COMPANION_CHARACTERS.map((c) => [c.id, c]));
+
+/** Resolves any stored avatarId onto one of the 8 curated living companion characters. */
+export function resolveCompanionCharacter(avatarId?: string | null): CompanionCharacterEntry {
+  const id = (avatarId ?? assistantAvatarStore.get().avatarId ?? DEFAULT_ASSISTANT_AVATAR_ID).trim();
+  const direct = COMPANION_BY_ID.get(id);
+  if (direct) return direct;
+  if (id === "xiaoyang-ink-pocket-peek" || id === "xiaoyang-ink-pocket-cheer") {
+    return COMPANION_BY_ID.get("xiaoyang-ink-pocket-wave")!;
+  }
+  return COMPANION_CHARACTERS[0]!;
+}
+
+/** Normalizes any legacy/pose avatar ID onto the unified single-character Xiaoyang style. */
+export function resolveUnifiedXiaoyangStyle(avatarId?: string | null): XiaoyangStyleId {
+  const id = (avatarId ?? assistantAvatarStore.get().avatarId ?? DEFAULT_ASSISTANT_AVATAR_ID).trim();
+  if (id === "xiaoyang-ink") return "xiaoyang-ink";
+  return "xiaoyang";
+}
+
+export function resolveXiaoyangMoodAsset(mood: CompanionMood): string {
+  return (COMPANION_MOOD_META[mood] ?? COMPANION_MOOD_META.idle).inkAsset;
+}
+
+const COLOR_XIAOYANG_MOOD_ASSET: Readonly<Record<CompanionMood, string>> = {
+  idle: "companions/color-xiaoyang/default.webp",
+  greeting: "companions/color-xiaoyang/hello.webp",
+  happy: "companions/color-xiaoyang/yay.webp",
+  curious: "companions/color-xiaoyang/hello.webp",
+  listening: "companions/color-xiaoyang/default.webp",
+  thinking: "companions/color-xiaoyang/working.webp",
+  searching: "companions/color-xiaoyang/working.webp",
+  coding: "companions/color-xiaoyang/working.webp",
+  schedule: "companions/color-xiaoyang/default.webp",
+  telemetry: "companions/color-xiaoyang/working.webp",
+  alert: "companions/color-xiaoyang/waiting.webp",
+  sleepy: "companions/color-xiaoyang/sleepy.webp",
+};
+
+const POCKET_XIAOYANG_MOOD_ASSET: Readonly<Record<CompanionMood, string>> = {
+  idle: "avatars/xiaoyang-ink-pocket-peek.webp",
+  greeting: "avatars/xiaoyang-ink-pocket-wave.webp",
+  happy: "avatars/xiaoyang-ink-pocket-cheer.webp",
+  curious: "avatars/xiaoyang-ink-pocket-peek.webp",
+  listening: "avatars/xiaoyang-ink-pocket-peek.webp",
+  thinking: "avatars/xiaoyang-ink-pocket-peek.webp",
+  searching: "avatars/xiaoyang-ink-pocket-peek.webp",
+  coding: "avatars/xiaoyang-ink-pocket-cheer.webp",
+  schedule: "avatars/xiaoyang-ink-pocket-wave.webp",
+  telemetry: "avatars/xiaoyang-ink-pocket-peek.webp",
+  alert: "avatars/xiaoyang-ink-pocket-wave.webp",
+  sleepy: "mascot/sleepy.webp",
+};
+
+const ANIMATED_ASSET_STILL_FALLBACK: Readonly<Record<string, string>> = {
+  "companions/color-xiaoyang/working.webp": "companions/color-xiaoyang/working-still.webp",
+};
+
+/** Resolves the live mood portrait asset for any of the 8 dynamic companions. */
+export function resolveCompanionMoodAsset(
+  characterId: CompanionCharacterId,
+  mood: CompanionMood,
+  opts?: { staticOnly?: boolean },
+): string {
+  let asset: string;
+  if (characterId === "xiaoyang") asset = resolveXiaoyangMoodAsset(mood);
+  else if (characterId === "xiaoyang-color") asset = COLOR_XIAOYANG_MOOD_ASSET[mood] ?? COLOR_XIAOYANG_MOOD_ASSET.idle;
+  else if (characterId === "xiaoyang-ink-pocket-wave") asset = POCKET_XIAOYANG_MOOD_ASSET[mood] ?? POCKET_XIAOYANG_MOOD_ASSET.idle;
+  else asset = COMPANION_BY_ID.get(characterId)?.previewAsset ?? resolveXiaoyangMoodAsset(mood);
+  if (opts?.staticOnly && ANIMATED_ASSET_STILL_FALLBACK[asset]) {
+    return ANIMATED_ASSET_STILL_FALLBACK[asset]!;
+  }
+  return asset;
+}
+
+export function moodToCompanionExpression(mood: CompanionMood): CompanionExpression {
+  return (COMPANION_MOOD_META[mood] ?? COMPANION_MOOD_META.idle).expression;
+}
+
+const NEGATED_HAPPY_RE =
+  /(?:没|没有|未|还没|还没有|并未|并不|不太|不够|不|无法|未能)\s*(?:完成|通过|全绿|搞定|成功|合并|发布|上线|满意|开心|喜欢|好用|好看|行|ok|ready)|(?:not|no|never|didn['’]?t|don['’]?t|doesn['’]?t|isn['’]?t|aren['’]?t|wasn['’]?t|weren['’]?t|haven['’]?t|hasn['’]?t|won['’]?t|can['’]?t)\s+(?:yet\s+)?(?:done|fixed|pass(?:ed)?|green|merged|ready|success(?:ful)?|great|good|nice|awesome|happy|working|ok)/i;
+const MOOD_GREETING_RE = /(?:^|[\s,，!！。])(?:你好|您好|嗨|哈喽|早安|早上好|下午好|晚上好|在吗|\b(?:hello|hi|hey|yo|good\s+morning|good\s+evening)\b)(?:$|[\s,，!！。呀啊呢嘛~～])/i;
+const MOOD_ALERT_RE = /(报错|失败|异常|错误|阻塞|需要你|待确认|无法|超时|崩溃|卡死|卡顿|很卡|太卡|好卡|特别卡|非常卡|丑|bug|error|failed|crash|broken|blocked|warning|timeout|laggy)/i;
+const MOOD_HAPPY_RE = /(谢谢|感谢|太棒|厉害|好看|喜欢|牛|赞|完成|通过|全绿|搞定|成功|已合并|已发布|上线|没问题|好的|哈哈|嘿嘿|nice|awesome|great|thanks|thank\s+you|done|passed|green|merged|ready|fixed|success)/i;
+const MOOD_SCHEDULE_RE = /(日程|日历|任务列表|任务|待办|提醒|排期|明天|定时|闹钟|计划|schedule|calendar|task|todo|remind)/i;
+const MOOD_TELEMETRY_RE = /(内存|cpu|占用|负载|监控|遥测|性能|主机|服务器|延迟|掉帧|唤醒|metrics|memory|ram|perf|telemetry|latency|host)/i;
+const MOOD_CODING_RE = /(代码|重构|修复|测试|编译|提交|分支|合并|发版|工作台|终端|pr\b|commit|diff|git|build|test|refactor|fix|deploy|code)/i;
+const MOOD_SEARCHING_RE = /(调研|搜索|查一下|帮我查|查查|看看|网页|浏览器|github|开源|项目|资料|文档|新闻|search|research|browse|check|lookup|trending)/i;
+const MOOD_SLEEPY_RE = /(好困|困了|累了|下课|休息|睡觉|晚安|摸鱼|sleepy|tired|goodnight)/i;
+const MOOD_CURIOUS_RE = /(吗[？?]?$|呢[？?]?$|怎么|为什么|啥|什么|哪里|哪个|是不是|有没有|能不能|[？?])/;
+
+/**
+ * Pure zero-compute local message emotion & intent matcher (<0.05 ms, zero network/LLM).
+ * Handles both Chinese and English messages with negation guards so negative phrasing
+ * like "还没完成" never triggers a false happy expression.
+ */
+export function matchMessageEmotion(rawText?: string | null): CompanionMood | null {
+  const text = (rawText ?? "").trim();
+  if (!text) return null;
+
+  if (MOOD_ALERT_RE.test(text) || NEGATED_HAPPY_RE.test(text)) return "alert";
+  if (MOOD_GREETING_RE.test(text)) return "greeting";
+  if (MOOD_SLEEPY_RE.test(text)) return "sleepy";
+  if (MOOD_HAPPY_RE.test(text)) return "happy";
+  if (MOOD_SCHEDULE_RE.test(text)) return "schedule";
+  if (MOOD_TELEMETRY_RE.test(text)) return "telemetry";
+  if (MOOD_SEARCHING_RE.test(text)) return "searching";
+  if (MOOD_CODING_RE.test(text)) return "coding";
+  if (MOOD_CURIOUS_RE.test(text)) return "curious";
+  return null;
+}
+
+/**
  * Pure deterministic message-reactive expression resolver (zero magic time windows).
  * Reacts directly to busy state, composer typing, pending approvals/errors, and latest reply sentiment.
  */
@@ -358,5 +653,58 @@ export function deriveCompanionExpression(input: {
     if (ALERT_REPLY_RE.test(text)) return "alert";
     if (HAPPY_REPLY_RE.test(text)) return "happy";
   }
+  return "idle";
+}
+
+/**
+ * Unified 12-mood real-time companion mood resolver.
+ * Reacts immediately to active busy phases, live composer draft text, alerts, and the latest
+ * real conversation turn (both user and assistant messages, without background notices drowning it out).
+ */
+export function deriveCompanionMood(input: {
+  busy: boolean;
+  busyLabel?: string | null;
+  userTyping?: boolean;
+  draftText?: string | null;
+  blockedCount?: number;
+  hasError?: boolean;
+  lastConversationRole?: "user" | "assistant" | null;
+  lastConversationText?: string | null;
+  lastNoticeText?: string | null;
+}): CompanionMood {
+  if (input.busy) {
+    const lbl = (input.busyLabel ?? "").trim();
+    if (/(查|搜|浏览|网页|读|看|找|检索|search|browse|read|fetch|look)/i.test(lbl)) return "searching";
+    if (/(编|写|改|测|构建|编译|修|code|build|test|fix|edit)/i.test(lbl)) return "coding";
+    if (/(日程|任务|提醒|排期|日历|calendar|task|schedule)/i.test(lbl)) return "schedule";
+    if (/(遥测|主机|监控|巡检|内存|CPU|metrics|host)/i.test(lbl)) return "telemetry";
+    return "thinking";
+  }
+
+  if (input.userTyping) {
+    const draftMood = matchMessageEmotion(input.draftText);
+    if (draftMood) return draftMood;
+    return "listening";
+  }
+
+  if (input.hasError) return "alert";
+
+  const convoText = (input.lastConversationText ?? "").trim();
+  if (convoText) {
+    const matched = matchMessageEmotion(convoText);
+    if (matched) return matched;
+    if (input.lastConversationRole === "user") return "listening";
+    // Neutral assistant conversation turn must stay idle (never leak background notice mood into active chat)
+    return (input.blockedCount ?? 0) > 0 ? "alert" : "idle";
+  }
+
+  if ((input.blockedCount ?? 0) > 0) return "alert";
+
+  const noticeText = (input.lastNoticeText ?? "").trim();
+  if (noticeText) {
+    if (MOOD_ALERT_RE.test(noticeText)) return "alert";
+    if (MOOD_HAPPY_RE.test(noticeText) && !NEGATED_HAPPY_RE.test(noticeText)) return "happy";
+  }
+
   return "idle";
 }

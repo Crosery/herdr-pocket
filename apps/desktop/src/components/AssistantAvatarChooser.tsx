@@ -1,19 +1,35 @@
 import { memo, useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
 import { assetUrl } from "../lib/bridge";
 import {
-  ASSISTANT_AVATAR_OPTIONS,
-  COMPANION_EXPRESSIONS,
-  COMPANION_EXPRESSION_LABELS,
+  COMPANION_CHARACTERS,
+  COMPANION_MOOD_META,
   assistantAvatarStore,
-  getAssistantAvatarOption,
-  resolveAssistantAvatarAsset,
+  moodToCompanionExpression,
   resolveAssistantMotionAsset,
+  resolveCompanionCharacter,
+  resolveCompanionMoodAsset,
   setAssistantAvatarId,
+  type CompanionCharacterId,
   type CompanionExpression,
+  type CompanionMood,
 } from "../lib/assistantAvatarStore";
+import { XiaoyangLivingSvg, useEnvironmentMotionPaused } from "./XiaoyangLivingSvg";
 
 import { computeAvatarTrayBounds } from "../lib/popoverLayout";
 export { computeAvatarTrayBounds };
+
+/** Core interactive mood states showcased inside the compact mood preview strip. */
+const REEL_MOODS: readonly CompanionMood[] = [
+  "greeting",
+  "happy",
+  "curious",
+  "listening",
+  "thinking",
+  "searching",
+  "coding",
+  "schedule",
+  "alert",
+] as const;
 
 function prefersReducedMotion(): boolean {
   return typeof window !== "undefined" && Boolean(window.matchMedia?.("(prefers-reduced-motion: reduce)").matches);
@@ -42,16 +58,37 @@ function usePrefersReducedMotion(): boolean {
   return reduced;
 }
 
+function expressionToDefaultMood(expr?: CompanionExpression, busy = false): CompanionMood {
+  if (expr === "thinking" || busy) return "thinking";
+  if (expr === "happy") return "happy";
+  if (expr === "listening") return "listening";
+  if (expr === "alert") return "alert";
+  return "idle";
+}
+
+function resolveDisplayName(assistantName: string, characterName: string): string {
+  const trimmed = assistantName.trim();
+  if (!trimmed || trimmed === "小羊" || trimmed === "墨线小羊" || trimmed === "小羊助理") {
+    return characterName;
+  }
+  return trimmed;
+}
+
 /**
- * Centered Big-Head Companion Portrait + Rolling-Out Avatar Reel Chooser.
- * Clicking the big-head portrait smoothly rolls out all companion personas horizontally
- * from the center with staggered spring rotation so users can switch looks live.
+ * Dynamic Companion Portrait + Effortless 1-Click Character & Mood Picker.
+ *
+ * - Curated 8-character roster with warm human names (阿墨, 绵绵, 团子, 豆包, 小黑, 柴宝, 阿狐, 滚滚),
+ *   including both monochrome manga Xiaoyang and the restored colorful animated Xiaoyang.
+ * - EVERY character animates dynamically (120Hz spring SVG for 团子, animated WebPs for 绵绵,
+ *   GPU-composited living kinetic motion + mood-reactive poses for all illustrated characters,
+ *   automatically paused when unfocused, hidden, idle, or under reduced-motion).
  */
 export const AssistantAvatarChooser = memo(function AssistantAvatarChooser({
   variant,
   assistantName,
   busy = false,
   expression,
+  mood,
   driverLabel,
   greetingBubble,
 }: {
@@ -59,38 +96,55 @@ export const AssistantAvatarChooser = memo(function AssistantAvatarChooser({
   assistantName: string;
   busy?: boolean;
   expression?: CompanionExpression;
+  mood?: CompanionMood;
   driverLabel?: string | null;
   greetingBubble?: string;
 }) {
   const avatarId = assistantAvatarStore.use((s) => s.avatarId);
   const customMotionPacks = assistantAvatarStore.use((s) => s.customMotionPacks);
-  const current = getAssistantAvatarOption(avatarId);
+  const character = resolveCompanionCharacter(avatarId);
+
   const [open, setOpen] = useState(false);
-  const [previewExpr, setPreviewExpr] = useState<CompanionExpression | null>(null);
+  const [previewMood, setPreviewMood] = useState<CompanionMood | null>(null);
   const [trayBounds, setTrayBounds] = useState<{ maxWidth: number; shiftX: number } | null>(null);
   const wrapRef = useRef<HTMLDivElement>(null);
   const portraitRef = useRef<HTMLButtonElement>(null);
   const reelRef = useRef<HTMLDivElement>(null);
   const videoRef = useRef<HTMLVideoElement>(null);
 
+  const autoMood: CompanionMood = mood ?? expressionToDefaultMood(expression, busy);
+  const effectiveMood: CompanionMood = previewMood ?? autoMood;
   const effectiveExpression: CompanionExpression =
-    previewExpr ?? expression ?? (busy ? "thinking" : "idle");
-  const currentSrc = assetUrl(
-    resolveAssistantAvatarAsset(avatarId, busy || effectiveExpression === "thinking"),
-  );
-  const rawMotionPath = resolveAssistantMotionAsset(avatarId, effectiveExpression);
-  const hasMotionPack = Boolean(current.motionPack || customMotionPacks[current.id]);
-  const motionSrc = rawMotionPath
-    ? /^(?:https?:|blob:)/i.test(rawMotionPath)
-      ? rawMotionPath
-      : assetUrl(rawMotionPath)
-    : null;
-  const reducedMotion = usePrefersReducedMotion();
-  const playMotion = Boolean(motionSrc && !reducedMotion);
+    previewMood || mood
+      ? moodToCompanionExpression(effectiveMood)
+      : (expression ?? moodToCompanionExpression(effectiveMood));
+  const moodMeta = COMPANION_MOOD_META[effectiveMood] ?? COMPANION_MOOD_META.idle;
+  const displayName = resolveDisplayName(assistantName, character.name);
 
-  // Pause/resume motion video cleanly when tab hides or window blurs to keep idle GPU at 0%.
+  const reducedMotion = usePrefersReducedMotion();
+  const motionPaused = useEnvironmentMotionPaused(reducedMotion);
+
+  // Live mood-reactive asset for the selected companion (monochrome poses, colorful animated WebP, or portrait).
+  // Swap multi-frame animated WebPs to a static frame when inactive/blurred/idle/reduced-motion so
+  //Chromium/WebKit stop decoding frames, and resume automatically when eligible again.
+  const portraitSrc = assetUrl(resolveCompanionMoodAsset(character.id, effectiveMood, { staticOnly: motionPaused }));
+
+  // Only decode a looping video clip if the user explicitly configured a custom motion clip;
+  // default companions use zero-video living kinetic motion / animated WebP / procedural SVG.
+  const customPack = customMotionPacks[character.id] ?? customMotionPacks[avatarId];
+  const rawCustomMotion = customPack
+    ? resolveAssistantMotionAsset(customPack === customMotionPacks[character.id] ? character.id : avatarId, effectiveExpression)
+    : null;
+  const motionSrc = rawCustomMotion
+    ? /^(?:https?:|blob:)/i.test(rawCustomMotion)
+      ? rawCustomMotion
+      : assetUrl(rawCustomMotion)
+    : null;
+
+  const playCustomMotion = Boolean(motionSrc && !reducedMotion);
+
   useEffect(() => {
-    if (!playMotion) return;
+    if (!playCustomMotion) return;
     const syncPlayback = () => {
       const v = videoRef.current;
       if (!v) return;
@@ -113,23 +167,31 @@ export const AssistantAvatarChooser = memo(function AssistantAvatarChooser({
       window.removeEventListener("focus", syncPlayback);
       window.removeEventListener("blur", syncPlayback);
     };
-  }, [motionSrc, playMotion]);
+  }, [motionSrc, playCustomMotion]);
 
   useEffect(() => {
-    if (!open) setPreviewExpr(null);
+    if (!open) setPreviewMood(null);
   }, [open]);
 
   const playPop = useCallback(() => {
     if (reducedMotion || prefersReducedMotion()) return;
     portraitRef.current?.animate?.(
       [
-        { transform: "scale(0.84) rotate(-8deg)" },
-        { transform: "scale(1.08) rotate(3deg)" },
+        { transform: "scale(0.88) rotate(-5deg)" },
+        { transform: "scale(1.06) rotate(2deg)" },
         { transform: "scale(1) rotate(0deg)" },
       ],
-      { duration: 420, easing: "cubic-bezier(0.34, 1.56, 0.64, 1)" },
+      { duration: 360, easing: "cubic-bezier(0.34, 1.56, 0.64, 1)" },
     );
   }, [reducedMotion]);
+
+  const prevMoodRef = useRef<CompanionMood>(effectiveMood);
+  useEffect(() => {
+    if (prevMoodRef.current !== effectiveMood) {
+      prevMoodRef.current = effectiveMood;
+      playPop();
+    }
+  }, [effectiveMood, playPop]);
 
   const syncTrayBounds = useCallback(() => {
     if (typeof window === "undefined") return;
@@ -139,7 +201,7 @@ export const AssistantAvatarChooser = memo(function AssistantAvatarChooser({
       anchor.closest<HTMLElement>(".asst-dot-stage, .asst-chat, .v3-pane-body, main") ?? anchor.parentElement;
     const anchorRect = anchor.getBoundingClientRect();
     const containerRect = container?.getBoundingClientRect() ?? { left: 0, right: window.innerWidth };
-    const naturalWidth = reelRef.current?.scrollWidth || 444;
+    const naturalWidth = reelRef.current?.scrollWidth || 384;
     setTrayBounds(computeAvatarTrayBounds(anchorRect, containerRect, window.innerWidth, naturalWidth));
   }, []);
 
@@ -179,20 +241,25 @@ export const AssistantAvatarChooser = memo(function AssistantAvatarChooser({
     setOpen((v) => !v);
   };
 
-  const handlePick = (nextId: string) => {
+  const handleCharacterPick = (nextId: CompanionCharacterId) => {
     setAssistantAvatarId(nextId);
-    setOpen(false);
     playPop();
   };
 
-  const displayName = current.id === "xiaoyang" ? assistantName : current.label;
-  const centerIdx = (ASSISTANT_AVATAR_OPTIONS.length - 1) / 2;
+  const handleMoodPreview = (m: CompanionMood) => {
+    setPreviewMood((cur) => (cur === m ? null : m));
+    playPop();
+  };
+
+  const portraitPx = variant === "welcome" ? 104 : 58;
 
   return (
     <div
       ref={wrapRef}
-      className={`asst-avatar-stage is-${variant} is-expr-${effectiveExpression}${open ? " is-open" : ""}${busy ? " is-thinking" : ""}${playMotion ? " has-motion" : ""}`}
+      className={`asst-avatar-stage is-${variant} is-expr-${effectiveExpression} is-mood-${effectiveMood}${open ? " is-open" : ""}${busy ? " is-thinking" : ""}${playCustomMotion ? " has-motion" : ""} has-living-motion`}
       data-expression={effectiveExpression}
+      data-mood={effectiveMood}
+      data-avatar-style={character.id}
       data-testid={variant === "welcome" ? "assistant-avatar-welcome" : "assistant-avatar-header"}
     >
       {variant === "welcome" && greetingBubble ? (
@@ -206,30 +273,40 @@ export const AssistantAvatarChooser = memo(function AssistantAvatarChooser({
         aria-expanded={open}
         aria-haspopup="listbox"
         data-testid="assistant-avatar-trigger"
-        title={`点击切换${displayName}形象（共 ${ASSISTANT_AVATAR_OPTIONS.length} 款头像 · 当前状态：${COMPANION_EXPRESSION_LABELS[effectiveExpression]}）`}
+        title={`${displayName} · 当前情绪：${moodMeta.label}（点击一键切换搭档形象与动态表情）`}
         onClick={handleToggle}
       >
         <span className={variant === "welcome" ? "asst-dot-welcome-aura" : "asst-dot-mascot-halo"} aria-hidden="true" />
-        <span className="asst-bighead-frame">
-          <img
-            src={currentSrc}
-            alt={displayName}
-            className="asst-bighead-img"
-            width={variant === "welcome" ? 104 : 58}
-            height={variant === "welcome" ? 104 : 58}
-          />
-          {playMotion && motionSrc ? (
+        <span className={`asst-bighead-frame is-living-anim is-anim-${effectiveMood}`}>
+          {character.kind === "living-svg" && !playCustomMotion ? (
+            <XiaoyangLivingSvg
+              mood={effectiveMood}
+              size={portraitPx}
+              animated
+              reducedMotion={reducedMotion}
+              className="asst-bighead-svg"
+            />
+          ) : (
+            <img
+              src={portraitSrc}
+              alt={`${displayName}（${moodMeta.label}）`}
+              className="asst-bighead-img is-living-img"
+              width={portraitPx}
+              height={portraitPx}
+            />
+          )}
+          {playCustomMotion && motionSrc ? (
             <video
               ref={videoRef}
               key={motionSrc}
               src={motionSrc}
-              poster={currentSrc}
+              poster={portraitSrc}
               className="asst-bighead-video"
               autoPlay
               loop
               muted
               playsInline
-              preload="auto"
+              preload="metadata"
               aria-hidden="true"
             />
           ) : null}
@@ -237,9 +314,9 @@ export const AssistantAvatarChooser = memo(function AssistantAvatarChooser({
         {variant === "header" ? (
           <span className="asst-dot-name-pill">
             <span>{displayName}</span>
-            {effectiveExpression !== "idle" ? (
-              <span className={`asst-expr-mood-tag is-${effectiveExpression}`}>
-                {COMPANION_EXPRESSION_LABELS[effectiveExpression]}
+            {effectiveMood !== "idle" ? (
+              <span className={`asst-expr-mood-tag is-${effectiveExpression} is-mood-${effectiveMood}`}>
+                {moodMeta.label}
               </span>
             ) : null}
             {driverLabel ? <span className="asst-dot-driver-chip truncate">{driverLabel}</span> : null}
@@ -250,7 +327,7 @@ export const AssistantAvatarChooser = memo(function AssistantAvatarChooser({
       {open ? (
         <div
           ref={reelRef}
-          className="asst-avatar-reel-pop"
+          className="asst-avatar-reel-pop is-companion-picker"
           style={
             trayBounds
               ? {
@@ -260,65 +337,87 @@ export const AssistantAvatarChooser = memo(function AssistantAvatarChooser({
               : undefined
           }
         >
+          <div className="asst-avatar-style-bar">
+            <span className="asst-avatar-style-title">
+              选择搭档 · {character.name}（{previewMood ? `预览${moodMeta.label}` : moodMeta.label}）
+            </span>
+            {previewMood ? (
+              <button
+                type="button"
+                className="asst-avatar-expr-pill"
+                onClick={() => setPreviewMood(null)}
+              >
+                恢复自动
+              </button>
+            ) : null}
+          </div>
+
           <div
-            className="asst-avatar-reel"
+            className="asst-companion-grid"
             role="listbox"
-            aria-label="选择助理形象"
+            aria-label="选择助理搭档形象"
             data-testid="assistant-avatar-reel"
           >
-            {ASSISTANT_AVATAR_OPTIONS.map((opt, idx) => {
-              const active = opt.id === current.id;
-              const offset = idx - centerIdx;
-              const dist = Math.abs(offset);
-              const rollX = Math.round(-offset * 38);
-              const rollDeg = Math.round(-offset * 28);
-              const optHasMotion = Boolean(opt.motionPack || customMotionPacks[opt.id]);
+            {COMPANION_CHARACTERS.map((ch, idx) => {
+              const active = ch.id === character.id;
+              const colOffset = (idx % 4) - 1.5;
+              const rollX = Math.round(-colOffset * 18);
+              const rollDeg = Math.round(-colOffset * 6);
               return (
                 <button
-                  key={opt.id}
+                  key={ch.id}
                   type="button"
                   role="option"
                   aria-selected={active}
-                  data-avatar-id={opt.id}
-                  className={`asst-avatar-reel-item${active ? " is-active" : ""}`}
+                  data-style-id={ch.id}
+                  className={`asst-companion-card${active ? " is-active" : ""}`}
                   style={{
                     ["--reel-x" as string]: `${rollX}px`,
                     ["--reel-rot" as string]: `${rollDeg}deg`,
-                    ["--reel-delay" as string]: `${Math.round(dist * 34)}ms`,
+                    ["--reel-delay" as string]: `${Math.round(Math.abs(colOffset) * 24)}ms`,
                   }}
-                  title={`${opt.label} · ${opt.tagline}`}
-                  onClick={() => handlePick(opt.id)}
+                  title={`${ch.name} · ${ch.tagline}（带动态表情）`}
+                  onClick={() => handleCharacterPick(ch.id)}
                 >
-                  <span className="asst-avatar-reel-ring">
-                    <img
-                      src={assetUrl(opt.asset)}
-                      alt={opt.label}
-                      width={46}
-                      height={46}
-                      className="asst-avatar-reel-img"
-                    />
-                    {optHasMotion ? <span className="asst-avatar-motion-dot" aria-hidden="true" /> : null}
+                  <span className="asst-companion-card-ring">
+                    {ch.kind === "living-svg" ? (
+                      <XiaoyangLivingSvg mood={effectiveMood} size={46} animated={false} reducedMotion />
+                    ) : (
+                      <img
+                        src={assetUrl(ch.previewAsset)}
+                        alt={ch.name}
+                        width={46}
+                        height={46}
+                        className="asst-avatar-reel-img"
+                      />
+                    )}
                   </span>
-                  <span className="asst-avatar-reel-label">{opt.label}</span>
+                  <span className="asst-companion-card-name">{ch.name}</span>
+                  <span className="asst-companion-card-sub">{ch.tagline}</span>
                 </button>
               );
             })}
           </div>
-          {hasMotionPack ? (
-            <div className="asst-avatar-expr-bar" role="group" aria-label="预览表情动画">
-              <span className="asst-avatar-expr-hint">动态表情</span>
-              {COMPANION_EXPRESSIONS.slice(0, 4).map((expr) => (
+
+          <div className="asst-mood-strip" role="group" aria-label="动态表情预览">
+            {REEL_MOODS.map((m) => {
+              const meta = COMPANION_MOOD_META[m];
+              const active = effectiveMood === m;
+              return (
                 <button
-                  key={expr}
+                  key={m}
                   type="button"
-                  className={`asst-avatar-expr-pill${effectiveExpression === expr ? " is-active" : ""}`}
-                  onClick={() => setPreviewExpr((cur) => (cur === expr ? null : expr))}
+                  data-mood-id={m}
+                  aria-pressed={active}
+                  className={`asst-avatar-expr-pill${active ? " is-active" : ""}`}
+                  title={`${meta.label} · ${meta.tagline}`}
+                  onClick={() => handleMoodPreview(m)}
                 >
-                  {COMPANION_EXPRESSION_LABELS[expr]}
+                  {meta.label}
                 </button>
-              ))}
-            </div>
-          ) : null}
+              );
+            })}
+          </div>
         </div>
       ) : null}
     </div>
