@@ -1,7 +1,7 @@
 // Living atmospheric pointer/scroll controller, hero3d.ts WebGL bridge,
 // and Scroll-Choreographed Real Product Showcase (#workbench-live).
 import { onLang, t } from "./i18n";
-import { $, $$, finePointer, reducedMotion } from "./util";
+import { $, $$, afterLoad, finePointer, isNarrow, reducedMotion, slowNetwork } from "./util";
 
 type LiveMode = "workbench" | "xiaoyang" | "browser" | "hardware";
 
@@ -33,162 +33,121 @@ function watchMediaQuery(query: string, onChange: () => void): void {
 }
 
 function initAtmosphere(): void {
-  const root = document.documentElement;
-  let targetX = 0;
-  let targetY = 0;
-  let curX = 0;
-  let curY = 0;
-  let pointerActive = false;
-  let lastMoveAt = 0;
-  let rafId = 0;
-  let lastTs = 0;
-  let scrollRaf = 0;
-  let scrollBound = false;
-  let pointerBound = false;
+  // Inherited custom properties on <html> invalidate the entire workbench.
+  // Move only the three layers that follow the pointer. CSS interpolates their
+  // transforms, and the 3D field and floating illustration own idle motion.
+  const sky = $(".atmo-manga-sky");
+  const beams = $(".atmo-beams");
+  const grid = $(".atmo-grid");
+  const stage = $(".hero-3d-stage");
+  let x = 0;
+  let y = 0;
+  let pointerDirty = false;
+  let scrollDirty = false;
+  let frame = 0;
 
-  const resetVars = () => {
-    targetX = 0;
-    targetY = 0;
-    curX = 0;
-    curY = 0;
-    pointerActive = false;
-    root.style.setProperty("--px", "0");
-    root.style.setProperty("--py", "0");
-    root.style.setProperty("--mx", "50%");
-    root.style.setProperty("--my", "36%");
-    root.style.setProperty("--scroll-p", "0");
-  };
-
-  const tick = (now: number) => {
-    rafId = 0;
-    if (document.hidden || reducedMotion() || !pointerBound) return;
-    const dt = lastTs ? Math.min(0.08, (now - lastTs) / 1000) : 0.016;
-    lastTs = now;
-
-    // Gentle autonomous naked-eye 3D breathing when pointer is idle so depth is immediately felt.
-    const idle = !pointerActive || now - lastMoveAt > 3600;
-    const tx = idle ? Math.sin(now * 0.00062) * 0.34 : targetX;
-    const ty = idle ? Math.cos(now * 0.00048) * 0.24 : targetY;
-    const ease = 1 - Math.exp(-5.5 * dt);
-    curX += (tx - curX) * ease;
-    curY += (ty - curY) * ease;
-
-    root.style.setProperty("--px", curX.toFixed(4));
-    root.style.setProperty("--py", curY.toFixed(4));
-    root.style.setProperty("--mx", `${(50 + curX * 32).toFixed(1)}%`);
-    root.style.setProperty("--my", `${(36 + curY * 26).toFixed(1)}%`);
-
-    rafId = requestAnimationFrame(tick);
-  };
-
-  const kick = () => {
-    if (!rafId && !document.hidden && !reducedMotion() && pointerBound) {
-      lastTs = 0;
-      rafId = requestAnimationFrame(tick);
+  function paint() {
+    frame = 0;
+    if (document.hidden) return;
+    if (scrollDirty) {
+      scrollDirty = false;
+      const range = Math.max(1, document.documentElement.scrollHeight - window.innerHeight);
+      const progress = String(Math.max(0, Math.min(1, window.scrollY / range)));
+      sky?.style.setProperty("--scroll-p", progress);
+      grid?.style.setProperty("--scroll-p", progress);
     }
-  };
-
-  const onPointerMove = (e: PointerEvent) => {
-    if (e.pointerType === "touch" || reducedMotion()) return;
-    pointerActive = true;
-    lastMoveAt = performance.now();
-    targetX = Math.max(-1, Math.min(1, (e.clientX / Math.max(1, window.innerWidth)) * 2 - 1));
-    targetY = Math.max(-1, Math.min(1, (e.clientY / Math.max(1, window.innerHeight)) * 2 - 1));
-    kick();
-  };
-
-  const onPointerLeave = () => {
-    pointerActive = false;
-  };
-
-  const onVisibilityChange = () => {
-    if (document.hidden) {
-      if (rafId) {
-        cancelAnimationFrame(rafId);
-        rafId = 0;
+    if (pointerDirty) {
+      pointerDirty = false;
+      for (const layer of [sky, beams]) {
+        layer?.style.setProperty("--px", String(x));
+        layer?.style.setProperty("--py", String(y));
       }
-    } else {
-      kick();
+      if (stage) stage.style.transform = `rotateY(${x * 7.5}deg) rotateX(${-y * 5.2}deg)`;
     }
-  };
+  }
 
-  const syncScroll = () => {
-    scrollRaf = 0;
+  function schedule() {
+    if (!frame && !document.hidden) frame = requestAnimationFrame(paint);
+  }
+  function onScroll() {
+    scrollDirty = true;
+    schedule();
+  }
+  function move(nextX: number, nextY: number) {
+    if (nextX === x && nextY === y) return;
+    x = nextX;
+    y = nextY;
+    pointerDirty = true;
+    schedule();
+  }
+  function onPointerMove(e: PointerEvent) {
+    if (e.pointerType === "touch") return;
+    move(
+      Math.max(-1, Math.min(1, (e.clientX / Math.max(1, window.innerWidth)) * 2 - 1)),
+      Math.max(-1, Math.min(1, (e.clientY / Math.max(1, window.innerHeight)) * 2 - 1)),
+    );
+  }
+  function center() {
+    move(0, 0);
+  }
+  function cancel() {
+    if (frame) cancelAnimationFrame(frame);
+    frame = 0;
+  }
+  function onVisibilityChange() {
+    if (document.hidden) cancel();
+    else onScroll();
+  }
+  function syncAtmosphereState() {
+    cancel();
+    window.removeEventListener("pointermove", onPointerMove);
+    document.documentElement.removeEventListener("pointerleave", center);
+    window.removeEventListener("blur", center);
+    window.removeEventListener("scroll", onScroll);
+    window.removeEventListener("resize", onScroll);
+    document.removeEventListener("visibilitychange", onVisibilityChange);
+    x = y = 0;
+    pointerDirty = scrollDirty = false;
+    for (const layer of [sky, beams]) {
+      layer?.style.removeProperty("--px");
+      layer?.style.removeProperty("--py");
+    }
+    if (stage) stage.style.transform = "";
     if (reducedMotion()) {
-      root.style.setProperty("--scroll-p", "0");
+      sky?.style.removeProperty("--scroll-p");
+      grid?.style.removeProperty("--scroll-p");
       return;
     }
-    const max = Math.max(1, document.documentElement.scrollHeight - window.innerHeight);
-    const p = Math.max(0, Math.min(1, window.scrollY / max));
-    root.style.setProperty("--scroll-p", p.toFixed(4));
-  };
-
-  const onScroll = () => {
-    if (!scrollRaf && !reducedMotion()) scrollRaf = requestAnimationFrame(syncScroll);
-  };
-
-  const unbindPointer = () => {
-    if (rafId) {
-      cancelAnimationFrame(rafId);
-      rafId = 0;
-    }
-    if (pointerBound) {
-      window.removeEventListener("pointermove", onPointerMove);
-      document.documentElement.removeEventListener("pointerleave", onPointerLeave);
-      document.removeEventListener("visibilitychange", onVisibilityChange);
-      pointerBound = false;
-    }
-  };
-
-  const unbindScroll = () => {
-    if (scrollRaf) {
-      cancelAnimationFrame(scrollRaf);
-      scrollRaf = 0;
-    }
-    if (scrollBound) {
-      window.removeEventListener("scroll", onScroll);
-      scrollBound = false;
-    }
-  };
-
-  const syncAtmosphereState = () => {
-    if (reducedMotion()) {
-      unbindPointer();
-      unbindScroll();
-      resetVars();
-      return;
-    }
-    if (!scrollBound) {
-      window.addEventListener("scroll", onScroll, { passive: true });
-      scrollBound = true;
-    }
-    syncScroll();
-
+    window.addEventListener("scroll", onScroll, { passive: true });
+    window.addEventListener("resize", onScroll);
+    document.addEventListener("visibilitychange", onVisibilityChange);
     if (finePointer()) {
-      if (!pointerBound) {
-        window.addEventListener("pointermove", onPointerMove, { passive: true });
-        document.documentElement.addEventListener("pointerleave", onPointerLeave);
-        document.addEventListener("visibilitychange", onVisibilityChange);
-        pointerBound = true;
-      }
-      kick();
-    } else {
-      unbindPointer();
-      targetX = 0;
-      targetY = 0;
-      curX = 0;
-      curY = 0;
-      pointerActive = false;
-      root.style.setProperty("--px", "0");
-      root.style.setProperty("--py", "0");
-      root.style.setProperty("--mx", "50%");
-      root.style.setProperty("--my", "36%");
+      window.addEventListener("pointermove", onPointerMove, { passive: true });
+      document.documentElement.addEventListener("pointerleave", center);
+      window.addEventListener("blur", center);
     }
-  };
+    onScroll();
+  }
 
   syncAtmosphereState();
   watchMediaQuery("(prefers-reduced-motion: reduce)", syncAtmosphereState);
-  watchMediaQuery("(pointer: fine)", syncAtmosphereState);
+  watchMediaQuery("(hover: hover) and (pointer: fine)", syncAtmosphereState);
+}
+
+// A hidden lazy panel otherwise starts its first Retina decode on the exact
+// frame that makes it visible. Warm only the three automatic chapters, after
+// the initial page load. Failed decodes leave the normal image fallback intact.
+async function prepareChapterImages(root: HTMLElement) {
+  if (slowNetwork() || isNarrow() || reducedMotion()) return;
+  for (const image of root.querySelectorAll<HTMLImageElement>('.wb-scene-img[loading="lazy"]')) {
+    image.decoding = "async";
+    image.loading = "eager";
+    try {
+      await image.decode();
+    } catch {
+      // A missing or unsupported image must not block subsequent panels.
+    }
+  }
 }
 
 function initLiveWorkbench(): void {
@@ -199,6 +158,7 @@ function initLiveWorkbench(): void {
   const panels = $$<HTMLElement>("[data-live-panel]", root);
   const scrollyEl = $("#wb-scrolly", root);
   const shellEl = $("#wb-shell", root);
+  if (scrollyEl) afterLoad(() => void prepareChapterImages(root));
   const modeOrder: LiveMode[] = ["workbench", "xiaoyang", "browser", "hardware"];
   let activeMode: LiveMode = "workbench";
 
