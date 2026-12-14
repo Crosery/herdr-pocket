@@ -1023,8 +1023,8 @@ export class SessionHints {
   private fdCache = new Map<number, FdPidCacheEntry>();
   private codexRolloutPathCache = new Map<string, string>();
   private darwinLsofInFlight: Promise<boolean> | null = null;
-  private darwinLsofActivePids = new Set<number>();
-  private darwinLsofQueued: { targets: Map<number, FdSupportedHarness>; force: boolean } | null = null;
+  private darwinLsofActive: Map<number, FdSupportedHarness> | null = null;
+  private darwinLsofQueued = new Map<number, FdSupportedHarness>();
   private ignoredArgvByAgent = new Map<string, IgnoredArgvPin>();
   private ignoredArgvByPid = new Map<number, string | undefined>();
   private home: string;
@@ -1225,107 +1225,96 @@ export class SessionHints {
     if (this.platform !== "darwin") return false;
     const force = Boolean(opts?.force);
     const nowMs = this.nowFn();
-    const ask = new Map<number, FdSupportedHarness>();
     for (const t of targets) {
       const canon = normalizeFdHarness(t.harness);
       if (!canon || !Number.isInteger(t.pid) || t.pid <= 0) continue;
       if (!force) {
         const cached = this.fdCache.get(t.pid);
         if (cached && cached.harness === canon && nowMs < cached.expiresAt) continue;
+        // Only an active probe for the same owner can cover a due PID. An
+        // expired cache entry or a reused PID still needs a follow-up.
+        if (this.darwinLsofActive?.get(t.pid) === canon && !this.darwinLsofQueued.has(t.pid)) continue;
       }
-      ask.set(t.pid, canon);
+      this.darwinLsofQueued.set(t.pid, canon);
     }
-    if (!ask.size) {
-      return this.darwinLsofInFlight ? this.darwinLsofInFlight : false;
-    }
+    if (this.darwinLsofInFlight) return this.darwinLsofInFlight;
+    if (!this.darwinLsofQueued.size) return false;
 
-    if (this.darwinLsofInFlight) {
-      const novelAsk = new Map<number, FdSupportedHarness>();
-      for (const [pid, canon] of ask) {
-        if (force || (!this.fdCache.has(pid) && !this.darwinLsofActivePids.has(pid))) {
-          novelAsk.set(pid, canon);
-        }
-      }
-      if (novelAsk.size > 0) {
-        if (!this.darwinLsofQueued) {
-          this.darwinLsofQueued = { targets: new Map(novelAsk), force };
-        } else {
-          for (const [pid, canon] of novelAsk) this.darwinLsofQueued.targets.set(pid, canon);
-          if (force) this.darwinLsofQueued.force = true;
-        }
-        const firstChanged = await this.darwinLsofInFlight;
-        // Wait for any follow-up queued probe that picked up our forced or newly arrived PIDs.
-        const secondChanged = this.darwinLsofInFlight ? await this.darwinLsofInFlight : false;
-        return firstChanged || secondChanged;
-      }
-      return this.darwinLsofInFlight;
-    }
-
-    const runBatch = async (batch: Map<number, FdSupportedHarness>): Promise<boolean> => {
-      const pids = [...batch.keys()];
-      this.darwinLsofActivePids = new Set(pids);
-      let changed = false;
-      try {
-        const stdout = await this.runLsofFn(pids);
-        const byPid = parseLsofFdOutput(stdout);
-        const doneAt = this.nowFn();
-        for (const [pid, canon] of batch) {
-          const prev = this.fdCache.get(pid);
-          const entries = byPid.get(pid) ?? [];
-          const nextId = selectBestFdSession(canon, entries, this.fdStatFn);
-          const prevId = prev?.harness === canon ? prev.id : undefined;
-          if (nextId !== prevId) changed = true;
-          if (nextId) {
-            this.fdCache.set(pid, {
-              harness: canon,
-              id: nextId,
-              expiresAt: doneAt + this.darwinFdHitTtlMs,
-              swr: true,
-            });
-          } else {
-            this.fdCache.set(pid, {
-              harness: canon,
-              id: undefined,
-              expiresAt: doneAt + this.darwinFdMissTtlMs,
-              swr: false,
-            });
-          }
-        }
-      } catch {
-        const doneAt = this.nowFn();
-        for (const [pid, canon] of batch) {
-          const prev = this.fdCache.get(pid);
-          if (prev && prev.harness === canon && prev.id) {
-            // Preserve warm SWR hit on transient lsof error, re-probe after miss backoff.
-            this.fdCache.set(pid, { ...prev, expiresAt: doneAt + this.darwinFdMissTtlMs, swr: true });
-          } else {
-            this.fdCache.set(pid, {
-              harness: canon,
-              id: undefined,
-              expiresAt: doneAt + this.darwinFdMissTtlMs,
-              swr: false,
-            });
-          }
-        }
-      }
-      return changed;
-    };
-
-    const run = (async (): Promise<boolean> => {
-      let anyChanged = await runBatch(ask);
-      while (this.darwinLsofQueued) {
-        const next = this.darwinLsofQueued;
-        this.darwinLsofQueued = null;
-        const more = await runBatch(next.targets);
-        if (more) anyChanged = true;
-      }
-      return anyChanged;
-    })().finally(() => {
-      this.darwinLsofActivePids.clear();
-      this.darwinLsofInFlight = null;
+    // Claim the flight before invoking the runner, even if it re-enters us.
+    let complete!: (changed: boolean) => void;
+    let fail!: (error: unknown) => void;
+    const flight = new Promise<boolean>((resolve, reject) => {
+      complete = resolve;
+      fail = reject;
     });
-    this.darwinLsofInFlight = run;
-    return run;
+    this.darwinLsofInFlight = flight;
+    try {
+      let changed = false;
+      while (this.darwinLsofQueued.size) {
+        const batch = this.darwinLsofQueued;
+        this.darwinLsofActive = batch;
+        this.darwinLsofQueued = new Map();
+        if (await this.probeDarwinFds(batch)) changed = true;
+      }
+      complete(changed);
+    } catch (error) {
+      fail(error);
+    } finally {
+      // The empty-queue check and release must be in the same turn. A separate
+      // Promise.finally would leave a gap where a new request could be stranded.
+      this.darwinLsofActive = null;
+      this.darwinLsofInFlight = null;
+    }
+    return flight;
+  }
+
+  private async probeDarwinFds(batch: ReadonlyMap<number, FdSupportedHarness>): Promise<boolean> {
+    const pids = [...batch.keys()];
+    let changed = false;
+    try {
+      const stdout = await this.runLsofFn(pids);
+      const byPid = parseLsofFdOutput(stdout);
+      const doneAt = this.nowFn();
+      for (const [pid, canon] of batch) {
+        const prev = this.fdCache.get(pid);
+        const entries = byPid.get(pid) ?? [];
+        const nextId = selectBestFdSession(canon, entries, this.fdStatFn);
+        const prevId = prev?.harness === canon ? prev.id : undefined;
+        if (nextId !== prevId) changed = true;
+        if (nextId) {
+          this.fdCache.set(pid, {
+            harness: canon,
+            id: nextId,
+            expiresAt: doneAt + this.darwinFdHitTtlMs,
+            swr: true,
+          });
+        } else {
+          this.fdCache.set(pid, {
+            harness: canon,
+            id: undefined,
+            expiresAt: doneAt + this.darwinFdMissTtlMs,
+            swr: false,
+          });
+        }
+      }
+    } catch {
+      const doneAt = this.nowFn();
+      for (const [pid, canon] of batch) {
+        const prev = this.fdCache.get(pid);
+        if (prev && prev.harness === canon && prev.id) {
+          // Preserve warm SWR hit on transient lsof error, re-probe after miss backoff.
+          this.fdCache.set(pid, { ...prev, expiresAt: doneAt + this.darwinFdMissTtlMs, swr: true });
+        } else {
+          this.fdCache.set(pid, {
+            harness: canon,
+            id: undefined,
+            expiresAt: doneAt + this.darwinFdMissTtlMs,
+            swr: false,
+          });
+        }
+      }
+    }
+    return changed;
   }
 
   private rememberCodexRolloutPath(id: string, filePath: string): void {
