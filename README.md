@@ -136,7 +136,7 @@ flowchart LR
 - **Zero-trust plugin defaults**: AI Browser, OpenCU (`computer-use`), `webfetch`, and webhook tools stay disabled (`false`) out of the box; outbound web fetches enforce DNS/IP SSRF blocking against loopback, link-local, and private ranges; human takeover halts agent automation immediately.
 
 <details>
-<summary>Opt-in Browser CLI (<code>herdr-pocket browser</code>) &amp; Cross-Computer Orchestration</summary>
+<summary>Opt-in Browser CLI (<code>herdr-pocket browser</code>) &amp; Xiaoyang Plugins</summary>
 
 Drive Space Browser sessions from scripts or agent hooks once `plugins.aiBrowser` is enabled:
 
