@@ -54,6 +54,8 @@ test("UX-CRAFT-02: Settings extension detail transitions in-place inside single 
   assert.match(pluginsPaneSrc, /ext-detail-stage/);
   assert.match(pluginsPaneSrc, /ext-detail-tabs/);
   assert.match(pluginsPaneSrc, /返回扩展市场/);
+  assert.match(pluginsPaneSrc, /data-radix-popper-content-wrapper/);
+  assert.match(pluginsPaneSrc, /if \(hasOpenNestedPopup\) return;/);
   assert.match(appCss, /@keyframes\s+extDetailSlideIn/);
 });
 
