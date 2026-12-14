@@ -56,7 +56,13 @@ import {
 } from "./ChatRuntimePinBar";
 import { overlayStore, useToast } from "./PocketUI";
 import { requestOpenProcessDetail } from "./ProcessDetailModal";
-import { SubTreeRows, clampPopoverPos, parseSubagentDisplay } from "./SubagentNav";
+import {
+  SubTreeRows,
+  SWARM_HIVE_POPOVER_MAX_HEIGHT_PX,
+  clampPopoverPos,
+  parseSubagentDisplay,
+  type PopoverPos,
+} from "./SubagentNav";
 import { SwarmHexIcon, SwarmHiveMapStrip } from "./harnesses/SwarmHiveVisuals";
 import { setSwarmSubsSnapshot } from "./harnesses/swarmSubsStore";
 import "../styles/runtime-dock.css";
@@ -1021,7 +1027,7 @@ export function InstanceRuntimePopover({
 
   const [open, setOpen] = useState(false);
   const [activeTab, setActiveTab] = useState<RuntimeTab>("ports");
-  const [coords, setCoords] = useState<{ top: number; left: number; maxWidth: number } | null>(null);
+  const [coords, setCoords] = useState<PopoverPos | null>(null);
 
   // Port state (hydrate synchronously from per-agent LRU cache to avoid empty flash on click)
   const [livePorts, setLivePorts] = useState<AgentListeningPort[] | null>(() => cachedPortsByAgent.get(agent.key) ?? null);
@@ -1247,19 +1253,34 @@ export function InstanceRuntimePopover({
     [ports.length, refreshPorts, refreshRuntime, refreshSubs, runtimeUnsupported, subTotalCount, subs.length],
   );
 
+  const computePopoverPos = useCallback(
+    (tab: RuntimeTab) => {
+      const el = wrapRef.current;
+      if (!el) return;
+      const prefHeight =
+        tab === "subs" && isSwarmAgent ? SWARM_HIVE_POPOVER_MAX_HEIGHT_PX : undefined;
+      setCoords(clampPopoverPos(el.getBoundingClientRect(), RUNTIME_POPOVER_WIDTH_PX, prefHeight));
+    },
+    [isSwarmAgent],
+  );
+
   const openOn = useCallback(
     (tab: RuntimeTab) => {
       if (open && activeTab === tab) {
         setOpen(false);
         return;
       }
-      const el = wrapRef.current;
-      if (el) setCoords(clampPopoverPos(el.getBoundingClientRect(), RUNTIME_POPOVER_WIDTH_PX));
+      computePopoverPos(tab);
       setOpen(true);
       selectTabInPopover(tab);
     },
-    [activeTab, open, selectTabInPopover],
+    [activeTab, computePopoverPos, open, selectTabInPopover],
   );
+
+  useEffect(() => {
+    if (!open) return;
+    computePopoverPos(activeTab);
+  }, [activeTab, computePopoverPos, open]);
 
   useEffect(() => {
     if (!open) return;
@@ -1281,21 +1302,22 @@ export function InstanceRuntimePopover({
       }
     };
     const onResize = () => {
-      const el = wrapRef.current;
-      if (el) setCoords(clampPopoverPos(el.getBoundingClientRect(), RUNTIME_POPOVER_WIDTH_PX));
+      computePopoverPos(activeTab);
     };
     window.addEventListener("pocket:close-popovers", onPeerOpen);
     window.addEventListener("pointerdown", onDown, true);
     window.addEventListener("keydown", onKey, true);
     window.addEventListener("resize", onResize);
+    window.addEventListener("scroll", onResize, true);
     return () => {
       window.removeEventListener("pocket:close-popovers", onPeerOpen);
       window.removeEventListener("pointerdown", onDown, true);
       window.removeEventListener("keydown", onKey, true);
       window.removeEventListener("resize", onResize);
+      window.removeEventListener("scroll", onResize, true);
       overlayStore.set((p) => ({ open: Math.max(0, p.open - 1) }));
     };
-  }, [open, popId]);
+  }, [activeTab, computePopoverPos, open, popId]);
 
   const toggleBranch = useCallback(
     (item: SubSession) => {
@@ -1494,14 +1516,13 @@ export function InstanceRuntimePopover({
       const detail = (ev as CustomEvent<{ agentKey?: string; tab?: RuntimeTab }>).detail;
       if (!detail || detail.agentKey !== agent.key) return;
       const targetTab: RuntimeTab = detail.tab ?? "todos";
-      const el = wrapRef.current;
-      if (el) setCoords(clampPopoverPos(el.getBoundingClientRect(), RUNTIME_POPOVER_WIDTH_PX));
+      computePopoverPos(targetTab);
       setOpen(true);
       selectTabInPopover(targetTab);
     };
     window.addEventListener("pocket:open-runtime-inspector", onOpenInspector);
     return () => window.removeEventListener("pocket:open-runtime-inspector", onOpenInspector);
-  }, [agent.key, selectTabInPopover]);
+  }, [agent.key, computePopoverPos, selectTabInPopover]);
 
   if (activeCategoryCount === 0 && activeOverlayCount === 0) return null;
 
@@ -1670,7 +1691,7 @@ export function InstanceRuntimePopover({
               role="dialog"
               aria-label="实例运行态检查器"
               className={`sub-pop${activeTab === "subs" && isSwarmHiveOuter ? " is-swarm-hive" : ""}`}
-              style={{ top: coords.top, left: coords.left, width: coords.maxWidth }}
+              style={{ top: coords.top, left: coords.left, width: coords.maxWidth, maxHeight: coords.maxHeight }}
               onKeyDown={onTreeKeyDown}
             >
               <InstanceRuntimePopoverContent

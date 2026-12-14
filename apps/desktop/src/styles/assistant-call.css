@@ -1863,12 +1863,17 @@
   position: absolute;
   top: calc(100% + 10px);
   left: 50%;
-  transform: translateX(-50%);
+  transform: translateX(calc(-50% + var(--reel-shift-x, 0px)));
   z-index: 45;
   display: flex;
   align-items: flex-start;
   gap: 8px;
   padding: 10px 14px 9px;
+  max-width: calc(100vw - 16px);
+  overflow-x: auto;
+  overflow-y: hidden;
+  scrollbar-width: none;
+  box-sizing: border-box;
   border-radius: 28px;
   background: color-mix(in srgb, var(--surface) 94%, var(--surface-2));
   border: 1px solid color-mix(in srgb, var(--divider) 90%, transparent);
@@ -1881,7 +1886,12 @@
   animation: asst-reel-tray-in 260ms cubic-bezier(0.22, 1, 0.36, 1) both;
 }
 
+.asst-avatar-reel::-webkit-scrollbar {
+  display: none;
+}
+
 .asst-avatar-reel-item {
+  flex: none;
   appearance: none;
   border: 0;
   background: transparent;
@@ -1946,11 +1956,11 @@
 @keyframes asst-reel-tray-in {
   from {
     opacity: 0;
-    transform: translateX(-50%) translateY(-8px) scaleX(0.55) scaleY(0.84);
+    transform: translateX(calc(-50% + var(--reel-shift-x, 0px))) translateY(-8px) scaleX(0.55) scaleY(0.84);
   }
   to {
     opacity: 1;
-    transform: translateX(-50%) translateY(0) scaleX(1) scaleY(1);
+    transform: translateX(calc(-50% + var(--reel-shift-x, 0px))) translateY(0) scaleX(1) scaleY(1);
   }
 }
 

@@ -1,4 +1,4 @@
-import { memo, useCallback, useEffect, useRef, useState } from "react";
+import { memo, useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
 import { assetUrl } from "../lib/bridge";
 import {
   ASSISTANT_AVATAR_OPTIONS,
@@ -7,6 +7,13 @@ import {
   resolveAssistantAvatarAsset,
   setAssistantAvatarId,
 } from "../lib/assistantAvatarStore";
+
+import { computeAvatarTrayBounds } from "../lib/popoverLayout";
+export { computeAvatarTrayBounds };
+
+function prefersReducedMotion(): boolean {
+  return typeof window !== "undefined" && Boolean(window.matchMedia?.("(prefers-reduced-motion: reduce)").matches);
+}
 
 /**
  * Centered Big-Head Companion Portrait + Rolling-Out Avatar Reel Chooser.
@@ -30,10 +37,13 @@ export const AssistantAvatarChooser = memo(function AssistantAvatarChooser({
   const current = getAssistantAvatarOption(avatarId);
   const currentSrc = assetUrl(resolveAssistantAvatarAsset(avatarId, busy));
   const [open, setOpen] = useState(false);
+  const [trayBounds, setTrayBounds] = useState<{ maxWidth: number; shiftX: number } | null>(null);
   const wrapRef = useRef<HTMLDivElement>(null);
   const portraitRef = useRef<HTMLButtonElement>(null);
+  const reelRef = useRef<HTMLDivElement>(null);
 
   const playPop = useCallback(() => {
+    if (prefersReducedMotion()) return;
     portraitRef.current?.animate?.(
       [
         { transform: "scale(0.84) rotate(-8deg)" },
@@ -43,6 +53,28 @@ export const AssistantAvatarChooser = memo(function AssistantAvatarChooser({
       { duration: 420, easing: "cubic-bezier(0.34, 1.56, 0.64, 1)" },
     );
   }, []);
+
+  const syncTrayBounds = useCallback(() => {
+    if (typeof window === "undefined") return;
+    const anchor = wrapRef.current;
+    if (!anchor) return;
+    const container =
+      anchor.closest<HTMLElement>(".asst-dot-stage, .asst-chat, .v3-pane-body, main") ?? anchor.parentElement;
+    const anchorRect = anchor.getBoundingClientRect();
+    const containerRect = container?.getBoundingClientRect() ?? { left: 0, right: window.innerWidth };
+    const naturalWidth = reelRef.current?.scrollWidth || 444;
+    setTrayBounds(computeAvatarTrayBounds(anchorRect, containerRect, window.innerWidth, naturalWidth));
+  }, []);
+
+  useLayoutEffect(() => {
+    if (!open) {
+      setTrayBounds(null);
+      return;
+    }
+    syncTrayBounds();
+    window.addEventListener("resize", syncTrayBounds);
+    return () => window.removeEventListener("resize", syncTrayBounds);
+  }, [open, syncTrayBounds]);
 
   useEffect(() => {
     if (!open) return;
@@ -119,10 +151,19 @@ export const AssistantAvatarChooser = memo(function AssistantAvatarChooser({
 
       {open ? (
         <div
+          ref={reelRef}
           className="asst-avatar-reel"
           role="listbox"
           aria-label="选择助理形象"
           data-testid="assistant-avatar-reel"
+          style={
+            trayBounds
+              ? {
+                  maxWidth: `${trayBounds.maxWidth}px`,
+                  ["--reel-shift-x" as string]: `${trayBounds.shiftX}px`,
+                }
+              : undefined
+          }
         >
           {ASSISTANT_AVATAR_OPTIONS.map((opt, idx) => {
             const active = opt.id === current.id;

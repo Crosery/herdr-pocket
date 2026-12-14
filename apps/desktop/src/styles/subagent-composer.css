@@ -789,6 +789,20 @@
 
 .sub-pop.is-swarm-hive {
   max-height: min(600px, calc(100vh - 32px));
+  overflow-y: auto;
+  overscroll-behavior: contain;
+}
+
+.sub-pop.is-swarm-hive > .inst-pop-head {
+  position: sticky;
+  top: 0;
+  z-index: 4;
+  flex: none;
+}
+
+.sub-pop.is-swarm-hive > .sub-pop-body {
+  flex: 1 0 auto;
+  min-height: 128px;
 }
 
 /* ── Wave C: Expanded Antigravity Swarm Mesh Network Graph ── */

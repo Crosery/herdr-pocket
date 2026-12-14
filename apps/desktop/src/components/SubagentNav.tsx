@@ -146,19 +146,18 @@ export function fmtSubDuration(s: SubSession, now: number): string | null {
   return s.updatedAt ? relTime(s.updatedAt) : null;
 }
 
-export function clampPopoverPos(rect: DOMRect, menuWidth = 386): { top: number; left: number; maxWidth: number } {
-  if (typeof window === "undefined") return { top: rect.bottom + 6, left: rect.left, maxWidth: menuWidth };
-  const vw = window.innerWidth;
-  const vh = window.innerHeight;
-  const width = Math.min(menuWidth, Math.max(264, vw - 16));
-  const left = Math.max(8, Math.min(vw - width - 8, rect.right - width));
-  const estHeight = 390;
-  const top =
-    rect.bottom + 6 + estHeight > vh - 8 && rect.top - estHeight > 12
-      ? Math.max(8, rect.top - 6 - estHeight)
-      : rect.bottom + 6;
-  return { top, left, maxWidth: width };
-}
+import {
+  DEFAULT_POPOVER_MAX_HEIGHT_PX,
+  DEFAULT_POPOVER_WIDTH_PX,
+  SWARM_HIVE_POPOVER_MAX_HEIGHT_PX,
+  clampPopoverPos,
+  type PopoverPos,
+} from "../lib/popoverLayout";
+export {
+  SWARM_HIVE_POPOVER_MAX_HEIGHT_PX,
+  clampPopoverPos,
+  type PopoverPos,
+};
 
 interface SubTreeRowsProps {
   deviceId: string;
@@ -392,7 +391,7 @@ export function SubagentCatalogTrigger({
   compact?: boolean;
 }) {
   const [open, setOpen] = useState(false);
-  const [coords, setCoords] = useState<{ top: number; left: number; maxWidth: number } | null>(null);
+  const [coords, setCoords] = useState<PopoverPos | null>(null);
   const [expanded, setExpanded] = useState<Set<string>>(() => new Set());
   const [childrenMap, setChildrenMap] = useState<Record<string, SubSession[]>>({});
   const [loadingMap, setLoadingMap] = useState<Record<string, boolean>>({});
@@ -504,11 +503,12 @@ export function SubagentCatalogTrigger({
   const openMenu = useCallback(() => {
     const el = triggerRef.current;
     if (!el) return;
-    setCoords(clampPopoverPos(el.getBoundingClientRect()));
+    const prefHeight = isSwarmHive ? SWARM_HIVE_POPOVER_MAX_HEIGHT_PX : DEFAULT_POPOVER_MAX_HEIGHT_PX;
+    setCoords(clampPopoverPos(el.getBoundingClientRect(), DEFAULT_POPOVER_WIDTH_PX, prefHeight));
     setNow(Date.now());
     setOpen(true);
     if (items.length === 0) void fetchRoot();
-  }, [fetchRoot, items.length]);
+  }, [fetchRoot, isSwarmHive, items.length]);
 
   const activeTabId = shellStore.use((s) => s.active);
   const selectedSpace = shellStore.use((s) => s.selectedSpace);
@@ -543,20 +543,23 @@ export function SubagentCatalogTrigger({
     };
     const onScrollOrResize = () => {
       const el = triggerRef.current;
-      if (el) setCoords(clampPopoverPos(el.getBoundingClientRect()));
+      const prefHeight = isSwarmHive ? SWARM_HIVE_POPOVER_MAX_HEIGHT_PX : DEFAULT_POPOVER_MAX_HEIGHT_PX;
+      if (el) setCoords(clampPopoverPos(el.getBoundingClientRect(), DEFAULT_POPOVER_WIDTH_PX, prefHeight));
     };
     window.addEventListener("pocket:close-popovers", onPeerOpen);
     window.addEventListener("pointerdown", onPointerDown, true);
     window.addEventListener("keydown", onKeyDown, true);
     window.addEventListener("resize", onScrollOrResize);
+    window.addEventListener("scroll", onScrollOrResize, true);
     return () => {
       window.removeEventListener("pocket:close-popovers", onPeerOpen);
       window.removeEventListener("pointerdown", onPointerDown, true);
       window.removeEventListener("keydown", onKeyDown, true);
       window.removeEventListener("resize", onScrollOrResize);
+      window.removeEventListener("scroll", onScrollOrResize, true);
       overlayStore.set((p) => ({ open: Math.max(0, p.open - 1) }));
     };
-  }, [closeMenu, open, popId]);
+  }, [closeMenu, isSwarmHive, open, popId]);
 
   if (variant === "count" && totalCount === 0) return null;
 
@@ -653,7 +656,7 @@ export function SubagentCatalogTrigger({
               role="dialog"
               aria-label={hiveOverview.panelTitle}
               className={`sub-pop${isSwarmHive ? " is-swarm-hive" : ""}`}
-              style={{ top: coords.top, left: coords.left, width: coords.maxWidth }}
+              style={{ top: coords.top, left: coords.left, width: coords.maxWidth, maxHeight: coords.maxHeight }}
               onKeyDown={onTreeKeyDown}
             >
               <div className="inst-pop-head">

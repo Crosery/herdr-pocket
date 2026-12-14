@@ -9,6 +9,11 @@ import {
   resolveAssistantAvatarAsset,
   setAssistantAvatarId,
 } from "../src/lib/assistantAvatarStore.ts";
+import {
+  SWARM_HIVE_POPOVER_MAX_HEIGHT_PX,
+  clampPopoverPos,
+  computeAvatarTrayBounds,
+} from "../src/lib/popoverLayout.ts";
 
 const DESKTOP_ROOT = resolve(import.meta.dirname, "..");
 const assistantCallCss = readFileSync(resolve(DESKTOP_ROOT, "src/styles/assistant-call.css"), "utf8");
@@ -145,7 +150,52 @@ test("FEAT-AVATAR-REEL-01: companion big-head portrait catalog has real WebP ass
   assert.match(avatarChooserSrc, /asst-avatar-reel/);
   assert.match(avatarChooserSrc, /--reel-x/);
   assert.match(avatarChooserSrc, /--reel-rot/);
+  assert.match(avatarChooserSrc, /prefers-reduced-motion:\s*reduce/);
   assert.match(assistantCallCss, /@keyframes\s+asst-avatar-roll-out/);
   assert.match(assistantCallCss, /@keyframes\s+asst-reel-tray-in/);
   assert.match(assistantCallCss, /html\[data-app-focused="false"\]\s+\.asst-avatar-reel-item/);
+
+  // Narrow viewport with collapsed 48px sidebar: tray stays strictly within [56, 412]
+  const narrow = computeAvatarTrayBounds(
+    { left: 182, width: 104 },
+    { left: 48, right: 420 },
+    420,
+    444,
+  );
+  assert.equal(narrow.maxWidth, 356);
+  const renderedWidth = Math.min(444, narrow.maxWidth);
+  const finalLeft = 182 + 104 / 2 - renderedWidth / 2 + narrow.shiftX;
+  assert.ok(finalLeft >= 56, `tray left ${finalLeft} must clear 48px sidebar`);
+  assert.ok(finalLeft + renderedWidth <= 412, `tray right ${finalLeft + renderedWidth} must stay inside 420px viewport`);
+});
+
+test("BUG-POPOVER-VIEWPORT-CLAMP-01: Swarm Hive and runtime popovers clamp top and maxHeight inside lower splits and compact viewports", () => {
+  const makeRect = (top: number, bottom: number, right: number): DOMRect =>
+    ({ top, bottom, left: right - 88, right, width: 88, height: bottom - top, x: right - 88, y: top, toJSON: () => ({}) }) as DOMRect;
+
+  // 1) Normal desktop 1280x800 top trigger: full 600px swarm cap fits cleanly
+  const top1280 = clampPopoverPos(makeRect(16, 48, 1240), 432, SWARM_HIVE_POPOVER_MAX_HEIGHT_PX, { width: 1280, height: 800 });
+  assert.equal(top1280.top, 54);
+  assert.equal(top1280.maxHeight, 600);
+  assert.ok(top1280.top + top1280.maxHeight <= 800 - 8);
+
+  // 2) Lower split pane at 1024x768 (trigger bottom=382): must never overflow below 768
+  const split1024 = clampPopoverPos(makeRect(352, 382, 980), 432, SWARM_HIVE_POPOVER_MAX_HEIGHT_PX, { width: 1024, height: 768 });
+  assert.ok(split1024.top >= 8, `top ${split1024.top} must be >= 8`);
+  assert.ok(split1024.top + split1024.maxHeight <= 768 - 8, `bottom ${split1024.top + split1024.maxHeight} must be <= 760`);
+  assert.ok(split1024.maxHeight >= 220, `usable height ${split1024.maxHeight} must allow scrolling mesh + worker list`);
+
+  // 3) Compact 420x640 top trigger (bottom=48): must never overflow 8px past 640
+  const compact420 = clampPopoverPos(makeRect(20, 48, 408), 432, SWARM_HIVE_POPOVER_MAX_HEIGHT_PX, { width: 420, height: 640 });
+  assert.ok(compact420.top >= 8);
+  assert.ok(compact420.top + compact420.maxHeight <= 640 - 8, `compact bottom ${compact420.top + compact420.maxHeight} overflowed 632`);
+  assert.ok(compact420.left >= 8 && compact420.left + compact420.maxWidth <= 420 - 8);
+
+  // 4) Bottom trigger at 420x640: flips above cleanly without offscreen clipping
+  const bottom420 = clampPopoverPos(makeRect(592, 620, 408), 432, SWARM_HIVE_POPOVER_MAX_HEIGHT_PX, { width: 420, height: 640 });
+  assert.ok(bottom420.top >= 8);
+  assert.ok(bottom420.top + bottom420.maxHeight <= 592 - 6);
+
+  // CSS scrollability when clamped tight
+  assert.match(subagentCss, /\.sub-pop\.is-swarm-hive\s*\{[^}]*overflow-y:\s*auto/);
 });
