@@ -118,8 +118,8 @@
   --pip-home-top: 38px;
   --pip-head-inset: clamp(0px, (100% - 22px) / 2, 8px);
   position: absolute;
-  top: 14px;
-  right: auto;
+  top: 10px;
+  right: 12px;
   left: auto;
   z-index: 44;
   box-sizing: border-box;
