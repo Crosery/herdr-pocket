@@ -1,0 +1,21 @@
+[package]
+name = "herdr-pocket-memory-mesh"
+version = "0.1.0"
+edition = "2021"
+license = "AGPL-3.0-only"
+description = "Zero-dependency Rust BM25 + HippoRAG Personalized PageRank + Ebbinghaus associative memory retrieval engine (native & wasm32)."
+publish = false
+
+[lib]
+name = "memory_mesh"
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+# Intentionally zero external dependencies: pure Rust std compiles cleanly to
+# stripped wasm32-unknown-unknown and stays 100% AGPL-3.0-only compatible.
+
+[profile.release]
+opt-level = 3
+lto = true
+codegen-units = 1
+strip = "symbols"
