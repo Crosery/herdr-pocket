@@ -58,7 +58,7 @@ const NAV_GROUPS: Array<{ label: string; items: Item[] }> = [
   {
     label: "基础",
     items: [
-      { id: "look", title: "外观", subtitle: "主题、图标、字号与布局", keys: `主题 浅色 暗色 图标 文件图标 字号 字体 终端 侧边栏 小窗 theme icon font ${lookSettings(["macos", "windows", "linux"].includes(detectPlatform()))}`, icon: Palette },
+      { id: "look", title: "外观", subtitle: "主题、图标、状态样式、字号与布局", keys: `主题 浅色 暗色 图标 文件图标 状态 样式 指示器 皮肤 字号 字体 终端 侧边栏 小窗 theme icon status indicator skin font ${lookSettings(["macos", "windows", "linux"].includes(detectPlatform()))}`, icon: Palette },
       { id: "keyboard", title: "键盘", subtitle: "全局快捷键与操作热键", keys: "快捷键 热键 shortcut keybind", icon: Keyboard },
       { id: "machines", title: "电脑与中继", subtitle: "本机服务、远程桌面、手机配对与空间同步", keys: "主机 设备 扫码 空间同步 迁移 中转 服务器 relay host cli hrp skill 命令行 技能", icon: Server },
       { id: "quotas", title: "订阅与额度", subtitle: "多设备 OAuth 订阅、实时额度、余额与低额度预警", keys: "订阅 额度 用量 余额 预警 配额 quota usage oauth claude codex copilot agy kimi minimax openrouter deepseek gemini", icon: Gauge },
