@@ -33,6 +33,8 @@ import { HcAdapter, type HcTerminal } from "./hc.ts";
 import { IS_WINDOWS, programName } from "./platform.ts";
 import { argvSessionId } from "./sessionhint.ts";
 import { base } from "./util.ts";
+import { boundedMap } from "./boundedMap.ts";
+import { adoptCrashCuts, continueAfterLaunch, normalizeTsMs, type ContinueLaunch, type RestartContinueOptions } from "./restartContinue.ts";
 
 export const RESTORE_STATE_PATH = join(CONFIG_DIR, "agent-restore.json");
 
@@ -51,8 +53,10 @@ const RECENT_RESUME_LOCK_TTL_MS = 45_000;
 const HEARTBEAT_SAVE_MS = 30 * 60 * 1000;
 const SAVE_DEBOUNCE_MS = 4_000;
 const WORKING_SIDECAR_DEBOUNCE_MS = 1_500;
-/** OS shutdown sends SIGTERM to user CLIs up to ~30s before launchd stops hostd; preserve working priority across that teardown skew. */
-const SHUTDOWN_TEARDOWN_WORKING_GRACE_MS = 30_000;
+/** A short coordination wait can straddle shutdown. Keep each observed active session for three minutes. */
+const SHUTDOWN_TEARDOWN_WORKING_GRACE_MS = 180_000;
+/** Without a sidecar only the original short shutdown signal skew is reliable evidence. */
+const LEGACY_SHUTDOWN_SKEW_MS = 30_000;
 const DEFAULT_SETTLE_MS = 2_000;
 const UNIFLO_READY_RETRY_DELAY_MS = 500;
 const WORKING_PRIORITY_STAGGER_MS = 150;
@@ -173,6 +177,8 @@ export interface PersistedAgentEntry {
   createdMs?: number;
   /** Outer terminal PTY PID (`t.pid`), used to distinguish a crash/reboot restart from an in-shell user `/exit`. */
   shellPid?: number;
+  /** A PID inherited from an earlier boot cannot prove a same-shell exit. */
+  shellBootKey?: string;
   keep?: boolean;
   cwd?: string;
   where?: string;
@@ -196,11 +202,14 @@ export interface PersistedAgentEntry {
   lastSeenAt: number;
   /** At-most-once guard per `(bootKey, generation)` so a failing CLI never retries in a loop. */
   lastResumeKey?: string;
+  /** Durable receipt written before any continuation bytes are handed to the terminal. */
+  lastContinueKey?: string;
   /**
    * Shell PID already observed sitting bare after a restart and skipped/abandoned by the user.
    * Prevents a later `hostd` restart from injecting into a shell the user chose to keep using.
    */
   observedBareShellPid?: number;
+  observedBareShellBootKey?: string;
   /**
    * Timestamp when the agent cleanly returned to a bare shell on the SAME `shellPid` (user `/exit`).
    * Persisted immediately so an immediate shutdown before the 15s grace period never resurrects it.
@@ -219,7 +228,7 @@ export interface RestoreStateFile {
   entries: Record<string, PersistedAgentEntry>;
 }
 
-export interface SessionRestorerDeps {
+export interface SessionRestorerDeps extends RestartContinueOptions {
   statePath?: string;
   /** Current host device ID (for constructing canonical `Agent.key` on manual resume). */
   deviceId?: () => string;
@@ -257,7 +266,7 @@ export interface SessionRestorerDeps {
     space?: string;
     spaceName?: string;
     tabName?: string;
-  }) => Promise<{ space: string; tab: string; terminal: string }>;
+  }) => Promise<{ space: string; tab: string; terminal: string; receipt?: HcTerminal }>;
   /** Resolves a subagent session key back to its root main conversation key via Uniflo. */
   rootSessionKey?: (sessionKey: string) => string;
   /** True when Uniflo is currently connected on this host. */
@@ -569,7 +578,7 @@ export function buildFallbackResumeArgv(
 
 /**
  * Prepends Codex's `-c tui.resume_cwd=current` config override on resume so Codex never stalls on an
- * interactive folder-mismatch confirmation prompt when resuming in a moved/current directory (Orca pattern).
+ * interactive folder-mismatch confirmation prompt when resuming in a moved/current directory.
  */
 export function withCodexResumeCwdFlag(argv: string[]): string[] {
   if (argv.length < 2) return argv;
@@ -783,11 +792,6 @@ function parseWhereParts(where?: string): { spaceName?: string; tabName?: string
   };
 }
 
-function normalizeTsMs(ts: number | undefined, fallback: number): number {
-  if (typeof ts !== "number" || !Number.isFinite(ts) || ts <= 0) return fallback;
-  return ts < 1e12 ? ts * 1000 : ts;
-}
-
 function stringArraysEqual(a?: readonly string[], b?: readonly string[]): boolean {
   if (a === b) return true;
   if (!a || !b || a.length !== b.length) return false;
@@ -889,11 +893,11 @@ export class AgentSessionRestorer {
   private saveTimer: NodeJS.Timeout | null = null;
   private workingSidecarTimer: NodeJS.Timeout | null = null;
   private lastWorkingSidecarSig = "";
-  /** Most recent non-empty working snapshot so an OS shutdown SIGTERM cascade cannot erase pre-reboot working priority. */
-  private lastNonEmptyWorking: { capturedAt: number; working: Record<string, number> } | null = null;
+  private readonly recoveryStop = new AbortController();
+  private crashCutsProbed = false;
   /** Immutable pre-reboot working addresses captured at startup before early `observe()` ticks can demote them. */
   private bootWorkingAddrs = new Set<string>();
-  /** Orca single-flight coalescing map so concurrent clicks/sends await one launch and receive its `existingAgent`. */
+  /** Concurrent clicks and sends share one launch and receive its existing agent. */
   private inFlightManualResumes = new Map<string, Promise<RestoreResumeResult>>();
   private recoveryTimer: NodeJS.Timeout | null = null;
   private sameShellTimer: NodeJS.Timeout | null = null;
@@ -942,7 +946,17 @@ export class AgentSessionRestorer {
         entries: { ...loaded.entries },
       };
       this.pruneStale(now);
+      const rebooted = this.hasRebooted();
+      const boot = this.bootKey();
       for (const [addr, entry] of Object.entries(this.state.entries)) {
+        if (rebooted && entry.shellPid) entry.shellBootKey ??= loaded.bootId ?? String(loaded.bootBucket);
+        // Migrate old PID-only records while the original file's boot is still known.
+        if (entry.observedBareShellPid !== undefined) {
+          if (entry.observedBareShellBootKey ? entry.observedBareShellBootKey !== boot : rebooted) {
+            delete entry.observedBareShellPid;
+            delete entry.observedBareShellBootKey;
+          } else entry.observedBareShellBootKey = boot;
+        }
         if (entry.lastStatus === "working" && entry.exitedToShellAt == null) {
           this.bootWorkingAddrs.add(addr);
         }
@@ -1073,17 +1087,6 @@ export class AgentSessionRestorer {
     }
   }
 
-  private computeWorkingSidecarSig(): string {
-    const pairs: Array<[string, number]> = [];
-    for (const [addr, e] of Object.entries(this.state.entries)) {
-      if (e.lastStatus === "working" && e.exitedToShellAt == null) {
-        pairs.push([addr, e.lastWorkingAt ?? e.lastSeenAt ?? 0]);
-      }
-    }
-    pairs.sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0));
-    return JSON.stringify(pairs.map(([a]) => a));
-  }
-
   private readWorkingSidecar(): {
     updatedAt: number;
     working: Record<string, number>;
@@ -1133,36 +1136,24 @@ export class AgentSessionRestorer {
     }
   }
 
-  private flushWorkingSidecar(force = false, opts?: { shuttingDown?: boolean }): void {
+  private flushWorkingSidecar(force = false): void {
     if (this.workingSidecarTimer) {
       clearTimeout(this.workingSidecarTimer);
       this.workingSidecarTimer = null;
     }
     const now = this.now();
-    const sig = this.computeWorkingSidecarSig();
-    if (!force && sig === this.lastWorkingSidecarSig) return;
     const working: Record<string, number> = {};
+    const recent: Record<string, number> = {};
     for (const [addr, e] of Object.entries(this.state.entries)) {
-      if (e.lastStatus === "working" && e.exitedToShellAt == null) {
-        working[addr] = e.lastWorkingAt ?? e.lastSeenAt ?? now;
+      if (e.exitedToShellAt != null) continue;
+      if (e.lastStatus === "working") working[addr] = e.lastWorkingAt ?? e.lastSeenAt ?? now;
+      else if (e.lastWorkingAt && now >= e.lastWorkingAt && now - e.lastWorkingAt <= SHUTDOWN_TEARDOWN_WORKING_GRACE_MS) {
+        recent[addr] = e.lastWorkingAt;
       }
     }
-    if (Object.keys(working).length > 0) {
-      this.lastNonEmptyWorking = { capturedAt: now, working: { ...working } };
-    } else if (
-      opts?.shuttingDown &&
-      this.lastNonEmptyWorking &&
-      now - this.lastNonEmptyWorking.capturedAt <= SHUTDOWN_TEARDOWN_WORKING_GRACE_MS
-    ) {
-      // OS shutdown SIGTERM hits child CLIs seconds before launchd stops hostd:
-      // never overwrite the pre-shutdown working set with `{}` during teardown.
-      for (const [addr, ts] of Object.entries(this.lastNonEmptyWorking.working)) {
-        const entry = this.state.entries[addr];
-        if (entry && entry.exitedToShellAt == null) {
-          working[addr] = ts;
-        }
-      }
-    }
+    // Debounce membership changes, but retain the individual time of each working -> idle edge.
+    const sig = JSON.stringify([Object.keys(working).sort(), recent]);
+    if (!force && sig === this.lastWorkingSidecarSig) return;
     try {
       writeAtomicFileSync(
         this.workingSidecarPath(),
@@ -1170,7 +1161,7 @@ export class AgentSessionRestorer {
           version: 1,
           updatedAt: now,
           working,
-          ...(this.lastNonEmptyWorking ? { recentWorking: this.lastNonEmptyWorking } : {}),
+          recentWorking: { capturedAt: now, working: recent },
         })}\n`,
       );
       this.lastWorkingSidecarSig = sig;
@@ -1238,36 +1229,24 @@ export class AgentSessionRestorer {
     })();
     if (!loaded) return null;
     const sidecar = this.readWorkingSidecar();
-    if (sidecar && sidecar.updatedAt >= (loaded.updatedAt || 0)) {
-      const effectiveWorking =
-        Object.keys(sidecar.working).length > 0
-          ? sidecar.working
-          : sidecar.recentWorking &&
-              sidecar.updatedAt - sidecar.recentWorking.capturedAt <= SHUTDOWN_TEARDOWN_WORKING_GRACE_MS
-            ? sidecar.recentWorking.working
-            : {};
-      for (const [addr, entry] of Object.entries(loaded.entries)) {
-        const workAt = effectiveWorking[addr];
-        if (workAt !== undefined && entry.exitedToShellAt == null) {
-          entry.lastStatus = "working";
-          entry.lastWorkingAt = Math.max(entry.lastWorkingAt ?? 0, workAt);
-        } else if (entry.lastStatus === "working") {
-          entry.lastStatus = "idle";
-        }
-      }
-    } else if (loaded.updatedAt > 0) {
-      // No newer sidecar: if an entry was actively `working` within the OS shutdown teardown window right
-      // before `loaded.updatedAt` (e.g. CLI died seconds before hostd flushed), preserve its working tier.
-      for (const entry of Object.values(loaded.entries)) {
-        if (
-          entry.exitedToShellAt == null &&
-          entry.lastStatus !== "working" &&
-          typeof entry.lastWorkingAt === "number" &&
-          loaded.updatedAt >= entry.lastWorkingAt &&
-          loaded.updatedAt - entry.lastWorkingAt <= SHUTDOWN_TEARDOWN_WORKING_GRACE_MS
-        ) {
-          entry.lastStatus = "working";
-        }
+    const newest = sidecar && sidecar.updatedAt >= loaded.updatedAt;
+    const now = this.now();
+    for (const [addr, entry] of Object.entries(loaded.entries)) {
+      if (entry.exitedToShellAt != null) continue;
+      // A later structural save need not change activity. Require the exact same edge in both
+      // files before trusting an older sidecar, since an address can be reused.
+      const recent = sidecar?.recentWorking?.working[addr];
+      const correlated = recent !== undefined && (newest || recent === entry.lastWorkingAt) &&
+        now >= recent && now - recent <= SHUTDOWN_TEARDOWN_WORKING_GRACE_MS;
+      const workAt = (newest ? sidecar.working[addr] : undefined) ?? (correlated ? recent : undefined);
+      if (workAt !== undefined) {
+        entry.lastStatus = "working";
+        entry.lastWorkingAt = Math.max(entry.lastWorkingAt ?? 0, workAt);
+      } else if (newest) {
+        if (entry.lastStatus === "working") entry.lastStatus = "idle";
+      } else if (loaded.updatedAt > 0 && typeof entry.lastWorkingAt === "number" &&
+        loaded.updatedAt >= entry.lastWorkingAt && loaded.updatedAt - entry.lastWorkingAt <= LEGACY_SHUTDOWN_SKEW_MS) {
+        entry.lastStatus = "working";
       }
     }
     return loaded;
@@ -1313,6 +1292,7 @@ export class AgentSessionRestorer {
           addr,
           e.createdMs ?? 0,
           e.shellPid ?? 0,
+          e.shellBootKey ?? "",
           e.keep ? 1 : 0,
           e.cwd ?? "",
           e.where ?? "",
@@ -1325,7 +1305,9 @@ export class AgentSessionRestorer {
           e.safeFlags ?? [],
           e.cachedResumeArgv ?? [],
           e.lastResumeKey ?? "",
+          e.lastContinueKey ?? "",
           e.observedBareShellPid ?? 0,
+          e.observedBareShellBootKey ?? "",
           e.exitedToShellAt ? 1 : 0,
           e.exitedShellPid ?? 0,
         ]),
@@ -1415,7 +1397,7 @@ export class AgentSessionRestorer {
     }
   }
 
-  flushSave(force = false, opts?: { skipBackup?: boolean }): void {
+  flushSave(force = false, opts?: { skipBackup?: boolean }): boolean {
     if (this.saveTimer) {
       clearTimeout(this.saveTimer);
       this.saveTimer = null;
@@ -1423,8 +1405,8 @@ export class AgentSessionRestorer {
     const now = this.now();
     const pruned = this.pruneStale(now);
     const sig = this.computeEntriesSig();
-    if (!force && !this.dirty && !pruned && sig === this.lastSavedSig) return;
-    if (!force && !this.dirty && Object.keys(this.state.entries).length === 0 && !existsSync(this.statePath)) return;
+    if (!force && !this.dirty && !pruned && sig === this.lastSavedSig) return true;
+    if (!force && !this.dirty && Object.keys(this.state.entries).length === 0 && !existsSync(this.statePath)) return true;
     const curBootId = this.bootId();
     this.state.bootBucket = this.bootBucket();
     if (curBootId) this.state.bootId = curBootId;
@@ -1444,12 +1426,14 @@ export class AgentSessionRestorer {
       this.saveFailureBackoffMs = 0;
       this.nextSaveRetryAt = 0;
       this.dirty = false;
+      return true;
     } catch (err) {
       // Never crash hostd on ENOSPC or transient filesystem error; back off retries to avoid busy log/write spam.
       this.lastDiskWriteAt = now;
       this.saveFailureBackoffMs = Math.min(this.saveFailureBackoffMs ? this.saveFailureBackoffMs * 2 : 15_000, 5 * 60_000);
       this.nextSaveRetryAt = now + this.saveFailureBackoffMs;
       this.deps.log("warn", `agent-restore save failed: ${(err as Error).message}`);
+      return false;
     }
   }
 
@@ -1503,7 +1487,8 @@ export class AgentSessionRestorer {
         const prev = this.state.entries[addr];
         if (!prev) continue;
         const sameCreated = !prev.createdMs || !t.created_ms || prev.createdMs === t.created_ms;
-        if (typeof t.pid === "number" && typeof prev.shellPid === "number" && t.pid === prev.shellPid && sameCreated) {
+        const sameBoot = !prev.shellBootKey || prev.shellBootKey === curBootKey;
+        if (typeof t.pid === "number" && t.pid === prev.shellPid && sameCreated && sameBoot) {
           // Same outer shell PID returned to a bare shell => user intentionally ran `/exit`.
           this.bareNewShellSince.delete(addr);
           const firstAt = this.sameShellSince.get(addr) ?? now;
@@ -1526,7 +1511,7 @@ export class AgentSessionRestorer {
         } else if (
           typeof t.pid === "number" &&
           typeof prev.shellPid === "number" &&
-          t.pid !== prev.shellPid &&
+          (t.pid !== prev.shellPid || !sameBoot) &&
           sameCreated &&
           !prev.exitedToShellAt
         ) {
@@ -1547,6 +1532,7 @@ export class AgentSessionRestorer {
             } else if (!this.recoveryInFlight && !this.recoveryTimer && now - tracker.since >= retireMs) {
               // User left or kept using this revived shell past the recovery window: retire it from auto-resume.
               prev.observedBareShellPid = t.pid;
+              prev.observedBareShellBootKey = curBootKey;
               this.bareNewShellSince.delete(addr);
               structuralChanged = true;
             }
@@ -1568,11 +1554,12 @@ export class AgentSessionRestorer {
           prevRevived &&
           typeof t.pid === "number" &&
           typeof prevRevived.shellPid === "number" &&
-          t.pid !== prevRevived.shellPid &&
+          (t.pid !== prevRevived.shellPid || (prevRevived.shellBootKey && prevRevived.shellBootKey !== curBootKey)) &&
           (!prevRevived.createdMs || !t.created_ms || prevRevived.createdMs === t.created_ms) &&
           prevRevived.observedBareShellPid !== t.pid
         ) {
           prevRevived.observedBareShellPid = t.pid;
+          prevRevived.observedBareShellBootKey = curBootKey;
           structuralChanged = true;
         }
         continue;
@@ -1619,7 +1606,14 @@ export class AgentSessionRestorer {
       const lastResumeKey = keepPreviousSession ? prev?.lastResumeKey : undefined;
       const prevWasWorking = prev?.lastStatus === "working";
       const nextIsWorking = agent.status === "working";
-      const lastWorkingAt = nextIsWorking ? now : sameTerminal ? prev?.lastWorkingAt : undefined;
+      // A key-only record may gain its explicit ID when the resumed foreground first appears.
+      const oldIdentity = prev && canonicalSessionIdentity(prev.harness, prev.sessionKey, prev.sessionId);
+      const sameSession = keepPreviousSession && prev && canonicalHarnessName(prev.harness) === canonicalHarness &&
+        (oldIdentity ? oldIdentity === canonicalSessionIdentity(agent.harness, sessionKey, sessionId)
+          : prev.sessionKey === sessionKey && prev.sessionId === sessionId);
+      if (!sameSession) this.bootWorkingAddrs.delete(addr);
+      // A completed turn (unlike a temporary idle) closes this activity interval.
+      const lastWorkingAt = nextIsWorking ? now : sameSession && agent.status !== "done" ? prev?.lastWorkingAt : undefined;
 
       // When `herdr-core` itself restarts a previously non-working background agent across a reboot
       // (shellPid changed, live agent already running, previous state was NOT working), mark it quiet
@@ -1645,13 +1639,14 @@ export class AgentSessionRestorer {
         }
       }
 
-      if (prevWasWorking !== nextIsWorking) {
+      if (prevWasWorking !== nextIsWorking || (prev?.lastWorkingAt !== undefined && lastWorkingAt === undefined)) {
         workingSetChanged = true;
       }
       if (
         !prev ||
         prev.createdMs !== createdMs ||
         prev.shellPid !== shellPid ||
+        prev.shellBootKey !== undefined ||
         prev.keep !== keep ||
         prev.cwd !== cwd ||
         prev.where !== where ||
@@ -1691,6 +1686,7 @@ export class AgentSessionRestorer {
         ...(cachedResumeArgv ? { cachedResumeArgv } : {}),
         lastSeenAt: now,
         ...(lastResumeKey ? { lastResumeKey } : {}),
+        ...(sameSession && prev?.lastContinueKey ? { lastContinueKey: prev.lastContinueKey } : {}),
       };
 
       if (sessionKey && !cachedResumeArgv && !this.resumePrefetched.has(sessionKey)) {
@@ -1744,18 +1740,7 @@ export class AgentSessionRestorer {
       this.scheduleRecovery();
     }
 
-    // Track the most recent non-empty working snapshot in memory so sudden OS shutdown teardown
-    // (where CLIs receive SIGTERM before launchd stops hostd) never loses pre-reboot working priority.
-    const currentWorkingMap: Record<string, number> = {};
-    for (const [addr, e] of Object.entries(this.state.entries)) {
-      if (e.lastStatus === "working" && e.exitedToShellAt == null) {
-        currentWorkingMap[addr] = e.lastWorkingAt ?? e.lastSeenAt ?? now;
-      }
-    }
-    if (Object.keys(currentWorkingMap).length > 0) {
-      this.lastNonEmptyWorking = { capturedAt: now, working: currentWorkingMap };
-    }
-    if (workingSetChanged) {
+    if (workingSetChanged || fastExitPersist) {
       this.scheduleWorkingSidecarSave();
     }
     if (structuralChanged) {
@@ -2142,8 +2127,8 @@ export class AgentSessionRestorer {
       if (liveT && (!liveT.state || liveT.state === "live")) {
         if (!isActualBareShell(liveT, liveAgent)) continue;
         if (entry.createdMs && liveT.created_ms && entry.createdMs !== liveT.created_ms) continue;
-        // Same outer shell PID still alive => never died in a crash/reboot.
-        if (typeof entry.shellPid === "number" && typeof liveT.pid === "number" && liveT.pid === entry.shellPid) {
+        // PID equality only means the shell survived within one boot.
+        if (typeof liveT.pid === "number" && liveT.pid === entry.shellPid && (!entry.shellBootKey || entry.shellBootKey === this.bootKey())) {
           continue;
         }
         const pidChanged =
@@ -2347,7 +2332,7 @@ export class AgentSessionRestorer {
     replaceTarget?: boolean;
     all?: boolean;
   }): Promise<RestoreResumeResult> {
-    // Orca single-flight coalescing: concurrent clicks/sends on the same sleeping session share one launch
+    // Concurrent clicks/sends on the same sleeping session share one launch
     // and every follower receives `existingAgent` once the leader resolves (preserving `resumed: 1, skipped: N-1`).
     const coalesceKey = !opts.all
       ? opts.id?.trim() ||
@@ -2620,6 +2605,7 @@ export class AgentSessionRestorer {
               const liveTermForEntry = freshTerms.get(entry.address);
               entry.lastResumeKey = `${curBootKey}:${liveTermForEntry?.pid ?? "manual"}`;
               delete entry.observedBareShellPid;
+              delete entry.observedBareShellBootKey;
               delete entry.exitedToShellAt;
               delete entry.exitedShellPid;
               entry.lastSeenAt = this.now();
@@ -2670,6 +2656,7 @@ export class AgentSessionRestorer {
             lastResumeKey: `${curBootKey}:manual`,
           };
           delete nextEntry.observedBareShellPid;
+          delete nextEntry.observedBareShellBootKey;
           delete nextEntry.exitedToShellAt;
           delete nextEntry.exitedShellPid;
           this.state.entries[spawned.terminal] = nextEntry;
@@ -2782,8 +2769,87 @@ export class AgentSessionRestorer {
     return dismissed;
   }
 
+  private recoveryEnabled(): boolean {
+    return !this.stopped && this.deps.writable?.() !== false && this.deps.autoResumeEnabled?.() !== false;
+  }
+
+  private async discoverInterruptedSessions(): Promise<void> {
+    if (this.crashCutsProbed || !this.previousStateSavedAt || this.deps.unifloReady?.() === false) return;
+    this.crashCutsProbed = true;
+    const tracked = new Map<string, string>();
+    for (const entry of sortEntriesForRecovery(Object.values(this.state.entries))) {
+      if (!entry.sessionKey || entry.exitedToShellAt != null) continue;
+      if (this.canonicalSessionKey(entry.sessionKey) !== entry.sessionKey) continue;
+      const terminal = this.deps.getTerminals().get(entry.address);
+      if (terminal && terminal.state !== "finished" && !isActualBareShell(terminal)) continue;
+      tracked.set(entry.address, entry.sessionKey);
+    }
+    const { found, exited } = await adoptCrashCuts(this.deps, new Set(tracked.values()), this.now(), this.recoveryStop.signal, MAX_PERSISTED_ENTRIES);
+    if (!this.recoveryEnabled()) return;
+    let adopted = 0;
+    let retired = false;
+    for (const [address, key] of tracked) {
+      const live = this.state.entries[address];
+      if (live?.sessionKey !== key || live.exitedToShellAt != null) continue;
+      const terminal = this.deps.getTerminals().get(address);
+      if (terminal && terminal.state !== "finished" && !isActualBareShell(terminal)) continue;
+      if (exited.has(key)) {
+        live.exitedToShellAt = this.now();
+        this.bootWorkingAddrs.delete(address);
+        retired = true;
+      } else if (found.has(key) && !this.bootWorkingAddrs.has(address)) {
+        this.bootWorkingAddrs.add(address);
+        adopted++;
+      }
+    }
+    if (retired) this.flushSave(true);
+    if (adopted) this.deps.log("info", "crash cuts adopted", { adopted });
+  }
+
+  private continuation(
+    entry: PersistedAgentEntry, address: string, boot: string, initial?: HcTerminal, turn = 0,
+  ): ContinueLaunch | undefined {
+    if (!this.deps.sendContinuePrompt || this.deps.autoContinueEnabled?.() === false) return;
+    const harness = canonicalHarnessName(entry.harness);
+    const sessionId = sessionIdFromKey(entry.sessionKey) ?? entry.sessionId;
+    if (!sessionId || !SAFE_SESSION_ID_RE.test(sessionId)) {
+      this.deps.log("info", "continueWithheld", { address, reason: "unknown_session" });
+      return;
+    }
+    const identity = `${harness}:${sessionId}`;
+    const active = () => {
+      const current = this.state.entries[address];
+      return this.recoveryEnabled() && this.deps.autoContinueEnabled?.() !== false &&
+        !!current && current.exitedToShellAt == null && current.sessionClearedAt === entry.sessionClearedAt &&
+        canonicalSessionIdentity(current.harness, current.sessionKey, current.sessionId) === identity;
+    };
+    return {
+      address, harness, initial, turn, active, pendingInput: hasPendingShellInput,
+      matchesSession: (term, agent) => {
+        if (agent?.sessionClearedAt != null && agent.sessionClearedAt !== entry.sessionClearedAt) return false;
+        const argvId = extractSessionIdFromArgv(term.foreground?.argv);
+        if (argvId && argvId !== sessionId) return false;
+        if (agent?.sessionKey) return canonicalSessionIdentity(harness, agent.sessionKey) === identity;
+        // The foreground may appear before the session index has attached to it.
+        return argvId ? true : undefined;
+      },
+      claim: pid => {
+        const current = this.state.entries[address];
+        if (!current || !active()) return "persistence_failed";
+        const key = `${boot}:${pid}:${sessionId}`;
+        if (current.lastContinueKey === key) return "already_sent";
+        const previous = current.lastContinueKey;
+        current.lastContinueKey = key;
+        if (!this.flushSave(true) || this.state.entries[address] !== current) {
+          current.lastContinueKey = previous;
+          return "persistence_failed";
+        }
+      },
+    };
+  }
+
   /**
-   * Executes one bounded, sequential auto-recovery pass on startup / reboot / hc-restart:
+   * Executes one bounded auto-recovery pass on startup / reboot / hc-restart:
    * - Ensures local Uniflo daemon is up first (when configured) so resumed agents bind immediately.
    * - Mode A: Revived `keep: true` bare shells whose outer `shellPid` changed across crash/reboot
    *   (capped by recency, `observedBareShellPid`, `exitedToShellAt`, pending input, and prompt history).
@@ -2792,10 +2858,7 @@ export class AgentSessionRestorer {
    * - Uses load-aware adaptive pacing so multi-session boot restores never stampede CPU/RAM.
    */
   async runRecoveryPass(): Promise<{ resumedInPlace: number; respawned: number; skipped: number }> {
-    if (this.stopped || this.recoveryInFlight) return { resumedInPlace: 0, respawned: 0, skipped: 0 };
-    if (this.deps.autoResumeEnabled && !this.deps.autoResumeEnabled()) {
-      return { resumedInPlace: 0, respawned: 0, skipped: 0 };
-    }
+    if (!this.recoveryEnabled() || this.recoveryInFlight) return { resumedInPlace: 0, respawned: 0, skipped: 0 };
     if (this.recoveryTimer) {
       clearTimeout(this.recoveryTimer);
       this.recoveryTimer = null;
@@ -2825,6 +2888,8 @@ export class AgentSessionRestorer {
 
       await this.deps.refreshLiveTerminals().catch(() => {});
       let lastLiveRefreshAt = Date.now();
+      await this.discoverInterruptedSessions();
+      if (!this.recoveryEnabled()) return { resumedInPlace, respawned, skipped };
       const installed = await this.deps.installedLaunchers().catch(() => [] as string[]);
       if (installed.length === 0 || this.stopped) return { resumedInPlace, respawned, skipped };
 
@@ -2859,6 +2924,7 @@ export class AgentSessionRestorer {
       const baseStaggerMs = this.deps.staggerMs ?? DEFAULT_STAGGER_MS;
       const maxResumes = Math.max(1, this.deps.maxResumesPerBoot ?? MAX_RESUMES_PER_BOOT);
       const maxModeAAgeMs = rebooted ? REBOOT_AUTO_RESUME_MAX_AGE_MS : NON_REBOOT_AUTO_RESUME_MAX_AGE_MS;
+      const continuations: ContinueLaunch[] = [];
 
       let allTermsByAddr: Map<string, HcTerminal> | null = null;
       const snapshotEntries = sortEntriesForRecovery(
@@ -2897,6 +2963,7 @@ export class AgentSessionRestorer {
             entry: PersistedAgentEntry;
             tier: RecoveryTier;
             genKey: string;
+            initial: HcTerminal;
             lockKeys: string[];
             rootKey?: string;
             entryCanonId?: string;
@@ -2947,13 +3014,13 @@ export class AgentSessionRestorer {
           const liveAgent = liveByLocal.get(entry.address);
           if (!isActualBareShell(liveT, liveAgent)) return null;
           if (entry.createdMs && liveT.created_ms && entry.createdMs !== liveT.created_ms) return null;
-          if (typeof entry.shellPid === "number" && typeof liveT.pid === "number" && liveT.pid === entry.shellPid) {
+          if (typeof liveT.pid === "number" && liveT.pid === entry.shellPid && (!entry.shellBootKey || entry.shellBootKey === curBootKey)) {
             return null;
           }
           const pidChanged =
             typeof entry.shellPid === "number" && typeof liveT.pid === "number" && liveT.pid !== entry.shellPid;
           if (!pidChanged && !rebooted) return null;
-          if (typeof liveT.pid === "number" && entry.observedBareShellPid === liveT.pid) {
+          if (typeof liveT.pid === "number" && entry.observedBareShellPid === liveT.pid && entry.observedBareShellBootKey === curBootKey) {
             recordSkip("observedBare");
             return null;
           }
@@ -2965,6 +3032,7 @@ export class AgentSessionRestorer {
           if (!isFreshLiveTransition && now - entry.lastSeenAt > maxModeAAgeMs) {
             if (typeof liveT.pid === "number") {
               entry.observedBareShellPid = liveT.pid;
+              entry.observedBareShellBootKey = curBootKey;
               this.dirty = true;
               stateMutatedInPass = true;
             }
@@ -3015,11 +3083,17 @@ export class AgentSessionRestorer {
               recordSkip("alreadyLive");
               return null;
             }
+            if (freshT.pid !== liveT.pid || freshT.created_ms !== liveT.created_ms) {
+              recordSkip("replaced");
+              return null;
+            }
+            const initial = { ...freshT };
             const screenTail = await this.deps.snapshotTerminalTail(entry.address, 10).catch(() => "");
             const verifyMs = Date.now() - tVerify0;
             if (hasPendingShellInput(screenTail) || hasPriorShellPrompts(screenTail)) {
               if (typeof freshT.pid === "number") {
                 entry.observedBareShellPid = freshT.pid;
+                entry.observedBareShellBootKey = curBootKey;
                 this.dirty = true;
                 stateMutatedInPass = true;
               }
@@ -3035,7 +3109,7 @@ export class AgentSessionRestorer {
               HcAdapter.harness(freshT).toLowerCase(),
             );
             keepLock = true;
-            return { kind: "modeA", entry, tier, genKey, lockKeys, rootKey, entryCanonId, cmd, resolveMs, verifyMs };
+            return { kind: "modeA", entry, tier, genKey, initial, lockKeys, rootKey, entryCanonId, cmd, resolveMs, verifyMs };
           } finally {
             if (!keepLock) this.releaseResumeLock(lockKeys, false);
           }
@@ -3118,7 +3192,8 @@ export class AgentSessionRestorer {
         if (entries.some((e) => !liveTerms.get(e.address))) {
           await ensureAllTermsByAddr();
         }
-        for (let i = 0; i < entries.length && !this.stopped; ) {
+        for (let i = 0; i < entries.length && this.recoveryEnabled(); ) {
+          if (tier === "background" && this.deps.autoResumeMode?.() === "working_only") break;
           const remainingBudget = maxResumes - (resumedInPlace + respawned);
           if (remainingBudget <= 0) {
             for (let j = i; j < entries.length; j += 1) recordSkip("capReached");
@@ -3129,7 +3204,20 @@ export class AgentSessionRestorer {
           i += batchSize;
 
           const preparedRaw = await Promise.all(slice.map((e) => prepareOne(e, tier)));
-          const prepared = preparedRaw.filter((x): x is PreparedLaunch => x !== null);
+          const prepared = preparedRaw.filter((x): x is PreparedLaunch => {
+            if (!x) return false;
+            const current = this.deps.getTerminals().get(x.entry.address);
+            if (!this.recoveryEnabled() || this.state.entries[x.entry.address] !== x.entry || x.entry.exitedToShellAt != null ||
+              (tier === "background" && this.deps.autoResumeMode?.() === "working_only") ||
+              (x.kind === "modeA" && (!current || current.pid !== x.initial.pid ||
+                current.created_ms !== x.initial.created_ms || current.state === "finished" ||
+                !isActualBareShell(current, liveByLocal.get(x.entry.address))))) {
+              this.releaseResumeLock(x.lockKeys, false);
+              recordSkip("changed");
+              return false;
+            }
+            return true;
+          });
           if (prepared.length === 0) {
             if (stateMutatedInPass) this.flushSave(false, { skipBackup: true });
             continue;
@@ -3140,6 +3228,7 @@ export class AgentSessionRestorer {
             if (item.kind === "modeA") {
               item.entry.lastResumeKey = item.genKey;
               delete item.entry.observedBareShellPid;
+              delete item.entry.observedBareShellBootKey;
             } else {
               item.entry.lastResumeKey = item.respawnKey;
             }
@@ -3162,8 +3251,11 @@ export class AgentSessionRestorer {
                   const sendMs = Date.now() - tSend0;
                   launched = true;
                   resumedInPlace += 1;
-                  if (item.tier === "working") resumedWorking += 1;
-                  else {
+                  if (item.tier === "working") {
+                    resumedWorking += 1;
+                    const job = this.continuation(item.entry, item.entry.address, curBootKey, item.initial, item.initial.turn);
+                    if (job) continuations.push(job);
+                  } else {
                     resumedBackground += 1;
                     this.deps.onQuietSessionRestored?.({
                       address: item.entry.address,
@@ -3205,8 +3297,12 @@ export class AgentSessionRestorer {
                   };
                   waveRespawnMutated = true;
                   respawned += 1;
-                  if (item.tier === "working") resumedWorking += 1;
-                  else {
+                  if (item.tier === "working") {
+                    resumedWorking += 1;
+                    const initial = spawned.receipt ?? this.deps.getTerminals().get(spawned.terminal);
+                    const job = this.continuation(item.entry, spawned.terminal, curBootKey, initial && { ...initial });
+                    if (job) continuations.push(job);
+                  } else {
                     resumedBackground += 1;
                     this.deps.onQuietSessionRestored?.({
                       address: spawned.terminal,
@@ -3268,8 +3364,12 @@ export class AgentSessionRestorer {
         this.deps.onRecoveryCompleted?.({ resumedInPlace, respawned, skipped });
       }
 
+      // Readiness must never serialize launches or stall quiet recovery behind a slow foreground.
+      const continuing = boundedMap(continuations, WORKING_WAVE_CONCURRENCY,
+        launch => continueAfterLaunch(this.deps, launch, this.recoveryStop.signal));
+
       // Phase 2: Background / non-working sessions.
-      // In `working_only` (Orca sleeping mode), leave them sleeping at zero RAM/CPU for 1-click instant resume.
+      // In `working_only`, leave idle sessions asleep for on-demand resume.
       // In `working_first`, recover them gently in bounded pairs with quiet popup suppression.
       if (mode === "working_only") {
         for (let j = 0; j < backgroundEntries.length; j += 1) {
@@ -3278,6 +3378,7 @@ export class AgentSessionRestorer {
       } else if (backgroundEntries.length > 0 && !this.stopped) {
         await executeWave(backgroundEntries, "background", backgroundConcurrency);
       }
+      await continuing;
 
       if (prunedCleanExits) {
         this.scheduleSave();
@@ -3327,6 +3428,7 @@ export class AgentSessionRestorer {
 
   stop(): void {
     this.stopped = true;
+    this.recoveryStop.abort();
     if (this.recoveryTimer) {
       clearTimeout(this.recoveryTimer);
       this.recoveryTimer = null;
@@ -3339,9 +3441,8 @@ export class AgentSessionRestorer {
       clearTimeout(this.workingSidecarTimer);
       this.workingSidecarTimer = null;
     }
-    if (Object.keys(this.state.entries).length > 0) {
-      this.flushWorkingSidecar(true, { shuttingDown: true });
-    }
-    this.flushSave(Object.keys(this.state.entries).length > 0);
+    const hasEntries = Object.keys(this.state.entries).length > 0;
+    this.flushSave(hasEntries);
+    if (hasEntries) this.flushWorkingSidecar(true);
   }
 }
