@@ -57,6 +57,7 @@ import { pluginStore } from "../lib/extensions";
 import { AiBrowserFloatingPiP } from "./AiBrowserFloatingPiP";
 import {
   AssistantAutomationSpace,
+  AssistantPresets,
   AssistantConnectorSpace,
   assistantStageFit,
   assistantWorkspaceLayout,
@@ -69,9 +70,8 @@ import {
   type AssistantSpaceId,
 } from "./AssistantInlineWorkspace";
 import { liveStore, settingsStore } from "../lib/store";
-import { assistantAvatarStore, resolveCompanionCharacter, resolveCompanionMoodAsset } from "../lib/assistantAvatarStore";
-import { assetUrl } from "../lib/bridge";
-import { clearAgentDriverThread } from "../lib/assistantDriver";
+import type { AssistantTab } from "../views/settings/AssistantSettings";
+import { assistantDriverStore, clearAgentDriverThread } from "../lib/assistantDriver";
 import { dismissVoiceMessage, hangupVoiceCall, startVoiceCall, voiceCallStore } from "../lib/voiceCall";
 
 import { importUpstreamItemToBoard, taskBoardStore } from "../lib/taskBoardStore";
@@ -107,9 +107,9 @@ const EXTERNAL_SOURCE_KINDS: ReadonlyArray<{
 }> = [
   { kind: "github", label: "GitHub", desc: "Issues / Releases 仓库动态", icon: GitBranch },
   { kind: "rss", label: "RSS / Atom", desc: "订阅源与变更日志", icon: Rss },
-  { kind: "qq", label: "QQ", desc: "机器人 / 群消息桥接", icon: MessageSquare },
-  { kind: "webhook", label: "Webhook", desc: "外部系统入站推送", icon: Webhook },
-  { kind: "custom", label: "自定义", desc: "自建事件源 / 接口", icon: Radio },
+  { kind: "qq", label: "QQ", desc: "接收群消息", icon: MessageSquare },
+  { kind: "webhook", label: "Webhook", desc: "接收外部通知", icon: Webhook },
+  { kind: "custom", label: "自定义", desc: "接收自定义消息", icon: Radio },
 ];
 
 interface AssistantToolSpec {
@@ -143,12 +143,18 @@ function useFleet() {
 }
 
 const DRAWER_TITLES = {
-  automation: "活动与定时", config: "自定义", memories: "记忆网", connectors: "连接器", onboarding: "引导与预设",
+  abilities: "能力", automation: "日程与提醒", config: "助理设置", memories: "记忆", connectors: "消息与订阅", onboarding: "初次见面",
 };
 type DrawerId = keyof typeof DRAWER_TITLES;
 type SelectSpace = (space: AssistantSpaceId) => void;
 
-const AssistantHeader = memo(function AssistantHeader({
+const ASSISTANT_SECTIONS = [
+  { id: "chat", label: "对话", testId: "assistant-chat-btn" },
+  { id: "memories", label: "记忆", testId: "assistant-memories-btn" },
+  { id: "abilities", label: "能力", testId: "assistant-abilities-btn" },
+] as const;
+
+export const AssistantHeader = memo(function AssistantHeader({
   working, blocked, drawer, showCard, toggleCard, selectSpace, openSources, onCall, onClear,
 }: {
   working: number;
@@ -162,13 +168,15 @@ const AssistantHeader = memo(function AssistantHeader({
   onClear: () => void;
 }) {
   const name = useAssistantDisplayName();
-  const avatarId = assistantAvatarStore.use(s => s.avatarId);
-  const portrait = resolveCompanionMoodAsset(resolveCompanionCharacter(avatarId).id, "idle", { staticOnly: true });
   const inCall = voiceCallStore.use(s => s.status !== "idle");
   const [menuOpen, setMenuOpen] = useState(false);
   const menuRef = useRef<HTMLDivElement>(null);
   const trigger = useRef<HTMLButtonElement>(null);
-  const customizing = drawer === "config" || drawer === "memories" || drawer === "connectors";
+  const active = drawer === "connectors" || drawer === "automation" ? "abilities" : drawer ?? "chat";
+  const busy = assistantStore.use(s => s.busy);
+  const driverBusy = assistantDriverStore.use(s => s.mode === "agent" && s.busy);
+  const online = liveStore.use(s => s.link === "online");
+  const status = inCall ? "通话中" : busy || driverBusy ? "正在处理" : online ? "在线" : "未连接";
   useEffect(() => {
     if (!menuOpen) return;
     const dismiss = (event: Event) => {
@@ -193,25 +201,34 @@ const AssistantHeader = memo(function AssistantHeader({
       <div className="v3-asst-topbar-left">
         <PocketButton variant="ghost" className="v3-asst-return" aria-label="返回工作页" data-testid="mode-switch-work"
           onClick={() => setWorkbenchMode("work")}><ArrowLeft size={15} /><span>工作页</span></PocketButton>
+        <span className="v3-asst-divider-dot" aria-hidden="true">·</span>
         <PocketButton variant="ghost" className="v3-asst-running" data-testid="assistant-sources-open-btn"
-          aria-label={`消息来源，${working} 个在跑`} title={`查看消息来源，${blocked} 个在等你`} onClick={openSources}>
+          aria-label={`消息与订阅，${working} 个在跑`} title={`查看消息与订阅，${blocked} 个在等你`} onClick={openSources}>
           {working > 0 && <span className="v3-asst-status-eq" aria-hidden="true"><i /><i /><i /></span>}
           <span>{working}<span className="v3-running-label"> 个在跑</span></span>
         </PocketButton>
       </div>
-      <PocketButton variant="ghost" className="v3-dot-identity" data-testid="assistant-profile-toggle"
-        onClick={toggleCard} aria-controls="assistant-profile" aria-expanded={showCard} title={showCard ? "收起资料卡片" : "展开资料卡片"}>
-        <img src={assetUrl(portrait)} alt="" width="24" height="24" />
-        <span>{name}</span><ChevronRight size={13} aria-hidden="true" />
-      </PocketButton>
+      <nav className="v3-asst-switcher" aria-label="助理栏目">
+        {ASSISTANT_SECTIONS.map(({ id, label, testId }) => (
+          <PocketButton key={id} variant="ghost" data-testid={testId} aria-pressed={active === id}
+            onClick={() => selectSpace(active === id ? "chat" : id)}>{label}</PocketButton>
+        ))}
+      </nav>
       <div className="v3-asst-topbar-right">
+        <PocketButton variant="ghost" className="v3-dot-identity" data-testid="assistant-profile-toggle"
+          onClick={toggleCard} aria-controls="assistant-profile" aria-expanded={showCard}
+          aria-label={`${showCard ? "收起" : "展开"}${name}资料卡片，${status}`} title={`${name} · ${status}`}>
+          <span className="v3-asst-avatar" data-online={online} data-active={busy || driverBusy || inCall} />
+          <span className="v3-asst-profile-name">{status}</span>
+        </PocketButton>
         <PocketIconButton size="sm" tooltip={inCall ? "挂断通话" : "发起通话"} active={inCall} onClick={onCall}>
           <Phone size={16} />
         </PocketIconButton>
-        <PocketIconButton size="sm" tooltip="活动与定时" data-testid="dot-quick-automation" active={drawer === "automation"}
-          aria-expanded={drawer === "automation"} onClick={() => selectSpace("automation")}><Clock size={16} /></PocketIconButton>
-        <PocketIconButton size="sm" tooltip="自定义" data-testid="assistant-inline-config-btn" active={customizing}
-          aria-expanded={customizing} onClick={() => selectSpace(customizing ? "chat" : "config")}><SlidersHorizontal size={16} /></PocketIconButton>
+        <PocketIconButton size="sm" tooltip="打开任务日历" onClick={openTasksTab}><Clock size={16} /></PocketIconButton>
+        <PocketIconButton size="sm" tooltip="助理设置" data-testid="assistant-inline-config-btn" active={drawer === "config"}
+          aria-expanded={drawer === "config"} onClick={() => selectSpace("config")}>
+          <SlidersHorizontal size={16} />
+        </PocketIconButton>
         <PocketIconButton size="sm" tooltip="更多" ref={trigger} aria-haspopup="menu" aria-expanded={menuOpen}
           active={menuOpen} onClick={() => setMenuOpen(open => !open)}><MoreHorizontal size={17} /></PocketIconButton>
         {menuOpen && (
@@ -228,7 +245,7 @@ const AssistantHeader = memo(function AssistantHeader({
             }
           }}>
             <PocketButton variant="ghost" role="menuitem" data-testid="assistant-onboarding-trigger-btn"
-              onClick={() => choose(() => selectSpace("onboarding"))}><Sparkles size={14} />引导与预设</PocketButton>
+              onClick={() => choose(() => selectSpace("onboarding"))}><Sparkles size={14} />使用引导</PocketButton>
             <PocketButton variant="ghost" role="menuitem" onClick={() => choose(openBrowserHub)}><Globe size={14} />AI 浏览器</PocketButton>
             <PocketButton variant="ghost" role="menuitem" onClick={() => choose(onClear)}><Trash2 size={14} />清空对话</PocketButton>
           </div>
@@ -238,14 +255,17 @@ const AssistantHeader = memo(function AssistantHeader({
   );
 });
 
-const AssistantDrawer = memo(function AssistantDrawer({ drawer, selectSpace, openTools }: {
+const AssistantDrawer = memo(function AssistantDrawer({ drawer, selectSpace, openTools, openSources, subTab, onSubTab }: {
   drawer: DrawerId;
-  selectSpace: SelectSpace;
+  subTab: AssistantTab;
+  onSubTab: (tab: AssistantTab) => void;
   openTools: () => void;
+  openSources: () => void;
+  selectSpace: SelectSpace;
 }) {
   const dismiss = useCallback(() => selectSpace("chat"), [selectSpace]);
   const closeButton = useRef<HTMLButtonElement>(null);
-  const custom = drawer === "config" || drawer === "memories" || drawer === "connectors";
+  const inAbilities = drawer === "automation" || drawer === "connectors";
   useLayoutEffect(() => {
     const last = document.activeElement;
     closeButton.current?.focus({ preventScroll: true });
@@ -265,22 +285,29 @@ const AssistantDrawer = memo(function AssistantDrawer({ drawer, selectSpace, ope
   return (
     <aside className="v3-dot-drawer" aria-label={DRAWER_TITLES[drawer]} data-testid="assistant-drawer" data-space={drawer}>
       <div className="v3-dot-drawer-head">
-        <h2>{custom ? "自定义" : DRAWER_TITLES[drawer]}</h2>
+        {inAbilities && <PocketIconButton size="sm" aria-label="返回能力" onClick={() => selectSpace("abilities")}><ArrowLeft size={15} /></PocketIconButton>}
+        <h2>{DRAWER_TITLES[drawer]}</h2>
         <PocketIconButton size="sm" aria-label="关闭面板" ref={closeButton} onClick={dismiss}><X size={16} /></PocketIconButton>
       </div>
-      {custom && (
-        <nav className="v3-dot-sections" aria-label="自定义栏目">
-          {(["config", "memories", "connectors"] as const).map(id => (
-            <PocketButton key={id} variant="ghost" size="sm" data-testid={`assistant-space-tab-${id}`} aria-pressed={drawer === id}
-              onClick={() => { if (id !== drawer) selectSpace(id); }}>{id === "config" ? "引擎与模型" : DRAWER_TITLES[id]}</PocketButton>
-          ))}
-          <PocketButton size="sm" variant="ghost" onClick={openTools} data-testid="assistant-tools-open-btn">工具</PocketButton>
-        </nav>
+      {drawer === "abilities" && (
+        <div className="v3-asst-inline-page v3-asst-abilities" data-testid="assistant-abilities-space">
+          <AssistantPresets onSchedule={() => selectSpace("automation")} />
+          <PocketButton variant="ghost" className="v3-ability-link" data-testid="assistant-space-tab-connectors" onClick={() => selectSpace("connectors")}>
+            <Inbox size={17} />
+            <span><strong>消息与订阅</strong><span>接入消息和订阅，让小羊替你听、替你回。</span></span>
+            <ChevronRight size={15} />
+          </PocketButton>
+          <PocketButton variant="ghost" className="v3-ability-link" data-testid="assistant-tools-open-btn" onClick={openTools}>
+            <SlidersHorizontal size={17} />
+            <span><strong>办事技能</strong><span>浏览网页、联网搜索，帮你操作电脑。</span></span>
+            <ChevronRight size={15} />
+          </PocketButton>
+        </div>
       )}
       {drawer === "automation" && <AssistantAutomationSpace />}
       {drawer === "memories" && <AssistantInlineMemoriesSpace />}
-      {drawer === "connectors" && <AssistantConnectorSpace />}
-      {drawer === "config" && <AssistantInlineConfigSpace />}
+      {drawer === "connectors" && <AssistantConnectorSpace openSources={openSources} />}
+      {drawer === "config" && <AssistantInlineConfigSpace subTab={subTab} onSubTab={onSubTab} />}
       {drawer === "onboarding" && <AssistantInlineOnboarding onClose={dismiss} onApplied={dismiss} />}
     </aside>
   );
@@ -294,18 +321,21 @@ export const PureAssistantStage = memo(function PureAssistantStage() {
   const server = settingsStore.use(s => s.server);
   const deviceId = settingsStore.use(s => s.deviceId);
   const [activeSpace, setActiveSpace] = useState<AssistantSpaceId>("chat");
+  const [subTab, setSubTab] = useState<AssistantTab>("reply");
   const [confirmClear, setConfirmClear] = useState(false);
   const [activeSheet, setActiveSheet] = useState<SheetTab>(null);
   const [clearing, setClearing] = useState(false);
-  const [profileOpen, setProfileOpen] = useState(true);
+  const [profileOpen, setProfileOpen] = useState(false);
   const [pipVisible, setPipVisible] = useState(false);
   const [fit, setFit] = useState(() => assistantStageFit(Infinity));
   const body = useRef<HTMLDivElement>(null);
   const { drawer, showCard } = assistantWorkspaceLayout(activeSpace, profileOpen, pipVisible);
   const exclusive = drawer ? fit.drawerExclusive : showCard && fit.profileExclusive;
   const selectSpace = useCallback((target: AssistantSpaceId) => {
+    if (target === "chat" && fit.profileExclusive) setProfileOpen(false);
+    if (target === "config") setSubTab("reply");
     setActiveSpace(prev => toggleAssistantSpace(prev, target));
-  }, []);
+  }, [fit.profileExclusive]);
   const toggleCard = useCallback(() => {
     if (pipVisible) { toast("请先收起操作浮窗，再展开资料卡片"); return; }
     setActiveSpace("chat");
@@ -314,15 +344,18 @@ export const PureAssistantStage = memo(function PureAssistantStage() {
   const openSources = useCallback(() => setActiveSheet("sources"), []);
   const openTools = useCallback(() => setActiveSheet("tools"), []);
   const openMemories = useCallback(() => setActiveSpace("memories"), []);
-  const openConfig = useCallback(() => setActiveSpace("config"), []);
+  const openConfig = useCallback((tab: AssistantTab = "models") => {
+    setSubTab(tab);
+    setActiveSpace("config");
+  }, []);
   const onClear = useCallback(() => setConfirmClear(true), []);
   const onCall = useCallback(async () => {
     if (voiceCallStore.get().status !== "idle") { hangupVoiceCall(); return; }
     setActiveSpace("chat");
     if (fit.profileExclusive) setProfileOpen(false);
     if (!assistantStore.get().voice) {
-      toast("请在自定义中配置语音服务后再呼叫");
-      openConfig();
+      toast("先选好声音，再开始通话");
+      openConfig("voice");
       return;
     }
     try {
@@ -370,11 +403,14 @@ export const PureAssistantStage = memo(function PureAssistantStage() {
             onOpenSources={openSources}
             onOpenMemories={openMemories}
             onOpenConfig={openConfig}
+            onToggleProfile={toggleCard}
+            profileOpen={showCard}
           />
         </main>
         <AssistantDotCompanionCard visible={showCard} onSelectSpace={selectSpace} onOpenBrowserHub={openBrowserHub}
           onClose={toggleCard} onCall={onCall} />
-        {drawer && <AssistantDrawer key={JSON.stringify([server, deviceId])} drawer={drawer} selectSpace={selectSpace} openTools={openTools} />}
+        {drawer && <AssistantDrawer key={JSON.stringify([server, deviceId])} drawer={drawer} selectSpace={selectSpace}
+          openSources={openSources} openTools={openTools} subTab={subTab} onSubTab={setSubTab} />}
       </div>
       {activeSheet && <AssistantSheets activeSheet={activeSheet} setActiveSheet={setActiveSheet} />}
       <PocketModal open={confirmClear} onOpenChange={setConfirmClear} title="清空对话" width={380}>
@@ -462,15 +498,15 @@ function AssistantSheets({ activeSheet, setActiveSheet }: {
       {
         id: "herdr",
         pluginId: "herdr",
-        title: "空间与会话操控",
-        about: "查看所有电脑上的空间与 Agent 状态、发消息、跨会话 HRP 协同",
-        scope: "Pocket 核心",
+        title: "管理会话",
+        about: "查看电脑上的任务进度，让不同会话互相配合。",
+        scope: "内置",
         icon: Terminal,
       },
       {
         id: "tasks-trace",
-        title: "日历动态管理与定时唤醒",
-        about: "自由增删改查日历任务，排期到点自动唤醒小羊查看、调研、分析并回复",
+        title: "日程与提醒",
+        about: "帮你安排日程，到点查看进度并提醒你。",
         scope: "内置",
         icon: Calendar,
         alwaysOn: true,
@@ -486,9 +522,9 @@ function AssistantSheets({ activeSheet, setActiveSheet }: {
       {
         id: "uniflo",
         pluginId: "uniflo",
-        title: "历史会话与花费检索",
-        about: "跨设备检索过往对话、用量统计与 API 花费",
-        scope: "Uniflo",
+        title: "查历史与花费",
+        about: "查找过去的对话和用量。",
+        scope: "历史记录",
         icon: Database,
       },
       {
@@ -503,14 +539,14 @@ function AssistantSheets({ activeSheet, setActiveSheet }: {
         id: "webfetch",
         pluginId: "webfetch",
         title: "网络搜索与网页阅读",
-        about: "多引擎全网搜索（Brave / Exa / Tavily / Firecrawl / Jina / DuckDuckGo 自动回退）与网页正文抓取",
+        about: "搜索资料，读完网页后帮你整理重点。",
         scope: "网络调研",
         icon: Search,
       },
       {
         id: "ai-browser",
         title: "AI 浏览器",
-        about: "在受控本地浏览器中浏览页面、填写表单、抓包与自动化操作",
+        about: "替你打开网页、查找内容和填写表单。",
         scope: "实验能力",
         icon: Globe,
         externalCheck: () => ({
@@ -524,8 +560,8 @@ function AssistantSheets({ activeSheet, setActiveSheet }: {
       },
       {
         id: "opencu",
-        title: "OpenCU 桌面操控",
-        about: "小羊可直接查看并操控已授权电脑桌面应用与 Android 设备（遇登录/敏感操作必停下交还人工）",
+        title: "操控电脑",
+        about: "只在你授权的设备上操作，遇到登录时交还给你。",
         scope: "实验能力",
         icon: Monitor,
         externalCheck: () => ({
@@ -540,8 +576,8 @@ function AssistantSheets({ activeSheet, setActiveSheet }: {
       {
         id: "webhooks",
         pluginId: "webhooks",
-        title: "外部 Webhook 推送",
-        about: "将助理汇总与状态变化主动推送至外部服务",
+        title: "转发通知",
+        about: "把摘要和进度发到指定的消息渠道。",
         scope: "外联",
         icon: Webhook,
       },
@@ -563,9 +599,9 @@ function AssistantSheets({ activeSheet, setActiveSheet }: {
     setTogglingTool(pluginId);
     try {
       await updateAssistantSettings({ plugins: { ...activePlugins, [pluginId]: nextOn } });
-      toast(nextOn ? "已启用工具" : "已停用工具");
+      toast(nextOn ? "已开启" : "已关闭");
     } catch (e) {
-      toast(assistantActionError(e, "更新工具状态失败"), true);
+      toast(assistantActionError(e, "更新技能失败"), true);
     } finally {
       setTogglingTool(null);
     }
@@ -587,9 +623,9 @@ function AssistantSheets({ activeSheet, setActiveSheet }: {
       setWebSearchView(updated);
       setWebSearchKeyDrafts({});
       setWebSearchEditOpen(false);
-      toast("已加密保存网络搜索配置");
+      toast("已保存搜索设置");
     } catch (e) {
-      toast(assistantActionError(e, "保存搜索配置失败"), true);
+      toast(assistantActionError(e, "保存搜索设置失败"), true);
     } finally {
       setSavingWebSearch(false);
     }
@@ -598,7 +634,7 @@ function AssistantSheets({ activeSheet, setActiveSheet }: {
   const handleAddSource = () => {
     const target = draftTarget.trim();
     if (!target) {
-      toast("请填写来源地址或标识", true);
+      toast("请填写订阅地址或名称", true);
       return;
     }
     const created = addAssistantSource({
@@ -612,13 +648,14 @@ function AssistantSheets({ activeSheet, setActiveSheet }: {
     setDraftTarget("");
     setDraftDesc("");
     setAddSourceOpen(false);
-    toast(`已添加来源：${created.name}`);
+    toast(`已添加订阅：${created.name}`);
     if (created.kind === "github" || created.kind === "rss") {
       setSyncingId(created.id);
       void refreshAssistantSource(created.id)
         .then((n) => {
           if (n > 0) toast(`已拉取 ${n} 条动态`);
         })
+        .catch(e => toast(assistantActionError(e, "订阅已添加，暂时无法读取动态"), true))
         .finally(() => setSyncingId(null));
     }
   };
@@ -627,7 +664,7 @@ function AssistantSheets({ activeSheet, setActiveSheet }: {
     setSyncingId(id);
     try {
       const n = await refreshAssistantSource(id);
-      toast(n > 0 ? `已拉取 ${n} 条最新条目` : "已检查来源状态");
+      toast(n > 0 ? `已拉取 ${n} 条最新条目` : "已检查订阅状态");
     } catch (e) {
       toast(assistantActionError(e, "刷新失败"), true);
     } finally {
@@ -643,15 +680,15 @@ function AssistantSheets({ activeSheet, setActiveSheet }: {
         onOpenChange={(v) => {
           if (!v) setActiveSheet(null);
         }}
-        title={activeSheet === "tools" ? "小羊工具与能力" : "消息来源"}
+        title={activeSheet === "tools" ? "办事技能" : "消息与订阅"}
         subtitle={
           activeSheet === "tools"
-            ? "控制小羊能直接调用的 Pocket 与外联能力"
-            : "小羊自动关注这些内部与外部来源，有动态随时提醒你"
+            ? "选择小羊可以帮你做的事。"
+            : "接入消息和订阅，重要的事及时提醒你。"
         }
         width={560}
       >
-        <div className="v3-asst-sheet-tabs" role="tablist" aria-label="来源与工具切换">
+        <div className="v3-asst-sheet-tabs" role="tablist" aria-label="切换能力">
           <button
             type="button"
             role="tab"
@@ -661,7 +698,7 @@ function AssistantSheets({ activeSheet, setActiveSheet }: {
             onClick={() => setActiveSheet("sources")}
           >
             <Inbox size={13} />
-            <span>来源</span>
+            <span>消息与订阅</span>
             <span className="v3-asst-rail-count mono num">{enabledSourcesCount}</span>
           </button>
           <button
@@ -673,7 +710,7 @@ function AssistantSheets({ activeSheet, setActiveSheet }: {
             onClick={() => setActiveSheet("tools")}
           >
             <SlidersHorizontal size={13} />
-            <span>工具</span>
+            <span>办事技能</span>
             <span className="v3-asst-rail-count mono num">{enabledToolsCount}</span>
           </button>
         </div>
@@ -681,7 +718,7 @@ function AssistantSheets({ activeSheet, setActiveSheet }: {
         {activeSheet === "sources" ? (
           <div className="v3-asst-sheet-scroll" data-testid="assistant-sources-panel">
             <div className="v3-asst-panel-head">
-              <span className="v3-asst-panel-desc">支持全机 Agent 汇报、GitHub、RSS、QQ 与 Webhook</span>
+              <span className="v3-asst-panel-desc">电脑上的进展和你关注的动态</span>
               <PocketButton
                 size="sm"
                 variant="primary"
@@ -689,7 +726,7 @@ function AssistantSheets({ activeSheet, setActiveSheet }: {
                 onClick={() => setAddSourceOpen(true)}
               >
                 <Plus size={12.5} />
-                <span>添加来源</span>
+                <span>添加订阅</span>
               </PocketButton>
             </div>
 
@@ -702,20 +739,20 @@ function AssistantSheets({ activeSheet, setActiveSheet }: {
                 >
                   <span className="v3-src-ic is-pink"><Sparkles size={14} /></span>
                   <span className="v3-src-meta">
-                    <strong>Herdr Pocket 内部消息</strong>
-                    <small>全机 Agent 汇报 · 等你确认 · HRP 跨会话</small>
+                    <strong>电脑动态</strong>
+                    <small>查看进展和需要你确认的事</small>
                   </span>
                 </button>
                 <PocketSwitch
                   checked={sourcesState.pocketInternalEnabled}
                   onCheckedChange={setPocketInternalSourceEnabled}
-                  label="Herdr Pocket 内部消息"
+                  label="电脑动态"
                 />
               </div>
               {sourcesState.pocketInternalEnabled && pocketExpanded ? (
                 <div className="v3-src-pocket-list">
                   {fleet.blocked.length === 0 && fleet.working.length === 0 ? (
-                    <div className="v3-src-empty-inline">当前所有电脑上的 Agent 均安静待命</div>
+                    <div className="v3-src-empty-inline">暂时没有待处理的消息</div>
                   ) : (
                     [...fleet.blocked, ...fleet.working].slice(0, 8).map((a) => {
                       const isBlocked = fleet.blocked.includes(a);
@@ -760,7 +797,7 @@ function AssistantSheets({ activeSheet, setActiveSheet }: {
                   <span className="v3-src-ic is-pink"><Calendar size={14} /></span>
                   <span className="v3-src-meta">
                     <strong>日历定时任务</strong>
-                    <small>排期到点主动唤醒小羊查看、调研、分析并回复</small>
+                    <small>按你设定的时间查看进展并提醒你</small>
                   </span>
                 </button>
                 <div className="v3-src-actions">
@@ -809,13 +846,13 @@ function AssistantSheets({ activeSheet, setActiveSheet }: {
               ) : null}
             </div>
 
-            <div className="v3-src-section-title">外部与上游来源（{sourcesState.sources.length}）</div>
+            <div className="v3-src-section-title">我的订阅（{sourcesState.sources.length}）</div>
             {sourcesState.sources.length === 0 ? (
               <div className="v3-src-empty-box">
-                <p>可接入 QQ、Webhook、自定义事件源，以及 GitHub Issues / Releases 与 RSS / Atom 订阅。</p>
+                <p>添加群消息、网站订阅或项目动态。</p>
                 <PocketButton size="sm" variant="soft" onClick={() => setAddSourceOpen(true)}>
                   <Plus size={12.5} />
-                  <span>接入第一个来源</span>
+                  <span>添加第一条订阅</span>
                 </PocketButton>
               </div>
             ) : (
@@ -854,10 +891,10 @@ function AssistantSheets({ activeSheet, setActiveSheet }: {
                           <button
                             type="button"
                             className="v3-src-ic-btn is-danger"
-                            title="移除来源"
+                            title="移除订阅"
                             onClick={() => {
                               removeAssistantSource(src.id);
-                              toast(`已移除来源：${src.name}`);
+                              toast(`已移除订阅：${src.name}`);
                             }}
                           >
                             <Trash2 size={12} />
@@ -931,7 +968,7 @@ function AssistantSheets({ activeSheet, setActiveSheet }: {
                             onClick={() => setWebSearchEditOpen((v) => !v)}
                           >
                             <KeyRound size={11} />
-                            <span>{webSearchEditOpen ? "收起密钥" : "配置搜索源"}</span>
+                            <span>{webSearchEditOpen ? "收起密钥" : "设置搜索服务"}</span>
                           </button>
                         </div>
                       ) : null}
@@ -958,7 +995,7 @@ function AssistantSheets({ activeSheet, setActiveSheet }: {
                                   onChange={(e) =>
                                     setWebSearchKeyDrafts((prev) => ({ ...prev, [keyId]: e.target.value }))
                                   }
-                                  placeholder={cur?.configured ? `已配置 (${cur.hint || "server"})，输入新值可覆盖` : placeholder}
+                                  placeholder={cur?.configured ? `已保存 (${cur.hint || "server"})，输入新值可覆盖` : placeholder}
                                 />
                               </div>
                             );
@@ -985,7 +1022,7 @@ function AssistantSheets({ activeSheet, setActiveSheet }: {
                       ) : tool.pluginId ? (
                         <PocketSwitch
                           checked={isOn}
-                          disabled={togglingTool === tool.pluginId}
+                          disabled={togglingTool !== null || !asstSettings}
                           onCheckedChange={(v) => void handleTogglePlugin(tool.pluginId!, v)}
                           label={tool.title}
                         />
@@ -1007,12 +1044,12 @@ function AssistantSheets({ activeSheet, setActiveSheet }: {
       <PocketModal
         open={addSourceOpen}
         onOpenChange={setAddSourceOpen}
-        title="添加消息来源"
-        subtitle="接入后小羊可自动跟踪动态，并支持一键转为任务"
+        title="添加订阅"
+        subtitle="让小羊跟进动态，也可以把消息转为任务。"
         width={520}
       >
         <div className="v3-add-src-form" data-testid="assistant-add-source-modal">
-          <div className="v3-add-src-kinds" role="radiogroup" aria-label="来源类型">
+          <div className="v3-add-src-kinds" role="radiogroup" aria-label="订阅类型">
             {EXTERNAL_SOURCE_KINDS.map((k) => {
               const Icon = k.icon;
               const active = draftKind === k.kind;
@@ -1048,7 +1085,7 @@ function AssistantSheets({ activeSheet, setActiveSheet }: {
           ) : null}
 
           <div className="stack" style={{ gap: 6 }}>
-            <label className="faint">来源名称</label>
+            <label className="faint">订阅名称</label>
             <PocketInput
               value={draftName}
               onChange={(e) => setDraftName(e.target.value)}

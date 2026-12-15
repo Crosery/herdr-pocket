@@ -10612,6 +10612,7 @@ html[data-app-focused="false"] .ext-detail-stage,
 }
 .is-centered-dot .v3-asst-topbar-right { justify-content: flex-end; }
 .is-centered-dot .v3-asst-topbar-right .pk-icon-btn {
+  flex: none;
   width: 28px;
   height: 28px;
   min-width: 28px;
@@ -10639,15 +10640,65 @@ html[data-app-focused="false"] .ext-detail-stage,
 }
 .is-centered-dot .v3-asst-topbar .v3-asst-return { flex: none; }
 .is-centered-dot .v3-asst-topbar .v3-asst-running { color: var(--muted); }
-.is-centered-dot .v3-dot-identity {
+.v3-asst-divider-dot { color: var(--faint); }
+.is-centered-dot .v3-asst-switcher {
+  display: flex;
   justify-self: center;
-  max-width: min(240px, 30cqw);
+  padding: 3px;
+  gap: 2px;
+  min-width: 0;
+  border-radius: 999px;
+  background: var(--surface-2);
+  border: 1px solid var(--divider);
+}
+.is-centered-dot .v3-asst-switcher .pk-btn {
+  flex: none;
+  height: 26px;
+  padding-inline: clamp(7px, 1.1cqw, 14px);
+  border-radius: inherit;
+  font-size: min(15px, calc(12.5px * var(--ts, 1)));
+  white-space: nowrap;
+  color: var(--muted);
+}
+.is-centered-dot .v3-asst-switcher .pk-btn:hover { color: var(--ink); }
+.is-centered-dot .v3-asst-switcher .pk-btn[aria-pressed="true"] {
+  color: var(--ink);
+  background: var(--surface);
+  box-shadow: 0 1px 4px color-mix(in srgb, var(--ink) 12%, transparent);
+}
+.is-centered-dot .v3-asst-topbar .v3-dot-identity {
+  flex: 0 1 auto;
+  min-width: 32px;
+  max-width: 146px;
+  padding-inline: 4px;
+  border-radius: 999px;
   font-weight: 650;
 }
-.v3-dot-identity img { object-fit: cover; border-radius: 50%; }
-.v3-dot-identity svg { color: var(--muted); transition: transform 160ms ease; }
-.v3-dot-identity[aria-expanded="true"] svg { transform: rotate(90deg); }
-.v3-dot-identity img, .v3-dot-identity svg, .v3-dot-card svg { flex: none; }
+.is-centered-dot .v3-asst-topbar .v3-dot-identity:is(:hover, [aria-expanded="true"]) {
+  background: var(--surface-2);
+}
+.v3-dot-identity .v3-asst-avatar {
+  width: 9px;
+  height: 9px;
+  display: flex;
+  position: relative;
+  flex: none;
+  overflow: visible;
+}
+.v3-asst-avatar::after {
+  content: "";
+  position: absolute;
+  right: 0;
+  bottom: 0;
+  width: 7px;
+  height: 7px;
+  border: 1px solid var(--surface);
+  border-radius: 50%;
+  background: var(--faint);
+}
+.v3-asst-avatar[data-online="true"]::after { background: var(--mint-text); }
+.v3-asst-avatar[data-active="true"]::after { background: var(--primary); }
+.v3-dot-card svg { flex: none; }
 .v3-dot-identity span, .v3-asst-running span:last-child, .v3-dot-card-title strong,
 .v3-dot-card > .pk-btn span, .v3-dot-device-info strong {
   min-width: 0;
@@ -10755,7 +10806,7 @@ html[data-app-focused="false"] .ext-detail-stage,
   color: var(--muted);
 }
 .v3-dot-quick-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 8px; }
-.v3-dot-card .pk-btn, .v3-dot-sections .pk-btn { border: 0; background: transparent; border-radius: 9px; font-weight: 550; }
+.v3-dot-card .pk-btn { border: 0; background: transparent; border-radius: 9px; font-weight: 550; }
 .v3-dot-card .pk-icon-btn, .v3-dot-drawer-head .pk-icon-btn { border: 0; background: transparent; }
 .v3-dot-card .pk-icon-btn:hover, .v3-dot-drawer-head .pk-icon-btn:hover { background: var(--surface-2); }
 .v3-dot-card .pk-btn { min-width: 0; color: var(--ink); transition: opacity 120ms ease, transform 120ms ease; }
@@ -10772,7 +10823,7 @@ html[data-app-focused="false"] .ext-detail-stage,
 .v3-dot-device-actions { grid-column: 1 / -1; display: flex; justify-content: flex-end; }
 
 .v3-dot-drawer { width: 500px; overflow: hidden; }
-.v3-dot-drawer-head, .v3-dot-sections {
+.v3-dot-drawer-head {
   display: flex;
   align-items: center;
   flex: none;
@@ -10780,9 +10831,7 @@ html[data-app-focused="false"] .ext-detail-stage,
   gap: 4px;
 }
 .v3-dot-drawer-head { justify-content: space-between; }
-.v3-dot-drawer-head h2 { margin: 0; font-size: calc(15px * var(--ts, 1)); }
-.v3-dot-sections { padding-block: 0 10px; flex-wrap: wrap; border-bottom: 1px solid var(--divider); }
-.v3-dot-sections .pk-btn[aria-pressed="true"] { background: var(--surface-2); color: var(--ink); }
+.v3-dot-drawer-head h2 { flex: 1; margin: 0; font-size: calc(15px * var(--ts, 1)); }
 .v3-dot-drawer .v3-asst-inline-page {
   flex: 1 1 auto;
   min-height: 0;
@@ -10795,25 +10844,67 @@ html[data-app-focused="false"] .ext-detail-stage,
 .v3-dot-drawer .v3-asst-inline-page > * { flex-shrink: 0; min-width: 0; }
 .v3-dot-drawer .v3-asst-inline-page :is(.row, .v3-asst-inline-head) { flex-wrap: wrap; }
 .v3-dot-drawer .v3-asst-inline-page .pk-btn { flex-shrink: 0; }
+.v3-dot-drawer .segmented.assistant-tabs {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 96px), 1fr));
+  width: 100%;
+}
+.v3-dot-drawer .segmented.assistant-tabs button {
+  padding-inline: 4px;
+  font-size: min(15px, calc(12.5px * var(--ts, 1)));
+}
 .v3-dot-drawer .v3-asst-inline-grid-2, .v3-dot-drawer .v3-asst-mode-cards {
   grid-template-columns: repeat(auto-fit, minmax(min(100%, 185px), 1fr));
 }
 
-@container assistant-stage (max-width: 640px) {
-  .is-centered-dot .v3-asst-topbar .v3-asst-return span { display: none; }
-  .is-centered-dot .v3-dot-identity { max-width: 22cqw; }
-  .is-centered-dot .v3-asst-topbar-left, .is-centered-dot .v3-asst-topbar-right { gap: 0; }
+.v3-asst-abilities .pk-btn.v3-ability-link {
+  display: grid;
+  grid-template-columns: auto minmax(0, 1fr) auto;
+  height: auto;
+  padding: 16px;
+  gap: 12px;
+  border: 1px solid var(--divider);
+  border-radius: 14px;
+  white-space: normal;
+  text-align: left;
+  color: var(--ink);
 }
-@container assistant-stage (max-width: 500px) {
-  .is-centered-dot .v3-dot-identity { max-width: max(44px, calc(100cqw - 268px)); }
+.v3-asst-abilities .v3-ability-link > span { display: grid; gap: 5px; min-width: 0; }
+.v3-asst-abilities .v3-ability-link > span > span {
+  font-size: calc(12px * var(--ts, 1));
+  font-weight: 400;
+  line-height: 1.55;
+  color: var(--muted);
+}
+.v3-asst-abilities .v3-ability-link > svg { color: var(--muted); }
+.v3-asst-abilities .v3-asst-preset-row .pk-switch { flex: none; }
+.v3-asst-abilities .v3-asst-preset-meta { font-size: calc(12.5px * var(--ts, 1)); }
+.v3-asst-abilities .v3-asst-preset-meta .faint { font-size: calc(11.5px * var(--ts, 1)); }
+
+/* At compact widths keep the control groups intact and give navigation its own centered row. */
+@container assistant-stage (max-width: 780px) {
+  .v3-assistant-stage.is-centered-dot > .v3-asst-topbar.is-quiet {
+    grid-template-areas: "left left right" "center center center";
+    grid-template-columns: 1fr auto 1fr;
+    height: 82px;
+    padding-block: 4px;
+  }
+  .is-centered-dot .v3-asst-topbar-left { grid-area: left; }
+  .is-centered-dot .v3-asst-switcher { grid-area: center; }
+  .is-centered-dot .v3-asst-topbar-right { grid-area: right; min-width: max-content; }
+  .is-centered-dot .v3-asst-topbar .v3-dot-identity { max-width: 112px; }
+}
+@container assistant-stage (max-width: 540px) {
+  .is-centered-dot .v3-asst-topbar .v3-asst-return span,
+  .is-centered-dot .v3-asst-running .v3-asst-status-eq,
+  .is-centered-dot .v3-dot-identity :is(.v3-asst-profile-name, svg) { display: none; }
   .is-centered-dot .v3-asst-topbar .v3-asst-running { padding: 0; }
-  .is-centered-dot .v3-asst-running .v3-asst-status-eq { display: none; }
+  .is-centered-dot .v3-asst-topbar-left, .is-centered-dot .v3-asst-topbar-right { gap: 0; }
   :root[data-titlebar="overlay"]:not([data-fullscreen]) .is-centered-dot .v3-running-label { display: none; }
-  :root[data-titlebar="overlay"]:not([data-fullscreen]) .is-centered-dot .v3-dot-identity { max-width: max(44px, calc(100cqw - 292px)); }
 }
-@container assistant-stage (max-width: 370px) {
-  .is-centered-dot .v3-dot-identity span { display: none; }
-  .is-centered-dot .v3-asst-topbar .v3-asst-running { display: none; }
+@container assistant-stage (max-width: 360px) {
+  .is-centered-dot .v3-running-label { display: none; }
+  .is-centered-dot .v3-asst-switcher .pk-btn { font-size: 12px; padding-inline: 6px; }
 }
 @media (prefers-reduced-motion: reduce) {
   .is-centered-dot .v3-asst-body > :is(.v3-dot-card, .v3-dot-drawer),

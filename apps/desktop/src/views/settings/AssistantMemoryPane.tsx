@@ -41,6 +41,7 @@ import {
 } from "../../components/PocketUI";
 import {
   acquireAssistantMemoryWatch,
+  assistantActionError,
   assistantMemoryStore,
   clearAssistantMemorySearch,
   createAssistantMemory,
@@ -372,7 +373,7 @@ export function AssistantMemoryPane({ initialView = "list" }: { initialView?: Me
       }
       setEditorMode("closed");
     } catch (err) {
-      toast((err as Error).message || "保存失败", true);
+      toast(assistantActionError(err, "保存失败"), true);
     } finally {
       setSavingForm(false);
     }
@@ -385,7 +386,7 @@ export function AssistantMemoryPane({ initialView = "list" }: { initialView?: Me
       await updateAssistantMemory(selectedNode.id, { pinned: nextPinned });
       toast(nextPinned ? "已钉选" : "已取消钉选");
     } catch (err) {
-      toast((err as Error).message || "更新失败", true);
+      toast(assistantActionError(err, "更新失败"), true);
     }
   };
 
@@ -398,7 +399,7 @@ export function AssistantMemoryPane({ initialView = "list" }: { initialView?: Me
       setDeletingNode(null);
       toast("已删除");
     } catch (err) {
-      toast((err as Error).message || "删除失败", true);
+      toast(assistantActionError(err, "删除失败"), true);
     } finally {
       setDeletingBusy(false);
     }
@@ -428,7 +429,7 @@ export function AssistantMemoryPane({ initialView = "list" }: { initialView?: Me
       setEdgeReason("");
       toast("已建立关联");
     } catch (err) {
-      toast((err as Error).message || "建立关联失败", true);
+      toast(assistantActionError(err, "建立关联失败"), true);
     } finally {
       setSavingEdge(false);
     }
@@ -439,7 +440,7 @@ export function AssistantMemoryPane({ initialView = "list" }: { initialView?: Me
       await deleteAssistantMemoryEdge(edgeId);
       toast("已移除关联");
     } catch (err) {
-      toast((err as Error).message || "移除关联失败", true);
+      toast(assistantActionError(err, "移除关联失败"), true);
     }
   };
 
@@ -569,7 +570,7 @@ export function AssistantMemoryPane({ initialView = "list" }: { initialView?: Me
 
       {state.error ? (
         <div className="amm-error-banner" role="alert">
-          <span>{state.error}</span>
+          <span>{assistantActionError(new Error(state.error), "无法读取记忆，请重试")}</span>
           <PocketButton size="sm" variant="soft" onClick={() => void loadAssistantMemories()}>
             重试
           </PocketButton>

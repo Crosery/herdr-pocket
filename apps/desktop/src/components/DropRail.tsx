@@ -122,7 +122,7 @@ function toLightboxItem(item: StagedAttachment): LightboxItem {
 }
 
 /**
- * `dsh-drop`-style unified attachment strip shown inside the top of `.composer-card`:
+ * Unified attachment strip shown inside the top of `.composer-card`:
  * images and videos render as 64 px rounded thumbnails, while PDFs, text/code, audio,
  * documents and archives render as 64 px identity cards with folded-corner badges.
  */

@@ -1,7 +1,6 @@
-import { memo, useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import {
   Activity,
-  Bot,
   Calendar,
   Check,
   ChevronRight,
@@ -105,7 +104,7 @@ function LabeledCheckRow({
   );
 }
 
-export type AssistantSpaceId = "chat" | "memories" | "automation" | "config" | "connectors" | "onboarding";
+export type AssistantSpaceId = "chat" | "memories" | "abilities" | "automation" | "config" | "connectors" | "onboarding";
 export type PresetAutomationItem = (typeof PRESET_AUTOMATIONS)[number];
 export { PRESET_AUTOMATIONS };
 
@@ -134,8 +133,8 @@ export function useAssistantDisplayName() {
 
 const CONNECTOR_KIND_OPTIONS: ReadonlyArray<{ value: AssistantConnectorConfig["kind"]; label: string }> = [
   { value: "feishu", label: "飞书机器人 / 群聊" },
-  { value: "rss", label: "RSS / Atom 订阅源" },
-  { value: "webhook", label: "Webhook 入站" },
+  { value: "rss", label: "网站订阅" },
+  { value: "webhook", label: "外部通知" },
   { value: "qq", label: "QQ 通道" },
   { value: "telegram", label: "Telegram 通道" },
 ];
@@ -150,7 +149,7 @@ const BUILTIN_ACP_HARNESS_OPTIONS: ReadonlyArray<{ value: string; label: string 
 ];
 
 const EFFORT_OPTIONS: ReadonlyArray<{ value: string; label: string }> = [
-  { value: "", label: "跟随 Harness 默认" },
+  { value: "", label: "使用默认值" },
   { value: "low", label: "低（快速省流）" },
   { value: "medium", label: "中（均衡）" },
   { value: "high", label: "高（深度推理）" },
@@ -300,12 +299,12 @@ export const AssistantDotCompanionCard = memo(function AssistantDotCompanionCard
           <Sparkles size={14} />{count == null ? "记忆" : `记忆 · ${count}`}
         </PocketButton>
       </div>
-      <PocketButton size="sm" variant="soft" data-testid="dot-connectors-btn" title={connected || "接入飞书、RSS 或其他连接器"}
+      <PocketButton size="sm" variant="soft" data-testid="dot-connectors-btn" title={connected || "查看消息与订阅"}
         onClick={() => onSelectSpace("connectors")}>
-        <Webhook size={14} /><span>{connected || "接入飞书 / RSS / 连接器"}</span>
+        <Webhook size={14} /><span>{connected || "消息与订阅"}</span>
       </PocketButton>
       <PocketButton variant="ghost" data-testid="dot-browser-row" onClick={onOpenBrowserHub}>
-        <Globe size={15} /><span>你的{name}的浏览器</span><ChevronRight size={14} />
+        <Globe size={15} /><span>{name}的浏览器</span><ChevronRight size={14} />
       </PocketButton>
       <DotDevices checks={checks} />
     </aside>
@@ -357,10 +356,10 @@ export function AssistantInlineOnboarding({
       setDefaultAutoResumeEnabled(autoResumeOn);
       setAutoWakeSleepingOnOpen(autoWakeSleeping);
       const result = res.seededTasks ? `已创建 ${res.seededTasks} 条日历任务` : "已更新本机恢复偏好";
-      toast(res.settingsUnavailable ? `${result}。中继暂不支持保存助理设置` : `${result}，助理设置已保存`);
+      toast(res.settingsUnavailable ? `${result}。当前服务暂不支持保存助理设置` : `${result}，助理设置已保存`);
       onApplied();
     } catch (e) {
-      toast(assistantActionError(e, "初始化保存失败"), true);
+      toast(assistantActionError(e, "暂时没能保存，请重试"), true);
     } finally {
       setSaving(false);
     }
@@ -370,21 +369,19 @@ export function AssistantInlineOnboarding({
     <div className="v3-asst-inline-page" data-testid="assistant-inline-onboarding">
       <div className="v3-asst-inline-head">
         <div>
-          <h2>初始化你的私人助理</h2>
+          <h2>认识你的助理</h2>
           <p className="faint">
-            选择驱动方式和预设任务。已有任务不会重复创建，可在「活动与定时」中停用。
+            选好回复方式和日常提醒，随时可以在「能力」里调整提醒。
           </p>
         </div>
-        <PocketButton size="sm" variant="ghost" onClick={onClose}>
-          先跳过
-        </PocketButton>
+
       </div>
 
       <PocketCard>
         <div className="stack" style={{ gap: 12 }}>
           <div className="v3-asst-card-title">
             <Cpu size={15} />
-            <strong>1. 选择驱动模式（双模式可随时切换）</strong>
+            <strong>希望谁来回复？</strong>
           </div>
           <div className="v3-asst-mode-cards">
             <button
@@ -392,31 +389,31 @@ export function AssistantInlineOnboarding({
               className={`v3-asst-mode-card${mode === "model" ? " is-active" : ""}`}
               onClick={() => setMode("model")}
             >
-              <strong>模型直连模式（默认）</strong>
-              <span>通过中继调用云端/本地模型，响应轻快、手机离家也能独立运行</span>
+              <strong>直接用模型</strong>
+              <span>电脑不在线时，也能使用云端模型。</span>
             </button>
             <button
               type="button"
               className={`v3-asst-mode-card${mode === "acp" ? " is-active" : ""}`}
               onClick={() => setMode("acp")}
             >
-              <strong>ACP 模式</strong>
-              <span>直连本机 ACP Harness（OMP / Claude / Codex / OpenCode），自由选模型并支持自动多级回退</span>
+              <strong>用电脑上的助手</strong>
+              <span>用你熟悉的助手和模型，在电脑上办事。</span>
             </button>
           </div>
           {mode === "acp" ? (
             <div className="v3-asst-inline-grid-2">
               <div className="stack" style={{ gap: 6 }}>
-                <label className="faint">主 ACP Harness</label>
+                <label className="faint">首选助手</label>
                 <PocketSelect
-                  ariaLabel="主 ACP Harness"
+                  ariaLabel="首选助手"
                   value={acpHarness}
                   onValueChange={setAcpHarness}
                   options={[...BUILTIN_ACP_HARNESS_OPTIONS]}
                 />
               </div>
               <div className="stack" style={{ gap: 6 }}>
-                <label className="faint">首选模型（留空跟随 Harness 默认）</label>
+                <label className="faint">首选模型（可选）</label>
                 <PocketInput
                   mono
                   value={acpModel}
@@ -433,14 +430,14 @@ export function AssistantInlineOnboarding({
         <div className="stack" style={{ gap: 12 }}>
           <div className="v3-asst-card-title">
             <Sparkles size={15} />
-            <strong>2. 按需勾选预设自动化与恢复能力</strong>
+            <strong>想让小羊主动做什么？</strong>
           </div>
 
           <LabeledCheckRow
             checked={subEnabled}
             onCheckedChange={setSubEnabled}
-            label="后台从助理自动复盘"
-            description="每轮对话、Agent 完结或外部来源入站后，由后台小模型自动判断是否提炼更新记忆、划掉已完成日历项、创建动态定时任务或在重要时主动唤醒主助理"
+            label="自动整理进展"
+            description="聊完或收到新消息后，整理记忆、更新日程，重要的事提醒你。"
           />
 
           {PRESET_AUTOMATIONS.map((preset) => (
@@ -456,15 +453,15 @@ export function AssistantInlineOnboarding({
           <LabeledCheckRow
             checked={autoResumeOn}
             onCheckedChange={setAutoResumeOn}
-            label="临时错误自动续跑默认开启"
-            description="对所有会话默认开启 429/5xx/断流指数退避自动续跑，避免半途卡死"
+            label="遇到临时故障时自动继续"
+            description="网络中断或服务繁忙时稍后再试。账号或余额有问题时会停下。"
           />
 
           <LabeledCheckRow
             checked={autoWakeSleeping}
             onCheckedChange={setAutoWakeSleeping}
-            label="打开休眠会话时自动恢复"
-            description="即使后台进程已退出，点进历史会话仍立刻展示完整记录并按保存的命令自动拉起续接"
+            label="双击休眠会话自动恢复"
+            description="在会话恢复窗口双击历史记录即可续接。关闭后仍可用“恢复”按钮。"
           />
         </div>
       </PocketCard>
@@ -480,14 +477,14 @@ export function AssistantInlineOnboarding({
           onClick={() => void handleApply()}
         >
           <Check size={14} />
-          <span>{saving ? "正在应用…" : "应用所选预设并开始"}</span>
+          <span>{saving ? "正在应用…" : "保存并开始"}</span>
         </PocketButton>
       </div>
     </div>
   );
 }
 
-export function AssistantConnectorSpace() {
+export function AssistantConnectorSpace({ openSources }: { openSources: () => void }) {
   const toast = useToast();
   const cfg = assistantConfigStore.use(s => s.config);
   const loading = assistantConfigStore.use(s => s.loading);
@@ -506,13 +503,13 @@ export function AssistantConnectorSpace() {
     try {
       const saved = await saveAssistantConfig({ rev: cfg.rev, connectors: next });
       if (saved.connectors?.length !== next.length || next.some(c => !saved.connectors?.some(x => x.id === c.id && x.enabled === c.enabled))) {
-        toast("中继未确认更新连接器，请检查中继版本", true);
+        toast("未能确认是否保存，请重新读取消息渠道", true);
         return false;
       }
       toast(msg);
       return true;
     } catch (e) {
-      toast(assistantActionError(e, "保存连接器失败"), true);
+      toast(assistantActionError(e, "保存消息渠道失败"), true);
       return false;
     } finally {
       setSaving(false);
@@ -530,7 +527,7 @@ export function AssistantConnectorSpace() {
       ...(connEndpoint.trim() ? { endpoint: connEndpoint.trim() } : {}),
       ...(connNote.trim() ? { note: connNote.trim() } : {}),
     };
-    if (!await handleSaveConnectors([...connectors, nextItem], `已添加连接器「${label}」`)) return;
+    if (!await handleSaveConnectors([...connectors, nextItem], `已添加「${label}」`)) return;
     setConnLabel("");
     setConnEndpoint("");
     setConnNote("");
@@ -539,20 +536,26 @@ export function AssistantConnectorSpace() {
 
   return (
     <div className="v3-asst-inline-page" data-testid="assistant-connector-space">
+      <div className="row" style={{ justifyContent: "space-between" }}>
+        <span className="faint">让小羊替你听、替你回，重要的事及时提醒。</span>
+        <PocketButton size="sm" variant="soft" onClick={openSources}>管理订阅<ChevronRight size={13} /></PocketButton>
+      </div>
       {!cfg && <div className="row">
-        <span className="faint">{loading ? "正在读取配置…" : "连接器配置暂不可用"}</span>
-        <PocketButton size="sm" variant="ghost" disabled={loading} onClick={() => void loadAssistantConfig()}>重新加载</PocketButton>
+        <span className="faint">{loading ? "正在读取…" : "暂时无法读取消息渠道"}</span>
+        <PocketButton size="sm" variant="ghost" disabled={loading} onClick={async () => {
+          if (!await loadAssistantConfig()) toast("暂时无法读取消息渠道，请检查连接后重试", true);
+        }}>重新加载</PocketButton>
       </div>}
       <PocketCard>
         <div className="stack" style={{ gap: 10 }}>
           <div className="row" style={{ justifyContent: "space-between", alignItems: "center" }}>
             <div className="v3-asst-card-title">
               <Webhook size={15} />
-              <strong>IM 与 RSS 连接器</strong>
+              <strong>消息渠道</strong>
             </div>
             <PocketButton size="sm" variant="soft" disabled={!cfg || saving} onClick={() => setAddingConn((v) => !v)}>
               <Plus size={12} />
-              <span>{addingConn ? "收起表单" : "接入连接器"}</span>
+              <span>{addingConn ? "收起" : "添加渠道"}</span>
             </PocketButton>
           </div>
 
@@ -560,9 +563,9 @@ export function AssistantConnectorSpace() {
             <div className="v3-asst-conn-form">
               <div className="v3-asst-inline-grid-2">
                 <div className="stack" style={{ gap: 4 }}>
-                  <label className="faint">连接器类型</label>
+                  <label className="faint">渠道类型</label>
                   <PocketSelect
-                    ariaLabel="连接器类型"
+                    ariaLabel="渠道类型"
                     value={connKind}
                     onValueChange={(v) => setConnKind(v as AssistantConnectorConfig["kind"])}
                     options={[...CONNECTOR_KIND_OPTIONS]}
@@ -573,12 +576,12 @@ export function AssistantConnectorSpace() {
                   <PocketInput
                     value={connLabel}
                     onChange={(e) => setConnLabel(e.target.value)}
-                    placeholder="例如：研发飞书群 / 行业 RSS"
+                    placeholder="例如：工作群、行业周报"
                   />
                 </div>
               </div>
               <div className="stack" style={{ gap: 4 }}>
-                <label className="faint">Webhook / RSS 地址（可选）</label>
+                <label className="faint">接收地址（可选）</label>
                 <PocketInput
                   mono
                   value={connEndpoint}
@@ -591,7 +594,7 @@ export function AssistantConnectorSpace() {
                 <PocketInput
                   value={connNote}
                   onChange={(e) => setConnNote(e.target.value)}
-                  placeholder="例如：仅关注版本发布与线上告警，其余由从助理静默记入记忆"
+                  placeholder="例如：只提醒版本发布和重要告警"
                 />
               </div>
               <div className="row" style={{ justifyContent: "flex-end", gap: 8 }}>
@@ -599,7 +602,7 @@ export function AssistantConnectorSpace() {
                   取消
                 </PocketButton>
                 <PocketButton size="sm" variant="primary" disabled={saving || !cfg || !connLabel.trim()} onClick={() => void handleAddConnector()}>
-                  保存连接器
+                  保存渠道
                 </PocketButton>
               </div>
             </div>
@@ -607,7 +610,7 @@ export function AssistantConnectorSpace() {
 
           {connectors.length === 0 ? (
             <div className="faint" style={{ fontSize: 12.5 }}>
-              还没有连接器。添加飞书、RSS 或其他来源后，可由从助理整理收到的动态。
+              还没有消息渠道。添加后，小羊会帮你整理收到的动态。
             </div>
           ) : (
             <div className="stack" style={{ gap: 8 }}>
@@ -619,7 +622,7 @@ export function AssistantConnectorSpace() {
                       <strong>{c.label}</strong>
                       <PocketBadge tone="neutral">{c.kind.toUpperCase()}</PocketBadge>
                     </div>
-                    <span className="faint mono">{c.note || (c.endpoint ? "已配置地址" : "入站事件连接器")}</span>
+                    <span className="faint mono">{c.note || (c.endpoint ? "已填写地址" : "接收通知")}</span>
                   </div>
                   <div className="row" style={{ gap: 8, alignItems: "center" }}>
                     <PocketSwitch
@@ -641,7 +644,7 @@ export function AssistantConnectorSpace() {
                       onClick={() =>
                         void handleSaveConnectors(
                           connectors.filter((x) => x.id !== c.id),
-                          `已移除连接器「${c.label}」`,
+                          `已移除「${c.label}」`,
                         )
                       }
                     >
@@ -659,13 +662,70 @@ export function AssistantConnectorSpace() {
   );
 }
 
+export function AssistantPresets({ onSchedule }: { onSchedule?: () => void }) {
+  const toast = useToast();
+  const tasks = taskBoardStore.use(s => s.tasks);
+  const [seedingId, setSeedingId] = useState<string | null>(null);
+
+  function disablePreset(id: string) {
+    deleteTaskCard(id);
+    toast("已停用并从日历移除");
+  }
+
+  async function enablePreset(id: PresetAutomationItem["id"]) {
+    setSeedingId(id);
+    try {
+      const result = await applyAssistantOnboarding({ presets: [id] });
+      if (activePresetTask(taskBoardStore.get().tasks, id)) toast(result.seededTasks ? "已添加到日历" : "日历中已有此任务");
+      else toast("正在等待日历同步");
+    } catch (e) {
+      toast(assistantActionError(e, "暂时无法开启提醒"), true);
+    } finally {
+      setSeedingId(null);
+    }
+  }
+
+  return (
+    <PocketCard>
+      <div className="stack" style={{ gap: 10 }}>
+        <div className="row" style={{ justifyContent: "space-between" }}>
+          <div className="v3-asst-card-title"><Calendar size={15} /><strong>定时与主动提醒</strong></div>
+          {onSchedule && <PocketButton size="sm" variant="ghost" data-testid="dot-quick-automation" onClick={onSchedule}>查看日程<ChevronRight size={13} /></PocketButton>}
+        </div>
+        {PRESET_AUTOMATIONS.map(preset => {
+          const task = activePresetTask(tasks, preset.id);
+          return (
+            <div key={preset.id} className="v3-asst-preset-row" data-preset={preset.id}>
+              <div className="v3-asst-preset-meta">
+                <strong>{preset.title}</strong>
+                <span className="faint">{task ? [task.dateKey, task.scheduledTime].filter(Boolean).join(" ") : preset.schedule} · {preset.desc}</span>
+              </div>
+              {onSchedule ? (
+                <PocketSwitch label={preset.title} checked={!!task} disabled={seedingId !== null}
+                  onCheckedChange={() => task ? disablePreset(task.id) : void enablePreset(preset.id)} />
+              ) : task ? (
+                <PocketButton size="sm" variant="soft" aria-label={`停用${preset.title}`} title="停用并从日历移除" onClick={() => disablePreset(task.id)}>
+                  <span>已启用</span><Check size={13} />
+                </PocketButton>
+              ) : (
+                <PocketButton size="sm" variant="soft" disabled={seedingId !== null} onClick={() => void enablePreset(preset.id)}>
+                  <Plus size={12} /><span>{seedingId === preset.id ? "开启中…" : "一键启用"}</span>
+                </PocketButton>
+              )}
+            </div>
+          );
+        })}
+      </div>
+    </PocketCard>
+  );
+}
+
 export function AssistantAutomationSpace() {
   const toast = useToast();
   const tasks = taskBoardStore.use(s => s.tasks);
   const reminders = assistantStore.use(s => s.reminders);
   const [auditItems, setAuditItems] = useState<SideAssistantAuditEntry[]>([]);
   const [loadingAudit, setLoadingAudit] = useState(false);
-  const [seedingId, setSeedingId] = useState<string | null>(null);
   const auditRequest = useRef(0);
   const refreshAudit = useCallback(async (notify = false) => {
     const request = ++auditRequest.current;
@@ -685,49 +745,9 @@ export function AssistantAutomationSpace() {
   const scheduledTasks = useMemo(() => tasks.filter(t => t.status !== "done" && Boolean(t.scheduledTime || t.triggerAt))
     .sort((a, b) => a.dateKey.localeCompare(b.dateKey) || (a.scheduledTime ?? "").localeCompare(b.scheduledTime ?? "")), [tasks]);
 
-  async function enablePreset(id: PresetAutomationItem["id"]) {
-    setSeedingId(id);
-    try {
-      const result = await applyAssistantOnboarding({ presets: [id] });
-      if (activePresetTask(taskBoardStore.get().tasks, id)) toast(result.seededTasks ? "已添加到日历" : "日历中已有此任务");
-      else toast("中继已响应，等待日历同步");
-    } catch (e) {
-      toast(assistantActionError(e, "创建预设失败"), true);
-    } finally {
-      setSeedingId(null);
-    }
-  }
-
   return (
     <div className="v3-asst-inline-page" data-testid="assistant-automation-space">
-      <PocketCard>
-        <div className="stack" style={{ gap: 10 }}>
-          <div className="v3-asst-card-title"><Calendar size={15} /><strong>定时任务预设</strong></div>
-          {PRESET_AUTOMATIONS.map(preset => {
-            const task = activePresetTask(tasks, preset.id);
-            return (
-              <div key={preset.id} className="v3-asst-preset-row" data-preset={preset.id}>
-                <div className="v3-asst-preset-meta">
-                  <strong>{preset.title}</strong>
-                  <span className="faint">{task ? [task.dateKey, task.scheduledTime].filter(Boolean).join(" ") : preset.schedule} · {preset.desc}</span>
-                </div>
-                {task ? (
-                  <PocketButton size="sm" variant="soft" aria-label={`停用${preset.title}`} title="停用并从日历移除" onClick={() => {
-                    deleteTaskCard(task.id);
-                    toast("已停用并从日历移除");
-                  }}>
-                    <span>已启用</span><Check size={13} />
-                  </PocketButton>
-                ) : (
-                  <PocketButton size="sm" variant="soft" disabled={seedingId !== null} onClick={() => void enablePreset(preset.id)}>
-                    <Plus size={12} /><span>{seedingId === preset.id ? "开启中…" : "一键启用"}</span>
-                  </PocketButton>
-                )}
-              </div>
-            );
-          })}
-        </div>
-      </PocketCard>
+      <AssistantPresets />
       <PocketCard>
         <div className="stack" style={{ gap: 10 }}>
           <div className="row" style={{ justifyContent: "space-between" }}>
@@ -756,7 +776,7 @@ export function AssistantAutomationSpace() {
           <div className="row" style={{ justifyContent: "space-between", alignItems: "center" }}>
             <div className="v3-asst-card-title">
               <Activity size={15} />
-              <strong>从助理复盘</strong>
+              <strong>最近整理</strong>
             </div>
             <PocketButton size="sm" variant="ghost" disabled={loadingAudit} onClick={() => void refreshAudit(true)}>
               <RefreshCw size={12} />
@@ -792,9 +812,9 @@ export function AssistantAutomationSpace() {
                       </PocketBadge>
                     ))}
                     {item.wokeMain ? (
-                      <PocketBadge tone="warn">唤醒主助理: {item.wokeMain.topic}</PocketBadge>
+                      <PocketBadge tone="warn">主动提醒：{item.wokeMain.topic}</PocketBadge>
                     ) : null}
-                    {item.skippedReason ? <span className="faint">跳过原因：{item.skippedReason}</span> : null}
+                    {item.skippedReason ? <span className="faint">未提醒：{item.skippedReason}</span> : null}
                   </div>
                 </div>
               ))}
@@ -806,11 +826,15 @@ export function AssistantAutomationSpace() {
   );
 }
 
-export function AssistantInlineConfigSpace() {
+export function AssistantInlineConfigSpace({ subTab, onSubTab }: {
+  subTab: AssistantTab;
+  onSubTab: (tab: AssistantTab) => void;
+}) {
   const toast = useToast();
   const cfg = assistantConfigStore.use((s) => s.config);
   const devicesMap = liveStore.use((s) => s.devices);
-  const [settingsSubTab, setSettingsSubTab] = useState<AssistantTab>("models");
+  const panel = useRef<HTMLDivElement>(null);
+  useLayoutEffect(() => { if (panel.current) panel.current.scrollTop = 0; }, [subTab]);
 
   const [mode, setMode] = useState<AssistantExecutionMode>("model");
   const [acp, setAcp] = useState<AssistantAcpConfig>({
@@ -868,7 +892,7 @@ export function AssistantInlineConfigSpace() {
     const res = await fetchAcpHarnesses(acp.deviceId, refresh);
     if (request !== harnessRequest.current) return;
     setHarnesses(res.harnesses);
-    if (refresh) toast(res.harnesses.length ? "已更新可用引擎" : "暂无可用的探测结果");
+    if (refresh) toast(res.harnesses.length ? "已更新可用助手" : "还没找到可用的助手");
   }, [acp.deviceId, toast]);
 
   const loadModelsForHarness = useCallback(async (refresh = false) => {
@@ -878,21 +902,21 @@ export function AssistantInlineConfigSpace() {
     if (request !== modelRequest.current) return;
     setAcpModels(res.models);
     setLoadingAcpModels(false);
-    if (refresh) toast(res.models.length ? "已更新模型目录" : "暂无模型目录，可手动填写模型 ID");
+    if (refresh) toast(res.models.length ? "已更新模型目录" : "暂无模型列表，可直接填写模型名");
   }, [acp.deviceId, acp.harness, toast]);
 
   useEffect(() => {
-    if (mode !== "acp") return;
+    if (mode !== "acp" || subTab !== "reply") return;
     setHarnesses([]);
     void loadHarnesses();
     return () => { harnessRequest.current++; };
-  }, [mode, loadHarnesses]);
+  }, [mode, subTab, loadHarnesses]);
   useEffect(() => {
-    if (mode !== "acp") return;
+    if (mode !== "acp" || subTab !== "reply") return;
     setAcpModels([]);
     void loadModelsForHarness();
     return () => { modelRequest.current++; };
-  }, [mode, loadModelsForHarness]);
+  }, [mode, subTab, loadModelsForHarness]);
 
   const harnessOptions = useMemo(() => {
     const map = new Map<string, { value: string; label: string; badge?: string }>();
@@ -908,7 +932,7 @@ export function AssistantInlineConfigSpace() {
   }, [harnesses]);
 
   const subModelOptions = useMemo(() => {
-    const opts: Array<{ value: string; label: string }> = [{ value: "", label: "跟随主助理模型链（推荐）" }];
+    const opts: Array<{ value: string; label: string }> = [{ value: "", label: "和对话使用同一模型" }];
     for (const m of cfg?.models ?? []) {
       opts.push({ value: `${m.provider}::${m.model}`, label: `${m.provider} / ${m.model}` });
     }
@@ -916,16 +940,21 @@ export function AssistantInlineConfigSpace() {
   }, [cfg?.models]);
 
   const saveDualModeAndSub = async () => {
-    if (!cfg) return;
+    if (!cfg || savingEngine) return;
     setSavingEngine(true);
     try {
-      await saveAssistantConfig({
+      const saved = await saveAssistantConfig({
         rev: cfg.rev,
         executionMode: mode,
         acp,
         subAssistant: subCfg,
       });
-      toast("助理引擎与后台从助理设置已保存并生效");
+      if (saved.executionMode !== mode || saved.subAssistant?.enabled !== subCfg.enabled ||
+        (mode === "acp" && saved.acp?.harness !== acp.harness)) {
+        toast("暂时无法确认回复偏好，请更新服务后重试", true);
+        return;
+      }
+      toast("已保存回复偏好");
     } catch (e) {
       toast(assistantActionError(e, "保存失败"), true);
     } finally {
@@ -945,40 +974,29 @@ export function AssistantInlineConfigSpace() {
     setFbModel("");
   };
 
-  return (
-    <div className="v3-asst-inline-page" data-testid="assistant-inline-config-space">
-      {/* Dual-mode engine card */}
+  const replyPanel = (
       <PocketCard>
         <div className="stack" style={{ gap: 12 }}>
-          <div className="row" style={{ justifyContent: "space-between", alignItems: "center" }}>
-            <div className="v3-asst-card-title">
-              <Bot size={15} />
-              <strong>驱动模式</strong>
-            </div>
-            <PocketBadge tone={mode === "acp" ? "pink" : "neutral"}>
-
-              {mode === "acp" ? `ACP · ${acp.harness}` : "模型直连模式"}
-            </PocketBadge>
-          </div>
-
           <div className="v3-asst-mode-cards">
             <button
               type="button"
               data-testid="assistant-mode-model-btn"
+              aria-pressed={mode === "model"}
               className={`v3-asst-mode-card${mode === "model" ? " is-active" : ""}`}
               onClick={() => setMode("model")}
             >
-              <strong>模型直连模式</strong>
-              <span>中继直接调用下方模型队列，支持多服务商自动顺延回退</span>
+              <strong>直接用模型</strong>
+              <span>首选模型忙时，自动换用备用模型。</span>
             </button>
             <button
               type="button"
               data-testid="assistant-mode-acp-btn"
+              aria-pressed={mode === "acp"}
               className={`v3-asst-mode-card${mode === "acp" ? " is-active" : ""}`}
               onClick={() => setMode("acp")}
             >
-              <strong>ACP Agent Harness 模式</strong>
-              <span>通过在线电脑运行，支持选择模型和设置回退顺序</span>
+              <strong>用电脑上的助手</strong>
+              <span>选择电脑、助手和备用模型。</span>
             </button>
           </div>
 
@@ -986,9 +1004,9 @@ export function AssistantInlineConfigSpace() {
             <div className="stack" style={{ gap: 10, paddingTop: 4 }}>
               <div className="v3-asst-inline-grid-2">
                 <div className="stack" style={{ gap: 4 }}>
-                  <label className="faint">执行电脑主机</label>
+                  <label className="faint">使用哪台电脑</label>
                   <PocketSelect
-                    ariaLabel="执行电脑主机"
+                    ariaLabel="使用哪台电脑"
                     value={acp.deviceId || ""}
                     onValueChange={(v) => setAcp((prev) => ({ ...prev, deviceId: v || undefined }))}
                     options={[
@@ -999,17 +1017,17 @@ export function AssistantInlineConfigSpace() {
                 </div>
                 <div className="stack" style={{ gap: 4 }}>
                   <div className="row" style={{ justifyContent: "space-between" }}>
-                    <label className="faint">主 ACP Harness</label>
+                    <label className="faint">首选助手</label>
                     <button
                       type="button"
                       className="v3-asst-text-link"
                       onClick={() => void loadHarnesses(true)}
                     >
-                      重新探测
+                      重新查找
                     </button>
                   </div>
                   <PocketSelect
-                    ariaLabel="主 ACP Harness"
+                    ariaLabel="首选助手"
                     value={acp.harness}
                     onValueChange={(v) => setAcp((prev) => ({ ...prev, harness: v }))}
                     options={harnessOptions}
@@ -1020,7 +1038,7 @@ export function AssistantInlineConfigSpace() {
               <div className="v3-asst-inline-grid-2">
                 <div className="stack" style={{ gap: 4 }}>
                   <div className="row" style={{ justifyContent: "space-between" }}>
-                    <label className="faint">自由选择模型 ID（可手填任意模型）</label>
+                    <label className="faint">首选模型（可手填）</label>
                     <button
                       type="button"
                       className="v3-asst-text-link"
@@ -1033,7 +1051,7 @@ export function AssistantInlineConfigSpace() {
                     mono
                     value={acp.model ?? ""}
                     onChange={(e) => setAcp((prev) => ({ ...prev, model: e.target.value }))}
-                    placeholder="输入模型 ID，留空使用默认模型"
+                    placeholder="留空使用默认模型"
                   />
                   {acpModels.length > 0 ? (
                     <div className="row" style={{ gap: 4, flexWrap: "wrap", marginTop: 2 }}>
@@ -1051,7 +1069,7 @@ export function AssistantInlineConfigSpace() {
                   ) : null}
                 </div>
                 <div className="stack" style={{ gap: 4 }}>
-                  <label className="faint">思考深度与权限策略</label>
+                  <label className="faint">思考和授权</label>
                   <div className="row" style={{ gap: 8 }}>
                     <PocketSelect
                       ariaLabel="思考深度"
@@ -1060,7 +1078,7 @@ export function AssistantInlineConfigSpace() {
                       options={[...EFFORT_OPTIONS]}
                     />
                     <PocketSelect
-                      ariaLabel="ACP 权限策略"
+                      ariaLabel="何时询问我"
                       value={acp.permissionMode ?? "auto"}
                       onValueChange={(v) =>
                         setAcp((prev) => ({ ...prev, permissionMode: v === "ask" ? "ask" : "auto" }))
@@ -1076,7 +1094,7 @@ export function AssistantInlineConfigSpace() {
 
               {/* Ordered Fallback Chain */}
               <div className="stack" style={{ gap: 6 }}>
-                <label className="faint">自动回退链（主模型限流、超时或崩溃时按序切换）</label>
+                <label className="faint">备用顺序（忙碌或超时时自动切换）</label>
                 {(acp.fallbacks ?? []).map((fb, idx) => (
                   <div key={`${fb.harness ?? ""}-${fb.model ?? ""}-${idx}`} className="v3-asst-fallback-row">
                     <span className="mono">{idx + 1}.</span>
@@ -1085,6 +1103,7 @@ export function AssistantInlineConfigSpace() {
                     <button
                       type="button"
                       className="v3-asst-icon-del"
+                      aria-label={`移除第 ${idx + 1} 个备选模型`}
                       onClick={() =>
                         setAcp((prev) => ({
                           ...prev,
@@ -1098,7 +1117,7 @@ export function AssistantInlineConfigSpace() {
                 ))}
                 <div className="row" style={{ gap: 8 }}>
                   <PocketSelect
-                    ariaLabel="备选 Harness"
+                    ariaLabel="备用助手"
                     value={fbHarness}
                     onValueChange={setFbHarness}
                     options={harnessOptions}
@@ -1107,25 +1126,25 @@ export function AssistantInlineConfigSpace() {
                     mono
                     value={fbModel}
                     onChange={(e) => setFbModel(e.target.value)}
-                    placeholder="备选模型 ID"
+                    placeholder="备用模型"
                   />
                   <PocketButton size="sm" variant="soft" onClick={addFallbackCandidate}>
                     <Plus size={12} />
-                    <span>加回退</span>
+                    <span>添加备用</span>
                   </PocketButton>
                 </div>
               </div>
 
               <div className="row" style={{ justifyContent: "space-between", alignItems: "center" }}>
                 <div>
-                  <strong>所有本地 ACP 不可用时自动回退到模型模式</strong>
+                  <strong>电脑不可用时改用云端模型</strong>
                   <div className="faint" style={{ fontSize: 12 }}>
-                    电脑关机、离线或全部 ACP 候选失败时，无缝回退到云端模型，绝不断联
+                    电脑离线或助手都无法响应时，仍可以继续聊。
                   </div>
                 </div>
                 <PocketSwitch
                   checked={acp.fallbackToModel !== false}
-                  label="自动回退到模型模式"
+                  label="电脑不可用时改用云端模型"
                   onCheckedChange={(v) => setAcp((prev) => ({ ...prev, fallbackToModel: v }))}
                 />
               </div>
@@ -1138,20 +1157,20 @@ export function AssistantInlineConfigSpace() {
             <div className="row" style={{ justifyContent: "space-between", alignItems: "center" }}>
               <div className="v3-asst-card-title">
                 <Layers size={15} />
-                <strong>后台从助理</strong>
+                <strong>整理与提醒</strong>
               </div>
               <PocketSwitch
                 checked={subCfg.enabled}
-                label="启用后台从助理"
+                label="在后台自动整理"
                 onCheckedChange={(v) => setSubCfg((prev) => ({ ...prev, enabled: v }))}
               />
             </div>
             {subCfg.enabled ? (
               <div className="stack" style={{ gap: 8 }}>
                 <div className="stack" style={{ gap: 4 }}>
-                  <label className="faint">后台从助理模型（可选用更快的轻量模型，或跟随主模型）</label>
+                  <label className="faint">用哪个模型整理？</label>
                   <PocketSelect
-                    ariaLabel="后台从助理模型"
+                    ariaLabel="整理用的模型"
                     value={subCfg.model ? `${subCfg.model.provider}::${subCfg.model.model}` : ""}
                     onValueChange={(v) => {
                       if (!v) {
@@ -1169,17 +1188,17 @@ export function AssistantInlineConfigSpace() {
                   <LabeledCheckRow
                     checked={subCfg.autoMemory}
                     onCheckedChange={(v) => setSubCfg((prev) => ({ ...prev, autoMemory: v }))}
-                    label="自动提取并演进记忆（尊重主人规则，绝不覆盖置顶规则）"
+                    label="整理记忆，保留置顶内容"
                   />
                   <LabeledCheckRow
                     checked={subCfg.autoCalendar}
                     onCheckedChange={(v) => setSubCfg((prev) => ({ ...prev, autoCalendar: v }))}
-                    label="自动划掉已完成日历项 & 根据语义新建动态定时任务"
+                    label="勾掉已完成的日程，记下新安排"
                   />
                   <LabeledCheckRow
                     checked={subCfg.autoWake}
                     onCheckedChange={(v) => setSubCfg((prev) => ({ ...prev, autoWake: v }))}
-                    label="重要/紧急事件主动唤醒主助理（防刷屏抑制重复播报）"
+                    label="有重要消息时提醒我，避免重复打扰"
                   />
                 </div>
 
@@ -1196,14 +1215,15 @@ export function AssistantInlineConfigSpace() {
               onClick={() => void saveDualModeAndSub()}
             >
               <ShieldCheck size={13} />
-              <span>{savingEngine ? "保存中…" : "保存驱动与从助理配置"}</span>
+              <span>{savingEngine ? "保存中…" : "保存回复偏好"}</span>
             </PocketButton>
           </div>
         </div>
       </PocketCard>
-
-      {/* Inline existing AssistantSettings (Providers, Model Queue, Voice, Prompts) */}
-      <AssistantSettings subTab={settingsSubTab} onSubTab={setSettingsSubTab} />
+  );
+  return (
+    <div className="v3-asst-inline-page" ref={panel} data-testid="assistant-inline-config-space">
+      <AssistantSettings subTab={subTab} onSubTab={onSubTab} replyPanel={replyPanel} />
     </div>
   );
 }

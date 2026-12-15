@@ -1,6 +1,6 @@
 /**
  * Mobile chat pending prompt queue and fast-steer ("插队发送") controller.
- * Keeps parity with desktop's ChatGPT-style queue: when an agent is working, messages wait
+ * Keeps parity with the desktop queue: when an agent is working, messages wait
  * in a visible local queue above the composer and auto-send once the turn finishes (or can
  * interrupt & steer immediately with one tap).
  */

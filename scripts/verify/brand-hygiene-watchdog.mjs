@@ -1,18 +1,5 @@
 #!/usr/bin/env node
-/**
- * Brand Hygiene & Zero Other-Project Mention Watchdog Gate.
- *
- * Enforces the permanent repository rule: NEVER mention other projects,
- * competitor inspirations, or internal sibling project codenames (e.g., Orca,
- * Ibuki, Codex Dot, T3Code, etc.) in user-facing UI strings, prompts, docs,
- * or release notes.
- *
- * Can run as:
- *   1. One-shot blocking CI / pre-release gate:
- *      `node scripts/verify/brand-hygiene-watchdog.mjs`
- *   2. Continuous local background file watchdog (`--watch` mode):
- *      `node scripts/verify/brand-hygiene-watchdog.mjs --watch`
- */
+/** Scan product copy and source comments. Run once in CI or pass --watch for local changes. */
 import { existsSync, readdirSync, readFileSync, statSync, watch } from "node:fs";
 import { extname, join, relative } from "node:path";
 import { REPO_ROOT, isDirectRun, toPosixPath } from "./lib.mjs";
@@ -25,7 +12,7 @@ const SCAN_DIRS = [
   "docs/releases",
 ];
 
-const SCAN_EXTENSIONS = new Set([".ts", ".tsx", ".css", ".md"]);
+const SCAN_EXTENSIONS = new Set([".ts", ".tsx", ".js", ".jsx", ".mjs", ".css", ".md", ".html"]);
 
 /**
  * Only flag user-facing release notes from v0.3.32+ (keep historical archived release notes untouched)
@@ -46,120 +33,76 @@ function shouldScanFile(relPosix) {
   return true;
 }
 
-/**
- * Forbidden patterns in user-facing UI copy, prompts, and new release notes.
- * Carefully scoped so legitimate supported CLI harness names (Claude Code, Codex,
- * OpenCode, Gemini CLI, Cursor, OMP, OpenCU) and legitimate technical terms remain allowed,
- * while other-project/competitor/sibling-project branding and "参考/借鉴 XXX" copy fail closed.
- */
+// The policy itself must stay free of literal examples. Use Unicode regex escapes for
+// denied tokens and ASCII word boundaries so identifiers remain intact beside CJK copy.
 export const FORBIDDEN_BRAND_PATTERNS = [
   {
-    id: "other_project_orca",
-    label: "Forbidden external project mention (Orca)",
-    // Matches Orca in Chinese/UI strings or visible labels (ignores internal file/import identifiers if outside strings)
-    regex: /(["'`>][^"'`<\n]*?\bOrca\b[^"'`<\n]*?["'`<]|Orca\s*(?:风格|机制|协议|模式|架构|休眠|单飞)|(?:参考|借鉴)\s*Orca)/gi,
-    releaseNotesRegex: /\bOrca\b/gi,
+    id: "external_name",
+    label: "External project or product name",
+    regex: /\b(?:\u004frca|\u0049buki|\u00543[\s_-]*Code|\u0043odex[\s_-]*Dot|\u0043hatGPT|\u0043odexBar|\u0063mux|(?:Open)?\u004duse|\u0043herry\s*Studio|\u0064sh-(?:bili|drop))\b|\u4f0a\u5439|\u5c0f\u5439|\u8c46\u5305|\u963f\u58a8/giu,
   },
   {
-    id: "other_project_ibuki",
-    label: "Forbidden sibling project mention (Ibuki / 伊吹 / 小吹)",
-    regex: /(\bIbuki\b|伊吹|小吹)/gi,
-    releaseNotesRegex: /(\bIbuki\b|伊吹|小吹)/gi,
+    id: "external_reference",
+    label: "External design or implementation reference",
+    regex: /\b(?:\u0041lma|\u004fvis|\u0045go|\u0047rok|\u0044ot|\u0044eepSeek(?:[- ]Harness)?|\u0056S Code|\u0043hatUI)\b\s*(?:[- ](?:style|inspired|aligned)\b|风格|样式|面板|交互)|\b(?:inspired by|model{1,2}ed (?:on|after))\s+[A-Z]\w*|\u501f\u9274|\u53c2\u8003\s*(?:\u0043odex\b|[^\n。，“”<>]{1,36}(?:协议|风格|机制))/giu,
   },
   {
-    id: "other_project_codex_dot",
-    label: "Forbidden external feature mention (Codex Dot / Dot 风格)",
-    regex: /(Codex\s+Dot|Dot\s*(?:风格|样式|面板|交互)|参考\s*Codex)/gi,
-    releaseNotesRegex: /(Codex\s+Dot|Dot\s*(?:风格|样式|面板|交互)|参考\s*Codex)/gi,
+    // Client labels must use the feature name. The assistant prompt also accepts
+    // legacy command aliases as input when routing requests to the correct tool.
+    id: "external_client_label",
+    label: "External reference in a client label or comment",
+    regex: /\b\u0045go\s*(?:空间|浏览器)|\b(?:\u0041lma|\u004fvis|\u0047rok)\s+(?:architectural|attention center|Bot|Orbital|circular|period|Agents Home)|\b\u0056S Code\s+(?:Material|Seti)|\u81f4\u656c\s+[A-Z]/giu,
+    clientOnly: true,
   },
   {
-    id: "other_project_t3code_muse",
-    label: "Forbidden external project mention (T3Code / Muse 风格 / dsh-bili)",
-    regex: /(T3\s*Code\s*(?:风格|样式|机制)|dsh-bili|豆包|阿墨)/gi,
-    releaseNotesRegex: /(T3\s*Code|T3Code|Muse\s*风格|dsh-bili|豆包|阿墨)/gi,
+    id: "retired_client_copy",
+    label: "Retired navigation or settings wording",
+    regex: /\u8fde\u63a5\u5668|\u5b9a\u65f6\u4e0e\u8fde\u63a5|\u5de5\u5177\u7bb1|\u914d\u7f6e/gu,
+    clientOnly: true,
   },
   {
     id: "raw_internal_api_in_ui_copy",
-    label: "Forbidden raw internal /v1/ API path exposed in user-facing UI copy",
-    regex: /`\/v1\/assistant\/[^`]+`|(?:推送到|调用|发送到)\s*['"`]?\/v1\/[a-z0-9/_-]+/gi,
-    releaseNotesRegex: null,
+    label: "Raw internal API path in user-facing copy",
+    regex: /`\/v1\/assistant\/[^`]+`|(?:[\u3400-\u9fff][^\n`'"<>]{0,32}\s*['"`]?|>\s*)\/v1\/[a-z0-9/_-]+/gi,
     jsxOnly: true,
   },
 ];
 
-/** Exact legacy sanitizer lines that explicitly strip forbidden legacy companion names rather than displaying them. */
-function isLegacyNameSanitizerLine(rel, line) {
-  return (
-    rel.endsWith("assistantAvatarStore.ts") &&
-    /!==\s*"阿墨"|=== "阿墨"|LEGACY_COMPANION_NAME/.test(line)
-  );
-}
-
-function walkFiles(dirAbs, out) {
-  if (!existsSync(dirAbs)) return;
-  for (const entry of readdirSync(dirAbs, { withFileTypes: true })) {
+function walkFiles(root, dir, out) {
+  if (!existsSync(dir)) return;
+  for (const entry of readdirSync(dir, { withFileTypes: true })) {
     if (entry.name === "node_modules" || entry.name === "dist" || entry.name.startsWith(".")) continue;
-    const full = join(dirAbs, entry.name);
-    if (entry.isDirectory()) {
-      walkFiles(full, out);
-    } else if (entry.isFile()) {
-      const rel = toPosixPath(relative(REPO_ROOT, full));
+    const full = join(dir, entry.name);
+    if (entry.isDirectory()) walkFiles(root, full, out);
+    else if (entry.isFile()) {
+      const rel = toPosixPath(relative(root, full));
       if (shouldScanFile(rel)) out.push({ full, rel });
     }
   }
 }
 
-/**
- * Strips single-line `//` and block comments when scanning TS/TSX/CSS so we focus strictly on
- * user-facing UI copy, JSX text, string literals, and release notes (never flagging pure code comments
- * in legacy files while strictly guarding every user-visible string and every release note).
- */
-function stripCodeComments(content, ext) {
-  if (ext === ".md") return content;
-  return content
-    .replace(/\/\*[\s\S]*?\*\//g, (m) => m.replace(/[^\n]/g, " "))
-    .replace(/(^|[^:\\])\/\/[^\n]*/g, (m, prefix) => `${prefix}${" ".repeat(m.length - prefix.length)}`);
+/** Scan untouched source so JSX, comments, URLs and strings keep their original line numbers. */
+export function scanBrandText(file, text) {
+  const findings = [];
+  for (const rule of FORBIDDEN_BRAND_PATTERNS) {
+    if (rule.clientOnly && !/^apps\/(?:desktop|mobile|site)\/src\//.test(file)) continue;
+    if (rule.jsxOnly && !/\.[jt]sx$/.test(file)) continue;
+    let line = 1;
+    let cursor = 0;
+    for (const match of text.matchAll(rule.regex)) {
+      while (cursor < match.index) {
+        if (text[cursor++] === "\n") line++;
+      }
+      findings.push({ file, line, ruleId: rule.id, label: rule.label, match: match[0].slice(0, 80) });
+    }
+  }
+  return findings;
 }
 
 export function scanBrandHygiene(rootDir = REPO_ROOT) {
   const files = [];
-  for (const relDir of SCAN_DIRS) {
-    walkFiles(join(rootDir, relDir), files);
-  }
-  const findings = [];
-  for (const { full, rel } of files) {
-    let raw;
-    try {
-      raw = readFileSync(full, "utf8");
-    } catch {
-      continue;
-    }
-    const isReleaseNote = rel.startsWith("docs/releases/");
-    const ext = extname(rel);
-    const body = stripCodeComments(raw, ext);
-    const lines = body.split("\n");
-    for (let i = 0; i < lines.length; i += 1) {
-      const line = lines[i];
-      if (!line || !line.trim()) continue;
-      if (isLegacyNameSanitizerLine(rel, line)) continue;
-      for (const rule of FORBIDDEN_BRAND_PATTERNS) {
-        if (rule.jsxOnly && ext !== ".tsx") continue;
-        const re = isReleaseNote ? rule.releaseNotesRegex : rule.regex;
-        if (!re) continue;
-        re.lastIndex = 0;
-        const m = re.exec(line);
-        if (m) {
-          findings.push({
-            file: rel,
-            line: i + 1,
-            ruleId: rule.id,
-            label: rule.label,
-            match: m[0].slice(0, 80),
-          });
-        }
-      }
-    }
-  }
+  for (const dir of SCAN_DIRS) walkFiles(rootDir, join(rootDir, dir), files);
+  const findings = files.flatMap(({ full, rel }) => scanBrandText(rel, readFileSync(full, "utf8")));
   return { scannedFiles: files.length, findings };
 }
 

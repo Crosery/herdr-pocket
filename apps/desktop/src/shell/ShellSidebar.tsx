@@ -47,8 +47,6 @@ import {
   subscribeSpaceDrag,
 } from "../lib/fileDrag";
 import { assistantStore } from "../lib/assistant";
-import { autoResumeStore } from "../lib/autoResume";
-import { restoreCacheStore } from "../components/SessionRecoveryModal";
 import { assistantAvatarStore, resolveAssistantAvatarAsset } from "../lib/assistantAvatarStore";
 import { hasWorkingSubagents, isOnlySubagentsWorking, lastChange, listGroup, shortAgo, type ListGroup } from "./agentInfo";
 import { pullHostDocNow } from "./herdrDocSync";
@@ -87,7 +85,6 @@ import {
   focusTabPane,
   moveTabToSpace,
   openAgentTab,
-  openRecoveryModal,
   openSettingsFrame,
   openTasksTab,
   renameSpaceInShellStore,
@@ -1025,67 +1022,6 @@ export const ShellSidebar = memo(function ShellSidebar({
   const handleSelectSpace = useCallback((next: string | null) => {
     setSelectedSpace(next, (k) => allByKeyRef.current.get(k), spacesMapRef.current);
   }, []);
-  const restoreByHost = restoreCacheStore.use((s) => s.byHost);
-  const autoWakeSleeping = autoResumeStore.use((s) => s.autoWakeSleepingOnOpen);
-  const [wakingSleepKey, setWakingSleepKey] = useState<string | null>(null);
-  const sleepingSessions = useMemo(() => {
-    const liveKeys = new Set<string>();
-    const liveSessionIds = new Set<string>();
-    for (const a of Object.values(allByKey)) {
-      liveKeys.add(a.key);
-      if (a.sessionKey) liveSessionIds.add(a.sessionKey);
-    }
-    const out: Array<{ hostId: string; item: (typeof restoreByHost)[string]["items"][number] }> = [];
-    for (const [hostId, snap] of Object.entries(restoreByHost)) {
-      for (const item of snap?.items ?? []) {
-        if (item.source === "live") continue;
-        if (item.liveAgentKey && liveKeys.has(item.liveAgentKey)) continue;
-        if (item.sessionKey && liveSessionIds.has(item.sessionKey)) continue;
-        out.push({ hostId, item });
-      }
-    }
-    out.sort((a, b) => (b.item.lastSeenAt ?? 0) - (a.item.lastSeenAt ?? 0));
-    return out.slice(0, 12);
-  }, [allByKey, restoreByHost]);
-
-  const handleWakeSleepingSession = useCallback(
-    async (hostId: string, item: (typeof restoreByHost)[string]["items"][number]) => {
-      if (!autoWakeSleeping) {
-        openRecoveryModal();
-        return;
-      }
-      const wakeId = `${hostId}:${item.id}`;
-      if (wakingSleepKey === wakeId) return;
-      setWakingSleepKey(wakeId);
-      setWorkbenchMode("work");
-      toast(`正在按命令快速恢复 ${item.harness}${item.title ? ` · ${item.title}` : ""}…`);
-      try {
-        const res = await rpcCall(
-          hostId,
-          "restore.resume",
-          {
-            id: item.id,
-            ...(item.address ? { address: item.address } : {}),
-            ...(item.sessionKey ? { sessionKey: item.sessionKey } : {}),
-            ...(item.spaceId ? { space: item.spaceId } : {}),
-          },
-          30_000,
-        );
-        const resumedAgent = res.resumed[0]?.agent ?? res.existingAgent;
-        if (resumedAgent) {
-          openAgentTab(resumedAgent, "chat");
-        } else {
-          toast(res.errors[0] || "未能唤醒该休眠会话", true);
-        }
-      } catch (err) {
-        toast((err as Error)?.message || "恢复休眠会话失败", true);
-      } finally {
-        setWakingSleepKey((cur) => (cur === wakeId ? null : cur));
-      }
-    },
-    [autoWakeSleeping, toast, wakingSleepKey],
-  );
-
   const handleOpenAgent = useCallback((a: Agent, mods: { altKey: boolean; shiftKey: boolean }) => {
     setWorkbenchMode("work");
     if (mods.altKey) {
@@ -1704,7 +1640,7 @@ export const ShellSidebar = memo(function ShellSidebar({
         ) : null}
       </div>
 
-      {/* ChatGPT / Dot style top primary navigation — left sidebar stays persistent across Xiaoyang & Work */}
+      {/* Primary navigation — left sidebar stays persistent across Xiaoyang & Work */}
       <nav className="v3-primary-nav" aria-label="快捷入口">
         <button
           type="button"
@@ -2327,44 +2263,6 @@ export const ShellSidebar = memo(function ShellSidebar({
             {!inScope.length && !collapsed ? (
               <div className="v3-empty-line">
                 {!server ? "连上中转服务器后，各台电脑上的 Agent 会出现在这里。" : link !== "online" ? "连上以后，Agent 会出现在这里。" : "还没有 Agent。点“空间”右边的 + 新建一个。"}
-              </div>
-            ) : null}
-            {sleepingSessions.length > 0 && !collapsed ? (
-              <div className="v3-group" data-testid="sidebar-sleeping-sessions">
-                <button
-                  type="button"
-                  className="v3-group-head"
-                  aria-expanded={!folded.includes("sleeping")}
-                  onClick={() => toggleFold("sleeping")}
-                >
-                  <span className="truncate">休眠会话 · 点进即恢复</span>
-                  <span className="v3-count">{sleepingSessions.length}</span>
-                  {folded.includes("sleeping") ? <ChevronRight size={12} /> : <ChevronDown size={12} className="hover-only" />}
-                </button>
-                {folded.includes("sleeping")
-                  ? null
-                  : sleepingSessions.map(({ hostId, item }) => {
-                      const wakeKey = `${hostId}:${item.id}`;
-                      const waking = wakingSleepKey === wakeKey;
-                      const spaceLabel = item.spaceId;
-                      return (
-                        <button
-                          key={wakeKey}
-                          type="button"
-                          className="v3-row v3-agent dim"
-                          data-testid={`sleeping-session-${item.id}`}
-                          disabled={waking}
-                          title={`点进自动恢复（${item.harness}${spaceLabel ? ` · ${spaceLabel}` : ""}）`}
-                          onClick={() => void handleWakeSleepingSession(hostId, item)}
-                        >
-                          <VendorIcon harness={item.harness} isShell={false} size={14} />
-                          <span className="grow truncate" style={{ textAlign: "left" }}>
-                            {waking ? `恢复中… ${item.title || item.harness}` : item.title || item.sessionKey || item.harness}
-                          </span>
-                          {spaceLabel ? <span className="v3-group-meta">{spaceLabel}</span> : null}
-                        </button>
-                      );
-                    })}
               </div>
             ) : null}
           </div>

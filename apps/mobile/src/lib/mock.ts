@@ -2,6 +2,7 @@
  * In-memory fake relay used when the server URL is `mock://demo`.
  * Lets the whole UI be demoed without a relay or a computer.
  */
+import { createDemoRestoreSettings } from "./restoreSettings";
 import {
   createDemoToolUpdates,
   livePeer,
@@ -476,7 +477,7 @@ function conversation(session: string): ConvEvent[] {
     e({ kind: "reasoning", text: "先看一下和弦图组件现在是怎么渲染的，再找出迁移脚本目录里哪些已经不用了。" }, 4000),
     e({ kind: "tool_call", call_id: "c1", name: "Bash", input: { command: "rg -l ChordDiagram src/ | head" } }, 6000),
     e({ kind: "tool_call", call_id: "c0", name: "Task", input: { description: "找出不再被引用的迁移脚本", subagent_type: "Explore" } }, 6500),
-    e({ kind: "tool_result", call_id: "c0", name: "Task", output: "找到 3 个没有被任何代码或配置引用的迁移脚本。", is_error: false }, 7500),
+    e({ kind: "tool_result", call_id: "c0", name: "Task", output: "找到 3 个没有被任何代码或设置引用的迁移脚本。", is_error: false }, 7500),
     e({ kind: "tool_call", call_id: "c0b", name: "Task", input: { description: "检查和弦图滑动的无障碍标签", subagent_type: "general-purpose" } }, 7600),
     e({ kind: "tool_result", call_id: "c1", name: "Bash", output: "src/components/ChordDiagram.tsx\nsrc/screens/SongScreen.tsx\nsrc/screens/PracticeScreen.tsx", is_error: false }, 8000),
     e({ kind: "tool_call", call_id: "c2", name: "Edit", input: { file_path: "src/components/ChordDiagram.tsx", old_string: "<View>", new_string: "<PagerView>" } }, 20_000),
@@ -499,7 +500,7 @@ function conversation(session: string): ConvEvent[] {
 const SUBS: Record<string, { parent: string; info: Omit<SubSession, "key" | "parent"> }> = {
   "claude:demo-1/agent-a1": {
     parent: "claude:demo-1",
-    info: { parentCall: "c0", harness: "claude-code", title: "找出不再被引用的迁移脚本", preview: "在 migrations/ 里找出没有被代码或配置引用的 SQL 文件，列出路径和最后修改时间", model: "claude-sonnet-5-5", status: "idle", statusSince: now() - 9 * MIN, startedAt: now() - 11 * MIN, updatedAt: now() - 9 * MIN, costUsd: 0.21, children: 1 },
+    info: { parentCall: "c0", harness: "claude-code", title: "找出不再被引用的迁移脚本", preview: "在 migrations/ 里找出没有被代码或设置引用的 SQL 文件，列出路径和最后修改时间", model: "claude-sonnet-5-5", status: "idle", statusSince: now() - 9 * MIN, startedAt: now() - 11 * MIN, updatedAt: now() - 9 * MIN, costUsd: 0.21, children: 1 },
   },
   "claude:demo-1/agent-b2": {
     parent: "claude:demo-1",
@@ -507,7 +508,7 @@ const SUBS: Record<string, { parent: string; info: Omit<SubSession, "key" | "par
   },
   "claude:demo-1/agent-a1/agent-g1": {
     parent: "claude:demo-1/agent-a1",
-    info: { parentCall: "a2", harness: "claude-code", title: "核对 CI 配置里的迁移引用", preview: "在 .github/workflows 和 scripts/ 里搜这 3 个迁移文件名，确认没有被部署脚本用到", model: "claude-haiku-5-5", status: "idle", statusSince: now() - 10 * MIN, startedAt: now() - 10.5 * MIN, updatedAt: now() - 10 * MIN, costUsd: 0.01, children: 0 },
+    info: { parentCall: "a2", harness: "claude-code", title: "核对 CI 设置里的迁移引用", preview: "在 .github/workflows 和 scripts/ 里搜这 3 个迁移文件名，确认没有被部署脚本用到", model: "claude-haiku-5-5", status: "idle", statusSince: now() - 10 * MIN, startedAt: now() - 10.5 * MIN, updatedAt: now() - 10 * MIN, costUsd: 0.01, children: 0 },
   },
 };
 
@@ -530,7 +531,7 @@ function subConversation(sub: string): ConvEvent[] {
   ];
   if (s?.info.children) {
     out.push(
-      e({ kind: "tool_call", call_id: "a2", name: "Task", input: { description: "核对 CI 配置里的迁移引用" } }, 8000),
+      e({ kind: "tool_call", call_id: "a2", name: "Task", input: { description: "核对 CI 设置里的迁移引用" } }, 8000),
       e({ kind: "tool_result", call_id: "a2", name: "Task", output: "CI 和部署脚本里都没有引用。", is_error: false }, 20_000),
     );
   }
@@ -1001,6 +1002,8 @@ function publish() {
   useLive.setState({ devices: Object.fromEntries(devices.map((d) => [d.id, d])), agents: byHost, hasSnapshot: true });
 }
 
+const demoRestoreSettings = createDemoRestoreSettings();
+
 export function mockLink(): Link {
   devices = makeDevices();
   agents = makeAgents();
@@ -1101,6 +1104,9 @@ export function mockLink(): Link {
     async call(_to: string, method: RpcMethod, params: unknown) {
       await new Promise((r) => setTimeout(r, 180));
       const p = (params ?? {}) as { agent?: string; sub?: string; text?: string; keys?: string[]; before?: string; limit?: number; lite?: boolean; space?: string; spaceName?: string; spaceId?: string; folder?: string; launcher?: string; task?: string; modelId?: string; thinkingLevel?: string; roleSlot?: OmpModelRole; target?: ModelSwitchTarget; question?: string };
+      if (String(method) === "restore.settings.get" || String(method) === "restore.settings.set") {
+        return demoRestoreSettings(_to, method, params);
+      }
       switch (method) {
         case "agents.list":
           return { agents };
@@ -1941,7 +1947,7 @@ export function mockLink(): Link {
             if (!q) return true;
             return `${it.title ?? ""} ${it.harness} ${it.cwd ?? ""}`.toLowerCase().includes(q);
           });
-          return { autoResume: true, unifloReady: true, trackedLostCount: 0, items };
+          return { ...demoRestoreSettings(_to, method), unifloReady: true, trackedLostCount: 0, items };
         }
         case "restore.resume": {
           const rp = (params ?? {}) as { id?: string };
@@ -2119,7 +2125,7 @@ function demoReminders(): Reminder[] {
     { id: "r-demo-1", text: "该看一眼桌宠动画的进度了，顺便看看帧率有没有打到日志里", createdAt: t - 5 * MIN, dueAt: t + 25 * MIN, agent: agentKey(HOST_A, "hc", "t4f"), until: "finished" },
     {
       id: "r-demo-2",
-      text: "把 notes-cli 0.2.8 的发布说明发到群里：先列三个修复（导出时中文文件名乱码、同步冲突时丢了最后一次编辑、Windows 上路径大小写不一致），再写升级步骤，最后提醒大家旧的配置文件要手动迁移，不然启动会报错，迁移命令在 README 的“升级”一节。",
+      text: "把 notes-cli 0.2.8 的发布说明发到群里：先列三个修复（导出时中文文件名乱码、同步冲突时丢了最后一次编辑、Windows 上路径大小写不一致），再写升级步骤，最后提醒大家旧的设置文件要手动迁移，不然启动会报错，迁移命令在 README 的“升级”一节。",
       createdAt: t - 50 * MIN,
       dueAt: tomorrow.getTime(),
     },

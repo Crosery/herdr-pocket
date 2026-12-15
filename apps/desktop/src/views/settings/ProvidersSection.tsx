@@ -31,9 +31,10 @@ import {
 import { VendorIcon } from "../../components/MascotAndVendor";
 import { ModelBrandIcon } from "../../components/ModelBrandIcon";
 import { PocketBadge, PocketButton, PocketCheckbox, PocketInput, PocketSelect, PocketSwitch, useToast } from "../../components/PocketUI";
-import { fetchAssistantProviderModels, saveAssistantConfig } from "../../lib/assistant";
+import { assistantActionError, fetchAssistantProviderModels, saveAssistantConfig } from "../../lib/assistant";
 import {
   assistantDriverStore,
+  resolveEffectiveDriverAgent,
   setAssistantDriverMode,
   setAssistantPreferredHarness,
 } from "../../lib/assistantDriver";
@@ -71,17 +72,18 @@ function deriveProviderId(presetId: string | null, label: string, url: string, e
   return `gw-${Date.now().toString(36).slice(-4)}`;
 }
 
-const HARNESS_DRIVER_PRESETS: ReadonlyArray<{ id: string; label: string; desc: string }> = [
-  { id: "claude-code", label: "Claude Code", desc: "本机 Claude Code 会话与工具链" },
-  { id: "codex", label: "Codex", desc: "OpenAI Codex 本地终端代理" },
-  { id: "antigravity", label: "Antigravity", desc: "AGY 蜂群协同与多工具代理" },
-  { id: "omp", label: "OMP", desc: "Oh-My-Pi 轻量本地代理" },
-  { id: "opencode", label: "OpenCode", desc: "开源本地编码代理" },
-  { id: "gemini", label: "Gemini CLI", desc: "Google Gemini 本地代理" },
-  { id: "kimi", label: "Kimi CLI", desc: "Kimi 本地命令行代理" },
-  { id: "dsh", label: "DeepSeek Harness", desc: "dsh-tui 本地代理" },
+const HARNESS_DRIVER_PRESETS = [
+  { id: "claude-code", label: "Claude Code" },
+  { id: "codex", label: "Codex" },
+  { id: "antigravity", label: "Antigravity" },
+  { id: "omp", label: "OMP" },
+  { id: "opencode", label: "OpenCode" },
+  { id: "gemini", label: "Gemini CLI" },
+  { id: "kimi", label: "Kimi CLI" },
+  { id: "dsh", label: "dsh" },
 ];
 
+// 本地 Agent Harness 绑定已有会话，独立于助理后台的回复偏好。显示和发送必须解析到同一个会话。
 function AgentHarnessDriverPanel() {
   const toast = useToast();
   const driverMode = assistantDriverStore.use((s) => s.mode);
@@ -117,10 +119,7 @@ function AgentHarnessDriverPanel() {
     return filtered.length > 0 ? filtered : onlineAgents;
   }, [onlineAgents, preferredHarness]);
 
-  const effectiveAgent = useMemo(
-    () => onlineAgents.find((a) => a.key === driverAgentKey) ?? matchingAgents[0] ?? null,
-    [driverAgentKey, matchingAgents, onlineAgents],
-  );
+  const { agent: effectiveAgent, explicitBindingOffline } = resolveEffectiveDriverAgent(driverAgentKey, onlineAgents);
 
   return (
     <div className="pv-detail-card pv-harness-studio" data-testid="assistant-harness-driver-panel">
@@ -132,9 +131,9 @@ function AgentHarnessDriverPanel() {
             </span>
             <div className="pv-detail-titles">
               <div className="pv-detail-title-row">
-                <h3>本地 Agent Harness 驱动</h3>
+                <h3>用已有会话回复</h3>
                 <PocketBadge tone={driverMode === "agent" ? "mint" : "neutral"}>
-                  {driverMode === "agent" ? "当前启用" : "待命"}
+                  {driverMode !== "agent" ? "待命" : effectiveAgent ? "当前启用" : "离线"}
                 </PocketBadge>
               </div>
             </div>
@@ -146,7 +145,7 @@ function AgentHarnessDriverPanel() {
                 variant="soft"
                 onClick={() => {
                   setAssistantDriverMode("model");
-                  toast("已切回云端模型驱动");
+                  toast("已切回模型回复");
                 }}
               >
                 <Cpu size={13} />
@@ -156,26 +155,28 @@ function AgentHarnessDriverPanel() {
               <PocketButton
                 size="sm"
                 variant="primary"
+                disabled={!effectiveAgent}
                 onClick={() => {
-                  setAssistantDriverMode("agent", effectiveAgent?.key ?? null);
-                  toast("已切换为本地 Agent Harness 驱动");
+                  if (!effectiveAgent) return;
+                  setAssistantDriverMode("agent", effectiveAgent.key);
+                  toast("已切换到所选会话");
                 }}
               >
                 <Sparkles size={13} />
-                <span>启用 Agent 驱动</span>
+                <span>使用此会话</span>
               </PocketButton>
             )}
           </div>
         </div>
         <div className="pv-detail-sub">
-          <span>让本机已有的 Coding Agent 直接驱动小羊，免额外云端 API 费用，且天然拥有本地文件与终端能力</span>
+          <span>{explicitBindingOffline ? "选过的会话已离线。你可以等它回来，或另选一个。" : "选择电脑上已打开的会话，继续之前的工作。"}</span>
         </div>
       </div>
 
       <div className="pv-harness-sec">
         <div className="pv-harness-sec-hd">
-          <span>首选本地 Agent Harness</span>
-          <span className="faint">选择小羊优先绑定的本地工具类型</span>
+          <span>首选助手</span>
+          <span className="faint">优先使用它的在线会话</span>
         </div>
         <div className="pv-harness-grid">
           {HARNESS_DRIVER_PRESETS.map((preset) => {
@@ -185,6 +186,7 @@ function AgentHarnessDriverPanel() {
               <button
                 key={preset.id}
                 type="button"
+                aria-pressed={active}
                 className={`pv-harness-card${active ? " is-active" : ""}`}
                 onClick={() => {
                   setAssistantPreferredHarness(active ? null : preset.id);
@@ -200,7 +202,7 @@ function AgentHarnessDriverPanel() {
                 </span>
                 <span className="pv-harness-meta">
                   <strong className="truncate">{preset.label}</strong>
-                  <small className="truncate">{count > 0 ? `${count} 个在线会话` : preset.desc}</small>
+                  <small className="truncate">{count > 0 ? `${count} 个在线会话` : "暂无在线会话"}</small>
                 </span>
                 {active ? <Check size={14} className="pv-harness-check" /> : null}
               </button>
@@ -215,7 +217,7 @@ function AgentHarnessDriverPanel() {
           <span className="faint">小羊收到的消息与拖入文件会直达所选会话</span>
         </div>
         {matchingAgents.length === 0 ? (
-          <div className="pv-harness-empty">当前没有在线 Agent 会话；在任意电脑启动一个 Agent 后即可一键绑定。</div>
+          <div className="pv-harness-empty">先在电脑上打开一个会话，就能在这里选择它。</div>
         ) : (
           <div className="pv-harness-sessions">
             {matchingAgents.slice(0, 10).map((a) => {
@@ -228,7 +230,7 @@ function AgentHarnessDriverPanel() {
                   className={`pv-harness-session-row${selected ? " is-active" : ""}`}
                   onClick={() => {
                     setAssistantDriverMode("agent", a.key);
-                    toast(`已绑定驱动会话：${a.title || a.localId}`);
+                    toast(`已选用会话「${a.title || a.name || a.harness}」`);
                   }}
                 >
                   <VendorIcon harness={a.harness || "agent"} isShell={false} size={15} />
@@ -252,7 +254,7 @@ function AgentHarnessDriverPanel() {
 }
 
 /**
- * Orca / Cherry Studio inspired Dual-Driver Two-Column Master-Detail Workbench for Xiaoyang Assistant:
+ * Two-column provider and local agent configuration for the assistant:
  * - Left column: Active Driver Switcher (Cloud Model vs Local Agent Harness) + Local Agent Harness entry + Cloud Model Fallback Queue + Providers Rail + pinned footer (zero awkward void)
  * - Right column: Local Agent Harness Studio, Fallback Queue, or Selected Provider Detail
  */
@@ -308,7 +310,7 @@ export function ProviderMasterDetailWorkbench({
         setSelected(next?.id ?? "__queue__");
       }
     } catch (e) {
-      toast((e as Error).message || "删除服务商失败", true);
+      toast(assistantActionError(e, "删除服务商失败"), true);
     } finally {
       setDeletingId(null);
     }
@@ -323,9 +325,9 @@ export function ProviderMasterDetailWorkbench({
     try {
       await saveAssistantConfig({ rev: cfg.rev, reset: true });
       setAskResetAll(false);
-      toast("已恢复成服务器默认配置");
+      toast("已恢复成服务器默认设置");
     } catch (e) {
-      toast((e as Error).message, true);
+      toast(assistantActionError(e, "未能保存更改，请重试"), true);
     } finally {
       setResettingAll(false);
     }
@@ -334,8 +336,8 @@ export function ProviderMasterDetailWorkbench({
   return (
     <div className="pv-studio" data-testid="assistant-providers-studio">
       {/* Left Rail: Unified Dual-Driver Column (Cloud Model + Local Agent Harness) */}
-      <aside className="pv-studio-rail" aria-label="助理驱动与服务商列">
-        <div className="pv-driver-seg" role="tablist" aria-label="私人助理驱动方式">
+      <aside className="pv-studio-rail" aria-label="对话与模型服务">
+        <div className="pv-driver-seg" role="tablist" aria-label="由谁回复">
           <button
             type="button"
             role="tab"
@@ -347,7 +349,7 @@ export function ProviderMasterDetailWorkbench({
             }}
           >
             <Cpu size={12.5} />
-            <span>模型驱动</span>
+            <span>使用模型</span>
           </button>
           <button
             type="button"
@@ -360,7 +362,7 @@ export function ProviderMasterDetailWorkbench({
             }}
           >
             <Terminal size={12.5} />
-            <span>Agent 驱动</span>
+            <span>使用会话</span>
           </button>
         </div>
 
@@ -377,10 +379,10 @@ export function ProviderMasterDetailWorkbench({
             <Terminal size={14} />
           </span>
           <span className="pv-rail-meta">
-            <strong className="truncate">本地 Agent Harness</strong>
+            <strong className="truncate">电脑上的会话</strong>
             <small className="truncate">
               <span className={`pv-rail-dot${driverMode === "agent" ? " ok" : ""}`} aria-hidden="true" />
-              <span>{preferredHarness ? `首选 ${preferredHarness}` : "Claude / Codex / AGY"}</span>
+              <span>{preferredHarness ? `首选 ${preferredHarness}` : "选择已有会话"}</span>
             </small>
           </span>
           {driverMode === "agent" ? <span className="pv-rail-live-tag">启用</span> : null}
@@ -399,8 +401,8 @@ export function ProviderMasterDetailWorkbench({
             <Layers size={14} />
           </span>
           <span className="pv-rail-meta">
-            <strong className="truncate">模型回退链</strong>
-            <small className="truncate is-plain">拖拽排序 · 故障顺延</small>
+            <strong className="truncate">首选和备用模型</strong>
+            <small className="truncate is-plain">按顺序自动切换</small>
           </span>
           <span className="pv-rail-count mono num">{cfg.models.length}</span>
         </button>
@@ -422,7 +424,7 @@ export function ProviderMasterDetailWorkbench({
           </button>
         </div>
 
-        <div className="pv-rail-list" role="listbox" aria-label="已配置服务商">
+        <div className="pv-rail-list" role="listbox" aria-label="已添加的服务商">
           {cfg.providers.length === 0 ? (
             <div className="pv-rail-empty">暂无服务商，点上方添加</div>
           ) : (
@@ -554,7 +556,7 @@ export function ResetSection({ cfg }: { cfg: AssistantConfigView }) {
       <div className="mm-card mm-reset">
         <div className="mm-reset-text">
           <strong>恢复成服务器上的设置</strong>
-          <span>{!cfg.edited ? "当前使用的就是服务器默认配置" : "撤掉所有自定义改动，回到服务器初始设置"}</span>
+          <span>{!cfg.edited ? "当前使用的就是服务器默认设置" : "撤掉所有自定义改动，回到服务器初始设置"}</span>
         </div>
         <div className="mm-panel-buttons">
           {ask ? (
@@ -573,9 +575,9 @@ export function ResetSection({ cfg }: { cfg: AssistantConfigView }) {
               try {
                 await saveAssistantConfig({ rev: cfg.rev, reset: true });
                 setAsk(false);
-                toast("已恢复成服务器默认配置");
+                toast("已恢复成服务器默认设置");
               } catch (e) {
-                toast((e as Error).message, true);
+                toast(assistantActionError(e, "未能保存更改，请重试"), true);
               } finally {
                 setBusy(false);
               }
@@ -667,7 +669,7 @@ function ProviderEditor({
     } catch (e) {
       if (scanSeq.current !== seq) return;
       setScanned([]);
-      setScanError((e as Error).message);
+      setScanError(assistantActionError(e, "无法读取模型，请重试"));
     } finally {
       if (scanSeq.current === seq) setScanning(false);
     }
@@ -711,7 +713,7 @@ function ProviderEditor({
       await saveAssistantConfig({ rev: cfg.rev, models: next });
       toast(enable ? `已启用 ${modelName}` : `已停用 ${modelName}`);
     } catch (e) {
-      toast((e as Error).message, true);
+      toast(assistantActionError(e, "未能保存更改，请重试"), true);
     } finally {
       setSaving(false);
     }
@@ -738,7 +740,7 @@ function ProviderEditor({
       for (const m of added) void testModel(m);
       onSaved?.(id);
     } catch (e) {
-      toast((e as Error).message, true);
+      toast(assistantActionError(e, "未能保存更改，请重试"), true);
     } finally {
       setSaving(false);
     }
@@ -758,7 +760,7 @@ function ProviderEditor({
       setAsk(null);
       onDeleted?.();
     } catch (e) {
-      toast((e as Error).message, true);
+      toast(assistantActionError(e, "未能保存更改，请重试"), true);
     } finally {
       setSaving(false);
     }
@@ -769,11 +771,11 @@ function ProviderEditor({
     setSaving(true);
     try {
       await saveAssistantConfig({ rev: cfg.rev, providers: [{ id: current.id, reset: true }] });
-      toast(`「${providerName(current)}」已恢复为服务器默认配置`);
+      toast(`「${providerName(current)}」已恢复为服务器默认设置`);
       setAsk(null);
       setApiKey("");
     } catch (e) {
-      toast((e as Error).message, true);
+      toast(assistantActionError(e, "未能保存更改，请重试"), true);
     } finally {
       setSaving(false);
     }
@@ -851,9 +853,9 @@ function ProviderEditor({
             <span>
               {ask === "remove"
                 ? users.length
-                  ? `确认删除「${title}」？它名下的 ${users.length} 个模型也会从回退链移出。`
+                  ? `确认删除「${title}」？它提供的 ${users.length} 个模型也会停用。`
                   : `确认删除「${title}」？删除后将不再显示。`
-                : `确认将「${title}」恢复为服务器原始配置？`}
+                : `确认将「${title}」恢复为服务器原始设置？`}
             </span>
             <div className="row" style={{ gap: 6 }}>
               <PocketButton size="sm" variant="ghost" onClick={() => setAsk(null)}>取消</PocketButton>
@@ -884,7 +886,7 @@ function ProviderEditor({
       <div className="pv-grid">
         <div className="mm-field">
           <label className="mm-field-title" htmlFor={`pv-label-${id}`}>显示名称</label>
-          <PocketInput id={`pv-label-${id}`} value={label} onChange={(e) => setLabel(e.target.value)} placeholder={id || "例如 DeepSeek / 公司网关"} />
+          <PocketInput id={`pv-label-${id}`} value={label} onChange={(e) => setLabel(e.target.value)} placeholder={id || "例如公司网关"} />
         </div>
         <div className="mm-field">
           <div className="mm-field-title">接口协议</div>
@@ -964,7 +966,7 @@ function ProviderEditor({
           <div>
             <div className="mm-field-title">模型管理</div>
             <div className="mm-field-hint">
-              {current ? `已启用 ${users.length} 个模型，勾选或手动补充后立即进入回退链` : "填好地址和密钥会自动扫描上游模型"}
+              {current ? `已启用 ${users.length} 个模型，选好后即可使用` : "填好地址和密钥后，自动查找可用模型"}
             </div>
           </div>
           <PocketButton size="sm" variant="soft" disabled={!canScan || scanning} onClick={() => void scan(false)}>
@@ -1078,7 +1080,7 @@ function ProviderEditor({
           {current?.from === "server" && cfg.edited ? (
             <PocketButton size="sm" variant="ghost" disabled={saving} onClick={() => setAsk("reset")}>
               <Server size={12.5} />
-              <span>还原服务器配置</span>
+              <span>还原服务器设置</span>
             </PocketButton>
           ) : null}
           {test ? (

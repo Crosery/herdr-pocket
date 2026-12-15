@@ -338,7 +338,7 @@ function ProviderForm({ config, current, editId, title }: { config: AssistantCon
     setBusy(true);
     try {
       await changeConfig({ providers: [{ id: pid, reset: true }] });
-      flash(`已把「${pid}」恢复为服务器原始配置`);
+      flash(`已把「${pid}」恢复为服务器原始设置`);
       leave(() => router.back());
     } catch (e) {
       setToast((e as Error).message);
@@ -375,7 +375,7 @@ function ProviderForm({ config, current, editId, title }: { config: AssistantCon
               <View style={{ flexDirection: "row", gap: space.sm }}>
                 <MaterialCommunityIcons name="server-outline" size={18} color={p.dusk} style={{ marginTop: 1 }} />
                 <Text style={{ flex: 1, color: p.ink, fontSize: 13.5, lineHeight: 20 }}>
-                  这是服务器自带服务商：可覆盖地址和密钥，也可以一键还原成服务器原始配置。
+                  这是服务器自带服务商：可覆盖地址和密钥，也可以一键还原成服务器原始设置。
                 </Text>
               </View>
               {config.edited ? (

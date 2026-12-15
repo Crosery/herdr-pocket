@@ -287,7 +287,7 @@ export default function AssistantScreen() {
       : !online
         ? "等待重连…"
         : loaded && !ready
-          ? "未配置助理模型"
+          ? "尚未选择助理模型"
           : null;
 
   const padLeft = horizontalPad(space.lg, insets.left);
@@ -482,7 +482,7 @@ export default function AssistantScreen() {
         ) : null
       ) : loaded && !ready && !isMockServer(server) ? (
         <Card flat style={{ marginLeft: padLeft, marginRight: padRight, marginTop: space.sm, padding: space.md, backgroundColor: p.surface2, borderWidth: 1, borderColor: p.divider }}>
-          <Text style={{ color: p.ink, fontSize: 13.5 }}>服务器上还没配置助理用的模型，配好后就能聊了。</Text>
+          <Text style={{ color: p.ink, fontSize: 13.5 }}>先选一个模型，就可以和助理聊了。</Text>
         </Card>
       ) : null}
 
@@ -929,7 +929,7 @@ function MobileCalendarTabContainer({
 }
 
 /**
- * Alma-style `今日` (Today) daily digest:
+ * `今日` (Today) daily digest:
  * Date headline + concise summary counts + grouped hairline sections
  * (`需要你`, `进行中`, `今日完成`, `动态播报`, collapsible quiet footer).
  */

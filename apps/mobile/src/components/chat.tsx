@@ -1187,7 +1187,7 @@ const StreamingMobileAssistantBody = memo(function StreamingMobileAssistantBody(
   );
 });
 
-/** The agent's reply, always in full on the canvas surface matching t3code prose rhythm + PC footer/copy/model/image previews. */
+/** The agent's reply, always in full on the canvas surface with a footer, copy action, model and image previews. */
 const AssistantBlock = memo(function AssistantBlock({
   text,
   ts,
@@ -1779,7 +1779,7 @@ const ToolCard = memo(function ToolCard({ call: c, result, orphaned, bare }: { c
   );
 });
 
-/** A run of tool calls on one compact borderless step line matching Desktop t3code × Pocket style. */
+/** A run of tool calls on one compact borderless step line using the same grouping as desktop. */
 const ToolGroup = memo(function ToolGroup({
   items: tools,
   thoughts,
@@ -3794,7 +3794,7 @@ const WorkingElapsedText = memo(function WorkingElapsedText({ since }: { since?:
   );
 });
 
-/** Flat one-line working status matching t3code WorkingTimelineRow (no bulky card). */
+/** Flat one-line working status without a surrounding card. */
 const WorkingBadge = memo(function WorkingBadge({
   since,
   onStop,

@@ -268,7 +268,7 @@ export function NotificationSoundGallery({
       />
 
       {/* 1. Scenario cards: switch which event you are customizing & audition each in 1 click */}
-      <div className="sf-sound-scenes" role="tablist" aria-label="按提醒场景配置提示音">
+      <div className="sf-sound-scenes" role="tablist" aria-label="按提醒场景设置提示音">
         {SCENES.map((scene) => {
           const curId = resolvedByScene[scene.id];
           const curLabel = soundDisplayLabel(curId, catalog, alertSoundCustomPath);

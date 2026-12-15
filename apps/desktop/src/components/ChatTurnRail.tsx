@@ -111,7 +111,7 @@ export interface ChatTurnRailProps {
 }
 
 /**
- * DeepSeek Harness-inspired right-edge clickable turn scrubber.
+ * Right-edge clickable turn scrubber.
  * - Sits in a dedicated right gutter so ticks NEVER overlap chat prose (even in 3-pane splits).
  * - Every tick is an individual clickable <button> with right-anchored hairline growth.
  * - Hovering or keyboard-focusing a tick glides a single non-blocking (`pointer-events: none`)

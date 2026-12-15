@@ -2127,7 +2127,7 @@ export async function listCookieSources(): Promise<CookieSource[]> {
 
 function splitSource(sourceId: string): { browser: string; profile: string } {
   const at = sourceId.indexOf(":");
-  if (at <= 0 || at === sourceId.length - 1) throw new Error("请选择一个浏览器配置");
+  if (at <= 0 || at === sourceId.length - 1) throw new Error("请选择一个浏览器档案");
   return { browser: sourceId.slice(0, at), profile: sourceId.slice(at + 1) };
 }
 

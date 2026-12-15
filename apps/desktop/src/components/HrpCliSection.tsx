@@ -8,7 +8,7 @@ import { native, type HrpCliStatus, type HrpIndexedPluginItem } from "../lib/nat
 import { PocketBadge, PocketButton, useToast } from "./PocketUI";
 
 /**
- * Orca-style calm, optional CLI & Dynamic Index Skill management section for Desktop Settings.
+ * Optional CLI & Dynamic Index Skill management section for Desktop Settings.
  *
  * - Row 1: `hrp` CLI binary detection, reveal in file manager, refresh, and copyable `--no-service` install.
  * - Row 2: `hrp` Dynamic Index Skill (`SKILL.md` + `reference/*.md`) live status, indexed domains/plugins,

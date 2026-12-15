@@ -1,3 +1,4 @@
+import { createDemoRestoreSettings } from "../../../mobile/src/lib/restoreSettings";
 import {
   createDemoToolUpdates,
   livePeer,
@@ -394,7 +395,7 @@ const DEMO_EVENTS: Record<string, ConvEvent[]> = {
   ],
   "dev-mac/hc:t2": [
     { id: "e21", session: "codex:demo-2", ts: now - 9 * min, kind: "user_message", text: "跑一遍端到端测试并修掉超时的用例，顺便核对 `README.md` 和流程图 `docs/oauth-flow.svg`。\n[Image #1] docs/oauth-flow.svg" },
-    { id: "e22", session: "codex:demo-2", ts: now - 8 * min, kind: "reasoning", text: "先读取 relay 和 stream 相关测试与超时配置，找出慢测试的根因。" },
+    { id: "e22", session: "codex:demo-2", ts: now - 8 * min, kind: "reasoning", text: "先读取 relay 和 stream 相关测试与超时设置，找出慢测试的根因。" },
     { id: "e23", session: "codex:demo-2", ts: now - 7 * min, kind: "tool_call", call_id: "c21", name: "read_file", input: { path: "tests/relay.test.ts" } },
     { id: "e24", session: "codex:demo-2", ts: now - 7 * min + 500, kind: "tool_result", call_id: "c21", name: "read_file", output: "184 lines read", is_error: false },
     { id: "e25", session: "codex:demo-2", ts: now - 7 * min + 900, kind: "tool_call", call_id: "c22", name: "read_file", input: { path: "tests/stream.test.ts" } },
@@ -415,13 +416,13 @@ const DEMO_EVENTS: Record<string, ConvEvent[]> = {
     { id: "e32", session: "gemini:demo-3", ts: now - 11 * min, kind: "assistant_message", text: "已完成压缩与校验：安装包体积从 18.4 MB 降至 7.9 MB，所有校验通过。" },
   ],
   "dev-mac/hc:t5": [
-    { id: "e51", session: "omp:demo-5", ts: now - 6 * min, kind: "user_message", text: "确认一下 mimo-v2.6-pro 与 OMP /switch、/model 角色模型的配置情况。" },
+    { id: "e51", session: "omp:demo-5", ts: now - 6 * min, kind: "user_message", text: "确认一下 mimo-v2.6-pro 与 OMP /switch、/model 角色模型的设置情况。" },
     { id: "e52", session: "omp:demo-5", ts: now - 5 * min, kind: "reasoning", text: "检查 ~/.omp/agent/config.yml 中的 modelRoles 与当前会话模型思考强度。" },
     { id: "e53", session: "omp:demo-5", ts: now - 1 * min, kind: "assistant_message", text: "已读取本地模型与角色映射：`default` 使用 `demo/mimo-v2.6-pro`，支持 `/switch` 会话切换与 `/model` 角色分配。" },
   ],
   "dev-mac/hc:t6": [
     { id: "e61", session: "agy:demo-6", ts: now - 10 * min, kind: "user_message", text: "检查 gemini-4-neon-high、claude-opus-5-5-high、gpt-oss-120b-medium 的思考等级映射。" },
-    { id: "e62", session: "agy:demo-6", ts: now - 9 * min, kind: "assistant_message", text: "当前模型 `gemini-4-neon-high` 仅展示实际支持的 `low / medium / high / xhigh` 四档思考等级，已同步工蜂群配置。\n\n以下为已校验的能力矩阵：\n- `gemini-4-neon-high`: low / medium / high / xhigh\n- `claude-opus-5-5-high`: medium / high / max\n- `gpt-oss-120b-medium`: low / medium / high" },
+    { id: "e62", session: "agy:demo-6", ts: now - 9 * min, kind: "assistant_message", text: "当前模型 `gemini-4-neon-high` 仅展示实际支持的 `low / medium / high / xhigh` 四档思考等级，已同步工蜂群设置。\n\n以下为已校验的能力矩阵：\n- `gemini-4-neon-high`: low / medium / high / xhigh\n- `claude-opus-5-5-high`: medium / high / max\n- `gpt-oss-120b-medium`: low / medium / high" },
     { id: "e62b", session: "agy:demo-6", ts: now - 7 * min, kind: "user_message", text: "顺便排查一下左下角状态栏与 API 花费视图的数据源隔离问题。" },
     { id: "e62c", session: "agy:demo-6", ts: now - 6 * min, kind: "assistant_message", text: "已定位两处原因：\n1. Gemini CLI 凭据含 `refresh_token` 时短效 `access_token` 过期不应报已过期。\n2. `omp` / `pi` 等 API Key 模式会话不应跨源匹配其他 CLI 的 OAuth 账号，改由状态栏与详情卡直接展示本会话与今日花费。" },
     { id: "e63", session: "agy:demo-6", ts: now - 4 * min, kind: "user_message", text: '<hc from="t2">[联调验收清单 · 完整回归报告]\n1. 右侧轮次刻度导航位于独立保留槽位（0 遮挡），鼠标悬浮显示单条丝滑预览卡片，点击立即定位。\n2. 工蜂群取消聊天顶部黄色横条，改为左侧 Agent 列表可展开蜂巢树 + 右上角统一工蜂名册，视觉更干净克制。\n3. 非 OAuth 的 API Key 实例不再误报 Gemini 过期，底部与右上角同步切换为 API 花费统计。\n4. 展开长 HRP 协作卡片时立即解除自动吸底并锚定卡片头部，避免流式输出导致窗口抖动或被拉到底部。\n5. 底部右下角新增焦点会话 CTX/花费、今日总花费与全局设备脉冲卡片。\n6. 输入栏融合模型与思考等级下拉条，并新增动态自动续跑开关，仅对 429/5xx/断流等临时错误指数退避续跑。\n7. 补齐 Issue #47 非 OAuth 隔离与 Gemini refresh_token 防误报自动化回归与 200 轮随机属性测试。\n8. 补齐 HRP 卡片展开锚定几何 300 轮随机属性测试与真实 Chrome 流式注入回归。\n9. 亮暗双主题全量实机截图验收通过后，自动发布 Beta 预发布版本并升级中继、hostd 与桌面端 DMG。</hc>' },
@@ -1594,6 +1595,8 @@ function demoBytesToBase64(bytes: Uint8Array): string {
   return btoa(bin);
 }
 
+const demoRestoreSettings = createDemoRestoreSettings();
+
 export const mockApi = {
   pair(_code: string, name: string, platform: string): PairResponse {
     const me: Device = { id: "dev-viewer", name, kind: "viewer", platform, online: true, createdAt: Date.now(), lastSeenAt: Date.now() };
@@ -1634,6 +1637,9 @@ export const mockApi = {
     return { code, invitationId: `demo-${kind}`, expiresAt: Date.now() + 10 * min, link: `https://pocket.example.com/p/${code}` };
   },
   async call(to: string, method: RpcMethod, params: any): Promise<any> {
+    if (String(method) === "restore.settings.get" || String(method) === "restore.settings.set") {
+      return demoRestoreSettings(to, method, params);
+    }
     if (method === "host.info") {
       const d = DEMO_DEVICES.find((x) => x.id === to);
       const tools = demoToolUpdates.inventory(to);
@@ -1855,7 +1861,7 @@ export const mockApi = {
         throw Object.assign(new Error("为防止仓库损坏与安全风险，禁止写入 .git 目录及其内容"), { code: "forbidden" });
       }
       if (parts.some((seg) => /^(\.env(\.(?!example$|sample$|template$|dist$).+)?|\.ssh|hostd\.json|id_(rsa|dsa|ecdsa|ed25519)(\.pub)?|.+\.(pem|key|p12|pfx|keystore|jks|kdbx))$/i.test(seg))) {
-        throw Object.assign(new Error("这个文件可能存有密钥或敏感配置，禁止写入"), { code: "forbidden" });
+        throw Object.assign(new Error("这个文件可能存有密钥或敏感设置，禁止写入"), { code: "forbidden" });
       }
       if (typeof params.content !== "string") {
         throw Object.assign(new Error("content 必须是文字内容"), { code: "bad_request" });
@@ -1870,7 +1876,7 @@ export const mockApi = {
         throw Object.assign(new Error("这是一个目录，不能按文件写入"), { code: "bad_request" });
       }
       if (hit?.private) {
-        throw Object.assign(new Error("这个文件可能存有密钥或敏感配置，禁止写入"), { code: "forbidden" });
+        throw Object.assign(new Error("这个文件可能存有密钥或敏感设置，禁止写入"), { code: "forbidden" });
       }
       const curMtime = hit ? (hit.mtime ?? now - 30 * min) : undefined;
       if (typeof params.expectedMtime === "number" && Number.isFinite(params.expectedMtime) && !params.force) {
@@ -1909,13 +1915,13 @@ export const mockApi = {
       const isMockProtectedSeg = (seg: string) =>
         /^(\.git|\.env(\.(?!example$|sample$|template$|dist$).+)?|\.ssh|hostd\.json|id_(rsa|dsa|ecdsa|ed25519)(\.pub)?|.+\.(pem|key|p12|pfx|keystore|jks|kdbx))$/i.test(seg);
       if (parts.some(isMockProtectedSeg)) {
-        throw Object.assign(new Error("这个路径可能存有密钥或敏感配置，禁止删除"), { code: "forbidden" });
+        throw Object.assign(new Error("这个路径可能存有密钥或敏感设置，禁止删除"), { code: "forbidden" });
       }
       const rel = parts.join("/");
       const idx = DEMO_FILES.findIndex((f) => fullPath(f) === rel);
       if (idx < 0) throw Object.assign(new Error("没有这个文件或目录"), { code: "not_found" });
       const target = DEMO_FILES[idx]!;
-      if (target.private) throw Object.assign(new Error("这个路径可能存有密钥或敏感配置，禁止删除"), { code: "forbidden" });
+      if (target.private) throw Object.assign(new Error("这个路径可能存有密钥或敏感设置，禁止删除"), { code: "forbidden" });
       if (target.kind === "dir") {
         const descendants = DEMO_FILES.filter((f) => f.dir === rel || f.dir.startsWith(`${rel}/`));
         if (descendants.length > 0 && !params.recursive) {
@@ -1924,7 +1930,7 @@ export const mockApi = {
         for (const desc of descendants) {
           const descSegs = fullPath(desc).split("/").filter(Boolean);
           if (desc.private || descSegs.some(isMockProtectedSeg)) {
-            throw Object.assign(new Error(`目录内包含受保护的敏感文件或配置（${desc.name}），禁止递归删除`), { code: "forbidden" });
+            throw Object.assign(new Error(`目录内包含受保护的敏感文件或设置（${desc.name}），禁止递归删除`), { code: "forbidden" });
           }
         }
         for (let i = DEMO_FILES.length - 1; i >= 0; i -= 1) {
@@ -3282,7 +3288,7 @@ export const mockApi = {
         return hay.includes(q);
       });
       return {
-        autoResume: true,
+        ...demoRestoreSettings(to, method),
         autoResuming: false,
         autoResumedCount: 0,
         unifloReady: true,

@@ -56,13 +56,13 @@ export interface AppSettings {
   sidebarWidth: number;
   /** H5 browser layout mode preference ("auto" detects mobile vs desktop hardware). */
   h5LayoutMode: H5LayoutMode;
-  /** Show cmux-style floating spatial shortcut badges when holding ⌘ / Ctrl. */
+  /** Show floating spatial shortcut badges when holding ⌘ / Ctrl. */
   showModifierHoldHints: boolean;
   /** Play subtle local audio chime for background agent attention events. */
   alertSound: boolean;
   /** Only chime for completed tasks that ran >= 45s (blocked/permission always chime when alertSound is on). */
   alertChimeOnlyLongTasks: boolean;
-  /** Suppress OS system notification banners while the Herdr Pocket window is focused (Orca-style). */
+  /** Suppress OS system notification banners while the Herdr Pocket window is focused. */
   notifySuppressWhenFocused: boolean;
   /** Selected notification sound ID for approval / question alerts ("auto" | "system:*" | "chime:*" | "none"). */
   alertSoundBlocked: string;
@@ -88,7 +88,7 @@ export interface AppSettings {
   onboarding: "new" | "later" | "done";
   /** Interactive first-run sandbox tutorial status: 0=unseen, 1=in-progress/dismissed, 2=completed (synced to relay). */
   tutorialStatus: TutorialStatus;
-  /** Opt-in experimental Mobile/H5 UI v3 (focused Agents hub, floating capsule tabbar, Muse assistant pulse). */
+  /** Opt-in experimental Mobile/H5 UI v3 (focused Agents hub, floating capsule tabbar, assistant pulse). */
   mobileUiV3: boolean;
 }
 

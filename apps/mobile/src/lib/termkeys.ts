@@ -1,5 +1,5 @@
 /**
- * Accessory key bar, modelled on Orca's terminal-accessory-layout: a fixed set of built-in keys,
+ * Terminal accessory key bar with a fixed set of built-in keys,
  * a user order and a visible subset, normalised so new built-ins appear next to their neighbours.
  * Only keys hostd forwards (hc/herdr key names) are listed. Ctrl+C is not here: it is always
  * pinned rightmost with a long-press guard.

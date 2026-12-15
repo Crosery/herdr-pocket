@@ -3,7 +3,7 @@ import { AlertCircle, ArrowDown, ArrowDownWideNarrow, ArrowUp, ArrowUpDown, Chec
 import type { AssistantConfigView, ModelRef, ProviderView } from "@herdr-pocket/protocol";
 import { ModelBrandIcon } from "../../components/ModelBrandIcon";
 import { PocketBadge, PocketButton, PocketCheckbox, PocketInput, useToast } from "../../components/PocketUI";
-import { fetchAssistantProviderModels, saveAssistantConfig } from "../../lib/assistant";
+import { assistantActionError, fetchAssistantProviderModels, saveAssistantConfig } from "../../lib/assistant";
 import { modelErrorText } from "../../lib/modelErrors";
 import { answered, keyState, MAX_MODELS, modelKey, PROTOCOL_LABEL, providerName, speedLine, testModel, useModelTests, type ModelTest } from "./modelTests";
 import "../../styles/models.css";
@@ -55,7 +55,7 @@ export function ModelsSection({ cfg }: { cfg: AssistantConfigView }) {
       await saveAssistantConfig({ rev: cfg.rev, models: next });
       say(said, undo);
     } catch (e) {
-      toast((e as Error).message, true);
+      toast(assistantActionError(e, "未能保存更改，请重试"), true);
     } finally {
       setBusy(false);
     }
@@ -142,7 +142,7 @@ export function ModelsSection({ cfg }: { cfg: AssistantConfigView }) {
             正在用 · {models.length} / {MAX_MODELS}
           </h3>
           <span className="mm-note small">
-            {editing ? "拖动把手或上下键调整顺延链，第 1 个为主模型" : "直接拖拽排序 · 第 1 个为主模型，出错或超时自动顺延下一顺位"}
+            {editing ? "拖动或按上下键排序，第一个是首选模型。" : "按顺序使用，出错或超时就换下一个。"}
           </span>
         </div>
         <div className="mm-head-actions">
@@ -214,8 +214,8 @@ export function ModelsSection({ cfg }: { cfg: AssistantConfigView }) {
               className="model-pop-input mono"
               value={filterQuery}
               onChange={(e) => setFilterQuery(e.target.value)}
-              placeholder="筛选已配置模型或服务商…"
-              aria-label="筛选已配置模型"
+              placeholder="筛选已添加的模型或服务商…"
+              aria-label="筛选已添加的模型"
             />
             <span className="faint" style={{ fontSize: 11, whiteSpace: "nowrap" }}>
               点延迟徽标单测
@@ -593,7 +593,7 @@ function AddModelPanel({ cfg, onClose, onAdded }: { cfg: AssistantConfigView; on
         if (live) setList({ of: provider, names, error: null });
       })
       .catch((e: unknown) => {
-        if (live) setList({ of: provider, names: [], error: (e as Error).message });
+        if (live) setList({ of: provider, names: [], error: assistantActionError(e, "无法读取模型，请重试") });
       });
     return () => {
       live = false;
@@ -620,7 +620,7 @@ function AddModelPanel({ cfg, onClose, onAdded }: { cfg: AssistantConfigView; on
       await saveAssistantConfig({ rev: cfg.rev, models: asMain ? [ref, ...cfg.models] : [...cfg.models, ref] });
       onAdded(ref, asMain);
     } catch (e) {
-      setError((e as Error).message);
+      setError(assistantActionError(e, "无法读取模型，请重试"));
     } finally {
       setBusy(false);
     }

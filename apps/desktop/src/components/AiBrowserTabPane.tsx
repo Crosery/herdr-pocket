@@ -3261,7 +3261,7 @@ export function AiBrowserTabPane({
 
   return (
     <div ref={rootRef} tabIndex={-1} className="aib-root" data-testid="ai-browser-tab-pane">
-      {/* Row 1 (38px): Clean Ego-style single primary toolbar */}
+      {/* Row 1 (38px): Single primary toolbar */}
       <div ref={barRef} className="aib-bar">
         <div className="aib-nav-group">
           <PocketIconButton

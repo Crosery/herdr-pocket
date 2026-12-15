@@ -23,7 +23,7 @@ import { PaneTitle, SetHeading } from "./rows";
  * Experimental features pane (`experimental.*` + experimental plugins).
  * Keeps the primary list focused exclusively on real experimental capabilities:
  *   1. AI 浏览器 (AI Browser)
- *   2. DeepSeek 风格悬浮轮次刻度导航 (Turn Rail)
+ *   2. 悬浮轮次刻度导航 (Turn Rail)
  *   3. OpenCU 跨端桌面操控 (Computer Use)
  *   4. 空间组合 (Space Groups — default OFF)
  * Graduated built-in capabilities stay tucked inside a collapsed disclosure at the bottom.
@@ -165,13 +165,13 @@ export function ExperimentalPane() {
         </div>
       </div>
 
-      {/* 2. DeepSeek-style Turn Rail */}
+      {/* 2. Turn navigation */}
       <div className="sf-net-card" style={{ marginTop: 10 }} data-testid="exp-card-turn-rail">
         <div className="sf-net-card-top">
           <div className="sf-net-card-main">
             <div className="sf-net-card-title">
               <FlaskConical size={15} />
-              <span>DeepSeek 风格悬浮轮次刻度导航</span>
+              <span>悬浮轮次刻度导航</span>
               <PocketBadge tone={chatTurnRail ? "mint" : "neutral"}>
                 {chatTurnRail ? "已开启" : "已关闭"}
               </PocketBadge>

@@ -30,7 +30,7 @@ const LABEL: Record<MascotMood, string> = {
 export const XIAOYANG_MONO_AVATAR = require("../../assets/brand/xiaoyang-mono.png");
 
 /**
- * Monochrome Japanese ink-line Xiaoyang portrait framed in an Alma circular badge.
+ * Monochrome Japanese ink-line Xiaoyang portrait framed in a circular badge.
  * Uses a crisp pure-white inner plate so ink lines stay razor-sharp in both light and dark modes.
  */
 export const XiaoyangMonoAvatar = memo(function XiaoyangMonoAvatar({

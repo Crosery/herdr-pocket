@@ -42,7 +42,7 @@ export const ALLOWED_AUDIO_EXTS = new Set([
 ]);
 
 /**
- * 9 curated cross-platform synthesized notification sounds (Orca-parity acoustic palette:
+ * Nine cross-platform notification sounds (
  * Two-tone, Bong, Thump, Blip, Sonar, Blop, Ding, Clack, Beep). Pure WebAudio synthesis
  * with zero external audio assets so they work identically on macOS, Windows, Linux, Web H5,
  * and HarmonyOS NEXT.

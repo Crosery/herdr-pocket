@@ -22,6 +22,7 @@ import {
   hasAutoResumingHostFromKey,
   hasAutoResumingHosts,
   mergeHostRestorableItems,
+  recoveryDisplayItem,
   selectAutoResumingKey,
   selectRecoveryRows,
   selectTrackedLostKey,
@@ -29,6 +30,7 @@ import {
   type RestoreCacheState,
   type RestoreHostSnapshot,
 } from "../lib/recoveryFilter";
+import { autoResumeStore } from "../lib/autoResume";
 import { rpcCall } from "../lib/relay";
 import { createStore, liveStore } from "../lib/store";
 import {
@@ -177,6 +179,8 @@ function mergeByIdPreserveOrder(lists: ReadonlyArray<readonly RestorableSession[
 export function SessionRecoveryModal() {
   const toast = useToast();
   const open = shellStore.use((s) => s.recoveryOpen);
+  const spaces = liveStore.use((s) => open ? s.spaces : null);
+  const autoWake = autoResumeStore.use((s) => s.autoWakeSleepingOnOpen);
   const seed = shellStore.use((s) => s.recoverySeed);
   const localHostId = useLocalHostDeviceId();
   const cache = restoreCacheStore.use((s) => s);
@@ -446,12 +450,13 @@ export function SessionRecoveryModal() {
     for (const host of targetHosts) {
       const serverItems = poolItemsByHost[host.id] ?? cache.byHost[host.id]?.items ?? [];
       const merged = mergeHostRestorableItems(host.id, serverItems, liveAgentsList);
+      const names = new Map(spaces?.[host.id]?.map((space) => [space.id, space.name]));
       for (const item of merged) {
-        out.push({ hostId: host.id, hostName: host.name, item });
+        out.push({ hostId: host.id, hostName: host.name, item: recoveryDisplayItem(item, names) });
       }
     }
     return out;
-  }, [cache.byHost, liveAgentsList, poolItemsByHost, targetHosts]);
+  }, [cache.byHost, liveAgentsList, poolItemsByHost, spaces, targetHosts]);
 
   const selection = useMemo(
     () =>
@@ -531,7 +536,7 @@ export function SessionRecoveryModal() {
 
   const handleResumeOne = useCallback(
     async (row: RecoveryRowEntry, opts?: { openInNewTab?: boolean }) => {
-      // Live session: jump straight into its ChatUI page with zero extra spawn!
+      // A live session already has a process. Open the conversation directly.
       if (row.item.source === "live" && row.item.liveAgentKey) {
         openAgentTab(row.item.liveAgentKey, "chat");
         closeRecoveryModal();
@@ -539,6 +544,7 @@ export function SessionRecoveryModal() {
       }
       const key = `${row.hostId}:${row.item.id}`;
       setBusyKey(key);
+      const space = isSlashResume ? seed?.space : row.item.spaceId;
       const wantReplace = !opts?.openInNewTab && canReplaceInPlace && row.hostId === seed?.hostId;
       try {
         const res = await rpcCall(
@@ -548,17 +554,18 @@ export function SessionRecoveryModal() {
             id: row.item.id,
             ...(row.item.address ? { address: row.item.address } : {}),
             ...(row.item.sessionKey ? { sessionKey: row.item.sessionKey } : {}),
-            ...(isSlashResume && seed?.space ? { space: seed.space } : {}),
+            ...(space ? { space } : {}),
             ...(wantReplace && seed?.localId ? { targetAddress: seed.localId, replaceTarget: true } : {}),
           },
           30_000,
         );
         if (res.resumed.length > 0) {
           const first = res.resumed[0]!;
+          const label = row.item.title ? ` · ${row.item.title}` : "";
           toast(
             res.replacedAddress || first.inPlace
-              ? `已在当前实例切换到 ${first.harness}${first.title ? ` · ${first.title}` : ""}`
-              : `已恢复 ${first.harness}${first.title ? ` · ${first.title}` : ""}`,
+              ? `已在当前实例切换到 ${first.harness}${label}`
+              : `已恢复 ${first.harness}${label}`,
           );
           if (first.agent) {
             if (wantReplace && seed?.agentKey && (res.replacedAddress || first.inPlace)) {
@@ -700,7 +707,7 @@ export function SessionRecoveryModal() {
     const isResuming = busyKey === rowKey || busyKey === "__all__";
     const isLive = item.source === "live";
     const badge = reasonBadge(item.reason);
-    const title = item.title || item.preview || item.where || shortPathLabel(item.cwd) || item.sessionKey || item.harness;
+    const title = item.title || item.preview || item.where || shortPathLabel(item.cwd) || item.harness;
     const primaryLabel = isLive
       ? "直达页面"
       : isResuming
@@ -720,8 +727,8 @@ export function SessionRecoveryModal() {
         onMouseEnter={() => {
           if (idx >= 0) setSelectedIndex(idx);
         }}
-        onDoubleClick={() => {
-          if (busyKey === null && item.canResume) void handleResumeOne(row);
+        onDoubleClick={(event) => {
+          if ((isLive || autoWake) && busyKey === null && item.canResume && !(event.target as Element).closest("button")) void handleResumeOne(row);
         }}
       >
         <div className="srec-row-main">
@@ -814,15 +821,15 @@ export function SessionRecoveryModal() {
       onOpenChange={(next) => {
         if (!next && busyKey === null) closeRecoveryModal();
       }}
-      title={isSlashResume ? "切换 / 恢复当前实例会话" : "快速会话恢复（Herdr × Uniflo）"}
+      title={isSlashResume ? "切换或恢复当前会话" : "恢复历史会话"}
       subtitle={
         isSlashResume
           ? canReplaceInPlace
-            ? "直接针对当前实例原位切换历史会话；运行中的其他会话点按直达。"
+            ? "在当前标签里接着聊。选中还在运行的会话可以直接打开。"
             : "当前实例正在运行，选中历史会话将在同空间新标签恢复，不影响当前任务。"
           : anyHostAutoResuming
-            ? "宿主机正在后台自动恢复中断的 Agent 会话，通常无需手动点击；你也可以在此查看进度或续接更早的历史会话。"
-            : "宿主机重启或异常中断后会自动恢复运行中的 Agent 会话；这里保留未自动恢复或历史会话供手动按需续接。"
+            ? "电脑正在恢复中断的会话。你也可以从这里接着聊。"
+            : "选择一个会话继续。还在运行的会话会直接打开。"
       }
       width={680}
     >

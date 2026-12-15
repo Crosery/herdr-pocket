@@ -505,7 +505,7 @@ class WebVoiceSession {
     }
     if (this.ended) return null;
     if (assistantStore.get().loaded && !assistantStore.get().voice) {
-      const msg = "尚未配置小羊实时语音模型，请在「设置 › 小羊助理」配置";
+      const msg = "尚未选择语音模型，请前往「设置 › 小羊助理」选择";
       this.cleanup(msg, true);
       return msg;
     }
@@ -688,7 +688,7 @@ class WebVoiceSession {
     if (this.connectTimer) clearTimeout(this.connectTimer);
     this.connectTimer = setTimeout(() => {
       if (!this.ended && !this.reachedReady) {
-        this.cleanup("语音服务连接超时，请检查中转服务实时语音配置", true);
+        this.cleanup("语音服务连接超时，请检查中转服务实时语音设置", true);
       }
     }, 8_000);
 
@@ -723,7 +723,7 @@ class WebVoiceSession {
         if (this.reachedReady) {
           this.cleanup("通话结束了", false);
         } else {
-          this.cleanup("小羊实时语音连接已断开，请检查中转服务与语音配置", true);
+          this.cleanup("小羊实时语音连接已断开，请检查中转服务与语音设置", true);
         }
       }
     };

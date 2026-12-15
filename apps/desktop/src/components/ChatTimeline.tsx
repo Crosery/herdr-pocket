@@ -1677,7 +1677,7 @@ const ToolStepItem = memo(function ToolStepItem({
   );
 });
 
-/** Borderless flat WorkLog activity group modeled after t3code WorkLogSection / WorkGroupHeader. */
+/** Group related activities under a compact, borderless work log header. */
 const ActivityGroupItem = memo(function ActivityGroupItem({
   row,
   isWorking = false,

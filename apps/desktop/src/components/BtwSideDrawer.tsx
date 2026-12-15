@@ -516,7 +516,7 @@ export async function executeAgentBtw(
     };
   }
 
-  throw new Error("当前主机版本暂不支持旁路 `agent.btw`，且小羊文字模型未配置或主会话正在运行中。请升级主机 hostd 或在「设置 → 小羊助理」配置文字模型。");
+  throw new Error("当前主机版本暂不支持旁路 `agent.btw`，且小羊文字模型未设置或主会话正在运行中。请升级主机 hostd 或在「设置 → 小羊助理」设置文字模型。");
 }
 
 export function formatDurationMs(ms?: number): string | null {

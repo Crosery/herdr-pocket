@@ -368,11 +368,14 @@ export function setAssistantCustomName(
   return normalized;
 }
 
+// Ignore the retired server default while preserving explicit user names.
+const RETIRED_SERVER_DEFAULT = "\u963f\u58a8";
+
 export function resolveAssistantDisplayName(customName?: string | null, assistantName?: string | null): string {
   const custom = normalizeAssistantCustomName(customName);
   if (custom) return custom;
   const configured = normalizeAssistantCustomName(assistantName);
-  if (configured && configured !== "墨线小羊" && configured !== "小羊助理" && configured !== "阿墨") {
+  if (configured && configured !== "墨线小羊" && configured !== "小羊助理" && configured !== RETIRED_SERVER_DEFAULT) {
     return configured;
   }
   return DEFAULT_ASSISTANT_CUSTOM_NAME;

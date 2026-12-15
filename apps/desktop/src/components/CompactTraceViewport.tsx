@@ -276,9 +276,9 @@ export interface CompactTraceViewportProps {
 
 /**
  * Multi-Mode Execution Trace Viewport (opt-in via Settings; default ChatUI stays classic detailed):
- * - `deepseek`: DeepSeek Harness style collapsible header + fixed-height (`max-height: 276px`)
+ * - `deepseek`: collapsible header + fixed-height (`max-height: 276px`)
  *   auto-following scrollable trace stream with soft fade masks + live bottom phase status footer.
- * - `t3`: T3 Code minimal single-line grouped rail with active icon, step count, diff/file pills,
+ * - `t3`: minimal single-line grouped rail with active icon, step count, diff/file pills,
  *   and elapsed duration that expands into crisp stepped cards.
  */
 export const CompactTraceViewport = memo(function CompactTraceViewport({
@@ -308,7 +308,7 @@ export const CompactTraceViewport = memo(function CompactTraceViewport({
   const classified = useMemo(() => entries.map(classifyTraceEntry), [entries]);
   const entryById = useMemo(() => new Map(entries.map((e) => [e.id, e])), [entries]);
 
-  // DeepSeek opens the compact fixed-height stream while active or awaiting final reply; T3 starts collapsed unless defaultOpen
+  // The fixed-height stream opens while active or awaiting a reply. Grouped steps honor defaultOpen.
   const [open, setOpen] = useState<boolean>(() =>
     mode === "deepseek"
       ? Boolean(groupActive || row.defaultOpen || !row.hasFollowingAssistant)

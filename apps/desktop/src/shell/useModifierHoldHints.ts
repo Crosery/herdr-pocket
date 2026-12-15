@@ -452,7 +452,7 @@ export function SpatialHint({
 }
 
 /**
- * Progressive cmux-style modifier hold hints guarded by OS HID polling:
+ * Progressive modifier hold hints guarded by OS HID polling:
  * prevents WKWebView/NSMenu swallowed keyups or WeType XPC events from popping phantom ⌘ hints.
  */
 export function useModifierHoldHints(): void {

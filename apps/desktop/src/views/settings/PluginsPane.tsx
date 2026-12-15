@@ -150,8 +150,8 @@ const AGENT_WORKFLOW_PLUGINS: ReadonlyArray<{
   },
   {
     id: "sleeping-click-to-resume",
-    title: "点进休眠/历史会话自动唤醒恢复",
-    about: "即使后台进程已退出，点击项目里的历史会话也先无等待展示记录，并按保存的恢复命令快速自动拉起续接",
+    title: "双击休眠会话自动恢复",
+    about: "在会话恢复窗口双击历史记录即可续接。关闭后仍可用“恢复”按钮。",
     icon: RefreshCw,
     defaultOn: true,
   },
@@ -1710,7 +1710,7 @@ export function PluginsPane({ embedded = false, initialTab = "all" }: { embedded
                       ? "首次安装 OpenCU 后需在「系统设置 › 隐私与安全性」为 OpenCU.app 授予「辅助功能」和「屏幕录制」权限；点击下方一键运行 Setup 即可拉起授权向导，授权后状态会自动刷新变绿。"
                       : cuStatus.platform === "windows"
                         ? "如需使用 Windows 独立虚拟桌面隔离操控，点击下方按钮执行一次性 Agent Desktop UAC 初始化向导。"
-                        : "请结合下方环境诊断结果完成系统权限配置。")}
+                        : "请结合下方环境诊断结果完成系统权限设置。")}
                 </div>
                 <div style={{ display: "flex", alignItems: "center", gap: 6, flexWrap: "wrap" }}>
                   <PocketButton

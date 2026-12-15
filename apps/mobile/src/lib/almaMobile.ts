@@ -1,5 +1,5 @@
 /**
- * Pure domain & view-model helpers for the Alma-inspired architectural monochrome
+ * Pure domain & view-model helpers for the compact monochrome
  * Mobile UI (`Agents` hairline list + space pills, `Xiaoyang` `对话 | 今日 | 例行`).
  *
  * Kept strictly free of React Native runtime imports so every helper is directly
@@ -110,7 +110,7 @@ function startOfLocalDay(ts: number): number {
 }
 
 /**
- * Formats an Alma-style Chinese calendar headline such as `周一, 12月14日`.
+ * Formats a Chinese calendar headline such as `周一, 12月14日`.
  * Pure & deterministic for any finite timestamp.
  */
 export function formatAlmaTodayDate(now = Date.now()): {
@@ -130,7 +130,7 @@ export function formatAlmaTodayDate(now = Date.now()): {
 }
 
 /**
- * Classifies a notice timestamp into a clean Alma period label (`上午` / `下午` / `晚间` / `昨天` / `更早`).
+ * Classifies a notice timestamp into a readable period label (`上午` / `下午` / `晚间` / `昨天` / `更早`).
  */
 export function formatAlmaTimePeriod(ts: number, now = Date.now()): string {
   const dayDiff = Math.round((startOfLocalDay(now) - startOfLocalDay(ts)) / MS_PER_DAY);
@@ -145,7 +145,7 @@ export function formatAlmaTimePeriod(ts: number, now = Date.now()): string {
 }
 
 /**
- * Builds the horizontal space filter pills for Alma Agents Home (`全部` is rendered first by caller).
+ * Builds the horizontal space filter pills for the agent list (`全部` is rendered first by caller).
  * Sorts spaces with blocked agents first, then active working, then total count, then name.
  */
 export function buildAlmaSpacePills(
@@ -205,7 +205,7 @@ export function buildAlmaSpacePills(
 }
 
 /**
- * Builds the Alma `今日` (Today) digest summarizing blocked agents, pending assistant actions,
+ * Builds the `今日` (Today) digest summarizing blocked agents, pending assistant actions,
  * working agents, settled/done agents, recent notices, and quiet (idle/offline) agents.
  */
 export function summarizeTodayDigest({

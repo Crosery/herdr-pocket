@@ -43,7 +43,7 @@ function extractReleaseHighlights(raw: string | undefined): string[] {
 }
 
 /**
- * Orca-style bottom-right desktop update notification card anchored above `.v3-status`,
+ * Bottom-right desktop update notification card anchored above `.v3-status`,
  * with minimize-to-status-bar, version delta chip, SHA-256 staging, and session reassurance copy.
  */
 export function UpdatePrompt() {

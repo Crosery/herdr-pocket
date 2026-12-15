@@ -120,7 +120,7 @@ interface SettingsState {
   voiceprint: SavedVoiceprint | null;
   /** First-run real-UI walkthrough progress synced monotonically with the relay (0=new, 1=skipped, 2=done). */
   tutorialStatus: TutorialStatus;
-  /** Opt-in experimental Mobile UI v3 (focused Agents hub, floating pill nav, Muse assistant pulse). */
+  /** Opt-in experimental Mobile UI v3 (focused Agents hub, floating pill nav, assistant pulse). */
   mobileUiV3: boolean;
   /** Selected mobile living companion character ID (e.g. `xiaoyang`, `xiaoyang-color`, `kuro-cat`). */
   companionId: string;

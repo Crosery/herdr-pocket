@@ -142,7 +142,7 @@ export function clearAgentDriverThread(): void {
 }
 
 /**
- * Orca-style Agent Driver dispatch: sends user instruction directly into the bound live Agent
+ * Agent driver dispatch sends user instruction directly into the bound live Agent
  * session via HRP/operatorMessage (or mock reply in demo mode), recording a clean execution chain.
  */
 export async function sendViaAgentDriver(

@@ -1,7 +1,7 @@
 /* Experimental Mobile/H5 UI v3 — opt-in via settingsStore.mobileUiV3
  * Uses Pocket design tokens exclusively for Light + Dark parity. */
 
-/* Floating OpenMuse-style 4-item Capsule Bottom Nav */
+/* Floating 4-item Capsule Bottom Nav */
 .mp-shell.is-v3 {
   position: relative;
 }
@@ -75,7 +75,7 @@ html[data-kb-open="true"] .mp-shell.is-v3 .assistant-pane-root .composer-card {
   border: 1.5px solid var(--mp-surface);
 }
 
-/* Muse-inspired Global Pulse Bar above Xiaoyang Assistant */
+/* Global Pulse Bar above Xiaoyang Assistant */
 .mp-v3-pulse-wrap {
   padding: calc(var(--safe-top, env(safe-area-inset-top, 0px)) + 8px) 14px 4px;
   flex-shrink: 0;

@@ -274,7 +274,7 @@ function MainDetail({ agent, initialTab }: { agent: Agent; initialTab?: Tab }) {
 
   return (
     <PageBackground>
-      {/* Classic uses stack bar + slim context row; V3 renders a minimal 1-row Orca header. */}
+      {/* Classic uses stack bar + slim context row; V3 renders a minimal single-row header. */}
       <Stack.Screen options={{ headerShown: !mobileUiV3, title: agentTitle(agent) }} />
       {mobileUiV3 ? (
         <View

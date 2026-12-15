@@ -3997,7 +3997,7 @@ export const AgentDetailPanel = memo(function AgentDetailPanel({
       return { handled: false, text: normalized };
     }
 
-    // Client-side `/resume [query]` fast page resume (Orca pattern): never forwards raw `/resume` to PTY.
+    // Client-side `/resume [query]` fast page resume: never forwards raw `/resume` to PTY.
     if (staged.length === 0) {
       const quickResume = parseQuickResumeCommand(normalized);
       if (quickResume) {
