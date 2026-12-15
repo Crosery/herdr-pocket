@@ -1,0 +1,158 @@
+#!/usr/bin/env node
+/** Release mutation gate. Each fault must turn a passing, named test into an assertion failure. */
+import { spawnSync } from "node:child_process";
+import { constants, cpSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { join, sep } from "node:path";
+import { isDirectRun, REPO_ROOT } from "./lib.mjs";
+
+const UI_GUARD = "tests/guardrails/brand-and-ui-qa-gates.test.ts";
+const PEER_TEST = "apps/hostd/test/peer-slash-guard-and-pbt.test.ts";
+const PIP = "apps/desktop/src/lib/aiBrowserPip.ts";
+const PIP_TEST = "apps/desktop/test/pip-geometry-clamp-and-perf-pbt.test.ts";
+const RESTORE = "apps/hostd/src/sessionRestore.ts";
+const RESTORE_TEST = "apps/hostd/test/reboot-recovery-fast-working-and-singleflight.test.ts";
+const RUN_TIMEOUT_MS = 60_000; // Hard ceiling per isolated test process, never counted as a kill.
+
+const cases = [
+  { id: "brand/drop-finding", file: "scripts/verify/brand-hygiene-watchdog.mjs", test: UI_GUARD,
+    target: /brand sentinel detects/, from: "if (m) {", to: "if (false && m) {" },
+  { id: "peer/omit-reset", file: "apps/hostd/src/peers.ts", test: PEER_TEST,
+    target: /seeded bare peer command property/, from: "new|clear|reset|fresh|compact", to: "new|clear|fresh|compact" },
+  { id: "peer/allow-new", file: "apps/hostd/src/peers.ts", test: PEER_TEST,
+    target: /agent.peerMessage returns bad_request/, from: "new|clear|reset|fresh|compact", to: "clear|reset|fresh|compact" },
+  { id: "pip/leak-terminal-scope", file: PIP, test: PIP_TEST, target: /a pin or stale terminal leaf/,
+    from: "const dedicatedKeys = input.strictScopeOnly && input.activeAgentKeys !== undefined;", to: "const dedicatedKeys = false;" },
+  { id: "pip/ignore-owner-prefix", file: PIP, test: "apps/desktop/test/pip-destroy-and-canonical-assistant-scope.test.ts",
+    target: /recognizes all canonical assistant scope keys/,
+    from: "return parsed.rest === ASSISTANT_CU_AGENT_KEY || parsed.hcBareId === ASSISTANT_CU_AGENT_KEY;", to: "return false;" },
+  { id: "pip/lose-right-inset", file: PIP, test: PIP_TEST, target: /2,048 seeded viewports/,
+    from: "const right = width - insetX - w;", to: "const right = width - w;" },
+  { id: "sessionRestore/duplicate-resume", file: RESTORE, test: RESTORE_TEST, target: /200 concurrent clicks/,
+    from: "const inflight = this.inFlightManualResumes.get(coalesceKey);", to: "const inflight = undefined;" },
+  { id: "sessionRestore/lose-working-tier", file: RESTORE, test: RESTORE_TEST, target: /restores working tier from recent/,
+    from: "const SHUTDOWN_TEARDOWN_WORKING_GRACE_MS = 30_000;", to: "const SHUTDOWN_TEARDOWN_WORKING_GRACE_MS = 0;" },
+];
+
+// Activate the continuation contract as soon as its module arrives. Missing tests or a
+// changed guard must block the gate rather than silently shrinking its denominator.
+function continuationCase() {
+  const file = "apps/hostd/src/restartContinue.ts";
+  if (!existsSync(join(REPO_ROOT, file))) return null;
+  const dir = "apps/hostd/test";
+  const tests = readdirSync(join(REPO_ROOT, dir)).filter(name => name.endsWith(".test.ts") &&
+    (/restart[-_]?continue/i.test(name) || readFileSync(join(REPO_ROOT, dir, name), "utf8").includes("/restartContinue.ts")));
+  if (!tests.length) throw new Error(`${file} exists without continuation coverage`);
+  const source = readFileSync(join(REPO_ROOT, file), "utf8");
+  const branch = /^(\s*if\s*\([^\n]+?\)\s*return\s+)(true|false);/m.exec(source);
+  if (!branch) throw new Error(`No continuation guard found in ${file}. Update the mutation site.`);
+  return { id: "restartContinue/invert-guard", file, test: tests.map(name => `${dir}/${name}`), target: /./,
+    from: branch[0], to: `${branch[1]}${branch[2] === "true" ? "false" : "true"};` };
+}
+
+// Node's test reporter API exposes the cause separately from the runner's ERR_TEST_FAILURE.
+// Only leaf assertions qualify. An unrelated import error, signal or timeout is never a kill.
+export default async function* reporter(stream) {
+  for await (const { type, data } of stream) {
+    if (type !== "test:pass" && type !== "test:fail") continue;
+    const { error, type: kind } = data.details;
+    if (error?.failureType === "subtestsFailed" || (kind === "suite" && !error)) continue;
+    const cause = error?.cause ?? error;
+    const result = data.skip || data.todo ? "skip" : type === "test:pass" ? "pass" :
+      cause?.code === "ERR_ASSERTION" ? "assertion" : "error";
+    yield JSON.stringify({ name: data.name, result, code: cause?.code, message: cause?.message?.slice(0, 200) }) + "\n";
+  }
+}
+
+export function classifyRun(status, events, target) {
+  const selected = events.filter(event => target.test(event.name));
+  if (!selected.length || events.some(event => event.result === "error") || selected.some(event => event.result === "skip")) return "invalid";
+  if (events.some(event => event.result === "assertion" && !target.test(event.name))) return "invalid";
+  if (status === 0 && selected.every(event => event.result === "pass")) return "passed";
+  if (status === 1 && selected.some(event => event.result === "assertion")) return "killed";
+  return "invalid";
+}
+
+function snapshot(temp, plans) {
+  const entries = new Set([
+    "package.json", "tests/package.json", "tests/_seed.ts", "scripts/verify/lib.mjs", "apps/desktop/test/_loader.mjs",
+    ...plans.flatMap(plan => plan.test), ...plans.filter(plan => plan.file.endsWith(".mjs")).map(plan => plan.file),
+  ]);
+  for (const pkg of ["apps/hostd", "apps/desktop", "packages/protocol", "packages/update"]) {
+    entries.add(`${pkg}/package.json`);
+    entries.add(`${pkg}/src`);
+  }
+  for (const rel of entries) cpSync(join(REPO_ROOT, rel), join(temp, rel), {
+    recursive: true, mode: constants.COPYFILE_FICLONE, errorOnExist: true, force: false,
+  });
+  // Run the local loaders and tests against private source files, sharing only installed dependencies.
+  for (const pkg of ["apps/hostd", "apps/desktop"]) {
+    const modules = join(REPO_ROOT, pkg, "node_modules");
+    if (existsSync(modules)) symlinkSync(modules, join(temp, pkg, "node_modules"), "junction");
+  }
+}
+
+function runTests(temp, plan) {
+  const desktop = plan.file.startsWith("apps/desktop/");
+  const cwd = desktop ? join(temp, "apps/desktop") : temp;
+  const tests = [plan.test].flat().map(rel => join(temp, rel));
+  const args = ["--test", `--test-reporter=${import.meta.url}`, `--test-name-pattern=${plan.target.source}`, ...tests];
+  if (desktop) args.unshift("--import", "./test/_loader.mjs");
+  const env = { ...process.env, HOME: temp, USERPROFILE: temp, TMPDIR: temp, TMP: temp, TEMP: temp, XDG_CONFIG_HOME: temp };
+  delete env.NODE_TEST_CONTEXT;
+  const result = spawnSync(process.execPath, args, { cwd, env, encoding: "utf8", timeout: RUN_TIMEOUT_MS });
+  if (result.error || result.signal) throw result.error ?? new Error(`runner stopped with ${result.signal}`);
+  const events = result.stdout.trim().split("\n").filter(Boolean).map(line => JSON.parse(line));
+  const status = classifyRun(result.status, events, plan.target);
+  if (status === "invalid") throw new Error(`invalid test result (${result.status}): ${result.stderr.slice(0, 350)} ${JSON.stringify(events).slice(0, 450)}`);
+  return status;
+}
+
+function exercise(temp, plan) {
+  const file = join(temp, plan.file);
+  if (!realpathSync(file).startsWith(realpathSync(temp) + sep)) throw new Error(`Refusing a non-sandbox target: ${plan.file}`);
+  const source = readFileSync(file, "utf8");
+  if (source.split(plan.from).length !== 2 || plan.from === plan.to) throw new Error(`expected one mutation site in ${plan.file}`);
+  if (runTests(temp, plan) !== "passed") throw new Error(`baseline assertion failed in ${plan.test}`);
+  let outcome;
+  try {
+    writeFileSync(file, source.replace(plan.from, () => plan.to));
+    outcome = runTests(temp, plan);
+  } finally {
+    writeFileSync(file, source);
+  }
+  if (runTests(temp, plan) !== "passed") throw new Error("restored baseline failed");
+  return outcome === "killed";
+}
+
+function main() {
+  const continuation = continuationCase();
+  if (!continuation) console.log("[mutation] RESERVED restartContinue (module not present, excluded from score)");
+  const plans = continuation ? [...cases, continuation] : cases;
+  const base = join(REPO_ROOT, "dist");
+  mkdirSync(base, { recursive: true });
+  const temp = mkdtempSync(join(base, "mutants-"));
+  let killed = 0, invalid = 0;
+  try {
+    snapshot(temp, plans);
+    for (const plan of plans) {
+      try {
+        if (exercise(temp, plan)) {
+          killed++;
+          console.log(`[mutation] KILLED ${plan.id} (pass -> assertion -> pass)`);
+        } else console.error(`[mutation] SURVIVED ${plan.id}`);
+      } catch (error) {
+        invalid++;
+        console.error(`[mutation] INVALID ${plan.id}: ${error.message}`);
+      }
+    }
+  } finally {
+    rmSync(temp, { recursive: true, force: true, maxRetries: 3 });
+  }
+  const total = plans.length;
+  console.log(`Final mutation score of ${100 * killed / total}% (${killed}/${total} killed, ${total - killed - invalid} survived, ${invalid} invalid)`);
+  if (!total || killed !== total) process.exitCode = 1;
+}
+
+if (isDirectRun(import.meta.url)) {
+  try { main(); } catch (error) { console.error(`[mutation] FAIL ${error.message}`); process.exitCode = 1; }
+}
