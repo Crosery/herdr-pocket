@@ -1,6 +1,7 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
 import { Activity, ArrowUpCircle, Check, ChevronDown, ChevronUp, Cloud, Copy, Cpu, Laptop, Monitor, Plus, QrCode, Radio, RefreshCw, Server, Smartphone, Trash2, Upload, Wifi, X, Zap } from "lucide-react";
 import { configKeySpec, type Device } from "@herdr-pocket/protocol";
+import { createRestoreSettings, restoreCopy, restoreRequest } from "../../../../mobile/src/lib/restoreSettings";
 import { VendorIcon } from "../../components/MascotAndVendor";
 import { HostMetricsDetailPanel, HostMetricsSummaryStrip, useHostMetricsPoller, type HostMetricsEntry } from "../../components/HostMetricsPanel";
 import { PortalViewerModal } from "../../components/PortalViewerModal";
@@ -1252,6 +1253,57 @@ const CF_FIXED_TUNNEL_CMD = `curl -fsSL ${RELAY_INSTALL_SCRIPT_URL} | sudo bash 
 const SELF_HOSTED_RELAY_CMD = `curl -fsSL ${RELAY_INSTALL_SCRIPT_URL} | sudo bash -s -- --domain pocket.example.com`;
 const ACCESS_COPY_FEEDBACK_MS = 1_500;
 
+function RestartSettings({ devices, localId, online }: {
+  devices: Record<string, Device>; localId: string | null; online: boolean;
+}) {
+  const hosts = Object.values(devices).filter((device) => device.kind === "host");
+  const first = hosts.find((host) => host.online && host.id === localId) ?? hosts.find((host) => host.online) ?? hosts[0];
+  const [selected, setSelected] = useState(() => first?.id);
+  const target = selected ? hosts.find((host) => host.id === selected) : first;
+  const id = online && target?.online ? target.id : "";
+  const client = useMemo(() => createRestoreSettings(id, restoreRequest(rpcCall)), [id]);
+  const { settings, legacy, busy, error } = useSyncExternalStore(client.subscribe, client.snapshot);
+  useEffect(() => { void client.load(); }, [client]);
+  const mode = restoreCopy.modes.find((entry) => entry.value === settings?.autoResumeMode);
+  return (
+    <>
+      <SetHeading>重启与会话恢复</SetHeading>
+      {hosts.length > 0 && (
+        <SetRow title="应用到电脑" about="每台电脑独立保存，手机和桌面共用。">
+          <PocketSelect ariaLabel="选择恢复设置的电脑" value={target?.id ?? ""} onValueChange={setSelected}
+            disabled={hosts.length === 1 && !!target} placeholder="请选择电脑"
+            options={hosts.map((host) => ({ value: host.id, label: `${host.name}${host.online ? "" : "（离线）"}` }))} />
+        </SetRow>
+      )}
+      <SetRow title={restoreCopy.resume} about={!id ? restoreCopy.offline : legacy ? restoreCopy.legacy :
+        restoreCopy.about + (settings?.autoResumeLocked ? restoreCopy.locked : "")}>
+        {settings ? (
+          <PocketSwitch label={restoreCopy.resume} checked={settings.autoResume} disabled={client.disabled("autoResume")}
+            onCheckedChange={(autoResume) => void client.save({ autoResume })} />
+        ) : id && !error ? <span className="faint">读取中…</span> : null}
+      </SetRow>
+      {settings && !legacy && (
+        <>
+          <SetRow title="恢复范围" about={`${mode?.about ?? ""}${settings.autoResumeModeLocked ? restoreCopy.locked : ""}`}>
+            <PocketSelect ariaLabel="恢复范围" value={settings.autoResumeMode} disabled={client.disabled("autoResumeMode")}
+              options={[...restoreCopy.modes]} onValueChange={(value) => void client.selectMode(value)} />
+          </SetRow>
+          <SetRow title={restoreCopy.continue} about={restoreCopy.continueAbout + (settings.autoContinueLocked ? restoreCopy.locked : "")}>
+            <PocketSwitch label={restoreCopy.continue} checked={settings.autoContinueOnRestart}
+              disabled={client.disabled("autoContinueOnRestart")}
+              onCheckedChange={(autoContinueOnRestart) => void client.save({ autoContinueOnRestart })} />
+          </SetRow>
+        </>
+      )}
+      {error && (
+        <SetRow title={<span role="alert">{error}</span>}>
+          <PocketButton size="sm" variant="ghost" disabled={busy} onClick={() => void client.load()}>重新读取</PocketButton>
+        </SetRow>
+      )}
+    </>
+  );
+}
+
 export function MachinesPane({
   onConnectRelay,
   onPairPhone,
@@ -1563,6 +1615,8 @@ export function MachinesPane({
           </span>
         </div>
       </div>
+
+      <RestartSettings key={JSON.stringify([server, myId])} devices={devices} online={link === "online"} localId={localHostId} />
 
       <SetHeading>本机服务</SetHeading>
       <div className="sf-net-card">

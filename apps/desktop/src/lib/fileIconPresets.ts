@@ -1,5 +1,5 @@
 /**
- * Built-in VS Code-style File Icon Theme packs shipped offline with Herdr Pocket.
+ * Built-in file icon theme packs shipped offline with Herdr Pocket.
  *
  * Additional downloadable packs (Symbols, Tokyo Night, Gruvbox, Nord, Dracula, ...)
  * are distributed through https://github.com/Crosery/herdr-pocket-extensions and
@@ -637,13 +637,13 @@ export const BUILTIN_FILE_ICON_THEMES: readonly FileIconThemePackV1[] = [
     schemaVersion: 1,
     kind: "icon-theme",
     id: "vscode-material",
-    name: "Material Icons",
-    nameZh: "Material 材质图标",
+    name: "Color file icons",
+    nameZh: "多彩图标",
     version: "1.0.0",
     author: { name: "Herdr Pocket", url: "https://github.com/Crosery/herdr-pocket-extensions" },
     license: "MIT",
-    description: "Vibrant VS Code Material-inspired semantic file and folder icons tuned for crisp readability in both light and dark modes.",
-    descriptionZh: "参考 VS Code Material Icon Theme 的高辨识度语义文件与目录图标，明暗模式均清晰锐利。",
+    description: "Color-coded file and folder icons tuned for crisp readability in both light and dark modes.",
+    descriptionZh: "按文件类型和目录用途区分颜色，浅色与深色界面都清晰可辨。",
     tags: ["default", "vscode", "material", "colorful", "semantic"],
     style: "filled",
     folderStyle: "filled",
@@ -673,13 +673,13 @@ export const BUILTIN_FILE_ICON_THEMES: readonly FileIconThemePackV1[] = [
     schemaVersion: 1,
     kind: "icon-theme",
     id: "vscode-seti",
-    name: "VS Code Seti",
-    nameZh: "Seti 经典图标",
+    name: "Classic file icons",
+    nameZh: "经典图标",
     version: "1.0.0",
     author: { name: "Herdr Pocket", url: "https://github.com/Crosery/herdr-pocket-extensions" },
     license: "MIT",
-    description: "Inspired by VS Code's built-in Seti icon theme with duotone folders and restrained high-contrast language pigments.",
-    descriptionZh: "致敬 VS Code 原生内置 Seti 图标风格，双色通透文件夹搭配沉稳克制的高对比语言色。",
+    description: "Two-tone folders and high-contrast colors distinguish file types.",
+    descriptionZh: "用双色文件夹和高对比度图标区分不同类型的文件。",
     tags: ["vscode", "seti", "classic", "duotone"],
     style: "duotone",
     folderStyle: "duotone",

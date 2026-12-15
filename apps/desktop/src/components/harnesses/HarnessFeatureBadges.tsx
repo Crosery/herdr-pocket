@@ -30,7 +30,7 @@ export const HARNESS_SIGNATURE_ADAPTERS: ReadonlyArray<HarnessAdapterDescriptor>
     id: "codex",
     title: "Codex 推理滑条与 ∞ 持续模式专属适配",
     brand: "openai",
-    summary: "还原 ChatGPT 风格分段思考滑动条与深紫星空 ∞ 持续模式，搭配多分辨率压缩模型胶囊与 Plan / Patch 变更脉络。",
+    summary: "拖动滑块调整思考深度，选择 ∞ 可持续执行。支持查看计划与代码变更。",
     highlights: ["分段思考滑动条", "∞ 持续星空粒子模式", "账号切换即时刷新额度"],
   },
   {

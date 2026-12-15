@@ -41,7 +41,7 @@ import { prettyHotkey } from "../components/VoiceInput";
 import { AgentDetailPanel, type SubagentHeadInfo } from "../views/AgentsView";
 import { useAgentInlineQuota, useAgentUsageSnapshot } from "../lib/agentUsageStore";
 import { FileTree, FileViewer, WebPane, matchesDeletedFilePath, type FileViewerHeadState } from "../views/WorkbenchView";
-import { assistantStore, loadAssistant } from "../lib/assistant";
+import { assistantActionError, assistantStore, loadAssistant } from "../lib/assistant";
 import {
   browserSpacesStore,
   closeBrowserTab,
@@ -5376,7 +5376,7 @@ export const ShellStatus = memo(function ShellStatus({ onConnectRelay }: { onCon
       return;
     }
     if (!server) {
-      setVoiceSetupHint("还没有连接中转服务器，连接并配置小羊实时语音模型后即可一键通话。");
+      setVoiceSetupHint("连接服务器并选择语音模型后，就能和小羊通话。");
       return;
     }
     if (!isMockServer(server) && !assistantStore.get().loaded) {
@@ -5385,14 +5385,16 @@ export const ShellStatus = memo(function ShellStatus({ onConnectRelay }: { onCon
     const fresh = assistantStore.get();
     if (fresh.voice || isMockServer(server)) {
       setVoiceSetupHint(null);
-      const err = await startVoiceCall({ showHud: true });
-      if (err) {
-        toast(err, true);
+      try {
+        const err = await startVoiceCall({ showHud: true });
+        if (err) throw new Error(err);
+      } catch (error) {
+        toast(assistantActionError(error, "暂时无法开始通话"), true);
         dismissVoiceMessage();
       }
       return;
     }
-    setVoiceSetupHint("中转服务器尚未配置小羊实时语音模型，请前往「设置 › 小羊助理」完成配置后即可一键通话。");
+    setVoiceSetupHint("先在「设置 › 小羊助理」选择语音模型，就可以通话了。");
   };
 
   return (
@@ -5567,7 +5569,7 @@ export const ShellStatus = memo(function ShellStatus({ onConnectRelay }: { onCon
                 <button
                   type="button"
                   className="btw-icon-btn"
-                  aria-label="关闭语音配置提示"
+                  aria-label="关闭语音提示"
                   onClick={() => setVoiceSetupHint(null)}
                 >
                   <X size={13} />
@@ -5592,10 +5594,10 @@ export const ShellStatus = memo(function ShellStatus({ onConnectRelay }: { onCon
                   variant="primary"
                   onClick={() => {
                     setVoiceSetupHint(null);
-                    openSettingsFrame("assistant");
+                    openSettingsFrame("assistant", "voice");
                   }}
                 >
-                  去配置小羊语音模型
+                  选择语音模型
                 </PocketButton>
               </div>
             </div>

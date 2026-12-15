@@ -1,4 +1,4 @@
-/* ── Multi-Mode Execution Trace: DeepSeek Harness Viewport & T3 Code Minimal Rail ── */
+/* ── Execution history, fixed and compact layouts ── */
 
 .ctv-root {
   --ctv-ink: var(--ink);
@@ -388,7 +388,7 @@
   }
 }
 
-/* ── T3 Code Minimal Grouped Rail Mode (`mode-t3`) ─────────────────────── */
+/* ── Minimal grouped rail mode (`mode-t3`) ─────────────────────── */
 .ctv-t3-bar-wrap {
   display: flex;
   align-items: center;

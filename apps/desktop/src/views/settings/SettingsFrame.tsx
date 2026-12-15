@@ -60,7 +60,7 @@ const NAV_GROUPS: Array<{ label: string; items: Item[] }> = [
     items: [
       { id: "look", title: "外观", subtitle: "主题、图标、状态样式、字号与布局", keys: `主题 浅色 暗色 图标 文件图标 状态 样式 指示器 皮肤 字号 字体 终端 侧边栏 小窗 theme icon status indicator skin font ${lookSettings(["macos", "windows", "linux"].includes(detectPlatform()))}`, icon: Palette },
       { id: "keyboard", title: "键盘", subtitle: "全局快捷键与操作热键", keys: "快捷键 热键 shortcut keybind", icon: Keyboard },
-      { id: "machines", title: "电脑与中继", subtitle: "本机服务、远程桌面、手机配对与空间同步", keys: "主机 设备 扫码 空间同步 迁移 中转 服务器 relay host cli hrp skill 命令行 技能", icon: Server },
+      { id: "machines", title: "电脑与中继", subtitle: "本机服务、远程桌面、手机配对与空间同步", keys: "重启 自动恢复 自动继续 中断 运行中会话 恢复范围 主机 设备 扫码 空间同步 迁移 中转 服务器 relay host cli hrp skill 命令行 技能", icon: Server },
       { id: "quotas", title: "订阅与额度", subtitle: "多设备 OAuth 订阅、实时额度、余额与低额度预警", keys: "订阅 额度 用量 余额 预警 配额 quota usage oauth claude codex copilot agy kimi minimax openrouter deepseek gemini", icon: Gauge },
       { id: "alerts", title: "提醒", subtitle: "桌面通知与任务完成提示音", keys: "通知 提示音 静音 alert sound", icon: Bell },
       { id: "updates", title: "更新", subtitle: "桌面端与本机工具版本检查", keys: "版本 镜像 组件 升级 update", icon: RefreshCw },
@@ -82,7 +82,7 @@ const NAV_GROUPS: Array<{ label: string; items: Item[] }> = [
       { id: "performance", title: "性能与资源", subtitle: "内存占用、帧率与省电策略", keys: "省电 内存 CPU 缓存 perf", icon: Cpu },
       { id: "logs", title: "日志与诊断", subtitle: "客户端与中继运行日志排查", keys: "导出 服务器日志 诊断 log", icon: ScrollText },
       { id: "experimental", title: "实验性功能", subtitle: "AI 浏览器、轮次刻度、OpenCU 与空间组合", keys: "实验 hrp 协作 自动 skill 跨会话 蜂群 swarm dsh-tui space group 空间组合 experimental", icon: FlaskConical },
-      { id: "about", title: "关于", subtitle: "版本信息、配置路径与新手引导", keys: "版本 配置文件 新手引导 about", icon: Info },
+      { id: "about", title: "关于", subtitle: "版本信息、设置文件位置与新手引导", keys: "版本 设置文件 新手引导 about", icon: Info },
     ],
   },
 ];
@@ -231,7 +231,7 @@ export function SettingsFrame({ onPairPhone, onConnectRelay, onAddComputer, onRe
       case "voice":
         return (
           <div className="pane">
-            <PaneTitle title="语音唤醒与声纹" about="全局快捷键一键发起或挂断小羊实时语音通话，并配置本地降噪与声纹识别" />
+            <PaneTitle title="语音唤醒与声纹" about="全局快捷键一键发起或挂断小羊实时语音通话，并设置本地降噪与声纹识别" />
             <VoiceInputSetup />
           </div>
         );

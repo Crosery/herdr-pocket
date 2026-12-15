@@ -686,6 +686,14 @@
   mask-image: none;
 }
 
+button.v3-row {
+  appearance: none;
+  border: 0;
+  background: transparent;
+  text-align: start;
+  font: inherit;
+}
+
 .v3-row {
   height: 30px;
   display: flex;
@@ -715,7 +723,7 @@
   transition: none;
 }
 
-/* Linear / Alma multi-tier selection: crisp elevated surface + whisper hairline + left accent rail (zero garish pastel fill) */
+/* Multi-tier selection: crisp elevated surface + whisper hairline + left accent rail (zero garish pastel fill) */
 .v3-row.selected {
   background: color-mix(in srgb, var(--surface) 92%, var(--ink) 4%);
   box-shadow:
@@ -3877,7 +3885,7 @@
   box-shadow: 0 0 0 1px color-mix(in srgb, var(--blush-text) 38%, transparent);
 }
 
-/* CodexBar-style OAuth quota overview popover */
+/* OAuth quota overview popover */
 
 .qov-popover {
   display: flex;
@@ -4624,6 +4632,28 @@
   top: 48px;
   bottom: auto;
   max-width: calc(100vw - 40px);
+}
+
+.v3-root:has(.is-assistant-mode) ~ .toast-viewport {
+  left: 14px;
+  transform: none;
+  align-items: flex-start;
+  max-width: min(360px, calc(50vw - 70px));
+}
+.v3-root:has(.is-assistant-mode) ~ .toast-viewport .toast-item {
+  max-width: 100%;
+  overflow-wrap: anywhere;
+}
+.v3-root:has(.is-assistant-mode .v3-dot-drawer) ~ .toast-viewport {
+  max-width: min(360px, calc(50vw - 280px));
+}
+@media (max-width: 840px) {
+  .v3-root:has(.is-assistant-mode) ~ .toast-viewport,
+  .v3-root:has(.is-assistant-mode .v3-dot-drawer) ~ .toast-viewport {
+    top: auto;
+    bottom: calc(120px + var(--safe-bottom));
+    max-width: calc(100vw - 28px);
+  }
 }
 
 /* Spatial hold-⌘ progressive shortcut hints (zero layout shift) ---------------------------------------------------------------------------- */
@@ -5628,7 +5658,7 @@ html[data-app-focused="false"] .v3-toolbox-item,
   flex: none;
 }
 
-/* Ovis attention center status-bar popover ---------------------------------------------------------------------------------------------- */
+/* Attention center status-bar popover ---------------------------------------------------------------------------------------------- */
 
 .v3-ovis-anchor {
   position: relative;
@@ -7329,7 +7359,7 @@ html[data-app-focused="false"] .v3-toolbox-item,
   border-top: 1px solid color-mix(in srgb, var(--divider) 65%, transparent);
 }
 
-/* ── ChatGPT / Dot Unified Top Primary Nav + Silky Stage Transitions ── */
+/* ── Unified top navigation + Silky Stage Transitions ── */
 .v3-primary-nav {
   flex: none;
   display: flex;

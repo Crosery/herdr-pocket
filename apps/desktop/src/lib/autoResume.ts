@@ -100,7 +100,7 @@ export function detectAutoResumeCandidate(
 interface AutoResumePrefsState {
   /** Global default for temporary-error auto-resume across all agents (defaults to true). */
   defaultEnabled: boolean;
-  /** Orca-style click-to-resume: automatically wake sleeping/historical sessions when opened (defaults to true). */
+  /** Automatically wake sleeping/historical sessions when opened (defaults to true). */
   autoWakeSleepingOnOpen: boolean;
   /** Explicit per-agent overrides (`true` or `false`). */
   byAgent: Record<string, boolean>;

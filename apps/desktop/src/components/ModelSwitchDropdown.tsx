@@ -42,7 +42,7 @@ const OMP_ROLE_DESCRIPTIONS: Record<OmpModelRole, string> = {
   commit: "提交摘要",
 };
 
-/** Deterministic starlight specks inside the ChatGPT-style cosmic `∞ 持续` slider track. */
+/** Deterministic starlight specks inside the cosmic `∞ 持续` slider track. */
 const COSMIC_STARS: ReadonlyArray<{ x: number; y: number; size: number; delay: number; dur: number }> = [
   { x: 8, y: 42, size: 3, delay: 0.0, dur: 2.8 },
   { x: 14, y: 66, size: 2, delay: 0.6, dur: 3.2 },
@@ -716,7 +716,7 @@ export function ModelSwitchDropdown({
       ref={popRef}
       className="model-pop"
       role="dialog"
-      aria-label={isOmp && ompTab === "roles" ? "OMP 角色模型配置" : "切换模型"}
+      aria-label={isOmp && ompTab === "roles" ? "OMP 角色模型设置" : "切换模型"}
       style={{
         position: "fixed",
         left: coords.left,
@@ -975,13 +975,13 @@ export function ModelSwitchDropdown({
                   </span>
                   <span
                     className="mono truncate"
-                    title={assigned || "未配置"}
+                    title={assigned || "未设置"}
                     style={{
                       fontSize: "calc(11px * var(--ts, 1))",
                       color: assigned ? "var(--accent-text)" : "var(--faint)",
                     }}
                   >
-                    {assigned || "未配置（点击选择）"}
+                    {assigned || "还没选，点此选择"}
                   </span>
                 </span>
                 <span className="model-pop-meta">

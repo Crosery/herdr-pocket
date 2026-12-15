@@ -1102,25 +1102,28 @@ function publishConfig(config: AssistantConfigView) {
   if (!current || current.rev < config.rev) assistantConfigStore.set({ config });
 }
 
-export async function loadAssistantConfig(): Promise<void> {
+export async function loadAssistantConfig(): Promise<boolean> {
   const server = settingsStore.get().server;
-  if (!server) return;
+  if (!server) return false;
   const current = capturePairing();
   assistantConfigStore.set({ loading: true });
   try {
     if (isMockServer(server)) {
       assistantConfigStore.set({ config: mockApi.configView(), prompts: mockApi.prompts(), loaded: true, loading: false });
-      return;
+      return true;
     }
     const [config, promptsRes] = await Promise.all([
       assistantApi<AssistantConfigView>("/v1/assistant/config"),
       assistantApi<{ prompts: PromptView[] }>("/v1/assistant/prompts").catch(() => ({ prompts: [] })),
     ]);
-    if (!current()) return;
+    if (!current()) return false;
+    if (!Number.isInteger(config?.rev)) throw new Error("Invalid assistant settings");
     publishConfig(config);
     assistantConfigStore.set({ prompts: promptsRes.prompts, loaded: true, loading: false });
+    return true;
   } catch {
     if (current()) assistantConfigStore.set({ loading: false });
+    return false;
   }
 }
 
@@ -1130,7 +1133,7 @@ export async function saveAssistantConfig(patch: AssistantConfigChange): Promise
   const view = server && isMockServer(server)
     ? mockApi.saveConfig(patch)
     : await assistantApi<AssistantConfigView>("/v1/assistant/config", { body: patch });
-  if (!current()) throw new Error("连接已切换，请重新打开配置");
+  if (!current()) throw new Error("连接已切换，请重新打开助理设置");
   if (!Number.isInteger(view?.rev)) throw new Error("中继未确认保存，请检查连接");
   publishConfig(view);
   return view;
@@ -1177,12 +1180,12 @@ export async function fetchSideAssistantAudit(limit = 30): Promise<SideAssistant
 
 // Match the relay's calendar markers. Presentation and fallback use the same schedule.
 export const PRESET_AUTOMATIONS = [
-  { id: "daily_memory_digest", title: "每日全盘复盘与记忆整理", schedule: "22:30",
-    desc: "汇总今天的项目和对话，整理值得保留的记忆，核对已完成的日历任务。" },
-  { id: "morning_briefing", title: "每日早间待办与项目速览", schedule: "09:30",
-    desc: "汇总今日待办、过夜任务和异常，列出优先事项。" },
-  { id: "rss_source_digest", title: "订阅源与连接器动态巡检", schedule: "14:00",
-    desc: "检查已接入的订阅源和连接器，整理新动态，提醒重要事项。" },
+  { id: "daily_memory_digest", title: "每日复盘", schedule: "22:30",
+    desc: "整理今天的记忆和日程。" },
+  { id: "morning_briefing", title: "早间速览", schedule: "09:30",
+    desc: "看看今天先做什么。" },
+  { id: "rss_source_digest", title: "订阅巡检", schedule: "14:00",
+    desc: "只提醒重要的新消息。" },
 ] as const;
 
 export function activePresetTask(tasks: readonly TaskCard[], id: string) {

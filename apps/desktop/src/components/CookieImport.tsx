@@ -433,7 +433,7 @@ export function CookieImportDialog({
             <div className="muted">正在查找这台电脑上的浏览器…</div>
           ) : sources.length === 0 ? (
             <div className="stack" style={{ gap: 8 }}>
-              <div className="muted">没找到本机已安装的浏览器配置（支持 Chrome、Edge、Brave、Arc、Chromium、Vivaldi、Firefox、Safari 等），可从 JSON 文件导入或直接在内置浏览器里登录。</div>
+              <div className="muted">没找到本机已安装的浏览器档案（支持 Chrome、Edge、Brave、Arc、Chromium、Vivaldi、Firefox、Safari 等），可从 JSON 文件导入或直接在内置浏览器里登录。</div>
               <div className="row" style={{ justifyContent: "flex-end" }}>
                 <PocketButton size="sm" variant="soft" disabled={busy} onClick={() => void importJsonFile()}>
                   {busySourceId === "__file__" ? "导入中…" : "从 JSON 文件导入"}
@@ -457,7 +457,7 @@ export function CookieImportDialog({
                   </PocketButton>
                 </div>
               ) : null}
-              <div className="faint">选择浏览器配置，一键全量导入所有网站 Cookie</div>
+              <div className="faint">选择浏览器档案，一键全量导入所有网站 Cookie</div>
               {sources.map((s) => (
                 <div key={s.id} className="choice-card">
                   <Cookie size={16} />
@@ -531,7 +531,7 @@ export function CookieImportDialog({
             {domains === null ? (
               <div className="muted">正在读取网站列表…</div>
             ) : total === 0 ? (
-              <div className="muted">这个浏览器配置里没有 Cookie。</div>
+              <div className="muted">这个浏览器档案里没有 Cookie。</div>
             ) : (
               <>
                 <div className="cookie-filter">

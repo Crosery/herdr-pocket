@@ -1,7 +1,7 @@
-import { useEffect, useState } from "react";
+import { useEffect, useMemo, useState, useSyncExternalStore } from "react";
 import { AppState, Pressable, ScrollView, useWindowDimensions, View } from "react-native";
 import { Text } from "react-native-paper";
-import { router, type Href } from "expo-router";
+import { router, useIsFocused, type Href } from "expo-router";
 import { useSafeAreaInsets } from "react-native-safe-area-context";
 import { MaterialCommunityIcons } from "@expo/vector-icons";
 import { PROTOCOL_VERSION, isPrereleaseVersion, normalizeStatusIndicatorSkin, type PortalDisplayMode } from "@herdr-pocket/protocol";
@@ -18,6 +18,8 @@ import { useLive, useSettings, type ThemeMode } from "../../lib/store";
 import { useMobileQuotaPrefs } from "../../lib/mobileQuotaPrefs";
 import { classifyMobileServerMode } from "../../lib/mobileUiHelpers";
 import { getActiveMobileThemePack, getAvailableMobileThemes, useExtensions } from "../../lib/extensions";
+import { createRestoreSettings, restoreCopy, restoreRequest } from "../../lib/restoreSettings";
+import { call } from "../../lib/relay";
 import { signOut } from "../../lib/session";
 import { isMockServer } from "../../lib/mock";
 import { loadAssistant, pushGlobalAppearanceSettings, setAssistantConfirm, useAssistant } from "../../lib/assistant";
@@ -49,6 +51,7 @@ export default function SettingsScreen() {
   // Each setting is read where it is shown (ThemeChoice, TextScaleChoice, AlertsCard, ShellsRow), so
   // changing one redraws its own card, not the whole page.
   const server = useSettings((x) => x.server);
+  const deviceId = useSettings((x) => x.deviceId);
   const deviceName = useSettings((x) => x.deviceName);
   const assistantCustomName = useSettings((x) => x.assistantCustomName);
   const assistantDisplayName = resolveAssistantDisplayName(assistantCustomName);
@@ -292,6 +295,9 @@ export default function SettingsScreen() {
         <SectionHeader title="通话声音" />
         <VoiceLocalCard demo={demo} />
 
+        <SectionHeader title="重启与会话恢复" />
+        <RestartSettingsCard key={JSON.stringify([server, deviceId])} />
+
         <SectionHeader title="连接" />
         <Card style={{ paddingVertical: space.xs }}>
           <Row icon="server-network" title="更换服务器 / 重新配对" sub="换一台服务器，或者让这台手机重新授权" onPress={() => setConfirm(true)} />
@@ -365,6 +371,65 @@ export default function SettingsScreen() {
   );
 }
 
+function RestartSettingsCard() {
+  const devices = useLive((s) => s.devices);
+  const online = useLive((s) => s.link === "online");
+  const focused = useIsFocused();
+  const hosts = Object.values(devices).filter((d) => d.kind === "host");
+  const first = hosts.find((d) => d.online) ?? hosts[0];
+  const [selected, setSelected] = useState(() => first?.id);
+  const target = selected ? hosts.find((d) => d.id === selected) : first;
+  const id = focused && online && target?.online ? target.id : "";
+  const client = useMemo(() => createRestoreSettings(id, restoreRequest(call)), [id]);
+  const { settings, legacy, error } = useSyncExternalStore(client.subscribe, client.snapshot);
+  useEffect(() => { void client.load(); }, [client]);
+  // A picker belongs to the computer and connection that opened it.
+  const [picker, setPicker] = useState<{ client: typeof client; kind: "host" | "mode" } | null>(null);
+  const sheet = focused && picker?.client === client ? picker.kind : null;
+  const setSheet = (kind: "host" | "mode" | null) => setPicker(kind ? { client, kind } : null);
+  const mode = restoreCopy.modes.find((entry) => entry.value === settings?.autoResumeMode);
+  return (
+    <Card style={{ paddingVertical: space.xs }}>
+      {hosts.length > 0 && (
+        <>
+          <Row icon="monitor" title="应用到电脑" sub={target?.name ?? "请选择电脑"}
+            onPress={hosts.length > 1 || !target ? () => setSheet("host") : undefined} />
+          <Divider />
+        </>
+      )}
+      <Row icon="restart" title={restoreCopy.resume}
+        sub={!id ? restoreCopy.offline : legacy ? restoreCopy.legacy : settings ?
+          restoreCopy.about + (settings.autoResumeLocked ? restoreCopy.locked : "") : error || "读取中…"}
+        right={settings ? <Toggle label={restoreCopy.resume} value={settings.autoResume} disabled={client.disabled("autoResume")}
+          onChange={(autoResume) => void client.save({ autoResume })} /> : null} />
+      {settings && !legacy && (
+        <>
+          <Divider />
+          <Row icon="format-list-checks" title="恢复范围" dim={client.disabled("autoResumeMode")}
+            sub={`${mode?.label}。${mode?.about}${settings.autoResumeModeLocked ? restoreCopy.locked : ""}`}
+            onPress={client.disabled("autoResumeMode") ? undefined : () => setSheet("mode")} />
+          <Divider />
+          <Row icon="play-circle-outline" title={restoreCopy.continue}
+            sub={restoreCopy.continueAbout + (settings.autoContinueLocked ? restoreCopy.locked : "")}
+            right={<Toggle label={restoreCopy.continue} value={settings.autoContinueOnRestart}
+              disabled={client.disabled("autoContinueOnRestart")}
+              onChange={(autoContinueOnRestart) => void client.save({ autoContinueOnRestart })} />} />
+        </>
+      )}
+      {error ? <Row icon="refresh" title="重新读取" sub={settings ? error : undefined} onPress={() => void client.load()} /> : null}
+      <PocketSheet visible={sheet !== null} onDismiss={() => setSheet(null)} title={sheet === "host" ? "应用到电脑" : "恢复范围"}>
+        {sheet === "host" ? hosts.map((host) => (
+          <Row key={host.id} icon={host.id === target?.id ? "check-circle" : "monitor"} title={host.name}
+            sub={host.online ? "在线" : "离线"} onPress={() => { setSheet(null); setSelected(host.id); }} />
+        )) : sheet === "mode" && restoreCopy.modes.map((entry) => (
+          <Row key={entry.value} icon={entry.value === settings?.autoResumeMode ? "check-circle" : "circle-outline"}
+            title={entry.label} sub={entry.about} onPress={() => { setSheet(null); void client.selectMode(entry.value); }} />
+        ))}
+      </PocketSheet>
+    </Card>
+  );
+}
+
 function MobileUiV3Row() {
   const mobileUiV3 = useSettings((x) => x.mobileUiV3);
   const set = useSettings((x) => x.set);
@@ -372,7 +437,7 @@ function MobileUiV3Row() {
     <Row
       icon="auto-fix"
       title="实验性新版界面（v3）"
-      sub={mobileUiV3 ? "已启用聚焦布局、悬浮胶囊底栏与小羊脉搏，关闭即刻切回经典界面" : "体验新版简洁布局、悬浮胶囊底栏与 Muse 风格小羊助理，随时可切回"}
+      sub={mobileUiV3 ? "已启用聚焦布局、悬浮胶囊底栏与小羊脉搏，关闭即刻切回经典界面" : "体验新版简洁布局、悬浮胶囊底栏和助理状态提示，随时可切回"}
       right={<Toggle label="实验性新版界面（v3）" value={mobileUiV3} onChange={(v) => set({ mobileUiV3: v })} />}
     />
   );

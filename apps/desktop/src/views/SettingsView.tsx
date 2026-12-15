@@ -111,7 +111,7 @@ export function SettingsView({
       case "voice":
         return (
           <div className="pane">
-            <PaneTitle title="语音唤醒与声纹" about="全局快捷键一键发起或挂断小羊实时语音通话，并配置本地降噪与声纹识别" />
+            <PaneTitle title="语音唤醒与声纹" about="全局快捷键一键发起或挂断小羊实时语音通话，并设置本地降噪与声纹识别" />
             <VoiceInputSetup />
           </div>
         );
@@ -120,7 +120,7 @@ export function SettingsView({
       case "assistant":
         return (
           <div className="pane">
-            <PaneTitle title="小羊助理" about="多端共享配置" />
+            <PaneTitle title="小羊助理" about="手机和电脑共用这些设置" />
             <AssistantSettings subTab={assistantTab} onSubTab={setAssistantTab} />
           </div>
         );

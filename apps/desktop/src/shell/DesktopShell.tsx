@@ -2388,7 +2388,7 @@ export function DesktopShell({
       className={`v3${collapsed ? " collapsed" : ""}${workbenchMode === "assistant" ? " is-assistant-mode" : ""}`}
       style={{ "--v3-sidebar-effective": collapsed ? "48px" : `${sidebarWidth}px` } as CSSProperties}
     >
-      {/* Unified ChatGPT/Dot-style persistent left sidebar across both Work & Xiaoyang Assistant */}
+      {/* Persistent left sidebar across both Work & Xiaoyang Assistant */}
       <ShellSidebar
         collapsed={collapsed}
         canToggle={canToggleSidebar}

@@ -1,4 +1,5 @@
 import { memo, useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
+import { ChevronRight } from "lucide-react";
 import { assetUrl } from "../lib/bridge";
 import {
   COMPANION_CHARACTERS,
@@ -80,8 +81,12 @@ export const AssistantAvatarChooser = memo(function AssistantAvatarChooser({
   mood,
   driverLabel,
   greetingBubble,
+  onToggleProfile,
+  profileOpen,
 }: {
-  variant: "header" | "welcome";
+  variant: "header" | "welcome" | "stage";
+  onToggleProfile?: () => void;
+  profileOpen?: boolean;
   assistantName: string;
   busy?: boolean;
   expression?: CompanionExpression;
@@ -342,7 +347,8 @@ export const AssistantAvatarChooser = memo(function AssistantAvatarChooser({
   const handleToggle = () => {
     playPop();
     setWakeRippleSeq((n) => n + 1);
-    setOpen((v) => !v);
+    if (onToggleProfile) onToggleProfile();
+    else setOpen((v) => !v);
   };
 
   const handleCharacterPick = (nextId: CompanionCharacterId) => {
@@ -351,7 +357,8 @@ export const AssistantAvatarChooser = memo(function AssistantAvatarChooser({
     playPop();
   };
 
-  const portraitPx = variant === "welcome" ? 104 : 58;
+  const portraitPx = variant === "stage" ? 82 : variant === "welcome" ? 104 : 58;
+  const profileAction = `${profileOpen ? "收起" : "展开"}${displayName}的资料`;
   const videoRefs = [videoRef0, videoRef1] as const;
 
   return (
@@ -361,7 +368,7 @@ export const AssistantAvatarChooser = memo(function AssistantAvatarChooser({
       data-expression={effectiveExpression}
       data-mood={effectiveMood}
       data-avatar-style={character.id}
-      data-testid={variant === "welcome" ? "assistant-avatar-welcome" : "assistant-avatar-header"}
+      data-testid={`assistant-avatar-${variant}`}
     >
       {variant === "welcome" && greetingBubble ? (
         <span className="asst-dot-speech-bubble">{greetingBubble}</span>
@@ -371,11 +378,12 @@ export const AssistantAvatarChooser = memo(function AssistantAvatarChooser({
         ref={portraitRef}
         type="button"
         className={variant === "welcome" ? "asst-dot-welcome-mascot is-bighead" : `asst-dot-mascot-anchor is-bighead is-pure-avatar${busy ? " is-thinking" : ""}`}
-        aria-expanded={open}
-        aria-haspopup="listbox"
-        aria-label={`${displayName}${driverLabel ? ` · ${driverLabel}` : ""}（点击切换头像与名称）`}
-        data-testid="assistant-avatar-trigger"
-        title={`${displayName}${driverLabel ? ` · ${driverLabel}` : ""} · 当前情绪：${moodMeta.label}（点击切换头像与名称）`}
+        aria-expanded={onToggleProfile ? profileOpen : open}
+        aria-controls={onToggleProfile ? "assistant-profile" : undefined}
+        aria-haspopup={onToggleProfile ? undefined : "listbox"}
+        aria-label={onToggleProfile ? profileAction : `${displayName}${driverLabel ? ` · ${driverLabel}` : ""}（点击切换头像与名称）`}
+        data-testid={onToggleProfile ? "assistant-stage-profile" : "assistant-avatar-trigger"}
+        title={onToggleProfile ? profileAction : `${displayName}${driverLabel ? ` · ${driverLabel}` : ""} · 当前情绪：${moodMeta.label}（点击切换头像与名称）`}
         onClick={handleToggle}
       >
         <span className={variant === "welcome" ? "asst-dot-welcome-aura" : "asst-dot-mascot-halo"} aria-hidden="true" />
@@ -432,6 +440,9 @@ export const AssistantAvatarChooser = memo(function AssistantAvatarChooser({
               })
             : null}
         </span>
+        {onToggleProfile && (
+          <span className="asst-stage-caption"><span className="truncate">{displayName}</span><ChevronRight size={14} aria-hidden="true" /></span>
+        )}
       </button>
 
       {open ? (

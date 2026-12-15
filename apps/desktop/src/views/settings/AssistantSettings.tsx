@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useState, type ReactNode } from "react";
 import { OPENAI_REALTIME_VOICES, type PromptId, type VoiceProviderId } from "@herdr-pocket/protocol";
 import {
   PocketBadge,
@@ -10,14 +10,14 @@ import {
   fs,
   useToast,
 } from "../../components/PocketUI";
-import { assistantConfigStore, loadAssistantConfig, saveAssistantConfig, saveAssistantPrompt } from "../../lib/assistant";
+import { assistantActionError, assistantConfigStore, loadAssistantConfig, saveAssistantConfig, saveAssistantPrompt } from "../../lib/assistant";
 import { SOTA_VOICE_PRESETS, matchVoicePresetId } from "../../lib/voicePresets";
 import { ModelsSection } from "./ModelsSection";
 import { ProviderMasterDetailWorkbench } from "./ProvidersSection";
 import { AssistantMemoryPane } from "./AssistantMemoryPane";
 import "../../styles/models.css";
 
-export type AssistantTab = "models" | "voice" | "prompts" | "memories";
+export type AssistantTab = "reply" | "models" | "voice" | "prompts" | "memories";
 
 const TABS: Array<{ id: AssistantTab; label: string }> = [
   { id: "models", label: "服务商与模型" },
@@ -26,8 +26,19 @@ const TABS: Array<{ id: AssistantTab; label: string }> = [
   { id: "memories", label: "记忆" },
 ];
 
+// Memory has its own entry in the assistant workspace.
+const INLINE_TABS: typeof TABS = [
+  { id: "reply", label: "回复方式" },
+  { id: "models", label: "模型" },
+  ...TABS.filter(t => t.id === "voice" || t.id === "prompts"),
+];
+
 /** 小羊助理 settings: text models and providers, realtime voice and prompts (stored on the relay). */
-export function AssistantSettings({ subTab, onSubTab }: { subTab: AssistantTab; onSubTab: (t: AssistantTab) => void }) {
+export function AssistantSettings({ subTab, onSubTab, replyPanel }: {
+  subTab: AssistantTab;
+  onSubTab: (t: AssistantTab) => void;
+  replyPanel?: ReactNode;
+}) {
   const toast = useToast();
   const cfg = assistantConfigStore.use((v) => v.config);
   const loading = assistantConfigStore.use((v) => v.loading);
@@ -104,7 +115,7 @@ export function AssistantSettings({ subTab, onSubTab }: { subTab: AssistantTab; 
       setVoiceKey("");
       toast("小羊设置已保存");
     } catch (e) {
-      toast((e as Error).message, true);
+      toast(assistantActionError(e, "未能保存更改，请重试"), true);
     }
   };
 
@@ -113,13 +124,14 @@ export function AssistantSettings({ subTab, onSubTab }: { subTab: AssistantTab; 
       <div className="stack">
         {/* One line per label at every width; a narrow window scrolls the bar sideways (QA U1). */}
         <div className="segmented assistant-tabs" role="tablist" aria-label="小羊助理设置">
-          {TABS.map((t) => (
+          {(replyPanel ? INLINE_TABS : TABS).map((t) => (
             <button key={t.id} role="tab" aria-selected={subTab === t.id} className={subTab === t.id ? "active" : ""} onClick={() => onSubTab(t.id)}>
               {t.label}
             </button>
           ))}
         </div>
-        {subTab !== "memories" ? (
+        {subTab === "reply" ? replyPanel : null}
+        {subTab !== "memories" && subTab !== "reply" ? (
           <div className="faint">
             {subTab === "models" ? "多端同步，改完即时生效" : "多端同步，修改后请点击保存"}
           </div>
@@ -130,7 +142,7 @@ export function AssistantSettings({ subTab, onSubTab }: { subTab: AssistantTab; 
             <ProviderMasterDetailWorkbench cfg={cfg} queuePanel={<ModelsSection cfg={cfg} />} />
           ) : (
             <div className="mm-card mm-empty">
-              <strong>{loading ? "正在读取小羊的设置…" : "暂未加载到小羊配置"}</strong>
+              <strong>{loading ? "正在读取小羊的设置…" : "暂时无法读取助理设置"}</strong>
               {loading ? null : (
                 <PocketButton size="sm" variant="soft" onClick={() => void loadAssistantConfig()}>
                   再试一次
@@ -149,9 +161,9 @@ export function AssistantSettings({ subTab, onSubTab }: { subTab: AssistantTab; 
                 <PocketInput value={assistantName} onChange={(e) => setAssistantName(e.target.value)} />
               </div>
               <div className="stack" style={{ gap: 6 }}>
-                <label className="faint">SOTA 实时语音模型预设</label>
+                <label className="faint">选择语音模型</label>
                 <PocketSelect
-                  ariaLabel="SOTA 实时语音模型预设"
+                  ariaLabel="选择语音模型"
                   value={matchedVoicePreset}
                   onValueChange={applyVoicePreset}
                   options={SOTA_VOICE_PRESETS.map((p) => ({
@@ -189,7 +201,7 @@ export function AssistantSettings({ subTab, onSubTab }: { subTab: AssistantTab; 
                         setCustomVoiceMode(false);
                         setVoiceUrl(e.target.value);
                       }}
-                      placeholder="wss://api.example.com/v1/realtime"
+                      placeholder="填写语音服务地址"
                     />
                   </div>
                   <div className="stack" style={{ gap: 6 }}>
@@ -221,13 +233,13 @@ export function AssistantSettings({ subTab, onSubTab }: { subTab: AssistantTab; 
                     </div>
                   ) : null}
                   <div className="stack" style={{ gap: 6 }}>
-                    <label className="faint">覆盖语音服务密钥（留空保持当前配置）</label>
+                    <label className="faint">覆盖语音服务密钥（留空保持当前设置）</label>
                     <PocketInput mono type="password" value={voiceKey} onChange={(e) => setVoiceKey(e.target.value)} placeholder={cfg?.voice.key.set ? `已配密钥 ···${cfg.voice.key.hint || ""}` : "输入新 API Key"} />
                   </div>
                 </>
               ) : null}
               <div className="row" style={{ justifyContent: "flex-end" }}>
-                <PocketButton onClick={() => void saveVoice()}>保存语音配置</PocketButton>
+                <PocketButton disabled={!cfg || loading} onClick={() => void saveVoice()}>保存语音设置</PocketButton>
               </div>
             </div>
           </PocketCard>
@@ -252,7 +264,7 @@ export function AssistantSettings({ subTab, onSubTab }: { subTab: AssistantTab; 
                             setEditingPrompt(null);
                             toast("已恢复默认提示词");
                           } catch (e) {
-                            toast((e as Error).message, true);
+                            toast(assistantActionError(e, "未能保存更改，请重试"), true);
                           }
                         }}
                       >
@@ -267,7 +279,7 @@ export function AssistantSettings({ subTab, onSubTab }: { subTab: AssistantTab; 
                             setEditingPrompt(null);
                             toast("提示词已保存");
                           } catch (e) {
-                            toast((e as Error).message, true);
+                            toast(assistantActionError(e, "未能保存更改，请重试"), true);
                           }
                         }}
                       >

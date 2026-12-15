@@ -1,5 +1,5 @@
 /*
- * Global Ego-style Browser Spaces Hub & freely-movable browser tab accents.
+ * Browser spaces & freely-movable browser tab accents.
  * Rendered as a centered PocketModal respecting --safe-top (macOS traffic lights).
  * Re-skinned 100% in Herdr Pocket's warm pink Light + Dark design tokens.
  */
@@ -83,7 +83,7 @@
   }
 }
 
-/* Ego-aligned 3-column centered header bar ------------------------------------ */
+/* Three-column centered header bar ------------------------------------ */
 
 .ego-hub-head {
   flex: none;

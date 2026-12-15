@@ -118,7 +118,7 @@ export function useCompactTraceStyle(): CompactTraceStyle {
 }
 
 // ---------------------------------------------------------------------------
-// Trace step classification, DeepSeek header/footer synthesis, and T3 pills
+// Trace step classification, compact header/footer synthesis, and grouped pills
 // ---------------------------------------------------------------------------
 
 export type TraceActionIconKind =

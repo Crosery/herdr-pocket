@@ -661,7 +661,7 @@ export function formatPortalDisplayTitle(item: Pick<PortalItem, "title" | "url" 
   if (item.egoSpace?.spaceName) {
     return item.egoSpace.activeTabTitle
       ? `${item.egoSpace.spaceName} · ${item.egoSpace.activeTabTitle}`
-      : `Ego 空间 · ${item.egoSpace.spaceName}`;
+      : `浏览器空间 · ${item.egoSpace.spaceName}`;
   }
   const raw = (item.title || "").trim();
   const formatUrl = (urlStr: string): string | null => {

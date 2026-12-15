@@ -2652,7 +2652,7 @@ export function Composer({
         id: reqId,
         question,
         status: "error",
-        error: "当前主机版本暂不支持 agent.btw 旁路，且小羊文字助理未就绪。请升级主机 hrp 或先配置小羊文字模型。",
+        error: "当前主机版本暂不支持 agent.btw 旁路，且小羊文字助理未就绪。请升级主机 hrp 或先设置小羊文字模型。",
       });
       return;
     }
@@ -5177,7 +5177,7 @@ export function Composer({
                             {`${slot} (${OMP_ROLE_LABELS[slot]})`}
                           </Text>
                           <Text numberOfLines={1} style={{ fontFamily: fonts.mono, fontSize: 11, color: assigned ? p.accentText : p.faint }}>
-                            {assigned || "未配置（点击选择）"}
+                            {assigned || "还没选，点此选择"}
                           </Text>
                         </View>
                         <Text style={{ fontSize: 10.5, color: p.muted }}>分配</Text>

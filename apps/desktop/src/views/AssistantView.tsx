@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type ClipboardEvent, type DragEvent, type ReactElement } from "react";
+import { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type ClipboardEvent, type DragEvent, type ReactElement } from "react";
 import { subscribeSecondTick } from "../lib/energyClock";
 import {
   AlertTriangle,
@@ -75,6 +75,7 @@ import { collectDroppedFilesSafe, readOsDraggedPaths, snapshotDroppedDataTransfe
 import { native } from "../lib/native";
 import {
   acquireAssistantWatch,
+  assistantActionError,
   assistantConfigStore,
   assistantMemoryStore,
   assistantStore,
@@ -216,6 +217,8 @@ export function AssistantView({
   onOpenSources,
   onOpenMemories,
   onOpenConfig,
+  onToggleProfile,
+  profileOpen,
 }: {
   onOpenAgent: (key: string) => void;
   initialCallExpanded?: boolean;
@@ -225,6 +228,8 @@ export function AssistantView({
   onOpenSources?: () => void;
   onOpenMemories?: () => void;
   onOpenConfig?: () => void;
+  onToggleProfile?: () => void;
+  profileOpen?: boolean;
 }) {
   const toast = useToast();
   const relayItems = assistantStore.use((s) => s.items);
@@ -480,15 +485,8 @@ export function AssistantView({
 
   const items = useMemo<AssistantItem[]>(() => {
     if (driverMode !== "agent") return relayItems;
-    const mapped: AssistantItem[] = driverMessages.map((m) => ({
-      id: m.id,
-      role: m.role,
-      text: m.text,
-      ts: m.ts,
-      ...(m.steps ? { steps: m.steps } : {}),
-      ...(m.error ? { error: true } : {}),
-    }));
-    return [...relayItems, ...mapped].sort((a, b) => a.ts - b.ts);
+    // Both sources already implement AssistantItem. Preserve object identity across appends.
+    return [...relayItems, ...driverMessages].sort((a, b) => a.ts - b.ts);
   }, [driverMessages, driverMode, relayItems]);
 
   const busy = relayBusy || sending || (driverMode === "agent" && driverBusy);
@@ -526,19 +524,19 @@ export function AssistantView({
     setShowJumpToLatest(!nearBottom);
   }, [items.length, busy]);
 
-  // Keep message focus pinned to the latest streaming message, execution steps, and thinking indicator.
+  const hasThread = items.length > 0 || busy;
+  // The observer pins populated conversations after layout without a forced read per token.
   useLayoutEffect(() => {
     const el = listRef.current;
-    if (!el) return;
-    // An empty thread shows the mascot from the top; pinning it to the bottom cut its head off.
-    if (items.length === 0 && !busy) {
+    if (!el || (hasThread && typeof ResizeObserver !== "undefined")) return;
+    if (!hasThread) {
       pinnedToBottomRef.current = true;
       setShowJumpToLatest(false);
     }
     if (pinnedToBottomRef.current) {
       el.scrollTop = items.length || busy ? el.scrollHeight : 0;
     }
-  }, [threadSig, items.length, busy]);
+  }, [threadSig, hasThread, items.length, busy]);
 
   // Re-pin smoothly when streaming markdown, tool chains, images, composer growth, or window resize change layout.
   useEffect(() => {
@@ -548,7 +546,7 @@ export function AssistantView({
     const ro = new ResizeObserver(() => {
       const scroller = listRef.current;
       if (!scroller) return;
-      if (items.length === 0 && !busy) return;
+      if (!hasThread) return;
       if (pinnedToBottomRef.current) {
         scroller.scrollTop = scroller.scrollHeight;
       } else {
@@ -564,7 +562,7 @@ export function AssistantView({
     if (col) ro.observe(col);
     if (el) ro.observe(el);
     return () => ro.disconnect();
-  }, [items.length, busy]);
+  }, [hasThread]);
 
   const inCall = callStatus === "connecting" || callStatus === "ready";
   const callDuration = useCallClock(callStatus, callStartedAt, inCall);
@@ -641,8 +639,8 @@ export function AssistantView({
         if (!effectiveDriverAgent) {
           toast(
             explicitBindingOffline
-              ? "已绑定的 Agent 会话当前不在线，已保留草稿；请重新选择在线 Agent 或切回模型驱动"
-              : "当前没有可绑定的在线 Agent，请先启动一个 Agent 或切回模型驱动",
+              ? "草稿已保留。当前会话离线了，请换一个会话或改用模型回复。"
+              : "还没有在线的会话，请先启动会话或改用模型回复。",
             true,
           );
           return;
@@ -676,7 +674,7 @@ export function AssistantView({
       if (clearedNow && !attachmentsRestored && activeAttachments.length > 0) {
         revokeAttachmentPreviews(activeAttachments);
       }
-      if (sameContext) toast((e as Error).message, true);
+      if (sameContext) toast(assistantActionError(e, "消息未发送，请重试"), true);
     } finally {
       if (sendSeqRef.current === mySendSeq) {
         sendLockRef.current = false;
@@ -702,7 +700,7 @@ export function AssistantView({
     setCallExpanded(true);
     const err = await startVoiceCall();
     if (err) {
-      toast(err, true);
+      toast(assistantActionError(new Error(err), "通话连接失败"), true);
       dismissVoiceMessage();
     }
   };
@@ -717,11 +715,11 @@ export function AssistantView({
         ? `正盯着 ${workingCount} 个在跑的活`
         : "嗨！";
   const headerSub = busy
-    ? busyLabel || (driverMode === "agent" ? "Agent 驱动执行中…" : "正在帮你看一眼…")
+    ? busyLabel || (driverMode === "agent" ? "正在帮你处理…" : "正在帮你看一眼…")
     : driverMode === "agent"
       ? effectiveDriverAgent
-        ? `由 ${effectiveDriverAgent.title || effectiveDriverAgent.localId} 驱动`
-        : "未绑定在线 Agent"
+        ? `由 ${effectiveDriverAgent.title || effectiveDriverAgent.localId} 回复`
+        : "尚未选择在线会话"
       : voice || isMockServer(server)
         ? "盯着所有电脑 · 文字与语音随时可用"
         : "盯着所有电脑";
@@ -804,8 +802,10 @@ export function AssistantView({
         </div>
       ) : null}
 
-      {/* Header: ChatGPT Dot-style Centered Top Floating Mascot when active in fullStage; compact header in side panel */}
-      {fullStage ? (
+      {onToggleProfile ? (
+        <AssistantAvatarChooser variant="stage" assistantName={assistantName} busy={busy} mood={liveMood}
+          expression={liveExpression} onToggleProfile={onToggleProfile} profileOpen={profileOpen} />
+      ) : fullStage ? (
         !isEmptyWelcome ? (
           <div className="asst-dot-top-bar" data-testid="assistant-dot-top-hero">
             <div className="asst-dot-top-spacer" aria-hidden="true" />
@@ -880,7 +880,7 @@ export function AssistantView({
                 <button
                   type="button"
                   className="asst-header-agent-link"
-                  title="点击跳转到当前驱动 Agent 会话"
+                  title="打开当前会话"
                   onClick={() => onOpenAgent(effectiveDriverAgent.key)}
                 >
                   <VendorIcon harness={effectiveDriverAgent.harness || "agent"} isShell={false} size={12} />
@@ -930,17 +930,17 @@ export function AssistantView({
         <div className="assistant-pane-notice">
           <PocketCard soft>
             <div className="between wrap" style={{ gap: 8 }}>
-              <div className="faint">尚未配置云端文字模型，可在设置中添加服务商，或在下方切换为本地 Agent Harness 驱动。</div>
+              <div className="faint">先选一个模型，或让在线电脑上的助手来回复。</div>
               <PocketButton size="sm" variant="soft" onClick={() => (onOpenConfig ? onOpenConfig() : openSettingsFrame("assistant"))}>
                 <Settings size={12.5} />
-                <span>配置模型</span>
+                <span>选择模型</span>
               </PocketButton>
             </div>
           </PocketCard>
         </div>
       ) : null}
 
-      {/* Thread (ChatGPT Dot centered rhythm) */}
+      {/* Conversation history */}
       <div
         ref={listRef}
         className={`chat-scroll asst-chat-scroll${isEmptyWelcome ? " is-welcome" : ""}`}
@@ -949,7 +949,7 @@ export function AssistantView({
         <div ref={columnRef} className={`asst-chat-column${isEmptyWelcome ? " is-welcome" : ""}`}>
           {isEmptyWelcome ? (
             <div className="asst-dot-welcome" data-testid="assistant-dot-welcome">
-              <div className="asst-dot-welcome-mascot-wrap">
+              {!onToggleProfile && <div className="asst-dot-welcome-mascot-wrap">
                 <AssistantAvatarChooser
                   variant="welcome"
                   assistantName={assistantName}
@@ -958,10 +958,10 @@ export function AssistantView({
                   expression={liveExpression}
                   greetingBubble={welcomeGreetingBubble}
                 />
-              </div>
-              <h1 className="asst-dot-welcome-title">认识一下你的{assistantName}</h1>
+              </div>}
+              <h1 className="asst-dot-welcome-title">{onToggleProfile ? "今天想一起做点什么？" : `认识一下你的${assistantName}`}</h1>
               <p className="asst-dot-welcome-sub">
-                全天候在线的私人助理，慢慢熟悉你的习惯、替你盯着每台电脑上的进度；随时直接聊，或拖进文件、图片和片段。
+                聊一聊，或把文件和图片拖进来。
               </p>
               <div className="asst-dot-suggestions">
                 {SUGGESTIONS.map((s) => (
@@ -986,18 +986,7 @@ export function AssistantView({
               </div>
             </div>
           ) : (
-            items.map((item) => (
-              <AssistantBubble
-                key={item.id}
-                item={item}
-                onOpenAgent={onOpenAgent}
-                onSaveTask={(title, notes) => {
-                  createTaskFromAssistant(title, { notes });
-                  toast(`已添加任务：${title}`);
-                }}
-                onError={(m) => toast(m, true)}
-              />
-            ))
+            <AssistantMessages items={items} onOpenAgent={onOpenAgent} />
           )}
           {busy ? (
             <div className="bubble-row assistant is-thinking-row">
@@ -1034,7 +1023,7 @@ export function AssistantView({
         />
       ) : null}
 
-      {/* ChatGPT-style floating rounded pill composer with full drag-and-drop & attachment chips */}
+      {/* Floating composer with full drag-and-drop & attachment chips */}
       <div className="asst-composer-wrap">
         <div className="composer-card is-dot-pill">
           {attachments.length > 0 ? (
@@ -1121,8 +1110,8 @@ export function AssistantView({
                   aria-expanded={driverMenuOpen}
                   title={
                     driverMode === "agent" && explicitBindingOffline
-                      ? "已绑定的 Agent 当前离线，请点击重新选择或切回云端模型"
-                      : "切换驱动方式：云端文字模型或本地 Agent"
+                      ? "这个会话已离线，请另选会话或切回云端模型"
+                      : "切换回复方式"
                   }
                   onClick={() => setDriverMenuOpen((v) => !v)}
                 >
@@ -1134,9 +1123,9 @@ export function AssistantView({
                           ? (effectiveDriverAgent.title || effectiveDriverAgent.localId)
                           : explicitBindingOffline
                             ? "绑定会话已离线"
-                            : "选择 Agent"}
+                            : "选择会话"}
                       </span>
-                      <span className="asst-driver-kind-tag">{explicitBindingOffline ? "离线" : "Agent"}</span>
+                      <span className="asst-driver-kind-tag">{explicitBindingOffline ? "离线" : "会话"}</span>
                     </>
                   ) : (
                     <>
@@ -1148,8 +1137,8 @@ export function AssistantView({
                 </button>
 
                 {driverMenuOpen ? (
-                  <div className="asst-driver-popover" role="menu" aria-label="选择助理驱动">
-                    <div className="asst-driver-sec-hd">云端模型驱动</div>
+                  <div className="asst-driver-popover" role="menu" aria-label="选择回复方式">
+                    <div className="asst-driver-sec-hd">用模型回复</div>
                     <button
                       type="button"
                       role="menuitemradio"
@@ -1166,18 +1155,18 @@ export function AssistantView({
                       </span>
                       <span className="asst-driver-opt-body">
                         <strong className="truncate mono">{primaryModel?.model || "默认云端模型"}</strong>
-                        <small>{assistantCfg?.models?.length ? `共 ${assistantCfg.models.length} 个模型自动回退` : "前往设置添加服务商"}</small>
+                        <small>{assistantCfg?.models?.length ? `已选 ${assistantCfg.models.length} 个模型` : "前往设置添加服务商"}</small>
                       </span>
                       {driverMode === "model" ? <Check size={13} className="asst-driver-check" /> : null}
                     </button>
 
                     <div className="asst-driver-sec-hd" style={{ marginTop: 6 }}>
-                      <span>本地 Agent 驱动</span>
+                      <span>用电脑上的会话回复</span>
                       <span className="mono num">{onlineAgents.length} 在线</span>
                     </div>
                     <div className="asst-driver-agent-list">
                       {onlineAgents.length === 0 ? (
-                        <div className="asst-driver-empty">暂无可绑定的在线 Agent</div>
+                        <div className="asst-driver-empty">暂时没有在线会话</div>
                       ) : (
                         onlineAgents.slice(0, 10).map((a) => {
                           const selected = driverMode === "agent" && effectiveDriverAgent?.key === a.key;
@@ -1221,7 +1210,7 @@ export function AssistantView({
                         }}
                       >
                         <Settings size={12} />
-                        <span>管理服务商与模型回退链</span>
+                        <span>选择模型和备用模型</span>
                       </button>
                     </div>
                   </div>
@@ -1232,7 +1221,8 @@ export function AssistantView({
                 type="button"
                 className="asst-quick-task-chip"
                 data-testid="assistant-quick-task-btn"
-                title="将当前草稿或 /task 模板快速记入任务"
+                aria-label="记任务"
+                title="把草稿记为任务"
                 onClick={() => {
                   const cur = composer.readValue().trim();
                   if (cur) {
@@ -1287,7 +1277,7 @@ export function AssistantView({
                 clearAgentDriverThread();
                 toast("已开始新对话");
               } catch (e) {
-                toast((e as Error).message, true);
+                toast(assistantActionError(e, "清空对话失败"), true);
               }
             }}
           >
@@ -1311,7 +1301,7 @@ export function AssistantView({
                   <PocketIconButton
                     size="sm"
                     tooltip="删除提醒"
-                    onClick={() => void deleteAssistantReminder(r.id).catch((e) => toast((e as Error).message, true))}
+                    onClick={() => void deleteAssistantReminder(r.id).catch((e) => toast(assistantActionError(e, "删除提醒失败"), true))}
                   >
                     <X size={14} />
                   </PocketIconButton>
@@ -1396,7 +1386,7 @@ function stepSemanticIcon(step: string): ReactElement {
   return <Wrench size={13} aria-hidden="true" />;
 }
 
-/** Borderless ChatUI-parity collapsible execution trace (zero boxed card chrome, deduplicated summary + quiet rail). */
+/** Borderless collapsible execution trace (zero boxed card chrome, deduplicated summary + quiet rail). */
 function AssistantExecChain({ steps }: { steps: readonly string[] }) {
   const [open, setOpen] = useState(false);
   const grouped = useMemo(() => collapseConsecutiveExecSteps(steps), [steps]);
@@ -1435,7 +1425,22 @@ function AssistantExecChain({ steps }: { steps: readonly string[] }) {
   );
 }
 
-function AssistantBubble({
+const AssistantMessages = memo(function AssistantMessages({ items, onOpenAgent }: {
+  items: readonly AssistantItem[];
+  onOpenAgent: (key: string) => void;
+}) {
+  const toast = useToast();
+  const saveTask = useCallback((title: string, notes?: string) => {
+    createTaskFromAssistant(title, { notes });
+    toast(`已添加任务：${title}`);
+  }, [toast]);
+  const reportError = useCallback((error: unknown) => toast(assistantActionError(error, "操作失败，请稍后再试"), true), [toast]);
+  return items.map(item => (
+    <AssistantBubble key={item.id} item={item} onOpenAgent={onOpenAgent} onSaveTask={saveTask} onError={reportError} />
+  ));
+});
+
+const AssistantBubble = memo(function AssistantBubble({
   item,
   onOpenAgent,
   onSaveTask,
@@ -1444,7 +1449,7 @@ function AssistantBubble({
   item: AssistantItem;
   onOpenAgent: (key: string) => void;
   onSaveTask?: (title: string, notes?: string) => void;
-  onError: (m: string) => void;
+  onError: (error: unknown) => void;
 }) {
   const [working, setWorking] = useState<"confirm" | "cancel" | null>(null);
 
@@ -1456,7 +1461,7 @@ function AssistantBubble({
       try {
         await decideAssistantAction(a.id, d);
       } catch (e) {
-        onError((e as Error).message);
+        onError(e);
       } finally {
         setWorking(null);
       }
@@ -1562,7 +1567,7 @@ function AssistantBubble({
       </div>
     </div>
   );
-}
+});
 
 export function CallMiniBar({
   callState: propState,

@@ -116,7 +116,7 @@ export interface Palette {
   status: Record<AgentStatus, ColorPair>;
   spaceSwatches: readonly ColorPair[];
   syntax: SyntaxPalette;
-  /** Alma architectural monochrome semantic status dots & WCAG-AA readable labels on `surface`. */
+  /** Monochrome semantic status dots & WCAG-AA readable labels on `surface`. */
   almaDotBlocked: string;
   almaDotWorking: string;
   almaDotDone: string;

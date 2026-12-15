@@ -87,10 +87,10 @@ function ConfigFileBlock() {
   if (!isTauri()) return null;
   return (
     <>
-      <SetHeading>配置文件</SetHeading>
+      <SetHeading>设置文件</SetHeading>
       <SetRow
         title="config.json"
-        about={<span className="mono wrap-anywhere">{path || "本地配置"}</span>}
+        about={<span className="mono wrap-anywhere">{path || "本地设置"}</span>}
       >
         {path ? (
           <div className="row wrap" style={{ gap: 6, justifyContent: "flex-end" }}>
@@ -105,7 +105,7 @@ function ConfigFileBlock() {
               }
             >
               <FileText size={14} />
-              <span>打开配置文件</span>
+              <span>打开设置文件</span>
             </PocketButton>
             <PocketButton size="sm" variant="ghost" onClick={() => void native.configReveal().catch((e: Error) => toast(e.message, true))}>
               <FolderOpen size={14} />
@@ -186,7 +186,7 @@ function GuideRow({ onReopenGuide }: { onReopenGuide: () => void }) {
         </PocketButton>
       </SetRow>
       {isTauri() ? (
-        <SetRow title="重新打开首次接入向导" about="重走本机连接与语音配置">
+        <SetRow title="重新打开首次接入向导" about="重走本机连接与语音设置">
           <PocketButton size="sm" variant="ghost" onClick={onReopenGuide}>
             打开向导
           </PocketButton>
@@ -760,7 +760,7 @@ export function BrowserPane() {
           />
           <SetRow
             title="自动同步来源"
-            about="默认自动选择最近活跃的本机浏览器配置，也可固定指定浏览器配置"
+            about="默认自动选择最近活跃的本机浏览器档案，也可固定指定浏览器档案"
           >
             <PocketSelect
               ariaLabel="自动同步来源"
@@ -911,7 +911,7 @@ function DesktopUpdatesPane() {
   ];
   const sourceOptions = rawSourceOptions.some((o) => o.value === preferredValue)
     ? rawSourceOptions
-    : [...rawSourceOptions, { value: preferredValue, label: `${sourceLabel(preferredValue)}（已配置）` }];
+    : [...rawSourceOptions, { value: preferredValue, label: `${sourceLabel(preferredValue)}（已设置）` }];
   const currentVer = appVersion();
   const runningBeta = isPrereleaseVersion(currentVer);
   const optedBeta = updateCfg.channel === "beta";
@@ -1343,7 +1343,7 @@ export function AboutPane({ onReopenGuide }: { onReopenGuide?: () => void } = {}
           <span>打开</span>
         </PocketButton>
       </SetRow>
-      <SetRow title="配置项说明">
+      <SetRow title="设置说明">
         <PocketButton size="sm" variant="ghost" onClick={() => void openExternalUrl(`${repo}/blob/main/docs/config.md`)}>
           <ExternalLink size={14} />
           <span>打开</span>

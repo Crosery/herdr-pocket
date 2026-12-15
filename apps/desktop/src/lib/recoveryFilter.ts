@@ -106,6 +106,26 @@ export function mergeHostRestorableItems(
   return out;
 }
 
+/** Host-local display names only. RPC targets and the cached snapshot stay intact. */
+export function recoveryDisplayItem(item: RestorableSession, spaces: ReadonlyMap<string, string>): RestorableSession {
+  const id = item.spaceId?.trim();
+  const label = (key: string) => {
+    const name = spaces.get(key)?.trim();
+    return name && name !== key && !/^sp[\da-f]{8,}$/i.test(name) ? name : "原空间";
+  };
+  // Older hosts also used non-hexadecimal keys. Only replace those on an exact match.
+  const display = (value?: string) => value?.replace(/\bsp[\w-]+\b/gi, (token) =>
+    token === id || spaces.has(token) || /^sp[\da-f]{8,}$/i.test(token) ? label(token) : token);
+  const space = id && label(id);
+  const where = display(item.where)?.trim();
+  return {
+    ...item,
+    title: display(item.title),
+    preview: display(item.preview),
+    where: space && !where?.includes(space) ? (where ? `${space} · ${where}` : space) : where,
+  };
+}
+
 export interface RecoveryRowEntry {
   hostId: string;
   hostName: string;

@@ -435,7 +435,7 @@ export async function registerDevicePasskey(relayUrl: string, token: string): Pr
     headers: { "content-type": "application/json", authorization: `Bearer ${token}` },
     body: "{}",
   });
-  if (!optRes.ok) throw new Error("获取通行密钥配置失败");
+  if (!optRes.ok) throw new Error("获取通行密钥设置失败");
   const opt = (await optRes.json()) as {
     challenge: string;
     rp: { id: string; name: string };

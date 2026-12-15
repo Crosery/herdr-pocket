@@ -580,7 +580,7 @@ export interface ShellState {
   palette: false | "command" | "jump";
   /** Agent shown in the peek overlay (a sub-agent or a row opened without a tab). */
   peek: string | null;
-  /** Global Ego-style Browser Spaces Hub overlay open state (transient, not persisted). */
+  /** Browser spaces overlay open state (transient, not persisted). */
   browserHubOpen: boolean;
   /** Session Recovery / `/resume` modal open state (transient, not persisted). */
   recoveryOpen: boolean;

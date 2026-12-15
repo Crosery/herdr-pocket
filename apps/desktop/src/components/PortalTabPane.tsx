@@ -220,7 +220,7 @@ export function PortalTabPane({
       <div className="portal-tab-empty">
         <Clock size={24} className="faint" />
         <div>该实例当前没有活动的预览小窗</div>
-        <div className="faint">当终端打开网页、窗口或运行 Ego 浏览器时，会自动按时间收录到这里。</div>
+        <div className="faint">终端打开的网页、窗口和浏览器会话会按时间收录在这里。</div>
       </div>
     );
   }

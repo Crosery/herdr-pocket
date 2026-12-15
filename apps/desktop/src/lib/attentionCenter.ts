@@ -310,7 +310,7 @@ function capTrackedMap<V>(map: Map<string, V> | undefined, maxSize = MAX_TRACKED
 }
 
 /**
- * Pure Ovis-style state reconciler computing categorized queue items, alert chimes,
+ * Pure attention state reconciler computing categorized queue items, alert chimes,
  * and transient popup peeks without firing noisy alerts while focused on that agent.
  */
 export function reconcileAttentionSnapshot(

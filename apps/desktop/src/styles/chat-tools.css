@@ -1213,7 +1213,7 @@
   color: var(--accent-text);
 }
 
-/* DeepSeek-Harness-style Subagent header pill, catalog popover, lineage & footer -- */
+/* Subagent header pill, catalog popover, lineage & footer -- */
 
 .sub-dot {
   width: 6px;
@@ -1627,7 +1627,7 @@
   color: var(--accent-text);
 }
 
-/* Orca-style Listening Ports Capsule & Popover */
+/* Listening Ports Capsule & Popover */
 .port-pill {
   flex: none;
   display: inline-flex;
@@ -2167,7 +2167,7 @@
   color: var(--muted);
 }
 
-/* ovis-inspired Chat UI enhancements: command cards, compact dividers, Edit diff, Todo checklist, long bubble fold */
+/* Conversation layout: command cards, compact dividers, Edit diff, Todo checklist, long bubble fold */
 
 .bubble.user.is-folded > div:first-child {
   max-height: 11rem;
@@ -2196,7 +2196,7 @@
   background: var(--surface);
 }
 
-/* t3code-inspired centered column, borderless prose & flat WorkLog */
+/* Centered column, borderless prose & flat WorkLog */
 
 .t3-chat-column {
   width: 100%;
@@ -2332,7 +2332,7 @@
   flex: none;
 }
 
-/* Orca / T3Code-inspired Unified Model + Thinking Effort Combo Pill */
+/* Unified Model + Thinking Effort Combo Pill */
 .composer-model-combo {
   display: inline-flex;
   align-items: center;
@@ -2726,7 +2726,7 @@
   border-color: var(--ink);
 }
 
-/* ChatGPT-style Effort Slider + Cosmic ∞ Persistent Track inside ModelSwitchDropdown */
+/* Effort Slider + Cosmic ∞ Persistent Track inside ModelSwitchDropdown */
 .model-pop.is-effort-slider {
   border-radius: 22px;
   padding: 12px;
@@ -4635,8 +4635,7 @@ html[data-app-focused="false"] .effort-cosmic-star,
 }
 .peer-reply .pk-btn { max-width: 100%; min-width: 0; border-radius: 8px; color: var(--accent-text); }
 
-/* DeepSeek Harness-inspired floating conversation turn minimap rail */
-/* Right-edge DeepSeek Harness-inspired clickable turn scrubber */
+/* Right-edge conversation turn navigation */
 .chat-turn-rail {
   position: absolute;
   right: 5px;
