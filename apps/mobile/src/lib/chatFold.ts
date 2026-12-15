@@ -1424,6 +1424,31 @@ function groupToolsWithBarrier(
   return { rows: out, barrierGroupedRowCount };
 }
 
+function sameJsonValueQuick(a: unknown, b: unknown, depth = 0): boolean {
+  if (a === b) return true;
+  if (depth > 4 || a === null || b === null || typeof a !== "object" || typeof b !== "object") {
+    return false;
+  }
+  if (Array.isArray(a)) {
+    if (!Array.isArray(b) || a.length !== b.length) return false;
+    for (let i = 0; i < a.length; i += 1) {
+      if (!sameJsonValueQuick(a[i], b[i], depth + 1)) return false;
+    }
+    return true;
+  }
+  if (Array.isArray(b)) return false;
+  const oa = a as Record<string, unknown>;
+  const ob = b as Record<string, unknown>;
+  const keysA = Object.keys(oa);
+  const keysB = Object.keys(ob);
+  if (keysA.length !== keysB.length) return false;
+  for (let i = 0; i < keysA.length; i += 1) {
+    const k = keysA[i]!;
+    if (!Object.hasOwn(ob, k) || !sameJsonValueQuick(oa[k], ob[k], depth + 1)) return false;
+  }
+  return true;
+}
+
 function sameConvEventQuick(a: ConvEvent, b: ConvEvent): boolean {
   if (a === b) return true;
   if (a.id !== b.id || a.kind !== b.kind || a.ts !== b.ts || a.pos !== b.pos || a.partial !== b.partial || a.truncated !== b.truncated) {
@@ -1432,7 +1457,11 @@ function sameConvEventQuick(a: ConvEvent, b: ConvEvent): boolean {
   if ("text" in a && "text" in b && a.text !== b.text) return false;
   if ("output" in a && "output" in b && a.output !== b.output) return false;
   if ("summary" in a && "summary" in b && a.summary !== b.summary) return false;
-  if ("input" in a && "input" in b && a.input !== b.input) return false;
+  if ("subtype" in a && "subtype" in b && a.subtype !== b.subtype) return false;
+  if ("name" in a && "name" in b && a.name !== b.name) return false;
+  if ("call_id" in a && "call_id" in b && a.call_id !== b.call_id) return false;
+  if ("ok" in a && "ok" in b && a.ok !== b.ok) return false;
+  if ("input" in a && "input" in b && !sameJsonValueQuick(a.input, b.input)) return false;
   return true;
 }
 
@@ -1514,8 +1543,20 @@ export function mergeEvents(old: ConvEvent[], add: ConvEvent[]): ConvEvent[] {
     }
   }
 
-  const byId = new Map(old.map((e) => [e.id, e]));
-  for (const e of add) byId.set(e.id, e);
+  const byId = new Map<string, ConvEvent>();
+  for (let i = 0; i < old.length; i += 1) {
+    const item = old[i]!;
+    byId.set(item.id, item);
+  }
+  let changed = false;
+  for (let i = 0; i < add.length; i += 1) {
+    const e = add[i]!;
+    const prev = byId.get(e.id);
+    if (prev && sameConvEventQuick(prev, e)) continue;
+    byId.set(e.id, e);
+    changed = true;
+  }
+  if (!changed) return old;
   return [...byId.values()].sort(compareConvEvents).slice(-KEEP_EVENTS);
 }
 

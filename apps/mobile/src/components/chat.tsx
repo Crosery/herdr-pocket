@@ -2711,6 +2711,7 @@ function SessionChatView({
   const [attempt, setAttempt] = useState(0);
   const failures = useRef(0);
   const hostClockOffsetMsRef = useRef<number | undefined>(undefined);
+  const lastLiveStreamEventAtRef = useRef(Date.now());
   const hasPageDataRef = useRef(q.data !== undefined);
   const flushBufferedRef = useRef<(() => void) | null>(null);
   useEffect(() => {
@@ -2762,6 +2763,7 @@ function SessionChatView({
             : Math.round(hostClockOffsetMsRef.current * 0.7 + sample * 0.3);
       }
       if (event?.kind === "session" && event.event) {
+        lastLiveStreamEventAtRef.current = Date.now();
         const e = event.event as ConvEvent;
         if (!pageSettled) {
           buffered.push(e);
@@ -2843,7 +2845,10 @@ function SessionChatView({
         }));
         setStreamState("live");
       } else if (event?.kind === "stale") setStreamState("stale");
-      else if (event?.kind === "alive") setStreamState("live");
+      else if (event?.kind === "alive") {
+        lastLiveStreamEventAtRef.current = Date.now();
+        setStreamState("live");
+      }
     }, (state) => {
       const noSession = state.code === "not_found" && !sub;
       let waitingAfterState = noSession;
@@ -2877,6 +2882,7 @@ function SessionChatView({
       setStreamState(state.status === "open" ? "live" : "error");
       // A stream that reopens after a drop may have missed events; the page query fills them in.
       if (state.status === "open") {
+        lastLiveStreamEventAtRef.current = Date.now();
         failures.current = 0;
         clearTimeout(retry);
         retry = undefined;
@@ -2927,6 +2933,19 @@ function SessionChatView({
     return () => subApp?.remove();
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [active, canFetchSession, agent.key, session, sub]);
+  useEffect(() => {
+    if (!active || !canFetchSession || !linkOnline || streamState !== "live" || !session || agent.status !== "working") {
+      return;
+    }
+    const timer = setInterval(() => {
+      if (q.isFetching) return;
+      if (Date.now() - lastLiveStreamEventAtRef.current < MOBILE_WORKING_STREAM_STALL_POLL_MS) return;
+      lastLiveStreamEventAtRef.current = Date.now();
+      void q.refetch();
+    }, MOBILE_WORKING_STREAM_STALL_CHECK_MS);
+    return () => clearInterval(timer);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [active, agent.status, canFetchSession, linkOnline, session, streamState]);
   const kids = useQuery({
     queryKey: ["session.children", agent.key, sub ?? null],
     queryFn: () => call(agent.deviceId, "session.children", { agent: agent.key, sub }),
@@ -2965,10 +2984,15 @@ function SessionChatView({
       host={{ deviceId: imageDevice, key: imageAgent, cwd: imageRoot }} src={src} alt={alt}
       openFile={(file) => onOpenFile?.(file)} openImage={openMarkdownImage} />
   ), [imageDevice, imageAgent, imageRoot, onOpenFile, openMarkdownImage]);
-  const subCtx = useMemo(() => {
-    const byCall = new Map<string, SubSession>();
-    for (const s of kids.data?.sessions ?? []) if (s.parentCall) byCall.set(s.parentCall, s);
-    return {
+  const byCall = useMemo(() => {
+    const list = kids.data?.sessions;
+    if (!list || list.length === 0) return EMPTY_SUB_CALL_MAP;
+    const map = new Map<string, SubSession>();
+    for (const s of list) if (s.parentCall) map.set(s.parentCall, s);
+    return map.size > 0 ? map : EMPTY_SUB_CALL_MAP;
+  }, [kids.data?.sessions]);
+  const subCtx = useMemo(
+    () => ({
       byCall,
       open: openSubCb,
       agentKey: agent.key,
@@ -2978,8 +3002,9 @@ function SessionChatView({
       onOpenLightbox: openLightboxCb,
       onLinkPress: handleLinkPress,
       onRewindToMessage,
-    };
-  }, [kids.data?.sessions, agent.key, agent.deviceId, openSubCb, onSwitchToTerminal, onOpenFile, openLightboxCb, handleLinkPress, onRewindToMessage]);
+    }),
+    [byCall, agent.key, agent.deviceId, openSubCb, onSwitchToTerminal, onOpenFile, openLightboxCb, handleLinkPress, onRewindToMessage],
+  );
 
   const events = useMemo(() => combineOlderAndLiveEvents(older, liveEvents), [older, liveEvents]);
   const eventsRef = useRef(events);
@@ -3030,12 +3055,15 @@ function SessionChatView({
   }, [sendsAll]);
   const chatDisplayMode = useSettings((s) => s.chatDisplayMode);
   const capturedCommands = useCapturedCommands((s) => s.byAgent[agent.key]);
-  const foldCacheRef = useRef<MobileIncrementalFoldCache | null>(null);
+  const foldCacheKey = `${conv}\u0000${chatDisplayMode}`;
+  const foldCacheRef = useRef<MobileIncrementalFoldCache | null>(getWarmMobileFoldCache(foldCacheKey));
   const folded = useMemo(() => {
-    const res = foldMobileConvEventsIncremental(foldCacheRef.current, events, chatDisplayMode, MOBILE_FOLD_OPTS);
+    const prevCache = foldCacheRef.current ?? getWarmMobileFoldCache(foldCacheKey);
+    const res = foldMobileConvEventsIncremental(prevCache, events, chatDisplayMode, MOBILE_FOLD_OPTS);
     foldCacheRef.current = res.cache;
+    setWarmMobileFoldCache(foldCacheKey, res.cache);
     return res.rows;
-  }, [events, chatDisplayMode]);
+  }, [events, chatDisplayMode, foldCacheKey]);
   const convForFollow = useMemo(
     () =>
       folded.map((r) => ({
@@ -3464,6 +3492,37 @@ function SessionChatView({
     return () => clearTimeout(timer);
   }, [initialLoadingKey]);
   const showInitialLoadingPill = Boolean(initialLoadingKey && revealedLoadingKey === initialLoadingKey);
+  const onListContentSizeChange = useCallback((_: number, height: number) => {
+    view.current.content = height;
+    settle();
+  }, [settle]);
+  const onListLayout = useCallback((e: { nativeEvent: { layout: { height: number } } }) => {
+    view.current.h = e.nativeEvent.layout.height;
+    settle();
+  }, [settle]);
+  const onListScrollBeginDrag = useCallback(() => {
+    toTopUntil.current = 0;
+    dragging.current = true;
+  }, []);
+  const onListMomentumBegin = useCallback(() => {
+    dragging.current = true;
+  }, []);
+  const hasNonPendingRows = useMemo(() => rows.some((row) => row.type !== "pending"), [rows]);
+  const listFooterElement = useMemo(
+    () =>
+      more ? (
+        <View style={{ alignItems: "center", paddingVertical: space.md, minHeight: 40 }}>
+          {loadingOlder ? <PocketSpinner size={16} /> : null}
+        </View>
+      ) : hasNonPendingRows ? (
+        <View style={{ flexDirection: "row", alignItems: "center", gap: space.sm, paddingVertical: space.md }}>
+          <View style={{ flex: 1, height: 1, backgroundColor: p.divider }} />
+          <Text style={{ color: p.faint, fontSize: 11.5 }}>对话开头</Text>
+          <View style={{ flex: 1, height: 1, backgroundColor: p.divider }} />
+        </View>
+      ) : null,
+    [hasNonPendingRows, loadingOlder, more, p.divider, p.faint],
+  );
 
   // Pending local messages and streamed events stay visible while a snapshot is loading.
   if (sub && q.isLoading && !rows.length) {
@@ -3543,51 +3602,28 @@ function SessionChatView({
           drawDistance={MOBILE_CHAT_FLASHLIST_DRAW_DISTANCE}
           {...SCROLLBAR_RIGHT}
           data={data}
-          keyExtractor={(r) => r.id}
+          keyExtractor={extractListRowKey}
           renderItem={renderRow}
           getItemType={rowType}
           ItemSeparatorComponent={RowGap}
           CellRendererComponent={Cell}
           maintainVisibleContentPosition={NO_MVCP}
           onCommitLayoutEffect={keepReading}
-          contentContainerStyle={{ paddingHorizontal: space.lg, paddingTop: space.md, paddingBottom: space.xxl }}
+          contentContainerStyle={CHAT_LIST_CONTENT_STYLE}
           // Inverted: the list "end" is the top of the conversation. Older pages append there,
           // so what is on screen keeps its place.
           onEndReached={loadOlder}
           onEndReachedThreshold={1.5}
           onScroll={onScroll}
           scrollEventThrottle={64}
-          onContentSizeChange={(_, height) => {
-            view.current.content = height;
-            settle();
-          }}
-          onLayout={(e) => {
-            view.current.h = e.nativeEvent.layout.height;
-            settle();
-          }}
-          onScrollBeginDrag={() => {
-            toTopUntil.current = 0;
-            dragging.current = true;
-          }}
+          onContentSizeChange={onListContentSizeChange}
+          onLayout={onListLayout}
+          onScrollBeginDrag={onListScrollBeginDrag}
           // A slow drag ends without momentum; a fling's momentum is still the user's scroll.
           onScrollEndDrag={endScroll}
-          onMomentumScrollBegin={() => {
-            dragging.current = true;
-          }}
+          onMomentumScrollBegin={onListMomentumBegin}
           onMomentumScrollEnd={endScroll}
-          ListFooterComponent={
-            more ? (
-              <View style={{ alignItems: "center", paddingVertical: space.md, minHeight: 40 }}>
-                {loadingOlder ? <PocketSpinner size={16} /> : null}
-              </View>
-            ) : rows.some((row) => row.type !== "pending") ? (
-              <View style={{ flexDirection: "row", alignItems: "center", gap: space.sm, paddingVertical: space.md }}>
-                <View style={{ flex: 1, height: 1, backgroundColor: p.divider }} />
-                <Text style={{ color: p.faint, fontSize: 11.5 }}>对话开头</Text>
-                <View style={{ flex: 1, height: 1, backgroundColor: p.divider }} />
-              </View>
-            ) : null
-          }
+          ListFooterComponent={listFooterElement}
           keyboardDismissMode={Platform.OS === "ios" ? "interactive" : "on-drag"}
           keyboardShouldPersistTaps="handled"
         />
@@ -3655,6 +3691,31 @@ const FOLLOW_FAILED_TTL_MS = 30 * 60_000;
 const FOLLOW_QUEUED_TTL_MS = 2 * 3_600_000;
 /** Refresh interval for the isolated working elapsed leaf ticker (0 parent Chat re-renders). */
 const WORKING_ELAPSED_TICK_MS = 1_000;
+/** Stall-recovery cadence when a working agent receives no live SSE frames on Mobile. */
+const MOBILE_WORKING_STREAM_STALL_POLL_MS = 6_000;
+const MOBILE_WORKING_STREAM_STALL_CHECK_MS = 3_000;
+const MOBILE_WARM_FOLD_CACHE_MAX = 16;
+const EMPTY_SUB_CALL_MAP = new Map<string, SubSession>();
+const CHAT_LIST_CONTENT_STYLE = { paddingHorizontal: space.lg, paddingTop: space.md, paddingBottom: space.xxl } as const;
+const warmMobileFoldCache = new Map<string, MobileIncrementalFoldCache>();
+function extractListRowKey(r: ListRow): string {
+  return r.id;
+}
+function getWarmMobileFoldCache(key: string): MobileIncrementalFoldCache | null {
+  const hit = warmMobileFoldCache.get(key);
+  if (!hit) return null;
+  warmMobileFoldCache.delete(key);
+  warmMobileFoldCache.set(key, hit);
+  return hit;
+}
+function setWarmMobileFoldCache(key: string, cache: MobileIncrementalFoldCache): void {
+  warmMobileFoldCache.delete(key);
+  warmMobileFoldCache.set(key, cache);
+  if (warmMobileFoldCache.size > MOBILE_WARM_FOLD_CACHE_MAX) {
+    const oldest = warmMobileFoldCache.keys().next().value;
+    if (oldest !== undefined) warmMobileFoldCache.delete(oldest);
+  }
+}
 const MOBILE_FOLD_OPTS: FoldEventsOptions = {
   isAskResult: (output, questions) => isAskQuestionResultOutput(output, questions),
 };
