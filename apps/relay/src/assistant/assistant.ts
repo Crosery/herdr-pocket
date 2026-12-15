@@ -13,8 +13,12 @@
 import { randomUUID } from "node:crypto";
 import {
   HERDR_COMMANDS,
+  STATUS_INDICATOR_SKINS,
   TASK_SCHEDULED_TIME_RE,
   isValidCalendarDateKey,
+  normalizeStatusIndicatorSkin,
+  normalizeSyncedAssistantCustomName,
+  normalizeSyncedAvatarId,
   noticeIdentity,
   type Agent,
   type AgentQuotaBar,
@@ -46,6 +50,7 @@ import {
   type RpcResult,
   type ServerFrame,
   type SessionInfo,
+  type StatusIndicatorSkin,
   type TaskPriority,
   type TaskStatus,
   type WorkspaceTask,
@@ -219,6 +224,10 @@ interface Turn {
 const SETTING_CONFIRM = "assistant.confirm";
 const SETTING_PLUGINS = "assistant.plugins";
 const SETTING_WEBHOOKS = "assistant.webhooks";
+const SETTING_AVATAR_ID = "assistant_avatar_id";
+const SETTING_CUSTOM_NAME = "assistant_custom_name";
+const SETTING_STATUS_INDICATOR_SKIN = "status_indicator_skin";
+const VALID_STATUS_INDICATOR_SKINS = new Set<string>(STATUS_INDICATOR_SKINS);
 
 export interface AssistantUserMemoryEntry {
   id: string;
@@ -577,10 +586,20 @@ export class Assistant {
   settings(): AssistantSettings {
     const plugins = serializePlugins(this.pluginMap());
     const webhooks = maskWebhooks(this.storedWebhooks());
+    const avatarId = normalizeSyncedAvatarId(this.store.getSetting(SETTING_AVATAR_ID));
+    const customName = normalizeSyncedAssistantCustomName(this.store.getSetting(SETTING_CUSTOM_NAME));
+    const rawSkin = this.store.getSetting(SETTING_STATUS_INDICATOR_SKIN);
+    const statusIndicatorSkin =
+      typeof rawSkin === "string" && VALID_STATUS_INDICATOR_SKINS.has(rawSkin)
+        ? normalizeStatusIndicatorSkin(rawSkin)
+        : undefined;
     return {
       confirm: this.confirmMode(),
       ...(Object.keys(plugins).length ? { plugins } : {}),
       ...(webhooks.length ? { webhooks } : {}),
+      ...(avatarId !== undefined ? { avatarId } : {}),
+      ...(customName !== undefined ? { customName } : {}),
+      ...(statusIndicatorSkin !== undefined ? { statusIndicatorSkin } : {}),
     };
   }
 
@@ -598,16 +617,20 @@ export class Assistant {
       confirm?: AssistantConfirm;
       plugins?: Partial<Record<AssistantPluginId, boolean>>;
       webhooks?: unknown;
+      avatarId?: string;
+      customName?: string;
+      statusIndicatorSkin?: StatusIndicatorSkin;
     },
     by: string,
   ): AssistantSettings {
-    let changed = false;
+    let behaviorChanged = false;
+    let appearanceChanged = false;
     if (patch.confirm === "always" || patch.confirm === "never") {
       const before = this.confirmMode();
       this.store.putSetting(SETTING_CONFIRM, patch.confirm);
       if (before !== patch.confirm) {
         this.event({ kind: "settings", msg: `ask before acting: ${before} -> ${patch.confirm} (by ${by})` });
-        changed = true;
+        behaviorChanged = true;
       }
     }
     if (patch.plugins && typeof patch.plugins === "object") {
@@ -619,7 +642,7 @@ export class Assistant {
         .map((k) => `${k}:${next[k] ? "on" : "off"}`);
       if (diff.length) {
         this.event({ kind: "settings", msg: `plugins changed ${diff.join(",")} (by ${by})` });
-        changed = true;
+        behaviorChanged = true;
       }
     }
     if (patch.webhooks !== undefined) {
@@ -627,12 +650,53 @@ export class Assistant {
       const next = normalizeWebhooks(patch.webhooks, prev);
       this.store.putSetting(SETTING_WEBHOOKS, next);
       this.event({ kind: "settings", msg: `webhooks updated (${next.length} tools, by ${by})` });
-      changed = true;
+      behaviorChanged = true;
     }
-    if (changed) {
+    if (patch.avatarId !== undefined) {
+      const nextAvatar = normalizeSyncedAvatarId(patch.avatarId);
+      if (nextAvatar !== undefined) {
+        const before = normalizeSyncedAvatarId(this.store.getSetting(SETTING_AVATAR_ID));
+        this.store.putSetting(SETTING_AVATAR_ID, nextAvatar);
+        if (before !== nextAvatar) {
+          this.event({ kind: "settings", msg: `avatarId changed ${before ?? "(default)"} -> ${nextAvatar} (by ${by})` });
+          appearanceChanged = true;
+        }
+      }
+    }
+    if (patch.customName !== undefined) {
+      const nextName = normalizeSyncedAssistantCustomName(patch.customName);
+      if (nextName !== undefined) {
+        const before = normalizeSyncedAssistantCustomName(this.store.getSetting(SETTING_CUSTOM_NAME));
+        this.store.putSetting(SETTING_CUSTOM_NAME, nextName);
+        if (before !== nextName) {
+          this.event({ kind: "settings", msg: `customName updated (by ${by})` });
+          appearanceChanged = true;
+        }
+      }
+    }
+    if (patch.statusIndicatorSkin !== undefined) {
+      if (typeof patch.statusIndicatorSkin === "string" && VALID_STATUS_INDICATOR_SKINS.has(patch.statusIndicatorSkin)) {
+        const nextSkin = normalizeStatusIndicatorSkin(patch.statusIndicatorSkin);
+        const rawBefore = this.store.getSetting(SETTING_STATUS_INDICATOR_SKIN);
+        const before =
+          typeof rawBefore === "string" && VALID_STATUS_INDICATOR_SKINS.has(rawBefore)
+            ? normalizeStatusIndicatorSkin(rawBefore)
+            : undefined;
+        this.store.putSetting(SETTING_STATUS_INDICATOR_SKIN, nextSkin);
+        if (before !== nextSkin) {
+          this.event({ kind: "settings", msg: `statusIndicatorSkin changed ${before ?? "(default)"} -> ${nextSkin} (by ${by})` });
+          appearanceChanged = true;
+        }
+      }
+    }
+    const nextSettings = this.settings();
+    if (behaviorChanged) {
       this.host.toViewers({ type: "assistant_reset" });
     }
-    return this.settings();
+    if (appearanceChanged || behaviorChanged) {
+      this.host.toViewers({ type: "assistant_settings", settings: nextSettings, by });
+    }
+    return nextSettings;
   }
 
   private event(e: EventInput): void {

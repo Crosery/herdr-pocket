@@ -4,6 +4,7 @@ import { WebSocketServer, WebSocket } from "ws";
 import QRCode from "qrcode";
 import {
   PROTOCOL_VERSION,
+  STATUS_INDICATOR_SKINS,
   WORKSPACE_PATH,
   HOST_TASKS_PATH,
   WORKSPACE_LIMITS,
@@ -11,6 +12,8 @@ import {
   isJoinId,
   isPairCode,
   joinLink,
+  normalizeSyncedAssistantCustomName,
+  normalizeSyncedAvatarId,
   pairLink,
   parsePairInput,
   voiceCatalogFor,
@@ -40,6 +43,7 @@ import {
   type AssistantPluginId,
   type LogLevel,
   type PasskeyAssertionPayload,
+  type StatusIndicatorSkin,
   type TutorialStatus,
   type VoiceProviderId,
   TRANSCRIBE_LIMITS,
@@ -1536,6 +1540,9 @@ export class Relay {
         const hasConfirm = Object.hasOwn(body, "confirm");
         const hasPlugins = Object.hasOwn(body, "plugins");
         const hasWebhooks = Object.hasOwn(body, "webhooks");
+        const hasAvatarId = Object.hasOwn(body, "avatarId");
+        const hasCustomName = Object.hasOwn(body, "customName");
+        const hasStatusIndicatorSkin = Object.hasOwn(body, "statusIndicatorSkin");
         if (hasConfirm && body.confirm !== "never" && body.confirm !== "always") {
           sendError(res, 400, "bad_request", "confirm 需要是 never 或 always");
           return;
@@ -1548,8 +1555,26 @@ export class Relay {
           sendError(res, 400, "bad_request", "webhooks 需要是数组");
           return;
         }
-        if (!hasConfirm && !hasPlugins && !hasWebhooks) {
-          sendError(res, 400, "bad_request", "至少需要传入 confirm、plugins 或 webhooks");
+        const normalizedAvatarId = hasAvatarId ? normalizeSyncedAvatarId(body.avatarId) : undefined;
+        if (hasAvatarId && normalizedAvatarId === undefined) {
+          sendError(res, 400, "bad_request", "avatarId 格式无效");
+          return;
+        }
+        const normalizedCustomName = hasCustomName ? normalizeSyncedAssistantCustomName(body.customName) : undefined;
+        if (hasCustomName && normalizedCustomName === undefined) {
+          sendError(res, 400, "bad_request", "customName 需要是字符串");
+          return;
+        }
+        if (
+          hasStatusIndicatorSkin &&
+          (typeof body.statusIndicatorSkin !== "string" ||
+            !(STATUS_INDICATOR_SKINS as readonly string[]).includes(body.statusIndicatorSkin))
+        ) {
+          sendError(res, 400, "bad_request", `statusIndicatorSkin 需要是 ${STATUS_INDICATOR_SKINS.join(" / ")} 之一`);
+          return;
+        }
+        if (!hasConfirm && !hasPlugins && !hasWebhooks && !hasAvatarId && !hasCustomName && !hasStatusIndicatorSkin) {
+          sendError(res, 400, "bad_request", "至少需要传入 confirm、plugins、webhooks、avatarId、customName 或 statusIndicatorSkin");
           return;
         }
         sendJson(
@@ -1560,6 +1585,9 @@ export class Relay {
               ...(hasConfirm ? { confirm: body.confirm as AssistantConfirm } : {}),
               ...(hasPlugins ? { plugins: body.plugins as Partial<Record<AssistantPluginId, boolean>> } : {}),
               ...(hasWebhooks ? { webhooks: body.webhooks } : {}),
+              ...(hasAvatarId ? { avatarId: normalizedAvatarId } : {}),
+              ...(hasCustomName ? { customName: normalizedCustomName } : {}),
+              ...(hasStatusIndicatorSkin ? { statusIndicatorSkin: body.statusIndicatorSkin as StatusIndicatorSkin } : {}),
             },
             auth === "admin" ? "admin" : auth.name,
           ),
