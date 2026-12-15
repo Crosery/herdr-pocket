@@ -8,6 +8,7 @@ import { PocketBadge, PocketButton, PocketInput, PocketSelect, PocketSwitch, use
 import { LocalHostDeps } from "../../components/LocalHostDeps";
 import { HrpCliSection } from "../../components/HrpCliSection";
 import { ActiveFileIconThemeRow, ActiveThemeRow } from "../../components/ThemeStorePanel";
+import { StatusIndicatorGlyph, StatusIndicatorSkinPicker } from "../../components/StatusIndicator";
 import { CompactTraceStyleControl } from "../../components/CompactTraceViewport";
 import { COMPACT_TRACE_STYLE_OPTIONS, useCompactTraceStyle } from "../../lib/compactTraceMode";
 import { PermissionCards, prettyHotkey } from "../../components/VoiceInput";
@@ -673,7 +674,7 @@ function PreviewAgentLine({
         <div className="v3-agent-top">
           <span className="v3-agent-title v3-row-label truncate">{title}</span>
           <span className="v3-time">{age}</span>
-          {running ? <span className="v3-spinner" aria-hidden="true" /> : <span className="v3-ring" aria-hidden="true" />}
+          <StatusIndicatorGlyph kind={running ? "working" : "idle"} decorative />
         </div>
         <div className="v3-agent-sub">
           <span className="v3-agent-sub-main">
@@ -940,6 +941,7 @@ export function LookPane() {
       <ThemeRow />
       <ActiveThemeRow onOpenMarketplace={() => openSettingsFrame("plugins", "themes")} />
       <ActiveFileIconThemeRow onOpenMarketplace={() => openSettingsFrame("plugins", "icon-themes")} />
+      <StatusIndicatorSkinPicker />
       <H5LayoutModeRow />
       <SetHeading>大小与字体</SetHeading>
       <TextScaleRow />

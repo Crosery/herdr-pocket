@@ -11,6 +11,7 @@ import { agentSpace, agentTitle, relTime, stableHash } from "../lib/format";
 import { harnessLook } from "../lib/harness";
 import { horizontalPad } from "../lib/layoutMetrics";
 import { Card, HarnessAvatar, StatusPill } from "./ui";
+import { StatusIndicatorGlyph } from "./StatusIndicatorGlyph";
 import { useLive, type LinkStatus } from "../lib/store";
 import { signOut } from "../lib/session";
 
@@ -150,13 +151,14 @@ export const AgentRow = memo(function AgentRow({ agent, offline, deviceName, pla
             {title}
           </Text>
           <View style={{ flexShrink: 0 }}>
-            {offline ? (
+            {!offline ? (
+              <StatusPill status={effStatus} label={statusText} errored={agent.errored} compact alma />
+            ) : (
               <View style={{ flexDirection: "row", alignItems: "center", gap: 4 }}>
+                <StatusIndicatorGlyph state="offline" size={14} />
                 <Text style={{ color: p.faint, fontFamily: fonts.bodySemi, fontSize: 12 }}>离线</Text>
                 <MaterialCommunityIcons name="chevron-right" size={16} color={p.faint} />
               </View>
-            ) : (
-              <StatusPill status={effStatus} label={statusText} errored={agent.errored} compact alma />
             )}
           </View>
         </View>

@@ -14,6 +14,7 @@ import { harnessLook } from "../lib/harness";
 import { useRemoteIcon } from "../lib/harnessRemote";
 import { Mascot, type MascotMood } from "./Mascot";
 import { CuteIcon, type CuteIconName } from "./icons";
+import { StatusIndicatorGlyph } from "./StatusIndicatorGlyph";
 
 /** Soft pink → lavender page background. */
 export function PageBackground({ children, style }: { children?: ReactNode; style?: StyleProp<ViewStyle> }) {
@@ -297,18 +298,7 @@ export function StatusPill({
               borderColor: workingBorder,
             }}
           >
-            <View
-              style={{
-                width: 10,
-                height: 10,
-                borderRadius: 5,
-                backgroundColor: p.dark ? "rgba(96, 165, 250, 0.28)" : "rgba(37, 99, 235, 0.22)",
-                alignItems: "center",
-                justifyContent: "center",
-              }}
-            >
-              <View style={{ width: 6, height: 6, borderRadius: 3, backgroundColor: workingAccent }} />
-            </View>
+            <StatusIndicatorGlyph state="working" size={14} />
             <Text numberOfLines={1} style={{ color: workingAccent, fontFamily: fonts.bodyBold, fontSize: compact ? 11.5 : 12.5 }}>
               {label}
             </Text>
@@ -329,18 +319,7 @@ export function StatusPill({
             gap: 5,
           }}
         >
-          <View
-            style={{
-              width: 16,
-              height: 16,
-              borderRadius: 8,
-              backgroundColor: doneCircle,
-              alignItems: "center",
-              justifyContent: "center",
-            }}
-          >
-            <MaterialCommunityIcons name="check" size={11} color="#FFFFFF" />
-          </View>
+          <StatusIndicatorGlyph state="done" size={16} />
           <Text numberOfLines={1} style={{ color: doneCircle, fontFamily: fonts.bodySemi, fontSize: compact ? 11.5 : 12.5 }}>
             {label}
           </Text>
@@ -349,11 +328,7 @@ export function StatusPill({
       );
     }
 
-    const dotColor = errored
-      ? p.error
-      : status === "blocked"
-        ? p.almaDotBlocked
-        : p.faint;
+    const glyphState = errored ? "error" : status === "blocked" ? "blocked" : "idle";
     const textColor = errored
       ? p.error
       : status === "blocked"
@@ -370,7 +345,7 @@ export function StatusPill({
           gap: 5,
         }}
       >
-        <View style={{ width: 7, height: 7, borderRadius: 4, backgroundColor: dotColor }} />
+        <StatusIndicatorGlyph state={glyphState} compact size={15} />
         {showText ? (
           <Text numberOfLines={1} style={{ color: textColor, fontFamily: fonts.bodySemi, fontSize: compact ? 12 : 13 }}>
             {label}
@@ -401,7 +376,9 @@ export function StatusPill({
         paddingVertical: compact ? 3 : 4,
       }}
     >
-      {isDone ? (
+      {isWorking ? (
+        <StatusIndicatorGlyph state="working" size={size} />
+      ) : isDone ? (
         <View
           style={{
             width: compact ? 14 : 16,
@@ -536,7 +513,9 @@ export function PocketToast({
 }) {
   const p = usePalette();
   const dismissRef = useRef(onDismiss);
-  dismissRef.current = onDismiss;
+  useEffect(() => {
+    dismissRef.current = onDismiss;
+  }, [onDismiss]);
   const ms = duration ?? (tone === "hangup" ? 1100 : action ? 3800 : tone === "error" ? 2500 : 2000);
 
   useEffect(() => {

@@ -102,6 +102,7 @@ import { isLinuxWebKitUserAgent } from "../lib/terminalWebglPool";
 import { dismissVoiceMessage, hangupVoiceCall, startVoiceCall, voiceCallStore } from "../lib/voiceCall";
 import { canUseChatUi, homeFolder, listGroup, type ListGroup } from "./agentInfo";
 import { formatHerdrTabLabel } from "./herdrDoc";
+import { StatusIndicatorGlyph } from "../components/StatusIndicator";
 import { StatusMark } from "./ShellSidebar";
 import { buildHostSpaces } from "./spaceSync";
 import {
@@ -737,9 +738,9 @@ const TabChip = memo(function TabChip({
       ) : (
         <span className="v3-tab-label truncate">{shownLabel}</span>
       )}
-      {group === "working" || aiWorking ? <span className="v3-spinner small" aria-label="运行中" /> : null}
-      {group === "blocked" || aiHandoff ? <span className="v3-dot blocked" aria-label="需要你" /> : null}
-      {group === "done" ? <span className="v3-dot done" aria-label="已完成" /> : null}
+      {group === "working" || aiWorking ? <StatusIndicatorGlyph kind="working" size="sm" label="运行中" /> : null}
+      {group === "blocked" || aiHandoff ? <StatusIndicatorGlyph kind="blocked" compact size="sm" label="需要你" /> : null}
+      {group === "done" ? <StatusIndicatorGlyph kind="done" size="sm" label="已完成" /> : null}
       {isGlobalAiBrowser ? (
         <span className="bhub-tab-pin" title="全局固定（所有空间可见）">
           <Pin size={10} />
@@ -5154,7 +5155,7 @@ function UpdateStatusSegment() {
   if (st.checking) {
     return (
       <span className="v3-status-item" title="正在检查新版本">
-        <span className="v3-spinner small" aria-hidden />
+        <StatusIndicatorGlyph kind="working" size="sm" decorative />
         <span>检查更新…</span>
       </span>
     );

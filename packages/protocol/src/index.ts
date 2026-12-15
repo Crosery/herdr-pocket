@@ -5247,6 +5247,28 @@ export const CLIENT_CONFIG_VERSION = 1;
 export type ChatDisplayMode = "compact" | "standard" | "expanded";
 export type PortalDisplayMode = "collapsed" | "fan" | "tile" | "cascade";
 
+/** Selectable visual skins for live agent status indicators (default: "equalizer"). */
+export const STATUS_INDICATOR_SKINS = [
+  "equalizer",
+  "radar",
+  "beacon",
+  "sector",
+  "arc",
+  "spark",
+] as const;
+
+export type StatusIndicatorSkin = (typeof STATUS_INDICATOR_SKINS)[number];
+
+export const DEFAULT_STATUS_INDICATOR_SKIN: StatusIndicatorSkin = "equalizer";
+
+const STATUS_INDICATOR_SKIN_SET = new Set<string>(STATUS_INDICATOR_SKINS);
+
+export function normalizeStatusIndicatorSkin(raw: unknown): StatusIndicatorSkin {
+  return typeof raw === "string" && STATUS_INDICATOR_SKIN_SET.has(raw)
+    ? (raw as StatusIndicatorSkin)
+    : DEFAULT_STATUS_INDICATOR_SKIN;
+}
+
 export interface ClientConfig {
   version: number;
   general: {

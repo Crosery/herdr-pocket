@@ -2,6 +2,7 @@ import { memo, useCallback, useEffect, useMemo, useRef, useState, useSyncExterna
 import { createPortal } from "react-dom";
 import { Bot, Calendar, Check, ChevronDown, ChevronRight, Cloud, Columns2, FolderKanban, Laptop, ListFilter, PanelLeft, Pencil, Plus, QrCode, Radio, Rows2, Search, Server, Settings, Sparkles, SquareArrowOutUpRight, Terminal, Trash2, Ungroup, Wifi, X } from "lucide-react";
 import { buildSwarmHiveOverview, type Agent, type SubSession } from "@herdr-pocket/protocol";
+import { StatusIndicatorGlyph } from "../components/StatusIndicator";
 import { VendorIcon } from "../components/MascotAndVendor";
 import { SidebarSwarmTree, SwarmHexIcon } from "../components/harnesses/SwarmHiveVisuals";
 import {
@@ -438,13 +439,8 @@ export function StatusMark({
   compact?: boolean;
   subagentOnly?: boolean;
 }) {
-  if (group === "working") {
-    const label = subagentOnly ? "子 Agent 运行中" : "运行中";
-    return <span className="v3-spinner" aria-label={label} title={label} />;
-  }
-  if (group === "blocked") return compact ? <span className="v3-need small" aria-label="需要你">!</span> : <span className="v3-need">需要你</span>;
-  if (group === "done") return <span className="v3-dot done" aria-label="已完成" />;
-  return <span className={`v3-ring${group === "offline" ? " off" : ""}`} aria-label={group === "offline" ? "离线" : "空闲"} />;
+  const label = group === "working" ? (subagentOnly ? "子 Agent 运行中" : "运行中") : undefined;
+  return <StatusIndicatorGlyph kind={group} compact={compact} subagentOnly={subagentOnly} label={label} />;
 }
 
 const SidebarAgentRow = memo(function SidebarAgentRow({
@@ -887,7 +883,7 @@ const SidebarSpaceRow = memo(function SidebarSpaceRow({
             ) : null}
             <span className={`v3-count${hasPagesPill ? " is-secondary" : ""}`}>{space.count}</span>
             {space.count === 0 ? (
-              <span className="v3-ring" aria-label="暂无运行中 Agent" />
+              <StatusIndicatorGlyph kind="idle" label="暂无运行中 Agent" />
             ) : space.blocked > 0 ? (
               <span
                 className="v3-space-need-badge"

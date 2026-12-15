@@ -1,6 +1,6 @@
 import { useSyncExternalStore } from "react";
-import type { Agent, AgentStatus, ChatDisplayMode, Device, PortalDisplayMode, SpaceInfo, TutorialStatus } from "@herdr-pocket/protocol";
-import { STATUS_ORDER } from "@herdr-pocket/protocol";
+import type { Agent, AgentStatus, ChatDisplayMode, Device, PortalDisplayMode, SpaceInfo, StatusIndicatorSkin, TutorialStatus } from "@herdr-pocket/protocol";
+import { DEFAULT_STATUS_INDICATOR_SKIN, normalizeStatusIndicatorSkin, STATUS_ORDER } from "@herdr-pocket/protocol";
 import { applyActiveTheme, getThemePack, registerThemeReapply, resolveThemeMode, themeStore } from "./themes";
 
 export function normalizeTutorialStatus(v: unknown): TutorialStatus {
@@ -79,6 +79,8 @@ export interface AppSettings {
   sidebarAgentGrouping: SidebarAgentGrouping;
   /** Visual presentation scheme ("a" cluster cards, "b" machine subheaders, "c" split glyphs) for the sidebar Agent list. */
   sidebarStyleScheme: SidebarStyleScheme;
+  /** Visual skin for live agent status indicators (default: "equalizer"). */
+  statusIndicatorSkin: StatusIndicatorSkin;
   /** Show page-count badges, location tags, split-pane clusters, and hover links in the sidebar. */
   showSidebarTopology: boolean;
   /** "done" once the first-run guide was finished or skipped; "later" when closed half way. */
@@ -188,6 +190,7 @@ function writePrefsNow(s: AppSettings): void {
     sidebarAgentGrouping: s.sidebarAgentGrouping,
     sidebarStyleScheme: s.sidebarStyleScheme,
     sidebarSchemeDefaultV2: true,
+    statusIndicatorSkin: s.statusIndicatorSkin,
     showSidebarTopology: s.showSidebarTopology,
     onboarding: s.onboarding,
     tutorialStatus: s.tutorialStatus,
@@ -402,6 +405,7 @@ export const settingsStore = createStore<AppSettings>({
       : saved.sidebarStyleScheme === "b"
         ? "b"
         : "c",
+  statusIndicatorSkin: normalizeStatusIndicatorSkin(saved.statusIndicatorSkin ?? DEFAULT_STATUS_INDICATOR_SKIN),
   showSidebarTopology: typeof saved.showSidebarTopology === "boolean" ? saved.showSidebarTopology : true,
   // Installs from before the guide existed already have a server: don't greet them as new.
   onboarding:
@@ -414,15 +418,31 @@ export const settingsStore = createStore<AppSettings>({
   mobileUiV3: typeof saved.mobileUiV3 === "boolean" ? saved.mobileUiV3 : false,
 });
 
+export function applyStatusIndicatorSkinAttribute(skin: StatusIndicatorSkin): void {
+  const normalized = normalizeStatusIndicatorSkin(skin);
+  if (typeof document !== "undefined" && typeof document.documentElement?.setAttribute === "function") {
+    document.documentElement.setAttribute("data-status-skin", normalized);
+  }
+}
+
+applyStatusIndicatorSkinAttribute(settingsStore.get().statusIndicatorSkin);
+
 export function updateSettings(patch: Partial<AppSettings>): void {
   if (patch.showModifierHoldHints !== undefined) {
     modifierHintsExplicit = true;
   }
+  const normalizedPatch: Partial<AppSettings> =
+    patch.statusIndicatorSkin !== undefined
+      ? { ...patch, statusIndicatorSkin: normalizeStatusIndicatorSkin(patch.statusIndicatorSkin) }
+      : patch;
   settingsStore.set((prev) => {
-    const next = { ...prev, ...patch };
+    const next = { ...prev, ...normalizedPatch };
     persistPrefs(next);
-    if (patch.theme) {
-      applyThemeAttribute(patch.theme);
+    if (normalizedPatch.theme) {
+      applyThemeAttribute(normalizedPatch.theme);
+    }
+    if (normalizedPatch.statusIndicatorSkin !== undefined) {
+      applyStatusIndicatorSkinAttribute(normalizedPatch.statusIndicatorSkin);
     }
     return next;
   });

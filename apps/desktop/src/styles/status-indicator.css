@@ -1,0 +1,638 @@
+/* Status Indicator Skins (6 selectable skins, default: "equalizer") + Anti-Freeze Rules.
+   Strict Light & Dark parity using semantic theme variables. */
+
+:root,
+:root[data-theme="light"] {
+  --si-on-solid: var(--on-primary);
+  --si-eq-work: #2563eb;
+  --si-eq-done-bg: rgba(16, 185, 129, 0.13);
+  --si-eq-done-border: rgba(16, 185, 129, 0.34);
+  --si-eq-done-fg: #059669;
+  --si-eq-need-bg: rgba(244, 63, 94, 0.13);
+  --si-eq-need-border: rgba(244, 63, 94, 0.3);
+  --si-eq-need-fg: #e11d48;
+
+  --si-radar-work: #3b82f6;
+  --si-radar-done: #10b981;
+  --si-radar-need-bg: rgba(244, 63, 94, 0.14);
+  --si-radar-need-fg: #e11d48;
+
+  --si-beacon-ping: rgba(14, 165, 233, 0.32);
+  --si-beacon-core: #0ea5e9;
+  --si-beacon-done-bg: rgba(16, 185, 129, 0.14);
+  --si-beacon-done-core: #10b981;
+  --si-beacon-need-bg: rgba(245, 158, 11, 0.18);
+  --si-beacon-need-core: #f59e0b;
+
+  --si-sector-work: #f59e0b;
+  --si-sector-done: #5e6ad2;
+  --si-sector-need: #e11d48;
+
+  --si-arc-track: rgba(14, 165, 233, 0.22);
+  --si-arc-head: #0284c7;
+  --si-arc-done-bg: rgba(20, 184, 166, 0.15);
+  --si-arc-done-fg: #0d9488;
+  --si-arc-need-bg: rgba(245, 158, 11, 0.16);
+  --si-arc-need-fg: #d97706;
+
+  --si-spark-work: #d97706;
+  --si-spark-done-bg: color-mix(in srgb, var(--ink) 8%, transparent);
+  --si-spark-done-border: color-mix(in srgb, var(--ink) 28%, transparent);
+  --si-spark-done-fg: var(--ink);
+  --si-spark-need-bg: #f43f5e;
+}
+
+:root[data-theme="dark"] {
+  --si-on-solid: var(--ink);
+  --si-eq-work: #60a5fa;
+  --si-eq-done-bg: rgba(52, 211, 153, 0.14);
+  --si-eq-done-border: rgba(52, 211, 153, 0.35);
+  --si-eq-done-fg: #34d399;
+  --si-eq-need-bg: rgba(251, 113, 133, 0.15);
+  --si-eq-need-border: rgba(251, 113, 133, 0.32);
+  --si-eq-need-fg: #fb7185;
+
+  --si-radar-work: #60a5fa;
+  --si-radar-done: #34d399;
+  --si-radar-need-bg: rgba(251, 113, 133, 0.18);
+  --si-radar-need-fg: #fb7185;
+
+  --si-beacon-ping: rgba(56, 189, 248, 0.32);
+  --si-beacon-core: #38bdf8;
+  --si-beacon-done-bg: rgba(52, 211, 153, 0.16);
+  --si-beacon-done-core: #34d399;
+  --si-beacon-need-bg: rgba(251, 191, 36, 0.18);
+  --si-beacon-need-core: #fbbf24;
+
+  --si-sector-work: #fbbf24;
+  --si-sector-done: #818cf8;
+  --si-sector-need: #fb7185;
+
+  --si-arc-track: rgba(56, 189, 248, 0.22);
+  --si-arc-head: #38bdf8;
+  --si-arc-done-bg: rgba(45, 212, 191, 0.16);
+  --si-arc-done-fg: #2dd4bf;
+  --si-arc-need-bg: rgba(251, 191, 36, 0.16);
+  --si-arc-need-fg: #fbbf24;
+
+  --si-spark-work: #fbbf24;
+  --si-spark-done-bg: color-mix(in srgb, var(--ink) 10%, transparent);
+  --si-spark-done-border: color-mix(in srgb, var(--ink) 32%, transparent);
+  --si-spark-done-fg: var(--ink);
+  --si-spark-need-bg: #f43f5e;
+}
+
+/* Base skinned wrapper — neutralizes legacy pseudo-element chrome on skinned nodes */
+
+.si-root {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex: none;
+  vertical-align: middle;
+  line-height: 1;
+}
+
+.si-root.v3-spinner {
+  width: auto;
+  height: auto;
+  min-width: 15px;
+  min-height: 15px;
+  background: transparent;
+}
+
+.si-root.v3-spinner.small {
+  min-width: 13px;
+  min-height: 13px;
+}
+
+.si-root.v3-spinner::before,
+.si-root.v3-spinner::after,
+.si-root.v3-dot.done::after {
+  content: none !important;
+  display: none !important;
+}
+
+.v3-palette-status .si-root {
+  width: auto;
+  height: auto;
+  min-width: 0;
+  min-height: 0;
+  transform: scale(0.84);
+}
+
+.si-root.v3-dot.done,
+.si-root.v3-dot.blocked {
+  width: auto;
+  height: auto;
+  background: transparent;
+  box-shadow: none;
+  border-radius: 0;
+}
+
+.si-root.v3-need,
+.si-root.v3-need.small {
+  width: auto;
+  height: auto;
+  padding: 0;
+  background: transparent;
+  border-radius: 0;
+}
+
+.si-root.v3-ring,
+.si-root.v3-ring.off {
+  width: auto;
+  height: auto;
+  border: 0;
+  background: transparent;
+}
+
+.si-root.is-offline {
+  opacity: 0.45;
+}
+
+.si-root.is-sm {
+  transform: scale(0.88);
+  transform-origin: center;
+}
+
+/* ============================================================================
+   SKIN 1: equalizer (DEFAULT, #4)
+   3-bar live equalizer + 13% translucent emerald glass check + soft rose pill
+   ============================================================================ */
+
+.si-eq-work {
+  display: inline-flex;
+  align-items: flex-end;
+  justify-content: center;
+  gap: 2px;
+  width: 15px;
+  height: 13px;
+  padding-bottom: 1px;
+}
+
+.si-eq-bar {
+  display: block;
+  width: 2.3px;
+  border-radius: 2px;
+  background: var(--si-eq-work);
+  transform-origin: bottom center;
+  animation: si-eq-bounce 1.05s ease-in-out infinite;
+}
+
+.si-eq-bar.b1 {
+  height: 5px;
+  animation-delay: 0s;
+}
+
+.si-eq-bar.b2 {
+  height: 11px;
+  animation-delay: 0.18s;
+}
+
+.si-eq-bar.b3 {
+  height: 7px;
+  animation-delay: 0.36s;
+}
+
+@keyframes si-eq-bounce {
+  0%,
+  100% {
+    transform: scaleY(0.45);
+  }
+  50% {
+    transform: scaleY(1);
+  }
+}
+
+.si-eq-done {
+  width: 16px;
+  height: 16px;
+  border-radius: 50%;
+  background: var(--si-eq-done-bg);
+  border: 1px solid var(--si-eq-done-border);
+  color: var(--si-eq-done-fg);
+  display: inline-grid;
+  place-items: center;
+}
+
+.si-eq-need {
+  padding: 0 5.5px;
+  height: 16px;
+  border-radius: var(--r-pill);
+  background: var(--si-eq-need-bg);
+  border: 1px solid var(--si-eq-need-border);
+  color: var(--si-eq-need-fg);
+  font-size: 9.5px;
+  font-weight: 700;
+  line-height: 1;
+  white-space: nowrap;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+}
+
+.si-eq-need.is-compact {
+  width: 15px;
+  height: 15px;
+  padding: 0;
+  font-size: 10px;
+  font-weight: 800;
+}
+
+.si-idle-ring {
+  width: 9px;
+  height: 9px;
+  border-radius: 50%;
+  border: 1.3px solid var(--faint);
+  opacity: 0.48;
+  display: inline-block;
+}
+
+/* ============================================================================
+   SKIN 2: radar (#1)
+   8-pixel clockwise radar SVG + translucent teal ring check + soft rose square !
+   ============================================================================ */
+
+.si-radar-svg {
+  width: 15px;
+  height: 15px;
+  display: block;
+  color: var(--si-radar-work);
+}
+
+.si-radar-cell {
+  animation: si-radar-pulse 1.4s ease-in-out infinite;
+}
+
+@keyframes si-radar-pulse {
+  0%,
+  100% {
+    opacity: 0.16;
+  }
+  14% {
+    opacity: 1;
+  }
+  38% {
+    opacity: 0.35;
+  }
+}
+
+.si-radar-done {
+  width: 15px;
+  height: 15px;
+  display: block;
+  color: var(--si-radar-done);
+}
+
+.si-radar-need {
+  width: 14px;
+  height: 14px;
+  border-radius: 5px;
+  background: var(--si-radar-need-bg);
+  color: var(--si-radar-need-fg);
+  font-size: 10px;
+  font-weight: 800;
+  display: inline-grid;
+  place-items: center;
+}
+
+/* ============================================================================
+   SKIN 3: beacon (#2)
+   Sky-blue expanding ping halo (zero spin) + soft emerald dot + warm amber dot
+   ============================================================================ */
+
+.si-beacon-work {
+  position: relative;
+  width: 14px;
+  height: 14px;
+  display: inline-grid;
+  place-items: center;
+}
+
+.si-beacon-ping {
+  position: absolute;
+  width: 12px;
+  height: 12px;
+  border-radius: 50%;
+  background: var(--si-beacon-ping);
+  animation: si-beacon-ripple 1.8s cubic-bezier(0, 0, 0.2, 1) infinite;
+}
+
+.si-beacon-core {
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: var(--si-beacon-core);
+  position: relative;
+  z-index: 1;
+}
+
+@keyframes si-beacon-ripple {
+  0% {
+    transform: scale(0.75);
+    opacity: 0.85;
+  }
+  75%,
+  100% {
+    transform: scale(1.65);
+    opacity: 0;
+  }
+}
+
+.si-beacon-done {
+  width: 14px;
+  height: 14px;
+  border-radius: 50%;
+  background: var(--si-beacon-done-bg);
+  display: inline-grid;
+  place-items: center;
+}
+
+.si-beacon-done-core {
+  width: 6.5px;
+  height: 6.5px;
+  border-radius: 50%;
+  background: var(--si-beacon-done-core);
+  display: block;
+}
+
+.si-beacon-need {
+  width: 14px;
+  height: 14px;
+  border-radius: 50%;
+  background: var(--si-beacon-need-bg);
+  display: inline-grid;
+  place-items: center;
+}
+
+.si-beacon-need-core {
+  width: 6.5px;
+  height: 6.5px;
+  border-radius: 50%;
+  background: var(--si-beacon-need-core);
+  display: block;
+}
+
+.si-beacon-idle {
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: var(--faint);
+  opacity: 0.4;
+  display: inline-block;
+}
+
+/* ============================================================================
+   SKIN 4: sector (#3)
+   Warm amber rotating pie-sector progress ring + indigo check + dashed ring
+   ============================================================================ */
+
+.si-sector-work {
+  width: 15px;
+  height: 15px;
+  display: block;
+  color: var(--si-sector-work);
+}
+
+.si-sector-rot {
+  transform-origin: 8px 8px;
+  animation: si-rotate 2.2s linear infinite;
+}
+
+.si-sector-done {
+  width: 15px;
+  height: 15px;
+  display: block;
+  color: var(--si-sector-done);
+}
+
+.si-sector-need {
+  width: 15px;
+  height: 15px;
+  display: block;
+  color: var(--si-sector-need);
+}
+
+.si-sector-idle {
+  width: 13px;
+  height: 13px;
+  display: block;
+  color: var(--faint);
+  opacity: 0.65;
+}
+
+/* ============================================================================
+   SKIN 5: arc (#5)
+   12px ultra-fine orbital track + bright leading sky-blue arc + teal check
+   ============================================================================ */
+
+.si-arc-ring {
+  width: 12px;
+  height: 12px;
+  border-radius: 50%;
+  border: 1.75px solid var(--si-arc-track);
+  border-top-color: var(--si-arc-head);
+  display: inline-block;
+  box-sizing: border-box;
+  animation: si-rotate 0.9s linear infinite;
+}
+
+.si-arc-done {
+  width: 14px;
+  height: 14px;
+  border-radius: 50%;
+  background: var(--si-arc-done-bg);
+  color: var(--si-arc-done-fg);
+  display: inline-grid;
+  place-items: center;
+}
+
+.si-arc-need {
+  width: 14px;
+  height: 14px;
+  border-radius: 50%;
+  background: var(--si-arc-need-bg);
+  color: var(--si-arc-need-fg);
+  font-size: 10px;
+  font-weight: 800;
+  display: inline-grid;
+  place-items: center;
+}
+
+.si-arc-idle {
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  border: 1.3px solid var(--faint);
+  opacity: 0.48;
+  display: inline-block;
+}
+
+/* ============================================================================
+   SKIN 6: spark (#6)
+   Breathing warm amber 4-point star + monochrome ink check + rose circle !
+   ============================================================================ */
+
+.si-spark-work {
+  width: 15px;
+  height: 15px;
+  display: block;
+  color: var(--si-spark-work);
+}
+
+.si-spark-star {
+  transform-origin: 8px 8px;
+  animation: si-spark-pulse 1.8s ease-in-out infinite;
+}
+
+@keyframes si-spark-pulse {
+  0%,
+  100% {
+    transform: scale(0.84) rotate(0deg);
+    opacity: 0.72;
+  }
+  50% {
+    transform: scale(1.08) rotate(45deg);
+    opacity: 1;
+  }
+}
+
+.si-spark-done {
+  width: 15px;
+  height: 15px;
+  border-radius: 50%;
+  background: var(--si-spark-done-bg);
+  border: 1.2px solid var(--si-spark-done-border);
+  color: var(--si-spark-done-fg);
+  display: inline-grid;
+  place-items: center;
+}
+
+.si-spark-need {
+  width: 14px;
+  height: 14px;
+  border-radius: 50%;
+  background: var(--si-spark-need-bg);
+  color: var(--si-on-solid);
+  font-size: 9.5px;
+  font-weight: 800;
+  display: inline-grid;
+  place-items: center;
+}
+
+@keyframes si-rotate {
+  to {
+    transform: rotate(360deg);
+  }
+}
+
+/* ============================================================================
+   ANTI-FREEZE INVARIANT (25s-idle & blur fix)
+   Keep visible running indicators smoothly animating under data-user-idle,
+   data-blurred, and data-window-idle="1"; pause ONLY when genuinely hidden,
+   explicit power-saver (data-idle / data-calm), hidden tab, or reduced-motion.
+   ============================================================================ */
+
+@media (prefers-reduced-motion: no-preference) {
+  :root:not([data-window-hidden="1"]):not([data-idle]):not([data-calm]) .si-root.si-work,
+  :root:not([data-window-hidden="1"]):not([data-idle]):not([data-calm]) .si-root.si-work *,
+  :root:not([data-window-hidden="1"]):not([data-idle]):not([data-calm]) .v3-status-working,
+  :root:not([data-window-hidden="1"]):not([data-idle]):not([data-calm]) .v3-status-working * {
+    animation-play-state: running !important;
+  }
+}
+
+:root[data-window-hidden="1"] .si-root.si-work,
+:root[data-window-hidden="1"] .si-root.si-work *,
+:root[data-idle] .si-root.si-work,
+:root[data-idle] .si-root.si-work *,
+:root[data-calm] .si-root.si-work,
+:root[data-calm] .si-root.si-work *,
+:root:not([data-window-hidden="1"]):not([data-idle]):not([data-calm]) .v3-tab-layer.is-hidden .si-root.si-work,
+:root:not([data-window-hidden="1"]):not([data-idle]):not([data-calm]) .v3-tab-layer.is-hidden .si-root.si-work * {
+  animation-play-state: paused !important;
+  animation: none !important;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  :root .si-root.si-work,
+  :root .si-root.si-work *,
+  :root .v3-status-working,
+  :root .v3-status-working * {
+    animation-play-state: paused !important;
+    animation: none !important;
+  }
+}
+
+/* ============================================================================
+   Appearance Settings: Nameless 3x2 Visual Skin Picker (ZERO visible names)
+   ============================================================================ */
+
+.si-picker-block {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 12px 0;
+  border-bottom: 1px solid var(--divider);
+  container-type: inline-size;
+}
+
+.si-picker-head {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.si-picker-grid {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 8px;
+}
+
+@container (max-width: 440px) {
+  .si-picker-grid {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+}
+
+.si-skin-tile {
+  appearance: none;
+  position: relative;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 11px;
+  min-height: 46px;
+  padding: 10px 12px;
+  border-radius: 10px;
+  border: 1px solid var(--divider);
+  background: var(--surface-2);
+  color: var(--ink);
+  cursor: pointer;
+  transition: border-color 0.14s ease, background-color 0.14s ease, box-shadow 0.14s ease;
+}
+
+.si-skin-tile:hover {
+  background: var(--surface-3);
+  border-color: var(--muted);
+}
+
+.si-skin-tile.is-selected {
+  background: var(--surface);
+  border-color: var(--primary);
+  box-shadow: 0 0 0 1px var(--primary);
+}
+
+.si-skin-tile:focus-visible {
+  outline: none;
+  box-shadow: var(--ring-focus);
+}
+
+.si-skin-slot {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 16px;
+  height: 18px;
+}

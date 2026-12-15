@@ -7,6 +7,7 @@ import * as Clipboard from "expo-clipboard";
 import { MaterialCommunityIcons } from "@expo/vector-icons";
 import type { Agent, AgentStatus, Device } from "@herdr-pocket/protocol";
 import { ConnectionBanner, SpaceBadge } from "./agents";
+import { StatusIndicatorGlyph } from "./StatusIndicatorGlyph";
 import { EmptyState, HarnessAvatar, IconTile, PageBackground, PocketToast } from "./ui";
 import { PocketActionSheet, PocketButton, PocketSearch, PocketSheet, type SheetAction } from "./pocket";
 import { CreateAgentSheet, type CreateTarget } from "./CreateAgentSheet";
@@ -293,22 +294,7 @@ export function AgentsHubV3() {
                   borderColor: statusStyle.border,
                 }}
               >
-                {isDoneStatus ? (
-                  <View
-                    style={{
-                      width: 12,
-                      height: 12,
-                      borderRadius: 6,
-                      backgroundColor: statusStyle.dot,
-                      alignItems: "center",
-                      justifyContent: "center",
-                    }}
-                  >
-                    <MaterialCommunityIcons name="check" size={8.5} color="#FFFFFF" />
-                  </View>
-                ) : (
-                  <View style={{ width: 5, height: 5, borderRadius: 3, backgroundColor: statusStyle.dot }} />
-                )}
+                <StatusIndicatorGlyph state={statusStyle.tone} compact size={13} />
                 <Text numberOfLines={1} style={{ fontSize: 11, fontFamily: fonts.bodySemi, color: statusStyle.fg }}>
                   {statusText}
                 </Text>
