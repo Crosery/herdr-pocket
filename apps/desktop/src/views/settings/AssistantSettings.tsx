@@ -119,13 +119,11 @@ export function AssistantSettings({ subTab, onSubTab }: { subTab: AssistantTab; 
             </button>
           ))}
         </div>
-        <div className="faint">
-          {subTab === "models"
-            ? "多端同步，改完即时生效"
-            : subTab === "memories"
-              ? "云端网状记忆库，多端实时共享，支持多跳联想检索与关联编排"
-              : "多端同步，修改后请点击保存"}
-        </div>
+        {subTab !== "memories" ? (
+          <div className="faint">
+            {subTab === "models" ? "多端同步，改完即时生效" : "多端同步，修改后请点击保存"}
+          </div>
+        ) : null}
 
         {subTab === "models" ? (
           cfg ? (

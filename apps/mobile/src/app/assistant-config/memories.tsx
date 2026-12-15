@@ -1,12 +1,12 @@
 /**
- * 记忆网: Mobile Personal Assistant Cloud Associative Memory Mesh Explorer.
+ * 记忆网: Minimal, calm Mobile Personal Assistant Cloud Associative Memory Explorer.
  *
- * - Displays Cloud SQLite memory mesh stats + Rust WASM HippoRAG engine latency.
- * - Supports live debounced associative search with `直连` / `1跳联想` / `2跳联想` hop badges
- *   and path attribution, plus `全部 / 活跃 / 已钉选 / 待复核` filter pills.
- * - Swipe-down Memory Detail Inspector shows full fact, tags, temporal kind, separated
- *   Salience vs Confidence bars, evolution trail (`曾觉得 → 现在觉得`), clickable
- *   associative neighbor chips for jumping across the mesh, `+ 添加关联`, Pin / Edit / Delete.
+ * - Calm top summary (`N 条记忆 · M 条关联`) without noisy engine debug metrics.
+ * - Clean list cards: 1-line title + pin icon + 1-line muted preview + 1 quiet meta line
+ *   (`分类 · N 关联`, or `直连` / `联想` when searching).
+ * - Calm swipe-down Memory Detail Sheet: title + body + 1 quiet meta line + clickable
+ *   associative neighbor chips + collapsed-by-default `更多信息` disclosure holding
+ *   salience/confidence meters, evolution trail, and provenance metadata.
  * - Zero emojis, zero bright green indicators, 100% Pocket UI primitives.
  */
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
@@ -32,7 +32,7 @@ import {
   type AssistantMemoryTemporalKind,
 } from "@herdr-pocket/protocol";
 import { Card, PageBackground, PocketToast } from "../../components/ui";
-import { ConfigSnackbar, Field, Input, LoadState, Pill } from "../../components/configParts";
+import { ConfigSnackbar, Field, Input, LoadState } from "../../components/configParts";
 import {
   PocketButton,
   PocketCheck,
@@ -80,7 +80,7 @@ import { relTime } from "../../lib/format";
 import { usePalette } from "../../theme/theme";
 import { fonts, radius, space } from "../../theme/tokens";
 
-const SEARCH_RESULT_EDGE_LIMIT = 40;
+const DETAIL_NEIGHBOR_LIMIT = 40;
 
 export default function AssistantMemoriesScreen() {
   const p = usePalette();
@@ -209,7 +209,7 @@ export default function AssistantMemoriesScreen() {
       const nextPinned = !node.pinned;
       await updateMemory(node.id, { pinned: nextPinned });
       Haptics.selectionAsync().catch(() => undefined);
-      setToast(nextPinned ? "已钉选为核心记忆" : "已取消钉选");
+      setToast(nextPinned ? "已钉选" : "已取消钉选");
       if (trimmedQuery) {
         void searchMemories(trimmedQuery).then((res) => setSearchHits(res.hits)).catch(() => undefined);
       }
@@ -225,7 +225,7 @@ export default function AssistantMemoriesScreen() {
     try {
       await updateMemory(node.id, { validity: "current" });
       Haptics.selectionAsync().catch(() => undefined);
-      setToast("已确认当前记忆有效");
+      setToast("已确认有效");
     } catch (e) {
       setToast((e as Error).message);
     } finally {
@@ -244,7 +244,7 @@ export default function AssistantMemoriesScreen() {
         setSelectedId(null);
         setHistoryStack([]);
       }
-      setToast("已删除这条记忆");
+      setToast("已删除");
       if (trimmedQuery) {
         void searchMemories(trimmedQuery).then((res) => setSearchHits(res.hits)).catch(() => undefined);
       }
@@ -310,6 +310,9 @@ export default function AssistantMemoriesScreen() {
     );
   }
 
+  const totalNodes = memoryStats?.totalNodes ?? memories.length;
+  const totalEdges = memoryStats?.totalEdges ?? memoryEdges.length;
+
   return (
     <PageBackground>
       {header}
@@ -325,55 +328,50 @@ export default function AssistantMemoriesScreen() {
           gap: space.md,
         }}
       >
-        {/* Cloud DB + Rust Engine Telemetry Banner */}
-        <Card style={{ padding: space.md, gap: space.sm, backgroundColor: p.surface2, borderWidth: StyleSheet.hairlineWidth, borderColor: p.divider }}>
-          <View style={{ flexDirection: "row", alignItems: "center", justifyContent: "space-between", gap: space.sm }}>
-            <View style={{ flexDirection: "row", alignItems: "center", gap: 7, flex: 1, minWidth: 0 }}>
-              <MaterialCommunityIcons name="graph-outline" size={17} color={p.ink} />
-              <Text numberOfLines={1} style={{ flex: 1, fontFamily: fonts.bodyBold, fontSize: 13.5, color: p.ink }}>
-                {memoryStats ? formatMemoryStatsBanner(memoryStats) : `${memories.length} 条记忆 · ${memoryEdges.length} 条关联`}
-              </Text>
-            </View>
-          </View>
-          <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 6 }}>
-            <StatTag label={`活跃 ${memoryStats?.byTier.hot ?? memories.filter((n) => n.tier === "hot").length}`} tone="default" />
-            <StatTag label={`已钉选 ${memoryStats?.pinnedCount ?? memories.filter((n) => n.pinned).length}`} tone="default" />
-            <StatTag label={`待复核 ${reviewCount}`} tone={reviewCount > 0 ? "warn" : "default"} />
-          </View>
-        </Card>
+        {/* Calm Minimal Summary Header */}
+        <View
+          accessibilityHint={memoryStats ? formatMemoryStatsBanner(memoryStats) : undefined}
+          style={{
+            flexDirection: "row",
+            alignItems: "center",
+            justifyContent: "space-between",
+            paddingHorizontal: 2,
+          }}
+        >
+          <Text style={{ fontFamily: fonts.bodySemi, fontSize: 13.5, color: p.muted }}>
+            {totalNodes} 条记忆 · {totalEdges} 条关联
+          </Text>
+          {reviewCount > 0 ? (
+            <Text style={{ fontFamily: fonts.bodySemi, fontSize: 12.5, color: p.warn }}>
+              {reviewCount} 条待复核
+            </Text>
+          ) : null}
+        </View>
 
-        {/* Live Associative Search Bar */}
+        {/* Clean Associative Search Bar */}
         <PocketSearch
           value={query}
           onChangeText={handleQueryChange}
-          placeholder="联想搜索记忆（支持直连、1跳与2跳关联）"
-          accessibilityLabel="联想搜索记忆"
+          placeholder="搜索记忆"
+          accessibilityLabel="搜索记忆"
         />
 
-        {/* Filter Pills (browse mode) OR Live Search Status */}
+        {/* Filter Pills (browse mode) OR Quiet Search Status */}
         {isSearchActive ? (
-          <View style={{ flexDirection: "row", alignItems: "center", justifyContent: "space-between", paddingHorizontal: 2 }}>
-            <View style={{ flexDirection: "row", alignItems: "center", gap: 6 }}>
-              {searching ? <PocketSpinner size={13} color={p.muted} /> : <MaterialCommunityIcons name="magnify" size={14} color={p.muted} />}
-              <Text style={{ fontSize: 12.5, fontFamily: fonts.bodySemi, color: p.muted }}>
-                {searching
-                  ? "正在沿关联图谱检索…"
-                  : searchError
-                    ? searchError
-                    : `找到 ${searchHits?.length ?? 0} 条联想结果`}
-              </Text>
-            </View>
-            {memoryStats ? (
-              <Text style={{ fontSize: 11.5, fontFamily: fonts.mono, color: p.faint }}>
-                {memoryStats.lastQueryMs.toFixed(2)} ms
-              </Text>
-            ) : null}
+          <View style={{ flexDirection: "row", alignItems: "center", gap: 6, paddingHorizontal: 2 }}>
+            {searching ? <PocketSpinner size={13} color={p.muted} /> : null}
+            <Text style={{ fontSize: 12.5, fontFamily: fonts.bodySemi, color: p.muted }}>
+              {searching
+                ? "正在检索…"
+                : searchError
+                  ? searchError
+                  : `找到 ${searchHits?.length ?? 0} 条相关记忆`}
+            </Text>
           </View>
         ) : (
           <PocketChips>
             {MEMORY_FILTER_CHIPS.map((chip) => {
-              const suffix =
-                chip.key === "review" && reviewCount > 0 ? ` ${reviewCount}` : "";
+              const suffix = chip.key === "review" && reviewCount > 0 ? ` ${reviewCount}` : "";
               return (
                 <PocketChip
                   key={chip.key}
@@ -389,45 +387,47 @@ export default function AssistantMemoriesScreen() {
           </PocketChips>
         )}
 
-        {/* Memory List (Search Hits with Hop Badges vs Filtered Mesh Nodes) */}
+        {/* Calm Minimal Memory List */}
         {isSearchActive ? (
           searchHits && searchHits.length > 0 ? (
-            <View style={{ gap: space.sm }}>
-              {searchHits.map((hit) => (
+            <Card style={{ overflow: "hidden" }}>
+              {searchHits.map((hit, idx) => (
                 <MemoryRowCard
                   key={hit.node.id}
                   node={hit.node}
                   neighborCount={neighborCounts.get(hit.node.id) ?? 0}
                   hit={hit}
                   nodeById={nodeById}
+                  showDivider={idx > 0}
                   onPress={() => openInspector(hit.node.id)}
                 />
               ))}
-            </View>
+            </Card>
           ) : !searching ? (
             <EmptyMemoryState
               title="没有找到相关记忆"
-              body="换个关键词试试，或直接新建一条让小羊记住。"
+              body="换个关键词试试，或直接新建一条。"
               actionLabel="新建记忆"
               onAction={() => setEditorMode({ mode: "create" })}
             />
           ) : null
         ) : visibleNodes.length > 0 ? (
-          <View style={{ gap: space.sm }}>
-            {visibleNodes.map((node) => (
+          <Card style={{ overflow: "hidden" }}>
+            {visibleNodes.map((node, idx) => (
               <MemoryRowCard
                 key={node.id}
                 node={node}
                 neighborCount={neighborCounts.get(node.id) ?? 0}
                 nodeById={nodeById}
+                showDivider={idx > 0}
                 onPress={() => openInspector(node.id)}
               />
             ))}
-          </View>
+          </Card>
         ) : (
           <EmptyMemoryState
-            title={filter === "all" ? "云端记忆网还是空的" : "当前筛选下没有记忆"}
-            body={filter === "all" ? "平时聊天时小羊会自动整理你的偏好与约定，也可以手动新建核心记忆。" : "切换到「全部」查看完整网状记忆。"}
+            title={filter === "all" ? "还没有云端记忆" : "当前筛选下没有记忆"}
+            body={filter === "all" ? "聊天时小羊会记住你的偏好与约定，也可以手动新建。" : "切换到「全部」查看全部记忆。"}
             actionLabel={filter === "all" ? "新建第一条记忆" : "查看全部"}
             onAction={() => {
               if (filter === "all") setEditorMode({ mode: "create" });
@@ -437,8 +437,9 @@ export default function AssistantMemoriesScreen() {
         )}
       </ScrollView>
 
-      {/* Rich Swipe-Down Memory Detail Inspector */}
+      {/* Calm Minimal Swipe-Down Memory Detail Sheet */}
       <MemoryDetailSheet
+        key={selectedNode?.id ?? "closed"}
         node={selectedNode}
         neighbors={selectedNeighbors}
         canGoBack={historyStack.length > 0}
@@ -494,7 +495,7 @@ export default function AssistantMemoriesScreen() {
         visible={Boolean(confirmDelete)}
         onDismiss={() => setConfirmDelete(null)}
         title="删除这条记忆？"
-        body={confirmDelete ? `删除后「${confirmDelete.fact.slice(0, 48)}${confirmDelete.fact.length > 48 ? "…" : ""}」及其网状关联都会一并移除。` : ""}
+        body={confirmDelete ? `删除后「${confirmDelete.fact.slice(0, 48)}${confirmDelete.fact.length > 48 ? "…" : ""}」及其关联都会移除。` : ""}
         actions={[
           { label: "取消", tone: "ghost", onPress: () => setConfirmDelete(null) },
           { label: "删除", tone: "danger", onPress: () => void handleConfirmDelete() },
@@ -504,24 +505,6 @@ export default function AssistantMemoriesScreen() {
       <ConfigSnackbar message={null} onDismiss={() => undefined} />
       <PocketToast visible={Boolean(toast)} message={toast} bottom={36} onDismiss={() => setToast(null)} />
     </PageBackground>
-  );
-}
-
-function StatTag({ label, tone }: { label: string; tone: "default" | "warn" }) {
-  const p = usePalette();
-  return (
-    <View
-      style={{
-        paddingHorizontal: 9,
-        paddingVertical: 3,
-        borderRadius: radius.pill,
-        backgroundColor: tone === "warn" ? p.warnContainer : p.surface,
-        borderWidth: StyleSheet.hairlineWidth,
-        borderColor: p.divider,
-      }}
-    >
-      <Text style={{ fontSize: 11.5, fontFamily: fonts.bodySemi, color: tone === "warn" ? p.warn : p.muted }}>{label}</Text>
-    </View>
   );
 }
 
@@ -539,7 +522,7 @@ function EmptyMemoryState({
   const p = usePalette();
   return (
     <Card style={{ padding: space.xl, alignItems: "center", gap: space.sm }}>
-      <MaterialCommunityIcons name="graph-outline" size={28} color={p.faint} />
+      <MaterialCommunityIcons name="graph-outline" size={26} color={p.faint} />
       <Text style={{ fontFamily: fonts.bodyBold, fontSize: 15, color: p.ink, textAlign: "center" }}>{title}</Text>
       <Text style={{ fontSize: 13, lineHeight: 19, color: p.muted, textAlign: "center" }}>{body}</Text>
       <View style={{ paddingTop: space.xs }}>
@@ -556,109 +539,74 @@ function MemoryRowCard({
   neighborCount,
   hit,
   nodeById,
+  showDivider,
   onPress,
 }: {
   node: AssistantMemoryNode;
   neighborCount: number;
   hit?: AssistantMemorySearchHit;
   nodeById: ReadonlyMap<string, AssistantMemoryNode>;
+  showDivider: boolean;
   onPress: () => void;
 }) {
   const p = usePalette();
   const isReview = node.validity === "disputed" || node.validity === "needs_review";
+  const titleText = node.summary?.trim() ? node.summary.trim() : node.fact;
   const viaTitle =
     hit && hit.hop > 0 && hit.viaNodeIds.length > 0
       ? nodeById.get(hit.viaNodeIds[0]!)?.summary || nodeById.get(hit.viaNodeIds[0]!)?.fact
       : null;
+  const previewText = viaTitle
+    ? `经由「${viaTitle}」联想到`
+    : node.summary?.trim()
+      ? node.fact
+      : null;
+
+  const metaParts: string[] = [];
+  if (hit) {
+    metaParts.push(hit.hop === 0 ? "直连" : "联想");
+  }
+  metaParts.push(node.category?.trim() || MEMORY_TEMPORAL_KIND_LABELS[node.temporalKind]);
+  if (neighborCount > 0) metaParts.push(`${neighborCount} 关联`);
+  if (isReview) metaParts.push(MEMORY_VALIDITY_LABELS[node.validity]);
+  const metaLine = metaParts.join(" · ");
 
   return (
-    <Card style={{ overflow: "hidden" }}>
-      <Pressable
-        accessibilityRole="button"
-        accessibilityLabel={`${node.fact}，${MEMORY_TEMPORAL_KIND_LABELS[node.temporalKind]}，${neighborCount} 条关联`}
-        onPress={onPress}
-        android_ripple={{ color: p.surface3 }}
-        style={({ pressed }) => ({
-          padding: space.md,
-          gap: 7,
-          backgroundColor: pressed && Platform.OS === "ios" ? p.surface2 : "transparent",
-        })}
-      >
-        {/* Top Metadata Row: Hop Badge (search) + Kind + Pin + Review */}
-        <View style={{ flexDirection: "row", alignItems: "center", justifyContent: "space-between", gap: 8 }}>
-          <View style={{ flexDirection: "row", alignItems: "center", flexWrap: "wrap", gap: 6, flex: 1 }}>
-            {hit ? (
-              <View
-                style={{
-                  paddingHorizontal: 8,
-                  paddingVertical: 2,
-                  borderRadius: radius.pill,
-                  backgroundColor: hit.hop === 0 ? p.primary : p.accentContainer,
-                }}
-              >
-                <Text
-                  style={{
-                    fontSize: 11,
-                    fontFamily: fonts.bodyBold,
-                    color: hit.hop === 0 ? p.onPrimary : p.accentText,
-                  }}
-                >
-                  {formatMemoryHopLabel(hit.hop)} · {formatMemoryScorePercent(hit.score)}%
-                </Text>
-              </View>
-            ) : null}
-            <Pill text={MEMORY_TEMPORAL_KIND_LABELS[node.temporalKind]} tone="plain" />
-            {node.category ? <Pill text={node.category} tone="plain" /> : null}
-            {node.pinned ? (
-              <View style={{ flexDirection: "row", alignItems: "center", gap: 3 }}>
-                <MaterialCommunityIcons name="pin" size={12} color={p.ink} />
-                <Text style={{ fontSize: 11, fontFamily: fonts.bodySemi, color: p.ink }}>已钉选</Text>
-              </View>
-            ) : null}
-            {isReview ? (
-              <View
-                style={{
-                  paddingHorizontal: 7,
-                  paddingVertical: 2,
-                  borderRadius: radius.pill,
-                  backgroundColor: p.warnContainer,
-                }}
-              >
-                <Text style={{ fontSize: 11, fontFamily: fonts.bodyBold, color: p.warn }}>
-                  {MEMORY_VALIDITY_LABELS[node.validity]}
-                </Text>
-              </View>
-            ) : null}
-          </View>
-          <MaterialCommunityIcons name="chevron-right" size={18} color={p.faint} />
-        </View>
-
-        {/* Fact Preview */}
-        <Text numberOfLines={3} style={{ fontFamily: fonts.bodySemi, fontSize: 14.5, lineHeight: 21, color: p.ink }}>
-          {node.fact}
+    <Pressable
+      accessibilityRole="button"
+      accessibilityLabel={`${titleText}，${hit ? formatMemoryHopLabel(hit.hop) : metaLine}`}
+      onPress={onPress}
+      android_ripple={{ color: p.surface3 }}
+      style={({ pressed }) => ({
+        paddingHorizontal: space.md,
+        paddingVertical: 13,
+        gap: 4,
+        borderTopWidth: showDivider ? StyleSheet.hairlineWidth : 0,
+        borderTopColor: p.divider,
+        backgroundColor: pressed && Platform.OS === "ios" ? p.surface2 : "transparent",
+      })}
+    >
+      {/* Row 1: 1-line title + subtle pin icon + chevron */}
+      <View style={{ flexDirection: "row", alignItems: "center", gap: 6 }}>
+        <Text numberOfLines={1} style={{ flex: 1, minWidth: 0, fontFamily: fonts.bodyBold, fontSize: 15, color: p.ink }}>
+          {titleText}
         </Text>
+        {node.pinned ? <MaterialCommunityIcons name="pin" size={13.5} color={p.muted} /> : null}
+        <MaterialCommunityIcons name="chevron-right" size={17} color={p.faint} />
+      </View>
 
-        {/* Associative Via Path Attribution for 1-hop / 2-hop Hits */}
-        {viaTitle ? (
-          <View style={{ flexDirection: "row", alignItems: "center", gap: 5 }}>
-            <MaterialCommunityIcons name="transit-connection-variant" size={13} color={p.muted} />
-            <Text numberOfLines={1} style={{ flex: 1, fontSize: 12, color: p.muted }}>
-              经由「{viaTitle}」联想到
-            </Text>
-          </View>
-        ) : null}
+      {/* Row 2: 1-line muted preview */}
+      {previewText ? (
+        <Text numberOfLines={1} style={{ fontSize: 13, lineHeight: 18, color: p.muted }}>
+          {previewText}
+        </Text>
+      ) : null}
 
-        {/* Tags & Telemetry Footer */}
-        <View style={{ flexDirection: "row", alignItems: "center", justifyContent: "space-between", gap: 8, paddingTop: 2 }}>
-          <Text numberOfLines={1} style={{ flex: 1, fontSize: 11.5, fontFamily: fonts.mono, color: p.faint }}>
-            活跃 {formatMemoryScorePercent(node.attention)}% · 可信 {formatMemoryScorePercent(node.confidence)}% · {neighborCount} 关联
-          </Text>
-          <Text style={{ fontSize: 11.5, fontFamily: fonts.mono, color: p.faint }}>
-            {relTime(node.updatedAt)}
-          </Text>
-        </View>
-      </Pressable>
-    </Card>
+      {/* Row 3: 1 minimal meta line */}
+      <Text numberOfLines={1} style={{ fontSize: 12, color: isReview ? p.warn : p.faint }}>
+        {metaLine}
+      </Text>
+    </Pressable>
   );
 }
 
@@ -692,15 +640,26 @@ function MemoryDetailSheet({
   onRequestDelete: (node: AssistantMemoryNode) => void;
 }) {
   const p = usePalette();
+  const [detailsOpen, setDetailsOpen] = useState(false);
+
   if (!node) return null;
 
   const attentionPct = formatMemoryScorePercent(node.attention);
   const confidencePct = formatMemoryScorePercent(node.confidence);
   const isReview = node.validity === "disputed" || node.validity === "needs_review";
-  const visibleNeighbors = neighbors.slice(0, SEARCH_RESULT_EDGE_LIMIT);
+  const visibleNeighbors = neighbors.slice(0, DETAIL_NEIGHBOR_LIMIT);
+
+  const quietMeta = [
+    node.category?.trim() || null,
+    MEMORY_TEMPORAL_KIND_LABELS[node.temporalKind],
+    node.pinned ? "已钉选" : null,
+    isReview ? MEMORY_VALIDITY_LABELS[node.validity] : null,
+  ]
+    .filter(Boolean)
+    .join(" · ");
 
   return (
-    <PocketSheet visible onDismiss={onDismiss} title="记忆详情" maxHeight="88%">
+    <PocketSheet visible onDismiss={onDismiss} title="记忆详情" maxHeight="86%">
       <View style={{ gap: space.md, paddingBottom: space.md }}>
         {/* Back Breadcrumb When Surfing Across Associative Mesh */}
         {canGoBack ? (
@@ -726,159 +685,57 @@ function MemoryDetailSheet({
           </Pressable>
         ) : null}
 
-        {/* Badges Row */}
-        <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 6 }}>
-          <Pill text={MEMORY_TEMPORAL_KIND_LABELS[node.temporalKind]} tone="soft" />
-          <Pill text={MEMORY_AUTHORITY_LABELS[node.authority]} tone="plain" />
-          <Pill text={MEMORY_TIER_LABELS[node.tier]} tone="plain" />
-          {node.pinned ? <Pill text="已钉选" tone="primary" /> : null}
-          {isReview ? (
-            <View style={{ paddingHorizontal: 9, paddingVertical: 2, borderRadius: radius.pill, backgroundColor: p.warnContainer }}>
-              <Text style={{ color: p.warn, fontFamily: fonts.bodyBold, fontSize: 11.5 }}>
-                {MEMORY_VALIDITY_LABELS[node.validity]}
-              </Text>
-            </View>
-          ) : (
-            <Pill text={MEMORY_VALIDITY_LABELS[node.validity]} tone="plain" />
-          )}
-        </View>
-
-        {/* Full Selectable Fact + Summary */}
-        <View style={{ gap: 6, padding: space.md, borderRadius: radius.md, backgroundColor: p.surface2, borderWidth: StyleSheet.hairlineWidth, borderColor: p.divider }}>
-          <Text selectable style={{ fontFamily: fonts.bodyBold, fontSize: 15.5, lineHeight: 23, color: p.ink }}>
+        {/* Clean Title + Body + 1 Quiet Meta Line */}
+        <View style={{ gap: 6 }}>
+          {node.summary?.trim() ? (
+            <Text style={{ fontFamily: fonts.bodyBold, fontSize: 16.5, lineHeight: 23, color: p.ink }}>
+              {node.summary.trim()}
+            </Text>
+          ) : null}
+          <Text selectable style={{ fontFamily: fonts.body, fontSize: 15, lineHeight: 23, color: p.ink }}>
             {node.fact}
           </Text>
-          {node.summary ? (
-            <Text style={{ fontSize: 13, lineHeight: 19, color: p.muted }}>{node.summary}</Text>
-          ) : null}
-          {node.tags.length > 0 ? (
-            <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 6, paddingTop: 4 }}>
-              {node.tags.map((tag) => (
-                <View
-                  key={tag}
-                  style={{
-                    paddingHorizontal: 8,
-                    paddingVertical: 2,
-                    borderRadius: radius.pill,
-                    backgroundColor: p.surface,
-                    borderWidth: StyleSheet.hairlineWidth,
-                    borderColor: p.divider,
-                  }}
-                >
-                  <Text style={{ fontSize: 11.5, color: p.muted }}>#{tag}</Text>
-                </View>
-              ))}
-            </View>
-          ) : null}
-        </View>
-
-        {/* Separated Salience (Attention) vs Epistemic Confidence Meters */}
-        <View style={{ gap: 10, padding: space.md, borderRadius: radius.md, backgroundColor: p.surface2, borderWidth: StyleSheet.hairlineWidth, borderColor: p.divider }}>
-          <View style={{ gap: 4 }}>
-            <View style={{ flexDirection: "row", justifyContent: "space-between", alignItems: "center" }}>
-              <Text style={{ fontFamily: fonts.bodySemi, fontSize: 12.5, color: p.ink }}>显著度 / 活跃度</Text>
-              <Text style={{ fontFamily: fonts.mono, fontSize: 12, color: p.muted }}>
-                {attentionPct}% · 召回 {node.recallCount} 次
-              </Text>
-            </View>
-            <PocketProgress progress={node.attention} color={p.primary} height={6} />
-          </View>
-          <View style={{ gap: 4 }}>
-            <View style={{ flexDirection: "row", justifyContent: "space-between", alignItems: "center" }}>
-              <Text style={{ fontFamily: fonts.bodySemi, fontSize: 12.5, color: p.ink }}>可信度</Text>
-              <Text style={{ fontFamily: fonts.mono, fontSize: 12, color: p.muted }}>
-                {confidencePct}% · 独立证据 {node.sourceCount} 条
-              </Text>
-            </View>
-            <PocketProgress progress={node.confidence} color={p.ink} height={6} />
-          </View>
-          <Text style={{ fontSize: 11.5, lineHeight: 16, color: p.faint }}>
-            召回次数只影响活跃度，不会抬高可信度；当前明确说的话始终优先于旧推断。
-          </Text>
-          <Text style={{ fontSize: 11.5, fontFamily: fonts.mono, color: p.faint }}>
-            更新于 {relTime(node.updatedAt)}
-            {node.lastRecalledAt ? ` · 上次召回 ${relTime(node.lastRecalledAt)}` : ""}
-            {` · v${node.version}`}
+          <Text style={{ fontSize: 12.5, color: isReview ? p.warn : p.muted, paddingTop: 2 }}>
+            {quietMeta}
           </Text>
         </View>
-
-        {/* Source Quote / Scope / Falsification Notes */}
-        {node.sourceQuote || node.appliesTo || node.falsifiedBy ? (
-          <View style={{ gap: 6, padding: space.md, borderRadius: radius.md, backgroundColor: p.surface2, borderWidth: StyleSheet.hairlineWidth, borderColor: p.divider }}>
-            {node.sourceQuote ? (
-              <Text style={{ fontSize: 12.5, lineHeight: 18, color: p.muted }}>原话依据：「{node.sourceQuote}」</Text>
-            ) : null}
-            {node.appliesTo ? (
-              <Text style={{ fontSize: 12.5, lineHeight: 18, color: p.muted }}>适用范围：{node.appliesTo}</Text>
-            ) : null}
-            {node.falsifiedBy ? (
-              <Text style={{ fontSize: 12.5, lineHeight: 18, color: p.warn }}>冲突线索：{node.falsifiedBy}</Text>
-            ) : null}
-          </View>
-        ) : null}
-
-        {/* Evolution Trail (`曾觉得 → 现在觉得`) */}
-        {node.evolution && node.evolution.length > 0 ? (
-          <View style={{ gap: 8 }}>
-            <Text style={{ fontFamily: fonts.bodyBold, fontSize: 13.5, color: p.ink }}>记忆演化</Text>
-            {node.evolution.map((ev) => (
-              <View
-                key={`${ev.version}:${ev.at}`}
-                style={{
-                  padding: space.md,
-                  borderRadius: radius.md,
-                  backgroundColor: p.surface2,
-                  borderLeftWidth: 2.5,
-                  borderLeftColor: p.primary,
-                  gap: 4,
-                }}
-              >
-                <Text style={{ fontSize: 12.5, lineHeight: 18, color: p.muted }}>
-                  曾觉得「{ev.previousFact}」→ 现在觉得「{node.fact}」
-                </Text>
-                {ev.reason ? <Text style={{ fontSize: 12, color: p.faint }}>原因：{ev.reason}</Text> : null}
-                <Text style={{ fontSize: 11, fontFamily: fonts.mono, color: p.faint }}>
-                  v{ev.version} · {relTime(ev.at)}
-                </Text>
-              </View>
-            ))}
-          </View>
-        ) : null}
 
         {/* Clickable Associative Neighbor Chips */}
         <View style={{ gap: 8 }}>
           <View style={{ flexDirection: "row", alignItems: "center", justifyContent: "space-between" }}>
-            <Text style={{ fontFamily: fonts.bodyBold, fontSize: 13.5, color: p.ink }}>
-              关联记忆（{neighbors.length}）
+            <Text style={{ fontFamily: fonts.bodySemi, fontSize: 13, color: p.muted }}>
+              关联记忆{neighbors.length > 0 ? ` · ${neighbors.length}` : ""}
             </Text>
             <Pressable
               accessibilityRole="button"
               accessibilityLabel="添加关联"
               disabled={busy}
               onPress={() => onOpenAddLink(node)}
+              hitSlop={6}
               style={({ pressed }) => ({
                 flexDirection: "row",
                 alignItems: "center",
                 gap: 4,
-                paddingHorizontal: 10,
-                paddingVertical: 5,
+                paddingHorizontal: 9,
+                paddingVertical: 4,
                 borderRadius: radius.pill,
                 backgroundColor: pressed ? p.surface3 : p.surface2,
                 borderWidth: StyleSheet.hairlineWidth,
                 borderColor: p.divider,
               })}
             >
-              <MaterialCommunityIcons name="link-variant-plus" size={14} color={p.ink} />
+              <MaterialCommunityIcons name="plus" size={13.5} color={p.ink} />
               <Text style={{ fontSize: 12, fontFamily: fonts.bodySemi, color: p.ink }}>添加关联</Text>
             </Pressable>
           </View>
 
           {visibleNeighbors.length === 0 ? (
-            <Text style={{ fontSize: 12.5, color: p.faint }}>还没有建立网状关联，点右上角可手动关联其他记忆。</Text>
+            <Text style={{ fontSize: 12.5, color: p.faint }}>暂无关联记忆</Text>
           ) : (
-            <View style={{ gap: 8 }}>
+            <View style={{ gap: 7 }}>
               {visibleNeighbors.map(({ edge, neighbor, relationLabel }) => {
                 const isConflict = edge.relation === "contradict";
+                const neighborLabel = neighbor.summary?.trim() || neighbor.fact;
                 return (
                   <View
                     key={edge.id}
@@ -896,32 +753,22 @@ function MemoryDetailSheet({
                   >
                     <Pressable
                       accessibilityRole="button"
-                      accessibilityLabel={`跳转到${relationLabel}记忆：${neighbor.fact}`}
+                      accessibilityLabel={`跳转到${relationLabel}记忆：${neighborLabel}`}
                       onPress={() => onJumpNeighbor(neighbor.id)}
-                      style={{ flex: 1, minWidth: 0, gap: 2 }}
+                      style={{ flex: 1, minWidth: 0, flexDirection: "row", alignItems: "center", gap: 6 }}
                     >
-                      <View style={{ flexDirection: "row", alignItems: "center", gap: 6 }}>
-                        <Text
-                          style={{
-                            fontSize: 11.5,
-                            fontFamily: fonts.bodyBold,
-                            color: isConflict ? p.warn : p.accentText,
-                          }}
-                        >
-                          [{relationLabel}]
-                        </Text>
-                        <Text style={{ fontSize: 11, fontFamily: fonts.mono, color: p.faint }}>
-                          强度 {formatMemoryScorePercent(edge.weight)}%
-                        </Text>
-                      </View>
-                      <Text numberOfLines={2} style={{ fontSize: 13, lineHeight: 18, color: p.ink }}>
-                        {neighbor.fact}
+                      <Text
+                        style={{
+                          fontSize: 11.5,
+                          fontFamily: fonts.bodySemi,
+                          color: isConflict ? p.warn : p.muted,
+                        }}
+                      >
+                        {relationLabel}
                       </Text>
-                      {edge.reason ? (
-                        <Text numberOfLines={1} style={{ fontSize: 11.5, color: p.faint }}>
-                          {edge.reason}
-                        </Text>
-                      ) : null}
+                      <Text numberOfLines={1} style={{ flex: 1, minWidth: 0, fontSize: 13.5, color: p.ink }}>
+                        {neighborLabel}
+                      </Text>
                     </Pressable>
                     <Pressable
                       accessibilityRole="button"
@@ -930,21 +777,132 @@ function MemoryDetailSheet({
                       disabled={busy}
                       onPress={() => onUnlinkEdge(edge)}
                       style={({ pressed }) => ({
-                        width: 28,
-                        height: 28,
-                        borderRadius: 14,
+                        width: 26,
+                        height: 26,
+                        borderRadius: 13,
                         alignItems: "center",
                         justifyContent: "center",
                         backgroundColor: pressed ? p.surface3 : "transparent",
                       })}
                     >
-                      <MaterialCommunityIcons name="close" size={16} color={p.faint} />
+                      <MaterialCommunityIcons name="close" size={15} color={p.faint} />
                     </Pressable>
                   </View>
                 );
               })}
             </View>
           )}
+        </View>
+
+        {/* Collapsible `更多信息` Section (collapsed by default) */}
+        <View
+          style={{
+            borderRadius: radius.md,
+            backgroundColor: p.surface2,
+            borderWidth: StyleSheet.hairlineWidth,
+            borderColor: p.divider,
+            overflow: "hidden",
+          }}
+        >
+          <Pressable
+            accessibilityRole="button"
+            accessibilityState={{ expanded: detailsOpen }}
+            accessibilityLabel="更多信息"
+            onPress={() => {
+              Haptics.selectionAsync().catch(() => undefined);
+              setDetailsOpen((v) => !v);
+            }}
+            style={({ pressed }) => ({
+              flexDirection: "row",
+              alignItems: "center",
+              justifyContent: "space-between",
+              paddingHorizontal: space.md,
+              paddingVertical: 11,
+              backgroundColor: pressed ? p.surface3 : "transparent",
+            })}
+          >
+            <Text style={{ fontFamily: fonts.bodySemi, fontSize: 13, color: p.muted }}>更多信息</Text>
+            <MaterialCommunityIcons name={detailsOpen ? "chevron-up" : "chevron-down"} size={17} color={p.faint} />
+          </Pressable>
+
+          {detailsOpen ? (
+            <View
+              accessibilityHint="召回次数只影响活跃度，不会抬高可信度"
+              style={{
+                paddingHorizontal: space.md,
+                paddingBottom: space.md,
+                paddingTop: space.xs,
+                gap: 10,
+                borderTopWidth: StyleSheet.hairlineWidth,
+                borderTopColor: p.divider,
+              }}
+            >
+              {/* Separated Salience vs Confidence Bars */}
+              <View style={{ gap: 4 }}>
+                <View style={{ flexDirection: "row", justifyContent: "space-between", alignItems: "center" }}>
+                  <Text style={{ fontFamily: fonts.bodySemi, fontSize: 12, color: p.muted }}>显著度 / 活跃度</Text>
+                  <Text style={{ fontFamily: fonts.mono, fontSize: 11.5, color: p.faint }}>
+                    {attentionPct}% · {MEMORY_TIER_LABELS[node.tier]} · 召回 {node.recallCount} 次
+                  </Text>
+                </View>
+                <PocketProgress progress={node.attention} color={p.primary} height={5} />
+              </View>
+
+              <View style={{ gap: 4 }}>
+                <View style={{ flexDirection: "row", justifyContent: "space-between", alignItems: "center" }}>
+                  <Text style={{ fontFamily: fonts.bodySemi, fontSize: 12, color: p.muted }}>可信度</Text>
+                  <Text style={{ fontFamily: fonts.mono, fontSize: 11.5, color: p.faint }}>
+                    {confidencePct}% · {MEMORY_AUTHORITY_LABELS[node.authority]} · {node.sourceCount} 条依据
+                  </Text>
+                </View>
+                <PocketProgress progress={node.confidence} color={p.ink} height={5} />
+              </View>
+
+              {/* Optional Tags / Provenance */}
+              {node.tags.length > 0 ? (
+                <Text style={{ fontSize: 12, color: p.faint }}>
+                  标签：{node.tags.map((t) => `#${t}`).join("  ")}
+                </Text>
+              ) : null}
+              {node.sourceQuote ? (
+                <Text style={{ fontSize: 12, lineHeight: 17, color: p.muted }}>原话：「{node.sourceQuote}」</Text>
+              ) : null}
+              {node.appliesTo ? (
+                <Text style={{ fontSize: 12, lineHeight: 17, color: p.muted }}>适用：{node.appliesTo}</Text>
+              ) : null}
+              {node.falsifiedBy ? (
+                <Text style={{ fontSize: 12, lineHeight: 17, color: p.warn }}>冲突：{node.falsifiedBy}</Text>
+              ) : null}
+
+              {/* Evolution Trail */}
+              {node.evolution && node.evolution.length > 0 ? (
+                <View style={{ gap: 6, paddingTop: 2 }}>
+                  <Text style={{ fontFamily: fonts.bodySemi, fontSize: 12, color: p.muted }}>记忆演化</Text>
+                  {node.evolution.map((ev) => (
+                    <View
+                      key={`${ev.version}:${ev.at}`}
+                      style={{
+                        paddingLeft: 9,
+                        borderLeftWidth: 2,
+                        borderLeftColor: p.divider,
+                        gap: 2,
+                      }}
+                    >
+                      <Text style={{ fontSize: 12, lineHeight: 17, color: p.muted }}>
+                        曾觉得「{ev.previousFact}」→ 现在觉得「{node.fact}」
+                      </Text>
+                      {ev.reason ? <Text style={{ fontSize: 11.5, color: p.faint }}>{ev.reason}</Text> : null}
+                    </View>
+                  ))}
+                </View>
+              ) : null}
+
+              <Text style={{ fontSize: 11.5, fontFamily: fonts.mono, color: p.faint }}>
+                更新于 {relTime(node.updatedAt)}
+                {node.lastRecalledAt ? ` · 上次召回 ${relTime(node.lastRecalledAt)}` : ""}
+              </Text>
+            </View>
+          ) : null}
         </View>
 
         {/* Action Buttons Row */}
@@ -1010,7 +968,7 @@ function MemoryEditorSheet({
           authority: "owner",
           pinned,
         });
-        onSaved(res.node, res.edges.length > 0 ? `已保存并自动建立 ${res.edges.length} 条关联` : "已保存到云端记忆网");
+        onSaved(res.node, res.edges.length > 0 ? `已保存并关联 ${res.edges.length} 条记忆` : "已保存");
       } else {
         const res = await updateMemory(mode.node.id, {
           fact: cleanFact,
@@ -1021,7 +979,7 @@ function MemoryEditorSheet({
           pinned,
           ...(cleanFact !== mode.node.fact && evolutionReason.trim() ? { evolutionReason: evolutionReason.trim() } : {}),
         });
-        onSaved(res.node, "记忆已更新");
+        onSaved(res.node, "已更新");
       }
     } catch (e) {
       onError((e as Error).message);
@@ -1056,16 +1014,16 @@ function MemoryEditorSheet({
           />
         </Field>
 
-        <Field title="简短摘要（选填）">
+        <Field title="标题（选填）">
           <Input
             value={summary}
             onChangeText={setSummary}
             maxLength={ASSISTANT_MEMORY_LIMITS.maxSummaryChars}
-            placeholder="一句话概览"
+            placeholder="简短概括"
           />
         </Field>
 
-        <Field title="分类与标签（选填）" hint="多个标签用空格或逗号分隔">
+        <Field title="分类与标签（选填）">
           <View style={{ gap: space.sm }}>
             <Input
               value={category}
@@ -1073,11 +1031,11 @@ function MemoryEditorSheet({
               maxLength={ASSISTANT_MEMORY_LIMITS.maxCategoryChars}
               placeholder="分类，如：发布习惯、沟通风格"
             />
-            <Input value={tagsText} onChangeText={setTagsText} placeholder="标签，如：发版 Beta 极简" />
+            <Input value={tagsText} onChangeText={setTagsText} placeholder="标签，空格分隔" />
           </View>
         </Field>
 
-        <Field title="记忆类型">
+        <Field title="类型">
           <PocketChips>
             {MEMORY_TEMPORAL_KINDS.map((kind) => (
               <PocketChip
@@ -1091,12 +1049,12 @@ function MemoryEditorSheet({
         </Field>
 
         {mode.mode === "edit" && fact.trim() !== mode.node.fact ? (
-          <Field title="演化说明（选填）" hint="会记录在「记忆演化」时间线里">
+          <Field title="修改说明（选填）">
             <Input value={evolutionReason} onChangeText={setEvolutionReason} placeholder="为什么改了这条记忆？" />
           </Field>
         ) : null}
 
-        <PocketCheck checked={pinned} onChange={setPinned} label="钉选为核心记忆（每次对话优先参考）" />
+        <PocketCheck checked={pinned} onChange={setPinned} label="钉选为核心记忆" />
 
         <View style={{ flexDirection: "row", justifyContent: "flex-end", gap: space.sm, paddingTop: space.xs }}>
           <PocketButton variant="ghost" onPress={onDismiss} disabled={saving}>
@@ -1170,9 +1128,9 @@ function AddMemoryEdgeSheet({
   };
 
   return (
-    <PocketSheet visible onDismiss={onDismiss} title="添加网状关联" maxHeight="84%">
+    <PocketSheet visible onDismiss={onDismiss} title="添加关联" maxHeight="84%">
       <View style={{ gap: space.md, paddingBottom: space.md }}>
-        <Field title="关联关系">
+        <Field title="关系">
           <PocketChips>
             {MEMORY_MANUAL_EDGE_RELATIONS.map((rel) => (
               <PocketChip
@@ -1185,15 +1143,15 @@ function AddMemoryEdgeSheet({
           </PocketChips>
         </Field>
 
-        <Field title="关联说明（选填）">
-          <Input value={reason} onChangeText={setReason} placeholder="例如：共同支撑发版质量门禁" />
+        <Field title="说明（选填）">
+          <Input value={reason} onChangeText={setReason} placeholder="关联原因" />
         </Field>
 
-        <PocketSearch value={filterText} onChangeText={setFilterText} placeholder="筛选目标记忆" />
+        <PocketSearch value={filterText} onChangeText={setFilterText} placeholder="筛选记忆" />
 
         <View style={{ gap: 8 }}>
           {candidates.length === 0 ? (
-            <Text style={{ fontSize: 12.5, color: p.faint }}>没有可添加关联的目标记忆。</Text>
+            <Text style={{ fontSize: 12.5, color: p.faint }}>没有可关联的记忆</Text>
           ) : (
             candidates.map((target) => {
               const busy = linkingId === target.id;
@@ -1215,18 +1173,17 @@ function AddMemoryEdgeSheet({
                   })}
                 >
                   <View style={{ flex: 1, minWidth: 0, gap: 2 }}>
-                    <Text numberOfLines={2} style={{ fontSize: 13.5, lineHeight: 19, color: p.ink }}>
-                      {target.fact}
+                    <Text numberOfLines={1} style={{ fontSize: 14, fontFamily: fonts.bodySemi, color: p.ink }}>
+                      {target.summary?.trim() || target.fact}
                     </Text>
-                    <Text numberOfLines={1} style={{ fontSize: 11.5, color: p.faint }}>
-                      {MEMORY_TEMPORAL_KIND_LABELS[target.temporalKind]}
-                      {target.category ? ` · ${target.category}` : ""}
+                    <Text numberOfLines={1} style={{ fontSize: 12, color: p.faint }}>
+                      {target.category?.trim() || MEMORY_TEMPORAL_KIND_LABELS[target.temporalKind]}
                     </Text>
                   </View>
                   {busy ? (
                     <PocketSpinner size={16} color={p.primary} />
                   ) : (
-                    <MaterialCommunityIcons name="plus-circle-outline" size={20} color={p.ink} />
+                    <MaterialCommunityIcons name="plus-circle-outline" size={19} color={p.ink} />
                   )}
                 </Pressable>
               );

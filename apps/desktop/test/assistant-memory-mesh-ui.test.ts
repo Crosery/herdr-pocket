@@ -230,7 +230,7 @@ test("MEMORY-MESH-0330-04: computeMemoryMeshLayout is strictly deterministic und
   assert.ok(filterMemoryNodes(nodes, "needs_review").length >= 2);
 });
 
-test("MEMORY-MESH-0330-05: SSR renders AssistantMemoryPane & 4th '记忆' tab with separated salience/confidence, evolution, and SVG mesh", async () => {
+test("MEMORY-MESH-0330-05: SSR renders calm minimalist AssistantMemoryPane (list default + pill-node graph mode) & 4th '记忆' tab", async () => {
   resetDemoEnv();
   await loadAssistantMemories();
 
@@ -238,17 +238,27 @@ test("MEMORY-MESH-0330-05: SSR renders AssistantMemoryPane & 4th '记忆' tab wi
     createElement(ToastProvider, null, createElement(AssistantMemoryPane)),
   );
   assert.match(paneHtml, /data-testid="assistant-memory-pane"/);
-  assert.match(paneHtml, /12 条云端记忆 · 16 条网状关联/);
-  assert.match(paneHtml, /Rust 引擎 ·/);
-  assert.match(paneHtml, /data-testid="assistant-memory-graph"/);
-  assert.match(paneHtml, /网状关联图/);
+  assert.match(paneHtml, /12 条记忆 · 16 关联/);
+  assert.match(paneHtml, /data-testid="memory-view-list"/);
+  assert.match(paneHtml, /data-testid="memory-view-graph"/);
+  assert.match(paneHtml, /data-testid="assistant-memory-list"/);
+  assert.match(paneHtml, /data-testid="assistant-memory-detail"/);
   assert.match(paneHtml, /data-testid="memory-salience-confidence"/);
-  assert.match(paneHtml, /显著度 \/ 活跃度/);
+  assert.match(paneHtml, /显著度/);
   assert.match(paneHtml, /可信度/);
-  assert.match(paneHtml, /独立证据/);
-  assert.match(paneHtml, /反复召回不会虚高可信度/);
   assert.match(paneHtml, /关联记忆/);
   assert.match(paneHtml, /添加关联/);
+  // Anti-clutter guardrail: no noisy debug telemetry pill or raw float debug wall in list mode
+  assert.doesNotMatch(paneHtml, /amm-engine-pill/, "must not render noisy green telemetry badge in primary header");
+  assert.doesNotMatch(paneHtml, /桌面端与移动端实时共享同一张云端记忆网/, "must not render redundant marketing banner");
+
+  // Graph mode renders opaque pill nodes above edge layer (zero giant hollow circles crossing labels)
+  const graphHtml = renderToStaticMarkup(
+    createElement(ToastProvider, null, createElement(AssistantMemoryPane, { initialView: "graph" })),
+  );
+  assert.match(graphHtml, /data-testid="assistant-memory-graph"/);
+  assert.match(graphHtml, /amm-graph-pill-bg/);
+  assert.doesNotMatch(graphHtml, /amm-graph-node-circle/);
 
   // Also ensure 4th tab "记忆" is wired in AssistantSettings
   const settingsHtml = renderToStaticMarkup(
