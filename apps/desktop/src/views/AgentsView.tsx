@@ -1212,6 +1212,8 @@ export const AgentDetailPanel = memo(function AgentDetailPanel({
     workingStartRef.current = null;
   }
   const streamLiveRef = useRef(false);
+  const lastStreamEventAtRef = useRef(0);
+  const chatPointerDownRef = useRef(false);
   const hostClockOffsetMsRef = useRef<number | undefined>(undefined);
   const hadOpenRef = useRef(false);
   const hasSubsRef = useRef(false);
@@ -1804,6 +1806,7 @@ export const AgentDetailPanel = memo(function AgentDetailPanel({
       { agent: agent.key },
       (ev) => {
         if (!alive || !ev) return;
+        lastStreamEventAtRef.current = Date.now();
         trackHostClockSample(ev);
         if (ev.kind === "session_cleared") {
           performCleanSessionReset({
@@ -1923,7 +1926,14 @@ export const AgentDetailPanel = memo(function AgentDetailPanel({
           })
           .catch(() => {});
       }
-      if (streamLiveRef.current || !agent.sessionKey) return;
+      const CHAT_WORKING_STREAM_STALL_POLL_MS = 6_000;
+      const workingStreamStalled =
+        agent.status === "working" &&
+        Date.now() - lastStreamEventAtRef.current >= CHAT_WORKING_STREAM_STALL_POLL_MS;
+      if ((streamLiveRef.current && !workingStreamStalled) || !agent.sessionKey) return;
+      if (workingStreamStalled) {
+        lastStreamEventAtRef.current = Date.now();
+      }
       const pollEpoch = sessionEpochRef.current;
       void rpcCall(agent.deviceId, "session.events", { agent: agent.key, limit: 80 })
         .then((res) => {
@@ -1947,7 +1957,7 @@ export const AgentDetailPanel = memo(function AgentDetailPanel({
       alive = false;
       window.clearInterval(pollTimer);
     };
-  }, [agent.deviceId, agent.key, agent.sessionKey, applySessionEventsResponse, sessionStreamPaused, visible]);
+  }, [agent.deviceId, agent.key, agent.sessionKey, agent.status, applySessionEventsResponse, sessionStreamPaused, visible]);
 
   // Sync ChatUI when `/clear` or `/new` runs from Terminal or Mobile and hostd bumps `agent.sessionClearedAt`.
   useEffect(() => {
@@ -3074,7 +3084,23 @@ export const AgentDetailPanel = memo(function AgentDetailPanel({
   const smoothScrollUntilRef = useRef(0);
   const userWheelUpUntilRef = useRef(0);
 
+  useEffect(() => {
+    if (typeof window === "undefined") return;
+    const releasePointer = () => {
+      chatPointerDownRef.current = false;
+    };
+    window.addEventListener("pointerup", releasePointer, true);
+    window.addEventListener("pointercancel", releasePointer, true);
+    window.addEventListener("blur", releasePointer);
+    return () => {
+      window.removeEventListener("pointerup", releasePointer, true);
+      window.removeEventListener("pointercancel", releasePointer, true);
+      window.removeEventListener("blur", releasePointer);
+    };
+  }, []);
+
   const hasChatSelectionInside = useCallback((el: HTMLElement): boolean => {
+    if (chatPointerDownRef.current) return true;
     if (typeof window === "undefined") return false;
     const sel = window.getSelection();
     if (!sel || sel.isCollapsed) return false;
@@ -5634,8 +5660,12 @@ export const AgentDetailPanel = memo(function AgentDetailPanel({
           ref={chatScrollRef}
           className="chat-scroll agent-chat"
           onScroll={onChatScroll}
+          onPointerDown={() => {
+            chatPointerDownRef.current = true;
+          }}
           onPointerMove={(e) => {
             if (e.buttons) {
+              chatPointerDownRef.current = true;
               historyInputRef.current = true;
               peerExpandAnchorRef.current = null;
             }

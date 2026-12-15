@@ -636,20 +636,22 @@ export function PortalRemoteStage({
 
   const clientToNormalized = (clientX: number, clientY: number) => {
     const el = stageRef.current;
-    if (!el) return { nx: 0.5, ny: 0.5, guestX: imgW / 2, guestY: imgH / 2, inside: true };
+    const contentW = liveDimsRef.current.w || imgW;
+    const contentH = liveDimsRef.current.h || imgH;
+    if (!el) return { nx: 0.5, ny: 0.5, guestX: contentW / 2, guestY: contentH / 2, inside: true };
     const r = el.getBoundingClientRect();
     const mapped = stagePointToGuestPoint(clientX - r.left, clientY - r.top, {
       stageWidth: r.width,
       stageHeight: r.height,
-      contentWidth: imgW,
-      contentHeight: imgH,
+      contentWidth: contentW,
+      contentHeight: contentH,
       zoom,
       panX: pan.x,
       panY: pan.y,
     });
     return {
-      nx: Math.min(1, Math.max(0, mapped.x / Math.max(1, imgW))),
-      ny: Math.min(1, Math.max(0, mapped.y / Math.max(1, imgH))),
+      nx: Math.min(1, Math.max(0, mapped.x / Math.max(1, contentW))),
+      ny: Math.min(1, Math.max(0, mapped.y / Math.max(1, contentH))),
       guestX: mapped.x,
       guestY: mapped.y,
       inside: mapped.inside,
@@ -657,11 +659,13 @@ export function PortalRemoteStage({
   };
 
   // Screen overlay coordinate corresponding to remote `(nx, ny)` so cursor stays crisp at any zoom (including < 100%) / pan.
+  const activeContentW = liveDimsRef.current.w || imgW;
+  const activeContentH = liveDimsRef.current.h || imgH;
   const stageFrameRect = computePortalFrameRect({
     stageWidth: stageSize.width,
     stageHeight: stageSize.height,
-    contentWidth: imgW,
-    contentHeight: imgH,
+    contentWidth: activeContentW,
+    contentHeight: activeContentH,
     zoom,
     panX: pan.x,
     panY: pan.y,

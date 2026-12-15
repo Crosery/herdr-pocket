@@ -917,6 +917,8 @@ export class Host {
   /** How often a conversation stream reads the page: without Uniflo's push, and as recovery beside it. */
   sessionPollMs = 250;
   sessionPollLiveMs = 20_000;
+  /** Faster safety-net catch-up interval while an agent is actively working under live SSE. */
+  sessionPollWorkingLiveMs = 3_000;
   private sourceTimer: NodeJS.Timeout | null = null;
   private findingSources = false;
   private sourcesLogged = false;
@@ -3759,9 +3761,14 @@ export class Host {
       let again = false;
       let failing = false;
       let initialLoaded = false;
+      let lastLivePushAt = 0;
       let pendingReplaceReason: "rotate" | null = null;
       const pendingRotateLive: ConvEvent[] = [];
-      const tick = async () => {
+      const isStreamAgentWorking = () => {
+        const cur = this.agents.find((x) => x.key === a.key) ?? this.selfByKey.get(a.key);
+        return cur?.status === "working";
+      };
+      const tick = async (opts?: { bypassCache?: boolean }) => {
         if (stopped || !activeSessionKey) return;
         if (busy) {
           again = true;
@@ -3773,7 +3780,7 @@ export class Host {
         try {
           // The viewer loads the initial 200-event page itself; steady-state stream polling only
           // needs a 40-event tail, while a full session rotation fetches a full 200-event page.
-          const r = await this.uniflo.events(curKey, pendingReplaceReason ? 200 : 40);
+          const r = await this.uniflo.events(curKey, pendingReplaceReason ? 200 : 40, undefined, opts);
           if (stopped || activeSessionKey !== curKey) return;
           if (failing) {
             failing = false;
@@ -3897,6 +3904,7 @@ export class Host {
         offLive = this.uniflo.onEvents(key, (e) => {
           if (stopped || activeSessionKey !== key) return;
           if (e) {
+            lastLivePushAt = Date.now();
             if (pendingReplaceReason) {
               const existingIdx = pendingRotateLive.findIndex((item) => item.id === e.id && item.session === e.session);
               if (existingIdx >= 0) {
@@ -3940,12 +3948,25 @@ export class Host {
         void tick();
       };
       let timer: NodeJS.Timeout | undefined;
+      const WORKING_SSE_SILENCE_BYPASS_MS = 2_000;
+      const DEFAULT_LIVE_POLL_CEILING_MS = 20_000;
+      const nextPollDelayMs = () => {
+        if (!this.uniflo.live) return this.sessionPollMs;
+        if (isStreamAgentWorking() && this.sessionPollLiveMs <= DEFAULT_LIVE_POLL_CEILING_MS) {
+          return Math.min(this.sessionPollLiveMs, this.sessionPollWorkingLiveMs);
+        }
+        return this.sessionPollLiveMs;
+      };
       const poll = () => {
         timer = setTimeout(() => {
-          void tick().finally(() => {
+          const bypassCache =
+            this.uniflo.live &&
+            isStreamAgentWorking() &&
+            Date.now() - lastLivePushAt >= WORKING_SSE_SILENCE_BYPASS_MS;
+          void tick(bypassCache ? { bypassCache: true } : undefined).finally(() => {
             if (!stopped) poll();
           });
-        }, this.uniflo.live ? this.sessionPollLiveMs : this.sessionPollMs);
+        }, nextPollDelayMs());
         timer.unref?.();
       };
       void tick();

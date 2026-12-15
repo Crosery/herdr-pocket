@@ -4063,9 +4063,11 @@ export class UnifloAdapter {
     sessionKey: string,
     limit = 80,
     before?: string,
+    opts?: { bypassCache?: boolean },
   ): Promise<{ events: ConvEvent[]; more: boolean; nextBefore: string | null }> {
     const clampedLimit = Math.min(Math.max(limit, 1), 300);
     const cacheable = !before;
+    const bypassCache = Boolean(opts?.bypassCache);
     const cacheKey = `${sessionKey}\0${clampedLimit}${before ? "\0" + before : ""}`;
     // When live SSE (`/v1/stream`) is connected, `invalidateSessionEventsCache` clears entries immediately
     // on every new event, so a longer hot-read TTL is safe and eliminates redundant Uniflo + disk hydrations
@@ -4073,7 +4075,7 @@ export class UnifloAdapter {
     const EVENTS_CACHE_TTL_LIVE_MS = 15_000;
     const EVENTS_CACHE_TTL_POLL_MS = 2_000;
     const cacheTtlMs = this.live ? EVENTS_CACHE_TTL_LIVE_MS : EVENTS_CACHE_TTL_POLL_MS;
-    if (cacheable) {
+    if (cacheable && !bypassCache) {
       const now = Date.now();
       const cached = this.eventsCache.get(cacheKey);
       if (cached && now - cached.at < cacheTtlMs) {
