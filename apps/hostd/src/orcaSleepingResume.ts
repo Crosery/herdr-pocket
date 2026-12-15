@@ -141,7 +141,7 @@ interface Entry<H> {
   row: SessionRow;
   history?: SleepingMessage[];
   handle?: H;
-  flight?: { result: Promise<WakeResult<H>>; cancel: () => void };
+  flight?: { result: Promise<WakeResult<H>>; cancel: () => void; adopt: (handle: H) => void };
 }
 
 function failure(reason: keyof typeof hints) {
@@ -209,9 +209,11 @@ export class SleepingSessionRegistry<H = string> {
   markRunning(ref: SleepingSessionRef, handle: H): boolean {
     const entry = this.entry(ref);
     if (!entry || this.disposed) return false;
-    entry.handle = handle;
-    entry.row.state = "running";
-    entry.flight?.cancel();
+    if (entry.flight) entry.flight.adopt(handle);
+    else {
+      entry.handle = handle;
+      entry.row.state = "running";
+    }
     return true;
   }
 
@@ -272,7 +274,14 @@ export class SleepingSessionRegistry<H = string> {
       resolve(outcome);
     };
     const timer = setTimeout(() => finish(failure("timeout")), this.deps.wakeTimeoutMs ?? DEFAULT_WAKE_TIMEOUT_MS);
-    entry.flight = { result, cancel: () => finish(failure("superseded")) };
+    entry.flight = {
+      result,
+      cancel: () => finish(failure("superseded")),
+      adopt: (handle) => {
+        finish({ ok: true, handle, reused: true });
+        controller.abort();
+      },
+    };
     void Promise.resolve().then(() => {
       controller.signal.throwIfAborted();
       return this.deps.wake(plan.recipe, controller.signal);
