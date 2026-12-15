@@ -95,7 +95,10 @@ import { waitingForAgent } from "./agentPty.ts";
 import { ChunkedPutManager, FILES_DIR, HC_PUT_MAX_BYTES, checkFiles, isHcPutSizeLimitError, putLocal, putThrough, type CheckedFile } from "./put.ts";
 import { LogBuffer, clipChars, levelOf } from "./logbuf.ts";
 import { startHostTelemetry } from "./sysTelemetry.ts";
-import { CONFIG_DIR, type HostConfig } from "./config.ts";
+import {
+  CONFIG_DIR, isRestoreSettingsPatch, restoreSettings, syncRestoreSettings,
+  type HostConfig, type RestoreSettingsPatch, type RestoreSettingsState,
+} from "./config.ts";
 import { defaultHcBin } from "./platform.ts";
 import { FilesError, deleteFileEntry, listFiles, listFolders, readFileSlice, resolveInside, writeFileContent } from "./files.ts";
 import { getGitDiff, getGitLog, getGitStatus, gitCheckout, gitCommit, gitDiscard, gitPull, gitPush, gitStage, gitUnstage } from "./git.ts";
@@ -213,6 +216,7 @@ const MUTATING = new Set([
   "sessions.resume",
   "restore.resume",
   "restore.dismiss",
+  "restore.settings.set",
   "subagent.send",
   "session.rewind",
   "git.stage",
@@ -430,6 +434,10 @@ function callSummary(params: unknown, result?: unknown): Record<string, unknown>
 }
 
 type Handler<M extends RpcMethod> = (params: RpcMethods[M]["params"], from: string) => Promise<RpcMethods[M]["result"]>;
+type RestoreSettingsHandlers = {
+  "restore.settings.get": () => Promise<RestoreSettingsState>;
+  "restore.settings.set": (params: RestoreSettingsPatch) => Promise<RestoreSettingsState>;
+};
 
 class RpcFailure extends Error {
   code: RpcError["code"];
@@ -454,6 +462,8 @@ function pickNewerSemver(...candidates: Array<string | undefined>): string | und
 
 export interface HostOptions {
   config: HostConfig;
+  /** The pairing file backing this host, when embedded with a separate configuration. */
+  configPath?: string;
   /** Device ids allowed to drive this computer. Empty = every paired device. */
   allow?: string[];
   readOnly?: boolean;
@@ -1115,15 +1125,9 @@ export class Host {
       statePath: opts.restoreStatePath,
       deviceId: () => this.deviceId,
       writable: () => !this.opts.readOnly,
-      autoResumeEnabled: () =>
-        !this.opts.readOnly &&
-        this.opts.config.autoResume !== false &&
-        process.env.HERDR_POCKET_AUTO_RESUME !== "0",
-      autoResumeMode: () => {
-        const envMode = process.env.HERDR_POCKET_AUTO_RESUME_MODE?.trim();
-        if (envMode === "working_only" || envMode === "working_first") return envMode;
-        return this.opts.config.autoResumeMode === "working_only" ? "working_only" : "working_first";
-      },
+      autoResumeEnabled: () => this.restorePolicy().autoResume,
+      autoResumeMode: () => this.restorePolicy().autoResumeMode,
+      autoContinueEnabled: () => this.restorePolicy().autoContinueOnRestart,
       maxResumesPerBoot: (() => {
         const raw = Number(process.env.HERDR_POCKET_MAX_RESUMES_PER_BOOT);
         return Number.isFinite(raw) && raw >= 1 ? Math.floor(raw) : HOST_DEFAULT_MAX_RESUMES_PER_BOOT;
@@ -1136,15 +1140,24 @@ export class Host {
       listAllTerminals: () => this.hc.listAll(),
       setKeep: (addr, enabled) => this.hc.setKeep(addr, enabled),
       sendToTerminal: (addr, cmd) => this.hc.sendShell(addr, cmd),
+      sendContinuePrompt: (addr, text, harness, { target, checkTarget, verifyForeground }) =>
+        this.hc.send(addr, text, true, { harness, checkTarget, verifyForeground }, target),
       closeTerminal: (addr) => this.hc.kill(addr).catch(() => undefined),
-      snapshotTerminalTail: (addr, lines = 6) => this.hc.snapshotText(addr, lines),
-      respawnTerminal: (o) =>
-        this.newTerminal(
+      // A visible-only editor probe needs the rendered attributes to distinguish hints from drafts.
+      snapshotTerminalTail: async (addr, lines = 6) => lines === 0
+        ? (await this.hc.snapshotWithMeta(addr, lines))?.ansi ?? ""
+        : this.hc.snapshotText(addr, lines),
+      respawnTerminal: async (o) => {
+        const receipt: { terminal?: HcTerminal } = {};
+        const spawned = await this.newTerminal(
           () => this.app.open({ space: o.space, folder: o.folder, argv: o.argv }),
           o.argv,
           o.folder,
           { space: o.space, spaceName: o.spaceName, tabName: o.tabName },
-        ),
+          receipt,
+        );
+        return { ...spawned, receipt: receipt.terminal };
+      },
       rootSessionKey: (key) => (this.sources.includes("uniflo") ? this.uniflo.rootSessionKey(key) : key),
       unifloReady: () => this.sources.includes("uniflo"),
       ensureUnifloReady: async () => {
@@ -1161,6 +1174,8 @@ export class Host {
       },
       listRecentUnifloSessions: (limit) =>
         this.sources.includes("uniflo") ? this.uniflo.list(undefined, limit).catch(() => []) : Promise.resolve([]),
+      readSessionTailEvents: async (key, limit) =>
+        this.sources.includes("uniflo") ? (await this.uniflo.events(key, limit, undefined, { bypassCache: true })).events : [],
       queryUnifloSessions: (q, limit) =>
         this.sources.includes("uniflo") ? this.uniflo.list(q, limit).catch(() => []) : Promise.resolve([]),
       unifloResume: (key) =>
@@ -5165,7 +5180,11 @@ export class Host {
     return (await this.launchers).map((l) => l.id);
   }
 
-  private handlers: { [M in RpcMethod]: Handler<M> } = {
+  private restorePolicy(): RestoreSettingsState {
+    return restoreSettings(this.opts.config, this.opts.readOnly);
+  }
+
+  private handlers: { [M in RpcMethod]: Handler<M> } & RestoreSettingsHandlers = {
     "agents.list": async (p) => {
       this.agents = this.collect();
       return { agents: p.includeShells === false ? this.agents.filter((a) => !a.isShell) : this.agents };
@@ -7422,10 +7441,36 @@ export class Host {
       const sessionKey = typeof p?.sessionKey === "string" && p.sessionKey.trim() ? p.sessionKey.trim() : "assistant:main";
       return { ok: this.acpRunner.cancel(sessionKey) };
     },
+    "restore.settings.get": async () => {
+      syncRestoreSettings(this.opts.config, this.opts.configPath);
+      return this.restorePolicy();
+    },
+    "restore.settings.set": async (p) => {
+      this.writable();
+      if (!isRestoreSettingsPatch(p)) throw new RpcFailure("bad_request", "恢复设置无效");
+      const current = this.restorePolicy();
+      const changes = { ...p };
+      for (const [key, locked] of [
+        ["autoResume", current.autoResumeLocked],
+        ["autoResumeMode", current.autoResumeModeLocked],
+        ["autoContinueOnRestart", current.autoContinueLocked],
+      ] as const) {
+        if (!locked || changes[key] === undefined) continue;
+        if (changes[key] !== current[key]) throw new RpcFailure("forbidden", "此恢复选项已由主机环境锁定");
+        delete changes[key];
+      }
+      try {
+        syncRestoreSettings(this.opts.config, this.opts.configPath, changes);
+      } catch {
+        throw new RpcFailure("internal", "无法保存恢复设置，请检查主机配对与配置文件");
+      }
+      return this.restorePolicy();
+    },
     "restore.list": async (p) => {
       if (!this.sources.includes("hc")) {
+        const { autoResume, autoResumeMode, autoContinueOnRestart } = this.restorePolicy();
         return {
-          autoResume: !this.opts.readOnly && this.opts.config.autoResume !== false,
+          autoResume, autoResumeMode, autoContinueOnRestart,
           autoResuming: false,
           autoResumedCount: 0,
           unifloReady: this.sources.includes("uniflo"),
@@ -7433,7 +7478,7 @@ export class Host {
           items: [],
         };
       }
-      return this.sessionRestorer.listRestorable({
+      const result = await this.sessionRestorer.listRestorable({
         includeUnifloRecent: p?.includeUnifloRecent !== false,
         includeLive: p?.includeLive === true,
         ...(typeof p?.query === "string" ? { query: p.query.slice(0, 200) } : {}),
@@ -7442,6 +7487,8 @@ export class Host {
         ...(typeof p?.maxAgeHours === "number" && Number.isFinite(p.maxAgeHours) ? { maxAgeHours: p.maxAgeHours } : {}),
         limit: p?.limit,
       });
+      const { autoResume, autoResumeMode, autoContinueOnRestart } = this.restorePolicy();
+      return { ...result, autoResume, autoResumeMode, autoContinueOnRestart };
     },
     "restore.resume": async (p) => {
       this.writable();
