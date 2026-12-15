@@ -165,13 +165,22 @@ export function attachWindowBlurAttribute(
   const onBlur = () => {
     apply(true);
   };
+  // Recover from lost WKWebView focus events (e.g. after closing a native menu, popover, or child WebView)
+  // the moment the user clicks or types back inside the visible window.
+  const onInteract = () => {
+    if (!doc.hidden) apply(false);
+  };
   sync();
   win.addEventListener("focus", onFocus);
   win.addEventListener("blur", onBlur);
+  win.addEventListener("pointerdown", onInteract, { passive: true, capture: true });
+  win.addEventListener("keydown", onInteract, { passive: true, capture: true });
   doc.addEventListener("visibilitychange", sync);
   return () => {
     win.removeEventListener("focus", onFocus);
     win.removeEventListener("blur", onBlur);
+    win.removeEventListener("pointerdown", onInteract, { capture: true });
+    win.removeEventListener("keydown", onInteract, { capture: true });
     doc.removeEventListener("visibilitychange", sync);
   };
 }
@@ -266,11 +275,22 @@ export function attachUserIdleAttribute(
   };
 }
 
-/** `resources.lowPower`: "on" always, "auto" on battery or in the system's low power mode. */
+/**
+ * `resources.lowPower`: "on" always; "auto" activates calm mode only when the OS explicitly
+ * enters System Low Power Mode (never merely because a laptop is running on normal battery,
+ * which otherwise froze all live status indicators and dynamic companion avatars).
+ */
+export function computeLowPowerActive(
+  mode: "auto" | "on" | "off" | string,
+  power: Pick<{ onBattery: boolean; systemLowPower: boolean }, "onBattery" | "systemLowPower">,
+): boolean {
+  return mode === "on" || (mode === "auto" && Boolean(power.systemLowPower));
+}
+
 export function useLowPower(): boolean {
   const mode = clientConfigStore.use((s) => s.config.resources.lowPower);
   const power = powerStore.use((s) => s);
-  return mode === "on" || (mode === "auto" && (power.onBattery || power.systemLowPower));
+  return computeLowPowerActive(mode, power);
 }
 
 export function useEnergyAttributes(): void {

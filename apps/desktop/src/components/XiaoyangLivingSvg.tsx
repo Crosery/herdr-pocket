@@ -8,13 +8,14 @@ import {
   type XiaoyangFramePose,
 } from "../lib/xiaoyangMotionEngine";
 
+// Pause dynamic companion motion ONLY when the window is genuinely hidden/minimized,
+// explicit low-power/calm mode is active, or OS prefers-reduced-motion is enabled.
+// Never freeze visible avatars merely because the user read the screen for 45s (`data-user-idle`)
+// or clicked an adjacent window while keeping Herdr Pocket visible (`data-blurred` / `data-window-idle`).
 const PAUSE_ROOT_ATTRS = [
   "data-idle",
   "data-calm",
-  "data-blurred",
-  "data-user-idle",
   "data-window-hidden",
-  "data-window-idle",
 ] as const;
 
 export function isMotionPausedInEnvironment(reducedMotion: boolean): boolean {
@@ -22,7 +23,6 @@ export function isMotionPausedInEnvironment(reducedMotion: boolean): boolean {
   if (typeof document === "undefined") return true;
   if (document.visibilityState !== "visible") return true;
   const root = document.documentElement;
-  if (root.dataset.appFocused === "false") return true;
   for (const attr of PAUSE_ROOT_ATTRS) {
     const val = root.getAttribute(attr);
     if (val !== null && val !== "0" && val !== "false") return true;
@@ -32,9 +32,8 @@ export function isMotionPausedInEnvironment(reducedMotion: boolean): boolean {
 
 /**
  * React hook mirroring XiaoyangLivingSvg's exact pause conditions (prefers-reduced-motion,
- * hidden tab, window blur / data-app-focused="false", and 45s idle attributes) so animated
- * image sources (like multi-frame WebPs) swap to a static frame when inactive and resume
- * immediately when active again.
+ * genuinely hidden/minimized window, or explicit low-power `data-calm`) so animated avatars
+ * stay smoothly alive while visible on screen and suspend cleanly when hidden or in low-power mode.
  */
 export function useEnvironmentMotionPaused(reducedMotion: boolean): boolean {
   const [paused, setPaused] = useState<boolean>(() =>
@@ -46,17 +45,8 @@ export function useEnvironmentMotionPaused(reducedMotion: boolean): boolean {
       setPaused(reducedMotion);
       return;
     }
-    let eventBlurred = false;
     const sync = () => {
-      setPaused(eventBlurred || isMotionPausedInEnvironment(reducedMotion));
-    };
-    const onBlur = () => {
-      eventBlurred = true;
-      sync();
-    };
-    const onFocus = () => {
-      eventBlurred = false;
-      sync();
+      setPaused(isMotionPausedInEnvironment(reducedMotion));
     };
     sync();
     const obs =
@@ -65,16 +55,16 @@ export function useEnvironmentMotionPaused(reducedMotion: boolean): boolean {
         : null;
     obs?.observe(document.documentElement, {
       attributes: true,
-      attributeFilter: ["data-app-focused", ...PAUSE_ROOT_ATTRS],
+      attributeFilter: [...PAUSE_ROOT_ATTRS],
     });
     document.addEventListener("visibilitychange", sync);
-    window.addEventListener("focus", onFocus);
-    window.addEventListener("blur", onBlur);
+    window.addEventListener("focus", sync);
+    window.addEventListener("pointerdown", sync, { passive: true, capture: true });
     return () => {
       obs?.disconnect();
       document.removeEventListener("visibilitychange", sync);
-      window.removeEventListener("focus", onFocus);
-      window.removeEventListener("blur", onBlur);
+      window.removeEventListener("focus", sync);
+      window.removeEventListener("pointerdown", sync, { capture: true });
     };
   }, [reducedMotion]);
 
@@ -222,11 +212,11 @@ export const XiaoyangLivingSvg = memo(function XiaoyangLivingSvg({
         : null;
     obs?.observe(document.documentElement, {
       attributes: true,
-      attributeFilter: ["data-app-focused", ...PAUSE_ROOT_ATTRS],
+      attributeFilter: [...PAUSE_ROOT_ATTRS],
     });
     document.addEventListener("visibilitychange", syncRunState);
     window.addEventListener("focus", syncRunState);
-    window.addEventListener("blur", syncRunState);
+    window.addEventListener("pointerdown", syncRunState, { passive: true, capture: true });
 
     return () => {
       disposed = true;
@@ -234,7 +224,7 @@ export const XiaoyangLivingSvg = memo(function XiaoyangLivingSvg({
       obs?.disconnect();
       document.removeEventListener("visibilitychange", syncRunState);
       window.removeEventListener("focus", syncRunState);
-      window.removeEventListener("blur", syncRunState);
+      window.removeEventListener("pointerdown", syncRunState, { capture: true });
     };
   }, [animated, reducedMotion, mood]);
 

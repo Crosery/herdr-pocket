@@ -538,7 +538,21 @@
   :root:not([data-window-hidden="1"]):not([data-idle]):not([data-calm]) .si-root.si-work,
   :root:not([data-window-hidden="1"]):not([data-idle]):not([data-calm]) .si-root.si-work *,
   :root:not([data-window-hidden="1"]):not([data-idle]):not([data-calm]) .v3-status-working,
-  :root:not([data-window-hidden="1"]):not([data-idle]):not([data-calm]) .v3-status-working * {
+  :root:not([data-window-hidden="1"]):not([data-idle]):not([data-calm]) .v3-status-working *,
+  :root:not([data-window-hidden="1"]):not([data-idle]):not([data-calm]) .status-dot.breathe,
+  :root:not([data-window-hidden="1"]):not([data-idle]):not([data-calm]) .act-spin,
+  :root:not([data-window-hidden="1"]):not([data-idle]):not([data-calm]) .chat-typing-dots span,
+  :root:not([data-window-hidden="1"]):not([data-idle]):not([data-calm]) .t3-live-shine,
+  :root:not([data-window-hidden="1"]):not([data-idle]):not([data-calm]) .rt-todo-ic.spin,
+  :root:not([data-window-hidden="1"]):not([data-idle]):not([data-calm]) .rt-dot-live,
+  :root:not([data-window-hidden="1"]):not([data-idle]):not([data-calm]) .asst-dot-mascot-halo,
+  :root:not([data-window-hidden="1"]):not([data-idle]):not([data-calm]) .asst-bighead-orbit-ring,
+  :root:not([data-window-hidden="1"]):not([data-idle]):not([data-calm]) .asst-think-aura,
+  :root:not([data-window-hidden="1"]):not([data-idle]):not([data-calm]) .asst-think-ring,
+  :root:not([data-window-hidden="1"]):not([data-idle]):not([data-calm]) .asst-think-orbit,
+  :root:not([data-window-hidden="1"]):not([data-idle]):not([data-calm]) .asst-think-core,
+  :root:not([data-window-hidden="1"]):not([data-idle]):not([data-calm]) .xiaoyang-orb .ring-outer,
+  :root:not([data-window-hidden="1"]):not([data-idle]):not([data-calm]) .xiaoyang-orb img {
     animation-play-state: running !important;
   }
 }
