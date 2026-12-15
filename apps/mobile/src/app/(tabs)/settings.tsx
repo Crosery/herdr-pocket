@@ -1,5 +1,5 @@
 import { useEffect, useState } from "react";
-import { AppState, Image, Pressable, ScrollView, useWindowDimensions, View } from "react-native";
+import { AppState, Pressable, ScrollView, useWindowDimensions, View } from "react-native";
 import { Text } from "react-native-paper";
 import { router, type Href } from "expo-router";
 import { useSafeAreaInsets } from "react-native-safe-area-context";
@@ -12,7 +12,8 @@ import { PocketDialog, PocketProgress, PocketSheet, PocketSpinner } from "../../
 import { HostToolsSheet } from "../../components/HostToolsSheet";
 import { MobileQuotasModal, useMobileMultiHostQuotas } from "../../components/MobileQuotasModal";
 import { StatusIndicatorSkinPickerSheet, StatusIndicatorSkinPreviewStrip } from "../../components/StatusIndicatorGlyph";
-import { Mascot } from "../../components/Mascot";
+import { MobileLivingCompanion } from "../../components/MobileLivingCompanion";
+import { resolveAssistantDisplayName } from "../../lib/mobileCompanion";
 import { useLive, useSettings, type ThemeMode } from "../../lib/store";
 import { useMobileQuotaPrefs } from "../../lib/mobileQuotaPrefs";
 import { classifyMobileServerMode } from "../../lib/mobileUiHelpers";
@@ -42,8 +43,6 @@ const THEMES: { value: ThemeMode; label: string }[] = [
   { value: "light", label: "浅色" },
   { value: "dark", label: "深色" },
 ];
-const PORTRAIT = require("../../../assets/mascot/default.png");
-
 export default function SettingsScreen() {
   const p = usePalette();
   const insets = useSafeAreaInsets();
@@ -51,6 +50,8 @@ export default function SettingsScreen() {
   // changing one redraws its own card, not the whole page.
   const server = useSettings((x) => x.server);
   const deviceName = useSettings((x) => x.deviceName);
+  const assistantCustomName = useSettings((x) => x.assistantCustomName);
+  const assistantDisplayName = resolveAssistantDisplayName(assistantCustomName);
   const mobileUiV3 = useSettings((x) => x.mobileUiV3);
   const link = useLive((x) => x.link);
   const rtt = useLive((x) => x.rttMs);
@@ -118,7 +119,7 @@ export default function SettingsScreen() {
         scrollIndicatorInsets={{ bottom: mobileUiV3 ? v3Bar.scrollBottomPadding : 0 }}
         contentContainerStyle={{ paddingTop: insets.top + space.xl, paddingLeft: padLeft, paddingRight: padRight, paddingBottom: scrollBottomPad }}
       >
-        <PageTitle sub="让小羊更合你心意">设置</PageTitle>
+        <PageTitle sub={`让${assistantDisplayName}更合你心意`}>设置</PageTitle>
 
         {/* Crisp flat device & connection card (semantic mode, zero raw domain or heavy chrome). */}
         <Pressable
@@ -151,11 +152,12 @@ export default function SettingsScreen() {
               overflow: "hidden",
             }}
           >
-            {link === "online" || demo ? (
-              <Image source={PORTRAIT} style={{ width: 54, height: 54, borderRadius: 27 }} accessibilityLabel="小羊" />
-            ) : (
-              <Mascot mood="sleepy" size={44} />
-            )}
+            <MobileLivingCompanion
+              mood={link === "online" || demo ? "idle" : "sleepy"}
+              size={54}
+              pauseWhenIdle
+              accessibilityLabel={assistantDisplayName}
+            />
           </View>
           <View style={{ flex: 1, minWidth: 0, gap: 6 }}>
             <Text numberOfLines={1} style={{ fontFamily: fonts.bodyBold, fontSize: 17, lineHeight: 22, color: p.ink }}>

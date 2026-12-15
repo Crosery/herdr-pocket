@@ -439,10 +439,10 @@ export default function AssistantMemoriesScreen() {
         )}
       </ScrollView>
 
-      {/* Calm Minimal Swipe-Down Memory Detail Sheet */}
+      {/* Calm Minimal Swipe-Down Memory Detail Sheet (auto-yields native modal slot whenever editor/link/delete opens) */}
       <MemoryDetailSheet
         key={selectedNode?.id ?? "closed"}
-        node={selectedNode}
+        node={!editorMode && !linkSheetSource && !confirmDelete ? selectedNode : null}
         neighbors={selectedNeighbors}
         canGoBack={historyStack.length > 0}
         busy={busyAction}

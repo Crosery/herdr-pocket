@@ -1289,7 +1289,7 @@ function TaskDetailSheet({
   return (
     <>
       <PocketSheet
-        visible={visible}
+        visible={visible && !confirmDelete}
         onDismiss={onDismiss}
         title="任务详情"
         sub={`${TASK_SOURCE_LABELS[task.source] ?? "任务"} · ${taskStatusLabel(task.status)}`}

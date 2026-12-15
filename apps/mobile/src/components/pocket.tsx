@@ -27,6 +27,7 @@ import {
 import { Text } from "react-native-paper";
 import { useSafeAreaInsets } from "react-native-safe-area-context";
 import { MaterialCommunityIcons } from "@expo/vector-icons";
+import { sharedIosModalCoordinator } from "../lib/iosModalCoordinator";
 import { usePalette } from "../theme/theme";
 import { fonts, radius, space, type Palette } from "../theme/tokens";
 import { horizontalPad } from "../lib/layoutMetrics";
@@ -37,6 +38,53 @@ import {
   shouldDismissSheetSwipe,
 } from "../lib/sheetSwipe";
 import { useKeyboardState } from "../lib/useKeyboardState";
+
+const SHEET_DISMISS_FALLBACK_EXTRA_MS = 120;
+
+let nextIosModalSlotId = 1;
+
+/**
+ * Serializes native `<Modal>` presentation on iOS so two modals (`PocketSheet` + `PocketDialog`
+ * or sheet-to-sheet handoff) never overlap in UIKit's `RCTModalHostViewController` stack.
+ */
+function useSerializedModalVisible(visible: boolean): { modalVisible: boolean; onNativeDismiss: () => void } {
+  const isIos = Platform.OS === "ios";
+  const slotIdRef = useRef<number | null>(null);
+  if (slotIdRef.current === null) {
+    slotIdRef.current = nextIosModalSlotId++;
+  }
+  const [granted, setGranted] = useState<boolean>(() => !isIos && visible);
+
+  useEffect(() => {
+    if (!isIos) {
+      setGranted(visible);
+      return;
+    }
+    const id = slotIdRef.current!;
+    if (!visible) {
+      setGranted(false);
+      sharedIosModalCoordinator.release(id, false);
+      return;
+    }
+    let alive = true;
+    sharedIosModalCoordinator.request(id, () => {
+      if (alive) setGranted(true);
+      else sharedIosModalCoordinator.release(id, true);
+    });
+    return () => {
+      alive = false;
+      sharedIosModalCoordinator.release(id, false);
+    };
+  }, [isIos, visible]);
+
+  const onNativeDismiss = useCallback(() => {
+    if (isIos && slotIdRef.current !== null) {
+      sharedIosModalCoordinator.release(slotIdRef.current, true);
+    }
+  }, [isIos]);
+
+  return { modalVisible: visible && granted, onNativeDismiss };
+}
 import { CuteIcon } from "./icons";
 import { PocketKeyboardAvoidingView } from "./PocketKeyboardAvoidingView";
 import { IconTile } from "./ui";
@@ -335,8 +383,10 @@ export function PocketSheet({
   const translateY = useRef(new Animated.Value(dismissTravel)).current;
   const scrimOpacity = useRef(new Animated.Value(0)).current;
   const sheetHeightRef = useRef(SHEET_SWIPE_DEFAULT_HEIGHT_PX);
+  const { modalVisible, onNativeDismiss } = useSerializedModalVisible(visible);
   const scrollOffsetYRef = useRef(0);
   const closingRef = useRef(false);
+  const dismissGuardTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const onDismissRef = useRef(onDismiss);
   useLayoutEffect(() => {
     onDismissRef.current = onDismiss;
@@ -344,6 +394,8 @@ export function PocketSheet({
   }, [dismissTravel, onDismiss]);
 
   const animateOpen = useCallback(() => {
+    clearTimeout(dismissGuardTimerRef.current ?? undefined);
+    dismissGuardTimerRef.current = null;
     closingRef.current = false;
     scrollOffsetYRef.current = 0;
     translateY.stopAnimation();
@@ -367,8 +419,18 @@ export function PocketSheet({
   }, [scrimOpacity, translateY]);
 
   useEffect(() => {
-    if (visible) animateOpen();
-  }, [visible, animateOpen]);
+    if (modalVisible) {
+      animateOpen();
+      return () => {
+        clearTimeout(dismissGuardTimerRef.current ?? undefined);
+        dismissGuardTimerRef.current = null;
+        closingRef.current = false;
+      };
+    }
+    clearTimeout(dismissGuardTimerRef.current ?? undefined);
+    dismissGuardTimerRef.current = null;
+    closingRef.current = false;
+  }, [modalVisible, animateOpen]);
 
   const dismissSmoothly = useCallback(() => {
     if (closingRef.current) return;
@@ -377,9 +439,14 @@ export function PocketSheet({
     const finish = () => {
       if (settled) return;
       settled = true;
+      clearTimeout(dismissGuardTimerRef.current ?? undefined);
+      dismissGuardTimerRef.current = null;
       closingRef.current = false;
       onDismissRef.current();
     };
+    // Hard safety guard: if an iOS/Fabric animation callback is dropped or preempted,
+    // never leave an invisible fullscreen scrim trapping touches forever.
+    dismissGuardTimerRef.current = setTimeout(finish, SHEET_EXIT_MS + SHEET_DISMISS_FALLBACK_EXTRA_MS);
     const exitTo = Math.max(sheetHeightRef.current + 36, dismissTravelRef.current);
     translateY.stopAnimation();
     scrimOpacity.stopAnimation();
@@ -459,6 +526,7 @@ export function PocketSheet({
           }
         },
         onPanResponderTerminate: () => {
+          closingRef.current = false;
           springBack();
         },
       }),
@@ -472,10 +540,10 @@ export function PocketSheet({
     scrollOffsetYRef.current = Math.max(0, e.nativeEvent.contentOffset.y);
   }, []);
 
-  if (!visible) return null;
+  if (!modalVisible) return null;
 
   return (
-    <Modal visible transparent animationType="none" onRequestClose={dismissSmoothly} statusBarTranslucent navigationBarTranslucent>
+    <Modal visible transparent animationType="none" onDismiss={onNativeDismiss} onRequestClose={dismissSmoothly} statusBarTranslucent navigationBarTranslucent>
       <PocketKeyboardAvoidingView insideModal style={{ flex: 1, justifyContent: "flex-end" }}>
         <Animated.View
           style={{
@@ -588,11 +656,13 @@ export function PocketDialog({
   hero?: ReactNode;
 }) {
   const p = usePalette();
+  const { modalVisible, onNativeDismiss } = useSerializedModalVisible(visible);
   // Two short buttons sit side by side; longer labels or more buttons stack, main action on top.
   const stacked = actions.length > 2 || actions.some((a) => a.label.length > 6);
   const ordered = stacked ? [...actions].reverse() : actions;
+  if (!modalVisible) return null;
   return (
-    <Modal visible={visible} transparent animationType="fade" onRequestClose={onDismiss} statusBarTranslucent navigationBarTranslucent>
+    <Modal visible transparent animationType="fade" onDismiss={onNativeDismiss} onRequestClose={onDismiss} statusBarTranslucent navigationBarTranslucent>
       <View style={{ flex: 1, alignItems: "center", justifyContent: "center", padding: space.xl }}>
         <Pressable accessibilityLabel="关闭" onPress={onDismiss} style={{ position: "absolute", top: 0, left: 0, right: 0, bottom: 0, backgroundColor: p.scrim }} />
         <View
