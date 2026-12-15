@@ -2,6 +2,16 @@ import type {
   AssistantConfigChange,
   AssistantConfigView,
   AssistantItem,
+  AssistantMemoryCreateInput,
+  AssistantMemoryEdge,
+  AssistantMemoryEdgeInput,
+  AssistantMemoryListResponse,
+  AssistantMemoryMeshStats,
+  AssistantMemoryNode,
+  AssistantMemoryPatchInput,
+  AssistantMemorySearchHit,
+  AssistantMemorySearchResponse,
+  AssistantMemoryTier,
   AssistantPluginId,
   AssistantSettings,
   AssistantState,
@@ -56,6 +66,7 @@ export interface AssistantStoreState {
   model: string | null;
   reminders: Reminder[];
   settings: AssistantSettings;
+  memorySummary: NonNullable<AssistantState["memorySummary"]> | null;
   loaded: boolean;
   error: string | null;
   unread: number;
@@ -71,10 +82,43 @@ export const assistantStore = createStore<AssistantStoreState>({
   model: null,
   reminders: [],
   settings: normalizeAssistantSettings(),
+  memorySummary: null,
   loaded: false,
   error: null,
   unread: 0,
   resetSeq: 0,
+});
+
+export interface AssistantMemoryStoreState {
+  nodes: AssistantMemoryNode[];
+  edges: AssistantMemoryEdge[];
+  stats: AssistantMemoryMeshStats | null;
+  loaded: boolean;
+  loading: boolean;
+  error: string | null;
+  searching: boolean;
+  searchQuery: string;
+  searchHits: AssistantMemorySearchHit[];
+  searchEdges: AssistantMemoryEdge[];
+  activeRevision: number;
+}
+
+const INITIAL_ASSISTANT_MEMORY_STATE: AssistantMemoryStoreState = {
+  nodes: [],
+  edges: [],
+  stats: null,
+  loaded: false,
+  loading: false,
+  error: null,
+  searching: false,
+  searchQuery: "",
+  searchHits: [],
+  searchEdges: [],
+  activeRevision: 0,
+};
+
+export const assistantMemoryStore = createStore<AssistantMemoryStoreState>({
+  ...INITIAL_ASSISTANT_MEMORY_STATE,
 });
 
 export interface AssistantConfigState {
@@ -359,6 +403,7 @@ export function applyAssistantState(s: AssistantState, meta?: ApplyAssistantStat
       model: s.model ?? null,
       reminders: s.reminders,
       settings: normalizeAssistantSettings(s.settings),
+      memorySummary: s.memorySummary ?? prev.memorySummary,
       loaded: true,
       error: null,
     };
@@ -463,6 +508,23 @@ export function onAssistantFrame(f: ServerFrame): boolean {
     case "assistant_config":
       void loadAssistantConfig();
       return true;
+    case "assistant_memories": {
+      const nextRev = Number.isFinite(f.revision) ? f.revision : 0;
+      assistantMemoryStore.set((prev) => ({
+        ...prev,
+        activeRevision: Math.max(prev.activeRevision, nextRev),
+      }));
+      assistantStore.set((prev) => ({
+        ...prev,
+        memorySummary: prev.memorySummary
+          ? { ...prev.memorySummary, revision: Math.max(prev.memorySummary.revision, nextRev) }
+          : prev.memorySummary,
+      }));
+      if (memoryWatchRefCount > 0 || assistantMemoryStore.get().loaded) {
+        void refreshAssistantMemoriesAfterRemoteChange();
+      }
+      return true;
+    }
     default:
       return false;
   }
@@ -513,6 +575,7 @@ settingsStore.subscribe(() => {
       lastAssistantLoadServer = null;
     }
     resetAssistantThreadFences("server-switch");
+    resetAssistantMemoryStoreState();
   }
 });
 
@@ -945,4 +1008,311 @@ export async function saveAssistantWebSearch(patch: {
     };
   }
   return assistantApi<AssistantWebSearchView>("/v1/assistant/web-search", { body: patch });
+}
+
+// ---------------------------------------------------------------------------
+// Cloud Associative Memory Mesh store & REST client
+// ---------------------------------------------------------------------------
+
+let memoryWatchRefCount = 0;
+let memoryLoadSeq = 0;
+let memorySearchSeq = 0;
+
+function syncMemorySummaryFromStats(stats: AssistantMemoryMeshStats | null | undefined): void {
+  if (!stats) return;
+  assistantStore.set((prev) => ({
+    ...prev,
+    memorySummary: {
+      totalNodes: stats.totalNodes,
+      totalEdges: stats.totalEdges,
+      hotCount: stats.byTier?.hot ?? 0,
+      pinnedCount: stats.pinnedCount,
+      revision: Math.max(prev.memorySummary?.revision ?? 0, stats.revision),
+    },
+  }));
+}
+
+function resetAssistantMemoryStoreState(): void {
+  memoryLoadSeq += 1;
+  memorySearchSeq += 1;
+  assistantMemoryStore.set({ ...INITIAL_ASSISTANT_MEMORY_STATE });
+  assistantStore.set((prev) => (prev.memorySummary === null ? prev : { ...prev, memorySummary: null }));
+}
+
+export function acquireAssistantMemoryWatch(): () => void {
+  memoryWatchRefCount += 1;
+  let released = false;
+  return () => {
+    if (released) return;
+    released = true;
+    memoryWatchRefCount = Math.max(0, memoryWatchRefCount - 1);
+  };
+}
+
+async function refreshAssistantMemoriesAfterRemoteChange(): Promise<void> {
+  const activeQuery = assistantMemoryStore.get().searchQuery.trim();
+  await loadAssistantMemories({ silent: true });
+  if (activeQuery && assistantMemoryStore.get().searchQuery.trim() === activeQuery) {
+    await searchAssistantMemories(activeQuery);
+  }
+}
+
+export interface LoadAssistantMemoriesOptions {
+  q?: string;
+  tier?: AssistantMemoryTier;
+  category?: string;
+  limit?: number;
+  silent?: boolean;
+}
+
+export async function loadAssistantMemories(
+  opts: LoadAssistantMemoriesOptions = {},
+): Promise<AssistantMemoryListResponse | null> {
+  const server = settingsStore.get().server;
+  if (!server) return null;
+  const seq = ++memoryLoadSeq;
+  if (!opts.silent) {
+    assistantMemoryStore.set({ loading: true, error: null });
+  }
+  try {
+    if (isMockServer(server)) {
+      const res = mockApi.listAssistantMemories({
+        q: opts.q,
+        tier: opts.tier,
+        category: opts.category,
+        limit: opts.limit,
+      });
+      if (seq !== memoryLoadSeq || settingsStore.get().server !== server) return null;
+      assistantMemoryStore.set((prev) => ({
+        ...prev,
+        nodes: res.nodes,
+        edges: res.edges,
+        stats: res.stats,
+        activeRevision: Math.max(prev.activeRevision, res.stats.revision),
+        loaded: true,
+        loading: false,
+        error: null,
+      }));
+      syncMemorySummaryFromStats(res.stats);
+      return res;
+    }
+
+    const qs = new URLSearchParams();
+    if (opts.q?.trim()) qs.set("q", opts.q.trim());
+    if (opts.tier) qs.set("tier", opts.tier);
+    if (opts.category?.trim()) qs.set("category", opts.category.trim());
+    if (opts.limit && opts.limit > 0) qs.set("limit", String(opts.limit));
+    const suffix = qs.toString() ? `?${qs.toString()}` : "";
+    const res = await assistantApi<AssistantMemoryListResponse>(`/v1/assistant/memories${suffix}`);
+    if (seq !== memoryLoadSeq || settingsStore.get().server !== server) return null;
+    assistantMemoryStore.set((prev) => ({
+      ...prev,
+      nodes: Array.isArray(res.nodes) ? res.nodes : [],
+      edges: Array.isArray(res.edges) ? res.edges : [],
+      stats: res.stats ?? prev.stats,
+      activeRevision: Math.max(prev.activeRevision, res.stats?.revision ?? prev.activeRevision),
+      loaded: true,
+      loading: false,
+      error: null,
+    }));
+    syncMemorySummaryFromStats(res.stats);
+    return res;
+  } catch (err) {
+    if (seq !== memoryLoadSeq || settingsStore.get().server !== server) return null;
+    assistantMemoryStore.set({
+      loading: false,
+      loaded: true,
+      error: (err as Error).message || "加载记忆失败",
+    });
+    return null;
+  }
+}
+
+export function clearAssistantMemorySearch(): void {
+  memorySearchSeq += 1;
+  assistantMemoryStore.set({
+    searching: false,
+    searchQuery: "",
+    searchHits: [],
+    searchEdges: [],
+  });
+}
+
+export async function searchAssistantMemories(
+  query: string,
+  opts: { limit?: number; includeDormant?: boolean; includeDisputed?: boolean } = {},
+): Promise<AssistantMemorySearchResponse | null> {
+  const clean = query.trim();
+  if (!clean) {
+    clearAssistantMemorySearch();
+    return null;
+  }
+  const server = settingsStore.get().server;
+  if (!server) return null;
+  const seq = ++memorySearchSeq;
+  assistantMemoryStore.set({ searching: true, searchQuery: clean, error: null });
+  try {
+    const res = isMockServer(server)
+      ? mockApi.searchAssistantMemories({
+          query: clean,
+          limit: opts.limit,
+          includeDormant: opts.includeDormant,
+          includeDisputed: opts.includeDisputed,
+        })
+      : await assistantApi<AssistantMemorySearchResponse>("/v1/assistant/memories/search", {
+          body: {
+            query: clean,
+            ...(opts.limit ? { limit: opts.limit } : {}),
+            ...(opts.includeDormant !== undefined ? { includeDormant: opts.includeDormant } : {}),
+            ...(opts.includeDisputed !== undefined ? { includeDisputed: opts.includeDisputed } : {}),
+          },
+        });
+    if (seq !== memorySearchSeq || settingsStore.get().server !== server) return null;
+    assistantMemoryStore.set((prev) => ({
+      ...prev,
+      searching: false,
+      searchQuery: clean,
+      searchHits: Array.isArray(res.hits) ? res.hits : [],
+      searchEdges: Array.isArray(res.edges) ? res.edges : [],
+      stats: res.stats ?? prev.stats,
+      activeRevision: Math.max(prev.activeRevision, res.stats?.revision ?? prev.activeRevision),
+    }));
+    syncMemorySummaryFromStats(res.stats);
+    return res;
+  } catch (err) {
+    if (seq !== memorySearchSeq || settingsStore.get().server !== server) return null;
+    assistantMemoryStore.set({
+      searching: false,
+      error: (err as Error).message || "联想检索失败",
+    });
+    return null;
+  }
+}
+
+export async function createAssistantMemory(
+  input: AssistantMemoryCreateInput,
+): Promise<{ node: AssistantMemoryNode; edges: AssistantMemoryEdge[]; stats: AssistantMemoryMeshStats }> {
+  const server = settingsStore.get().server;
+  if (!server) throw new Error("还没连上服务器");
+  const res = isMockServer(server)
+    ? mockApi.createAssistantMemory(input)
+    : await assistantApi<{ node: AssistantMemoryNode; edges: AssistantMemoryEdge[]; stats: AssistantMemoryMeshStats }>(
+        "/v1/assistant/memories",
+        { body: input },
+      );
+  assistantMemoryStore.set((prev) => {
+    const existingEdgeIds = new Set(prev.edges.map((e) => e.id));
+    const addedEdges = (res.edges ?? []).filter((e) => !existingEdgeIds.has(e.id));
+    return {
+      ...prev,
+      nodes: [res.node, ...prev.nodes.filter((n) => n.id !== res.node.id)],
+      edges: [...prev.edges, ...addedEdges],
+      stats: res.stats ?? prev.stats,
+      activeRevision: Math.max(prev.activeRevision, res.stats?.revision ?? prev.activeRevision),
+      loaded: true,
+      error: null,
+    };
+  });
+  syncMemorySummaryFromStats(res.stats);
+  return res;
+}
+
+export async function updateAssistantMemory(
+  id: string,
+  patch: AssistantMemoryPatchInput,
+): Promise<{ node: AssistantMemoryNode; edges: AssistantMemoryEdge[]; stats: AssistantMemoryMeshStats }> {
+  const server = settingsStore.get().server;
+  if (!server) throw new Error("还没连上服务器");
+  const res = isMockServer(server)
+    ? mockApi.updateAssistantMemory(id, patch)
+    : await assistantApi<{ node: AssistantMemoryNode; edges: AssistantMemoryEdge[]; stats: AssistantMemoryMeshStats }>(
+        `/v1/assistant/memories/${encodeURIComponent(id)}`,
+        { method: "PATCH", body: patch },
+      );
+  assistantMemoryStore.set((prev) => {
+    const nextNodes = prev.nodes.some((n) => n.id === res.node.id)
+      ? prev.nodes.map((n) => (n.id === res.node.id ? res.node : n))
+      : [res.node, ...prev.nodes];
+    const nextHits = prev.searchHits.map((h) => (h.node.id === res.node.id ? { ...h, node: res.node } : h));
+    return {
+      ...prev,
+      nodes: nextNodes,
+      searchHits: nextHits,
+      stats: res.stats ?? prev.stats,
+      activeRevision: Math.max(prev.activeRevision, res.stats?.revision ?? prev.activeRevision),
+      error: null,
+    };
+  });
+  syncMemorySummaryFromStats(res.stats);
+  return res;
+}
+
+export async function deleteAssistantMemory(
+  id: string,
+): Promise<{ ok: true; removedId: string; stats: AssistantMemoryMeshStats }> {
+  const server = settingsStore.get().server;
+  if (!server) throw new Error("还没连上服务器");
+  const res = isMockServer(server)
+    ? mockApi.deleteAssistantMemory(id)
+    : await assistantApi<{ ok: true; removedId: string; stats: AssistantMemoryMeshStats }>(
+        `/v1/assistant/memories/${encodeURIComponent(id)}`,
+        { method: "DELETE" },
+      );
+  assistantMemoryStore.set((prev) => ({
+    ...prev,
+    nodes: prev.nodes.filter((n) => n.id !== id),
+    edges: prev.edges.filter((e) => e.sourceId !== id && e.targetId !== id),
+    searchHits: prev.searchHits.filter((h) => h.node.id !== id),
+    searchEdges: prev.searchEdges.filter((e) => e.sourceId !== id && e.targetId !== id),
+    stats: res.stats ?? prev.stats,
+    activeRevision: Math.max(prev.activeRevision, res.stats?.revision ?? prev.activeRevision),
+    error: null,
+  }));
+  syncMemorySummaryFromStats(res.stats);
+  return res;
+}
+
+export async function createAssistantMemoryEdge(
+  input: AssistantMemoryEdgeInput,
+): Promise<{ edge: AssistantMemoryEdge; stats: AssistantMemoryMeshStats }> {
+  const server = settingsStore.get().server;
+  if (!server) throw new Error("还没连上服务器");
+  const res = isMockServer(server)
+    ? mockApi.createAssistantMemoryEdge(input)
+    : await assistantApi<{ edge: AssistantMemoryEdge; stats: AssistantMemoryMeshStats }>(
+        "/v1/assistant/memories/edges",
+        { body: input },
+      );
+  assistantMemoryStore.set((prev) => ({
+    ...prev,
+    edges: [...prev.edges.filter((e) => e.id !== res.edge.id), res.edge],
+    stats: res.stats ?? prev.stats,
+    activeRevision: Math.max(prev.activeRevision, res.stats?.revision ?? prev.activeRevision),
+    error: null,
+  }));
+  syncMemorySummaryFromStats(res.stats);
+  return res;
+}
+
+export async function deleteAssistantMemoryEdge(
+  id: string,
+): Promise<{ ok: true; removedId: string; stats: AssistantMemoryMeshStats }> {
+  const server = settingsStore.get().server;
+  if (!server) throw new Error("还没连上服务器");
+  const res = isMockServer(server)
+    ? mockApi.deleteAssistantMemoryEdge(id)
+    : await assistantApi<{ ok: true; removedId: string; stats: AssistantMemoryMeshStats }>(
+        `/v1/assistant/memories/edges/${encodeURIComponent(id)}`,
+        { method: "DELETE" },
+      );
+  assistantMemoryStore.set((prev) => ({
+    ...prev,
+    edges: prev.edges.filter((e) => e.id !== id),
+    searchEdges: prev.searchEdges.filter((e) => e.id !== id),
+    stats: res.stats ?? prev.stats,
+    activeRevision: Math.max(prev.activeRevision, res.stats?.revision ?? prev.activeRevision),
+    error: null,
+  }));
+  syncMemorySummaryFromStats(res.stats);
+  return res;
 }
