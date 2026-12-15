@@ -4,13 +4,14 @@ import { Text } from "react-native-paper";
 import { router, type Href } from "expo-router";
 import { useSafeAreaInsets } from "react-native-safe-area-context";
 import { MaterialCommunityIcons } from "@expo/vector-icons";
-import { PROTOCOL_VERSION, isPrereleaseVersion, type PortalDisplayMode } from "@herdr-pocket/protocol";
+import { PROTOCOL_VERSION, isPrereleaseVersion, normalizeStatusIndicatorSkin, type PortalDisplayMode } from "@herdr-pocket/protocol";
 import { Card, PageBackground, PageTitle, SectionHeader } from "../../components/ui";
 import { Row, RowDivider as Divider, Toggle, type RowIcon as IconName } from "../../components/rows";
 import { ConfigSnackbar } from "../../components/configParts";
 import { PocketDialog, PocketProgress, PocketSheet, PocketSpinner } from "../../components/pocket";
 import { HostToolsSheet } from "../../components/HostToolsSheet";
 import { MobileQuotasModal, useMobileMultiHostQuotas } from "../../components/MobileQuotasModal";
+import { StatusIndicatorSkinPickerSheet, StatusIndicatorSkinPreviewStrip } from "../../components/StatusIndicatorGlyph";
 import { Mascot } from "../../components/Mascot";
 import { useLive, useSettings, type ThemeMode } from "../../lib/store";
 import { useMobileQuotaPrefs } from "../../lib/mobileQuotaPrefs";
@@ -208,6 +209,8 @@ export default function SettingsScreen() {
           </Row>
           <Divider />
           <ColorThemePickerRow />
+          <Divider />
+          <StatusIndicatorSkinPickerRow />
           <Divider />
           <DisplaySettingsEntryRow />
         </Card>
@@ -505,6 +508,23 @@ function ColorThemePickerRow() {
           })}
         </View>
       </PocketSheet>
+    </>
+  );
+}
+
+function StatusIndicatorSkinPickerRow() {
+  const [open, setOpen] = useState(false);
+  const activeSkin = normalizeStatusIndicatorSkin(useSettings((s) => s.statusIndicatorSkin));
+
+  return (
+    <>
+      <Row
+        icon="shape-outline"
+        title="状态样式"
+        right={<StatusIndicatorSkinPreviewStrip skin={activeSkin} compact size={15} />}
+        onPress={() => setOpen(true)}
+      />
+      <StatusIndicatorSkinPickerSheet visible={open} onDismiss={() => setOpen(false)} />
     </>
   );
 }

@@ -1,7 +1,17 @@
 import AsyncStorage from "@react-native-async-storage/async-storage";
 import { create } from "zustand";
 import { createJSONStorage, persist, type StateStorage } from "zustand/middleware";
-import type { Agent, ChatDisplayMode, Device, PortalDisplayMode, TutorialStatus, UpdateChannel } from "@herdr-pocket/protocol";
+import {
+  DEFAULT_STATUS_INDICATOR_SKIN,
+  normalizeStatusIndicatorSkin,
+  type Agent,
+  type ChatDisplayMode,
+  type Device,
+  type PortalDisplayMode,
+  type StatusIndicatorSkin,
+  type TutorialStatus,
+  type UpdateChannel,
+} from "@herdr-pocket/protocol";
 import { fitPersistenceBudget } from "./persistenceBudget.ts";
 import type { TermKeyLayout } from "./termkeys";
 
@@ -116,6 +126,8 @@ interface SettingsState {
   companionId: string;
   /** Optional user-customizable assistant display name (empty string defaults to `"小羊"`). */
   assistantCustomName: string;
+  /** Selected visual skin for live agent status indicators (default `"equalizer"`). */
+  statusIndicatorSkin: StatusIndicatorSkin;
   hydrated: boolean;
   set: (patch: Partial<Omit<SettingsState, "set" | "hydrated">>) => void;
   signOut: () => void;
@@ -159,8 +171,14 @@ export const useSettings = create<SettingsState>()(
       mobileUiV3: false,
       companionId: "xiaoyang",
       assistantCustomName: "",
+      statusIndicatorSkin: DEFAULT_STATUS_INDICATOR_SKIN,
       hydrated: false,
-      set: (patch) => set(patch),
+      set: (patch) =>
+        set(
+          "statusIndicatorSkin" in patch
+            ? { ...patch, statusIndicatorSkin: normalizeStatusIndicatorSkin(patch.statusIndicatorSkin) }
+            : patch,
+        ),
       signOut: () =>
         set((s) => ({
           server: null,
@@ -174,8 +192,11 @@ export const useSettings = create<SettingsState>()(
       name: "herdr-pocket.settings",
       storage: createJSONStorage(() => safeAsyncStorage),
       partialize: ({ hydrated: _h, set: _s, signOut: _o, ...rest }) => rest,
-      onRehydrateStorage: () => () => {
-        useSettings.setState({ hydrated: true });
+      onRehydrateStorage: () => (rehydrated) => {
+        useSettings.setState({
+          hydrated: true,
+          statusIndicatorSkin: normalizeStatusIndicatorSkin(rehydrated?.statusIndicatorSkin),
+        });
       },
     },
   ),
