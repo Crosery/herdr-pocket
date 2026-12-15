@@ -47,6 +47,10 @@ import {
   setAssistantCustomName,
 } from "./assistantAvatarStore";
 import { getActiveToken, restRequest } from "./relay";
+import {
+  addDaysToDateKey, computeTaskTriggerAt, createTaskCard, formatDateKey, syncTaskBoard, taskBoardStore,
+  type TaskCard,
+} from "./taskBoardStore";
 import { isMockServer, mockApi } from "./mock";
 
 export const DEFAULT_ASSISTANT_PLUGINS: Record<AssistantPluginId, boolean> = {
@@ -782,6 +786,15 @@ let inFlightAssistantLoad: InFlightAssistantLoad | null = null;
 let lastAssistantLoadAt = 0;
 let lastAssistantLoadServer: string | null = null;
 let lastObservedAssistantServer = settingsStore.get().server;
+let configDevice = settingsStore.get().deviceId;
+let pairingEpoch = 0;
+
+// A→B→A is a new pairing too. A delayed reply cannot update its settings or calendar.
+function capturePairing() {
+  const epoch = pairingEpoch;
+  const token = getActiveToken();
+  return () => epoch === pairingEpoch && token === getActiveToken();
+}
 
 function cancelInFlightAssistantLoad(): void {
   if (!inFlightAssistantLoad) return;
@@ -797,6 +810,11 @@ export function abortAssistantLoad(): void {
 
 settingsStore.subscribe(() => {
   const nextServer = settingsStore.get().server;
+  if (nextServer !== lastObservedAssistantServer || settingsStore.get().deviceId !== configDevice) {
+    configDevice = settingsStore.get().deviceId;
+    pairingEpoch++;
+    assistantConfigStore.set({ config: null, prompts: [], loaded: false, loading: false });
+  }
   if (nextServer !== lastObservedAssistantServer) {
     lastObservedAssistantServer = nextServer;
     if (inFlightAssistantLoad && inFlightAssistantLoad.server !== nextServer) {
@@ -1079,44 +1097,42 @@ export async function deleteAssistantReminder(id: string): Promise<void> {
   assistantStore.set((prev) => ({ ...prev, reminders: prev.reminders.filter((r) => r.id !== id) }));
 }
 
+function publishConfig(config: AssistantConfigView) {
+  const current = assistantConfigStore.get().config;
+  if (!current || current.rev < config.rev) assistantConfigStore.set({ config });
+}
+
 export async function loadAssistantConfig(): Promise<void> {
   const server = settingsStore.get().server;
   if (!server) return;
+  const current = capturePairing();
   assistantConfigStore.set({ loading: true });
   try {
     if (isMockServer(server)) {
-      assistantConfigStore.set({
-        config: mockApi.configView(),
-        prompts: mockApi.prompts(),
-        loaded: true,
-        loading: false,
-      });
+      assistantConfigStore.set({ config: mockApi.configView(), prompts: mockApi.prompts(), loaded: true, loading: false });
       return;
     }
     const [config, promptsRes] = await Promise.all([
       assistantApi<AssistantConfigView>("/v1/assistant/config"),
       assistantApi<{ prompts: PromptView[] }>("/v1/assistant/prompts").catch(() => ({ prompts: [] })),
     ]);
-    assistantConfigStore.set({
-      config,
-      prompts: promptsRes.prompts,
-      loaded: true,
-      loading: false,
-    });
+    if (!current()) return;
+    publishConfig(config);
+    assistantConfigStore.set({ prompts: promptsRes.prompts, loaded: true, loading: false });
   } catch {
-    assistantConfigStore.set({ loading: false });
+    if (current()) assistantConfigStore.set({ loading: false });
   }
 }
 
 export async function saveAssistantConfig(patch: AssistantConfigChange): Promise<AssistantConfigView> {
   const server = settingsStore.get().server;
-  if (server && isMockServer(server)) {
-    const view = mockApi.saveConfig(patch);
-    assistantConfigStore.set({ config: view });
-    return view;
-  }
-  const view = await assistantApi<AssistantConfigView>("/v1/assistant/config", { body: patch });
-  assistantConfigStore.set({ config: view });
+  const current = capturePairing();
+  const view = server && isMockServer(server)
+    ? mockApi.saveConfig(patch)
+    : await assistantApi<AssistantConfigView>("/v1/assistant/config", { body: patch });
+  if (!current()) throw new Error("连接已切换，请重新打开配置");
+  if (!Number.isInteger(view?.rev)) throw new Error("中继未确认保存，请检查连接");
+  publishConfig(view);
   return view;
 }
 
@@ -1124,29 +1140,15 @@ export async function fetchAcpHarnesses(
   deviceId?: string,
   refresh = false,
 ): Promise<{ deviceId: string | null; deviceName?: string; harnesses: AcpHarnessInfoView[]; error?: string }> {
-  const server = settingsStore.get().server;
-  if (server && isMockServer(server)) {
-    return {
-      deviceId: "demo-host",
-      deviceName: "Demo MacBook",
-      harnesses: [
-        { id: "omp", label: "OMP (Oh My Pi)", available: true, command: "omp", args: ["acp"], supportsModelSelect: true, supportsSessionResume: true, version: "demo" },
-        { id: "claude", label: "Claude Code", available: true, command: "claude", args: ["acp"], supportsModelSelect: true, supportsSessionResume: true, version: "demo" },
-        { id: "codex", label: "Codex CLI", available: true, command: "codex", args: ["acp"], supportsModelSelect: true, supportsSessionResume: true, version: "demo" },
-      ],
-    };
-  }
+  const empty = { deviceId: deviceId ?? null, harnesses: [] };
+  if (isMockServer(settingsStore.get().server)) return empty;
   const qs = new URLSearchParams();
   if (deviceId) qs.set("deviceId", deviceId);
   if (refresh) qs.set("refresh", "1");
-  const suffix = qs.toString() ? `?${qs.toString()}` : "";
-  return assistantApi<{ deviceId: string | null; deviceName?: string; harnesses: AcpHarnessInfoView[]; error?: string }>(
-    `/v1/assistant/acp/harnesses${suffix}`,
-    { timeoutMs: 20_000 },
-  ).catch(() => ({
-    deviceId: null,
-    harnesses: [],
-  }));
+  const result = await assistantApi<{ deviceId: string | null; deviceName?: string; harnesses: AcpHarnessInfoView[] }>(
+    `/v1/assistant/acp/harnesses${qs.size ? `?${qs}` : ""}`, { timeoutMs: 20_000 },
+  ).catch(() => null);
+  return Array.isArray(result?.harnesses) && result ? result : empty;
 }
 
 export async function fetchAcpModels(
@@ -1154,82 +1156,138 @@ export async function fetchAcpModels(
   deviceId?: string,
   refresh = false,
 ): Promise<{ deviceId: string | null; harness: string; models: AcpModelOptionView[]; error?: string }> {
-  const server = settingsStore.get().server;
-  if (server && isMockServer(server)) {
-    return {
-      deviceId: "demo-host",
-      harness,
-      models: [
-        { id: "claude-sonnet-4-6", label: "Claude Sonnet 4.6", isDefault: true },
-        { id: "gpt-6.3-astra", label: "GPT-6.3 Astra" },
-        { id: "gemini-3-pro", label: "Gemini 3 Pro" },
-      ],
-    };
-  }
+  const empty = { deviceId: deviceId ?? null, harness, models: [] };
+  if (isMockServer(settingsStore.get().server)) return empty;
   const qs = new URLSearchParams({ harness });
   if (deviceId) qs.set("deviceId", deviceId);
   if (refresh) qs.set("refresh", "1");
-  return assistantApi<{ deviceId: string | null; harness: string; models: AcpModelOptionView[]; error?: string }>(
-    `/v1/assistant/acp/models?${qs.toString()}`,
-    { timeoutMs: 25_000 },
-  ).catch(() => ({
-    deviceId: null,
-    harness,
-    models: [],
-  }));
-
+  const result = await assistantApi<{ deviceId: string | null; harness: string; models: AcpModelOptionView[] }>(
+    `/v1/assistant/acp/models?${qs}`, { timeoutMs: 25_000 },
+  ).catch(() => null);
+  return Array.isArray(result?.models) && result ? result : empty;
 }
 
 export async function fetchSideAssistantAudit(limit = 30): Promise<SideAssistantAuditEntry[]> {
-  const server = settingsStore.get().server;
-  if (server && isMockServer(server)) {
-    return [
-      {
-        id: "demo-audit-1",
-        ts: Date.now() - 120_000,
-        sourceKind: "agent_notice",
-        modelUsed: "gpt-6-luna-fast",
-        summary: "已提炼 1 条新记忆并划掉 1 条已完成日历项",
-        memoryOps: [{ op: "upsert", title: "发版默认走 Beta 预发布通道" }],
-        calendarOps: [{ op: "done", title: "完成 v0.3.31-beta 回归验证" }],
-        wokeMain: null,
-      },
-    ];
-  }
+  if (isMockServer(settingsStore.get().server)) return [];
   const res = await assistantApi<{ items?: SideAssistantAuditEntry[] }>(
     `/v1/assistant/side-audit?limit=${encodeURIComponent(String(limit))}`,
-  ).catch(() => ({ items: [] }));
-  return Array.isArray(res.items) ? res.items : [];
+  ).catch(() => null);
+  return Array.isArray(res?.items) ? res.items : [];
 }
 
-export async function applyAssistantOnboarding(payload: {
+// Match the relay's calendar markers. Presentation and fallback use the same schedule.
+export const PRESET_AUTOMATIONS = [
+  { id: "daily_memory_digest", title: "每日全盘复盘与记忆整理", schedule: "22:30",
+    desc: "汇总今天的项目和对话，整理值得保留的记忆，核对已完成的日历任务。" },
+  { id: "morning_briefing", title: "每日早间待办与项目速览", schedule: "09:30",
+    desc: "汇总今日待办、过夜任务和异常，列出优先事项。" },
+  { id: "rss_source_digest", title: "订阅源与连接器动态巡检", schedule: "14:00",
+    desc: "检查已接入的订阅源和连接器，整理新动态，提醒重要事项。" },
+] as const;
+
+export function activePresetTask(tasks: readonly TaskCard[], id: string) {
+  return tasks.find(t => t.status !== "done" && t.sourceRef === `preset:${id}`);
+}
+
+function missingAssistantRoute(error: unknown): boolean {
+  const { code, message } = (error ?? {}) as { code?: string; message?: string };
+  return code === "not_found" || (code === "internal" && /^(?:(?:http )?404(?: not found)?|not found)$/i.test(message?.trim() ?? ""));
+}
+
+export function assistantActionError(error: unknown, fallback: string): string {
+  const message = error instanceof Error ? error.message.trim() : "";
+  if (missingAssistantRoute(error) || /not found|\b404\b/i.test(message)) return "当前中继未提供此功能，请升级中继后再试";
+  return message && !message.includes("/v1/") ? message : fallback;
+}
+
+type OnboardingInput = {
   executionMode?: AssistantExecutionMode;
   acp?: Partial<AssistantAcpConfig>;
   subAssistant?: Partial<AssistantSubAssistantConfig>;
   connectors?: AssistantConnectorConfig[];
   presets?: string[];
-}): Promise<{ config: AssistantConfigView; seededTasks: number; existingPresets: string[] }> {
-  const server = settingsStore.get().server;
-  if (server && isMockServer(server)) {
-    const view = mockApi.saveConfig({
-      rev: assistantConfigStore.get().config?.rev ?? 1,
-      onboardingCompleted: true,
-      ...(payload.executionMode ? { executionMode: payload.executionMode } : {}),
-      ...(payload.acp ? { acp: payload.acp } : {}),
-      ...(payload.subAssistant ? { subAssistant: payload.subAssistant } : {}),
-      ...(payload.connectors ? { connectors: payload.connectors } : {}),
-    });
-    assistantConfigStore.set({ config: view });
-    return { config: view, seededTasks: payload.presets?.length ?? 0, existingPresets: [] };
+};
+type OnboardingResult = {
+  config: AssistantConfigView | null;
+  seededTasks: number;
+  existingPresets: string[];
+  settingsUnavailable?: boolean;
+};
+const pendingOnboarding = new Map<string, Promise<OnboardingResult>>();
+
+export function applyAssistantOnboarding(payload: OnboardingInput): Promise<OnboardingResult> {
+  const { presets = [], ...settings } = payload;
+  const ids = [...new Set(presets)];
+  const tasks = taskBoardStore.get().tasks;
+  const existing = ids.filter(id => activePresetTask(tasks, id));
+  const missing = ids.filter(id => !existing.includes(id));
+  if (ids.length && !missing.length && !Object.keys(settings).length) {
+    return Promise.resolve({ config: assistantConfigStore.get().config, seededTasks: 0, existingPresets: existing });
   }
-  const res = await assistantApi<{ config: AssistantConfigView; seededTasks: number; existingPresets: string[] }>(
-    "/v1/assistant/onboarding/apply",
-    { body: payload },
-  );
-  assistantConfigStore.set({ config: res.config });
-  return res;
+  const key = JSON.stringify([pairingEpoch, settings, [...missing].sort()]);
+  const pending = pendingOnboarding.get(key);
+  if (pending) return pending;
+  const request = applyOnboarding(settings, missing, existing).finally(() => pendingOnboarding.delete(key));
+  pendingOnboarding.set(key, request);
+  return request;
 }
 
+async function applyOnboarding(settings: Omit<OnboardingInput, "presets">, presets: string[], existing: string[]): Promise<OnboardingResult> {
+  const current = capturePairing();
+  const checkPair = () => { if (!current()) throw new Error("连接已切换，请重新选择预设"); };
+  const demo = isMockServer(settingsStore.get().server);
+  if (!demo) {
+    try {
+      const result = await assistantApi<OnboardingResult>("/v1/assistant/onboarding/apply", { body: { ...settings, presets } });
+      checkPair();
+      if (!result?.config || !Number.isInteger(result.seededTasks)) throw new Error("中继未确认预设，请查看任务日历");
+      publishConfig(result.config);
+      // An existing preset need not have generated a workspace notification.
+      if (presets.length) await syncTaskBoard();
+      checkPair();
+      return { ...result, existingPresets: [...existing, ...result.existingPresets] };
+    } catch (error) {
+      if (!missingAssistantRoute(error)) throw error;
+    }
+  }
+
+  // Legacy relays have no combined endpoint. Never replay an ambiguous write.
+  checkPair();
+  let settingsUnavailable = false;
+  if (Object.keys(settings).length || demo) {
+    if (!assistantConfigStore.get().config) await loadAssistantConfig();
+    checkPair();
+    const config = assistantConfigStore.get().config;
+    if (config) {
+      try {
+        const saved = await saveAssistantConfig({ rev: config.rev, ...settings, onboardingCompleted: true });
+        settingsUnavailable = saved.onboardingCompleted !== true;
+      } catch (error) {
+        if (!missingAssistantRoute(error)) throw error;
+        settingsUnavailable = true;
+      }
+    } else settingsUnavailable = true;
+  }
+  checkPair();
+  let seededTasks = 0;
+  const now = Date.now();
+  const today = formatDateKey(now);
+  for (const id of presets) {
+    const spec = PRESET_AUTOMATIONS.find(p => p.id === id);
+    if (!spec) continue;
+    // Re-read after every await: the board or another overlapping request may have won.
+    if (activePresetTask(taskBoardStore.get().tasks, id)) {
+      existing.push(id);
+      continue;
+    }
+    const at = computeTaskTriggerAt(today, spec.schedule);
+    const dateKey = at && at > now ? today : addDaysToDateKey(today, 1);
+    createTaskCard({ title: spec.title, goal: spec.desc, source: "assistant", sourceRef: `preset:${id}`,
+      priority: "p2", dateKey, scheduledTime: spec.schedule, triggerAssistant: true });
+    seededTasks++;
+  }
+  return { config: assistantConfigStore.get().config, seededTasks, existingPresets: existing, settingsUnavailable };
+}
 
 export async function testAssistantModel(body: Record<string, unknown>): Promise<ModelTestResult> {
   const server = settingsStore.get().server;
