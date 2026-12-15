@@ -8,6 +8,17 @@ export function peerEnvelope(id: string, from: string, text: string) {
   return JSON.stringify({ type: "peer_message", id, from, text, replyVia: "hrp agents reply <id> <text>" });
 }
 
+export function peerReplyEnvelope(id: string, from: string, text: string) {
+  return JSON.stringify({
+    type: "peer_reply",
+    replyTo: id,
+    from,
+    text,
+    note: "Peer reply delivered automatically; do NOT call hrp agents reply on a peer_reply.",
+  });
+}
+
+
 export interface ParsedPeerEnvelopeSlice {
   start: number;
   end: number;

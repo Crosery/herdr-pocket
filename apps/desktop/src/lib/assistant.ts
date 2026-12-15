@@ -3,9 +3,17 @@ import {
   normalizeStatusIndicatorSkin,
   normalizeSyncedAssistantCustomName,
   normalizeSyncedAvatarId,
+  type AcpHarnessInfoView,
+  type AcpModelOptionView,
+  type AssistantAcpConfig,
   type AssistantConfigChange,
   type AssistantConfigView,
+  type AssistantConnectorConfig,
+  type AssistantExecutionMode,
   type AssistantItem,
+  type AssistantSubAssistantConfig,
+  type SideAssistantAuditEntry,
+
   type AssistantMemoryCreateInput,
   type AssistantMemoryEdge,
   type AssistantMemoryEdgeInput,
@@ -1111,6 +1119,117 @@ export async function saveAssistantConfig(patch: AssistantConfigChange): Promise
   assistantConfigStore.set({ config: view });
   return view;
 }
+
+export async function fetchAcpHarnesses(
+  deviceId?: string,
+  refresh = false,
+): Promise<{ deviceId: string | null; deviceName?: string; harnesses: AcpHarnessInfoView[]; error?: string }> {
+  const server = settingsStore.get().server;
+  if (server && isMockServer(server)) {
+    return {
+      deviceId: "demo-host",
+      deviceName: "Demo MacBook",
+      harnesses: [
+        { id: "omp", label: "OMP (Oh My Pi)", available: true, command: "omp", args: ["acp"], supportsModelSelect: true, supportsSessionResume: true, version: "demo" },
+        { id: "claude", label: "Claude Code", available: true, command: "claude", args: ["acp"], supportsModelSelect: true, supportsSessionResume: true, version: "demo" },
+        { id: "codex", label: "Codex CLI", available: true, command: "codex", args: ["acp"], supportsModelSelect: true, supportsSessionResume: true, version: "demo" },
+      ],
+    };
+  }
+  const qs = new URLSearchParams();
+  if (deviceId) qs.set("deviceId", deviceId);
+  if (refresh) qs.set("refresh", "1");
+  const suffix = qs.toString() ? `?${qs.toString()}` : "";
+  return assistantApi<{ deviceId: string | null; deviceName?: string; harnesses: AcpHarnessInfoView[]; error?: string }>(
+    `/v1/assistant/acp/harnesses${suffix}`,
+    { timeoutMs: 20_000 },
+  ).catch(() => ({
+    deviceId: null,
+    harnesses: [],
+  }));
+}
+
+export async function fetchAcpModels(
+  harness: string,
+  deviceId?: string,
+  refresh = false,
+): Promise<{ deviceId: string | null; harness: string; models: AcpModelOptionView[]; error?: string }> {
+  const server = settingsStore.get().server;
+  if (server && isMockServer(server)) {
+    return {
+      deviceId: "demo-host",
+      harness,
+      models: [
+        { id: "claude-sonnet-4-6", label: "Claude Sonnet 4.6", isDefault: true },
+        { id: "gpt-6.3-astra", label: "GPT-6.3 Astra" },
+        { id: "gemini-3-pro", label: "Gemini 3 Pro" },
+      ],
+    };
+  }
+  const qs = new URLSearchParams({ harness });
+  if (deviceId) qs.set("deviceId", deviceId);
+  if (refresh) qs.set("refresh", "1");
+  return assistantApi<{ deviceId: string | null; harness: string; models: AcpModelOptionView[]; error?: string }>(
+    `/v1/assistant/acp/models?${qs.toString()}`,
+    { timeoutMs: 25_000 },
+  ).catch(() => ({
+    deviceId: null,
+    harness,
+    models: [],
+  }));
+
+}
+
+export async function fetchSideAssistantAudit(limit = 30): Promise<SideAssistantAuditEntry[]> {
+  const server = settingsStore.get().server;
+  if (server && isMockServer(server)) {
+    return [
+      {
+        id: "demo-audit-1",
+        ts: Date.now() - 120_000,
+        sourceKind: "agent_notice",
+        modelUsed: "gpt-6-luna-fast",
+        summary: "已提炼 1 条新记忆并划掉 1 条已完成日历项",
+        memoryOps: [{ op: "upsert", title: "发版默认走 Beta 预发布通道" }],
+        calendarOps: [{ op: "done", title: "完成 v0.3.31-beta 回归验证" }],
+        wokeMain: null,
+      },
+    ];
+  }
+  const res = await assistantApi<{ items?: SideAssistantAuditEntry[] }>(
+    `/v1/assistant/side-audit?limit=${encodeURIComponent(String(limit))}`,
+  ).catch(() => ({ items: [] }));
+  return Array.isArray(res.items) ? res.items : [];
+}
+
+export async function applyAssistantOnboarding(payload: {
+  executionMode?: AssistantExecutionMode;
+  acp?: Partial<AssistantAcpConfig>;
+  subAssistant?: Partial<AssistantSubAssistantConfig>;
+  connectors?: AssistantConnectorConfig[];
+  presets?: string[];
+}): Promise<{ config: AssistantConfigView; seededTasks: number; existingPresets: string[] }> {
+  const server = settingsStore.get().server;
+  if (server && isMockServer(server)) {
+    const view = mockApi.saveConfig({
+      rev: assistantConfigStore.get().config?.rev ?? 1,
+      onboardingCompleted: true,
+      ...(payload.executionMode ? { executionMode: payload.executionMode } : {}),
+      ...(payload.acp ? { acp: payload.acp } : {}),
+      ...(payload.subAssistant ? { subAssistant: payload.subAssistant } : {}),
+      ...(payload.connectors ? { connectors: payload.connectors } : {}),
+    });
+    assistantConfigStore.set({ config: view });
+    return { config: view, seededTasks: payload.presets?.length ?? 0, existingPresets: [] };
+  }
+  const res = await assistantApi<{ config: AssistantConfigView; seededTasks: number; existingPresets: string[] }>(
+    "/v1/assistant/onboarding/apply",
+    { body: payload },
+  );
+  assistantConfigStore.set({ config: res.config });
+  return res;
+}
+
 
 export async function testAssistantModel(body: Record<string, unknown>): Promise<ModelTestResult> {
   const server = settingsStore.get().server;

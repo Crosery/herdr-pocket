@@ -1,6 +1,6 @@
 import { ensureExperimentalHrpCollabSkill } from "./hrpSkill.ts";
 import { HostMetricsSampler } from "./hostMetrics.ts";
-import { PeerTimeline, peerEnvelope } from "./peerTimeline.ts";
+import { PeerTimeline, peerEnvelope, peerReplyEnvelope } from "./peerTimeline.ts";
 import { statSync } from "node:fs";
 import { homedir, hostname, platform, tmpdir } from "node:os";
 import { basename, join } from "node:path";
@@ -6250,8 +6250,48 @@ export class Host {
       validate();
       if (p.reply) {
         this.peerInbox.receiveReply(p.id, p.to, p.from, device, p.text);
+        // Push the reply directly into the original sender's live session so callers
+        // actually receive `hrp agents reply` without blind receipt polling.
+        if ((this.sendQueues.get(a.key)?.length ?? 0) < PEER_QUEUE_LIMIT) {
+          try {
+            await this.enqueueSerializedTask(a, "peer reply", async () => {
+              const checkTarget = () => {
+                const live = validate();
+                if (live.status === "blocked" || live.interaction || live.subscreen || live.status === "unknown") {
+                  throw new Error("sender is not accepting peer reply");
+                }
+                if (live.source === "hc") {
+                  const terminal = this.hc.terminals.get(live.localId);
+                  if (!terminal || !live.programPid || terminal.foreground?.pid !== live.programPid || HcAdapter.status(terminal) === "blocked") {
+                    throw new Error("sender foreground agent changed");
+                  }
+                }
+                return live;
+              };
+              const target = checkTarget();
+              const deliveryMode = decidePeerDeliveryMode({
+                targetStatus: target.status,
+                harness: target.harness,
+                source: target.source,
+              });
+              const cap = getHarnessPeerSteerCapability(target.harness);
+              const replyPayload = peerReplyEnvelope(p.id, p.from.agent, p.text);
+              if (target.source === "hc") {
+                await this.hc.send(target.localId, replyPayload, true, { harness: target.harness, checkTarget });
+                if (deliveryMode === "steer_active" && cap.steerKey) {
+                  await this.steerHcTerminalActive(checkTarget, cap.steerKey);
+                }
+              } else if (target.source === "herdr") {
+                await this.herdr.send(target.localId, replyPayload, true);
+              }
+            });
+          } catch (err) {
+            this.log(`[peer.reply] receipt saved, live terminal push skipped (${p.id} -> ${a.key}): ${err instanceof Error ? err.message : String(err)}`);
+          }
+        }
         return { ok: true, delivery: "reply_received" };
       }
+
       const sender = device === this.deviceId ? this.agents.find(x => x.key === p.from.agent) : this.remoteAgents.get(device)?.find(x => x.key === p.from.agent);
       if (!sender || !isKnownAgentHarness(sender.harness) || sender.isShell || sender.exitedToShell || !sameRef(p.from, peerRef(sender))) throw new RpcFailure("forbidden", "unknown sending instance");
       if ((this.sendQueues.get(a.key)?.length ?? 0) >= PEER_QUEUE_LIMIT) throw new RpcFailure("conflict", "peer queue full");

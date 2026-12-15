@@ -413,17 +413,18 @@ export function selectFloatingAiBrowserItems<
       }
     }
 
-    // Assistant-owned OpenCU portals MUST NEVER leak into unrelated terminal sessions (even on handoff).
-    const isForeignAssistantCu = Boolean(
-      cu &&
-        itemAgentKey === ASSISTANT_CU_AGENT_KEY &&
-        activeAgentKeys.size > 0 &&
+    // Assistant-owned manipulation portals (BOTH AI Browser AND OpenCU) MUST NEVER leak
+    // into any workspace/terminal session (even on handoff or when no agent tab is active).
+    // They surface strictly inside the Assistant stage (`activeAgentKeys.has("__assistant__")`).
+    const isForeignAssistantPortal = Boolean(
+      itemAgentKey === ASSISTANT_CU_AGENT_KEY &&
         !activeAgentKeys.has(ASSISTANT_CU_AGENT_KEY),
     );
-    if (isForeignAssistantCu && !isPinned) {
+    if (isForeignAssistantPortal && !isPinned) {
       suppressedByScope.push({ id, spaceId: spaceId || cu?.sessionId || "", itemAgentKey });
       continue;
     }
+
 
     // Per-instance PiP scoping: when an active agent scope is present, filter attributed
     // working portals belonging to a different agent instance, while always keeping

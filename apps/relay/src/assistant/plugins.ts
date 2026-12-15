@@ -377,8 +377,9 @@ export function pluginToolDefs(plugins: AssistantPluginMap, webhooks: AssistantW
       {
         name: "browser_act",
         description:
-          "操作已授权开启 AI 浏览器插件的电脑内置跨平台 Chromium 浏览器（主标签栏实时可视化，支持粉色幽灵光标）。" +
-          "可用 op：open/navigate/back/forward/reload、snapshot（读取带 @eN 引用的可见元素列表）、click/dblclick/hover、fill/type/select/press/scroll、tabs、screenshot、handoff/takeover/resume/popout/finish。" +
+          "操作已授权开启 AI 浏览器插件的电脑内置跨平台 Chromium 浏览器（与当前助理会话绑定，不干扰其他终端）。" +
+          "默认采用高密度纯文本模式省 token：用 snapshot（自动提取页面可读正文 [Readable Content] 与 @eN 交互元素，支持 scope='viewport'|'full_page'|'subtree'）直接读内容，scroll 时可传 snapshotAfter=true 一步滚动并读取新内容；除非确实需要看图片/视觉样式，绝不要用 screenshot 浪费 token。" +
+          "可用 op：open/navigate/back/forward/reload、snapshot、click/dblclick/hover、fill/type/select/press/scroll、tabs、screenshot、handoff/takeover/resume/popout/finish。" +
           "遇到登录框、密码或验证码会自动触发 handoff，严禁绕过。",
         input_schema: {
           type: "object",
@@ -417,6 +418,9 @@ export function pluginToolDefs(plugins: AssistantPluginMap, webhooks: AssistantW
             value: { type: "string" },
             key: { type: "string" },
             deltaY: { type: "number" },
+            scope: { type: "string", enum: ["viewport", "full_page", "subtree"], description: "snapshot 抓取范围，读长文/信息流可传 full_page" },
+            extractText: { type: "boolean", description: "是否在 snapshot 中优先提取可读正文（默认 true）" },
+            snapshotAfter: { type: "boolean", description: "scroll/click 后是否顺带返回一次新 snapshot，减少来回轮次" },
             label: { type: "string", description: "显示在虚拟光标旁的简短动作提示" },
             reason: { type: "string", description: "handoff 时说明需要协助的原因" },
             confirmed: { type: "boolean", description: "开启“动手前先问”时，用户明确同意后传 true" },
@@ -585,6 +589,8 @@ export async function executePluginTool(
       id,
       "browser.act",
       {
+        agentKey: "__assistant__",
+        actor: "agent",
         ...(typeof input.spaceId === "string" ? { spaceId: input.spaceId } : {}),
         ...(typeof input.page === "string" ? { page: input.page } : {}),
         op,
@@ -593,6 +599,17 @@ export async function executePluginTool(
         ...(typeof input.value === "string" ? { value: input.value } : {}),
         ...(typeof input.key === "string" ? { key: input.key } : {}),
         ...(typeof input.deltaY === "number" ? { deltaY: input.deltaY } : {}),
+        ...(input.scope === "viewport" || input.scope === "full_page" || input.scope === "subtree" ? { scope: input.scope } : {}),
+        ...(typeof input.extractText === "boolean"
+          ? { extractText: input.extractText }
+          : op === "snapshot" || op === "scroll"
+            ? { extractText: true }
+            : {}),
+        ...(typeof input.snapshotAfter === "boolean"
+          ? { snapshotAfter: input.snapshotAfter }
+          : op === "scroll"
+            ? { snapshotAfter: true }
+            : {}),
         ...(typeof input.label === "string" ? { label: input.label } : {}),
         ...(typeof input.reason === "string" ? { reason: input.reason } : {}),
       },
@@ -631,12 +648,14 @@ export async function executePluginTool(
       id,
       "browser.run",
       {
+        agentKey: "__assistant__",
         script,
         ...(typeof input.spaceId === "string" && input.spaceId ? { spaceId: input.spaceId } : {}),
         ...(typeof input.timeoutMs === "number" ? { timeoutMs: input.timeoutMs } : {}),
       },
       120_000,
     );
+
     const body = [r.stdout, r.stderr, r.error ? `ERROR: ${r.error}` : ""].filter(Boolean).join("\n");
     return {
       out: (body || (r.ok ? "ok" : "failed")).slice(0, MAX_OUTPUT_CHARS),

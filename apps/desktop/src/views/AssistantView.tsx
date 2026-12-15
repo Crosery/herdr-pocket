@@ -213,6 +213,8 @@ export function AssistantView({
   blockedCount = 0,
   workingCount = 0,
   onOpenSources,
+  onOpenMemories,
+  onOpenConfig,
 }: {
   onOpenAgent: (key: string) => void;
   initialCallExpanded?: boolean;
@@ -220,6 +222,8 @@ export function AssistantView({
   blockedCount?: number;
   workingCount?: number;
   onOpenSources?: () => void;
+  onOpenMemories?: () => void;
+  onOpenConfig?: () => void;
 }) {
   const toast = useToast();
   const relayItems = assistantStore.use((s) => s.items);
@@ -824,7 +828,7 @@ export function AssistantView({
                 className="asst-memory-shortcut"
                 data-testid="assistant-memory-shortcut"
                 title={memoryCount !== null ? `打开云端网状记忆（${memoryCount} 条）` : "打开云端网状记忆"}
-                onClick={() => openSettingsFrame("assistant", "memories")}
+                onClick={() => (onOpenMemories ? onOpenMemories() : openSettingsFrame("assistant", "memories"))}
               >
                 <Brain size={13} />
                 <span>记忆</span>
@@ -856,7 +860,7 @@ export function AssistantView({
               className="asst-memory-shortcut"
               data-testid="assistant-memory-shortcut"
               title={memoryCount !== null ? `打开云端网状记忆（${memoryCount} 条）` : "打开云端网状记忆"}
-              onClick={() => openSettingsFrame("assistant", "memories")}
+              onClick={() => (onOpenMemories ? onOpenMemories() : openSettingsFrame("assistant", "memories"))}
             >
               <Brain size={13} />
               <span>记忆</span>
@@ -894,7 +898,7 @@ export function AssistantView({
                 size="sm"
                 variant="soft"
                 data-testid="assistant-memory-shortcut"
-                onClick={() => openSettingsFrame("assistant", "memories")}
+                onClick={() => (onOpenMemories ? onOpenMemories() : openSettingsFrame("assistant", "memories"))}
               >
                 <Brain size={13} />
                 <span>{memoryCount !== null ? `记忆 ${memoryCount}` : "记忆"}</span>
@@ -926,7 +930,7 @@ export function AssistantView({
           <PocketCard soft>
             <div className="between wrap" style={{ gap: 8 }}>
               <div className="faint">尚未配置云端文字模型，可在设置中添加服务商，或在下方切换为本地 Agent Harness 驱动。</div>
-              <PocketButton size="sm" variant="soft" onClick={() => openSettingsFrame("assistant")}>
+              <PocketButton size="sm" variant="soft" onClick={() => (onOpenConfig ? onOpenConfig() : openSettingsFrame("assistant"))}>
                 <Settings size={12.5} />
                 <span>配置模型</span>
               </PocketButton>
@@ -1210,7 +1214,9 @@ export function AssistantView({
                         className="asst-driver-foot-btn"
                         onClick={() => {
                           setDriverMenuOpen(false);
-                          openSettingsFrame("assistant");
+                          if (onOpenConfig) onOpenConfig();
+                          else openSettingsFrame("assistant");
+
                         }}
                       >
                         <Settings size={12} />

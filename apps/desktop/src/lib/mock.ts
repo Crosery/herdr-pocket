@@ -4104,6 +4104,23 @@ export const mockApi = {
       }
     }
     if (patch.models) demoConfig.models = patch.models;
+    if (patch.executionMode) demoConfig.executionMode = patch.executionMode;
+    if (patch.acp !== undefined) {
+      demoConfig.acp = patch.acp === null ? undefined : { ...(demoConfig.acp ?? { harness: "omp" }), ...patch.acp };
+    }
+    if (patch.subAssistant !== undefined) {
+      demoConfig.subAssistant = {
+        enabled: true,
+        autoMemory: true,
+        autoCalendar: true,
+        autoWake: true,
+        ...(demoConfig.subAssistant ?? {}),
+        ...patch.subAssistant,
+      };
+    }
+    if (patch.connectors !== undefined) demoConfig.connectors = [...patch.connectors];
+    if (typeof patch.onboardingCompleted === "boolean") demoConfig.onboardingCompleted = patch.onboardingCompleted;
+
     if (patch.voice) {
       const v = patch.voice;
       demoConfig.voice = {

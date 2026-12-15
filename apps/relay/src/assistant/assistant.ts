@@ -24,9 +24,14 @@ import {
   type Agent,
   type AgentQuotaBar,
   type AgentStatus,
+  type AssistantAcpConfig,
   type AssistantAction,
   type AssistantConfirm,
+  type AssistantConnectorConfig,
+  type AssistantExecutionMode,
   type AssistantItem,
+  type AssistantSubAssistantConfig,
+  type SideAssistantAuditEntry,
   type AssistantMemoryAuthority,
   type AssistantMemoryEdgeRelation,
   type AssistantMemoryNode,
@@ -174,6 +179,12 @@ export interface AssistantOptions {
   webSearch?: () => WebSearchConfig;
   /** Text model; without it the assistant explains that it is not set up. */
   llm?: Llm;
+  /** Optional dedicated background sub-assistant ("从助理") model client. */
+  subLlm?: Llm;
+  executionMode?: AssistantExecutionMode;
+  acp?: AssistantAcpConfig;
+  subAssistant?: AssistantSubAssistantConfig;
+  connectors?: AssistantConnectorConfig[];
   model?: string;
   name?: string;
   voice?: boolean;
@@ -268,6 +279,62 @@ const MAX_RUN_USER_EXCHANGES = 6;
 const WAKE_TRAJECTORY_MAX_CHARS = 1_800;
 const WAKE_AUTO_MEMORY_FACT_MAX_CHARS = 220;
 const WAKE_SOURCE_EXCERPT_MAX_CHARS = 160;
+/** Max base64 length (~1.1 MiB binary) forwarded from an OpenCU screenshot into a vision LLM turn. */
+const MAX_TOOL_IMAGE_BASE64_CHARS = 1_500_000;
+const MAX_SIDE_AUDIT_RECORDS = 80;
+const ACP_PROMPT_RPC_TIMEOUT_MS = 120_000;
+const ACP_ASSISTANT_SESSION_KEY = "assistant:main";
+
+export interface OnboardingPresetSpec {
+  id: "daily_memory_digest" | "morning_briefing" | "rss_source_digest";
+  title: string;
+  description: string;
+  scheduledTime: string;
+  priority: TaskPriority;
+  tags: string[];
+}
+
+export const ASSISTANT_ONBOARDING_PRESETS: readonly OnboardingPresetSpec[] = [
+  {
+    id: "daily_memory_digest",
+    title: "每日全盘复盘与记忆整理",
+    description:
+      "每晚定时汇总今天全机项目、Agent 会话进展与对话记录，去重提炼写入云端记忆网，并检查已完成日历任务自动划掉。（动态定时任务：助理可按你的要求改期或增删）",
+    scheduledTime: "22:30",
+    priority: "p2",
+    tags: ["preset:daily_memory_digest", "dynamic-schedule", "memory-digest"],
+  },
+  {
+    id: "morning_briefing",
+    title: "每日早间待办与项目速览",
+    description:
+      "每天早上汇总今日日历待办、过夜跑完的 Agent 进展以及异常告警，帮你快速决定优先事项。（动态定时任务：可随时让助理调整）",
+    scheduledTime: "09:30",
+    priority: "p2",
+    tags: ["preset:morning_briefing", "dynamic-schedule", "briefing"],
+  },
+  {
+    id: "rss_source_digest",
+    title: "订阅源与连接器动态巡检",
+    description:
+      "定期检查已接入的 RSS / GitHub / IM 连接器动态，交给后台从助理评估：值得留存的记入记忆，紧急或高相关的再唤醒主助理。",
+    scheduledTime: "14:00",
+    priority: "p2",
+    tags: ["preset:rss_source_digest", "dynamic-schedule", "rss-source"],
+  },
+];
+
+export type SideAssistantEnqueueFn = (event: {
+  sourceKind: "user_chat" | "voice_call" | "agent_notice" | "calendar_trigger" | "external_source";
+  speaker: "owner" | "visitor" | "system";
+  userText: string;
+  reply?: string;
+  dedupKey?: string;
+  urgent?: boolean;
+  sourceAgentKey?: string;
+  sourceTaskId?: string;
+  toolNames?: string[];
+}) => void;
 const MEMORY_SOURCE_KIND_ZH: Record<AssistantMemorySourceKind, string> = {
   chat: "对话",
   voice: "语音",
@@ -410,6 +477,13 @@ export class Assistant {
   private sinks = new Set<NoticeSink>();
   private voices = new Set<VoiceSink>();
   private pendingPluginConfirms = new Map<string, number>();
+  private executionMode: AssistantExecutionMode;
+  private acpConfig?: AssistantAcpConfig;
+  private subAssistantConfig?: AssistantSubAssistantConfig;
+  private subLlm?: Llm;
+  private connectors: AssistantConnectorConfig[] = [];
+  private sideAudit: SideAssistantAuditEntry[] = [];
+  private sideHook?: SideAssistantEnqueueFn;
   private closed = false;
   name: string;
 
@@ -420,6 +494,11 @@ export class Assistant {
     this.workspace = opts.workspace;
     this.memoryMesh = opts.memoryMesh ?? this.store.memoryMesh(undefined, { now: () => this.now() });
     this.llm = opts.llm;
+    this.subLlm = opts.subLlm;
+    this.executionMode = opts.executionMode === "acp" ? "acp" : "model";
+    this.acpConfig = opts.acp;
+    this.subAssistantConfig = opts.subAssistant;
+    this.connectors = opts.connectors ?? [];
     this.name = opts.name ?? "小羊";
     this.items = this.store.listAssistantItems<AssistantItem>(MAX_ITEMS);
     this.reminders = this.store.listReminders<Reminder>();
@@ -437,10 +516,130 @@ export class Assistant {
    * Models, name and voice as a phone just set them (Settings): the next
    * message or call uses them; one already running finishes on the old ones.
    */
-  useModels(m: { llm?: Llm; model?: string; name: string; voice: boolean }): void {
+  useModels(m: {
+    llm?: Llm;
+    subLlm?: Llm;
+    model?: string;
+    name: string;
+    voice: boolean;
+    executionMode?: AssistantExecutionMode;
+    acp?: AssistantAcpConfig;
+    subAssistant?: AssistantSubAssistantConfig;
+    connectors?: AssistantConnectorConfig[];
+  }): void {
     this.llm = m.llm;
+    this.subLlm = m.subLlm;
     this.name = m.name;
+    if (m.executionMode) this.executionMode = m.executionMode;
+    if (m.acp !== undefined) this.acpConfig = m.acp;
+    if (m.subAssistant !== undefined) this.subAssistantConfig = m.subAssistant;
+    if (m.connectors !== undefined) this.connectors = m.connectors;
     this.opts = { ...this.opts, model: m.model, voice: m.voice, name: m.name };
+  }
+
+  /** Registers the Ibuki-style background sub-assistant ("从助理") hook. */
+  setSideAssistantHook(hook: SideAssistantEnqueueFn | undefined): void {
+    this.sideHook = hook;
+  }
+
+  getSubAssistantRuntime(): { llm?: Llm; config?: AssistantSubAssistantConfig } {
+    return { llm: this.subLlm ?? this.llm, config: this.subAssistantConfig };
+  }
+
+  recordSideAudit(entry: SideAssistantAuditEntry): void {
+    this.sideAudit.unshift(entry);
+    if (this.sideAudit.length > MAX_SIDE_AUDIT_RECORDS) {
+      this.sideAudit.length = MAX_SIDE_AUDIT_RECORDS;
+    }
+  }
+
+  listSideAudit(limit = 30): SideAssistantAuditEntry[] {
+    const n = Math.max(1, Math.min(MAX_SIDE_AUDIT_RECORDS, Math.round(limit)));
+    return this.sideAudit.slice(0, n);
+  }
+
+  /** Proactive wake entry used by background sub-assistant ("从助理") for high-signal unaddressed events. */
+  emitSideWakeNotice(opts: { topic: string; reason: string; urgency: string; body: string }): void {
+    const now = this.now();
+    const notice: Notice = {
+      id: `side-wake-${now.toString(36)}-${randomUUID().slice(0, 6)}`,
+      kind: opts.urgency === "high" ? "blocked" : "done",
+      ts: now,
+      title: `从助理唤醒 · ${clip(oneLine(opts.topic), 28)}`,
+      body: clip(oneLine(opts.body || opts.reason), 180),
+      details: opts.reason && opts.body && opts.reason !== opts.body ? opts.reason : undefined,
+      verdict: opts.urgency === "high" ? "decide" : "progress",
+      targetIdentity: `side-wake:${normName(opts.topic).slice(0, 32)}`,
+    };
+    this.emit(notice);
+  }
+
+  /** Ingests an external IM / RSS / Webhook connector event into the background sub-assistant queue. */
+  ingestConnectorEvent(input: {
+    connectorId: string;
+    sourceLabel?: string;
+    text: string;
+    urgent?: boolean;
+    dedupKey?: string;
+  }): { accepted: boolean; reason?: string } {
+    const clean = input.text.trim();
+    if (!clean) return { accepted: false, reason: "empty_text" };
+    const prefix = input.sourceLabel ? `[来源:${input.sourceLabel}] ` : `[连接器:${input.connectorId}] `;
+    this.sideHook?.({
+      sourceKind: "external_source",
+      speaker: "visitor",
+      userText: `${prefix}${clean}`,
+      dedupKey: input.dedupKey || `conn:${input.connectorId}:${clean.slice(0, 80)}`,
+      urgent: Boolean(input.urgent),
+    });
+    return { accepted: true };
+  }
+
+  /** Seeds Orca-style preset dynamic scheduled tasks idempotently into the calendar workspace. */
+  applyOnboardingPresets(presetIds: readonly string[]): { created: WorkspaceTask[]; existing: string[] } {
+    const created: WorkspaceTask[] = [];
+    const existing: string[] = [];
+    if (!this.workspace) return { created, existing };
+    const now = this.now();
+    const todayKey = zonedDateKey(now);
+    const currentTasks = this.workspace.listTasks().map((entry) => entry.task);
+    let lastVersion: number | null = null;
+    for (let i = 0; i < presetIds.length; i += 1) {
+      const rawId = presetIds[i]!;
+      const spec = ASSISTANT_ONBOARDING_PRESETS.find((p) => p.id === rawId);
+      if (!spec) continue;
+      const markerRef = `preset:${spec.id}`;
+      const already = currentTasks.find((t) => t.sourceRef === markerRef && t.status !== "done");
+      if (already) {
+        existing.push(spec.id);
+        continue;
+      }
+      const { task } = buildCalendarTaskFromInput(
+        {
+          title: spec.title,
+          goal: spec.description,
+          priority: spec.priority,
+          date: todayKey,
+          scheduled_time: spec.scheduledTime,
+          trigger_assistant: true,
+        },
+        now + i,
+        todayKey,
+      );
+      const taggedTask: WorkspaceTask = {
+        ...task,
+        sourceRef: markerRef,
+        triggerAssistant: true,
+      };
+      const row = this.workspace.upsertTask(taggedTask);
+
+      lastVersion = row.version;
+      created.push(task);
+    }
+    if (lastVersion !== null) {
+      this.host.toViewers({ type: "assistant_workspace", version: lastVersion });
+    }
+    return { created, existing };
   }
 
   close(): void {
@@ -459,12 +658,16 @@ export class Assistant {
   // -------------------------------------------------------------------------
 
   state(): AssistantState {
+    const acpActive = this.executionMode === "acp" && Boolean(this.acpConfig?.harness);
+    const activeModelLabel = acpActive
+      ? `ACP · ${this.acpConfig!.harness}${this.acpConfig!.model ? `/${this.acpConfig!.model}` : ""}`
+      : this.opts.model;
     return {
       items: this.items.slice(-120),
       busy: this.busy,
-      ready: !!this.llm,
+      ready: !!this.llm || acpActive,
       voice: !!this.opts.voice,
-      model: this.opts.model,
+      model: activeModelLabel,
       reminders: [...this.reminders].sort((a, b) => (a.dueAt ?? Infinity) - (b.dueAt ?? Infinity)),
       settings: this.settings(),
       memorySummary: this.memoryMesh.summary(this.now()),
@@ -917,8 +1120,19 @@ export class Assistant {
     const old = this.items.find((x) => x.id === id);
     const itemTs = old?.ts ?? (typeof ts === "number" && Number.isFinite(ts) ? ts : this.now());
     this.put({ id, ts: itemTs, role, text: clean.slice(0, 4000), via: "voice" });
-    if (role === "user") this.event({ kind: "live.heard", msg: clip(oneLine(clean), 200) });
-    else if (!old) this.checkVoiceClaim(clean);
+    if (role === "user") {
+      this.event({ kind: "live.heard", msg: clip(oneLine(clean), 200) });
+      if (!old) {
+        this.sideHook?.({
+          sourceKind: "voice_call",
+          speaker: "owner",
+          userText: clean,
+          dedupKey: `voice:${id}`,
+        });
+      }
+    } else if (!old) {
+      this.checkVoiceClaim(clean);
+    }
   }
 
   /**
@@ -954,12 +1168,13 @@ export class Assistant {
   private async answer(): Promise<void> {
     if (this.closed) return;
     const draftId = newId("a");
-    if (!this.llm) {
+    const acpReady = this.executionMode === "acp" && Boolean(this.acpConfig?.harness);
+    if (!this.llm && !acpReady) {
       this.put({
         id: draftId,
         ts: this.now(),
         role: "assistant",
-        text: "我还没接上模型，现在回不了话。服务器上配好 POCKET_ASSISTANT_KEY 再重启就行。",
+        text: "我还没接上模型或 ACP Agent Harness，现在回不了话。请在助理「配置」里配好模型服务商或选择本机 ACP Harness。",
         error: true,
       });
       return;
@@ -987,6 +1202,14 @@ export class Assistant {
         msg: `text from ${who} ${Date.now() - t0}ms: "${clip(oneLine(asked), 120)}" -> "${clip(oneLine(said), 120)}"`,
         data: { occasion: "text", from: who, ms: Date.now() - t0, tools: run.tools.join(",") || undefined, guard: run.guard.join(",") || undefined },
       });
+      this.sideHook?.({
+        sourceKind: "user_chat",
+        speaker: "owner",
+        userText: asked,
+        reply: said,
+        dedupKey: `chat:${draftId}`,
+        toolNames: run.tools,
+      });
     } catch (e) {
       // The raw error is for the log, not for the bubble.
       this.event({ kind: "assistant.turn", level: "error", msg: `text from ${who} failed after ${Date.now() - t0}ms: ${(e as Error).message.slice(0, 200)}`, data: { asked: clip(oneLine(asked), 200) } });
@@ -1001,7 +1224,9 @@ export class Assistant {
    * says it as it is (4.2): `say` is spoken, `keep` is for follow-up questions.
    */
   async delegate(objective: string, context: Array<{ role: string; content: string }>, signal: AbortSignal): Promise<Script> {
-    if (!this.llm) return { say: "我现在只能陪你聊，查不了 agent，后台模型还没配好。", keep: "" };
+    if (!this.llm && !(this.executionMode === "acp" && this.acpConfig?.harness)) {
+      return { say: "我现在只能陪你聊，查不了 agent，后台模型和 ACP 引擎都还没配好。", keep: "" };
+    }
     this.preemptBackgroundWakes();
     const task = async (): Promise<Script> => {
       if (signal.aborted) return { say: "", keep: "" };
@@ -1126,6 +1351,26 @@ export class Assistant {
       }
       return { text: g.text, steps, tools: used, guard: g.fixed, notes, capturedMemoryIds: turn.capturedMemoryIds };
     };
+    // Orca-style ACP Agent Harness dual-mode: run primary assistant turn through a local ACP harness
+    // with ordered multi-model/harness fallback, seamlessly falling back to Relay Model Mode if needed.
+    if (
+      this.executionMode === "acp" &&
+      this.acpConfig?.harness &&
+      (opts.occasion === "text" || opts.occasion === "call") &&
+      !opts.allow
+    ) {
+      const acpOutcome = await this.tryRunViaAcp(system, currentUserQuery, opts);
+      if (acpOutcome) {
+        return finish(noEmoji(acpOutcome.text));
+      }
+      if (!this.llm) {
+        throw new Error("ACP Agent Harness 不可用且未配置回退云端模型");
+      }
+    }
+    if (!this.llm) {
+      throw new Error("未配置可用的文字模型");
+    }
+
     let currentRound = 0;
     const answer = (override?: { toolChoice?: "auto" | "none" }) => {
       let live = "";
@@ -1186,6 +1431,7 @@ export class Assistant {
       const execCall = async (call: Extract<ContentBlock, { type: "tool_use" }>) => {
         let out: string;
         let step: string | undefined;
+        let images: Array<{ mimeType: string; data: string }> | undefined;
         let isError = false;
         const input = (call.input ?? {}) as Record<string, unknown>;
         const t0 = Date.now();
@@ -1194,11 +1440,12 @@ export class Assistant {
           const r = await this.tool(call.name, input, turn);
           out = r.out;
           step = r.step;
+          images = r.images;
         } catch (e) {
           out = `出错：${(e as Error).message}`;
           isError = true;
         }
-        return { call, input, out, step, isError, ms: Date.now() - t0 };
+        return { call, input, out, step, images, isError, ms: Date.now() - t0 };
       };
       const parallel = calls.length > 1 && calls.every((c) => READ_ONLY_TOOLS.has(c.name));
       const outcomes = parallel
@@ -1220,6 +1467,11 @@ export class Assistant {
         });
         if (!item.isError) notes.push(clip(oneLine(item.out), NOTE_CHARS));
         results.push({ type: "tool_result", tool_use_id: item.call.id, content: clip(item.out, 6000), is_error: item.isError || undefined });
+        if (item.images?.length) {
+          for (const img of item.images) {
+            results.push({ type: "image", mimeType: img.mimeType, data: img.data });
+          }
+        }
       }
       if (reportBusy) this.setBusy(true, "在整理");
       // The round after next does not exist: say so, so the answer comes instead of another look.
@@ -1454,7 +1706,92 @@ export class Assistant {
     return head;
   }
 
-  private async tool(name: string, input: Record<string, unknown>, turn: Turn): Promise<{ out: string; step?: string }> {
+  private resolveAcpHostDevice(): Device | undefined {
+    const hosts = this.host.devices().filter((d) => d.kind === "host" && d.online);
+    if (!hosts.length) return undefined;
+    if (this.acpConfig?.deviceId) {
+      const exact = hosts.find((d) => d.id === this.acpConfig!.deviceId);
+      if (exact) return exact;
+    }
+    return hosts[0];
+  }
+
+  private async tryRunViaAcp(
+    system: string,
+    userPrompt: string,
+    opts: { occasion: Occasion; reportBusy?: boolean; onDraft?: (text: string, steps: string[]) => void },
+  ): Promise<{ text: string; steps: string[] } | null> {
+    const cfg = this.acpConfig;
+    if (!cfg?.harness) return null;
+    const hostDev = this.resolveAcpHostDevice();
+    if (!hostDev) {
+      this.event({
+        kind: "assistant.acp",
+        level: "warn",
+        msg: `ACP host unavailable; ${cfg.fallbackToModel !== false ? "falling back to model mode" : "failing"}`,
+      });
+      if (cfg.fallbackToModel !== false && this.llm) return null;
+      throw new Error("当前没有在线的电脑运行 ACP Agent Harness");
+    }
+    const label = `${cfg.harness}${cfg.model ? `/${cfg.model}` : ""}`;
+    if (opts.reportBusy) this.setBusy(true, `ACP · ${label}`);
+    try {
+      const res = await this.ask(
+        hostDev.id,
+        "acp.prompt",
+        {
+          sessionKey: ACP_ASSISTANT_SESSION_KEY,
+          prompt: userPrompt,
+          system,
+          harness: cfg.harness,
+          ...(cfg.model ? { model: cfg.model } : {}),
+          ...(cfg.effort ? { effort: cfg.effort } : {}),
+          ...(cfg.fallbacks?.length ? { fallbacks: cfg.fallbacks } : {}),
+          permissionMode: cfg.permissionMode ?? "auto",
+          timeoutMs: ACP_PROMPT_RPC_TIMEOUT_MS,
+        },
+        ACP_PROMPT_RPC_TIMEOUT_MS + 5_000,
+      );
+      if (res.ok && res.text.trim()) {
+        const steps = Array.isArray(res.steps) ? [...res.steps] : [];
+        if (res.fellBack && res.usedHarness) {
+          steps.unshift(`ACP 自动回退至 ${res.usedHarness}${res.usedModel ? `/${res.usedModel}` : ""}`);
+        }
+        this.event({
+          kind: "assistant.acp",
+          level: "info",
+          msg: `acp.prompt ok on ${hostDev.name} via ${res.usedHarness ?? cfg.harness}/${res.usedModel ?? cfg.model ?? "default"}${res.fellBack ? ` (fallback: ${res.fallbackReason ?? "yes"})` : ""}`,
+        });
+        opts.onDraft?.(res.text, steps);
+        return { text: res.text, steps };
+      }
+      if ((res.fallbackToModelMode || !res.ok) && cfg.fallbackToModel !== false && this.llm) {
+        this.event({
+          kind: "assistant.acp",
+          level: "warn",
+          msg: `ACP returned fallbackToModelMode (${res.error ?? "unavailable"}); falling back to relay model mode`,
+        });
+        return null;
+      }
+      throw new Error(res.error || "ACP Agent Harness 执行未返回内容");
+    } catch (err) {
+      if (cfg.fallbackToModel !== false && this.llm) {
+        this.event({
+          kind: "assistant.acp",
+          level: "warn",
+          msg: `ACP prompt failed (${clip((err as Error).message, 160)}); falling back to relay model mode`,
+        });
+        return null;
+      }
+      throw err;
+    }
+  }
+
+  private async tool(
+    name: string,
+    input: Record<string, unknown>,
+    turn: Turn,
+  ): Promise<{ out: string; step?: string; images?: Array<{ mimeType: string; data: string }> }> {
     const blocked = disabledBuiltinToolMessage(name, this.pluginMap());
     if (blocked) return { out: blocked };
     switch (name) {
@@ -2313,9 +2650,13 @@ export class Assistant {
           };
         }
         const devs = await this.ask(id, "cu.devices", {} as Record<string, never>, 15_000);
+        const desktopReady = status.desktopReady ?? status.installed;
         const lines = [
-          `电脑：${this.deviceName(id)} | platform=${status.platform} | installed=${status.installed ? "yes" : "no"}${status.version ? ` v${status.version}` : ""}`,
-          `桌面目标：${devs.host.id} (${devs.host.label}, online=${devs.host.online ? "yes" : "no"}, supported=${devs.host.supported ? "yes" : "no"})`,
+          `电脑：${this.deviceName(id)} | platform=${status.platform} | desktopReady=${desktopReady ? "yes" : "no"} | installed=${status.installed ? "yes" : "no"}${status.version ? ` v${status.version}` : ""}`,
+          ...(!desktopReady
+            ? ["警告：该电脑尚未安装或缺少 OpenCU 桌面引擎二进制（opencu-engine），暂时无法操控桌面应用，请先在「设置 › 插件中心」安装。"]
+            : []),
+          `桌面目标：${devs.host.id} (${devs.host.label}, online=${desktopReady && devs.host.online ? "yes" : "no"}, supported=${devs.host.supported ? "yes" : "no"})`,
           ...(devs.android.length
             ? devs.android.map((a) => `Android 设备：${a.id} (${a.label}, online=${a.online ? "yes" : "no"}, supported=${a.supported ? "yes" : "no"})`)
             : ["Android 设备：无"]),
@@ -2383,8 +2724,28 @@ export class Assistant {
           consentRaw && typeof consentRaw === "object"
             ? `consentPending=等待用户在电脑弹窗中点击同意授权应用「${String((consentRaw as Record<string, unknown>).app ?? "目标应用")}」`
             : "";
+        const images: Array<{ mimeType: string; data: string }> = [];
+        for (const c of r.content ?? []) {
+          if (
+            images.length === 0 &&
+            c.type === "image" &&
+            typeof c.data === "string" &&
+            c.data.length > 0 &&
+            c.data.length <= MAX_TOOL_IMAGE_BASE64_CHARS
+          ) {
+            images.push({ mimeType: c.mimeType || "image/png", data: c.data });
+          }
+        }
+        if (
+          images.length === 0 &&
+          typeof r.screenshotBase64 === "string" &&
+          r.screenshotBase64.length > 0 &&
+          r.screenshotBase64.length <= MAX_TOOL_IMAGE_BASE64_CHARS
+        ) {
+          images.push({ mimeType: "image/png", data: r.screenshotBase64 });
+        }
         const textParts = (r.content ?? [])
-          .map((c) => (typeof c.text === "string" ? c.text : c.mimeType ? `[${c.mimeType}]` : ""))
+          .map((c) => (typeof c.text === "string" ? c.text : c.mimeType ? `[已附带 ${c.mimeType} 截图]` : ""))
           .filter(Boolean);
         const body = [
           `sessionId=${r.sessionId} ok=${r.ok} platform=${r.platform} mode=${r.mode} ownership=${r.ownership}`,
@@ -2396,7 +2757,8 @@ export class Assistant {
           .filter(Boolean)
           .join("\n")
           .slice(0, 8000);
-        return { out: body || "ok", step: `OpenCU ${toolName}` };
+        return { out: body || "ok", step: `OpenCU ${toolName}`, ...(images.length ? { images } : {}) };
+
       }
       default: {
         const pluginResult = await executePluginTool(name, input, {
@@ -3159,6 +3521,17 @@ export class Assistant {
     for (const v of this.voices) v.notice(notice);
     this.event({ kind: "notice", msg: `${notice.kind}${notice.verdict ? `/${notice.verdict}` : ""}: ${notice.title} — ${clip(notice.body, 120)}`, data: { agent: notice.agent, phones: this.sinks.size, calls: this.voices.size } });
     this.boardChanged();
+    if (!notice.targetIdentity?.startsWith("side-wake:")) {
+      this.sideHook?.({
+        sourceKind: "agent_notice",
+        speaker: "system",
+        userText: [notice.title, notice.body, notice.details].filter(Boolean).join("\n"),
+        dedupKey: `notice:${notice.id}`,
+        urgent: notice.kind === "blocked" || notice.verdict === "decide",
+        sourceAgentKey: notice.agent,
+        sourceTaskId: notice.taskId,
+      });
+    }
     return notice;
   }
 
@@ -3257,8 +3630,8 @@ export class Assistant {
   ): Promise<void> {
     const titleShort = clip(task.title, 28);
     const schedLabel = task.scheduledTime ? `${task.dateKey} ${task.scheduledTime}` : task.dateKey;
-    if (!this.llm) {
-      const fallback = `日历定时任务到点了（${schedLabel}）：${task.title}${task.goal ? `。目标：${task.goal}` : ""}。当前文字模型未配置，尚未核查。`;
+    if (!this.llm && !(this.executionMode === "acp" && this.acpConfig?.harness)) {
+      const fallback = `日历定时任务到点了（${schedLabel}）：${task.title}${task.goal ? `。目标：${task.goal}` : ""}。当前文字模型与 ACP 引擎均未配置，尚未核查。`;
       if (!this.isCalendarOccurrenceCurrent(fence)) return;
       const splitFallback = splitCalendarNoticeBodyAndDetails(fallback);
       await this.emit({
@@ -3363,6 +3736,14 @@ export class Assistant {
           // Non-fatal: calendar notice & trace are already persisted.
         }
       }
+      this.sideHook?.({
+        sourceKind: "calendar_trigger",
+        speaker: "system",
+        userText: `日历任务「${currentCheck.latest.title}」执行结果：${clip(rawReply, 1500)}`,
+        dedupKey: `cal:${currentCheck.latest.id}:${fence.dueAt}`,
+        sourceTaskId: currentCheck.latest.id,
+        sourceAgentKey: currentCheck.latest.assigneeAgentKey,
+      });
       this.event({ kind: "reminder", msg: `calendar task triggered: ${task.id} (${latestTitleShort})` });
     } catch (err) {
       if (!this.isCalendarOccurrenceCurrent(fence)) {

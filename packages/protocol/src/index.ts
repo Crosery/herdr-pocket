@@ -1821,6 +1821,10 @@ export interface RpcMethods {
       root?: string;
       diff?: boolean;
       maxChars?: number;
+      /** Include structured `[Readable Content]` extraction in snapshot (defaults to true). */
+      extractText?: boolean;
+      /** Return a fresh compact snapshot right after scroll/click to cut round-trips. */
+      snapshotAfter?: boolean;
       /** Optional max bytes / chars limit for `fetch` / `net_body` (overrides default 256 KiB cap). */
       maxBytes?: number;
       /** Optional local file path to save fetched body or network response body directly without truncation. */
@@ -2023,6 +2027,10 @@ export interface RpcMethods {
     result: {
       enabled: boolean;
       installed: boolean;
+      /** True only when the native desktop OpenCU engine executable is actually present and runnable. */
+      desktopReady?: boolean;
+      /** True when the Android OpenCU bridge jar/launcher is present. */
+      androidReady?: boolean;
       platform: ComputerUsePlatform;
       arch: string;
       supported: boolean;
@@ -2164,6 +2172,54 @@ export interface RpcMethods {
   "cu.stop": {
     params: { sessionId?: string; all?: boolean; reason?: string; actor: "user" };
     result: { ok: boolean; stoppedSessions: string[]; ownership: ComputerUseOwnership };
+  };
+  /** Discover installed ACP-capable agent harnesses on a host computer (Orca-style ACP dual-mode). */
+  "acp.harnesses": {
+    params: { refresh?: boolean };
+    result: {
+      harnesses: AcpHarnessInfoView[];
+    };
+  };
+  /** List available models reported by an ACP harness on a host computer. */
+  "acp.models": {
+    params: { harness: string; refresh?: boolean };
+    result: {
+      harness: string;
+      models: AcpModelOptionView[];
+      error?: string;
+    };
+  };
+  /** Run one personal-assistant prompt turn through an ACP harness with ordered multi-model/harness fallback. */
+  "acp.prompt": {
+    params: {
+      sessionKey: string;
+      prompt: string;
+      system?: string;
+      harness: string;
+      model?: string;
+      effort?: string;
+      fallbacks?: AcpFallbackCandidate[];
+      permissionMode?: "auto" | "ask";
+      cwd?: string;
+      timeoutMs?: number;
+    };
+    result: {
+      ok: boolean;
+      text: string;
+      usedHarness?: string;
+      usedModel?: string;
+      fellBack?: boolean;
+      fallbackReason?: string;
+      /** True when all local ACP candidates are unavailable and relay should fall back to Model Mode. */
+      fallbackToModelMode?: boolean;
+      steps?: string[];
+      error?: string;
+    };
+  };
+  /** Cancel an in-flight ACP prompt turn on a host computer. */
+  "acp.cancel": {
+    params: { sessionKey: string };
+    result: { ok: boolean };
   };
   /** List crash-interrupted tracked agents, live sessions, & stopped Uniflo root sessions for fast `/resume` & recovery. */
   "restore.list": {
@@ -3572,6 +3628,88 @@ export interface VoiceView {
   key: KeyView;
 }
 
+export type AssistantExecutionMode = "model" | "acp";
+
+export interface AcpModelOptionView {
+  id: string;
+  label?: string;
+  isDefault?: boolean;
+}
+
+export interface AcpHarnessInfoView {
+  id: string;
+  label: string;
+  available: boolean;
+  command: string;
+  args: string[];
+  supportsModelSelect: boolean;
+  supportsSessionResume: boolean;
+  version?: string;
+  models?: AcpModelOptionView[];
+}
+
+export interface AcpFallbackCandidate {
+  harness?: string;
+  model?: string;
+  effort?: string;
+}
+
+export interface AssistantAcpConfig {
+  /** Target host device id running the ACP harness; omitted picks the first online host. */
+  deviceId?: string;
+  /** Primary ACP harness id (e.g. "omp", "claude", "codex", "opencode", "gemini", "cursor"). */
+  harness: string;
+  /** Free-form model id selected for the ACP harness (empty = harness default). */
+  model?: string;
+  /** Optional reasoning effort level. */
+  effort?: string;
+  /** Ordered fallback chain tried automatically when the primary model/harness fails or rate-limits. */
+  fallbacks?: AcpFallbackCandidate[];
+  /** Seamlessly fall back to Relay Model Mode if all local ACP candidates are offline/failed (default true). */
+  fallbackToModel?: boolean;
+  /** Tool permission policy inside ACP ("auto" approves read-only/safe ops; "ask" escalates). */
+  permissionMode?: "auto" | "ask";
+}
+
+export interface AssistantSubAssistantConfig {
+  /** Whether the Ibuki-style background sub-assistant ("从助理") triage pipeline is active (default true). */
+  enabled: boolean;
+  /** Independent background model; null/omitted reuses the main assistant model chain. */
+  model?: ModelRef | null;
+  /** Automatically extract, merge, and update durable memories (default true). */
+  autoMemory: boolean;
+  /** Automatically strike completed calendar tasks and create dynamic scheduled tasks (default true). */
+  autoCalendar: boolean;
+  /** Proactively wake the main assistant on urgent/important events with anti-spam discipline (default true). */
+  autoWake: boolean;
+  /** Debounce merge window in ms (centralized default when omitted). */
+  debounceMs?: number;
+}
+
+export interface AssistantConnectorConfig {
+  id: string;
+  kind: "feishu" | "rss" | "webhook" | "telegram" | "qq";
+  label: string;
+  enabled: boolean;
+  endpoint?: string;
+  /** Optional target calendar routine key / interval for RSS polling. */
+  pollIntervalMin?: number;
+  note?: string;
+}
+
+export interface SideAssistantAuditEntry {
+  id: string;
+  ts: number;
+  sourceKind: string;
+  skippedReason?: string;
+  modelUsed?: string;
+  summary: string;
+  memoryOps: Array<{ op: string; title: string; nodeId?: string; evidence?: string }>;
+  calendarOps: Array<{ op: string; title: string; taskId?: string; dueLabel?: string; evidence?: string }>;
+  wokeMain?: { topic: string; reason: string; urgency: string } | null;
+  rejectedOps?: Array<{ kind: string; reason: string }>;
+}
+
 export interface AssistantConfigView {
   /** Goes up with every change; a change sent with an older `rev` is refused (someone else changed it first). */
   rev: number;
@@ -3581,6 +3719,16 @@ export interface AssistantConfigView {
   /** Tried in this order: the first is the main model, the rest step in when one fails or stays silent. */
   models: ModelRef[];
   voice: VoiceView;
+  /** Assistant runtime mode: direct cloud/local model mode ("model") or Orca-style ACP agent harness ("acp"). */
+  executionMode?: AssistantExecutionMode;
+  /** ACP harness configuration when `executionMode === "acp"`. */
+  acp?: AssistantAcpConfig;
+  /** Ibuki-style background sub-assistant ("从助理") configuration. */
+  subAssistant?: AssistantSubAssistantConfig;
+  /** External IM & RSS connectors feeding the assistant / sub-assistant pipeline. */
+  connectors?: AssistantConnectorConfig[];
+  /** Whether the user has completed the opt-in inline Assistant initialization guide. */
+  onboardingCompleted?: boolean;
   /** Whether a phone has changed anything (reset goes back to the server's settings). */
   edited: boolean;
   updatedAt?: number;
@@ -3618,9 +3766,15 @@ export interface AssistantConfigChange {
   providers?: ProviderPatch[];
   models?: ModelRef[];
   voice?: VoicePatch;
+  executionMode?: AssistantExecutionMode;
+  acp?: Partial<AssistantAcpConfig> | null;
+  subAssistant?: Partial<AssistantSubAssistantConfig>;
+  connectors?: AssistantConnectorConfig[];
+  onboardingCompleted?: boolean;
   /** Drop every phone change and go back to the server's settings (keys a phone set are removed too). */
   reset?: boolean;
 }
+
 
 /** One short request to a model, to see that it answers and how fast. */
 export interface ModelTestResult {

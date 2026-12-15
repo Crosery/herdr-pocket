@@ -11,6 +11,7 @@ import type { ModelAuth, ModelProtocol } from "@herdr-pocket/protocol";
 
 export type ContentBlock =
   | { type: "text"; text: string }
+  | { type: "image"; mimeType: string; data: string }
   | { type: "tool_use"; id: string; name: string; input: unknown }
   | { type: "tool_result"; tool_use_id: string; content: string; is_error?: boolean };
 
@@ -83,6 +84,22 @@ export interface LlmConfig {
 const SLOW_MS = 8_000;
 const QUOTA_COOLDOWN_MS = 5 * 60_000;
 const QUOTA_ERROR_RE = /\b429\b|quota exhausted|insufficient_quota|weekly limit|FreeUsageLimitError|rate[ _-]?limit/i;
+const VISION_UNSUPPORTED_RE = /\b400\b|\b422\b/i;
+const VISION_UNSUPPORTED_DETAIL_RE = /image_url|input_image|inlineData|vision|multimodal|image.*not\s+support|unsupported.*image|does not support image/i;
+
+function hasImageBlocks(messages: Msg[]): boolean {
+  return messages.some((m) => Array.isArray(m.content) && m.content.some((b) => b.type === "image"));
+}
+
+function stripImageBlocks(messages: Msg[]): Msg[] {
+  return messages.map((m) => {
+    if (!Array.isArray(m.content)) return m;
+    const next: ContentBlock[] = m.content.map((b) =>
+      b.type === "image" ? { type: "text", text: `[当前模型不支持图片输入，已省略 ${b.mimeType || "image"} 截图，请依据文字状态继续]` } : b,
+    );
+    return { ...m, content: next };
+  });
+}
 
 export class LlmError extends Error {}
 
@@ -105,7 +122,23 @@ export function makeLlm(cfg: LlmConfig): Llm {
       const key = `${t.provider}\0${t.model}\0${t.baseUrl}`;
       const label = `${t.provider}:${t.model}`;
       try {
-        const r = await once(t, cfg, req);
+        let r: LlmResult;
+        try {
+          r = await once(t, cfg, req);
+        } catch (firstErr) {
+          const firstMsg = (firstErr as Error).message ?? "";
+          if (
+            !req.signal?.aborted &&
+            hasImageBlocks(req.messages) &&
+            VISION_UNSUPPORTED_RE.test(firstMsg) &&
+            VISION_UNSUPPORTED_DETAIL_RE.test(firstMsg)
+          ) {
+            cfg.log?.(`${label} rejected image blocks; retrying text-only`);
+            r = await once(t, cfg, { ...req, messages: stripImageBlocks(req.messages) });
+          } else {
+            throw firstErr;
+          }
+        }
         cooldownUntil.delete(key);
         const ms = Date.now() - t0;
         if (ms > SLOW_MS) cfg.log?.(`${label} slow: ${ms}ms`);
@@ -115,6 +148,7 @@ export function makeLlm(cfg: LlmConfig): Llm {
         if (req.signal?.aborted) throw e;
         const msg = (e as Error).message;
         if (QUOTA_ERROR_RE.test(msg)) {
+
           cooldownUntil.set(key, Date.now() + QUOTA_COOLDOWN_MS);
           cfg.log?.(`${label} failed (cooldown 5m) after ${Date.now() - t0}ms: ${msg.slice(0, 200)}`);
         } else {
@@ -557,13 +591,22 @@ async function* ndjson(body: AsyncIterable<Uint8Array>): AsyncGenerator<any> {
 // Anthropic Messages
 // ---------------------------------------------------------------------------
 
+function toAnthropicContent(content: string | ContentBlock[]): string | Array<Record<string, unknown>> {
+  if (typeof content === "string") return content;
+  return content.map((b) =>
+    b.type === "image"
+      ? { type: "image", source: { type: "base64", media_type: b.mimeType || "image/png", data: b.data } }
+      : b,
+  );
+}
+
 function anthropicBody(t: LlmTarget, req: LlmRequest): Record<string, unknown> {
   return {
     model: t.model,
     max_tokens: req.maxTokens ?? 1200,
     stream: true,
     system: req.system,
-    messages: req.messages.map(({ role, content }) => ({ role, content })),
+    messages: req.messages.map(({ role, content }) => ({ role, content: toAnthropicContent(content) })),
     ...(req.tools.length ? { tools: req.tools } : {}),
   };
 }
@@ -657,7 +700,17 @@ export function toOpenaiMessages(msgs: Msg[]): Array<Record<string, unknown>> {
       continue;
     }
     for (const b of m.content) if (b.type === "tool_result") out.push({ role: "tool", tool_call_id: b.tool_use_id, content: b.content });
-    if (text) out.push({ role: "user", content: text });
+    const images = m.content.filter((b): b is Extract<ContentBlock, { type: "image" }> => b.type === "image");
+    if (images.length) {
+      const parts: Array<Record<string, unknown>> = [];
+      if (text) parts.push({ type: "text", text });
+      for (const img of images) {
+        parts.push({ type: "image_url", image_url: { url: `data:${img.mimeType || "image/png"};base64,${img.data}` } });
+      }
+      out.push({ role: "user", content: parts });
+    } else if (text) {
+      out.push({ role: "user", content: text });
+    }
   }
   return out;
 }
@@ -739,7 +792,17 @@ export function toResponsesInput(msgs: Msg[]): Array<Record<string, unknown>> {
     for (const b of m.content) {
       if (b.type === "tool_result") out.push({ type: "function_call_output", call_id: b.tool_use_id, output: b.content });
     }
-    if (text) out.push({ role: "user", content: text });
+    const images = m.content.filter((b): b is Extract<ContentBlock, { type: "image" }> => b.type === "image");
+    if (images.length) {
+      const parts: Array<Record<string, unknown>> = [];
+      if (text) parts.push({ type: "input_text", text });
+      for (const img of images) {
+        parts.push({ type: "input_image", image_url: `data:${img.mimeType || "image/png"};base64,${img.data}` });
+      }
+      out.push({ role: "user", content: parts });
+    } else if (text) {
+      out.push({ role: "user", content: text });
+    }
   }
   return out;
 }
@@ -838,6 +901,8 @@ export function toGeminiContents(msgs: Msg[]): Array<Record<string, unknown>> {
     for (const b of m.content) {
       if (b.type === "text" && b.text) {
         parts.push({ text: b.text });
+      } else if (b.type === "image" && b.data) {
+        parts.push({ inlineData: { mimeType: b.mimeType || "image/png", data: b.data } });
       } else if (b.type === "tool_use") {
         idToName.set(b.id, b.name);
         parts.push({ functionCall: { name: b.name, args: (b.input && typeof b.input === "object" ? b.input : {}) as Record<string, unknown> } });
@@ -929,7 +994,12 @@ function toOllamaMessages(msgs: Msg[]): Array<Record<string, unknown>> {
       continue;
     }
     for (const b of m.content) if (b.type === "tool_result") out.push({ role: "tool", content: b.content });
-    if (text) out.push({ role: "user", content: text });
+    const images = m.content.filter((b): b is Extract<ContentBlock, { type: "image" }> => b.type === "image");
+    if (images.length) {
+      out.push({ role: "user", content: text || "请结合这张截图继续。", images: images.map((img) => img.data) });
+    } else if (text) {
+      out.push({ role: "user", content: text });
+    }
   }
   return out;
 }

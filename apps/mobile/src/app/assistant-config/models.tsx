@@ -125,6 +125,97 @@ export default function ModelsScreen() {
       >
         <WarningCard lines={config.warnings} />
 
+        <SectionHeader title="驱动模式与后台从助理" />
+        <Card style={{ padding: space.md, gap: space.sm }}>
+          <View style={{ flexDirection: "row", gap: space.sm }}>
+            <PocketButton
+              size="sm"
+              variant={(config.executionMode ?? "model") === "model" ? "primary" : "soft"}
+              disabled={busy}
+              onPress={() =>
+                void (async () => {
+                  setBusy(true);
+                  try {
+                    await changeConfig({ executionMode: "model" });
+                    setToast({ text: "已切换为模型直连模式" });
+                  } catch (e) {
+                    setToast({ text: (e as Error).message });
+                  } finally {
+                    setBusy(false);
+                  }
+                })()
+              }
+            >
+              模型直连
+            </PocketButton>
+            <PocketButton
+              size="sm"
+              variant={config.executionMode === "acp" ? "primary" : "soft"}
+              disabled={busy}
+              onPress={() =>
+                void (async () => {
+                  setBusy(true);
+                  try {
+                    await changeConfig({
+                      executionMode: "acp",
+                      acp: {
+                        harness: config.acp?.harness || "omp",
+                        fallbackToModel: config.acp?.fallbackToModel !== false,
+                      },
+                    });
+                    setToast({ text: "已切换为 ACP Agent Harness 模式" });
+                  } catch (e) {
+                    setToast({ text: (e as Error).message });
+                  } finally {
+                    setBusy(false);
+                  }
+                })()
+              }
+            >
+              ACP Harness
+            </PocketButton>
+          </View>
+          {config.executionMode === "acp" ? (
+            <Text style={{ color: p.muted, fontSize: 12.5, lineHeight: 18 }}>
+              当前主 Harness：{config.acp?.harness || "omp"}
+              {config.acp?.model ? ` / ${config.acp.model}` : "（默认模型）"}
+              {config.acp?.fallbackToModel !== false ? " · 本地不可用时自动回退模型模式" : ""}
+            </Text>
+          ) : null}
+          <RowDivider />
+          <Row
+            icon="auto-fix"
+            title="后台从助理自动记忆与日历复盘"
+            sub={
+              config.subAssistant?.enabled !== false
+                ? "已开启：自动提炼更新记忆、划掉已完成日历项并按需唤醒主助理"
+                : "已暂停：点此重新开启后台从助理"
+            }
+            right={<Pill text={config.subAssistant?.enabled !== false ? "已开启" : "已暂停"} />}
+            onPress={() =>
+              void (async () => {
+                setBusy(true);
+                try {
+                  const nextOn = config.subAssistant?.enabled === false;
+                  await changeConfig({
+                    subAssistant: {
+                      enabled: nextOn,
+                      autoMemory: nextOn,
+                      autoCalendar: nextOn,
+                      autoWake: nextOn,
+                    },
+                  });
+                  setToast({ text: nextOn ? "已开启后台从助理" : "已暂停后台从助理" });
+                } catch (e) {
+                  setToast({ text: (e as Error).message });
+                } finally {
+                  setBusy(false);
+                }
+              })()
+            }
+          />
+        </Card>
+
         <SectionHeader
           title="正在用"
           right={

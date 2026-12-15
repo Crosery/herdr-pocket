@@ -369,6 +369,11 @@ export class Relay {
       memoryMesh: this.memoryMesh,
       webSearch: () => this.config.webSearch().effective,
       llm: this.buildLlm(),
+      subLlm: this.buildSubLlm(),
+      executionMode: this.eff.executionMode,
+      acp: this.eff.acp,
+      subAssistant: this.eff.subAssistant,
+      connectors: this.eff.connectors,
       model: opts.llm ? "test" : (this.eff.targets[0]?.model ?? this.eff.fallbackTargets?.[0]?.model),
       name: this.eff.name,
       voice: !!this.eff.live?.apiKey,
@@ -404,12 +409,34 @@ export class Relay {
       : undefined;
   }
 
+  /** Dedicated model client for the Ibuki-style background sub-assistant ("从助理"). */
+  private buildSubLlm(): Llm | undefined {
+    if (this.opts.llm) return this.opts.llm;
+    const e = this.eff;
+    const targets = [...(e.subTargets ?? []), ...e.targets, ...(e.fallbackTargets ?? [])];
+    const seen = new Set<string>();
+    const dedup = targets.filter((t) => {
+      const k = `${t.provider}\0${t.model}\0${t.baseUrl}`;
+      if (seen.has(k)) return false;
+      seen.add(k);
+      return true;
+    });
+    return dedup.length
+      ? makeLlm({ targets: dedup, firstByteMs: e.firstByteMs, log: (m) => this.events.record({ kind: "side.model", level: /fail|error|refus/i.test(m) ? "warn" : "info", msg: m }) })
+      : undefined;
+  }
+
   /** A phone changed the configuration or a prompt: the next message or call uses it, and the other phones are told. */
   private reconfigure(what: "config" | "prompts", by: string, change: string): void {
     if (what === "prompts") setPromptEdits(this.config.promptEdits());
     this.eff = this.config.effective();
     this.assistant.useModels({
       llm: this.buildLlm(),
+      subLlm: this.buildSubLlm(),
+      executionMode: this.eff.executionMode,
+      acp: this.eff.acp,
+      subAssistant: this.eff.subAssistant,
+      connectors: this.eff.connectors,
       model: this.opts.llm ? "test" : (this.eff.targets[0]?.model ?? this.eff.fallbackTargets?.[0]?.model),
       name: this.eff.name,
       voice: !!this.eff.live?.apiKey,
@@ -1617,6 +1644,90 @@ export class Relay {
     if (req.method === "DELETE" && path === "/v1/assistant/thread") {
       this.assistant.clear();
       sendJson(res, 200, { ok: true });
+      return;
+    }
+    if (req.method === "GET" && path === "/v1/assistant/side-audit") {
+      const parsedUrl = new URL(req.url ?? "/", "http://relay");
+      const limit = Number(parsedUrl.searchParams.get("limit") ?? 30);
+      sendJson(res, 200, { items: this.assistant.listSideAudit(Number.isFinite(limit) ? limit : 30) });
+      return;
+    }
+    if (req.method === "GET" && path === "/v1/assistant/acp/harnesses") {
+      const parsedUrl = new URL(req.url ?? "/", "http://relay");
+      const reqDevice = parsedUrl.searchParams.get("deviceId")?.trim() || this.eff.acp.deviceId;
+      const refresh = parsedUrl.searchParams.get("refresh") === "1";
+      const onlineHosts = this.devices().filter((d) => d.kind === "host" && d.online);
+      const target = (reqDevice ? onlineHosts.find((d) => d.id === reqDevice) : undefined) ?? onlineHosts[0];
+      if (!target) {
+        sendJson(res, 200, { deviceId: null, harnesses: [] });
+        return;
+      }
+      try {
+        const result = await this.callHost(target.id, "acp.harnesses", { refresh }, 15_000);
+        sendJson(res, 200, { deviceId: target.id, deviceName: target.name, harnesses: result.harnesses });
+      } catch (e) {
+        sendJson(res, 200, { deviceId: target.id, deviceName: target.name, harnesses: [], error: (e as Error).message });
+      }
+      return;
+    }
+    if (req.method === "GET" && path === "/v1/assistant/acp/models") {
+      const parsedUrl = new URL(req.url ?? "/", "http://relay");
+      const reqDevice = parsedUrl.searchParams.get("deviceId")?.trim() || this.eff.acp.deviceId;
+      const harness = parsedUrl.searchParams.get("harness")?.trim() || this.eff.acp.harness || "omp";
+      const refresh = parsedUrl.searchParams.get("refresh") === "1";
+      const onlineHosts = this.devices().filter((d) => d.kind === "host" && d.online);
+      const target = (reqDevice ? onlineHosts.find((d) => d.id === reqDevice) : undefined) ?? onlineHosts[0];
+      if (!target) {
+        sendJson(res, 200, { deviceId: null, harness, models: [] });
+        return;
+      }
+      try {
+        const result = await this.callHost(target.id, "acp.models", { harness, refresh }, 20_000);
+        sendJson(res, 200, { deviceId: target.id, ...result });
+      } catch (e) {
+        sendJson(res, 200, { deviceId: target.id, harness, models: [], error: (e as Error).message });
+      }
+      return;
+    }
+    if (req.method === "POST" && path === "/v1/assistant/onboarding/apply") {
+      const body = (await readJson(req, 64 * 1024)) ?? {};
+      const by = auth === "admin" ? "admin" : auth.name;
+      const presetIds = Array.isArray(body.presets) ? body.presets.filter((x): x is string => typeof x === "string") : [];
+      const patch: AssistantConfigChange = {
+        rev: this.eff.view.rev,
+        onboardingCompleted: true,
+        ...(body.executionMode === "model" || body.executionMode === "acp" ? { executionMode: body.executionMode } : {}),
+        ...(body.acp && typeof body.acp === "object" ? { acp: body.acp as AssistantConfigChange["acp"] } : {}),
+        ...(body.subAssistant && typeof body.subAssistant === "object"
+          ? { subAssistant: body.subAssistant as AssistantConfigChange["subAssistant"] }
+          : {}),
+        ...(Array.isArray(body.connectors) ? { connectors: body.connectors as AssistantConfigChange["connectors"] } : {}),
+      };
+      try {
+        const said = this.config.apply(patch, by);
+        this.reconfigure("config", by, `onboarding: ${said}`);
+        const seeded = this.assistant.applyOnboardingPresets(presetIds);
+        sendJson(res, 200, { config: this.eff.view, seededTasks: seeded.created.length, existingPresets: seeded.existing });
+      } catch (e) {
+        if (e instanceof ConfigError) sendError(res, e.status, e.code, e.message);
+        else throw e;
+      }
+      return;
+    }
+    if (req.method === "POST" && path === "/v1/assistant/connectors/ingest") {
+      const body = (await readJson(req, 64 * 1024)) ?? {};
+      const connectorId = str(body.connectorId, 48) ?? "custom";
+      const sourceLabel = str(body.sourceLabel, 64);
+      const textBody = str(body.text, 4000) ?? "";
+      const dedupKey = str(body.dedupKey, 128);
+      const result = this.assistant.ingestConnectorEvent({
+        connectorId,
+        sourceLabel,
+        text: textBody,
+        urgent: body.urgent === true,
+        dedupKey,
+      });
+      sendJson(res, 200, result);
       return;
     }
     if (path === "/v1/assistant/web-search") {

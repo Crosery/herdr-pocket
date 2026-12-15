@@ -12,8 +12,13 @@
 import { createCipheriv, createDecipheriv, createHmac, randomBytes } from "node:crypto";
 import { readFileSync, writeFileSync } from "node:fs";
 import type {
+  AcpFallbackCandidate,
+  AssistantAcpConfig,
   AssistantConfigChange,
   AssistantConfigView,
+  AssistantConnectorConfig,
+  AssistantExecutionMode,
+  AssistantSubAssistantConfig,
   ConfigSource,
   KeyView,
   ModelAuth,
@@ -58,6 +63,13 @@ export interface ServerSetup {
 export interface EffectiveConfig {
   targets: LlmTarget[];
   fallbackTargets?: LlmTarget[];
+  /** Dedicated model targets for the Ibuki-style background sub-assistant ("从助理"). */
+  subTargets?: LlmTarget[];
+  executionMode: AssistantExecutionMode;
+  acp: AssistantAcpConfig;
+  subAssistant: AssistantSubAssistantConfig;
+  connectors: AssistantConnectorConfig[];
+  onboardingCompleted: boolean;
   name: string;
   firstByteMs?: number;
   live?: LiveConfig;
@@ -109,8 +121,120 @@ interface Saved {
   providers: Record<string, SavedProvider>;
   models?: ModelRef[];
   voice?: SavedVoice;
+  executionMode?: AssistantExecutionMode;
+  acp?: AssistantAcpConfig;
+  subAssistant?: AssistantSubAssistantConfig;
+  connectors?: AssistantConnectorConfig[];
+  onboardingCompleted?: boolean;
   updatedAt?: number;
   updatedBy?: string;
+}
+
+const DEFAULT_ACP_CONFIG: AssistantAcpConfig = {
+  harness: "omp",
+  fallbackToModel: true,
+  permissionMode: "auto",
+  fallbacks: [],
+};
+
+const DEFAULT_SUB_ASSISTANT_DEBOUNCE_MS = 2_500;
+const MIN_SUB_ASSISTANT_DEBOUNCE_MS = 250;
+const MAX_SUB_ASSISTANT_DEBOUNCE_MS = 30_000;
+const MAX_ACP_FALLBACKS = 8;
+const MAX_CONNECTORS = 24;
+
+const DEFAULT_SUB_ASSISTANT_CONFIG: AssistantSubAssistantConfig = {
+  enabled: true,
+  model: null,
+  autoMemory: true,
+  autoCalendar: true,
+  autoWake: true,
+  debounceMs: DEFAULT_SUB_ASSISTANT_DEBOUNCE_MS,
+};
+
+function sanitizeAcpConfig(raw: Partial<AssistantAcpConfig> | undefined, base: AssistantAcpConfig): AssistantAcpConfig {
+  if (!raw) return { ...base, fallbacks: [...(base.fallbacks ?? [])] };
+  const harness = text(raw.harness, 40) ?? base.harness ?? "omp";
+  const deviceId = raw.deviceId === "" ? undefined : (text(raw.deviceId, 80) ?? base.deviceId);
+  const model = raw.model === "" ? undefined : (text(raw.model, 120) ?? base.model);
+  const effort = raw.effort === "" ? undefined : (text(raw.effort, 32) ?? base.effort);
+  const fallbackToModel = typeof raw.fallbackToModel === "boolean" ? raw.fallbackToModel : (base.fallbackToModel ?? true);
+  const permissionMode = raw.permissionMode === "ask" || raw.permissionMode === "auto" ? raw.permissionMode : (base.permissionMode ?? "auto");
+  let fallbacks: AcpFallbackCandidate[] = [...(base.fallbacks ?? [])];
+  if (Array.isArray(raw.fallbacks)) {
+    fallbacks = [];
+    for (const item of raw.fallbacks.slice(0, MAX_ACP_FALLBACKS)) {
+      if (!item || typeof item !== "object") continue;
+      const fh = text(item.harness, 40);
+      const fm = text(item.model, 120);
+      const fe = text(item.effort, 32);
+      if (!fh && !fm) continue;
+      fallbacks.push({ ...(fh ? { harness: fh } : {}), ...(fm ? { model: fm } : {}), ...(fe ? { effort: fe } : {}) });
+    }
+  }
+  return {
+    harness,
+    ...(deviceId ? { deviceId } : {}),
+    ...(model ? { model } : {}),
+    ...(effort ? { effort } : {}),
+    fallbacks,
+    fallbackToModel,
+    permissionMode,
+  };
+}
+
+function sanitizeSubAssistantConfig(
+  raw: Partial<AssistantSubAssistantConfig> | undefined,
+  base: AssistantSubAssistantConfig,
+): AssistantSubAssistantConfig {
+  if (!raw) return { ...base };
+  const enabled = typeof raw.enabled === "boolean" ? raw.enabled : base.enabled;
+  const autoMemory = typeof raw.autoMemory === "boolean" ? raw.autoMemory : base.autoMemory;
+  const autoCalendar = typeof raw.autoCalendar === "boolean" ? raw.autoCalendar : base.autoCalendar;
+  const autoWake = typeof raw.autoWake === "boolean" ? raw.autoWake : base.autoWake;
+  let model = base.model ?? null;
+  if (raw.model === null) {
+    model = null;
+  } else if (raw.model && typeof raw.model === "object") {
+    const p = text(raw.model.provider, 40);
+    const m = text(raw.model.model, 120);
+    model = p && m ? { provider: p, model: m } : null;
+  }
+  const rawDebounce = typeof raw.debounceMs === "number" && Number.isFinite(raw.debounceMs) ? Math.round(raw.debounceMs) : (base.debounceMs ?? DEFAULT_SUB_ASSISTANT_DEBOUNCE_MS);
+  const debounceMs = Math.max(MIN_SUB_ASSISTANT_DEBOUNCE_MS, Math.min(MAX_SUB_ASSISTANT_DEBOUNCE_MS, rawDebounce));
+  return { enabled, model, autoMemory, autoCalendar, autoWake, debounceMs };
+}
+
+function sanitizeConnectors(raw: unknown): AssistantConnectorConfig[] {
+  if (!Array.isArray(raw)) return [];
+  const validKinds = new Set(["feishu", "rss", "webhook", "telegram", "qq"]);
+  const out: AssistantConnectorConfig[] = [];
+  const seen = new Set<string>();
+  for (const item of raw.slice(0, MAX_CONNECTORS)) {
+    if (!item || typeof item !== "object") continue;
+    const obj = item as Record<string, unknown>;
+    const id = text(obj.id, 48);
+    const kind = typeof obj.kind === "string" && validKinds.has(obj.kind) ? (obj.kind as AssistantConnectorConfig["kind"]) : null;
+    const label = text(obj.label, 64);
+    if (!id || !kind || !label || seen.has(id)) continue;
+    seen.add(id);
+    const endpoint = text(obj.endpoint, 512);
+    const note = text(obj.note, 240);
+    const pollIntervalMin =
+      typeof obj.pollIntervalMin === "number" && Number.isFinite(obj.pollIntervalMin)
+        ? Math.max(5, Math.min(1440, Math.round(obj.pollIntervalMin)))
+        : undefined;
+    out.push({
+      id,
+      kind,
+      label,
+      enabled: obj.enabled !== false,
+      ...(endpoint ? { endpoint } : {}),
+      ...(pollIntervalMin !== undefined ? { pollIntervalMin } : {}),
+      ...(note ? { note } : {}),
+    });
+  }
+  return out;
 }
 
 type SavedPrompts = Partial<Record<PromptId, { sealed: Sealed; updatedAt: number; updatedBy: string }>>;
@@ -246,12 +370,37 @@ export class ConfigStore {
         fallbackTargets.push({ ...p.target, model: bt.model });
       }
     }
-    if (!targets.length) warnings.push("没有能用的文字模型：小羊只能说自己还没配好。");
+    const executionMode: AssistantExecutionMode = s.executionMode === "acp" ? "acp" : "model";
+    const acp = sanitizeAcpConfig(s.acp, DEFAULT_ACP_CONFIG);
+    const subAssistant = sanitizeSubAssistantConfig(s.subAssistant, DEFAULT_SUB_ASSISTANT_CONFIG);
+    const connectors = sanitizeConnectors(s.connectors);
+    const onboardingCompleted = Boolean(s.onboardingCompleted);
+
+    const subTargets: LlmTarget[] = [];
+    if (subAssistant.model) {
+      const sp = providers.get(subAssistant.model.provider);
+      if (sp && !sp.issue && sp.target) {
+        subTargets.push({ ...sp.target, model: subAssistant.model.model });
+      }
+    }
+    for (const t of targets) {
+      if (!subTargets.some((x) => x.provider === t.provider && x.model === t.model)) {
+        subTargets.push(t);
+      }
+    }
+
+    if (!targets.length && executionMode !== "acp") warnings.push("没有能用的文字模型：小羊只能说自己还没配好。");
     const voice = this.voice(s, warnings);
     const name = s.name ?? this.base.name ?? "小羊";
     return {
       targets,
       ...(fallbackTargets.length ? { fallbackTargets } : {}),
+      ...(subTargets.length ? { subTargets } : {}),
+      executionMode,
+      acp,
+      subAssistant,
+      connectors,
+      onboardingCompleted,
       name,
       ...(this.base.firstByteMs ? { firstByteMs: this.base.firstByteMs } : {}),
       ...(voice.live ? { live: voice.live } : {}),
@@ -261,7 +410,22 @@ export class ConfigStore {
         providers: [...providers.values()].map((p) => p.view),
         models,
         voice: voice.view,
-        edited: !!(s.name || s.models || (s.voice && Object.keys(s.voice).length) || Object.keys(s.providers).length),
+        executionMode,
+        acp,
+        subAssistant,
+        connectors,
+        onboardingCompleted,
+        edited: !!(
+          s.name ||
+          s.models ||
+          (s.voice && Object.keys(s.voice).length) ||
+          Object.keys(s.providers).length ||
+          s.executionMode ||
+          s.acp ||
+          s.subAssistant ||
+          (s.connectors && s.connectors.length) ||
+          s.onboardingCompleted
+        ),
         ...(s.updatedAt ? { updatedAt: s.updatedAt, updatedBy: s.updatedBy } : {}),
         warnings,
       },
@@ -411,6 +575,45 @@ export class ConfigStore {
       }
       said.push(this.applyVoice(next, change.voice));
     }
+    if (change.executionMode !== undefined) {
+      if (change.executionMode !== "model" && change.executionMode !== "acp") {
+        throw new ConfigError(400, "bad_request", "执行模式仅支持 model 或 acp。");
+      }
+      next.executionMode = change.executionMode;
+      said.push(`mode ${change.executionMode}`);
+    }
+    if (change.acp !== undefined) {
+      if (change.acp === null) {
+        delete next.acp;
+        said.push("acp reset");
+      } else if (typeof change.acp === "object" && !Array.isArray(change.acp)) {
+        const curAcp = sanitizeAcpConfig(next.acp, DEFAULT_ACP_CONFIG);
+        next.acp = sanitizeAcpConfig(change.acp, curAcp);
+        said.push(`acp ${next.acp.harness}${next.acp.model ? `:${next.acp.model}` : ""}`);
+      } else {
+        throw new ConfigError(400, "bad_request", "ACP 配置格式无效。");
+      }
+    }
+    if (change.subAssistant !== undefined) {
+      if (!change.subAssistant || typeof change.subAssistant !== "object" || Array.isArray(change.subAssistant)) {
+        throw new ConfigError(400, "bad_request", "从助理配置格式无效。");
+      }
+      const curSub = sanitizeSubAssistantConfig(next.subAssistant, DEFAULT_SUB_ASSISTANT_CONFIG);
+      next.subAssistant = sanitizeSubAssistantConfig(change.subAssistant, curSub);
+      said.push(`subAssistant ${next.subAssistant.enabled ? "on" : "off"}`);
+    }
+    if (change.connectors !== undefined) {
+      if (!Array.isArray(change.connectors)) {
+        throw new ConfigError(400, "bad_request", "连接器列表需要是数组。");
+      }
+      next.connectors = sanitizeConnectors(change.connectors);
+      said.push(`connectors ${next.connectors.length}`);
+    }
+    if (typeof change.onboardingCompleted === "boolean") {
+      next.onboardingCompleted = change.onboardingCompleted;
+      said.push(`onboarding ${change.onboardingCompleted ? "done" : "reset"}`);
+    }
+
     // Every model must name a provider that is still there.
     const known = new Set([...this.base.targets.map((t) => t.provider), ...Object.keys(next.providers)]);
     for (const [id, provider] of Object.entries(next.providers)) if (provider.deleted) known.delete(id);

@@ -39,7 +39,9 @@ import {
   useToast,
 } from "../../components/PocketUI";
 import { ExtensionSourcesSection, FileIconThemeStorePanel, ThemeStorePanel } from "../../components/ThemeStorePanel";
+import { setAutoWakeSleepingOnOpen, setDefaultAutoResumeEnabled } from "../../lib/autoResume";
 import { assetUrl, openExternalUrl } from "../../lib/bridge";
+
 import { resolveInkSceneArt } from "../../lib/assistantAvatarStore";
 import { AI_BROWSER_HRP_SNIPPETS } from "../../lib/hrpOptional";
 import {
@@ -141,8 +143,15 @@ const AGENT_WORKFLOW_PLUGINS: ReadonlyArray<{
   },
   {
     id: "auto-resume-guard",
-    title: "临时错误自动续跑守卫",
-    about: "识别 429 / 5xx / 网络波动 / 断流并按指数退避续跑，阻断鉴权与欠费误重试",
+    title: "临时错误自动续跑（默认开启）",
+    about: "默认对所有会话开启：识别 429 / 5xx / 网络波动 / 断流并按指数退避续跑，阻断鉴权与欠费误重试",
+    icon: RefreshCw,
+    defaultOn: true,
+  },
+  {
+    id: "orca-click-to-resume",
+    title: "点进休眠/历史会话自动唤醒恢复（Orca 机制）",
+    about: "即使后台进程已退出，点击项目里的历史会话也先无等待展示记录，并按保存的恢复命令快速自动拉起续接",
     icon: RefreshCw,
     defaultOn: true,
   },
@@ -250,6 +259,8 @@ export function PluginsPane({ embedded = false, initialTab = "all" }: { embedded
   const [workflowPluginState, setWorkflowPluginState] = useState<Record<string, boolean>>(() => loadWorkflowPluginPrefs());
 
   const toggleWorkflowPlugin = (id: string, next: boolean) => {
+    if (id === "auto-resume-guard") setDefaultAutoResumeEnabled(next);
+    if (id === "orca-click-to-resume") setAutoWakeSleepingOnOpen(next);
     setWorkflowPluginState((prev) => {
       const updated = { ...prev, [id]: next };
       if (typeof localStorage !== "undefined") {

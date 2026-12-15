@@ -996,7 +996,10 @@ export const AgentDetailPanel = memo(function AgentDetailPanel({
   const [atBottom, setAtBottom] = useState(true);
   const clientCfg = useClientConfig();
   const turnRailEnabled = clientCfg.experimental?.chatTurnRail !== false;
-  const autoResumeEnabled = autoResumeStore.use((s) => s.byAgent[agent.key] === true);
+  const autoResumeEnabled = autoResumeStore.use((s) =>
+    s.byAgent[agent.key] !== undefined ? s.byAgent[agent.key]! : s.defaultEnabled,
+  );
+
   const [autoResumePending, setAutoResumePending] = useState<{
     errorId: string;
     summary: string;

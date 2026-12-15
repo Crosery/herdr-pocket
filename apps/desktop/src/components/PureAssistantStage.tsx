@@ -50,10 +50,21 @@ import { ASSISTANT_CU_AGENT_KEY } from "../lib/aiBrowserPip";
 import { useClientConfig } from "../lib/config";
 import { pluginStore } from "../lib/extensions";
 import { AiBrowserFloatingPiP } from "./AiBrowserFloatingPiP";
+import {
+  AssistantAutomationSpace,
+  AssistantDotCompanionCard,
+  AssistantInlineConfigSpace,
+  AssistantInlineMemoriesSpace,
+  AssistantInlineOnboarding,
+  type AssistantSpaceId,
+} from "./AssistantInlineWorkspace";
 import { liveStore } from "../lib/store";
+import { portalStore } from "../lib/portalClient";
+
 import { importUpstreamItemToBoard, taskBoardStore } from "../lib/taskBoardStore";
 import {
   jumpFromAssistantToAgent,
+  openBrowserHub,
   openSettingsFrame,
   openTasksTab,
   setWorkbenchMode,
@@ -116,8 +127,18 @@ export const PureAssistantStage = memo(function PureAssistantStage() {
   const clientCfg = useClientConfig();
   const installedPlugins = pluginStore.use((s) => s.installed);
 
+  const [activeSpace, setActiveSpace] = useState<AssistantSpaceId>("chat");
+  const [onboardingOpen, setOnboardingOpen] = useState(false);
   const [activeSheet, setActiveSheet] = useState<SheetTab>(null);
   const [addSourceOpen, setAddSourceOpen] = useState(false);
+  const portalItemsById = portalStore.use((s) => s.itemsById);
+  const hasAssistantFloatingPip = useMemo(
+    () =>
+      Object.values(portalItemsById).some(
+        (it) => it && it.agentKey === ASSISTANT_CU_AGENT_KEY && (Boolean(it.aiBrowserSpaceId) || Boolean(it.computerUse)),
+      ),
+    [portalItemsById],
+  );
   const [draftKind, setDraftKind] = useState<Exclude<AssistantSourceKind, "pocket">>("github");
   const [draftFeedKind, setDraftFeedKind] = useState<"github-issues" | "github-releases">("github-issues");
   const [draftName, setDraftName] = useState("");
@@ -400,6 +421,32 @@ export const PureAssistantStage = memo(function PureAssistantStage() {
           </button>
         </div>
 
+        <div className="v3-asst-space-pills" role="tablist" aria-label="助理空间">
+          {(
+            [
+              ["chat", "对话"],
+              ["memories", "记忆"],
+              ["automation", "定时与连接"],
+              ["config", "配置"],
+            ] as const
+          ).map(([id, label]) => (
+            <button
+              key={id}
+              type="button"
+              role="tab"
+              aria-selected={!onboardingOpen && activeSpace === id}
+              data-testid={`assistant-space-tab-${id}`}
+              className={`v3-asst-space-pill${!onboardingOpen && activeSpace === id ? " is-active" : ""}`}
+              onClick={() => {
+                setOnboardingOpen(false);
+                setActiveSpace(id);
+              }}
+            >
+              {label}
+            </button>
+          ))}
+        </div>
+
         <div className="v3-asst-topbar-right">
           <PocketIconButton
             size="sm"
@@ -428,10 +475,13 @@ export const PureAssistantStage = memo(function PureAssistantStage() {
           </PocketIconButton>
           <PocketIconButton
             size="sm"
-            tooltip="小羊设置（模型与 Agent Harness 驱动）"
+            active={!onboardingOpen && activeSpace === "config"}
+            data-testid="assistant-inline-config-btn"
+            tooltip="小羊空间配置（模型 / ACP Harness / 从助理，不弹弹窗）"
             onClick={() => {
               setActiveSheet(null);
-              openSettingsFrame("assistant");
+              setOnboardingOpen(false);
+              setActiveSpace((cur) => (cur === "config" ? "chat" : "config"));
             }}
           >
             <Settings size={14} />
@@ -439,17 +489,47 @@ export const PureAssistantStage = memo(function PureAssistantStage() {
         </div>
       </header>
 
-      {/* 100% Centered Full-Width Conversation Stage (zero side rail occlusion) */}
+      {/* Inline Assistant Spaces (ZERO modal popup for config / onboarding / memories / automation) */}
       <div className="v3-asst-body is-centered">
         <main className="v3-asst-center">
-          <AssistantView
-            fullStage
-            blockedCount={fleet.blocked.length}
-            workingCount={fleet.working.length}
-            onOpenAgent={(key) => jumpFromAssistantToAgent(key)}
-            onOpenSources={() => setActiveSheet("sources")}
-          />
+          {onboardingOpen ? (
+            <AssistantInlineOnboarding
+              onClose={() => setOnboardingOpen(false)}
+              onApplied={() => {
+                setOnboardingOpen(false);
+                setActiveSpace("chat");
+              }}
+            />
+          ) : activeSpace === "memories" ? (
+            <AssistantInlineMemoriesSpace onBackToChat={() => setActiveSpace("chat")} />
+          ) : activeSpace === "automation" ? (
+            <AssistantAutomationSpace onBackToChat={() => setActiveSpace("chat")} />
+          ) : activeSpace === "config" ? (
+            <AssistantInlineConfigSpace
+              onBackToChat={() => setActiveSpace("chat")}
+              onOpenOnboarding={() => setOnboardingOpen(true)}
+            />
+          ) : (
+            <AssistantView
+              fullStage
+              blockedCount={fleet.blocked.length}
+              workingCount={fleet.working.length}
+              onOpenAgent={(key) => jumpFromAssistantToAgent(key)}
+              onOpenSources={() => setActiveSheet("sources")}
+              onOpenMemories={() => setActiveSpace("memories")}
+              onOpenConfig={() => setActiveSpace("config")}
+            />
+
+          )}
         </main>
+        {!onboardingOpen && activeSpace === "chat" ? (
+          <AssistantDotCompanionCard
+            onSelectSpace={(sp) => setActiveSpace(sp)}
+            onOpenBrowserHub={() => openBrowserHub()}
+            onStartOnboarding={() => setOnboardingOpen(true)}
+            hiddenByPip={hasAssistantFloatingPip}
+          />
+        ) : null}
       </div>
 
       {/* Centered Floating Sheet for Sources & Tools (replaces the old permanent right-side rail) */}
