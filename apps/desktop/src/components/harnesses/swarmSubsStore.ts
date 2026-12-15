@@ -1,6 +1,16 @@
 import { useCallback, useSyncExternalStore } from "react";
 import type { SubSession } from "@herdr-pocket/protocol";
 import { rpcCall } from "../../lib/relay";
+export {
+  clearSwarmMessageSignalsForTest,
+  extractSwarmMessageSignals,
+  getSwarmMessageSignals,
+  setSwarmMessageSignals,
+  SWARM_QUEEN_KEY,
+  useSwarmMessageSignals,
+  type SwarmMessageSignal,
+  type SwarmMessageSourceKind,
+} from "../../lib/swarmMessageSignals";
 
 const MAX_CACHED_AGENTS = 64;
 const SWARM_SUBS_RPC_TIMEOUT_MS = 10_000;

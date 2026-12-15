@@ -7,6 +7,11 @@ import {
   shouldAnimateSwarmMesh,
   type SwarmPeerSignal,
 } from "../../lib/swarmMeshTopology";
+import {
+  SWARM_QUEEN_KEY,
+  useSwarmMessageSignals,
+  type SwarmMessageSignal,
+} from "../../lib/swarmMessageSignals";
 
 if (typeof document !== "undefined") {
   void import("../../styles/swarm-hive-mesh.css");
@@ -215,7 +220,7 @@ export function resolveDistinctWorkerNameMap(
  * Observes `prefers-reduced-motion`, document visibility, and window focus so all mesh
  * honey-sparks and bee-hover motions pause immediately with zero background CPU drain.
  */
-function useSwarmMotionActive(workingCount: number): boolean {
+function useSwarmMotionActive(workingCount: number, hasMessagePulses: boolean): boolean {
   const [envState, setEnvState] = useState(() => {
     if (typeof window === "undefined" || typeof document === "undefined") {
       return { prefersReducedMotion: false, documentHidden: false, windowFocused: true };
@@ -257,6 +262,7 @@ function useSwarmMotionActive(workingCount: number): boolean {
     prefersReducedMotion: envState.prefersReducedMotion,
     documentHidden: envState.documentHidden,
     windowFocused: envState.windowFocused,
+    hasMessagePulses,
   });
 }
 
@@ -270,6 +276,7 @@ const HoneycombTopologySvg = memo(function HoneycombTopologySvg({
   subByKey,
   resolvedNames,
   peerSignals,
+  messageSignals,
   hoveredKey,
   activeSubKey,
   onHover,
@@ -279,6 +286,7 @@ const HoneycombTopologySvg = memo(function HoneycombTopologySvg({
   subByKey: ReadonlyMap<string, SubSession>;
   resolvedNames: ReadonlyMap<string, ResolvedWorkerLabel>;
   peerSignals?: readonly SwarmPeerSignal[];
+  messageSignals?: readonly SwarmMessageSignal[];
   hoveredKey: string | null;
   activeSubKey?: string;
   onHover: (key: string | null) => void;
@@ -306,12 +314,13 @@ const HoneycombTopologySvg = memo(function HoneycombTopologySvg({
         subByKey,
         resolvedNames,
         peerSignals,
+        messageSignals,
         dimensions: { width, height, queenX, queenY, rx, ry },
       }),
-    [height, peerSignals, queenX, queenY, resolvedNames, rx, ry, shownWorkers, subByKey, width],
+    [height, messageSignals, peerSignals, queenX, queenY, resolvedNames, rx, ry, shownWorkers, subByKey, width],
   );
 
-  const motionActive = useSwarmMotionActive(overview.workingCount);
+  const motionActive = useSwarmMotionActive(overview.workingCount, topology.messagePulses.length > 0);
   const spotlightKey = hoveredKey || activeSubKey || null;
   const spotlightPeers = useMemo(
     () => (spotlightKey ? topology.connectedPeersByKey.get(spotlightKey) ?? null : null),
@@ -342,6 +351,7 @@ const HoneycombTopologySvg = memo(function HoneycombTopologySvg({
       data-motion-paused={motionActive ? "false" : "true"}
       data-peer-edges={topology.totalPeerEdgeCount}
       data-active-peer-edges={topology.activePeerEdgeCount}
+      data-message-pulses={topology.messagePulses.length}
     >
       <svg
         className="swarm-graph-svg"
@@ -370,13 +380,11 @@ const HoneycombTopologySvg = memo(function HoneycombTopologySvg({
             <rect x="0" y="0" width={width} height={height} fill={`url(#${svgUid}-hex-fade)`} />
           </mask>
           <clipPath id={`${svgUid}-queen-clip`}>
-            <circle cx={queenX} cy={queenY} r={22} />
+            <circle cx={0} cy={0} r={22} />
           </clipPath>
-          {topology.nodes.map((node, idx) => (
-            <clipPath key={`clip-${node.worker.key}`} id={`${svgUid}-w-${idx}`}>
-              <circle cx={node.x} cy={node.y} r={14.5} />
-            </clipPath>
-          ))}
+          <clipPath id={`${svgUid}-worker-clip`}>
+            <circle cx={0} cy={0} r={14.5} />
+          </clipPath>
         </defs>
 
         {/* Subtle radial honeycomb backdrop inside hive */}
@@ -410,7 +418,7 @@ const HoneycombTopologySvg = memo(function HoneycombTopologySvg({
           })}
         </g>
 
-        {/* Layer 2: Curved Queen <-> Worker orchestration spokes */}
+        {/* Layer 2: Curved Queen <-> Worker orchestration spokes (calm structural lines; no fake perpetual flow) */}
         <g className="swarm-mesh-queen-layer" data-testid="swarm-queen-edge-layer">
           {topology.queenEdges.map((edge) => {
             const isHot = spotlightKey === edge.workerKey;
@@ -422,105 +430,102 @@ const HoneycombTopologySvg = memo(function HoneycombTopologySvg({
                 d={edge.pathD}
                 data-edge-kind="queen"
                 data-edge-activity={edge.activity}
+                data-has-spark={edge.hasSpark ? "true" : "false"}
                 data-to={edge.workerKey}
-                className={`swarm-graph-edge activity-${edge.activity} status-${isWorking ? "working" : "idle"}${isHot ? " is-hot" : ""}${isDimmed ? " is-dimmed" : ""}${isWorking && motionActive ? " is-flow" : ""}`}
+                className={`swarm-graph-edge activity-${edge.activity} status-${isWorking ? "working" : "idle"}${edge.hasSpark ? " has-message" : ""}${isHot ? " is-hot" : ""}${isDimmed ? " is-dimmed" : ""}`}
               />
             );
           })}
         </g>
 
-        {/* Layer 3: Animated honey-spark pulses gliding along active Queen<->Bee & Bee<->Bee arcs */}
-        {motionActive ? (
+        {/* Layer 3: Real message-driven directional flights (A -> B, one-shot keyed by immutable pulse.id; ZERO fake idle traffic) */}
+        {motionActive && topology.messagePulses.length > 0 ? (
           <g className="swarm-mesh-spark-layer" data-testid="swarm-spark-layer" aria-hidden="true">
-            {topology.queenEdges
-              .filter((e) => e.hasSpark)
-              .map((edge) => {
-                const isHot = spotlightKey === edge.workerKey;
-                const isDimmed = spotlightKey !== null && !isHot;
-                const sparkStyle = {
-                  "--spark-dur": `${edge.sparkDurationSec}s`,
-                  "--spark-delay": `${edge.sparkDelaySec}s`,
-                } as CSSProperties;
-                return (
-                  <g key={`spark-${edge.id}`}>
-                    <path
-                      d={edge.pathD}
-                      pathLength={100}
-                      style={sparkStyle}
-                      className={`swarm-spark-trail is-queen${isHot ? " is-hot" : ""}${isDimmed ? " is-dimmed" : ""}`}
-                    />
-                    <path
-                      d={edge.pathD}
-                      pathLength={100}
-                      style={sparkStyle}
-                      className={`swarm-spark-packet is-queen${isHot ? " is-hot" : ""}${isDimmed ? " is-dimmed" : ""}`}
-                    />
-                  </g>
-                );
-              })}
-            {topology.peerEdges
-              .filter((e) => e.hasSpark)
-              .map((edge) => {
-                const isHot = spotlightKey !== null && (edge.fromKey === spotlightKey || edge.toKey === spotlightKey);
-                const isDimmed = spotlightKey !== null && !isHot;
-                const revCls = edge.sparkReverse ? " is-reverse" : "";
-                const sparkStyle = {
-                  "--spark-dur": `${edge.sparkDurationSec}s`,
-                  "--spark-delay": `${edge.sparkDelaySec}s`,
-                } as CSSProperties;
-                return (
-                  <g key={`spark-${edge.id}`}>
-                    <path
-                      d={edge.pathD}
-                      pathLength={100}
-                      style={sparkStyle}
-                      className={`swarm-spark-trail is-peer${revCls}${isHot ? " is-hot" : ""}${isDimmed ? " is-dimmed" : ""}`}
-                    />
-                    <path
-                      d={edge.pathD}
-                      pathLength={100}
-                      style={sparkStyle}
-                      className={`swarm-spark-packet is-peer${revCls}${isHot ? " is-hot" : ""}${isDimmed ? " is-dimmed" : ""}`}
+            {topology.messagePulses.map((pulse) => {
+              const isHot =
+                spotlightKey !== null &&
+                (pulse.fromKey === spotlightKey || pulse.toKey === spotlightKey);
+              const isDimmed = spotlightKey !== null && !isHot;
+              const dirCls = pulse.direction === "bee-to-bee" ? " is-peer" : " is-queen";
+              const pulseStyle = {
+                "--spark-dur": `${pulse.durationSec}s`,
+                "--spark-delay": `${pulse.delaySec}s`,
+              } as CSSProperties;
+              return (
+                <g
+                  key={pulse.id}
+                  className="swarm-msg-pulse-group"
+                  data-testid="swarm-message-pulse"
+                  data-pulse-id={pulse.id}
+                  data-pulse-from={pulse.fromKey}
+                  data-pulse-to={pulse.toKey}
+                  data-pulse-direction={pulse.direction}
+                  data-pulse-kind={pulse.kind}
+                >
+                  <path
+                    d={pulse.pathD}
+                    pathLength={100}
+                    style={pulseStyle}
+                    className={`swarm-spark-trail is-message-flight${dirCls}${isHot ? " is-hot" : ""}${isDimmed ? " is-dimmed" : ""}`}
+                  />
+                  <path
+                    d={pulse.pathD}
+                    pathLength={100}
+                    style={pulseStyle}
+                    className={`swarm-spark-packet is-message-flight${dirCls}${isHot ? " is-hot" : ""}${isDimmed ? " is-dimmed" : ""}`}
+                  />
+                  <g transform={`translate(${pulse.toX}, ${pulse.toY})`}>
+                    <circle
+                      cx={0}
+                      cy={0}
+                      r={pulse.toKey === SWARM_QUEEN_KEY ? 26 : 18.5}
+                      style={pulseStyle}
+                      className={`swarm-msg-arrival${dirCls}${isHot ? " is-hot" : ""}${isDimmed ? " is-dimmed" : ""}`}
                     />
                   </g>
-                );
-              })}
+                </g>
+              );
+            })}
           </g>
         ) : null}
 
-        {/* Layer 4: Central Queen Node (Herdr Pocket Queen Bee sticker + warm honey crown aura) */}
-        <g className={`swarm-graph-queen${overview.workingCount > 0 ? " is-live" : ""}`}>
-          <circle cx={queenX} cy={queenY} r={30} className="swarm-queen-orbit" />
-          <circle cx={queenX} cy={queenY} r={26.5} className="swarm-queen-halo" />
-          <circle cx={queenX} cy={queenY} r={23.5} className="swarm-queen-ring" />
+        {/* Layer 4: Central Queen Node (SVG local origin (0,0) via translate -> 100% concentric in all engines) */}
+        <g
+          transform={`translate(${queenX}, ${queenY})`}
+          className={`swarm-graph-queen${overview.workingCount > 0 ? " is-live" : ""}`}
+        >
+          <circle cx={0} cy={0} r={30} className="swarm-queen-orbit" />
+          <circle cx={0} cy={0} r={26.5} className="swarm-queen-halo" />
+          <circle cx={0} cy={0} r={23.5} className="swarm-queen-ring" />
           <image
             href={queenArt}
-            x={queenX - 22}
-            y={queenY - 22}
+            x={-22}
+            y={-22}
             width={44}
             height={44}
             clipPath={`url(#${svgUid}-queen-clip)`}
             preserveAspectRatio="xMidYMid slice"
           />
-          <rect x={queenX - 18} y={queenY + 20} width={36} height={14} rx={7} className="swarm-queen-pill-bg" />
-          <text x={queenX} y={queenY + 30} textAnchor="middle" className="swarm-hex-txt is-queen">
+          <rect x={-18} y={20} width={36} height={14} rx={7} className="swarm-queen-pill-bg" />
+          <text x={0} y={30} textAnchor="middle" className="swarm-hex-txt is-queen">
             蜂王
           </text>
         </g>
 
-        {/* Layer 5: Expressive Live Worker Bee Nodes */}
-        {topology.nodes.map((node, idx) => {
+        {/* Layer 5: Expressive Live Worker Bee Nodes (local origin (0,0) via translate + always-mounted halo + separated bob/scale) */}
+        {topology.nodes.map((node) => {
           const { worker, x, y } = node;
           const isHot = spotlightKey === worker.key;
           const isPeerLinked = Boolean(spotlightPeers?.has(worker.key));
           const isDimmed = spotlightKey !== null && !isHot && !isPeerLinked;
-          const isWorking = worker.status === "working";
           const labelInfo = resolvedNames.get(worker.key);
           const rawLabel = labelInfo?.displayName || worker.rosterName;
           const shortName = labelInfo?.graphLabel || formatSwarmGraphLabel(rawLabel);
-          const r = isHot ? 16 : 14.5;
           const bobStyle = {
             "--bee-bob-dur": `${node.bobDurationSec}s`,
+            "--bee-bob-delay": `${node.bobDelaySec}s`,
+          } as CSSProperties;
+          const haloStyle = {
             "--bee-bob-delay": `${node.bobDelaySec}s`,
           } as CSSProperties;
 
@@ -544,23 +549,26 @@ const HoneycombTopologySvg = memo(function HoneycombTopologySvg({
                 }
               }}
             >
-              {/* Rock-steady hit anchor (r=23) keeps pointer/hover geometry 100% stable while inner bee gently hovers */}
-              <circle cx={x} cy={y} r={23} className="swarm-worker-hit" />
-              <g className="swarm-worker-bob" style={bobStyle}>
-                {isWorking || isHot || isPeerLinked ? (
-                  <circle cx={x} cy={y} r={r + 4} className="swarm-worker-halo" />
-                ) : null}
-                <circle cx={x} cy={y} r={r + 1.5} className="swarm-worker-ring" />
-                <image
-                  href={workerArt}
-                  x={x - 14.5}
-                  y={y - 14.5}
-                  width={29}
-                  height={29}
-                  clipPath={`url(#${svgUid}-w-${idx})`}
-                  preserveAspectRatio="xMidYMid slice"
-                />
-                <circle cx={x + 11} cy={y - 11} r={4} className={`swarm-worker-pulse status-${worker.status}`} />
+              <g transform={`translate(${x}, ${y})`}>
+                {/* Rock-steady hit anchor (r=23) keeps pointer/hover geometry 100% stable */}
+                <circle cx={0} cy={0} r={23} className="swarm-worker-hit" />
+                <g className="swarm-worker-bob" style={bobStyle}>
+                  <g className="swarm-worker-scale">
+                    {/* Always mounted at local (0,0) so WebKit/Chromium SVG scale & halo stay 100% concentric */}
+                    <circle cx={0} cy={0} r={18.5} className="swarm-worker-halo" style={haloStyle} />
+                    <circle cx={0} cy={0} r={16} className="swarm-worker-ring" />
+                    <image
+                      href={workerArt}
+                      x={-14.5}
+                      y={-14.5}
+                      width={29}
+                      height={29}
+                      clipPath={`url(#${svgUid}-worker-clip)`}
+                      preserveAspectRatio="xMidYMid slice"
+                    />
+                    <circle cx={11} cy={-11} r={4} className={`swarm-worker-pulse status-${worker.status}`} />
+                  </g>
+                </g>
               </g>
               <text x={node.labelX} y={node.labelY} textAnchor={node.labelAnchor} className="swarm-hex-name">
                 {shortName}
@@ -607,9 +615,13 @@ const HoneycombTopologySvg = memo(function HoneycombTopologySvg({
 export interface SwarmHiveMapStripProps {
   overview: SwarmHiveOverview;
   items: readonly SubSession[];
+  /** Coordinator agent key used to subscribe automatically to real Swarm board/tool message signals. */
+  agentKey?: string;
   activeSubKey?: string;
   /** Optional explicit peer/board exchange signals for higher-confidence Bee<->Bee edges. */
   peerSignals?: readonly SwarmPeerSignal[];
+  /** Optional explicit real message signals (overrides store subscription when provided, e.g. tests). */
+  messageSignals?: readonly SwarmMessageSignal[];
   /** When true (used by all live Swarm Hive popovers/panels), opens with the interactive mesh network graph expanded immediately. */
   defaultShowGraph?: boolean;
   onSelectWorker: (sub: SubSession) => void;
@@ -625,8 +637,10 @@ export interface SwarmHiveMapStripProps {
 export const SwarmHiveMapStrip = memo(function SwarmHiveMapStrip({
   overview,
   items,
+  agentKey,
   activeSubKey,
   peerSignals,
+  messageSignals,
   defaultShowGraph = false,
   onSelectWorker,
   onOpenWorkerAside,
@@ -634,6 +648,8 @@ export const SwarmHiveMapStrip = memo(function SwarmHiveMapStrip({
 }: SwarmHiveMapStripProps) {
   const [hoveredKey, setHoveredKey] = useState<string | null>(null);
   const [showGraph, setShowGraph] = useState(defaultShowGraph);
+  const subscribedMessageSignals = useSwarmMessageSignals(agentKey);
+  const effectiveMessageSignals = messageSignals ?? subscribedMessageSignals;
 
   const subByKey = useMemo(() => new Map(items.map((s) => [s.key, s])), [items]);
   const resolvedNames = useMemo(
@@ -758,6 +774,7 @@ export const SwarmHiveMapStrip = memo(function SwarmHiveMapStrip({
           subByKey={subByKey}
           resolvedNames={resolvedNames}
           peerSignals={peerSignals}
+          messageSignals={effectiveMessageSignals}
           hoveredKey={hoveredKey}
           activeSubKey={activeSubKey}
           onHover={setHoveredKey}

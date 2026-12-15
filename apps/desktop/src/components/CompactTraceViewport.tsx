@@ -48,7 +48,6 @@ import {
   shouldTickTraceElapsed,
   useCompactTraceStyle,
   type ActivityGroupRow,
-  type CompactTraceStyle,
   type TraceActionIconKind,
 } from "../lib/compactTraceMode";
 import { looksLikeClickableFilePath } from "../lib/openFileTarget";
@@ -148,49 +147,6 @@ function useTraceElapsedSeconds(row: ActivityGroupRow, groupActive: boolean, isV
 
   return elapsedSec;
 }
-
-/**
- * Compact inline 3-mode trace switcher (`精简流` / `极简` / `完整`) placed cleanly inside trace headers.
- */
-export const CompactTraceModeSwitcher = memo(function CompactTraceModeSwitcher({
-  value,
-  onChange,
-}: {
-  value?: CompactTraceStyle;
-  onChange?: (mode: CompactTraceStyle) => void;
-}) {
-  const storeMode = useCompactTraceStyle();
-  const activeMode = value ?? storeMode;
-  const select = onChange ?? setCompactTraceStyle;
-
-  return (
-    <div
-      className="ctv-mode-switch"
-      role="radiogroup"
-      aria-label="执行流展示模式"
-      data-testid="compact-trace-mode-switcher"
-      onClick={(e) => e.stopPropagation()}
-    >
-      {COMPACT_TRACE_STYLE_OPTIONS.map((opt) => {
-        const active = activeMode === opt.value;
-        return (
-          <button
-            key={opt.value}
-            type="button"
-            role="radio"
-            aria-checked={active}
-            title={`${opt.label}：${opt.note}`}
-            data-trace-mode={opt.value}
-            className={`ctv-mode-btn${active ? " is-active" : ""}`}
-            onClick={() => select(opt.value)}
-          >
-            {opt.shortLabel}
-          </button>
-        );
-      })}
-    </div>
-  );
-});
 
 /**
  * Full segmented Settings control for Execution Trace Style (`精简流` / `极简` / `完整`).
@@ -313,14 +269,13 @@ export interface CompactTraceViewportProps {
   row: ActivityGroupRow;
   groupActive: boolean;
   isVisible?: boolean;
-  onModeChange?: (mode: CompactTraceStyle) => void;
   onOpenFile?: (target: string) => void;
   renderThinkingBody?: (text: string, streaming: boolean) => ReactNode;
   renderExtras?: ReactNode;
 }
 
 /**
- * Multi-Mode Execution Trace Viewport:
+ * Multi-Mode Execution Trace Viewport (opt-in via Settings; default ChatUI stays classic detailed):
  * - `deepseek`: DeepSeek Harness style collapsible header + fixed-height (`max-height: 276px`)
  *   auto-following scrollable trace stream with soft fade masks + live bottom phase status footer.
  * - `t3`: T3 Code minimal single-line grouped rail with active icon, step count, diff/file pills,
@@ -331,7 +286,6 @@ export const CompactTraceViewport = memo(function CompactTraceViewport({
   row,
   groupActive,
   isVisible = true,
-  onModeChange,
   onOpenFile,
   renderThinkingBody,
   renderExtras,
@@ -583,7 +537,6 @@ export const CompactTraceViewport = memo(function CompactTraceViewport({
             {durLabel ? <span className="ctv-t3-elapsed mono num">{durLabel}</span> : null}
             <ChevronRight size={13} className={`ctv-t3-chev${open ? " is-open" : ""}`} aria-hidden="true" />
           </button>
-          <CompactTraceModeSwitcher value="t3" onChange={onModeChange} />
         </div>
 
         {renderExtras}
@@ -678,7 +631,6 @@ export const CompactTraceViewport = memo(function CompactTraceViewport({
             </>
           ) : null}
         </button>
-        <CompactTraceModeSwitcher value="deepseek" onChange={onModeChange} />
       </div>
 
       {open ? (

@@ -19,10 +19,22 @@
   --v3-dim: var(--faint);
   --v3-accent: var(--primary);
   --v3-blocked: var(--blush-text);
-  --v3-done: color-mix(in srgb, var(--ink) 74%, transparent);
-  --v3-working: color-mix(in srgb, var(--ink) 74%, transparent);
+  --v3-done: #16A34A;
+  --v3-done-bg: #16A34A;
+  --v3-done-check: rgb(255 255 255);
+  --v3-working: #2563EB;
   --v3-text: calc(13px * var(--ts, 1));
   --v3-small: calc(11px * var(--ts, 1));
+}
+
+:root[data-theme="dark"] .v3,
+:root[data-theme="dark"] .v3-palette,
+:root[data-theme="dark"] .v3-popup,
+:root[data-theme="dark"] .sf-sidebar-scheme-preview {
+  --v3-done: #34D399;
+  --v3-done-bg: #34D399;
+  --v3-done-check: rgb(255 255 255);
+  --v3-working: #60A5FA;
 }
 
 .sr-only {
@@ -116,21 +128,23 @@
 .v3-dot.off { background: var(--v3-dim); opacity: 0.48; }
 .v3-dot.done {
   position: relative;
-  width: 12px;
-  height: 12px;
+  width: 14px;
+  height: 14px;
   border-radius: 50%;
-  background: color-mix(in srgb, var(--v3-fg) 7%, transparent);
-  border: 1px solid color-mix(in srgb, var(--v3-fg) 16%, transparent);
+  background: var(--v3-done-bg);
+  border: 0;
+  box-shadow: 0 1px 2.5px color-mix(in srgb, var(--v3-done-bg) 34%, transparent);
 }
 .v3-dot.done::after {
   content: "";
   position: absolute;
-  left: 3.6px;
-  top: 1.8px;
-  width: 3.1px;
-  height: 5.8px;
-  border-right: 1.5px solid color-mix(in srgb, var(--v3-fg) 78%, transparent);
-  border-bottom: 1.5px solid color-mix(in srgb, var(--v3-fg) 78%, transparent);
+  left: 4.8px;
+  top: 2.3px;
+  width: 3.7px;
+  height: 6.9px;
+  border-right: 2px solid var(--v3-done-check);
+  border-bottom: 2px solid var(--v3-done-check);
+  border-radius: 0.5px;
   transform: rotate(42deg);
 }
 .v3-dot.blocked { background: var(--v3-blocked); }
@@ -152,8 +166,8 @@
 
 .v3-spinner {
   position: relative;
-  width: 12px;
-  height: 12px;
+  width: 14px;
+  height: 14px;
   flex: none;
   display: inline-grid;
   place-items: center;
@@ -167,40 +181,37 @@
   border-radius: 50%;
   background: conic-gradient(
     from 215deg,
-    color-mix(in srgb, var(--v3-working) 12%, transparent) 0%,
-    color-mix(in srgb, var(--v3-working) 24%, transparent) 44%,
-    color-mix(in srgb, var(--v3-working) 88%, transparent) 100%
+    color-mix(in srgb, var(--v3-working) 14%, transparent) 0%,
+    color-mix(in srgb, var(--v3-working) 34%, transparent) 40%,
+    var(--v3-working) 100%
   );
-  -webkit-mask: radial-gradient(farthest-side, transparent calc(100% - 1.45px), currentColor calc(100% - 1.2px));
-  mask: radial-gradient(farthest-side, transparent calc(100% - 1.45px), currentColor calc(100% - 1.2px));
-  animation: v3-spin 2.1s linear infinite;
+  -webkit-mask: radial-gradient(farthest-side, transparent calc(100% - 2.15px), currentColor calc(100% - 1.9px));
+  mask: radial-gradient(farthest-side, transparent calc(100% - 2.15px), currentColor calc(100% - 1.9px));
+  animation: v3-spin 1.15s linear infinite;
 }
 
 .v3-spinner::after {
   content: "";
-  width: 3px;
-  height: 3px;
+  width: 4px;
+  height: 4px;
   border-radius: 50%;
   background: var(--v3-working);
-  opacity: 0.84;
-  animation: v3-work-core 2.2s ease-in-out infinite;
+  opacity: 0.96;
+  animation: v3-work-core 1.5s ease-in-out infinite;
 }
 
 .v3-spinner.small {
-  width: 10.5px;
-  height: 10.5px;
+  width: 12px;
+  height: 12px;
 }
 
 .v3-spinner.small::after {
-  width: 2.6px;
-  height: 2.6px;
+  width: 3.2px;
+  height: 3.2px;
 }
 
-/* Performance + visual calm: non-focused sidebar agent rows, all space rows, and background tabs
-   render as crisp zero-CPU static monochrome ink glyphs; only the single focused working row or
-   active tab animates via lightweight compositor transform/opacity. */
-.v3-sidebar .v3-row:not(.selected) .v3-spinner::before,
-.v3-sidebar .v3-row:not(.selected) .v3-spinner::after,
+/* Visible working sidebar agent rows animate cleanly in the focused window so live progress is
+   unmistakable; space rows and background tabs stay static to keep idle/background GPU cost low. */
 .v3-sidebar .v3-space .v3-spinner::before,
 .v3-sidebar .v3-space .v3-spinner::after,
 .v3-tab:not(.active) .v3-spinner::before,
@@ -208,10 +219,9 @@
   animation: none;
 }
 
-.v3-sidebar .v3-row:not(.selected) .v3-spinner::after,
 .v3-sidebar .v3-space .v3-spinner::after,
 .v3-tab:not(.active) .v3-spinner::after {
-  opacity: 0.72;
+  opacity: 0.78;
 }
 
 .v3-sidebar .v3-agent.selected .v3-spinner::before,

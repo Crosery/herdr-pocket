@@ -115,7 +115,14 @@ export const AgentRow = memo(function AgentRow({ agent, offline, deviceName, pla
     .join(" · ");
   const effStatus = effectiveAgentStatus(agent);
   const title = agentTitle(agent);
-  const statusText = effStatus === "blocked" && !agent.errored ? "等你处理" : agentStatusLabel(agent);
+  const rawStatusText = agentStatusLabel(agent);
+  const statusText =
+    effStatus === "blocked" && !agent.errored
+      ? "等你处理"
+      : effStatus === "working" && !agent.errored && rawStatusText === "工作中"
+        ? "运行中"
+        : rawStatusText;
+  const workingCobalt = p.dark ? "#60A5FA" : "#2563EB";
   const hasBadges = Boolean(agent.listeningPorts?.length || agent.subagents || (!offline && agent.queued));
   return (
     <Pressable
@@ -202,9 +209,9 @@ export const AgentRow = memo(function AgentRow({ agent, offline, deviceName, pla
                   paddingVertical: 2,
                 }}
               >
-                <MaterialCommunityIcons name="robot-outline" size={11.5} color={agent.subagentsWorking ? p.almaDotWorking : p.muted} />
-                {agent.subagentsWorking ? <View style={{ width: 5, height: 5, borderRadius: 3, flexShrink: 0, backgroundColor: p.almaDotWorking }} /> : null}
-                <Text numberOfLines={1} style={{ flexShrink: 1, color: agent.subagentsWorking ? p.almaWorkingText : p.muted, fontFamily: fonts.bodySemi, fontSize: 11 }}>
+                <MaterialCommunityIcons name="robot-outline" size={11.5} color={agent.subagentsWorking ? workingCobalt : p.muted} />
+                {agent.subagentsWorking ? <View style={{ width: 5, height: 5, borderRadius: 3, flexShrink: 0, backgroundColor: workingCobalt }} /> : null}
+                <Text numberOfLines={1} style={{ flexShrink: 1, color: agent.subagentsWorking ? workingCobalt : p.muted, fontFamily: fonts.bodySemi, fontSize: 11 }}>
                   {agent.subagentsWorking ? `子任务 ${agent.subagentsWorking}/${agent.subagents} 运行中` : `子 agent ${agent.subagents}`}
                 </Text>
               </View>

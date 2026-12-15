@@ -23,18 +23,12 @@ import { XiaoyangLivingSvg, useEnvironmentMotionPaused } from "./XiaoyangLivingS
 import { computeAvatarTrayBounds } from "../lib/popoverLayout";
 export { computeAvatarTrayBounds };
 
-/** Core interactive mood states showcased inside the compact mood preview strip. */
-const REEL_MOODS: readonly CompanionMood[] = [
-  "greeting",
-  "happy",
-  "curious",
-  "listening",
-  "thinking",
-  "searching",
-  "coding",
-  "schedule",
-  "alert",
-] as const;
+interface VideoCrossfadeState {
+  characterId: CompanionCharacterId;
+  activeSlot: 0 | 1 | null;
+  prevSlot: 0 | 1 | null;
+  slots: [string | null, string | null];
+}
 
 function prefersReducedMotion(): boolean {
   return typeof window !== "undefined" && Boolean(window.matchMedia?.("(prefers-reduced-motion: reduce)").matches);
@@ -101,21 +95,20 @@ export const AssistantAvatarChooser = memo(function AssistantAvatarChooser({
   const character = resolveCompanionCharacter(avatarId);
 
   const [open, setOpen] = useState(false);
-  const [previewMood, setPreviewMood] = useState<CompanionMood | null>(null);
   const [nameDraft, setNameDraft] = useState<string>(customName);
   const [trayBounds, setTrayBounds] = useState<{ maxWidth: number; shiftX: number } | null>(null);
+  const [wakeRippleSeq, setWakeRippleSeq] = useState(0);
   const wrapRef = useRef<HTMLDivElement>(null);
   const portraitRef = useRef<HTMLButtonElement>(null);
   const reelRef = useRef<HTMLDivElement>(null);
-  const videoRef = useRef<HTMLVideoElement>(null);
+  const videoRef0 = useRef<HTMLVideoElement>(null);
+  const videoRef1 = useRef<HTMLVideoElement>(null);
   const composingRef = useRef(false);
 
-  const autoMood: CompanionMood = mood ?? expressionToDefaultMood(expression, busy);
-  const effectiveMood: CompanionMood = previewMood ?? autoMood;
-  const effectiveExpression: CompanionExpression =
-    previewMood || mood
-      ? moodToCompanionExpression(effectiveMood)
-      : (expression ?? moodToCompanionExpression(effectiveMood));
+  const effectiveMood: CompanionMood = mood ?? expressionToDefaultMood(expression, busy);
+  const effectiveExpression: CompanionExpression = mood
+    ? moodToCompanionExpression(effectiveMood)
+    : (expression ?? moodToCompanionExpression(effectiveMood));
   const moodMeta = COMPANION_MOOD_META[effectiveMood] ?? COMPANION_MOOD_META.idle;
   const displayName = resolveAssistantDisplayName(customName, assistantName);
 
@@ -130,7 +123,7 @@ export const AssistantAvatarChooser = memo(function AssistantAvatarChooser({
 
   // Live mood-reactive asset for the selected companion (monochrome poses, colorful animated WebP, or portrait).
   // Swap multi-frame animated WebPs to a static frame when inactive/blurred/idle/reduced-motion so
-  //Chromium/WebKit stop decoding frames, and resume automatically when eligible again.
+  // Chromium/WebKit stop decoding frames, and resume automatically when eligible again.
   const portraitSrc = assetUrl(resolveCompanionMoodAsset(character.id, effectiveMood, { staticOnly: motionPaused }));
 
   // Play real Veo/video motion clips whenever the companion ships a motionPack (or user custom pack),
@@ -148,19 +141,128 @@ export const AssistantAvatarChooser = memo(function AssistantAvatarChooser({
 
   const playCustomMotion = Boolean(motionSrc && !motionPaused && !reducedMotion);
 
+  // Ready-gated 2-slot video crossfade: keeps the previous video (same companion) or matched static
+  // poster (character switch / initial mount) visible until the incoming clip fires loadeddata/canplay,
+  // eliminating blank frames and 2-image flashes without unmounting via `key={motionSrc}`.
+  const [videoState, setVideoState] = useState<VideoCrossfadeState>(() => ({
+    characterId: character.id,
+    activeSlot: null,
+    prevSlot: null,
+    slots: [playCustomMotion ? motionSrc : null, null],
+  }));
+
+  useEffect(() => {
+    if (!playCustomMotion || !motionSrc) {
+      setVideoState((prev) =>
+        prev.activeSlot === null && prev.prevSlot === null && prev.slots[0] === null && prev.slots[1] === null
+          ? prev
+          : { characterId: character.id, activeSlot: null, prevSlot: null, slots: [null, null] },
+      );
+      return;
+    }
+    setVideoState((prev) => {
+      if (prev.characterId !== character.id) {
+        return {
+          characterId: character.id,
+          activeSlot: null,
+          prevSlot: null,
+          slots: [motionSrc, null],
+        };
+      }
+      if (prev.activeSlot !== null && prev.slots[prev.activeSlot] === motionSrc) {
+        return prev;
+      }
+      if (prev.activeSlot === null) {
+        if (prev.slots[0] === motionSrc && prev.slots[1] === null) return prev;
+        return {
+          characterId: character.id,
+          activeSlot: null,
+          prevSlot: null,
+          slots: [motionSrc, null],
+        };
+      }
+      const nextSlot: 0 | 1 = prev.activeSlot === 0 ? 1 : 0;
+      if (prev.slots[nextSlot] === motionSrc) return prev;
+      const nextSlots: [string | null, string | null] =
+        nextSlot === 0 ? [motionSrc, prev.slots[1]] : [prev.slots[0], motionSrc];
+      return {
+        characterId: character.id,
+        activeSlot: prev.activeSlot,
+        prevSlot: prev.prevSlot,
+        slots: nextSlots,
+      };
+    });
+  }, [character.id, motionSrc, playCustomMotion]);
+
+  const markVideoSlotReady = useCallback(
+    (slotIdx: 0 | 1, expectedSrc: string) => {
+      setVideoState((prev) => {
+        if (prev.slots[slotIdx] !== expectedSrc) return prev;
+        if (prev.activeSlot === slotIdx) return prev;
+        const oldActive = prev.activeSlot;
+        const hasPrev = oldActive !== null && oldActive !== slotIdx && Boolean(prev.slots[oldActive]);
+        return {
+          characterId: prev.characterId,
+          activeSlot: slotIdx,
+          prevSlot: hasPrev ? oldActive : null,
+          slots: prev.slots,
+        };
+      });
+    },
+    [],
+  );
+
+  const retirePrevVideoSlot = useCallback((readySlotIdx: 0 | 1) => {
+    setVideoState((prev) => {
+      if (prev.activeSlot !== readySlotIdx || prev.prevSlot === null) return prev;
+      const deadSlot = prev.prevSlot;
+      const nextSlots: [string | null, string | null] =
+        deadSlot === 0 ? [null, prev.slots[1]] : [prev.slots[0], null];
+      return {
+        characterId: prev.characterId,
+        activeSlot: prev.activeSlot,
+        prevSlot: null,
+        slots: nextSlots,
+      };
+    });
+  }, []);
+
+  const handleVideoSlotError = useCallback((slotIdx: 0 | 1, expectedSrc: string) => {
+    setVideoState((prev) => {
+      if (prev.slots[slotIdx] !== expectedSrc) return prev;
+      const nextSlots: [string | null, string | null] =
+        slotIdx === 0 ? [null, prev.slots[1]] : [prev.slots[0], null];
+      return {
+        characterId: prev.characterId,
+        activeSlot: prev.activeSlot === slotIdx ? null : prev.activeSlot,
+        prevSlot: prev.prevSlot === slotIdx ? null : prev.prevSlot,
+        slots: nextSlots,
+      };
+    });
+  }, []);
+
   useEffect(() => {
     if (!playCustomMotion) return;
     const syncPlayback = () => {
-      const v = videoRef.current;
-      if (!v) return;
       const focused =
         typeof document !== "undefined" &&
         document.visibilityState === "visible" &&
         document.documentElement.dataset.appFocused !== "false";
-      if (focused) {
-        void v.play().catch(() => {});
-      } else {
-        v.pause();
+      for (const [idx, ref] of [
+        [0, videoRef0] as const,
+        [1, videoRef1] as const,
+      ]) {
+        const v = ref.current;
+        if (!v) continue;
+        const slotSrc = videoState.slots[idx];
+        if (slotSrc && v.readyState >= 2) {
+          markVideoSlotReady(idx, slotSrc);
+        }
+        if (focused) {
+          void v.play().catch(() => {});
+        } else {
+          v.pause();
+        }
       }
     };
     syncPlayback();
@@ -172,11 +274,7 @@ export const AssistantAvatarChooser = memo(function AssistantAvatarChooser({
       window.removeEventListener("focus", syncPlayback);
       window.removeEventListener("blur", syncPlayback);
     };
-  }, [motionSrc, playCustomMotion]);
-
-  useEffect(() => {
-    if (!open) setPreviewMood(null);
-  }, [open]);
+  }, [markVideoSlotReady, playCustomMotion, videoState.slots]);
 
   const playPop = useCallback(() => {
     if (reducedMotion || prefersReducedMotion()) return;
@@ -243,20 +341,18 @@ export const AssistantAvatarChooser = memo(function AssistantAvatarChooser({
 
   const handleToggle = () => {
     playPop();
+    setWakeRippleSeq((n) => n + 1);
     setOpen((v) => !v);
   };
 
   const handleCharacterPick = (nextId: CompanionCharacterId) => {
     setAssistantAvatarId(nextId);
-    playPop();
-  };
-
-  const handleMoodPreview = (m: CompanionMood) => {
-    setPreviewMood((cur) => (cur === m ? null : m));
+    setWakeRippleSeq((n) => n + 1);
     playPop();
   };
 
   const portraitPx = variant === "welcome" ? 104 : 58;
+  const videoRefs = [videoRef0, videoRef1] as const;
 
   return (
     <div
@@ -274,14 +370,19 @@ export const AssistantAvatarChooser = memo(function AssistantAvatarChooser({
       <button
         ref={portraitRef}
         type="button"
-        className={variant === "welcome" ? "asst-dot-welcome-mascot is-bighead" : `asst-dot-mascot-anchor is-bighead${busy ? " is-thinking" : ""}`}
+        className={variant === "welcome" ? "asst-dot-welcome-mascot is-bighead" : `asst-dot-mascot-anchor is-bighead is-pure-avatar${busy ? " is-thinking" : ""}`}
         aria-expanded={open}
         aria-haspopup="listbox"
+        aria-label={`${displayName}${driverLabel ? ` · ${driverLabel}` : ""}（点击切换头像与名称）`}
         data-testid="assistant-avatar-trigger"
-        title={`${displayName} · 当前情绪：${moodMeta.label}（点击切换头像与名称）`}
+        title={`${displayName}${driverLabel ? ` · ${driverLabel}` : ""} · 当前情绪：${moodMeta.label}（点击切换头像与名称）`}
         onClick={handleToggle}
       >
         <span className={variant === "welcome" ? "asst-dot-welcome-aura" : "asst-dot-mascot-halo"} aria-hidden="true" />
+        {wakeRippleSeq > 0 && !reducedMotion && !motionPaused ? (
+          <span key={wakeRippleSeq} className="asst-dot-wake-ripple" aria-hidden="true" />
+        ) : null}
+        {busy ? <span className="asst-bighead-orbit-ring" aria-hidden="true" /> : null}
         <span className={`asst-bighead-frame is-living-anim is-anim-${effectiveMood}`}>
           {character.kind === "living-svg" && !playCustomMotion ? (
             <XiaoyangLivingSvg
@@ -300,33 +401,37 @@ export const AssistantAvatarChooser = memo(function AssistantAvatarChooser({
               height={portraitPx}
             />
           )}
-          {playCustomMotion && motionSrc ? (
-            <video
-              ref={videoRef}
-              key={motionSrc}
-              src={motionSrc}
-              poster={portraitSrc}
-              className="asst-bighead-video"
-              autoPlay
-              loop
-              muted
-              playsInline
-              preload="metadata"
-              aria-hidden="true"
-            />
-          ) : null}
+          {playCustomMotion
+            ? ([0, 1] as const).map((slotIdx) => {
+                const slotSrc = videoState.slots[slotIdx];
+                if (!slotSrc) return null;
+                const isReady = videoState.activeSlot === slotIdx;
+                const isPrev = videoState.prevSlot === slotIdx;
+                return (
+                  <video
+                    key={slotIdx}
+                    ref={videoRefs[slotIdx]}
+                    src={slotSrc}
+                    className={`asst-bighead-video${isReady ? " is-ready" : ""}${isPrev ? " is-prev" : ""}`}
+                    autoPlay
+                    loop
+                    muted
+                    playsInline
+                    preload="auto"
+                    aria-hidden="true"
+                    onLoadedData={() => markVideoSlotReady(slotIdx, slotSrc)}
+                    onCanPlay={() => markVideoSlotReady(slotIdx, slotSrc)}
+                    onTransitionEnd={(e) => {
+                      if (e.propertyName === "opacity" && isReady) {
+                        retirePrevVideoSlot(slotIdx);
+                      }
+                    }}
+                    onError={() => handleVideoSlotError(slotIdx, slotSrc)}
+                  />
+                );
+              })
+            : null}
         </span>
-        {variant === "header" ? (
-          <span className="asst-dot-name-pill">
-            <span>{displayName}</span>
-            {effectiveMood !== "idle" ? (
-              <span className={`asst-expr-mood-tag is-${effectiveExpression} is-mood-${effectiveMood}`}>
-                {moodMeta.label}
-              </span>
-            ) : null}
-            {driverLabel ? <span className="asst-dot-driver-chip truncate">{driverLabel}</span> : null}
-          </span>
-        ) : null}
       </button>
 
       {open ? (
@@ -342,19 +447,45 @@ export const AssistantAvatarChooser = memo(function AssistantAvatarChooser({
               : undefined
           }
         >
-          <div className="asst-avatar-style-bar">
-            <span className="asst-avatar-style-title">
-              选择头像{previewMood ? ` · 预览${moodMeta.label}` : ""}
-            </span>
-            {previewMood ? (
-              <button
-                type="button"
-                className="asst-avatar-expr-pill"
-                onClick={() => setPreviewMood(null)}
-              >
-                恢复自动
-              </button>
-            ) : null}
+          <div
+            className="asst-companion-grid"
+            role="listbox"
+            aria-label="选择助理头像"
+            data-testid="assistant-avatar-reel"
+          >
+            {COMPANION_CHARACTERS.map((ch, idx) => {
+              const active = ch.id === character.id;
+              const colOffset = (idx % 4) - 1.5;
+              const rollX = Math.round(-colOffset * 18);
+              const rollDeg = Math.round(-colOffset * 6);
+              return (
+                <button
+                  key={ch.id}
+                  type="button"
+                  role="option"
+                  aria-selected={active}
+                  aria-label={`选择头像 ${idx + 1}`}
+                  data-style-id={ch.id}
+                  className={`asst-companion-card${active ? " is-active" : ""}`}
+                  style={{
+                    ["--reel-x" as string]: `${rollX}px`,
+                    ["--reel-rot" as string]: `${rollDeg}deg`,
+                    ["--reel-delay" as string]: `${Math.round(Math.abs(colOffset) * 24)}ms`,
+                  }}
+                  onClick={() => handleCharacterPick(ch.id)}
+                >
+                  <span className="asst-companion-card-ring">
+                    <img
+                      src={assetUrl(ch.previewAsset)}
+                      alt={`头像 ${idx + 1}`}
+                      width={52}
+                      height={52}
+                      className="asst-avatar-reel-img"
+                    />
+                  </span>
+                </button>
+              );
+            })}
           </div>
 
           <div className="asst-avatar-name-row">
@@ -363,7 +494,7 @@ export const AssistantAvatarChooser = memo(function AssistantAvatarChooser({
               className="pk-input asst-avatar-name-input"
               data-testid="assistant-custom-name-input"
               aria-label="助理昵称"
-              placeholder={`给助理起个名字（默认${DEFAULT_ASSISTANT_CUSTOM_NAME}）`}
+              placeholder={DEFAULT_ASSISTANT_CUSTOM_NAME}
               maxLength={MAX_ASSISTANT_CUSTOM_NAME_LEN}
               value={nameDraft}
               onCompositionStart={() => {
@@ -408,67 +539,6 @@ export const AssistantAvatarChooser = memo(function AssistantAvatarChooser({
                 恢复默认
               </button>
             ) : null}
-          </div>
-
-          <div
-            className="asst-companion-grid"
-            role="listbox"
-            aria-label="选择助理头像"
-            data-testid="assistant-avatar-reel"
-          >
-            {COMPANION_CHARACTERS.map((ch, idx) => {
-              const active = ch.id === character.id;
-              const colOffset = (idx % 4) - 1.5;
-              const rollX = Math.round(-colOffset * 18);
-              const rollDeg = Math.round(-colOffset * 6);
-              return (
-                <button
-                  key={ch.id}
-                  type="button"
-                  role="option"
-                  aria-selected={active}
-                  aria-label={`选择头像 ${idx + 1}`}
-                  data-style-id={ch.id}
-                  className={`asst-companion-card${active ? " is-active" : ""}`}
-                  style={{
-                    ["--reel-x" as string]: `${rollX}px`,
-                    ["--reel-rot" as string]: `${rollDeg}deg`,
-                    ["--reel-delay" as string]: `${Math.round(Math.abs(colOffset) * 24)}ms`,
-                  }}
-                  onClick={() => handleCharacterPick(ch.id)}
-                >
-                  <span className="asst-companion-card-ring">
-                    <img
-                      src={assetUrl(ch.previewAsset)}
-                      alt={`头像 ${idx + 1}`}
-                      width={52}
-                      height={52}
-                      className="asst-avatar-reel-img"
-                    />
-                  </span>
-                </button>
-              );
-            })}
-          </div>
-
-          <div className="asst-mood-strip" role="group" aria-label="动态表情预览">
-            {REEL_MOODS.map((m) => {
-              const meta = COMPANION_MOOD_META[m];
-              const active = effectiveMood === m;
-              return (
-                <button
-                  key={m}
-                  type="button"
-                  data-mood-id={m}
-                  aria-pressed={active}
-                  className={`asst-avatar-expr-pill${active ? " is-active" : ""}`}
-                  title={`${meta.label} · ${meta.tagline}`}
-                  onClick={() => handleMoodPreview(m)}
-                >
-                  {meta.label}
-                </button>
-              );
-            })}
           </div>
         </div>
       ) : null}

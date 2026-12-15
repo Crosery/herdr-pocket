@@ -83,10 +83,10 @@ test("Polish-1: assistant cards, bubbles, composer, and tab bar match PC minimal
   assert.ok(/<AgentLink\b/.test(noticeSrc));
   assert.equal(/position:\s*["'](?:absolute|sticky)["']/.test(noticeSrc), false);
 
-  // Assistant Thinking pill, Assistant bubble, User bubble, ActionCard, quote box, Composer
-  assert.ok(/function Thinking[\s\S]*?backgroundColor:\s*p\.surface2,[\s\S]*?borderWidth:\s*1,[\s\S]*?borderColor:\s*p\.divider/.test(indexSrc));
-  assert.ok(/backgroundColor:\s*p\.bubble,\s*borderWidth:\s*1,\s*borderColor:\s*p\.accentBorder/.test(indexSrc));
-  assert.ok(/backgroundColor:\s*item\.error\s*\?\s*p\.errorContainer\s*:\s*p\.surface2,\s*borderWidth:\s*1,\s*borderColor:\s*item\.error\s*\?\s*p\.errorBorder\s*:\s*p\.divider/.test(indexSrc));
+  // Assistant borderless Thinking orb, borderless ChatUI prose, neutral user pill, ActionCard, quote box, Composer
+  assert.ok(/function Thinking[\s\S]*?<MobileAssistantThinkingOrb\b/.test(indexSrc));
+  assert.ok(/backgroundColor:\s*p\.surface2,\s*borderWidth:\s*StyleSheet\.hairlineWidth,\s*borderColor:\s*p\.divider,\s*borderRadius:\s*18/.test(indexSrc));
+  assert.ok(/item\.error\s*\?[\s\S]{0,220}backgroundColor:\s*p\.errorContainer/.test(indexSrc));
   assert.ok(/<Card\s+style=\{\{\s*padding:\s*space\.md,\s*gap:\s*space\.sm,\s*backgroundColor:\s*p\.surface2,\s*borderWidth:\s*pending\s*\?\s*1\.5\s*:\s*1,\s*borderColor:\s*pending\s*\?\s*p\.accentBorder\s*:\s*p\.divider\s*\}\}>/.test(indexSrc));
   assert.ok(/backgroundColor:\s*p\.surface,\s*borderWidth:\s*1,\s*borderColor:\s*p\.divider,\s*borderRadius:\s*radius\.sm/.test(indexSrc));
   assert.ok(/<AgentLink\b/.test(indexSrc));

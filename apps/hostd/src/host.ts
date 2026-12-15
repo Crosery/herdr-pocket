@@ -6537,23 +6537,24 @@ export class Host {
           a.status === "done" ||
           this.falseWorkingByAgent.has(a.key) ||
           this.falseReviewBlockedByAgent.has(a.key);
-        if (!t || typeof t.turn !== "number" || (HcAdapter.status(t) !== "done" && !isDemotedOrDone)) {
+        if (!t && !isDemotedOrDone) {
           await this.hc.list();
           t = this.hc.terminals.get(a.localId);
         }
         // Same mark the desktop app leaves when the person looks at a finished turn
-        // (including turns demoted from false `working`/`blocked` to `"done"`).
+        // (including turns demoted from false `working`/`blocked` to `"done"`, and
+        // terminals reporting `"done"` with missing or `<= 0` turn).
         if (
           t &&
-          typeof t.turn === "number" &&
-          t.turn > 0 &&
           (HcAdapter.status(t) === "done" ||
             a.status === "done" ||
             this.falseWorkingByAgent.has(a.key) ||
             this.falseReviewBlockedByAgent.has(a.key))
         ) {
+          const effectiveTurn =
+            typeof t.turn === "number" && Number.isFinite(t.turn) && t.turn > 0 ? t.turn : 0;
           // Turn guard: never let a stale client acknowledge a newer completed turn.
-          if (typeof p.turn === "number" && Number.isFinite(p.turn) && t.turn > p.turn) {
+          if (typeof p.turn === "number" && Number.isFinite(p.turn) && effectiveTurn > p.turn) {
             return { ok: true as const };
           }
           const rawSeen: unknown = t.labels?.["herdr.seen"];
@@ -6563,11 +6564,28 @@ export class Host {
               : typeof rawSeen === "string" && rawSeen.trim() !== ""
                 ? Number(rawSeen)
                 : NaN;
-          if (!(Number.isFinite(seen) && seen >= t.turn)) {
-            await this.hc.label(a.localId, { "herdr.seen": String(t.turn) });
-            this.hc.recordSeenWatermark(a.localId, t.turn);
-            await this.hc.list();
+          if (!(Number.isFinite(seen) && seen >= effectiveTurn)) {
+            const prevLabelVal = t.labels?.["herdr.seen"];
+            // Advance local watermark and publish immediately so sidebar transitions `done -> idle`
+            // without waiting on `hc.label()` or a blocking `hc.list()` round-trip.
+            this.hc.recordSeenWatermark(a.localId, effectiveTurn);
             this.publishNow();
+            try {
+              await this.hc.label(a.localId, { "herdr.seen": String(effectiveTurn) });
+            } catch (err) {
+              const cur = this.hc.terminals.get(a.localId);
+              if (cur && cur.labels?.["herdr.seen"] === String(effectiveTurn)) {
+                if (prevLabelVal === undefined) {
+                  const copy = { ...cur.labels };
+                  delete copy["herdr.seen"];
+                  cur.labels = copy;
+                } else {
+                  cur.labels = { ...cur.labels, "herdr.seen": prevLabelVal };
+                }
+                this.publishNow();
+              }
+              throw err;
+            }
           } else if (a.status === "done") {
             this.publishNow();
           }

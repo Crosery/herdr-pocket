@@ -10,8 +10,8 @@ import {
 
 export type CompactTraceStyle = "deepseek" | "t3" | "detailed";
 
-export const DEFAULT_COMPACT_TRACE_STYLE: CompactTraceStyle = "deepseek";
-export const COMPACT_TRACE_STYLE_STORAGE_KEY = "herdr-pocket-compact-trace-style-v1";
+export const DEFAULT_COMPACT_TRACE_STYLE: CompactTraceStyle = "detailed";
+export const COMPACT_TRACE_STYLE_STORAGE_KEY = "herdr-pocket-compact-trace-style-v2";
 
 export const COMPACT_TRACE_VIEWPORT_MAX_HEIGHT_PX = 276;
 export const COMPACT_TRACE_AUTO_FOLLOW_THRESHOLD_PX = 24;

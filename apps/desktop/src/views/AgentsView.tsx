@@ -84,6 +84,7 @@ import {
 import { ChatTurnRail, extractChatTurnRailItems } from "../components/ChatTurnRail";
 import {
   POCKET_SELECT_SUBAGENT_EVENT,
+  setSwarmMessageSignals,
   setSwarmSubsSnapshot,
   type PocketSelectSubagentDetail,
 } from "../components/harnesses/swarmSubsStore";
@@ -318,6 +319,11 @@ import { getInstalledPluginCommands, pluginStore } from "../lib/extensions";
 import { openAgentFileTarget } from "../lib/openFileTarget";
 import { ingestPortalStreamEvent } from "../lib/portalClient";
 import { pingRelay, rpcCall, subscribeStream } from "../lib/relay";
+import {
+  AGENT_SEEN_ACK_DELAY_MS,
+  optimisticallyMarkAgentSeenInLiveStore,
+  revertOptimisticAgentSeenInLiveStore,
+} from "../lib/agentSeenOptimistic";
 import {
   STATUS_LABEL,
   agentSpace,
@@ -1975,19 +1981,25 @@ export const AgentDetailPanel = memo(function AgentDetailPanel({
     });
   }, [performCleanSessionReset, program]);
 
-  // Keep bounded LRU SWR cache hot so reopening or switching back to this ChatUI renders on Frame 0.
+  // Keep bounded LRU SWR cache hot so reopening or switching back to this ChatUI renders on Frame 0,
+  // and publish real conversation message signals to the Swarm Hive Mesh visualization.
   useEffect(() => {
     const ownerSession = eventsOwnerRef.current.sessionKey ?? agent.sessionKey;
-    if (!ownerSession || eventsState.events.length === 0) return;
     if (eventsOwnerRef.current.agentKey !== agent.key) return;
+    if (!ownerSession || eventsState.sessionKey === ownerSession) {
+      setSwarmMessageSignals(agent.key, eventsState.events);
+    }
+    if (!ownerSession || eventsState.events.length === 0) return;
     if (eventsState.sessionKey !== ownerSession) return;
     setCachedSessionEvents(agent.key, ownerSession, eventsState.events, olderCursor);
   }, [agent.key, agent.sessionKey, eventsState, olderCursor]);
 
   const lastSeenMarkRef = useRef<string | null>(null);
+  const inFlightSeenMarkRef = useRef<string | null>(null);
   const wasVisibleForSeenRef = useRef(false);
   const isActivelyViewed = visible && (!embedded || focused);
-  const canMarkSeen = isActivelyViewed && atBottom && overlayOpenCount === 0 && !settingsOpen && !paletteOpen && winFocused;
+  // Viewing a finished ("done") session at ANY scroll offset acknowledges it — do not require `atBottom`.
+  const canMarkSeen = isActivelyViewed && overlayOpenCount === 0 && !settingsOpen && !paletteOpen && winFocused;
   useEffect(() => {
     const justBecameViewed = canMarkSeen && !wasVisibleForSeenRef.current;
     wasVisibleForSeenRef.current = canMarkSeen;
@@ -1996,19 +2008,37 @@ export const AgentDetailPanel = memo(function AgentDetailPanel({
       return;
     }
     const mark = `${agent.key}:${agent.turn ?? ""}`;
+    if (inFlightSeenMarkRef.current === mark) return;
     if (lastSeenMarkRef.current === mark && !justBecameViewed) return;
+    const expectedTurn = agent.turn;
     const timer = window.setTimeout(() => {
+      if (inFlightSeenMarkRef.current === mark) return;
       if (lastSeenMarkRef.current === mark && !justBecameViewed) return;
       lastSeenMarkRef.current = mark;
+      inFlightSeenMarkRef.current = mark;
+      const didOptimisticFlip = optimisticallyMarkAgentSeenInLiveStore(
+        agent.deviceId,
+        agent.key,
+        expectedTurn,
+      );
       void rpcCall(agent.deviceId, "agent.seen", {
         agent: agent.key,
-        ...(typeof agent.turn === "number" ? { turn: agent.turn } : {}),
-      }).catch(() => {
-        if (lastSeenMarkRef.current === mark) {
-          lastSeenMarkRef.current = null;
-        }
-      });
-    }, 600);
+        ...(typeof expectedTurn === "number" ? { turn: expectedTurn } : {}),
+      })
+        .catch(() => {
+          if (lastSeenMarkRef.current === mark) {
+            lastSeenMarkRef.current = null;
+          }
+          if (didOptimisticFlip) {
+            revertOptimisticAgentSeenInLiveStore(agent.deviceId, agent.key, expectedTurn);
+          }
+        })
+        .finally(() => {
+          if (inFlightSeenMarkRef.current === mark) {
+            inFlightSeenMarkRef.current = null;
+          }
+        });
+    }, AGENT_SEEN_ACK_DELAY_MS);
     return () => {
       window.clearTimeout(timer);
     };

@@ -1,5 +1,5 @@
 import { useEffect, useRef, type ReactNode } from "react";
-import { Image, Pressable, useWindowDimensions, View, type StyleProp, type ViewStyle } from "react-native";
+import { Image, Pressable, StyleSheet, useWindowDimensions, View, type StyleProp, type ViewStyle } from "react-native";
 import { LinearGradient } from "expo-linear-gradient";
 import type { NativeStackHeaderProps } from "expo-router/native-stack";
 import { MaterialCommunityIcons } from "@expo/vector-icons";
@@ -238,7 +238,19 @@ function TypingDot({ t, i, size, color }: { t: SharedValue<number>; i: number; s
 
 const STATUS_ICON: Record<AgentStatus, CuteIconName> = { working: "working", blocked: "blocked", done: "done", idle: "idle", unknown: "idle" };
 
-/** Status chip: quiet monochrome/editorial indicators without per-row infinite animation loops. */
+/** High-contrast semantic accents matching Desktop `--v3-working` / crisp done checkmark (zero per-row loops). */
+const STATUS_WORKING_LIGHT = "#2563EB";
+const STATUS_WORKING_DARK = "#60A5FA";
+const STATUS_WORKING_BG_LIGHT = "rgba(37, 99, 235, 0.10)";
+const STATUS_WORKING_BG_DARK = "rgba(96, 165, 250, 0.16)";
+const STATUS_WORKING_BORDER_LIGHT = "rgba(37, 99, 235, 0.24)";
+const STATUS_WORKING_BORDER_DARK = "rgba(96, 165, 250, 0.30)";
+const STATUS_DONE_CIRCLE_LIGHT = "#16A34A";
+const STATUS_DONE_CIRCLE_DARK = "#34D399";
+const STATUS_DONE_BG_LIGHT = "rgba(22, 163, 74, 0.10)";
+const STATUS_DONE_BG_DARK = "rgba(52, 211, 153, 0.14)";
+
+/** Status chip: unmistakable cobalt `运行中` & emerald checkmark `已完成` without per-row infinite animation loops. */
 export function StatusPill({
   status,
   compact,
@@ -254,24 +266,99 @@ export function StatusPill({
 }) {
   const p = usePalette();
   const c = statusColors(status, p);
+  const workingAccent = p.dark ? STATUS_WORKING_DARK : STATUS_WORKING_LIGHT;
+  const workingBg = p.dark ? STATUS_WORKING_BG_DARK : STATUS_WORKING_BG_LIGHT;
+  const workingBorder = p.dark ? STATUS_WORKING_BORDER_DARK : STATUS_WORKING_BORDER_LIGHT;
+  const doneCircle = p.dark ? STATUS_DONE_CIRCLE_DARK : STATUS_DONE_CIRCLE_LIGHT;
+  const doneBg = p.dark ? STATUS_DONE_BG_DARK : STATUS_DONE_BG_LIGHT;
 
   if (alma) {
+    if (!errored && status === "working") {
+      return (
+        <View
+          accessibilityLabel={label}
+          style={{
+            flexDirection: "row",
+            alignItems: "center",
+            flexShrink: 0,
+            gap: 5,
+          }}
+        >
+          <View
+            style={{
+              flexDirection: "row",
+              alignItems: "center",
+              gap: 5,
+              paddingHorizontal: compact ? 7 : 8,
+              paddingVertical: compact ? 2 : 3,
+              borderRadius: radius.pill,
+              backgroundColor: workingBg,
+              borderWidth: StyleSheet.hairlineWidth,
+              borderColor: workingBorder,
+            }}
+          >
+            <View
+              style={{
+                width: 10,
+                height: 10,
+                borderRadius: 5,
+                backgroundColor: p.dark ? "rgba(96, 165, 250, 0.28)" : "rgba(37, 99, 235, 0.22)",
+                alignItems: "center",
+                justifyContent: "center",
+              }}
+            >
+              <View style={{ width: 6, height: 6, borderRadius: 3, backgroundColor: workingAccent }} />
+            </View>
+            <Text numberOfLines={1} style={{ color: workingAccent, fontFamily: fonts.bodyBold, fontSize: compact ? 11.5 : 12.5 }}>
+              {label}
+            </Text>
+          </View>
+          <MaterialCommunityIcons name="chevron-right" size={16} color={p.faint} />
+        </View>
+      );
+    }
+
+    if (!errored && status === "done") {
+      return (
+        <View
+          accessibilityLabel={label}
+          style={{
+            flexDirection: "row",
+            alignItems: "center",
+            flexShrink: 0,
+            gap: 5,
+          }}
+        >
+          <View
+            style={{
+              width: 16,
+              height: 16,
+              borderRadius: 8,
+              backgroundColor: doneCircle,
+              alignItems: "center",
+              justifyContent: "center",
+            }}
+          >
+            <MaterialCommunityIcons name="check" size={11} color="#FFFFFF" />
+          </View>
+          <Text numberOfLines={1} style={{ color: doneCircle, fontFamily: fonts.bodySemi, fontSize: compact ? 11.5 : 12.5 }}>
+            {label}
+          </Text>
+          <MaterialCommunityIcons name="chevron-right" size={16} color={p.faint} />
+        </View>
+      );
+    }
+
     const dotColor = errored
       ? p.error
       : status === "blocked"
         ? p.almaDotBlocked
-        : status === "working"
-          ? p.almaDotWorking
-          : status === "done"
-            ? p.muted
-            : p.faint;
+        : p.faint;
     const textColor = errored
       ? p.error
       : status === "blocked"
         ? p.almaBlockedText
-        : status === "working"
-          ? p.almaWorkingText
-          : p.muted;
+        : p.muted;
     const showText = Boolean(errored || status === "blocked" || label === "子任务中");
     return (
       <View
@@ -295,8 +382,10 @@ export function StatusPill({
   }
 
   const size = compact ? 13 : 15;
-  const pillBg = status === "working" ? p.surface2 : c.bg;
-  const pillFg = status === "working" ? p.almaWorkingText : c.fg;
+  const isWorking = !errored && status === "working";
+  const isDone = !errored && status === "done";
+  const pillBg = isWorking ? workingBg : isDone ? doneBg : c.bg;
+  const pillFg = isWorking ? workingAccent : isDone ? doneCircle : c.fg;
   return (
     <View
       accessibilityLabel={label}
@@ -304,7 +393,7 @@ export function StatusPill({
         flexDirection: "row",
         alignItems: "center",
         flexShrink: 0,
-        gap: 4,
+        gap: 5,
         backgroundColor: pillBg,
         borderRadius: radius.pill,
         paddingLeft: compact ? 7 : 8,
@@ -312,7 +401,22 @@ export function StatusPill({
         paddingVertical: compact ? 3 : 4,
       }}
     >
-      <CuteIcon name={STATUS_ICON[status]} size={size} color={pillFg} fill={p.dark ? "transparent" : "#FFFFFF"} strokeWidth={2.4} />
+      {isDone ? (
+        <View
+          style={{
+            width: compact ? 14 : 16,
+            height: compact ? 14 : 16,
+            borderRadius: compact ? 7 : 8,
+            backgroundColor: doneCircle,
+            alignItems: "center",
+            justifyContent: "center",
+          }}
+        >
+          <MaterialCommunityIcons name="check" size={compact ? 10 : 11} color="#FFFFFF" />
+        </View>
+      ) : (
+        <CuteIcon name={STATUS_ICON[status]} size={size} color={pillFg} fill={p.dark ? "transparent" : "#FFFFFF"} strokeWidth={2.4} />
+      )}
       <Text style={{ color: pillFg, fontFamily: fonts.bodyBold, fontSize: compact ? 12 : 13 }}>{label}</Text>
     </View>
   );

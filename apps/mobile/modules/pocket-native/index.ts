@@ -1,4 +1,6 @@
-import { requireOptionalNativeModule, type EventSubscription } from "expo";
+import type { ComponentType } from "react";
+import type { StyleProp, ViewStyle } from "react-native";
+import { requireNativeView, requireOptionalNativeModule, type EventSubscription } from "expo";
 
 /** A picture from `pickImages`. */
 export interface PickedImage {
@@ -80,6 +82,8 @@ interface PocketNativeModule {
   rtcConsumed?(id: string, count: number): void;
   addListener(event: "onRtc", fn: (event: PocketRtcEvent) => void): EventSubscription;
   readonly supportsHtmlPreview?: boolean;
+  /** Native ImageIO + CAKeyframeAnimation animated WebP/GIF/APNG view on iOS. */
+  readonly supportsNativeAnimatedImage?: boolean;
   /** Verified native RFC 8439 ChaCha20-Poly1305 AEAD (Android API 28+ BoringSSL / iOS CryptoKit) and fast Base64. */
   readonly supportsNativeChaCha20Poly1305?: boolean;
   chacha20Poly1305Seal?(key: Uint8Array, nonce: Uint8Array, plain: Uint8Array): Uint8Array;
@@ -156,5 +160,25 @@ interface PocketNativeModule {
   ): EventSubscription;
 }
 
+export interface PocketAnimatedImageProps {
+  uri: string | null;
+  paused?: boolean;
+  contentMode?: "cover" | "contain" | "stretch";
+  style?: StyleProp<ViewStyle>;
+}
+
 /** Null in builds without the module (e.g. a JS-only reload of an older APK). */
 export const PocketNative = requireOptionalNativeModule<PocketNativeModule>("PocketNative");
+
+function resolveNativeAnimatedImageView(): ComponentType<PocketAnimatedImageProps> | null {
+  if (!PocketNative?.supportsNativeAnimatedImage) return null;
+  try {
+    return requireNativeView<PocketAnimatedImageProps>("PocketNative", "PocketAnimatedImageView");
+  } catch {
+    return null;
+  }
+}
+
+/** Native iOS animated WebP/GIF/APNG view (null on Android/Web or older native binaries). */
+export const PocketAnimatedImageView: ComponentType<PocketAnimatedImageProps> | null =
+  resolveNativeAnimatedImageView();

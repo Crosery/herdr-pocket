@@ -148,12 +148,24 @@ interface PendingOptimisticSend {
   reconciled: boolean;
 }
 
+interface OptimisticBusyTurn {
+  server: string;
+  epoch: number;
+  sendMutationSeq: number;
+}
+
 let optimisticSendSeq = 0;
 let threadResetEpoch = 0;
 let liveMutationSeq = 0;
 let serverBusy = false;
 let serverBusyLabel: string | null = null;
 let serverBusyMutationSeq = 0;
+/**
+ * Holds optimistic `busy` across the gap between canonical user `assistant_item` WS reconcile
+ * and the subsequent `assistant_busy(true)` frame when `ready === true`, eliminating
+ * `busy: true -> false -> true` (`thinking <-> greeting`) avatar flicker.
+ */
+let optimisticBusyTurn: OptimisticBusyTurn | null = null;
 const itemMutationSeqById = new Map<string, number>();
 const pendingOptimisticSends = new Map<string, PendingOptimisticSend>();
 
@@ -189,8 +201,16 @@ function hasActiveUnreconciledSend(server: string | null, epoch: number): boolea
   return false;
 }
 
+function hasOptimisticBusyTurn(server: string | null, epoch: number): boolean {
+  return Boolean(
+    optimisticBusyTurn &&
+      optimisticBusyTurn.server === server &&
+      optimisticBusyTurn.epoch === epoch,
+  );
+}
+
 function computeEffectiveBusyState(server: string | null, epoch: number): { busy: boolean; busyLabel: string | null } {
-  const optimisticPending = hasActiveUnreconciledSend(server, epoch);
+  const optimisticPending = hasActiveUnreconciledSend(server, epoch) || hasOptimisticBusyTurn(server, epoch);
   const busy = serverBusy || optimisticPending;
   const busyLabel = serverBusy
     ? (serverBusyLabel ?? DEFAULT_OPTIMISTIC_BUSY_LABEL)
@@ -224,6 +244,7 @@ function findMatchingPendingSend(
 function resetAssistantThreadFences(mode: "server-switch" | "reset-clear" | "remote-reset"): void {
   threadResetEpoch += 1;
   pendingOptimisticSends.clear();
+  optimisticBusyTurn = null;
   itemMutationSeqById.clear();
   serverBusy = false;
   serverBusyLabel = null;
@@ -273,6 +294,10 @@ export function applyAssistantState(s: AssistantState, meta?: ApplyAssistantStat
 
   const startedSeq = meta?.startedMutationSeq;
   const isStaleBusySnapshot = startedSeq !== undefined && serverBusyMutationSeq > startedSeq;
+  const isStaleForOptimisticTurn =
+    startedSeq !== undefined &&
+    optimisticBusyTurn !== null &&
+    optimisticBusyTurn.sendMutationSeq > startedSeq;
   if (!isStaleBusySnapshot) {
     serverBusy = s.busy;
     serverBusyLabel = s.busy ? (serverBusyLabel ?? DEFAULT_OPTIMISTIC_BUSY_LABEL) : null;
@@ -287,6 +312,12 @@ export function applyAssistantState(s: AssistantState, meta?: ApplyAssistantStat
       const matched = findMatchingPendingSend(srv, activeServer, epochAtApply);
       if (matched) {
         matched.reconciled = true;
+      }
+    }
+
+    if (!isStaleBusySnapshot && !isStaleForOptimisticTurn) {
+      if (s.busy || !hasActiveUnreconciledSend(activeServer, epochAtApply)) {
+        optimisticBusyTurn = null;
       }
     }
 
@@ -355,18 +386,26 @@ export function upsertAssistantItem(item: AssistantItem): void {
       const optIdx = prev.items.findIndex((x) => x.id === matched.optId);
       const next = optIdx >= 0 ? prev.items.slice() : [...prev.items, item];
       if (optIdx >= 0) next[optIdx] = item;
-      const shouldDropBusy = !prev.ready && !serverBusy;
+      if (!prev.ready) {
+        optimisticBusyTurn = null;
+      }
+      const effective = computeEffectiveBusyState(activeServer, epochNow);
       return {
         ...prev,
         items: capAssistantItems(next),
-        ...(shouldDropBusy ? computeEffectiveBusyState(activeServer, epochNow) : {}),
+        ...effective,
       };
     }
     const items = capAssistantItems([...prev.items, item]);
-    if (item.role === "assistant" && item.error) {
-      serverBusy = false;
-      serverBusyLabel = null;
-      serverBusyMutationSeq = liveMutationSeq;
+    if (item.role === "assistant") {
+      if (!hasActiveUnreconciledSend(activeServer, epochNow)) {
+        optimisticBusyTurn = null;
+      }
+      if (item.error) {
+        serverBusy = false;
+        serverBusyLabel = null;
+        serverBusyMutationSeq = liveMutationSeq;
+      }
       const effective = computeEffectiveBusyState(activeServer, epochNow);
       return {
         ...prev,
@@ -400,10 +439,20 @@ export function onAssistantFrame(f: ServerFrame): boolean {
       upsertAssistantItem(f.item);
       return true;
     case "assistant_busy": {
+      const activeServer = settingsStore.get().server;
       serverBusy = f.busy;
       serverBusyLabel = f.busy ? (f.label ?? null) : null;
       serverBusyMutationSeq = ++liveMutationSeq;
-      const { busy, busyLabel } = computeEffectiveBusyState(settingsStore.get().server, threadResetEpoch);
+      if (f.busy) {
+        // Real server busy takes over seamlessly from any optimistic pre-busy latch.
+        optimisticBusyTurn = null;
+      } else if (!hasActiveUnreconciledSend(activeServer, threadResetEpoch)) {
+        // Post-send explicit assistant_busy(false) clears the optimistic latch; a pre-send
+        // assistant_busy(false) from an earlier turn finishing while a new send is still
+        // unreconciled leaves optimisticBusyTurn intact so the new turn never flickers.
+        optimisticBusyTurn = null;
+      }
+      const { busy, busyLabel } = computeEffectiveBusyState(activeServer, threadResetEpoch);
       assistantStore.set({ busy, busyLabel });
       return true;
     }
@@ -639,7 +688,10 @@ export async function sendToAssistant(text: string): Promise<void> {
     via: "text",
   };
   pendingOptimisticSends.set(optId, sendRecord);
-  liveMutationSeq += 1;
+  const sendMutationSeq = ++liveMutationSeq;
+  if (assistantStore.get().ready) {
+    optimisticBusyTurn = { server, epoch: sendEpoch, sendMutationSeq };
+  }
   assistantStore.set((prev) => {
     const { busy, busyLabel } = computeEffectiveBusyState(server, sendEpoch);
     return {
@@ -663,8 +715,11 @@ export async function sendToAssistant(text: string): Promise<void> {
       const next = hasCanonical
         ? filtered.map((x) => (x.id === r.item.id ? r.item : x))
         : [...filtered, r.item];
-      const nextBusyPatch = !prev.ready ? computeEffectiveBusyState(server, sendEpoch) : {};
-      return { ...prev, items: capAssistantItems(next), ...nextBusyPatch };
+      if (!prev.ready && optimisticBusyTurn?.sendMutationSeq === sendMutationSeq) {
+        optimisticBusyTurn = null;
+      }
+      const effective = computeEffectiveBusyState(server, sendEpoch);
+      return { ...prev, items: capAssistantItems(next), ...effective };
     });
   } catch (err) {
     const current = pendingOptimisticSends.get(optId);
@@ -676,6 +731,9 @@ export async function sendToAssistant(text: string): Promise<void> {
     if (current?.reconciled) {
       // Server already confirmed delivery via live WS/GET before HTTP reply failed — keep item & real busy state.
       return;
+    }
+    if (optimisticBusyTurn?.sendMutationSeq === sendMutationSeq) {
+      optimisticBusyTurn = null;
     }
     assistantStore.set((prev) => {
       const { busy, busyLabel } = computeEffectiveBusyState(server, sendEpoch);

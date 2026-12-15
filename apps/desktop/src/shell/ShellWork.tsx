@@ -1592,7 +1592,6 @@ export const ShellTabs = memo(function ShellTabs({ onNewTerminal, onNewAgent, pa
                       ? Calendar
                       : PanelRight;
           const isAnyActive = Boolean(panel || browserHubOpen || hasTasksTabActive);
-          const badgeNum = browserRunningCount > 0 ? browserTotalCount : taskBoardCount > 0 ? taskBoardCount : 0;
           return (
             <button
               ref={toolboxTriggerRef}
@@ -1607,11 +1606,6 @@ export const ShellTabs = memo(function ShellTabs({ onNewTerminal, onNewAgent, pa
             >
               <ActiveIcon size={13.5} />
               <span>{activeLabel}</span>
-              {badgeNum > 0 ? (
-                <span className={`v3-toolbox-badge mono num${browserRunningCount > 0 ? " is-live" : ""}`}>
-                  {badgeNum}
-                </span>
-              ) : null}
               <ChevronDown size={11.5} className={`v3-toolbox-chev${toolboxOpen ? " is-open" : ""}`} />
             </button>
           );

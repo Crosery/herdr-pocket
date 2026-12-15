@@ -692,6 +692,7 @@ export function SubagentCatalogTrigger({
                 <SwarmHiveMapStrip
                   overview={hiveOverview}
                   items={items}
+                  agentKey={agentKey}
                   activeSubKey={activeSubKey}
                   defaultShowGraph
                   onSelectWorker={(s) => {
