@@ -15,6 +15,16 @@ import {
   voiceCatalogFor,
   type AssistantConfigChange,
   type AssistantConfigView,
+  type AssistantMemoryCreateInput,
+  type AssistantMemoryEdge,
+  type AssistantMemoryEdgeInput,
+  type AssistantMemoryListResponse,
+  type AssistantMemoryMeshStats,
+  type AssistantMemoryNode,
+  type AssistantMemoryPatchInput,
+  type AssistantMemorySearchResponse,
+  type AssistantMemoryTemporalKind,
+  type AssistantMemoryTier,
   type KeyView,
   type ModelProtocol,
   type ModelRef,
@@ -27,6 +37,7 @@ import {
   type VoiceCatalogResponse,
   type VoiceProviderId,
 } from "@herdr-pocket/protocol";
+import { MEMORY_DEFAULT_FETCH_LIMIT, MEMORY_SEARCH_DEFAULT_LIMIT } from "./memoryMeshHelpers";
 import { useLive, useSettings } from "./store";
 import { loadToken } from "./auth";
 import { isMockServer } from "./mock";
@@ -43,13 +54,33 @@ interface ConfigStore {
   prompts: PromptView[] | null;
   promptsError: string | null;
   promptsStale: boolean;
+  /** Cloud SQLite associative mesh memories, edges, and Rust engine telemetry. */
+  memories: AssistantMemoryNode[] | null;
+  memoryEdges: AssistantMemoryEdge[];
+  memoryStats: AssistantMemoryMeshStats | null;
+  memoriesError: string | null;
+  memoriesStale: boolean;
   /** By `provider:model`. */
   tests: Record<string, ModelTest>;
   /** A short line for the screen in view: a save went through, or another phone changed something. */
   flash: string | null;
 }
 
-const EMPTY: ConfigStore = { config: null, configError: null, configStale: false, prompts: null, promptsError: null, promptsStale: false, tests: {}, flash: null };
+const EMPTY: ConfigStore = {
+  config: null,
+  configError: null,
+  configStale: false,
+  prompts: null,
+  promptsError: null,
+  promptsStale: false,
+  memories: null,
+  memoryEdges: [],
+  memoryStats: null,
+  memoriesError: null,
+  memoriesStale: false,
+  tests: {},
+  flash: null,
+};
 
 export const useAssistantConfig = create<ConfigStore>()(() => ({ ...EMPTY }));
 
@@ -286,6 +317,220 @@ export async function resetPrompt(id: PromptId): Promise<PromptView> {
   }
 }
 
+// ---- Cloud Associative Mesh Memories ----
+
+export interface LoadMemoriesOptions {
+  q?: string;
+  tier?: AssistantMemoryTier;
+  category?: string;
+  kind?: AssistantMemoryTemporalKind;
+  limit?: number;
+}
+
+function buildMemoriesQuery(opts?: LoadMemoriesOptions): string {
+  const params = new URLSearchParams();
+  if (opts?.q?.trim()) params.set("q", opts.q.trim());
+  if (opts?.tier) params.set("tier", opts.tier);
+  if (opts?.category?.trim()) params.set("category", opts.category.trim());
+  if (opts?.kind) params.set("kind", opts.kind);
+  params.set("limit", String(opts?.limit ?? MEMORY_DEFAULT_FETCH_LIMIT));
+  const qs = params.toString();
+  return qs ? `?${qs}` : "";
+}
+
+function mergeEdges(existing: readonly AssistantMemoryEdge[], incoming: readonly AssistantMemoryEdge[]): AssistantMemoryEdge[] {
+  if (incoming.length === 0) return existing.slice();
+  const byId = new Map<string, AssistantMemoryEdge>();
+  for (const e of existing) byId.set(e.id, e);
+  for (const e of incoming) byId.set(e.id, e);
+  return [...byId.values()];
+}
+
+export async function loadMemories(opts?: LoadMemoriesOptions): Promise<AssistantMemoryListResponse | null> {
+  if (!useSettings.getState().server) return null;
+  const gen = generation;
+  try {
+    const res = demo()
+      ? await mockConfig.memories({ limit: MEMORY_DEFAULT_FETCH_LIMIT, ...opts })
+      : await request<AssistantMemoryListResponse>(`/v1/assistant/memories${buildMemoriesQuery(opts)}`);
+    if (gen === generation) {
+      useAssistantConfig.setState({
+        memories: Array.isArray(res.nodes) ? res.nodes : [],
+        memoryEdges: Array.isArray(res.edges) ? res.edges : [],
+        memoryStats: res.stats ?? null,
+        memoriesError: null,
+        memoriesStale: false,
+      });
+    }
+    return res;
+  } catch (e) {
+    if (gen === generation) {
+      useAssistantConfig.setState({ memoriesError: asRequestError(e).message, memoriesStale: false });
+    }
+    return null;
+  }
+}
+
+export async function searchMemories(
+  query: string,
+  opts?: { limit?: number; includeDormant?: boolean; includeDisputed?: boolean },
+): Promise<AssistantMemorySearchResponse> {
+  const trimmed = query.trim();
+  const gen = generation;
+  try {
+    const res = demo()
+      ? await mockConfig.searchMemories(trimmed, { limit: MEMORY_SEARCH_DEFAULT_LIMIT, ...opts })
+      : await request<AssistantMemorySearchResponse>("/v1/assistant/memories/search", {
+          body: {
+            query: trimmed,
+            limit: opts?.limit ?? MEMORY_SEARCH_DEFAULT_LIMIT,
+            ...(opts?.includeDormant !== undefined ? { includeDormant: opts.includeDormant } : {}),
+            ...(opts?.includeDisputed !== undefined ? { includeDisputed: opts.includeDisputed } : {}),
+          },
+        });
+    if (gen === generation && res.stats) {
+      useAssistantConfig.setState((s) => ({
+        memoryStats: res.stats,
+        memoryEdges: Array.isArray(res.edges) && res.edges.length > 0 ? mergeEdges(s.memoryEdges, res.edges) : s.memoryEdges,
+      }));
+    }
+    return res;
+  } catch (e) {
+    throw asRequestError(e);
+  }
+}
+
+export async function createMemory(
+  input: AssistantMemoryCreateInput,
+): Promise<{ node: AssistantMemoryNode; edges: AssistantMemoryEdge[]; stats: AssistantMemoryMeshStats }> {
+  const gen = generation;
+  try {
+    const res = demo()
+      ? await mockConfig.createMemory(input)
+      : await request<{ node: AssistantMemoryNode; edges: AssistantMemoryEdge[]; stats: AssistantMemoryMeshStats }>(
+          "/v1/assistant/memories",
+          { body: input },
+        );
+    if (gen === generation) {
+      useAssistantConfig.setState((s) => {
+        const list = s.memories ? [res.node, ...s.memories.filter((n) => n.id !== res.node.id)] : [res.node];
+        return {
+          memories: list,
+          memoryEdges: mergeEdges(s.memoryEdges, res.edges ?? []),
+          memoryStats: res.stats ?? s.memoryStats,
+          memoriesError: null,
+          memoriesStale: false,
+        };
+      });
+    }
+    return res;
+  } catch (e) {
+    throw asRequestError(e);
+  }
+}
+
+export async function updateMemory(
+  id: string,
+  patch: AssistantMemoryPatchInput,
+): Promise<{ node: AssistantMemoryNode; edges: AssistantMemoryEdge[]; stats: AssistantMemoryMeshStats }> {
+  const gen = generation;
+  try {
+    const res = demo()
+      ? await mockConfig.updateMemory(id, patch)
+      : await request<{ node: AssistantMemoryNode; edges: AssistantMemoryEdge[]; stats: AssistantMemoryMeshStats }>(
+          `/v1/assistant/memories/${encodeURIComponent(id)}`,
+          { method: "PATCH", body: patch },
+        );
+    if (gen === generation) {
+      useAssistantConfig.setState((s) => {
+        const list = s.memories ? s.memories.map((n) => (n.id === res.node.id ? res.node : n)) : [res.node];
+        return {
+          memories: list,
+          memoryEdges: mergeEdges(s.memoryEdges, res.edges ?? []),
+          memoryStats: res.stats ?? s.memoryStats,
+          memoriesError: null,
+          memoriesStale: false,
+        };
+      });
+    }
+    return res;
+  } catch (e) {
+    throw asRequestError(e);
+  }
+}
+
+export async function deleteMemory(id: string): Promise<{ ok: true; removedId: string; stats: AssistantMemoryMeshStats }> {
+  const gen = generation;
+  try {
+    const res = demo()
+      ? await mockConfig.deleteMemory(id)
+      : await request<{ ok: true; removedId: string; stats: AssistantMemoryMeshStats }>(
+          `/v1/assistant/memories/${encodeURIComponent(id)}`,
+          { method: "DELETE" },
+        );
+    if (gen === generation) {
+      useAssistantConfig.setState((s) => ({
+        memories: s.memories ? s.memories.filter((n) => n.id !== id) : s.memories,
+        memoryEdges: s.memoryEdges.filter((e) => e.sourceId !== id && e.targetId !== id),
+        memoryStats: res.stats ?? s.memoryStats,
+        memoriesError: null,
+        memoriesStale: false,
+      }));
+    }
+    return res;
+  } catch (e) {
+    throw asRequestError(e);
+  }
+}
+
+export async function createMemoryEdge(
+  input: AssistantMemoryEdgeInput,
+): Promise<{ edge: AssistantMemoryEdge; stats: AssistantMemoryMeshStats }> {
+  const gen = generation;
+  try {
+    const res = demo()
+      ? await mockConfig.createMemoryEdge(input)
+      : await request<{ edge: AssistantMemoryEdge; stats: AssistantMemoryMeshStats }>(
+          "/v1/assistant/memories/edges",
+          { body: input },
+        );
+    if (gen === generation) {
+      useAssistantConfig.setState((s) => ({
+        memoryEdges: mergeEdges(s.memoryEdges, [res.edge]),
+        memoryStats: res.stats ?? s.memoryStats,
+      }));
+      // Contradiction edges can mark non-owner/unpinned nodes disputed on the server; refresh smoothly.
+      if (res.edge.relation === "contradict") {
+        void loadMemories();
+      }
+    }
+    return res;
+  } catch (e) {
+    throw asRequestError(e);
+  }
+}
+
+export async function deleteMemoryEdge(id: string): Promise<{ ok: true; removedId: string; stats: AssistantMemoryMeshStats }> {
+  const gen = generation;
+  try {
+    const res = demo()
+      ? await mockConfig.deleteMemoryEdge(id)
+      : await request<{ ok: true; removedId: string; stats: AssistantMemoryMeshStats }>(
+          `/v1/assistant/memories/edges/${encodeURIComponent(id)}`,
+          { method: "DELETE" },
+        );
+    if (gen === generation) {
+      useAssistantConfig.setState((s) => ({
+        memoryEdges: s.memoryEdges.filter((e) => e.id !== id),
+        memoryStats: res.stats ?? s.memoryStats,
+      }));
+    }
+    return res;
+  } catch (e) {
+    throw asRequestError(e);
+  }
+}
+
 // ---- Live updates ----
 
 export function flash(message: string | null): void {
@@ -293,7 +538,7 @@ export function flash(message: string | null): void {
 }
 
 /** How many screens showing each part are in view. */
-const watching = { config: 0, prompts: 0 };
+const watching = { config: 0, prompts: 0, memories: 0 };
 
 /** Who made a change, as a person reads it; null when it was this phone. */
 function changedBy(by: string | undefined): string | null {
@@ -320,6 +565,18 @@ export function onAssistantConfigFrame(f: Extract<ServerFrame, { type: "assistan
   else useAssistantConfig.setState({ promptsStale: true });
 }
 
+/** `assistant_memories` frame: cloud memory mesh changed on relay or another client. */
+export function onAssistantMemoriesFrame(f: Extract<ServerFrame, { type: "assistant_memories" }>): void {
+  const have = useAssistantConfig.getState().memoryStats;
+  if (have && f.revision <= have.revision) return;
+  const who = changedBy(f.by);
+  if (watching.memories > 0) {
+    void loadMemories().then(() => who && flash(`${who}刚更新了小羊的记忆，这里已经同步`));
+  } else {
+    useAssistantConfig.setState({ memoriesStale: true });
+  }
+}
+
 /** The socket came back: anything may have changed while it was down. */
 export function onLinkBack(): void {
   const s = useAssistantConfig.getState();
@@ -331,16 +588,25 @@ export function onLinkBack(): void {
     if (watching.prompts > 0) void loadPrompts();
     else useAssistantConfig.setState({ promptsStale: true });
   }
+  if (s.memories || s.memoryStats) {
+    if (watching.memories > 0) void loadMemories();
+    else useAssistantConfig.setState({ memoriesStale: true });
+  }
 }
 
 /** While the screen is in view: load what it shows if needed, and follow other phones' changes. */
-export function useConfigWatch(kind: "config" | "prompts"): void {
+export function useConfigWatch(kind: "config" | "prompts" | "memories"): void {
   useFocusEffect(
     useCallback(() => {
       watching[kind]++;
       const s = useAssistantConfig.getState();
-      const missing = kind === "config" ? !s.config || s.configStale || !!s.configError : !s.prompts || s.promptsStale || !!s.promptsError;
-      if (missing) void (kind === "config" ? loadConfig() : loadPrompts());
+      if (kind === "config") {
+        if (!s.config || s.configStale || !!s.configError) void loadConfig();
+      } else if (kind === "prompts") {
+        if (!s.prompts || s.promptsStale || !!s.promptsError) void loadPrompts();
+      } else if (!s.memories || s.memoriesStale || !!s.memoriesError) {
+        void loadMemories();
+      }
       return () => {
         watching[kind]--;
       };

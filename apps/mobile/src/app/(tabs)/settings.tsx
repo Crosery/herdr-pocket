@@ -20,6 +20,7 @@ import { signOut } from "../../lib/session";
 import { isMockServer } from "../../lib/mock";
 import { loadAssistant, setAssistantConfirm, useAssistant } from "../../lib/assistant";
 import { useAssistantConfig, useConfigWatch, VOICE_LABEL } from "../../lib/assistantConfig";
+import { formatMemorySettingsLine } from "../../lib/memoryMeshHelpers";
 import { alertsInBackground, alertsSupported, askNotificationPermission, refreshAlertState, useAlerts } from "../../lib/alerts";
 import { checkForUpdate, currentVersion, downloadUpdate, installUpdate, openReleaseDownloadPage, resumeInstallIfAllowed, updatesSupported, useNewRelease, useUpdate } from "../../lib/update";
 import { isVoiceprintLegacy, syncNativeVoice, voiceprintSupported } from "../../lib/voice";
@@ -613,10 +614,13 @@ function AlertsCard({ demo }: { demo: boolean }) {
 function AssistantConfigCard() {
   useConfigWatch("config");
   useConfigWatch("prompts");
+  useConfigWatch("memories");
   const config = useAssistantConfig((x) => x.config);
   const configError = useAssistantConfig((x) => x.configError);
   const prompts = useAssistantConfig((x) => x.prompts);
   const promptsError = useAssistantConfig((x) => x.promptsError);
+  const memoryStats = useAssistantConfig((x) => x.memoryStats);
+  const memoriesError = useAssistantConfig((x) => x.memoriesError);
   const installedThemes = useExtensions((x) => x.installedThemes);
   const installedPluginsCount = useExtensions((x) => x.installedPlugins.length);
   const installedThemesCount = getAvailableMobileThemes({ ...useExtensions.getState(), installedThemes }).length;
@@ -635,6 +639,7 @@ function AssistantConfigCard() {
   const promptsList = Array.isArray(prompts) ? prompts : null;
   const edited = promptsList?.filter((x) => x.edited).length ?? 0;
   const promptsLine = promptsList ? (edited ? `改过 ${edited} 段，共 ${promptsList.length} 段` : `共 ${promptsList.length} 段，都是默认的`) : (promptsError ?? "正在读取…");
+  const memoriesLine = formatMemorySettingsLine(memoryStats, memoriesError);
   return (
     <Card style={{ paddingVertical: space.xs }}>
       <Row icon="brain" title="模型" sub={modelsLine} dim={!config} onPress={() => router.push("/assistant-config/models")} />
@@ -642,6 +647,8 @@ function AssistantConfigCard() {
       <Row icon="account-voice" title="语音" sub={voiceLine} dim={!config} onPress={() => router.push("/assistant-config/voice")} />
       <Divider />
       <Row icon="text-box-edit-outline" title="提示词" sub={promptsLine} dim={!prompts} onPress={() => router.push("/assistant-config/prompts")} />
+      <Divider />
+      <Row icon="graph-outline" title="记忆网" sub={memoriesLine} dim={!memoryStats} onPress={() => router.push("/assistant-config/memories" as Href)} />
       <Divider />
       <Row
         icon="puzzle-outline"

@@ -789,6 +789,9 @@ class SocketLink implements Link {
         applog("warn", "link", `relay error: ${f.error.message}`);
         useLive.setState({ lastError: f.error.message });
         break;
+      case "assistant_memories":
+        void import("./assistantConfig").then((m) => m.onAssistantMemoriesFrame?.(f)).catch(() => {});
+        break;
       default:
         // Viewers never execute rpc; unknown frames are ignored (forward compatible).
         onAssistantFrame(f);
