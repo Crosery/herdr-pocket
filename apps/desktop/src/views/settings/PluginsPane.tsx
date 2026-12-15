@@ -149,8 +149,8 @@ const AGENT_WORKFLOW_PLUGINS: ReadonlyArray<{
     defaultOn: true,
   },
   {
-    id: "orca-click-to-resume",
-    title: "点进休眠/历史会话自动唤醒恢复（Orca 机制）",
+    id: "sleeping-click-to-resume",
+    title: "点进休眠/历史会话自动唤醒恢复",
     about: "即使后台进程已退出，点击项目里的历史会话也先无等待展示记录，并按保存的恢复命令快速自动拉起续接",
     icon: RefreshCw,
     defaultOn: true,
@@ -260,7 +260,7 @@ export function PluginsPane({ embedded = false, initialTab = "all" }: { embedded
 
   const toggleWorkflowPlugin = (id: string, next: boolean) => {
     if (id === "auto-resume-guard") setDefaultAutoResumeEnabled(next);
-    if (id === "orca-click-to-resume") setAutoWakeSleepingOnOpen(next);
+    if (id === "sleeping-click-to-resume") setAutoWakeSleepingOnOpen(next);
     setWorkflowPluginState((prev) => {
       const updated = { ...prev, [id]: next };
       if (typeof localStorage !== "undefined") {

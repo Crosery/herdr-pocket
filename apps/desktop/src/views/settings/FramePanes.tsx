@@ -569,8 +569,8 @@ const PREVIEW_PLACEMENTS: Record<string, AgentTopologyPlacement> = {
     agentKey: "p1",
     tabId: "t-split",
     paneId: "pane-1",
-    spaceKey: "local\0伊吹工坊",
-    spaceName: "伊吹工坊",
+    spaceKey: "local\0前端工程",
+    spaceName: "前端工程",
     spaceColor: "ansi4",
     pageNumber: 1,
     pageTotal: 4,
@@ -586,8 +586,8 @@ const PREVIEW_PLACEMENTS: Record<string, AgentTopologyPlacement> = {
     agentKey: "p2",
     tabId: "t-split",
     paneId: "pane-2",
-    spaceKey: "local\0伊吹工坊",
-    spaceName: "伊吹工坊",
+    spaceKey: "local\0前端工程",
+    spaceName: "前端工程",
     spaceColor: "ansi4",
     pageNumber: 1,
     pageTotal: 4,
@@ -724,7 +724,7 @@ function SidebarSchemePreview({ scheme }: { scheme: SidebarStyleScheme }) {
             </div>
             <div className="v3-split-cluster">
               <div className="v3-split-cluster-hd">
-                <span className="truncate">伊吹工坊</span>
+                <span className="truncate">前端工程</span>
                 <span className="v3-split-cluster-badge">同窗 2分屏</span>
               </div>
               <PreviewAgentLine
@@ -781,7 +781,7 @@ function SidebarSchemePreview({ scheme }: { scheme: SidebarStyleScheme }) {
               selected
               running
               device={{ label: "本机", fullLabel: "本机 · MacBook", isLocal: true }}
-              spaceName="伊吹工坊"
+              spaceName="前端工程"
               spaceColor="#3b82f6"
               placement={PREVIEW_PLACEMENTS.split1!}
               scheme={scheme}
@@ -792,7 +792,7 @@ function SidebarSchemePreview({ scheme }: { scheme: SidebarStyleScheme }) {
               age="5分"
               running
               device={{ label: "本机", fullLabel: "本机 · MacBook", isLocal: true }}
-              spaceName="伊吹工坊"
+              spaceName="前端工程"
               spaceColor="#3b82f6"
               placement={PREVIEW_PLACEMENTS.split2!}
               scheme={scheme}
@@ -826,7 +826,7 @@ function SidebarSchemePreview({ scheme }: { scheme: SidebarStyleScheme }) {
               <div className="v3-split-cluster-hd">
                 <SidebarDeviceChip label="本机" fullLabel="本机 · MacBook" isLocal />
                 <span className="v3-agent-meta-sep" aria-hidden="true" />
-                <span className="truncate">伊吹工坊</span>
+                <span className="truncate">前端工程</span>
                 <span className="v3-split-cluster-badge">同窗 2分屏</span>
               </div>
               <PreviewAgentLine

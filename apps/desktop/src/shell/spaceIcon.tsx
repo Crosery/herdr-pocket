@@ -131,7 +131,7 @@ export function inferSpaceIconId(name: string, folder?: string, isWorktree?: boo
   if (/(?:弹唱|有谱|音乐|钢琴|吉他|\bmusic\b|\bstrum\b|\baudio\b|\bsong\b|\bvoice\b)/i.test(hay)) return "music";
   if (/(?:故事|文档|读书|笔记|\bstory\b|\bbook\b|\bdoc\b|\bwiki\b|\bblog\b|\bnote\b)/i.test(hay)) return "book";
   if (/(?:酒吧|咖啡|茶馆|\bbar\b|\btaproom\b|\bcafe\b|\bpub\b)/i.test(hay)) return "coffee";
-  if (/(?:小吹|小羊|宠物|\bpet\b|\bbot\b|\bagent\b|\bassistant\b|\bibuki\b)/i.test(hay)) return "bot";
+  if (/(?:小羊|宠物|\bpet\b|\bbot\b|\bagent\b|\bassistant\b)/i.test(hay)) return "bot";
   if (/(?:工坊|画廊|设计|视频|图像|\bstudio\b|\bvideo\b|\bimage\b|\bdesign\b|\bmedia\b)/i.test(hay)) return "layers";
   if (/(?:网关|中继|接口|服务|\bcpa\b|\bapi\b|\brelay\b|\bproxy\b|\bgateway\b|\bserver\b|\bnewapi\b)/i.test(hay)) return "server";
   if (/(?:移动端|手机|安卓|鸿蒙|\bpocket\b|\bmobile\b|\bandroid\b|\bios\b|\bharmony\b)/i.test(hay)) return "smartphone";

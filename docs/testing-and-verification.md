@@ -30,6 +30,14 @@ Verification is organized from fastest and narrowest (L1) to broadest and deepes
 - **L4 (E2E & Golden Master)**:
   - `tests/e2e/`: Cross-platform fake-agent E2E flows. Wait on semantic state transitions rather than hardcoded `sleep` timers. Existing Windows runner E2E harnesses ([.github/windows-agents/e2e.ts](../.github/windows-agents/e2e.ts) and [.github/windows-install-test.ps1](../.github/windows-install-test.ps1)) remain in place to keep CI workflows stable.
   - `tests/golden/`: Canonical golden-master fixtures. Normalize or strip volatile fields (timestamps, random IDs, PIDs, CRLF differences) before structural diffing.
+- **Mandatory UI/UX Real-Browser Acceptance Gate (Blocking Pre-Release Gate for All UI Changes)**:
+  - Static source assertions and SSR HTML tests are **NOT** sufficient to ship UI/UX changes.
+  - Every UI/UX release MUST pass a live browser geometry + hit-test + interactive click-through audit across wide (`1440×900`) and narrow (`960×720`) viewports in both Light and Dark modes:
+    1. **Viewport Containment**: every visible button, header control, floating card, drawer, and PiP stays 100% inside the viewport (`left >= 0`, `right <= viewportW`, `top >= 0`, `bottom <= viewportH`).
+    2. **Zero Button Occlusion (`elementFromPoint`)**: every visible interactive button's center `(cx, cy)` resolves to itself (or its child) via `document.elementFromPoint(cx, cy)` — blocking floating pills/PiPs from covering header controls or action buttons.
+    3. **Real Click-Through Proof**: click every new/changed control and assert zero `not found` / HTTP error toasts, zero console errors, and real state persistence.
+    4. **Header Symmetry & Visual Screenshot Review**: verify centered header alignment (`|centerX - headerMidX| <= 4px`) and inspect real rendered screenshots in Light and Dark themes.
+    5. **Mutation Kill Verification**: inject real targeted mutants into changed business/layout/guard logic and verify tests actually fail (100% mutant kill rate on critical invariants).
 - **L5 (Simulation, Guardrails & Nightly)**:
   - `tests/guardrails/*.test.ts`: Static repository invariants — public-repo sanitization, AGPL-3.0 dependency license compatibility, banned test anti-patterns (such as committed `.only(`), and `tests/` layout conventions — with zero network calls.
   - **Property-Based Testing (PBT)**: Zero-dependency seeded PRNG loops checking oracle-free laws — **Roundtrip** (`decode(encode(x)) === x`), **Idempotence** (`f(f(x)) === f(x)`), **Conservation / Structural Invariants** (counts, bounds, acyclic structures, ownership isolation), and **Differential Oracle** checks.

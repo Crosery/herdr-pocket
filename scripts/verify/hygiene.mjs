@@ -18,6 +18,7 @@
 import { existsSync, readdirSync, readFileSync } from "node:fs";
 import { extname, join, resolve } from "node:path";
 import { parseArgs } from "node:util";
+import { scanBrandHygiene } from "./brand-hygiene-watchdog.mjs";
 import {
   REPO_ROOT,
   collectBugLedger,
@@ -963,6 +964,7 @@ export function runHygiene(options = {}) {
 
   const metrics = collectModuleMetrics();
   const leakScan = scanTrackedFilesForLeaks();
+  const brandScan = scanBrandHygiene();
   const testScripts = checkPackageTestScripts();
   const testQuality = scanTestQuality();
   const bugLedger = collectBugLedger();
@@ -970,6 +972,7 @@ export function runHygiene(options = {}) {
   const missingScripts = testScripts.filter((item) => !item.ok);
   const ok =
     leakScan.findings.length === 0 &&
+    brandScan.findings.length === 0 &&
     missingScripts.length === 0 &&
     testQuality.violations.length === 0;
   const exitCode = ok ? 0 : 1;
@@ -1005,6 +1008,11 @@ export function runHygiene(options = {}) {
       scannedFiles: leakScan.scannedFiles,
       findingCount: leakScan.findings.length,
       findings: leakScan.findings,
+    },
+    brandScan: {
+      scannedFiles: brandScan.scannedFiles,
+      findingCount: brandScan.findings.length,
+      findings: brandScan.findings,
     },
     testScripts: {
       checkedPackages: testScripts.length,
@@ -1106,7 +1114,19 @@ export function runHygiene(options = {}) {
   }
 
   process.stdout.write(
-    `\nHygiene Result: ${ok ? "PASS" : "FAIL"} (${leakScan.findings.length} leak finding(s), ${missingScripts.length} package(s) missing runnable test script, ${testQuality.violations.length} test-quality violation(s))\n`,
+    `\n=== Brand Purity Watchdog (${brandScan.scannedFiles} UI/prompt/release files) ===\n`,
+  );
+  if (brandScan.findings.length === 0) {
+    process.stdout.write("PASS: Zero forbidden other-project / internal-API mentions in UI & release notes.\n");
+  } else {
+    process.stderr.write(`FAIL: ${brandScan.findings.length} brand-purity violation(s) detected:\n`);
+    for (const f of brandScan.findings) {
+      process.stderr.write(`  x [${f.ruleId}] ${f.file}:${f.line} -- ${f.label}: ${JSON.stringify(f.match)}\n`);
+    }
+  }
+
+  process.stdout.write(
+    `\nHygiene Result: ${ok ? "PASS" : "FAIL"} (${leakScan.findings.length} leak finding(s), ${brandScan.findings.length} brand violation(s), ${missingScripts.length} package(s) missing runnable test script, ${testQuality.violations.length} test-quality violation(s))\n`,
   );
   return report;
 }
