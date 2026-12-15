@@ -15,13 +15,20 @@ import {
 } from "lucide-react";
 import type { BrowserSpaceOwnership, PortalInputAction, PortalItem } from "@herdr-pocket/protocol";
 import {
+  PIP_DEFAULT,
+  PIP_PORTRAIT,
+  clampFloatingPipBox,
+  createPipPreview,
+  resizeFloatingPipBox,
+  type FloatingPipBox,
+  type PipResizeEdge,
   formatComputerUseModeLabel,
   getNativeBrowserSurfaceCount,
   isPortraitComputerUseFrame,
   selectFloatingAiBrowserItems,
   subscribeNativeBrowserSurface,
 } from "../lib/aiBrowserPip";
-import { useBrowserSpaces } from "../lib/browserSpaces";
+import { browserSpacesStore } from "../lib/browserSpaces";
 import {
   readPortalAiBrowserPages,
   type BrowserTabBadgeInput,
@@ -61,24 +68,13 @@ import { overlayStore, PocketHintButton, PocketTooltip, useToast } from "./Pocke
 import { PortalRemoteStage } from "./PortalRemoteStage";
 import "../styles/ai-browser-pip.css";
 
-const PIP_DEFAULT_W = 352;
-const PIP_DEFAULT_H = 248;
-const PIP_PORTRAIT_W = 224;
-const PIP_PORTRAIT_H = 400;
-const PIP_MIN_W = 264;
-const PIP_PORTRAIT_MIN_W = 200;
-const PIP_MIN_H = 188;
-const PIP_MAX_W = 720;
-const PIP_MAX_H = 560;
-const PIP_MARGIN = 10;
+const DRAG_THRESHOLD_PX = 3;
 const PIP_STREAM_MAX_WIDTH = 960;
 const PIP_STREAM_QUALITY = 72;
 const ZERO_PAN = { x: 0, y: 0 };
 const EMPTY_MODS: string[] = [];
 const NOOP = () => {};
 const NOOP_INPUT = (_input: PortalInputAction) => {};
-
-type ResizeEdge = "n" | "s" | "e" | "w" | "ne" | "nw" | "se" | "sw";
 
 interface PipBox {
   x: number | null;
@@ -88,15 +84,27 @@ interface PipBox {
   resized?: boolean;
 }
 
+const INITIAL_BOX: PipBox = { x: null, y: null, ...PIP_DEFAULT };
+
+function readPipLayout(el: HTMLElement, parent: HTMLElement, box: PipBox) {
+  // Both hosts are unpadded positioning contexts. DOMRects include the stage entrance scale.
+  const host = getComputedStyle(parent);
+  const width = Math.floor(parseFloat(host.width) || parent.clientWidth);
+  const height = Math.floor(parseFloat(host.height) || parent.clientHeight);
+  const style = getComputedStyle(el);
+  const rect = clampFloatingPipBox({
+    x: box.x,
+    y: box.y,
+    w: parseFloat(style.width),
+    h: parseFloat(style.height),
+  }, width, height, { measured: true, anchorTop: el.offsetTop });
+  return { width, height, rect };
+}
+
 interface SuppressedScopeEntry {
   id: string;
   spaceId: string;
   itemAgentKey?: string;
-}
-
-function clamp(v: number, min: number, max: number): number {
-  if (max < min) return min;
-  return Math.max(min, Math.min(max, v));
 }
 
 function formatHostLabel(url?: string): string {
@@ -137,10 +145,71 @@ function releaseFloatingAibPipClass(mainEl: Element | null, token: symbol): void
   }
 }
 
+/** Frame traffic and cursor expiry should only invalidate the preview, not the whole window. */
+function PipPreviewStage({ item, hidden, streamFps }: { item: PortalItem; hidden: boolean; streamFps: number }) {
+  const frame = portalStore.use((s) => s.framesById[item.id]);
+  const cu = item.computerUse;
+  const cursor = cu ? cu.cursor : item.aiBrowserCursor;
+  const rawOwnership = cu ? cu.ownership : item.aiBrowserOwnership;
+  const ownership: BrowserSpaceOwnership | undefined = rawOwnership === "stoppedByPerson" ? "user" : rawOwnership;
+  const showCursor = isAiCursorOverlayVisible({ cursor, ownership, hidden });
+  const [, refreshCursor] = useState(0);
+  useEffect(() => {
+    if (!showCursor || !cursor) return;
+    // The visibility predicate includes the last millisecond. Only wake once after it expires.
+    const remaining = AI_CURSOR_STALE_MS - Math.max(0, Date.now() - cursor.at);
+    const timer = setTimeout(() => refreshCursor(Date.now()), Math.max(0, remaining + 1));
+    return () => clearTimeout(timer);
+  }, [cursor?.at, showCursor]);
+
+  const renderCursor = useCallback((stageRect: ContainedFrameRect) => (
+    <AiBrowserCursorOverlay
+      cursor={cursor}
+      ownership={ownership}
+      stageRect={stageRect}
+      surface="pip"
+      spaceId={item.aiBrowserSpaceId ?? cu?.sessionId}
+      portalId={item.id}
+      pageKey={item.aiBrowserPageLabel}
+      hidden={hidden}
+    />
+  ), [cu?.sessionId, cursor, hidden, item.aiBrowserPageLabel, item.aiBrowserSpaceId, item.id, ownership]);
+
+  const Icon = !cu ? Globe : cu.platform === "android" ? Smartphone : Monitor;
+  return (
+    <PortalRemoteStage
+      item={item}
+      frame={frame}
+      controlMode="view"
+      showRemoteCursor={false}
+      hasExternalGhostPointer={showCursor}
+      agentCursorActive={showCursor}
+      zoom={1}
+      pan={ZERO_PAN}
+      onPanChange={NOOP}
+      onZoomChange={NOOP}
+      latchedMods={EMPTY_MODS}
+      onConsumeLatchedMods={NOOP}
+      onSendInput={NOOP_INPUT}
+      renderStageOverlay={renderCursor}
+      targetFps={streamFps}
+      placeholder={(
+        <div className="aib-pip-placeholder">
+          <Icon size={18} />
+          <span>
+            {cu
+              ? cu.statusText || "正在连接桌面操作实时画面…"
+              : item.aiBrowserStatusText || "正在连接 AI 浏览器实时画面…"}
+          </span>
+        </div>
+      )}
+    />
+  );
+}
+
 /**
  * Workspace-level Floating / Docked AI Browser mini-window mounted inside
- * `.v3-main` (`ShellWork.tsx`). Docks cleanly beside the active pane on wide
- * viewports (`>= 680px`) with zero occlusion, strictly scopes attributed
+ * `.v3-main` or the dedicated Assistant stage. Strictly scopes attributed
  * `agentWorking` spaces to the active agent instance, renders the unified
  * `<AiBrowserCursorOverlay surface="pip" />` inside `<PortalRemoteStage>`
  * strictly WITHOUT `onViewportChange`, and yields cleanly to OS-native browser
@@ -160,10 +229,8 @@ export function AiBrowserFloatingPiP(props: AiBrowserFloatingPiPProps = {}) {
   const openSeqById = portalStore.use((s) => s.openSeqById);
   const localHostId = useLocalHostDeviceId();
   const overlaysOpen = overlayStore.use((s) => s.open);
-  const spacesByHost = browserHubCacheStore.use((s) => s.spacesByHost);
-  const nativeSpaces = useBrowserSpaces().spaces;
 
-  const activeTab = shellStore.use((s) => s.tabs.find((t) => t.id === s.active) ?? null);
+  const activeTab = shellStore.use((s) => scopeAgentKeys ? null : s.tabs.find((t) => t.id === s.active) ?? null);
   const modalOpen = shellStore.use((s) =>
     Boolean(s.browserHubOpen || s.settings || s.palette || s.peek),
   );
@@ -182,17 +249,14 @@ export function AiBrowserFloatingPiP(props: AiBrowserFloatingPiPProps = {}) {
   const [dismissedHandoffAtById, setDismissedHandoffAtById] = useState<Record<string, number>>({});
   const [selectedId, setSelectedId] = useState<string | null>(null);
   const [collapsed, setCollapsed] = useState(false);
-  const [box, setBox] = useState<PipBox>({ x: null, y: null, w: PIP_DEFAULT_W, h: PIP_DEFAULT_H });
-  const [parentDims, setParentDims] = useState<{ w: number; h: number } | null>(null);
-  const [gesturing, setGesturing] = useState(false);
+  const [box, setBox] = useState(INITIAL_BOX);
+  const [dockSize, setDockSize] = useState<{ paneWidth: number; height: number } | null>(null);
+  const cancelGesture = useRef<(() => void) | null>(null);
   const [busyAction, setBusyAction] = useState(false);
-  const [cursorTick, setCursorTick] = useState<number>(() => Date.now());
   const [docHidden, setDocHidden] = useState<boolean>(
     typeof document !== "undefined" ? Boolean(document.hidden) : false,
   );
   const rootRef = useRef<HTMLDivElement | null>(null);
-  const boxRef = useRef(box);
-  boxRef.current = box;
 
   // Telemetry deduplication refs
   const lastShowSigRef = useRef<string>("");
@@ -238,18 +302,18 @@ export function AiBrowserFloatingPiP(props: AiBrowserFloatingPiPProps = {}) {
     return keys;
   }, [activeTab, scopeAgentKeys, visibleLeaves]);
 
-  const nativeWebViewActive = useMemo(() => {
-    if (!native.browserSupported()) return false;
+  const nativeWebViewActive = browserSpacesStore.use(({ spaces }) => {
+    if (!visibleLeaves.length || !native.browserSupported()) return false;
     for (const leaf of visibleLeaves) {
       const content = leaf.content;
       if (content.kind !== "web") continue;
-      const sp = nativeSpaces.find((s) => s.id === content.browserSpaceId);
+      const sp = spaces.find((s) => s.id === content.browserSpaceId);
       const tab = sp?.tabs.find((t) => t.id === sp.activeTabId) ?? sp?.tabs[0];
       const url = (tab?.url ?? content.url ?? "").trim();
       if (/^https?:\/\//i.test(url)) return true;
     }
     return false;
-  }, [nativeSpaces, visibleLeaves]);
+  });
 
   const nativeSurfaceOccluded = nativeCefSurfaceCount > 0 || nativeWebViewActive;
 
@@ -363,11 +427,6 @@ export function AiBrowserFloatingPiP(props: AiBrowserFloatingPiPProps = {}) {
     }
   }, [activeItem, openSeqById]);
 
-  const activeCursor = activeItem?.computerUse ? activeItem.computerUse.cursor : activeItem?.aiBrowserCursor;
-  const activeEffectiveOwnership = activeItem?.computerUse
-    ? activeItem.computerUse.ownership
-    : activeItem?.aiBrowserOwnership;
-
   const dockAgentKey = activeItem?.agentKey ?? activeAgentKeys[0] ?? FLOATING_DOCK_WORKSPACE_KEY;
   const isTucked = floatingDockStore.use((s) => Boolean(s.tuckedByAgent[dockAgentKey]));
   const totalOverlays = floatingDockStore.use((s) => {
@@ -380,21 +439,19 @@ export function AiBrowserFloatingPiP(props: AiBrowserFloatingPiPProps = {}) {
     () => items.some((it) => (it.computerUse?.ownership ?? it.aiBrowserOwnership) === "agentHandoff"),
     [items],
   );
-  const activeLiveFrame = portalStore.use((s) => activeItem ? s.framesById[activeItem.id] : undefined);
   const streamFps = previewFps(activeItem?.hostId, localHostId);
-  const activeFrameW = (activeLiveFrame?.width && activeLiveFrame.width > 0 ? activeLiveFrame.width : activeItem?.width) ?? 0;
-  const activeFrameH = (activeLiveFrame?.height && activeLiveFrame.height > 0 ? activeLiveFrame.height : activeItem?.height) ?? 0;
-  const isPortraitCuActive = Boolean(
-    activeItem?.computerUse && isPortraitComputerUseFrame(activeItem.computerUse.platform, activeFrameW, activeFrameH),
-  );
-  const reportedDockHeight =
-    collapsed || (box.x !== null && box.y !== null)
-      ? 0
-      : box.resized
-        ? box.h
-        : isPortraitCuActive
-          ? PIP_PORTRAIT_H
-          : box.h;
+  const isPortraitCu = portalStore.use((s) => {
+    if (!activeItem?.computerUse) return false;
+    const frame = s.framesById[activeItem.id];
+    return isPortraitComputerUseFrame(
+      activeItem.computerUse.platform,
+      frame && frame.width > 0 ? frame.width : activeItem.width,
+      frame && frame.height > 0 ? frame.height : activeItem.height,
+    );
+  });
+  const anchored = box.x === null || box.y === null;
+  const preferred = box.resized ? box : isPortraitCu ? PIP_PORTRAIT : PIP_DEFAULT;
+  const reportedDockHeight = collapsed || !anchored ? 0 : dockSize?.height ?? preferred.h;
 
   // Temporary occlusion hides the preview, not the handoff. Re-registering an
   // unchanged handoff would reopen a preview the user explicitly tucked away.
@@ -412,7 +469,7 @@ export function AiBrowserFloatingPiP(props: AiBrowserFloatingPiPProps = {}) {
       height: reportedDockHeight,
       expanded: !collapsed,
       urgentHandoff: hasUrgentHandoff,
-      paneWidth: parentDims?.w ?? null,
+      paneWidth: dockSize?.paneWidth ?? null,
     });
   }, [
     activeItem,
@@ -422,7 +479,7 @@ export function AiBrowserFloatingPiP(props: AiBrowserFloatingPiPProps = {}) {
     items.length,
     modalOpen,
     overlaysOpen,
-    parentDims?.w,
+    dockSize?.paneWidth,
     reportedDockHeight,
     selection.occludedByNative,
   ]);
@@ -433,39 +490,39 @@ export function AiBrowserFloatingPiP(props: AiBrowserFloatingPiPProps = {}) {
     };
   }, []);
 
-  // Keep cursor freshness tick aligned with active cursor so Stage telemetry updates on fade
-  useEffect(() => {
-    const c = activeCursor;
-    if (!c || activeEffectiveOwnership !== "agentWorking" || collapsed || isTucked || docHidden) return;
-    const now = Date.now();
-    setCursorTick(now);
-    const remaining = AI_CURSOR_STALE_MS - Math.max(0, now - c.at);
-    if (remaining <= 0) return;
-    const t = setTimeout(() => setCursorTick(Date.now()), remaining + 32);
-    return () => clearTimeout(t);
-  }, [activeCursor?.at, activeEffectiveOwnership, collapsed, docHidden, isTucked]);
-
-  // Measure `.v3-main` parent to clamp floating size & dragged/resized coordinates
-  useEffect(() => {
-    if (typeof ResizeObserver === "undefined") return;
+  // CSS computes the responsive/compact size and the intrinsic width of the folded title.
+  // Measure the resulting border box in local CSS pixels, independent of ancestor animations.
+  useIsomorphicLayoutEffect(() => {
     const el = rootRef.current;
-    const parent = (el?.parentElement ?? el?.offsetParent) as HTMLElement | null;
-    if (!parent) return;
+    const parent = el?.parentElement;
+    if (!el || !parent) return;
+    let lastWidth = -1;
+    let lastHeight = -1;
+    let lastBox: FloatingPipBox | undefined;
     const measure = () => {
-      const rect = parent.getBoundingClientRect();
-      if (rect.width > 0 && rect.height > 0) {
-        setParentDims((prev) => {
-          const w = Math.round(rect.width);
-          const h = Math.round(rect.height);
-          return prev && prev.w === w && prev.h === h ? prev : { w, h };
-        });
-      }
+      const { width, height, rect } = readPipLayout(el, parent, box);
+      if (lastWidth === width && lastHeight === height && lastBox?.w === rect.w && lastBox.h === rect.h) return;
+      cancelGesture.current?.();
+      lastWidth = width;
+      lastHeight = height;
+      lastBox = rect;
+      // Own the two offsets only here. No React commit is needed to keep a shrinking pane safe.
+      el.style.left = anchored ? "" : `${rect.x}px`;
+      el.style.top = anchored ? "" : `${rect.y}px`;
+      setDockSize((prev) => prev?.paneWidth === width && prev.height === rect.h
+        ? prev : { paneWidth: width, height: rect.h });
     };
     measure();
-    const ro = new ResizeObserver(measure);
-    ro.observe(parent);
-    return () => ro.disconnect();
-  }, [activeItem?.id, collapsed, isTucked]);
+    const ro = typeof ResizeObserver === "undefined" ? null : new ResizeObserver(measure);
+    ro?.observe(parent);
+    ro?.observe(el, { box: "border-box" });
+    if (!ro) window.addEventListener("resize", measure);
+    return () => {
+      cancelGesture.current?.();
+      ro?.disconnect();
+      if (!ro) window.removeEventListener("resize", measure);
+    };
+  }, [activeItem?.id, activeItem?.hostId, anchored, box, collapsed, docHidden, isPortraitCu, isTucked]);
 
   // Subscribe live frames ONLY when expanded, visible, unoccluded, untucked, and document visible
   useEffect(() => {
@@ -625,20 +682,15 @@ export function AiBrowserFloatingPiP(props: AiBrowserFloatingPiPProps = {}) {
     [],
   );
 
-  const activeItemRef = useRef(activeItem);
-  activeItemRef.current = activeItem;
-
+  const cachedPages = browserHubCacheStore.use((s) => {
+    if (!activeItem?.aiBrowserSpaceId || activeItem.computerUse) return undefined;
+    return s.spacesByHost[activeItem.hostId]?.find((sp) => sp.id === activeItem.aiBrowserSpaceId)?.pages;
+  });
   const activePages: BrowserTabBadgeInput[] = useMemo(() => {
     if (!activeItem) return [];
     const fromPortal = readPortalAiBrowserPages(activeItem);
     if (fromPortal.length > 0) return fromPortal;
-    const spaceId = activeItem.aiBrowserSpaceId;
-    if (spaceId) {
-      const cachedSpace = (spacesByHost[activeItem.hostId] ?? []).find((s) => s.id === spaceId);
-      if (cachedSpace && Array.isArray(cachedSpace.pages) && cachedSpace.pages.length > 0) {
-        return cachedSpace.pages;
-      }
-    }
+    if (cachedPages?.length) return cachedPages;
     return [
       {
         label: activeItem.aiBrowserPageLabel || "p1",
@@ -647,7 +699,7 @@ export function AiBrowserFloatingPiP(props: AiBrowserFloatingPiPProps = {}) {
         active: true,
       },
     ];
-  }, [activeItem, spacesByHost]);
+  }, [activeItem, cachedPages]);
 
   const handleExpandTab = useCallback(() => {
     if (!activeItem) return;
@@ -783,150 +835,70 @@ export function AiBrowserFloatingPiP(props: AiBrowserFloatingPiPProps = {}) {
     void closePortalSurface(activeItem.hostId, activeItem.id);
   }, [activeItem, emitPipAction, openSeqById]);
 
-  const isPortraitCuRef = useRef(false);
-
-  const startDrag = useCallback(
-    (e: React.PointerEvent<HTMLDivElement>) => {
-      if (e.button !== 0) return;
-      if ((e.target as HTMLElement)?.closest("button")) return;
-      const el = rootRef.current;
-      const parent = (el?.parentElement ?? el?.offsetParent) as HTMLElement | null;
-      if (!el || !parent) return;
-      e.preventDefault();
-      const parentRect = parent.getBoundingClientRect();
-      const elRect = el.getBoundingClientRect();
-      const startX = e.clientX;
-      const startY = e.clientY;
-      const origX = elRect.left - parentRect.left;
-      const origY = elRect.top - parentRect.top;
-      let moved = false;
-      setGesturing(true);
-
-      const onMove = (ev: PointerEvent) => {
-        const dx = ev.clientX - startX;
-        const dy = ev.clientY - startY;
-        if (!moved && Math.hypot(dx, dy) < 3) return;
-        moved = true;
-        const maxX = Math.max(PIP_MARGIN, parentRect.width - elRect.width - PIP_MARGIN);
-        const maxY = Math.max(PIP_MARGIN, parentRect.height - elRect.height - PIP_MARGIN);
-        setBox((prev) => ({
-          ...prev,
-          x: Math.round(clamp(origX + dx, PIP_MARGIN, maxX)),
-          y: Math.round(clamp(origY + dy, PIP_MARGIN, maxY)),
-        }));
-      };
-      const onUp = () => {
-        setGesturing(false);
-        window.removeEventListener("pointermove", onMove);
-        window.removeEventListener("pointerup", onUp);
-        window.removeEventListener("pointercancel", onUp);
-        if (moved) {
-          emitPipAction("drag_end", activeItemRef.current, {
-            w: boxRef.current.w,
-            h: boxRef.current.h,
-          });
-        }
-      };
-      window.addEventListener("pointermove", onMove);
-      window.addEventListener("pointerup", onUp);
-      window.addEventListener("pointercancel", onUp);
-    },
-    [emitPipAction],
-  );
-
-  const startResize = useCallback(
-    (edge: ResizeEdge, e: React.PointerEvent<HTMLDivElement>) => {
-      if (e.button !== 0 || collapsed) return;
-      const el = rootRef.current;
-      const parent = (el?.parentElement ?? el?.offsetParent) as HTMLElement | null;
-      if (!el || !parent) return;
-      e.preventDefault();
-      e.stopPropagation();
-      const parentRect = parent.getBoundingClientRect();
-      const elRect = el.getBoundingClientRect();
-      const startX = e.clientX;
-      const startY = e.clientY;
-      const origLeft = elRect.left - parentRect.left;
-      const origTop = elRect.top - parentRect.top;
-      const origW = elRect.width;
-      const origH = elRect.height;
-      const minW = isPortraitCuRef.current ? PIP_PORTRAIT_MIN_W : PIP_MIN_W;
-      setGesturing(true);
-
-      const onMove = (ev: PointerEvent) => {
-        const dx = ev.clientX - startX;
-        const dy = ev.clientY - startY;
-        const maxW = Math.min(PIP_MAX_W, Math.max(minW, parentRect.width - PIP_MARGIN * 2));
-        const maxH = Math.min(PIP_MAX_H, Math.max(PIP_MIN_H, parentRect.height - PIP_MARGIN * 2));
-        let nextLeft = origLeft;
-        let nextTop = origTop;
-        let nextW = origW;
-        let nextH = origH;
-
-        if (edge.includes("e")) {
-          nextW = clamp(origW + dx, minW, Math.min(maxW, parentRect.width - origLeft - PIP_MARGIN));
-        }
-        if (edge.includes("w")) {
-          const right = origLeft + origW;
-          nextW = clamp(origW - dx, minW, Math.min(maxW, right - PIP_MARGIN));
-          nextLeft = right - nextW;
-        }
-        if (edge.includes("s")) {
-          nextH = clamp(origH + dy, PIP_MIN_H, Math.min(maxH, parentRect.height - origTop - PIP_MARGIN));
-        }
-        if (edge.includes("n")) {
-          const bottom = origTop + origH;
-          nextH = clamp(origH - dy, PIP_MIN_H, Math.min(maxH, bottom - PIP_MARGIN));
-          nextTop = bottom - nextH;
-        }
-        setBox({
-          x: Math.round(nextLeft),
-          y: Math.round(nextTop),
-          w: Math.round(nextW),
-          h: Math.round(nextH),
-          resized: true,
-        });
-      };
-      const onUp = () => {
-        setGesturing(false);
-        window.removeEventListener("pointermove", onMove);
-        window.removeEventListener("pointerup", onUp);
-        window.removeEventListener("pointercancel", onUp);
-        emitPipAction("resize_end", activeItemRef.current, {
-          w: boxRef.current.w,
-          h: boxRef.current.h,
-        });
-      };
-      window.addEventListener("pointermove", onMove);
-      window.addEventListener("pointerup", onUp);
-      window.addEventListener("pointercancel", onUp);
-    },
-    [collapsed, emitPipAction],
-  );
-
-  const renderPipCursorOverlay = useCallback(
-    (stageRect: ContainedFrameRect) => {
-      if (!activeItem) return null;
-      const cu = activeItem.computerUse;
-      const cursor = cu ? cu.cursor : activeItem.aiBrowserCursor;
-      const rawOwnership = cu ? cu.ownership : activeItem.aiBrowserOwnership;
-      const cursorOwnership: BrowserSpaceOwnership | undefined =
-        rawOwnership === "stoppedByPerson" ? "user" : rawOwnership;
-      return (
-        <AiBrowserCursorOverlay
-          cursor={cursor}
-          ownership={cursorOwnership}
-          stageRect={stageRect}
-          surface="pip"
-          spaceId={activeItem.aiBrowserSpaceId ?? cu?.sessionId}
-          portalId={activeItem.id}
-          pageKey={activeItem.aiBrowserPageLabel}
-          hidden={collapsed || docHidden}
-        />
-      );
-    },
-    [activeItem, collapsed, docHidden],
-  );
+  function startGesture(e: React.PointerEvent<HTMLDivElement>, edge?: PipResizeEdge) {
+    if (e.button !== 0 || cancelGesture.current || (edge && collapsed)) return;
+    if ((e.target as Element).closest("button")) return;
+    const el = rootRef.current;
+    const parent = el?.parentElement;
+    if (!el || !parent) return;
+    e.preventDefault();
+    e.stopPropagation();
+    const { width, height, rect } = readPipLayout(el, parent, box);
+    if (!rect.w || !rect.h) return;
+    const { clientX, clientY, pointerId, currentTarget } = e;
+    const project = (dx: number, dy: number) => edge
+      ? resizeFloatingPipBox(rect, edge, dx, dy, width, height, isPortraitCu)
+      : clampFloatingPipBox({ ...rect, x: rect.x + dx, y: rect.y + dy }, width, height, { measured: true });
+    let moved = false;
+    const preview = createPipPreview((dx, dy) => {
+      const next = project(dx, dy);
+      const move = `translate3d(${next.x - rect.x}px, ${next.y - rect.y}px, 0)`;
+      // Preview resize in the compositor too. The live stage gets its real new size only once.
+      el.style.transform = edge ? `${move} scale(${next.w / rect.w}, ${next.h / rect.h})` : move;
+    });
+    const onMove = (ev: PointerEvent) => {
+      if (ev.pointerId !== pointerId) return;
+      const dx = ev.clientX - clientX;
+      const dy = ev.clientY - clientY;
+      if (!moved && !edge && Math.hypot(dx, dy) < DRAG_THRESHOLD_PX) return;
+      moved = true;
+      preview.move(dx, dy);
+    };
+    const cancel = () => {
+      cancelGesture.current = null;
+      preview.cancel();
+      window.removeEventListener("pointermove", onMove);
+      window.removeEventListener("pointerup", onUp);
+      window.removeEventListener("pointercancel", onCancel);
+      window.removeEventListener("blur", cancel);
+      currentTarget.removeEventListener("lostpointercapture", onCancel);
+      if (currentTarget.hasPointerCapture?.(pointerId)) currentTarget.releasePointerCapture(pointerId);
+      el.style.transform = "";
+      delete el.dataset.gesturing;
+    };
+    const onCancel = (ev: PointerEvent) => {
+      if (ev.pointerId === pointerId) cancel();
+    };
+    const onUp = (ev: PointerEvent) => {
+      if (ev.pointerId !== pointerId) return;
+      cancel();
+      const dx = ev.clientX - clientX;
+      const dy = ev.clientY - clientY;
+      if (!moved && Math.hypot(dx, dy) < (edge ? 1 : DRAG_THRESHOLD_PX)) return;
+      // A pointerup can arrive before the pending frame. Never commit a stale preview.
+      const next = project(dx, dy);
+      setBox(edge ? { ...next, resized: true } : { ...box, x: next.x, y: next.y });
+      emitPipAction(edge ? "resize_end" : "drag_end", activeItem, next);
+    };
+    if (e.nativeEvent.isTrusted) currentTarget.setPointerCapture?.(pointerId);
+    cancelGesture.current = cancel;
+    el.dataset.gesturing = edge ?? "drag";
+    currentTarget.addEventListener("lostpointercapture", onCancel);
+    window.addEventListener("pointermove", onMove);
+    window.addEventListener("pointerup", onUp);
+    window.addEventListener("pointercancel", onCancel);
+    window.addEventListener("blur", cancel);
+  }
 
   // Mirror `.aib-pip:not(.is-docked):not([style*="left:"])` onto `.v3-main` via explicit class
   // instead of a costly `.v3-main:has(> .aib-pip...)` ancestor selector in terminal.css.
@@ -949,8 +921,6 @@ export function AiBrowserFloatingPiP(props: AiBrowserFloatingPiPProps = {}) {
 
   const cu = activeItem.computerUse;
   const effectiveOwnership = cu ? cu.ownership : activeItem.aiBrowserOwnership;
-  const cursorOwnership: BrowserSpaceOwnership | undefined =
-    effectiveOwnership === "stoppedByPerson" ? "user" : effectiveOwnership;
   const isHandoff = effectiveOwnership === "agentHandoff";
   const isWorking = effectiveOwnership === "agentWorking";
   const isUser = effectiveOwnership === "user";
@@ -964,76 +934,10 @@ export function AiBrowserFloatingPiP(props: AiBrowserFloatingPiPProps = {}) {
         : "已接管";
   const displayTitle = cu?.targetApp ? `${cu.targetApp}` : formatPortalDisplayTitle(activeItem);
   const hostLabel = formatHostLabel(activeItem.url);
-  const liveFrame = activeLiveFrame;
-  const frameW = (liveFrame?.width && liveFrame.width > 0 ? liveFrame.width : activeItem.width) ?? 0;
-  const frameH = (liveFrame?.height && liveFrame.height > 0 ? liveFrame.height : activeItem.height) ?? 0;
-  const isPortraitCu = Boolean(cu && isPortraitComputerUseFrame(cu.platform, frameW, frameH));
-  isPortraitCuRef.current = isPortraitCu;
-
-  const showPipGhostCursor = isAiCursorOverlayVisible({
-    cursor: activeCursor,
-    ownership: cursorOwnership,
-    hidden: collapsed || docHidden,
-    nowMs: cursorTick,
-  });
-
-  const isFloatingBelowHead = !isDocked && box.x === null && box.y === null;
-
-  const inlineStyle: React.CSSProperties = {};
-  const minW = isPortraitCu ? PIP_PORTRAIT_MIN_W : PIP_MIN_W;
-  let resolvedW = box.w;
-  let resolvedH = box.h;
-  if (!collapsed) {
-    const maxW = parentDims ? Math.max(minW, parentDims.w - 24) : PIP_MAX_W;
-    const maxH = parentDims ? Math.max(PIP_MIN_H, parentDims.h - 56) : PIP_MAX_H;
-    if (box.resized) {
-      resolvedW = clamp(box.w, minW, maxW);
-      resolvedH = clamp(box.h, PIP_MIN_H, maxH);
-    } else if (isPortraitCu) {
-      resolvedW = Math.min(PIP_PORTRAIT_W, maxW);
-      resolvedH = Math.min(PIP_PORTRAIT_H, maxH);
-    } else {
-      const responsiveW = parentDims
-        ? Math.min(box.w, Math.max(PIP_MIN_W, Math.round(parentDims.w * 0.34)))
-        : box.w;
-      resolvedW = Math.min(responsiveW, maxW);
-      resolvedH = Math.min(box.h, maxH);
-    }
-    inlineStyle.width = resolvedW;
-    inlineStyle.height = resolvedH;
-  }
-  if (box.x !== null && box.y !== null) {
-    const clampedX = parentDims
-      ? clamp(box.x, PIP_MARGIN, Math.max(PIP_MARGIN, parentDims.w - (collapsed ? 240 : resolvedW) - PIP_MARGIN))
-      : box.x;
-    const clampedY = parentDims
-      ? clamp(box.y, PIP_MARGIN, Math.max(PIP_MARGIN, parentDims.h - (collapsed ? 40 : resolvedH) - PIP_MARGIN))
-      : box.y;
-    inlineStyle.left = clampedX;
-    inlineStyle.top = clampedY;
-    inlineStyle.right = "auto";
-  }
+  const isFloatingBelowHead = !isDocked && anchored;
+  const inlineStyle = collapsed ? undefined : { width: preferred.w, height: preferred.h };
 
   const cuModeLabel = cu ? formatComputerUseModeLabel(cu.platform, cu.mode, cu.displayId) : "";
-  const stagePlaceholder = (
-    <div className="aib-pip-placeholder">
-      {cu ? (
-        cu.platform === "android" ? (
-          <Smartphone size={18} />
-        ) : (
-          <Monitor size={18} />
-        )
-      ) : (
-        <Globe size={18} />
-      )}
-      <span>
-        {cu
-          ? cu.statusText || "正在连接桌面操作实时画面…"
-          : activeItem.aiBrowserStatusText || "正在连接 AI 浏览器实时画面…"}
-      </span>
-    </div>
-  );
-
   return (
     <aside
       ref={rootRef}
@@ -1041,9 +945,8 @@ export function AiBrowserFloatingPiP(props: AiBrowserFloatingPiPProps = {}) {
         isUser ? " is-user" : ""
       }${isStopped ? " is-stopped" : ""}${isPortraitCu ? " is-portrait" : ""}${
         isDocked ? " is-docked" : ""
-      }${isFloatingBelowHead ? " is-below-head" : ""}${collapsed ? " is-collapsed" : ""}${
-        gesturing ? " is-gesturing" : ""
-      }`}
+      }${isFloatingBelowHead ? " is-below-head" : ""}${collapsed ? " is-collapsed" : ""}`}
+      data-resized={box.resized || undefined}
       style={inlineStyle}
       aria-label={cu ? "桌面操作实时浮窗" : "AI 浏览器实时浮窗"}
       data-testid="ai-browser-floating-pip"
@@ -1054,9 +957,9 @@ export function AiBrowserFloatingPiP(props: AiBrowserFloatingPiPProps = {}) {
       <div className="aib-pip-shell">
         <div
           className="aib-pip-head"
-          onPointerDown={startDrag}
+          onPointerDown={(ev) => startGesture(ev)}
           onDoubleClick={() => {
-            setBox({ x: null, y: null, w: PIP_DEFAULT_W, h: PIP_DEFAULT_H, resized: false });
+            setBox(INITIAL_BOX);
             emitPipAction("snap_dock", activeItem);
           }}
         >
@@ -1191,24 +1094,7 @@ export function AiBrowserFloatingPiP(props: AiBrowserFloatingPiPProps = {}) {
             </div>
 
             <div className="aib-pip-stage">
-              <PortalRemoteStage
-                item={activeItem}
-                frame={liveFrame}
-                controlMode="view"
-                showRemoteCursor={false}
-                hasExternalGhostPointer={showPipGhostCursor}
-                agentCursorActive={showPipGhostCursor}
-                zoom={1}
-                pan={ZERO_PAN}
-                onPanChange={NOOP}
-                onZoomChange={NOOP}
-                latchedMods={EMPTY_MODS}
-                onConsumeLatchedMods={NOOP}
-                onSendInput={NOOP_INPUT}
-                renderStageOverlay={renderPipCursorOverlay}
-                targetFps={streamFps}
-                placeholder={stagePlaceholder}
-              />
+              <PipPreviewStage item={activeItem} hidden={docHidden} streamFps={streamFps} />
             </div>
 
             <div className="aib-pip-foot">
@@ -1285,7 +1171,7 @@ export function AiBrowserFloatingPiP(props: AiBrowserFloatingPiPProps = {}) {
             <div
               key={edge}
               className={`aib-pip-resize aib-pip-resize-${edge}`}
-              onPointerDown={(ev) => startResize(edge, ev)}
+              onPointerDown={(ev) => startGesture(ev, edge)}
             />
           ))
         : null}

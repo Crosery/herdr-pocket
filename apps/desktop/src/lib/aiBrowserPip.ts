@@ -1,11 +1,124 @@
 /**
- * Pure selector and lightweight native-surface occlusion counter for the
+ * Geometry, selection and lightweight native-surface occlusion counter for the
  * workspace-level top-right Floating AI Browser PiP (`AiBrowserFloatingPiP`).
  *
  * Zero React or DOM globals required at import time. Intentionally decoupled
  * from global modal/backdrop visibility counters so yielding to an active
  * OS-native browser surface never hides the user's own browser view.
  */
+
+/** Same inset as the CSS right anchor. The available area always wins over preferred minima. */
+export const PIP_MARGIN = 14;
+export const PIP_DEFAULT = { w: 352, h: 248 } as const;
+export const PIP_PORTRAIT = { w: 224, h: 400 } as const;
+const PIP_MIN_W = 264;
+const PIP_PORTRAIT_MIN_W = 200;
+const PIP_MIN_H = 188;
+const PIP_MAX_W = 720;
+const PIP_MAX_H = 560;
+const PIP_TOP = 38;
+
+export interface FloatingPipBox {
+  x: number;
+  y: number;
+  w: number;
+  h: number;
+}
+
+export type PipResizeEdge = "n" | "s" | "e" | "w" | "ne" | "nw" | "se" | "sw";
+
+function pixels(value: number | null, fallback = 0): number {
+  // Rounding a percentage-sized border box would shift its fixed edge during scale().
+  return value !== null && Number.isFinite(value) ? value : fallback;
+}
+
+function fit(value: number, min: number, max: number): number {
+  return Math.min(max, Math.max(min, value));
+}
+
+/** Fit size first, then position. Null coordinates mean the default upper-right anchor. */
+export function clampFloatingPipBox(
+  box: { x: number | null; y: number | null; w: number; h: number },
+  parentW: number,
+  parentH: number,
+  opts: { portrait?: boolean; collapsed?: boolean; measured?: boolean; anchorTop?: number } = {},
+): FloatingPipBox {
+  const width = Number.isFinite(parentW) ? Math.max(0, Math.floor(parentW)) : 0;
+  const height = Number.isFinite(parentH) ? Math.max(0, Math.floor(parentH)) : 0;
+  const insetX = Math.min(PIP_MARGIN, Math.floor(width / 2));
+  const insetY = Math.min(PIP_MARGIN, Math.floor(height / 2));
+  const preferred = opts.portrait ? PIP_PORTRAIT : PIP_DEFAULT;
+  // The measured border box already includes any compact CSS limits, including the search bar.
+  const intrinsic = opts.collapsed || opts.measured;
+  const minW = intrinsic ? 0 : opts.portrait ? PIP_PORTRAIT_MIN_W : PIP_MIN_W;
+  const minH = intrinsic ? 0 : PIP_MIN_H;
+  const top = pixels(opts.anchorTop ?? null, PIP_TOP);
+  const w = fit(pixels(box.w, preferred.w), minW, Math.min(PIP_MAX_W, width - insetX * 2));
+  const h = fit(pixels(box.h, preferred.h), minH, Math.min(PIP_MAX_H, height - insetY * 2));
+  const right = width - insetX - w;
+  return {
+    x: fit(pixels(box.x, right), insetX, right),
+    y: fit(pixels(box.y, top), insetY, height - insetY - h),
+    w,
+    h,
+  };
+}
+
+/** Resize from a fitted border box. Limit the moving edge before deriving the opposite coordinate. */
+export function resizeFloatingPipBox(
+  start: FloatingPipBox,
+  edge: PipResizeEdge,
+  dx: number,
+  dy: number,
+  parentW: number,
+  parentH: number,
+  portrait: boolean,
+): FloatingPipBox {
+  const box = clampFloatingPipBox(start, parentW, parentH, { portrait, measured: true });
+  if (parentW <= 2 * PIP_MARGIN || parentH <= 2 * PIP_MARGIN || !box.w || !box.h) return box;
+  const minW = Math.min(box.w, portrait ? PIP_PORTRAIT_MIN_W : PIP_MIN_W);
+  const minH = Math.min(box.h, PIP_MIN_H);
+  if (edge.includes("w")) {
+    const right = box.x + box.w;
+    box.w = fit(box.w - pixels(dx), minW, Math.min(PIP_MAX_W, right - PIP_MARGIN));
+    box.x = right - box.w;
+  } else if (edge.includes("e")) {
+    box.w = fit(box.w + pixels(dx), minW, Math.min(PIP_MAX_W, Math.floor(parentW) - box.x - PIP_MARGIN));
+  }
+  if (edge.includes("n")) {
+    const bottom = box.y + box.h;
+    box.h = fit(box.h - pixels(dy), minH, Math.min(PIP_MAX_H, bottom - PIP_MARGIN));
+    box.y = bottom - box.h;
+  } else if (edge.includes("s")) {
+    box.h = fit(box.h + pixels(dy), minH, Math.min(PIP_MAX_H, Math.floor(parentH) - box.y - PIP_MARGIN));
+  }
+  return box;
+}
+
+/** Only the latest sample matters until the display is ready. A frame ID of zero is valid. */
+export function createPipPreview(
+  draw: (dx: number, dy: number) => void,
+  clock: Pick<Window, "requestAnimationFrame" | "cancelAnimationFrame"> = window,
+) {
+  let frame: number | null = null;
+  let dx = 0;
+  let dy = 0;
+  const render = () => {
+    frame = null;
+    draw(dx, dy);
+  };
+  return {
+    move(x: number, y: number) {
+      dx = x;
+      dy = y;
+      frame ??= clock.requestAnimationFrame(render);
+    },
+    cancel() {
+      if (frame !== null) clock.cancelAnimationFrame(frame);
+      frame = null;
+    },
+  };
+}
 
 export interface FloatingAiBrowserLeafLike {
   id?: string;
@@ -350,7 +463,9 @@ export function selectFloatingAiBrowserItems<
       }
     }
   }
-  if (hasVisibleLeaves) {
+  // A dedicated stage owns its explicit keys, even when none remain during a tab switch.
+  const dedicatedKeys = input.strictScopeOnly && input.activeAgentKeys !== undefined;
+  if (!dedicatedKeys && hasVisibleLeaves) {
     for (const leaf of input.visibleLeaves!) {
       const content = leaf?.content;
       if (
@@ -365,7 +480,7 @@ export function selectFloatingAiBrowserItems<
         activeAgentKeys.add(content.agentKey.trim());
       }
     }
-  } else if (typeof input.activeTab?.agentKey === "string" && input.activeTab.agentKey.trim()) {
+  } else if (!dedicatedKeys && typeof input.activeTab?.agentKey === "string" && input.activeTab.agentKey.trim()) {
     activeAgentKeys.add(input.activeTab.agentKey.trim());
   }
 
@@ -411,45 +526,11 @@ export function selectFloatingAiBrowserItems<
       continue;
     }
 
-    // Strict dedicated scope (e.g. Assistant stage) ONLY renders portals owned by its own scope keys.
-    if (input.strictScopeOnly) {
-      if (
-        !isPinned &&
-        (activeAgentKeys.size === 0 ||
-          itemAgentKey === undefined ||
-          !matchesFloatingAgentScope(hostId, itemAgentKey, activeAgentKeys))
-      ) {
-        suppressedByScope.push({ id, spaceId: spaceId || cu?.sessionId || "", itemAgentKey });
-        continue;
-      }
-    }
-
-    // Assistant-owned manipulation portals (BOTH AI Browser AND OpenCU) MUST NEVER leak
-    // into any workspace/terminal session (even on handoff, stoppedByPerson, or when no agent tab is active).
-    // They surface strictly inside the Assistant stage (`activeAgentKeys` includes `__assistant__`).
-    const activeHasAssistant = [...activeAgentKeys].some((k) => isAssistantPortalAgentKey(k));
-    const isForeignAssistantPortal = Boolean(
-      isAssistantPortalAgentKey(itemAgentKey) && !activeHasAssistant,
-    );
-    if (isForeignAssistantPortal && !isPinned) {
-      suppressedByScope.push({ id, spaceId: spaceId || cu?.sessionId || "", itemAgentKey });
-      continue;
-    }
-
-
-    // Per-instance PiP scoping: when an active agent scope is present, filter attributed
-    // working portals belonging to a different agent instance, while always keeping
-    // matching agents, unattributed CLI (`!itemAgentKey`), urgent `agentHandoff`, and pinned items.
-    const shouldScopeFilter = cu
-      ? ownership !== "agentHandoff"
-      : ownership === "agentWorking";
-    if (
-      activeAgentKeys.size > 0 &&
-      !isPinned &&
-      shouldScopeFilter &&
-      itemAgentKey !== undefined &&
-      !matchesFloatingAgentScope(hostId, itemAgentKey, activeAgentKeys)
-    ) {
+    // Pins and urgent handoffs may cross ordinary workspace panes, never the Assistant boundary.
+    const scopedWork = cu ? ownership !== "agentHandoff" : ownership === "agentWorking";
+    const needsMatch = input.strictScopeOnly || isAssistantPortalAgentKey(itemAgentKey) ||
+      (activeAgentKeys.size > 0 && !isPinned && scopedWork && itemAgentKey !== undefined);
+    if (needsMatch && !matchesFloatingAgentScope(hostId, itemAgentKey, activeAgentKeys)) {
       suppressedByScope.push({ id, spaceId: spaceId || cu?.sessionId || "", itemAgentKey });
       continue;
     }

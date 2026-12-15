@@ -179,6 +179,16 @@ export const peerRef = (a: Agent): PeerAgentRef => ({
   sessionClearedAt: a.sessionClearedAt,
 });
 export const sameRef = samePeer;
+
+/** Only these complete tokens are ambiguous in a peer envelope. Paths, arguments,
+ * quoted examples and other harness commands remain ordinary peer text. */
+export function detectBarePeerSlashCommand(text: string): { command: string; kind: "session_reset" | "tui_slash" } | null {
+  const token = text.trim();
+  if (!/^\/(?:new|clear|reset|fresh|compact)$/i.test(token)) return null;
+  const command = token.toLowerCase();
+  return { command, kind: command === "/compact" ? "tui_slash" : "session_reset" };
+}
+
 export function checkPeerText(text: unknown): asserts text is string {
   // Keep one message comfortably below the existing 20k terminal.send limit even after JSON framing.
   if (typeof text !== "string" || !text.trim() || text.length > 4096 || /[\x00-\x08\x0b-\x1f\x7f]/.test(text))

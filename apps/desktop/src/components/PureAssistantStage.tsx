@@ -1,8 +1,9 @@
-import { memo, useEffect, useMemo, useState } from "react";
+import { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import {
   ArrowLeft,
   ArrowUpRight,
   Calendar,
+  ChevronRight,
   Clock,
   Database,
   FolderSearch,
@@ -13,12 +14,14 @@ import {
   Loader2,
   MessageSquare,
   Monitor,
+  MoreHorizontal,
+  Phone,
   Plus,
   Radio,
   RefreshCw,
   Rss,
   Search,
-  Settings,
+  X,
   SlidersHorizontal,
   Sparkles,
   Terminal,
@@ -38,7 +41,9 @@ import {
   type AssistantSourceKind,
 } from "../lib/assistantSourcesStore";
 import {
+  assistantActionError,
   assistantStore,
+  clearAssistantThread,
   loadAssistantSettings,
   loadAssistantWebSearch,
   resolveAssistantPlugins,
@@ -52,14 +57,22 @@ import { pluginStore } from "../lib/extensions";
 import { AiBrowserFloatingPiP } from "./AiBrowserFloatingPiP";
 import {
   AssistantAutomationSpace,
+  AssistantConnectorSpace,
+  assistantStageFit,
+  assistantWorkspaceLayout,
+  toggleAssistantSpace,
+  useAssistantDisplayName,
   AssistantDotCompanionCard,
   AssistantInlineConfigSpace,
   AssistantInlineMemoriesSpace,
   AssistantInlineOnboarding,
   type AssistantSpaceId,
 } from "./AssistantInlineWorkspace";
-import { liveStore } from "../lib/store";
-import { portalStore } from "../lib/portalClient";
+import { liveStore, settingsStore } from "../lib/store";
+import { assistantAvatarStore, resolveCompanionCharacter, resolveCompanionMoodAsset } from "../lib/assistantAvatarStore";
+import { assetUrl } from "../lib/bridge";
+import { clearAgentDriverThread } from "../lib/assistantDriver";
+import { dismissVoiceMessage, hangupVoiceCall, startVoiceCall, voiceCallStore } from "../lib/voiceCall";
 
 import { importUpstreamItemToBoard, taskBoardStore } from "../lib/taskBoardStore";
 import {
@@ -70,9 +83,10 @@ import {
   setWorkbenchMode,
 } from "../shell/shellStore";
 import { listGroup } from "../shell/agentInfo";
-import { AssistantView } from "../views/AssistantView";
+import { AssistantView as FullStageChat } from "../views/AssistantView";
 import { VendorIcon } from "./MascotAndVendor";
 import {
+  overlayStore,
   PocketBadge,
   PocketButton,
   PocketIconButton,
@@ -109,17 +123,287 @@ interface AssistantToolSpec {
   externalCheck?: () => { enabled: boolean; actionLabel: string; onAction: () => void };
 }
 
-/**
- * Centered ChatGPT/Dot-inspired Xiaoyang Assistant Stage:
- * - Left sidebar remains visible and consistent across Work & Assistant.
- * - Zero permanent right-hand rail squeezing the conversation canvas.
- * - Minimal whisper-quiet top-right icon actions open clean centered floating sheets
- *   for Sources (Herdr Pocket internal messages + QQ / Webhook / GitHub / RSS / Custom) and Tools.
- */
+function useFleet() {
+  const agentsMap = liveStore.use(s => s.agents);
+  const devicesMap = liveStore.use(s => s.devices);
+  return useMemo(() => {
+    const blocked: Agent[] = [];
+    const working: Agent[] = [];
+    for (const arr of Object.values(agentsMap)) {
+      for (const a of arr) {
+        if (a.isShell || a.exitedToShell) continue;
+        const g = listGroup(a, devicesMap);
+        if (g === "blocked") blocked.push(a);
+        else if (g === "working") working.push(a);
+      }
+    }
+    return { blocked, working };
+  }, [agentsMap, devicesMap]);
+
+}
+
+const DRAWER_TITLES = {
+  automation: "活动与定时", config: "自定义", memories: "记忆网", connectors: "连接器", onboarding: "引导与预设",
+};
+type DrawerId = keyof typeof DRAWER_TITLES;
+type SelectSpace = (space: AssistantSpaceId) => void;
+
+const AssistantHeader = memo(function AssistantHeader({
+  working, blocked, drawer, showCard, toggleCard, selectSpace, openSources, onCall, onClear,
+}: {
+  working: number;
+  blocked: number;
+  drawer: DrawerId | null;
+  showCard: boolean;
+  toggleCard: () => void;
+  selectSpace: SelectSpace;
+  openSources: () => void;
+  onCall: () => void;
+  onClear: () => void;
+}) {
+  const name = useAssistantDisplayName();
+  const avatarId = assistantAvatarStore.use(s => s.avatarId);
+  const portrait = resolveCompanionMoodAsset(resolveCompanionCharacter(avatarId).id, "idle", { staticOnly: true });
+  const inCall = voiceCallStore.use(s => s.status !== "idle");
+  const [menuOpen, setMenuOpen] = useState(false);
+  const menuRef = useRef<HTMLDivElement>(null);
+  const trigger = useRef<HTMLButtonElement>(null);
+  const customizing = drawer === "config" || drawer === "memories" || drawer === "connectors";
+  useEffect(() => {
+    if (!menuOpen) return;
+    const dismiss = (event: Event) => {
+      const node = event.target as Node;
+      if (!menuRef.current?.contains(node) && !trigger.current?.contains(node)) setMenuOpen(false);
+    };
+    menuRef.current?.querySelector("button")?.focus();
+    document.addEventListener("pointerdown", dismiss, true);
+    document.addEventListener("focusin", dismiss);
+    return () => {
+      document.removeEventListener("pointerdown", dismiss, true);
+      document.removeEventListener("focusin", dismiss);
+    };
+  }, [menuOpen]);
+  const choose = (action: () => void) => {
+    setMenuOpen(false);
+    trigger.current?.focus();
+    action();
+  };
+  return (
+    <header className="v3-asst-topbar is-quiet" data-tauri-drag-region="deep">
+      <div className="v3-asst-topbar-left">
+        <PocketButton variant="ghost" className="v3-asst-return" aria-label="返回工作页" data-testid="mode-switch-work"
+          onClick={() => setWorkbenchMode("work")}><ArrowLeft size={15} /><span>工作页</span></PocketButton>
+        <PocketButton variant="ghost" className="v3-asst-running" data-testid="assistant-sources-open-btn"
+          aria-label={`消息来源，${working} 个在跑`} title={`查看消息来源，${blocked} 个在等你`} onClick={openSources}>
+          {working > 0 && <span className="v3-asst-status-eq" aria-hidden="true"><i /><i /><i /></span>}
+          <span>{working}<span className="v3-running-label"> 个在跑</span></span>
+        </PocketButton>
+      </div>
+      <PocketButton variant="ghost" className="v3-dot-identity" data-testid="assistant-profile-toggle"
+        onClick={toggleCard} aria-controls="assistant-profile" aria-expanded={showCard} title={showCard ? "收起资料卡片" : "展开资料卡片"}>
+        <img src={assetUrl(portrait)} alt="" width="24" height="24" />
+        <span>{name}</span><ChevronRight size={13} aria-hidden="true" />
+      </PocketButton>
+      <div className="v3-asst-topbar-right">
+        <PocketIconButton size="sm" tooltip={inCall ? "挂断通话" : "发起通话"} active={inCall} onClick={onCall}>
+          <Phone size={16} />
+        </PocketIconButton>
+        <PocketIconButton size="sm" tooltip="活动与定时" data-testid="dot-quick-automation" active={drawer === "automation"}
+          aria-expanded={drawer === "automation"} onClick={() => selectSpace("automation")}><Clock size={16} /></PocketIconButton>
+        <PocketIconButton size="sm" tooltip="自定义" data-testid="assistant-inline-config-btn" active={customizing}
+          aria-expanded={customizing} onClick={() => selectSpace(customizing ? "chat" : "config")}><SlidersHorizontal size={16} /></PocketIconButton>
+        <PocketIconButton size="sm" tooltip="更多" ref={trigger} aria-haspopup="menu" aria-expanded={menuOpen}
+          active={menuOpen} onClick={() => setMenuOpen(open => !open)}><MoreHorizontal size={17} /></PocketIconButton>
+        {menuOpen && (
+          <div role="menu" aria-label="更多" className="v3-dot-menu" ref={menuRef} onKeyDown={event => {
+            if (event.key === "Escape") {
+              event.stopPropagation();
+              setMenuOpen(false);
+              trigger.current?.focus();
+            } else if (event.key === "ArrowDown" || event.key === "ArrowUp") {
+              event.preventDefault();
+              const buttons = [...event.currentTarget.querySelectorAll("button")];
+              const index = buttons.indexOf(document.activeElement as HTMLButtonElement);
+              buttons[(index + (event.key === "ArrowDown" ? 1 : -1) + buttons.length) % buttons.length]?.focus();
+            }
+          }}>
+            <PocketButton variant="ghost" role="menuitem" data-testid="assistant-onboarding-trigger-btn"
+              onClick={() => choose(() => selectSpace("onboarding"))}><Sparkles size={14} />引导与预设</PocketButton>
+            <PocketButton variant="ghost" role="menuitem" onClick={() => choose(openBrowserHub)}><Globe size={14} />AI 浏览器</PocketButton>
+            <PocketButton variant="ghost" role="menuitem" onClick={() => choose(onClear)}><Trash2 size={14} />清空对话</PocketButton>
+          </div>
+        )}
+      </div>
+    </header>
+  );
+});
+
+const AssistantDrawer = memo(function AssistantDrawer({ drawer, selectSpace, openTools }: {
+  drawer: DrawerId;
+  selectSpace: SelectSpace;
+  openTools: () => void;
+}) {
+  const dismiss = useCallback(() => selectSpace("chat"), [selectSpace]);
+  const closeButton = useRef<HTMLButtonElement>(null);
+  const custom = drawer === "config" || drawer === "memories" || drawer === "connectors";
+  useLayoutEffect(() => {
+    const last = document.activeElement;
+    closeButton.current?.focus({ preventScroll: true });
+    overlayStore.set(p => ({ open: p.open + 1 }));
+    return () => {
+      overlayStore.set(p => ({ open: Math.max(0, p.open - 1) }));
+      if (last instanceof HTMLElement && last.isConnected) last.focus({ preventScroll: true });
+    };
+  }, []);
+  useEffect(() => {
+    const escape = (event: KeyboardEvent) => {
+      if (event.key === "Escape" && !event.defaultPrevented && overlayStore.get().open === 1) dismiss();
+    };
+    window.addEventListener("keydown", escape);
+    return () => window.removeEventListener("keydown", escape);
+  }, [dismiss]);
+  return (
+    <aside className="v3-dot-drawer" aria-label={DRAWER_TITLES[drawer]} data-testid="assistant-drawer" data-space={drawer}>
+      <div className="v3-dot-drawer-head">
+        <h2>{custom ? "自定义" : DRAWER_TITLES[drawer]}</h2>
+        <PocketIconButton size="sm" aria-label="关闭面板" ref={closeButton} onClick={dismiss}><X size={16} /></PocketIconButton>
+      </div>
+      {custom && (
+        <nav className="v3-dot-sections" aria-label="自定义栏目">
+          {(["config", "memories", "connectors"] as const).map(id => (
+            <PocketButton key={id} variant="ghost" size="sm" data-testid={`assistant-space-tab-${id}`} aria-pressed={drawer === id}
+              onClick={() => { if (id !== drawer) selectSpace(id); }}>{id === "config" ? "引擎与模型" : DRAWER_TITLES[id]}</PocketButton>
+          ))}
+          <PocketButton size="sm" variant="ghost" onClick={openTools} data-testid="assistant-tools-open-btn">工具</PocketButton>
+        </nav>
+      )}
+      {drawer === "automation" && <AssistantAutomationSpace />}
+      {drawer === "memories" && <AssistantInlineMemoriesSpace />}
+      {drawer === "connectors" && <AssistantConnectorSpace />}
+      {drawer === "config" && <AssistantInlineConfigSpace />}
+      {drawer === "onboarding" && <AssistantInlineOnboarding onClose={dismiss} onApplied={dismiss} />}
+    </aside>
+  );
+});
+
+// The chat remains mounted: opening a panel must not destroy a draft or interrupt a stream.
+const AssistantView = memo(FullStageChat);
 export const PureAssistantStage = memo(function PureAssistantStage() {
   const toast = useToast();
-  const agentsMap = liveStore.use((s) => s.agents);
-  const devicesMap = liveStore.use((s) => s.devices);
+  const fleet = useFleet();
+  const server = settingsStore.use(s => s.server);
+  const deviceId = settingsStore.use(s => s.deviceId);
+  const [activeSpace, setActiveSpace] = useState<AssistantSpaceId>("chat");
+  const [confirmClear, setConfirmClear] = useState(false);
+  const [activeSheet, setActiveSheet] = useState<SheetTab>(null);
+  const [clearing, setClearing] = useState(false);
+  const [profileOpen, setProfileOpen] = useState(true);
+  const [pipVisible, setPipVisible] = useState(false);
+  const [fit, setFit] = useState(() => assistantStageFit(Infinity));
+  const body = useRef<HTMLDivElement>(null);
+  const { drawer, showCard } = assistantWorkspaceLayout(activeSpace, profileOpen, pipVisible);
+  const exclusive = drawer ? fit.drawerExclusive : showCard && fit.profileExclusive;
+  const selectSpace = useCallback((target: AssistantSpaceId) => {
+    setActiveSpace(prev => toggleAssistantSpace(prev, target));
+  }, []);
+  const toggleCard = useCallback(() => {
+    if (pipVisible) { toast("请先收起操作浮窗，再展开资料卡片"); return; }
+    setActiveSpace("chat");
+    setProfileOpen(prev => drawer ? true : !prev);
+  }, [drawer, pipVisible, toast]);
+  const openSources = useCallback(() => setActiveSheet("sources"), []);
+  const openTools = useCallback(() => setActiveSheet("tools"), []);
+  const openMemories = useCallback(() => setActiveSpace("memories"), []);
+  const openConfig = useCallback(() => setActiveSpace("config"), []);
+  const onClear = useCallback(() => setConfirmClear(true), []);
+  const onCall = useCallback(async () => {
+    if (voiceCallStore.get().status !== "idle") { hangupVoiceCall(); return; }
+    setActiveSpace("chat");
+    if (fit.profileExclusive) setProfileOpen(false);
+    if (!assistantStore.get().voice) {
+      toast("请在自定义中配置语音服务后再呼叫");
+      openConfig();
+      return;
+    }
+    try {
+      const error = await startVoiceCall();
+      if (error) {
+        toast(assistantActionError(new Error(error), "暂时无法开始通话"), true);
+        dismissVoiceMessage();
+      }
+    } catch (e) { toast(assistantActionError(e, "暂时无法开始通话"), true); }
+  }, [fit.profileExclusive, openConfig, toast]);
+
+  useEffect(() => { syncLegacyUpstreamFeedsToAssistantSources(); }, []);
+  useLayoutEffect(() => {
+    const node = body.current;
+    if (!node) return;
+    const resize = () => {
+      const next = assistantStageFit(node.clientWidth);
+      setFit(prev => prev.profileExclusive === next.profileExclusive && prev.drawerExclusive === next.drawerExclusive ? prev : next);
+      if (next.profileExclusive) setProfileOpen(false);
+    };
+    resize();
+    const observer = new ResizeObserver(resize);
+    observer.observe(node);
+    // Observe only direct children, never cursor/frame churn. The PiP already handles
+    // ownership, canonical keys, dismissed sessions, native occlusion and tucking.
+    const syncPip = () => setPipVisible(Boolean(node.querySelector(":scope > .aib-pip")));
+    syncPip();
+    const pip = new MutationObserver(syncPip);
+    pip.observe(node, { childList: true });
+    return () => { observer.disconnect(); pip.disconnect(); };
+  }, []);
+
+  return (
+    <div className="v3-assistant-stage is-centered-dot" data-testid="pure-assistant-stage">
+      <AssistantHeader working={fleet.working.length} blocked={fleet.blocked.length} drawer={drawer} showCard={showCard}
+        toggleCard={toggleCard} selectSpace={selectSpace} openSources={openSources} onCall={onCall} onClear={onClear} />
+      <div className={`v3-asst-body is-centered${exclusive ? " is-exclusive" : ""}`} ref={body}>
+        <AiBrowserFloatingPiP scopeAgentKeys={[ASSISTANT_CU_AGENT_KEY]} strictScopeOnly />
+        <main className="v3-asst-center">
+          <AssistantView
+            fullStage
+            blockedCount={fleet.blocked.length}
+            workingCount={fleet.working.length}
+            onOpenAgent={jumpFromAssistantToAgent}
+            onOpenSources={openSources}
+            onOpenMemories={openMemories}
+            onOpenConfig={openConfig}
+          />
+        </main>
+        <AssistantDotCompanionCard visible={showCard} onSelectSpace={selectSpace} onOpenBrowserHub={openBrowserHub}
+          onClose={toggleCard} onCall={onCall} />
+        {drawer && <AssistantDrawer key={JSON.stringify([server, deviceId])} drawer={drawer} selectSpace={selectSpace} openTools={openTools} />}
+      </div>
+      {activeSheet && <AssistantSheets activeSheet={activeSheet} setActiveSheet={setActiveSheet} />}
+      <PocketModal open={confirmClear} onOpenChange={setConfirmClear} title="清空对话" width={380}>
+        <p>当前助理的对话将被清空，记忆和日历任务会保留。</p>
+        <div className="row" style={{ justifyContent: "flex-end", gap: 8 }}>
+          <PocketButton variant="ghost" disabled={clearing} onClick={() => setConfirmClear(false)}>取消</PocketButton>
+          <PocketButton variant="danger" disabled={clearing} onClick={async () => {
+            setClearing(true);
+            try {
+              await clearAssistantThread();
+              clearAgentDriverThread();
+              setConfirmClear(false);
+              toast("对话已清空");
+            } catch (e) { toast(assistantActionError(e, "清空失败"), true); }
+            finally { setClearing(false); }
+          }}>清空</PocketButton>
+        </div>
+      </PocketModal>
+    </div>
+  );
+});
+
+function AssistantSheets({ activeSheet, setActiveSheet }: {
+  activeSheet: NonNullable<SheetTab>;
+  setActiveSheet: (sheet: SheetTab) => void;
+}) {
+  const toast = useToast();
+  const fleet = useFleet();
+  const devicesMap = liveStore.use(s => s.devices);
   const tasks = taskBoardStore.use((s) => s.tasks);
   const feeds = taskBoardStore.use((s) => s.feeds);
   const sourcesState = assistantSourcesStore.use((s) => s);
@@ -127,18 +411,7 @@ export const PureAssistantStage = memo(function PureAssistantStage() {
   const clientCfg = useClientConfig();
   const installedPlugins = pluginStore.use((s) => s.installed);
 
-  const [activeSpace, setActiveSpace] = useState<AssistantSpaceId>("chat");
-  const [onboardingOpen, setOnboardingOpen] = useState(false);
-  const [activeSheet, setActiveSheet] = useState<SheetTab>(null);
   const [addSourceOpen, setAddSourceOpen] = useState(false);
-  const portalItemsById = portalStore.use((s) => s.itemsById);
-  const hasAssistantFloatingPip = useMemo(
-    () =>
-      Object.values(portalItemsById).some(
-        (it) => it && it.agentKey === ASSISTANT_CU_AGENT_KEY && (Boolean(it.aiBrowserSpaceId) || Boolean(it.computerUse)),
-      ),
-    [portalItemsById],
-  );
   const [draftKind, setDraftKind] = useState<Exclude<AssistantSourceKind, "pocket">>("github");
   const [draftFeedKind, setDraftFeedKind] = useState<"github-issues" | "github-releases">("github-issues");
   const [draftName, setDraftName] = useState("");
@@ -154,9 +427,7 @@ export const PureAssistantStage = memo(function PureAssistantStage() {
   const [savingWebSearch, setSavingWebSearch] = useState(false);
 
   useEffect(() => {
-    syncLegacyUpstreamFeedsToAssistantSources();
     void loadAssistantSettings().catch(() => {});
-    void loadAssistantWebSearch().then(setWebSearchView).catch(() => {});
   }, []);
 
   useEffect(() => {
@@ -172,20 +443,6 @@ export const PureAssistantStage = memo(function PureAssistantStage() {
         .sort((a, b) => a.dateKey.localeCompare(b.dateKey) || (a.scheduledTime ?? "").localeCompare(b.scheduledTime ?? "")),
     [tasks],
   );
-
-  const fleet = useMemo(() => {
-    const blocked: Agent[] = [];
-    const working: Agent[] = [];
-    for (const arr of Object.values(agentsMap)) {
-      for (const a of arr) {
-        if (a.isShell || a.exitedToShell) continue;
-        const g = listGroup(a, devicesMap);
-        if (g === "blocked") blocked.push(a);
-        else if (g === "working") working.push(a);
-      }
-    }
-    return { blocked, working };
-  }, [agentsMap, devicesMap]);
 
   const activePlugins = useMemo(
     () => resolveAssistantPlugins(asstSettings?.plugins),
@@ -289,7 +546,7 @@ export const PureAssistantStage = memo(function PureAssistantStage() {
         icon: Webhook,
       },
     ],
-    [aiBrowserEnabled, openCuInstalled],
+    [aiBrowserEnabled, openCuInstalled, setActiveSheet],
   );
 
   const enabledSourcesCount =
@@ -308,7 +565,7 @@ export const PureAssistantStage = memo(function PureAssistantStage() {
       await updateAssistantSettings({ plugins: { ...activePlugins, [pluginId]: nextOn } });
       toast(nextOn ? "已启用工具" : "已停用工具");
     } catch (e) {
-      toast((e as Error).message || "更新工具状态失败", true);
+      toast(assistantActionError(e, "更新工具状态失败"), true);
     } finally {
       setTogglingTool(null);
     }
@@ -332,7 +589,7 @@ export const PureAssistantStage = memo(function PureAssistantStage() {
       setWebSearchEditOpen(false);
       toast("已加密保存网络搜索配置");
     } catch (e) {
-      toast((e as Error).message || "保存搜索配置失败", true);
+      toast(assistantActionError(e, "保存搜索配置失败"), true);
     } finally {
       setSavingWebSearch(false);
     }
@@ -372,166 +629,14 @@ export const PureAssistantStage = memo(function PureAssistantStage() {
       const n = await refreshAssistantSource(id);
       toast(n > 0 ? `已拉取 ${n} 条最新条目` : "已检查来源状态");
     } catch (e) {
-      toast((e as Error).message || "刷新失败", true);
+      toast(assistantActionError(e, "刷新失败"), true);
     } finally {
       setSyncingId(null);
     }
   };
 
-  const liveBadgeText =
-    fleet.blocked.length > 0
-      ? `${fleet.blocked.length} 个在等你`
-      : fleet.working.length > 0
-        ? `${fleet.working.length} 个在跑`
-        : "全机安静待命";
-
   return (
-    <div className="v3-assistant-stage is-centered-dot" data-testid="pure-assistant-stage">
-      {/* Whisper-quiet top bar (ChatGPT Dot style: subtle left return + minimal top-right icon actions) */}
-      <header className="v3-asst-topbar is-quiet" data-tauri-drag-region="deep">
-        <div className="v3-asst-topbar-left">
-          <button
-            type="button"
-            className="v3-asst-quiet-pill"
-            data-testid="mode-switch-work"
-            title="回到刚才的工作标签页"
-            onClick={() => setWorkbenchMode("work")}
-          >
-            <ArrowLeft size={13} />
-            <span>工作页</span>
-          </button>
-          <button
-            type="button"
-            className={`v3-asst-status-chip${fleet.blocked.length > 0 ? " is-blocked" : fleet.working.length > 0 ? " is-working" : ""}`}
-            onClick={() => setActiveSheet("sources")}
-            title="查看实时来源与各机 Agent 进展"
-          >
-            {fleet.blocked.length > 0 ? (
-              <span className="v3-asst-status-dot is-blocked" aria-hidden="true" />
-            ) : fleet.working.length > 0 ? (
-              <span className="v3-asst-status-eq" aria-hidden="true">
-                <i />
-                <i />
-                <i />
-              </span>
-            ) : (
-              <span className="v3-asst-status-dot" aria-hidden="true" />
-            )}
-            <span>{liveBadgeText}</span>
-          </button>
-        </div>
-
-        <div className="v3-asst-space-pills" role="tablist" aria-label="助理空间">
-          {(
-            [
-              ["chat", "对话"],
-              ["memories", "记忆"],
-              ["automation", "定时与连接"],
-              ["config", "配置"],
-            ] as const
-          ).map(([id, label]) => (
-            <button
-              key={id}
-              type="button"
-              role="tab"
-              aria-selected={!onboardingOpen && activeSpace === id}
-              data-testid={`assistant-space-tab-${id}`}
-              className={`v3-asst-space-pill${!onboardingOpen && activeSpace === id ? " is-active" : ""}`}
-              onClick={() => {
-                setOnboardingOpen(false);
-                setActiveSpace(id);
-              }}
-            >
-              {label}
-            </button>
-          ))}
-        </div>
-
-        <div className="v3-asst-topbar-right">
-          <PocketIconButton
-            size="sm"
-            active={activeSheet === "sources"}
-            data-testid="assistant-sources-open-btn"
-            tooltip={`消息来源（${enabledSourcesCount}）`}
-            onClick={() => setActiveSheet((cur) => (cur === "sources" ? null : "sources"))}
-          >
-            <Inbox size={14} />
-          </PocketIconButton>
-          <PocketIconButton
-            size="sm"
-            active={activeSheet === "tools"}
-            data-testid="assistant-tools-open-btn"
-            tooltip={`工具与能力（${enabledToolsCount}）`}
-            onClick={() => setActiveSheet((cur) => (cur === "tools" ? null : "tools"))}
-          >
-            <SlidersHorizontal size={14} />
-          </PocketIconButton>
-          <PocketIconButton
-            size="sm"
-            tooltip="任务看板"
-            onClick={() => openTasksTab()}
-          >
-            <Calendar size={14} />
-          </PocketIconButton>
-          <PocketIconButton
-            size="sm"
-            active={!onboardingOpen && activeSpace === "config"}
-            data-testid="assistant-inline-config-btn"
-            tooltip="小羊空间配置（模型 / ACP Harness / 从助理，不弹弹窗）"
-            onClick={() => {
-              setActiveSheet(null);
-              setOnboardingOpen(false);
-              setActiveSpace((cur) => (cur === "config" ? "chat" : "config"));
-            }}
-          >
-            <Settings size={14} />
-          </PocketIconButton>
-        </div>
-      </header>
-
-      {/* Inline Assistant Spaces (ZERO modal popup for config / onboarding / memories / automation) */}
-      <div className="v3-asst-body is-centered">
-        <main className="v3-asst-center">
-          {onboardingOpen ? (
-            <AssistantInlineOnboarding
-              onClose={() => setOnboardingOpen(false)}
-              onApplied={() => {
-                setOnboardingOpen(false);
-                setActiveSpace("chat");
-              }}
-            />
-          ) : activeSpace === "memories" ? (
-            <AssistantInlineMemoriesSpace onBackToChat={() => setActiveSpace("chat")} />
-          ) : activeSpace === "automation" ? (
-            <AssistantAutomationSpace onBackToChat={() => setActiveSpace("chat")} />
-          ) : activeSpace === "config" ? (
-            <AssistantInlineConfigSpace
-              onBackToChat={() => setActiveSpace("chat")}
-              onOpenOnboarding={() => setOnboardingOpen(true)}
-            />
-          ) : (
-            <AssistantView
-              fullStage
-              blockedCount={fleet.blocked.length}
-              workingCount={fleet.working.length}
-              onOpenAgent={(key) => jumpFromAssistantToAgent(key)}
-              onOpenSources={() => setActiveSheet("sources")}
-              onOpenMemories={() => setActiveSpace("memories")}
-              onOpenConfig={() => setActiveSpace("config")}
-            />
-
-          )}
-        </main>
-        {!onboardingOpen && activeSpace === "chat" ? (
-          <AssistantDotCompanionCard
-            onSelectSpace={(sp) => setActiveSpace(sp)}
-            onOpenBrowserHub={() => openBrowserHub()}
-            onStartOnboarding={() => setOnboardingOpen(true)}
-            hiddenByPip={hasAssistantFloatingPip}
-          />
-        ) : null}
-      </div>
-
+    <>
       {/* Centered Floating Sheet for Sources & Tools (replaces the old permanent right-side rail) */}
       <PocketModal
         open={activeSheet !== null}
@@ -980,7 +1085,6 @@ export const PureAssistantStage = memo(function PureAssistantStage() {
           </div>
         </div>
       </PocketModal>
-      <AiBrowserFloatingPiP scopeAgentKeys={[ASSISTANT_CU_AGENT_KEY]} strictScopeOnly />
-    </div>
+    </>
   );
-});
+}

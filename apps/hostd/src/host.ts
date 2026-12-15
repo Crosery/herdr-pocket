@@ -114,6 +114,7 @@ import {
   PeerInbox,
   checkPeerText,
   decidePeerDeliveryMode,
+  detectBarePeerSlashCommand,
   getHarnessPeerSteerCapability,
   identifySelf,
   peerRef,
@@ -3299,6 +3300,20 @@ export class Host {
     );
   }
 
+  /** Reject before allocating a sent ticket, and again on receipt from older hosts.
+   * Never reinterpret a peer message as a terminal instruction. */
+  private checkPeerTell(text: unknown, from: string, to: string): asserts text is string {
+    const slash = typeof text === "string" && detectBarePeerSlashCommand(text);
+    if (slash) {
+      const code = "SLASH_COMMAND_IN_PEER_MESSAGE";
+      this.note("warn", "peer.slash_blocked", code, { from, to, ...slash });
+      throw new RpcFailure("bad_request",
+        `${code}：hrp agents tell 会封装同事消息，无法执行 TUI 斜杠命令。请先用 hrp logs --kind peer.slash_blocked --ai 核对。` +
+        `仅在已获明确授权且目标空闲时使用 hrp agents send --raw <target> '${slash.command}'，或用 hrp split 新开窗格。`);
+    }
+    checkPeerText(text);
+  }
+
   /** These entry points are exposed on the private daemon control socket, never the wire RPC map. */
   async peerControl(req: {
     action: string;
@@ -3394,16 +3409,18 @@ export class Host {
     if (req.action !== "reply" && req.action !== "tell") throw new Error("unknown peer operation");
     this.writable();
     if (self.isShell || self.exitedToShell) throw new Error("not an active agent");
-    checkPeerText(req.text);
     const reply = req.action === "reply";
     let to;
     let liveTarget: Agent | undefined;
-    if (reply) to = this.peerInbox.lookup(id, from);
-    else {
+    if (reply) {
+      checkPeerText(req.text);
+      to = this.peerInbox.lookup(id, from);
+    } else {
       const target = resolveExactPeerTarget(req.target, this.stateAgents(), this.devices, this.deviceId);
       if (!target || target.key === self.key || target.isShell || target.exitedToShell || (!target.programPid && !target.sessionKey)) {
         throw new Error("expected an exact live agent target");
       }
+      this.checkPeerTell(req.text, self.key, target.key);
       liveTarget = target;
       to = peerRef(target);
     }
@@ -6244,7 +6261,6 @@ export class Host {
     },
     "agent.peerMessage": async (p, device) => {
       this.writable();
-      checkPeerText(p.text);
       if (typeof p.from?.agent !== "string" || typeof p.to?.agent !== "string" || !/^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i.test(p.id) || parseAgentKey(p.from?.agent ?? "")?.deviceId !== device) throw new RpcFailure("forbidden", "invalid peer envelope");
       const a = this.resolve(p.to?.agent);
       const validate = () => {
@@ -6299,6 +6315,7 @@ export class Host {
 
       const sender = device === this.deviceId ? this.agents.find(x => x.key === p.from.agent) : this.remoteAgents.get(device)?.find(x => x.key === p.from.agent);
       if (!sender || !isKnownAgentHarness(sender.harness) || sender.isShell || sender.exitedToShell || !sameRef(p.from, peerRef(sender))) throw new RpcFailure("forbidden", "unknown sending instance");
+      this.checkPeerTell(p.text, sender.key, a.key);
       if ((this.sendQueues.get(a.key)?.length ?? 0) >= PEER_QUEUE_LIMIT) throw new RpcFailure("conflict", "peer queue full");
       this.peerInbox.store(p.id, p.from, p.to);
       let steered = false;
