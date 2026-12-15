@@ -10,7 +10,9 @@
 import { execFile } from "node:child_process";
 import { createHash, randomBytes } from "node:crypto";
 import {
+  accessSync,
   chmodSync,
+  constants,
   copyFileSync,
   createReadStream,
   existsSync,
@@ -418,11 +420,22 @@ function resolveManifestArg(rootDir: string, arg: string): string {
   return arg;
 }
 
+function isRuntimeFile(path: string, executable = false): boolean {
+  try {
+    if (!statSync(path).isFile()) return false;
+    if (executable) accessSync(path, constants.X_OK);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
 export function inspectOpenCuRoot(
   rootDir: string,
   source: "managed" | "system",
   platform: NodeJS.Platform,
   manifestOverride?: { version?: string; mcp?: { command?: string; args?: string[] } },
+  launchEnv?: NodeJS.ProcessEnv,
 ): OpenCuInstallation | null {
   if (!rootDir || !existsSync(rootDir)) return null;
   const pkg = readJsonFileSafe<{ version?: string; name?: string; dependencies?: Record<string, string> }>(
@@ -438,17 +451,19 @@ export function inspectOpenCuRoot(
   })();
 
   const serverScript = join(rootDir, "src", "server.mjs");
-  const hasServer = existsSync(serverScript);
+  const hasServer = isRuntimeFile(serverScript);
   const enginePath = join(rootDir, engineBinaryRelativePath(platform));
-  const hasEngine = existsSync(enginePath);
+  // Cross-platform package inspection can check layout. On a live host also check execution rights.
+  const checkExec = launchEnv !== undefined && platform !== "win32";
+  const hasEngine = isRuntimeFile(enginePath, checkExec);
 
   const bundledRel = bundledNodeRelativePath(platform);
   const bundledNode = bundledRel ? join(rootDir, bundledRel) : null;
-  const nodeExecutable = bundledNode && existsSync(bundledNode) ? bundledNode : process.execPath;
+  const nodeExecutable = bundledNode && isRuntimeFile(bundledNode, checkExec) ? bundledNode : process.execPath;
 
   const androidLauncher = join(rootDir, "native-android", "launcher.mjs");
   const androidJar = join(rootDir, ".build", "android", "opencu-android.jar");
-  const androidReady = existsSync(androidLauncher) && existsSync(androidJar);
+  const androidReady = isRuntimeFile(androidLauncher) && isRuntimeFile(androidJar);
 
   const licensePath = join(rootDir, "LICENSE");
   const hasLicense = existsSync(licensePath);
@@ -491,12 +506,19 @@ export function inspectOpenCuRoot(
     ? hasRequiredOpenCuNodeModules(rootDir, source, platform, pkg, serverScript)
     : hasManifestMcp;
 
-  const desktopReady = Boolean(mcpCommand && depsReady && (hasManifestMcp || (hasServer && hasEngine)));
+  // A standalone external MCP provider can own its runtime. A manifest launching the local JS
+  // package is only a wrapper and still needs the platform-specific native engine.
+  const externalProvider = hasManifestMcp && !hasServer && pkg?.name !== OPENCU_NPM_PACKAGE &&
+    ![mcpCommand, ...(mcpArgs ?? [])].some(arg => arg && /(?:^|[\\/])server\.mjs$/i.test(arg));
+  const commandPath = mcpCommand && launchEnv && !isAbsolute(mcpCommand)
+    ? findExecutableInPath(mcpCommand, launchEnv, platform) : mcpCommand;
+  const desktopReady = Boolean(commandPath && (!launchEnv || isRuntimeFile(commandPath, checkExec)) &&
+    depsReady && (externalProvider || (hasServer && hasEngine)));
   if (!desktopReady && !androidReady) return null;
 
   const version = manifestOverride?.version || versionMarker || pkg?.version || OPENCU_VERSION;
   return {
-    installed: true,
+    installed: desktopReady,
     desktopReady,
     androidReady,
     source,
@@ -531,12 +553,32 @@ function findExecutableInPath(name: string, env: NodeJS.ProcessEnv, platform: No
   return null;
 }
 
+function withAndroidRuntime(desktop: OpenCuInstallation, fallback?: OpenCuInstallation | null): OpenCuInstallation {
+  if (desktop.androidReady || !fallback?.androidReady) return desktop;
+  return {
+    ...desktop,
+    androidReady: true,
+    androidLauncher: fallback.androidLauncher,
+    androidJar: fallback.androidJar,
+    androidCommand: fallback.androidCommand,
+    androidArgs: fallback.androidArgs,
+  };
+}
+
 function discoverSystemOpenCu(opts: {
   platform: NodeJS.Platform;
   env: NodeJS.ProcessEnv;
   homeDir: string;
+  launchEnv?: NodeJS.ProcessEnv;
 }): OpenCuInstallation | null {
   const { platform, env, homeDir } = opts;
+  let android: OpenCuInstallation | null = null;
+  const inspect = (dir: string, manifest?: Parameters<typeof inspectOpenCuRoot>[3]) => {
+    const found = inspectOpenCuRoot(dir, "system", platform, manifest, opts.launchEnv);
+    if (found?.desktopReady) return withAndroidRuntime(found, android);
+    if (found?.androidReady) android ??= found;
+    return null;
+  };
 
   // 2a. Explicit OpenCU local manifest (`$OPENCU_HOME/opencu.json`, `$XDG_DATA_HOME/opencu/opencu.json`,
   //     `%LOCALAPPDATA%\OpenCU\opencu.json`, or `~/.local/share/opencu/opencu.json`)
@@ -563,7 +605,7 @@ function discoverSystemOpenCu(opts: {
     }>(manifestPath);
     if (!manifest) continue;
     const rootDir = manifest.root || manifest.installDir || dirname(manifestPath);
-    const found = inspectOpenCuRoot(rootDir, "system", platform, manifest);
+    const found = inspect(rootDir, manifest);
     if (found) return found;
   }
 
@@ -573,7 +615,7 @@ function discoverSystemOpenCu(opts: {
     ...(platform !== "win32" && xdgDataHome ? [join(xdgDataHome, "opencu")] : []),
   ];
   for (const dir of directRoots) {
-    const found = inspectOpenCuRoot(dir, "system", platform);
+    const found = inspect(dir);
     if (found) return found;
   }
 
@@ -584,7 +626,7 @@ function discoverSystemOpenCu(opts: {
       const resolved = realpathSync(binPath);
       // `<root>/bin/opencu` -> `<root>`
       const rootDir = resolve(dirname(resolved), "..");
-      const found = inspectOpenCuRoot(rootDir, "system", platform);
+      const found = inspect(rootDir);
       if (found) return found;
     } catch {
       // ignore dangling symlinks
@@ -599,11 +641,11 @@ function discoverSystemOpenCu(opts: {
     "/usr/local/lib/node_modules/@z10/opencu",
   ];
   for (const dir of globalRoots) {
-    const found = inspectOpenCuRoot(dir, "system", platform);
+    const found = inspect(dir);
     if (found) return found;
   }
 
-  return null;
+  return android;
 }
 
 /**
@@ -613,7 +655,10 @@ function discoverSystemOpenCu(opts: {
  *    `~/.local/share/opencu/opencu.json`, global `@z10/opencu` / `which opencu`)
  * A broken managed install (`desktopReady: false`) never shadows a working system desktop install.
  */
-export function discoverOpenCuRuntime(deps?: ComputerUseRuntimeDeps): OpenCuInstallation {
+export function discoverOpenCuRuntime(
+  deps?: ComputerUseRuntimeDeps,
+  mode: "inspect" | "launch" = "inspect",
+): OpenCuInstallation {
   const platform = deps?.platform ?? process.platform;
   const env = deps?.env ?? process.env;
   const homeDir = deps?.homeDir ?? env.HOME ?? env.USERPROFILE ?? homedir();
@@ -624,23 +669,12 @@ export function discoverOpenCuRuntime(deps?: ComputerUseRuntimeDeps): OpenCuInst
     homeDir,
     installDir: deps?.installDir,
   });
-  const managed = inspectOpenCuRoot(managedDir, "managed", platform);
+  const launchEnv = mode === "launch" ? env : undefined;
+  const managed = inspectOpenCuRoot(managedDir, "managed", platform, undefined, launchEnv);
   if (managed?.desktopReady) return managed;
 
-  const system = discoverSystemOpenCu({ platform, env, homeDir });
-  if (system?.desktopReady) {
-    if (!system.androidReady && managed?.androidReady) {
-      return {
-        ...system,
-        androidReady: true,
-        androidLauncher: managed.androidLauncher,
-        androidJar: managed.androidJar,
-        androidCommand: managed.androidCommand,
-        androidArgs: managed.androidArgs,
-      };
-    }
-    return system;
-  }
+  const system = discoverSystemOpenCu({ platform, env, homeDir, launchEnv });
+  if (system?.desktopReady) return withAndroidRuntime(system, managed);
 
   if (managed) return managed;
   if (system) return system;
@@ -1510,8 +1544,10 @@ export async function installOpenCuRuntime(
   const targetDir = resolveManagedOpenCuDir({ platform, env, homeDir, installDir: deps?.installDir });
   mkdirSync(dirname(targetDir), { recursive: true });
 
-  const existing = inspectOpenCuRoot(targetDir, "managed", platform);
-  if (!opts?.force && existing?.installed && existing.version === version && (!includeAndroid || existing.androidReady)) {
+  const desktopSupported = getHostPlatformCapabilities(platform, arch).supported;
+  const existing = inspectOpenCuRoot(targetDir, "managed", platform, undefined, env);
+  if (!opts?.force && existing && (desktopSupported ? existing.desktopReady : includeAndroid && existing.androidReady)
+      && existing.version === version && (!includeAndroid || existing.androidReady)) {
     const receipt = readJsonFileSafe<{ sha256?: string; mirror?: string }>(join(targetDir, ".install-receipt.json"));
     return {
       ok: true,
@@ -1741,7 +1777,11 @@ export async function installOpenCuRuntime(
       throw new Error("安装包缺少上游 Daily-AC/opencu 的 LICENSE 文件，已中止安装以遵守 MIT 许可要求。");
     }
 
-    const androidReady = existsSync(stageAndroidJar) && existsSync(stageAndroidLauncher);
+    if (desktopSupported && (!isRuntimeFile(join(stageDir, "src", "server.mjs")) ||
+        !isRuntimeFile(join(stageDir, engineBinaryRelativePath(platform)), platform !== "win32"))) {
+      throw new Error("NOT_INSTALLED: OpenCU 安装包缺少可执行的桌面引擎或启动脚本，已保留原安装。");
+    }
+    const androidReady = isRuntimeFile(stageAndroidJar) && isRuntimeFile(stageAndroidLauncher);
     writeFileSync(join(stageDir, ".engine-version"), `${version}\n`, "utf8");
     writeFileSync(
       join(stageDir, ".install-receipt.json"),
@@ -2031,8 +2071,9 @@ export async function runComputerUseDoctor(opts?: {
   const execBin = deps?.execBin ?? defaultRuntimeExec;
   const enabled = Boolean(opts?.enabled);
   const hostCaps = getHostPlatformCapabilities(platform, arch);
-  const install = discoverOpenCuRuntime(deps);
+  const install = discoverOpenCuRuntime(deps, deps?.execBin ? "inspect" : "launch");
   const target = opts?.target?.trim() || "host";
+  const installed = target.startsWith("android:") ? install.androidReady : install.desktopReady;
   const checks: RpcResult<"cu.doctor">["checks"] = [];
 
   // 1. Plugin switch
@@ -2124,7 +2165,7 @@ export async function runComputerUseDoctor(opts?: {
   }
 
   // 3. Installation & MIT LICENSE check
-  if (install.installed) {
+  if (installed) {
     const modeParts = [
       install.desktopReady ? "桌面引擎就绪" : "桌面引擎未就绪",
       install.androidReady ? "Android ADB 引擎就绪" : "Android JAR 未安装",
@@ -2132,7 +2173,7 @@ export async function runComputerUseDoctor(opts?: {
     checks.push({
       id: "runtime_installed",
       label: "OpenCU 运行时",
-      status: install.desktopReady || (target.startsWith("android:") && install.androidReady) ? "ok" : "warn",
+      status: "ok",
       detail: `v${install.version || OPENCU_VERSION} (${install.source}) · ${modeParts} · ${install.installPath}`,
     });
     checks.push({
@@ -2340,7 +2381,7 @@ export async function runComputerUseDoctor(opts?: {
   return {
     ok: !hasError,
     enabled,
-    installed: install.installed,
+    installed,
     platform: target.startsWith("android:") ? "android" : hostCaps.platform,
     arch,
     upstream: { ...OPENCU_UPSTREAM, version: install.version || OPENCU_VERSION },
@@ -2397,11 +2438,11 @@ export async function runOpenCuSetup(opts?: {
   const shouldOpen = opts?.openSettings !== false;
   const enabled = opts?.enabled ?? true;
 
-  const install = discoverOpenCuRuntime(deps);
+  const install = discoverOpenCuRuntime(deps, deps?.execBin ? "inspect" : "launch");
   const hostCaps = getHostPlatformCapabilities(platform, arch);
   const initialDoctor = await runComputerUseDoctor({ target: opts?.target, enabled, deps });
 
-  if (!install.installed || !install.installPath) {
+  if (!initialDoctor.installed || !install.installPath) {
     return {
       ok: false,
       installed: false,

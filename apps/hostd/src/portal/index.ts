@@ -479,7 +479,7 @@ export class PortalManager {
   private canonicalizeAgentKey(rawAgentKey?: string): string | undefined {
     const raw = rawAgentKey?.trim();
     if (!raw) return undefined;
-    if (raw.includes("/")) return raw;
+    if (raw === "__assistant__" || raw.includes("/")) return raw;
 
     const hostId = this.deps.hostId()?.trim();
     if (!hostId) return raw;
@@ -531,7 +531,7 @@ export class PortalManager {
         const nextUrl = activePg?.url || "about:blank";
         const nextTitle = space.name || activePg?.title || "AI 浏览器";
         const nextNet = space.networkCount ?? 0;
-        const nextAgentKey = this.canonicalizeAgentKey(agentKey);
+        const nextAgentKey = this.canonicalizeAgentKey(space.ownerAgentId ?? agentKey);
         const nextPages: NonNullable<PortalItem["aiBrowserPages"]> = space.pages.map((p) => ({
           label: p.label,
           title: p.title || p.url || "新标签页",

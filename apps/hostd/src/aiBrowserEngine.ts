@@ -153,6 +153,7 @@ interface ManagedPage {
   openedBy: "agent" | "user" | "popup";
   snapshotId?: string;
   lastSnapshotLines?: string[];
+  lastSnapshotOptions?: string;
   snapshotSeq: number;
   documentGeneration: number;
   unsubNet?: () => void;
@@ -195,6 +196,13 @@ interface ManagedSpace {
   pages: ManagedPage[];
   nextPageNum: number;
 }
+
+// Additive options for the host bridge and the in-process script API.
+type BrowserActParams = RpcMethods["browser.act"]["params"] & { extractText?: boolean; snapshotAfter?: boolean };
+type SnapshotOptions = Pick<BrowserActParams, "scope" | "root" | "detail" | "diff" | "maxChars" | "extractText">;
+type ScrollOptions = SnapshotOptions & { snapshotAfter?: boolean };
+const DEFAULT_SNAPSHOT_CHARS = 16_000;
+const MAX_SNAPSHOT_CHARS = 120_000; // Same ceiling as page.text().
 
 interface SnapshotEvalResult {
   url: string;
@@ -332,7 +340,7 @@ function makeEngineError(code: string, message: string): Error & { code: string 
 /** In-page helper source (selectors, snapshot, select). Exported for tests. */
 export function buildPageHelperBootstrap(): string {
   return `(function(){
-    if (window.__hpCdpHelper && window.__hpCdpHelper.__v === 6 && window.__hpCdpHelper.__rev === 7) return window.__hpCdpHelper;
+    if (window.__hpCdpHelper && window.__hpCdpHelper.__v === 6 && window.__hpCdpHelper.__rev === 7 && window.__hpCdpHelper.readable) return window.__hpCdpHelper;
     var st = { refs: new Map(), next: 1 };
 
     function getTopRect(el) {
@@ -428,7 +436,8 @@ export function buildPageHelperBootstrap(): string {
           if (lab) assocLabel = String(lab.innerText || lab.textContent || '').replace(/\\s+/g, ' ').trim();
         } catch (_) {}
       }
-      var txt = aria || svgTitle || assocLabel || el.innerText || el.textContent || el.value || '';
+      var password = (el.tagName || '').toLowerCase() === 'input' && (el.type || '').toLowerCase() === 'password';
+      var txt = aria || svgTitle || assocLabel || (password ? '' : el.innerText || el.textContent || el.value || '');
       return String(txt).replace(/\\s+/g, ' ').trim().slice(0, cap);
     }
 
@@ -769,25 +778,114 @@ export function buildPageHelperBootstrap(): string {
       return resolveSelectorDetail(raw, false).el || null;
     }
 
+    // Keep reading independent of the action index. Never use a whole container's innerText:
+    // feeds mix post text, controls, private drafts and nested navigation in the same article.
+    function readableBlocks(root, scope, budget) {
+      var postSel = 'article,[role="article"],[data-testid="tweetText"]';
+      var blockSel = 'h1,h2,h3,p,[role="paragraph"],blockquote,pre,td,li';
+      var mainSel = 'main,[role="main"]';
+      var ignored = 'nav,aside,menu,footer,script,style,noscript,template,form,textarea,input,select,button,[hidden],[inert],[aria-hidden="true"],[role="button"],[role="navigation"],[role="complementary"],[role="menu"],[role="toolbar"],[role="textbox"],[contenteditable]:not([contenteditable="false"])';
+      var allSel = postSel + ',' + blockSel + ',' + mainSel;
+      var nodes = collectAllElements(root, allSel);
+      if (root && root.matches && root.matches(allSel)) nodes.unshift(root);
+      var output = [], seen = new Set(), covered = new Set();
+      // Bound work on virtualized feeds and deeply nested or pathological markup.
+      var maxBlock = 480, visitsLeft = 12000, maxDepth = 48;
+      var hidden = new WeakMap();
+      function excluded(el) {
+        if (hidden.has(el)) return hidden.get(el);
+        var cs = getComputedStyle(el);
+        var skip = el.matches(ignored) || cs.display === 'none' || cs.visibility === 'hidden' || cs.opacity === '0';
+        hidden.set(el, skip);
+        return skip;
+      }
+      function readable(el) {
+        if (!el || !isVisible(el) || (scope === 'viewport' && !inViewport(el))) return false;
+        var depth = 0;
+        for (var cur = el; cur; cur = cur.parentElement) {
+          if (++depth > maxDepth || covered.has(cur) || excluded(cur)) return false;
+        }
+        return true;
+      }
+      function textOf(el, limit, skip, unstructuredOnly) {
+        if (!el) return '';
+        var result = '';
+        function visit(node, depth) {
+          if (node === skip || --visitsLeft < 0 || depth > maxDepth) return;
+          if (node.nodeType === 3) {
+            var part = (node.nodeValue || '').replace(/\\s+/g, ' ');
+            if (!result || result.endsWith(' ')) part = part.trimStart();
+            result += part.slice(0, limit - result.length);
+            return;
+          }
+          if (node.nodeType !== 1 || excluded(node)) return;
+          // A main landmark can mix plain divs with posts and paragraphs already processed.
+          if (unstructuredOnly && depth && (node.matches(allSel) || (scope === 'viewport' && !inViewport(node)))) return;
+          var separate = /^(?:P|DIV|BR|LI|BLOCKQUOTE|PRE|TD|H[1-6])$/.test(node.tagName);
+          if (separate && result) result += ' ';
+          var children = node.childNodes;
+          for (var i = 0; children && i < children.length && result.length < limit && visitsLeft > 0; i++) {
+            visit(children[i], depth + 1);
+          }
+          if (separate && result) result += ' ';
+        }
+        visit(el, 0);
+        return result.replace(/\\s+/g, ' ').trim().slice(0, limit);
+      }
+      // Posts get first choice, prose comes next. Use main only as a fallback for unstructured pages.
+      for (var pass = 0; pass < 3 && budget > 2 && visitsLeft > 0; pass++) {
+        for (var i = 0; i < nodes.length && budget > 2 && visitsLeft > 0; i++) {
+          var el = nodes[i];
+          var kind = el.matches(postSel) ? 0 : el.matches(mainSel) ? 2 : 1;
+          if (kind !== pass || !readable(el)) continue;
+          var bodies = kind === 0 && el.querySelectorAll('[data-testid="tweetText"]');
+          var body = bodies && bodies.length === 1 ? bodies[0] : el;
+          if (body !== el && !readable(body)) continue;
+          var by = kind === 0 && el.querySelector('[data-testid="User-Name"],[rel="author"],[itemprop="author"]');
+          var author = by && readable(by) ? textOf(by, 80) : '';
+          var text = textOf(body, maxBlock, by, kind === 2);
+          if (!text) continue;
+          covered.add(el);
+          var line = '- ' + (author ? author + ' · ' : '') + text;
+          if (seen.has(line)) continue;
+          seen.add(line);
+          line = line.slice(0, budget - 1).replace(/[\\uD800-\\uDBFF]$/, '');
+          output.push(line);
+          budget -= line.length + 1;
+        }
+      }
+      return output;
+    }
+
     function snapshot(opts) {
       opts = opts || {};
       var rawScope = opts.scope || 'viewport';
       var scope = rawScope === 'only_within_viewport' ? 'viewport' : rawScope;
       var detail = opts.detail === 'locator' ? 'locator' : 'compact';
-      var maxChars = Number(opts.maxChars || 16000);
+      var maxChars = Math.max(1, Math.min(${MAX_SNAPSHOT_CHARS}, Math.floor(Number(opts.maxChars)) || ${DEFAULT_SNAPSHOT_CHARS}));
       var rootEl = document;
       if (scope === 'subtree' && opts.root) {
-        var foundRoot = resolveSelector(opts.root);
-        if (foundRoot) rootEl = foundRoot;
+        rootEl = resolveSelector(opts.root);
       }
       st.refs.clear();
       st.next = 1;
       var interactiveSel = 'a[href],button,input:not([type="hidden"]),textarea,select,summary,[role="button"],[role="link"],[role="tab"],[role="checkbox"],[role="switch"],[role="menuitem"],[role="option"],[role="textbox"],[contenteditable="true"],canvas,h1,h2,h3,h4,h5,h6';
       var semanticSel = '[role="dialog"],dialog,main,article,p,img[alt]';
       var nodes = collectAllElements(rootEl, interactiveSel);
-      var lines = ['Title: ' + (document.title || '(untitled)'), 'URL: ' + location.href];
+      var headerLimit = Math.max(1, Math.floor(maxChars / 6));
+      var lines = [('Title: ' + (document.title || '(untitled)')).slice(0, headerLimit), ('URL: ' + location.href).slice(0, headerLimit)];
       var gate = detectAuthGate();
       if (gate) lines.push('Notice: [HANDOFF_RECOMMENDED] ' + gate);
+      var used = lines.join('\\n').length;
+      // Reserve at least a third of the remaining budget for complete actionable references.
+      var heading = '[Readable Content]';
+      var room = Math.floor((maxChars - used) * 2 / 3) - heading.length - 2;
+      var blocks = opts.extractText !== false && room > 2 ? readableBlocks(rootEl, scope, room) : [];
+      if (blocks.length) {
+        lines.push(heading, ...blocks, '');
+        used = lines.join('\\n').length;
+        semanticSel = '[role="dialog"],dialog,img[alt]';
+      }
       var belowFold = 0;
       var omittedCount = 0;
       var maxItems = scope === 'full_page' ? 400 : 220;
@@ -822,14 +920,7 @@ export function buildPageHelperBootstrap(): string {
           }
         }
         var containerHdr = containerHeaderFor(el);
-        if (containerHdr && containerHdr !== lastContainer) {
-          lines.push(containerHdr);
-          lastContainer = containerHdr;
-        } else if (!containerHdr && lastContainer) {
-          lastContainer = '';
-        }
-        var key = '@e' + (st.next++);
-        st.refs.set(key, el);
+        var key = '@e' + st.next;
         var r = getTopRect(el);
         var extra = '';
         var safeHref = tag === 'a' ? compactSafeHref(el.getAttribute && el.getAttribute('href')) : '';
@@ -845,7 +936,16 @@ export function buildPageHelperBootstrap(): string {
           var locStr = buildCompactLocator(el, role, lbl, safeHref);
           if (locStr) extra += ' ' + locStr;
         }
-        lines.push(key + ' [' + role + '] ' + JSON.stringify(lbl) + extra + ' [' + Math.round(r.left + r.width / 2) + ',' + Math.round(r.top + r.height / 2) + ']');
+        var line = key + ' [' + role + '] ' + JSON.stringify(lbl) + extra + ' [' + Math.round(r.left + r.width / 2) + ',' + Math.round(r.top + r.height / 2) + ']';
+        var includeHeader = containerHdr && containerHdr !== lastContainer;
+        var cost = line.length + 1 + (includeHeader ? containerHdr.length + 1 : 0);
+        if (used + cost > maxChars) { omittedCount++; return; }
+        used += cost;
+        if (includeHeader) lines.push(containerHdr);
+        lastContainer = containerHdr;
+        st.refs.set(key, el);
+        st.next++;
+        lines.push(line);
       };
       for (var i = 0; i < nodes.length; i++) {
         emitNode(nodes[i], false);
@@ -854,14 +954,13 @@ export function buildPageHelperBootstrap(): string {
       for (var j = 0; j < semNodes.length; j++) {
         emitNode(semNodes[j], true);
       }
-      if (omittedCount > 0) {
-        lines.push('[omitted: ' + omittedCount + ' additional nodes — narrow with scope="subtree" + root or describe("@eN")]');
+      function notice(line) {
+        if (used + line.length + 1 <= maxChars) { lines.push(line); used += line.length + 1; }
       }
-      if (belowFold > 0) {
-        lines.push('[more content below the viewport: ' + belowFold + ' nodes — scroll or use scope="full_page"]');
-      }
+      if (omittedCount > 0) notice('[omitted: ' + omittedCount + ' additional nodes — narrow with scope="subtree" + root or describe("@eN")]');
+      if (belowFold > 0) notice('[more content below the viewport: ' + belowFold + ' nodes — scroll or use scope="full_page"]');
       var text = lines.join('\\n');
-      if (text.length > maxChars) text = text.slice(0, maxChars) + '\\n...(truncated)';
+      if (text.length > maxChars) { text = text.slice(0, maxChars); lines = text.split('\\n'); }
       return {
         url: location.href,
         title: document.title || '',
@@ -1109,6 +1208,7 @@ export function buildPageHelperBootstrap(): string {
     window.__hpCdpHelper = {
       __v: 6,
       __rev: 7,
+      readable: true,
       snapshot: snapshot,
       describeTarget: describeTarget,
       locateForAction: locateForAction,
@@ -1551,6 +1651,7 @@ export class AiBrowserEngine {
       pg.origin = extractOrigin(nextUrl);
       pg.documentGeneration += 1;
       pg.snapshotId = undefined;
+      pg.lastSnapshotLines = undefined;
       changed = true;
     } else if (nextUrl && !pg.origin) {
       pg.origin = extractOrigin(nextUrl);
@@ -1564,6 +1665,7 @@ export class AiBrowserEngine {
   private bumpPageGeneration(pg: ManagedPage, nextUrl?: string, nextTitle?: string): void {
     pg.documentGeneration += 1;
     pg.snapshotId = undefined;
+    pg.lastSnapshotLines = undefined;
     if (nextUrl) {
       pg.url = nextUrl;
       pg.origin = extractOrigin(nextUrl);
@@ -1696,8 +1798,7 @@ export class AiBrowserEngine {
       ownership: isUser ? "user" : "agentWorking",
       activePage: "p1",
       ...(browserContextId ? { browserContextId } : {}),
-      ...(opts.agentKey ? { agentKey: opts.agentKey } : {}),
-      ...(!isUser && opts.agentKey ? { ownerAgentId: opts.agentKey } : {}),
+      ...(opts.agentKey ? { agentKey: opts.agentKey, ownerAgentId: opts.agentKey } : {}),
       ...(opts.createKey ? { createKey: opts.createKey } : {}),
       profileId,
       profileLabel,
@@ -1747,6 +1848,16 @@ export class AiBrowserEngine {
       };
     }
     return null;
+  }
+
+  /** Bind at admission, before the first await. A missing key is not a request to release a lease. */
+  private bindSpaceOwner(sp: ManagedSpace, key?: string): void {
+    if (!key || sp.ownerAgentId) return;
+    sp.ownerAgentId = key;
+    sp.agentKey = key;
+    sp.revision++;
+    sp.updatedAt = Date.now();
+    this.emitSpaceChanged(sp);
   }
 
   private checkLeaseConflict(
@@ -2151,7 +2262,7 @@ export class AiBrowserEngine {
   private emitSpaceChanged(sp: ManagedSpace): void {
     const activePg = sp.pages.find((p) => p.label === sp.activePage) ?? sp.pages[0];
     const sess = activePg ? sp.pool.get(activePg.portalKey) ?? null : null;
-    this.hooks.onSpaceChanged?.(this.summarizeSpace(sp, false), sess, sp.agentKey);
+    this.hooks.onSpaceChanged?.(this.summarizeSpace(sp, false), sess, sp.ownerAgentId ?? sp.agentKey);
   }
 
   setSpacePortalId(spaceId: string, portalId: string): void {
@@ -2525,7 +2636,7 @@ export class AiBrowserEngine {
     };
   }
 
-  async act(params: RpcMethods["browser.act"]["params"]): Promise<RpcResult<"browser.act">> {
+  async act(params: BrowserActParams): Promise<RpcResult<"browser.act">> {
     const op = params.op;
 
     if (op === "doctor") {
@@ -2762,6 +2873,7 @@ export class AiBrowserEngine {
             if (leaseErr) return leaseErr;
             const freezeErr = this.checkTakeoverFreeze(spaceRef, targetLabel, params.actor);
             if (freezeErr) return freezeErr;
+            this.bindSpaceOwner(spaceRef, reqAgentKey);
           }
 
           const fastOpen = params.fastOpen === true;
@@ -2811,8 +2923,6 @@ export class AiBrowserEngine {
             if (!isUserActor) {
               spaceRef.ownership = "agentWorking";
               spaceRef.handoffReason = undefined;
-              if (reqAgentKey && !spaceRef.ownerAgentId) spaceRef.ownerAgentId = reqAgentKey;
-              if (reqAgentKey && !spaceRef.agentKey) spaceRef.agentKey = reqAgentKey;
             }
             if (created) {
               spaceRef.revision += 1;
@@ -2867,6 +2977,10 @@ export class AiBrowserEngine {
 
     const initialRevErr = this.checkExpectedRevision(sp, label, params.expectedRevision);
     if (initialRevErr) return initialRevErr;
+    if (reqAgentKey && isReadOnlyBrowserAct(params)) {
+      const leaseErr = this.checkLeaseConflict(sp, label, params.actor, reqAgentKey);
+      if (leaseErr) return leaseErr;
+    }
 
     if (op === "finish") {
       const preErr = this.checkFinishGuard(sp, label, isUserActor, params.actor, reqAgentKey);
@@ -2923,6 +3037,7 @@ export class AiBrowserEngine {
         const freezeErr = this.checkTakeoverFreeze(sp, label, params.actor);
         if (freezeErr) return freezeErr;
       }
+      this.bindSpaceOwner(sp, reqAgentKey);
       const prevOwnership = sp.ownership;
       const reason = params.reason || "需要用户手动完成当前操作";
       const isPrivateAuthHandoff = Boolean(params.privateAuth || AUTH_HANDOFF_REASON_RE.test(reason));
@@ -2978,6 +3093,7 @@ export class AiBrowserEngine {
         const leaseErr = this.checkLeaseConflict(sp, label, params.actor, reqAgentKey);
         if (leaseErr) return leaseErr;
       }
+      this.bindSpaceOwner(sp, reqAgentKey);
       const prev = sp.ownership;
       sp.ownership = "user";
       sp.handoffReason = undefined;
@@ -3015,10 +3131,7 @@ export class AiBrowserEngine {
         this.setSpaceAuthBlackout(sp, false);
         sp.authState = sp.browserContextId ? "anonymous" : "ready";
       }
-      if (reqAgentKey && (!sp.ownerAgentId || !isUserActor)) {
-        sp.ownerAgentId = reqAgentKey;
-      }
-      if (reqAgentKey && !sp.agentKey) sp.agentKey = reqAgentKey;
+      this.bindSpaceOwner(sp, reqAgentKey);
       sp.statusText = params.label || "已交还 AI 继续";
       sp.revision += 1;
       sp.updatedAt = Date.now();
@@ -3052,6 +3165,7 @@ export class AiBrowserEngine {
     if (op === "tabs") {
       const action = params.tabAction ?? "list";
       if (action === "list") {
+        this.bindSpaceOwner(sp, reqAgentKey);
         return {
           ok: true,
           spaceId: sp.id,
@@ -3088,6 +3202,7 @@ export class AiBrowserEngine {
           }
           const hit = sp.pages.find((p) => p.label === want || p.targetId === want);
           if (hit) {
+            this.bindSpaceOwner(sp, reqAgentKey);
             const hitSess = sp.pool.get(hit.portalKey);
             if (hitSess && typeof hitSess.setCursorOverlay === "function") hitSess.setCursorOverlay(null);
             hit.unsubNet?.();
@@ -3140,6 +3255,7 @@ export class AiBrowserEngine {
           if (freezeErr) return freezeErr;
         }
 
+        this.bindSpaceOwner(sp, reqAgentKey);
         try {
           if (action === "open") {
             const nextLabel = params.page?.trim() || `p${sp.nextPageNum++}`;
@@ -3813,20 +3929,33 @@ export class AiBrowserEngine {
         };
       }
 
-      if (op === "snapshot") {
+      const readSnapshot = async (): Promise<RpcResult<"browser.act">> => {
+        const maxChars = Math.max(1, Math.min(MAX_SNAPSHOT_CHARS, Math.floor(Number(params.maxChars)) || DEFAULT_SNAPSHOT_CHARS));
         const snapOpts = JSON.stringify({
           scope: params.scope || "viewport",
           root: params.root,
           detail: params.detail || "compact",
-          maxChars: params.maxChars || 16_000,
+          maxChars,
+          extractText: params.extractText !== false,
         });
+        // The page replaces its ref map even if the observation's response is lost.
+        const seq = ++curPg.snapshotSeq;
+        const generation = curPg.documentGeneration;
+        curPg.snapshotId = undefined;
         const res = await curSess.evalJson<SnapshotEvalResult>(`(${buildPageHelperBootstrap()}).snapshot(${snapOpts})`);
+        if (curPg.snapshotSeq !== seq || curPg.documentGeneration !== generation ||
+            this.spaces.get(sp.id) !== sp || sp.pool.get(curPg.portalKey) !== curSess) {
+          throw makeEngineError("STALE_REF", "快照已被新页面或更新的观察取代，请重新读取页面");
+        }
         const observedUrl = res.url || curSess.url;
         this.observePageUrl(curPg, observedUrl, res.title || curSess.title);
-        const sid = `s${++curPg.snapshotSeq}:g${curPg.documentGeneration}`;
-        const diffText = params.diff ? diffSnapshotLines(curPg.lastSnapshotLines, res.lines) : res.text;
+        const sid = `s${seq}:g${curPg.documentGeneration}`;
+        // A diff across extraction modes or roots could expose text outside the requested scope.
+        const diffText = params.diff && curPg.lastSnapshotOptions === snapOpts
+          ? diffSnapshotLines(curPg.lastSnapshotLines, res.lines) : res.text;
         curPg.snapshotId = sid;
         curPg.lastSnapshotLines = res.lines;
+        curPg.lastSnapshotOptions = snapOpts;
         sp.updatedAt = Date.now();
         this.emitSpaceChanged(sp);
         return {
@@ -3841,11 +3970,13 @@ export class AiBrowserEngine {
           revision: sp.revision,
           documentGeneration: curPg.documentGeneration,
           snapshotId: sid,
-          snapshot: diffText,
+          // A large removal diff can exceed the full snapshot. Keep complete current refs instead.
+          snapshot: diffText.length <= maxChars ? diffText : res.text,
           ...(typeof res.omittedCount === "number" ? { omittedCount: res.omittedCount } : {}),
           ...(curSess.getDialog() ? { dialog: curSess.getDialog()! } : {}),
         };
-      }
+      };
+      if (op === "snapshot") return readSnapshot();
 
       if (op === "describe") {
         const target = params.target?.trim();
@@ -4104,6 +4235,14 @@ export class AiBrowserEngine {
         await delay(180);
         const afterY = await curSess.evalJson<number>("window.scrollY || document.documentElement.scrollTop || 0").catch(() => beforeY);
         void curSess.captureOnce(true).catch(() => {});
+        const motion = { cursor: sp.cursor, value: { beforeY, afterY, moved: Math.abs(afterY - beforeY) > 1 } };
+        if (params.snapshotAfter === true) {
+          try {
+            return { ...await readSnapshot(), ...motion };
+          } catch {
+            // The wheel already ran. A read failure must never suggest repeating the input.
+          }
+        }
         return {
           ok: true,
           spaceId: sp.id,
@@ -4114,8 +4253,8 @@ export class AiBrowserEngine {
           ownership: sp.ownership,
           revision: sp.revision,
           documentGeneration: curPg.documentGeneration,
-          cursor: sp.cursor,
-          value: { beforeY, afterY, moved: Math.abs(afterY - beforeY) > 1 },
+          ...motion,
+          ...(params.snapshotAfter === true ? { note: "已发送滚动，后续快照不可用。请单独执行 snapshot 核实页面，无需重复滚动。" } : {}),
         };
       }
 
@@ -4434,6 +4573,7 @@ export class AiBrowserEngine {
       op !== "timeline" && op !== "net_list" && op !== "net_body" && op !== "net_clear" && op !== "describe";
 
     const runPageOpGuarded = async (curPg: ManagedPage, curSess: CdpSession): Promise<RpcResult<"browser.act">> => {
+      this.bindSpaceOwner(sp, reqAgentKey);
       const actionT0 = Date.now();
       const beforeNetSeq = typeof curSess.getNetworkSeq === "function" ? curSess.getNetworkSeq() : 0;
       const beforeEvtSeq =
@@ -4816,7 +4956,7 @@ export class AiBrowserEngine {
     };
 
     const makePageHandle = (spaceId: string, pageLabel: string) => {
-      const actOn = (op: RpcMethods["browser.act"]["params"]["op"], extra: Partial<RpcMethods["browser.act"]["params"]> = {}) => {
+      const actOn = (op: RpcMethods["browser.act"]["params"]["op"], extra: Partial<BrowserActParams> = {}) => {
         assertLeaseActive();
         touchedSpaceIds.add(spaceId);
         return this.act({ ...extra, op, spaceId, page: pageLabel, agentKey: params.agentKey, actor: "agent" });
@@ -4885,19 +5025,16 @@ export class AiBrowserEngine {
         return { x: res.x, y: res.y };
       };
 
-      const pickSnapshotOpts = (opts?: {
-        scope?: "viewport" | "only_within_viewport" | "full_page" | "subtree";
-        root?: string;
-        diff?: boolean;
-        detail?: "compact" | "locator";
-        maxChars?: number;
-      }) => ({
-        ...(opts?.scope ? { scope: opts.scope } : {}),
-        ...(opts?.root ? { root: opts.root } : {}),
-        ...(opts?.diff !== undefined ? { diff: opts.diff } : {}),
-        ...(opts?.detail ? { detail: opts.detail } : {}),
-        ...(opts?.maxChars !== undefined ? { maxChars: opts.maxChars } : {}),
+      const pickSnapshotOpts = (opts?: SnapshotOptions) => ({
+        scope: opts?.scope,
+        root: opts?.root,
+        diff: opts?.diff,
+        detail: opts?.detail,
+        maxChars: opts?.maxChars,
+        extractText: opts?.extractText,
       });
+      const pickScrollOpts = (opts?: ScrollOptions) => opts?.snapshotAfter === true
+        ? { ...pickSnapshotOpts(opts), snapshotAfter: true } : {};
 
       return {
         label: pageLabel,
@@ -4934,23 +5071,11 @@ export class AiBrowserEngine {
           actOn("reload", { ...(opts?.timeout !== undefined ? { timeoutMs: opts.timeout } : {}) }),
         goBack: async () => actOn("back"),
         goForward: async () => actOn("forward"),
-        snapshot: async (opts?: {
-          scope?: "viewport" | "only_within_viewport" | "full_page" | "subtree";
-          root?: string;
-          diff?: boolean;
-          detail?: "compact" | "locator";
-          maxChars?: number;
-        }) => {
+        snapshot: async (opts?: SnapshotOptions) => {
           const r = await actOn("snapshot", pickSnapshotOpts(opts));
           return r.snapshot ?? "";
         },
-        snapshotFull: async (opts?: {
-          scope?: "viewport" | "only_within_viewport" | "full_page" | "subtree";
-          root?: string;
-          diff?: boolean;
-          detail?: "compact" | "locator";
-          maxChars?: number;
-        }) => actOn("snapshot", pickSnapshotOpts(opts)),
+        snapshotFull: async (opts?: SnapshotOptions) => actOn("snapshot", pickSnapshotOpts(opts)),
         describe: async (target: string) => {
           const r = await actOn("describe", { target });
           return r.value;
@@ -5307,7 +5432,7 @@ export class AiBrowserEngine {
           maybeKey !== undefined
             ? actOn("press", { target: targetOrKey, key: maybeKey })
             : actOn("press", { key: targetOrKey }),
-        scroll: async (deltaY = 480, deltaX = 0) => actOn("scroll", { deltaY, deltaX }),
+        scroll: async (deltaY = 480, deltaX = 0, opts?: ScrollOptions) => actOn("scroll", { deltaY, deltaX, ...pickScrollOpts(opts) }),
         waitForURL: async (url: string, opts?: { timeout?: number }) =>
           actOn("wait", { waitKind: "url", url, ...(opts?.timeout !== undefined ? { timeoutMs: opts.timeout } : {}) }),
         waitForSelector: async (target: string, opts?: { timeout?: number; state?: "attached" | "visible" | "hidden" | "detached" }) => {
@@ -5508,9 +5633,9 @@ export class AiBrowserEngine {
             const { x, y } = getPos();
             await guardedSession(spaceId, pageLabel, (s) => s.mouseButton("up", x, y, opts?.button ?? "left"));
           },
-          wheel: async (deltaX: number, deltaY: number, opts?: { label?: string }) => {
+          wheel: async (deltaX: number, deltaY: number, opts?: ScrollOptions & { label?: string }) => {
             const { x, y } = getPos();
-            return actOn("scroll", { deltaX, deltaY, x, y, ...(opts?.label ? { label: opts.label } : {}) });
+            return actOn("scroll", { deltaX, deltaY, x, y, ...pickScrollOpts(opts), ...(opts?.label ? { label: opts.label } : {}) });
           },
           drag: async (x: number, y: number, toX: number, toY: number) => {
             setPos(toX, toY);
@@ -5622,7 +5747,16 @@ export class AiBrowserEngine {
       };
     };
 
+    const bindScriptSpace = (sp: ManagedSpace) => {
+      assertLeaseActive();
+      assertSpaceProfileCompatible(sp);
+      const conflict = this.checkLeaseConflict(sp, sp.activePage || "p1", "agent", scriptAgentKey);
+      if (conflict) throw makeEngineError("SPACE_LEASE_CONFLICT", conflict.note || "SPACE_LEASE_CONFLICT");
+      this.bindSpaceOwner(sp, scriptAgentKey);
+    };
+
     const makeSpaceHandle = (sp: ManagedSpace) => {
+      bindScriptSpace(sp);
       lastSpaceId = sp.id;
       touchedSpaceIds.add(sp.id);
       return {
@@ -5795,7 +5929,7 @@ export class AiBrowserEngine {
         sp = res.sp;
         isNewSpace = res.isNewSpace;
         if (!isNewSpace) {
-          assertSpaceProfileCompatible(sp);
+          bindScriptSpace(sp);
         }
       } else {
         sp = await this.allocateNewSpace({
@@ -5837,7 +5971,7 @@ export class AiBrowserEngine {
             (reqAgentKey ? !s.ownerAgentId || s.ownerAgentId === reqAgentKey : !s.ownerAgentId),
         );
         if (existing) {
-          assertSpaceProfileCompatible(existing);
+          bindScriptSpace(existing);
           if (!existing.pages.length) {
             await this.ensurePage(existing, "p1", "about:blank", "agent");
           }
@@ -5848,9 +5982,7 @@ export class AiBrowserEngine {
 
       if (params.spaceId?.trim()) {
         const sp = this.resolveSpace(params.spaceId);
-        assertSpaceProfileCompatible(sp);
-        const leaseErr = this.checkLeaseConflict(sp, sp.activePage || "p1", "agent", reqAgentKey);
-        if (leaseErr) throw makeEngineError("SPACE_LEASE_CONFLICT", leaseErr.note || "SPACE_LEASE_CONFLICT");
+        bindScriptSpace(sp);
         if (!sp.pages.length) {
           await this.ensurePage(sp, "p1", "about:blank", "agent");
         }
@@ -5874,13 +6006,7 @@ export class AiBrowserEngine {
           "当前空间由用户接管或等待人工协助，仅可由用户主动交还控制权 [TAKEN_OVER]",
         );
       }
-      if (!sp.ownerAgentId && reqAgentKey) {
-        sp.ownerAgentId = reqAgentKey;
-        if (!sp.agentKey) sp.agentKey = reqAgentKey;
-        sp.revision += 1;
-        sp.updatedAt = Date.now();
-        this.emitSpaceChanged(sp);
-      }
+      this.bindSpaceOwner(sp, reqAgentKey);
       if (!sp.pages.length) {
         await this.ensurePage(sp, "p1", "about:blank", "agent");
       }
@@ -5905,6 +6031,7 @@ export class AiBrowserEngine {
         "help",
         params.script,
       );
+      if (params.spaceId?.trim() && scriptAgentKey) bindScriptSpace(this.resolveSpace(params.spaceId));
       const execPromise = fn(taskSpace, listTaskSpaces, claimTaskSpace, takeOverTaskSpace, fakeConsole, helpOut);
       execPromise.catch(() => {});
       const result = await Promise.race([
@@ -6078,6 +6205,7 @@ Only pointer actions accept \`{ label }\` (3–6 word cursor caption): \`click\`
 - Tab API: \`task.page(label)\`, \`task.newPage(url?)\`, \`task.pages()\`, \`task.tabs()\` (\`label\`, \`targetId\`, \`url\`, \`active\`, \`openedBy\`), \`task.adopt(labelOrTargetId, { as? })\`, \`task.release(label)\` (survives \`finish\`). Times are in ms.
 
 ## Page API & Selectors
+- Read text before requesting images. \`page.snapshot({ maxChars: 4000 })\` includes [Readable Content] alongside @eN targets. Set \`extractText: false\` for the legacy index. \`page.scroll(480, 0, { snapshotAfter: true })\` and \`page.mouse.wheel(0, 480, { snapshotAfter: true })\` return motion and a fresh snapshot together. If observation fails, retry only the snapshot.
 - State & Ego-style extractors: \`url()\`, \`title()\`, \`info()\` (includes open JS \`dialog\`), \`snapshot()\`, \`describe(target)\`, \`text(selector?, { maxChars? })\`, \`links({ root?, limit? })\` (redacted query tokens), \`forms({ root?, limit? })\` (redacted passwords), \`timeline({ limit? })\`, \`screenshot({ path?, fullPage? })\`.
 - Navigation & waits: \`goto()\`, \`reload()\`, \`goBack()\`, \`goForward()\`, \`waitForURL()\`, \`waitForSelector()\`, \`waitForLoadState("domcontentloaded" | "load" | "networkidle")\`, \`waitForFunction()\`, \`waitForTimeout()\`, \`waitForResponse(urlPart)\`, \`waitForEvent()\`, \`waitForFileChooser()\`, \`waitForHuman()\`.
 - Actions (use \`--script-api v2\` for fail-fast \`BrowserActionError\` + non-throwing \`tryClick\`/\`tryFill\`/\`tryType\`/\`trySelectOption\`): \`click()\`, \`dblclick()\`, \`hover()\`, \`fill()\`, \`type()\`, \`press()\`, \`focus()\`, \`selectOption()\`, \`dragAndDrop()\`, \`setInputFiles()\`, \`acceptDialog(text?)\`, \`dismissDialog()\`.
