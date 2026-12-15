@@ -76,6 +76,8 @@ export interface MobileCompanionCharacter {
   id: MobileCompanionCharacterId;
   name: string;
   tagline: string;
+  /** Unique static preview portrait path under `assets/companions/` (1-to-1 across all 8 slots). */
+  previewAsset: string;
   /** True when this companion uses crisp white ink-plate framing in light/dark themes. */
   inkPlate: boolean;
   /** True when dedicated animated WebP clips are bundled for this character. */
@@ -84,6 +86,29 @@ export interface MobileCompanionCharacter {
 
 export const DEFAULT_ASSISTANT_NAME = "小羊";
 export const ASSISTANT_CUSTOM_NAME_MAX_LEN = 24;
+export const ASSISTANT_THINKING_ELAPSED_SHOW_AFTER_SEC = 3;
+
+const TERSE_THINKING_LABELS = new Set(["在想", "正在想", "正在思考"]);
+
+/**
+ * Normalizes the live thinking indicator phrase to match Desktop `AssistantThinkingOrb.tsx`:
+ * empty / terse `"在想"` / `"正在想"` normalize to `"正在思考"`, while real phase labels
+ * (e.g. `"在查 2 项"`, `"在整理"`) display directly without noisy ellipsis clutter.
+ */
+export function normalizeMobileThinkingLabel(label?: string | null): string {
+  const clean = (label ?? "").trim().replace(/[…\.]+$/, "");
+  if (!clean || TERSE_THINKING_LABELS.has(clean)) return "正在思考";
+  return clean;
+}
+
+/**
+ * Formats the collapsible ChatUI-parity execution chain header shown ABOVE an assistant reply.
+ */
+export function formatMobileExecStepsSummary(steps: readonly string[]): string {
+  if (steps.length === 0) return "";
+  const latest = (steps[steps.length - 1] ?? "").trim();
+  return latest ? `已执行 ${steps.length} 步 · ${latest}` : `已执行 ${steps.length} 步`;
+}
 
 /**
  * Resolves the user-facing assistant display name: uses the trimmed custom nickname
@@ -101,14 +126,14 @@ export function resolveAssistantDisplayName(customName?: string | null): string 
  * forced character labels; users can optionally set a custom nickname.
  */
 export const MOBILE_COMPANION_CHARACTERS: readonly MobileCompanionCharacter[] = [
-  { id: "xiaoyang", name: "小羊", tagline: "漫绘小羊", inkPlate: true, hasMotionClips: true },
-  { id: "xiaoyang-color", name: "绵绵", tagline: "彩色小羊", inkPlate: false, hasMotionClips: true },
-  { id: "xiaoyang-ink", name: "团子", tagline: "灵动简笔", inkPlate: true, hasMotionClips: true },
-  { id: "xiaoyang-pocket", name: "云朵", tagline: "口袋小羊", inkPlate: true, hasMotionClips: true },
-  { id: "kuro-cat", name: "小黑", tagline: "值守黑猫", inkPlate: false, hasMotionClips: true },
-  { id: "shiba-dev", name: "柴宝", tagline: "元气柴犬", inkPlate: false, hasMotionClips: true },
-  { id: "fox-architect", name: "小狐", tagline: "冷静智囊", inkPlate: false, hasMotionClips: true },
-  { id: "panda-ops", name: "滚滚", tagline: "稳重熊猫", inkPlate: false, hasMotionClips: true },
+  { id: "xiaoyang", name: "小羊", tagline: "漫绘小羊", previewAsset: "posters/xiaoyang-ink.webp", inkPlate: true, hasMotionClips: true },
+  { id: "xiaoyang-color", name: "绵绵", tagline: "彩色小羊", previewAsset: "color-xiaoyang/default.webp", inkPlate: false, hasMotionClips: true },
+  { id: "xiaoyang-ink", name: "团子", tagline: "星空小羊", previewAsset: "posters/xiaoyang-night.webp", inkPlate: false, hasMotionClips: true },
+  { id: "xiaoyang-pocket", name: "云朵", tagline: "口袋小羊", previewAsset: "posters/xiaoyang-ink-pocket-wave.webp", inkPlate: true, hasMotionClips: true },
+  { id: "kuro-cat", name: "小黑", tagline: "值守黑猫", previewAsset: "posters/kuro-cat.webp", inkPlate: false, hasMotionClips: true },
+  { id: "shiba-dev", name: "柴宝", tagline: "元气柴犬", previewAsset: "posters/shiba-dev.webp", inkPlate: false, hasMotionClips: true },
+  { id: "fox-architect", name: "小狐", tagline: "冷静智囊", previewAsset: "posters/fox-architect.webp", inkPlate: false, hasMotionClips: true },
+  { id: "panda-ops", name: "滚滚", tagline: "稳重熊猫", previewAsset: "posters/panda-ops.webp", inkPlate: false, hasMotionClips: true },
 ] as const;
 
 export const DEFAULT_MOBILE_COMPANION_ID: MobileCompanionCharacterId = "xiaoyang";
@@ -130,6 +155,113 @@ export function resolveMobileCompanionCharacter(id?: string | null): MobileCompa
   const alias = LEGACY_ID_ALIASES[clean];
   if (alias) return CHARACTER_BY_ID.get(alias)!;
   return MOBILE_COMPANION_CHARACTERS[0]!;
+}
+
+/**
+ * Pure static poster path resolver under `assets/companions/`.
+ * Enforces strict per-character isolation across all 8 × 12 = 96 `(character, mood)` pairs:
+ * - Slot 1 (`xiaoyang`): close-up ink sheep ONLY (never pocket or full-body scene jumps).
+ * - Slot 2 (`xiaoyang-color`): `color-xiaoyang/*` ONLY.
+ * - Slot 3 (`xiaoyang-ink`): Starry Night Xiaoyang (`posters/xiaoyang-night.webp`) ONLY.
+ * - Slot 4 (`xiaoyang-pocket`): `posters/xiaoyang-ink-pocket-{wave,peek,cheer}.webp` ONLY (always inside `>_` pocket).
+ * - Slots 5–8 (`kuro-cat`, `shiba-dev`, `fox-architect`, `panda-ops`): strictly their own portraits.
+ */
+export function resolveMobileCompanionPosterPath(
+  characterId: MobileCompanionCharacterId,
+  mood: MobileCompanionMood,
+): string {
+  switch (characterId) {
+    case "xiaoyang":
+      return "posters/xiaoyang-ink.webp";
+    case "xiaoyang-ink":
+      return "posters/xiaoyang-night.webp";
+    case "xiaoyang-pocket":
+      if (mood === "happy" || mood === "coding") return "posters/xiaoyang-ink-pocket-cheer.webp";
+      if (mood === "greeting" || mood === "idle" || mood === "schedule" || mood === "alert") {
+        return "posters/xiaoyang-ink-pocket-wave.webp";
+      }
+      return "posters/xiaoyang-ink-pocket-peek.webp";
+    case "xiaoyang-color":
+      switch (mood) {
+        case "greeting":
+        case "curious":
+          return "color-xiaoyang/hello.webp";
+        case "happy":
+          return "color-xiaoyang/yay.webp";
+        case "thinking":
+        case "searching":
+        case "coding":
+        case "telemetry":
+          return "color-xiaoyang/working-still.webp";
+        case "alert":
+          return "color-xiaoyang/waiting.webp";
+        case "sleepy":
+          return "color-xiaoyang/sleepy.webp";
+        default:
+          return "color-xiaoyang/default.webp";
+      }
+    case "kuro-cat":
+      return "posters/kuro-cat.webp";
+    case "shiba-dev":
+      return "posters/shiba-dev.webp";
+    case "fox-architect":
+      return "posters/fox-architect.webp";
+    case "panda-ops":
+      return "posters/panda-ops.webp";
+  }
+}
+
+/**
+ * Pure animated WebP motion path resolver under `assets/companions/`.
+ * Enforces strict per-character motion namespace with ZERO cross-character leakage:
+ * - Slot 1 (`xiaoyang`): close-up `motion/xiaoyang-ink/{idle,listening,thinking,happy,sleepy}.webp` ONLY
+ *   (NEVER pocket `greeting.webp` or full-body `searching/coding/schedule/alert.webp`).
+ * - Slot 2 (`xiaoyang-color`): `motion/xiaoyang-color/{idle,thinking,happy}.webp` ONLY.
+ * - Slot 3 (`xiaoyang-ink`): `motion/xiaoyang-night/{idle,thinking,happy}.webp` ONLY.
+ * - Slot 4 (`xiaoyang-pocket`): `motion/xiaoyang-pocket/{idle,thinking,happy}.webp` ONLY.
+ * - Slots 5–8: `motion/<id>/{idle,thinking,happy}.webp` ONLY.
+ */
+export function resolveMobileCompanionMotionPath(
+  characterId: MobileCompanionCharacterId,
+  mood: MobileCompanionMood,
+): string {
+  if (characterId === "xiaoyang") {
+    switch (mood) {
+      case "happy":
+        return "motion/xiaoyang-ink/happy.webp";
+      case "sleepy":
+        return "motion/xiaoyang-ink/sleepy.webp";
+      case "greeting":
+      case "curious":
+      case "listening":
+        return "motion/xiaoyang-ink/listening.webp";
+      case "thinking":
+      case "searching":
+      case "coding":
+      case "schedule":
+      case "telemetry":
+      case "alert":
+        return "motion/xiaoyang-ink/thinking.webp";
+      default:
+        return "motion/xiaoyang-ink/idle.webp";
+    }
+  }
+
+  const folder = characterId === "xiaoyang-ink" ? "xiaoyang-night" : characterId;
+  switch (mood) {
+    case "happy":
+    case "greeting":
+      return `motion/${folder}/happy.webp`;
+    case "thinking":
+    case "searching":
+    case "coding":
+    case "schedule":
+    case "telemetry":
+    case "alert":
+      return `motion/${folder}/thinking.webp`;
+    default:
+      return `motion/${folder}/idle.webp`;
+  }
 }
 
 // ---------------------------------------------------------------------------

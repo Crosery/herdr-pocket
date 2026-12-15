@@ -1,5 +1,9 @@
 import { memo, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
+  AccessibilityInfo,
+  Animated as RNAnimated,
+  AppState,
+  Easing,
   FlatList,
   Keyboard,
   Platform,
@@ -14,9 +18,11 @@ import {
 import { Text } from "react-native-paper";
 import { useSafeAreaInsets } from "react-native-safe-area-context";
 import { MaterialCommunityIcons } from "@expo/vector-icons";
+import * as Clipboard from "expo-clipboard";
+import * as Haptics from "expo-haptics";
 import Animated, { FadeInDown } from "react-native-reanimated";
 import type { Agent, AssistantAction, AssistantItem, Device } from "@herdr-pocket/protocol";
-import { Card, HarnessAvatar, IconTile, PageBackground, PocketToast, SendPill, TypingDots } from "../../components/ui";
+import { Card, HarnessAvatar, IconTile, PageBackground, PocketToast, SendPill } from "../../components/ui";
 import { CuteIcon } from "../../components/icons";
 import { CompanionPickerSheet, MobileLivingCompanion } from "../../components/MobileLivingCompanion";
 import { MobileCalendarTab } from "../../components/MobileCalendarTab";
@@ -48,16 +54,19 @@ import {
   type AssistantSegment,
 } from "../../lib/almaMobile";
 import {
+  ASSISTANT_THINKING_ELAPSED_SHOW_AFTER_SEC,
   MOBILE_COMPANION_MOOD_META,
   deriveMobileCompanionMood,
   extractCompanionConversationContext,
+  formatMobileExecStepsSummary,
+  normalizeMobileThinkingLabel,
   resolveAssistantDisplayName,
   type MobileCompanionMood,
 } from "../../lib/mobileCompanion";
 import { dismissCallMessage, startCall, useVoice } from "../../lib/voice";
 import { allAgents, findAgent, useLive, useSettings } from "../../lib/store";
 import { agentSpace, agentTitle, relTime } from "../../lib/format";
-import { fixCjkEmphasis, hasList } from "../../lib/markdown";
+import { fixCjkEmphasis } from "../../lib/markdown";
 import { computeComposerBarMetrics, computeV3TabBarMetrics, horizontalPad } from "../../lib/layoutMetrics";
 import { isMockServer } from "../../lib/mock";
 import { pingNow } from "../../lib/relay";
@@ -260,9 +269,9 @@ export default function AssistantScreen() {
           borderBottomColor: p.divider,
         }}
       >
-        <View style={{ flexDirection: "row", alignItems: "center", justifyContent: "space-between", minHeight: 54 }}>
+        <View style={{ flexDirection: "row", alignItems: "center", justifyContent: "space-between", minHeight: 56 }}>
           {/* Left balanced action */}
-          <View style={{ width: 76, flexDirection: "row", alignItems: "center", justifyContent: "flex-start" }}>
+          <View style={{ width: 56, flexDirection: "row", alignItems: "center", justifyContent: "flex-start" }}>
             <IconTile
               icon="newChat"
               tone="plain"
@@ -273,7 +282,7 @@ export default function AssistantScreen() {
             />
           </View>
 
-          {/* Centered living companion + simple `助理` title (zero bottom-right green dot) */}
+          {/* Pure centered living companion avatar (zero right-side title/mood/status text chrome) */}
           <AssistantHeaderCompanion
             baseMood={currentMood}
             busy={busy || inCall}
@@ -289,7 +298,7 @@ export default function AssistantScreen() {
           />
 
           {/* Right balanced actions */}
-          <View style={{ width: 76, flexDirection: "row", alignItems: "center", justifyContent: "flex-end", gap: 6 }}>
+          <View style={{ width: 56, flexDirection: "row", alignItems: "center", justifyContent: "flex-end", gap: 6 }}>
             <View>
               <IconTile
                 icon="bell"
@@ -391,6 +400,10 @@ export default function AssistantScreen() {
       {error ? (
         <Card flat style={{ marginLeft: padLeft, marginRight: padRight, marginTop: space.sm, padding: space.md, backgroundColor: p.errorContainer }}>
           <Text style={{ color: p.error, fontSize: 13.5 }}>{error}</Text>
+        </Card>
+      ) : !online ? (
+        <Card flat style={{ marginLeft: padLeft, marginRight: padRight, marginTop: space.sm, paddingHorizontal: space.md, paddingVertical: space.sm, backgroundColor: p.surface2, borderWidth: StyleSheet.hairlineWidth, borderColor: p.divider }}>
+          <Text style={{ color: p.muted, fontSize: 12.5, textAlign: "center" }}>等待重连中…</Text>
         </Card>
       ) : loaded && !ready && !isMockServer(server) ? (
         <Card flat style={{ marginLeft: padLeft, marginRight: padRight, marginTop: space.sm, padding: space.md, backgroundColor: p.surface2, borderWidth: 1, borderColor: p.divider }}>
@@ -553,13 +566,11 @@ const AssistantHeaderCompanion = memo(function AssistantHeaderCompanion({
       accessibilityRole="button"
       accessibilityLabel={`${TITLE}，${statusHint ?? moodLabel ?? "在线"}，点按切换助理形象`}
       onPress={onPress}
+      hitSlop={8}
       style={({ pressed }) => ({
-        flexDirection: "row",
         alignItems: "center",
         justifyContent: "center",
-        gap: 9,
-        paddingHorizontal: 8,
-        paddingVertical: 3,
+        padding: 3,
         borderRadius: radius.pill,
         backgroundColor: pressed ? p.surface2 : "transparent",
       })}
@@ -569,25 +580,9 @@ const AssistantHeaderCompanion = memo(function AssistantHeaderCompanion({
         busy={busy}
         isTyping={isTyping}
         isScrolling={scrolling}
-        size={40}
+        pauseWhenIdle={false}
+        size={46}
       />
-      <View style={{ alignItems: "flex-start", gap: 1 }}>
-        <View style={{ flexDirection: "row", alignItems: "center", gap: 3 }}>
-          <Text numberOfLines={1} style={{ fontFamily: fonts.bodyBold, fontSize: 16.5, color: p.ink, letterSpacing: -0.2 }}>
-            {TITLE}
-          </Text>
-          <MaterialCommunityIcons name="chevron-down" size={14} color={p.faint} />
-        </View>
-        {statusHint ? (
-          <Text numberOfLines={1} style={{ fontSize: 11, fontFamily: fonts.bodySemi, color: p.muted }}>
-            {statusHint}
-          </Text>
-        ) : mood !== "idle" && moodLabel ? (
-          <Text numberOfLines={1} style={{ fontSize: 11, fontFamily: fonts.bodySemi, color: p.faint }}>
-            {moodLabel}
-          </Text>
-        ) : null}
-      </View>
     </Pressable>
   );
 });
@@ -1315,7 +1310,7 @@ function Welcome({
         onPress={Keyboard.dismiss}
         style={{ width: "100%", alignItems: "center", gap: layout.gap }}
       >
-        <MobileLivingCompanion mood={mood} size={layout.avatarSize} onPress={onOpenPicker} />
+        <MobileLivingCompanion mood={mood} size={layout.avatarSize} pauseWhenIdle={false} onPress={onOpenPicker} />
         <Text style={{ fontFamily: fonts.bodyBold, fontSize: layout.titleSize, color: p.ink, letterSpacing: -0.2 }}>我是{name}</Text>
         <Text style={{ color: p.muted, textAlign: "center", lineHeight: 20, paddingHorizontal: layout.compact ? space.xs : space.lg, fontSize: layout.compact ? 13.5 : 14 }}>
           你所有电脑上的 Agent 和日程我都盯着。问我谁在等你、谁跑完了，或者让我帮你排期{voice ? "；按麦克风可以直接说话" : ""}。
@@ -1344,43 +1339,266 @@ function Welcome({
   );
 }
 
-/** Assistant thinking pill with crisp spring entrance. */
+/** Borderless living thinking indicator matching Desktop `AssistantThinkingOrb.tsx` 1-to-1. */
 function Thinking({ label, name }: { label: string | null; name: string }) {
+  return <MobileAssistantThinkingOrb label={label} name={name} />;
+}
+
+/**
+ * Borderless living thinking indicator (zero boxy capsule border, zero bouncing dots):
+ * - Left: 32px living circular `MobileLivingCompanion` locked to `mood="thinking"` with a soft
+ *   native-driver breathing ambient aura halo (never swaps clip mid-turn).
+ * - Middle: Crisp live phrase (`正在思考` or real phase label) with native-driver light-breath shimmer.
+ * - Right: Subtle monospace elapsed seconds shown after `ASSISTANT_THINKING_ELAPSED_SHOW_AFTER_SEC` (3s).
+ */
+const MobileAssistantThinkingOrb = memo(function MobileAssistantThinkingOrb({
+  label,
+  name,
+}: {
+  label: string | null;
+  name: string;
+}) {
   const p = usePalette();
-  const text = label && label !== "在想" && label !== "正在思考" ? `${name}正在处理${label}` : `${name}正在思考`;
+  const isFocused = useIsFocused();
+  const phrase = normalizeMobileThinkingLabel(label);
+  const [elapsedState, setElapsedState] = useState<{ phrase: string; sec: number }>(() => ({ phrase, sec: 0 }));
+  const elapsedSec = elapsedState.phrase === phrase ? elapsedState.sec : 0;
+  const [appActive, setAppActive] = useState(() => AppState.currentState === "active");
+  const [reducedMotion, setReducedMotion] = useState(false);
+
+  const [auraOpacity] = useState(() => new RNAnimated.Value(0.14));
+  const [auraScale] = useState(() => new RNAnimated.Value(1));
+  const [textShimmer] = useState(() => new RNAnimated.Value(1));
+
+  useEffect(() => {
+    const appSub = AppState.addEventListener("change", (next) => {
+      setAppActive(next === "active");
+    });
+    let mounted = true;
+    AccessibilityInfo.isReduceMotionEnabled()
+      .then((val) => {
+        if (mounted) setReducedMotion(Boolean(val));
+      })
+      .catch(() => undefined);
+    const motionSub = AccessibilityInfo.addEventListener("reduceMotionChanged", (val) => {
+      setReducedMotion(Boolean(val));
+    });
+    return () => {
+      mounted = false;
+      appSub.remove();
+      motionSub.remove();
+    };
+  }, []);
+
+  useEffect(() => {
+    const startedAt = Date.now();
+    const timer = setInterval(() => {
+      const sec = Math.max(0, Math.floor((Date.now() - startedAt) / 1000));
+      setElapsedState({ phrase, sec });
+    }, 1000);
+    return () => clearInterval(timer);
+  }, [phrase]);
+
+  const animate = appActive && isFocused && !reducedMotion;
+
+  useEffect(() => {
+    if (!animate) {
+      auraOpacity.stopAnimation();
+      auraScale.stopAnimation();
+      textShimmer.stopAnimation();
+      auraOpacity.setValue(0.14);
+      auraScale.setValue(1);
+      textShimmer.setValue(1);
+      return;
+    }
+    const loop = RNAnimated.loop(
+      RNAnimated.parallel([
+        RNAnimated.sequence([
+          RNAnimated.timing(auraOpacity, {
+            toValue: 0.36,
+            duration: 900,
+            easing: Easing.inOut(Easing.sin),
+            useNativeDriver: true,
+          }),
+          RNAnimated.timing(auraOpacity, {
+            toValue: 0.1,
+            duration: 900,
+            easing: Easing.inOut(Easing.sin),
+            useNativeDriver: true,
+          }),
+        ]),
+        RNAnimated.sequence([
+          RNAnimated.timing(auraScale, {
+            toValue: 1.18,
+            duration: 900,
+            easing: Easing.inOut(Easing.sin),
+            useNativeDriver: true,
+          }),
+          RNAnimated.timing(auraScale, {
+            toValue: 1,
+            duration: 900,
+            easing: Easing.inOut(Easing.sin),
+            useNativeDriver: true,
+          }),
+        ]),
+        RNAnimated.sequence([
+          RNAnimated.timing(textShimmer, {
+            toValue: 0.56,
+            duration: 900,
+            easing: Easing.inOut(Easing.sin),
+            useNativeDriver: true,
+          }),
+          RNAnimated.timing(textShimmer, {
+            toValue: 1,
+            duration: 900,
+            easing: Easing.inOut(Easing.sin),
+            useNativeDriver: true,
+          }),
+        ]),
+      ]),
+    );
+    loop.start();
+    return () => {
+      loop.stop();
+      auraOpacity.setValue(0.14);
+      auraScale.setValue(1);
+      textShimmer.setValue(1);
+    };
+  }, [animate, auraOpacity, auraScale, textShimmer]);
+
   return (
     <Animated.View
       entering={FadeInDown.springify().damping(20).stiffness(240)}
       accessibilityLiveRegion="polite"
-      accessibilityLabel={text}
+      accessibilityLabel={`${name}${phrase}`}
       style={{
         alignSelf: "flex-start",
-        maxWidth: "92%",
         flexDirection: "row",
         alignItems: "center",
-        gap: space.sm,
-        backgroundColor: p.surface2,
-        borderWidth: 1,
-        borderColor: p.divider,
-        borderRadius: radius.card,
-        borderBottomLeftRadius: 6,
-        paddingLeft: space.md + 2,
-        paddingRight: space.md,
-        paddingVertical: 9,
+        gap: 10,
+        paddingHorizontal: 2,
+        paddingVertical: 6,
       }}
     >
-      <TypingDots color={p.primary} size={7} />
-      <Text numberOfLines={1} style={{ flexShrink: 1, color: p.muted, fontSize: 13.5, fontFamily: fonts.bodySemi }}>
-        {text}
-      </Text>
+      <View style={{ width: 34, height: 34, alignItems: "center", justifyContent: "center" }}>
+        <RNAnimated.View
+          pointerEvents="none"
+          style={{
+            position: "absolute",
+            width: 34,
+            height: 34,
+            borderRadius: 17,
+            backgroundColor: p.primary,
+            opacity: auraOpacity,
+            transform: [{ scale: auraScale }],
+          }}
+        />
+        <MobileLivingCompanion mood="thinking" busy pauseWhenIdle={false} size={32} />
+      </View>
+      <RNAnimated.Text
+        numberOfLines={1}
+        style={{
+          flexShrink: 1,
+          color: p.muted,
+          fontSize: 13.5,
+          fontFamily: fonts.bodySemi,
+          opacity: textShimmer,
+        }}
+      >
+        {phrase}
+      </RNAnimated.Text>
+      {elapsedSec >= ASSISTANT_THINKING_ELAPSED_SHOW_AFTER_SEC ? (
+        <Text style={{ color: p.faint, fontSize: 11.5, fontFamily: fonts.mono }}>{elapsedSec}s</Text>
+      ) : null}
     </Animated.View>
   );
-}
+});
+
+/** Collapsible ChatUI-parity step chain rendered ABOVE an assistant reply (matching PC AssistantExecChain). */
+const AssistantExecChain = memo(function AssistantExecChain({ steps }: { steps: readonly string[] }) {
+  const p = usePalette();
+  const [open, setOpen] = useState(false);
+  const summary = useMemo(() => formatMobileExecStepsSummary(steps), [steps]);
+  if (steps.length === 0) return null;
+  return (
+    <View style={{ alignSelf: "stretch", gap: 4 }}>
+      <Pressable
+        accessibilityRole="button"
+        accessibilityState={{ expanded: open }}
+        accessibilityLabel={summary}
+        onPress={() => {
+          Haptics.selectionAsync().catch(() => undefined);
+          setOpen((v) => !v);
+        }}
+        hitSlop={6}
+        style={({ pressed }) => ({
+          flexDirection: "row",
+          alignItems: "center",
+          gap: 6,
+          paddingHorizontal: 2,
+          paddingVertical: 3,
+          opacity: pressed ? 0.6 : 1,
+        })}
+      >
+        <MaterialCommunityIcons name="wrench-outline" size={13} color={p.faint} />
+        <Text numberOfLines={1} style={{ flex: 1, minWidth: 0, color: p.muted, fontSize: 12.5, fontFamily: fonts.bodySemi }}>
+          {summary}
+        </Text>
+        <MaterialCommunityIcons name={open ? "chevron-up" : "chevron-down"} size={15} color={p.faint} />
+      </Pressable>
+      {open ? (
+        <View
+          style={{
+            marginLeft: 8,
+            paddingLeft: 10,
+            paddingVertical: 2,
+            borderLeftWidth: 2,
+            borderLeftColor: p.divider,
+            gap: 4,
+          }}
+        >
+          {steps.map((step, idx) => (
+            <Text key={`${idx}:${step}`} style={{ color: p.muted, fontSize: 12, lineHeight: 17, fontFamily: fonts.body }}>
+              {step}
+            </Text>
+          ))}
+        </View>
+      ) : null}
+    </View>
+  );
+});
 
 const Bubble = memo(function Bubble({ item, onError }: { item: AssistantItem; onError: (m: string) => void }) {
   const p = usePalette();
   const scale = useSettings((s) => s.textScale);
-  const styles = useMemo(() => mdStyles(p, scale), [p, scale]);
+  const styles = useMemo(() => {
+    const base = mdStyles(p, scale);
+    return {
+      ...base,
+      link: {
+        color: p.accentText,
+        textDecorationLine: "none" as const,
+        fontFamily: fonts.bodySemi,
+      },
+    };
+  }, [p, scale]);
+  const [copied, setCopied] = useState(false);
+  const copyTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+
+  useEffect(() => {
+    return () => {
+      if (copyTimerRef.current) clearTimeout(copyTimerRef.current);
+    };
+  }, []);
+
+  const handleCopy = useCallback(() => {
+    if (!item.text) return;
+    void Clipboard.setStringAsync(item.text);
+    Haptics.selectionAsync().catch(() => undefined);
+    setCopied(true);
+    if (copyTimerRef.current) clearTimeout(copyTimerRef.current);
+    copyTimerRef.current = setTimeout(() => setCopied(false), 1500);
+  }, [item.text]);
 
   if (item.action) return <ActionCard item={item} onError={onError} />;
 
@@ -1392,7 +1610,17 @@ const Bubble = memo(function Bubble({ item, onError }: { item: AssistantItem; on
         entering={FadeInDown.duration(180)}
         style={{ alignSelf: "flex-end", maxWidth: "85%", gap: 3, alignItems: "flex-end" }}
       >
-        <View style={{ backgroundColor: p.bubble, borderWidth: 1, borderColor: p.accentBorder, borderRadius: radius.card, borderBottomRightRadius: 6, paddingHorizontal: space.md, paddingVertical: 9 }}>
+        <View
+          style={{
+            backgroundColor: p.surface2,
+            borderWidth: StyleSheet.hairlineWidth,
+            borderColor: p.divider,
+            borderRadius: 18,
+            borderBottomRightRadius: 6,
+            paddingHorizontal: 14,
+            paddingVertical: 9,
+          }}
+        >
           <Text style={{ color: p.ink, fontSize: 15.5 * scale, lineHeight: 22 * scale }}>{item.text}</Text>
         </View>
         <Meta item={item} />
@@ -1403,21 +1631,47 @@ const Bubble = memo(function Bubble({ item, onError }: { item: AssistantItem; on
   return (
     <Animated.View
       entering={FadeInDown.duration(180)}
-      style={[{ alignSelf: "flex-start", gap: 4 }, item.via !== "voice" && hasList(item.text) ? { width: "92%" } : { maxWidth: "92%" }]}
+      style={{ alignSelf: "stretch", alignItems: "flex-start", gap: 5 }}
     >
-      <View style={{ backgroundColor: item.error ? p.errorContainer : p.surface2, borderWidth: 1, borderColor: item.error ? p.errorBorder : p.divider, borderRadius: radius.card, borderBottomLeftRadius: 6, paddingHorizontal: space.md, paddingVertical: 4 }}>
-        {item.via === "voice" ? (
-          <Text style={{ color: p.ink, fontSize: 15.5 * scale, lineHeight: 22 * scale, paddingVertical: 5 }}>{item.text}</Text>
-        ) : (
-          <Md style={styles}>{fixCjkEmphasis(item.text || "…")}</Md>
-        )}
+      {item.steps?.length ? <AssistantExecChain steps={item.steps} /> : null}
+      {item.error ? (
+        <View
+          style={{
+            alignSelf: "stretch",
+            backgroundColor: p.errorContainer,
+            borderWidth: 1,
+            borderColor: p.errorBorder,
+            borderRadius: radius.md,
+            paddingHorizontal: space.md,
+            paddingVertical: space.sm,
+          }}
+        >
+          <Text style={{ color: p.error, fontSize: 14.5 * scale, lineHeight: 21 * scale }}>{item.text || "出错了"}</Text>
+        </View>
+      ) : (
+        <View style={{ alignSelf: "stretch", paddingHorizontal: 2, paddingVertical: space.xxs }}>
+          {item.via === "voice" ? (
+            <Text style={{ color: p.ink, fontSize: 15.5 * scale, lineHeight: 23 * scale }}>{item.text}</Text>
+          ) : (
+            <Md style={styles}>{fixCjkEmphasis(item.text || "…")}</Md>
+          )}
+        </View>
+      )}
+      <View style={{ flexDirection: "row", alignItems: "center", flexWrap: "wrap", gap: 10, paddingLeft: 2, paddingTop: 1 }}>
+        <Meta item={item} />
+        {item.text?.trim() ? (
+          <Pressable
+            accessibilityRole="button"
+            accessibilityLabel="复制回复内容"
+            hitSlop={6}
+            onPress={handleCopy}
+            style={({ pressed }) => ({ flexDirection: "row", alignItems: "center", gap: 3, opacity: pressed ? 0.55 : 0.85 })}
+          >
+            <MaterialCommunityIcons name={copied ? "check" : "content-copy"} size={11.5} color={copied ? p.accentText : p.faint} />
+            <Text style={{ color: copied ? p.accentText : p.faint, fontSize: 11 }}>{copied ? "已复制" : "复制"}</Text>
+          </Pressable>
+        ) : null}
       </View>
-      {item.steps?.length ? (
-        <Text style={{ color: p.faint, fontSize: 12, paddingHorizontal: 4 }} numberOfLines={2}>
-          {item.steps.join(" · ")}
-        </Text>
-      ) : null}
-      <Meta item={item} />
     </Animated.View>
   );
 });
@@ -1425,9 +1679,9 @@ const Bubble = memo(function Bubble({ item, onError }: { item: AssistantItem; on
 function Meta({ item }: { item: AssistantItem }) {
   const p = usePalette();
   return (
-    <View style={{ flexDirection: "row", alignItems: "center", gap: 4, paddingHorizontal: 4 }}>
+    <View style={{ flexDirection: "row", alignItems: "center", gap: 4, paddingHorizontal: 2 }}>
       {item.via === "voice" ? <CuteIcon name="mic" size={12} color={p.faint} strokeWidth={2.4} /> : null}
-      <Text style={{ color: p.faint, fontSize: 11 }}>{clock(item.ts)}</Text>
+      <Text style={{ color: p.faint, fontSize: 11, fontFamily: fonts.mono }}>{clock(item.ts)}</Text>
     </View>
   );
 }

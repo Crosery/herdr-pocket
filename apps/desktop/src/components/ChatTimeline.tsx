@@ -99,7 +99,7 @@ import { PocketLightbox, type LightboxItem } from "./PocketLightbox";
 import { PocketVideoPlayer } from "./PocketMediaPlayer";
 import { PocketCheckbox } from "./PocketUI";
 import { subLabel } from "./SubagentNav";
-import { CompactTraceModeSwitcher, CompactTraceViewport } from "./CompactTraceViewport";
+import { CompactTraceViewport } from "./CompactTraceViewport";
 import { useCompactTraceStyle } from "../lib/compactTraceMode";
 import "../styles/chat-tools.css";
 import "../styles/chat-video.css";
@@ -1849,7 +1849,6 @@ const ActivityGroupItem = memo(function ActivityGroupItem({
           ) : null}
           <ChevronRight size={13} className={`act-chev t3-work-chev${open ? " open" : ""}`} />
         </button>
-        <CompactTraceModeSwitcher value="detailed" />
       </div>
 
       {!open && groupActive && livePreview ? (

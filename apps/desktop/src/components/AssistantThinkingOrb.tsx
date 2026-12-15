@@ -19,6 +19,8 @@ const DEFAULT_THINKING_LABEL = "正在思考";
 const TERSE_THINKING_LABELS = new Set(["在想", "正在想"]);
 const ELAPSED_SHOW_AFTER_SEC = 3;
 const ELAPSED_TICK_MS = 1000;
+/** Lock the thinking indicator's video/poster to the companion's `thinking` clip throughout a busy turn. */
+const LOCKED_THINKING_MEDIA_MOOD: CompanionMood = "thinking";
 
 const PAUSE_ATTRS = [
   "data-idle",
@@ -69,19 +71,62 @@ export const AssistantThinkingOrb = memo(function AssistantThinkingOrb({
   const reducedMotion =
     typeof window !== "undefined" && Boolean(window.matchMedia?.("(prefers-reduced-motion: reduce)").matches);
   const motionPaused = useEnvironmentMotionPaused(reducedMotion);
-  const portraitSrc = assetUrl(resolveCompanionMoodAsset(character.id, activeMood, { staticOnly: motionPaused }));
-  const rawMotionVideo = resolveCompanionMoodMotionVideo(character.id, activeMood, { staticOnly: motionPaused });
+  // Lock both static poster and looping video to the companion's `thinking` clip so
+  // mid-turn busyLabel changes ("在思考" -> "在查" -> "在整理") never swap video files or flash.
+  const portraitSrc = assetUrl(
+    resolveCompanionMoodAsset(character.id, LOCKED_THINKING_MEDIA_MOOD, { staticOnly: motionPaused }),
+  );
+  const rawMotionVideo = resolveCompanionMoodMotionVideo(character.id, LOCKED_THINKING_MEDIA_MOOD, {
+    staticOnly: motionPaused,
+  });
   const motionVideoSrc = rawMotionVideo
     ? /^(?:https?:|blob:)/i.test(rawMotionVideo)
       ? rawMotionVideo
       : assetUrl(rawMotionVideo)
     : null;
+  const playThinkingVideo = Boolean(motionVideoSrc && !motionPaused && !reducedMotion);
   const [mediaFailed, setMediaFailed] = useState(false);
+  const [videoFailedSrc, setVideoFailedSrc] = useState<string | null>(null);
+  const [loadedVideoSrc, setLoadedVideoSrc] = useState<string | null>(null);
   const [elapsedSec, setElapsedSec] = useState(0);
+  const videoRef = useRef<HTMLVideoElement>(null);
 
   useEffect(() => {
     setMediaFailed(false);
-  }, [portraitSrc, motionVideoSrc]);
+  }, [portraitSrc]);
+
+  useEffect(() => {
+    if (!playThinkingVideo || !motionVideoSrc) {
+      setLoadedVideoSrc(null);
+      return;
+    }
+    const v = videoRef.current;
+    if (v && v.readyState >= 2) {
+      setLoadedVideoSrc(motionVideoSrc);
+    }
+    const syncPlayback = () => {
+      const el = videoRef.current;
+      if (!el) return;
+      const focused =
+        typeof document !== "undefined" &&
+        document.visibilityState === "visible" &&
+        document.documentElement.dataset.appFocused !== "false";
+      if (focused) {
+        void el.play().catch(() => {});
+      } else {
+        el.pause();
+      }
+    };
+    syncPlayback();
+    document.addEventListener("visibilitychange", syncPlayback);
+    window.addEventListener("focus", syncPlayback);
+    window.addEventListener("blur", syncPlayback);
+    return () => {
+      document.removeEventListener("visibilitychange", syncPlayback);
+      window.removeEventListener("focus", syncPlayback);
+      window.removeEventListener("blur", syncPlayback);
+    };
+  }, [motionVideoSrc, playThinkingVideo]);
 
   const headRef = useRef<SVGGElement>(null);
   const earLRef = useRef<SVGGElement>(null);
@@ -208,18 +253,23 @@ export const AssistantThinkingOrb = memo(function AssistantThinkingOrb({
               className="asst-think-media-img"
               onError={() => setMediaFailed(true)}
             />
-            {motionVideoSrc && !motionPaused ? (
+            {playThinkingVideo && motionVideoSrc && videoFailedSrc !== motionVideoSrc ? (
               <video
-                key={motionVideoSrc}
+                ref={videoRef}
                 src={motionVideoSrc}
-                poster={portraitSrc}
-                className="asst-think-media-video"
+                className={`asst-think-media-video${loadedVideoSrc === motionVideoSrc ? " is-ready" : ""}`}
                 autoPlay
                 loop
                 muted
                 playsInline
-                preload="metadata"
+                preload="auto"
                 aria-hidden="true"
+                onLoadedData={() => setLoadedVideoSrc(motionVideoSrc)}
+                onCanPlay={() => setLoadedVideoSrc(motionVideoSrc)}
+                onError={() => {
+                  setVideoFailedSrc(motionVideoSrc);
+                  setLoadedVideoSrc(null);
+                }}
               />
             ) : null}
           </span>

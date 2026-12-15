@@ -17,9 +17,16 @@ public class PocketNativeModule: Module {
 
     Constant("supportsHtmlPreview") { true }
     Constant("supportsNativeChaCha20Poly1305") { true }
+    Constant("supportsNativeAnimatedImage") { true }
     View(PocketHtmlPreview.self) {
       Events("onPreviewError")
       Prop("html") { (view, html: String) in view.render(html) }
+    }
+    View(PocketAnimatedImageView.self) {
+      ViewName("PocketAnimatedImageView")
+      Prop("uri") { (view, uri: String?) in view.setUri(uri) }
+      Prop("paused", false) { (view, paused: Bool) in view.setPaused(paused) }
+      Prop("contentMode", "cover") { (view, mode: String) in view.setContentModeProp(mode) }
     }
 
     Events(

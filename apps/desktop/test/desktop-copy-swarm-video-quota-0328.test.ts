@@ -234,18 +234,18 @@ test("FEAT-COMPANION-VEO-VIDEO-01: Real Veo videos power ALL 8 curated companion
   // Protected test invariant preserved: xiaoyang default option keeps resolveAssistantMotionAsset null
   assert.equal(resolveAssistantMotionAsset("xiaoyang", "happy"), null);
 
-  // Batch 1: Xiaoyang Ink 10 distinct action loops
+  // Slot 1 (xiaoyang): close-up monochrome ink sheep clips only (never jumps to pocket greeting.mp4 or full-body scenes)
   const expectedMoodVideos: ReadonlyArray<[Parameters<typeof resolveCompanionMoodMotionVideo>[1], string]> = [
     ["idle", "motion/xiaoyang-ink/idle.mp4"],
-    ["greeting", "motion/xiaoyang-ink/greeting.mp4"],
+    ["greeting", "motion/xiaoyang-ink/happy.mp4"],
     ["happy", "motion/xiaoyang-ink/happy.mp4"],
     ["listening", "motion/xiaoyang-ink/listening.mp4"],
     ["thinking", "motion/xiaoyang-ink/thinking.mp4"],
-    ["searching", "motion/xiaoyang-ink/searching.mp4"],
-    ["coding", "motion/xiaoyang-ink/coding.mp4"],
-    ["schedule", "motion/xiaoyang-ink/schedule.mp4"],
-    ["alert", "motion/xiaoyang-ink/alert.mp4"],
-    ["sleepy", "motion/xiaoyang-ink/sleepy.mp4"],
+    ["searching", "motion/xiaoyang-ink/thinking.mp4"],
+    ["coding", "motion/xiaoyang-ink/thinking.mp4"],
+    ["schedule", "motion/xiaoyang-ink/listening.mp4"],
+    ["alert", "motion/xiaoyang-ink/thinking.mp4"],
+    ["sleepy", "motion/xiaoyang-ink/idle.mp4"],
   ];
   for (const [mood, expected] of expectedMoodVideos) {
     assert.equal(resolveCompanionMoodMotionVideo("xiaoyang", mood), expected, `mood ${mood} should map to ${expected}`);
@@ -400,9 +400,8 @@ test("BUG-DESKTOP-SIDEBAR-GREEN-BAR-AND-SPINNER-01 (image-5.jpg): zero green ver
   assert.ok(quotaArcOkRule.length > 0);
   assert.doesNotMatch(quotaArcOkRule, /--mint-text/);
 
-  // 3) Working status indicator uses monochrome ink (--v3-working != var(--accent-text)) and disables infinite animations on unfocused sidebar & space rows
-  assert.doesNotMatch(shellCss, /--v3-working:\s*var\(--accent-text\)/, "working indicator must be monochrome ink, not generic blue accent");
-  assert.match(shellCss, /\.v3-sidebar\s+\.v3-row:not\(\.selected\)\s+\.v3-spinner::before[\s\S]*?animation:\s*none;/);
+  // 3) Working status indicator uses Electric Cobalt Blue (--v3-working != var(--accent-text)), animates visible working rows, and pauses space rows & background tabs
+  assert.doesNotMatch(shellCss, /--v3-working:\s*var\(--accent-text\)/, "working indicator must use explicit cobalt token, not var(--accent-text)");
   assert.match(shellCss, /\.v3-sidebar\s+\.v3-space\s+\.v3-spinner::before[\s\S]*?animation:\s*none;/);
   assert.match(shellCss, /\.v3-tab:not\(\.active\)\s+\.v3-spinner::before[\s\S]*?animation:\s*none;/);
 });
@@ -583,7 +582,7 @@ test("FEAT-DESKTOP-NAMING-AND-AVATAR-GRID-POLISH-01: default 小羊 + customizab
   assert.doesNotMatch(chooserSrc, /asst-companion-card-name|asst-companion-card-sub/);
   assert.doesNotMatch(chooserSrc, /阿墨|阿狐/);
   assert.match(chooserSrc, /data-testid="assistant-custom-name-input"/);
-  assert.match(chooserSrc, /给助理起个名字（默认/);
+  assert.match(chooserSrc, /placeholder=\{DEFAULT_ASSISTANT_CUSTOM_NAME\}/);
   assert.match(chooserSrc, /resolveAssistantDisplayName/);
   assert.match(assistantViewSrc, /resolveAssistantDisplayName/);
 

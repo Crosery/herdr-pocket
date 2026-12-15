@@ -1399,9 +1399,9 @@ export class HcAdapter extends EventEmitter {
     return JSON.stringify([...map.entries()].sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0)));
   }
 
-  /** Monotonically advances the in-memory `herdr.seen` watermark right after `hc.label()` succeeds. */
+  /** Monotonically advances the in-memory `herdr.seen` watermark so UI updates immediately without waiting on `hc.list()`. */
   recordSeenWatermark(address: string, turn: number): boolean {
-    if (!Number.isFinite(turn) || turn <= 0) return false;
+    if (!Number.isFinite(turn) || turn < 0) return false;
     const t = this.terminals.get(address);
     if (!t) return false;
     this.ignoredStaleSeen.delete(address);
@@ -1540,14 +1540,17 @@ export class HcAdapter extends EventEmitter {
 
   /**
    * Status as the desktop app shows it: a finished turn the person has already
-   * looked at in the app (`herdr.seen` label >= turn) reads as idle, not done.
+   * looked at in the app (`herdr.seen` label >= effective turn, including 0 when
+   * `turn` is missing or `<= 0`) reads as idle, not done.
    */
   static status(t: HcTerminal): AgentStatus {
     if (!t.status || returnedShell(t)) return "idle";
     const s = normalizeStatus(t.status.state);
     if (s !== "done") return s;
     const seen = parseFiniteSeen(t.labels);
-    return seen !== null && typeof t.turn === "number" && t.turn > 0 && seen >= t.turn ? "idle" : "done";
+    if (seen === null) return "done";
+    const effectiveTurn = typeof t.turn === "number" && Number.isFinite(t.turn) && t.turn > 0 ? t.turn : 0;
+    return seen >= effectiveTurn ? "idle" : "done";
   }
 
   /** Structured prompt kind while `"blocked"` (`permission` / `question` / `auth`). */
@@ -2018,8 +2021,9 @@ export class HcAdapter extends EventEmitter {
 
   /** Sets labels on a terminal; herdr keeps what every client shares (seen, pin) there. */
   async label(address: string, labels: Record<string, string>): Promise<void> {
+    const LABEL_ONESHOT_TIMEOUT_MS = 2_500;
     try {
-      const r = await this.oneShot("terminal.label", { terminal: address, labels }, 8_000);
+      const r = await this.oneShot("terminal.label", { terminal: address, labels }, LABEL_ONESHOT_TIMEOUT_MS);
       if (r && !r.error) return;
     } catch {
       // Fall through to CLI fallback.

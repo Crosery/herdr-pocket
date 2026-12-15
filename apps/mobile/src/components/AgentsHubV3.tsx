@@ -181,8 +181,22 @@ export function AgentsHubV3() {
   const renderTaskRow = (agent: Agent, idx: number, showSpaceName: boolean) => {
     const online = isOnline(agent);
     const statusKey = resolveMobileAgentStatusKey(agent, online);
-    const statusStyle = resolveMobileAgentStatusStyle(statusKey, p);
-    const statusText = online ? agentStatusLabel(agent) : "离线";
+    const baseStyle = resolveMobileAgentStatusStyle(statusKey, p);
+    const rawStatusText = online ? agentStatusLabel(agent) : "离线";
+    const statusText = statusKey === "working" && rawStatusText === "工作中" ? "运行中" : rawStatusText;
+    const isWorkingStatus = statusKey === "working";
+    const isDoneStatus = statusKey === "done";
+    const workingCobalt = p.dark ? "#60A5FA" : "#2563EB";
+    const workingBg = p.dark ? "rgba(96, 165, 250, 0.16)" : "rgba(37, 99, 235, 0.10)";
+    const workingBorder = p.dark ? "rgba(96, 165, 250, 0.30)" : "rgba(37, 99, 235, 0.24)";
+    const doneEmerald = p.dark ? "#34D399" : "#16A34A";
+    const doneBg = p.dark ? "rgba(52, 211, 153, 0.14)" : "rgba(22, 163, 74, 0.10)";
+    const doneBorder = p.dark ? "rgba(52, 211, 153, 0.30)" : "rgba(22, 163, 74, 0.24)";
+    const statusStyle = isWorkingStatus
+      ? { ...baseStyle, dot: workingCobalt, fg: workingCobalt, bg: workingBg, border: workingBorder }
+      : isDoneStatus
+        ? { ...baseStyle, dot: doneEmerald, fg: doneEmerald, bg: doneBg, border: doneBorder }
+        : baseStyle;
     const originParts = [
       !hostFilter && hosts.length > 1 ? devices[agent.deviceId]?.name : null,
       showSpaceName ? agentSpace(agent) : null,
@@ -216,19 +230,39 @@ export function AgentsHubV3() {
       >
         <View style={{ position: "relative", flexShrink: 0 }}>
           <HarnessAvatar harness={agent.harness} isShell={agent.isShell} size={34} />
-          <View
-            style={{
-              position: "absolute",
-              right: -2,
-              bottom: -2,
-              width: 11,
-              height: 11,
-              borderRadius: 6,
-              backgroundColor: statusStyle.dot,
-              borderWidth: 2,
-              borderColor: p.surface,
-            }}
-          />
+          {isDoneStatus ? (
+            <View
+              style={{
+                position: "absolute",
+                right: -3,
+                bottom: -3,
+                width: 14,
+                height: 14,
+                borderRadius: 7,
+                backgroundColor: statusStyle.dot,
+                borderWidth: 1.5,
+                borderColor: p.surface,
+                alignItems: "center",
+                justifyContent: "center",
+              }}
+            >
+              <MaterialCommunityIcons name="check" size={9} color="#FFFFFF" />
+            </View>
+          ) : (
+            <View
+              style={{
+                position: "absolute",
+                right: -2,
+                bottom: -2,
+                width: 11,
+                height: 11,
+                borderRadius: 6,
+                backgroundColor: statusStyle.dot,
+                borderWidth: 2,
+                borderColor: p.surface,
+              }}
+            />
+          )}
         </View>
         <View style={{ flex: 1, minWidth: 0, gap: 5, overflow: "hidden" }}>
           {/* Row 1: crisp agent title + compact relative timestamp */}
@@ -259,7 +293,22 @@ export function AgentsHubV3() {
                   borderColor: statusStyle.border,
                 }}
               >
-                <View style={{ width: 5, height: 5, borderRadius: 3, backgroundColor: statusStyle.dot }} />
+                {isDoneStatus ? (
+                  <View
+                    style={{
+                      width: 12,
+                      height: 12,
+                      borderRadius: 6,
+                      backgroundColor: statusStyle.dot,
+                      alignItems: "center",
+                      justifyContent: "center",
+                    }}
+                  >
+                    <MaterialCommunityIcons name="check" size={8.5} color="#FFFFFF" />
+                  </View>
+                ) : (
+                  <View style={{ width: 5, height: 5, borderRadius: 3, backgroundColor: statusStyle.dot }} />
+                )}
                 <Text numberOfLines={1} style={{ fontSize: 11, fontFamily: fonts.bodySemi, color: statusStyle.fg }}>
                   {statusText}
                 </Text>

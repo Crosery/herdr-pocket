@@ -17,6 +17,7 @@ import {
   isValidCalendarDateKey,
   noticeIdentity,
   type Agent,
+  type AgentQuotaBar,
   type AgentStatus,
   type AssistantAction,
   type AssistantConfirm,
@@ -25,6 +26,9 @@ import {
   type AssistantSettings,
   type AssistantState,
   type AssistantWebhookTool,
+  type HostMetrics,
+  type HostQuotasResult,
+  type HostSubscriptionAccount,
   type LogEntry,
   type ConvEvent,
   type Device,
@@ -271,6 +275,8 @@ const READ_ONLY_TOOLS = new Set([
   "list_sessions",
   "read_session",
   "usage",
+  "quotas",
+  "alerts",
   "costs",
   "read_logs",
   "list_reminders",
@@ -299,6 +305,22 @@ const ASSISTANT_READ_FILE_MAX_BYTES = 32_768;
 const ASSISTANT_LIST_FILES_MAX_ENTRIES = 120;
 /** Max tasks accepted in one atomic `batch_create_calendar_tasks` call. */
 const MAX_BATCH_CALENDAR_TASKS = 60;
+/** Remaining-quota alert thresholds (0..100%). */
+const QUOTA_LOW_REMAINING_PCT = 20;
+const QUOTA_CRITICAL_REMAINING_PCT = 5;
+/** Unified `alerts` tool lookback windows, limits, RPC timeouts, and host health thresholds. */
+const ALERT_LOG_LOOKBACK_MS = 30 * 60_000;
+const ALERT_LOG_LIMIT = 8;
+const ALERT_NOTICE_LOOKBACK_MS = 30 * 60_000;
+const ALERT_RECENT_NOTICE_LIMIT = 6;
+const ALERT_CALENDAR_LOOKAHEAD_MS = 2 * 60 * 60_000;
+const HOST_QUOTAS_TIMEOUT_MS = 12_000;
+const HOST_METRICS_TIMEOUT_MS = 6_000;
+const ALERT_METRIC_CPU_HIGH_PCT = 90;
+const ALERT_METRIC_MEM_HIGH_PCT = 90;
+const ALERT_METRIC_DISK_HIGH_PCT = 90;
+const ALERT_METRIC_BATTERY_LOW_PCT = 15;
+const QUOTA_NOTE_ALERT_RE = /(?:429|rate[ _-]?limit|exhausted|expired|unauthoriz|forbidden|限流|耗尽|过期|失效|认证失败|异常)/i;
 
 /** Detects when the model promised to check agents ("我先去看看 / 读一遍") without actually calling any tool. */
 export function promisesLookWithoutTools(text: string): boolean {
@@ -1473,7 +1495,19 @@ export class Assistant {
           lines.push(`${this.deviceName(id)}（${since} 以来）：共 $${value.total.costUsd.toFixed(2)}，${value.total.sessions} 个会话，${value.total.prompts} 次提问，输出 ${tokens(value.total.output)} tokens`);
           for (const r of (value.rows ?? []).slice(0, 10)) lines.push(`  ${clip(groupBy === "cwd" ? r.label.split("/").filter(Boolean).slice(-2).join("/") : r.label, 40)} | $${r.costUsd.toFixed(2)} | ${r.sessions} 个会话 | 输出 ${tokens(r.output)}`);
         }
+        lines.push("（以上是历史 token 与费用汇总；如需查看各订阅的实时剩余百分比与重置时间，请调用 quotas 工具；如需查看所有告警与提醒，请调用 alerts 工具。）");
         return { out: [...lines, ...failed.map((f) => `没查成：${f}`)].join("\n"), step: "看了花费" };
+      }
+      case "quotas": {
+        const forceRefresh = input.force_refresh === true;
+        const { got, failed } = await this.onHosts(input.device, (id) =>
+          this.ask(id, "host.quotas", { forceRefresh }, HOST_QUOTAS_TIMEOUT_MS),
+        );
+        return { out: this.formatQuotasReport(got, failed), step: "查了订阅额度" };
+      }
+      case "alerts": {
+        const out = await this.collectAlertsReport(input);
+        return { out, step: "查了告警提醒" };
       }
       case "resume_session": {
         const session = typeof input.session === "string" ? input.session.trim() : "";
@@ -2797,9 +2831,453 @@ export class Assistant {
       ...section("等我的：", g.blocked, 6, (a) => `等了 ${forMs(a)}`),
       ...section("在跑的：", g.working, 6, (a) => `跑了 ${forMs(a)}`),
       ...section("跑完还没看的：", g.done, 4, (a) => `${forMs(a)}前停的`),
+      ...this.alertBoardLines(t, hosts),
       ...this.calendarBoardLines(t),
       "空闲的没有列出，要看用 list_agents。",
     ].join("\n");
+  }
+
+  private alertBoardLines(now: number, hosts: readonly Device[]): string[] {
+    const activeReminders = this.reminders.length;
+    const pendingActions = this.items.filter(
+      (x) => x.action?.state === "pending" && now - x.action.createdAt <= ACTION_TTL_MS,
+    ).length;
+    const offlineHosts = hosts.filter((d) => !d.online).length;
+    const recentAlerts = this.items.filter(
+      (x) =>
+        x.role === "notice" &&
+        now - x.ts <= ALERT_NOTICE_LOOKBACK_MS &&
+        (x.notice?.kind === "blocked" ||
+          x.notice?.kind === "reminder" ||
+          x.notice?.verdict === "failed" ||
+          x.notice?.verdict === "decide" ||
+          x.notice?.verdict === "paused"),
+    ).length;
+    const parts: string[] = [];
+    if (activeReminders) parts.push(`待触发提醒 ${activeReminders} 条`);
+    if (pendingActions) parts.push(`待确认操作 ${pendingActions} 项`);
+    if (offlineHosts) parts.push(`离线电脑 ${offlineHosts} 台`);
+    if (recentAlerts) parts.push(`近 30 分钟告警通知 ${recentAlerts} 条`);
+    if (!parts.length) return [];
+    return [`告警与提醒：${parts.join("、")}（要查含订阅额度预警与系统日志的完整告警状态，用 alerts）`];
+  }
+
+  /** Aggregates and deduplicates live `host.quotas` responses across one or more hosts. */
+  private aggregateHostQuotas(got: ReadonlyArray<{ id: string; value: HostQuotasResult }>): {
+    groups: Array<{
+      provider: string;
+      source: string;
+      account?: string;
+      plan?: string;
+      status?: HostSubscriptionAccount["status"];
+      statusNote?: string;
+      balanceText?: string;
+      stale: boolean;
+      hosts: Set<string>;
+      bars: Array<{ bar: AgentQuotaBar; hosts: Set<string>; updatedAt: number }>;
+    }>;
+    allSources: string[];
+  } {
+    const norm = (s: string | undefined) => (s ?? "").trim().toLowerCase();
+    const groups = new Map<
+      string,
+      {
+        provider: string;
+        source: string;
+        account?: string;
+        plan?: string;
+        status?: HostSubscriptionAccount["status"];
+        statusNote?: string;
+        balanceText?: string;
+        stale: boolean;
+        updatedAt: number;
+        hosts: Set<string>;
+        barMap: Map<string, { bar: AgentQuotaBar; hosts: Set<string>; updatedAt: number }>;
+      }
+    >();
+    const allSources = new Set<string>();
+
+    const ensureGroup = (
+      provider: string,
+      source: string,
+      account: string | undefined,
+      hostName: string,
+      updatedAt: number,
+    ) => {
+      const cleanAccount = account?.trim() || undefined;
+      const key = cleanAccount
+        ? `${norm(provider)}|${norm(source)}|${norm(cleanAccount)}`
+        : `${norm(provider)}|${norm(source)}|anon`;
+      let g = groups.get(key);
+      if (!g) {
+        g = {
+          provider: provider.trim() || source || "未知订阅",
+          source: source.trim(),
+          account: cleanAccount,
+          stale: false,
+          updatedAt,
+          hosts: new Set([hostName]),
+          barMap: new Map(),
+        };
+        groups.set(key, g);
+      } else {
+        g.hosts.add(hostName);
+        if (updatedAt > g.updatedAt) g.updatedAt = updatedAt;
+      }
+      return g;
+    };
+
+    for (const { id, value } of got) {
+      const hostName = this.deviceName(id);
+      const updatedAt = typeof value.updatedAt === "number" && Number.isFinite(value.updatedAt) ? value.updatedAt : 0;
+      for (const s of value.sources ?? []) if (s) allSources.add(s);
+
+      for (const acc of value.accounts ?? []) {
+        const g = ensureGroup(acc.provider, acc.source, acc.account, acc.hostName || hostName, updatedAt);
+        const preferIncoming = !g.status || (!acc.stale && g.stale) || updatedAt >= g.updatedAt;
+        if (acc.plan && (!g.plan || preferIncoming)) g.plan = acc.plan;
+        if (acc.balanceText && (!g.balanceText || preferIncoming)) g.balanceText = acc.balanceText;
+        if (preferIncoming) {
+          g.status = acc.status;
+          g.statusNote = acc.statusNote;
+          g.stale = Boolean(acc.stale);
+        }
+      }
+
+      for (const bar of value.quotas ?? []) {
+        const barHost = bar.hostName || hostName;
+        const g = ensureGroup(bar.provider, bar.source ?? "", bar.account, barHost, updatedAt);
+        const usedRounded = clampPct(bar.usedPct);
+        const baseBarKey = `${norm(bar.label)}|${bar.windowMinutes ?? ""}`;
+        // Shared named accounts deduplicate by window; unnamed entries only merge when readings match identically.
+        const barKey = g.account
+          ? baseBarKey
+          : `${baseBarKey}|${usedRounded}|${bar.resetAt ?? ""}`;
+        const existing = g.barMap.get(barKey);
+        if (!existing) {
+          g.barMap.set(barKey, { bar, hosts: new Set([barHost]), updatedAt });
+        } else {
+          existing.hosts.add(barHost);
+          const incomingBetter = (!bar.stale && existing.bar.stale) || (Boolean(bar.stale) === Boolean(existing.bar.stale) && updatedAt > existing.updatedAt);
+          if (incomingBetter) {
+            existing.bar = bar;
+            existing.updatedAt = updatedAt;
+          }
+        }
+      }
+    }
+
+    return {
+      groups: [...groups.values()].map((g) => ({
+        provider: g.provider,
+        source: g.source,
+        account: g.account,
+        plan: g.plan,
+        status: g.status,
+        statusNote: g.statusNote,
+        balanceText: g.balanceText,
+        stale: g.stale,
+        hosts: g.hosts,
+        bars: [...g.barMap.values()],
+      })),
+      allSources: [...allSources],
+    };
+  }
+
+  private formatQuotasReport(
+    got: ReadonlyArray<{ id: string; value: HostQuotasResult }>,
+    failed: readonly string[],
+  ): string {
+    const now = this.now();
+    const { groups, allSources } = this.aggregateHostQuotas(got);
+    const lines: string[] = [];
+
+    if (!groups.length) {
+      lines.push(
+        `当前在线电脑未检出已登录的订阅额度来源${allSources.length ? `（已检查：${allSources.join("、")}）` : ""}。`,
+      );
+    } else {
+      lines.push(`实时订阅额度（共 ${groups.length} 个订阅来源，按剩余额度与重置时间整理）：`);
+      for (const g of groups) {
+        const hostLabel = [...g.hosts].join("、");
+        const statusTag = formatAccountStatusTag(g.status, g.statusNote, g.stale);
+        const header = [
+          g.provider,
+          g.plan ? `(${g.plan})` : "",
+          g.account ? `· ${g.account}` : "",
+          g.balanceText ? `· 余额 ${g.balanceText}` : "",
+          `[${hostLabel}]`,
+          statusTag,
+        ]
+          .filter(Boolean)
+          .join(" ");
+        lines.push(`- ${header}`);
+        if (!g.bars.length) {
+          if (!statusTag) lines.push("  - 暂无窗口额度明细");
+          continue;
+        }
+        for (const { bar, hosts } of g.bars) {
+          const used = clampPct(bar.usedPct);
+          const remaining = 100 - used;
+          const label = formatQuotaWindowLabel(bar.label, bar.windowMinutes);
+          const resetStr = formatResetAt(bar.resetAt, now);
+          const alertTag = formatQuotaAlertTag(remaining);
+          const hostNote = hosts.size > 0 && hosts.size < g.hosts.size ? `（${[...hosts].join("、")}）` : "";
+          const staleTag = bar.stale ? " [缓存旧值]" : "";
+          const noteStr = bar.note ? `（${clip(oneLine(bar.note), 80)}）` : "";
+          lines.push(
+            `  - ${label}${hostNote}：剩余 ${remaining}%（已用 ${used}%）${resetStr ? ` | 重置 ${resetStr}` : ""}${alertTag ? ` ${alertTag}` : ""}${staleTag}${noteStr}`,
+          );
+        }
+      }
+    }
+
+    for (const f of failed) lines.push(`未查成：${f}`);
+    return lines.join("\n");
+  }
+
+  private async collectAlertsReport(input: Record<string, unknown>): Promise<string> {
+    const now = this.now();
+    const includeQuotas = input.include_quotas !== false;
+    const includeMetrics = input.include_metrics === true;
+    const targetDeviceId =
+      typeof input.device === "string" && input.device.trim() ? this.resolveDevice(input.device) : undefined;
+
+    const allHosts = this.host.devices().filter((d) => d.kind === "host" && (!targetDeviceId || d.id === targetDeviceId));
+    const onlineHosts = allHosts.filter((d) => d.online);
+    const offlineHosts = allHosts.filter((d) => !d.online);
+
+    const sections: string[] = [];
+    const checkNotes: string[] = [];
+    let totalAlerts = 0;
+
+    // 1. Blocked / errored agents
+    const handles = this.handles();
+    const agentIssues = this.host
+      .agents()
+      .filter((a) => !a.isShell && (!targetDeviceId || a.deviceId === targetDeviceId) && (a.status === "blocked" || a.errored === true))
+      .sort((a, b) => (b.statusSince ?? 0) - (a.statusSince ?? 0));
+    if (agentIssues.length) {
+      totalAlerts += agentIssues.length;
+      const lines = [`[待确认 / 异常 Agent（${agentIssues.length}）]`];
+      for (const a of agentIssues.slice(0, 12)) {
+        const handle = handles.get(a.key) ?? titleOf(a);
+        const title = titleOf(a);
+        const label = title !== handle ? `${handle}（${title}）` : handle;
+        const kindLabel = a.errored
+          ? "报错异常"
+          : a.statusKind === "permission"
+            ? "等权限确认"
+            : a.statusKind === "auth"
+              ? "等登录认证"
+              : a.statusKind === "question"
+                ? "等回答问题"
+                : "待确认";
+        const where = [this.deviceName(a.deviceId), spaceOf(a)].filter(Boolean).join(" / ");
+        const dur = a.statusSince ? `已持续 ${ago(now - a.statusSince)}` : "";
+        const note = a.statusNote ? clip(oneLine(a.statusNote), 100) : this.reasonOf(a, handle, 80);
+        lines.push(`- ${label} | ${kindLabel} | ${where}${dur ? ` | ${dur}` : ""}${note ? ` | ${note}` : ""}`);
+      }
+      sections.push(lines.join("\n"));
+    }
+
+    // 2. Subscription quota alerts (non-blocking SWR across online hosts)
+    if (includeQuotas) {
+      if (!onlineHosts.length) {
+        checkNotes.push("当前无在线电脑，跳过实时订阅额度告警检查");
+      } else {
+        const quotaGot: Array<{ id: string; value: HostQuotasResult }> = [];
+        await Promise.all(
+          onlineHosts.map(async (d) => {
+            try {
+              const value = await this.ask(d.id, "host.quotas", { forceRefresh: false }, HOST_QUOTAS_TIMEOUT_MS);
+              quotaGot.push({ id: d.id, value });
+            } catch (e) {
+              checkNotes.push(`${d.name} 订阅额度未查成：${(e as Error).message}`);
+            }
+          }),
+        );
+        const { groups } = this.aggregateHostQuotas(quotaGot);
+        const quotaAlerts: string[] = [];
+        for (const g of groups) {
+          const hostLabel = [...g.hosts].join("、");
+          const who = `${g.provider}${g.plan ? ` (${g.plan})` : ""}${g.account ? ` · ${g.account}` : ""} [${hostLabel}]`;
+          if (g.status === "expired" || g.status === "error") {
+            const label = g.status === "expired" ? "认证过期" : "额度查询异常";
+            quotaAlerts.push(`- ${who}：${label}${g.statusNote ? `（${clip(oneLine(g.statusNote), 80)}）` : ""}`);
+          }
+          for (const { bar } of g.bars) {
+            const used = clampPct(bar.usedPct);
+            const remaining = 100 - used;
+            const noteAlert = Boolean(bar.note && QUOTA_NOTE_ALERT_RE.test(bar.note));
+            if (remaining <= QUOTA_LOW_REMAINING_PCT || noteAlert) {
+              const sev =
+                remaining === 0
+                  ? "已耗尽/紧急告警"
+                  : remaining <= QUOTA_CRITICAL_REMAINING_PCT
+                    ? "极低/紧急告警"
+                    : remaining <= QUOTA_LOW_REMAINING_PCT
+                      ? "偏低告警"
+                      : "状态告警";
+              const label = formatQuotaWindowLabel(bar.label, bar.windowMinutes);
+              const resetStr = formatResetAt(bar.resetAt, now);
+              quotaAlerts.push(
+                `- ${who} · ${label}：剩余 ${remaining}%（已用 ${used}%）[${sev}]${resetStr ? ` | 重置 ${resetStr}` : ""}${bar.note ? `（${clip(oneLine(bar.note), 80)}）` : ""}`,
+              );
+            }
+          }
+        }
+        if (quotaAlerts.length) {
+          totalAlerts += quotaAlerts.length;
+          sections.push(`[订阅额度告警（${quotaAlerts.length}）]\n${quotaAlerts.join("\n")}`);
+        }
+      }
+    }
+
+    // 3. Reminders, pending actions, imminent auto-wake calendar tasks, and recent alert notices
+    const reminderLines: string[] = [];
+    for (const r of this.reminders) {
+      if (targetDeviceId && r.agent) {
+        const a = this.agentByKey(r.agent);
+        if (a && a.deviceId !== targetDeviceId) continue;
+      }
+      const when = r.dueAt
+        ? `${fmtTime(r.dueAt)}${r.dueAt <= now ? "（已到点）" : ""}`
+        : `盯着 ${this.handleByKey(r.agent)}（${r.until === "blocked" ? "卡住等人时" : "停下时"}）`;
+      reminderLines.push(`- [定时提醒] ${r.text} | ${when} (${r.id})`);
+    }
+    const pendingActs = this.items.filter(
+      (x) =>
+        x.action?.state === "pending" &&
+        now - x.action.createdAt <= ACTION_TTL_MS &&
+        (!targetDeviceId || !x.action.device || x.action.device === targetDeviceId),
+    );
+    for (const it of pendingActs) {
+      const act = it.action!;
+      reminderLines.push(`- [待确认操作] ${act.summary} | 已等 ${ago(now - act.createdAt)} (${act.id})`);
+    }
+    if (this.workspace) {
+      const dueOrSoonTasks = this.workspace
+        .listTasks()
+        .map((e) => e.task)
+        .filter((t) => {
+          if (!t.triggerAssistant || t.status === "done") return false;
+          const dueAt = resolveScheduledTaskDueAt(t);
+          if (dueAt === null || (t.lastTriggeredAt ?? 0) >= dueAt) return false;
+          return dueAt <= now + ALERT_CALENDAR_LOOKAHEAD_MS;
+        })
+        .sort((a, b) => (resolveScheduledTaskDueAt(a) ?? 0) - (resolveScheduledTaskDueAt(b) ?? 0))
+        .slice(0, 6);
+      for (const t of dueOrSoonTasks) {
+        const dueAt = resolveScheduledTaskDueAt(t)!;
+        reminderLines.push(
+          `- [日历定时唤醒] ${t.title} | ${fmtTime(dueAt)}${dueAt <= now ? "（已到点待执行）" : ""} (${t.priority.toUpperCase()})`,
+        );
+      }
+    }
+    const recentNotices = this.store
+      .noticesSince<Notice>(now - ALERT_NOTICE_LOOKBACK_MS, ALERT_RECENT_NOTICE_LIMIT * 2)
+      .filter((n) => {
+        if (targetDeviceId && n.agent) {
+          const a = this.agentByKey(n.agent);
+          if (a && a.deviceId !== targetDeviceId) return false;
+        }
+        return (
+          n.kind === "blocked" ||
+          n.kind === "reminder" ||
+          n.verdict === "failed" ||
+          n.verdict === "decide" ||
+          n.verdict === "paused"
+        );
+      })
+      .slice(-ALERT_RECENT_NOTICE_LIMIT);
+    for (const n of recentNotices) {
+      reminderLines.push(`- [近期告警通知 ${fmtClock(n.ts)}] ${n.title}：${clip(oneLine(n.body), 120)}`);
+    }
+    if (reminderLines.length) {
+      totalAlerts += reminderLines.length;
+      sections.push(`[提醒、待确认与近期通知（${reminderLines.length}）]\n${reminderLines.join("\n")}`);
+    }
+
+    // 4. Offline devices & recent warn/error system logs
+    const infraLines: string[] = [];
+    for (const d of offlineHosts) {
+      infraLines.push(`- [离线设备] ${d.name}（已离线 ${ago(now - d.lastSeenAt)}）`);
+    }
+    const recentLogs =
+      this.host.logs?.({
+        since: now - ALERT_LOG_LOOKBACK_MS,
+        levels: ["warn", "error"],
+        device: targetDeviceId,
+        limit: ALERT_LOG_LIMIT,
+      }) ?? [];
+    for (const r of recentLogs) {
+      infraLines.push(
+        `- [${r.level.toUpperCase()} 日志 ${fmtClock(r.ts)}] ${r.source}${r.deviceName ? `/${r.deviceName}` : ""} ${r.kind}：${clip(oneLine(r.msg), 160)}`,
+      );
+    }
+    if (infraLines.length) {
+      totalAlerts += infraLines.length;
+      sections.push(`[离线设备与近期系统告警日志（${infraLines.length}）]\n${infraLines.join("\n")}`);
+    }
+
+    // 5. Optional host resource health alerts (CPU / RAM / disk / battery / thermal)
+    if (includeMetrics && onlineHosts.length) {
+      const metricAlerts: string[] = [];
+      await Promise.all(
+        onlineHosts.map(async (d) => {
+          try {
+            const m: HostMetrics = await this.ask(d.id, "host.metrics", {}, HOST_METRICS_TIMEOUT_MS);
+            const cpuPct = typeof m.cpu?.usagePct === "number" && Number.isFinite(m.cpu.usagePct) ? Math.round(m.cpu.usagePct) : undefined;
+            if (cpuPct !== undefined && cpuPct >= ALERT_METRIC_CPU_HIGH_PCT) {
+              metricAlerts.push(`- ${d.name}：CPU 占用偏高（${cpuPct}%）`);
+            }
+            const memTotal = m.memory?.totalBytes ?? 0;
+            const memUsed = m.memory?.usedBytes ?? 0;
+            if (memTotal > 0) {
+              const memPct = Math.round((memUsed / memTotal) * 100);
+              if (memPct >= ALERT_METRIC_MEM_HIGH_PCT) {
+                metricAlerts.push(`- ${d.name}：内存占用偏高（${memPct}%）`);
+              }
+            }
+            for (const disk of m.disks ?? []) {
+              if (disk.usagePct >= ALERT_METRIC_DISK_HIGH_PCT) {
+                metricAlerts.push(`- ${d.name}：磁盘 ${disk.mount} 占用偏高（${Math.round(disk.usagePct)}%）`);
+              }
+            }
+            if (typeof m.batteryPct === "number" && Number.isFinite(m.batteryPct) && m.batteryPct <= ALERT_METRIC_BATTERY_LOW_PCT) {
+              metricAlerts.push(`- ${d.name}：电量偏低（${Math.round(m.batteryPct)}%）`);
+            }
+            if (m.thermalState === "serious" || m.thermalState === "critical") {
+              metricAlerts.push(`- ${d.name}：温度告警（${m.thermalState}）`);
+            }
+          } catch (e) {
+            checkNotes.push(`${d.name} 主机资源未查成：${(e as Error).message}`);
+          }
+        }),
+      );
+      if (metricAlerts.length) {
+        totalAlerts += metricAlerts.length;
+        sections.push(`[主机资源健康告警（${metricAlerts.length}）]\n${metricAlerts.join("\n")}`);
+      }
+    }
+
+    if (totalAlerts === 0) {
+      const checked = [
+        "agent 状态",
+        ...(includeQuotas ? ["订阅额度"] : []),
+        "定时提醒与待确认操作",
+        "设备在线状态",
+        "近 30 分钟 warn/error 日志",
+        ...(includeMetrics ? ["主机资源健康"] : []),
+      ].join("、");
+      const tailNote = checkNotes.length ? `\n补充说明：${checkNotes.join("；")}` : "";
+      return `当前无告警（已检查：${checked}，均正常）。${tailNote}`;
+    }
+
+    const out = [`当前共 ${totalAlerts} 项告警/提醒需要注意：`, ...sections];
+    if (checkNotes.length) out.push(`补充说明：${checkNotes.join("；")}`);
+    return out.join("\n\n");
   }
 
   private calendarBoardLines(now: number): string[] {
@@ -3031,13 +3509,38 @@ const TOOLS: ToolDef[] = [
   },
   {
     name: "usage",
-    description: "一段时间里的 token 和花费汇总（包括已经关掉的会话）。问“今天花了多少”“这周哪个程序最费钱”时用；问现在开着的各个 agent、各个空间花了多少用 `costs`。",
+    description: "一段时间里的 token 和花费汇总（包括已经关掉的会话）。问“今天花了多少”“这周哪个程序最费钱”时用；问“还剩多少订阅额度”“重置时间”用 `quotas`（问“用量和额度”时可并行调用 `usage` 和 `quotas`）；问现在开着的各个 agent、各个空间花了多少用 `costs`。",
     input_schema: {
       type: "object",
       properties: {
         device: { type: "string", description: "只看某台电脑；不填看所有在线的电脑" },
         since: { type: "string", description: "从什么时候算起：1d、7d、30d，或日期 2026-11-01。默认 1d" },
         group_by: { type: "string", enum: ["harness", "model", "cwd", "day", "session"], description: "默认 harness（按程序）" },
+      },
+    },
+  },
+  {
+    name: "quotas",
+    description:
+      "查询各在线电脑上已登录的订阅/账号实时剩余额度（Claude、Codex、Antigravity、Gemini 等的 5 小时窗口、周窗口、模型子窗口剩余百分比、已用百分比、重置时间、套餐/账号与低额度告警）。问“订阅还剩多少额度”“目前我的用量和额度”“哪个模型快限流了”时直接调用，绝不要说查不到。",
+    input_schema: {
+      type: "object",
+      properties: {
+        device: { type: "string", description: "只查某台电脑（名字或 id）；不填查所有在线电脑" },
+        force_refresh: { type: "boolean", description: "true 时强制向各订阅上游拉取最新额度；默认 false 读宿主机的实时缓存" },
+      },
+    },
+  },
+  {
+    name: "alerts",
+    description:
+      "统一查询所有实时的告警与提醒状态（把告警提醒作为一等状态与来源）：汇总待确认/报错 agent、订阅额度偏低或耗尽告警、未触发定时提醒与待确认操作、近期主动告警通知、离线电脑、近 30 分钟 warn/error 系统日志，以及可选的主机 CPU/内存/磁盘/电量健康告警。问“有什么告警”“现在有什么提醒或异常”“巡检一下风险”时直接调用。",
+    input_schema: {
+      type: "object",
+      properties: {
+        device: { type: "string", description: "只看某台电脑（名字或 id）；不填汇总全部设备" },
+        include_quotas: { type: "boolean", description: "是否汇总订阅额度偏低/耗尽/过期告警，默认 true" },
+        include_metrics: { type: "boolean", description: "是否顺带检查主机 CPU/内存/磁盘/电量资源告警，默认 false" },
       },
     },
   },
@@ -3578,6 +4081,57 @@ function tokens(n: number): string {
 
 function fmtTime(t: number): string {
   return new Date(t).toLocaleString("zh-CN", { timeZone: timeZone(), hour12: false, month: "numeric", day: "numeric", hour: "2-digit", minute: "2-digit" });
+}
+
+function clampPct(raw: number): number {
+  if (!Number.isFinite(raw)) return 0;
+  return Math.max(0, Math.min(100, Math.round(raw)));
+}
+
+function formatQuotaWindowLabel(label: string, windowMinutes?: number): string {
+  const clean = label.trim() || "额度窗口";
+  if (!windowMinutes || !Number.isFinite(windowMinutes) || windowMinutes <= 0) return clean;
+  if (/(?:5h|5\s*小时|7d|7\s*天|周|week|hour|day|分钟|min)/i.test(clean)) return clean;
+  if (windowMinutes % 1440 === 0) return `${clean} (${windowMinutes / 1440}d)`;
+  if (windowMinutes % 60 === 0) return `${clean} (${windowMinutes / 60}h)`;
+  return `${clean} (${windowMinutes}m)`;
+}
+
+function formatQuotaAlertTag(remainingPct: number): string {
+  if (remainingPct === 0) return "[已耗尽/紧急告警]";
+  if (remainingPct <= QUOTA_CRITICAL_REMAINING_PCT) return "[极低/紧急告警]";
+  if (remainingPct <= QUOTA_LOW_REMAINING_PCT) return "[偏低告警]";
+  return "";
+}
+
+function formatAccountStatusTag(
+  status: HostSubscriptionAccount["status"] | undefined,
+  statusNote: string | undefined,
+  stale: boolean,
+): string {
+  const note = statusNote ? `：${clip(oneLine(statusNote), 80)}` : "";
+  if (status === "expired") return `[认证过期告警${note}]`;
+  if (status === "error") return `[查询异常告警${note}]`;
+  if (status === "needs_cli_upgrade") return `[需升级 CLI${note}]`;
+  if (status === "no_quota_api") return `[无剩余额度接口${note}]`;
+  return stale ? "[缓存旧值]" : "";
+}
+
+function formatResetAt(resetAt: number | undefined, now: number): string {
+  if (typeof resetAt !== "number" || !Number.isFinite(resetAt) || resetAt <= 0) return "";
+  const clock = fmtTime(resetAt);
+  const diffMs = resetAt - now;
+  if (diffMs <= 0) return clock;
+  const totalMin = Math.max(1, Math.round(diffMs / 60_000));
+  if (totalMin < 60) return `${clock}（约 ${totalMin} 分钟后）`;
+  const totalHours = Math.floor(totalMin / 60);
+  const remMin = totalMin % 60;
+  if (totalHours < 24) {
+    return `${clock}（约 ${totalHours} 小时${remMin ? ` ${remMin} 分钟` : ""}后）`;
+  }
+  const days = Math.floor(totalHours / 24);
+  const remHours = totalHours % 24;
+  return `${clock}（约 ${days} 天${remHours ? ` ${remHours} 小时` : ""}后）`;
 }
 
 function newId(prefix: string): string {

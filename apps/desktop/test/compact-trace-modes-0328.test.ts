@@ -139,14 +139,15 @@ function buildImage52SampleRow(running = true): ActivityGroupRow {
 }
 
 describe("Multi-Mode Execution Trace Viewport (DeepSeek Harness + T3 Code + Detailed)", () => {
-  test("persisted trace mode store defaults to deepseek and switches cleanly across all 3 modes", () => {
+  test("persisted trace mode store defaults to detailed (original ChatUI) and switches cleanly across all 3 modes", () => {
     resetCompactTraceStyleForTest();
-    assert.equal(DEFAULT_COMPACT_TRACE_STYLE, "deepseek");
-    assert.equal(getCompactTraceStyle(), "deepseek");
+    assert.equal(DEFAULT_COMPACT_TRACE_STYLE, "detailed");
+    assert.equal(getCompactTraceStyle(), "detailed");
     assert.equal(COMPACT_TRACE_STYLE_OPTIONS.length, 3);
     assert.equal(normalizeCompactTraceStyle("t3"), "t3");
+    assert.equal(normalizeCompactTraceStyle("deepseek"), "deepseek");
     assert.equal(normalizeCompactTraceStyle("detailed"), "detailed");
-    assert.equal(normalizeCompactTraceStyle("unknown-mode"), "deepseek");
+    assert.equal(normalizeCompactTraceStyle("unknown-mode"), "detailed");
 
     let notifyCount = 0;
     const unsub = subscribeCompactTraceStyle(() => {
@@ -155,9 +156,10 @@ describe("Multi-Mode Execution Trace Viewport (DeepSeek Harness + T3 Code + Deta
     setCompactTraceStyle("t3");
     assert.equal(getCompactTraceStyle(), "t3");
     setCompactTraceStyle("t3"); // no-op when unchanged
+    setCompactTraceStyle("deepseek");
+    assert.equal(getCompactTraceStyle(), "deepseek");
     setCompactTraceStyle("detailed");
     assert.equal(getCompactTraceStyle(), "detailed");
-    setCompactTraceStyle("deepseek");
     assert.equal(notifyCount, 3);
     unsub();
   });
@@ -245,7 +247,7 @@ describe("Multi-Mode Execution Trace Viewport (DeepSeek Harness + T3 Code + Deta
     assert.match(dsHtml, /data-testid="compact-trace-deepseek-header"/);
     assert.match(dsHtml, /data-testid="compact-trace-deepseek-viewport"/);
     assert.match(dsHtml, /data-testid="compact-trace-deepseek-footer"/);
-    assert.match(dsHtml, /data-testid="compact-trace-mode-switcher"/);
+    assert.doesNotMatch(dsHtml, /compact-trace-mode-switcher|ctv-mode-switch/);
     assert.match(dsHtml, /执行了命令并已调用工具，正在思考下一步/);
     assert.match(dsHtml, /取消后台任务/);
     assert.match(dsHtml, /深度推演中，用时/);

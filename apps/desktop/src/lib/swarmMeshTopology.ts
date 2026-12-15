@@ -1,4 +1,9 @@
 import type { SubSession, SwarmHiveWorkerSummary } from "@herdr-pocket/protocol";
+import {
+  SWARM_BROADCAST_TARGET,
+  SWARM_QUEEN_KEY,
+  type SwarmMessageSignal,
+} from "./swarmMessageSignals";
 
 export type SwarmMeshActivity = "active-peer" | "recent-peer" | "queen-active" | "idle";
 
@@ -89,10 +94,32 @@ export interface SwarmMeshPeerEdge {
   sparkReverse: boolean;
 }
 
+export interface SwarmMeshMessagePulse {
+  /** Immutable key (`board-seq-170:__queen__->desktop-polish`, etc.) so CSS flight never restarts mid-cycle. */
+  id: string;
+  /** Sender node key (`"__queen__"` or `worker.key`). */
+  fromKey: string;
+  /** Receiver node key (`"__queen__"` or `worker.key`). */
+  toKey: string;
+  direction: "queen-to-bee" | "bee-to-queen" | "bee-to-bee";
+  /** Curved Bezier path oriented strictly from sender `(fromX, fromY)` TO receiver `(toX, toY)`. */
+  pathD: string;
+  fromX: number;
+  fromY: number;
+  toX: number;
+  toY: number;
+  ts: number;
+  kind: string;
+  durationSec: number;
+  delaySec: number;
+  text?: string;
+}
+
 export interface SwarmMeshTopology extends SwarmMeshDimensions {
   nodes: SwarmMeshNode[];
   queenEdges: SwarmMeshQueenEdge[];
   peerEdges: SwarmMeshPeerEdge[];
+  messagePulses: SwarmMeshMessagePulse[];
   connectedPeersByKey: ReadonlyMap<string, ReadonlySet<string>>;
   activePeerEdgeCount: number;
   totalPeerEdgeCount: number;
@@ -138,19 +165,19 @@ const SWARM_MESH_VIEWBOX_CURVE_MARGIN = 16;
 
 const SWARM_MESH_INTERIOR_CHORD_BUDGET_COMPACT = 5;
 const SWARM_MESH_INTERIOR_CHORD_BUDGET_WIDE = 8;
-const SWARM_MESH_MAX_PEER_SPARKS_COMPACT = 5;
-const SWARM_MESH_MAX_PEER_SPARKS_WIDE = 8;
 const SWARM_MESH_MIN_EXPLICIT_TOKEN_LEN = 3;
+export const SWARM_MESH_MAX_VISIBLE_PULSES = 16;
+const SWARM_MESH_MAX_BROADCAST_TARGETS = 8;
 
-const SWARM_SPARK_QUEEN_BASE_DUR_SEC = 2.6;
-const SWARM_SPARK_PEER_BASE_DUR_SEC = 2.35;
-const SWARM_SPARK_DUR_STEP_SEC = 0.19;
-const SWARM_SPARK_DUR_VARIATION_MOD = 5;
-const SWARM_SPARK_PHASE_STEP_SEC = 0.37;
+const SWARM_PULSE_BASE_DUR_SEC = 1.38;
+const SWARM_PULSE_DUR_STEP_SEC = 0.11;
+const SWARM_PULSE_DUR_VARIATION_MOD = 5;
+const SWARM_PULSE_BROADCAST_STAGGER_SEC = 0.14;
 const SWARM_BEE_BOB_BASE_DUR_SEC = 3.1;
 const SWARM_BEE_BOB_DUR_STEP_SEC = 0.24;
 const SWARM_BEE_BOB_DUR_VARIATION_MOD = 4;
 const SWARM_BEE_BOB_PHASE_STEP_SEC = 0.43;
+const SWARM_BEE_BOB_PHASE_MOD = 7;
 
 const GENERIC_ROSTER_TOKENS = new Set([
   "self",
@@ -205,6 +232,38 @@ function canonicalClusterPairKey(a: SwarmRoleCluster, b: SwarmRoleCluster): stri
 
 function canonicalWorkerPairKey(keyA: string, keyB: string): string {
   return keyA <= keyB ? `${keyA}::${keyB}` : `${keyB}::${keyA}`;
+}
+
+/**
+ * Deterministic 32-bit FNV-1a string hash for stable animation timing and curve polarity.
+ * Ensures timing/geometry depend ONLY on immutable worker/edge/pulse IDs — never array index.
+ */
+export function stableSwarmHash(input: string): number {
+  let hash = 0x811c9dc5;
+  for (let i = 0; i < input.length; i += 1) {
+    hash ^= input.charCodeAt(i);
+    hash = Math.imul(hash, 0x01000193);
+  }
+  return hash >>> 0;
+}
+
+/**
+ * Deterministic stable seat comparator so bees NEVER jump/teleport around the hive ring
+ * when `status`, `updatedAt`, `steps`, or `costUsd` mutate in `overview.workers`.
+ */
+export function compareStableWorkerSeat(
+  a: Pick<SwarmHiveWorkerSummary, "key">,
+  b: Pick<SwarmHiveWorkerSummary, "key">,
+  subByKey: ReadonlyMap<string, Pick<SubSession, "startedAt">>,
+): number {
+  const startA = subByKey.get(a.key)?.startedAt;
+  const startB = subByKey.get(b.key)?.startedAt;
+  const validA = typeof startA === "number" && Number.isFinite(startA) && startA > 0;
+  const validB = typeof startB === "number" && Number.isFinite(startB) && startB > 0;
+  if (validA && validB && startA !== startB) {
+    return startA - startB;
+  }
+  return a.key.localeCompare(b.key);
 }
 
 function isLiveStatus(status: SwarmHiveWorkerSummary["status"]): boolean {
@@ -311,41 +370,60 @@ export function computeSwarmLabelRect(
 
 /**
  * Deterministic motion gating for zero background CPU burn.
- * Returns true ONLY when active bees are working AND the window is visible, focused, and motion is allowed.
+ * Returns true ONLY when active bees are working (or live real message pulses are flying)
+ * AND the window is visible, focused, and motion is allowed.
  */
 export function shouldAnimateSwarmMesh(input: {
   workingCount: number;
   prefersReducedMotion: boolean;
   documentHidden: boolean;
   windowFocused: boolean;
+  hasMessagePulses?: boolean;
 }): boolean {
-  if (input.workingCount <= 0) return false;
+  if (input.workingCount <= 0 && !input.hasMessagePulses) return false;
   if (input.prefersReducedMotion) return false;
   if (input.documentHidden) return false;
   if (!input.windowFocused) return false;
   return true;
 }
 
+function computeQueenSpokeControlPoint(
+  queenX: number,
+  queenY: number,
+  workerX: number,
+  workerY: number,
+  seed: number,
+): { cx: number; cy: number } {
+  const dx = workerX - queenX;
+  const dy = workerY - queenY;
+  const len = Math.hypot(dx, dy) || 1;
+  const perpX = -dy / len;
+  const perpY = dx / len;
+  const sign = seed % 2 === 0 ? 1 : -1;
+  const bow = len * SWARM_MESH_QUEEN_SPOKE_BOW * sign;
+  return {
+    cx: roundCoord((queenX + workerX) * 0.5 + perpX * bow),
+    cy: roundCoord((queenY + workerY) * 0.5 + perpY * bow),
+  };
+}
+
 /**
  * Computes a gentle organic quadratic Bezier spoke between the central Queen and a Worker node.
+ * When `reverse` is true, returns the EXACT same curve oriented Worker -> Queen for directional packets.
  */
 export function computeQueenSpokePath(
   queenX: number,
   queenY: number,
   workerX: number,
   workerY: number,
-  index: number,
+  seed: number,
+  reverse = false,
 ): string {
-  const dx = workerX - queenX;
-  const dy = workerY - queenY;
-  const len = Math.hypot(dx, dy) || 1;
-  const perpX = -dy / len;
-  const perpY = dx / len;
-  const sign = index % 2 === 0 ? 1 : -1;
-  const bow = len * SWARM_MESH_QUEEN_SPOKE_BOW * sign;
-  const cx = (queenX + workerX) * 0.5 + perpX * bow;
-  const cy = (queenY + workerY) * 0.5 + perpY * bow;
-  return `M ${roundCoord(queenX)} ${roundCoord(queenY)} Q ${roundCoord(cx)} ${roundCoord(cy)} ${roundCoord(workerX)} ${roundCoord(workerY)}`;
+  const { cx, cy } = computeQueenSpokeControlPoint(queenX, queenY, workerX, workerY, seed);
+  if (reverse) {
+    return `M ${roundCoord(workerX)} ${roundCoord(workerY)} Q ${cx} ${cy} ${roundCoord(queenX)} ${roundCoord(queenY)}`;
+  }
+  return `M ${roundCoord(queenX)} ${roundCoord(queenY)} Q ${cx} ${cy} ${roundCoord(workerX)} ${roundCoord(workerY)}`;
 }
 
 /**
@@ -369,19 +447,12 @@ function pointToSegmentDistance(
   return Math.hypot(px - projX, py - projY);
 }
 
-/**
- * Computes a graceful quadratic Bezier chord connecting two Worker bees:
- * - 2-worker hives sweep around the Queen along a clear golden arc.
- * - Adjacent ring edges bow gently outward to hug the honeycomb perimeter cleanly.
- * - Cross-hive chords pull gently inward like a chord diagram, and automatically route
- *   around the Queen's clearance radius whenever a straight line would pierce her face.
- */
-export function computePeerChordPath(
+function computePeerChordControlPoint(
   a: { x: number; y: number },
   b: { x: number; y: number },
   dims: Pick<SwarmMeshDimensions, "queenX" | "queenY" | "width" | "height">,
   opts: { isAdjacentRing: boolean; totalNodes: number; chordSlot: number },
-): string {
+): { ctrlX: number; ctrlY: number } {
   const { queenX, queenY, width, height } = dims;
   const midX = (a.x + b.x) * 0.5;
   const midY = (a.y + b.y) * 0.5;
@@ -436,7 +507,24 @@ export function computePeerChordPath(
   ctrlX = clamp(ctrlX, SWARM_MESH_VIEWBOX_CURVE_MARGIN, width - SWARM_MESH_VIEWBOX_CURVE_MARGIN);
   ctrlY = clamp(ctrlY, SWARM_MESH_VIEWBOX_CURVE_MARGIN, height - SWARM_MESH_VIEWBOX_CURVE_MARGIN);
 
-  return `M ${roundCoord(a.x)} ${roundCoord(a.y)} Q ${roundCoord(ctrlX)} ${roundCoord(ctrlY)} ${roundCoord(b.x)} ${roundCoord(b.y)}`;
+  return { ctrlX: roundCoord(ctrlX), ctrlY: roundCoord(ctrlY) };
+}
+
+/**
+ * Computes a graceful quadratic Bezier chord connecting two Worker bees (`from -> to`).
+ * When `canonicalReverse` is true, control point is computed in canonical `(b, a)` order so
+ * forward `A -> B` and reverse `B -> A` pulses ride strictly along the exact same curve.
+ */
+export function computePeerChordPath(
+  a: { x: number; y: number },
+  b: { x: number; y: number },
+  dims: Pick<SwarmMeshDimensions, "queenX" | "queenY" | "width" | "height">,
+  opts: { isAdjacentRing: boolean; totalNodes: number; chordSlot: number; canonicalReverse?: boolean },
+): string {
+  const { ctrlX, ctrlY } = opts.canonicalReverse
+    ? computePeerChordControlPoint(b, a, dims, opts)
+    : computePeerChordControlPoint(a, b, dims, opts);
+  return `M ${roundCoord(a.x)} ${roundCoord(a.y)} Q ${ctrlX} ${ctrlY} ${roundCoord(b.x)} ${roundCoord(b.y)}`;
 }
 
 interface RawPeerCandidate {
@@ -685,21 +773,25 @@ export interface BuildSwarmMeshInput {
   subByKey: ReadonlyMap<string, SubSession>;
   resolvedNames?: ReadonlyMap<string, SwarmMeshLabelInfo>;
   peerSignals?: readonly SwarmPeerSignal[];
+  /** Real directional message transmissions parsed from Coordinator/Board/Subagent `ConvEvent[]`. */
+  messageSignals?: readonly SwarmMessageSignal[];
   dimensions?: SwarmMeshDimensions;
 }
 
 /**
  * Builds the complete, geometry-verified Peer-to-Peer Swarm Hive Mesh Topology:
+ * - Deterministic stable ring seat ordering (zero node/curve teleportation on status or updatedAt changes).
+ * - Hash-anchored curve polarity and timing (zero CSS animation resets when siblings change).
  * - Zero label clipping across 1..14+ bees (clamped horizontal & vertical bounds).
- * - Curved Queen <-> Bee orchestration spokes + prioritized curved Bee <-> Bee peer chords.
- * - Clean spaghetti-prevention budget & deterministic spark allocation.
+ * - Real message-driven directional pulses (`A -> B`, zero fake idle or role-collab sparks).
  */
 export function buildSwarmMeshTopology(input: BuildSwarmMeshInput): SwarmMeshTopology {
-  const { workers, subByKey, resolvedNames, peerSignals, dimensions } = input;
-  const n = workers.length;
+  const { workers, subByKey, resolvedNames, peerSignals, messageSignals, dimensions } = input;
+  const seatedWorkers = [...workers].sort((a, b) => compareStableWorkerSeat(a, b, subByKey));
+  const n = seatedWorkers.length;
   const dims = dimensions ?? computeSwarmMeshDimensions(n);
 
-  const nodes: SwarmMeshNode[] = workers.map((worker, index) => {
+  const nodes: SwarmMeshNode[] = seatedWorkers.map((worker, index) => {
     const angle = -Math.PI / 2 + (2 * Math.PI * index) / Math.max(1, n);
     const x = dims.queenX + Math.cos(angle) * dims.rx;
     const y = dims.queenY + Math.sin(angle) * dims.ry;
@@ -708,6 +800,7 @@ export function buildSwarmMeshTopology(input: BuildSwarmMeshInput): SwarmMeshTop
     const displayName = labelInfo?.displayName || worker.rosterName;
     const graphLabel = labelInfo?.graphLabel || displayName;
     const labelEstimatedHalfWidth = estimateSvgLabelHalfWidth(graphLabel);
+    const keyHash = stableSwarmHash(worker.key);
 
     const cosA = Math.cos(angle);
     const sinA = Math.sin(angle);
@@ -787,42 +880,279 @@ export function buildSwarmMeshTopology(input: BuildSwarmMeshInput): SwarmMeshTop
       displayName,
       graphLabel,
       bobDurationSec: roundCoord(
-        SWARM_BEE_BOB_BASE_DUR_SEC + (index % SWARM_BEE_BOB_DUR_VARIATION_MOD) * SWARM_BEE_BOB_DUR_STEP_SEC,
+        SWARM_BEE_BOB_BASE_DUR_SEC + (keyHash % SWARM_BEE_BOB_DUR_VARIATION_MOD) * SWARM_BEE_BOB_DUR_STEP_SEC,
       ),
-      bobDelaySec: roundCoord(index * SWARM_BEE_BOB_PHASE_STEP_SEC),
+      bobDelaySec: roundCoord((keyHash % SWARM_BEE_BOB_PHASE_MOD) * SWARM_BEE_BOB_PHASE_STEP_SEC),
     };
   });
 
   const nodeByKey = new Map(nodes.map((node) => [node.worker.key, node]));
+  const nodeByParentCall = new Map<string, SwarmMeshNode>();
+  const nodesByToken = new Map<string, SwarmMeshNode[]>();
+  const allTokensByNodeKey = new Map<string, string[]>();
 
-  // Queen <-> Worker curved orchestration spokes
-  const queenEdges: SwarmMeshQueenEdge[] = nodes.map((node, idx) => {
-    const isWorking = isLiveStatus(node.worker.status);
-    return {
-      id: `queen-${node.worker.key}`,
-      workerKey: node.worker.key,
-      activity: isWorking ? "queen-active" : "idle",
-      pathD: computeQueenSpokePath(dims.queenX, dims.queenY, node.x, node.y, idx),
-      hasSpark: isWorking,
-      sparkDurationSec: roundCoord(
-        SWARM_SPARK_QUEEN_BASE_DUR_SEC + (idx % SWARM_SPARK_DUR_VARIATION_MOD) * SWARM_SPARK_DUR_STEP_SEC,
-      ),
-      sparkDelaySec: roundCoord(idx * SWARM_SPARK_PHASE_STEP_SEC),
-    };
-  });
-
-  // Bee <-> Bee peer chords with clean ring vs. interior cross-chord anti-spaghetti budgeting
-  const candidates = extractSwarmPeerCandidates(nodes, resolvedNames, peerSignals);
-  const interiorBudget =
-    n > SWARM_MESH_WIDE_THRESHOLD ? SWARM_MESH_INTERIOR_CHORD_BUDGET_WIDE : SWARM_MESH_INTERIOR_CHORD_BUDGET_COMPACT;
-  const maxPeerSparks =
-    n > SWARM_MESH_WIDE_THRESHOLD ? SWARM_MESH_MAX_PEER_SPARKS_WIDE : SWARM_MESH_MAX_PEER_SPARKS_COMPACT;
+  for (const node of nodes) {
+    if (node.sub?.parentCall) {
+      nodeByParentCall.set(node.sub.parentCall, node);
+    }
+    const tokens = collectWorkerSearchTokens(node.worker, node.sub, resolvedNames?.get(node.worker.key));
+    allTokensByNodeKey.set(node.worker.key, tokens);
+    for (const tok of tokens) {
+      const list = nodesByToken.get(tok);
+      if (list) list.push(node);
+      else nodesByToken.set(tok, [node]);
+    }
+  }
 
   const isAdjacentOnRing = (aIdx: number, bIdx: number): boolean => {
     if (n <= 2) return false;
     const diff = Math.abs(aIdx - bIdx);
     return diff === 1 || diff === n - 1;
   };
+
+  const resolveWorkerNodes = (rawHandle: string, parentCallId?: string): SwarmMeshNode[] => {
+    if (parentCallId && nodeByParentCall.has(parentCallId)) {
+      return [nodeByParentCall.get(parentCallId)!];
+    }
+    if (nodeByKey.has(rawHandle)) {
+      return [nodeByKey.get(rawHandle)!];
+    }
+    const norm = normalizeToken(rawHandle);
+    if (!norm) return [];
+    const exact = nodesByToken.get(norm);
+    if (exact && exact.length > 0) return exact;
+    // Match numbered swarm group prefix (e.g. `@worker` -> `worker-1`, `worker-2`)
+    const prefixHits: SwarmMeshNode[] = [];
+    for (const node of nodes) {
+      const toks = allTokensByNodeKey.get(node.worker.key) ?? [];
+      if (toks.some((t) => t.startsWith(`${norm}-`))) {
+        prefixHits.push(node);
+      }
+    }
+    return prefixHits;
+  };
+
+  const computeDirectedPeerPath = (fromNode: SwarmMeshNode, toNode: SwarmMeshNode): string => {
+    const pairKey = canonicalWorkerPairKey(fromNode.worker.key, toNode.worker.key);
+    const pairSeed = stableSwarmHash(pairKey);
+    const canonicalReverse = fromNode.worker.key > toNode.worker.key;
+    return computePeerChordPath(fromNode, toNode, dims, {
+      isAdjacentRing: isAdjacentOnRing(fromNode.index, toNode.index),
+      totalNodes: n,
+      chordSlot: pairSeed,
+      canonicalReverse,
+    });
+  };
+
+  // Resolve REAL directional message pulses (A -> B) — ZERO fake idle / role-collab traffic!
+  const pulseById = new Map<string, SwarmMeshMessagePulse>();
+  const queenPulseKeys = new Set<string>();
+  const peerPulsePairs = new Set<string>();
+  const extraRealPeerSignals: SwarmPeerSignal[] = [];
+
+  const pushPulse = (
+    id: string,
+    fromKey: string,
+    toKey: string,
+    ts: number,
+    kind: string,
+    broadcastSlot: number,
+    text?: string,
+  ) => {
+    if (fromKey === toKey || pulseById.has(id)) return;
+    const hash = stableSwarmHash(id);
+    const durationSec = roundCoord(
+      SWARM_PULSE_BASE_DUR_SEC + (hash % SWARM_PULSE_DUR_VARIATION_MOD) * SWARM_PULSE_DUR_STEP_SEC,
+    );
+    const delaySec = roundCoord(Math.max(0, broadcastSlot) * SWARM_PULSE_BROADCAST_STAGGER_SEC);
+
+    if (fromKey === SWARM_QUEEN_KEY) {
+      const dst = nodeByKey.get(toKey);
+      if (!dst) return;
+      const spokeSeed = stableSwarmHash(dst.worker.key);
+      pulseById.set(id, {
+        id,
+        fromKey: SWARM_QUEEN_KEY,
+        toKey: dst.worker.key,
+        direction: "queen-to-bee",
+        pathD: computeQueenSpokePath(dims.queenX, dims.queenY, dst.x, dst.y, spokeSeed, false),
+        fromX: dims.queenX,
+        fromY: dims.queenY,
+        toX: dst.x,
+        toY: dst.y,
+        ts,
+        kind,
+        durationSec,
+        delaySec,
+        text,
+      });
+      queenPulseKeys.add(dst.worker.key);
+      return;
+    }
+
+    if (toKey === SWARM_QUEEN_KEY) {
+      const src = nodeByKey.get(fromKey);
+      if (!src) return;
+      const spokeSeed = stableSwarmHash(src.worker.key);
+      pulseById.set(id, {
+        id,
+        fromKey: src.worker.key,
+        toKey: SWARM_QUEEN_KEY,
+        direction: "bee-to-queen",
+        pathD: computeQueenSpokePath(dims.queenX, dims.queenY, src.x, src.y, spokeSeed, true),
+        fromX: src.x,
+        fromY: src.y,
+        toX: dims.queenX,
+        toY: dims.queenY,
+        ts,
+        kind,
+        durationSec,
+        delaySec,
+        text,
+      });
+      queenPulseKeys.add(src.worker.key);
+      return;
+    }
+
+    const src = nodeByKey.get(fromKey);
+    const dst = nodeByKey.get(toKey);
+    if (!src || !dst) return;
+    const pairKey = canonicalWorkerPairKey(src.worker.key, dst.worker.key);
+    pulseById.set(id, {
+      id,
+      fromKey: src.worker.key,
+      toKey: dst.worker.key,
+      direction: "bee-to-bee",
+      pathD: computeDirectedPeerPath(src, dst),
+      fromX: src.x,
+      fromY: src.y,
+      toX: dst.x,
+      toY: dst.y,
+      ts,
+      kind,
+      durationSec,
+      delaySec,
+      text,
+    });
+    peerPulsePairs.add(pairKey);
+    extraRealPeerSignals.push({
+      fromKey: src.worker.key,
+      toKey: dst.worker.key,
+      text,
+      active: true,
+    });
+  };
+
+  // Source 1: Real Coordinator / Board / Subagent ConvEvent message transmissions
+  if (messageSignals && messageSignals.length > 0) {
+    const workingNodes = nodes.filter((nd) => isLiveStatus(nd.worker.status));
+    const broadcastPool = (workingNodes.length > 0 ? workingNodes : nodes).slice(0, SWARM_MESH_MAX_BROADCAST_TARGETS);
+
+    for (const sig of messageSignals) {
+      const fromIsQueen = sig.from === SWARM_QUEEN_KEY;
+      const fromNodes = fromIsQueen ? [] : resolveWorkerNodes(sig.from);
+      const senderKey = fromIsQueen ? SWARM_QUEEN_KEY : fromNodes[0]?.worker.key;
+      if (!senderKey) continue;
+
+      if (sig.to === SWARM_BROADCAST_TARGET) {
+        let slot = sig.broadcastSlot;
+        for (const targetNode of broadcastPool) {
+          if (targetNode.worker.key === senderKey) continue;
+          pushPulse(
+            `${sig.id}#${targetNode.worker.key}`,
+            senderKey,
+            targetNode.worker.key,
+            sig.ts,
+            sig.kind,
+            slot,
+            sig.text,
+          );
+          slot += 1;
+        }
+        continue;
+      }
+
+      if (sig.to === SWARM_QUEEN_KEY) {
+        pushPulse(sig.id, senderKey, SWARM_QUEEN_KEY, sig.ts, sig.kind, sig.broadcastSlot, sig.text);
+        continue;
+      }
+
+      const toNodes = resolveWorkerNodes(sig.to, sig.parentCallId);
+      toNodes.forEach((targetNode, i) => {
+        if (targetNode.worker.key === senderKey) return;
+        const pid = toNodes.length > 1 ? `${sig.id}#${targetNode.worker.key}` : sig.id;
+        pushPulse(pid, senderKey, targetNode.worker.key, sig.ts, sig.kind, sig.broadcastSlot + i, sig.text);
+      });
+    }
+  }
+
+  // Source 2: Explicit active peerSignals passed by callers
+  if (peerSignals && peerSignals.length > 0) {
+    for (const sig of peerSignals) {
+      if (!sig.active) continue;
+      const fromNodes = sig.fromKey
+        ? nodeByKey.has(sig.fromKey)
+          ? [nodeByKey.get(sig.fromKey)!]
+          : []
+        : sig.fromName
+          ? resolveWorkerNodes(sig.fromName)
+          : [];
+      const toNodes = sig.toKey
+        ? nodeByKey.has(sig.toKey)
+          ? [nodeByKey.get(sig.toKey)!]
+          : []
+        : sig.toName
+          ? resolveWorkerNodes(sig.toName)
+          : [];
+      const src = fromNodes[0];
+      const dst = toNodes[0];
+      if (!src || !dst || src.worker.key === dst.worker.key) continue;
+      const pid = `peer-sig:${src.worker.key}->${dst.worker.key}:${stableSwarmHash(sig.text ?? "")}`;
+      pushPulse(pid, src.worker.key, dst.worker.key, 0, "peer_signal", 0, sig.text);
+    }
+  }
+
+  const allPulses = [...pulseById.values()];
+  const messagePulses =
+    allPulses.length > SWARM_MESH_MAX_VISIBLE_PULSES
+      ? allPulses.slice(-SWARM_MESH_MAX_VISIBLE_PULSES)
+      : allPulses;
+
+  // Keep spark flags strictly aligned to rendered real message pulses
+  const activeQueenPulseKeys = new Set<string>();
+  const activePeerPulsePairs = new Set<string>();
+  for (const p of messagePulses) {
+    if (p.direction === "queen-to-bee") activeQueenPulseKeys.add(p.toKey);
+    else if (p.direction === "bee-to-queen") activeQueenPulseKeys.add(p.fromKey);
+    else activePeerPulsePairs.add(canonicalWorkerPairKey(p.fromKey, p.toKey));
+  }
+
+  // Queen <-> Worker curved orchestration spokes (curve bow strictly hash-anchored, never index-dependent)
+  const queenEdges: SwarmMeshQueenEdge[] = nodes.map((node) => {
+    const isWorking = isLiveStatus(node.worker.status);
+    const spokeSeed = stableSwarmHash(node.worker.key);
+    const hasRealPulse = activeQueenPulseKeys.has(node.worker.key);
+    return {
+      id: `queen-${node.worker.key}`,
+      workerKey: node.worker.key,
+      activity: isWorking || hasRealPulse ? "queen-active" : "idle",
+      pathD: computeQueenSpokePath(dims.queenX, dims.queenY, node.x, node.y, spokeSeed, false),
+      hasSpark: hasRealPulse,
+      sparkDurationSec: roundCoord(
+        SWARM_PULSE_BASE_DUR_SEC + (spokeSeed % SWARM_PULSE_DUR_VARIATION_MOD) * SWARM_PULSE_DUR_STEP_SEC,
+      ),
+      sparkDelaySec: 0,
+    };
+  });
+
+  // Bee <-> Bee peer chords with clean ring vs. interior cross-chord anti-spaghetti budgeting
+  const mergedPeerSignals =
+    extraRealPeerSignals.length > 0
+      ? [...(peerSignals ?? []), ...extraRealPeerSignals]
+      : peerSignals;
+  const candidates = extractSwarmPeerCandidates(nodes, resolvedNames, mergedPeerSignals);
+  const interiorBudget =
+    n > SWARM_MESH_WIDE_THRESHOLD ? SWARM_MESH_INTERIOR_CHORD_BUDGET_WIDE : SWARM_MESH_INTERIOR_CHORD_BUDGET_COMPACT;
 
   // Partition strictly by geometry: adjacent perimeter ring chords vs. cross-hive interior chords
   const interiorCandidates = candidates
@@ -831,7 +1161,7 @@ export function buildSwarmMeshTopology(input: BuildSwarmMeshInput): SwarmMeshTop
       const b = nodeByKey.get(c.toKey)!;
       return !isAdjacentOnRing(a.index, b.index);
     })
-    .sort((a, b) => b.weight - a.weight);
+    .sort((a, b) => b.weight - a.weight || canonicalWorkerPairKey(a.fromKey, a.toKey).localeCompare(canonicalWorkerPairKey(b.fromKey, b.toKey)));
 
   const ringCandidates = candidates
     .filter((c) => {
@@ -839,7 +1169,7 @@ export function buildSwarmMeshTopology(input: BuildSwarmMeshInput): SwarmMeshTop
       const b = nodeByKey.get(c.toKey)!;
       return isAdjacentOnRing(a.index, b.index);
     })
-    .sort((a, b) => b.weight - a.weight);
+    .sort((a, b) => b.weight - a.weight || canonicalWorkerPairKey(a.fromKey, a.toKey).localeCompare(canonicalWorkerPairKey(b.fromKey, b.toKey)));
 
   // Select top cross-hive interior chords (explicit mentions/spawns always included; role/mesh chords capped cleanly)
   const selectedInterior: RawPeerCandidate[] = [];
@@ -860,44 +1190,26 @@ export function buildSwarmMeshTopology(input: BuildSwarmMeshInput): SwarmMeshTop
   // Combine interior cross-hive chords + perimeter ring chords (zero duplicates because partitions are disjoint)
   const selectedAll: RawPeerCandidate[] = [...selectedInterior, ...ringCandidates];
 
-  // Assign activity levels, curved paths, and staggered sparks
-  const sortedForSparks = [...selectedAll].sort((a, b) => b.weight - a.weight);
-  const sparkEdgePairs = new Set<string>();
-  for (const cand of sortedForSparks) {
-    if (sparkEdgePairs.size >= maxPeerSparks) break;
-    const a = nodeByKey.get(cand.fromKey)!;
-    const b = nodeByKey.get(cand.toKey)!;
-    const bothWorking = isLiveStatus(a.worker.status) && isLiveStatus(b.worker.status);
-    const anyWorking = isLiveStatus(a.worker.status) || isLiveStatus(b.worker.status);
-    const eligible =
-      Boolean(cand.explicitActive) ||
-      bothWorking ||
-      (anyWorking && (cand.reason === "mention" || cand.reason === "spawn" || cand.reason === "role-collab"));
-    if (eligible) {
-      sparkEdgePairs.add(canonicalWorkerPairKey(cand.fromKey, cand.toKey));
-    }
-  }
-
-  let chordSlot = 0;
   const peerEdges: SwarmMeshPeerEdge[] = selectedAll.map((cand) => {
     const a = nodeByKey.get(cand.fromKey)!;
     const b = nodeByKey.get(cand.toKey)!;
     const pairKey = canonicalWorkerPairKey(cand.fromKey, cand.toKey);
+    const pairSeed = stableSwarmHash(pairKey);
     const isRingEdge = isAdjacentOnRing(a.index, b.index);
     const bothWorking = isLiveStatus(a.worker.status) && isLiveStatus(b.worker.status);
     const anyWorking = isLiveStatus(a.worker.status) || isLiveStatus(b.worker.status);
     const bothEngaged = isEngagedStatus(a.worker.status) && isEngagedStatus(b.worker.status);
+    const hasRealPulse = activePeerPulsePairs.has(pairKey);
 
     let activity: "active-peer" | "recent-peer" | "idle";
     if (
+      hasRealPulse ||
       cand.explicitActive ||
-      (bothWorking && cand.reason !== "hive-ring") ||
       (anyWorking && (cand.reason === "mention" || cand.reason === "spawn"))
     ) {
       activity = "active-peer";
     } else if (
-      bothWorking ||
-      (anyWorking && (cand.reason === "role-collab" || cand.reason === "active-cluster" || cand.reason === "hive-chord")) ||
+      (bothWorking && cand.reason !== "hive-ring") ||
       (bothEngaged && cand.reason === "role-collab") ||
       cand.reason === "mention" ||
       cand.reason === "spawn"
@@ -907,17 +1219,10 @@ export function buildSwarmMeshTopology(input: BuildSwarmMeshInput): SwarmMeshTop
       activity = "idle";
     }
 
-    const slot = chordSlot;
-    chordSlot += 1;
-    const pathD = computePeerChordPath(a, b, dims, {
-      isAdjacentRing: isRingEdge,
-      totalNodes: n,
-      chordSlot: slot,
-    });
-    const hasSpark = sparkEdgePairs.has(pairKey);
+    const pathD = computeDirectedPeerPath(a, b);
 
     return {
-      id: `peer-${cand.fromKey}-${cand.toKey}`,
+      id: `peer-${pairKey}`,
       fromKey: cand.fromKey,
       toKey: cand.toKey,
       activity,
@@ -926,12 +1231,12 @@ export function buildSwarmMeshTopology(input: BuildSwarmMeshInput): SwarmMeshTop
       bidirectional: cand.bidirectional,
       isRingEdge,
       pathD,
-      hasSpark,
+      hasSpark: hasRealPulse,
       sparkDurationSec: roundCoord(
-        SWARM_SPARK_PEER_BASE_DUR_SEC + (slot % SWARM_SPARK_DUR_VARIATION_MOD) * SWARM_SPARK_DUR_STEP_SEC,
+        SWARM_PULSE_BASE_DUR_SEC + (pairSeed % SWARM_PULSE_DUR_VARIATION_MOD) * SWARM_PULSE_DUR_STEP_SEC,
       ),
-      sparkDelaySec: roundCoord(slot * SWARM_SPARK_PHASE_STEP_SEC + 0.15),
-      sparkReverse: slot % 2 === 1 && cand.bidirectional,
+      sparkDelaySec: 0,
+      sparkReverse: false,
     };
   });
 
@@ -941,7 +1246,7 @@ export function buildSwarmMeshTopology(input: BuildSwarmMeshInput): SwarmMeshTop
     "recent-peer": 1,
     "active-peer": 2,
   };
-  peerEdges.sort((a, b) => activityOrder[a.activity] - activityOrder[b.activity] || a.weight - b.weight);
+  peerEdges.sort((a, b) => activityOrder[a.activity] - activityOrder[b.activity] || a.weight - b.weight || a.id.localeCompare(b.id));
 
   const connectedPeersByKey = new Map<string, Set<string>>();
   for (const node of nodes) {
@@ -959,6 +1264,7 @@ export function buildSwarmMeshTopology(input: BuildSwarmMeshInput): SwarmMeshTop
     nodes,
     queenEdges,
     peerEdges,
+    messagePulses,
     connectedPeersByKey,
     activePeerEdgeCount,
     totalPeerEdgeCount: peerEdges.length,

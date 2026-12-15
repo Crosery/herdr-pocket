@@ -258,7 +258,7 @@ test("FEAT-XIAOYANG-UNIFIED-01: avatar chooser renders effortless 8-companion li
   assert.match(avatarChooserSrc, /XiaoyangLivingSvg/);
   assert.match(avatarChooserSrc, /COMPANION_CHARACTERS/);
   assert.match(avatarChooserSrc, /is-living-anim/);
-  assert.match(avatarChooserSrc, /REEL_MOODS/);
+  assert.doesNotMatch(avatarChooserSrc, /REEL_MOODS/);
   assert.doesNotMatch(avatarChooserSrc, /ASSISTANT_AVATAR_OPTIONS\.map/);
   assert.match(avatarChooserSrc, /customMotionPacks\[character\.id\]/);
   const sidebarSrc = readFileSync(resolve(DESKTOP_ROOT, "src/shell/ShellSidebar.tsx"), "utf8");
