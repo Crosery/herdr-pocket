@@ -31,6 +31,8 @@ import {
   type AssistantMemoryPatchInput,
   type AssistantMemorySearchHit,
   type AssistantMemorySearchResponse,
+  type AssistantMemorySource,
+  type AssistantMemorySourceKind,
   type AssistantMemoryTemporalKind,
   type AssistantMemoryTier,
   type AssistantMemoryValidity,
@@ -67,6 +69,14 @@ const VALID_EDGE_RELATIONS = new Set<AssistantMemoryEdgeRelation>([
 ]);
 const VALID_EDGE_ORIGINS = new Set<AssistantMemoryEdgeOrigin>(["auto", "assistant", "owner"]);
 const VALID_TIERS = new Set<AssistantMemoryTier>(["hot", "warm", "cold", "dormant"]);
+const VALID_SOURCE_KINDS = new Set<AssistantMemorySourceKind>([
+  "chat",
+  "voice",
+  "agent_turn",
+  "calendar_task",
+  "notice",
+  "manual",
+]);
 
 const DEFAULT_CONFIDENCE_BY_AUTHORITY: Record<AssistantMemoryAuthority, number> = {
   owner: 0.95,
@@ -90,7 +100,20 @@ const MAX_EDGE_REASON_CHARS = 200;
 const MAX_APPLIES_TO_CHARS = 160;
 const MAX_FALSIFIED_BY_CHARS = 200;
 const MAX_AUTO_LINK_SHARED_TERMS_IN_REASON = 4;
+const STRUCTURAL_LINK_TASK_WEIGHT = 0.78;
+const STRUCTURAL_LINK_CONTEXT_WEIGHT = 0.56;
 const MEMORY_ID_RE = /^[a-zA-Z0-9][a-zA-Z0-9_.:-]{0,95}$/;
+const CTRL_CHAR_RE = /[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]/g;
+const PROMPT_INJECTION_PATTERNS: readonly RegExp[] = [
+  /ignore\s+(?:all\s+|any\s+)?(?:previous|prior)\s+instructions?/gi,
+  /disregard\s+(?:all\s+|any\s+)?(?:previous|prior)\s+instructions?/gi,
+  /^\s*(?:system|developer)\s*:\s*/gim,
+  /<\s*\/?\s*(?:system|instruction|prompt)\s*>/gi,
+];
+const SECRET_LEAK_PATTERNS: readonly RegExp[] = [
+  /\bsk-[A-Za-z0-9_-]{16,}\b/g,
+  /\b(?:bearer|api[_-]?key|secret[_-]?key)\s*[:=]\s*[^\s,;"']{12,}/gi,
+];
 
 type StoredMemoryRow = { id: string; created_at: number; updated_at: number; payload: string };
 type StoredEdgeRow = { id: string; source_id: string; target_id: string; updated_at: number; payload: string };
@@ -105,6 +128,10 @@ export interface MemoryMeshListFilter {
   kind?: AssistantMemoryTemporalKind;
   validity?: AssistantMemoryValidity;
   pinned?: boolean;
+  sourceKind?: AssistantMemorySourceKind;
+  agentKey?: string;
+  taskId?: string;
+  spaceName?: string;
   limit?: number;
   nowMs?: number;
 }
@@ -127,14 +154,119 @@ function clampUnit(value: number, min = 0, max = 1): number {
   return Math.max(min, Math.min(max, value));
 }
 
+function sanitizeMemoryPayloadText(text: string): string {
+  let out = text.replace(CTRL_CHAR_RE, "");
+  for (const pat of PROMPT_INJECTION_PATTERNS) out = out.replace(pat, "[已过滤指令]");
+  for (const pat of SECRET_LEAK_PATTERNS) out = out.replace(pat, "[已脱敏凭据]");
+  return out;
+}
+
 function cleanText(raw: unknown, maxChars: number): string {
   if (typeof raw !== "string") return "";
-  return noEmoji(raw).replace(/\r\n?/g, "\n").trim().slice(0, maxChars);
+  return sanitizeMemoryPayloadText(noEmoji(raw)).replace(/\r\n?/g, "\n").trim().slice(0, maxChars);
 }
 
 function cleanSingleLine(raw: unknown, maxChars: number): string {
   if (typeof raw !== "string") return "";
-  return noEmoji(raw).replace(/[\r\n\t]+/g, " ").trim().slice(0, maxChars);
+  return sanitizeMemoryPayloadText(noEmoji(raw)).replace(/[\r\n\t]+/g, " ").trim().slice(0, maxChars);
+}
+
+function normalizeTopicKey(raw: unknown): string | undefined {
+  if (typeof raw !== "string") return undefined;
+  const cleaned = cleanSingleLine(raw, ASSISTANT_MEMORY_LIMITS.maxTopicKeyChars)
+    .toLowerCase()
+    .replace(/\s+/g, "-");
+  return cleaned || undefined;
+}
+
+function normalizeLinkedTaskIds(raw: unknown): string[] {
+  if (!Array.isArray(raw)) return [];
+  const out: string[] = [];
+  const seen = new Set<string>();
+  for (const item of raw) {
+    const id = typeof item === "string" ? item.trim() : "";
+    if (!id || !MEMORY_ID_RE.test(id) || seen.has(id)) continue;
+    seen.add(id);
+    out.push(id);
+    if (out.length >= ASSISTANT_MEMORY_LIMITS.maxLinkedTaskIds) break;
+  }
+  return out;
+}
+
+function normalizeMemorySource(raw: unknown, fallbackAt: number): AssistantMemorySource | null {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return null;
+  const r = raw as Record<string, unknown>;
+  const kind = typeof r.kind === "string" ? (r.kind.trim() as AssistantMemorySourceKind) : null;
+  if (!kind || !VALID_SOURCE_KINDS.has(kind)) return null;
+  const deviceId = cleanSingleLine(r.deviceId, ASSISTANT_MEMORY_LIMITS.maxSourceLabelChars) || undefined;
+  const deviceName = cleanSingleLine(r.deviceName, ASSISTANT_MEMORY_LIMITS.maxSourceLabelChars) || undefined;
+  const spaceName = cleanSingleLine(r.spaceName, ASSISTANT_MEMORY_LIMITS.maxSourceLabelChars) || undefined;
+  const agentKey = typeof r.agentKey === "string" ? r.agentKey.trim().slice(0, 160) || undefined : undefined;
+  const agentTitle = cleanSingleLine(r.agentTitle, ASSISTANT_MEMORY_LIMITS.maxSourceLabelChars) || undefined;
+  const harness = cleanSingleLine(r.harness, ASSISTANT_MEMORY_LIMITS.maxSourceLabelChars) || undefined;
+  const sessionKey = typeof r.sessionKey === "string" ? r.sessionKey.trim().slice(0, 160) || undefined : undefined;
+  const taskId = typeof r.taskId === "string" && MEMORY_ID_RE.test(r.taskId.trim()) ? r.taskId.trim() : undefined;
+  const taskTitle = cleanSingleLine(r.taskTitle, ASSISTANT_MEMORY_LIMITS.maxSourceLabelChars) || undefined;
+  const noticeId = typeof r.noticeId === "string" && MEMORY_ID_RE.test(r.noticeId.trim()) ? r.noticeId.trim() : undefined;
+  const excerpt = cleanSingleLine(r.excerpt, ASSISTANT_MEMORY_LIMITS.maxSourceExcerptChars) || undefined;
+  const at = typeof r.at === "number" && Number.isSafeInteger(r.at) && r.at >= 0 ? r.at : fallbackAt;
+  return {
+    kind,
+    ...(deviceId ? { deviceId } : {}),
+    ...(deviceName ? { deviceName } : {}),
+    ...(spaceName ? { spaceName } : {}),
+    ...(agentKey ? { agentKey } : {}),
+    ...(agentTitle ? { agentTitle } : {}),
+    ...(harness ? { harness } : {}),
+    ...(sessionKey ? { sessionKey } : {}),
+    ...(taskId ? { taskId } : {}),
+    ...(taskTitle ? { taskTitle } : {}),
+    ...(noticeId ? { noticeId } : {}),
+    ...(excerpt ? { excerpt } : {}),
+    at,
+  };
+}
+
+function sourceIdentityKey(src: AssistantMemorySource): string {
+  if (src.noticeId) return `${src.kind}:notice:${src.noticeId}`;
+  if (src.kind === "calendar_task" && src.taskId) return `${src.kind}:task:${src.taskId}:${src.at}`;
+  if (src.kind === "agent_turn" && src.agentKey) return `${src.kind}:agent:${src.agentKey}:${src.sessionKey ?? ""}:${src.excerpt ?? ""}`;
+  return `${src.kind}:${src.agentKey ?? ""}:${src.taskId ?? ""}:${src.excerpt ?? ""}:${src.at}`;
+}
+
+function mergeMemorySources(
+  existing: readonly AssistantMemorySource[] | undefined,
+  incoming: readonly AssistantMemorySource[] | undefined,
+): { merged: AssistantMemorySource[]; addedCount: number } {
+  const byKey = new Map<string, AssistantMemorySource>();
+  for (const s of existing ?? []) {
+    byKey.set(sourceIdentityKey(s), s);
+  }
+  let addedCount = 0;
+  for (const s of incoming ?? []) {
+    const key = sourceIdentityKey(s);
+    if (!byKey.has(key)) {
+      addedCount += 1;
+      byKey.set(key, s);
+    } else {
+      const prev = byKey.get(key)!;
+      byKey.set(key, { ...prev, ...s, at: Math.max(prev.at, s.at) });
+    }
+  }
+  const merged = [...byKey.values()]
+    .sort((a, b) => b.at - a.at)
+    .slice(0, ASSISTANT_MEMORY_LIMITS.maxSourcesPerNode);
+  return { merged, addedCount };
+}
+
+function normalizeMemorySources(raw: unknown, fallbackAt: number): AssistantMemorySource[] {
+  if (!Array.isArray(raw)) return [];
+  const parsed: AssistantMemorySource[] = [];
+  for (const item of raw) {
+    const src = normalizeMemorySource(item, fallbackAt);
+    if (src) parsed.push(src);
+  }
+  return mergeMemorySources(undefined, parsed).merged;
 }
 
 function normalizeTags(raw: unknown): string[] {
@@ -520,6 +652,25 @@ export class MemoryMeshStore {
       const want = filter.category.trim().toLowerCase();
       list = list.filter((n) => (n.category ?? "").toLowerCase() === want);
     }
+    if (filter.sourceKind && VALID_SOURCE_KINDS.has(filter.sourceKind)) {
+      list = list.filter((n) => n.sources?.some((s) => s.kind === filter.sourceKind));
+    }
+    if (typeof filter.agentKey === "string" && filter.agentKey.trim()) {
+      const wantAgent = filter.agentKey.trim();
+      list = list.filter((n) => n.sources?.some((s) => s.agentKey === wantAgent));
+    }
+    if (typeof filter.taskId === "string" && filter.taskId.trim()) {
+      const wantTask = filter.taskId.trim();
+      list = list.filter(
+        (n) =>
+          n.linkedTaskIds?.includes(wantTask) ||
+          n.sources?.some((s) => s.taskId === wantTask),
+      );
+    }
+    if (typeof filter.spaceName === "string" && filter.spaceName.trim()) {
+      const wantSpace = filter.spaceName.trim().toLowerCase();
+      list = list.filter((n) => n.sources?.some((s) => (s.spaceName ?? "").toLowerCase() === wantSpace));
+    }
     if (typeof filter.limit === "number" && Number.isFinite(filter.limit) && filter.limit > 0) {
       const cap = Math.min(Math.floor(filter.limit), ASSISTANT_MEMORY_LIMITS.maxNodes);
       list = list.slice(0, cap);
@@ -685,6 +836,46 @@ export class MemoryMeshStore {
       );
       created.push(edge);
     }
+    // Structural auto-links: connect memories sharing a bound calendar task or same space/agent origin.
+    if (created.length < ASSISTANT_MEMORY_LIMITS.maxAutoLinksPerWrite && this.edges.size < ASSISTANT_MEMORY_LIMITS.maxEdges) {
+      const myTasks = new Set(node.linkedTaskIds ?? []);
+      const myAgents = new Set((node.sources ?? []).map((s) => s.agentKey).filter((x): x is string => Boolean(x)));
+      const mySpaces = new Set((node.sources ?? []).map((s) => s.spaceName?.toLowerCase()).filter((x): x is string => Boolean(x)));
+      if (myTasks.size > 0 || myAgents.size > 0 || mySpaces.size > 0) {
+        const peers = [...this.nodes.values()]
+          .filter((other) => other.id !== node.id && other.validity !== "historical")
+          .sort((a, b) => b.updatedAt - a.updatedAt);
+        for (const other of peers) {
+          if (created.length >= ASSISTANT_MEMORY_LIMITS.maxAutoLinksPerWrite) break;
+          if (this.edges.size >= ASSISTANT_MEMORY_LIMITS.maxEdges) break;
+          if (this.findEdgeBetween(node.id, other.id)) continue;
+          const sharedTask = (other.linkedTaskIds ?? []).find((t) => myTasks.has(t));
+          const sharedAgent = !sharedTask && (other.sources ?? []).some((s) => s.agentKey && myAgents.has(s.agentKey));
+          const sharedSpace =
+            !sharedTask &&
+            !sharedAgent &&
+            (other.sources ?? []).find((s) => s.spaceName && mySpaces.has(s.spaceName.toLowerCase()))?.spaceName;
+          if (!sharedTask && !sharedAgent && !sharedSpace) continue;
+          const edge = this.upsertEdgeInTx(
+            {
+              sourceId: node.id,
+              targetId: other.id,
+              relation: "related",
+              weight: sharedTask ? STRUCTURAL_LINK_TASK_WEIGHT : STRUCTURAL_LINK_CONTEXT_WEIGHT,
+              origin: "auto",
+              reason: sharedTask
+                ? "关联同一日历任务"
+                : sharedAgent
+                  ? "来自同一 Agent 会话"
+                  : `同一空间：${sharedSpace}`,
+            },
+            now,
+            "auto",
+          );
+          created.push(edge);
+        }
+      }
+    }
     return created;
   }
 
@@ -716,10 +907,30 @@ export class MemoryMeshStore {
     const sourceQuote = cleanText(input.sourceQuote, ASSISTANT_MEMORY_LIMITS.maxQuoteChars) || undefined;
     const appliesTo = cleanSingleLine(input.appliesTo, MAX_APPLIES_TO_CHARS) || undefined;
     const falsifiedBy = cleanSingleLine(input.falsifiedBy, MAX_FALSIFIED_BY_CHARS) || undefined;
+    const topicKey = normalizeTopicKey(input.topicKey);
+    const incomingSources = normalizeMemorySources(input.sources, now);
+    const incomingTaskIds = normalizeLinkedTaskIds([
+      ...(Array.isArray(input.linkedTaskIds) ? input.linkedTaskIds : []),
+      ...incomingSources.map((s) => s.taskId).filter((x): x is string => Boolean(x)),
+    ]);
+    const evolutionReason = cleanSingleLine(input.evolutionReason, MAX_EVOLUTION_REASON_CHARS) || undefined;
 
-    // Exact-fact deduplication: keep a single canonical node and bump independent observation count if needed.
+    // 2-tier deterministic consolidation:
+    // 1) Canonical topicKey match (evolves in place without fragmenting or snowball-concatenating),
+    //    strictly respecting RFC A3: inferred auto-capture NEVER overwrites an owner or pinned rule.
+    // 2) Exact normalized fact match (merges tags, provenance sources, and linked tasks).
     const normFact = fact.toLowerCase();
-    const existing = [...this.nodes.values()].find((n) => n.fact.toLowerCase() === normFact);
+    const topicMatch = topicKey
+      ? [...this.nodes.values()].find((n) => n.validity !== "historical" && n.topicKey === topicKey)
+      : undefined;
+    const protectedTopicOwner =
+      Boolean(topicMatch) &&
+      authority === "inferred" &&
+      (topicMatch!.authority === "owner" || topicMatch!.pinned) &&
+      topicMatch!.fact.toLowerCase() !== normFact;
+    const existing = protectedTopicOwner
+      ? [...this.nodes.values()].find((n) => n.fact.toLowerCase() === normFact)
+      : topicMatch ?? [...this.nodes.values()].find((n) => n.fact.toLowerCase() === normFact);
     if (!existing && this.nodes.size >= ASSISTANT_MEMORY_LIMITS.maxNodes) {
       throw new ConfigError(400, "bad_request", `云端记忆已达上限（${ASSISTANT_MEMORY_LIMITS.maxNodes} 条）`);
     }
@@ -731,6 +942,21 @@ export class MemoryMeshStore {
       if (existing) {
         replaced = true;
         const mergedTags = normalizeTags([...existing.tags, ...tags]);
+        const { merged: mergedSources, addedCount: addedSources } = mergeMemorySources(existing.sources, incomingSources);
+        const mergedTaskIds = normalizeLinkedTaskIds([...(existing.linkedTaskIds ?? []), ...incomingTaskIds]);
+        const factChanged = existing.fact !== fact;
+        const nextEvolution: AssistantMemoryEvolution[] | undefined = factChanged
+          ? [
+              ...(existing.evolution ?? []),
+              {
+                version: existing.version,
+                previousFact: existing.fact,
+                reason: evolutionReason ?? "同主题自动更新",
+                at: now,
+              },
+            ].slice(-ASSISTANT_MEMORY_LIMITS.maxEvolutionEntries)
+          : existing.evolution;
+        const sourceIncrement = incomingSources.length > 0 ? addedSources : 1;
         saved = {
           ...existing,
           fact,
@@ -741,11 +967,16 @@ export class MemoryMeshStore {
           authority: authority === "owner" ? "owner" : existing.authority,
           validity: "current",
           confidence: input.confidence !== undefined ? confidence : existing.confidence,
-          sourceCount: existing.sourceCount + 1,
+          sourceCount: existing.sourceCount + sourceIncrement,
           pinned: input.pinned !== undefined ? pinned : existing.pinned,
+          version: factChanged ? existing.version + 1 : existing.version,
           ...(sourceQuote ? { sourceQuote } : existing.sourceQuote ? { sourceQuote: existing.sourceQuote } : {}),
           ...(appliesTo ? { appliesTo } : existing.appliesTo ? { appliesTo: existing.appliesTo } : {}),
           ...(falsifiedBy ? { falsifiedBy } : existing.falsifiedBy ? { falsifiedBy: existing.falsifiedBy } : {}),
+          ...(topicKey ? { topicKey } : existing.topicKey ? { topicKey: existing.topicKey } : {}),
+          ...(mergedSources.length ? { sources: mergedSources } : {}),
+          ...(mergedTaskIds.length ? { linkedTaskIds: mergedTaskIds } : {}),
+          ...(nextEvolution?.length ? { evolution: nextEvolution } : {}),
           updatedAt: now,
         };
       } else {
@@ -759,7 +990,7 @@ export class MemoryMeshStore {
           authority,
           validity: "current",
           confidence,
-          sourceCount: 1,
+          sourceCount: Math.max(1, incomingSources.length),
           pinned,
           version: 1,
           recallCount: 0,
@@ -768,6 +999,9 @@ export class MemoryMeshStore {
           ...(sourceQuote ? { sourceQuote } : {}),
           ...(appliesTo ? { appliesTo } : {}),
           ...(falsifiedBy ? { falsifiedBy } : {}),
+          ...(!protectedTopicOwner && topicKey ? { topicKey } : {}),
+          ...(incomingSources.length ? { sources: incomingSources } : {}),
+          ...(incomingTaskIds.length ? { linkedTaskIds: incomingTaskIds } : {}),
         };
       }
 
@@ -776,6 +1010,19 @@ export class MemoryMeshStore {
         .run(saved.id, saved.createdAt, saved.updatedAt, this.sealJson(saved));
       this.nodes.set(saved.id, saved);
 
+      if (protectedTopicOwner && topicMatch) {
+        this.upsertEdgeInTx(
+          {
+            sourceId: saved.id,
+            targetId: topicMatch.id,
+            relation: "supplement",
+            origin: "assistant",
+            reason: "同主题自动观察（保留主人钉选规则不覆盖）",
+          },
+          now,
+          "assistant",
+        );
+      }
       if (Array.isArray(input.linkTo)) {
         for (const link of input.linkTo) {
           if (!link || typeof link !== "object" || typeof link.targetId !== "string") continue;
@@ -889,6 +1136,22 @@ export class MemoryMeshStore {
         : patch.falsifiedBy !== undefined
           ? cleanSingleLine(patch.falsifiedBy, MAX_FALSIFIED_BY_CHARS) || undefined
           : existing.falsifiedBy;
+    const nextTopicKey =
+      patch.topicKey === null
+        ? undefined
+        : patch.topicKey !== undefined
+          ? normalizeTopicKey(patch.topicKey)
+          : existing.topicKey;
+    const incomingPatchSources = patch.sources !== undefined ? normalizeMemorySources(patch.sources, now) : undefined;
+    const sourceMerge =
+      incomingPatchSources !== undefined
+        ? mergeMemorySources(existing.sources, incomingPatchSources)
+        : undefined;
+    const nextSources = sourceMerge ? sourceMerge.merged : existing.sources;
+    const nextLinkedTaskIds =
+      patch.linkedTaskIds !== undefined
+        ? normalizeLinkedTaskIds(patch.linkedTaskIds)
+        : existing.linkedTaskIds;
 
     const updated: StoredMemoryNode = {
       ...existing,
@@ -899,12 +1162,16 @@ export class MemoryMeshStore {
       temporalKind: patch.temporalKind ?? existing.temporalKind,
       validity: patch.validity ?? existing.validity,
       confidence: patch.confidence !== undefined ? clampUnit(Number(patch.confidence)) : existing.confidence,
+      sourceCount: existing.sourceCount + (sourceMerge?.addedCount ?? 0),
       pinned: patch.pinned !== undefined ? patch.pinned === true : existing.pinned,
       version: nextVersion,
       updatedAt: now,
       ...(nextSourceQuote ? { sourceQuote: nextSourceQuote } : { sourceQuote: undefined }),
       ...(nextAppliesTo ? { appliesTo: nextAppliesTo } : { appliesTo: undefined }),
       ...(nextFalsifiedBy ? { falsifiedBy: nextFalsifiedBy } : { falsifiedBy: undefined }),
+      ...(nextTopicKey ? { topicKey: nextTopicKey } : { topicKey: undefined }),
+      ...(nextSources?.length ? { sources: nextSources } : { sources: undefined }),
+      ...(nextLinkedTaskIds?.length ? { linkedTaskIds: nextLinkedTaskIds } : { linkedTaskIds: undefined }),
       ...(nextEvolution?.length ? { evolution: nextEvolution } : {}),
     };
     // Strip explicit undefined optional keys for compact sealed JSON.
@@ -913,6 +1180,9 @@ export class MemoryMeshStore {
     if (updated.sourceQuote === undefined) delete updated.sourceQuote;
     if (updated.appliesTo === undefined) delete updated.appliesTo;
     if (updated.falsifiedBy === undefined) delete updated.falsifiedBy;
+    if (updated.topicKey === undefined) delete updated.topicKey;
+    if (updated.sources === undefined) delete updated.sources;
+    if (updated.linkedTaskIds === undefined) delete updated.linkedTaskIds;
 
     this.db.exec("BEGIN IMMEDIATE");
     try {

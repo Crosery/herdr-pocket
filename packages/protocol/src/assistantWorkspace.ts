@@ -211,6 +211,8 @@ export interface WorkspaceTask {
   source: TaskSource;
   sourceRef?: string;
   sourceUrl?: string;
+  /** Cloud memory node IDs bidirectionally linked with this calendar task. */
+  linkedMemoryIds?: string[];
   dispatchedAt?: number;
   trace?: TaskExecutionTrace;
   createdAt: number;

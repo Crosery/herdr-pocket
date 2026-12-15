@@ -655,6 +655,8 @@ function cloneMemoryNode(node: AssistantMemoryNode): AssistantMemoryNode {
   return {
     ...node,
     tags: [...node.tags],
+    ...(node.sources ? { sources: node.sources.map((s) => ({ ...s })) } : {}),
+    ...(node.linkedTaskIds ? { linkedTaskIds: [...node.linkedTaskIds] } : {}),
     ...(node.evolution ? { evolution: node.evolution.map((ev) => ({ ...ev })) } : {}),
   };
 }
@@ -688,6 +690,13 @@ function ensureDemoMemories(): void {
       updatedAt: now - 3 * d,
       sourceQuote: "以后每次只要我说了，你才发正式版本；没说的话，默认只发测试版本就行了。",
       appliesTo: "Herdr Pocket 多端发版流程",
+      sources: [
+        {
+          kind: "chat",
+          excerpt: "默认只发测试预发布版本",
+          at: now - 3 * d,
+        },
+      ],
       evolution: [
         {
           version: 1,
@@ -761,6 +770,19 @@ function ensureDemoMemories(): void {
       id: "mem-proj-mesh",
       fact: "正在把小羊助理升级成云端 SQLite 网状联想记忆，并用 Rust WASM 加速多跳检索。",
       summary: "云端网状记忆 + Rust 检索引擎",
+      topicKey: "space:herdr-pocket:memory-mesh",
+      sources: [
+        {
+          kind: "agent_turn",
+          spaceName: "herdr手机端",
+          agentKey: "demo-mac/hc:pocket-dev",
+          agentTitle: "云端网状记忆升级",
+          harness: "omp",
+          excerpt: "完成多端网状联想记忆与自动来源关联",
+          at: now - 2 * h,
+        },
+      ],
+      linkedTaskIds: ["demo-task-memory-mesh"],
       category: "当前项目",
       tags: ["记忆网", "Rust", "SQLite"],
       temporalKind: "current_state",

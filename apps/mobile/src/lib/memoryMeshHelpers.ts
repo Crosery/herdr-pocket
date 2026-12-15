@@ -12,6 +12,8 @@ import {
   type AssistantMemoryEdgeRelation,
   type AssistantMemoryMeshStats,
   type AssistantMemoryNode,
+  type AssistantMemorySource,
+  type AssistantMemorySourceKind,
   type AssistantMemoryTemporalKind,
   type AssistantMemoryTier,
   type AssistantMemoryValidity,
@@ -76,6 +78,42 @@ export const MEMORY_VALIDITY_LABELS: Readonly<Record<AssistantMemoryValidity, st
   disputed: "有冲突",
   historical: "历史",
 };
+
+export const MEMORY_SOURCE_KIND_LABELS: Readonly<Record<AssistantMemorySourceKind, string>> = {
+  chat: "对话",
+  voice: "语音",
+  agent_turn: "Agent",
+  calendar_task: "日历任务",
+  notice: "通知卡片",
+  manual: "手动",
+};
+
+/** Returns the most recent structured source attached to a memory node, if any. */
+export function primaryMemorySource(node: AssistantMemoryNode): AssistantMemorySource | null {
+  return node.sources && node.sources.length > 0 ? node.sources[0]! : null;
+}
+
+/** Formats a compact provenance label for list rows and detail chips. */
+export function formatMemorySourceLabel(src: AssistantMemorySource): string {
+  const base = MEMORY_SOURCE_KIND_LABELS[src.kind] ?? src.kind;
+  if (src.kind === "agent_turn") {
+    const detail = src.spaceName || src.agentTitle || src.harness;
+    return detail ? `${base} · ${detail}` : base;
+  }
+  if (src.kind === "calendar_task") {
+    const detail = src.taskTitle || src.taskId;
+    return detail ? `${base} · ${detail}` : base;
+  }
+  return base;
+}
+
+/** Formats a brief source tag for the single quiet meta line on mobile memory rows. */
+export function formatMemoryNodeSourceBrief(node: AssistantMemoryNode): string | null {
+  const src = primaryMemorySource(node);
+  if (src) return formatMemorySourceLabel(src);
+  if (node.linkedTaskIds && node.linkedTaskIds.length > 0) return "关联任务";
+  return null;
+}
 
 export const MEMORY_AUTHORITY_LABELS: Readonly<Record<AssistantMemoryAuthority, string>> = {
   owner: "主人明确",

@@ -85,7 +85,7 @@ import { UnifloAdapter, harnessId, isTodoToolName } from "./uniflo.ts";
 import { parseLoopbackUnifloBind, UnifloDaemonSupervisor } from "./unifloSupervisor.ts";
 import { SessionHints, isFdSupportedHarness, type DarwinFdProbeTarget } from "./sessionhint.ts";
 import { ProcessStarts } from "./procstart.ts";
-import { AgentSessionRestorer } from "./sessionRestore.ts";
+import { AgentSessionRestorer, HOST_DEFAULT_MAX_RESUMES_PER_BOOT } from "./sessionRestore.ts";
 import { buildSessionPageSnapshot, detectSessionPageRewind, type SessionPageSnapshot } from "./sessionRewind.ts";
 import { base, cleanTitle, debounce } from "./util.ts";
 import { InputWaits } from "./waiting.ts";
@@ -650,6 +650,11 @@ export class Host {
   private scannedIdleSigByAgent = new Map<string, string>();
   /** Native `herdr` TUI agents whose current `"done"` state has been marked seen via `agent.seen`. */
   private herdrSeenDoneKeys = new Set<string>();
+  /**
+   * Non-working sessions quietly restored in the background after crash/reboot.
+   * Suppressed from raising "needs attention" / "completed" popups until the user explicitly interacts with them.
+   */
+  private quietRestoredByAddr = new Map<string, { harness: string; syncedSeenTurn?: number }>();
   /** Short-lived cache when desktop Herdr window is closed so repeated creates skip redundant IPC failures. */
   private herdrWindowClosedUntil = 0;
   private lastHerdrWorkspacesAt = 0;
@@ -1106,6 +1111,18 @@ export class Host {
         !this.opts.readOnly &&
         this.opts.config.autoResume !== false &&
         process.env.HERDR_POCKET_AUTO_RESUME !== "0",
+      autoResumeMode: () => {
+        const envMode = process.env.HERDR_POCKET_AUTO_RESUME_MODE?.trim();
+        if (envMode === "working_only" || envMode === "working_first") return envMode;
+        return this.opts.config.autoResumeMode === "working_only" ? "working_only" : "working_first";
+      },
+      maxResumesPerBoot: (() => {
+        const raw = Number(process.env.HERDR_POCKET_MAX_RESUMES_PER_BOOT);
+        return Number.isFinite(raw) && raw >= 1 ? Math.floor(raw) : HOST_DEFAULT_MAX_RESUMES_PER_BOOT;
+      })(),
+      onQuietSessionRestored: ({ address, harness }) => {
+        this.quietRestoredByAddr.set(address, { harness });
+      },
       getTerminals: () => this.hc.terminals,
       refreshLiveTerminals: () => this.hc.list(),
       listAllTerminals: () => this.hc.listAll(),
@@ -1202,6 +1219,7 @@ export class Host {
       kind === "files" ||
       kind === "browser" ||
       kind === "session.bind" ||
+      kind === "restore" ||
       ((kind === "rpc" || kind === "rpc.read") && ms >= 1000);
     if (shouldMirror) {
       const suffix = data && Object.keys(data).length > 0 ? ` ${JSON.stringify(data)}` : "";
@@ -1736,6 +1754,34 @@ export class Host {
         return next;
       }
       const rawTerm = this.hc.terminals.get(next.localId);
+      const quietRestore = this.quietRestoredByAddr.get(next.localId);
+      if (quietRestore && !next.isShell && !isExitedToShell(next)) {
+        // Silently advance `herdr.seen` if CLI startup bumped `turn` so background-restored idle sessions never flash `"done"`.
+        if (rawTerm && HcAdapter.status(rawTerm) === "done") {
+          const effectiveTurn = typeof rawTerm.turn === "number" && Number.isFinite(rawTerm.turn) && rawTerm.turn > 0 ? rawTerm.turn : 0;
+          if (quietRestore.syncedSeenTurn !== effectiveTurn) {
+            quietRestore.syncedSeenTurn = effectiveTurn;
+            this.hc.recordSeenWatermark(next.localId, effectiveTurn);
+            if (!this.opts.readOnly) {
+              void this.hc.label(next.localId, { "herdr.seen": String(effectiveTurn) }).catch(() => {});
+            }
+          }
+        }
+        this.activeInteractionByAgent.delete(next.key);
+        this.liveQuestionToolByAgent.delete(next.key);
+        if (next.status !== "working") {
+          return {
+            ...next,
+            status: "idle" as const,
+            statusKind: undefined,
+            statusNote: undefined,
+            errored: undefined,
+            interaction: undefined,
+            restoredQuiet: true,
+          };
+        }
+        return { ...next, restoredQuiet: true };
+      }
       const rawStatus = rawTerm ? HcAdapter.status(rawTerm) : next.status;
       const prevRaw = this.lastRawStatusByAgent.get(next.key);
       if (!prevRaw || prevRaw.status !== rawStatus) {
@@ -1839,6 +1885,12 @@ export class Host {
     });
     const enriched = this.waits.decorate(normalized);
     const liveKeys = new Set(enriched.map(a => a.key));
+    if (this.quietRestoredByAddr.size > 0) {
+      const liveHcAddrs = new Set(enriched.filter((a) => a.source === "hc").map((a) => a.localId));
+      for (const addr of [...this.quietRestoredByAddr.keys()]) {
+        if (!liveHcAddrs.has(addr)) this.quietRestoredByAddr.delete(addr);
+      }
+    }
     if (this.runtimeDemand.size) {
       const bindings = new Set(enriched.map(binding));
       for (const key of this.runtimeDemand) if (!bindings.has(key)) this.runtimeDemand.delete(key);
@@ -1976,7 +2028,10 @@ export class Host {
     const agent = this.agents.find((x) => x.sessionKey === sessionKey || x.sessionKey === rootKey);
     if (!agent) return;
     if (agent.sessionKey === sessionKey) {
-      if (ev.kind === "user_message") this.peerTimeline.projectMany(ev, peerRef(agent), (k, id) => this.resolvePeerSender(k, id));
+      if (ev.kind === "user_message") {
+        if (agent.source === "hc") this.quietRestoredByAddr.delete(agent.localId);
+        this.peerTimeline.projectMany(ev, peerRef(agent), (k, id) => this.resolvePeerSender(k, id));
+      }
       if (this.todoFor(agent)?.observe(ev)) this.publish();
       const isForegroundWorkEvent =
         ev.kind === "turn_start" ||
@@ -4406,6 +4461,7 @@ export class Host {
     const now = Date.now();
     const inspectable = this.agents.filter((a) => {
       if (a.isShell || isExitedToShell(a) || a.source !== "hc" || this.sendQueues.has(a.key)) return false;
+      if (this.quietRestoredByAddr.has(a.localId)) return false;
       if (
         a.status === "working" ||
         a.status === "blocked" ||
@@ -5174,6 +5230,7 @@ export class Host {
           };
         });
       }
+      if (a.source === "hc") this.quietRestoredByAddr.delete(a.localId);
       const delivery = p.delivery === "steer" ? "steer" : "auto";
       const queued = this.enqueueSend(a, p.text, p.enter !== false, delivery);
       if (p.enter !== false) {
@@ -5201,7 +5258,10 @@ export class Host {
       const a = this.resolve(p.agent);
       if (!Array.isArray(p.keys) || !p.keys.length || p.keys.length > 32 || !p.keys.every((k) => typeof k === "string"))
         throw new RpcFailure("bad_request", "keys must be a non-empty list");
-      if (a.source === "hc") await this.hc.keys(a.localId, p.keys);
+      if (a.source === "hc") {
+        this.quietRestoredByAddr.delete(a.localId);
+        await this.hc.keys(a.localId, p.keys);
+      }
       else await this.herdr.keys(a.localId, p.keys);
       if (this.activeInteractionByAgent.has(a.key) || this.liveQuestionToolByAgent.has(a.key)) {
         this.scheduleInteractionRescan();
@@ -5215,6 +5275,7 @@ export class Host {
       if (typeof p.data !== "string" || !p.data || p.data.length > MAX_TERMINAL_INPUT_BYTES) {
         throw new RpcFailure("bad_request", "data is required");
       }
+      if (a.source === "hc") this.quietRestoredByAddr.delete(a.localId);
       const inputId = typeof p.inputId === "string" && p.inputId ? p.inputId : "";
       const inflightKey = inputId ? `${a.key}\0${inputId}` : "";
       if (inputId) {
@@ -6532,6 +6593,7 @@ export class Host {
       this.writable();
       const a = this.resolve(p.agent);
       if (a.source === "hc") {
+        this.quietRestoredByAddr.delete(a.localId);
         let t = this.hc.terminals.get(a.localId);
         const isDemotedOrDone =
           a.status === "done" ||

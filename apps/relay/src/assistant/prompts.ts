@@ -139,24 +139,31 @@ export function wakeFinished(m: {
   handle: string;
   harness: string;
   device: string;
+  space?: string;
   duration: string;
   subagents: number;
   key: string;
   reminder?: string;
+  linkedTasks?: string;
   asked?: string;
   /** The person's own words behind `asked`, when the assistant relayed it. */
   spoken?: string;
+  /** Complete multi-step inputs & outputs captured from running -> done when several exchanges occurred. */
+  trajectory?: string;
   first?: string;
   said?: string;
   did?: string;
   terminal?: string;
 }): string {
+  const spacePart = m.space ? ` | 空间：${m.space}` : "";
   return sections(
-    [`[叫醒] ${m.handle} 停下来了。`, `程序：${m.harness} | 电脑：${m.device} | 这一轮跑了：${m.duration} | 还在跑的子 agent：${m.subagents} 个`, `key：${m.key}`],
+    [`[叫醒] ${m.handle} 停下来了。`, `程序：${m.harness} | 电脑：${m.device}${spacePart} | 这一轮跑了：${m.duration} | 还在跑的子 agent：${m.subagents} 个`, `key：${m.key}`],
     [
       ["我之前交代你的：", m.reminder],
+      ["相关日历任务：", m.linkedTasks],
       ["我让它做的：", m.asked],
       ["我交代时的原话（你整理成上面那条发给它的）：", m.spoken],
+      ["本轮从运行到完成的中间过程：", m.trajectory],
       ["最初的任务：", m.first],
       ["它最后说的：", m.said],
       ["它最后做的：", m.did],

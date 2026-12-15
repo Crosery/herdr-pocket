@@ -166,6 +166,11 @@ export interface Agent {
   /** True for plain shells; the app hides them by default. */
   isShell: boolean;
   /**
+   * True when hostd quietly auto-restored a previously non-working session in the background.
+   * Clients and the assistant suppress "needs attention" / "completed" popups until the user interacts with it.
+   */
+  restoredQuiet?: boolean;
+  /**
    * True when an agent tab fell back to a bare shell (e.g. crashed/killed while Herdr metadata
    * still keeps `harness` and `isShell: false` for tab placement). `agentProgram()` reports `"shell"`.
    */
@@ -3743,6 +3748,8 @@ export interface Notice {
   /** A few more lines for the chat (plain text or simple markdown); never read aloud. */
   details?: string;
   agent?: string;
+  /** Calendar task id when this notice came from a scheduled calendar task trigger. */
+  taskId?: string;
   ts: number;
 }
 
@@ -3829,6 +3836,32 @@ export type AssistantMemoryEdgeRelation =
 /** Origin of an associative edge. */
 export type AssistantMemoryEdgeOrigin = "auto" | "assistant" | "owner";
 
+/** Channel/surface that originated or reinforced a memory node. */
+export type AssistantMemorySourceKind =
+  | "chat"
+  | "voice"
+  | "agent_turn"
+  | "calendar_task"
+  | "notice"
+  | "manual";
+
+/** Structured provenance link attached to a memory node (supports one-click jump back). */
+export interface AssistantMemorySource {
+  kind: AssistantMemorySourceKind;
+  deviceId?: string;
+  deviceName?: string;
+  spaceName?: string;
+  agentKey?: string;
+  agentTitle?: string;
+  harness?: string;
+  sessionKey?: string;
+  taskId?: string;
+  taskTitle?: string;
+  noticeId?: string;
+  excerpt?: string;
+  at: number;
+}
+
 /** Historical snapshot recorded whenever a memory evolves ("曾觉得… -> 现在觉得…"). */
 export interface AssistantMemoryEvolution {
   version: number;
@@ -3864,6 +3897,12 @@ export interface AssistantMemoryNode {
   sourceQuote?: string;
   appliesTo?: string;
   falsifiedBy?: string;
+  /** Canonical topic/slot key for in-place evolution (prevents duplicate fragment nodes). */
+  topicKey?: string;
+  /** Structured provenance observations (agent turns, calendar tasks, chat, voice, manual). */
+  sources?: AssistantMemorySource[];
+  /** Calendar task IDs explicitly bound to this memory node. */
+  linkedTaskIds?: string[];
   evolution?: AssistantMemoryEvolution[];
 }
 
@@ -3934,6 +3973,10 @@ export interface AssistantMemoryCreateInput {
   sourceQuote?: string;
   appliesTo?: string;
   falsifiedBy?: string;
+  topicKey?: string;
+  sources?: AssistantMemorySource[];
+  linkedTaskIds?: string[];
+  evolutionReason?: string;
   linkTo?: Array<{ targetId: string; relation?: AssistantMemoryEdgeRelation; weight?: number; reason?: string }>;
 }
 
@@ -3949,6 +3992,9 @@ export interface AssistantMemoryPatchInput {
   sourceQuote?: string | null;
   appliesTo?: string | null;
   falsifiedBy?: string | null;
+  topicKey?: string | null;
+  sources?: AssistantMemorySource[];
+  linkedTaskIds?: string[];
   evolutionReason?: string;
 }
 
@@ -3971,6 +4017,11 @@ export const ASSISTANT_MEMORY_LIMITS = {
   maxTagsPerNode: 12,
   maxTagChars: 32,
   maxQuoteChars: 320,
+  maxTopicKeyChars: 96,
+  maxSourcesPerNode: 12,
+  maxLinkedTaskIds: 12,
+  maxSourceExcerptChars: 200,
+  maxSourceLabelChars: 96,
   maxEvolutionEntries: 12,
   maxSearchLimit: 50,
   defaultSearchLimit: 12,

@@ -37,6 +37,7 @@ import {
   type AssistantMemoryCreateInput,
   type AssistantMemoryEdgeInput,
   type AssistantMemoryPatchInput,
+  type AssistantMemorySourceKind,
   type AssistantMemoryTemporalKind,
   type AssistantMemoryTier,
   type AssistantMemoryValidity,
@@ -1418,6 +1419,10 @@ export class Relay {
           category: sp.get("category") ?? undefined,
           kind: (sp.get("kind") as AssistantMemoryTemporalKind | null) ?? undefined,
           validity: (sp.get("validity") as AssistantMemoryValidity | null) ?? undefined,
+          sourceKind: (sp.get("sourceKind") as AssistantMemorySourceKind | null) ?? undefined,
+          agentKey: sp.get("agentKey") ?? undefined,
+          taskId: sp.get("taskId") ?? undefined,
+          spaceName: sp.get("spaceName") ?? undefined,
           ...(pinned !== undefined ? { pinned } : {}),
           ...(parsedLimit !== undefined && Number.isFinite(parsedLimit) && parsedLimit > 0 ? { limit: parsedLimit } : {}),
         });

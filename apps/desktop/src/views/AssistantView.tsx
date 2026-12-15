@@ -84,7 +84,7 @@ import {
   loadAssistantConfig,
   sendToAssistant,
 } from "../lib/assistant";
-import { openSettingsFrame } from "../shell/shellStore";
+import { openSettingsFrame, openTasksTab } from "../shell/shellStore";
 import {
   appendAgentDriverNotice,
   assistantDriverStore,
@@ -1455,6 +1455,10 @@ function AssistantBubble({
             {n.agent ? (
               <button type="button" className="assistant-card-cta" onClick={() => onOpenAgent(n.agent!)}>
                 打开相关 Agent →
+              </button>
+            ) : n.taskId ? (
+              <button type="button" className="assistant-card-cta" onClick={() => openTasksTab()}>
+                查看关联任务 →
               </button>
             ) : null}
           </div>

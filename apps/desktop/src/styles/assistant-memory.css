@@ -859,6 +859,47 @@
   padding: 6px 2px;
 }
 
+.amm-provenance-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+}
+
+.amm-provenance-chip {
+  appearance: none;
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  max-width: 100%;
+  min-width: 0;
+  height: 26px;
+  padding: 0 9px;
+  border-radius: var(--r-pill);
+  border: 1px solid var(--divider);
+  background: var(--surface-2);
+  color: var(--muted);
+  font: inherit;
+  font-size: calc(11.5px * var(--ts, 1));
+}
+
+.amm-provenance-chip.is-clickable {
+  cursor: pointer;
+  color: var(--ink);
+  transition: background-color 0.14s ease, border-color 0.14s ease;
+}
+
+.amm-provenance-chip.is-clickable:hover {
+  background: var(--surface);
+  border-color: var(--ink);
+}
+
+.amm-provenance-chip.is-clickable:focus-visible {
+  outline: none;
+  box-shadow: var(--ring-focus);
+}
+
 .amm-modal-footer {
   display: flex;
   justify-content: flex-end;

@@ -1,6 +1,7 @@
 import { randomUUID } from "node:crypto";
 import type { DatabaseSync } from "node:sqlite";
 import {
+  ASSISTANT_MEMORY_LIMITS,
   TASK_SCHEDULED_TIME_RE,
   isValidCalendarDateKey,
   WORKSPACE_LIMITS,
@@ -46,7 +47,7 @@ function validChange(p: unknown): p is WorkspaceWrite {
       optionalTexts(v, "description") && (v.linkedFeedId === undefined || id(v.linkedFeedId)) &&
       (v.feedKind === undefined || (v.kind === "rss" && v.feedKind === "rss") || (v.kind === "github" && oneOf(v.feedKind, "github-issues github-releases")));
   }
-  return only(v, "id title goal notes dateKey scheduledTime triggerAt triggerAssistant lastTriggeredAt status priority assigneeAgentKey assigneeLabel spaceKey source sourceRef sourceUrl dispatchedAt createdAt updatedAt trace") &&
+  return only(v, "id title goal notes dateKey scheduledTime triggerAt triggerAssistant lastTriggeredAt status priority assigneeAgentKey assigneeLabel spaceKey source sourceRef sourceUrl linkedMemoryIds dispatchedAt createdAt updatedAt trace") &&
     text(v.title) && text(v.dateKey) && (v.dateKey === "backlog" || isValidCalendarDateKey(v.dateKey)) &&
     (v.scheduledTime === undefined || (text(v.scheduledTime) && (v.scheduledTime === "" || TASK_SCHEDULED_TIME_RE.test(v.scheduledTime)))) &&
     (v.triggerAt === undefined || timestamp(v.triggerAt)) &&
@@ -54,7 +55,9 @@ function validChange(p: unknown): p is WorkspaceWrite {
     (v.triggerAssistant !== true || timestamp(v.triggerAt) || (v.dateKey !== "backlog" && text(v.scheduledTime) && TASK_SCHEDULED_TIME_RE.test(v.scheduledTime))) &&
     (v.lastTriggeredAt === undefined || timestamp(v.lastTriggeredAt)) &&
     oneOf(v.status, "todo doing review done") && oneOf(v.priority, "p0 p1 p2") && oneOf(v.source, "manual assistant hrp upstream") &&
-    optionalTexts(v, "goal notes assigneeAgentKey assigneeLabel spaceKey sourceRef sourceUrl") && timestamp(v.updatedAt) &&
+    optionalTexts(v, "goal notes assigneeAgentKey assigneeLabel spaceKey sourceRef sourceUrl") &&
+    (v.linkedMemoryIds === undefined || (Array.isArray(v.linkedMemoryIds) && v.linkedMemoryIds.length <= ASSISTANT_MEMORY_LIMITS.maxLinkedTaskIds && v.linkedMemoryIds.every((m) => id(m)))) &&
+    timestamp(v.updatedAt) &&
     (v.dispatchedAt === undefined || timestamp(v.dispatchedAt)) && (v.trace === undefined || validTrace(v.trace));
 }
 

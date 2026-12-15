@@ -2,11 +2,14 @@ import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   AlertTriangle,
   ArrowUpRight,
+  Bot,
+  Calendar,
   ChevronDown,
   GitBranch,
   History,
   Link2,
   List,
+  MessageSquare,
   Pencil,
   Pin,
   PinOff,
@@ -64,10 +67,13 @@ import {
   filterMemoryNodes,
   formatEngineLabel,
   formatHopLabel,
+  formatMemoryNodeSourceBrief,
   formatMemoryPercent,
+  formatMemorySourceLabel,
   formatMemoryTimestamp,
   type MemoryFilterKey,
 } from "../../lib/assistantMemoryGraph";
+import { closeSettingsFrame, openAgentTab, openTasksTab } from "../../shell/shellStore";
 import "../../styles/assistant-memory.css";
 
 export const MEMORY_SEARCH_DEBOUNCE_MS = 180;
@@ -227,6 +233,17 @@ export function AssistantMemoryPane({ initialView = "list" }: { initialView?: Me
   const pinnedCount = useMemo(() => state.nodes.filter((n) => n.pinned).length, [state.nodes]);
   const reviewCount = useMemo(
     () => state.nodes.filter((n) => n.validity === "needs_review" || n.validity === "disputed").length,
+    [state.nodes],
+  );
+  const agentSourceCount = useMemo(
+    () => state.nodes.filter((n) => Boolean(n.sources?.some((s) => s.kind === "agent_turn"))).length,
+    [state.nodes],
+  );
+  const taskLinkedCount = useMemo(
+    () =>
+      state.nodes.filter(
+        (n) => Boolean(n.linkedTaskIds?.length) || Boolean(n.sources?.some((s) => s.kind === "calendar_task")),
+      ).length,
     [state.nodes],
   );
 
@@ -435,6 +452,8 @@ export function AssistantMemoryPane({ initialView = "list" }: { initialView?: Me
   const filterItems: Array<{ id: MemoryFilterKey; label: string; count: number }> = [
     { id: "all", label: "全部", count: state.nodes.length },
     { id: "pinned", label: "已钉选", count: pinnedCount },
+    ...(agentSourceCount > 0 ? [{ id: "from_agent" as const, label: "Agent", count: agentSourceCount }] : []),
+    ...(taskLinkedCount > 0 ? [{ id: "from_task" as const, label: "任务", count: taskLinkedCount }] : []),
     ...(reviewCount > 0 ? [{ id: "needs_review" as const, label: "待确认", count: reviewCount }] : []),
   ];
 
@@ -600,6 +619,15 @@ export function AssistantMemoryPane({ initialView = "list" }: { initialView?: Me
                     </div>
                     <div className="amm-item-meta">
                       <span>{node.category || "记忆"}</span>
+                      {(() => {
+                        const srcBrief = formatMemoryNodeSourceBrief(node);
+                        return srcBrief ? (
+                          <>
+                            <span>·</span>
+                            <span className="truncate">{srcBrief}</span>
+                          </>
+                        ) : null;
+                      })()}
                       {neighborCount > 0 ? (
                         <>
                           <span>·</span>
@@ -708,6 +736,78 @@ export function AssistantMemoryPane({ initialView = "list" }: { initialView?: Me
                   <div className="amm-conflict-box" role="note">
                     <AlertTriangle size={13} style={{ flexShrink: 0, marginTop: 2 }} />
                     <span>{selectedNode.falsifiedBy}</span>
+                  </div>
+                ) : null}
+
+                {/* Provenance sources & bound calendar tasks with one-click jump */}
+                {(selectedNode.sources?.length || selectedNode.linkedTaskIds?.length) ? (
+                  <div className="amm-provenance-row" data-testid="memory-provenance-bar">
+                    {(selectedNode.sources ?? []).slice(0, 4).map((src, idx) => {
+                      const label = formatMemorySourceLabel(src);
+                      if (src.agentKey) {
+                        return (
+                          <button
+                            key={`${src.kind}-${src.agentKey}-${idx}`}
+                            type="button"
+                            className="amm-provenance-chip is-clickable"
+                            data-testid="memory-source-agent-jump"
+                            title={src.excerpt || label}
+                            onClick={() => {
+                              closeSettingsFrame();
+                              openAgentTab(src.agentKey!, "chat");
+                            }}
+                          >
+                            <Bot size={12} />
+                            <span className="truncate">{label}</span>
+                            <ArrowUpRight size={11.5} />
+                          </button>
+                        );
+                      }
+                      if (src.taskId) {
+                        return (
+                          <button
+                            key={`${src.kind}-${src.taskId}-${idx}`}
+                            type="button"
+                            className="amm-provenance-chip is-clickable"
+                            data-testid="memory-source-task-jump"
+                            title={src.excerpt || label}
+                            onClick={() => {
+                              closeSettingsFrame();
+                              openTasksTab();
+                            }}
+                          >
+                            <Calendar size={12} />
+                            <span className="truncate">{label}</span>
+                            <ArrowUpRight size={11.5} />
+                          </button>
+                        );
+                      }
+                      return (
+                        <span key={`${src.kind}-${src.at}-${idx}`} className="amm-provenance-chip" title={src.excerpt || label}>
+                          <MessageSquare size={12} />
+                          <span className="truncate">{label}</span>
+                        </span>
+                      );
+                    })}
+                    {(selectedNode.linkedTaskIds ?? [])
+                      .filter((tid) => !(selectedNode.sources ?? []).some((s) => s.taskId === tid))
+                      .slice(0, 3)
+                      .map((tid) => (
+                        <button
+                          key={`task-${tid}`}
+                          type="button"
+                          className="amm-provenance-chip is-clickable"
+                          data-testid="memory-linked-task-jump"
+                          onClick={() => {
+                            closeSettingsFrame();
+                            openTasksTab();
+                          }}
+                        >
+                          <Calendar size={12} />
+                          <span className="truncate">关联任务</span>
+                          <ArrowUpRight size={11.5} />
+                        </button>
+                      ))}
                   </div>
                 ) : null}
 

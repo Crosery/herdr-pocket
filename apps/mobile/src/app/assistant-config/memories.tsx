@@ -20,7 +20,7 @@ import {
   View,
 } from "react-native";
 import { Text } from "react-native-paper";
-import { Stack } from "expo-router";
+import { router, Stack } from "expo-router";
 import { MaterialCommunityIcons } from "@expo/vector-icons";
 import * as Haptics from "expo-haptics";
 import {
@@ -69,7 +69,9 @@ import {
   countReviewMemories,
   filterMemoryNodes,
   formatMemoryHopLabel,
+  formatMemoryNodeSourceBrief,
   formatMemoryScorePercent,
+  formatMemorySourceLabel,
   formatMemoryStatsBanner,
   parseTagInput,
   resolveMemoryNeighbors,
@@ -567,6 +569,8 @@ function MemoryRowCard({
     metaParts.push(hit.hop === 0 ? "直连" : "联想");
   }
   metaParts.push(node.category?.trim() || MEMORY_TEMPORAL_KIND_LABELS[node.temporalKind]);
+  const srcBrief = formatMemoryNodeSourceBrief(node);
+  if (srcBrief) metaParts.push(srcBrief);
   if (neighborCount > 0) metaParts.push(`${neighborCount} 关联`);
   if (isReview) metaParts.push(MEMORY_VALIDITY_LABELS[node.validity]);
   const metaLine = metaParts.join(" · ");
@@ -699,6 +703,107 @@ function MemoryDetailSheet({
             {quietMeta}
           </Text>
         </View>
+
+        {/* Provenance sources & bound calendar tasks with one-click jump */}
+        {(node.sources?.length || node.linkedTaskIds?.length) ? (
+          <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 6 }}>
+            {(node.sources ?? []).slice(0, 4).map((src, idx) => {
+              const label = formatMemorySourceLabel(src);
+              const canJumpAgent = Boolean(src.agentKey);
+              const canJumpTask = !canJumpAgent && Boolean(src.taskId);
+              if (canJumpAgent || canJumpTask) {
+                return (
+                  <Pressable
+                    key={`${src.kind}-${src.agentKey ?? src.taskId ?? idx}`}
+                    accessibilityRole="button"
+                    accessibilityLabel={canJumpAgent ? `跳转到来源 Agent：${label}` : `查看关联任务：${label}`}
+                    onPress={() => {
+                      Haptics.selectionAsync().catch(() => undefined);
+                      onDismiss();
+                      if (canJumpAgent && src.agentKey) {
+                        router.push(`/agent/${encodeURIComponent(src.agentKey)}`);
+                      } else {
+                        router.push({ pathname: "/(tabs)", params: { segment: "calendar" } });
+                      }
+                    }}
+                    style={({ pressed }) => ({
+                      flexDirection: "row",
+                      alignItems: "center",
+                      gap: 5,
+                      paddingHorizontal: 10,
+                      paddingVertical: 5,
+                      borderRadius: radius.pill,
+                      backgroundColor: pressed ? p.surface3 : p.surface2,
+                      borderWidth: StyleSheet.hairlineWidth,
+                      borderColor: p.divider,
+                    })}
+                  >
+                    <MaterialCommunityIcons
+                      name={canJumpAgent ? "robot-outline" : "calendar-check-outline"}
+                      size={13}
+                      color={p.ink}
+                    />
+                    <Text numberOfLines={1} style={{ maxWidth: 220, fontSize: 12, fontFamily: fonts.bodySemi, color: p.ink }}>
+                      {label}
+                    </Text>
+                    <MaterialCommunityIcons name="arrow-top-right" size={12.5} color={p.muted} />
+                  </Pressable>
+                );
+              }
+              return (
+                <View
+                  key={`${src.kind}-${src.at}-${idx}`}
+                  style={{
+                    flexDirection: "row",
+                    alignItems: "center",
+                    gap: 5,
+                    paddingHorizontal: 10,
+                    paddingVertical: 5,
+                    borderRadius: radius.pill,
+                    backgroundColor: p.surface2,
+                    borderWidth: StyleSheet.hairlineWidth,
+                    borderColor: p.divider,
+                  }}
+                >
+                  <MaterialCommunityIcons name="message-text-outline" size={12.5} color={p.muted} />
+                  <Text numberOfLines={1} style={{ maxWidth: 220, fontSize: 12, color: p.muted }}>
+                    {label}
+                  </Text>
+                </View>
+              );
+            })}
+            {(node.linkedTaskIds ?? [])
+              .filter((tid) => !(node.sources ?? []).some((s) => s.taskId === tid))
+              .slice(0, 3)
+              .map((tid) => (
+                <Pressable
+                  key={`task-${tid}`}
+                  accessibilityRole="button"
+                  accessibilityLabel="查看关联日历任务"
+                  onPress={() => {
+                    Haptics.selectionAsync().catch(() => undefined);
+                    onDismiss();
+                    router.push({ pathname: "/(tabs)", params: { segment: "calendar" } });
+                  }}
+                  style={({ pressed }) => ({
+                    flexDirection: "row",
+                    alignItems: "center",
+                    gap: 5,
+                    paddingHorizontal: 10,
+                    paddingVertical: 5,
+                    borderRadius: radius.pill,
+                    backgroundColor: pressed ? p.surface3 : p.surface2,
+                    borderWidth: StyleSheet.hairlineWidth,
+                    borderColor: p.divider,
+                  })}
+                >
+                  <MaterialCommunityIcons name="calendar-check-outline" size={13} color={p.ink} />
+                  <Text style={{ fontSize: 12, fontFamily: fonts.bodySemi, color: p.ink }}>关联任务</Text>
+                  <MaterialCommunityIcons name="arrow-top-right" size={12.5} color={p.muted} />
+                </Pressable>
+              ))}
+          </View>
+        ) : null}
 
         {/* Clickable Associative Neighbor Chips */}
         <View style={{ gap: 8 }}>

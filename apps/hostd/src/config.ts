@@ -13,6 +13,12 @@ export interface HostConfig {
   directPort?: number;
   /** Automatically resume persisted agents after a crash/reboot (default on); `false` turns it off. */
   autoResume?: boolean;
+  /**
+   * Auto-resume policy after crash/reboot:
+   * - `"working_first"` (default): recover previously-running (`working`) sessions first at full speed, then quietly restore remaining idle sessions without raising attention popups.
+   * - `"working_only"`: auto-recover only previously-running (`working`) sessions and leave idle sessions for on-demand resume.
+   */
+  autoResumeMode?: "working_first" | "working_only";
 }
 
 export const CONFIG_DIR = configDir();

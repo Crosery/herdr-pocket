@@ -37,7 +37,7 @@ import { AgentLink, NoticeBubble, NoticeIcon, noticeLook } from "../../component
 import { RemindersSheet } from "../../components/reminders";
 import { PocketKeyboardAvoidingView } from "../../components/PocketKeyboardAvoidingView";
 import { PocketButton, PocketDialog } from "../../components/pocket";
-import { router, useFocusEffect, useIsFocused, type Href } from "expo-router";
+import { router, useFocusEffect, useIsFocused, useLocalSearchParams, type Href } from "expo-router";
 import {
   clearAssistant,
   decideAction,
@@ -159,7 +159,15 @@ export default function AssistantScreen() {
   const call = useVoice((s) => s.status);
   const callMessage = useVoice((s) => s.message);
 
-  const [segment, setSegment] = useState<AssistantSegment>("chat");
+  const searchParams = useLocalSearchParams<{ segment?: string }>();
+  const [segment, setSegment] = useState<AssistantSegment>(() =>
+    searchParams.segment === "calendar" || searchParams.segment === "today" ? searchParams.segment : "chat",
+  );
+  useEffect(() => {
+    if (searchParams.segment === "calendar" || searchParams.segment === "today" || searchParams.segment === "chat") {
+      setSegment(searchParams.segment);
+    }
+  }, [searchParams.segment]);
   const [sending, setSending] = useState(false);
   const sendingRef = useRef(false);
   const [toast, setToast] = useState<string | null>(null);

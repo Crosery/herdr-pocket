@@ -3,13 +3,112 @@
  * "line / notes" hand-over to the voice and the wake-up verdict. No model, no
  * state. Design: docs/design/assistant-persona-harness.md (4.2, 4.6, 4.7).
  */
-import { clipCodePoints as clip, stripEmojiText, type NoticeVerdict } from "@herdr-pocket/protocol";
+import { clipCodePoints as clip, stripEmojiText, type AssistantMemoryTemporalKind, type NoticeVerdict } from "@herdr-pocket/protocol";
 import { timeZone, zonedParts } from "./timezone.ts";
 
 export const MAX_SAY = 90;
 export const MAX_KEEP = 600;
 export const MAX_WAKE_SAY = 60;
 export const MAX_WAKE_DETAILS = 300;
+export const MAX_WAKE_MEMORY_ENTRIES = 2;
+
+export interface ParsedWakeMemory {
+  fact: string;
+  summary?: string;
+  category?: string;
+  temporalKind?: AssistantMemoryTemporalKind;
+  topicKey?: string;
+  taskId?: string;
+  tags?: string[];
+}
+
+const VALID_WAKE_TEMPORAL_KINDS: Record<AssistantMemoryTemporalKind, true> = {
+  current_state: true,
+  recent_pattern: true,
+  stable_preference: true,
+  episodic: true,
+  commitment: true,
+  understanding: true,
+};
+
+function isWakeTemporalKind(raw: string): raw is AssistantMemoryTemporalKind {
+  return Object.hasOwn(VALID_WAKE_TEMPORAL_KINDS, raw);
+}
+
+const WAKE_MEMORY_MARKER_RE = /(?:^|\n)\s*---\s*(?:memory|记忆)\s*(?:\n|$)/i;
+
+function parseWakeMemoryBlock(rawBlock: string): ParsedWakeMemory[] {
+  const out: ParsedWakeMemory[] = [];
+  const lines = rawBlock
+    .replace(/\r/g, "")
+    .split("\n")
+    .map((l) => l.trim())
+    .filter(Boolean);
+  for (const line of lines) {
+    if (out.length >= MAX_WAKE_MEMORY_ENTRIES) break;
+    if (/^(?:none|无|没有|略|skip)$/i.test(line)) continue;
+    const stripped = line.replace(/^[-*•·]\s+/, "").trim();
+    if (!stripped) continue;
+    if (stripped.startsWith("{") && stripped.endsWith("}")) {
+      try {
+        const obj = JSON.parse(stripped) as Record<string, unknown>;
+        const fact = typeof obj.fact === "string" ? noEmoji(obj.fact).trim() : "";
+        if (!fact) continue;
+        const rawKind = typeof obj.temporalKind === "string"
+          ? obj.temporalKind
+          : typeof obj.temporal_kind === "string"
+            ? obj.temporal_kind
+            : typeof obj.kind === "string"
+              ? obj.kind
+              : "";
+        const temporalKind = isWakeTemporalKind(rawKind) ? rawKind : undefined;
+        const summary = typeof obj.summary === "string" && obj.summary.trim() ? noEmoji(obj.summary).trim() : undefined;
+        const category = typeof obj.category === "string" && obj.category.trim() ? noEmoji(obj.category).trim() : undefined;
+        const topicKey = typeof obj.topicKey === "string"
+          ? obj.topicKey.trim()
+          : typeof obj.topic_key === "string"
+            ? obj.topic_key.trim()
+            : undefined;
+        const taskId = typeof obj.taskId === "string"
+          ? obj.taskId.trim()
+          : typeof obj.task_id === "string"
+            ? obj.task_id.trim()
+            : undefined;
+        const tags = Array.isArray(obj.tags)
+          ? obj.tags.filter((x): x is string => typeof x === "string" && x.trim().length > 0).map((x) => noEmoji(x).trim())
+          : undefined;
+        out.push({
+          fact,
+          ...(summary ? { summary } : {}),
+          ...(category ? { category } : {}),
+          ...(temporalKind ? { temporalKind } : {}),
+          ...(topicKey ? { topicKey } : {}),
+          ...(taskId ? { taskId } : {}),
+          ...(tags?.length ? { tags } : {}),
+        });
+        continue;
+      } catch {
+        // Fall through to pipe-delimited parsing if JSON was malformed.
+      }
+    }
+    const parts = stripped.split("|").map((p) => p.trim());
+    const fact = noEmoji(parts[0] ?? "").trim();
+    if (!fact) continue;
+    const category = parts[1] ? noEmoji(parts[1]).trim() : undefined;
+    const rawKind = parts[2] ?? "";
+    const temporalKind = isWakeTemporalKind(rawKind) ? rawKind : undefined;
+    const topicKey = parts[3] ? parts[3].trim() : undefined;
+    const taskId = parts[4] ? parts[4].trim() : undefined;
+    out.push({
+      fact,
+      ...(category ? { category } : {}),
+      ...(temporalKind ? { temporalKind } : {}),
+      ...(topicKey ? { topicKey } : {}),
+      ...(taskId ? { taskId } : {}),
+    });
+  }
+  return out;
+}
 
 export function oneLine(s: string): string {
   return s.replace(/\s+/g, " ").trim();
@@ -173,9 +272,24 @@ const VERDICT_PREFIX_RE = new RegExp(
  * verdict line, one sentence, `---`, details. An unknown first line is taken as
  * the sentence itself (`stopped`).
  */
-export function parseWake(raw: string): { verdict: WakeVerdict; say: string; details: string } {
-  const cleaned = noEmoji(raw)
-    .replace(/\r/g, "")
+export interface ParsedWakeResult {
+  verdict: WakeVerdict;
+  say: string;
+  details: string;
+}
+
+export interface ParsedWakeWithMemories extends ParsedWakeResult {
+  memories: ParsedWakeMemory[];
+}
+
+export function parseWakeWithMemories(raw: string): ParsedWakeWithMemories {
+  const normalizedRaw = noEmoji(raw).replace(/\r/g, "");
+  const memSplit = WAKE_MEMORY_MARKER_RE.exec(normalizedRaw);
+  const mainBody = memSplit ? normalizedRaw.slice(0, memSplit.index) : normalizedRaw;
+  const memBlock = memSplit ? normalizedRaw.slice(memSplit.index + memSplit[0].length) : "";
+  const memories = memBlock ? parseWakeMemoryBlock(memBlock) : [];
+
+  const cleaned = mainBody
     .replace(/(?:^|\n)\s*【?\s*结论\s*】?\s*[：:]?\s*/g, "\n")
     .replace(/\s*【\s*一句话\s*】\s*[：:]?\s*/g, "\n")
     .replace(/(?:^|\n)\s*一句话\s*[：:]\s*/g, "\n")
@@ -198,13 +312,23 @@ export function parseWake(raw: string): { verdict: WakeVerdict; say: string; det
       sentenceLines = [m[2]?.trim() ?? "", ...lines.slice(1)].filter(Boolean);
     }
   }
-  if (known === "skip") return { verdict: "skip", say: "", details: "" };
+  if (known === "skip") return { verdict: "skip", say: "", details: "", memories: [] };
   const [say, over] = cutAtSentence(filterTalk(speakable(sentenceLines.join(" "))), MAX_WAKE_SAY);
   const detailLines = [over, ...below.split("\n")]
     .map((l) => l.trim())
     .filter((l) => l && l !== "---")
     .slice(0, 5);
-  return { verdict: known ?? "stopped", say, details: clip(detailLines.join("\n"), MAX_WAKE_DETAILS) };
+  return {
+    verdict: known ?? "stopped",
+    say,
+    details: clip(detailLines.join("\n"), MAX_WAKE_DETAILS),
+    memories,
+  };
+}
+
+export function parseWake(raw: string): ParsedWakeResult {
+  const { verdict, say, details } = parseWakeWithMemories(raw);
+  return { verdict, say, details };
 }
 
 const DIGITS = "零一二三四五六七八九";

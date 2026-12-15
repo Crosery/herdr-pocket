@@ -391,6 +391,10 @@ export function reconcileAttentionSnapshot(
     }
 
     if (a.isShell && !a.errored) continue;
+    if (a.restoredQuiet) {
+      itemMap.delete(a.key);
+      continue;
+    }
 
     const viewingNow = windowFocused && focusedKeys.has(a.key);
 

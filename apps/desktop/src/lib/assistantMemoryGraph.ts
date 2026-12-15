@@ -5,13 +5,56 @@ import type {
   AssistantMemoryEdgeRelation,
   AssistantMemoryMeshStats,
   AssistantMemoryNode,
+  AssistantMemorySource,
+  AssistantMemorySourceKind,
   AssistantMemoryTemporalKind,
   AssistantMemoryTier,
   AssistantMemoryValidity,
 } from "@herdr-pocket/protocol";
 
 export type MemoryBadgeTone = "pink" | "lav" | "mint" | "sky" | "blush" | "warn" | "neutral";
-export type MemoryFilterKey = "all" | "hot" | "warm" | "dormant" | "pinned" | "needs_review";
+export type MemoryFilterKey =
+  | "all"
+  | "hot"
+  | "warm"
+  | "dormant"
+  | "pinned"
+  | "needs_review"
+  | "from_agent"
+  | "from_task";
+
+export const SOURCE_KIND_LABELS: Record<AssistantMemorySourceKind, string> = {
+  chat: "对话",
+  voice: "语音",
+  agent_turn: "Agent",
+  calendar_task: "日历任务",
+  notice: "通知卡片",
+  manual: "手动",
+};
+
+export function primaryMemorySource(node: AssistantMemoryNode): AssistantMemorySource | null {
+  return node.sources && node.sources.length > 0 ? node.sources[0]! : null;
+}
+
+export function formatMemorySourceLabel(src: AssistantMemorySource): string {
+  const base = SOURCE_KIND_LABELS[src.kind] ?? src.kind;
+  if (src.kind === "agent_turn") {
+    const detail = src.spaceName || src.agentTitle || src.harness;
+    return detail ? `${base} · ${detail}` : base;
+  }
+  if (src.kind === "calendar_task") {
+    const detail = src.taskTitle || src.taskId;
+    return detail ? `${base} · ${detail}` : base;
+  }
+  return base;
+}
+
+export function formatMemoryNodeSourceBrief(node: AssistantMemoryNode): string | null {
+  const src = primaryMemorySource(node);
+  if (src) return formatMemorySourceLabel(src);
+  if (node.linkedTaskIds && node.linkedTaskIds.length > 0) return "关联任务";
+  return null;
+}
 
 export const MEMORY_FILTER_OPTIONS: ReadonlyArray<{ id: MemoryFilterKey; label: string }> = [
   { id: "all", label: "全部" },
@@ -245,6 +288,12 @@ export function filterMemoryNodes(
       return nodes.filter((n) => n.pinned);
     case "needs_review":
       return nodes.filter((n) => n.validity === "needs_review" || n.validity === "disputed");
+    case "from_agent":
+      return nodes.filter((n) => Boolean(n.sources?.some((s) => s.kind === "agent_turn")));
+    case "from_task":
+      return nodes.filter(
+        (n) => Boolean(n.linkedTaskIds?.length) || Boolean(n.sources?.some((s) => s.kind === "calendar_task")),
+      );
     default:
       return [...nodes];
   }

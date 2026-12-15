@@ -84,6 +84,19 @@ function buildInitialDemoMemoryMesh(baseNow: number): {
       lastRecalledAt: baseNow - 18 * MIN_MS,
       sourceQuote: "记忆要存在云端统一维护，桌面端和手机端看到的是同一张网。",
       appliesTo: "Herdr Pocket 研发协同",
+      topicKey: "space:herdr-pocket:memory-mesh",
+      sources: [
+        {
+          kind: "agent_turn",
+          spaceName: "herdr手机端",
+          agentKey: "demo-mac/hc:pocket-dev",
+          agentTitle: "云端网状记忆主线",
+          harness: "omp",
+          excerpt: "完成云端加密网状记忆与多端实时同步",
+          at: baseNow - 1 * HOUR_MS,
+        },
+      ],
+      linkedTaskIds: ["demo-task-memory-mesh"],
     },
     {
       id: "mem-03",
@@ -106,6 +119,13 @@ function buildInitialDemoMemoryMesh(baseNow: number): {
       lastRecalledAt: baseNow - 5 * HOUR_MS,
       sourceQuote: "没明确说发正式版的时候，默认只发测试预发布版。",
       appliesTo: "版本打包与 Release 流程",
+      sources: [
+        {
+          kind: "chat",
+          excerpt: "没明确说发正式版的时候，默认只发测试预发布版。",
+          at: baseNow - 3 * DAY_MS,
+        },
+      ],
       evolution: [
         {
           version: 1,
@@ -350,6 +370,8 @@ function cloneNode(n: AssistantMemoryNode): AssistantMemoryNode {
   return {
     ...n,
     tags: [...n.tags],
+    ...(n.sources ? { sources: n.sources.map((s) => ({ ...s })) } : {}),
+    ...(n.linkedTaskIds ? { linkedTaskIds: [...n.linkedTaskIds] } : {}),
     ...(n.evolution ? { evolution: n.evolution.map((e) => ({ ...e })) } : {}),
   };
 }

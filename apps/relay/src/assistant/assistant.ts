@@ -12,6 +12,7 @@
  */
 import { randomUUID } from "node:crypto";
 import {
+  ASSISTANT_MEMORY_LIMITS,
   HERDR_COMMANDS,
   STATUS_INDICATOR_SKINS,
   TASK_SCHEDULED_TIME_RE,
@@ -26,9 +27,13 @@ import {
   type AssistantAction,
   type AssistantConfirm,
   type AssistantItem,
+  type AssistantMemoryAuthority,
   type AssistantMemoryEdgeRelation,
   type AssistantMemoryNode,
+  type AssistantMemorySource,
+  type AssistantMemorySourceKind,
   type AssistantMemoryTemporalKind,
+  type AssistantMemoryValidity,
   type AssistantPluginId,
   type AssistantSettings,
   type AssistantState,
@@ -74,7 +79,7 @@ import {
   serializePlugins,
   type AssistantPluginMap,
 } from "./plugins.ts";
-import { MAX_KEEP, clip, clockTime, cnNumber, filterTalk, noEmoji, normName, oneLine, parseWake, splitScript, spokenFor, spokenTime, stripMd } from "./speech.ts";
+import { MAX_KEEP, clip, clockTime, cnNumber, filterTalk, noEmoji, normName, oneLine, parseWakeWithMemories, splitScript, spokenFor, spokenTime, stripMd, type ParsedWakeMemory, type ParsedWakeWithMemories } from "./speech.ts";
 import { timeZone, utcOffset, zoneLabel, zoneName, zonedDateKey, zonedDateTimeToEpochMs } from "./timezone.ts";
 import type { WebSearchConfig } from "./websearch.ts";
 import type { WorkspaceStore } from "./workspace.ts";
@@ -219,6 +224,10 @@ interface Turn {
   facts: RunFacts;
   /** Agents held once for a look before acting on them at once (readFirst). */
   checked?: Set<string>;
+  /** Provenance automatically stamped onto memories written during this run. */
+  sourceContext?: AssistantMemorySource;
+  /** Memory IDs created/updated during this run (prevents duplicate fallback capture). */
+  capturedMemoryIds: string[];
 }
 
 const SETTING_CONFIRM = "assistant.confirm";
@@ -238,11 +247,28 @@ export interface AssistantUserMemoryEntry {
 
 const MAX_USER_MEMORY_TEXT_CHARS = 240;
 const MAX_USER_MEMORY_CATEGORY_CHARS = 24;
+const MAX_USER_MEMORY_SUMMARY_CHARS = 80;
+const MAX_AUTO_MEMORY_SUMMARY_CHARS = 64;
 /** Prompt context budgets for query-driven associative memory injection. */
 const PROMPT_CORE_MEMORY_BUDGET = 8;
 const PROMPT_RECALLED_MEMORY_BUDGET = 8;
 const RECALL_TOOL_DEFAULT_LIMIT = 8;
 const LIST_MEMORY_DISPLAY_LIMIT = 40;
+/** Max characters for a calendar task notice lead line before spilling details below. */
+const CALENDAR_NOTICE_BODY_MAX_CHARS = 90;
+/** Max exchanges and character budget for capturing a full running -> done agent turn trajectory. */
+const MAX_RUN_USER_EXCHANGES = 6;
+const WAKE_TRAJECTORY_MAX_CHARS = 1_800;
+const WAKE_AUTO_MEMORY_FACT_MAX_CHARS = 220;
+const WAKE_SOURCE_EXCERPT_MAX_CHARS = 160;
+const MEMORY_SOURCE_KIND_ZH: Record<AssistantMemorySourceKind, string> = {
+  chat: "对话",
+  voice: "语音",
+  agent_turn: "Agent",
+  calendar_task: "日历任务",
+  notice: "卡片",
+  manual: "手动",
+};
 
 const MAX_ITEMS = 400;
 const CONTEXT_ITEMS = 30;
@@ -292,6 +318,7 @@ const CALENDAR_TRIGGER_TOOLS = new Set([
   "batch_create_calendar_tasks",
   "update_calendar_task",
   "remember_about_user",
+  "update_memory",
   "link_memories",
   "browser_act",
   "browser_net",
@@ -355,6 +382,10 @@ export class Assistant {
   private lastNotice = new Map<string, number>();
   /** When each agent's current turn started (it went to working). */
   private workingSince = new Map<string, number>();
+  /** Last conversation event id processed by wakeFinished for each agent (deterministic run boundary). */
+  private lastWakeEventId = new Map<string, string>();
+  /** Frozen core memory prompt snapshot cached by mesh revision to preserve LLM prompt cache prefixes. */
+  private coreMemoryPromptCache?: { revision: number; lines: string[]; ids: Set<string> };
   /** When the assistant last sent text or keys to an agent on the person's behalf. */
   private touched = new Map<string, number>();
   /** Why an agent is stopped, in the assistant's own sentence; gone once it works again. */
@@ -461,10 +492,16 @@ export class Assistant {
     factRaw: string,
     categoryRaw?: string,
     extra: {
+      summary?: string;
       tags?: string[];
       temporalKind?: AssistantMemoryTemporalKind;
+      authority?: AssistantMemoryAuthority;
       pinned?: boolean;
       sourceQuote?: string;
+      topicKey?: string;
+      sources?: AssistantMemorySource[];
+      linkedTaskIds?: string[];
+      evolutionReason?: string;
       relatedTo?: string[];
     } = {},
   ): { entry: AssistantUserMemoryEntry; node: AssistantMemoryNode; autoLinked: number; replaced: boolean } {
@@ -474,24 +511,37 @@ export class Assistant {
       typeof categoryRaw === "string" && categoryRaw.trim()
         ? noEmoji(categoryRaw).trim().slice(0, MAX_USER_MEMORY_CATEGORY_CHARS)
         : undefined;
+    const summary =
+      typeof extra.summary === "string" && extra.summary.trim()
+        ? noEmoji(extra.summary).trim().slice(0, MAX_USER_MEMORY_SUMMARY_CHARS)
+        : undefined;
     const linkTo = Array.isArray(extra.relatedTo)
       ? extra.relatedTo
           .filter((x): x is string => typeof x === "string" && x.trim().length > 0)
           .map((targetId) => ({ targetId: targetId.trim(), relation: "related" as const }))
       : undefined;
+    const authority = extra.authority ?? "assistant";
     const { node, edges, stats, replaced } = this.memoryMesh.create(
       {
         fact,
+        ...(summary ? { summary } : {}),
         ...(category ? { category } : {}),
         ...(extra.tags?.length ? { tags: extra.tags } : {}),
         ...(extra.temporalKind ? { temporalKind: extra.temporalKind } : {}),
-        authority: "assistant",
+        authority,
         ...(extra.pinned !== undefined ? { pinned: extra.pinned } : {}),
         ...(extra.sourceQuote ? { sourceQuote: extra.sourceQuote } : {}),
+        ...(extra.topicKey ? { topicKey: extra.topicKey } : {}),
+        ...(extra.sources?.length ? { sources: extra.sources } : {}),
+        ...(extra.linkedTaskIds?.length ? { linkedTaskIds: extra.linkedTaskIds } : {}),
+        ...(extra.evolutionReason ? { evolutionReason: extra.evolutionReason } : {}),
         ...(linkTo?.length ? { linkTo } : {}),
       },
-      { nowMs: this.now(), defaultAuthority: "assistant" },
+      { nowMs: this.now(), defaultAuthority: authority },
     );
+    if (node.linkedTaskIds?.length) {
+      for (const tid of node.linkedTaskIds) this.linkTaskToMemory(tid, node.id);
+    }
     this.host.toViewers({ type: "assistant_memories", revision: stats.revision, by: "assistant" });
     return {
       entry: {
@@ -506,6 +556,50 @@ export class Assistant {
     };
   }
 
+  /** Bidirectionally attaches a memory ID to an existing calendar task in WorkspaceStore (no-op if already linked or missing). */
+  private linkTaskToMemory(taskId: string, memoryId: string): void {
+    if (!this.workspace || !taskId || !memoryId) return;
+    const found = this.workspace.getTask(taskId);
+    if (!found) return;
+    const cur = found.task;
+    const prev = cur.linkedMemoryIds ?? [];
+    if (prev.includes(memoryId)) return;
+    const nextIds = [...prev, memoryId].slice(-ASSISTANT_MEMORY_LIMITS.maxLinkedTaskIds);
+    try {
+      const row = this.workspace.upsertTask({ ...cur, linkedMemoryIds: nextIds, updatedAt: this.now() });
+      this.host.toViewers({ type: "assistant_workspace", version: row.version });
+    } catch {
+      // Never fail memory write if task store rejects an optional backlink.
+    }
+  }
+
+  /** Bidirectionally attaches a calendar task ID to existing memory nodes. */
+  private linkMemoriesToTask(memoryIds: readonly string[], task: WorkspaceTask): void {
+    const now = this.now();
+    let lastRevision: number | null = null;
+    for (const memId of memoryIds) {
+      const existing = this.memoryMesh.get(memId, now);
+      if (!existing) continue;
+      const mergedTasks = [...new Set([...(existing.linkedTaskIds ?? []), task.id])];
+      try {
+        const out = this.memoryMesh.update(
+          memId,
+          {
+            linkedTaskIds: mergedTasks,
+            sources: [{ kind: "calendar_task", taskId: task.id, taskTitle: task.title, at: now }],
+          },
+          { nowMs: now },
+        );
+        lastRevision = out.stats.revision;
+      } catch {
+        // Ignore missing/invalid individual memory ids.
+      }
+    }
+    if (lastRevision !== null) {
+      this.host.toViewers({ type: "assistant_memories", revision: lastRevision, by: "assistant" });
+    }
+  }
+
   forgetUserFact(idOrKeywordRaw: string): number {
     const { removed, stats } = this.memoryMesh.deleteByQuery(idOrKeywordRaw, { nowMs: this.now() });
     if (removed > 0) {
@@ -518,37 +612,49 @@ export class Assistant {
     const now = this.now();
     const listed = this.memoryMesh.list({ nowMs: now });
     if (listed.nodes.length === 0) {
+      this.coreMemoryPromptCache = undefined;
       return "\n\n# 关于你我记着的事\n目前还没记下你的个人偏好或日常习惯；聊到合适的空档时，可以像熟悉你的朋友那样自然了解一下，再用 remember_about_user 记下来。";
     }
 
     const formatNodeLine = (n: AssistantMemoryNode, suffix?: string): string => {
       const cat = n.category ? `[${n.category}] ` : "";
       const pin = n.pinned ? "[置顶] " : "";
+      const srcTag = formatMemorySourceTag(n.sources);
+      const taskTag = n.linkedTaskIds?.length ? `[关联任务 ${n.linkedTaskIds[0]}]` : "";
       const validity = n.validity === "disputed" ? "（旧推断有冲突，待核实）" : n.validity === "needs_review" ? "（待复核）" : "";
       const lastEvo = n.evolution?.[n.evolution.length - 1];
       const evo = lastEvo ? `（曾觉得「${clip(oneLine(lastEvo.previousFact), 60)}」→ 现在觉得「${clip(oneLine(n.fact), 80)}」）` : "";
       const factText = evo ? `${cat}${pin}${evo}` : `${cat}${pin}${n.fact}`;
-      return `- ${factText}${validity}${suffix ? ` ${suffix}` : ""}（${n.id}）`;
+      const meta = [srcTag, taskTag, suffix].filter(Boolean).join(" ");
+      return `- ${factText}${validity}${meta ? ` ${meta}` : ""}（${n.id}）`;
     };
 
-    // 1. Core pinned & stable owner preferences (bounded budget).
-    const coreCandidates = listed.nodes
-      .filter(
-        (n) =>
-          n.validity !== "disputed" &&
-          n.validity !== "historical" &&
-          (n.pinned || n.authority === "owner" || n.temporalKind === "stable_preference" || n.temporalKind === "commitment"),
-      )
-      .sort(
-        (a, b) =>
-          Number(b.pinned) - Number(a.pinned) ||
-          Number(b.authority === "owner") - Number(a.authority === "owner") ||
-          b.attention - a.attention ||
-          b.updatedAt - a.updatedAt,
-      )
-      .slice(0, PROMPT_CORE_MEMORY_BUDGET);
-
-    const coreIds = new Set(coreCandidates.map((n) => n.id));
+    // 1. Frozen Core Snapshot keyed by mesh revision: keeps system prompt prefix stable across turns for Prompt Cache hit rate.
+    const rev = listed.stats.revision;
+    let frozenCore = this.coreMemoryPromptCache?.revision === rev ? this.coreMemoryPromptCache : undefined;
+    if (!frozenCore) {
+      const coreCandidates = listed.nodes
+        .filter(
+          (n) =>
+            n.validity !== "disputed" &&
+            n.validity !== "historical" &&
+            (n.pinned || n.authority === "owner" || n.temporalKind === "stable_preference" || n.temporalKind === "commitment"),
+        )
+        .sort(
+          (a, b) =>
+            Number(b.pinned) - Number(a.pinned) ||
+            Number(b.authority === "owner") - Number(a.authority === "owner") ||
+            b.updatedAt - a.updatedAt ||
+            a.id.localeCompare(b.id),
+        )
+        .slice(0, PROMPT_CORE_MEMORY_BUDGET);
+      frozenCore = {
+        revision: rev,
+        lines: coreCandidates.map((n) => formatNodeLine(n)),
+        ids: new Set(coreCandidates.map((n) => n.id)),
+      };
+      this.coreMemoryPromptCache = frozenCore;
+    }
 
     // 2. Query-driven Rust associative recall (includes 1-hop/2-hop leaps & evolution trails).
     const query = currentQuery.trim();
@@ -562,10 +668,10 @@ export class Assistant {
         }).hits
       : [];
 
-    const extraRecalled = recalled.filter((h) => !coreIds.has(h.node.id));
+    const extraRecalled = recalled.filter((h) => !frozenCore.ids.has(h.node.id));
     const blocks: string[] = ["# 关于你我记着的事"];
-    if (coreCandidates.length) {
-      blocks.push(...coreCandidates.map((n) => formatNodeLine(n)));
+    if (frozenCore.lines.length) {
+      blocks.push(...frozenCore.lines);
     }
     if (extraRecalled.length) {
       blocks.push("当前话题联想到的记忆：");
@@ -574,7 +680,7 @@ export class Assistant {
         blocks.push(formatNodeLine(hit.node, hopTag));
       }
     }
-    if (!coreCandidates.length && !extraRecalled.length) {
+    if (!frozenCore.lines.length && !extraRecalled.length) {
       blocks.push(...listed.nodes.slice(0, PROMPT_CORE_MEMORY_BUDGET).map((n) => formatNodeLine(n)));
     }
     blocks.push(
@@ -858,6 +964,12 @@ export class Assistant {
     try {
       const run = await this.run(this.messagesFromThread(), {
         occasion: "text",
+        reportBusy: true,
+        sourceContext: {
+          kind: "chat",
+          excerpt: clip(oneLine(asked), WAKE_SOURCE_EXCERPT_MAX_CHARS) || undefined,
+          at: this.now(),
+        },
         onDraft: (text, steps) => this.put({ id: draftId, ts: this.now(), role: "assistant", text, steps, via: "text" }),
       });
       const said = filterTalk(run.text);
@@ -899,7 +1011,16 @@ export class Assistant {
         mergedAc.abort();
       }, 22_000);
       try {
-        const run = await this.run(messages, { occasion: "call", signal: mergedAc.signal });
+        const run = await this.run(messages, {
+          occasion: "call",
+          reportBusy: false,
+          sourceContext: {
+            kind: "voice",
+            excerpt: clip(oneLine(objective), WAKE_SOURCE_EXCERPT_MAX_CHARS) || undefined,
+            at: this.now(),
+          },
+          signal: mergedAc.signal,
+        });
         let script = splitScript(run.text || "好了。");
         // Notes are what the voice answers follow-up questions from: without them it can only ask again.
         if (!script.keep.trim() && run.notes.length) script = { ...script, keep: clip(run.notes.slice(-4).join("\n"), MAX_KEEP) };
@@ -957,18 +1078,28 @@ export class Assistant {
     messages: Msg[],
     opts: {
       occasion: Occasion;
+      /** Only foreground interactive chat (`answer`) broadcasts chat-box busy status. */
+      reportBusy?: boolean;
+      /** Structured provenance automatically stamped onto memories saved in this run. */
+      sourceContext?: AssistantMemorySource;
       signal?: AbortSignal;
       onDraft?: (text: string, steps: string[]) => void;
       /** Only these tools exist for this run (a wake-up only reads). */
       allow?: Set<string>;
       maxRounds?: number;
     },
-  ): Promise<{ text: string; steps: string[]; tools: string[]; guard: string[]; notes: string[] }> {
+  ): Promise<{ text: string; steps: string[]; tools: string[]; guard: string[]; notes: string[]; capturedMemoryIds: string[] }> {
     const steps: string[] = [];
     const used: string[] = [];
     /** What the tools gave back, one clipped line each: the facts a call keeps when the model wrote none. */
     const notes: string[] = [];
-    const turn: Turn = { occasion: opts.occasion, facts: newFacts() };
+    const reportBusy = opts.reportBusy === true;
+    const turn: Turn = {
+      occasion: opts.occasion,
+      facts: newFacts(),
+      sourceContext: opts.sourceContext,
+      capturedMemoryIds: [],
+    };
     const plugins = this.pluginMap();
     const webhooks = this.storedWebhooks();
     const currentUserQuery = latestUserMessageText(messages);
@@ -986,7 +1117,7 @@ export class Assistant {
       if (g.fixed.length) {
         this.event({ kind: "guard", level: "warn", msg: `${opts.occasion}: replaced a claim (${g.fixed.join(",")}) that the tools did not back: "${clip(oneLine(raw), 160)}" -> "${clip(oneLine(g.text), 80)}"` });
       }
-      return { text: g.text, steps, tools: used, guard: g.fixed, notes };
+      return { text: g.text, steps, tools: used, guard: g.fixed, notes, capturedMemoryIds: turn.capturedMemoryIds };
     };
     let currentRound = 0;
     const answer = (override?: { toolChoice?: "auto" | "none" }) => {
@@ -1001,7 +1132,7 @@ export class Assistant {
         maxTokens: opts.occasion === "text" ? 1500 : opts.occasion === "call" ? 400 : 1200,
         signal: opts.signal,
         onReasoning: () => {
-          if (!live && !notedReasoning && opts.occasion === "text") {
+          if (!live && !notedReasoning && reportBusy) {
             notedReasoning = true;
             this.setBusy(true, currentRound > 0 ? "在汇总" : "在思考");
           }
@@ -1044,7 +1175,7 @@ export class Assistant {
         return finish(noEmoji(text));
       }
       messages.push({ role: "assistant", content: res.content, ...(res.reasoning ? { reasoning: res.reasoning } : {}) });
-      if (opts.occasion === "text") this.setBusy(true, calls.length > 1 ? `在查 ${calls.length} 项` : "在查");
+      if (reportBusy) this.setBusy(true, calls.length > 1 ? `在查 ${calls.length} 项` : "在查");
       const execCall = async (call: Extract<ContentBlock, { type: "tool_use" }>) => {
         let out: string;
         let step: string | undefined;
@@ -1083,7 +1214,7 @@ export class Assistant {
         if (!item.isError) notes.push(clip(oneLine(item.out), NOTE_CHARS));
         results.push({ type: "tool_result", tool_use_id: item.call.id, content: clip(item.out, 6000), is_error: item.isError || undefined });
       }
-      if (opts.occasion === "text") this.setBusy(true, "在整理");
+      if (reportBusy) this.setBusy(true, "在整理");
       // The round after next does not exist: say so, so the answer comes instead of another look.
       if (round === rounds - 2) results.push({ type: "text", text: opts.occasion === "woken" ? "（这是最后一次查看，下一条直接按格式回。）" : "（这是最后一次查看。下一条就回答，别再调工具。）" });
       messages.push({ role: "user", content: results });
@@ -1766,6 +1897,7 @@ export class Assistant {
       }
       case "remember_about_user": {
         const fact = typeof input.fact === "string" ? input.fact : "";
+        const summary = typeof input.summary === "string" ? input.summary : undefined;
         const category = typeof input.category === "string" ? input.category : undefined;
         const tags = Array.isArray(input.tags) ? input.tags.filter((x): x is string => typeof x === "string") : undefined;
         const temporalKind =
@@ -1774,20 +1906,89 @@ export class Assistant {
             : undefined;
         const pinned = typeof input.pinned === "boolean" ? input.pinned : undefined;
         const sourceQuote = typeof input.source_quote === "string" ? input.source_quote : undefined;
+        const topicKey = typeof input.topic_key === "string" ? input.topic_key.trim() || undefined : undefined;
+        const evolutionReason = typeof input.evolution_reason === "string" ? input.evolution_reason.trim() || undefined : undefined;
         const relatedTo = Array.isArray(input.related_to)
           ? input.related_to.filter((x): x is string => typeof x === "string")
           : undefined;
-        const { entry, autoLinked, replaced } = this.rememberUserFact(fact, category, {
+        const explicitTaskId = typeof input.task_id === "string" ? input.task_id.trim() || undefined : undefined;
+        const explicitAgent = typeof input.agent === "string" ? this.resolveOptionalAgent(input.agent) : undefined;
+        const sources: AssistantMemorySource[] = [];
+        const now = this.now();
+        if (explicitAgent) {
+          sources.push(this.buildAgentMemorySource(explicitAgent, { excerpt: sourceQuote, taskId: explicitTaskId, at: now }));
+        } else if (turn.sourceContext) {
+          sources.push({
+            ...turn.sourceContext,
+            ...(explicitTaskId && !turn.sourceContext.taskId ? { taskId: explicitTaskId } : {}),
+            ...(sourceQuote && !turn.sourceContext.excerpt ? { excerpt: clip(oneLine(sourceQuote), WAKE_SOURCE_EXCERPT_MAX_CHARS) } : {}),
+            at: now,
+          });
+        } else if (explicitTaskId) {
+          const tTitle = this.workspace?.getTask(explicitTaskId)?.task.title;
+          sources.push({ kind: "calendar_task", taskId: explicitTaskId, ...(tTitle ? { taskTitle: tTitle } : {}), at: now });
+        }
+        const linkedTaskIds = [
+          ...(explicitTaskId ? [explicitTaskId] : []),
+          ...(turn.sourceContext?.taskId ? [turn.sourceContext.taskId] : []),
+        ];
+        const { entry, node, autoLinked, replaced } = this.rememberUserFact(fact, category, {
+          summary,
           tags,
           temporalKind,
           pinned,
           sourceQuote,
+          topicKey,
+          sources,
+          linkedTaskIds,
+          evolutionReason,
           relatedTo,
         });
+        turn.capturedMemoryIds.push(node.id);
         const linkNote = autoLinked > 0 ? `（已建立 ${autoLinked} 条网状关联）` : "";
         return {
           out: replaced ? `已更新记忆（${entry.id}）：${entry.fact}${linkNote}` : `记下来了（${entry.id}）：${entry.fact}${linkNote}`,
           step: "记下了你的偏好",
+        };
+      }
+      case "update_memory": {
+        const memId = typeof input.id === "string" ? input.id.trim() : "";
+        if (!memId) throw new Error("需要提供要更新的记忆 id");
+        const existing = this.memoryMesh.get(memId, this.now());
+        if (!existing) throw new Error(`没有找到记忆 ${memId}`);
+        const explicitTaskId = typeof input.task_id === "string" ? input.task_id.trim() || undefined : undefined;
+        const now = this.now();
+        const linkedTaskIds = explicitTaskId
+          ? [...new Set([...(existing.linkedTaskIds ?? []), explicitTaskId])]
+          : undefined;
+        const sources: AssistantMemorySource[] | undefined = turn.sourceContext
+          ? [{ ...turn.sourceContext, ...(explicitTaskId ? { taskId: explicitTaskId } : {}), at: now }]
+          : explicitTaskId
+            ? [{ kind: "calendar_task", taskId: explicitTaskId, taskTitle: this.workspace?.getTask(explicitTaskId)?.task.title, at: now }]
+            : undefined;
+        const out = this.memoryMesh.update(
+          memId,
+          {
+            ...(typeof input.fact === "string" && input.fact.trim() ? { fact: input.fact } : {}),
+            ...(typeof input.summary === "string" ? { summary: input.summary } : {}),
+            ...(typeof input.category === "string" ? { category: input.category } : {}),
+            ...(Array.isArray(input.tags) ? { tags: input.tags.filter((x): x is string => typeof x === "string") } : {}),
+            ...(typeof input.temporal_kind === "string" ? { temporalKind: input.temporal_kind.trim() as AssistantMemoryTemporalKind } : {}),
+            ...(typeof input.validity === "string" ? { validity: input.validity.trim() as AssistantMemoryValidity } : {}),
+            ...(typeof input.pinned === "boolean" ? { pinned: input.pinned } : {}),
+            ...(typeof input.topic_key === "string" ? { topicKey: input.topic_key } : {}),
+            ...(typeof input.evolution_reason === "string" ? { evolutionReason: input.evolution_reason } : {}),
+            ...(linkedTaskIds ? { linkedTaskIds } : {}),
+            ...(sources ? { sources } : {}),
+          },
+          { nowMs: now },
+        );
+        if (explicitTaskId) this.linkTaskToMemory(explicitTaskId, out.node.id);
+        turn.capturedMemoryIds.push(out.node.id);
+        this.host.toViewers({ type: "assistant_memories", revision: out.stats.revision, by: "assistant" });
+        return {
+          out: `已演进更新记忆（${out.node.id} · v${out.node.version}）：${out.node.fact}`,
+          step: "更新了一条记忆",
         };
       }
       case "recall_memories": {
@@ -1797,26 +1998,37 @@ export class Assistant {
           typeof input.limit === "number" && Number.isFinite(input.limit) && input.limit > 0
             ? Math.floor(input.limit)
             : RECALL_TOOL_DEFAULT_LIMIT;
+        const filterSourceKind = typeof input.source_kind === "string" ? (input.source_kind.trim() as AssistantMemorySourceKind) : undefined;
+        const filterTaskId = typeof input.task_id === "string" ? input.task_id.trim() || undefined : undefined;
         const res = this.memoryMesh.search(query, {
-          limit,
+          limit: filterSourceKind || filterTaskId ? Math.min(limit * 3, 40) : limit,
           nowMs: this.now(),
           includeDormant: input.include_dormant === true,
           includeDisputed: input.include_disputed !== false,
           recordRecall: true,
         });
-        if (!res.hits.length) {
+        const filteredHits = res.hits
+          .filter((h) => {
+            if (filterSourceKind && !h.node.sources?.some((s) => s.kind === filterSourceKind)) return false;
+            if (filterTaskId && !h.node.linkedTaskIds?.includes(filterTaskId) && !h.node.sources?.some((s) => s.taskId === filterTaskId)) return false;
+            return true;
+          })
+          .slice(0, limit);
+        if (!filteredHits.length) {
           return { out: `围绕「${clip(query, 40)}」暂时没联想到相关记忆。`, step: "联想回忆了相关记忆" };
         }
-        const lines = res.hits.map((h) => {
+        const lines = filteredHits.map((h) => {
           const n = h.node;
           const hop = h.hop === 0 ? "直连" : h.hop === 1 ? "1跳联想" : "2跳联想";
           const lastEvo = n.evolution?.[n.evolution.length - 1];
           const evo = lastEvo ? ` | 曾觉得「${clip(oneLine(lastEvo.previousFact), 50)}」` : "";
+          const srcTag = formatMemorySourceTag(n.sources);
+          const taskTag = n.linkedTaskIds?.length ? ` [关联任务 ${n.linkedTaskIds.join(",")}]` : "";
           const flag = n.validity === "disputed" ? " [冲突待核]" : n.pinned ? " [置顶]" : "";
-          return `- ${n.id} | [${hop}] ${n.category ?? "通用"}${flag} | ${n.fact}${evo}`;
+          return `- ${n.id} | [${hop}] ${n.category ?? "通用"}${flag}${srcTag ? ` ${srcTag}` : ""}${taskTag} | ${n.fact}${evo}`;
         });
         return {
-          out: `联想到 ${res.hits.length} 条记忆（引擎 ${res.stats.engine}，${res.stats.lastQueryMs.toFixed(2)}ms）：\n${lines.join("\n")}`,
+          out: `联想到 ${filteredHits.length} 条记忆（引擎 ${res.stats.engine}，${res.stats.lastQueryMs.toFixed(2)}ms）：\n${lines.join("\n")}`,
           step: "联想回忆了相关记忆",
         };
       }
@@ -1839,11 +2051,22 @@ export class Assistant {
         };
       }
       case "list_user_memory": {
-        const listed = this.memoryMesh.list({ nowMs: this.now(), limit: LIST_MEMORY_DISPLAY_LIMIT });
+        const sourceKind = typeof input.source_kind === "string" ? (input.source_kind.trim() as AssistantMemorySourceKind) : undefined;
+        const taskId = typeof input.task_id === "string" ? input.task_id.trim() || undefined : undefined;
+        const listed = this.memoryMesh.list({
+          nowMs: this.now(),
+          limit: LIST_MEMORY_DISPLAY_LIMIT,
+          ...(sourceKind ? { sourceKind } : {}),
+          ...(taskId ? { taskId } : {}),
+        });
         const out = listed.nodes.length
           ? listed.nodes
               .map((m) => {
-                const flags = [m.pinned ? "置顶" : "", m.tier, m.validity !== "current" ? m.validity : ""].filter(Boolean).join("/");
+                const srcTag = formatMemorySourceTag(m.sources);
+                const taskTag = m.linkedTaskIds?.length ? `任务:${m.linkedTaskIds.join(",")}` : "";
+                const flags = [m.pinned ? "置顶" : "", m.tier, m.validity !== "current" ? m.validity : "", srcTag, taskTag]
+                  .filter(Boolean)
+                  .join("/");
                 return `${m.id} | ${m.category ?? "通用"} | ${flags} | ${m.fact}`;
               })
               .join("\n")
@@ -1898,6 +2121,7 @@ export class Assistant {
         const { task, schedSummary } = buildCalendarTaskFromInput(input, now);
         const row = this.workspace.upsertTask(task);
         this.host.toViewers({ type: "assistant_workspace", version: row.version });
+        if (task.linkedMemoryIds?.length) this.linkMemoriesToTask(task.linkedMemoryIds, task);
         return {
           out: `已在日历中创建任务 ${task.id}：${task.title} ${schedSummary}`,
           step: `在日历创建了「${clip(task.title, 20)}」`,
@@ -2042,8 +2266,22 @@ export class Assistant {
               : prevTrace.messages,
           };
         }
+        if (Array.isArray(input.linked_memory_ids)) {
+          const validIds = input.linked_memory_ids
+            .filter((x): x is string => typeof x === "string" && x.trim().length > 0)
+            .map((x) => x.trim())
+            .slice(0, ASSISTANT_MEMORY_LIMITS.maxLinkedTaskIds);
+          if (validIds.length) {
+            next.linkedMemoryIds = [...new Set([...(cur.linkedMemoryIds ?? []), ...validIds])].slice(
+              0,
+              ASSISTANT_MEMORY_LIMITS.maxLinkedTaskIds,
+            );
+          }
+          else delete next.linkedMemoryIds;
+        }
         const row = this.workspace.upsertTask(next);
         this.host.toViewers({ type: "assistant_workspace", version: row.version });
+        if (next.linkedMemoryIds?.length) this.linkMemoriesToTask(next.linkedMemoryIds, next);
         return {
           out: `已更新日历任务 ${next.id}（${next.title} · ${next.dateKey}${next.scheduledTime ? ` ${next.scheduledTime}` : ""} · ${next.status}）`,
           step: `更新了日历任务「${clip(next.title, 20)}」`,
@@ -2350,6 +2588,7 @@ export class Assistant {
         if (a.status === "working") this.workingSince.set(a.key, first || prev === undefined ? (a.statusSince ?? t) : t);
       }
       if (first || prev === undefined || prev === a.status) continue;
+      if (a.restoredQuiet) continue;
       if (a.status === "blocked") {
         this.later(this.opts.blockedDelayMs ?? 4000, () => this.onBlocked(a.key));
       } else if (prev === "working" && (a.status === "done" || a.status === "idle")) {
@@ -2404,7 +2643,7 @@ export class Assistant {
   private async onBlocked(key: string): Promise<void> {
     if (this.closed) return;
     const a = this.agentByKey(key);
-    if (!a || a.status !== "blocked") return;
+    if (!a || a.status !== "blocked" || a.restoredQuiet) return;
     const watching = this.watchers(key, "blocked");
     if (!watching.length && !this.gapPassed(key, "blocked")) return;
     for (const r of watching) this.cancelReminder(r.id);
@@ -2435,7 +2674,7 @@ export class Assistant {
     const title = verdict === "decide" ? `${handle} · 等你` : `${handle} · ${VERDICT_TITLE[verdict]}`;
     const say = told?.say ?? `${handle}在等你。`;
     if (this.agentByKey(key)?.status === "blocked") this.reasons.set(key, say);
-    await this.emit({
+    const emitted = await this.emit({
       kind: watching.length ? "reminder" : "blocked",
       targetIdentity: noticeIdentity(a),
       title,
@@ -2444,6 +2683,9 @@ export class Assistant {
       details: told?.details || undefined,
       agent: key,
     });
+    if (told?.memories.length) {
+      this.captureAgentTurnMemories(a, emitted, told, undefined);
+    }
   }
 
   /** A turn ended and stayed ended: look at it alone, or together with the others that stopped with it. */
@@ -2453,6 +2695,7 @@ export class Assistant {
       this.stops = this.stops.filter((s) => s !== stop);
     };
     const a = this.agentByKey(stop.key);
+    if (a?.restoredQuiet) return drop();
     // `done` that became `idle` within the delay was opened on the desktop; working or blocked again is not a stop.
     const still = a && !a.isShell && (stop.desk ? a.status === "idle" || a.status === "done" : a.status === "done");
     if (!a || !still) return drop();
@@ -2476,8 +2719,11 @@ export class Assistant {
     drop();
     for (const r of watching) this.cancelReminder(r.id);
     const handle = this.handleOf(a);
-    const material = await this.finishedMaterial(a, handle, stop.ranMs, watching);
-    const looked = material ? await this.look(material, true, this.opts.wakeTimeoutMs ?? 60_000) : null;
+    const finished = await this.finishedMaterial(a, handle, stop.ranMs, watching);
+    const looked = finished ? await this.look(finished.material, true, this.opts.wakeTimeoutMs ?? 60_000) : null;
+    if (finished?.lastEventId) {
+      this.lastWakeEventId.set(stop.key, finished.lastEventId);
+    }
     if (looked?.verdict === "skip" && !watching.length) {
       this.event({ kind: "wake", msg: `looked at ${this.handleOf(a)}: nothing to tell`, data: { agent: stop.key } });
       return;
@@ -2487,7 +2733,18 @@ export class Assistant {
     const verdict: NoticeVerdict = told ? (told.verdict as NoticeVerdict) : "stopped";
     const say = told?.say ?? `${handle}停了。`;
     if (this.stillStopped(stop.key)) this.reasons.set(stop.key, say);
-    await this.emit({ kind: watching.length ? "reminder" : "done", targetIdentity: noticeIdentity(a), title: `${handle} · ${VERDICT_TITLE[verdict]}`, body: say, verdict, details: told?.details || undefined, agent: stop.key });
+    const emitted = await this.emit({
+      kind: watching.length ? "reminder" : "done",
+      targetIdentity: noticeIdentity(a),
+      title: `${handle} · ${VERDICT_TITLE[verdict]}`,
+      body: say,
+      verdict,
+      details: told?.details || undefined,
+      agent: stop.key,
+    });
+    if (told) {
+      this.captureAgentTurnMemories(a, emitted, told, finished?.askedExcerpt);
+    }
   }
 
   private stillStopped(key: string): boolean {
@@ -2533,7 +2790,7 @@ export class Assistant {
    * Wakes the model to look at an agent that stopped: read-only, off the chat
    * queue, no "thinking" indicator. Null when it could not look in time.
    */
-  private async look(material: string, tools: boolean, timeoutMs: number): Promise<ReturnType<typeof parseWake> | null> {
+  private async look(material: string, tools: boolean, timeoutMs: number): Promise<ParsedWakeWithMemories | null> {
     if (!this.llm) return null;
     if (this.now() < this.wakeQuotaCooldownUntil) {
       return null;
@@ -2564,7 +2821,7 @@ export class Assistant {
         return null;
       }
       if (!run.text.trim()) return null;
-      const out = parseWake(run.text);
+      const out = parseWakeWithMemories(run.text);
       this.event({ kind: "wake", msg: `woke ${Date.now() - t0}ms verdict=${out.verdict}: ${clip(out.say, 120)}` });
       return out;
     } catch (e) {
@@ -2610,18 +2867,64 @@ export class Assistant {
   }
 
   /** What the turn was about and how it ended (5.5); null when there is nothing to read. */
-  private async finishedMaterial(a: Agent, handle: string, ranMs: number, watching: Reminder[]): Promise<string | null> {
+  private async finishedMaterial(
+    a: Agent,
+    handle: string,
+    ranMs: number,
+    watching: Reminder[],
+  ): Promise<{ material: string; lastEventId?: string; askedExcerpt?: string } | null> {
     const events = await this.recentEvents(a, 120);
-    let askedIdx = -1;
-    for (let i = events.length - 1; i >= 0; i--) {
+    const lastEventId = events.length > 0 ? events[events.length - 1]!.id : undefined;
+
+    // Deterministic run-slice boundary: start after the last event already processed by a prior wake,
+    // capturing the initial input through every intermediate user input & agent reply until completion.
+    const prevWatermarkId = this.lastWakeEventId.get(a.key);
+    const prevWatermarkIdx = prevWatermarkId ? events.findIndex((e) => e.id === prevWatermarkId) : -1;
+    const searchStart = prevWatermarkIdx >= 0 ? prevWatermarkIdx + 1 : 0;
+
+    const userIndices: number[] = [];
+    for (let i = searchStart; i < events.length; i += 1) {
       const ev = events[i]!;
-      if (ev.kind === "user_message" && !ev.synthetic) {
-        askedIdx = i;
-        break;
+      if (ev.kind === "user_message" && !ev.synthetic) userIndices.push(i);
+    }
+    const latestAskedIdx = userIndices.length > 0 ? userIndices[userIndices.length - 1]! : -1;
+    const asked = latestAskedIdx >= 0 ? events[latestAskedIdx] : undefined;
+    const turnEvents = latestAskedIdx >= 0 ? events.slice(latestAskedIdx + 1) : events;
+
+    // Capture full running -> done multi-step trajectory ONLY for exchanges belonging to this working run
+    // (after prior wake watermark, or at/after this agent's workingSince start — never leaking stale prior turns).
+    const workingStartTs = this.workingSince.get(a.key);
+    const runUserIndices =
+      prevWatermarkIdx >= 0
+        ? userIndices
+        : typeof workingStartTs === "number"
+          ? userIndices.filter((idx) => {
+              const evTs = events[idx]!.ts;
+              return idx === latestAskedIdx || (typeof evTs === "number" && evTs >= workingStartTs);
+            })
+          : latestAskedIdx >= 0
+            ? [latestAskedIdx]
+            : [];
+
+    const trajectoryLines: string[] = [];
+    if (runUserIndices.length > 1) {
+      const boundedUsers = runUserIndices.slice(-MAX_RUN_USER_EXCHANGES);
+      for (let idx = 0; idx < boundedUsers.length; idx += 1) {
+        const uPos = boundedUsers[idx]!;
+        const nextPos = idx + 1 < boundedUsers.length ? boundedUsers[idx + 1]! : events.length;
+        const uEv = events[uPos]!;
+        if (uEv.kind === "user_message") {
+          trajectoryLines.push(`[输入 ${idx + 1}] ${clip(oneLine(uEv.text), 200)}`);
+        }
+        const replyEv = [...events.slice(uPos + 1, nextPos)]
+          .reverse()
+          .find((e) => e.kind === "assistant_message" && e.text.trim());
+        if (replyEv && replyEv.kind === "assistant_message") {
+          trajectoryLines.push(`[输出 ${idx + 1}] ${clip(oneLine(replyEv.text), 240)}`);
+        }
       }
     }
-    const asked = askedIdx >= 0 ? events[askedIdx] : undefined;
-    const turnEvents = askedIdx >= 0 ? events.slice(askedIdx + 1) : events;
+
     const said = [...turnEvents].reverse().find((e) => e.kind === "assistant_message" && e.text.trim());
     const failed = new Set(turnEvents.flatMap((e) => (e.kind === "tool_result" && e.is_error ? [e.call_id] : [])));
     const did = turnEvents
@@ -2641,21 +2944,156 @@ export class Assistant {
     const askedText = asked?.kind === "user_message" ? clip(asked.text.trim(), 600) : undefined;
     const spoken = asked?.kind === "user_message" ? this.relayedFrom(a.key, asked.text) : undefined;
     const first = a.preview && oneLine(a.preview).slice(0, 40) !== oneLine(askedText ?? "").slice(0, 40) ? clip(oneLine(a.preview), 200) : undefined;
-    return wakeFinished({
+    const space = spaceOf(a);
+    const relatedTasks = this.openCalendarTasksForAgent(a);
+    const linkedTasksText = relatedTasks.length
+      ? relatedTasks.slice(0, 4).map((t) => `${t.id} | ${t.title} (${t.status})`).join("\n")
+      : undefined;
+    const material = wakeFinished({
       handle,
       harness: HARNESS_NAMES[a.harness] ?? a.harness,
       device: this.deviceName(a.deviceId),
+      space,
       duration: span(ranMs),
       subagents: a.subagentsWorking ?? 0,
       key: a.key,
       reminder: watching.map((r) => r.text).join("\n") || undefined,
+      linkedTasks: linkedTasksText,
       asked: askedText,
       spoken,
+      trajectory: trajectoryLines.length ? clip(trajectoryLines.join("\n"), WAKE_TRAJECTORY_MAX_CHARS) : undefined,
       first,
       said: said?.kind === "assistant_message" ? headTail(said.text.trim(), 900, 500) : undefined,
       did: did.join("\n") || undefined,
       terminal: terminal || undefined,
     });
+    return {
+      material,
+      lastEventId,
+      askedExcerpt: askedText ? clip(oneLine(askedText), WAKE_SOURCE_EXCERPT_MAX_CHARS) : undefined,
+    };
+  }
+
+  private resolveOptionalAgent(ref: string): Agent | undefined {
+    const clean = ref.trim();
+    if (!clean) return undefined;
+    const direct = this.agentByKey(clean);
+    if (direct) return direct;
+    const agents = this.host.agents().filter((a) => !a.isShell);
+    const pick = pickOne(clean, agents, (a) => [this.handleOf(a), a.title, spaceOf(a), a.localId]);
+    return "hit" in pick ? pick.hit : undefined;
+  }
+
+  private buildAgentMemorySource(
+    a: Agent,
+    opts: { noticeId?: string; taskId?: string; taskTitle?: string; excerpt?: string; at?: number } = {},
+  ): AssistantMemorySource {
+    const space = spaceOf(a);
+    return {
+      kind: "agent_turn",
+      deviceId: a.deviceId,
+      deviceName: this.deviceName(a.deviceId),
+      ...(space ? { spaceName: space } : {}),
+      agentKey: a.key,
+      agentTitle: titleOf(a),
+      harness: HARNESS_NAMES[a.harness] ?? a.harness,
+      ...(a.sessionKey ? { sessionKey: a.sessionKey } : {}),
+      ...(opts.taskId ? { taskId: opts.taskId } : {}),
+      ...(opts.taskTitle ? { taskTitle: opts.taskTitle } : {}),
+      ...(opts.noticeId ? { noticeId: opts.noticeId } : {}),
+      ...(opts.excerpt ? { excerpt: clip(oneLine(opts.excerpt), WAKE_SOURCE_EXCERPT_MAX_CHARS) } : {}),
+      at: opts.at ?? this.now(),
+    };
+  }
+
+  private openCalendarTasksForAgent(a: Agent): WorkspaceTask[] {
+    if (!this.workspace) return [];
+    const space = spaceOf(a)?.toLowerCase();
+    return this.workspace
+      .listTasks()
+      .map((r) => r.task)
+      .filter(
+        (t) =>
+          t.status !== "done" &&
+          (t.assigneeAgentKey === a.key || (Boolean(space) && (t.spaceKey ?? "").toLowerCase() === space)),
+      );
+  }
+
+  /**
+   * Lightly persists structured, source-attributed memories extracted alongside an agent wake card.
+   * Uses canonical topicKey consolidation so multi-turn work on one agent evolves a single clean node
+   * instead of fragmenting duplicates, and never overwrites owner/pinned memories.
+   */
+  private captureAgentTurnMemories(
+    a: Agent,
+    notice: Notice,
+    looked: { verdict: string; say: string; details: string; memories: ParsedWakeMemory[] },
+    askedExcerpt: string | undefined,
+  ): void {
+    const now = this.now();
+    const space = spaceOf(a);
+    const matchingTasks = this.openCalendarTasksForAgent(a);
+    const defaultTask = matchingTasks.find((t) => t.assigneeAgentKey === a.key);
+    const source = this.buildAgentMemorySource(a, {
+      noticeId: notice.id,
+      taskId: defaultTask?.id,
+      taskTitle: defaultTask?.title,
+      excerpt: askedExcerpt || looked.say,
+      at: now,
+    });
+
+    const entries: ParsedWakeMemory[] = looked.memories.length
+      ? looked.memories
+      : looked.verdict === "ok" || looked.verdict === "decide" || looked.verdict === "failed" || looked.verdict === "progress"
+        ? [
+            {
+              fact: clip(
+                oneLine(
+                  `${space ? `「${space}」` : ""}${titleOf(a)}：${looked.say}${looked.details ? `（${oneLine(looked.details)}）` : ""}`,
+                ),
+                WAKE_AUTO_MEMORY_FACT_MAX_CHARS,
+              ),
+              summary: clip(`${space ? `${space} · ` : ""}${looked.say}`, MAX_AUTO_MEMORY_SUMMARY_CHARS),
+              category: space || "进展",
+              temporalKind: "episodic",
+              topicKey: `agent:${a.key}:latest`,
+              taskId: defaultTask?.id,
+              tags: [space, HARNESS_NAMES[a.harness] ?? a.harness].filter((x): x is string => Boolean(x)),
+            },
+          ]
+        : [];
+
+    for (const item of entries) {
+      const cleanFact = noEmoji(item.fact).trim();
+      if (!cleanFact) continue;
+      const boundTaskId = item.taskId || defaultTask?.id;
+      const taskTitle = boundTaskId ? this.workspace?.getTask(boundTaskId)?.task.title : undefined;
+      const itemSource: AssistantMemorySource = {
+        ...source,
+        ...(boundTaskId ? { taskId: boundTaskId } : {}),
+        ...(taskTitle ? { taskTitle } : {}),
+      };
+      const topicKey = item.topicKey || `agent:${a.key}:${(item.category || "进展").toLowerCase()}`;
+      try {
+        this.rememberUserFact(cleanFact, item.category || space || "进展", {
+          summary: item.summary,
+          tags: item.tags?.length ? item.tags : [space, HARNESS_NAMES[a.harness] ?? a.harness].filter((x): x is string => Boolean(x)),
+          temporalKind: item.temporalKind ?? "episodic",
+          authority: "inferred",
+          sourceQuote: askedExcerpt || looked.say,
+          topicKey,
+          sources: [itemSource],
+          linkedTaskIds: boundTaskId ? [boundTaskId] : undefined,
+          evolutionReason: "Agent 回合完成后自动更新",
+        });
+      } catch (err) {
+        this.event({
+          kind: "wake",
+          level: "warn",
+          msg: `auto memory capture skipped for ${a.key}: ${(err as Error).message.slice(0, 140)}`,
+        });
+      }
+    }
   }
 
   /**
@@ -2692,7 +3130,7 @@ export class Assistant {
     });
   }
 
-  private async emit(n: Omit<Notice, "id" | "ts">): Promise<void> {
+  private async emit(n: Omit<Notice, "id" | "ts">): Promise<Notice> {
     const notice: Notice = { ...n, id: newId("n"), ts: this.now() };
     this.store.putNotice(notice.id, notice.ts, notice);
     this.put({ id: `item-${notice.id}`, ts: notice.ts, role: "notice", text: [notice.body, notice.details].filter(Boolean).join("\n"), notice });
@@ -2700,6 +3138,7 @@ export class Assistant {
     for (const v of this.voices) v.notice(notice);
     this.event({ kind: "notice", msg: `${notice.kind}${notice.verdict ? `/${notice.verdict}` : ""}: ${notice.title} — ${clip(notice.body, 120)}`, data: { agent: notice.agent, phones: this.sinks.size, calls: this.voices.size } });
     this.boardChanged();
+    return notice;
   }
 
   private tickReminders(): void {
@@ -2800,7 +3239,14 @@ export class Assistant {
     if (!this.llm) {
       const fallback = `日历定时任务到点了（${schedLabel}）：${task.title}${task.goal ? `。目标：${task.goal}` : ""}。当前文字模型未配置，尚未核查。`;
       if (!this.isCalendarOccurrenceCurrent(fence)) return;
-      this.emit({ kind: "reminder", title: `日历任务 · ${titleShort}`, body: clip(fallback, 90), details: fallback });
+      const splitFallback = splitCalendarNoticeBodyAndDetails(fallback);
+      await this.emit({
+        kind: "reminder",
+        taskId: task.id,
+        title: `日历任务 · ${titleShort}`,
+        body: splitFallback.body,
+        details: splitFallback.details,
+      });
       this.appendCalendarTaskResult(fence, fallback, { persistExecutionResult: false });
       return;
     }
@@ -2812,11 +3258,21 @@ export class Assistant {
       ...(task.goal ? [`- 完成目标：${task.goal}`] : []),
       ...(task.notes ? [`- 详细说明：${task.notes}`] : []),
       ...(task.sourceUrl ? [`- 参考链接：${task.sourceUrl}`] : []),
-      `请先调用合适的工具（如 list_agents / read_agent / web_search / fetch_webpage / inspect_workspace / computer_devices / list_calendar_tasks）核查真实情况，再给出一份清晰、贴心、可直接看的分析与回复（不要复述提示词，不要用 emoji）。`,
+      `请先调用合适的工具（如 list_agents / read_agent / recall_memories / web_search / fetch_webpage / inspect_workspace / computer_devices / list_calendar_tasks）核查真实情况，再给出一份清晰、贴心、可直接看的分析与回复（不要复述提示词，不要用 emoji）。如有需要沉淀的新结论或进展，可顺手用 remember_about_user 或 update_memory 记下并关联本任务。`,
     ];
     try {
+      // Background scheduled execution MUST stay silent on foreground chat busy indicator (`reportBusy: false`).
       const r = await this.run([{ role: "user", content: promptLines.join("\n") }], {
         occasion: "text",
+        reportBusy: false,
+        sourceContext: {
+          kind: "calendar_task",
+          taskId: task.id,
+          taskTitle: task.title,
+          ...(task.spaceKey ? { spaceName: task.spaceKey } : {}),
+          ...(task.assigneeAgentKey ? { agentKey: task.assigneeAgentKey } : {}),
+          at: this.now(),
+        },
         allow: CALENDAR_TRIGGER_TOOLS,
         maxRounds: 8,
       });
@@ -2835,39 +3291,57 @@ export class Assistant {
       const rawReply = noEmoji(r.text).trim();
       if (!rawReply) {
         const honestEmpty = `日历任务「${currentCheck.latest.title}」已到点触发，但本次模型未返回有效回复，尚未得出核查结论，请手动查看或重试。`;
-        const ts = this.now();
-        this.put({
-          id: newId("m"),
-          ts,
-          role: "assistant",
-          text: honestEmpty,
-          ...(r.steps.length ? { steps: r.steps } : {}),
-        });
-        this.emit({
+        await this.emit({
           kind: "reminder",
+          taskId: currentCheck.latest.id,
           title: `日历任务未得出结果 · ${latestTitleShort}`,
-          body: clip(honestEmpty, 90),
+          body: clip(honestEmpty, CALENDAR_NOTICE_BODY_MAX_CHARS),
         });
         // Never persist a fabricated all-clear into executionResult on an empty model reply.
         this.appendCalendarTaskResult(fence, honestEmpty, { persistExecutionResult: false });
         this.event({ kind: "reminder", level: "warn", msg: `calendar task empty reply: ${task.id} (${latestTitleShort})` });
         return;
       }
-      const ts = this.now();
-      this.put({
-        id: newId("m"),
-        ts,
-        role: "assistant",
-        text: rawReply,
-        ...(r.steps.length ? { steps: r.steps } : {}),
-      });
-      this.emit({
+      const splitNotice = splitCalendarNoticeBodyAndDetails(rawReply);
+      const emitted = await this.emit({
         kind: "reminder",
+        taskId: currentCheck.latest.id,
         title: `日历任务 · ${latestTitleShort}`,
-        body: clip(oneLine(rawReply), 90),
-        details: rawReply.length > 90 ? rawReply : undefined,
+        body: splitNotice.body,
+        details: splitNotice.details,
       });
       this.appendCalendarTaskResult(fence, rawReply, { persistExecutionResult: true });
+      // Auto-record one canonical evolving memory node bound to this calendar task if the run didn't already write one.
+      if (r.capturedMemoryIds.length === 0) {
+        try {
+          this.rememberUserFact(
+            clip(oneLine(`${currentCheck.latest.title}：${rawReply}`), WAKE_AUTO_MEMORY_FACT_MAX_CHARS),
+            "任务",
+            {
+              summary: clip(`任务进展 · ${latestTitleShort}`, MAX_AUTO_MEMORY_SUMMARY_CHARS),
+              temporalKind: "episodic",
+              authority: "inferred",
+              topicKey: `task:${currentCheck.latest.id}`,
+              linkedTaskIds: [currentCheck.latest.id],
+              sources: [
+                {
+                  kind: "calendar_task",
+                  taskId: currentCheck.latest.id,
+                  taskTitle: currentCheck.latest.title,
+                  ...(currentCheck.latest.spaceKey ? { spaceName: currentCheck.latest.spaceKey } : {}),
+                  ...(currentCheck.latest.assigneeAgentKey ? { agentKey: currentCheck.latest.assigneeAgentKey } : {}),
+                  noticeId: emitted.id,
+                  excerpt: clip(oneLine(rawReply), WAKE_SOURCE_EXCERPT_MAX_CHARS),
+                  at: emitted.ts,
+                },
+              ],
+              evolutionReason: "日历任务到点执行后自动记录",
+            },
+          );
+        } catch {
+          // Non-fatal: calendar notice & trace are already persisted.
+        }
+      }
       this.event({ kind: "reminder", msg: `calendar task triggered: ${task.id} (${latestTitleShort})` });
     } catch (err) {
       if (!this.isCalendarOccurrenceCurrent(fence)) {
@@ -2879,7 +3353,12 @@ export class Assistant {
         return;
       }
       const msg = `日历任务「${task.title}」到点自动检查时出错：${(err as Error).message}`;
-      this.emit({ kind: "reminder", title: `日历任务出错 · ${titleShort}`, body: clip(msg, 90) });
+      await this.emit({
+        kind: "reminder",
+        taskId: task.id,
+        title: `日历任务出错 · ${titleShort}`,
+        body: clip(msg, CALENDAR_NOTICE_BODY_MAX_CHARS),
+      });
       this.appendCalendarTaskResult(fence, msg, { persistExecutionResult: false });
     }
   }
@@ -3851,12 +4330,13 @@ const TOOLS: ToolDef[] = [
   {
     name: "remember_about_user",
     description:
-      "顺手记下用户的个人偏好、习惯、称呼、作息、常用项目、约定或近期状态，存入云端联想记忆网并自动建立主题关联。只记真实说过的，简短一句。",
+      "顺手记下用户的个人偏好、习惯、称呼、作息、项目进展、约定或任务结论，存入云端联想记忆网并自动记录来源与建立关联。传 topic_key 时同主题自动原地演进，不堆积重复碎片。",
     input_schema: {
       type: "object",
       properties: {
         fact: { type: "string", description: "简短一句话，比如“晚上 11 点后不急的事不要提醒”或“喜欢先看结论再看细节”" },
-        category: { type: "string", description: "可选分类，如 作息 / 习惯 / 项目 / 沟通 / 约定" },
+        summary: { type: "string", description: "可选短标题（建议 16 字内）" },
+        category: { type: "string", description: "可选分类，如 作息 / 习惯 / 项目 / 沟通 / 约定 / 任务" },
         tags: { type: "array", items: { type: "string" }, description: "可选主题标签列表，便于网状联想召回" },
         temporal_kind: {
           type: "string",
@@ -3864,21 +4344,56 @@ const TOOLS: ToolDef[] = [
           description: "记忆时效类型，默认 stable_preference",
         },
         pinned: { type: "boolean", description: "是否钉选为核心偏好，默认 false" },
-        source_quote: { type: "string", description: "可选的用户原话摘录" },
+        source_quote: { type: "string", description: "可选的原话摘录" },
+        topic_key: { type: "string", description: "可选主题键（如 project:pocket-memory），同主题更新会自动原地演进不重复建卡" },
+        task_id: { type: "string", description: "可选，双向绑定到指定日历任务 id" },
+        agent: { type: "string", description: "可选，标注来源 Agent 名称或 key" },
+        evolution_reason: { type: "string", description: "可选，同主题更新时的演进说明" },
         related_to: { type: "array", items: { type: "string" }, description: "可选，关联到的已有记忆 id 列表" },
       },
       required: ["fact"],
     },
   },
   {
+    name: "update_memory",
+    description:
+      "按记忆 id 原地更新或演进一条已有记忆（记录历史演化版本，避免删旧重建或堆叠重复碎片），并可同时绑定日历任务。",
+    input_schema: {
+      type: "object",
+      properties: {
+        id: { type: "string", description: "已有记忆 id（如 mem_xxx）" },
+        fact: { type: "string", description: "更新后的完整事实表述" },
+        summary: { type: "string", description: "可选更新后的短标题" },
+        category: { type: "string" },
+        tags: { type: "array", items: { type: "string" } },
+        temporal_kind: {
+          type: "string",
+          enum: ["current_state", "recent_pattern", "stable_preference", "episodic", "commitment", "understanding"],
+        },
+        validity: { type: "string", enum: ["current", "needs_review", "disputed", "historical"] },
+        pinned: { type: "boolean" },
+        topic_key: { type: "string" },
+        task_id: { type: "string", description: "可选，双向绑定到指定日历任务 id" },
+        evolution_reason: { type: "string", description: "更新原因" },
+      },
+      required: ["id"],
+    },
+  },
+  {
     name: "recall_memories",
     description:
-      "用联想记忆网（BM25 + 多跳图联想）按当前话题回忆相关个人偏好、历史约定、项目习惯或记忆演化；支持 1 跳 / 2 跳跨词联想。不会捏造未记过的事。",
+      "用联想记忆网（BM25 + 多跳图联想）按当前话题回忆相关个人偏好、历史约定、项目进展、来源与关联任务；支持 1 跳 / 2 跳跨词联想。不会捏造未记过的事。",
     input_schema: {
       type: "object",
       properties: {
         query: { type: "string", description: "当前话题或要回忆的线索" },
         limit: { type: "number", description: "最多返回几条，默认 8" },
+        source_kind: {
+          type: "string",
+          enum: ["chat", "voice", "agent_turn", "calendar_task", "notice", "manual"],
+          description: "可选，按记忆来源筛选",
+        },
+        task_id: { type: "string", description: "可选，只看关联指定日历任务的记忆" },
         include_dormant: { type: "boolean", description: "是否包含长期沉睡记忆，默认 false" },
         include_disputed: { type: "boolean", description: "是否包含有冲突待核实的记忆，默认 true" },
       },
@@ -3906,8 +4421,17 @@ const TOOLS: ToolDef[] = [
   },
   {
     name: "list_user_memory",
-    description: "查看目前记下的关于用户的偏好与习惯（含热度层级与状态）。",
-    input_schema: { type: "object", properties: {} },
+    description: "查看目前记下的关于用户的偏好、进展与来源（支持按来源类型或日历任务筛选）。",
+    input_schema: {
+      type: "object",
+      properties: {
+        source_kind: {
+          type: "string",
+          enum: ["chat", "voice", "agent_turn", "calendar_task", "notice", "manual"],
+        },
+        task_id: { type: "string" },
+      },
+    },
   },
   {
     name: "forget_about_user",
@@ -3946,6 +4470,7 @@ const TOOLS: ToolDef[] = [
         status: { type: "string", enum: ["todo", "doing", "review", "done"] },
         goal: { type: "string", description: "完成目标或验收标准" },
         notes: { type: "string", description: "详细说明、上下文或调研要点" },
+        linked_memory_ids: { type: "array", items: { type: "string" }, description: "可选，双向绑定的记忆 id 列表" },
       },
       required: ["title"],
     },
@@ -3997,6 +4522,7 @@ const TOOLS: ToolDef[] = [
         goal: { type: "string" },
         notes: { type: "string" },
         execution_result: { type: "string", description: "追加并更新 AI 执行结论" },
+        linked_memory_ids: { type: "array", items: { type: "string" }, description: "可选，追加双向绑定的记忆 id 列表" },
       },
       required: ["id"],
     },
@@ -4254,11 +4780,18 @@ function buildCalendarTaskFromInput(
     input.priority === "p0" || input.priority === "p2" ? input.priority : "p1";
   const goal = typeof input.goal === "string" && input.goal.trim() ? noEmoji(input.goal).trim().slice(0, 400) : undefined;
   const notes = typeof input.notes === "string" && input.notes.trim() ? noEmoji(input.notes).trim().slice(0, 2000) : undefined;
+  const linkedMemoryIds = Array.isArray(input.linked_memory_ids)
+    ? [...new Set(input.linked_memory_ids.filter((x): x is string => typeof x === "string" && x.trim().length > 0).map((x) => x.trim()))].slice(
+        0,
+        ASSISTANT_MEMORY_LIMITS.maxLinkedTaskIds,
+      )
+    : undefined;
   const task: WorkspaceTask = {
     id: newId("task"),
     title,
     ...(goal ? { goal } : {}),
     ...(notes ? { notes } : {}),
+    ...(linkedMemoryIds?.length ? { linkedMemoryIds } : {}),
     dateKey,
     ...(rawSched ? { scheduledTime: rawSched } : {}),
     ...(triggerAt !== undefined ? { triggerAt } : {}),
@@ -4405,6 +4938,49 @@ function latestUserMessageText(messages: readonly Msg[]): string {
     }
   }
   return "";
+}
+
+function formatMemorySourceTag(sources: readonly AssistantMemorySource[] | undefined): string {
+  const first = sources?.[0];
+  if (!first) return "";
+  const label = MEMORY_SOURCE_KIND_ZH[first.kind] ?? first.kind;
+  const detail =
+    first.kind === "agent_turn"
+      ? first.spaceName || first.agentTitle || first.harness || ""
+      : first.kind === "calendar_task"
+        ? first.taskTitle || first.taskId || ""
+        : "";
+  return detail ? `[来源:${label}·${clip(detail, 20)}]` : `[来源:${label}]`;
+}
+
+/** Splits a calendar task reply cleanly into lead `body` + non-duplicating `details`. */
+export function splitCalendarNoticeBodyAndDetails(rawReply: string): { body: string; details?: string } {
+  const normalized = rawReply.replace(/\r/g, "").trim();
+  if (!normalized) return { body: "" };
+  const lines = normalized
+    .split("\n")
+    .map((l) => l.trimEnd());
+  const firstNonEmptyIdx = lines.findIndex((l) => l.trim().length > 0);
+  if (firstNonEmptyIdx < 0) return { body: "" };
+  const firstLine = lines[firstNonEmptyIdx]!.trim();
+  const restText = lines.slice(firstNonEmptyIdx + 1).join("\n").trim();
+  const firstLineLen = Array.from(firstLine).length;
+  if (!restText) {
+    if (firstLineLen <= CALENDAR_NOTICE_BODY_MAX_CHARS) {
+      return { body: firstLine };
+    }
+    return {
+      body: clip(oneLine(firstLine), CALENDAR_NOTICE_BODY_MAX_CHARS),
+      details: firstLine,
+    };
+  }
+  if (firstLineLen <= CALENDAR_NOTICE_BODY_MAX_CHARS) {
+    return { body: firstLine, details: restText };
+  }
+  return {
+    body: clip(oneLine(firstLine), CALENDAR_NOTICE_BODY_MAX_CHARS),
+    details: normalized,
+  };
 }
 
 function newId(prefix: string): string {
