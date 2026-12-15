@@ -447,7 +447,7 @@ export function buildChromiumLaunchArgs(opts: {
   const headed = Boolean(opts.headed);
   const rawUa = typeof opts.userAgent === "string" ? opts.userAgent.trim() : "";
   const cleanUa = rawUa ? buildCleanChromiumUserAgent(rawUa) : "";
-  const shouldMute = !headed && opts.muteAudio === true;
+  const shouldMute = !headed && opts.muteAudio !== false;
   return [
     ...(!headed && !opts.isHeadlessShell ? ["--headless=new", "--no-startup-window"] : []),
     ...(!headed && opts.backingScale === 2 ? ["--force-device-scale-factor=2"] : []),
@@ -3724,7 +3724,7 @@ export class CdpBrowserPool {
           needsNoSandbox,
           headed: false,
           backingScale: this.backingScale,
-          muteAudio: false,
+          muteAudio: process.env.HERDR_POCKET_BROWSER_UNMUTE !== "1",
         });
         const proc = /\.[mc]?js$/i.test(bin)
           ? spawn(process.execPath, [bin, ...args], { stdio: ["ignore", "ignore", "pipe"], windowsHide: true })

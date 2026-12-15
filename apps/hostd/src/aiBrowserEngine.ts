@@ -6094,6 +6094,17 @@ export class AiBrowserEngine {
     }
   }
 
+  /** Destroys a managed browser space and closes all its pages (invoked when a human closes the floating PiP). */
+  destroySpace(spaceId: string, reason = "user_closed"): boolean {
+    const clean = spaceId.trim();
+    if (!clean) return false;
+    const sp = this.spaces.get(clean);
+    if (!sp) return false;
+    this.closeSpacePages(sp, sp.pages);
+    this.teardownSpace(sp, reason);
+    return true;
+  }
+
   shutdown(): void {
     this.unsubPopup();
     this.unsubDestroyed();

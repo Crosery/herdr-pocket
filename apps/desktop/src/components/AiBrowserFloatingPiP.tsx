@@ -41,6 +41,7 @@ import { useLocalHostDeviceId } from "../lib/fonts";
 import { previewFps } from "../lib/previewFrames";
 import { native } from "../lib/native";
 import {
+  closePortalSurface,
   formatPortalDisplayTitle,
   formatPortalTooltipTitle,
   portalStore,
@@ -777,6 +778,9 @@ export function AiBrowserFloatingPiP(props: AiBrowserFloatingPiPProps = {}) {
     if (effOwnership === "agentHandoff") {
       setDismissedHandoffAtById((prev) => ({ ...prev, [activeItem.id]: activeItem.updatedAt }));
     }
+    // Pressing × permanently closes and destroys the portal surface (and its backing OpenCU / AI Browser session on hostd)
+    // so stopped or finished floating windows never reappear across tab switches.
+    void closePortalSurface(activeItem.hostId, activeItem.id);
   }, [activeItem, emitPipAction, openSeqById]);
 
   const isPortraitCuRef = useRef(false);
@@ -1115,7 +1119,7 @@ export function AiBrowserFloatingPiP(props: AiBrowserFloatingPiPProps = {}) {
             <PocketHintButton
               type="button"
               className="aib-pip-btn is-icon"
-              tooltip="关闭预览"
+              tooltip="销毁并关闭浮窗"
               aria-label="关闭浮窗"
               onClick={handleDismiss}
             >

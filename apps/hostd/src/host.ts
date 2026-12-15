@@ -7076,10 +7076,11 @@ export class Host {
         }),
       );
     },
-    "portal.close": async (p) => {
+    "portal.close": async (p, from) => {
       this.writable();
       if (typeof p.portalId !== "string" || !p.portalId) throw new RpcFailure("bad_request", "portalId is required");
-      this.portal.closePortal(p.portalId);
+      const isViewer = this.devices.get(from)?.kind === "viewer";
+      this.portal.closePortal(p.portalId, { destroyBackingSession: isViewer });
       return { ok: true as const };
     },
     "portal.frame": async (p) => {

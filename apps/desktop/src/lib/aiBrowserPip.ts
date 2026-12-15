@@ -88,8 +88,19 @@ export function isPortraitComputerUseFrame(
   return platform === "android";
 }
 
-/** Dedicated scope key tagging OpenCU sessions initiated by the personal Assistant. */
+/** Dedicated scope key tagging OpenCU and AI Browser sessions initiated by the personal Assistant. */
 export const ASSISTANT_CU_AGENT_KEY = "__assistant__";
+
+/** Recognizes all canonical forms of the Assistant's dedicated scope key (`__assistant__`, `<host>/__assistant__`, `<host>/hc:__assistant__`). */
+export function isAssistantPortalAgentKey(raw?: string): boolean {
+  if (typeof raw !== "string") return false;
+  const trimmed = raw.trim();
+  if (!trimmed) return false;
+  if (trimmed === ASSISTANT_CU_AGENT_KEY) return true;
+  const parsed = parseAgentScopeKey(trimmed);
+  if (!parsed) return false;
+  return parsed.rest === ASSISTANT_CU_AGENT_KEY || parsed.hcBareId === ASSISTANT_CU_AGENT_KEY;
+}
 
 export interface SelectFloatingAiBrowserInput<
   T extends Record<string, unknown> = Record<string, unknown>,
@@ -414,11 +425,11 @@ export function selectFloatingAiBrowserItems<
     }
 
     // Assistant-owned manipulation portals (BOTH AI Browser AND OpenCU) MUST NEVER leak
-    // into any workspace/terminal session (even on handoff or when no agent tab is active).
-    // They surface strictly inside the Assistant stage (`activeAgentKeys.has("__assistant__")`).
+    // into any workspace/terminal session (even on handoff, stoppedByPerson, or when no agent tab is active).
+    // They surface strictly inside the Assistant stage (`activeAgentKeys` includes `__assistant__`).
+    const activeHasAssistant = [...activeAgentKeys].some((k) => isAssistantPortalAgentKey(k));
     const isForeignAssistantPortal = Boolean(
-      itemAgentKey === ASSISTANT_CU_AGENT_KEY &&
-        !activeAgentKeys.has(ASSISTANT_CU_AGENT_KEY),
+      isAssistantPortalAgentKey(itemAgentKey) && !activeHasAssistant,
     );
     if (isForeignAssistantPortal && !isPinned) {
       suppressedByScope.push({ id, spaceId: spaceId || cu?.sessionId || "", itemAgentKey });

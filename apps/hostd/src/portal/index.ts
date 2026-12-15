@@ -1335,7 +1335,7 @@ export class PortalManager {
     this.egoPages.delete(id);
   }
 
-  closePortal(portalId: string): void {
+  closePortal(portalId: string, opts?: { destroyBackingSession?: boolean }): void {
     this.stopEgoPage(portalId);
     this.autoWindowMeta.delete(portalId);
     this.inputMoveInFlight.delete(portalId);
@@ -1358,6 +1358,14 @@ export class PortalManager {
     this.items.delete(portalId);
     this.emitEvent("closed", existing);
     for (const [id, watcher] of this.streamWatchers) if (watcher.portalId === portalId) this.unsubscribe(id);
+    if (opts?.destroyBackingSession === true) {
+      if (existing.computerUse?.sessionId) {
+        void this.computerUseEngine?.closeSession(existing.computerUse.sessionId).catch(() => undefined);
+      }
+      if (existing.aiBrowserSpaceId) {
+        this.aiBrowserEngine?.destroySpace(existing.aiBrowserSpaceId, "user_closed");
+      }
+    }
   }
 
   listPortals(agentKey?: string): PortalItem[] {
