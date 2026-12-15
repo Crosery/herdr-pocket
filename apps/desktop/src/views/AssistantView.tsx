@@ -18,6 +18,7 @@ import {
   FileText,
   Flag,
   Folder,
+  Globe,
   Hand,
   Image as ImageIcon,
   Mic,
@@ -1324,22 +1325,85 @@ export function AssistantView({
   );
 }
 
-function stepSemanticIcon(step: string): ReactElement {
-  if (/搜|检索|查会话|查日志/.test(step)) return <Search size={11.5} aria-hidden="true" />;
-  if (/读|看|翻/.test(step)) return <Eye size={11.5} aria-hidden="true" />;
-  if (/发|投递|传话|通知/.test(step)) return <Send size={11.5} aria-hidden="true" />;
-  if (/任务|提醒/.test(step)) return <CalendarPlus size={11.5} aria-hidden="true" />;
-  if (/记下|记忆|偏好/.test(step)) return <Sparkles size={11.5} aria-hidden="true" />;
-  if (/终端|执行|运行|绑定|连接/.test(step)) return <Terminal size={11.5} aria-hidden="true" />;
-  return <Wrench size={11.5} aria-hidden="true" />;
+const BROWSER_STEP_LABELS: Record<string, string> = {
+  open: "打开网页",
+  goto: "打开网页",
+  snapshot: "读取页面",
+  scroll: "滚动页面",
+  click: "点击元素",
+  fill: "填写输入",
+  type: "输入文字",
+  press: "发送按键",
+  tabs: "查看标签页",
+  screenshot: "截取画面",
+  wait: "等待页面",
+  back: "返回上页",
+  forward: "前进下页",
+  reload: "刷新页面",
+};
+
+function formatCompactExecStep(raw: string): string {
+  const trimmed = raw.trim();
+  const bMatch = /^浏览器\s+([a-zA-Z_-]+)(?:\s+(.*))?$/.exec(trimmed);
+  if (bMatch) {
+    const op = bMatch[1]!.toLowerCase();
+    const label = BROWSER_STEP_LABELS[op] ?? `浏览器 ${bMatch[1]}`;
+    const rest = bMatch[2]?.trim();
+    return rest ? `${label} · ${rest}` : label;
+  }
+  const cuMatch = /^OpenCU\s+([a-zA-Z0-9_-]+)(?:\s+(.*))?$/.exec(trimmed);
+  if (cuMatch) {
+    const rest = cuMatch[2]?.trim();
+    return rest ? `桌面操控 · ${cuMatch[1]} ${rest}` : `桌面操控 · ${cuMatch[1]}`;
+  }
+  return trimmed;
 }
 
+function collapseConsecutiveExecSteps(steps: readonly string[]): Array<{ label: string; count: number; raw: string }> {
+  const out: Array<{ label: string; count: number; raw: string }> = [];
+  for (const s of steps) {
+    const label = formatCompactExecStep(s);
+    const prev = out[out.length - 1];
+    if (prev && prev.label === label) {
+      prev.count += 1;
+    } else {
+      out.push({ label, count: 1, raw: s });
+    }
+  }
+  return out;
+}
+
+function summarizeExecStepsCompact(steps: readonly string[]): string {
+  const counts = new Map<string, number>();
+  for (const s of steps) {
+    const label = formatCompactExecStep(s);
+    counts.set(label, (counts.get(label) ?? 0) + 1);
+  }
+  return [...counts.entries()]
+    .slice(0, 3)
+    .map(([label, n]) => (n > 1 ? `${label} ×${n}` : label))
+    .join(" · ");
+}
+
+function stepSemanticIcon(step: string): ReactElement {
+  if (/浏览器|网页|页面|标签页/.test(step)) return <Globe size={13} aria-hidden="true" />;
+  if (/搜|检索|查会话|查日志/.test(step)) return <Search size={13} aria-hidden="true" />;
+  if (/读|看|翻/.test(step)) return <Eye size={13} aria-hidden="true" />;
+  if (/发|投递|传话|通知/.test(step)) return <Send size={13} aria-hidden="true" />;
+  if (/任务|提醒/.test(step)) return <CalendarPlus size={13} aria-hidden="true" />;
+  if (/记下|记忆|偏好/.test(step)) return <Sparkles size={13} aria-hidden="true" />;
+  if (/终端|执行|运行|脚本|绑定|连接/.test(step)) return <Terminal size={13} aria-hidden="true" />;
+  return <Wrench size={13} aria-hidden="true" />;
+}
+
+/** Borderless ChatUI-parity collapsible execution trace (zero boxed card chrome, deduplicated summary + quiet rail). */
 function AssistantExecChain({ steps }: { steps: readonly string[] }) {
   const [open, setOpen] = useState(false);
+  const grouped = useMemo(() => collapseConsecutiveExecSteps(steps), [steps]);
+  const preview = useMemo(() => summarizeExecStepsCompact(steps), [steps]);
   if (!steps.length) return null;
-  const preview = steps.slice(0, 2).join(" · ");
   return (
-    <div className={`asst-exec-chain is-timeline${open ? " is-open" : ""}`} data-testid="assistant-exec-chain">
+    <div className={`asst-exec-chain is-chatui${open ? " is-open" : ""}`} data-testid="assistant-exec-chain">
       <button
         type="button"
         className="asst-exec-head"
@@ -1347,23 +1411,22 @@ function AssistantExecChain({ steps }: { steps: readonly string[] }) {
         onClick={() => setOpen((v) => !v)}
       >
         <span className="asst-exec-lead-ic" aria-hidden="true">
-          <Sparkles size={11.5} />
+          <Wrench size={13} />
         </span>
-        <span className="asst-exec-title">已查阅 {steps.length} 步</span>
-        <span className="asst-exec-preview truncate">{preview}</span>
+        <span className="asst-exec-title">已调用 {steps.length} 个步骤</span>
+        {preview ? <span className="asst-exec-dot-sep" aria-hidden="true">·</span> : null}
+        {preview ? <span className="asst-exec-preview truncate">{preview}</span> : null}
         <span className={`asst-exec-chev${open ? " is-open" : ""}`} aria-hidden="true">
-          <ChevronRight size={12} />
+          <ChevronRight size={13} />
         </span>
       </button>
       {open ? (
         <div className="asst-exec-steps">
-          {steps.map((s, i) => (
-            <div key={i} className="asst-exec-step">
-              <span className="asst-exec-rail" aria-hidden="true">
-                <span className="asst-exec-node">{stepSemanticIcon(s)}</span>
-                {i < steps.length - 1 ? <span className="asst-exec-line" /> : null}
-              </span>
-              <span className="asst-exec-text">{s}</span>
+          {grouped.map((g, i) => (
+            <div key={`${i}:${g.label}`} className="asst-exec-step">
+              <span className="asst-exec-ic" aria-hidden="true">{stepSemanticIcon(g.label)}</span>
+              <span className="asst-exec-text">{g.label}</span>
+              {g.count > 1 ? <span className="asst-exec-count">×{g.count}</span> : null}
             </div>
           ))}
         </div>

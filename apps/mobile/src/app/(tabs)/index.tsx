@@ -1641,10 +1641,45 @@ const MobileAssistantThinkingOrb = memo(function MobileAssistantThinkingOrb({
 });
 
 /** Collapsible ChatUI-parity step chain rendered ABOVE an assistant reply (matching PC AssistantExecChain). */
+const MOBILE_BROWSER_STEP_LABELS: Readonly<Record<string, string>> = {
+  open: "打开网页",
+  goto: "打开网页",
+  snapshot: "读取页面",
+  scroll: "滚动页面",
+  click: "点击元素",
+  fill: "填写输入",
+  type: "输入文字",
+  press: "发送按键",
+  tabs: "查看标签页",
+  screenshot: "截取画面",
+  wait: "等待页面",
+};
+
+function formatMobileExecStepLabel(raw: string): string {
+  const trimmed = raw.trim();
+  const m = /^浏览器\s+([a-zA-Z_-]+)(?:\s+(.*))?$/.exec(trimmed);
+  if (m) {
+    const label = MOBILE_BROWSER_STEP_LABELS[m[1]!.toLowerCase()] ?? `浏览器 ${m[1]}`;
+    const rest = m[2]?.trim();
+    return rest ? `${label} · ${rest}` : label;
+  }
+  return trimmed;
+}
+
 const AssistantExecChain = memo(function AssistantExecChain({ steps }: { steps: readonly string[] }) {
   const p = usePalette();
   const [open, setOpen] = useState(false);
   const summary = useMemo(() => formatMobileExecStepsSummary(steps), [steps]);
+  const grouped = useMemo(() => {
+    const out: Array<{ label: string; count: number }> = [];
+    for (const raw of steps) {
+      const label = formatMobileExecStepLabel(raw);
+      const prev = out[out.length - 1];
+      if (prev && prev.label === label) prev.count += 1;
+      else out.push({ label, count: 1 });
+    }
+    return out;
+  }, [steps]);
   if (steps.length === 0) return null;
   return (
     <View style={{ alignSelf: "stretch", gap: 4 }}>
@@ -1678,14 +1713,14 @@ const AssistantExecChain = memo(function AssistantExecChain({ steps }: { steps: 
             marginLeft: 8,
             paddingLeft: 10,
             paddingVertical: 2,
-            borderLeftWidth: 2,
+            borderLeftWidth: 1.5,
             borderLeftColor: p.divider,
             gap: 4,
           }}
         >
-          {steps.map((step, idx) => (
-            <Text key={`${idx}:${step}`} style={{ color: p.muted, fontSize: 12, lineHeight: 17, fontFamily: fonts.body }}>
-              {step}
+          {grouped.map((g, idx) => (
+            <Text key={`${idx}:${g.label}`} style={{ color: p.muted, fontSize: 12, lineHeight: 17, fontFamily: fonts.body }}>
+              {g.count > 1 ? `${g.label} ×${g.count}` : g.label}
             </Text>
           ))}
         </View>

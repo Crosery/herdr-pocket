@@ -1773,107 +1773,142 @@ html[data-app-focused="false"] .asst-think-media-video,
   flex: none;
 }
 
-/* Refined Semantic Timeline Execution Chain (image-42 upgrade) */
-.asst-exec-chain.is-timeline {
-  border: 1px solid color-mix(in srgb, var(--divider) 78%, transparent);
-  background: color-mix(in srgb, var(--surface) 76%, var(--surface-2));
-  border-radius: 12px;
-  overflow: hidden;
-  max-width: min(100%, 620px);
-}
-
-.asst-exec-chain.is-timeline .asst-exec-head {
-  width: 100%;
-  padding: 7px 10px;
-  display: flex;
-  align-items: center;
-  gap: 7px;
+/* Borderless ChatUI-Parity Execution Trace (matches compact-trace.css minimal rail) */
+.asst-exec-chain.is-chatui {
   border: 0;
   background: transparent;
-  color: var(--muted);
-  font-size: calc(12px * var(--ts, 1));
-  cursor: pointer;
-  text-align: left;
+  border-radius: 0;
+  margin: 2px 0 6px;
+  max-width: min(100%, 680px);
 }
 
-.asst-exec-chain.is-timeline .asst-exec-head:hover {
-  background: color-mix(in srgb, var(--surface-2) 70%, transparent);
+.asst-exec-chain.is-chatui .asst-exec-head {
+  width: auto;
+  max-width: 100%;
+  padding: 3px 6px 3px 2px;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  border: 0;
+  border-radius: 7px;
+  background: transparent;
+  color: var(--muted);
+  font-size: calc(12.5px * var(--ts, 1));
+  line-height: 1.45;
+  cursor: pointer;
+  text-align: left;
+  transition: color 0.14s ease, background 0.14s ease;
+}
+
+.asst-exec-chain.is-chatui .asst-exec-head:hover {
+  background: color-mix(in srgb, var(--surface-2) 72%, transparent);
   color: var(--ink);
 }
 
 .asst-exec-lead-ic {
-  width: 20px;
-  height: 20px;
-  border-radius: 6px;
-  background: var(--accent-soft);
-  color: var(--accent-text);
-  display: inline-grid;
-  place-items: center;
+  width: 15px;
+  height: 15px;
+  border-radius: 0;
+  background: transparent;
+  color: var(--faint);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
   flex: none;
+  transition: color 0.14s ease;
+}
+
+.asst-exec-chain.is-chatui .asst-exec-head:hover .asst-exec-lead-ic {
+  color: var(--muted);
+}
+
+.asst-exec-chain.is-chatui .asst-exec-title {
+  font-weight: 500;
+  color: var(--muted);
+  flex: none;
+  white-space: nowrap;
+}
+
+.asst-exec-chain.is-chatui .asst-exec-head:hover .asst-exec-title {
+  color: var(--ink);
+}
+
+.asst-exec-dot-sep {
+  color: var(--faint);
+  flex: none;
+  opacity: 0.7;
+}
+
+.asst-exec-chain.is-chatui .asst-exec-preview {
+  color: var(--faint);
+  font-weight: 400;
+  flex: 1 1 auto;
+  min-width: 0;
 }
 
 .asst-exec-chev {
   display: inline-flex;
   color: var(--faint);
-  transition: transform 0.18s cubic-bezier(0.22, 1, 0.36, 1);
+  transition: transform 0.16s cubic-bezier(0.22, 1, 0.36, 1), color 0.14s ease;
   flex: none;
+}
+
+.asst-exec-chain.is-chatui .asst-exec-head:hover .asst-exec-chev {
+  color: var(--muted);
 }
 
 .asst-exec-chev.is-open {
   transform: rotate(90deg);
 }
 
-.asst-exec-chain.is-timeline .asst-exec-steps {
-  padding: 4px 12px 10px;
-  border-top: 1px solid color-mix(in srgb, var(--divider) 65%, transparent);
+.asst-exec-chain.is-chatui .asst-exec-steps {
+  margin: 2px 0 4px 8px;
+  padding: 2px 0 2px 13px;
+  border-top: 0;
+  border-left: 1.5px solid color-mix(in srgb, var(--divider) 85%, transparent);
   display: flex;
   flex-direction: column;
-  gap: 0;
+  gap: 2px;
+  max-height: 240px;
+  overflow-y: auto;
+  scrollbar-width: thin;
 }
 
-.asst-exec-chain.is-timeline .asst-exec-step {
+.asst-exec-chain.is-chatui .asst-exec-step {
   display: flex;
-  align-items: stretch;
-  gap: 9px;
-  min-height: 26px;
-}
-
-.asst-exec-rail {
-  width: 18px;
-  display: flex;
-  flex-direction: column;
   align-items: center;
-  flex: none;
+  gap: 7px;
+  min-height: 22px;
+  padding: 1px 0;
 }
 
-.asst-exec-node {
-  width: 18px;
-  height: 18px;
-  border-radius: 50%;
-  background: var(--surface);
-  border: 1px solid color-mix(in srgb, var(--line-pink) 45%, var(--divider));
-  color: var(--accent-text);
-  display: inline-grid;
-  place-items: center;
+.asst-exec-ic {
+  width: 14px;
+  height: 14px;
+  color: var(--faint);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
   flex: none;
-  margin-top: 3px;
-}
-
-.asst-exec-line {
-  width: 1.5px;
-  flex: 1 1 auto;
-  min-height: 8px;
-  background: linear-gradient(180deg, color-mix(in srgb, var(--line-pink) 55%, var(--divider)), var(--divider));
-  margin: 2px 0;
 }
 
 .asst-exec-text {
-  padding: 3px 0 6px;
+  padding: 0;
   font-size: calc(12px * var(--ts, 1));
   line-height: 1.45;
   color: var(--muted);
   min-width: 0;
   overflow-wrap: anywhere;
+}
+
+.asst-exec-count {
+  flex: none;
+  font-size: calc(11px * var(--ts, 1));
+  font-variant-numeric: tabular-nums;
+  color: var(--faint);
+  padding: 0 5px;
+  border-radius: 999px;
+  background: color-mix(in srgb, var(--surface-2) 85%, transparent);
 }
 
 /* Floating Rounded Pill Composer + Attachment Chips */
