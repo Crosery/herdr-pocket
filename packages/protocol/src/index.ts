@@ -3763,7 +3763,205 @@ export interface AssistantState {
   reminders: Reminder[];
   /** Older relays leave it out: they always ask first. */
   settings?: AssistantSettings;
+  /** Lightweight cloud memory mesh counts for quick badges in Personal Assistant UI. */
+  memorySummary?: {
+    totalNodes: number;
+    totalEdges: number;
+    hotCount: number;
+    pinnedCount: number;
+    revision: number;
+  };
 }
+
+// ---------------------------------------------------------------------------
+// Cloud-DB Associative Mesh Memory (HippoRAG PPR + ACT-R / Ebbinghaus + Rust)
+// ---------------------------------------------------------------------------
+
+/** Temporal decay class of a memory node (inspired by dsh-bili-whale memory-lifecycle). */
+export type AssistantMemoryTemporalKind =
+  | "current_state"
+  | "recent_pattern"
+  | "stable_preference"
+  | "episodic"
+  | "commitment"
+  | "understanding";
+
+/** Attention heat tier computed from Ebbinghaus recency + graph link mass. */
+export type AssistantMemoryTier = "hot" | "warm" | "cold" | "dormant";
+
+/** Epistemic validity state — strictly separate from attention/recall frequency. */
+export type AssistantMemoryValidity = "current" | "needs_review" | "disputed" | "historical";
+
+/** Provenance authority — owner rules are never silently overturned by inferred contradictions. */
+export type AssistantMemoryAuthority = "owner" | "assistant" | "inferred";
+
+/** Typed associative relation between two memory nodes in the cloud mesh. */
+export type AssistantMemoryEdgeRelation =
+  | "related"
+  | "support"
+  | "contradict"
+  | "supplement"
+  | "co_recalled"
+  | "supersedes";
+
+/** Origin of an associative edge. */
+export type AssistantMemoryEdgeOrigin = "auto" | "assistant" | "owner";
+
+/** Historical snapshot recorded whenever a memory evolves ("曾觉得… -> 现在觉得…"). */
+export interface AssistantMemoryEvolution {
+  version: number;
+  previousFact: string;
+  reason?: string;
+  at: number;
+}
+
+/** One node in the assistant's cloud-DB associative memory mesh. */
+export interface AssistantMemoryNode {
+  id: string;
+  fact: string;
+  summary?: string;
+  category?: string;
+  tags: string[];
+  temporalKind: AssistantMemoryTemporalKind;
+  authority: AssistantMemoryAuthority;
+  validity: AssistantMemoryValidity;
+  /** Epistemic confidence in [0, 1]. Recall count MUST NEVER inflate confidence. */
+  confidence: number;
+  /** Number of independent supporting observations (>= 1). */
+  sourceCount: number;
+  /** Salience / attention in [0, 1] computed from Ebbinghaus decay + graph link mass. */
+  attention: number;
+  /** Computed heat tier from `attention` and `pinned`. */
+  tier: AssistantMemoryTier;
+  pinned: boolean;
+  version: number;
+  recallCount: number;
+  lastRecalledAt?: number;
+  createdAt: number;
+  updatedAt: number;
+  sourceQuote?: string;
+  appliesTo?: string;
+  falsifiedBy?: string;
+  evolution?: AssistantMemoryEvolution[];
+}
+
+/** One weighted associative edge linking two memory nodes. */
+export interface AssistantMemoryEdge {
+  id: string;
+  sourceId: string;
+  targetId: string;
+  relation: AssistantMemoryEdgeRelation;
+  /** Normalized strength in (0, 1]. Strengthened via Hebbian co-activation or explicit review. */
+  weight: number;
+  origin: AssistantMemoryEdgeOrigin;
+  reason?: string;
+  createdAt: number;
+  updatedAt: number;
+}
+
+/** One ranked retrieval hit from the Rust associative mesh engine. */
+export interface AssistantMemorySearchHit {
+  node: AssistantMemoryNode;
+  /** Final fused score (lexical BM25 + HippoRAG PPR graph activation + Ebbinghaus recency + pin/authority). */
+  score: number;
+  lexicalScore: number;
+  graphScore: number;
+  recencyScore: number;
+  /** 0 = direct lexical match, 1 = 1-hop associative leap, 2 = 2-hop associative leap. */
+  hop: 0 | 1 | 2;
+  viaNodeIds: string[];
+  viaEdgeIds: string[];
+  matchedTerms: string[];
+}
+
+export interface AssistantMemoryMeshStats {
+  totalNodes: number;
+  totalEdges: number;
+  byTier: Record<AssistantMemoryTier, number>;
+  byValidity: Record<AssistantMemoryValidity, number>;
+  pinnedCount: number;
+  revision: number;
+  engine: "rust-wasm" | "ts-fallback";
+  indexBuildMs: number;
+  lastQueryMs: number;
+}
+
+export interface AssistantMemoryListResponse {
+  nodes: AssistantMemoryNode[];
+  edges: AssistantMemoryEdge[];
+  hits?: AssistantMemorySearchHit[];
+  stats: AssistantMemoryMeshStats;
+}
+
+export interface AssistantMemorySearchResponse {
+  query: string;
+  hits: AssistantMemorySearchHit[];
+  edges: AssistantMemoryEdge[];
+  stats: AssistantMemoryMeshStats;
+}
+
+export interface AssistantMemoryCreateInput {
+  fact: string;
+  summary?: string;
+  category?: string;
+  tags?: string[];
+  temporalKind?: AssistantMemoryTemporalKind;
+  authority?: AssistantMemoryAuthority;
+  confidence?: number;
+  pinned?: boolean;
+  sourceQuote?: string;
+  appliesTo?: string;
+  falsifiedBy?: string;
+  linkTo?: Array<{ targetId: string; relation?: AssistantMemoryEdgeRelation; weight?: number; reason?: string }>;
+}
+
+export interface AssistantMemoryPatchInput {
+  fact?: string;
+  summary?: string;
+  category?: string | null;
+  tags?: string[];
+  temporalKind?: AssistantMemoryTemporalKind;
+  validity?: AssistantMemoryValidity;
+  confidence?: number;
+  pinned?: boolean;
+  sourceQuote?: string | null;
+  appliesTo?: string | null;
+  falsifiedBy?: string | null;
+  evolutionReason?: string;
+}
+
+export interface AssistantMemoryEdgeInput {
+  sourceId: string;
+  targetId: string;
+  relation?: AssistantMemoryEdgeRelation;
+  weight?: number;
+  origin?: AssistantMemoryEdgeOrigin;
+  reason?: string;
+}
+
+/** Centralized bounded limits for cloud associative memory mesh storage & API. */
+export const ASSISTANT_MEMORY_LIMITS = {
+  maxNodes: 2_000,
+  maxEdges: 12_000,
+  maxFactChars: 480,
+  maxSummaryChars: 160,
+  maxCategoryChars: 32,
+  maxTagsPerNode: 12,
+  maxTagChars: 32,
+  maxQuoteChars: 320,
+  maxEvolutionEntries: 12,
+  maxSearchLimit: 50,
+  defaultSearchLimit: 12,
+  maxAutoLinksPerWrite: 6,
+  halfLifeSec: {
+    current_state: 6 * 3_600,
+    recent_pattern: 3 * 86_400,
+    commitment: 7 * 86_400,
+    episodic: 14 * 86_400,
+    stable_preference: 30 * 86_400,
+    understanding: 30 * 86_400,
+  },
+} as const;
 
 // ---------------------------------------------------------------------------
 // Logs: the relay's own events plus what phones and computers upload
@@ -4102,7 +4300,9 @@ export type ServerFrame =
   /** A viewer committed a task or source. Only the version travels over the socket. */
   | { type: "assistant_workspace"; version: number }
   /** The assistant's configuration or a prompt changed (from some phone): refetch what is on screen. */
-  | { type: "assistant_config"; rev: number; by?: string; what: "config" | "prompts" };
+  | { type: "assistant_config"; rev: number; by?: string; what: "config" | "prompts" }
+  /** Cloud associative memory mesh changed (new memory, edit, link, or delete): viewers refetch memory view. */
+  | { type: "assistant_memories"; revision: number; by?: string };
 
 /**
  * GET /v1/notify?token=...&since=<ms> (WebSocket, viewers only): a light push
