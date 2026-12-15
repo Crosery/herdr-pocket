@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useMemo, useState, useSyncExternalStore } from "react";
-import { Pressable, RefreshControl, StyleSheet, View } from "react-native";
+import { Keyboard, Pressable, RefreshControl, StyleSheet, View } from "react-native";
 import { Text } from "react-native-paper";
 import { useSafeAreaInsets } from "react-native-safe-area-context";
 import { useIsFocused, useLocalSearchParams, useNavigation, router } from "expo-router";
@@ -15,6 +15,7 @@ import { CuteIcon } from "../../components/icons";
 import { Sidebar, useSidebar } from "../../components/Sidebar";
 import { AgentsHubV3 } from "../../components/AgentsHubV3";
 import { CreateAgentSheet, type CreateTarget } from "../../components/CreateAgentSheet";
+import { MobileSmartSearchResults, useMobileSmartSearch } from "../../components/MobileSmartSearchResults";
 import { buildAlmaSpacePills } from "../../lib/almaMobile";
 import { allAgents, useLive, useSettings } from "../../lib/store";
 import { agentSpace, agentTitle, canUseMobileChatUi } from "../../lib/format";
@@ -225,6 +226,27 @@ function ClassicAgentsHub() {
   }, [inScope, isOnline]);
 
   const q = query.trim().toLowerCase();
+  const searchScopeAgents = useMemo(
+    () =>
+      !filter
+        ? inScope
+        : inScope.filter((a) => {
+            if (!isOnline(a)) return false;
+            const st = effectiveAgentStatus(a);
+            return filter === "idle" ? st === "idle" || st === "unknown" : st === filter;
+          }),
+    [filter, inScope, isOnline],
+  );
+  const smartSearch = useMobileSmartSearch({
+    query,
+    agents: searchScopeAgents,
+    devices,
+    hosts,
+    hostFilter,
+    activeSpace,
+    statusFilter: filter,
+    isOnline,
+  });
   const match = useCallback(
     (a: Agent) => !q || [agentTitle(a), agentSpace(a), a.harness, a.where, a.cwd, a.preview].some((s) => s?.toLowerCase().includes(q)),
     [q],
@@ -696,7 +718,7 @@ function ClassicAgentsHub() {
             autoFocus
             value={query}
             onChangeText={setQuery}
-            placeholder="搜索 Agent 或空间..."
+            placeholder="搜索空间、标题或消息内容..."
             style={{ flex: 1, minHeight: 40 }}
           />
           <Pressable
@@ -799,18 +821,52 @@ function ClassicAgentsHub() {
         </View>
       ) : null}
 
-      <FlashList
-        data={rows}
-        keyExtractor={rowKey}
-        getItemType={rowType}
-        renderItem={renderRow}
-        ListEmptyComponent={empty}
-        removeClippedSubviews={false}
-        drawDistance={500}
-        contentContainerStyle={{ paddingLeft: padLeft, paddingRight: padRight, paddingBottom: space.xl, paddingTop: 2 }}
-        refreshControl={<RefreshControl refreshing={refreshing} onRefresh={onRefresh} colors={[p.primary]} />}
-        keyboardShouldPersistTaps="handled"
-      />
+      {q ? (
+        <MobileSmartSearchResults
+          scrollable
+          results={smartSearch.results}
+          deepLoading={smartSearch.deepLoading}
+          deepError={smartSearch.deepError}
+          agentByKey={smartSearch.agentByKey}
+          agentBySessionKey={smartSearch.agentBySessionKey}
+          multiHost={multiHost}
+          padLeft={padLeft}
+          padRight={padRight}
+          bottomPad={space.xxl}
+          onSelectSpace={(spaceName, deviceId) => {
+            Keyboard.dismiss();
+            if (hostFilter && hostFilter !== deviceId) setSettings({ hostFilter: deviceId });
+            setSpaceFilter(spaceName);
+            setQuery("");
+            setSearching(false);
+          }}
+          onOpenAgent={(agent) => {
+            Keyboard.dismiss();
+            router.push({ pathname: "/agent/[key]", params: { key: agent.key, tab: agent.isShell ? "terminal" : "chat" } });
+          }}
+          onOpenMessageAgent={(agent) => {
+            Keyboard.dismiss();
+            router.push({ pathname: "/agent/[key]", params: { key: agent.key, tab: "chat" } });
+          }}
+          onArchivedHit={(hit) => {
+            Keyboard.dismiss();
+            setToast(`历史会话「${hit.title || hit.sessionKey}」当前未在运行中`);
+          }}
+        />
+      ) : (
+        <FlashList
+          data={rows}
+          keyExtractor={rowKey}
+          getItemType={rowType}
+          renderItem={renderRow}
+          ListEmptyComponent={empty}
+          removeClippedSubviews={false}
+          drawDistance={500}
+          contentContainerStyle={{ paddingLeft: padLeft, paddingRight: padRight, paddingBottom: space.xl, paddingTop: 2 }}
+          refreshControl={<RefreshControl refreshing={refreshing} onRefresh={onRefresh} colors={[p.primary]} />}
+          keyboardShouldPersistTaps="handled"
+        />
+      )}
 
       <Sidebar
         s={sidebar}

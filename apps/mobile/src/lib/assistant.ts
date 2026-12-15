@@ -12,18 +12,23 @@
  *   uses deterministic `baselineUserIds` identity fencing.
  */
 import { create } from "zustand";
-import type {
-  AssistantConfirm,
-  AssistantItem,
-  AssistantPluginId,
-  AssistantSettings,
-  AssistantState,
-  AssistantWebhookTool,
-  Reminder,
-  ServerFrame,
+import {
+  normalizeStatusIndicatorSkin,
+  normalizeSyncedAssistantCustomName,
+  normalizeSyncedAvatarId,
+  type AssistantConfirm,
+  type AssistantItem,
+  type AssistantPluginId,
+  type AssistantSettings,
+  type AssistantState,
+  type AssistantWebhookTool,
+  type Reminder,
+  type ServerFrame,
+  type StatusIndicatorSkin,
 } from "@herdr-pocket/protocol";
 import { nextAssistantDraftAfterSend } from "./almaMobile";
-import { useSettings } from "./store";
+import { resolveMobileCompanionCharacter } from "./mobileCompanion";
+import { safeAsyncStorage, useSettings } from "./store";
 import { loadToken } from "./auth";
 import { isMockServer, mockAssistant } from "./mock";
 import { onAssistantConfigFrame, onAssistantMemoriesFrame } from "./assistantConfig";
@@ -111,6 +116,10 @@ const OPTIMISTIC_ITEM_PREFIX = "__opt_u_";
 const DEFAULT_OPTIMISTIC_BUSY_LABEL = "正在思考";
 const CANONICAL_HISTORY_LIMIT = 200;
 const ASSISTANT_API_TIMEOUT_MS = 15_000;
+const MAX_RENDER_KEY_ALIASES = 256;
+const WARM_SNAPSHOT_MAX_ITEMS = 30;
+const WARM_SNAPSHOT_STORAGE_PREFIX = "herdr.assistant.warm.v1:";
+const WARM_SNAPSHOT_SAVE_DEBOUNCE_MS = 300;
 
 interface PendingOptimisticSend {
   optId: string;
@@ -142,6 +151,7 @@ let watching = false;
 let optimisticSendSeq = 0;
 let threadResetEpoch = 0;
 let liveMutationSeq = 0;
+let localAppearanceMutationSeq = 0;
 let assistantLoadSeq = 0;
 let serverBusy = false;
 let serverBusyLabel: string | null = null;
@@ -149,11 +159,183 @@ let serverBusyMutationSeq = 0;
 let optimisticBusyLatch: OptimisticBusyLatch | null = null;
 const itemMutationSeqById = new Map<string, number>();
 const pendingOptimisticSends = new Map<string, PendingOptimisticSend>();
+const canonicalToRenderKey = new Map<string, string>();
+let warmSaveTimer: ReturnType<typeof setTimeout> | null = null;
 let inFlightLoadController: AbortController | null = null;
 let lastObservedServer: string | null = useSettings.getState().server;
 
 export function isOptimisticAssistantItem(item: AssistantItem): boolean {
   return item.role === "user" && item.id.startsWith(OPTIMISTIC_ITEM_PREFIX);
+}
+
+/**
+ * Binds a reconciled canonical server item ID to its original optimistic render key
+ * so React Native's inverted `FlatList` keeps the exact same row instance (zero unmount/remount blink).
+ */
+function bindCanonicalRenderKey(canonicalId: string, optId: string): void {
+  if (!canonicalId || !optId || canonicalId === optId) return;
+  if (canonicalToRenderKey.has(canonicalId)) return;
+  if (canonicalToRenderKey.size >= MAX_RENDER_KEY_ALIASES) {
+    const oldest = canonicalToRenderKey.keys().next().value;
+    if (oldest !== undefined) canonicalToRenderKey.delete(oldest);
+  }
+  canonicalToRenderKey.set(canonicalId, optId);
+}
+
+/** Stable `FlatList` `keyExtractor` key across optimistic (`__opt_u_*`) -> canonical reconciliation. */
+export function getAssistantItemRenderKey(item: Pick<AssistantItem, "id">): string {
+  return canonicalToRenderKey.get(item.id) ?? item.id;
+}
+
+function equalOptionalStringArray(a: readonly string[] | undefined, b: readonly string[] | undefined): boolean {
+  if (a === b) return true;
+  if (!a || !b || a.length !== b.length) return false;
+  for (let i = 0; i < a.length; i++) {
+    if (a[i] !== b[i]) return false;
+  }
+  return true;
+}
+
+function equalOptionalJson<T>(a: T | undefined, b: T | undefined): boolean {
+  if (a === b) return true;
+  if (!a || !b) return false;
+  return JSON.stringify(a) === JSON.stringify(b);
+}
+
+function isSameAssistantItem(a: AssistantItem, b: AssistantItem): boolean {
+  if (a === b) return true;
+  return (
+    a.id === b.id &&
+    a.ts === b.ts &&
+    a.role === b.role &&
+    a.text === b.text &&
+    Boolean(a.error) === Boolean(b.error) &&
+    a.via === b.via &&
+    equalOptionalStringArray(a.steps, b.steps) &&
+    equalOptionalJson(a.action, b.action) &&
+    equalOptionalJson(a.notice, b.notice)
+  );
+}
+
+function isSameReminderList(a: readonly Reminder[], b: readonly Reminder[]): boolean {
+  if (a === b) return true;
+  if (a.length !== b.length) return false;
+  return JSON.stringify(a) === JSON.stringify(b);
+}
+
+function isSamePlugins(
+  a: Record<AssistantPluginId, boolean>,
+  b: Record<AssistantPluginId, boolean>,
+): boolean {
+  if (a === b) return true;
+  return (
+    a.herdr === b.herdr &&
+    a.uniflo === b.uniflo &&
+    a.browser === b.browser &&
+    a.workspace === b.workspace &&
+    a.webfetch === b.webfetch &&
+    a.webhooks === b.webhooks
+  );
+}
+
+function isSameWebhooks(a: readonly AssistantWebhookTool[], b: readonly AssistantWebhookTool[]): boolean {
+  if (a === b) return true;
+  if (a.length !== b.length) return false;
+  return JSON.stringify(a) === JSON.stringify(b);
+}
+
+function warmSnapshotStorageKey(server: string): string {
+  return `${WARM_SNAPSHOT_STORAGE_PREFIX}${server}`;
+}
+
+function cancelPendingWarmSnapshotSave(): void {
+  if (warmSaveTimer !== null) {
+    clearTimeout(warmSaveTimer);
+    warmSaveTimer = null;
+  }
+}
+
+function scheduleWarmSnapshotSave(server: string | null, items: readonly AssistantItem[]): void {
+  if (!server || isMockServer(server)) return;
+  cancelPendingWarmSnapshotSave();
+  const canonical = items.filter((it) => !isOptimisticAssistantItem(it)).slice(-WARM_SNAPSHOT_MAX_ITEMS);
+  const key = warmSnapshotStorageKey(server);
+  warmSaveTimer = setTimeout(() => {
+    warmSaveTimer = null;
+    try {
+      if (canonical.length === 0) {
+        void Promise.resolve(safeAsyncStorage.removeItem(key)).catch(() => {});
+      } else {
+        void Promise.resolve(safeAsyncStorage.setItem(key, JSON.stringify(canonical))).catch(() => {});
+      }
+    } catch {
+      // Ignore storage failures in restricted or mocked environments.
+    }
+  }, WARM_SNAPSHOT_SAVE_DEBOUNCE_MS);
+}
+
+function clearWarmSnapshot(server: string | null): void {
+  cancelPendingWarmSnapshotSave();
+  if (!server || isMockServer(server)) return;
+  try {
+    void Promise.resolve(safeAsyncStorage.removeItem(warmSnapshotStorageKey(server))).catch(() => {});
+  } catch {
+    // Ignore storage failures.
+  }
+}
+
+function isValidWarmAssistantItem(raw: unknown): raw is AssistantItem {
+  if (!raw || typeof raw !== "object") return false;
+  const o = raw as Record<string, unknown>;
+  return (
+    typeof o.id === "string" &&
+    o.id.length > 0 &&
+    typeof o.ts === "number" &&
+    Number.isFinite(o.ts) &&
+    (o.role === "user" || o.role === "assistant" || o.role === "notice") &&
+    typeof o.text === "string"
+  );
+}
+
+/**
+ * Hydrates up to the last `WARM_SNAPSHOT_MAX_ITEMS` canonical items for the current server
+ * from `AsyncStorage` on cold start so messages appear on Frame 0 before `GET /v1/assistant`
+ * resolves. Strictly fenced by `(server, threadResetEpoch, liveMutationSeq, !loaded)`.
+ */
+export async function hydrateWarmAssistantSnapshot(): Promise<boolean> {
+  const server = useSettings.getState().server;
+  if (!server || isMockServer(server)) return false;
+  const before = useAssistant.getState();
+  if (before.loaded || before.items.length > 0) return false;
+  const startEpoch = threadResetEpoch;
+  const startMutationSeq = liveMutationSeq;
+  try {
+    const raw = await safeAsyncStorage.getItem(warmSnapshotStorageKey(server));
+    if (!raw) return false;
+    if (
+      useSettings.getState().server !== server ||
+      threadResetEpoch !== startEpoch ||
+      liveMutationSeq !== startMutationSeq
+    ) {
+      return false;
+    }
+    const current = useAssistant.getState();
+    if (current.loaded || current.items.length > 0) return false;
+    const parsed: unknown = JSON.parse(raw);
+    if (!Array.isArray(parsed)) return false;
+    const valid = parsed
+      .filter(isValidWarmAssistantItem)
+      .filter((it) => !isOptimisticAssistantItem(it))
+      .slice(-WARM_SNAPSHOT_MAX_ITEMS);
+    if (valid.length === 0) return false;
+    useAssistant.setState((prev) => {
+      if (prev.loaded || prev.items.length > 0) return prev;
+      return { items: capAssistantItems(valid) };
+    });
+    return true;
+  } catch {
+    return false;
+  }
 }
 
 /** Time order, stable: an answer streamed around a tool's card ends up after the card. */
@@ -240,15 +422,22 @@ function cancelInFlightLoad(): void {
 }
 
 export function resetAssistantThreadFences(mode: "server-switch" | "reset-clear" | "remote-reset"): void {
+  const activeServer = useSettings.getState().server;
   threadResetEpoch += 1;
   pendingOptimisticSends.clear();
   itemMutationSeqById.clear();
+  canonicalToRenderKey.clear();
+  cancelPendingWarmSnapshotSave();
+  if (mode === "reset-clear" || mode === "remote-reset") {
+    clearWarmSnapshot(activeServer);
+  }
   serverBusy = false;
   serverBusyLabel = null;
   optimisticBusyLatch = null;
   serverBusyMutationSeq = ++liveMutationSeq;
   cancelInFlightLoad();
   if (mode === "server-switch") {
+    localAppearanceMutationSeq += 1;
     useAssistant.setState({
       items: [],
       busy: false,
@@ -305,8 +494,108 @@ mockAssistant.bind({
 
 export interface ApplyAssistantStateMeta {
   startedMutationSeq?: number;
+  startedAppearanceSeq?: number;
   epoch?: number;
   server?: string | null;
+}
+
+export interface GlobalAppearanceSettingsPatch {
+  avatarId?: string;
+  customName?: string;
+  statusIndicatorSkin?: StatusIndicatorSkin;
+}
+
+/**
+ * Applies globally synced appearance settings (`avatarId`, `customName`, `statusIndicatorSkin`)
+ * received from `GET /v1/assistant` or real-time `assistant_settings` WS frames into `useSettings`
+ * ONLY when changed (zero outbound echo loop, zero unnecessary re-renders).
+ * Stale in-flight `GET /v1/assistant` snapshots (`startedAppearanceSeq < localAppearanceMutationSeq`)
+ * are strictly ignored so fresh local taps are never clobbered.
+ */
+export function applySyncedAppearanceSettings(
+  settings: AssistantSettings | undefined,
+  opts?: { fromWs?: boolean; startedAppearanceSeq?: number },
+): void {
+  if (!settings) return;
+  if (
+    !opts?.fromWs &&
+    opts?.startedAppearanceSeq !== undefined &&
+    opts.startedAppearanceSeq < localAppearanceMutationSeq
+  ) {
+    return;
+  }
+  const cur = useSettings.getState();
+  const patch: Partial<{
+    companionId: string;
+    assistantCustomName: string;
+    statusIndicatorSkin: StatusIndicatorSkin;
+  }> = {};
+
+  if (settings.avatarId !== undefined) {
+    const normalizedAvatar = normalizeSyncedAvatarId(settings.avatarId);
+    if (normalizedAvatar) {
+      const resolvedId = resolveMobileCompanionCharacter(normalizedAvatar).id;
+      if (resolvedId !== cur.companionId) {
+        patch.companionId = resolvedId;
+      }
+    }
+  }
+
+  if (typeof settings.customName === "string") {
+    const normalizedName = normalizeSyncedAssistantCustomName(settings.customName) ?? "";
+    if (normalizedName !== cur.assistantCustomName) {
+      patch.assistantCustomName = normalizedName;
+    }
+  }
+
+  if (settings.statusIndicatorSkin !== undefined) {
+    const normalizedSkin = normalizeStatusIndicatorSkin(settings.statusIndicatorSkin);
+    if (normalizedSkin !== cur.statusIndicatorSkin) {
+      patch.statusIndicatorSkin = normalizedSkin;
+    }
+  }
+
+  if (Object.keys(patch).length > 0) {
+    useSettings.getState().set(patch);
+  }
+}
+
+/**
+ * Immediately pushes a local appearance change (`avatarId`, `customName`, `statusIndicatorSkin`)
+ * to the Relay (`POST /v1/assistant/settings`) for instant global sync across all paired devices.
+ * Best-effort: never crashes or throws when offline or unpaired.
+ */
+export async function pushGlobalAppearanceSettings(
+  patch: GlobalAppearanceSettingsPatch,
+): Promise<void> {
+  const body: GlobalAppearanceSettingsPatch = {};
+  if (patch.avatarId !== undefined) {
+    const normalized = normalizeSyncedAvatarId(patch.avatarId);
+    if (normalized) body.avatarId = normalized;
+  }
+  if (patch.customName !== undefined) {
+    const normalized = normalizeSyncedAssistantCustomName(patch.customName);
+    if (normalized !== undefined) body.customName = normalized;
+  }
+  if (patch.statusIndicatorSkin !== undefined) {
+    body.statusIndicatorSkin = normalizeStatusIndicatorSkin(patch.statusIndicatorSkin);
+  }
+  if (Object.keys(body).length === 0) return;
+
+  localAppearanceMutationSeq += 1;
+  liveMutationSeq += 1;
+
+  const server = useSettings.getState().server;
+  if (!server) return;
+  if (isMockServer(server)) {
+    mockAssistant.setAppearanceSettings(body);
+    return;
+  }
+  try {
+    await api<AssistantSettings>("/v1/assistant/settings", { body });
+  } catch {
+    // Best-effort global sync: local preference stays persisted even if offline/unpaired.
+  }
 }
 
 export function applyAssistantState(s: AssistantState, meta?: ApplyAssistantStateMeta): void {
@@ -344,17 +633,30 @@ export function applyAssistantState(s: AssistantState, meta?: ApplyAssistantStat
     }
   }
 
+  let nextItemsForWarmSave: AssistantItem[] | null = null;
   useAssistant.setState((prev) => {
+    const prevById = new Map<string, AssistantItem>();
+    for (let i = 0; i < prev.items.length; i++) {
+      const it = prev.items[i]!;
+      prevById.set(it.id, it);
+    }
+
     const serverItems = byTime(s.items);
     const serverIds = new Set(serverItems.map((it) => it.id));
 
     for (const srv of serverItems) {
       const matched = findMatchingPendingSend(srv, activeServer, epochAtApply);
-      if (matched) matched.reconciled = true;
+      if (matched) {
+        matched.reconciled = true;
+        bindCanonicalRenderKey(srv.id, matched.optId);
+      }
     }
 
     const mergedById = new Map<string, AssistantItem>();
-    for (const srv of serverItems) mergedById.set(srv.id, srv);
+    for (const srv of serverItems) {
+      const existing = prevById.get(srv.id);
+      mergedById.set(srv.id, existing && isSameAssistantItem(existing, srv) ? existing : srv);
+    }
 
     // Preserve newer live WS/POST items mutated strictly after this GET started.
     if (startedSeq !== undefined) {
@@ -378,22 +680,59 @@ export function applyAssistantState(s: AssistantState, meta?: ApplyAssistantStat
       mergedById.set(prevItem.id, prevItem);
     }
 
-    const merged = capAssistantItems([...mergedById.values()]);
+    const capped = capAssistantItems([...mergedById.values()]);
+    const sameItemsArray =
+      capped.length === prev.items.length && capped.every((it, idx) => it === prev.items[idx]);
+    const nextItems = sameItemsArray ? prev.items : capped;
+    nextItemsForWarmSave = nextItems;
+
     const { busy, busyLabel } = computeEffectiveBusyState(activeServer, epochAtApply, s.ready);
+    const nextModel = s.model ?? null;
+    const nextConfirm = s.settings?.confirm ?? null;
+    const nextReminders = isSameReminderList(prev.reminders, s.reminders) ? prev.reminders : s.reminders;
+    const resolvedPlugins = resolveAssistantPlugins(s.settings?.plugins);
+    const nextPlugins = isSamePlugins(prev.plugins, resolvedPlugins) ? prev.plugins : resolvedPlugins;
+    const incomingWebhooks = s.settings?.webhooks ?? [];
+    const nextWebhooks = isSameWebhooks(prev.webhooks, incomingWebhooks) ? prev.webhooks : incomingWebhooks;
+
+    if (
+      nextItems === prev.items &&
+      busy === prev.busy &&
+      busyLabel === prev.busyLabel &&
+      s.ready === prev.ready &&
+      s.voice === prev.voice &&
+      nextModel === prev.model &&
+      nextReminders === prev.reminders &&
+      nextConfirm === prev.confirm &&
+      nextPlugins === prev.plugins &&
+      nextWebhooks === prev.webhooks &&
+      prev.loaded === true &&
+      prev.error === null
+    ) {
+      return prev;
+    }
+
     return {
-      items: merged,
+      items: nextItems,
       busy,
       busyLabel,
       ready: s.ready,
       voice: s.voice,
-      model: s.model ?? null,
-      reminders: s.reminders,
-      confirm: s.settings?.confirm ?? null,
-      plugins: resolveAssistantPlugins(s.settings?.plugins),
-      webhooks: s.settings?.webhooks ?? [],
+      model: nextModel,
+      reminders: nextReminders,
+      confirm: nextConfirm,
+      plugins: nextPlugins,
+      webhooks: nextWebhooks,
       loaded: true,
       error: null,
     };
+  });
+  if (nextItemsForWarmSave !== null) {
+    scheduleWarmSnapshotSave(activeServer, nextItemsForWarmSave);
+  }
+  applySyncedAppearanceSettings(s.settings, {
+    fromWs: false,
+    startedAppearanceSeq: meta?.startedAppearanceSeq,
   });
 }
 
@@ -403,6 +742,7 @@ export function upsertItem(item: AssistantItem): void {
   if (!isOptimisticAssistantItem(item)) {
     itemMutationSeqById.set(item.id, ++liveMutationSeq);
   }
+  let updatedItemsForWarmSave: AssistantItem[] | null = null;
   useAssistant.setState((s) => {
     const clearsLatchForAssistantItem =
       item.role === "assistant" &&
@@ -417,9 +757,8 @@ export function upsertItem(item: AssistantItem): void {
 
     const i = s.items.findIndex((x) => x.id === item.id);
     if (i >= 0) {
-      const items = s.items.slice();
-      const moved = items[i]!.ts !== item.ts;
-      items[i] = item;
+      const existing = s.items[i]!;
+      const unchangedItem = isSameAssistantItem(existing, item);
       const busyPatch =
         item.role === "assistant" && item.error
           ? (() => {
@@ -430,26 +769,45 @@ export function upsertItem(item: AssistantItem): void {
             })()
           : clearsLatchForAssistantItem
             ? computeEffectiveBusyState(activeServer, epochNow, s.ready)
-            : {};
-      // Each draft of a streamed answer is newer: it moves past the cards put up while it was being written.
-      return { items: moved ? capAssistantItems(items) : items, ...busyPatch };
+            : null;
+      const busyUnchanged =
+        !busyPatch || (busyPatch.busy === s.busy && busyPatch.busyLabel === s.busyLabel);
+      if (unchangedItem && busyUnchanged) {
+        return s;
+      }
+      if (unchangedItem && busyPatch) {
+        return busyPatch;
+      }
+      const items = s.items.slice();
+      items[i] = item;
+      const stillInOrder =
+        (i === 0 || items[i - 1]!.ts <= item.ts) &&
+        (i === items.length - 1 || item.ts <= items[i + 1]!.ts);
+      const nextItems = stillInOrder ? items : capAssistantItems(items);
+      updatedItemsForWarmSave = nextItems;
+      // Only re-sort if the updated timestamp actually crosses an adjacent item; streaming tail chunks stay O(1).
+      return { items: nextItems, ...(busyPatch ?? {}) };
     }
     const matched = findMatchingPendingSend(item, activeServer, epochNow);
     if (matched) {
       matched.reconciled = true;
+      bindCanonicalRenderKey(item.id, matched.optId);
       const optIdx = s.items.findIndex((x) => x.id === matched.optId);
       const next = optIdx >= 0 ? s.items.slice() : [...s.items, item];
       if (optIdx >= 0) next[optIdx] = item;
       if (!s.ready && optimisticBusyLatch?.ownerOptId === matched.optId) {
         optimisticBusyLatch = null;
       }
+      const nextItems = capAssistantItems(next);
+      updatedItemsForWarmSave = nextItems;
       return {
-        items: capAssistantItems(next),
+        items: nextItems,
         ...computeEffectiveBusyState(activeServer, epochNow, s.ready),
       };
     }
     // Keep time order: voice lines and notices can arrive slightly out of order.
     const items = capAssistantItems([...s.items, item]);
+    updatedItemsForWarmSave = items;
     if (item.role === "assistant" && item.error) {
       serverBusy = false;
       serverBusyLabel = null;
@@ -465,6 +823,9 @@ export function upsertItem(item: AssistantItem): void {
       unread: item.role === "notice" && !watching ? s.unread + 1 : s.unread,
     };
   });
+  if (updatedItemsForWarmSave !== null && !isOptimisticAssistantItem(item)) {
+    scheduleWarmSnapshotSave(activeServer, updatedItemsForWarmSave);
+  }
 }
 
 /** Main-socket frames for the assistant; true when handled. */
@@ -497,6 +858,25 @@ export function onAssistantFrame(f: ServerFrame): boolean {
       return true;
     case "assistant_memories":
       onAssistantMemoriesFrame(f);
+      return true;
+    case "assistant_settings":
+      applySyncedAppearanceSettings(f.settings, { fromWs: true });
+      useAssistant.setState((prev) => {
+        const nextConfirm = f.settings.confirm ?? prev.confirm;
+        const resolvedPlugins =
+          f.settings.plugins !== undefined ? resolveAssistantPlugins(f.settings.plugins) : prev.plugins;
+        const nextPlugins = isSamePlugins(prev.plugins, resolvedPlugins) ? prev.plugins : resolvedPlugins;
+        const incomingWebhooks = f.settings.webhooks !== undefined ? f.settings.webhooks : prev.webhooks;
+        const nextWebhooks = isSameWebhooks(prev.webhooks, incomingWebhooks) ? prev.webhooks : incomingWebhooks;
+        if (nextConfirm === prev.confirm && nextPlugins === prev.plugins && nextWebhooks === prev.webhooks) {
+          return prev;
+        }
+        return {
+          confirm: nextConfirm,
+          plugins: nextPlugins,
+          webhooks: nextWebhooks,
+        };
+      });
       return true;
     default:
       return false;
@@ -546,9 +926,13 @@ export async function loadAssistant(): Promise<void> {
     applyAssistantState(mockAssistant.state());
     return;
   }
+  if (!useAssistant.getState().loaded && useAssistant.getState().items.length === 0) {
+    void hydrateWarmAssistantSnapshot();
+  }
   cancelInFlightLoad();
   const seq = ++assistantLoadSeq;
   const startedMutationSeq = liveMutationSeq;
+  const startedAppearanceSeq = localAppearanceMutationSeq;
   const startedEpoch = threadResetEpoch;
   const controller = new AbortController();
   inFlightLoadController = controller;
@@ -562,7 +946,7 @@ export async function loadAssistant(): Promise<void> {
     ) {
       return;
     }
-    applyAssistantState(state, { startedMutationSeq, epoch: startedEpoch, server });
+    applyAssistantState(state, { startedMutationSeq, startedAppearanceSeq, epoch: startedEpoch, server });
   } catch (e) {
     if (
       controller.signal.aborted ||
@@ -643,20 +1027,28 @@ export async function sendToAssistant(text: string): Promise<void> {
       return;
     }
     itemMutationSeqById.set(r.item.id, ++liveMutationSeq);
+    bindCanonicalRenderKey(r.item.id, optId);
+    let reconciledItems: AssistantItem[] | null = null;
     useAssistant.setState((prev) => {
       const hasCanonical = prev.items.some((x) => x.id === r.item.id);
       const filtered = prev.items.filter((x) => x.id !== optId);
       const next = hasCanonical
-        ? filtered.map((x) => (x.id === r.item.id ? r.item : x))
+        ? filtered.map((x) => (x.id === r.item.id ? (isSameAssistantItem(x, r.item) ? x : r.item) : x))
         : [...filtered, r.item];
       if (!prev.ready && optimisticBusyLatch?.ownerOptId === optId) {
         optimisticBusyLatch = null;
       }
+      const capped = capAssistantItems(next);
+      const sameArr = capped.length === prev.items.length && capped.every((it, idx) => it === prev.items[idx]);
+      reconciledItems = sameArr ? prev.items : capped;
       return {
-        items: capAssistantItems(next),
+        items: reconciledItems,
         ...computeEffectiveBusyState(server, sendEpoch, prev.ready),
       };
     });
+    if (reconciledItems !== null) {
+      scheduleWarmSnapshotSave(server, reconciledItems);
+    }
   } catch (err) {
     const current = pendingOptimisticSends.get(optId);
     pendingOptimisticSends.delete(optId);

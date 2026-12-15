@@ -33,6 +33,10 @@ export type MdLinkPressHandler = (url: string) => boolean | void;
 
 const HIGHLIGHT_MAX_LINES = 180;
 const FOLD_MAX_LINES = 40;
+/** Bounded LRU capacity for preprocessed Markdown strings (keyed by dark flag + raw text). */
+export const MD_PREPARED_LRU_MAX = 384;
+/** Bounded LRU capacity per AstRenderer instance for parsed & rendered Markdown React trees. */
+export const MD_RENDERED_LRU_MAX = 256;
 
 function buildCodeSyntaxColors(p: Palette): Record<SyntaxTokenKind, string> {
   if (p.dark) {
@@ -575,6 +579,33 @@ const TOO_LONG = <Text key="dotdotdot">...</Text>;
 const compiledStyles = new WeakMap<object, StyleMap>();
 const defaultRenderers = new WeakMap<object, AstRenderer>();
 const handlerRenderers = new WeakMap<object, WeakMap<MdLinkPressHandler, AstRenderer>>();
+const preparedMarkdownLru = new Map<string, string>();
+const renderedMarkdownByRenderer = new WeakMap<AstRenderer, Map<string, React.ReactNode>>();
+
+function lruGet<K, V>(map: Map<K, V>, key: K): V | undefined {
+  const hit = map.get(key);
+  if (hit === undefined) return undefined;
+  map.delete(key);
+  map.set(key, hit);
+  return hit;
+}
+
+function lruSet<K, V>(map: Map<K, V>, key: K, value: V, maxEntries: number): void {
+  map.delete(key);
+  map.set(key, value);
+  if (map.size > maxEntries) {
+    const oldest = map.keys().next().value;
+    if (oldest !== undefined) map.delete(oldest);
+  }
+}
+
+export function clearMobileMarkdownCaches(): void {
+  preparedMarkdownLru.clear();
+}
+
+export function getMobileMarkdownCacheStats(): { preparedEntries: number } {
+  return { preparedEntries: preparedMarkdownLru.size };
+}
 
 function compiledStyleFor(style: StyleMap): StyleMap {
   let compiled = compiledStyles.get(style);
@@ -638,6 +669,43 @@ function normalizeTruncatedMarkers(raw: string): string {
     .join("\n");
 }
 
+/**
+ * Runs all Markdown preprocessors with lossless fast-path guards and bounded LRU memoization
+ * (`MD_PREPARED_LRU_MAX = 384`) so repeated renders & FlashList recycles skip regex work.
+ */
+export function prepareMobileMarkdownText(raw: string, dark: boolean): string {
+  if (!raw) return raw;
+  const cacheKey = `${dark ? "1" : "0"}\u0000${raw}`;
+  const cached = lruGet(preparedMarkdownLru, cacheKey);
+  if (cached !== undefined) return cached;
+  let s = raw.includes("<truncated ") ? normalizeTruncatedMarkers(raw) : raw;
+  if (s.includes("<") || s.includes("&")) {
+    s = normalizeMarkdownHtml(s, { dark });
+  }
+  if (s.includes("*")) {
+    s = fixCjkEmphasis(s);
+  }
+  if (s.includes("://")) {
+    s = preprocessMarkdownFileLinks(s);
+  }
+  lruSet(preparedMarkdownLru, cacheKey, s, MD_PREPARED_LRU_MAX);
+  return s;
+}
+
+function renderPreparedMarkdownCached(prepared: string, renderer: AstRenderer): React.ReactNode {
+  let byText = renderedMarkdownByRenderer.get(renderer);
+  if (!byText) {
+    byText = new Map<string, React.ReactNode>();
+    renderedMarkdownByRenderer.set(renderer, byText);
+  }
+  const cached = lruGet(byText, prepared);
+  if (cached !== undefined) return cached;
+  const render = renderer.render as unknown as Parameters<typeof parser>[1];
+  const node = parser(prepared, render, PARSER);
+  lruSet(byText, prepared, node, MD_RENDERED_LRU_MAX);
+  return node;
+}
+
 /** Markdown text; pass the same `style` object for the same look (see `mdStyles`) so the renderer is shared. */
 export const Md = memo(function Md({
   children,
@@ -649,14 +717,18 @@ export const Md = memo(function Md({
   onLinkPress?: MdLinkPressHandler;
 }): React.ReactNode {
   const p = usePalette();
+  const dark = p.dark;
   const segments = useMemo(() => splitMarkdownDetailsBlocks(children), [children]);
-  const render = rendererFor(style, onLinkPress).render as unknown as Parameters<typeof parser>[1];
+  const renderer = useMemo(() => rendererFor(style, onLinkPress), [style, onLinkPress]);
+
+  const singleRendered = useMemo(() => {
+    if (segments.length !== 1 || segments[0]!.kind !== "markdown") return null;
+    const prepared = prepareMobileMarkdownText(children, dark);
+    return renderPreparedMarkdownCached(prepared, renderer);
+  }, [segments, children, dark, renderer]);
 
   if (segments.length === 1 && segments[0]!.kind === "markdown") {
-    const prepared = preprocessMarkdownFileLinks(
-      fixCjkEmphasis(normalizeMarkdownHtml(normalizeTruncatedMarkers(children), { dark: p.dark })),
-    );
-    return parser(prepared, render, PARSER);
+    return singleRendered;
   }
 
   return (
@@ -673,13 +745,7 @@ export const Md = memo(function Md({
           />
         ) : (
           <View key={`md-${idx}`}>
-            {parser(
-              preprocessMarkdownFileLinks(
-                fixCjkEmphasis(normalizeMarkdownHtml(normalizeTruncatedMarkers(seg.text), { dark: p.dark })),
-              ),
-              render,
-              PARSER,
-            )}
+            {renderPreparedMarkdownCached(prepareMobileMarkdownText(seg.text, dark), renderer)}
           </View>
         ),
       )}

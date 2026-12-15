@@ -1,4 +1,5 @@
 import { forwardRef, memo, useCallback, useEffect, useImperativeHandle, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from "react";
+import * as ReactNative from "react-native";
 import {
   Animated,
   Dimensions,
@@ -39,6 +40,10 @@ import {
 import { encodeBytesToBase64Native } from "../lib/direct";
 import { HTML_SNIPPET_BYTES, mobileHtmlSummary } from "../lib/portalHtml";
 import { isAbortError, loadFileFull } from "../lib/fileFullLoad";
+import {
+  scheduleAfterMobileInteractions,
+  type MobileInteractionRunner,
+} from "../lib/mobileSessionEventsCache";
 import {
   DIRECT_REMOTE_DESKTOP_WINDOW_ID,
   buildDirectRemoteDesktopOpenParams,
@@ -1538,31 +1543,45 @@ export function useAgentPortals(hostId: string, agentKey: string, hostVersion?: 
 
   useEffect(() => {
     lastRawCursorByKeyRef.current.clear();
-    refresh();
-    if (unsupportedPortalHosts.get(hostId) === verKey) return;
-    const unsub = subscribe(hostId, "portal", {}, (raw) => {
-      const ev = raw as Partial<PortalStreamEvent>;
-      if (ev?.kind !== "portal_event" || !ev.item) return;
-      const item = ev.item;
-      const isUnownedComputerUse = Boolean(item.computerUse && !item.agentKey);
-      if (!isUnownedComputerUse) {
-        if (agentKey && item.agentKey !== agentKey) return;
-      }
-      if (ev.action === "closed" || ev.action === "opened") {
-        lastRawCursorByKeyRef.current.delete(`${item.id}:cu`);
-        lastRawCursorByKeyRef.current.delete(`${item.id}:aib`);
-      }
-      setItems((prev) => {
-        if (ev.action === "closed") return prev.filter((x) => x.id !== item.id);
-        const normalized = normalizeIncomingPortalItemCursor(item, lastRawCursorByKeyRef.current);
-        const idx = prev.findIndex((x) => x.id === item.id);
-        if (idx < 0) return [normalized, ...prev];
-        const next = [...prev];
-        next[idx] = normalized;
-        return next;
+    let cancelled = false;
+    let unsub: (() => void) | null = null;
+    const runAfterInteractions = (
+      ReactNative as { InteractionManager?: { runAfterInteractions?: MobileInteractionRunner } }
+    ).InteractionManager?.runAfterInteractions;
+    // Defer non-critical portal.list + portal stream subscription until after screen navigation
+    // & initial chat first-paint settle so session.events gets unobstructed WS & JS thread priority.
+    const cancelDeferred = scheduleAfterMobileInteractions(runAfterInteractions, () => {
+      if (cancelled) return;
+      refresh();
+      if (unsupportedPortalHosts.get(hostId) === verKey) return;
+      unsub = subscribe(hostId, "portal", {}, (raw) => {
+        const ev = raw as Partial<PortalStreamEvent>;
+        if (ev?.kind !== "portal_event" || !ev.item) return;
+        const item = ev.item;
+        const isUnownedComputerUse = Boolean(item.computerUse && !item.agentKey);
+        if (!isUnownedComputerUse) {
+          if (agentKey && item.agentKey !== agentKey) return;
+        }
+        if (ev.action === "closed" || ev.action === "opened") {
+          lastRawCursorByKeyRef.current.delete(`${item.id}:cu`);
+          lastRawCursorByKeyRef.current.delete(`${item.id}:aib`);
+        }
+        setItems((prev) => {
+          if (ev.action === "closed") return prev.filter((x) => x.id !== item.id);
+          const normalized = normalizeIncomingPortalItemCursor(item, lastRawCursorByKeyRef.current);
+          const idx = prev.findIndex((x) => x.id === item.id);
+          if (idx < 0) return [normalized, ...prev];
+          const next = [...prev];
+          next[idx] = normalized;
+          return next;
+        });
       });
     });
-    return unsub;
+    return () => {
+      cancelled = true;
+      cancelDeferred();
+      unsub?.();
+    };
   }, [agentKey, hostId, refresh, verKey]);
 
   return { items, unsupported, refresh };

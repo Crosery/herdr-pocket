@@ -1,6 +1,20 @@
 import { PeerMessageRow } from "./PeerMessageRow";
 import { createContext, memo, useCallback, useContext, useEffect, useMemo, useRef, useState, type ComponentRef } from "react";
-import { AccessibilityInfo, Animated, AppState, Image, Linking, Platform, Pressable, ScrollView, View, type NativeScrollEvent, type NativeSyntheticEvent, type ViewProps } from "react-native";
+import * as ReactNative from "react-native";
+import {
+  AccessibilityInfo,
+  Animated,
+  AppState,
+  Image,
+  Linking,
+  Platform,
+  Pressable,
+  ScrollView,
+  View,
+  type NativeScrollEvent,
+  type NativeSyntheticEvent,
+  type ViewProps,
+} from "react-native";
 import { FlashList, type FlashListRef, type ListRenderItem } from "@shopify/flash-list";
 import { Text } from "react-native-paper";
 import { MaterialCommunityIcons } from "@expo/vector-icons";
@@ -90,6 +104,18 @@ import {
   resolveMobileSessionTransition,
   type MobileSessionState,
 } from "../lib/chatSessionState";
+import {
+  MOBILE_BACKFILL_EVENTS_LIMIT,
+  MOBILE_CHAT_FLASHLIST_DRAW_DISTANCE,
+  MOBILE_INITIAL_LOADING_REVEAL_MS,
+  MOBILE_INITIAL_SSE_BUFFER_WAIT_MS,
+  getCachedMobileSessionEvents,
+  invalidateMobileSessionCache,
+  resolveMobileInitialFetchPlan,
+  scheduleAfterMobileInteractions,
+  setCachedMobileSessionEvents,
+  type MobileInteractionRunner,
+} from "../lib/mobileSessionEventsCache";
 import { useLive, usePending, useSettings, type PendingSend } from "../lib/store";
 import { useKeyboardState } from "../lib/useKeyboardState";
 import { parseClickableFileTarget, type ParsedFileTarget } from "../lib/fileLinks";
@@ -112,6 +138,11 @@ import { imageReadKey, thumbnailProse } from "../lib/documentMedia";
 import { ReplyDots, SendMark } from "./outbox";
 import { CuteIcon } from "./icons";
 import { ModelBrandIcon } from "./ModelBrandIcon";
+
+function getMobileInteractionRunner(): MobileInteractionRunner | undefined {
+  return (ReactNative as { InteractionManager?: { runAfterInteractions?: MobileInteractionRunner } }).InteractionManager
+    ?.runAfterInteractions;
+}
 
 export {
   MOBILE_PARTIAL_JSON_KEY_RE,
@@ -2498,13 +2529,6 @@ function SessionChatView({
 }) {
   const p = usePalette();
   const qc = useQueryClient();
-  const [older, setOlder] = useState<ConvEvent[]>([]);
-  const [olderCursor, setOlderCursor] = useState<string | null | undefined>(undefined);
-  const [loadingOlder, setLoadingOlder] = useState(false);
-
-  // The session the agent is on. A new one (a fresh start, `/clear`) is another conversation: its file
-  // positions do not continue the old one's. Clean `/clear` resets track `sessionClearedAt` separately
-  // from process crashes (`exitedToShell`) so `/clear` never displays the crash recovery banner.
   const exitedToShell = Boolean((agent as Agent & { exitedToShell?: boolean }).exitedToShell);
   const sessionClearedAt = agent.sessionClearedAt;
   const program = (exitedToShell ? "shell" : agentProgram(agent)) ?? undefined;
@@ -2516,20 +2540,22 @@ function SessionChatView({
     sub,
     sessionClearedAt,
   });
+  const initialSwrEntry =
+    !initialSessionTrack.sessionEnded && !initialSessionTrack.sessionCleared
+      ? getCachedMobileSessionEvents(agent.key, sub, initialSessionTrack.sessionState.session)
+      : null;
+  const [older, setOlder] = useState<ConvEvent[]>([]);
+  const [olderCursor, setOlderCursor] = useState<string | null | undefined>(() =>
+    initialSwrEntry ? (initialSwrEntry.more ? initialSwrEntry.olderCursor : null) : undefined,
+  );
+  const [loadingOlder, setLoadingOlder] = useState(false);
   const [sessionEnded, setSessionEnded] = useState(() => initialSessionTrack.sessionEnded);
   const [sessionCleared, setSessionCleared] = useState(() => initialSessionTrack.sessionCleared);
   const [sessionState, setSessionState] = useState<MobileSessionState>(() => initialSessionTrack.sessionState);
   const transition = resolveMobileSessionTransition(
     sessionState,
     sessionEnded,
-    {
-      agentKey: agent.key,
-      agentSessionKey: agent.sessionKey,
-      program,
-      exitedToShell,
-      sub,
-      sessionClearedAt,
-    },
+    { agentKey: agent.key, agentSessionKey: agent.sessionKey, program, exitedToShell, sub, sessionClearedAt },
     sessionCleared,
   );
   let session = transition.session;
@@ -2545,29 +2571,33 @@ function SessionChatView({
   const [streamState, setStreamState] = useState<"connecting" | "live" | "stale" | "error">("connecting");
   const [waitingForSession, setWaitingForSession] = useState(() => !sub && !agent.sessionKey);
   const linkOnline = useLive((s) => s.link === "online");
-  /** Re-subscribes the session stream when the host comes back (no timer retries while it is offline). */
   const hostOnline = useLive((s) => s.devices[agent.deviceId]?.online !== false);
-  const hasSession = Boolean(session || sub);
+  const [hydratedSwr, setHydratedSwr] = useState<{ fromSwr: boolean; count: number }>(() => ({
+    fromSwr: Boolean(initialSwrEntry && initialSwrEntry.events.length > 0),
+    count: initialSwrEntry?.events.length ?? 0,
+  }));
+  const canFetchSession = Boolean(sub || session || (!exitedToShell && !sessionCleared && !agent.isShell));
+  const initialFetchPlan = resolveMobileInitialFetchPlan({
+    hydratedFromSwr: hydratedSwr.fromSwr,
+    cachedCount: hydratedSwr.count,
+    sessionSwitched: false,
+  });
   const q = useQuery({
     queryKey: ["session.events", agent.key, sub ?? null, session ?? null],
-    // One screenful first; older pages load as the list is scrolled up.
-    queryFn: () => call(agent.deviceId, "session.events", { agent: agent.key, sub, limit: 60 }),
-    enabled: active && hasSession,
-    // Recover missed events while the stream is unavailable or still finding a session.
-    refetchInterval: !active || !hasSession || (!linkOnline && streamState !== "live") ? false : streamState === "live" && !!session ? 30_000 : 3000,
+    queryFn: () => call(agent.deviceId, "session.events", { agent: agent.key, sub, limit: initialFetchPlan.initialLimit }),
+    enabled: active && canFetchSession,
+    refetchInterval: !active || !canFetchSession || (!linkOnline && streamState !== "live") ? false : streamState === "live" && !!session ? 30_000 : 3000,
   });
-  // Everything received for this conversation, by id. The newest page slides forward as the agent works;
-  // without this, events between the older pages and the current page would silently disappear.
-  const [liveEvents, setLiveEvents] = useState<ConvEvent[]>([]);
+  const [liveEvents, setLiveEvents] = useState<ConvEvent[]>(() => initialSwrEntry?.events ?? []);
   const liveEventsRef = useRef<ConvEvent[]>(liveEvents);
-  liveEventsRef.current = liveEvents;
-  // Another conversation starts empty, and each newest page the query brings is merged in. Done while
-  // rendering (React's way to adjust state to new props), so a frame never shows the old conversation.
+  useEffect(() => {
+    liveEventsRef.current = liveEvents;
+  }, [liveEvents]);
   const qSync = resolveMobileQuerySessionSync({
     agentKey: agent.key,
     sub,
     session,
-    hasSession,
+    hasSession: canFetchSession,
     shellExited: transition.shellExited,
     queryData: q.data,
   });
@@ -2586,17 +2616,27 @@ function SessionChatView({
       }));
     }
     setSynced({ conv, page: effectivePageData });
-    let next = fresh ? (liveEvents.length ? [] : liveEvents) : liveEvents;
+    let swrHit = null;
+    let next = liveEvents;
     if (fresh) {
+      swrHit =
+        !transition.shellExited && !sessionCleared
+          ? getCachedMobileSessionEvents(agent.key, sub, effectiveSession)
+          : null;
+      setHydratedSwr({
+        fromSwr: Boolean(swrHit && swrHit.events.length > 0),
+        count: swrHit?.events.length ?? 0,
+      });
+      next = swrHit && swrHit.events.length > 0 ? swrHit.events : liveEvents.length ? [] : liveEvents;
       setOlder([]);
-      setOlderCursor(undefined);
+      setOlderCursor(swrHit ? (swrHit.more ? swrHit.olderCursor : null) : undefined);
       setStreamState("connecting");
     }
     const page = qSync.pageEvents;
     if (page !== undefined) {
       const verdict = reconcileMobileSessionPage(next, page, {
         nextMore: effectivePageData?.more,
-        forceReplace: fresh,
+        forceReplace: fresh && !swrHit,
       });
       if (verdict.resetOlder) {
         setOlder([]);
@@ -2626,6 +2666,8 @@ function SessionChatView({
       return;
     }
     lastClearedAtRef.current = sessionClearedAt;
+    setHydratedSwr({ fromSwr: false, count: 0 });
+    invalidateMobileSessionCache(agent.key);
     setLiveEvents([]);
     setOlder([]);
     setOlderCursor(undefined);
@@ -2646,6 +2688,8 @@ function SessionChatView({
     if (sub) return;
     return subscribeMobileSessionReset(agent.key, (notice) => {
       lastClearedAtRef.current = notice.boundaryTs;
+      setHydratedSwr({ fromSwr: false, count: 0 });
+      invalidateMobileSessionCache(agent.key);
       setLiveEvents([]);
       setOlder([]);
       setOlderCursor(undefined);
@@ -2681,7 +2725,7 @@ function SessionChatView({
     setWaitingForSession(false);
     let opened = false;
     let retry: ReturnType<typeof setTimeout> | undefined;
-    let pageSettled = hasPageDataRef.current;
+    let pageSettled = hasPageDataRef.current || liveEventsRef.current.length > 0;
     let buffered: ConvEvent[] = [];
     let bufferTimer: ReturnType<typeof setTimeout> | undefined;
     let liveBatch: ConvEvent[] = [];
@@ -2706,8 +2750,8 @@ function SessionChatView({
     };
     flushBufferedRef.current = flushBuffer;
     if (!pageSettled) {
-      // Wait briefly for the initial session.events page so replayed SSE frames merge in one ordered pass.
-      bufferTimer = setTimeout(flushBuffer, 1500);
+      // Wait briefly (200ms max) for the initial lean page so SSE frames merge cleanly without stalling first paint.
+      bufferTimer = setTimeout(flushBuffer, MOBILE_INITIAL_SSE_BUFFER_WAIT_MS);
     }
     const stop = subscribe(agent.deviceId, "session", { agent: agent.key, sub }, (event) => {
       if (typeof event?.at === "number" && Number.isFinite(event.at) && event.at > 0) {
@@ -2721,7 +2765,9 @@ function SessionChatView({
         const e = event.event as ConvEvent;
         if (!pageSettled) {
           buffered.push(e);
-          if (hasPageDataRef.current) flushBuffer();
+          if (hasPageDataRef.current) {
+            flushBuffer();
+          }
         } else {
           // M1: coalesce rapid streaming SSE frames into a 16ms frame batch.
           liveBatch.push(e);
@@ -2779,8 +2825,14 @@ function SessionChatView({
         }
         if (isClear) {
           lastClearedAtRef.current = bTs;
+          setHydratedSwr({ fromSwr: false, count: 0 });
+          invalidateMobileSessionCache(agent.key);
           setSessionCleared(true);
           setClearedNotice({ seq: bTs, command: "/clear", boundaryTs: bTs, notice: "已开启新对话", nextSessionKey: event.sessionKey || null });
+        } else if (nextEvents.length > 0) {
+          setCachedMobileSessionEvents(agent.key, sub, nextSessionKey, nextEvents, nextReplaceCursor ?? null, {
+            more: Boolean(event.more === true),
+          });
         }
         setSessionState((prev) => ({
           agentKey: agent.key,
@@ -2805,6 +2857,8 @@ function SessionChatView({
         });
         waitingAfterState = nf.waitingForSession;
         if (nf.shouldWipe) {
+          setHydratedSwr({ fromSwr: false, count: 0 });
+          invalidateMobileSessionCache(agent.key);
           setSessionState((prev) => ({
             agentKey: agent.key,
             propSession: agent.sessionKey,
@@ -2854,13 +2908,16 @@ function SessionChatView({
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [active, agent.deviceId, agent.key, sub, session, attempt, hostOnline]);
+  const prevLinkOnlineRef = useRef(linkOnline);
   useEffect(() => {
-    if (active && linkOnline && !q.isFetching && Boolean(session || sub)) void q.refetch();
-    // The socket may have come back before the stream is ready.
+    const becameOnline = !prevLinkOnlineRef.current && linkOnline;
+    prevLinkOnlineRef.current = linkOnline;
+    if (becameOnline && active && !q.isFetching && canFetchSession) void q.refetch();
+    // Only refetch when link actually recovers offline -> online (avoids duplicate mount RPC).
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [active, linkOnline]);
+  }, [active, linkOnline, canFetchSession]);
   useEffect(() => {
-    if (!active || !hasSession) return;
+    if (!active || !canFetchSession) return;
     let prev = AppState.currentState;
     const subApp = AppState.addEventListener?.("change", (next) => {
       const resumed = prev !== "active" && next === "active";
@@ -2869,7 +2926,7 @@ function SessionChatView({
     });
     return () => subApp?.remove();
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [active, hasSession, agent.key, session, sub]);
+  }, [active, canFetchSession, agent.key, session, sub]);
   const kids = useQuery({
     queryKey: ["session.children", agent.key, sub ?? null],
     queryFn: () => call(agent.deviceId, "session.children", { agent: agent.key, sub }),
@@ -2925,10 +2982,36 @@ function SessionChatView({
   }, [kids.data?.sessions, agent.key, agent.deviceId, openSubCb, onSwitchToTerminal, onOpenFile, openLightboxCb, handleLinkPress, onRewindToMessage]);
 
   const events = useMemo(() => combineOlderAndLiveEvents(older, liveEvents), [older, liveEvents]);
+  const eventsRef = useRef(events);
+  eventsRef.current = events;
   useEffect(() => {
-    if (sub) return;
-    recordMobileSessionEvents(agent.key, events);
-  }, [agent.key, sub, events]);
+    if (!sub) {
+      recordMobileSessionEvents(agent.key, events);
+    }
+    if (events.length > 0 && !sessionEnded && !sessionCleared && !transition.shellExited) {
+      const resolvedCursor =
+        olderCursor !== undefined
+          ? olderCursor
+          : q.data?.more
+            ? q.data.nextBefore ?? events[0]?.pos ?? null
+            : null;
+      const hasMore = olderCursor === undefined ? Boolean(q.data?.more) : olderCursor !== null;
+      setCachedMobileSessionEvents(agent.key, sub, effectiveSession ?? null, events, resolvedCursor, {
+        more: hasMore,
+      });
+    }
+  }, [
+    agent.key,
+    sub,
+    effectiveSession,
+    events,
+    olderCursor,
+    q.data?.more,
+    q.data?.nextBefore,
+    sessionEnded,
+    sessionCleared,
+    transition.shellExited,
+  ]);
 
   // Messages sent from this phone show at once and give way to the session's own copy (lib/outbox).
   const sendsAll = usePending((s) => (sub ? undefined : s.byAgent[agent.key]));
@@ -3043,7 +3126,7 @@ function SessionChatView({
   );
   const working = !sub && agent.status === "working";
   const arrivalTrackerRef = useRef(createLiveArrivalTracker(conv));
-  const initialPageSettled = q.data !== undefined || Boolean(clearedNotice) || !hasSession;
+  const initialPageSettled = q.data !== undefined || hydratedSwr.fromSwr || Boolean(clearedNotice) || !canFetchSession;
   const freshLiveIds = useMemo(() => {
     const items: LiveArrivalItem[] = [];
     for (const r of folded) {
@@ -3272,6 +3355,31 @@ function SessionChatView({
     return { next, count: res.events.length };
   }
 
+  const backfilledConvRef = useRef<string | null>(null);
+  const fetchOlderRef = useRef(fetchOlder);
+  fetchOlderRef.current = fetchOlder;
+  useEffect(() => {
+    if (!active || !canFetchSession || !more || events.length === 0) return;
+    if (events.length >= MOBILE_BACKFILL_EVENTS_LIMIT) return;
+    if (backfilledConvRef.current === conv) return;
+    const cursor = olderCursor ?? q.data?.nextBefore ?? events[0]?.pos;
+    if (!cursor) return;
+    const targetConv = conv;
+    return scheduleAfterMobileInteractions(getMobileInteractionRunner(), () => {
+      if (!mountedRef.current || busyRef.current || backfilledConvRef.current === targetConv) return;
+      backfilledConvRef.current = targetConv;
+      busyRef.current = true;
+      void fetchOlderRef
+        .current(cursor, MOBILE_BACKFILL_EVENTS_LIMIT)
+        .catch(() => {
+          /* scroll-up loadOlder will retry */
+        })
+        .finally(() => {
+          busyRef.current = false;
+        });
+    });
+  }, [active, canFetchSession, conv, events.length, more, olderCursor, q.data?.nextBefore]);
+
   async function loadOlder() {
     const first = events[0];
     if (!more || !first?.pos || busyRef.current) return;
@@ -3335,6 +3443,28 @@ function SessionChatView({
     }
   }
 
+  const liveBusyAgent = isMobileLiveBusyAgent({
+    exitedToShell,
+    isShell: Boolean(agent.isShell),
+    status: agent.status,
+  });
+  const isMainInitialLoading = Boolean(
+    !sub &&
+      canFetchSession &&
+      !rows.length &&
+      !((sessionEnded && !liveBusyAgent) || (exitedToShell && !agent.sessionKey)) &&
+      !sessionCleared &&
+      (q.isLoading || (q.isFetching && !q.data)),
+  );
+  const initialLoadingKey = isMainInitialLoading ? conv : null;
+  const [revealedLoadingKey, setRevealedLoadingKey] = useState<string | null>(null);
+  useEffect(() => {
+    if (!initialLoadingKey) return;
+    const timer = setTimeout(() => setRevealedLoadingKey(initialLoadingKey), MOBILE_INITIAL_LOADING_REVEAL_MS);
+    return () => clearTimeout(timer);
+  }, [initialLoadingKey]);
+  const showInitialLoadingPill = Boolean(initialLoadingKey && revealedLoadingKey === initialLoadingKey);
+
   // Pending local messages and streamed events stay visible while a snapshot is loading.
   if (sub && q.isLoading && !rows.length) {
     return (
@@ -3348,11 +3478,6 @@ function SessionChatView({
     return <EmptyState mood="waiting" title="对话没加载出来" body={(q.error as Error).message} action={<PocketButton variant="text" onPress={() => q.refetch()}>再试一次</PocketButton>} />;
   }
   if (sub && !rows.length) return <EmptyState mood="sleepy" title="还没有对话" />;
-  const liveBusyAgent = isMobileLiveBusyAgent({
-    exitedToShell,
-    isShell: Boolean(agent.isShell),
-    status: agent.status,
-  });
   const showEndedRecovery = !sub && ((sessionEnded && !liveBusyAgent) || (exitedToShell && !agent.sessionKey));
   const connectionNote = !linkOnline && streamState !== "live"
     ? "和服务器断开了，正在重连"
@@ -3396,11 +3521,26 @@ function SessionChatView({
           </View>
         ) : !sub && sessionCleared && !rows.length ? (
           <Text style={{ textAlign: "center", color: p.muted, fontSize: 12, paddingVertical: space.sm }}>已开启新对话</Text>
+        ) : showInitialLoadingPill ? (
+          <View
+            pointerEvents="none"
+            style={{
+              flexDirection: "row",
+              alignItems: "center",
+              justifyContent: "center",
+              gap: 6,
+              paddingVertical: space.sm,
+            }}
+          >
+            <PocketSpinner size={12} color={p.muted} />
+            <Text style={{ color: p.faint, fontSize: 12 }}>正在同步对话…</Text>
+          </View>
         ) : null}
         <FlashList
           ref={listRef}
           // Inverted, so the list opens at the newest message and holds it while a reply streams in.
           inverted
+          drawDistance={MOBILE_CHAT_FLASHLIST_DRAW_DISTANCE}
           {...SCROLLBAR_RIGHT}
           data={data}
           keyExtractor={(r) => r.id}

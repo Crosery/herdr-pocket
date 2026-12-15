@@ -50,6 +50,7 @@ import {
   type RemoteWindowInfo,
   type RpcMethod,
   type RpcParams,
+  type StatusIndicatorSkin,
   type StreamKind,
   type SubSession,
   type TerminalRowsEvent,
@@ -1578,7 +1579,118 @@ export function mockLink(): Link {
             capturedAt: Date.now(),
           };
         }
-        case "palette.search": return { contentHits: [], fileHits: [], engine: "mock", tookMs: 1 };
+        case "palette.search": {
+          const startedAt = Date.now();
+          const sp = (params ?? {}) as { q?: string; scope?: "all" | "content" | "files"; limit?: number; agentKeys?: string[] };
+          const qStr = typeof sp.q === "string" ? sp.q.trim() : "";
+          const lim = typeof sp.limit === "number" && sp.limit > 0 ? sp.limit : 24;
+          const allowKeys = Array.isArray(sp.agentKeys) && sp.agentKeys.length > 0 ? new Set(sp.agentKeys) : null;
+          if (!qStr || sp.scope === "files") {
+            return { contentHits: [], fileHits: [], engine: "mock", tookMs: 1 };
+          }
+          const tokens = qStr
+            .split(/\s+/)
+            .map((raw) => raw.replace(/^(?:path|chat|agent|host):/i, "").trim().toLowerCase())
+            .filter(Boolean);
+          if (tokens.length === 0) {
+            return { contentHits: [], fileHits: [], engine: "mock", tookMs: 1 };
+          }
+          const maxSnippetChars = 132;
+          const leadingContextChars = 26;
+          const maxHitsPerSession = 2;
+          const hostAgents = agents.filter(
+            (a) => a.deviceId === _to && (!allowKeys || allowKeys.has(a.key)),
+          );
+          const extractEventText = (ev: ConvEvent): string => {
+            if ("text" in ev && typeof ev.text === "string" && ev.text) return ev.text;
+            if ("summary" in ev && typeof ev.summary === "string" && ev.summary) return ev.summary;
+            if (ev.kind === "tool_result") {
+              const out = typeof ev.output === "string" ? ev.output : "";
+              return ev.name ? `${ev.name}: ${out}` : out;
+            }
+            if (ev.kind === "tool_call") {
+              const name = ev.name ?? "";
+              const inp = typeof ev.input === "string" ? ev.input : ev.input ? JSON.stringify(ev.input) : "";
+              return inp ? `${name} ${inp.slice(0, 240)}` : name;
+            }
+            return "";
+          };
+          const buildSnippet = (raw: string, needle: string): string => {
+            const cleaned = raw.replace(/\s+/g, " ").trim();
+            if (cleaned.length <= maxSnippetChars) return cleaned;
+            const hitIdx = cleaned.toLowerCase().indexOf(needle);
+            const start = Math.max(0, (hitIdx >= 0 ? hitIdx : 0) - leadingContextChars);
+            const end = Math.min(cleaned.length, start + maxSnippetChars);
+            return `${start > 0 ? "…" : ""}${cleaned.slice(start, end)}${end < cleaned.length ? "…" : ""}`;
+          };
+          const kindWeight = (kind: string): number =>
+            kind === "user_message" ? 1.25 : kind === "assistant_message" ? 1.15 : kind === "tool_call" ? 0.95 : 0.85;
+          const contentHits: {
+            sessionKey: string;
+            agentKey?: string;
+            harness: string;
+            title?: string;
+            cwd?: string;
+            eventId?: string;
+            eventKind?: string;
+            snippet: string;
+            ts?: number;
+            score: number;
+            source: "live_rg";
+          }[] = [];
+
+          for (const a of hostAgents) {
+            const title = a.title?.trim() || a.where || a.harness;
+            if (a.sessionKey) {
+              const events = [...baseConversation(a.sessionKey), ...(sent[a.sessionKey] ?? [])];
+              let sessionHits = 0;
+              for (let idx = events.length - 1; idx >= 0; idx--) {
+                const ev = events[idx]!;
+                const raw = extractEventText(ev);
+                if (!raw) continue;
+                const lower = raw.toLowerCase();
+                if (!tokens.every((t) => lower.includes(t))) continue;
+                contentHits.push({
+                  sessionKey: a.sessionKey,
+                  agentKey: a.key,
+                  harness: a.harness,
+                  title,
+                  cwd: a.cwd,
+                  eventId: ev.id,
+                  eventKind: ev.kind,
+                  snippet: buildSnippet(raw, tokens[0]!),
+                  ts: ev.ts,
+                  score: Math.round((40 + tokens.join("").length * 12) * kindWeight(ev.kind)),
+                  source: "live_rg",
+                });
+                sessionHits += 1;
+                if (sessionHits >= maxHitsPerSession) break;
+              }
+              if (sessionHits > 0) continue;
+            }
+            if (a.preview && tokens.every((t) => a.preview!.toLowerCase().includes(t))) {
+              contentHits.push({
+                sessionKey: a.sessionKey || `preview:${a.key}`,
+                agentKey: a.key,
+                harness: a.harness,
+                title,
+                cwd: a.cwd,
+                eventKind: "assistant_message",
+                snippet: buildSnippet(a.preview, tokens[0]!),
+                ts: a.statusSince ?? a.updatedAt,
+                score: 48,
+                source: "live_rg",
+              });
+            }
+          }
+          contentHits.sort((x, y) => y.score - x.score || (y.ts ?? 0) - (x.ts ?? 0));
+          return {
+            contentHits: contentHits.slice(0, lim),
+            fileHits: [],
+            engine: "mock",
+            tookMs: Math.max(1, Date.now() - startedAt),
+          };
+        }
         case "agent.ports": {
           const ap = (params ?? {}) as { agent?: string; action?: "list" | "stop"; pid?: number; port?: number };
           const hit = agents.find((a) => a.key === ap.agent);
@@ -2024,6 +2136,9 @@ function remindersNow(): Reminder[] {
 let assistantConfirm: AssistantConfirm = "never";
 let assistantPlugins: AssistantSettings["plugins"] = {};
 let assistantWebhooks: AssistantSettings["webhooks"] = [];
+let assistantAvatarId: string | undefined;
+let assistantCustomName: string | undefined;
+let assistantStatusIndicatorSkin: StatusIndicatorSkin | undefined;
 let assistantSink: AssistantSink | null = null;
 
 function aid(prefix: string) {
@@ -2051,6 +2166,9 @@ function demoState(): AssistantState {
       confirm: assistantConfirm,
       ...(hasPlugins ? { plugins: { ...assistantPlugins } } : {}),
       ...(assistantWebhooks?.length ? { webhooks: assistantWebhooks.map((w) => ({ ...w })) } : {}),
+      ...(assistantAvatarId !== undefined ? { avatarId: assistantAvatarId } : {}),
+      ...(assistantCustomName !== undefined ? { customName: assistantCustomName } : {}),
+      ...(assistantStatusIndicatorSkin !== undefined ? { statusIndicatorSkin: assistantStatusIndicatorSkin } : {}),
     },
   };
 }
@@ -2169,6 +2287,27 @@ export const mockAssistant = {
       confirm: assistantConfirm,
       ...(hasPlugins ? { plugins: { ...assistantPlugins } } : {}),
       ...(assistantWebhooks?.length ? { webhooks: assistantWebhooks.map((w) => ({ ...w })) } : {}),
+      ...(assistantAvatarId !== undefined ? { avatarId: assistantAvatarId } : {}),
+      ...(assistantCustomName !== undefined ? { customName: assistantCustomName } : {}),
+      ...(assistantStatusIndicatorSkin !== undefined ? { statusIndicatorSkin: assistantStatusIndicatorSkin } : {}),
+    };
+  },
+  setAppearanceSettings(patch: {
+    avatarId?: string;
+    customName?: string;
+    statusIndicatorSkin?: StatusIndicatorSkin;
+  }): AssistantSettings {
+    if (patch.avatarId !== undefined) assistantAvatarId = patch.avatarId;
+    if (patch.customName !== undefined) assistantCustomName = patch.customName;
+    if (patch.statusIndicatorSkin !== undefined) assistantStatusIndicatorSkin = patch.statusIndicatorSkin;
+    const hasPlugins = Object.keys(assistantPlugins ?? {}).length > 0;
+    return {
+      confirm: assistantConfirm,
+      ...(hasPlugins ? { plugins: { ...assistantPlugins } } : {}),
+      ...(assistantWebhooks?.length ? { webhooks: assistantWebhooks.map((w) => ({ ...w })) } : {}),
+      ...(assistantAvatarId !== undefined ? { avatarId: assistantAvatarId } : {}),
+      ...(assistantCustomName !== undefined ? { customName: assistantCustomName } : {}),
+      ...(assistantStatusIndicatorSkin !== undefined ? { statusIndicatorSkin: assistantStatusIndicatorSkin } : {}),
     };
   },
 };

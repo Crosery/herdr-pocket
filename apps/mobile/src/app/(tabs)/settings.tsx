@@ -19,7 +19,7 @@ import { classifyMobileServerMode } from "../../lib/mobileUiHelpers";
 import { getActiveMobileThemePack, getAvailableMobileThemes, useExtensions } from "../../lib/extensions";
 import { signOut } from "../../lib/session";
 import { isMockServer } from "../../lib/mock";
-import { loadAssistant, setAssistantConfirm, useAssistant } from "../../lib/assistant";
+import { loadAssistant, pushGlobalAppearanceSettings, setAssistantConfirm, useAssistant } from "../../lib/assistant";
 import { useAssistantConfig, useConfigWatch, VOICE_LABEL } from "../../lib/assistantConfig";
 import { formatMemorySettingsLine } from "../../lib/memoryMeshHelpers";
 import { alertsInBackground, alertsSupported, askNotificationPermission, refreshAlertState, useAlerts } from "../../lib/alerts";
@@ -524,7 +524,13 @@ function StatusIndicatorSkinPickerRow() {
         right={<StatusIndicatorSkinPreviewStrip skin={activeSkin} compact size={15} />}
         onPress={() => setOpen(true)}
       />
-      <StatusIndicatorSkinPickerSheet visible={open} onDismiss={() => setOpen(false)} />
+      <StatusIndicatorSkinPickerSheet
+        visible={open}
+        onDismiss={() => setOpen(false)}
+        onSelectSkin={(next) => {
+          void pushGlobalAppearanceSettings({ statusIndicatorSkin: next });
+        }}
+      />
     </>
   );
 }
