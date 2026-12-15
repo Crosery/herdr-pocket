@@ -14,6 +14,7 @@ import { Card, HarnessAvatar, StatusPill } from "./ui";
 import { StatusIndicatorGlyph } from "./StatusIndicatorGlyph";
 import { useLive, type LinkStatus } from "../lib/store";
 import { signOut } from "../lib/session";
+import { prefetchMobileSessionEvents } from "../lib/mobileSessionEventsCache";
 
 export function openAgent(key: string) {
   Keyboard.dismiss();
@@ -128,6 +129,13 @@ export const AgentRow = memo(function AgentRow({ agent, offline, deviceName, pla
   return (
     <Pressable
       accessibilityRole="button"
+      onPressIn={
+        !offline && !agent.isShell
+          ? () => {
+              void prefetchMobileSessionEvents(agent.deviceId, agent.key, agent.sessionKey);
+            }
+          : undefined
+      }
       onPress={() => openAgent(agent.key)}
       onLongPress={onLongPress ? () => onLongPress(agent) : undefined}
       accessibilityLabel={`${title}，${harnessLook(agent.harness, agent.isShell).label}，${offline ? "电脑离线" : agentStatusLabel(agent)}${onLongPress ? "，长按有更多操作" : ""}`}

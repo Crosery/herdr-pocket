@@ -3425,12 +3425,34 @@ export interface AssistantWebhookTool {
   secretHeader?: string;
 }
 
+export const MAX_SYNCED_AVATAR_ID_LEN = 64;
+export const MAX_SYNCED_ASSISTANT_CUSTOM_NAME_LEN = 20;
+const SYNCED_AVATAR_ID_RE = /^[a-z0-9][a-z0-9_-]{0,63}$/i;
+
+export function normalizeSyncedAvatarId(raw: unknown): string | undefined {
+  if (typeof raw !== "string") return undefined;
+  const trimmed = raw.trim();
+  if (!trimmed || trimmed.length > MAX_SYNCED_AVATAR_ID_LEN || !SYNCED_AVATAR_ID_RE.test(trimmed)) return undefined;
+  return trimmed;
+}
+
+export function normalizeSyncedAssistantCustomName(raw: unknown): string | undefined {
+  if (typeof raw !== "string") return undefined;
+  return raw.trim().slice(0, MAX_SYNCED_ASSISTANT_CUSTOM_NAME_LEN);
+}
+
 export interface AssistantSettings {
   confirm: AssistantConfirm;
   /** Xiaoyang tool-pack plugin states (`herdr`/`uniflo` default true; others default false). */
   plugins?: Partial<Record<AssistantPluginId, boolean>>;
   /** User-configured HTTP POST webhook tools active when `plugins.webhooks` is enabled. */
   webhooks?: AssistantWebhookTool[];
+  /** Globally synced assistant companion/avatar ID across Desktop, Mobile, and HarmonyOS. */
+  avatarId?: string;
+  /** Globally synced assistant custom nickname (empty string falls back to default name). */
+  customName?: string;
+  /** Globally synced status indicator skin across Desktop, Mobile, and HarmonyOS. */
+  statusIndicatorSkin?: StatusIndicatorSkin;
 }
 
 // ---- Assistant configuration: models, keys, voice and prompts, edited from any phone ----
@@ -4302,7 +4324,9 @@ export type ServerFrame =
   /** The assistant's configuration or a prompt changed (from some phone): refetch what is on screen. */
   | { type: "assistant_config"; rev: number; by?: string; what: "config" | "prompts" }
   /** Cloud associative memory mesh changed (new memory, edit, link, or delete): viewers refetch memory view. */
-  | { type: "assistant_memories"; revision: number; by?: string };
+  | { type: "assistant_memories"; revision: number; by?: string }
+  /** Globally synced assistant settings (avatar, custom name, status indicator skin, confirm/plugins) pushed immediately to all viewers. */
+  | { type: "assistant_settings"; settings: AssistantSettings; by?: string };
 
 /**
  * GET /v1/notify?token=...&since=<ms> (WebSocket, viewers only): a light push

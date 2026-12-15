@@ -11,10 +11,12 @@ import { StatusIndicatorGlyph } from "./StatusIndicatorGlyph";
 import { EmptyState, HarnessAvatar, IconTile, PageBackground, PocketToast } from "./ui";
 import { PocketActionSheet, PocketButton, PocketSearch, PocketSheet, type SheetAction } from "./pocket";
 import { CreateAgentSheet, type CreateTarget } from "./CreateAgentSheet";
+import { MobileSmartSearchResults, useMobileSmartSearch } from "./MobileSmartSearchResults";
 import { allAgents, useLive, useSettings } from "../lib/store";
 import { buildAlmaSpacePills } from "../lib/almaMobile";
 import { agentSpace, agentTitle, canUseMobileChatUi, relTime } from "../lib/format";
 import { computeV3TabBarMetrics, horizontalPad } from "../lib/layoutMetrics";
+import { prefetchMobileSessionEvents } from "../lib/mobileSessionEventsCache";
 import { resolveMobileAgentStatusKey, resolveMobileAgentStatusStyle } from "../lib/mobileUiHelpers";
 import { pingNow } from "../lib/relay";
 import { usePalette } from "../theme/theme";
@@ -112,6 +114,23 @@ export function AgentsHubV3() {
   }, [inScope, isOnline]);
 
   const q = query.trim().toLowerCase();
+  const searchScopeAgents = useMemo(
+    () =>
+      !statusFilter
+        ? inScope
+        : inScope.filter((a) => isOnline(a) && effectiveAgentStatus(a) === statusFilter),
+    [inScope, isOnline, statusFilter],
+  );
+  const smartSearch = useMobileSmartSearch({
+    query,
+    agents: searchScopeAgents,
+    devices,
+    hosts,
+    hostFilter,
+    activeSpace,
+    statusFilter,
+    isOnline,
+  });
   const visibleAgents = useMemo(() => {
     return inScope
       .filter((a) => {
@@ -213,6 +232,13 @@ export function AgentsHubV3() {
     return (
       <Pressable
         key={agent.key}
+        onPressIn={
+          online && !agent.isShell
+            ? () => {
+                void prefetchMobileSessionEvents(agent.deviceId, agent.key, agent.sessionKey);
+              }
+            : undefined
+        }
         onPress={() => {
           Keyboard.dismiss();
           router.push({ pathname: "/agent/[key]", params: { key: agent.key, tab: agent.isShell ? "terminal" : "chat" } });
@@ -461,7 +487,7 @@ export function AgentsHubV3() {
         >
           <PocketSearch
             autoFocus
-            placeholder="搜索 Agent 或空间..."
+            placeholder="搜索空间、标题或消息内容..."
             value={query}
             onChangeText={setQuery}
             style={{ flex: 1, minHeight: 40 }}
@@ -498,8 +524,38 @@ export function AgentsHubV3() {
           paddingBottom: v3TabBar.scrollBottomPadding,
           gap: space.md,
         }}
-        renderItem={() => (
-          <View style={{ gap: space.md }}>
+        renderItem={() =>
+          q ? (
+            <MobileSmartSearchResults
+              scrollable={false}
+              results={smartSearch.results}
+              deepLoading={smartSearch.deepLoading}
+              deepError={smartSearch.deepError}
+              agentByKey={smartSearch.agentByKey}
+              agentBySessionKey={smartSearch.agentBySessionKey}
+              multiHost={!hostFilter && hosts.length > 1}
+              onSelectSpace={(spaceName, deviceId) => {
+                Keyboard.dismiss();
+                if (hostFilter && hostFilter !== deviceId) setSettings({ hostFilter: deviceId });
+                setSpaceFilter(spaceName);
+                setQuery("");
+                setSearching(false);
+              }}
+              onOpenAgent={(agent) => {
+                Keyboard.dismiss();
+                router.push({ pathname: "/agent/[key]", params: { key: agent.key, tab: agent.isShell ? "terminal" : "chat" } });
+              }}
+              onOpenMessageAgent={(agent) => {
+                Keyboard.dismiss();
+                router.push({ pathname: "/agent/[key]", params: { key: agent.key, tab: "chat" } });
+              }}
+              onArchivedHit={(hit) => {
+                Keyboard.dismiss();
+                setToast(`历史会话「${hit.title || hit.sessionKey}」当前未在运行中`);
+              }}
+            />
+          ) : (
+            <View style={{ gap: space.md }}>
             {/* Compact monochrome status filter strip + view toggle (no clunky horizontal space swipe bar) */}
             <View style={{ flexDirection: "row", alignItems: "center", justifyContent: "space-between", gap: 6, minWidth: 0 }}>
               <View style={{ flex: 1, minWidth: 0, flexDirection: "row", flexWrap: "wrap", alignItems: "center", gap: 6 }}>
@@ -676,7 +732,8 @@ export function AgentsHubV3() {
               </View>
             )}
           </View>
-        )}
+          )
+        }
       />
 
       {/* Grounded Host Switcher Modal (swipe-down PocketSheet) */}

@@ -1,6 +1,7 @@
 import { memo, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   AccessibilityInfo,
+  ActivityIndicator,
   Animated as RNAnimated,
   AppState,
   Easing,
@@ -14,13 +15,15 @@ import {
   TextInput,
   useWindowDimensions,
   View,
+  type NativeScrollEvent,
+  type NativeSyntheticEvent,
 } from "react-native";
 import { Text } from "react-native-paper";
 import { useSafeAreaInsets } from "react-native-safe-area-context";
 import { MaterialCommunityIcons } from "@expo/vector-icons";
 import * as Clipboard from "expo-clipboard";
 import * as Haptics from "expo-haptics";
-import Animated, { FadeInDown } from "react-native-reanimated";
+import Animated, { FadeIn } from "react-native-reanimated";
 import type { Agent, AssistantAction, AssistantItem, Device } from "@herdr-pocket/protocol";
 import { Card, HarnessAvatar, IconTile, PageBackground, PocketToast, SendPill } from "../../components/ui";
 import { CuteIcon } from "../../components/icons";
@@ -38,6 +41,8 @@ import { router, useFocusEffect, useIsFocused, type Href } from "expo-router";
 import {
   clearAssistant,
   decideAction,
+  getAssistantItemRenderKey,
+  hydrateWarmAssistantSnapshot,
   loadAssistant,
   sendToAssistant,
   setAssistantWatching,
@@ -66,16 +71,46 @@ import {
 import { dismissCallMessage, startCall, useVoice } from "../../lib/voice";
 import { allAgents, findAgent, useLive, useSettings } from "../../lib/store";
 import { agentSpace, agentTitle, relTime } from "../../lib/format";
-import { fixCjkEmphasis } from "../../lib/markdown";
 import { computeComposerBarMetrics, computeV3TabBarMetrics, horizontalPad } from "../../lib/layoutMetrics";
 import { isMockServer } from "../../lib/mock";
 import { pingNow } from "../../lib/relay";
+import {
+  createLiveArrivalTracker,
+  splitStableMarkdownPrefix,
+  updateLiveArrivalTracker,
+  useSmoothStreamText,
+  type LiveArrivalItem,
+} from "../../lib/smoothStream";
 import { bumpKeyboardShowSeq, useKeyboardState } from "../../lib/useKeyboardState";
 import { usePalette } from "../../theme/theme";
-import { agentStatusLabel, effectiveAgentStatus, fonts, radius, space } from "../../theme/tokens";
+import { agentStatusLabel, effectiveAgentStatus, fonts, radius, space, type Palette } from "../../theme/tokens";
 
 const TITLE = "助理";
 const SUGGESTIONS = ["谁在等我？", "大家都在忙什么？", "最近谁跑完了，结果怎么样？", "帮我把明天上午 10 点的发版加到日历"];
+const ASSISTANT_AT_BOTTOM_OFFSET_PX = 32;
+const ASSISTANT_THINKING_FADE_MS = 140;
+const ASSISTANT_FLATLIST_INITIAL_RENDER = 12;
+const ASSISTANT_FLATLIST_BATCH_SIZE = 8;
+const ASSISTANT_FLATLIST_WINDOW_SIZE = 7;
+const ASSISTANT_MAINTAIN_VISIBLE_POS = { minIndexForVisible: 0 };
+
+/** Shared WeakMap cache so every assistant `Bubble` hits `md.tsx`'s compiled style/renderer cache 100%. */
+const assistantMdStyleCache = new WeakMap<Palette, Map<number, ReturnType<typeof mdStyles>>>();
+
+const AssistantRowGap = memo(function AssistantRowGap() {
+  return <View style={{ height: space.md }} />;
+});
+
+/** Memoized completed-block Markdown leaf so active streaming never re-parses finished paragraphs. */
+const StableAssistantMdBlock = memo(function StableAssistantMdBlock({
+  text,
+  styles,
+}: {
+  text: string;
+  styles: ReturnType<typeof mdStyles>;
+}) {
+  return <Md style={styles}>{text}</Md>;
+});
 
 function clock(ts: number): string {
   const d = new Date(ts);
@@ -132,9 +167,10 @@ export default function AssistantScreen() {
   const [showReminders, setShowReminders] = useState(false);
   const [pickerOpen, setPickerOpen] = useState(false);
   const [refreshing, setRefreshing] = useState(false);
-  const [scrolling, setScrolling] = useState(false);
   const [now, setNow] = useState(() => Date.now());
+  const focused = useIsFocused();
   const list = useRef<FlatList<AssistantItem>>(null);
+  const atBottomRef = useRef(true);
   const { keyboardOpen: screenKeyboardOpen } = useKeyboardState();
   const prevScreenKbOpen = useRef(screenKeyboardOpen);
 
@@ -159,6 +195,13 @@ export default function AssistantScreen() {
   // During a call the chat stays reachable: the call folds into a bar above the composer.
   const [callOpen, setCallOpen] = useState(true);
   const foldCall = useCallback(() => setCallOpen(false), []);
+
+  // Hydrate cached warm snapshot on cold launch before WebSocket finishes handshaking.
+  useEffect(() => {
+    if (server && !isMockServer(server)) {
+      void hydrateWarmAssistantSnapshot();
+    }
+  }, [server]);
 
   // Load when the connection or server changes.
   const loadedFor = useRef<string | null>(null);
@@ -194,9 +237,11 @@ export default function AssistantScreen() {
     try {
       // Clear draft immediately when it still matches the submitted text; on error restore ONLY if user hasn't typed a new draft.
       useAssistantDraft.getState().applySendResult(raw, true);
-      list.current?.scrollToOffset({ offset: 0, animated: true });
+      if (!atBottomRef.current) {
+        list.current?.scrollToOffset({ offset: 0, animated: false });
+        atBottomRef.current = true;
+      }
       await sendToAssistant(t);
-      list.current?.scrollToOffset({ offset: 0, animated: true });
       return true;
     } catch (e) {
       // Restore draft ONLY if the user has not already started typing a newer draft while the failed send was in flight.
@@ -292,7 +337,6 @@ export default function AssistantScreen() {
             lastConversationRole={convoSlice.lastConversationRole}
             lastConversationText={convoSlice.lastConversationText}
             lastNoticeText={convoSlice.lastNoticeText}
-            scrolling={scrolling}
             statusHint={statusHint}
             onPress={() => setPickerOpen(true)}
           />
@@ -423,9 +467,11 @@ export default function AssistantScreen() {
           <Text style={{ color: p.error, fontSize: 13.5 }}>{error}</Text>
         </Card>
       ) : !online ? (
-        <Card flat style={{ marginLeft: padLeft, marginRight: padRight, marginTop: space.sm, paddingHorizontal: space.md, paddingVertical: space.sm, backgroundColor: p.surface2, borderWidth: StyleSheet.hairlineWidth, borderColor: p.divider }}>
-          <Text style={{ color: p.muted, fontSize: 12.5, textAlign: "center" }}>等待重连中…</Text>
-        </Card>
+        link === "offline" || link === "unauthorized" || loaded ? (
+          <Card flat style={{ marginLeft: padLeft, marginRight: padRight, marginTop: space.sm, paddingHorizontal: space.md, paddingVertical: space.sm, backgroundColor: p.surface2, borderWidth: StyleSheet.hairlineWidth, borderColor: p.divider }}>
+            <Text style={{ color: p.muted, fontSize: 12.5, textAlign: "center" }}>等待重连中…</Text>
+          </Card>
+        ) : null
       ) : loaded && !ready && !isMockServer(server) ? (
         <Card flat style={{ marginLeft: padLeft, marginRight: padRight, marginTop: space.sm, padding: space.md, backgroundColor: p.surface2, borderWidth: 1, borderColor: p.divider }}>
           <Text style={{ color: p.ink, fontSize: 13.5 }}>服务器上还没配置助理用的模型，配好后就能聊了。</Text>
@@ -459,36 +505,38 @@ export default function AssistantScreen() {
           onOpenRemindersSheet={() => setShowReminders(true)}
           onError={setToast}
         />
-      ) : (
-        <PocketKeyboardAvoidingView style={{ flex: 1 }}>
-          <AssistantChatBody
-            listRef={list}
-            items={items}
-            loaded={loaded}
-            busy={busy}
-            busyLabel={busyLabel}
-            voice={voice || isMockServer(server)}
-            companionName={assistantName}
-            mood={currentMood}
-            padLeft={padLeft}
-            padRight={padRight}
-            onPickSuggestion={(s) => void send(s)}
-            onOpenPicker={() => setPickerOpen(true)}
-            onError={setToast}
-            onScrollActiveChange={setScrolling}
-          />
+      ) : null}
 
-          {inCall && !callOpen ? <CallBar name={assistantName} onExpand={() => setCallOpen(true)} /> : null}
-          <AssistantComposerSlot
-            companionName={assistantName}
-            onSend={send}
-            onCall={() => void call_()}
-            sending={sending}
-            voice={voice || isMockServer(server)}
-            inCall={inCall}
-          />
-        </PocketKeyboardAvoidingView>
-      )}
+      <PocketKeyboardAvoidingView style={{ flex: 1, display: segment === "chat" ? "flex" : "none" }}>
+        <AssistantChatBody
+          listRef={list}
+          atBottomRef={atBottomRef}
+          scopeKey={server ?? "default"}
+          chatVisible={segment === "chat" && focused}
+          items={items}
+          loaded={loaded}
+          busy={busy}
+          busyLabel={busyLabel}
+          voice={voice || isMockServer(server)}
+          companionName={assistantName}
+          mood={currentMood}
+          padLeft={padLeft}
+          padRight={padRight}
+          onPickSuggestion={(s) => void send(s)}
+          onOpenPicker={() => setPickerOpen(true)}
+          onError={setToast}
+        />
+
+        {inCall && !callOpen ? <CallBar name={assistantName} onExpand={() => setCallOpen(true)} /> : null}
+        <AssistantComposerSlot
+          companionName={assistantName}
+          onSend={send}
+          onCall={() => void call_()}
+          sending={sending}
+          voice={voice || isMockServer(server)}
+          inCall={inCall}
+        />
+      </PocketKeyboardAvoidingView>
 
       {inCall && callOpen ? <CallScreen name={assistantName} onMinimize={foldCall} /> : null}
 
@@ -544,7 +592,6 @@ const AssistantHeaderCompanion = memo(function AssistantHeaderCompanion({
   lastConversationRole,
   lastConversationText,
   lastNoticeText,
-  scrolling,
   statusHint,
   onPress,
 }: {
@@ -556,7 +603,6 @@ const AssistantHeaderCompanion = memo(function AssistantHeaderCompanion({
   lastConversationRole: "user" | "assistant" | null;
   lastConversationText: string | null;
   lastNoticeText: string | null;
-  scrolling: boolean;
   statusHint: string | null;
   onPress: () => void;
 }) {
@@ -600,7 +646,6 @@ const AssistantHeaderCompanion = memo(function AssistantHeaderCompanion({
         mood={mood}
         busy={busy}
         isTyping={isTyping}
-        isScrolling={scrolling}
         pauseWhenIdle={false}
         size={46}
       />
@@ -611,6 +656,9 @@ const AssistantHeaderCompanion = memo(function AssistantHeaderCompanion({
 /** Memoized chat FlatList so composer keystrokes or unrelated agent heartbeats NEVER re-render message rows. */
 const AssistantChatBody = memo(function AssistantChatBody({
   listRef,
+  atBottomRef,
+  scopeKey,
+  chatVisible,
   items,
   loaded,
   busy,
@@ -623,9 +671,11 @@ const AssistantChatBody = memo(function AssistantChatBody({
   onPickSuggestion,
   onOpenPicker,
   onError,
-  onScrollActiveChange,
 }: {
   listRef: React.RefObject<FlatList<AssistantItem> | null>;
+  atBottomRef: React.MutableRefObject<boolean>;
+  scopeKey: string;
+  chatVisible: boolean;
   items: readonly AssistantItem[];
   loaded: boolean;
   busy: boolean;
@@ -638,30 +688,73 @@ const AssistantChatBody = memo(function AssistantChatBody({
   onPickSuggestion: (s: string) => void;
   onOpenPicker: () => void;
   onError: (msg: string) => void;
-  onScrollActiveChange: (scrolling: boolean) => void;
 }) {
+  const p = usePalette();
+  const [arrivalTracker] = useState(() => createLiveArrivalTracker(scopeKey));
+  const freshLiveIds = useMemo(() => {
+    const trackerItems: LiveArrivalItem[] = items.map((it) => ({
+      id: it.id,
+      streamable: it.role === "assistant" && !it.error && !it.action && it.via !== "voice",
+      ts: it.ts,
+    }));
+    const set = updateLiveArrivalTracker(arrivalTracker, {
+      scopeKey,
+      items: trackerItems,
+      isWorking: busy,
+      emptyReady: loaded,
+      isVisible: chatVisible,
+    });
+    return set.size > 0 ? new Set(set) : null;
+  }, [arrivalTracker, busy, chatVisible, items, loaded, scopeKey]);
+
+  const streamingTailId = useMemo(() => {
+    if (!busy || items.length === 0) return null;
+    const tail = items[items.length - 1]!;
+    return tail.role === "assistant" && !tail.error && !tail.action && tail.via !== "voice" ? tail.id : null;
+  }, [busy, items]);
+
   const data = useMemo(() => [...items].reverse(), [items]);
   const contentStyle = useMemo(
     () => ({
       paddingLeft: padLeft,
       paddingRight: padRight,
       paddingVertical: space.md,
-      gap: space.md,
       flexGrow: 1,
     }),
     [padLeft, padRight],
   );
   const renderItem = useCallback(
-    ({ item }: { item: AssistantItem }) => <Bubble item={item} onError={onError} />,
-    [onError],
+    ({ item }: { item: AssistantItem }) => (
+      <Bubble
+        item={item}
+        streaming={Boolean(streamingTailId && item.id === streamingTailId)}
+        freshLive={Boolean(freshLiveIds?.has(item.id))}
+        streamKey={`${scopeKey}:${getAssistantItemRenderKey(item)}`}
+        onError={onError}
+      />
+    ),
+    [freshLiveIds, onError, scopeKey, streamingTailId],
   );
-  const keyExtractor = useCallback((it: AssistantItem) => it.id, []);
+  const keyExtractor = useCallback((it: AssistantItem) => getAssistantItemRenderKey(it), []);
   const headerNode = useMemo(
     () => (busy ? <Thinking label={busyLabel} name={companionName} /> : undefined),
     [busy, busyLabel, companionName],
   );
-  const onScrollBegin = useCallback(() => onScrollActiveChange(true), [onScrollActiveChange]);
-  const onScrollEnd = useCallback(() => onScrollActiveChange(false), [onScrollActiveChange]);
+  const handleScroll = useCallback(
+    (e: NativeSyntheticEvent<NativeScrollEvent>) => {
+      atBottomRef.current = e.nativeEvent.contentOffset.y < ASSISTANT_AT_BOTTOM_OFFSET_PX;
+    },
+    [atBottomRef],
+  );
+
+  if (!loaded && !data.length && !busy) {
+    return (
+      <View style={{ flex: 1, alignItems: "center", justifyContent: "center", gap: space.sm, paddingHorizontal: space.lg }}>
+        <ActivityIndicator size="small" color={p.muted} />
+        <Text style={{ color: p.muted, fontSize: 13 }}>正在加载对话…</Text>
+      </View>
+    );
+  }
 
   if (loaded && !data.length && !busy) {
     return <Welcome onPick={onPickSuggestion} onOpenPicker={onOpenPicker} voice={voice} name={companionName} mood={mood} />;
@@ -673,14 +766,18 @@ const AssistantChatBody = memo(function AssistantChatBody({
       data={data}
       inverted
       keyExtractor={keyExtractor}
+      ItemSeparatorComponent={AssistantRowGap}
+      maintainVisibleContentPosition={ASSISTANT_MAINTAIN_VISIBLE_POS}
+      initialNumToRender={ASSISTANT_FLATLIST_INITIAL_RENDER}
+      maxToRenderPerBatch={ASSISTANT_FLATLIST_BATCH_SIZE}
+      windowSize={ASSISTANT_FLATLIST_WINDOW_SIZE}
       keyboardDismissMode={Platform.OS === "ios" ? "interactive" : "on-drag"}
       keyboardShouldPersistTaps="handled"
       contentContainerStyle={contentStyle}
       renderItem={renderItem}
       ListHeaderComponent={headerNode}
-      onScrollBeginDrag={onScrollBegin}
-      onScrollEndDrag={onScrollEnd}
-      onMomentumScrollEnd={onScrollEnd}
+      onScroll={handleScroll}
+      scrollEventThrottle={16}
       removeClippedSubviews={false}
     />
   );
@@ -1489,7 +1586,7 @@ const MobileAssistantThinkingOrb = memo(function MobileAssistantThinkingOrb({
 
   return (
     <Animated.View
-      entering={FadeInDown.springify().damping(20).stiffness(240)}
+      entering={FadeIn.duration(ASSISTANT_THINKING_FADE_MS)}
       accessibilityLiveRegion="polite"
       accessibilityLabel={`${name}${phrase}`}
       style={{
@@ -1589,12 +1686,31 @@ const AssistantExecChain = memo(function AssistantExecChain({ steps }: { steps: 
   );
 });
 
-const Bubble = memo(function Bubble({ item, onError }: { item: AssistantItem; onError: (m: string) => void }) {
+const Bubble = memo(function Bubble({
+  item,
+  streaming = false,
+  freshLive = false,
+  streamKey,
+  onError,
+}: {
+  item: AssistantItem;
+  streaming?: boolean;
+  freshLive?: boolean;
+  streamKey?: string;
+  onError: (m: string) => void;
+}) {
   const p = usePalette();
   const scale = useSettings((s) => s.textScale);
   const styles = useMemo(() => {
+    let byScale = assistantMdStyleCache.get(p);
+    if (!byScale) {
+      byScale = new Map();
+      assistantMdStyleCache.set(p, byScale);
+    }
+    const cached = byScale.get(scale);
+    if (cached) return cached;
     const base = mdStyles(p, scale);
-    return {
+    const next = {
       ...base,
       link: {
         color: p.accentText,
@@ -1602,7 +1718,22 @@ const Bubble = memo(function Bubble({ item, onError }: { item: AssistantItem; on
         fontFamily: fonts.bodySemi,
       },
     };
+    byScale.set(scale, next);
+    return next;
   }, [p, scale]);
+  const canSmoothStream = item.role === "assistant" && !item.error && !item.action && item.via !== "voice";
+  const rawMarkdown = item.text || "…";
+  const { displayedText, isAnimating } = useSmoothStreamText(rawMarkdown, streaming && canSmoothStream, {
+    animateFromStart: freshLive && canSmoothStream,
+    allowDrainAfterStop: canSmoothStream,
+    instant: !canSmoothStream,
+    streamKey,
+  });
+  const activeStream = canSmoothStream && (streaming || isAnimating);
+  const mdSplit = useMemo(
+    () => (activeStream ? splitStableMarkdownPrefix(displayedText) : null),
+    [activeStream, displayedText],
+  );
   const [copied, setCopied] = useState(false);
   const copyTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 
@@ -1627,8 +1758,7 @@ const Bubble = memo(function Bubble({ item, onError }: { item: AssistantItem; on
 
   if (item.role === "user") {
     return (
-      <Animated.View
-        entering={FadeInDown.duration(180)}
+      <View
         style={{ alignSelf: "flex-end", maxWidth: "85%", gap: 3, alignItems: "flex-end" }}
       >
         <View
@@ -1645,13 +1775,12 @@ const Bubble = memo(function Bubble({ item, onError }: { item: AssistantItem; on
           <Text style={{ color: p.ink, fontSize: 15.5 * scale, lineHeight: 22 * scale }}>{item.text}</Text>
         </View>
         <Meta item={item} />
-      </Animated.View>
+      </View>
     );
   }
 
   return (
-    <Animated.View
-      entering={FadeInDown.duration(180)}
+    <View
       style={{ alignSelf: "stretch", alignItems: "flex-start", gap: 5 }}
     >
       {item.steps?.length ? <AssistantExecChain steps={item.steps} /> : null}
@@ -1673,8 +1802,13 @@ const Bubble = memo(function Bubble({ item, onError }: { item: AssistantItem; on
         <View style={{ alignSelf: "stretch", paddingHorizontal: 2, paddingVertical: space.xxs }}>
           {item.via === "voice" ? (
             <Text style={{ color: p.ink, fontSize: 15.5 * scale, lineHeight: 23 * scale }}>{item.text}</Text>
+          ) : mdSplit && mdSplit.stable ? (
+            <>
+              <StableAssistantMdBlock text={mdSplit.stable} styles={styles} />
+              {mdSplit.tail ? <Md style={styles}>{mdSplit.tail}</Md> : null}
+            </>
           ) : (
-            <Md style={styles}>{fixCjkEmphasis(item.text || "…")}</Md>
+            <Md style={styles}>{displayedText}</Md>
           )}
         </View>
       )}
@@ -1693,7 +1827,7 @@ const Bubble = memo(function Bubble({ item, onError }: { item: AssistantItem; on
           </Pressable>
         ) : null}
       </View>
-    </Animated.View>
+    </View>
   );
 });
 

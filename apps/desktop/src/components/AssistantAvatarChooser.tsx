@@ -514,13 +514,13 @@ export const AssistantAvatarChooser = memo(function AssistantAvatarChooser({
                 }
               }}
               onBlur={() => {
-                const saved = setAssistantCustomName(nameDraft);
+                const saved = setAssistantCustomName(nameDraft, { immediate: true });
                 setNameDraft(saved);
               }}
               onKeyDown={(e) => {
                 if (e.key === "Enter") {
                   e.preventDefault();
-                  const saved = setAssistantCustomName(nameDraft);
+                  const saved = setAssistantCustomName(nameDraft, { immediate: true });
                   setNameDraft(saved);
                   e.currentTarget.blur();
                 }

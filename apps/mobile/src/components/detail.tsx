@@ -1,5 +1,19 @@
 import { memo, useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore, type ComponentRef } from "react";
-import { Animated, Dimensions, Image, Modal, PanResponder, Platform, Pressable, ScrollView, TextInput as RNTextInput, useWindowDimensions, View, type TextStyle } from "react-native";
+import * as ReactNative from "react-native";
+import {
+  Animated,
+  Dimensions,
+  Image,
+  Modal,
+  PanResponder,
+  Platform,
+  Pressable,
+  ScrollView,
+  TextInput as RNTextInput,
+  useWindowDimensions,
+  View,
+  type TextStyle,
+} from "react-native";
 import { Text } from "react-native-paper";
 import { useSafeAreaInsets } from "react-native-safe-area-context";
 import * as Clipboard from "expo-clipboard";
@@ -7,6 +21,10 @@ import * as Haptics from "expo-haptics";
 import { MaterialCommunityIcons } from "@expo/vector-icons";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { router } from "expo-router";
+import {
+  scheduleAfterMobileInteractions,
+  type MobileInteractionRunner,
+} from "../lib/mobileSessionEventsCache";
 import {
   DEFAULT_QUOTA_WARN_REMAINING_PCT,
   OMP_MODEL_ROLES,
@@ -143,6 +161,11 @@ import { bumpKeyboardShowSeq, useKeyboardState } from "../lib/useKeyboardState";
 import { TermKeyboard } from "./TermKeyboard";
 import { EmptyState, IconTile, PocketToast, SendPill } from "./ui";
 import { PocketActionSheet, PocketButton, PocketCheck, PocketChip, PocketDialog, PocketProgress, PocketSearch, PocketSheet, PocketSpinner, RowAction, type PocketIcon, type SheetAction } from "./pocket";
+
+function getDetailInteractionRunner(): MobileInteractionRunner | undefined {
+  return (ReactNative as { InteractionManager?: { runAfterInteractions?: MobileInteractionRunner } }).InteractionManager
+    ?.runAfterInteractions;
+}
 
 function mobileSlashGlyph(kind: SlashIconKind): keyof typeof MaterialCommunityIcons.glyphMap {
   switch (kind) {
@@ -2124,19 +2147,32 @@ export function Composer({
     let alive = true;
     const reqAgentKey = agent.key;
     const seq = modelSwitchSeqRef.current;
-    void loadModelsRef.current().then((res) => {
-      if (alive && modelSwitchSeqRef.current === seq) commitFetchedModelDataRef.current(res, reqAgentKey);
+    // Defer non-critical model list RPC until after navigation & initial chat first-paint settle.
+    const cancelDeferred = scheduleAfterMobileInteractions(getDetailInteractionRunner(), () => {
+      if (!alive) return;
+      void loadModelsRef.current().then((res) => {
+        if (alive && modelSwitchSeqRef.current === seq) commitFetchedModelDataRef.current(res, reqAgentKey);
+      });
     });
     return () => {
       alive = false;
+      cancelDeferred();
     };
   }, [online, agent.deviceId, agent.key, agent.harness, agent.model, agent.thinkingLevel, agent.sessionKey, agent.programPid, agent.isShell, agent.source, effectiveHasReasoning, pendingSwitch?.applying, pendingSwitch?.failure]);
   const coral = statusColors("blocked", p).fg;
   const slashQuery = mode === "chat" && !agent.isShell ? extractSlashQuery(text) : null;
+  const [commandsDeferredReady, setCommandsDeferredReady] = useState(false);
+  useEffect(() => {
+    setCommandsDeferredReady(false);
+    if (!online || agent.isShell || mode !== "chat") return;
+    return scheduleAfterMobileInteractions(getDetailInteractionRunner(), () => {
+      setCommandsDeferredReady(true);
+    });
+  }, [online, agent.key, agent.programPid, agent.sessionKey, agent.isShell, mode]);
   const cmdQ = useQuery({
     queryKey: ["agent.commands", agent.key, agent.programPid, agent.sessionKey],
     queryFn: () => call(agent.deviceId, "agent.commands", { agent: agent.key }),
-    enabled: online && !agent.isShell && mode === "chat",
+    enabled: online && !agent.isShell && mode === "chat" && (commandsDeferredReady || slashQuery !== null),
     staleTime: 30_000,
     retry: false,
   });
@@ -2234,8 +2270,12 @@ export function Composer({
   useEffect(() => {
     clearUsageTimers();
     if (!online || agent.isShell) return;
-    fetchLiteUsageRef.current({ allowColdRetry: true });
+    // Defer background lite quota probe until after screen transition & chat first-paint settle.
+    const cancelDeferred = scheduleAfterMobileInteractions(getDetailInteractionRunner(), () => {
+      fetchLiteUsageRef.current({ allowColdRetry: true });
+    });
     return () => {
+      cancelDeferred();
       clearUsageTimers();
     };
   }, [online, agent.deviceId, agent.key, agent.sessionKey, agent.isShell, clearUsageTimers]);

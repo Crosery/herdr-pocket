@@ -4,13 +4,17 @@ import {
   matchesSwitchTarget,
   FILES_LIMITS,
   OPENAI_REALTIME_VOICES,
+  STATUS_INDICATOR_SKINS,
   clampThinkingLevel,
   demoCodexModels,
   extractModelExplicitEffort,
   findModelOptionForModel,
   getRewindCapabilityInfo,
   inferModelThinkingLevels,
+  normalizeStatusIndicatorSkin,
   normalizeSwitchHarness,
+  normalizeSyncedAssistantCustomName,
+  normalizeSyncedAvatarId,
   parseConvPos,
   resolveThinkingLevelsForModel,
   stripModelEffortSuffix,
@@ -4003,6 +4007,9 @@ export const mockApi = {
       confirm: cur.confirm,
       ...(cur.plugins ? { plugins: { ...cur.plugins } } : {}),
       ...(cur.webhooks ? { webhooks: cur.webhooks.map((w) => ({ ...w })) } : {}),
+      ...(cur.avatarId !== undefined ? { avatarId: cur.avatarId } : {}),
+      ...(cur.customName !== undefined ? { customName: cur.customName } : {}),
+      ...(cur.statusIndicatorSkin !== undefined ? { statusIndicatorSkin: cur.statusIndicatorSkin } : {}),
     };
   },
   saveAssistantSettings(patch: Partial<AssistantSettings>): AssistantSettings {
@@ -4019,12 +4026,28 @@ export const mockApi = {
         if (nextPlugins[k]) cleanPlugins[k] = true;
       }
     }
+    const nextAvatarId =
+      patch.avatarId !== undefined
+        ? (normalizeSyncedAvatarId(patch.avatarId) ?? cur.avatarId)
+        : cur.avatarId;
+    const nextCustomName =
+      patch.customName !== undefined
+        ? normalizeSyncedAssistantCustomName(patch.customName)
+        : cur.customName;
+    const nextStatusSkin =
+      patch.statusIndicatorSkin !== undefined &&
+      (STATUS_INDICATOR_SKINS as readonly string[]).includes(patch.statusIndicatorSkin)
+        ? normalizeStatusIndicatorSkin(patch.statusIndicatorSkin)
+        : cur.statusIndicatorSkin;
     demoAssistantState = {
       ...demoAssistantState,
       settings: {
         confirm: patch.confirm ?? cur.confirm,
         ...(Object.keys(cleanPlugins).length ? { plugins: cleanPlugins } : {}),
         ...(nextWebhooks?.length ? { webhooks: nextWebhooks } : {}),
+        ...(nextAvatarId !== undefined ? { avatarId: nextAvatarId } : {}),
+        ...(nextCustomName !== undefined ? { customName: nextCustomName } : {}),
+        ...(nextStatusSkin !== undefined ? { statusIndicatorSkin: nextStatusSkin } : {}),
       },
     };
     return mockApi.assistantSettings();

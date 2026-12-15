@@ -19,6 +19,7 @@ import {
   normalizeStatusIndicatorSkin,
   type StatusIndicatorSkin,
 } from "@herdr-pocket/protocol";
+import { pushGlobalAppearanceSettings } from "../lib/assistant";
 import { useSettings } from "../lib/store";
 import { usePalette } from "../theme/theme";
 import { fonts, radius, space } from "../theme/tokens";
@@ -680,9 +681,11 @@ export const StatusIndicatorSkinPreviewStrip = memo(function StatusIndicatorSkin
 export const StatusIndicatorSkinPickerSheet = memo(function StatusIndicatorSkinPickerSheet({
   visible,
   onDismiss,
+  onSelectSkin,
 }: {
   visible: boolean;
   onDismiss: () => void;
+  onSelectSkin?: (skin: StatusIndicatorSkin) => void;
 }) {
   const p = usePalette();
   const activeSkin = normalizeStatusIndicatorSkin(useSettings((s) => s.statusIndicatorSkin));
@@ -711,6 +714,11 @@ export const StatusIndicatorSkinPickerSheet = memo(function StatusIndicatorSkinP
               onPress={() => {
                 Haptics.selectionAsync().catch(() => undefined);
                 setSettings({ statusIndicatorSkin: skinId });
+                if (onSelectSkin) {
+                  onSelectSkin(skinId);
+                } else {
+                  void pushGlobalAppearanceSettings({ statusIndicatorSkin: skinId });
+                }
                 onDismiss();
               }}
               style={({ pressed }) => ({

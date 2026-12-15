@@ -1,29 +1,43 @@
-import type {
-  AssistantConfigChange,
-  AssistantConfigView,
-  AssistantItem,
-  AssistantMemoryCreateInput,
-  AssistantMemoryEdge,
-  AssistantMemoryEdgeInput,
-  AssistantMemoryListResponse,
-  AssistantMemoryMeshStats,
-  AssistantMemoryNode,
-  AssistantMemoryPatchInput,
-  AssistantMemorySearchHit,
-  AssistantMemorySearchResponse,
-  AssistantMemoryTier,
-  AssistantPluginId,
-  AssistantSettings,
-  AssistantState,
-  ModelTestResult,
-  PromptId,
-  PromptView,
-  ProviderPatch,
-  Reminder,
-  ServerFrame,
-  VoiceCatalogResponse,
+import {
+  STATUS_INDICATOR_SKINS,
+  normalizeStatusIndicatorSkin,
+  normalizeSyncedAssistantCustomName,
+  normalizeSyncedAvatarId,
+  type AssistantConfigChange,
+  type AssistantConfigView,
+  type AssistantItem,
+  type AssistantMemoryCreateInput,
+  type AssistantMemoryEdge,
+  type AssistantMemoryEdgeInput,
+  type AssistantMemoryListResponse,
+  type AssistantMemoryMeshStats,
+  type AssistantMemoryNode,
+  type AssistantMemoryPatchInput,
+  type AssistantMemorySearchHit,
+  type AssistantMemorySearchResponse,
+  type AssistantMemoryTier,
+  type AssistantPluginId,
+  type AssistantSettings,
+  type AssistantState,
+  type ModelTestResult,
+  type PromptId,
+  type PromptView,
+  type ProviderPatch,
+  type Reminder,
+  type ServerFrame,
+  type VoiceCatalogResponse,
 } from "@herdr-pocket/protocol";
-import { createStore, settingsStore } from "./store";
+import { createStore, settingsStore, updateSettings } from "./store";
+import {
+  registerGlobalAppearanceSyncPublisher,
+  type GlobalAppearanceSyncEmitOptions,
+  type GlobalAppearanceSyncPatch,
+} from "./appearanceSyncBus";
+import {
+  hasAssistantAvatarOption,
+  setAssistantAvatarId,
+  setAssistantCustomName,
+} from "./assistantAvatarStore";
 import { getActiveToken, restRequest } from "./relay";
 import { isMockServer, mockApi } from "./mock";
 
@@ -50,10 +64,20 @@ export function resolveAssistantPlugins(
 }
 
 function normalizeAssistantSettings(s?: AssistantSettings): AssistantSettings {
+  const avatarId = normalizeSyncedAvatarId(s?.avatarId);
+  const customName = normalizeSyncedAssistantCustomName(s?.customName);
+  const statusIndicatorSkin =
+    s?.statusIndicatorSkin !== undefined &&
+    (STATUS_INDICATOR_SKINS as readonly string[]).includes(s.statusIndicatorSkin)
+      ? normalizeStatusIndicatorSkin(s.statusIndicatorSkin)
+      : undefined;
   return {
     confirm: s?.confirm ?? "never",
     plugins: resolveAssistantPlugins(s?.plugins),
     ...(s?.webhooks ? { webhooks: s.webhooks } : {}),
+    ...(avatarId !== undefined ? { avatarId } : {}),
+    ...(customName !== undefined ? { customName } : {}),
+    ...(statusIndicatorSkin !== undefined ? { statusIndicatorSkin } : {}),
   };
 }
 
@@ -138,6 +162,183 @@ export const assistantConfigStore = createStore<AssistantConfigState>({
 const ASSISTANT_API_TIMEOUT_MS = 15_000;
 /** Minimum cooldown between non-forced GET /v1/assistant refreshes (live updates arrive via WebSocket frames). */
 export const ASSISTANT_LOAD_MIN_COOLDOWN_MS = 1_500;
+/** Short debounce for assistant customName typing before pushing globally via POST /v1/assistant/settings. */
+export const APPEARANCE_CUSTOM_NAME_DEBOUNCE_MS = 250;
+
+let localAppearanceSyncSeq = 0;
+let pendingCustomNameTimer: ReturnType<typeof setTimeout> | null = null;
+let pendingCustomNameValue: string | null = null;
+let lastPushedCustomName: string | undefined;
+
+export function getLocalAppearanceSyncSeq(): number {
+  return localAppearanceSyncSeq;
+}
+
+function clearPendingCustomNameDebounce(): void {
+  if (pendingCustomNameTimer !== null) {
+    clearTimeout(pendingCustomNameTimer);
+    pendingCustomNameTimer = null;
+  }
+  pendingCustomNameValue = null;
+}
+
+function unrefTimer(timer: ReturnType<typeof setTimeout>): void {
+  if (
+    typeof timer === "object" &&
+    timer !== null &&
+    "unref" in timer &&
+    typeof (timer as { unref?: () => void }).unref === "function"
+  ) {
+    (timer as { unref: () => void }).unref();
+  }
+}
+
+/**
+ * Applies globally synced appearance settings (`avatarId`, `customName`, `statusIndicatorSkin`)
+ * received from Relay (`assistant_settings` WS frame or `GET /v1/assistant` hydration)
+ * with `{ fromRemote: true }` so we NEVER echo-POST back to the server.
+ *
+ * Returns `true` when accepted (not fenced out as stale).
+ */
+export function applySyncedAppearanceSettings(
+  settings: AssistantSettings | undefined,
+  meta?: { fromWs?: boolean; startedAppearanceSeq?: number },
+): boolean {
+  if (!settings) return false;
+  if (
+    !meta?.fromWs &&
+    meta?.startedAppearanceSeq !== undefined &&
+    meta.startedAppearanceSeq < localAppearanceSyncSeq
+  ) {
+    return false;
+  }
+
+  const syncedAvatarId = normalizeSyncedAvatarId(settings.avatarId);
+  if (syncedAvatarId !== undefined && hasAssistantAvatarOption(syncedAvatarId)) {
+    setAssistantAvatarId(syncedAvatarId, { fromRemote: true });
+  }
+
+  const syncedCustomName = normalizeSyncedAssistantCustomName(settings.customName);
+  if (syncedCustomName !== undefined) {
+    if (meta?.fromWs) clearPendingCustomNameDebounce();
+    lastPushedCustomName = syncedCustomName;
+    setAssistantCustomName(syncedCustomName, { fromRemote: true });
+  }
+
+  if (
+    settings.statusIndicatorSkin !== undefined &&
+    (STATUS_INDICATOR_SKINS as readonly string[]).includes(settings.statusIndicatorSkin)
+  ) {
+    const nextSkin = normalizeStatusIndicatorSkin(settings.statusIndicatorSkin);
+    if (settingsStore.get().statusIndicatorSkin !== nextSkin) {
+      updateSettings({ statusIndicatorSkin: nextSkin }, { fromRemote: true });
+    }
+  }
+
+  return true;
+}
+
+/**
+ * Best-effort outbound global appearance sync (`POST /v1/assistant/settings`).
+ * Bumps `localAppearanceSyncSeq` synchronously so any older in-flight `GET /v1/assistant`
+ * can never overwrite a fresher local selection. Never rejects when offline or unpaired.
+ */
+export async function pushGlobalAppearanceSettings(
+  patch: GlobalAppearanceSyncPatch,
+): Promise<void> {
+  const body: Partial<AssistantSettings> = {};
+  if (patch.avatarId !== undefined) {
+    const cleanId = normalizeSyncedAvatarId(patch.avatarId);
+    if (cleanId !== undefined) body.avatarId = cleanId;
+  }
+  if (patch.customName !== undefined) {
+    const cleanName = normalizeSyncedAssistantCustomName(patch.customName);
+    if (cleanName !== undefined) {
+      clearPendingCustomNameDebounce();
+      lastPushedCustomName = cleanName;
+      body.customName = cleanName;
+    }
+  }
+  if (
+    patch.statusIndicatorSkin !== undefined &&
+    (STATUS_INDICATOR_SKINS as readonly string[]).includes(patch.statusIndicatorSkin)
+  ) {
+    body.statusIndicatorSkin = normalizeStatusIndicatorSkin(patch.statusIndicatorSkin);
+  }
+  if (Object.keys(body).length === 0) return;
+
+  const pushSeq = ++localAppearanceSyncSeq;
+  const server = settingsStore.get().server;
+  if (!server) return;
+
+  try {
+    if (isMockServer(server)) {
+      const saved = normalizeAssistantSettings(mockApi.saveAssistantSettings(body));
+      if (settingsStore.get().server === server && pushSeq === localAppearanceSyncSeq) {
+        assistantStore.set((prev) => ({ ...prev, settings: { ...prev.settings, ...saved } }));
+      }
+      return;
+    }
+    const saved = normalizeAssistantSettings(
+      await assistantApi<AssistantSettings>("/v1/assistant/settings", { body }),
+    );
+    if (settingsStore.get().server === server && pushSeq === localAppearanceSyncSeq) {
+      assistantStore.set((prev) => ({ ...prev, settings: { ...prev.settings, ...saved } }));
+    }
+  } catch {
+    // Offline or unpaired: local state already applied optimistically; swallow safely.
+  }
+}
+
+/** Immediately flushes any debounced `customName` push if pending. */
+export async function flushPendingAppearanceSync(): Promise<void> {
+  if (pendingCustomNameValue === null) return;
+  const value = pendingCustomNameValue;
+  clearPendingCustomNameDebounce();
+  await pushGlobalAppearanceSettings({ customName: value });
+}
+
+function scheduleLocalAppearanceSync(
+  patch: GlobalAppearanceSyncPatch,
+  opts?: GlobalAppearanceSyncEmitOptions,
+): void {
+  const hasInstantField = patch.avatarId !== undefined || patch.statusIndicatorSkin !== undefined;
+  const hasCustomName = patch.customName !== undefined;
+
+  if (!hasCustomName || hasInstantField || opts?.immediate || patch.customName === "") {
+    if (
+      hasCustomName &&
+      !hasInstantField &&
+      opts?.immediate &&
+      pendingCustomNameValue === null &&
+      lastPushedCustomName === normalizeSyncedAssistantCustomName(patch.customName)
+    ) {
+      return;
+    }
+    void pushGlobalAppearanceSettings(patch);
+    return;
+  }
+
+  // Typing a customName: bump localAppearanceSyncSeq immediately so an in-flight GET never wipes
+  // what the user is typing, and debounce the HTTP POST cleanly.
+  localAppearanceSyncSeq += 1;
+  pendingCustomNameValue = patch.customName ?? "";
+  if (pendingCustomNameTimer !== null) {
+    clearTimeout(pendingCustomNameTimer);
+  }
+  const timer = setTimeout(() => {
+    const nextValue = pendingCustomNameValue;
+    pendingCustomNameTimer = null;
+    pendingCustomNameValue = null;
+    if (nextValue !== null) {
+      void pushGlobalAppearanceSettings({ customName: nextValue });
+    }
+  }, APPEARANCE_CUSTOM_NAME_DEBOUNCE_MS);
+  unrefTimer(timer);
+  pendingCustomNameTimer = timer;
+}
+
+registerGlobalAppearanceSyncPublisher(scheduleLocalAppearanceSync);
 
 let watchRefCount = 0;
 
@@ -326,6 +527,7 @@ function resetAssistantThreadFences(mode: "server-switch" | "reset-clear" | "rem
 
 export interface ApplyAssistantStateMeta {
   startedMutationSeq?: number;
+  startedAppearanceSeq?: number;
   epoch?: number;
   server?: string | null;
 }
@@ -335,6 +537,11 @@ export function applyAssistantState(s: AssistantState, meta?: ApplyAssistantStat
   const epochAtApply = threadResetEpoch;
   if (meta?.epoch !== undefined && meta.epoch !== epochAtApply) return;
   if (meta?.server !== undefined && meta.server !== activeServer) return;
+
+  const appearanceApplied = applySyncedAppearanceSettings(s.settings, {
+    fromWs: false,
+    startedAppearanceSeq: meta?.startedAppearanceSeq,
+  });
 
   const startedSeq = meta?.startedMutationSeq;
   const isStaleBusySnapshot = startedSeq !== undefined && serverBusyMutationSeq > startedSeq;
@@ -393,6 +600,17 @@ export function applyAssistantState(s: AssistantState, meta?: ApplyAssistantStat
 
     const merged = capAssistantItems([...mergedById.values()]);
     const { busy, busyLabel } = computeEffectiveBusyState(activeServer, epochAtApply);
+    const normalizedSettings = normalizeAssistantSettings(s.settings);
+    const nextSettings: AssistantSettings = appearanceApplied
+      ? normalizedSettings
+      : {
+          ...normalizedSettings,
+          ...(prev.settings.avatarId !== undefined ? { avatarId: prev.settings.avatarId } : {}),
+          ...(prev.settings.customName !== undefined ? { customName: prev.settings.customName } : {}),
+          ...(prev.settings.statusIndicatorSkin !== undefined
+            ? { statusIndicatorSkin: prev.settings.statusIndicatorSkin }
+            : {}),
+        };
     return {
       ...prev,
       items: merged,
@@ -402,7 +620,7 @@ export function applyAssistantState(s: AssistantState, meta?: ApplyAssistantStat
       voice: s.voice,
       model: s.model ?? null,
       reminders: s.reminders,
-      settings: normalizeAssistantSettings(s.settings),
+      settings: nextSettings,
       memorySummary: s.memorySummary ?? prev.memorySummary,
       loaded: true,
       error: null,
@@ -525,6 +743,12 @@ export function onAssistantFrame(f: ServerFrame): boolean {
       }
       return true;
     }
+    case "assistant_settings": {
+      const nextSettings = normalizeAssistantSettings(f.settings);
+      assistantStore.set({ settings: nextSettings });
+      applySyncedAppearanceSettings(nextSettings, { fromWs: true });
+      return true;
+    }
     default:
       return false;
   }
@@ -576,6 +800,8 @@ settingsStore.subscribe(() => {
     }
     resetAssistantThreadFences("server-switch");
     resetAssistantMemoryStoreState();
+    clearPendingCustomNameDebounce();
+    lastPushedCustomName = undefined;
   }
 });
 
@@ -672,6 +898,7 @@ export async function loadAssistant(opts: LoadAssistantOptions = {}): Promise<vo
 
   const seq = ++assistantLoadSeq;
   const startedMutationSeq = liveMutationSeq;
+  const startedAppearanceSeq = localAppearanceSyncSeq;
   const startedEpoch = threadResetEpoch;
   const controller = new AbortController();
   const entry: InFlightAssistantLoad = {
@@ -693,7 +920,12 @@ export async function loadAssistant(opts: LoadAssistantOptions = {}): Promise<vo
       ) {
         return;
       }
-      applyAssistantState(state, { startedMutationSeq, epoch: startedEpoch, server });
+      applyAssistantState(state, {
+        startedMutationSeq,
+        startedAppearanceSeq,
+        epoch: startedEpoch,
+        server,
+      });
       lastAssistantLoadAt = Date.now();
       lastAssistantLoadServer = server;
     } catch (e) {
@@ -928,18 +1160,28 @@ export async function saveAssistantPrompt(id: PromptId, body: { text?: string; r
 
 export async function loadAssistantSettings(): Promise<AssistantSettings> {
   const server = settingsStore.get().server;
+  const startedAppearanceSeq = localAppearanceSyncSeq;
   if (server && isMockServer(server)) {
     const cur = normalizeAssistantSettings(mockApi.assistantSettings());
     assistantStore.set({ settings: cur });
+    applySyncedAppearanceSettings(cur, { fromWs: false, startedAppearanceSeq });
     return cur;
   }
   const s = normalizeAssistantSettings(await assistantApi<AssistantSettings>("/v1/assistant/settings"));
   assistantStore.set({ settings: s });
+  applySyncedAppearanceSettings(s, { fromWs: false, startedAppearanceSeq });
   return s;
 }
 
 export async function updateAssistantSettings(patch: Partial<AssistantSettings>): Promise<AssistantSettings> {
   const server = settingsStore.get().server;
+  const hasAppearancePatch =
+    patch.avatarId !== undefined ||
+    patch.customName !== undefined ||
+    patch.statusIndicatorSkin !== undefined;
+  if (hasAppearancePatch) {
+    localAppearanceSyncSeq += 1;
+  }
   if (server && isMockServer(server)) {
     const prev = assistantStore.get().settings;
     const saved = normalizeAssistantSettings(mockApi.saveAssistantSettings(patch));
@@ -951,10 +1193,12 @@ export async function updateAssistantSettings(patch: Partial<AssistantSettings>)
       }),
     };
     assistantStore.set({ settings: next });
+    if (hasAppearancePatch) applySyncedAppearanceSettings(next, { fromWs: true });
     return next;
   }
   const next = normalizeAssistantSettings(await assistantApi<AssistantSettings>("/v1/assistant/settings", { body: patch }));
   assistantStore.set({ settings: next });
+  if (hasAppearancePatch) applySyncedAppearanceSettings(next, { fromWs: true });
   return next;
 }
 

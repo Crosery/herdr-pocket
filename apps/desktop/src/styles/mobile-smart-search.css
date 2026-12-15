@@ -1,0 +1,299 @@
+/*
+ * HarmonyOS / Mobile H5 prioritized smart search panel (Space -> Title -> Message Content).
+ * Uses Pocket semantic theme tokens exclusively for Light, Dark, and theme-pack parity.
+ */
+
+.mp-smart-search {
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+  min-width: 0;
+}
+
+.mp-search-tier {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  min-width: 0;
+}
+
+.mp-search-tier-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 2px 4px;
+  min-width: 0;
+}
+
+.mp-search-tier-title {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 12px;
+  font-weight: 800;
+  letter-spacing: 0.02em;
+  color: var(--mp-muted);
+  min-width: 0;
+}
+
+.mp-search-tier-count {
+  font-size: 11px;
+  font-weight: 700;
+  color: var(--mp-faint);
+  font-variant-numeric: tabular-nums;
+}
+
+.mp-search-loading-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 2px 8px;
+  border-radius: 999px;
+  background: var(--mp-accent-container);
+  border: 1px solid var(--line-pink);
+  color: var(--mp-accent-text);
+  font-size: 11px;
+  font-weight: 600;
+  white-space: nowrap;
+  flex-shrink: 0;
+}
+
+.mp-search-spin {
+  flex: none;
+  animation: mpSearchSpin 0.9s linear infinite;
+}
+
+@keyframes mpSearchSpin {
+  from {
+    transform: rotate(0deg);
+  }
+  to {
+    transform: rotate(360deg);
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .mp-search-spin {
+    animation: none;
+  }
+}
+
+.mp-search-group {
+  display: flex;
+  flex-direction: column;
+  background: var(--mp-surface);
+  border: 1px solid var(--mp-divider);
+  border-radius: 14px;
+  overflow: hidden;
+  box-shadow: var(--mp-shadow);
+}
+
+.mp-search-row {
+  appearance: none;
+  -webkit-appearance: none;
+  width: 100%;
+  border: 0;
+  border-bottom: 1px solid var(--mp-divider);
+  background: transparent;
+  color: var(--mp-ink);
+  font: inherit;
+  text-align: left;
+  padding: 11px 12px;
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  min-width: 0;
+  min-height: 48px;
+  cursor: pointer;
+  transition: background-color 120ms ease;
+}
+
+.mp-search-row:last-child {
+  border-bottom: 0;
+}
+
+.mp-search-row:active {
+  background: var(--mp-surface-2);
+}
+
+.mp-search-row.is-message {
+  align-items: flex-start;
+  padding: 11px 12px 12px;
+}
+
+.mp-search-row-body {
+  flex: 1 1 auto;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.mp-search-row-top {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  min-width: 0;
+}
+
+.mp-search-row-title {
+  font-size: 14px;
+  font-weight: 700;
+  line-height: 1.3;
+  color: var(--mp-ink);
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.mp-search-row-sub {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+  min-width: 0;
+  font-size: 11.5px;
+  color: var(--mp-muted);
+}
+
+.mp-search-row-meta {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  flex-shrink: 0;
+  font-size: 11.5px;
+  color: var(--mp-faint);
+}
+
+.mp-search-space-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  max-width: 100%;
+  padding: 1px 6px;
+  border-radius: 6px;
+  background: var(--mp-surface-2);
+  border: 1px solid var(--mp-divider);
+  color: var(--mp-muted);
+  font-size: 11px;
+  font-weight: 600;
+}
+
+.mp-search-status-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  flex-shrink: 0;
+  font-size: 11px;
+  font-weight: 600;
+  color: var(--mp-muted);
+}
+
+.mp-search-status-chip.is-blocked {
+  color: var(--mp-accent-text);
+}
+
+.mp-search-status-chip.is-working {
+  color: var(--mp-ink);
+}
+
+.mp-search-count-pill {
+  display: inline-flex;
+  align-items: center;
+  padding: 1px 6px;
+  border-radius: 999px;
+  font-size: 11px;
+  font-weight: 700;
+  font-variant-numeric: tabular-nums;
+  background: var(--mp-surface-2);
+  color: var(--mp-muted);
+}
+
+.mp-search-count-pill.is-blocked {
+  background: var(--mp-accent-container);
+  color: var(--mp-accent-text);
+}
+
+.mp-search-badges {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  flex-shrink: 0;
+}
+
+.mp-search-kind-badge,
+.mp-search-source-badge {
+  display: inline-flex;
+  align-items: center;
+  height: 18px;
+  padding: 0 5px;
+  border-radius: 5px;
+  font-size: 10.5px;
+  font-weight: 700;
+  line-height: 1;
+  white-space: nowrap;
+}
+
+.mp-search-kind-badge {
+  background: var(--mp-surface-2);
+  color: var(--mp-muted);
+  border: 1px solid var(--mp-divider);
+}
+
+.mp-search-kind-badge.is-user {
+  background: var(--mp-accent-container);
+  color: var(--mp-accent-text);
+  border-color: var(--line-pink);
+}
+
+.mp-search-kind-badge.is-assistant {
+  background: var(--mp-lavender-container);
+  color: var(--mp-lavender);
+  border-color: var(--mp-divider);
+}
+
+.mp-search-source-badge {
+  background: var(--mp-surface-2);
+  color: var(--mp-faint);
+}
+
+.mp-search-source-badge.is-live {
+  background: var(--mp-accent-container);
+  color: var(--mp-accent-text);
+}
+
+.mp-search-snippet {
+  font-size: 12.5px;
+  line-height: 1.45;
+  color: var(--mp-muted);
+  display: -webkit-box;
+  -webkit-line-clamp: 2;
+  -webkit-box-orient: vertical;
+  overflow: hidden;
+  word-break: break-word;
+}
+
+.mp-search-hl {
+  background: color-mix(in srgb, var(--mp-accent-text) 16%, var(--mp-accent-container));
+  color: var(--mp-accent-text);
+  font-weight: 700;
+  border-radius: 3px;
+  padding: 0 1px;
+}
+
+.mp-search-loading-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 12px;
+  font-size: 12.5px;
+  color: var(--mp-muted);
+}
+
+.mp-search-chevron {
+  flex-shrink: 0;
+  color: var(--mp-faint);
+}

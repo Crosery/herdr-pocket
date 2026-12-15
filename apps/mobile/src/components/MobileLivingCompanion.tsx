@@ -43,6 +43,7 @@ import {
   type MobileCompanionCharacterId,
   type MobileCompanionMood,
 } from "../lib/mobileCompanion";
+import { pushGlobalAppearanceSettings } from "../lib/assistant";
 import { useSettings } from "../lib/store";
 import { usePalette } from "../theme/theme";
 import { fonts, radius, space } from "../theme/tokens";
@@ -397,6 +398,8 @@ export const MobileLivingCompanion = memo(function MobileLivingCompanion({
  * Renders ONLY static visual portraits in a clean nameless 4×2 grid
  * (never mounts concurrent animated WebPs, zero verbose subtitle or forced character names).
  */
+const ASSISTANT_CUSTOM_NAME_SYNC_DEBOUNCE_MS = 250;
+
 export function CompanionPickerSheet({
   visible,
   onDismiss,
@@ -411,11 +414,55 @@ export function CompanionPickerSheet({
   const setSettings = useSettings((s) => s.set);
   const active = resolveMobileCompanionCharacter(companionId);
   const hasCustomName = Boolean(assistantCustomName.trim());
+  const nameSyncTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const pendingNameRef = useRef<string | null>(null);
+
+  const flushPendingCustomName = useCallback(() => {
+    if (nameSyncTimerRef.current !== null) {
+      clearTimeout(nameSyncTimerRef.current);
+      nameSyncTimerRef.current = null;
+    }
+    if (pendingNameRef.current !== null) {
+      const pending = pendingNameRef.current;
+      pendingNameRef.current = null;
+      void pushGlobalAppearanceSettings({ customName: pending });
+    }
+  }, []);
+
+  useEffect(() => {
+    return () => {
+      flushPendingCustomName();
+    };
+  }, [flushPendingCustomName]);
+
+  const handleDismiss = useCallback(() => {
+    flushPendingCustomName();
+    onDismiss();
+  }, [flushPendingCustomName, onDismiss]);
+
+  const handleCustomNameChange = useCallback(
+    (next: string) => {
+      setSettings({ assistantCustomName: next });
+      pendingNameRef.current = next;
+      if (nameSyncTimerRef.current !== null) {
+        clearTimeout(nameSyncTimerRef.current);
+      }
+      nameSyncTimerRef.current = setTimeout(() => {
+        nameSyncTimerRef.current = null;
+        const latest = pendingNameRef.current;
+        pendingNameRef.current = null;
+        if (latest !== null) {
+          void pushGlobalAppearanceSettings({ customName: latest });
+        }
+      }, ASSISTANT_CUSTOM_NAME_SYNC_DEBOUNCE_MS);
+    },
+    [setSettings],
+  );
 
   return (
     <PocketSheet
       visible={visible}
-      onDismiss={onDismiss}
+      onDismiss={handleDismiss}
       title="助理形象"
       maxHeight="72%"
     >
@@ -437,7 +484,8 @@ export function CompanionPickerSheet({
           <MaterialCommunityIcons name="pencil-outline" size={16} color={p.muted} />
           <TextInput
             value={assistantCustomName}
-            onChangeText={(next) => setSettings({ assistantCustomName: next })}
+            onChangeText={handleCustomNameChange}
+            onSubmitEditing={flushPendingCustomName}
             placeholder={DEFAULT_ASSISTANT_NAME}
             placeholderTextColor={p.faint}
             maxLength={ASSISTANT_CUSTOM_NAME_MAX_LEN}
@@ -460,7 +508,13 @@ export function CompanionPickerSheet({
               hitSlop={8}
               onPress={() => {
                 Haptics.selectionAsync().catch(() => undefined);
+                if (nameSyncTimerRef.current !== null) {
+                  clearTimeout(nameSyncTimerRef.current);
+                  nameSyncTimerRef.current = null;
+                }
+                pendingNameRef.current = null;
                 setSettings({ assistantCustomName: "" });
+                void pushGlobalAppearanceSettings({ customName: "" });
               }}
               style={({ pressed }) => ({
                 paddingHorizontal: 8,
@@ -490,6 +544,7 @@ export function CompanionPickerSheet({
                 onPress={() => {
                   Haptics.selectionAsync().catch(() => undefined);
                   setSettings({ companionId: char.id });
+                  void pushGlobalAppearanceSettings({ avatarId: char.id });
                 }}
                 style={({ pressed }) => ({
                   width: "23%",

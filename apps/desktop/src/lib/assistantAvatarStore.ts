@@ -1,4 +1,5 @@
 import { createStore } from "./store";
+import { emitLocalAppearanceChange } from "./appearanceSyncBus";
 
 export type CompanionExpression = "idle" | "listening" | "thinking" | "happy" | "alert";
 
@@ -332,8 +333,23 @@ export const assistantAvatarStore = createStore<{
   customMotionPacks: loadCustomMotionPacks(),
 });
 
-export function setAssistantCustomName(nextName: string): string {
+export function hasAssistantAvatarOption(id?: string | null): boolean {
+  return Boolean(id && OPTION_BY_ID.has(id));
+}
+
+export interface AssistantAppearanceMutationOptions {
+  /** Set true when applying a remote Relay sync update so we never echo-POST back. */
+  fromRemote?: boolean;
+  /** Flush customName immediately instead of waiting for typing debounce. */
+  immediate?: boolean;
+}
+
+export function setAssistantCustomName(
+  nextName: string,
+  opts?: AssistantAppearanceMutationOptions,
+): string {
   const normalized = normalizeAssistantCustomName(nextName);
+  const changed = assistantAvatarStore.get().customName !== normalized;
   assistantAvatarStore.set((prev) => (prev.customName === normalized ? prev : { ...prev, customName: normalized }));
   try {
     if (typeof localStorage !== "undefined") {
@@ -342,6 +358,12 @@ export function setAssistantCustomName(nextName: string): string {
     }
   } catch {
     // ignore storage errors
+  }
+  if (!opts?.fromRemote && (changed || opts?.immediate)) {
+    emitLocalAppearanceChange(
+      { customName: normalized },
+      { immediate: Boolean(opts?.immediate || normalized === "") },
+    );
   }
   return normalized;
 }
@@ -356,13 +378,20 @@ export function resolveAssistantDisplayName(customName?: string | null, assistan
   return DEFAULT_ASSISTANT_CUSTOM_NAME;
 }
 
-export function setAssistantAvatarId(nextId: string): AssistantAvatarOption {
+export function setAssistantAvatarId(
+  nextId: string,
+  opts?: AssistantAppearanceMutationOptions,
+): AssistantAvatarOption {
   const chosen = OPTION_BY_ID.get(nextId) ?? ASSISTANT_AVATAR_OPTIONS[0]!;
-  assistantAvatarStore.set((prev) => ({ ...prev, avatarId: chosen.id }));
+  const changed = assistantAvatarStore.get().avatarId !== chosen.id;
+  assistantAvatarStore.set((prev) => (prev.avatarId === chosen.id ? prev : { ...prev, avatarId: chosen.id }));
   try {
     if (typeof localStorage !== "undefined") localStorage.setItem(STORAGE_KEY, chosen.id);
   } catch {
     // ignore storage errors
+  }
+  if (!opts?.fromRemote && changed) {
+    emitLocalAppearanceChange({ avatarId: chosen.id }, { immediate: true });
   }
   return chosen;
 }

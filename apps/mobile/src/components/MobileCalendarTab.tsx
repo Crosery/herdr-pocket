@@ -20,7 +20,7 @@ import {
 import { Text } from "react-native-paper";
 import { MaterialCommunityIcons } from "@expo/vector-icons";
 import * as Haptics from "expo-haptics";
-import type { Agent, Device, Reminder, TaskPriority, TaskStatus, WorkspaceTask } from "@herdr-pocket/protocol";
+import type { Agent, Device, Reminder, TaskPriority, WorkspaceTask } from "@herdr-pocket/protocol";
 import { cancelReminder } from "../lib/assistant";
 import {
   syncAssistantWorkspace,
@@ -61,6 +61,20 @@ import { openAgent } from "./agents";
 import { PocketButton, PocketDialog, PocketInput, PocketSheet } from "./pocket";
 import { Toggle } from "./rows";
 import { HarnessAvatar } from "./ui";
+
+const CALENDAR_DAY_CELL_CIRCLE_SIZE = 34;
+const CALENDAR_INDICATOR_MIN_HEIGHT = 16;
+const CALENDAR_INDICATOR_DOT_SIZE = 5;
+const CALENDAR_INDICATOR_FONT_SIZE = 10;
+const CALENDAR_INDICATOR_LINE_HEIGHT = 14;
+const CALENDAR_INDICATOR_MAX_FONT_SCALE = 1.2;
+const CALENDAR_CELL_PADDING_VERTICAL = 5;
+const CALENDAR_TOP_PILL_MIN_HEIGHT = 32;
+const CALENDAR_TOP_PILL_LINE_HEIGHT = 16;
+const CALENDAR_DAY_NUM_FONT_SIZE = 13.5;
+const CALENDAR_DAY_NUM_LINE_HEIGHT = 18;
+const CALENDAR_WEEKDAY_FONT_SIZE = 11;
+const CALENDAR_WEEKDAY_LINE_HEIGHT = 15;
 
 function formatFullTimestamp(ts: number): string {
   if (!Number.isFinite(ts) || ts <= 0) return "";
@@ -219,7 +233,7 @@ export const MobileCalendarTab = memo(function MobileCalendarTab({
           paddingLeft: padLeft,
           paddingRight: padRight,
           paddingTop: space.md,
-          paddingBottom: bottomPad,
+          paddingBottom: Math.max(bottomPad, space.xxl),
           gap: space.md,
         }}
       >
@@ -238,8 +252,9 @@ export const MobileCalendarTab = memo(function MobileCalendarTab({
                 accessibilityLabel="回到今天"
                 onPress={jumpToday}
                 style={({ pressed }) => ({
-                  height: 30,
+                  minHeight: CALENDAR_TOP_PILL_MIN_HEIGHT,
                   paddingHorizontal: 10,
+                  paddingVertical: 4,
                   borderRadius: radius.pill,
                   alignItems: "center",
                   justifyContent: "center",
@@ -248,7 +263,19 @@ export const MobileCalendarTab = memo(function MobileCalendarTab({
                   borderColor: p.divider,
                 })}
               >
-                <Text style={{ fontFamily: fonts.bodySemi, fontSize: 12, color: p.ink }}>今天</Text>
+                <Text
+                  maxFontSizeMultiplier={CALENDAR_INDICATOR_MAX_FONT_SCALE}
+                  style={{
+                    fontFamily: fonts.bodySemi,
+                    fontSize: 12,
+                    lineHeight: CALENDAR_TOP_PILL_LINE_HEIGHT,
+                    includeFontPadding: false,
+                    textAlignVertical: "center",
+                    color: p.ink,
+                  }}
+                >
+                  今天
+                </Text>
               </Pressable>
             ) : null}
             <Pressable
@@ -256,8 +283,9 @@ export const MobileCalendarTab = memo(function MobileCalendarTab({
               accessibilityLabel={viewMode === "week" ? "展开月视图" : "收起为周视图"}
               onPress={() => setViewMode((m) => (m === "week" ? "month" : "week"))}
               style={({ pressed }) => ({
-                height: 30,
+                minHeight: CALENDAR_TOP_PILL_MIN_HEIGHT,
                 paddingHorizontal: 10,
+                paddingVertical: 4,
                 borderRadius: radius.pill,
                 flexDirection: "row",
                 alignItems: "center",
@@ -268,7 +296,17 @@ export const MobileCalendarTab = memo(function MobileCalendarTab({
               })}
             >
               <MaterialCommunityIcons name={viewMode === "week" ? "calendar-month-outline" : "calendar-week"} size={14} color={p.muted} />
-              <Text style={{ fontFamily: fonts.bodySemi, fontSize: 12, color: p.muted }}>
+              <Text
+                maxFontSizeMultiplier={CALENDAR_INDICATOR_MAX_FONT_SCALE}
+                style={{
+                  fontFamily: fonts.bodySemi,
+                  fontSize: 12,
+                  lineHeight: CALENDAR_TOP_PILL_LINE_HEIGHT,
+                  includeFontPadding: false,
+                  textAlignVertical: "center",
+                  color: p.muted,
+                }}
+              >
                 {viewMode === "week" ? "月历" : "周历"}
               </Text>
             </Pressable>
@@ -277,8 +315,9 @@ export const MobileCalendarTab = memo(function MobileCalendarTab({
               accessibilityLabel="新建任务"
               onPress={() => setCreateOpen(true)}
               style={({ pressed }) => ({
-                height: 30,
+                minHeight: CALENDAR_TOP_PILL_MIN_HEIGHT,
                 paddingHorizontal: 11,
+                paddingVertical: 4,
                 borderRadius: radius.pill,
                 flexDirection: "row",
                 alignItems: "center",
@@ -287,7 +326,19 @@ export const MobileCalendarTab = memo(function MobileCalendarTab({
               })}
             >
               <MaterialCommunityIcons name="plus" size={15} color={p.onPrimary} />
-              <Text style={{ fontFamily: fonts.bodyBold, fontSize: 12, color: p.onPrimary }}>新建任务</Text>
+              <Text
+                maxFontSizeMultiplier={CALENDAR_INDICATOR_MAX_FONT_SCALE}
+                style={{
+                  fontFamily: fonts.bodyBold,
+                  fontSize: 12,
+                  lineHeight: CALENDAR_TOP_PILL_LINE_HEIGHT,
+                  includeFontPadding: false,
+                  textAlignVertical: "center",
+                  color: p.onPrimary,
+                }}
+              >
+                新建任务
+              </Text>
             </Pressable>
           </View>
         </View>
@@ -316,7 +367,7 @@ export const MobileCalendarTab = memo(function MobileCalendarTab({
             borderColor: p.divider,
             paddingHorizontal: space.sm,
             paddingTop: space.sm,
-            paddingBottom: space.sm,
+            paddingBottom: space.md,
             gap: 6,
           }}
         >
@@ -362,7 +413,19 @@ export const MobileCalendarTab = memo(function MobileCalendarTab({
           <View style={{ flexDirection: "row" }}>
             {CALENDAR_WEEKDAYS_ZH.map((wd) => (
               <View key={wd} style={{ flex: 1, alignItems: "center", paddingVertical: 2 }}>
-                <Text style={{ fontFamily: fonts.bodySemi, fontSize: 11, color: p.faint }}>{wd}</Text>
+                <Text
+                  maxFontSizeMultiplier={CALENDAR_INDICATOR_MAX_FONT_SCALE}
+                  style={{
+                    fontFamily: fonts.bodySemi,
+                    fontSize: CALENDAR_WEEKDAY_FONT_SIZE,
+                    lineHeight: CALENDAR_WEEKDAY_LINE_HEIGHT,
+                    includeFontPadding: false,
+                    textAlignVertical: "center",
+                    color: p.faint,
+                  }}
+                >
+                  {wd}
+                </Text>
               </View>
             ))}
           </View>
@@ -376,8 +439,8 @@ export const MobileCalendarTab = memo(function MobileCalendarTab({
                 ? stats.urgent > 0
                   ? p.almaDotBlocked
                   : stats.pending > 0
-                    ? (selected ? p.onPrimary : p.primary)
-                    : (selected ? p.onPrimary : p.faint)
+                    ? p.primary
+                    : p.faint
                 : null;
               return (
                 <Pressable
@@ -389,14 +452,14 @@ export const MobileCalendarTab = memo(function MobileCalendarTab({
                   style={{
                     width: "14.2857%",
                     alignItems: "center",
-                    paddingVertical: 4,
+                    paddingVertical: CALENDAR_CELL_PADDING_VERTICAL,
                   }}
                 >
                   <View
                     style={{
-                      width: 34,
-                      height: 34,
-                      borderRadius: 17,
+                      width: CALENDAR_DAY_CELL_CIRCLE_SIZE,
+                      height: CALENDAR_DAY_CELL_CIRCLE_SIZE,
+                      borderRadius: CALENDAR_DAY_CELL_CIRCLE_SIZE / 2,
                       alignItems: "center",
                       justifyContent: "center",
                       backgroundColor: selected ? p.primary : "transparent",
@@ -405,9 +468,13 @@ export const MobileCalendarTab = memo(function MobileCalendarTab({
                     }}
                   >
                     <Text
+                      maxFontSizeMultiplier={CALENDAR_INDICATOR_MAX_FONT_SCALE}
                       style={{
                         fontFamily: selected || cell.isToday ? fonts.bodyBold : fonts.bodySemi,
-                        fontSize: 13.5,
+                        fontSize: CALENDAR_DAY_NUM_FONT_SIZE,
+                        lineHeight: CALENDAR_DAY_NUM_LINE_HEIGHT,
+                        includeFontPadding: false,
+                        textAlignVertical: "center",
                         color: selected
                           ? p.onPrimary
                           : !cell.inMonth && viewMode === "month"
@@ -418,12 +485,41 @@ export const MobileCalendarTab = memo(function MobileCalendarTab({
                       {cell.day}
                     </Text>
                   </View>
-                  <View style={{ height: 8, flexDirection: "row", alignItems: "center", justifyContent: "center", gap: 2, marginTop: 2 }}>
+                  <View
+                    style={{
+                      minHeight: CALENDAR_INDICATOR_MIN_HEIGHT,
+                      flexDirection: "row",
+                      alignItems: "center",
+                      justifyContent: "center",
+                      gap: 3,
+                      marginTop: 3,
+                    }}
+                  >
                     {stats && dotColor ? (
                       <>
-                        <View style={{ width: 5, height: 5, borderRadius: 3, backgroundColor: dotColor }} />
+                        <View
+                          style={{
+                            width: CALENDAR_INDICATOR_DOT_SIZE,
+                            height: CALENDAR_INDICATOR_DOT_SIZE,
+                            borderRadius: CALENDAR_INDICATOR_DOT_SIZE / 2,
+                            backgroundColor: dotColor,
+                          }}
+                        />
                         {stats.total > 1 ? (
-                          <Text style={{ fontFamily: fonts.mono, fontSize: 9, color: p.faint }}>{stats.total}</Text>
+                          <Text
+                            numberOfLines={1}
+                            maxFontSizeMultiplier={CALENDAR_INDICATOR_MAX_FONT_SCALE}
+                            style={{
+                              fontFamily: fonts.mono,
+                              fontSize: CALENDAR_INDICATOR_FONT_SIZE,
+                              lineHeight: CALENDAR_INDICATOR_LINE_HEIGHT,
+                              includeFontPadding: false,
+                              textAlignVertical: "center",
+                              color: selected ? p.ink : p.muted,
+                            }}
+                          >
+                            {stats.total}
+                          </Text>
                         ) : null}
                       </>
                     ) : null}
@@ -435,7 +531,17 @@ export const MobileCalendarTab = memo(function MobileCalendarTab({
         </View>
 
         {/* Selected Day Task List Header */}
-        <View style={{ flexDirection: "row", alignItems: "center", justifyContent: "space-between", paddingHorizontal: 2 }}>
+        <View
+          style={{
+            flexDirection: "row",
+            flexWrap: "wrap",
+            alignItems: "center",
+            justifyContent: "space-between",
+            rowGap: 4,
+            columnGap: 8,
+            paddingHorizontal: 2,
+          }}
+        >
           <View style={{ flexDirection: "row", alignItems: "center", gap: 8 }}>
             <Text style={{ fontFamily: fonts.bodyBold, fontSize: 16, color: p.ink }}>
               {formatSelectedDayHeading(selectedDateKey, todayKey)}
@@ -1114,15 +1220,13 @@ function TaskDetailSheet({
   const [confirmDelete, setConfirmDelete] = useState(false);
   const [formErr, setFormErr] = useState<string | null>(null);
 
-  useEffect(() => {
-    if (!editing) {
-      setTitle(task.title);
-      setGoal(task.goal ?? "");
-      setNotes(task.notes ?? "");
-      setDateKey(task.dateKey || "backlog");
-      setScheduledTime(task.scheduledTime ?? "");
-    }
-  }, [editing, task.dateKey, task.goal, task.notes, task.scheduledTime, task.title]);
+  const resetEditDraft = useCallback(() => {
+    setTitle(task.title);
+    setGoal(task.goal ?? "");
+    setNotes(task.notes ?? "");
+    setDateKey(task.dateKey || "backlog");
+    setScheduledTime(task.scheduledTime ?? "");
+  }, [task.dateKey, task.goal, task.notes, task.scheduledTime, task.title]);
 
   const applyQuickPatch = useCallback(
     async (patch: Parameters<typeof applyWorkspaceTaskPatch>[1]) => {
@@ -1196,6 +1300,7 @@ function TaskDetailSheet({
             accessibilityLabel={editing ? "取消编辑" : "编辑任务"}
             onPress={() => {
               setFormErr(null);
+              if (!editing) resetEditDraft();
               setEditing((v) => !v);
             }}
             style={({ pressed }) => ({

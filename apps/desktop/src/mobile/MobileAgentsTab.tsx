@@ -20,6 +20,7 @@ import { SpaceTileIcon } from "../shell/spaceIcon";
 import { AgentRow, CreateAgentModal } from "../views/AgentsView";
 import { MobileAgentsTabV3 } from "./MobileAgentsTabV3";
 import { MobileSidebarDrawer } from "./MobileSidebarDrawer";
+import { MOBILE_SEARCH_PLACEHOLDER, MobileSmartSearchPanel } from "./MobileSmartSearchPanel";
 
 type GroupMode = "space" | "status";
 type GroupKey = "blocked" | "working" | "done" | "idle" | "offline";
@@ -269,7 +270,16 @@ export function MobileAgentsTab({
           </span>
         </div>
         <div className="row" style={{ gap: 6, flexShrink: 0 }}>
-          <PocketIconButton tooltip="搜索" active={searching} onClick={() => setSearching((v) => !v)}>
+          <PocketIconButton
+            tooltip="搜索"
+            active={searching}
+            onClick={() =>
+              setSearching((v) => {
+                if (v) setQuery("");
+                return !v;
+              })
+            }
+          >
             <Search size={16} />
           </PocketIconButton>
           <PocketIconButton
@@ -310,13 +320,48 @@ export function MobileAgentsTab({
                 autoFocus
                 value={query}
                 onChange={(e) => setQuery(e.target.value)}
-                placeholder="搜索名称、路径、分支或助手…"
+                placeholder={MOBILE_SEARCH_PLACEHOLDER}
               />
               {query ? (
                 <PocketIconButton size="sm" tooltip="清除搜索" onClick={() => setQuery("")}>
                   <X size={14} />
                 </PocketIconButton>
               ) : null}
+            </div>
+          ) : null}
+
+          {q ? (
+            <MobileSmartSearchPanel
+              query={query}
+              agents={onHost}
+              agentsMap={agentsMap}
+              devices={devices}
+              hostFilter={hostFilter}
+              multiHost={!hostFilter && hosts.length > 1}
+              onSelectSpace={(sp, deviceId) => {
+                const sameNameHosts = new Set(all.filter((a) => agentSpace(a) === sp).map((a) => a.deviceId));
+                if ((hostFilter && hostFilter !== deviceId) || sameNameHosts.size > 1) {
+                  updateSettings({ hostFilter: deviceId });
+                }
+                setSpaceFilter(sp);
+                setQuery("");
+                setSearching(false);
+              }}
+              onSelectAgent={onSelectAgent}
+            />
+          ) : (
+            <>
+          {activeSpace ? (
+            <div className="row" style={{ gap: 6 }}>
+              <button
+                type="button"
+                className="mp-host-pill active"
+                onClick={() => setSpaceFilter(null)}
+              >
+                <SpaceTileIcon spaceKey={`${hostFilter ?? ""}\u0000${activeSpace}`} name={activeSpace} size="sm" />
+                <span>{activeSpace}</span>
+                <X size={12} />
+              </button>
             </div>
           ) : null}
 
@@ -488,6 +533,8 @@ export function MobileAgentsTab({
                 </div>
               ))}
             </div>
+          )}
+            </>
           )}
         </div>
       </div>

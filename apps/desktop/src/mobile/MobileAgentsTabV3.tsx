@@ -32,6 +32,7 @@ import {
 import { canUseChatUi, hasWorkingSubagents, listGroup } from "../shell/agentInfo";
 import { SpaceTileIcon } from "../shell/spaceIcon";
 import { CreateAgentModal } from "../views/AgentsView";
+import { MOBILE_SEARCH_PLACEHOLDER, MobileSmartSearchPanel } from "./MobileSmartSearchPanel";
 
 type GroupKey = "blocked" | "working" | "done" | "idle" | "offline";
 type ViewMode = "active" | "space";
@@ -257,7 +258,16 @@ export function MobileAgentsTabV3({
 
         <div className="grow" />
 
-        <PocketIconButton tooltip="搜索" active={searching} onClick={() => setSearching((v) => !v)}>
+        <PocketIconButton
+          tooltip="搜索"
+          active={searching}
+          onClick={() =>
+            setSearching((v) => {
+              if (v) setQuery("");
+              return !v;
+            })
+          }
+        >
           <Search size={16} />
         </PocketIconButton>
         <PocketIconButton
@@ -355,7 +365,7 @@ export function MobileAgentsTabV3({
                 autoFocus
                 value={query}
                 onChange={(e) => setQuery(e.target.value)}
-                placeholder="搜索任务、路径、模型或空间…"
+                placeholder={MOBILE_SEARCH_PLACEHOLDER}
               />
               {query ? (
                 <PocketIconButton size="sm" tooltip="清除搜索" onClick={() => setQuery("")}>
@@ -365,6 +375,27 @@ export function MobileAgentsTabV3({
             </div>
           ) : null}
 
+          {q ? (
+            <MobileSmartSearchPanel
+              query={query}
+              agents={onHost}
+              agentsMap={agentsMap}
+              devices={devices}
+              hostFilter={hostFilter}
+              multiHost={!hostFilter && hosts.length > 1}
+              onSelectSpace={(sp, deviceId) => {
+                const sameNameHosts = new Set(all.filter((a) => agentSpace(a) === sp).map((a) => a.deviceId));
+                if ((hostFilter && hostFilter !== deviceId) || sameNameHosts.size > 1) {
+                  updateSettings({ hostFilter: deviceId });
+                }
+                setSpaceFilter(sp);
+                setQuery("");
+                setSearching(false);
+              }}
+              onSelectAgent={onSelectAgent}
+            />
+          ) : (
+            <>
           {activeSpace ? (
             <div className="row" style={{ gap: 6 }}>
               <button
@@ -515,6 +546,8 @@ export function MobileAgentsTabV3({
                 </div>
               ))}
             </div>
+          )}
+            </>
           )}
         </div>
       </div>

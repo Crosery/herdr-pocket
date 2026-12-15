@@ -2,6 +2,7 @@ import { useSyncExternalStore } from "react";
 import type { Agent, AgentStatus, ChatDisplayMode, Device, PortalDisplayMode, SpaceInfo, StatusIndicatorSkin, TutorialStatus } from "@herdr-pocket/protocol";
 import { DEFAULT_STATUS_INDICATOR_SKIN, normalizeStatusIndicatorSkin, STATUS_ORDER } from "@herdr-pocket/protocol";
 import { applyActiveTheme, getThemePack, registerThemeReapply, resolveThemeMode, themeStore } from "./themes";
+import { emitLocalAppearanceChange } from "./appearanceSyncBus";
 
 export function normalizeTutorialStatus(v: unknown): TutorialStatus {
   return v === 2 ? 2 : v === 1 ? 1 : 0;
@@ -427,7 +428,12 @@ export function applyStatusIndicatorSkinAttribute(skin: StatusIndicatorSkin): vo
 
 applyStatusIndicatorSkinAttribute(settingsStore.get().statusIndicatorSkin);
 
-export function updateSettings(patch: Partial<AppSettings>): void {
+export interface UpdateSettingsOptions {
+  /** Set true when applying a remotely synced setting so we never re-POST an echo loop. */
+  fromRemote?: boolean;
+}
+
+export function updateSettings(patch: Partial<AppSettings>, opts?: UpdateSettingsOptions): void {
   if (patch.showModifierHoldHints !== undefined) {
     modifierHintsExplicit = true;
   }
@@ -435,7 +441,14 @@ export function updateSettings(patch: Partial<AppSettings>): void {
     patch.statusIndicatorSkin !== undefined
       ? { ...patch, statusIndicatorSkin: normalizeStatusIndicatorSkin(patch.statusIndicatorSkin) }
       : patch;
+  let skinChanged = false;
   settingsStore.set((prev) => {
+    if (
+      normalizedPatch.statusIndicatorSkin !== undefined &&
+      prev.statusIndicatorSkin !== normalizedPatch.statusIndicatorSkin
+    ) {
+      skinChanged = true;
+    }
     const next = { ...prev, ...normalizedPatch };
     persistPrefs(next);
     if (normalizedPatch.theme) {
@@ -446,6 +459,16 @@ export function updateSettings(patch: Partial<AppSettings>): void {
     }
     return next;
   });
+  if (
+    normalizedPatch.statusIndicatorSkin !== undefined &&
+    !opts?.fromRemote &&
+    skinChanged
+  ) {
+    emitLocalAppearanceChange(
+      { statusIndicatorSkin: normalizedPatch.statusIndicatorSkin },
+      { immediate: true },
+    );
+  }
 }
 
 export function applyThemeAttribute(choice: ThemeChoice): void {
