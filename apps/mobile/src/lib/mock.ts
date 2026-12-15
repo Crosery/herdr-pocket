@@ -2,7 +2,7 @@
  * In-memory fake relay used when the server URL is `mock://demo`.
  * Lets the whole UI be demoed without a relay or a computer.
  */
-import { createDemoRestoreSettings } from "./restoreSettings";
+import { createDemoRestoreSettings } from "./restoreSettings.ts";
 import {
   createDemoToolUpdates,
   livePeer,

@@ -8,27 +8,10 @@ import {
   type XiaoyangFramePose,
 } from "../lib/xiaoyangMotionEngine";
 
-// Pause dynamic companion motion ONLY when the window is genuinely hidden/minimized,
-// explicit low-power/calm mode is active, or OS prefers-reduced-motion is enabled.
-// Never freeze visible avatars merely because the user read the screen for 45s (`data-user-idle`)
-// or clicked an adjacent window while keeping Herdr Pocket visible (`data-blurred` / `data-window-idle`).
-const PAUSE_ROOT_ATTRS = [
-  "data-idle",
-  "data-calm",
-  "data-window-hidden",
-] as const;
+import { MOTION_PAUSE_ROOT_ATTRS, isMotionPausedInEnvironment } from "../lib/layout";
 
-export function isMotionPausedInEnvironment(reducedMotion: boolean): boolean {
-  if (reducedMotion) return true;
-  if (typeof document === "undefined") return true;
-  if (document.visibilityState !== "visible") return true;
-  const root = document.documentElement;
-  for (const attr of PAUSE_ROOT_ATTRS) {
-    const val = root.getAttribute(attr);
-    if (val !== null && val !== "0" && val !== "false") return true;
-  }
-  return false;
-}
+const PAUSE_ROOT_ATTRS = MOTION_PAUSE_ROOT_ATTRS;
+export { isMotionPausedInEnvironment };
 
 /**
  * React hook mirroring XiaoyangLivingSvg's exact pause conditions (prefers-reduced-motion,

@@ -293,6 +293,26 @@ export function useLowPower(): boolean {
   return computeLowPowerActive(mode, power);
 }
 
+// Pause dynamic companion motion ONLY when the window is genuinely hidden/minimized,
+// explicit low-power/calm mode is active, or OS prefers-reduced-motion is enabled.
+export const MOTION_PAUSE_ROOT_ATTRS = [
+  "data-idle",
+  "data-calm",
+  "data-window-hidden",
+] as const;
+
+export function isMotionPausedInEnvironment(reducedMotion: boolean): boolean {
+  if (reducedMotion) return true;
+  if (typeof document === "undefined") return true;
+  if (document.visibilityState !== "visible") return true;
+  const root = document.documentElement;
+  for (const attr of MOTION_PAUSE_ROOT_ATTRS) {
+    const val = root.getAttribute(attr);
+    if (val !== null && val !== "0" && val !== "false") return true;
+  }
+  return false;
+}
+
 export function useEnergyAttributes(): void {
   const hidden = useWindowHidden();
   const saver = useLowPower();

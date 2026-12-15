@@ -15,7 +15,7 @@ const RUN_TIMEOUT_MS = 60_000; // Hard ceiling per isolated test process, never 
 
 const cases = [
   { id: "brand/drop-finding", file: "scripts/verify/brand-hygiene-watchdog.mjs", test: UI_GUARD,
-    target: /brand sentinel detects/, from: "if (m) {", to: "if (false && m) {" },
+    target: /brand sentinel detects/, from: "for (const match of text.matchAll(rule.regex)) {", to: "for (const match of [].slice(0)) {" },
   { id: "peer/omit-reset", file: "apps/hostd/src/peers.ts", test: PEER_TEST,
     target: /seeded bare peer command property/, from: "new|clear|reset|fresh|compact", to: "new|clear|fresh|compact" },
   { id: "peer/allow-new", file: "apps/hostd/src/peers.ts", test: PEER_TEST,
@@ -29,24 +29,35 @@ const cases = [
     from: "const right = width - insetX - w;", to: "const right = width - w;" },
   { id: "sessionRestore/duplicate-resume", file: RESTORE, test: RESTORE_TEST, target: /200 concurrent clicks/,
     from: "const inflight = this.inFlightManualResumes.get(coalesceKey);", to: "const inflight = undefined;" },
-  { id: "sessionRestore/lose-working-tier", file: RESTORE, test: RESTORE_TEST, target: /restores working tier from recent/,
-    from: "const SHUTDOWN_TEARDOWN_WORKING_GRACE_MS = 30_000;", to: "const SHUTDOWN_TEARDOWN_WORKING_GRACE_MS = 0;" },
+  { id: "sessionRestore/lose-working-tier", file: RESTORE, test: "apps/hostd/test/restart-continuation-and-crash-cut.test.ts",
+    target: /an intervening structural save preserves a correlated/,
+    from: "const workAt = (newest ? sidecar.working[addr] : undefined) ?? (correlated ? recent : undefined);",
+    to: "const workAt = undefined;" },
+  { id: "motion/freeze-on-battery", file: "apps/desktop/src/lib/layout.ts", test: "apps/desktop/test/desktop-motion-anti-freeze.test.ts",
+    target: /computeLowPowerActive/, from: "return mode === \"on\" || (mode === \"auto\" && Boolean(power.systemLowPower));",
+    to: "return mode === \"on\" || (mode === \"auto\" && (power.onBattery || power.systemLowPower));" },
 ];
 
 // Activate the continuation contract as soon as its module arrives. Missing tests or a
 // changed guard must block the gate rather than silently shrinking its denominator.
-function continuationCase() {
+function continuationCases() {
   const file = "apps/hostd/src/restartContinue.ts";
-  if (!existsSync(join(REPO_ROOT, file))) return null;
+  if (!existsSync(join(REPO_ROOT, file))) return [];
   const dir = "apps/hostd/test";
   const tests = readdirSync(join(REPO_ROOT, dir)).filter(name => name.endsWith(".test.ts") &&
-    (/restart[-_]?continue/i.test(name) || readFileSync(join(REPO_ROOT, dir, name), "utf8").includes("/restartContinue.ts")));
+    (/restart[-_]?continu/i.test(name) || readFileSync(join(REPO_ROOT, dir, name), "utf8").includes("restartContinue")));
   if (!tests.length) throw new Error(`${file} exists without continuation coverage`);
-  const source = readFileSync(join(REPO_ROOT, file), "utf8");
-  const branch = /^(\s*if\s*\([^\n]+?\)\s*return\s+)(true|false);/m.exec(source);
-  if (!branch) throw new Error(`No continuation guard found in ${file}. Update the mutation site.`);
-  return { id: "restartContinue/invert-guard", file, test: tests.map(name => `${dir}/${name}`), target: /./,
-    from: branch[0], to: `${branch[1]}${branch[2] === "true" ? "false" : "true"};` };
+  const testPaths = tests.map(name => `${dir}/${name}`);
+  return [
+    { id: "restartContinue/skip-approval-veto", file, test: testPaths,
+      target: /approval, trust, auth, draft/,
+      from: "const blocked = veto(screen);",
+      to: "const blocked = null;" },
+    { id: "restartContinue/skip-durable-claim", file, test: testPaths,
+      target: /a failed durable claim vetoes writes/,
+      from: "const rejected = launch.claim(ready.target.pid!);",
+      to: "const rejected = undefined;" },
+  ];
 }
 
 // Node's test reporter API exposes the cause separately from the runner's ERR_TEST_FAILURE.
@@ -125,9 +136,9 @@ function exercise(temp, plan) {
 }
 
 function main() {
-  const continuation = continuationCase();
-  if (!continuation) console.log("[mutation] RESERVED restartContinue (module not present, excluded from score)");
-  const plans = continuation ? [...cases, continuation] : cases;
+  const continuation = continuationCases();
+  if (!continuation.length) console.log("[mutation] RESERVED restartContinue (module not present, excluded from score)");
+  const plans = [...cases, ...continuation];
   const base = join(REPO_ROOT, "dist");
   mkdirSync(base, { recursive: true });
   const temp = mkdtempSync(join(base, "mutants-"));

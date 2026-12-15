@@ -166,7 +166,7 @@ function measure(selector) {
   const bars = [...document.querySelectorAll(".v3-asst-topbar")].filter(visible);
   if (bars.length !== 1) throw new Error(`Expected one visible assistant topbar, found ${bars.length}`);
   const bar = bars[0];
-  const center = bar.querySelector('[data-testid="assistant-profile-toggle"]');
+  const center = bar.querySelector(".v3-asst-switcher") ?? bar.querySelector('[data-testid="assistant-profile-toggle"]');
   if (!center || !visible(center)) throw new Error("Missing center control");
   const controls = 'button,a[href],input,select,[role="button"],[role="tab"],[role="switch"],[role="menuitem"],[tabindex="0"]';
   const items = [...bar.querySelectorAll(controls)].filter(el => {
@@ -219,8 +219,10 @@ const profile = byId("assistant-dot-companion-card");
 const toggle = byId("assistant-profile-toggle");
 const drawer = byId("assistant-drawer");
 const close = `${drawer} [aria-label="关闭面板"]`;
-const automation = byId("assistant-automation-space");
-const schedule = byId("dot-quick-automation");
+const abilities = byId("assistant-abilities-space");
+const abilitiesBtn = byId("assistant-abilities-btn");
+const memoriesBtn = byId("assistant-memories-btn");
+const chatBtn = byId("assistant-chat-btn");
 
 async function exercise(send, url, server, dir, report) {
   const { width, height, theme } = report;
@@ -290,39 +292,52 @@ async function exercise(send, url, server, dir, report) {
     if (await shown(stage)) throw new Error("Expected a fresh demo work page before entering the assistant");
     await click("chat", entry, visible(`${stage} .asst-composer-wrap`));
     await shot("chat");
-    if (await shown(profile)) await click("hide status", toggle, `!${visible(profile)}`);
-    await click("show status", toggle, visible(profile));
-    await click("memory", byId("dot-quick-memories"), visible(byId("assistant-inline-memories-space")));
-    await click("connectors", byId("assistant-space-tab-connectors"), visible(byId("assistant-connector-space")));
-    const back = `!${visible(drawer)} && ${visible(`${stage} .asst-composer-wrap`)}`;
-    await click("close connectors", close, back);
-    await click("schedule", schedule, visible(automation));
-    const presets = await evaluate(`Array.from(document.querySelectorAll('${automation} [data-preset]'), r => r.dataset.preset)`);
+    // Verify simplified 3-tab center switcher labels (对话 / 记忆 / 能力) and zero retired copy or ugly sidebar sleeping block
+    const navCheck = await evaluate(`(() => {
+      const labels = Array.from(document.querySelectorAll('.v3-asst-switcher button'), b => b.textContent.trim());
+      const hasUglySleeping = Boolean(document.querySelector('[data-testid="sidebar-sleeping-sessions"]'));
+      const text = document.body.innerText || '';
+      const banned = ['\u8fde\u63a5\u5668', '\u5b9a\u65f6\u4e0e\u8fde\u63a5', '\u5de5\u5177\u7bb1', '\u914d\u7f6e'].filter(w => text.includes(w));
+      return { labels, hasUglySleeping, banned };
+    })()`);
+    if (navCheck.labels.join("/") !== "对话/记忆/能力") throw new Error(`Unexpected center switcher tabs: ${navCheck.labels.join("/")}`);
+    if (navCheck.hasUglySleeping) throw new Error("Removed sidebar-sleeping-sessions reappeared");
+    if (navCheck.banned.length) throw new Error(`Retired UI wording visible: ${navCheck.banned.join(", ")}`);
+
+    if (await shown(profile)) await click("hide profile", toggle, `!${visible(profile)}`);
+    await click("show profile", toggle, visible(profile));
+    await shot("profile");
+    await click("hide profile again", toggle, `!${visible(profile)}`);
+    await click("memories", memoriesBtn, visible(byId("assistant-inline-memories-space")));
+    await shot("memories");
+    await click("abilities", abilitiesBtn, visible(abilities));
+    const presets = await evaluate(`Array.from(document.querySelectorAll('${abilities} [data-preset]'), r => r.dataset.preset)`);
     if (!presets.length || new Set(presets).size !== presets.length) throw new Error("Missing or duplicate presets");
-    const preset = id => `${automation} [data-preset=${JSON.stringify(id)}] button`;
-    const enabled = id => visible(`${preset(id)}[aria-label^="停用"]`);
-    const disabled = id => `${visible(preset(id))} && !${enabled(id)} &&
-      document.querySelector(${JSON.stringify(preset(id))}).textContent.trim() === '一键启用'`;
+    const preset = id => `${abilities} [data-preset=${JSON.stringify(id)}] [role="switch"]`;
+    const enabled = id => visible(`${preset(id)}[aria-checked="true"]`);
+    const disabled = id => visible(`${preset(id)}[aria-checked="false"]`);
     for (const id of presets) {
       if (!await evaluate(disabled(id))) throw new Error(`Expected an unused demo preset: ${id}`);
       await click(`enable ${id}`, preset(id), enabled(id));
     }
-    await shot("schedule");
-    await click("close schedule", close, back);
-    await click("configuration", byId("assistant-inline-config-btn"), visible(byId("assistant-inline-config-space")));
-    await shot("config");
-    await click("close configuration", close, back);
-    await click("reopen schedule", schedule, visible(automation));
+    await shot("abilities");
+    await click("channels", byId("assistant-space-tab-connectors"), visible(byId("assistant-connector-space")));
+    const back = `!${visible(drawer)} && ${visible(`${stage} .asst-composer-wrap`)}`;
+    await click("close channels", close, back);
+    await click("settings", byId("assistant-inline-config-btn"), visible(byId("assistant-inline-config-space")));
+    await shot("settings");
+    await click("close settings", close, back);
+    await click("reopen abilities", abilitiesBtn, visible(abilities));
     for (const id of presets) {
       if (!await evaluate(enabled(id))) throw new Error(`Preset did not persist: ${id}`);
       await click(`disable ${id}`, preset(id), disabled(id));
     }
     await click("close after disabling", close, back);
-    await click("verify disabled presets", schedule, visible(automation));
+    await click("verify disabled presets", abilitiesBtn, visible(abilities));
     for (const id of presets) {
       if (!await evaluate(disabled(id))) throw new Error(`Disabled preset returned: ${id}`);
     }
-    await click("back to chat", close, back);
+    await click("back to chat", chatBtn, back);
     ensureHealthy();
   } catch (e) {
     if (!report.errors.includes(e.message)) report.errors.push(e.message);

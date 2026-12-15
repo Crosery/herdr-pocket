@@ -1296,10 +1296,24 @@ export function DesktopShell({
       syncFocusAttr();
       syncSpaces();
     };
+    // macOS WKWebView can fire `blur` (e.g. native context menu / sheet / child WebView) without
+    // delivering a matching `focus` when the user clicks or types back in. Recover focus immediately
+    // on real user interaction so `data-app-focused="false"` and `data-window-idle="1"` never latch.
+    const onUserInteract = () => {
+      if (typeof document === "undefined" || isWindowEffectivelyHidden()) return;
+      if (
+        document.documentElement.dataset.appFocused === "false" ||
+        document.documentElement.dataset.windowIdle === "1"
+      ) {
+        syncFocusAttr(true, true);
+      }
+    };
     syncFocusAttr();
     const timer = window.setInterval(syncSpaces, 45_000);
     window.addEventListener("focus", onFocus);
     window.addEventListener("blur", onBlur);
+    window.addEventListener("pointerdown", onUserInteract, { passive: true, capture: true });
+    window.addEventListener("keydown", onUserInteract, { passive: true, capture: true });
     window.addEventListener("resize", invalidateActiveTerminalPaneBox);
     document.addEventListener("visibilitychange", onVisibilityChange);
 
@@ -1355,6 +1369,8 @@ export function DesktopShell({
       window.clearInterval(timer);
       window.removeEventListener("focus", onFocus);
       window.removeEventListener("blur", onBlur);
+      window.removeEventListener("pointerdown", onUserInteract, { capture: true });
+      window.removeEventListener("keydown", onUserInteract, { capture: true });
       window.removeEventListener("resize", invalidateActiveTerminalPaneBox);
       document.removeEventListener("visibilitychange", onVisibilityChange);
       if (typeof document !== "undefined") {

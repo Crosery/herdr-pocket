@@ -15,20 +15,20 @@ const SCAN_DIRS = [
 const SCAN_EXTENSIONS = new Set([".ts", ".tsx", ".js", ".jsx", ".mjs", ".css", ".md", ".html"]);
 
 /**
- * Only flag user-facing release notes from v0.3.32+ (keep historical archived release notes untouched)
- * while scanning ALL live UI/prompt source files in full.
+ * Scan ALL live UI/prompt source files AND every release announcement under `docs/releases/`
+ * (starting from v0.3.31 onward, and every future release) so no update modal or GitHub Release
+ * can ever mention another product or project name.
  */
 function shouldScanFile(relPosix) {
   if (!SCAN_EXTENSIONS.has(extname(relPosix))) return false;
   if (relPosix.startsWith("docs/releases/")) {
-    // Enforce strictly on v0.3.32+ release announcements and future releases.
     const m = /^docs\/releases\/v(\d+)\.(\d+)\.(\d+)/.exec(relPosix);
     if (!m) return true;
     const major = Number(m[1]);
     const minor = Number(m[2]);
     const patch = Number(m[3]);
     if (major === 0 && minor < 3) return false;
-    if (major === 0 && minor === 3 && patch < 32) return false;
+    if (major === 0 && minor === 3 && patch < 31) return false;
   }
   return true;
 }

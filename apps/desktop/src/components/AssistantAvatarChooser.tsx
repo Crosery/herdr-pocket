@@ -249,10 +249,10 @@ export const AssistantAvatarChooser = memo(function AssistantAvatarChooser({
   useEffect(() => {
     if (!playCustomMotion) return;
     const syncPlayback = () => {
-      const focused =
+      const canPlay =
         typeof document !== "undefined" &&
         document.visibilityState === "visible" &&
-        document.documentElement.dataset.appFocused !== "false";
+        !motionPaused;
       for (const [idx, ref] of [
         [0, videoRef0] as const,
         [1, videoRef1] as const,
@@ -263,7 +263,7 @@ export const AssistantAvatarChooser = memo(function AssistantAvatarChooser({
         if (slotSrc && v.readyState >= 2) {
           markVideoSlotReady(idx, slotSrc);
         }
-        if (focused) {
+        if (canPlay) {
           void v.play().catch(() => {});
         } else {
           v.pause();
@@ -273,13 +273,13 @@ export const AssistantAvatarChooser = memo(function AssistantAvatarChooser({
     syncPlayback();
     document.addEventListener("visibilitychange", syncPlayback);
     window.addEventListener("focus", syncPlayback);
-    window.addEventListener("blur", syncPlayback);
+    window.addEventListener("pointerdown", syncPlayback, { passive: true, capture: true });
     return () => {
       document.removeEventListener("visibilitychange", syncPlayback);
       window.removeEventListener("focus", syncPlayback);
-      window.removeEventListener("blur", syncPlayback);
+      window.removeEventListener("pointerdown", syncPlayback, { capture: true });
     };
-  }, [markVideoSlotReady, playCustomMotion, videoState.slots]);
+  }, [markVideoSlotReady, motionPaused, playCustomMotion, videoState.slots]);
 
   const playPop = useCallback(() => {
     if (reducedMotion || prefersReducedMotion()) return;

@@ -32,11 +32,11 @@ test("the release agreement links a complete real-browser acceptance prompt and 
 });
 
 test("brand sentinel detects a forbidden UI label with the actual watchdog", () => {
-  // Derive a positive control from the active policy without copying brand names into fixtures.
-  const rule = FORBIDDEN_BRAND_PATTERNS.find(r => r.releaseNotesRegex && !r.jsxOnly);
+  // Derive positive controls from Unicode codepoints without placing literal external names in fixtures.
+  const rule = FORBIDDEN_BRAND_PATTERNS.find(r => r.id === "external_name");
   assert.ok(rule);
-  const sample = rule.label.match(/\(([^ )/]+)/)?.[1];
-  assert.ok(sample);
+  const sample = String.fromCharCode(0x4f, 0x72, 0x63, 0x61);
+  const retired = "\u8fde\u63a5\u5668";
   const base = join(root, "dist");
   mkdirSync(base, { recursive: true });
   const temp = mkdtempSync(join(base, "brand-test-"));
@@ -48,6 +48,8 @@ test("brand sentinel detects a forbidden UI label with the actual watchdog", () 
     assert.deepEqual(scanBrandHygiene(temp), { scannedFiles: 1, findings: [] });
     writeFileSync(file, `<span>${sample}</span>`);
     assert.deepEqual(scanBrandHygiene(temp).findings.map(f => [f.ruleId, f.line]), [[rule.id, 1]]);
+    writeFileSync(file, `<span>${retired}</span>`);
+    assert.deepEqual(scanBrandHygiene(temp).findings.map(f => [f.ruleId, f.line]), [["retired_client_copy", 1]]);
   } finally {
     rmSync(temp, { recursive: true, force: true });
   }

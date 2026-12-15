@@ -2497,72 +2497,42 @@ html[data-app-focused="false"] *::after {
   animation-play-state: paused !important;
 }
 
-/* Detach endless decorative/spinner animations completely under idle/calm/blurred/user-idle so WKWebView's
-   120Hz ProMotion CVDisplayLink can stop while keeping colored dots, rings, and icons clearly visible. */
+/* Detach endless decorative/spinner animations only when genuinely hidden (data-idle) or explicit
+   low-power (data-calm) so visible windows never freeze active status dots, avatars, or live shimmers. */
 :root[data-idle] .status-dot.breathe,
 :root[data-calm] .status-dot.breathe,
-:root[data-blurred] .status-dot.breathe,
-:root[data-user-idle] .status-dot.breathe,
 :root[data-idle] .xiaoyang-orb .ring-outer,
 :root[data-calm] .xiaoyang-orb .ring-outer,
-:root[data-blurred] .xiaoyang-orb .ring-outer,
-:root[data-user-idle] .xiaoyang-orb .ring-outer,
 :root[data-idle] .xiaoyang-orb img,
 :root[data-calm] .xiaoyang-orb img,
-:root[data-blurred] .xiaoyang-orb img,
-:root[data-user-idle] .xiaoyang-orb img,
 :root[data-idle] .web-ai-dot,
 :root[data-calm] .web-ai-dot,
-:root[data-blurred] .web-ai-dot,
-:root[data-user-idle] .web-ai-dot,
 :root[data-idle] .update-toast-fill.pulse,
 :root[data-calm] .update-toast-fill.pulse,
-:root[data-blurred] .update-toast-fill.pulse,
-:root[data-user-idle] .update-toast-fill.pulse,
 :root[data-idle] .act-spin,
 :root[data-calm] .act-spin,
 :root[data-idle] .chat-typing-dots span,
 :root[data-calm] .chat-typing-dots span,
 :root[data-idle] .sub-cat-dot,
 :root[data-calm] .sub-cat-dot,
-:root[data-blurred] .sub-cat-dot,
-:root[data-user-idle] .sub-cat-dot,
 :root[data-idle] .sub-pop-refresh svg.spin,
 :root[data-calm] .sub-pop-refresh svg.spin,
-:root[data-blurred] .sub-pop-refresh svg.spin,
-:root[data-user-idle] .sub-pop-refresh svg.spin,
 :root[data-idle] .port-pill-dot,
 :root[data-calm] .port-pill-dot,
-:root[data-blurred] .port-pill-dot,
-:root[data-user-idle] .port-pill-dot,
 :root[data-idle] .port-pop-refresh svg.spin,
 :root[data-calm] .port-pop-refresh svg.spin,
-:root[data-blurred] .port-pop-refresh svg.spin,
-:root[data-user-idle] .port-pop-refresh svg.spin,
 :root[data-idle] .t3-live-shine,
 :root[data-calm] .t3-live-shine,
-:root[data-blurred] .t3-live-shine,
-:root[data-user-idle] .t3-live-shine,
 :root[data-idle] .inst-ic-dot,
 :root[data-calm] .inst-ic-dot,
-:root[data-blurred] .inst-ic-dot,
-:root[data-user-idle] .inst-ic-dot,
 :root[data-idle] .aib-pulse-dot,
 :root[data-calm] .aib-pulse-dot,
-:root[data-blurred] .aib-pulse-dot,
-:root[data-user-idle] .aib-pulse-dot,
 :root[data-idle] .tour-spotlight-ring,
 :root[data-calm] .tour-spotlight-ring,
-:root[data-blurred] .tour-spotlight-ring,
-:root[data-user-idle] .tour-spotlight-ring,
 :root[data-idle] .pk-spin,
 :root[data-calm] .pk-spin,
-:root[data-blurred] .pk-spin,
-:root[data-user-idle] .pk-spin,
 :root[data-idle] .mm-spin,
 :root[data-calm] .mm-spin,
-:root[data-blurred] .mm-spin,
-:root[data-user-idle] .mm-spin,
 :root[data-idle] .call-mini-wave span,
 :root[data-calm] .call-mini-wave span,
 :root[data-blurred] .call-mini-wave span,
@@ -10731,7 +10701,8 @@ html[data-app-focused="false"] .ext-detail-stage,
   min-width: 0;
   isolation: isolate;
 }
-.is-centered-dot .v3-asst-body > :is(.v3-dot-card, .v3-dot-drawer) {
+.is-centered-dot .v3-asst-body > .v3-dot-card,
+.is-centered-dot .v3-asst-body > .v3-dot-drawer {
   position: relative;
   flex: none;
   box-sizing: border-box;
@@ -10749,6 +10720,18 @@ html[data-app-focused="false"] .ext-detail-stage,
   flex-direction: column;
   contain: layout style paint;
   animation: asst-pane-enter 170ms cubic-bezier(.2,.7,.25,1);
+}
+html[data-app-focused="false"] .is-centered-dot .v3-asst-body > .v3-dot-card,
+html[data-app-focused="false"] .is-centered-dot .v3-asst-body > .v3-dot-drawer,
+:root[data-idle] .is-centered-dot .v3-asst-body > .v3-dot-card,
+:root[data-idle] .is-centered-dot .v3-asst-body > .v3-dot-drawer,
+:root[data-calm] .is-centered-dot .v3-asst-body > .v3-dot-card,
+:root[data-calm] .is-centered-dot .v3-asst-body > .v3-dot-drawer,
+:root[data-blurred] .is-centered-dot .v3-asst-body > .v3-dot-card,
+:root[data-blurred] .is-centered-dot .v3-asst-body > .v3-dot-drawer,
+:root[data-user-idle] .is-centered-dot .v3-asst-body > .v3-dot-card,
+:root[data-user-idle] .is-centered-dot .v3-asst-body > .v3-dot-drawer {
+  animation: none !important;
 }
 .is-centered-dot .v3-asst-body.is-exclusive > .v3-asst-center { display: none; }
 .is-centered-dot .v3-asst-body.is-exclusive > :is(.v3-dot-drawer, .v3-dot-card) { margin-inline: auto; }
