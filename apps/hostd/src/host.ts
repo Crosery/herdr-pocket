@@ -1,3 +1,4 @@
+import { AcpAssistantRunner } from "./acpAssistantRunner.ts";
 import { ensureExperimentalHrpCollabSkill } from "./hrpSkill.ts";
 import { HostMetricsSampler } from "./hostMetrics.ts";
 import { PeerTimeline, peerEnvelope, peerReplyEnvelope } from "./peerTimeline.ts";
@@ -235,6 +236,8 @@ const MUTATING = new Set([
   "cu.install",
   "cu.setup",
   "cu.setEnabled",
+  "acp.prompt",
+  "acp.cancel",
 ]);
 
 /** Equal-jitter exponential reconnect backoff preventing thundering-herd storms after relay restarts. */
@@ -612,6 +615,7 @@ export class Host {
   private activeUploadRpcs = 0;
   toolUpdater: ToolUpdateManager;
   sessionRestorer: AgentSessionRestorer;
+  private acpRunner = new AcpAssistantRunner();
   unifloSupervisor: UnifloDaemonSupervisor;
   private sendQueues = new Map<
     string,
@@ -1521,6 +1525,7 @@ export class Host {
     this.failAllCalls("offline: host stopped");
     this.flushLogs();
     this.sessionRestorer.stop();
+    void this.acpRunner.close().catch(() => undefined);
     this.unifloSupervisor.stop();
     this.hc.stop();
     this.herdr.stop();
@@ -7339,6 +7344,65 @@ export class Host {
         }
         throw err;
       }
+    },
+    "acp.harnesses": async (p) => {
+      const harnesses = await this.acpRunner.discoverAcpHarnesses({
+        cwd: homedir(),
+        refresh: p?.refresh === true,
+      });
+      return { harnesses };
+    },
+    "acp.models": async (p) => {
+      const harness = typeof p?.harness === "string" ? p.harness.trim() : "";
+      if (!harness) {
+        throw new RpcFailure("bad_request", "harness is required");
+      }
+      try {
+        const models = await this.acpRunner.listModels(harness, {
+          cwd: homedir(),
+          refresh: p?.refresh === true,
+        });
+        return { harness, models };
+      } catch (err) {
+        return { harness, models: [], error: (err as Error).message };
+      }
+    },
+    "acp.prompt": async (p) => {
+      this.writable();
+      const sessionKey = typeof p?.sessionKey === "string" && p.sessionKey.trim() ? p.sessionKey.trim() : "assistant:main";
+      const prompt = typeof p?.prompt === "string" ? p.prompt : "";
+      const harness = typeof p?.harness === "string" && p.harness.trim() ? p.harness.trim() : "omp";
+      if (!prompt.trim()) {
+        throw new RpcFailure("bad_request", "prompt is required");
+      }
+      const res = await this.acpRunner.runPromptWithFallback({
+        sessionKey,
+        prompt,
+        system: typeof p?.system === "string" ? p.system : undefined,
+        harness,
+        model: typeof p?.model === "string" && p.model.trim() ? p.model.trim() : undefined,
+        effort: typeof p?.effort === "string" && p.effort.trim() ? p.effort.trim() : undefined,
+        fallbacks: Array.isArray(p?.fallbacks) ? p.fallbacks : undefined,
+        fallbackToRelayModel: true,
+        permissionMode: p?.permissionMode === "ask" ? "ask" : "auto",
+        cwd: typeof p?.cwd === "string" && p.cwd.trim() ? p.cwd.trim() : homedir(),
+        timeoutMs: typeof p?.timeoutMs === "number" && Number.isFinite(p.timeoutMs) ? p.timeoutMs : undefined,
+      });
+      return {
+        ok: res.ok,
+        text: res.text,
+        usedHarness: res.usedHarness,
+        usedModel: res.usedModel,
+        fellBack: res.fellBack,
+        fallbackReason: res.fallbackReason,
+        fallbackToModelMode: res.ok ? false : res.fallbackToModelMode,
+        steps: res.steps,
+        ...(!res.ok ? { error: res.error } : {}),
+      };
+    },
+    "acp.cancel": async (p) => {
+      const sessionKey = typeof p?.sessionKey === "string" && p.sessionKey.trim() ? p.sessionKey.trim() : "assistant:main";
+      return { ok: this.acpRunner.cancel(sessionKey) };
     },
     "restore.list": async (p) => {
       if (!this.sources.includes("hc")) {

@@ -55,6 +55,7 @@ import { Store, type PairCodeRow } from "./store.ts";
 import { issueSetupCode, type SetupInfo } from "./setup.ts";
 import { joinLanding, notFoundLanding, pairLanding, type LandingPage } from "./landing.ts";
 import { Assistant, type AssistantOptions } from "./assistant/assistant.ts";
+import { SideAssistant, type SideAuditRecord } from "./assistant/sideAssistant.ts";
 import { buildHostTasksFromBody, filterAndSortHostTasks, parseHostTaskListQuery } from "./hostTasks.ts";
 import { listModels, makeLlm, testModel, type Llm, type LlmTarget } from "./assistant/llm.ts";
 import { ConfigError, ConfigStore, Sealer, type EffectiveConfig } from "./assistant/configstore.ts";
@@ -95,6 +96,8 @@ export interface RelayOptions {
   assistant?: { targets: LlmTarget[]; name?: string; firstByteMs?: number };
   /** Injected model for tests; wins over `assistant`. */
   llm?: Llm;
+  /** Optional dedicated fake model for SideAssistant in tests (prevents stealing main sequential `llm` mocks). */
+  sideLlm?: Llm;
   /** Live voice (MOSS-Live or an OpenAI Realtime service); off when unset. Phones can change it. */
   live?: LiveConfig;
   /** Optional server-configured multi-provider web search / smart fetch settings. */
@@ -286,6 +289,7 @@ export class Relay {
   private notifyWss: WebSocketServer;
   private notifySubs = new Set<{ ws: WebSocket; missedPongs: number }>();
   readonly assistant: Assistant;
+  private sideAssistant: SideAssistant;
   /** Models, keys, voice and prompt edits as phones set them, over the server's own settings. */
   readonly config: ConfigStore;
   private readonly workspace: ReturnType<Store["workspace"]>;
@@ -397,6 +401,81 @@ export class Relay {
         s.ws.send(data);
       }
     });
+    this.sideAssistant = this.buildSideAssistant();
+    this.wireSideAssistant();
+  }
+
+  private buildSideAssistant(): SideAssistant {
+    const subCfg = this.eff.subAssistant;
+    const mainLlm = this.opts.llm ? this.opts.sideLlm : this.buildLlm();
+    const subModel = this.opts.llm ? this.opts.sideLlm : this.buildSubLlm();
+    return new SideAssistant({
+      llm: mainLlm,
+      subModel,
+      memoryMesh: this.memoryMesh,
+      workspace: this.workspace,
+      debounceMs: subCfg.debounceMs,
+      signSchedule: (data) => this.config.hmacAnchor(data),
+      onMemoryChanged: (revision) => this.toViewers({ type: "assistant_memories", revision, by: "assistant" }),
+      onWorkspaceChanged: (version) => this.toViewers({ type: "assistant_workspace", version }),
+      onAudit: (rec: SideAuditRecord) => {
+        this.assistant.recordSideAudit({
+          id: rec.id,
+          ts: rec.ts,
+          sourceKind: rec.sourceKind,
+          summary: rec.summary,
+          memoryOps: rec.memoryOps.map((m) => ({
+            op: m.action,
+            title: m.topicKey ?? m.id,
+            nodeId: m.id,
+            evidence: m.evidence,
+          })),
+          calendarOps: rec.calendarOps.map((c) => ({
+            op: c.action,
+            title: c.title,
+            taskId: c.taskId,
+            evidence: c.evidence,
+          })),
+          ...(rec.wokeMain
+            ? { wokeMain: { topic: rec.summary, reason: rec.summary, urgency: "normal" } }
+            : {}),
+          ...(rec.skippedReason ? { skippedReason: rec.skippedReason } : {}),
+        });
+      },
+      onWakeMain: (wake) => {
+        if (this.eff.subAssistant.autoWake === false) return false;
+        this.assistant.emitSideWakeNotice({
+          topic: wake.topic,
+          reason: wake.reason,
+          urgency: wake.urgency,
+          body: wake.prompt,
+        });
+        return true;
+      },
+      isReplied: (ev) => {
+        const ts = (ev as { receivedAt?: number }).receivedAt;
+        return typeof ts === "number" ? this.assistant.hasOwnerRepliedAfter(ts) : false;
+      },
+    });
+  }
+
+  private wireSideAssistant(): void {
+    this.assistant.setSideAssistantHook((ev) => {
+      if (this.eff.subAssistant.enabled === false) return;
+      void this.sideAssistant.enqueue({
+        sourceKind: ev.sourceKind,
+        speaker: ev.speaker,
+        text: ev.userText,
+        ...(ev.reply ? { reply: ev.reply } : {}),
+        dedupKey: ev.dedupKey || `${ev.sourceKind}:${Date.now()}:${ev.userText.slice(0, 64)}`,
+        ...(ev.urgent ? { urgent: true, important: true } : {}),
+        ...(ev.sourceAgentKey ? { sourceAgentKey: ev.sourceAgentKey } : {}),
+        ...(ev.sourceTaskId ? { sourceTaskId: ev.sourceTaskId } : {}),
+      });
+    });
+    this.assistant.setRecurringAdvanceHook((taskId, dueAtMs) => {
+      this.sideAssistant.advanceRecurringTask(taskId, dueAtMs);
+    });
   }
 
   /** The model client for what is in force (tests inject their own). */
@@ -441,6 +520,10 @@ export class Relay {
       name: this.eff.name,
       voice: !!this.eff.live?.apiKey,
     });
+    const prevSide = this.sideAssistant;
+    this.sideAssistant = this.buildSideAssistant();
+    this.wireSideAssistant();
+    void prevSide.close().catch(() => undefined);
     this.events.record({ kind: "config", level: "info", msg: `${by}: ${change}` });
     this.toViewers({ type: "assistant_config", rev: this.eff.view.rev, by, what });
   }
@@ -475,6 +558,7 @@ export class Relay {
     // Sockets report their close after the store is gone; they have nothing left to record.
     this.closing = true;
     this.syncHeartbeat();
+    void this.sideAssistant.close().catch(() => undefined);
     this.assistant.close();
     endAllCalls();
     for (const s of this.notifySubs) s.ws.terminate();

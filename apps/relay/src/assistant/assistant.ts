@@ -484,6 +484,7 @@ export class Assistant {
   private connectors: AssistantConnectorConfig[] = [];
   private sideAudit: SideAssistantAuditEntry[] = [];
   private sideHook?: SideAssistantEnqueueFn;
+  private recurringAdvanceHook?: (taskId: string, dueAtMs: number) => void;
   private closed = false;
   name: string;
 
@@ -540,6 +541,21 @@ export class Assistant {
   /** Registers the Ibuki-style background sub-assistant ("从助理") hook. */
   setSideAssistantHook(hook: SideAssistantEnqueueFn | undefined): void {
     this.sideHook = hook;
+  }
+
+  /** Registers the callback invoked after a scheduled recurring calendar task completes to advance its next run. */
+  setRecurringAdvanceHook(hook: ((taskId: string, dueAtMs: number) => void) | undefined): void {
+    this.recurringAdvanceHook = hook;
+  }
+
+  /** True when the owner has already replied in foreground chat after the given timestamp. */
+  hasOwnerRepliedAfter(ts: number): boolean {
+    for (let i = this.items.length - 1; i >= 0; i -= 1) {
+      const it = this.items[i]!;
+      if (it.ts <= ts) break;
+      if (it.role === "user" && !it.error) return true;
+    }
+    return false;
   }
 
   getSubAssistantRuntime(): { llm?: Llm; config?: AssistantSubAssistantConfig } {
@@ -3705,6 +3721,11 @@ export class Assistant {
         details: splitNotice.details,
       });
       this.appendCalendarTaskResult(fence, rawReply, { persistExecutionResult: true });
+      try {
+        this.recurringAdvanceHook?.(currentCheck.latest.id, fence.dueAt);
+      } catch {
+        // Non-fatal: recurrence advancement must never fail the already-delivered calendar result.
+      }
       // Auto-record one canonical evolving memory node bound to this calendar task if the run didn't already write one.
       if (r.capturedMemoryIds.length === 0) {
         try {
