@@ -6,6 +6,7 @@ import {
   ArrowUp,
   ArrowUpRight,
   Bell,
+  Brain,
   CalendarPlus,
   Check,
   CheckCircle2,
@@ -74,6 +75,7 @@ import { native } from "../lib/native";
 import {
   acquireAssistantWatch,
   assistantConfigStore,
+  assistantMemoryStore,
   assistantStore,
   clearAssistantThread,
   decideAssistantAction,
@@ -101,6 +103,7 @@ import { useComposerInput } from "../lib/composerKeys";
 import { isMockServer } from "../lib/mock";
 import { liveStore, settingsStore } from "../lib/store";
 import "../styles/assistant-call.css";
+import "../styles/assistant-memory.css";
 
 const SUGGESTIONS = [
   "嗨，先认识一下我的工作习惯？",
@@ -227,6 +230,11 @@ export function AssistantView({
   const voice = assistantStore.use((s) => s.voice);
   const loaded = assistantStore.use((s) => s.loaded);
   const reminders = assistantStore.use((s) => s.reminders);
+  const memorySummary = assistantStore.use((s) => s.memorySummary);
+  const memoryNodeCount = assistantMemoryStore.use((s) =>
+    s.stats ? s.stats.totalNodes : s.loaded ? s.nodes.length : null,
+  );
+  const memoryCount = memorySummary?.totalNodes ?? memoryNodeCount;
   const link = liveStore.use((s) => s.link);
   const agentsMap = liveStore.use((s) => s.agents);
   const devicesMap = liveStore.use((s) => s.devices);
@@ -713,7 +721,7 @@ export function AssistantView({
         ? "盯着所有电脑 · 文字与语音随时可用"
         : "盯着所有电脑";
   const showCallBtn = (voice || isMockServer(server)) && !inCall;
-  const hasHeaderActions = reminders.length > 0 || showCallBtn || items.length > 0;
+  const hasHeaderActions = true;
   const canSendNow = composer.hasText || attachments.length > 0;
   const convoCtx = useMemo(() => selectLatestConversationContext(items), [items]);
   const liveMood = useMemo(
@@ -811,6 +819,19 @@ export function AssistantView({
               />
             </div>
             <div className="asst-dot-top-actions">
+              <button
+                type="button"
+                className="asst-memory-shortcut"
+                data-testid="assistant-memory-shortcut"
+                title={memoryCount !== null ? `打开云端网状记忆（${memoryCount} 条）` : "打开云端网状记忆"}
+                onClick={() => openSettingsFrame("assistant", "memories")}
+              >
+                <Brain size={13} />
+                <span>记忆</span>
+                {memoryCount !== null ? (
+                  <span className="asst-memory-shortcut-count">{memoryCount}</span>
+                ) : null}
+              </button>
               {reminders.length > 0 ? (
                 <PocketIconButton size="sm" tooltip={`提醒（${reminders.length}）`} onClick={() => setShowReminders(true)}>
                   <Bell size={14} />
@@ -828,7 +849,23 @@ export function AssistantView({
               ) : null}
             </div>
           </div>
-        ) : null
+        ) : (
+          <div className="asst-welcome-top-bar">
+            <button
+              type="button"
+              className="asst-memory-shortcut"
+              data-testid="assistant-memory-shortcut"
+              title={memoryCount !== null ? `打开云端网状记忆（${memoryCount} 条）` : "打开云端网状记忆"}
+              onClick={() => openSettingsFrame("assistant", "memories")}
+            >
+              <Brain size={13} />
+              <span>记忆</span>
+              {memoryCount !== null ? (
+                <span className="asst-memory-shortcut-count">{memoryCount}</span>
+              ) : null}
+            </button>
+          </div>
+        )
       ) : (
         <div className="assistant-pane-header">
           <div className="assistant-pane-meta">
@@ -853,6 +890,15 @@ export function AssistantView({
           </div>
           {hasHeaderActions ? (
             <div className="assistant-pane-actions">
+              <PocketButton
+                size="sm"
+                variant="soft"
+                data-testid="assistant-memory-shortcut"
+                onClick={() => openSettingsFrame("assistant", "memories")}
+              >
+                <Brain size={13} />
+                <span>{memoryCount !== null ? `记忆 ${memoryCount}` : "记忆"}</span>
+              </PocketButton>
               {reminders.length > 0 ? (
                 <PocketButton size="sm" variant="soft" onClick={() => setShowReminders(true)}>
                   <Bell size={13} />

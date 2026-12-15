@@ -34,7 +34,7 @@ import { AgentLink, NoticeBubble, NoticeIcon, noticeLook } from "../../component
 import { RemindersSheet } from "../../components/reminders";
 import { PocketKeyboardAvoidingView } from "../../components/PocketKeyboardAvoidingView";
 import { PocketButton, PocketDialog } from "../../components/pocket";
-import { router, useFocusEffect, useIsFocused } from "expo-router";
+import { router, useFocusEffect, useIsFocused, type Href } from "expo-router";
 import {
   clearAssistant,
   decideAction,
@@ -271,7 +271,7 @@ export default function AssistantScreen() {
       >
         <View style={{ flexDirection: "row", alignItems: "center", justifyContent: "space-between", minHeight: 56 }}>
           {/* Left balanced action */}
-          <View style={{ width: 56, flexDirection: "row", alignItems: "center", justifyContent: "flex-start" }}>
+          <View style={{ width: 78, flexDirection: "row", alignItems: "center", justifyContent: "flex-start" }}>
             <IconTile
               icon="newChat"
               tone="plain"
@@ -297,8 +297,29 @@ export default function AssistantScreen() {
             onPress={() => setPickerOpen(true)}
           />
 
-          {/* Right balanced actions */}
-          <View style={{ width: 56, flexDirection: "row", alignItems: "center", justifyContent: "flex-end", gap: 6 }}>
+          {/* Right balanced actions: subtle Memory Mesh shortcut + Reminders bell */}
+          <View style={{ width: 78, flexDirection: "row", alignItems: "center", justifyContent: "flex-end", gap: 6 }}>
+            <Pressable
+              accessibilityRole="button"
+              accessibilityLabel="记忆网"
+              hitSlop={6}
+              onPress={() => {
+                Keyboard.dismiss();
+                router.push("/assistant-config/memories" as Href);
+              }}
+              style={({ pressed }) => ({
+                width: 36,
+                height: 36,
+                borderRadius: 18,
+                alignItems: "center",
+                justifyContent: "center",
+                backgroundColor: pressed ? p.surface3 : p.surface2,
+                borderWidth: StyleSheet.hairlineWidth,
+                borderColor: p.divider,
+              })}
+            >
+              <MaterialCommunityIcons name="graph-outline" size={18} color={p.ink} />
+            </Pressable>
             <View>
               <IconTile
                 icon="bell"

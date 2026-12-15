@@ -26,7 +26,7 @@ import { nextAssistantDraftAfterSend } from "./almaMobile";
 import { useSettings } from "./store";
 import { loadToken } from "./auth";
 import { isMockServer, mockAssistant } from "./mock";
-import { onAssistantConfigFrame } from "./assistantConfig";
+import { onAssistantConfigFrame, onAssistantMemoriesFrame } from "./assistantConfig";
 
 export const DEFAULT_ASSISTANT_PLUGINS: Record<AssistantPluginId, boolean> = {
   herdr: true,
@@ -494,6 +494,9 @@ export function onAssistantFrame(f: ServerFrame): boolean {
       return true;
     case "assistant_config":
       onAssistantConfigFrame(f);
+      return true;
+    case "assistant_memories":
+      onAssistantMemoriesFrame(f);
       return true;
     default:
       return false;

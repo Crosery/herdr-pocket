@@ -71,7 +71,7 @@ const NAV_GROUPS: Array<{ label: string; items: Item[] }> = [
     label: "小羊与扩展",
     items: [
       { id: "voice", title: "语音唤醒与声纹", subtitle: "本地降噪、人声增强、声纹过滤与实时试听", keys: "降噪 主动降噪 人声 响度 清晰度 声纹 耳返 试听 过滤 通话 voice", icon: Mic },
-      { id: "assistant", title: "小羊助理", subtitle: "多端同步，模型、服务商与提示词改完即时生效", keys: "文字模型 服务商 扫描 音色 提示词 assistant model provider", icon: Sparkles },
+      { id: "assistant", title: "小羊助理", subtitle: "多端同步，模型、服务商、提示词与云端网状记忆改完即时生效", keys: "文字模型 服务商 扫描 音色 提示词 记忆 记忆网 联想 assistant model provider memory mesh", icon: Sparkles },
       { id: "plugins", title: "扩展市场", subtitle: "主题、图标与插件", keys: "插件中心 扩展 插件 主题 图标 文件图标 配色 商店 Herdr Uniflo 浏览器 Webhook 飞书 Gruvbox Catppuccin Material Seti Symbols VSCode extension plugin theme icon", icon: Blocks },
     ],
   },
@@ -105,6 +105,13 @@ export function SettingsFrame({ onPairPhone, onConnectRelay, onAddComputer, onRe
   // Kept while the frame is closed, so 小羊助理 reopens on the same sub-tab.
   const [assistantTab, setAssistantTab] = useState<AssistantTab>("models");
   const [navQuery, setNavQuery] = useState("");
+
+  useEffect(() => {
+    if (section !== "assistant" || !subTab) return;
+    if (subTab === "models" || subTab === "voice" || subTab === "prompts" || subTab === "memories") {
+      setAssistantTab(subTab);
+    }
+  }, [section, subTab]);
 
   // The built-in browser is a native view drawn above the page: it hides while this is open.
   useEffect(() => {
@@ -286,7 +293,7 @@ export function SettingsFrame({ onPairPhone, onConnectRelay, onAddComputer, onRe
       <Dialog.Portal>
         <Dialog.Overlay className="sf-backdrop" />
         <Dialog.Content
-          className="settings-frame"
+          className={`settings-frame${section === "assistant" && assistantTab === "memories" ? " is-memory-wide" : ""}`}
           data-tour="settings-frame"
           aria-describedby={undefined}
           onPointerDownOutside={(e) => {

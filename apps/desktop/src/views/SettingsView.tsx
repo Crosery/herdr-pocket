@@ -60,6 +60,7 @@ export function SettingsView({
   onPairPhone,
   onConnectRelay,
   onReopenGuide,
+  initialAssistantTab,
 }: {
   section: SettingsSection;
   onSection: (s: SettingsSection) => void;
@@ -67,8 +68,13 @@ export function SettingsView({
   onPairPhone: () => void;
   onConnectRelay: () => void;
   onReopenGuide: () => void;
+  initialAssistantTab?: AssistantTab;
 }) {
-  const [assistantTab, setAssistantTab] = useState<AssistantTab>("models");
+  const [assistantTab, setAssistantTab] = useState<AssistantTab>(initialAssistantTab ?? "models");
+
+  useEffect(() => {
+    if (initialAssistantTab) setAssistantTab(initialAssistantTab);
+  }, [initialAssistantTab]);
   // Narrow windows show the list first, then one pane with a way back.
   const [mobilePane, setMobilePane] = useState(false);
   const updateReady = updateStore.use((s) => !isH5Web() && isDesktopUpdateBadgeVisible(s));

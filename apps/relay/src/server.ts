@@ -31,6 +31,12 @@ import {
   type NotifyFrame,
   type AssistantConfirm,
   type AssistantConfigChange,
+  type AssistantMemoryCreateInput,
+  type AssistantMemoryEdgeInput,
+  type AssistantMemoryPatchInput,
+  type AssistantMemoryTemporalKind,
+  type AssistantMemoryTier,
+  type AssistantMemoryValidity,
   type AssistantPluginId,
   type LogLevel,
   type PasskeyAssertionPayload,
@@ -278,6 +284,7 @@ export class Relay {
   /** Models, keys, voice and prompt edits as phones set them, over the server's own settings. */
   readonly config: ConfigStore;
   private readonly workspace: ReturnType<Store["workspace"]>;
+  readonly memoryMesh: ReturnType<Store["memoryMesh"]>;
   /** What is in force now. */
   private eff: EffectiveConfig;
   private dictation: TranscribeLimiter;
@@ -340,6 +347,7 @@ export class Relay {
     const memory = opts.dbPath === ":memory:" || opts.dbPath.startsWith("file::memory:");
     const sealer = new Sealer(memory ? null : `${opts.dbPath}.key`);
     this.workspace = this.store.workspace(sealer);
+    this.memoryMesh = this.store.memoryMesh(sealer);
     this.config = new ConfigStore(this.store, sealer, {
       targets: opts.assistant?.targets ?? [],
       name: opts.assistant?.name,
@@ -353,6 +361,7 @@ export class Relay {
     this.assistant = new Assistant({
       store: this.store,
       workspace: this.workspace,
+      memoryMesh: this.memoryMesh,
       webSearch: () => this.config.webSearch().effective,
       llm: this.buildLlm(),
       model: opts.llm ? "test" : (this.eff.targets[0]?.model ?? this.eff.fallbackTargets?.[0]?.model),
@@ -463,7 +472,7 @@ export class Relay {
   private async handleHttp(req: IncomingMessage, res: ServerResponse): Promise<void> {
     res.setHeader("Access-Control-Allow-Origin", "*");
     res.setHeader("Access-Control-Allow-Headers", "Authorization, Content-Type");
-    res.setHeader("Access-Control-Allow-Methods", "GET, POST, PUT, DELETE, OPTIONS");
+    res.setHeader("Access-Control-Allow-Methods", "GET, POST, PUT, PATCH, DELETE, OPTIONS");
     if (req.method === "OPTIONS") {
       res.writeHead(204).end();
       return;
@@ -1370,6 +1379,131 @@ export class Relay {
     }
   }
 
+  /** Viewer-only Cloud SQLite Associative Memory Mesh API (`/v1/assistant/memories*`). */
+  private async handleAssistantMemories(
+    req: IncomingMessage,
+    res: ServerResponse,
+    path: string,
+    auth: Device | "admin",
+  ): Promise<void> {
+    const url = new URL(req.url ?? path, "http://relay");
+    const by = auth === "admin" ? "admin" : auth.name;
+    const decodePathId = (raw: string): string => {
+      try {
+        return decodeURIComponent(raw).trim();
+      } catch {
+        throw new ConfigError(400, "bad_request", "无效的 ID 编码");
+      }
+    };
+    const recheckViewer = (): void => {
+      const current = this.authenticate(req, url);
+      if (!current || (current !== "admin" && current.kind !== "viewer")) {
+        throw new ConfigError(401, "unauthorized", "设备权限已失效");
+      }
+    };
+    try {
+      if (path === "/v1/assistant/memories" && req.method === "GET") {
+        const sp = url.searchParams;
+        const rawLimit = sp.get("limit");
+        const parsedLimit = rawLimit ? Number.parseInt(rawLimit, 10) : undefined;
+        const rawPinned = sp.get("pinned");
+        const pinned = rawPinned === "true" || rawPinned === "1" ? true : rawPinned === "false" || rawPinned === "0" ? false : undefined;
+        const listed = this.memoryMesh.list({
+          q: sp.get("q") ?? undefined,
+          tier: (sp.get("tier") as AssistantMemoryTier | null) ?? undefined,
+          category: sp.get("category") ?? undefined,
+          kind: (sp.get("kind") as AssistantMemoryTemporalKind | null) ?? undefined,
+          validity: (sp.get("validity") as AssistantMemoryValidity | null) ?? undefined,
+          ...(pinned !== undefined ? { pinned } : {}),
+          ...(parsedLimit !== undefined && Number.isFinite(parsedLimit) && parsedLimit > 0 ? { limit: parsedLimit } : {}),
+        });
+        sendJson(res, 200, listed);
+        return;
+      }
+
+      if (path === "/v1/assistant/memories/search" && req.method === "POST") {
+        const body = (await readJson(req)) ?? {};
+        recheckViewer();
+        const query = typeof body.query === "string" ? body.query : "";
+        const limit = typeof body.limit === "number" && Number.isFinite(body.limit) ? body.limit : undefined;
+        const result = this.memoryMesh.search(query, {
+          limit,
+          includeDormant: body.includeDormant === true,
+          includeDisputed: body.includeDisputed !== false,
+          recordRecall: body.recordRecall === true,
+        });
+        sendJson(res, 200, result);
+        return;
+      }
+
+      if (path === "/v1/assistant/memories/edges" && req.method === "POST") {
+        const body = (await readJson(req)) as unknown as AssistantMemoryEdgeInput | null;
+        recheckViewer();
+        if (!body || typeof body !== "object" || Array.isArray(body)) {
+          throw new ConfigError(400, "bad_request", "请求体需要是有效的关联对象");
+        }
+        const out = this.memoryMesh.createEdge(body, { defaultOrigin: "owner" });
+        this.toViewers({ type: "assistant_memories", revision: out.stats.revision, by });
+        sendJson(res, 200, out);
+        return;
+      }
+
+      const edgeMatch = /^\/v1\/assistant\/memories\/edges\/([^/]+)$/.exec(path);
+      if (edgeMatch) {
+        if (req.method !== "DELETE") {
+          sendError(res, 405, "bad_request", "method not allowed");
+          return;
+        }
+        const edgeId = decodePathId(edgeMatch[1]!);
+        const out = this.memoryMesh.deleteEdge(edgeId);
+        this.toViewers({ type: "assistant_memories", revision: out.stats.revision, by });
+        sendJson(res, 200, out);
+        return;
+      }
+
+      if (path === "/v1/assistant/memories" && req.method === "POST") {
+        const body = (await readJson(req)) as unknown as AssistantMemoryCreateInput | null;
+        recheckViewer();
+        if (!body || typeof body !== "object" || Array.isArray(body)) {
+          throw new ConfigError(400, "bad_request", "请求体需要是有效的记忆对象");
+        }
+        const { node, edges, stats } = this.memoryMesh.create(body, { defaultAuthority: "owner" });
+        this.toViewers({ type: "assistant_memories", revision: stats.revision, by });
+        sendJson(res, 200, { node, edges, stats });
+        return;
+      }
+
+      const memMatch = /^\/v1\/assistant\/memories\/([^/]+)$/.exec(path);
+      if (memMatch) {
+        const memId = decodePathId(memMatch[1]!);
+        if (req.method === "PATCH") {
+          const body = (await readJson(req)) as unknown as AssistantMemoryPatchInput | null;
+          recheckViewer();
+          if (!body || typeof body !== "object" || Array.isArray(body)) {
+            throw new ConfigError(400, "bad_request", "请求体需要是有效的更新对象");
+          }
+          const out = this.memoryMesh.update(memId, body);
+          this.toViewers({ type: "assistant_memories", revision: out.stats.revision, by });
+          sendJson(res, 200, out);
+          return;
+        }
+        if (req.method === "DELETE") {
+          const out = this.memoryMesh.delete(memId);
+          this.toViewers({ type: "assistant_memories", revision: out.stats.revision, by });
+          sendJson(res, 200, out);
+          return;
+        }
+        sendError(res, 405, "bad_request", "method not allowed");
+        return;
+      }
+
+      sendError(res, 404, "not_found", "not found");
+    } catch (e) {
+      if (e instanceof ConfigError) sendError(res, e.status, e.code, e.message);
+      else throw e;
+    }
+  }
+
   private async handleAssistant(req: IncomingMessage, res: ServerResponse, path: string, auth: Device | "admin"): Promise<void> {
     if (req.method === "GET" && path === "/v1/assistant") {
       sendJson(res, 200, this.assistant.state());
@@ -1382,6 +1516,10 @@ export class Relay {
         return;
       }
       sendJson(res, 200, { item: this.assistant.say(text, auth === "admin" ? { id: "admin", name: "admin" } : { id: auth.id, name: auth.name }) });
+      return;
+    }
+    if (path === "/v1/assistant/memories" || path.startsWith("/v1/assistant/memories/")) {
+      await this.handleAssistantMemories(req, res, path, auth);
       return;
     }
     if (path.startsWith("/v1/assistant/config") || path.startsWith("/v1/assistant/prompts")) {

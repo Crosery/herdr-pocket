@@ -54,6 +54,7 @@ import { demoChoice, demoEvents } from "./onboarding";
 import { clientConfigStore } from "./config";
 import { browserSpacesStore } from "./browserSpaces";
 import { liveStore } from "./store";
+import { getDemoMemorySummary, mockAssistantMemoriesApi } from "./mockAssistantMemories";
 
 export const DEMO_URL = "demo://local";
 export const isMockServer = (s?: string | null): boolean => s === DEMO_URL;
@@ -3976,7 +3977,11 @@ export const mockApi = {
     onState?.({ kind: "live" });
     return () => {};
   },
-  assistantState: (): AssistantState => ({ ...demoAssistantState, items: [...demoAssistantState.items] }),
+  assistantState: (): AssistantState => ({
+    ...demoAssistantState,
+    items: [...demoAssistantState.items],
+    memorySummary: getDemoMemorySummary(),
+  }),
   say(text: string): AssistantItem {
     const userItem: AssistantItem = { id: `u-${Date.now()}`, ts: Date.now(), role: "user", text };
     const reply: AssistantItem = {
@@ -4135,4 +4140,12 @@ export const mockApi = {
     p.edited = p.text !== p.defaultText;
     return { ...p };
   },
+  listAssistantMemories: mockAssistantMemoriesApi.list,
+  searchAssistantMemories: mockAssistantMemoriesApi.search,
+  createAssistantMemory: mockAssistantMemoriesApi.create,
+  updateAssistantMemory: mockAssistantMemoriesApi.update,
+  deleteAssistantMemory: mockAssistantMemoriesApi.remove,
+  createAssistantMemoryEdge: mockAssistantMemoriesApi.createEdge,
+  deleteAssistantMemoryEdge: mockAssistantMemoriesApi.removeEdge,
+  resetAssistantMemories: mockAssistantMemoriesApi.reset,
 };

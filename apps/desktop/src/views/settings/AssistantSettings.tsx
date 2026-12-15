@@ -14,14 +14,16 @@ import { assistantConfigStore, loadAssistantConfig, saveAssistantConfig, saveAss
 import { SOTA_VOICE_PRESETS, matchVoicePresetId } from "../../lib/voicePresets";
 import { ModelsSection } from "./ModelsSection";
 import { ProviderMasterDetailWorkbench } from "./ProvidersSection";
+import { AssistantMemoryPane } from "./AssistantMemoryPane";
 import "../../styles/models.css";
 
-export type AssistantTab = "models" | "voice" | "prompts";
+export type AssistantTab = "models" | "voice" | "prompts" | "memories";
 
 const TABS: Array<{ id: AssistantTab; label: string }> = [
   { id: "models", label: "服务商与模型" },
   { id: "voice", label: "名字与语音" },
   { id: "prompts", label: "提示词" },
+  { id: "memories", label: "记忆" },
 ];
 
 /** 小羊助理 settings: text models and providers, realtime voice and prompts (stored on the relay). */
@@ -118,7 +120,11 @@ export function AssistantSettings({ subTab, onSubTab }: { subTab: AssistantTab; 
           ))}
         </div>
         <div className="faint">
-          {subTab === "models" ? "多端同步，改完即时生效" : "多端同步，修改后请点击保存"}
+          {subTab === "models"
+            ? "多端同步，改完即时生效"
+            : subTab === "memories"
+              ? "云端网状记忆库，多端实时共享，支持多跳联想检索与关联编排"
+              : "多端同步，修改后请点击保存"}
         </div>
 
         {subTab === "models" ? (
@@ -296,6 +302,8 @@ export function AssistantSettings({ subTab, onSubTab }: { subTab: AssistantTab; 
             </div>
           </PocketCard>
         ) : null}
+
+        {subTab === "memories" ? <AssistantMemoryPane /> : null}
       </div>
     </div>
   );

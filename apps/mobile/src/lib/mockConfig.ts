@@ -5,9 +5,23 @@
  * Mirrors relay revisions, server-provider tombstones and reset behavior.
  */
 import {
+  ASSISTANT_MEMORY_LIMITS,
   voiceCatalogFor,
   type AssistantConfigChange,
   type AssistantConfigView,
+  type AssistantMemoryCreateInput,
+  type AssistantMemoryEdge,
+  type AssistantMemoryEdgeInput,
+  type AssistantMemoryEdgeRelation,
+  type AssistantMemoryListResponse,
+  type AssistantMemoryMeshStats,
+  type AssistantMemoryNode,
+  type AssistantMemoryPatchInput,
+  type AssistantMemorySearchHit,
+  type AssistantMemorySearchResponse,
+  type AssistantMemoryTemporalKind,
+  type AssistantMemoryTier,
+  type AssistantMemoryValidity,
   type KeyView,
   type ModelProtocol,
   type ModelAuth,
@@ -398,9 +412,727 @@ export const mockConfig = {
     if (!v) fail(404, "not_found", "没有这段提示词。");
     return v;
   },
+  async memories(opts?: {
+    q?: string;
+    tier?: AssistantMemoryTier;
+    category?: string;
+    kind?: AssistantMemoryTemporalKind;
+    limit?: number;
+  }): Promise<AssistantMemoryListResponse> {
+    await wait(120);
+    ensureDemoMemories();
+    const limit = Math.max(1, Math.min(ASSISTANT_MEMORY_LIMITS.maxNodes, opts?.limit ?? 120));
+    let nodes = demoMemories.map(cloneMemoryNode);
+    if (opts?.tier) nodes = nodes.filter((n) => n.tier === opts.tier);
+    if (opts?.category) nodes = nodes.filter((n) => n.category === opts.category);
+    if (opts?.kind) nodes = nodes.filter((n) => n.temporalKind === opts.kind);
+    const trimmedQ = (opts?.q ?? "").trim();
+    const hits = trimmedQ ? runDemoMemorySearch(trimmedQ, { limit: Math.min(limit, ASSISTANT_MEMORY_LIMITS.maxSearchLimit) }) : undefined;
+    const stats = computeDemoMemoryStats(0.18);
+    return {
+      nodes: nodes.slice(0, limit),
+      edges: demoMemoryEdges.map((e) => ({ ...e })),
+      ...(hits ? { hits } : {}),
+      stats,
+    };
+  },
+  async searchMemories(
+    query: string,
+    opts?: { limit?: number; includeDormant?: boolean; includeDisputed?: boolean },
+  ): Promise<AssistantMemorySearchResponse> {
+    await wait(90);
+    ensureDemoMemories();
+    const trimmed = query.trim();
+    const hits = trimmed ? runDemoMemorySearch(trimmed, opts) : [];
+    const stats = computeDemoMemoryStats(0.14);
+    return {
+      query: trimmed,
+      hits,
+      edges: demoMemoryEdges.map((e) => ({ ...e })),
+      stats,
+    };
+  },
+  async createMemory(
+    input: AssistantMemoryCreateInput,
+  ): Promise<{ node: AssistantMemoryNode; edges: AssistantMemoryEdge[]; stats: AssistantMemoryMeshStats }> {
+    await wait(140);
+    ensureDemoMemories();
+    const fact = (input.fact ?? "").trim().slice(0, ASSISTANT_MEMORY_LIMITS.maxFactChars);
+    if (!fact) fail(400, "bad_request", "记忆内容不能为空。");
+    const now = Date.now();
+    const pinned = Boolean(input.pinned);
+    const attention = pinned ? 0.92 : 0.78;
+    const id = `mem-demo-${++demoMemorySeq}`;
+    const tags = (input.tags ?? [])
+      .map((t) => t.trim().slice(0, ASSISTANT_MEMORY_LIMITS.maxTagChars))
+      .filter(Boolean)
+      .slice(0, ASSISTANT_MEMORY_LIMITS.maxTagsPerNode);
+    const node: AssistantMemoryNode = {
+      id,
+      fact,
+      ...(input.summary?.trim() ? { summary: input.summary.trim().slice(0, ASSISTANT_MEMORY_LIMITS.maxSummaryChars) } : {}),
+      ...(input.category?.trim() ? { category: input.category.trim().slice(0, ASSISTANT_MEMORY_LIMITS.maxCategoryChars) } : {}),
+      tags,
+      temporalKind: input.temporalKind ?? "stable_preference",
+      authority: input.authority ?? "owner",
+      validity: "current",
+      confidence: clampUnit(input.confidence ?? 0.85),
+      sourceCount: 1,
+      attention,
+      tier: demoMemoryTier(attention, pinned),
+      pinned,
+      version: 1,
+      recallCount: 0,
+      createdAt: now,
+      updatedAt: now,
+      ...(input.sourceQuote?.trim() ? { sourceQuote: input.sourceQuote.trim().slice(0, ASSISTANT_MEMORY_LIMITS.maxQuoteChars) } : {}),
+      ...(input.appliesTo?.trim() ? { appliesTo: input.appliesTo.trim() } : {}),
+      ...(input.falsifiedBy?.trim() ? { falsifiedBy: input.falsifiedBy.trim() } : {}),
+    };
+    const createdEdges: AssistantMemoryEdge[] = [];
+    for (const link of input.linkTo ?? []) {
+      if (link.targetId === id || !demoMemories.some((m) => m.id === link.targetId)) continue;
+      createdEdges.push(
+        addDemoEdgeInternal({
+          sourceId: id,
+          targetId: link.targetId,
+          relation: link.relation ?? "related",
+          weight: link.weight ?? 0.75,
+          origin: "owner",
+          reason: link.reason,
+        }),
+      );
+    }
+    // Auto-associate by shared tags / lexical overlap (capped at maxAutoLinksPerWrite).
+    const tagSet = new Set(tags.map((t) => t.toLowerCase()));
+    let autoCount = 0;
+    for (const existing of demoMemories) {
+      if (autoCount >= ASSISTANT_MEMORY_LIMITS.maxAutoLinksPerWrite) break;
+      if (createdEdges.some((e) => e.targetId === existing.id)) continue;
+      const shared = existing.tags.filter((t) => tagSet.has(t.toLowerCase()));
+      if (shared.length > 0) {
+        createdEdges.push(
+          addDemoEdgeInternal({
+            sourceId: id,
+            targetId: existing.id,
+            relation: "related",
+            weight: Math.min(0.85, 0.45 + shared.length * 0.15),
+            origin: "auto",
+            reason: `共同主题：${shared.join("、")}`,
+          }),
+        );
+        autoCount += 1;
+      }
+    }
+    demoMemories = [node, ...demoMemories];
+    demoMemoryRev += 1;
+    return { node: cloneMemoryNode(node), edges: createdEdges, stats: computeDemoMemoryStats(0.16) };
+  },
+  async updateMemory(
+    id: string,
+    patch: AssistantMemoryPatchInput,
+  ): Promise<{ node: AssistantMemoryNode; edges: AssistantMemoryEdge[]; stats: AssistantMemoryMeshStats }> {
+    await wait(140);
+    ensureDemoMemories();
+    const idx = demoMemories.findIndex((m) => m.id === id);
+    if (idx < 0) fail(404, "not_found", "这条记忆不存在或已被删除。");
+    const prev = demoMemories[idx]!;
+    const now = Date.now();
+    const nextFact = patch.fact !== undefined ? patch.fact.trim().slice(0, ASSISTANT_MEMORY_LIMITS.maxFactChars) : prev.fact;
+    if (!nextFact) fail(400, "bad_request", "记忆内容不能为空。");
+    const factChanged = nextFact !== prev.fact;
+    const evolution = factChanged
+      ? [
+          ...(prev.evolution ?? []),
+          {
+            version: prev.version,
+            previousFact: prev.fact,
+            ...(patch.evolutionReason?.trim() ? { reason: patch.evolutionReason.trim() } : {}),
+            at: now,
+          },
+        ].slice(-ASSISTANT_MEMORY_LIMITS.maxEvolutionEntries)
+      : prev.evolution;
+    const pinned = patch.pinned !== undefined ? patch.pinned : prev.pinned;
+    const nextNode: AssistantMemoryNode = {
+      ...prev,
+      fact: nextFact,
+      summary: patch.summary !== undefined ? (patch.summary.trim() || undefined) : prev.summary,
+      category: patch.category === null ? undefined : patch.category !== undefined ? (patch.category.trim() || undefined) : prev.category,
+      tags:
+        patch.tags !== undefined
+          ? patch.tags.map((t) => t.trim().slice(0, ASSISTANT_MEMORY_LIMITS.maxTagChars)).filter(Boolean).slice(0, ASSISTANT_MEMORY_LIMITS.maxTagsPerNode)
+          : prev.tags,
+      temporalKind: patch.temporalKind ?? prev.temporalKind,
+      validity: patch.validity ?? prev.validity,
+      confidence: patch.confidence !== undefined ? clampUnit(patch.confidence) : prev.confidence,
+      pinned,
+      tier: demoMemoryTier(prev.attention, pinned),
+      version: factChanged ? prev.version + 1 : prev.version,
+      updatedAt: now,
+      sourceQuote: patch.sourceQuote === null ? undefined : patch.sourceQuote !== undefined ? (patch.sourceQuote.trim() || undefined) : prev.sourceQuote,
+      appliesTo: patch.appliesTo === null ? undefined : patch.appliesTo !== undefined ? (patch.appliesTo.trim() || undefined) : prev.appliesTo,
+      falsifiedBy: patch.falsifiedBy === null ? undefined : patch.falsifiedBy !== undefined ? (patch.falsifiedBy.trim() || undefined) : prev.falsifiedBy,
+      ...(evolution ? { evolution } : {}),
+    };
+    demoMemories[idx] = nextNode;
+    demoMemoryRev += 1;
+    const touchedEdges = demoMemoryEdges.filter((e) => e.sourceId === id || e.targetId === id).map((e) => ({ ...e }));
+    return { node: cloneMemoryNode(nextNode), edges: touchedEdges, stats: computeDemoMemoryStats(0.15) };
+  },
+  async deleteMemory(id: string): Promise<{ ok: true; removedId: string; stats: AssistantMemoryMeshStats }> {
+    await wait(120);
+    ensureDemoMemories();
+    const before = demoMemories.length;
+    demoMemories = demoMemories.filter((m) => m.id !== id);
+    if (demoMemories.length === before) fail(404, "not_found", "这条记忆不存在。");
+    demoMemoryEdges = demoMemoryEdges.filter((e) => e.sourceId !== id && e.targetId !== id);
+    demoMemoryRev += 1;
+    return { ok: true, removedId: id, stats: computeDemoMemoryStats(0.11) };
+  },
+  async createMemoryEdge(
+    input: AssistantMemoryEdgeInput,
+  ): Promise<{ edge: AssistantMemoryEdge; stats: AssistantMemoryMeshStats }> {
+    await wait(120);
+    ensureDemoMemories();
+    if (!input.sourceId || !input.targetId || input.sourceId === input.targetId) {
+      fail(400, "bad_request", "请选择两条不同的记忆来建立关联。");
+    }
+    if (!demoMemories.some((m) => m.id === input.sourceId) || !demoMemories.some((m) => m.id === input.targetId)) {
+      fail(404, "not_found", "关联的目标记忆不存在。");
+    }
+    const edge = addDemoEdgeInternal(input);
+    demoMemoryRev += 1;
+    return { edge: { ...edge }, stats: computeDemoMemoryStats(0.13) };
+  },
+  async deleteMemoryEdge(id: string): Promise<{ ok: true; removedId: string; stats: AssistantMemoryMeshStats }> {
+    await wait(100);
+    ensureDemoMemories();
+    const before = demoMemoryEdges.length;
+    demoMemoryEdges = demoMemoryEdges.filter((e) => e.id !== id);
+    if (demoMemoryEdges.length === before) fail(404, "not_found", "这条关联不存在。");
+    demoMemoryRev += 1;
+    return { ok: true, removedId: id, stats: computeDemoMemoryStats(0.1) };
+  },
   /** Back to how the demo starts (a new demo session). */
   restart() {
     saved = initial();
     promptsSeeded = false;
+    demoMemoriesSeeded = false;
+    demoMemories = [];
+    demoMemoryEdges = [];
+    demoMemoryRev = 12;
   },
 };
+
+// ---------------------------------------------------------------------------
+// Interconnected Demo Cloud Associative Memory Mesh (12 nodes, 16 edges)
+// ---------------------------------------------------------------------------
+
+let demoMemoriesSeeded = false;
+let demoMemories: AssistantMemoryNode[] = [];
+let demoMemoryEdges: AssistantMemoryEdge[] = [];
+let demoMemoryRev = 12;
+let demoMemorySeq = 100;
+let demoEdgeSeq = 200;
+
+const DEMO_TIER_HOT_THRESHOLD = 0.6;
+const DEMO_TIER_WARM_THRESHOLD = 0.25;
+const DEMO_TIER_COLD_THRESHOLD = 0.05;
+
+function demoMemoryTier(attention: number, pinned: boolean): AssistantMemoryTier {
+  if (pinned || attention >= DEMO_TIER_HOT_THRESHOLD) return "hot";
+  if (attention >= DEMO_TIER_WARM_THRESHOLD) return "warm";
+  if (attention >= DEMO_TIER_COLD_THRESHOLD) return "cold";
+  return "dormant";
+}
+
+function clampUnit(n: number): number {
+  if (!Number.isFinite(n)) return 0.5;
+  return Math.max(0, Math.min(1, n));
+}
+
+function cloneMemoryNode(node: AssistantMemoryNode): AssistantMemoryNode {
+  return {
+    ...node,
+    tags: [...node.tags],
+    ...(node.evolution ? { evolution: node.evolution.map((ev) => ({ ...ev })) } : {}),
+  };
+}
+
+function ensureDemoMemories(): void {
+  if (demoMemoriesSeeded) return;
+  demoMemoriesSeeded = true;
+  const now = Date.now();
+  const h = 3_600_000;
+  const d = 86_400_000;
+
+  demoMemories = [
+    {
+      id: "mem-pref-beta",
+      fact: "每次修完问题默认只发预发布测试 Beta 版，只有明确说出要发正式版时才推正式版。",
+      summary: "默认走 Beta 渠道，减少正式版弹窗打扰",
+      category: "发布习惯",
+      tags: ["发版", "Beta", "版本节奏"],
+      temporalKind: "stable_preference",
+      authority: "owner",
+      validity: "current",
+      confidence: 0.96,
+      sourceCount: 3,
+      attention: 0.94,
+      tier: "hot",
+      pinned: true,
+      version: 2,
+      recallCount: 14,
+      lastRecalledAt: now - 2 * h,
+      createdAt: now - 14 * d,
+      updatedAt: now - 3 * d,
+      sourceQuote: "以后每次只要我说了，你才发正式版本；没说的话，默认只发测试版本就行了。",
+      appliesTo: "Herdr Pocket 多端发版流程",
+      evolution: [
+        {
+          version: 1,
+          previousFact: "每次验证通过后直接打正式版 tag 推送升级。",
+          reason: "正式版更新弹窗过于频繁，改为默认预发布 Beta",
+          at: now - 3 * d,
+        },
+      ],
+    },
+    {
+      id: "mem-pref-tone",
+      fact: "汇报进展和回消息喜欢先说结论再给依据，精简干脆、不说废话，也不要堆表情符号。",
+      summary: "结论先行、无表情、说人话",
+      category: "沟通风格",
+      tags: ["表达风格", "精简", "无表情"],
+      temporalKind: "stable_preference",
+      authority: "owner",
+      validity: "current",
+      confidence: 0.95,
+      sourceCount: 4,
+      attention: 0.91,
+      tier: "hot",
+      pinned: true,
+      version: 1,
+      recallCount: 19,
+      lastRecalledAt: now - h,
+      createdAt: now - 20 * d,
+      updatedAt: now - 5 * d,
+    },
+    {
+      id: "mem-pref-ui",
+      fact: "偏好留白克制的极简黑白灰编辑感界面，讨厌刺眼亮绿条和拥挤的装饰文字。",
+      summary: "克制单色编辑感 UI 审美",
+      category: "视觉审美",
+      tags: ["界面", "极简", "黑白灰"],
+      temporalKind: "stable_preference",
+      authority: "owner",
+      validity: "current",
+      confidence: 0.92,
+      sourceCount: 3,
+      attention: 0.86,
+      tier: "hot",
+      pinned: true,
+      version: 1,
+      recallCount: 11,
+      lastRecalledAt: now - 4 * h,
+      createdAt: now - 12 * d,
+      updatedAt: now - 2 * d,
+    },
+    {
+      id: "mem-pref-tests",
+      fact: "每个修复的线上 Bug 都要沉淀成永久自动化回归测试，旧测试默认只读不准弱化。",
+      summary: "Bug 必写永久回归测试，旧测试只读",
+      category: "工程原则",
+      tags: ["测试", "回归", "质量门禁"],
+      temporalKind: "stable_preference",
+      authority: "owner",
+      validity: "current",
+      confidence: 0.94,
+      sourceCount: 3,
+      attention: 0.82,
+      tier: "hot",
+      pinned: true,
+      version: 1,
+      recallCount: 9,
+      lastRecalledAt: now - 6 * h,
+      createdAt: now - 16 * d,
+      updatedAt: now - 4 * d,
+    },
+    {
+      id: "mem-proj-mesh",
+      fact: "正在把小羊助理升级成云端 SQLite 网状联想记忆，并用 Rust WASM 加速多跳检索。",
+      summary: "云端网状记忆 + Rust 检索引擎",
+      category: "当前项目",
+      tags: ["记忆网", "Rust", "SQLite"],
+      temporalKind: "current_state",
+      authority: "owner",
+      validity: "current",
+      confidence: 0.9,
+      sourceCount: 2,
+      attention: 0.89,
+      tier: "hot",
+      pinned: false,
+      version: 1,
+      recallCount: 6,
+      lastRecalledAt: now - 30 * 60_000,
+      createdAt: now - 6 * h,
+      updatedAt: now - 30 * 60_000,
+    },
+    {
+      id: "mem-pattern-night",
+      fact: "最近几天经常在深夜收尾并集中核对多端发布状态，晚上 11 点后沟通偏好更轻量的反馈。",
+      summary: "夜间冲刺收尾规律",
+      category: "作息规律",
+      tags: ["作息", "深夜", "精力"],
+      temporalKind: "recent_pattern",
+      authority: "inferred",
+      validity: "current",
+      confidence: 0.68,
+      sourceCount: 2,
+      attention: 0.64,
+      tier: "hot",
+      pinned: false,
+      version: 1,
+      recallCount: 4,
+      lastRecalledAt: now - 10 * h,
+      createdAt: now - 4 * d,
+      updatedAt: now - 12 * h,
+    },
+    {
+      id: "mem-commit-friday",
+      fact: "周五下午前要把多端记忆页和真机离线回退一起过完验收，方便周末安心休息。",
+      summary: "周五多端记忆页验收约定",
+      category: "日程约定",
+      tags: ["验收", "周五", "周末休息"],
+      temporalKind: "commitment",
+      authority: "owner",
+      validity: "current",
+      confidence: 0.88,
+      sourceCount: 1,
+      attention: 0.72,
+      tier: "hot",
+      pinned: false,
+      version: 1,
+      recallCount: 3,
+      lastRecalledAt: now - 8 * h,
+      createdAt: now - 2 * d,
+      updatedAt: now - 1 * d,
+    },
+    {
+      id: "mem-under-autonomy",
+      fact: "只要目标和质量门禁都清楚，更希望助手直接端到端做完交付，而不是反复停下来请示确认。",
+      summary: "目标清晰时自主闭环交付",
+      category: "协作方式",
+      tags: ["自主执行", "闭环", "效率"],
+      temporalKind: "understanding",
+      authority: "assistant",
+      validity: "current",
+      confidence: 0.86,
+      sourceCount: 3,
+      attention: 0.56,
+      tier: "warm",
+      pinned: false,
+      version: 1,
+      recallCount: 7,
+      lastRecalledAt: now - 2 * d,
+      createdAt: now - 10 * d,
+      updatedAt: now - 3 * d,
+    },
+    {
+      id: "mem-disputed-digest",
+      fact: "曾推断每天早上 9 点主动推送一份长篇全量日报会更有帮助。",
+      summary: "早间长篇日报推送（已与精简偏好冲突）",
+      category: "提醒策略",
+      tags: ["提醒", "日报", "早间"],
+      temporalKind: "recent_pattern",
+      authority: "inferred",
+      validity: "disputed",
+      confidence: 0.34,
+      sourceCount: 1,
+      attention: 0.31,
+      tier: "warm",
+      pinned: false,
+      version: 1,
+      recallCount: 2,
+      lastRecalledAt: now - 3 * d,
+      createdAt: now - 7 * d,
+      updatedAt: now - 2 * d,
+      falsifiedBy: "主人更偏好精简、按需查看而非大段文字轰炸",
+    },
+    {
+      id: "mem-epi-ios-webp",
+      fact: "上个版本用苹果原生 ImageIO + CoreAnimation 解决了 iOS 动图播放，零第三方依赖一次过审构建。",
+      summary: "iOS 原生 ImageIO 动图落地方案",
+      category: "技术经历",
+      tags: ["iOS", "动图", "性能"],
+      temporalKind: "episodic",
+      authority: "assistant",
+      validity: "current",
+      confidence: 0.84,
+      sourceCount: 1,
+      attention: 0.44,
+      tier: "warm",
+      pinned: false,
+      version: 1,
+      recallCount: 2,
+      lastRecalledAt: now - 1 * d,
+      createdAt: now - 1 * d,
+      updatedAt: now - 1 * d,
+    },
+    {
+      id: "mem-review-quota",
+      fact: "多台电脑上的订阅额度低于 20% 时希望优先提示剩余窗口与重置时间。",
+      summary: "20% 低额度预警偏好",
+      category: "提醒策略",
+      tags: ["额度", "告警", "重置时间"],
+      temporalKind: "recent_pattern",
+      authority: "assistant",
+      validity: "needs_review",
+      confidence: 0.58,
+      sourceCount: 1,
+      attention: 0.48,
+      tier: "warm",
+      pinned: false,
+      version: 1,
+      recallCount: 1,
+      lastRecalledAt: now - 18 * h,
+      createdAt: now - 2 * d,
+      updatedAt: now - 18 * h,
+    },
+    {
+      id: "mem-dormant-audio",
+      fact: "早期调试过离线降噪模型下载断点续传，后续如果再碰音频缓存可直接复用分片校验思路。",
+      summary: "语音模型分片下载历史经验",
+      category: "技术经历",
+      tags: ["语音", "断点续传", "下载"],
+      temporalKind: "episodic",
+      authority: "assistant",
+      validity: "historical",
+      confidence: 0.72,
+      sourceCount: 1,
+      attention: 0.04,
+      tier: "dormant",
+      pinned: false,
+      version: 1,
+      recallCount: 1,
+      lastRecalledAt: now - 25 * d,
+      createdAt: now - 30 * d,
+      updatedAt: now - 25 * d,
+    },
+  ];
+
+  const mkEdge = (
+    id: string,
+    sourceId: string,
+    targetId: string,
+    relation: AssistantMemoryEdgeRelation,
+    weight: number,
+    origin: "auto" | "assistant" | "owner",
+    reason: string,
+  ): AssistantMemoryEdge => ({
+    id,
+    sourceId,
+    targetId,
+    relation,
+    weight,
+    origin,
+    reason,
+    createdAt: now - 2 * d,
+    updatedAt: now - 4 * h,
+  });
+
+  demoMemoryEdges = [
+    mkEdge("edge-1", "mem-pref-beta", "mem-pref-tests", "support", 0.9, "owner", "发版前必须经过完整自动化回归门禁"),
+    mkEdge("edge-2", "mem-pref-beta", "mem-under-autonomy", "related", 0.82, "assistant", "测试全绿后自动按通道推进发版"),
+    mkEdge("edge-3", "mem-pref-beta", "mem-commit-friday", "related", 0.78, "auto", "周五验收节奏关联发布渠道"),
+    mkEdge("edge-4", "mem-pref-tone", "mem-disputed-digest", "contradict", 0.88, "assistant", "精简直接风格与长篇早间日报冲突"),
+    mkEdge("edge-5", "mem-pref-tone", "mem-pref-ui", "support", 0.84, "auto", "表达克制与界面留白一脉相承"),
+    mkEdge("edge-6", "mem-pref-tone", "mem-pattern-night", "supplement", 0.71, "assistant", "深夜时段更需要轻量低打扰反馈"),
+    mkEdge("edge-7", "mem-proj-mesh", "mem-pref-ui", "related", 0.86, "owner", "记忆网界面遵循极简黑白灰编辑感"),
+    mkEdge("edge-8", "mem-proj-mesh", "mem-pref-tests", "support", 0.85, "assistant", "网状检索与认识论不变量均配回归测试"),
+    mkEdge("edge-9", "mem-proj-mesh", "mem-commit-friday", "related", 0.83, "owner", "本周五验收核心交付项"),
+    mkEdge("edge-10", "mem-proj-mesh", "mem-epi-ios-webp", "co_recalled", 0.62, "auto", "多端原生体验优化连续推进"),
+    mkEdge("edge-11", "mem-pattern-night", "mem-commit-friday", "related", 0.74, "auto", "赶完周五节点后安排周末休息"),
+    mkEdge("edge-12", "mem-review-quota", "mem-pref-tone", "supplement", 0.66, "assistant", "预警需简洁直接列出剩余比例与重置时间"),
+    mkEdge("edge-13", "mem-review-quota", "mem-disputed-digest", "supersedes", 0.72, "assistant", "精准低额度预警替代宽泛长日报"),
+    mkEdge("edge-14", "mem-under-autonomy", "mem-pref-tests", "co_recalled", 0.76, "auto", "自主交付建立在只读测试全绿之上"),
+    mkEdge("edge-15", "mem-epi-ios-webp", "mem-pref-ui", "support", 0.7, "assistant", "丝滑原生动效支撑极简头像体验"),
+    mkEdge("edge-16", "mem-dormant-audio", "mem-epi-ios-webp", "related", 0.42, "auto", "同属移动端原生能力沉淀"),
+  ];
+}
+
+function addDemoEdgeInternal(input: AssistantMemoryEdgeInput): AssistantMemoryEdge {
+  const now = Date.now();
+  const relation: AssistantMemoryEdgeRelation = input.relation ?? "related";
+  const weight = clampUnit(input.weight ?? 0.75);
+  const existingIdx = demoMemoryEdges.findIndex(
+    (e) =>
+      ((e.sourceId === input.sourceId && e.targetId === input.targetId) ||
+        (e.sourceId === input.targetId && e.targetId === input.sourceId)) &&
+      e.relation === relation,
+  );
+  let edge: AssistantMemoryEdge;
+  if (existingIdx >= 0) {
+    edge = {
+      ...demoMemoryEdges[existingIdx]!,
+      weight: Math.max(demoMemoryEdges[existingIdx]!.weight, weight),
+      reason: input.reason?.trim() || demoMemoryEdges[existingIdx]!.reason,
+      updatedAt: now,
+    };
+    demoMemoryEdges[existingIdx] = edge;
+  } else {
+    edge = {
+      id: `edge-demo-${++demoEdgeSeq}`,
+      sourceId: input.sourceId,
+      targetId: input.targetId,
+      relation,
+      weight,
+      origin: input.origin ?? "owner",
+      ...(input.reason?.trim() ? { reason: input.reason.trim() } : {}),
+      createdAt: now,
+      updatedAt: now,
+    };
+    demoMemoryEdges.push(edge);
+  }
+  // Epistemic invariant (RFC A1-A5): `contradict` marks non-owner, unpinned target `disputed`,
+  // NEVER silently revoking `authority === "owner"` or `pinned === true` memories.
+  if (relation === "contradict") {
+    const target = demoMemories.find((m) => m.id === input.targetId);
+    if (target && target.authority !== "owner" && !target.pinned) {
+      target.validity = "disputed";
+      target.updatedAt = now;
+    }
+  }
+  return edge;
+}
+
+function computeDemoMemoryStats(lastQueryMs: number): AssistantMemoryMeshStats {
+  const byTier: Record<AssistantMemoryTier, number> = { hot: 0, warm: 0, cold: 0, dormant: 0 };
+  const byValidity: Record<AssistantMemoryValidity, number> = {
+    current: 0,
+    needs_review: 0,
+    disputed: 0,
+    historical: 0,
+  };
+  let pinnedCount = 0;
+  for (const n of demoMemories) {
+    byTier[n.tier] += 1;
+    byValidity[n.validity] += 1;
+    if (n.pinned) pinnedCount += 1;
+  }
+  return {
+    totalNodes: demoMemories.length,
+    totalEdges: demoMemoryEdges.length,
+    byTier,
+    byValidity,
+    pinnedCount,
+    revision: demoMemoryRev,
+    engine: "rust-wasm",
+    indexBuildMs: 0.32,
+    lastQueryMs,
+  };
+}
+
+function tokenizeDemoTerms(raw: string): string[] {
+  const lower = raw.toLowerCase();
+  const terms = new Set<string>();
+  for (const m of lower.matchAll(/[a-z0-9_-]{2,}/g)) terms.add(m[0]);
+  for (const m of lower.matchAll(/[\u4e00-\u9fff]+/g)) {
+    const seq = m[0];
+    if (seq.length === 1) {
+      terms.add(seq);
+    } else {
+      for (let i = 0; i < seq.length - 1; i++) terms.add(seq.slice(i, i + 2));
+      if (seq.length <= 4) terms.add(seq);
+    }
+  }
+  return [...terms];
+}
+
+function runDemoMemorySearch(
+  query: string,
+  opts?: { limit?: number; includeDormant?: boolean; includeDisputed?: boolean },
+): AssistantMemorySearchHit[] {
+  const limit = Math.max(
+    1,
+    Math.min(ASSISTANT_MEMORY_LIMITS.maxSearchLimit, opts?.limit ?? ASSISTANT_MEMORY_LIMITS.defaultSearchLimit),
+  );
+  const includeDormant = opts?.includeDormant !== false;
+  const includeDisputed = opts?.includeDisputed !== false;
+  const queryTerms = tokenizeDemoTerms(query);
+  if (queryTerms.length === 0) return [];
+
+  const byId = new Map(demoMemories.map((n) => [n.id, n]));
+  const directScores = new Map<string, { lexical: number; matched: string[] }>();
+
+  for (const node of demoMemories) {
+    const haystack = [node.fact, node.summary ?? "", node.category ?? "", ...node.tags].join(" ").toLowerCase();
+    const matched = queryTerms.filter((t) => haystack.includes(t));
+    if (matched.length === 0) continue;
+    const tagHitBonus = node.tags.some((t) => queryTerms.some((q) => t.toLowerCase().includes(q))) ? 0.3 : 0;
+    const lexical = Math.min(1, matched.length / Math.max(1, Math.min(queryTerms.length, 4)) + tagHitBonus);
+    directScores.set(node.id, { lexical, matched: matched.slice(0, 4) });
+  }
+
+  // 1-hop & 2-hop associative spreading activation over demo edges
+  const hop1 = new Map<string, { graph: number; viaNode: string; viaEdge: string }>();
+  for (const [seedId, seed] of directScores.entries()) {
+    for (const edge of demoMemoryEdges) {
+      if (edge.sourceId !== seedId && edge.targetId !== seedId) continue;
+      const other = edge.sourceId === seedId ? edge.targetId : edge.sourceId;
+      if (directScores.has(other)) continue;
+      const g = seed.lexical * edge.weight * 0.65;
+      const prev = hop1.get(other);
+      if (!prev || g > prev.graph) hop1.set(other, { graph: g, viaNode: seedId, viaEdge: edge.id });
+    }
+  }
+
+  const hop2 = new Map<string, { graph: number; viaNodes: string[]; viaEdges: string[] }>();
+  for (const [midId, mid] of hop1.entries()) {
+    for (const edge of demoMemoryEdges) {
+      if (edge.sourceId !== midId && edge.targetId !== midId) continue;
+      const other = edge.sourceId === midId ? edge.targetId : edge.sourceId;
+      if (directScores.has(other) || hop1.has(other)) continue;
+      const g = mid.graph * edge.weight * 0.52;
+      const prev = hop2.get(other);
+      if (!prev || g > prev.graph) {
+        hop2.set(other, { graph: g, viaNodes: [mid.viaNode, midId], viaEdges: [mid.viaEdge, edge.id] });
+      }
+    }
+  }
+
+  const hits: AssistantMemorySearchHit[] = [];
+  for (const node of demoMemories) {
+    if (!includeDormant && node.tier === "dormant") continue;
+    if (!includeDisputed && node.validity === "disputed") continue;
+    const direct = directScores.get(node.id);
+    const h1 = hop1.get(node.id);
+    const h2 = hop2.get(node.id);
+    if (!direct && !h1 && !h2) continue;
+
+    const lexicalScore = direct?.lexical ?? 0;
+    const graphScore = direct ? 0 : (h1?.graph ?? h2?.graph ?? 0);
+    const recencyScore = node.attention;
+    const pinBoost = node.pinned ? 0.08 : 0;
+    const score = Number(Math.min(1, lexicalScore * 0.58 + graphScore * 0.52 + recencyScore * 0.24 + pinBoost).toFixed(3));
+    const hop: 0 | 1 | 2 = direct ? 0 : h1 ? 1 : 2;
+    const viaNodeIds = direct ? [] : h1 ? [h1.viaNode] : (h2?.viaNodes ?? []);
+    const viaEdgeIds = direct ? [] : h1 ? [h1.viaEdge] : (h2?.viaEdges ?? []);
+    const matchedTerms = direct?.matched ?? [];
+    if (byId.has(node.id)) {
+      hits.push({
+        node: cloneMemoryNode(node),
+        score,
+        lexicalScore: Number(lexicalScore.toFixed(3)),
+        graphScore: Number(graphScore.toFixed(3)),
+        recencyScore: Number(recencyScore.toFixed(3)),
+        hop,
+        viaNodeIds,
+        viaEdgeIds,
+        matchedTerms,
+      });
+    }
+  }
+
+  hits.sort((a, b) => b.score - a.score || a.hop - b.hop || b.node.updatedAt - a.node.updatedAt);
+  return hits.slice(0, limit);
+}
