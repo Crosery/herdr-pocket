@@ -434,10 +434,6 @@ function callSummary(params: unknown, result?: unknown): Record<string, unknown>
 }
 
 type Handler<M extends RpcMethod> = (params: RpcMethods[M]["params"], from: string) => Promise<RpcMethods[M]["result"]>;
-type RestoreSettingsHandlers = {
-  "restore.settings.get": () => Promise<RestoreSettingsState>;
-  "restore.settings.set": (params: RestoreSettingsPatch) => Promise<RestoreSettingsState>;
-};
 
 class RpcFailure extends Error {
   code: RpcError["code"];
@@ -5184,7 +5180,7 @@ export class Host {
     return restoreSettings(this.opts.config, this.opts.readOnly);
   }
 
-  private handlers: { [M in RpcMethod]: Handler<M> } & RestoreSettingsHandlers = {
+  private handlers: { [M in RpcMethod]: Handler<M> } = {
     "agents.list": async (p) => {
       this.agents = this.collect();
       return { agents: p.includeShells === false ? this.agents.filter((a) => !a.isShell) : this.agents };

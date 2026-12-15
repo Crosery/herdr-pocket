@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
 import { Activity, ArrowUpCircle, Check, ChevronDown, ChevronUp, Cloud, Copy, Cpu, Laptop, Monitor, Plus, QrCode, Radio, RefreshCw, Server, Smartphone, Trash2, Upload, Wifi, X, Zap } from "lucide-react";
 import { configKeySpec, type Device } from "@herdr-pocket/protocol";
-import { createRestoreSettings, restoreCopy, restoreRequest } from "../../../../mobile/src/lib/restoreSettings";
+import { createRestoreSettings, restoreCopy, restoreRequest } from "@herdr-pocket/protocol";
 import { VendorIcon } from "../../components/MascotAndVendor";
 import { HostMetricsDetailPanel, HostMetricsSummaryStrip, useHostMetricsPoller, type HostMetricsEntry } from "../../components/HostMetricsPanel";
 import { PortalViewerModal } from "../../components/PortalViewerModal";

@@ -10701,8 +10701,7 @@ html[data-app-focused="false"] .ext-detail-stage,
   min-width: 0;
   isolation: isolate;
 }
-.is-centered-dot .v3-asst-body > .v3-dot-card,
-.is-centered-dot .v3-asst-body > .v3-dot-drawer {
+.is-centered-dot .v3-asst-body > :is(.v3-dot-card, .v3-dot-drawer) {
   position: relative;
   flex: none;
   box-sizing: border-box;
@@ -10719,6 +10718,9 @@ html[data-app-focused="false"] .ext-detail-stage,
   display: flex;
   flex-direction: column;
   contain: layout style paint;
+}
+.is-centered-dot .v3-asst-body > .v3-dot-card,
+.is-centered-dot .v3-asst-body > .v3-dot-drawer {
   animation: asst-pane-enter 170ms cubic-bezier(.2,.7,.25,1);
 }
 html[data-app-focused="false"] .is-centered-dot .v3-asst-body > .v3-dot-card,

@@ -1,4 +1,4 @@
-import { createDemoRestoreSettings } from "../../../mobile/src/lib/restoreSettings";
+import { createDemoRestoreSettings } from "@herdr-pocket/protocol";
 import {
   createDemoToolUpdates,
   livePeer,
