@@ -931,6 +931,20 @@ export interface RestoreResumeResult {
   replacedAddress?: string;
 }
 
+/** Host recovery policy after a reboot or daemon crash. */
+export type AutoResumeMode = "working_first" | "working_only";
+
+/** Current paired-host reboot recovery & auto-continuation policy. */
+export interface RestoreSettingsState {
+  autoResume: boolean;
+  autoResumeMode: AutoResumeMode;
+  autoContinueOnRestart: boolean;
+  /** True when locked by host CLI flags (`--read-only`) or environment variables. */
+  autoResumeLocked?: boolean;
+  autoResumeModeLocked?: boolean;
+  autoContinueLocked?: boolean;
+}
+
 /** Per-harness conversation turn-checkpoint rewind strategy. */
 export type RewindCapability = "native_tui_rewind" | "native_tree_branch" | "context_reset_replay";
 
@@ -2226,6 +2240,8 @@ export interface RpcMethods {
     params: RestoreListParams;
     result: {
       autoResume: boolean;
+      autoResumeMode?: AutoResumeMode;
+      autoContinueOnRestart?: boolean;
       /** True while hostd's automatic crash/reboot recovery pass is scheduled or actively running. */
       autoResuming?: boolean;
       /** Number of sessions automatically recovered during the current hostd session. */
@@ -2234,6 +2250,20 @@ export interface RpcMethods {
       trackedLostCount: number;
       items: RestorableSession[];
     };
+  };
+  /** Read this computer's crash/reboot auto-recovery & auto-continuation policy. */
+  "restore.settings.get": {
+    params: Record<string, never>;
+    result: RestoreSettingsState;
+  };
+  /** Update and persist this computer's crash/reboot auto-recovery & auto-continuation policy. */
+  "restore.settings.set": {
+    params: {
+      autoResume?: boolean;
+      autoResumeMode?: AutoResumeMode;
+      autoContinueOnRestart?: boolean;
+    };
+    result: RestoreSettingsState;
   };
   /** One-click resume a lost tracked agent (in-place shell or new kept terminal) or a stopped Uniflo session. */
   "restore.resume": {
@@ -3403,6 +3433,7 @@ export const SAFE_IDEMPOTENT_READ_RPCS: ReadonlySet<RpcMethod> = new Set<RpcMeth
   "browser.status",
   "browser.net",
   "restore.list",
+  "restore.settings.get",
 ]);
 
 /** Returns true when `method` is a read-only or idempotent RPC safe to replay on failover. */
