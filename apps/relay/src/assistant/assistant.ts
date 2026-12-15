@@ -538,7 +538,7 @@ export class Assistant {
     this.opts = { ...this.opts, model: m.model, voice: m.voice, name: m.name };
   }
 
-  /** Registers the Ibuki-style background sub-assistant ("从助理") hook. */
+  /** Registers the background sub-assistant ("从助理") hook. */
   setSideAssistantHook(hook: SideAssistantEnqueueFn | undefined): void {
     this.sideHook = hook;
   }
@@ -611,7 +611,7 @@ export class Assistant {
     return { accepted: true };
   }
 
-  /** Seeds Orca-style preset dynamic scheduled tasks idempotently into the calendar workspace. */
+  /** Seeds preset dynamic scheduled tasks idempotently into the calendar workspace. */
   applyOnboardingPresets(presetIds: readonly string[]): { created: WorkspaceTask[]; existing: string[] } {
     const created: WorkspaceTask[] = [];
     const existing: string[] = [];
@@ -1367,7 +1367,7 @@ export class Assistant {
       }
       return { text: g.text, steps, tools: used, guard: g.fixed, notes, capturedMemoryIds: turn.capturedMemoryIds };
     };
-    // Orca-style ACP Agent Harness dual-mode: run primary assistant turn through a local ACP harness
+    // ACP Agent Harness dual-mode: run primary assistant turn through a local ACP harness
     // with ordered multi-model/harness fallback, seamlessly falling back to Relay Model Mode if needed.
     if (
       this.executionMode === "acp" &&

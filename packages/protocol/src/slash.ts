@@ -81,13 +81,13 @@ export interface ParsedSlashCommand {
   suppressesOptimisticBubble: boolean;
   /** True only for `"prompt_turn"`; false for all control/viewer/picker commands so `○ 等待响应…` never hangs. */
   expectsAssistantReply: boolean;
-  /** True for all valid slash commands (per t3code CommandPolicy: downgrade `steer` -> `queue`). */
+  /** True for all valid slash commands (CommandPolicy: downgrade `steer` -> `queue`). */
   blocksSteer: boolean;
   /** True when `actionKind === "session_reset"` (`/clear`, `/new`, `/reset`, `/fresh`). */
   isClearBoundary: boolean;
   /** True when a destructive command is invoked without arguments (and not degraded by attachments). */
   isDestructiveNoArg: boolean;
-  /** Always false (per t3code safety: popup Enter/click inserts `/${name} ` or opens local picker, never auto-firing PTY commands). */
+  /** Always false (UX safety: popup Enter/click inserts `/${name} ` or opens local picker, never auto-firing PTY commands). */
   autoSendSafe: boolean;
 }
 
@@ -318,7 +318,7 @@ export function normalizeSlashHarnessId(harness?: string | null): string {
 /**
  * Returns true when the leading token looks like a filesystem path rather than a slash command
  * (e.g. `/src/app.ts`, `/foo/bar`, `/Users/a`, `c:\foo`, `//server/share`, `~/file`, `./a`).
- * Mirrors t3code `isPathWord` so paths never trigger slash menus or command routing.
+ * Recognizes filesystem paths so path tokens never trigger slash menus or command routing.
  */
 export function isPathLikeSlashToken(text: string): boolean {
   if (typeof text !== "string") return false;
@@ -344,7 +344,7 @@ export function isPathLikeSlashToken(text: string): boolean {
   return false;
 }
 
-/** Per t3code UX safety rule: slash popup Enter/click must never unexpectedly auto-fire PTY commands. */
+/** UX safety rule: slash popup Enter/click must never unexpectedly auto-fire PTY commands. */
 export function isSlashCommandAutoSendSafe(_command?: string | SlashCommandItem): boolean {
   return false;
 }

@@ -488,7 +488,7 @@ export class Relay {
       : undefined;
   }
 
-  /** Dedicated model client for the Ibuki-style background sub-assistant ("从助理"). */
+  /** Dedicated model client for the background sub-assistant ("从助理"). */
   private buildSubLlm(): Llm | undefined {
     if (this.opts.llm) return this.opts.llm;
     const e = this.eff;

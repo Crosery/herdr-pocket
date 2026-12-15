@@ -805,6 +805,7 @@ jobs:
             echo "::error::Missing detailed release announcement in docs/releases/$TAG.md or annotated tag $TAG"
             exit 1
           fi
+          node repo-src/scripts/verify/brand-hygiene-watchdog.mjs
           cp announcement.md dist/RELEASE-NOTES.md
       - name: Build per-channel RELEASE-MANIFEST.json & SHA256SUMS
         run: |

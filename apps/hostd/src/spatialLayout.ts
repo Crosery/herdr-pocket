@@ -1,6 +1,6 @@
 /**
  * Pure spatial geometry engine, exact equal-area `1/N` grid planner, ASCII 2D map
- * renderer, opaque `thread:` pointer codec, and T3Code-grade UTF-8 budgeted thread
+ * renderer, opaque `thread:` pointer codec, and UTF-8 budgeted thread
  * transcript reader for `hrp where`, `hrp split`, `hrp tab rebalance`, and
  * `hrp agents read --view thread`.
  *
@@ -1214,7 +1214,7 @@ function buildEqualAreaHerdrTree(
 }
 
 // ---------------------------------------------------------------------------
-// T3Code-grade 30,000 UTF-8 byte thread transcript budgeter
+// 30,000 UTF-8 byte thread transcript budgeter
 // ---------------------------------------------------------------------------
 
 export interface ThreadReadEvent {

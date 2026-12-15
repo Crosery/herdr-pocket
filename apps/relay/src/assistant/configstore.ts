@@ -63,7 +63,7 @@ export interface ServerSetup {
 export interface EffectiveConfig {
   targets: LlmTarget[];
   fallbackTargets?: LlmTarget[];
-  /** Dedicated model targets for the Ibuki-style background sub-assistant ("从助理"). */
+  /** Dedicated model targets for the background sub-assistant ("从助理"). */
   subTargets?: LlmTarget[];
   executionMode: AssistantExecutionMode;
   acp: AssistantAcpConfig;

@@ -210,7 +210,7 @@ export interface Agent {
   queuedText?: string;
   /** When the oldest waiting message was typed in (epoch ms). */
   queuedSince?: number;
-  /** Listening TCP ports started inside this agent's terminal process tree (Orca-style service discovery). */
+  /** Listening TCP ports started inside this agent's terminal process tree (local service discovery). */
   listeningPorts?: AgentListeningPort[];
   updatedAt: number;
 }
@@ -2187,7 +2187,7 @@ export interface RpcMethods {
     params: { sessionId?: string; all?: boolean; reason?: string; actor: "user" };
     result: { ok: boolean; stoppedSessions: string[]; ownership: ComputerUseOwnership };
   };
-  /** Discover installed ACP-capable agent harnesses on a host computer (Orca-style ACP dual-mode). */
+  /** Discover installed ACP-capable agent harnesses on a host computer (ACP dual-mode). */
   "acp.harnesses": {
     params: { refresh?: boolean };
     result: {
@@ -3703,7 +3703,7 @@ export interface AssistantAcpConfig {
 }
 
 export interface AssistantSubAssistantConfig {
-  /** Whether the Ibuki-style background sub-assistant ("从助理") triage pipeline is active (default true). */
+  /** Whether the background sub-assistant ("从助理") triage pipeline is active (default true). */
   enabled: boolean;
   /** Independent background model; null/omitted reuses the main assistant model chain. */
   model?: ModelRef | null;
@@ -3750,11 +3750,11 @@ export interface AssistantConfigView {
   /** Tried in this order: the first is the main model, the rest step in when one fails or stays silent. */
   models: ModelRef[];
   voice: VoiceView;
-  /** Assistant runtime mode: direct cloud/local model mode ("model") or Orca-style ACP agent harness ("acp"). */
+  /** Assistant runtime mode: direct cloud/local model mode ("model") or local ACP agent harness ("acp"). */
   executionMode?: AssistantExecutionMode;
   /** ACP harness configuration when `executionMode === "acp"`. */
   acp?: AssistantAcpConfig;
-  /** Ibuki-style background sub-assistant ("从助理") configuration. */
+  /** Background sub-assistant ("从助理") configuration. */
   subAssistant?: AssistantSubAssistantConfig;
   /** External IM & RSS connectors feeding the assistant / sub-assistant pipeline. */
   connectors?: AssistantConnectorConfig[];
@@ -3991,7 +3991,7 @@ export interface AssistantState {
 // Cloud-DB Associative Mesh Memory (HippoRAG PPR + ACT-R / Ebbinghaus + Rust)
 // ---------------------------------------------------------------------------
 
-/** Temporal decay class of a memory node (inspired by dsh-bili-whale memory-lifecycle). */
+/** Temporal decay class of a memory node in the memory lifecycle model. */
 export type AssistantMemoryTemporalKind =
   | "current_state"
   | "recent_pattern"

@@ -24,7 +24,7 @@ export const PEER_INTERRUPT_SETTLE_POLLS = 12;
 /** Poll cadence (ms) while awaiting a busy peer's interrupt unwind. */
 export const PEER_INTERRUPT_POLL_INTERVAL_MS = 150;
 
-/** T3Code-parity delivery modes for `hrp agents tell` / `hrp agents send`. */
+/** Delivery modes for `hrp agents tell` / `hrp agents send`. */
 export type PeerDeliveryMode = "auto" | "steer" | "restart" | "queue";
 
 export function parsePeerDeliveryMode(raw: string | undefined): PeerDeliveryMode {
@@ -66,7 +66,7 @@ export type PeerSteerMode =
 export interface PeerSteerCapability {
   /** Harness can accept a message mid-turn without canceling/restarting the active turn. */
   supportsActiveSteering: boolean;
-  /** True if active steering interrupts running tools (T3Code refuses auto-steer when true). */
+  /** True if active steering interrupts running tools (refuses auto-steer when true). */
   activeSteeringInterruptsTools: boolean;
   /** Terminal chord to inject a queued message into the active turn (null if Enter already steers natively). */
   steerKey: "alt+m" | null;
@@ -79,7 +79,7 @@ const DEFAULT_PEER_STEER_CAPABILITY: Readonly<PeerSteerCapability> = Object.free
 });
 
 /**
- * Verified per-harness mid-turn steering capabilities (modeled on T3Code `Orchestrator` `steer_active`).
+ * Verified per-harness mid-turn steering capabilities (`steer_active`).
  *
  * - `antigravity` (`agy`): Enter while busy queues the prompt (`▸ ... (alt+m to send immediately)`);
  *   `alt+m` injects it immediately into the active turn without aborting running tools.
@@ -133,7 +133,7 @@ export interface DecidePeerDeliveryModeOptions {
   interrupt?: boolean;
   queueOnly?: boolean;
   source: string;
-  /** Optional capability override for testing T3Code `activeSteeringInterruptsTools` refusal invariants. */
+  /** Optional capability override for testing `activeSteeringInterruptsTools` refusal invariants. */
   capability?: PeerSteerCapability;
 }
 

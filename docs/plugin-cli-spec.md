@@ -17,7 +17,7 @@ hrp plugin <cli-name> <verb> [args...] [flags...]
 - **Plugin ID vs CLI name**: Each plugin has a stable kebab-case `id` (e.g. `ai-browser`) and a concise `cliName` (e.g. `browser`), invoked as `hrp plugin browser <verb>`.
 - **Bare plugin invocation & `--help` (Plugin Home & Command Guide)**:
   - Running bare `hrp plugin <cli-name>` (with no verb) MUST NOT print a flat single-line status string. Both bare `hrp plugin <cli-name>` AND `hrp plugin <cli-name> --help` (and core aliases such as `hrp browser --help`) MUST render a rich, tri-mode **plugin home & command guide**:
-    - `--human`: `xcu`-style colored section pills, live status dot (`●` enabled/ready, `○` disabled), recommended operating loop, safety reminder, grouped aligned commands, and actionable `next` commands.
+    - `--human`: colored section pills, live status dot (`●` enabled/ready, `○` disabled), recommended operating loop, safety reminder, grouped aligned commands, and actionable `next` commands.
     - `--ai` (default when non-TTY / piped): compact low-token header with live state, operating loop, grouped Markdown command table, and `next:` follow-ups (zero ANSI escapes).
     - `--json`: strict `{ ok, command, data, next }` envelope containing plugin metadata, live status, operating loop, and grouped command definitions.
   - Per-verb help (`hrp plugin <cli-name> <verb> --help` or `hrp plugin <cli-name> help <verb>`) MUST also support `--human`, `--ai`, and `--json`.
@@ -108,7 +108,7 @@ interface PluginCapability {
 - Enabling a plugin is an explicit user action via desktop Settings › Extensions or `hrp config set <configKey> true`.
 - CLI and Skill integration is **strictly optional**:
   - Desktop/mobile UI MUST NOT force CLI/Skill setup during onboarding or nag users.
-  - Desktop Settings provides a calm, optional `命令行与索引 Skill（可选）` section under `电脑与中继` (modeled on Orca's CLI settings) alongside subtle contextual links inside `浏览器与文件` and an installed `ai-browser` extension card.
+  - Desktop Settings provides a calm, optional `命令行与索引 Skill（可选）` section under `电脑与中继` alongside subtle contextual links inside `浏览器与文件` and an installed `ai-browser` extension card.
 
 ---
 
