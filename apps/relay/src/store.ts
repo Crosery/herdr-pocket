@@ -1,5 +1,6 @@
 import { WorkspaceStore } from "./assistant/workspace.ts";
-import type { Sealer } from "./assistant/configstore.ts";
+import { MemoryMeshStore, type MemoryMeshStoreOptions } from "./assistant/memoryStore.ts";
+import { Sealer } from "./assistant/configstore.ts";
 import { DatabaseSync } from "node:sqlite";
 import { createHash, randomBytes, randomInt, randomUUID } from "node:crypto";
 import type { Device, DeviceKind } from "@herdr-pocket/protocol";
@@ -68,6 +69,7 @@ export interface PasskeyAuthRecord {
 
 export class Store {
   private db: DatabaseSync;
+  private fallbackSealer?: Sealer;
   private readonly deviceByIdStmt: ReturnType<DatabaseSync["prepare"]>;
   private insertEventStmt: ReturnType<DatabaseSync["prepare"]> | null = null;
 
@@ -152,6 +154,11 @@ export class Store {
 
   workspace(sealer: Sealer): WorkspaceStore {
     return new WorkspaceStore(this.db, sealer);
+  }
+
+  memoryMesh(sealer?: Sealer, opts?: MemoryMeshStoreOptions): MemoryMeshStore {
+    const activeSealer = sealer ?? (this.fallbackSealer ??= new Sealer(null));
+    return new MemoryMeshStore(this.db, activeSealer, opts);
   }
 
   // Settings changed at run time (e.g. from the app): one JSON value per key.

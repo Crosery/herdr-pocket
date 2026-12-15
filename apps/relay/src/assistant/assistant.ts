@@ -22,6 +22,9 @@ import {
   type AssistantAction,
   type AssistantConfirm,
   type AssistantItem,
+  type AssistantMemoryEdgeRelation,
+  type AssistantMemoryNode,
+  type AssistantMemoryTemporalKind,
   type AssistantPluginId,
   type AssistantSettings,
   type AssistantState,
@@ -70,6 +73,7 @@ import { MAX_KEEP, clip, clockTime, cnNumber, filterTalk, noEmoji, normName, one
 import { timeZone, utcOffset, zoneLabel, zoneName, zonedDateKey, zonedDateTimeToEpochMs } from "./timezone.ts";
 import type { WebSearchConfig } from "./websearch.ts";
 import type { WorkspaceStore } from "./workspace.ts";
+import type { MemoryMeshStore } from "./memoryStore.ts";
 
 /** Resolves the exact trigger epoch ms for a calendar task, or null if not scheduled to a specific time. */
 export function resolveScheduledTaskDueAt(task: WorkspaceTask, tz = timeZone()): number | null {
@@ -147,6 +151,8 @@ export interface AssistantOptions {
   host: AssistantHost;
   /** Shared sealed calendar & sources workspace store. */
   workspace?: WorkspaceStore;
+  /** Cloud SQLite associative memory mesh store (defaults to store.memoryMesh()). */
+  memoryMesh?: MemoryMeshStore;
   /** Resolves live multi-provider web search / fetch configuration. */
   webSearch?: () => WebSearchConfig;
   /** Text model; without it the assistant explains that it is not set up. */
@@ -213,7 +219,6 @@ interface Turn {
 const SETTING_CONFIRM = "assistant.confirm";
 const SETTING_PLUGINS = "assistant.plugins";
 const SETTING_WEBHOOKS = "assistant.webhooks";
-const SETTING_USER_MEMORY = "assistant.userMemory";
 
 export interface AssistantUserMemoryEntry {
   id: string;
@@ -222,28 +227,13 @@ export interface AssistantUserMemoryEntry {
   updatedAt: number;
 }
 
-const MAX_USER_MEMORY_ITEMS = 40;
 const MAX_USER_MEMORY_TEXT_CHARS = 240;
 const MAX_USER_MEMORY_CATEGORY_CHARS = 24;
-
-function normalizeUserMemory(raw: unknown): AssistantUserMemoryEntry[] {
-  if (!Array.isArray(raw)) return [];
-  const out: AssistantUserMemoryEntry[] = [];
-  for (const item of raw) {
-    if (!item || typeof item !== "object") continue;
-    const rec = item as Record<string, unknown>;
-    const id = typeof rec.id === "string" ? rec.id.trim() : "";
-    const fact = typeof rec.fact === "string" ? rec.fact.trim().slice(0, MAX_USER_MEMORY_TEXT_CHARS) : "";
-    if (!id || !fact) continue;
-    const category =
-      typeof rec.category === "string" && rec.category.trim()
-        ? rec.category.trim().slice(0, MAX_USER_MEMORY_CATEGORY_CHARS)
-        : undefined;
-    const updatedAt = typeof rec.updatedAt === "number" && Number.isFinite(rec.updatedAt) ? rec.updatedAt : 0;
-    out.push({ id, fact, ...(category ? { category } : {}), updatedAt });
-  }
-  return out.slice(-MAX_USER_MEMORY_ITEMS);
-}
+/** Prompt context budgets for query-driven associative memory injection. */
+const PROMPT_CORE_MEMORY_BUDGET = 8;
+const PROMPT_RECALLED_MEMORY_BUDGET = 8;
+const RECALL_TOOL_DEFAULT_LIMIT = 8;
+const LIST_MEMORY_DISPLAY_LIMIT = 40;
 
 const MAX_ITEMS = 400;
 const CONTEXT_ITEMS = 30;
@@ -281,6 +271,7 @@ const READ_ONLY_TOOLS = new Set([
   "read_logs",
   "list_reminders",
   "list_user_memory",
+  "recall_memories",
   "list_calendar_tasks",
   "computer_devices",
   ...PLUGIN_READ_ONLY_TOOLS,
@@ -292,6 +283,7 @@ const CALENDAR_TRIGGER_TOOLS = new Set([
   "batch_create_calendar_tasks",
   "update_calendar_task",
   "remember_about_user",
+  "link_memories",
   "browser_act",
   "browser_net",
 ]);
@@ -338,6 +330,7 @@ export class Assistant {
   private store: Store;
   private host: AssistantHost;
   private workspace?: WorkspaceStore;
+  private memoryMesh: MemoryMeshStore;
   private llm?: Llm;
   private opts: AssistantOptions;
   private items: AssistantItem[];
@@ -378,6 +371,7 @@ export class Assistant {
     this.store = opts.store;
     this.host = opts.host;
     this.workspace = opts.workspace;
+    this.memoryMesh = opts.memoryMesh ?? this.store.memoryMesh(undefined, { now: () => this.now() });
     this.llm = opts.llm;
     this.name = opts.name ?? "小羊";
     this.items = this.store.listAssistantItems<AssistantItem>(MAX_ITEMS);
@@ -426,6 +420,7 @@ export class Assistant {
       model: this.opts.model,
       reminders: [...this.reminders].sort((a, b) => (a.dueAt ?? Infinity) - (b.dueAt ?? Infinity)),
       settings: this.settings(),
+      memorySummary: this.memoryMesh.summary(this.now()),
     };
   }
 
@@ -444,59 +439,139 @@ export class Assistant {
   }
 
   userMemory(): AssistantUserMemoryEntry[] {
-    return normalizeUserMemory(this.store.getSetting(SETTING_USER_MEMORY));
+    const listed = this.memoryMesh.list({ nowMs: this.now() });
+    return listed.nodes.map((n) => ({
+      id: n.id,
+      fact: n.fact,
+      ...(n.category ? { category: n.category } : {}),
+      updatedAt: n.updatedAt,
+    }));
   }
 
-  rememberUserFact(factRaw: string, categoryRaw?: string): { entry: AssistantUserMemoryEntry; replaced: boolean } {
+  rememberUserFact(
+    factRaw: string,
+    categoryRaw?: string,
+    extra: {
+      tags?: string[];
+      temporalKind?: AssistantMemoryTemporalKind;
+      pinned?: boolean;
+      sourceQuote?: string;
+      relatedTo?: string[];
+    } = {},
+  ): { entry: AssistantUserMemoryEntry; node: AssistantMemoryNode; autoLinked: number; replaced: boolean } {
     const fact = noEmoji(factRaw).trim().slice(0, MAX_USER_MEMORY_TEXT_CHARS);
     if (!fact) throw new Error("要记住的内容是空的");
     const category =
       typeof categoryRaw === "string" && categoryRaw.trim()
         ? noEmoji(categoryRaw).trim().slice(0, MAX_USER_MEMORY_CATEGORY_CHARS)
         : undefined;
-    const cur = this.userMemory();
-    const norm = fact.toLowerCase();
-    const existingIdx = cur.findIndex((m) => m.fact.toLowerCase() === norm);
-    const now = this.now();
-    if (existingIdx >= 0) {
-      const updated: AssistantUserMemoryEntry = {
-        ...cur[existingIdx]!,
+    const linkTo = Array.isArray(extra.relatedTo)
+      ? extra.relatedTo
+          .filter((x): x is string => typeof x === "string" && x.trim().length > 0)
+          .map((targetId) => ({ targetId: targetId.trim(), relation: "related" as const }))
+      : undefined;
+    const { node, edges, stats, replaced } = this.memoryMesh.create(
+      {
         fact,
         ...(category ? { category } : {}),
-        updatedAt: now,
-      };
-      const next = [...cur.slice(0, existingIdx), ...cur.slice(existingIdx + 1), updated].slice(-MAX_USER_MEMORY_ITEMS);
-      this.store.putSetting(SETTING_USER_MEMORY, next);
-      return { entry: updated, replaced: true };
-    }
-    const entry: AssistantUserMemoryEntry = {
-      id: newId("mem"),
-      fact,
-      ...(category ? { category } : {}),
-      updatedAt: now,
+        ...(extra.tags?.length ? { tags: extra.tags } : {}),
+        ...(extra.temporalKind ? { temporalKind: extra.temporalKind } : {}),
+        authority: "assistant",
+        ...(extra.pinned !== undefined ? { pinned: extra.pinned } : {}),
+        ...(extra.sourceQuote ? { sourceQuote: extra.sourceQuote } : {}),
+        ...(linkTo?.length ? { linkTo } : {}),
+      },
+      { nowMs: this.now(), defaultAuthority: "assistant" },
+    );
+    this.host.toViewers({ type: "assistant_memories", revision: stats.revision, by: "assistant" });
+    return {
+      entry: {
+        id: node.id,
+        fact: node.fact,
+        ...(node.category ? { category: node.category } : {}),
+        updatedAt: node.updatedAt,
+      },
+      node,
+      autoLinked: edges.length,
+      replaced,
     };
-    const next = [...cur, entry].slice(-MAX_USER_MEMORY_ITEMS);
-    this.store.putSetting(SETTING_USER_MEMORY, next);
-    return { entry, replaced: false };
   }
 
   forgetUserFact(idOrKeywordRaw: string): number {
-    const q = idOrKeywordRaw.trim().toLowerCase();
-    if (!q) return 0;
-    const cur = this.userMemory();
-    const next = cur.filter((m) => m.id.toLowerCase() !== q && !m.fact.toLowerCase().includes(q));
-    const removed = cur.length - next.length;
-    if (removed > 0) this.store.putSetting(SETTING_USER_MEMORY, next);
+    const { removed, stats } = this.memoryMesh.deleteByQuery(idOrKeywordRaw, { nowMs: this.now() });
+    if (removed > 0) {
+      this.host.toViewers({ type: "assistant_memories", revision: stats.revision, by: "assistant" });
+    }
     return removed;
   }
 
-  private userMemoryPromptBlock(): string {
-    const entries = this.userMemory();
-    if (entries.length === 0) {
-      return "\n\n# 关于你我记着的事\n目前还没记下你的个人偏好或日常习惯；聊到合适的空档时，可以像熟悉你的朋友那样轻带半句自然了解一下，再用 remember_about_user 记下来。";
+  private userMemoryPromptBlock(currentQuery: string, recordRecall: boolean): string {
+    const now = this.now();
+    const listed = this.memoryMesh.list({ nowMs: now });
+    if (listed.nodes.length === 0) {
+      return "\n\n# 关于你我记着的事\n目前还没记下你的个人偏好或日常习惯；聊到合适的空档时，可以像熟悉你的朋友那样自然了解一下，再用 remember_about_user 记下来。";
     }
-    const lines = entries.map((m) => `- ${m.category ? `[${m.category}] ` : ""}${m.fact}（${m.id}）`).join("\n");
-    return `\n\n# 关于你我记着的事\n${lines}`;
+
+    const formatNodeLine = (n: AssistantMemoryNode, suffix?: string): string => {
+      const cat = n.category ? `[${n.category}] ` : "";
+      const pin = n.pinned ? "[置顶] " : "";
+      const validity = n.validity === "disputed" ? "（旧推断有冲突，待核实）" : n.validity === "needs_review" ? "（待复核）" : "";
+      const lastEvo = n.evolution?.[n.evolution.length - 1];
+      const evo = lastEvo ? `（曾觉得「${clip(oneLine(lastEvo.previousFact), 60)}」→ 现在觉得「${clip(oneLine(n.fact), 80)}」）` : "";
+      const factText = evo ? `${cat}${pin}${evo}` : `${cat}${pin}${n.fact}`;
+      return `- ${factText}${validity}${suffix ? ` ${suffix}` : ""}（${n.id}）`;
+    };
+
+    // 1. Core pinned & stable owner preferences (bounded budget).
+    const coreCandidates = listed.nodes
+      .filter(
+        (n) =>
+          n.validity !== "disputed" &&
+          n.validity !== "historical" &&
+          (n.pinned || n.authority === "owner" || n.temporalKind === "stable_preference" || n.temporalKind === "commitment"),
+      )
+      .sort(
+        (a, b) =>
+          Number(b.pinned) - Number(a.pinned) ||
+          Number(b.authority === "owner") - Number(a.authority === "owner") ||
+          b.attention - a.attention ||
+          b.updatedAt - a.updatedAt,
+      )
+      .slice(0, PROMPT_CORE_MEMORY_BUDGET);
+
+    const coreIds = new Set(coreCandidates.map((n) => n.id));
+
+    // 2. Query-driven Rust associative recall (includes 1-hop/2-hop leaps & evolution trails).
+    const query = currentQuery.trim();
+    const recalled = query
+      ? this.memoryMesh.search(query, {
+          limit: PROMPT_RECALLED_MEMORY_BUDGET,
+          nowMs: now,
+          includeDormant: false,
+          includeDisputed: true,
+          recordRecall,
+        }).hits
+      : [];
+
+    const extraRecalled = recalled.filter((h) => !coreIds.has(h.node.id));
+    const blocks: string[] = ["# 关于你我记着的事"];
+    if (coreCandidates.length) {
+      blocks.push(...coreCandidates.map((n) => formatNodeLine(n)));
+    }
+    if (extraRecalled.length) {
+      blocks.push("当前话题联想到的记忆：");
+      for (const hit of extraRecalled) {
+        const hopTag = hit.hop === 0 ? "[直连]" : hit.hop === 1 ? "[1跳联想]" : "[2跳联想]";
+        blocks.push(formatNodeLine(hit.node, hopTag));
+      }
+    }
+    if (!coreCandidates.length && !extraRecalled.length) {
+      blocks.push(...listed.nodes.slice(0, PROMPT_CORE_MEMORY_BUDGET).map((n) => formatNodeLine(n)));
+    }
+    blocks.push(
+      "使用边界：当前你明确说的话优先于旧记忆和旧推断；旧记忆只说明过去，不拿来强行反驳或硬念清单，聊天里也不要报出记忆 ID 或内部字段。",
+    );
+    return `\n\n${blocks.join("\n")}`;
   }
 
   settings(): AssistantSettings {
@@ -832,9 +907,11 @@ export class Assistant {
     const turn: Turn = { occasion: opts.occasion, facts: newFacts() };
     const plugins = this.pluginMap();
     const webhooks = this.storedWebhooks();
+    const currentUserQuery = latestUserMessageText(messages);
+    const recordRecall = opts.occasion === "text" || opts.occasion === "call";
     const system =
       systemPrompt(this.name, opts.occasion, this.backendBoard(), { confirm: !this.direct(turn) }) +
-      this.userMemoryPromptBlock() +
+      this.userMemoryPromptBlock(currentUserQuery, recordRecall) +
       pluginPromptHints(plugins);
     const allTools = [...filterBuiltinToolsByPlugins(TOOLS, plugins), ...pluginToolDefs(plugins, webhooks)];
     const tools = opts.allow ? allTools.filter((t) => opts.allow!.has(t.name)) : allTools;
@@ -1626,16 +1703,86 @@ export class Assistant {
       case "remember_about_user": {
         const fact = typeof input.fact === "string" ? input.fact : "";
         const category = typeof input.category === "string" ? input.category : undefined;
-        const { entry, replaced } = this.rememberUserFact(fact, category);
+        const tags = Array.isArray(input.tags) ? input.tags.filter((x): x is string => typeof x === "string") : undefined;
+        const temporalKind =
+          typeof input.temporal_kind === "string"
+            ? (input.temporal_kind.trim() as AssistantMemoryTemporalKind)
+            : undefined;
+        const pinned = typeof input.pinned === "boolean" ? input.pinned : undefined;
+        const sourceQuote = typeof input.source_quote === "string" ? input.source_quote : undefined;
+        const relatedTo = Array.isArray(input.related_to)
+          ? input.related_to.filter((x): x is string => typeof x === "string")
+          : undefined;
+        const { entry, autoLinked, replaced } = this.rememberUserFact(fact, category, {
+          tags,
+          temporalKind,
+          pinned,
+          sourceQuote,
+          relatedTo,
+        });
+        const linkNote = autoLinked > 0 ? `（已建立 ${autoLinked} 条网状关联）` : "";
         return {
-          out: replaced ? `已更新记忆（${entry.id}）：${entry.fact}` : `记下来了（${entry.id}）：${entry.fact}`,
+          out: replaced ? `已更新记忆（${entry.id}）：${entry.fact}${linkNote}` : `记下来了（${entry.id}）：${entry.fact}${linkNote}`,
           step: "记下了你的偏好",
         };
       }
+      case "recall_memories": {
+        const query = typeof input.query === "string" ? input.query.trim() : "";
+        if (!query) throw new Error("需要回忆的关键词或话题（query）");
+        const limit =
+          typeof input.limit === "number" && Number.isFinite(input.limit) && input.limit > 0
+            ? Math.floor(input.limit)
+            : RECALL_TOOL_DEFAULT_LIMIT;
+        const res = this.memoryMesh.search(query, {
+          limit,
+          nowMs: this.now(),
+          includeDormant: input.include_dormant === true,
+          includeDisputed: input.include_disputed !== false,
+          recordRecall: true,
+        });
+        if (!res.hits.length) {
+          return { out: `围绕「${clip(query, 40)}」暂时没联想到相关记忆。`, step: "联想回忆了相关记忆" };
+        }
+        const lines = res.hits.map((h) => {
+          const n = h.node;
+          const hop = h.hop === 0 ? "直连" : h.hop === 1 ? "1跳联想" : "2跳联想";
+          const lastEvo = n.evolution?.[n.evolution.length - 1];
+          const evo = lastEvo ? ` | 曾觉得「${clip(oneLine(lastEvo.previousFact), 50)}」` : "";
+          const flag = n.validity === "disputed" ? " [冲突待核]" : n.pinned ? " [置顶]" : "";
+          return `- ${n.id} | [${hop}] ${n.category ?? "通用"}${flag} | ${n.fact}${evo}`;
+        });
+        return {
+          out: `联想到 ${res.hits.length} 条记忆（引擎 ${res.stats.engine}，${res.stats.lastQueryMs.toFixed(2)}ms）：\n${lines.join("\n")}`,
+          step: "联想回忆了相关记忆",
+        };
+      }
+      case "link_memories": {
+        const sourceId = typeof input.source_id === "string" ? input.source_id.trim() : "";
+        const targetId = typeof input.target_id === "string" ? input.target_id.trim() : "";
+        const relation =
+          typeof input.relation === "string" && input.relation.trim()
+            ? (input.relation.trim() as AssistantMemoryEdgeRelation)
+            : "related";
+        const reason = typeof input.reason === "string" ? input.reason : undefined;
+        const { edge, stats } = this.memoryMesh.createEdge(
+          { sourceId, targetId, relation, origin: "assistant", reason },
+          { nowMs: this.now(), defaultOrigin: "assistant" },
+        );
+        this.host.toViewers({ type: "assistant_memories", revision: stats.revision, by: "assistant" });
+        return {
+          out: `已建立关联（${edge.id}）：${edge.sourceId} --[${edge.relation}]--> ${edge.targetId}${edge.reason ? `（${edge.reason}）` : ""}`,
+          step: "关联了两条记忆",
+        };
+      }
       case "list_user_memory": {
-        const entries = this.userMemory();
-        const out = entries.length
-          ? entries.map((m) => `${m.id} | ${m.category ?? "通用"} | ${m.fact}`).join("\n")
+        const listed = this.memoryMesh.list({ nowMs: this.now(), limit: LIST_MEMORY_DISPLAY_LIMIT });
+        const out = listed.nodes.length
+          ? listed.nodes
+              .map((m) => {
+                const flags = [m.pinned ? "置顶" : "", m.tier, m.validity !== "current" ? m.validity : ""].filter(Boolean).join("/");
+                return `${m.id} | ${m.category ?? "通用"} | ${flags} | ${m.fact}`;
+              })
+              .join("\n")
           : "目前还没记下任何个人偏好";
         return { out, step: "看了记下的个人偏好" };
       }
@@ -3640,19 +3787,62 @@ const TOOLS: ToolDef[] = [
   {
     name: "remember_about_user",
     description:
-      "顺手记下用户的个人偏好、习惯、称呼、作息、常用项目或沟通风格，以后对话会自动带上。只记真实说过的，简短一句。",
+      "顺手记下用户的个人偏好、习惯、称呼、作息、常用项目、约定或近期状态，存入云端联想记忆网并自动建立主题关联。只记真实说过的，简短一句。",
     input_schema: {
       type: "object",
       properties: {
         fact: { type: "string", description: "简短一句话，比如“晚上 11 点后不急的事不要提醒”或“喜欢先看结论再看细节”" },
-        category: { type: "string", description: "可选分类，如 作息 / 习惯 / 项目 / 沟通" },
+        category: { type: "string", description: "可选分类，如 作息 / 习惯 / 项目 / 沟通 / 约定" },
+        tags: { type: "array", items: { type: "string" }, description: "可选主题标签列表，便于网状联想召回" },
+        temporal_kind: {
+          type: "string",
+          enum: ["current_state", "recent_pattern", "stable_preference", "episodic", "commitment", "understanding"],
+          description: "记忆时效类型，默认 stable_preference",
+        },
+        pinned: { type: "boolean", description: "是否钉选为核心偏好，默认 false" },
+        source_quote: { type: "string", description: "可选的用户原话摘录" },
+        related_to: { type: "array", items: { type: "string" }, description: "可选，关联到的已有记忆 id 列表" },
       },
       required: ["fact"],
     },
   },
   {
+    name: "recall_memories",
+    description:
+      "用联想记忆网（BM25 + 多跳图联想）按当前话题回忆相关个人偏好、历史约定、项目习惯或记忆演化；支持 1 跳 / 2 跳跨词联想。不会捏造未记过的事。",
+    input_schema: {
+      type: "object",
+      properties: {
+        query: { type: "string", description: "当前话题或要回忆的线索" },
+        limit: { type: "number", description: "最多返回几条，默认 8" },
+        include_dormant: { type: "boolean", description: "是否包含长期沉睡记忆，默认 false" },
+        include_disputed: { type: "boolean", description: "是否包含有冲突待核实的记忆，默认 true" },
+      },
+      required: ["query"],
+    },
+  },
+  {
+    name: "link_memories",
+    description:
+      "在云端记忆网中显式关联两条已有记忆（支持 related / support / contradict / supplement / supersedes）。标记 contradict 会提醒待核实，不会静默删掉主人明确的置顶偏好。",
+    input_schema: {
+      type: "object",
+      properties: {
+        source_id: { type: "string", description: "起点记忆 id（如 mem_xxx）" },
+        target_id: { type: "string", description: "目标记忆 id（如 mem_xxx）" },
+        relation: {
+          type: "string",
+          enum: ["related", "support", "contradict", "supplement", "supersedes"],
+          description: "关系类型，默认 related",
+        },
+        reason: { type: "string", description: "简短说明为什么关联或存在冲突" },
+      },
+      required: ["source_id", "target_id"],
+    },
+  },
+  {
     name: "list_user_memory",
-    description: "查看目前记下的关于用户的偏好与习惯。",
+    description: "查看目前记下的关于用户的偏好与习惯（含热度层级与状态）。",
     input_schema: { type: "object", properties: {} },
   },
   {
@@ -4132,6 +4322,25 @@ function formatResetAt(resetAt: number | undefined, now: number): string {
   const days = Math.floor(totalHours / 24);
   const remHours = totalHours % 24;
   return `${clock}（约 ${days} 天${remHours ? ` ${remHours} 小时` : ""}后）`;
+}
+
+function latestUserMessageText(messages: readonly Msg[]): string {
+  for (let i = messages.length - 1; i >= 0; i -= 1) {
+    const m = messages[i]!;
+    if (m.role !== "user") continue;
+    if (typeof m.content === "string") {
+      const cleaned = m.content.trim();
+      if (cleaned && cleaned !== "[以下是此前的聊天记录。]") return cleaned;
+    } else if (Array.isArray(m.content)) {
+      const text = m.content
+        .filter((b): b is Extract<ContentBlock, { type: "text" }> => b.type === "text")
+        .map((b) => b.text)
+        .join(" ")
+        .trim();
+      if (text) return text;
+    }
+  }
+  return "";
 }
 
 function newId(prefix: string): string {

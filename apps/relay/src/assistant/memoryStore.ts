@@ -1,0 +1,1204 @@
+/**
+ * Cloud SQLite Associative Mesh Memory Store for the Personal Assistant.
+ *
+ * Persistence:
+ * - `assistant_memories (id, created_at, updated_at, payload)` — sealed AES-256-GCM via `Sealer`.
+ * - `assistant_memory_edges (id, source_id, target_id, updated_at, payload)` — sealed AES-256-GCM via `Sealer`.
+ * - One-time automatic migration from legacy `settings['assistant.userMemory']` into sealed cloud nodes.
+ *
+ * Retrieval & Epistemic Invariants:
+ * - Delegates lexical BM25, HippoRAG Personalized PageRank (PPR) multi-hop activation, Ebbinghaus
+ *   recency/attention decay, and auto-link discovery to `MemoryMeshEngine` (Rust WASM + TS fallback).
+ * - Recall/access count updates `recallCount`, `lastRecalledAt`, and `attention`, NEVER inflates
+ *   `confidence` or `sourceCount` (RFC A1).
+ * - Contradiction edges mark non-owner/unpinned nodes `validity = "disputed"`, NEVER silently revoking
+ *   `authority === "owner"` or `pinned === true` memories (RFC A3).
+ */
+import { randomUUID } from "node:crypto";
+import type { DatabaseSync } from "node:sqlite";
+import {
+  ASSISTANT_MEMORY_LIMITS,
+  type AssistantMemoryAuthority,
+  type AssistantMemoryCreateInput,
+  type AssistantMemoryEdge,
+  type AssistantMemoryEdgeInput,
+  type AssistantMemoryEdgeOrigin,
+  type AssistantMemoryEdgeRelation,
+  type AssistantMemoryEvolution,
+  type AssistantMemoryListResponse,
+  type AssistantMemoryMeshStats,
+  type AssistantMemoryNode,
+  type AssistantMemoryPatchInput,
+  type AssistantMemorySearchHit,
+  type AssistantMemorySearchResponse,
+  type AssistantMemoryTemporalKind,
+  type AssistantMemoryTier,
+  type AssistantMemoryValidity,
+} from "@herdr-pocket/protocol";
+import { ConfigError, type Sealer } from "./configstore.ts";
+import {
+  MemoryMeshEngine,
+  type MemoryMeshEdgeInput,
+  type MemoryMeshNodeInput,
+} from "./memoryMeshEngine.ts";
+import { noEmoji } from "./speech.ts";
+
+const LEGACY_USER_MEMORY_KEY = "assistant.userMemory";
+const LEGACY_MIGRATION_MARKER_KEY = "assistant.userMemory.migrated";
+const REVISION_SETTING_KEY = "assistant.memoryMesh.revision";
+
+const VALID_TEMPORAL_KINDS = new Set<AssistantMemoryTemporalKind>([
+  "current_state",
+  "recent_pattern",
+  "stable_preference",
+  "episodic",
+  "commitment",
+  "understanding",
+]);
+const VALID_AUTHORITIES = new Set<AssistantMemoryAuthority>(["owner", "assistant", "inferred"]);
+const VALID_VALIDITIES = new Set<AssistantMemoryValidity>(["current", "needs_review", "disputed", "historical"]);
+const VALID_EDGE_RELATIONS = new Set<AssistantMemoryEdgeRelation>([
+  "related",
+  "support",
+  "contradict",
+  "supplement",
+  "co_recalled",
+  "supersedes",
+]);
+const VALID_EDGE_ORIGINS = new Set<AssistantMemoryEdgeOrigin>(["auto", "assistant", "owner"]);
+const VALID_TIERS = new Set<AssistantMemoryTier>(["hot", "warm", "cold", "dormant"]);
+
+const DEFAULT_CONFIDENCE_BY_AUTHORITY: Record<AssistantMemoryAuthority, number> = {
+  owner: 0.95,
+  assistant: 0.78,
+  inferred: 0.55,
+};
+const DEFAULT_EDGE_WEIGHT_BY_RELATION: Record<AssistantMemoryEdgeRelation, number> = {
+  related: 0.65,
+  support: 0.8,
+  contradict: 0.75,
+  supplement: 0.72,
+  co_recalled: 0.32,
+  supersedes: 0.85,
+};
+const MIN_EDGE_WEIGHT = 0.05;
+const MAX_EDGE_WEIGHT = 1.0;
+const CO_RECALL_WEIGHT_STEP = 0.08;
+const CO_RECALL_MAX_PAIR_NODES = 4;
+const MAX_EVOLUTION_REASON_CHARS = 160;
+const MAX_EDGE_REASON_CHARS = 200;
+const MAX_APPLIES_TO_CHARS = 160;
+const MAX_FALSIFIED_BY_CHARS = 200;
+const MAX_AUTO_LINK_SHARED_TERMS_IN_REASON = 4;
+const MEMORY_ID_RE = /^[a-zA-Z0-9][a-zA-Z0-9_.:-]{0,95}$/;
+
+type StoredMemoryRow = { id: string; created_at: number; updated_at: number; payload: string };
+type StoredEdgeRow = { id: string; source_id: string; target_id: string; updated_at: number; payload: string };
+
+/** Stored node shape inside AES-256-GCM payload (`attention` and `tier` are recomputed live). */
+type StoredMemoryNode = Omit<AssistantMemoryNode, "attention" | "tier">;
+
+export interface MemoryMeshListFilter {
+  q?: string;
+  tier?: AssistantMemoryTier;
+  category?: string;
+  kind?: AssistantMemoryTemporalKind;
+  validity?: AssistantMemoryValidity;
+  pinned?: boolean;
+  limit?: number;
+  nowMs?: number;
+}
+
+export interface MemoryMeshSearchOptions {
+  limit?: number;
+  nowMs?: number;
+  includeDormant?: boolean;
+  includeDisputed?: boolean;
+  recordRecall?: boolean;
+}
+
+export interface MemoryMeshStoreOptions {
+  engine?: MemoryMeshEngine;
+  now?: () => number;
+}
+
+function clampUnit(value: number, min = 0, max = 1): number {
+  if (!Number.isFinite(value)) return min;
+  return Math.max(min, Math.min(max, value));
+}
+
+function cleanText(raw: unknown, maxChars: number): string {
+  if (typeof raw !== "string") return "";
+  return noEmoji(raw).replace(/\r\n?/g, "\n").trim().slice(0, maxChars);
+}
+
+function cleanSingleLine(raw: unknown, maxChars: number): string {
+  if (typeof raw !== "string") return "";
+  return noEmoji(raw).replace(/[\r\n\t]+/g, " ").trim().slice(0, maxChars);
+}
+
+function normalizeTags(raw: unknown): string[] {
+  if (!Array.isArray(raw)) return [];
+  const out: string[] = [];
+  const seen = new Set<string>();
+  for (const item of raw) {
+    const tag = cleanSingleLine(item, ASSISTANT_MEMORY_LIMITS.maxTagChars);
+    if (!tag) continue;
+    const key = tag.toLowerCase();
+    if (seen.has(key)) continue;
+    seen.add(key);
+    out.push(tag);
+    if (out.length >= ASSISTANT_MEMORY_LIMITS.maxTagsPerNode) break;
+  }
+  return out;
+}
+
+function makeMemoryId(prefix: "mem" | "edge"): string {
+  return `${prefix}_${Date.now().toString(36)}_${randomUUID().slice(0, 8)}`;
+}
+
+function toEngineNode(node: StoredMemoryNode): MemoryMeshNodeInput {
+  return {
+    id: node.id,
+    fact: node.fact,
+    ...(node.summary ? { summary: node.summary } : {}),
+    ...(node.category ? { category: node.category } : {}),
+    tags: node.tags,
+    temporalKind: node.temporalKind,
+    authority: node.authority,
+    validity: node.validity,
+    confidence: node.confidence,
+    pinned: node.pinned,
+    updatedAt: node.updatedAt,
+    ...(node.lastRecalledAt !== undefined ? { lastRecalledAt: node.lastRecalledAt } : {}),
+  };
+}
+
+function toEngineEdge(edge: AssistantMemoryEdge): MemoryMeshEdgeInput {
+  return {
+    id: edge.id,
+    sourceId: edge.sourceId,
+    targetId: edge.targetId,
+    relation: edge.relation,
+    weight: edge.weight,
+  };
+}
+
+export class MemoryMeshStore {
+  private readonly db: DatabaseSync;
+  private readonly sealer: Sealer;
+  private readonly engine: MemoryMeshEngine;
+  private readonly nowFn: () => number;
+  private readonly nodes = new Map<string, StoredMemoryNode>();
+  private readonly edges = new Map<string, AssistantMemoryEdge>();
+  private revision = 0;
+
+  constructor(db: DatabaseSync, sealer: Sealer, opts: MemoryMeshStoreOptions = {}) {
+    this.db = db;
+    this.sealer = sealer;
+    this.engine = opts.engine ?? new MemoryMeshEngine();
+    this.nowFn = opts.now ?? (() => Date.now());
+
+    this.db.exec(`
+      CREATE TABLE IF NOT EXISTS assistant_memories (
+        id TEXT PRIMARY KEY,
+        created_at INTEGER NOT NULL,
+        updated_at INTEGER NOT NULL,
+        payload TEXT NOT NULL
+      );
+      CREATE TABLE IF NOT EXISTS assistant_memory_edges (
+        id TEXT PRIMARY KEY,
+        source_id TEXT NOT NULL,
+        target_id TEXT NOT NULL,
+        updated_at INTEGER NOT NULL,
+        payload TEXT NOT NULL
+      );
+      CREATE INDEX IF NOT EXISTS assistant_memory_edges_source ON assistant_memory_edges (source_id);
+      CREATE INDEX IF NOT EXISTS assistant_memory_edges_target ON assistant_memory_edges (target_id);
+    `);
+
+    this.loadFromDb();
+    this.migrateLegacyUserMemoryIfNeeded();
+    this.syncEngine();
+  }
+
+  get backend(): "rust-wasm" | "ts-fallback" {
+    return this.engine.backend;
+  }
+
+  private now(override?: number): number {
+    return typeof override === "number" && Number.isFinite(override) ? override : this.nowFn();
+  }
+
+  private sealJson(value: unknown): string {
+    return JSON.stringify(this.sealer.seal(JSON.stringify(value)));
+  }
+
+  private openJson<T>(payload: string, label: string): T {
+    let parsedEnvelope: unknown;
+    try {
+      parsedEnvelope = JSON.parse(payload);
+    } catch {
+      throw new ConfigError(500, "internal", `无法解析加密的${label}信封`);
+    }
+    const plain = this.sealer.open(parsedEnvelope as { iv: string; tag: string; data: string });
+    if (plain === undefined) {
+      throw new ConfigError(500, "internal", `无法解密${label}数据`);
+    }
+    return JSON.parse(plain) as T;
+  }
+
+  private loadFromDb(): void {
+    this.nodes.clear();
+    this.edges.clear();
+    const revRow = this.db.prepare("SELECT json FROM settings WHERE key = ?").get(REVISION_SETTING_KEY) as
+      | { json: string }
+      | undefined;
+    if (revRow) {
+      try {
+        const parsed = JSON.parse(revRow.json);
+        if (typeof parsed === "number" && Number.isSafeInteger(parsed) && parsed >= 0) {
+          this.revision = parsed;
+        }
+      } catch {
+        this.revision = 0;
+      }
+    }
+
+    const memRows = this.db
+      .prepare("SELECT id, created_at, updated_at, payload FROM assistant_memories ORDER BY created_at ASC")
+      .all() as unknown as StoredMemoryRow[];
+    for (const row of memRows) {
+      const node = this.openJson<StoredMemoryNode>(row.payload, "记忆节点");
+      if (node && typeof node.id === "string" && typeof node.fact === "string") {
+        this.nodes.set(node.id, {
+          ...node,
+          tags: Array.isArray(node.tags) ? node.tags : [],
+          createdAt: typeof node.createdAt === "number" ? node.createdAt : row.created_at,
+          updatedAt: typeof node.updatedAt === "number" ? node.updatedAt : row.updated_at,
+        });
+      }
+    }
+
+    const edgeRows = this.db
+      .prepare("SELECT id, source_id, target_id, updated_at, payload FROM assistant_memory_edges ORDER BY updated_at ASC")
+      .all() as unknown as StoredEdgeRow[];
+    for (const row of edgeRows) {
+      const edge = this.openJson<AssistantMemoryEdge>(row.payload, "记忆关联");
+      if (
+        edge &&
+        typeof edge.id === "string" &&
+        this.nodes.has(edge.sourceId) &&
+        this.nodes.has(edge.targetId) &&
+        edge.sourceId !== edge.targetId
+      ) {
+        this.edges.set(edge.id, edge);
+      }
+    }
+  }
+
+  private migrateLegacyUserMemoryIfNeeded(): void {
+    const marker = this.db.prepare("SELECT json FROM settings WHERE key = ?").get(LEGACY_MIGRATION_MARKER_KEY) as
+      | { json: string }
+      | undefined;
+    const legacyRow = this.db.prepare("SELECT json FROM settings WHERE key = ?").get(LEGACY_USER_MEMORY_KEY) as
+      | { json: string }
+      | undefined;
+    if (!legacyRow) return;
+
+    let legacyList: unknown;
+    try {
+      legacyList = JSON.parse(legacyRow.json);
+    } catch {
+      legacyList = null;
+    }
+    if (!Array.isArray(legacyList) || legacyList.length === 0) {
+      if (!marker) {
+        this.db
+          .prepare("INSERT OR REPLACE INTO settings (key, json) VALUES (?, ?)")
+          .run(LEGACY_MIGRATION_MARKER_KEY, JSON.stringify({ at: this.now(), count: 0 }));
+      }
+      this.db.prepare("DELETE FROM settings WHERE key = ?").run(LEGACY_USER_MEMORY_KEY);
+      return;
+    }
+
+    const now = this.now();
+    let migrated = 0;
+    this.db.exec("BEGIN IMMEDIATE");
+    try {
+      const insertMem = this.db.prepare(
+        "INSERT OR REPLACE INTO assistant_memories (id, created_at, updated_at, payload) VALUES (?, ?, ?, ?)",
+      );
+      for (const item of legacyList) {
+        if (!item || typeof item !== "object" || Array.isArray(item)) continue;
+        const rec = item as Record<string, unknown>;
+        const rawId = typeof rec.id === "string" ? rec.id.trim() : "";
+        const id = rawId && MEMORY_ID_RE.test(rawId) ? rawId : makeMemoryId("mem");
+        if (this.nodes.has(id)) continue;
+        const fact = cleanText(rec.fact, ASSISTANT_MEMORY_LIMITS.maxFactChars);
+        if (!fact) continue;
+        const category = cleanSingleLine(rec.category, ASSISTANT_MEMORY_LIMITS.maxCategoryChars) || undefined;
+        const updatedAt =
+          typeof rec.updatedAt === "number" && Number.isSafeInteger(rec.updatedAt) && rec.updatedAt > 0
+            ? rec.updatedAt
+            : now;
+        const node: StoredMemoryNode = {
+          id,
+          fact,
+          ...(category ? { category } : {}),
+          tags: category ? [category] : [],
+          temporalKind: "stable_preference",
+          authority: "owner",
+          validity: "current",
+          confidence: DEFAULT_CONFIDENCE_BY_AUTHORITY.owner,
+          sourceCount: 1,
+          pinned: false,
+          version: 1,
+          recallCount: 0,
+          createdAt: updatedAt,
+          updatedAt,
+        };
+        insertMem.run(node.id, node.createdAt, node.updatedAt, this.sealJson(node));
+        this.nodes.set(node.id, node);
+        migrated += 1;
+        if (this.nodes.size >= ASSISTANT_MEMORY_LIMITS.maxNodes) break;
+      }
+      if (migrated > 0) {
+        this.revision += 1;
+        this.db
+          .prepare("INSERT OR REPLACE INTO settings (key, json) VALUES (?, ?)")
+          .run(REVISION_SETTING_KEY, JSON.stringify(this.revision));
+      }
+      this.db
+        .prepare("INSERT OR REPLACE INTO settings (key, json) VALUES (?, ?)")
+        .run(LEGACY_MIGRATION_MARKER_KEY, JSON.stringify({ at: now, count: migrated }));
+      // Remove plaintext legacy setting once sealed rows are safely committed.
+      this.db.prepare("DELETE FROM settings WHERE key = ?").run(LEGACY_USER_MEMORY_KEY);
+      this.db.exec("COMMIT");
+      // Reclaim freed legacy plaintext pages on disk so migrated facts do not linger in SQLite page slack.
+      try {
+        this.db.exec("VACUUM");
+      } catch {
+        // Ignore if another connection holds a transaction; secure rows are already committed.
+      }
+    } catch (err) {
+      try {
+        this.db.exec("ROLLBACK");
+      } catch {
+        // ignore rollback error
+      }
+      throw err;
+    }
+  }
+
+  private persistRevisionInTx(): void {
+    this.revision += 1;
+    this.db
+      .prepare("INSERT OR REPLACE INTO settings (key, json) VALUES (?, ?)")
+      .run(REVISION_SETTING_KEY, JSON.stringify(this.revision));
+  }
+
+  private syncEngine(): void {
+    const nodeInputs: MemoryMeshNodeInput[] = [];
+    for (const n of this.nodes.values()) nodeInputs.push(toEngineNode(n));
+    const edgeInputs: MemoryMeshEdgeInput[] = [];
+    for (const e of this.edges.values()) edgeInputs.push(toEngineEdge(e));
+    this.engine.sync(nodeInputs, edgeInputs);
+  }
+
+  private projectNodes(nowMs: number): Map<string, AssistantMemoryNode> {
+    const attnMap = this.engine.computeAttention(nowMs);
+    const out = new Map<string, AssistantMemoryNode>();
+    for (const n of this.nodes.values()) {
+      const a = attnMap.get(n.id);
+      const attention = a ? clampUnit(a.attention) : n.pinned ? 1 : 0.5;
+      const tier: AssistantMemoryTier = a ? a.tier : n.pinned ? "hot" : "warm";
+      out.set(n.id, { ...n, attention, tier });
+    }
+    return out;
+  }
+
+  private buildStats(projected: Map<string, AssistantMemoryNode>): AssistantMemoryMeshStats {
+    const byTier: Record<AssistantMemoryTier, number> = { hot: 0, warm: 0, cold: 0, dormant: 0 };
+    const byValidity: Record<AssistantMemoryValidity, number> = {
+      current: 0,
+      needs_review: 0,
+      disputed: 0,
+      historical: 0,
+    };
+    let pinnedCount = 0;
+    for (const n of projected.values()) {
+      byTier[n.tier] += 1;
+      byValidity[n.validity] += 1;
+      if (n.pinned) pinnedCount += 1;
+    }
+    return {
+      totalNodes: projected.size,
+      totalEdges: this.edges.size,
+      byTier,
+      byValidity,
+      pinnedCount,
+      revision: this.revision,
+      engine: this.engine.backend,
+      indexBuildMs: this.engine.indexBuildMs,
+      lastQueryMs: this.engine.lastQueryMs,
+    };
+  }
+
+  stats(nowMs?: number): AssistantMemoryMeshStats {
+    return this.buildStats(this.projectNodes(this.now(nowMs)));
+  }
+
+  summary(nowMs?: number): {
+    totalNodes: number;
+    totalEdges: number;
+    hotCount: number;
+    pinnedCount: number;
+    revision: number;
+  } {
+    const s = this.stats(nowMs);
+    return {
+      totalNodes: s.totalNodes,
+      totalEdges: s.totalEdges,
+      hotCount: s.byTier.hot,
+      pinnedCount: s.pinnedCount,
+      revision: s.revision,
+    };
+  }
+
+  get(id: string, nowMs?: number): AssistantMemoryNode | null {
+    if (!this.nodes.has(id)) return null;
+    return this.projectNodes(this.now(nowMs)).get(id) ?? null;
+  }
+
+  edgesForNode(id: string): AssistantMemoryEdge[] {
+    const out: AssistantMemoryEdge[] = [];
+    for (const e of this.edges.values()) {
+      if (e.sourceId === id || e.targetId === id) out.push(e);
+    }
+    return out.sort((a, b) => b.weight - a.weight || b.updatedAt - a.updatedAt);
+  }
+
+  list(filter: MemoryMeshListFilter = {}): AssistantMemoryListResponse {
+    const nowMs = this.now(filter.nowMs);
+    const projected = this.projectNodes(nowMs);
+    const stats = this.buildStats(projected);
+
+    const query = typeof filter.q === "string" ? filter.q.trim() : "";
+    let hits: AssistantMemorySearchHit[] | undefined;
+    let list = [...projected.values()];
+
+    if (query) {
+      const searched = this.search(query, {
+        limit: filter.limit ?? ASSISTANT_MEMORY_LIMITS.maxSearchLimit,
+        nowMs,
+        includeDormant: true,
+        includeDisputed: true,
+        recordRecall: false,
+      });
+      hits = searched.hits;
+      const hitOrder = new Map(searched.hits.map((h, i) => [h.node.id, i] as const));
+      list = searched.hits.map((h) => h.node);
+      list.sort((a, b) => (hitOrder.get(a.id) ?? 0) - (hitOrder.get(b.id) ?? 0));
+    } else {
+      list.sort((a, b) => Number(b.pinned) - Number(a.pinned) || b.attention - a.attention || b.updatedAt - a.updatedAt);
+    }
+
+    if (filter.tier && VALID_TIERS.has(filter.tier)) {
+      list = list.filter((n) => n.tier === filter.tier);
+    }
+    if (filter.kind && VALID_TEMPORAL_KINDS.has(filter.kind)) {
+      list = list.filter((n) => n.temporalKind === filter.kind);
+    }
+    if (filter.validity && VALID_VALIDITIES.has(filter.validity)) {
+      list = list.filter((n) => n.validity === filter.validity);
+    }
+    if (typeof filter.pinned === "boolean") {
+      list = list.filter((n) => n.pinned === filter.pinned);
+    }
+    if (typeof filter.category === "string" && filter.category.trim()) {
+      const want = filter.category.trim().toLowerCase();
+      list = list.filter((n) => (n.category ?? "").toLowerCase() === want);
+    }
+    if (typeof filter.limit === "number" && Number.isFinite(filter.limit) && filter.limit > 0) {
+      const cap = Math.min(Math.floor(filter.limit), ASSISTANT_MEMORY_LIMITS.maxNodes);
+      list = list.slice(0, cap);
+    }
+
+    const keptIds = new Set(list.map((n) => n.id));
+    if (hits) {
+      hits = hits.filter((h) => keptIds.has(h.node.id));
+    }
+    const edges = [...this.edges.values()].filter((e) => keptIds.has(e.sourceId) && keptIds.has(e.targetId));
+
+    return {
+      nodes: list,
+      edges,
+      ...(hits ? { hits } : {}),
+      stats: {
+        ...stats,
+        lastQueryMs: this.engine.lastQueryMs,
+      },
+    };
+  }
+
+  private findEdgeBetween(a: string, b: string, relation?: AssistantMemoryEdgeRelation): AssistantMemoryEdge | undefined {
+    for (const e of this.edges.values()) {
+      const samePair = (e.sourceId === a && e.targetId === b) || (e.sourceId === b && e.targetId === a);
+      if (!samePair) continue;
+      if (relation && e.relation !== relation) continue;
+      return e;
+    }
+    return undefined;
+  }
+
+  private applyEpistemicEdgeEffectInTx(edge: AssistantMemoryEdge, now: number): void {
+    const target = this.nodes.get(edge.targetId);
+    if (!target) return;
+    if (edge.relation === "contradict") {
+      // RFC A3: NEVER silently revoke or dispute owner rules or pinned memories.
+      if (target.authority === "owner" || target.pinned) return;
+      if (target.validity !== "disputed") {
+        const updated: StoredMemoryNode = { ...target, validity: "disputed", updatedAt: now };
+        this.nodes.set(updated.id, updated);
+        this.db
+          .prepare("INSERT OR REPLACE INTO assistant_memories (id, created_at, updated_at, payload) VALUES (?, ?, ?, ?)")
+          .run(updated.id, updated.createdAt, updated.updatedAt, this.sealJson(updated));
+      }
+      return;
+    }
+    if (edge.relation === "supersedes") {
+      if ((target.authority === "owner" || target.pinned) && edge.origin !== "owner") return;
+      if (target.validity !== "historical") {
+        const updated: StoredMemoryNode = { ...target, validity: "historical", updatedAt: now };
+        this.nodes.set(updated.id, updated);
+        this.db
+          .prepare("INSERT OR REPLACE INTO assistant_memories (id, created_at, updated_at, payload) VALUES (?, ?, ?, ?)")
+          .run(updated.id, updated.createdAt, updated.updatedAt, this.sealJson(updated));
+      }
+    }
+  }
+
+  private upsertEdgeInTx(
+    input: AssistantMemoryEdgeInput,
+    now: number,
+    defaultOrigin: AssistantMemoryEdgeOrigin,
+  ): AssistantMemoryEdge {
+    const sourceId = typeof input.sourceId === "string" ? input.sourceId.trim() : "";
+    const targetId = typeof input.targetId === "string" ? input.targetId.trim() : "";
+    if (!sourceId || !targetId) {
+      throw new ConfigError(400, "bad_request", "创建关联需要 sourceId 和 targetId");
+    }
+    if (sourceId === targetId) {
+      throw new ConfigError(400, "bad_request", "不能把一条记忆关联到它自己");
+    }
+    if (!this.nodes.has(sourceId) || !this.nodes.has(targetId)) {
+      throw new ConfigError(404, "not_found", "关联的目标记忆不存在");
+    }
+    const relation: AssistantMemoryEdgeRelation = input.relation ?? "related";
+    if (!VALID_EDGE_RELATIONS.has(relation)) {
+      throw new ConfigError(400, "bad_request", `无效的关联类型：${String(input.relation)}`);
+    }
+    const origin: AssistantMemoryEdgeOrigin = input.origin ?? defaultOrigin;
+    if (!VALID_EDGE_ORIGINS.has(origin)) {
+      throw new ConfigError(400, "bad_request", `无效的关联来源：${String(input.origin)}`);
+    }
+    const weight =
+      input.weight !== undefined
+        ? clampUnit(Number(input.weight), MIN_EDGE_WEIGHT, MAX_EDGE_WEIGHT)
+        : DEFAULT_EDGE_WEIGHT_BY_RELATION[relation];
+    const reason = cleanSingleLine(input.reason, MAX_EDGE_REASON_CHARS) || undefined;
+
+    // Deduplicate identical directional/relation pair in place.
+    const existing = [...this.edges.values()].find(
+      (e) =>
+        e.relation === relation &&
+        ((e.sourceId === sourceId && e.targetId === targetId) ||
+          ((relation === "related" || relation === "co_recalled") &&
+            e.sourceId === targetId &&
+            e.targetId === sourceId)),
+    );
+    if (existing) {
+      const updated: AssistantMemoryEdge = {
+        ...existing,
+        weight: Math.max(existing.weight, weight),
+        origin: origin === "owner" ? "owner" : existing.origin,
+        ...(reason ? { reason } : {}),
+        updatedAt: now,
+      };
+      this.db
+        .prepare(
+          "INSERT OR REPLACE INTO assistant_memory_edges (id, source_id, target_id, updated_at, payload) VALUES (?, ?, ?, ?, ?)",
+        )
+        .run(updated.id, updated.sourceId, updated.targetId, updated.updatedAt, this.sealJson(updated));
+      this.edges.set(updated.id, updated);
+      this.applyEpistemicEdgeEffectInTx(updated, now);
+      return updated;
+    }
+
+    if (this.edges.size >= ASSISTANT_MEMORY_LIMITS.maxEdges) {
+      throw new ConfigError(400, "bad_request", `记忆关联已达上限（${ASSISTANT_MEMORY_LIMITS.maxEdges} 条）`);
+    }
+
+    const edge: AssistantMemoryEdge = {
+      id: makeMemoryId("edge"),
+      sourceId,
+      targetId,
+      relation,
+      weight,
+      origin,
+      ...(reason ? { reason } : {}),
+      createdAt: now,
+      updatedAt: now,
+    };
+    this.db
+      .prepare(
+        "INSERT OR REPLACE INTO assistant_memory_edges (id, source_id, target_id, updated_at, payload) VALUES (?, ?, ?, ?, ?)",
+      )
+      .run(edge.id, edge.sourceId, edge.targetId, edge.updatedAt, this.sealJson(edge));
+    this.edges.set(edge.id, edge);
+    this.applyEpistemicEdgeEffectInTx(edge, now);
+    return edge;
+  }
+
+  private discoverAutoLinksInTx(node: StoredMemoryNode, now: number): AssistantMemoryEdge[] {
+    if (this.nodes.size < 2 || this.edges.size >= ASSISTANT_MEMORY_LIMITS.maxEdges) return [];
+    const suggestions = this.engine.suggestAutoLinks(toEngineNode(node), ASSISTANT_MEMORY_LIMITS.maxAutoLinksPerWrite);
+    const created: AssistantMemoryEdge[] = [];
+    for (const s of suggestions) {
+      if (this.edges.size >= ASSISTANT_MEMORY_LIMITS.maxEdges) break;
+      if (!s.targetId || s.targetId === node.id || !this.nodes.has(s.targetId)) continue;
+      if (this.findEdgeBetween(node.id, s.targetId)) continue;
+      const terms = (s.sharedTerms ?? []).slice(0, MAX_AUTO_LINK_SHARED_TERMS_IN_REASON);
+      const reason = terms.length ? `共同主题：${terms.join("、")}` : "语义关联";
+      const edge = this.upsertEdgeInTx(
+        {
+          sourceId: node.id,
+          targetId: s.targetId,
+          relation: s.relation ?? "related",
+          weight: clampUnit(s.weight, MIN_EDGE_WEIGHT, MAX_EDGE_WEIGHT),
+          origin: "auto",
+          reason,
+        },
+        now,
+        "auto",
+      );
+      created.push(edge);
+    }
+    return created;
+  }
+
+  create(
+    input: AssistantMemoryCreateInput,
+    opts: { nowMs?: number; defaultAuthority?: AssistantMemoryAuthority; skipAutoLinks?: boolean } = {},
+  ): { node: AssistantMemoryNode; edges: AssistantMemoryEdge[]; stats: AssistantMemoryMeshStats; replaced: boolean } {
+    const now = this.now(opts.nowMs);
+    const fact = cleanText(input?.fact, ASSISTANT_MEMORY_LIMITS.maxFactChars);
+    if (!fact) {
+      throw new ConfigError(400, "bad_request", "记忆内容（fact）不能为空");
+    }
+    const summary = cleanSingleLine(input.summary, ASSISTANT_MEMORY_LIMITS.maxSummaryChars) || undefined;
+    const category = cleanSingleLine(input.category, ASSISTANT_MEMORY_LIMITS.maxCategoryChars) || undefined;
+    const tags = normalizeTags(input.tags);
+    const temporalKind: AssistantMemoryTemporalKind = input.temporalKind ?? "stable_preference";
+    if (!VALID_TEMPORAL_KINDS.has(temporalKind)) {
+      throw new ConfigError(400, "bad_request", `无效的记忆类型：${String(input.temporalKind)}`);
+    }
+    const authority: AssistantMemoryAuthority = input.authority ?? opts.defaultAuthority ?? "owner";
+    if (!VALID_AUTHORITIES.has(authority)) {
+      throw new ConfigError(400, "bad_request", `无效的记忆来源权限：${String(input.authority)}`);
+    }
+    const confidence =
+      input.confidence !== undefined
+        ? clampUnit(Number(input.confidence))
+        : DEFAULT_CONFIDENCE_BY_AUTHORITY[authority];
+    const pinned = input.pinned === true;
+    const sourceQuote = cleanText(input.sourceQuote, ASSISTANT_MEMORY_LIMITS.maxQuoteChars) || undefined;
+    const appliesTo = cleanSingleLine(input.appliesTo, MAX_APPLIES_TO_CHARS) || undefined;
+    const falsifiedBy = cleanSingleLine(input.falsifiedBy, MAX_FALSIFIED_BY_CHARS) || undefined;
+
+    // Exact-fact deduplication: keep a single canonical node and bump independent observation count if needed.
+    const normFact = fact.toLowerCase();
+    const existing = [...this.nodes.values()].find((n) => n.fact.toLowerCase() === normFact);
+    if (!existing && this.nodes.size >= ASSISTANT_MEMORY_LIMITS.maxNodes) {
+      throw new ConfigError(400, "bad_request", `云端记忆已达上限（${ASSISTANT_MEMORY_LIMITS.maxNodes} 条）`);
+    }
+
+    let saved: StoredMemoryNode;
+    let replaced = false;
+    this.db.exec("BEGIN IMMEDIATE");
+    try {
+      if (existing) {
+        replaced = true;
+        const mergedTags = normalizeTags([...existing.tags, ...tags]);
+        saved = {
+          ...existing,
+          fact,
+          ...(summary ? { summary } : existing.summary ? { summary: existing.summary } : {}),
+          ...(category ? { category } : existing.category ? { category: existing.category } : {}),
+          tags: mergedTags,
+          temporalKind: input.temporalKind ?? existing.temporalKind,
+          authority: authority === "owner" ? "owner" : existing.authority,
+          validity: "current",
+          confidence: input.confidence !== undefined ? confidence : existing.confidence,
+          sourceCount: existing.sourceCount + 1,
+          pinned: input.pinned !== undefined ? pinned : existing.pinned,
+          ...(sourceQuote ? { sourceQuote } : existing.sourceQuote ? { sourceQuote: existing.sourceQuote } : {}),
+          ...(appliesTo ? { appliesTo } : existing.appliesTo ? { appliesTo: existing.appliesTo } : {}),
+          ...(falsifiedBy ? { falsifiedBy } : existing.falsifiedBy ? { falsifiedBy: existing.falsifiedBy } : {}),
+          updatedAt: now,
+        };
+      } else {
+        saved = {
+          id: makeMemoryId("mem"),
+          fact,
+          ...(summary ? { summary } : {}),
+          ...(category ? { category } : {}),
+          tags: tags.length ? tags : category ? [category] : [],
+          temporalKind,
+          authority,
+          validity: "current",
+          confidence,
+          sourceCount: 1,
+          pinned,
+          version: 1,
+          recallCount: 0,
+          createdAt: now,
+          updatedAt: now,
+          ...(sourceQuote ? { sourceQuote } : {}),
+          ...(appliesTo ? { appliesTo } : {}),
+          ...(falsifiedBy ? { falsifiedBy } : {}),
+        };
+      }
+
+      this.db
+        .prepare("INSERT OR REPLACE INTO assistant_memories (id, created_at, updated_at, payload) VALUES (?, ?, ?, ?)")
+        .run(saved.id, saved.createdAt, saved.updatedAt, this.sealJson(saved));
+      this.nodes.set(saved.id, saved);
+
+      if (Array.isArray(input.linkTo)) {
+        for (const link of input.linkTo) {
+          if (!link || typeof link !== "object" || typeof link.targetId !== "string") continue;
+          const targetId = link.targetId.trim();
+          if (!targetId || targetId === saved.id || !this.nodes.has(targetId)) continue;
+          this.upsertEdgeInTx(
+            {
+              sourceId: saved.id,
+              targetId,
+              relation: link.relation ?? "related",
+              weight: link.weight,
+              origin: authority === "owner" ? "owner" : "assistant",
+              reason: link.reason,
+            },
+            now,
+            authority === "owner" ? "owner" : "assistant",
+          );
+        }
+      }
+
+      this.syncEngine();
+      if (!opts.skipAutoLinks) {
+        this.discoverAutoLinksInTx(saved, now);
+        this.syncEngine();
+      }
+      this.persistRevisionInTx();
+      this.db.exec("COMMIT");
+    } catch (err) {
+      try {
+        this.db.exec("ROLLBACK");
+      } catch {
+        // ignore rollback error
+      }
+      this.loadFromDb();
+      this.syncEngine();
+      throw err;
+    }
+
+    const projected = this.projectNodes(now);
+    return {
+      node: projected.get(saved.id)!,
+      edges: this.edgesForNode(saved.id),
+      stats: this.buildStats(projected),
+      replaced,
+    };
+  }
+
+  update(
+    id: string,
+    patch: AssistantMemoryPatchInput,
+    opts: { nowMs?: number } = {},
+  ): { node: AssistantMemoryNode; edges: AssistantMemoryEdge[]; stats: AssistantMemoryMeshStats } {
+    const existing = this.nodes.get(id);
+    if (!existing) {
+      throw new ConfigError(404, "not_found", "没有找到这条记忆");
+    }
+    const now = this.now(opts.nowMs);
+    let nextFact = existing.fact;
+    let nextVersion = existing.version;
+    let nextEvolution: AssistantMemoryEvolution[] | undefined = existing.evolution ? [...existing.evolution] : undefined;
+
+    if (patch.fact !== undefined) {
+      const cleaned = cleanText(patch.fact, ASSISTANT_MEMORY_LIMITS.maxFactChars);
+      if (!cleaned) throw new ConfigError(400, "bad_request", "记忆内容不能为空");
+      if (cleaned !== existing.fact) {
+        const reason = cleanSingleLine(patch.evolutionReason, MAX_EVOLUTION_REASON_CHARS) || undefined;
+        const entry: AssistantMemoryEvolution = {
+          version: existing.version,
+          previousFact: existing.fact,
+          ...(reason ? { reason } : {}),
+          at: now,
+        };
+        nextEvolution = [...(nextEvolution ?? []), entry].slice(-ASSISTANT_MEMORY_LIMITS.maxEvolutionEntries);
+        nextVersion = existing.version + 1;
+        nextFact = cleaned;
+      }
+    }
+
+    if (patch.temporalKind !== undefined && !VALID_TEMPORAL_KINDS.has(patch.temporalKind)) {
+      throw new ConfigError(400, "bad_request", `无效的记忆类型：${String(patch.temporalKind)}`);
+    }
+    if (patch.validity !== undefined && !VALID_VALIDITIES.has(patch.validity)) {
+      throw new ConfigError(400, "bad_request", `无效的记忆状态：${String(patch.validity)}`);
+    }
+
+    const nextCategory =
+      patch.category === null
+        ? undefined
+        : patch.category !== undefined
+          ? cleanSingleLine(patch.category, ASSISTANT_MEMORY_LIMITS.maxCategoryChars) || undefined
+          : existing.category;
+    const nextSummary =
+      patch.summary !== undefined
+        ? cleanSingleLine(patch.summary, ASSISTANT_MEMORY_LIMITS.maxSummaryChars) || undefined
+        : existing.summary;
+    const nextSourceQuote =
+      patch.sourceQuote === null
+        ? undefined
+        : patch.sourceQuote !== undefined
+          ? cleanText(patch.sourceQuote, ASSISTANT_MEMORY_LIMITS.maxQuoteChars) || undefined
+          : existing.sourceQuote;
+    const nextAppliesTo =
+      patch.appliesTo === null
+        ? undefined
+        : patch.appliesTo !== undefined
+          ? cleanSingleLine(patch.appliesTo, MAX_APPLIES_TO_CHARS) || undefined
+          : existing.appliesTo;
+    const nextFalsifiedBy =
+      patch.falsifiedBy === null
+        ? undefined
+        : patch.falsifiedBy !== undefined
+          ? cleanSingleLine(patch.falsifiedBy, MAX_FALSIFIED_BY_CHARS) || undefined
+          : existing.falsifiedBy;
+
+    const updated: StoredMemoryNode = {
+      ...existing,
+      fact: nextFact,
+      ...(nextSummary ? { summary: nextSummary } : { summary: undefined }),
+      ...(nextCategory ? { category: nextCategory } : { category: undefined }),
+      tags: patch.tags !== undefined ? normalizeTags(patch.tags) : existing.tags,
+      temporalKind: patch.temporalKind ?? existing.temporalKind,
+      validity: patch.validity ?? existing.validity,
+      confidence: patch.confidence !== undefined ? clampUnit(Number(patch.confidence)) : existing.confidence,
+      pinned: patch.pinned !== undefined ? patch.pinned === true : existing.pinned,
+      version: nextVersion,
+      updatedAt: now,
+      ...(nextSourceQuote ? { sourceQuote: nextSourceQuote } : { sourceQuote: undefined }),
+      ...(nextAppliesTo ? { appliesTo: nextAppliesTo } : { appliesTo: undefined }),
+      ...(nextFalsifiedBy ? { falsifiedBy: nextFalsifiedBy } : { falsifiedBy: undefined }),
+      ...(nextEvolution?.length ? { evolution: nextEvolution } : {}),
+    };
+    // Strip explicit undefined optional keys for compact sealed JSON.
+    if (updated.summary === undefined) delete updated.summary;
+    if (updated.category === undefined) delete updated.category;
+    if (updated.sourceQuote === undefined) delete updated.sourceQuote;
+    if (updated.appliesTo === undefined) delete updated.appliesTo;
+    if (updated.falsifiedBy === undefined) delete updated.falsifiedBy;
+
+    this.db.exec("BEGIN IMMEDIATE");
+    try {
+      this.db
+        .prepare("INSERT OR REPLACE INTO assistant_memories (id, created_at, updated_at, payload) VALUES (?, ?, ?, ?)")
+        .run(updated.id, updated.createdAt, updated.updatedAt, this.sealJson(updated));
+      this.nodes.set(updated.id, updated);
+      this.syncEngine();
+      if (nextFact !== existing.fact) {
+        this.discoverAutoLinksInTx(updated, now);
+        this.syncEngine();
+      }
+      this.persistRevisionInTx();
+      this.db.exec("COMMIT");
+    } catch (err) {
+      try {
+        this.db.exec("ROLLBACK");
+      } catch {
+        // ignore rollback error
+      }
+      this.loadFromDb();
+      this.syncEngine();
+      throw err;
+    }
+
+    const projected = this.projectNodes(now);
+    return {
+      node: projected.get(updated.id)!,
+      edges: this.edgesForNode(updated.id),
+      stats: this.buildStats(projected),
+    };
+  }
+
+  delete(id: string, opts: { nowMs?: number } = {}): { ok: true; removedId: string; stats: AssistantMemoryMeshStats } {
+    if (!this.nodes.has(id)) {
+      throw new ConfigError(404, "not_found", "没有找到这条记忆");
+    }
+    const now = this.now(opts.nowMs);
+    this.db.exec("BEGIN IMMEDIATE");
+    try {
+      this.db.prepare("DELETE FROM assistant_memories WHERE id = ?").run(id);
+      this.db.prepare("DELETE FROM assistant_memory_edges WHERE source_id = ? OR target_id = ?").run(id, id);
+      this.nodes.delete(id);
+      for (const [edgeId, edge] of this.edges) {
+        if (edge.sourceId === id || edge.targetId === id) this.edges.delete(edgeId);
+      }
+      this.persistRevisionInTx();
+      this.db.exec("COMMIT");
+    } catch (err) {
+      try {
+        this.db.exec("ROLLBACK");
+      } catch {
+        // ignore rollback error
+      }
+      this.loadFromDb();
+      throw err;
+    }
+    this.syncEngine();
+    return { ok: true, removedId: id, stats: this.stats(now) };
+  }
+
+  deleteByQuery(idOrKeywordRaw: string, opts: { nowMs?: number } = {}): { removed: number; stats: AssistantMemoryMeshStats } {
+    const q = idOrKeywordRaw.trim().toLowerCase();
+    const now = this.now(opts.nowMs);
+    if (!q) return { removed: 0, stats: this.stats(now) };
+    const matchedIds: string[] = [];
+    for (const n of this.nodes.values()) {
+      if (n.id.toLowerCase() === q || n.fact.toLowerCase().includes(q)) {
+        matchedIds.push(n.id);
+      }
+    }
+    if (!matchedIds.length) return { removed: 0, stats: this.stats(now) };
+    this.db.exec("BEGIN IMMEDIATE");
+    try {
+      const delMem = this.db.prepare("DELETE FROM assistant_memories WHERE id = ?");
+      const delEdge = this.db.prepare("DELETE FROM assistant_memory_edges WHERE source_id = ? OR target_id = ?");
+      const dead = new Set(matchedIds);
+      for (const id of matchedIds) {
+        delMem.run(id);
+        delEdge.run(id, id);
+        this.nodes.delete(id);
+      }
+      for (const [edgeId, edge] of this.edges) {
+        if (dead.has(edge.sourceId) || dead.has(edge.targetId)) this.edges.delete(edgeId);
+      }
+      this.persistRevisionInTx();
+      this.db.exec("COMMIT");
+    } catch (err) {
+      try {
+        this.db.exec("ROLLBACK");
+      } catch {
+        // ignore rollback error
+      }
+      this.loadFromDb();
+      throw err;
+    }
+    this.syncEngine();
+    return { removed: matchedIds.length, stats: this.stats(now) };
+  }
+
+  createEdge(
+    input: AssistantMemoryEdgeInput,
+    opts: { nowMs?: number; defaultOrigin?: AssistantMemoryEdgeOrigin } = {},
+  ): { edge: AssistantMemoryEdge; stats: AssistantMemoryMeshStats } {
+    const now = this.now(opts.nowMs);
+    let edge: AssistantMemoryEdge;
+    this.db.exec("BEGIN IMMEDIATE");
+    try {
+      edge = this.upsertEdgeInTx(input, now, opts.defaultOrigin ?? "owner");
+      this.persistRevisionInTx();
+      this.db.exec("COMMIT");
+    } catch (err) {
+      try {
+        this.db.exec("ROLLBACK");
+      } catch {
+        // ignore rollback error
+      }
+      this.loadFromDb();
+      this.syncEngine();
+      throw err;
+    }
+    this.syncEngine();
+    return { edge, stats: this.stats(now) };
+  }
+
+  deleteEdge(edgeId: string, opts: { nowMs?: number } = {}): { ok: true; removedId: string; stats: AssistantMemoryMeshStats } {
+    if (!this.edges.has(edgeId)) {
+      throw new ConfigError(404, "not_found", "没有找到这条关联");
+    }
+    const now = this.now(opts.nowMs);
+    this.db.exec("BEGIN IMMEDIATE");
+    try {
+      this.db.prepare("DELETE FROM assistant_memory_edges WHERE id = ?").run(edgeId);
+      this.edges.delete(edgeId);
+      this.persistRevisionInTx();
+      this.db.exec("COMMIT");
+    } catch (err) {
+      try {
+        this.db.exec("ROLLBACK");
+      } catch {
+        // ignore rollback error
+      }
+      this.loadFromDb();
+      throw err;
+    }
+    this.syncEngine();
+    return { ok: true, removedId: edgeId, stats: this.stats(now) };
+  }
+
+  /**
+   * Executes Rust/fallback associative mesh retrieval.
+   * When `recordRecall: true`, updates `recallCount`/`lastRecalledAt` and applies bounded Hebbian
+   * `co_recalled` reinforcement — strictly NEVER modifying `confidence` or `sourceCount` (RFC A1).
+   */
+  search(queryRaw: string, opts: MemoryMeshSearchOptions = {}): AssistantMemorySearchResponse {
+    const query = typeof queryRaw === "string" ? queryRaw.trim() : "";
+    const now = this.now(opts.nowMs);
+    const limit = Math.min(
+      Math.max(Math.floor(opts.limit ?? ASSISTANT_MEMORY_LIMITS.defaultSearchLimit), 1),
+      ASSISTANT_MEMORY_LIMITS.maxSearchLimit,
+    );
+
+    const rawHits = query
+      ? this.engine.search(query, {
+          limit,
+          nowMs: now,
+          includeDormant: opts.includeDormant,
+          includeDisputed: opts.includeDisputed,
+        })
+      : [];
+
+    if (opts.recordRecall && rawHits.length > 0) {
+      this.recordRecallAndHebbianLinks(
+        rawHits.map((h) => h.id),
+        now,
+      );
+    }
+
+    const projected = this.projectNodes(now);
+    const hits: AssistantMemorySearchHit[] = [];
+    const hitNodeIds = new Set<string>();
+    const viaEdgeIds = new Set<string>();
+
+    for (const raw of rawHits) {
+      const node = projected.get(raw.id);
+      if (!node) continue;
+      hitNodeIds.add(node.id);
+      for (const vid of raw.viaNodeIds) hitNodeIds.add(vid);
+      for (const eid of raw.viaEdgeIds) viaEdgeIds.add(eid);
+      hits.push({
+        node,
+        score: raw.score,
+        lexicalScore: raw.lexicalScore,
+        graphScore: raw.graphScore,
+        recencyScore: raw.recencyScore,
+        hop: raw.hop,
+        viaNodeIds: raw.viaNodeIds,
+        viaEdgeIds: raw.viaEdgeIds,
+        matchedTerms: raw.matchedTerms,
+      });
+    }
+
+    const edges = [...this.edges.values()].filter(
+      (e) => viaEdgeIds.has(e.id) || (hitNodeIds.has(e.sourceId) && hitNodeIds.has(e.targetId)),
+    );
+
+    return {
+      query,
+      hits,
+      edges,
+      stats: this.buildStats(projected),
+    };
+  }
+
+  private recordRecallAndHebbianLinks(recalledIds: readonly string[], now: number): void {
+    const validIds = recalledIds.filter((id) => this.nodes.has(id));
+    if (!validIds.length) return;
+    let mutatedGraph = false;
+    this.db.exec("BEGIN IMMEDIATE");
+    try {
+      const updateMem = this.db.prepare(
+        "INSERT OR REPLACE INTO assistant_memories (id, created_at, updated_at, payload) VALUES (?, ?, ?, ?)",
+      );
+      for (const id of validIds) {
+        const prev = this.nodes.get(id)!;
+        // Epistemic invariant (RFC A1): recall ONLY updates recallCount & lastRecalledAt, NEVER confidence/sourceCount.
+        const next: StoredMemoryNode = {
+          ...prev,
+          recallCount: prev.recallCount + 1,
+          lastRecalledAt: now,
+        };
+        updateMem.run(next.id, next.createdAt, next.updatedAt, this.sealJson(next));
+        this.nodes.set(id, next);
+      }
+
+      // Hebbian co-activation among top co-recalled nodes (skips pairs with contradict/supersedes).
+      const topIds = validIds.slice(0, CO_RECALL_MAX_PAIR_NODES);
+      const upsertEdge = this.db.prepare(
+        "INSERT OR REPLACE INTO assistant_memory_edges (id, source_id, target_id, updated_at, payload) VALUES (?, ?, ?, ?, ?)",
+      );
+      for (let i = 0; i < topIds.length; i += 1) {
+        for (let j = i + 1; j < topIds.length; j += 1) {
+          const a = topIds[i]!;
+          const b = topIds[j]!;
+          const hasConflicting =
+            this.findEdgeBetween(a, b, "contradict") || this.findEdgeBetween(a, b, "supersedes");
+          if (hasConflicting) continue;
+          const existingCo = this.findEdgeBetween(a, b, "co_recalled");
+          if (existingCo) {
+            const nextWeight = clampUnit(existingCo.weight + CO_RECALL_WEIGHT_STEP, MIN_EDGE_WEIGHT, MAX_EDGE_WEIGHT);
+            if (nextWeight !== existingCo.weight) {
+              const updated: AssistantMemoryEdge = { ...existingCo, weight: nextWeight, updatedAt: now };
+              upsertEdge.run(updated.id, updated.sourceId, updated.targetId, updated.updatedAt, this.sealJson(updated));
+              this.edges.set(updated.id, updated);
+              mutatedGraph = true;
+            }
+          } else if (!this.findEdgeBetween(a, b) && this.edges.size < ASSISTANT_MEMORY_LIMITS.maxEdges) {
+            const created: AssistantMemoryEdge = {
+              id: makeMemoryId("edge"),
+              sourceId: a,
+              targetId: b,
+              relation: "co_recalled",
+              weight: DEFAULT_EDGE_WEIGHT_BY_RELATION.co_recalled,
+              origin: "auto",
+              reason: "同轮对话共现召回",
+              createdAt: now,
+              updatedAt: now,
+            };
+            upsertEdge.run(created.id, created.sourceId, created.targetId, created.updatedAt, this.sealJson(created));
+            this.edges.set(created.id, created);
+            mutatedGraph = true;
+          }
+        }
+      }
+      this.db.exec("COMMIT");
+    } catch {
+      try {
+        this.db.exec("ROLLBACK");
+      } catch {
+        // ignore rollback error
+      }
+      this.loadFromDb();
+    }
+    // Always re-sync engine after recall so lastRecalledAt & co_recalled weights stay fresh.
+    if (validIds.length > 0 || mutatedGraph) {
+      this.syncEngine();
+    }
+  }
+}
