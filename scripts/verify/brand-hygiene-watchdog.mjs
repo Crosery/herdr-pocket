@@ -91,7 +91,7 @@ export const FORBIDDEN_BRAND_PATTERNS = [
 function isLegacyNameSanitizerLine(rel, line) {
   return (
     rel.endsWith("assistantAvatarStore.ts") &&
-    /LEGACY_COMPANION_NAME|=== "阿墨"|阿墨.*return/.test(line)
+    /!==\s*"阿墨"|=== "阿墨"|LEGACY_COMPANION_NAME/.test(line)
   );
 }
 
