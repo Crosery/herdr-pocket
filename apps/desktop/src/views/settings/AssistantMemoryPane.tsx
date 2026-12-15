@@ -2,9 +2,11 @@ import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   AlertTriangle,
   ArrowUpRight,
+  ChevronDown,
   GitBranch,
   History,
   Link2,
+  List,
   Pencil,
   Pin,
   PinOff,
@@ -48,20 +50,14 @@ import {
 } from "../../lib/assistant";
 import {
   AUTHORITY_LABELS,
-  AUTHORITY_TONES,
-  EDGE_ORIGIN_LABELS,
   EDGE_RELATION_LABELS,
   EDGE_RELATION_OPTIONS,
-  LAYOUT_PINNED_HALO_OFFSET,
   MEMORY_CATEGORY_PRESETS,
-  MEMORY_FILTER_OPTIONS,
   TEMPORAL_KIND_LABELS,
   TEMPORAL_KIND_OPTIONS,
   TIER_LABELS,
-  TIER_TONES,
   VALIDITY_LABELS,
   VALIDITY_OPTIONS,
-  VALIDITY_TONES,
   compareMemoryNodesCanonically,
   computeMemoryMeshLayout,
   computeMeshNeighborhood,
@@ -75,6 +71,27 @@ import {
 import "../../styles/assistant-memory.css";
 
 export const MEMORY_SEARCH_DEBOUNCE_MS = 180;
+export type MemoryViewMode = "list" | "graph";
+
+const COMPACT_GRAPH_PILL_HEIGHT = 26;
+const COMPACT_GRAPH_PILL_MIN_W = 68;
+const COMPACT_GRAPH_PILL_MAX_W = 144;
+const COMPACT_GRAPH_CHAR_PX = 11.5;
+const COMPACT_GRAPH_PAD_X = 20;
+
+function estimatePillWidth(label: string): number {
+  let units = 0;
+  for (const ch of Array.from(label)) {
+    units += /[\u3000-\u9fff\uff00-\uffef]/.test(ch) ? 1 : 0.62;
+  }
+  const raw = Math.round(units * COMPACT_GRAPH_CHAR_PX + COMPACT_GRAPH_PAD_X);
+  return Math.max(COMPACT_GRAPH_PILL_MIN_W, Math.min(COMPACT_GRAPH_PILL_MAX_W, raw));
+}
+
+function clipNodePillLabel(label: string): string {
+  const chars = Array.from(label.trim());
+  return chars.length <= 10 ? chars.join("") : `${chars.slice(0, 9).join("")}…`;
+}
 
 interface MemoryDraftForm {
   fact: string;
@@ -129,9 +146,10 @@ function parseTagsText(raw: string): string[] {
   return out;
 }
 
-export function AssistantMemoryPane() {
+export function AssistantMemoryPane({ initialView = "list" }: { initialView?: MemoryViewMode } = {}) {
   const toast = useToast();
   const state = assistantMemoryStore.use((s) => s);
+  const [viewMode, setViewMode] = useState<MemoryViewMode>(initialView);
   const [filter, setFilter] = useState<MemoryFilterKey>("all");
   const [queryInput, setQueryInput] = useState<string>(() => state.searchQuery);
   const [selectedId, setSelectedId] = useState<string | null>(null);
@@ -194,9 +212,7 @@ export function AssistantMemoryPane() {
 
   const hitByNodeId = useMemo(() => {
     const map = new Map<string, AssistantMemorySearchHit>();
-    for (const h of state.searchHits) {
-      map.set(h.node.id, h);
-    }
+    for (const h of state.searchHits) map.set(h.node.id, h);
     return map;
   }, [state.searchHits]);
 
@@ -208,17 +224,11 @@ export function AssistantMemoryPane() {
     return ids;
   }, [state.searchHits]);
 
-  const filterCounts = useMemo<Record<MemoryFilterKey, number>>(() => {
-    const nodes = state.nodes;
-    return {
-      all: nodes.length,
-      hot: nodes.filter((n) => n.tier === "hot").length,
-      warm: nodes.filter((n) => n.tier === "warm").length,
-      dormant: nodes.filter((n) => n.tier === "dormant" || n.tier === "cold").length,
-      pinned: nodes.filter((n) => n.pinned).length,
-      needs_review: nodes.filter((n) => n.validity === "needs_review" || n.validity === "disputed").length,
-    };
-  }, [state.nodes]);
+  const pinnedCount = useMemo(() => state.nodes.filter((n) => n.pinned).length, [state.nodes]);
+  const reviewCount = useMemo(
+    () => state.nodes.filter((n) => n.validity === "needs_review" || n.validity === "disputed").length,
+    [state.nodes],
+  );
 
   const filteredNodes = useMemo(() => {
     if (isSearchingActive) {
@@ -228,7 +238,6 @@ export function AssistantMemoryPane() {
     return filterMemoryNodes(state.nodes, filter).sort(compareMemoryNodesCanonically);
   }, [filter, isSearchingActive, state.nodes, state.searchHits]);
 
-  // Keep selectedId valid whenever data or filters change
   const effectiveSelectedId = useMemo(() => {
     if (selectedId && state.nodes.some((n) => n.id === selectedId)) {
       if (filteredNodes.length === 0 || filteredNodes.some((n) => n.id === selectedId)) {
@@ -250,7 +259,6 @@ export function AssistantMemoryPane() {
   const selectedNode = effectiveSelectedId ? (nodeById.get(effectiveSelectedId) ?? null) : null;
   const selectedHit = effectiveSelectedId ? (hitByNodeId.get(effectiveSelectedId) ?? null) : null;
 
-  // Graph always renders the full visible filter pool (or full mesh when searching, highlighting search subgraph)
   const graphNodes = useMemo(() => {
     if (isSearchingActive) return state.nodes;
     return filter === "all" ? state.nodes : filteredNodes;
@@ -289,7 +297,7 @@ export function AssistantMemoryPane() {
       .map((n) => ({
         value: n.id,
         label: n.summary || n.fact.slice(0, 26),
-        badge: `${n.category ?? "未分类"} · ${TIER_LABELS[n.tier]}`,
+        badge: n.category ?? "记忆",
       }));
   }, [selectedNode, state.nodes]);
 
@@ -326,7 +334,7 @@ export function AssistantMemoryPane() {
           authority: "owner",
         });
         setSelectedId(created.node.id);
-        toast("已写入云端记忆");
+        toast("已保存记忆");
       } else if (editingNodeId) {
         const original = nodeById.get(editingNodeId);
         const factChanged = original ? original.fact.trim() !== cleanFact : true;
@@ -343,7 +351,7 @@ export function AssistantMemoryPane() {
             ? { evolutionReason: draft.evolutionReason.trim() }
             : {}),
         });
-        toast("已更新云端记忆");
+        toast("已更新记忆");
       }
       setEditorMode("closed");
     } catch (err) {
@@ -358,7 +366,7 @@ export function AssistantMemoryPane() {
     try {
       const nextPinned = !selectedNode.pinned;
       await updateAssistantMemory(selectedNode.id, { pinned: nextPinned });
-      toast(nextPinned ? "已钉选为高优核心记忆" : "已取消钉选");
+      toast(nextPinned ? "已钉选" : "已取消钉选");
     } catch (err) {
       toast((err as Error).message || "更新失败", true);
     }
@@ -371,7 +379,7 @@ export function AssistantMemoryPane() {
       await deleteAssistantMemory(deletingNode.id);
       if (selectedId === deletingNode.id) setSelectedId(null);
       setDeletingNode(null);
-      toast("已从云端记忆库删除");
+      toast("已删除");
     } catch (err) {
       toast((err as Error).message || "删除失败", true);
     } finally {
@@ -388,7 +396,7 @@ export function AssistantMemoryPane() {
 
   const handleSaveEdge = async () => {
     if (!selectedNode || !edgeTargetId) {
-      toast("请选择要关联的目标记忆", true);
+      toast("请选择要关联的记忆", true);
       return;
     }
     setSavingEdge(true);
@@ -401,7 +409,7 @@ export function AssistantMemoryPane() {
       });
       setAddingEdge(false);
       setEdgeReason("");
-      toast("已建立网状关联");
+      toast("已建立关联");
     } catch (err) {
       toast((err as Error).message || "建立关联失败", true);
     } finally {
@@ -420,58 +428,20 @@ export function AssistantMemoryPane() {
 
   const totalNodes = state.stats?.totalNodes ?? state.nodes.length;
   const totalEdges = state.stats?.totalEdges ?? state.edges.length;
-  const pinnedCount = state.stats?.pinnedCount ?? filterCounts.pinned;
-  const hotCount = state.stats?.byTier?.hot ?? filterCounts.hot;
-  const engineLabel = formatEngineLabel(state.stats);
-  const isRustEngine = state.stats?.engine === "rust-wasm";
+  const engineTooltip = formatEngineLabel(state.stats);
   const editingOriginalFact = editingNodeId ? (nodeById.get(editingNodeId)?.fact ?? "") : "";
   const isFactChangedInEdit = editorMode === "edit" && draft.fact.trim() !== editingOriginalFact.trim();
 
+  const filterItems: Array<{ id: MemoryFilterKey; label: string; count: number }> = [
+    { id: "all", label: "全部", count: state.nodes.length },
+    { id: "pinned", label: "已钉选", count: pinnedCount },
+    ...(reviewCount > 0 ? [{ id: "needs_review" as const, label: "待确认", count: reviewCount }] : []),
+  ];
+
   return (
     <div className="amm-root" data-testid="assistant-memory-pane">
-      {/* Header stats + engine pill + quick create */}
-      <div className="amm-head">
-        <div className="amm-head-stats">
-          <div className="amm-head-primary">
-            <span data-testid="memory-stats-summary">
-              {totalNodes} 条云端记忆 · {totalEdges} 条网状关联
-            </span>
-            <span
-              className={`amm-engine-pill${isRustEngine ? " is-rust" : ""}`}
-              data-testid="memory-engine-badge"
-              title="云端记忆联想引擎与最近检索耗时"
-            >
-              <span className="amm-engine-dot" aria-hidden="true" />
-              <span>{engineLabel}</span>
-            </span>
-          </div>
-          <div className="amm-head-sub">
-            活跃 {hotCount} · 已钉选 {pinnedCount} · 桌面端与移动端实时共享同一张云端记忆网
-          </div>
-        </div>
-        <div className="amm-head-actions">
-          <PocketIconButton
-            size="sm"
-            tooltip="刷新云端记忆"
-            disabled={state.loading}
-            onClick={() => void loadAssistantMemories()}
-          >
-            <RefreshCw size={14} />
-          </PocketIconButton>
-          <PocketButton
-            size="sm"
-            variant="primary"
-            data-testid="memory-create-btn"
-            onClick={openCreateModal}
-          >
-            <Plus size={14} />
-            <span>新建记忆</span>
-          </PocketButton>
-        </div>
-      </div>
-
-      {/* Instant associative search + filter chips */}
-      <div className="amm-controls">
+      {/* Single compact toolbar: Search + List/Graph switch + Refresh + New */}
+      <div className="amm-toolbar">
         <div className="amm-search-wrap">
           <span className="amm-search-icon" aria-hidden="true">
             <Search size={14} />
@@ -481,20 +451,20 @@ export function AssistantMemoryPane() {
             data-testid="memory-search-input"
             value={queryInput}
             onChange={(e) => handleQueryChange(e.target.value)}
-            placeholder="联想检索记忆（支持直连与多跳联想，如「咖啡」「发布」「作息」）…"
-            aria-label="联想检索云端记忆"
+            placeholder="搜索记忆…"
+            aria-label="搜索记忆"
           />
           <div className="amm-search-right">
-            {state.searching ? <span className="amm-search-status">检索中…</span> : null}
+            {state.searching ? <span className="amm-search-status">搜索中…</span> : null}
             {isSearchingActive && !state.searching ? (
               <span className="amm-search-status" data-testid="memory-search-hit-count">
-                命中 {state.searchHits.length}
+                {state.searchHits.length} 条
               </span>
             ) : null}
             {queryInput ? (
               <PocketIconButton
                 size="sm"
-                tooltip="清空检索"
+                tooltip="清空搜索"
                 data-testid="memory-search-clear"
                 onClick={handleClearSearch}
               >
@@ -504,24 +474,78 @@ export function AssistantMemoryPane() {
           </div>
         </div>
 
-        <div className="amm-filters" role="group" aria-label="记忆状态筛选">
-          {MEMORY_FILTER_OPTIONS.map((opt) => {
+        <div className="amm-view-switch" role="tablist" aria-label="记忆展示方式">
+          <button
+            type="button"
+            role="tab"
+            aria-selected={viewMode === "list"}
+            data-testid="memory-view-list"
+            className={viewMode === "list" ? "is-active" : ""}
+            onClick={() => setViewMode("list")}
+          >
+            <List size={13} />
+            <span>列表</span>
+          </button>
+          <button
+            type="button"
+            role="tab"
+            aria-selected={viewMode === "graph"}
+            data-testid="memory-view-graph"
+            className={viewMode === "graph" ? "is-active" : ""}
+            onClick={() => setViewMode("graph")}
+          >
+            <GitBranch size={13} />
+            <span>关系图</span>
+          </button>
+        </div>
+
+        <PocketIconButton
+          size="sm"
+          tooltip="刷新"
+          disabled={state.loading}
+          onClick={() => void loadAssistantMemories()}
+        >
+          <RefreshCw size={14} />
+        </PocketIconButton>
+
+        <PocketButton
+          size="sm"
+          variant="primary"
+          data-testid="memory-create-btn"
+          onClick={openCreateModal}
+        >
+          <Plus size={14} />
+          <span>新建</span>
+        </PocketButton>
+      </div>
+
+      {/* Quiet secondary bar: minimal 3 filters + understated count */}
+      <div className="amm-subbar">
+        <div className="amm-filters" role="group" aria-label="筛选记忆">
+          {filterItems.map((opt) => {
             const active = filter === opt.id;
             return (
               <button
                 key={opt.id}
                 type="button"
-                className={`amm-filter-chip${active ? " is-active" : ""}`}
+                className={`amm-filter-tab${active ? " is-active" : ""}`}
                 aria-pressed={active}
                 data-testid={`memory-filter-${opt.id}`}
                 onClick={() => setFilter(opt.id)}
               >
                 <span>{opt.label}</span>
-                <span className="amm-filter-count">{filterCounts[opt.id]}</span>
+                <span className="amm-filter-count">{opt.count}</span>
               </button>
             );
           })}
         </div>
+        <span
+          className="amm-quiet-summary"
+          data-testid="memory-stats-summary"
+          title={`云端记忆同步 · ${engineTooltip}`}
+        >
+          {totalNodes} 条记忆 · {totalEdges} 关联
+        </span>
       </div>
 
       {state.error ? (
@@ -533,556 +557,454 @@ export function AssistantMemoryPane() {
         </div>
       ) : null}
 
-      {/* Interactive SVG Associative Mesh Graph */}
-      <section className="amm-graph-card" aria-label="网状关联图">
-        <div className="amm-graph-head">
-              <div className="amm-graph-title-row">
-                <GitBranch size={14} />
-                <span>网状关联图</span>
-                {isSearchingActive ? (
-                  <PocketBadge tone="lav">已高亮联想子图</PocketBadge>
-                ) : selectedNode ? (
-              <span className="faint" style={{ fontWeight: 500 }}>
-                1跳 {neighborhood.directIds.size} · 2跳 {neighborhood.secondHopIds.size}
-              </span>
-            ) : null}
+      {/* Mode A: Calm Editorial List + Detail (Default) */}
+      {viewMode === "list" ? (
+        filteredNodes.length === 0 ? (
+          <div className="amm-empty-card" data-testid="assistant-memory-list">
+            <span>{isSearchingActive ? "没有找到相关记忆" : "还没有记录，点右上角「新建」或聊天时让小羊记下"}</span>
           </div>
-          <div className="amm-graph-legend" aria-hidden="true">
-            <span className="amm-legend-item">
-              <span className="amm-legend-line" /> 关联
-            </span>
-            <span className="amm-legend-item">
-              <span className="amm-legend-line is-support" /> 印证
-            </span>
-            <span className="amm-legend-item">
-              <span className="amm-legend-line is-supplement" /> 补充
-            </span>
-            <span className="amm-legend-item">
-              <span className="amm-legend-line is-contradict" /> 冲突
-            </span>
-            <span className="amm-legend-item">
-              <span className="amm-legend-line is-supersedes" /> 取代
-            </span>
-          </div>
-        </div>
-
-        <div className="amm-graph-canvas-wrap">
-          {layout.nodes.length === 0 ? (
-            <div className="amm-graph-empty">
-              <span>{state.loading ? "正在加载云端记忆网…" : "当前筛选下没有匹配的记忆节点"}</span>
-              {filter !== "all" ? (
-                <PocketButton size="sm" variant="soft" onClick={() => setFilter("all")}>
-                  查看全部记忆
-                </PocketButton>
-              ) : null}
-            </div>
-          ) : (
-            <svg
-              className="amm-graph-svg"
-              data-testid="assistant-memory-graph"
-              viewBox={`0 0 ${layout.width} ${layout.height}`}
-              role="img"
-              aria-label={`云端记忆网状关联图，共 ${layout.nodes.length} 个节点与 ${layout.edges.length} 条连线`}
-            >
-              {/* Edges */}
-              <g className="amm-graph-edges">
-                {layout.edges.map((le) => {
-                  const isSearchPath = isSearchingActive && searchPathEdgeIds.has(le.id);
-                  const isSearchSubgraph =
-                    isSearchingActive && hitByNodeId.has(le.sourceId) && hitByNodeId.has(le.targetId);
-                  const isDirect = !isSearchingActive && neighborhood.directEdgeIds.has(le.id);
-                  const isSecond = !isSearchingActive && neighborhood.secondHopEdgeIds.has(le.id);
-                  const isDimmed = isSearchingActive
-                    ? !isSearchPath && !isSearchSubgraph
-                    : Boolean(effectiveSelectedId) && !isDirect && !isSecond;
-                  const cls = [
-                    "amm-graph-edge",
-                    `rel-${le.edge.relation}`,
-                    isSearchPath ? "is-search-path" : "",
-                    isDirect ? "is-direct" : "",
-                    isSecond ? "is-second-hop" : "",
-                    isDimmed ? "is-dimmed" : "",
-                  ]
-                    .filter(Boolean)
-                    .join(" ");
-                  return (
-                    <path key={le.id} d={le.path} className={cls} data-edge-id={le.id} data-relation={le.edge.relation}>
-                      <title>
-                        {`${EDGE_RELATION_LABELS[le.edge.relation]}${le.edge.reason ? `：${le.edge.reason}` : ""}`}
-                      </title>
-                    </path>
-                  );
-                })}
-              </g>
-
-              {/* Nodes */}
-              <g className="amm-graph-nodes">
-                {layout.nodes.map((ln) => {
-                  const isSelected = ln.id === effectiveSelectedId;
-                  const hit = hitByNodeId.get(ln.id);
-                  const inNeighborhood =
-                    isSelected ||
-                    neighborhood.directIds.has(ln.id) ||
-                    neighborhood.secondHopIds.has(ln.id);
-                  const isDimmed = isSearchingActive
-                    ? !hit
-                    : Boolean(effectiveSelectedId) && !inNeighborhood;
-                  const cls = [
-                    "amm-graph-node",
-                    `tier-${ln.node.tier}`,
-                    `val-${ln.node.validity}`,
-                    isSelected ? "is-selected" : "",
-                    hit ? `is-search-hit-${Math.min(2, hit.hop)}` : "",
-                    isDimmed ? "is-dimmed" : "",
-                  ]
-                    .filter(Boolean)
-                    .join(" ");
-
-                  return (
-                    <g
-                      key={ln.id}
-                      className={cls}
-                      data-testid={`memory-graph-node-${ln.id}`}
-                      data-node-id={ln.id}
-                      transform={`translate(${ln.x}, ${ln.y})`}
-                      role="button"
-                      tabIndex={0}
-                      aria-label={`选择记忆：${ln.node.summary || ln.node.fact}`}
-                      aria-pressed={isSelected}
-                      onClick={() => {
-                        setSelectedId(ln.id);
-                        setAddingEdge(false);
-                      }}
-                      onKeyDown={(e) => {
-                        if (e.key === "Enter" || e.key === " ") {
-                          e.preventDefault();
-                          setSelectedId(ln.id);
-                          setAddingEdge(false);
-                        }
-                      }}
-                    >
-                      <title>{`${ln.node.summary || ln.node.fact}\n${TIER_LABELS[ln.node.tier]} · 显著度 ${formatMemoryPercent(ln.node.attention)} · 可信度 ${formatMemoryPercent(ln.node.confidence)}`}</title>
-                      {isSelected ? (
-                        <circle
-                          className="amm-graph-select-ring"
-                          r={ln.radius + LAYOUT_PINNED_HALO_OFFSET + 2}
-                        />
-                      ) : null}
-                      {ln.node.pinned ? (
-                        <circle
-                          className="amm-graph-pin-ring"
-                          r={ln.radius + LAYOUT_PINNED_HALO_OFFSET}
-                        />
-                      ) : null}
-                      <circle className="amm-graph-node-circle" r={ln.radius} />
+        ) : (
+        <div className="amm-workspace">
+          <div className="amm-list-col" data-testid="assistant-memory-list">
+            {filteredNodes.map((node) => {
+                const selected = node.id === effectiveSelectedId;
+                const hit = hitByNodeId.get(node.id);
+                const neighborCount = state.edges.reduce(
+                  (acc, e) => (e.sourceId === node.id || e.targetId === node.id ? acc + 1 : acc),
+                  0,
+                );
+                return (
+                  <button
+                    key={node.id}
+                    type="button"
+                    className={`amm-item${selected ? " is-selected" : ""}`}
+                    data-testid={`memory-list-item-${node.id}`}
+                    aria-pressed={selected}
+                    onClick={() => {
+                      setSelectedId(node.id);
+                      setAddingEdge(false);
+                    }}
+                  >
+                    <div className="amm-item-top">
+                      <span className="amm-item-title">{node.summary || node.fact}</span>
                       {hit ? (
-                        <text className="amm-graph-hop-tag" y={-(ln.radius + 6)}>
-                          {formatHopLabel(hit.hop)}
-                        </text>
+                        <span
+                          className={`amm-hop-tag hop-${Math.min(2, hit.hop)}`}
+                          data-testid={`memory-hop-badge-${node.id}`}
+                        >
+                          {hit.hop === 0 ? "直连" : "联想"}
+                        </span>
+                      ) : node.pinned ? (
+                        <Pin size={11.5} aria-label="已钉选" className="amm-item-pin" />
                       ) : null}
-                      <text className="amm-graph-label" y={ln.radius + 13}>
-                        {ln.shortLabel}
-                      </text>
-                    </g>
-                  );
-                })}
-              </g>
-            </svg>
-          )}
-        </div>
-      </section>
-
-      {/* Split Workspace: Selectable List + Detail Inspector */}
-      <div className="amm-workspace">
-        <div className="amm-list-col" data-testid="assistant-memory-list">
-          <div className="amm-list-section-label">
-            <span>{isSearchingActive ? `联想结果（${filteredNodes.length}）` : `记忆列表（${filteredNodes.length}）`}</span>
-            {isSearchingActive ? <span>按联想综合分排序</span> : <span>按活跃与钉选排序</span>}
-          </div>
-          {filteredNodes.length === 0 ? (
-            <div className="amm-graph-empty" style={{ height: 120 }}>
-              <span>{isSearchingActive ? "没有找到相关记忆，可换个关键词试试" : "暂无符合筛选条件的记忆"}</span>
-            </div>
-          ) : (
-            filteredNodes.map((node) => {
-              const selected = node.id === effectiveSelectedId;
-              const hit = hitByNodeId.get(node.id);
-              const neighborCount = state.edges.reduce(
-                (acc, e) => (e.sourceId === node.id || e.targetId === node.id ? acc + 1 : acc),
-                0,
-              );
-              return (
-                <button
-                  key={node.id}
-                  type="button"
-                  className={`amm-item${selected ? " is-selected" : ""}`}
-                  data-testid={`memory-list-item-${node.id}`}
-                  aria-pressed={selected}
-                  onClick={() => {
-                    setSelectedId(node.id);
-                    setAddingEdge(false);
-                  }}
-                >
-                  <div className="amm-item-top">
-                    <span className="amm-item-title">{node.summary || node.fact}</span>
-                    {hit ? (
-                      <span
-                        className={`amm-hop-pill hop-${Math.min(2, hit.hop)}`}
-                        data-testid={`memory-hop-badge-${node.id}`}
-                      >
-                        {formatHopLabel(hit.hop)}
-                      </span>
-                    ) : node.pinned ? (
-                      <Pin size={12} aria-label="已钉选" style={{ flexShrink: 0, color: "var(--ink)" }} />
-                    ) : null}
-                  </div>
-                  <div className="amm-item-fact">{node.fact}</div>
-                  {hit ? (
-                    <div className="amm-score-row">
-                      <span className="amm-score-chip">总分 {hit.score.toFixed(2)}</span>
-                      <span>词 {hit.lexicalScore.toFixed(2)}</span>
-                      <span>网 {hit.graphScore.toFixed(2)}</span>
-                      <span>时 {hit.recencyScore.toFixed(2)}</span>
                     </div>
-                  ) : (
                     <div className="amm-item-meta">
-                      <span>{node.category || "未分类"}</span>
-                      <span>·</span>
-                      <span>{TIER_LABELS[node.tier]}</span>
-                      <span>·</span>
-                      <span>{neighborCount} 关联</span>
-                      {node.validity !== "current" ? (
+                      <span>{node.category || "记忆"}</span>
+                      {neighborCount > 0 ? (
                         <>
                           <span>·</span>
-                          <span>{VALIDITY_LABELS[node.validity]}</span>
+                          <span>{neighborCount} 关联</span>
+                        </>
+                      ) : null}
+                      {node.validity === "needs_review" || node.validity === "disputed" ? (
+                        <>
+                          <span>·</span>
+                          <span className="amm-meta-warn">{VALIDITY_LABELS[node.validity]}</span>
                         </>
                       ) : null}
                     </div>
-                  )}
-                </button>
-              );
-            })
-          )}
-        </div>
+                  </button>
+                );
+              })}
+          </div>
 
-        {/* Rich Detail Inspector */}
-        <section className="amm-detail-col" data-testid="assistant-memory-detail" aria-label="记忆详情">
-          {!selectedNode ? (
-            <div className="amm-graph-empty" style={{ height: 220 }}>
-              <span>点击左侧列表或上方网状图中的任意节点，查看记忆详情与关联脉络。</span>
-            </div>
-          ) : (
-            <>
-              <div className="amm-detail-head">
-                <div className="amm-detail-badges">
-                  {selectedNode.category ? (
-                    <PocketBadge tone="neutral">{selectedNode.category}</PocketBadge>
-                  ) : null}
-                  <PocketBadge tone={TIER_TONES[selectedNode.tier]}>
-                    {TIER_LABELS[selectedNode.tier]}
-                  </PocketBadge>
-                  <PocketBadge tone="neutral">
-                    {TEMPORAL_KIND_LABELS[selectedNode.temporalKind]}
-                  </PocketBadge>
-                  <PocketBadge tone={AUTHORITY_TONES[selectedNode.authority]}>
-                    {AUTHORITY_LABELS[selectedNode.authority]}
-                  </PocketBadge>
-                  <PocketBadge tone={VALIDITY_TONES[selectedNode.validity]}>
-                    {VALIDITY_LABELS[selectedNode.validity]}
-                  </PocketBadge>
-                </div>
-
-                <div className="amm-detail-actions">
-                  <PocketButton
-                    size="sm"
-                    variant="soft"
-                    data-testid="memory-pin-toggle-btn"
-                    onClick={() => void togglePinSelected()}
-                  >
-                    {selectedNode.pinned ? <PinOff size={13} /> : <Pin size={13} />}
-                    <span>{selectedNode.pinned ? "取消钉选" : "钉选"}</span>
-                  </PocketButton>
-                  <PocketButton
-                    size="sm"
-                    variant="soft"
-                    data-testid="memory-edit-btn"
-                    onClick={() => openEditModal(selectedNode)}
-                  >
-                    <Pencil size={13} />
-                    <span>编辑</span>
-                  </PocketButton>
-                  <PocketIconButton
-                    size="sm"
-                    className="amm-danger-icon-btn"
-                    tooltip="删除这条记忆"
-                    data-testid="memory-delete-btn"
-                    onClick={() => setDeletingNode(selectedNode)}
-                  >
-                    <Trash2 size={14} />
-                  </PocketIconButton>
-                </div>
+          <section className="amm-detail-col" data-testid="assistant-memory-detail" aria-label="记忆详情">
+            {!selectedNode ? (
+              <div className="amm-empty-state">
+                <span>选择左侧一条记忆查看详情</span>
               </div>
-
-              {selectedNode.summary ? (
-                <h3 className="amm-detail-summary">{selectedNode.summary}</h3>
-              ) : null}
-              <p className="amm-detail-fact">{selectedNode.fact}</p>
-
-              {selectedNode.tags.length > 0 ? (
-                <div className="amm-tags-row">
-                  {selectedNode.tags.map((tag) => (
-                    <span key={tag} className="amm-tag">
-                      #{tag}
-                    </span>
-                  ))}
-                </div>
-              ) : null}
-
-              {/* Active associative search breakdown for selected node */}
-              {selectedHit ? (
-                <div className="amm-hit-breakdown" data-testid="memory-search-breakdown">
-                  <div className="amm-hit-breakdown-head">
-                    <span>
-                      联想命中：{formatHopLabel(selectedHit.hop)} · 综合分 {selectedHit.score.toFixed(2)}
-                    </span>
-                    <span style={{ fontFamily: "var(--font-mono)", fontWeight: 600 }}>
-                      词法 {selectedHit.lexicalScore.toFixed(2)} · 图联想 {selectedHit.graphScore.toFixed(2)} · 时效{" "}
-                      {selectedHit.recencyScore.toFixed(2)}
-                    </span>
-                  </div>
-                  {selectedHit.viaNodeIds.length > 0 ? (
-                    <div className="amm-via-row">
-                      <span>联想路径：</span>
-                      {selectedHit.viaNodeIds.map((vid) => {
-                        const viaNode = nodeById.get(vid);
-                        return (
-                          <button
-                            key={vid}
-                            type="button"
-                            className="amm-via-btn"
-                            onClick={() => setSelectedId(vid)}
-                          >
-                            {viaNode?.summary || viaNode?.fact.slice(0, 14) || vid}
-                          </button>
-                        );
-                      })}
-                      <span>→ 当前记忆</span>
-                    </div>
-                  ) : null}
-                </div>
-              ) : null}
-
-              {/* Separated Salience vs Confidence meters */}
-              <div className="amm-metrics-box" data-testid="memory-salience-confidence">
-                <div className="amm-metrics-grid">
-                  <div className="amm-meter">
-                    <div className="amm-meter-head">
-                      <span className="amm-meter-label">显著度 / 活跃度</span>
-                      <span className="amm-meter-val" data-testid="memory-salience-value">
-                        {formatMemoryPercent(selectedNode.attention)}
-                      </span>
-                    </div>
-                    <div className="amm-meter-track">
-                      <div
-                        className="amm-meter-fill is-salience"
-                        style={{ width: formatMemoryPercent(selectedNode.attention) }}
-                      />
-                    </div>
-                    <div className="amm-meter-sub">
-                      召回 {selectedNode.recallCount} 次 · {TIER_LABELS[selectedNode.tier]}层级 · v{selectedNode.version}
+            ) : (
+              <>
+                <div className="amm-detail-head">
+                  <div className="amm-detail-title-wrap">
+                    <h3 className="amm-detail-summary">{selectedNode.summary || "记忆详情"}</h3>
+                    <div className="amm-detail-meta-line">
+                      <span>{selectedNode.category || "记忆"}</span>
+                      <span>·</span>
+                      <span>{TEMPORAL_KIND_LABELS[selectedNode.temporalKind]}</span>
+                      <span>·</span>
+                      <span>更新于 {formatMemoryTimestamp(selectedNode.updatedAt)}</span>
+                      {selectedNode.validity === "needs_review" || selectedNode.validity === "disputed" ? (
+                        <PocketBadge tone={selectedNode.validity === "disputed" ? "blush" : "warn"}>
+                          {VALIDITY_LABELS[selectedNode.validity]}
+                        </PocketBadge>
+                      ) : null}
                     </div>
                   </div>
 
-                  <div className="amm-meter">
-                    <div className="amm-meter-head">
-                      <span className="amm-meter-label">可信度</span>
-                      <span className="amm-meter-val" data-testid="memory-confidence-value">
-                        {formatMemoryPercent(selectedNode.confidence)}
-                      </span>
-                    </div>
-                    <div className="amm-meter-track">
-                      <div
-                        className="amm-meter-fill is-confidence"
-                        style={{ width: formatMemoryPercent(selectedNode.confidence) }}
-                      />
-                    </div>
-                    <div className="amm-meter-sub">
-                      独立证据 {selectedNode.sourceCount} 条 · {AUTHORITY_LABELS[selectedNode.authority]}
-                    </div>
-                  </div>
-                </div>
-                <div className="amm-metrics-note">
-                  显著度随召回与近期对话动态起伏；可信度仅由独立证据与权威来源决定，反复召回不会虚高可信度。
-                </div>
-              </div>
-
-              {/* Recall telemetry & context */}
-              <div className="amm-telemetry-row">
-                <span>召回 {selectedNode.recallCount} 次</span>
-                <span>·</span>
-                <span>上次召回 {formatMemoryTimestamp(selectedNode.lastRecalledAt)}</span>
-                <span>·</span>
-                <span>更新于 {formatMemoryTimestamp(selectedNode.updatedAt)}</span>
-                {selectedNode.appliesTo ? (
-                  <>
-                    <span>·</span>
-                    <span>适用：{selectedNode.appliesTo}</span>
-                  </>
-                ) : null}
-              </div>
-
-              {selectedNode.sourceQuote ? (
-                <div className="amm-quote-box">原话摘录：「{selectedNode.sourceQuote}」</div>
-              ) : null}
-
-              {selectedNode.falsifiedBy ? (
-                <div className="amm-conflict-box" role="note">
-                  <div className="row" style={{ gap: 6, alignItems: "center", fontWeight: 700, marginBottom: 2 }}>
-                    <AlertTriangle size={13} />
-                    <span>冲突 / 复核依据</span>
-                  </div>
-                  <div>{selectedNode.falsifiedBy}</div>
-                </div>
-              ) : null}
-
-              {/* Evolution Timeline */}
-              {selectedNode.evolution && selectedNode.evolution.length > 0 ? (
-                <div className="amm-section" data-testid="memory-evolution-timeline">
-                  <div className="amm-section-head">
-                    <span className="amm-section-title">
-                      <History size={13} />
-                      <span>记忆演化（{selectedNode.evolution.length}）</span>
-                    </span>
-                  </div>
-                  <div className="amm-evo-list">
-                    {selectedNode.evolution.map((ev, idx) => {
-                      const nextFact =
-                        selectedNode.evolution?.[idx + 1]?.previousFact ?? selectedNode.fact;
-                      return (
-                        <div key={`${ev.at}-${ev.version}-${idx}`} className="amm-evo-item">
-                          <div className="amm-evo-diff">
-                            <span className="amm-evo-from">曾觉得「{ev.previousFact}」</span>
-                            <span className="amm-evo-arrow" aria-hidden="true">
-                              →
-                            </span>
-                            <span className="amm-evo-to">现在觉得「{nextFact}」</span>
-                          </div>
-                          <div className="amm-evo-meta">
-                            v{ev.version} · {ev.reason ? `${ev.reason} · ` : ""}
-                            {formatMemoryTimestamp(ev.at)}
-                          </div>
-                        </div>
-                      );
-                    })}
-                  </div>
-                </div>
-              ) : null}
-
-              {/* Associative Neighbors + inline picker */}
-              <div className="amm-section" data-testid="memory-neighbors">
-                <div className="amm-section-head">
-                  <span className="amm-section-title">
-                    <Link2 size={13} />
-                    <span>关联记忆（{selectedNeighbors.length}）</span>
-                  </span>
-                  {edgeTargetOptions.length > 0 ? (
-                    <PocketButton
+                  <div className="amm-detail-actions">
+                    <PocketIconButton
                       size="sm"
-                      variant="soft"
-                      data-testid="memory-add-edge-toggle"
-                      onClick={() => (addingEdge ? setAddingEdge(false) : handleOpenAddEdge())}
+                      tooltip={selectedNode.pinned ? "取消钉选" : "钉选"}
+                      data-testid="memory-pin-toggle-btn"
+                      onClick={() => void togglePinSelected()}
                     >
-                      <Plus size={12.5} />
-                      <span>{addingEdge ? "收起" : "添加关联"}</span>
-                    </PocketButton>
-                  ) : null}
+                      {selectedNode.pinned ? <PinOff size={14} /> : <Pin size={14} />}
+                    </PocketIconButton>
+                    <PocketIconButton
+                      size="sm"
+                      tooltip="编辑"
+                      data-testid="memory-edit-btn"
+                      onClick={() => openEditModal(selectedNode)}
+                    >
+                      <Pencil size={14} />
+                    </PocketIconButton>
+                    <PocketIconButton
+                      size="sm"
+                      className="amm-danger-icon-btn"
+                      tooltip="删除"
+                      data-testid="memory-delete-btn"
+                      onClick={() => setDeletingNode(selectedNode)}
+                    >
+                      <Trash2 size={14} />
+                    </PocketIconButton>
+                  </div>
                 </div>
 
-                {addingEdge ? (
-                  <div className="amm-edge-picker" data-testid="memory-edge-picker">
-                    <div className="amm-edge-picker-grid">
-                      <PocketSelect
-                        ariaLabel="选择目标记忆"
-                        value={edgeTargetId}
-                        options={edgeTargetOptions}
-                        placeholder="选择要关联的记忆"
-                        onValueChange={setEdgeTargetId}
-                      />
-                      <PocketSelect
-                        ariaLabel="选择关联关系"
-                        value={edgeRelation}
-                        options={[...EDGE_RELATION_OPTIONS]}
-                        onValueChange={(v) => setEdgeRelation(v as AssistantMemoryEdgeRelation)}
-                      />
-                    </div>
-                    <PocketInput
-                      value={edgeReason}
-                      onChange={(e) => setEdgeReason(e.target.value)}
-                      placeholder="可选：说明两条记忆为什么相关（如「共同影响睡眠质量」）"
-                      aria-label="关联原因"
-                    />
-                    <div className="amm-edge-picker-actions">
-                      <PocketButton size="sm" variant="ghost" onClick={() => setAddingEdge(false)}>
-                        取消
-                      </PocketButton>
-                      <PocketButton
-                        size="sm"
-                        variant="primary"
-                        disabled={savingEdge || !edgeTargetId}
-                        data-testid="memory-edge-save-btn"
-                        onClick={() => void handleSaveEdge()}
-                      >
-                        {savingEdge ? "保存中…" : "建立关联"}
-                      </PocketButton>
-                    </div>
-                  </div>
-                ) : null}
+                <p className="amm-detail-fact">{selectedNode.fact}</p>
 
-                {selectedNeighbors.length === 0 ? (
-                  <div className="faint" style={{ fontSize: "calc(12px * var(--ts, 1))" }}>
-                    这条记忆暂未与其他记忆建立关联，可点击「添加关联」手动编织联想路径。
-                  </div>
-                ) : (
-                  <div className="amm-neighbor-list">
-                    {selectedNeighbors.map(({ edge, other }) => (
-                      <div key={edge.id} className="amm-neighbor-row">
-                        <button
-                          type="button"
-                          className="amm-neighbor-pill"
-                          data-testid={`memory-neighbor-${other.id}`}
-                          onClick={() => {
-                            setSelectedId(other.id);
-                            setAddingEdge(false);
-                          }}
-                        >
-                          <span className={`amm-neighbor-rel rel-${edge.relation}`}>
-                            [{EDGE_RELATION_LABELS[edge.relation]}]
-                          </span>
-                          <span className="amm-neighbor-text">
-                            <span className="amm-neighbor-label">{other.summary || other.fact}</span>
-                            <span className="amm-neighbor-reason">
-                              {edge.reason || `${EDGE_ORIGIN_LABELS[edge.origin]} · 权重 ${edge.weight.toFixed(2)}`}
-                            </span>
-                          </span>
-                          <ArrowUpRight size={13} style={{ flexShrink: 0, color: "var(--faint)" }} />
-                        </button>
-                        <PocketIconButton
-                          size="sm"
-                          tooltip="移除这条关联"
-                          data-testid={`memory-edge-remove-${edge.id}`}
-                          onClick={() => void handleRemoveEdge(edge.id)}
-                        >
-                          <X size={13} />
-                        </PocketIconButton>
-                      </div>
+                {selectedNode.tags.length > 0 ? (
+                  <div className="amm-tags-row">
+                    {selectedNode.tags.map((tag) => (
+                      <span key={tag} className="amm-tag">
+                        #{tag}
+                      </span>
                     ))}
                   </div>
-                )}
+                ) : null}
+
+                {/* Quiet single-line associative path hint only during search */}
+                {selectedHit && selectedHit.viaNodeIds.length > 0 ? (
+                  <div className="amm-via-line" data-testid="memory-search-breakdown">
+                    <span>{formatHopLabel(selectedHit.hop)} · 经由</span>
+                    {selectedHit.viaNodeIds.map((vid) => {
+                      const viaNode = nodeById.get(vid);
+                      return (
+                        <button
+                          key={vid}
+                          type="button"
+                          className="amm-via-link"
+                          onClick={() => setSelectedId(vid)}
+                        >
+                          「{viaNode?.summary || viaNode?.fact.slice(0, 12) || vid}」
+                        </button>
+                      );
+                    })}
+                    <span>关联命中</span>
+                  </div>
+                ) : null}
+
+                {selectedNode.falsifiedBy ? (
+                  <div className="amm-conflict-box" role="note">
+                    <AlertTriangle size={13} style={{ flexShrink: 0, marginTop: 2 }} />
+                    <span>{selectedNode.falsifiedBy}</span>
+                  </div>
+                ) : null}
+
+                {/* Clean Associative Neighbors */}
+                <div className="amm-section" data-testid="memory-neighbors">
+                  <div className="amm-section-head">
+                    <span className="amm-section-title">
+                      <Link2 size={13} />
+                      <span>关联记忆（{selectedNeighbors.length}）</span>
+                    </span>
+                    {edgeTargetOptions.length > 0 ? (
+                      <PocketButton
+                        size="sm"
+                        variant="ghost"
+                        data-testid="memory-add-edge-toggle"
+                        onClick={() => (addingEdge ? setAddingEdge(false) : handleOpenAddEdge())}
+                      >
+                        <Plus size={12.5} />
+                        <span>{addingEdge ? "收起" : "添加关联"}</span>
+                      </PocketButton>
+                    ) : null}
+                  </div>
+
+                  {addingEdge ? (
+                    <div className="amm-edge-picker" data-testid="memory-edge-picker">
+                      <div className="amm-edge-picker-grid">
+                        <PocketSelect
+                          ariaLabel="选择目标记忆"
+                          value={edgeTargetId}
+                          options={edgeTargetOptions}
+                          placeholder="选择记忆"
+                          onValueChange={setEdgeTargetId}
+                        />
+                        <PocketSelect
+                          ariaLabel="选择关联关系"
+                          value={edgeRelation}
+                          options={[...EDGE_RELATION_OPTIONS]}
+                          onValueChange={(v) => setEdgeRelation(v as AssistantMemoryEdgeRelation)}
+                        />
+                      </div>
+                      <PocketInput
+                        value={edgeReason}
+                        onChange={(e) => setEdgeReason(e.target.value)}
+                        placeholder="关联说明（可选）"
+                        aria-label="关联原因"
+                      />
+                      <div className="amm-edge-picker-actions">
+                        <PocketButton size="sm" variant="ghost" onClick={() => setAddingEdge(false)}>
+                          取消
+                        </PocketButton>
+                        <PocketButton
+                          size="sm"
+                          variant="primary"
+                          disabled={savingEdge || !edgeTargetId}
+                          data-testid="memory-edge-save-btn"
+                          onClick={() => void handleSaveEdge()}
+                        >
+                          {savingEdge ? "保存中…" : "确认"}
+                        </PocketButton>
+                      </div>
+                    </div>
+                  ) : null}
+
+                  {selectedNeighbors.length === 0 ? (
+                    <div className="amm-empty-inline">暂无关联记忆</div>
+                  ) : (
+                    <div className="amm-neighbor-list">
+                      {selectedNeighbors.map(({ edge, other }) => (
+                        <div key={edge.id} className="amm-neighbor-row">
+                          <button
+                            type="button"
+                            className="amm-neighbor-pill"
+                            data-testid={`memory-neighbor-${other.id}`}
+                            onClick={() => {
+                              setSelectedId(other.id);
+                              setAddingEdge(false);
+                            }}
+                          >
+                            <span className="amm-neighbor-label">{other.summary || other.fact}</span>
+                            <span className={`amm-neighbor-rel rel-${edge.relation}`}>
+                              {EDGE_RELATION_LABELS[edge.relation]}
+                            </span>
+                            <ArrowUpRight size={12.5} className="amm-neighbor-arrow" />
+                          </button>
+                          <PocketIconButton
+                            size="sm"
+                            tooltip="移除关联"
+                            data-testid={`memory-edge-remove-${edge.id}`}
+                            onClick={() => void handleRemoveEdge(edge.id)}
+                          >
+                            <X size={12.5} />
+                          </PocketIconButton>
+                        </div>
+                      ))}
+                    </div>
+                  )}
+                </div>
+
+                {/* Collapsible Details: Salience vs Confidence, Evolution, Source */}
+                <details className="amm-more" data-testid="memory-details-drawer">
+                  <summary className="amm-more-summary">
+                    <span>
+                      详细信息 · 可信度 {formatMemoryPercent(selectedNode.confidence)} · 召回 {selectedNode.recallCount} 次
+                    </span>
+                    <ChevronDown size={13} className="amm-more-chevron" />
+                  </summary>
+                  <div className="amm-more-body">
+                    <div className="amm-metrics-grid" data-testid="memory-salience-confidence">
+                      <div className="amm-meter">
+                        <div className="amm-meter-head">
+                          <span>显著度</span>
+                          <span className="amm-meter-val" data-testid="memory-salience-value">
+                            {formatMemoryPercent(selectedNode.attention)}
+                          </span>
+                        </div>
+                        <div className="amm-meter-track">
+                          <div
+                            className="amm-meter-fill is-salience"
+                            style={{ width: formatMemoryPercent(selectedNode.attention) }}
+                          />
+                        </div>
+                        <div className="amm-meter-sub">
+                          {TIER_LABELS[selectedNode.tier]} · 召回 {selectedNode.recallCount} 次
+                        </div>
+                      </div>
+
+                      <div className="amm-meter">
+                        <div className="amm-meter-head">
+                          <span>可信度</span>
+                          <span className="amm-meter-val" data-testid="memory-confidence-value">
+                            {formatMemoryPercent(selectedNode.confidence)}
+                          </span>
+                        </div>
+                        <div className="amm-meter-track">
+                          <div
+                            className="amm-meter-fill is-confidence"
+                            style={{ width: formatMemoryPercent(selectedNode.confidence) }}
+                          />
+                        </div>
+                        <div className="amm-meter-sub">
+                          {AUTHORITY_LABELS[selectedNode.authority]} · {selectedNode.sourceCount} 条证据
+                        </div>
+                      </div>
+                    </div>
+
+                    {selectedNode.appliesTo ? (
+                      <div className="amm-more-kv">适用场景：{selectedNode.appliesTo}</div>
+                    ) : null}
+                    {selectedNode.sourceQuote ? (
+                      <div className="amm-more-kv">来源摘录：「{selectedNode.sourceQuote}」</div>
+                    ) : null}
+
+                    {selectedNode.evolution && selectedNode.evolution.length > 0 ? (
+                      <div className="amm-evo-block" data-testid="memory-evolution-timeline">
+                        <div className="amm-evo-title">
+                          <History size={12} />
+                          <span>记忆演化</span>
+                        </div>
+                        {selectedNode.evolution.map((ev, idx) => {
+                          const nextFact =
+                            selectedNode.evolution?.[idx + 1]?.previousFact ?? selectedNode.fact;
+                          return (
+                            <div key={`${ev.at}-${ev.version}-${idx}`} className="amm-evo-item">
+                              <span>曾觉得「{ev.previousFact}」→ 现在觉得「{nextFact}」</span>
+                            </div>
+                          );
+                        })}
+                      </div>
+                    ) : null}
+                  </div>
+                </details>
+              </>
+            )}
+          </section>
+        </div>
+        )
+      ) : (
+        /* Mode B: Clean Pill-Node Associative Mesh Graph (zero lines crossing text) */
+        <section className="amm-graph-panel" aria-label="记忆关系图">
+          <div className="amm-graph-canvas-wrap">
+            {layout.nodes.length === 0 ? (
+              <div className="amm-empty-state">
+                <span>{state.loading ? "加载中…" : "暂无可展示的记忆节点"}</span>
               </div>
-            </>
-          )}
+            ) : (
+              <svg
+                className="amm-graph-svg"
+                data-testid="assistant-memory-graph"
+                viewBox={`0 0 ${layout.width} ${layout.height}`}
+                role="img"
+                aria-label={`记忆关系图，共 ${layout.nodes.length} 条记忆与 ${layout.edges.length} 条关联`}
+              >
+                {/* Layer 1: Soft hairline curves strictly behind opaque pill nodes */}
+                <g className="amm-graph-edges">
+                  {layout.edges.map((le) => {
+                    const isSearchPath = isSearchingActive && searchPathEdgeIds.has(le.id);
+                    const isSearchSubgraph =
+                      isSearchingActive && hitByNodeId.has(le.sourceId) && hitByNodeId.has(le.targetId);
+                    const isDirect = !isSearchingActive && neighborhood.directEdgeIds.has(le.id);
+                    const isDimmed = isSearchingActive
+                      ? !isSearchPath && !isSearchSubgraph
+                      : Boolean(effectiveSelectedId) && !isDirect;
+                    const cls = [
+                      "amm-graph-edge",
+                      `rel-${le.edge.relation}`,
+                      isSearchPath || isDirect ? "is-direct" : "",
+                      isDimmed ? "is-dimmed" : "",
+                    ]
+                      .filter(Boolean)
+                      .join(" ");
+                    return (
+                      <path key={le.id} d={le.path} className={cls} data-edge-id={le.id} data-relation={le.edge.relation}>
+                        <title>{EDGE_RELATION_LABELS[le.edge.relation]}</title>
+                      </path>
+                    );
+                  })}
+                </g>
+
+                {/* Layer 2: Opaque rounded pill cards so no edge ever slices through text */}
+                <g className="amm-graph-nodes">
+                  {layout.nodes.map((ln) => {
+                    const isSelected = ln.id === effectiveSelectedId;
+                    const hit = hitByNodeId.get(ln.id);
+                    const isNeighbor = neighborhood.directIds.has(ln.id);
+                    const isDimmed = isSearchingActive
+                      ? !hit
+                      : Boolean(effectiveSelectedId) && !isSelected && !isNeighbor;
+                    const pillText = clipNodePillLabel(ln.node.summary || ln.node.fact);
+                    const pillW = estimatePillWidth(pillText);
+                    const halfW = pillW / 2;
+                    const halfH = COMPACT_GRAPH_PILL_HEIGHT / 2;
+                    const cls = [
+                      "amm-graph-pill",
+                      isSelected ? "is-selected" : "",
+                      isNeighbor && !isSelected ? "is-neighbor" : "",
+                      hit ? `is-hit-${Math.min(2, hit.hop)}` : "",
+                      isDimmed ? "is-dimmed" : "",
+                    ]
+                      .filter(Boolean)
+                      .join(" ");
+
+                    return (
+                      <g
+                        key={ln.id}
+                        className={cls}
+                        data-testid={`memory-graph-node-${ln.id}`}
+                        data-node-id={ln.id}
+                        transform={`translate(${ln.x}, ${ln.y})`}
+                        role="button"
+                        tabIndex={0}
+                        aria-label={`选择记忆：${ln.node.summary || ln.node.fact}`}
+                        aria-pressed={isSelected}
+                        onClick={() => {
+                          setSelectedId(ln.id);
+                          setAddingEdge(false);
+                        }}
+                        onKeyDown={(e) => {
+                          if (e.key === "Enter" || e.key === " ") {
+                            e.preventDefault();
+                            setSelectedId(ln.id);
+                            setAddingEdge(false);
+                          }
+                        }}
+                      >
+                        <title>{ln.node.fact}</title>
+                        <rect
+                          className="amm-graph-pill-bg"
+                          x={-halfW}
+                          y={-halfH}
+                          width={pillW}
+                          height={COMPACT_GRAPH_PILL_HEIGHT}
+                          rx={halfH}
+                        />
+                        <text className="amm-graph-pill-text" y={0.5}>
+                          {pillText}
+                        </text>
+                      </g>
+                    );
+                  })}
+                </g>
+              </svg>
+            )}
+          </div>
+
+          {selectedNode ? (
+            <div className="amm-graph-footer">
+              <div className="amm-graph-footer-text">
+                <strong>{selectedNode.summary || selectedNode.category || "已选记忆"}</strong>
+                <span>{selectedNode.fact}</span>
+              </div>
+              <PocketButton size="sm" variant="soft" onClick={() => setViewMode("list")}>
+                查看详情
+              </PocketButton>
+            </div>
+          ) : null}
         </section>
-      </div>
+      )}
 
       {/* Create / Edit Memory Modal */}
       <PocketModal
@@ -1090,13 +1012,13 @@ export function AssistantMemoryPane() {
         onOpenChange={(nextOpen) => {
           if (!nextOpen && !savingForm) setEditorMode("closed");
         }}
-        title={editorMode === "create" ? "新建云端记忆" : "编辑云端记忆"}
-        width={520}
+        title={editorMode === "create" ? "新建记忆" : "编辑记忆"}
+        width={480}
       >
         <div className="amm-form">
           <div className="amm-field">
             <label className="amm-field-label" htmlFor="amm-fact-input">
-              记忆内容（事实 / 偏好 / 约定）
+              内容
             </label>
             <PocketTextarea
               id="amm-fact-input"
@@ -1111,20 +1033,20 @@ export function AssistantMemoryPane() {
           {isFactChangedInEdit ? (
             <div className="amm-field">
               <label className="amm-field-label" htmlFor="amm-evo-reason">
-                演化说明（可选，会记入「记忆演化」时间线）
+                变更原因（可选）
               </label>
               <PocketInput
                 id="amm-evo-reason"
                 value={draft.evolutionReason}
                 onChange={(e) => setDraft((prev) => ({ ...prev, evolutionReason: e.target.value }))}
-                placeholder="例如：最近作息调整，改为更早停咖啡因"
+                placeholder="例如：最近作息调整"
               />
             </div>
           ) : null}
 
           <div className="amm-field">
             <label className="amm-field-label" htmlFor="amm-summary-input">
-              简短标题（用于图谱节点与列表展示，可选）
+              标题（可选）
             </label>
             <PocketInput
               id="amm-summary-input"
@@ -1145,7 +1067,7 @@ export function AssistantMemoryPane() {
                 maxLength={ASSISTANT_MEMORY_LIMITS.maxCategoryChars}
                 value={draft.category}
                 onChange={(e) => setDraft((prev) => ({ ...prev, category: e.target.value }))}
-                placeholder="偏好 / 项目 / 作息 / 约定"
+                placeholder="偏好 / 项目 / 作息"
               />
               <div className="amm-category-presets">
                 {MEMORY_CATEGORY_PRESETS.map((preset) => (
@@ -1162,9 +1084,9 @@ export function AssistantMemoryPane() {
             </div>
 
             <div className="amm-field">
-              <span className="amm-field-label">时间类型</span>
+              <span className="amm-field-label">时效类型</span>
               <PocketSelect
-                ariaLabel="时间类型"
+                ariaLabel="时效类型"
                 value={draft.temporalKind}
                 options={[...TEMPORAL_KIND_OPTIONS]}
                 onValueChange={(v) => setDraft((prev) => ({ ...prev, temporalKind: v as AssistantMemoryTemporalKind }))}
@@ -1175,52 +1097,47 @@ export function AssistantMemoryPane() {
           <div className="amm-field-row">
             <div className="amm-field">
               <label className="amm-field-label" htmlFor="amm-tags-input">
-                标签（逗号或空格分隔）
+                标签（逗号分隔）
               </label>
               <PocketInput
                 id="amm-tags-input"
                 value={draft.tagsText}
                 onChange={(e) => setDraft((prev) => ({ ...prev, tagsText: e.target.value }))}
-                placeholder="咖啡因, 睡眠, 作息"
+                placeholder="咖啡因, 作息"
               />
             </div>
 
-            <div className="amm-field">
-              <label className="amm-field-label" htmlFor="amm-applies-input">
-                适用场景（可选）
-              </label>
-              <PocketInput
-                id="amm-applies-input"
-                value={draft.appliesTo}
-                onChange={(e) => setDraft((prev) => ({ ...prev, appliesTo: e.target.value }))}
-                placeholder="例如：日常饮食与作息提醒"
-              />
-            </div>
+            {editorMode === "edit" ? (
+              <div className="amm-field">
+                <span className="amm-field-label">状态</span>
+                <PocketSelect
+                  ariaLabel="状态"
+                  value={draft.validity}
+                  options={[...VALIDITY_OPTIONS]}
+                  onValueChange={(v) => setDraft((prev) => ({ ...prev, validity: v as AssistantMemoryValidity }))}
+                />
+              </div>
+            ) : (
+              <div className="amm-field">
+                <label className="amm-field-label" htmlFor="amm-applies-input">
+                  适用场景（可选）
+                </label>
+                <PocketInput
+                  id="amm-applies-input"
+                  value={draft.appliesTo}
+                  onChange={(e) => setDraft((prev) => ({ ...prev, appliesTo: e.target.value }))}
+                  placeholder="日常作息提醒"
+                />
+              </div>
+            )}
           </div>
 
-          {editorMode === "edit" ? (
-            <div className="amm-field">
-              <span className="amm-field-label">有效状态</span>
-              <PocketSelect
-                ariaLabel="有效状态"
-                value={draft.validity}
-                options={[...VALIDITY_OPTIONS]}
-                onValueChange={(v) => setDraft((prev) => ({ ...prev, validity: v as AssistantMemoryValidity }))}
-              />
-            </div>
-          ) : null}
-
           <div className="amm-switch-row">
-            <div className="col" style={{ gap: 2 }}>
-              <span className="amm-field-label">钉选为核心记忆</span>
-              <span className="faint" style={{ fontSize: "calc(11.5px * var(--ts, 1))" }}>
-                钉选后保持活跃状态，不易被衰减并优先被助理想起
-              </span>
-            </div>
+            <span className="amm-field-label">钉选为常驻记忆</span>
             <PocketSwitch
               checked={draft.pinned}
               onCheckedChange={(checked) => setDraft((prev) => ({ ...prev, pinned: checked }))}
-              label="钉选为核心记忆"
+              label="钉选为常驻记忆"
             />
           </div>
 
@@ -1234,7 +1151,7 @@ export function AssistantMemoryPane() {
               data-testid="memory-form-submit"
               onClick={() => void submitForm()}
             >
-              {savingForm ? "保存中…" : editorMode === "create" ? "写入记忆" : "保存修改"}
+              {savingForm ? "保存中…" : "保存"}
             </PocketButton>
           </div>
         </div>
@@ -1246,11 +1163,11 @@ export function AssistantMemoryPane() {
         onOpenChange={(nextOpen) => {
           if (!nextOpen && !deletingBusy) setDeletingNode(null);
         }}
-        title="删除云端记忆"
-        width={420}
+        title="删除记忆"
+        width={400}
       >
         <p style={{ margin: 0, fontSize: "calc(13px * var(--ts, 1))", lineHeight: 1.6, color: "var(--muted)" }}>
-          确定要从云端删除「{deletingNode?.summary || deletingNode?.fact}」吗？与它相连的网状关联边也会一并移除，且所有已连接设备都会同步更新。
+          确定要删除「{deletingNode?.summary || deletingNode?.fact}」吗？相关连线也会同步移除。
         </p>
         <div className="amm-modal-footer">
           <PocketButton variant="soft" disabled={deletingBusy} onClick={() => setDeletingNode(null)}>
@@ -1262,7 +1179,7 @@ export function AssistantMemoryPane() {
             data-testid="memory-delete-confirm"
             onClick={() => void confirmDelete()}
           >
-            {deletingBusy ? "删除中…" : "确认删除"}
+            {deletingBusy ? "删除中…" : "删除"}
           </PocketButton>
         </div>
       </PocketModal>

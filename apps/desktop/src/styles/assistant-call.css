@@ -2709,3 +2709,40 @@ html[data-app-focused="false"] .asst-think-pill,
 :root:is([data-idle], [data-calm], [data-blurred], [data-user-idle]) .asst-think-pill {
   animation: none !important;
 }
+
+/* Compact single-line memory shortcut pill in Assistant header */
+.asst-memory-shortcut {
+  appearance: none;
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  height: 28px;
+  padding: 0 10px;
+  border-radius: var(--r-pill);
+  border: 1px solid var(--divider);
+  background: var(--surface-2);
+  color: var(--ink);
+  font: inherit;
+  font-size: calc(12px * var(--ts, 1));
+  font-weight: 600;
+  white-space: nowrap;
+  flex-shrink: 0;
+  cursor: pointer;
+  transition: background-color 0.14s ease, border-color 0.14s ease;
+}
+
+.asst-memory-shortcut:hover {
+  background: var(--surface-3);
+  border-color: color-mix(in srgb, var(--ink) 20%, var(--divider));
+}
+
+.asst-memory-shortcut:focus-visible {
+  outline: none;
+  box-shadow: var(--ring-focus);
+}
+
+.asst-memory-shortcut-count {
+  font-family: var(--font-mono);
+  font-size: calc(11px * var(--ts, 1));
+  color: var(--muted);
+}
