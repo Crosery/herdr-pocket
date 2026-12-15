@@ -119,6 +119,7 @@ import {
   sameRef,
   type PeerSteerMode,
   type SelfHint,
+  resolveExactPeerTarget,
 } from "./peers.ts";
 import {
   MAX_SPLIT_PANES,
@@ -3394,7 +3395,7 @@ export class Host {
     let liveTarget: Agent | undefined;
     if (reply) to = this.peerInbox.lookup(id, from);
     else {
-      const target = this.stateAgents().find((a) => a.key === req.target);
+      const target = resolveExactPeerTarget(req.target, this.stateAgents(), this.devices, this.deviceId);
       if (!target || target.key === self.key || target.isShell || target.exitedToShell || (!target.programPid && !target.sessionKey)) {
         throw new Error("expected an exact live agent target");
       }

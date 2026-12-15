@@ -229,3 +229,51 @@ export class PeerInbox {
     return row.text;
   }
 }
+
+/**
+ * Strictly resolves an `hrp agents tell` target without fuzzy guessing:
+ *   1. Exact canonical agent key (`<deviceId>/hc:<localId>` / `<deviceId>/<source>:<localId>`)
+ *   2. Exact `<deviceName>/<localId>`, `<deviceId>/<localId>`, or `<deviceName>/<source>:<localId>`
+ *      (the exact `target` printed by `hrp agents list`), requiring a single unambiguous match
+ *   3. Exact bare `<localId>` (or `hc:<localId>`) matching a unique live agent on `selfDeviceId`
+ *      (or uniquely across all online devices when none matches locally)
+ */
+export function resolveExactPeerTarget(
+  rawTarget: string | undefined,
+  agents: readonly Agent[],
+  devices: ReadonlyMap<string, { id: string; name?: string }>,
+  selfDeviceId: string,
+): Agent | undefined {
+  const target = typeof rawTarget === "string" ? rawTarget.trim() : "";
+  if (!target) return undefined;
+
+  const exactKey = agents.find((a) => a.key === target);
+  if (exactKey) return exactKey;
+
+  const slashIdx = target.indexOf("/");
+  if (slashIdx > 0 && slashIdx < target.length - 1) {
+    const devPart = target.slice(0, slashIdx).trim();
+    const agentPart = target.slice(slashIdx + 1).trim();
+    const bareAgentPart = agentPart.startsWith("hc:") ? agentPart.slice(3).trim() : agentPart;
+    if (!devPart || !bareAgentPart) return undefined;
+    const matches = agents.filter((a) => {
+      const devName = devices.get(a.deviceId)?.name?.trim();
+      const devMatches = a.deviceId === devPart || (Boolean(devName) && devName === devPart);
+      if (!devMatches) return false;
+      return a.localId === agentPart || a.localId === bareAgentPart || `${a.source}:${a.localId}` === agentPart;
+    });
+    return matches.length === 1 ? matches[0] : undefined;
+  }
+
+  const barePart = target.startsWith("hc:") ? target.slice(3).trim() : target;
+  if (!barePart) return undefined;
+  const localMatches = agents.filter(
+    (a) => a.deviceId === selfDeviceId && (a.localId === target || a.localId === barePart || `${a.source}:${a.localId}` === target),
+  );
+  if (localMatches.length === 1) return localMatches[0];
+  if (localMatches.length > 1) return undefined;
+  const globalMatches = agents.filter(
+    (a) => a.localId === target || a.localId === barePart || `${a.source}:${a.localId}` === target,
+  );
+  return globalMatches.length === 1 ? globalMatches[0] : undefined;
+}
