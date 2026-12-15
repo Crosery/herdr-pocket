@@ -15,7 +15,7 @@
  */
 
 import { spawn, type ChildProcess } from "node:child_process";
-import { randomBytes } from "node:crypto";
+import { createHash, randomBytes } from "node:crypto";
 import { existsSync, mkdirSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -53,6 +53,10 @@ export const DEFAULT_CU_IDLE_GC_MS = 10 * 60 * 1000;
 export const DEFAULT_CU_CLOSE_TIMEOUT_MS = 35_000;
 
 const STOP_ERROR_CODES = new Set(["STOPPED_BY_PERSON", "USER_STOPPED"]);
+const APP_INPUT_TOOLS = new Set(["press_key", "type_text", "paste", "click", "scroll", "set_value", "run_actions"]);
+// Let the browser commit the navigation before OpenCU returns the batch's final accessibility state.
+const NAVIGATION_SETTLE_MS = 1_200;
+const CHROMIUM_APP = /^(?:Google Chrome(?: Canary| Beta| Dev)?|Chrome|Chromium|Microsoft Edge|Edge|Arc|Brave(?: Browser)?|com\.google\.Chrome|org\.chromium\.Chromium|com\.microsoft\.edgemac|company\.thebrowser\.Browser|com\.brave\.Browser)(?:\.app)?$/i;
 const MUTATION_TOOLS = new Set([
   "click",
   "drag",
@@ -102,6 +106,33 @@ export interface NormalizedOpenCuToolCall {
   args: Record<string, unknown>;
   /** When set, `act()` first ensures the target app is launched/observed before invoking `tool`. */
   ensureAppStateFirst?: string;
+}
+
+interface OpenCuToolResult {
+  content?: RpcResult<"cu.act">["content"];
+  isError?: boolean;
+  _meta?: Record<string, unknown>;
+}
+
+/** Compare only browser window headers, never persist the accessibility tree or a URL in the session. */
+function browserStateDigest(res: OpenCuToolResult): string | undefined {
+  const win = res._meta?.["opencu/window"] as { title?: string; url?: string } | undefined;
+  const header = res.content?.find(c => c.type === "text")?.text?.slice(0, 1024)
+    .split("\n", 4).filter(line => /^(?:Window|Title|URL):/i.test(line.trim()));
+  if (!win?.title && !win?.url && !header?.length) return undefined;
+  return createHash("sha256").update(JSON.stringify([win?.title, win?.url, header])).digest("hex");
+}
+
+function hasAppState(res: OpenCuToolResult): boolean {
+  return Array.isArray(res?.content) && res.content.some(c => c?.type === "text" && c.text?.trim());
+}
+
+function changedNavigationTarget(before: OpenCuToolResult, after: OpenCuToolResult): boolean {
+  return ["opencu/app", "opencu/window"].some(key => {
+    const a = (before._meta?.[key] as { id?: unknown } | undefined)?.id;
+    const b = (after._meta?.[key] as { id?: unknown } | undefined)?.id;
+    return a != null && b != null && String(a) !== String(b);
+  });
 }
 
 function pickStringArg(args: Record<string, unknown>, keys: readonly string[]): string | undefined {
@@ -173,7 +204,7 @@ export function normalizeOpenCuToolInvocation(
   }
   if (lower === "open_url") {
     const url = pickStringArg(args, ["url", "href", "uri"]);
-    if (url && /^https?:\/\//i.test(url)) {
+    if (url && /^https?:\/\//i.test(url) && !/[\r\n\0]/.test(url) && URL.canParse(url)) {
       const targetBrowser = appName || (platform === "macos" ? "Safari" : "Google Chrome");
       const focusKey = platform === "macos" ? "super+l" : "ctrl+l";
       return {
@@ -189,6 +220,16 @@ export function normalizeOpenCuToolInvocation(
         },
       };
     }
+  }
+  if (APP_INPUT_TOOLS.has(lower)) {
+    const next = cleanDesktopAppArgs();
+    if (lower === "paste" && next.format === undefined) next.format = "text";
+    if (lower === "run_actions" && Array.isArray(next.actions)) {
+      next.actions = next.actions.map(action =>
+        action?.method === "paste" && action.format === undefined ? { ...action, format: "text" } : action,
+      );
+    }
+    return { tool: lower, args: next };
   }
   return { tool, args };
 }
@@ -350,6 +391,9 @@ interface CuSession {
   ownership: ComputerUseOwnership;
   agentKey?: string;
   targetApp?: string;
+  /** Last successful explicit app binding. Companion events are telemetry only. */
+  lastApp?: string;
+  browserStateDigest?: string;
   windowId?: string;
   windowBounds?: { x: number; y: number; width: number; height: number };
   displayId?: string;
@@ -386,6 +430,11 @@ interface CuSession {
   createdAt: number;
   updatedAt: number;
   lastActivityAt: number;
+}
+
+function forgetAppBinding(s: CuSession): void {
+  s.lastApp = undefined;
+  s.browserStateDigest = undefined;
 }
 
 // ---------------------------------------------------------------------------
@@ -1210,7 +1259,7 @@ export class ComputerUseEngine {
     const platform = this.opts.runtimeDeps?.platform ?? process.platform;
     const arch = this.opts.runtimeDeps?.arch ?? process.arch;
     const caps = getHostPlatformCapabilities(platform, arch);
-    const install = discoverOpenCuRuntime(this.opts.runtimeDeps);
+    const install = discoverOpenCuRuntime(this.opts.runtimeDeps, "launch");
     const adbBin = discoverAdbBinary(this.opts.runtimeDeps);
     let devices: RpcResult<"cu.status">["devices"];
     if (opts?.includeDevices) {
@@ -1550,7 +1599,7 @@ export class ComputerUseEngine {
     }
     if (s.child && s.mcpInitialized) return;
 
-    const installation = discoverOpenCuRuntime(this.opts.runtimeDeps);
+    const installation = discoverOpenCuRuntime(this.opts.runtimeDeps, "launch");
     const identity = resolveOpenCuAgentIdentity(s.agentKey, s.sessionId);
     const baseEnv: NodeJS.ProcessEnv = {
       ...(this.opts.runtimeDeps?.env ?? process.env),
@@ -1662,6 +1711,7 @@ export class ComputerUseEngine {
 
     const failPending = (reason: string, code = "PROCESS_EXITED") => {
       if (s.child === child) {
+        forgetAppBinding(s);
         s.child = null;
         s.mcpInitialized = false;
         s.cachedTools = undefined;
@@ -1819,6 +1869,7 @@ export class ComputerUseEngine {
     }
 
     if (rawCode === "AGENT_DESKTOP_IDLE_STOPPED" || /\bAGENT_DESKTOP_IDLE_STOPPED\b/.test(serialized)) {
+      forgetAppBinding(s);
       s.mode = s.platform === "macos" ? "background" : "foreground";
       s.displayId = undefined;
       s.displayBounds = undefined;
@@ -2255,8 +2306,6 @@ export class ComputerUseEngine {
       };
     }
 
-    const appArg = typeof args.app === "string" ? args.app.trim() : undefined;
-    const appLockKey = appArg && MUTATION_TOOLS.has(tool) ? `${s.target}|${appArg.toLowerCase()}` : null;
     const isDesktopStart = tool === "agent_desktop" && args.action === "start";
 
     const executeToolCall = async (): Promise<RpcResult<"cu.act">> => {
@@ -2300,6 +2349,15 @@ export class ComputerUseEngine {
         };
       }
 
+      // Resolve after preceding calls have completed, before taking the same lock as an explicit app.
+      if (s.platform !== "android" && APP_INPUT_TOOLS.has(tool) && args.app === undefined && s.lastApp) {
+        args.app = s.lastApp;
+      }
+      const appArg = typeof args.app === "string" ? args.app.trim() : undefined;
+      const appLockKey = appArg && MUTATION_TOOLS.has(tool) ? `${s.target}|${appArg.toLowerCase()}` : null;
+      const initialMode = s.mode;
+      // Failed switches (including lock conflicts) must not leave an implicit target behind.
+      if (appArg && appArg !== s.lastApp) forgetAppBinding(s);
       // 4. Atomic single-owner lock check-and-acquire with ZERO `await` between check and `Map.set()`
       //    so concurrent sessions cannot race past `activeAppOwners` or `activeDesktopOwners` (TOCTOU fix).
       let acquiredAppLock = false;
@@ -2353,6 +2411,12 @@ export class ComputerUseEngine {
       if (appArg) s.targetApp = appArg;
 
       try {
+        if (s.platform !== "android" && tool.toLowerCase() === "open_url") {
+          throw Object.assign(new Error("open_url 需要有效的 HTTP 或 HTTPS 地址"), { code: "INVALID_ARGUMENT" });
+        }
+        if (s.platform !== "android" && APP_INPUT_TOOLS.has(tool) && !appArg) {
+          throw Object.assign(new Error("未绑定目标应用，请先用 get_app_state 指定 app。"), { code: "OBSERVATION_REQUIRED" });
+        }
         await this.ensureMcpConnected(s);
 
         if (s.ownership === "agentWorking") {
@@ -2360,29 +2424,57 @@ export class ComputerUseEngine {
         }
 
         const timeoutMs = this.resolveCallTimeoutMs(params.timeoutMs);
-        if (normalized.ensureAppStateFirst) {
-          await this.sendMcpRequest(
-            s,
-            "tools/call",
-            { name: "get_app_state", arguments: { app: normalized.ensureAppStateFirst } },
-            timeoutMs,
-          );
-        }
-        const rawRes = (await this.sendMcpRequest(
-          s,
-          "tools/call",
-          { name: tool, arguments: args },
-          timeoutMs,
-        )) as {
-          content?: Array<{ type: string; text?: string; data?: string; mimeType?: string }>;
-          isError?: boolean;
-          _meta?: Record<string, unknown>;
+        const invoke = async (name: string, input: Record<string, unknown>): Promise<OpenCuToolResult> => {
+          // Ownership can change while connecting, observing or activating. Never continue a stale batch.
+          if (s.stoppedPermanent || s.closing) {
+            throw Object.assign(new Error("OpenCU 会话已停止"), { code: s.stopCode ?? "SESSION_CLOSED" });
+          }
+          const blocked = !isStatusOnlyDesktop && makeOwnershipBlockedReply();
+          if (blocked) throw Object.assign(new Error(blocked.errorMessage), { code: blocked.errorCode });
+          if ((s.needsObservation || s.mode !== initialMode) && MUTATION_TOOLS.has(tool)) {
+            throw Object.assign(new Error("请先用 get_app_state 重新读取应用状态。"), { code: "OBSERVATION_REQUIRED" });
+          }
+          return await this.sendMcpRequest(s, "tools/call", { name, arguments: input }, timeoutMs) as OpenCuToolResult;
         };
+        let navigationBaseline: string | undefined;
+        let navigationBlocked = false;
+        const navigate = async (app: string): Promise<OpenCuToolResult> => {
+          // activate_app is a standalone tool and is forbidden on the isolated agent desktop.
+          const steps = initialMode === "agent-desktop" ? ["get_app_state"] : ["get_app_state", "activate_app"];
+          let previous: OpenCuToolResult | undefined;
+          for (const name of steps) {
+            const res = await invoke(name, { app });
+            if (res?.isError || res?._meta?.["opencu/stop"] || res?._meta?.["opencu/error"]) {
+              return { ...res, isError: true };
+            }
+            if (!hasAppState(res) || res._meta?.["opencu/actionOutcome"] === "unknown" ||
+                extractConsentPendingFromMeta(res._meta, app) || (previous && changedNavigationTarget(previous, res))) {
+              navigationBlocked = true;
+              return res;
+            }
+            previous = res;
+          }
+          navigationBaseline = previous && browserStateDigest(previous);
+          return invoke(tool, { ...args, actions: [...args.actions as unknown[], { method: "wait", ms: NAVIGATION_SETTLE_MS }] });
+        };
+        const rawRes = normalized.ensureAppStateFirst ? await navigate(normalized.ensureAppStateFirst) : await invoke(tool, args);
 
         s.lastActivityAt = Date.now();
         const content = Array.isArray(rawRes?.content) ? rawRes.content : [];
         const meta = rawRes?._meta && typeof rawRes._meta === "object" ? rawRes._meta : undefined;
-        const isError = Boolean(rawRes?.isError);
+        const detectedErr = detectErrorCodeFromContent(meta, content, Boolean(rawRes?.isError));
+        const outcomeUnknown = meta?.["opencu/actionOutcome"] === "unknown";
+        if (normalized.ensureAppStateFirst && (navigationBlocked || outcomeUnknown || Number(meta?.["opencu/actionsNotSent"]) > 0 ||
+            s.mode !== initialMode || !hasAppState(rawRes))) {
+          s.needsObservation = true;
+          if (!detectedErr.code) {
+            detectedErr.code = "OBSERVATION_REQUIRED";
+            detectedErr.message = navigationBlocked
+              ? "浏览器状态未确认或目标窗口已改变，未发送导航按键。请先用 get_app_state 核实。"
+              : "无法确认导航批次的执行结果。请先用 get_app_state 核实，不要重复发送按键。";
+          }
+        }
+        const isError = Boolean(detectedErr.code);
 
         // Extract Android geometry & display metadata without overwriting physical screen with scaled JPEG dims
         const androidGeo = extractAndroidMetaGeometry(meta);
@@ -2423,6 +2515,7 @@ export class ComputerUseEngine {
                 this.activeDesktopOwners.delete(s.target);
               }
             } else {
+              forgetAppBinding(s);
               s.mode = "agent-desktop";
               this.activeDesktopOwners.set(s.target, s.sessionId);
               const parsedDid = extractDisplayIdFromToolContent(content, meta);
@@ -2441,6 +2534,7 @@ export class ComputerUseEngine {
               }
             }
           } else if (args.action === "stop" && !isError) {
+            forgetAppBinding(s);
             s.mode = s.platform === "macos" ? "background" : "foreground";
             s.displayId = undefined;
             s.displayBounds = undefined;
@@ -2482,13 +2576,11 @@ export class ComputerUseEngine {
         }
 
         // Inspect `_meta["opencu/actionOutcome"] === "unknown"` (force re-observation, forbid replay)
-        const outcomeUnknown = meta?.["opencu/actionOutcome"] === "unknown";
         if (outcomeUnknown) {
           s.needsObservation = true;
         }
 
         // Inspect structured errors & hard stop codes (`_meta["opencu/stop"]`, `_meta["opencu/error"]`, or `isError: true`)
-        const detectedErr = detectErrorCodeFromContent(meta, content, isError);
         if (detectedErr.code && STOP_ERROR_CODES.has(detectedErr.code)) {
           this.latchPersonStop(
             s,
@@ -2514,6 +2606,7 @@ export class ComputerUseEngine {
         }
 
         if (detectedErr.code === "AGENT_DESKTOP_IDLE_STOPPED") {
+          forgetAppBinding(s);
           s.mode = s.platform === "macos" ? "background" : "foreground";
           s.displayId = undefined;
           s.displayBounds = undefined;
@@ -2542,7 +2635,19 @@ export class ComputerUseEngine {
           };
         }
 
-        const effectiveIsError = isError || Boolean(detectedErr.fromMetaStop);
+        if (s.platform !== "android" && appArg && !isError && !outcomeUnknown && initialMode === s.mode &&
+            (MUTATION_TOOLS.has(tool) || tool === "get_app_state")) {
+          const digest = CHROMIUM_APP.test(appArg) || normalized.ensureAppStateFirst ? browserStateDigest(rawRes) : undefined;
+          if (normalized.ensureAppStateFirst && (!digest || !navigationBaseline || digest === navigationBaseline)) {
+            content.push({ type: "text", text: "已发送导航按键，尚未确认页面变化。请用 get_app_state 核实，未重复发送回车。" });
+          } else if (s.mode === "background" && tool === "press_key" && /^(return|enter)$/i.test(String(args.key)) &&
+              s.lastApp === appArg && digest && digest === s.browserStateDigest) {
+            // A Return can also submit a form. Advise only, even if Chromium reports no change.
+            content.push({ type: "text", text: "浏览器窗口标题和可见地址未检测到变化。若要打开网址，请核实当前页面后使用 open_url。未重复发送回车。" });
+          }
+          s.lastApp = appArg;
+          s.browserStateDigest = digest;
+        }
         if (detectedErr.code === "PERSON_ACTIVE" || detectedErr.code === "AGENT_DISPLAY_PERSON_ACTIVE") {
           s.ownership = "agentHandoff";
           s.handoffReason = detectedErr.code;
@@ -2553,7 +2658,7 @@ export class ComputerUseEngine {
           s.statusText = "屏幕已锁定";
         } else if (outcomeUnknown) {
           s.statusText = "操作结果未知（需重新观察界面）";
-        } else if (!effectiveIsError && OBSERVATION_TOOLS.has(tool)) {
+        } else if (!isError && OBSERVATION_TOOLS.has(tool)) {
           // Fresh get_app_state clears post-resume observation requirement!
           if (tool === "get_app_state" || tool === "get_screen_state" || tool === "observe") {
             s.needsObservation = false;
@@ -2565,20 +2670,20 @@ export class ComputerUseEngine {
 
         this.emitChanged(s);
 
-        const diagHint = effectiveIsError
+        const diagHint = isError
           ? formatOpenCuDiagnosticHint(detectedErr.code, detectedErr.message, s.platform)
           : undefined;
         const enrichedErrorMessage =
-          effectiveIsError && detectedErr.message
+          isError && detectedErr.message
             ? diagHint && !detectedErr.message.includes(diagHint)
               ? `${detectedErr.message}\n${diagHint}`
               : detectedErr.message
-            : effectiveIsError
+            : isError
               ? diagHint
               : undefined;
 
         return {
-          ok: !effectiveIsError,
+          ok: !isError,
           sessionId: s.sessionId,
           portalId: s.portalId,
           platform: s.platform,
@@ -2587,7 +2692,7 @@ export class ComputerUseEngine {
           tool,
           content,
           ...(meta ? { meta } : {}),
-          ...(effectiveIsError ? { isError: true } : {}),
+          ...(isError ? { isError: true } : {}),
           ...(detectedErr.code ? { errorCode: detectedErr.code } : {}),
           ...(enrichedErrorMessage ? { errorMessage: enrichedErrorMessage } : {}),
           ...(screenshotBase64 ? { screenshotBase64 } : {}),

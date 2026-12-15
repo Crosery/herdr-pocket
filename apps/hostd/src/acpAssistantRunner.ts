@@ -1,0 +1,960 @@
+import { spawn, type ChildProcessWithoutNullStreams, type SpawnOptionsWithoutStdio } from "node:child_process";
+import { delimiter, isAbsolute, join, relative, resolve, sep } from "node:path";
+import { realpathSync, statSync } from "node:fs";
+import { buildOmpChildEnv, killProcessTree, resolveWindowsCmdJsTarget } from "./btw.ts";
+import { commonBins } from "./create.ts";
+import { onPath, windowsBins } from "./platform.ts";
+
+// ACP v1 over local stdio. Only the host registers launchers, never a prompt or a viewer.
+export type AcpHarnessId = "omp" | "claude" | "codex" | "opencode" | "gemini" | "cursor" | (string & {});
+export interface AcpHarnessConfig {
+  id: AcpHarnessId;
+  label?: string;
+  command: string;
+  args?: readonly string[];
+}
+export interface AcpModelOption { id: string; label?: string; isDefault?: boolean }
+export interface AcpHarnessInfo {
+  id: AcpHarnessId;
+  label: string;
+  available: boolean;
+  command: string;
+  args: string[];
+  supportsModelSelect: boolean;
+  supportsSessionResume: boolean;
+  version?: string;
+  models?: AcpModelOption[];
+}
+
+export const ACP_HARNESSES: readonly AcpHarnessConfig[] = [
+  { id: "omp", label: "OMP", command: "omp", args: ["acp"] },
+  { id: "claude", label: "Claude Code", command: "claude-agent-acp" },
+  { id: "codex", label: "Codex", command: "codex-acp" },
+  { id: "opencode", label: "OpenCode", command: "opencode", args: ["acp"] },
+  { id: "gemini", label: "Gemini CLI", command: "gemini", args: ["--acp"] },
+  { id: "cursor", label: "Cursor", command: "cursor-agent", args: ["acp"] },
+];
+
+const PROTOCOL_VERSION = 1;
+const METHOD_NOT_FOUND = -32601;
+const MAX_TIMER_MS = 2 ** 31 - 1;
+// Match the relay's turn/first-token deadlines and quota cooldown. Separate limits keep a
+// silent adapter, an unbounded NDJSON frame or a burst of chats from exhausting the host.
+export const ACP_DEFAULT_LIMITS = {
+  rpcTimeoutMs: 10_000, firstTokenTimeoutMs: 15_000, timeoutMs: 120_000, shutdownGraceMs: 250,
+  idleMs: 5 * 60_000, cooldownMs: 5 * 60_000, catalogTtlMs: 5 * 60_000, failedProbeTtlMs: 60_000,
+  maxSessions: 4, maxQueue: 128, maxCandidates: 16, maxCacheEntries: 512,
+  maxFrameBytes: 4 * 1024 * 1024, maxOutputBytes: 8 * 1024 * 1024, maxSteps: 256, maxModels: 2048,
+};
+type Limits = typeof ACP_DEFAULT_LIMITS;
+
+export interface AcpFallbackCandidate { harness?: AcpHarnessId; model?: string; effort?: string }
+export interface AcpSavedSession { sessionKey: string; cwd: string; harness: AcpHarnessId; sessionId: string }
+export interface AcpRunnerDeps {
+  /** An explicit registry replaces the built-ins. customHarnesses extends or overrides it. */
+  harnesses?: readonly AcpHarnessConfig[];
+  customHarnesses?: readonly AcpHarnessConfig[];
+  spawn?: (command: string, args: string[], options: SpawnOptionsWithoutStdio) => ChildProcessWithoutNullStreams;
+  env?: NodeJS.ProcessEnv;
+  now?: () => number;
+  limits?: Partial<Limits>;
+  sessions?: readonly AcpSavedSession[];
+}
+export interface AcpToolStep { toolCallId: string; title?: string; kind?: string; status?: string }
+export interface AcpStatus {
+  type: "attempt" | "cooldown" | "fallback" | "ready" | "update" | "permission_required" | "done";
+  harness: AcpHarnessId;
+  model?: string;
+  update?: string;
+  reason?: AcpFailureReason;
+  tool?: AcpToolStep;
+}
+export interface AcpSessionRequest {
+  sessionKey: string;
+  sessionId?: string;
+  harness: AcpHarnessId;
+  cwd?: string;
+  system?: string;
+  model?: string;
+  effort?: string;
+  mode?: string;
+  configOptions?: Readonly<Record<string, string | boolean>>;
+  signal?: AbortSignal;
+}
+export interface AcpPromptRequest extends AcpSessionRequest {
+  prompt: string;
+  fallbacks?: readonly AcpFallbackCandidate[];
+  fallbackToRelayModel?: boolean;
+  permissionMode?: "auto" | "ask";
+  timeoutMs?: number;
+  firstTokenTimeoutMs?: number;
+  onDelta?: (text: string) => void;
+  onReasoning?: (text: string) => void;
+  onToolStep?: (step: AcpToolStep) => void;
+  onStatus?: (event: AcpStatus) => void;
+}
+export type AcpFailureReason =
+  | "rate_limit" | "quota" | "timeout" | "first_token_timeout" | "model_unavailable" | "harness_unavailable"
+  | "process_exit" | "auth_required" | "upstream_unavailable" | "protocol_error" | "permission_required"
+  | "cancelled" | "closed" | "queue_full" | "invalid_request" | "resume_failed" | "output_limit" | "rpc_error";
+export interface AcpAttempt extends AcpFallbackCandidate {
+  harness: AcpHarnessId;
+  status: "ok" | "failed" | "skipped";
+  reason?: AcpFailureReason;
+  cooldownUntil?: number;
+}
+export type AcpPromptResult = {
+  text: string;
+  steps: string[];
+  attempted: AcpAttempt[];
+  fellBack: boolean;
+  fallbackReason?: AcpFailureReason;
+  sessionId?: string;
+  usedHarness?: AcpHarnessId;
+  usedModel?: string;
+} & (
+  | { ok: true; sessionId: string; usedHarness: AcpHarnessId; stopReason: string }
+  | { ok: false; reason: AcpFailureReason; error: string; fallbackToModelMode: boolean; permission?: AcpToolStep }
+);
+
+type Json = Record<string, unknown>;
+function object(value: unknown): Json {
+  return value !== null && typeof value === "object" && !Array.isArray(value) ? value as Json : {};
+}
+function string(value: unknown): string | undefined { return typeof value === "string" && value.trim() ? value : undefined; }
+function list(value: unknown): unknown[] { return Array.isArray(value) ? value : []; }
+function timerMs(value: number | undefined, fallback: number): number {
+  return value !== undefined && Number.isSafeInteger(value) && value > 0 && value <= MAX_TIMER_MS ? value : fallback;
+}
+function remember<V>(map: Map<string, V>, key: string, value: V, max: number) {
+  map.delete(key);
+  map.set(key, value);
+  if (map.size > max) map.delete(map.keys().next().value!);
+}
+
+// Never surface raw RPC data, process errors, argv or stderr as failure text.
+class Failure extends Error {
+  readonly reason: AcpFailureReason;
+  readonly code?: number;
+  constructor(reason: AcpFailureReason, code?: number) {
+    super(reason);
+    this.reason = reason;
+    this.code = code;
+  }
+}
+function reasonOf(error: unknown): AcpFailureReason { return error instanceof Failure ? error.reason : "rpc_error"; }
+function rpcFailure(error: Json): Failure {
+  const code = typeof error.code === "number" ? error.code : undefined;
+  const data = object(error.data);
+  const details = [code, error.message, data.code, data.status, data.message, data.type, string(error.data)]
+    .filter((v) => typeof v === "string" || typeof v === "number").join(" ");
+  if (/\b429\b|rate[ _-]?limit|too many requests/i.test(details)) return new Failure("rate_limit", code);
+  if (/quota|resource.exhausted|weekly limit|credit balance|配额|额度/i.test(details)) return new Failure("quota", code);
+  if (/timed?[-_ ]?out|deadline.exceeded|超时/i.test(details)) return new Failure("timeout", code);
+  if (/model.*(?:unavailable|not.found|not.available|unsupported|does not exist)|(?:unknown|invalid|unsupported) model/i.test(details)) return new Failure("model_unavailable", code);
+  if (/\b401\b|auth(?:entication)?[ _-]required|not authenticated|log[ -]?in required/i.test(details)) return new Failure("auth_required", code);
+  if (/\b50[0234]\b|overloaded|service unavailable/i.test(details)) return new Failure("upstream_unavailable", code);
+  return new Failure("rpc_error", code);
+}
+const RETRYABLE = new Set<AcpFailureReason>([
+  "rate_limit", "quota", "timeout", "first_token_timeout", "model_unavailable", "harness_unavailable",
+  "process_exit", "auth_required", "upstream_unavailable",
+]);
+
+function launch(config: AcpHarnessConfig, cwd: string, deps: AcpRunnerDeps) {
+  const env = buildOmpChildEnv(deps.env ?? process.env);
+  let bin = config.command;
+  const args = [...(config.args ?? [])];
+  if (!deps.spawn && !isAbsolute(bin)) {
+    // Avoid the interactive shell resolver: only absolute search directories are trusted.
+    if (!bin || /[\\/\0]/.test(bin)) throw new Failure("harness_unavailable");
+    const dirs = (env.PATH ?? env.Path ?? "").split(delimiter).filter(isAbsolute);
+    const path = process.platform === "win32"
+      ? onPath(bin, { ...env, PATH: dirs.join(delimiter) }, true, windowsBins(env))
+      : [...new Set([...dirs, ...commonBins().filter(isAbsolute)])].map((dir) => join(dir, bin)).find((file) => {
+        try {
+          const stat = statSync(file);
+          return stat.isFile() && (stat.mode & 0o111) !== 0;
+        } catch { return false; }
+      });
+    if (!path) throw new Failure("harness_unavailable");
+    bin = path;
+  }
+  if (process.platform === "win32" && /\.(cmd|bat)$/i.test(bin)) {
+    const js = resolveWindowsCmdJsTarget(bin);
+    if (!js) throw new Failure("harness_unavailable");
+    args.unshift(js);
+    bin = process.execPath;
+  }
+  try {
+    return (deps.spawn ?? spawn)(bin, args, { cwd, env, shell: false, stdio: "pipe", windowsHide: true, detached: process.platform !== "win32" });
+  } catch { throw new Failure("harness_unavailable"); }
+}
+
+interface Pending {
+  id: number;
+  method: string;
+  finish: (error?: Failure, value?: Json) => void;
+}
+
+/** One outstanding client call per lane. Server requests and notifications remain full duplex. */
+class AcpWire {
+  readonly child: ChildProcessWithoutNullStreams;
+  readonly limits: Limits;
+  readonly closed: Promise<void>;
+  onEvent?: (method: string, params: Json, id?: string | number) => void;
+  pending?: Pending;
+  dead = false;
+  private sequence = 0;
+  private readonly decoder = new TextDecoder("utf8", { fatal: true });
+  private fragments: Buffer[] = [];
+  private bytes = 0;
+  private killTimer?: NodeJS.Timeout;
+
+  constructor(child: ChildProcessWithoutNullStreams, limits: Limits) {
+    this.child = child;
+    this.limits = limits;
+    const failed = () => this.stop(new Failure("process_exit"));
+    this.closed = new Promise((done) => child.once("close", () => {
+      failed();
+      clearTimeout(this.killTimer);
+      done();
+    }));
+    child.once("error", () => this.stop(new Failure("harness_unavailable")));
+    child.once("exit", () => {
+      failed();
+      // A grandchild can still hold the stdio pipes after the group leader has exited.
+      if (process.platform !== "win32") this.killGroup();
+    });
+    child.stdin.on("error", failed);
+    child.stderr.on("error", failed).resume();
+    child.stdout.on("error", failed).on("end", failed).on("data", (chunk: Buffer) => {
+      try { this.read(chunk); } catch { this.stop(new Failure("protocol_error")); }
+    });
+  }
+
+  private killGroup() {
+    const { pid } = this.child;
+    if (!pid || pid <= 1 || pid === process.pid) return;
+    if (process.platform === "win32") return killProcessTree(pid, this.child);
+    try { process.kill(-pid, "SIGKILL"); } catch {
+      if (this.child.exitCode === null && this.child.signalCode === null) this.child.kill("SIGKILL");
+    }
+  }
+
+  private stop(error: Failure) {
+    if (this.dead) return;
+    this.dead = true;
+    this.pending?.finish(error);
+    this.fragments = [];
+    this.onEvent = undefined;
+    this.child.stdin.end();
+    this.killTimer = setTimeout(() => {
+      if (this.child.exitCode === null && this.child.signalCode === null) this.killGroup();
+      // An unrelated process can inherit either pipe. Do not wait for its EOF after exit.
+      this.child.stdin.destroy();
+      this.child.stdout.destroy();
+      this.child.stderr.destroy();
+    }, this.limits.shutdownGraceMs);
+  }
+
+  close() {
+    this.stop(new Failure("closed"));
+    return this.closed;
+  }
+
+  private read(chunk: Buffer) {
+    let start = 0;
+    while (!this.dead && start < chunk.length) {
+      const end = chunk.indexOf(10, start);
+      const part = chunk.subarray(start, end < 0 ? chunk.length : end);
+      this.bytes += part.length;
+      if (this.bytes > this.limits.maxFrameBytes) return this.stop(new Failure("output_limit"));
+      if (end < 0) {
+        this.fragments.push(part);
+        return;
+      }
+      const frame = this.fragments.length ? Buffer.concat([...this.fragments, part], this.bytes) : part;
+      this.bytes = 0;
+      this.fragments = [];
+      start = end + 1;
+      const line = this.decoder.decode(frame);
+      if (!line.trim()) continue;
+      const msg = object(JSON.parse(line));
+      if (msg.jsonrpc !== "2.0") throw new Failure("protocol_error");
+      const id = typeof msg.id === "number" || typeof msg.id === "string" ? msg.id : undefined;
+      if (typeof msg.method === "string") {
+        this.onEvent?.(msg.method, object(msg.params), id);
+      } else if (this.pending && id === this.pending.id) {
+        if (msg.error !== undefined) this.pending.finish(rpcFailure(object(msg.error)));
+        else if ((this.pending.method === "session/load" || this.pending.method === "session/resume") &&
+                 (!msg.result || typeof msg.result !== "object" || Array.isArray(msg.result))) {
+          this.pending.finish(new Failure("resume_failed"));
+        } else if (msg.result !== undefined) this.pending.finish(undefined, object(msg.result));
+        else throw new Failure("protocol_error");
+      }
+    }
+  }
+
+  send(packet: Json) {
+    if (this.dead) return;
+    const data = JSON.stringify({ jsonrpc: "2.0", ...packet }) + "\n";
+    if (Buffer.byteLength(data) + this.child.stdin.writableLength > this.limits.maxFrameBytes) {
+      return this.stop(new Failure("output_limit"));
+    }
+    this.child.stdin.write(data);
+  }
+
+  interrupt(reason: AcpFailureReason, sessionId?: string) {
+    if (sessionId && this.pending?.method === "session/prompt") this.send({ method: "session/cancel", params: { sessionId } });
+    this.pending?.finish(new Failure(reason));
+  }
+
+  call(method: string, params: Json, signal: AbortSignal, timeoutMs = this.limits.rpcTimeoutMs): Promise<Json> {
+    if (signal.aborted) return Promise.reject(new Failure("cancelled"));
+    if (this.dead || this.pending) return Promise.reject(new Failure("process_exit"));
+    const id = ++this.sequence;
+    return new Promise((resolve, reject) => {
+      const abort = () => this.interrupt("cancelled", string(params.sessionId));
+      const timer = setTimeout(() => this.interrupt("timeout", string(params.sessionId)), timeoutMs);
+      this.pending = { id, method, finish: (error, value) => {
+        clearTimeout(timer);
+        signal.removeEventListener("abort", abort);
+        this.pending = undefined;
+        if (error) reject(error);
+        else resolve(value ?? {});
+      } };
+      signal.addEventListener("abort", abort, { once: true });
+      this.send({ id, method, params });
+    });
+  }
+}
+
+function modelList(models: Json, config: Json | undefined, limit: number): AcpModelOption[] {
+  const current = string(config?.currentValue) ?? string(models.currentModelId);
+  const result = new Map<string, AcpModelOption>();
+  function add(raw: unknown) {
+    const item = object(raw);
+    const id = string(item.modelId) ?? string(item.value) ?? string(item.id) ?? string(raw);
+    if (!id || result.has(id) || result.size >= limit) return;
+    result.set(id, { id, label: string(item.name) ?? string(item.label) ?? id, isDefault: current === id });
+  }
+  for (const entry of list(config?.options)) {
+    const group = object(entry).options;
+    if (Array.isArray(group)) group.forEach(add);
+    else add(entry);
+  }
+  for (const entry of list(models.availableModels)) add(entry);
+  if (current && !result.has(current)) {
+    if (result.size === limit) result.delete(result.keys().next().value!);
+    add(current);
+  }
+  return [...result.values()];
+}
+
+function toolStep(tool: Json): AcpToolStep {
+  return { toolCallId: string(tool.toolCallId) ?? "", kind: string(tool.kind), title: string(tool.title), status: string(tool.status) };
+}
+
+function withinProject(path: unknown, cwd: string): boolean {
+  if (typeof path !== "string" || !path.trim() || path.includes("\0")) return false;
+  try {
+    // Resolve symlinks before `..`, including in the workspace itself. Unknown paths require consent.
+    const target = realpathSync.native(isAbsolute(path) ? path : `${cwd}${sep}${path}`);
+    const rel = relative(realpathSync.native(cwd), target);
+    return rel !== ".." && !rel.startsWith(`..${sep}`) && !isAbsolute(rel);
+  } catch { return false; }
+}
+
+function safeTool(tool: Json, cwd: string): boolean {
+  if (tool.kind !== "read" && tool.kind !== "search" && tool.kind !== "think") return false;
+  if (!string(tool.toolCallId)) return false;
+  if (tool.locations !== undefined && (!Array.isArray(tool.locations) ||
+      !tool.locations.every((location) => withinProject(object(location).path, cwd)))) return false;
+  const input = tool.rawInput;
+  if (input === undefined || input === null) return true;
+  if (typeof input !== "object" || Array.isArray(input)) return false;
+  return Object.entries(object(input)).every(([key, value]) => {
+    if (["file_path", "filePath", "path"].includes(key)) return withinProject(value, cwd);
+    return ["query", "pattern", "offset", "limit", "line"].includes(key) && (typeof value === "string" || typeof value === "number");
+  });
+}
+
+interface Turn {
+  request: AcpPromptRequest;
+  notify: (event: Pick<AcpStatus, "type" | "tool" | "update">) => void;
+  text: string;
+  bytes: number;
+  steps: string[];
+  unsafeToRetry: boolean;
+  permission?: AcpToolStep;
+  firstToken?: NodeJS.Timeout;
+}
+
+class AcpSession {
+  readonly wire: AcpWire;
+  readonly harness: AcpHarnessId;
+  readonly cwd: string;
+  sessionId?: string;
+  capabilities: Json = {};
+  version?: string;
+  model?: string;
+  private defaultModel?: string;
+  private system?: string;
+  private closing?: Promise<void>;
+  private config: Json[] = [];
+  private models: Json = {};
+  private modes = false;
+  private configRevision = 0;
+  private earlyConfig?: { id: string; options: Json[] };
+  private turn?: Turn;
+
+  constructor(config: AcpHarnessConfig, cwd: string, deps: AcpRunnerDeps, limits: Limits) {
+    this.wire = new AcpWire(launch(config, cwd, deps), limits);
+    this.harness = config.id;
+    this.cwd = cwd;
+    this.wire.onEvent = (method, params, id) => this.event(method, params, id);
+  }
+
+  get canLoad() { return this.capabilities.loadSession === true; }
+  get canResume() { return this.supports("resume"); }
+  get closed() { return !!this.closing || this.wire.dead; }
+  needsSystemChange(system?: string) {
+    return this.supports("systemPrompt") && this.system !== system;
+  }
+  get catalog() { return modelList(this.models, this.option("model"), this.wire.limits.maxModels); }
+  get canSelect() { return !!this.option("model") || !!this.models.availableModels || this.capabilities.modelSelection === true; }
+  supports(name: string) {
+    const value = object(this.capabilities.sessionCapabilities)[name];
+    return value === true || (value !== null && typeof value === "object" && !Array.isArray(value));
+  }
+
+  private option(...names: string[]) {
+    return this.config.find((opt) => names.includes(String(opt.category)) || names.includes(String(opt.id)));
+  }
+  private apply(data: Json, revision: number) {
+    const models = data.models ?? object(data._meta).modelState;
+    if (models) this.models = Array.isArray(models) ? { availableModels: models } : object(models);
+    if (data.modes) this.modes = true;
+    // A config_option_update received during a write supersedes the response to that write.
+    if (revision === this.configRevision && Array.isArray(data.configOptions)) this.config = data.configOptions.map(object);
+  }
+
+  async initialize(signal: AbortSignal) {
+    const init = await this.wire.call("initialize", {
+      protocolVersion: PROTOCOL_VERSION, clientCapabilities: {}, clientInfo: { name: "herdr-pocket", version: "1" },
+    }, signal);
+    if (init.protocolVersion !== PROTOCOL_VERSION) throw new Failure("protocol_error");
+    this.capabilities = object(init.agentCapabilities);
+    this.version = string(object(init.agentInfo).version);
+    this.apply(init, this.configRevision);
+  }
+
+  async open(signal: AbortSignal, sessionId?: string, system?: string) {
+    this.system = this.supports("systemPrompt") ? system : undefined;
+    const systemPrompt = this.system ? { mode: "append", content: [{ type: "text", text: this.system }] } : undefined;
+    const params = { cwd: this.cwd, mcpServers: [], sessionId, systemPrompt };
+    const revision = this.configRevision;
+    let data: Json;
+    if (sessionId !== undefined) {
+      if (!string(sessionId) || (!this.canLoad && !this.canResume)) throw new Failure("resume_failed");
+      try {
+        if (this.canLoad) {
+          data = await this.wire.call("session/load", params, signal).catch((error: unknown) => {
+            if (error instanceof Failure && error.code === METHOD_NOT_FOUND && this.canResume) return this.wire.call("session/resume", params, signal);
+            throw error;
+          });
+        } else data = await this.wire.call("session/resume", params, signal);
+      } catch (error) {
+        if (reasonOf(error) === "rpc_error") throw new Failure("resume_failed");
+        throw error;
+      }
+      if (data.sessionId !== undefined && data.sessionId !== sessionId) throw new Failure("resume_failed");
+      this.sessionId = sessionId;
+    } else {
+      data = await this.wire.call("session/new", params, signal);
+      this.sessionId = string(data.sessionId);
+      if (!this.sessionId) throw new Failure("protocol_error");
+    }
+    this.apply(data, revision);
+    if (this.earlyConfig?.id === this.sessionId) this.config = this.earlyConfig.options;
+    this.earlyConfig = undefined;
+    this.model = string(this.option("model")?.currentValue) ?? string(this.models.currentModelId);
+    this.defaultModel = this.model;
+  }
+
+  close(): Promise<void> {
+    if (this.closing) return this.closing;
+    this.closing = (async () => {
+      if (this.sessionId && this.supports("close") && !this.wire.dead && !this.wire.pending) {
+        await this.wire.call("session/close", { sessionId: this.sessionId }, new AbortController().signal,
+          this.wire.limits.shutdownGraceMs).catch(() => {});
+      }
+      await this.wire.close();
+    })();
+    return this.closing;
+  }
+
+  async configure(request: AcpSessionRequest, signal: AbortSignal) {
+    const sessionId = this.sessionId!;
+    const set = async (configId: string, value: string | boolean) => {
+      const revision = this.configRevision;
+      const result = await this.wire.call("session/set_config_option", {
+        sessionId, configId, value, ...(typeof value === "boolean" ? { type: "boolean" } : {}),
+      }, signal);
+      this.apply(result, revision);
+      if (revision !== this.configRevision || Array.isArray(result.configOptions)) {
+        return string(this.option("model")?.currentValue);
+      }
+    };
+    const model = request.model === "" ? this.defaultModel : string(request.model);
+    if (model && this.model !== model) {
+      const id = string(this.option("model")?.id);
+      const legacy = () => this.wire.call("session/set_model", { sessionId, modelId: model }, signal);
+      let selected: string | undefined;
+      try {
+        if (id) selected = await set(id, model);
+        else await legacy();
+      } catch (err) {
+        if (!(err instanceof Failure) || err.code !== METHOD_NOT_FOUND) throw err;
+        if (id) await legacy();
+        else selected = await set("model", model);
+      }
+      this.model = selected ?? model;
+    }
+    if (request.effort) await set(string(this.option("thought_level", "reasoning_effort", "effort")?.id) ?? "reasoning_effort", request.effort);
+    if (request.mode) {
+      const mode = string(this.option("mode")?.id);
+      if (mode || !this.modes) await set(mode ?? "mode", request.mode);
+      else await this.wire.call("session/set_mode", { sessionId, modeId: request.mode }, signal);
+    }
+    for (const [id, value] of Object.entries(request.configOptions ?? {})) await set(id, value);
+  }
+
+  private event(method: string, params: Json, id?: number | string) {
+    const matches = this.sessionId !== undefined && this.sessionId === params.sessionId;
+    const turn = matches && this.wire.pending?.method === "session/prompt" ? this.turn : undefined;
+    if (id !== undefined) {
+      if (method !== "session/request_permission") {
+        this.wire.send({ id, error: { code: METHOD_NOT_FOUND, message: "Unsupported client method" } });
+        return;
+      }
+      const tool = object(params.toolCall);
+      const option = list(params.options).map(object).find((v) => v.kind === "allow_once");
+      const optionId = turn?.request.permissionMode === "auto" && safeTool(tool, this.cwd) ? string(option?.optionId) : undefined;
+      const outcome = optionId ? { outcome: "selected", optionId } : { outcome: "cancelled" };
+      this.wire.send({ id, result: { outcome } });
+      if (turn && !optionId) {
+        turn.permission = toolStep(tool);
+        turn.notify({ type: "permission_required", tool: turn.permission });
+        this.wire.interrupt("permission_required", this.sessionId);
+      }
+      return;
+    }
+    if (method !== "session/update") return;
+    const update = object(params.update);
+    const kind = string(update.sessionUpdate);
+    if (kind === "config_option_update" && Array.isArray(update.configOptions)) {
+      const options = update.configOptions.map(object);
+      if (matches) {
+        this.configRevision++;
+        this.config = options;
+        this.model = string(this.option("model")?.currentValue) ?? this.model;
+      } else if (!this.sessionId && typeof params.sessionId === "string") {
+        this.earlyConfig = { id: params.sessionId, options };
+      }
+    }
+    // History replay during load, foreign sessions and post-response updates are not new output.
+    if (!turn || !kind) return;
+    if (kind === "agent_message_chunk" || kind === "agent_thought_chunk") {
+      const content = object(update.content);
+      if (content.type !== "text" || typeof content.text !== "string" || !content.text) return;
+      clearTimeout(turn.firstToken);
+      turn.bytes += Buffer.byteLength(content.text);
+      if (turn.bytes > this.wire.limits.maxOutputBytes) return this.wire.interrupt("output_limit", this.sessionId);
+      if (kind === "agent_thought_chunk") turn.request.onReasoning?.(content.text);
+      else {
+        turn.unsafeToRetry = true;
+        turn.text += content.text;
+        turn.request.onDelta?.(content.text);
+      }
+    } else if (kind === "tool_call" || kind === "tool_call_update") {
+      clearTimeout(turn.firstToken);
+      if (!safeTool(update, this.cwd)) turn.unsafeToRetry = true;
+      const step = toolStep(update);
+      if (step.title && turn.steps.length < this.wire.limits.maxSteps) {
+        turn.bytes += Buffer.byteLength(step.title);
+        if (turn.bytes > this.wire.limits.maxOutputBytes) return this.wire.interrupt("output_limit", this.sessionId);
+        turn.steps.push(step.title);
+      }
+      turn.request.onToolStep?.(step);
+    } else turn.notify({ type: "update", update: kind });
+  }
+
+  async prompt(turn: Turn, signal: AbortSignal) {
+    const { request } = turn;
+    this.turn = turn;
+    const { limits } = this.wire;
+    const prompt = request.system && !this.system ? [{ type: "text", text: request.system }] : [];
+    prompt.push({ type: "text", text: request.prompt });
+    turn.firstToken = setTimeout(() => this.wire.interrupt("first_token_timeout", this.sessionId),
+      timerMs(request.firstTokenTimeoutMs, limits.firstTokenTimeoutMs));
+    try {
+      const response = await this.wire.call("session/prompt", { sessionId: this.sessionId, prompt }, signal,
+        timerMs(request.timeoutMs, limits.timeoutMs));
+      const reason = string(response.stopReason);
+      if (!reason) throw new Failure("protocol_error");
+      if (reason === "cancelled") throw new Failure("cancelled");
+      return reason;
+    } finally {
+      clearTimeout(turn.firstToken);
+      this.turn = undefined;
+    }
+  }
+}
+
+interface Slot {
+  session?: AcpSession;
+  controller?: AbortController;
+  key?: string;
+  timer?: NodeJS.Timeout;
+}
+interface Job {
+  key: string;
+  launch: (slot: Slot, evicted?: Slot) => void;
+  cancel: () => void;
+}
+interface ProbeOptions { cwd?: string; refresh?: boolean }
+interface Candidate extends AcpFallbackCandidate { harness: AcpHarnessId }
+function savedKey({ cwd, sessionKey, harness }: Omit<AcpSavedSession, "sessionId">) {
+  return JSON.stringify([cwd, sessionKey, harness]);
+}
+function candidateKey(candidate: Candidate) { return JSON.stringify([candidate.harness, candidate.model ?? ""]); }
+function ordered(request: AcpPromptRequest): Candidate[] {
+  const { harness, model, effort } = request;
+  const result = new Map<string, Candidate>();
+  for (const item of [{ harness, model, effort }, ...(request.fallbacks ?? [])]) {
+    const target = item.harness ?? harness;
+    const candidate = { harness: target, model: item.model ?? (item.effort && target === harness ? model : undefined), effort: item.effort };
+    const key = JSON.stringify([target, candidate.model, candidate.effort]);
+    if (!result.has(key)) result.set(key, candidate);
+  }
+  return [...result.values()];
+}
+
+/** A slot owns at most one live adapter. The logical conversation stays locked across failover. */
+export class AcpAssistantRunner {
+  private readonly deps: AcpRunnerDeps;
+  private readonly limits: Limits;
+  private readonly now: () => number;
+  private readonly adapters = new Map<string, AcpHarnessConfig>();
+  private readonly slots = new Map<string, Slot>();
+  private readonly waiting: Job[] = [];
+  private readonly running = new Set<Promise<void>>();
+  private readonly sessions = new Map<string, AcpSavedSession>();
+  private readonly cooling = new Map<string, { reason: AcpFailureReason; cooldownUntil: number }>();
+  private readonly probes = new Map<string, Promise<AcpHarnessInfo>>();
+  private readonly catalog = new Map<string, { info: AcpHarnessInfo; expires: number }>();
+  private closing?: Promise<void>;
+
+  constructor(deps: AcpRunnerDeps = {}) {
+    this.deps = deps;
+    this.now = deps.now ?? Date.now;
+    this.limits = { ...ACP_DEFAULT_LIMITS, ...deps.limits };
+    for (const [key, value] of Object.entries(this.limits)) {
+      const min = ["maxQueue", "cooldownMs", "catalogTtlMs", "idleMs", "failedProbeTtlMs"].includes(key) ? 0 : 1;
+      if (!Number.isSafeInteger(value) || value < min || value > MAX_TIMER_MS) throw new Failure("invalid_request");
+    }
+    for (const config of [...(deps.harnesses ?? ACP_HARNESSES), ...(deps.customHarnesses ?? [])]) {
+      this.adapters.set(config.id, { ...config, args: [...(config.args ?? [])] });
+    }
+    for (const saved of deps.sessions ?? []) {
+      if (!string(saved.sessionId) || !string(saved.sessionKey) || !isAbsolute(saved.cwd)) throw new Failure("invalid_request");
+      remember(this.sessions, savedKey(saved), { ...saved }, this.limits.maxCacheEntries);
+    }
+  }
+
+  /** Persist the returned mapping in host-owned storage, never the process or its environment. */
+  snapshotSessions(): AcpSavedSession[] { return [...this.sessions.values()].map((entry) => ({ ...entry })); }
+
+  private schedule<T>(key: string, signal: AbortSignal | undefined, work: (slot: Slot, signal: AbortSignal) => Promise<T>, sessionKey?: string): Promise<T> {
+    if (this.closing) return Promise.reject(new Failure("closed"));
+    if (signal?.aborted) return Promise.reject(new Failure("cancelled"));
+    if (this.waiting.length >= this.limits.maxQueue && !this.available(key)) return Promise.reject(new Failure("queue_full"));
+    return new Promise((done, reject) => {
+      const job: Job = {
+        key,
+        cancel: () => {
+          const index = this.waiting.indexOf(job);
+          if (index >= 0) this.waiting.splice(index, 1);
+          signal?.removeEventListener("abort", job.cancel);
+          reject(new Failure(this.closing ? "closed" : "cancelled"));
+        },
+        launch: (slot, evicted) => {
+          signal?.removeEventListener("abort", job.cancel);
+          const controller = new AbortController();
+          slot.controller = controller;
+          slot.key = sessionKey;
+          const combined = signal ? AbortSignal.any([controller.signal, signal]) : controller.signal;
+          const task = Promise.resolve().then(async () => {
+            await evicted?.session?.close();
+            if (combined.aborted) throw new Failure("cancelled");
+            return work(slot, combined);
+          }).then(done, reject).finally(() => {
+            this.running.delete(task);
+            delete slot.controller;
+            delete slot.key;
+            if (this.closing) return;
+            if (!slot.session) this.slots.delete(key);
+            else {
+              // Keep a closing slot reserved until its process has actually been reaped.
+              slot.timer = setTimeout(() => {
+                const session = slot.session!;
+                void session.close().then(() => {
+                  if (this.slots.get(key) === slot && slot.session === session && !slot.controller) this.slots.delete(key);
+                });
+              }, this.limits.idleMs);
+              slot.timer.unref();
+            }
+            this.drain();
+          });
+          this.running.add(task);
+        },
+      };
+      signal?.addEventListener("abort", job.cancel, { once: true });
+      this.waiting.push(job);
+      this.drain();
+    });
+  }
+
+  private available(key: string) {
+    if (this.slots.has(key)) return !this.slots.get(key)?.controller;
+    return this.slots.size < this.limits.maxSessions || [...this.slots.values()].some((slot) => !slot.controller);
+  }
+
+  private drain() {
+    while (!this.closing && this.waiting.length) {
+      // A hot conversation must not block unrelated work queued after it.
+      const index = this.waiting.findIndex((job) => this.available(job.key));
+      if (index < 0) return;
+      const job = this.waiting.splice(index, 1)[0]!;
+      const slot = this.slots.get(job.key) ?? {};
+      let evicted: Slot | undefined;
+      this.slots.delete(job.key);
+      if (this.slots.size >= this.limits.maxSessions) {
+        const [key, idle] = [...this.slots].find(([, entry]) => !entry.controller)!;
+        this.slots.delete(key);
+        clearTimeout(idle.timer);
+        evicted = idle;
+      }
+      clearTimeout(slot.timer);
+      this.slots.set(job.key, slot);
+      job.launch(slot, evicted);
+    }
+  }
+
+  cancel(sessionKey: string): boolean {
+    let found = false;
+    for (const slot of this.slots.values()) {
+      if (slot.key !== sessionKey || !slot.controller) continue;
+      slot.controller.abort();
+      found = true;
+    }
+    return found;
+  }
+
+  close(): Promise<void> {
+    if (this.closing) return this.closing;
+    this.closing = Promise.resolve().then(async () => {
+      for (const job of [...this.waiting]) job.cancel();
+      for (const slot of this.slots.values()) {
+        clearTimeout(slot.timer);
+        slot.controller?.abort();
+      }
+      await Promise.all(this.running);
+      await Promise.all([...this.slots.values()].map((slot) => slot.session?.close()));
+      this.slots.clear();
+      this.catalog.clear();
+      this.cooling.clear();
+    });
+    return this.closing;
+  }
+  dispose() { return this.close(); }
+
+  private async probe(config: AcpHarnessConfig, options: ProbeOptions) {
+    const cwd = resolve(options.cwd ?? process.cwd());
+    const key = JSON.stringify(["probe", cwd, config.id]);
+    const cached = this.catalog.get(key);
+    if (cached && !options.refresh && cached.expires > this.now()) return structuredClone(cached.info);
+    const active = this.probes.get(key);
+    if (active) return structuredClone(await active);
+    const info: AcpHarnessInfo = {
+      id: config.id, label: config.label ?? config.id, command: config.command, args: [...(config.args ?? [])],
+      available: false, supportsModelSelect: false, supportsSessionResume: false,
+    };
+    const probe = this.schedule(key, AbortSignal.timeout(this.limits.rpcTimeoutMs), async (_, signal) => {
+      const session = new AcpSession(config, cwd, this.deps, this.limits);
+      try {
+        await session.initialize(signal);
+        info.available = true;
+        info.version = session.version;
+        info.supportsSessionResume = session.canLoad || session.canResume;
+        if (!session.catalog.length) {
+          // Some adapters only reveal choices in session/new, others require login first.
+          await session.open(signal).catch(() => {});
+          if (session.sessionId && session.supports("delete")) {
+            await session.wire.call("session/delete", { sessionId: session.sessionId }, signal)
+              .then(() => { session.sessionId = undefined; }, () => {});
+          }
+        }
+        info.models = session.catalog;
+        info.supportsModelSelect = session.canSelect;
+        return info;
+      } finally { await session.close(); }
+    }).catch(() => info).then((result) => {
+      const ttl = result.available ? this.limits.catalogTtlMs : this.limits.failedProbeTtlMs;
+      if (!this.closing) remember(this.catalog, key, { info: result, expires: this.now() + ttl }, this.limits.maxCacheEntries);
+      this.probes.delete(key);
+      return result;
+    });
+    this.probes.set(key, probe);
+    return structuredClone(await probe);
+  }
+
+  discoverAcpHarnesses(options: ProbeOptions = {}): Promise<AcpHarnessInfo[]> {
+    return Promise.all([...this.adapters.values()].map((config) => this.probe(config, options)));
+  }
+
+  async listModels(harness: AcpHarnessId, options: ProbeOptions = {}): Promise<AcpModelOption[]> {
+    const config = this.adapters.get(harness);
+    if (!config) return [];
+    return (await this.probe(config, options)).models ?? [];
+  }
+
+  private async attach(slot: Slot, request: AcpSessionRequest, signal: AbortSignal) {
+    const { harness, sessionKey } = request;
+    const cwd = resolve(request.cwd ?? process.cwd());
+    const config = this.adapters.get(harness);
+    if (!config) throw new Failure("harness_unavailable");
+    const key = savedKey({ cwd, sessionKey, harness });
+    const sessionId = request.sessionId ?? this.sessions.get(key)?.sessionId;
+    let session = slot.session;
+    if (session && (session.closed || session.needsSystemChange(request.system) || session.harness !== harness ||
+        (sessionId && sessionId !== session.sessionId))) {
+      await session.close();
+      delete slot.session;
+      session = undefined;
+    }
+    if (signal.aborted) throw new Failure("cancelled");
+    if (!session) {
+      session = new AcpSession(config, cwd, this.deps, this.limits);
+      slot.session = session;
+      await session.initialize(signal);
+      await session.open(signal, sessionId, request.system);
+      if (session.canLoad || session.canResume) {
+        remember(this.sessions, key, { cwd, harness, sessionKey, sessionId: session.sessionId! }, this.limits.maxCacheEntries);
+      }
+    }
+    await session.configure(request, signal);
+    return session;
+  }
+
+  /** Attach on click without generating a turn. The next prompt with the same key reuses the peer. */
+  resumeSession(request: AcpSessionRequest & { sessionId: string }): Promise<AcpSavedSession> {
+    if (!string(request.sessionId) || !string(request.sessionKey)) return Promise.reject(new Failure("invalid_request"));
+    const cwd = resolve(request.cwd ?? process.cwd());
+    return this.schedule(JSON.stringify([cwd, request.sessionKey]), request.signal, async (slot, signal) => {
+      try {
+        const session = await this.attach(slot, request, signal);
+        return { cwd, harness: session.harness, sessionKey: request.sessionKey, sessionId: session.sessionId! };
+      } catch (error) {
+        await slot.session?.close();
+        delete slot.session;
+        throw error;
+      }
+    }, request.sessionKey);
+  }
+
+  async runPromptWithFallback(request: AcpPromptRequest): Promise<AcpPromptResult> {
+    const attempted: AcpAttempt[] = [];
+    let fallbackReason: AcpFailureReason | undefined;
+    const failure = (reason: AcpFailureReason, exhausted = false, turn?: Turn): AcpPromptResult => ({
+      ok: false, reason, error: reason, text: turn?.text ?? "", steps: turn?.steps ?? [], permission: turn?.permission,
+      attempted, fellBack: attempted.length > 1, fallbackReason,
+      fallbackToModelMode: exhausted && request.fallbackToRelayModel === true,
+    });
+    if (!string(request.harness) || !string(request.sessionKey) || typeof request.prompt !== "string" ||
+        (request.sessionId !== undefined && !string(request.sessionId)) ||
+        (request.fallbacks?.length ?? 0) >= this.limits.maxCandidates) return failure("invalid_request");
+    const cwd = resolve(request.cwd ?? process.cwd());
+    try {
+      return await this.schedule(JSON.stringify([cwd, request.sessionKey]), request.signal, async (slot, signal) => {
+        const candidates = ordered(request);
+        for (const candidate of candidates) {
+          if (signal.aborted) return failure("cancelled");
+          const key = candidateKey(candidate);
+          const cooling = this.cooling.get(key);
+          const notify = (event: Omit<AcpStatus, "harness" | "model">) => request.onStatus?.({ ...candidate, ...event });
+          if (cooling && cooling.cooldownUntil > this.now()) {
+            attempted.push({ ...candidate, status: "skipped", ...cooling });
+            fallbackReason ??= cooling.reason;
+            notify({ type: "cooldown", reason: cooling.reason });
+            continue;
+          }
+          this.cooling.delete(key);
+          notify({ type: attempted.length ? "fallback" : "attempt", reason: fallbackReason });
+          const turn: Turn = { request, notify, text: "", bytes: 0, steps: [], unsafeToRetry: false };
+          try {
+            const session = await this.attach(slot, {
+              ...request, ...candidate, cwd, sessionId: candidate.harness === request.harness ? request.sessionId : undefined,
+            }, signal);
+            notify({ type: "ready" });
+            const stopReason = await session.prompt(turn, signal);
+            attempted.push({ ...candidate, status: "ok" });
+            notify({ type: "done" });
+            return {
+              ok: true, text: turn.text, steps: turn.steps, attempted, sessionId: session.sessionId!, stopReason,
+              usedHarness: candidate.harness, usedModel: session.model ?? candidate.model,
+              fellBack: attempted.length > 1, fallbackReason,
+            };
+          } catch (error) {
+            const reason = signal.aborted ? "cancelled" : reasonOf(error);
+            const attempt: AcpAttempt = { ...candidate, status: "failed", reason };
+            attempted.push(attempt);
+            // A settled model refusal leaves the thread usable. Timed-out and cancelled peers
+            // must be reaped before any following turn can consume their untagged updates.
+            if (!slot.session?.sessionId || !["rate_limit", "quota", "model_unavailable"].includes(reason)) {
+              await slot.session?.close();
+              delete slot.session;
+            }
+            if (!RETRYABLE.has(reason) || signal.aborted || turn.unsafeToRetry) return failure(reason, false, turn);
+            const cooldownUntil = this.now() + this.limits.cooldownMs;
+            attempt.cooldownUntil = cooldownUntil;
+            remember(this.cooling, key, { reason, cooldownUntil }, this.limits.maxCacheEntries);
+            fallbackReason ??= reason;
+          }
+        }
+        return failure(attempted.at(-1)?.reason ?? "harness_unavailable", true);
+      }, request.sessionKey);
+    } catch (error) { return failure(reasonOf(error)); }
+  }
+}
+
+// A shared dependency object scopes the standalone discovery cache. Never key it solely by a
+// launcher name: two hosts or test registries may expose different accounts under the same ID.
+const defaultOptions: AcpRunnerDeps = {};
+const registries = new WeakMap<AcpRunnerDeps, AcpAssistantRunner>();
+function discoveryRunner(options: AcpRunnerDeps) {
+  let runner = registries.get(options);
+  if (!runner) {
+    runner = new AcpAssistantRunner(options);
+    registries.set(options, runner);
+  }
+  return runner;
+}
+export function discoverAcpHarnesses(options: AcpRunnerDeps & ProbeOptions = defaultOptions) {
+  return discoveryRunner(options).discoverAcpHarnesses(options);
+}
+export function listModels(harness: AcpHarnessId, options: AcpRunnerDeps & ProbeOptions = defaultOptions) {
+  return discoveryRunner(options).listModels(harness, options);
+}
