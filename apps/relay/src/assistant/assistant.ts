@@ -96,12 +96,19 @@ export function resolveScheduledTaskDueAt(task: WorkspaceTask, tz = timeZone()):
   return null;
 }
 
+export const ASSISTANT_CU_AGENT_KEY = "__assistant__";
+
 const OPENCU_READ_ONLY_TOOLS = new Set([
+  "get_app_state",
+  "list_apps",
+  "get_screen_state",
+  "list_installed_apps",
+  "list_devices",
+  "observe",
   "screenshot",
   "capture",
   "list_windows",
   "get_windows",
-  "list_apps",
   "ui_tree",
   "get_ui_tree",
   "inspect",
@@ -2317,7 +2324,9 @@ export class Assistant {
       }
       case "computer_act": {
         const toolName = typeof input.tool === "string" ? input.tool.trim() : "";
-        if (!toolName) throw new Error("需要提供 OpenCU tool 名称，例如 screenshot / list_windows / click / type / hotkey");
+        if (!toolName) {
+          throw new Error("需要提供 OpenCU tool 名称，例如 list_apps / get_app_state / activate_app / click / type_text / paste / press_key / scroll / run_actions");
+        }
         const id = this.resolveDevice(input.device);
         const isReadOnly = OPENCU_READ_ONLY_TOOLS.has(toolName.toLowerCase());
         if (!isReadOnly && !this.direct(turn)) {
@@ -2348,6 +2357,7 @@ export class Assistant {
             ...(argsObj ? { args: argsObj } : {}),
             ...(typeof input.target === "string" && input.target.trim() ? { target: input.target.trim() } : {}),
             ...(typeof input.session_id === "string" && input.session_id.trim() ? { sessionId: input.session_id.trim() } : {}),
+            agentKey: ASSISTANT_CU_AGENT_KEY,
             actor: "agent",
           },
           45_000,
@@ -2364,12 +2374,23 @@ export class Assistant {
             step: "桌面操控已人工急停",
           };
         }
+        const agentDesktopMeta = r.meta?.["opencu/agentDesktop"];
+        const consentRaw =
+          agentDesktopMeta && typeof agentDesktopMeta === "object"
+            ? (agentDesktopMeta as Record<string, unknown>).consentPending
+            : undefined;
+        const consentNote =
+          consentRaw && typeof consentRaw === "object"
+            ? `consentPending=等待用户在电脑弹窗中点击同意授权应用「${String((consentRaw as Record<string, unknown>).app ?? "目标应用")}」`
+            : "";
         const textParts = (r.content ?? [])
           .map((c) => (typeof c.text === "string" ? c.text : c.mimeType ? `[${c.mimeType}]` : ""))
           .filter(Boolean);
         const body = [
           `sessionId=${r.sessionId} ok=${r.ok} platform=${r.platform} mode=${r.mode} ownership=${r.ownership}`,
+          r.errorCode ? `errorCode=${r.errorCode}` : "",
           r.errorMessage ? `error=${r.errorMessage}` : "",
+          consentNote,
           ...textParts,
         ]
           .filter(Boolean)
@@ -4549,13 +4570,17 @@ const TOOLS: ToolDef[] = [
   {
     name: "computer_act",
     description:
-      "通过 OpenCU 操控已授权开启 OpenCU 的电脑桌面或已连接 Android 设备（如 screenshot、list_windows、ui_tree、click、type、hotkey、scroll、launch_app、open_url）。遇到登录、密码、支付或人工接管立即停下，绝不绕过。",
+      "通过 OpenCU (v0.9.2 MCP) 操控已授权开启 OpenCU 的电脑桌面或已连接 Android 设备。桌面端真实工具：list_apps（查应用）、get_app_state（传 {app, includeScreenshot?}，未启动会自动打开应用并读取控件树/截图）、activate_app（切到前台）、click、drag、type_text、paste、press_key（如 super+l / Return）、scroll、set_value、select_text、perform_secondary_action、run_actions、agent_desktop（{action:'start'|'stop'|'status'}）；打开网页可传 open_url({url, app?}) 或先 get_app_state({app:'Google Chrome'|'Safari'}) 再 press_key+paste。遇到登录、密码、支付、系统权限弹窗或人工接管必须如实告知并停下，绝不绕过。",
     input_schema: {
       type: "object",
       properties: {
         device: { type: "string", description: "目标电脑名或 id；只有一台在线电脑时可省略" },
-        tool: { type: "string", description: "OpenCU 工具名，如 screenshot / list_windows / ui_tree / click / type / hotkey / scroll / launch_app" },
-        args: { type: "object", description: "传给该 OpenCU 工具的参数对象" },
+        tool: {
+          type: "string",
+          description:
+            "OpenCU MCP 工具名：list_apps / get_app_state / activate_app / click / drag / type_text / paste / press_key / scroll / set_value / select_text / perform_secondary_action / run_actions / agent_desktop（也兼容 open_url）",
+        },
+        args: { type: "object", description: "传给该 OpenCU 工具的参数对象，例如 { app: \"Google Chrome\", includeScreenshot: true }" },
         target: { type: "string", description: "可选目标（默认 host，或 Android 设备序列号）" },
         session_id: { type: "string", description: "复用既有 OpenCU 会话 id" },
         confirmed: { type: "boolean", description: "开启“动手前先问”时，用户明确同意后传 true" },

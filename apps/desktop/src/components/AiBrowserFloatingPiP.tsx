@@ -145,7 +145,15 @@ function releaseFloatingAibPipClass(mainEl: Element | null, token: symbol): void
  * strictly WITHOUT `onViewportChange`, and yields cleanly to OS-native browser
  * surfaces without touching `overlayStore`.
  */
-export function AiBrowserFloatingPiP() {
+export interface AiBrowserFloatingPiPProps {
+  /** Optional explicit agent scope keys (e.g. `["__assistant__"]` inside PureAssistantStage). */
+  scopeAgentKeys?: readonly string[];
+  /** When true, only surface portals explicitly matching `scopeAgentKeys`. */
+  strictScopeOnly?: boolean;
+}
+
+export function AiBrowserFloatingPiP(props: AiBrowserFloatingPiPProps = {}) {
+  const { scopeAgentKeys, strictScopeOnly = false } = props;
   const toast = useToast();
   const itemsById = portalStore.use((s) => s.itemsById);
   const openSeqById = portalStore.use((s) => s.openSeqById);
@@ -202,9 +210,15 @@ export function AiBrowserFloatingPiP() {
     return () => document.removeEventListener("visibilitychange", onVis);
   }, []);
 
-  const visibleLeaves = useMemo(() => (activeTab ? tabLeaves(activeTab) : []), [activeTab]);
+  const visibleLeaves = useMemo(
+    () => (scopeAgentKeys ? [] : activeTab ? tabLeaves(activeTab) : []),
+    [activeTab, scopeAgentKeys],
+  );
 
   const activeAgentKeys = useMemo(() => {
+    if (scopeAgentKeys) {
+      return scopeAgentKeys.filter((k) => typeof k === "string" && k.trim().length > 0);
+    }
     const keys: string[] = [];
     if (visibleLeaves.length > 0) {
       for (const leaf of visibleLeaves) {
@@ -221,7 +235,7 @@ export function AiBrowserFloatingPiP() {
       keys.push(activeTab.agentKey);
     }
     return keys;
-  }, [activeTab, visibleLeaves]);
+  }, [activeTab, scopeAgentKeys, visibleLeaves]);
 
   const nativeWebViewActive = useMemo(() => {
     if (!native.browserSupported()) return false;
@@ -263,27 +277,30 @@ export function AiBrowserFloatingPiP() {
     () =>
       selectFloatingAiBrowserItems<PortalItem & Record<string, unknown>>({
         portalItems: portalList as Array<PortalItem & Record<string, unknown>>,
-        activeTab: activeTab
-          ? {
-              id: activeTab.id,
-              kind: activeTab.kind,
-              ...("agentKey" in activeTab && activeTab.agentKey
-                ? { agentKey: activeTab.agentKey }
-                : {}),
-              ...(activeTab.kind === "ai-browser"
-                ? { hostId: activeTab.hostId, spaceId: activeTab.spaceId }
-                : {}),
-              ...(activeTab.kind === "portal"
-                ? {
-                    hostId: activeTab.hostId,
-                    ...(activeTab.activePortalId ? { activePortalId: activeTab.activePortalId } : {}),
-                  }
-                : {}),
-              ...(activeTab.kind === "web" ? { url: activeTab.url } : {}),
-            }
-          : null,
+        activeTab: scopeAgentKeys
+          ? null
+          : activeTab
+            ? {
+                id: activeTab.id,
+                kind: activeTab.kind,
+                ...("agentKey" in activeTab && activeTab.agentKey
+                  ? { agentKey: activeTab.agentKey }
+                  : {}),
+                ...(activeTab.kind === "ai-browser"
+                  ? { hostId: activeTab.hostId, spaceId: activeTab.spaceId }
+                  : {}),
+                ...(activeTab.kind === "portal"
+                  ? {
+                      hostId: activeTab.hostId,
+                      ...(activeTab.activePortalId ? { activePortalId: activeTab.activePortalId } : {}),
+                    }
+                  : {}),
+                ...(activeTab.kind === "web" ? { url: activeTab.url } : {}),
+              }
+            : null,
         visibleLeaves,
         activeAgentKeys,
+        strictScopeOnly,
         dismissedById,
         openSeqById,
         overlaysOpen,
@@ -299,6 +316,8 @@ export function AiBrowserFloatingPiP() {
       openSeqById,
       overlaysOpen,
       portalList,
+      scopeAgentKeys,
+      strictScopeOnly,
       visibleLeaves,
     ],
   );
@@ -327,6 +346,21 @@ export function AiBrowserFloatingPiP() {
     }
     return items[0] ?? null;
   }, [items, selectedId]);
+
+  // Ensure every newly opened AI Browser / OpenCU floating session starts expanded (never stuck collapsed).
+  const lastOpenedPipSigRef = useRef<string>("");
+  useEffect(() => {
+    if (!activeItem) {
+      lastOpenedPipSigRef.current = "";
+      return;
+    }
+    const seq = openSeqById[activeItem.id] ?? 0;
+    const sig = `${activeItem.id}:${seq}`;
+    if (lastOpenedPipSigRef.current !== sig) {
+      lastOpenedPipSigRef.current = sig;
+      setCollapsed(false);
+    }
+  }, [activeItem, openSeqById]);
 
   const activeCursor = activeItem?.computerUse ? activeItem.computerUse.cursor : activeItem?.aiBrowserCursor;
   const activeEffectiveOwnership = activeItem?.computerUse

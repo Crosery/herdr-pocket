@@ -88,6 +88,9 @@ export function isPortraitComputerUseFrame(
   return platform === "android";
 }
 
+/** Dedicated scope key tagging OpenCU sessions initiated by the personal Assistant. */
+export const ASSISTANT_CU_AGENT_KEY = "__assistant__";
+
 export interface SelectFloatingAiBrowserInput<
   T extends Record<string, unknown> = Record<string, unknown>,
 > {
@@ -95,6 +98,8 @@ export interface SelectFloatingAiBrowserInput<
   activeTab?: FloatingAiBrowserTabLike | null;
   visibleLeaves?: ReadonlyArray<FloatingAiBrowserLeafLike>;
   activeAgentKeys?: ReadonlySet<string> | ReadonlyArray<string>;
+  /** When true, ONLY items whose `agentKey` matches `activeAgentKeys` surface (excludes unattributed & other-agent portals). */
+  strictScopeOnly?: boolean;
   dismissedById?: Record<string, number>;
   openSeqById?: Record<string, number>;
   pinnedIds?: ReadonlySet<string>;
@@ -392,6 +397,31 @@ export function selectFloatingAiBrowserItems<
         continue;
       }
     } else if (!isAiActiveOwnership(ownership) && !isPinned) {
+      continue;
+    }
+
+    // Strict dedicated scope (e.g. Assistant stage) ONLY renders portals owned by its own scope keys.
+    if (input.strictScopeOnly) {
+      if (
+        !isPinned &&
+        (activeAgentKeys.size === 0 ||
+          itemAgentKey === undefined ||
+          !matchesFloatingAgentScope(hostId, itemAgentKey, activeAgentKeys))
+      ) {
+        suppressedByScope.push({ id, spaceId: spaceId || cu?.sessionId || "", itemAgentKey });
+        continue;
+      }
+    }
+
+    // Assistant-owned OpenCU portals MUST NEVER leak into unrelated terminal sessions (even on handoff).
+    const isForeignAssistantCu = Boolean(
+      cu &&
+        itemAgentKey === ASSISTANT_CU_AGENT_KEY &&
+        activeAgentKeys.size > 0 &&
+        !activeAgentKeys.has(ASSISTANT_CU_AGENT_KEY),
+    );
+    if (isForeignAssistantCu && !isPinned) {
+      suppressedByScope.push({ id, spaceId: spaceId || cu?.sessionId || "", itemAgentKey });
       continue;
     }
 

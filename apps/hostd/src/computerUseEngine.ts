@@ -80,6 +80,142 @@ const OBSERVATION_TOOLS = new Set([
   "observe",
 ]);
 
+export const OPENCU_DESKTOP_TOOLS = [
+  "list_apps",
+  "get_app_state",
+  "activate_app",
+  "click",
+  "drag",
+  "type_text",
+  "paste",
+  "press_key",
+  "scroll",
+  "set_value",
+  "select_text",
+  "perform_secondary_action",
+  "run_actions",
+  "agent_desktop",
+] as const;
+
+export interface NormalizedOpenCuToolCall {
+  tool: string;
+  args: Record<string, unknown>;
+  /** When set, `act()` first ensures the target app is launched/observed before invoking `tool`. */
+  ensureAppStateFirst?: string;
+}
+
+function pickStringArg(args: Record<string, unknown>, keys: readonly string[]): string | undefined {
+  for (const k of keys) {
+    const v = args[k];
+    if (typeof v === "string" && v.trim()) return v.trim();
+  }
+  return undefined;
+}
+
+/**
+ * Normalizes legacy or LLM-guessed OpenCU tool aliases (such as `launch_app`, `list_windows`,
+ * `screenshot`, `ui_tree`, `type`, `hotkey`, `open_url`) onto the canonical `@z10/opencu` v0.9.2
+ * MCP tool names (`list_apps`, `get_app_state`, `type_text`, `press_key`, `run_actions`, etc.).
+ */
+export function normalizeOpenCuToolInvocation(
+  rawTool: string,
+  rawArgs: Record<string, unknown>,
+  platform: ComputerUsePlatform,
+): NormalizedOpenCuToolCall {
+  const tool = rawTool.trim();
+  const lower = tool.toLowerCase();
+  const args: Record<string, unknown> = { ...rawArgs };
+
+  if (platform === "android") {
+    return { tool, args };
+  }
+
+  const appName = pickStringArg(args, ["app", "name", "application", "appName", "bundle_id", "bundleId"]);
+  const cleanDesktopAppArgs = (extra?: Record<string, unknown>): Record<string, unknown> => {
+    const next: Record<string, unknown> = { ...args };
+    delete next.name;
+    delete next.application;
+    delete next.appName;
+    delete next.bundle_id;
+    delete next.bundleId;
+    if (appName) next.app = appName;
+    if (extra) Object.assign(next, extra);
+    return next;
+  };
+
+  if (lower === "list_windows" || lower === "get_windows") {
+    return { tool: "list_apps", args: {} };
+  }
+  if (lower === "launch_app" || lower === "open_app" || lower === "start_app") {
+    return { tool: "get_app_state", args: cleanDesktopAppArgs() };
+  }
+  if (lower === "ui_tree" || lower === "get_ui_tree" || lower === "inspect") {
+    return { tool: "get_app_state", args: cleanDesktopAppArgs() };
+  }
+  if (lower === "screenshot" || lower === "capture") {
+    return { tool: "get_app_state", args: cleanDesktopAppArgs({ includeScreenshot: true }) };
+  }
+  if (lower === "type") {
+    const text = pickStringArg(args, ["text", "value", "content"]);
+    const next = cleanDesktopAppArgs();
+    delete next.value;
+    delete next.content;
+    if (text !== undefined) next.text = text;
+    return { tool: "type_text", args: next };
+  }
+  if (lower === "hotkey" || lower === "shortcut") {
+    const rawKey = args.key ?? args.hotkey ?? (Array.isArray(args.keys) ? args.keys.join("+") : args.keys);
+    const next = cleanDesktopAppArgs();
+    delete next.hotkey;
+    delete next.keys;
+    if (typeof rawKey === "string" && rawKey.trim()) next.key = rawKey.trim();
+    return { tool: "press_key", args: next };
+  }
+  if (lower === "open_url") {
+    const url = pickStringArg(args, ["url", "href", "uri"]);
+    if (url && /^https?:\/\//i.test(url)) {
+      const targetBrowser = appName || (platform === "macos" ? "Safari" : "Google Chrome");
+      const focusKey = platform === "macos" ? "super+l" : "ctrl+l";
+      return {
+        tool: "run_actions",
+        ensureAppStateFirst: targetBrowser,
+        args: {
+          app: targetBrowser,
+          actions: [
+            { method: "press_key", key: focusKey },
+            { method: "paste", text: url, format: "text" },
+            { method: "press_key", key: "Return" },
+          ],
+        },
+      };
+    }
+  }
+  return { tool, args };
+}
+
+export function formatOpenCuDiagnosticHint(
+  errorCode: string | undefined,
+  errorMessage: string | undefined,
+  platform: ComputerUsePlatform,
+): string | undefined {
+  const combined = `${errorCode ?? ""} ${errorMessage ?? ""}`;
+  if (/unknown tool|tool\b.*\bnot found|工具不存在/i.test(combined)) {
+    return `可用 OpenCU 工具：${OPENCU_DESKTOP_TOOLS.join(", ")}（打开应用请调用 get_app_state 并传 { app: "Google Chrome" }，截图传 includeScreenshot: true）`;
+  }
+  if (/accessibility|辅助功能|ax_permission|permission_denied|not trusted/i.test(combined)) {
+    return platform === "macos"
+      ? "请在 macOS「系统设置 → 隐私与安全性 → 辅助功能 / 屏幕录制」中勾选 Herdr Pocket 与 OpenCU，授权后即可正常操控。"
+      : "当前系统缺少桌面操控或录屏权限，请在系统安全设置中授予权限后重试。";
+  }
+  if (/screen.?record|屏幕录制/i.test(combined)) {
+    return "请在 macOS「系统设置 → 隐私与安全性 → 屏幕录制」中开启授权，然后重启 Herdr Pocket 生效。";
+  }
+  if (/consent|授权窗口|agent.?desktop.*approv/i.test(combined)) {
+    return "macOS 正在等待你在桌面弹窗中点击同意授权该应用加入虚拟桌面（系统安全机制不支持绕过弹窗自动点击同意）。";
+  }
+  return undefined;
+}
+
 export type ComputerUseLogFn = (
   level: LogLevel,
   kind: string,
@@ -1918,11 +2054,11 @@ export class ComputerUseEngine {
   async act(params: RpcMethods["cu.act"]["params"]): Promise<RpcResult<"cu.act">> {
     const t0 = Date.now();
     const actor = params.actor ?? "agent";
-    const tool = params.tool?.trim();
-    if (!tool) {
+    const rawTool = params.tool?.trim();
+    if (!rawTool) {
       throw new Error("cu.act 缺少 tool 参数");
     }
-    const args = params.args && typeof params.args === "object" ? { ...params.args } : {};
+    const rawArgs = params.args && typeof params.args === "object" ? { ...params.args } : {};
 
     const s = this.getOrCreateSession({
       sessionId: params.sessionId,
@@ -1930,6 +2066,10 @@ export class ComputerUseEngine {
       agentKey: params.agentKey,
     });
     s.lastActivityAt = Date.now();
+
+    const normalized = normalizeOpenCuToolInvocation(rawTool, rawArgs, s.platform);
+    const tool = normalized.tool;
+    const args = normalized.args;
 
     // Special virtual tool: agent-initiated handoff
     if (tool === "handoff") {
@@ -2220,6 +2360,14 @@ export class ComputerUseEngine {
         }
 
         const timeoutMs = this.resolveCallTimeoutMs(params.timeoutMs);
+        if (normalized.ensureAppStateFirst) {
+          await this.sendMcpRequest(
+            s,
+            "tools/call",
+            { name: "get_app_state", arguments: { app: normalized.ensureAppStateFirst } },
+            timeoutMs,
+          );
+        }
         const rawRes = (await this.sendMcpRequest(
           s,
           "tools/call",
@@ -2417,6 +2565,18 @@ export class ComputerUseEngine {
 
         this.emitChanged(s);
 
+        const diagHint = effectiveIsError
+          ? formatOpenCuDiagnosticHint(detectedErr.code, detectedErr.message, s.platform)
+          : undefined;
+        const enrichedErrorMessage =
+          effectiveIsError && detectedErr.message
+            ? diagHint && !detectedErr.message.includes(diagHint)
+              ? `${detectedErr.message}\n${diagHint}`
+              : detectedErr.message
+            : effectiveIsError
+              ? diagHint
+              : undefined;
+
         return {
           ok: !effectiveIsError,
           sessionId: s.sessionId,
@@ -2429,7 +2589,7 @@ export class ComputerUseEngine {
           ...(meta ? { meta } : {}),
           ...(effectiveIsError ? { isError: true } : {}),
           ...(detectedErr.code ? { errorCode: detectedErr.code } : {}),
-          ...(detectedErr.message && effectiveIsError ? { errorMessage: detectedErr.message } : {}),
+          ...(enrichedErrorMessage ? { errorMessage: enrichedErrorMessage } : {}),
           ...(screenshotBase64 ? { screenshotBase64 } : {}),
           ...(s.cursor ? { cursor: s.cursor } : {}),
           durationMs: Date.now() - t0,

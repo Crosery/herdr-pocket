@@ -1075,7 +1075,7 @@ export function SessionPortalPiP({
       );
 
     const maybeExcludeAi = (arr: PortalItem[]) =>
-      excludeAiBrowser ? arr.filter((it) => !it.aiBrowserSpaceId) : arr;
+      excludeAiBrowser ? arr.filter((it) => !it.aiBrowserSpaceId && !it.computerUse) : arr;
 
     if (effectiveHostIds.length === 1 && effectiveAgentKeys.length <= 1 && agent) {
       return maybeExcludeAi(

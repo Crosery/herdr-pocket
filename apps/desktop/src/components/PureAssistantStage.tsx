@@ -46,8 +46,10 @@ import {
   updateAssistantSettings,
   type AssistantWebSearchView,
 } from "../lib/assistant";
+import { ASSISTANT_CU_AGENT_KEY } from "../lib/aiBrowserPip";
 import { useClientConfig } from "../lib/config";
 import { pluginStore } from "../lib/extensions";
+import { AiBrowserFloatingPiP } from "./AiBrowserFloatingPiP";
 import { liveStore } from "../lib/store";
 import { importUpstreamItemToBoard, taskBoardStore } from "../lib/taskBoardStore";
 import {
@@ -898,6 +900,7 @@ export const PureAssistantStage = memo(function PureAssistantStage() {
           </div>
         </div>
       </PocketModal>
+      <AiBrowserFloatingPiP scopeAgentKeys={[ASSISTANT_CU_AGENT_KEY]} strictScopeOnly />
     </div>
   );
 });
