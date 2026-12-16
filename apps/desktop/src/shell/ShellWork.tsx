@@ -675,8 +675,13 @@ const TabChip = memo(function TabChip({
                         ? primaryContent.title
                         : primaryContent.url
       }
+      onMouseDown={(e) => {
+        if (e.button !== 0 || isRenaming) return;
+        if ((e.target as HTMLElement | null)?.closest(".v3-tab-x")) return;
+        setActiveTab(tab.id, { trigger: "click" });
+      }}
       onClick={() => {
-        if (!isRenaming) setActiveTab(tab.id);
+        if (!isRenaming) setActiveTab(tab.id, { trigger: "click" });
       }}
       onDoubleClick={(e) => {
         if ((e.target as HTMLElement | null)?.closest(".v3-tab-x")) return;
@@ -1419,6 +1424,7 @@ export const ShellTabs = memo(function ShellTabs({ onNewTerminal, onNewAgent, pa
         className="v3-tab-scroll"
         role="tablist"
         aria-label="标签"
+        data-tauri-drag-region="false"
         onWheel={(e) => {
           if (Math.abs(e.deltaX) > Math.abs(e.deltaY)) {
             e.currentTarget.scrollLeft += e.deltaX;
