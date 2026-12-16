@@ -91,7 +91,7 @@ describe("v0.3.34 UX upgrades: same-space done sync, sidebar/tab surface contras
     assert.match(shellCss, /\.v3-tab:hover\s*\{[^}]*background:\s*color-mix\(/);
     assert.match(shellCss, /\.v3-row:hover\s*\{[^}]*background:\s*color-mix\(/);
     assert.doesNotMatch(shellCss, /\.v3-tab\.active\s*\{[^}]*inset 0 -2px 0 var\(--v3-accent\)/);
-    assert.doesNotMatch(shellCss, /\.v3-row\.selected::before\s*\{/);
+    assert.match(shellCss, /\.v3-row\.selected::before\s*\{[^}]*color-mix\(in srgb,\s*var\(--v3-accent\)\s*26%,\s*transparent\)/);
   });
 
   it("eliminates leftward stage jump with smooth rail glide and scrollbar stability", () => {

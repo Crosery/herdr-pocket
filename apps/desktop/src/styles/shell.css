@@ -736,10 +736,22 @@ button.v3-row {
   transition: none;
 }
 
-/* Restrained tonal selection: quiet soft fill without heavy borders or black accent rails */
+/* Restrained tonal selection: quiet soft fill with a whisper-soft translucent hairline (hover drives emphasis) */
 .v3-row.selected {
   background: color-mix(in srgb, var(--ink) 8.5%, transparent);
   box-shadow: none;
+}
+
+.v3-row.selected::before {
+  content: "";
+  position: absolute;
+  left: 3px;
+  top: 9px;
+  bottom: 9px;
+  width: 2.5px;
+  border-radius: 2px;
+  background: color-mix(in srgb, var(--v3-accent) 26%, transparent);
+  pointer-events: none;
 }
 
 .v3-row.selected:hover {
