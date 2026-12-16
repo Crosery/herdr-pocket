@@ -76,7 +76,7 @@ export function normalizeTsMs(ts: number | undefined, fallback: number): number 
 }
 
 /** Work backwards in event order. A newer completion always seals earlier tool activity. */
-function tailCut(events: readonly TailEvent[], key: string, now: number): "exit" | "open" | undefined {
+function tailCut(events: readonly TailEvent[], key: string, now: number, upperNow = now): "exit" | "open" | undefined {
   // Delayed cleanup may finish after an explicit exit. Only new human input can supersede it.
   const lastInput = events.findLast(e => e.kind === "user_message" && !e.synthetic && (!e.session || e.session === key));
   if (lastInput?.text?.trim() === "/exit") return "exit";
@@ -90,7 +90,7 @@ function tailCut(events: readonly TailEvent[], key: string, now: number): "exit"
     if (!interrupted && (e.kind === "turn_end" || (e.kind === "assistant_message" && !e.partial))) return;
     if (!interrupted && !["user_message", "tool_call", "tool_result", "thinking", "reasoning"].includes(e.kind)) continue;
     const ts = normalizeTsMs(e.ts, NaN);
-    return ts <= now && now - ts <= CRASH_WINDOW_MS ? "open" : undefined;
+    return ts <= upperNow && now - ts <= CRASH_WINDOW_MS ? "open" : undefined;
   }
 }
 
@@ -120,7 +120,8 @@ export async function adoptCrashCuts(
       try {
         const tail = await deps.readSessionTailEvents(key, TAIL_EVENTS);
         if (signal.aborted) return;
-        const result = tailCut(tail, key, now);
+        const evalNow = Math.max(now, deps.now ? deps.now() : Date.now());
+        const result = tailCut(tail, key, now, evalNow);
         if (result === "exit") exited.add(key);
         if (result === "open") found.add(key);
       } catch { /* Unavailable transcripts are not evidence of interruption. */ }
