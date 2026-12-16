@@ -23,17 +23,17 @@ const SUITES = [
   {
     id: "ai-browser-real-world",
     title: "AI 浏览器真实整站/异步信息流/交互基准（无头 Chromium）",
-    file: "tests/benchmarks/ai-browser-real-world.bench.test.ts",
+    file: "tests/e2e/ai-browser-real-world.bench.test.ts",
   },
   {
     id: "opencu-workflow",
     title: "OpenCU 多步桌面操控与急停/权限容错基准",
-    file: "tests/benchmarks/opencu-workflow.bench.test.ts",
+    file: "tests/e2e/opencu-workflow.bench.test.ts",
   },
   {
     id: "assistant-deep-and-human",
     title: "私人助理长链路深度执行 + 自办/派活 + 说人话去 AI 味基准",
-    file: "tests/benchmarks/assistant-deep-execution-and-human-likeness.bench.test.ts",
+    file: "tests/e2e/assistant-deep-execution-and-human-likeness.bench.test.ts",
   },
 ];
 

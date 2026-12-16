@@ -200,7 +200,6 @@ const MUTATING = new Set([
   "agent.peerMessage",
   "agent.operatorMessage",
   "terminal.send",
-  "agent.send",
   "session.wake",
   "terminal.keys",
   "terminal.put",
@@ -2569,7 +2568,7 @@ export class Host {
       const result = await handler((f.params ?? {}) as never, f.from);
       reply({ type: "rpc_result", id: f.id, result });
       const ms = Date.now() - t0;
-      if (MUTATING.has(f.method)) {
+      if (MUTATING.has(f.method) || MUTATING.has(method)) {
         const inp = f.method === "portal.input" ? (f.params as { input?: { type?: string; action?: string } } | undefined)?.input : undefined;
         const quietPortalTick = inp?.type === "ack" || inp?.type === "wheel" || (inp?.type === "pointer" && (inp.action === "move" || inp.action === "drag"));
         if (!quietPortalTick) {

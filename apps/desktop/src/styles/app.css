@@ -10976,7 +10976,7 @@ html[data-app-focused="false"] .v3-dot-drawer-stage,
   flex: none;
   border-radius: 12px;
   border: 1px solid var(--divider);
-  background: #ffffff;
+  background: rgb(255, 255, 255);
   display: grid;
   place-items: center;
   overflow: hidden;

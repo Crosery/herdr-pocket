@@ -24,9 +24,9 @@
 
 ## 三、基准套件清单（持续追加）
 
-- `tests/benchmarks/ai-browser-real-world.bench.test.ts`：真实无头 Chromium + `AiBrowserEngine` 端到端基准（桌面式多窗口整站 6 窗口全遍历、异步骨架社交信息流等待与无限滚动、多步筛选与表单提交）。
-- `tests/benchmarks/opencu-workflow.bench.test.ts`：`ComputerUseEngine` 多步桌面操控、工具别名规范化、TCC 权限中文诊断与 64 并发急停隔离。
-- `tests/benchmarks/assistant-deep-execution-and-human-likeness.bench.test.ts`：真实 `Assistant` 引擎 22 步整站深度探索不中断、动态轮次扩张（12 → 36）、3 次同参死循环熔断、16 场景自办 vs 派活路由、CharacterEval + EQ-Bench 拟人自然度正反黄金样本验收。
+- `tests/e2e/ai-browser-real-world.bench.test.ts`：真实无头 Chromium + `AiBrowserEngine` 端到端基准（桌面式多窗口整站 6 窗口全遍历、异步骨架社交信息流等待与无限滚动、多步筛选与表单提交）。
+- `tests/e2e/opencu-workflow.bench.test.ts`：`ComputerUseEngine` 多步桌面操控、工具别名规范化、TCC 权限中文诊断与 64 并发急停隔离。
+- `tests/e2e/assistant-deep-execution-and-human-likeness.bench.test.ts`：真实 `Assistant` 引擎 22 步整站深度探索不中断、动态轮次扩张（12 → 36）、3 次同参死循环熔断、16 场景自办 vs 派活路由、CharacterEval + EQ-Bench 拟人自然度正反黄金样本验收。
 
 ## 四、运行与持续迭代方式
 
