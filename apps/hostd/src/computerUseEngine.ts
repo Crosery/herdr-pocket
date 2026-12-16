@@ -1173,7 +1173,7 @@ export class ComputerUseEngine {
   }
 
   private makeSessionKey(agentKey: string | undefined, target: string): string {
-    return `${agentKey?.trim() || "cli"}|${target}`;
+    return JSON.stringify([agentKey?.trim() || null, target]);
   }
 
   private normalizeTarget(rawTarget?: string): { target: string; platform: ComputerUsePlatform; androidSerial?: string } {
@@ -1269,6 +1269,8 @@ export class ComputerUseEngine {
     return {
       enabled: Boolean(opts?.enabled),
       installed: install.installed,
+      desktopReady: install.desktopReady,
+      androidReady: install.androidReady,
       platform: caps.platform,
       arch: caps.arch,
       supported: caps.supported,
@@ -1290,9 +1292,16 @@ export class ComputerUseEngine {
     target?: string;
     agentKey?: string;
   }): CuSession {
-    if (params.sessionId) {
-      const byId = this.sessionsById.get(params.sessionId);
-      if (byId) return byId;
+    const requestedId = params.sessionId?.trim();
+    const byId = requestedId && this.sessionsById.get(requestedId);
+    if (byId) {
+      // Session-only callers may resume, but explicit scope must match the original binding.
+      const owner = params.agentKey?.trim();
+      if ((owner && owner !== byId.agentKey) ||
+          (params.target?.trim() && this.normalizeTarget(params.target).target !== byId.target)) {
+        throw Object.assign(new Error("该会话属于其他操作者或设备，请检查当前目标。"), { code: "forbidden" });
+      }
+      return byId;
     }
 
     const norm = this.normalizeTarget(params.target);
@@ -1300,7 +1309,7 @@ export class ComputerUseEngine {
     const existing = this.sessions.get(key);
     if (existing) return existing;
 
-    const sessionId = params.sessionId?.trim() || `cu-${randomBytes(4).toString("hex")}`;
+    const sessionId = requestedId || `cu-${randomBytes(4).toString("hex")}`;
     const now = Date.now();
     const defaultMode: ComputerUseMode = norm.platform === "macos" ? "background" : "foreground";
 

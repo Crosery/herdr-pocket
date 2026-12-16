@@ -2059,6 +2059,8 @@ export function parseOpenCuDoctorJson(stdout: string): Record<string, unknown> |
   return null;
 }
 
+const OPENCU_PERMISSION_GUIDE = "请在「设置 › 插件中心 › OpenCU」点击「一键 Setup 并打开系统授权」，勾选缺少的权限后重新检查。";
+
 export async function runComputerUseDoctor(opts?: {
   target?: string;
   enabled?: boolean;
@@ -2218,7 +2220,17 @@ export async function runComputerUseDoctor(opts?: {
         const ownPermsOk = parsed.ownPermissions === undefined ? true : parsed.ownPermissions === true;
         const screenLocked = parsed.screenLocked === true;
         const topErr = typeof parsed.error === "string" && parsed.error.trim() ? parsed.error.trim() : undefined;
-        const allOk = doc.code === 0 && axOk && srOk && ownPermsOk && !screenLocked && !topErr;
+        const permissionsOk = doc.code === 0 && axOk && srOk && ownPermsOk && !topErr;
+        // A locked screen needs the person to unlock it, not another permission prompt.
+        if (screenLocked) {
+          checks.push({
+            id: "macos_screen_lock",
+            label: "屏幕锁定",
+            status: "warn",
+            detail: "电脑已锁屏，桌面操控暂时不可用。",
+            fix: "请先在电脑上解锁，再重新检查。",
+          });
+        }
         const issues: string[] = [];
         if (topErr) issues.push(topErr);
         if (!axOk) issues.push("缺少辅助功能权限 (accessibility=false)");
@@ -2228,26 +2240,24 @@ export async function runComputerUseDoctor(opts?: {
         checks.push({
           id: "macos_permissions",
           label: "macOS 辅助功能与录屏权限",
-          status: allOk ? "ok" : "warn",
-          detail: allOk
-            ? "OpenCU 引擎自检通过（辅助功能、屏幕录制与独立权限均已就绪，屏幕未锁）"
-            : issues.join("；") || outText.slice(0, 220),
-          ...(allOk ? {} : { fix: `运行 ${join(install.installPath, "bin", "opencu")} setup 完成授权` }),
+          status: permissionsOk ? "ok" : "warn",
+          detail: permissionsOk
+            ? "辅助功能、屏幕录制与独立权限均已就绪。"
+            : issues.join("。") || outText.slice(0, 220),
+          ...(permissionsOk ? {} : { fix: OPENCU_PERMISSION_GUIDE }),
         });
       } else {
         const permDenied =
           /\b(?:denied|not granted|missing)\b/i.test(outText) ||
           /"accessibility"\s*:\s*false/i.test(outText) ||
           /"screenRecording"\s*:\s*false/i.test(outText);
+        const confirmed = doc.code === 0 && !permDenied && Boolean(doc.stdout.trim());
         checks.push({
           id: "macos_permissions",
           label: "macOS 辅助功能与录屏权限",
-          status: doc.code === 0 && !permDenied ? "ok" : "warn",
-          detail:
-            doc.code === 0 && !permDenied
-              ? "OpenCU 引擎自检通过（辅助功能与录屏权限已就绪）"
-              : outText.slice(0, 220) || "需要在「系统设置 › 隐私与安全性」中为 OpenCU.app 授予辅助功能与录屏权限",
-          ...(doc.code === 0 && !permDenied ? {} : { fix: `运行 ${join(install.installPath, "bin", "opencu")} setup 完成授权` }),
+          status: confirmed ? "ok" : "warn",
+          detail: confirmed ? "辅助功能与录屏权限已就绪。" : outText.slice(0, 220) || "未能获取权限检查结果。",
+          ...(confirmed ? {} : { fix: permDenied ? OPENCU_PERMISSION_GUIDE : "请在「设置 › 插件中心 › OpenCU」重新检查权限。" }),
         });
       }
     }

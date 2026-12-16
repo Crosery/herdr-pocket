@@ -103,6 +103,37 @@ export function resolveScheduledTaskDueAt(task: WorkspaceTask, tz = timeZone()):
 
 export const ASSISTANT_CU_AGENT_KEY = "__assistant__";
 
+const OPENCU_STOP_HINT = "你已急停桌面操控，原会话不能恢复。请先关闭已停止的窗口，等你明确授权后才能开启新会话。禁止自动重试。";
+const OPENCU_INSTALL_HINT = "桌面引擎未就绪，请先在「设置 › 插件中心 › OpenCU」安装。";
+
+function computerUseRecovery(r: RpcResult<"cu.act">): { out: string; step: string } | undefined {
+  if (r.ownership === "stoppedByPerson" || r.errorCode === "STOPPED_BY_PERSON" || r.errorCode === "USER_STOPPED") {
+    return { out: OPENCU_STOP_HINT, step: "桌面操控已急停" };
+  }
+  if (r.errorCode === "SCREEN_LOCKED") {
+    return { out: "屏幕已锁定，请在电脑上解锁后再继续。", step: "等待解锁" };
+  }
+  if (r.ownership === "agentHandoff" || r.errorCode === "USER_TAKEN_OVER" || (r.ownership === "user" && !r.ok)) {
+    return {
+      out: "桌面操控已暂停。请你在电脑上处理后点「交还 AI」，再用 get_app_state 重新查看界面。",
+      step: "等待人工交还桌面",
+    };
+  }
+  if (r.ok && !r.isError) return;
+  if (r.platform === "android") return;
+  if (r.errorCode === "NOT_INSTALLED") return { out: OPENCU_INSTALL_HINT, step: "需要安装桌面引擎" };
+  const reason = `${r.errorCode ?? ""} ${r.errorMessage ?? ""}`;
+  if (/unknown[ _]tool|tool\b.*\bnot found|工具不存在/i.test(reason)) {
+    return { out: "当前引擎不支持这个工具。用 list_apps 查应用，或用 get_app_state 传入 app 查看窗口。", step: "工具不可用" };
+  }
+  if (/permission_denied|accessibility|ax_permission|screen.?record|辅助功能|屏幕录制/i.test(reason)) {
+    return {
+      out: "桌面操控缺少权限。请你在「设置 › 插件中心 › OpenCU」点击「一键 Setup 并打开系统授权」，按提示授权后重新检查。",
+      step: "等待你授权桌面操控",
+    };
+  }
+}
+
 const OPENCU_READ_ONLY_TOOLS = new Set([
   "get_app_state",
   "list_apps",
@@ -2668,13 +2699,18 @@ export class Assistant {
             step: "检查了电脑 OpenCU 状态",
           };
         }
-        const devs = await this.ask(id, "cu.devices", {} as Record<string, never>, 15_000);
+        const devices = status.devices ?? [];
+        const host = devices.find(device => device.kind === "host");
+        const devs = host
+          ? { host, android: devices.filter(device => device.kind === "android") }
+          : await this.ask(id, "cu.devices", {} as Record<string, never>, 15_000);
         const desktopReady = status.desktopReady ?? status.installed;
+        const stopped = status.sessions?.some(session => session.target === "host" &&
+          session.ownership === "stoppedByPerson" && session.agentKey === ASSISTANT_CU_AGENT_KEY);
         const lines = [
           `电脑：${this.deviceName(id)} | platform=${status.platform} | desktopReady=${desktopReady ? "yes" : "no"} | installed=${status.installed ? "yes" : "no"}${status.version ? ` v${status.version}` : ""}`,
-          ...(!desktopReady
-            ? ["警告：该电脑尚未安装或缺少 OpenCU 桌面引擎二进制（opencu-engine），暂时无法操控桌面应用，请先在「设置 › 插件中心」安装。"]
-            : []),
+          ...(stopped ? [OPENCU_STOP_HINT] : []),
+          ...(!desktopReady ? [OPENCU_INSTALL_HINT] : []),
           `桌面目标：${devs.host.id} (${devs.host.label}, online=${desktopReady && devs.host.online ? "yes" : "no"}, supported=${devs.host.supported ? "yes" : "no"})`,
           ...(devs.android.length
             ? devs.android.map((a) => `Android 设备：${a.id} (${a.label}, online=${a.online ? "yes" : "no"}, supported=${a.supported ? "yes" : "no"})`)
@@ -2688,7 +2724,12 @@ export class Assistant {
           throw new Error("需要提供 OpenCU tool 名称，例如 list_apps / get_app_state / activate_app / click / type_text / paste / press_key / scroll / run_actions");
         }
         const id = this.resolveDevice(input.device);
-        const isReadOnly = OPENCU_READ_ONLY_TOOLS.has(toolName.toLowerCase());
+        const argsObj =
+          input.args && typeof input.args === "object" && !Array.isArray(input.args)
+            ? (input.args as Record<string, unknown>)
+            : undefined;
+        const isReadOnly = OPENCU_READ_ONLY_TOOLS.has(toolName.toLowerCase()) ||
+          (toolName === "agent_desktop" && argsObj?.action === "status");
         if (!isReadOnly && !this.direct(turn)) {
           const opKey = `cu:${id}:${toolName}:${typeof input.target === "string" ? input.target : "host"}`;
           const proposedAt = this.pendingPluginConfirms.get(opKey);
@@ -2705,10 +2746,6 @@ export class Assistant {
             };
           }
         }
-        const argsObj =
-          input.args && typeof input.args === "object" && !Array.isArray(input.args)
-            ? (input.args as Record<string, unknown>)
-            : undefined;
         const r = await this.ask(
           id,
           "cu.act",
@@ -2722,18 +2759,8 @@ export class Assistant {
           },
           45_000,
         );
-        if (r.ownership === "agentHandoff") {
-          return {
-            out: `OpenCU 会话 ${r.sessionId} 已暂停并请求人工接管（${r.errorMessage || "遇到需要确认或敏感验证的界面"}）。请让用户在桌面端完成后再继续。`,
-            step: "等待人工接管桌面",
-          };
-        }
-        if (r.ownership === "stoppedByPerson") {
-          return {
-            out: `OpenCU 会话 ${r.sessionId} 已被用户人工急停，已停止后续操控。`,
-            step: "桌面操控已人工急停",
-          };
-        }
+        const recovery = computerUseRecovery(r);
+        if (recovery) return recovery;
         const agentDesktopMeta = r.meta?.["opencu/agentDesktop"];
         const consentRaw =
           agentDesktopMeta && typeof agentDesktopMeta === "object"
@@ -5016,7 +5043,7 @@ const TOOLS: ToolDef[] = [
   {
     name: "computer_act",
     description:
-      "通过 OpenCU (v0.9.2 MCP) 操控已授权开启 OpenCU 的电脑桌面或已连接 Android 设备。桌面端真实工具：list_apps（查应用）、get_app_state（传 {app, includeScreenshot?}，未启动会自动打开应用并读取控件树/截图）、activate_app（切到前台）、click、drag、type_text、paste、press_key（如 super+l / Return）、scroll、set_value、select_text、perform_secondary_action、run_actions、agent_desktop（{action:'start'|'stop'|'status'}）；打开网页可传 open_url({url, app?}) 或先 get_app_state({app:'Google Chrome'|'Safari'}) 再 press_key+paste。遇到登录、密码、支付、系统权限弹窗或人工接管必须如实告知并停下，绝不绕过。",
+      "操控已授权的电脑或手机。先用 list_apps 查应用，再用 get_app_state({app, includeScreenshot?}) 查看控件，应用未启动时会打开。切到前台用 activate_app，组合按键用 press_key，批量操作用 run_actions。急停、接管、登录、支付或授权时必须停下并告知用户，不得绕过。",
     input_schema: {
       type: "object",
       properties: {
@@ -5026,8 +5053,8 @@ const TOOLS: ToolDef[] = [
           description:
             "OpenCU MCP 工具名：list_apps / get_app_state / activate_app / click / drag / type_text / paste / press_key / scroll / set_value / select_text / perform_secondary_action / run_actions / agent_desktop（也兼容 open_url）",
         },
-        args: { type: "object", description: "传给该 OpenCU 工具的参数对象，例如 { app: \"Google Chrome\", includeScreenshot: true }" },
-        target: { type: "string", description: "可选目标（默认 host，或 Android 设备序列号）" },
+        args: { type: "object", description: "工具参数。读取应用时传 app，需要图片才加 includeScreenshot: true。查询独立桌面传 { action: \"status\" }" },
+        target: { type: "string", description: "目标为 host 或 computer_devices 返回的 android:<序列号>" },
         session_id: { type: "string", description: "复用既有 OpenCU 会话 id" },
         confirmed: { type: "boolean", description: "开启“动手前先问”时，用户明确同意后传 true" },
       },
