@@ -431,6 +431,7 @@ export function promisesLookWithoutTools(text: string): boolean {
   return /(?:我先?|现在|这就|马上|我去|我来|帮你)(?:去|先|把|给)?[^。！？\n]{0,20}(?:看看|看下|看一眼|读一遍|读一下|查一下|查查|翻一下|翻翻)/.test(s);
 }
 const WAKE_ROUNDS = 4;
+const DEFAULT_BLOCKED_DELAY_MS = 4000;
 const WAKE_CONCURRENCY = 2;
 const TOUCH_WINDOW_MS = 10 * 60_000;
 const HARNESS_NAMES: Record<string, string> = { "claude-code": "Claude Code", claude: "Claude Code", codex: "Codex", omp: "omp", opencode: "OpenCode", gemini: "Gemini" };
@@ -2025,6 +2026,8 @@ export class Assistant {
             launcher: launcher.id,
             folder,
             text: carries ? task : undefined,
+            // Keep the choice on the action card through confirmation. It is local to the relay.
+            ...(name === "create_agent" && carries && input.watch !== false ? { args: { watch: true } } : {}),
             space: space?.id,
             spaceName: space ? undefined : spaceName,
             tabName,
@@ -2806,8 +2809,8 @@ export class Assistant {
   }
 
   private addReminder(r: Reminder): void {
-    this.reminders.push(r);
     this.store.putReminder(r.id, r);
+    this.reminders.push(r);
     this.host.toViewers({ type: "assistant_reset" });
     this.event({ kind: "reminder", msg: `set: ${clip(r.text, 120)}${r.agent ? ` (watching ${this.handleByKey(r.agent)} until ${r.until})` : ""}${r.dueAt ? ` at ${fmtTime(r.dueAt)}` : ""}` });
   }
@@ -2951,6 +2954,24 @@ export class Assistant {
               ? `开好了，但任务没交给它：${r.taskNote ?? "原因不明"}。它现在空着，没在做这件事`
               : "开好了，任务随启动一起交给它了";
         if (r?.agent) this.touched.set(r.agent, this.now());
+        if (act.text && act.args?.watch === true && r?.task !== "failed") {
+          if (!r?.agent?.startsWith(`${act.device}/`)) {
+            result += "。电脑没有返回可跟踪的任务标识，未开启提醒";
+          } else {
+            try {
+              this.addReminder({
+                id: newId("r"), agent: r.agent, until: "finished", createdAt: this.now(),
+                text: `汇报后台任务的进展：${clip(noEmoji(oneLine(act.text)), 60)}`,
+              });
+              // A short task may publish its only result before the RPC returns.
+              if (this.seen.has(r.agent)) this.watchFirstResult(this.agentByKey(r.agent));
+              result += "。已开启提醒，完成或需要你确认时会主动告诉你";
+            } catch {
+              // Dispatch succeeded. Never suggest repeating it because a subscription failed.
+              result += "。提醒未能保存，请稍后单独设置提醒，不要重复派发任务";
+            }
+          }
+        }
       }
     } catch (e) {
       state = "failed";
@@ -2986,19 +3007,41 @@ export class Assistant {
         if (a.status === "working" || prev === "blocked") this.reasons.delete(a.key);
         if (a.status === "working") this.workingSince.set(a.key, first || prev === undefined ? (a.statusSince ?? t) : t);
       }
-      if (first || prev === undefined || prev === a.status) continue;
-      if (a.restoredQuiet) continue;
+      if (prev === a.status || a.restoredQuiet) continue;
+      if (first || prev === undefined) {
+        this.watchFirstResult(a);
+        continue;
+      }
       if (a.status === "blocked") {
-        this.later(this.opts.blockedDelayMs ?? 4000, () => this.onBlocked(a.key));
+        this.later(this.opts.blockedDelayMs ?? DEFAULT_BLOCKED_DELAY_MS, () => this.onBlocked(a.key));
       } else if (prev === "working" && (a.status === "done" || a.status === "idle")) {
-        const ranMs = Math.max(0, t - (this.workingSince.get(a.key) ?? t));
-        if (!this.worthLooking(a, t, ranMs)) continue;
-        const stop: Stop = { key: a.key, at: t, ranMs, desk: a.status === "idle" };
-        this.stops.push(stop);
-        this.later(this.opts.doneDelayMs ?? 10_000, () => this.onStopped(stop));
+        this.scheduleStopped(a, t);
       }
     }
     this.boardChanged();
+  }
+
+  // A first idle frame may just be startup. Only explicit results for watched tasks count.
+  private watchFirstResult(a?: Agent): void {
+    if (!a || a.restoredQuiet || a.isShell || !this.touched.has(a.key)) return;
+    if (a.status !== "done" && a.status !== "blocked") return;
+    const reminder = this.watchers(a.key, "finished")[0];
+    if (!reminder) return;
+    if (a.status === "blocked") {
+      this.later(this.opts.blockedDelayMs ?? DEFAULT_BLOCKED_DELAY_MS, async () => {
+        if (this.reminders.includes(reminder)) await this.onBlocked(a.key);
+      });
+    } else if (!this.stops.some(stop => stop.key === a.key)) {
+      this.scheduleStopped(a, this.now());
+    }
+  }
+
+  private scheduleStopped(a: Agent, t: number): void {
+    const ranMs = Math.max(0, t - (this.workingSince.get(a.key) ?? t));
+    if (!this.worthLooking(a, t, ranMs)) return;
+    const stop: Stop = { key: a.key, at: t, ranMs, desk: a.status === "idle" };
+    this.stops.push(stop);
+    this.later(this.opts.doneDelayMs ?? 10_000, () => this.onStopped(stop));
   }
 
   /** The thresholds of 4.6 that are known the moment a turn ends. */
@@ -4540,6 +4583,7 @@ const TOOLS: ToolDef[] = [
         launcher: { type: "string", description: "list_launchers 返回的程序 id，也可以写听到的程序名（Claude Code、克劳德、扣德克斯、基米、卓德、扣得巴迪……）" },
         folder: { type: "string", description: "工作文件夹，如 ~/work_file/xxx" },
         task: { type: "string", description: "开好后发给它的第一条任务，照“传话”那段整理，不是原样搬我的话" },
+        watch: { type: "boolean", description: "成功派发任务后默认提醒我完成结果或需要确认的事项。只有我明确不要提醒时才传 false" },
         space: { type: "string", description: "开在哪个已有的空间里（空间名或 id），会在那个空间新开一个标签。不填就新建一个空间" },
         space_name: { type: "string", description: "新建空间时给它起的名字" },
         tab_name: { type: "string", description: "新标签的名字" },
