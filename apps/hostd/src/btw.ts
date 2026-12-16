@@ -6,6 +6,7 @@ import { homedir, tmpdir } from "node:os";
 import { delimiter, dirname, join, posix as posixPath, resolve } from "node:path";
 import type { Agent, ConvEvent } from "@herdr-pocket/protocol";
 import { findPrograms } from "./create.ts";
+import { ensureCodexProjectTrust } from "./codexTrust.ts";
 import type { UnifloAdapter, UnifloSession } from "./uniflo.ts";
 
 // ---------------------------------------------------------------------------
@@ -1582,7 +1583,9 @@ async function runCodexFork(ctx: {
   }
   const args = buildCodexForkArgs({ sessionId: ctx.sessionId });
   const env: NodeJS.ProcessEnv = { ...ctx.env, CMUX_CODEX_HOOKS_DISABLED: "1" };
-  const cwd = ctx.cwd && isExistingDir(ctx.cwd) ? ctx.cwd : tmpdir();
+  const project = ctx.cwd && isExistingDir(ctx.cwd) ? ctx.cwd : undefined;
+  if (project && !ctx.signal?.aborted) await ensureCodexProjectTrust(project, { codexHome: env.CODEX_HOME });
+  const cwd = project ?? tmpdir();
   const run = await invokeRunner(
     ctx.runner,
     {
@@ -2412,6 +2415,8 @@ export async function askAgentBtw(
         });
       } else if (nativeHarness === "codex") {
         if (!codexBin) throw new AdapterError("unavailable", "codex binary not found");
+        // An injected home belongs to the fork. Never prepare the host's settings for it.
+        const codexHome = opts.env?.CODEX_HOME ?? (opts.homeDir && join(home, ".codex"));
         nativeResult = await runCodexFork({
           binPath: codexBin,
           sessionId,
@@ -2421,7 +2426,7 @@ export async function askAgentBtw(
           maxChars,
           timeoutMs,
           signal: opts.signal,
-          env,
+          env: codexHome ? { ...env, CODEX_HOME: codexHome } : env,
           runner,
           fallbackModel: agent.model,
         });

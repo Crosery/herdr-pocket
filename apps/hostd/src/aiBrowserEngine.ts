@@ -203,7 +203,9 @@ type SnapshotOptions = Pick<BrowserActParams, "scope" | "root" | "detail" | "dif
 type ScrollOptions = SnapshotOptions & { snapshotAfter?: boolean };
 const DEFAULT_SNAPSHOT_CHARS = 16_000;
 const MAX_SNAPSHOT_CHARS = 120_000; // Same ceiling as page.text().
-const SCROLL_SETTLE_MS = 180; // Allow compositor scrolling and virtualized rows to reach the DOM.
+// Two render opportunities at a throttled 1 Hz plus one for scheduling slack.
+// This only bounds a suspended page. A live page completes on its own frames.
+const SCROLL_FRAME_BUDGET_MS = 3_000;
 
 interface SnapshotEvalResult {
   url: string;
@@ -341,7 +343,7 @@ function makeEngineError(code: string, message: string): Error & { code: string 
 /** In-page helper source (selectors, snapshot, select). Exported for tests. */
 export function buildPageHelperBootstrap(): string {
   return `(function(){
-    if (window.__hpCdpHelper && window.__hpCdpHelper.__v === 6 && window.__hpCdpHelper.__rev === 8 && window.__hpCdpHelper.readable) return window.__hpCdpHelper;
+    if (window.__hpCdpHelper && window.__hpCdpHelper.__v === 6 && window.__hpCdpHelper.__rev === 9 && window.__hpCdpHelper.readable) return window.__hpCdpHelper;
     var st = { refs: new Map(), next: 1 };
 
     function getTopRect(el) {
@@ -1216,20 +1218,24 @@ export function buildPageHelperBootstrap(): string {
     function beginScroll(x, y) {
       var chain = [];
       var el = document.elementFromPoint && document.elementFromPoint(x, y);
+      var start = { chain: chain, x: window.scrollX || 0, y: window.scrollY || 0, hit: el, clientX: x, clientY: y };
       while (el) {
         if (el !== document.scrollingElement && (el.scrollHeight > el.clientHeight || el.scrollWidth > el.clientWidth)) {
           chain.push({ el: el, y: el.scrollTop, x: el.scrollLeft });
         }
         el = el.parentElement || (el.getRootNode && el.getRootNode().host);
       }
-      st.scroll = { chain: chain, x: window.scrollX || 0, y: window.scrollY || 0 };
-      return st.scroll.y;
+      if (st.scroll && st.scroll.detach) st.scroll.detach();
+      if (chain.length && window.addEventListener) {
+        var observed = function() { start.received = true; };
+        window.addEventListener('wheel', observed, { passive: true, capture: true, once: true });
+        start.detach = function() { window.removeEventListener('wheel', observed, true); };
+      }
+      st.scroll = start;
+      return start.y;
     }
 
-    function finishScroll() {
-      var start = st.scroll;
-      st.scroll = null;
-      if (!start) return null;
+    function scrollMotion(start) {
       for (var item of start.chain) {
         if (!item.el.isConnected) continue;
         var y = item.el.scrollTop;
@@ -1241,9 +1247,54 @@ export function buildPageHelperBootstrap(): string {
       return { beforeY: start.y, afterY: after, moved: after !== start.y || (window.scrollX || 0) !== start.x };
     }
 
+    function recoverNestedScroll(start, dx, dy) {
+      // A surface resize can swallow an acknowledged wheel. Only recover an unchanged,
+      // still-hit native scroller. An observed wheel (including preventDefault) belongs
+      // to the page. Absolute offsets avoid compounding a partially delivered delta.
+      if (start.received || !start.detach || document.elementFromPoint(start.clientX, start.clientY) !== start.hit ||
+          /^(IFRAME|OBJECT|EMBED)$/.test(start.hit.tagName)) return;
+      for (var item of start.chain) {
+        if (!item.el.isConnected || !item.el.contains(start.hit)) continue;
+        var css = window.getComputedStyle(item.el);
+        var x = dx && item.el.scrollWidth > item.el.clientWidth && /^(auto|scroll|overlay)$/.test(css.overflowX);
+        var y = dy && item.el.scrollHeight > item.el.clientHeight && /^(auto|scroll|overlay)$/.test(css.overflowY);
+        if (!x && !y) continue;
+        item.el.scrollTo({ left: item.x + (x ? dx : 0), top: item.y + (y ? dy : 0), behavior: 'instant' });
+        return item.el.scrollTop !== item.y || item.el.scrollLeft !== item.x;
+      }
+    }
+
+    function finishScroll(dx, dy) {
+      var start = st.scroll;
+      st.scroll = null;
+      if (!start) return null;
+      if (!window.requestAnimationFrame || (!dx && !dy)) {
+        if (start.detach) start.detach();
+        return scrollMotion(start);
+      }
+      // Input ACK may precede the wheel event. Let the compositor apply the wheel and
+      // the page update its rows before reading the original chain. Never replay input.
+      return new Promise(function(resolve) {
+        function finish() {
+          if (start.detach) start.detach();
+          window.clearTimeout(timer);
+          window.cancelAnimationFrame(frame);
+          resolve(scrollMotion(start));
+        }
+        var timer = window.setTimeout(finish, ${SCROLL_FRAME_BUDGET_MS});
+        var frame = window.requestAnimationFrame(function() {
+          frame = window.requestAnimationFrame(function() {
+            if (!scrollMotion(start).moved && recoverNestedScroll(start, dx, dy)) {
+              frame = window.requestAnimationFrame(finish);
+            } else finish();
+          });
+        });
+      });
+    }
+
     window.__hpCdpHelper = {
       __v: 6,
-      __rev: 8,
+      __rev: 9,
       beginScroll: beginScroll,
       finishScroll: finishScroll,
       readable: true,
@@ -4267,7 +4318,7 @@ export class AiBrowserEngine {
       };
 
       if (op === "scroll") {
-        const dx = Number(params.deltaX ?? 0) || 0;
+        const dx = Number.isFinite(Number(params.deltaX)) ? Number(params.deltaX) : 0;
         // An explicit deltaY of 0 is a horizontal wheel, not "use the default".
         const dyRaw = Number(params.deltaY);
         const dy = params.deltaY === undefined || !Number.isFinite(dyRaw) ? 480 : dx === 0 && dyRaw === 0 ? 480 : dyRaw;
@@ -4277,14 +4328,16 @@ export class AiBrowserEngine {
         const beforeY = await curSess.evalJson<number>(`(${buildPageHelperBootstrap()}).beginScroll(${cx},${cy})`).catch(() => 0);
         recordCursor(cx, cy, curSess.viewportW, curSess.viewportH, params.label || (dy >= 0 ? "向下滚动页面" : "向上滚动页面"));
         let value: { beforeY: number; afterY: number; moved: boolean };
+        let sent = false;
         try {
           await curSess.wheelAt(cx, cy, dx, dy);
-          await delay(SCROLL_SETTLE_MS);
+          sent = true;
         } finally {
-          value = await curSess.evalJson<typeof value>("window.__hpCdpHelper?.finishScroll()").catch(() => null)
+          value = await curSess.evalJson<typeof value>(`window.__hpCdpHelper?.finishScroll(${sent ? `${dx},${dy}` : ""})`).catch(() => null)
             ?? { beforeY, afterY: beforeY, moved: false };
         }
-        void curSess.captureOnce(true).catch(() => {});
+        // A forced surface capture can stall the next wheel even with no viewer.
+        if (curSess.hasActiveWatchers?.()) void curSess.captureOnce(true).catch(() => {});
         const motion = { cursor: sp.cursor, value: { beforeY: value.beforeY, afterY: value.afterY, moved: value.moved } };
         if (params.snapshotAfter === true) {
           try {

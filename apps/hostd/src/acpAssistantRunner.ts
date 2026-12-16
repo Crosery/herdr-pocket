@@ -1,8 +1,10 @@
 import { spawn, type ChildProcessWithoutNullStreams, type SpawnOptionsWithoutStdio } from "node:child_process";
+import { randomUUID } from "node:crypto";
 import { delimiter, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { realpathSync, statSync } from "node:fs";
 import { buildOmpChildEnv, killProcessTree, resolveWindowsCmdJsTarget } from "./btw.ts";
 import { commonBins } from "./create.ts";
+import { ensureCodexProjectTrust } from "./codexTrust.ts";
 import { onPath, windowsBins } from "./platform.ts";
 
 // ACP v1 over local stdio. Only the host registers launchers, never a prompt or a viewer.
@@ -37,6 +39,7 @@ export const ACP_HARNESSES: readonly AcpHarnessConfig[] = [
 
 const PROTOCOL_VERSION = 1;
 const METHOD_NOT_FOUND = -32601;
+const TURN_META = "herdr-pocket/turn";
 const MAX_TIMER_MS = 2 ** 31 - 1;
 // Match the relay's turn/first-token deadlines and quota cooldown. Separate limits keep a
 // silent adapter, an unbounded NDJSON frame or a burst of chats from exhausting the host.
@@ -161,7 +164,7 @@ const RETRYABLE = new Set<AcpFailureReason>([
   "process_exit", "auth_required", "upstream_unavailable",
 ]);
 
-function launch(config: AcpHarnessConfig, cwd: string, deps: AcpRunnerDeps) {
+async function launch(config: AcpHarnessConfig, cwd: string, deps: AcpRunnerDeps, limits: Limits, signal: AbortSignal, probe = false) {
   const env = buildOmpChildEnv(deps.env ?? process.env);
   let bin = config.command;
   const args = [...(config.args ?? [])];
@@ -186,8 +189,16 @@ function launch(config: AcpHarnessConfig, cwd: string, deps: AcpRunnerDeps) {
     args.unshift(js);
     bin = process.execPath;
   }
+  // Catalog probes do not authorize a project. Only prepare a real, selected session.
+  if (signal.aborted) throw new Failure("cancelled");
+  if (!probe && config.id === "codex") {
+    const home = env.CODEX_HOME || (env.HOME && join(env.HOME, ".codex"));
+    await ensureCodexProjectTrust(cwd, { codexHome: home });
+    if (signal.aborted) throw new Failure("cancelled");
+  }
   try {
-    return (deps.spawn ?? spawn)(bin, args, { cwd, env, shell: false, stdio: "pipe", windowsHide: true, detached: process.platform !== "win32" });
+    const child = (deps.spawn ?? spawn)(bin, args, { cwd, env, shell: false, stdio: "pipe", windowsHide: true, detached: process.platform !== "win32" });
+    return new AcpWire(child, limits);
   } catch { throw new Failure("harness_unavailable"); }
 }
 
@@ -206,6 +217,7 @@ class AcpWire {
   pending?: Pending;
   dead = false;
   private sequence = 0;
+  private lastReplyWasPrompt = false;
   private readonly decoder = new TextDecoder("utf8", { fatal: true });
   private fragments: Buffer[] = [];
   private bytes = 0;
@@ -286,6 +298,7 @@ class AcpWire {
       if (typeof msg.method === "string") {
         this.onEvent?.(msg.method, object(msg.params), id);
       } else if (this.pending && id === this.pending.id) {
+        this.lastReplyWasPrompt = this.pending.method === "session/prompt";
         if (msg.error !== undefined) this.pending.finish(rpcFailure(object(msg.error)));
         else if ((this.pending.method === "session/load" || this.pending.method === "session/resume") &&
                  (!msg.result || typeof msg.result !== "object" || Array.isArray(msg.result))) {
@@ -308,6 +321,18 @@ class AcpWire {
   interrupt(reason: AcpFailureReason, sessionId?: string) {
     if (sessionId && this.pending?.method === "session/prompt") this.send({ method: "session/cancel", params: { sessionId } });
     this.pending?.finish(new Failure(reason));
+  }
+
+  async fence(sessionId: string, signal: AbortSignal) {
+    // A configuration round trip already drains the previous prompt's stdout. Otherwise
+    // wait for an ordered reply before accepting untagged updates, even across split frames.
+    if (!this.lastReplyWasPrompt) return;
+    try {
+      await this.call("_herdr/turn_fence", { sessionId }, signal);
+    } catch (error) {
+      // A JSON-RPC method-not-found reply is an equally good stream boundary.
+      if (!(error instanceof Failure && error.code === METHOD_NOT_FOUND)) throw error;
+    }
   }
 
   call(method: string, params: Json, signal: AbortSignal, timeoutMs = this.limits.rpcTimeoutMs): Promise<Json> {
@@ -381,6 +406,7 @@ function safeTool(tool: Json, cwd: string): boolean {
 }
 
 interface Turn {
+  id: string;
   request: AcpPromptRequest;
   notify: (event: Pick<AcpStatus, "type" | "tool" | "update">) => void;
   text: string;
@@ -409,8 +435,8 @@ class AcpSession {
   private earlyConfig?: { id: string; options: Json[] };
   private turn?: Turn;
 
-  constructor(config: AcpHarnessConfig, cwd: string, deps: AcpRunnerDeps, limits: Limits) {
-    this.wire = new AcpWire(launch(config, cwd, deps), limits);
+  constructor(config: AcpHarnessConfig, cwd: string, wire: AcpWire) {
+    this.wire = wire;
     this.harness = config.id;
     this.cwd = cwd;
     this.wire.onEvent = (method, params, id) => this.event(method, params, id);
@@ -533,7 +559,9 @@ class AcpSession {
 
   private event(method: string, params: Json, id?: number | string) {
     const matches = this.sessionId !== undefined && this.sessionId === params.sessionId;
-    const turn = matches && this.wire.pending?.method === "session/prompt" ? this.turn : undefined;
+    const tag = object(params._meta)[TURN_META];
+    const current = tag === undefined || tag === this.turn?.id;
+    const turn = matches && current && this.wire.pending?.method === "session/prompt" ? this.turn : undefined;
     if (id !== undefined) {
       if (method !== "session/request_permission") {
         this.wire.send({ id, error: { code: METHOD_NOT_FOUND, message: "Unsupported client method" } });
@@ -551,7 +579,7 @@ class AcpSession {
       }
       return;
     }
-    if (method !== "session/update") return;
+    if (method !== "session/update" || !current) return;
     const update = object(params.update);
     const kind = string(update.sessionUpdate);
     if (kind === "config_option_update" && Array.isArray(update.configOptions)) {
@@ -593,6 +621,7 @@ class AcpSession {
 
   async prompt(turn: Turn, signal: AbortSignal) {
     const { request } = turn;
+    await this.wire.fence(this.sessionId!, signal);
     this.turn = turn;
     const { limits } = this.wire;
     const prompt = request.system && !this.system ? [{ type: "text", text: request.system }] : [];
@@ -600,7 +629,7 @@ class AcpSession {
     turn.firstToken = setTimeout(() => this.wire.interrupt("first_token_timeout", this.sessionId),
       timerMs(request.firstTokenTimeoutMs, limits.firstTokenTimeoutMs));
     try {
-      const response = await this.wire.call("session/prompt", { sessionId: this.sessionId, prompt }, signal,
+      const response = await this.wire.call("session/prompt", { sessionId: this.sessionId, prompt, _meta: { [TURN_META]: turn.id } }, signal,
         timerMs(request.timeoutMs, limits.timeoutMs));
       const reason = string(response.stopReason);
       if (!reason) throw new Failure("protocol_error");
@@ -793,7 +822,7 @@ export class AcpAssistantRunner {
       available: false, supportsModelSelect: false, supportsSessionResume: false,
     };
     const probe = this.schedule(key, AbortSignal.timeout(this.limits.rpcTimeoutMs), async (_, signal) => {
-      const session = new AcpSession(config, cwd, this.deps, this.limits);
+      const session = new AcpSession(config, cwd, await launch(config, cwd, this.deps, this.limits, signal, true));
       try {
         await session.initialize(signal);
         info.available = true;
@@ -847,7 +876,7 @@ export class AcpAssistantRunner {
     }
     if (signal.aborted) throw new Failure("cancelled");
     if (!session) {
-      session = new AcpSession(config, cwd, this.deps, this.limits);
+      session = new AcpSession(config, cwd, await launch(config, cwd, this.deps, this.limits, signal));
       slot.session = session;
       await session.initialize(signal);
       await session.open(signal, sessionId, request.system);
@@ -903,7 +932,7 @@ export class AcpAssistantRunner {
           }
           this.cooling.delete(key);
           notify({ type: attempted.length ? "fallback" : "attempt", reason: fallbackReason });
-          const turn: Turn = { request, notify, text: "", bytes: 0, steps: [], unsafeToRetry: false };
+          const turn: Turn = { id: randomUUID(), request, notify, text: "", bytes: 0, steps: [], unsafeToRetry: false };
           try {
             const session = await this.attach(slot, {
               ...request, ...candidate, cwd, sessionId: candidate.harness === request.harness ? request.sessionId : undefined,
