@@ -558,8 +558,12 @@ const SidebarAgentRow = memo(function SidebarAgentRow({
       );
     });
   };
+  const agentDormant = Boolean((agent as Agent & { dormant?: boolean }).dormant);
   const joinClass = showTopology && joinRole !== "single" ? ` ${joinRole}` : "";
   const splitPeerClass = showTopology && splitPeerHover ? " is-split-peer-hover" : "";
+  const effectiveTooltip = agentDormant
+    ? `${tooltipText ? `${tooltipText} · ` : ""}已休眠（点击自动唤醒，对话记录可直接查看）`
+    : tooltipText;
   return (
     <div className="v3-agent-swarm-group">
     <div
@@ -567,8 +571,11 @@ const SidebarAgentRow = memo(function SidebarAgentRow({
       tabIndex={0}
       draggable
       data-tauri-drag-region="false"
-      className={`v3-row v3-agent${hasSubLine && !collapsed ? " has-sub" : ""}${hasActivityRow && !collapsed ? " has-activity" : ""}${isFocusedAgent ? " selected" : isInSplit ? " in-split" : ""}${joinClass}${splitPeerClass}${group === "offline" ? " dim" : ""}`}
-      title={tooltipText}
+      data-agent-key={agent.key}
+      data-dormant={agentDormant ? "true" : "false"}
+      className={`v3-row v3-agent${agentDormant ? " is-dormant" : ""}${hasSubLine && !collapsed ? " has-sub" : ""}${hasActivityRow && !collapsed ? " has-activity" : ""}${isFocusedAgent ? " selected" : isInSplit ? " in-split" : ""}${joinClass}${splitPeerClass}${group === "offline" ? " dim" : ""}`}
+      title={effectiveTooltip}
+
       onMouseEnter={() => {
         if (showTopology && placement?.isSplit && placement.tabId) onHoverSplit(placement.tabId);
         if (online && !agent.isShell && agent.sessionKey) {

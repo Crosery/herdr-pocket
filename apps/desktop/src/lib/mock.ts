@@ -336,6 +336,7 @@ const DEMO_AGENTS: Agent[] = [
     isShell: false,
     sessionKey: "omp:demo-5",
     updatedAt: now,
+    ...({ dormant: true, dormantReason: "reboot" } as Record<string, unknown>),
   },
   {
     key: "dev-mac/hc:t6",
@@ -3363,6 +3364,27 @@ export const mockApi = {
     }
     if (method === "restore.dismiss") {
       return { ok: true as const, dismissed: 1 };
+    }
+    if ((method as string) === "session.wake") {
+      const targetKey = typeof params?.agent === "string" ? params.agent : "";
+      const target = DEMO_AGENTS.find((a) => a.key === targetKey);
+      if (!target) {
+        return { ok: false, status: "noop", agentKey: targetKey, error: "agent_not_found" };
+      }
+      const mutable = target as Agent & { dormant?: boolean; dormantReason?: string };
+      const wasDormant = Boolean(mutable.dormant);
+      if (wasDormant) {
+        delete mutable.dormant;
+        delete mutable.dormantReason;
+        target.updatedAt = Date.now();
+        mockApi.connect();
+      }
+      return {
+        ok: true,
+        status: wasDormant ? "resumed" : "live",
+        agentKey: target.key,
+        ...(target.sessionKey ? { sessionKey: target.sessionKey } : {}),
+      };
     }
     if (method === "subagent.send") {
       const target =

@@ -10951,15 +10951,17 @@ html[data-app-focused="false"] .v3-dot-drawer-stage,
 .v3-dot-drawer-head { justify-content: space-between; }
 .v3-dot-drawer-head h2 { flex: 1; margin: 0; font-size: calc(15px * var(--ts, 1)); }
 .v3-dot-drawer .v3-asst-inline-page {
+  box-sizing: border-box;
   flex: 1 1 auto;
   min-height: 0;
   height: auto;
-  padding: 8px 14px 20px;
+  padding: 8px 16px 20px;
   gap: 12px;
   overscroll-behavior: contain;
   overflow-wrap: anywhere;
 }
-.v3-dot-drawer .v3-asst-inline-page > * { flex-shrink: 0; min-width: 0; }
+.v3-dot-drawer .v3-asst-inline-page > * { flex-shrink: 0; min-width: 0; max-width: 100%; box-sizing: border-box; }
+.v3-dot-drawer .pk-card { min-width: 0; max-width: 100%; box-sizing: border-box; }
 .v3-dot-drawer .v3-asst-inline-page :is(.row, .v3-asst-inline-head) { flex-wrap: wrap; }
 .v3-dot-drawer .v3-asst-inline-page .pk-btn { flex-shrink: 0; }
 .v3-dot-drawer .segmented.assistant-tabs {

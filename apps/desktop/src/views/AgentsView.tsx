@@ -1591,8 +1591,40 @@ export const AgentDetailPanel = memo(function AgentDetailPanel({
     [filterByClearBoundary, resetSessionViewState],
   );
 
+  // Dormant sessions preserve their full history natively and auto-wake seamlessly when opened or messaged.
+  const isDormantAgent = Boolean((agent as Agent & { dormant?: boolean }).dormant);
+  const [wakingDormant, setWakingDormant] = useState(false);
+  const wakeSentForRef = useRef<string | null>(null);
+  useEffect(() => {
+    if (!isDormantAgent) {
+      wakeSentForRef.current = null;
+      setWakingDormant(false);
+      return;
+    }
+    if (!visible || activeSub || !hostOnline) return;
+    if (wakeSentForRef.current === agent.key) return;
+    wakeSentForRef.current = agent.key;
+    setWakingDormant(true);
+    let alive = true;
+    void (rpcCall as (to: string, method: string, params: Record<string, unknown>, timeoutMs?: number) => Promise<unknown>)(
+      agent.deviceId,
+      "session.wake",
+      { agent: agent.key, reason: "activate" },
+      30_000,
+    )
+      .catch(() => {
+        if (alive) wakeSentForRef.current = null;
+      })
+      .finally(() => {
+        if (alive) setWakingDormant(false);
+      });
+    return () => {
+      alive = false;
+    };
+  }, [activeSub, agent.deviceId, agent.key, hostOnline, isDormantAgent, visible]);
+
   // What runs in the terminal: when it changes, the chat shows the new program's conversation only.
-  const exitedToShell = Boolean((agent as Agent & { exitedToShell?: boolean }).exitedToShell);
+  const exitedToShell = !isDormantAgent && Boolean((agent as Agent & { exitedToShell?: boolean }).exitedToShell);
   const rawProgram = agentProgram(agent);
   const program = exitedToShell ? "shell" : rawProgram;
   useEffect(() => {
@@ -5714,6 +5746,15 @@ export const AgentDetailPanel = memo(function AgentDetailPanel({
             </div>
           ) : null}
 
+          {!activeSub && isDormantAgent && wakingDormant ? (
+            <div className="chat-compact-sep" role="status" aria-live="polite" data-testid="agent-dormant-waking">
+              <span className="chat-compact-pill">
+                <span className="act-spin" aria-hidden />
+                <span>正在后台唤醒会话，历史记录可直接浏览与发送…</span>
+              </span>
+            </div>
+          ) : null}
+
           {!activeSub && sessionClearedNotice && !sessionEnded ? (
             <div className="chat-compact-sep" role="status" aria-live="polite">
               <span className="chat-compact-pill">
@@ -5722,6 +5763,7 @@ export const AgentDetailPanel = memo(function AgentDetailPanel({
               </span>
             </div>
           ) : null}
+
 
           {!activeSub && ((sessionEnded && !liveBusyAgent) || (exitedToShell && !agent.sessionKey)) && !showEmptyState ? (
             <div className="t3-blocked-bar" role="status" aria-live="polite" style={{ marginBottom: 10 }}>

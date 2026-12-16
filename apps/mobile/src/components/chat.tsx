@@ -2529,7 +2529,9 @@ function SessionChatView({
 }) {
   const p = usePalette();
   const qc = useQueryClient();
-  const exitedToShell = Boolean((agent as Agent & { exitedToShell?: boolean }).exitedToShell);
+  const isDormantAgent = Boolean((agent as Agent & { dormant?: boolean }).dormant);
+  const wakeSentForRef = useRef<string | null>(null);
+  const exitedToShell = !isDormantAgent && Boolean((agent as Agent & { exitedToShell?: boolean }).exitedToShell);
   const sessionClearedAt = agent.sessionClearedAt;
   const program = (exitedToShell ? "shell" : agentProgram(agent)) ?? undefined;
   const initialSessionTrack = createInitialMobileSessionState({
@@ -2572,6 +2574,23 @@ function SessionChatView({
   const [waitingForSession, setWaitingForSession] = useState(() => !sub && !agent.sessionKey);
   const linkOnline = useLive((s) => s.link === "online");
   const hostOnline = useLive((s) => s.devices[agent.deviceId]?.online !== false);
+  useEffect(() => {
+    if (!isDormantAgent) {
+      wakeSentForRef.current = null;
+      return;
+    }
+    if (!active || sub || !linkOnline || !hostOnline) return;
+    if (wakeSentForRef.current === agent.key) return;
+    wakeSentForRef.current = agent.key;
+    void (call as (to: string, method: string, params: Record<string, unknown>) => Promise<unknown>)(
+      agent.deviceId,
+      "session.wake",
+      { agent: agent.key, reason: "activate" },
+    ).catch(() => {
+      wakeSentForRef.current = null;
+    });
+  }, [active, agent.deviceId, agent.key, hostOnline, isDormantAgent, linkOnline, sub]);
+
   const [hydratedSwr, setHydratedSwr] = useState<{ fromSwr: boolean; count: number }>(() => ({
     fromSwr: Boolean(initialSwrEntry && initialSwrEntry.events.length > 0),
     count: initialSwrEntry?.events.length ?? 0,

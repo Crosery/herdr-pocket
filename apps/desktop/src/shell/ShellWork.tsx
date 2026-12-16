@@ -20,14 +20,6 @@ import {
   getDeletedHubSpaceKeys,
   selectBrowserHandoffKey,
 } from "../components/BrowserSpacesHub";
-import {
-  countTrackedLostFromKey,
-  hasAutoResumingHostFromKey,
-  restoreCacheStore,
-  selectAutoResumingKey,
-  selectInterruptedWorkingKey,
-  selectTrackedLostKey,
-} from "../components/SessionRecoveryModal";
 import { PortalViewerModal } from "../components/PortalViewerModal";
 import { StatusQuotaStrip } from "../components/StatusQuotaStrip";
 import { StatusRightTelemetry } from "../components/StatusRightTelemetry";
@@ -900,9 +892,6 @@ export const ShellTabs = memo(function ShellTabs({ onNewTerminal, onNewAgent, pa
   const hubDeletedVersion = browserHubCacheStore.use((s) => s.deletedVersion ?? 0);
   const hubHandoffKey = browserHubCacheStore.use(selectBrowserHandoffKey);
   const nativeBrowserSpaces = useBrowserSpaces().spaces;
-  const restoreLostKey = restoreCacheStore.use(selectTrackedLostKey);
-  const interruptedWorkingKey = restoreCacheStore.use(selectInterruptedWorkingKey);
-  const autoResumingKey = restoreCacheStore.use(selectAutoResumingKey);
   const onlineHostIds = useMemo(
     () => new Set(onlineHostIdsKey ? onlineHostIdsKey.split(",") : []),
     [onlineHostIdsKey],
@@ -1014,18 +1003,6 @@ export const ShellTabs = memo(function ShellTabs({ onNewTerminal, onNewAgent, pa
     browserHandoffCount > 0
       ? `共 ${browserTotalCount} 个浏览器空间 · ${browserHandoffCount} 个待你处理，点击查看`
       : `共 ${browserTotalCount} 个浏览器空间 · ${browserRunningCount} 个由 AI 在后台运行，点击查看`;
-  const trackedLostCount = useMemo(() => {
-    if (!restoreLostKey) return 0;
-    return countTrackedLostFromKey(restoreLostKey, onlineHostIds);
-  }, [onlineHostIds, restoreLostKey]);
-  const interruptedWorkingCount = useMemo(() => {
-    if (!interruptedWorkingKey) return 0;
-    return countTrackedLostFromKey(interruptedWorkingKey, onlineHostIds);
-  }, [interruptedWorkingKey, onlineHostIds]);
-  const anyHostAutoResuming = useMemo(
-    () => hasAutoResumingHostFromKey(autoResumingKey, onlineHostIds),
-    [autoResumingKey, onlineHostIds],
-  );
   const homePage = useClientConfig().browser.homePage;
   const [menu, setMenu] = useState<{ x: number; y: number; tab: ShellTab } | null>(null);
   const [showMoveSpaces, setShowMoveSpaces] = useState(false);
@@ -1499,38 +1476,6 @@ export const ShellTabs = memo(function ShellTabs({ onNewTerminal, onNewAgent, pa
             <span>返回助理</span>
           </button>
         ) : null}
-        {anyHostAutoResuming ? (
-          <PocketHintButton
-            type="button"
-            className="v3-panel-btn"
-            tooltip="宿主机正在后台自动恢复中断的 Agent 会话，点击可查看进度"
-            onClick={() => openRecoveryModal()}
-          >
-            <RotateCcw size={13} className="pk-spin" />
-            <span>自动恢复中…</span>
-          </PocketHintButton>
-        ) : interruptedWorkingCount > 0 ? (
-          <PocketHintButton
-            type="button"
-            className="v3-panel-btn is-restore-alert"
-            tooltip={`有 ${interruptedWorkingCount} 个上次中断前正在运行的任务尚未恢复，点击查看或忽略`}
-            onClick={() => openRecoveryModal()}
-          >
-            <RotateCcw size={13} />
-            <span>恢复中断 {interruptedWorkingCount}</span>
-          </PocketHintButton>
-        ) : trackedLostCount > 0 ? (
-          <PocketHintButton
-            type="button"
-            className="v3-panel-btn"
-            tooltip={`有 ${trackedLostCount} 条历史会话归档可按需继续（点击可一键忽略）`}
-            aria-label="查看历史会话归档"
-            onClick={() => openRecoveryModal()}
-          >
-            <RotateCcw size={13} />
-          </PocketHintButton>
-        ) : null}
-
         {toolboxExpandedBar ? (
           <>
             <PocketHintButton
@@ -1768,7 +1713,8 @@ export const ShellTabs = memo(function ShellTabs({ onNewTerminal, onNewAgent, pa
           <MenuItem label="新建终端" icon={Terminal} keys={shortcutText("newAgent")} onClick={() => (setNewMenu(null), onNewTerminal())} />
           <MenuItem label="新建 Agent…" icon={Plus} keys={shortcutText("newAgentDialog")} onClick={() => (setNewMenu(null), onNewAgent())} />
           <MenuItem label="打开任务" icon={Calendar} onClick={() => (setNewMenu(null), openTasksTab())} />
-          <MenuItem label="恢复中断 / 历史会话…" icon={RotateCcw} onClick={() => (setNewMenu(null), openRecoveryModal())} />
+          <MenuItem label="历史会话归档…" icon={RotateCcw} onClick={() => (setNewMenu(null), openRecoveryModal())} />
+
           <MenuItem
             label="浏览器空间总览…"
             icon={LayoutGrid}

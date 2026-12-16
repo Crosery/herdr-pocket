@@ -1958,6 +1958,25 @@ export function mockLink(): Link {
         }
         case "restore.dismiss":
           return { ok: true as const, dismissed: 1 };
+        case "session.wake" as never: {
+          const rp = (params ?? {}) as { agent?: string };
+          const target = agents.find((a) => a.key === rp.agent);
+          if (!target) {
+            return { ok: false, status: "noop", agentKey: rp.agent ?? "", error: "agent_not_found" };
+          }
+          const mutable = target as Agent & { dormant?: boolean; dormantReason?: string };
+          const wasDormant = Boolean(mutable.dormant);
+          if (wasDormant) {
+            delete mutable.dormant;
+            delete mutable.dormantReason;
+          }
+          return {
+            ok: true,
+            status: wasDormant ? "resumed" : "live",
+            agentKey: target.key,
+            ...(target.sessionKey ? { sessionKey: target.sessionKey } : {}),
+          };
+        }
         case "subagent.send": {
           const rp = (params ?? {}) as { rosterName?: string; subLabel?: string };
           const targetLabel = rp.rosterName?.trim() ? `@${rp.rosterName.trim()}` : rp.subLabel?.trim() || "子 Agent";

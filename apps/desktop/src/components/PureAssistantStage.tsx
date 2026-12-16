@@ -82,7 +82,9 @@ import {
   openSettingsFrame,
   openTasksTab,
   setWorkbenchMode,
+  shellStore,
 } from "../shell/shellStore";
+
 import { listGroup } from "../shell/agentInfo";
 import { AssistantView as FullStageChat } from "../views/AssistantView";
 import { VendorIcon } from "./MascotAndVendor";
@@ -161,7 +163,7 @@ const ASSISTANT_SECTIONS = [
 ] as const;
 
 export const AssistantHeader = memo(function AssistantHeader({
-  working, blocked, drawer, showCard, toggleCard, selectSpace, openSources, onCall, onClear,
+  working, blocked, drawer, showCard, toggleCard, selectSpace, openSources, openTasks, onCall, onClear,
 }: {
   working: number;
   blocked: number;
@@ -170,6 +172,7 @@ export const AssistantHeader = memo(function AssistantHeader({
   toggleCard: () => void;
   selectSpace: SelectSpace;
   openSources: () => void;
+  openTasks: () => void;
   onCall: () => void;
   onClear: () => void;
 }) {
@@ -237,7 +240,7 @@ export const AssistantHeader = memo(function AssistantHeader({
         <PocketIconButton size="sm" tooltip={inCall ? "挂断通话" : "发起通话"} active={inCall} onClick={onCall}>
           <Phone size={16} />
         </PocketIconButton>
-        <PocketIconButton size="sm" tooltip="打开任务日历" onClick={openTasksTab}><Clock size={16} /></PocketIconButton>
+        <PocketIconButton size="sm" tooltip="打开任务日历" data-testid="assistant-open-tasks-btn" onClick={openTasks}><Clock size={16} /></PocketIconButton>
         <PocketIconButton size="sm" tooltip="助理设置" data-testid="assistant-inline-config-btn" active={drawer === "config"}
           aria-expanded={drawer === "config"} onClick={() => selectSpace("config")}>
           <SlidersHorizontal size={16} />
@@ -268,9 +271,11 @@ export const AssistantHeader = memo(function AssistantHeader({
   );
 });
 
-const AssistantDrawer = memo(function AssistantDrawer({ drawer, motionPhase, selectSpace, subTab, onSubTab }: {
+const AssistantDrawer = memo(function AssistantDrawer({ drawer, motionPhase, backLabel, onBack, selectSpace, subTab, onSubTab }: {
   drawer: DrawerId;
   motionPhase: "entering" | "open" | "closing";
+  backLabel: string | null;
+  onBack: () => void;
   subTab: AssistantTab;
   onSubTab: (tab: AssistantTab) => void;
   selectSpace: SelectSpace;
@@ -283,6 +288,7 @@ const AssistantDrawer = memo(function AssistantDrawer({ drawer, motionPhase, sel
     drawer === "social" ||
     drawer === "tools" ||
     drawer === "connectors";
+  const resolvedBackLabel = backLabel ?? (inAbilities ? "能力" : null);
   const sourcesState = assistantSourcesStore.use((s) => s);
   const builtinSubCount = 1 + (sourcesState.pocketInternalEnabled ? 1 : 0) + sourcesState.sources.filter((s) => s.enabled).length;
   useLayoutEffect(() => {
@@ -310,8 +316,14 @@ const AssistantDrawer = memo(function AssistantDrawer({ drawer, motionPhase, sel
       data-motion={motionPhase}
     >
       <div className="v3-dot-drawer-head">
-        {inAbilities && (
-          <PocketIconButton size="sm" aria-label="返回能力" onClick={() => selectSpace("abilities")}>
+        {resolvedBackLabel && (
+          <PocketIconButton
+            size="sm"
+            data-testid="assistant-drawer-back-btn"
+            aria-label={`返回${resolvedBackLabel}`}
+            tooltip={`返回${resolvedBackLabel}`}
+            onClick={backLabel ? onBack : () => selectSpace("abilities")}
+          >
             <ArrowLeft size={15} />
           </PocketIconButton>
         )}
@@ -399,7 +411,9 @@ export const PureAssistantStage = memo(function PureAssistantStage() {
   const [activeSheet] = useState<null>(null);
   void activeSheet;
   const [clearing, setClearing] = useState(false);
+  type PanelFrame = { space: AssistantSpaceId; profileOpen: boolean; subTab: AssistantTab };
   const [profileOpen, setProfileOpen] = useState(false);
+  const [navStack, setNavStack] = useState<PanelFrame[]>([]);
   const [pipVisible, setPipVisible] = useState(false);
   const [fit, setFit] = useState(() => assistantStageFit(Infinity));
   const body = useRef<HTMLDivElement>(null);
@@ -409,22 +423,71 @@ export const PureAssistantStage = memo(function PureAssistantStage() {
   const drawerPresence = useMotionPresence(Boolean(drawer), 210);
   const renderedDrawer = drawer ?? (drawerPresence.mounted ? lastDrawerRef.current : null);
   const exclusive = renderedDrawer ? fit.drawerExclusive : showCard && fit.profileExclusive;
+  const pushCurrentFrame = useCallback(() => {
+    if (activeSpace === "chat" && !profileOpen) return;
+    setNavStack((prev) => {
+      const top = prev[prev.length - 1];
+      if (top && top.space === activeSpace && top.profileOpen === profileOpen && top.subTab === subTab) {
+        return prev;
+      }
+      return [...prev.slice(-11), { space: activeSpace, profileOpen, subTab }];
+    });
+  }, [activeSpace, profileOpen, subTab]);
   const selectSpace = useCallback((target: AssistantSpaceId) => {
-    if (target === "chat" && fit.profileExclusive) setProfileOpen(false);
+    const next = toggleAssistantSpace(activeSpace, target);
+    if (next === "chat") {
+      setNavStack([]);
+      if (fit.profileExclusive) setProfileOpen(false);
+    } else if (next !== activeSpace) {
+      pushCurrentFrame();
+    }
     if (target === "config") setSubTab("reply");
-    setActiveSpace(prev => toggleAssistantSpace(prev, target));
-  }, [fit.profileExclusive]);
+    setActiveSpace(next);
+  }, [activeSpace, fit.profileExclusive, pushCurrentFrame]);
+  const goBack = useCallback(() => {
+    setNavStack((prev) => {
+      const target = prev[prev.length - 1];
+      if (!target) {
+        setActiveSpace("chat");
+        return prev;
+      }
+      setActiveSpace(target.space);
+      setProfileOpen(target.profileOpen);
+      setSubTab(target.subTab);
+      return prev.slice(0, -1);
+    });
+  }, []);
+  const backLabel = useMemo(() => {
+    const top = navStack[navStack.length - 1];
+    if (!top) return null;
+    if (top.space !== "chat") return DRAWER_TITLES[top.space as DrawerId] ?? "上一页";
+    if (top.profileOpen) return "助理资料卡";
+    return null;
+  }, [navStack]);
   const toggleCard = useCallback(() => {
     if (pipVisible) { toast("请先收起操作浮窗，再展开资料卡片"); return; }
+    setNavStack([]);
     setActiveSpace("chat");
     setProfileOpen(prev => drawer ? true : !prev);
   }, [drawer, pipVisible, toast]);
-  const openSources = useCallback(() => setActiveSpace("subscriptions"), []);
-  const openMemories = useCallback(() => setActiveSpace("memories"), []);
+  const openSources = useCallback(() => {
+    pushCurrentFrame();
+    setActiveSpace("subscriptions");
+  }, [pushCurrentFrame]);
+  const openMemories = useCallback(() => {
+    pushCurrentFrame();
+    setActiveSpace("memories");
+  }, [pushCurrentFrame]);
   const openConfig = useCallback((tab: AssistantTab = "models") => {
+    pushCurrentFrame();
     setSubTab(tab);
     setActiveSpace("config");
+  }, [pushCurrentFrame]);
+  const openTasks = useCallback(() => {
+    openTasksTab();
+    shellStore.set((s) => ({ ...s, returnToAssistantFromAgent: "tasks" }));
   }, []);
+
   const onClear = useCallback(() => setConfirmClear(true), []);
   const onCall = useCallback(async () => {
     if (voiceCallStore.get().status !== "idle") { hangupVoiceCall(); return; }
@@ -468,7 +531,7 @@ export const PureAssistantStage = memo(function PureAssistantStage() {
   return (
     <div className="v3-assistant-stage is-centered-dot" data-testid="pure-assistant-stage">
       <AssistantHeader working={fleet.working.length} blocked={fleet.blocked.length} drawer={drawer} showCard={showCard}
-        toggleCard={toggleCard} selectSpace={selectSpace} openSources={openSources} onCall={onCall} onClear={onClear} />
+        toggleCard={toggleCard} selectSpace={selectSpace} openSources={openSources} openTasks={openTasks} onCall={onCall} onClear={onClear} />
       <div className={`v3-asst-body is-centered${exclusive ? " is-exclusive" : ""}`} ref={body}>
         <AiBrowserFloatingPiP scopeAgentKeys={[ASSISTANT_CU_AGENT_KEY]} strictScopeOnly />
         <main className="v3-asst-center">
@@ -491,11 +554,14 @@ export const PureAssistantStage = memo(function PureAssistantStage() {
             key={JSON.stringify([server, deviceId])}
             drawer={renderedDrawer}
             motionPhase={drawerPresence.phase}
+            backLabel={backLabel}
+            onBack={goBack}
             selectSpace={selectSpace}
             subTab={subTab}
             onSubTab={setSubTab}
           />
         )}
+
       </div>
       <PocketModal open={confirmClear} onOpenChange={setConfirmClear} title="清空对话" width={380}>
         <p>当前助理的对话将被清空，记忆和日历任务会保留。</p>
