@@ -222,7 +222,7 @@ async function main() {
       }
       const hud = document.createElement("div");
       hud.id = "__ux_walkthrough_hud";
-      hud.style.cssText = "position:fixed;left:50%;bottom:14px;transform:translateX(-50%);z-index:999999;background:rgba(20,20,24,0.86);color:#fff;padding:8px 16px;border-radius:999px;font:600 13px/1.4 -apple-system,BlinkMacSystemFont,sans-serif;pointer-events:none;box-shadow:0 6px 20px rgba(0,0,0,0.22);max-width:86vw;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;";
+      hud.style.cssText = "position:fixed;left:50%;top:50px;transform:translateX(-50%);z-index:999999;background:rgba(20,20,24,0.88);color:#fff;padding:6px 14px;border-radius:999px;font:600 12.5px/1.35 -apple-system,BlinkMacSystemFont,sans-serif;pointer-events:none;box-shadow:0 6px 20px rgba(0,0,0,0.22);max-width:78vw;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;";
       document.body.appendChild(hud);
       const cursor = document.createElement("div");
       cursor.id = "__ux_walkthrough_cursor";

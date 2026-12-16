@@ -551,8 +551,8 @@ export function AssistantInlineOnboarding({
           <LabeledCheckRow
             checked={autoWakeSleeping}
             onCheckedChange={setAutoWakeSleeping}
-            label="双击休眠会话自动恢复"
-            description="在会话恢复窗口双击历史记录即可续接。关闭后仍可用“恢复”按钮。"
+            label="点击休眠会话自动唤醒"
+            description="重启后历史会话直接留在侧边栏并可读完整对话，点开或发消息自动唤醒。"
           />
         </div>
       </PocketCard>
