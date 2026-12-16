@@ -888,6 +888,35 @@
   overscroll-behavior: contain;
 }
 
+/* Unified scroll container for .sub-pop.is-swarm-hive and .inst-pop-body so users can
+   scroll smoothly past the top mesh topology graph to every worker row without getting trapped. */
+.sub-pop-scroll-body {
+  flex: 1 1 auto;
+  min-height: 0;
+  overflow-x: hidden;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  display: flex;
+  flex-direction: column;
+}
+
+.sub-pop.is-swarm-hive .sub-pop-scroll-body .swarm-roster-panel,
+.inst-pop-body .swarm-roster-panel {
+  flex: none;
+}
+
+.sub-pop.is-swarm-hive .sub-pop-scroll-body .swarm-roster-list,
+.inst-pop-body .swarm-roster-list {
+  max-height: none;
+  overflow-y: visible;
+  overscroll-behavior: auto;
+}
+
+.sub-pop.is-swarm-hive .sub-pop-scroll-body .sub-pop-body {
+  flex: none;
+  overflow-y: visible;
+}
+
 .swarm-roster-avatar-wrap {
   position: relative;
   display: inline-flex;

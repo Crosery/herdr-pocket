@@ -290,8 +290,15 @@ export class Relay {
   private readonly socialProvisioner = new SocialProvisioner({
     onConnected: async (payload, actor) => {
       const existing = this.eff.view.connectors ?? [];
-      const created = {
-        id: `conn_${randomBytes(6).toString("hex")}`,
+      const matchIdx = existing.findIndex(
+        (c) =>
+          c.kind === payload.kind &&
+          ((payload.endpoint && c.endpoint === payload.endpoint) ||
+            (payload.accountHint && c.accountHint === payload.accountHint)),
+      );
+      const base = matchIdx >= 0 ? existing[matchIdx]! : null;
+      const saved = {
+        id: base?.id ?? `conn_${randomBytes(6).toString("hex")}`,
         kind: payload.kind,
         role: "im" as const,
         label: payload.label,
@@ -303,12 +310,30 @@ export class Relay {
         lastTestOk: true,
         lastTestMessage: "扫码快速接入成功",
       };
+      const nextConnectors =
+        matchIdx >= 0 ? existing.map((c, idx) => (idx === matchIdx ? saved : c)) : [...existing, saved];
       const said = this.config.apply(
-        { rev: this.eff.view.rev, connectors: [...existing, created] },
+        { rev: this.eff.view.rev, connectors: nextConnectors },
         actor,
       );
       this.reconfigure("config", actor, `social provision: ${said}`);
-      return created;
+      return saved;
+    },
+    onDiagnostic: (diag) => {
+      this.events.record({
+        kind: "assistant.social_provision",
+        level: "warn",
+        msg: "social qr provision failed",
+        data: {
+          attemptId: diag.attemptId,
+          platform: diag.platform,
+          stage: diag.stage,
+          errorCode: diag.errorCode,
+          referenceId: diag.referenceId,
+          ...(diag.httpStatus !== undefined ? { httpStatus: diag.httpStatus } : {}),
+          ...(diag.providerCode ? { providerCode: diag.providerCode } : {}),
+        },
+      });
     },
   });
   private hostConns = new Map<string, Conn>();

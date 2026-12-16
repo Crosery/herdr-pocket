@@ -11216,7 +11216,7 @@ html[data-app-focused="false"] .v3-dot-drawer-stage,
 .v3-dot-card-head { align-items: start; }
 .v3-dot-card-head > .pk-icon-btn, .v3-dot-card-head > .v3-dot-card-title { margin-top: 3px; }
 .v3-dot-card-head .asst-avatar-stage { width: 42px; }
-.v3-dot-card-head .asst-bighead-frame { width: 42px; height: 42px; box-shadow: none; }
+.v3-dot-card-head .asst-bighead-frame { width: 42px; height: 42px; border: 0; box-shadow: none; background: transparent; }
 .v3-dot-card-head .asst-dot-mascot-anchor { padding: 0; }
 .v3-dot-card-head .asst-dot-mascot-halo { display: none; }
 .v3-dot-card-head .asst-avatar-reel-pop.is-companion-picker {

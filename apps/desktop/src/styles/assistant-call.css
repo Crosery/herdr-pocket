@@ -1327,6 +1327,10 @@
   animation: asst-wake-ripple-out 520ms cubic-bezier(0.22, 1, 0.36, 1) both;
 }
 
+.asst-dot-wake-ripple {
+  display: none;
+}
+
 .asst-avatar-stage.is-welcome .asst-dot-wake-ripple {
   width: 108px;
   height: 108px;
@@ -1335,6 +1339,7 @@
 }
 
 .asst-bighead-orbit-ring {
+  display: none;
   position: absolute;
   top: 50%;
   left: 50%;
@@ -2124,9 +2129,7 @@ html[data-app-focused="false"] .asst-think-media-video,
 .asst-dot-welcome-mascot.is-bighead:hover .asst-bighead-frame,
 .asst-avatar-stage.is-open .asst-bighead-frame {
   transform: scale(1.06);
-  box-shadow:
-    0 0 0 2.5px var(--primary),
-    0 12px 26px color-mix(in srgb, var(--primary) 24%, transparent);
+  box-shadow: none;
 }
 
 .asst-bighead-img {

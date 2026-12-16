@@ -1299,6 +1299,7 @@ export type SocialProvisionStatus =
   | "pending"
   | "scanned"
   | "slow_down"
+  | "saving"
   | "connected"
   | "failed"
   | "cancelled"
@@ -1314,6 +1315,12 @@ export interface SocialProvisionAttemptView {
   expiresAt: number;
   createdAt: number;
   error?: string;
+  errorCode?: string;
+  stage?: "qr.begin" | "qr.poll" | "credentials.save";
+  hint?: string;
+  httpStatus?: number;
+  providerCode?: string;
+  referenceId?: string;
   connectorId?: string;
   connectorLabel?: string;
   demoMode?: boolean;

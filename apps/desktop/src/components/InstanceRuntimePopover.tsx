@@ -1303,7 +1303,11 @@ export function InstanceRuntimePopover({
         setOpen(false);
       }
     };
-    const onResize = () => {
+    const onResize = (e?: Event) => {
+      if (e?.type === "scroll") {
+        const target = e.target as Node | null;
+        if (target && popRef.current?.contains(target)) return;
+      }
       computePopoverPos(activeTab);
     };
     window.addEventListener("pocket:close-popovers", onPeerOpen);

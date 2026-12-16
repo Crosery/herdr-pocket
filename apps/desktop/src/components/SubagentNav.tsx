@@ -24,6 +24,7 @@ import {
 } from "@herdr-pocket/protocol";
 import { rpcCall } from "../lib/relay";
 import { useClientConfig } from "../lib/config";
+import { logAction } from "../lib/log";
 import { relTime } from "../lib/store";
 import { openAgentTab, shellStore } from "../shell/shellStore";
 import { SwarmHexIcon, SwarmHiveMapStrip } from "./harnesses/SwarmHiveVisuals";
@@ -501,15 +502,27 @@ export function SubagentCatalogTrigger({
     [childrenMap, fetchChildBranch, loadingMap],
   );
 
+  const scrollLoggedRef = useRef(false);
+
   const openMenu = useCallback(() => {
     const el = triggerRef.current;
     if (!el) return;
     const prefHeight = isSwarmHive ? SWARM_HIVE_POPOVER_MAX_HEIGHT_PX : DEFAULT_POPOVER_MAX_HEIGHT_PX;
-    setCoords(clampPopoverPos(el.getBoundingClientRect(), DEFAULT_POPOVER_WIDTH_PX, prefHeight));
+    const nextCoords = clampPopoverPos(el.getBoundingClientRect(), DEFAULT_POPOVER_WIDTH_PX, prefHeight);
+    setCoords(nextCoords);
     setNow(Date.now());
+    scrollLoggedRef.current = false;
     setOpen(true);
+    if (isSwarmHive) {
+      logAction("ui", "ui.swarm.open", {
+        surface: "subagent_nav",
+        workerCount: totalCount,
+        workingCount,
+        popoverMaxHeight: Math.round(nextCoords.maxHeight),
+      });
+    }
     if (items.length === 0) void fetchRoot();
-  }, [fetchRoot, isSwarmHive, items.length]);
+  }, [fetchRoot, isSwarmHive, items.length, totalCount, workingCount]);
 
   const activeTabId = shellStore.use((s) => s.active);
   const selectedSpace = shellStore.use((s) => s.selectedSpace);
@@ -542,7 +555,11 @@ export function SubagentCatalogTrigger({
         triggerRef.current?.focus();
       }
     };
-    const onScrollOrResize = () => {
+    const onScrollOrResize = (e?: Event) => {
+      if (e?.type === "scroll") {
+        const target = e.target as Node | null;
+        if (target && menuRef.current?.contains(target)) return;
+      }
       const el = triggerRef.current;
       const prefHeight = isSwarmHive ? SWARM_HIVE_POPOVER_MAX_HEIGHT_PX : DEFAULT_POPOVER_MAX_HEIGHT_PX;
       if (el) setCoords(clampPopoverPos(el.getBoundingClientRect(), DEFAULT_POPOVER_WIDTH_PX, prefHeight));
@@ -688,60 +705,77 @@ export function SubagentCatalogTrigger({
                   </button>
                 </div>
               </div>
-              {isSwarmHive && items.length > 0 ? (
-                <SwarmHiveMapStrip
-                  overview={hiveOverview}
-                  items={items}
-                  agentKey={agentKey}
-                  activeSubKey={activeSubKey}
-                  defaultShowGraph
-                  onSelectWorker={(s) => {
-                    onSelectSub(s, baseTrail);
-                    closeMenu();
-                  }}
-                />
-              ) : null}
-              {items.length >= 3 ? (
-                <div className="sub-pop-search-wrap">
-                  <Search size={12} className="sub-pop-search-ic" />
-                  <input
-                    type="text"
-                    className="sub-pop-search"
-                    value={query}
-                    onChange={(e) => setQuery(e.target.value)}
-                    placeholder="筛选子 Agent…"
-                    aria-label="搜索子 Agent"
-                  />
-                </div>
-              ) : null}
-              <div className="sub-pop-body" role="tree" aria-label="子 Agent 树">
-                {rootLoading && items.length === 0 ? (
-                  <div className="sub-pop-notice">
-                    <span className="act-spin" aria-hidden />
-                    <span>正在加载子 Agent…</span>
-                  </div>
-                ) : filteredItems.length === 0 ? (
-                  <div className="sub-pop-notice">
-                    {items.length === 0 ? "暂无子 Agent 记录" : "没有匹配当前筛选的子 Agent"}
-                  </div>
-                ) : (
-                  <SubTreeRows
-                    deviceId={deviceId}
+              <div
+                className={isSwarmHive ? "sub-pop-scroll-body" : undefined}
+                style={isSwarmHive ? undefined : { display: "contents" }}
+                onScroll={isSwarmHive ? (e) => {
+                  if (scrollLoggedRef.current) return;
+                  scrollLoggedRef.current = true;
+                  const el = e.currentTarget;
+                  logAction("ui", "ui.swarm.scroll", {
+                    surface: "subagent_nav",
+                    scrollTop: Math.round(el.scrollTop),
+                    scrollHeight: Math.round(el.scrollHeight),
+                    clientHeight: Math.round(el.clientHeight),
+                    canScroll: el.scrollHeight > el.clientHeight,
+                  });
+                } : undefined}
+              >
+                {isSwarmHive && items.length > 0 ? (
+                  <SwarmHiveMapStrip
+                    overview={hiveOverview}
+                    items={items}
                     agentKey={agentKey}
-                    items={filteredItems}
-                    trailPrefix={baseTrail}
                     activeSubKey={activeSubKey}
-                    childrenMap={childrenMap}
-                    loadingMap={loadingMap}
-                    expanded={expanded}
-                    now={now}
-                    level={1}
-                    onToggleBranch={toggleBranch}
-                    onSelectSub={onSelectSub}
-                    onOpenAside={onOpenAside}
-                    closeMenu={closeMenu}
+                    defaultShowGraph
+                    onSelectWorker={(s) => {
+                      onSelectSub(s, baseTrail);
+                      closeMenu();
+                    }}
                   />
-                )}
+                ) : null}
+                {items.length >= 3 ? (
+                  <div className="sub-pop-search-wrap">
+                    <Search size={12} className="sub-pop-search-ic" />
+                    <input
+                      type="text"
+                      className="sub-pop-search"
+                      value={query}
+                      onChange={(e) => setQuery(e.target.value)}
+                      placeholder="筛选子 Agent…"
+                      aria-label="搜索子 Agent"
+                    />
+                  </div>
+                ) : null}
+                <div className="sub-pop-body" role="tree" aria-label="子 Agent 树">
+                  {rootLoading && items.length === 0 ? (
+                    <div className="sub-pop-notice">
+                      <span className="act-spin" aria-hidden />
+                      <span>正在加载子 Agent…</span>
+                    </div>
+                  ) : filteredItems.length === 0 ? (
+                    <div className="sub-pop-notice">
+                      {items.length === 0 ? "暂无子 Agent 记录" : "没有匹配当前筛选的子 Agent"}
+                    </div>
+                  ) : (
+                    <SubTreeRows
+                      deviceId={deviceId}
+                      agentKey={agentKey}
+                      items={filteredItems}
+                      trailPrefix={baseTrail}
+                      activeSubKey={activeSubKey}
+                      childrenMap={childrenMap}
+                      loadingMap={loadingMap}
+                      expanded={expanded}
+                      now={now}
+                      level={1}
+                      onToggleBranch={toggleBranch}
+                      onSelectSub={onSelectSub}
+                      onOpenAside={onOpenAside}
+                      closeMenu={closeMenu}
+                    />
+                  )}
+                </div>
               </div>
             </div>,
             document.body,

@@ -752,6 +752,7 @@ export function AssistantSocialAccountsSpace() {
   const [qrError, setQrError] = useState<string | null>(null);
   const [qrCompletingDemo, setQrCompletingDemo] = useState(false);
   const activeAttemptIdRef = useRef<string | null>(null);
+  const startSeqRef = useRef(0);
 
   const allConnectors = cfg?.connectors ?? [];
   const socialConnectors = allConnectors.filter((c) => c.kind !== "rss");
@@ -763,6 +764,7 @@ export function AssistantSocialAccountsSpace() {
   }, [qrAttempt?.id]);
 
   const stopActiveQr = useCallback(() => {
+    startSeqRef.current += 1;
     if (activeAttemptIdRef.current) {
       void cancelSocialProvision(activeAttemptIdRef.current);
       activeAttemptIdRef.current = null;
@@ -774,20 +776,29 @@ export function AssistantSocialAccountsSpace() {
 
   const startQrFor = useCallback(async (platform: SocialQrPlatform) => {
     stopActiveQr();
+    const seq = ++startSeqRef.current;
     setQrStarting(true);
     setQrError(null);
     try {
       const attempt = await startSocialProvision(platform);
+      if (startSeqRef.current !== seq) {
+        void cancelSocialProvision(attempt.id);
+        return;
+      }
+      activeAttemptIdRef.current = attempt.id;
       setQrAttempt(attempt);
       if (attempt.status === "failed" && attempt.error) {
         setQrError(attempt.error);
       }
     } catch (e) {
+      if (startSeqRef.current !== seq) return;
       const msg = assistantActionError(e, "暂时无法生成二维码，可重试或切换到手动填凭证");
       setQrError(msg);
       setQrAttempt(null);
     } finally {
-      setQrStarting(false);
+      if (startSeqRef.current === seq) {
+        setQrStarting(false);
+      }
     }
   }, [stopActiveQr]);
 
@@ -817,7 +828,13 @@ export function AssistantSocialAccountsSpace() {
     const id = qrAttempt?.id;
     const status = qrAttempt?.status;
     if (!id || !status) return;
-    if (status !== "starting" && status !== "pending" && status !== "scanned" && status !== "slow_down") return;
+    if (
+      status !== "starting" &&
+      status !== "pending" &&
+      status !== "scanned" &&
+      status !== "slow_down" &&
+      status !== "saving"
+    ) return;
     let alive = true;
     let consecutiveErrs = 0;
     const runPoll = () => {
@@ -826,7 +843,11 @@ export function AssistantSocialAccountsSpace() {
           if (!alive || activeAttemptIdRef.current !== id) return;
           consecutiveErrs = 0;
           setQrAttempt(next);
-          if (next.status === "failed" && next.error) setQrError(next.error);
+          if (next.status === "failed" && next.error) {
+            setQrError(next.error);
+          } else if (next.status !== "expired") {
+            setQrError(null);
+          }
           if (next.status === "connected") {
             toast(`已接入「${next.connectorLabel || "社交账号"}」`);
             void loadAssistantConfig();
@@ -840,7 +861,8 @@ export function AssistantSocialAccountsSpace() {
           }
         });
     };
-    const timer = window.setInterval(runPoll, status === "starting" ? 600 : status === "slow_down" ? 4000 : 1800);
+    const intervalMs = status === "starting" || status === "saving" ? 600 : status === "slow_down" ? 4000 : 1800;
+    const timer = window.setInterval(runPoll, intervalMs);
     return () => {
       alive = false;
       window.clearInterval(timer);
@@ -1076,6 +1098,11 @@ export function AssistantSocialAccountsSpace() {
                   <Check size={28} />
                   <span>已接入</span>
                 </div>
+              ) : qrAttempt?.status === "saving" ? (
+                <div className="v3-social-qr-placeholder">
+                  <Loader2 size={20} className="pk-spin" />
+                  <span>正在保存连接…</span>
+                </div>
               ) : qrError || qrAttempt?.status === "failed" || qrAttempt?.status === "expired" ? (
                 <div className="v3-social-qr-placeholder is-err">
                   <span>{qrError || qrAttempt?.error || "二维码已失效"}</span>
@@ -1093,6 +1120,22 @@ export function AssistantSocialAccountsSpace() {
             <span className="faint" style={{ fontSize: 12 }}>
               {qrError || qrAttempt?.statusText || (qrStarting ? "正在连接平台…" : "等待扫码")}
             </span>
+            {qrAttempt?.hint && (qrError || qrAttempt.status === "failed" || qrAttempt.status === "expired") ? (
+              <span className="faint" style={{ fontSize: 11.5, textAlign: "center", maxWidth: 280 }} data-testid="social-qr-hint">
+                {qrAttempt.hint}
+              </span>
+            ) : null}
+            {qrAttempt?.referenceId && (qrError || qrAttempt.status === "failed" || qrAttempt.status === "expired") ? (
+              <details className="faint" style={{ fontSize: 11, maxWidth: 280 }} data-testid="social-qr-diagnostics">
+                <summary style={{ cursor: "pointer", textAlign: "center" }}>查看诊断信息</summary>
+                <div className="mono" style={{ marginTop: 4, lineHeight: 1.5, wordBreak: "break-all" }}>
+                  <div>参考号：{qrAttempt.referenceId}</div>
+                  {qrAttempt.stage ? <div>阶段：{qrAttempt.stage}</div> : null}
+                  {qrAttempt.errorCode ? <div>错误码：{qrAttempt.errorCode}</div> : null}
+                  {qrAttempt.httpStatus ? <div>HTTP：{qrAttempt.httpStatus}</div> : null}
+                </div>
+              </details>
+            ) : null}
             <div className="row" style={{ gap: 8, flexWrap: "wrap", justifyContent: "center" }}>
               {qrAttempt?.demoMode && qrAttempt.status !== "connected" ? (
                 <PocketButton
