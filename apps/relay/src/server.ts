@@ -1760,6 +1760,15 @@ export class Relay {
       sendJson(res, 200, { items: this.assistant.listSideAudit(Number.isFinite(limit) ? limit : 30) });
       return;
     }
+    if (req.method === "GET" && path === "/v1/assistant/traces") {
+      const parsedUrl = new URL(req.url ?? "/", "http://relay");
+      const limit = Number(parsedUrl.searchParams.get("limit") ?? 30);
+      sendJson(res, 200, {
+        items: this.assistant.recentTraces(Number.isFinite(limit) ? limit : 30),
+        stats: this.assistant.telemetryStats(),
+      });
+      return;
+    }
     if (req.method === "GET" && path === "/v1/assistant/acp/harnesses") {
       const parsedUrl = new URL(req.url ?? "/", "http://relay");
       const reqDevice = parsedUrl.searchParams.get("deviceId")?.trim() || this.eff.acp.deviceId;

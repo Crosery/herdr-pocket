@@ -35,6 +35,32 @@ function validTrace(t: unknown): boolean {
   });
 }
 
+function validRecurrence(r: unknown): boolean {
+  if (!record(r) || !only(r, "kind times daysOfWeek cronExpr excludeDates skipWeekends skipPublicHolidays tzOffsetMinutes paused skipNextDateKey")) return false;
+  if (!oneOf(r.kind, "daily weekdays weekly cron")) return false;
+  if (r.times !== undefined && !(Array.isArray(r.times) && r.times.length <= 24 && r.times.every((t) => text(t) && /^([01]?\d|2[0-3]):[0-5]\d$/.test(t)))) return false;
+  if (r.daysOfWeek !== undefined && !(Array.isArray(r.daysOfWeek) && r.daysOfWeek.length <= 7 && r.daysOfWeek.every((d) => typeof d === "number" && Number.isInteger(d) && d >= 0 && d <= 6))) return false;
+  if (r.cronExpr !== undefined && !(text(r.cronExpr) && r.cronExpr.length <= 256)) return false;
+  if (r.excludeDates !== undefined && !(Array.isArray(r.excludeDates) && r.excludeDates.length <= 128 && r.excludeDates.every((d) => text(d) && isValidCalendarDateKey(d)))) return false;
+  if (r.skipWeekends !== undefined && typeof r.skipWeekends !== "boolean") return false;
+  if (r.skipPublicHolidays !== undefined && typeof r.skipPublicHolidays !== "boolean") return false;
+  if (r.tzOffsetMinutes !== undefined && !(typeof r.tzOffsetMinutes === "number" && Number.isInteger(r.tzOffsetMinutes) && r.tzOffsetMinutes >= -720 && r.tzOffsetMinutes <= 840)) return false;
+  if (r.paused !== undefined && typeof r.paused !== "boolean") return false;
+  if (r.skipNextDateKey !== undefined && !(text(r.skipNextDateKey) && isValidCalendarDateKey(r.skipNextDateKey))) return false;
+  return true;
+}
+
+function validScheduledAction(a: unknown): boolean {
+  if (!record(a) || !only(a, "kind agentKey text enter waitIdle approvedByUser")) return false;
+  if (a.kind !== "send_to_agent") return false;
+  if (!text(a.agentKey) || !a.agentKey.trim() || a.agentKey.length > 256) return false;
+  if (!text(a.text) || !a.text.trim() || a.text.length > 2000) return false;
+  if (a.enter !== undefined && typeof a.enter !== "boolean") return false;
+  if (a.waitIdle !== undefined && typeof a.waitIdle !== "boolean") return false;
+  if (a.approvedByUser !== undefined && typeof a.approvedByUser !== "boolean") return false;
+  return true;
+}
+
 function validChange(p: unknown): p is WorkspaceWrite {
   if (!record(p) || !only(p, "id kind base mutation value") || !id(p.id) || !id(p.mutation) || !timestamp(p.base) ||
       !oneOf(p.kind, "task source")) return false;
@@ -47,12 +73,14 @@ function validChange(p: unknown): p is WorkspaceWrite {
       optionalTexts(v, "description") && (v.linkedFeedId === undefined || id(v.linkedFeedId)) &&
       (v.feedKind === undefined || (v.kind === "rss" && v.feedKind === "rss") || (v.kind === "github" && oneOf(v.feedKind, "github-issues github-releases")));
   }
-  return only(v, "id title goal notes dateKey scheduledTime triggerAt triggerAssistant lastTriggeredAt status priority assigneeAgentKey assigneeLabel spaceKey source sourceRef sourceUrl linkedMemoryIds dispatchedAt createdAt updatedAt trace") &&
+  return only(v, "id title goal notes dateKey scheduledTime triggerAt triggerAssistant recurrence scheduledAction lastTriggeredAt status priority assigneeAgentKey assigneeLabel spaceKey source sourceRef sourceUrl linkedMemoryIds dispatchedAt createdAt updatedAt trace") &&
     text(v.title) && text(v.dateKey) && (v.dateKey === "backlog" || isValidCalendarDateKey(v.dateKey)) &&
     (v.scheduledTime === undefined || (text(v.scheduledTime) && (v.scheduledTime === "" || TASK_SCHEDULED_TIME_RE.test(v.scheduledTime)))) &&
     (v.triggerAt === undefined || timestamp(v.triggerAt)) &&
     (v.triggerAssistant === undefined || typeof v.triggerAssistant === "boolean") &&
     (v.triggerAssistant !== true || timestamp(v.triggerAt) || (v.dateKey !== "backlog" && text(v.scheduledTime) && TASK_SCHEDULED_TIME_RE.test(v.scheduledTime))) &&
+    (v.recurrence === undefined || validRecurrence(v.recurrence)) &&
+    (v.scheduledAction === undefined || validScheduledAction(v.scheduledAction)) &&
     (v.lastTriggeredAt === undefined || timestamp(v.lastTriggeredAt)) &&
     oneOf(v.status, "todo doing review done") && oneOf(v.priority, "p0 p1 p2") && oneOf(v.source, "manual assistant hrp upstream") &&
     optionalTexts(v, "goal notes assigneeAgentKey assigneeLabel spaceKey sourceRef sourceUrl") &&

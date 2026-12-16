@@ -1,10 +1,16 @@
 import assert from "node:assert/strict";
+import { mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { describe, it } from "node:test";
+import { Assistant } from "../src/assistant/assistant.ts";
 import {
   computeNextScheduledOccurrence,
   evaluateAssistantSelfVsDelegate,
   type TaskRecurrenceSpec,
 } from "../src/assistant/scheduledDispatch.ts";
+import { Store } from "../src/store.ts";
+import { Sealer } from "../src/assistant/configstore.ts";
 
 // Helper: build epoch ms from Asia/Shanghai (+08:00) local wall clock.
 function cnTime(isoLocal: string): number {
@@ -85,6 +91,111 @@ describe("Issue #89 structured recurring schedule + holiday skip + self-vs-deleg
     for (const q of mustDelegate) {
       const ev = evaluateAssistantSelfVsDelegate(q);
       assert.equal(ev.decision, "delegate", `expected agent delegation for: ${q}`);
+    }
+  });
+
+  it("executes deterministic scheduledAction on Assistant without invoking LLM, advances past New Year + weekend, and records tree telemetry", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "hp-sched-dispatch-"));
+    try {
+      let nowMs = cnTime("2026-12-31T14:35") + 1_000;
+      const store = new Store(join(dir, "relay.db"));
+      const sealer = new Sealer(join(dir, "relay.key"));
+      const workspace = store.workspace(sealer);
+      const sentCalls: Array<{ deviceId: string; method: string; params: Record<string, unknown> }> = [];
+      let llmCalls = 0;
+
+      const assistant = new Assistant({
+        store,
+        workspace,
+        now: () => nowMs,
+        reminderTickMs: 600_000,
+        llm: async () => {
+          llmCalls++;
+          return {
+            model: "mock",
+            stopReason: "end_turn",
+            content: [{ type: "text", text: "should not be called" }],
+          };
+        },
+        host: {
+          devices: () => [{ id: "dev1", name: "Mac", kind: "host", online: true, createdAt: nowMs, lastSeenAt: nowMs }],
+          agents: () => [
+            {
+              key: "dev1/hc:bs1",
+              deviceId: "dev1",
+              localId: "bs1",
+              source: "hc",
+              harness: "omp",
+              title: "TRADE: A",
+              status: "idle",
+              isShell: false,
+              updatedAt: nowMs,
+            },
+          ],
+          call: async (deviceId, method, params) => {
+            sentCalls.push({ deviceId, method, params: (params ?? {}) as Record<string, unknown> });
+            return { ok: true } as never;
+          },
+          toViewers: () => {},
+          log: () => {},
+        },
+      });
+
+      try {
+        workspace.upsertTask({
+          id: "task-trade-close",
+          title: "尾盘看盘巡检",
+          dateKey: "2026-12-31",
+          scheduledTime: "14:35",
+          triggerAt: cnTime("2026-12-31T14:35"),
+          triggerAssistant: true,
+          recurrence: {
+            kind: "weekdays",
+            times: ["09:15", "13:05", "14:35"],
+            skipPublicHolidays: true,
+            tzOffsetMinutes: 480,
+          },
+          scheduledAction: {
+            kind: "send_to_agent",
+            agentKey: "dev1/hc:bs1",
+            text: "看盘",
+            enter: true,
+            approvedByUser: true,
+          },
+          status: "todo",
+          priority: "p1",
+          source: "assistant",
+          createdAt: nowMs - 60_000,
+          updatedAt: nowMs - 60_000,
+        });
+
+        const jobs = assistant.tickCalendarTasks();
+        assert.equal(jobs.length, 1);
+        await Promise.all(jobs);
+
+        assert.equal(llmCalls, 0, "deterministic scheduled dispatch must incur zero LLM calls");
+        assert.equal(sentCalls.length, 1);
+        assert.equal(sentCalls[0]!.method, "terminal.send");
+        assert.equal(sentCalls[0]!.params.agent, "dev1/hc:bs1");
+        assert.equal(sentCalls[0]!.params.text, "看盘");
+
+        const advanced = workspace.getTask("task-trade-close");
+        assert.ok(advanced);
+        assert.equal(advanced.task.dateKey, "2027-01-04", "must skip Jan 1 holiday + weekend to Monday 2027-01-04");
+        assert.equal(advanced.task.scheduledTime, "09:15");
+        assert.equal(advanced.task.triggerAt, cnTime("2027-01-04T09:15"));
+
+        const traces = assistant.recentTraces(10);
+        const calTrace = traces.find((t) => t.module === "calendar" && t.op === "calendar.trigger");
+        assert.ok(calTrace, "tree telemetry must record calendar trigger span");
+        assert.equal(calTrace.status, "ok");
+        assert.equal(calTrace.tree.children[0]?.span.module, "scheduled_dispatch");
+      } finally {
+        assistant.close();
+        store.close();
+      }
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
     }
   });
 });

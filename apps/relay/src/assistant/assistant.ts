@@ -89,6 +89,8 @@ import { timeZone, utcOffset, zoneLabel, zoneName, zonedDateKey, zonedDateTimeTo
 import type { WebSearchConfig } from "./websearch.ts";
 import type { WorkspaceStore } from "./workspace.ts";
 import type { MemoryMeshStore } from "./memoryStore.ts";
+import { AssistantTelemetryTree, type AssistantSpanHandle, type AssistantTelemetryStats, type AssistantTraceSummary } from "./telemetryTree.ts";
+import { computeNextScheduledOccurrence, evaluateAssistantSelfVsDelegate } from "./scheduledDispatch.ts";
 
 /** Resolves the exact trigger epoch ms for a calendar task, or null if not scheduled to a specific time. */
 export function resolveScheduledTaskDueAt(task: WorkspaceTask, tz = timeZone()): number | null {
@@ -517,11 +519,13 @@ export class Assistant {
   private sideAudit: SideAssistantAuditEntry[] = [];
   private sideHook?: SideAssistantEnqueueFn;
   private recurringAdvanceHook?: (taskId: string, dueAtMs: number) => void;
+  private readonly telemetryTree: AssistantTelemetryTree;
   private closed = false;
   name: string;
 
   constructor(opts: AssistantOptions) {
     this.opts = opts;
+    this.telemetryTree = new AssistantTelemetryTree({ now: () => this.now() });
     this.store = opts.store;
     this.host = opts.host;
     this.workspace = opts.workspace;
@@ -604,6 +608,14 @@ export class Assistant {
   listSideAudit(limit = 30): SideAssistantAuditEntry[] {
     const n = Math.max(1, Math.min(MAX_SIDE_AUDIT_RECORDS, Math.round(limit)));
     return this.sideAudit.slice(0, n);
+  }
+
+  recentTraces(limit = 30): AssistantTraceSummary[] {
+    return this.telemetryTree.recentTraces(limit);
+  }
+
+  telemetryStats(): AssistantTelemetryStats {
+    return this.telemetryTree.stats();
   }
 
   /** Proactive wake entry used by background sub-assistant ("从助理") for high-signal unaddressed events. */
@@ -692,6 +704,7 @@ export class Assistant {
 
   close(): void {
     this.closed = true;
+    this.telemetryTree.flushAll("assistant_close");
     clearInterval(this.reminderTimer);
     for (const t of this.timers) clearTimeout(t);
     this.timers.clear();
@@ -1391,12 +1404,27 @@ export class Assistant {
     const allTools = [...filterBuiltinToolsByPlugins(TOOLS, plugins), ...pluginToolDefs(plugins, webhooks)];
     const tools = opts.allow ? allTools.filter((t) => opts.allow!.has(t.name)) : allTools;
     const rounds = opts.maxRounds ?? (opts.occasion === "text" ? TEXT_TOOL_ROUNDS : MAX_TOOL_ROUNDS);
+    const routeEval = currentUserQuery ? evaluateAssistantSelfVsDelegate(currentUserQuery) : null;
+    const rootSpan: AssistantSpanHandle = this.telemetryTree.startTrace("turn", `assistant.${opts.occasion}`, {
+      occasion: opts.occasion,
+      executionMode: this.executionMode,
+      ...(routeEval ? { routeDecision: routeEval.decision, routeCategory: routeEval.category } : {}),
+      toolBudget: tools.length,
+    });
+    if (routeEval) {
+      const routeSpan = rootSpan.child("router", "route.self_vs_delegate", {
+        decision: routeEval.decision,
+        category: routeEval.category,
+      });
+      routeSpan.end("ok");
+    }
     /** What is said must match what was done in this run (the guard), and the log says when it did not. */
     const finish = (raw: string) => {
       const g = guardClaims(raw, turn.facts);
       if (g.fixed.length) {
         this.event({ kind: "guard", level: "warn", msg: `${opts.occasion}: replaced a claim (${g.fixed.join(",")}) that the tools did not back: "${clip(oneLine(raw), 160)}" -> "${clip(oneLine(g.text), 80)}"` });
       }
+      rootSpan.end("ok", undefined, { steps: steps.length, toolsUsed: used.length, guardFixes: g.fixed.length });
       return { text: g.text, steps, tools: used, guard: g.fixed, notes, capturedMemoryIds: turn.capturedMemoryIds };
     };
     // ACP Agent Harness dual-mode: run primary assistant turn through a local ACP harness
@@ -2512,7 +2540,8 @@ export class Assistant {
       case "create_calendar_task": {
         if (!this.workspace) throw new Error("日历任务空间未启用");
         const now = this.now();
-        const { task, schedSummary } = buildCalendarTaskFromInput(input, now);
+        const resolveTargetKey = (raw: string) => this.resolveAgent(raw).key;
+        const { task, schedSummary } = buildCalendarTaskFromInput(input, now, undefined, resolveTargetKey);
         const row = this.workspace.upsertTask(task);
         this.host.toViewers({ type: "assistant_workspace", version: row.version });
         if (task.linkedMemoryIds?.length) this.linkMemoriesToTask(task.linkedMemoryIds, task);
@@ -2531,6 +2560,7 @@ export class Assistant {
         const now = this.now();
         // Pin one calendar date key for the whole batch so `now + i` across 23:59:59.990 never splits `"today"` into two days.
         const todayKey = zonedDateKey(now);
+        const resolveTargetKey = (raw: string) => this.resolveAgent(raw).key;
         const created: string[] = [];
         const errors: string[] = [];
         let lastVersion: number | null = null;
@@ -2541,7 +2571,7 @@ export class Assistant {
             continue;
           }
           try {
-            const { task, schedSummary } = buildCalendarTaskFromInput(item as Record<string, unknown>, now + i, todayKey);
+            const { task, schedSummary } = buildCalendarTaskFromInput(item as Record<string, unknown>, now + i, todayKey, resolveTargetKey);
             const row = this.workspace.upsertTask(task);
             lastVersion = row.version;
             created.push(`${task.id} | ${task.title} ${schedSummary}`);
@@ -3704,6 +3734,31 @@ export class Assistant {
     return { latest: cur, resultChanged };
   }
 
+  private advanceStructuredRecurrence(task: WorkspaceTask, firedAtMs: number): void {
+    if (!this.workspace || !task.recurrence || task.recurrence.paused) return;
+    const nextOcc = computeNextScheduledOccurrence(
+      task.recurrence,
+      Math.max(firedAtMs, this.now()),
+      task.scheduledTime?.split("-")[0]?.trim() || "09:00",
+    );
+    if (!nextOcc) return;
+    const cleanedRecurrence =
+      task.recurrence.skipNextDateKey === task.dateKey
+        ? { ...task.recurrence, skipNextDateKey: undefined }
+        : task.recurrence;
+    const row = this.workspace.upsertTask({
+      ...task,
+      dateKey: nextOcc.dateKey,
+      scheduledTime: nextOcc.scheduledTime,
+      triggerAt: nextOcc.triggerAt,
+      triggerAssistant: true,
+      recurrence: cleanedRecurrence,
+      status: "todo",
+      updatedAt: this.now(),
+    });
+    this.host.toViewers({ type: "assistant_workspace", version: row.version });
+  }
+
   private async runCalendarTaskTrigger(
     task: WorkspaceTask,
     fence: {
@@ -3716,6 +3771,62 @@ export class Assistant {
   ): Promise<void> {
     const titleShort = clip(task.title, 28);
     const schedLabel = task.scheduledTime ? `${task.dateKey} ${task.scheduledTime}` : task.dateKey;
+    const calSpan = this.telemetryTree.startTrace("calendar", "calendar.trigger", {
+      taskId: task.id,
+      schedLabel,
+      hasScheduledAction: Boolean(task.scheduledAction),
+      hasRecurrence: Boolean(task.recurrence),
+    });
+
+    // Deterministic scheduled agent dispatch (Issue #89): zero LLM overhead, guaranteed delivery + recurrence advance.
+    if (task.scheduledAction?.kind === "send_to_agent") {
+      const dispatchSpan = calSpan.child("scheduled_dispatch", "calendar.send_to_agent", {
+        agentKey: task.scheduledAction.agentKey,
+      });
+      try {
+        const currentCheck = this.isCalendarOccurrenceCurrent(fence);
+        if (!currentCheck) {
+          dispatchSpan.end("skipped");
+          calSpan.end("skipped");
+          return;
+        }
+        const targetKey = task.scheduledAction.agentKey;
+        const targetAgent = this.agentByKey(targetKey);
+        const deviceId = targetAgent?.deviceId ?? targetKey.split("/")[0] ?? "";
+        if (!targetAgent || !deviceId) {
+          const offlineMsg = `定时任务「${task.title}」（${schedLabel}）到点，但目标会话当前离线或不存在，未能自动投递指令。`;
+          await this.emit({ kind: "reminder", taskId: task.id, title: `定时投递未送达 · ${titleShort}`, body: offlineMsg });
+          this.appendCalendarTaskResult(fence, offlineMsg, { persistExecutionResult: false });
+          dispatchSpan.end("error", new Error("target agent offline"));
+          calSpan.end("error", new Error("target agent offline"));
+          this.advanceStructuredRecurrence(currentCheck.latest, fence.dueAt);
+          return;
+        }
+        await this.ask(deviceId, "terminal.send", {
+          agent: targetAgent.key,
+          text: task.scheduledAction.text,
+          enter: task.scheduledAction.enter !== false,
+        });
+        const okMsg = `已按时向「${titleOf(targetAgent)}」投递指令：${clip(task.scheduledAction.text, 80)}（${schedLabel}）。`;
+        await this.emit({ kind: "reminder", taskId: task.id, title: `定时指令已送达 · ${titleShort}`, body: okMsg });
+        this.appendCalendarTaskResult(fence, okMsg, { persistExecutionResult: true });
+        this.advanceStructuredRecurrence(currentCheck.latest, fence.dueAt);
+        try {
+          this.recurringAdvanceHook?.(currentCheck.latest.id, fence.dueAt);
+        } catch { /* non-fatal */ }
+        dispatchSpan.end("ok");
+        calSpan.end("ok");
+        return;
+      } catch (err) {
+        const errMsg = `定时任务「${task.title}」投递失败：${(err as Error).message}`;
+        await this.emit({ kind: "reminder", taskId: task.id, title: `定时投递失败 · ${titleShort}`, body: errMsg }).catch(() => {});
+        this.appendCalendarTaskResult(fence, errMsg, { persistExecutionResult: false });
+        dispatchSpan.end("error", err);
+        calSpan.end("error", err);
+        return;
+      }
+    }
+
     if (!this.llm && !(this.executionMode === "acp" && this.acpConfig?.harness)) {
       const fallback = `日历定时任务到点了（${schedLabel}）：${task.title}${task.goal ? `。目标：${task.goal}` : ""}。当前文字模型与 ACP 引擎均未配置，尚未核查。`;
       if (!this.isCalendarOccurrenceCurrent(fence)) return;
@@ -3791,11 +3902,13 @@ export class Assistant {
         details: splitNotice.details,
       });
       this.appendCalendarTaskResult(fence, rawReply, { persistExecutionResult: true });
+      this.advanceStructuredRecurrence(currentCheck.latest, fence.dueAt);
       try {
         this.recurringAdvanceHook?.(currentCheck.latest.id, fence.dueAt);
       } catch {
         // Non-fatal: recurrence advancement must never fail the already-delivered calendar result.
       }
+      calSpan.end("ok");
       // Auto-record one canonical evolving memory node bound to this calendar task if the run didn't already write one.
       if (r.capturedMemoryIds.length === 0) {
         try {
@@ -4965,6 +5078,32 @@ const TOOLS: ToolDef[] = [
         goal: { type: "string", description: "完成目标或验收标准" },
         notes: { type: "string", description: "详细说明、上下文或调研要点" },
         linked_memory_ids: { type: "array", items: { type: "string" }, description: "可选，双向绑定的记忆 id 列表" },
+        recurrence: {
+          type: "object",
+          description: "可选，周期性循环规则（工作日/每天/每周/五段Cron，支持多时间点与跳过周末/法定节假日/指定日期）",
+          properties: {
+            kind: { type: "string", enum: ["daily", "weekdays", "weekly", "cron"] },
+            times: { type: "array", items: { type: "string" }, description: "可选，每日多时间点 HH:MM，如 [\"09:15\",\"13:05\",\"14:35\"]" },
+            daysOfWeek: { type: "array", items: { type: "number" } },
+            cronExpr: { type: "string", description: "五段式 Cron，如 15 9 * * 1-5" },
+            excludeDates: { type: "array", items: { type: "string" }, description: "需跳过的日期 YYYY-MM-DD 列表" },
+            skipWeekends: { type: "boolean" },
+            skipPublicHolidays: { type: "boolean", description: "是否跳过元旦/五一/国庆等法定节假日" },
+            tzOffsetMinutes: { type: "number", description: "时区偏移分钟，默认 +480" },
+          },
+          required: ["kind"],
+        },
+        scheduled_action: {
+          type: "object",
+          description: "可选，到点直接向指定 Agent 终端投递固定指令（无需再麻烦目标 Agent 自己写脚本）",
+          properties: {
+            kind: { type: "string", enum: ["send_to_agent"] },
+            agent: { type: "string", description: "目标 Agent 标识、名称或 key" },
+            text: { type: "string", description: "到点投递给目标终端的指令文本" },
+            enter: { type: "boolean", description: "是否自动回车（默认 true）" },
+          },
+          required: ["kind", "agent", "text"],
+        },
       },
       required: ["title"],
     },
@@ -5223,15 +5362,61 @@ export function titleOf(a: Agent): string {
   return folder ? `${a.harness} @ ${folder}` : `${a.harness} ${a.localId}`;
 }
 
+function parseRecurrenceInput(raw: unknown): WorkspaceTask["recurrence"] | undefined {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return undefined;
+  const r = raw as Record<string, unknown>;
+  const kind = r.kind;
+  if (kind !== "daily" && kind !== "weekdays" && kind !== "weekly" && kind !== "cron") return undefined;
+  const times = Array.isArray(r.times)
+    ? r.times.filter((x): x is string => typeof x === "string" && x.trim().length > 0).map((x) => x.trim()).slice(0, 12)
+    : undefined;
+  const daysOfWeek = Array.isArray(r.daysOfWeek)
+    ? r.daysOfWeek.filter((x): x is number => typeof x === "number" && Number.isInteger(x) && x >= 0 && x <= 6)
+    : undefined;
+  const excludeDates = Array.isArray(r.excludeDates)
+    ? r.excludeDates.filter((x): x is string => typeof x === "string" && /^\d{4}-\d{2}-\d{2}$/.test(x.trim())).map((x) => x.trim()).slice(0, 64)
+    : undefined;
+  return {
+    kind,
+    ...(times?.length ? { times } : {}),
+    ...(daysOfWeek?.length ? { daysOfWeek } : {}),
+    ...(typeof r.cronExpr === "string" && r.cronExpr.trim() ? { cronExpr: r.cronExpr.trim() } : {}),
+    ...(excludeDates?.length ? { excludeDates } : {}),
+    ...(typeof r.skipWeekends === "boolean" ? { skipWeekends: r.skipWeekends } : {}),
+    ...(typeof r.skipPublicHolidays === "boolean" ? { skipPublicHolidays: r.skipPublicHolidays } : {}),
+    ...(typeof r.tzOffsetMinutes === "number" && Number.isInteger(r.tzOffsetMinutes) ? { tzOffsetMinutes: r.tzOffsetMinutes } : {}),
+    ...(typeof r.paused === "boolean" ? { paused: r.paused } : {}),
+  };
+}
+
 function buildCalendarTaskFromInput(
   input: Record<string, unknown>,
   now: number,
   pinnedTodayKey?: string,
+  resolveAgentKey?: (raw: string) => string,
 ): { task: WorkspaceTask; schedSummary: string } {
   const title = typeof input.title === "string" ? noEmoji(input.title).trim().slice(0, 160) : "";
   if (!title) throw new Error("任务标题不能为空");
+  const recurrence = parseRecurrenceInput(input.recurrence);
+  const rawAction = input.scheduled_action;
+  let scheduledAction: WorkspaceTask["scheduledAction"] | undefined;
+  if (rawAction && typeof rawAction === "object" && !Array.isArray(rawAction)) {
+    const a = rawAction as Record<string, unknown>;
+    const rawAgent = typeof a.agent === "string" ? a.agent.trim() : typeof a.agentKey === "string" ? a.agentKey.trim() : "";
+    const text = typeof a.text === "string" ? a.text.trim().slice(0, 2000) : "";
+    if (a.kind === "send_to_agent" && rawAgent && text) {
+      const resolvedKey = resolveAgentKey ? resolveAgentKey(rawAgent) : rawAgent;
+      scheduledAction = {
+        kind: "send_to_agent",
+        agentKey: resolvedKey,
+        text,
+        enter: a.enter !== false,
+        approvedByUser: true,
+      };
+    }
+  }
   const rawDate = typeof input.date_key === "string" ? input.date_key.trim() : "";
-  const dateKey =
+  let dateKey =
     rawDate === "backlog"
       ? "backlog"
       : rawDate === "today" || !rawDate
@@ -5241,7 +5426,7 @@ function buildCalendarTaskFromInput(
           : (() => {
               throw new Error("date_key 需要是合法的 YYYY-MM-DD 日期、today 或 backlog");
             })();
-  const rawSched = typeof input.scheduled_time === "string" ? input.scheduled_time.trim() : "";
+  let rawSched = typeof input.scheduled_time === "string" ? input.scheduled_time.trim() : "";
   if (rawSched && !TASK_SCHEDULED_TIME_RE.test(rawSched)) {
     throw new Error("scheduled_time 需要是 HH:MM 或 HH:MM-HH:MM，如 09:30 或 14:00-15:00");
   }
@@ -5254,6 +5439,12 @@ function buildCalendarTaskFromInput(
       throw new Error(`trigger_at 不是合法 ISO 时间，例如 2026-12-14T09:30:00${utcOffset(now)}`);
     }
     triggerAt = Math.round(parsed);
+  } else if (recurrence) {
+    const occ = computeNextScheduledOccurrence(recurrence, now, rawSched || "09:00");
+    if (!occ) throw new Error("周期规则在未来 400 天内没有可触发的时间点，请检查 Cron 或排除日期");
+    dateKey = occ.dateKey;
+    rawSched = occ.scheduledTime;
+    triggerAt = occ.triggerAt;
   } else if (rawSched && dateKey !== "backlog") {
     const resolved = zonedDateTimeToEpochMs(dateKey, rawSched);
     if (resolved === null || !Number.isSafeInteger(resolved) || resolved < 0) {
@@ -5298,6 +5489,8 @@ function buildCalendarTaskFromInput(
       : input.trigger_assistant === false && hasScheduleTarget
         ? { triggerAssistant: false }
         : {}),
+    ...(recurrence ? { recurrence } : {}),
+    ...(scheduledAction ? { scheduledAction, assigneeAgentKey: scheduledAction.agentKey } : {}),
     status,
     priority,
     source: "assistant",
