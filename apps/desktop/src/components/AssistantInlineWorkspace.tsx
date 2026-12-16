@@ -128,8 +128,10 @@ export function useMotionPresence(open: boolean, exitMs = 220): {
 } {
   const [mounted, setMounted] = useState(open);
   const [phase, setPhase] = useState<"entering" | "open" | "closing">(open ? "open" : "entering");
+  const mountedRef = useRef(open);
   useEffect(() => {
     if (open) {
+      mountedRef.current = true;
       setMounted(true);
       setPhase("entering");
       let raf2 = 0;
@@ -141,11 +143,14 @@ export function useMotionPresence(open: boolean, exitMs = 220): {
         cancelAnimationFrame(raf2);
       };
     }
-    if (!mounted) return;
+    if (!mountedRef.current) return;
     setPhase("closing");
-    const timer = window.setTimeout(() => setMounted(false), exitMs);
+    const timer = window.setTimeout(() => {
+      mountedRef.current = false;
+      setMounted(false);
+    }, exitMs);
     return () => window.clearTimeout(timer);
-  }, [open, mounted, exitMs]);
+  }, [open, exitMs]);
   return { mounted, phase };
 }
 export type PresetAutomationItem = (typeof PRESET_AUTOMATIONS)[number];

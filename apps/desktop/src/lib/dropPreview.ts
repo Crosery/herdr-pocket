@@ -242,6 +242,84 @@ export function stageWorkspaceDragItem(item: WorkspaceDragItem, targetHostId: st
   };
 }
 
+const RASTER_EXT_BY_MIME: Readonly<Record<string, string>> = {
+  "image/jpeg": "jpg",
+  "image/png": "png",
+  "image/webp": "webp",
+  "image/gif": "gif",
+};
+
+/** Sniffs real raster image format from header magic bytes (mirrors hostd put.ts checks). */
+export function sniffRasterImageMime(b: Uint8Array): "image/jpeg" | "image/png" | "image/webp" | "image/gif" | null {
+  if (b.length > 3 && b[0] === 0xff && b[1] === 0xd8 && b[2] === 0xff) return "image/jpeg";
+  if (
+    b.length > 8 &&
+    b[0] === 0x89 &&
+    b[1] === 0x50 &&
+    b[2] === 0x4e &&
+    b[3] === 0x47 &&
+    b[4] === 0x0d &&
+    b[5] === 0x0a &&
+    b[6] === 0x1a &&
+    b[7] === 0x0a
+  ) {
+    return "image/png";
+  }
+  if (
+    b.length > 6 &&
+    b[0] === 0x47 &&
+    b[1] === 0x49 &&
+    b[2] === 0x46 &&
+    b[3] === 0x38 &&
+    (b[4] === 0x37 || b[4] === 0x39) &&
+    b[5] === 0x61
+  ) {
+    return "image/gif";
+  }
+  if (
+    b.length > 12 &&
+    b[0] === 0x52 &&
+    b[1] === 0x49 &&
+    b[2] === 0x46 &&
+    b[3] === 0x46 &&
+    b[8] === 0x57 &&
+    b[9] === 0x45 &&
+    b[10] === 0x42 &&
+    b[11] === 0x50
+  ) {
+    return "image/webp";
+  }
+  return null;
+}
+
+function alignNameExtension(name: string, ext: string): string {
+  const clean = name.trim() || "image";
+  if (/\.[^./\\]+$/.test(clean)) return clean.replace(/\.[^./\\]+$/, `.${ext}`);
+  return `${clean}.${ext}`;
+}
+
+/**
+ * Aligns a staged `PutFile`'s declared MIME & filename extension with its actual raster magic bytes
+ * so misnamed screenshots (e.g. JPEG/WebP bytes stored as `.png`) never fail hostd validation.
+ */
+export function normalizePutFileMime(put: PutFile): PutFile {
+  const cleanMime = (put.mime || "").split(";")[0]!.trim().toLowerCase();
+  if (!RASTER_MIMES.has(cleanMime) && !cleanMime.startsWith("image/")) return put;
+  if (!put.data) return put;
+  try {
+    // Decode only the first 24 base64 chars (~18 bytes) — enough for every raster header without copying MBs.
+    const headB64 = put.data.slice(0, 24);
+    const padLen = headB64.length % 4 === 0 ? 0 : 4 - (headB64.length % 4);
+    const headBytes = base64ToBytes(headB64 + "=".repeat(padLen));
+    const actual = sniffRasterImageMime(headBytes);
+    if (!actual || actual === cleanMime) return put;
+    const ext = RASTER_EXT_BY_MIME[actual] ?? "jpg";
+    return { ...put, mime: actual, name: alignNameExtension(put.name, ext) };
+  } catch {
+    return put;
+  }
+}
+
 function bytesToBase64(bytes: Uint8Array): string {
   const chunk = 0x8000;
   let bin = "";
@@ -347,14 +425,35 @@ export async function prepareDroppedFiles(
       }
       total += encodedBytes;
     } else if (file.size <= maxFileBytes && file.size <= PUT_LIMITS.fileBytes) {
-      if (total + file.size > maxTotalBytes) {
-        notice = `附件总大小一次最多 ${Math.floor(maxTotalBytes / 1024 / 1024)} MB`;
-        break;
-      }
       const buf = new Uint8Array(await file.arrayBuffer());
-      put = { name, mime: mime || "application/octet-stream", data: bytesToBase64(buf) };
-      encodedBytes = buf.byteLength;
-      total += encodedBytes;
+      const actualRaster = kind === "image" && mime !== "image/svg+xml" ? sniffRasterImageMime(buf) : null;
+      if (kind === "image" && mime !== "image/svg+xml" && RASTER_MIMES.has(mime) && !actualRaster) {
+        // Misnamed non-raster image (e.g. HEIC/AVIF/BMP/TIFF saved with `.png`/`.jpg`): transcode cleanly to JPEG.
+        const encoded = await encodeRasterToJpeg(file);
+        put = encoded.put;
+        encodedBytes = encoded.size;
+        if (encodedBytes > maxFileBytes) {
+          notice = `「${name}」压缩后仍超过 ${Math.floor(maxFileBytes / 1024 / 1024)} MB 上限`;
+          continue;
+        }
+        if (total + encodedBytes > maxTotalBytes) {
+          notice = `附件总大小一次最多 ${Math.floor(maxTotalBytes / 1024 / 1024)} MB`;
+          break;
+        }
+        total += encodedBytes;
+      } else {
+        if (total + buf.byteLength > maxTotalBytes) {
+          notice = `附件总大小一次最多 ${Math.floor(maxTotalBytes / 1024 / 1024)} MB`;
+          break;
+        }
+        const effectiveMime = actualRaster ?? (mime || "application/octet-stream");
+        const effectiveName = actualRaster && actualRaster !== mime
+          ? alignNameExtension(name, RASTER_EXT_BY_MIME[actualRaster] ?? "jpg")
+          : name;
+        put = { name: effectiveName, mime: effectiveMime, data: bytesToBase64(buf) };
+        encodedBytes = buf.byteLength;
+        total += encodedBytes;
+      }
     } else if (file.size <= LARGE_PUT_LIMITS.maxFileBytes) {
       // Large non-image files (e.g. >5 MB videos) stream on send via P2P / chunked upload
       // without loading hundreds of MB of base64 into JS memory during staging.

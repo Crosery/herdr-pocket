@@ -149,6 +149,7 @@ export const AssistantAvatarChooser = memo(function AssistantAvatarChooser({
   const [open, setOpen] = useState(false);
   const [pickerMounted, setPickerMounted] = useState(false);
   const [pickerPhase, setPickerPhase] = useState<"entering" | "open" | "closing">("entering");
+  const pickerMountedRef = useRef(false);
   const [nameDraft, setNameDraft] = useState<string>(customName);
   const [wakeRippleSeq, setWakeRippleSeq] = useState(0);
   const wrapRef = useRef<HTMLDivElement>(null);
@@ -355,19 +356,29 @@ export const AssistantAvatarChooser = memo(function AssistantAvatarChooser({
     }
   }, [effectiveMood, playPop]);
 
-  // Silky two-phase fade/scale presence for the Avatar & Name Picker overlay.
+  // Silky double-rAF two-phase fade/scale presence for the Avatar & Name Picker overlay (zero transitioncancel).
   useEffect(() => {
     if (open) {
+      pickerMountedRef.current = true;
       setPickerMounted(true);
       setPickerPhase("entering");
-      const raf = requestAnimationFrame(() => setPickerPhase("open"));
-      return () => cancelAnimationFrame(raf);
+      let raf2 = 0;
+      const raf1 = requestAnimationFrame(() => {
+        raf2 = requestAnimationFrame(() => setPickerPhase("open"));
+      });
+      return () => {
+        cancelAnimationFrame(raf1);
+        cancelAnimationFrame(raf2);
+      };
     }
-    if (!pickerMounted) return;
+    if (!pickerMountedRef.current) return;
     setPickerPhase("closing");
-    const timer = window.setTimeout(() => setPickerMounted(false), 200);
+    const timer = window.setTimeout(() => {
+      pickerMountedRef.current = false;
+      setPickerMounted(false);
+    }, 200);
     return () => window.clearTimeout(timer);
-  }, [open, pickerMounted]);
+  }, [open]);
 
   useEffect(() => {
     if (!open) return;

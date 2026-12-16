@@ -29,6 +29,7 @@ import {
 } from "./chatQueueLogic";
 import {
   hydrateAttachment,
+  normalizePutFileMime,
   revokeAttachment,
   serializeAttachment,
   type SerializedAttachment,
@@ -614,7 +615,7 @@ async function deliverOutgoing(send: OutgoingSend, delivery: DeliveryMode = "aut
             const uploaded = await rpcCall(
               send.deviceId,
               "terminal.put",
-              { agent: send.agentKey, files: [att.put] },
+              { agent: send.agentKey, files: [normalizePutFileMime(att.put)] },
               30_000,
             );
             if (uploaded.paths[0]) paths.push(uploaded.paths[0]);
@@ -667,7 +668,7 @@ async function deliverOutgoing(send: OutgoingSend, delivery: DeliveryMode = "aut
           ? await rpcCall(
               send.deviceId,
               "terminal.put",
-              { agent: send.agentKey, files: toUpload.map((s) => s.put!) },
+              { agent: send.agentKey, files: toUpload.map((s) => normalizePutFileMime(s.put!)) },
               30_000,
             )
           : { paths: [] as string[] };

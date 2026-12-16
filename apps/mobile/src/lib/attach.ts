@@ -59,6 +59,59 @@ export function addPictures(current: Attachment[], picked: Attachment[]): { list
   return { list, note };
 }
 
+const MOBILE_RASTER_EXT: Readonly<Record<string, string>> = {
+  "image/jpeg": "jpg",
+  "image/png": "png",
+  "image/webp": "webp",
+  "image/gif": "gif",
+};
+
+const B64_ALPHABET = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+
+function decodeBase64Prefix(b64: string): Uint8Array {
+  const clean = b64.slice(0, 24).replace(/[^A-Za-z0-9+/=]/g, "");
+  const pad = clean.length % 4 === 0 ? 0 : 4 - (clean.length % 4);
+  const full = clean + "=".repeat(pad);
+  if (typeof atob === "function") {
+    const bin = atob(full);
+    const out = new Uint8Array(bin.length);
+    for (let i = 0; i < bin.length; i++) out[i] = bin.charCodeAt(i);
+    return out;
+  }
+  const bytes: number[] = [];
+  for (let i = 0; i < full.length; i += 4) {
+    const c1 = B64_ALPHABET.indexOf(full[i]!);
+    const c2 = B64_ALPHABET.indexOf(full[i + 1]!);
+    const c3 = full[i + 2] === "=" ? -1 : B64_ALPHABET.indexOf(full[i + 2]!);
+    const c4 = full[i + 3] === "=" ? -1 : B64_ALPHABET.indexOf(full[i + 3]!);
+    if (c1 < 0 || c2 < 0) break;
+    bytes.push((c1 << 2) | (c2 >> 4));
+    if (c3 >= 0) bytes.push(((c2 & 15) << 4) | (c3 >> 2));
+    if (c4 >= 0) bytes.push(((c3 & 3) << 6) | c4);
+  }
+  return new Uint8Array(bytes);
+}
+
+/** Sniffs real raster MIME from base64 prefix so misnamed system/WeChat screenshots never fail hostd put validation. */
+export function normalizeMobilePutPicture(pic: { name: string; mime: string; data: string }): { name: string; mime: string; data: string } {
+  const cleanMime = (pic.mime || "").split(";")[0]!.trim().toLowerCase();
+  if (!pic.data) return pic;
+  try {
+    const b = decodeBase64Prefix(pic.data);
+    let actual: string | null = null;
+    if (b.length > 3 && b[0] === 0xff && b[1] === 0xd8 && b[2] === 0xff) actual = "image/jpeg";
+    else if (b.length > 8 && b[0] === 0x89 && b[1] === 0x50 && b[2] === 0x4e && b[3] === 0x47 && b[4] === 0x0d && b[5] === 0x0a && b[6] === 0x1a && b[7] === 0x0a) actual = "image/png";
+    else if (b.length > 6 && b[0] === 0x47 && b[1] === 0x49 && b[2] === 0x46 && b[3] === 0x38 && (b[4] === 0x37 || b[4] === 0x39) && b[5] === 0x61) actual = "image/gif";
+    else if (b.length > 12 && b[0] === 0x52 && b[1] === 0x49 && b[2] === 0x46 && b[3] === 0x46 && b[8] === 0x57 && b[9] === 0x45 && b[10] === 0x42 && b[11] === 0x50) actual = "image/webp";
+    if (!actual || actual === cleanMime) return pic;
+    const ext = MOBILE_RASTER_EXT[actual] ?? "jpg";
+    const name = /\.[^./\\]+$/.test(pic.name) ? pic.name.replace(/\.[^./\\]+$/, `.${ext}`) : `${pic.name || "image"}.${ext}`;
+    return { ...pic, mime: actual, name };
+  } catch {
+    return pic;
+  }
+}
+
 export class SendCancelledError extends Error {
   constructor() {
     super("已取消发送");
@@ -83,7 +136,7 @@ export async function sendWithPictures(
   if (pictures.length) {
     try {
       // Pictures are larger than a text: give a slow uplink time to carry them.
-      const r = await call(agent.deviceId, "terminal.put", { agent: agent.key, files: pictures.map(({ name, mime, data }) => ({ name, mime, data })) }, 60_000);
+      const r = await call(agent.deviceId, "terminal.put", { agent: agent.key, files: pictures.map(({ name, mime, data }) => normalizeMobilePutPicture({ name, mime, data })) }, 60_000);
       paths = r.paths;
     } catch (e) {
       const err = e as RelayError;
