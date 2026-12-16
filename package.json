@@ -14,7 +14,8 @@
     "verify:guard": "node scripts/verify/test-guard.mjs",
     "verify:hygiene": "node scripts/verify/hygiene.mjs",
     "verify:nightly": "node scripts/verify/nightly.mjs",
-    "verify:perf": "node scripts/verify/perf.mjs"
+    "verify:perf": "node scripts/verify/perf.mjs",
+    "verify:benchmark": "node scripts/verify/run-benchmarks.mjs"
   },
   "engines": { "node": ">=22.18" }
 }

@@ -200,7 +200,7 @@ const WEB_RESEARCH_RE =
   /(?:上网|搜一下|查资料|看(?:一下|下)?(?:推特|网页|文档|新闻|release)|刷(?:一下|下)?推特|打开网页|AI\s*浏览器|web\s*search)/i;
 const SOCIAL_SUB_RE = /(?:订阅|RSS|社交账号|飞书|微信|Slack|Telegram|Webhook)/i;
 const CODE_OR_BUILD_RE =
-  /(?:改代码|修\s*bug|修复.*(?:代码|报错|编译|崩溃)|重构|写(?:单测|测试|功能|脚本)|跑(?:全量)?测试|提交\s*PR|合入|发版|编译|打包|构建|deploy|refactor|fix\s+(?:bug|test|build))/i;
+  /(?:改代码|修\s*bug|修复.*(?:代码|报错|编译|崩溃|bug|竞态|漏洞|缺陷)|重构|(?:写|新增|补充|实现)[^\n]{0,12}(?:单测|单元测试|测试|功能|脚本|接口|组件|模块)|跑(?:全量)?测试|提交\s*PR|合入|发版|编译|打包|构建|deploy|refactor|fix\s+(?:bug|test|build))/i;
 
 /**
  * Deterministic routing policy distinguishing what the personal assistant MUST handle directly

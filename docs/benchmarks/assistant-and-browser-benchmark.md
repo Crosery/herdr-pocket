@@ -1,0 +1,38 @@
+# 私人助理、AI 浏览器与 OpenCU 真实任务能力 Benchmark 规范
+
+本目录沉淀 Herdr Pocket 面向**真实复杂任务**的持续迭代能力基准（Benchmark），用于检验现有框架、工具预算与提示词是否能高质量完成端到端真实任务，而不是停留在温和单测。
+
+## 一、为什么必须做这套 Benchmark
+
+实机使用中暴露出三类典型架构缺陷：
+1. **短执行 / 过早截断**：固定 `TEXT_TOOL_ROUNDS = 12` 导致访问多窗口交互网站或动态信息流时，第 11 步就被强制注入「这是最后一次查看」，模型被迫看两个窗口就中途放弃。
+2. **看一眼就撤（SPA 骨架误判）**：动态信息流（如社交网站）首次快照尚未完成异步渲染，模型未等待/滚动便草率回报「没内容」。
+3. **非人话 / AI 味与合规免责腔**：缺少基于公开拟人评测标准的反套话约束与对照示例，模型高频输出「这是个人分享，我没验证是否有效」「这是广告说法」「不能说已经看遍了整个网站」「我只停在第一次加载，确实做得不够」等机械审计腔。
+
+## 二、评测维度与公开标准依据
+
+本基准综合参考 **CharacterEval**（角色一致性、对话自然度、情感共情、任务推进）与 **EQ-Bench Anti-Slop**（套话密度、句长突发性/方差、反机械模板）指标，通过 `apps/relay/src/assistant/humanLikeness.ts` 固化可复现评分（0–100）：
+
+| 维度 | 检查项 | 阻断阈值 |
+| --- | --- | --- |
+| AI 套话密度 | 官腔过渡词（值得注意的是/综上所述/总体而言/赋能等）、客服腔收尾 | 命中扣 12–16 分 |
+| 反免责腔 | 法务免责标签（我没验证是否有效/这是广告说法/不能说已经看遍） | 命中即直接判 FAIL |
+| 反半途而废腔 | 还没把整个站看完 / 还没逐个读到 | 命中即直接判 FAIL |
+| 自我审计腔 | 机械检讨报告式道歉 | 命中扣 18 分 |
+| 句式节奏方差 | 连续 4 句以上句长变异系数 CV < 0.16 或日常汇报机械列表占比 > 65% | 命中扣 10–12 分 |
+| 人设一致性 | 禁用 emoji、禁止自称 AI/助理、禁止主人/老板/您 | 命中即阻断 |
+
+## 三、基准套件清单（持续追加）
+
+- `tests/benchmarks/ai-browser-real-world.bench.test.ts`：真实无头 Chromium + `AiBrowserEngine` 端到端基准（桌面式多窗口整站 6 窗口全遍历、异步骨架社交信息流等待与无限滚动、多步筛选与表单提交）。
+- `tests/benchmarks/opencu-workflow.bench.test.ts`：`ComputerUseEngine` 多步桌面操控、工具别名规范化、TCC 权限中文诊断与 64 并发急停隔离。
+- `tests/benchmarks/assistant-deep-execution-and-human-likeness.bench.test.ts`：真实 `Assistant` 引擎 22 步整站深度探索不中断、动态轮次扩张（12 → 36）、3 次同参死循环熔断、16 场景自办 vs 派活路由、CharacterEval + EQ-Bench 拟人自然度正反黄金样本验收。
+
+## 四、运行与持续迭代方式
+
+```sh
+node scripts/verify/run-benchmarks.mjs
+node scripts/verify/run-benchmarks.mjs --json dist/benchmarks/latest.json
+```
+
+每次真实使用中发现新的短执行、浏览器交互失败、OpenCU 卡点或 AI 味话术，都必须先追加为本目录中的永久基准场景，再迭代框架与提示词直至全部通过。

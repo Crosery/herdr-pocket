@@ -378,7 +378,8 @@ export function pluginToolDefs(plugins: AssistantPluginMap, webhooks: AssistantW
         name: "browser_act",
         description:
           "操作已授权开启 AI 浏览器插件的电脑内置跨平台 Chromium 浏览器（与当前助理会话绑定，不干扰其他终端）。" +
-          "默认采用高密度纯文本模式省 token：用 snapshot（自动提取页面可读正文 [Readable Content] 与 @eN 交互元素，支持 scope='viewport'|'full_page'|'subtree'）直接读内容，scroll 时可传 snapshotAfter=true 一步滚动并读取新内容；除非确实需要看图片/视觉样式，绝不要用 screenshot 浪费 token。" +
+          "默认采用高密度纯文本模式省 token：用 snapshot（自动提取页面可读正文 [Readable Content] 与 @eN 交互元素，支持 scope='viewport'|'full_page'|'subtree'）直接读内容；click 和 scroll 强烈建议直接传 snapshotAfter=true，一次完成点击/翻页并拿回最新页面内容，省一半轮次。" +
+          "如果打开动态网页/信息流（如推特、带开场动画的站点）首次快照还在加载或只看到推荐栏，不要看一眼就撤，接着等一下、scroll 或再 snapshot 直到正文出现；用户让你「看遍/详细看整个网站」时，逐个点开所有主要窗口、标签和分区读完再总结。除非确实需要看图片/视觉样式，绝不要用 screenshot 浪费 token。" +
           "可用 op：open/navigate/back/forward/reload、snapshot、click/dblclick/hover、fill/type/select/press/scroll、tabs、screenshot、handoff/takeover/resume/popout/finish。" +
           "遇到登录框、密码或验证码会自动触发 handoff，严禁绕过。",
         input_schema: {

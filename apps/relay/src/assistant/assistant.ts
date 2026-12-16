@@ -383,13 +383,57 @@ const CONTEXT_ITEMS = 30;
 const VOICE_CONTEXT_ITEMS = 6;
 const ACTION_TTL_MS = 10 * 60_000;
 const MAX_TOOL_ROUNDS = 8;
-/** A chat can take more looks than a call: nobody is waiting on the line (reading a long session takes several). */
+/** Base chat tool rounds for lightweight agent checks (preserves assistant-rounds contract). */
 const TEXT_TOOL_ROUNDS = 12;
+/** Expanded budget for interactive browser, computer-use, web, workspace, or whole-site exploration turns. */
+const DEEP_EXPLORATION_TEXT_TOOL_ROUNDS = 36;
+/** Stop extending rounds if the model repeats the exact same tool+arguments this many times in a row. */
+const MAX_CONSECUTIVE_IDENTICAL_TOOL_CALLS = 3;
+/** Output token budgets per occasion (roomy text budget prevents mid-synthesis truncation on deep tasks). */
+const TEXT_MAX_OUTPUT_TOKENS = 3200;
+const CALL_MAX_OUTPUT_TOKENS = 400;
+const WOKEN_MAX_OUTPUT_TOKENS = 1200;
+/** Tools that legitimately require multi-step interactive exploration (sites, feeds, desktop apps, files). */
+const INTERACTIVE_EXPLORATION_TOOLS = new Set([
+  "browser_act",
+  "browser_run",
+  "browser_net",
+  "computer_act",
+  "computer_devices",
+  "web_search",
+  "fetch_webpage",
+  "read_file",
+  "list_files",
+  "inspect_workspace",
+]);
+/** Explicit thoroughness cues in user prompts that merit deep multi-step execution from round 0. */
+const DEEP_EXPLORATION_QUERY_RE =
+  /(?:整个页面|整个网站|全站|都看一遍|全部看一遍|看遍|详细看|仔细看|逐个|挨个|点开看|刷一刷|刷一下|逛一逛|深度调研|完整看|多翻几页|多看一会儿|全流程|把[^\n]{1,16}都看)/;
+
+export function resolveTurnRoundBudget(opts: {
+  occasion: Occasion;
+  explicitMaxRounds?: number;
+  userQuery?: string;
+  usedTools?: readonly string[];
+  stagnated?: boolean;
+}): number {
+  if (opts.explicitMaxRounds !== undefined) return opts.explicitMaxRounds;
+  if (opts.occasion !== "text") return MAX_TOOL_ROUNDS;
+  if (opts.stagnated) return TEXT_TOOL_ROUNDS;
+  if (opts.userQuery && DEEP_EXPLORATION_QUERY_RE.test(opts.userQuery)) {
+    return DEEP_EXPLORATION_TEXT_TOOL_ROUNDS;
+  }
+  if (opts.usedTools?.some((name) => INTERACTIVE_EXPLORATION_TOOLS.has(name))) {
+    return DEEP_EXPLORATION_TEXT_TOOL_ROUNDS;
+  }
+  return TEXT_TOOL_ROUNDS;
+}
+
 /** One tool result as a call keeps it when the model wrote no notes. */
 const NOTE_CHARS = 200;
 /** Said after the last round's results: answer now from what was found. */
 const OUT_OF_ROUNDS: Record<Occasion, string> = {
-  text: "（查的次数用完了，不能再调工具。现在就根据上面已经查到的回答我：查到的说清楚，没查到的直说没查到，要我指明的再问我。）",
+  text: "（查的次数用完了，不能再调工具。现在直接像老朋友聊天那样，把已经查到的重点自然告诉我；真没查到的顺嘴提一句就行，不要堆免责声明，要我指明的再问我。）",
   call: "（查的次数用完了，不能再调工具。现在就按“台词 / --- / 备查”的格式回：台词说清查到了什么、还缺什么，备查写已经查到的事实。）",
   woken: "（不能再查了，按格式回。）",
 };
@@ -1403,7 +1447,11 @@ export class Assistant {
       pluginPromptHints(plugins);
     const allTools = [...filterBuiltinToolsByPlugins(TOOLS, plugins), ...pluginToolDefs(plugins, webhooks)];
     const tools = opts.allow ? allTools.filter((t) => opts.allow!.has(t.name)) : allTools;
-    const rounds = opts.maxRounds ?? (opts.occasion === "text" ? TEXT_TOOL_ROUNDS : MAX_TOOL_ROUNDS);
+    let rounds = resolveTurnRoundBudget({
+      occasion: opts.occasion,
+      explicitMaxRounds: opts.maxRounds,
+      userQuery: currentUserQuery,
+    });
     const routeEval = currentUserQuery ? evaluateAssistantSelfVsDelegate(currentUserQuery) : null;
     const rootSpan: AssistantSpanHandle = this.telemetryTree.startTrace("turn", `assistant.${opts.occasion}`, {
       occasion: opts.occasion,
@@ -1457,7 +1505,7 @@ export class Assistant {
         messages,
         tools,
         toolChoice: override?.toolChoice,
-        maxTokens: opts.occasion === "text" ? 1500 : opts.occasion === "call" ? 400 : 1200,
+        maxTokens: opts.occasion === "text" ? TEXT_MAX_OUTPUT_TOKENS : opts.occasion === "call" ? CALL_MAX_OUTPUT_TOKENS : WOKEN_MAX_OUTPUT_TOKENS,
         signal: opts.signal,
         onReasoning: () => {
           if (!live && !notedReasoning && reportBusy) {
@@ -1477,6 +1525,9 @@ export class Assistant {
     };
     let text = "";
     let nudged = false;
+    let lastCallSignature = "";
+    let identicalCallStreak = 0;
+    let stagnated = false;
     for (let round = 0; round < rounds; round++) {
       currentRound = round;
       const res = await answer();
@@ -1493,7 +1544,7 @@ export class Assistant {
           const nudge =
             opts.occasion === "woken"
               ? "（你刚才还没有调用工具。现在直接调用 read_agent 查看对话或终端，拿到结果后按“成了 / 要你定 / 没成 / 不用说”格式回。）"
-              : "（你刚才只说了要去查看，还没有调用任何工具。现在直接并行调用工具（如 read_agent / list_agents），拿到结果后再回答我。）";
+              : "（你刚才只说了要去查看，还没有调用任何工具。现在直接并行调用工具（如 read_agent / list_agents / browser_act），拿到结果后再回答我。）";
           messages.push(
             { role: "assistant", content: text, ...(res.reasoning ? { reasoning: res.reasoning } : {}) },
             { role: "user", content: nudge },
@@ -1547,6 +1598,35 @@ export class Assistant {
           for (const img of item.images) {
             results.push({ type: "image", mimeType: img.mimeType, data: img.data });
           }
+        }
+      }
+      const roundSig = calls
+        .map((c) => `${c.name}:${JSON.stringify(c.input ?? {})}`)
+        .join("|");
+      if (roundSig === lastCallSignature) {
+        identicalCallStreak += 1;
+      } else {
+        lastCallSignature = roundSig;
+        identicalCallStreak = 1;
+      }
+      if (identicalCallStreak >= MAX_CONSECUTIVE_IDENTICAL_TOOL_CALLS && calls.some((c) => INTERACTIVE_EXPLORATION_TOOLS.has(c.name))) {
+        stagnated = true;
+        results.push({
+          type: "text",
+          text: "（同样的操作已连续重复 3 次，不要再原地重复；换一个还没点过的入口/往下滚，或者直接把已经看到的结果自然告诉我。）",
+        });
+      }
+      if (opts.maxRounds === undefined && opts.occasion === "text") {
+        const targetBudget = resolveTurnRoundBudget({
+          occasion: opts.occasion,
+          userQuery: currentUserQuery,
+          usedTools: used,
+          stagnated,
+        });
+        if (!stagnated && targetBudget > rounds) {
+          rounds = targetBudget;
+        } else if (stagnated && rounds > round + 2) {
+          rounds = round + 2;
         }
       }
       if (reportBusy) this.setBusy(true, "在整理");
