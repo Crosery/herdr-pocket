@@ -1934,17 +1934,19 @@ export class AgentSessionRestorer {
           extractSessionIdFromArgv(term.foreground?.argv) === id) return { ...agent, sessionKey };
       return agent;
     }
-    if (occupied?.has(identity) || !isActualBareShell(term, agent) || (term.foreground?.pid && term.pid && term.foreground.pid !== term.pid) ||
+    if (occupied?.has(identity) || !isActualBareShell(term, agent) || typeof term.pid !== "number" ||
+        (term.foreground?.pid && term.foreground.pid !== term.pid) ||
         (entry.observedBareShellPid != null && entry.observedBareShellPid === term.pid && !entry.passiveBareShell)) return agent;
     const reboot = !!entry.shellBootKey && entry.shellBootKey !== this.bootKey();
-    const exited = entry.exitedToShellAt != null || (!reboot && term.pid != null && entry.shellPid === term.pid);
+    const exited = entry.exitedToShellAt != null || (!reboot && (entry.shellPid == null || entry.shellPid === term.pid));
+    if (exited) return agent;
     const view: Agent = {
       key: agent.key, deviceId: agent.deviceId, localId: agent.localId, source: agent.source,
       harness: entry.harness, title: entry.title ?? agent.title, name: agent.name,
       where: agent.where ?? entry.where, cwd: entry.cwd ?? agent.cwd, model: entry.model,
       sessionKey, sessionClearedAt: entry.sessionClearedAt, updatedAt: agent.updatedAt,
       status: "idle", isShell: false, restoredQuiet: true, dormant: true,
-      dormantReason: exited ? "exited" : reboot ? "reboot" : "sleeping",
+      dormantReason: reboot ? "reboot" : "sleeping",
     };
     this.dormantOwners.set(view, { ...term, labels: { ...term.labels }, argv: term.argv?.slice() });
     return view;
