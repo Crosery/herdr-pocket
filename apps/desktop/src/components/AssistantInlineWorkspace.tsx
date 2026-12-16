@@ -2,6 +2,7 @@ import { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useStat
 import QRCode from "qrcode";
 import {
   Activity,
+  ArrowLeft,
   Bell,
   Calendar,
   Check,
@@ -11,6 +12,7 @@ import {
   ExternalLink,
   Globe,
   Inbox,
+  KeyRound,
   Mail,
   MoreHorizontal,
   Phone,
@@ -22,13 +24,13 @@ import {
   QrCode,
   RefreshCw,
   Rss,
-  Send,
   ShieldCheck,
   Sparkles,
   Trash2,
   Webhook,
   X,
 } from "lucide-react";
+import { SocialBrandIcon, type SocialBrandId } from "./SocialBrandIcons";
 import type {
   AcpFallbackCandidate,
   AcpHarnessInfoView,
@@ -584,86 +586,160 @@ export function AssistantInlineOnboarding({
   );
 }
 
-const SOCIAL_QR_CARDS: ReadonlyArray<{
-  platform: SocialQrPlatform;
+interface SocialPlatformSpec {
+  id: SocialBrandId;
   kind: SocialAccountKind;
   name: string;
-  badge: string;
-  desc: string;
-}> = [
-  { platform: "wechat", kind: "wechat", name: "微信", badge: "扫码即用", desc: "免配公网与密钥，扫码后即可双向对话与提醒" },
-  { platform: "feishu", kind: "feishu", name: "飞书 / Lark", badge: "自动建应用", desc: "扫码一键创建自建机器人，长连接实时收发" },
-  { platform: "wecom", kind: "wechat", name: "企业微信", badge: "智能机器人", desc: "扫码生成企微机器人，支持工作群与私聊回传" },
-  { platform: "dingtalk", kind: "webhook", name: "钉钉", badge: "扫码授权", desc: "扫码注册机器人应用，群内 @ 即可唤醒助理" },
-];
-
-const SOCIAL_CREDENTIAL_GUIDES: ReadonlyArray<{
-  kind: SocialAccountKind;
-  name: string;
-  mode: string;
-  desc: string;
+  tagline: string;
+  qrPlatform?: SocialQrPlatform;
+  qrHint?: string;
   portalUrl?: string;
   portalLabel?: string;
+  endpointLabel: string;
+  endpointPlaceholder: string;
   steps: readonly string[];
-}> = [
+}
+
+const SOCIAL_PLATFORMS: readonly SocialPlatformSpec[] = [
   {
+    id: "wechat",
+    kind: "wechat",
+    name: "微信",
+    tagline: "扫码即连，私聊收发消息与提醒",
+    qrPlatform: "wechat",
+    qrHint: "打开手机微信扫一扫，确认后自动完成绑定。",
+    endpointLabel: "微信网关或桥接地址",
+    endpointPlaceholder: "https://...",
+    steps: ["若暂不使用扫码，可填写已部署的微信桥接地址", "填写备注名，区分个人号或工作号", "保存后点击测试确认链路连通"],
+  },
+  {
+    id: "feishu",
+    kind: "feishu",
+    name: "飞书 / Lark",
+    tagline: "扫码一键初始化机器人，也支持填凭证",
+    qrPlatform: "feishu",
+    qrHint: "用手机飞书或 Lark 扫一扫，确认创建机器人后自动接入。",
+    portalUrl: "https://open.feishu.cn/app",
+    portalLabel: "打开飞书开放平台",
+    endpointLabel: "Webhook / 机器人地址",
+    endpointPlaceholder: "https://open.feishu.cn/open-apis/bot/v2/hook/...",
+    steps: ["在飞书开放平台或群设置中创建自定义机器人 / 自建应用", "复制机器人 Webhook 或应用地址粘贴到下方", "保存并点击测试，确认机器人可正常推送"],
+  },
+  {
+    id: "wecom",
+    kind: "wechat",
+    name: "企业微信",
+    tagline: "扫码创建智能机器人，同步工作群消息",
+    qrPlatform: "wecom",
+    qrHint: "用企业微信扫一扫，确认创建智能机器人后自动接入。",
+    portalUrl: "https://work.weixin.qq.com/",
+    portalLabel: "打开企业微信管理台",
+    endpointLabel: "群机器人 Webhook 地址",
+    endpointPlaceholder: "https://qyapi.weixin.qq.com/cgi-bin/webhook/send?key=...",
+    steps: ["在企业微信群中添加群机器人或创建自建应用", "复制 Webhook 地址粘贴到下方", "保存后点击测试确认群内可收到通知"],
+  },
+  {
+    id: "dingtalk",
+    kind: "webhook",
+    name: "钉钉",
+    tagline: "扫码初始化机器人，群内 @ 唤醒助理",
+    qrPlatform: "dingtalk",
+    qrHint: "用手机钉钉扫一扫，确认初始化机器人后自动接入。",
+    portalUrl: "https://open-dev.dingtalk.com/",
+    portalLabel: "打开钉钉开放平台",
+    endpointLabel: "钉钉机器人 Webhook 地址",
+    endpointPlaceholder: "https://oapi.dingtalk.com/robot/send?access_token=...",
+    steps: ["在钉钉开放平台或群设置中新建机器人", "复制 Webhook 地址粘贴到下方", "保存后点击测试验证投递"],
+  },
+  {
+    id: "qq",
     kind: "qq",
-    name: "QQ 机器人",
-    mode: "桥接 / Bot",
-    desc: "接入 QQ 开放平台机器人或 OneBot 桥接，支持私聊与群聊通知。",
+    name: "QQ",
+    tagline: "接入 QQ 开放平台机器人或桥接服务",
     portalUrl: "https://q.qq.com/",
     portalLabel: "打开 QQ 开放平台",
-    steps: ["登录 QQ 开放平台创建机器人应用", "复制 AppID / 桥接地址粘贴至下方", "保存后点击测试，验证收发通道"],
+    endpointLabel: "机器人桥接地址或 AppID",
+    endpointPlaceholder: "https://... 或 OneBot / 机器人地址",
+    steps: ["登录 QQ 开放平台创建机器人并拿到 AppID / 桥接地址", "将地址粘贴到下方输入框", "保存并点击测试，验证私聊与群聊收发"],
   },
   {
+    id: "telegram",
     kind: "telegram",
     name: "Telegram",
-    mode: "Bot 长轮询",
-    desc: "无需公网地址，30 秒拿到 Bot Token 即可随时在手机与助理对话。",
+    tagline: "填入 Bot Token，无需公网地址直接对话",
     portalUrl: "https://t.me/BotFather",
     portalLabel: "前往 @BotFather",
-    steps: ["在 Telegram 中打开 @BotFather 并发送 /newbot", "复制返回的 Bot Token 或桥接地址填入下方", "保存并测试，给机器人发一条消息即刻启用"],
+    endpointLabel: "Bot Token 或网关地址",
+    endpointPlaceholder: "https://api.telegram.org/bot<TOKEN>/...",
+    steps: ["在 Telegram 打开 @BotFather 发送 /newbot 创建机器人", "复制 Bot Token 或桥接地址填入下方", "保存后点击测试，给机器人发一条消息即可开始"],
   },
   {
+    id: "slack",
     kind: "slack",
     name: "Slack",
-    mode: "Socket Mode",
-    desc: "长连接免反代，私聊直接回复，频道内 @ 即可协同。",
+    tagline: "绑定频道机器人或 Webhook 接收提醒",
     portalUrl: "https://api.slack.com/apps",
     portalLabel: "打开 Slack Apps",
-    steps: ["在 Slack Apps 创建应用并开启 Socket Mode", "填入 Incoming Webhook 或机器人地址", "保存后点击测试即可收发频道提醒"],
+    endpointLabel: "Incoming Webhook 地址",
+    endpointPlaceholder: "https://hooks.slack.com/services/...",
+    steps: ["在 Slack Apps 创建应用并启用 Incoming Webhooks", "复制目标频道的 Webhook URL 粘贴到下方", "保存并点击测试验证消息投递"],
   },
   {
+    id: "discord",
     kind: "discord",
     name: "Discord",
-    mode: "Webhook / Bot",
-    desc: "适合开源社区与个人工作区，实时同步构建、任务与讨论摘要。",
+    tagline: "同步频道讨论与任务进度摘要",
     portalUrl: "https://discord.com/developers/applications",
-    portalLabel: "打开 Developer Portal",
-    steps: ["在频道设置 → 整合中创建 Webhook 或 Bot", "复制 Webhook URL 粘贴至下方", "保存后点击测试验证消息投递"],
+    portalLabel: "打开 Discord 开发者平台",
+    endpointLabel: "频道 Webhook 地址",
+    endpointPlaceholder: "https://discord.com/api/webhooks/...",
+    steps: ["在频道设置 → 整合中创建 Webhook", "复制 Webhook URL 粘贴到下方", "保存并点击测试确认通知送达"],
   },
   {
+    id: "email",
     kind: "email",
     name: "电子邮件",
-    mode: "入站转发",
-    desc: "自动汇总重要邮件与待回复线程，错过不再漏看。",
-    steps: ["填写转发邮箱或入站桥接地址", "在备注里说明需要优先提醒的发件人或主题", "保存后即可纳入每日摘要与提醒"],
+    tagline: "汇总重要邮件并提醒待回复线程",
+    endpointLabel: "转发邮箱或入站地址",
+    endpointPlaceholder: "inbox@example.com",
+    steps: ["填入用于转发摘要或接收通知的邮箱地址", "可在备注里写明重点关注的发件人或主题", "保存后即可纳入每日摘要与提醒"],
   },
   {
+    id: "webhook",
     kind: "webhook",
     name: "自定义 Webhook",
-    mode: "HTTP 推送",
-    desc: "对接内部告警、监控服务或自建消息网关。",
-    steps: ["填入接收推送的 HTTPS 地址", "可填写过滤说明（如仅转发高优告警）", "保存并点击测试确认链路畅通"],
+    tagline: "对接内部告警或自建消息接口",
+    endpointLabel: "HTTPS 回调地址",
+    endpointPlaceholder: "https://...",
+    steps: ["填入接收 POST 推送的 HTTPS 地址", "按需填写备注说明用途", "保存后点击测试验证接口可达"],
   },
 ];
+
+function brandForConnector(c: AssistantConnectorConfig): SocialBrandId {
+  const lbl = (c.label || "").toLowerCase();
+  const ep = (c.endpoint || "").toLowerCase();
+  if (lbl.includes("企业微信") || ep.startsWith("wecom://") || ep.includes("qyapi.weixin.qq.com")) return "wecom";
+  if (lbl.includes("钉钉") || ep.startsWith("dingtalk://") || ep.includes("dingtalk.com")) return "dingtalk";
+  if (c.kind === "wechat") return "wechat";
+  if (c.kind === "feishu") return "feishu";
+  if (c.kind === "qq") return "qq";
+  if (c.kind === "telegram") return "telegram";
+  if (c.kind === "slack") return "slack";
+  if (c.kind === "discord") return "discord";
+  if ((c.kind as string) === "email") return "email";
+  return "webhook";
+}
+
+function connectorMatchesSpec(c: AssistantConnectorConfig, spec: SocialPlatformSpec): boolean {
+  return brandForConnector(c) === spec.id;
+}
 
 export function AssistantSocialAccountsSpace() {
   const toast = useToast();
   const cfg = assistantConfigStore.use(s => s.config);
   const loading = assistantConfigStore.use(s => s.loading);
-  const [addingConn, setAddingConn] = useState(false);
-  const [connKind, setConnKind] = useState<SocialAccountKind>("feishu");
+  const [selectedBrand, setSelectedBrand] = useState<SocialBrandId | null>(null);
+  const [setupMode, setSetupMode] = useState<"qr" | "manual">("qr");
   const [connLabel, setConnLabel] = useState("");
   const [connEndpoint, setConnEndpoint] = useState("");
   const [connNote, setConnNote] = useState("");
@@ -672,18 +748,48 @@ export function AssistantSocialAccountsSpace() {
   const [testResults, setTestResults] = useState<Record<string, { ok: boolean; message: string }>>({});
   const [qrAttempt, setQrAttempt] = useState<SocialProvisionAttemptView | null>(null);
   const [qrImageUrl, setQrImageUrl] = useState<string | null>(null);
-  const [qrStarting, setQrStarting] = useState<SocialQrPlatform | null>(null);
+  const [qrStarting, setQrStarting] = useState(false);
+  const [qrError, setQrError] = useState<string | null>(null);
   const [qrCompletingDemo, setQrCompletingDemo] = useState(false);
   const activeAttemptIdRef = useRef<string | null>(null);
 
   const allConnectors = cfg?.connectors ?? [];
   const socialConnectors = allConnectors.filter((c) => c.kind !== "rss");
-  const activePreset = SOCIAL_ACCOUNT_PRESETS.find((p) => p.kind === connKind) ?? SOCIAL_ACCOUNT_PRESETS[0]!;
-  const activeGuide = SOCIAL_CREDENTIAL_GUIDES.find((g) => g.kind === connKind);
+  const activeSpec = selectedBrand ? SOCIAL_PLATFORMS.find((p) => p.id === selectedBrand) ?? null : null;
+  const activePlatformConns = activeSpec ? socialConnectors.filter((c) => connectorMatchesSpec(c, activeSpec)) : [];
 
   useEffect(() => {
     activeAttemptIdRef.current = qrAttempt?.id ?? null;
   }, [qrAttempt?.id]);
+
+  const stopActiveQr = useCallback(() => {
+    if (activeAttemptIdRef.current) {
+      void cancelSocialProvision(activeAttemptIdRef.current);
+      activeAttemptIdRef.current = null;
+    }
+    setQrAttempt(null);
+    setQrImageUrl(null);
+    setQrError(null);
+  }, []);
+
+  const startQrFor = useCallback(async (platform: SocialQrPlatform) => {
+    stopActiveQr();
+    setQrStarting(true);
+    setQrError(null);
+    try {
+      const attempt = await startSocialProvision(platform);
+      setQrAttempt(attempt);
+      if (attempt.status === "failed" && attempt.error) {
+        setQrError(attempt.error);
+      }
+    } catch (e) {
+      const msg = assistantActionError(e, "暂时无法生成二维码，可重试或切换到手动填凭证");
+      setQrError(msg);
+      setQrAttempt(null);
+    } finally {
+      setQrStarting(false);
+    }
+  }, [stopActiveQr]);
 
   useEffect(() => {
     const url = qrAttempt?.qrUrl;
@@ -697,7 +803,10 @@ export function AssistantSocialAccountsSpace() {
         if (alive) setQrImageUrl(dataUrl);
       })
       .catch(() => {
-        if (alive) setQrImageUrl(null);
+        if (alive) {
+          setQrImageUrl(null);
+          setQrError("二维码渲染失败，请刷新重试或改用手动填凭证");
+        }
       });
     return () => {
       alive = false;
@@ -710,18 +819,28 @@ export function AssistantSocialAccountsSpace() {
     if (!id || !status) return;
     if (status !== "starting" && status !== "pending" && status !== "scanned" && status !== "slow_down") return;
     let alive = true;
-    const timer = window.setInterval(() => {
+    let consecutiveErrs = 0;
+    const runPoll = () => {
       void pollSocialProvision(id)
         .then((next) => {
           if (!alive || activeAttemptIdRef.current !== id) return;
+          consecutiveErrs = 0;
           setQrAttempt(next);
+          if (next.status === "failed" && next.error) setQrError(next.error);
           if (next.status === "connected") {
-            toast(`已成功接入「${next.connectorLabel || "社交账号"}」`);
+            toast(`已接入「${next.connectorLabel || "社交账号"}」`);
             void loadAssistantConfig();
           }
         })
-        .catch(() => {});
-    }, status === "slow_down" ? 4000 : 1800);
+        .catch((err) => {
+          if (!alive || activeAttemptIdRef.current !== id) return;
+          consecutiveErrs += 1;
+          if (consecutiveErrs >= 3) {
+            setQrError(assistantActionError(err, "扫码状态同步中断，请刷新二维码或改用手动凭证"));
+          }
+        });
+    };
+    const timer = window.setInterval(runPoll, status === "starting" ? 600 : status === "slow_down" ? 4000 : 1800);
     return () => {
       alive = false;
       window.clearInterval(timer);
@@ -736,30 +855,34 @@ export function AssistantSocialAccountsSpace() {
     };
   }, []);
 
-  const handleStartQr = async (platform: SocialQrPlatform) => {
-    if (qrAttempt?.id) {
-      void cancelSocialProvision(qrAttempt.id);
-    }
-    setQrStarting(platform);
-    setQrImageUrl(null);
-    setAddingConn(false);
-    try {
-      const attempt = await startSocialProvision(platform);
-      setQrAttempt(attempt);
-    } catch (e) {
-      toast(assistantActionError(e, "暂时无法生成扫码二维码，可改用下方手动凭证接入"), true);
-      setQrAttempt(null);
-    } finally {
-      setQrStarting(null);
+  const openPlatform = (spec: SocialPlatformSpec, preferredMode?: "qr" | "manual") => {
+    stopActiveQr();
+    setSelectedBrand(spec.id);
+    setConnLabel(spec.name);
+    setConnEndpoint("");
+    setConnNote("");
+    if (spec.qrPlatform && preferredMode !== "manual") {
+      setSetupMode("qr");
+      void startQrFor(spec.qrPlatform);
+    } else {
+      setSetupMode("manual");
     }
   };
 
-  const handleCancelQr = () => {
-    if (qrAttempt?.id) {
-      void cancelSocialProvision(qrAttempt.id);
+  const leavePlatform = () => {
+    stopActiveQr();
+    setSelectedBrand(null);
+  };
+
+  const switchSetupMode = (mode: "qr" | "manual") => {
+    setSetupMode(mode);
+    if (mode === "qr" && activeSpec?.qrPlatform) {
+      if (!qrAttempt || qrAttempt.platform !== activeSpec.qrPlatform || qrAttempt.status === "failed" || qrAttempt.status === "expired") {
+        void startQrFor(activeSpec.qrPlatform);
+      }
+    } else {
+      stopActiveQr();
     }
-    setQrAttempt(null);
-    setQrImageUrl(null);
   };
 
   const handleCompleteDemoQr = async () => {
@@ -796,10 +919,11 @@ export function AssistantSocialAccountsSpace() {
   };
 
   const handleAddConnector = async () => {
-    const label = connLabel.trim() || activePreset.label;
+    if (!activeSpec) return;
+    const label = connLabel.trim() || activeSpec.name;
     const nextItem: AssistantConnectorConfig = {
       id: `conn_${crypto.randomUUID()}`,
-      kind: connKind as AssistantConnectorConfig["kind"],
+      kind: activeSpec.kind as AssistantConnectorConfig["kind"],
       role: "im",
       label,
       enabled: true,
@@ -807,10 +931,8 @@ export function AssistantSocialAccountsSpace() {
       ...(connNote.trim() ? { note: connNote.trim() } : {}),
     };
     if (!await handleSaveConnectors([...allConnectors, nextItem], `已连接「${label}」`)) return;
-    setConnLabel("");
     setConnEndpoint("");
     setConnNote("");
-    setAddingConn(false);
   };
 
   const handleTestConnector = async (c: AssistantConnectorConfig) => {
@@ -824,18 +946,229 @@ export function AssistantSocialAccountsSpace() {
     }
   };
 
-  const openManualFormFor = (kind: SocialAccountKind, customLabel?: string) => {
-    handleCancelQr();
-    setConnKind(kind);
-    const found = SOCIAL_ACCOUNT_PRESETS.find((p) => p.kind === kind);
-    setConnLabel(customLabel || found?.label || "");
-    setAddingConn(true);
-  };
+  if (activeSpec) {
+    return (
+      <div className="v3-asst-inline-page" data-testid="assistant-connector-space">
+      <div className="stack" style={{ gap: 12 }} data-testid="social-platform-detail">
+        <div className="v3-social-detail-head">
+          <button
+            type="button"
+            className="v3-social-detail-back"
+            data-testid="social-detail-back"
+            onClick={leavePlatform}
+          >
+            <ArrowLeft size={13} />
+            <span>所有平台</span>
+          </button>
+          {activeSpec.portalUrl ? (
+            <a
+              className="v3-social-portal-link"
+              href={activeSpec.portalUrl}
+              target="_blank"
+              rel="noreferrer"
+            >
+              <span>{activeSpec.portalLabel || "打开官方后台"}</span>
+              <ExternalLink size={11} />
+            </a>
+          ) : null}
+        </div>
+
+        <div className="v3-social-detail-hero">
+          <SocialBrandIcon brand={activeSpec.id} size={36} />
+          <div>
+            <strong>{activeSpec.name}</strong>
+            <span>{activeSpec.tagline}</span>
+          </div>
+        </div>
+
+        {activePlatformConns.length > 0 ? (
+          <div className="stack" style={{ gap: 8 }}>
+            <span className="v3-social-section-label">已接入账号</span>
+            {activePlatformConns.map((c) => {
+              const result = testResults[c.id];
+              return (
+                <div key={c.id} className="v3-asst-preset-row">
+                  <div className="v3-asst-preset-meta">
+                    <div className="row" style={{ gap: 6, alignItems: "center" }}>
+                      <strong>{c.label}</strong>
+                      <PocketBadge tone={c.enabled ? "mint" : "neutral"}>{c.enabled ? "已启用" : "已暂停"}</PocketBadge>
+                    </div>
+                    <span className="faint mono">
+                      {result ? result.message : (c.note || c.accountHint || (c.endpoint ? "已填写连接地址" : "等待消息"))}
+                    </span>
+                  </div>
+                  <div className="row" style={{ gap: 6, alignItems: "center" }}>
+                    <PocketButton
+                      size="sm"
+                      variant="ghost"
+                      disabled={testingId === c.id}
+                      onClick={() => void handleTestConnector(c)}
+                    >
+                      {testingId === c.id ? <Loader2 size={12} className="pk-spin" /> : null}
+                      <span>测试</span>
+                    </PocketButton>
+                    <PocketSwitch
+                      disabled={saving}
+                      checked={c.enabled}
+                      label={c.label}
+                      onCheckedChange={(checked) =>
+                        void handleSaveConnectors(
+                          allConnectors.map((x) => (x.id === c.id ? { ...x, enabled: checked } : x)),
+                          `${c.label} 已${checked ? "启用" : "暂停"}`,
+                        )
+                      }
+                    />
+                    <PocketButton
+                      size="sm"
+                      variant="ghost"
+                      aria-label={`移除${c.label}`}
+                      disabled={saving}
+                      onClick={() =>
+                        void handleSaveConnectors(
+                          allConnectors.filter((x) => x.id !== c.id),
+                          `已移除「${c.label}」`,
+                        )
+                      }
+                    >
+                      <Trash2 size={13} />
+                    </PocketButton>
+                  </div>
+                </div>
+              );
+            })}
+          </div>
+        ) : null}
+
+        {activeSpec.qrPlatform ? (
+          <div className="v3-social-mode-tabs" role="tablist" aria-label="接入方式">
+            <button
+              type="button"
+              role="tab"
+              aria-selected={setupMode === "qr"}
+              data-testid="social-mode-qr"
+              className={`v3-social-mode-tab${setupMode === "qr" ? " is-active" : ""}`}
+              onClick={() => switchSetupMode("qr")}
+            >
+              <QrCode size={14} />
+              <span>扫码快速初始化</span>
+            </button>
+            <button
+              type="button"
+              role="tab"
+              aria-selected={setupMode === "manual"}
+              data-testid="social-mode-manual"
+              className={`v3-social-mode-tab${setupMode === "manual" ? " is-active" : ""}`}
+              onClick={() => switchSetupMode("manual")}
+            >
+              <KeyRound size={14} />
+              <span>手动填凭证</span>
+            </button>
+          </div>
+        ) : null}
+
+        {activeSpec.qrPlatform && setupMode === "qr" ? (
+          <div className="v3-social-qr-center" data-testid="social-qr-provision-stage">
+            <div className="v3-social-qr-frame">
+              {qrImageUrl ? (
+                <img src={qrImageUrl} alt={`${activeSpec.name}扫码二维码`} width={184} height={184} />
+              ) : qrAttempt?.status === "connected" ? (
+                <div className="v3-social-qr-placeholder is-ok">
+                  <Check size={28} />
+                  <span>已接入</span>
+                </div>
+              ) : qrError || qrAttempt?.status === "failed" || qrAttempt?.status === "expired" ? (
+                <div className="v3-social-qr-placeholder is-err">
+                  <span>{qrError || qrAttempt?.error || "二维码已失效"}</span>
+                </div>
+              ) : (
+                <div className="v3-social-qr-placeholder">
+                  <Loader2 size={20} className="pk-spin" />
+                  <span>正在申请二维码…</span>
+                </div>
+              )}
+            </div>
+            <p className="v3-social-qr-instr">
+              {activeSpec.qrHint || qrAttempt?.instruction}
+            </p>
+            <span className="faint" style={{ fontSize: 12 }}>
+              {qrError || qrAttempt?.statusText || (qrStarting ? "正在连接平台…" : "等待扫码")}
+            </span>
+            <div className="row" style={{ gap: 8, flexWrap: "wrap", justifyContent: "center" }}>
+              {qrAttempt?.demoMode && qrAttempt.status !== "connected" ? (
+                <PocketButton
+                  size="sm"
+                  variant="primary"
+                  data-testid="social-qr-demo-confirm"
+                  disabled={qrCompletingDemo}
+                  onClick={() => void handleCompleteDemoQr()}
+                >
+                  <Check size={12} />
+                  <span>{qrCompletingDemo ? "接入中…" : "模拟扫码确认"}</span>
+                </PocketButton>
+              ) : null}
+              <PocketButton
+                size="sm"
+                variant="soft"
+                data-testid="social-qr-refresh"
+                disabled={qrStarting}
+                onClick={() => void startQrFor(activeSpec.qrPlatform!)}
+              >
+                <RefreshCw size={12} />
+                <span>{qrStarting ? "申请中…" : "刷新二维码"}</span>
+              </PocketButton>
+            </div>
+          </div>
+        ) : (
+          <div className="v3-asst-conn-form" data-testid="social-account-inline-form">
+            <div className="v3-social-guide-box">
+              <strong>快速接入步骤</strong>
+              <ol>
+                {activeSpec.steps.map((step) => (
+                  <li key={step}>{step}</li>
+                ))}
+              </ol>
+            </div>
+            <div className="stack" style={{ gap: 4 }}>
+              <label className="faint">名称</label>
+              <PocketInput
+                value={connLabel}
+                onChange={(e) => setConnLabel(e.target.value)}
+                placeholder={`例如：${activeSpec.name}工作群`}
+              />
+            </div>
+            <div className="stack" style={{ gap: 4 }}>
+              <label className="faint">{activeSpec.endpointLabel}</label>
+              <PocketInput
+                mono
+                value={connEndpoint}
+                onChange={(e) => setConnEndpoint(e.target.value)}
+                placeholder={activeSpec.endpointPlaceholder}
+              />
+            </div>
+            <div className="stack" style={{ gap: 4 }}>
+              <label className="faint">备注（可选）</label>
+              <PocketInput
+                value={connNote}
+                onChange={(e) => setConnNote(e.target.value)}
+                placeholder="例如：仅提醒 @我 的消息"
+              />
+            </div>
+            <div className="row" style={{ justifyContent: "flex-end", gap: 8 }}>
+              <PocketButton size="sm" variant="primary" disabled={saving || !cfg} onClick={() => void handleAddConnector()}>
+                保存并连接
+              </PocketButton>
+            </div>
+          </div>
+        )}
+      </div>
+      </div>
+    );
+  }
 
   return (
     <div className="v3-asst-inline-page" data-testid="assistant-connector-space">
-      <div className="faint" style={{ fontSize: 12.5, lineHeight: 1.55 }}>
-        扫码即可一键接入常用聊天软件，无需公网地址与繁琐设置；让小羊直接帮你收发消息、汇总群聊并主动回传任务进度。
+      <div className="faint" style={{ fontSize: 12.5, lineHeight: 1.5 }}>
+        点选下方平台即可快速接入，支持扫码自动初始化机器人或手动填写凭证。
       </div>
       {!cfg && <div className="row">
         <span className="faint">{loading ? "正在读取…" : "暂时无法读取社交账号"}</span>
@@ -844,375 +1177,85 @@ export function AssistantSocialAccountsSpace() {
         }}>重新加载</PocketButton>
       </div>}
 
-      <PocketCard>
-        <div className="stack" style={{ gap: 10 }}>
-          <div className="row" style={{ justifyContent: "space-between", alignItems: "center" }}>
-            <div className="v3-asst-card-title">
-              <QrCode size={15} />
-              <strong>扫码快速接入</strong>
-              <PocketBadge tone="mint">免配密钥</PocketBadge>
-            </div>
-            <PocketButton
-              size="sm"
-              variant="soft"
-              data-testid="social-account-add-btn"
-              disabled={!cfg || saving}
-              onClick={() => {
-                if (!addingConn) handleCancelQr();
-                setAddingConn((v) => !v);
-              }}
-            >
-              <Plus size={12} />
-              <span>{addingConn ? "收起表单" : "手动接入"}</span>
-            </PocketButton>
-          </div>
-
-          <div className="v3-social-qr-grid" data-testid="social-qr-quick-grid">
-            {SOCIAL_QR_CARDS.map((item) => {
-              const linked = socialConnectors.some(
-                (c) => c.enabled && (c.label.includes(item.name.split(" ")[0]!) || (item.platform === "feishu" && c.kind === "feishu")),
-              );
-              const active = qrAttempt?.platform === item.platform;
-              const starting = qrStarting === item.platform;
+      {socialConnectors.length > 0 ? (
+        <div className="stack" style={{ gap: 6 }}>
+          <span className="v3-social-section-label">已接入（{socialConnectors.filter((c) => c.enabled).length}）</span>
+          <div className="v3-social-list">
+            {socialConnectors.map((c) => {
+              const brand = brandForConnector(c);
+              const spec = SOCIAL_PLATFORMS.find((p) => p.id === brand) ?? SOCIAL_PLATFORMS[SOCIAL_PLATFORMS.length - 1]!;
               return (
-                <div
-                  key={item.platform}
-                  className={`v3-social-qr-tile${active ? " is-active" : ""}${linked ? " is-linked" : ""}`}
-                >
-                  <div className="v3-social-qr-tile-top">
-                    <strong>{item.name}</strong>
-                    <span className="v3-social-qr-badge">{linked ? "已接入" : item.badge}</span>
-                  </div>
-                  <p>{item.desc}</p>
-                  <div className="v3-social-qr-tile-actions">
-                    <PocketButton
-                      size="sm"
-                      variant={active ? "primary" : "soft"}
-                      data-testid={`social-qr-start-${item.platform}`}
-                      disabled={!cfg || starting}
-                      onClick={() => void handleStartQr(item.platform)}
-                    >
-                      {starting ? <Loader2 size={12} className="pk-spin" /> : <QrCode size={12} />}
-                      <span>{starting ? "生成中…" : active ? "刷新二维码" : "扫码接入"}</span>
-                    </PocketButton>
-                    <button
-                      type="button"
-                      className="v3-social-text-link"
-                      onClick={() => openManualFormFor(item.kind, item.name)}
-                    >
-                      填凭证
-                    </button>
-                  </div>
-                </div>
-              );
-            })}
-          </div>
-
-          {qrAttempt ? (
-            <div className="v3-social-qr-stage" data-testid="social-qr-provision-stage">
-              <div className="v3-social-qr-stage-head">
-                <div className="row" style={{ gap: 6, alignItems: "center" }}>
-                  <strong>
-                    {SOCIAL_QR_CARDS.find((c) => c.platform === qrAttempt.platform)?.name ?? qrAttempt.platform} · 扫码快速接入
-                  </strong>
-                  <PocketBadge
-                    tone={
-                      qrAttempt.status === "connected"
-                        ? "mint"
-                        : qrAttempt.status === "failed" || qrAttempt.status === "expired"
-                          ? "blush"
-                          : "sky"
-                    }
-                  >
-                    {qrAttempt.status === "connected"
-                      ? "已接入"
-                      : qrAttempt.status === "scanned"
-                        ? "已扫码待确认"
-                        : qrAttempt.status === "expired"
-                          ? "已过期"
-                          : qrAttempt.status === "failed"
-                            ? "接入失败"
-                            : "等待扫码"}
-                  </PocketBadge>
-                </div>
-                <button type="button" className="v3-social-text-link" onClick={handleCancelQr}>
-                  关闭
-                </button>
-              </div>
-              <div className="v3-social-qr-body">
-                <div className="v3-social-qr-frame">
-                  {qrImageUrl ? (
-                    <img src={qrImageUrl} alt="扫码接入二维码" width={164} height={164} />
-                  ) : qrAttempt.status === "connected" ? (
-                    <div className="v3-social-qr-placeholder is-ok">
-                      <Check size={28} />
-                      <span>已接入</span>
-                    </div>
-                  ) : (
-                    <div className="v3-social-qr-placeholder">
-                      <Loader2 size={20} className="pk-spin" />
-                      <span>{qrAttempt.status === "failed" ? "生成失败" : "正在生成二维码"}</span>
-                    </div>
-                  )}
-                </div>
-                <div className="v3-social-qr-info">
-                  <p className="v3-social-qr-instr">{qrAttempt.instruction}</p>
-                  <p className="faint" style={{ fontSize: 12, margin: 0 }}>
-                    {qrAttempt.statusText || qrAttempt.error || "请使用对应 App 扫描左侧二维码"}
-                  </p>
-                  <div className="row" style={{ gap: 6, flexWrap: "wrap", marginTop: 6 }}>
-                    {qrAttempt.demoMode && qrAttempt.status !== "connected" ? (
-                      <PocketButton
-                        size="sm"
-                        variant="primary"
-                        data-testid="social-qr-demo-confirm"
-                        disabled={qrCompletingDemo}
-                        onClick={() => void handleCompleteDemoQr()}
-                      >
-                        <Check size={12} />
-                        <span>{qrCompletingDemo ? "接入中…" : "模拟扫码确认"}</span>
-                      </PocketButton>
-                    ) : null}
-                    <PocketButton
-                      size="sm"
-                      variant="soft"
-                      disabled={qrStarting !== null}
-                      onClick={() => void handleStartQr(qrAttempt.platform)}
-                    >
-                      <RefreshCw size={12} />
-                      <span>刷新二维码</span>
-                    </PocketButton>
-                    <PocketButton
-                      size="sm"
-                      variant="ghost"
-                      onClick={() => {
-                        const card = SOCIAL_QR_CARDS.find((c) => c.platform === qrAttempt.platform);
-                        openManualFormFor(card?.kind ?? "feishu", card?.name);
-                      }}
-                    >
-                      改用手动凭证
-                    </PocketButton>
-                  </div>
-                </div>
-              </div>
-            </div>
-          ) : null}
-
-          {addingConn ? (
-            <div className="v3-asst-conn-form" data-testid="social-account-inline-form">
-              {activeGuide ? (
-                <div className="v3-social-guide-box">
-                  <div className="row" style={{ justifyContent: "space-between", alignItems: "center", gap: 6 }}>
-                    <strong>{activeGuide.name} 3 步快速接入</strong>
-                    {activeGuide.portalUrl ? (
-                      <a
-                        className="v3-social-portal-link"
-                        href={activeGuide.portalUrl}
-                        target="_blank"
-                        rel="noreferrer"
-                      >
-                        <span>{activeGuide.portalLabel || "打开官方管理页"}</span>
-                        <ExternalLink size={11} />
-                      </a>
-                    ) : null}
-                  </div>
-                  <ol>
-                    {activeGuide.steps.map((step) => (
-                      <li key={step}>{step}</li>
-                    ))}
-                  </ol>
-                </div>
-              ) : null}
-              <div className="v3-asst-inline-grid-2">
-                <div className="stack" style={{ gap: 4 }}>
-                  <label className="faint">平台</label>
-                  <PocketSelect
-                    ariaLabel="社交平台"
-                    value={connKind}
-                    onValueChange={(v) => {
-                      const nextKind = v as SocialAccountKind;
-                      setConnKind(nextKind);
-                      const found = SOCIAL_ACCOUNT_PRESETS.find((p) => p.kind === nextKind);
-                      if (found && (!connLabel.trim() || SOCIAL_ACCOUNT_PRESETS.some((p) => p.label === connLabel.trim()))) {
-                        setConnLabel(found.label);
-                      }
-                    }}
-                    options={SOCIAL_ACCOUNT_PRESETS.map((p) => ({ value: p.kind, label: p.label }))}
-                  />
-                </div>
-                <div className="stack" style={{ gap: 4 }}>
-                  <label className="faint">备注名称</label>
-                  <PocketInput
-                    value={connLabel}
-                    onChange={(e) => setConnLabel(e.target.value)}
-                    placeholder={`例如：${activePreset.label}工作群`}
-                  />
-                </div>
-              </div>
-              <div className="stack" style={{ gap: 4 }}>
-                <label className="faint">Webhook / 机器人地址或凭据（可选）</label>
-                <PocketInput
-                  mono
-                  value={connEndpoint}
-                  onChange={(e) => setConnEndpoint(e.target.value)}
-                  placeholder={activePreset.placeholder}
-                />
-                <span className="faint" style={{ fontSize: 11.5 }}>{activePreset.hint}</span>
-              </div>
-              <div className="stack" style={{ gap: 4 }}>
-                <label className="faint">提醒规则说明（可选）</label>
-                <PocketInput
-                  value={connNote}
-                  onChange={(e) => setConnNote(e.target.value)}
-                  placeholder="例如：仅提醒 @我 的消息与重要变更"
-                />
-              </div>
-              <div className="row" style={{ justifyContent: "flex-end", gap: 8 }}>
-                <PocketButton size="sm" variant="ghost" onClick={() => setAddingConn(false)}>
-                  取消
-                </PocketButton>
-                <PocketButton size="sm" variant="primary" disabled={saving || !cfg} onClick={() => void handleAddConnector()}>
-                  保存并连接
-                </PocketButton>
-              </div>
-            </div>
-          ) : null}
-        </div>
-      </PocketCard>
-
-      <PocketCard>
-        <div className="stack" style={{ gap: 10 }}>
-          <div className="row" style={{ justifyContent: "space-between", alignItems: "center" }}>
-            <div className="v3-asst-card-title">
-              <MessageSquare size={15} />
-              <strong>已连接的社交账号</strong>
-            </div>
-            <span className="faint" style={{ fontSize: 12 }}>
-              {socialConnectors.length > 0 ? `${socialConnectors.filter((c) => c.enabled).length}/${socialConnectors.length} 启用` : "尚未绑定"}
-            </span>
-          </div>
-
-          {socialConnectors.length === 0 ? (
-            <div className="v3-social-empty-strip">
-              <span>暂未连接外部账号。推荐直接使用上方「扫码接入」，约 15 秒即可完成授权与绑定。</span>
-            </div>
-          ) : (
-            <div className="stack" style={{ gap: 8 }}>
-              {socialConnectors.map((c) => {
-                const preset = SOCIAL_ACCOUNT_PRESETS.find((p) => p.kind === c.kind);
-                const result = testResults[c.id];
-                return (
-                  <div key={c.id} className="v3-asst-preset-row">
+                <div key={c.id} className="v3-asst-preset-row">
+                  <div className="row" style={{ gap: 10, alignItems: "center", minWidth: 0, flex: 1 }}>
+                    <SocialBrandIcon brand={brand} size={28} />
                     <div className="v3-asst-preset-meta">
-                      <div className="row" style={{ gap: 6, alignItems: "center" }}>
-                        {c.kind === ("email" as string) ? <Mail size={13} /> : <MessageSquare size={13} />}
-                        <strong>{c.label}</strong>
-                        <PocketBadge tone={c.enabled ? "mint" : "neutral"}>{preset?.shortLabel ?? c.kind.toUpperCase()}</PocketBadge>
-                      </div>
-                      <span className="faint mono">
-                        {result ? result.message : (c.note || c.accountHint || (c.endpoint ? "已填写连接地址" : "等待入站消息"))}
-                      </span>
-                    </div>
-                    <div className="row" style={{ gap: 6, alignItems: "center" }}>
-                      <PocketButton
-                        size="sm"
-                        variant="ghost"
-                        disabled={testingId === c.id}
-                        onClick={() => void handleTestConnector(c)}
-                      >
-                        {testingId === c.id ? <Loader2 size={12} className="pk-spin" /> : null}
-                        <span>测试</span>
-                      </PocketButton>
-                      <PocketSwitch
-                        disabled={saving}
-                        checked={c.enabled}
-                        label={c.label}
-                        onCheckedChange={(checked) =>
-                          void handleSaveConnectors(
-                            allConnectors.map((x) => (x.id === c.id ? { ...x, enabled: checked } : x)),
-                            `${c.label} 已${checked ? "启用" : "暂停"}`,
-                          )
-                        }
-                      />
-                      <PocketButton
-                        size="sm"
-                        variant="ghost"
-                        aria-label={`移除${c.label}`}
-                        disabled={saving}
-                        onClick={() =>
-                          void handleSaveConnectors(
-                            allConnectors.filter((x) => x.id !== c.id),
-                            `已移除「${c.label}」`,
-                          )
-                        }
-                      >
-                        <Trash2 size={13} />
-                      </PocketButton>
+                      <strong>{c.label}</strong>
+                      <span className="faint mono">{c.note || c.accountHint || spec.name}</span>
                     </div>
                   </div>
-                );
-              })}
-            </div>
-          )}
-        </div>
-      </PocketCard>
-
-      <PocketCard>
-        <div className="stack" style={{ gap: 8 }}>
-          <div className="v3-asst-card-title">
-            <Send size={15} />
-            <strong>更多平台 · 凭据快速接入</strong>
-          </div>
-          <div className="v3-social-channel-list">
-            {SOCIAL_CREDENTIAL_GUIDES.map((g) => {
-              const linked = socialConnectors.some((c) => c.kind === g.kind && c.enabled);
-              return (
-                <div key={g.kind} className="v3-social-channel-row">
-                  <div className="v3-social-channel-meta">
-                    <div className="row" style={{ gap: 6, alignItems: "center" }}>
-                      <strong>{g.name}</strong>
-                      <span className="v3-social-mode-tag">{g.mode}</span>
-                      {linked ? <PocketBadge tone="mint">已连接</PocketBadge> : null}
-                    </div>
-                    <span className="faint" style={{ fontSize: 12 }}>{g.desc}</span>
+                  <div className="row" style={{ gap: 6, alignItems: "center" }}>
+                    <PocketSwitch
+                      disabled={saving}
+                      checked={c.enabled}
+                      label={c.label}
+                      onCheckedChange={(checked) =>
+                        void handleSaveConnectors(
+                          allConnectors.map((x) => (x.id === c.id ? { ...x, enabled: checked } : x)),
+                          `${c.label} 已${checked ? "启用" : "暂停"}`,
+                        )
+                      }
+                    />
+                    <PocketButton size="sm" variant="ghost" onClick={() => openPlatform(spec)}>
+                      管理
+                    </PocketButton>
                   </div>
-                  <PocketButton
-                    size="sm"
-                    variant="ghost"
-                    disabled={!cfg}
-                    onClick={() => openManualFormFor(g.kind, g.name)}
-                  >
-                    接入
-                  </PocketButton>
                 </div>
               );
             })}
           </div>
         </div>
-      </PocketCard>
+      ) : null}
 
-      <PocketCard>
-        <div className="stack" style={{ gap: 8 }}>
-          <div className="v3-asst-card-title">
-            <ShieldCheck size={15} />
-            <strong>接入后的默认协同与安全策略</strong>
-          </div>
-          <div className="v3-social-policy-grid">
-            <div className="v3-social-policy-item">
-              <strong>默认白名单授权</strong>
-              <span>陌生群聊与未授权私聊不会直接触发执行，先在本机确认后再放行。</span>
-            </div>
-            <div className="v3-social-policy-item">
-              <strong>凭据加密保存</strong>
-              <span>所有机器人密钥与连接令牌仅加密保存在你的中继与本机，界面不回显明文。</span>
-            </div>
-            <div className="v3-social-policy-item">
-              <strong>主动汇总与回传</strong>
-              <span>长任务完成、重要 @ 提醒与每日汇总可自动推送到你选定的聊天窗口。</span>
-            </div>
-          </div>
+      <div className="stack" style={{ gap: 6 }}>
+        <div className="row" style={{ justifyContent: "space-between", alignItems: "center" }}>
+          <span className="v3-social-section-label">选择平台</span>
+          <PocketButton
+            size="sm"
+            variant="ghost"
+            data-testid="social-account-add-btn"
+            disabled={!cfg}
+            onClick={() => openPlatform(SOCIAL_PLATFORMS[1]!, "manual")}
+          >
+            <Plus size={12} />
+            <span>手动接入</span>
+          </PocketButton>
         </div>
-      </PocketCard>
+        <div className="v3-social-list" data-testid="social-platform-list">
+          {SOCIAL_PLATFORMS.map((spec) => {
+            const linked = socialConnectors.some((c) => c.enabled && connectorMatchesSpec(c, spec));
+            return (
+              <button
+                key={spec.id}
+                type="button"
+                data-testid={`social-platform-${spec.id}`}
+                className={`v3-social-platform-row${linked ? " is-linked" : ""}`}
+                disabled={!cfg}
+                onClick={() => openPlatform(spec)}
+              >
+                <SocialBrandIcon brand={spec.id} size={32} />
+                <div className="v3-social-platform-meta">
+                  <span className="v3-social-platform-name">{spec.name}</span>
+                  <span className="v3-social-platform-sub">{spec.tagline}</span>
+                </div>
+                <span className="v3-social-platform-right">
+                  <span>{linked ? "已接入" : spec.qrPlatform ? "扫码接入" : "凭证接入"}</span>
+                  <ChevronRight size={14} />
+                </span>
+              </button>
+            );
+          })}
+        </div>
+      </div>
     </div>
   );
 }
@@ -1790,7 +1833,7 @@ export function AssistantInlineConfigSpace({ subTab, onSubTab }: {
 export function AssistantInlineMemoriesSpace() {
   return (
     <div className="v3-asst-inline-page" data-testid="assistant-inline-memories-space">
-      <AssistantMemoryPane />
+      <AssistantMemoryPane drawerMode />
     </div>
   );
 }

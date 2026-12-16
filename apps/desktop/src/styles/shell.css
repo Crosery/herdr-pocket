@@ -9,9 +9,9 @@
 .sf-sidebar-scheme-preview {
   --v3-canvas: var(--page);
   --v3-chrome: var(--page);
-  --v3-sidebar-bg: #F3F4F7;
-  --v3-tabbar-bg: #EAEDF2;
-  --v3-tab-idle-bg: rgba(255, 255, 255, 0.56);
+  --v3-sidebar-bg: #F5F6F8;
+  --v3-tabbar-bg: #EFEFF3;
+  --v3-tab-idle-bg: transparent;
   --v3-surface: var(--surface);
   --v3-bg: var(--surface);
   --v3-border: var(--divider);
@@ -39,9 +39,9 @@
   --v3-done-bg: #34D399;
   --v3-done-check: rgb(255 255 255);
   --v3-working: #60A5FA;
-  --v3-sidebar-bg: #111318;
-  --v3-tabbar-bg: #0B0C10;
-  --v3-tab-idle-bg: rgba(255, 255, 255, 0.05);
+  --v3-sidebar-bg: #13151A;
+  --v3-tabbar-bg: #0E1014;
+  --v3-tab-idle-bg: transparent;
   --v3-surface: var(--surface);
 }
 
@@ -723,43 +723,50 @@ button.v3-row {
 }
 
 .v3-row:hover {
-  background: color-mix(in srgb, var(--ink) 4.5%, transparent);
+  background: color-mix(in srgb, var(--v3-raised) 88%, transparent);
+  box-shadow:
+    0 1px 3px color-mix(in srgb, var(--ink) 6%, transparent),
+    inset 0 0 0 1px color-mix(in srgb, var(--ink) 7%, transparent);
+  color: var(--ink);
 }
 
 .v3-row:active {
-  background: color-mix(in srgb, var(--ink) 7%, transparent);
+  background: color-mix(in srgb, var(--ink) 8%, transparent);
+  box-shadow: none;
   transition: none;
 }
 
-/* Multi-tier selection: crisp elevated surface + whisper hairline + left accent rail (zero garish pastel fill) */
+/* Restrained tonal selection: quiet soft fill without heavy borders or black accent rails */
 .v3-row.selected {
-  background: var(--v3-raised);
+  background: color-mix(in srgb, var(--ink) 8.5%, transparent);
+  box-shadow: none;
+}
+
+.v3-row.selected:hover {
+  background: color-mix(in srgb, var(--v3-raised) 92%, transparent);
   box-shadow:
-    inset 0 0 0 1px color-mix(in srgb, var(--v3-accent) 22%, var(--v3-border)),
-    0 1px 3px color-mix(in srgb, var(--ink) 7%, transparent);
+    0 1px 3px color-mix(in srgb, var(--ink) 7%, transparent),
+    inset 0 0 0 1px color-mix(in srgb, var(--ink) 9%, transparent);
 }
 
-.v3-row.selected::before {
-  content: "";
-  position: absolute;
-  left: 2px;
-  top: 6px;
-  bottom: 6px;
-  width: 2.5px;
-  border-radius: 999px;
-  background: var(--v3-accent);
-  pointer-events: none;
+:root[data-theme="dark"] .v3-row:hover {
+  background: rgba(255, 255, 255, 0.095);
+  box-shadow: inset 0 0 0 1px rgba(255, 255, 255, 0.1);
 }
 
-.v3.collapsed .v3-row.selected::before {
-  left: 1px;
-  top: 8px;
-  bottom: 8px;
+:root[data-theme="dark"] .v3-row.selected {
+  background: rgba(255, 255, 255, 0.105);
+  box-shadow: none;
+}
+
+:root[data-theme="dark"] .v3-row.selected:hover {
+  background: rgba(255, 255, 255, 0.14);
+  box-shadow: inset 0 0 0 1px rgba(255, 255, 255, 0.13);
 }
 
 .v3-row.selected .v3-row-label,
 .v3-row.selected .v3-agent-title {
-  font-weight: 600;
+  font-weight: 580;
   color: var(--ink);
 }
 
@@ -1261,22 +1268,24 @@ button.v3-row {
 
 .v3-space-page-card {
   border-radius: 7px;
-  border: 1px solid color-mix(in srgb, var(--ink) 9%, transparent);
-  background: color-mix(in srgb, var(--v3-raised) 76%, var(--v3-sidebar-bg));
+  border: 1px solid color-mix(in srgb, var(--ink) 7%, transparent);
+  background: transparent;
   padding: 4px 6px;
   display: flex;
   flex-direction: column;
   gap: 4px;
-  transition: border-color 120ms ease, background 120ms ease, box-shadow 120ms ease;
+  transition: border-color 120ms ease, background 120ms ease;
+}
+
+.v3-space-page-card:hover {
+  background: color-mix(in srgb, var(--ink) 4.5%, transparent);
 }
 
 .v3-space-page-card.active,
 .v3-space-page-card.is-peer-hover {
-  border-color: color-mix(in srgb, var(--v3-accent) 42%, var(--v3-border));
+  border-color: color-mix(in srgb, var(--ink) 11%, transparent);
   background: var(--v3-raised);
-  box-shadow:
-    inset 3px 0 0 var(--v3-accent),
-    0 1px 3px color-mix(in srgb, var(--ink) 7%, transparent);
+  box-shadow: 0 1px 2px color-mix(in srgb, var(--ink) 4%, transparent);
 }
 
 .v3-space-page-head {
@@ -2006,7 +2015,7 @@ button.v3-row {
   align-items: center;
   gap: 7px;
   padding: 0 6px 0 10px;
-  border: 1px solid color-mix(in srgb, var(--ink) 8%, transparent);
+  border: 1px solid transparent;
   border-radius: 8px;
   background: var(--v3-tab-idle-bg);
   color: var(--v3-muted);
@@ -2015,6 +2024,23 @@ button.v3-row {
   user-select: none;
   position: relative;
   transition: background-color 140ms ease, border-color 140ms ease, color 140ms ease, box-shadow 140ms ease;
+}
+
+/* Whisper divider between idle tabs; hides around hovered or active tabs */
+.v3-tab:not(.active):not(:hover):not(:last-child)::after {
+  content: "";
+  position: absolute;
+  right: -2.5px;
+  top: 7px;
+  bottom: 7px;
+  width: 1px;
+  background: color-mix(in srgb, var(--ink) 10%, transparent);
+  pointer-events: none;
+}
+
+.v3-tab:has(+ .v3-tab.active)::after,
+.v3-tab:has(+ .v3-tab:hover)::after {
+  opacity: 0;
 }
 
 .v3-tab > svg,
@@ -2051,11 +2077,21 @@ button.v3-row {
 }
 
 .v3-tab:hover {
-  background: var(--v3-hover);
+  background: color-mix(in srgb, var(--v3-raised) 82%, transparent);
+  border-color: color-mix(in srgb, var(--ink) 8%, transparent);
+  box-shadow: 0 1px 3px color-mix(in srgb, var(--ink) 6%, transparent);
+  color: var(--v3-fg);
+}
+
+:root[data-theme="dark"] .v3-tab:hover {
+  background: rgba(255, 255, 255, 0.1);
+  border-color: rgba(255, 255, 255, 0.11);
+  box-shadow: 0 1px 3px rgba(0, 0, 0, 0.24);
+  color: var(--v3-fg);
 }
 
 .v3-tab:active:not(.dragging) {
-  background: color-mix(in srgb, var(--v3-selected) 78%, var(--v3-raised));
+  background: color-mix(in srgb, var(--ink) 9%, transparent);
   color: var(--v3-fg);
   transition: none;
 }
@@ -2064,13 +2100,15 @@ button.v3-row {
   flex-shrink: 0;
   max-width: 236px;
   padding-right: 6px;
-  border-color: color-mix(in srgb, var(--v3-accent) 34%, var(--v3-border));
+  border-color: color-mix(in srgb, var(--ink) 7%, transparent);
   background: var(--v3-raised);
   color: var(--v3-fg);
-  font-weight: 650;
-  box-shadow:
-    inset 0 -2px 0 var(--v3-accent),
-    0 1px 4px color-mix(in srgb, var(--ink) 9%, transparent);
+  font-weight: 560;
+  box-shadow: 0 1px 2px color-mix(in srgb, var(--ink) 5%, transparent);
+}
+
+.v3-tab.active:hover {
+  background: var(--v3-raised);
 }
 
 .v3-tab.gone {
@@ -2311,6 +2349,27 @@ button.v3-row {
   position: relative;
   opacity: 1;
   filter: none;
+  transition:
+    border-color 200ms cubic-bezier(0.22, 1, 0.36, 1),
+    box-shadow 200ms cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+.v3-pane.is-split:hover:not(.is-focused) {
+  border-color: color-mix(in srgb, var(--ink) 22%, var(--v3-border));
+  box-shadow: 0 2px 10px color-mix(in srgb, var(--ink) 6%, transparent);
+}
+
+.v3-pane.is-split:hover > .v3-pane-head {
+  background: color-mix(in srgb, var(--ink) 3.5%, var(--v3-bg));
+}
+
+:root[data-theme="dark"] .v3-pane.is-split:hover:not(.is-focused) {
+  border-color: rgba(255, 255, 255, 0.2);
+  box-shadow: 0 2px 12px rgba(0, 0, 0, 0.28);
+}
+
+:root[data-theme="dark"] .v3-pane.is-split:hover > .v3-pane-head {
+  background: rgba(255, 255, 255, 0.045);
 }
 
 .v3-pane:not(.is-split):focus-within,

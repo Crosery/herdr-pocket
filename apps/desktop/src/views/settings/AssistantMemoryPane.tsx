@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   AlertTriangle,
+  ArrowLeft,
   ArrowUpRight,
   Bot,
   Calendar,
@@ -153,13 +154,20 @@ function parseTagsText(raw: string): string[] {
   return out;
 }
 
-export function AssistantMemoryPane({ initialView = "list" }: { initialView?: MemoryViewMode } = {}) {
+export function AssistantMemoryPane({
+  initialView = "list",
+  drawerMode = false,
+}: {
+  initialView?: MemoryViewMode;
+  drawerMode?: boolean;
+} = {}) {
   const toast = useToast();
   const state = assistantMemoryStore.use((s) => s);
   const [viewMode, setViewMode] = useState<MemoryViewMode>(initialView);
   const [filter, setFilter] = useState<MemoryFilterKey>("all");
   const [queryInput, setQueryInput] = useState<string>(() => state.searchQuery);
   const [selectedId, setSelectedId] = useState<string | null>(null);
+  const [drawerDetailOpen, setDrawerDetailOpen] = useState(false);
 
   // Create / Edit modal state
   const [editorMode, setEditorMode] = useState<"closed" | "create" | "edit">("closed");
@@ -564,7 +572,7 @@ export function AssistantMemoryPane({ initialView = "list" }: { initialView?: Me
           data-testid="memory-stats-summary"
           title={`云端记忆同步 · ${engineTooltip}`}
         >
-          {totalNodes} 条记忆 · {totalEdges} 关联
+          {drawerMode ? `${totalNodes} 条记忆` : `${totalNodes} 条记忆 · ${totalEdges} 关联`}
         </span>
       </div>
 
@@ -584,15 +592,20 @@ export function AssistantMemoryPane({ initialView = "list" }: { initialView?: Me
             <span>{isSearchingActive ? "没有找到相关记忆" : "还没有记录，点右上角「新建」或聊天时让小羊记下"}</span>
           </div>
         ) : (
-        <div className="amm-workspace">
+        <div className={`amm-workspace${drawerMode ? " is-drawer-mode" : ""}`}>
+          {(!drawerMode || !drawerDetailOpen) ? (
           <div className="amm-list-col" data-testid="assistant-memory-list">
             {filteredNodes.map((node) => {
-                const selected = node.id === effectiveSelectedId;
+                const selected = !drawerMode && node.id === effectiveSelectedId;
                 const hit = hitByNodeId.get(node.id);
                 const neighborCount = state.edges.reduce(
                   (acc, e) => (e.sourceId === node.id || e.targetId === node.id ? acc + 1 : acc),
                   0,
                 );
+                const excerpt =
+                  node.summary && node.fact && node.fact.trim() !== node.summary.trim()
+                    ? node.fact.trim()
+                    : null;
                 return (
                   <button
                     key={node.id}
@@ -603,6 +616,7 @@ export function AssistantMemoryPane({ initialView = "list" }: { initialView?: Me
                     onClick={() => {
                       setSelectedId(node.id);
                       setAddingEdge(false);
+                      if (drawerMode) setDrawerDetailOpen(true);
                     }}
                   >
                     <div className="amm-item-top">
@@ -618,6 +632,9 @@ export function AssistantMemoryPane({ initialView = "list" }: { initialView?: Me
                         <Pin size={11.5} aria-label="已钉选" className="amm-item-pin" />
                       ) : null}
                     </div>
+                    {drawerMode && excerpt ? (
+                      <p className="amm-item-excerpt">{excerpt}</p>
+                    ) : null}
                     <div className="amm-item-meta">
                       <span>{node.category || "记忆"}</span>
                       {(() => {
@@ -629,7 +646,12 @@ export function AssistantMemoryPane({ initialView = "list" }: { initialView?: Me
                           </>
                         ) : null;
                       })()}
-                      {neighborCount > 0 ? (
+                      {drawerMode ? (
+                        <>
+                          <span>·</span>
+                          <span>{formatMemoryTimestamp(node.updatedAt)}</span>
+                        </>
+                      ) : neighborCount > 0 ? (
                         <>
                           <span>·</span>
                           <span>{neighborCount} 关联</span>
@@ -646,8 +668,23 @@ export function AssistantMemoryPane({ initialView = "list" }: { initialView?: Me
                 );
               })}
           </div>
+          ) : null}
 
+          {(!drawerMode || drawerDetailOpen) ? (
           <section className="amm-detail-col" data-testid="assistant-memory-detail" aria-label="记忆详情">
+            {drawerMode ? (
+              <div className="amm-drawer-detail-bar">
+                <button
+                  type="button"
+                  className="amm-drawer-back"
+                  data-testid="memory-drawer-back-btn"
+                  onClick={() => setDrawerDetailOpen(false)}
+                >
+                  <ArrowLeft size={13} />
+                  <span>返回列表</span>
+                </button>
+              </div>
+            ) : null}
             {!selectedNode ? (
               <div className="amm-empty-state">
                 <span>选择左侧一条记忆查看详情</span>
@@ -740,56 +777,69 @@ export function AssistantMemoryPane({ initialView = "list" }: { initialView?: Me
                   </div>
                 ) : null}
 
-                {/* Provenance sources & bound calendar tasks with one-click jump */}
+                {/* Deduplicated provenance sources & bound calendar tasks with one-click jump */}
                 {(selectedNode.sources?.length || selectedNode.linkedTaskIds?.length) ? (
                   <div className="amm-provenance-row" data-testid="memory-provenance-bar">
-                    {(selectedNode.sources ?? []).slice(0, 4).map((src, idx) => {
-                      const label = formatMemorySourceLabel(src);
-                      if (src.agentKey) {
+                    {(() => {
+                      const seen = new Set<string>();
+                      const uniqueSources = (selectedNode.sources ?? []).filter((src) => {
+                        const k = src.agentKey
+                          ? `a:${src.agentKey}`
+                          : src.taskId
+                            ? `t:${src.taskId}`
+                            : `m:${formatMemorySourceLabel(src)}`;
+                        if (seen.has(k)) return false;
+                        seen.add(k);
+                        return true;
+                      });
+                      return uniqueSources.slice(0, 4).map((src, idx) => {
+                        const label = formatMemorySourceLabel(src);
+                        if (src.agentKey) {
+                          return (
+                            <button
+                              key={`${src.kind}-${src.agentKey}-${idx}`}
+                              type="button"
+                              className="amm-provenance-chip is-clickable"
+                              data-testid="memory-source-agent-jump"
+                              title={src.excerpt || label}
+                              onClick={() => {
+                                closeSettingsFrame();
+                                openAgentTab(src.agentKey!, "chat");
+                              }}
+                            >
+                              <Bot size={12} />
+                              <span className="truncate">{label}</span>
+                              <ArrowUpRight size={11.5} />
+                            </button>
+                          );
+                        }
+                        if (src.taskId) {
+                          return (
+                            <button
+                              key={`${src.kind}-${src.taskId}-${idx}`}
+                              type="button"
+                              className="amm-provenance-chip is-clickable"
+                              data-testid="memory-source-task-jump"
+                              title={src.excerpt || label}
+                              onClick={() => {
+                                closeSettingsFrame();
+                                openTasksTab();
+                              }}
+                            >
+                              <Calendar size={12} />
+                              <span className="truncate">{label}</span>
+                              <ArrowUpRight size={11.5} />
+                            </button>
+                          );
+                        }
                         return (
-                          <button
-                            key={`${src.kind}-${src.agentKey}-${idx}`}
-                            type="button"
-                            className="amm-provenance-chip is-clickable"
-                            data-testid="memory-source-agent-jump"
-                            title={src.excerpt || label}
-                            onClick={() => {
-                              closeSettingsFrame();
-                              openAgentTab(src.agentKey!, "chat");
-                            }}
-                          >
-                            <Bot size={12} />
+                          <span key={`${src.kind}-${src.at}-${idx}`} className="amm-provenance-chip" title={src.excerpt || label}>
+                            <MessageSquare size={12} />
                             <span className="truncate">{label}</span>
-                            <ArrowUpRight size={11.5} />
-                          </button>
+                          </span>
                         );
-                      }
-                      if (src.taskId) {
-                        return (
-                          <button
-                            key={`${src.kind}-${src.taskId}-${idx}`}
-                            type="button"
-                            className="amm-provenance-chip is-clickable"
-                            data-testid="memory-source-task-jump"
-                            title={src.excerpt || label}
-                            onClick={() => {
-                              closeSettingsFrame();
-                              openTasksTab();
-                            }}
-                          >
-                            <Calendar size={12} />
-                            <span className="truncate">{label}</span>
-                            <ArrowUpRight size={11.5} />
-                          </button>
-                        );
-                      }
-                      return (
-                        <span key={`${src.kind}-${src.at}-${idx}`} className="amm-provenance-chip" title={src.excerpt || label}>
-                          <MessageSquare size={12} />
-                          <span className="truncate">{label}</span>
-                        </span>
-                      );
-                    })}
+                      });
+                    })()}
                     {(selectedNode.linkedTaskIds ?? [])
                       .filter((tid) => !(selectedNode.sources ?? []).some((s) => s.taskId === tid))
                       .slice(0, 3)
@@ -812,7 +862,45 @@ export function AssistantMemoryPane({ initialView = "list" }: { initialView?: Me
                   </div>
                 ) : null}
 
-                {/* Clean Associative Neighbors */}
+                {/* Associative Neighbors: quiet collapsed fold in drawerMode; full section in Settings */}
+                {drawerMode ? (
+                  selectedNeighbors.length > 0 ? (
+                    <details className="amm-more" data-testid="memory-neighbors">
+                      <summary className="amm-more-summary">
+                        <span>相关记忆（{selectedNeighbors.length}）</span>
+                        <ChevronDown size={13} className="amm-more-chevron" />
+                      </summary>
+                      <div className="amm-more-body">
+                        <div className="amm-neighbor-list">
+                          {selectedNeighbors.slice(0, 8).map(({ edge, other }) => (
+                            <div key={edge.id} className="amm-neighbor-row">
+                              <button
+                                type="button"
+                                className="amm-neighbor-pill"
+                                data-testid={`memory-neighbor-${other.id}`}
+                                onClick={() => {
+                                  setSelectedId(other.id);
+                                  setAddingEdge(false);
+                                }}
+                              >
+                                <span className="amm-neighbor-label">{other.summary || other.fact}</span>
+                                <ArrowUpRight size={12.5} className="amm-neighbor-arrow" />
+                              </button>
+                              <PocketIconButton
+                                size="sm"
+                                tooltip="移除关联"
+                                data-testid={`memory-edge-remove-${edge.id}`}
+                                onClick={() => void handleRemoveEdge(edge.id)}
+                              >
+                                <X size={12.5} />
+                              </PocketIconButton>
+                            </div>
+                          ))}
+                        </div>
+                      </div>
+                    </details>
+                  ) : null
+                ) : (
                 <div className="amm-section" data-testid="memory-neighbors">
                   <div className="amm-section-head">
                     <span className="amm-section-title">
@@ -906,8 +994,10 @@ export function AssistantMemoryPane({ initialView = "list" }: { initialView?: Me
                     </div>
                   )}
                 </div>
+                )}
 
-                {/* Collapsible Details: Salience vs Confidence, Evolution, Source */}
+                {/* Collapsible Details: shown in Settings pane; omitted in drawerMode to keep drawer distraction-free */}
+                {!drawerMode ? (
                 <details className="amm-more" data-testid="memory-details-drawer">
                   <summary className="amm-more-summary">
                     <span>
@@ -980,9 +1070,11 @@ export function AssistantMemoryPane({ initialView = "list" }: { initialView?: Me
                     ) : null}
                   </div>
                 </details>
+                ) : null}
               </>
             )}
           </section>
+          ) : null}
         </div>
         )
       ) : (

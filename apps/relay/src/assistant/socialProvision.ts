@@ -50,6 +50,8 @@ export interface SocialProvisionDeps {
 interface InternalAttempt extends SocialProvisionAttemptView {
   actor: string;
   controller: AbortController;
+  qrReady: Promise<void>;
+  resolveQrReady: () => void;
 }
 
 const DEFAULT_TTL_MS = 5 * 60_000;
@@ -152,9 +154,28 @@ export class SocialProvisioner {
   }
 
   begin(platform: SocialQrPlatform, actor = "user"): SocialProvisionAttemptView {
+    const attempt = this.createAttempt(platform, actor);
+    return this.toView(attempt);
+  }
+
+  /** Starts QR provisioning and awaits the initial QR code (typically ~150-300ms) so the UI renders immediately. */
+  async beginReady(platform: SocialQrPlatform, actor = "user", waitMs = 6_000): Promise<SocialProvisionAttemptView> {
+    const attempt = this.createAttempt(platform, actor);
+    await Promise.race([
+      attempt.qrReady,
+      new Promise<void>((resolve) => setTimeout(resolve, waitMs)),
+    ]);
+    return this.toView(attempt);
+  }
+
+  private createAttempt(platform: SocialQrPlatform, actor: string): InternalAttempt {
     this.evict();
     const createdAt = this.now();
     const id = `sp_${randomUUID().slice(0, 12)}`;
+    let resolveQrReady!: () => void;
+    const qrReady = new Promise<void>((resolve) => {
+      resolveQrReady = resolve;
+    });
     const attempt: InternalAttempt = {
       id,
       platform,
@@ -165,10 +186,12 @@ export class SocialProvisioner {
       expiresAt: createdAt + this.ttlMs,
       actor,
       controller: new AbortController(),
+      qrReady,
+      resolveQrReady,
     };
     this.attempts.set(id, attempt);
     void this.run(attempt);
-    return this.toView(attempt);
+    return attempt;
   }
 
   poll(id: string): SocialProvisionAttemptView | null {
@@ -265,6 +288,8 @@ export class SocialProvisioner {
       attempt.status = "failed";
       attempt.error = safeErrorText(err, "扫码接入失败，请重试或改用手动凭证");
       attempt.statusText = attempt.error;
+    } finally {
+      attempt.resolveQrReady();
     }
   }
 
@@ -293,6 +318,7 @@ export class SocialProvisioner {
     attempt.status = "pending";
     attempt.statusText = "等待手机微信扫码…";
     attempt.expiresAt = this.now() + 5 * 60_000;
+    attempt.resolveQrReady();
 
     let pollBase = base;
     while (!attempt.controller.signal.aborted && this.now() <= attempt.expiresAt) {
@@ -349,6 +375,7 @@ export class SocialProvisioner {
     const begun = await fetchJson<{
       device_code?: string;
       verification_uri_complete?: string;
+      expires_in?: number;
       expire_in?: number;
       interval?: number;
       error?: string;
@@ -371,7 +398,8 @@ export class SocialProvisioner {
     attempt.qrUrl = qrTarget.href;
     attempt.status = "pending";
     attempt.statusText = "等待手机飞书扫码确认…";
-    attempt.expiresAt = this.now() + Math.max(60, begun.expire_in ?? 300) * 1000;
+    attempt.expiresAt = this.now() + Math.max(60, begun.expires_in ?? begun.expire_in ?? 300) * 1000;
+    attempt.resolveQrReady();
     let pollMs = this.intervalMs((begun.interval ?? 5) * 1000);
 
     while (!attempt.controller.signal.aborted && this.now() <= attempt.expiresAt) {
@@ -430,6 +458,7 @@ export class SocialProvisioner {
     attempt.status = "pending";
     attempt.statusText = "等待企业微信扫码确认…";
     attempt.expiresAt = this.now() + 5 * 60_000;
+    attempt.resolveQrReady();
 
     const pollUrl = `https://work.weixin.qq.com/ai/qc/query_result?scode=${encodeURIComponent(scode)}`;
     while (!attempt.controller.signal.aborted && this.now() <= attempt.expiresAt) {
@@ -492,6 +521,7 @@ export class SocialProvisioner {
     attempt.status = "pending";
     attempt.statusText = "等待手机钉钉扫码确认…";
     attempt.expiresAt = this.now() + Math.max(60, begun.expires_in ?? 300) * 1000;
+    attempt.resolveQrReady();
     const pollMs = this.intervalMs((begun.interval ?? 5) * 1000);
 
     while (!attempt.controller.signal.aborted && this.now() <= attempt.expiresAt) {

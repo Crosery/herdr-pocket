@@ -1870,7 +1870,7 @@ export class Relay {
         return;
       }
       const actorName = auth === "admin" ? "admin" : auth.name;
-      const view = this.socialProvisioner.begin(body.platform, actorName);
+      const view = await this.socialProvisioner.beginReady(body.platform, actorName);
       sendJson(res, 200, view);
       return;
     }

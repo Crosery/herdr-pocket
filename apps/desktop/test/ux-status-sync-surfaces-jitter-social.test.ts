@@ -79,20 +79,26 @@ describe("v0.3.34 UX upgrades: same-space done sync, sidebar/tab surface contras
     assert.match(mobileAgentPage, /agentSpace\(a\) === spaceName/);
   });
 
-  it("separates sidebar, tab strip, inactive tabs, and active tab surfaces cleanly in both light and dark themes", () => {
+  it("separates sidebar, tab strip, inactive hover, and restrained active surfaces cleanly in both light and dark themes", () => {
     const shellCss = readFileSync(resolve(DESKTOP_SRC, "styles/shell.css"), "utf8");
-    assert.match(shellCss, /--v3-sidebar-bg:\s*#F3F4F7/);
-    assert.match(shellCss, /--v3-tabbar-bg:\s*#EAEDF2/);
-    assert.match(shellCss, /--v3-tab-idle-bg:/);
+    assert.match(shellCss, /--v3-sidebar-bg:\s*#F5F6F8/);
+    assert.match(shellCss, /--v3-tabbar-bg:\s*#EFEFF3/);
+    assert.match(shellCss, /--v3-tab-idle-bg:\s*transparent/);
     assert.match(shellCss, /--v3-surface:\s*var\(--surface\)/);
     assert.match(shellCss, /\.v3-sidebar\s*\{[^}]*background:\s*var\(--v3-sidebar-bg\)/);
     assert.match(shellCss, /\.v3-tabs\s*\{[^}]*background:\s*var\(--v3-tabbar-bg\)/);
     assert.match(shellCss, /\.v3-tab\s*\{[^}]*background:\s*var\(--v3-tab-idle-bg\)/);
-    assert.match(shellCss, /\.v3-tab\.active\s*\{[^}]*inset 0 -2px 0 var\(--v3-accent\)/);
+    assert.match(shellCss, /\.v3-tab:hover\s*\{[^}]*background:\s*color-mix\(/);
+    assert.match(shellCss, /\.v3-row:hover\s*\{[^}]*background:\s*color-mix\(/);
+    assert.doesNotMatch(shellCss, /\.v3-tab\.active\s*\{[^}]*inset 0 -2px 0 var\(--v3-accent\)/);
+    assert.doesNotMatch(shellCss, /\.v3-row\.selected::before\s*\{/);
   });
 
-  it("eliminates leftward stage jitter during card/drawer transitions and scrollbar appearance", () => {
+  it("eliminates leftward stage jump with smooth rail glide and scrollbar stability", () => {
     const appCss = readFileSync(resolve(DESKTOP_SRC, "styles/app.css"), "utf8");
+    const stageTsx = readFileSync(resolve(DESKTOP_SRC, "components/PureAssistantStage.tsx"), "utf8");
+    assert.match(stageTsx, /data-rail=\{railMode\}/);
+    assert.match(appCss, /transition:\s*padding-right\s+380ms\s+cubic-bezier/);
     assert.match(
       appCss,
       /\.is-centered-dot \.v3-asst-body:not\(\.is-exclusive\) > :is\(\.v3-dot-card, \.v3-dot-drawer\)\[data-motion="closing"\]\s*\{[^}]*position:\s*absolute/,
@@ -101,13 +107,19 @@ describe("v0.3.34 UX upgrades: same-space done sync, sidebar/tab surface contras
     assert.match(appCss, /\.v3-dot-card\s*\{[^}]*scrollbar-gutter:\s*stable/);
   });
 
-  it("provides QR quick-connect cards, live QR stage, credential guides, and security policy in social accounts with zero brand leaks", () => {
+  it("provides clean icon-driven platform list and focused single-platform QR/manual detail with zero brand leaks", () => {
     const inline = readFileSync(resolve(DESKTOP_SRC, "components/AssistantInlineWorkspace.tsx"), "utf8");
-    assert.match(inline, /data-testid="social-qr-quick-grid"/);
+    const icons = readFileSync(resolve(DESKTOP_SRC, "components/SocialBrandIcons.tsx"), "utf8");
+    assert.match(inline, /data-testid="social-platform-list"/);
+    assert.match(inline, /data-testid="social-platform-detail"/);
+    assert.match(inline, /data-testid="social-mode-qr"/);
+    assert.match(inline, /data-testid="social-mode-manual"/);
     assert.match(inline, /data-testid="social-qr-provision-stage"/);
-    assert.match(inline, /social-qr-start-\$\{item\.platform\}/);
     assert.match(inline, /data-testid="social-account-inline-form"/);
-    assert.match(inline, /默认白名单授权/);
+    assert.match(inline, /<SocialBrandIcon\s+brand=/);
+    for (const id of ["wechat", "feishu", "wecom", "dingtalk", "qq", "telegram", "slack", "discord"]) {
+      assert.match(icons, new RegExp(`case "${id}":`));
+    }
     assert.doesNotMatch(inline, /\/v1\//);
   });
 });

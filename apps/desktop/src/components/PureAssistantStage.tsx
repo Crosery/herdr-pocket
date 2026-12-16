@@ -528,11 +528,12 @@ export const PureAssistantStage = memo(function PureAssistantStage() {
     return () => { observer.disconnect(); pip.disconnect(); };
   }, []);
 
+  const railMode = exclusive ? "none" : drawer ? "drawer" : showCard ? "card" : "none";
   return (
     <div className="v3-assistant-stage is-centered-dot" data-testid="pure-assistant-stage">
       <AssistantHeader working={fleet.working.length} blocked={fleet.blocked.length} drawer={drawer} showCard={showCard}
         toggleCard={toggleCard} selectSpace={selectSpace} openSources={openSources} openTasks={openTasks} onCall={onCall} onClear={onClear} />
-      <div className={`v3-asst-body is-centered${exclusive ? " is-exclusive" : ""}`} ref={body}>
+      <div className={`v3-asst-body is-centered${exclusive ? " is-exclusive" : ""}`} data-rail={railMode} ref={body}>
         <AiBrowserFloatingPiP scopeAgentKeys={[ASSISTANT_CU_AGENT_KEY]} strictScopeOnly />
         <main className="v3-asst-center">
           <AssistantView
