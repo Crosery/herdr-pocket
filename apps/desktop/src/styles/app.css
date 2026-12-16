@@ -10948,8 +10948,18 @@ html[data-app-focused="false"] .v3-dot-drawer-stage,
   padding: 12px 16px;
   gap: 4px;
 }
-.v3-dot-drawer-head { justify-content: space-between; }
-.v3-dot-drawer-head h2 { flex: 1; margin: 0; font-size: calc(15px * var(--ts, 1)); }
+.v3-dot-drawer-head { justify-content: space-between; gap: 8px; }
+.v3-dot-drawer-head .v3-dot-drawer-back {
+  flex: none;
+  height: 28px;
+  padding: 0 8px 0 6px;
+  gap: 4px;
+  border-radius: 8px;
+  font-size: calc(12px * var(--ts, 1));
+  color: var(--muted);
+}
+.v3-dot-drawer-head .v3-dot-drawer-back:hover { color: var(--ink); background: var(--surface-2); }
+.v3-dot-drawer-head h2 { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; margin: 0; font-size: calc(15px * var(--ts, 1)); }
 .v3-dot-drawer .v3-asst-inline-page {
   box-sizing: border-box;
   flex: 1 1 auto;
@@ -11017,7 +11027,7 @@ html[data-app-focused="false"] .v3-dot-drawer-stage,
 @container assistant-stage (max-width: 540px) {
   .is-centered-dot .v3-asst-topbar .v3-asst-return span,
   .is-centered-dot .v3-asst-running .v3-asst-status-eq,
-  .is-centered-dot .v3-dot-identity :is(.v3-asst-profile-name, svg) { display: none; }
+  .is-centered-dot .v3-dot-identity .v3-asst-profile-name { display: none; }
   .is-centered-dot .v3-asst-topbar .v3-asst-running { padding: 0; }
   .is-centered-dot .v3-asst-topbar-left, .is-centered-dot .v3-asst-topbar-right { gap: 0; }
   :root[data-titlebar="overlay"]:not([data-fullscreen]) .is-centered-dot .v3-running-label { display: none; }

@@ -1031,15 +1031,17 @@ export const ShellSidebar = memo(function ShellSidebar({
   }, []);
   const handleOpenAgent = useCallback((a: Agent, mods: { altKey: boolean; shiftKey: boolean }) => {
     setWorkbenchMode("work");
+    const isDormant = Boolean((a as Agent & { dormant?: boolean }).dormant);
+    const dormantChatMode = isDormant && !a.isShell ? "chat" : undefined;
     if (mods.altKey) {
       splitActivePaneWithContent(mods.shiftKey ? "down" : "right", {
         kind: "agent",
         agentKey: a.key,
-        ...(a.isShell ? { mode: "term" } : {}),
+        ...(a.isShell ? { mode: "term" } : dormantChatMode ? { mode: dormantChatMode } : {}),
       });
       return;
     }
-    openAgentTab(a.key);
+    openAgentTab(a.key, dormantChatMode);
   }, []);
   const handleAgentContextMenu = useCallback((x: number, y: number, a: Agent) => {
     setSpaceMenu(null);

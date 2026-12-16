@@ -71,10 +71,10 @@ const PLAIN_SHELL_HARNESSES = new Set([
  * (never in plain terminal/shell mode or after exiting back to a bare shell).
  */
 export function canUseChatUi(
-  agent: (Pick<Agent, "isShell" | "harness"> & { exitedToShell?: boolean }) | null | undefined,
+  agent: (Pick<Agent, "isShell" | "harness"> & { exitedToShell?: boolean; dormant?: boolean }) | null | undefined,
 ): boolean {
   if (!agent) return false;
-  if (agent.isShell || agent.exitedToShell) return false;
+  if (agent.isShell || (!agent.dormant && agent.exitedToShell)) return false;
   const h = typeof agent.harness === "string" ? agent.harness.trim().toLowerCase() : "";
   return !PLAIN_SHELL_HARNESSES.has(h);
 }

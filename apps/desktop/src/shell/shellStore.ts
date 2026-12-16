@@ -1634,11 +1634,13 @@ export function openTasksTab(): void {
   const id = "tasks:calendar-board";
   const lookup = makeLiveAgentLookup();
   const spacesMap = liveStore.get().spaces;
+  const returnHint = s.workbenchMode === "assistant" ? "tasks" : s.returnToAssistantFromAgent;
   const hit = findTabWithLeaf(s.tabs, (c) => c.kind === "tasks");
   if (hit) {
     set({
       ...focusTabAndLeaf(s, hit.tab, hit.leaf.id, s.selectedSpace, lookup, spacesMap, undefined, { capturePeek: true }),
       workbenchMode: "work",
+      returnToAssistantFromAgent: returnHint,
     });
     return;
   }
@@ -1652,6 +1654,7 @@ export function openTasksTab(): void {
     tabs: [...s.tabs, tab],
     ...activationTransition(s, id, s.selectedSpace, lookup, spacesMap, { capturePeek: true }),
     workbenchMode: "work",
+    returnToAssistantFromAgent: returnHint,
   });
 }
 

@@ -58,11 +58,28 @@ describe("v0.3.34 seamless dormant session UX & zero top-bar manual recovery but
     assert.match(mobileMock, /case "session\.wake"/);
   });
 
+  it("forces Chat UI mode on dormant open so conversation history & composer stay active after wake", () => {
+    const sidebar = readDesktop("shell/ShellSidebar.tsx");
+    assert.match(sidebar, /dormantChatMode\s*=\s*isDormant && !a\.isShell \? "chat" : undefined/);
+    assert.match(sidebar, /openAgentTab\(a\.key,\s*dormantChatMode\)/);
+
+    const agentsView = readDesktop("views/AgentsView.tsx");
+    assert.match(agentsView, /dormantChatSelectedForRef/);
+    assert.match(agentsView, /setTab\("chat"\);\s*onModeChange\?\.\("chat"\);/);
+
+    const agentInfo = readDesktop("shell/agentInfo.ts");
+    assert.match(agentInfo, /\(!agent\.dormant && agent\.exitedToShell\)/);
+  });
+
   it("maintains a reversible right-drawer back stack and return-to-assistant breadcrumb from tasks", () => {
     const stage = readDesktop("components/PureAssistantStage.tsx");
     assert.match(stage, /const \[navStack, setNavStack\] = useState<PanelFrame\[\]>\(\[\]\)/);
     assert.match(stage, /data-testid="assistant-drawer-back-btn"/);
     assert.match(stage, /returnToAssistantFromAgent:\s*"tasks"/);
     assert.match(stage, /data-testid="assistant-open-tasks-btn"/);
+    assert.doesNotMatch(stage, /v3-asst-profile-name/, "Redundant top-right 在线 status text must be removed");
+
+    const shellStore = readDesktop("shell/shellStore.ts");
+    assert.match(shellStore, /workbenchMode === "assistant" \? "tasks" : s\.returnToAssistantFromAgent/);
   });
 });

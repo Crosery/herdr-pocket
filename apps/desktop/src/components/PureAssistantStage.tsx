@@ -15,6 +15,7 @@ import {
   MessageSquare,
   Monitor,
   MoreHorizontal,
+  PanelRight,
   Phone,
   Plus,
   Radio,
@@ -189,10 +190,6 @@ export const AssistantHeader = memo(function AssistantHeader({
     drawer === "tools"
       ? "abilities"
       : drawer ?? "chat";
-  const busy = assistantStore.use(s => s.busy);
-  const driverBusy = assistantDriverStore.use(s => s.mode === "agent" && s.busy);
-  const online = liveStore.use(s => s.link === "online");
-  const status = inCall ? "通话中" : busy || driverBusy ? "正在处理" : online ? "在线" : "未连接";
   useEffect(() => {
     if (!menuOpen) return;
     const dismiss = (event: Event) => {
@@ -231,12 +228,12 @@ export const AssistantHeader = memo(function AssistantHeader({
         ))}
       </nav>
       <div className="v3-asst-topbar-right">
-        <PocketButton variant="ghost" className="v3-dot-identity" data-testid="assistant-profile-toggle"
-          onClick={toggleCard} aria-controls="assistant-profile" aria-expanded={showCard}
-          aria-label={`${showCard ? "收起" : "展开"}${name}资料卡片，${status}`} title={`${name} · ${status}`}>
-          <span className="v3-asst-avatar" data-online={online} data-active={busy || driverBusy || inCall} />
-          <span className="v3-asst-profile-name">{status}</span>
-        </PocketButton>
+        <PocketIconButton size="sm" className="v3-dot-identity" data-testid="assistant-profile-toggle"
+          onClick={toggleCard} active={showCard} aria-controls="assistant-profile" aria-expanded={showCard}
+          aria-label={`${showCard ? "收起" : "展开"}${name}资料卡片`} tooltip={`${showCard ? "收起" : "展开"}${name}资料卡片`}>
+          <PanelRight size={16} />
+        </PocketIconButton>
+
         <PocketIconButton size="sm" tooltip={inCall ? "挂断通话" : "发起通话"} active={inCall} onClick={onCall}>
           <Phone size={16} />
         </PocketIconButton>
@@ -271,11 +268,12 @@ export const AssistantHeader = memo(function AssistantHeader({
   );
 });
 
-const AssistantDrawer = memo(function AssistantDrawer({ drawer, motionPhase, backLabel, onBack, selectSpace, subTab, onSubTab }: {
+const AssistantDrawer = memo(function AssistantDrawer({ drawer, motionPhase, backLabel, onBack, onOpenCard, selectSpace, subTab, onSubTab }: {
   drawer: DrawerId;
   motionPhase: "entering" | "open" | "closing";
   backLabel: string | null;
   onBack: () => void;
+  onOpenCard: () => void;
   subTab: AssistantTab;
   onSubTab: (tab: AssistantTab) => void;
   selectSpace: SelectSpace;
@@ -288,7 +286,8 @@ const AssistantDrawer = memo(function AssistantDrawer({ drawer, motionPhase, bac
     drawer === "social" ||
     drawer === "tools" ||
     drawer === "connectors";
-  const resolvedBackLabel = backLabel ?? (inAbilities ? "能力" : null);
+  const resolvedBackLabel = backLabel ?? (inAbilities ? "能力" : "资料卡");
+  const handleBackClick = backLabel ? onBack : inAbilities ? () => selectSpace("abilities") : onOpenCard;
   const sourcesState = assistantSourcesStore.use((s) => s);
   const builtinSubCount = 1 + (sourcesState.pocketInternalEnabled ? 1 : 0) + sourcesState.sources.filter((s) => s.enabled).length;
   useLayoutEffect(() => {
@@ -316,17 +315,18 @@ const AssistantDrawer = memo(function AssistantDrawer({ drawer, motionPhase, bac
       data-motion={motionPhase}
     >
       <div className="v3-dot-drawer-head">
-        {resolvedBackLabel && (
-          <PocketIconButton
-            size="sm"
-            data-testid="assistant-drawer-back-btn"
-            aria-label={`返回${resolvedBackLabel}`}
-            tooltip={`返回${resolvedBackLabel}`}
-            onClick={backLabel ? onBack : () => selectSpace("abilities")}
-          >
-            <ArrowLeft size={15} />
-          </PocketIconButton>
-        )}
+        <PocketButton
+          size="sm"
+          variant="ghost"
+          className="v3-dot-drawer-back"
+          data-testid="assistant-drawer-back-btn"
+          aria-label={`返回${resolvedBackLabel}`}
+          title={`返回${resolvedBackLabel}`}
+          onClick={handleBackClick}
+        >
+          <ArrowLeft size={14} />
+          <span>{resolvedBackLabel}</span>
+        </PocketButton>
         <h2>{DRAWER_TITLES[drawer]}</h2>
         {drawer === "config" && (
           <PocketButton
@@ -461,7 +461,7 @@ export const PureAssistantStage = memo(function PureAssistantStage() {
     const top = navStack[navStack.length - 1];
     if (!top) return null;
     if (top.space !== "chat") return DRAWER_TITLES[top.space as DrawerId] ?? "上一页";
-    if (top.profileOpen) return "助理资料卡";
+    if (top.profileOpen) return "资料卡";
     return null;
   }, [navStack]);
   const toggleCard = useCallback(() => {
@@ -556,6 +556,7 @@ export const PureAssistantStage = memo(function PureAssistantStage() {
             motionPhase={drawerPresence.phase}
             backLabel={backLabel}
             onBack={goBack}
+            onOpenCard={toggleCard}
             selectSpace={selectSpace}
             subTab={subTab}
             onSubTab={setSubTab}

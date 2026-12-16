@@ -1592,16 +1592,28 @@ export const AgentDetailPanel = memo(function AgentDetailPanel({
   );
 
   // Dormant sessions preserve their full history natively and auto-wake seamlessly when opened or messaged.
+  // Force Chat UI on first open of a dormant non-shell agent so conversation history + editable composer are
+  // immediately visible and preserved even after `dormant` flips from true -> false.
   const isDormantAgent = Boolean((agent as Agent & { dormant?: boolean }).dormant);
   const [wakingDormant, setWakingDormant] = useState(false);
   const wakeSentForRef = useRef<string | null>(null);
+  const dormantChatSelectedForRef = useRef<string | null>(null);
   useEffect(() => {
     if (!isDormantAgent) {
       wakeSentForRef.current = null;
+      dormantChatSelectedForRef.current = null;
       setWakingDormant(false);
       return;
     }
-    if (!visible || activeSub || !hostOnline) return;
+    if (!visible || activeSub) return;
+    if (!agent.isShell && dormantChatSelectedForRef.current !== agent.key) {
+      dormantChatSelectedForRef.current = agent.key;
+      if (activeMode !== "chat") {
+        setTab("chat");
+        onModeChange?.("chat");
+      }
+    }
+    if (!hostOnline) return;
     if (wakeSentForRef.current === agent.key) return;
     wakeSentForRef.current = agent.key;
     setWakingDormant(true);
@@ -1621,7 +1633,7 @@ export const AgentDetailPanel = memo(function AgentDetailPanel({
     return () => {
       alive = false;
     };
-  }, [activeSub, agent.deviceId, agent.key, hostOnline, isDormantAgent, visible]);
+  }, [activeMode, activeSub, agent.deviceId, agent.isShell, agent.key, hostOnline, isDormantAgent, onModeChange, visible]);
 
   // What runs in the terminal: when it changes, the chat shows the new program's conversation only.
   const exitedToShell = !isDormantAgent && Boolean((agent as Agent & { exitedToShell?: boolean }).exitedToShell);
