@@ -142,7 +142,7 @@ const INTERACTIVE_APP_HTML = `<!doctype html>
     <input id="note-input" placeholder="补充验收备注" />
     <button id="note-submit" type="submit">提交备注</button>
   </form>
-  <div id="result"></div>
+  <p id="result" role="status"></p>
   <script>
     const ITEMS = [
       { cat: "perf", title: "消除 400 条消息输入重渲染" },
@@ -280,14 +280,19 @@ test("Benchmark B1–B3: real headless Chromium whole-site OS exploration, async
   // B3: Interactive multi-step filter + form workflow
   const b3Nav = await engine.act({ ...ctx, op: "navigate", url: `${baseUrl}/tickets` });
   assert.ok(b3Nav.ok, b3Nav.note);
+  const b3Init = await engine.act({ ...ctx, op: "snapshot" });
+  assert.ok(b3Init.ok && (b3Init.snapshot ?? "").includes("消除 400 条消息输入重渲染"), "B3: initial list must include perf ticket");
   const tabClick = await engine.act({ ...ctx, op: "click", target: "#tab-ux", snapshotAfter: true });
   assert.ok(tabClick.ok && (tabClick.snapshot ?? "").includes("休眠会话点击直进 Chat"));
-  assert.ok(!(tabClick.snapshot ?? "").includes("消除 400 条消息输入重渲染"), "B3: UX filter must exclude perf ticket");
+  assert.ok(!(tabClick.snapshot ?? "").includes("消除 400 条消息输入重渲染"), `B3: UX filter must exclude perf ticket; got:\n${tabClick.snapshot}`);
 
   const filled = await engine.act({ ...ctx, op: "fill", target: "#note-input", value: "全部门禁已实测通过" });
   assert.ok(filled.ok, filled.note);
   const submitted = await engine.act({ ...ctx, op: "click", target: "#note-submit", snapshotAfter: true });
-  assert.ok(submitted.ok && (submitted.snapshot ?? "").includes("已登记备注：全部门禁已实测通过"));
+  assert.ok(
+    submitted.ok && (submitted.snapshot ?? "").includes("已登记备注：全部门禁已实测通过"),
+    `B3 submit snapshot mismatch:\n${submitted.snapshot}`,
+  );
 
   const finished = await engine.act({ ...ctx, op: "finish" });
   assert.ok(finished.ok, finished.note);

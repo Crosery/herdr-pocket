@@ -1770,6 +1770,9 @@ export class AiBrowserEngine {
 
   private captureThumbnailAsync(sp: ManagedSpace, sess: CdpSession, forStatus = false): Promise<void> | undefined {
     if (sp.authBlackout || sess.closed) return;
+    // Skip unsolicited background Page.captureScreenshot when no live watcher is attached:
+    // on headless Chromium, overlapping screenshot captures stall subsequent navigate/click CDP calls.
+    if (!forStatus && typeof sess.hasActiveWatchers === "function" && !sess.hasActiveWatchers()) return;
     const pending = this.previewJobs.get(sess);
     if (pending) return pending;
     if (this.previewJobs.size >= AiBrowserEngine.previewConcurrency) return;
