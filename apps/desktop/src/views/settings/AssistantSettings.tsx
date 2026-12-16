@@ -151,7 +151,7 @@ export function AssistantSettings({ subTab, onSubTab, replyPanel }: {
               onClick={() => setGuideOpen((v) => !v)}
             >
               <Sparkles size={13} />
-              <span>{guideOpen ? "返回配置" : "快速引导"}</span>
+              <span>{guideOpen ? "返回设置" : "快速引导"}</span>
             </PocketButton>
           ) : null}
         </div>

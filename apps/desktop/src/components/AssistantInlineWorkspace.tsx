@@ -761,7 +761,7 @@ export function AssistantSocialAccountsSpace() {
                         <PocketBadge tone="neutral">{preset?.shortLabel ?? c.kind.toUpperCase()}</PocketBadge>
                       </div>
                       <span className="faint mono">
-                        {result ? result.message : (c.note || (c.endpoint ? "已配置地址" : "等待入站消息"))}
+                        {result ? result.message : (c.note || (c.endpoint ? "已填写地址" : "等待入站消息"))}
                       </span>
                     </div>
                     <div className="row" style={{ gap: 6, alignItems: "center" }}>

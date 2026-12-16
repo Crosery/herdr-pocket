@@ -149,7 +149,7 @@ const DRAWER_TITLES = {
   config: "助理设置",
   memories: "记忆",
   connectors: "社交账号",
-  onboarding: "快速配置引导",
+  onboarding: "使用引导",
 };
 type DrawerId = keyof typeof DRAWER_TITLES;
 type SelectSpace = (space: AssistantSpaceId) => void;
