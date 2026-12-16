@@ -1,4 +1,5 @@
 import { useEffect, useMemo, useState, type ReactNode } from "react";
+import { Sparkles } from "lucide-react";
 import { OPENAI_REALTIME_VOICES, type PromptId, type VoiceProviderId } from "@herdr-pocket/protocol";
 import {
   PocketBadge,
@@ -10,6 +11,7 @@ import {
   fs,
   useToast,
 } from "../../components/PocketUI";
+import { AssistantInlineOnboarding } from "../../components/AssistantInlineWorkspace";
 import { assistantActionError, assistantConfigStore, loadAssistantConfig, saveAssistantConfig, saveAssistantPrompt } from "../../lib/assistant";
 import { SOTA_VOICE_PRESETS, matchVoicePresetId } from "../../lib/voicePresets";
 import { ModelsSection } from "./ModelsSection";
@@ -52,6 +54,7 @@ export function AssistantSettings({ subTab, onSubTab, replyPanel }: {
   const [voiceKey, setVoiceKey] = useState("");
   const [customVoiceMode, setCustomVoiceMode] = useState(false);
   const [editingPrompt, setEditingPrompt] = useState<{ id: PromptId; text: string } | null>(null);
+  const [guideOpen, setGuideOpen] = useState(false);
 
   const matchedVoicePreset = useMemo(
     () => (customVoiceMode ? "custom" : matchVoicePresetId(voiceProvider, voiceUrl, voiceModel)),
@@ -123,21 +126,46 @@ export function AssistantSettings({ subTab, onSubTab, replyPanel }: {
     <div className="stack">
       <div className="stack">
         {/* One line per label at every width; a narrow window scrolls the bar sideways (QA U1). */}
-        <div className="segmented assistant-tabs" role="tablist" aria-label="小羊助理设置">
-          {(replyPanel ? INLINE_TABS : TABS).map((t) => (
-            <button key={t.id} role="tab" aria-selected={subTab === t.id} className={subTab === t.id ? "active" : ""} onClick={() => onSubTab(t.id)}>
-              {t.label}
-            </button>
-          ))}
+        <div className="row" style={{ justifyContent: "space-between", alignItems: "center", gap: 8 }}>
+          <div className="segmented assistant-tabs" role="tablist" aria-label="小羊助理设置" style={{ flex: 1 }}>
+            {(replyPanel ? INLINE_TABS : TABS).map((t) => (
+              <button
+                key={t.id}
+                role="tab"
+                aria-selected={!guideOpen && subTab === t.id}
+                className={!guideOpen && subTab === t.id ? "active" : ""}
+                onClick={() => {
+                  setGuideOpen(false);
+                  onSubTab(t.id);
+                }}
+              >
+                {t.label}
+              </button>
+            ))}
+          </div>
+          {!replyPanel ? (
+            <PocketButton
+              size="sm"
+              variant={guideOpen ? "primary" : "soft"}
+              data-testid="settings-assistant-guide-btn"
+              onClick={() => setGuideOpen((v) => !v)}
+            >
+              <Sparkles size={13} />
+              <span>{guideOpen ? "返回配置" : "快速引导"}</span>
+            </PocketButton>
+          ) : null}
         </div>
-        {subTab === "reply" ? replyPanel : null}
-        {subTab !== "memories" && subTab !== "reply" ? (
+        {guideOpen ? (
+          <AssistantInlineOnboarding onClose={() => setGuideOpen(false)} onApplied={() => setGuideOpen(false)} />
+        ) : null}
+        {!guideOpen && subTab === "reply" ? replyPanel : null}
+        {!guideOpen && subTab !== "memories" && subTab !== "reply" ? (
           <div className="faint">
             {subTab === "models" ? "多端同步，改完即时生效" : "多端同步，修改后请点击保存"}
           </div>
         ) : null}
 
-        {subTab === "models" ? (
+        {!guideOpen && subTab === "models" ? (
           cfg ? (
             <ProviderMasterDetailWorkbench cfg={cfg} queuePanel={<ModelsSection cfg={cfg} />} />
           ) : (
@@ -152,7 +180,7 @@ export function AssistantSettings({ subTab, onSubTab, replyPanel }: {
           )
         ) : null}
 
-        {subTab === "voice" ? (
+        {!guideOpen && subTab === "voice" ? (
           <PocketCard>
             <div className="stack">
               <div style={{ fontWeight: 800, fontSize: fs(15) }}>小羊名字与实时语音服务</div>
@@ -245,7 +273,7 @@ export function AssistantSettings({ subTab, onSubTab, replyPanel }: {
           </PocketCard>
         ) : null}
 
-        {subTab === "prompts" ? (
+        {!guideOpen && subTab === "prompts" ? (
           <PocketCard>
             <div className="stack">
               <div style={{ fontWeight: 800, fontSize: fs(15) }}>提示词工作台</div>
@@ -313,7 +341,7 @@ export function AssistantSettings({ subTab, onSubTab, replyPanel }: {
           </PocketCard>
         ) : null}
 
-        {subTab === "memories" ? <AssistantMemoryPane /> : null}
+        {!guideOpen && subTab === "memories" ? <AssistantMemoryPane /> : null}
       </div>
     </div>
   );

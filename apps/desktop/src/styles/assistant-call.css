@@ -2091,14 +2091,14 @@ html[data-app-focused="false"] .asst-think-media-video,
   border-radius: 18px;
 }
 .asst-avatar-stage.is-stage .asst-bighead-frame {
-  width: 82px;
-  height: 82px;
+  width: 58px;
+  height: 58px;
   border: 0;
   box-shadow: none;
   background: transparent;
 }
 .asst-avatar-stage.is-stage .asst-dot-mascot-halo { display: none; }
-.asst-avatar-stage.is-stage :is(.asst-bighead-orbit-ring, .asst-dot-wake-ripple) { top: 41px; }
+.asst-avatar-stage.is-stage :is(.asst-bighead-orbit-ring, .asst-dot-wake-ripple) { top: 29px; }
 .asst-stage-caption {
   display: flex;
   align-items: center;
@@ -2468,6 +2468,236 @@ html[data-app-focused="false"] .asst-think-media-video,
 
 .asst-companion-card.is-active .asst-companion-card-ring {
   box-shadow: 0 0 0 2px var(--ink);
+}
+
+/* 1:1 Silky Avatar & Name Picker Overlay (square-rounded neutral tiles, smooth enter & exit fade) */
+.asst-avatar-picker-backdrop {
+  position: fixed;
+  inset: 0;
+  z-index: 2300;
+  display: grid;
+  place-items: center;
+  padding: 20px;
+  background: rgba(18, 20, 28, 0.28);
+  backdrop-filter: blur(4px);
+  -webkit-backdrop-filter: blur(4px);
+  opacity: 0;
+  transition: opacity 240ms cubic-bezier(0.22, 1, 0.36, 1);
+}
+.asst-avatar-picker-backdrop[data-motion="open"] {
+  opacity: 1;
+}
+.asst-avatar-picker-backdrop[data-motion="closing"] {
+  opacity: 0;
+  pointer-events: none;
+  transition: opacity 180ms cubic-bezier(0.4, 0, 1, 1);
+}
+
+.asst-avatar-picker-sheet {
+  position: relative;
+  width: min(440px, calc(100vw - 32px));
+  max-height: min(720px, calc(100dvh - 40px));
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  padding: 20px 22px 18px;
+  border-radius: 22px;
+  background: var(--surface);
+  border: 1px solid color-mix(in srgb, var(--ink) 8%, var(--divider));
+  box-shadow: 0 22px 60px color-mix(in srgb, var(--ink) 18%, transparent);
+  display: flex;
+  flex-direction: column;
+  gap: 16px;
+  opacity: 0;
+  transform: translate3d(0, 10px, 0) scale(0.965);
+  transition:
+    opacity 260ms cubic-bezier(0.22, 1, 0.36, 1),
+    transform 280ms cubic-bezier(0.22, 1, 0.36, 1);
+}
+.asst-avatar-picker-sheet[data-motion="open"] {
+  opacity: 1;
+  transform: translate3d(0, 0, 0) scale(1);
+}
+.asst-avatar-picker-sheet[data-motion="closing"] {
+  opacity: 0;
+  transform: translate3d(0, 6px, 0) scale(0.975);
+  transition:
+    opacity 170ms cubic-bezier(0.4, 0, 1, 1),
+    transform 180ms cubic-bezier(0.4, 0, 1, 1);
+}
+
+.asst-avatar-picker-close {
+  position: absolute;
+  top: 14px;
+  right: 14px;
+  width: 30px;
+  height: 30px;
+  border: 0;
+  border-radius: 9px;
+  background: transparent;
+  color: var(--muted);
+  display: grid;
+  place-items: center;
+  cursor: pointer;
+  transition: background-color 150ms ease, color 150ms ease;
+}
+.asst-avatar-picker-close:hover {
+  background: var(--surface-2);
+  color: var(--ink);
+}
+
+.asst-avatar-picker-hero {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 10px;
+  padding-top: 6px;
+}
+
+.asst-avatar-picker-preview {
+  width: 88px;
+  height: 88px;
+  border-radius: 22px;
+  overflow: hidden;
+  display: grid;
+  place-items: center;
+  background: transparent;
+}
+.asst-avatar-picker-preview img {
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+  border-radius: 22px;
+}
+
+.asst-avatar-picker-name-wrap {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 8px;
+  width: 100%;
+}
+
+.asst-avatar-picker-name-input {
+  appearance: none;
+  width: min(220px, 70%);
+  text-align: center;
+  font-family: inherit;
+  font-size: calc(20px * var(--ts, 1));
+  font-weight: 650;
+  color: var(--ink);
+  background: transparent;
+  border: 1px solid transparent;
+  border-radius: 10px;
+  padding: 4px 10px;
+  outline: none;
+  transition: border-color 160ms ease, background-color 160ms ease;
+}
+.asst-avatar-picker-name-input:hover {
+  background: var(--surface-2);
+}
+.asst-avatar-picker-name-input:focus {
+  background: var(--surface-2);
+  border-color: color-mix(in srgb, var(--ink) 22%, var(--divider));
+}
+
+.asst-avatar-picker-section-label {
+  font-size: calc(12px * var(--ts, 1));
+  font-weight: 550;
+  color: var(--muted);
+  margin-top: 2px;
+}
+
+.asst-companion-grid.is-square-tiles {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 10px;
+  width: 100%;
+}
+
+.asst-companion-tile-wrap {
+  position: relative;
+}
+
+.asst-companion-tile {
+  position: relative;
+  appearance: none;
+  width: 100%;
+  aspect-ratio: 1;
+  padding: 8px;
+  border-radius: 15px;
+  border: 1.5px solid transparent;
+  background: color-mix(in srgb, var(--ink) 4%, var(--surface-2));
+  color: var(--ink);
+  display: grid;
+  place-items: center;
+  cursor: pointer;
+  overflow: hidden;
+  transition:
+    transform 180ms cubic-bezier(0.22, 1, 0.36, 1),
+    border-color 160ms ease,
+    background-color 160ms ease,
+    box-shadow 180ms ease;
+}
+.asst-companion-tile:hover {
+  background: color-mix(in srgb, var(--ink) 7%, var(--surface-2));
+  transform: translateY(-1px);
+}
+.asst-companion-tile:active {
+  transform: scale(0.96);
+}
+.asst-companion-tile.is-active {
+  border-color: var(--ink);
+  background: var(--surface);
+  box-shadow: 0 4px 14px color-mix(in srgb, var(--ink) 10%, transparent);
+}
+.asst-companion-tile.is-upload {
+  color: var(--muted);
+}
+.asst-companion-tile.is-upload:hover {
+  color: var(--ink);
+}
+
+.asst-companion-tile-img {
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+  border-radius: 10px;
+  display: block;
+}
+
+.asst-companion-tile-badge {
+  position: absolute;
+  right: 6px;
+  bottom: 6px;
+  width: 22px;
+  height: 22px;
+  border-radius: 999px;
+  background: var(--surface);
+  border: 1px solid var(--divider);
+  color: var(--ink);
+  display: grid;
+  place-items: center;
+  box-shadow: 0 2px 6px color-mix(in srgb, var(--ink) 12%, transparent);
+}
+
+.asst-companion-tile-del {
+  position: absolute;
+  top: 4px;
+  right: 4px;
+  width: 18px;
+  height: 18px;
+  border: 0;
+  border-radius: 999px;
+  background: color-mix(in srgb, var(--ink) 72%, transparent);
+  color: var(--surface);
+  display: grid;
+  place-items: center;
+  cursor: pointer;
+  opacity: 0;
+  transition: opacity 150ms ease;
+}
+.asst-companion-tile-wrap:hover .asst-companion-tile-del {
+  opacity: 1;
 }
 
 .asst-mood-strip {

@@ -24,6 +24,7 @@ import {
   mergeHostRestorableItems,
   recoveryDisplayItem,
   selectAutoResumingKey,
+  selectInterruptedWorkingKey,
   selectRecoveryRows,
   selectTrackedLostKey,
   type RecoveryRowEntry,
@@ -57,6 +58,7 @@ export {
   hasAutoResumingHostFromKey,
   hasAutoResumingHosts,
   selectAutoResumingKey,
+  selectInterruptedWorkingKey,
   selectTrackedLostKey,
   type RestoreCacheState,
   type RestoreHostSnapshot,
@@ -115,6 +117,9 @@ export async function pollRestoreHosts(
               autoResumedCount: typeof res?.autoResumedCount === "number" ? res.autoResumedCount : 0,
               unifloReady: Boolean(res?.unifloReady),
               trackedLostCount: typeof res?.trackedLostCount === "number" ? res.trackedLostCount : 0,
+              ...(typeof (res as unknown as { interruptedWorkingCount?: unknown })?.interruptedWorkingCount === "number"
+                ? { interruptedWorkingCount: (res as unknown as { interruptedWorkingCount: number }).interruptedWorkingCount }
+                : {}),
               items: Array.isArray(res?.items) ? res.items : [],
             },
           };
@@ -660,6 +665,47 @@ export function SessionRecoveryModal() {
     }
   };
 
+  const handleDismissAllTracked = async () => {
+    if (trackedRows.length === 0) return;
+    setBusyKey("__dismiss_all__");
+    try {
+      const byHost = new Map<string, RecoveryRowEntry[]>();
+      for (const row of trackedRows) {
+        const list = byHost.get(row.hostId) ?? [];
+        list.push(row);
+        byHost.set(row.hostId, list);
+      }
+      await Promise.all(
+        [...byHost.entries()].map(async ([hostId, list]) => {
+          const ids = list.map((r) => r.item.id);
+          try {
+            await rpcCall(hostId, "restore.dismiss", { ids, all: true } as never, 8_000);
+          } catch {
+            // Backwards-compatible fallback for older hostd builds accepting single id only.
+            for (const row of list) {
+              await rpcCall(
+                hostId,
+                "restore.dismiss",
+                {
+                  id: row.item.id,
+                  ...(row.item.address ? { address: row.item.address } : {}),
+                  ...(row.item.sessionKey ? { sessionKey: row.item.sessionKey } : {}),
+                },
+                8_000,
+              ).catch(() => {});
+            }
+          }
+        }),
+      );
+      toast(`已忽略 ${trackedRows.length} 条历史记录`);
+      await fetchHostPool({ isManualRefresh: true });
+    } catch (err) {
+      toast((err as Error)?.message || "批量忽略失败", true);
+    } finally {
+      setBusyKey(null);
+    }
+  };
+
   const handleNativeTerminalResume = useCallback(async () => {
     const targetAgentKey = seed?.agentKey;
     const targetHostId = seed?.hostId;
@@ -890,16 +936,28 @@ export function SessionRecoveryModal() {
           </div>
 
           {!isSlashResume && trackedRows.length > 0 ? (
-            <PocketButton
-              size="sm"
-              variant="primary"
-              className="srec-toolbar-btn"
-              disabled={busyKey !== null}
-              onClick={() => void handleResumeAllTracked()}
-            >
-              <RotateCcw size={13} />
-              <span>{busyKey === "__all__" ? "恢复中…" : `一键恢复全部 (${trackedRows.length})`}</span>
-            </PocketButton>
+            <>
+              <PocketButton
+                size="sm"
+                variant="primary"
+                className="srec-toolbar-btn"
+                disabled={busyKey !== null}
+                onClick={() => void handleResumeAllTracked()}
+              >
+                <RotateCcw size={13} />
+                <span>{busyKey === "__all__" ? "恢复中…" : `恢复全部 (${trackedRows.length})`}</span>
+              </PocketButton>
+              <PocketButton
+                size="sm"
+                variant="ghost"
+                className="srec-toolbar-btn"
+                data-testid="srec-dismiss-all-btn"
+                disabled={busyKey !== null}
+                onClick={() => void handleDismissAllTracked()}
+              >
+                <span>{busyKey === "__dismiss_all__" ? "清理中…" : "全部忽略"}</span>
+              </PocketButton>
+            </>
           ) : null}
 
           <PocketIconButton

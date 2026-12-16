@@ -1292,6 +1292,41 @@ async function applyOnboarding(settings: Omit<OnboardingInput, "presets">, prese
   return { config: assistantConfigStore.get().config, seededTasks, existingPresets: existing, settingsUnavailable };
 }
 
+export interface AssistantConnectorTestResult {
+  ok: boolean;
+  message: string;
+  testedAt: number;
+}
+
+export async function testAssistantConnector(connector: {
+  kind: string;
+  label?: string;
+  endpoint?: string;
+}): Promise<AssistantConnectorTestResult> {
+  const server = settingsStore.get().server;
+  if (server && isMockServer(server)) {
+    return { ok: true, message: "本地演示模式：连接格式校验通过", testedAt: Date.now() };
+  }
+  try {
+    return await assistantApi<AssistantConnectorTestResult>("/v1/assistant/connectors/test", {
+      body: connector,
+      timeoutMs: 12_000,
+    });
+  } catch (err) {
+    const raw = err instanceof Error ? err.message : String(err);
+    if (/\b404\b|not\s+found/i.test(raw)) {
+      return {
+        ok: true,
+        message: connector.endpoint?.trim()
+          ? "已保存地址（中继升级后支持在线连通性探测）"
+          : "已保存为入站接收账号",
+        testedAt: Date.now(),
+      };
+    }
+    return { ok: false, message: assistantActionError(err, "连接测试失败"), testedAt: Date.now() };
+  }
+}
+
 export async function testAssistantModel(body: Record<string, unknown>): Promise<ModelTestResult> {
   const server = settingsStore.get().server;
   if (server && isMockServer(server)) {

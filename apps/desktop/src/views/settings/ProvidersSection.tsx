@@ -268,9 +268,7 @@ export function ProviderMasterDetailWorkbench({
   const toast = useToast();
   const driverMode = assistantDriverStore.use((s) => s.mode);
   const preferredHarness = assistantDriverStore.use((s) => s.preferredHarness);
-  const [selected, setSelected] = useState<string>(() =>
-    driverMode === "agent" ? "__agent_driver__" : (cfg.providers[0]?.id ?? "__queue__"),
-  );
+  const [selected, setSelected] = useState<string>(() => cfg.providers[0]?.id ?? "__queue__");
   const [confirmDeleteId, setConfirmDeleteId] = useState<string | null>(null);
   const [deletingId, setDeletingId] = useState<string | null>(null);
   const [askResetAll, setAskResetAll] = useState(false);
@@ -335,58 +333,25 @@ export function ProviderMasterDetailWorkbench({
 
   return (
     <div className="pv-studio" data-testid="assistant-providers-studio">
-      {/* Left Rail: Unified Dual-Driver Column (Cloud Model + Local Agent Harness) */}
-      <aside className="pv-studio-rail" aria-label="对话与模型服务">
-        <div className="pv-driver-seg" role="tablist" aria-label="由谁回复">
-          <button
-            type="button"
-            role="tab"
-            aria-selected={driverMode === "model"}
-            className={`pv-driver-seg-btn${driverMode === "model" ? " is-active" : ""}`}
-            onClick={() => {
-              setAssistantDriverMode("model");
-              if (selected === "__agent_driver__") setSelected(cfg.providers[0]?.id ?? "__queue__");
-            }}
-          >
-            <Cpu size={12.5} />
-            <span>使用模型</span>
-          </button>
-          <button
-            type="button"
-            role="tab"
-            aria-selected={driverMode === "agent"}
-            className={`pv-driver-seg-btn${driverMode === "agent" ? " is-active" : ""}`}
-            onClick={() => {
-              setAssistantDriverMode("agent");
-              setSelected("__agent_driver__");
-            }}
-          >
-            <Terminal size={12.5} />
-            <span>使用会话</span>
-          </button>
-        </div>
-
-        <button
-          type="button"
-          className={`pv-rail-item is-queue${selected === "__agent_driver__" ? " is-active" : ""}`}
-          data-testid="provider-rail-agent-driver"
-          onClick={() => {
-            setConfirmDeleteId(null);
-            setSelected("__agent_driver__");
-          }}
-        >
-          <span className="pv-rail-ic is-accent">
-            <Terminal size={14} />
-          </span>
-          <span className="pv-rail-meta">
-            <strong className="truncate">电脑上的会话</strong>
-            <small className="truncate">
-              <span className={`pv-rail-dot${driverMode === "agent" ? " ok" : ""}`} aria-hidden="true" />
-              <span>{preferredHarness ? `首选 ${preferredHarness}` : "选择已有会话"}</span>
-            </small>
-          </span>
-          {driverMode === "agent" ? <span className="pv-rail-live-tag">启用</span> : null}
-        </button>
+      {/* Left Rail: Clean Model Fallback Queue + Providers List (confusing 24-session binding wall removed) */}
+      <aside className="pv-studio-rail" aria-label="模型与服务商">
+        {driverMode === "agent" ? (
+          <div className="pv-legacy-driver-banner" data-testid="provider-legacy-driver-banner">
+            <span className="faint">
+              当前处于旧版会话接管{preferredHarness ? `（${preferredHarness}）` : ""}
+            </span>
+            <PocketButton
+              size="sm"
+              variant="soft"
+              onClick={() => {
+                setAssistantDriverMode("model");
+                toast("已切回云端模型回复");
+              }}
+            >
+              切回云端模型
+            </PocketButton>
+          </div>
+        ) : null}
 
         <button
           type="button"
@@ -505,11 +470,9 @@ export function ProviderMasterDetailWorkbench({
         </div>
       </aside>
 
-      {/* Right Workspace: Agent Harness Driver Studio, Fallback Queue, or Selected Provider Detail */}
+      {/* Right Workspace: Fallback Queue or Selected Provider Detail */}
       <div className="pv-studio-main">
-        {selected === "__agent_driver__" ? (
-          <AgentHarnessDriverPanel />
-        ) : selected === "__queue__" ? (
+        {selected === "__queue__" ? (
           queuePanel
         ) : selected === "__new__" ? (
           <ProviderEditor

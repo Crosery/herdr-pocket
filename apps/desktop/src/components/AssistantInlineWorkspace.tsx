@@ -1,20 +1,25 @@
 import { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import {
   Activity,
+  Bell,
   Calendar,
   Check,
   ChevronRight,
   Clock,
   Cpu,
   Globe,
+  Inbox,
+  Mail,
   MoreHorizontal,
   Phone,
   Laptop,
   Layers,
+  Loader2,
   MessageSquare,
   Plus,
   RefreshCw,
   Rss,
+  Send,
   ShieldCheck,
   Sparkles,
   Trash2,
@@ -46,9 +51,10 @@ import {
   fetchSideAssistantAudit,
   loadAssistantConfig,
   saveAssistantConfig,
+  testAssistantConnector,
 } from "../lib/assistant";
 import { autoResumeStore, setAutoWakeSleepingOnOpen, setDefaultAutoResumeEnabled } from "../lib/autoResume";
-import { liveStore, settingsStore } from "../lib/store";
+import { liveStore, settingsStore, updateSettings } from "../lib/store";
 import { rpcCall } from "../lib/relay";
 import { assistantAvatarStore, resolveAssistantDisplayName } from "../lib/assistantAvatarStore";
 import { assistantDriverStore } from "../lib/assistantDriver";
@@ -104,7 +110,44 @@ function LabeledCheckRow({
   );
 }
 
-export type AssistantSpaceId = "chat" | "memories" | "abilities" | "automation" | "config" | "connectors" | "onboarding";
+export type AssistantSpaceId =
+  | "chat"
+  | "memories"
+  | "abilities"
+  | "subscriptions"
+  | "social"
+  | "tools"
+  | "automation"
+  | "config"
+  | "connectors"
+  | "onboarding";
+
+export function useMotionPresence(open: boolean, exitMs = 220): {
+  mounted: boolean;
+  phase: "entering" | "open" | "closing";
+} {
+  const [mounted, setMounted] = useState(open);
+  const [phase, setPhase] = useState<"entering" | "open" | "closing">(open ? "open" : "entering");
+  useEffect(() => {
+    if (open) {
+      setMounted(true);
+      setPhase("entering");
+      let raf2 = 0;
+      const raf1 = requestAnimationFrame(() => {
+        raf2 = requestAnimationFrame(() => setPhase("open"));
+      });
+      return () => {
+        cancelAnimationFrame(raf1);
+        cancelAnimationFrame(raf2);
+      };
+    }
+    if (!mounted) return;
+    setPhase("closing");
+    const timer = window.setTimeout(() => setMounted(false), exitMs);
+    return () => window.clearTimeout(timer);
+  }, [open, mounted, exitMs]);
+  return { mounted, phase };
+}
 export type PresetAutomationItem = (typeof PRESET_AUTOMATIONS)[number];
 export { PRESET_AUTOMATIONS };
 
@@ -131,12 +174,23 @@ export function useAssistantDisplayName() {
   return resolveAssistantDisplayName(customName, name);
 }
 
-const CONNECTOR_KIND_OPTIONS: ReadonlyArray<{ value: AssistantConnectorConfig["kind"]; label: string }> = [
-  { value: "feishu", label: "飞书机器人 / 群聊" },
-  { value: "rss", label: "网站订阅" },
-  { value: "webhook", label: "外部通知" },
-  { value: "qq", label: "QQ 通道" },
-  { value: "telegram", label: "Telegram 通道" },
+type SocialAccountKind = "feishu" | "wechat" | "slack" | "telegram" | "qq" | "discord" | "email" | "webhook";
+
+const SOCIAL_ACCOUNT_PRESETS: ReadonlyArray<{
+  kind: SocialAccountKind;
+  label: string;
+  shortLabel: string;
+  placeholder: string;
+  hint: string;
+}> = [
+  { kind: "feishu", label: "飞书", shortLabel: "飞书", placeholder: "机器人 Webhook 或回调地址", hint: "接收群消息并替你汇总、回复或派发提醒" },
+  { kind: "wechat", label: "微信 / 企业微信", shortLabel: "微信", placeholder: "企业微信机器人 Webhook 或桥接地址", hint: "接入工作群消息或私信摘要" },
+  { kind: "slack", label: "Slack", shortLabel: "Slack", placeholder: "Incoming Webhook 或 Bot 回调地址", hint: "连接频道提醒与直接对话" },
+  { kind: "telegram", label: "Telegram", shortLabel: "Telegram", placeholder: "Bot Token 桥接或 Webhook 地址", hint: "通过 Bot 随时收发消息" },
+  { kind: "qq", label: "QQ", shortLabel: "QQ", placeholder: "OneBot / 群消息桥接地址", hint: "接收群聊与私信动态" },
+  { kind: "discord", label: "Discord", shortLabel: "Discord", placeholder: "Discord Webhook 地址", hint: "同步频道消息与通知" },
+  { kind: "email", label: "电子邮件", shortLabel: "邮件", placeholder: "转发邮箱或入站桥接地址", hint: "汇总重要邮件并提醒回复" },
+  { kind: "webhook", label: "自定义通知", shortLabel: "自定义", placeholder: "https://...", hint: "对接内部系统或自建通知网关" },
 ];
 
 const BUILTIN_ACP_HARNESS_OPTIONS: ReadonlyArray<{ value: string; label: string }> = [
@@ -258,9 +312,10 @@ export const AssistantDotCompanionCard = memo(function AssistantDotCompanionCard
   onClose: () => void;
   onCall: () => void;
 }) {
+  const toast = useToast();
   const name = useAssistantDisplayName();
   const connectors = assistantConfigStore.use(s => s.config?.connectors);
-  const connected = connectors?.filter(c => c.enabled).map(c => c.label).join("、");
+  const socialCount = (connectors ?? []).filter(c => c.enabled && c.kind !== "rss").length;
   const agentMode = assistantDriverStore.use(s => s.mode === "agent");
   const driverBusy = assistantDriverStore.use(s => s.busy);
   const serverBusy = assistantStore.use(s => s.busy);
@@ -272,20 +327,36 @@ export const AssistantDotCompanionCard = memo(function AssistantDotCompanionCard
   const online = liveStore.use(s => s.link === "online");
   const server = settingsStore.use(s => s.server);
   const viewerId = settingsStore.use(s => s.deviceId);
+  const notifyEnabled = settingsStore.use(s => s.notifications);
   const devices = liveStore.use(s => s.devices);
   const checks = useMemo(() => createDeviceChecks(), [server, viewerId, online]);
+  const { mounted, phase } = useMotionPresence(visible, 210);
   useEffect(() => {
     checks.retain(new Set(Object.values(devices).filter(d => d.kind === "host" && d.online).map(d => d.id)));
   }, [checks, devices]);
-  if (!visible) return null;
+  if (!mounted) return null;
   const busy = agentMode ? driverBusy : serverBusy;
   const last = agentMode ? lastDriver : lastMessage;
   const count = stats ?? summary;
   const status = busy ? "正在处理" : last ? `上次活跃 ${new Date(last).toLocaleString([], {
     month: "numeric", day: "numeric", hour: "2-digit", minute: "2-digit",
   })}` : online ? "在线" : "未连接";
+  const toggleDesktopNotify = async () => {
+    const next = !notifyEnabled;
+    if (next && typeof Notification !== "undefined" && Notification.permission === "default") {
+      try { await Notification.requestPermission(); } catch { /* ignore */ }
+    }
+    updateSettings({ notifications: next });
+    toast(next ? "已启用桌面通知" : "已关闭桌面通知");
+  };
   return (
-    <aside className="v3-dot-card" id="assistant-profile" data-testid="assistant-dot-companion-card" aria-label="助理资料与设备">
+    <aside
+      className="v3-dot-card"
+      id="assistant-profile"
+      data-motion={phase}
+      data-testid="assistant-dot-companion-card"
+      aria-label="助理资料与设备"
+    >
       <div className="v3-dot-card-head">
         <AssistantAvatarChooser variant="header" assistantName={name} busy={busy} />
         <div className="v3-dot-card-title"><strong title={name}>{name}</strong><span>{status}</span></div>
@@ -293,16 +364,30 @@ export const AssistantDotCompanionCard = memo(function AssistantDotCompanionCard
       </div>
       <div className="v3-dot-quick-grid">
         <PocketButton size="sm" variant="soft" data-testid="dot-quick-call" onClick={onCall}>
-          <Phone size={14} />{callActive ? "挂断" : "呼叫"}
+          <Phone size={14} /><span>{callActive ? "挂断" : "呼叫"}</span>
         </PocketButton>
         <PocketButton size="sm" variant="soft" data-testid="dot-quick-memories" onClick={() => onSelectSpace("memories")}>
-          <Sparkles size={14} />{count == null ? "记忆" : `记忆 · ${count}`}
+          <Sparkles size={14} /><span>{count == null ? "记忆" : `记忆 · ${count}`}</span>
+        </PocketButton>
+        <PocketButton size="sm" variant="soft" data-testid="dot-subscriptions-btn" onClick={() => onSelectSpace("subscriptions")}>
+          <Inbox size={14} /><span>消息订阅</span>
+        </PocketButton>
+        <PocketButton size="sm" variant="soft" data-testid="dot-connectors-btn" onClick={() => onSelectSpace("social")}>
+          <MessageSquare size={14} /><span>{socialCount > 0 ? `社交账号 · ${socialCount}` : "社交账号"}</span>
         </PocketButton>
       </div>
-      <PocketButton size="sm" variant="soft" data-testid="dot-connectors-btn" title={connected || "查看消息与订阅"}
-        onClick={() => onSelectSpace("connectors")}>
-        <Webhook size={14} /><span>{connected || "消息与订阅"}</span>
-      </PocketButton>
+      <div className="v3-dot-notify-row">
+        <span className="v3-dot-notify-label"><Bell size={15} /><span>桌面通知</span></span>
+        <button
+          type="button"
+          className={`v3-dot-notify-pill${notifyEnabled ? " is-on" : ""}`}
+          data-testid="dot-desktop-notify-toggle"
+          aria-pressed={notifyEnabled}
+          onClick={() => void toggleDesktopNotify()}
+        >
+          {notifyEnabled ? "已启用" : "启用"}
+        </button>
+      </div>
       <PocketButton variant="ghost" data-testid="dot-browser-row" onClick={onOpenBrowserHub}>
         <Globe size={15} /><span>{name}的浏览器</span><ChevronRight size={14} />
       </PocketButton>
@@ -484,18 +569,22 @@ export function AssistantInlineOnboarding({
   );
 }
 
-export function AssistantConnectorSpace({ openSources }: { openSources: () => void }) {
+export function AssistantSocialAccountsSpace() {
   const toast = useToast();
   const cfg = assistantConfigStore.use(s => s.config);
   const loading = assistantConfigStore.use(s => s.loading);
   const [addingConn, setAddingConn] = useState(false);
-  const [connKind, setConnKind] = useState<AssistantConnectorConfig["kind"]>("feishu");
+  const [connKind, setConnKind] = useState<SocialAccountKind>("feishu");
   const [connLabel, setConnLabel] = useState("");
   const [connEndpoint, setConnEndpoint] = useState("");
   const [connNote, setConnNote] = useState("");
-
   const [saving, setSaving] = useState(false);
-  const connectors = cfg?.connectors ?? [];
+  const [testingId, setTestingId] = useState<string | null>(null);
+  const [testResults, setTestResults] = useState<Record<string, { ok: boolean; message: string }>>({});
+
+  const allConnectors = cfg?.connectors ?? [];
+  const socialConnectors = allConnectors.filter((c) => c.kind !== "rss");
+  const activePreset = SOCIAL_ACCOUNT_PRESETS.find((p) => p.kind === connKind) ?? SOCIAL_ACCOUNT_PRESETS[0]!;
 
   const handleSaveConnectors = async (next: AssistantConnectorConfig[], msg: string) => {
     if (!cfg || saving) return false;
@@ -503,13 +592,13 @@ export function AssistantConnectorSpace({ openSources }: { openSources: () => vo
     try {
       const saved = await saveAssistantConfig({ rev: cfg.rev, connectors: next });
       if (saved.connectors?.length !== next.length || next.some(c => !saved.connectors?.some(x => x.id === c.id && x.enabled === c.enabled))) {
-        toast("未能确认是否保存，请重新读取消息渠道", true);
+        toast("未能确认是否保存，请重新读取社交账号", true);
         return false;
       }
       toast(msg);
       return true;
     } catch (e) {
-      toast(assistantActionError(e, "保存消息渠道失败"), true);
+      toast(assistantActionError(e, "保存社交账号失败"), true);
       return false;
     } finally {
       setSaving(false);
@@ -517,149 +606,213 @@ export function AssistantConnectorSpace({ openSources }: { openSources: () => vo
   };
 
   const handleAddConnector = async () => {
-    const label = connLabel.trim();
-    if (!label) return;
+    const label = connLabel.trim() || activePreset.label;
     const nextItem: AssistantConnectorConfig = {
       id: `conn_${crypto.randomUUID()}`,
-      kind: connKind,
+      kind: connKind as AssistantConnectorConfig["kind"],
       label,
       enabled: true,
       ...(connEndpoint.trim() ? { endpoint: connEndpoint.trim() } : {}),
       ...(connNote.trim() ? { note: connNote.trim() } : {}),
     };
-    if (!await handleSaveConnectors([...connectors, nextItem], `已添加「${label}」`)) return;
+    if (!await handleSaveConnectors([...allConnectors, nextItem], `已连接「${label}」`)) return;
     setConnLabel("");
     setConnEndpoint("");
     setConnNote("");
     setAddingConn(false);
   };
 
+  const handleTestConnector = async (c: AssistantConnectorConfig) => {
+    setTestingId(c.id);
+    try {
+      const res = await testAssistantConnector({ kind: c.kind, label: c.label, endpoint: c.endpoint });
+      setTestResults((prev) => ({ ...prev, [c.id]: { ok: res.ok, message: res.message } }));
+      toast(res.message, !res.ok);
+    } finally {
+      setTestingId(null);
+    }
+  };
+
   return (
     <div className="v3-asst-inline-page" data-testid="assistant-connector-space">
-      <div className="row" style={{ justifyContent: "space-between" }}>
-        <span className="faint">让小羊替你听、替你回，重要的事及时提醒。</span>
-        <PocketButton size="sm" variant="soft" onClick={openSources}>管理订阅<ChevronRight size={13} /></PocketButton>
+      <div className="faint" style={{ fontSize: 12.5 }}>
+        连接你的常用聊天软件或邮箱，让小羊帮你收发消息、汇总群聊并及时提醒。
       </div>
       {!cfg && <div className="row">
-        <span className="faint">{loading ? "正在读取…" : "暂时无法读取消息渠道"}</span>
+        <span className="faint">{loading ? "正在读取…" : "暂时无法读取社交账号"}</span>
         <PocketButton size="sm" variant="ghost" disabled={loading} onClick={async () => {
-          if (!await loadAssistantConfig()) toast("暂时无法读取消息渠道，请检查连接后重试", true);
+          if (!await loadAssistantConfig()) toast("暂时无法读取社交账号，请检查连接后重试", true);
         }}>重新加载</PocketButton>
       </div>}
+
       <PocketCard>
         <div className="stack" style={{ gap: 10 }}>
           <div className="row" style={{ justifyContent: "space-between", alignItems: "center" }}>
             <div className="v3-asst-card-title">
-              <Webhook size={15} />
-              <strong>消息渠道</strong>
+              <MessageSquare size={15} />
+              <strong>已连接的社交账号</strong>
             </div>
-            <PocketButton size="sm" variant="soft" disabled={!cfg || saving} onClick={() => setAddingConn((v) => !v)}>
+            <PocketButton
+              size="sm"
+              variant="soft"
+              data-testid="social-account-add-btn"
+              disabled={!cfg || saving}
+              onClick={() => setAddingConn((v) => !v)}
+            >
               <Plus size={12} />
-              <span>{addingConn ? "收起" : "添加渠道"}</span>
+              <span>{addingConn ? "收起" : "连接新账号"}</span>
             </PocketButton>
           </div>
 
+          <div className="v3-social-platform-chips" role="group" aria-label="快捷连接社交平台">
+            {SOCIAL_ACCOUNT_PRESETS.slice(0, 6).map((p) => {
+              const linked = socialConnectors.some((c) => c.kind === p.kind && c.enabled);
+              return (
+                <button
+                  key={p.kind}
+                  type="button"
+                  className={`v3-social-chip${linked ? " is-linked" : ""}${addingConn && connKind === p.kind ? " is-picking" : ""}`}
+                  onClick={() => {
+                    setConnKind(p.kind);
+                    setConnLabel((prev) => prev.trim() ? prev : p.label);
+                    setAddingConn(true);
+                  }}
+                >
+                  {p.kind === "email" ? <Mail size={13} /> : <Send size={13} />}
+                  <span>{p.shortLabel}</span>
+                  {linked ? <Check size={11} /> : null}
+                </button>
+              );
+            })}
+          </div>
+
           {addingConn ? (
-            <div className="v3-asst-conn-form">
+            <div className="v3-asst-conn-form" data-testid="social-account-inline-form">
               <div className="v3-asst-inline-grid-2">
                 <div className="stack" style={{ gap: 4 }}>
-                  <label className="faint">渠道类型</label>
+                  <label className="faint">平台</label>
                   <PocketSelect
-                    ariaLabel="渠道类型"
+                    ariaLabel="社交平台"
                     value={connKind}
-                    onValueChange={(v) => setConnKind(v as AssistantConnectorConfig["kind"])}
-                    options={[...CONNECTOR_KIND_OPTIONS]}
+                    onValueChange={(v) => {
+                      const nextKind = v as SocialAccountKind;
+                      setConnKind(nextKind);
+                      const found = SOCIAL_ACCOUNT_PRESETS.find((p) => p.kind === nextKind);
+                      if (found && (!connLabel.trim() || SOCIAL_ACCOUNT_PRESETS.some((p) => p.label === connLabel.trim()))) {
+                        setConnLabel(found.label);
+                      }
+                    }}
+                    options={SOCIAL_ACCOUNT_PRESETS.map((p) => ({ value: p.kind, label: p.label }))}
                   />
                 </div>
                 <div className="stack" style={{ gap: 4 }}>
-                  <label className="faint">显示名称</label>
+                  <label className="faint">备注名称</label>
                   <PocketInput
                     value={connLabel}
                     onChange={(e) => setConnLabel(e.target.value)}
-                    placeholder="例如：工作群、行业周报"
+                    placeholder={`例如：${activePreset.label}工作群`}
                   />
                 </div>
               </div>
               <div className="stack" style={{ gap: 4 }}>
-                <label className="faint">接收地址（可选）</label>
+                <label className="faint">Webhook / 机器人地址（可选）</label>
                 <PocketInput
                   mono
                   value={connEndpoint}
                   onChange={(e) => setConnEndpoint(e.target.value)}
-                  placeholder="https://..."
+                  placeholder={activePreset.placeholder}
                 />
+                <span className="faint" style={{ fontSize: 11.5 }}>{activePreset.hint}</span>
               </div>
               <div className="stack" style={{ gap: 4 }}>
-                <label className="faint">用途说明（可选）</label>
+                <label className="faint">提醒规则说明（可选）</label>
                 <PocketInput
                   value={connNote}
                   onChange={(e) => setConnNote(e.target.value)}
-                  placeholder="例如：只提醒版本发布和重要告警"
+                  placeholder="例如：仅提醒 @我 的消息与重要变更"
                 />
               </div>
               <div className="row" style={{ justifyContent: "flex-end", gap: 8 }}>
                 <PocketButton size="sm" variant="ghost" onClick={() => setAddingConn(false)}>
                   取消
                 </PocketButton>
-                <PocketButton size="sm" variant="primary" disabled={saving || !cfg || !connLabel.trim()} onClick={() => void handleAddConnector()}>
-                  保存渠道
+                <PocketButton size="sm" variant="primary" disabled={saving || !cfg} onClick={() => void handleAddConnector()}>
+                  保存并连接
                 </PocketButton>
               </div>
             </div>
           ) : null}
 
-          {connectors.length === 0 ? (
+          {socialConnectors.length === 0 ? (
             <div className="faint" style={{ fontSize: 12.5 }}>
-              还没有消息渠道。添加后，小羊会帮你整理收到的动态。
+              暂未连接外部社交账号。点击上方平台标签即可快速接入，消息汇总与提醒均在当前侧边栏完成。
             </div>
           ) : (
             <div className="stack" style={{ gap: 8 }}>
-              {connectors.map((c) => (
-                <div key={c.id} className="v3-asst-preset-row">
-                  <div className="v3-asst-preset-meta">
-                    <div className="row" style={{ gap: 6, alignItems: "center" }}>
-                      {c.kind === "rss" ? <Rss size={13} /> : <MessageSquare size={13} />}
-                      <strong>{c.label}</strong>
-                      <PocketBadge tone="neutral">{c.kind.toUpperCase()}</PocketBadge>
+              {socialConnectors.map((c) => {
+                const preset = SOCIAL_ACCOUNT_PRESETS.find((p) => p.kind === c.kind);
+                const result = testResults[c.id];
+                return (
+                  <div key={c.id} className="v3-asst-preset-row">
+                    <div className="v3-asst-preset-meta">
+                      <div className="row" style={{ gap: 6, alignItems: "center" }}>
+                        {c.kind === ("email" as string) ? <Mail size={13} /> : <MessageSquare size={13} />}
+                        <strong>{c.label}</strong>
+                        <PocketBadge tone="neutral">{preset?.shortLabel ?? c.kind.toUpperCase()}</PocketBadge>
+                      </div>
+                      <span className="faint mono">
+                        {result ? result.message : (c.note || (c.endpoint ? "已配置地址" : "等待入站消息"))}
+                      </span>
                     </div>
-                    <span className="faint mono">{c.note || (c.endpoint ? "已填写地址" : "接收通知")}</span>
+                    <div className="row" style={{ gap: 6, alignItems: "center" }}>
+                      <PocketButton
+                        size="sm"
+                        variant="ghost"
+                        disabled={testingId === c.id}
+                        onClick={() => void handleTestConnector(c)}
+                      >
+                        {testingId === c.id ? <Loader2 size={12} className="pk-spin" /> : null}
+                        <span>测试</span>
+                      </PocketButton>
+                      <PocketSwitch
+                        disabled={saving}
+                        checked={c.enabled}
+                        label={c.label}
+                        onCheckedChange={(checked) =>
+                          void handleSaveConnectors(
+                            allConnectors.map((x) => (x.id === c.id ? { ...x, enabled: checked } : x)),
+                            `${c.label} 已${checked ? "启用" : "暂停"}`,
+                          )
+                        }
+                      />
+                      <PocketButton
+                        size="sm"
+                        variant="ghost"
+                        aria-label={`移除${c.label}`}
+                        disabled={saving}
+                        onClick={() =>
+                          void handleSaveConnectors(
+                            allConnectors.filter((x) => x.id !== c.id),
+                            `已移除「${c.label}」`,
+                          )
+                        }
+                      >
+                        <Trash2 size={13} />
+                      </PocketButton>
+                    </div>
                   </div>
-                  <div className="row" style={{ gap: 8, alignItems: "center" }}>
-                    <PocketSwitch
-                      disabled={saving}
-                      checked={c.enabled}
-                      label={c.label}
-                      onCheckedChange={(checked) =>
-                        void handleSaveConnectors(
-                          connectors.map((x) => (x.id === c.id ? { ...x, enabled: checked } : x)),
-                          `${c.label} 已${checked ? "启用" : "暂停"}`,
-                        )
-                      }
-                    />
-                    <PocketButton
-                      size="sm"
-                      variant="ghost"
-                      aria-label={`移除${c.label}`}
-                      disabled={saving}
-                      onClick={() =>
-                        void handleSaveConnectors(
-                          connectors.filter((x) => x.id !== c.id),
-                          `已移除「${c.label}」`,
-                        )
-                      }
-                    >
-                      <Trash2 size={13} />
-                    </PocketButton>
-                  </div>
-                </div>
-              ))}
+                );
+              })}
             </div>
           )}
         </div>
       </PocketCard>
-
     </div>
   );
+}
+
+export function AssistantConnectorSpace(_props?: { openSources?: () => void }) {
+  return <AssistantSocialAccountsSpace />;
 }
 
 export function AssistantPresets({ onSchedule }: { onSchedule?: () => void }) {

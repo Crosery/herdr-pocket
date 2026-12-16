@@ -1,24 +1,68 @@
-import { memo, useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
-import { ChevronRight } from "lucide-react";
+import { memo, useCallback, useEffect, useRef, useState } from "react";
+import { createPortal } from "react-dom";
+import { ChevronRight, Pencil, Plus, X } from "lucide-react";
 import { assetUrl } from "../lib/bridge";
 import {
+  ASSISTANT_AVATAR_OPTIONS,
   COMPANION_CHARACTERS,
   COMPANION_MOOD_META,
   DEFAULT_ASSISTANT_CUSTOM_NAME,
   MAX_ASSISTANT_CUSTOM_NAME_LEN,
+  addCustomAvatarImage,
   assistantAvatarStore,
   moodToCompanionExpression,
+  removeCustomAvatarImage,
   resolveAssistantDisplayName,
   resolveAssistantMotionAsset,
   resolveCompanionCharacter,
   resolveCompanionMoodAsset,
   resolveCompanionMoodMotionVideo,
+  resolveCustomAvatarDataUrl,
   setAssistantAvatarId,
   setAssistantCustomName,
   type CompanionCharacterId,
   type CompanionExpression,
   type CompanionMood,
 } from "../lib/assistantAvatarStore";
+
+const PRIMARY_AVATAR_TILES = COMPANION_CHARACTERS.slice(0, 7);
+const OVERFLOW_PRIMARY_TILES = COMPANION_CHARACTERS.slice(7);
+const EXTRA_AVATAR_GALLERY = ASSISTANT_AVATAR_OPTIONS.filter(
+  (o) => !COMPANION_CHARACTERS.some((c) => c.id === o.id),
+);
+
+function resizeImageToAvatarDataUrl(file: File): Promise<string | null> {
+  return new Promise((resolve) => {
+    const reader = new FileReader();
+    reader.onerror = () => resolve(null);
+    reader.onload = () => {
+      const src = typeof reader.result === "string" ? reader.result : "";
+      if (!src) { resolve(null); return; }
+      const img = new Image();
+      img.onerror = () => resolve(null);
+      img.onload = () => {
+        const size = 256;
+        const canvas = document.createElement("canvas");
+        canvas.width = size;
+        canvas.height = size;
+        const ctx = canvas.getContext("2d");
+        if (!ctx) { resolve(null); return; }
+        const minSide = Math.min(img.width, img.height);
+        const sx = Math.max(0, (img.width - minSide) / 2);
+        const sy = Math.max(0, (img.height - minSide) / 2);
+        ctx.drawImage(img, sx, sy, minSide, minSide, 0, 0, size, size);
+        try {
+          const webp = canvas.toDataURL("image/webp", 0.9);
+          resolve(webp.startsWith("data:image/webp") ? webp : canvas.toDataURL("image/png"));
+        } catch {
+          resolve(null);
+        }
+      };
+      img.src = src;
+    };
+    reader.readAsDataURL(file);
+  });
+}
 import { XiaoyangLivingSvg, useEnvironmentMotionPaused } from "./XiaoyangLivingSvg";
 
 import { computeAvatarTrayBounds } from "../lib/popoverLayout";
@@ -97,15 +141,20 @@ export const AssistantAvatarChooser = memo(function AssistantAvatarChooser({
   const avatarId = assistantAvatarStore.use((s) => s.avatarId);
   const customName = assistantAvatarStore.use((s) => s.customName);
   const customMotionPacks = assistantAvatarStore.use((s) => s.customMotionPacks);
+  const customAvatars = assistantAvatarStore.use((s) => s.customAvatars);
   const character = resolveCompanionCharacter(avatarId);
+  const customImageSrc = resolveCustomAvatarDataUrl(avatarId);
+  const extraOption = EXTRA_AVATAR_GALLERY.find((o) => o.id === avatarId) ?? null;
 
   const [open, setOpen] = useState(false);
+  const [pickerMounted, setPickerMounted] = useState(false);
+  const [pickerPhase, setPickerPhase] = useState<"entering" | "open" | "closing">("entering");
   const [nameDraft, setNameDraft] = useState<string>(customName);
-  const [trayBounds, setTrayBounds] = useState<{ maxWidth: number; shiftX: number } | null>(null);
   const [wakeRippleSeq, setWakeRippleSeq] = useState(0);
   const wrapRef = useRef<HTMLDivElement>(null);
   const portraitRef = useRef<HTMLButtonElement>(null);
-  const reelRef = useRef<HTMLDivElement>(null);
+  const modalCardRef = useRef<HTMLDivElement>(null);
+  const fileInputRef = useRef<HTMLInputElement>(null);
   const videoRef0 = useRef<HTMLVideoElement>(null);
   const videoRef1 = useRef<HTMLVideoElement>(null);
   const composingRef = useRef(false);
@@ -129,15 +178,20 @@ export const AssistantAvatarChooser = memo(function AssistantAvatarChooser({
   // Live mood-reactive asset for the selected companion (monochrome poses, colorful animated WebP, or portrait).
   // Swap multi-frame animated WebPs to a static frame when inactive/blurred/idle/reduced-motion so
   // Chromium/WebKit stop decoding frames, and resume automatically when eligible again.
-  const portraitSrc = assetUrl(resolveCompanionMoodAsset(character.id, effectiveMood, { staticOnly: motionPaused }));
+  const portraitSrc = customImageSrc
+    ? customImageSrc
+    : extraOption
+      ? assetUrl(extraOption.asset)
+      : assetUrl(resolveCompanionMoodAsset(character.id, effectiveMood, { staticOnly: motionPaused }));
 
-  // Play real Veo/video motion clips whenever the companion ships a motionPack (or user custom pack),
-  // automatically suspending to the crisp static manga poster on blur/hidden/idle/reduced-motion
-  // so idle CPU & decoder footprint stay zero when inactive.
-  const customPack = customMotionPacks[character.id] ?? customMotionPacks[avatarId];
-  const rawMotion = customPack
-    ? resolveAssistantMotionAsset(customPack === customMotionPacks[character.id] ? character.id : avatarId, effectiveExpression)
-    : resolveCompanionMoodMotionVideo(character.id, effectiveMood, { staticOnly: motionPaused });
+  // Play real video motion clips whenever the selected companion ships a motionPack (or user custom pack),
+  // automatically suspending to static poster when hidden or under reduced-motion.
+  const customPack = !customImageSrc && !extraOption ? (customMotionPacks[character.id] ?? customMotionPacks[avatarId]) : undefined;
+  const rawMotion = customImageSrc || extraOption
+    ? null
+    : customPack
+      ? resolveAssistantMotionAsset(customPack === customMotionPacks[character.id] ? character.id : avatarId, effectiveExpression)
+      : resolveCompanionMoodMotionVideo(character.id, effectiveMood, { staticOnly: motionPaused });
   const motionSrc = rawMotion
     ? /^(?:https?:|blob:)/i.test(rawMotion)
       ? rawMotion
@@ -301,45 +355,30 @@ export const AssistantAvatarChooser = memo(function AssistantAvatarChooser({
     }
   }, [effectiveMood, playPop]);
 
-  const syncTrayBounds = useCallback(() => {
-    if (typeof window === "undefined") return;
-    const anchor = wrapRef.current;
-    if (!anchor) return;
-    const container =
-      anchor.closest<HTMLElement>(".asst-dot-stage, .asst-chat, .v3-pane-body, main") ?? anchor.parentElement;
-    const anchorRect = anchor.getBoundingClientRect();
-    const containerRect = container?.getBoundingClientRect() ?? { left: 0, right: window.innerWidth };
-    const naturalWidth = reelRef.current?.scrollWidth || 384;
-    setTrayBounds(computeAvatarTrayBounds(anchorRect, containerRect, window.innerWidth, naturalWidth));
-  }, []);
-
-  useLayoutEffect(() => {
-    if (!open) {
-      setTrayBounds(null);
-      return;
+  // Silky two-phase fade/scale presence for the Avatar & Name Picker overlay.
+  useEffect(() => {
+    if (open) {
+      setPickerMounted(true);
+      setPickerPhase("entering");
+      const raf = requestAnimationFrame(() => setPickerPhase("open"));
+      return () => cancelAnimationFrame(raf);
     }
-    syncTrayBounds();
-    window.addEventListener("resize", syncTrayBounds);
-    return () => window.removeEventListener("resize", syncTrayBounds);
-  }, [open, syncTrayBounds]);
+    if (!pickerMounted) return;
+    setPickerPhase("closing");
+    const timer = window.setTimeout(() => setPickerMounted(false), 200);
+    return () => window.clearTimeout(timer);
+  }, [open, pickerMounted]);
 
   useEffect(() => {
     if (!open) return;
-    const onPointerDown = (e: PointerEvent) => {
-      if (wrapRef.current && !wrapRef.current.contains(e.target as Node)) {
-        setOpen(false);
-      }
-    };
     const onKeyDown = (e: KeyboardEvent) => {
       if (e.key === "Escape") {
         e.stopPropagation();
         setOpen(false);
       }
     };
-    window.addEventListener("pointerdown", onPointerDown, true);
     window.addEventListener("keydown", onKeyDown, true);
     return () => {
-      window.removeEventListener("pointerdown", onPointerDown, true);
       window.removeEventListener("keydown", onKeyDown, true);
     };
   }, [open]);
@@ -351,13 +390,25 @@ export const AssistantAvatarChooser = memo(function AssistantAvatarChooser({
     else setOpen((v) => !v);
   };
 
-  const handleCharacterPick = (nextId: CompanionCharacterId) => {
+  const handleCharacterPick = (nextId: string) => {
     setAssistantAvatarId(nextId);
     setWakeRippleSeq((n) => n + 1);
     playPop();
   };
 
-  const portraitPx = variant === "stage" ? 82 : variant === "welcome" ? 104 : 58;
+  const handleUploadCustomAvatar = async (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    e.target.value = "";
+    if (!file) return;
+    const dataUrl = await resizeImageToAvatarDataUrl(file);
+    if (dataUrl) {
+      addCustomAvatarImage(dataUrl);
+      setWakeRippleSeq((n) => n + 1);
+      playPop();
+    }
+  };
+
+  const portraitPx = variant === "stage" ? 58 : variant === "welcome" ? 96 : 44;
   const profileAction = `${profileOpen ? "收起" : "展开"}${displayName}的资料`;
   const videoRefs = [videoRef0, videoRef1] as const;
 
@@ -392,7 +443,7 @@ export const AssistantAvatarChooser = memo(function AssistantAvatarChooser({
         ) : null}
         {busy ? <span className="asst-bighead-orbit-ring" aria-hidden="true" /> : null}
         <span className={`asst-bighead-frame is-living-anim is-anim-${effectiveMood}`}>
-          {character.kind === "living-svg" && !playCustomMotion ? (
+          {!customImageSrc && !extraOption && character.kind === "living-svg" && !playCustomMotion ? (
             <XiaoyangLivingSvg
               mood={effectiveMood}
               size={portraitPx}
@@ -445,114 +496,246 @@ export const AssistantAvatarChooser = memo(function AssistantAvatarChooser({
         )}
       </button>
 
-      {open ? (
-        <div
-          ref={reelRef}
-          className="asst-avatar-reel-pop is-companion-picker"
-          style={
-            trayBounds
-              ? {
-                  maxWidth: `${trayBounds.maxWidth}px`,
-                  ["--reel-shift-x" as string]: `${trayBounds.shiftX}px`,
-                }
-              : undefined
-          }
-        >
-          <div
-            className="asst-companion-grid"
-            role="listbox"
-            aria-label="选择助理头像"
-            data-testid="assistant-avatar-reel"
-          >
-            {COMPANION_CHARACTERS.map((ch, idx) => {
-              const active = ch.id === character.id;
-              const colOffset = (idx % 4) - 1.5;
-              const rollX = Math.round(-colOffset * 18);
-              const rollDeg = Math.round(-colOffset * 6);
-              return (
+      {pickerMounted && typeof document !== "undefined"
+        ? createPortal(
+            <div
+              className="asst-avatar-picker-backdrop"
+              data-motion={pickerPhase}
+              data-testid="assistant-avatar-picker-modal"
+              role="dialog"
+              aria-modal="true"
+              aria-label="更换助理头像与名称"
+              onPointerDown={(e) => {
+                if (e.target === e.currentTarget) setOpen(false);
+              }}
+            >
+              <div ref={modalCardRef} className="asst-avatar-picker-sheet" data-motion={pickerPhase}>
                 <button
-                  key={ch.id}
                   type="button"
-                  role="option"
-                  aria-selected={active}
-                  aria-label={`选择头像 ${idx + 1}`}
-                  data-style-id={ch.id}
-                  className={`asst-companion-card${active ? " is-active" : ""}`}
-                  style={{
-                    ["--reel-x" as string]: `${rollX}px`,
-                    ["--reel-rot" as string]: `${rollDeg}deg`,
-                    ["--reel-delay" as string]: `${Math.round(Math.abs(colOffset) * 24)}ms`,
-                  }}
-                  onClick={() => handleCharacterPick(ch.id)}
+                  className="asst-avatar-picker-close"
+                  aria-label="关闭头像选择"
+                  onClick={() => setOpen(false)}
                 >
-                  <span className="asst-companion-card-ring">
-                    <img
-                      src={assetUrl(ch.previewAsset)}
-                      alt={`头像 ${idx + 1}`}
-                      width={52}
-                      height={52}
-                      className="asst-avatar-reel-img"
-                    />
-                  </span>
+                  <X size={16} />
                 </button>
-              );
-            })}
-          </div>
 
-          <div className="asst-avatar-name-row">
-            <input
-              type="text"
-              className="pk-input asst-avatar-name-input"
-              data-testid="assistant-custom-name-input"
-              aria-label="助理昵称"
-              placeholder={DEFAULT_ASSISTANT_CUSTOM_NAME}
-              maxLength={MAX_ASSISTANT_CUSTOM_NAME_LEN}
-              value={nameDraft}
-              onCompositionStart={() => {
-                composingRef.current = true;
-              }}
-              onCompositionEnd={(e) => {
-                composingRef.current = false;
-                const next = e.currentTarget.value;
-                setNameDraft(next);
-                setAssistantCustomName(next);
-              }}
-              onChange={(e) => {
-                const next = e.currentTarget.value;
-                setNameDraft(next);
-                if (!composingRef.current) {
-                  setAssistantCustomName(next);
-                }
-              }}
-              onBlur={() => {
-                const saved = setAssistantCustomName(nameDraft, { immediate: true });
-                setNameDraft(saved);
-              }}
-              onKeyDown={(e) => {
-                if (e.key === "Enter") {
-                  e.preventDefault();
-                  const saved = setAssistantCustomName(nameDraft, { immediate: true });
-                  setNameDraft(saved);
-                  e.currentTarget.blur();
-                }
-              }}
-            />
-            {nameDraft.trim().length > 0 ? (
-              <button
-                type="button"
-                className="asst-avatar-name-reset"
-                data-testid="assistant-custom-name-reset"
-                onClick={() => {
-                  setNameDraft("");
-                  setAssistantCustomName("");
-                }}
-              >
-                恢复默认
-              </button>
-            ) : null}
-          </div>
-        </div>
-      ) : null}
+                <div className="asst-avatar-picker-hero">
+                  <div className={`asst-avatar-picker-preview is-living-anim is-anim-${effectiveMood}`}>
+                    <img
+                      src={portraitSrc}
+                      alt={displayName}
+                      className="is-living-img"
+                      width={88}
+                      height={88}
+                    />
+                  </div>
+                  <div className="asst-avatar-picker-name-wrap">
+                    <input
+                      type="text"
+                      className="asst-avatar-picker-name-input"
+                      data-testid="assistant-custom-name-input"
+                      aria-label="助理昵称"
+                      placeholder={DEFAULT_ASSISTANT_CUSTOM_NAME}
+                      maxLength={MAX_ASSISTANT_CUSTOM_NAME_LEN}
+                      value={nameDraft}
+                      onCompositionStart={() => {
+                        composingRef.current = true;
+                      }}
+                      onCompositionEnd={(e) => {
+                        composingRef.current = false;
+                        const next = e.currentTarget.value;
+                        setNameDraft(next);
+                        setAssistantCustomName(next);
+                      }}
+                      onChange={(e) => {
+                        const next = e.currentTarget.value;
+                        setNameDraft(next);
+                        if (!composingRef.current) {
+                          setAssistantCustomName(next);
+                        }
+                      }}
+                      onBlur={() => {
+                        const saved = setAssistantCustomName(nameDraft, { immediate: true });
+                        setNameDraft(saved);
+                      }}
+                      onKeyDown={(e) => {
+                        if (e.key === "Enter") {
+                          e.preventDefault();
+                          const saved = setAssistantCustomName(nameDraft, { immediate: true });
+                          setNameDraft(saved);
+                          e.currentTarget.blur();
+                        }
+                      }}
+                    />
+                    {nameDraft.trim().length > 0 ? (
+                      <button
+                        type="button"
+                        className="asst-avatar-name-reset"
+                        data-testid="assistant-custom-name-reset"
+                        onClick={() => {
+                          setNameDraft("");
+                          setAssistantCustomName("");
+                        }}
+                      >
+                        恢复默认
+                      </button>
+                    ) : null}
+                  </div>
+                </div>
+
+                <input
+                  ref={fileInputRef}
+                  type="file"
+                  accept="image/png,image/jpeg,image/webp,image/gif"
+                  style={{ display: "none" }}
+                  onChange={(e) => void handleUploadCustomAvatar(e)}
+                />
+
+                <div
+                  className="asst-companion-grid is-square-tiles"
+                  role="listbox"
+                  aria-label="选择助理头像"
+                  data-testid="assistant-avatar-reel"
+                >
+                  <button
+                    type="button"
+                    className="asst-companion-tile is-upload"
+                    data-testid="assistant-avatar-upload-btn"
+                    aria-label="上传自定义头像"
+                    title="上传本地图片作为助理头像"
+                    onClick={() => fileInputRef.current?.click()}
+                  >
+                    <Plus size={22} />
+                  </button>
+                  {PRIMARY_AVATAR_TILES.map((ch, idx) => {
+                    const active = avatarId === ch.id;
+                    return (
+                      <button
+                        key={ch.id}
+                        type="button"
+                        role="option"
+                        aria-selected={active}
+                        aria-label={`选择头像 ${idx + 1}`}
+                        data-style-id={ch.id}
+                        className={`asst-companion-tile${active ? " is-active" : ""}`}
+                        onClick={() => handleCharacterPick(ch.id)}
+                      >
+                        <img
+                          src={assetUrl(ch.previewAsset)}
+                          alt={ch.name}
+                          width={64}
+                          height={64}
+                          className="asst-companion-tile-img"
+                        />
+                        {active ? (
+                          <span className="asst-companion-tile-badge" aria-hidden="true">
+                            <Pencil size={11} />
+                          </span>
+                        ) : null}
+                      </button>
+                    );
+                  })}
+                </div>
+
+                <div className="asst-avatar-picker-section-label">自定义</div>
+                <div className="asst-companion-grid is-square-tiles is-custom-gallery" role="listbox" aria-label="更多与自定义头像">
+                  {OVERFLOW_PRIMARY_TILES.map((ch) => {
+                    const active = avatarId === ch.id;
+                    return (
+                      <button
+                        key={ch.id}
+                        type="button"
+                        role="option"
+                        aria-selected={active}
+                        aria-label={`选择 ${ch.name}`}
+                        data-style-id={ch.id}
+                        className={`asst-companion-tile${active ? " is-active" : ""}`}
+                        onClick={() => handleCharacterPick(ch.id)}
+                      >
+                        <img
+                          src={assetUrl(ch.previewAsset)}
+                          alt={ch.name}
+                          width={64}
+                          height={64}
+                          className="asst-companion-tile-img"
+                        />
+                        {active ? (
+                          <span className="asst-companion-tile-badge" aria-hidden="true">
+                            <Pencil size={11} />
+                          </span>
+                        ) : null}
+                      </button>
+                    );
+                  })}
+                  {customAvatars.map((item) => {
+                    const active = avatarId === item.id;
+                    return (
+                      <div key={item.id} className="asst-companion-tile-wrap">
+                        <button
+                          type="button"
+                          role="option"
+                          aria-selected={active}
+                          aria-label="选择已上传头像"
+                          data-style-id={item.id}
+                          className={`asst-companion-tile${active ? " is-active" : ""}`}
+                          onClick={() => handleCharacterPick(item.id)}
+                        >
+                          <img
+                            src={item.dataUrl}
+                            alt="自定义头像"
+                            width={64}
+                            height={64}
+                            className="asst-companion-tile-img"
+                          />
+                        </button>
+                        <button
+                          type="button"
+                          className="asst-companion-tile-del"
+                          aria-label="移除自定义头像"
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            removeCustomAvatarImage(item.id);
+                          }}
+                        >
+                          <X size={10} />
+                        </button>
+                      </div>
+                    );
+                  })}
+                  {EXTRA_AVATAR_GALLERY.map((opt) => {
+                    const active = avatarId === opt.id;
+                    return (
+                      <button
+                        key={opt.id}
+                        type="button"
+                        role="option"
+                        aria-selected={active}
+                        aria-label={`选择 ${opt.label}`}
+                        data-style-id={opt.id}
+                        className={`asst-companion-tile${active ? " is-active" : ""}`}
+                        onClick={() => handleCharacterPick(opt.id)}
+                      >
+                        <img
+                          src={assetUrl(opt.asset)}
+                          alt={opt.label}
+                          width={64}
+                          height={64}
+                          className="asst-companion-tile-img"
+                        />
+                        {active ? (
+                          <span className="asst-companion-tile-badge" aria-hidden="true">
+                            <Pencil size={11} />
+                          </span>
+                        ) : null}
+                      </button>
+                    );
+                  })}
+                </div>
+              </div>
+            </div>,
+            document.body,
+          )
+        : null}
     </div>
   );
 });

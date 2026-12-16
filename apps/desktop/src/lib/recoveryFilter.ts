@@ -259,7 +259,23 @@ export interface RestoreHostSnapshot {
   autoResumedCount?: number;
   unifloReady: boolean;
   trackedLostCount: number;
+  /** Interrupted sessions that were actively working before restart/crash and have not been restored yet. */
+  interruptedWorkingCount?: number;
   items: RestorableSession[];
+}
+
+/** Counts genuinely interrupted running sessions needing recovery (excludes idle/archived history). */
+export function selectInterruptedWorkingKey(cache: RestoreCacheState): string {
+  const parts: string[] = [];
+  for (const [hostId, snap] of Object.entries(cache.byHost)) {
+    const count =
+      typeof snap.interruptedWorkingCount === "number"
+        ? snap.interruptedWorkingCount
+        : snap.items.filter((it) => it.source === "tracked_lost" && it.lastStatus === "working" && !it.liveAgentKey).length;
+    if (count > 0) parts.push(`${hostId}\u0002${count}`);
+  }
+  parts.sort();
+  return parts.join("\u0001");
 }
 
 export interface RestoreCacheState {

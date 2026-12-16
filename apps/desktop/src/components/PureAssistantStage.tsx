@@ -58,11 +58,12 @@ import { AiBrowserFloatingPiP } from "./AiBrowserFloatingPiP";
 import {
   AssistantAutomationSpace,
   AssistantPresets,
-  AssistantConnectorSpace,
+  AssistantSocialAccountsSpace,
   assistantStageFit,
   assistantWorkspaceLayout,
   toggleAssistantSpace,
   useAssistantDisplayName,
+  useMotionPresence,
   AssistantDotCompanionCard,
   AssistantInlineConfigSpace,
   AssistantInlineMemoriesSpace,
@@ -97,19 +98,16 @@ import {
   useToast,
 } from "./PocketUI";
 
-type SheetTab = "sources" | "tools" | null;
-
-const EXTERNAL_SOURCE_KINDS: ReadonlyArray<{
+const EXTERNAL_SUBSCRIPTION_KINDS: ReadonlyArray<{
   kind: Exclude<AssistantSourceKind, "pocket">;
   label: string;
   desc: string;
   icon: typeof Globe;
 }> = [
-  { kind: "github", label: "GitHub", desc: "Issues / Releases 仓库动态", icon: GitBranch },
-  { kind: "rss", label: "RSS / Atom", desc: "订阅源与变更日志", icon: Rss },
-  { kind: "qq", label: "QQ", desc: "接收群消息", icon: MessageSquare },
-  { kind: "webhook", label: "Webhook", desc: "接收外部通知", icon: Webhook },
-  { kind: "custom", label: "自定义", desc: "接收自定义消息", icon: Radio },
+  { kind: "rss", label: "RSS / Atom", desc: "订阅博客、资讯与更新日志", icon: Rss },
+  { kind: "github", label: "GitHub 动态", desc: "订阅仓库 Releases 与 Issues", icon: GitBranch },
+  { kind: "webhook", label: "外部推送", desc: "接收告警、监控或服务通知", icon: Webhook },
+  { kind: "custom", label: "自定义订阅", desc: "接入任意自定义信息源", icon: Radio },
 ];
 
 interface AssistantToolSpec {
@@ -143,7 +141,15 @@ function useFleet() {
 }
 
 const DRAWER_TITLES = {
-  abilities: "能力", automation: "日程与提醒", config: "助理设置", memories: "记忆", connectors: "消息与订阅", onboarding: "初次见面",
+  abilities: "能力",
+  subscriptions: "消息订阅",
+  social: "社交账号",
+  tools: "办事工具",
+  automation: "日程与提醒",
+  config: "助理设置",
+  memories: "记忆",
+  connectors: "社交账号",
+  onboarding: "快速配置引导",
 };
 type DrawerId = keyof typeof DRAWER_TITLES;
 type SelectSpace = (space: AssistantSpaceId) => void;
@@ -172,7 +178,14 @@ export const AssistantHeader = memo(function AssistantHeader({
   const [menuOpen, setMenuOpen] = useState(false);
   const menuRef = useRef<HTMLDivElement>(null);
   const trigger = useRef<HTMLButtonElement>(null);
-  const active = drawer === "connectors" || drawer === "automation" ? "abilities" : drawer ?? "chat";
+  const active =
+    drawer === "connectors" ||
+    drawer === "automation" ||
+    drawer === "subscriptions" ||
+    drawer === "social" ||
+    drawer === "tools"
+      ? "abilities"
+      : drawer ?? "chat";
   const busy = assistantStore.use(s => s.busy);
   const driverBusy = assistantDriverStore.use(s => s.mode === "agent" && s.busy);
   const online = liveStore.use(s => s.link === "online");
@@ -255,17 +268,23 @@ export const AssistantHeader = memo(function AssistantHeader({
   );
 });
 
-const AssistantDrawer = memo(function AssistantDrawer({ drawer, selectSpace, openTools, openSources, subTab, onSubTab }: {
+const AssistantDrawer = memo(function AssistantDrawer({ drawer, motionPhase, selectSpace, subTab, onSubTab }: {
   drawer: DrawerId;
+  motionPhase: "entering" | "open" | "closing";
   subTab: AssistantTab;
   onSubTab: (tab: AssistantTab) => void;
-  openTools: () => void;
-  openSources: () => void;
   selectSpace: SelectSpace;
 }) {
   const dismiss = useCallback(() => selectSpace("chat"), [selectSpace]);
   const closeButton = useRef<HTMLButtonElement>(null);
-  const inAbilities = drawer === "automation" || drawer === "connectors";
+  const inAbilities =
+    drawer === "automation" ||
+    drawer === "subscriptions" ||
+    drawer === "social" ||
+    drawer === "tools" ||
+    drawer === "connectors";
+  const sourcesState = assistantSourcesStore.use((s) => s);
+  const builtinSubCount = 1 + (sourcesState.pocketInternalEnabled ? 1 : 0) + sourcesState.sources.filter((s) => s.enabled).length;
   useLayoutEffect(() => {
     const last = document.activeElement;
     closeButton.current?.focus({ preventScroll: true });
@@ -283,32 +302,86 @@ const AssistantDrawer = memo(function AssistantDrawer({ drawer, selectSpace, ope
     return () => window.removeEventListener("keydown", escape);
   }, [dismiss]);
   return (
-    <aside className="v3-dot-drawer" aria-label={DRAWER_TITLES[drawer]} data-testid="assistant-drawer" data-space={drawer}>
+    <aside
+      className="v3-dot-drawer"
+      aria-label={DRAWER_TITLES[drawer]}
+      data-testid="assistant-drawer"
+      data-space={drawer}
+      data-motion={motionPhase}
+    >
       <div className="v3-dot-drawer-head">
-        {inAbilities && <PocketIconButton size="sm" aria-label="返回能力" onClick={() => selectSpace("abilities")}><ArrowLeft size={15} /></PocketIconButton>}
+        {inAbilities && (
+          <PocketIconButton size="sm" aria-label="返回能力" onClick={() => selectSpace("abilities")}>
+            <ArrowLeft size={15} />
+          </PocketIconButton>
+        )}
         <h2>{DRAWER_TITLES[drawer]}</h2>
+        {drawer === "config" && (
+          <PocketButton
+            size="sm"
+            variant="soft"
+            data-testid="assistant-config-guide-btn"
+            onClick={() => selectSpace("onboarding")}
+          >
+            <Sparkles size={13} />
+            <span>快速引导</span>
+          </PocketButton>
+        )}
         <PocketIconButton size="sm" aria-label="关闭面板" ref={closeButton} onClick={dismiss}><X size={16} /></PocketIconButton>
       </div>
-      {drawer === "abilities" && (
-        <div className="v3-asst-inline-page v3-asst-abilities" data-testid="assistant-abilities-space">
-          <AssistantPresets onSchedule={() => selectSpace("automation")} />
-          <PocketButton variant="ghost" className="v3-ability-link" data-testid="assistant-space-tab-connectors" onClick={() => selectSpace("connectors")}>
-            <Inbox size={17} />
-            <span><strong>消息与订阅</strong><span>接入消息和订阅，让小羊替你听、替你回。</span></span>
-            <ChevronRight size={15} />
-          </PocketButton>
-          <PocketButton variant="ghost" className="v3-ability-link" data-testid="assistant-tools-open-btn" onClick={openTools}>
-            <SlidersHorizontal size={17} />
-            <span><strong>办事技能</strong><span>浏览网页、联网搜索，帮你操作电脑。</span></span>
-            <ChevronRight size={15} />
-          </PocketButton>
-        </div>
-      )}
-      {drawer === "automation" && <AssistantAutomationSpace />}
-      {drawer === "memories" && <AssistantInlineMemoriesSpace />}
-      {drawer === "connectors" && <AssistantConnectorSpace openSources={openSources} />}
-      {drawer === "config" && <AssistantInlineConfigSpace subTab={subTab} onSubTab={onSubTab} />}
-      {drawer === "onboarding" && <AssistantInlineOnboarding onClose={dismiss} onApplied={dismiss} />}
+      <div className="v3-dot-drawer-stage" key={drawer}>
+        {drawer === "abilities" && (
+          <div className="v3-asst-inline-page v3-asst-abilities" data-testid="assistant-abilities-space">
+            <AssistantPresets onSchedule={() => selectSpace("automation")} />
+            <PocketButton
+              variant="ghost"
+              className="v3-ability-link"
+              data-testid="assistant-space-tab-subscriptions"
+              onClick={() => selectSpace("subscriptions")}
+            >
+              <Inbox size={17} />
+              <span>
+                <strong>消息订阅 · 已启 {builtinSubCount} 项</strong>
+                <span>电脑动态、日历排期已内置订阅，也可随时添加网站或项目更新。</span>
+              </span>
+              <ChevronRight size={15} />
+            </PocketButton>
+            <PocketButton
+              variant="ghost"
+              className="v3-ability-link"
+              data-testid="assistant-space-tab-connectors"
+              onClick={() => selectSpace("social")}
+            >
+              <MessageSquare size={17} />
+              <span>
+                <strong>社交账号</strong>
+                <span>连接飞书、微信、Slack、Telegram 等聊天软件，让小羊收发消息。</span>
+              </span>
+              <ChevronRight size={15} />
+            </PocketButton>
+            <PocketButton
+              variant="ghost"
+              className="v3-ability-link"
+              data-testid="assistant-tools-open-btn"
+              onClick={() => selectSpace("tools")}
+            >
+              <SlidersHorizontal size={17} />
+              <span>
+                <strong>办事工具</strong>
+                <span>单独管理联网搜索、网页阅读、AI 浏览器与操控电脑权限。</span>
+              </span>
+              <ChevronRight size={15} />
+            </PocketButton>
+          </div>
+        )}
+        {drawer === "subscriptions" && <AssistantSubscriptionsPanel onCloseDrawer={dismiss} />}
+        {(drawer === "social" || drawer === "connectors") && <AssistantSocialAccountsSpace />}
+        {drawer === "tools" && <AssistantToolsPanel onCloseDrawer={dismiss} />}
+        {drawer === "automation" && <AssistantAutomationSpace />}
+        {drawer === "memories" && <AssistantInlineMemoriesSpace />}
+        {drawer === "config" && <AssistantInlineConfigSpace subTab={subTab} onSubTab={onSubTab} />}
+        {drawer === "onboarding" && <AssistantInlineOnboarding onClose={dismiss} onApplied={dismiss} />}
+      </div>
     </aside>
   );
 });
@@ -323,14 +396,19 @@ export const PureAssistantStage = memo(function PureAssistantStage() {
   const [activeSpace, setActiveSpace] = useState<AssistantSpaceId>("chat");
   const [subTab, setSubTab] = useState<AssistantTab>("reply");
   const [confirmClear, setConfirmClear] = useState(false);
-  const [activeSheet, setActiveSheet] = useState<SheetTab>(null);
+  const [activeSheet] = useState<null>(null);
+  void activeSheet;
   const [clearing, setClearing] = useState(false);
   const [profileOpen, setProfileOpen] = useState(false);
   const [pipVisible, setPipVisible] = useState(false);
   const [fit, setFit] = useState(() => assistantStageFit(Infinity));
   const body = useRef<HTMLDivElement>(null);
   const { drawer, showCard } = assistantWorkspaceLayout(activeSpace, profileOpen, pipVisible);
-  const exclusive = drawer ? fit.drawerExclusive : showCard && fit.profileExclusive;
+  const lastDrawerRef = useRef<DrawerId>("abilities");
+  if (drawer) lastDrawerRef.current = drawer;
+  const drawerPresence = useMotionPresence(Boolean(drawer), 210);
+  const renderedDrawer = drawer ?? (drawerPresence.mounted ? lastDrawerRef.current : null);
+  const exclusive = renderedDrawer ? fit.drawerExclusive : showCard && fit.profileExclusive;
   const selectSpace = useCallback((target: AssistantSpaceId) => {
     if (target === "chat" && fit.profileExclusive) setProfileOpen(false);
     if (target === "config") setSubTab("reply");
@@ -341,8 +419,7 @@ export const PureAssistantStage = memo(function PureAssistantStage() {
     setActiveSpace("chat");
     setProfileOpen(prev => drawer ? true : !prev);
   }, [drawer, pipVisible, toast]);
-  const openSources = useCallback(() => setActiveSheet("sources"), []);
-  const openTools = useCallback(() => setActiveSheet("tools"), []);
+  const openSources = useCallback(() => setActiveSpace("subscriptions"), []);
   const openMemories = useCallback(() => setActiveSpace("memories"), []);
   const openConfig = useCallback((tab: AssistantTab = "models") => {
     setSubTab(tab);
@@ -409,10 +486,17 @@ export const PureAssistantStage = memo(function PureAssistantStage() {
         </main>
         <AssistantDotCompanionCard visible={showCard} onSelectSpace={selectSpace} onOpenBrowserHub={openBrowserHub}
           onClose={toggleCard} onCall={onCall} />
-        {drawer && <AssistantDrawer key={JSON.stringify([server, deviceId])} drawer={drawer} selectSpace={selectSpace}
-          openSources={openSources} openTools={openTools} subTab={subTab} onSubTab={setSubTab} />}
+        {renderedDrawer && (
+          <AssistantDrawer
+            key={JSON.stringify([server, deviceId])}
+            drawer={renderedDrawer}
+            motionPhase={drawerPresence.phase}
+            selectSpace={selectSpace}
+            subTab={subTab}
+            onSubTab={setSubTab}
+          />
+        )}
       </div>
-      {activeSheet && <AssistantSheets activeSheet={activeSheet} setActiveSheet={setActiveSheet} />}
       <PocketModal open={confirmClear} onOpenChange={setConfirmClear} title="清空对话" width={380}>
         <p>当前助理的对话将被清空，记忆和日历任务会保留。</p>
         <div className="row" style={{ justifyContent: "flex-end", gap: 8 }}>
@@ -433,44 +517,27 @@ export const PureAssistantStage = memo(function PureAssistantStage() {
   );
 });
 
-function AssistantSheets({ activeSheet, setActiveSheet }: {
-  activeSheet: NonNullable<SheetTab>;
-  setActiveSheet: (sheet: SheetTab) => void;
-}) {
+/**
+ * Decoupled Subscriptions panel rendered directly inside the right-side drawer (zero nested modals!).
+ * Clearly shows built-in Herdr Pocket subscriptions already active, plus inline controls to add more.
+ */
+function AssistantSubscriptionsPanel({ onCloseDrawer }: { onCloseDrawer: () => void }) {
   const toast = useToast();
   const fleet = useFleet();
   const devicesMap = liveStore.use(s => s.devices);
   const tasks = taskBoardStore.use((s) => s.tasks);
   const feeds = taskBoardStore.use((s) => s.feeds);
   const sourcesState = assistantSourcesStore.use((s) => s);
-  const asstSettings = assistantStore.use((s) => s.settings);
-  const clientCfg = useClientConfig();
-  const installedPlugins = pluginStore.use((s) => s.installed);
 
-  const [addSourceOpen, setAddSourceOpen] = useState(false);
-  const [draftKind, setDraftKind] = useState<Exclude<AssistantSourceKind, "pocket">>("github");
-  const [draftFeedKind, setDraftFeedKind] = useState<"github-issues" | "github-releases">("github-issues");
+  const [addingSource, setAddingSource] = useState(false);
+  const [draftKind, setDraftKind] = useState<Exclude<AssistantSourceKind, "pocket">>("rss");
+  const [draftFeedKind, setDraftFeedKind] = useState<"github-issues" | "github-releases">("github-releases");
   const [draftName, setDraftName] = useState("");
   const [draftTarget, setDraftTarget] = useState("");
   const [draftDesc, setDraftDesc] = useState("");
   const [syncingId, setSyncingId] = useState<string | null>(null);
   const [pocketExpanded, setPocketExpanded] = useState(true);
-  const [calendarExpanded, setCalendarExpanded] = useState(true);
-  const [togglingTool, setTogglingTool] = useState<string | null>(null);
-  const [webSearchView, setWebSearchView] = useState<AssistantWebSearchView | null>(null);
-  const [webSearchEditOpen, setWebSearchEditOpen] = useState(false);
-  const [webSearchKeyDrafts, setWebSearchKeyDrafts] = useState<Record<string, string>>({});
-  const [savingWebSearch, setSavingWebSearch] = useState(false);
-
-  useEffect(() => {
-    void loadAssistantSettings().catch(() => {});
-  }, []);
-
-  useEffect(() => {
-    if (activeSheet === "tools") {
-      void loadAssistantWebSearch().then(setWebSearchView).catch(() => {});
-    }
-  }, [activeSheet]);
+  const [calendarExpanded, setCalendarExpanded] = useState(false);
 
   const scheduledCalendarTasks = useMemo(
     () =>
@@ -479,6 +546,358 @@ function AssistantSheets({ activeSheet, setActiveSheet }: {
         .sort((a, b) => a.dateKey.localeCompare(b.dateKey) || (a.scheduledTime ?? "").localeCompare(b.scheduledTime ?? "")),
     [tasks],
   );
+
+  const handleAddSource = () => {
+    const target = draftTarget.trim();
+    if (!target) {
+      toast("请填写订阅地址或仓库名称", true);
+      return;
+    }
+    const created = addAssistantSource({
+      kind: draftKind,
+      name: draftName.trim() || target,
+      target,
+      description: draftDesc.trim() || undefined,
+      ...(draftKind === "github" ? { feedKind: draftFeedKind } : {}),
+    });
+    setDraftName("");
+    setDraftTarget("");
+    setDraftDesc("");
+    setAddingSource(false);
+    toast(`已添加订阅：${created.name}`);
+    if (created.kind === "github" || created.kind === "rss") {
+      setSyncingId(created.id);
+      void refreshAssistantSource(created.id)
+        .then((n) => {
+          if (n > 0) toast(`已拉取 ${n} 条动态`);
+        })
+        .catch(e => toast(assistantActionError(e, "订阅已添加，暂时无法读取动态"), true))
+        .finally(() => setSyncingId(null));
+    }
+  };
+
+  const handleRefreshSource = async (id: string) => {
+    setSyncingId(id);
+    try {
+      const n = await refreshAssistantSource(id);
+      toast(n > 0 ? `已拉取 ${n} 条最新条目` : "已检查订阅状态");
+    } catch (e) {
+      toast(assistantActionError(e, "刷新失败"), true);
+    } finally {
+      setSyncingId(null);
+    }
+  };
+
+  return (
+    <div className="v3-asst-inline-page" data-testid="assistant-sources-panel">
+      <div className="v3-asst-panel-head">
+        <span className="v3-asst-panel-desc">内置订阅已默认开启，你也可以随时订阅更多动态</span>
+        <PocketButton
+          size="sm"
+          variant="primary"
+          data-testid="assistant-add-source-btn"
+          onClick={() => setAddingSource((v) => !v)}
+        >
+          <Plus size={12.5} />
+          <span>{addingSource ? "收起" : "添加订阅"}</span>
+        </PocketButton>
+      </div>
+
+      {addingSource ? (
+        <div className="v3-asst-conn-form" data-testid="assistant-add-source-inline">
+          <div className="v3-add-src-kinds" role="radiogroup" aria-label="订阅类型">
+            {EXTERNAL_SUBSCRIPTION_KINDS.map((k) => {
+              const Icon = k.icon;
+              const active = draftKind === k.kind;
+              return (
+                <button
+                  key={k.kind}
+                  type="button"
+                  role="radio"
+                  aria-checked={active}
+                  className={`v3-add-src-kind${active ? " is-active" : ""}`}
+                  onClick={() => setDraftKind(k.kind)}
+                >
+                  <Icon size={14} />
+                  <strong>{k.label}</strong>
+                  <span>{k.desc}</span>
+                </button>
+              );
+            })}
+          </div>
+          {draftKind === "github" ? (
+            <div className="stack" style={{ gap: 4 }}>
+              <label className="faint">订阅内容</label>
+              <PocketSelect
+                ariaLabel="GitHub 订阅类型"
+                value={draftFeedKind}
+                onValueChange={(v) => setDraftFeedKind(v === "github-releases" ? "github-releases" : "github-issues")}
+                options={[
+                  { value: "github-releases", label: "版本发布（Releases）" },
+                  { value: "github-issues", label: "问题与讨论（Issues）" },
+                ]}
+              />
+            </div>
+          ) : null}
+          <div className="v3-asst-inline-grid-2">
+            <div className="stack" style={{ gap: 4 }}>
+              <label className="faint">订阅名称</label>
+              <PocketInput
+                value={draftName}
+                onChange={(e) => setDraftName(e.target.value)}
+                placeholder={`例如：${ASSISTANT_SOURCE_META[draftKind].label}`}
+              />
+            </div>
+            <div className="stack" style={{ gap: 4 }}>
+              <label className="faint">订阅地址 / 标识</label>
+              <PocketInput
+                mono
+                value={draftTarget}
+                onChange={(e) => setDraftTarget(e.target.value)}
+                placeholder={ASSISTANT_SOURCE_META[draftKind].placeholder}
+              />
+            </div>
+          </div>
+          <div className="stack" style={{ gap: 4 }}>
+            <label className="faint">备注（可选）</label>
+            <PocketInput
+              value={draftDesc}
+              onChange={(e) => setDraftDesc(e.target.value)}
+              placeholder="例如：只关注重要版本与安全修复"
+            />
+          </div>
+          <div className="row" style={{ justifyContent: "flex-end", gap: 8 }}>
+            <PocketButton size="sm" variant="ghost" onClick={() => setAddingSource(false)}>取消</PocketButton>
+            <PocketButton size="sm" variant="primary" disabled={!draftTarget.trim()} onClick={handleAddSource}>
+              <Plus size={12.5} />
+              <span>确认订阅</span>
+            </PocketButton>
+          </div>
+        </div>
+      ) : null}
+
+      <div className="v3-src-section-title">Herdr Pocket 内置订阅</div>
+
+      <div className={`v3-src-card is-builtin${sourcesState.pocketInternalEnabled ? "" : " is-off"}`}>
+        <div className="v3-src-card-top">
+          <button
+            type="button"
+            className="v3-src-card-ident"
+            onClick={() => setPocketExpanded((v) => !v)}
+          >
+            <span className="v3-src-ic is-pink"><Sparkles size={14} /></span>
+            <span className="v3-src-meta">
+              <strong>电脑与会话动态</strong>
+              <small>已订阅 · 同步电脑上在跑与等你确认的任务</small>
+            </span>
+          </button>
+          <PocketSwitch
+            checked={sourcesState.pocketInternalEnabled}
+            onCheckedChange={setPocketInternalSourceEnabled}
+            label="电脑与会话动态"
+          />
+        </div>
+        {sourcesState.pocketInternalEnabled && pocketExpanded ? (
+          <div className="v3-src-pocket-list">
+            {fleet.blocked.length === 0 && fleet.working.length === 0 ? (
+              <div className="v3-src-empty-inline">当前没有进行中或待确认的任务</div>
+            ) : (
+              [...fleet.blocked, ...fleet.working].slice(0, 6).map((a) => {
+                const isBlocked = fleet.blocked.includes(a);
+                const hostName = devicesMap[a.deviceId]?.name || a.deviceId;
+                return (
+                  <button
+                    key={a.key}
+                    type="button"
+                    className={`v3-asst-agent-row${isBlocked ? " is-blocked" : ""}`}
+                    onClick={() => {
+                      onCloseDrawer();
+                      jumpFromAssistantToAgent(a.key);
+                    }}
+                  >
+                    <VendorIcon harness={a.harness || "agent"} isShell={false} size={13} />
+                    <div className="v3-asst-agent-meta">
+                      <span className="truncate">{a.title || a.localId}</span>
+                      <span className="v3-asst-agent-sub truncate">
+                        {hostName}{a.where ? ` · ${a.where}` : ""}
+                      </span>
+                    </div>
+                    <span className={`v3-asst-state${isBlocked ? " is-blocked" : " is-working"}`}>
+                      {isBlocked ? "等你" : "运行"}
+                    </span>
+                    <ArrowUpRight size={11.5} className="v3-asst-jump-ic" />
+                  </button>
+                );
+              })
+            )}
+          </div>
+        ) : null}
+      </div>
+
+      <div className="v3-src-card is-builtin" data-testid="assistant-source-calendar">
+        <div className="v3-src-card-top">
+          <button
+            type="button"
+            className="v3-src-card-ident"
+            onClick={() => setCalendarExpanded((v) => !v)}
+          >
+            <span className="v3-src-ic is-pink"><Calendar size={14} /></span>
+            <span className="v3-src-meta">
+              <strong>日历定时任务</strong>
+              <small>已订阅 · 按设定时间提醒并触发小羊检查进度</small>
+            </span>
+          </button>
+          <div className="v3-src-actions">
+            <PocketBadge tone="pink">{scheduledCalendarTasks.length} 项</PocketBadge>
+            <PocketButton
+              size="sm"
+              variant="soft"
+              onClick={() => {
+                onCloseDrawer();
+                openTasksTab();
+              }}
+            >
+              <span>日历</span>
+            </PocketButton>
+          </div>
+        </div>
+        {calendarExpanded ? (
+          <div className="v3-src-pocket-list">
+            {scheduledCalendarTasks.length === 0 ? (
+              <div className="v3-src-empty-inline">
+                暂无定时任务，可在日历设定触发时间，或直接让小羊帮你排期
+              </div>
+            ) : (
+              scheduledCalendarTasks.slice(0, 6).map((t) => (
+                <button
+                  key={t.id}
+                  type="button"
+                  className="v3-asst-agent-row"
+                  onClick={() => {
+                    onCloseDrawer();
+                    openTasksTab();
+                  }}
+                >
+                  <Clock size={12.5} />
+                  <div className="v3-asst-agent-meta">
+                    <span className="truncate">{t.title}</span>
+                    <span className="v3-asst-agent-sub truncate mono">
+                      {t.dateKey}{t.scheduledTime ? ` · ${t.scheduledTime}` : ""}{t.triggerAssistant ? " · 自动提醒" : ""}
+                    </span>
+                  </div>
+                  <ArrowUpRight size={11.5} className="v3-asst-jump-ic" />
+                </button>
+              ))
+            )}
+          </div>
+        ) : null}
+      </div>
+
+      <div className="v3-src-section-title">更多外部订阅（{sourcesState.sources.length}）</div>
+      {sourcesState.sources.length === 0 ? (
+        <div className="v3-src-empty-box">
+          <p>订阅网站 RSS、GitHub 版本发布或自定义推送，重要动态自动摘要提醒。</p>
+          <PocketButton size="sm" variant="soft" onClick={() => setAddingSource(true)}>
+            <Plus size={12.5} />
+            <span>添加第一条外部订阅</span>
+          </PocketButton>
+        </div>
+      ) : (
+        <div className="v3-src-list">
+          {sourcesState.sources.map((src) => {
+            const meta = ASSISTANT_SOURCE_META[src.kind];
+            const feed = src.linkedFeedId ? feeds.find((f) => f.id === src.linkedFeedId) : null;
+            const feedItems = feed?.items ?? [];
+            return (
+              <div key={src.id} className={`v3-src-card${src.enabled ? "" : " is-off"}`}>
+                <div className="v3-src-card-top">
+                  <div className="v3-src-card-ident">
+                    <PocketBadge tone={meta.badgeTone}>{meta.shortLabel}</PocketBadge>
+                    <span className="v3-src-meta">
+                      <strong className="truncate">{src.name}</strong>
+                      <small className="truncate mono">{src.target}</small>
+                    </span>
+                  </div>
+                  <div className="v3-src-actions">
+                    {src.kind === "github" || src.kind === "rss" ? (
+                      <button
+                        type="button"
+                        className="v3-src-ic-btn"
+                        title="立即拉取最新内容"
+                        disabled={syncingId === src.id}
+                        onClick={() => void handleRefreshSource(src.id)}
+                      >
+                        {syncingId === src.id ? <Loader2 size={12} className="pk-spin" /> : <RefreshCw size={12} />}
+                      </button>
+                    ) : null}
+                    <PocketSwitch
+                      checked={src.enabled}
+                      onCheckedChange={(v) => toggleAssistantSource(src.id, v)}
+                      label={src.name}
+                    />
+                    <button
+                      type="button"
+                      className="v3-src-ic-btn is-danger"
+                      title="移除订阅"
+                      onClick={() => {
+                        removeAssistantSource(src.id);
+                        toast(`已移除订阅：${src.name}`);
+                      }}
+                    >
+                      <Trash2 size={12} />
+                    </button>
+                  </div>
+                </div>
+                {src.lastError ? <div className="v3-src-err">{src.lastError}</div> : null}
+                {src.enabled && feedItems.length > 0 ? (
+                  <div className="v3-src-feed-items">
+                    {feedItems.slice(0, 3).map((fi) => (
+                      <div key={fi.id} className="v3-src-feed-row">
+                        <span className="truncate" title={fi.title}>{fi.title}</span>
+                        <button
+                          type="button"
+                          className="v3-src-import-btn"
+                          disabled={Boolean(fi.importedTaskId)}
+                          onClick={() => {
+                            if (!src.linkedFeedId) return;
+                            const created = importUpstreamItemToBoard(src.linkedFeedId, fi.id);
+                            if (created) toast(`已转为任务：${created.title}`);
+                          }}
+                        >
+                          {fi.importedTaskId ? "已转任务" : "+ 转任务"}
+                        </button>
+                      </div>
+                    ))}
+                  </div>
+                ) : null}
+              </div>
+            );
+          })}
+        </div>
+      )}
+    </div>
+  );
+}
+
+/**
+ * Decoupled Tools panel rendered directly inside the right-side drawer (zero nested modals!).
+ */
+function AssistantToolsPanel({ onCloseDrawer }: { onCloseDrawer: () => void }) {
+  const toast = useToast();
+  const asstSettings = assistantStore.use((s) => s.settings);
+  const clientCfg = useClientConfig();
+  const installedPlugins = pluginStore.use((s) => s.installed);
+
+  const [togglingTool, setTogglingTool] = useState<string | null>(null);
+  const [webSearchView, setWebSearchView] = useState<AssistantWebSearchView | null>(null);
+  const [webSearchEditOpen, setWebSearchEditOpen] = useState(false);
+  const [webSearchKeyDrafts, setWebSearchKeyDrafts] = useState<Record<string, string>>({});
+  const [savingWebSearch, setSavingWebSearch] = useState(false);
+
+  useEffect(() => {
+    void loadAssistantSettings().catch(() => {});
+    void loadAssistantWebSearch().then(setWebSearchView).catch(() => {});
+  }, []);
 
   const activePlugins = useMemo(
     () => resolveAssistantPlugins(asstSettings?.plugins),
@@ -514,7 +933,7 @@ function AssistantSheets({ activeSheet, setActiveSheet }: {
       {
         id: "personal-memory",
         title: "私人偏好记忆",
-        about: "自然记住你的习惯、称呼、作息与常用项目，越聊越懂你",
+        about: "记住你的习惯、称呼、作息与常用项目，越聊越懂你。",
         scope: "内置",
         icon: Sparkles,
         alwaysOn: true,
@@ -523,7 +942,7 @@ function AssistantSheets({ activeSheet, setActiveSheet }: {
         id: "uniflo",
         pluginId: "uniflo",
         title: "查历史与花费",
-        about: "查找过去的对话和用量。",
+        about: "查找过去的对话记录和模型用量。",
         scope: "历史记录",
         icon: Database,
       },
@@ -531,7 +950,7 @@ function AssistantSheets({ activeSheet, setActiveSheet }: {
         id: "workspace",
         pluginId: "workspace",
         title: "工作区代码与 Git",
-        about: "读取文件、检索代码符号、检查仓库分支与提交记录",
+        about: "读取文件、检索符号、检查仓库分支与提交记录。",
         scope: "本地仓库",
         icon: FolderSearch,
       },
@@ -539,21 +958,21 @@ function AssistantSheets({ activeSheet, setActiveSheet }: {
         id: "webfetch",
         pluginId: "webfetch",
         title: "网络搜索与网页阅读",
-        about: "搜索资料，读完网页后帮你整理重点。",
+        about: "搜索资料，读完网页正文后帮你整理重点。",
         scope: "网络调研",
         icon: Search,
       },
       {
         id: "ai-browser",
         title: "AI 浏览器",
-        about: "替你打开网页、查找内容和填写表单。",
-        scope: "实验能力",
+        about: "替你打开网页、提取正文和填写表单。",
+        scope: "电脑能力",
         icon: Globe,
         externalCheck: () => ({
           enabled: aiBrowserEnabled,
           actionLabel: aiBrowserEnabled ? "管理" : "前往开启",
           onAction: () => {
-            setActiveSheet(null);
+            onCloseDrawer();
             openSettingsFrame("experimental");
           },
         }),
@@ -561,14 +980,14 @@ function AssistantSheets({ activeSheet, setActiveSheet }: {
       {
         id: "opencu",
         title: "操控电脑",
-        about: "只在你授权的设备上操作，遇到登录时交还给你。",
-        scope: "实验能力",
+        about: "仅在你授权的设备上操作，遇到登录时自动交还给你。",
+        scope: "电脑能力",
         icon: Monitor,
         externalCheck: () => ({
           enabled: openCuInstalled,
           actionLabel: openCuInstalled ? "管理" : "前往开启",
           onAction: () => {
-            setActiveSheet(null);
+            onCloseDrawer();
             openSettingsFrame("experimental");
           },
         }),
@@ -576,24 +995,14 @@ function AssistantSheets({ activeSheet, setActiveSheet }: {
       {
         id: "webhooks",
         pluginId: "webhooks",
-        title: "转发通知",
-        about: "把摘要和进度发到指定的消息渠道。",
+        title: "通知转发",
+        about: "把摘要和进度发到你已连接的社交账号。",
         scope: "外联",
         icon: Webhook,
       },
     ],
-    [aiBrowserEnabled, openCuInstalled, setActiveSheet],
+    [aiBrowserEnabled, openCuInstalled, onCloseDrawer],
   );
-
-  const enabledSourcesCount =
-    1 + // Built-in Calendar Scheduled Tasks source
-    (sourcesState.pocketInternalEnabled ? 1 : 0) +
-    sourcesState.sources.filter((s) => s.enabled).length;
-  const enabledToolsCount = toolSpecs.filter((t) => {
-    if (t.alwaysOn) return true;
-    if (t.pluginId) return Boolean(activePlugins[t.pluginId]);
-    return t.externalCheck?.().enabled ?? false;
-  }).length;
 
   const handleTogglePlugin = async (pluginId: AssistantPluginId, nextOn: boolean) => {
     setTogglingTool(pluginId);
@@ -601,7 +1010,7 @@ function AssistantSheets({ activeSheet, setActiveSheet }: {
       await updateAssistantSettings({ plugins: { ...activePlugins, [pluginId]: nextOn } });
       toast(nextOn ? "已开启" : "已关闭");
     } catch (e) {
-      toast(assistantActionError(e, "更新技能失败"), true);
+      toast(assistantActionError(e, "更新工具失败"), true);
     } finally {
       setTogglingTool(null);
     }
@@ -631,497 +1040,116 @@ function AssistantSheets({ activeSheet, setActiveSheet }: {
     }
   };
 
-  const handleAddSource = () => {
-    const target = draftTarget.trim();
-    if (!target) {
-      toast("请填写订阅地址或名称", true);
-      return;
-    }
-    const created = addAssistantSource({
-      kind: draftKind,
-      name: draftName.trim() || target,
-      target,
-      description: draftDesc.trim() || undefined,
-      ...(draftKind === "github" ? { feedKind: draftFeedKind } : {}),
-    });
-    setDraftName("");
-    setDraftTarget("");
-    setDraftDesc("");
-    setAddSourceOpen(false);
-    toast(`已添加订阅：${created.name}`);
-    if (created.kind === "github" || created.kind === "rss") {
-      setSyncingId(created.id);
-      void refreshAssistantSource(created.id)
-        .then((n) => {
-          if (n > 0) toast(`已拉取 ${n} 条动态`);
-        })
-        .catch(e => toast(assistantActionError(e, "订阅已添加，暂时无法读取动态"), true))
-        .finally(() => setSyncingId(null));
-    }
-  };
-
-  const handleRefreshSource = async (id: string) => {
-    setSyncingId(id);
-    try {
-      const n = await refreshAssistantSource(id);
-      toast(n > 0 ? `已拉取 ${n} 条最新条目` : "已检查订阅状态");
-    } catch (e) {
-      toast(assistantActionError(e, "刷新失败"), true);
-    } finally {
-      setSyncingId(null);
-    }
-  };
-
   return (
-    <>
-      {/* Centered Floating Sheet for Sources & Tools (replaces the old permanent right-side rail) */}
-      <PocketModal
-        open={activeSheet !== null}
-        onOpenChange={(v) => {
-          if (!v) setActiveSheet(null);
-        }}
-        title={activeSheet === "tools" ? "办事技能" : "消息与订阅"}
-        subtitle={
-          activeSheet === "tools"
-            ? "选择小羊可以帮你做的事。"
-            : "接入消息和订阅，重要的事及时提醒你。"
-        }
-        width={560}
-      >
-        <div className="v3-asst-sheet-tabs" role="tablist" aria-label="切换能力">
-          <button
-            type="button"
-            role="tab"
-            aria-selected={activeSheet === "sources"}
-            data-testid="assistant-rail-tab-sources"
-            className={`v3-asst-rail-tab${activeSheet === "sources" ? " is-active" : ""}`}
-            onClick={() => setActiveSheet("sources")}
-          >
-            <Inbox size={13} />
-            <span>消息与订阅</span>
-            <span className="v3-asst-rail-count mono num">{enabledSourcesCount}</span>
-          </button>
-          <button
-            type="button"
-            role="tab"
-            aria-selected={activeSheet === "tools"}
-            data-testid="assistant-rail-tab-tools"
-            className={`v3-asst-rail-tab${activeSheet === "tools" ? " is-active" : ""}`}
-            onClick={() => setActiveSheet("tools")}
-          >
-            <SlidersHorizontal size={13} />
-            <span>办事技能</span>
-            <span className="v3-asst-rail-count mono num">{enabledToolsCount}</span>
-          </button>
-        </div>
-
-        {activeSheet === "sources" ? (
-          <div className="v3-asst-sheet-scroll" data-testid="assistant-sources-panel">
-            <div className="v3-asst-panel-head">
-              <span className="v3-asst-panel-desc">电脑上的进展和你关注的动态</span>
-              <PocketButton
-                size="sm"
-                variant="primary"
-                data-testid="assistant-add-source-btn"
-                onClick={() => setAddSourceOpen(true)}
-              >
-                <Plus size={12.5} />
-                <span>添加订阅</span>
-              </PocketButton>
-            </div>
-
-            <div className={`v3-src-card is-builtin${sourcesState.pocketInternalEnabled ? "" : " is-off"}`}>
-              <div className="v3-src-card-top">
-                <button
-                  type="button"
-                  className="v3-src-card-ident"
-                  onClick={() => setPocketExpanded((v) => !v)}
-                >
-                  <span className="v3-src-ic is-pink"><Sparkles size={14} /></span>
-                  <span className="v3-src-meta">
-                    <strong>电脑动态</strong>
-                    <small>查看进展和需要你确认的事</small>
-                  </span>
-                </button>
-                <PocketSwitch
-                  checked={sourcesState.pocketInternalEnabled}
-                  onCheckedChange={setPocketInternalSourceEnabled}
-                  label="电脑动态"
-                />
-              </div>
-              {sourcesState.pocketInternalEnabled && pocketExpanded ? (
-                <div className="v3-src-pocket-list">
-                  {fleet.blocked.length === 0 && fleet.working.length === 0 ? (
-                    <div className="v3-src-empty-inline">暂时没有待处理的消息</div>
-                  ) : (
-                    [...fleet.blocked, ...fleet.working].slice(0, 8).map((a) => {
-                      const isBlocked = fleet.blocked.includes(a);
-                      const hostName = devicesMap[a.deviceId]?.name || a.deviceId;
+    <div className="v3-asst-inline-page" data-testid="assistant-tools-panel">
+      <div className="faint" style={{ fontSize: 12.5 }}>
+        单独控制小羊可以动用的能力，与消息订阅和社交账号彼此独立。
+      </div>
+      <div className="v3-tool-list">
+        {toolSpecs.map((tool) => {
+          const Icon = tool.icon;
+          const ext = tool.externalCheck?.();
+          const isOn = tool.alwaysOn
+            ? true
+            : tool.pluginId
+              ? Boolean(activePlugins[tool.pluginId])
+              : Boolean(ext?.enabled);
+          return (
+            <div key={tool.id} className={`v3-tool-card${isOn ? "" : " is-off"}`}>
+              <div className="v3-tool-ic"><Icon size={14} /></div>
+              <div className="v3-tool-body">
+                <div className="v3-tool-head">
+                  <strong>{tool.title}</strong>
+                  <span className="v3-tool-scope">{tool.scope}</span>
+                </div>
+                <p>{tool.about}</p>
+                {tool.id === "webfetch" && webSearchView ? (
+                  <div className="v3-websearch-meta">
+                    <div className="v3-websearch-pills">
+                      {webSearchView.providers
+                        .filter((p) => p.configured)
+                        .map((p) => (
+                          <span key={p.id} className="v3-websearch-pill mono">
+                            {p.id}
+                            {p.hint ? ` ··${p.hint}` : ""}
+                          </span>
+                        ))}
+                    </div>
+                    <button
+                      type="button"
+                      className="v3-tool-link-btn"
+                      data-testid="assistant-websearch-config-toggle"
+                      onClick={() => setWebSearchEditOpen((v) => !v)}
+                    >
+                      <KeyRound size={11} />
+                      <span>{webSearchEditOpen ? "收起密钥" : "设置搜索服务"}</span>
+                    </button>
+                  </div>
+                ) : null}
+                {tool.id === "webfetch" && webSearchEditOpen ? (
+                  <div className="v3-websearch-form" data-testid="assistant-websearch-config-form">
+                    {(
+                      [
+                        ["brave", "Brave API Key"],
+                        ["exa", "Exa API Key"],
+                        ["firecrawl", "Firecrawl API Key"],
+                        ["tavily", "Tavily API Key"],
+                        ["perplexity", "Perplexity API Key"],
+                        ["jina", "Jina API Key"],
+                        ["searxng", "SearXNG URL (https://...)"],
+                      ] as const
+                    ).map(([keyId, placeholder]) => {
+                      const cur = webSearchView?.providers.find((p) => p.id === keyId);
                       return (
-                        <button
-                          key={a.key}
-                          type="button"
-                          className={`v3-asst-agent-row${isBlocked ? " is-blocked" : ""}`}
-                          onClick={() => {
-                            setActiveSheet(null);
-                            jumpFromAssistantToAgent(a.key);
-                          }}
-                        >
-                          <VendorIcon harness={a.harness || "agent"} isShell={false} size={13} />
-                          <div className="v3-asst-agent-meta">
-                            <span className="truncate">{a.title || a.localId}</span>
-                            <span className="v3-asst-agent-sub truncate">
-                              {hostName}{a.where ? ` · ${a.where}` : ""}
-                            </span>
-                          </div>
-                          <span className={`v3-asst-state${isBlocked ? " is-blocked" : " is-working"}`}>
-                            {isBlocked ? "等你" : "运行"}
-                          </span>
-                          <ArrowUpRight size={11.5} className="v3-asst-jump-ic" />
-                        </button>
-                      );
-                    })
-                  )}
-                </div>
-              ) : null}
-            </div>
-
-            {/* Built-in Calendar Scheduled Tasks Source */}
-            <div className="v3-src-card is-builtin" data-testid="assistant-source-calendar">
-              <div className="v3-src-card-top">
-                <button
-                  type="button"
-                  className="v3-src-card-ident"
-                  onClick={() => setCalendarExpanded((v) => !v)}
-                >
-                  <span className="v3-src-ic is-pink"><Calendar size={14} /></span>
-                  <span className="v3-src-meta">
-                    <strong>日历定时任务</strong>
-                    <small>按你设定的时间查看进展并提醒你</small>
-                  </span>
-                </button>
-                <div className="v3-src-actions">
-                  <PocketBadge tone="pink">{scheduledCalendarTasks.length} 项排期</PocketBadge>
-                  <PocketButton
-                    size="sm"
-                    variant="soft"
-                    onClick={() => {
-                      setActiveSheet(null);
-                      openTasksTab();
-                    }}
-                  >
-                    <span>管理日历</span>
-                  </PocketButton>
-                </div>
-              </div>
-              {calendarExpanded ? (
-                <div className="v3-src-pocket-list">
-                  {scheduledCalendarTasks.length === 0 ? (
-                    <div className="v3-src-empty-inline">
-                      暂无定时任务，可在日历设定触发时间，或直接让小羊帮你排进日历
-                    </div>
-                  ) : (
-                    scheduledCalendarTasks.slice(0, 6).map((t) => (
-                      <button
-                        key={t.id}
-                        type="button"
-                        className="v3-asst-agent-row"
-                        onClick={() => {
-                          setActiveSheet(null);
-                          openTasksTab();
-                        }}
-                      >
-                        <Clock size={12.5} />
-                        <div className="v3-asst-agent-meta">
-                          <span className="truncate">{t.title}</span>
-                          <span className="v3-asst-agent-sub truncate mono">
-                            {t.dateKey}{t.scheduledTime ? ` · ${t.scheduledTime}` : ""}{t.triggerAssistant ? " · 自动唤醒小羊" : ""}
-                          </span>
-                        </div>
-                        <ArrowUpRight size={11.5} className="v3-asst-jump-ic" />
-                      </button>
-                    ))
-                  )}
-                </div>
-              ) : null}
-            </div>
-
-            <div className="v3-src-section-title">我的订阅（{sourcesState.sources.length}）</div>
-            {sourcesState.sources.length === 0 ? (
-              <div className="v3-src-empty-box">
-                <p>添加群消息、网站订阅或项目动态。</p>
-                <PocketButton size="sm" variant="soft" onClick={() => setAddSourceOpen(true)}>
-                  <Plus size={12.5} />
-                  <span>添加第一条订阅</span>
-                </PocketButton>
-              </div>
-            ) : (
-              <div className="v3-src-list">
-                {sourcesState.sources.map((src) => {
-                  const meta = ASSISTANT_SOURCE_META[src.kind];
-                  const feed = src.linkedFeedId ? feeds.find((f) => f.id === src.linkedFeedId) : null;
-                  const feedItems = feed?.items ?? [];
-                  return (
-                    <div key={src.id} className={`v3-src-card${src.enabled ? "" : " is-off"}`}>
-                      <div className="v3-src-card-top">
-                        <div className="v3-src-card-ident">
-                          <PocketBadge tone={meta.badgeTone}>{meta.shortLabel}</PocketBadge>
-                          <span className="v3-src-meta">
-                            <strong className="truncate">{src.name}</strong>
-                            <small className="truncate mono">{src.target}</small>
-                          </span>
-                        </div>
-                        <div className="v3-src-actions">
-                          {src.kind === "github" || src.kind === "rss" ? (
-                            <button
-                              type="button"
-                              className="v3-src-ic-btn"
-                              title="立即拉取最新内容"
-                              disabled={syncingId === src.id}
-                              onClick={() => void handleRefreshSource(src.id)}
-                            >
-                              {syncingId === src.id ? <Loader2 size={12} className="pk-spin" /> : <RefreshCw size={12} />}
-                            </button>
-                          ) : null}
-                          <PocketSwitch
-                            checked={src.enabled}
-                            onCheckedChange={(v) => toggleAssistantSource(src.id, v)}
-                            label={src.name}
+                        <div key={keyId} className="v3-websearch-row">
+                          <span className="mono">{keyId}</span>
+                          <PocketInput
+                            type={keyId === "searxng" ? "text" : "password"}
+                            value={webSearchKeyDrafts[keyId] ?? ""}
+                            onChange={(e) =>
+                              setWebSearchKeyDrafts((prev) => ({ ...prev, [keyId]: e.target.value }))
+                            }
+                            placeholder={cur?.configured ? `已保存 (${cur.hint || "server"})，输入新值可覆盖` : placeholder}
                           />
-                          <button
-                            type="button"
-                            className="v3-src-ic-btn is-danger"
-                            title="移除订阅"
-                            onClick={() => {
-                              removeAssistantSource(src.id);
-                              toast(`已移除订阅：${src.name}`);
-                            }}
-                          >
-                            <Trash2 size={12} />
-                          </button>
                         </div>
-                      </div>
-                      {src.lastError ? <div className="v3-src-err">{src.lastError}</div> : null}
-                      {src.enabled && feedItems.length > 0 ? (
-                        <div className="v3-src-feed-items">
-                          {feedItems.slice(0, 3).map((fi) => (
-                            <div key={fi.id} className="v3-src-feed-row">
-                              <span className="truncate" title={fi.title}>{fi.title}</span>
-                              <button
-                                type="button"
-                                className="v3-src-import-btn"
-                                disabled={Boolean(fi.importedTaskId)}
-                                onClick={() => {
-                                  if (!src.linkedFeedId) return;
-                                  const created = importUpstreamItemToBoard(src.linkedFeedId, fi.id);
-                                  if (created) toast(`已转为任务：${created.title}`);
-                                }}
-                              >
-                                {fi.importedTaskId ? "已转任务" : "+ 转任务"}
-                              </button>
-                            </div>
-                          ))}
-                        </div>
-                      ) : null}
-                    </div>
-                  );
-                })}
-              </div>
-            )}
-          </div>
-        ) : activeSheet === "tools" ? (
-          <div className="v3-asst-sheet-scroll" data-testid="assistant-tools-panel">
-            <div className="v3-tool-list">
-              {toolSpecs.map((tool) => {
-                const Icon = tool.icon;
-                const ext = tool.externalCheck?.();
-                const isOn = tool.alwaysOn
-                  ? true
-                  : tool.pluginId
-                    ? Boolean(activePlugins[tool.pluginId])
-                    : Boolean(ext?.enabled);
-                return (
-                  <div key={tool.id} className={`v3-tool-card${isOn ? "" : " is-off"}`}>
-                    <div className="v3-tool-ic"><Icon size={14} /></div>
-                    <div className="v3-tool-body">
-                      <div className="v3-tool-head">
-                        <strong>{tool.title}</strong>
-                        <span className="v3-tool-scope">{tool.scope}</span>
-                      </div>
-                      <p>{tool.about}</p>
-                      {tool.id === "webfetch" && webSearchView ? (
-                        <div className="v3-websearch-meta">
-                          <div className="v3-websearch-pills">
-                            {webSearchView.providers
-                              .filter((p) => p.configured)
-                              .map((p) => (
-                                <span key={p.id} className="v3-websearch-pill mono">
-                                  {p.id}
-                                  {p.hint ? ` ··${p.hint}` : ""}
-                                </span>
-                              ))}
-                          </div>
-                          <button
-                            type="button"
-                            className="v3-tool-link-btn"
-                            data-testid="assistant-websearch-config-toggle"
-                            onClick={() => setWebSearchEditOpen((v) => !v)}
-                          >
-                            <KeyRound size={11} />
-                            <span>{webSearchEditOpen ? "收起密钥" : "设置搜索服务"}</span>
-                          </button>
-                        </div>
-                      ) : null}
-                      {tool.id === "webfetch" && webSearchEditOpen ? (
-                        <div className="v3-websearch-form" data-testid="assistant-websearch-config-form">
-                          {(
-                            [
-                              ["brave", "Brave API Key"],
-                              ["exa", "Exa API Key"],
-                              ["firecrawl", "Firecrawl API Key"],
-                              ["tavily", "Tavily API Key"],
-                              ["perplexity", "Perplexity API Key"],
-                              ["jina", "Jina API Key"],
-                              ["searxng", "SearXNG URL (https://...)"],
-                            ] as const
-                          ).map(([keyId, placeholder]) => {
-                            const cur = webSearchView?.providers.find((p) => p.id === keyId);
-                            return (
-                              <div key={keyId} className="v3-websearch-row">
-                                <span className="mono">{keyId}</span>
-                                <PocketInput
-                                  type={keyId === "searxng" ? "text" : "password"}
-                                  value={webSearchKeyDrafts[keyId] ?? ""}
-                                  onChange={(e) =>
-                                    setWebSearchKeyDrafts((prev) => ({ ...prev, [keyId]: e.target.value }))
-                                  }
-                                  placeholder={cur?.configured ? `已保存 (${cur.hint || "server"})，输入新值可覆盖` : placeholder}
-                                />
-                              </div>
-                            );
-                          })}
-                          <div className="row" style={{ justifyContent: "flex-end", gap: 6, marginTop: 4 }}>
-                            <PocketButton size="sm" variant="ghost" onClick={() => setWebSearchEditOpen(false)}>
-                              取消
-                            </PocketButton>
-                            <PocketButton
-                              size="sm"
-                              variant="primary"
-                              disabled={savingWebSearch}
-                              onClick={() => void handleSaveWebSearchKeys()}
-                            >
-                              {savingWebSearch ? "保存中…" : "加密保存"}
-                            </PocketButton>
-                          </div>
-                        </div>
-                      ) : null}
-                    </div>
-                    <div className="v3-tool-ctrl">
-                      {tool.alwaysOn ? (
-                        <PocketBadge tone="mint">已就绪</PocketBadge>
-                      ) : tool.pluginId ? (
-                        <PocketSwitch
-                          checked={isOn}
-                          disabled={togglingTool !== null || !asstSettings}
-                          onCheckedChange={(v) => void handleTogglePlugin(tool.pluginId!, v)}
-                          label={tool.title}
-                        />
-                      ) : ext ? (
-                        <button type="button" className="v3-tool-link-btn" onClick={ext.onAction}>
-                          {ext.actionLabel}
-                        </button>
-                      ) : null}
+                      );
+                    })}
+                    <div className="row" style={{ justifyContent: "flex-end", gap: 6, marginTop: 4 }}>
+                      <PocketButton size="sm" variant="ghost" onClick={() => setWebSearchEditOpen(false)}>
+                        取消
+                      </PocketButton>
+                      <PocketButton
+                        size="sm"
+                        variant="primary"
+                        disabled={savingWebSearch}
+                        onClick={() => void handleSaveWebSearchKeys()}
+                      >
+                        {savingWebSearch ? "保存中…" : "加密保存"}
+                      </PocketButton>
                     </div>
                   </div>
-                );
-              })}
+                ) : null}
+              </div>
+              <div className="v3-tool-ctrl">
+                {tool.alwaysOn ? (
+                  <PocketBadge tone="mint">已就绪</PocketBadge>
+                ) : tool.pluginId ? (
+                  <PocketSwitch
+                    checked={isOn}
+                    disabled={togglingTool !== null || !asstSettings}
+                    onCheckedChange={(v) => void handleTogglePlugin(tool.pluginId!, v)}
+                    label={tool.title}
+                  />
+                ) : ext ? (
+                  <button type="button" className="v3-tool-link-btn" onClick={ext.onAction}>
+                    {ext.actionLabel}
+                  </button>
+                ) : null}
+              </div>
             </div>
-          </div>
-        ) : null}
-      </PocketModal>
-
-      {/* Spacious Add Source Modal */}
-      <PocketModal
-        open={addSourceOpen}
-        onOpenChange={setAddSourceOpen}
-        title="添加订阅"
-        subtitle="让小羊跟进动态，也可以把消息转为任务。"
-        width={520}
-      >
-        <div className="v3-add-src-form" data-testid="assistant-add-source-modal">
-          <div className="v3-add-src-kinds" role="radiogroup" aria-label="订阅类型">
-            {EXTERNAL_SOURCE_KINDS.map((k) => {
-              const Icon = k.icon;
-              const active = draftKind === k.kind;
-              return (
-                <button
-                  key={k.kind}
-                  type="button"
-                  role="radio"
-                  aria-checked={active}
-                  className={`v3-add-src-kind${active ? " is-active" : ""}`}
-                  onClick={() => setDraftKind(k.kind)}
-                >
-                  <Icon size={15} />
-                  <strong>{k.label}</strong>
-                  <span>{k.desc}</span>
-                </button>
-              );
-            })}
-          </div>
-
-          {draftKind === "github" ? (
-            <div className="stack" style={{ gap: 6 }}>
-              <label className="faint">订阅内容</label>
-              <PocketSelect
-                value={draftFeedKind}
-                onValueChange={(v) => setDraftFeedKind(v === "github-releases" ? "github-releases" : "github-issues")}
-                options={[
-                  { value: "github-issues", label: "GitHub Issues（问题与需求）" },
-                  { value: "github-releases", label: "GitHub Releases（版本发布）" },
-                ]}
-              />
-            </div>
-          ) : null}
-
-          <div className="stack" style={{ gap: 6 }}>
-            <label className="faint">订阅名称</label>
-            <PocketInput
-              value={draftName}
-              onChange={(e) => setDraftName(e.target.value)}
-              placeholder={`例如：${ASSISTANT_SOURCE_META[draftKind].label}`}
-            />
-          </div>
-
-          <div className="stack" style={{ gap: 6 }}>
-            <label className="faint">接入地址 / 仓库标识</label>
-            <PocketInput
-              mono
-              value={draftTarget}
-              onChange={(e) => setDraftTarget(e.target.value)}
-              placeholder={ASSISTANT_SOURCE_META[draftKind].placeholder}
-            />
-            <div className="faint" style={{ fontSize: 11.5 }}>{ASSISTANT_SOURCE_META[draftKind].hint}</div>
-          </div>
-
-          <div className="stack" style={{ gap: 6 }}>
-            <label className="faint">备注（可选）</label>
-            <PocketInput
-              value={draftDesc}
-              onChange={(e) => setDraftDesc(e.target.value)}
-              placeholder="如监听的群号、过滤关键词或用途说明"
-            />
-          </div>
-
-          <div className="row" style={{ justifyContent: "flex-end", gap: 8, marginTop: 6 }}>
-            <PocketButton variant="ghost" onClick={() => setAddSourceOpen(false)}>取消</PocketButton>
-            <PocketButton variant="primary" disabled={!draftTarget.trim()} onClick={handleAddSource}>
-              <Plus size={13} />
-              <span>确认接入</span>
-            </PocketButton>
-          </div>
-        </div>
-      </PocketModal>
-    </>
+          );
+        })}
+      </div>
+    </div>
   );
 }

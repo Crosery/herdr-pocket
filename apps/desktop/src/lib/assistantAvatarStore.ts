@@ -34,6 +34,14 @@ export interface AssistantAvatarOption {
 const STORAGE_KEY = "herdr.assistantAvatarId";
 const CUSTOM_MOTION_STORAGE_KEY = "herdr.assistantCustomMotionPacks";
 const CUSTOM_NAME_STORAGE_KEY = "herdr.assistantCustomName";
+const CUSTOM_AVATARS_STORAGE_KEY = "herdr.assistantCustomAvatars";
+const MAX_CUSTOM_AVATARS = 8;
+
+export interface CustomAvatarItem {
+  id: string;
+  dataUrl: string;
+  createdAt: number;
+}
 
 export const DEFAULT_ASSISTANT_CUSTOM_NAME = "小羊";
 export const MAX_ASSISTANT_CUSTOM_NAME_LEN = 20;
@@ -267,10 +275,42 @@ export const POCKET_INK_ART: Readonly<Record<PocketInkKey, { key: PocketInkKey; 
 const OPTION_BY_ID = new Map(ASSISTANT_AVATAR_OPTIONS.map((o) => [o.id, o]));
 export const DEFAULT_ASSISTANT_AVATAR_ID = ASSISTANT_AVATAR_OPTIONS[0]!.id;
 
-function loadSavedAvatarId(): string {
+function isSafeImageDataUrl(raw: unknown): raw is string {
+  if (typeof raw !== "string") return false;
+  const s = raw.trim();
+  if (!s || s.length > 350_000) return false;
+  return /^data:image\/(?:png|jpeg|webp|gif);base64,[A-Za-z0-9+/=]+$/i.test(s);
+}
+
+function loadCustomAvatars(): CustomAvatarItem[] {
+  try {
+    const raw = typeof localStorage !== "undefined" ? localStorage.getItem(CUSTOM_AVATARS_STORAGE_KEY) : null;
+    if (!raw) return [];
+    const parsed = JSON.parse(raw) as unknown;
+    if (!Array.isArray(parsed)) return [];
+    const out: CustomAvatarItem[] = [];
+    for (const item of parsed) {
+      if (!item || typeof item !== "object") continue;
+      const rec = item as Record<string, unknown>;
+      if (typeof rec.id === "string" && rec.id.startsWith("custom:") && isSafeImageDataUrl(rec.dataUrl)) {
+        out.push({
+          id: rec.id,
+          dataUrl: rec.dataUrl.trim(),
+          createdAt: typeof rec.createdAt === "number" ? rec.createdAt : Date.now(),
+        });
+      }
+      if (out.length >= MAX_CUSTOM_AVATARS) break;
+    }
+    return out;
+  } catch {
+    return [];
+  }
+}
+
+function loadSavedAvatarId(customAvatars: readonly CustomAvatarItem[]): string {
   try {
     const raw = typeof localStorage !== "undefined" ? localStorage.getItem(STORAGE_KEY) : null;
-    if (raw && OPTION_BY_ID.has(raw)) return raw;
+    if (raw && (OPTION_BY_ID.has(raw) || customAvatars.some((c) => c.id === raw))) return raw;
   } catch {
     // ignore storage errors
   }
@@ -323,18 +363,66 @@ function loadSavedCustomName(): string {
   }
 }
 
+const initialCustomAvatars = loadCustomAvatars();
+
 export const assistantAvatarStore = createStore<{
   avatarId: string;
   customName: string;
   customMotionPacks: CustomMotionPacks;
+  customAvatars: CustomAvatarItem[];
 }>({
-  avatarId: loadSavedAvatarId(),
+  avatarId: loadSavedAvatarId(initialCustomAvatars),
   customName: loadSavedCustomName(),
   customMotionPacks: loadCustomMotionPacks(),
+  customAvatars: initialCustomAvatars,
 });
 
 export function hasAssistantAvatarOption(id?: string | null): boolean {
-  return Boolean(id && OPTION_BY_ID.has(id));
+  if (!id) return false;
+  return OPTION_BY_ID.has(id) || assistantAvatarStore.get().customAvatars.some((c) => c.id === id);
+}
+
+export function resolveCustomAvatarDataUrl(id?: string | null): string | null {
+  if (!id || !id.startsWith("custom:")) return null;
+  return assistantAvatarStore.get().customAvatars.find((c) => c.id === id)?.dataUrl ?? null;
+}
+
+export function addCustomAvatarImage(dataUrl: string): CustomAvatarItem | null {
+  if (!isSafeImageDataUrl(dataUrl)) return null;
+  const item: CustomAvatarItem = {
+    id: `custom:${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 6)}`,
+    dataUrl: dataUrl.trim(),
+    createdAt: Date.now(),
+  };
+  assistantAvatarStore.set((prev) => {
+    const nextList = [item, ...prev.customAvatars].slice(0, MAX_CUSTOM_AVATARS);
+    try {
+      if (typeof localStorage !== "undefined") {
+        localStorage.setItem(CUSTOM_AVATARS_STORAGE_KEY, JSON.stringify(nextList));
+        localStorage.setItem(STORAGE_KEY, item.id);
+      }
+    } catch {
+      // ignore storage errors
+    }
+    return { ...prev, avatarId: item.id, customAvatars: nextList };
+  });
+  return item;
+}
+
+export function removeCustomAvatarImage(id: string): void {
+  assistantAvatarStore.set((prev) => {
+    const nextList = prev.customAvatars.filter((c) => c.id !== id);
+    const nextAvatarId = prev.avatarId === id ? DEFAULT_ASSISTANT_AVATAR_ID : prev.avatarId;
+    try {
+      if (typeof localStorage !== "undefined") {
+        localStorage.setItem(CUSTOM_AVATARS_STORAGE_KEY, JSON.stringify(nextList));
+        if (nextAvatarId !== prev.avatarId) localStorage.setItem(STORAGE_KEY, nextAvatarId);
+      }
+    } catch {
+      // ignore storage errors
+    }
+    return { ...prev, avatarId: nextAvatarId, customAvatars: nextList };
+  });
 }
 
 export interface AssistantAppearanceMutationOptions {
@@ -385,6 +473,16 @@ export function setAssistantAvatarId(
   nextId: string,
   opts?: AssistantAppearanceMutationOptions,
 ): AssistantAvatarOption {
+  const customHit = assistantAvatarStore.get().customAvatars.find((c) => c.id === nextId);
+  if (customHit) {
+    assistantAvatarStore.set((prev) => (prev.avatarId === customHit.id ? prev : { ...prev, avatarId: customHit.id }));
+    try {
+      if (typeof localStorage !== "undefined") localStorage.setItem(STORAGE_KEY, customHit.id);
+    } catch {
+      // ignore storage errors
+    }
+    return { id: customHit.id, label: "自定义头像", tagline: "自定义上传", asset: customHit.dataUrl };
+  }
   const chosen = OPTION_BY_ID.get(nextId) ?? ASSISTANT_AVATAR_OPTIONS[0]!;
   const changed = assistantAvatarStore.get().avatarId !== chosen.id;
   assistantAvatarStore.set((prev) => (prev.avatarId === chosen.id ? prev : { ...prev, avatarId: chosen.id }));

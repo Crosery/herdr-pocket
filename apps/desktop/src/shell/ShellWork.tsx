@@ -25,6 +25,7 @@ import {
   hasAutoResumingHostFromKey,
   restoreCacheStore,
   selectAutoResumingKey,
+  selectInterruptedWorkingKey,
   selectTrackedLostKey,
 } from "../components/SessionRecoveryModal";
 import { PortalViewerModal } from "../components/PortalViewerModal";
@@ -900,6 +901,7 @@ export const ShellTabs = memo(function ShellTabs({ onNewTerminal, onNewAgent, pa
   const hubHandoffKey = browserHubCacheStore.use(selectBrowserHandoffKey);
   const nativeBrowserSpaces = useBrowserSpaces().spaces;
   const restoreLostKey = restoreCacheStore.use(selectTrackedLostKey);
+  const interruptedWorkingKey = restoreCacheStore.use(selectInterruptedWorkingKey);
   const autoResumingKey = restoreCacheStore.use(selectAutoResumingKey);
   const onlineHostIds = useMemo(
     () => new Set(onlineHostIdsKey ? onlineHostIdsKey.split(",") : []),
@@ -1016,6 +1018,10 @@ export const ShellTabs = memo(function ShellTabs({ onNewTerminal, onNewAgent, pa
     if (!restoreLostKey) return 0;
     return countTrackedLostFromKey(restoreLostKey, onlineHostIds);
   }, [onlineHostIds, restoreLostKey]);
+  const interruptedWorkingCount = useMemo(() => {
+    if (!interruptedWorkingKey) return 0;
+    return countTrackedLostFromKey(interruptedWorkingKey, onlineHostIds);
+  }, [interruptedWorkingKey, onlineHostIds]);
   const anyHostAutoResuming = useMemo(
     () => hasAutoResumingHostFromKey(autoResumingKey, onlineHostIds),
     [autoResumingKey, onlineHostIds],
@@ -1503,15 +1509,25 @@ export const ShellTabs = memo(function ShellTabs({ onNewTerminal, onNewAgent, pa
             <RotateCcw size={13} className="pk-spin" />
             <span>自动恢复中…</span>
           </PocketHintButton>
-        ) : trackedLostCount > 0 ? (
+        ) : interruptedWorkingCount > 0 ? (
           <PocketHintButton
             type="button"
             className="v3-panel-btn is-restore-alert"
-            tooltip="查看并一键恢复未自动恢复的 Agent 会话"
+            tooltip={`有 ${interruptedWorkingCount} 个上次中断前正在运行的任务尚未恢复，点击查看或忽略`}
             onClick={() => openRecoveryModal()}
           >
             <RotateCcw size={13} />
-            <span>恢复 {trackedLostCount}</span>
+            <span>恢复中断 {interruptedWorkingCount}</span>
+          </PocketHintButton>
+        ) : trackedLostCount > 0 ? (
+          <PocketHintButton
+            type="button"
+            className="v3-panel-btn"
+            tooltip={`有 ${trackedLostCount} 条历史会话归档可按需继续（点击可一键忽略）`}
+            aria-label="查看历史会话归档"
+            onClick={() => openRecoveryModal()}
+          >
+            <RotateCcw size={13} />
           </PocketHintButton>
         ) : null}
 
