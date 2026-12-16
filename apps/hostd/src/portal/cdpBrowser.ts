@@ -320,6 +320,28 @@ export const DEFAULT_ACCEPT_LANGUAGE = "zh-CN,zh,en-US,en";
 export const STEALTH_NEW_DOCUMENT_SCRIPT =
   "try{const proto=(typeof Navigator!=='undefined'&&Navigator.prototype)||Object.getPrototypeOf(navigator);if(proto){Object.defineProperty(proto,'webdriver',{get:()=>undefined,configurable:true});}}catch(_e){}";
 
+// The process switch silences the output device, but pages still see unmuted media.
+// Apply the same default once per element, including parser-created and lazy players.
+const MUTE_MEDIA_SCRIPT = `(() => {
+  const initialized = new WeakSet();
+  function mute(media) {
+    if (initialized.has(media)) return;
+    initialized.add(media);
+    media.defaultMuted = true;
+    media.muted = true;
+  }
+  function scan(node) {
+    if (node instanceof HTMLMediaElement) mute(node);
+    if (node.childElementCount) node.querySelectorAll('audio,video').forEach(mute);
+  }
+  new MutationObserver(records => {
+    for (const record of records) for (const node of record.addedNodes) {
+      if (node.nodeType === Node.ELEMENT_NODE) scan(node);
+    }
+  }).observe(document, { childList: true, subtree: true });
+  scan(document);
+})();`;
+
 function defaultPlatformUa(platform: NodeJS.Platform, version = DEFAULT_CLEAN_CHROME_VERSION): string {
   if (platform === "darwin") {
     return `Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/${version} Safari/537.36`;
@@ -1126,6 +1148,7 @@ export class CdpSession {
   private listenerSessionGen = 0;
   private screenshotInflight = new Map<string, Promise<string>>();
   private captureQueue: Promise<void> = Promise.resolve();
+  private activeCapture: Promise<void> | null = null;
   private mainFrameId: string | null = null;
   docGeneration = 1;
   private domContentLoadedGen = 0;
@@ -1981,6 +2004,7 @@ export class CdpSession {
     pageWsUrl: string,
     opts?: {
       skipInitialNavigate?: boolean;
+      muteAudio?: boolean;
       skipDeviceMetricsOverride?: boolean;
       fastOpen?: boolean;
       initialViewport?: { width?: number; height?: number; dpr?: number } | null;
@@ -2256,6 +2280,13 @@ export class CdpSession {
       this.cdp("Page.addScriptToEvaluateOnNewDocument", {
         source: STEALTH_NEW_DOCUMENT_SCRIPT,
       }).catch(() => {}),
+      ...(opts?.muteAudio && !this.managedExternally
+        ? [this.cdp("Page.addScriptToEvaluateOnNewDocument", {
+            source: MUTE_MEDIA_SCRIPT,
+            worldName: "pocket-media",
+            runImmediately: true,
+          }).catch(() => {})]
+        : []),
       uaPromise.then((ua) =>
         this.cdp("Emulation.setUserAgentOverride", {
           userAgent: ua.cleanUa,
@@ -2513,9 +2544,11 @@ export class CdpSession {
     return prev
       .catch(() => {})
       .then(async () => {
+        this.activeCapture = next;
         try {
           return await task();
         } finally {
+          this.activeCapture = null;
           release();
         }
       });
@@ -2849,6 +2882,11 @@ export class CdpSession {
   private cdp(method: string, params: Record<string, unknown>, timeoutMs = 12_000): Promise<any> {
     if (this.closed || !this.ws || this.ws.readyState !== WebSocket.OPEN) {
       return Promise.reject(new Error("CDP 未连接"));
+    }
+    // A screenshot can temporarily rescale input coordinates by backingScale / viewportDpr.
+    // Wait only for the current surface to be restored, not for queued captures or wheel ACKs.
+    if (method === "Input.dispatchMouseEvent" && this.activeCapture) {
+      return this.activeCapture.then(() => this.cdp(method, params, timeoutMs));
     }
     const id = this.nextId++;
     return new Promise((resolve, reject) => {
@@ -3938,6 +3976,8 @@ export class CdpBrowserPool {
   ): Promise<void> {
     const connectOpts = {
       ...opts,
+      // Use the actual launch policy, never a shared browser's or a later environment value.
+      muteAudio: this.browserProc?.spawnargs.includes("--mute-audio") === true,
       precomputedUa: this.cachedBrowserUa,
       onResolvedUa: (ua: { cleanUa: string; userAgentMetadata: ChromiumClientHintsMetadata }) => {
         this.cachedBrowserUa = ua;

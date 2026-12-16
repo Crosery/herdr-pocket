@@ -203,6 +203,7 @@ type SnapshotOptions = Pick<BrowserActParams, "scope" | "root" | "detail" | "dif
 type ScrollOptions = SnapshotOptions & { snapshotAfter?: boolean };
 const DEFAULT_SNAPSHOT_CHARS = 16_000;
 const MAX_SNAPSHOT_CHARS = 120_000; // Same ceiling as page.text().
+const SCROLL_SETTLE_MS = 180; // Allow compositor scrolling and virtualized rows to reach the DOM.
 
 interface SnapshotEvalResult {
   url: string;
@@ -340,7 +341,7 @@ function makeEngineError(code: string, message: string): Error & { code: string 
 /** In-page helper source (selectors, snapshot, select). Exported for tests. */
 export function buildPageHelperBootstrap(): string {
   return `(function(){
-    if (window.__hpCdpHelper && window.__hpCdpHelper.__v === 6 && window.__hpCdpHelper.__rev === 7 && window.__hpCdpHelper.readable) return window.__hpCdpHelper;
+    if (window.__hpCdpHelper && window.__hpCdpHelper.__v === 6 && window.__hpCdpHelper.__rev === 8 && window.__hpCdpHelper.readable) return window.__hpCdpHelper;
     var st = { refs: new Map(), next: 1 };
 
     function getTopRect(el) {
@@ -790,7 +791,7 @@ export function buildPageHelperBootstrap(): string {
       if (root && root.matches && root.matches(allSel)) nodes.unshift(root);
       var output = [], seen = new Set(), covered = new Set();
       // Bound work on virtualized feeds and deeply nested or pathological markup.
-      var maxBlock = 480, visitsLeft = 12000, maxDepth = 48;
+      var maxUnbroken = 480, visitsLeft = 12000, maxDepth = 48;
       var hidden = new WeakMap();
       function excluded(el) {
         if (hidden.has(el)) return hidden.get(el);
@@ -808,7 +809,7 @@ export function buildPageHelperBootstrap(): string {
         return true;
       }
       function textOf(el, limit, skip, unstructuredOnly) {
-        if (!el) return '';
+        if (!el || limit <= 0) return '';
         var result = '';
         function visit(node, depth) {
           if (node === skip || --visitsLeft < 0 || depth > maxDepth) return;
@@ -822,15 +823,20 @@ export function buildPageHelperBootstrap(): string {
           // A main landmark can mix plain divs with posts and paragraphs already processed.
           if (unstructuredOnly && depth && (node.matches(allSel) || (scope === 'viewport' && !inViewport(node)))) return;
           var separate = /^(?:P|DIV|BR|LI|BLOCKQUOTE|PRE|TD|H[1-6])$/.test(node.tagName);
-          if (separate && result) result += ' ';
+          if (separate && result && !result.endsWith(' ')) result += ' ';
           var children = node.childNodes;
           for (var i = 0; children && i < children.length && result.length < limit && visitsLeft > 0; i++) {
             visit(children[i], depth + 1);
           }
-          if (separate && result) result += ' ';
+          if (separate && result && !result.endsWith(' ')) result += ' ';
         }
         visit(el, 0);
-        return result.replace(/\\s+/g, ' ').trim().slice(0, limit);
+        var text = result.trim().slice(0, limit).replace(/[\\uD800-\\uDBFF]$/, '');
+        // Keep the independent limit for opaque, unbroken runs, not an entire multi-paragraph post.
+        if (text.length <= maxUnbroken) return text;
+        return text.replace(/[^\\s.!?。！？]+/g, function(run) {
+          return run.length <= maxUnbroken ? run : run.slice(0, maxUnbroken).replace(/[\\uD800-\\uDBFF]$/, '');
+        });
       }
       // Posts get first choice, prose comes next. Use main only as a fallback for unstructured pages.
       for (var pass = 0; pass < 3 && budget > 2 && visitsLeft > 0; pass++) {
@@ -843,13 +849,14 @@ export function buildPageHelperBootstrap(): string {
           if (body !== el && !readable(body)) continue;
           var by = kind === 0 && el.querySelector('[data-testid="User-Name"],[rel="author"],[itemprop="author"]');
           var author = by && readable(by) ? textOf(by, 80) : '';
-          var text = textOf(body, maxBlock, by, kind === 2);
+          // The snapshot already reserves room for controls. Let long posts use the remaining prose budget.
+          var prefix = '- ' + (author ? author + ' · ' : '');
+          var text = textOf(body, budget - prefix.length - 1, by, kind === 2);
           if (!text) continue;
           covered.add(el);
-          var line = '- ' + (author ? author + ' · ' : '') + text;
+          var line = prefix + text;
           if (seen.has(line)) continue;
           seen.add(line);
-          line = line.slice(0, budget - 1).replace(/[\\uD800-\\uDBFF]$/, '');
           output.push(line);
           budget -= line.length + 1;
         }
@@ -1205,9 +1212,40 @@ export function buildPageHelperBootstrap(): string {
       return Object.assign({ ok: true, value: el.value, url: location.href, title: document.title || '' }, geo);
     }
 
+    // Page writes serialize wheels. Keep the original scroll chain while the list recycles rows.
+    function beginScroll(x, y) {
+      var chain = [];
+      var el = document.elementFromPoint && document.elementFromPoint(x, y);
+      while (el) {
+        if (el !== document.scrollingElement && (el.scrollHeight > el.clientHeight || el.scrollWidth > el.clientWidth)) {
+          chain.push({ el: el, y: el.scrollTop, x: el.scrollLeft });
+        }
+        el = el.parentElement || (el.getRootNode && el.getRootNode().host);
+      }
+      st.scroll = { chain: chain, x: window.scrollX || 0, y: window.scrollY || 0 };
+      return st.scroll.y;
+    }
+
+    function finishScroll() {
+      var start = st.scroll;
+      st.scroll = null;
+      if (!start) return null;
+      for (var item of start.chain) {
+        if (!item.el.isConnected) continue;
+        var y = item.el.scrollTop;
+        if (y !== item.y || item.el.scrollLeft !== item.x) {
+          return { beforeY: item.y, afterY: y, moved: true };
+        }
+      }
+      var after = window.scrollY || 0;
+      return { beforeY: start.y, afterY: after, moved: after !== start.y || (window.scrollX || 0) !== start.x };
+    }
+
     window.__hpCdpHelper = {
       __v: 6,
-      __rev: 7,
+      __rev: 8,
+      beginScroll: beginScroll,
+      finishScroll: finishScroll,
       readable: true,
       snapshot: snapshot,
       describeTarget: describeTarget,
@@ -2260,6 +2298,7 @@ export class AiBrowserEngine {
   }
 
   private emitSpaceChanged(sp: ManagedSpace): void {
+    if (this.spaces.get(sp.id) !== sp) return;
     const activePg = sp.pages.find((p) => p.label === sp.activePage) ?? sp.pages[0];
     const sess = activePg ? sp.pool.get(activePg.portalKey) ?? null : null;
     this.hooks.onSpaceChanged?.(this.summarizeSpace(sp, false), sess, sp.ownerAgentId ?? sp.agentKey);
@@ -2478,6 +2517,12 @@ export class AiBrowserEngine {
       openedTargetId = opened.targetId;
       openedUrl = opened.url || url;
       openedTitle = opened.title || openedUrl;
+    }
+    // A portal can be destroyed while navigation is still awaiting its first response.
+    // Only release the target we just opened, never a replacement using the same key.
+    if (this.spaces.get(sp.id) !== sp) {
+      if (sess && sess.targetId === openedTargetId && sp.pool.get(portalKey) === sess) sp.pool.close(portalKey);
+      throw makeEngineError("not_found", `浏览器空间 ${sp.id} 已关闭`);
     }
     if (!sess) throw new Error("创建浏览器会话失败");
     if (sp.authBlackout && typeof sess.setAuthBlackout === "function") {
@@ -4226,16 +4271,21 @@ export class AiBrowserEngine {
         // An explicit deltaY of 0 is a horizontal wheel, not "use the default".
         const dyRaw = Number(params.deltaY);
         const dy = params.deltaY === undefined || !Number.isFinite(dyRaw) ? 480 : dx === 0 && dyRaw === 0 ? 480 : dyRaw;
-        const beforeY = await curSess.evalJson<number>("window.scrollY || document.documentElement.scrollTop || 0").catch(() => 0);
         // Wheel where the pointer is (mouse.wheel after mouse.move), else the viewport centre.
         const cx = Number.isFinite(params.x) ? Math.round(params.x as number) : Math.round(curSess.viewportW / 2);
         const cy = Number.isFinite(params.y) ? Math.round(params.y as number) : Math.round(curSess.viewportH / 2);
+        const beforeY = await curSess.evalJson<number>(`(${buildPageHelperBootstrap()}).beginScroll(${cx},${cy})`).catch(() => 0);
         recordCursor(cx, cy, curSess.viewportW, curSess.viewportH, params.label || (dy >= 0 ? "向下滚动页面" : "向上滚动页面"));
-        await curSess.wheelAt(cx, cy, dx, dy);
-        await delay(180);
-        const afterY = await curSess.evalJson<number>("window.scrollY || document.documentElement.scrollTop || 0").catch(() => beforeY);
+        let value: { beforeY: number; afterY: number; moved: boolean };
+        try {
+          await curSess.wheelAt(cx, cy, dx, dy);
+          await delay(SCROLL_SETTLE_MS);
+        } finally {
+          value = await curSess.evalJson<typeof value>("window.__hpCdpHelper?.finishScroll()").catch(() => null)
+            ?? { beforeY, afterY: beforeY, moved: false };
+        }
         void curSess.captureOnce(true).catch(() => {});
-        const motion = { cursor: sp.cursor, value: { beforeY, afterY, moved: Math.abs(afterY - beforeY) > 1 } };
+        const motion = { cursor: sp.cursor, value: { beforeY: value.beforeY, afterY: value.afterY, moved: value.moved } };
         if (params.snapshotAfter === true) {
           try {
             return { ...await readSnapshot(), ...motion };
