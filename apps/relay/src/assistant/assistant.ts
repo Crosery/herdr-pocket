@@ -35,6 +35,7 @@ import {
   type AssistantMemoryAuthority,
   type AssistantMemoryEdgeRelation,
   type AssistantMemoryNode,
+  type AssistantMemorySearchHit,
   type AssistantMemorySource,
   type AssistantMemorySourceKind,
   type AssistantMemoryTemporalKind,
@@ -300,9 +301,48 @@ const MAX_USER_MEMORY_TEXT_CHARS = 240;
 const MAX_USER_MEMORY_CATEGORY_CHARS = 24;
 const MAX_USER_MEMORY_SUMMARY_CHARS = 80;
 const MAX_AUTO_MEMORY_SUMMARY_CHARS = 64;
-/** Prompt context budgets for query-driven associative memory injection. */
+/** Prompt context budgets & relevance thresholds for associative memory injection. */
 const PROMPT_CORE_MEMORY_BUDGET = 8;
 const PROMPT_RECALLED_MEMORY_BUDGET = 8;
+const PROMPT_RECALL_MIN_LEXICAL_SCORE = 0.25;
+const PROMPT_RECALL_MIN_GRAPH_SCORE = 0.28;
+const SINGLE_CJK_CHAR_RE = /^[\u3400-\u4dbf\u4e00-\u9fff]$/;
+const MEMORY_TOOL_NAMES = new Set([
+  "recall_memories",
+  "remember_about_user",
+  "update_memory",
+  "forget_about_user",
+  "link_memories",
+  "list_memories",
+]);
+const UTILIZATION_MIN_ASCII_LEN = 3;
+const UTILIZATION_MAX_TERMS = 16;
+
+function extractUtilizationTerms(text: string): string[] {
+  const out: string[] = [];
+  const seen = new Set<string>();
+  const lower = text.toLowerCase();
+  for (const m of lower.matchAll(/[a-z0-9][a-z0-9._-]{2,24}/g)) {
+    const tok = m[0]!;
+    if (tok.length < UTILIZATION_MIN_ASCII_LEN || seen.has(tok)) continue;
+    seen.add(tok);
+    out.push(tok);
+    if (out.length >= UTILIZATION_MAX_TERMS) return out;
+  }
+  const cjkRuns = text.match(/[\u4e00-\u9fff]{2,}/g) ?? [];
+  for (const run of cjkRuns) {
+    const chars = [...run];
+    for (let i = 0; i < chars.length - 1; i += 1) {
+      const bg = chars[i]! + chars[i + 1]!;
+      if (/[的了是在我有和就不人都一个上也很到说要去你会着没看好自这那吗呢吧啊哦]/.test(bg)) continue;
+      if (seen.has(bg)) continue;
+      seen.add(bg);
+      out.push(bg);
+      if (out.length >= UTILIZATION_MAX_TERMS) return out;
+    }
+  }
+  return out;
+}
 const RECALL_TOOL_DEFAULT_LIMIT = 8;
 const LIST_MEMORY_DISPLAY_LIMIT = 40;
 /** Max characters for a calendar task notice lead line before spilling details below. */
@@ -923,6 +963,94 @@ export class Assistant {
     return removed;
   }
 
+  /**
+   * Precision gate for automatic prompt memory recall:
+   * - Drops zero-lexical fallback dumps (e.g. greeting/stopword-only turns like "你好").
+   * - Drops single-character CJK unigram coincidence hits (e.g. "忙飞镖了" matching "飞书" via "飞")
+   *   when the query itself has >= 2 non-stopword characters.
+   * - Keeps multi-hop associative leaps only when anchored on a surviving direct lexical hit.
+   * - Excludes archived `historical` nodes from automatic injection.
+   */
+  private filterRelevantPromptHits(
+    query: string,
+    hits: readonly AssistantMemorySearchHit[],
+  ): AssistantMemorySearchHit[] {
+    if (hits.length === 0) return [];
+    const stripped = query
+      .replace(/[\s\p{P}\p{S}]+/gu, "")
+      .replace(/[的了是在我有和就不人都一个上也很到说要去你会着没看好自这那吗呢吧啊哦嘛呀啦呗哈嗯把被让给从对与及或而但且]/g, "");
+    const queryHasMultiCharContent = [...stripped].length >= 2;
+
+    const survivingDirectIds = new Set<string>();
+    const keptDirect: AssistantMemorySearchHit[] = [];
+    for (const hit of hits) {
+      if (hit.hop !== 0) continue;
+      if (hit.node.validity === "historical") continue;
+      if (hit.lexicalScore < PROMPT_RECALL_MIN_LEXICAL_SCORE) continue;
+      if (
+        queryHasMultiCharContent &&
+        hit.matchedTerms.length === 1 &&
+        SINGLE_CJK_CHAR_RE.test(hit.matchedTerms[0]!)
+      ) {
+        continue;
+      }
+      survivingDirectIds.add(hit.node.id);
+      keptDirect.push(hit);
+    }
+
+    if (survivingDirectIds.size === 0) return [];
+
+    const keptLeaps: AssistantMemorySearchHit[] = [];
+    for (const hit of hits) {
+      if (hit.hop === 0) continue;
+      if (hit.node.validity === "historical") continue;
+      if (hit.graphScore < PROMPT_RECALL_MIN_GRAPH_SCORE) continue;
+      const anchor = hit.viaNodeIds[0];
+      if (!anchor || !survivingDirectIds.has(anchor)) continue;
+      keptLeaps.push(hit);
+    }
+    return [...keptDirect, ...keptLeaps];
+  }
+
+  private lastTurnMemoryContext: {
+    occasion?: string;
+    totalNodes: number;
+    coreCount: number;
+    recalledCount: number;
+    injectedNodes: Array<{ id: string; fact: string; category?: string }>;
+  } | null = null;
+
+  private recordTurnMemoryUtilization(replyText: string, tools: readonly string[]): void {
+    const ctx = this.lastTurnMemoryContext;
+    this.lastTurnMemoryContext = null;
+    if (!ctx) return;
+    const replyLower = replyText.toLowerCase();
+    let matchedInReplyCount = 0;
+    for (const node of ctx.injectedNodes) {
+      const tokens = extractUtilizationTerms(`${node.category ?? ""} ${node.fact}`);
+      if (tokens.some((tok) => replyLower.includes(tok))) {
+        matchedInReplyCount += 1;
+      }
+    }
+    const memoryToolCalls = tools.filter((t) => MEMORY_TOOL_NAMES.has(t)).length;
+    const injectedCount = ctx.injectedNodes.length;
+    this.event({
+      kind: "assistant.memory.utilization",
+      level: "info",
+      msg: "memory turn utilization",
+      data: {
+        occasion: ctx.occasion,
+        totalNodes: ctx.totalNodes,
+        injectedCount,
+        coreCount: ctx.coreCount,
+        recalledCount: ctx.recalledCount,
+        matchedInReplyCount,
+        memoryToolCalls,
+        utilizationRatePct: injectedCount > 0 ? Number(((matchedInReplyCount * 100) / injectedCount).toFixed(1)) : 0,
+      },
+    });
+  }
+
   private userMemoryPromptBlock(currentQuery: string, recordRecall: boolean, occasion?: string): string {
     const now = this.now();
     const listed = this.memoryMesh.list({ nowMs: now });
@@ -966,21 +1094,28 @@ export class Assistant {
       this.coreMemoryPromptCache = frozenCore;
     }
 
-    // 2. Query-driven Rust associative recall (includes 1-hop/2-hop leaps & evolution trails).
+    // 2. Query-driven Rust associative recall with precision relevance gate (no stopword/unigram noise dumps).
     const query = currentQuery.trim();
-    const recalled = query && listed.nodes.length
+    const rawRecalled = query && listed.nodes.length
       ? this.memoryMesh.search(query, {
           limit: PROMPT_RECALLED_MEMORY_BUDGET,
           nowMs: now,
           includeDormant: false,
           includeDisputed: true,
-          recordRecall,
-          coreExposureIds: frozenCore.ids,
+          recordRecall: false,
         }).hits
       : [];
+    const recalled = this.filterRelevantPromptHits(query, rawRecalled);
 
     const extraRecalled = recalled.filter((h) => !frozenCore.ids.has(h.node.id));
     const coreIds = [...frozenCore.ids];
+    if (recordRecall && recalled.length > 0) {
+      this.memoryMesh.recordFilteredRecall(
+        recalled.map((h) => h.node.id),
+        now,
+        frozenCore.ids,
+      );
+    }
     if (recordRecall && frozenCore.lines.length) this.memoryMesh.recordCoreExposure(coreIds, now);
     this.event({
       kind: "assistant.memory",
@@ -997,6 +1132,22 @@ export class Assistant {
         recordRecall,
       },
     });
+    const coreNodesById = new Map(listed.nodes.map((n) => [n.id, n]));
+    const injectedNodes: Array<{ id: string; fact: string; category?: string }> = [];
+    for (const id of coreIds) {
+      const n = coreNodesById.get(id);
+      if (n) injectedNodes.push({ id: n.id, fact: n.fact, category: n.category });
+    }
+    for (const h of extraRecalled) {
+      injectedNodes.push({ id: h.node.id, fact: h.node.fact, category: h.node.category });
+    }
+    this.lastTurnMemoryContext = {
+      occasion,
+      totalNodes: listed.nodes.length,
+      coreCount: frozenCore.ids.size,
+      recalledCount: extraRecalled.length,
+      injectedNodes,
+    };
     if (listed.nodes.length === 0) {
       this.coreMemoryPromptCache = undefined;
       return "\n\n# 关于你我记着的事\n目前还没记下你的个人偏好或日常习惯；聊到合适的空档时，可以像熟悉你的朋友那样自然了解一下，再用 remember_about_user 记下来。";
@@ -1014,7 +1165,18 @@ export class Assistant {
       }
     }
     if (!frozenCore.lines.length && !extraRecalled.length) {
-      blocks.push(...listed.nodes.slice(0, PROMPT_CORE_MEMORY_BUDGET).map((n) => formatNodeLine(n)));
+      const durableFallback = listed.nodes
+        .filter(
+          (n) =>
+            n.validity !== "historical" &&
+            (n.authority !== "inferred" ||
+              !n.sources?.some((s) => s.kind === "agent_turn")),
+        )
+        .slice(0, PROMPT_CORE_MEMORY_BUDGET);
+      if (durableFallback.length === 0) {
+        return "";
+      }
+      blocks.push(...durableFallback.map((n) => formatNodeLine(n)));
     }
     blocks.push(
       "使用边界：当前你明确说的话优先于旧记忆和旧推断；旧记忆只说明过去，不拿来强行反驳或硬念清单，聊天里也不要报出记忆 ID 或内部字段。",
@@ -1235,6 +1397,96 @@ export class Assistant {
     return item;
   }
 
+  /**
+   * Bidirectional IM channel turn (e.g. Feishu / Lark): appends the user message to the shared
+   * thread so desktop & mobile stay in sync, serializes on `this.chain`, and resolves with the
+   * final displayable reply text to send back to the originating IM chat.
+   */
+  async askFromChannel(req: {
+    channel: string;
+    senderLabel?: string;
+    text: string;
+    connectorId?: string;
+  }): Promise<string> {
+    if (this.closed) return "";
+    const clean = req.text.trim().slice(0, 4000);
+    if (!clean) return "";
+    this.preemptBackgroundWakes();
+    const label = req.channel.trim() || "社交账号";
+    this.put({
+      id: newId("u"),
+      ts: this.now(),
+      role: "user",
+      text: `[${label}] ${clean}`,
+      via: "text",
+    });
+    const runTurn = async (): Promise<string> => {
+      if (this.closed) return "";
+      const draftId = newId("a");
+      const acpReady = this.executionMode === "acp" && Boolean(this.acpConfig?.harness);
+      if (!this.llm && !acpReady) {
+        const errReply = "我还没接上模型或本地助手，现在回不了话。请先在桌面端或手机端的助理设置里配好模型。";
+        this.put({ id: draftId, ts: this.now(), role: "assistant", text: errReply, error: true, via: "text" });
+        return errReply;
+      }
+      this.setBusy(true, `${label}消息`);
+      const t0 = Date.now();
+      const who = req.senderLabel ? `${label}:${req.senderLabel}` : label;
+      try {
+        const run = await this.run(this.messagesFromThread(), {
+          occasion: "text",
+          reportBusy: true,
+          sourceContext: {
+            kind: "chat",
+            excerpt: clip(oneLine(clean), WAKE_SOURCE_EXCERPT_MAX_CHARS) || undefined,
+            at: this.now(),
+          },
+          onDraft: (draftText, steps) =>
+            this.put({ id: draftId, ts: this.now(), role: "assistant", text: draftText, steps, via: "text" }),
+        });
+        const said = filterTalk(run.text);
+        if (!said) throw new Error("model returned no displayable answer");
+        this.put({ id: draftId, ts: this.now(), role: "assistant", text: said, steps: run.steps, via: "text" });
+        this.recordTurnMemoryUtilization(said, run.tools);
+        this.event({
+          kind: "assistant.turn",
+          msg: `channel(${who}) ${Date.now() - t0}ms: "${clip(oneLine(clean), 120)}" -> "${clip(oneLine(said), 120)}"`,
+          data: {
+            occasion: "text",
+            from: who,
+            ms: Date.now() - t0,
+            tools: run.tools.join(",") || undefined,
+            guard: run.guard.join(",") || undefined,
+          },
+        });
+        this.sideHook?.({
+          sourceKind: "user_chat",
+          speaker: "owner",
+          userText: clean,
+          reply: said,
+          dedupKey: `channel:${draftId}`,
+          toolNames: run.tools,
+        });
+        return said;
+      } catch (e) {
+        this.event({
+          kind: "assistant.turn",
+          level: "error",
+          msg: `channel(${who}) failed after ${Date.now() - t0}ms: ${(e as Error).message.slice(0, 200)}`,
+          data: { asked: clip(oneLine(clean), 200) },
+        });
+        const failReply = "你的消息收到了，但这次模型没能给出答复。";
+        this.put({ id: draftId, ts: this.now(), role: "assistant", text: failReply, error: true, via: "text" });
+        return failReply;
+      } finally {
+        this.setBusy(false);
+      }
+    };
+    const next = this.chain.catch(() => undefined).then(runTurn);
+    this.chain = next.then(() => undefined, () => undefined);
+    return next;
+  }
+
   /** Transcript lines from a voice call join the same thread. */
   voiceLine(role: "user" | "assistant", text: string, key?: string, ts?: number): void {
     const clean = text.trim();
@@ -1320,6 +1572,7 @@ export class Assistant {
       const said = filterTalk(run.text);
       if (!said) throw new Error("model returned no displayable answer");
       this.put({ id: draftId, ts: this.now(), role: "assistant", text: said, steps: run.steps, via: "text" });
+      this.recordTurnMemoryUtilization(said, run.tools);
       this.event({
         kind: "assistant.turn",
         msg: `text from ${who} ${Date.now() - t0}ms: "${clip(oneLine(asked), 120)}" -> "${clip(oneLine(said), 120)}"`,
@@ -3639,26 +3892,10 @@ export class Assistant {
       at: now,
     });
 
-    const entries: ParsedWakeMemory[] = looked.memories.length
-      ? looked.memories
-      : looked.verdict === "ok" || looked.verdict === "decide" || looked.verdict === "failed" || looked.verdict === "progress"
-        ? [
-            {
-              fact: clip(
-                oneLine(
-                  `${space ? `「${space}」` : ""}${titleOf(a)}：${looked.say}${looked.details ? `（${oneLine(looked.details)}）` : ""}`,
-                ),
-                WAKE_AUTO_MEMORY_FACT_MAX_CHARS,
-              ),
-              summary: clip(`${space ? `${space} · ` : ""}${looked.say}`, MAX_AUTO_MEMORY_SUMMARY_CHARS),
-              category: space || "进展",
-              temporalKind: "episodic",
-              topicKey: `agent:${a.key}:latest`,
-              taskId: defaultTask?.id,
-              tags: [space, HARNESS_NAMES[a.harness] ?? a.harness].filter((x): x is string => Boolean(x)),
-            },
-          ]
-        : [];
+    // Only persist structured memories explicitly extracted by the wake model (`---memory`).
+    // Never dump raw routine wake cards into long-term memory as 14-day episodic entries.
+    const entries: ParsedWakeMemory[] = looked.memories;
+    if (entries.length === 0) return;
 
     for (const item of entries) {
       const cleanFact = noEmoji(item.fact).trim();
@@ -3675,7 +3912,7 @@ export class Assistant {
         this.rememberUserFact(cleanFact, item.category || space || "进展", {
           summary: item.summary,
           tags: item.tags?.length ? item.tags : [space, HARNESS_NAMES[a.harness] ?? a.harness].filter((x): x is string => Boolean(x)),
-          temporalKind: item.temporalKind ?? "episodic",
+          temporalKind: item.temporalKind ?? "current_state",
           authority: "inferred",
           sourceQuote: askedExcerpt || looked.say,
           topicKey,

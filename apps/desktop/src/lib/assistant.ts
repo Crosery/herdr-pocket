@@ -1424,6 +1424,7 @@ export interface AssistantConnectorTestResult {
 }
 
 export async function testAssistantConnector(connector: {
+  id?: string;
   kind: string;
   label?: string;
   endpoint?: string;
@@ -1450,6 +1451,49 @@ export async function testAssistantConnector(connector: {
     }
     return { ok: false, message: assistantActionError(err, "连接测试失败"), testedAt: Date.now() };
   }
+}
+
+export async function connectFeishuManual(input: {
+  appId: string;
+  appSecret: string;
+  region: "feishu" | "lark";
+  label?: string;
+  connectorId?: string;
+}): Promise<{ config: AssistantConfigView; connector: AssistantConnectorConfig }> {
+  const server = settingsStore.get().server;
+  if (server && isMockServer(server)) {
+    const cur = assistantConfigStore.get().config;
+    const id = input.connectorId || `conn_feishu_${Math.random().toString(36).slice(2, 10)}`;
+    const nextConn: AssistantConnectorConfig = {
+      id,
+      kind: "feishu",
+      role: "im",
+      label: input.label?.trim() || (input.region === "lark" ? "Lark" : "飞书"),
+      enabled: true,
+      region: input.region,
+      endpoint: `feishu://${input.region}/${input.appId.trim()}`,
+      accountHint: input.appId.trim(),
+      ownerPaired: false,
+      pairingCode: "HP-DEMO42",
+      liveState: "needs_pairing",
+      note: "飞书长连接机器人 · 双向收发（演示模式）",
+    };
+    const prevList = cur?.connectors ?? [];
+    const nextList = prevList.some((c) => c.id === id)
+      ? prevList.map((c) => (c.id === id ? nextConn : c))
+      : [...prevList, nextConn];
+    const nextCfg: AssistantConfigView = cur
+      ? { ...cur, rev: cur.rev + 1, connectors: nextList }
+      : ({ rev: 1, name: "小羊", providers: [], models: [], voice: { enabled: false, source: "none" }, connectors: nextList, edited: true, warnings: [] } as unknown as AssistantConfigView);
+    assistantConfigStore.set((s) => ({ ...s, config: nextCfg }));
+    return { config: nextCfg, connector: nextConn };
+  }
+  const res = await assistantApi<{ config: AssistantConfigView; connector: AssistantConnectorConfig }>(
+    "/v1/assistant/social/feishu/connect",
+    { body: input, timeoutMs: 20_000 },
+  );
+  assistantConfigStore.set((s) => ({ ...s, config: res.config, loaded: true, error: null }));
+  return res;
 }
 
 export async function testAssistantModel(body: Record<string, unknown>): Promise<ModelTestResult> {
@@ -1828,6 +1872,43 @@ export async function updateAssistantMemory(
     };
   });
   syncMemorySummaryFromStats(res.stats);
+  return res;
+}
+
+export async function pruneStaleAssistantMemories(
+  maxAgeHours = 24,
+): Promise<{ archived: number; stats: AssistantMemoryMeshStats }> {
+  const server = settingsStore.get().server;
+  if (!server) throw new Error("还没连上服务器");
+  if (isMockServer(server)) {
+    const cur = assistantMemoryStore.get();
+    return {
+      archived: 0,
+      stats: cur.stats ?? {
+        totalNodes: cur.nodes.length,
+        totalEdges: cur.edges.length,
+        byTier: { hot: 0, warm: 0, cold: 0, dormant: 0 },
+        byValidity: { current: cur.nodes.length, needs_review: 0, disputed: 0, historical: 0 },
+        pinnedCount: 0,
+        revision: cur.activeRevision,
+        engine: "ts-fallback",
+        indexBuildMs: 0,
+        lastQueryMs: 0,
+      },
+    };
+  }
+  const res = await assistantApi<{ archived: number; stats: AssistantMemoryMeshStats }>(
+    "/v1/assistant/memories/prune-stale",
+    { body: { maxAgeHours }, timeoutMs: 15_000 },
+  );
+  if (res.archived > 0) {
+    await loadAssistantMemories();
+  } else {
+    assistantMemoryStore.set((prev) => ({
+      ...prev,
+      stats: res.stats ?? prev.stats,
+    }));
+  }
   return res;
 }
 

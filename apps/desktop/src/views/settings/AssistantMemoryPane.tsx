@@ -50,6 +50,7 @@ import {
   deleteAssistantMemory,
   deleteAssistantMemoryEdge,
   loadAssistantMemories,
+  pruneStaleAssistantMemories,
   searchAssistantMemories,
   updateAssistantMemory,
 } from "../../lib/assistant";
@@ -185,6 +186,53 @@ export function AssistantMemoryPane({
   const [edgeRelation, setEdgeRelation] = useState<AssistantMemoryEdgeRelation>("related");
   const [edgeReason, setEdgeReason] = useState<string>("");
   const [savingEdge, setSavingEdge] = useState(false);
+  const [pruningStale, setPruningStale] = useState(false);
+
+  const utilizationStats = useMemo(() => {
+    const s = state.stats;
+    const total = s?.totalNodes ?? state.nodes.length;
+    const recalled = s?.recalledNodes ?? state.nodes.filter((n) => (n.recallCount ?? 0) > 0).length;
+    const durable =
+      s?.durableNodes ??
+      state.nodes.filter(
+        (n) =>
+          n.validity !== "historical" &&
+          (n.pinned ||
+            n.authority === "owner" ||
+            n.temporalKind === "stable_preference" ||
+            n.temporalKind === "commitment" ||
+            n.temporalKind === "understanding"),
+      ).length;
+    const transient =
+      s?.transientNodes ??
+      state.nodes.filter(
+        (n) =>
+          n.validity !== "historical" &&
+          !n.pinned &&
+          n.authority === "inferred" &&
+          (n.temporalKind === "episodic" || n.temporalKind === "current_state") &&
+          Boolean(n.sources?.some((src) => src.kind === "agent_turn")),
+      ).length;
+    const ratePct = s?.recalledRatePct ?? (total > 0 ? Number(((recalled * 100) / total).toFixed(1)) : 0);
+    return { total, recalled, durable, transient, ratePct };
+  }, [state.stats, state.nodes]);
+
+  const handlePruneStale = async () => {
+    if (pruningStale) return;
+    setPruningStale(true);
+    try {
+      const res = await pruneStaleAssistantMemories(24);
+      toast(
+        res.archived > 0
+          ? `已归档 ${res.archived} 条超过 24 小时的临时动态`
+          : "暂无超过 24 小时的过期临时动态",
+      );
+    } catch (err) {
+      toast(assistantActionError(err, "归档过期临时动态失败"), true);
+    } finally {
+      setPruningStale(false);
+    }
+  };
 
   const searchTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 
@@ -575,6 +623,29 @@ export function AssistantMemoryPane({
           {drawerMode ? `${totalNodes} 条记忆` : `${totalNodes} 条记忆 · ${totalEdges} 关联`}
         </span>
       </div>
+
+      {utilizationStats.total > 0 ? (
+        <div className="amm-util-bar" data-testid="memory-utilization-bar">
+          <div className="amm-util-metrics">
+            <span>长期沉淀 <strong>{utilizationStats.durable}</strong></span>
+            <span className="amm-util-sep" aria-hidden="true">·</span>
+            <span>临时动态 <strong>{utilizationStats.transient}</strong></span>
+            <span className="amm-util-sep" aria-hidden="true">·</span>
+            <span>曾被召回 <strong>{utilizationStats.ratePct}%</strong>（{utilizationStats.recalled}/{utilizationStats.total}）</span>
+          </div>
+          {utilizationStats.transient > 0 ? (
+            <PocketButton
+              size="sm"
+              variant="ghost"
+              data-testid="memory-prune-stale-btn"
+              disabled={pruningStale}
+              onClick={() => void handlePruneStale()}
+            >
+              <span>{pruningStale ? "归档中…" : "归档过期动态"}</span>
+            </PocketButton>
+          ) : null}
+        </div>
+      ) : null}
 
       {state.error ? (
         <div className="amm-error-banner" role="alert">

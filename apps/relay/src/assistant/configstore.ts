@@ -230,6 +230,9 @@ function sanitizeConnectors(raw: unknown): AssistantConnectorConfig[] {
       typeof obj.pollIntervalMin === "number" && Number.isFinite(obj.pollIntervalMin)
         ? Math.max(5, Math.min(1440, Math.round(obj.pollIntervalMin)))
         : undefined;
+    const region = obj.region === "feishu" || obj.region === "lark" ? obj.region : undefined;
+    const botName = text(obj.botName, 64);
+    const ownerPaired = typeof obj.ownerPaired === "boolean" ? obj.ownerPaired : undefined;
     out.push({
       id,
       kind,
@@ -243,6 +246,9 @@ function sanitizeConnectors(raw: unknown): AssistantConnectorConfig[] {
       ...(endpoint ? { endpoint } : {}),
       ...(pollIntervalMin !== undefined ? { pollIntervalMin } : {}),
       ...(note ? { note } : {}),
+      ...(region ? { region } : {}),
+      ...(botName ? { botName } : {}),
+      ...(ownerPaired !== undefined ? { ownerPaired } : {}),
     });
   }
   return out;
@@ -253,6 +259,23 @@ type SavedPrompts = Partial<Record<PromptId, { sealed: Sealed; updatedAt: number
 const CONFIG_KEY = "assistant.config";
 const PROMPTS_KEY = "assistant.prompts";
 const WEB_SEARCH_KEY = "assistant.webSearch";
+const CONNECTOR_SECRETS_KEY = "assistant.connectorSecrets";
+
+export interface FeishuConnectorSecret {
+  kind: "feishu";
+  region: "feishu" | "lark";
+  appId: string;
+  appSecret: string;
+  ownerOpenId?: string;
+  botOpenId?: string;
+  botName?: string;
+  allowedOpenIds?: string[];
+  updatedAt?: number;
+}
+
+export type ConnectorSecretRecord = FeishuConnectorSecret;
+
+type SavedConnectorSecrets = Record<string, { sealed: Sealed; updatedAt: number; updatedBy: string }>;
 
 interface SavedWebSearch {
   order?: WebSearchProviderId[];
@@ -636,6 +659,9 @@ export class ConfigStore {
     next.updatedAt = now;
     next.updatedBy = by;
     this.store.putSetting(CONFIG_KEY, next);
+    if (change.connectors !== undefined) {
+      this.pruneConnectorSecrets(new Set((next.connectors ?? []).map((c) => c.id)));
+    }
     return said.join("; ") || "nothing changed";
   }
 
@@ -886,5 +912,82 @@ export class ConfigStore {
     }
     this.store.putSetting(WEB_SEARCH_KEY, next);
     return this.webSearch().view;
+  }
+
+  // ---------------------------------------------------------------------------
+  // Sealed IM Connector Credentials (app secrets never leave the relay)
+  // ---------------------------------------------------------------------------
+
+  getConnectorSecret(connectorId: string): ConnectorSecretRecord | null {
+    const id = text(connectorId, 48);
+    if (!id) return null;
+    const saved = this.store.getSetting<SavedConnectorSecrets>(CONNECTOR_SECRETS_KEY) ?? {};
+    const entry = saved[id];
+    if (!entry?.sealed) return null;
+    const opened = this.sealer.open(entry.sealed);
+    if (!opened) return null;
+    try {
+      const parsed = JSON.parse(opened) as ConnectorSecretRecord;
+      if (parsed && parsed.kind === "feishu" && typeof parsed.appId === "string" && typeof parsed.appSecret === "string") {
+        return parsed;
+      }
+    } catch {
+      return null;
+    }
+    return null;
+  }
+
+  listConnectorSecrets(): Record<string, ConnectorSecretRecord> {
+    const saved = this.store.getSetting<SavedConnectorSecrets>(CONNECTOR_SECRETS_KEY) ?? {};
+    const out: Record<string, ConnectorSecretRecord> = {};
+    for (const [id, entry] of Object.entries(saved)) {
+      if (!entry?.sealed) continue;
+      const opened = this.sealer.open(entry.sealed);
+      if (!opened) continue;
+      try {
+        const parsed = JSON.parse(opened) as ConnectorSecretRecord;
+        if (parsed && parsed.kind === "feishu" && typeof parsed.appId === "string" && typeof parsed.appSecret === "string") {
+          out[id] = parsed;
+        }
+      } catch {
+        // Ignore unreadable legacy entry.
+      }
+    }
+    return out;
+  }
+
+  setConnectorSecret(connectorId: string, secret: ConnectorSecretRecord, by: string): void {
+    const id = text(connectorId, 48);
+    if (!id) throw new ConfigError(400, "bad_request", "无效的社交账号 ID");
+    const saved = { ...(this.store.getSetting<SavedConnectorSecrets>(CONNECTOR_SECRETS_KEY) ?? {}) };
+    const now = Date.now();
+    saved[id] = {
+      sealed: this.sealer.seal(JSON.stringify({ ...secret, updatedAt: now })),
+      updatedAt: now,
+      updatedBy: by,
+    };
+    this.store.putSetting(CONNECTOR_SECRETS_KEY, saved);
+  }
+
+  deleteConnectorSecret(connectorId: string): void {
+    const id = text(connectorId, 48);
+    if (!id) return;
+    const saved = this.store.getSetting<SavedConnectorSecrets>(CONNECTOR_SECRETS_KEY);
+    if (!saved || !(id in saved)) return;
+    const next = { ...saved };
+    delete next[id];
+    this.store.putSetting(CONNECTOR_SECRETS_KEY, next);
+  }
+
+  private pruneConnectorSecrets(keepIds: ReadonlySet<string>): void {
+    const saved = this.store.getSetting<SavedConnectorSecrets>(CONNECTOR_SECRETS_KEY);
+    if (!saved) return;
+    let changed = false;
+    const next: SavedConnectorSecrets = {};
+    for (const [id, entry] of Object.entries(saved)) {
+      if (keepIds.has(id)) next[id] = entry;
+      else changed = true;
+    }
+    if (changed) this.store.putSetting(CONNECTOR_SECRETS_KEY, next);
   }
 }

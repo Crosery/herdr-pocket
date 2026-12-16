@@ -102,6 +102,7 @@ const MAX_FALSIFIED_BY_CHARS = 200;
 const MAX_AUTO_LINK_SHARED_TERMS_IN_REASON = 4;
 const STRUCTURAL_LINK_TASK_WEIGHT = 0.78;
 const STRUCTURAL_LINK_CONTEXT_WEIGHT = 0.56;
+const STALE_TRANSIENT_MEMORY_AGE_MS = 24 * 60 * 60 * 1000;
 const MEMORY_ID_RE = /^[a-zA-Z0-9][a-zA-Z0-9_.:-]{0,95}$/;
 const CTRL_CHAR_RE = /[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]/g;
 const PROMPT_INJECTION_PATTERNS: readonly RegExp[] = [
@@ -561,13 +562,36 @@ export class MemoryMeshStore {
       historical: 0,
     };
     let pinnedCount = 0;
+    let recalledNodes = 0;
+    let durableNodes = 0;
+    let transientNodes = 0;
+    let totalRecallHits = 0;
     for (const n of projected.values()) {
       byTier[n.tier] += 1;
       byValidity[n.validity] += 1;
       if (n.pinned) pinnedCount += 1;
+      const rc = n.recallCount ?? 0;
+      totalRecallHits += rc;
+      if (rc > 0) recalledNodes += 1;
+      const isDurable =
+        n.pinned ||
+        n.authority === "owner" ||
+        n.temporalKind === "stable_preference" ||
+        n.temporalKind === "commitment" ||
+        n.temporalKind === "understanding";
+      if (isDurable && n.validity !== "historical") durableNodes += 1;
+      const isTransientAgentLog =
+        !n.pinned &&
+        n.authority === "inferred" &&
+        (n.temporalKind === "episodic" || n.temporalKind === "current_state") &&
+        Boolean(n.sources?.some((s) => s.kind === "agent_turn"));
+      if (isTransientAgentLog && n.validity !== "historical") transientNodes += 1;
     }
+    const totalNodes = projected.size;
+    const neverRecalledNodes = Math.max(0, totalNodes - recalledNodes);
+    const recalledRatePct = totalNodes > 0 ? Number(((recalledNodes * 100) / totalNodes).toFixed(1)) : 0;
     return {
-      totalNodes: projected.size,
+      totalNodes,
       totalEdges: this.edges.size,
       byTier,
       byValidity,
@@ -576,6 +600,12 @@ export class MemoryMeshStore {
       engine: this.engine.backend,
       indexBuildMs: this.engine.indexBuildMs,
       lastQueryMs: this.engine.lastQueryMs,
+      recalledNodes,
+      neverRecalledNodes,
+      durableNodes,
+      transientNodes,
+      totalRecallHits,
+      recalledRatePct,
     };
   }
 
@@ -1403,6 +1433,63 @@ export class MemoryMeshStore {
   /** Sharing the frozen prompt prefix does not imply a semantic association. */
   recordCoreExposure(ids: readonly string[], nowMs = this.now()): number {
     return this.recordRecallAndHebbianLinks(ids, nowMs, { coreOnly: true });
+  }
+
+  /** Record recall & bounded Hebbian reinforcement ONLY for relevance-filtered query hits. */
+  recordFilteredRecall(
+    ids: readonly string[],
+    nowMs = this.now(),
+    coreExposureIds?: ReadonlySet<string>,
+  ): number {
+    return this.recordRecallAndHebbianLinks(ids, nowMs, { coreExposureIds });
+  }
+
+  /**
+   * Non-destructively archive stale inferred agent-turn snapshots (`validity -> "historical"`)
+   * older than `maxAgeMs` (default 24h), never touching pinned, owner, or durable preference nodes.
+   */
+  pruneStaleTransientNodes(
+    opts: { nowMs?: number; maxAgeMs?: number } = {},
+  ): { archived: number; stats: AssistantMemoryMeshStats } {
+    const now = this.now(opts.nowMs);
+    const maxAgeMs =
+      typeof opts.maxAgeMs === "number" && Number.isFinite(opts.maxAgeMs) && opts.maxAgeMs >= 0
+        ? opts.maxAgeMs
+        : STALE_TRANSIENT_MEMORY_AGE_MS;
+    const targets: StoredMemoryNode[] = [];
+    for (const n of this.nodes.values()) {
+      if (n.pinned || n.authority !== "inferred" || n.validity !== "current") continue;
+      if (n.temporalKind !== "episodic" && n.temporalKind !== "current_state") continue;
+      if (!n.sources?.some((s) => s.kind === "agent_turn")) continue;
+      if (now - n.updatedAt < maxAgeMs) continue;
+      targets.push(n);
+    }
+    if (targets.length === 0) {
+      return { archived: 0, stats: this.stats(now) };
+    }
+    this.db.exec("BEGIN IMMEDIATE");
+    try {
+      const updateMem = this.db.prepare(
+        "INSERT OR REPLACE INTO assistant_memories (id, created_at, updated_at, payload) VALUES (?, ?, ?, ?)",
+      );
+      for (const prev of targets) {
+        const next: StoredMemoryNode = { ...prev, validity: "historical" };
+        updateMem.run(next.id, next.createdAt, next.updatedAt, this.sealJson(next));
+        this.nodes.set(next.id, next);
+      }
+      this.persistRevisionInTx();
+      this.db.exec("COMMIT");
+    } catch (err) {
+      try {
+        this.db.exec("ROLLBACK");
+      } catch {
+        // ignore rollback error
+      }
+      this.loadFromDb();
+      throw err;
+    }
+    this.syncEngine();
+    return { archived: targets.length, stats: this.stats(now) };
   }
 
   private recordRecallAndHebbianLinks(

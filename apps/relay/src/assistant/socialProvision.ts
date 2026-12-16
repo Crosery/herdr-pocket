@@ -1,5 +1,6 @@
 import { randomBytes, randomUUID } from "node:crypto";
 import type { AssistantConnectorConfig, AssistantConnectorKind } from "@herdr-pocket/protocol";
+import type { ConnectorSecretRecord } from "./configstore.ts";
 
 export const SOCIAL_QR_PLATFORMS = ["wechat", "feishu", "wecom", "dingtalk"] as const;
 export type SocialQrPlatform = (typeof SOCIAL_QR_PLATFORMS)[number];
@@ -71,6 +72,9 @@ export interface ProvisionedConnectorPayload {
   endpoint?: string;
   accountHint?: string;
   note: string;
+  region?: "feishu" | "lark";
+  /** Server-side credentials sealed immediately into ConfigStore; NEVER surfaced in status views. */
+  credentials?: ConnectorSecretRecord;
 }
 
 export interface SocialProvisionDeps {
@@ -728,12 +732,27 @@ export class SocialProvisioner {
       }
       if (polled.client_id && polled.client_secret) {
         const isLark = polled.user_info?.tenant_brand === "lark";
+        const region = isLark ? "lark" : "feishu";
+        const appId = polled.client_id.trim();
+        const appSecret = polled.client_secret.trim();
+        const ownerOpenId =
+          typeof polled.user_info?.open_id === "string" && polled.user_info.open_id.trim()
+            ? polled.user_info.open_id.trim()
+            : undefined;
         return {
           kind: "feishu",
           label: isLark ? "Lark" : "飞书",
-          endpoint: `feishu://${isLark ? "lark" : "feishu"}/${polled.client_id}`,
-          accountHint: polled.client_id,
-          note: "飞书扫码创建机器人 · 长连接免公网地址",
+          endpoint: `feishu://${region}/${appId}`,
+          accountHint: appId,
+          region,
+          note: "飞书扫码创建机器人 · 长连接双向收发",
+          credentials: {
+            kind: "feishu",
+            region,
+            appId,
+            appSecret,
+            ...(ownerOpenId ? { ownerOpenId } : {}),
+          },
         };
       }
       if (polled.error === "authorization_pending") {

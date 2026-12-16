@@ -57,6 +57,7 @@ import { issueSetupCode, type SetupInfo } from "./setup.ts";
 import { joinLanding, notFoundLanding, pairLanding, type LandingPage } from "./landing.ts";
 import { Assistant, type AssistantOptions } from "./assistant/assistant.ts";
 import { ConnectorTester } from "./assistant/connectorTest.ts";
+import { FeishuBridgeManager, type FeishuRegion } from "./assistant/feishuBridge.ts";
 import { SocialProvisioner, isSocialQrPlatform } from "./assistant/socialProvision.ts";
 import { SideAssistant, type SideAuditRecord } from "./assistant/sideAssistant.ts";
 import { buildHostTasksFromBody, filterAndSortHostTasks, parseHostTaskListQuery } from "./hostTasks.ts";
@@ -287,6 +288,7 @@ export class Relay {
   readonly http: Server;
   private wss: WebSocketServer;
   private readonly connectorTester = new ConnectorTester();
+  private feishuBridge!: FeishuBridgeManager;
   private readonly socialProvisioner = new SocialProvisioner({
     onConnected: async (payload, actor) => {
       const existing = this.eff.view.connectors ?? [];
@@ -297,18 +299,28 @@ export class Relay {
             (payload.accountHint && c.accountHint === payload.accountHint)),
       );
       const base = matchIdx >= 0 ? existing[matchIdx]! : null;
+      const savedId = base?.id ?? `conn_${randomBytes(6).toString("hex")}`;
+      if (payload.credentials) {
+        this.config.setConnectorSecret(savedId, payload.credentials, actor);
+      }
+      const ownerPaired =
+        payload.credentials?.kind === "feishu" ? Boolean(payload.credentials.ownerOpenId) : undefined;
       const saved = {
-        id: base?.id ?? `conn_${randomBytes(6).toString("hex")}`,
+        id: savedId,
         kind: payload.kind,
         role: "im" as const,
         label: payload.label,
         enabled: true,
         ...(payload.endpoint ? { endpoint: payload.endpoint } : {}),
         ...(payload.accountHint ? { accountHint: payload.accountHint } : {}),
+        ...(payload.region ? { region: payload.region } : {}),
+        ...(ownerPaired !== undefined ? { ownerPaired } : {}),
         note: payload.note,
         lastTestedAt: Date.now(),
         lastTestOk: true,
-        lastTestMessage: "扫码快速接入成功",
+        lastTestMessage: payload.kind === "feishu" && payload.credentials
+          ? "扫码快速接入成功 · 正在建立飞书长连接"
+          : "扫码快速接入成功",
       };
       const nextConnectors =
         matchIdx >= 0 ? existing.map((c, idx) => (idx === matchIdx ? saved : c)) : [...existing, saved];
@@ -316,8 +328,10 @@ export class Relay {
         { rev: this.eff.view.rev, connectors: nextConnectors },
         actor,
       );
-      this.reconfigure("config", actor, `social provision: ${said}`);
-      return saved;
+      this.reconfigure("config", actor, `social provision: ${said}`, {
+        welcomeFeishuConnectorIds: payload.kind === "feishu" && payload.credentials ? new Set([savedId]) : undefined,
+      });
+      return this.feishuBridge.enrichConnector(saved);
     },
     onDiagnostic: (diag) => {
       this.events.record({
@@ -477,6 +491,59 @@ export class Relay {
     });
     this.sideAssistant = this.buildSideAssistant();
     this.wireSideAssistant();
+    this.feishuBridge = new FeishuBridgeManager({
+      getSecret: (id) => {
+        const rec = this.config.getConnectorSecret(id);
+        return rec?.kind === "feishu" ? rec : null;
+      },
+      saveSecret: (id, secret, actor) => this.config.setConnectorSecret(id, secret, actor),
+      onMetadataUpdated: (connectorId, patch) => {
+        const cur = this.eff.view.connectors ?? [];
+        const target = cur.find((c) => c.id === connectorId);
+        if (!target) return;
+        const nextConnectors = cur.map((c) =>
+          c.id === connectorId
+            ? {
+                ...c,
+                ...(patch.botName ? { botName: patch.botName } : {}),
+                ...(patch.ownerPaired !== undefined ? { ownerPaired: patch.ownerPaired } : {}),
+                ...(patch.region ? { region: patch.region } : {}),
+              }
+            : c,
+        );
+        try {
+          this.config.apply({ rev: this.eff.view.rev, connectors: nextConnectors }, "feishu-bridge");
+          this.eff = this.config.effective();
+        } catch {
+          // Ignore concurrent rev conflict; next read still enriches live state from secret store.
+        }
+      },
+      askAssistant: (req) =>
+        this.assistant.askFromChannel({
+          channel: req.channelLabel,
+          senderLabel: req.senderOpenId.slice(-8),
+          text: req.text,
+          connectorId: req.connectorId,
+        }),
+      onStateChanged: () => {
+        if (!this.closing) {
+          this.toViewers({ type: "assistant_config", rev: this.eff.view.rev, by: "feishu-bridge", what: "config" });
+        }
+      },
+      onEvent: (level, msg, data) => {
+        this.events.record({ kind: "assistant.feishu", level, msg, ...(data ? { data } : {}) });
+      },
+    });
+    this.feishuBridge.sync(this.eff.connectors);
+  }
+
+  private enrichedConfigView() {
+    const view = this.eff.view;
+    if (!view.connectors?.length || !this.feishuBridge) return view;
+    return {
+      ...view,
+      connectors: view.connectors.map((c) => this.feishuBridge.enrichConnector(c)),
+    };
   }
 
   private buildSideAssistant(): SideAssistant {
@@ -580,7 +647,12 @@ export class Relay {
   }
 
   /** A phone changed the configuration or a prompt: the next message or call uses it, and the other phones are told. */
-  private reconfigure(what: "config" | "prompts", by: string, change: string): void {
+  private reconfigure(
+    what: "config" | "prompts",
+    by: string,
+    change: string,
+    opts: { welcomeFeishuConnectorIds?: ReadonlySet<string> } = {},
+  ): void {
     if (what === "prompts") setPromptEdits(this.config.promptEdits());
     this.eff = this.config.effective();
     this.assistant.useModels({
@@ -593,6 +665,9 @@ export class Relay {
       model: this.opts.llm ? "test" : (this.eff.targets[0]?.model ?? this.eff.fallbackTargets?.[0]?.model),
       name: this.eff.name,
       voice: !!this.eff.live?.apiKey,
+    });
+    this.feishuBridge?.sync(this.eff.connectors, {
+      welcomeConnectorIds: opts.welcomeFeishuConnectorIds,
     });
     const prevSide = this.sideAssistant;
     this.sideAssistant = this.buildSideAssistant();
@@ -633,6 +708,7 @@ export class Relay {
     this.closing = true;
     this.syncHeartbeat();
     this.socialProvisioner.close();
+    this.feishuBridge?.close();
     void this.sideAssistant.close().catch(() => undefined);
     this.assistant.close();
     endAllCalls();
@@ -1504,7 +1580,7 @@ export class Relay {
   private async handleConfig(req: IncomingMessage, res: ServerResponse, path: string, by: string): Promise<void> {
     try {
       if (path === "/v1/assistant/config" && req.method === "GET") {
-        sendJson(res, 200, this.eff.view);
+        sendJson(res, 200, this.enrichedConfigView());
         return;
       }
       if (path === "/v1/assistant/config" && req.method === "POST") {
@@ -1512,7 +1588,7 @@ export class Relay {
         if (!change || typeof change !== "object") throw new ConfigError(400, "bad_request", "要改什么没写");
         const said = this.config.apply(change, by);
         this.reconfigure("config", by, said);
-        sendJson(res, 200, this.eff.view);
+        sendJson(res, 200, this.enrichedConfigView());
         return;
       }
       if (path === "/v1/assistant/config/test" && req.method === "POST") {
@@ -1613,6 +1689,23 @@ export class Relay {
           ...(parsedLimit !== undefined && Number.isFinite(parsedLimit) && parsedLimit > 0 ? { limit: parsedLimit } : {}),
         });
         sendJson(res, 200, listed);
+        return;
+      }
+
+      if (path === "/v1/assistant/memories/prune-stale" && req.method === "POST") {
+        const body = (await readJson(req, 8 * 1024)) ?? {};
+        recheckViewer();
+        const maxAgeHours =
+          typeof body.maxAgeHours === "number" && Number.isFinite(body.maxAgeHours) && body.maxAgeHours >= 0
+            ? body.maxAgeHours
+            : undefined;
+        const result = this.memoryMesh.pruneStaleTransientNodes(
+          maxAgeHours !== undefined ? { maxAgeMs: maxAgeHours * 3_600_000 } : {},
+        );
+        if (result.archived > 0) {
+          this.toViewers({ type: "assistant_memories", revision: result.stats.revision, by });
+        }
+        sendJson(res, 200, result);
         return;
       }
 
@@ -1884,8 +1977,86 @@ export class Relay {
     }
     if (req.method === "POST" && path === "/v1/assistant/connectors/test") {
       const body = await readJson(req);
-      const result = await this.connectorTester.check(body && Object.hasOwn(body, "connector") ? body.connector : body);
+      const target = (body && Object.hasOwn(body, "connector") ? body.connector : body) as Record<string, unknown> | null;
+      if (target && target.kind === "feishu") {
+        const connectors = this.eff.view.connectors ?? [];
+        const byId = typeof target.id === "string" ? connectors.find((c) => c.id === target.id) : undefined;
+        const byEndpoint =
+          !byId && typeof target.endpoint === "string"
+            ? connectors.find((c) => c.kind === "feishu" && c.endpoint === target.endpoint)
+            : undefined;
+        const matched = byId ?? byEndpoint;
+        if (matched) {
+          const result = await this.feishuBridge.testConnector(matched.id);
+          sendJson(res, 200, result);
+          return;
+        }
+      }
+      const result = await this.connectorTester.check(target);
       sendJson(res, 200, result);
+      return;
+    }
+    if (req.method === "POST" && path === "/v1/assistant/social/feishu/connect") {
+      const body = (await readJson(req, 16 * 1024)) ?? {};
+      const actorName = auth === "admin" ? "admin" : auth.name;
+      const appId = typeof body.appId === "string" ? body.appId.trim() : "";
+      const appSecret = typeof body.appSecret === "string" ? body.appSecret.trim() : "";
+      const region: FeishuRegion = body.region === "lark" ? "lark" : "feishu";
+      const customLabel = typeof body.label === "string" ? body.label.trim().slice(0, 64) : "";
+      const existing = this.eff.view.connectors ?? [];
+      const reqId = typeof body.connectorId === "string" ? body.connectorId.trim() : "";
+      const matchIdx = existing.findIndex(
+        (c) =>
+          (reqId && c.id === reqId) ||
+          (c.kind === "feishu" && (c.accountHint === appId || c.endpoint === `feishu://${region}/${appId}`)),
+      );
+      try {
+        const info = await this.feishuBridge.verifyManualCredentials(appId, appSecret, region);
+        const base = matchIdx >= 0 ? existing[matchIdx]! : null;
+        const savedId = base?.id ?? `conn_${randomBytes(6).toString("hex")}`;
+        const prevSecret = this.config.getConnectorSecret(savedId);
+        const preservedOwner =
+          prevSecret?.kind === "feishu" && prevSecret.appId === appId ? prevSecret.ownerOpenId : undefined;
+        const botName = info.appName || base?.botName;
+        this.config.setConnectorSecret(
+          savedId,
+          {
+            kind: "feishu",
+            region,
+            appId,
+            appSecret,
+            ...(info.openId ? { botOpenId: info.openId } : {}),
+            ...(botName ? { botName } : {}),
+            ...(preservedOwner ? { ownerOpenId: preservedOwner } : {}),
+          },
+          actorName,
+        );
+        const saved = {
+          id: savedId,
+          kind: "feishu" as const,
+          role: "im" as const,
+          label: customLabel || botName || (region === "lark" ? "Lark" : "飞书"),
+          enabled: true,
+          region,
+          endpoint: `feishu://${region}/${appId}`,
+          accountHint: appId,
+          ...(botName ? { botName } : {}),
+          ownerPaired: Boolean(preservedOwner),
+          note: "飞书长连接机器人 · 双向收发",
+          lastTestedAt: Date.now(),
+          lastTestOk: true,
+          lastTestMessage: preservedOwner ? "凭证验证通过，长连接已启动" : "凭证验证通过，待在飞书发送配对码绑定",
+        };
+        const nextConnectors =
+          matchIdx >= 0 ? existing.map((c, idx) => (idx === matchIdx ? saved : c)) : [...existing, saved];
+        const said = this.config.apply({ rev: this.eff.view.rev, connectors: nextConnectors }, actorName);
+        this.reconfigure("config", actorName, `feishu manual connect: ${said}`);
+        const view = this.enrichedConfigView();
+        const enriched = view.connectors?.find((c) => c.id === savedId) ?? this.feishuBridge.enrichConnector(saved);
+        sendJson(res, 200, { config: view, connector: enriched });
+      } catch (err) {
+        sendError(res, 400, "bad_request", (err as Error).message || "飞书凭证验证失败");
+      }
       return;
     }
     if (req.method === "POST" && path === "/v1/assistant/social/provision/start") {

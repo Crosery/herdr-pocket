@@ -3741,6 +3741,15 @@ export interface AssistantConnectorTestResult {
   testedAt: number;
 }
 
+export type AssistantConnectorLiveState =
+  | "connected"
+  | "connecting"
+  | "reconnecting"
+  | "needs_pairing"
+  | "needs_credentials"
+  | "failed"
+  | "paused";
+
 export interface AssistantConnectorConfig {
   id: string;
   kind: AssistantConnectorKind;
@@ -3756,6 +3765,22 @@ export interface AssistantConnectorConfig {
   /** Optional target calendar routine key / interval for RSS polling. */
   pollIntervalMin?: number;
   note?: string;
+  /** Regional endpoint selector for Feishu / Lark channels. */
+  region?: "feishu" | "lark";
+  /** Verified bot display name fetched from the platform API. */
+  botName?: string;
+  /** Whether an owner IM identity has been paired to talk with the assistant. */
+  ownerPaired?: boolean;
+  /** Active one-time pairing code shown only while awaiting owner DM verification. */
+  pairingCode?: string;
+  /** Live bidirectional transport status populated by the relay bridge. */
+  liveState?: AssistantConnectorLiveState;
+  /** Safe diagnostic summary when live transport fails or needs action. */
+  liveError?: string;
+  /** Timestamp (ms) of the last inbound user message received over this channel. */
+  lastInboundAt?: number;
+  /** Timestamp (ms) of the last outbound assistant reply sent over this channel. */
+  lastOutboundAt?: number;
 }
 
 export interface SideAssistantAuditEntry {
@@ -4160,6 +4185,13 @@ export interface AssistantMemoryMeshStats {
   engine: "rust-wasm" | "ts-fallback";
   indexBuildMs: number;
   lastQueryMs: number;
+  /** Real memory utilization & quality metrics (optional for backwards compatibility). */
+  recalledNodes?: number;
+  neverRecalledNodes?: number;
+  durableNodes?: number;
+  transientNodes?: number;
+  totalRecallHits?: number;
+  recalledRatePct?: number;
 }
 
 export interface AssistantMemoryListResponse {

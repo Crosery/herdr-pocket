@@ -103,6 +103,36 @@
   box-shadow: var(--ring-focus);
 }
 
+.amm-util-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 8px;
+  padding: 6px 10px;
+  border-radius: 9px;
+  background: var(--surface-2);
+  border: 1px solid var(--divider);
+  font-size: calc(11.5px * var(--ts, 1));
+  color: var(--muted);
+}
+
+.amm-util-metrics {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.amm-util-metrics strong {
+  color: var(--ink);
+  font-weight: 600;
+}
+
+.amm-util-sep {
+  color: var(--faint);
+}
+
 /* Quiet subbar (3 minimal filters + subtle count) --------------------------- */
 
 .amm-subbar {

@@ -8,6 +8,7 @@ import {
   Check,
   ChevronRight,
   Clock,
+  Copy,
   Cpu,
   ExternalLink,
   Globe,
@@ -53,6 +54,7 @@ import {
   assistantStore,
   cancelSocialProvision,
   completeDemoSocialProvision,
+  connectFeishuManual,
   fetchAcpHarnesses,
   fetchAcpModels,
   fetchSideAssistantAudit,
@@ -734,6 +736,51 @@ function connectorMatchesSpec(c: AssistantConnectorConfig, spec: SocialPlatformS
   return brandForConnector(c) === spec.id;
 }
 
+const FEISHU_PERMISSIONS_IMPORT_JSON = JSON.stringify(
+  {
+    scopes: {
+      tenant: [
+        "im:message:send_as_bot",
+        "im:message:update",
+        "im:message.p2p_msg:readonly",
+        "im:message.group_at_msg:readonly",
+        "im:message:readonly",
+        "im:message.reactions:write_only",
+        "im:resource",
+        "im:chat:read",
+        "im:chat.members:read",
+        "im:chat.members:bot_access",
+      ],
+      user: [],
+    },
+  },
+  null,
+  2,
+);
+
+function feishuLiveBadge(c: AssistantConnectorConfig): {
+  tone: "mint" | "sky" | "warn" | "blush" | "neutral";
+  label: string;
+} {
+  if (!c.enabled || c.liveState === "paused") return { tone: "neutral", label: "已暂停" };
+  if (c.kind !== "feishu") return { tone: "mint", label: "已启用" };
+  switch (c.liveState) {
+    case "connected":
+      return { tone: "mint", label: "长连接在线" };
+    case "needs_pairing":
+      return { tone: "warn", label: "待发配对码" };
+    case "needs_credentials":
+      return { tone: "warn", label: "需补全密钥" };
+    case "connecting":
+    case "reconnecting":
+      return { tone: "sky", label: "连接中" };
+    case "failed":
+      return { tone: "blush", label: "连接异常" };
+    default:
+      return { tone: "mint", label: "已启用" };
+  }
+}
+
 export function AssistantSocialAccountsSpace() {
   const toast = useToast();
   const cfg = assistantConfigStore.use(s => s.config);
@@ -743,6 +790,10 @@ export function AssistantSocialAccountsSpace() {
   const [connLabel, setConnLabel] = useState("");
   const [connEndpoint, setConnEndpoint] = useState("");
   const [connNote, setConnNote] = useState("");
+  const [feishuRegion, setFeishuRegion] = useState<"feishu" | "lark">("feishu");
+  const [feishuAppId, setFeishuAppId] = useState("");
+  const [feishuAppSecret, setFeishuAppSecret] = useState("");
+  const [feishuTargetId, setFeishuTargetId] = useState<string | undefined>(undefined);
   const [saving, setSaving] = useState(false);
   const [testingId, setTestingId] = useState<string | null>(null);
   const [testResults, setTestResults] = useState<Record<string, { ok: boolean; message: string }>>({});
@@ -883,6 +934,10 @@ export function AssistantSocialAccountsSpace() {
     setConnLabel(spec.name);
     setConnEndpoint("");
     setConnNote("");
+    setFeishuRegion("feishu");
+    setFeishuAppId("");
+    setFeishuAppSecret("");
+    setFeishuTargetId(undefined);
     if (spec.qrPlatform && preferredMode !== "manual") {
       setSetupMode("qr");
       void startQrFor(spec.qrPlatform);
@@ -957,10 +1012,52 @@ export function AssistantSocialAccountsSpace() {
     setConnNote("");
   };
 
+  const handleConnectFeishuManual = async () => {
+    if (saving || !cfg) return;
+    const appId = feishuAppId.trim();
+    const appSecret = feishuAppSecret.trim();
+    if (!appId || !appSecret) {
+      toast("请填写完整的 App ID 和 App Secret", true);
+      return;
+    }
+    setSaving(true);
+    try {
+      const res = await connectFeishuManual({
+        appId,
+        appSecret,
+        region: feishuRegion,
+        label: connLabel.trim() || undefined,
+        connectorId: feishuTargetId,
+      });
+      setFeishuAppSecret("");
+      setFeishuTargetId(undefined);
+      toast(
+        res.connector.ownerPaired
+          ? `已接入「${res.connector.label}」，长连接已启动`
+          : `凭证验证通过，请把配对码发给飞书机器人完成绑定`,
+      );
+    } catch (e) {
+      toast(assistantActionError(e, "验证飞书凭证失败，请核对 App ID 与 App Secret"), true);
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  const handleCopyText = (text: string, okMsg: string) => {
+    if (typeof navigator !== "undefined" && navigator.clipboard?.writeText) {
+      void navigator.clipboard.writeText(text).then(
+        () => toast(okMsg),
+        () => toast("复制失败，请手动选中复制", true),
+      );
+    } else {
+      toast("请手动选中复制");
+    }
+  };
+
   const handleTestConnector = async (c: AssistantConnectorConfig) => {
     setTestingId(c.id);
     try {
-      const res = await testAssistantConnector({ kind: c.kind, label: c.label, endpoint: c.endpoint });
+      const res = await testAssistantConnector({ id: c.id, kind: c.kind, label: c.label, endpoint: c.endpoint });
       setTestResults((prev) => ({ ...prev, [c.id]: { ok: res.ok, message: res.message } }));
       toast(res.message, !res.ok);
     } finally {
@@ -1008,53 +1105,98 @@ export function AssistantSocialAccountsSpace() {
             <span className="v3-social-section-label">已接入账号</span>
             {activePlatformConns.map((c) => {
               const result = testResults[c.id];
+              const badge = feishuLiveBadge(c);
+              const statusSub =
+                result
+                  ? result.message
+                  : c.kind === "feishu" && c.liveState === "connected"
+                    ? `${c.botName ? `${c.botName} · ` : ""}长连接在线，可直接私聊或在群里 @ 机器人`
+                    : c.kind === "feishu" && c.liveError
+                      ? c.liveError
+                      : (c.note || c.accountHint || (c.endpoint ? "已填写连接地址" : "等待消息"));
               return (
-                <div key={c.id} className="v3-asst-preset-row">
-                  <div className="v3-asst-preset-meta">
-                    <div className="row" style={{ gap: 6, alignItems: "center" }}>
-                      <strong>{c.label}</strong>
-                      <PocketBadge tone={c.enabled ? "mint" : "neutral"}>{c.enabled ? "已启用" : "已暂停"}</PocketBadge>
+                <div key={c.id} className="stack" style={{ gap: 6 }}>
+                  <div className="v3-asst-preset-row">
+                    <div className="v3-asst-preset-meta">
+                      <div className="row" style={{ gap: 6, alignItems: "center", flexWrap: "wrap" }}>
+                        <strong>{c.label}</strong>
+                        <PocketBadge tone={badge.tone}>{badge.label}</PocketBadge>
+                      </div>
+                      <span className="faint mono">{statusSub}</span>
                     </div>
-                    <span className="faint mono">
-                      {result ? result.message : (c.note || c.accountHint || (c.endpoint ? "已填写连接地址" : "等待消息"))}
-                    </span>
+                    <div className="row" style={{ gap: 6, alignItems: "center" }}>
+                      {c.kind === "feishu" && c.liveState === "needs_credentials" ? (
+                        <PocketButton
+                          size="sm"
+                          variant="soft"
+                          data-testid="social-feishu-fill-secret-btn"
+                          onClick={() => {
+                            setFeishuTargetId(c.id);
+                            setFeishuRegion(c.region === "lark" ? "lark" : "feishu");
+                            setFeishuAppId(c.accountHint || "");
+                            setConnLabel(c.label);
+                            switchSetupMode("manual");
+                          }}
+                        >
+                          <span>补密钥</span>
+                        </PocketButton>
+                      ) : null}
+                      <PocketButton
+                        size="sm"
+                        variant="ghost"
+                        disabled={testingId === c.id}
+                        onClick={() => void handleTestConnector(c)}
+                      >
+                        {testingId === c.id ? <Loader2 size={12} className="pk-spin" /> : null}
+                        <span>测试</span>
+                      </PocketButton>
+                      <PocketSwitch
+                        disabled={saving}
+                        checked={c.enabled}
+                        label={c.label}
+                        onCheckedChange={(checked) =>
+                          void handleSaveConnectors(
+                            allConnectors.map((x) => (x.id === c.id ? { ...x, enabled: checked } : x)),
+                            `${c.label} 已${checked ? "启用" : "暂停"}`,
+                          )
+                        }
+                      />
+                      <PocketButton
+                        size="sm"
+                        variant="ghost"
+                        aria-label={`移除${c.label}`}
+                        disabled={saving}
+                        onClick={() =>
+                          void handleSaveConnectors(
+                            allConnectors.filter((x) => x.id !== c.id),
+                            `已移除「${c.label}」`,
+                          )
+                        }
+                      >
+                        <Trash2 size={13} />
+                      </PocketButton>
+                    </div>
                   </div>
-                  <div className="row" style={{ gap: 6, alignItems: "center" }}>
-                    <PocketButton
-                      size="sm"
-                      variant="ghost"
-                      disabled={testingId === c.id}
-                      onClick={() => void handleTestConnector(c)}
+                  {c.kind === "feishu" && c.pairingCode && !c.ownerPaired ? (
+                    <div
+                      className="v3-social-guide-box"
+                      data-testid="social-feishu-pairing-box"
+                      style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8 }}
                     >
-                      {testingId === c.id ? <Loader2 size={12} className="pk-spin" /> : null}
-                      <span>测试</span>
-                    </PocketButton>
-                    <PocketSwitch
-                      disabled={saving}
-                      checked={c.enabled}
-                      label={c.label}
-                      onCheckedChange={(checked) =>
-                        void handleSaveConnectors(
-                          allConnectors.map((x) => (x.id === c.id ? { ...x, enabled: checked } : x)),
-                          `${c.label} 已${checked ? "启用" : "暂停"}`,
-                        )
-                      }
-                    />
-                    <PocketButton
-                      size="sm"
-                      variant="ghost"
-                      aria-label={`移除${c.label}`}
-                      disabled={saving}
-                      onClick={() =>
-                        void handleSaveConnectors(
-                          allConnectors.filter((x) => x.id !== c.id),
-                          `已移除「${c.label}」`,
-                        )
-                      }
-                    >
-                      <Trash2 size={13} />
-                    </PocketButton>
-                  </div>
+                      <div className="stack" style={{ gap: 2 }}>
+                        <strong>主人配对码：<span className="mono">{c.pairingCode}</span></strong>
+                        <span className="faint">打开飞书给机器人私聊发送这个配对码，收到回复即完成绑定。</span>
+                      </div>
+                      <PocketButton
+                        size="sm"
+                        variant="soft"
+                        onClick={() => handleCopyText(c.pairingCode!, "已复制配对码")}
+                      >
+                        <Copy size={12} />
+                        <span>复制</span>
+                      </PocketButton>
+                    </div>
+                  ) : null}
                 </div>
               );
             })}
@@ -1158,6 +1300,83 @@ export function AssistantSocialAccountsSpace() {
               >
                 <RefreshCw size={12} />
                 <span>{qrStarting ? "申请中…" : "刷新二维码"}</span>
+              </PocketButton>
+            </div>
+          </div>
+        ) : activeSpec.id === "feishu" ? (
+          <div className="v3-asst-conn-form" data-testid="social-account-inline-form">
+            <div className="v3-social-guide-box">
+              <div className="row" style={{ justifyContent: "space-between", alignItems: "center", gap: 8 }}>
+                <strong>飞书 / Lark 双向长连接步骤</strong>
+                <PocketButton
+                  size="sm"
+                  variant="ghost"
+                  onClick={() => handleCopyText(FEISHU_PERMISSIONS_IMPORT_JSON, "已复制权限导入 JSON")}
+                >
+                  <Copy size={12} />
+                  <span>复制权限 JSON</span>
+                </PocketButton>
+              </div>
+              <ol>
+                <li>在飞书开放平台创建企业自建应用并开启「机器人」能力，批量导入上方权限 JSON。</li>
+                <li>在「事件与回调」选择「使用长连接接收事件」，添加事件 <code className="mono">im.message.receive_v1</code> 并发布版本。</li>
+                <li>填入下方 App ID 与 App Secret 保存；首次私聊发送配对码即可双向对话（扫码接入则自动完成配对）。</li>
+              </ol>
+            </div>
+            <div className="row" style={{ gap: 6 }}>
+              <PocketButton
+                size="sm"
+                variant={feishuRegion === "feishu" ? "primary" : "soft"}
+                onClick={() => setFeishuRegion("feishu")}
+              >
+                飞书中国版
+              </PocketButton>
+              <PocketButton
+                size="sm"
+                variant={feishuRegion === "lark" ? "primary" : "soft"}
+                onClick={() => setFeishuRegion("lark")}
+              >
+                Lark 国际版
+              </PocketButton>
+            </div>
+            <div className="stack" style={{ gap: 4 }}>
+              <label className="faint">显示名称（可选）</label>
+              <PocketInput
+                value={connLabel}
+                onChange={(e) => setConnLabel(e.target.value)}
+                placeholder="例如：飞书私人助理"
+              />
+            </div>
+            <div className="stack" style={{ gap: 4 }}>
+              <label className="faint">App ID</label>
+              <PocketInput
+                mono
+                data-testid="social-feishu-appid-input"
+                value={feishuAppId}
+                onChange={(e) => setFeishuAppId(e.target.value)}
+                placeholder="cli_xxxxxxxxxxxxxxxx"
+              />
+            </div>
+            <div className="stack" style={{ gap: 4 }}>
+              <label className="faint">App Secret（中继端加密保存，不回传）</label>
+              <PocketInput
+                mono
+                type="password"
+                data-testid="social-feishu-secret-input"
+                value={feishuAppSecret}
+                onChange={(e) => setFeishuAppSecret(e.target.value)}
+                placeholder="输入应用的 App Secret"
+              />
+            </div>
+            <div className="row" style={{ justifyContent: "flex-end", gap: 8 }}>
+              <PocketButton
+                size="sm"
+                variant="primary"
+                data-testid="social-feishu-connect-btn"
+                disabled={saving || !cfg}
+                onClick={() => void handleConnectFeishuManual()}
+              >
+                {saving ? "验证并连接中…" : "验证并启动长连接"}
               </PocketButton>
             </div>
           </div>

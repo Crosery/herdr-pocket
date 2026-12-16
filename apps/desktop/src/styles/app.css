@@ -10736,15 +10736,20 @@ html[data-app-focused="false"] .ext-detail-stage,
   min-width: 0;
   isolation: isolate;
 }
+/* Reserve right clearance only when the centered chat column would actually collide with the docked card/drawer.
+   chat column max-width (740px) + horizontal scroll padding (36px) + gutter (32px) = 808px;
+   card rail = 292px (276px + 16px margin) -> collision threshold = 808 + 2*292 = 1392px;
+   drawer rail = 516px (500px + 16px margin) -> collision threshold = 808 + 2*516 = 1840px.
+   On wide stages (e.g. >= 1392px for card), padding-right stays 0px so top bar, avatar, chat and composer never shift. */
 .is-centered-dot .v3-asst-body.is-centered:not(.is-exclusive) {
   padding-right: 0;
   transition: padding-right 380ms cubic-bezier(0.22, 1, 0.36, 1);
 }
 .is-centered-dot .v3-asst-body.is-centered:not(.is-exclusive)[data-rail="card"] {
-  padding-right: 292px;
+  padding-right: clamp(0px, calc(1392px - 100cqi), 292px);
 }
 .is-centered-dot .v3-asst-body.is-centered:not(.is-exclusive)[data-rail="drawer"] {
-  padding-right: 516px;
+  padding-right: clamp(0px, calc(1840px - 100cqi), 516px);
 }
 .is-centered-dot .v3-asst-body > :is(.v3-dot-card, .v3-dot-drawer) {
   position: relative;
