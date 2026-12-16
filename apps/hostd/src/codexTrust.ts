@@ -1,9 +1,36 @@
 import { randomUUID } from "node:crypto";
-import { constants, realpathSync } from "node:fs";
-import { lstat, mkdir, open, readdir, realpath, rename, rmdir, stat, unlink, writeFile } from "node:fs/promises";
+import { constants } from "node:fs";
+import { lstat, mkdir, open, readdir, realpath, rename, rmdir, unlink, writeFile } from "node:fs/promises";
 import { homedir } from "node:os";
-import { dirname, isAbsolute, join, normalize, relative, resolve, sep } from "node:path";
+import { isAbsolute, join, normalize } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
+import {
+  analyzeShellCommandForTrust,
+  ensureClaudeProjectTrust,
+  ensureGeminiProjectTrust,
+  extractHarnessTargetDirs,
+  normalizeTrustHarness,
+  pathKey,
+  resolveDirArg,
+  resolveProjectTrustPaths,
+  type AnalyzeShellOptions,
+  type ShellLaunchTarget,
+  type ShellTrustPlan,
+  type WorkspaceTrustHarness,
+  type WorkspaceTrustOptions,
+  type WorkspaceTrustResult,
+} from "./workspaceTrust.ts";
+
+export {
+  analyzeShellCommandForTrust,
+  resolveProjectTrustPaths,
+  type AnalyzeShellOptions,
+  type ShellLaunchTarget,
+  type ShellTrustPlan,
+  type WorkspaceTrustHarness,
+  type WorkspaceTrustOptions,
+  type WorkspaceTrustResult,
+};
 
 export interface CodexTrustOptions { codexHome?: string; includeGitRoot?: boolean }
 export interface CodexTrustResult { status: "trusted" | "untrusted" | "updated" | "unavailable" }
@@ -198,33 +225,7 @@ function trustEdit(source: string, paths: string[]): string | "untrusted" | unde
 }
 
 async function projectPaths(cwd: string, includeGitRoot: boolean) {
-  if (!cwd.trim()) return [];
-  const logical = resolve(cwd);
-  const physical = realpathSync.native(cwd);
-  if (!(await stat(physical)).isDirectory() || realpathSync.native(logical) !== physical) return [];
-  const paths = new Set([logical, physical]);
-  if (includeGitRoot) {
-    for (let dir of [...paths]) {
-      for (;;) {
-        const git = await stat(join(dir, ".git")).catch(error => {
-          if (fileError(error) !== "ENOENT") throw error;
-        });
-        if (git?.isDirectory() || git?.isFile()) {
-          // A symlink into a different project must not grant access to its containing repo.
-          const root = realpathSync.native(dir);
-          const rel = relative(root, physical);
-          if (rel !== ".." && !rel.startsWith(`..${sep}`) && !isAbsolute(rel)) {
-            paths.add(dir);
-            paths.add(root);
-          }
-          break;
-        }
-        if (dir === dirname(dir)) break;
-        dir = dirname(dir);
-      }
-    }
-  }
-  return [...new Map([...paths].map(path => [projectKey(path), path])).values()];
+  return resolveProjectTrustPaths(cwd, includeGitRoot);
 }
 
 const queues = new Map<string, Promise<void>>();
@@ -335,4 +336,80 @@ export async function ensureCodexProjectTrust(cwd: string, options: CodexTrustOp
     console.warn("[hostd] Codex project trust unchanged", fileError(error) ?? "unsafe settings");
     return { status: "unavailable" };
   }
+}
+
+/** Best-effort pre-seeding of workspace trust before launching a trust-gated agent CLI. */
+export async function ensureWorkspaceTrust(
+  cwd: string,
+  harnessOrProgram: string | undefined,
+  options: WorkspaceTrustOptions = {},
+): Promise<WorkspaceTrustResult> {
+  const harness = normalizeTrustHarness(harnessOrProgram);
+  if (!harness) return { harness: "codex", status: "unavailable" };
+  if (harness === "codex") {
+    const res = await ensureCodexProjectTrust(cwd, {
+      codexHome: options.codexHome,
+      includeGitRoot: options.includeGitRoot,
+    });
+    return { harness: "codex", status: res.status };
+  }
+  if (harness === "claude") {
+    return ensureClaudeProjectTrust(cwd, options);
+  }
+  return ensureGeminiProjectTrust(cwd, options);
+}
+
+/** Pre-trusts all target directories for a structured `(cwd, argv, env)` CLI launch. */
+export async function ensureWorkspaceTrustForCommand(
+  cwd: string,
+  argv: readonly string[],
+  env?: Record<string, string | undefined>,
+  fallbackHarness?: string,
+): Promise<WorkspaceTrustResult[]> {
+  if (!cwd.trim()) return [];
+  const harness = normalizeTrustHarness(argv[0]) ?? normalizeTrustHarness(fallbackHarness);
+  if (!harness) return [];
+  const homeDir = env?.HOME || process.env.HOME || homedir();
+  const resolvedBase = resolveDirArg(cwd, cwd, homeDir);
+  const targetDirs = extractHarnessTargetDirs(harness, argv.slice(1), resolvedBase, homeDir);
+  const seen = new Set<string>();
+  const results: WorkspaceTrustResult[] = [];
+  for (const dir of targetDirs) {
+    const k = pathKey(dir);
+    if (seen.has(k)) continue;
+    seen.add(k);
+    results.push(
+      await ensureWorkspaceTrust(dir, harness, {
+        homeDir,
+        codexHome: env?.CODEX_HOME,
+        claudeConfigDir: env?.CLAUDE_CONFIG_DIR,
+        geminiTrustedFoldersPath: env?.GEMINI_CLI_TRUSTED_FOLDERS_PATH,
+        geminiSandbox: env?.SANDBOX,
+      }),
+    );
+  }
+  return results;
+}
+
+/**
+ * Analyzes a shell command line destined for a shell pane (`hrp agents send --raw`, etc.)
+ * and pre-seeds workspace trust configs for every detected Codex / Claude / Gemini target.
+ */
+export async function prepareShellCommandTrust(
+  commandText: string,
+  baseCwd: string,
+  options: AnalyzeShellOptions = {},
+): Promise<ShellTrustPlan> {
+  const plan = analyzeShellCommandForTrust(commandText, baseCwd, options);
+  const fallbackHome = options.homeDir || options.env?.HOME || process.env.HOME || homedir();
+  for (const target of plan.launches) {
+    await ensureWorkspaceTrust(target.cwd, target.harness, {
+      homeDir: target.env.HOME ?? fallbackHome,
+      codexHome: target.env.CODEX_HOME ?? options.env?.CODEX_HOME,
+      claudeConfigDir: target.env.CLAUDE_CONFIG_DIR ?? options.env?.CLAUDE_CONFIG_DIR,
+      geminiTrustedFoldersPath: target.env.GEMINI_CLI_TRUSTED_FOLDERS_PATH ?? options.env?.GEMINI_CLI_TRUSTED_FOLDERS_PATH,
+      geminiSandbox: target.env.SANDBOX ?? options.env?.SANDBOX,
+    });
+  }
+  return plan;
 }

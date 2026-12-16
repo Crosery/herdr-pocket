@@ -27,7 +27,7 @@ import {
   type SessionInfo,
 } from "@herdr-pocket/protocol";
 import { CONFIG_DIR } from "./config.ts";
-import { ensureCodexProjectTrust } from "./codexTrust.ts";
+import { ensureWorkspaceTrustForCommand } from "./codexTrust.ts";
 import { checkFolder, resumeArgv, withProgramPath } from "./create.ts";
 import { matchesPty, returnedShell } from "./agentPty.ts";
 import { HcAdapter, type HcTerminal } from "./hc.ts";
@@ -2098,8 +2098,8 @@ export class AgentSessionRestorer {
       try {
         if (this.deps.prepareLaunchFolder) {
           await this.deps.prepareLaunchFolder(resolved.cwd, entry.harness);
-        } else if (entry.harness === "codex" || canonicalUnifloHarnessId(entry.harness) === "codex") {
-          await ensureCodexProjectTrust(resolved.cwd);
+        } else {
+          await ensureWorkspaceTrustForCommand(resolved.cwd, resolved.argv, undefined, entry.harness);
         }
       } catch {
         return null;

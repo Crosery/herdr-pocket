@@ -8,7 +8,7 @@ import type { AppNames, AppTerminalMeta, HcTerminal } from "./hc.ts";
 import { IS_WINDOWS, onPath, programName, windowsBins } from "./platform.ts";
 import { base, run } from "./util.ts";
 import { interactiveAgentPtyArgv, launcherName } from "./agentPty.ts";
-import { ensureCodexProjectTrust } from "./codexTrust.ts";
+import { ensureWorkspaceTrustForCommand } from "./codexTrust.ts";
 
 /**
  * Programs the phone may start. The phone picks an id, never a command line,
@@ -794,7 +794,7 @@ export class HerdrApp {
   }> {
     const args: Record<string, unknown> = {};
     if (o.argv.length) {
-      if (o.folder && launcherName(o.argv[0]!).toLowerCase() === "codex") await ensureCodexProjectTrust(o.folder);
+      if (o.folder) await ensureWorkspaceTrustForCommand(o.folder, o.argv);
       const launch = interactiveAgentPtyArgv(o.argv);
       args.argv = this.execWrapper ? [this.execWrapper, ...launch] : launch;
     }

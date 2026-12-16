@@ -14,7 +14,7 @@ import {
 import { base, cleanTitle, debounce, lineSplitter, run } from "./util.ts";
 import { HcScreens, type PasteOptions, type ScreenLines, type ScreenSnapshot } from "./hcscreen.ts";
 import { defaultHcBin, programName } from "./platform.ts";
-import { ensureCodexProjectTrust } from "./codexTrust.ts";
+import { ensureWorkspaceTrustForCommand } from "./codexTrust.ts";
 import { interactiveAgentPtyArgv, launcherName, LAUNCHER_LABEL, matchesPty, observePty, ptyLauncher, returnedShell, RUNTIMES, waitingForAgent } from "./agentPty.ts";
 
 /** Subset of a herdr-core (`hc`) terminal object we rely on. */
@@ -1654,7 +1654,7 @@ export class HcAdapter extends EventEmitter {
   async spawnTerminal(argv: string[], cwd: string, env?: Record<string, string>,
     opts?: { returnToShell?: boolean; receipt?: { terminal?: HcTerminal } }): Promise<string> {
     const program = argv.length ? launcherName(argv[0]!) : undefined;
-    if (program?.toLowerCase() === "codex") await ensureCodexProjectTrust(cwd, { codexHome: env?.CODEX_HOME });
+    if (argv.length) await ensureWorkspaceTrustForCommand(cwd, argv, env);
     const launcher = opts?.returnToShell ? program : undefined;
     const launch = launcher ? interactiveAgentPtyArgv(argv, process.platform, env?.SHELL) : argv;
     // Fast path: reuse persistent `hc connect` channel0 RPC instead of spawning a new `hc` OS process.

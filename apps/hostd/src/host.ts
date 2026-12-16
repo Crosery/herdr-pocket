@@ -1,4 +1,5 @@
 import { AcpAssistantRunner } from "./acpAssistantRunner.ts";
+import { analyzeShellCommandForTrust, prepareShellCommandTrust } from "./codexTrust.ts";
 import { ensureExperimentalHrpCollabSkill } from "./hrpSkill.ts";
 import { HostMetricsSampler } from "./hostMetrics.ts";
 import { PeerTimeline, peerEnvelope, peerReplyEnvelope } from "./peerTimeline.ts";
@@ -663,6 +664,9 @@ export class Host {
   private sessionClearedByAgent = new Map<string, { at: number; prevSessionKey?: string; command?: string; pid?: number }>();
   /** Tracks last `terminal.send` / `terminal.input` timestamp per agent so idle screen scans stay quiet. */
   private lastSendAtByAgent = new Map<string, number>();
+  /** Tracks recent `cd` targets sent to shell panes so 2-step `cd` then `codex`/`claude`/`gemini` pre-trusts before hc cwd polls. */
+  private shellCwdHints = new Map<string, { cwd: string; prevCwd?: string; observedTerminalCwd?: string }>();
+  private static readonly MAX_SHELL_CWD_HINTS = 256;
   private reconnectTimer: NodeJS.Timeout | null = null;
   private resetRefreshTimers = new Set<NodeJS.Timeout>();
   private settingsFileStat: ReturnType<Host["statSettingsFile"]> | null = null;
@@ -5024,6 +5028,59 @@ export class Host {
   }
 
   /**
+   * Best-effort workspace trust pre-seeding for shell commands (`hrp agents send --raw`, etc.)
+   * before injecting into the PTY, so Codex / Claude / Gemini start without blocking on
+   * interactive folder-trust dialogs even after `cd <worktree>` or two-step `cd` + launch.
+   */
+  private async preTrustShellCommand(a: Agent, text: string, enter: boolean): Promise<void> {
+    if (!enter) return;
+    if (!this.shellCwdHints) this.shellCwdHints = new Map();
+    try {
+      const liveTerm = a.source === "hc" ? this.hc?.terminals?.get(a.localId) : undefined;
+      let observedCwd = liveTerm?.cwd || a.cwd || undefined;
+      const prevHint = this.shellCwdHints.get(a.key);
+      const useHint = Boolean(prevHint && observedCwd === prevHint.observedTerminalCwd);
+      let baseCwd = (useHint ? prevHint!.cwd : observedCwd) || homedir();
+      const prevCwd = useHint ? prevHint!.prevCwd : undefined;
+
+      // If launching a trust-gated CLI in the shell's current directory without a tracked hint,
+      // refresh `hc` once so any interactive `cd` performed directly in that terminal is observed.
+      if (!useHint && a.source === "hc" && typeof this.hc?.list === "function") {
+        const preview = analyzeShellCommandForTrust(text, baseCwd, { prevCwd, env: process.env });
+        if (preview.launches.some((l) => l.cwd === baseCwd)) {
+          await this.hc.list().catch(() => {});
+          const refreshed = this.hc.terminals.get(a.localId)?.cwd;
+          if (refreshed) {
+            observedCwd = refreshed;
+            baseCwd = refreshed;
+          }
+        }
+      }
+
+      const plan = await prepareShellCommandTrust(text, baseCwd, {
+        prevCwd,
+        env: process.env,
+      });
+
+      if (plan.finalCwd !== baseCwd || plan.finalPrevCwd !== prevCwd) {
+        if (this.shellCwdHints.size >= Host.MAX_SHELL_CWD_HINTS) {
+          const oldest = this.shellCwdHints.keys().next().value;
+          if (oldest !== undefined) this.shellCwdHints.delete(oldest);
+        }
+        this.shellCwdHints.set(a.key, {
+          cwd: plan.finalCwd,
+          ...(plan.finalPrevCwd ? { prevCwd: plan.finalPrevCwd } : {}),
+          observedTerminalCwd: observedCwd,
+        });
+      } else if (prevHint && !useHint) {
+        this.shellCwdHints.delete(a.key);
+      }
+    } catch {
+      // Never block shell input if workspace trust files cannot be updated.
+    }
+  }
+
+  /**
    * A new terminal through the desktop app; where there is none (herdr-core alone, as on
    * Windows or a server) one of hc's own, outside any space. `direct` says which it was.
    */
@@ -5370,6 +5427,7 @@ export class Host {
         return this.enqueueSerializedTask(a, p.text, async () => {
           const live = this.resolve(a.key);
           if (!live.isShell && !isExitedToShell(live)) throw new RpcFailure("conflict", "shell target changed");
+          await this.preTrustShellCommand(live, p.text, p.enter !== false);
           await this.hc.sendShell(a.localId, p.text, p.enter !== false);
           if (p.enter !== false) {
             this.portal.observeSubmittedCommand(a, p.text, "user_send");
@@ -5460,6 +5518,9 @@ export class Host {
         return { ok: true as const, position: 0, agentStatus: status, waiting: false, ...causalWatermark };
       }
       if (a.source === "hc") this.quietRestoredByAddr.delete(a.localId);
+      if (a.isShell || isExitedToShell(a)) {
+        await this.preTrustShellCommand(a, p.text, p.enter !== false);
+      }
       const delivery = p.delivery === "steer" ? "steer" : "auto";
       const queued = this.enqueueSend(a, p.text, p.enter !== false, delivery);
       if (p.enter !== false) {
