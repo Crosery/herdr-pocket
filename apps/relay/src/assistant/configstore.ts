@@ -11,6 +11,7 @@
  */
 import { createCipheriv, createDecipheriv, createHmac, randomBytes } from "node:crypto";
 import { readFileSync, writeFileSync } from "node:fs";
+import { ASSISTANT_CONNECTOR_KINDS } from "@herdr-pocket/protocol";
 import type {
   AcpFallbackCandidate,
   AssistantAcpConfig,
@@ -142,6 +143,9 @@ const MIN_SUB_ASSISTANT_DEBOUNCE_MS = 250;
 const MAX_SUB_ASSISTANT_DEBOUNCE_MS = 30_000;
 const MAX_ACP_FALLBACKS = 8;
 const MAX_CONNECTORS = 24;
+const CONNECTOR_KINDS = new Set<string>(ASSISTANT_CONNECTOR_KINDS);
+const CONNECTOR_HINT_LIMIT = 120;
+const CONNECTOR_MESSAGE_LIMIT = 240;
 
 const DEFAULT_SUB_ASSISTANT_CONFIG: AssistantSubAssistantConfig = {
   enabled: true,
@@ -207,18 +211,20 @@ function sanitizeSubAssistantConfig(
 
 function sanitizeConnectors(raw: unknown): AssistantConnectorConfig[] {
   if (!Array.isArray(raw)) return [];
-  const validKinds = new Set(["feishu", "rss", "webhook", "telegram", "qq"]);
   const out: AssistantConnectorConfig[] = [];
   const seen = new Set<string>();
   for (const item of raw.slice(0, MAX_CONNECTORS)) {
     if (!item || typeof item !== "object") continue;
     const obj = item as Record<string, unknown>;
     const id = text(obj.id, 48);
-    const kind = typeof obj.kind === "string" && validKinds.has(obj.kind) ? (obj.kind as AssistantConnectorConfig["kind"]) : null;
+    const kind = typeof obj.kind === "string" && CONNECTOR_KINDS.has(obj.kind) ? (obj.kind as AssistantConnectorConfig["kind"]) : null;
     const label = text(obj.label, 64);
     if (!id || !kind || !label || seen.has(id)) continue;
     seen.add(id);
     const endpoint = text(obj.endpoint, 512);
+    const accountHint = text(obj.accountHint, CONNECTOR_HINT_LIMIT);
+    const lastTestMessage = text(obj.lastTestMessage, CONNECTOR_MESSAGE_LIMIT);
+    const lastTestedAt = obj.lastTestedAt;
     const note = text(obj.note, 240);
     const pollIntervalMin =
       typeof obj.pollIntervalMin === "number" && Number.isFinite(obj.pollIntervalMin)
@@ -229,6 +235,11 @@ function sanitizeConnectors(raw: unknown): AssistantConnectorConfig[] {
       kind,
       label,
       enabled: obj.enabled !== false,
+      ...(obj.role === "im" || obj.role === "subscription" ? { role: obj.role } : {}),
+      ...(accountHint ? { accountHint } : {}),
+      ...(typeof lastTestedAt === "number" && Number.isSafeInteger(lastTestedAt) && lastTestedAt > 0 ? { lastTestedAt } : {}),
+      ...(typeof obj.lastTestOk === "boolean" ? { lastTestOk: obj.lastTestOk } : {}),
+      ...(lastTestMessage ? { lastTestMessage } : {}),
       ...(endpoint ? { endpoint } : {}),
       ...(pollIntervalMin !== undefined ? { pollIntervalMin } : {}),
       ...(note ? { note } : {}),

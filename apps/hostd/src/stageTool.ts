@@ -69,10 +69,12 @@ function installedVersion(raw: string | undefined): string {
       .split(/\s+/)[0] ?? ""
   );
 }
-async function binaryVersion(run: Run, bin: string, id: StageId): Promise<string> {
+export async function binaryVersion(run: Run, bin: string, id: StageId): Promise<string> {
   const r = await run(bin, ["--version"], VERSION_TIMEOUT_MS);
-  const version = installedVersion(r.stdout);
-  if (r.code !== 0 || !r.stdout.trim().startsWith(`${id} `) || !isValidReleaseVersion(version))
+  const raw = r.stdout.trim() || r.stderr.trim();
+  const version = installedVersion(raw);
+  const prefix = id === "hc" ? /^(?:hc|herdr-core)\s+/i : /^uniflo\s+/i;
+  if (r.code !== 0 || !prefix.test(raw) || !isValidReleaseVersion(version))
     throw new Error(`${id} 无法确认磁盘版本`);
   return version;
 }
@@ -245,9 +247,19 @@ export async function stageTool({ deps, id, bin, run, fetchText, canCommit }: Op
     if ((await binaryVersion(run, staged, id)) !== version) throw new Error("候选程序版本与清单不符");
     if (!canCommit() || identity(bin) !== proof) throw new Error("更新策略或安装文件已变化，取消替换");
     if (bundle) {
+      const active = join(bundle.current, BUNDLE_EXECUTABLE);
+      // A pinned caller path alone cannot detect another installer moving either entry point.
+      if (identity(bundle.entry) !== proof || identity(active) !== proof)
+        throw new Error("hc 安装入口已变化，取消替换");
       const result = await run(staged, ["--hc-install-bundle", staged, bundle.entry], INSTALL_TIMEOUT_MS);
-      if (result.code !== 0 || (await binaryVersion(run, bin, id)) !== version)
+      if (result.code !== 0) throw new Error(`hc 整包安装失败（退出码 ${result.code ?? "未知"}）`);
+      // The installer switches current. The caller may hold an absolute path into the old release.
+      const installedPath = realpathSync(bundle.entry);
+      const receipt = identity(installedPath);
+      if (realpathSync(active) !== installedPath || (await binaryVersion(run, installedPath, id)) !== version ||
+          receipt !== identity(bundle.entry) || receipt !== identity(active)) {
         throw new Error("hc 整包安装未通过版本回读");
+      }
     } else {
       // A hard link keeps the previous inode for rollback and any children still executing it.
       const backup = join(workspace, "original");

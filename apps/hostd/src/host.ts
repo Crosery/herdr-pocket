@@ -81,12 +81,12 @@ import { WebRtcDirectServer } from "./webrtc.ts";
 import { PortalManager } from "./portal/index.ts";
 import { extractCommandFromTerminalScreenLine } from "./portal/shims.ts";
 import { blocksAutomaticUpgrade, readHostdHandoff, resumeRollback } from "./hostdWatchdog.ts";
-import { ToolUpdateManager, type ToolUpdateDeps } from "./toolUpdate.ts";
+import { installedCoreVersion, ToolUpdateManager, type ToolUpdateDeps } from "./toolUpdate.ts";
 import { UnifloAdapter, harnessId, isTodoToolName } from "./uniflo.ts";
 import { parseLoopbackUnifloBind, UnifloDaemonSupervisor } from "./unifloSupervisor.ts";
 import { SessionHints, isFdSupportedHarness, type DarwinFdProbeTarget } from "./sessionhint.ts";
 import { ProcessStarts } from "./procstart.ts";
-import { AgentSessionRestorer, HOST_DEFAULT_MAX_RESUMES_PER_BOOT } from "./sessionRestore.ts";
+import { AgentSessionRestorer, HOST_DEFAULT_MAX_RESUMES_PER_BOOT, MAX_RESTORE_DISMISS_IDS, MAX_RESTORE_ID_LENGTH } from "./sessionRestore.ts";
 import { buildSessionPageSnapshot, detectSessionPageRewind, type SessionPageSnapshot } from "./sessionRewind.ts";
 import { base, cleanTitle, debounce } from "./util.ts";
 import { InputWaits } from "./waiting.ts";
@@ -189,7 +189,7 @@ import { run } from "./util.ts";
 import { changedKeys, maybeSyncInstalledSkillForPluginKeys, skillSyncKeys } from "./configcmd.ts";
 import { APP_ROOT, stateDir, VERSION, clientConfigPath, findLayout, readClientConfig, setClientConfigValue, type LoadedClientConfig } from "@herdr-pocket/update";
 import { compareVersions, effectiveUpdateChannel, getConfigValue, isReleaseEligibleForChannel, type ClientConfig, type HostTools, type LogLevel, type UpstreamLatest } from "@herdr-pocket/protocol";
-import { checkUpstream, herdrAppVersion, readUpstreamCache, writeUpstreamCache, type UpstreamDeps } from "./upstream.ts";
+import { checkUpstream, herdrAppVersion, readUpstreamCache, upstreamCheckEnabled, writeUpstreamCache, type UpstreamCheck, type UpstreamDeps } from "./upstream.ts";
 
 /** The repository version (root package.json), shared with the relay and the app. */
 export const HOSTD_VERSION = VERSION;
@@ -443,6 +443,7 @@ class RpcFailure extends Error {
   }
 }
 
+const TOOL_VERSION_TIMEOUT_MS = 5_000; // Bound each local CLI probe independently of the release server.
 const SEMVER_RE = /^\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?$/;
 
 function pickNewerSemver(...candidates: Array<string | undefined>): string | undefined {
@@ -456,8 +457,17 @@ function pickNewerSemver(...candidates: Array<string | undefined>): string | und
   return best;
 }
 
+interface ToolProbes extends UpstreamDeps {
+  cachePath?: string;
+  appVersion?: () => Promise<string | undefined>;
+  hcDisk?: () => Promise<string | undefined>;
+  localOnly?: boolean;
+}
+
 export interface HostOptions {
   config: HostConfig;
+  /** Optional isolated release sources and version readers for embedded connections. */
+  reconnectProbe?: ToolProbes;
   /** The pairing file backing this host, when embedded with a separate configuration. */
   configPath?: string;
   /** Device ids allowed to drive this computer. Empty = every paired device. */
@@ -967,6 +977,8 @@ export class Host {
   private upstream: UpstreamLatest | undefined;
   /** Local probes and release checks form one snapshot. Only the newest request may publish it. */
   private upstreamGeneration = 0;
+  private initialToolLookup?: Promise<void>;
+  private connectedToolRefresh?: Promise<void>;
   /** Target release versions for which managed co-upgrade has already been triggered (deduped). */
   private coUpgradedVersions = new Set<string>();
   /** Serializes managed co-upgrade runs so strictly newer releases execute cleanly after prior ones. */
@@ -1333,7 +1345,7 @@ export class Host {
     });
     for (const p of cfg.problems.filter((x) => x.level === "error")) this.note("warn", "config", `config.json ${p.key || "file"}: ${p.message}`);
     this.upstream = readUpstreamCache()?.latest;
-    void this.lookUpTools();
+    this.initialToolLookup = this.lookUpTools().catch(() => this.log("tool discovery unavailable"));
     if (!process.env.NODE_TEST_CONTEXT) {
       warmOmpQuotasInBackground();
       try {
@@ -1491,6 +1503,7 @@ export class Host {
       platform: platform(),
       sources: this.sources,
       appVersion: HOSTD_VERSION,
+      tools: this.tools(),
     });
   }
 
@@ -2333,11 +2346,13 @@ export class Host {
       }
       if (f.type === "welcome") {
         if (this.ws !== ws || !f.device || typeof f.device.id !== "string") return;
+        const refresh = f.device.kind === "host" && this.welcomedSocket !== ws;
         if (f.device.kind === "host") this.welcomedSocket = ws;
         const changed = this.deviceId !== f.device.id;
         this.deviceId = f.device.id;
         if (changed) this.direct.publishLocalBootstrap();
         this.recordRelayRelease(pickNewerSemver(f.latestRelease, f.serverVersion));
+        if (refresh) this.refreshConnectedTools();
       }
       else if (f.type === "release_update") {
         this.recordRelayRelease(f.version);
@@ -5023,6 +5038,7 @@ export class Host {
 
   /** herdr's and Uniflo's versions for host.info (hc's comes with its adapter). Missing programs stay out. */
   private async lookUpTools(): Promise<void> {
+    const generation = this.upstreamGeneration;
     // By full path, the way the person's terminal finds them: launchd's PATH has no ~/.cargo/bin (uniflo).
     const bins = await findPrograms(["herdr", "uniflo"]);
     this.toolBins = { ...(bins.get("herdr") ? { herdr: bins.get("herdr") } : {}), ...(bins.get("uniflo") ? { uniflo: bins.get("uniflo") } : {}) };
@@ -5030,12 +5046,13 @@ export class Host {
     const version = async (bin: string | undefined) => {
       if (!bin) return undefined;
       try {
-        return (await run(bin, ["--version"], { timeoutMs: 5000 })).trim().split(/\s+/).pop() || undefined;
+        return (await run(bin, ["--version"], { timeoutMs: TOOL_VERSION_TIMEOUT_MS })).trim().split(/\s+/).pop() || undefined;
       } catch {
         return undefined;
       }
     };
     const [herdr, uniflo, app] = await Promise.all([version(this.toolBins.herdr), version(this.toolBins.uniflo), herdrAppVersion()]);
+    if (generation !== this.upstreamGeneration || this.stopped) return;
     this.toolVersions = { ...(herdr ? { herdr } : {}), ...(uniflo ? { uniflo } : {}), ...(app ? { app } : {}) };
     this.note("info", "hostd", `tools: herdr ${herdr ?? "-"} · hc ${this.hc.version ?? "-"} · uniflo ${uniflo ?? "-"} · Herdr app ${app ?? "-"}`, this.toolVersions);
   }
@@ -5106,6 +5123,18 @@ export class Host {
       });
   }
 
+  /** A welcome is a read-only refresh. Reconnects during a slow check share the current request. */
+  private refreshConnectedTools(): void {
+    if (this.connectedToolRefresh || (process.env.NODE_TEST_CONTEXT && !this.opts.reconnectProbe)) return;
+    this.connectedToolRefresh = (async () => {
+      await this.initialToolLookup;
+      if (this.stopped || !this.connected) return;
+      const probes = this.opts.reconnectProbe;
+      const localOnly = probes?.localOnly || !upstreamCheckEnabled(probes?.env, this.settings.config);
+      await this.checkUpstream({ ...probes, localOnly });
+    })().catch(() => this.log("component refresh unavailable")).finally(() => { this.connectedToolRefresh = undefined; });
+  }
+
   /** Only the daily scheduler may turn an upstream check into an installation. */
   async checkAndInstallUpstream(): Promise<void> {
     const check = this.checkUpstream();
@@ -5130,31 +5159,38 @@ export class Host {
    * app's version, then the release server and Uniflo. Logged as one `update` line; the answers
    * go to `<state>/upstream.json`. Report only.
    */
-  async checkUpstream(deps?: UpstreamDeps & { cachePath?: string; appVersion?: () => Promise<string | undefined> }): Promise<void> {
+  async checkUpstream(deps?: ToolProbes): Promise<void> {
     const generation = ++this.upstreamGeneration;
-    const [hello, app, runtime] = await Promise.all([
+    const [hello, app, runtime, disk, herdr] = await Promise.all([
       this.hc.version ? this.hc.hello(undefined, { refreshVersion: false }) : undefined,
       (deps?.appVersion ?? herdrAppVersion)(),
       this.toolVersions.uniflo && this.sources.includes("uniflo") && parseLoopbackUnifloBind(this.uniflo.baseUrl)
         ? this.uniflo.runningVersion() : undefined,
+      this.hc.version && (deps?.hcDisk || !process.env.NODE_TEST_CONTEXT) ? (deps?.hcDisk ?? installedCoreVersion)() : undefined,
+      this.toolBins.herdr ? run(this.toolBins.herdr, ["--version"], { timeoutMs: TOOL_VERSION_TIMEOUT_MS })
+        .then((v) => v.trim().split(/\s+/).pop()).catch(() => undefined) : undefined,
     ]);
-    if (generation !== this.upstreamGeneration) return;
-    const r = await checkUpstream(
+    if (generation !== this.upstreamGeneration || this.stopped) return;
+    const terminal = herdr && SEMVER_RE.test(herdr) ? herdr : this.toolVersions.herdr;
+    const r: UpstreamCheck = deps?.localOnly ? {
+      latest: this.upstream ?? {}, level: "debug", ms: 0, answered: 0, asked: 0, message: "refreshed installed versions",
+    } : await checkUpstream(
       {
         hc: hello?.version || this.hc.version,
         hcGeneration: hello?.generation,
         app,
-        ...(this.toolVersions.herdr ? { herdr: this.toolVersions.herdr } : {}),
+        herdr: terminal,
         uniflo: this.toolVersions.uniflo,
         unifloBin: this.toolBins.uniflo,
       },
       this.upstream,
       deps,
     );
-    if (generation !== this.upstreamGeneration) return;
+    if (generation !== this.upstreamGeneration || this.stopped) return;
+    if (terminal) this.toolVersions.herdr = terminal;
     if (hello?.version) {
       this.hc.version = hello.version;
-      this.toolUpdater.observeRuntime("hc", hello.version);
+      this.toolUpdater.observeRuntime("hc", hello.version, disk);
     }
     if (app) this.toolVersions.app = app;
     else delete this.toolVersions.app;
@@ -5169,6 +5205,7 @@ export class Host {
     this.upstream = hostd ? { ...r.latest, hostd } : r.latest;
     const { latest, ...have } = this.tools();
     writeUpstreamCache({ latest: latest ?? {}, have }, deps?.cachePath);
+    if (this.connected) this.hello();
     this.note(r.level, "update", r.message, { ...r.latest, ms: r.ms, asked: r.asked, answered: r.answered, ...(r.uniflo?.method ? { unifloMethod: r.uniflo.method } : {}), ...(hello?.generation !== undefined ? { hcGeneration: hello.generation } : {}) });
   }
 
@@ -7471,6 +7508,7 @@ export class Host {
           autoResumedCount: 0,
           unifloReady: this.sources.includes("uniflo"),
           trackedLostCount: 0,
+          interruptedWorkingCount: 0,
           items: [],
         };
       }
@@ -7506,8 +7544,14 @@ export class Host {
     },
     "restore.dismiss": async (p) => {
       this.writable();
+      const ids = p?.ids;
+      if (ids !== undefined && (!Array.isArray(ids) || ids.length > MAX_RESTORE_DISMISS_IDS ||
+          ids.some((id) => typeof id !== "string" || id.length > MAX_RESTORE_ID_LENGTH || !/^(?:term|uniflo):\S+$/.test(id)))) {
+        throw new RpcFailure("bad_request", "请提供有效的恢复记录列表");
+      }
       const dismissed = this.sessionRestorer.dismissSession({
-        id: typeof p?.id === "string" ? p.id.slice(0, 200) : undefined,
+        ids,
+        id: typeof p?.id === "string" ? p.id.slice(0, MAX_RESTORE_ID_LENGTH) : undefined,
         address: typeof p?.address === "string" ? p.address.slice(0, 80) : undefined,
         sessionKey: typeof p?.sessionKey === "string" ? p.sessionKey.slice(0, 200) : undefined,
         all: p?.all === true,

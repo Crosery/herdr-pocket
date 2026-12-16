@@ -40,7 +40,10 @@ export const RESTORE_STATE_PATH = join(CONFIG_DIR, "agent-restore.json");
 
 const MAX_PERSISTED_ENTRIES = 200;
 const MAX_PREFETCHED_KEYS = 400;
-const MAX_DISMISSED_RECENT = 200;
+// Retain a full tracked set and a full set of explicit history dismissals, evicting oldest first.
+const MAX_DISMISSED_RECENT = 2 * MAX_PERSISTED_ENTRIES;
+export const MAX_RESTORE_DISMISS_IDS = MAX_DISMISSED_RECENT;
+export const MAX_RESTORE_ID_LENGTH = 200;
 const MAX_RECENT_RESUMES = 200;
 const ENTRY_TTL_MS = 14 * 24 * 60 * 60 * 1000;
 const RESPAWN_WINDOW_MS = 72 * 60 * 60 * 1000;
@@ -188,6 +191,8 @@ export interface PersistedAgentEntry {
   title?: string;
   model?: string;
   lastStatus?: AgentStatus;
+  /** Override for crash evidence, grace-only recovery, or a successful launch pending the next live observation. */
+  interruptedWorking?: boolean;
   /** Timestamp when this agent was last observed actively `working`, used to prioritize recovery order. */
   lastWorkingAt?: number;
   /** Root Uniflo session key (never a transient subagent key). */
@@ -226,6 +231,7 @@ export interface RestoreStateFile {
   bootId?: string;
   updatedAt: number;
   entries: Record<string, PersistedAgentEntry>;
+  dismissedRecentKeys?: string[];
 }
 
 export interface SessionRestorerDeps extends RestartContinueOptions {
@@ -918,7 +924,7 @@ export class AgentSessionRestorer {
   private bareNewShellSince = new Map<string, { pid: number; since: number }>();
   /** Tracks `(address:pid)` pairs already evaluated for quiet suppression when `herdr-core` self-restored them across reboot. */
   private bootQuietChecked = new Set<string>();
-  /** Uniflo recent session keys explicitly dismissed during this hostd session. */
+  /** Hide dismissed roots if they are rediscovered by a later history scan. */
   private dismissedRecentKeys = new Set<string>();
   /** Synchronous mutual-exclusion lock across auto-resume and manual `restore.resume` calls. */
   private inFlightResumeKeys = new Set<string>();
@@ -934,6 +940,7 @@ export class AgentSessionRestorer {
     this.cleanupOrphanTmpFiles(now);
     const loaded = this.loadState();
     if (loaded) {
+      this.dismissedRecentKeys = new Set(loaded.dismissedRecentKeys);
       this.previousBootBucket = loaded.bootBucket;
       this.previousBootId = loaded.bootId;
       this.previousStateSavedAt = loaded.updatedAt || 0;
@@ -949,7 +956,7 @@ export class AgentSessionRestorer {
       const rebooted = this.hasRebooted();
       const boot = this.bootKey();
       for (const [addr, entry] of Object.entries(this.state.entries)) {
-        if (rebooted && entry.shellPid) entry.shellBootKey ??= loaded.bootId ?? String(loaded.bootBucket);
+        if (rebooted) entry.shellBootKey ??= loaded.bootId ?? String(loaded.bootBucket);
         // Migrate old PID-only records while the original file's boot is still known.
         if (entry.observedBareShellPid !== undefined) {
           if (entry.observedBareShellBootKey ? entry.observedBareShellBootKey !== boot : rebooted) {
@@ -1211,6 +1218,9 @@ export class AgentSessionRestorer {
         ...(typeof raw.bootId === "string" && raw.bootId.trim() ? { bootId: raw.bootId.trim() } : {}),
         updatedAt: typeof raw.updatedAt === "number" && Number.isFinite(raw.updatedAt) ? raw.updatedAt : this.now(),
         entries: cleanEntries,
+        ...(Array.isArray(raw.dismissedRecentKeys) ? { dismissedRecentKeys: raw.dismissedRecentKeys
+          .filter((key): key is string => typeof key === "string" && !!key && key.length <= MAX_RESTORE_ID_LENGTH)
+          .slice(-MAX_DISMISSED_RECENT) } : {}),
       };
     } catch {
       return null;
@@ -1240,12 +1250,17 @@ export class AgentSessionRestorer {
         now >= recent && now - recent <= SHUTDOWN_TEARDOWN_WORKING_GRACE_MS;
       const workAt = (newest ? sidecar.working[addr] : undefined) ?? (correlated ? recent : undefined);
       if (workAt !== undefined) {
+        // Recovery prioritizes short coordination waits too. Only direct work evidence earns a badge.
+        if ((!newest || sidecar.working[addr] === undefined) && entry.interruptedWorking === undefined)
+          entry.interruptedWorking = false;
         entry.lastStatus = "working";
         entry.lastWorkingAt = Math.max(entry.lastWorkingAt ?? 0, workAt);
       } else if (newest) {
         if (entry.lastStatus === "working") entry.lastStatus = "idle";
+        delete entry.interruptedWorking;
       } else if (loaded.updatedAt > 0 && typeof entry.lastWorkingAt === "number" &&
         loaded.updatedAt >= entry.lastWorkingAt && loaded.updatedAt - entry.lastWorkingAt <= LEGACY_SHUTDOWN_SKEW_MS) {
+        if (entry.lastStatus !== "working") entry.interruptedWorking ??= false;
         entry.lastStatus = "working";
       }
     }
@@ -1304,6 +1319,7 @@ export class AgentSessionRestorer {
           e.sessionClearedAt ?? 0,
           e.safeFlags ?? [],
           e.cachedResumeArgv ?? [],
+          e.interruptedWorking,
           e.lastResumeKey ?? "",
           e.lastContinueKey ?? "",
           e.observedBareShellPid ?? 0,
@@ -1412,7 +1428,10 @@ export class AgentSessionRestorer {
     if (curBootId) this.state.bootId = curBootId;
     this.state.updatedAt = now;
     try {
-      const serialized = `${JSON.stringify(this.state, null, 2)}\n`;
+      const serialized = `${JSON.stringify({
+        ...this.state,
+        ...(this.dismissedRecentKeys.size ? { dismissedRecentKeys: [...this.dismissedRecentKeys] } : {}),
+      }, null, 2)}\n`;
       writeAtomicFileSync(this.statePath, serialized);
       if (!opts?.skipBackup) {
         try {
@@ -1606,6 +1625,7 @@ export class AgentSessionRestorer {
       const lastResumeKey = keepPreviousSession ? prev?.lastResumeKey : undefined;
       const prevWasWorking = prev?.lastStatus === "working";
       const nextIsWorking = agent.status === "working";
+      if (nextIsWorking && sessionKey && this.dismissedRecentKeys.delete(sessionKey)) structuralChanged = true;
       // A key-only record may gain its explicit ID when the resumed foreground first appears.
       const oldIdentity = prev && canonicalSessionIdentity(prev.harness, prev.sessionKey, prev.sessionId);
       const sameSession = keepPreviousSession && prev && canonicalHarnessName(prev.harness) === canonicalHarness &&
@@ -1659,6 +1679,7 @@ export class AgentSessionRestorer {
         !stringArraysEqual(prev.safeFlags, nextSafeFlags) ||
         !stringArraysEqual(prev.cachedResumeArgv, cachedResumeArgv) ||
         prev.lastResumeKey !== lastResumeKey ||
+        prev.interruptedWorking !== undefined ||
         prev.observedBareShellPid !== undefined ||
         prev.exitedToShellAt !== undefined
       ) {
@@ -2040,6 +2061,7 @@ export class AgentSessionRestorer {
     autoResumedCount: number;
     unifloReady: boolean;
     trackedLostCount: number;
+    interruptedWorkingCount: number;
     items: RestorableSession[];
   }> {
     const includeUniflo = opts?.includeUnifloRecent !== false;
@@ -2076,6 +2098,7 @@ export class AgentSessionRestorer {
     const { activeSessionKeys, activeCanonicalIds } = this.collectLiveOccupancy(liveTerms, liveAgents);
 
     const rebooted = this.hasRebooted();
+    const boot = this.bootKey();
     const now = this.now();
     const hasMissingRecentEntry = Object.values(this.state.entries).some(
       (e) =>
@@ -2107,6 +2130,7 @@ export class AgentSessionRestorer {
     };
 
     const items: RestorableSession[] = [];
+    const listed = new Map(Object.entries(this.state.entries));
     const seenSessionKeys = new Set<string>([...activeSessionKeys, ...activeCanonicalIds]);
     let allTermsByAddr: Map<string, HcTerminal> | null | undefined =
       prefetchedAllList === undefined
@@ -2119,21 +2143,27 @@ export class AgentSessionRestorer {
     for (const entry of Object.values(this.state.entries).sort((a, b) => b.lastSeenAt - a.lastSeenAt)) {
       if (entry.exitedToShellAt != null) continue;
       if (!isTrackableHarnessName(entry.harness) && !entry.sessionKey) continue;
+      // Saving a different dismissal moves the file header to this boot. Preserve each lost terminal's origin.
+      const fromPriorBoot = rebooted || (entry.shellBootKey !== undefined && entry.shellBootKey !== boot);
       const rootKey = this.canonicalSessionKey(entry.sessionKey);
       const entryCanonId = canonicalSessionIdentity(entry.harness, rootKey, entry.sessionId);
       if ((rootKey && activeSessionKeys.has(rootKey)) || (entryCanonId && activeCanonicalIds.has(entryCanonId))) continue;
       const liveT = liveTerms.get(entry.address);
       const liveAgent = liveByLocal.get(entry.address);
       if (liveT && (!liveT.state || liveT.state === "live")) {
-        if (!isActualBareShell(liveT, liveAgent)) continue;
         if (entry.createdMs && liveT.created_ms && entry.createdMs !== liveT.created_ms) continue;
+        if (!isActualBareShell(liveT, liveAgent)) {
+          // The terminal can come online before the active index has attached its conversation.
+          if (rootKey && !liveAgent?.sessionKey) seenSessionKeys.add(rootKey);
+          continue;
+        }
         // PID equality only means the shell survived within one boot.
-        if (typeof liveT.pid === "number" && liveT.pid === entry.shellPid && (!entry.shellBootKey || entry.shellBootKey === this.bootKey())) {
+        if (typeof liveT.pid === "number" && liveT.pid === entry.shellPid && (!entry.shellBootKey || entry.shellBootKey === boot)) {
           continue;
         }
         const pidChanged =
           typeof entry.shellPid === "number" && typeof liveT.pid === "number" && liveT.pid !== entry.shellPid;
-        if (!pidChanged && !rebooted) continue;
+        if (!pidChanged && !fromPriorBoot) continue;
         if (
           matchesHarness(entry.harness) &&
           matchesCwdFilter(entry.cwd, cwdNorm) &&
@@ -2167,7 +2197,7 @@ export class AgentSessionRestorer {
       // Missing from live terminals: verify it was actually crash-killed rather than cleanly closed by the user.
       if (now - entry.lastSeenAt > RESPAWN_WINDOW_MS) continue;
       const hasRecoveryIdentity = Boolean(entry.sessionKey || entry.sessionId || entry.cachedResumeArgv?.length);
-      if (entry.keep === false && !hasRecoveryIdentity && !rebooted) {
+      if (entry.keep === false && !hasRecoveryIdentity && !fromPriorBoot) {
         // Ephemeral non-kept process with zero session identity that already vanished: prune to keep restore.list fast.
         delete this.state.entries[entry.address];
         prunedCleanExits = true;
@@ -2196,11 +2226,11 @@ export class AgentSessionRestorer {
           if (!isCrashKilledFinishedTerminal(deadT, entry, this.previousStateSavedAt)) {
             continue;
           }
-        } else if (!rebooted) {
+        } else if (!fromPriorBoot) {
           // Removed via `hc rm` while hostd stayed in the same OS boot: not a crash loss.
           continue;
         }
-      } else if (!rebooted) {
+      } else if (!fromPriorBoot) {
         continue;
       }
 
@@ -2236,8 +2266,6 @@ export class AgentSessionRestorer {
     if (prunedCleanExits) {
       this.scheduleSave();
     }
-
-    const trackedLostCount = items.length;
 
     if (includeLive && items.length < maxItems) {
       const sortedLive = [...liveAgents].sort((a, b) => (b.updatedAt || 0) - (a.updatedAt || 0));
@@ -2309,13 +2337,30 @@ export class AgentSessionRestorer {
       }
     }
 
+    // History may have been slow. A dismissal or a real live observation wins over the old scan.
+    const interrupted = new Set<string>();
+    let trackedLostCount = 0;
+    const current = items.filter((item) => {
+      if (item.source !== "tracked_lost") return true;
+      const entry = item.address && this.state.entries[item.address];
+      if (!entry || entry !== listed.get(entry.address) || entry.exitedToShellAt != null) return false;
+      trackedLostCount++;
+      const wasWorking = entry.interruptedWorking ?? (entry.lastStatus === "working");
+      const identity = canonicalSessionIdentity(entry.harness, item.sessionKey, entry.sessionId) ?? item.sessionKey ?? item.id;
+      if (wasWorking && item.canResume && now - entry.lastSeenAt <= REBOOT_AUTO_RESUME_MAX_AGE_MS &&
+          !this.inFlightResumeKeys.has(item.id) && !this.inFlightResumeKeys.has(`canon:${identity}`)) {
+        interrupted.add(identity);
+      }
+      return true;
+    });
     return {
       autoResume: this.deps.autoResumeEnabled ? this.deps.autoResumeEnabled() : true,
       autoResuming: this.isAutoRecoveryActive(),
       autoResumedCount: this.autoResumedCount,
       unifloReady,
       trackedLostCount,
-      items: items.slice(0, maxItems),
+      interruptedWorkingCount: interrupted.size,
+      items: current.slice(0, maxItems),
     };
   }
 
@@ -2614,6 +2659,10 @@ export class AgentSessionRestorer {
             }
             await this.deps.sendToTerminal(inPlaceAddr, cmd);
             launched = true;
+            if (entry && this.state.entries[entry.address] === entry) {
+              entry.interruptedWorking = false;
+              this.flushSave(true);
+            }
             if (rootKey) {
               activeSessionKeys.add(rootKey);
               this.dismissedRecentKeys.delete(rootKey);
@@ -2654,6 +2703,7 @@ export class AgentSessionRestorer {
             ...(spawned.tab ? { tabId: spawned.tab } : {}),
             lastSeenAt: this.now(),
             lastResumeKey: `${curBootKey}:manual`,
+            interruptedWorking: false,
           };
           delete nextEntry.observedBareShellPid;
           delete nextEntry.observedBareShellBootKey;
@@ -2714,58 +2764,68 @@ export class AgentSessionRestorer {
     };
   }
 
-  /** Dismisses one or all tracked lost entries (or hides a recent Uniflo item for this hostd session). */
-  dismissSession(opts: { id?: string; address?: string; sessionKey?: string; all?: boolean }): number {
-    let dismissed = 0;
-    if (opts.all) {
-      const liveTerms = this.deps.getTerminals();
-      const liveAgents = this.deps.collectAgents();
-      const liveByLocal = new Map(liveAgents.filter((a) => a.source === "hc").map((a) => [a.localId, a] as const));
-      for (const addr of Object.keys(this.state.entries)) {
-        const t = liveTerms.get(addr);
-        if (t && (!t.state || t.state === "live") && !isActualBareShell(t, liveByLocal.get(addr))) continue;
-        delete this.state.entries[addr];
-        this.sameShellSince.delete(addr);
-        this.bareNewShellSince.delete(addr);
-        dismissed += 1;
-      }
-      if (dismissed > 0) {
-        this.dirty = true;
-        this.flushSave();
-      }
-      return dismissed;
+  /** A batch is a single durable change. Ignore stale selections that have since become live. */
+  dismissSession(opts: { id?: string; ids?: string[]; address?: string; sessionKey?: string; all?: boolean }): number {
+    const addresses = new Set<string>();
+    const roots = new Set<string>();
+    const rootOf = (e: PersistedAgentEntry) => this.canonicalSessionKey(e.sessionKey) ??
+      canonicalSessionIdentity(e.harness, undefined, e.sessionId);
+    const addRoot = (key?: string) => {
+      const root = this.canonicalSessionKey(key);
+      if (root) roots.add(root);
+    };
+    if (opts.address?.trim()) addresses.add(opts.address.trim());
+    addRoot(opts.sessionKey);
+    for (const id of [...(opts.ids ?? []), opts.id]) {
+      if (id?.startsWith("term:")) addresses.add(id.slice("term:".length).trim());
+      else if (id?.startsWith("uniflo:")) addRoot(id.slice("uniflo:".length));
     }
-
-    const addrFromId = opts.id?.startsWith("term:") ? opts.id.slice(5).trim() : undefined;
-    const keyFromId = opts.id?.startsWith("uniflo:") ? opts.id.slice(7).trim() : undefined;
-    const addr = opts.address?.trim() || addrFromId;
-    const sKey = this.canonicalSessionKey(opts.sessionKey || keyFromId);
-
-    if (addr && addr in this.state.entries) {
-      delete this.state.entries[addr];
-      this.sameShellSince.delete(addr);
-      this.bareNewShellSince.delete(addr);
-      dismissed += 1;
-      this.dirty = true;
-      this.flushSave();
-    } else if (sKey) {
-      for (const [k, e] of Object.entries(this.state.entries)) {
-        if (this.canonicalSessionKey(e.sessionKey) === sKey) {
-          delete this.state.entries[k];
-          this.sameShellSince.delete(k);
-          this.bareNewShellSince.delete(k);
-          dismissed += 1;
-        }
-      }
-      if (dismissed > 0) {
-        this.dirty = true;
-        this.flushSave();
-      } else {
-        if (this.dismissedRecentKeys.size >= MAX_DISMISSED_RECENT) this.dismissedRecentKeys.clear();
-        this.dismissedRecentKeys.add(sKey);
-        dismissed = 1;
-      }
+    if (!opts.all && !addresses.size && !roots.size) return 0;
+    const terms = this.deps.getTerminals();
+    const agents = this.deps.collectAgents();
+    const live = new Map(agents.filter((a) => a.source === "hc").map((a) => [a.localId, a]));
+    const { activeSessionKeys, activeCanonicalIds } = this.collectLiveOccupancy(terms, agents);
+    const explicit = new Set(roots);
+    const candidates: PersistedAgentEntry[] = [];
+    for (const e of Object.values(this.state.entries)) {
+      const root = rootOf(e);
+      const canonical = canonicalSessionIdentity(e.harness, root, e.sessionId);
+      const term = terms.get(e.address);
+      if (root) explicit.delete(root);
+      if ((term && (!term.state || term.state === "live") && !isActualBareShell(term, live.get(e.address))) ||
+          (root && activeSessionKeys.has(root)) || (canonical && activeCanonicalIds.has(canonical)) ||
+          this.inFlightResumeKeys.has(`term:${e.address}`)) continue;
+      if (root && (opts.all || addresses.has(e.address))) roots.add(root);
+      candidates.push(e);
     }
+    const removed = candidates.filter((e) => opts.all || addresses.has(e.address) || roots.has(rootOf(e) ?? ""));
+    const hidden = new Set(this.dismissedRecentKeys);
+    for (const e of removed) {
+      const root = rootOf(e);
+      if (root) hidden.add(root);
+    }
+    let dismissed = removed.length;
+    for (const key of explicit) {
+      if (hidden.has(key) || activeSessionKeys.has(key) || activeCanonicalIds.has(key)) continue;
+      hidden.add(key);
+      dismissed++;
+    }
+    if (!dismissed) return 0;
+    const original = this.state, previous = this.dismissedRecentKeys;
+    this.state = { ...original, entries: { ...original.entries } };
+    for (const e of removed) delete this.state.entries[e.address];
+    this.dismissedRecentKeys = new Set([...hidden].slice(-MAX_DISMISSED_RECENT));
+    if (!this.flushSave(true)) {
+      this.state = original;
+      this.dismissedRecentKeys = previous;
+      throw new Error("无法保存忽略记录，请检查主机存储空间");
+    }
+    for (const { address } of removed) {
+      this.sameShellSince.delete(address);
+      this.bareNewShellSince.delete(address);
+      this.bootWorkingAddrs.delete(address);
+    }
+    if (removed.length) this.flushWorkingSidecar(true);
     return dismissed;
   }
 
@@ -2797,9 +2857,12 @@ export class AgentSessionRestorer {
         live.exitedToShellAt = this.now();
         this.bootWorkingAddrs.delete(address);
         retired = true;
-      } else if (found.has(key) && !this.bootWorkingAddrs.has(address)) {
-        this.bootWorkingAddrs.add(address);
-        adopted++;
+      } else if (found.has(key)) {
+        if (!live.lastResumeKey?.startsWith(`${this.bootKey()}:`)) live.interruptedWorking = true;
+        if (!this.bootWorkingAddrs.has(address)) {
+          this.bootWorkingAddrs.add(address);
+          adopted++;
+        }
       }
     }
     if (retired) this.flushSave(true);
@@ -3250,6 +3313,7 @@ export class AgentSessionRestorer {
                   await this.deps.sendToTerminal(item.entry.address, item.cmd);
                   const sendMs = Date.now() - tSend0;
                   launched = true;
+                  item.entry.interruptedWorking = false;
                   resumedInPlace += 1;
                   if (item.tier === "working") {
                     resumedWorking += 1;
@@ -3294,6 +3358,7 @@ export class AgentSessionRestorer {
                     ...(spawned.tab ? { tabId: spawned.tab } : {}),
                     lastSeenAt: this.now(),
                     lastResumeKey: item.respawnKey,
+                    interruptedWorking: false,
                   };
                   waveRespawnMutated = true;
                   respawned += 1;

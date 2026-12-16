@@ -208,15 +208,15 @@ export function herdrAppPlaces(platform: NodeJS.Platform = process.platform, hom
 
 /** The installed Herdr app's version: its Info.plist on macOS, `herdr-app --version` elsewhere. */
 export async function herdrAppVersion(places = herdrAppPlaces()): Promise<string | undefined> {
+  // Either bundle can be launched. The older installed copy determines if an update is due.
+  let oldest: string | undefined;
   for (const p of places) {
     if (!existsSync(p)) continue;
     if (p.endsWith(".plist")) {
       try {
         const m = /<key>CFBundleShortVersionString<\/key>\s*<string>([^<]+)<\/string>/.exec(readFileSync(p, "utf8"));
-        if (m) return m[1]!.trim();
-        // A binary plist: macOS reads it.
-        const v = (await run("plutil", ["-extract", "CFBundleShortVersionString", "raw", p], { timeoutMs: UPSTREAM_REQUEST_MS })).trim();
-        if (v) return v;
+        const v = m?.[1]?.trim() || (await run("plutil", ["-extract", "CFBundleShortVersionString", "raw", p], { timeoutMs: UPSTREAM_REQUEST_MS })).trim();
+        if (v && (!oldest || compareVersions(v, oldest) < 0)) oldest = v;
       } catch {
         // Unreadable: try the next place.
       }
@@ -229,7 +229,7 @@ export async function herdrAppVersion(places = herdrAppPlaces()): Promise<string
       // Not runnable here: as if not installed.
     }
   }
-  return undefined;
+  return oldest;
 }
 
 // --- Cache -----------------------------------------------------------------------------------

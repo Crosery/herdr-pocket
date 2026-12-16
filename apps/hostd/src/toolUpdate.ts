@@ -39,8 +39,8 @@ import {
 } from "@herdr-pocket/update";
 import { findPrograms, isHerdrWindowClosedError, NoDesktopApp } from "./create.ts";
 import { armWatchdog, blocksAutomaticUpgrade, confirmWatchdog, HostBusyError, preflightHost, readHostdHandoff } from "./hostdWatchdog.ts";
-import { stageTool, secureUrl, type StageId } from "./stageTool.ts";
-import { stageDesktop } from "./stageDesktop.ts";
+import { binaryVersion, stageTool, secureUrl, type StageId } from "./stageTool.ts";
+import { inspectAppBundles, replaceAppBundles, stageDesktop } from "./stageDesktop.ts";
 import type { downloadWithResilience } from "./computerUseRuntime.ts";
 import { defaultHcBin } from "./platform.ts";
 import { herdrAppPlaces, herdrAppVersion, releasesUrl } from "./upstream.ts";
@@ -126,6 +126,10 @@ async function defaultRunCmd(cmd: string, args: string[], timeoutMs: number): Pr
       },
     );
   });
+}
+
+export function installedCoreVersion(bin = defaultHcBin()): Promise<string | undefined> {
+  return binaryVersion(defaultRunCmd, bin, "hc").catch(() => undefined);
 }
 
 export function formatFetchError(err: unknown): string {
@@ -634,6 +638,7 @@ export class ToolUpdateManager {
 
   private async runJob(snap: ToolUpdateJobSnapshot, mode?: GuardedUpdateMode): Promise<ToolUpdateJobSnapshot> {
     const now = this.deps.now ?? Date.now;
+    let uncertainDesktop = false;
     try {
       for (;;) {
         const target = snap.targets[snap.completed.length];
@@ -648,16 +653,21 @@ export class ToolUpdateManager {
         }
         snap.current = target;
         snap.currentMessage = target === "hostd" ? "正在检查安装目录与最新版本…" : `正在更新 ${target}…`;
+        // Preserve an explicit fleet transaction's failed desktop readback for the caller before
+        // a restart can erase the job. The independent idle pass rechecks the host handoff and policy.
+        const separateHost = mode === "fleet" && target === "hostd" && uncertainDesktop;
         let res: ToolUpdateItemResult;
         try {
           const progress = (msg: string) => {
             if (snap.current === target && msg) snap.currentMessage = msg;
           };
-          if (mode && target === "hostd" && snap.completed.some((item) => item.status === "failed")) {
-            throw new Error("其他组件更新失败，已取消本次 hostd 重启");
+          if (separateHost) {
+            res = { id: "hostd", ok: false, status: "failed", message: "桌面安装状态未确认，后台升级已转入独立空闲队列" };
+          } else {
+            res = mode ? await this.runGuarded(target, mode, progress) : await this.updateOne(target, progress);
           }
-          res = mode ? await this.runGuarded(target, mode, progress) : await this.updateOne(target, progress);
         } catch (e) {
+          if (target === "app") uncertainDesktop = true;
           res = {
             id: target,
             ok: false,
@@ -665,7 +675,7 @@ export class ToolUpdateManager {
             message: (e as Error).message || `${target} 更新失败`,
           };
         }
-        if (mode && res.status === "deferred") {
+        if (mode && (res.status === "deferred" || separateHost)) {
           if (this.deferred.get(target) !== "fleet") this.deferred.set(target, mode);
         } else {
           this.deferred.delete(target);
@@ -788,24 +798,27 @@ export class ToolUpdateManager {
         }
       }
 
-      const hello = await this.deps.hc?.hello().catch(() => undefined);
-      await this.deps.hc?.available().catch(() => false);
-      const toVersion = hello?.version ?? this.deps.hc?.version ?? this.deps.getTools().hc;
-      if (toVersion) {
-        this.deps.setToolVersion("hc", toVersion);
-        if (!ok && fromVersion && compareVersions(bareVer(toVersion), bareVer(fromVersion)) > 0) ok = true;
+      // available() reads the disk and mutates the adapter. Only hello can attest the running version.
+      const [hello, disk] = await Promise.all([
+        this.deps.hc?.hello().catch(() => undefined),
+        binaryVersion(runCmd, hcBin, "hc").catch(() => undefined),
+      ]);
+      const live = bareVer(hello?.version);
+      const advanced = Boolean(live && fromVersion && compareVersions(live, bareVer(fromVersion)) > 0);
+      if (live) this.deps.setToolVersion("hc", live);
+      // An app-managed installation may expose only a fresh, advanced live version.
+      const toVersion = disk ?? (advanced ? live : undefined);
+      const expected = bareVer(tools.latest?.hc);
+      if (!toVersion || (!ok && !advanced) || (expected && compareVersions(toVersion, expected) < 0) ||
+          (fromVersion && compareVersions(toVersion, bareVer(fromVersion)) < 0)) {
+        return { id: "hc", ok: false, status: "failed", fromVersion, toVersion, message: errMsg || "hc 安装后未能确认目标版本" };
       }
-      if (!ok) {
-        return { id: "hc", ok: false, status: "failed", fromVersion, toVersion, message: errMsg || "hc 更新失败" };
+      if (disk && (!live || compareVersions(disk, live) > 0)) {
+        return { id: "hc", ok: true, status: "staged", fromVersion, toVersion: disk, message: `hc ${disk} 已暂存，下次启动生效` };
       }
-      const changed = Boolean(fromVersion && toVersion && compareVersions(bareVer(toVersion), bareVer(fromVersion)) > 0);
       return {
-        id: "hc",
-        ok: true,
-        status: changed ? "updated" : "up_to_date",
-        fromVersion,
-        toVersion,
-        message: changed ? `hc 已更新到 ${toVersion}（运行中的终端不受影响）` : `hc 已是最新 ${toVersion ?? ""}`.trim(),
+        id: "hc", ok: true, status: advanced ? "updated" : "up_to_date", fromVersion, toVersion,
+        message: advanced ? `hc 已更新到 ${toVersion}（运行中的终端不受影响）` : `hc 已是最新 ${toVersion}`,
       };
     }
 
@@ -883,8 +896,13 @@ export class ToolUpdateManager {
     const readVer = this.deps.herdrAppVersion ?? herdrAppVersion;
     const places = getPlaces(plat, home, env);
 
-    // 1) Try native in-app update when the Herdr desktop window is open.
-    if (this.deps.app && !mode) {
+    const bundles = plat === "darwin" ? await inspectAppBundles(places, readVer) : [];
+    if (bundles.length && bundles.every((b) => b.version)) {
+      fromVersion = bundles.map((b) => b.version!).reduce((a, b) => compareVersions(a, b) < 0 ? a : b);
+    }
+
+    // An in-app action acknowledges only the running copy, never another installation.
+    if (this.deps.app && !mode && bundles.length < 2) {
       let windowOpen = false;
       try {
         await this.deps.app.ls();
@@ -936,7 +954,11 @@ export class ToolUpdateManager {
     if (!latestVersion) {
       return { id: "app", ok: false, status: "failed", fromVersion, message: "app/latest.json 缺少版本号" };
     }
-    if (fromVersion && compareVersions(bareVer(latestVersion), bareVer(fromVersion)) <= 0) {
+    if (bundles.some((b) => b.version && compareVersions(b.version, latestVersion) > 0) &&
+        bundles.some((b) => !b.version || compareVersions(b.version, latestVersion) < 0)) {
+      throw new Error("桌面版包含较新的安装，已避免降级");
+    }
+    if (fromVersion && bundles.every((b) => b.version) && compareVersions(bareVer(latestVersion), bareVer(fromVersion)) <= 0) {
       return {
         id: "app",
         ok: true,
@@ -965,7 +987,7 @@ export class ToolUpdateManager {
           !/^https:\/\//.test(picked.target.url) || !/^[a-f0-9]{64}$/i.test(picked.target.sha256)) {
         throw new Error("桌面安装包未通过平台、通道或校验信息检查");
       }
-      return stageDesktop({ deps: this.deps, mode, platform: plat, env, places, target: picked.target,
+      return stageDesktop({ deps: this.deps, mode, platform: plat, env, places, bundles, target: picked.target,
         fromVersion, version: latestVersion, readVer, run: runCmd });
     }
 
@@ -1017,26 +1039,19 @@ export class ToolUpdateManager {
       }
 
       if (plat === "darwin") {
-        const extractedApp = findExtractedItem(extractDir, (name, full) => name.endsWith(".app") && statSync(full).isDirectory(), 3);
+        const extractedApp = findExtractedItem(extractDir, (name, full) => name === "Herdr.app" && statSync(full).isDirectory(), 3);
         if (!extractedApp) throw new Error("安装包内未找到 Herdr.app");
-        const existingAppDirs = places.filter((p) => p.endsWith("Info.plist") && existsSync(p)).map((p) => dirname(dirname(p)));
-        let destApp = existingAppDirs.find((d) => canWriteTarget(d)) ?? "";
-        if (!destApp) {
-          const systemApp = "/Applications/Herdr.app";
-          const userApp = join(home, "Applications", "Herdr.app");
-          destApp = canWriteTarget(systemApp) ? systemApp : userApp;
-        }
-        mkdirSync(dirname(destApp), { recursive: true });
         await runCmd("xattr", ["-dr", "com.apple.quarantine", extractedApp], 15_000).catch(() => {});
-        const backup = `${destApp}.prev-${process.pid}`;
-        rmSync(backup, { recursive: true, force: true });
-        if (existsSync(destApp)) renameSync(destApp, backup);
-        try {
+        if (bundles.length) {
+          await replaceAppBundles({ bundles, places, source: extractedApp, version: latestVersion, readVer,
+            run: runCmd, permitted: () => true, verify: false });
+        } else {
+          const dests = places.map((p) => dirname(dirname(p)));
+          const destApp = dests.find(canWriteTarget) ?? dests.at(-1);
+          if (!destApp || basename(destApp) !== "Herdr.app" || dests.some((d) => existsSync(d)))
+            throw new Error("无法确认桌面版安装目录");
+          mkdirSync(dirname(destApp), { recursive: true });
           renameSync(extractedApp, destApp);
-          rmSync(backup, { recursive: true, force: true });
-        } catch (err) {
-          if (existsSync(backup) && !existsSync(destApp)) renameSync(backup, destApp);
-          throw err;
         }
       } else if (plat === "win32") {
         const extractedExe = findExtractedItem(extractDir, (name, full) => name.toLowerCase() === "herdr-app.exe" && statSync(full).isFile(), 3);
@@ -1072,7 +1087,7 @@ export class ToolUpdateManager {
         }
       }
 
-      const verifiedVersion = (await readVer(places)) ?? latestVersion;
+      const verifiedVersion = bundles.length ? latestVersion : (await readVer(places)) ?? latestVersion;
       this.deps.setToolVersion("app", verifiedVersion);
       this.deps.setLatestVersion("app", verifiedVersion);
       return {

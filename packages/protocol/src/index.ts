@@ -41,6 +41,8 @@ export interface Device {
   /** Agent sources a host can bridge, e.g. ["hc", "herdr", "uniflo"]. */
   sources?: AgentSource[];
   version?: string;
+  /** Live version inventory only. Query host.info for update policy and handoff receipts. */
+  tools?: Omit<HostTools, "guard">;
   /** True when the browser/viewer has registered a hardware Passkey or persistent key anchor. */
   passkeyLinked?: boolean;
 }
@@ -919,6 +921,22 @@ export interface RestoreListParams {
   harness?: string;
   maxAgeHours?: number;
   limit?: number;
+}
+
+export interface RestoreListResult {
+  autoResume: boolean;
+  autoResumeMode?: AutoResumeMode;
+  autoContinueOnRestart?: boolean;
+  /** True while hostd's automatic crash/reboot recovery pass is scheduled or actively running. */
+  autoResuming?: boolean;
+  /** Number of sessions automatically recovered during the current hostd session. */
+  autoResumedCount?: number;
+  unifloReady: boolean;
+  /** All matching lost terminals, including sleeping sessions (legacy total). */
+  trackedLostCount: number;
+  /** Distinct interrupted working sessions still awaiting recovery, before pagination. */
+  interruptedWorkingCount?: number;
+  items: RestorableSession[];
 }
 
 export interface RestoreResumeResult {
@@ -2238,18 +2256,7 @@ export interface RpcMethods {
   /** List crash-interrupted tracked agents, live sessions, & stopped Uniflo root sessions for fast `/resume` & recovery. */
   "restore.list": {
     params: RestoreListParams;
-    result: {
-      autoResume: boolean;
-      autoResumeMode?: AutoResumeMode;
-      autoContinueOnRestart?: boolean;
-      /** True while hostd's automatic crash/reboot recovery pass is scheduled or actively running. */
-      autoResuming?: boolean;
-      /** Number of sessions automatically recovered during the current hostd session. */
-      autoResumedCount?: number;
-      unifloReady: boolean;
-      trackedLostCount: number;
-      items: RestorableSession[];
-    };
+    result: RestoreListResult;
   };
   /** Read this computer's crash/reboot auto-recovery & auto-continuation policy. */
   "restore.settings.get": {
@@ -2282,7 +2289,7 @@ export interface RpcMethods {
   };
   /** Dismiss a tracked lost session from the recovery banner without launching it. */
   "restore.dismiss": {
-    params: { id?: string; address?: string; sessionKey?: string; all?: boolean };
+    params: { id?: string; ids?: string[]; address?: string; sessionKey?: string; all?: boolean };
     result: { ok: true; dismissed: number };
   };
   /** Route a message to a viewed subagent / swarm worker (direct Uniflo watchdog delivery or coordinator relay). */
@@ -3717,9 +3724,24 @@ export interface AssistantSubAssistantConfig {
   debounceMs?: number;
 }
 
+export const ASSISTANT_CONNECTOR_KINDS = ["feishu", "wechat", "slack", "telegram", "qq", "discord", "email", "rss", "webhook"] as const;
+export type AssistantConnectorKind = (typeof ASSISTANT_CONNECTOR_KINDS)[number];
+
+export interface AssistantConnectorTestResult {
+  ok: boolean;
+  message: string;
+  testedAt: number;
+}
+
 export interface AssistantConnectorConfig {
   id: string;
-  kind: "feishu" | "rss" | "webhook" | "telegram" | "qq";
+  kind: AssistantConnectorKind;
+  /** Optional for legacy connectors. The delivery role is independent of the provider. */
+  role?: "im" | "subscription";
+  accountHint?: string;
+  lastTestedAt?: number;
+  lastTestOk?: boolean;
+  lastTestMessage?: string;
   label: string;
   enabled: boolean;
   endpoint?: string;
@@ -4502,7 +4524,7 @@ export type StreamEvent =
 /** Client (host or viewer) -> relay. */
 export type ClientFrame =
   /** First frame from a host: what it can do. */
-  | { type: "hello"; version: number; platform?: string; sources?: AgentSource[]; appVersion?: string }
+  | { type: "hello"; version: number; platform?: string; sources?: AgentSource[]; appVersion?: string; tools?: Device["tools"] }
   /** Host publishes its whole agent list (replaces the previous one). */
   | { type: "agents"; agents: Agent[] }
   /** Call a method on a host. `to` is the target deviceId. */
@@ -4677,6 +4699,7 @@ export type LiveRelayEvent =
 // GET    /v1/assistant/config                 -> AssistantConfigView
 // POST   /v1/assistant/config  AssistantConfigChange -> AssistantConfigView   (409 conflict: rev is old;
 //                                              other phones see assistant_config; takes effect at once)
+// POST   /v1/assistant/connectors/test {kind, endpoint?, label?} -> AssistantConnectorTestResult
 // POST   /v1/assistant/config/test {provider, model} | {provider: ProviderPatch, model} -> ModelTestResult
 // GET    /v1/assistant/config/models?provider=<id> -> { models: string[] }   (what the provider lists, if it does)
 // GET    /v1/assistant/config/voices?provider=<id> -> VoiceCatalogResponse

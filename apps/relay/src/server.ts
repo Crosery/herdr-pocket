@@ -16,6 +16,7 @@ import {
   normalizeSyncedAvatarId,
   pairLink,
   parsePairInput,
+  parseVersion,
   voiceCatalogFor,
   type Agent,
   type ClientFrame,
@@ -55,6 +56,7 @@ import { Store, type PairCodeRow } from "./store.ts";
 import { issueSetupCode, type SetupInfo } from "./setup.ts";
 import { joinLanding, notFoundLanding, pairLanding, type LandingPage } from "./landing.ts";
 import { Assistant, type AssistantOptions } from "./assistant/assistant.ts";
+import { ConnectorTester } from "./assistant/connectorTest.ts";
 import { SideAssistant, type SideAuditRecord } from "./assistant/sideAssistant.ts";
 import { buildHostTasksFromBody, filterAndSortHostTasks, parseHostTaskListQuery } from "./hostTasks.ts";
 import { listModels, makeLlm, testModel, type Llm, type LlmTarget } from "./assistant/llm.ts";
@@ -174,6 +176,27 @@ export function sendVerdict(buffered: number, frameBytes: number, frameType: str
   return frameType === "stream_event" ? "drop" : "send";
 }
 
+/** Only protocol versions may be echoed to every paired viewer. Keep policy and receipt data on host.info. */
+function publicVersions(raw: Device["tools"]): Device["tools"] {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return;
+  const tools: NonNullable<Device["tools"]> = {};
+  for (const key of ["hc", "app", "herdr", "uniflo"] as const) {
+    const v = raw[key];
+    if (v && parseVersion(v)) tools[key] = v.trim();
+  }
+  if (raw.latest && typeof raw.latest === "object") {
+    const latest: NonNullable<typeof tools.latest> = {};
+    for (const key of ["hc", "app", "herdr", "uniflo", "hostd"] as const) {
+      const v = raw.latest[key];
+      if (v && parseVersion(v)) latest[key] = v.trim();
+    }
+    const at = raw.latest.checkedAt;
+    if (at && Number.isSafeInteger(at) && at > 0) latest.checkedAt = at;
+    if (Object.keys(latest).length) tools.latest = latest;
+  }
+  return tools;
+}
+
 interface Pending {
   /** A device's call, answered over its socket; or the relay's own (assistant) call. */
   caller: Conn | { resolve: (v: unknown) => void; reject: (e: Error) => void };
@@ -262,6 +285,7 @@ export class Relay {
   readonly store: Store;
   readonly http: Server;
   private wss: WebSocketServer;
+  private readonly connectorTester = new ConnectorTester();
   private hostConns = new Map<string, Conn>();
   private viewerConns = new Map<string, Set<Conn>>();
   private agents = new Map<string, Agent[]>();
@@ -1798,6 +1822,12 @@ export class Relay {
       }
       return;
     }
+    if (req.method === "POST" && path === "/v1/assistant/connectors/test") {
+      const body = await readJson(req);
+      const result = await this.connectorTester.check(body && Object.hasOwn(body, "connector") ? body.connector : body);
+      sendJson(res, 200, result);
+      return;
+    }
     if (req.method === "POST" && path === "/v1/assistant/connectors/ingest") {
       const body = (await readJson(req, 64 * 1024)) ?? {};
       const connectorId = str(body.connectorId, 48) ?? "custom";
@@ -2405,6 +2435,7 @@ export class Relay {
         conn.device.platform = str(frame.platform, 32) ?? conn.device.platform;
         conn.device.sources = Array.isArray(frame.sources) ? frame.sources.slice(0, 8) : undefined;
         conn.device.version = str(frame.appVersion, 32);
+        if (conn.device.kind === "host") conn.device.tools = publicVersions(frame.tools);
         this.store.touch(conn.device.id, conn.device.platform);
         this.events.record({ kind: "device", level: "debug", msg: `hello "${conn.device.name}" ${conn.device.version ?? "?"} ${conn.device.platform ?? ""}`.trim(), device: conn.device.id });
         this.broadcast({ type: "device", seq: ++this.seq, device: this.decorate(conn.device) });
@@ -2710,6 +2741,7 @@ export class Relay {
       platform: live?.device.platform ?? d.platform,
       sources: live?.device.sources ?? d.sources,
       version: live?.device.version ?? d.version,
+      ...(live?.device.tools ? { tools: live.device.tools } : {}),
       lastSeenAt: live ? Date.now() : d.lastSeenAt,
     };
   }
