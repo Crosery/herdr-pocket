@@ -501,6 +501,11 @@ export function createSessionPrefetcher(
     }
   };
 
+  const isFresh = (key: string) => {
+    const entry = cache.get(key);
+    return entry && entry.events.length > 0 && nowFn() - entry.updatedAt < ttlMs;
+  };
+
   const prefetch = (
     deviceId: string,
     agentKey: string,
@@ -508,10 +513,7 @@ export function createSessionPrefetcher(
   ): Promise<void> => {
     const key = cacheKey(agentKey, sessionKey);
     if (!deviceId || !key) return Promise.resolve();
-    const existing = cache.get(key);
-    if (existing && nowFn() - existing.updatedAt < ttlMs && existing.events.length > 0) {
-      return Promise.resolve();
-    }
+    if (isFresh(key)) return Promise.resolve();
     const pending = inflight.get(key);
     if (pending) return pending;
 
@@ -569,7 +571,15 @@ export function createSessionPrefetcher(
       if (active < concurrency) {
         run();
       } else {
-        queue.push(run);
+        queue.push(() => {
+          // Live data may have arrived while waiting. The drain loop owns the next slot.
+          if (isFresh(key)) {
+            inflight.delete(key);
+            resolve();
+            return;
+          }
+          run();
+        });
       }
     });
 

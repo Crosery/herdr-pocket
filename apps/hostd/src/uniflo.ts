@@ -1939,6 +1939,9 @@ export class UnifloAdapter {
   >();
   private eventsInflight = new Map<string, Promise<{ events: ConvEvent[]; more: boolean; nextBefore: string | null }>>();
   private eventsEpoch = new Map<string, number>();
+  private nextEventsEpoch = 0;
+  private evictedEventsEpochFloor = 0;
+  private globalEventsEpoch = 0;
   private sourcePathCache = new Map<string, string>();
   /** Last numeric sequence number observed on `/v1/stream` SSE for `?since=<seq>` reconnect resume. */
   private lastStreamSeq = 0;
@@ -2053,6 +2056,7 @@ export class UnifloAdapter {
     this.workerIdentities.clear();
     this.eventsCache.clear();
     this.eventsInflight.clear();
+    this.globalEventsEpoch = ++this.nextEventsEpoch;
     this.eventsEpoch.clear();
     this.sourcePathCache.clear();
     this.latestWatermarkBySession.clear();
@@ -2230,10 +2234,14 @@ export class UnifloAdapter {
   /** Invalidates any cached hot pages and in-flight writes for `sessionKey` (called on live SSE events). */
   invalidateSessionEventsCache(sessionKey: string): void {
     if (!sessionKey) return;
-    this.eventsEpoch.set(sessionKey, (this.eventsEpoch.get(sessionKey) ?? 0) + 1);
+    this.eventsEpoch.set(sessionKey, ++this.nextEventsEpoch);
     if (this.eventsEpoch.size > 256) {
       const oldest = this.eventsEpoch.keys().next().value;
-      if (oldest !== undefined) this.eventsEpoch.delete(oldest);
+      if (oldest !== undefined) {
+        // Map insertion order need not match the order of the latest invalidations.
+        this.evictedEventsEpochFloor = Math.max(this.evictedEventsEpochFloor, this.eventsEpoch.get(oldest)!);
+        this.eventsEpoch.delete(oldest);
+      }
     }
     const prefix = `${sessionKey}\0`;
     for (const k of [...this.eventsCache.keys()]) {
@@ -2368,9 +2376,7 @@ export class UnifloAdapter {
       this.wakeAll();
     } else if (j.type === "lagged") {
       // Broadcast ring buffer dropped frames: invalidate hot caches & refresh sessions/streams cleanly.
-      for (const [k, epoch] of this.eventsEpoch) {
-        this.eventsEpoch.set(k, epoch + 1);
-      }
+      this.globalEventsEpoch = ++this.nextEventsEpoch;
       this.eventsCache.clear();
       this.eventsInflight.clear();
       this.lastSubRefreshAt = 0;
@@ -2380,8 +2386,9 @@ export class UnifloAdapter {
       this.wakeAll();
     } else if (j.type === "event" && j.event && typeof j.event.session === "string") {
       const eventSession = j.event.session;
-      this.invalidateSessionEventsCache(eventSession);
+      // cleanEvent drops usage from both live and HTTP chat pages.
       if (j.event.kind !== "usage") {
+        this.invalidateSessionEventsCache(eventSession);
         this.recordSessionWatermark(eventSession, j.event);
       }
       const targets = new Set<LiveListener>();
@@ -4070,7 +4077,7 @@ export class UnifloAdapter {
     const bypassCache = Boolean(opts?.bypassCache);
     const cacheKey = `${sessionKey}\0${clampedLimit}${before ? "\0" + before : ""}`;
     // When live SSE (`/v1/stream`) is connected, `invalidateSessionEventsCache` clears entries immediately
-    // on every new event, so a longer hot-read TTL is safe and eliminates redundant Uniflo + disk hydrations
+    // on every new chat event, so a longer hot-read TTL is safe and eliminates redundant Uniflo + disk hydrations
     // across `term <-> chat` flips and hover prefetches.
     const EVENTS_CACHE_TTL_LIVE_MS = 15_000;
     const EVENTS_CACHE_TTL_POLL_MS = 2_000;
@@ -4134,7 +4141,7 @@ export class UnifloAdapter {
     const inflight = this.eventsInflight.get(cacheKey);
     if (inflight) return inflight;
 
-    const startEpoch = this.eventsEpoch.get(sessionKey) ?? 0;
+    const startEpoch = this.nextEventsEpoch;
     const fetchPage = async (): Promise<{ events: ConvEvent[]; more: boolean; nextBefore: string | null }> => {
       const q = new URLSearchParams({ limit: String(clampedLimit), max_text: String(PAGE_TEXT_MAX) });
       if (before) q.set("before", before);
@@ -4152,7 +4159,9 @@ export class UnifloAdapter {
         more: r.next_before !== null && r.next_before !== undefined,
         nextBefore: r.next_before === null || r.next_before === undefined ? null : String(r.next_before),
       };
-      if (cacheable && (this.eventsEpoch.get(sessionKey) ?? 0) === startEpoch) {
+      // Missing keys include evicted sessions. Never let their old reads seed shared state.
+      const invalidatedAt = this.eventsEpoch.get(sessionKey) ?? this.evictedEventsEpochFloor;
+      if (cacheable && startEpoch >= Math.max(this.globalEventsEpoch, invalidatedAt)) {
         if (result.events.length > 0) {
           // Seed canonical HTTP `/events` (`dedupe_events`) IDs so subsequent rewritten SSE frames
           // for any already-indexed event cannot advance `latestWatermarkBySession` past first-seen `pos`.

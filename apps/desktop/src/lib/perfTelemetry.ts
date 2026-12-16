@@ -295,7 +295,7 @@ function summarizeRpcWindow(): Record<string, unknown> {
   };
 }
 
-function collectShellContext(): Record<string, unknown> {
+function collectShellContext() {
   const shell = shellStore.get();
   const live = liveStore.get();
   const all = allAgents(live.agents);
@@ -315,13 +315,15 @@ function collectShellContext(): Record<string, unknown> {
   }
   const workingAgents = all.filter((a) => a.status === "working").length;
   return {
-    isSplit: leaves.length > 1,
-    splitPanes: leaves.length,
-    termPanes,
-    chatPanes,
-    webglTerminals: webglCountProvider(),
-    mountedTabs: mountedTabsCountProvider ? mountedTabsCountProvider() : Math.min(shell.tabs.length, 6),
-    totalTabs: shell.tabs.length,
+    layout: {
+      isSplit: leaves.length > 1,
+      splitPanes: leaves.length,
+      termPanes,
+      chatPanes,
+      webglTerminals: webglCountProvider(),
+      mountedTabs: mountedTabsCountProvider ? mountedTabsCountProvider() : Math.min(shell.tabs.length, 6),
+      totalTabs: shell.tabs.length,
+    },
     totalAgents: all.length,
     workingAgents,
     ...(typeof window !== "undefined"
@@ -434,7 +436,7 @@ export function buildPerfFpsPayload(opts: {
   longTaskSupported: boolean;
   longTasks: number;
   longTaskMaxMs: number;
-  extra?: Record<string, unknown>;
+  extra?: ReturnType<typeof collectShellContext>["layout"];
 }): Record<string, unknown> {
   return {
     ...opts.stats,
@@ -512,23 +514,26 @@ export function startDesktopPerfTelemetry(): () => void {
       const ltMax = longTaskMaxMs;
       longTasks = 0;
       longTaskMaxMs = 0;
+      // Keep the original 24 FPS fields. Agent and viewport context travel with RPCs.
+      const { layout, ...context } = collectShellContext();
       const payload = buildPerfFpsPayload({
         stats,
         longTaskSupported,
         longTasks: ltCount,
         longTaskMaxMs: ltMax,
-        extra: {
-          ...collectShellContext(),
-          ...summarizeRpcWindow(),
-          ...summarizeClickWindow(),
-          ...summarizeKeyWindow(),
-        },
+        extra: layout,
       });
       if (isLowFpsStats(stats)) {
         logger.warn("perf.fps", `low client fps (${stats.fpsAvg} fps, p95 ${stats.frameP95Ms}ms)`, payload);
       } else {
         logger.info("perf.fps", `client fps ${stats.fpsAvg} (p95 ${stats.frameP95Ms}ms)`, payload);
       }
+      logger.info("perf.rpc", "client RPC and input latency", {
+        ...context,
+        ...summarizeRpcWindow(),
+        ...summarizeClickWindow(),
+        ...summarizeKeyWindow(),
+      });
     });
   };
 

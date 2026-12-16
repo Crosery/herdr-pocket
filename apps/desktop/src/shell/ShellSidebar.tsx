@@ -99,12 +99,13 @@ import {
 import { shortcutText } from "./shortcuts";
 import { SpatialHint } from "./useModifierHoldHints";
 import { buildHostSpaces, spaceColorVars, type SidebarSpace } from "./spaceSync";
-import { createSessionPrefetcher } from "../lib/sessionEventsCache";
+import { createSessionPrefetcher, MAX_BACKGROUND_CACHED_SESSIONS } from "../lib/sessionEventsCache";
 
 const sidebarSessionPrefetcher = createSessionPrefetcher((deviceId, agentKey, limit) =>
   rpcCall(deviceId, "session.events", { agent: agentKey, limit }, 6_000),
 );
-const SIDEBAR_IDLE_PREWARM_LIMIT = 32;
+// Keep speculative reads within the session count retained by memory-pressure cleanup.
+const SIDEBAR_IDLE_PREWARM_LIMIT = MAX_BACKGROUND_CACHED_SESSIONS;
 const SIDEBAR_IDLE_PREWARM_DELAY_MS = 280;
 
 function scheduleSessionPrefetch(deviceId: string, agentKey: string, sessionKey: string | null | undefined): void {

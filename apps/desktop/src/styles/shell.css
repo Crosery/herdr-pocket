@@ -717,17 +717,18 @@ button.v3-row {
   user-select: none;
   position: relative;
   transition:
-    background-color 140ms cubic-bezier(0.22, 1, 0.36, 1),
-    box-shadow 160ms cubic-bezier(0.22, 1, 0.36, 1),
-    color 120ms ease;
+    background-color 180ms cubic-bezier(0.22, 1, 0.36, 1),
+    box-shadow 200ms cubic-bezier(0.22, 1, 0.36, 1),
+    color 140ms ease;
 }
 
 .v3-row:hover {
-  background: color-mix(in srgb, var(--v3-raised) 88%, transparent);
+  background: color-mix(in srgb, var(--v3-accent) 4.5%, var(--v3-raised));
   box-shadow:
-    0 1px 3px color-mix(in srgb, var(--ink) 6%, transparent),
-    inset 0 0 0 1px color-mix(in srgb, var(--ink) 7%, transparent);
+    0 2px 7px color-mix(in srgb, var(--ink) 7%, transparent),
+    inset 0 0 0 1px color-mix(in srgb, var(--v3-accent) 22%, color-mix(in srgb, var(--ink) 8%, transparent));
   color: var(--ink);
+  z-index: 2;
 }
 
 .v3-row:active {
@@ -738,8 +739,10 @@ button.v3-row {
 
 /* Restrained tonal selection: quiet soft fill with a whisper-soft translucent hairline (hover drives emphasis) */
 .v3-row.selected {
-  background: color-mix(in srgb, var(--ink) 8.5%, transparent);
-  box-shadow: none;
+  background: color-mix(in srgb, var(--v3-raised) 78%, color-mix(in srgb, var(--ink) 5%, transparent));
+  box-shadow:
+    0 1px 2px color-mix(in srgb, var(--ink) 4.5%, transparent),
+    inset 0 0 0 1px color-mix(in srgb, var(--ink) 6.5%, transparent);
 }
 
 .v3-row.selected::before {
@@ -752,28 +755,40 @@ button.v3-row {
   border-radius: 2px;
   background: color-mix(in srgb, var(--v3-accent) 26%, transparent);
   pointer-events: none;
+  transition: background-color 180ms cubic-bezier(0.22, 1, 0.36, 1);
 }
 
 .v3-row.selected:hover {
-  background: color-mix(in srgb, var(--v3-raised) 92%, transparent);
+  background: color-mix(in srgb, var(--v3-accent) 6.5%, var(--v3-raised));
   box-shadow:
-    0 1px 3px color-mix(in srgb, var(--ink) 7%, transparent),
-    inset 0 0 0 1px color-mix(in srgb, var(--ink) 9%, transparent);
+    0 3px 10px color-mix(in srgb, var(--ink) 8.5%, transparent),
+    inset 0 0 0 1px color-mix(in srgb, var(--v3-accent) 30%, color-mix(in srgb, var(--ink) 10%, transparent));
+  z-index: 3;
+}
+
+.v3-row.selected:hover::before {
+  background: color-mix(in srgb, var(--v3-accent) 76%, transparent);
 }
 
 :root[data-theme="dark"] .v3-row:hover {
-  background: rgba(255, 255, 255, 0.095);
-  box-shadow: inset 0 0 0 1px rgba(255, 255, 255, 0.1);
+  background: color-mix(in srgb, var(--v3-accent) 10%, rgba(255, 255, 255, 0.095));
+  box-shadow:
+    0 2px 8px rgba(0, 0, 0, 0.32),
+    inset 0 0 0 1px color-mix(in srgb, var(--v3-accent) 34%, rgba(255, 255, 255, 0.14));
+  z-index: 2;
 }
 
 :root[data-theme="dark"] .v3-row.selected {
-  background: rgba(255, 255, 255, 0.105);
-  box-shadow: none;
+  background: rgba(255, 255, 255, 0.095);
+  box-shadow: inset 0 0 0 1px rgba(255, 255, 255, 0.08);
 }
 
 :root[data-theme="dark"] .v3-row.selected:hover {
-  background: rgba(255, 255, 255, 0.14);
-  box-shadow: inset 0 0 0 1px rgba(255, 255, 255, 0.13);
+  background: color-mix(in srgb, var(--v3-accent) 14%, rgba(255, 255, 255, 0.12));
+  box-shadow:
+    0 3px 12px rgba(0, 0, 0, 0.38),
+    inset 0 0 0 1px color-mix(in srgb, var(--v3-accent) 44%, rgba(255, 255, 255, 0.16));
+  z-index: 3;
 }
 
 .v3-row.selected .v3-row-label,
@@ -2677,14 +2692,93 @@ button.v3-row {
   }
 }
 
+/* Two-tier split-group backdrop vs hovered-item spotlight:
+   Tier 1 (.in-split & .is-split-peer-hover:not(:hover):not(.selected)) shows quiet group membership;
+   Tier 1.5 (.selected) stays cleanly distinct and is never flattened by peer hover;
+   Tier 2 (:hover on the exact split item) elevates into a crisp tinted spotlight card so pointing
+   at 1/4, 2/4, 3/4 or 4/4 gives immediate, silky visual feedback. */
 .v3-row.in-split {
-  background: transparent;
-  box-shadow: inset 2px 0 0 color-mix(in srgb, var(--ink) 16%, transparent);
+  background: color-mix(in srgb, var(--ink) 3.2%, transparent);
+  box-shadow: inset 2px 0 0 color-mix(in srgb, var(--ink) 13%, transparent);
+}
+
+.v3-row.is-split-peer-hover:not(:hover):not(.selected) {
+  background: color-mix(in srgb, var(--ink) 5%, transparent);
+  box-shadow: inset 2px 0 0 color-mix(in srgb, var(--ink) 18%, transparent);
+}
+
+.v3-row.selected.is-split-peer-hover:not(:hover) {
+  background: color-mix(in srgb, var(--v3-raised) 82%, color-mix(in srgb, var(--ink) 4.5%, transparent));
+  box-shadow:
+    0 1px 2px color-mix(in srgb, var(--ink) 5%, transparent),
+    inset 0 0 0 1px color-mix(in srgb, var(--ink) 7%, transparent);
 }
 
 .v3-row.in-split:hover,
-.v3-row.is-split-peer-hover {
-  background: color-mix(in srgb, var(--ink) 5.5%, transparent);
+.v3-row.is-split-peer-hover:not(.selected):hover {
+  background: color-mix(in srgb, var(--v3-accent) 7%, var(--v3-raised));
+  box-shadow:
+    0 3px 10px color-mix(in srgb, var(--ink) 9%, transparent),
+    inset 2.5px 0 0 color-mix(in srgb, var(--v3-accent) 74%, transparent),
+    inset 0 0 0 1px color-mix(in srgb, var(--v3-accent) 30%, color-mix(in srgb, var(--ink) 10%, transparent));
+  color: var(--ink);
+  z-index: 3;
+}
+
+.v3-row.selected.is-split-peer-hover:hover {
+  background: color-mix(in srgb, var(--v3-accent) 7%, var(--v3-raised));
+  box-shadow:
+    0 3px 10px color-mix(in srgb, var(--ink) 9%, transparent),
+    inset 0 0 0 1px color-mix(in srgb, var(--v3-accent) 32%, color-mix(in srgb, var(--ink) 10%, transparent));
+  color: var(--ink);
+  z-index: 3;
+}
+
+.v3-row.in-split:hover .v3-agent-title,
+.v3-row.is-split-peer-hover:hover .v3-agent-title {
+  color: var(--ink);
+  font-weight: 600;
+}
+
+.v3-row.in-split:hover .v3-win-glyph.is-split,
+.v3-row.is-split-peer-hover:hover .v3-win-glyph.is-split {
+  background: color-mix(in srgb, var(--v3-accent) 16%, transparent);
+  color: var(--accent-text);
+}
+
+:root[data-theme="dark"] .v3-row.in-split {
+  background: rgba(255, 255, 255, 0.032);
+  box-shadow: inset 2px 0 0 rgba(255, 255, 255, 0.14);
+}
+
+:root[data-theme="dark"] .v3-row.is-split-peer-hover:not(:hover):not(.selected) {
+  background: rgba(255, 255, 255, 0.056);
+  box-shadow: inset 2px 0 0 rgba(255, 255, 255, 0.22);
+}
+
+:root[data-theme="dark"] .v3-row.selected.is-split-peer-hover:not(:hover) {
+  background: rgba(255, 255, 255, 0.105);
+  box-shadow: inset 0 0 0 1px rgba(255, 255, 255, 0.09);
+}
+
+:root[data-theme="dark"] .v3-row.in-split:hover,
+:root[data-theme="dark"] .v3-row.is-split-peer-hover:not(.selected):hover {
+  background: color-mix(in srgb, var(--v3-accent) 14%, rgba(255, 255, 255, 0.11));
+  box-shadow:
+    0 3px 12px rgba(0, 0, 0, 0.38),
+    inset 2.5px 0 0 color-mix(in srgb, var(--v3-accent) 82%, transparent),
+    inset 0 0 0 1px color-mix(in srgb, var(--v3-accent) 44%, rgba(255, 255, 255, 0.16));
+  color: #ffffff;
+  z-index: 3;
+}
+
+:root[data-theme="dark"] .v3-row.selected.is-split-peer-hover:hover {
+  background: color-mix(in srgb, var(--v3-accent) 14%, rgba(255, 255, 255, 0.11));
+  box-shadow:
+    0 3px 12px rgba(0, 0, 0, 0.38),
+    inset 0 0 0 1px color-mix(in srgb, var(--v3-accent) 46%, rgba(255, 255, 255, 0.16));
+  color: #ffffff;
+  z-index: 3;
 }
 
 .v3.collapsed .v3-space-pages-pill,

@@ -579,14 +579,23 @@ export class Host {
   app = new HerdrApp();
   btwAsk = askAgentBtw;
   private launchersCache: { at: number; list: ReturnType<typeof installedLaunchers> } | null = null;
+  // Built-ins need no executable discovery. Keep the last successful snapshot through refreshes.
+  private launcherSnapshot: Awaited<ReturnType<typeof installedLaunchers>> = LAUNCHERS
+    .filter(l => !l.argv.length).map(({ argv: _argv, ...option }) => option);
+  private observedLauncherProbe?: ReturnType<typeof installedLaunchers>;
   /** Installed programs, re-checked every 10 minutes so a newly installed agent shows up without a restart. */
   private get launchers(): ReturnType<typeof installedLaunchers> {
     if (!this.launchersCache || Date.now() - this.launchersCache.at > 10 * 60_000) {
       const list = installedLaunchers();
       this.launchersCache = { at: Date.now(), list };
-      list.catch(() => {
-        if (this.launchersCache?.list === list) this.launchersCache = null;
-      });
+    }
+    const { list } = this.launchersCache;
+    if (this.observedLauncherProbe !== list) {
+      this.observedLauncherProbe = list;
+      void list.then(
+        options => { if (this.launchersCache?.list === list) this.launcherSnapshot = options; },
+        () => { if (this.launchersCache?.list === list) this.launchersCache = null; },
+      );
     }
     return this.launchersCache.list;
   }
@@ -5800,7 +5809,7 @@ export class Host {
       return { sessions };
     },
     "spaces.list": async () => {
-      const launchers = await this.launchers;
+      void this.launchers; // Discover in parallel without blocking space reads.
       let spaces: Awaited<ReturnType<HerdrApp["spaces"]>> = [];
       let reason: string | undefined;
       let standalone = false;
@@ -5914,7 +5923,7 @@ export class Host {
       }
       return {
         spaces,
-        launchers,
+        launchers: this.launcherSnapshot,
         folders: this.suggestFolders(spaces.map((x) => x.folder)),
         canCreate: !reason,
         reason,
