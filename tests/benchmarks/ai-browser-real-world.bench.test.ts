@@ -296,5 +296,6 @@ test("Benchmark B1–B3: real headless Chromium whole-site OS exploration, async
 
   const finished = await engine.act({ ...ctx, op: "finish" });
   assert.ok(finished.ok, finished.note);
-  assert.equal(engine.listSpaces().length, 0, "All benchmark browser spaces must cleanly shut down");
+  const statusAfter = await engine.getStatus();
+  assert.equal(statusAfter.spaces.length, 0, "All benchmark browser spaces must cleanly shut down");
 });
