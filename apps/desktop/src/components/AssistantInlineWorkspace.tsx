@@ -320,6 +320,7 @@ export const AssistantDotCompanionCard = memo(function AssistantDotCompanionCard
   const toast = useToast();
   const name = useAssistantDisplayName();
   const connectors = assistantConfigStore.use(s => s.config?.connectors);
+  const connected = (connectors ?? []).filter(c => c.enabled).map(c => c.label).join("、");
   const socialCount = (connectors ?? []).filter(c => c.enabled && c.kind !== "rss").length;
   const agentMode = assistantDriverStore.use(s => s.mode === "agent");
   const driverBusy = assistantDriverStore.use(s => s.busy);
@@ -374,7 +375,7 @@ export const AssistantDotCompanionCard = memo(function AssistantDotCompanionCard
         <PocketButton size="sm" variant="soft" data-testid="dot-quick-memories" onClick={() => onSelectSpace("memories")}>
           <Sparkles size={14} /><span>{count == null ? "记忆" : `记忆 · ${count}`}</span>
         </PocketButton>
-        <PocketButton size="sm" variant="soft" data-testid="dot-subscriptions-btn" onClick={() => onSelectSpace("subscriptions")}>
+        <PocketButton size="sm" variant="soft" data-testid="dot-subscriptions-btn" title={connected || "查看消息订阅"} onClick={() => onSelectSpace("subscriptions")}>
           <Inbox size={14} /><span>消息订阅</span>
         </PocketButton>
         <PocketButton size="sm" variant="soft" data-testid="dot-connectors-btn" onClick={() => onSelectSpace("social")}>

@@ -3977,7 +3977,7 @@ export class CdpBrowserPool {
     const connectOpts = {
       ...opts,
       // Use the actual launch policy, never a shared browser's or a later environment value.
-      muteAudio: this.browserProc?.spawnargs.includes("--mute-audio") === true,
+      muteAudio: this.browserProc?.spawnargs?.includes("--mute-audio") === true,
       precomputedUa: this.cachedBrowserUa,
       onResolvedUa: (ua: { cleanUa: string; userAgentMetadata: ChromiumClientHintsMetadata }) => {
         this.cachedBrowserUa = ua;

@@ -190,9 +190,9 @@ test("local feed through the real browser and portal, without a shared profile",
     await wheel(0, -PAGE_STEP);
     assert.deepEqual(await state(), [0, 0]);
     await wheel(0, 1);
-    // Some compositors round tiny wheel inputs away. Clamp a full wheel against a one-pixel remainder.
-    await session.evalJson("document.querySelector('main').scrollTop = 1");
-    assert.deepEqual(await state(), [0, 1]);
+    // Some compositors round tiny wheel inputs away. Clamp a full wheel against a non-zero remainder above Linux wheel threshold.
+    await session.evalJson("document.querySelector('main').scrollTop = 40");
+    assert.deepEqual(await state(), [0, 40]);
     await wheel(0, -PAGE_STEP);
     assert.deepEqual(await state(), [0, 0]);
     await wheel(CARD_HEIGHT, 0);
