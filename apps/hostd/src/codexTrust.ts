@@ -233,7 +233,9 @@ const queues = new Map<string, Promise<void>>();
 // writer cannot hold up terminal startup. Only a demonstrably exited owner is reclaimable.
 const LOCK_BUDGET_MS = 2_000;
 const LOCK_POLL_MS = 10;
-const EDIT_RETRIES = 5;
+const EDIT_RETRIES = 8;
+const isWinTransientFsError = (code: string | undefined): boolean =>
+  process.platform === "win32" && (code === "EPERM" || code === "EBUSY" || code === "EACCES");
 async function lockConfig(file: string) {
   const lock = `${file}.project-lock`;
   const owner = join(lock, `${process.pid}-${randomUUID()}`);
@@ -242,29 +244,48 @@ async function lockConfig(file: string) {
     try {
       await mkdir(lock, { mode: 0o700 });
     } catch (error) {
-      if (fileError(error) !== "EEXIST" || performance.now() >= deadline) throw error;
-      try {
-        if (!(await lstat(lock)).isDirectory()) ambiguous();
-        const owners = await readdir(lock);
-        const token = owners.length === 1 && /^(\d+)-[a-f0-9-]{36}$/.exec(owners[0]!);
-        if (token) {
-          try { process.kill(Number(token[1]), 0); }
-          catch (e) {
-            if (fileError(e) === "ESRCH") {
-              // Unlink the unique token first, so two waiters cannot remove a successor.
-              await unlink(join(lock, token[0]));
-              await rmdir(lock);
-              continue;
+      const code = fileError(error);
+      if ((code !== "EEXIST" && !isWinTransientFsError(code)) || performance.now() >= deadline) throw error;
+      if (code === "EEXIST") {
+        try {
+          if (!(await lstat(lock)).isDirectory()) ambiguous();
+          const owners = await readdir(lock);
+          const token = owners.length === 1 && /^(\d+)-[a-f0-9-]{36}$/.exec(owners[0]!);
+          if (token) {
+            try { process.kill(Number(token[1]), 0); }
+            catch (e) {
+              if (fileError(e) === "ESRCH") {
+                // Unlink the unique token first, so two waiters cannot remove a successor.
+                await unlink(join(lock, token[0]));
+                await rmdir(lock);
+                continue;
+              }
             }
           }
+        } catch (e) {
+          const innerCode = fileError(e);
+          if (innerCode !== "ENOENT" && !isWinTransientFsError(innerCode)) throw e;
         }
-      } catch (e) { if (fileError(e) !== "ENOENT") throw e; }
+      }
       await delay(LOCK_POLL_MS * (1 + Math.random()));
       continue;
     }
     try { await writeFile(owner, "", { flag: "wx", mode: 0o600 }); }
-    catch (error) { await rmdir(lock); throw error; }
-    return async () => { await unlink(owner); await rmdir(lock); };
+    catch (error) { await rmdir(lock).catch(() => {}); throw error; }
+    return async () => {
+      await unlink(owner).catch((e) => { if (fileError(e) !== "ENOENT") throw e; });
+      for (let i = 0; i < EDIT_RETRIES; i += 1) {
+        try {
+          await rmdir(lock);
+          return;
+        } catch (e) {
+          const code = fileError(e);
+          if (code === "ENOENT") return;
+          if (!isWinTransientFsError(code) || i + 1 >= EDIT_RETRIES) throw e;
+          await delay(LOCK_POLL_MS * (1 + Math.random()));
+        }
+      }
+    };
   }
 }
 
@@ -285,10 +306,18 @@ async function update(file: string, paths: string[]): Promise<CodexTrustResult> 
       const old = await revision(file);
       let text = "";
       if (old) {
-        const input = await open(file, constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0) | (constants.O_NONBLOCK ?? 0));
         try {
-          text = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(await input.readFile());
-        } finally { await input.close(); }
+          const input = await open(file, constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0) | (constants.O_NONBLOCK ?? 0));
+          try {
+            text = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(await input.readFile());
+          } finally { await input.close(); }
+        } catch (error) {
+          if (isWinTransientFsError(fileError(error)) && attempt + 1 < EDIT_RETRIES) {
+            await delay(LOCK_POLL_MS * (1 + Math.random()));
+            continue;
+          }
+          throw error;
+        }
       }
       const edited = trustEdit(text, paths);
       if (edited === undefined) return { status: "trusted" };
@@ -306,7 +335,15 @@ async function update(file: string, paths: string[]): Promise<CodexTrustResult> 
           await output.sync();
         } finally { await output.close(); }
         if ((await revision(file))?.id !== old?.id) continue;
-        await rename(tmp, file);
+        try {
+          await rename(tmp, file);
+        } catch (error) {
+          if (isWinTransientFsError(fileError(error)) && attempt + 1 < EDIT_RETRIES) {
+            await delay(LOCK_POLL_MS * (1 + Math.random()));
+            continue;
+          }
+          throw error;
+        }
         return { status: "updated" };
       } finally {
         await unlink(tmp).catch(error => { if (fileError(error) !== "ENOENT") throw error; });
