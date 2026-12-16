@@ -40,10 +40,34 @@ function demoEndpoint(dist) {
   // Older bundles compare the server to one exact literal. Never boot a non-demo transport.
   const index = readFileSync(join(dist, "index.html"), "utf8");
   const scripts = [...index.matchAll(/<script\b[^>]*\bsrc=["']\/?(assets\/[\w.-]+\.js)["']/g)];
-  const bundles = scripts.map(([, name]) => readFileSync(join(dist, name), "utf8"));
-  const server = ["demo://pocket", "demo://local"].find(url => bundles.some(js => js.includes(url)));
+  const bundles = scripts.map(([, name]) => ({ name, js: readFileSync(join(dist, name), "utf8") }));
+  const server = ["demo://pocket", "demo://local"].find(url => bundles.some(({ js }) => js.includes(url)));
   if (!server) throw new Error("No supported demo session in desktop build. Refusing a live connection.");
-  return server;
+  // A non-pausing CDP logpoint on the demo RPC dispatcher proves the click sent a wake.
+  // A changed DOM flag alone is insufficient. Never rewrite or intercept a request or response.
+  const probes = bundles.flatMap(({ name, js }) => demoProbes(js).map(location => ({ name, ...location })));
+  return { server, probes };
+}
+
+export function demoProbes(js) {
+  const probes = [];
+  const methods = [...js.matchAll(/async\s+call\s*\(([^)]*)\)\s*\{/g)];
+  for (const [i, match] of methods.entries()) {
+    // The transport's call() may be followed by client code containing the same strings.
+    // Require actual dispatch comparisons against this method's second argument.
+    const params = match[1].split(",").map(part => part.trim());
+    if (params.length !== 3) continue;
+    const start = match.index + match[0].length;
+    const body = js.slice(start, methods[i + 1]?.index);
+    const branches = new Set();
+    for (const [, param, rpc] of body.matchAll(/\bif\s*\(\s*(?:String\(\s*)?([\w$]+)\s*\)?\s*===\s*["']([\w.]+)["']/g)) {
+      if (param === params[1]) branches.add(rpc);
+    }
+    if (!["session.events", "terminal.read", "session.wake"].every(rpc => branches.has(rpc))) continue;
+    const lines = js.slice(0, start).split("\n");
+    probes.push({ lineNumber: lines.length - 1, columnNumber: lines.at(-1).length });
+  }
+  return probes;
 }
 
 async function serve(dist) {
@@ -200,8 +224,7 @@ export function auditGeometry({ width, height, bar, center, items }) {
 
 // Sample only the requested surface (or its actual dialog shell), never a spinner, hover, or child button.
 // Start before mouse-down so a transient nested modal cannot be missed by the eventual DOM check.
-export function observeInteraction(selector) {
-  const modal = ".pk-modal,.pk-dialog";
+export function observeInteraction(selector, modal = ".pk-modal,.pk-dialog") {
   let modalAdded = document.querySelectorAll(modal).length;
   const observe = records => {
     for (const record of records) {
@@ -253,6 +276,100 @@ export function observeInteraction(selector) {
     for (const name of eventTypes) document.removeEventListener(name, logMotion, true);
     return { modalAdded, motionEvents, modalCount: document.querySelectorAll(modal).length, motion: [...records.values()] };
   };
+}
+
+// Run in the page. Observe the same sidebar row and its actual conversation across the wake.
+// Use the semantic boundary (the first awake frame), never a guessed network delay.
+export function observeDormant(rowSelector) {
+  const visible = el => el?.checkVisibility({ opacityProperty: true, visibilityProperty: true }) &&
+    el.getClientRects().length > 0 && el.getBoundingClientRect().width > 0;
+  const find = selector => [...document.querySelectorAll(selector)].find(visible);
+  const snapshot = () => {
+    const header = find(".v3-tabs-right");
+    const controls = [...header?.querySelectorAll('button,a,[role="button"],[role="menuitem"]') ?? []];
+    const recovery = controls.filter(el => el.matches(".is-restore-alert,.srec-trigger") ||
+      el.querySelector(".lucide-rotate-ccw") ||
+      /恢复|历史会话归档/.test([el.textContent, el.title, el.ariaLabel, el.dataset.tooltip].join(" ")));
+    const rows = [...document.querySelectorAll(rowSelector)].filter(visible);
+    const row = rows[0];
+    const icon = row?.querySelector("img.vendor-icon");
+    const title = row?.querySelector(".v3-agent-title");
+    const column = find(".agent-chat .t3-chat-column");
+    const user = column?.querySelector(".bubble-row.user .user-msg-body");
+    const assistant = column?.querySelector(".t3-assistant-body");
+    const input = find(".composer-textarea-stage textarea");
+    const rect = input?.getBoundingClientRect();
+    const hit = rect && document.elementFromPoint(rect.x + rect.width / 2, rect.y + rect.height / 2);
+    return {
+      header: Boolean(header && controls.length), recovery: recovery.length,
+      strip: Boolean(find('[data-testid="sidebar-sleeping-sessions"]')) ||
+        /休眠会话\s*[·•]|点进即恢复/.test(document.querySelector(".v3-sidebar")?.innerText ?? ""),
+      rows: rows.length, dormant: row?.dataset.dormant, selected: Boolean(row?.classList.contains("selected")),
+      title: visible(title) ? title.innerText.trim() : row?.title,
+      vendor: visible(icon) && icon.naturalWidth > 0 ? new URL(icon.currentSrc).pathname.split("/").pop() : "",
+      blocked: Boolean(row?.querySelector('.v3-need,.si-need,.blocked,[aria-label*="需要你"]') || row?.innerText.includes("需要你")),
+      waking: Boolean(find('[data-testid="agent-dormant-waking"]')),
+      history: Boolean(visible(user) && visible(assistant) && user.innerText.includes("角色模型") && assistant.innerText.includes("角色映射")),
+      editable: Boolean(input && !input.matches(":disabled,[aria-disabled=true]") && !input.readOnly && hit === input),
+    };
+  };
+  const states = [];
+  const start = performance.now();
+  let previous, request;
+  const sample = () => {
+    const state = snapshot();
+    const key = JSON.stringify(state);
+    if (key !== previous) {
+      states.push({ ...state, elapsedMs: performance.now() - start });
+      previous = key;
+    }
+    return state;
+  };
+  const tick = () => { sample(); request = requestAnimationFrame(tick); };
+  window.qaWakeCalls = [];
+  window.qaWake = { snapshot, finish: () => {
+    cancelAnimationFrame(request);
+    sample();
+    return { states, calls: window.qaWakeCalls, ...window.finishQaProbe() };
+  } };
+  tick();
+  return states[0];
+}
+
+export function auditDormant({ states, calls, modalCount, modalAdded }) {
+  const first = states[0], last = states.at(-1);
+  if (!first || states.some(s => !s.header || s.recovery !== 0 || s.strip)) throw new Error("manual recovery control or missing workbench header");
+  if (modalCount !== 0 || modalAdded !== 0) throw new Error("dialog appeared during dormant wake");
+  if (states.some(s => s.rows !== 1 || !s.title?.includes("模型角色与思考适配") || s.vendor !== "omp.webp" || s.blocked))
+    throw new Error("native dormant row lost its title, harness icon or idle status");
+  if (first.dormant !== "true" || first.selected || first.history || last.dormant !== "false" || !last.selected || last.waking)
+    throw new Error("expected a dormant → active transition on the selected row");
+  const awake = states.findIndex(s => s.dormant === "false");
+  if (states.slice(awake).some(s => s.dormant !== "false")) throw new Error("dormant state regressed after wake");
+  const ready = states.findIndex(s => s.selected && s.history);
+  if (states.some(s => s.waking && !s.history)) throw new Error("chat history unavailable while waking");
+  if (ready < 0 || ready > awake || !last.history) throw new Error("chat history missing at wake completion");
+  if (states.some(s => (s.waking || s.selected && s.history) && !s.editable)) throw new Error("composer locked during wake");
+  if (calls.length !== 1 || calls[0].method !== "session.wake" || calls[0].agent !== "dev-mac/hc:t5")
+    throw new Error("expected one session.wake for the clicked agent");
+}
+
+export async function withWakeObserver(send, location, run) {
+  await send("Debugger.enable");
+  let handle;
+  try {
+    handle = await send("Debugger.setBreakpointByUrl", {
+      ...location,
+      condition: '(arguments[1] === "session.wake" && window.qaWakeCalls.push({method: arguments[1], agent: arguments[2]?.agent}), false)',
+    });
+    if (handle.locations.length !== 1) throw new Error("Could not observe the live demo RPC dispatcher");
+    return await run();
+  } finally {
+    // Disabling the domain does not discard URL breakpoints across page navigations.
+    try {
+      if (handle?.breakpointId) await send("Debugger.removeBreakpoint", { breakpointId: handle.breakpointId });
+    } finally { await send("Debugger.disable"); }
+  }
 }
 
 export function auditMotion(records, requireTransition = false) {
@@ -318,7 +435,7 @@ const abilitiesBtn = byId("assistant-abilities-btn");
 const memoriesBtn = byId("assistant-memories-btn");
 const chatBtn = byId("assistant-chat-btn");
 
-async function exercise(send, url, server, dir, report) {
+async function exercise(send, url, { server, probes }, dir, report) {
   const { width, height, theme } = report;
   const ensureHealthy = () => { if (report.errors.length) throw new Error(report.errors[0]); };
   const evaluate = async expression => {
@@ -356,7 +473,7 @@ async function exercise(send, url, server, dir, report) {
     for (const type of ["keyDown", "keyUp"]) await send("Input.dispatchKeyEvent", { type, key: "Escape", code: "Escape", windowsVirtualKeyCode: 27 });
     await settle();
   };
-  const click = async (label, selector, expected, { motion, panel, overlay, title } = {}) => {
+  const click = async (label, selector, expected, { motion, panel, overlay, title, workbench } = {}) => {
     const point = await until(`${label} button ${selector}`, () => evaluate(`(${measure})(${JSON.stringify(selector)})`));
     if (!point.hit || point.clipped || point.left < 0 || point.top < 0 || point.right > width || point.bottom > height)
       throw new Error(`Cannot click ${label}: ${JSON.stringify(point)}`);
@@ -407,10 +524,10 @@ async function exercise(send, url, server, dir, report) {
     }
     if (!entry.changed) throw new Error(`${label} state reverted`);
     // Intentional overlays cover the header. Re-test header hit targets on dismissal.
-    if (!overlay) await audit(label);
+    if (!overlay && !workbench) await audit(label);
     return true;
   };
-  const shot = async name => {
+  const shot = async (name, reportAlias) => {
     if (name !== "failure") {
       await until("notifications to clear", () => evaluate(`!document.querySelector('.toast-item')`));
       await settle();
@@ -419,9 +536,60 @@ async function exercise(send, url, server, dir, report) {
     const { data } = await send("Page.captureScreenshot", { format: "png", fromSurface: true });
     const png = Buffer.from(data, "base64");
     if (png.readUInt32BE(16) !== width || png.readUInt32BE(20) !== height) throw new Error(`Wrong screenshot size: ${filename}`);
-    writeFileSync(join(dir, filename), png);
-    report.screenshots.push(filename);
-    report.artifacts.push({ filename, name, width, height, theme, bytes: png.length, sha256: createHash("sha256").update(png).digest("hex") });
+    const sha256 = createHash("sha256").update(png).digest("hex");
+    // Keep the original evidence names and explicitly identify identical copies used by the HTML builder.
+    for (const id of reportAlias ? [name, reportAlias] : [name]) {
+      const file = `${width}x${height}-${theme}-${id}.png`;
+      writeFileSync(join(dir, file), png);
+      report.screenshots.push(file);
+      report.artifacts.push({ filename: file, name: id, width, height, theme, bytes: png.length, sha256,
+        ...(id === name ? {} : { aliasOf: filename }) });
+    }
+  };
+  const workbench = async () => {
+    const work = { workbench: true };
+    const bar = ".v3-tabs-right";
+    const row = '.v3-sidebar .v3-agent[data-agent-key="dev-mac/hc:t5"]';
+    const expand = '.v3-sidebar button[aria-label="展开侧栏"]';
+    await click("return to work", byId("mode-switch-work"), `!${visible(stage)} && ${visible(bar)}`, work);
+    await shot("workbench", "work");
+    if (await shown(expand)) await click("expand sidebar", expand, visible(".v3-sidebar .v3-agent-title"), work);
+    const point = await evaluate(`(${measure})(${JSON.stringify(row)})`);
+    const modal = '.pk-modal,.pk-dialog,[role="dialog"],[aria-modal="true"],.srec-modal';
+    await evaluate(`(${observeInteraction})(null, ${JSON.stringify(modal)})`);
+    const first = await evaluate(`(${observeDormant})(${JSON.stringify(row)})`);
+    report.workbench = { states: [first] };
+    try {
+      if (!first.header || first.recovery || first.strip) report.violations.push("workbench: manual recovery UI or missing action bar");
+      if (!point || first.dormant !== "true") throw new Error("Missing native dormant demo row before activation");
+      await shot("dormant-before");
+      if (probes.length !== 1) throw new Error(`Expected one demo RPC dispatcher, found ${probes.length}`);
+      const { name, lineNumber, columnNumber } = probes[0];
+      await withWakeObserver(send, { url: new URL(name, url).href, lineNumber, columnNumber }, async () => {
+        await click("open dormant chat", row, `window.qaWake.snapshot().selected`, work);
+        await until("automatic session.wake", () => evaluate(`(() => {
+          const s = window.qaWake.snapshot();
+          return s.dormant === "false" && !s.waking;
+        })()`));
+        await shot("dormant-after");
+      });
+    } finally {
+      report.workbench = await evaluate("window.qaWake.finish()");
+    }
+    auditDormant(report.workbench);
+    if (await evaluate(`/\\bnot\\s*found\\b/i.test(document.body.innerText)`)) throw new Error("workbench: visible not found");
+    // Keep dormant-after untouched. Only after the wake verdict, tuck an unrelated demo
+    // handoff preview via its own button to provide a separate, unobstructed reading view.
+    const preview = byId("ai-browser-floating-pip");
+    const tuckAll = byId("aib-pip-tuck-all-btn");
+    if (await shown(preview)) {
+      await click("tuck demo preview", await shown(tuckAll) ? tuckAll : byId("aib-pip-tuck-btn"), `!${visible(preview)}`, work);
+      report.workbench.previewTucked = true;
+    }
+    const reading = await evaluate("window.qaWake.snapshot()");
+    if (!reading.selected || reading.dormant !== "false" || !reading.history || !reading.editable)
+      throw new Error("chat history or input lost after wake");
+    await shot("dormant-woken");
   };
   await send("Emulation.setDeviceMetricsOverride", { width, height, deviceScaleFactor: 1, mobile: false });
   await send("Emulation.setFocusEmulationEnabled", { enabled: true });
@@ -434,7 +602,7 @@ async function exercise(send, url, server, dir, report) {
     await settle();
     if (await shown(stage)) throw new Error("Expected a fresh demo work page before entering the assistant");
     await click("chat", entry, visible(`${stage} .asst-composer-wrap`));
-    await shot("chat");
+    await shot("chat", "assistant");
     // Verify simplified 3-tab center switcher labels (对话 / 记忆 / 能力) and zero retired copy or ugly sidebar sleeping block
     const navCheck = await evaluate(`(() => {
       const labels = Array.from(document.querySelectorAll('.v3-asst-switcher button'), b => b.textContent.trim());
@@ -514,7 +682,7 @@ async function exercise(send, url, server, dir, report) {
     }
     await closePanel("abilities");
     await openPanel("settings", byId("assistant-inline-config-btn"), byId("assistant-inline-config-space"));
-    await shot("settings");
+    await shot("settings", "config");
     const inspectSettings = async (container, guide) => {
       const data = await evaluate(`(() => {
       const el = document.querySelector('${container}');
@@ -558,6 +726,7 @@ async function exercise(send, url, server, dir, report) {
       await shot("settings-window-guide");
     }
     await click("close settings window", `${frame} [aria-label="关闭设置"]`, `!${visible(frame)}`);
+    await workbench();
     ensureHealthy();
   } catch (e) {
     if (!report.errors.includes(e.message)) report.errors.push(e.message);
@@ -603,9 +772,10 @@ async function main() {
   const { values } = parseArgs({ args: normalizeCliArgs(), options: {
     "screenshots-dir": { type: "string" }, "dist-dir": { type: "string" }, chrome: { type: "string" }, help: { type: "boolean" },
   } });
-  if (values.help) return console.log("ui-qa-clickthrough.mjs [--screenshots-dir PATH] [--dist-dir PATH] [--chrome PATH]");
+  if (values.help) return console.log("ui-qa-clickthrough.mjs [--screenshots-dir PATH] [--dist-dir PATH] [--chrome PATH]\nRuns assistant and workbench auto-wake checks in all six demo scenarios. Writes PNG files, screenshots.json and results.json.");
   const dist = resolve(values["dist-dir"] ?? join(REPO_ROOT, "apps/desktop/dist"));
-  const server = demoEndpoint(dist);
+  const demo = demoEndpoint(dist);
+  const { server } = demo;
   const dir = resolve(values["screenshots-dir"] ?? join(REPO_ROOT, "dist/ui-qa"));
   mkdirSync(dir, { recursive: true });
   const reports = [];
@@ -621,7 +791,7 @@ async function main() {
       for (const [width, height] of viewports) for (const theme of themes) {
         current = { width, height, theme, clicks: [], states: [], toasts: [], screenshots: [], artifacts: [], errors: [], violations: [] };
         reports.push(current);
-        await exercise(send, url, server, dir, current);
+        await exercise(send, url, demo, dir, current);
         current.errors.push(...current.violations);
         const label = `${width}x${height} ${theme}`;
         if (current.errors.length) console.error(`[ui] FAIL ${label} ${current.errors.join(" | ")}`);

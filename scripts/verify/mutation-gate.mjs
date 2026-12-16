@@ -3,10 +3,11 @@
 import { spawnSync } from "node:child_process";
 import { constants, cpSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { join, sep } from "node:path";
-import { isDirectRun, REPO_ROOT } from "./lib.mjs";
+import { isDirectRun, normalizeCliArgs, REPO_ROOT } from "./lib.mjs";
 
 const UI_GUARD = "tests/guardrails/brand-and-ui-qa-gates.test.ts";
 const DELIVERY_TEST = "tests/guardrails/delivery-report-and-qa-0333.test.ts";
+const WAKE_TEST = "tests/guardrails/seamless-dormant-no-manual-recovery.test.ts";
 const BRAND = "scripts/verify/brand-hygiene-watchdog.mjs";
 const REPORT = "scripts/verify/report-gate.mjs";
 const BROWSER = "scripts/verify/ui-qa-clickthrough.mjs";
@@ -60,10 +61,50 @@ const deliveryCases = [
   { id: "ui/allow-one-pixel", file: BROWSER, test: DELIVERY_TEST, target: /assistant centering rejects/,
     from: "Math.max(offset, symmetry) < 1", to: "Math.max(offset, symmetry) <= 1" },
   { id: "ui/ignore-transient-modal", file: BROWSER, test: DELIVERY_TEST, target: /drawer evidence rejects/,
-    from: "modalCount !== 0 || modalAdded !== 0", to: "modalCount !== 0" },
+    from: "modalCount !== 0 || modalAdded !== 0) throw new Error(`nested modal", to: "modalCount !== 0) throw new Error(`nested modal" },
   { id: "ui/skip-motion-proof", file: BROWSER, test: DELIVERY_TEST, target: /motion evidence needs/,
     from: "m.completed && m.intermediate", to: "m.completed" },
 ];
+
+// Keep every required slot in the denominator, including on a pre-integration branch.
+// Resolve the installation site from the actual sources, never a substitute fixture.
+function wakeCases() {
+  const host = "apps/hostd/src/host.ts";
+  const work = "apps/desktop/src/shell/ShellWork.tsx";
+  const read = file => existsSync(join(REPO_ROOT, file)) ? readFileSync(join(REPO_ROOT, file), "utf8") : "";
+  // Scope the fault to the send handler. A session.wake RPC may call the same helper.
+  const send = read(host).match(/^([ \t]*)["'](?:terminal|agent)\.send["']:\s*async\b[^]*?(?=^\1["'][\w.]+["']:\s*async\b)/m)?.[0];
+  const wake = /\bawait\s+(?:this\.)?[\w.]*?(?:wake|resume\w*dormant)\w*\s*\(/i;
+  const projection = [RESTORE, host].find(file => /\bdormant:\s*true\b/.test(read(file)));
+  const trust = "apps/hostd/src/codexTrust.ts";
+  const assignment = read(trust).match(/trust_level\s*=\s*\\?"trusted\\?"/)?.[0];
+  const header = read(work).match(/<div\s+className="v3-tabs-right"[^>]*>/)?.[0];
+  return [
+    { id: "trust/omit-trusted-level", file: trust, target: /workspace trust actually emits/,
+      from: assignment, to: assignment?.replace("trusted", "untrusted") },
+    { id: "dormant/lose-projection", file: projection, target: /dormant projections explicitly/,
+      from: projection && read(projection).match(/\bdormant:\s*true\b/)[0], to: "dormant: false" },
+    { id: "dormant/send-without-wake", file: host, target: /send handler resolves/,
+      from: send && wake.test(send) ? send : undefined, to: send?.replace(wake, "await Promise.resolve(") },
+    { id: "workbench/manual-recovery", file: work, target: /workbench header has no manual/,
+      from: header, to: `${header}<button onClick={() => openRecoveryModal()}>恢复</button>`,
+      pending: /is-restore-alert/.test(read(work)) },
+    { id: "acp/accept-late-notification", file: "apps/hostd/src/acpAssistantRunner.ts",
+      target: /completed prompt fences late notifications/,
+      from: 'matches && this.wire.pending?.method === "session/prompt" ? this.turn : undefined', to: "matches ? this.turn : undefined" },
+    { id: "workbench/allow-duplicate-wake", file: BROWSER, target: /workbench evidence rejects/,
+      from: "calls.length !== 1 || calls[0].method", to: "calls.length === 0 || calls[0].method" },
+    { id: "workbench/allow-delayed-history", file: BROWSER, target: /workbench evidence rejects/,
+      from: "ready < 0 || ready > awake || !last.history", to: "ready < 0 || !last.history" },
+    { id: "workbench/allow-locked-composer", file: BROWSER, target: /workbench evidence rejects/,
+      from: "s.waking || s.selected && s.history", to: "!s.waking && s.selected && s.history" },
+    ...["desktop", "mobile"].map(platform => {
+      const file = platform === "desktop" ? "apps/desktop/src/views/AgentsView.tsx" : "apps/mobile/src/components/chat.tsx";
+      return { id: `dormant/${platform}-omit-wake`, file, target: new RegExp(`${platform} opens dormant chat`),
+        from: read(file).match(/["']session\.wake["']/)?.[0], to: '"session.read"' };
+    }),
+  ].map(plan => ({ ...plan, test: WAKE_TEST }));
+}
 
 // This module is shipped. Losing it or its tests must not shrink the denominator.
 function continuationCases() {
@@ -112,7 +153,8 @@ export function classifyRun(status, events, target) {
 function snapshot(temp, plans) {
   const entries = new Set([
     "package.json", "tests/package.json", "tests/_seed.ts", "scripts/verify/lib.mjs", "apps/desktop/test/_loader.mjs",
-    ...plans.flatMap(plan => plan.test), ...plans.filter(plan => plan.file.endsWith(".mjs")).map(plan => plan.file),
+    "apps/mobile/src/components/chat.tsx", "apps/mobile/src/components/detail.tsx",
+    ...plans.flatMap(plan => plan.test), ...plans.filter(plan => plan.file?.endsWith(".mjs")).map(plan => plan.file),
   ]);
   for (const pkg of ["apps/hostd", "apps/desktop", "packages/protocol", "packages/update"]) {
     entries.add(`${pkg}/package.json`);
@@ -129,7 +171,7 @@ function snapshot(temp, plans) {
 }
 
 function runTests(temp, plan) {
-  const desktop = plan.file.startsWith("apps/desktop/");
+  const desktop = plan.test !== WAKE_TEST && plan.file.startsWith("apps/desktop/");
   const cwd = desktop ? join(temp, "apps/desktop") : temp;
   const tests = [plan.test].flat().map(rel => join(temp, rel));
   const args = ["--test", `--test-reporter=${import.meta.url}`, `--test-name-pattern=${plan.target.source}`, ...tests];
@@ -162,14 +204,25 @@ function exercise(temp, plan) {
 }
 
 function main() {
-  const plans = [...cases, ...continuationCases(), ...deliveryCases];
+  const args = normalizeCliArgs();
+  if (args.length === 1 && args[0] === "--help") {
+    console.log("mutation-gate.mjs — run all isolated pass → assertion → pass checks. Missing sites block release.");
+    return;
+  }
+  if (args.length) throw new Error(`Unknown option: ${args[0]}`);
+  const plans = [...cases, ...continuationCases(), ...deliveryCases, ...wakeCases()];
   const base = join(REPO_ROOT, "dist");
   mkdirSync(base, { recursive: true });
   const temp = mkdtempSync(join(base, "mutants-"));
-  let killed = 0, invalid = 0;
+  let killed = 0, invalid = 0, pending = 0;
   try {
     snapshot(temp, plans);
     for (const plan of plans) {
+      if (plan.pending || !plan.file || !plan.from) {
+        pending++;
+        console.error(`[mutation] PENDING ${plan.id}: missing integrated source or clean baseline (${plan.file ?? "dormant projection"}). Release blocked.`);
+        continue;
+      }
       try {
         if (exercise(temp, plan)) {
           killed++;
@@ -184,7 +237,7 @@ function main() {
     rmSync(temp, { recursive: true, force: true, maxRetries: 3 });
   }
   const total = plans.length;
-  console.log(`Final mutation score of ${100 * killed / total}% (${killed}/${total} killed, ${total - killed - invalid} survived, ${invalid} invalid)`);
+  console.log(`Final mutation score of ${100 * killed / total}% (${killed}/${total} killed, ${total - killed - invalid - pending} survived, ${invalid} invalid, ${pending} pending)`);
   if (!total || killed !== total) process.exitCode = 1;
 }
 
