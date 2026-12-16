@@ -28,13 +28,13 @@ import {
 } from "@herdr-pocket/protocol";
 import { CONFIG_DIR } from "./config.ts";
 import { checkFolder, resumeArgv, withProgramPath } from "./create.ts";
-import { returnedShell } from "./agentPty.ts";
+import { matchesPty, returnedShell } from "./agentPty.ts";
 import { HcAdapter, type HcTerminal } from "./hc.ts";
 import { IS_WINDOWS, programName } from "./platform.ts";
 import { argvSessionId } from "./sessionhint.ts";
 import { base } from "./util.ts";
 import { boundedMap } from "./boundedMap.ts";
-import { adoptCrashCuts, continueAfterLaunch, normalizeTsMs, type ContinueLaunch, type RestartContinueOptions } from "./restartContinue.ts";
+import { adoptCrashCuts, continueAfterLaunch, normalizeTsMs, waitForWakeReady, type ContinueLaunch, type RestartContinueOptions } from "./restartContinue.ts";
 
 export const RESTORE_STATE_PATH = join(CONFIG_DIR, "agent-restore.json");
 
@@ -56,6 +56,8 @@ const RECENT_RESUME_LOCK_TTL_MS = 45_000;
 const HEARTBEAT_SAVE_MS = 30 * 60 * 1000;
 const SAVE_DEBOUNCE_MS = 4_000;
 const WORKING_SIDECAR_DEBOUNCE_MS = 1_500;
+// Match the boot prompt check: include earlier command lines as well as the editable row.
+const SHELL_PROBE_LINES = 10;
 /** A short coordination wait can straddle shutdown. Keep each observed active session for three minutes. */
 const SHUTDOWN_TEARDOWN_WORKING_GRACE_MS = 180_000;
 /** Without a sidecar only the original short shutdown signal skew is reliable evidence. */
@@ -215,6 +217,8 @@ export interface PersistedAgentEntry {
    */
   observedBareShellPid?: number;
   observedBareShellBootKey?: string;
+  /** An idle timer retires automatic recovery only. Actual shell use also retires on-demand wake. */
+  passiveBareShell?: boolean;
   /**
    * Timestamp when the agent cleanly returned to a bare shell on the SAME `shellPid` (user `/exit`).
    * Persisted immediately so an immediate shutdown before the 15s grace period never resurrects it.
@@ -259,6 +263,8 @@ export interface SessionRestorerDeps extends RestartContinueOptions {
   listAllTerminals: () => Promise<HcTerminal[]>;
   /** Enables `keep: true` on a live terminal (`hc keep <addr>`). */
   setKeep: (address: string, enabled: boolean) => Promise<void>;
+  /** Called only with a validated launch folder, before the final terminal ownership check. */
+  prepareLaunchFolder?: (folder: string, harness: string) => void | Promise<void>;
   /** Sends a command into a revived bare shell terminal. */
   sendToTerminal: (address: string, cmd: string) => Promise<void>;
   /** Optional cleanup hook to close an idle replaced terminal after in-instance resume spawns cleanly. */
@@ -362,7 +368,7 @@ export function isActualBareShell(t: HcTerminal | undefined, agent?: Agent): boo
     const h = HcAdapter.harness(t).toLowerCase().replace(/^-+/, "");
     return SHELL_HARNESSES.has(h);
   }
-  return Boolean(agent?.isShell);
+  return Boolean(agent?.isShell || agent?.exitedToShell || agent?.dormant);
 }
 
 /** Normalizes harness aliases (`agy` -> `antigravity`, `claude-code` -> `claude`, etc.). */
@@ -477,17 +483,17 @@ export function extractSessionIdFromArgv(fgArgv?: readonly string[]): string | u
   for (let i = 1; i < fgArgv.length; i += 1) {
     const a = fgArgv[i]!;
     if (a === "--") break;
-    if (a === "--resume" || a === "-r" || a === "--session" || a === "--conversation") {
+    if (a === "--resume" || a === "--resume-id" || a === "-r" || a === "--session" || a === "--conversation") {
       const next = fgArgv[i + 1];
       if (next && SAFE_SESSION_ID_RE.test(next)) return next;
     }
-    for (const prefix of ["--resume=", "--session=", "--conversation="]) {
+    for (const prefix of ["--resume=", "--resume-id=", "--session=", "--conversation="]) {
       if (a.startsWith(prefix)) {
         const val = a.slice(prefix.length);
         if (SAFE_SESSION_ID_RE.test(val)) return val;
       }
     }
-    if (a === "resume" && i === 1) {
+    if (a === "resume" && (i === 1 || (i === 3 && fgArgv[1] === "-c" && fgArgv[2] === "tui.resume_cwd=current"))) {
       const next = fgArgv[i + 1];
       if (next && SAFE_SESSION_ID_RE.test(next)) return next;
     }
@@ -899,6 +905,11 @@ export class AgentSessionRestorer {
   private saveTimer: NodeJS.Timeout | null = null;
   private workingSidecarTimer: NodeJS.Timeout | null = null;
   private lastWorkingSidecarSig = "";
+  /** The identity exposed in the snapshot must still own this address at the first wake probe. */
+  private readonly dormantOwners = new WeakMap<Agent, HcTerminal>();
+  /** Only lives for one recovery pass. An explicit message takes the place of an unsent continuation. */
+  private readonly recoveryInput = new Map<string, "explicit" | "automatic">();
+  private readonly nativeActivity = new Map<string, AgentStatus>();
   private readonly recoveryStop = new AbortController();
   private crashCutsProbed = false;
   /** Immutable pre-reboot working addresses captured at startup before early `observe()` ticks can demote them. */
@@ -962,6 +973,7 @@ export class AgentSessionRestorer {
           if (entry.observedBareShellBootKey ? entry.observedBareShellBootKey !== boot : rebooted) {
             delete entry.observedBareShellPid;
             delete entry.observedBareShellBootKey;
+            delete entry.passiveBareShell;
           } else entry.observedBareShellBootKey = boot;
         }
         if (entry.lastStatus === "working" && entry.exitedToShellAt == null) {
@@ -1153,7 +1165,7 @@ export class AgentSessionRestorer {
     const recent: Record<string, number> = {};
     for (const [addr, e] of Object.entries(this.state.entries)) {
       if (e.exitedToShellAt != null) continue;
-      if (e.lastStatus === "working") working[addr] = e.lastWorkingAt ?? e.lastSeenAt ?? now;
+      if (e.lastStatus === "working" || (e.lastStatus === "blocked" && e.lastWorkingAt !== undefined)) working[addr] = e.lastWorkingAt ?? e.lastSeenAt ?? now;
       else if (e.lastWorkingAt && now >= e.lastWorkingAt && now - e.lastWorkingAt <= SHUTDOWN_TEARDOWN_WORKING_GRACE_MS) {
         recent[addr] = e.lastWorkingAt;
       }
@@ -1202,6 +1214,8 @@ export class AgentSessionRestorer {
         if (!addr || !val || typeof val !== "object" || Array.isArray(val)) continue;
         const e = val as Partial<PersistedAgentEntry>;
         if (typeof e.harness !== "string" || !e.harness.trim()) continue;
+        if ((e.sessionKey !== undefined && typeof e.sessionKey !== "string") ||
+            (e.sessionId !== undefined && typeof e.sessionId !== "string")) continue;
         const lastSeenAt = typeof e.lastSeenAt === "number" && Number.isFinite(e.lastSeenAt) ? e.lastSeenAt : 0;
         cleanEntries[addr] = {
           ...(e as PersistedAgentEntry),
@@ -1248,7 +1262,8 @@ export class AgentSessionRestorer {
       const recent = sidecar?.recentWorking?.working[addr];
       const correlated = recent !== undefined && (newest || recent === entry.lastWorkingAt) &&
         now >= recent && now - recent <= SHUTDOWN_TEARDOWN_WORKING_GRACE_MS;
-      const workAt = (newest ? sidecar.working[addr] : undefined) ?? (correlated ? recent : undefined);
+      const attention = !newest && entry.lastStatus === "blocked" && sidecar?.working[addr] ? entry.lastWorkingAt : undefined;
+      const workAt = (newest ? sidecar.working[addr] : attention) ?? (correlated ? recent : undefined);
       if (workAt !== undefined) {
         // Recovery prioritizes short coordination waits too. Only direct work evidence earns a badge.
         if ((!newest || sidecar.working[addr] === undefined) && entry.interruptedWorking === undefined)
@@ -1324,6 +1339,7 @@ export class AgentSessionRestorer {
           e.lastContinueKey ?? "",
           e.observedBareShellPid ?? 0,
           e.observedBareShellBootKey ?? "",
+          e.passiveBareShell,
           e.exitedToShellAt ? 1 : 0,
           e.exitedShellPid ?? 0,
         ]),
@@ -1456,6 +1472,21 @@ export class AgentSessionRestorer {
     }
   }
 
+  private activityOf(term: HcTerminal): AgentStatus | undefined {
+    if (!term.status || term.state === "finished" || HcAdapter.errored(term) || returnedShell(term)) return;
+    const status = term.status.state === "attention" ? "blocked" : HcAdapter.status(term);
+    if (status === "working" || status === "blocked") return status;
+  }
+
+  /** Compare native edges, since a quiet start may intentionally mask an attention flag in the UI. */
+  hasActivityEdge(terminals: ReadonlyMap<string, HcTerminal>): boolean {
+    for (const [address, term] of terminals) {
+      const status = this.activityOf(term);
+      if (status && this.nativeActivity.get(address) !== status) return true;
+    }
+    return false;
+  }
+
   /**
    * Event-driven observation called whenever `Host.publishNow()` builds a new snapshot.
    * Zero background polling; O(liveTerminals) with zero sorting/JSON serialization during steady-state work.
@@ -1474,13 +1505,17 @@ export class AgentSessionRestorer {
     const needPrefetch: Array<{ address: string; sessionKey: string }> = [];
     let structuralChanged = false;
     let workingSetChanged = false;
+    let persistActivityNow = false;
     let fastExitPersist = false;
     let shouldScheduleRecovery = false;
     let sameShellUpdated = false;
     const curBootKey = this.bootKey();
 
+    this.nativeActivity.clear();
     for (const [addr, t] of terminals.entries()) {
       if (t.state && t.state !== "live") continue;
+      const native = this.activityOf(t);
+      if (native) this.nativeActivity.set(addr, native);
       const agent = byLocal.get(addr);
       const bareShell = isActualBareShell(t, agent);
 
@@ -1505,6 +1540,15 @@ export class AgentSessionRestorer {
       if (bareShell) {
         const prev = this.state.entries[addr];
         if (!prev) continue;
+        // A reset may land between the last foreground frame and the first shell frame.
+        if (agent.sessionClearedAt !== undefined && agent.sessionClearedAt !== prev.sessionClearedAt) {
+          delete this.state.entries[addr];
+          this.bootWorkingAddrs.delete(addr);
+          this.bareNewShellSince.delete(addr);
+          this.sameShellSince.delete(addr);
+          structuralChanged = persistActivityNow = true;
+          continue;
+        }
         const sameCreated = !prev.createdMs || !t.created_ms || prev.createdMs === t.created_ms;
         const sameBoot = !prev.shellBootKey || prev.shellBootKey === curBootKey;
         if (typeof t.pid === "number" && t.pid === prev.shellPid && sameCreated && sameBoot) {
@@ -1552,6 +1596,7 @@ export class AgentSessionRestorer {
               // User left or kept using this revived shell past the recovery window: retire it from auto-resume.
               prev.observedBareShellPid = t.pid;
               prev.observedBareShellBootKey = curBootKey;
+              prev.passiveBareShell = true;
               this.bareNewShellSince.delete(addr);
               structuralChanged = true;
             }
@@ -1572,13 +1617,12 @@ export class AgentSessionRestorer {
         if (
           prevRevived &&
           typeof t.pid === "number" &&
-          typeof prevRevived.shellPid === "number" &&
-          (t.pid !== prevRevived.shellPid || (prevRevived.shellBootKey && prevRevived.shellBootKey !== curBootKey)) &&
           (!prevRevived.createdMs || !t.created_ms || prevRevived.createdMs === t.created_ms) &&
-          prevRevived.observedBareShellPid !== t.pid
+          (prevRevived.observedBareShellPid !== t.pid || prevRevived.passiveBareShell)
         ) {
           prevRevived.observedBareShellPid = t.pid;
           prevRevived.observedBareShellBootKey = curBootKey;
+          delete prevRevived.passiveBareShell;
           structuralChanged = true;
         }
         continue;
@@ -1590,30 +1634,35 @@ export class AgentSessionRestorer {
       const clearedAt = agent.sessionClearedAt;
       const newClear = clearedAt !== undefined && clearedAt !== (sameTerminal ? prev?.sessionClearedAt : undefined);
       const pendingClear = sameTerminal && prev?.sessionClearedAt !== undefined && !prev.sessionKey;
-      const keepPreviousSession = sameTerminal && !newClear;
+      const canonicalHarness = canonicalHarnessName(agent.harness);
+      const sameOwner = (!prev?.shellBootKey || prev.shellBootKey === curBootKey) &&
+        (prev?.shellPid == null || t.pid == null || prev.shellPid === t.pid);
+      // A new program on the same tab is not evidence that the previous conversation resumed.
+      const keepPreviousSession = sameTerminal && !newClear && !!prev &&
+        canonicalHarnessName(prev.harness) === canonicalHarness &&
+        ((sameOwner && !prev.exitedToShellAt) || prev.lastResumeKey === `${curBootKey}:${t.pid}`);
       if (newClear) fastExitPersist = true;
       // Prefer authoritative Uniflo sessionKey over heuristic argv extraction.
       const extractedId = sessionIdFromKey(rootKey) ??
         (clearedAt === undefined && !pendingClear ? extractSessionIdFromArgv(t.foreground?.argv) : undefined);
       const recoveryClearAt = clearedAt ?? (pendingClear && !rootKey ? prev?.sessionClearedAt : undefined);
-      const canonicalHarness = canonicalHarnessName(agent.harness);
       const synthesizedKey =
         !rootKey && extractedId && canonicalHarness ? `${canonicalHarness}:${extractedId}` : undefined;
       const safeFlags = extractSafeFlags(agent.harness, t.foreground?.argv);
       const createdMs = typeof t.created_ms === "number" ? t.created_ms : sameTerminal ? prev?.createdMs : undefined;
       const shellPid = typeof t.pid === "number" ? t.pid : sameTerminal ? prev?.shellPid : undefined;
       const keep = t.keep !== false;
-      const sessionKey = rootKey ?? (keepPreviousSession ? prev?.sessionKey : undefined) ?? synthesizedKey;
+      const sessionKey = rootKey ?? synthesizedKey ?? (keepPreviousSession ? prev?.sessionKey : undefined);
       const sessionId = extractedId ?? (keepPreviousSession ? prev?.sessionId : undefined);
       const cwd = agent.cwd ?? t.foreground?.cwd ?? t.cwd ?? (sameTerminal ? prev?.cwd : undefined);
       const where = agent.where ?? t.labels?.where ?? (sameTerminal ? prev?.where : undefined);
       const spaceId = t.labels?.["herdr.space"]?.trim() || (sameTerminal ? prev?.spaceId : undefined);
       const tabId = t.labels?.["herdr.tab"]?.trim() || (sameTerminal ? prev?.tabId : undefined);
-      const title = agent.title?.trim() || (sameTerminal ? prev?.title : undefined);
-      const model = agent.model?.trim() || (sameTerminal ? prev?.model : undefined);
+      const title = agent.title?.trim() || (keepPreviousSession ? prev?.title : undefined);
+      const model = agent.model?.trim() || (keepPreviousSession ? prev?.model : undefined);
       const nextSafeFlags = safeFlags.length
         ? safeFlags
-        : sameTerminal &&
+        : keepPreviousSession &&
             prev?.safeFlags?.length &&
             canonicalHarnessName(prev.harness) === canonicalHarness
           ? prev.safeFlags
@@ -1623,8 +1672,10 @@ export class AgentSessionRestorer {
           ? prev.cachedResumeArgv
           : undefined;
       const lastResumeKey = keepPreviousSession ? prev?.lastResumeKey : undefined;
-      const prevWasWorking = prev?.lastStatus === "working";
-      const nextIsWorking = agent.status === "working";
+      const prevWasWorking = prev?.lastStatus === "working" || (prev?.lastStatus === "blocked" && prev.lastWorkingAt != null);
+      // A pending decision can also be the last durable evidence of an unfinished turn.
+      const status = !agent.restoredQuiet && t.status?.state === "attention" ? "blocked" : agent.status;
+      const nextIsWorking = status === "working" || (status === "blocked" && !agent.errored);
       if (nextIsWorking && sessionKey && this.dismissedRecentKeys.delete(sessionKey)) structuralChanged = true;
       // A key-only record may gain its explicit ID when the resumed foreground first appears.
       const oldIdentity = prev && canonicalSessionIdentity(prev.harness, prev.sessionKey, prev.sessionId);
@@ -1632,8 +1683,10 @@ export class AgentSessionRestorer {
         (oldIdentity ? oldIdentity === canonicalSessionIdentity(agent.harness, sessionKey, sessionId)
           : prev.sessionKey === sessionKey && prev.sessionId === sessionId);
       if (!sameSession) this.bootWorkingAddrs.delete(addr);
+      if ((nextIsWorking && (!sameSession || !prevWasWorking || status !== prev?.lastStatus)) ||
+          (prevWasWorking && (!sameSession || status === "done" || agent.errored))) persistActivityNow = true;
       // A completed turn (unlike a temporary idle) closes this activity interval.
-      const lastWorkingAt = nextIsWorking ? now : sameSession && agent.status !== "done" ? prev?.lastWorkingAt : undefined;
+      const lastWorkingAt = nextIsWorking ? now : sameSession && agent.status !== "done" && !agent.errored ? prev?.lastWorkingAt : undefined;
 
       // When `herdr-core` itself restarts a previously non-working background agent across a reboot
       // (shellPid changed, live agent already running, previous state was NOT working), mark it quiet
@@ -1698,7 +1751,7 @@ export class AgentSessionRestorer {
         harness: agent.harness,
         ...(title ? { title } : {}),
         ...(model ? { model } : {}),
-        lastStatus: agent.status,
+        lastStatus: status,
         ...(lastWorkingAt !== undefined ? { lastWorkingAt } : {}),
         ...(sessionKey ? { sessionKey } : {}),
         ...(sessionId ? { sessionId } : {}),
@@ -1761,9 +1814,15 @@ export class AgentSessionRestorer {
       this.scheduleRecovery();
     }
 
-    if (workingSetChanged || fastExitPersist) {
-      this.scheduleWorkingSidecarSave();
+    if (persistActivityNow) {
+      // Never leave a new session's activity attached to the previous occupant after a power cut.
+      // Pure status edges only fsync the small sidecar. Batch all changed terminals in this snapshot.
+      if ((!structuralChanged && !this.dirty) || this.flushSave()) {
+        this.flushWorkingSidecar(true);
+        return;
+      }
     }
+    if (workingSetChanged || fastExitPersist) this.scheduleWorkingSidecarSave();
     if (structuralChanged) {
       this.scheduleSave(fastExitPersist ? Math.min(500, this.deps.saveDebounceMs ?? SAVE_DEBOUNCE_MS) : undefined);
     } else if (
@@ -1843,6 +1902,138 @@ export class AgentSessionRestorer {
     }
   }
 
+  /** Build the occupied set once per inventory, including foreground argv when the index is behind. */
+  projectInventory(agents: Agent[], terms: ReadonlyMap<string, HcTerminal>): Agent[] {
+    const occupied = agents.some(a => a.source === "hc" && (a.isShell || a.exitedToShell) && this.state.entries[a.localId])
+      ? this.collectLiveOccupancy(terms, agents).activeCanonicalIds : undefined;
+    return agents.map(agent => {
+      const term = agent.source === "hc" ? terms.get(agent.localId) : undefined;
+      return term ? this.projectDormant(agent, term, occupied) : agent;
+    });
+  }
+
+  /** Read-only projection. A shell may outlive its previous program, but not a changed PTY or a reset. */
+  projectDormant(agent: Agent, term: HcTerminal, occupied?: ReadonlySet<string>): Agent {
+    const entry = this.state.entries[agent.localId];
+    const bare = agent.isShell || agent.exitedToShell;
+    if (!entry || (!bare && (!entry.lastResumeKey || agent.sessionKey)) ||
+        entry.address !== term.address || term.state === "finished" || this.stopped ||
+        (entry.createdMs != null && term.created_ms !== entry.createdMs) ||
+        (agent.sessionClearedAt != null && agent.sessionClearedAt !== entry.sessionClearedAt) ||
+        !isResumableHarness(entry.harness)) return agent;
+    const id = entry.sessionId ?? sessionIdFromKey(entry.sessionKey);
+    if (typeof id !== "string" || !SAFE_SESSION_ID_RE.test(id)) return agent;
+    const identity = `${canonicalHarnessName(entry.harness)}:${id}`;
+    const sessionKey = this.canonicalSessionKey(entry.sessionKey) ?? identity;
+    if (canonicalSessionIdentity(entry.harness, sessionKey) !== identity || this.dismissedRecentKeys.has(sessionKey)) return agent;
+    if (!bare) {
+      // The index can lag a verified in-place resume. Bridge only the exact child argv, never a cwd guess.
+      if (entry.lastResumeKey === `${this.bootKey()}:${term.pid}` && !agent.sessionClearedAt && agent.programPid &&
+          canonicalHarnessName(agent.harness) === canonicalHarnessName(entry.harness) &&
+          extractSessionIdFromArgv(term.foreground?.argv) === id) return { ...agent, sessionKey };
+      return agent;
+    }
+    if (occupied?.has(identity) || !isActualBareShell(term, agent) || (term.foreground?.pid && term.pid && term.foreground.pid !== term.pid) ||
+        (entry.observedBareShellPid != null && entry.observedBareShellPid === term.pid && !entry.passiveBareShell)) return agent;
+    const reboot = !!entry.shellBootKey && entry.shellBootKey !== this.bootKey();
+    const exited = entry.exitedToShellAt != null || (!reboot && term.pid != null && entry.shellPid === term.pid);
+    const view: Agent = {
+      key: agent.key, deviceId: agent.deviceId, localId: agent.localId, source: agent.source,
+      harness: entry.harness, title: entry.title ?? agent.title, name: agent.name,
+      where: agent.where ?? entry.where, cwd: entry.cwd ?? agent.cwd, model: entry.model,
+      sessionKey, sessionClearedAt: entry.sessionClearedAt, updatedAt: agent.updatedAt,
+      status: "idle", isShell: false, restoredQuiet: true, dormant: true,
+      dormantReason: exited ? "exited" : reboot ? "reboot" : "sleeping",
+    };
+    this.dormantOwners.set(view, { ...term, labels: { ...term.labels }, argv: term.argv?.slice() });
+    return view;
+  }
+
+  /** Reserve the input before awaiting readiness. A passive focus never takes a turn away from boot. */
+  preferExplicitInput(agent: Agent): void {
+    if (!this.recoveryInFlight || agent.source !== "hc") return;
+    if (this.recoveryInput.get(agent.localId) === "automatic") throw new Error("正在提交续接消息，请稍后再发送");
+    this.recoveryInput.set(agent.localId, "explicit");
+  }
+
+  /** On-demand wake is in-place only. Manual restore's fallback to creating another tab is unsafe here. */
+  async wakeInPlace(agent: Agent): Promise<HcTerminal> {
+    const address = agent.localId;
+    const initial = this.dormantOwners.get(agent);
+    const entry = this.state.entries[address];
+    const key = agent.sessionKey;
+    const identity = canonicalSessionIdentity(agent.harness, key);
+    if (!initial?.pid || !entry || !key || !identity || !agent.dormant) throw new Error("休眠会话已变化，请刷新后重试");
+    const active = () => {
+      const current = this.state.entries[address];
+      return !this.stopped && this.deps.writable?.() !== false && !!current &&
+        current.sessionClearedAt === agent.sessionClearedAt && current.createdMs === entry.createdMs &&
+        canonicalSessionIdentity(current.harness, current.sessionKey, current.sessionId) === identity &&
+        !this.dismissedRecentKeys.has(key);
+    };
+    const verifyShell = () => {
+      const terms = this.deps.getTerminals();
+      const term = terms.get(address);
+      if (!active() || !term || !matchesPty(term, initial, agent.harness) || term.state === "finished" ||
+          !isActualBareShell(term) || (term.foreground?.pid && term.foreground.pid !== term.pid) ||
+          (entry.observedBareShellPid === term.pid && !entry.passiveBareShell)) throw new Error("原终端已变化，未启动会话");
+      const agents = this.deps.collectAgents();
+      const current = agents.find(a => a.key === agent.key);
+      const occupied = this.collectLiveOccupancy(terms, agents);
+      if (!current?.dormant || current.sessionKey !== key || occupied.activeCanonicalIds.has(identity)) {
+        throw new Error("会话已在其他位置运行或已切换");
+      }
+      return term;
+    };
+    const locks = this.claimResumeLock(address, key, identity);
+    let launched = false;
+    try {
+      // If an automatic or manual launch owns the same terminal, join its readiness checks only.
+      if (locks) {
+        await this.deps.refreshLiveTerminals();
+        verifyShell();
+        const resolved = await this.resolveValidatedResume(entry, await this.deps.installedLaunchers(), { preferCached: true });
+        if (!resolved || canonicalHarnessName(resolved.argv[0]!) !== canonicalHarnessName(agent.harness) ||
+            extractSessionIdFromArgv(resolved.argv) !== sessionIdFromKey(key)) throw new Error("无法确认原会话的启动命令");
+        await this.deps.refreshLiveTerminals();
+        verifyShell();
+        const tail = await this.deps.snapshotTerminalTail(address, SHELL_PROBE_LINES);
+        const owner = verifyShell();
+        const last = tail.trimEnd().split(/\r?\n/).at(-1) ?? "";
+        if (!parseShellPromptLine(last).isPrompt || hasPendingShellInput(tail) || hasPriorShellPrompts(tail)) {
+          throw new Error("终端正在使用或有未发送的输入");
+        }
+        const cmd = formatInPlaceResumeCommand(resolved.argv, resolved.cwd, owner.cwd, IS_WINDOWS, HcAdapter.harness(owner).toLowerCase());
+        const oldKey = entry.lastResumeKey;
+        entry.lastResumeKey = `${this.bootKey()}:${owner.pid}`;
+        if (!this.flushSave(true)) {
+          entry.lastResumeKey = oldKey;
+          throw new Error("无法保存唤醒记录");
+        }
+        this.deps.onQuietSessionRestored?.({ address, harness: entry.harness, prevStatus: entry.lastStatus, inPlace: true });
+        await this.deps.sendToTerminal(address, cmd);
+        launched = true;
+        if (this.state.entries[address] === entry) {
+          entry.interruptedWorking = false;
+          this.flushSave(true);
+        }
+      } else if (!this.inFlightResumeKeys.has(`term:${address}`) && !this.recentResumes.has(`term:${address}`)) {
+        throw new Error("会话正在其他终端恢复");
+      }
+      return await waitForWakeReady(this.deps, {
+        address, harness: agent.harness, initial, turn: initial.turn ?? 0, active, pendingInput: hasPendingShellInput,
+        matchesSession: (term, current) => {
+          const id = extractSessionIdFromArgv(term.foreground?.argv);
+          if (id && id !== sessionIdFromKey(key)) return false;
+          if (current?.sessionKey) return !current.dormant && current.sessionKey === key;
+          return id ? true : undefined;
+        },
+      }, this.recoveryStop.signal);
+    } finally {
+      if (locks) this.releaseResumeLock(locks, launched);
+    }
+  }
+
   /** Explicitly forgets a user-closed terminal so it will never be resurrected after a reboot. */
   forgetTerminal(address: string): void {
     const clean = address.trim();
@@ -1896,6 +2087,18 @@ export class AgentSessionRestorer {
   }
 
   private async resolveValidatedResume(
+    entry: Pick<PersistedAgentEntry, "harness" | "sessionKey" | "sessionId" | "safeFlags" | "cachedResumeArgv" | "cwd">,
+    installed: string[], opts?: { preferCached?: boolean },
+  ): Promise<{ argv: string[]; cwd?: string } | null> {
+    const resolved = await this.validatedCommand(entry, installed, opts);
+    if (resolved?.cwd && this.deps.prepareLaunchFolder) {
+      try { await this.deps.prepareLaunchFolder(resolved.cwd, entry.harness); }
+      catch { return null; }
+    }
+    return resolved;
+  }
+
+  private async validatedCommand(
     entry: Pick<PersistedAgentEntry, "harness" | "sessionKey" | "sessionId" | "safeFlags" | "cachedResumeArgv" | "cwd">,
     installed: string[],
     opts?: { preferCached?: boolean },
@@ -2837,12 +3040,16 @@ export class AgentSessionRestorer {
     if (this.crashCutsProbed || !this.previousStateSavedAt || this.deps.unifloReady?.() === false) return;
     this.crashCutsProbed = true;
     const tracked = new Map<string, string>();
+    // Older snapshots may only know the ID extracted from the launch command.
+    const storedKey = (entry: PersistedAgentEntry) => entry.sessionKey ??
+      (isResumableHarness(entry.harness) ? canonicalSessionIdentity(entry.harness, undefined, entry.sessionId) : undefined);
     for (const entry of sortEntriesForRecovery(Object.values(this.state.entries))) {
-      if (!entry.sessionKey || entry.exitedToShellAt != null) continue;
-      if (this.canonicalSessionKey(entry.sessionKey) !== entry.sessionKey) continue;
+      const key = storedKey(entry);
+      if (!key || entry.exitedToShellAt != null || this.dismissedRecentKeys.has(key)) continue;
+      if (this.canonicalSessionKey(key) !== key) continue;
       const terminal = this.deps.getTerminals().get(entry.address);
       if (terminal && terminal.state !== "finished" && !isActualBareShell(terminal)) continue;
-      tracked.set(entry.address, entry.sessionKey);
+      tracked.set(entry.address, key);
     }
     const { found, exited } = await adoptCrashCuts(this.deps, new Set(tracked.values()), this.now(), this.recoveryStop.signal, MAX_PERSISTED_ENTRIES);
     if (!this.recoveryEnabled()) return;
@@ -2850,7 +3057,7 @@ export class AgentSessionRestorer {
     let retired = false;
     for (const [address, key] of tracked) {
       const live = this.state.entries[address];
-      if (live?.sessionKey !== key || live.exitedToShellAt != null) continue;
+      if (!live || storedKey(live) !== key || live.exitedToShellAt != null || this.dismissedRecentKeys.has(key)) continue;
       const terminal = this.deps.getTerminals().get(address);
       if (terminal && terminal.state !== "finished" && !isActualBareShell(terminal)) continue;
       if (exited.has(key)) {
@@ -2882,7 +3089,7 @@ export class AgentSessionRestorer {
     const identity = `${harness}:${sessionId}`;
     const active = () => {
       const current = this.state.entries[address];
-      return this.recoveryEnabled() && this.deps.autoContinueEnabled?.() !== false &&
+      return this.recoveryInput.get(address) !== "explicit" && this.recoveryEnabled() && this.deps.autoContinueEnabled?.() !== false &&
         !!current && current.exitedToShellAt == null && current.sessionClearedAt === entry.sessionClearedAt &&
         canonicalSessionIdentity(current.harness, current.sessionKey, current.sessionId) === identity;
     };
@@ -2907,6 +3114,7 @@ export class AgentSessionRestorer {
           current.lastContinueKey = previous;
           return "persistence_failed";
         }
+        this.recoveryInput.set(address, "automatic");
       },
     };
   }
@@ -3096,6 +3304,7 @@ export class AgentSessionRestorer {
             if (typeof liveT.pid === "number") {
               entry.observedBareShellPid = liveT.pid;
               entry.observedBareShellBootKey = curBootKey;
+              entry.passiveBareShell = true;
               this.dirty = true;
               stateMutatedInPass = true;
             }
@@ -3151,12 +3360,13 @@ export class AgentSessionRestorer {
               return null;
             }
             const initial = { ...freshT };
-            const screenTail = await this.deps.snapshotTerminalTail(entry.address, 10).catch(() => "");
+            const screenTail = await this.deps.snapshotTerminalTail(entry.address, SHELL_PROBE_LINES).catch(() => "");
             const verifyMs = Date.now() - tVerify0;
             if (hasPendingShellInput(screenTail) || hasPriorShellPrompts(screenTail)) {
               if (typeof freshT.pid === "number") {
                 entry.observedBareShellPid = freshT.pid;
                 entry.observedBareShellBootKey = curBootKey;
+                delete entry.passiveBareShell;
                 this.dirty = true;
                 stateMutatedInPass = true;
               }
@@ -3430,8 +3640,13 @@ export class AgentSessionRestorer {
       }
 
       // Readiness must never serialize launches or stall quiet recovery behind a slow foreground.
-      const continuing = boundedMap(continuations, WORKING_WAVE_CONCURRENCY,
-        launch => continueAfterLaunch(this.deps, launch, this.recoveryStop.signal));
+      const continuing = boundedMap(continuations, WORKING_WAVE_CONCURRENCY, async launch => {
+        try {
+          await continueAfterLaunch(this.deps, launch, this.recoveryStop.signal);
+        } finally {
+          this.recoveryInput.delete(launch.address);
+        }
+      });
 
       // Phase 2: Background / non-working sessions.
       // In `working_only`, leave idle sessions asleep for on-demand resume.
@@ -3483,6 +3698,7 @@ export class AgentSessionRestorer {
         // Refresh `.bak` once at the end of a multi-agent pass instead of fsyncing twice per entry.
         this.flushSave(true);
       }
+      this.recoveryInput.clear();
       this.recoveryInFlight = false;
     }
   }

@@ -131,7 +131,7 @@ export async function adoptCrashCuts(
   return { found, exited };
 }
 
-export interface ContinueLaunch {
+export interface WakeLaunch {
   address: string;
   harness: string;
   initial?: HcTerminal;
@@ -139,6 +139,9 @@ export interface ContinueLaunch {
   active: () => boolean;
   matchesSession: (term: HcTerminal, agent?: Agent) => boolean | undefined;
   pendingInput: (screen: string) => boolean;
+}
+
+export interface ContinueLaunch extends WakeLaunch {
   /** Synchronous durable claim. Any rejection must veto the paste. */
   claim: (pid: number) => "already_sent" | "persistence_failed" | undefined;
 }
@@ -183,22 +186,22 @@ function editorRows(screen: string): string[] {
 }
 
 /** Require a positive empty editor. Never treat the last status/footer row as proof that the draft is empty. */
-function composer(screen: string, launch: ContinueLaunch): "empty" | "pending_input" | "waiting" {
+function composer(screen: string, launch: WakeLaunch): "empty" | "pending_input" | "waiting" {
   const rows = editorRows(screen);
   if (!rows.length) return launch.pendingInput(screen) ? "pending_input" : "waiting";
   return rows.length === 1 && rows[0]!.length === 1 && !launch.pendingInput(rows[0]!) ? "empty" : "pending_input";
 }
 
 /** Between paste and Enter the editor may echo the wrapped prompt. Reject unrelated edits and partial echoes. */
-function isPromptEcho(screen: string): boolean {
+function isPromptEcho(screen: string, text = CONTINUE_PROMPT): boolean {
   const draft = editorRows(screen).join("").slice(1);
-  return draft.replace(/\s/g, "") === CONTINUE_PROMPT.replace(/\s/g, "");
+  return draft.replace(/\s/g, "") === text.replace(/\s/g, "");
 }
 
 type Probe = { state: "waiting" | "already_running" | "changed" | "interaction" } | { state: "idle"; target: HcTerminal };
 
 /** Pin the PTY at launch and the first real child before reading its screen. Never follow a replacement. */
-function targetProbe(deps: SessionRestorerDeps, launch: ContinueLaunch): () => Probe {
+function targetProbe(deps: SessionRestorerDeps, launch: WakeLaunch, checkTurn = true): () => Probe {
   const expected = canonicalUnifloHarnessId(launch.harness) ?? launch.harness.toLowerCase();
   let previous = launch.initial;
   const first = previous?.foreground;
@@ -225,10 +228,12 @@ function targetProbe(deps: SessionRestorerDeps, launch: ContinueLaunch): () => P
     if (agent?.isShell || agent?.exitedToShell || (agent?.programPid && agent.programPid !== child) ||
         (agent && (canonicalUnifloHarnessId(agent.harness) ?? agent.harness.toLowerCase()) !== expected) ||
         matched === false) return { state: "changed" };
-    if (HcAdapter.status(t) === "working" || agent?.status === "working" || Math.max(t.turn ?? 0, agent?.turn ?? 0) > launch.turn) {
+    if (HcAdapter.status(t) === "working" || agent?.status === "working" ||
+        (checkTurn && Math.max(t.turn ?? 0, agent?.turn ?? 0) > launch.turn)) {
       return { state: "already_running" };
     }
-    if (HcAdapter.status(t) === "blocked" || agent?.status === "blocked" || agent?.statusKind || agent?.interaction || agent?.subscreen) {
+    if (HcAdapter.status(t) === "blocked" || t.status?.state === "attention" ||
+        agent?.status === "blocked" || agent?.statusKind || agent?.interaction || agent?.subscreen) {
       return { state: "interaction" };
     }
     if (!matched) return { state: "waiting" };
@@ -240,7 +245,7 @@ interface Ready { target: HcTerminal; screen: string }
 
 /** Readiness and post-send confirmation have separate deadlines. Neither may trigger a retry of a write. */
 async function waitForAgentReady(
-  deps: SessionRestorerDeps, launch: ContinueLaunch, probe: () => Probe, stop: AbortSignal, confirming = false,
+  deps: SessionRestorerDeps, launch: WakeLaunch, probe: () => Probe, stop: AbortSignal, confirming = false,
 ): Promise<Ready | string> {
   const budget = confirming ? Math.min(CONFIRM_MS, deps.continueConfirmTimeoutMs ?? CONFIRM_MS)
     : Math.min(READY_MS, deps.continueReadyTimeoutMs ?? READY_MS);
@@ -278,6 +283,26 @@ async function waitForAgentReady(
     return "timeout";
   });
   return result ?? "timeout";
+}
+
+/** A user wake shares boot readiness checks but never sends a synthetic continuation. */
+export async function waitForWakeReady(deps: SessionRestorerDeps, launch: WakeLaunch, stop: AbortSignal): Promise<HcTerminal> {
+  // A restored historical turn count vetoes synthetic continuation, not an explicit new user request.
+  const probe = targetProbe(deps, launch, false);
+  const result = await waitForAgentReady(deps, launch, probe, stop);
+  if (typeof result === "string" || probe().state !== "idle") {
+    throw new Error("会话尚未就绪或需要你确认，请检查终端后重试");
+  }
+  return result.target;
+}
+
+/** Recheck the actual editor before the paste and again before submitting it. */
+export function wakeEditorReady(raw: string, harness: string, pasted?: string): boolean {
+  const screen = visibleTail(raw, harness);
+  if (!screen || veto(screen)) return false;
+  if (pasted && isPromptEcho(screen, pasted)) return true;
+  const rows = editorRows(screen);
+  return !LOADING.test(screen) && rows.length === 1 && rows[0]!.length === 1;
 }
 
 export async function continueAfterLaunch(deps: SessionRestorerDeps, launch: ContinueLaunch, stop: AbortSignal): Promise<void> {

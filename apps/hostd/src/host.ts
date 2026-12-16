@@ -86,12 +86,13 @@ import { UnifloAdapter, harnessId, isTodoToolName } from "./uniflo.ts";
 import { parseLoopbackUnifloBind, UnifloDaemonSupervisor } from "./unifloSupervisor.ts";
 import { SessionHints, isFdSupportedHarness, type DarwinFdProbeTarget } from "./sessionhint.ts";
 import { ProcessStarts } from "./procstart.ts";
-import { AgentSessionRestorer, HOST_DEFAULT_MAX_RESUMES_PER_BOOT, MAX_RESTORE_DISMISS_IDS, MAX_RESTORE_ID_LENGTH } from "./sessionRestore.ts";
+import { AgentSessionRestorer, HOST_DEFAULT_MAX_RESUMES_PER_BOOT, MAX_RESTORE_DISMISS_IDS, MAX_RESTORE_ID_LENGTH, extractSessionIdFromArgv, sessionIdFromKey } from "./sessionRestore.ts";
+import { wakeEditorReady } from "./restartContinue.ts";
 import { buildSessionPageSnapshot, detectSessionPageRewind, type SessionPageSnapshot } from "./sessionRewind.ts";
 import { base, cleanTitle, debounce } from "./util.ts";
 import { InputWaits } from "./waiting.ts";
 import { typeFirstTask, type TypeTaskOptions } from "./firsttask.ts";
-import { waitingForAgent } from "./agentPty.ts";
+import { matchesPty, waitingForAgent } from "./agentPty.ts";
 import { ChunkedPutManager, FILES_DIR, HC_PUT_MAX_BYTES, checkFiles, isHcPutSizeLimitError, putLocal, putThrough, type CheckedFile } from "./put.ts";
 import { LogBuffer, clipChars, levelOf } from "./logbuf.ts";
 import { startHostTelemetry } from "./sysTelemetry.ts";
@@ -199,6 +200,8 @@ const MUTATING = new Set([
   "agent.peerMessage",
   "agent.operatorMessage",
   "terminal.send",
+  "agent.send",
+  "session.wake",
   "terminal.keys",
   "terminal.put",
   "terminal.putBegin",
@@ -506,6 +509,11 @@ function isExitedToShell(a: Agent): boolean {
   return Boolean((a as Agent & { exitedToShell?: boolean }).exitedToShell);
 }
 
+interface WakeBinding {
+  agent: Agent;
+  terminal: HcTerminal;
+}
+
 interface CodexScreenHint {
   signature: string;
   retryAt: number;
@@ -632,6 +640,9 @@ export class Host {
   private activeUploadRpcs = 0;
   toolUpdater: ToolUpdateManager;
   sessionRestorer: AgentSessionRestorer;
+  private waking = new Map<string, { initial: Agent; promise: Promise<WakeBinding> }>();
+  // The requester knows the pre-launch address/session. Local reply authorization still requires the new PID.
+  private peerWakeRecipients = new Map<string, PeerAgentRef>();
   private acpRunner = new AcpAssistantRunner();
   unifloSupervisor: UnifloDaemonSupervisor;
   private sendQueues = new Map<
@@ -884,7 +895,7 @@ export class Host {
       const todoTargets = this.agents.filter(
         (a) =>
           Boolean(a.sessionKey) &&
-          !a.isShell &&
+          !a.dormant && !a.isShell &&
           !a.exitedToShell &&
           (this.runtimeDemand.has(binding(a)) || a.status === "working" || !this.todos.has(a.sessionKey!)),
       );
@@ -1449,7 +1460,9 @@ export class Host {
     if (hc) {
       this.sources.push("hc");
       this.hc.on("change", () => {
-        this.publish();
+        // The activity edge cannot wait for a debounce which a rapid status stream can keep resetting.
+        if (this.sessionRestorer.hasActivityEdge(this.hc.terminals)) this.publishNow();
+        else this.publish();
         this.portal.observeTerminalsUpdated();
         const pidSig = this.terminalPidSig();
         if (pidSig !== this.lastTerminalPidSig) {
@@ -1625,7 +1638,8 @@ export class Host {
         }
       }
       const a = HcAdapter.toAgent(t, id, this.names);
-      const pid = t.foreground?.pid;
+      // A retained shell owner is not the program that wrote the conversation.
+      const pid = a.isShell || a.exitedToShell ? undefined : t.foreground?.pid;
       const resetPid = this.sessionClearedByAgent.get(a.key)?.pid;
       if (resetPid && pid && resetPid !== pid) {
         this.sessionClearedByAgent.delete(a.key);
@@ -1788,7 +1802,9 @@ export class Host {
       }
       const rawTerm = this.hc.terminals.get(next.localId);
       const quietRestore = this.quietRestoredByAddr.get(next.localId);
-      if (quietRestore && !next.isShell && !isExitedToShell(next)) {
+      if (quietRestore && !next.isShell && !isExitedToShell(next) && harnessId(quietRestore.harness) !== harnessId(next.harness)) {
+        this.quietRestoredByAddr.delete(next.localId);
+      } else if (quietRestore && !next.isShell && !isExitedToShell(next)) {
         // Silently advance `herdr.seen` if CLI startup bumped `turn` so background-restored idle sessions never flash `"done"`.
         if (rawTerm && HcAdapter.status(rawTerm) === "done") {
           const effectiveTurn = typeof rawTerm.turn === "number" && Number.isFinite(rawTerm.turn) && rawTerm.turn > 0 ? rawTerm.turn : 0;
@@ -1936,8 +1952,9 @@ export class Host {
     for (const k of this.recentTerminalInputIds.keys()) if (!liveKeys.has(k)) this.recentTerminalInputIds.delete(k);
     for (const k of this.lastTerminalResizeSeq.keys()) if (!liveKeys.has(k)) this.lastTerminalResizeSeq.delete(k);
     for (const k of this.resizeChains.keys()) if (!liveKeys.has(k)) this.resizeChains.delete(k);
-    const projected = enriched.map((raw) => {
-      const a = this.observedModels.project(raw);
+    const projected = this.sessionRestorer.projectInventory(enriched, this.hc.terminals).map((visible) => {
+      if (visible.dormant) return visible;
+      const a = this.observedModels.project(visible);
 
       const ports = this.agentPortsByKey.get(a.key);
       const next = ports && ports.length > 0 ? { ...a, listeningPorts: ports } : a;
@@ -1956,7 +1973,7 @@ export class Host {
   }
 
   private codexScreenSignature(a: Agent): string | undefined {
-    if (a.source !== "hc" || a.isShell || isExitedToShell(a) || harnessId(a.harness) !== "codex") return undefined;
+    if (a.source !== "hc" || a.dormant || a.isShell || isExitedToShell(a) || harnessId(a.harness) !== "codex") return undefined;
     const term = this.hc.terminals.get(a.localId);
     const fg = term?.foreground;
     const title = cleanTitle(term?.title);
@@ -2184,7 +2201,8 @@ export class Host {
       this.portsRefreshQueued = true;
       return;
     }
-    if (!this.agents.length || this.hc.terminals.size === 0) {
+    const live = this.agents.filter(a => !a.dormant);
+    if (!live.length || this.hc.terminals.size === 0) {
       if (this.agentPortsByKey.size > 0) {
         this.agentPortsByKey.clear();
         this.agentPortsSig = "";
@@ -2197,7 +2215,7 @@ export class Host {
     try {
       const excludedPorts = new Set<number>([7311]);
       if (this.direct.port) excludedPorts.add(this.direct.port);
-      const scanned = await scanAgentListeningPorts(this.agents, this.hc.terminals, { excludedPorts, processTable: this.readProcessTable });
+      const scanned = await scanAgentListeningPorts(live, this.hc.terminals, { excludedPorts, processTable: this.readProcessTable });
       const sig = this.computeAgentPortsSig(scanned);
       this.agentPortsByKey = scanned;
       if (sig !== this.agentPortsSig) {
@@ -2220,7 +2238,7 @@ export class Host {
     const targets: DarwinFdProbeTarget[] = [];
     const seen = new Set<number>();
     for (const a of agents) {
-      if (a.isShell || isExitedToShell(a)) continue;
+      if (a.dormant || a.isShell || isExitedToShell(a)) continue;
       const h = harnessId(a.harness);
       if (!isFdSupportedHarness(h)) continue;
       const pid = (a.source === "hc" ? this.hc.terminals.get(a.localId)?.foreground?.pid : undefined) ?? a.programPid;
@@ -2278,7 +2296,7 @@ export class Host {
     this.send({ type: "agents", agents: this.agents });
     const now = Date.now();
     const needsImmediateScan = this.agents.some((a) => {
-      if (a.source !== "hc" || a.isShell || isExitedToShell(a)) return false;
+      if (a.source !== "hc" || a.dormant || a.isShell || isExitedToShell(a)) return false;
       const sig = this.rawHcSig(a.localId, a);
       if (this.activeInteractionByAgent.get(a.key)?.rawSig === sig) return false;
       if (isFalseBlockedCandidate(a)) return true;
@@ -2445,7 +2463,7 @@ export class Host {
   }
 
   private hasActiveWork(): boolean {
-    return this.creatingPtys > 0 || this.sendQueues.size > 0 ||
+    return this.creatingPtys > 0 || this.sendQueues.size > 0 || this.waking.size > 0 ||
       this.agents.some((agent) => agent.status === "working" || agent.status === "blocked") ||
       this.activeUploadRpcs > 0 || this.chunkedPut.hasActiveUploads() || this.portal.hasActiveWatchers() ||
       getResidentAiBrowserEngine().hasOpenSpaces() ||
@@ -2534,8 +2552,18 @@ export class Host {
     try {
       const allow = this.opts.allow ?? [];
       if (allow.length && !allow.includes(f.from)) throw new RpcFailure("forbidden", "这台电脑没有授权给你");
-      const handler = Object.hasOwn(this.handlers, f.method)
-        ? (this.handlers as Record<string, Handler<any> | undefined>)[f.method]
+      // A chat-only caller must never fall through to literal shell input.
+      let method: string = f.method;
+      if (method === "agent.send") {
+        this.writable();
+        const target = this.resolve((f.params as { agent?: string } | undefined)?.agent);
+        if (target.isShell || target.exitedToShell || !isKnownAgentHarness(target.harness)) {
+          throw new RpcFailure("conflict", "目标终端没有可接收消息的会话");
+        }
+        method = "terminal.send";
+      }
+      const handler = Object.hasOwn(this.handlers, method)
+        ? (this.handlers as Record<string, Handler<any> | undefined>)[method]
         : undefined;
       if (!handler) throw new RpcFailure("unsupported", `unknown method ${f.method}`);
       const result = await handler((f.params ?? {}) as never, f.from);
@@ -3434,7 +3462,7 @@ export class Host {
     }
     if (req.action !== "reply" && req.action !== "tell") throw new Error("unknown peer operation");
     this.writable();
-    if (self.isShell || self.exitedToShell) throw new Error("not an active agent");
+    if (self.isShell || self.exitedToShell || self.dormant) throw new Error("not an active agent");
     const reply = req.action === "reply";
     let to;
     let liveTarget: Agent | undefined;
@@ -3453,7 +3481,7 @@ export class Host {
     const device = parseAgentKey(to.agent)!.deviceId;
     const message = {
       id: reply ? id : this.peerInbox.start(from, to),
-      from,
+      from: reply ? this.peerWakeRecipients.get(id) ?? from : from,
       to,
       text: req.text,
       reply,
@@ -3464,6 +3492,7 @@ export class Host {
     const result = device === this.deviceId ? await this.handlers["agent.peerMessage"](message, this.deviceId) : await this.call(device, "agent.peerMessage", message);
     if (reply) {
       this.peerInbox.forgetInbound(id);
+      this.peerWakeRecipients.delete(id);
     } else {
       if (this.peerSentTargetById.size >= Host.PEER_SENT_TARGET_CACHE_MAX) {
         const oldest = this.peerSentTargetById.keys().next().value;
@@ -4530,7 +4559,7 @@ export class Host {
     if (!this.agents.length) return;
     const now = Date.now();
     const inspectable = this.agents.filter((a) => {
-      if (a.isShell || isExitedToShell(a) || a.source !== "hc" || this.sendQueues.has(a.key)) return false;
+      if (a.dormant || a.isShell || isExitedToShell(a) || a.source !== "hc" || this.sendQueues.has(a.key)) return false;
       if (this.quietRestoredByAddr.has(a.localId)) return false;
       if (
         a.status === "working" ||
@@ -4733,9 +4762,72 @@ export class Host {
     if (typeof agent !== "string" || !agent) throw new RpcFailure("bad_request", "agent is required");
     const parsed = parseAgentKey(agent);
     if (parsed && parsed.deviceId !== this.deviceId) throw new RpcFailure("not_found", "这个 agent 不在这台电脑上");
-    const found = this.agents.find((a) => (parsed ? a.key === agent : a.localId === agent));
+    const found = this.agents.find((a) => parsed ? a.key === agent :
+      agent.startsWith("hc:") ? a.source === "hc" && a.localId === agent.slice(3) : a.localId === agent);
     if (!found) throw new RpcFailure("not_found", "找不到这个 agent，可能已经关掉了");
     return found;
+  }
+
+  /** All entry points join the same launch, even if a status update arrives before the child is ready. */
+  private wakeDormantAgent(a: Agent): Promise<WakeBinding> {
+    const current = this.waking.get(a.key);
+    if (current) {
+      if (a.sessionKey && current.initial.sessionKey !== a.sessionKey) throw new RpcFailure("conflict", "会话已切换");
+      return current.promise;
+    }
+    const promise = this.sessionRestorer.wakeInPlace(a).then(terminal => {
+      this.publishNow();
+      const agent = this.resolve(a.key);
+      if (agent.dormant || agent.isShell || agent.exitedToShell || !agent.programPid ||
+          agent.programPid !== terminal.foreground?.pid || agent.sessionKey !== a.sessionKey ||
+          agent.sessionClearedAt !== a.sessionClearedAt) throw new RpcFailure("conflict", "原会话已切换");
+      return { agent, terminal };
+    }).catch(error => {
+      // A child waiting on a real prompt must replace the sleeping snapshot even if no text was sent.
+      this.quietRestoredByAddr.delete(a.localId);
+      this.publishNow();
+      throw error;
+    }).finally(() => { this.waking.delete(a.key); });
+    this.waking.set(a.key, { initial: a, promise });
+    return promise;
+  }
+
+  /** A delivery may race the first child snapshot. Only the original reference can follow the pending wake. */
+  private matchesWakeRecipient(ref: PeerAgentRef, live: Agent): boolean {
+    if (sameRef(ref, peerRef(live))) return true;
+    const pending = this.waking.get(live.key);
+    return !!pending && sameRef(ref, peerRef(pending.initial)) && (!live.sessionKey || live.sessionKey === ref.sessionKey);
+  }
+
+  /** Preserve the verified child across queue waits, attachment, paste and Enter. */
+  private async sendAwoken(wake: WakeBinding, text: string, enter: boolean, check?: () => void): Promise<void> {
+    const { agent, terminal } = wake;
+    const expectedId = sessionIdFromKey(agent.sessionKey);
+    const hadArgv = !!extractSessionIdFromArgv(terminal.foreground?.argv);
+    const checkTarget = () => {
+      check?.();
+      const current = this.resolve(agent.key);
+      const term = this.hc.terminals.get(agent.localId);
+      const currentId = extractSessionIdFromArgv(term?.foreground?.argv);
+      const reset = this.sessionClearedByAgent.get(agent.key);
+      if ((reset && reset.at !== agent.sessionClearedAt) || ((hadArgv || currentId) && currentId !== expectedId) ||
+          this.stopped || !term || !matchesPty(term, terminal, agent.harness) || term.state === "finished" ||
+          term.foreground?.pid !== agent.programPid || HcAdapter.status(term) === "blocked" || term.status?.state === "attention" ||
+          current.dormant || current.isShell || current.exitedToShell || current.interaction || current.subscreen ||
+          !sameRef(peerRef(agent), peerRef(current))) throw new RpcFailure("conflict", "目标会话已变化或暂时无法接收消息");
+    };
+    let pasted = false;
+    const verifyForeground = async () => {
+      const [screen] = await Promise.all([this.hc.snapshotWithMeta(agent.localId, 0), this.hc.list()]);
+      checkTarget();
+      if (!wakeEditorReady(screen?.ansi ?? "", agent.harness, pasted ? text : undefined)) {
+        throw new RpcFailure("conflict", "请先处理终端中的输入或确认提示");
+      }
+      pasted = true;
+    };
+    checkTarget();
+    await this.hc.send(agent.localId, text, enter, { harness: agent.harness, checkTarget, verifyForeground }, terminal);
+    this.quietRestoredByAddr.delete(agent.localId);
   }
 
   /**
@@ -5227,10 +5319,29 @@ export class Host {
       const lines = Math.min(Math.max(Number(p.lines ?? 200) || 200, 0), 2000);
       return a.source === "hc" ? this.hc.read(a.localId, lines) : this.herdr.read(a.localId, lines);
     },
+    "session.wake": async p => {
+      this.writable();
+      if (p.reason !== undefined && !["activate", "send", "focus"].includes(p.reason)) throw new RpcFailure("bad_request", "无效的唤醒方式");
+      const a = this.resolve(p.agent);
+      const info = { agentKey: a.key, ...(a.sessionKey ? { sessionKey: a.sessionKey } : {}) };
+      if (!a.dormant && !this.waking.has(a.key)) {
+        if (a.isShell || a.exitedToShell || !isKnownAgentHarness(a.harness)) return { ...info, ok: false, status: "noop" };
+        return { ...info, ok: true, status: "live" };
+      }
+      try {
+        const { agent } = await this.wakeDormantAgent(a);
+        return { ok: true, status: "resumed", agentKey: agent.key, sessionKey: agent.sessionKey };
+      } catch {
+        return { ...info, ok: false, status: "noop", error: "无法在原终端唤醒会话，请检查终端状态" };
+      }
+    },
     "terminal.send": async (p, from) => {
       this.writable();
-      const a = this.resolve(p.agent);
+      const initial = this.resolve(p.agent);
       if (typeof p.text !== "string" || p.text.length > 20_000) throw new RpcFailure("bad_request", "text is required");
+      this.sessionRestorer.preferExplicitInput(initial);
+      const wake = initial.dormant || this.waking.has(initial.key) ? await this.wakeDormantAgent(initial) : undefined;
+      const a = wake?.agent ?? initial;
       // Capture host-authoritative causal watermark strictly BEFORE injecting text into PTY (<0.1ms in-memory).
       // Included for all viewer clients (`from !== "relay"`) and any agent bound to a Uniflo session.
       const hostTs = Date.now();
@@ -5285,8 +5396,14 @@ export class Host {
         status !== "blocked";
       if (shouldExecuteSlash) {
         return await this.enqueueSerializedTask(a, p.text, async () => {
-          const transport =
-            a.source === "hc"
+          const transport = wake
+            ? {
+                send: () => this.sendAwoken(wake, p.text, true),
+                snapshotText: this.hc.snapshotText.bind(this.hc),
+                keys: this.hc.keys.bind(this.hc),
+                dismissSubscreens: this.hc.dismissSubscreens.bind(this.hc),
+              }
+            : a.source === "hc"
               ? this.hc
               : {
                   send: (localId: string, text: string, enter = true) => this.herdr.send(localId, text, enter),
@@ -5325,6 +5442,14 @@ export class Host {
             ...(commandEffect ? { commandEffect } : {}),
           };
         });
+      }
+      if (wake) {
+        await this.enqueueSerializedTask(a, p.text, () => this.sendAwoken(wake, p.text, p.enter !== false));
+        if (p.enter !== false) {
+          this.portal.observeSubmittedCommand(a, p.text, "user_send");
+          this.bumpForegroundGen(a.key);
+        }
+        return { ok: true as const, position: 0, agentStatus: status, waiting: false, ...causalWatermark };
       }
       if (a.source === "hc") this.quietRestoredByAddr.delete(a.localId);
       const delivery = p.delivery === "steer" ? "steer" : "auto";
@@ -6294,9 +6419,12 @@ export class Host {
       this.writable();
       checkPeerText(p.text);
       const a = this.resolve(p.target?.agent);
+      if (!this.matchesWakeRecipient(p.target, a)) throw new RpcFailure("conflict", "目标会话已变化");
+      this.sessionRestorer.preferExplicitInput(a);
+      const wake = a.dormant || this.waking.has(a.key) ? await this.wakeDormantAgent(a) : undefined;
       await this.enqueueSerializedTask(a, "operator message", async () => {
         const live = this.resolve(a.key);
-        if (!sameRef(p.target, peerRef(live)) || !(live.programPid || live.sessionKey) || live.isShell || live.exitedToShell ||
+        if (!sameRef(wake ? peerRef(wake.agent) : p.target, peerRef(live)) || !(live.programPid || live.sessionKey) || live.isShell || live.exitedToShell ||
             live.status === "blocked" || live.status === "unknown" || live.interaction || live.subscreen || !isKnownAgentHarness(live.harness)) {
           throw new RpcFailure("conflict", "目标会话已变化或暂时无法接收消息");
         }
@@ -6305,7 +6433,8 @@ export class Host {
           if (!term || !live.programPid || term.foreground?.pid !== live.programPid || HcAdapter.status(term) === "blocked") {
             throw new RpcFailure("conflict", "目标进程已变化");
           }
-          await this.hc.send(live.localId, p.text, true, {harness:live.harness});
+          if (wake) await this.sendAwoken(wake, p.text, true);
+          else await this.hc.send(live.localId, p.text, true, {harness:live.harness});
         } else if (live.source === "herdr") await this.herdr.send(live.localId, p.text, true);
         else throw new RpcFailure("unsupported", "目标会话不可写");
       });
@@ -6315,9 +6444,11 @@ export class Host {
       this.writable();
       if (typeof p.from?.agent !== "string" || typeof p.to?.agent !== "string" || !/^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i.test(p.id) || parseAgentKey(p.from?.agent ?? "")?.deviceId !== device) throw new RpcFailure("forbidden", "invalid peer envelope");
       const a = this.resolve(p.to?.agent);
+      let wake: WakeBinding | undefined;
       const validate = () => {
         const live = this.resolve(a.key);
-        if (!sameRef(p.to, peerRef(live)) || (!live.programPid && !live.sessionKey) || live.isShell || live.exitedToShell || !isKnownAgentHarness(live.harness)) throw new RpcFailure("not_found", "agent instance changed");
+        const bound = wake ? sameRef(peerRef(wake.agent), peerRef(live)) : this.matchesWakeRecipient(p.to, live);
+        if (!bound || (!live.programPid && !live.sessionKey) || live.isShell || live.exitedToShell || !isKnownAgentHarness(live.harness)) throw new RpcFailure("not_found", "agent instance changed");
         return live;
       };
       validate();
@@ -6327,6 +6458,8 @@ export class Host {
         // actually receive `hrp agents reply` without blind receipt polling.
         if ((this.sendQueues.get(a.key)?.length ?? 0) < PEER_QUEUE_LIMIT) {
           try {
+            this.sessionRestorer.preferExplicitInput(a);
+            if (a.dormant || this.waking.has(a.key)) wake = await this.wakeDormantAgent(a);
             await this.enqueueSerializedTask(a, "peer reply", async () => {
               const checkTarget = () => {
                 const live = validate();
@@ -6349,7 +6482,8 @@ export class Host {
               });
               const cap = getHarnessPeerSteerCapability(target.harness);
               const replyPayload = peerReplyEnvelope(p.id, p.from.agent, p.text);
-              if (target.source === "hc") {
+              if (wake) await this.sendAwoken(wake, replyPayload, true, checkTarget);
+              else if (target.source === "hc") {
                 await this.hc.send(target.localId, replyPayload, true, { harness: target.harness, checkTarget });
                 if (deliveryMode === "steer_active" && cap.steerKey) {
                   await this.steerHcTerminalActive(checkTarget, cap.steerKey);
@@ -6366,10 +6500,20 @@ export class Host {
       }
 
       const sender = device === this.deviceId ? this.agents.find(x => x.key === p.from.agent) : this.remoteAgents.get(device)?.find(x => x.key === p.from.agent);
-      if (!sender || !isKnownAgentHarness(sender.harness) || sender.isShell || sender.exitedToShell || !sameRef(p.from, peerRef(sender))) throw new RpcFailure("forbidden", "unknown sending instance");
+      if (!sender || sender.dormant || !isKnownAgentHarness(sender.harness) || sender.isShell || sender.exitedToShell || !sameRef(p.from, peerRef(sender))) throw new RpcFailure("forbidden", "unknown sending instance");
       this.checkPeerTell(p.text, sender.key, a.key);
       if ((this.sendQueues.get(a.key)?.length ?? 0) >= PEER_QUEUE_LIMIT) throw new RpcFailure("conflict", "peer queue full");
-      this.peerInbox.store(p.id, p.from, p.to);
+      this.sessionRestorer.preferExplicitInput(a);
+      if (a.dormant || this.waking.has(a.key)) {
+        wake = await this.wakeDormantAgent(a);
+        validate();
+        if ((this.sendQueues.get(a.key)?.length ?? 0) >= PEER_QUEUE_LIMIT) throw new RpcFailure("conflict", "peer queue full");
+      }
+      this.peerInbox.store(p.id, p.from, wake ? peerRef(wake.agent) : p.to);
+      if (wake) {
+        if (this.peerWakeRecipients.size >= Host.PEER_SENT_TARGET_CACHE_MAX) this.peerWakeRecipients.delete(this.peerWakeRecipients.keys().next().value!);
+        this.peerWakeRecipients.set(p.id, p.to);
+      }
       let steered = false;
       let steerMode: PeerSteerMode = "idle";
       try {
@@ -6403,7 +6547,8 @@ export class Host {
             ...(p.requiresReply ? { requiresReply: true } : {}),
           }, peerRef(target), envelope, watermark);
           try {
-            if (target.source === "hc") {
+            if (wake) await this.sendAwoken(wake, envelope, true, checkTarget);
+            else if (target.source === "hc") {
               await this.hc.send(target.localId, envelope, true, { harness: target.harness, checkTarget });
               if (deliveryMode === "steer_active" && cap.steerKey) {
                 const steerOutcome = await this.steerHcTerminalActive(checkTarget, cap.steerKey);
@@ -6425,7 +6570,7 @@ export class Host {
             throw error;
           }
         });
-      } catch (e) { this.peerInbox.forgetInbound(p.id); throw e; }
+      } catch (e) { this.peerInbox.forgetInbound(p.id); this.peerWakeRecipients.delete(p.id); throw e; }
       return { ok: true, delivery: "submitted", steered, steerMode };
     },
     "agent.runtime": async (p) => {
@@ -7556,6 +7701,7 @@ export class Host {
         sessionKey: typeof p?.sessionKey === "string" ? p.sessionKey.slice(0, 200) : undefined,
         all: p?.all === true,
       });
+      if (dismissed) this.publishNow();
       return { ok: true as const, dismissed };
     },
     "subagent.send": async (p) => {

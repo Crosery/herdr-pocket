@@ -167,6 +167,9 @@ export interface Agent {
   turn?: number;
   /** True for plain shells; the app hides them by default. */
   isShell: boolean;
+  /** A saved conversation on this terminal, readable before its program starts. */
+  dormant?: boolean;
+  dormantReason?: "reboot" | "exited" | "sleeping";
   /**
    * True when hostd quietly auto-restored a previously non-working session in the background.
    * Clients and the assistant suppress "needs attention" / "completed" popups until the user interacts with it.
@@ -1419,6 +1422,11 @@ export interface RpcMethods {
   "terminal.putFinish": { params: { uploadId: string }; result: { path: string } };
   /** Aborts an incomplete large-file upload and cleans up its staging directory. */
   "terminal.putAbort": { params: { uploadId: string }; result: { ok: true } };
+  /** Resume the saved conversation on the same terminal, or return the existing live binding. */
+  "session.wake": {
+    params: { agent: string; reason?: "activate" | "send" | "focus" };
+    result: { ok: boolean; status: "live" | "waking" | "resumed" | "noop"; agentKey: string; sessionKey?: string; error?: string };
+  };
   /** Conversation of the agent's matched Uniflo session, newest last. */
   "session.events": {
     /** `sub`: read a subagent session of this agent instead (from `session.children`). */
