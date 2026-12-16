@@ -620,6 +620,7 @@ export const AssistantAvatarChooser = memo(function AssistantAvatarChooser({
                   </button>
                   {PRIMARY_AVATAR_TILES.map((ch, idx) => {
                     const active = avatarId === ch.id;
+                    const colOffset = ((idx + 1) % 4) - 1.5;
                     return (
                       <button
                         key={ch.id}
@@ -629,6 +630,10 @@ export const AssistantAvatarChooser = memo(function AssistantAvatarChooser({
                         aria-label={`选择头像 ${idx + 1}`}
                         data-style-id={ch.id}
                         className={`asst-companion-tile${active ? " is-active" : ""}`}
+                        style={{
+                          ["--reel-x" as string]: `${Math.round(-colOffset * 10)}px`,
+                          ["--reel-rot" as string]: `${Math.round(-colOffset * 3)}deg`,
+                        }}
                         onClick={() => handleCharacterPick(ch.id)}
                       >
                         <img
@@ -636,7 +641,7 @@ export const AssistantAvatarChooser = memo(function AssistantAvatarChooser({
                           alt={ch.name}
                           width={64}
                           height={64}
-                          className="asst-companion-tile-img"
+                          className="asst-companion-tile-img asst-avatar-reel-img"
                         />
                         {active ? (
                           <span className="asst-companion-tile-badge" aria-hidden="true">

@@ -170,15 +170,31 @@ test("local feed through the real browser and portal, without a shared profile",
     assert.deepEqual(mute, Array.from({length: 4}, () => [true, true]));
   });
   await t.test("scrolling a nested feed reports its movement even if the window stays put", async () => {
-    await session.evalJson(`document.querySelector('main').style.cssText='overflow:auto;height:100vh'; window.scrollTo(0,0)`);
+    await session.evalJson(`(async () => {
+      document.documentElement.style.overflow = 'hidden';
+      document.body.style.overflow = 'hidden';
+      const main = document.querySelector('main');
+      main.style.cssText = 'position:fixed;inset:0;overflow:auto;overscroll-behavior:contain';
+      window.scrollTo(0, 0);
+      main.scrollTo(0, 0);
+      await new Promise(r => requestAnimationFrame(() => requestAnimationFrame(r)));
+    })()`);
     const inner = await measure("nestedScroll", () => engine.act({ ...context, op: "scroll", deltaY: PAGE_STEP, snapshotAfter: true }));
     assert.deepEqual(await session.evalJson("[scrollY,document.querySelector('main').scrollTop]"), [0, PAGE_STEP]);
     assert.ok(inner.snapshot?.includes("第4条第1段"));
     assert.deepEqual(inner.value, { beforeY: 0, afterY: PAGE_STEP, moved: true });
   });
   await t.test("one-pixel, horizontal and blocked wheels report actual movement", async () => {
-    await session.evalJson(`document.querySelector('main').style.cssText='overflow:auto;height:100vh;overscroll-behavior:contain';
-      document.querySelector('article').style.width='200vw'; document.querySelector('main').scrollTo(0,0)`);
+    await session.evalJson(`(async () => {
+      document.documentElement.style.overflow = 'hidden';
+      document.body.style.overflow = 'hidden';
+      const main = document.querySelector('main');
+      main.style.cssText = 'position:fixed;inset:0;overflow:auto;overscroll-behavior:contain';
+      document.querySelector('article').style.width = '200vw';
+      window.scrollTo(0, 0);
+      main.scrollTo(0, 0);
+      await new Promise(r => requestAnimationFrame(() => requestAnimationFrame(r)));
+    })()`);
     const state = () => session.evalJson<number[]>("[document.querySelector('main').scrollLeft, document.querySelector('main').scrollTop]");
     const wheel = async (deltaX: number, deltaY: number) => {
       const [x, y] = await state();
