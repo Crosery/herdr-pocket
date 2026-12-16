@@ -321,6 +321,7 @@ import { ingestPortalStreamEvent } from "../lib/portalClient";
 import { pingRelay, rpcCall, subscribeStream } from "../lib/relay";
 import {
   AGENT_SEEN_ACK_DELAY_MS,
+  acknowledgeAgentAndSpaceSiblings,
   optimisticallyMarkAgentSeenInLiveStore,
   revertOptimisticAgentSeenInLiveStore,
 } from "../lib/agentSeenOptimistic";
@@ -2054,7 +2055,8 @@ export const AgentDetailPanel = memo(function AgentDetailPanel({
   const lastSeenMarkRef = useRef<string | null>(null);
   const inFlightSeenMarkRef = useRef<string | null>(null);
   const wasVisibleForSeenRef = useRef(false);
-  const isActivelyViewed = visible && (!embedded || focused);
+  // Every visibly rendered pane (including sibling split panes in the active tab) is actively viewed.
+  const isActivelyViewed = visible;
   // Viewing a finished ("done") session at ANY scroll offset acknowledges it — do not require `atBottom`.
   const canMarkSeen = isActivelyViewed && overlayOpenCount === 0 && !settingsOpen && !paletteOpen && winFocused;
   useEffect(() => {
@@ -2095,11 +2097,14 @@ export const AgentDetailPanel = memo(function AgentDetailPanel({
             inFlightSeenMarkRef.current = null;
           }
         });
+      // Synchronize sibling "done" instances in the same space so clicking one finished instance
+      // doesn't leave sibling finished badges glowing until clicked one by one.
+      acknowledgeAgentAndSpaceSiblings(agent, (devId, params) => rpcCall(devId, "agent.seen", params));
     }, AGENT_SEEN_ACK_DELAY_MS);
     return () => {
       window.clearTimeout(timer);
     };
-  }, [agent.deviceId, agent.key, agent.status, agent.turn, canMarkSeen]);
+  }, [agent.deviceId, agent.key, agent.status, agent.turn, agent.where, canMarkSeen]);
 
   useEffect(() => {
     if (!chatVisited || !visible || !agent.subagents) return;

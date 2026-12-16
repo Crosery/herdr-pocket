@@ -23,7 +23,7 @@ import { safeDecodeAgentKey } from "../../lib/chatSessionState";
 import { Mascot } from "../../components/Mascot";
 import { CuteIcon } from "../../components/icons";
 import type { ParsedFileTarget } from "../../lib/fileLinks";
-import { agentTitle, basename, canUseMobileChatUi, money, relTime } from "../../lib/format";
+import { agentSpace, agentTitle, basename, canUseMobileChatUi, money, relTime } from "../../lib/format";
 import { horizontalPad } from "../../lib/layoutMetrics";
 import { parseTrail, SUB_STATUS, type Crumb } from "../../lib/subnav";
 import { bumpKeyboardShowSeq, useKeyboardState } from "../../lib/useKeyboardState";
@@ -208,20 +208,31 @@ function MainDetail({ agent, initialTab }: { agent: Agent; initialTab?: Tab }) {
   const runtimeTotal = ports.length + subs + procCount + todoCount;
   const showRuntimeTab = runtimeTotal > 0;
 
-  // Opening a finished agent is looking at it: herdr stops counting it as "已完成", on the desktop too.
+  // Opening a finished agent is looking at it: synchronize same-space "done" siblings too so the
+  // user doesn't have to tap every finished instance one by one to clear completed badges.
   useEffect(() => {
     if (agent.status !== "done") return;
-    const mark = `${agent.key}:${agent.turn ?? ""}`;
-    if (seenSent.has(mark)) return;
-    seenSent.add(mark);
-    call(agent.deviceId, "agent.seen", {
-      agent: agent.key,
-      ...(typeof agent.turn === "number" ? { turn: agent.turn } : {}),
-    }).catch(() => {
-      /* failed (offline/timeout) or unsupported: reset dedupe so re-viewing retries cleanly */
-      seenSent.delete(mark);
-    });
-  }, [agent.key, agent.deviceId, agent.status, agent.turn]);
+    const spaceName = agentSpace(agent);
+    const sameHost = useLive.getState().agents[agent.deviceId] ?? [];
+    const targets = [
+      agent,
+      ...(spaceName
+        ? sameHost.filter((a) => a.key !== agent.key && !a.isShell && a.status === "done" && agentSpace(a) === spaceName)
+        : []),
+    ];
+    for (const target of targets) {
+      const mark = `${target.key}:${target.turn ?? ""}`;
+      if (seenSent.has(mark)) continue;
+      seenSent.add(mark);
+      call(target.deviceId, "agent.seen", {
+        agent: target.key,
+        ...(typeof target.turn === "number" ? { turn: target.turn } : {}),
+      }).catch(() => {
+        /* failed (offline/timeout) or unsupported: reset dedupe so re-viewing retries cleanly */
+        seenSent.delete(mark);
+      });
+    }
+  }, [agent.key, agent.deviceId, agent.status, agent.turn, agent.where]);
 
   const meta = [agent.where, money(agent.costUsd)].filter(Boolean).join(" · ");
   const v3WorkspaceLabel = agent.where || basename(agent.cwd) || "";

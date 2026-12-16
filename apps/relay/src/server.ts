@@ -57,6 +57,7 @@ import { issueSetupCode, type SetupInfo } from "./setup.ts";
 import { joinLanding, notFoundLanding, pairLanding, type LandingPage } from "./landing.ts";
 import { Assistant, type AssistantOptions } from "./assistant/assistant.ts";
 import { ConnectorTester } from "./assistant/connectorTest.ts";
+import { SocialProvisioner, isSocialQrPlatform } from "./assistant/socialProvision.ts";
 import { SideAssistant, type SideAuditRecord } from "./assistant/sideAssistant.ts";
 import { buildHostTasksFromBody, filterAndSortHostTasks, parseHostTaskListQuery } from "./hostTasks.ts";
 import { listModels, makeLlm, testModel, type Llm, type LlmTarget } from "./assistant/llm.ts";
@@ -286,6 +287,30 @@ export class Relay {
   readonly http: Server;
   private wss: WebSocketServer;
   private readonly connectorTester = new ConnectorTester();
+  private readonly socialProvisioner = new SocialProvisioner({
+    onConnected: async (payload, actor) => {
+      const existing = this.eff.view.connectors ?? [];
+      const created = {
+        id: `conn_${randomBytes(6).toString("hex")}`,
+        kind: payload.kind,
+        role: "im" as const,
+        label: payload.label,
+        enabled: true,
+        ...(payload.endpoint ? { endpoint: payload.endpoint } : {}),
+        ...(payload.accountHint ? { accountHint: payload.accountHint } : {}),
+        note: payload.note,
+        lastTestedAt: Date.now(),
+        lastTestOk: true,
+        lastTestMessage: "扫码快速接入成功",
+      };
+      const said = this.config.apply(
+        { rev: this.eff.view.rev, connectors: [...existing, created] },
+        actor,
+      );
+      this.reconfigure("config", actor, `social provision: ${said}`);
+      return created;
+    },
+  });
   private hostConns = new Map<string, Conn>();
   private viewerConns = new Map<string, Set<Conn>>();
   private agents = new Map<string, Agent[]>();
@@ -582,6 +607,7 @@ export class Relay {
     // Sockets report their close after the store is gone; they have nothing left to record.
     this.closing = true;
     this.syncHeartbeat();
+    this.socialProvisioner.close();
     void this.sideAssistant.close().catch(() => undefined);
     this.assistant.close();
     endAllCalls();
@@ -1835,6 +1861,31 @@ export class Relay {
       const body = await readJson(req);
       const result = await this.connectorTester.check(body && Object.hasOwn(body, "connector") ? body.connector : body);
       sendJson(res, 200, result);
+      return;
+    }
+    if (req.method === "POST" && path === "/v1/assistant/social/provision/start") {
+      const body = (await readJson(req, 8 * 1024)) ?? {};
+      if (!isSocialQrPlatform(body.platform)) {
+        sendError(res, 400, "bad_request", "暂不支持该平台的扫码接入");
+        return;
+      }
+      const actorName = auth === "admin" ? "admin" : auth.name;
+      const view = this.socialProvisioner.begin(body.platform, actorName);
+      sendJson(res, 200, view);
+      return;
+    }
+    const spPoll = /^\/v1\/assistant\/social\/provision\/(sp_[A-Za-z0-9_-]{4,32})$/.exec(path);
+    if (spPoll && req.method === "GET") {
+      const view = this.socialProvisioner.poll(spPoll[1]!);
+      if (!view) sendError(res, 404, "not_found", "扫码会话不存在或已过期");
+      else sendJson(res, 200, view);
+      return;
+    }
+    const spCancel = /^\/v1\/assistant\/social\/provision\/(sp_[A-Za-z0-9_-]{4,32})\/cancel$/.exec(path);
+    if (spCancel && req.method === "POST") {
+      const view = this.socialProvisioner.cancel(spCancel[1]!);
+      if (!view) sendError(res, 404, "not_found", "扫码会话不存在或已过期");
+      else sendJson(res, 200, view);
       return;
     }
     if (req.method === "POST" && path === "/v1/assistant/connectors/ingest") {

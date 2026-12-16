@@ -1292,6 +1292,124 @@ async function applyOnboarding(settings: Omit<OnboardingInput, "presets">, prese
   return { config: assistantConfigStore.get().config, seededTasks, existingPresets: existing, settingsUnavailable };
 }
 
+export type SocialQrPlatform = "wechat" | "feishu" | "wecom" | "dingtalk";
+
+export type SocialProvisionStatus =
+  | "starting"
+  | "pending"
+  | "scanned"
+  | "slow_down"
+  | "connected"
+  | "failed"
+  | "cancelled"
+  | "expired";
+
+export interface SocialProvisionAttemptView {
+  id: string;
+  platform: SocialQrPlatform;
+  status: SocialProvisionStatus;
+  qrUrl?: string;
+  instruction: string;
+  statusText?: string;
+  expiresAt: number;
+  createdAt: number;
+  error?: string;
+  connectorId?: string;
+  connectorLabel?: string;
+  demoMode?: boolean;
+}
+
+const DEMO_QR_META: Record<SocialQrPlatform, { label: string; kind: AssistantConnectorConfig["kind"]; instruction: string }> = {
+  wechat: { label: "微信", kind: "wechat", instruction: "用手机微信扫一扫，确认授权后自动接入私人助理。" },
+  feishu: { label: "飞书", kind: "feishu", instruction: "用手机飞书 / Lark 扫一扫，确认创建机器人应用后自动接入。" },
+  wecom: { label: "企业微信", kind: "wechat", instruction: "用企业微信扫一扫，确认创建智能机器人后自动接入。" },
+  dingtalk: { label: "钉钉", kind: "webhook", instruction: "用手机钉钉扫一扫，确认授权机器人应用后自动接入。" },
+};
+
+const demoSocialAttempts = new Map<string, SocialProvisionAttemptView>();
+
+export async function startSocialProvision(platform: SocialQrPlatform): Promise<SocialProvisionAttemptView> {
+  const server = settingsStore.get().server;
+  if (server && isMockServer(server)) {
+    const meta = DEMO_QR_META[platform];
+    const now = Date.now();
+    const id = `sp_demo_${Math.random().toString(36).slice(2, 10)}`;
+    const view: SocialProvisionAttemptView = {
+      id,
+      platform,
+      status: "pending",
+      qrUrl: `https://pocket.example.com/qr-connect/${platform}?session=${id}`,
+      instruction: meta.instruction,
+      statusText: "演示模式：二维码已生成，可点击下方按钮体验扫码接入完成",
+      createdAt: now,
+      expiresAt: now + 5 * 60_000,
+      demoMode: true,
+    };
+    demoSocialAttempts.set(id, view);
+    return view;
+  }
+  return await assistantApi<SocialProvisionAttemptView>("/v1/assistant/social/provision/start", {
+    body: { platform },
+    timeoutMs: 18_000,
+  });
+}
+
+export async function pollSocialProvision(id: string): Promise<SocialProvisionAttemptView> {
+  const server = settingsStore.get().server;
+  if (server && isMockServer(server)) {
+    const cur = demoSocialAttempts.get(id);
+    if (!cur) throw new Error("扫码会话不存在或已过期");
+    return { ...cur };
+  }
+  return await assistantApi<SocialProvisionAttemptView>(
+    `/v1/assistant/social/provision/${encodeURIComponent(id)}`,
+    { timeoutMs: 12_000 },
+  );
+}
+
+export async function cancelSocialProvision(id: string): Promise<void> {
+  const server = settingsStore.get().server;
+  if (server && isMockServer(server)) {
+    demoSocialAttempts.delete(id);
+    return;
+  }
+  await assistantApi(`/v1/assistant/social/provision/${encodeURIComponent(id)}/cancel`, {
+    body: {},
+    timeoutMs: 8_000,
+  }).catch(() => {});
+}
+
+export async function completeDemoSocialProvision(id: string): Promise<SocialProvisionAttemptView | null> {
+  const cur = demoSocialAttempts.get(id);
+  if (!cur) return null;
+  const meta = DEMO_QR_META[cur.platform];
+  const cfg = assistantConfigStore.get().config;
+  const nextItem: AssistantConnectorConfig = {
+    id: `conn_${crypto.randomUUID().slice(0, 12)}`,
+    kind: meta.kind,
+    role: "im",
+    label: meta.label,
+    enabled: true,
+    accountHint: `${cur.platform}-demo`,
+    note: `${meta.label}扫码快速接入 · 自动汇总私信与提醒`,
+    lastTestedAt: Date.now(),
+    lastTestOk: true,
+    lastTestMessage: "扫码快速接入成功",
+  };
+  if (cfg) {
+    await saveAssistantConfig({ rev: cfg.rev, connectors: [...(cfg.connectors ?? []), nextItem] });
+  }
+  const done: SocialProvisionAttemptView = {
+    ...cur,
+    status: "connected",
+    statusText: `已成功接入「${meta.label}」`,
+    connectorId: nextItem.id,
+    connectorLabel: nextItem.label,
+  };
+  demoSocialAttempts.set(id, done);
+  return done;
+}
+
 export interface AssistantConnectorTestResult {
   ok: boolean;
   message: string;

@@ -9,6 +9,10 @@
 .sf-sidebar-scheme-preview {
   --v3-canvas: var(--page);
   --v3-chrome: var(--page);
+  --v3-sidebar-bg: #F3F4F7;
+  --v3-tabbar-bg: #EAEDF2;
+  --v3-tab-idle-bg: rgba(255, 255, 255, 0.56);
+  --v3-surface: var(--surface);
   --v3-bg: var(--surface);
   --v3-border: var(--divider);
   --v3-hover: color-mix(in srgb, var(--ink) 6%, transparent);
@@ -35,6 +39,10 @@
   --v3-done-bg: #34D399;
   --v3-done-check: rgb(255 255 255);
   --v3-working: #60A5FA;
+  --v3-sidebar-bg: #111318;
+  --v3-tabbar-bg: #0B0C10;
+  --v3-tab-idle-bg: rgba(255, 255, 255, 0.05);
+  --v3-surface: var(--surface);
 }
 
 .sr-only {
@@ -400,7 +408,7 @@
   min-height: 0;
   container-type: inline-size;
   container-name: v3-sidebar;
-  background: var(--v3-chrome);
+  background: var(--v3-sidebar-bg);
   border-right: 1px solid var(--v3-border);
 }
 
@@ -725,10 +733,10 @@ button.v3-row {
 
 /* Multi-tier selection: crisp elevated surface + whisper hairline + left accent rail (zero garish pastel fill) */
 .v3-row.selected {
-  background: color-mix(in srgb, var(--surface) 92%, var(--ink) 4%);
+  background: var(--v3-raised);
   box-shadow:
-    inset 0 0 0 1px color-mix(in srgb, var(--ink) 10%, transparent),
-    0 1px 2px color-mix(in srgb, var(--ink) 5%, transparent);
+    inset 0 0 0 1px color-mix(in srgb, var(--v3-accent) 22%, var(--v3-border)),
+    0 1px 3px color-mix(in srgb, var(--ink) 7%, transparent);
 }
 
 .v3-row.selected::before {
@@ -1252,20 +1260,23 @@ button.v3-row {
 }
 
 .v3-space-page-card {
-  border-radius: 6px;
-  border: 1px solid color-mix(in srgb, var(--ink) 7%, transparent);
-  background: color-mix(in srgb, var(--ink) 2.5%, var(--v3-bg));
-  padding: 3px 5px;
+  border-radius: 7px;
+  border: 1px solid color-mix(in srgb, var(--ink) 9%, transparent);
+  background: color-mix(in srgb, var(--v3-raised) 76%, var(--v3-sidebar-bg));
+  padding: 4px 6px;
   display: flex;
   flex-direction: column;
   gap: 4px;
-  transition: border-color 120ms ease, background 120ms ease;
+  transition: border-color 120ms ease, background 120ms ease, box-shadow 120ms ease;
 }
 
 .v3-space-page-card.active,
 .v3-space-page-card.is-peer-hover {
-  border-color: color-mix(in srgb, var(--line-pink) 68%, transparent);
-  background: color-mix(in srgb, var(--v3-accent) 7%, var(--v3-surface));
+  border-color: color-mix(in srgb, var(--v3-accent) 42%, var(--v3-border));
+  background: var(--v3-raised);
+  box-shadow:
+    inset 3px 0 0 var(--v3-accent),
+    0 1px 3px color-mix(in srgb, var(--ink) 7%, transparent);
 }
 
 .v3-space-page-head {
@@ -1903,9 +1914,9 @@ button.v3-row {
   flex: none;
   display: flex;
   align-items: center;
-  gap: 3px;
+  gap: 4px;
   padding: 0 10px;
-  background: var(--v3-chrome);
+  background: var(--v3-tabbar-bg);
   border-bottom: 1px solid var(--v3-border);
   min-width: 0;
 }
@@ -1995,14 +2006,15 @@ button.v3-row {
   align-items: center;
   gap: 7px;
   padding: 0 6px 0 10px;
-  border: 1px solid transparent;
-  border-radius: 7px;
-  background: transparent;
+  border: 1px solid color-mix(in srgb, var(--ink) 8%, transparent);
+  border-radius: 8px;
+  background: var(--v3-tab-idle-bg);
   color: var(--v3-muted);
   font-size: calc(12.8px * var(--ts, 1));
   cursor: pointer;
   user-select: none;
   position: relative;
+  transition: background-color 140ms ease, border-color 140ms ease, color 140ms ease, box-shadow 140ms ease;
 }
 
 .v3-tab > svg,
@@ -2052,10 +2064,13 @@ button.v3-row {
   flex-shrink: 0;
   max-width: 236px;
   padding-right: 6px;
-  border-color: var(--v3-border);
+  border-color: color-mix(in srgb, var(--v3-accent) 34%, var(--v3-border));
   background: var(--v3-raised);
   color: var(--v3-fg);
-  box-shadow: 0 1px 2px color-mix(in srgb, var(--ink) 5%, transparent);
+  font-weight: 650;
+  box-shadow:
+    inset 0 -2px 0 var(--v3-accent),
+    0 1px 4px color-mix(in srgb, var(--ink) 9%, transparent);
 }
 
 .v3-tab.gone {
@@ -2592,7 +2607,8 @@ button.v3-row {
 }
 
 .v3-row.in-split {
-  background: transparent;
+  background: color-mix(in srgb, var(--v3-raised) 62%, var(--v3-sidebar-bg));
+  box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--ink) 7%, transparent);
 }
 
 .v3-row.in-split:hover,
