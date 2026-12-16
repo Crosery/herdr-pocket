@@ -739,10 +739,8 @@ button.v3-row {
 
 /* Restrained tonal selection: quiet soft fill with a whisper-soft translucent hairline (hover drives emphasis) */
 .v3-row.selected {
-  background: color-mix(in srgb, var(--v3-raised) 78%, color-mix(in srgb, var(--ink) 5%, transparent));
-  box-shadow:
-    0 1px 2px color-mix(in srgb, var(--ink) 4.5%, transparent),
-    inset 0 0 0 1px color-mix(in srgb, var(--ink) 6.5%, transparent);
+  background: color-mix(in srgb, var(--ink) 8.5%, transparent);
+  box-shadow: none;
 }
 
 .v3-row.selected::before {
@@ -779,8 +777,8 @@ button.v3-row {
 }
 
 :root[data-theme="dark"] .v3-row.selected {
-  background: rgba(255, 255, 255, 0.095);
-  box-shadow: inset 0 0 0 1px rgba(255, 255, 255, 0.08);
+  background: rgba(255, 255, 255, 0.105);
+  box-shadow: none;
 }
 
 :root[data-theme="dark"] .v3-row.selected:hover {
@@ -2698,7 +2696,7 @@ button.v3-row {
    Tier 2 (:hover on the exact split item) elevates into a crisp tinted spotlight card so pointing
    at 1/4, 2/4, 3/4 or 4/4 gives immediate, silky visual feedback. */
 .v3-row.in-split {
-  background: color-mix(in srgb, var(--ink) 3.2%, transparent);
+  background: transparent;
   box-shadow: inset 2px 0 0 color-mix(in srgb, var(--ink) 13%, transparent);
 }
 
@@ -2747,7 +2745,7 @@ button.v3-row {
 }
 
 :root[data-theme="dark"] .v3-row.in-split {
-  background: rgba(255, 255, 255, 0.032);
+  background: transparent;
   box-shadow: inset 2px 0 0 rgba(255, 255, 255, 0.14);
 }
 

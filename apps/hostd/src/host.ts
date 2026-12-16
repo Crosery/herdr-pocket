@@ -5921,6 +5921,9 @@ export class Host {
           this.spaceFolders.set(s.id, s.folder);
         }
       }
+      // Let already-queued probe callbacks publish their snapshot, even on synchronous fallback.
+      // Never await the probe itself: discovery may still be pending.
+      await Promise.resolve();
       return {
         spaces,
         launchers: this.launcherSnapshot,
