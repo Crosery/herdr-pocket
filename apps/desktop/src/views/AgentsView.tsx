@@ -1,4 +1,5 @@
 import { canInterruptFocused } from "../lib/interactionScope";
+import { acknowledgeAgentAttention } from "../lib/attentionCenter";
 import { subscribeSecondTick } from "../lib/energyClock";
 import { resolveChatCtrlCDomContext, shouldForwardChatCtrlC } from "../lib/chatCtrlC";
 import { memo, useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState, type CSSProperties, type DragEvent } from "react";
@@ -2105,6 +2106,28 @@ export const AgentDetailPanel = memo(function AgentDetailPanel({
       window.clearTimeout(timer);
     };
   }, [agent.deviceId, agent.key, agent.status, agent.turn, agent.where, canMarkSeen]);
+
+  useEffect(() => {
+    const needsIncidentAck =
+      agent.status === "blocked" || Boolean(agent.errored) || Boolean(agent.interaction?.kind);
+    if (!canMarkSeen || !needsIncidentAck) return;
+    const timer = window.setTimeout(() => {
+      acknowledgeAgentAttention(agent.key);
+    }, AGENT_SEEN_ACK_DELAY_MS);
+    return () => {
+      window.clearTimeout(timer);
+    };
+  }, [
+    agent.errored,
+    agent.interaction?.kind,
+    agent.interaction?.prompt,
+    agent.key,
+    agent.status,
+    agent.statusKind,
+    agent.statusNote,
+    agent.statusSince,
+    canMarkSeen,
+  ]);
 
   useEffect(() => {
     if (!chatVisited || !visible || !agent.subagents) return;

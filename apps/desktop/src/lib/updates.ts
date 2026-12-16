@@ -71,6 +71,27 @@ export interface UpdateState {
 }
 
 const LAST_KEY = "herdr-pocket-update-checked-at";
+export const UPDATE_DISMISSED_STORAGE_KEY = "herdr-pocket-update-dismissed-version";
+
+export function readPersistedDismissedUpdateVersion(): string | null {
+  try {
+    if (typeof localStorage === "undefined") return null;
+    const raw = localStorage.getItem(UPDATE_DISMISSED_STORAGE_KEY)?.trim();
+    return raw ? raw : null;
+  } catch {
+    return null;
+  }
+}
+
+function savePersistedDismissedUpdateVersion(version: string | null): void {
+  try {
+    if (typeof localStorage === "undefined") return;
+    if (!version) localStorage.removeItem(UPDATE_DISMISSED_STORAGE_KEY);
+    else localStorage.setItem(UPDATE_DISMISSED_STORAGE_KEY, version);
+  } catch {
+    // ignore
+  }
+}
 
 function readLastCheckedAt(): number | null {
   try {
@@ -112,7 +133,7 @@ export const updateStore = createStore<UpdateState>({
   installPhase: "idle",
   progress: null,
   installError: null,
-  dismissedVersion: null,
+  dismissedVersion: readPersistedDismissedUpdateVersion(),
   minimized: false,
   supersededFrom: null,
   manualNotice: null,
@@ -343,6 +364,7 @@ export async function checkForUpdate(
     };
     return updateStore.get().info;
   }
+  if (reason === "manual") savePersistedDismissedUpdateVersion(null);
   updateStore.set({
     checking: true,
     error: null,
@@ -376,6 +398,7 @@ export async function checkForUpdate(
     }
     const sameLatestReady = !upgradedVersion && prevLatest === info.latest && prev.installPhase === "ready";
     const changedVersion = prevLatest !== info.latest;
+    if (upgradedVersion) savePersistedDismissedUpdateVersion(null);
     updateStore.set({
       checking: false,
       info,
@@ -645,6 +668,7 @@ export function minimizeUpdatePrompt(): void {
 }
 
 export function restoreUpdatePrompt(): void {
+  savePersistedDismissedUpdateVersion(null);
   updateStore.set({ minimized: false, dismissedVersion: null });
 }
 
@@ -652,6 +676,7 @@ export function dismissUpdatePrompt(): void {
   const cur = updateStore.get();
   const latest = cur.info?.latest;
   if (!latest) return;
+  savePersistedDismissedUpdateVersion(latest);
   if (cur.installPhase === "error") {
     updateStore.set({ dismissedVersion: latest, minimized: false, installPhase: "idle", installError: null });
     return;

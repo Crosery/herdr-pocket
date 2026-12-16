@@ -72,6 +72,7 @@ import {
   type AssistantSpaceId,
 } from "./AssistantInlineWorkspace";
 import { liveStore, settingsStore } from "../lib/store";
+import { acknowledgeAgentAttention, attentionStore, isRuntimeAgentAttentionDismissed } from "../lib/attentionCenter";
 import type { AssistantTab } from "../views/settings/AssistantSettings";
 import { assistantDriverStore, clearAgentDriverThread } from "../lib/assistantDriver";
 import { dismissVoiceMessage, hangupVoiceCall, startVoiceCall, voiceCallStore } from "../lib/voiceCall";
@@ -127,20 +128,22 @@ interface AssistantToolSpec {
 function useFleet() {
   const agentsMap = liveStore.use(s => s.agents);
   const devicesMap = liveStore.use(s => s.devices);
+  const dismissSeq = attentionStore.use(s => s.dismissSeq);
   return useMemo(() => {
+    void dismissSeq;
     const blocked: Agent[] = [];
     const working: Agent[] = [];
     for (const arr of Object.values(agentsMap)) {
       for (const a of arr) {
         if (a.isShell || a.exitedToShell) continue;
         const g = listGroup(a, devicesMap);
-        if (g === "blocked") blocked.push(a);
-        else if (g === "working") working.push(a);
+        if (g === "blocked") {
+          if (!isRuntimeAgentAttentionDismissed(a)) blocked.push(a);
+        } else if (g === "working") working.push(a);
       }
     }
     return { blocked, working };
-  }, [agentsMap, devicesMap]);
-
+  }, [agentsMap, devicesMap, dismissSeq]);
 }
 
 const DRAWER_TITLES = {
@@ -779,6 +782,7 @@ function AssistantSubscriptionsPanel({ onCloseDrawer }: { onCloseDrawer: () => v
                     type="button"
                     className={`v3-asst-agent-row${isBlocked ? " is-blocked" : ""}`}
                     onClick={() => {
+                      if (isBlocked) acknowledgeAgentAttention(a.key);
                       onCloseDrawer();
                       jumpFromAssistantToAgent(a.key);
                     }}

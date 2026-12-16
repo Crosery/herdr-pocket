@@ -54,6 +54,46 @@ import { isWindowEffectivelyHidden } from "./energyClock";
 import { recordClientRpcSample } from "./perfTelemetry";
 import { notifyReleaseAvailable } from "./updates";
 
+const RELAY_SEEN_NOTICES_STORAGE_KEY = "pocket.relay.seen-notices.v1";
+const MAX_SEEN_NOTICE_IDS = 100;
+
+function loadPersistedSeenNotices(): { ids: Set<string>; lastTs: number } {
+  const ids = new Set<string>();
+  let lastTs = 0;
+  if (typeof localStorage === "undefined") return { ids, lastTs };
+  try {
+    const raw = localStorage.getItem(RELAY_SEEN_NOTICES_STORAGE_KEY);
+    if (!raw) return { ids, lastTs };
+    const parsed = JSON.parse(raw) as { ids?: unknown; lastTs?: unknown } | null;
+    if (parsed && typeof parsed === "object") {
+      if (Array.isArray(parsed.ids)) {
+        for (const id of parsed.ids) {
+          if (typeof id === "string" && id) ids.add(id);
+          if (ids.size >= MAX_SEEN_NOTICE_IDS) break;
+        }
+      }
+      if (typeof parsed.lastTs === "number" && Number.isFinite(parsed.lastTs) && parsed.lastTs > 0) {
+        lastTs = parsed.lastTs;
+      }
+    }
+  } catch {
+    // Ignore storage errors cleanly.
+  }
+  return { ids, lastTs };
+}
+
+function savePersistedSeenNotices(ids: ReadonlySet<string>, lastTs: number): void {
+  if (typeof localStorage === "undefined") return;
+  try {
+    localStorage.setItem(
+      RELAY_SEEN_NOTICES_STORAGE_KEY,
+      JSON.stringify({ ids: [...ids].slice(-MAX_SEEN_NOTICE_IDS), lastTs }),
+    );
+  } catch {
+    // Ignore storage errors cleanly.
+  }
+}
+
 function shallowEqualInteraction(a: Agent["interaction"], b: Agent["interaction"]): boolean {
   if (a === b) return true;
   if (!a || !b) return false;
@@ -579,7 +619,8 @@ class SocketClient {
   private closed = false;
   private welcomed = false;
   private pausedHiddenReplace = false;
-  private seenNoticeIds = new Set<string>();
+  private seenNoticeIds: Set<string> = loadPersistedSeenNotices().ids;
+  private lastSeenNoticeTs: number = loadPersistedSeenNotices().lastTs;
   /** Last time anything arrived on the socket (frames and pongs alike). */
   private lastSeen = 0;
   private lastPing = 0;
@@ -935,7 +976,8 @@ class SocketClient {
     }
     let ws: WebSocket;
     try {
-      ws = new WebSocket(wsUrlFor(this.server, `/v1/notify?since=${Date.now()}`, this.token));
+      const sinceTs = Math.max(Date.now(), this.lastSeenNoticeTs);
+      ws = new WebSocket(wsUrlFor(this.server, `/v1/notify?since=${sinceTs}`, this.token));
     } catch (err) {
       logger.warn("relay", `cannot open the notification socket: ${String(err)}`);
       this.notifyRetryTimer = setTimeout(() => {
@@ -951,15 +993,18 @@ class SocketClient {
       try {
         const msg = JSON.parse(ev.data) as {
           type?: string;
-          notice?: { id: string; kind?: string; title: string; body: string; verdict?: string; agent?: string };
+          notice?: { id: string; ts?: number; kind?: string; title: string; body: string; verdict?: string; agent?: string };
         } | null;
         if (!msg || typeof msg !== "object") return;
         if (msg.type === "notice" && msg.notice && !this.seenNoticeIds.has(msg.notice.id)) {
           this.seenNoticeIds.add(msg.notice.id);
-          if (this.seenNoticeIds.size > 100) {
+          if (this.seenNoticeIds.size > MAX_SEEN_NOTICE_IDS) {
             const first = this.seenNoticeIds.values().next().value;
             if (first) this.seenNoticeIds.delete(first);
           }
+          const noticeTs = typeof msg.notice.ts === "number" && Number.isFinite(msg.notice.ts) ? msg.notice.ts : Date.now();
+          this.lastSeenNoticeTs = Math.max(this.lastSeenNoticeTs, noticeTs, Date.now());
+          savePersistedSeenNotices(this.seenNoticeIds, this.lastSeenNoticeTs);
           const curSettings = settingsStore.get();
           if (curSettings.notifications) {
             const winActive =
@@ -1604,6 +1649,7 @@ class SocketClient {
           : null;
       if (!info && !agents && !spaces) return;
       const nowAt = Date.now();
+      let reconciledAgents: Agent[] | null = null;
       liveStore.set((prev) => {
         const prevDev = prev.devices[to];
         const nextDev: Device = {
@@ -1622,16 +1668,31 @@ class SocketClient {
           this.spaceSig.set(to, JSON.stringify(spaces));
           nextSpaces = { ...prev.spaces, [to]: spaces };
         }
+        let nextAgents = prev.agents;
+        if (agents) {
+          const nextList = reconcileAgentList(prev.agents[to], mergeOptimisticAgents(to, agents));
+          reconciledAgents = nextList;
+          if (nextList !== prev.agents[to]) {
+            nextAgents = { ...prev.agents, [to]: nextList };
+          }
+        }
+        const canMarkSnapshot = Boolean(agents) || prev.hasSnapshot || Object.keys(prev.agents).length > 0;
         return {
           ...prev,
-          hasSnapshot: true,
+          hasSnapshot: canMarkSnapshot,
           devices: { ...prev.devices, [to]: nextDev },
+          agents: nextAgents,
           spaces: nextSpaces,
           rev: prev.rev + 1,
         };
       });
-      if (agents) {
-        this.applyHostAgents(to, agents, true);
+      if (reconciledAgents) {
+        const nextTopoSig = agentSpaceTopologySig(reconciledAgents);
+        const topoChanged = this.spaceTopoSig.get(to) !== nextTopoSig;
+        this.spaceTopoSig.set(to, nextTopoSig);
+        if (!liveStore.get().spaces[to] || topoChanged) {
+          this.scheduleSpacesRefresh(to, 500);
+        }
       }
       maybeAutoUpgradeLocalHost();
     })()
