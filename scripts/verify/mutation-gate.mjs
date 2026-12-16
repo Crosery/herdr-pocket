@@ -6,6 +6,10 @@ import { join, sep } from "node:path";
 import { isDirectRun, REPO_ROOT } from "./lib.mjs";
 
 const UI_GUARD = "tests/guardrails/brand-and-ui-qa-gates.test.ts";
+const DELIVERY_TEST = "tests/guardrails/delivery-report-and-qa-0333.test.ts";
+const BRAND = "scripts/verify/brand-hygiene-watchdog.mjs";
+const REPORT = "scripts/verify/report-gate.mjs";
+const BROWSER = "scripts/verify/ui-qa-clickthrough.mjs";
 const PEER_TEST = "apps/hostd/test/peer-slash-guard-and-pbt.test.ts";
 const PIP = "apps/desktop/src/lib/aiBrowserPip.ts";
 const PIP_TEST = "apps/desktop/test/pip-geometry-clamp-and-perf-pbt.test.ts";
@@ -14,7 +18,7 @@ const RESTORE_TEST = "apps/hostd/test/reboot-recovery-fast-working-and-singlefli
 const RUN_TIMEOUT_MS = 60_000; // Hard ceiling per isolated test process, never counted as a kill.
 
 const cases = [
-  { id: "brand/drop-finding", file: "scripts/verify/brand-hygiene-watchdog.mjs", test: UI_GUARD,
+  { id: "brand/drop-finding", file: BRAND, test: UI_GUARD,
     target: /brand sentinel detects/, from: "for (const match of text.matchAll(rule.regex)) {", to: "for (const match of [].slice(0)) {" },
   { id: "peer/omit-reset", file: "apps/hostd/src/peers.ts", test: PEER_TEST,
     target: /seeded bare peer command property/, from: "new|clear|reset|fresh|compact", to: "new|clear|fresh|compact" },
@@ -38,11 +42,33 @@ const cases = [
     to: "return mode === \"on\" || (mode === \"auto\" && (power.onBattery || power.systemLowPower));" },
 ];
 
-// Activate the continuation contract as soon as its module arrives. Missing tests or a
-// changed guard must block the gate rather than silently shrinking its denominator.
+const deliveryCases = [
+  { id: "brand/exclude-reports", file: BRAND, test: DELIVERY_TEST, target: /brand coverage scans/,
+    from: '  "docs/reports",', to: "" },
+  { id: "brand/exclude-protocol", file: BRAND, test: DELIVERY_TEST, target: /brand coverage scans/,
+    from: '  "packages/protocol/src",', to: "" },
+  { id: "brand/ignore-encoded-copy", file: BRAND, test: DELIVERY_TEST, target: /brand filtering distinguishes/,
+    from: "const text = normalizeCopy(file, source);", to: "const text = source;" },
+  { id: "report/drop-brand-check", file: REPORT, test: DELIVERY_TEST, target: /report branding rejects/,
+    from: "const findings = scanBrandText(file, html);", to: "const findings = [];" },
+  { id: "report/skip-benefit-check", file: REPORT, test: DELIVERY_TEST, target: /report rejects missing/,
+    from: "of SECTIONS) {", to: "of []) {" },
+  { id: "report/allow-dead-resources", file: REPORT, test: DELIVERY_TEST, target: /report rejects dependencies/,
+    from: "if (external.length)", to: "if (false)" },
+  { id: "report/allow-missing-themes", file: REPORT, test: DELIVERY_TEST, target: /report requires two/,
+    from: "if (!day.some(", to: "if (false && !day.some(" },
+  { id: "ui/allow-one-pixel", file: BROWSER, test: DELIVERY_TEST, target: /assistant centering rejects/,
+    from: "Math.max(offset, symmetry) < 1", to: "Math.max(offset, symmetry) <= 1" },
+  { id: "ui/ignore-transient-modal", file: BROWSER, test: DELIVERY_TEST, target: /drawer evidence rejects/,
+    from: "modalCount !== 0 || modalAdded !== 0", to: "modalCount !== 0" },
+  { id: "ui/skip-motion-proof", file: BROWSER, test: DELIVERY_TEST, target: /motion evidence needs/,
+    from: "m.completed && m.intermediate", to: "m.completed" },
+];
+
+// This module is shipped. Losing it or its tests must not shrink the denominator.
 function continuationCases() {
   const file = "apps/hostd/src/restartContinue.ts";
-  if (!existsSync(join(REPO_ROOT, file))) return [];
+  if (!existsSync(join(REPO_ROOT, file))) throw new Error(`Missing continuation module: ${file}`);
   const dir = "apps/hostd/test";
   const tests = readdirSync(join(REPO_ROOT, dir)).filter(name => name.endsWith(".test.ts") &&
     (/restart[-_]?continu/i.test(name) || readFileSync(join(REPO_ROOT, dir, name), "utf8").includes("restartContinue")));
@@ -136,9 +162,7 @@ function exercise(temp, plan) {
 }
 
 function main() {
-  const continuation = continuationCases();
-  if (!continuation.length) console.log("[mutation] RESERVED restartContinue (module not present, excluded from score)");
-  const plans = [...cases, ...continuation];
+  const plans = [...cases, ...continuationCases(), ...deliveryCases];
   const base = join(REPO_ROOT, "dist");
   mkdirSync(base, { recursive: true });
   const temp = mkdtempSync(join(base, "mutants-"));

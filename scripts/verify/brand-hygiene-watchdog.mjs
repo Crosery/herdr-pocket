@@ -7,31 +7,16 @@ import { REPO_ROOT, isDirectRun, toPosixPath } from "./lib.mjs";
 const SCAN_DIRS = [
   "apps/desktop/src",
   "apps/mobile/src",
-  "apps/relay/src/assistant/prompts",
+  "apps/relay/src/assistant",
+  "packages/protocol/src",
   "apps/site/src",
   "docs/releases",
+  "docs/reports",
 ];
 
-const SCAN_EXTENSIONS = new Set([".ts", ".tsx", ".js", ".jsx", ".mjs", ".css", ".md", ".html"]);
-
-/**
- * Scan ALL live UI/prompt source files AND every release announcement under `docs/releases/`
- * (starting from v0.3.31 onward, and every future release) so no update modal or GitHub Release
- * can ever mention another product or project name.
- */
-function shouldScanFile(relPosix) {
-  if (!SCAN_EXTENSIONS.has(extname(relPosix))) return false;
-  if (relPosix.startsWith("docs/releases/")) {
-    const m = /^docs\/releases\/v(\d+)\.(\d+)\.(\d+)/.exec(relPosix);
-    if (!m) return true;
-    const major = Number(m[1]);
-    const minor = Number(m[2]);
-    const patch = Number(m[3]);
-    if (major === 0 && minor < 3) return false;
-    if (major === 0 && minor === 3 && patch < 31) return false;
-  }
-  return true;
-}
+const SCAN_EXTENSIONS = new Set([
+  ".ts", ".tsx", ".js", ".jsx", ".mjs", ".cjs", ".mts", ".cts", ".css", ".scss", ".md", ".mdx", ".html", ".json", ".txt", ".svg",
+]);
 
 // The policy itself must stay free of literal examples. Use Unicode regex escapes for
 // denied tokens and ASCII word boundaries so identifiers remain intact beside CJK copy.
@@ -39,20 +24,22 @@ export const FORBIDDEN_BRAND_PATTERNS = [
   {
     id: "external_name",
     label: "External project or product name",
-    regex: /\b(?:\u004frca|\u0049buki|\u00543[\s_-]*Code|\u0043odex[\s_-]*Dot|\u0043hatGPT|\u0043odexBar|\u0063mux|(?:Open)?\u004duse|\u0043herry\s*Studio|\u0064sh-(?:bili|drop))\b|\u4f0a\u5439|\u5c0f\u5439|\u8c46\u5305|\u963f\u58a8/giu,
+    regex: /\b(?:\u004frca|\u0049buki|\u00543[\s_-]*Code|\u0043odex[\s_-]*Dot|\u0043hatGPT|\u0043odexBar|\u0063mux|(?:Open)?\u004duse|\u0043herry\s*Studio|\u0064sh-(?:bili|drop)|\u0050rime[-_ ]Agent|\u0058C[-_ ]Reminder)\b|\u4f0a\u5439|\u5c0f\u5439|\u8c46\u5305|\u963f\u58a8/giu,
   },
   {
     id: "external_reference",
     label: "External design or implementation reference",
-    regex: /\b(?:\u0041lma|\u004fvis|\u0045go|\u0047rok|\u0044ot|\u0044eepSeek(?:[- ]Harness)?|\u0056S Code|\u0043hatUI)\b\s*(?:[- ](?:style|inspired|aligned)\b|风格|样式|面板|交互)|\b(?:inspired by|model{1,2}ed (?:on|after))\s+[A-Z]\w*|\u501f\u9274|\u53c2\u8003\s*(?:\u0043odex\b|[^\n。，“”<>]{1,36}(?:协议|风格|机制))/giu,
+    regex: /\b(?:\u0041lma|\u004fvis|\u0045go|\u0047rok|\u0044ot|\u0044eepSeek(?:[- ]Harness)?|\u0056S Code|\u0043hatUI)\b\s*(?:[- ](?:style|inspired|aligned)\b|风格|样式|面板|交互|同款|复刻|配色|设计|级(?:信息|提取| AI))|\b(?:inspired by|model{1,2}ed (?:on|after))\s+[A-Z]\w*|\u501f\u9274|\u53c2\u8003\s*(?:\u0043odex\b|[^\n。，“”<>]{1,36}(?:协议|风格|机制))/giu,
   },
   {
-    // Client labels must use the feature name. The assistant prompt also accepts
-    // legacy command aliases as input when routing requests to the correct tool.
     id: "external_client_label",
     label: "External reference in a client label or comment",
     regex: /\b\u0045go\s*(?:空间|浏览器)|\b(?:\u0041lma|\u004fvis|\u0047rok)\s+(?:architectural|attention center|Bot|Orbital|circular|period|Agents Home)|\b\u0056S Code\s+(?:Material|Seti)|\u81f4\u656c\s+[A-Z]/giu,
-    clientOnly: true,
+  },
+  {
+    id: "external_design_name",
+    label: "External project in user-facing copy or a design comment",
+    regex: /(?<![.\w-])(?:\u0041lma|\u004fvis)(?![.\w-])|(?:仿照|模仿|照搬|复刻|对标|看齐)\s*[「“`]?\s*(?:\u0045go|\u0044ot|\u0047rok|\u0044eepSeek|\u0043hatUI|\u0056S Code)\b/giu,
   },
   {
     id: "retired_client_copy",
@@ -76,13 +63,61 @@ function walkFiles(root, dir, out) {
     if (entry.isDirectory()) walkFiles(root, full, out);
     else if (entry.isFile()) {
       const rel = toPosixPath(relative(root, full));
-      if (shouldScanFile(rel)) out.push({ full, rel });
+      if (SCAN_EXTENSIONS.has(extname(rel).toLowerCase())) out.push({ full, rel });
     }
   }
 }
 
-/** Scan untouched source so JSX, comments, URLs and strings keep their original line numbers. */
-export function scanBrandText(file, text) {
+// Keep line breaks for diagnostics. Ignore opaque image bytes, not their alt text or captions.
+function normalizeCopy(file, source) {
+  let text = source.replace(/data:image\/[\w.+-]+;base64,[a-z0-9+/=]+/gi, "data:image")
+    .replace(/&#(?:x([\da-f]+)|(\d+));?/gi, (all, hex, dec) => {
+      const n = parseInt(hex ?? dec, hex ? 16 : 10);
+      return n > 31 && n <= 0x10ffff ? String.fromCodePoint(n) : all;
+    })
+    .replace(/&(?:ZeroWidthSpace|zwnj|zwj);/gi, "").replace(/&nbsp;/gi, " ");
+  if (/\.[cm]?[jt]sx?$|\.json$/i.test(file)) {
+    text = text.replace(/\\(?:u\{([\da-f]{1,6})\}|u([\da-f]{4})|x([\da-f]{2}))/gi, (all, a, b, c) => {
+      const n = parseInt(a ?? b ?? c, 16);
+      return n > 31 && n <= 0x10ffff ? String.fromCodePoint(n) : all;
+    });
+  }
+  return text.normalize("NFKC").replace(/[\u200b-\u200f\u2060\ufeff]/g, "");
+}
+
+// Exempt only the matched technical token. A nearby comment or label on the same line is still scanned.
+function technicalToken(file, text, match) {
+  const line = text.lastIndexOf("\n", match.index) + 1;
+  const left = text.slice(line, match.index);
+  const end = text.indexOf("\n", match.index);
+  const right = text.slice(match.index + match[0].length, end < 0 ? text.length : end);
+  // This legacy voice command is accepted as input by the routing prompt.
+  if (file.startsWith("apps/relay/src/assistant/prompts/") && /AI 浏览器\s*\/\s*$/.test(left) && /^\u0045go 浏览器$/i.test(match[0])) return true;
+  if (/(?:^|[\s'"`(])--[\w-]*$/.test(left) && /^(?:[\w-]*)(?:[=\s'"`,)]|$)/.test(right)) return true;
+  if (/\b(?:class(?:Name)?|data-testid)\s*=\s*['"][\w\s-]*$/.test(left) && /^[\w\s-]*['"]/.test(right)) return true;
+  if (/\.(?:s?css|html)$/i.test(file) && /[.#][\w-]*$/.test(left) && /^[\w-]*[\s:,{.#>]/.test(right)) return true;
+  if (!/\.[cm]?[jt]sx?$|\.json$/i.test(file) || /\/\/|\/\*|^\s*\*/.test(left)) return false;
+  // A boolean prop may be destructured, typed, tested or passed in JSX.
+  if (/^(?:\u0061lma|\u006fvis)$/.test(match[0])) {
+    return (!left.trim() && /^(?:,|\??:\s*boolean[;,])\s*$/.test(right)) ||
+      (/\bif\s*\(\s*$/.test(left) && /^\s*\)\s*\{/.test(right)) ||
+      (/<[A-Z]\w*\b[^<>]*\s$/.test(left) && /^\s*\/?>/.test(right));
+  }
+  // A retired input sentinel and supported harness registrations are not product copy.
+  if (/^\u963f\u58a8$/.test(match[0]) && /^\s*const RETIRED_SERVER_DEFAULT\s*=\s*['"]$/.test(left) && /^['"];/.test(right)) return true;
+  if (/^\u0050rime[-_ ]Agent$/i.test(match[0])) {
+    return /(?:\bprime:\s*\{\s*label:\s*|\["prime",\s*)"$/.test(left) ||
+      (/\bid:\s*"prime",\s*label:\s*"$/.test(text.slice(text.lastIndexOf("{", match.index), match.index)) && /^",/.test(right)) ||
+      /^\s*(?:aliases|argvPathMarkers):\s*\[/.test(left);
+  }
+  // These aliases are consumed by the provider matcher, never rendered as a product label.
+  if (!/^\u0043hatGPT$/i.test(match[0])) return false;
+  return (/(?:^|[{,])\s*['"]?[\w-]*$/.test(left) && /^[\w-]*['"]?\s*:/.test(right)) ||
+    (/\.(?:includes|startsWith|endsWith)\(\s*['"]$/.test(left) && /^['"]\s*\)/.test(right)) ||
+    (/\/[^\n]*\|$/.test(left) && /^(?:\||\)).*\/[a-z]*\.test\(/.test(right));
+}
+
+function scanNormalized(file, text) {
   const findings = [];
   for (const rule of FORBIDDEN_BRAND_PATTERNS) {
     if (rule.clientOnly && !/^apps\/(?:desktop|mobile|site)\/src\//.test(file)) continue;
@@ -93,7 +128,23 @@ export function scanBrandText(file, text) {
       while (cursor < match.index) {
         if (text[cursor++] === "\n") line++;
       }
+      if (rule.id.startsWith("external_") && technicalToken(file, text, match)) continue;
       findings.push({ file, line, ruleId: rule.id, label: rule.label, match: match[0].slice(0, 80) });
+    }
+  }
+  return findings;
+}
+
+export function scanBrandText(file, source) {
+  const text = normalizeCopy(file, source);
+  const findings = scanNormalized(file, text);
+  if (/\.(?:html|mdx?|[jt]sx)$/i.test(file)) {
+    // Inline markup can split a displayed word. The first pass retains titles, attributes and comments.
+    const joined = text.replace(/<\/?(?:span|em|strong|b|i|u|mark|small|wbr|code)\b[^>\n]*>/gi, "")
+      .replace(/<!--[^\n]*?-->/g, "");
+    if (joined !== text) {
+      const seen = new Set(findings.map(f => `${f.line}/${f.ruleId}/${f.match}`));
+      for (const f of scanNormalized(file, joined)) if (!seen.has(`${f.line}/${f.ruleId}/${f.match}`)) findings.push(f);
     }
   }
   return findings;
@@ -109,7 +160,7 @@ export function scanBrandHygiene(rootDir = REPO_ROOT) {
 function runOnce() {
   const { scannedFiles, findings } = scanBrandHygiene();
   if (findings.length === 0) {
-    console.log(`[brand-watchdog] PASS: ${scannedFiles} UI/prompt/release file(s) clean — 0 forbidden other-project mentions.`);
+    console.log(`[brand-watchdog] PASS: ${scannedFiles} source/report/release file(s) clean — 0 forbidden other-project mentions.`);
     return 0;
   }
   console.error(`[brand-watchdog] FAIL: Found ${findings.length} forbidden other-project / internal-API mention(s):`);
@@ -125,7 +176,7 @@ if (isDirectRun(import.meta.url)) {
   if (!isWatch) {
     process.exit(code);
   }
-  console.log("[brand-watchdog] Watching UI & release directories for forbidden brand mentions...");
+  console.log("[brand-watchdog] Watching source, report and release directories for forbidden brand mentions...");
   let debounce = null;
   for (const relDir of SCAN_DIRS) {
     const abs = join(REPO_ROOT, relDir);

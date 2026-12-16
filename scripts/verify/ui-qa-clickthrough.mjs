@@ -1,5 +1,6 @@
 #!/usr/bin/env node
 /** Run against the unmodified desktop build, with an isolated browser profile and loopback origin. */
+import { createHash } from "node:crypto";
 import { spawn } from "node:child_process";
 import { createReadStream, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { createServer } from "node:http";
@@ -155,7 +156,7 @@ function measure(selector) {
       if ((style.overflowX !== "visible" && (left < r.left || right > r.right)) ||
           (style.overflowY !== "visible" && (top < r.top || bottom > r.bottom))) clipped = true;
     }
-    return { name, left, right, top, bottom, x, y, clipped, hit: el.contains(target), coveredBy: target?.classList.value };
+    return { name, text: el.textContent.trim(), left, right, top, bottom, x, y, clipped, hit: el.contains(target), coveredBy: target?.classList.value };
   };
   if (selector) {
     const el = [...document.querySelectorAll(selector)].find(visible);
@@ -173,7 +174,8 @@ function measure(selector) {
     const ancestor = el.parentElement.closest(controls);
     return visible(el) && (!ancestor || !bar.contains(ancestor));
   }).map(rect);
-  return { bar: rect(bar), center: rect(center), items, width: innerWidth, height: innerHeight, theme: document.documentElement.dataset.theme };
+  const tabs = [...center.querySelectorAll("button")].filter(visible).map(rect);
+  return { bar: rect(bar), center: rect(center), items, tabs, width: innerWidth, height: innerHeight, theme: document.documentElement.dataset.theme };
 }
 
 export function auditGeometry({ width, height, bar, center, items }) {
@@ -196,12 +198,104 @@ export function auditGeometry({ width, height, bar, center, items }) {
   return { offset, controls: items.length, pairs: items.length * (items.length - 1) / 2 };
 }
 
+// Sample only the requested surface (or its actual dialog shell), never a spinner, hover, or child button.
+// Start before mouse-down so a transient nested modal cannot be missed by the eventual DOM check.
+export function observeInteraction(selector) {
+  const modal = ".pk-modal,.pk-dialog";
+  let modalAdded = document.querySelectorAll(modal).length;
+  const observe = records => {
+    for (const record of records) {
+      for (const node of record.addedNodes) if (node.nodeType === Node.ELEMENT_NODE) {
+        modalAdded += Number(node.matches(modal)) + node.querySelectorAll(modal).length;
+      }
+      if (record.type === "attributes" && (record.target.matches(modal) || /\bpk-(?:modal|dialog)\b/.test(record.oldValue ?? ""))) modalAdded++;
+    }
+  };
+  const observer = new MutationObserver(observe);
+  observer.observe(document, { subtree: true, childList: true, attributeFilter: ["class"], attributeOldValue: true });
+  const records = new Map();
+  const motionEvents = [];
+  const eventTypes = ["transitionrun", "transitionend", "transitioncancel", "animationstart", "animationend", "animationcancel"];
+  const logMotion = e => {
+    if (selector && e.target.matches(selector)) motionEvents.push({ type: e.type, property: e.propertyName ?? e.animationName, elapsed: e.elapsedTime });
+  };
+  for (const name of eventTypes) document.addEventListener(name, logMotion, true);
+  let request;
+  const sample = () => {
+    request = requestAnimationFrame(sample);
+    const nodes = selector && document.querySelectorAll(selector);
+    if (!nodes?.length) return;
+    for (const target of nodes) for (const animation of target.getAnimations()) {
+      if (!(animation instanceof CSSTransition || animation instanceof CSSAnimation)) continue;
+      const effect = animation.effect;
+      const { duration, progress, iterations } = effect.getComputedTiming();
+      if (!Number.isFinite(duration) || iterations !== 1 || !(progress > 0 && progress < 1)) continue;
+      let info = records.get(animation);
+      if (!info) {
+        const keys = effect.getKeyframes();
+        const property = ["transform", "translate", "scale", "opacity", "width", "height", "clipPath", "gridTemplateColumns"]
+          .find(key => new Set(keys.map(f => f[key])).size > 1);
+        if (!property) continue;
+        info = { kind: animation.constructor.name, property, duration, completed: false, intermediate: false, frames: 0 };
+        records.set(animation, info);
+        animation.finished.then(() => { info.completed = true; }, () => {});
+      }
+      const value = getComputedStyle(target)[info.property];
+      if (!info.frames++) info.first = value;
+      else if (info.first !== value) { info.intermediate = true; info.last = value; }
+    }
+  };
+  request = requestAnimationFrame(sample);
+  window.finishQaProbe = () => {
+    cancelAnimationFrame(request);
+    observe(observer.takeRecords());
+    observer.disconnect();
+    for (const name of eventTypes) document.removeEventListener(name, logMotion, true);
+    return { modalAdded, motionEvents, modalCount: document.querySelectorAll(modal).length, motion: [...records.values()] };
+  };
+}
+
+export function auditMotion(records, requireTransition = false) {
+  if (!records.some(m => (!requireTransition || m.kind === "CSSTransition") &&
+    Number.isFinite(m.duration) && m.duration > 0 && m.completed && m.intermediate &&
+    /^(?:opacity|transform|translate|scale|width|height|clipPath|gridTemplateColumns)$/.test(m.property))) {
+    throw new Error("no completed CSS motion with distinct intermediate frames");
+  }
+}
+
+export function auditDrawer({ modalCount, modalAdded, rightAligned, inside, changed }) {
+  if (modalCount !== 0 || modalAdded !== 0) throw new Error(`nested modal in drawer (present ${modalCount}, observed ${modalAdded})`);
+  if (!rightAligned || !inside || !changed) throw new Error("expected a new visible panel inside the right drawer");
+}
+
+// Generic bars keep their historical tolerance. The three assistant tabs have a stricter, exclusive bound.
+export function auditAssistantNavigation({ bar, center, tabs }) {
+  if (tabs.length !== 3) throw new Error(`Expected three assistant tabs, got ${tabs.length}`);
+  const midpoint = r => (r.left + r.right) / 2;
+  const width = r => r.right - r.left;
+  const [a, b, c] = tabs;
+  for (const [index, tab] of tabs.entries()) {
+    if (!tab.hit) throw new Error("obstructed assistant tab");
+    if (tab.clipped || tab.left < center.left || tab.right > center.right || tab.top < center.top || tab.bottom > center.bottom ||
+        !(width(tab) > 0 && tab.bottom > tab.top)) throw new Error("clipped assistant tab");
+    if (index && tabs[index - 1].right > tab.left) throw new Error("overlap or unordered assistant tabs");
+  }
+  const offset = Math.abs(midpoint(center) - midpoint(bar));
+  const symmetry = Math.max(Math.abs(midpoint(b) - midpoint(bar)), Math.abs((midpoint(a) + midpoint(c)) / 2 - midpoint(bar)),
+    Math.max(...tabs.map(width)) - Math.min(...tabs.map(width)), Math.abs((b.left - a.right) - (c.left - b.right)),
+    Math.max(...tabs.map(t => t.top)) - Math.min(...tabs.map(t => t.top)), Math.max(...tabs.map(t => t.bottom)) - Math.min(...tabs.map(t => t.bottom)));
+  if (!(Math.max(offset, symmetry) < 1)) throw new Error(`assistant center offset ${offset}px, symmetry error ${symmetry}px (both must be <1px)`);
+  return { offset, symmetry };
+}
+
 function diagnostics(report, method, params) {
   if (method === "Runtime.exceptionThrown") {
     const { exception, text } = params.exceptionDetails;
     report.errors.push(`pageerror: ${exception?.description ?? text}`);
   } else if (method === "Runtime.consoleAPICalled" && ["error", "assert"].includes(params.type)) {
     report.errors.push(`console.error: ${params.args.map(a => a.description ?? a.value).join(" ")}`);
+  } else if (method === "Runtime.consoleAPICalled" && params.args.some(a => /\bnot\s*found\b/i.test(a.value ?? ""))) {
+    report.errors.push("console: not found");
   } else if (method === "Network.responseReceived" && params.response.status >= 400) {
     report.errors.push(`HTTP ${params.response.status} ${new URL(params.response.url).pathname}`);
   } else if (method === "Log.entryAdded" && params.entry.level === "error") {
@@ -245,29 +339,76 @@ async function exercise(send, url, server, dir, report) {
     await Promise.allSettled(animations.map(a => a.finished));
     await frame();
   })()`);
+  // Keep independent failures in the report even when the rest of the route is still usable.
+  const verify = (label, check) => {
+    try { check(); } catch (error) { report.violations.push(`${label}: ${error.message}`); }
+  };
   const audit = async label => {
-    await settle();
     const data = await evaluate(`(${measure})()`);
     if (data.width !== width || data.height !== height || data.theme !== theme) throw new Error("Viewport or theme did not apply");
     const state = { label, ...data };
     report.states.push(state);
-    Object.assign(state, auditGeometry(data));
+    verify(label, () => Object.assign(state, auditGeometry(data)));
+    verify(label, () => Object.assign(state, auditAssistantNavigation(data)));
+    if (await evaluate(`/\\bnot\\s*found\\b/i.test(document.body.innerText)`)) report.violations.push(`${label}: visible not found`);
   };
-  const click = async (label, selector, expected) => {
+  const escape = async () => {
+    for (const type of ["keyDown", "keyUp"]) await send("Input.dispatchKeyEvent", { type, key: "Escape", code: "Escape", windowsVirtualKeyCode: 27 });
+    await settle();
+  };
+  const click = async (label, selector, expected, { motion, panel, overlay, title } = {}) => {
     const point = await until(`${label} button ${selector}`, () => evaluate(`(${measure})(${JSON.stringify(selector)})`));
     if (!point.hit || point.clipped || point.left < 0 || point.top < 0 || point.right > width || point.bottom > height)
       throw new Error(`Cannot click ${label}: ${JSON.stringify(point)}`);
     if (await evaluate(expected)) throw new Error(`${label} postcondition was already true`);
+    if (title && !point.text.includes(title)) report.violations.push(`${label}: expected label ${title}, got ${point.text}`);
     const { x, y } = point;
+    const entry = { label, selector, x, y };
+    if (motion || panel) await evaluate(`(${observeInteraction})(${JSON.stringify(motion ?? null)})`);
     await send("Input.dispatchMouseEvent", { type: "mouseMoved", x, y });
     for (const type of ["mousePressed", "mouseReleased"]) {
       await send("Input.dispatchMouseEvent", { type, x, y, button: "left", clickCount: 1 });
     }
+    report.clicks.push(entry);
     await send("Input.dispatchMouseEvent", { type: "mouseMoved", x: 0, y: 0 });
-    await until(`${label} state change`, () => evaluate(expected));
-    report.clicks.push({ label, selector, x, y });
-    await audit(label);
-    if (!await evaluate(expected)) throw new Error(`${label} state reverted`);
+    const modal = ".pk-modal,.pk-dialog";
+    await until(`${label} state change`, () => evaluate(panel ? `(${expected}) || ${visible(modal)}` : expected));
+    await settle();
+    entry.changed = await evaluate(expected);
+    if (motion || panel) Object.assign(entry, await evaluate("window.finishQaProbe()"));
+    if (motion) {
+      verify(label, () => auditMotion(entry.motion, motion === profile || motion === drawer || overlay === true));
+      const el = await evaluate(`(() => {
+        const el = document.querySelector(${JSON.stringify(motion)});
+        const rect = el?.getBoundingClientRect();
+        return { phase: el?.closest('[data-motion]')?.dataset.motion, rect: rect?.toJSON() };
+      })()`);
+      entry.surface = el;
+      if (el.phase !== "open") report.violations.push(`${label}: missing open motion state`);
+      if (motion === profile && !(el.rect && el.rect.left + el.rect.right > width && el.rect.right <= width))
+        report.violations.push(`${label}: profile outside right panel`);
+    }
+    if (panel) {
+      Object.assign(entry, await evaluate(`(() => {
+        const drawers = document.querySelectorAll('${drawer}');
+        const shell = drawers[0];
+        const content = shell?.querySelector(${JSON.stringify(panel)});
+        const r = shell?.getBoundingClientRect();
+        return { inside: drawers.length === 1 && Boolean(content?.checkVisibility({opacityProperty:true,visibilityProperty:true})),
+          rightAligned: Boolean(r && r.left + r.right > innerWidth && r.left >= 0 && r.right <= innerWidth && r.top >= 0 && r.bottom <= innerHeight),
+          bounds: r?.toJSON(), space: shell?.dataset.space, motionState: shell?.dataset.motion };
+      })()`));
+      verify(label, () => auditDrawer(entry));
+      if (entry.modalCount) {
+        await shot(`${label}-unexpected-modal`);
+        await escape();
+        return false;
+      }
+    }
+    if (!entry.changed) throw new Error(`${label} state reverted`);
+    // Intentional overlays cover the header. Re-test header hit targets on dismissal.
+    if (!overlay) await audit(label);
+    return true;
   };
   const shot = async name => {
     if (name !== "failure") {
@@ -280,8 +421,10 @@ async function exercise(send, url, server, dir, report) {
     if (png.readUInt32BE(16) !== width || png.readUInt32BE(20) !== height) throw new Error(`Wrong screenshot size: ${filename}`);
     writeFileSync(join(dir, filename), png);
     report.screenshots.push(filename);
+    report.artifacts.push({ filename, name, width, height, theme, bytes: png.length, sha256: createHash("sha256").update(png).digest("hex") });
   };
   await send("Emulation.setDeviceMetricsOverride", { width, height, deviceScaleFactor: 1, mobile: false });
+  await send("Emulation.setFocusEmulationEnabled", { enabled: true });
   await send("Emulation.setEmulatedMedia", { features: [{ name: "prefers-color-scheme", value: theme }] });
   const { identifier } = await send("Page.addScriptToEvaluateOnNewDocument", { source: `(${bootstrap})('${server}', '${theme}')` });
   try {
@@ -304,13 +447,42 @@ async function exercise(send, url, server, dir, report) {
     if (navCheck.hasUglySleeping) throw new Error("Removed sidebar-sleeping-sessions reappeared");
     if (navCheck.banned.length) throw new Error(`Retired UI wording visible: ${navCheck.banned.join(", ")}`);
 
+    const back = `!${visible(drawer)} && ${visible(`${stage} .asst-composer-wrap`)}`;
+    const openPanel = (label, selector, panel, title, motion = drawer) =>
+      click(label, selector, visible(panel), { panel, title, motion });
+    const closePanel = async label => {
+      if (await shown(drawer)) await click(`close ${label}`, close, back);
+    };
     if (await shown(profile)) await click("hide profile", toggle, `!${visible(profile)}`);
-    await click("show profile", toggle, visible(profile));
+    await click("show profile", toggle, visible(profile), { motion: profile });
     await shot("profile");
-    await click("hide profile again", toggle, `!${visible(profile)}`);
-    await click("memories", memoriesBtn, visible(byId("assistant-inline-memories-space")));
+    const picker = byId("assistant-avatar-picker-modal");
+    const sheet = `${picker} .asst-avatar-picker-sheet`;
+    const reel = byId("assistant-avatar-reel");
+    await click("avatar", `${profile} ${byId("assistant-avatar-trigger")}`, visible(reel), { overlay: true, motion: sheet });
+    report.avatar = await evaluate(`(() => {
+      const el = document.querySelector('${sheet}');
+      const r = el?.getBoundingClientRect();
+      return { centered: Boolean(r && Math.abs(r.left + r.right - innerWidth) / 2 < 1 && Math.abs(r.top + r.bottom - innerHeight) / 2 < 1),
+        picker: ${visible(picker)}, reel: ${visible(`${picker} ${reel}.is-square-tiles`)},
+        upload: ${visible(`${picker} ${byId("assistant-avatar-upload-btn")}`)}, nickname: ${visible(`${picker} ${byId("assistant-custom-name-input")}`)} };
+    })()`);
+    if (Object.values(report.avatar).includes(false)) report.violations.push(`avatar: missing or off-center selector ${JSON.stringify(report.avatar)}`);
+    await shot("avatar");
+    const dismissPicker = `${picker} [aria-label="关闭头像选择"]`;
+    if (await shown(dismissPicker)) await click("close avatar", dismissPicker, `!${visible(reel)}`);
+    else {
+      await escape();
+      if (await shown(reel)) throw new Error("Avatar picker did not close on Escape");
+      await audit("close avatar");
+    }
+    if (await shown(profile)) await click("hide profile again", toggle, `!${visible(profile)}`);
+    const subscriptions = byId("assistant-sources-panel");
+    if (await openPanel("header-subscriptions", byId("assistant-sources-open-btn"), subscriptions)) await shot("header-subscriptions");
+    await closePanel("header subscriptions");
+    await openPanel("memories", memoriesBtn, byId("assistant-inline-memories-space"));
     await shot("memories");
-    await click("abilities", abilitiesBtn, visible(abilities));
+    await openPanel("abilities", abilitiesBtn, abilities, undefined, `${drawer} .v3-dot-drawer-stage`);
     const presets = await evaluate(`Array.from(document.querySelectorAll('${abilities} [data-preset]'), r => r.dataset.preset)`);
     if (!presets.length || new Set(presets).size !== presets.length) throw new Error("Missing or duplicate presets");
     const preset = id => `${abilities} [data-preset=${JSON.stringify(id)}] [role="switch"]`;
@@ -321,13 +493,48 @@ async function exercise(send, url, server, dir, report) {
       await click(`enable ${id}`, preset(id), enabled(id));
     }
     await shot("abilities");
-    await click("channels", byId("assistant-space-tab-connectors"), visible(byId("assistant-connector-space")));
-    const back = `!${visible(drawer)} && ${visible(`${stage} .asst-composer-wrap`)}`;
-    await click("close channels", close, back);
-    await click("settings", byId("assistant-inline-config-btn"), visible(byId("assistant-inline-config-space")));
+    const panels = [
+      ["subscriptions", "消息订阅", "assistant-space-tab-subscriptions", subscriptions, "assistant-add-source-btn", "assistant-add-source-inline"],
+      ["social", "社交账号", "assistant-space-tab-connectors", byId("assistant-connector-space"), "social-account-add-btn", "social-account-inline-form"],
+      ["tools", "办事工具", "assistant-tools-open-btn", byId("assistant-tools-panel")],
+    ];
+    for (const [label, title, id, panel, add, form] of panels) {
+      if (!await shown(abilities)) await openPanel(`abilities for ${label}`, abilitiesBtn, abilities);
+      const button = `${abilities} ${byId(id)}`;
+      if (!await shown(button)) { report.violations.push(`missing ${title} (${id})`); continue; }
+      if (await openPanel(label, button, panel, title, `${drawer} .v3-dot-drawer-stage`)) {
+        await shot(label);
+        if (add && form) {
+          const addButton = `${panel} ${byId(add)}`;
+          if (!await shown(addButton)) report.violations.push(`missing inline action ${add}`);
+          else if (await click(`add-${label}`, addButton, visible(byId(form)), { panel: byId(form) })) await shot(`add-${label}`);
+        }
+      }
+      await closePanel(label);
+    }
+    await closePanel("abilities");
+    await openPanel("settings", byId("assistant-inline-config-btn"), byId("assistant-inline-config-space"));
     await shot("settings");
-    await click("close settings", close, back);
-    await click("reopen abilities", abilitiesBtn, visible(abilities));
+    const inspectSettings = async (container, guide) => {
+      const data = await evaluate(`(() => {
+      const el = document.querySelector('${container}');
+      const visible = node => node.checkVisibility({visibilityProperty:true,opacityProperty:true}) && node.getClientRects().length;
+      const links = [...el.querySelectorAll('${guide}')].filter(visible);
+      return { guide: links.length === 1 && links[0].innerText.trim() === '快速引导',
+        rows: [...el.querySelectorAll('.pv-harness-session-row,[data-testid="assistant-harness-driver-panel"]')].filter(visible).length,
+        legacy: /用已有会话回复|绑定在线会话/.test(el.innerText) };
+    })()`);
+      if (!data.guide || data.rows || data.legacy) report.violations.push(`settings ${container}: ${JSON.stringify(data)}`);
+      return data;
+    };
+    const guide = byId("assistant-config-guide-btn");
+    report.settings = await inspectSettings(drawer, guide);
+    if (report.settings.guide) {
+      await click("quick-guide", guide, visible(byId("assistant-inline-onboarding")), { panel: byId("assistant-inline-onboarding") });
+      await shot("quick-guide");
+    }
+    await closePanel("settings");
+    await openPanel("reopen abilities", abilitiesBtn, abilities);
     for (const id of presets) {
       if (!await evaluate(enabled(id))) throw new Error(`Preset did not persist: ${id}`);
       await click(`disable ${id}`, preset(id), disabled(id));
@@ -338,6 +545,19 @@ async function exercise(send, url, server, dir, report) {
       if (!await evaluate(disabled(id))) throw new Error(`Disabled preset returned: ${id}`);
     }
     await click("back to chat", chatBtn, back);
+    // The standalone settings window opens on the models pane, unlike the in-chat reply preferences.
+    const frame = ".settings-frame";
+    const overlay = { overlay: true };
+    const settingsGuide = byId("settings-assistant-guide-btn");
+    await click("open settings window", '[data-tour="sidebar-settings"]', visible(frame), overlay);
+    await click("assistant settings", `${frame} [data-section="assistant"]`, visible(`${frame} .assistant-tabs`), overlay);
+    report.standaloneSettings = await inspectSettings(frame, settingsGuide);
+    await shot("settings-window");
+    if (report.standaloneSettings.guide) {
+      await click("settings window guide", settingsGuide, visible(`${frame} ${byId("assistant-inline-onboarding")}`), overlay);
+      await shot("settings-window-guide");
+    }
+    await click("close settings window", `${frame} [aria-label="关闭设置"]`, `!${visible(frame)}`);
     ensureHealthy();
   } catch (e) {
     if (!report.errors.includes(e.message)) report.errors.push(e.message);
@@ -348,48 +568,22 @@ async function exercise(send, url, server, dir, report) {
   }
 }
 
-async function main() {
-  const { values } = parseArgs({ args: normalizeCliArgs(), options: {
-    "screenshots-dir": { type: "string" }, "dist-dir": { type: "string" }, chrome: { type: "string" }, help: { type: "boolean" },
-  } });
-  if (values.help) return console.log("ui-qa-clickthrough.mjs [--screenshots-dir PATH] [--dist-dir PATH] [--chrome PATH]");
-  const executable = browserPath(values.chrome || process.env.CHROME_PATH || process.env.CHROME_BIN);
-  const dist = resolve(values["dist-dir"] ?? join(REPO_ROOT, "apps/desktop/dist"));
-  const server = demoEndpoint(dist);
-  const dir = resolve(values["screenshots-dir"] ?? join(REPO_ROOT, "dist/ui-qa"));
-  mkdirSync(dir, { recursive: true });
+// Both release gates use an empty, disposable profile. Report rendering never starts the demo server.
+export async function withQaBrowser(chrome, run, onEvent = () => {}) {
+  const executable = browserPath(chrome || process.env.CHROME_PATH || process.env.CHROME_BIN);
   const tmp = join(REPO_ROOT, "dist");
   mkdirSync(tmp, { recursive: true });
   const profileDir = mkdtempSync(join(tmp, "ui-browser-"));
-  const reports = [];
-  let http, browser, client, current;
+  let browser, client;
   const stop = () => browser?.kill("SIGTERM");
   process.once("SIGINT", stop);
   process.once("SIGTERM", stop);
   try {
-    http = await serve(dist);
-    const url = `http://${LOOPBACK}:${http.address().port}/`;
     browser = spawn(executable, ["--headless=new", `--user-data-dir=${profileDir}`, `--remote-debugging-address=${LOOPBACK}`,
       "--remote-debugging-port=0", "--no-first-run", "--no-default-browser-check", "--disable-background-networking",
       "--disable-component-update", "--disable-sync", "--disable-extensions", "--disable-dev-shm-usage", "about:blank"], { stdio: "ignore" });
-    client = await connect(browser, profileDir, (method, params) => { if (current) diagnostics(current, method, params); });
-    for (const domain of ["Page", "Runtime", "Network", "Log"]) await client.send(`${domain}.enable`);
-    await client.send("Runtime.addBinding", { name: "qaToast" });
-    const { product } = await client.send("Browser.getVersion");
-    console.log(`[ui] ${product} demo://pocket -> ${server} | ${dir}`);
-    for (const [width, height] of viewports) for (const theme of themes) {
-      current = { width, height, theme, clicks: [], states: [], toasts: [], screenshots: [], errors: [] };
-      reports.push(current);
-      await exercise(client.send, url, server, dir, current);
-      const label = `${width}x${height} ${theme}`;
-      if (current.errors.length) console.error(`[ui] FAIL ${label} ${current.errors.join(" | ")}`);
-      else console.log(`[ui] PASS ${label} ${current.clicks.length} clicks, ${current.states.reduce((s, v) => s + v.pairs, 0)} pairs, max center offset ${Math.max(...current.states.map(v => v.offset))}px`);
-      const complete = reports.length === viewports.length * themes.length;
-      const passed = complete && reports.every(r => !r.errors.length);
-      writeFileSync(join(dir, "results.json"), JSON.stringify({ product, server, complete, passed, reports }, null, 2));
-    }
-    const failures = reports.filter(r => r.errors.length);
-    if (failures.length) throw new Error(`${failures.length}/${reports.length} scenarios failed. See ${join(dir, "results.json")}`);
+    client = await connect(browser, profileDir, onEvent);
+    return await run(client.send);
   } finally {
     process.off("SIGINT", stop);
     process.off("SIGTERM", stop);
@@ -401,9 +595,49 @@ async function main() {
       await exit;
       clearTimeout(timer);
     }
-    http?.closeAllConnections();
-    http?.close();
     rmSync(profileDir, { recursive: true, force: true, maxRetries: 3 });
+  }
+}
+
+async function main() {
+  const { values } = parseArgs({ args: normalizeCliArgs(), options: {
+    "screenshots-dir": { type: "string" }, "dist-dir": { type: "string" }, chrome: { type: "string" }, help: { type: "boolean" },
+  } });
+  if (values.help) return console.log("ui-qa-clickthrough.mjs [--screenshots-dir PATH] [--dist-dir PATH] [--chrome PATH]");
+  const dist = resolve(values["dist-dir"] ?? join(REPO_ROOT, "apps/desktop/dist"));
+  const server = demoEndpoint(dist);
+  const dir = resolve(values["screenshots-dir"] ?? join(REPO_ROOT, "dist/ui-qa"));
+  mkdirSync(dir, { recursive: true });
+  const reports = [];
+  const http = await serve(dist);
+  let current;
+  try {
+    const url = `http://${LOOPBACK}:${http.address().port}/`;
+    await withQaBrowser(values.chrome, async send => {
+      for (const domain of ["Page", "Runtime", "Network", "Log"]) await send(`${domain}.enable`);
+      await send("Runtime.addBinding", { name: "qaToast" });
+      const { product } = await send("Browser.getVersion");
+      console.log(`[ui] ${product} demo://pocket -> ${server} | ${dir}`);
+      for (const [width, height] of viewports) for (const theme of themes) {
+        current = { width, height, theme, clicks: [], states: [], toasts: [], screenshots: [], artifacts: [], errors: [], violations: [] };
+        reports.push(current);
+        await exercise(send, url, server, dir, current);
+        current.errors.push(...current.violations);
+        const label = `${width}x${height} ${theme}`;
+        if (current.errors.length) console.error(`[ui] FAIL ${label} ${current.errors.join(" | ")}`);
+        else console.log(`[ui] PASS ${label} ${current.clicks.length} clicks, ${current.states.reduce((s, v) => s + v.pairs, 0)} pairs, max center offset ${Math.max(...current.states.map(v => v.offset))}px`);
+        const complete = reports.length === viewports.length * themes.length;
+        const passed = complete && reports.every(r => !r.errors.length);
+        const screenshots = reports.flatMap(r => r.artifacts);
+        writeFileSync(join(dir, "screenshots.json"), JSON.stringify(screenshots, null, 2));
+        writeFileSync(join(dir, "results.json"), JSON.stringify({ product, server, complete, passed, screenshots, reports }, null, 2));
+      }
+      const failures = reports.filter(r => r.errors.length);
+      if (failures.length) throw new Error(`${failures.length}/${reports.length} scenarios failed. See ${join(dir, "results.json")}`);
+    }, (method, params) => { if (current) diagnostics(current, method, params); });
+  } finally {
+    http.closeAllConnections();
+    http.close();
   }
 }
 
