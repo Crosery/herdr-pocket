@@ -24,14 +24,29 @@ export interface ParsedPeerEnvelopeSlice {
   end: number;
   slice: string;
   parsed: {
-    type: "peer_message";
+    type: "peer_message" | "peer_reply";
     id: string;
     from: string;
     text: string;
   };
 }
 
-const PEER_ENVELOPE_PREFIX = '{"type":"peer_message","id":"';
+const PEER_MESSAGE_PREFIX = '{"type":"peer_message","id":"';
+const PEER_REPLY_PREFIX = '{"type":"peer_reply","replyTo":"';
+
+function findNextPeerPrefix(text: string, fromIndex: number): { index: number; len: number } | null {
+  const mIdx = text.indexOf(PEER_MESSAGE_PREFIX, fromIndex);
+  const rIdx = text.indexOf(PEER_REPLY_PREFIX, fromIndex);
+  if (mIdx < 0 && rIdx < 0) return null;
+  if (mIdx >= 0 && (rIdx < 0 || mIdx <= rIdx)) return { index: mIdx, len: PEER_MESSAGE_PREFIX.length };
+  return { index: rIdx, len: PEER_REPLY_PREFIX.length };
+}
+
+function matchPeerPrefixAt(text: string, i: number): number {
+  if (text.startsWith(PEER_MESSAGE_PREFIX, i)) return PEER_MESSAGE_PREFIX.length;
+  if (text.startsWith(PEER_REPLY_PREFIX, i)) return PEER_REPLY_PREFIX.length;
+  return 0;
+}
 
 interface OpenEnvelope {
   start: number;
@@ -50,21 +65,22 @@ interface OpenEnvelope {
  */
 export function scanPeerEnvelopeSlices(text: string): ParsedPeerEnvelopeSlice[] {
   if (!text) return [];
-  const first = text.indexOf(PEER_ENVELOPE_PREFIX);
-  if (first < 0) return [];
+  const firstHit = findNextPeerPrefix(text, 0);
+  if (!firstHit) return [];
   const stack: OpenEnvelope[] = [];
   const hits: Omit<ParsedPeerEnvelopeSlice, "slice">[] = [];
   let inString = false;
   let escaped = false;
-  for (let i = first; i < text.length; i++) {
+  for (let i = firstHit.index; i < text.length; i++) {
     const ch = text.charCodeAt(i);
-    if (ch === 123 /* { */ && text.startsWith(PEER_ENVELOPE_PREFIX, i)) {
+    const prefixLen = ch === 123 /* { */ ? matchPeerPrefixAt(text, i) : 0;
+    if (prefixLen > 0) {
       // A raw prefix cannot occur inside a valid JSON string (its quotes would be escaped).
       // Recover the next receipt even after a truncated string or dangling backslash.
       if (inString) stack.length = 0;
       stack.push({ start: i, depth: 1, firstHit: hits.length, partStart: i, parts: [], invalid: false });
-      i += PEER_ENVELOPE_PREFIX.length - 1;
-      inString = true; // The prefix includes the opening quote of the id.
+      i += prefixLen - 1;
+      inString = true; // The prefix includes the opening quote of the id / replyTo.
       escaped = false;
       continue;
     }
@@ -89,11 +105,14 @@ export function scanPeerEnvelopeSlices(text: string): ParsedPeerEnvelopeSlice[] 
       if (frame.parts.length) frame.parts.push(tail);
       try {
         const raw = JSON.parse(frame.parts.length ? frame.parts.join("") : tail) as Record<string, unknown>;
-        const { type, id, from, text: body } = raw;
+        const { type, id, replyTo, from, text: body } = raw;
         if (type === "peer_message" && typeof id === "string" && typeof from === "string" && typeof body === "string") {
           // A valid outer envelope takes precedence. If it fails, keep its completed children.
           hits.length = frame.firstHit;
           hits.push({ start: frame.start, end, parsed: { type, id, from, text: body } });
+        } else if (type === "peer_reply" && typeof replyTo === "string" && typeof from === "string" && typeof body === "string") {
+          hits.length = frame.firstHit;
+          hits.push({ start: frame.start, end, parsed: { type, id: replyTo, from, text: body } });
         }
       } catch {
         frame.invalid = true;
@@ -101,9 +120,9 @@ export function scanPeerEnvelopeSlices(text: string): ParsedPeerEnvelopeSlice[] 
     }
     const parent = stack.at(-1);
     if (!parent) {
-      const next = text.indexOf(PEER_ENVELOPE_PREFIX, end);
-      if (next < 0) break;
-      i = next - 1;
+      const next = findNextPeerPrefix(text, end);
+      if (!next) break;
+      i = next.index - 1;
     } else if (frame.invalid) {
       parent.invalid = true;
     } else if (!parent.invalid) {
@@ -195,7 +214,10 @@ export class PeerTimeline {
     e: Extract<ConvEvent, { kind: "user_message" }>,
     owner?: PeerAgentRef,
   ): Delivery | null {
-    const row = this.deliveries.get(raw.id);
+    const row =
+      raw.type === "peer_reply"
+        ? this.deliveries.get(`reply:${raw.id}`) ?? this.deliveries.get(raw.id)
+        : this.deliveries.get(raw.id);
     const exactMatch = row ? digest(slice) === row.digest : false;
     const normalizedSlice = normalizePeerEnvelopeText(slice);
     const normalizedMatch =
@@ -204,7 +226,6 @@ export class PeerTimeline {
         : false;
     if (
       !row ||
-      (owner && owner.agent !== row.recipient.agent) ||
       (row.event && e.id !== row.event) ||
       row.peer.sender.agent !== raw.from ||
       typeof raw.text !== "string" ||
@@ -213,25 +234,48 @@ export class PeerTimeline {
       return null;
     }
     const target = row.recipient;
-    if (
-      target.sessionKey
-        ? target.sessionKey !== e.session
-        : !owner ||
-          owner.sessionKey !== e.session ||
-          !target.programPid ||
-          owner.programPid !== target.programPid ||
-          owner.sessionClearedAt !== target.sessionClearedAt
-    ) {
-      return null;
+    const sameRecipientAgent = !owner || owner.agent === target.agent;
+    const sameSession = target.sessionKey
+      ? target.sessionKey === e.session
+      : Boolean(
+          owner &&
+            owner.sessionKey === e.session &&
+            target.programPid &&
+            owner.programPid === target.programPid &&
+            owner.sessionClearedAt === target.sessionClearedAt,
+        );
+
+    if (sameRecipientAgent && sameSession) {
+      if (!row.event) {
+        if (!owner || e.id === row.baselineEventId) return null;
+        if (row.baselinePos !== undefined && (parseConvPos(e.pos) ?? -1) <= row.baselinePos) return null;
+        row.event = e.id;
+        row.recipient = { ...target, sessionKey: e.session };
+        this.save();
+      }
+      return row;
     }
-    if (!row.event) {
-      if (!owner || e.id === row.baselineEventId) return null;
-      if (row.baselinePos !== undefined && (parseConvPos(e.pos) ?? -1) <= row.baselinePos) return null;
-      row.event = e.id;
-      row.recipient = { ...target, sessionKey: e.session };
-      this.save();
+
+    // One-shot sibling session reconciliation: when multiple same-cwd agents briefly swap Uniflo
+    // session bindings before delivery lands, an UNBOUND delivery with an exact 128-bit UUID +
+    // 256-bit SHA-256 digest match on the same host and same harness can bind once to its actual
+    // receiving session. Any subsequent replay/paste still fails `row.event && e.id !== row.event`.
+    if (!row.event && owner) {
+      const targetHost = target.agent.split("/")[0];
+      const ownerHost = owner.agent.split("/")[0];
+      const targetHarness = target.sessionKey?.split(":")[0];
+      const eventHarness = e.session.split(":")[0];
+      const sameHost = Boolean(targetHost && ownerHost && targetHost === ownerHost);
+      const sameHarness = !targetHarness || !eventHarness || targetHarness === eventHarness;
+      if (sameHost && sameHarness && e.id !== row.baselineEventId) {
+        row.event = e.id;
+        row.recipient = { ...owner, sessionKey: e.session };
+        this.save();
+        return row;
+      }
     }
-    return row;
+
+    return null;
   }
 
   /**
@@ -303,28 +347,43 @@ export class PeerTimeline {
     if (verified.length === 0) return [e];
 
     type Segment =
-      | { kind: "peer"; row: Delivery; text: string }
+      | { kind: "peer"; row: Delivery; text: string; isReply: boolean }
       | { kind: "user"; text: string };
     const segments: Segment[] = [];
     let posCursor = 0;
     for (const hit of verified) {
       const before = e.text.slice(posCursor, hit.start).trim();
       if (before) segments.push({ kind: "user", text: before });
-      segments.push({ kind: "peer", row: hit.row, text: hit.parsed.text });
+      segments.push({
+        kind: "peer",
+        row: hit.row,
+        text: hit.parsed.text,
+        isReply: hit.parsed.type === "peer_reply",
+      });
       posCursor = hit.end;
     }
     const after = e.text.slice(posCursor).trim();
     if (after) segments.push({ kind: "user", text: after });
 
+    const materializePeer = (seg: Extract<Segment, { kind: "peer" }>): PeerDelivery =>
+      seg.isReply
+        ? {
+            ...seg.row.peer,
+            isReply: true,
+            channelLabel: seg.row.peer.channelLabel ?? "HRP 协作回复",
+          }
+        : seg.row.peer;
+
     // Standalone verified peer envelope (exact 1-to-1 fast path, preserves original id).
     if (segments.length === 1 && segments[0]!.kind === "peer") {
       const seg = segments[0]!;
+      const peer = materializePeer(seg);
       return [
         {
           kind: "system",
           subtype: "peer",
-          peer: seg.row.peer,
-          summary: seg.row.peer.alias,
+          peer,
+          summary: peer.alias,
           text: seg.text,
           id: e.id,
           session: e.session,
@@ -355,11 +414,12 @@ export class PeerTimeline {
         const usePrimaryId = !hasUserSegment && !primaryAssigned;
         if (usePrimaryId) primaryAssigned = true;
         else derivedIdx += 1;
+        const peer = materializePeer(seg);
         out.push({
           kind: "system",
           subtype: "peer",
-          peer: seg.row.peer,
-          summary: seg.row.peer.alias,
+          peer,
+          summary: peer.alias,
           text: seg.text,
           id: usePrimaryId ? e.id : `${e.id}#${derivedIdx}`,
           session: e.session,

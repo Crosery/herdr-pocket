@@ -1,5 +1,6 @@
 import { execFile } from "node:child_process";
 import { basename } from "node:path";
+import { unwrapEnvelopeTitle } from "@herdr-pocket/protocol";
 
 export function run(cmd: string, args: string[], opts: { timeoutMs?: number; input?: string; env?: NodeJS.ProcessEnv } = {}): Promise<string> {
   return new Promise((resolve, reject) => {
@@ -40,7 +41,8 @@ export function lineSplitter(onLine: (line: string) => void): (chunk: Buffer | s
  */
 export function cleanTitle(raw: string | null | undefined): string | undefined {
   if (!raw) return undefined;
-  const stripped = raw
+  const unwrapped = unwrapEnvelopeTitle(raw) ?? raw;
+  const stripped = unwrapped
     .replace(/[\u2800-\u28ff]/g, "") // braille spinners
     .replace(/[\ue000-\uf8ff]/g, "") // BMP private use (nerd fonts)
     .replace(/[\u{f0000}-\u{10ffff}]/gu, "") // supplementary private use

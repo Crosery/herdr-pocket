@@ -114,7 +114,9 @@ export function PeerMessageRow({ row }: { row: PeerRow }) {
           }}
         >
           <Text style={{ fontSize: 11, color: p.muted }}>
-            {row.messages.length > 1 ? `共 ${row.messages.length} 条协作消息` : "HRP 协作"}
+            {row.messages.length > 1
+              ? `共 ${row.messages.length} 条协作消息`
+              : row.peer.channelLabel || (row.peer.isReply ? "HRP 协作回复" : "HRP 协作")}
           </Text>
           <PocketButton variant="ghost" size="sm" onPress={() => setOpen(!open)}>
             {open ? "收起" : row.messages.length > 1 ? `查看全部 ${row.messages.length} 条` : "展开全文"}

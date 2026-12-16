@@ -1,4 +1,5 @@
 import type { Agent } from "@herdr-pocket/protocol";
+import { unwrapEnvelopeTitle } from "../../../../packages/protocol/src/peerTimeline.ts";
 
 /** Last part of a path; Windows computers send `C:\...` paths. */
 export function basename(path?: string | null): string {
@@ -69,7 +70,7 @@ export function dueTime(dueAt: number, now: number): { rel: string; abs: string 
 }
 
 export function agentTitle(a: Agent): string {
-  return a.title?.trim() || a.preview?.trim() || basename(a.cwd) || a.localId;
+  return unwrapEnvelopeTitle(a.title) || unwrapEnvelopeTitle(a.preview) || basename(a.cwd) || a.localId;
 }
 
 export function agentSubtitle(a: Agent): string {

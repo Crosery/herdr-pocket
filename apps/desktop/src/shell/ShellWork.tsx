@@ -20,6 +20,11 @@ import {
   getDeletedHubSpaceKeys,
   selectBrowserHandoffKey,
 } from "../components/BrowserSpacesHub";
+import {
+  hasAutoResumingHostFromKey,
+  restoreCacheStore,
+  selectAutoResumingKey,
+} from "../components/SessionRecoveryModal";
 import { PortalViewerModal } from "../components/PortalViewerModal";
 import { StatusQuotaStrip } from "../components/StatusQuotaStrip";
 import { StatusRightTelemetry } from "../components/StatusRightTelemetry";
@@ -892,9 +897,14 @@ export const ShellTabs = memo(function ShellTabs({ onNewTerminal, onNewAgent, pa
   const hubDeletedVersion = browserHubCacheStore.use((s) => s.deletedVersion ?? 0);
   const hubHandoffKey = browserHubCacheStore.use(selectBrowserHandoffKey);
   const nativeBrowserSpaces = useBrowserSpaces().spaces;
+  const autoResumingKey = restoreCacheStore.use(selectAutoResumingKey);
   const onlineHostIds = useMemo(
     () => new Set(onlineHostIdsKey ? onlineHostIdsKey.split(",") : []),
     [onlineHostIdsKey],
+  );
+  const anyHostAutoResuming = useMemo(
+    () => hasAutoResumingHostFromKey(autoResumingKey, onlineHostIds),
+    [autoResumingKey, onlineHostIds],
   );
   const polledHostIds = useMemo(
     () => new Set(Object.keys(hubPolledHosts ?? {})),
@@ -1713,7 +1723,11 @@ export const ShellTabs = memo(function ShellTabs({ onNewTerminal, onNewAgent, pa
           <MenuItem label="新建终端" icon={Terminal} keys={shortcutText("newAgent")} onClick={() => (setNewMenu(null), onNewTerminal())} />
           <MenuItem label="新建 Agent…" icon={Plus} keys={shortcutText("newAgentDialog")} onClick={() => (setNewMenu(null), onNewAgent())} />
           <MenuItem label="打开任务" icon={Calendar} onClick={() => (setNewMenu(null), openTasksTab())} />
-          <MenuItem label="历史会话归档…" icon={RotateCcw} onClick={() => (setNewMenu(null), openRecoveryModal())} />
+          <MenuItem
+            label={anyHostAutoResuming ? "历史会话归档（自动恢复中…）" : "历史会话归档…"}
+            icon={RotateCcw}
+            onClick={() => (setNewMenu(null), openRecoveryModal())}
+          />
 
           <MenuItem
             label="浏览器空间总览…"

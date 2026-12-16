@@ -18,7 +18,9 @@ import {
   parseHcPeerEnvelope,
   parseLocalCommandOutputTag,
   parseModelSwitchEvent,
+  parsePeerProtocolEnvelope,
   parseSlashCommandTag,
+  parseStructuredUserBlock,
   resolveHcSenderAgentKey,
   sameMessage,
   splitFiles,
@@ -675,6 +677,70 @@ function foldEventsInternal(
           if (row) rows.push({ type: "peer", ...row });
           break;
         }
+        const protoPeer = !e.synthetic ? parsePeerProtocolEnvelope(e.text) : null;
+        if (protoPeer) {
+          clearPriorStreaming();
+          finalizeOpenTools();
+          pendingCommandLabel = null;
+          const last = rows.at(-1);
+          const isReply = protoPeer.kind === "peer_reply";
+          const peerEvent: Extract<ConvEvent, { kind: "system" }> = {
+            kind: "system",
+            id: e.id,
+            ts: e.ts,
+            pos: e.pos,
+            session: e.session,
+            subtype: "peer",
+            summary: protoPeer.from,
+            text: protoPeer.text,
+            peer: {
+              id: `${protoPeer.kind}:${protoPeer.id}:${e.id}`,
+              sender: { agent: protoPeer.from },
+              alias: protoPeer.from.split(":").at(-1) || protoPeer.from,
+              ...(isReply ? { isReply: true, channelLabel: "HRP 协作回复" } : {}),
+            },
+          };
+          const row = appendPeer(last?.type === "peer" ? last : undefined, peerEvent, peerEvent.peer!);
+          if (row) rows.push({ type: "peer", ...row });
+          break;
+        }
+        const structuredBlock = !e.synthetic ? parseStructuredUserBlock(e.text) : null;
+        if (structuredBlock) {
+          clearPriorStreaming();
+          finalizeOpenTools();
+          pendingCommandLabel = null;
+          if (structuredBlock.kind === "peer") {
+            const last = rows.at(-1);
+            const peerEvent: Extract<ConvEvent, { kind: "system" }> = {
+              kind: "system",
+              id: e.id,
+              ts: e.ts,
+              pos: e.pos,
+              session: e.session,
+              subtype: "peer",
+              summary: structuredBlock.alias,
+              text: structuredBlock.text,
+              peer: {
+                id: structuredBlock.id,
+                sender: { agent: structuredBlock.from },
+                alias: structuredBlock.alias,
+                channelLabel: structuredBlock.channelLabel,
+              },
+            };
+            const row = appendPeer(last?.type === "peer" ? last : undefined, peerEvent, peerEvent.peer!);
+            if (row) rows.push({ type: "peer", ...row });
+          } else {
+            rows.push({
+              type: "system",
+              id: e.id,
+              summary: structuredBlock.summary,
+              text: structuredBlock.text,
+              ts: e.ts,
+              pos: e.pos,
+            });
+          }
+          break;
+        }
         const sw = parseModelSwitchEvent(e);
         if (sw) {
           const nextOut = lookaheadOutcome(i);
@@ -1147,7 +1213,12 @@ export function foldMobileConvEventsIncremental(
           continue;
         }
         if (ev.kind === "user_message") {
-          if (!ev.synthetic && parseHcPeerEnvelope(ev.text)) break;
+          if (
+            !ev.synthetic &&
+            (parseHcPeerEnvelope(ev.text) || parsePeerProtocolEnvelope(ev.text) || parseStructuredUserBlock(ev.text))
+          ) {
+            break;
+          }
           const sw = parseModelSwitchEvent(ev);
           if (sw) {
             // Model-switch user events may be suppressed by ackOnly or lookahead error/dismissed;

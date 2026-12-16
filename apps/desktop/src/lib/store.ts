@@ -1,6 +1,6 @@
 import { useSyncExternalStore } from "react";
 import type { Agent, AgentStatus, ChatDisplayMode, Device, PortalDisplayMode, SpaceInfo, StatusIndicatorSkin, TutorialStatus } from "@herdr-pocket/protocol";
-import { DEFAULT_STATUS_INDICATOR_SKIN, normalizeStatusIndicatorSkin, STATUS_ORDER } from "@herdr-pocket/protocol";
+import { DEFAULT_STATUS_INDICATOR_SKIN, normalizeStatusIndicatorSkin, STATUS_ORDER, unwrapEnvelopeTitle } from "@herdr-pocket/protocol";
 import { applyActiveTheme, getThemePack, registerThemeReapply, resolveThemeMode, themeStore } from "./themes";
 import { emitLocalAppearanceChange } from "./appearanceSyncBus";
 
@@ -554,7 +554,8 @@ export function findAgent(key: string): Agent | undefined {
 }
 
 export function agentTitle(a: Pick<Agent, "name" | "title" | "localId" | "harness">): string {
-  return a.name || a.title || a.harness || a.localId;
+  const raw = a.name || a.title || a.harness || a.localId;
+  return unwrapEnvelopeTitle(raw) || a.harness || a.localId;
 }
 
 export function agentSpace(a: Pick<Agent, "where">): string | undefined {

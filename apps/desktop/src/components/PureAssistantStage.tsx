@@ -228,11 +228,11 @@ export const AssistantHeader = memo(function AssistantHeader({
         ))}
       </nav>
       <div className="v3-asst-topbar-right">
-        <PocketIconButton size="sm" className="v3-dot-identity" data-testid="assistant-profile-toggle"
-          onClick={toggleCard} active={showCard} aria-controls="assistant-profile" aria-expanded={showCard}
-          aria-label={`${showCard ? "收起" : "展开"}${name}资料卡片`} tooltip={`${showCard ? "收起" : "展开"}${name}资料卡片`}>
+        <PocketButton variant="ghost" size="sm" className="v3-dot-identity" data-testid="assistant-profile-toggle"
+          onClick={toggleCard} aria-controls="assistant-profile" aria-expanded={showCard}
+          aria-label={`${showCard ? "收起" : "展开"}${name}资料卡片`} title={`${showCard ? "收起" : "展开"}${name}资料卡片`}>
           <PanelRight size={16} />
-        </PocketIconButton>
+        </PocketButton>
 
         <PocketIconButton size="sm" tooltip={inCall ? "挂断通话" : "发起通话"} active={inCall} onClick={onCall}>
           <Phone size={16} />

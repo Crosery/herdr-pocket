@@ -374,7 +374,7 @@ export function PeerMessageRow({
               ? open
                 ? `共 ${row.messages.length} 条协作消息`
                 : `还有 ${row.messages.length - 1} 条较早消息`
-              : "HRP 协作"}
+              : row.peer.channelLabel || (row.peer.isReply ? "HRP 协作回复" : "HRP 协作")}
           </span>
           <PocketButton
             className="peer-fold"

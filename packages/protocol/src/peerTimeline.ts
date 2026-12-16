@@ -5,6 +5,10 @@ export interface PeerDelivery {
   sender: PeerAgentRef;
   alias?: string;
   requiresReply?: boolean;
+  /** True when this card represents an automatic `peer_reply` receipt rather than an initial dispatch. */
+  isReply?: boolean;
+  /** Optional channel badge (e.g. "HRP 协作回复", "Uniflo 协作"). */
+  channelLabel?: string;
 }
 export interface PeerRow {
   id: string;
@@ -32,6 +36,180 @@ const HC_ATTR_RE = /\s+([a-z][a-z0-9_-]{0,23})=(?:"([A-Za-z0-9_.:/-]{1,80})"|'([
 const HC_ALLOWED_ATTR_NAMES = new Set(["from", "space", "mode", "to", "reply", "channel"]);
 const HC_STRICT_LOCAL_ID_RE = /^(?=.*[a-z0-9])[a-z0-9_-]{2,24}$/i;
 const HC_STRICT_CANONICAL_ID_RE = /^[a-z0-9_-]{2,64}\/hc:[a-z0-9_-]{1,32}$/i;
+const PEER_UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+const PEER_MESSAGE_REPLY_VIA = "hrp agents reply <id> <text>";
+const PEER_REPLY_AUTO_NOTE = "Peer reply delivered automatically; do NOT call hrp agents reply on a peer_reply.";
+
+export interface ParsedPeerProtocolEnvelope {
+  kind: "peer_message" | "peer_reply";
+  id: string;
+  from: string;
+  text: string;
+}
+
+/**
+ * Strictly parses a standalone HRP wire envelope (`peer_message` or `peer_reply`) emitted by `hostd`.
+ * Requires the exact wire protocol fields (`replyVia` + UUID `id` for `peer_message`, or `note` +
+ * `replyTo` for `peer_reply`) plus a canonical `deviceId/hc:localId` sender key and NO unknown keys,
+ * so ordinary human-pasted JSON snippets are never misclassified as protocol cards.
+ */
+export function parsePeerProtocolEnvelope(raw: string): ParsedPeerProtocolEnvelope | null {
+  if (typeof raw !== "string") return null;
+  const trimmed = raw.replace(/\r\n?/g, "\n").trim();
+  if (!trimmed.startsWith('{"type":"peer_') || !trimmed.endsWith("}")) return null;
+  let obj: Record<string, unknown>;
+  try {
+    const parsed = JSON.parse(trimmed);
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return null;
+    obj = parsed as Record<string, unknown>;
+  } catch {
+    return null;
+  }
+  const keys = Object.keys(obj);
+  if (obj.type === "peer_message") {
+    if (keys.length !== 5) return null;
+    const { id, from, text, replyVia } = obj;
+    if (
+      typeof id !== "string" ||
+      !PEER_UUID_RE.test(id) ||
+      typeof from !== "string" ||
+      !HC_STRICT_CANONICAL_ID_RE.test(from) ||
+      typeof text !== "string" ||
+      replyVia !== PEER_MESSAGE_REPLY_VIA
+    ) {
+      return null;
+    }
+    return { kind: "peer_message", id, from, text };
+  }
+  if (obj.type === "peer_reply") {
+    if (keys.length !== 5) return null;
+    const { replyTo, from, text, note } = obj;
+    if (
+      typeof replyTo !== "string" ||
+      !replyTo.trim() ||
+      typeof from !== "string" ||
+      !HC_STRICT_CANONICAL_ID_RE.test(from) ||
+      typeof text !== "string" ||
+      note !== PEER_REPLY_AUTO_NOTE
+    ) {
+      return null;
+    }
+    return { kind: "peer_reply", id: replyTo, from, text };
+  }
+  return null;
+}
+
+export type ParsedStructuredUserBlock =
+  | {
+      kind: "peer";
+      id: string;
+      from: string;
+      alias: string;
+      text: string;
+      channelLabel: string;
+    }
+  | {
+      kind: "system";
+      summary: string;
+      text: string;
+    };
+
+const UNIFLO_CROSS_SESSION_RE =
+  /^\[Uniflo\s+跨会话消息\s+id=([^\s\]]+)\s+from=([^\s\]]+)\]\s*([\s\S]+)$/;
+const UNIFLO_REPLY_TRAILER_RE = /\s*（请直接简洁回复正文，Uniflo 会自动转回给对方）\s*$/;
+const GITHUB_WATCHDOG_RE = /^\[GitHub Issue RSS 看门狗唤醒\]\s*([\s\S]+)$/;
+const AUTO_RESTART_PROMPTS = new Set([
+  "Herdr restarted while you were in the middle of a task, and this conversation was restored. Continue the interrupted task from where it stopped. Check what already completed before redoing anything.",
+  "电脑重启中断了，检查当前进度，继续完成之前的任务。",
+  "电脑又重启了，检查当前进度，继续完成之前的任务。",
+]);
+
+/**
+ * Recognizes well-known machine-injected user_message wrappers (Uniflo cross-session mail,
+ * GitHub Issue RSS watchdog dispatches, and automatic restart-continuation prompts) so ChatUI
+ * renders them as dedicated structured cards/notices instead of raw user bubbles.
+ */
+export function parseStructuredUserBlock(raw: string): ParsedStructuredUserBlock | null {
+  if (typeof raw !== "string") return null;
+  const trimmed = raw.replace(/\r\n?/g, "\n").trim();
+  if (!trimmed) return null;
+
+  const unifloMatch = UNIFLO_CROSS_SESSION_RE.exec(trimmed);
+  if (unifloMatch) {
+    const id = unifloMatch[1]!.trim();
+    const from = unifloMatch[2]!.trim();
+    const body = unifloMatch[3]!.replace(UNIFLO_REPLY_TRAILER_RE, "").trim();
+    if (!body) return null;
+    return {
+      kind: "peer",
+      id: `uniflo:${id}`,
+      from,
+      alias: from.replace(/^human:/, ""),
+      text: body,
+      channelLabel: "Uniflo 协作",
+    };
+  }
+
+  const ghMatch = GITHUB_WATCHDOG_RE.exec(trimmed);
+  if (ghMatch) {
+    return {
+      kind: "system",
+      summary: "GitHub Issue 看门狗唤醒",
+      text: ghMatch[1]!.trim(),
+    };
+  }
+
+  if (
+    AUTO_RESTART_PROMPTS.has(trimmed) ||
+    trimmed.startsWith("Herdr restarted while you were in the middle of a task, and this conversation was restored.")
+  ) {
+    return {
+      kind: "system",
+      summary: "重启后自动续跑",
+      text: trimmed,
+    };
+  }
+
+  return null;
+}
+
+/**
+ * Unwraps protocol JSON / `<hc>` / Uniflo / watchdog prefixes from session/agent titles so
+ * sidebars and tabs never display raw `{"type":"peer_mess...` noise.
+ */
+export function unwrapEnvelopeTitle(raw: string | null | undefined): string | undefined {
+  if (!raw) return undefined;
+  const trimmed = raw.replace(/\s+/g, " ").trim();
+  if (!trimmed) return undefined;
+
+  const hc = parseHcPeerEnvelope(trimmed);
+  if (hc) return hc.text.split("\n")[0]?.trim() || trimmed;
+
+  const peerEnv = parsePeerProtocolEnvelope(trimmed);
+  if (peerEnv) return peerEnv.text.split("\n")[0]?.trim() || "协作任务";
+
+  const structured = parseStructuredUserBlock(trimmed);
+  if (structured) {
+    const first = structured.text.split("\n").map((l) => l.trim()).find(Boolean);
+    return first || (structured.kind === "system" ? structured.summary : "协作任务");
+  }
+
+  // Handle titles truncated mid-JSON by upstream harnesses (e.g. `{"type":"peer_mess...` or `{"type":"peer_message","id":"...","text":"...`)
+  if (/^\{"type"\s*:\s*"peer_(?:mess|reply)/i.test(trimmed)) {
+    const textField = /"text"\s*:\s*"((?:[^"\\]|\\.)*)/.exec(trimmed);
+    if (textField && textField[1]) {
+      const cleaned = textField[1]
+        .replace(/\\n/g, " ")
+        .replace(/\\"/g, '"')
+        .replace(/\\\\/g, "\\")
+        .trim();
+      if (cleaned) return cleaned;
+    }
+    return trimmed.includes("peer_reply") ? "协作回复" : "协作任务";
+  }
+
+  return trimmed;
+}
 
 /**
  * Parses a cross-pane agent message wrapped by `herdr-core send` (`<hc from="t4jk">...</hc>`).
@@ -129,7 +307,7 @@ export function peerLabel(
   originAgentKey?: string,
 ): string {
   const a = resolvePeerAgent(peer.sender, agents, originAgentKey);
-  const alias = a?.name?.trim() || peer.alias?.trim() || a?.title?.trim();
+  const alias = unwrapEnvelopeTitle(a?.name) || unwrapEnvelopeTitle(peer.alias) || unwrapEnvelopeTitle(a?.title);
   const local = peer.sender.agent.split(":").at(-1)!;
   const label = alias || local;
   const others = Object.values(agents)
