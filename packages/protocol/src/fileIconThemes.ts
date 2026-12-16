@@ -1,5 +1,5 @@
 /**
- * File Icon Theme Pack v1 contracts, strict XSS-safe validator, and VS Code-style
+ * File Icon Theme Pack v1 contracts, strict XSS-safe validator, and semantic
  * filename / compound-extension / folder resolver for Herdr Pocket.
  *
  * Downloaded icon theme packs NEVER contain raw HTML or unsanitized SVG markup.

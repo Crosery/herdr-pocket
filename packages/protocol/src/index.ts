@@ -5768,7 +5768,7 @@ export const CLIENT_CONFIG_KEYS: readonly ConfigKeySpec[] = [
     type: "boolean",
     default: true,
     usedBy: ["desktop"],
-    label: "DeepSeek 风格悬浮轮次刻度导航",
+    label: "悬浮轮次刻度导航",
     doc: "Experimental (on by default): show a right-edge clickable turn navigation rail with single-turn hover previews inside desktop chat panes.",
   },
   {

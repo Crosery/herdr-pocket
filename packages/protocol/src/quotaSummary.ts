@@ -710,7 +710,7 @@ export function resolveQuotaProvidersForAgent(harness?: string, model?: string):
   const canonicalHarness = canonicalUnifloHarnessId(harness) ?? "";
   const { provider: modelProvider, isAntigravityPrefixed } = detectModelQuotaProvider(model);
 
-  // Codex OAuth is strictly ChatGPT/OpenAI.
+  // Codex OAuth maps strictly to OpenAI quota.
   if (canonicalHarness === "codex") {
     return ["openai"];
   }

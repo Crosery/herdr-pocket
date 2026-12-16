@@ -189,6 +189,28 @@ export function resolveCalendarWallClockToEpochMs(
   return exactMatches[0]!;
 }
 
+export interface WorkspaceTaskRecurrence {
+  kind: "daily" | "weekdays" | "weekly" | "cron";
+  times?: string[];
+  daysOfWeek?: number[];
+  cronExpr?: string;
+  excludeDates?: string[];
+  skipWeekends?: boolean;
+  skipPublicHolidays?: boolean;
+  tzOffsetMinutes?: number;
+  paused?: boolean;
+  skipNextDateKey?: string;
+}
+
+export interface WorkspaceTaskScheduledAction {
+  kind: "send_to_agent";
+  agentKey: string;
+  text: string;
+  enter?: boolean;
+  waitIdle?: boolean;
+  approvedByUser?: boolean;
+}
+
 export interface WorkspaceTask {
   id: string;
   title: string;
@@ -201,6 +223,10 @@ export interface WorkspaceTask {
   triggerAt?: number;
   /** When true, arriving at `triggerAt` (or `dateKey` + `scheduledTime`) wakes Xiaoyang to inspect, analyze and reply. */
   triggerAssistant?: boolean;
+  /** Structured recurring schedule (cron / weekdays / holiday skip / multi-time slots). */
+  recurrence?: WorkspaceTaskRecurrence;
+  /** Optional deterministic scheduled dispatch action executed when the task triggers. */
+  scheduledAction?: WorkspaceTaskScheduledAction;
   /** Deterministic idempotency watermark recorded by Relay when this scheduled trigger fired. */
   lastTriggeredAt?: number;
   status: TaskStatus;
@@ -227,6 +253,8 @@ export interface HostTaskInput {
   scheduledTime?: string;
   triggerAt?: number | string;
   triggerAssistant?: boolean;
+  recurrence?: WorkspaceTaskRecurrence;
+  scheduledAction?: WorkspaceTaskScheduledAction;
   status?: TaskStatus;
   priority?: TaskPriority;
   assigneeAgentKey?: string;
