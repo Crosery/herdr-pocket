@@ -142,6 +142,8 @@ export interface MemoryMeshSearchOptions {
   includeDormant?: boolean;
   includeDisputed?: boolean;
   recordRecall?: boolean;
+  /** Count these hits via core exposure instead, retaining genuine query associations. */
+  coreExposureIds?: ReadonlySet<string>;
 }
 
 export interface MemoryMeshStoreOptions {
@@ -1358,6 +1360,7 @@ export class MemoryMeshStore {
       this.recordRecallAndHebbianLinks(
         rawHits.map((h) => h.id),
         now,
+        { coreExposureIds: opts.coreExposureIds },
       );
     }
 
@@ -1397,16 +1400,27 @@ export class MemoryMeshStore {
     };
   }
 
-  private recordRecallAndHebbianLinks(recalledIds: readonly string[], now: number): void {
-    const validIds = recalledIds.filter((id) => this.nodes.has(id));
-    if (!validIds.length) return;
+  /** Sharing the frozen prompt prefix does not imply a semantic association. */
+  recordCoreExposure(ids: readonly string[], nowMs = this.now()): number {
+    return this.recordRecallAndHebbianLinks(ids, nowMs, { coreOnly: true });
+  }
+
+  private recordRecallAndHebbianLinks(
+    recalledIds: readonly string[],
+    now: number,
+    opts: { coreOnly?: boolean; coreExposureIds?: ReadonlySet<string> },
+  ): number {
+    const validIds = [...new Set(recalledIds)].filter((id) => this.nodes.has(id));
+    const countIds = validIds.filter((id) => !opts.coreExposureIds?.has(id));
+    const topIds = opts.coreOnly ? [] : validIds.slice(0, CO_RECALL_MAX_PAIR_NODES);
+    if (!countIds.length && topIds.length < 2) return 0;
     let mutatedGraph = false;
     this.db.exec("BEGIN IMMEDIATE");
     try {
       const updateMem = this.db.prepare(
         "INSERT OR REPLACE INTO assistant_memories (id, created_at, updated_at, payload) VALUES (?, ?, ?, ?)",
       );
-      for (const id of validIds) {
+      for (const id of countIds) {
         const prev = this.nodes.get(id)!;
         // Epistemic invariant (RFC A1): recall ONLY updates recallCount & lastRecalledAt, NEVER confidence/sourceCount.
         const next: StoredMemoryNode = {
@@ -1419,7 +1433,6 @@ export class MemoryMeshStore {
       }
 
       // Hebbian co-activation among top co-recalled nodes (skips pairs with contradict/supersedes).
-      const topIds = validIds.slice(0, CO_RECALL_MAX_PAIR_NODES);
       const upsertEdge = this.db.prepare(
         "INSERT OR REPLACE INTO assistant_memory_edges (id, source_id, target_id, updated_at, payload) VALUES (?, ?, ?, ?, ?)",
       );
@@ -1465,10 +1478,9 @@ export class MemoryMeshStore {
         // ignore rollback error
       }
       this.loadFromDb();
+      return 0;
     }
-    // Always re-sync engine after recall so lastRecalledAt & co_recalled weights stay fresh.
-    if (validIds.length > 0 || mutatedGraph) {
-      this.syncEngine();
-    }
+    if (countIds.length || mutatedGraph) this.syncEngine();
+    return countIds.length;
   }
 }

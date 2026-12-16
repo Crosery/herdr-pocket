@@ -69,6 +69,7 @@ import { useClientConfig } from "../lib/config";
 import { endPaneDrag, endPanelDrag, endTabDrag, endWorkspaceDrag, hasPaneDrag, hasPanelDrag, hasTabDrag, hasWorkspaceDrag, readPaneDrag, readPanelDrag, readTabDrag, readWorkspaceDrag, startPaneDrag, startTabDrag } from "../lib/fileDrag";
 import { localHostIdStore, useLocalHostDeviceId } from "../lib/fonts";
 import { canActOnLocalFile, isAbsoluteOrHomePath, openLocalFileDefault, openLocalFileInBuiltinBrowser, revealInFolderLabel, revealInFolderShortLabel, revealLocalFile } from "../lib/localFileActions";
+import { logAction } from "../lib/log";
 import { isMockServer } from "../lib/mock";
 import {
   beginSplitMotion,
@@ -752,6 +753,15 @@ const TabChip = memo(function TabChip({
       {active ? <SpatialHint shortcut="closeWholeTab" corner="right" /> : null}
       <button
         className="v3-tab-x"
+        type="button"
+        draggable={false}
+        data-tauri-drag-region="false"
+        onDragStart={(e) => {
+          e.preventDefault();
+          e.stopPropagation();
+        }}
+        onMouseDown={(e) => e.stopPropagation()}
+        onPointerDown={(e) => e.stopPropagation()}
         aria-label={`关闭 ${title}`}
         title={`关闭整个标签（${shortcutText("closeWholeTab")}）`}
         onClick={(e) => {
@@ -1261,6 +1271,11 @@ export const ShellTabs = memo(function ShellTabs({ onNewTerminal, onNewAgent, pa
   selectedSpaceRef.current = selectedSpace;
 
   const onDragStartTab = useCallback((e: ReactDragEvent<HTMLDivElement>, id: string) => {
+    if ((e.target as HTMLElement | null)?.closest(".v3-tab-x")) {
+      e.preventDefault();
+      logAction("ui", "ui.tab.close_drag_blocked", { tabId: id });
+      return;
+    }
     setDraggingId(id);
     startTabDrag(e, id);
   }, []);

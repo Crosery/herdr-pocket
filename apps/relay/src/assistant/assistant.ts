@@ -923,14 +923,9 @@ export class Assistant {
     return removed;
   }
 
-  private userMemoryPromptBlock(currentQuery: string, recordRecall: boolean): string {
+  private userMemoryPromptBlock(currentQuery: string, recordRecall: boolean, occasion?: string): string {
     const now = this.now();
     const listed = this.memoryMesh.list({ nowMs: now });
-    if (listed.nodes.length === 0) {
-      this.coreMemoryPromptCache = undefined;
-      return "\n\n# 关于你我记着的事\n目前还没记下你的个人偏好或日常习惯；聊到合适的空档时，可以像熟悉你的朋友那样自然了解一下，再用 remember_about_user 记下来。";
-    }
-
     const formatNodeLine = (n: AssistantMemoryNode, suffix?: string): string => {
       const cat = n.category ? `[${n.category}] ` : "";
       const pin = n.pinned ? "[置顶] " : "";
@@ -973,17 +968,40 @@ export class Assistant {
 
     // 2. Query-driven Rust associative recall (includes 1-hop/2-hop leaps & evolution trails).
     const query = currentQuery.trim();
-    const recalled = query
+    const recalled = query && listed.nodes.length
       ? this.memoryMesh.search(query, {
           limit: PROMPT_RECALLED_MEMORY_BUDGET,
           nowMs: now,
           includeDormant: false,
           includeDisputed: true,
           recordRecall,
+          coreExposureIds: frozenCore.ids,
         }).hits
       : [];
 
     const extraRecalled = recalled.filter((h) => !frozenCore.ids.has(h.node.id));
+    const coreIds = [...frozenCore.ids];
+    if (recordRecall && frozenCore.lines.length) this.memoryMesh.recordCoreExposure(coreIds, now);
+    this.event({
+      kind: "assistant.memory",
+      level: "info",
+      msg: "memory prompt injection",
+      data: {
+        occasion,
+        totalNodes: listed.nodes.length,
+        coreCount: frozenCore.ids.size,
+        recalledCount: extraRecalled.length,
+        coreIds,
+        recalledIds: extraRecalled.map((h) => h.node.id),
+        queryLen: query.length,
+        recordRecall,
+      },
+    });
+    if (listed.nodes.length === 0) {
+      this.coreMemoryPromptCache = undefined;
+      return "\n\n# 关于你我记着的事\n目前还没记下你的个人偏好或日常习惯；聊到合适的空档时，可以像熟悉你的朋友那样自然了解一下，再用 remember_about_user 记下来。";
+    }
+
     const blocks: string[] = ["# 关于你我记着的事"];
     if (frozenCore.lines.length) {
       blocks.push(...frozenCore.lines);
@@ -1443,7 +1461,7 @@ export class Assistant {
     const recordRecall = opts.occasion === "text" || opts.occasion === "call";
     const system =
       systemPrompt(this.name, opts.occasion, this.backendBoard(), { confirm: !this.direct(turn) }) +
-      this.userMemoryPromptBlock(currentUserQuery, recordRecall) +
+      this.userMemoryPromptBlock(currentUserQuery, recordRecall, opts.occasion) +
       pluginPromptHints(plugins);
     const allTools = [...filterBuiltinToolsByPlugins(TOOLS, plugins), ...pluginToolDefs(plugins, webhooks)];
     const tools = opts.allow ? allTools.filter((t) => opts.allow!.has(t.name)) : allTools;
@@ -3929,7 +3947,7 @@ export class Assistant {
       ...(task.goal ? [`- 完成目标：${task.goal}`] : []),
       ...(task.notes ? [`- 详细说明：${task.notes}`] : []),
       ...(task.sourceUrl ? [`- 参考链接：${task.sourceUrl}`] : []),
-      `请先调用合适的工具（如 list_agents / read_agent / recall_memories / web_search / fetch_webpage / inspect_workspace / computer_devices / list_calendar_tasks）核查真实情况，再给出一份清晰、贴心、可直接看的分析与回复（不要复述提示词，不要用 emoji）。如有需要沉淀的新结论或进展，可顺手用 remember_about_user 或 update_memory 记下并关联本任务。`,
+      `请先调用合适的工具（如 list_agents / read_agent / recall_memories / web_search / fetch_webpage / inspect_workspace / computer_devices / list_calendar_tasks）核查真实情况，再给出一份清晰、贴心、可直接看的分析与回复（不要复述提示词，不要用 emoji）。不要把临时或一次性巡检快照、额度数字或每日状态日志写入长期记忆。只记录持久的用户偏好、长期项目规则或明确承诺，并关联本任务。已有相关记忆时优先用 update_memory 更新，不要用 remember_about_user 创建重复条目。`,
     ];
     try {
       // Background scheduled execution MUST stay silent on foreground chat busy indicator (`reportBusy: false`).
