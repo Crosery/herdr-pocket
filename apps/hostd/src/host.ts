@@ -6482,14 +6482,43 @@ export class Host {
               });
               const cap = getHarnessPeerSteerCapability(target.harness);
               const replyPayload = peerReplyEnvelope(p.id, p.from.agent, p.text);
-              if (wake) await this.sendAwoken(wake, replyPayload, true, checkTarget);
-              else if (target.source === "hc") {
-                await this.hc.send(target.localId, replyPayload, true, { harness: target.harness, checkTarget });
-                if (deliveryMode === "steer_active" && cap.steerKey) {
-                  await this.steerHcTerminalActive(checkTarget, cap.steerKey);
+              const replyTimelineId = `reply:${p.id}`;
+              const replyWatermark = target.sessionKey ? this.uniflo.getSessionCausalWatermark(target.sessionKey) : null;
+              const replySenderAgent =
+                device === this.deviceId
+                  ? this.agents.find((x) => x.key === p.from.agent)
+                  : this.remoteAgents.get(device)?.find((x) => x.key === p.from.agent);
+              let replyRecorded = false;
+              try {
+                this.peerTimeline.record(
+                  {
+                    id: replyTimelineId,
+                    sender: p.from,
+                    alias: replySenderAgent?.name || replySenderAgent?.title,
+                    isReply: true,
+                    channelLabel: "HRP 协作回复",
+                  },
+                  peerRef(target),
+                  replyPayload,
+                  replyWatermark,
+                );
+                replyRecorded = true;
+              } catch {
+                /* duplicate reply timeline entry */
+              }
+              try {
+                if (wake) await this.sendAwoken(wake, replyPayload, true, checkTarget);
+                else if (target.source === "hc") {
+                  await this.hc.send(target.localId, replyPayload, true, { harness: target.harness, checkTarget });
+                  if (deliveryMode === "steer_active" && cap.steerKey) {
+                    await this.steerHcTerminalActive(checkTarget, cap.steerKey);
+                  }
+                } else if (target.source === "herdr") {
+                  await this.herdr.send(target.localId, replyPayload, true);
                 }
-              } else if (target.source === "herdr") {
-                await this.herdr.send(target.localId, replyPayload, true);
+              } catch (sendErr) {
+                if (replyRecorded) this.peerTimeline.forget(replyTimelineId);
+                throw sendErr;
               }
             });
           } catch (err) {

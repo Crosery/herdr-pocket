@@ -27,6 +27,7 @@ import {
   type SessionInfo,
 } from "@herdr-pocket/protocol";
 import { CONFIG_DIR } from "./config.ts";
+import { ensureCodexProjectTrust } from "./codexTrust.ts";
 import { checkFolder, resumeArgv, withProgramPath } from "./create.ts";
 import { matchesPty, returnedShell } from "./agentPty.ts";
 import { HcAdapter, type HcTerminal } from "./hc.ts";
@@ -2091,9 +2092,16 @@ export class AgentSessionRestorer {
     installed: string[], opts?: { preferCached?: boolean },
   ): Promise<{ argv: string[]; cwd?: string } | null> {
     const resolved = await this.validatedCommand(entry, installed, opts);
-    if (resolved?.cwd && this.deps.prepareLaunchFolder) {
-      try { await this.deps.prepareLaunchFolder(resolved.cwd, entry.harness); }
-      catch { return null; }
+    if (resolved?.cwd) {
+      try {
+        if (this.deps.prepareLaunchFolder) {
+          await this.deps.prepareLaunchFolder(resolved.cwd, entry.harness);
+        } else if (entry.harness === "codex" || canonicalUnifloHarnessId(entry.harness) === "codex") {
+          await ensureCodexProjectTrust(resolved.cwd);
+        }
+      } catch {
+        return null;
+      }
     }
     return resolved;
   }

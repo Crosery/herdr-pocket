@@ -84,7 +84,7 @@ const ASYNC_SOCIAL_FEED_HTML = `<!doctype html>
   .layout { display: flex; }
   .timeline { flex: 1; padding: 16px; }
   .sidebar { width: 240px; padding: 16px; background: #f8fafc; }
-  article { min-height: 280px; border-bottom: 1px solid #e2e8f0; padding: 16px 0; }
+  article { min-height: 420px; border-bottom: 1px solid #e2e8f0; padding: 16px 0; }
 </style></head>
 <body>
   <div class="layout">

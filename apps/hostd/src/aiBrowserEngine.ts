@@ -4522,6 +4522,14 @@ export class AiBrowserEngine {
         this.observePageUrl(curPg, curSess.url, curSess.title);
         void curSess.captureOnce(true).catch(() => {});
         const popups = this.takeRecentPopups(sp.id);
+        const dialog = curSess.getDialog();
+        if (params.snapshotAfter === true && !dialog && !popups?.length) {
+          try {
+            return { ...(await readSnapshot()), cursor: sp.cursor };
+          } catch {
+            // The click already ran; never suggest repeating it.
+          }
+        }
         return {
           ok: true,
           spaceId: sp.id,
@@ -4534,7 +4542,7 @@ export class AiBrowserEngine {
           documentGeneration: curPg.documentGeneration,
           cursor: sp.cursor,
           ...(popups ? { popups } : {}),
-          ...(curSess.getDialog() ? { dialog: curSess.getDialog()! } : {}),
+          ...(dialog ? { dialog } : {}),
         };
       }
 
@@ -4654,7 +4662,19 @@ export class AiBrowserEngine {
       sp.updatedAt = Date.now();
       this.captureThumbnailAsync(sp, curSess);
       const popups = this.takeRecentPopups(sp.id);
+      const dialog = curSess.getDialog();
       this.emitSpaceChanged(sp);
+      if (params.snapshotAfter === true && !dialog && !popups?.length) {
+        try {
+          return {
+            ...(await readSnapshot()),
+            targetId: curPg.targetId,
+            cursor: sp.cursor,
+          };
+        } catch {
+          // The interaction already ran; return normal receipt rather than failing.
+        }
+      }
       return {
         ok: true,
         spaceId: sp.id,
@@ -4668,7 +4688,7 @@ export class AiBrowserEngine {
         documentGeneration: curPg.documentGeneration,
         cursor: sp.cursor,
         ...(popups ? { popups } : {}),
-        ...(curSess.getDialog() ? { dialog: curSess.getDialog()! } : {}),
+        ...(dialog ? { dialog } : {}),
       };
     };
 
