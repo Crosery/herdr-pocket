@@ -3,7 +3,7 @@ import { execFileSync, spawn } from "node:child_process";
 import { mkdtempSync, realpathSync } from "node:fs";
 import { chmod, lstat, mkdir, readdir, readFile, rm, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { join, resolve } from "node:path";
 import { test } from "node:test";
 import {
   analyzeShellCommandForTrust,
@@ -175,7 +175,9 @@ test("Claude trust updates hasTrustDialogAccepted=true while preserving all unre
     assert.equal(parsed.projects["/unrelated/project"].hasTrustDialogAccepted, false);
     const realMain = realpathSync.native(f.mainRepo);
     assert.equal(parsed.projects[realMain].hasTrustDialogAccepted, true);
-    assert.equal((await lstat(claudeFile)).mode & 0o777, 0o600);
+    if (process.platform !== "win32") {
+      assert.equal((await lstat(claudeFile)).mode & 0o777, 0o600);
+    }
 
     // Idempotent second call must not rewrite the file.
     const before = await lstat(claudeFile, { bigint: true });
@@ -277,8 +279,8 @@ test("Gemini trust seeds TRUST_FOLDER, honors ancestor trust, and preserves expl
 // ---------------------------------------------------------------------------
 
 test("analyzeShellCommandForTrust parses cd + export + codex/claude/gemini, wrappers, subshells, vars, and flags", () => {
-  const baseCwd = "/Users/dev/base";
-  const homeDir = "/Users/dev";
+  const baseCwd = resolve("/Users/dev/base");
+  const homeDir = resolve("/Users/dev");
 
   // Exact t560 failure pattern from live session.
   const t560 = analyzeShellCommandForTrust(
@@ -286,10 +288,10 @@ test("analyzeShellCommandForTrust parses cd + export + codex/claude/gemini, wrap
     baseCwd,
     { homeDir },
   );
-  assert.equal(t560.finalCwd, "/Users/dev/worktrees/partyos-motion-dev1");
+  assert.equal(t560.finalCwd, resolve("/Users/dev/worktrees/partyos-motion-dev1"));
   assert.deepEqual(
     t560.launches.map((l) => [l.harness, l.cwd]),
-    [["codex", "/Users/dev/worktrees/partyos-motion-dev1"]],
+    [["codex", resolve("/Users/dev/worktrees/partyos-motion-dev1")]],
   );
 
   // Quoted paths with spaces + ~ expansion + shell variable assignment.
@@ -298,12 +300,12 @@ test("analyzeShellCommandForTrust parses cd + export + codex/claude/gemini, wrap
     baseCwd,
     { homeDir },
   );
-  assert.equal(quoted.finalCwd, "/Users/dev/my projects/wt 1");
+  assert.equal(quoted.finalCwd, resolve(homeDir, "my projects/wt 1"));
   assert.deepEqual(
     quoted.launches.map((l) => [l.harness, l.cwd, l.env.CLAUDE_CONFIG_DIR]),
     [
-      ["claude", "/Users/dev/my projects/wt 1", "/tmp/c-cfg"],
-      ["claude", "/tmp/extra dir", "/tmp/c-cfg"],
+      ["claude", resolve(homeDir, "my projects/wt 1"), "/tmp/c-cfg"],
+      ["claude", resolve("/tmp/extra dir"), "/tmp/c-cfg"],
     ],
   );
 
@@ -321,10 +323,10 @@ test("analyzeShellCommandForTrust parses cd + export + codex/claude/gemini, wrap
   assert.deepEqual(
     complex.launches.map((l) => [l.harness, l.cwd, l.env.CODEX_HOME ?? null]),
     [
-      ["codex", "/tmp/override-c", "/tmp/ch"],
-      ["gemini", "/tmp/nested-g", null],
-      ["gemini", "/tmp/inc1", null],
-      ["gemini", "/tmp/inc2", null],
+      ["codex", resolve("/tmp/override-c"), "/tmp/ch"],
+      ["gemini", resolve("/tmp/nested-g"), null],
+      ["gemini", resolve("/tmp/inc1"), null],
+      ["gemini", resolve("/tmp/inc2"), null],
       ["claude", baseCwd, null],
     ],
   );
