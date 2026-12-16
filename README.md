@@ -101,16 +101,16 @@ Signed desktop installers, mobile packages, `SHA256SUMS`, and full release notes
 
 | Platform | Target / Format | Stable Direct Download | Notes |
 | --- | --- | --- | --- |
-| **macOS** | Apple Silicon (`arm64`) `.dmg` | [herdr-pocket-0.3.33-macos-arm64.dmg](https://github.com/Crosery/herdr-pocket/releases/download/v0.3.33/herdr-pocket-0.3.33-macos-arm64.dmg) | Notarized Tauri v2 desktop app |
-| **macOS** | Intel (`x64`) `.dmg` | [herdr-pocket-0.3.33-macos-x64.dmg](https://github.com/Crosery/herdr-pocket/releases/download/v0.3.33/herdr-pocket-0.3.33-macos-x64.dmg) | Notarized Tauri v2 desktop app |
-| **Windows** | `x64` NSIS Installer `.exe` | [herdr-pocket-0.3.33-windows-x64-setup.exe](https://github.com/Crosery/herdr-pocket/releases/download/v0.3.33/herdr-pocket-0.3.33-windows-x64-setup.exe) | Recommended desktop installer |
-| **Windows** | `x64` MSI Package `.msi` | [herdr-pocket-0.3.33-windows-x64.msi](https://github.com/Crosery/herdr-pocket/releases/download/v0.3.33/herdr-pocket-0.3.33-windows-x64.msi) | Silent / enterprise rollout |
-| **Linux** | `x64` `.AppImage` | [herdr-pocket-0.3.33-linux-x64.AppImage](https://github.com/Crosery/herdr-pocket/releases/download/v0.3.33/herdr-pocket-0.3.33-linux-x64.AppImage) | Portable X11 / Wayland bundle |
-| **Linux** | `x64` Debian / Ubuntu `.deb` | [herdr-pocket-0.3.33-linux-x64.deb](https://github.com/Crosery/herdr-pocket/releases/download/v0.3.33/herdr-pocket-0.3.33-linux-x64.deb) | `apt` / `dpkg` package |
-| **Android** | `arm64` `.apk` | [herdr-pocket-0.3.33-android-arm64.apk](https://github.com/Crosery/herdr-pocket/releases/download/v0.3.33/herdr-pocket-0.3.33-android-arm64.apk) | Native WebRTC direct link, in-app updates & voice |
-| **HarmonyOS NEXT** | `arm64` `.hap` | [herdr-pocket-0.3.33-harmonyos-arm64.hap](https://github.com/Crosery/herdr-pocket/releases/download/v0.3.33/herdr-pocket-0.3.33-harmonyos-arm64.hap) | Stage-model ArkTS shell |
-| **iOS** | `arm64` `.ipa` | [herdr-pocket-0.3.33-ios-arm64.ipa](https://github.com/Crosery/herdr-pocket/releases/download/v0.3.33/herdr-pocket-0.3.33-ios-arm64.ipa) | AltStore / SideStore / TrollStore |
-| **Relay & Hostd** | Cross-platform `.tar.gz` | [herdr-pocket-0.3.33.tar.gz](https://github.com/Crosery/herdr-pocket/releases/download/v0.3.33/herdr-pocket-0.3.33.tar.gz) | Used by `install-host` & `herdr-pocket update` |
+| **macOS** | Apple Silicon (`arm64`) `.dmg` | [herdr-pocket-0.3.34-macos-arm64.dmg](https://github.com/Crosery/herdr-pocket/releases/download/v0.3.34/herdr-pocket-0.3.34-macos-arm64.dmg) | Notarized Tauri v2 desktop app |
+| **macOS** | Intel (`x64`) `.dmg` | [herdr-pocket-0.3.34-macos-x64.dmg](https://github.com/Crosery/herdr-pocket/releases/download/v0.3.34/herdr-pocket-0.3.34-macos-x64.dmg) | Notarized Tauri v2 desktop app |
+| **Windows** | `x64` NSIS Installer `.exe` | [herdr-pocket-0.3.34-windows-x64-setup.exe](https://github.com/Crosery/herdr-pocket/releases/download/v0.3.34/herdr-pocket-0.3.34-windows-x64-setup.exe) | Recommended desktop installer |
+| **Windows** | `x64` MSI Package `.msi` | [herdr-pocket-0.3.34-windows-x64.msi](https://github.com/Crosery/herdr-pocket/releases/download/v0.3.34/herdr-pocket-0.3.34-windows-x64.msi) | Silent / enterprise rollout |
+| **Linux** | `x64` `.AppImage` | [herdr-pocket-0.3.34-linux-x64.AppImage](https://github.com/Crosery/herdr-pocket/releases/download/v0.3.34/herdr-pocket-0.3.34-linux-x64.AppImage) | Portable X11 / Wayland bundle |
+| **Linux** | `x64` Debian / Ubuntu `.deb` | [herdr-pocket-0.3.34-linux-x64.deb](https://github.com/Crosery/herdr-pocket/releases/download/v0.3.34/herdr-pocket-0.3.34-linux-x64.deb) | `apt` / `dpkg` package |
+| **Android** | `arm64` `.apk` | [herdr-pocket-0.3.34-android-arm64.apk](https://github.com/Crosery/herdr-pocket/releases/download/v0.3.34/herdr-pocket-0.3.34-android-arm64.apk) | Native WebRTC direct link, in-app updates & voice |
+| **HarmonyOS NEXT** | `arm64` `.hap` | [herdr-pocket-0.3.34-harmonyos-arm64.hap](https://github.com/Crosery/herdr-pocket/releases/download/v0.3.34/herdr-pocket-0.3.34-harmonyos-arm64.hap) | Stage-model ArkTS shell |
+| **iOS** | `arm64` `.ipa` | [herdr-pocket-0.3.34-ios-arm64.ipa](https://github.com/Crosery/herdr-pocket/releases/download/v0.3.34/herdr-pocket-0.3.34-ios-arm64.ipa) | AltStore / SideStore / TrollStore |
+| **Relay & Hostd** | Cross-platform `.tar.gz` | [herdr-pocket-0.3.34.tar.gz](https://github.com/Crosery/herdr-pocket/releases/download/v0.3.34/herdr-pocket-0.3.34.tar.gz) | Used by `install-host` & `herdr-pocket update` |
 
 ## Architecture & Security
 

@@ -93,6 +93,12 @@ const lightDormantWake = pickFirstExisting([
   join(wtDir, "09-dormant-autowake.png"),
   join(qaDir, "1440x900-light-dormant-woken.png"),
 ]);
+const lightSocialQr = pickFirstExisting([
+  join(qaDir, "1440x900-light-social.png"),
+]);
+const darkSocialQr = pickFirstExisting([
+  join(qaDir, "1440x900-dark-social.png"),
+]);
 const darkDormantWake = pickFirstExisting([
   join(qaDir, "1440x900-dark-dormant-woken.png"),
   join(qaDir, "1440x900-dark-work.png"),
@@ -106,9 +112,11 @@ if (!lightAssistant || !darkAssistant) {
 const shots = [
   { label: "浅色模式 · 助理首页（去掉多余在线文字，居中对称三栏）", theme: "light", path: lightAssistant },
   { label: "深色模式 · 助理首页（高对比度与零遮挡验证）", theme: "dark", path: darkAssistant },
-  ...(lightSettings ? [{ label: "浅色模式 · 助理设置抽屉（左上角清晰「← 资料卡」，边缘零裁切）", theme: "light", path: lightSettings }] : []),
+  ...(lightSocialQr ? [{ label: "浅色模式 · 社交账号扫码快速接入（微信/飞书/企微/钉钉免配密钥 + 凭据引导 + 安全策略，零大片空白）", theme: "light", path: lightSocialQr }] : []),
+  ...(darkSocialQr ? [{ label: "深色模式 · 社交账号扫码快速接入（明暗双主题零空白与层次清晰）", theme: "dark", path: darkSocialQr }] : []),
+  ...(lightSettings ? [{ label: "浅色模式 · 助理设置抽屉（左上角清晰「← 资料卡」，零左抖与零裁切）", theme: "light", path: lightSettings }] : []),
   ...(lightTasksReturn ? [{ label: "浅色模式 · 任务日历（顶栏自动出现「← 返回助理」，双向可逆）", theme: "light", path: lightTasksReturn }] : []),
-  ...(lightWorkbenchClean ? [{ label: "浅色模式 · 工作页顶栏（彻底删除无用「恢复」按钮）", theme: "light", path: lightWorkbenchClean }] : []),
+  ...(lightWorkbenchClean ? [{ label: "浅色模式 · 工作页顶栏与三层背景色区分（彻底删除无用「恢复」按钮，侧边栏/TAB栏/激活TAB层次分明）", theme: "light", path: lightWorkbenchClean }] : []),
   ...(lightDormantWake ? [{ label: "浅色模式 · 原生休眠会话点开即进 Chat 历史并无感唤醒", theme: "light", path: lightDormantWake }] : []),
   ...(darkDormantWake ? [{ label: "深色模式 · 工作台与休眠会话无感唤醒", theme: "dark", path: darkDormantWake }] : []),
 ];
@@ -271,6 +279,21 @@ const html = `<!doctype html>
           <td><strong>助理去 AI 味说人话与真实任务 Benchmark</strong></td>
           <td>重整文字聊天提示词，加入禁用官腔/合规免责腔规则与 3 组「机器腔 → 真人朋友腔」对照锚点；新建并接入真实无头浏览器整站遍历、异步信息流等待、OpenCU 多步操控、助理长链路及拟人自然度量化 Benchmark 套件。</td>
           <td>助理回复更像坐在旁边的靠谱朋友，不再满嘴「这是个人分享我没验证是否有效」「不能说已看遍整个网站」等非人话，且每次迭代都有真实复杂任务基准兜底。</td>
+        </tr>
+        <tr>
+          <td><strong>社交账号扫码快速接入与面板丰满重构</strong></td>
+          <td>在 Relay 端新增纯 HTTPS 扫码快速接入引擎（支持微信、飞书/Lark、企业微信、钉钉免填密钥直接扫码建机器人并自动保存，严格锁定官方域名且不泄露密钥）；桌面端社交账号抽屉升级为「2×2 扫码接入 + 已连接状态 + 国际/扩展平台 3 步引导 + 默认安全协同策略」。</td>
+          <td>彻底消除原页面底部 75% 大片空白，15 秒扫码就能把私人助理接到微信/飞书/企微/钉钉，无需翻开发者后台找密匙。</td>
+        </tr>
+        <tr>
+          <td><strong>结构化协议消息卡片与侧边栏标题解包</strong></td>
+          <td>补齐 <code>peer_reply</code> 时间线记录与扫描、同目录多实例单次对齐、Uniflo 跨会话消息 / GitHub Issue 看门狗 / 重启自动续跑折叠卡片，以及双端侧边栏/标签栏 JSON 协议标题自动解包。</td>
+          <td>跨 Agent 协作回复与系统提醒全部渲染为干净的结构化卡片与清晰标题，不再泄漏大段原始 JSON 协议串。</td>
+        </tr>
+        <tr>
+          <td><strong>同空间已完成状态同步、三层背景色区分与零左抖动效</strong></td>
+          <td>查看或点开空间内任一「已完成」实例时，自动把同空间下所有「已完成」实例同步为空闲（保留其他空间未读）；左侧边栏、顶栏 TAB 栏、未选 TAB 与当前激活 TAB 建立三层明暗背景色与底边强调线（并修复未定义变量）；退场抽屉脱离文档流叠加 <code>scrollbar-gutter: stable</code> 消除操作左抖。</td>
+          <td>告别逐个点掉多个「已完成」徽标的繁琐重复操作，一眼分清当前是第几个 TAB，且每次切换抽屉与资料卡都丝滑不向左跳动。</td>
         </tr>
       </tbody>
     </table>
