@@ -275,13 +275,16 @@ test("ACP uses the child home before project launch, with no trust side effects 
       return spawn(command, args, options);
     },
   });
-  t.after(() => runner.close());
-  await runner.listModels("codex", { cwd: f.cwd });
-  for (const harness of ["local", "codex"]) {
-    const result = await runner.runPromptWithFallback({ harness, sessionKey: harness, prompt: "Hello", cwd: f.cwd });
-    assert.ok(result.ok);
+  try {
+    await runner.listModels("codex", { cwd: f.cwd });
+    for (const harness of ["local", "codex"]) {
+      const result = await runner.runPromptWithFallback({ harness, sessionKey: harness, prompt: "Hello", cwd: f.cwd });
+      assert.ok(result.ok);
+    }
+    assert.deepEqual(ready, [false, false, true]);
+  } finally {
+    await runner.close();
   }
-  assert.deepEqual(ready, [false, false, true]);
 });
 
 test("a child table may precede its parent without hiding an explicit refusal", async t => {
