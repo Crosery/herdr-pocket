@@ -1169,6 +1169,12 @@
 
 
 /* ── Wave C + Dual-Driver Studio (Cloud Model + Local Agent Harness) ── */
+.pv-studio-container {
+  container-type: inline-size;
+  min-width: 0;
+  max-width: 100%;
+}
+
 .pv-studio {
   display: grid;
   grid-template-columns: minmax(204px, 232px) minmax(0, 1fr);
@@ -1177,6 +1183,13 @@
   min-height: 480px;
   min-width: 0;
   max-width: 100%;
+}
+
+@container (max-width: 720px) {
+  .pv-studio {
+    grid-template-columns: minmax(0, 1fr);
+    min-height: 0;
+  }
 }
 
 @media (max-width: 1120px) {

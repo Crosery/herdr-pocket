@@ -1,5 +1,6 @@
 import type { PeerDelivery } from "./peerTimeline.ts";
 export * from "./peerTimeline.ts";
+export * from "./acpCatalog.ts";
 /**
  * herdr-pocket wire protocol, v1.
  *

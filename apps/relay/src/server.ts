@@ -1952,7 +1952,7 @@ export class Relay {
         return;
       }
       try {
-        const result = await this.callHost(target.id, "acp.harnesses", { refresh }, 15_000);
+        const result = await this.callHost(target.id, "acp.harnesses", { refresh }, 25_000);
         sendJson(res, 200, { deviceId: target.id, deviceName: target.name, harnesses: result.harnesses });
       } catch (e) {
         sendJson(res, 200, { deviceId: target.id, deviceName: target.name, harnesses: [], error: (e as Error).message });
@@ -1971,7 +1971,7 @@ export class Relay {
         return;
       }
       try {
-        const result = await this.callHost(target.id, "acp.models", { harness, refresh }, 20_000);
+        const result = await this.callHost(target.id, "acp.models", { harness, refresh }, 25_000);
         sendJson(res, 200, { deviceId: target.id, ...result });
       } catch (e) {
         sendJson(res, 200, { deviceId: target.id, harness, models: [], error: (e as Error).message });

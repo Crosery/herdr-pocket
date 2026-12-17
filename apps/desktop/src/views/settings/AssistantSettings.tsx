@@ -12,6 +12,7 @@ import {
   useToast,
 } from "../../components/PocketUI";
 import { AssistantInlineOnboarding } from "../../components/AssistantInlineWorkspace";
+import { AssistantReplyEnginePanel } from "../../components/AcpHarnessGridPicker";
 import { assistantActionError, assistantConfigStore, loadAssistantConfig, saveAssistantConfig, saveAssistantPrompt } from "../../lib/assistant";
 import { SOTA_VOICE_PRESETS, matchVoicePresetId } from "../../lib/voicePresets";
 import { ModelsSection } from "./ModelsSection";
@@ -22,6 +23,7 @@ import "../../styles/models.css";
 export type AssistantTab = "reply" | "models" | "voice" | "prompts" | "memories";
 
 const TABS: Array<{ id: AssistantTab; label: string }> = [
+  { id: "reply", label: "回复方式" },
   { id: "models", label: "服务商与模型" },
   { id: "voice", label: "名字与语音" },
   { id: "prompts", label: "提示词" },
@@ -36,10 +38,11 @@ const INLINE_TABS: typeof TABS = [
 ];
 
 /** 小羊助理 settings: text models and providers, realtime voice and prompts (stored on the relay). */
-export function AssistantSettings({ subTab, onSubTab, replyPanel }: {
+export function AssistantSettings({ subTab, onSubTab, replyPanel, drawerModelsPanel }: {
   subTab: AssistantTab;
   onSubTab: (t: AssistantTab) => void;
   replyPanel?: ReactNode;
+  drawerModelsPanel?: ReactNode;
 }) {
   const toast = useToast();
   const cfg = assistantConfigStore.use((v) => v.config);
@@ -158,7 +161,9 @@ export function AssistantSettings({ subTab, onSubTab, replyPanel }: {
         {guideOpen ? (
           <AssistantInlineOnboarding onClose={() => setGuideOpen(false)} onApplied={() => setGuideOpen(false)} />
         ) : null}
-        {!guideOpen && subTab === "reply" ? replyPanel : null}
+        {!guideOpen && subTab === "reply" ? (
+          replyPanel ?? <AssistantReplyEnginePanel onOpenModelsTab={() => onSubTab("models")} />
+        ) : null}
         {!guideOpen && subTab !== "memories" && subTab !== "reply" ? (
           <div className="faint">
             {subTab === "models" ? "多端同步，改完即时生效" : "多端同步，修改后请点击保存"}
@@ -167,7 +172,11 @@ export function AssistantSettings({ subTab, onSubTab, replyPanel }: {
 
         {!guideOpen && subTab === "models" ? (
           cfg ? (
-            <ProviderMasterDetailWorkbench cfg={cfg} queuePanel={<ModelsSection cfg={cfg} />} />
+            drawerModelsPanel ?? (
+              <div className="pv-studio-container">
+                <ProviderMasterDetailWorkbench cfg={cfg} queuePanel={<ModelsSection cfg={cfg} />} />
+              </div>
+            )
           ) : (
             <div className="mm-card mm-empty">
               <strong>{loading ? "正在读取小羊的设置…" : "暂时无法读取助理设置"}</strong>

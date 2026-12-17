@@ -108,7 +108,7 @@ export function SettingsFrame({ onPairPhone, onConnectRelay, onAddComputer, onRe
 
   useEffect(() => {
     if (section !== "assistant" || !subTab) return;
-    if (subTab === "models" || subTab === "voice" || subTab === "prompts" || subTab === "memories") {
+    if (subTab === "reply" || subTab === "models" || subTab === "voice" || subTab === "prompts" || subTab === "memories") {
       setAssistantTab(subTab);
     }
   }, [section, subTab]);

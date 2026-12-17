@@ -1,19 +1,44 @@
 import { spawn, type ChildProcessWithoutNullStreams, type SpawnOptionsWithoutStdio } from "node:child_process";
 import { randomUUID } from "node:crypto";
-import { delimiter, isAbsolute, join, relative, resolve, sep } from "node:path";
+import { delimiter, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { realpathSync, statSync } from "node:fs";
+import { BUILTIN_CLI_ACP_BRIDGE_JS, type BuiltinAcpBridgeKind } from "./acpBuiltinBridges.ts";
 import { buildOmpChildEnv, killProcessTree, resolveWindowsCmdJsTarget } from "./btw.ts";
 import { commonBins } from "./create.ts";
 import { ensureCodexProjectTrust } from "./codexTrust.ts";
 import { onPath, windowsBins } from "./platform.ts";
 
 // ACP v1 over local stdio. Only the host registers launchers, never a prompt or a viewer.
-export type AcpHarnessId = "omp" | "claude" | "codex" | "opencode" | "gemini" | "cursor" | (string & {});
+export type AcpHarnessId =
+  | "omp"
+  | "claude"
+  | "codex"
+  | "opencode"
+  | "gemini"
+  | "cursor"
+  | "prime"
+  | "kimi"
+  | "mimocode"
+  | "pi"
+  | "dsh"
+  | "qwen"
+  | "goose"
+  | "antigravity"
+  | (string & {});
+export interface AcpCommandSpec {
+  command: string;
+  args?: readonly string[];
+}
 export interface AcpHarnessConfig {
   id: AcpHarnessId;
   label?: string;
   command: string;
   args?: readonly string[];
+  alternates?: readonly AcpCommandSpec[];
+  builtinBridge?: {
+    kind: BuiltinAcpBridgeKind;
+    cliCandidates: readonly string[];
+  };
 }
 export interface AcpModelOption { id: string; label?: string; isDefault?: boolean }
 export interface AcpHarnessInfo {
@@ -29,12 +54,54 @@ export interface AcpHarnessInfo {
 }
 
 export const ACP_HARNESSES: readonly AcpHarnessConfig[] = [
+  {
+    id: "claude",
+    label: "Claude Code",
+    command: "claude-agent-acp",
+    alternates: [{ command: "claude-code-acp" }],
+    builtinBridge: { kind: "claude-cli", cliCandidates: ["claude"] },
+  },
+  {
+    id: "codex",
+    label: "Codex",
+    command: "codex-acp",
+    builtinBridge: { kind: "codex-cli", cliCandidates: ["codex"] },
+  },
   { id: "omp", label: "OMP", command: "omp", args: ["acp"] },
-  { id: "claude", label: "Claude Code", command: "claude-agent-acp" },
-  { id: "codex", label: "Codex", command: "codex-acp" },
-  { id: "opencode", label: "OpenCode", command: "opencode", args: ["acp"] },
+  {
+    id: "opencode",
+    label: "OpenCode",
+    command: "opencode",
+    args: ["--print-logs", "acp"],
+    alternates: [{ command: "opencode", args: ["acp"] }],
+  },
   { id: "gemini", label: "Gemini CLI", command: "gemini", args: ["--acp"] },
-  { id: "cursor", label: "Cursor", command: "cursor-agent", args: ["acp"] },
+  {
+    id: "cursor",
+    label: "Cursor",
+    command: "cursor-agent",
+    args: ["acp"],
+    alternates: [{ command: "agent", args: ["acp"] }, { command: "cursor-agent-acp" }],
+  },
+  {
+    id: "prime",
+    label: "Prime",
+    command: "prime-agent",
+    args: ["--mode", "acp"],
+    alternates: [{ command: "prime", args: ["--mode", "acp"] }],
+  },
+  { id: "kimi", label: "Kimi CLI", command: "kimi", args: ["acp"] },
+  { id: "mimocode", label: "MiMo Code", command: "mimo", args: ["acp"] },
+  {
+    id: "pi",
+    label: "Pi",
+    command: "pi-acp",
+    builtinBridge: { kind: "pi-cli", cliCandidates: ["pi"] },
+  },
+  { id: "dsh", label: "DSH", command: "dsh", args: ["acp"] },
+  { id: "qwen", label: "Qwen Code", command: "qwen", args: ["--acp"] },
+  { id: "goose", label: "Goose", command: "goose", args: ["acp"] },
+  { id: "antigravity", label: "Antigravity", command: "antigravity-acp" },
 ];
 
 const PROTOCOL_VERSION = 1;
@@ -44,7 +111,7 @@ const MAX_TIMER_MS = 2 ** 31 - 1;
 // Match the relay's turn/first-token deadlines and quota cooldown. Separate limits keep a
 // silent adapter, an unbounded NDJSON frame or a burst of chats from exhausting the host.
 export const ACP_DEFAULT_LIMITS = {
-  rpcTimeoutMs: 10_000, firstTokenTimeoutMs: 15_000, timeoutMs: 120_000, shutdownGraceMs: 250,
+  rpcTimeoutMs: 10_000, probeTimeoutMs: 18_000, firstTokenTimeoutMs: 15_000, timeoutMs: 120_000, shutdownGraceMs: 250,
   idleMs: 5 * 60_000, cooldownMs: 5 * 60_000, catalogTtlMs: 5 * 60_000, failedProbeTtlMs: 60_000,
   maxSessions: 4, maxQueue: 128, maxCandidates: 16, maxCacheEntries: 512,
   maxFrameBytes: 4 * 1024 * 1024, maxOutputBytes: 8 * 1024 * 1024, maxSteps: 256, maxModels: 2048,
@@ -164,31 +231,99 @@ const RETRYABLE = new Set<AcpFailureReason>([
   "process_exit", "auth_required", "upstream_unavailable",
 ]);
 
+function findTrustedExecutable(bin: string, env: NodeJS.ProcessEnv, includeDefaultSystemBins: boolean): string | undefined {
+  if (isAbsolute(bin)) {
+    try {
+      const stat = statSync(bin);
+      return stat.isFile() && (process.platform === "win32" || (stat.mode & 0o111) !== 0) ? bin : undefined;
+    } catch {
+      return undefined;
+    }
+  }
+  if (!bin || /[\\/\0]/.test(bin)) return undefined;
+  const dirs = (env.PATH ?? env.Path ?? "").split(delimiter).filter(isAbsolute);
+  const extraHomeBins = includeDefaultSystemBins
+    ? commonBins(env.HOME).filter(isAbsolute)
+    : env.HOME && isAbsolute(env.HOME)
+      ? [`${env.HOME}/.bun/bin`, `${env.HOME}/.local/bin`, `${env.HOME}/.pi/agent/bin`, `${env.HOME}/.kimi-code/bin`, `${env.HOME}/.mimocode/bin`]
+      : [];
+  if (process.platform === "win32") {
+    return onPath(bin, { ...env, PATH: [...dirs, ...extraHomeBins].join(delimiter) }, true, includeDefaultSystemBins ? windowsBins(env) : []);
+  }
+  return [...new Set([...dirs, ...extraHomeBins])]
+    .map((dir) => join(dir, bin))
+    .find((file) => {
+      try {
+        const stat = statSync(file);
+        return stat.isFile() && (stat.mode & 0o111) !== 0;
+      } catch {
+        return false;
+      }
+    });
+}
+
+function resolveHarnessExecutable(
+  config: AcpHarnessConfig,
+  deps: AcpRunnerDeps,
+  env: NodeJS.ProcessEnv,
+): { bin: string; args: string[]; displayCommand: string; displayArgs: string[] } | null {
+  if (deps.spawn) {
+    return {
+      bin: config.command,
+      args: [...(config.args ?? [])],
+      displayCommand: config.command,
+      displayArgs: [...(config.args ?? [])],
+    };
+  }
+  const includeSystemBins = deps.env === undefined;
+  const candidates: AcpCommandSpec[] = [
+    { command: config.command, args: config.args },
+    ...(config.alternates ?? []),
+  ];
+  for (const spec of candidates) {
+    const found = findTrustedExecutable(spec.command, env, includeSystemBins);
+    if (!found) continue;
+    let bin = found;
+    const args = [...(spec.args ?? [])];
+    if (process.platform === "win32" && /\.(cmd|bat)$/i.test(bin)) {
+      const js = resolveWindowsCmdJsTarget(bin);
+      if (!js) continue;
+      args.unshift(js);
+      bin = process.execPath;
+    }
+    return { bin, args, displayCommand: spec.command, displayArgs: [...(spec.args ?? [])] };
+  }
+  if (config.builtinBridge) {
+    for (const cliName of config.builtinBridge.cliCandidates) {
+      const cliBin = findTrustedExecutable(cliName, env, includeSystemBins);
+      if (!cliBin) continue;
+      return {
+        bin: process.execPath,
+        args: ["-e", BUILTIN_CLI_ACP_BRIDGE_JS, "--", config.builtinBridge.kind, cliBin],
+        displayCommand: cliName,
+        displayArgs: ["(builtin-acp)"],
+      };
+    }
+  }
+  return null;
+}
+
 async function launch(config: AcpHarnessConfig, cwd: string, deps: AcpRunnerDeps, limits: Limits, signal: AbortSignal, probe = false) {
   const env = buildOmpChildEnv(deps.env ?? process.env);
-  let bin = config.command;
-  const args = [...(config.args ?? [])];
-  if (!deps.spawn && !isAbsolute(bin)) {
-    // Avoid the interactive shell resolver: only absolute search directories are trusted.
-    if (!bin || /[\\/\0]/.test(bin)) throw new Failure("harness_unavailable");
-    const dirs = (env.PATH ?? env.Path ?? "").split(delimiter).filter(isAbsolute);
-    const path = process.platform === "win32"
-      ? onPath(bin, { ...env, PATH: dirs.join(delimiter) }, true, windowsBins(env))
-      : [...new Set([...dirs, ...commonBins().filter(isAbsolute)])].map((dir) => join(dir, bin)).find((file) => {
-        try {
-          const stat = statSync(file);
-          return stat.isFile() && (stat.mode & 0o111) !== 0;
-        } catch { return false; }
-      });
-    if (!path) throw new Failure("harness_unavailable");
-    bin = path;
+  if (!deps.spawn) {
+    // Ensure shebang scripts (`#!/usr/bin/env node` / `bun`) succeed under stripped launchd/systemd PATH.
+    const existingDirs = (env.PATH ?? env.Path ?? "").split(delimiter).filter(isAbsolute);
+    const includeSystemBins = deps.env === undefined;
+    const extraDirs = includeSystemBins
+      ? [dirname(process.execPath), ...commonBins(env.HOME).filter(isAbsolute)]
+      : [dirname(process.execPath)];
+    env.PATH = [...new Set([...existingDirs, ...extraDirs.filter(isAbsolute)])].join(delimiter);
   }
-  if (process.platform === "win32" && /\.(cmd|bat)$/i.test(bin)) {
-    const js = resolveWindowsCmdJsTarget(bin);
-    if (!js) throw new Failure("harness_unavailable");
-    args.unshift(js);
-    bin = process.execPath;
+  if (config.id === "gemini" && env.GEMINI_API_KEY && !env.GOOGLE_CLOUD_PROJECT) {
+    env.GOOGLE_CLOUD_PROJECT = "";
   }
+  const resolved = resolveHarnessExecutable(config, deps, env);
+  if (!resolved) throw new Failure("harness_unavailable");
   // Catalog probes do not authorize a project. Only prepare a real, selected session.
   if (signal.aborted) throw new Failure("cancelled");
   if (!probe && config.id === "codex") {
@@ -197,7 +332,7 @@ async function launch(config: AcpHarnessConfig, cwd: string, deps: AcpRunnerDeps
     if (signal.aborted) throw new Failure("cancelled");
   }
   try {
-    const child = (deps.spawn ?? spawn)(bin, args, { cwd, env, shell: false, stdio: "pipe", windowsHide: true, detached: process.platform !== "win32" });
+    const child = (deps.spawn ?? spawn)(resolved.bin, resolved.args, { cwd, env, shell: false, stdio: "pipe", windowsHide: true, detached: process.platform !== "win32" });
     return new AcpWire(child, limits);
   } catch { throw new Failure("harness_unavailable"); }
 }
@@ -466,10 +601,10 @@ class AcpSession {
     if (revision === this.configRevision && Array.isArray(data.configOptions)) this.config = data.configOptions.map(object);
   }
 
-  async initialize(signal: AbortSignal) {
+  async initialize(signal: AbortSignal, timeoutMs?: number) {
     const init = await this.wire.call("initialize", {
       protocolVersion: PROTOCOL_VERSION, clientCapabilities: {}, clientInfo: { name: "herdr-pocket", version: "1" },
-    }, signal);
+    }, signal, timeoutMs);
     if (init.protocolVersion !== PROTOCOL_VERSION) throw new Failure("protocol_error");
     this.capabilities = object(init.agentCapabilities);
     this.version = string(object(init.agentInfo).version);
@@ -821,10 +956,21 @@ export class AcpAssistantRunner {
       id: config.id, label: config.label ?? config.id, command: config.command, args: [...(config.args ?? [])],
       available: false, supportsModelSelect: false, supportsSessionResume: false,
     };
-    const probe = this.schedule(key, AbortSignal.timeout(this.limits.rpcTimeoutMs), async (_, signal) => {
+    if (!this.deps.spawn) {
+      const preEnv = buildOmpChildEnv(this.deps.env ?? process.env);
+      const resolved = resolveHarnessExecutable(config, this.deps, preEnv);
+      if (!resolved) {
+        if (!this.closing) remember(this.catalog, key, { info, expires: this.now() + this.limits.failedProbeTtlMs }, this.limits.maxCacheEntries);
+        return structuredClone(info);
+      }
+      info.command = resolved.displayCommand;
+      info.args = resolved.displayArgs;
+    }
+    const probeBudgetMs = Math.max(this.limits.rpcTimeoutMs, this.limits.probeTimeoutMs);
+    const probe = this.schedule(key, AbortSignal.timeout(probeBudgetMs), async (_, signal) => {
       const session = new AcpSession(config, cwd, await launch(config, cwd, this.deps, this.limits, signal, true));
       try {
-        await session.initialize(signal);
+        await session.initialize(signal, probeBudgetMs);
         info.available = true;
         info.version = session.version;
         info.supportsSessionResume = session.canLoad || session.canResume;

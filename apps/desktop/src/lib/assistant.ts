@@ -1146,12 +1146,28 @@ export async function fetchAcpHarnesses(
   refresh = false,
 ): Promise<{ deviceId: string | null; deviceName?: string; harnesses: AcpHarnessInfoView[]; error?: string }> {
   const empty = { deviceId: deviceId ?? null, harnesses: [] };
-  if (isMockServer(settingsStore.get().server)) return empty;
+  if (isMockServer(settingsStore.get().server)) {
+    const readyIds = new Set(["claude", "codex", "omp", "opencode", "gemini", "cursor", "prime", "kimi"]);
+    return {
+      deviceId: deviceId ?? "mock-mac",
+      deviceName: "MacBook Pro",
+      harnesses: [
+        { id: "claude", label: "Claude Code", command: "claude", args: [], available: true, version: "builtin-cli-acp-1", supportsModelSelect: true, supportsSessionResume: true },
+        { id: "codex", label: "Codex", command: "codex", args: ["exec"], available: true, version: "builtin-cli-acp-1", supportsModelSelect: true, supportsSessionResume: true },
+        { id: "omp", label: "OMP", command: "omp", args: ["acp"], available: true, version: "19.7.0", supportsModelSelect: true, supportsSessionResume: true },
+        { id: "opencode", label: "OpenCode", command: "opencode", args: ["acp"], available: true, version: "1.3.2", supportsModelSelect: true, supportsSessionResume: true },
+        { id: "gemini", label: "Gemini CLI", command: "gemini", args: ["--acp"], available: true, version: "0.28.0", supportsModelSelect: true, supportsSessionResume: true },
+        { id: "cursor", label: "Cursor", command: "cursor-agent", args: ["acp"], available: true, version: "1.9.0", supportsModelSelect: true, supportsSessionResume: true },
+        { id: "prime", label: "Prime", command: "prime", args: ["--mode", "acp"], available: true, version: "0.14.0", supportsModelSelect: true, supportsSessionResume: true },
+        { id: "kimi", label: "Kimi CLI", command: "kimi", args: ["acp"], available: readyIds.has("kimi"), version: "1.4.0", supportsModelSelect: true, supportsSessionResume: true },
+      ],
+    };
+  }
   const qs = new URLSearchParams();
   if (deviceId) qs.set("deviceId", deviceId);
   if (refresh) qs.set("refresh", "1");
   const result = await assistantApi<{ deviceId: string | null; deviceName?: string; harnesses: AcpHarnessInfoView[] }>(
-    `/v1/assistant/acp/harnesses${qs.size ? `?${qs}` : ""}`, { timeoutMs: 20_000 },
+    `/v1/assistant/acp/harnesses${qs.size ? `?${qs}` : ""}`, { timeoutMs: 30_000 },
   ).catch(() => null);
   return Array.isArray(result?.harnesses) && result ? result : empty;
 }

@@ -39,7 +39,14 @@ import {
   Wrench,
   X,
 } from "lucide-react";
-import type { Agent, AssistantItem, Notice } from "@herdr-pocket/protocol";
+import {
+  COMMON_ACP_HARNESS_CATALOG,
+  formatAcpHarnessLabel,
+  type AcpHarnessInfoView,
+  type Agent,
+  type AssistantItem,
+  type Notice,
+} from "@herdr-pocket/protocol";
 import { PocketBadge, PocketButton, PocketCard, PocketIconButton, PocketModal, fs, useToast } from "../components/PocketUI";
 import { AssistantThinkingOrb } from "../components/AssistantThinkingOrb";
 import { AssistantAvatarChooser } from "../components/AssistantAvatarChooser";
@@ -82,10 +89,13 @@ import {
   clearAssistantThread,
   decideAssistantAction,
   deleteAssistantReminder,
+  fetchAcpHarnesses,
   loadAssistant,
   loadAssistantConfig,
+  saveAssistantConfig,
   sendToAssistant,
 } from "../lib/assistant";
+import { mergeAcpHarnessCatalog } from "../components/AcpHarnessGridPicker";
 import { openFileTab, openSettingsFrame, openTasksTab } from "../shell/shellStore";
 import { openAgentFileTarget, parseFileTarget } from "../lib/openFileTarget";
 import {
@@ -218,6 +228,7 @@ export function AssistantView({
   onOpenSources,
   onOpenMemories,
   onOpenConfig,
+  onOpenOnboarding,
   onToggleProfile,
   profileOpen,
 }: {
@@ -229,6 +240,7 @@ export function AssistantView({
   onOpenSources?: () => void;
   onOpenMemories?: () => void;
   onOpenConfig?: () => void;
+  onOpenOnboarding?: () => void;
   onToggleProfile?: () => void;
   profileOpen?: boolean;
 }) {
@@ -259,6 +271,8 @@ export function AssistantView({
   const driverBusy = assistantDriverStore.use((s) => s.busy);
   const assistantCfg = assistantConfigStore.use((s) => s.config);
   const [driverMenuOpen, setDriverMenuOpen] = useState(false);
+  const [acpHarnesses, setAcpHarnesses] = useState<AcpHarnessInfoView[]>([]);
+  const [switchingEngine, setSwitchingEngine] = useState(false);
   const driverMenuRef = useRef<HTMLDivElement>(null);
 
   useEffect(() => {
@@ -266,6 +280,19 @@ export function AssistantView({
       void loadAssistantConfig();
     }
   }, [assistantCfg, link, server]);
+
+  useEffect(() => {
+    if (!driverMenuOpen || !(link === "online" || isMockServer(server))) return;
+    let cancelled = false;
+    void fetchAcpHarnesses(assistantCfg?.acp?.deviceId, false)
+      .then((res) => {
+        if (!cancelled) setAcpHarnesses(res.harnesses);
+      })
+      .catch(() => {});
+    return () => {
+      cancelled = true;
+    };
+  }, [assistantCfg?.acp?.deviceId, driverMenuOpen, link, server]);
 
   useEffect(() => {
     if (!driverMenuOpen) return;
@@ -288,10 +315,93 @@ export function AssistantView({
   const primaryModel = assistantCfg?.models?.[0] ?? null;
   const primaryModelShort = useMemo(() => {
     const raw = primaryModel?.model || "";
-    if (!raw) return "云端模型";
+    if (!raw) return "选择模型";
     const leaf = raw.split("/").pop() || raw;
     return leaf.length > 26 ? `${leaf.slice(0, 25)}…` : leaf;
   }, [primaryModel]);
+
+  const isAcpExecution = assistantCfg?.executionMode === "acp";
+  const activeAcpHarness = assistantCfg?.acp?.harness || "omp";
+  const activeAcpDisplayLabel = useMemo(() => {
+    const base = formatAcpHarnessLabel(activeAcpHarness);
+    const rawModel = assistantCfg?.acp?.model?.trim();
+    if (!rawModel) return base;
+    const leaf = rawModel.split("/").pop() || rawModel;
+    const shortLeaf = leaf.length > 16 ? `${leaf.slice(0, 15)}…` : leaf;
+    return `${base} · ${shortLeaf}`;
+  }, [activeAcpHarness, assistantCfg?.acp?.model]);
+
+  const quickAcpHarnesses = useMemo(() => {
+    void COMMON_ACP_HARNESS_CATALOG;
+    const merged = mergeAcpHarnessCatalog(acpHarnesses);
+    const ready = merged.filter((h) => h.available);
+    if (ready.length > 0) {
+      const selected = merged.find((h) => h.id === activeAcpHarness);
+      if (selected && !ready.some((h) => h.id === selected.id)) {
+        return [selected, ...ready].slice(0, 8);
+      }
+      return ready.slice(0, 8);
+    }
+    return merged.filter((h) => h.featured || h.id === activeAcpHarness).slice(0, 8);
+  }, [acpHarnesses, activeAcpHarness]);
+
+  const switchToAcpHarness = useCallback(
+    async (harnessId: string) => {
+      setAssistantDriverMode("model");
+      setDriverMenuOpen(false);
+      if (!assistantCfg || switchingEngine) return;
+      setSwitchingEngine(true);
+      try {
+        await saveAssistantConfig({
+          rev: assistantCfg.rev,
+          executionMode: "acp",
+          acp: {
+            harness: harnessId,
+            deviceId: assistantCfg.acp?.deviceId,
+            effort: assistantCfg.acp?.effort,
+            fallbacks: assistantCfg.acp?.fallbacks ?? [],
+            fallbackToModel: assistantCfg.acp?.fallbackToModel !== false,
+            permissionMode: assistantCfg.acp?.permissionMode === "ask" ? "ask" : "auto",
+          },
+        });
+        toast(`已切换至 ${formatAcpHarnessLabel(harnessId)}`);
+      } catch (e) {
+        toast(assistantActionError(e, "切换助手失败"), true);
+      } finally {
+        setSwitchingEngine(false);
+      }
+    },
+    [assistantCfg, switchingEngine, toast],
+  );
+
+  const switchToHttpModel = useCallback(
+    async (targetIdx = 0) => {
+      setAssistantDriverMode("model");
+      setDriverMenuOpen(false);
+      if (!assistantCfg || switchingEngine) return;
+      const currentModels = assistantCfg.models ?? [];
+      const chosen = currentModels[targetIdx];
+      const nextModels =
+        chosen && targetIdx > 0
+          ? [chosen, ...currentModels.filter((_, idx) => idx !== targetIdx)]
+          : currentModels;
+      if (assistantCfg.executionMode === "model" && targetIdx === 0) return;
+      setSwitchingEngine(true);
+      try {
+        await saveAssistantConfig({
+          rev: assistantCfg.rev,
+          executionMode: "model",
+          ...(targetIdx > 0 ? { models: nextModels } : {}),
+        });
+        toast(chosen ? `已切换至模型 ${chosen.model}` : "已切换至模型模式");
+      } catch (e) {
+        toast(assistantActionError(e, "切换模型失败"), true);
+      } finally {
+        setSwitchingEngine(false);
+      }
+    },
+    [assistantCfg, switchingEngine, toast],
+  );
 
   const onlineAgents = useMemo<Agent[]>(() => {
     const out: Agent[] = [];
@@ -999,6 +1109,16 @@ export function AssistantView({
                     <span>{s}</span>
                   </button>
                 ))}
+                {assistantCfg && !assistantCfg.onboardingCompleted && onOpenOnboarding ? (
+                  <button
+                    type="button"
+                    className="asst-dot-suggestion-pill is-highlight"
+                    data-testid="welcome-open-onboarding-pill"
+                    onClick={onOpenOnboarding}
+                  >
+                    <span>快速引导 · 免填密钥启用电脑助手</span>
+                  </button>
+                ) : null}
                 {onOpenSources && blockedCount > 0 ? (
                   <button
                     type="button"
@@ -1011,7 +1131,36 @@ export function AssistantView({
               </div>
             </div>
           ) : (
-            <AssistantMessages items={items} onOpenAgent={onOpenAgent} />
+            <>
+              <AssistantMessages items={items} onOpenAgent={onOpenAgent} />
+              {!busy && driverMode === "model" && items.at(-1)?.role === "assistant" && items.at(-1)?.error ? (
+                <div className="asst-error-recovery-bar" data-testid="assistant-reply-error-recovery">
+                  <span className="faint">当前模型未能响应，可直接改用电脑里已安装的编程助手回复：</span>
+                  <div className="row" style={{ gap: 6, flexWrap: "wrap" }}>
+                    <PocketButton
+                      size="sm"
+                      variant="soft"
+                      onClick={() => {
+                        if (onOpenOnboarding) onOpenOnboarding();
+                        else if (onOpenConfig) onOpenConfig();
+                        else openSettingsFrame("assistant", "reply");
+                      }}
+                    >
+                      <Sparkles size={12} />
+                      <span>快速切换电脑助手</span>
+                    </PocketButton>
+                    <PocketButton
+                      size="sm"
+                      variant="ghost"
+                      onClick={() => (onOpenConfig ? onOpenConfig() : openSettingsFrame("assistant", "models"))}
+                    >
+                      <Settings size={12} />
+                      <span>检查模型设置</span>
+                    </PocketButton>
+                  </div>
+                </div>
+              ) : null}
+            </>
           )}
           {busy ? (
             <div className="bubble-row assistant is-thinking-row">
@@ -1152,6 +1301,12 @@ export function AssistantView({
                       </span>
                       <span className="asst-driver-kind-tag">{explicitBindingOffline ? "离线" : "会话"}</span>
                     </>
+                  ) : assistantCfg?.executionMode === "acp" ? (
+                    <>
+                      <VendorIcon harness={activeAcpHarness} isShell={false} size={13} />
+                      <span className="composer-model-label truncate">{activeAcpDisplayLabel}</span>
+                      <span className="asst-driver-kind-tag">助手</span>
+                    </>
                   ) : (
                     <>
                       {primaryModel ? <ModelBrandIcon model={primaryModel.model} provider={primaryModel.provider} size={13} /> : <Cpu size={13} />}
@@ -1163,27 +1318,69 @@ export function AssistantView({
 
                 {driverMenuOpen ? (
                   <div className="asst-driver-popover" role="menu" aria-label="选择回复方式">
-                    <div className="asst-driver-sec-hd">用模型回复</div>
-                    <button
-                      type="button"
-                      role="menuitemradio"
-                      aria-checked={driverMode === "model"}
-                      data-testid="assistant-driver-model"
-                      className={`asst-driver-opt${driverMode === "model" ? " is-active" : ""}`}
-                      onClick={() => {
-                        setAssistantDriverMode("model");
-                        setDriverMenuOpen(false);
-                      }}
-                    >
-                      <span className="asst-driver-opt-ic">
-                        {primaryModel ? <ModelBrandIcon model={primaryModel.model} provider={primaryModel.provider} size={14} /> : <Cpu size={14} />}
-                      </span>
-                      <span className="asst-driver-opt-body">
-                        <strong className="truncate mono">{primaryModel?.model || "默认云端模型"}</strong>
-                        <small>{assistantCfg?.models?.length ? `已选 ${assistantCfg.models.length} 个模型` : "前往设置添加服务商"}</small>
-                      </span>
-                      {driverMode === "model" ? <Check size={13} className="asst-driver-check" /> : null}
-                    </button>
+                    <div className="asst-driver-sec-hd" data-testid="assistant-driver-acp-section">
+                      <span>电脑上的助手 · 免填密钥</span>
+                      <span className="mono num">一键切换</span>
+                    </div>
+                    <div className="asst-driver-agent-list">
+                      {quickAcpHarnesses.map((h) => {
+                        const selected = driverMode === "model" && isAcpExecution && activeAcpHarness === h.id;
+                        return (
+                          <button
+                            key={h.id}
+                            type="button"
+                            role="menuitemradio"
+                            aria-checked={selected}
+                            data-testid={`assistant-driver-acp-${h.id}`}
+                            className={`asst-driver-opt${selected ? " is-active" : ""}`}
+                            onClick={() => void switchToAcpHarness(h.id)}
+                          >
+                            <span className="asst-driver-opt-ic">
+                              <VendorIcon harness={h.id} isShell={false} size={14} />
+                            </span>
+                            <span className="asst-driver-opt-body">
+                              <strong className="truncate">{h.label}</strong>
+                              <small className="truncate">
+                                {h.available ? "已在这台电脑就绪" : h.tagline}
+                              </small>
+                            </span>
+                            {selected ? <Check size={13} className="asst-driver-check" /> : null}
+                          </button>
+                        );
+                      })}
+                    </div>
+
+                    <div className="asst-driver-sec-hd" style={{ marginTop: 6 }}>
+                      <span>直接用模型</span>
+                      {assistantCfg?.models?.length ? (
+                        <span className="mono num">{assistantCfg.models.length} 已启用</span>
+                      ) : null}
+                    </div>
+                    {(assistantCfg?.models?.length ? assistantCfg.models.slice(0, 5) : [null]).map((m, idx) => {
+                      const selected = driverMode === "model" && !isAcpExecution && idx === 0;
+                      return (
+                        <button
+                          key={m ? `${m.provider}:${m.model}` : "default-model"}
+                          type="button"
+                          role="menuitemradio"
+                          aria-checked={selected}
+                          data-testid={idx === 0 ? "assistant-driver-model" : undefined}
+                          className={`asst-driver-opt${selected ? " is-active" : ""}`}
+                          onClick={() => void switchToHttpModel(idx)}
+                        >
+                          <span className="asst-driver-opt-ic">
+                            {m ? <ModelBrandIcon model={m.model} provider={m.provider} size={14} /> : <Cpu size={14} />}
+                          </span>
+                          <span className="asst-driver-opt-body">
+                            <strong className="truncate mono">{m?.model || "选择服务商模型"}</strong>
+                            <small className="truncate">
+                              {m ? `${m.provider}${idx === 0 ? " · 首选" : " · 点击设为首选"}` : "前往设置添加服务商密钥"}
+                            </small>
+                          </span>
+                          {selected ? <Check size={13} className="asst-driver-check" /> : null}
+                        </button>
+                      );
+                    })}
 
                     <div className="asst-driver-sec-hd" style={{ marginTop: 6 }}>
                       <span>用电脑上的会话回复</span>
@@ -1193,7 +1390,7 @@ export function AssistantView({
                       {onlineAgents.length === 0 ? (
                         <div className="asst-driver-empty">暂时没有在线会话</div>
                       ) : (
-                        onlineAgents.slice(0, 10).map((a) => {
+                        onlineAgents.slice(0, 6).map((a) => {
                           const selected = driverMode === "agent" && effectiveDriverAgent?.key === a.key;
                           const hostName = devicesMap[a.deviceId]?.name || a.deviceId;
                           return (
@@ -1224,6 +1421,19 @@ export function AssistantView({
                     </div>
 
                     <div className="asst-driver-foot">
+                      {onOpenOnboarding ? (
+                        <button
+                          type="button"
+                          className="asst-driver-foot-btn"
+                          onClick={() => {
+                            setDriverMenuOpen(false);
+                            onOpenOnboarding();
+                          }}
+                        >
+                          <Sparkles size={12} />
+                          <span>快速引导</span>
+                        </button>
+                      ) : null}
                       <button
                         type="button"
                         className="asst-driver-foot-btn"
@@ -1231,11 +1441,10 @@ export function AssistantView({
                           setDriverMenuOpen(false);
                           if (onOpenConfig) onOpenConfig();
                           else openSettingsFrame("assistant");
-
                         }}
                       >
                         <Settings size={12} />
-                        <span>选择模型和备用模型</span>
+                        <span>助理设置</span>
                       </button>
                     </div>
                   </div>

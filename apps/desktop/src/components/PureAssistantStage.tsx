@@ -848,6 +848,7 @@ export const PureAssistantStage = memo(function PureAssistantStage() {
             onOpenSources={openSources}
             onOpenMemories={openMemories}
             onOpenConfig={openConfig}
+            onOpenOnboarding={() => selectSpace("onboarding")}
             onToggleProfile={toggleCard}
             profileOpen={showCard}
           />

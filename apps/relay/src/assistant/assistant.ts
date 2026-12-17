@@ -120,6 +120,7 @@ import {
 } from "./memoryPolicy.ts";
 import { AssistantTelemetryTree, type AssistantSpanHandle, type AssistantTelemetryStats, type AssistantTraceSummary } from "./telemetryTree.ts";
 import { computeNextScheduledOccurrence, evaluateAssistantSelfVsDelegate } from "./scheduledDispatch.ts";
+import { createAcpBackedLlm } from "./acpLlmBridge.ts";
 
 /** Resolves the exact trigger epoch ms for a calendar task, or null if not scheduled to a specific time. */
 export function resolveScheduledTaskDueAt(task: WorkspaceTask, tz = timeZone()): number | null {
@@ -2398,32 +2399,47 @@ export class Assistant {
         handoffPending: goalLedger?.handoffPending ?? false,
       };
     };
-    // ACP Agent Harness dual-mode: run primary assistant turn through a local ACP harness
-    // with ordered multi-model/harness fallback, seamlessly falling back to Relay Model Mode if needed.
-    // Persistent/background goal runs bypass the ACP shortcut so Stop-Hook, steering, and abort control stay active.
-    if (
+    // ACP Agent Harness dual-mode: run primary, natural goal, background /goal, and scheduled turns
+    // through the unified ACP-backed LLM adapter so Relay's cross-device tool loop, Stop-Hook,
+    // steering, guardClaims, and seamless fallback to Model Mode stay active everywhere.
+    const useAcpEngine =
       this.executionMode === "acp" &&
-      this.acpConfig?.harness &&
-      (opts.occasion === "text" || opts.occasion === "call") &&
-      !opts.allow &&
-      !goalLedger
-    ) {
-      const acpOutcome = await this.tryRunViaAcp(system, currentUserQuery, opts);
-      if (acpOutcome) {
-        return finish(noEmoji(acpOutcome.text));
-      }
-      if (!this.llm) {
-        throw new Error("ACP Agent Harness 不可用且未配置回退云端模型");
-      }
-    }
-    if (!this.llm) {
+      Boolean(this.acpConfig?.harness) &&
+      (opts.occasion === "text" || opts.occasion === "call");
+    const acpSessionKey = opts.goalId
+      ? `assistant:goal:${opts.goalId}`
+      : opts.sourceContext?.kind === "calendar_task"
+        ? `assistant:cal:${opts.sourceContext.taskId ?? "task"}`
+        : ACP_ASSISTANT_SESSION_KEY;
+    const activeLlm: Llm | undefined = useAcpEngine
+      ? createAcpBackedLlm({
+          sessionKey: acpSessionKey,
+          timeoutMs: ACP_PROMPT_RPC_TIMEOUT_MS,
+          getAcpConfig: () => this.acpConfig,
+          resolveHostDevice: () => this.resolveAcpHostDevice(),
+          callAcpPrompt: (deviceId, params, rpcTimeoutMs) => this.ask(deviceId, "acp.prompt", params, rpcTimeoutMs),
+          fallbackLlm: this.llm,
+          onBusy: (busyLabel) => {
+            if (reportBusy) this.setBusy(true, busyLabel);
+          },
+          onAcpSteps: (acpSteps) => {
+            for (const s of acpSteps) {
+              if (s && !steps.includes(s)) steps.push(s);
+            }
+          },
+          onEvent: (level, msg) => {
+            this.event({ kind: "assistant.acp", level, msg });
+          },
+        })
+      : this.llm;
+    if (!activeLlm) {
       throw new Error("未配置可用的文字模型");
     }
 
     let currentRound = 0;
     const answer = async (override?: { toolChoice?: "auto" | "none" }) => {
       let live = "";
-      let lastDraft = 0;
+      let lastDraft = -Infinity;
       let notedReasoning = false;
       const compactRes = currentRound > 0 ? compactLongHorizonMessages(messages) : null;
       const compacted = compactRes ? compactRes.messages : messages;
@@ -2450,7 +2466,7 @@ export class Assistant {
         toolChoice: override?.toolChoice ?? "auto",
       });
       try {
-        const out = await this.llm!({
+        const out = await activeLlm({
           system,
           messages: compacted,
           tools,
@@ -2987,77 +3003,6 @@ export class Assistant {
       if (exact) return exact;
     }
     return hosts[0];
-  }
-
-  private async tryRunViaAcp(
-    system: string,
-    userPrompt: string,
-    opts: { occasion: Occasion; reportBusy?: boolean; onDraft?: (text: string, steps: string[]) => void },
-  ): Promise<{ text: string; steps: string[] } | null> {
-    const cfg = this.acpConfig;
-    if (!cfg?.harness) return null;
-    const hostDev = this.resolveAcpHostDevice();
-    if (!hostDev) {
-      this.event({
-        kind: "assistant.acp",
-        level: "warn",
-        msg: `ACP host unavailable; ${cfg.fallbackToModel !== false ? "falling back to model mode" : "failing"}`,
-      });
-      if (cfg.fallbackToModel !== false && this.llm) return null;
-      throw new Error("当前没有在线的电脑运行 ACP Agent Harness");
-    }
-    const label = `${cfg.harness}${cfg.model ? `/${cfg.model}` : ""}`;
-    if (opts.reportBusy) this.setBusy(true, `ACP · ${label}`);
-    try {
-      const res = await this.ask(
-        hostDev.id,
-        "acp.prompt",
-        {
-          sessionKey: ACP_ASSISTANT_SESSION_KEY,
-          prompt: userPrompt,
-          system,
-          harness: cfg.harness,
-          ...(cfg.model ? { model: cfg.model } : {}),
-          ...(cfg.effort ? { effort: cfg.effort } : {}),
-          ...(cfg.fallbacks?.length ? { fallbacks: cfg.fallbacks } : {}),
-          permissionMode: cfg.permissionMode ?? "auto",
-          timeoutMs: ACP_PROMPT_RPC_TIMEOUT_MS,
-        },
-        ACP_PROMPT_RPC_TIMEOUT_MS + 5_000,
-      );
-      if (res.ok && res.text.trim()) {
-        const steps = Array.isArray(res.steps) ? [...res.steps] : [];
-        if (res.fellBack && res.usedHarness) {
-          steps.unshift(`ACP 自动回退至 ${res.usedHarness}${res.usedModel ? `/${res.usedModel}` : ""}`);
-        }
-        this.event({
-          kind: "assistant.acp",
-          level: "info",
-          msg: `acp.prompt ok on ${hostDev.name} via ${res.usedHarness ?? cfg.harness}/${res.usedModel ?? cfg.model ?? "default"}${res.fellBack ? ` (fallback: ${res.fallbackReason ?? "yes"})` : ""}`,
-        });
-        opts.onDraft?.(res.text, steps);
-        return { text: res.text, steps };
-      }
-      if ((res.fallbackToModelMode || !res.ok) && cfg.fallbackToModel !== false && this.llm) {
-        this.event({
-          kind: "assistant.acp",
-          level: "warn",
-          msg: `ACP returned fallbackToModelMode (${res.error ?? "unavailable"}); falling back to relay model mode`,
-        });
-        return null;
-      }
-      throw new Error(res.error || "ACP Agent Harness 执行未返回内容");
-    } catch (err) {
-      if (cfg.fallbackToModel !== false && this.llm) {
-        this.event({
-          kind: "assistant.acp",
-          level: "warn",
-          msg: `ACP prompt failed (${clip((err as Error).message, 160)}); falling back to relay model mode`,
-        });
-        return null;
-      }
-      throw err;
-    }
   }
 
   private async tool(

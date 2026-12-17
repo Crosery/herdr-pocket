@@ -11,7 +11,13 @@ import { Pressable, ScrollView, View } from "react-native";
 import { Text } from "react-native-paper";
 import { router, Stack } from "expo-router";
 import { MaterialCommunityIcons } from "@expo/vector-icons";
-import type { ModelRef, ModelTestResult, ProviderView } from "@herdr-pocket/protocol";
+import {
+  COMMON_ACP_HARNESS_CATALOG,
+  formatAcpHarnessLabel,
+  type ModelRef,
+  type ModelTestResult,
+  type ProviderView,
+} from "@herdr-pocket/protocol";
 import { Card, PageBackground, SectionHeader } from "../../components/ui";
 import { Row, RowDivider } from "../../components/rows";
 import { ConfigSnackbar, ConfirmDialog, LoadState, Note, Pill, WarningCard } from "../../components/configParts";
@@ -176,11 +182,48 @@ export default function ModelsScreen() {
             </PocketButton>
           </View>
           {config.executionMode === "acp" ? (
-            <Text style={{ color: p.muted, fontSize: 12.5, lineHeight: 18 }}>
-              当前主 Harness：{config.acp?.harness || "omp"}
-              {config.acp?.model ? ` / ${config.acp.model}` : "（默认模型）"}
-              {config.acp?.fallbackToModel !== false ? " · 本地不可用时自动回退模型模式" : ""}
-            </Text>
+            <View style={{ gap: space.xs }}>
+              <Text style={{ color: p.muted, fontSize: 12.5, lineHeight: 18 }}>
+                当前电脑助手：{formatAcpHarnessLabel(config.acp?.harness || "omp")}
+                {config.acp?.model ? ` / ${config.acp.model}` : "（默认模型）"}
+                {config.acp?.fallbackToModel !== false ? " · 电脑离线时自动改用模型" : ""}
+              </Text>
+              <View style={{ flexDirection: "row", flexWrap: "wrap", gap: space.xs }}>
+                {COMMON_ACP_HARNESS_CATALOG.filter((h) => h.featured || h.id === config.acp?.harness).map((item) => {
+                  const active = (config.acp?.harness || "omp") === item.id;
+                  return (
+                    <PocketButton
+                      key={item.id}
+                      size="sm"
+                      variant={active ? "primary" : "soft"}
+                      disabled={busy}
+                      onPress={() =>
+                        void (async () => {
+                          setBusy(true);
+                          try {
+                            await changeConfig({
+                              executionMode: "acp",
+                              acp: {
+                                ...config.acp,
+                                harness: item.id,
+                                fallbackToModel: config.acp?.fallbackToModel !== false,
+                              },
+                            });
+                            setToast({ text: `已切换至 ${item.label}` });
+                          } catch (e) {
+                            setToast({ text: (e as Error).message });
+                          } finally {
+                            setBusy(false);
+                          }
+                        })()
+                      }
+                    >
+                      {item.shortLabel}
+                    </PocketButton>
+                  );
+                })}
+              </View>
+            </View>
           ) : null}
           <RowDivider />
           <Row
