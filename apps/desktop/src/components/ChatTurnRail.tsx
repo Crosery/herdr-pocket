@@ -229,8 +229,11 @@ export const ChatTurnRail = memo(function ChatTurnRail({
     if (!tick || !track) return;
     const trackRect = track.getBoundingClientRect();
     const tickRect = tick.getBoundingClientRect();
-    if (tickRect.top < trackRect.top + 8 || tickRect.bottom > trackRect.bottom - 8) {
-      tick.scrollIntoView({ block: "nearest" });
+    if (tickRect.top < trackRect.top + 8) {
+      track.scrollTop = Math.max(0, track.scrollTop - (trackRect.top + 8 - tickRect.top));
+      updateTrackFades();
+    } else if (tickRect.bottom > trackRect.bottom - 8) {
+      track.scrollTop += tickRect.bottom - (trackRect.bottom - 8);
       updateTrackFades();
     }
   }, [activeId, updateTrackFades]);

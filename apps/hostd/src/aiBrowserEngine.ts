@@ -3597,10 +3597,8 @@ export class AiBrowserEngine {
     }
 
     if (op === "takeover") {
-      if (!isUserActor) {
-        const leaseErr = this.checkLeaseConflict(sp, label, params.actor, reqAgentKey);
-        if (leaseErr) return leaseErr;
-      }
+      const leaseErr = isUserActor ? null : this.checkLeaseConflict(sp, label, params.actor, reqAgentKey);
+      if (leaseErr) return leaseErr;
       this.bindSpaceOwner(sp, reqAgentKey);
       const prev = sp.ownership;
       sp.ownership = "user";

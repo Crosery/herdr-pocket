@@ -508,22 +508,49 @@ export function AssistantView({
     }
   }, []);
 
+  const lastThreadScrollTopRef = useRef(0);
+
   const handleThreadScroll = useCallback(() => {
     const el = listRef.current;
     if (!el) return;
     if (items.length === 0 && !busy) {
       pinnedToBottomRef.current = true;
+      lastThreadScrollTopRef.current = el.scrollTop;
       setShowJumpToLatest(false);
       return;
     }
+    const prevTop = lastThreadScrollTopRef.current;
+    const top = el.scrollTop;
+    lastThreadScrollTopRef.current = top;
+    const maxTop = Math.max(0, el.scrollHeight - el.clientHeight);
+    const effectivePrev = Math.min(prevTop, maxTop);
+    if (top < effectivePrev - 2) {
+      pinnedToBottomRef.current = false;
+      setShowJumpToLatest(maxTop - top > 2);
+      return;
+    }
     const nearBottom = isNearScrollBottom({
-      scrollTop: el.scrollTop,
+      scrollTop: top,
       clientHeight: el.clientHeight,
       scrollHeight: el.scrollHeight,
     });
-    pinnedToBottomRef.current = nearBottom;
-    setShowJumpToLatest(!nearBottom);
+    if (pinnedToBottomRef.current) {
+      pinnedToBottomRef.current = nearBottom;
+    } else if (nearBottom && top > prevTop + 2) {
+      pinnedToBottomRef.current = true;
+    }
+    setShowJumpToLatest(!pinnedToBottomRef.current);
   }, [items.length, busy]);
+
+  const handleThreadWheel = useCallback((e: React.WheelEvent<HTMLDivElement>) => {
+    if (e.deltaY < 0) {
+      const el = listRef.current;
+      if (el && el.scrollHeight > el.clientHeight + 2) {
+        pinnedToBottomRef.current = false;
+        setShowJumpToLatest(true);
+      }
+    }
+  }, []);
 
   const hasThread = items.length > 0 || busy;
   // The observer pins populated conversations after layout without a forced read per token.
@@ -550,14 +577,9 @@ export function AssistantView({
       if (!hasThread) return;
       if (pinnedToBottomRef.current) {
         scroller.scrollTop = scroller.scrollHeight;
+        lastThreadScrollTopRef.current = scroller.scrollTop;
       } else {
-        const nearBottom = isNearScrollBottom({
-          scrollTop: scroller.scrollTop,
-          clientHeight: scroller.clientHeight,
-          scrollHeight: scroller.scrollHeight,
-        });
-        pinnedToBottomRef.current = nearBottom;
-        setShowJumpToLatest(!nearBottom);
+        setShowJumpToLatest(scroller.scrollHeight - scroller.scrollTop - scroller.clientHeight > 2);
       }
     });
     if (col) ro.observe(col);
@@ -947,6 +969,7 @@ export function AssistantView({
         ref={listRef}
         className={`chat-scroll asst-chat-scroll${isEmptyWelcome ? " is-welcome" : ""}`}
         onScroll={handleThreadScroll}
+        onWheel={handleThreadWheel}
       >
         <div ref={columnRef} className={`asst-chat-column${isEmptyWelcome ? " is-welcome" : ""}`}>
           {isEmptyWelcome ? (

@@ -528,8 +528,14 @@ export function ChatRuntimePinBar({
     const drawer = drawerRef.current;
     if (!drawer || drawer.scrollHeight <= drawer.clientHeight + 2) return;
     const activeRow = drawer.querySelector<HTMLElement>(".rt-pin-todo-row.is-active");
-    if (activeRow && typeof activeRow.scrollIntoView === "function") {
-      activeRow.scrollIntoView({ block: "nearest" });
+    if (activeRow) {
+      const drawerRect = drawer.getBoundingClientRect();
+      const rowRect = activeRow.getBoundingClientRect();
+      if (rowRect.top < drawerRect.top) {
+        drawer.scrollTop = Math.max(0, drawer.scrollTop - (drawerRect.top - rowRect.top));
+      } else if (rowRect.bottom > drawerRect.bottom) {
+        drawer.scrollTop += rowRect.bottom - drawerRect.bottom;
+      }
     }
   }, [drawerPhase, todoList, visible]);
 

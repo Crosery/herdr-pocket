@@ -3415,9 +3415,15 @@ export const AgentDetailPanel = memo(function AgentDetailPanel({
         eventCount: eventsLenRef.current,
       },
     );
+    const actualOverscrollPx = computeOverscrollPastBottomPx(
+      scrollEl.scrollTop,
+      scrollEl.scrollHeight,
+      scrollEl.clientHeight,
+    );
     if (
       (gap?.anomaly === "pinned_bottom_drift" && effectiveStick) ||
-      (gap?.anomaly === "overscroll_bottom_void")
+      (gap?.anomaly === "overscroll_bottom_void" &&
+        (effectiveStick || actualOverscrollPx > CHAT_USER_SCROLL_UP_SLOP_PX))
     ) {
       clampAndPinBottom(scrollEl, true);
     }
@@ -3463,7 +3469,12 @@ export const AgentDetailPanel = memo(function AgentDetailPanel({
       stickRef.current = true;
       setAtBottom(true);
       setUnreadCount(0);
-    } else if (stickRef.current && !hasChatSelectionInside(el)) {
+    } else if (
+      stickRef.current &&
+      !hasChatSelectionInside(el) &&
+      Date.now() >= userWheelUpUntilRef.current &&
+      Date.now() >= smoothScrollUntilRef.current
+    ) {
       clampAndPinBottom(el, hasAnyRows || agent.status === "working" || reconciled.awaitingReply || sending);
     } else if (computeOverscrollPastBottomPx(el.scrollTop, el.scrollHeight, el.clientHeight) > CHAT_USER_SCROLL_UP_SLOP_PX) {
       clampAndPinBottom(el, true);
@@ -4146,13 +4157,13 @@ export const AgentDetailPanel = memo(function AgentDetailPanel({
           composer.applyValue("/btw ", 5, true);
           setText("/btw ");
         }
-        requestAnimationFrame(() => composer.textareaRef.current?.focus());
+        requestAnimationFrame(() => composer.textareaRef.current?.focus({ preventScroll: true }));
         return { handled: true, text: normalized };
       }
       if (!isOverride) recordComposerHistory(agent.key, normalized);
       clearComposerDraftFull(isOverride, false);
       void runBtwQuestion(question);
-      requestAnimationFrame(() => composer.textareaRef.current?.focus());
+      requestAnimationFrame(() => composer.textareaRef.current?.focus({ preventScroll: true }));
       return { handled: true, text: normalized };
     }
 
@@ -4185,7 +4196,7 @@ export const AgentDetailPanel = memo(function AgentDetailPanel({
           modelId: sw.model,
           thinkingLevel: embeddedEffortOnly ? undefined : sw.thinking,
         });
-        requestAnimationFrame(() => composer.textareaRef.current?.focus());
+        requestAnimationFrame(() => composer.textareaRef.current?.focus({ preventScroll: true }));
         return { handled: true, text: normalized };
       }
     }
@@ -4203,7 +4214,7 @@ export const AgentDetailPanel = memo(function AgentDetailPanel({
             ? "斜杠命令不支持中途注入，已排队待本轮结束后清空上下文"
             : "本轮结束后将清空上下文",
         );
-        requestAnimationFrame(() => composer.textareaRef.current?.focus());
+        requestAnimationFrame(() => composer.textareaRef.current?.focus({ preventScroll: true }));
         return { handled: true, text: normalized };
       }
       setSending(true);
@@ -4232,7 +4243,7 @@ export const AgentDetailPanel = memo(function AgentDetailPanel({
           setSending(false);
         }
       })();
-      requestAnimationFrame(() => composer.textareaRef.current?.focus());
+      requestAnimationFrame(() => composer.textareaRef.current?.focus({ preventScroll: true }));
       return { handled: true, text: normalized };
     }
 
@@ -4243,7 +4254,7 @@ export const AgentDetailPanel = memo(function AgentDetailPanel({
       stickRef.current = true;
       setAtBottom(true);
       toast("斜杠命令暂不支持中途注入，已加入本轮后排队");
-      requestAnimationFrame(() => composer.textareaRef.current?.focus());
+      requestAnimationFrame(() => composer.textareaRef.current?.focus({ preventScroll: true }));
       return { handled: true, text: normalized };
     }
 
@@ -4281,7 +4292,7 @@ export const AgentDetailPanel = memo(function AgentDetailPanel({
       });
       requestAnimationFrame(() => {
         scrollToBottom(false);
-        composer.textareaRef.current?.focus();
+        composer.textareaRef.current?.focus({ preventScroll: true });
       });
       return;
     }
@@ -4300,7 +4311,7 @@ export const AgentDetailPanel = memo(function AgentDetailPanel({
       });
       requestAnimationFrame(() => {
         scrollToBottom(false);
-        composer.textareaRef.current?.focus();
+        composer.textareaRef.current?.focus({ preventScroll: true });
       });
       return;
     }
@@ -4421,7 +4432,7 @@ export const AgentDetailPanel = memo(function AgentDetailPanel({
     void steerPromise.finally(() => setSending(false));
     requestAnimationFrame(() => {
       scrollToBottom(false);
-      composer.textareaRef.current?.focus();
+      composer.textareaRef.current?.focus({ preventScroll: true });
     });
   };
   steerComposerRef.current = steerComposer;
@@ -4453,7 +4464,7 @@ export const AgentDetailPanel = memo(function AgentDetailPanel({
     void interruptPromise.finally(() => setSending(false));
     requestAnimationFrame(() => {
       scrollToBottom(false);
-      composer.textareaRef.current?.focus();
+      composer.textareaRef.current?.focus({ preventScroll: true });
     });
   };
 
@@ -4486,7 +4497,7 @@ export const AgentDetailPanel = memo(function AgentDetailPanel({
       switch (detail.action) {
         case "focusComposer":
           if (activeMode !== "chat") selectMode("chat");
-          requestAnimationFrame(() => composer.textareaRef.current?.focus());
+          requestAnimationFrame(() => composer.textareaRef.current?.focus({ preventScroll: true }));
           break;
         case "openModelPicker":
           if (activeMode !== "chat") selectMode("chat");
@@ -4879,7 +4890,7 @@ export const AgentDetailPanel = memo(function AgentDetailPanel({
             const res = stageOsDraggedItems(attachmentsRef.current, picked, PUT_LIMITS.files);
             if (res.added.length > 0) stageAttachmentsAtCursor(res.added, pickRange);
             if (res.notice) toast(res.notice, true);
-            requestAnimationFrame(() => composer.textareaRef.current?.focus());
+            requestAnimationFrame(() => composer.textareaRef.current?.focus({ preventScroll: true }));
           }
           return;
         }
@@ -5107,7 +5118,7 @@ export const AgentDetailPanel = memo(function AgentDetailPanel({
               stageAttachmentsAtCursor(res.added, dropRange);
             }
             if (res.notice) toast(res.notice, true);
-            requestAnimationFrame(() => composer.textareaRef.current?.focus());
+            requestAnimationFrame(() => composer.textareaRef.current?.focus({ preventScroll: true }));
             return;
           }
         }
@@ -5119,7 +5130,7 @@ export const AgentDetailPanel = memo(function AgentDetailPanel({
       } else if (collected.skippedDirs.length > 0) {
         toast("当前连接不支持直接读取空文件夹或受限目录，请拖入具体文件", true);
       }
-      requestAnimationFrame(() => composer.textareaRef.current?.focus());
+      requestAnimationFrame(() => composer.textareaRef.current?.focus({ preventScroll: true }));
     })();
   };
 
@@ -5890,21 +5901,60 @@ export const AgentDetailPanel = memo(function AgentDetailPanel({
           onPointerDown={() => {
             chatPointerDownRef.current = true;
           }}
+          onMouseDown={(e) => {
+            const el = chatScrollRef.current;
+            // Clicking or dragging near the right-edge native scrollbar immediately yields auto-pin.
+            if (el && el.scrollHeight > el.clientHeight + CHAT_USER_SCROLL_UP_SLOP_PX) {
+              const rect = el.getBoundingClientRect();
+              if (e.clientX >= rect.right - 20) {
+                stickRef.current = false;
+                smoothScrollUntilRef.current = 0;
+                historyInputRef.current = true;
+                syncReadingPosition(el, true);
+                setAtBottom(false);
+              }
+            }
+          }}
           onPointerMove={(e) => {
             if (e.buttons) {
               chatPointerDownRef.current = true;
               historyInputRef.current = true;
               peerExpandAnchorRef.current = null;
+              const el = chatScrollRef.current;
+              if (el && el.scrollTop < prevScrollTopRef.current - CHAT_USER_SCROLL_UP_SLOP_PX) {
+                stickRef.current = false;
+                smoothScrollUntilRef.current = 0;
+                syncReadingPosition(el, true);
+                setAtBottom(false);
+              }
             }
           }}
           onTouchMove={() => {
             historyInputRef.current = true;
             peerExpandAnchorRef.current = null;
+            const el = chatScrollRef.current;
+            if (el && el.scrollTop < prevScrollTopRef.current - CHAT_USER_SCROLL_UP_SLOP_PX) {
+              stickRef.current = false;
+              smoothScrollUntilRef.current = 0;
+              syncReadingPosition(el, true);
+              setAtBottom(false);
+            }
           }}
           onKeyDown={(e) => {
-            historyInputRef.current = ["ArrowUp", "PageUp", "Home"].includes(e.key);
+            const upwardKey = ["ArrowUp", "PageUp", "Home"].includes(e.key);
+            historyInputRef.current = upwardKey;
             if (["ArrowDown", "PageDown", "End", "ArrowUp", "PageUp", "Home"].includes(e.key)) {
               peerExpandAnchorRef.current = null;
+            }
+            if (upwardKey) {
+              const el = chatScrollRef.current;
+              if (el && el.scrollHeight > el.clientHeight + CHAT_USER_SCROLL_UP_SLOP_PX) {
+                stickRef.current = false;
+                smoothScrollUntilRef.current = 0;
+                userWheelUpUntilRef.current = Date.now() + CHAT_USER_WHEEL_UP_GRACE_MS;
+                syncReadingPosition(el, true);
+                setAtBottom(false);
+              }
             }
           }}
           onWheel={(e) => {
@@ -5914,6 +5964,11 @@ export const AgentDetailPanel = memo(function AgentDetailPanel({
             if (e.deltaY < 0) {
               userWheelUpUntilRef.current = Date.now() + CHAT_USER_WHEEL_UP_GRACE_MS;
               smoothScrollUntilRef.current = 0;
+              if (el && el.scrollHeight > el.clientHeight + CHAT_USER_SCROLL_UP_SLOP_PX) {
+                stickRef.current = false;
+                syncReadingPosition(el, true);
+                setAtBottom(false);
+              }
             } else if (e.deltaY > 0) {
               userWheelUpUntilRef.current = 0;
             }
@@ -6523,7 +6578,7 @@ export const AgentDetailPanel = memo(function AgentDetailPanel({
               if (!/^\/btw(?:\s|$)/i.test(text)) {
                 setText(text.trim() ? `/btw ${text.trim()}` : "/btw ");
               }
-              requestAnimationFrame(() => composer.textareaRef.current?.focus());
+              requestAnimationFrame(() => composer.textareaRef.current?.focus({ preventScroll: true }));
             }}
             onDismiss={(turnId) => dismissBtwTurn(agent.key, turnId)}
             onOpenFile={(target) => {
@@ -6723,7 +6778,7 @@ export const AgentDetailPanel = memo(function AgentDetailPanel({
                           composer.applyValue(popped.text, popped.text.length, true);
                           setText(popped.text);
                           setAttachments(popped.attachments);
-                          requestAnimationFrame(() => composer.textareaRef.current?.focus());
+                          requestAnimationFrame(() => composer.textareaRef.current?.focus({ preventScroll: true }));
                         }}
                       >
                         <Pencil size={12} />
@@ -6878,7 +6933,7 @@ export const AgentDetailPanel = memo(function AgentDetailPanel({
                     } else {
                       setChipDismissedPrefix(leadingSlash.rawToken);
                     }
-                    requestAnimationFrame(() => composer.textareaRef.current?.focus());
+                    requestAnimationFrame(() => composer.textareaRef.current?.focus({ preventScroll: true }));
                   }}
                 />
               </span>

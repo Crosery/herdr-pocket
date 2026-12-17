@@ -161,10 +161,14 @@ export function reconcilePinnedChatScroll(
   if (input.hasPrependAnchor) {
     return { nextStickToBottom: false, shouldPinToBottom: false };
   }
-  const distanceFromBottom = Math.max(0, input.scrollHeight - input.scrollTop - input.clientHeight);
+  const maxScrollTop = Math.max(0, input.scrollHeight - input.clientHeight);
+  const distanceFromBottom = Math.max(0, maxScrollTop - input.scrollTop);
   const overscrollPx = computeOverscrollPastBottomPx(input.scrollTop, input.scrollHeight, input.clientHeight);
   const nearBottom = distanceFromBottom < CHAT_STICK_BOTTOM_THRESHOLD_PX;
-  const scrolledUp = input.scrollTop < input.prevScrollTop - CHAT_USER_SCROLL_UP_SLOP_PX;
+  // Clamp prevScrollTop to maxScrollTop so settling back from elastic overscroll does not look like upward scroll.
+  const effectivePrevScrollTop = Math.min(input.prevScrollTop, maxScrollTop);
+  const scrolledUp = input.scrollTop < effectivePrevScrollTop - CHAT_USER_SCROLL_UP_SLOP_PX;
+  const scrolledDown = input.scrollTop > input.prevScrollTop + CHAT_USER_SCROLL_UP_SLOP_PX;
   const userIntendsUp = Boolean(input.userScrollingUp) || scrolledUp;
 
   if (input.source === "resize") {
@@ -174,11 +178,11 @@ export function reconcilePinnedChatScroll(
         shouldPinToBottom: overscrollPx > CHAT_USER_SCROLL_UP_SLOP_PX,
       };
     }
-    if (userIntendsUp && !nearBottom) {
+    if (userIntendsUp) {
       return { nextStickToBottom: false, shouldPinToBottom: false };
     }
-    if (Boolean(input.userScrollingUp) || input.hasSelectionInside) {
-      return { nextStickToBottom: !Boolean(input.userScrollingUp), shouldPinToBottom: false };
+    if (input.hasSelectionInside) {
+      return { nextStickToBottom: true, shouldPinToBottom: false };
     }
     return {
       nextStickToBottom: true,
@@ -190,14 +194,17 @@ export function reconcilePinnedChatScroll(
     return { nextStickToBottom: input.prevStickToBottom || nearBottom, shouldPinToBottom: true };
   }
 
-  if (userIntendsUp && !nearBottom) {
+  if (userIntendsUp) {
     return { nextStickToBottom: false, shouldPinToBottom: false };
   }
-  if (input.prevStickToBottom && !userIntendsUp && !nearBottom) {
+  if (input.prevStickToBottom && !nearBottom) {
     if (input.hasSelectionInside || input.smoothScrollInFlight) {
       return { nextStickToBottom: true, shouldPinToBottom: false };
     }
     return { nextStickToBottom: true, shouldPinToBottom: true };
+  }
+  if (!input.prevStickToBottom) {
+    return { nextStickToBottom: nearBottom && scrolledDown, shouldPinToBottom: false };
   }
   return { nextStickToBottom: nearBottom, shouldPinToBottom: false };
 }
