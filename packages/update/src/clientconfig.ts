@@ -72,6 +72,10 @@ export function setClientConfigValue(key: string, value: ConfigValue | undefined
 
 /** The file as it is now, read at most every few seconds (daemons ask often). */
 export function currentClientConfig(maxAgeMs = 5000, env: Env = process.env): LoadedClientConfig {
+  if (env === process.env && env.NODE_TEST_CONTEXT && !env.HERDR_POCKET_HOME) {
+    const path = clientConfigPath(env);
+    return { path, exists: false, raw: null, ...parseClientConfig(undefined) };
+  }
   const path = clientConfigPath(env);
   if (!cached || cached.path !== path || maxAgeMs <= 0 || Date.now() - cached.at > maxAgeMs) {
     cached = { at: Date.now(), path, loaded: readClientConfig(path) };

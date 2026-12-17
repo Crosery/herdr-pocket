@@ -79,7 +79,8 @@ import {
   type PaneFindEventDetail,
   type PaneFindOptions,
 } from "../lib/paneFind";
-import { DIRECT_PREVIEW_TIMEOUT_MS, isWebHtmlPreview, resolveHtmlPreview, waitForDirectTicket, type HtmlPreview } from "../lib/htmlPreview";
+import { DIRECT_PREVIEW_TIMEOUT_MS, isWebHtmlPreview, resolveHtmlPreview,
+  resolveInlineHtmlPreviewDecision, waitForDirectTicket, type HtmlPreview } from "../lib/htmlPreview";
 import {
   FILE_FULL_LOAD_CHUNK_BYTES,
   FILE_FULL_LOAD_MAX_BYTES,
@@ -465,6 +466,23 @@ export interface FileEditEligibility {
   writePath: string | null;
 }
 
+export const MAX_EDITABLE_SINGLE_LINE_CHARS = 131_072;
+
+export function findMaxSingleLineLength(text: string): number {
+  let max = 0;
+  let start = 0;
+  for (let i = 0; i < text.length; i += 1) {
+    const code = text.charCodeAt(i);
+    if (code === 10 || code === 13) {
+      const len = i - start;
+      if (len > max) max = len;
+      start = i + 1;
+    }
+  }
+  const tail = text.length - start;
+  return tail > max ? tail : max;
+}
+
 export function evaluateFileEditability(input: {
   hasAgent: boolean;
   data: Pick<RpcResult<"files.read">, "path" | "binary" | "kind" | "truncated" | "text"> | null;
@@ -497,6 +515,13 @@ export function evaluateFileEditability(input: {
     return {
       canEdit: false,
       reason: `文件超过 ${Math.round(FILES_LIMITS.writeMax / (1024 * 1024))} MB 在线编辑上限`,
+      writePath: null,
+    };
+  }
+  if (findMaxSingleLineLength(input.text) > MAX_EDITABLE_SINGLE_LINE_CHARS) {
+    return {
+      canEdit: false,
+      reason: "文件包含超长单行内嵌数据（> 128 KB），为避免编辑器排版卡顿已禁用在线编辑",
       writePath: null,
     };
   }
@@ -2253,6 +2278,7 @@ export function FileViewer({
   tab,
   agent,
   embedded = false,
+  active = true,
   onHeadState,
 }: {
   tab: {
@@ -2267,6 +2293,7 @@ export function FileViewer({
   };
   agent: Agent | undefined;
   embedded?: boolean;
+  active?: boolean;
   onHeadState?: (s: FileViewerHeadState) => void;
 }) {
   const toast = useToast();
@@ -2347,6 +2374,7 @@ export function FileViewer({
   const [fetchedBytes, setFetchedBytes] = useState<Uint8Array | null>(null);
   const [fetchedSize, setFetchedSize] = useState<number | null>(null);
   const [htmlResult, setHtmlResult] = useState<(HtmlPreview & { capHtmlResolvedFor: string }) | null>(null);
+  const [forceInlineHtmlKey, setForceInlineHtmlKey] = useState<string | null>(null);
   const [editRequestedFor, setEditRequestedFor] = useState<string | null>(null);
   const [p2pStreamUrl, setP2pStreamUrl] = useState<string | null>(null);
   const [p2pResolvedFor, setP2pResolvedFor] = useState<string | null>(null);
@@ -2574,6 +2602,7 @@ export function FileViewer({
     }
     let alive = true;
     let blob: string | undefined;
+    let bundledBytes: number | null = null;
     void resolveHtmlPreview({
       local: isLocalOwner ? () => native.localHtmlPreview(localTargetPath, agentCwd) : undefined,
       direct: directHtmlUrl ? { url: directHtmlUrl, size: directHtmlSize } : undefined,
@@ -2589,12 +2618,21 @@ export function FileViewer({
       },
       register: async (title, html) => {
         if (!alive) return null;
+        bundledBytes = utf8ByteLength(html);
         if (native.available()) return native.registerMemHtmlPreview(title, html);
         blob = URL.createObjectURL(new Blob([html], { type: "text/html;charset=utf-8" }));
         return blob;
       },
     }).then((result) => {
-      if (alive) setHtmlResult({ ...result, capHtmlResolvedFor: htmlKey });
+      if (alive) {
+        const inferredBytes =
+          result.size ?? bundledBytes ?? (result.srcDoc ? utf8ByteLength(result.srcDoc) : undefined);
+        setHtmlResult({
+          ...result,
+          ...(inferredBytes !== undefined ? { size: inferredBytes } : {}),
+          capHtmlResolvedFor: htmlKey,
+        });
+      }
     });
     return () => {
       alive = false;
@@ -2609,6 +2647,8 @@ export function FileViewer({
     ? resolveHtmlSrcDoc({ bundledHtml: activeHtml.srcDoc ?? null, text, textComplete })
     : null;
   const fileSize = data?.size ?? activeHtml?.size ?? fetchedSize;
+  const effectiveHtmlByteSize =
+    fileSize ?? (resolvedHtmlSrcDoc ? utf8ByteLength(resolvedHtmlSrcDoc) : null);
 
   const prettyJson = useMemo(() => {
     if (!isJson || !text) return null;
@@ -4632,30 +4672,128 @@ export function FileViewer({
             actions={compactExternalAction}
           />
         ) : preview && isHtml ? (
-          !activeHtml ? (
-            <div className="faint" style={{ padding: 16 }}>读取中…</div>
-          ) : activeHtmlUrl ? (
-            <iframe
-              key={`${activeHtmlUrl}#r${saveRev}`}
-              sandbox={activeHtmlUrl.startsWith("blob:") ? "allow-scripts" : "allow-scripts allow-same-origin"}
-              src={activeHtmlUrl}
-              className="viewer-html-frame"
-              title={tab.title}
-              onError={p2pStreamUrl && activeHtmlUrl === p2pStreamUrl ? () => setStreamError(true) : undefined}
-            />
-          ) : resolvedHtmlSrcDoc ? (
-            <iframe
-              sandbox="allow-scripts"
-              srcDoc={resolvedHtmlSrcDoc}
-              className="viewer-html-frame"
-              title={tab.title}
-            />
-          ) : (
-            <div className="faint" style={{ padding: 16 }}>
-              {activeHtml.message || "预览失败，请查看源码"}
-              {compactExternalAction}
-            </div>
-          )
+          (() => {
+            const htmlDecision = resolveInlineHtmlPreviewDecision({
+              isHtml,
+              preview,
+              isTabActive: active,
+              byteSize: effectiveHtmlByteSize,
+              forceInline: Boolean(htmlKey && forceInlineHtmlKey === htmlKey),
+            });
+            if (!active) {
+              return <div className="faint" style={{ padding: 16 }}>后台标签已暂停 HTML 内联渲染以释放内存</div>;
+            }
+            if (!activeHtml) {
+              return <div className="faint" style={{ padding: 16 }}>读取中…</div>;
+            }
+            if (htmlDecision.mode === "heavy-guard" && (activeHtmlUrl || resolvedHtmlSrcDoc)) {
+              const canOpenIsolated = Boolean(canRevealLocal || (activeHtmlUrl && native.browserSupported()));
+              return (
+                <div className="viewer-html-safe-guard" data-testid="html-heavy-safe-preview-card">
+                  <div className="viewer-html-safe-card">
+                    <div className="viewer-html-safe-head">
+                      <span className="viewer-html-safe-icon"><Globe size={18} /></span>
+                      <div className="viewer-html-safe-titles">
+                        <div className="viewer-html-safe-title">{tab.title || tab.path}</div>
+                        <div className="viewer-html-safe-meta mono">
+                          {htmlDecision.byteSize !== null ? formatFileBytes(htmlDecision.byteSize) : "大型 HTML"} · 独立进程安全预览保护
+                        </div>
+                      </div>
+                    </div>
+                    <p className="viewer-html-safe-desc">
+                      该 HTML 文件体积较大（可能内嵌多张高清截图或复杂图层），直接在主窗口内联渲染会占用主界面线程。使用独立进程浏览器打开可保持主界面全程零卡顿。
+                    </p>
+                    <div className="viewer-html-safe-actions">
+                      {canOpenIsolated ? (
+                        <PocketButton
+                          size="sm"
+                          variant="primary"
+                          data-testid="html-heavy-open-isolated-btn"
+                          onClick={() => {
+                            if (canRevealLocal) {
+                              handleOpenBuiltinBrowserLocal();
+                            } else if (activeHtmlUrl) {
+                              openWebTab(activeHtmlUrl, tab.title, { spaceKey: shellStore.get().selectedSpace });
+                            }
+                          }}
+                        >
+                          <Globe size={13} />
+                          <span>在独立进程浏览器打开</span>
+                        </PocketButton>
+                      ) : null}
+                      {canRevealLocal ? (
+                        <PocketButton
+                          size="sm"
+                          variant="soft"
+                          data-testid="html-heavy-open-system-btn"
+                          onClick={handleOpenDefaultLocal}
+                        >
+                          <ExternalLink size={13} />
+                          <span>用系统默认浏览器打开</span>
+                        </PocketButton>
+                      ) : agent ? (
+                        <PocketButton
+                          size="sm"
+                          variant="soft"
+                          data-testid="html-heavy-download-btn"
+                          onClick={handleDownloadRemote}
+                        >
+                          <Download size={13} />
+                          <span>下载到本地打开</span>
+                        </PocketButton>
+                      ) : null}
+                      <PocketButton
+                        size="sm"
+                        variant="ghost"
+                        data-testid="html-heavy-view-source-btn"
+                        onClick={() => requestPreviewMode(false)}
+                      >
+                        <span>查看折叠源码</span>
+                      </PocketButton>
+                      {htmlDecision.allowForceInline ? (
+                        <PocketButton
+                          size="sm"
+                          variant="ghost"
+                          data-testid="html-heavy-force-inline-btn"
+                          onClick={() => setForceInlineHtmlKey(htmlKey)}
+                        >
+                          <span>仍在此处内联预览</span>
+                        </PocketButton>
+                      ) : null}
+                    </div>
+                  </div>
+                </div>
+              );
+            }
+            if (activeHtmlUrl) {
+              return (
+                <iframe
+                  key={`${activeHtmlUrl}#r${saveRev}`}
+                  sandbox={activeHtmlUrl.startsWith("blob:") ? "allow-scripts" : "allow-scripts allow-same-origin"}
+                  src={activeHtmlUrl}
+                  className="viewer-html-frame"
+                  title={tab.title}
+                  onError={p2pStreamUrl && activeHtmlUrl === p2pStreamUrl ? () => setStreamError(true) : undefined}
+                />
+              );
+            }
+            if (resolvedHtmlSrcDoc) {
+              return (
+                <iframe
+                  sandbox="allow-scripts"
+                  srcDoc={resolvedHtmlSrcDoc}
+                  className="viewer-html-frame"
+                  title={tab.title}
+                />
+              );
+            }
+            return (
+              <div className="faint" style={{ padding: 16 }}>
+                {activeHtml.message || "预览失败，请查看源码"}
+                {compactExternalAction}
+              </div>
+            );
+          })()
         ) : preview && isTextTable && textTableData ? (
           <PocketDataGrid data={textTableData} actions={compactExternalAction} />
         ) : (

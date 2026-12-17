@@ -555,8 +555,8 @@ export function ResetSection({ cfg }: { cfg: AssistantConfigView }) {
   );
 }
 
-/** Add (current = null) or edit one provider in the right detail workspace. */
-function ProviderEditor({
+/** Add (current = null) or edit one provider in a clean single-column or detail workspace. */
+export function ProviderEditor({
   cfg,
   current,
   onClose,
@@ -776,38 +776,36 @@ function ProviderEditor({
               <div className="pv-detail-title-row">
                 <h3 className="truncate">{title}</h3>
               </div>
+              {k ? (
+                <div className="pv-detail-subline faint">
+                  <span>{PROTOCOL_LABEL[protocol]}</span>
+                  <span aria-hidden="true">·</span>
+                  <span className={k.ok ? "is-ok" : "is-warn"}>{k.text}</span>
+                  <span aria-hidden="true">·</span>
+                  <span>已启用 {users.length} 个模型</span>
+                </div>
+              ) : (
+                <div className="pv-detail-subline faint">选择平台预设或填写兼容接口地址与密钥</div>
+              )}
             </div>
           </div>
           <div className="pv-detail-head-actions">
             {current ? (
               <PocketButton
                 size="sm"
-                variant="danger"
+                variant={ask === "remove" ? "danger" : "ghost"}
                 disabled={saving}
                 data-testid="provider-detail-delete"
                 onClick={() => (ask === "remove" ? void removeIt() : setAsk("remove"))}
               >
                 <Trash2 size={13} />
-                <span>{ask === "remove" ? "确认删除" : "删除"}</span>
+                <span>{ask === "remove" ? "确认删除" : "移除"}</span>
               </PocketButton>
             ) : (
               <PocketButton size="sm" variant="ghost" onClick={onClose}>取消</PocketButton>
             )}
           </div>
         </div>
-        {k ? (
-          <div className="pv-detail-sub">
-            <PocketBadge tone="neutral">{PROTOCOL_LABEL[protocol]}</PocketBadge>
-            {current?.from === "server" ? <PocketBadge tone="sky">服务器默认</PocketBadge> : null}
-            <span className={`pv-key${k.ok ? " ok" : " bad"}`}>
-              <KeyRound size={11} />
-              {k.text}
-            </span>
-            <PocketBadge tone="neutral">在用 {users.length} 个模型</PocketBadge>
-          </div>
-        ) : (
-          <div className="pv-detail-sub">选择平台预设或填写兼容 API 地址与密钥</div>
-        )}
       </div>
 
       {ask ? (

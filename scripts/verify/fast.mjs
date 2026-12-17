@@ -220,7 +220,7 @@ export function buildFastSteps(options = {}) {
       id: "mobile:test",
       name: "Mobile unit tests (apps/mobile/test/*.test.ts)",
       command: process.execPath,
-      args: ["--disable-warning=MODULE_TYPELESS_PACKAGE_JSON", "--test", ...mobileTestFiles],
+      args: ["--disable-warning=MODULE_TYPELESS_PACKAGE_JSON", "--test", "--test-concurrency=2", ...mobileTestFiles],
       cwd: mobileDir,
       minExecutedTests: 1,
       ...mobileTestStatus,

@@ -10,8 +10,49 @@
 export const DEFAULT_CODE_LINE_HEIGHT_PX = 20;
 export const DEFAULT_VIRTUAL_OVERSCAN_LINES = 30;
 export const MAX_LINE_HIGHLIGHT_CHARS = 4_000;
+export const MAX_RENDERED_CODE_LINE_CHARS = 4_096;
 export const DEFAULT_MAX_SEARCH_MATCHES = 5_000;
 export const MAX_SCROLL_MEMORY_ENTRIES = 64;
+
+export interface TruncatedDisplayCodeLine {
+  displayText: string;
+  truncated: boolean;
+  omittedChars: number;
+  omittedLabel: string;
+}
+
+/**
+ * Caps rendered DOM characters for a single source line (`4,096` chars default)
+ * so 1 MB+ single-line base64 `data:image/` HTML lines or minified bundles never stall
+ * WebKit CoreText / HarfBuzz glyph shaping, while leaving raw `lines[idx]` untouched for lossless copy.
+ */
+export function truncateDisplayCodeLine(
+  lineText: string,
+  maxChars = MAX_RENDERED_CODE_LINE_CHARS,
+): TruncatedDisplayCodeLine {
+  const cap = Number.isFinite(maxChars) && maxChars > 0 ? Math.floor(maxChars) : MAX_RENDERED_CODE_LINE_CHARS;
+  if (lineText.length <= cap) {
+    return {
+      displayText: lineText,
+      truncated: false,
+      omittedChars: 0,
+      omittedLabel: "",
+    };
+  }
+  const omittedChars = lineText.length - cap;
+  const omittedSize =
+    omittedChars >= 1024 * 1024
+      ? `${(omittedChars / (1024 * 1024)).toFixed(1)} MB`
+      : omittedChars >= 1024
+        ? `${(omittedChars / 1024).toFixed(1)} KB`
+        : `${omittedChars} 字符`;
+  return {
+    displayText: lineText.slice(0, cap),
+    truncated: true,
+    omittedChars,
+    omittedLabel: `… [单行超长已折叠 +${omittedSize}，复制仍保留完整原文]`,
+  };
+}
 
 export interface VirtualCodeWindowInput {
   totalLines: number;
@@ -302,7 +343,8 @@ export function searchCodeLines(
   for (let lineIdx = 0; lineIdx < lines.length; lineIdx += 1) {
     const rawLine = lines[lineIdx]!;
     if (rawLine.length < needleLen) continue;
-    const hay = caseSensitive ? rawLine : rawLine.toLowerCase();
+    const boundedRaw = rawLine.length > 65_536 ? rawLine.slice(0, 65_536) : rawLine;
+    const hay = caseSensitive ? boundedRaw : boundedRaw.toLowerCase();
     let pos = 0;
     let lineMatches: CodeSearchMatch[] | undefined;
     while (pos <= hay.length - needleLen) {

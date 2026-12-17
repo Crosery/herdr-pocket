@@ -46,8 +46,10 @@ import {
   parseGoToLineInput,
   readFileScrollTop,
   rememberFileScrollTop,
+  MAX_RENDERED_CODE_LINE_CHARS,
   searchCodeLines,
   shouldHighlightLineLength,
+  truncateDisplayCodeLine,
   type CodeSearchMatch,
   type LineRangeSelection,
 } from "../lib/codeViewerModel";
@@ -198,6 +200,33 @@ export function renderTokensWithMatches(
   }
 
   return out.length > 0 ? out : " ";
+}
+
+function renderFoldedCodeRow(
+  lineText: string,
+  tokens: readonly SyntaxToken[] | undefined,
+  lineMatches: readonly CodeSearchMatch[] | undefined,
+  activeMatch: CodeSearchMatch | undefined,
+): ReactNode {
+  const folded = truncateDisplayCodeLine(lineText, MAX_RENDERED_CODE_LINE_CHARS);
+  if (!folded.truncated) {
+    return renderTokensWithMatches(lineText, tokens, lineMatches, activeMatch);
+  }
+  const clampedMatches = lineMatches
+    ?.filter((m) => m.startCol < MAX_RENDERED_CODE_LINE_CHARS)
+    .map((m) =>
+      m.endCol <= MAX_RENDERED_CODE_LINE_CHARS
+        ? m
+        : { ...m, endCol: MAX_RENDERED_CODE_LINE_CHARS },
+    );
+  return (
+    <>
+      {renderTokensWithMatches(folded.displayText, undefined, clampedMatches, activeMatch)}
+      <span className="cv-long-line-pill" data-testid="cv-long-line-pill">
+        {folded.omittedLabel}
+      </span>
+    </>
+  );
 }
 
 /** Strips trailing `\r` from CRLF lines so `$` regex searches and token offsets match cleanly. */
@@ -992,7 +1021,7 @@ export const VirtualizedCodeViewer = memo(function VirtualizedCodeViewer({
                           {ln}
                         </button>
                         <div className="cv-wrap-src">
-                          {renderTokensWithMatches(lineText, toks, lineMatches, activeMatch)}
+                          {renderFoldedCodeRow(lineText, toks, lineMatches, activeMatch)}
                         </div>
                       </div>
                     );
@@ -1048,7 +1077,7 @@ export const VirtualizedCodeViewer = memo(function VirtualizedCodeViewer({
                         className={`cv-row${isHl ? " is-hl" : ""}${isSel ? " is-sel" : ""}${isPulse ? " is-jump-pulse" : ""}`}
                         style={{ height: lineHeight, lineHeight: `${lineHeight}px` }}
                       >
-                        {renderTokensWithMatches(lineText, toks, lineMatches, activeMatch)}
+                        {renderFoldedCodeRow(lineText, toks, lineMatches, activeMatch)}
                       </div>
                     );
                   })}

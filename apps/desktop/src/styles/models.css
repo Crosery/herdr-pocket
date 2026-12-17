@@ -1836,3 +1836,21 @@
   font-size: calc(12px * var(--ts, 1));
   text-align: center;
 }
+
+.pv-detail-subline {
+  display: inline-flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin-top: 2px;
+  font-size: calc(12px * var(--ts, 1));
+  line-height: 1.4;
+  color: var(--muted);
+}
+
+.v3-inset-page .pv-detail {
+  border-radius: 14px;
+  border-color: var(--divider);
+  box-shadow: none;
+  padding: 14px;
+}

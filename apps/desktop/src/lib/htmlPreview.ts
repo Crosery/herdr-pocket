@@ -3,6 +3,73 @@ import { logger } from "./log";
 export type HtmlLocation = { url: string; size?: number };
 export type HtmlPreview = { url?: string; size?: number; srcDoc?: string; message?: string };
 
+/**
+ * Maximum HTML payload size (`2 MiB`) safe to auto-mount inside an in-process `<iframe className="viewer-html-frame">`.
+ * On macOS `WKWebView`, an in-DOM `<iframe>` shares the main window's `com.apple.WebKit.WebContent` process and UI thread;
+ * multi-megabyte HTML reports packed with base64 Retina PNGs or thousands of layers trigger recursive
+ * `RenderLayerCompositor::computeCompositingRequirements` + synchronous image decoding that stalls the entire app.
+ * Above `2 MiB`, `FileViewer` routes the user to the process-isolated Built-in Native Browser child `WKWebView` or system browser.
+ */
+export const INLINE_HTML_IFRAME_MAX_BYTES = 2 * 1024 * 1024;
+
+/**
+ * Hard ceiling (`8 MiB`) above which same-process main-WebContent `<iframe>` mounting is unconditionally disabled
+ * (even if an inline override is requested), guaranteeing multi-10MB self-contained reports can never freeze the app.
+ */
+export const HARD_BLOCK_INLINE_HTML_IFRAME_BYTES = 8 * 1024 * 1024;
+
+export interface InlineHtmlPreviewDecision {
+  mode: "hidden" | "inline-iframe" | "heavy-guard";
+  byteSize: number | null;
+  allowForceInline: boolean;
+}
+
+export function resolveInlineHtmlPreviewDecision(opts: {
+  isHtml: boolean;
+  preview: boolean;
+  isTabActive?: boolean;
+  byteSize?: number | null;
+  forceInline?: boolean;
+}): InlineHtmlPreviewDecision {
+  const normalizedSize =
+    typeof opts.byteSize === "number" && Number.isFinite(opts.byteSize) && opts.byteSize >= 0
+      ? opts.byteSize
+      : null;
+  if (!opts.isHtml || !opts.preview || opts.isTabActive === false) {
+    return {
+      mode: "hidden",
+      byteSize: normalizedSize,
+      allowForceInline: normalizedSize === null || normalizedSize <= HARD_BLOCK_INLINE_HTML_IFRAME_BYTES,
+    };
+  }
+  if (normalizedSize !== null && normalizedSize > HARD_BLOCK_INLINE_HTML_IFRAME_BYTES) {
+    return {
+      mode: "heavy-guard",
+      byteSize: normalizedSize,
+      allowForceInline: false,
+    };
+  }
+  if (normalizedSize !== null && normalizedSize > INLINE_HTML_IFRAME_MAX_BYTES) {
+    if (opts.forceInline) {
+      return {
+        mode: "inline-iframe",
+        byteSize: normalizedSize,
+        allowForceInline: true,
+      };
+    }
+    return {
+      mode: "heavy-guard",
+      byteSize: normalizedSize,
+      allowForceInline: true,
+    };
+  }
+  return {
+    mode: "inline-iframe",
+    byteSize: normalizedSize,
+    allowForceInline: true,
+  };
+}
+
 /** Only one transport owns a document. Source and editing use a separate, explicit read. */
 export async function resolveHtmlPreview(opts: {
   local?: () => Promise<HtmlLocation | null>;

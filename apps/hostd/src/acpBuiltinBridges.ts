@@ -6,14 +6,66 @@
  * with `shell: false`, speaking strict newline-delimited JSON-RPC 2.0 on stdin/stdout.
  */
 
+import { existsSync, readFileSync } from "node:fs";
+import { dirname, resolve as resolvePath } from "node:path";
+
 export type BuiltinAcpBridgeKind = "claude-cli" | "codex-cli" | "pi-cli";
+
+export interface CliSpawnSpec {
+  command: string;
+  args: string[];
+  windowsVerbatimArguments: boolean;
+}
+
+function escapeWinCmdArgTs(arg: string): string {
+  let s = String(arg).replace(/\r?\n/g, " ");
+  s = s.replace(/(\\*)"/g, '$1$1\\"').replace(/(\\*)$/, "$1$1");
+  s = `"${s}"`;
+  return s.replace(/[()%!^"<>&|]/g, "^$&");
+}
+
+export function resolveBridgeCliSpawnSpec(
+  bin: string,
+  cliArgs: readonly string[],
+  platform: NodeJS.Platform = process.platform,
+  comspec = process.env.ComSpec || "cmd.exe",
+): CliSpawnSpec {
+  if (platform === "win32" && /\.(cmd|bat)$/i.test(bin)) {
+    try {
+      const shimText = existsSync(bin) ? readFileSync(bin, "utf8") : "";
+      const shimDir = dirname(bin);
+      const directMatch = /"([^"]*node(?:\.exe)?)"\s+"([^"]+\.(?:m?js|cjs))"\s+%\*/i.exec(shimText);
+      if (directMatch?.[2]) {
+        const scriptCandidate = directMatch[2].replace(/%~?dp0\\?/gi, `${shimDir}/`);
+        const resolvedScript = resolvePath(shimDir, scriptCandidate);
+        if (existsSync(resolvedScript)) {
+          const nodeExec = directMatch[1] && existsSync(directMatch[1]) ? directMatch[1] : process.execPath;
+          return { command: nodeExec, args: [resolvedScript, ...cliArgs], windowsVerbatimArguments: false };
+        }
+      }
+      const npmShimMatch = /"%~?dp0\\?([^"]+\.(?:m?js|cjs))"\s+%\*/i.exec(shimText);
+      if (npmShimMatch?.[1]) {
+        const rel = npmShimMatch[1].replace(/\\/g, "/");
+        const resolvedScript = resolvePath(shimDir, rel);
+        if (existsSync(resolvedScript)) {
+          return { command: process.execPath, args: [resolvedScript, ...cliArgs], windowsVerbatimArguments: false };
+        }
+      }
+    } catch {
+      // Fall back to ComSpec wrapper below
+    }
+    const cmdLine = `"${[escapeWinCmdArgTs(bin), ...cliArgs.map(escapeWinCmdArgTs)].join(" ")}"`;
+    return { command: comspec, args: ["/d", "/s", "/c", cmdLine], windowsVerbatimArguments: true };
+  }
+  return { command: bin, args: [...cliArgs], windowsVerbatimArguments: false };
+}
 
 export const BUILTIN_CLI_ACP_BRIDGE_JS = String.raw`
 const { spawn, spawnSync } = require("node:child_process");
 const { randomUUID } = require("node:crypto");
 const { existsSync, readFileSync } = require("node:fs");
 const { homedir } = require("node:os");
-const { join } = require("node:path");
+const { dirname, join, resolve: resolvePath } = require("node:path");
 const { createInterface } = require("node:readline");
 
 const args = process.argv.slice(1);
@@ -21,6 +73,42 @@ const sepIdx = args.indexOf("--");
 const payload = sepIdx >= 0 ? args.slice(sepIdx + 1) : args;
 const [kind, targetBin] = payload;
 if (!kind || !targetBin) process.exit(2);
+
+function escapeWinCmdArg(arg) {
+  let s = String(arg).replace(/\r?\n/g, " ");
+  s = s.replace(/(\\*)"/g, '$1$1\\"').replace(/(\\*)$/, "$1$1");
+  s = '"' + s + '"';
+  return s.replace(/[()%!^"<>&|]/g, "^$&");
+}
+
+function resolveCliSpawnSpec(bin, cliArgs) {
+  if (process.platform === "win32" && /\.(cmd|bat)$/i.test(bin)) {
+    try {
+      const shimText = existsSync(bin) ? readFileSync(bin, "utf8") : "";
+      const shimDir = dirname(bin);
+      const directMatch = /"([^"]*node(?:\.exe)?)"\s+"([^"]+\.(?:m?js|cjs))"\s+%\*/i.exec(shimText);
+      if (directMatch && directMatch[2]) {
+        const scriptCandidate = directMatch[2].replace(/%~?dp0\\?/gi, shimDir + "\\");
+        const resolvedScript = resolvePath(shimDir, scriptCandidate);
+        if (existsSync(resolvedScript)) {
+          const nodeExec = directMatch[1] && existsSync(directMatch[1]) ? directMatch[1] : process.execPath;
+          return { command: nodeExec, args: [resolvedScript, ...cliArgs], windowsVerbatimArguments: false };
+        }
+      }
+      const npmShimMatch = /"%~?dp0\\?([^"]+\.(?:m?js|cjs))"\s+%\*/i.exec(shimText);
+      if (npmShimMatch && npmShimMatch[1]) {
+        const resolvedScript = resolvePath(shimDir, npmShimMatch[1]);
+        if (existsSync(resolvedScript)) {
+          return { command: process.execPath, args: [resolvedScript, ...cliArgs], windowsVerbatimArguments: false };
+        }
+      }
+    } catch {}
+    const comspec = process.env.ComSpec || "cmd.exe";
+    const cmdLine = '"' + [escapeWinCmdArg(bin), ...cliArgs.map(escapeWinCmdArg)].join(" ") + '"';
+    return { command: comspec, args: ["/d", "/s", "/c", cmdLine], windowsVerbatimArguments: true };
+  }
+  return { command: bin, args: cliArgs, windowsVerbatimArguments: false };
+}
 
 const TURN_META = "herdr-pocket/turn";
 const sessions = new Map();
@@ -44,7 +132,14 @@ function emitUpdate(sessionId, update, turnId) {
 function detectVersion() {
   try {
     const flag = kind === "codex-cli" ? "--version" : "--version";
-    const res = spawnSync(targetBin, [flag], { encoding: "utf8", timeout: 2500, windowsHide: true, shell: false });
+    const spec = resolveCliSpawnSpec(targetBin, [flag]);
+    const res = spawnSync(spec.command, spec.args, {
+      encoding: "utf8",
+      timeout: 2500,
+      windowsHide: true,
+      shell: false,
+      windowsVerbatimArguments: spec.windowsVerbatimArguments,
+    });
     const first = String(res.stdout || res.stderr || "").trim().split(/\r?\n/)[0] || "";
     const m = /\b(\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?)\b/.exec(first);
     return m ? m[1] : (first.slice(0, 32) || "1.0.0");
@@ -201,12 +296,14 @@ function runPromptTurn(reqId, params) {
 
   let child;
   try {
-    child = spawn(targetBin, cliArgs, {
+    const spec = resolveCliSpawnSpec(targetBin, cliArgs);
+    child = spawn(spec.command, spec.args, {
       cwd: session.cwd,
       env: process.env,
       stdio: ["ignore", "pipe", "pipe"],
       shell: false,
       windowsHide: true,
+      windowsVerbatimArguments: spec.windowsVerbatimArguments,
       detached: process.platform !== "win32",
     });
   } catch (err) {

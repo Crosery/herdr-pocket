@@ -402,6 +402,21 @@ export function tabPaneCount(tab: ShellTab): number {
   return tabLeaves(tab).length;
 }
 
+/**
+ * Excludes `.html` / `.htm` file preview tabs from hidden-DOM retention (`keptNonAgentIds`) once inactive,
+ * so switching away immediately releases any in-process `WebContent` layer trees, decoded images, and scripts.
+ */
+export function isBackgroundRetainableNonAgentTab(tab: ShellTab): boolean {
+  const leaves = tabLeaves(tab);
+  for (let i = 0; i < leaves.length; i += 1) {
+    const c = leaves[i]!.content;
+    if (c.kind === "file" && /\.html?$/i.test(c.path)) {
+      return false;
+    }
+  }
+  return true;
+}
+
 export function focusedLeafOfTab(tab: ShellTab): SplitLeafNode {
   const root = tabRootNode(tab);
   const leaves = listLeaves(root);

@@ -1,13 +1,13 @@
 {
   "name": "@herdr-pocket/relay",
-  "version": "0.3.38-beta.1",
+  "version": "0.3.38",
   "license": "AGPL-3.0-only",
   "private": true,
   "type": "module",
   "bin": { "herdr-pocket-relay": "./bin/herdr-pocket-relay" },
   "scripts": {
     "start": "node src/main.ts",
-    "test": "node --test test/*.test.ts",
+    "test": "node --test --test-concurrency=4 test/*.test.ts",
     "typecheck": "tsc -p .",
     "voice-harness": "node test/voice/harness.ts",
     "bootstrap": "node src/bootstrap.ts"

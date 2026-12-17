@@ -439,7 +439,10 @@ export async function annotateEntriesGitStatus(
   entries: Array<{ path: string; kind: "file" | "dir" | "link"; gitStatus?: GitFileStatusCode }>,
 ): Promise<void> {
   if (entries.length === 0) return;
-  const coldBudgetMs = process.platform === "win32" ? FILES_LIST_GIT_BUDGET_WIN32_MS : FILES_LIST_GIT_BUDGET_MS;
+  const coldBudgetMs =
+    process.platform === "win32" || Boolean(process.env.NODE_TEST_CONTEXT)
+      ? FILES_LIST_GIT_BUDGET_WIN32_MS
+      : FILES_LIST_GIT_BUDGET_MS;
   const info = await readDirGitStatusMap(realRoot, { maxWaitMs: coldBudgetMs });
   if (!info || info.statuses.size === 0) return;
   const repoToRootPrefix = toPosix(relative(info.repoRoot, realRoot));

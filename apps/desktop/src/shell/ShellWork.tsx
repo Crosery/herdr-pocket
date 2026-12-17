@@ -129,6 +129,7 @@ import {
   dismissAssistantReturnHint,
   equalizeTabSplits,
   focusedLeafOfTab,
+  isBackgroundRetainableNonAgentTab,
   pickSplitPartnerAgentKey,
   focusTabPane,
   mergeTabIntoSplit,
@@ -3430,7 +3431,7 @@ const SplitPaneSlot = memo(function SplitPaneSlot({
         <div className="v3-pane-body">
           {content.kind === "file" ? (
             <PocketErrorBoundary resetKey={paneKey} title="文件预览加载出错">
-              <FileViewer key={paneKey} tab={content} agent={agent} embedded onHeadState={setFileHead} />
+              <FileViewer key={paneKey} tab={content} agent={agent} embedded active={visible && tabActive} onHeadState={setFileHead} />
             </PocketErrorBoundary>
           ) : content.kind === "tasks" ? (
             <PocketErrorBoundary resetKey={paneKey} title="任务视图加载出错">
@@ -4185,6 +4186,15 @@ export const ShellMain = memo(function ShellMain({
     () => new Set(tabs.filter((t) => !agentTabIds.has(t.id)).map((t) => t.id)),
     [agentTabIds, tabs],
   );
+  const retainableNonAgentTabIds = useMemo(
+    () =>
+      new Set(
+        tabs
+          .filter((t) => !agentTabIds.has(t.id) && isBackgroundRetainableNonAgentTab(t))
+          .map((t) => t.id),
+      ),
+    [agentTabIds, tabs],
+  );
   const keptAgentIds = useMemo(() => {
     const pruned = keptAgentIdsRef.current.filter((id) => agentTabIds.has(id));
     const ordered =
@@ -4202,14 +4212,14 @@ export const ShellMain = memo(function ShellMain({
   }, [activeId, agentTabIds, prewarmedIds, pressureTrimNonce]);
 
   const keptNonAgentIds = useMemo(() => {
-    const pruned = keptNonAgentIdsRef.current.filter((id) => nonAgentTabIds.has(id));
+    const pruned = keptNonAgentIdsRef.current.filter((id) => retainableNonAgentTabIds.has(id));
     const next =
       activeId && nonAgentTabIds.has(activeId)
         ? [activeId, ...pruned.filter((id) => id !== activeId)].slice(0, MAX_KEPT_NON_AGENT_TABS)
         : pruned.slice(0, MAX_KEPT_NON_AGENT_TABS);
-    keptNonAgentIdsRef.current = next;
+    keptNonAgentIdsRef.current = next.filter((id) => retainableNonAgentTabIds.has(id));
     return next;
-  }, [activeId, nonAgentTabIds]);
+  }, [activeId, nonAgentTabIds, retainableNonAgentTabIds]);
 
   useEffect(() => {
     if (!bootHydrated || tabs.length <= 1 || isLinuxWebKitUserAgent() || memoryPressureLevel !== "none") return;

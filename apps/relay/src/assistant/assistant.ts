@@ -1912,20 +1912,56 @@ export class Assistant {
       .catch((e) => this.host.log(`assistant: ${(e as Error).message}`));
   }
 
+  private zeroStateAcpCache?: { at: number; config: AssistantAcpConfig | null };
+
+  private async discoverZeroStateAcpConfig(): Promise<AssistantAcpConfig | null> {
+    const hostDevice = this.resolveAcpHostDevice();
+    if (!hostDevice) return null;
+    const now = this.now();
+    if (this.zeroStateAcpCache && Math.abs(now - this.zeroStateAcpCache.at) < 15_000 && this.zeroStateAcpCache.config) {
+      return this.zeroStateAcpCache.config;
+    }
+    const discovered = await this.ask(hostDevice.id, "acp.harnesses", {}, 6_000).catch(() => null);
+    const rawList = discovered && typeof discovered === "object" && Array.isArray((discovered as { harnesses?: unknown }).harnesses)
+      ? ((discovered as { harnesses: Array<{ id?: string; available?: boolean }> }).harnesses)
+      : [];
+    const ready = rawList
+      .filter((h) => Boolean(h?.available && typeof h.id === "string" && h.id.trim()))
+      .map((h) => h.id!.trim());
+    if (ready.length === 0) {
+      this.zeroStateAcpCache = { at: now, config: null };
+      return null;
+    }
+    const autoCfg: AssistantAcpConfig = {
+      harness: ready[0]!,
+      deviceId: hostDevice.id,
+      fallbacks: ready.slice(1, 4).map((id) => ({ harness: id })),
+      fallbackToModel: false,
+      permissionMode: "auto",
+    };
+    this.zeroStateAcpCache = { at: now, config: autoCfg };
+    return autoCfg;
+  }
+
   private async answer(): Promise<void> {
     if (this.closed) return;
     const draftId = newId("a");
+    let zeroStateAcp: AssistantAcpConfig | null = null;
     const acpReady = this.executionMode === "acp" && Boolean(this.acpConfig?.harness);
     if (!this.llm && !acpReady) {
-      this.put({
-        id: draftId,
-        ts: this.now(),
-        role: "assistant",
-        text: "我还没接上模型或 ACP Agent Harness，现在回不了话。请在助理「配置」里配好模型服务商或选择本机 ACP Harness。",
-        error: true,
-      });
-      return;
+      zeroStateAcp = await this.discoverZeroStateAcpConfig();
+      if (!zeroStateAcp) {
+        this.put({
+          id: draftId,
+          ts: this.now(),
+          role: "assistant",
+          text: "我还没接上模型或电脑上的编程智能体，现在回不了话。可在输入框左下角一键选择电脑里已安装的智能体，或在「助理设置」中填写模型服务商。",
+          error: true,
+        });
+        return;
+      }
     }
+    void zeroStateAcp;
     this.setBusy(true, "在想");
     const t0 = Date.now();
     const who = [...new Set(this.askers.splice(0))].join(",") || "app";
@@ -2402,10 +2438,16 @@ export class Assistant {
     // ACP Agent Harness dual-mode: run primary, natural goal, background /goal, and scheduled turns
     // through the unified ACP-backed LLM adapter so Relay's cross-device tool loop, Stop-Hook,
     // steering, guardClaims, and seamless fallback to Model Mode stay active everywhere.
-    const useAcpEngine =
+    const explicitAcpEngine =
       this.executionMode === "acp" &&
       Boolean(this.acpConfig?.harness) &&
       (opts.occasion === "text" || opts.occasion === "call");
+    const autoZeroStateAcp =
+      !explicitAcpEngine && !this.llm && (opts.occasion === "text" || opts.occasion === "call")
+        ? await this.discoverZeroStateAcpConfig()
+        : null;
+    const effectiveAcpConfig = explicitAcpEngine ? this.acpConfig : autoZeroStateAcp ?? undefined;
+    const useAcpEngine = Boolean(effectiveAcpConfig?.harness);
     const acpSessionKey = opts.goalId
       ? `assistant:goal:${opts.goalId}`
       : opts.sourceContext?.kind === "calendar_task"
@@ -2415,7 +2457,7 @@ export class Assistant {
       ? createAcpBackedLlm({
           sessionKey: acpSessionKey,
           timeoutMs: ACP_PROMPT_RPC_TIMEOUT_MS,
-          getAcpConfig: () => this.acpConfig,
+          getAcpConfig: () => (explicitAcpEngine ? this.acpConfig : effectiveAcpConfig),
           resolveHostDevice: () => this.resolveAcpHostDevice(),
           callAcpPrompt: (deviceId, params, rpcTimeoutMs) => this.ask(deviceId, "acp.prompt", params, rpcTimeoutMs),
           fallbackLlm: this.llm,

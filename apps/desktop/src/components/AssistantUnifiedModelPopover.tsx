@@ -1,0 +1,657 @@
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import {
+  Check,
+  Cpu,
+  MoreHorizontal,
+  RefreshCw,
+  Search,
+  SlidersHorizontal,
+  Terminal,
+  X,
+} from "lucide-react";
+import {
+  ACP_EFFORT_STOPS,
+  COMMON_ACP_HARNESS_CATALOG,
+  formatAcpHarnessLabel,
+  getCommonAcpHarnessEntry,
+  mergeAcpHarnessModelChoices,
+  type AcpHarnessInfoView,
+  type AcpModelOptionView,
+  type Agent,
+  type AssistantConfigView,
+  type Device,
+  type ModelRef,
+} from "@herdr-pocket/protocol";
+import { fetchAcpModels } from "../lib/assistant";
+import { VendorIcon } from "./MascotAndVendor";
+import { ModelBrandIcon } from "./ModelBrandIcon";
+import { mergeAcpHarnessCatalog, type MergedAcpHarnessOption } from "./AcpHarnessGridPicker";
+
+type PaneKey = `acp:${string}` | "api-models" | "live-sessions";
+
+export interface AssistantUnifiedModelPopoverProps {
+  cfg: AssistantConfigView | null;
+  harnesses: readonly AcpHarnessInfoView[];
+  scanningHarnesses?: boolean;
+  onRefreshHarnesses?: () => void;
+  driverMode: "model" | "agent";
+  activeAgentKey: string | null;
+  onlineAgents?: readonly Agent[];
+  devicesMap?: Readonly<Record<string, Device>>;
+  onSelectAcp: (harnessId: string, modelId?: string) => void;
+  onSelectEffort?: (effort: string | undefined) => void;
+  onSelectHttpModel: (ref?: ModelRef) => void;
+  onSelectLiveAgent?: (agent: Agent) => void;
+  onOpenSettings?: () => void;
+  onOpenProviderSettings?: () => void;
+  embedded?: boolean;
+  testId?: string;
+}
+
+export function AssistantUnifiedModelPopover({
+  cfg,
+  harnesses,
+  scanningHarnesses = false,
+  onRefreshHarnesses,
+  driverMode,
+  activeAgentKey,
+  onlineAgents = [],
+  devicesMap = {},
+  onSelectAcp,
+  onSelectEffort,
+  onSelectHttpModel,
+  onSelectLiveAgent,
+  onOpenSettings,
+  onOpenProviderSettings,
+  embedded = false,
+  testId,
+}: AssistantUnifiedModelPopoverProps) {
+  const mergedHarnesses = useMemo(() => mergeAcpHarnessCatalog(harnesses), [harnesses]);
+  const readyHarnesses = useMemo(
+    () => mergedHarnesses.filter((h) => h.available),
+    [mergedHarnesses],
+  );
+  const isAcpActive = driverMode === "model" && cfg?.executionMode === "acp";
+  const currentAcpHarness = cfg?.acp?.harness || readyHarnesses[0]?.id || "claude";
+  const currentAcpModel = cfg?.acp?.model || "";
+  const currentEffort = cfg?.acp?.effort || "";
+
+  const initialPane = useMemo<PaneKey>(() => {
+    if (driverMode === "agent" && onlineAgents.length > 0) return "live-sessions";
+    if (cfg?.executionMode === "model" && (cfg.models?.length ?? 0) > 0 && readyHarnesses.length === 0) {
+      return "api-models";
+    }
+    if (cfg?.executionMode === "model" && (cfg.models?.length ?? 0) > 0 && !isAcpActive) {
+      return "api-models";
+    }
+    return `acp:${currentAcpHarness}`;
+  }, [cfg?.executionMode, cfg?.models?.length, currentAcpHarness, driverMode, isAcpActive, onlineAgents.length, readyHarnesses.length]);
+
+  const [pane, setPane] = useState<PaneKey>(initialPane);
+  const [query, setQuery] = useState("");
+  const [showUninstalledRail, setShowUninstalledRail] = useState(false);
+  const [probedModelsByHarness, setProbedModelsByHarness] = useState<Record<string, AcpModelOptionView[]>>({});
+  const [loadingModelsFor, setLoadingModelsFor] = useState<string | null>(null);
+  const searchInputRef = useRef<HTMLInputElement>(null);
+  const reqSeq = useRef(0);
+
+  useEffect(() => {
+    if (!embedded) {
+      searchInputRef.current?.focus({ preventScroll: true });
+    }
+  }, [embedded]);
+
+  const activePaneHarnessId = pane.startsWith("acp:") ? pane.slice(4) : null;
+  const activePaneHarness = useMemo<MergedAcpHarnessOption | null>(
+    () => (activePaneHarnessId ? mergedHarnesses.find((h) => h.id === activePaneHarnessId) ?? null : null),
+    [activePaneHarnessId, mergedHarnesses],
+  );
+
+  const loadHarnessModels = useCallback(
+    async (harnessId: string, force = false) => {
+      const target = mergedHarnesses.find((h) => h.id === harnessId);
+      if (target && target.probed && !target.available && !force) return;
+      const seq = ++reqSeq.current;
+      setLoadingModelsFor(harnessId);
+      try {
+        const res = await fetchAcpModels(harnessId, cfg?.acp?.deviceId, force);
+        if (seq !== reqSeq.current) return;
+        setProbedModelsByHarness((prev) => ({ ...prev, [harnessId]: res.models }));
+      } catch {
+        // Seed catalog remains immediately selectable even when probe fails.
+      } finally {
+        if (seq === reqSeq.current) setLoadingModelsFor(null);
+      }
+    },
+    [cfg?.acp?.deviceId, mergedHarnesses],
+  );
+
+  useEffect(() => {
+    if (!activePaneHarnessId) return;
+    if (probedModelsByHarness[activePaneHarnessId] !== undefined) return;
+    void loadHarnessModels(activePaneHarnessId, false);
+  }, [activePaneHarnessId, loadHarnessModels, probedModelsByHarness]);
+
+  const railHarnesses = useMemo(() => {
+    if (showUninstalledRail) return mergedHarnesses;
+    if (readyHarnesses.length > 0) {
+      return mergedHarnesses.filter((h) => h.available || h.id === currentAcpHarness || `acp:${h.id}` === pane);
+    }
+    return mergedHarnesses.filter((h) => h.featured || h.id === currentAcpHarness || `acp:${h.id}` === pane);
+  }, [currentAcpHarness, mergedHarnesses, pane, readyHarnesses.length, showUninstalledRail]);
+
+  const hiddenHarnessCount = Math.max(0, mergedHarnesses.length - railHarnesses.length);
+
+  const activeModelChoices = useMemo(() => {
+    if (!activePaneHarnessId) return [];
+    const live = probedModelsByHarness[activePaneHarnessId] ?? [];
+    const cur = currentAcpHarness === activePaneHarnessId ? currentAcpModel : undefined;
+    return mergeAcpHarnessModelChoices(activePaneHarnessId, live, cur);
+  }, [activePaneHarnessId, currentAcpHarness, currentAcpModel, probedModelsByHarness]);
+
+  const trimmedQuery = query.trim().toLowerCase();
+
+  const searchResults = useMemo(() => {
+    if (!trimmedQuery) return null;
+    const acpHits: Array<{
+      harness: MergedAcpHarnessOption;
+      modelId: string;
+      modelLabel: string;
+      detail: string;
+    }> = [];
+    for (const h of mergedHarnesses) {
+      const models = mergeAcpHarnessModelChoices(h.id, probedModelsByHarness[h.id] ?? []);
+      const harnessMatched =
+        h.label.toLowerCase().includes(trimmedQuery) ||
+        h.id.toLowerCase().includes(trimmedQuery) ||
+        h.shortLabel.toLowerCase().includes(trimmedQuery);
+      if (harnessMatched) {
+        acpHits.push({
+          harness: h,
+          modelId: "",
+          modelLabel: `${h.label} · 默认模型`,
+          detail: h.available ? "已就绪 · 免密钥" : h.probed ? "未安装" : h.tagline,
+        });
+      }
+      for (const m of models) {
+        if (
+          harnessMatched ||
+          m.label.toLowerCase().includes(trimmedQuery) ||
+          m.id.toLowerCase().includes(trimmedQuery)
+        ) {
+          acpHits.push({
+            harness: h,
+            modelId: m.id,
+            modelLabel: m.label,
+            detail: `${h.shortLabel}${m.detail ? ` · ${m.detail}` : ""}`,
+          });
+        }
+      }
+    }
+    const apiHits = (cfg?.models ?? []).filter(
+      (m) =>
+        m.model.toLowerCase().includes(trimmedQuery) ||
+        m.provider.toLowerCase().includes(trimmedQuery),
+    );
+    const sessionHits = onlineAgents.filter((a) => {
+      const title = (a.title || a.localId || "").toLowerCase();
+      const where = (a.where || "").toLowerCase();
+      return title.includes(trimmedQuery) || where.includes(trimmedQuery) || (a.harness || "").toLowerCase().includes(trimmedQuery);
+    });
+    return { acpHits: acpHits.slice(0, 18), apiHits, sessionHits: sessionHits.slice(0, 8) };
+  }, [cfg?.models, mergedHarnesses, onlineAgents, probedModelsByHarness, trimmedQuery]);
+
+  const supportsEffort = useMemo(() => {
+    if (pane === "api-models" || pane === "live-sessions") return false;
+    const id = activePaneHarnessId || currentAcpHarness;
+    return getCommonAcpHarnessEntry(id)?.supportsEffort !== false;
+  }, [activePaneHarnessId, currentAcpHarness, pane]);
+
+  return (
+    <div
+      className={`v3-ump-shell${embedded ? " is-embedded" : ""}`}
+      data-testid={testId ?? (embedded ? "assistant-unified-picker-embedded" : "assistant-unified-picker-popover")}
+      role={embedded ? "region" : "dialog"}
+      aria-label="选择智能体、模型与思考深度"
+    >
+      {/* Top 38px Search Bar */}
+      <div className="v3-ump-search">
+        <Search size={13.5} className="v3-ump-search-ic" aria-hidden="true" />
+        <input
+          ref={searchInputRef}
+          type="text"
+          value={query}
+          onChange={(e) => setQuery(e.target.value)}
+          placeholder="搜索智能体或模型…"
+          aria-label="搜索智能体或模型"
+          className="v3-ump-search-input"
+        />
+        {query ? (
+          <button
+            type="button"
+            className="v3-ump-icon-btn"
+            aria-label="清空搜索"
+            onClick={() => {
+              setQuery("");
+              searchInputRef.current?.focus({ preventScroll: true });
+            }}
+          >
+            <X size={12.5} />
+          </button>
+        ) : null}
+        {onRefreshHarnesses ? (
+          <button
+            type="button"
+            className="v3-ump-icon-btn"
+            title="重新检测这台电脑已安装的智能体"
+            aria-label="重新检测智能体"
+            onClick={() => {
+              onRefreshHarnesses();
+              if (activePaneHarnessId) void loadHarnessModels(activePaneHarnessId, true);
+            }}
+          >
+            <RefreshCw size={12.5} className={scanningHarnesses || loadingModelsFor ? "pk-spin" : ""} />
+          </button>
+        ) : null}
+      </div>
+
+      {/* 2-Column Body: Left 44px Agent/Source Rail + Right Model List */}
+      <div className="v3-ump-body">
+        {!searchResults ? (
+          <div className="v3-ump-rail" aria-label="智能体与模型来源">
+            {railHarnesses.map((h) => {
+              const selectedPane = pane === `acp:${h.id}`;
+              const activeInUse = isAcpActive && currentAcpHarness === h.id;
+              const dimmed = h.probed && !h.available && !selectedPane && !activeInUse;
+              return (
+                <button
+                  key={h.id}
+                  type="button"
+                  data-testid={`assistant-driver-acp-${h.id}`}
+                  data-ready={h.available ? "1" : "0"}
+                  aria-pressed={selectedPane}
+                  title={`${h.label}${h.available ? "（已就绪 · 免填密钥）" : h.probed ? "（未安装）" : ""}`}
+                  className={`v3-ump-rail-btn${selectedPane ? " is-selected" : ""}${activeInUse ? " is-in-use" : ""}${dimmed ? " is-dimmed" : ""}`}
+                  onClick={() => setPane(`acp:${h.id}`)}
+                >
+                  <VendorIcon harness={h.id} isShell={false} size={17} />
+                  {h.available ? <span className="v3-ump-ready-dot" aria-hidden="true" /> : null}
+                </button>
+              );
+            })}
+
+            {hiddenHarnessCount > 0 ? (
+              <button
+                type="button"
+                className="v3-ump-rail-btn is-more"
+                title={`展开其余 ${hiddenHarnessCount} 款支持的智能体`}
+                aria-label={`展开其余 ${hiddenHarnessCount} 款支持的智能体`}
+                onClick={() => setShowUninstalledRail(true)}
+              >
+                <MoreHorizontal size={15} />
+              </button>
+            ) : null}
+
+            <div className="v3-ump-rail-sep" aria-hidden="true" />
+
+            <button
+              type="button"
+              data-testid="assistant-driver-api-pane-btn"
+              aria-pressed={pane === "api-models"}
+              title={`API 服务商模型${cfg?.models?.length ? `（已启用 ${cfg.models.length} 个）` : "（离线可用）"}`}
+              className={`v3-ump-rail-btn${pane === "api-models" ? " is-selected" : ""}${driverMode === "model" && !isAcpActive && (cfg?.models?.length ?? 0) > 0 ? " is-in-use" : ""}`}
+              onClick={() => setPane("api-models")}
+            >
+              <Cpu size={16} />
+            </button>
+
+            {onlineAgents.length > 0 && onSelectLiveAgent ? (
+              <button
+                type="button"
+                data-testid="assistant-driver-sessions-pane-btn"
+                aria-pressed={pane === "live-sessions"}
+                title={`绑定正在运行的终端会话（${onlineAgents.length} 个在线）`}
+                className={`v3-ump-rail-btn${pane === "live-sessions" ? " is-selected" : ""}${driverMode === "agent" ? " is-in-use" : ""}`}
+                onClick={() => setPane("live-sessions")}
+              >
+                <Terminal size={15.5} />
+              </button>
+            ) : null}
+          </div>
+        ) : null}
+
+        <div className="v3-ump-list" role="listbox" aria-label="可选模型列表">
+          {searchResults ? (
+            <>
+              {searchResults.acpHits.length > 0 ? (
+                <>
+                  <div className="v3-ump-pane-hd" data-testid="assistant-driver-acp-section">
+                    <span>电脑智能体 · 免填密钥</span>
+                  </div>
+                  {searchResults.acpHits.map((hit) => {
+                    const checked =
+                      isAcpActive &&
+                      currentAcpHarness === hit.harness.id &&
+                      (hit.modelId ? currentAcpModel === hit.modelId : !currentAcpModel);
+                    return (
+                      <button
+                        key={`${hit.harness.id}:${hit.modelId || "default"}`}
+                        type="button"
+                        role="option"
+                        aria-selected={checked}
+                        className={`v3-ump-row${checked ? " is-current" : ""}`}
+                        onClick={() => onSelectAcp(hit.harness.id, hit.modelId || undefined)}
+                      >
+                        <VendorIcon harness={hit.harness.id} isShell={false} size={14} />
+                        <span className="v3-ump-row-main">
+                          <span className="v3-ump-row-title truncate">{hit.modelLabel}</span>
+                          <span className="v3-ump-row-detail truncate">{hit.detail}</span>
+                        </span>
+                        <span className="v3-ump-row-check">
+                          {checked ? <Check size={13.5} /> : null}
+                        </span>
+                      </button>
+                    );
+                  })}
+                </>
+              ) : null}
+
+              {searchResults.apiHits.length > 0 ? (
+                <>
+                  <div className="v3-ump-pane-hd">
+                    <span>API 服务商模型</span>
+                  </div>
+                  {searchResults.apiHits.map((m) => {
+                    const key = `${m.provider}::${m.model}`;
+                    const checked =
+                      driverMode === "model" &&
+                      !isAcpActive &&
+                      cfg?.models?.[0]?.provider === m.provider &&
+                      cfg?.models?.[0]?.model === m.model;
+                    return (
+                      <button
+                        key={key}
+                        type="button"
+                        role="option"
+                        aria-selected={checked}
+                        className={`v3-ump-row${checked ? " is-current" : ""}`}
+                        onClick={() => onSelectHttpModel(m)}
+                      >
+                        <ModelBrandIcon model={m.model} provider={m.provider} size={14} />
+                        <span className="v3-ump-row-main">
+                          <span className="v3-ump-row-title truncate mono">{m.model}</span>
+                          <span className="v3-ump-row-detail truncate">{m.provider}</span>
+                        </span>
+                        <span className="v3-ump-row-check">
+                          {checked ? <Check size={13.5} /> : null}
+                        </span>
+                      </button>
+                    );
+                  })}
+                </>
+              ) : null}
+
+              {searchResults.sessionHits.length > 0 && onSelectLiveAgent ? (
+                <>
+                  <div className="v3-ump-pane-hd">
+                    <span>在线终端会话</span>
+                  </div>
+                  {searchResults.sessionHits.map((a) => {
+                    const checked = driverMode === "agent" && activeAgentKey === a.key;
+                    const hostName = devicesMap[a.deviceId]?.name || a.deviceId;
+                    return (
+                      <button
+                        key={a.key}
+                        type="button"
+                        role="option"
+                        aria-selected={checked}
+                        className={`v3-ump-row${checked ? " is-current" : ""}`}
+                        onClick={() => onSelectLiveAgent(a)}
+                      >
+                        <VendorIcon harness={a.harness || "agent"} isShell={false} size={14} />
+                        <span className="v3-ump-row-main">
+                          <span className="v3-ump-row-title truncate">{a.title || a.localId}</span>
+                          <span className="v3-ump-row-detail truncate">{hostName}</span>
+                        </span>
+                        <span className="v3-ump-row-check">
+                          {checked ? <Check size={13.5} /> : null}
+                        </span>
+                      </button>
+                    );
+                  })}
+                </>
+              ) : null}
+
+              {searchResults.acpHits.length === 0 &&
+              searchResults.apiHits.length === 0 &&
+              searchResults.sessionHits.length === 0 ? (
+                <div className="v3-ump-empty">
+                  <strong>没有找到匹配的智能体或模型</strong>
+                  <span>试试搜索 Claude、Codex、GPT 或模型代号</span>
+                </div>
+              ) : null}
+            </>
+          ) : activePaneHarness ? (
+            <>
+              <div className="v3-ump-pane-hd" data-testid="assistant-driver-acp-section">
+                <span className="v3-ump-pane-title">{activePaneHarness.label}</span>
+                <span className={`v3-ump-pane-status${activePaneHarness.available ? " is-ready" : ""}`}>
+                  {activePaneHarness.available
+                    ? activePaneHarness.version
+                      ? `已就绪 · ${activePaneHarness.version}`
+                      : "已就绪 · 免填密钥"
+                    : activePaneHarness.probed
+                      ? "这台电脑未安装"
+                      : scanningHarnesses
+                        ? "正在检测…"
+                        : "免填密钥"}
+                </span>
+              </div>
+
+              {activePaneHarness.probed && !activePaneHarness.available ? (
+                <div className="v3-ump-install-hint">
+                  <strong>这台电脑尚未检测到 {activePaneHarness.label}</strong>
+                  <p>
+                    在终端安装{" "}
+                    <code className="mono">
+                      {COMMON_ACP_HARNESS_CATALOG.find((c) => c.id === activePaneHarness.id)?.cmdHint ||
+                        activePaneHarness.id}
+                    </code>{" "}
+                    并完成一次账号登录后，点击右上角刷新即可免填密钥直接对话。
+                  </p>
+                  {readyHarnesses.length > 0 ? (
+                    <button
+                      type="button"
+                      className="v3-ump-inline-action"
+                      onClick={() => {
+                        const first = readyHarnesses[0]!;
+                        setPane(`acp:${first.id}`);
+                        onSelectAcp(first.id, undefined);
+                      }}
+                    >
+                      改用已就绪的 {formatAcpHarnessLabel(readyHarnesses[0]!.id)}
+                    </button>
+                  ) : null}
+                </div>
+              ) : (
+                <>
+                  {/* Default (follow CLI default) row */}
+                  {(() => {
+                    const isDefaultChecked =
+                      isAcpActive && currentAcpHarness === activePaneHarness.id && !currentAcpModel;
+                    return (
+                      <button
+                        type="button"
+                        role="option"
+                        aria-selected={isDefaultChecked}
+                        data-testid={`ump-model-${activePaneHarness.id}-default`}
+                        className={`v3-ump-row${isDefaultChecked ? " is-current" : ""}`}
+                        onClick={() => onSelectAcp(activePaneHarness.id, undefined)}
+                      >
+                        <span className="v3-ump-row-main">
+                          <span className="v3-ump-row-title truncate">跟随智能体默认模型</span>
+                          <span className="v3-ump-row-detail truncate">自动复用本机当前登录设置</span>
+                        </span>
+                        <span className="v3-ump-row-check">
+                          {isDefaultChecked ? <Check size={13.5} /> : null}
+                        </span>
+                      </button>
+                    );
+                  })()}
+
+                  {activeModelChoices.map((m) => {
+                    const checked =
+                      isAcpActive &&
+                      currentAcpHarness === activePaneHarness.id &&
+                      currentAcpModel === m.id;
+                    return (
+                      <button
+                        key={m.id}
+                        type="button"
+                        role="option"
+                        aria-selected={checked}
+                        data-testid={`ump-model-${activePaneHarness.id}-${m.id}`}
+                        className={`v3-ump-row${checked ? " is-current" : ""}`}
+                        onClick={() => onSelectAcp(activePaneHarness.id, m.id)}
+                      >
+                        <span className="v3-ump-row-main">
+                          <span className="v3-ump-row-title truncate">{m.label}</span>
+                          {m.detail ? <span className="v3-ump-row-detail truncate">{m.detail}</span> : null}
+                        </span>
+                        <span className="v3-ump-row-check">
+                          {checked ? <Check size={13.5} /> : null}
+                        </span>
+                      </button>
+                    );
+                  })}
+                </>
+              )}
+            </>
+          ) : pane === "api-models" ? (
+            <>
+              <div className="v3-ump-pane-hd" data-testid="assistant-driver-acp-section">
+                <span className="v3-ump-pane-title">API 服务商模型</span>
+                <span className="v3-ump-pane-status">电脑离线也能回复</span>
+              </div>
+              {(cfg?.models?.length ?? 0) > 0 ? (
+                cfg!.models.map((m, idx) => {
+                  const isPrimaryActive = driverMode === "model" && !isAcpActive && idx === 0;
+                  const prov = cfg!.providers.find((p) => p.id === m.provider);
+                  return (
+                    <button
+                      key={`${m.provider}::${m.model}`}
+                      type="button"
+                      role="option"
+                      aria-selected={isPrimaryActive}
+                      className={`v3-ump-row${isPrimaryActive ? " is-current" : ""}`}
+                      onClick={() => onSelectHttpModel(m)}
+                    >
+                      <ModelBrandIcon model={m.model} provider={m.provider} size={14} />
+                      <span className="v3-ump-row-main">
+                        <span className="v3-ump-row-title truncate mono">{m.model}</span>
+                        <span className="v3-ump-row-detail truncate">
+                          {prov?.label || m.provider}
+                          {idx === 0 ? " · 首选" : ` · 备用 #${idx + 1}`}
+                        </span>
+                      </span>
+                      <span className="v3-ump-row-check">
+                        {isPrimaryActive ? <Check size={13.5} /> : null}
+                      </span>
+                    </button>
+                  );
+                })
+              ) : (
+                <div className="v3-ump-install-hint">
+                  <strong>尚未添加 API 服务商模型</strong>
+                  <p>如果希望电脑关机或离线时也能随时和小羊对话，可添加接口服务商与密钥。</p>
+                  {onOpenProviderSettings ? (
+                    <button type="button" className="v3-ump-inline-action" onClick={onOpenProviderSettings}>
+                      管理 API 服务商与模型
+                    </button>
+                  ) : null}
+                </div>
+              )}
+            </>
+          ) : (
+            <>
+              <div className="v3-ump-pane-hd" data-testid="assistant-driver-acp-section">
+                <span className="v3-ump-pane-title">绑定在线终端会话</span>
+                <span className="v3-ump-pane-status">{onlineAgents.length} 个运行中</span>
+              </div>
+              {onlineAgents.map((a) => {
+                const checked = driverMode === "agent" && activeAgentKey === a.key;
+                const hostName = devicesMap[a.deviceId]?.name || a.deviceId;
+                return (
+                  <button
+                    key={a.key}
+                    type="button"
+                    role="option"
+                    aria-selected={checked}
+                    className={`v3-ump-row${checked ? " is-current" : ""}`}
+                    onClick={() => onSelectLiveAgent?.(a)}
+                  >
+                    <VendorIcon harness={a.harness || "agent"} isShell={false} size={14} />
+                    <span className="v3-ump-row-main">
+                      <span className="v3-ump-row-title truncate">{a.title || a.localId}</span>
+                      <span className="v3-ump-row-detail truncate">
+                        {hostName}
+                        {a.where ? ` · ${a.where}` : ""}
+                      </span>
+                    </span>
+                    <span className="v3-ump-row-check">
+                      {checked ? <Check size={13.5} /> : null}
+                    </span>
+                  </button>
+                );
+              })}
+            </>
+          )}
+        </div>
+      </div>
+
+      {/* Bottom 40px Stepped Effort Slider / Pill Bar + Settings Action */}
+      <div className="v3-ump-foot">
+        {supportsEffort && onSelectEffort ? (
+          <div className="v3-ump-effort-wrap" role="radiogroup" aria-label="思考深度">
+            <span className="v3-ump-effort-lbl">思考深度</span>
+            <div className="v3-ump-effort-track">
+              {ACP_EFFORT_STOPS.map((stop) => {
+                const active = currentEffort === stop.value;
+                return (
+                  <button
+                    key={stop.value || "default"}
+                    type="button"
+                    role="radio"
+                    aria-checked={active}
+                    title={stop.description}
+                    data-testid={`ump-effort-${stop.value || "default"}`}
+                    className={`v3-ump-effort-stop${active ? " is-active" : ""}`}
+                    onClick={() => onSelectEffort(stop.value || undefined)}
+                  >
+                    {stop.label}
+                  </button>
+                );
+              })}
+            </div>
+          </div>
+        ) : (
+          <span className="v3-ump-foot-hint">
+            {pane === "api-models" ? "按顺序自动故障切换" : "直接转发到选定终端会话"}
+          </span>
+        )}
+
+        {!embedded && onOpenSettings ? (
+          <button
+            type="button"
+            className="v3-ump-settings-btn"
+            title="打开助理设置"
+            onClick={onOpenSettings}
+          >
+            <SlidersHorizontal size={12.5} />
+            <span>设置</span>
+          </button>
+        ) : null}
+      </div>
+    </div>
+  );
+}

@@ -32,8 +32,11 @@ import {
 } from "lucide-react";
 import { SocialBrandIcon, type SocialBrandId } from "./SocialBrandIcons";
 import {
+  ACP_EFFORT_STOPS,
   COMMON_ACP_HARNESS_CATALOG,
   formatAcpHarnessLabel,
+  getCommonAcpHarnessEntry,
+  mergeAcpHarnessModelChoices,
   type AcpFallbackCandidate,
   type AcpHarnessInfoView,
   type AcpModelOptionView,
@@ -438,8 +441,10 @@ export function AssistantInlineOnboarding({
   const [acpDeviceId, setAcpDeviceId] = useState<string>(cfg?.acp?.deviceId ?? "");
   const [acpHarness, setAcpHarness] = useState(cfg?.acp?.harness || "claude");
   const [acpModel, setAcpModel] = useState(cfg?.acp?.model || "");
+  const [acpEffort, setAcpEffort] = useState(cfg?.acp?.effort || "");
   const [autoApproveSafe, setAutoApproveSafe] = useState(cfg?.acp?.permissionMode !== "ask");
   const [harnesses, setHarnesses] = useState<AcpHarnessInfoView[]>([]);
+  const [liveAcpModels, setLiveAcpModels] = useState<AcpModelOptionView[]>([]);
   const [scanningHarnesses, setScanningHarnesses] = useState(false);
   const userTouchedHarnessRef = useRef(Boolean(cfg?.acp?.harness));
 
@@ -465,7 +470,7 @@ export function AssistantInlineOnboarding({
         }
         if (refresh) {
           const count = res.harnesses.filter((h) => h.available).length;
-          toast(count > 0 ? `已检测到 ${count} 款就绪助手` : "未检测到已安装的本地助手");
+          toast(count > 0 ? `已检测到 ${count} 款就绪智能体` : "未检测到已安装的本地智能体");
         }
       } finally {
         setScanningHarnesses(false);
@@ -478,6 +483,31 @@ export function AssistantInlineOnboarding({
     if (mode !== "acp") return;
     void scanHarnesses(false);
   }, [mode, scanHarnesses]);
+
+  useEffect(() => {
+    if (mode !== "acp" || !acpHarness) return;
+    let cancelled = false;
+    void fetchAcpModels(acpHarness, acpDeviceId || undefined, false)
+      .then((res) => {
+        if (!cancelled) setLiveAcpModels(res.models ?? []);
+      })
+      .catch(() => {
+        if (!cancelled) setLiveAcpModels([]);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [mode, acpHarness, acpDeviceId]);
+
+  const modelChoices = useMemo(
+    () => mergeAcpHarnessModelChoices(acpHarness, liveAcpModels, acpModel),
+    [acpHarness, liveAcpModels, acpModel],
+  );
+
+  const supportsEffort = useMemo(
+    () => getCommonAcpHarnessEntry(acpHarness)?.supportsEffort !== false,
+    [acpHarness],
+  );
 
   const togglePreset = (id: string) => {
     setSelectedPresets((prev) => ({ ...prev, [id]: !prev[id] }));
@@ -498,6 +528,7 @@ export function AssistantInlineOnboarding({
                 deviceId: acpDeviceId || undefined,
                 harness: acpHarness,
                 model: acpModel.trim() || undefined,
+                effort: acpEffort || undefined,
                 permissionMode: autoApproveSafe ? "auto" : "ask",
                 fallbackToModel: cfg?.acp?.fallbackToModel !== false,
               },
@@ -521,143 +552,228 @@ export function AssistantInlineOnboarding({
   const readyCount = harnesses.filter((h) => h.available).length;
 
   return (
-    <div className="v3-asst-inline-page" data-testid="assistant-inline-onboarding">
-      <div className="v3-asst-inline-head">
-        <div>
-          <h2>快速引导</h2>
-          <p className="faint">
-            免填密钥即可用电脑里已安装的编程助手驱动小羊，随时可在助理设置中切换。
-          </p>
-        </div>
-      </div>
-
-      <div className="segmented v3-onboarding-steps" role="tablist" aria-label="快速引导步骤">
+    <div className="v3-asst-inline-page v3-onboarding-shell" data-testid="assistant-inline-onboarding">
+      <div className="v3-onboarding-progress-bar" aria-label="引导进度">
         <button
           type="button"
-          role="tab"
-          aria-selected={step === 1}
-          className={step === 1 ? "active" : ""}
+          className={`v3-onboarding-progress-pill${step >= 1 ? " is-filled" : ""}${step === 1 ? " is-current" : ""}`}
+          aria-pressed={step === 1}
+          data-testid="onboarding-step-1-btn"
           onClick={() => setStep(1)}
         >
-          1 · 选择回复方式
+          <span className="sr-only">步骤 1：选择回复引擎</span>
         </button>
         <button
           type="button"
-          role="tab"
-          aria-selected={step === 2}
-          className={step === 2 ? "active" : ""}
+          className={`v3-onboarding-progress-pill${step >= 2 ? " is-filled" : ""}${step === 2 ? " is-current" : ""}`}
+          aria-pressed={step === 2}
+          data-testid="onboarding-step-2-btn"
           onClick={() => setStep(2)}
         >
-          2 · 日常习惯与提醒
+          <span className="sr-only">步骤 2：日常整理与习惯</span>
         </button>
+      </div>
+
+      <div className="v3-onboarding-hero">
+        <span className="v3-onboarding-eyebrow">
+          {step === 1 ? "步骤 1 / 2 · 回复引擎" : "步骤 2 / 2 · 日常习惯"}
+        </span>
+        <h2>{step === 1 ? "无需填写密钥，用本机智能体直接对话" : "让小羊在后台安静替你整理"}</h2>
+        <p>
+          {step === 1
+            ? "直接复用这台电脑里已安装登录的编程智能体与订阅模型，零门槛开箱即用；之后也能在输入框左下角一键切换。"
+            : "对话结束后自动沉淀长期记忆、同步日历提醒并在网络闪断后自行续跑，重要进展才打扰你。"}
+        </p>
       </div>
 
       {step === 1 ? (
-        <PocketCard>
-          <div className="stack" style={{ gap: 14 }}>
-            <div className="v3-asst-card-title">
-              <Cpu size={15} />
-              <strong>希望谁来驱动小羊？</strong>
-            </div>
-            <div className="v3-asst-mode-cards">
-              <button
-                type="button"
-                data-testid="assistant-mode-acp-btn"
-                className={`v3-asst-mode-card${mode === "acp" ? " is-active" : ""}`}
-                onClick={() => setMode("acp")}
-              >
-                <div className="row" style={{ justifyContent: "space-between", width: "100%" }}>
-                  <strong>用电脑上的助手</strong>
-                  <PocketBadge tone="mint">推荐 · 免填密钥</PocketBadge>
-                </div>
-                <span>自动复用电脑上已登录的助手与订阅模型，开箱即用。</span>
-              </button>
-              <button
-                type="button"
-                data-testid="assistant-mode-model-btn"
-                className={`v3-asst-mode-card${mode === "model" ? " is-active" : ""}`}
-                onClick={() => setMode("model")}
-              >
-                <strong>直接用模型</strong>
-                <span>使用已添加的接口服务商模型，电脑不在线时也能回复。</span>
-              </button>
-            </div>
+        <div className="stack" style={{ gap: 14 }}>
+          <div className="v3-engine-mode-bar" role="radiogroup" aria-label="回复引擎类型">
+            <button
+              type="button"
+              role="radio"
+              aria-checked={mode === "acp"}
+              data-testid="assistant-mode-acp-btn"
+              className={`v3-engine-mode-card${mode === "acp" ? " is-active" : ""}`}
+              onClick={() => setMode("acp")}
+            >
+              <div className="v3-engine-mode-head">
+                <span className="v3-engine-mode-title">
+                  <Laptop size={14} />
+                  <span>本机智能体</span>
+                </span>
+                <span className="v3-engine-mode-pill">免填密钥</span>
+              </div>
+              <span className="v3-engine-mode-desc">
+                复用电脑里已登录的本地智能体，兼顾对话与查机器状态
+              </span>
+            </button>
+            <button
+              type="button"
+              role="radio"
+              aria-checked={mode === "model"}
+              data-testid="assistant-mode-model-btn"
+              className={`v3-engine-mode-card${mode === "model" ? " is-active" : ""}`}
+              onClick={() => setMode("model")}
+            >
+              <div className="v3-engine-mode-head">
+                <span className="v3-engine-mode-title">
+                  <Globe size={14} />
+                  <span>云端 API 模型</span>
+                </span>
+                {cfg?.models?.length ? (
+                  <span className="v3-engine-mode-pill is-neutral">{cfg.models.length} 个可用</span>
+                ) : null}
+              </div>
+              <span className="v3-engine-mode-desc">
+                由云端中继直接请求接口，电脑合盖离线也能随时回复
+              </span>
+            </button>
+          </div>
 
-            {mode === "acp" ? (
-              <div className="stack" style={{ gap: 12 }}>
-                <div className="stack" style={{ gap: 5 }}>
-                  <div className="row" style={{ justifyContent: "space-between", alignItems: "center" }}>
-                    <label className="faint">
-                      {readyCount > 0 ? `已在这台电脑检测到 ${readyCount} 款可用助手` : "选择运行电脑与首选助手"}
-                    </label>
-                    <button
-                      type="button"
-                      className="v3-asst-text-link"
-                      onClick={() => void scanHarnesses(true)}
-                    >
-                      <RefreshCw size={11} />
-                      <span>{scanningHarnesses ? "扫描中…" : "重新扫描"}</span>
-                    </button>
-                  </div>
-                  {onlineHosts.length > 1 ? (
-                    <PocketSelect
-                      ariaLabel="运行电脑"
-                      value={acpDeviceId}
-                      onValueChange={setAcpDeviceId}
-                      options={[
-                        { value: "", label: "自动选择第一台在线电脑" },
-                        ...onlineHosts.map((h) => ({ value: h.id, label: h.name })),
-                      ]}
-                    />
-                  ) : null}
+          {mode === "acp" ? (
+            <div className="stack" style={{ gap: 12 }}>
+              <div className="v3-inset-section">
+                <div className="v3-inset-section-head">
+                  <span className="v3-inset-section-label">
+                    {readyCount > 0 ? `已就绪智能体（${readyCount}）` : "选择首选智能体"}
+                  </span>
+                  <button
+                    type="button"
+                    className="v3-asst-text-link"
+                    onClick={() => void scanHarnesses(true)}
+                  >
+                    <RefreshCw size={11} />
+                    <span>{scanningHarnesses ? "检测中…" : "重新检测"}</span>
+                  </button>
                 </div>
+
+                {onlineHosts.length > 1 ? (
+                  <div className="v3-inset-group" style={{ marginBottom: 8 }}>
+                    <div className="v3-inset-row">
+                      <span className="v3-inset-row-icon"><Laptop size={14} /></span>
+                      <div className="v3-inset-row-body">
+                        <span className="v3-inset-row-title">运行电脑</span>
+                        <span className="v3-inset-row-sub">在这台在线电脑上启动本地智能体</span>
+                      </div>
+                      <div className="v3-inset-row-ctrl">
+                        <PocketSelect
+                          ariaLabel="运行电脑"
+                          value={acpDeviceId}
+                          onValueChange={setAcpDeviceId}
+                          options={[
+                            { value: "", label: "自动选择在线电脑" },
+                            ...onlineHosts.map((h) => ({ value: h.id, label: h.name })),
+                          ]}
+                        />
+                      </div>
+                    </div>
+                  </div>
+                ) : null}
 
                 <AcpHarnessGridPicker
                   value={acpHarness}
                   onChange={(id) => {
                     userTouchedHarnessRef.current = true;
                     setAcpHarness(id);
+                    setAcpModel("");
                   }}
                   harnesses={harnesses}
                   loading={scanningHarnesses}
                   testId="onboarding-acp-harness-grid"
                 />
+              </div>
 
-                <div className="stack" style={{ gap: 5 }}>
-                  <label className="faint">
-                    指定模型（可选，留空即用 {formatAcpHarnessLabel(acpHarness)} 默认模型）
-                  </label>
-                  <PocketInput
-                    mono
-                    value={acpModel}
-                    onChange={(e) => setAcpModel(e.target.value)}
-                    placeholder="留空使用默认模型"
+              <div className="v3-inset-section">
+                <div className="v3-inset-section-head">
+                  <span className="v3-inset-section-label">
+                    首选模型 · {formatAcpHarnessLabel(acpHarness)}
+                  </span>
+                </div>
+                <div className="v3-onboarding-model-pills" data-testid="onboarding-model-pills">
+                  <button
+                    type="button"
+                    aria-pressed={!acpModel}
+                    className={`v3-onboarding-model-pill${!acpModel ? " is-active" : ""}`}
+                    onClick={() => setAcpModel("")}
+                  >
+                    <span>默认模型</span>
+                    {!acpModel ? <Check size={12} /> : null}
+                  </button>
+                  {modelChoices.slice(0, 6).map((m) => {
+                    const active = acpModel === m.id;
+                    return (
+                      <button
+                        key={m.id}
+                        type="button"
+                        aria-pressed={active}
+                        className={`v3-onboarding-model-pill${active ? " is-active" : ""}`}
+                        onClick={() => setAcpModel(m.id)}
+                      >
+                        <span>{m.label || m.id}</span>
+                        {active ? <Check size={12} /> : null}
+                      </button>
+                    );
+                  })}
+                </div>
+              </div>
+
+              {supportsEffort ? (
+                <div className="v3-inset-section">
+                  <div className="v3-inset-section-head">
+                    <span className="v3-inset-section-label">思考深度</span>
+                  </div>
+                  <div className="v3-ump-effort-track" role="radiogroup" aria-label="引导思考深度">
+                    {ACP_EFFORT_STOPS.map((stop) => {
+                      const active = acpEffort === stop.value;
+                      return (
+                        <button
+                          key={stop.value || "default"}
+                          type="button"
+                          role="radio"
+                          aria-checked={active}
+                          title={stop.description}
+                          className={`v3-ump-effort-stop${active ? " is-active" : ""}`}
+                          onClick={() => setAcpEffort(stop.value)}
+                        >
+                          {stop.label}
+                        </button>
+                      );
+                    })}
+                  </div>
+                </div>
+              ) : null}
+
+              <div className="v3-inset-group">
+                <div className="v3-inset-row">
+                  <span className="v3-inset-row-icon"><ShieldCheck size={14} /></span>
+                  <div className="v3-inset-row-body">
+                    <span className="v3-inset-row-title">自动放行安全只读操作</span>
+                    <span className="v3-inset-row-sub">查状态、读网页与汇总进展免打断，写入操作仍受保护</span>
+                  </div>
+                  <PocketSwitch
+                    checked={autoApproveSafe}
+                    onCheckedChange={setAutoApproveSafe}
+                    label="自动放行安全只读操作"
                   />
                 </div>
-
-                <LabeledCheckRow
-                  checked={autoApproveSafe}
-                  onCheckedChange={setAutoApproveSafe}
-                  label="自动放行安全只读与常规查看"
-                  description="查状态、读网页与整理进展时无需每次打断；敏感写入仍可保护。"
-                />
               </div>
-            ) : (
-              <div className="v3-drawer-engine-summary">
-                <div className="v3-drawer-engine-info">
-                  <KeyRound size={15} />
-                  <div>
-                    <strong>
-                      {cfg?.models?.[0]
-                        ? `当前首选：${cfg.models[0].provider} / ${cfg.models[0].model}`
-                        : "尚未添加模型接口密钥"}
-                    </strong>
-                    <div className="faint">
-                      {cfg?.models?.length
-                        ? `已启用 ${cfg.models.length} 个模型，保存即可直接使用。`
-                        : "可在完整设置窗口中填写服务商接口地址与密钥。"}
-                    </div>
-                  </div>
+            </div>
+          ) : (
+            <div className="v3-inset-group">
+              <div className="v3-inset-row">
+                <span className="v3-inset-row-icon"><KeyRound size={14} /></span>
+                <div className="v3-inset-row-body">
+                  <span className="v3-inset-row-title">
+                    {cfg?.models?.[0]
+                      ? `当前首选：${cfg.models[0].provider} / ${cfg.models[0].model}`
+                      : "尚未添加接口服务商密钥"}
+                  </span>
+                  <span className="v3-inset-row-sub">
+                    {cfg?.models?.length
+                      ? `已启用 ${cfg.models.length} 个云端模型，点击保存即可投入对话。`
+                      : "填入接口地址与密钥后，电脑离线时也能由云端直接回复。"}
+                  </span>
                 </div>
                 <PocketButton
                   size="sm"
@@ -668,52 +784,80 @@ export function AssistantInlineOnboarding({
                   <span>设置服务商</span>
                 </PocketButton>
               </div>
-            )}
-          </div>
-        </PocketCard>
-      ) : (
-        <PocketCard>
-          <div className="stack" style={{ gap: 12 }}>
-            <div className="v3-asst-card-title">
-              <Sparkles size={15} />
-              <strong>想让小羊主动做什么？</strong>
             </div>
-
-            <LabeledCheckRow
-              checked={subEnabled}
-              onCheckedChange={setSubEnabled}
-              label="自动整理进展"
-              description="聊完或收到新消息后，整理记忆、更新日程，重要的事提醒你。"
-            />
-
-            {PRESET_AUTOMATIONS.map((preset) => (
-              <LabeledCheckRow
-                key={preset.id}
-                checked={Boolean(selectedPresets[preset.id])}
-                onCheckedChange={() => togglePreset(preset.id)}
-                label={`${preset.title}（${preset.schedule}）`}
-                description={preset.desc}
-              />
-            ))}
-
-            <LabeledCheckRow
-              checked={autoResumeOn}
-              onCheckedChange={setAutoResumeOn}
-              label="遇到临时故障时自动继续"
-              description="网络中断或服务繁忙时稍后再试。账号或余额有问题时会停下。"
-            />
-
-            <LabeledCheckRow
-              checked={autoWakeSleeping}
-              onCheckedChange={setAutoWakeSleeping}
-              label="点击休眠会话自动唤醒"
-              description="重启后历史会话直接留在侧边栏并可读完整对话，点开或发消息自动唤醒。"
-            />
+          )}
+        </div>
+      ) : (
+        <div className="stack" style={{ gap: 12 }}>
+          <div className="v3-inset-section">
+            <div className="v3-inset-section-head">
+              <span className="v3-inset-section-label">后台打理与记忆沉淀</span>
+            </div>
+            <div className="v3-inset-group">
+              <div className="v3-inset-row">
+                <span className="v3-inset-row-icon"><Sparkles size={14} /></span>
+                <div className="v3-inset-row-body">
+                  <span className="v3-inset-row-title">对话后自动整理进展</span>
+                  <span className="v3-inset-row-sub">自动提炼长期记忆与待办事项，省去手动记笔记</span>
+                </div>
+                <PocketSwitch
+                  checked={subEnabled}
+                  onCheckedChange={setSubEnabled}
+                  label="对话后自动整理进展"
+                />
+              </div>
+              {PRESET_AUTOMATIONS.map((preset) => (
+                <div key={preset.id} className="v3-inset-row">
+                  <span className="v3-inset-row-icon"><Calendar size={14} /></span>
+                  <div className="v3-inset-row-body">
+                    <span className="v3-inset-row-title">{preset.title}</span>
+                    <span className="v3-inset-row-sub">{preset.schedule} · {preset.desc}</span>
+                  </div>
+                  <PocketSwitch
+                    checked={Boolean(selectedPresets[preset.id])}
+                    onCheckedChange={() => togglePreset(preset.id)}
+                    label={preset.title}
+                  />
+                </div>
+              ))}
+            </div>
           </div>
-        </PocketCard>
+
+          <div className="v3-inset-section">
+            <div className="v3-inset-section-head">
+              <span className="v3-inset-section-label">会话连续性</span>
+            </div>
+            <div className="v3-inset-group">
+              <div className="v3-inset-row">
+                <span className="v3-inset-row-icon"><RefreshCw size={14} /></span>
+                <div className="v3-inset-row-body">
+                  <span className="v3-inset-row-title">网络闪断后自动续跑</span>
+                  <span className="v3-inset-row-sub">临时网络波动自动重试，额度或认证异常立刻停下</span>
+                </div>
+                <PocketSwitch
+                  checked={autoResumeOn}
+                  onCheckedChange={setAutoResumeOn}
+                  label="网络闪断后自动续跑"
+                />
+              </div>
+              <div className="v3-inset-row">
+                <span className="v3-inset-row-icon"><Clock size={14} /></span>
+                <div className="v3-inset-row-body">
+                  <span className="v3-inset-row-title">点开休眠会话自动唤醒</span>
+                  <span className="v3-inset-row-sub">重启后历史对话完整保留，点击或发消息无缝接续</span>
+                </div>
+                <PocketSwitch
+                  checked={autoWakeSleeping}
+                  onCheckedChange={setAutoWakeSleeping}
+                  label="点开休眠会话自动唤醒"
+                />
+              </div>
+            </div>
+          </div>
+        </div>
       )}
 
-      <div className="row" style={{ justifyContent: "space-between", gap: 10 }}>
+      <div className="v3-onboarding-footer">
         <PocketButton variant="ghost" onClick={onClose}>
           稍后再说
         </PocketButton>
