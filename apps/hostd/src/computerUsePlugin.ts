@@ -17,6 +17,7 @@ import { readClientConfig } from "@herdr-pocket/update";
 import {
   ComputerUseEngine,
   MIN_CU_CALL_TIMEOUT_MS,
+  type ComputerUseEngineOptions,
   type ComputerUseLogFn,
   type McpNotificationEvent,
 } from "./computerUseEngine.ts";
@@ -269,8 +270,11 @@ function classifyBridgeErrorCode(err: unknown): RpcError["code"] {
   return "bad_request";
 }
 
-export function getResidentComputerUseEngine(): ComputerUseEngine {
-  sharedEngine ??= new ComputerUseEngine();
+export function getResidentComputerUseEngine(opts?: ComputerUseEngineOptions): ComputerUseEngine {
+  sharedEngine ??= new ComputerUseEngine(opts);
+  if (opts?.resolveDisplayBounds) {
+    sharedEngine.setResolveDisplayBounds(opts.resolveDisplayBounds);
+  }
   return sharedEngine;
 }
 

@@ -12,6 +12,7 @@ import {
   matchesSwitchTarget,
   HARNESS_ICON_MAX,
   PROTOCOL_VERSION,
+  WEBRTC_GATHER_BUDGET_MS,
   agentKey,
   buildSubagentRelayMessage,
   classifySlashAction,
@@ -525,6 +526,11 @@ const MODEL_FOOTER_LINES = 6; // status footer, never the terminal scrollback
 const RUNTIME_REFRESH_MS = 15_000; // share the port discovery cadence
 const TODO_HISTORY_FETCH_LIMIT = 300; // largest events page accepted by the adapter
 const TODO_HISTORY_BACKFILL_MAX_PAGES = 8; // bound recovery of plans older than the current page
+/** Interactive `agent.runtime` RPC caps history backfill to 1 extra page so zero-todo sessions return promptly. */
+const TODO_INTERACTIVE_BACKFILL_MAX_PAGES = 1;
+const READ_RPC_WARN_THRESHOLD_MS = 1_000;
+/** `webrtc.offer` legitimately gathers ICE candidates up to `WEBRTC_GATHER_BUDGET_MS` (1500ms). */
+const WEBRTC_OFFER_WARN_THRESHOLD_MS = WEBRTC_GATHER_BUDGET_MS + 1_000;
 const PEER_QUEUE_LIMIT = 16; // bounded steering work per targeted terminal
 const MODEL_READ_TTL_MS = 5000; // one normal screen scan
 const MAX_CODEX_SCREEN_PROBES = 4;
@@ -764,6 +770,7 @@ export class Host {
   private processViews = new Map<string, { identity: string; processes: AgentProcessInfo[] }>();
   private todos = new Map<string, TodoProjection>();
   private emptyTodoHistory = new WeakMap<TodoProjection, symbol>();
+  private interactiveEmptyTodoSig = new WeakMap<TodoProjection, string>();
   private runtimeReads = new HotRead<void>(RUNTIME_REFRESH_MS); // fall back to polling at the ports refresh cadence
   private modelReadKey(a: Agent) { return JSON.stringify([binding(a), a.model, a.thinkingLevel]); }
   private todoFor(a: Agent) {
@@ -792,9 +799,17 @@ export class Host {
       }
     });
   }
-  private async backfillTodos(todo: TodoProjection, head: ConvEvent[], cursor: string, native?: ConvEvent) {
+  private async backfillTodos(
+    todo: TodoProjection,
+    head: ConvEvent[],
+    cursor: string,
+    native?: ConvEvent,
+    maxPages = TODO_HISTORY_BACKFILL_MAX_PAGES,
+  ) {
     const { session, harness, generation } = todo;
-    const token = native ? undefined : await this.uniflo.historyToken?.(session, TODO_HISTORY_FETCH_LIMIT, head);
+    const isFullScan = maxPages >= TODO_HISTORY_BACKFILL_MAX_PAGES;
+    const token =
+      native || !isFullScan ? undefined : await this.uniflo.historyToken?.(session, TODO_HISTORY_FETCH_LIMIT, head);
     if (token && this.emptyTodoHistory.get(todo) === token) return;
 
     // A tool result can complete a TaskCreate on an older page. Keep it until
@@ -808,7 +823,7 @@ export class Host {
     const visited = new Set<string>();
     let reusable = head.length > 0 && !head.some(ev => ev.partial || ev.session !== session);
     let best: TodoProjection | undefined;
-    for (let step = 0; step < TODO_HISTORY_BACKFILL_MAX_PAGES; ++step) {
+    for (let step = 0; step < maxPages; ++step) {
       visited.add(cursor);
       const older = await this.uniflo.events(session, TODO_HISTORY_FETCH_LIMIT, cursor).catch(() => undefined);
       // A live update, a turn boundary or a replacement session owns the newer state.
@@ -841,8 +856,10 @@ export class Host {
     if (reusable && token) this.emptyTodoHistory.set(todo, token);
     if (best && (best.list || best.hasTurnBoundary())) todo.adoptFrom(best);
   }
-  private readTodos(a: Agent) {
-    return this.runtimeReads.get(binding(a), async () => {
+  private readTodos(a: Agent, opts?: { interactive?: boolean }) {
+    const interactive = Boolean(opts?.interactive);
+    const readKey = interactive ? `${binding(a)}:interactive` : binding(a);
+    return this.runtimeReads.get(readKey, async () => {
       const todo = this.todoFor(a);
       if (!todo || !a.sessionKey) return;
       const canUseUniflo = this.sources.includes("uniflo");
@@ -856,8 +873,33 @@ export class Host {
       for (const ev of pageEvents) todo.observe(ev);
       if (native) todo.observe(native);
       const isAgySession = /^(?:antigravity|agy):/.test(a.sessionKey);
-      if (!todo.hasFullSnapshot() && !todo.hasTurnBoundary() && page?.more && page.nextBefore) {
-        await this.backfillTodos(todo, pageEvents, page.nextBefore, native);
+      const latestEv = pageEvents.at(-1);
+      const headSig = `${todo.generation}|${latestEv?.id ?? ""}|${latestEv?.pos ?? ""}|${page?.nextBefore ?? ""}|${pageEvents.length}`;
+      const skipInteractiveEmpty =
+        interactive &&
+        !native &&
+        !todo.list &&
+        pageEvents.length > 0 &&
+        !pageEvents.some((ev) => ev.partial || ev.session !== todo.session) &&
+        this.interactiveEmptyTodoSig.get(todo) === headSig;
+      if (!skipInteractiveEmpty && !todo.hasFullSnapshot() && !todo.hasTurnBoundary() && page?.more && page.nextBefore) {
+        await this.backfillTodos(
+          todo,
+          pageEvents,
+          page.nextBefore,
+          native,
+          interactive ? TODO_INTERACTIVE_BACKFILL_MAX_PAGES : TODO_HISTORY_BACKFILL_MAX_PAGES,
+        );
+        if (
+          interactive &&
+          !native &&
+          !todo.list &&
+          !todo.hasTurnBoundary() &&
+          pageEvents.length > 0 &&
+          !pageEvents.some((ev) => ev.partial || ev.session !== todo.session)
+        ) {
+          this.interactiveEmptyTodoSig.set(todo, headSig);
+        }
       }
       const stopBackfillAtBoundary = isAgySession && todo.hasTurnBoundary();
       let hasTruncatedAgySteps = false;
@@ -1410,7 +1452,9 @@ export class Host {
     void startResidentBrowserBridge(aiBrowserEngine).catch((err) => {
       this.note("warn", "browser", `resident browser bridge failed: ${err instanceof Error ? err.message : String(err)}`);
     });
-    const cuEngine = getResidentComputerUseEngine();
+    const cuEngine = getResidentComputerUseEngine({
+      resolveDisplayBounds: (displayId) => this.portal.capture.resolveDisplayBounds(displayId),
+    });
     this.portal.bindComputerUseEngine(cuEngine);
     this.ensureResidentComputerUseBridge();
     await this.startDirect();
@@ -2588,9 +2632,10 @@ export class Host {
           this.note("info", "rpc", `${f.method} from ${this.who(f.from)} ok`, { ...(callSummary(logParams, result) ?? {}), ms });
         }
       } else if (!QUIET_READ_RPCS.has(f.method)) {
-        const level: LogLevel = ms >= 1000 ? "warn" : ms >= 200 ? "info" : "debug";
+        const warnMs = f.method === "webrtc.offer" ? WEBRTC_OFFER_WARN_THRESHOLD_MS : READ_RPC_WARN_THRESHOLD_MS;
+        const level: LogLevel = ms >= warnMs ? "warn" : ms >= 200 ? "info" : "debug";
         this.note(level, "rpc.read", `${f.method} from ${this.who(f.from)} ok (${ms}ms)`, { ...(callSummary(logParams) ?? {}), ms });
-      } else if (ms >= 1000) {
+      } else if (ms >= (f.method === "webrtc.offer" ? WEBRTC_OFFER_WARN_THRESHOLD_MS : READ_RPC_WARN_THRESHOLD_MS)) {
         this.note("warn", "rpc.read", `${f.method} from ${this.who(f.from)} slow (${ms}ms)`, { ...(callSummary(logParams) ?? {}), ms });
       }
     } catch (e) {
@@ -3604,6 +3649,7 @@ export class Host {
             ...(typeof p.quality === "number" ? { quality: p.quality } : {}),
             ...(typeof p.showCursor === "boolean" ? { showCursor: p.showCursor } : {}),
             ...(p.binaryFrames === true && replyBinary ? { binaryFrames: true } : {}),
+            ...(p.binaryFrames === true ? { adaptiveWindow: true } : {}),
           },
           (ev) => { if (this.streamMeta.get(f.id) === meta) this.sendStream(f.id, ev); },
           f.from,
@@ -6719,7 +6765,7 @@ export class Host {
       const a = this.resolve(p.agent), identity = binding(a);
       const beforeSig = JSON.stringify(this.runtimeView(a));
       this.runtimeDemand.add(identity);
-      await Promise.all([this.refreshProcessViews(), this.readTodos(a)]);
+      await Promise.all([this.refreshProcessViews(), this.readTodos(a, { interactive: true })]);
       const after = this.resolve(p.agent);
       if (binding(after) !== identity) throw new RpcFailure("not_found", "会话已更换");
       const view = this.runtimeView(after);

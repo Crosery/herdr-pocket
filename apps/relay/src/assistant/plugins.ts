@@ -46,7 +46,7 @@ export const UNIFLO_PLUGIN_TOOLS = new Set([
   "usage",
 ]);
 
-export const PLUGIN_READ_ONLY_TOOLS = new Set(["inspect_workspace", "web_search", "fetch_webpage", "browser_net"]);
+export const PLUGIN_READ_ONLY_TOOLS = new Set(["inspect_workspace", "web_search", "fetch_webpage"]);
 
 const MAX_WEBHOOKS = 16;
 const MAX_OUTPUT_CHARS = 8000;
@@ -532,7 +532,7 @@ export function pluginToolDefs(plugins: AssistantPluginMap, webhooks: AssistantW
       },
       {
         name: "browser_net",
-        description: "只读查看电脑内置 AI 浏览器捕获的 HTTP 请求列表或读取指定请求的响应体 JSON/文本。",
+        description: "查看电脑内置 AI 浏览器捕获的 HTTP 请求列表、读取指定响应体，或清空抓包记录（clear 属于变更操作）。",
         input_schema: {
           type: "object",
           properties: {
@@ -543,6 +543,7 @@ export function pluginToolDefs(plugins: AssistantPluginMap, webhooks: AssistantW
             filter: { type: "string", description: "按 URL 关键字筛选" },
             requestId: { type: "string", description: "action=body 时必填" },
             limit: { type: "number" },
+            confirmed: { type: "boolean", description: "开启“动手前先问”时，action=clear 需用户明确同意后传 true" },
           },
           required: ["action"],
         },
@@ -840,13 +841,14 @@ export async function executePluginTool(
     }
 
     const images: PluginToolImage[] = [];
-    if (
-      typeof r.screenshotBase64 === "string" &&
-      r.screenshotBase64.length > 0 &&
-      r.screenshotBase64.length <= MAX_PLUGIN_IMAGE_BASE64_CHARS
-    ) {
-      const mime = op === "screenshot" && input.format === "jpeg" ? "image/jpeg" : "image/png";
-      images.push({ mime, data: r.screenshotBase64 });
+    let imageDroppedNote = "";
+    if (typeof r.screenshotBase64 === "string" && r.screenshotBase64.length > 0) {
+      if (r.screenshotBase64.length <= MAX_PLUGIN_IMAGE_BASE64_CHARS) {
+        const mime = op === "screenshot" && input.format === "jpeg" ? "image/jpeg" : "image/png";
+        images.push({ mime, data: r.screenshotBase64 });
+      } else {
+        imageDroppedNote = `[截图超出体积上限未附带：base64=${r.screenshotBase64.length} chars > ${MAX_PLUGIN_IMAGE_BASE64_CHARS}；请改用 format='jpeg'、降低 quality 或关闭 fullPage 后重试]`;
+      }
     }
 
     const handoffTag = r.ownership === "agentHandoff" ? " [ownership=agentHandoff]" : "";
@@ -900,7 +902,7 @@ export async function executePluginTool(
       verifyLine,
       diffLine,
       tabsLine,
-      images.length ? `[已附带 ${images[0]!.mime} 截图]` : "",
+      images.length ? `[已附带 ${images[0]!.mime} 截图]` : imageDroppedNote,
       tagLines,
       payloadLine ? payloadLine.slice(0, MAX_OUTPUT_CHARS) : "",
       r.snapshot ? `\n${r.snapshot.slice(0, MAX_OUTPUT_CHARS)}` : "",
@@ -946,6 +948,14 @@ export async function executePluginTool(
     if (!deps.plugins.browser) throw new Error("AI 浏览器操作插件未开启，请先在「设置 › 插件中心」启用");
     const action = input.action === "body" || input.action === "clear" ? input.action : "list";
     const id = deps.resolveDevice(input.device);
+    if (action === "clear") {
+      const hold = deps.requireConfirm(
+        `browser_net:${id}:clear`,
+        `清空「${deps.deviceName(id)}」AI 浏览器的网络抓包记录`,
+        input.confirmed === true,
+      );
+      if (hold) return { out: hold, step: "等待确认清空网络抓包" };
+    }
     const r = await deps.callHost<Record<string, unknown>>(
       id,
       "browser.net",

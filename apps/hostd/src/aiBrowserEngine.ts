@@ -3106,6 +3106,13 @@ export class AiBrowserEngine {
         }
       }
 
+      const resolvedRevision = snapRes?.revision ?? lastResult?.revision;
+      const resolvedDocGen = snapRes?.documentGeneration ?? lastResult?.documentGeneration;
+      const resolvedSnapshot = snapRes?.snapshot ?? lastResult?.snapshot;
+      const resolvedSnapshotId = snapRes?.snapshotId ?? lastResult?.snapshotId;
+      const resolvedOmitted = snapRes?.omittedCount ?? lastResult?.omittedCount;
+      const resolvedViewport = snapRes?.viewport ?? lastResult?.viewport;
+      const resolvedDialog = snapRes?.dialog ?? lastResult?.dialog;
       return {
         ok: allOk,
         spaceId: snapRes?.spaceId ?? currentSpaceId ?? "none",
@@ -3114,17 +3121,23 @@ export class AiBrowserEngine {
         ...(snapRes?.url ?? lastResult?.url ? { url: snapRes?.url ?? lastResult?.url } : {}),
         ...(snapRes?.title ?? lastResult?.title ? { title: snapRes?.title ?? lastResult?.title } : {}),
         ownership: lastResult?.ownership ?? "agentWorking",
-        ...(snapRes?.revision ?? lastResult?.revision !== undefined ? { revision: snapRes?.revision ?? lastResult?.revision } : {}),
-        ...(snapRes?.documentGeneration ?? lastResult?.documentGeneration !== undefined
-          ? { documentGeneration: snapRes?.documentGeneration ?? lastResult?.documentGeneration }
-          : {}),
+        ...(resolvedRevision !== undefined ? { revision: resolvedRevision } : {}),
+        ...(resolvedDocGen !== undefined ? { documentGeneration: resolvedDocGen } : {}),
         ...(lastResult?.handoffReason ? { handoffReason: lastResult.handoffReason } : {}),
         ...(allOk ? {} : { code: firstFailed?.code ?? lastResult?.code ?? "BATCH_STEP_FAILED" }),
-        ...(snapRes?.snapshot
+        ...(lastResult?.verified !== undefined ? { verified: lastResult.verified } : {}),
+        ...(lastResult?.visualDiff ? { visualDiff: lastResult.visualDiff } : {}),
+        ...(lastResult?.visualTags ? { visualTags: lastResult.visualTags } : {}),
+        ...(lastResult?.screenshotBase64 ? { screenshotBase64: lastResult.screenshotBase64 } : {}),
+        ...(lastResult?.resolvedPoint ? { resolvedPoint: lastResult.resolvedPoint } : {}),
+        ...(resolvedViewport ? { viewport: resolvedViewport } : {}),
+        ...(resolvedDialog ? { dialog: resolvedDialog } : {}),
+        ...(lastResult?.popups ? { popups: lastResult.popups } : {}),
+        ...(resolvedSnapshot
           ? {
-              snapshot: snapRes.snapshot,
-              snapshotId: snapRes.snapshotId,
-              ...(snapRes.omittedCount !== undefined ? { omittedCount: snapRes.omittedCount } : {}),
+              snapshot: resolvedSnapshot,
+              snapshotId: resolvedSnapshotId,
+              ...(resolvedOmitted !== undefined ? { omittedCount: resolvedOmitted } : {}),
             }
           : {}),
         batchResults,
@@ -3595,6 +3608,21 @@ export class AiBrowserEngine {
         ...(curPg ? { documentGeneration: curPg.documentGeneration } : {}),
         handoffReason: sp.handoffReason,
         note: sp.handoffReason,
+      };
+    }
+
+    if (op === "takeover" && !isUserActor) {
+      const leaseErr = this.checkLeaseConflict(sp, label, params.actor, reqAgentKey);
+      if (leaseErr) return leaseErr;
+      return {
+        ok: false,
+        code: "USER_ONLY_OP",
+        spaceId: sp.id,
+        page: label,
+        portalId: sp.portalId,
+        ownership: sp.ownership,
+        revision: sp.revision,
+        note: "仅用户本人可发起接管（takeover）；Agent 如需人工协助请调用 handoff",
       };
     }
 
@@ -4340,6 +4368,36 @@ export class AiBrowserEngine {
         };
       }
 
+      const resolveActionPoint = (
+        rawX: number,
+        rawY: number,
+      ): { x: number; y: number; coordSpace: "css" | "norm1000"; outOfBounds: boolean } => {
+        if (typeof rawX !== "number" || typeof rawY !== "number" || !Number.isFinite(rawX) || !Number.isFinite(rawY)) {
+          throw makeEngineError("bad_request", `无效坐标 (${String(rawX)}, ${String(rawY)})：x 和 y 必须为有限数值`);
+        }
+        const vw = Math.max(1, Math.round(curSess.viewportW || 1280));
+        const vh = Math.max(1, Math.round(curSess.viewportH || 720));
+        if (params.coordSpace === "norm1000") {
+          const clampedNx = Math.max(0, Math.min(NORMALIZED_COORD_MAX, rawX));
+          const clampedNy = Math.max(0, Math.min(NORMALIZED_COORD_MAX, rawY));
+          const px = Math.min(vw - 1, Math.max(0, Math.round((clampedNx / NORMALIZED_COORD_MAX) * vw)));
+          const py = Math.min(vh - 1, Math.max(0, Math.round((clampedNy / NORMALIZED_COORD_MAX) * vh)));
+          return {
+            x: px,
+            y: py,
+            coordSpace: "norm1000",
+            outOfBounds: rawX < 0 || rawX > NORMALIZED_COORD_MAX || rawY < 0 || rawY > NORMALIZED_COORD_MAX,
+          };
+        }
+        const outOfBounds = rawX < 0 || rawY < 0 || rawX >= vw || rawY >= vh;
+        return {
+          x: Math.min(vw - 1, Math.max(0, Math.round(rawX))),
+          y: Math.min(vh - 1, Math.max(0, Math.round(rawY))),
+          coordSpace: "css",
+          outOfBounds,
+        };
+      };
+
       if (op === "visual_diff") {
         const rawPngB64 = await this.captureSessionPngBase64(curSess);
         const { rgba, width, height } = decodePngToRgba(Buffer.from(rawPngB64, "base64"));
@@ -4347,13 +4405,25 @@ export class AiBrowserEngine {
         const requestedDigest = params.baselineDigest?.trim() || undefined;
         const matchedBaseline = requestedDigest ? curPg.visualEvidenceByDigest?.get(requestedDigest) : undefined;
         const baseline = matchedBaseline ?? (!requestedDigest ? curPg.lastVisualEvidence : undefined);
-        const point0To1000 =
-          typeof params.x === "number" && Number.isFinite(params.x) && typeof params.y === "number" && Number.isFinite(params.y)
-            ? {
-                x: Math.max(0, Math.min(NORMALIZED_COORD_MAX, Math.round(params.x))),
-                y: Math.max(0, Math.min(NORMALIZED_COORD_MAX, Math.round(params.y))),
-              }
-            : undefined;
+        let point0To1000: { x: number; y: number } | undefined;
+        if (params.x !== undefined || params.y !== undefined) {
+          if (params.x === undefined || params.y === undefined) {
+            throw makeEngineError("bad_request", "visual_diff 指定目标点时需要同时提供 x 和 y 坐标");
+          }
+          const pt = resolveActionPoint(params.x, params.y);
+          const vw = Math.max(1, Math.round(curSess.viewportW || 1280));
+          const vh = Math.max(1, Math.round(curSess.viewportH || 720));
+          point0To1000 =
+            pt.coordSpace === "norm1000"
+              ? {
+                  x: Math.max(0, Math.min(NORMALIZED_COORD_MAX, Math.round(params.x))),
+                  y: Math.max(0, Math.min(NORMALIZED_COORD_MAX, Math.round(params.y))),
+                }
+              : {
+                  x: Math.max(0, Math.min(NORMALIZED_COORD_MAX, Math.round((pt.x / vw) * NORMALIZED_COORD_MAX))),
+                  y: Math.max(0, Math.min(NORMALIZED_COORD_MAX, Math.round((pt.y / vh) * NORMALIZED_COORD_MAX))),
+                };
+        }
         let visualDiff = compareVisualEvidence(baseline, evidence, point0To1000);
         if (requestedDigest && !matchedBaseline) {
           const same = evidence.digest === requestedDigest;
@@ -4837,8 +4907,15 @@ export class AiBrowserEngine {
         const dyRaw = Number(params.deltaY);
         const dy = params.deltaY === undefined || !Number.isFinite(dyRaw) ? 480 : dx === 0 && dyRaw === 0 ? 480 : dyRaw;
         // Wheel where the pointer is (mouse.wheel after mouse.move), else the viewport centre.
-        const cx = Number.isFinite(params.x) ? Math.round(params.x as number) : Math.round(curSess.viewportW / 2);
-        const cy = Number.isFinite(params.y) ? Math.round(params.y as number) : Math.round(curSess.viewportH / 2);
+        const scrollPt =
+          params.x !== undefined || params.y !== undefined
+            ? resolveActionPoint(
+                params.x !== undefined ? params.x : Math.round((curSess.viewportW || 1280) / 2),
+                params.y !== undefined ? params.y : Math.round((curSess.viewportH || 720) / 2),
+              )
+            : { x: Math.round(curSess.viewportW / 2), y: Math.round(curSess.viewportH / 2), coordSpace: "css" as const, outOfBounds: false };
+        const cx = scrollPt.x;
+        const cy = scrollPt.y;
         const beforeY = await curSess.evalJson<number>(`(${buildPageHelperBootstrap()}).beginScroll(${cx},${cy})`).catch(() => 0);
         recordCursor(cx, cy, curSess.viewportW, curSess.viewportH, params.label || (dy >= 0 ? "向下滚动页面" : "向上滚动页面"));
         let value: { beforeY: number; afterY: number; moved: boolean };
@@ -4875,32 +4952,55 @@ export class AiBrowserEngine {
         };
       }
 
-      const resolveActionPoint = (
-        rawX: number,
-        rawY: number,
-      ): { x: number; y: number; coordSpace: "css" | "norm1000"; outOfBounds: boolean } => {
-        const vw = Math.max(1, Math.round(curSess.viewportW || 1280));
-        const vh = Math.max(1, Math.round(curSess.viewportH || 720));
-        if (params.coordSpace === "norm1000") {
-          const clampedNx = Math.max(0, Math.min(1000, rawX));
-          const clampedNy = Math.max(0, Math.min(1000, rawY));
-          const px = Math.min(vw - 1, Math.max(0, Math.round((clampedNx / 1000) * vw)));
-          const py = Math.min(vh - 1, Math.max(0, Math.round((clampedNy / 1000) * vh)));
+      // Enforce auth/login/captcha gate before ANY mutating agent action (including raw coordinate clicks/keys/drags).
+      const AUTH_GATE_GUARDED_OPS = new Set([
+        "click",
+        "dblclick",
+        "drag",
+        "press",
+        "key_down",
+        "key_up",
+        "mouse_down",
+        "mouse_up",
+        "select",
+      ]);
+      if (!isUserActor && AUTH_GATE_GUARDED_OPS.has(op) && typeof curSess.evalJson === "function") {
+        const authGateReason = await curSess
+          .evalJson<string | null>(`(${buildPageHelperBootstrap()}).detectAuthGate()`)
+          .catch(() => null);
+        if (typeof authGateReason === "string" && authGateReason.trim()) {
+          const prevOwnership = sp.ownership;
+          sp.ownership = "agentHandoff";
+          sp.handoffOriginated = true;
+          sp.handoffReason = authGateReason;
+          sp.statusText = "需要你协助完成验证/登录";
+          this.clearSpaceCursors(sp);
+          if (typeof curSess.setCursorOverlay === "function") curSess.setCursorOverlay(null);
+          await this.flushPendingViewport(sp, curSess);
+          sp.revision += 1;
+          sp.updatedAt = Date.now();
+          this.emitOwnershipTransitionLog("handoff", sp, prevOwnership, "agentHandoff", {
+            actor: "agent",
+            trigger: "auth_gate",
+            reason: authGateReason,
+          });
+          this.emitSpaceChanged(sp);
           return {
-            x: px,
-            y: py,
-            coordSpace: "norm1000",
-            outOfBounds: rawX < 0 || rawX > 1000 || rawY < 0 || rawY > 1000,
+            ok: false,
+            code: "AUTH_GATE_HANDOFF",
+            spaceId: sp.id,
+            page: curPg.label,
+            portalId: sp.portalId,
+            url: curSess.url,
+            title: curSess.title,
+            ownership: "agentHandoff",
+            revision: sp.revision,
+            documentGeneration: curPg.documentGeneration,
+            handoffReason: authGateReason,
+            note: authGateReason,
           };
         }
-        const outOfBounds = rawX < 0 || rawY < 0 || rawX > vw || rawY > vh;
-        return {
-          x: Math.round(rawX),
-          y: Math.round(rawY),
-          coordSpace: "css",
-          outOfBounds,
-        };
-      };
+      }
 
       const actionButton: "left" | "right" | "middle" =
         params.button === "right" || params.button === "middle" ? params.button : "left";
@@ -5298,11 +5398,19 @@ export class AiBrowserEngine {
       recordCursor(loc.x, loc.y, loc.viewportW ?? curSess.viewportW, loc.viewportH ?? curSess.viewportH, actionLabel, loc.box);
 
       const { x, y } = loc;
+      const elemHoldMs =
+        typeof params.holdMs === "number" && Number.isFinite(params.holdMs) && params.holdMs > 0
+          ? Math.min(15_000, Math.round(params.holdMs))
+          : undefined;
       await dispatchInput(async () => {
         if (op === "hover") {
           await curSess.hoverPoint(x, y);
         } else if (op === "click" || op === "dblclick") {
-          await curSess.clickPoint(x, y, { clickCount: op === "dblclick" ? 2 : 1 });
+          await curSess.clickPoint(x, y, {
+            button: actionButton,
+            clickCount: op === "dblclick" ? 2 : 1,
+            ...(elemHoldMs ? { holdMs: elemHoldMs } : {}),
+          });
         } else if (op === "fill" || op === "type") {
           await curSess.clickPoint(x, y, { clickCount: 1 });
           if (op === "fill") {
@@ -5325,7 +5433,16 @@ export class AiBrowserEngine {
           }
         } else if (op === "press") {
           await curSess.clickPoint(x, y, { clickCount: 1 });
-          await curSess.pressKey(params.key || "Enter");
+          const keyList =
+            Array.isArray(params.keys) && params.keys.length > 0
+              ? params.keys.filter((k): k is string => typeof k === "string" && k.trim().length > 0)
+              : [];
+          const key = params.key || keyList[0] || "Enter";
+          if (elemHoldMs || keyList.length > 1) {
+            await curSess.holdKeys(keyList.length ? keyList : [key], elemHoldMs || 120);
+          } else {
+            await curSess.pressKey(key);
+          }
         }
       });
       this.observePageUrl(curPg, curSess.url, curSess.title);

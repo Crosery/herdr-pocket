@@ -1559,6 +1559,7 @@ export function openFileTab(
     ...(opts?.endLine !== undefined ? { endLine: opts.endLine } : {}),
     ...(scope ? { spaceKey: scope } : {}),
   };
+  const clearStaleEndLine = opts?.line !== undefined && opts?.endLine === undefined;
   const hit = findTabWithLeaf(s.tabs, (c) => c.kind === "file" && c.agentKey === agentKey && c.path === path);
   if (hit) {
     set(
@@ -1569,7 +1570,17 @@ export function openFileTab(
         scope,
         lookup,
         spacesMap,
-        Object.keys(patch).length ? (c) => (c.kind === "file" ? { ...c, ...patch } : c) : undefined,
+        Object.keys(patch).length || clearStaleEndLine
+          ? (c) => {
+              if (c.kind !== "file") return c;
+              const next = { ...c, ...patch };
+              if (clearStaleEndLine) {
+                next.endLine = undefined;
+                delete next.endLine;
+              }
+              return next;
+            }
+          : undefined,
         { capturePeek: true },
       ),
     );
@@ -2409,14 +2420,27 @@ export function focusTabPane(tabId: string, paneId: string): void {
       ? s.tabs
       : s.tabs.map((t) => {
           if (t.id !== tabId) return t;
+          if (t.split) {
+            const keepZoom = t.split.zoomedPaneId === paneId ? paneId : undefined;
+            return {
+              ...t,
+              split: {
+                root: t.split.root,
+                focusedPaneId: paneId,
+                ...(keepZoom ? { zoomedPaneId: keepZoom } : {}),
+              },
+            };
+          }
           const root = tabRootNode(t);
-          const keepZoom = t.split?.zoomedPaneId === paneId ? paneId : null;
-          return applyRootToTab(t, root, paneId, keepZoom);
+          return applyRootToTab(t, root, paneId, null);
         });
+    const scopeKey = s.selectedSpace ?? ALL_SPACES_KEY;
     const navPatch =
       s.active !== tabId
         ? activationTransition(s, tabId, s.selectedSpace, lookup, spacesMap)
-        : { active: tabId, activeBySpace: { ...s.activeBySpace, [s.selectedSpace ?? ALL_SPACES_KEY]: tabId } };
+        : s.activeBySpace[scopeKey] === tabId
+          ? {}
+          : { active: tabId, activeBySpace: { ...s.activeBySpace, [scopeKey]: tabId } };
     return {
       ...s,
       tabs: nextTabs,

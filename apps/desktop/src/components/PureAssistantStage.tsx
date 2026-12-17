@@ -52,7 +52,7 @@ import {
   updateAssistantSettings,
   type AssistantWebSearchView,
 } from "../lib/assistant";
-import { ASSISTANT_CU_AGENT_KEY } from "../lib/aiBrowserPip";
+import { ASSISTANT_CU_AGENT_KEY, isAssistantPortalAgentKey } from "../lib/aiBrowserPip";
 import { useClientConfig } from "../lib/config";
 import { pluginStore } from "../lib/extensions";
 import { expandAll, floatingDockStore, FLOATING_DOCK_WORKSPACE_KEY, setAgentFloatingTucked } from "../lib/floatingDock";
@@ -582,7 +582,7 @@ export const PureAssistantStage = memo(function PureAssistantStage() {
   const assistantPortal = portalStore.use((s) => {
     let best: PortalItem | null = null;
     for (const it of Object.values(s.itemsById)) {
-      if (it.agentKey && it.agentKey !== ASSISTANT_CU_AGENT_KEY) continue;
+      if (it.agentKey && !isAssistantPortalAgentKey(it.agentKey)) continue;
       if (!it.aiBrowserSpaceId && !it.computerUse) continue;
       if (!best) {
         best = it;
@@ -715,18 +715,22 @@ export const PureAssistantStage = memo(function PureAssistantStage() {
     if (target === "config") setSubTab("reply");
     setActiveSpace(next);
   }, [activeSpace, fit.profileExclusive, inlineBrowser, pushCurrentFrame]);
+  const navStackRef = useRef(navStack);
+  navStackRef.current = navStack;
+  const profileOpenRef = useRef(profileOpen);
+  profileOpenRef.current = profileOpen;
+
   const goBack = useCallback(() => {
-    setNavStack((prev) => {
-      const target = prev[prev.length - 1];
-      if (!target) {
-        setActiveSpace("chat");
-        return prev;
-      }
-      setActiveSpace(target.space);
-      setProfileOpen(target.profileOpen);
-      setSubTab(target.subTab);
-      return prev.slice(0, -1);
-    });
+    const prev = navStackRef.current;
+    const target = prev[prev.length - 1];
+    if (!target) {
+      setActiveSpace("chat");
+      return;
+    }
+    setNavStack(prev.slice(0, -1));
+    setActiveSpace(target.space);
+    setProfileOpen(target.profileOpen);
+    setSubTab(target.subTab);
   }, []);
   const backLabel = useMemo(() => {
     const top = navStack[navStack.length - 1];
@@ -751,14 +755,12 @@ export const PureAssistantStage = memo(function PureAssistantStage() {
     }
     setNavStack([]);
     setActiveSpace("chat");
-    setProfileOpen((prev) => {
-      const next = drawer ? true : !prev;
-      if (!next && autoTuckedPipRef.current) {
-        autoTuckedPipRef.current = false;
-        setAgentFloatingTucked(ASSISTANT_CU_AGENT_KEY, false);
-      }
-      return next;
-    });
+    const next = drawer ? true : !profileOpenRef.current;
+    setProfileOpen(next);
+    if (!next && autoTuckedPipRef.current) {
+      autoTuckedPipRef.current = false;
+      setAgentFloatingTucked(ASSISTANT_CU_AGENT_KEY, false);
+    }
   }, [drawer, effectivePipVisible, inlineBrowser]);
   const openSources = useCallback(() => {
     pushCurrentFrame();

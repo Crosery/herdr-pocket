@@ -427,6 +427,7 @@ export function selectFloatingAiBrowserItems<
     }
   }
   if (
+    !hasVisibleLeaves &&
     visibleAiSpaceKeys.size === 0 &&
     input.activeTab?.kind === "ai-browser" &&
     typeof input.activeTab.hostId === "string" &&
@@ -437,6 +438,7 @@ export function selectFloatingAiBrowserItems<
     visibleAiSpaceKeys.add(`${input.activeTab.hostId}:${input.activeTab.spaceId}`);
   }
   if (
+    !hasVisibleLeaves &&
     visiblePortalIds.size === 0 &&
     visibleUnscopedPortalAgents.size === 0 &&
     input.activeTab?.kind === "portal"

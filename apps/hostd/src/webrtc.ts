@@ -154,6 +154,53 @@ export function shouldAllowWebRtcIceAddress(ip: string, ifaceName?: string): boo
   return !isNonRoutableDirectAddress(ip);
 }
 
+const TUN_VPN_IFACE_RE = /^(?:utun|tun|wg|tailscale)/i;
+
+/**
+ * True when the host currently exposes any TUN/VPN interface (`utun*`, `tun*`, `wg*`, `tailscale*`)
+ * or RFC 2544 Fake-IP TUN address (`198.18.0.0/15`). On macOS/Linux hosts with active TUN/VPN
+ * routing, pinning `werift`'s UDP socket to a single physical LAN IP (`en0`) can blackhole STUN
+ * packets instead of letting the OS route them through the active tunnel via `0.0.0.0`.
+ */
+export function hasTunOrVpnInterface(
+  ifaces: NodeJS.Dict<Array<{ address: string; family: string | number; internal: boolean }>> = networkInterfaces(),
+): boolean {
+  for (const [name, entries] of Object.entries(ifaces)) {
+    if (!entries || entries.length === 0) continue;
+    if (TUN_VPN_IFACE_RE.test(name)) return true;
+    if (entries.some((entry) => entry && /^198\.(?:18|19)\./.test(entry.address.trim()))) {
+      return true;
+    }
+  }
+  return false;
+}
+
+/**
+ * Resolves `werift`'s `iceInterfaceAddresses` bind address. Returns `undefined` (`0.0.0.0`)
+ * whenever a TUN/VPN interface is present or multiple routable addresses exist, so macOS/Linux
+ * routes STUN cleanly through the active tunnel without blackholing on `en0`.
+ */
+export function selectSinglePhysicalIceInterfaceAddresses(
+  ifaces: NodeJS.Dict<Array<{ address: string; family: string | number; internal: boolean }>> = networkInterfaces(),
+): { udp4: string } | undefined {
+  if (hasTunOrVpnInterface(ifaces)) return undefined;
+  const hostAddrs = directAddrs(ifaces as ReturnType<typeof networkInterfaces>);
+  const primaryUdp4 = selectWebRtcIceInterfaceAddresses(ifaces)?.udp4;
+  if (
+    hostAddrs.length === 1 &&
+    primaryUdp4 !== undefined &&
+    primaryUdp4 === hostAddrs[0] &&
+    Object.entries(ifaces).some(
+      ([name, entries]) =>
+        isPhysicalLanInterface(name) &&
+        entries?.some((entry) => !entry.internal && entry.address === primaryUdp4),
+    )
+  ) {
+    return { udp4: primaryUdp4 };
+  }
+  return undefined;
+}
+
 /**
  * Selects the highest-priority physical/VPN IPv4 & IPv6 interface addresses compatible with
  * `werift`'s `iceInterfaceAddresses` (`{ udp4?: string; udp6?: string }`), excluding VM/container
@@ -1083,26 +1130,14 @@ export class WebRtcDirectServer {
     const nets = networkInterfaces();
     const hostAddrs = directAddrs(nets);
     const virtualBridgeIps = collectVirtualBridgeAddresses(nets);
-    const primaryIceAddrs = selectWebRtcIceInterfaceAddresses(nets);
     // Only enforce virtual-bridge IP exclusion when at least one non-virtual host address exists;
     // on a virtual-interface-only container or test host, fall back gracefully rather than leaving 0 candidates.
     const enforcedVirtualBridgeIps = hostAddrs.length > 0 ? virtualBridgeIps : new Set<string>();
     // werift's `iceInterfaceAddresses` pins every UDP socket bind to a single IP per address family.
-    // Only pass it when there is a single clean physical IPv4 interface so multi-homed hosts
-    // (physical LAN + Tailscale/WireGuard VPN) keep 0.0.0.0 socket reachability across all clean NICs,
-    // while `patchIceConnections` below strips virtual bridges before socket bind/STUN gathering.
-    const primaryUdp4 = primaryIceAddrs?.udp4;
-    const singlePhysicalIceInterfaceAddresses =
-      hostAddrs.length === 1 &&
-      primaryUdp4 !== undefined &&
-      primaryUdp4 === hostAddrs[0] &&
-      Object.entries(nets).some(
-        ([name, entries]) =>
-          isPhysicalLanInterface(name) &&
-          entries?.some((entry) => !entry.internal && entry.address === primaryUdp4),
-      )
-        ? { udp4: primaryUdp4 }
-        : undefined;
+    // Only pass it when there is a single clean physical IPv4 interface and NO TUN/VPN interfaces
+    // (`utun*`, `tun*`, `wg*`, `tailscale*`, `198.18.*`), so macOS/VPN hosts keep `0.0.0.0` UDP
+    // reachability and route STUN cleanly through TUN while `patchIceConnections` filters candidates.
+    const singlePhysicalIceInterfaceAddresses = selectSinglePhysicalIceInterfaceAddresses(nets);
 
     const { RTCPeerConnection: PeerConnection, parseIceServers, serverReflexiveCandidate } = await loadWerift();
     if (this.stopped) throw new Error("direct links are off");
@@ -1374,14 +1409,46 @@ export class WebRtcDirectServer {
               if (!host || host.type !== "host" || active.closed) return;
               const socket = conn.protocols?.find(p => p.localCandidate === host);
               if (!socket) return;
+              const txIds = new Set<string>();
+              const cancelPendingStun = (): void => {
+                const txMap = (socket as unknown as {
+                  transactions?: Record<string, { cancel?: () => void }>;
+                }).transactions;
+                if (!txMap) {
+                  txIds.clear();
+                  return;
+                }
+                for (const id of txIds) {
+                  try {
+                    txMap[id]?.cancel?.();
+                  } catch {
+                    // ignore
+                  }
+                  delete txMap[id];
+                }
+                txIds.clear();
+              };
               const bounded: StunProtocol = Object.create(socket);
-              bounded.request = (request, addr, key) => socket.request(request, addr, key, STUN_RETRANSMISSIONS);
+              bounded.request = (request, addr, key) => {
+                const txId = (request as { transactionIdHex?: string })?.transactionIdHex;
+                if (txId) txIds.add(txId);
+                return socket.request(request, addr, key, STUN_RETRANSMISSIONS).finally(() => {
+                  if (txId) txIds.delete(txId);
+                });
+              };
               const candidates = stunEndpoints.map(async addr => {
                 const mapped = await serverReflexiveCandidate(bounded, addr);
                 if (!mapped || isAlwaysBlockedSdpCandidateIp(mapped.host)) throw new Error("no STUN mapping");
                 return mapped;
               });
-              const winner = await Promise.any(candidates).catch(() => undefined);
+              const anyWinner = Promise.any(candidates).catch(() => undefined);
+              void waitDone.then(cancelPendingStun);
+              let winner: WeriftIceCandidateInternals | undefined;
+              try {
+                winner = await Promise.race([anyWinner, waitDone.then(() => undefined)]);
+              } finally {
+                cancelPendingStun();
+              }
               if (!winner || active.closed) return;
               conn.appendLocalCandidate?.(winner);
               return winner;
@@ -1435,6 +1502,7 @@ export class WebRtcDirectServer {
       ]);
       if (timeoutTimer) clearTimeout(timeoutTimer);
       if (srflxTimer) clearTimeout(srflxTimer);
+      (resolveWait as (() => void) | null)?.();
 
       const rawSdp = pc.localDescription?.sdp ?? answer.sdp;
       const finalSdp = sanitizeWebRtcSdp(rawSdp, gatheredCandidates, enforcedVirtualBridgeIps);

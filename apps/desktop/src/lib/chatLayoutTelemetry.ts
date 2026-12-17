@@ -167,19 +167,19 @@ export function reconcilePinnedChatScroll(
   const nearBottom = distanceFromBottom < CHAT_STICK_BOTTOM_THRESHOLD_PX;
   // Clamp prevScrollTop to maxScrollTop so settling back from elastic overscroll does not look like upward scroll.
   const effectivePrevScrollTop = Math.min(input.prevScrollTop, maxScrollTop);
-  const scrolledUp = input.scrollTop < effectivePrevScrollTop - CHAT_USER_SCROLL_UP_SLOP_PX;
+  const scrolledUp = input.scrollTop < effectivePrevScrollTop;
   const scrolledDown = input.scrollTop > input.prevScrollTop + CHAT_USER_SCROLL_UP_SLOP_PX;
   const userIntendsUp = Boolean(input.userScrollingUp) || scrolledUp;
 
   if (input.source === "resize") {
+    if (userIntendsUp) {
+      return { nextStickToBottom: false, shouldPinToBottom: false };
+    }
     if (!input.prevStickToBottom) {
       return {
         nextStickToBottom: false,
         shouldPinToBottom: overscrollPx > CHAT_USER_SCROLL_UP_SLOP_PX,
       };
-    }
-    if (userIntendsUp) {
-      return { nextStickToBottom: false, shouldPinToBottom: false };
     }
     if (input.hasSelectionInside) {
       return { nextStickToBottom: true, shouldPinToBottom: false };
@@ -190,12 +190,12 @@ export function reconcilePinnedChatScroll(
     };
   }
 
-  if (overscrollPx > CHAT_USER_SCROLL_UP_SLOP_PX && !input.hasSelectionInside && !input.smoothScrollInFlight) {
-    return { nextStickToBottom: input.prevStickToBottom || nearBottom, shouldPinToBottom: true };
-  }
-
   if (userIntendsUp) {
     return { nextStickToBottom: false, shouldPinToBottom: false };
+  }
+
+  if (overscrollPx > CHAT_USER_SCROLL_UP_SLOP_PX && !input.hasSelectionInside && !input.smoothScrollInFlight) {
+    return { nextStickToBottom: input.prevStickToBottom || nearBottom, shouldPinToBottom: true };
   }
   if (input.prevStickToBottom && !nearBottom) {
     if (input.hasSelectionInside || input.smoothScrollInFlight) {

@@ -74,6 +74,7 @@ import { logAction } from "../lib/log";
 import { localHostIdStore, refreshLocalHostIdFast } from "../lib/fonts";
 import { native } from "../lib/native";
 import { attentionStore, jumpToNextAttentionItem, startAttentionCenter } from "../lib/attentionCenter";
+import { assistantStore, loadAssistant } from "../lib/assistant";
 import { refreshHostSpaces, rpcCall } from "../lib/relay";
 import {
   failCmdTTrace,
@@ -323,6 +324,16 @@ const DesktopShellLiveSync = memo(function DesktopShellLiveSync() {
   const selectedSpace = shellStore.use((s) => s.selectedSpace);
   const showShells = settingsStore.use((s) => s.showShells);
   const localId = localHostIdStore.use((s) => s);
+  const link = liveStore.use((s) => s.link);
+
+  const assistantWarmedRef = useRef(false);
+  useEffect(() => {
+    if (link !== "online" || assistantWarmedRef.current) return;
+    assistantWarmedRef.current = true;
+    if (!assistantStore.get().loaded) {
+      void loadAssistant().catch(() => {});
+    }
+  }, [link]);
 
   useHerdrDocSync();
 
@@ -1116,7 +1127,7 @@ const DesktopCreateAgentHost = memo(function DesktopCreateAgentHost({
  * sidebar 268 (rail 44) | tabs 42 / body (padding 8, gap 8: pane + panel 368) / status 28.
  * Narrow windows and HarmonyOS keep the phone layout in App.tsx.
  */
-export function DesktopShell({
+export const DesktopShell = memo(function DesktopShell({
   collapsed,
   canToggleSidebar,
   onToggleSidebar,
@@ -2474,4 +2485,4 @@ export function DesktopShell({
       {addComputer ? <AddDeviceModal open={addComputer} onOpenChange={setAddComputer} /> : null}
     </div>
   );
-}
+});

@@ -468,6 +468,13 @@ export function AiBrowserFloatingPiP(props: AiBrowserFloatingPiPProps = {}) {
   // unchanged handoff would reopen a preview the user explicitly tucked away.
   const registeredDock = useRef<string | null>(null);
   useEffect(() => {
+    if (suspendedByInline) {
+      if (registeredDock.current) {
+        clearFloatingAiBrowserLayer(registeredDock.current);
+        registeredDock.current = null;
+      }
+      return;
+    }
     if (modalOpen || overlaysOpen > 0 || selection.occludedByNative) return;
     if (registeredDock.current && (!activeItem || registeredDock.current !== dockAgentKey)) {
       clearFloatingAiBrowserLayer(registeredDock.current);
@@ -493,6 +500,7 @@ export function AiBrowserFloatingPiP(props: AiBrowserFloatingPiPProps = {}) {
     dockSize?.paneWidth,
     reportedDockHeight,
     selection.occludedByNative,
+    suspendedByInline,
   ]);
 
   useEffect(() => {
@@ -533,7 +541,7 @@ export function AiBrowserFloatingPiP(props: AiBrowserFloatingPiPProps = {}) {
       ro?.disconnect();
       if (!ro) window.removeEventListener("resize", measure);
     };
-  }, [activeItem?.id, activeItem?.hostId, anchored, box, collapsed, docHidden, isPortraitCu, isTucked]);
+  }, [activeItem?.id, activeItem?.hostId, anchored, box, collapsed, docHidden, isPortraitCu, isTucked, suspendedByInline]);
 
   // Subscribe live frames ONLY when expanded, visible, unoccluded, untucked, and document visible
   useEffect(() => {
@@ -927,7 +935,7 @@ export function AiBrowserFloatingPiP(props: AiBrowserFloatingPiPProps = {}) {
   // Mirror `.aib-pip:not(.is-docked):not([style*="left:"])` onto `.v3-main` via explicit class
   // instead of a costly `.v3-main:has(> .aib-pip...)` ancestor selector in terminal.css.
   const isFloatingTopRightPip = Boolean(
-    activeItem && !isTucked && !isDocked && (box.x === null || box.y === null),
+    activeItem && !isTucked && !suspendedByInline && !isDocked && (box.x === null || box.y === null),
   );
 
   useIsomorphicLayoutEffect(() => {

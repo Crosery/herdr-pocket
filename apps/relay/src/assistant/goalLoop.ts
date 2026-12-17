@@ -23,6 +23,12 @@ const OSCILLATION_MAX_PERIOD = 4;
 export const DEFAULT_MAX_RETAINED_IMAGES = 2;
 /** Default max characters retained for compacted earlier tool snapshots. */
 export const DEFAULT_MAX_OLD_SNAPSHOT_CHARS = 600;
+/** Floor for `maxOldSnapshotChars` so the compaction marker fits within the char bound. */
+const MIN_COMPACTED_SNAPSHOT_CHARS = 80;
+/** Marker appended to compacted tool snapshots so repeated compaction passes stay strictly idempotent. */
+const COMPACTED_SNAPSHOT_MARKER_RE = /\.\.\.\[compacted earlier snapshot(?:: \d+ chars)?\]$/;
+/** Browser execution tools that require explicit verify/visual confirmation rather than generic progress. */
+const BROWSER_GOAL_TOOLS = new Set(["browser_act", "browser_run"]);
 /** Number of trailing user tool-result turns kept at full snapshot fidelity. */
 const RECENT_UNCOMPACTED_TOOL_TURNS = 2;
 /** Maximum concurrent detached background long-horizon goals allowed on one Relay. */
@@ -88,8 +94,12 @@ export interface GoalCheckpointInput {
   visualEffect?: VisualEffectState;
   handoffBlocked?: boolean;
   handoffReason?: string;
+  /** Explicitly clears a sticky `handoffPending` pause (e.g., after owner-delegated resume succeeds). */
+  handoffResolved?: boolean;
   verifiedSatisfied?: boolean | null;
   satisfyCriteriaIds?: readonly string[];
+  /** When true and `satisfyCriteriaIds` is omitted, mark only the next unsatisfied criterion. */
+  satisfyNextOnly?: boolean;
   ts?: number;
 }
 
@@ -292,15 +302,32 @@ export function recordGoalCheckpoint(ledger: GoalLedger, step: GoalCheckpointInp
 
   if (visualEffect !== "unknown") {
     ledger.lastVisualEffect = visualEffect;
+  } else if (verifiedSatisfied === true && ledger.lastVisualEffect === "no_visible_effect") {
+    ledger.lastVisualEffect = "unknown";
   }
   if (verifiedSatisfied !== null) {
     ledger.lastVerifiedSatisfied = verifiedSatisfied;
     if (verifiedSatisfied) {
       const explicitIds = step.satisfyCriteriaIds?.length ? new Set(step.satisfyCriteriaIds) : null;
-      for (const c of ledger.criteria) {
-        if (explicitIds ? explicitIds.has(c.id) : !c.done) {
-          c.done = true;
-          c.evidence = step.summary;
+      if (explicitIds) {
+        for (const c of ledger.criteria) {
+          if (explicitIds.has(c.id)) {
+            c.done = true;
+            c.evidence = step.summary;
+          }
+        }
+      } else if (step.satisfyNextOnly) {
+        const nextUnchecked = ledger.criteria.find((c) => !c.done);
+        if (nextUnchecked) {
+          nextUnchecked.done = true;
+          nextUnchecked.evidence = step.summary;
+        }
+      } else {
+        for (const c of ledger.criteria) {
+          if (!c.done) {
+            c.done = true;
+            c.evidence = step.summary;
+          }
         }
       }
     }
@@ -310,7 +337,13 @@ export function recordGoalCheckpoint(ledger: GoalLedger, step: GoalCheckpointInp
     ledger.handoffPending = true;
     ledger.handoffReason = step.handoffReason || step.summary;
     ledger.phase = "resting";
-  } else if (step.ok) {
+  } else if (
+    (ledger.handoffPending || ledger.phase === "resting") &&
+    step.ok &&
+    (step.handoffResolved === true ||
+      (step.tool === "browser_act" &&
+        (visualEffect === "changed" || verifiedSatisfied === true)))
+  ) {
     ledger.handoffPending = false;
     ledger.handoffReason = undefined;
     if (ledger.phase === "resting") {
@@ -357,7 +390,13 @@ export function evaluateStopHookGate(
     };
   }
 
-  if (verifyEvidence?.allCriteriaMet === true || verifyEvidence?.verifiedSatisfied === true) {
+  const isFuturePromiseBluff = FUTURE_PROMISE_BLUFF_RE.test(proposedFinalText);
+  const hasUnchecked = uncheckedCriteria.length > 0;
+
+  if (
+    verifyEvidence?.allCriteriaMet === true ||
+    (verifyEvidence?.verifiedSatisfied === true && !isFuturePromiseBluff && (ledger.criteria.length <= 1 || !hasUnchecked))
+  ) {
     for (const c of ledger.criteria) {
       if (!c.done) {
         c.done = true;
@@ -377,9 +416,39 @@ export function evaluateStopHookGate(
   const lastVerifyFailed = verifyEvidence?.verifiedSatisfied === false || ledger.lastVerifiedSatisfied === false;
   const lastNoEffect = verifyEvidence?.visualChanged === false || ledger.lastVisualEffect === "no_visible_effect";
   const noEvidenceYet = ledger.checkpoints.length === 0;
-  const hasUnchecked = uncheckedCriteria.length > 0;
 
-  if (!lastVerifyFailed && !lastNoEffect && !noEvidenceYet && !hasUnchecked) {
+  if (!lastVerifyFailed && !lastNoEffect && !noEvidenceYet && !isFuturePromiseBluff && !hasUnchecked) {
+    ledger.phase = "completed";
+    return {
+      allowStop: true,
+      nextPhase: "completed",
+      reason: "all_criteria_met",
+      uncheckedCriteria: [],
+    };
+  }
+
+  // Non-browser tool goals (e.g., list_devices / read_agent / inspect_workspace / web_search)
+  // never emit DOM `verified=satisfied`; allow clean completion once enough successful non-browser
+  // checkpoints cover the criteria count and the final response is not a future-tense bluff.
+  const usedBrowserTools = ledger.checkpoints.some((cp) => BROWSER_GOAL_TOOLS.has(cp.tool));
+  const okCheckpoints = ledger.checkpoints.filter((cp) => cp.ok);
+  if (
+    !lastVerifyFailed &&
+    !lastNoEffect &&
+    !noEvidenceYet &&
+    !isFuturePromiseBluff &&
+    hasUnchecked &&
+    !usedBrowserTools &&
+    okCheckpoints.length >= ledger.criteria.length &&
+    proposedFinalText.trim().length > 0
+  ) {
+    const lastOkSummary = okCheckpoints[okCheckpoints.length - 1]!.summary;
+    for (const c of ledger.criteria) {
+      if (!c.done) {
+        c.done = true;
+        c.evidence = c.evidence || lastOkSummary;
+      }
+    }
     ledger.phase = "completed";
     return {
       allowStop: true,
@@ -448,7 +517,10 @@ export function evaluateStopHookGate(
  * 2. Periodic multi-step loops (`A, B, A, B` or `A, B, C, A, B, C` up to period 4).
  * 3. Immediate bounce (`A, B, A` with `A !== B`).
  */
-export function detectToolOscillation(recentSignatures: readonly string[]): OscillationDetection {
+export function detectToolOscillation(
+  recentSignatures: readonly string[],
+  opts?: { requireFullCycle?: boolean },
+): OscillationDetection {
   const n = recentSignatures.length;
   if (n < OSCILLATION_IDENTICAL_STREAK_LIMIT) {
     return { oscillating: false, kind: "none", period: 0, streak: n, pattern: [] };
@@ -496,17 +568,19 @@ export function detectToolOscillation(recentSignatures: readonly string[]): Osci
     }
   }
 
-  // 3. Immediate A-B-A bounce (period 2 oscillation start with zero state progress)
-  const prev2 = recentSignatures[n - 3]!;
-  const prev1 = recentSignatures[n - 2]!;
-  if (last === prev2 && last !== prev1) {
-    return {
-      oscillating: true,
-      kind: "periodic_loop",
-      period: 2,
-      streak: 3,
-      pattern: [prev2, prev1],
-    };
+  // 3. Immediate A-B-A bounce (skipped when `requireFullCycle` demands 2 full alternating cycles A-B-A-B)
+  if (!opts?.requireFullCycle) {
+    const prev2 = recentSignatures[n - 3]!;
+    const prev1 = recentSignatures[n - 2]!;
+    if (last === prev2 && last !== prev1) {
+      return {
+        oscillating: true,
+        kind: "periodic_loop",
+        period: 2,
+        streak: 3,
+        pattern: [prev2, prev1],
+      };
+    }
   }
 
   return { oscillating: false, kind: "none", period: 0, streak: identicalStreak, pattern: [] };
@@ -530,7 +604,11 @@ function summarizeOldToolSnapshot(content: string, maxChars: number): string {
   }
   const base = headerPicks.length > 0 ? headerPicks.join(" | ") : lines.slice(0, 3).join(" | ");
   const suffix = ` ...[compacted earlier snapshot: ${content.length} chars]`;
-  const room = Math.max(40, maxChars - suffix.length);
+  if (suffix.length >= maxChars) {
+    const shortMarker = "...[compacted earlier snapshot]";
+    return shortMarker.length <= maxChars ? shortMarker : shortMarker.slice(0, maxChars);
+  }
+  const room = maxChars - suffix.length;
   const clipped = base.length > room ? base.slice(0, room) : base;
   return `${clipped}${suffix}`;
 }
@@ -567,7 +645,14 @@ export function compactLongHorizonMessages(
     }
   }
 
-  const retainImgCap = Math.max(0, Math.floor(maxRetainedImages));
+  const retainImgCap =
+    typeof maxRetainedImages === "number" && Number.isFinite(maxRetainedImages)
+      ? Math.max(0, Math.floor(maxRetainedImages))
+      : DEFAULT_MAX_RETAINED_IMAGES;
+  const safeMaxSnapshotChars =
+    typeof maxOldSnapshotChars === "number" && Number.isFinite(maxOldSnapshotChars)
+      ? Math.max(MIN_COMPACTED_SNAPSHOT_CHARS, Math.floor(maxOldSnapshotChars))
+      : DEFAULT_MAX_OLD_SNAPSHOT_CHARS;
   const keepImageSet = new Set<string>();
   const startKeepImg = Math.max(0, imageCoords.length - retainImgCap);
   for (let i = startKeepImg; i < imageCoords.length; i += 1) {
@@ -603,13 +688,14 @@ export function compactLongHorizonMessages(
       if (
         blk.type === "tool_result" &&
         mi < recentToolTurnCutoff &&
-        blk.content.length > maxOldSnapshotChars
+        !COMPACTED_SNAPSHOT_MARKER_RE.test(blk.content) &&
+        blk.content.length > safeMaxSnapshotChars
       ) {
         changed = true;
         compactedSnapshots += 1;
         return {
           ...blk,
-          content: summarizeOldToolSnapshot(blk.content, maxOldSnapshotChars),
+          content: summarizeOldToolSnapshot(blk.content, safeMaxSnapshotChars),
         };
       }
       return blk;

@@ -36,6 +36,11 @@ const FULL_ALPHA = 255;
 /** Row-scanline contrast-edge thresholds for UI button/label landmark detection. */
 export const EDGE_GREEN_DELTA = 14;
 export const EDGE_RED_DELTA = 16;
+export const EDGE_BLUE_DELTA = 16;
+
+/** Physical pixel width above which captures are treated as Retina 2x for landmark box bounds. */
+const RETINA_LANDMARK_WIDTH_THRESHOLD_PX = 1600;
+const RETINA_LANDMARK_SCALE = 2;
 
 /** Geometric and density bounds for contrast-edge Set-of-Mark landmark candidates. */
 export const LANDMARK_MIN_WIDTH_PX = 14;
@@ -133,6 +138,7 @@ export interface DetectLandmarkOptions {
   maxCount?: number;
   greenDelta?: number;
   redDelta?: number;
+  blueDelta?: number;
 }
 
 export interface VisualEvidence {
@@ -456,16 +462,21 @@ export function detectContrastLandmarks(
     return { tags: [], boxes: [] };
   }
 
+  const scale = width > RETINA_LANDMARK_WIDTH_THRESHOLD_PX ? RETINA_LANDMARK_SCALE : 1;
   const minWidth = opts.minWidth ?? LANDMARK_MIN_WIDTH_PX;
-  const maxWidth = opts.maxWidth ?? LANDMARK_MAX_WIDTH_PX;
+  const maxWidth = opts.maxWidth ?? LANDMARK_MAX_WIDTH_PX * scale;
   const minHeight = opts.minHeight ?? LANDMARK_MIN_HEIGHT_PX;
-  const maxHeight = opts.maxHeight ?? LANDMARK_MAX_HEIGHT_PX;
+  const maxHeight = opts.maxHeight ?? LANDMARK_MAX_HEIGHT_PX * scale;
   const minAspect = opts.minAspectRatio ?? LANDMARK_MIN_ASPECT_RATIO;
-  const minTop = Math.max(1, opts.minTop ?? LANDMARK_MIN_TOP_PX);
+  const minTop = Math.max(1, opts.minTop ?? LANDMARK_MIN_TOP_PX * scale);
   const minCount = opts.minCount ?? LANDMARK_MIN_COUNT;
   const maxCount = opts.maxCount ?? LANDMARK_MAX_COUNT;
   const greenDelta = opts.greenDelta ?? EDGE_GREEN_DELTA;
   const redDelta = opts.redDelta ?? EDGE_RED_DELTA;
+  const blueDelta = opts.blueDelta ?? EDGE_BLUE_DELTA;
+  const mergeGapX = LANDMARK_MERGE_GAP_X_PX * scale;
+  const mergeGapY = LANDMARK_MERGE_GAP_Y_PX * scale;
+  const rowSortBucket = LANDMARK_ROW_SORT_BUCKET_PX * scale;
 
   const activeClusters: EdgeCluster[] = [];
   const finishedClusters: EdgeCluster[] = [];
@@ -477,7 +488,7 @@ export function detectContrastLandmarks(
 
     // Retire clusters too far above current scanline.
     for (let cIdx = activeClusters.length - 1; cIdx >= 0; cIdx -= 1) {
-      if (y - activeClusters[cIdx]!.lastRow > LANDMARK_MERGE_GAP_Y_PX) {
+      if (y - activeClusters[cIdx]!.lastRow > mergeGapY) {
         finishedClusters.push(activeClusters[cIdx]!);
         activeClusters.splice(cIdx, 1);
       }
@@ -492,7 +503,7 @@ export function detectContrastLandmarks(
       const matchingIndices: number[] = [];
       for (let i = 0; i < activeClusters.length; i += 1) {
         const cl = activeClusters[i]!;
-        if (x1 <= cl.maxX + LANDMARK_MERGE_GAP_X_PX && x2 >= cl.minX - LANDMARK_MERGE_GAP_X_PX) {
+        if (x1 <= cl.maxX + mergeGapX && x2 >= cl.minX - mergeGapX) {
           matchingIndices.push(i);
         }
       }
@@ -525,18 +536,27 @@ export function detectContrastLandmarks(
 
       const r = rgba[idx]!;
       const g = rgba[idx + 1]!;
+      const b = rgba[idx + 2]!;
       const drH = Math.abs(r - rgba[leftIdx]!);
       const dgH = Math.abs(g - rgba[leftIdx + 1]!);
+      const dbH = Math.abs(b - rgba[leftIdx + 2]!);
       const drV = Math.abs(r - rgba[upIdx]!);
       const dgV = Math.abs(g - rgba[upIdx + 1]!);
+      const dbV = Math.abs(b - rgba[upIdx + 2]!);
 
-      const isEdge = dgH >= greenDelta || drH >= redDelta || dgV >= greenDelta || drV >= redDelta;
+      const isEdge =
+        dgH >= greenDelta ||
+        drH >= redDelta ||
+        dbH >= blueDelta ||
+        dgV >= greenDelta ||
+        drV >= redDelta ||
+        dbV >= blueDelta;
       if (isEdge) {
         if (runStart < 0) {
           runStart = x;
           runEnd = x;
           runEdges = 1;
-        } else if (x - runEnd <= LANDMARK_MERGE_GAP_X_PX) {
+        } else if (x - runEnd <= mergeGapX) {
           runEnd = x;
           runEdges += 1;
         } else {
@@ -585,8 +605,8 @@ export function detectContrastLandmarks(
 
   // Sort in stable reading order (top-to-bottom row buckets, left-to-right within row).
   deduped.sort((a, b) => {
-    const rowA = Math.floor(a.y / LANDMARK_ROW_SORT_BUCKET_PX);
-    const rowB = Math.floor(b.y / LANDMARK_ROW_SORT_BUCKET_PX);
+    const rowA = Math.floor(a.y / rowSortBucket);
+    const rowB = Math.floor(b.y / rowSortBucket);
     if (rowA !== rowB) return rowA - rowB;
     if (a.x !== b.x) return a.x - b.x;
     return a.y - b.y;

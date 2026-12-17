@@ -1625,10 +1625,16 @@ mod network {
     use tauri::AppHandle;
 
     /// macOS: Network.framework's path monitor (no polling; called on any interface change).
+    /// Fingerprints path status + interface summary so spurious OS path notifications without
+    /// a real topology change never reset P2P backoff or trigger reconnect churn.
     #[cfg(target_os = "macos")]
     pub fn start(_app: &AppHandle) {
-        use std::ffi::c_void;
+        use objc2::runtime::Bool;
+        use std::cell::RefCell;
+        use std::ffi::{c_char, c_void, CStr};
+        use std::rc::Rc;
         use std::sync::atomic::{AtomicBool, Ordering};
+        use std::sync::Mutex;
 
         #[link(name = "Network", kind = "framework")]
         extern "C" {
@@ -1640,25 +1646,94 @@ mod network {
             fn nw_path_monitor_set_queue(monitor: *mut c_void, queue: *mut c_void);
             fn nw_path_monitor_start(monitor: *mut c_void);
             fn nw_path_get_status(path: *mut c_void) -> i32;
+            fn nw_path_is_expensive(path: *mut c_void) -> bool;
+            fn nw_path_is_constrained(path: *mut c_void) -> bool;
+            fn nw_path_uses_interface_type(path: *mut c_void, interface_type: i32) -> bool;
+            fn nw_path_enumerate_interfaces(
+                path: *mut c_void,
+                enumerate_block: &block2::Block<dyn Fn(*mut c_void) -> Bool>,
+            );
+            fn nw_interface_get_name(interface: *mut c_void) -> *const c_char;
+            fn nw_interface_get_index(interface: *mut c_void) -> u32;
+            fn nw_interface_get_type(interface: *mut c_void) -> i32;
         }
         extern "C" {
-            fn dispatch_queue_create(
-                label: *const std::ffi::c_char,
-                attr: *const c_void,
-            ) -> *mut c_void;
+            fn dispatch_queue_create(label: *const c_char, attr: *const c_void) -> *mut c_void;
         }
+
+        #[derive(Debug, Clone, PartialEq, Eq)]
+        struct PathFingerprint {
+            status: i32,
+            expensive: bool,
+            constrained: bool,
+            interface_type_mask: u8,
+            interfaces: Vec<(i32, u32, String)>,
+        }
+
+        unsafe fn fingerprint_path(path: *mut c_void) -> Option<PathFingerprint> {
+            if path.is_null() {
+                return None;
+            }
+            let status = nw_path_get_status(path);
+            let expensive = nw_path_is_expensive(path);
+            let constrained = nw_path_is_constrained(path);
+            let mut interface_type_mask = 0u8;
+            for t in 0..=4 {
+                if nw_path_uses_interface_type(path, t) {
+                    interface_type_mask |= 1u8 << (t as u8);
+                }
+            }
+            let collected: Rc<RefCell<Vec<(i32, u32, String)>>> = Rc::new(RefCell::new(Vec::new()));
+            let collected_cb = Rc::clone(&collected);
+            let enum_block = block2::RcBlock::new(move |iface: *mut c_void| -> Bool {
+                if !iface.is_null() {
+                    let kind = nw_interface_get_type(iface);
+                    let idx = nw_interface_get_index(iface);
+                    let name_ptr = nw_interface_get_name(iface);
+                    let name = if name_ptr.is_null() {
+                        String::new()
+                    } else {
+                        CStr::from_ptr(name_ptr).to_string_lossy().into_owned()
+                    };
+                    collected_cb.borrow_mut().push((kind, idx, name));
+                }
+                Bool::YES
+            });
+            nw_path_enumerate_interfaces(path, &enum_block);
+            let mut interfaces = collected.borrow().clone();
+            interfaces.sort();
+            Some(PathFingerprint {
+                status,
+                expensive,
+                constrained,
+                interface_type_mask,
+                interfaces,
+            })
+        }
+
         static STARTED: AtomicBool = AtomicBool::new(false);
         if STARTED.swap(true, Ordering::SeqCst) {
             return;
         }
         let first = AtomicBool::new(true);
+        let last_fp: Mutex<Option<PathFingerprint>> = Mutex::new(None);
         let handler = block2::RcBlock::new(move |path: *mut c_void| {
-            // The first call reports the network as it is at start: not a change.
+            let fp = unsafe { fingerprint_path(path) };
+            // The first call reports the network as it is at start: record baseline without waking.
             if first.swap(false, Ordering::SeqCst) {
+                if let Ok(mut guard) = last_fp.lock() {
+                    *guard = fp;
+                }
                 return;
             }
+            if let Ok(mut guard) = last_fp.lock() {
+                if *guard == fp {
+                    return;
+                }
+                *guard = fp.clone();
+            }
             // nw_path_status_satisfied = 1.
-            let online = (!path.is_null()).then(|| unsafe { nw_path_get_status(path) } == 1);
+            let online = fp.map(|f| f.status == 1);
             super::network_changed(online);
         });
         unsafe {

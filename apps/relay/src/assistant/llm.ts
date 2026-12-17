@@ -556,9 +556,10 @@ async function once(t: LlmTarget, cfg: LlmConfig, req: LlmRequest): Promise<LlmR
                 return readOpenai(events, t, req, stream);
             }
           })();
-    // Reasoning counts as stream activity, but a completed turn needs text or a tool call.
+    // Reasoning counts as stream activity, but a completed turn needs text or a permitted tool call.
+    const allowToolUse = req.tools.length > 0 && req.toolChoice !== "none";
     const usable = r.content.some((b) =>
-      (b.type === "text" && b.text.trim()) || (b.type === "tool_use" && req.tools.length > 0 && b.name.trim()),
+      (b.type === "text" && b.text.trim()) || (b.type === "tool_use" && allowToolUse && b.name.trim()),
     );
     if (!usable) throw new LlmError(r.stopReason === "max_tokens" ? `${label}: empty answer (hit max_tokens)` : `${label}: empty answer`);
     return r;
@@ -577,21 +578,37 @@ async function once(t: LlmTarget, cfg: LlmConfig, req: LlmRequest): Promise<LlmR
 async function* sse(body: AsyncIterable<Uint8Array>): AsyncGenerator<any> {
   const decoder = new TextDecoder();
   let buf = "";
+  const parseSseLine = (rawLine: string): { ok: true; value: any } | { ok: false } => {
+    const line = rawLine.trim();
+    if (!line.startsWith("data:")) return { ok: false };
+    const data = line.slice(5).trim();
+    if (!data || data === "[DONE]") return { ok: false };
+    try {
+      return { ok: true, value: JSON.parse(data) };
+    } catch {
+      /* keep-alive or broken line */
+      return { ok: false };
+    }
+  };
   for await (const chunk of body) {
     buf += decoder.decode(chunk, { stream: true });
     let nl: number;
     while ((nl = buf.indexOf("\n")) >= 0) {
-      const line = buf.slice(0, nl).trim();
+      const parsed = parseSseLine(buf.slice(0, nl));
       buf = buf.slice(nl + 1);
-      if (!line.startsWith("data:")) continue;
-      const data = line.slice(5).trim();
-      if (!data || data === "[DONE]") continue;
-      try {
-        yield JSON.parse(data);
-      } catch {
-        /* keep-alive or broken line */
-      }
+      if (parsed.ok) yield parsed.value;
     }
+  }
+  buf += decoder.decode();
+  let nl: number;
+  while ((nl = buf.indexOf("\n")) >= 0) {
+    const parsed = parseSseLine(buf.slice(0, nl));
+    buf = buf.slice(nl + 1);
+    if (parsed.ok) yield parsed.value;
+  }
+  if (buf.trim()) {
+    const parsed = parseSseLine(buf);
+    if (parsed.ok) yield parsed.value;
   }
 }
 
@@ -611,6 +628,18 @@ async function* ndjson(body: AsyncIterable<Uint8Array>): AsyncGenerator<any> {
       } catch {
         /* partial or malformed line */
       }
+    }
+  }
+  buf += decoder.decode();
+  let nl: number;
+  while ((nl = buf.indexOf("\n")) >= 0) {
+    const line = buf.slice(0, nl).trim();
+    buf = buf.slice(nl + 1);
+    if (!line) continue;
+    try {
+      yield JSON.parse(line);
+    } catch {
+      /* partial or malformed line */
     }
   }
   const rest = buf.trim();
@@ -641,7 +670,12 @@ function anthropicBody(t: LlmTarget, req: LlmRequest): Record<string, unknown> {
     stream: true,
     system: req.system,
     messages: req.messages.map(({ role, content }) => ({ role, content: toAnthropicContent(content) })),
-    ...(req.tools.length ? { tools: req.tools } : {}),
+    ...(req.tools.length
+      ? {
+          tools: req.tools,
+          ...(req.toolChoice === "none" ? { tool_choice: { type: "none" } } : {}),
+        }
+      : {}),
   };
 }
 
@@ -849,7 +883,10 @@ function responsesBody(t: LlmTarget, req: LlmRequest): Record<string, unknown> {
     max_output_tokens: Math.max(16, req.maxTokens ?? 1200),
     input: toResponsesInput(req.messages),
     ...(req.tools.length
-      ? { tools: req.tools.map((x) => ({ type: "function", name: x.name, description: x.description, parameters: x.input_schema })) }
+      ? {
+          tools: req.tools.map((x) => ({ type: "function", name: x.name, description: x.description, parameters: x.input_schema })),
+          ...(req.toolChoice === "none" ? { tool_choice: "none" } : {}),
+        }
       : {}),
   };
 }
@@ -959,7 +996,10 @@ function geminiBody(req: LlmRequest): Record<string, unknown> {
     systemInstruction: { parts: [{ text: req.system }] },
     contents: toGeminiContents(req.messages),
     ...(req.tools.length
-      ? { tools: [{ functionDeclarations: req.tools.map((x) => ({ name: x.name, description: x.description, parameters: x.input_schema })) }] }
+      ? {
+          tools: [{ functionDeclarations: req.tools.map((x) => ({ name: x.name, description: x.description, parameters: x.input_schema })) }],
+          ...(req.toolChoice === "none" ? { toolConfig: { functionCallingConfig: { mode: "NONE" } } } : {}),
+        }
       : {}),
     generationConfig: { maxOutputTokens: req.maxTokens ?? 1200 },
   };

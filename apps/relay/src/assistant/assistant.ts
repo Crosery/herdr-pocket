@@ -10,7 +10,7 @@
  * (`AssistantConfirm`), typed chats get a pending action that runs only after
  * the person confirms it. Voice calls never wait for a confirmation.
  */
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import {
   ASSISTANT_MEMORY_LIMITS,
   HERDR_COMMANDS,
@@ -102,6 +102,7 @@ import {
   recordGoalCheckpoint,
   type BackgroundGoalSnapshot,
   type GoalModeRequest,
+  type GoalPhase,
 } from "./goalLoop.ts";
 import { MAX_KEEP, clip, clockTime, cnNumber, filterTalk, noEmoji, normName, oneLine, parseWakeWithMemories, splitScript, spokenFor, spokenTime, stripMd, type ParsedWakeMemory, type ParsedWakeWithMemories } from "./speech.ts";
 import { timeZone, utcOffset, zoneLabel, zoneName, zonedDateKey, zonedDateTimeToEpochMs } from "./timezone.ts";
@@ -311,6 +312,19 @@ interface Turn {
   traceId?: string;
   /** Correlated long-horizon goal ID when executing in persistent or background goal mode. */
   goalId?: string;
+  /** Latest user message belonging strictly to this turn (prevents cross-turn contamination with background goals). */
+  userQuery?: string;
+  /** Immutable snapshot of recent conversation items prior to this turn for handoff-resume attribution. */
+  priorHandoffItems?: ReadonlyArray<{ role?: string; text?: string; content?: unknown; steps?: readonly string[] }>;
+}
+
+/** Per-turn memory prompt injection snapshot kept local to `run()` to avoid concurrent foreground/background races. */
+interface TurnMemoryContext {
+  occasion?: string;
+  totalNodes: number;
+  coreCount: number;
+  recalledCount: number;
+  injectedNodes: Array<{ id: string; fact: string; category?: string }>;
 }
 
 const SETTING_CONFIRM = "assistant.confirm";
@@ -462,10 +476,12 @@ const DEEP_EXPLORATION_TEXT_TOOL_ROUNDS = 36;
 export const COMPUTER_USE_RPC_TIMEOUT_MS = 145_000;
 /** Number of recent conversation items inspected when checking for a preceding assistant handoff turn. */
 const RECENT_HANDOFF_LOOKBACK_ITEMS = 6;
-/** Compact output prefix length used in state-aware oscillation signatures. */
-const OSCILLATION_OUT_FINGERPRINT_CHARS = 180;
-/** Stop extending rounds if the model repeats the exact same tool+arguments this many times in a row. */
+/** Hex prefix length of the full-body SHA-256 digest used in state-aware oscillation signatures. */
+const OSCILLATION_HASH_HEX_LEN = 16;
+/** Stop extending rounds if the model repeats the exact same tool+arguments+output this many times in a row. */
 const MAX_CONSECUTIVE_IDENTICAL_TOOL_CALLS = 3;
+/** Background-goal progress/lifecycle messages emitted into the shared thread (skipped during foreground handoff lookup). */
+const BACKGROUND_GOAL_PROGRESS_RE = /^后台任务\s+`goal_/;
 const ASSISTANT_HANDOFF_TEXT_RE =
   /(?:agentHandoff|等待用户接管|等待用户协助|把浏览器交还给我|交还\s*AI|等你接管|你先(?:登|登录|扫|扫码|验证|操作|接管|填)|请(?:先)?(?:在|到|展开|点开)?[^\n。]{0,16}(?:登录|扫码|验证|接管|完成登录|输入密码|输入验证码)|手动完成(?:登录|验证|操作)|移交人工|等待人工|交给你(?:先)?(?:登录|处理|操作|完成)|hand\s*-?\s*off|take\s+over|log\s*in\s+and\s+(?:let\s+me\s+know|tell\s+me)|complete\s+(?:the\s+)?(?:login|verification|captcha))/i;
 const ASSISTANT_HANDOFF_STEP_RE = /(?:等待用户接管|handoff|agentHandoff|人工接管)/i;
@@ -503,6 +519,10 @@ export function hasRecentAssistantBrowserHandoff(
     if (item.role === "user") break;
     if (item.role === "assistant") {
       const text = extractRecentMessageText(item);
+      if (BACKGROUND_GOAL_PROGRESS_RE.test(text.trim())) {
+        idx -= 1;
+        continue;
+      }
       if (ASSISTANT_HANDOFF_TEXT_RE.test(text)) return true;
       if (Array.isArray(item.steps) && item.steps.some((s) => ASSISTANT_HANDOFF_STEP_RE.test(s))) {
         return true;
@@ -1170,17 +1190,16 @@ export class Assistant {
     return [...keptDirect, ...keptLeaps];
   }
 
-  private lastTurnMemoryContext: {
-    occasion?: string;
-    totalNodes: number;
-    coreCount: number;
-    recalledCount: number;
-    injectedNodes: Array<{ id: string; fact: string; category?: string }>;
-  } | null = null;
+  /** Only populated by direct unit-test calls to `userMemoryPromptBlock`; `run()` uses a run-local `memoryContext`. */
+  private lastDirectPromptMemoryContext: TurnMemoryContext | null = null;
 
-  private recordTurnMemoryUtilization(replyText: string, tools: readonly string[]): void {
-    const ctx = this.lastTurnMemoryContext;
-    this.lastTurnMemoryContext = null;
+  private recordTurnMemoryUtilization(
+    replyText: string,
+    tools: readonly string[],
+    explicitCtx?: TurnMemoryContext | null,
+  ): void {
+    const ctx = explicitCtx !== undefined ? explicitCtx : this.lastDirectPromptMemoryContext;
+    if (explicitCtx === undefined) this.lastDirectPromptMemoryContext = null;
     if (!ctx) return;
     const replyLower = replyText.toLowerCase();
     const matchedIds: string[] = [];
@@ -1364,6 +1383,16 @@ export class Assistant {
   }
 
   private userMemoryPromptBlock(currentQuery: string, recordRecall: boolean, occasion?: string): string {
+    const built = this.buildUserMemoryPrompt(currentQuery, recordRecall, occasion);
+    this.lastDirectPromptMemoryContext = built.memoryContext;
+    return built.block;
+  }
+
+  private buildUserMemoryPrompt(
+    currentQuery: string,
+    recordRecall: boolean,
+    occasion?: string,
+  ): { block: string; memoryContext: TurnMemoryContext } {
     const now = this.now();
     const listed = this.memoryMesh.list({ nowMs: now });
     const formatNodeLine = (n: AssistantMemoryNode, suffix?: string): string => {
@@ -1472,7 +1501,7 @@ export class Assistant {
     for (const h of extraRecalled) {
       injectedNodes.push({ id: h.node.id, fact: h.node.fact, category: h.node.category });
     }
-    this.lastTurnMemoryContext = {
+    const memoryContext: TurnMemoryContext = {
       occasion,
       totalNodes: listed.nodes.length,
       coreCount: frozenCore.ids.size,
@@ -1481,7 +1510,11 @@ export class Assistant {
     };
     if (listed.nodes.length === 0) {
       this.coreMemoryPromptCache = undefined;
-      return "\n\n# 关于你我记着的事\n目前还没记下你的个人偏好或日常习惯；聊到合适的空档时，可以像熟悉你的朋友那样自然了解一下，再用 remember_about_user 记下来。";
+      return {
+        block:
+          "\n\n# 关于你我记着的事\n目前还没记下你的个人偏好或日常习惯；聊到合适的空档时，可以像熟悉你的朋友那样自然了解一下，再用 remember_about_user 记下来。",
+        memoryContext,
+      };
     }
 
     const blocks: string[] = ["# 关于你我记着的事"];
@@ -1505,14 +1538,17 @@ export class Assistant {
         )
         .slice(0, PROMPT_CORE_MEMORY_BUDGET);
       if (durableFallback.length === 0) {
-        return "";
+        return { block: "", memoryContext };
+      }
+      for (const n of durableFallback) {
+        injectedNodes.push({ id: n.id, fact: n.fact, category: n.category });
       }
       blocks.push(...durableFallback.map((n) => formatNodeLine(n)));
     }
     blocks.push(
       "使用边界：当前你明确说的话优先于旧记忆和旧推断；旧记忆只说明过去，不拿来强行反驳或硬念清单，聊天里也不要报出记忆 ID 或内部字段。",
     );
-    return `\n\n${blocks.join("\n")}`;
+    return { block: `\n\n${blocks.join("\n")}`, memoryContext };
   }
 
   settings(): AssistantSettings {
@@ -1764,6 +1800,10 @@ export class Assistant {
       const t0 = Date.now();
       const who = req.senderLabel ? `${label}:${req.senderLabel}` : label;
       try {
+        const bgReply = this.tryHandleBackgroundGoalRouting(clean, who, draftId);
+        if (bgReply !== null) {
+          return bgReply;
+        }
         const run = await this.run(this.messagesFromThread(), {
           occasion: "text",
           reportBusy: true,
@@ -1778,7 +1818,7 @@ export class Assistant {
         const said = filterTalk(run.text);
         if (!said) throw new Error("model returned no displayable answer");
         this.put({ id: draftId, ts: this.now(), role: "assistant", text: said, steps: run.steps, via: "text" });
-        this.recordTurnMemoryUtilization(said, run.tools);
+        this.recordTurnMemoryUtilization(said, run.tools, run.memoryContext);
         this.event({
           kind: "assistant.turn",
           msg: `channel(${who}) ${Date.now() - t0}ms: "${clip(oneLine(clean), 120)}" -> "${clip(oneLine(said), 120)}"`,
@@ -1889,39 +1929,8 @@ export class Assistant {
     const t0 = Date.now();
     const who = [...new Set(this.askers.splice(0))].join(",") || "app";
     const asked = [...this.items].reverse().find((i) => i.role === "user")?.text ?? "";
-    if (isBackgroundGoalStopRequest(asked) && this.activeGoals.size > 0) {
-      const stopped = this.stopBackgroundGoal();
-      const summary = stopped.map((g) => `${g.id}（${clip(oneLine(g.objective), 40)}，已跑 ${g.round} 轮）`).join("；");
-      this.put({
-        id: draftId,
-        ts: this.now(),
-        role: "assistant",
-        text: `已立即停止 ${stopped.length} 个后台长程任务：${summary}。`,
-        via: "text",
-      });
-      this.setBusy(false);
-      return;
-    }
-    const bgParsed = parseBackgroundGoalRequest(asked);
-    if (bgParsed.background && bgParsed.goal.active) {
-      const launched = this.launchBackgroundGoal(asked, who, bgParsed.goal);
-      if (launched.ok) {
-        this.put({
-          id: draftId,
-          ts: this.now(),
-          role: "assistant",
-          text: `已在后台启动长程任务 \`${launched.snapshot.id}\`（追踪 ID \`${launched.snapshot.traceId}\`）：${clip(oneLine(bgParsed.goal.objective), 80)}。\n你可以继续和我正常聊天或切去其他窗口，我会在后台持续执行并推送关键进展；如遇登录或验证码会自动暂停叫你。随时说「查看后台任务」或「停止后台任务」即可控制。`,
-          via: "text",
-        });
-      } else {
-        this.put({
-          id: draftId,
-          ts: this.now(),
-          role: "assistant",
-          text: launched.reason,
-          via: "text",
-        });
-      }
+    const bgReply = this.tryHandleBackgroundGoalRouting(asked, who, draftId);
+    if (bgReply !== null) {
       this.setBusy(false);
       return;
     }
@@ -1939,7 +1948,7 @@ export class Assistant {
       const said = filterTalk(run.text);
       if (!said) throw new Error("model returned no displayable answer");
       this.put({ id: draftId, ts: this.now(), role: "assistant", text: said, steps: run.steps, via: "text" });
-      this.recordTurnMemoryUtilization(said, run.tools);
+      this.recordTurnMemoryUtilization(said, run.tools, run.memoryContext);
       this.event({
         kind: "assistant.turn",
         msg: `text from ${who} ${Date.now() - t0}ms: "${clip(oneLine(asked), 120)}" -> "${clip(oneLine(said), 120)}"`,
@@ -1960,6 +1969,42 @@ export class Assistant {
     } finally {
       this.setBusy(false);
     }
+  }
+
+  /**
+   * Shared routing for explicit background-goal stop and detached background-goal launch requests,
+   * applied consistently across app chat (`answer`) and external IM channels (`askFromChannel`).
+   */
+  private tryHandleBackgroundGoalRouting(asked: string, who: string, draftId: string): string | null {
+    if (isBackgroundGoalStopRequest(asked) && this.activeGoals.size > 0) {
+      const stopped = this.stopBackgroundGoal();
+      const summary = stopped.map((g) => `${g.id}（${clip(oneLine(g.objective), 40)}，已跑 ${g.round} 轮）`).join("；");
+      const reply = `已立即停止 ${stopped.length} 个后台长程任务：${summary}。`;
+      this.put({
+        id: draftId,
+        ts: this.now(),
+        role: "assistant",
+        text: reply,
+        via: "text",
+      });
+      return reply;
+    }
+    const bgParsed = parseBackgroundGoalRequest(asked);
+    if (bgParsed.background && bgParsed.goal.active) {
+      const launched = this.launchBackgroundGoal(asked, who, bgParsed.goal);
+      const reply = launched.ok
+        ? `已在后台启动长程任务 \`${launched.snapshot.id}\`（追踪 ID \`${launched.snapshot.traceId}\`）：${clip(oneLine(bgParsed.goal.objective), 80)}。\n你可以继续和我正常聊天或切去其他窗口，我会在后台持续执行并推送关键进展；如遇登录或验证码会自动暂停叫你。随时说「查看后台任务」或「停止后台任务」即可控制。`
+        : launched.reason;
+      this.put({
+        id: draftId,
+        ts: this.now(),
+        role: "assistant",
+        text: reply,
+        via: "text",
+      });
+      return reply;
+    }
+    return null;
   }
 
   /**
@@ -2022,6 +2067,7 @@ export class Assistant {
           },
           drainSteering: () => entry.steering.splice(0),
           onGoalProgress: (prog) => {
+            if (abort.signal.aborted || !this.activeGoals.has(goalId)) return;
             snapshot.round = prog.round;
             snapshot.phase = prog.phase;
             snapshot.lastStep = prog.lastStep;
@@ -2045,26 +2091,52 @@ export class Assistant {
           },
         });
         if (!this.activeGoals.has(goalId) || abort.signal.aborted) return;
-        const said = filterTalk(result.text) || "后台长程任务已完成。";
-        snapshot.phase = "completed";
+        const finalPhase: BackgroundGoalSnapshot["phase"] =
+          result.handoffPending || result.goalPhase === "resting"
+            ? "resting"
+            : result.goalPhase === "blocked"
+              ? "blocked"
+              : "completed";
+        const defaultSummary =
+          finalPhase === "resting"
+            ? "后台长程任务已暂停，等待你协助完成登录或人工验证。"
+            : finalPhase === "blocked"
+              ? "后台长程任务遇到阻塞或达到守护上限，已暂停等待处理。"
+              : "后台长程任务已完成。";
+        const said = filterTalk(result.text) || defaultSummary;
+        snapshot.phase = finalPhase;
         snapshot.endedAt = this.now();
         snapshot.updatedAt = snapshot.endedAt;
         snapshot.summary = clip(oneLine(said), 240);
         this.activeGoals.delete(goalId);
         this.rememberFinishedGoal(snapshot);
+        const statusLabel =
+          finalPhase === "resting"
+            ? "已暂停等待你协助"
+            : finalPhase === "blocked"
+              ? "已阻塞暂停"
+              : "已完成";
         this.put({
           id: newId("a"),
           ts: this.now(),
           role: "assistant",
-          text: `后台任务 \`${goalId}\` 已完成（共 ${result.steps.length} 步，追踪 \`${traceId}\`）：\n${said}`,
+          text: `后台任务 \`${goalId}\` ${statusLabel}（共 ${result.steps.length} 步，追踪 \`${traceId}\`）：\n${said}`,
           steps: result.steps,
           via: "text",
         });
         this.event({
           kind: "goal.lifecycle",
-          level: "info",
-          msg: `background goal completed (${goalId}) in ${Date.now() - t0}ms`,
-          data: { traceId, goalId, phase: "completed", round: snapshot.round, steps: result.steps.length, ms: Date.now() - t0 },
+          level: finalPhase === "completed" ? "info" : "warn",
+          msg: `background goal ${finalPhase} (${goalId}) in ${Date.now() - t0}ms`,
+          data: {
+            traceId,
+            goalId,
+            phase: finalPhase,
+            handoffPending: result.handoffPending,
+            round: snapshot.round,
+            steps: result.steps.length,
+            ms: Date.now() - t0,
+          },
         });
       } catch (err) {
         if (!this.activeGoals.has(goalId) || abort.signal.aborted) return;
@@ -2212,7 +2284,17 @@ export class Assistant {
         handoffPending: boolean;
       }) => void;
     },
-  ): Promise<{ text: string; steps: string[]; tools: string[]; guard: string[]; notes: string[]; capturedMemoryIds: string[] }> {
+  ): Promise<{
+    text: string;
+    steps: string[];
+    tools: string[];
+    guard: string[];
+    notes: string[];
+    capturedMemoryIds: string[];
+    memoryContext: TurnMemoryContext;
+    goalPhase?: GoalPhase;
+    handoffPending: boolean;
+  }> {
     const steps: string[] = [];
     const used: string[] = [];
     /** What the tools gave back, one clipped line each: the facts a call keeps when the model wrote none. */
@@ -2224,20 +2306,39 @@ export class Assistant {
     const goalReq = opts.forceGoal ?? (opts.occasion === "text" ? parseGoalModeRequest(currentUserQuery) : { active: false, objective: "", criteria: [] });
     const goalLedger = goalReq.active ? createGoalLedger(goalReq.objective, goalReq.criteria) : null;
     const goalId = opts.goalId ?? (goalLedger ? `goal_${newId("g")}` : undefined);
+    const trimmedUserQuery = currentUserQuery.trim();
+    let priorEndIdx = this.items.length;
+    if (trimmedUserQuery) {
+      for (let i = this.items.length - 1; i >= 0; i -= 1) {
+        const it = this.items[i]!;
+        const itText = (it.text ?? "").trim();
+        if (it.role === "user" && (itText === trimmedUserQuery || `[语音] ${itText}` === trimmedUserQuery)) {
+          priorEndIdx = i;
+          break;
+        }
+      }
+    }
+    const priorHandoffItems =
+      priorEndIdx > 0
+        ? this.items.slice(Math.max(0, priorEndIdx - RECENT_HANDOFF_LOOKBACK_ITEMS * 3), priorEndIdx)
+        : [];
     const turn: Turn = {
       occasion: opts.occasion,
       facts: newFacts(),
       sourceContext: opts.sourceContext,
       capturedMemoryIds: [],
+      userQuery: currentUserQuery,
+      priorHandoffItems,
       ...(goalId ? { goalId } : {}),
     };
     const goalPromptBlock = goalLedger
       ? `\n\n## 持久目标模式（/goal）\n目标：${goalLedger.objective}\n验收项：${goalLedger.criteria.map((c, i) => `${i + 1}. ${c.description}`).join("；")}\n要求：优先用 browser_act(op="batch") 合并多步操作；看截图估算画面位置点击/拖拽时务必附带 coordSpace="norm1000"（0..1000 比例坐标）避免点出视口外；游戏移动/蓄力可用 press(keys/holdMs) 与 drag(button/steps/durationMs)；遇 canvas/图形按钮用 visual_tags + visual_diff，结束前必须调用 verify 或 visual_diff 核验验收项；若遇真实登录/验证码/人工授权，立刻调用 handoff 进入零消耗等待，不要盲目重复无效动作。`
       : "";
     const recordRecall = opts.occasion === "text" || opts.occasion === "call";
+    const { block: memoryPromptBlock, memoryContext } = this.buildUserMemoryPrompt(currentUserQuery, recordRecall, opts.occasion);
     const system =
       systemPrompt(this.name, opts.occasion, this.backendBoard(), { confirm: !this.direct(turn) }) +
-      this.userMemoryPromptBlock(currentUserQuery, recordRecall, opts.occasion) +
+      memoryPromptBlock +
       pluginPromptHints(plugins) +
       goalPromptBlock;
     const allTools = [...filterBuiltinToolsByPlugins(TOOLS, plugins), ...pluginToolDefs(plugins, webhooks)];
@@ -2285,15 +2386,27 @@ export class Assistant {
         this.event({ kind: "guard", level: "warn", msg: `${opts.occasion}: replaced a claim (${g.fixed.join(",")}) that the tools did not back: "${clip(oneLine(raw), 160)}" -> "${clip(oneLine(g.text), 80)}"` });
       }
       rootSpan.end("ok", undefined, { steps: steps.length, toolsUsed: used.length, guardFixes: g.fixed.length });
-      return { text: g.text, steps, tools: used, guard: g.fixed, notes, capturedMemoryIds: turn.capturedMemoryIds };
+      return {
+        text: g.text,
+        steps,
+        tools: used,
+        guard: g.fixed,
+        notes,
+        capturedMemoryIds: turn.capturedMemoryIds,
+        memoryContext,
+        ...(goalLedger ? { goalPhase: goalLedger.phase } : {}),
+        handoffPending: goalLedger?.handoffPending ?? false,
+      };
     };
     // ACP Agent Harness dual-mode: run primary assistant turn through a local ACP harness
     // with ordered multi-model/harness fallback, seamlessly falling back to Relay Model Mode if needed.
+    // Persistent/background goal runs bypass the ACP shortcut so Stop-Hook, steering, and abort control stay active.
     if (
       this.executionMode === "acp" &&
       this.acpConfig?.harness &&
       (opts.occasion === "text" || opts.occasion === "call") &&
-      !opts.allow
+      !opts.allow &&
+      !goalLedger
     ) {
       const acpOutcome = await this.tryRunViaAcp(system, currentUserQuery, opts);
       if (acpOutcome) {
@@ -2373,12 +2486,23 @@ export class Assistant {
     const oscillationSignatures: string[] = [];
     let stagnated = false;
     for (let round = 0; round < rounds; round++) {
+      if (opts.signal?.aborted) {
+        rootSpan.end("aborted");
+        throw new Error("cancelled");
+      }
       currentRound = round;
       const res = await answer();
       text = textOf(res.content);
       const calls = res.content.filter((b): b is Extract<ContentBlock, { type: "tool_use" }> => b.type === "tool_use");
       if (!calls.length) {
-        if (!nudged && used.length === 0 && (opts.occasion === "text" || opts.occasion === "woken") && tools.length > 0 && promisesLookWithoutTools(text)) {
+        if (
+          round < rounds - 1 &&
+          !nudged &&
+          used.length === 0 &&
+          (opts.occasion === "text" || opts.occasion === "woken") &&
+          tools.length > 0 &&
+          promisesLookWithoutTools(text)
+        ) {
           nudged = true;
           this.event({
             kind: "guard",
@@ -2395,9 +2519,12 @@ export class Assistant {
           );
           continue;
         }
-        if (goalLedger && round < rounds - 1) {
-          const verdict = evaluateStopHookGate(goalLedger, text, { oscillationDetected: stagnated });
-          if (!verdict.allowStop && verdict.feedback) {
+        if (goalLedger) {
+          const verdict = evaluateStopHookGate(goalLedger, text, {
+            oscillationDetected: stagnated,
+            verifiedSatisfied: goalLedger.lastVerifiedSatisfied ?? undefined,
+          });
+          if (!verdict.allowStop && verdict.feedback && round < rounds - 1) {
             this.event({
               kind: "guard",
               level: "info",
@@ -2408,6 +2535,9 @@ export class Assistant {
               { role: "user", content: verdict.feedback },
             );
             continue;
+          }
+          if (!verdict.allowStop && goalLedger.phase === "active") {
+            goalLedger.phase = goalLedger.handoffPending ? "resting" : "blocked";
           }
         }
         return finish(noEmoji(text));
@@ -2443,14 +2573,31 @@ export class Assistant {
         }
         return { call, input, out, step, images, isError, ms: Date.now() - t0 };
       };
-      const parallel = calls.length > 1 && calls.every((c) => READ_ONLY_TOOLS.has(c.name));
+      const isParallelReadOnlyCall = (c: Extract<ContentBlock, { type: "tool_use" }>) => {
+        if (READ_ONLY_TOOLS.has(c.name)) return true;
+        if (c.name === "browser_net") {
+          return (c.input as Record<string, unknown> | undefined)?.action !== "clear";
+        }
+        return false;
+      };
+      const parallel = calls.length > 1 && calls.every(isParallelReadOnlyCall);
       const outcomes = parallel
         ? await Promise.all(calls.map(execCall))
         : await (async () => {
             const seq: Array<Awaited<ReturnType<typeof execCall>>> = [];
-            for (const c of calls) seq.push(await execCall(c));
+            for (const c of calls) {
+              if (opts.signal?.aborted) {
+                rootSpan.end("aborted");
+                throw new Error("cancelled");
+              }
+              seq.push(await execCall(c));
+            }
             return seq;
           })();
+      if (opts.signal?.aborted) {
+        rootSpan.end("aborted");
+        throw new Error("cancelled");
+      }
       const results: ContentBlock[] = [];
       for (const item of outcomes) {
         used.push(item.call.name);
@@ -2479,14 +2626,15 @@ export class Assistant {
         .map((c) => `${c.name}:${JSON.stringify(c.input ?? {})}`)
         .join("|");
       const outFingerprint = outcomes
-        .map((o) => `${o.isError ? "E" : "O"}:${o.out.slice(0, OSCILLATION_OUT_FINGERPRINT_CHARS)}`)
+        .map((o) => `${o.isError ? "E" : "O"}:${createHash("sha256").update(o.out).digest("hex").slice(0, OSCILLATION_HASH_HEX_LEN)}`)
         .join("|");
-      oscillationSignatures.push(`${roundSig}#${outFingerprint}`);
-      const osc = detectToolOscillation(oscillationSignatures);
-      if (roundSig === lastCallSignature) {
+      const stateSig = `${roundSig}#${outFingerprint}`;
+      oscillationSignatures.push(stateSig);
+      const osc = detectToolOscillation(oscillationSignatures, { requireFullCycle: true });
+      if (stateSig === lastCallSignature) {
         identicalCallStreak += 1;
       } else {
-        lastCallSignature = roundSig;
+        lastCallSignature = stateSig;
         identicalCallStreak = 1;
       }
       if (goalLedger) {
@@ -2506,15 +2654,23 @@ export class Assistant {
             : /verified=failed/.test(outText)
               ? false
               : null;
+          const stepOk = !item.isError && !/\bok=false\b/.test(outText);
+          const handoffResolved =
+            item.call.name === "browser_act" &&
+            !handoffBlocked &&
+            stepOk &&
+            (/\bownership=agentWorking\b/.test(outText) || (item.input as { op?: unknown }).op === "resume");
           recordGoalCheckpoint(goalLedger, {
             round,
             tool: item.call.name,
             summary: clip(oneLine(outText), NOTE_CHARS),
-            ok: !item.isError && !/\bok=false\b/.test(outText),
+            ok: stepOk,
             visualEffect,
             handoffBlocked,
             ...(handoffBlocked ? { handoffReason: clip(oneLine(outText), NOTE_CHARS) } : {}),
+            ...(handoffResolved ? { handoffResolved: true } : {}),
             verifiedSatisfied,
+            satisfyNextOnly: goalLedger.criteria.length > 1,
           });
           this.event({
             kind: "goal.checkpoint",
@@ -2553,20 +2709,8 @@ export class Assistant {
           text: `（主人实时补充指令，请立刻按此调整方向：${steered.join("；")}）`,
         });
       }
-      const isReadOnlyCall = (c: Extract<ContentBlock, { type: "tool_use" }>) => {
-        if (READ_ONLY_TOOLS.has(c.name)) return true;
-        if (c.name === "browser_act") {
-          const opName = String((c.input as Record<string, unknown> | undefined)?.op ?? "");
-          return opName === "snapshot" || opName === "visual_tags" || opName === "visual_diff" || opName === "screenshot";
-        }
-        return false;
-      };
       const periodicStagnated =
-        osc.oscillating &&
-        (osc.kind === "identical_streak" ||
-          osc.period >= 3 ||
-          osc.streak >= 4 ||
-          calls.every((c) => !isReadOnlyCall(c)));
+        osc.oscillating && (osc.kind === "identical_streak" || osc.streak >= 4);
       if (
         (identicalCallStreak >= MAX_CONSECUTIVE_IDENTICAL_TOOL_CALLS || periodicStagnated) &&
         calls.some((c) => INTERACTIVE_EXPLORATION_TOOLS.has(c.name))
@@ -2603,8 +2747,15 @@ export class Assistant {
     }
     // Out of rounds: one more answer, from what was found, with no further look. The tools stay
     // declared (the history holds tool calls); a call the model still makes is not run.
-    const results = messages[messages.length - 1]!.content as ContentBlock[];
-    results.push({ type: "text", text: OUT_OF_ROUNDS[opts.occasion] });
+    if (goalLedger && goalLedger.phase === "active") {
+      goalLedger.phase = goalLedger.handoffPending ? "resting" : "blocked";
+    }
+    const lastMsg = messages[messages.length - 1];
+    if (lastMsg && Array.isArray(lastMsg.content)) {
+      lastMsg.content.push({ type: "text", text: OUT_OF_ROUNDS[opts.occasion] });
+    } else {
+      messages.push({ role: "user", content: OUT_OF_ROUNDS[opts.occasion] });
+    }
     currentRound = rounds;
     try {
       const said = noEmoji(textOf((await answer({ toolChoice: "none" })).content));
@@ -3955,23 +4106,11 @@ export class Assistant {
   private isOwnerDelegatedResumeTurn(turn: Turn): boolean {
     const isOwnerLiveTurn = turn.occasion === "text" || turn.occasion === "call";
     if (!isOwnerLiveTurn) return false;
-    let latestOwnerIdx = -1;
-    let latestOwnerTurnText = "";
-    for (let i = this.items.length - 1; i >= 0; i -= 1) {
-      const it = this.items[i]!;
-      if (it.role === "user") {
-        latestOwnerIdx = i;
-        latestOwnerTurnText = it.text ?? "";
-        break;
-      }
-    }
-    if (!latestOwnerTurnText.trim()) return false;
-    if (isOwnerExplicitBrowserDelegation(latestOwnerTurnText)) return true;
-    const priorItems =
-      latestOwnerIdx > 0
-        ? this.items.slice(Math.max(0, latestOwnerIdx - RECENT_HANDOFF_LOOKBACK_ITEMS), latestOwnerIdx)
-        : [];
-    return hasRecentAssistantBrowserHandoff(priorItems) && isOwnerPostHandoffCompletion(latestOwnerTurnText);
+    const queryText = (turn.userQuery ?? "").trim();
+    if (!queryText) return false;
+    if (isOwnerExplicitBrowserDelegation(queryText)) return true;
+    const priorItems = turn.priorHandoffItems ?? [];
+    return hasRecentAssistantBrowserHandoff(priorItems) && isOwnerPostHandoffCompletion(queryText);
   }
 
   private addReminder(r: Reminder): void {

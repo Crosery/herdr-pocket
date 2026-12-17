@@ -833,9 +833,9 @@ async function dialWebRtcOnce(
     fastDc = null;
     bulkDc = null;
   }
-  // Unordered delivery avoids waiting for older images. Each PKC1 fragment
-  // must still arrive: abandoning even one leaves a static viewport incomplete.
-  const portalDc = pc.createDataChannel(WEBRTC_PORTAL_CHANNEL, { ordered: false });
+  // Unordered, zero-retransmit media lane avoids SCTP stalling fresh motion JPEGs behind
+  // packet loss; keyframes & still PNGs ride reliable channels (hp-bulk / hp-rpc).
+  const portalDc = pc.createDataChannel(WEBRTC_PORTAL_CHANNEL, { ordered: false, maxRetransmits: 0 });
   portalDc.binaryType = "arraybuffer";
 
   const gathered: string[] = [];

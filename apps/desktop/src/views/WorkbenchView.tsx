@@ -559,7 +559,21 @@ function openTab(tab: WbTab, opts?: { fromAgentKey?: string }): void {
   wb.set((s) => {
     const same = s.tabs.find((t) => (t.kind === "file" && tab.kind === "file" ? t.agent === tab.agent && t.path === tab.path : false));
     const targetId = same ? same.id : tab.id;
-    const nextTabs = same ? s.tabs : [...s.tabs, tab];
+    const nextTabs = same
+      ? s.tabs.map((t) => {
+          if (t.id !== same.id || t.kind !== "file" || tab.kind !== "file") return t;
+          const next = {
+            ...t,
+            ...(tab.absPath ? { absPath: tab.absPath } : {}),
+            ...(tab.line !== undefined ? { line: tab.line } : {}),
+            ...(tab.endLine !== undefined ? { endLine: tab.endLine } : {}),
+          };
+          if (tab.line !== undefined && tab.endLine === undefined) {
+            delete next.endLine;
+          }
+          return next;
+        })
+      : [...s.tabs, tab];
     const nextReturn = { ...s.returnAgentByTab };
     if (opts?.fromAgentKey) {
       nextReturn[targetId] = opts.fromAgentKey;
@@ -805,6 +819,7 @@ export interface FileTreeLoadController {
   syncTarget: (nextAgent: Agent, showHidden: boolean, showIgnored: boolean) => void;
   load: (path: string, opts?: FileTreeLoadOptions) => Promise<void>;
   toggleDir: (path: string) => void;
+  revealPath: (dirPath: string) => void;
   pruneDeletedDir: (dirPath: string) => void;
   refreshAll: () => void;
 }
@@ -1074,6 +1089,28 @@ export function createFileTreeLoadController(
     }
   };
 
+  const revealPath = (dirPath: string) => {
+    if (disposed) return;
+    const norm = normalizeRelWorkspacePath(dirPath);
+    if (!norm) return;
+    const segs = norm.split("/").filter(Boolean);
+    if (!segs.length) return;
+    const nextOpen = new Set(open);
+    nextOpen.add("");
+    let acc = "";
+    const toLoad: string[] = [];
+    for (const seg of segs) {
+      acc = acc ? `${acc}/${seg}` : seg;
+      nextOpen.add(acc);
+      toLoad.push(acc);
+    }
+    open = nextOpen;
+    emit();
+    for (const p of toLoad) {
+      void load(p, { silent: true });
+    }
+  };
+
   const pruneDeletedDir = (dirPath: string) => {
     const prefix = `${dirPath}/`;
     const nextOpen = new Set<string>();
@@ -1111,8 +1148,39 @@ export function createFileTreeLoadController(
     syncTarget,
     load,
     toggleDir,
+    revealPath,
     pruneDeletedDir,
     refreshAll,
+  };
+}
+
+export interface ReconciledWorkspaceSearchOutcome {
+  fileResult: WorkspaceSearchResultPayload | null;
+  fileError: string | null;
+  contentResult: WorkspaceSearchResultPayload | null;
+  contentError: string | null;
+  bothFailed: boolean;
+}
+
+/**
+ * Reconciles parallel filename & content search outcomes independently so a partial failure
+ * (e.g. `rg` unavailable while filename search succeeds, or vice versa) is NEVER masked as `0` hits.
+ */
+export function reconcileWorkspaceSearchOutcomes(
+  filesSettled: PromiseSettledResult<WorkspaceSearchResultPayload>,
+  contentSettled: PromiseSettledResult<WorkspaceSearchResultPayload>,
+  formatErr: (err: unknown) => string = fileError,
+): ReconciledWorkspaceSearchOutcome {
+  const fileResult = filesSettled.status === "fulfilled" ? filesSettled.value : null;
+  const fileErr = filesSettled.status === "rejected" ? formatErr(filesSettled.reason) : null;
+  const contentResult = contentSettled.status === "fulfilled" ? contentSettled.value : null;
+  const contentErr = contentSettled.status === "rejected" ? formatErr(contentSettled.reason) : null;
+  return {
+    fileResult,
+    fileError: fileErr,
+    contentResult,
+    contentError: contentErr,
+    bothFailed: !fileResult && !contentResult,
   };
 }
 
@@ -1123,8 +1191,14 @@ export function FileTree({
   onDeleted,
 }: {
   agent: Agent;
-  onOpen: (path: string, name: string, absPath?: string) => void;
-  onOpenSplit?: (path: string, name: string, direction: "right" | "down", absPath?: string) => void;
+  onOpen: (path: string, name: string, absPath?: string, opts?: { line?: number; endLine?: number }) => void;
+  onOpenSplit?: (
+    path: string,
+    name: string,
+    direction: "right" | "down",
+    absPath?: string,
+    opts?: { line?: number; endLine?: number },
+  ) => void;
   onDeleted?: (path: string, isDir: boolean) => void;
 }) {
   const toast = useToast();
@@ -1147,10 +1221,12 @@ export function FileTree({
   const [searchQuery, setSearchQuery] = useState("");
   const [searchCaseSensitive, setSearchCaseSensitive] = useState(false);
   const [searchLoading, setSearchLoading] = useState(false);
-  const [searchError, setSearchError] = useState<string | null>(null);
+  const [fileSearchError, setFileSearchError] = useState<string | null>(null);
+  const [contentSearchError, setContentSearchError] = useState<string | null>(null);
   const [fileSearchResult, setFileSearchResult] = useState<WorkspaceSearchResultPayload | null>(null);
   const [contentSearchResult, setContentSearchResult] = useState<WorkspaceSearchResultPayload | null>(null);
   const searchSeqRef = useRef(0);
+  const searchDebounceTimerRef = useRef<number | null>(null);
   const searchInputRef = useRef<HTMLInputElement | null>(null);
 
   const controllerRef = useRef<FileTreeLoadController | null>(null);
@@ -1371,11 +1447,16 @@ export function FileTree({
 
   const runWorkspaceSearchNow = useCallback(
     async (queryText: string, caseSensitive: boolean) => {
+      if (searchDebounceTimerRef.current !== null) {
+        window.clearTimeout(searchDebounceTimerRef.current);
+        searchDebounceTimerRef.current = null;
+      }
       const trimmed = queryText.trim();
       const seq = ++searchSeqRef.current;
       if (!trimmed) {
         setSearchLoading(false);
-        setSearchError(null);
+        setFileSearchError(null);
+        setContentSearchError(null);
         setFileSearchResult(null);
         setContentSearchResult(null);
         return;
@@ -1383,7 +1464,8 @@ export function FileTree({
       const curAgent = agentRef.current;
       const curRoot = rootPath || curAgent.cwd;
       setSearchLoading(true);
-      setSearchError(null);
+      setFileSearchError(null);
+      setContentSearchError(null);
 
       const runSingleMode = async (mode: WorkspaceSearchMode): Promise<WorkspaceSearchResultPayload> => {
         let res: WorkspaceSearchResultPayload | null = null;
@@ -1435,32 +1517,24 @@ export function FileTree({
           runSingleMode("content"),
         ]);
         if (seq !== searchSeqRef.current) return;
-        const nextFiles = filesSettled.status === "fulfilled" ? filesSettled.value : null;
-        const nextContent = contentSettled.status === "fulfilled" ? contentSettled.value : null;
-        if (!nextFiles && !nextContent) {
-          const firstErr =
-            filesSettled.status === "rejected"
-              ? filesSettled.reason
-              : contentSettled.status === "rejected"
-                ? contentSettled.reason
-                : new Error("搜索失败");
-          const msg = fileError(firstErr);
-          logger.warn("files", "files.search.failed", { mode: "all", error: msg });
-          setSearchError(msg);
-          setFileSearchResult(null);
-          setContentSearchResult(null);
-          setSearchLoading(false);
-          return;
+        const outcome = reconcileWorkspaceSearchOutcomes(filesSettled, contentSettled, fileError);
+        if (outcome.fileError) {
+          logger.warn("files", "files.search.failed", { mode: "files", error: outcome.fileError });
         }
-        setFileSearchResult(nextFiles);
-        setContentSearchResult(nextContent);
-        setSearchError(null);
+        if (outcome.contentError) {
+          logger.warn("files", "files.search.failed", { mode: "content", error: outcome.contentError });
+        }
+        setFileSearchResult(outcome.fileResult);
+        setContentSearchResult(outcome.contentResult);
+        setFileSearchError(outcome.fileError);
+        setContentSearchError(outcome.contentError);
         setSearchLoading(false);
       } catch (err) {
         if (seq !== searchSeqRef.current) return;
         const msg = fileError(err);
         logger.warn("files", "files.search.failed", { mode: "all", error: msg });
-        setSearchError(msg);
+        setFileSearchError(msg);
+        setContentSearchError(msg);
         setFileSearchResult(null);
         setContentSearchResult(null);
         setSearchLoading(false);
@@ -1470,30 +1544,46 @@ export function FileTree({
   );
 
   useEffect(() => {
+    if (searchDebounceTimerRef.current !== null) {
+      window.clearTimeout(searchDebounceTimerRef.current);
+      searchDebounceTimerRef.current = null;
+    }
     const trimmed = searchQuery.trim();
     if (!trimmed) {
       searchSeqRef.current += 1;
       setSearchLoading(false);
-      setSearchError(null);
+      setFileSearchError(null);
+      setContentSearchError(null);
       setFileSearchResult(null);
       setContentSearchResult(null);
       return;
     }
-    const timer = window.setTimeout(() => {
+    searchDebounceTimerRef.current = window.setTimeout(() => {
+      searchDebounceTimerRef.current = null;
       void runWorkspaceSearchNow(trimmed, searchCaseSensitive);
     }, FILE_TREE_SEARCH_DEBOUNCE_MS);
-    return () => window.clearTimeout(timer);
+    return () => {
+      if (searchDebounceTimerRef.current !== null) {
+        window.clearTimeout(searchDebounceTimerRef.current);
+        searchDebounceTimerRef.current = null;
+      }
+    };
   }, [runWorkspaceSearchNow, searchCaseSensitive, searchQuery]);
 
   useEffect(() => {
-    // Reset stale search results when switching to another workspace root.
+    // Reset stale search results when switching to another workspace root or cwd.
+    if (searchDebounceTimerRef.current !== null) {
+      window.clearTimeout(searchDebounceTimerRef.current);
+      searchDebounceTimerRef.current = null;
+    }
     searchSeqRef.current += 1;
     setSearchQuery("");
     setFileSearchResult(null);
     setContentSearchResult(null);
-    setSearchError(null);
+    setFileSearchError(null);
+    setContentSearchError(null);
     setSearchLoading(false);
-  }, [agent.key]);
+  }, [agent.cwd, agent.key]);
 
   useEffect(() => {
     if (typeof window === "undefined") return;
@@ -1509,26 +1599,7 @@ export function FileTree({
       if (!detail?.path) return;
       if (detail.agentKey && detail.agentKey !== agentRef.current.key) return;
       setSearchQuery("");
-      const norm = normalizeRelWorkspacePath(detail.path);
-      if (!norm) return;
-      const segs = norm.split("/").filter(Boolean);
-      const ctrl = controllerRef.current;
-      if (!ctrl) return;
-      let acc = "";
-      for (let i = 0; i < segs.length; i += 1) {
-        acc = acc ? `${acc}/${segs[i]}` : segs[i]!;
-        void ctrl.load(acc, { silent: true });
-      }
-      setOpen((prev) => {
-        const next = new Set(prev);
-        next.add("");
-        let p = "";
-        for (const s of segs) {
-          p = p ? `${p}/${s}` : s;
-          next.add(p);
-        }
-        return next;
-      });
+      controllerRef.current?.revealPath(detail.path);
     };
     window.addEventListener(FILE_TREE_SEARCH_EVENT, onSeedSearch);
     window.addEventListener(FILE_TREE_REVEAL_EVENT, onRevealInTree);
@@ -1653,9 +1724,9 @@ export function FileTree({
         <div data-testid="file-tree-search-results" style={{ display: "flex", flexDirection: "column", minWidth: 0 }}>
           {searchLoading ? (
             <div className="tree-note" style={{ paddingLeft: 10 }}>正在全搜文件名与内容…</div>
-          ) : searchError ? (
+          ) : !fileSearchResult && !contentSearchResult && (fileSearchError || contentSearchError) ? (
             <div className="tree-note err" style={{ paddingLeft: 10 }}>
-              <span>{searchError}</span>
+              <span>{fileSearchError || contentSearchError}</span>
               <button
                 type="button"
                 className="link-btn"
@@ -1671,7 +1742,7 @@ export function FileTree({
                 const contentHits = contentSearchResult?.contentHits ?? [];
                 const totalTookMs = Math.max(fileSearchResult?.tookMs ?? 0, contentSearchResult?.tookMs ?? 0);
                 const engineLabel = fileSearchResult?.engine || contentSearchResult?.engine || "search";
-                if (!fileHits.length && !contentHits.length) {
+                if (!fileHits.length && !contentHits.length && !fileSearchError && !contentSearchError) {
                   return (
                     <div className="tree-note" style={{ paddingLeft: 10 }}>
                       没有匹配的文件名或内容（{engineLabel} · {totalTookMs}ms）
@@ -1685,10 +1756,22 @@ export function FileTree({
                       style={{ padding: "4px 10px", display: "flex", justifyContent: "space-between", fontSize: 10.5 }}
                     >
                       <span>
-                        文件 {fileHits.length}{fileSearchResult?.truncated ? "+" : ""} · 内容 {contentHits.length}{contentSearchResult?.truncated ? "+" : ""}
+                        文件 {fileSearchError ? "失败" : `${fileHits.length}${fileSearchResult?.truncated ? "+" : ""}`} · 内容 {contentSearchError ? "失败" : `${contentHits.length}${contentSearchResult?.truncated ? "+" : ""}`}
                       </span>
                       <span>{engineLabel} · {totalTookMs}ms</span>
                     </div>
+                    {fileSearchError ? (
+                      <div className="tree-note err" style={{ paddingLeft: 10 }} data-testid="file-search-partial-error">
+                        <span>文件名搜索失败：{fileSearchError}</span>
+                        <button
+                          type="button"
+                          className="link-btn"
+                          onClick={() => void runWorkspaceSearchNow(searchQuery, searchCaseSensitive)}
+                        >
+                          重试
+                        </button>
+                      </div>
+                    ) : null}
                     {fileHits.length > 0 ? (
                       <>
                         <div
@@ -1758,6 +1841,18 @@ export function FileTree({
                         })}
                       </>
                     ) : null}
+                    {contentSearchError ? (
+                      <div className="tree-note err" style={{ paddingLeft: 10 }} data-testid="content-search-partial-error">
+                        <span>内容搜索失败：{contentSearchError}</span>
+                        <button
+                          type="button"
+                          className="link-btn"
+                          onClick={() => void runWorkspaceSearchNow(searchQuery, searchCaseSensitive)}
+                        >
+                          重试
+                        </button>
+                      </div>
+                    ) : null}
                     {contentHits.length > 0 ? (
                       <>
                         <div
@@ -1790,19 +1885,20 @@ export function FileTree({
                                 minWidth: 0,
                                 borderBottom: "1px solid color-mix(in srgb, var(--divider) 55%, transparent)",
                               }}
-                              onClick={() => {
-                                openFileTab(agent.key, hit.relPath, hit.name, {
-                                  absPath: hit.absPath,
-                                  line: hit.line,
-                                });
+                              onClick={(ev) => {
+                                if (ev.altKey && onOpenSplit) {
+                                  ev.preventDefault();
+                                  onOpenSplit(hit.relPath, hit.name, ev.shiftKey ? "down" : "right", hit.absPath, {
+                                    line: hit.line,
+                                  });
+                                  return;
+                                }
+                                onOpen(hit.relPath, hit.name, hit.absPath, { line: hit.line });
                               }}
                               onKeyDown={(ev) => {
                                 if (ev.key === "Enter" || ev.key === " ") {
                                   ev.preventDefault();
-                                  openFileTab(agent.key, hit.relPath, hit.name, {
-                                    absPath: hit.absPath,
-                                    line: hit.line,
-                                  });
+                                  onOpen(hit.relPath, hit.name, hit.absPath, { line: hit.line });
                                 }
                               }}
                             >
@@ -5738,9 +5834,23 @@ export function WorkbenchView({ agentKey, mobileLayout }: { agentKey: string | n
   const sorted = useMemo(() => [...state.tabs.filter((t) => t.pinned), ...state.tabs.filter((t) => !t.pinned)], [state.tabs]);
   const active = sorted.find((t) => t.id === state.active) ?? null;
 
-  const openFile = (path: string, name: string) => {
+  const openFile = (
+    path: string,
+    name: string,
+    absPath?: string,
+    opts?: { line?: number; endLine?: number },
+  ) => {
     if (!agent) return;
-    openTab({ id: `file-${++tabSeq}`, kind: "file", agent: agent.key, path, title: name });
+    openTab({
+      id: `file-${++tabSeq}`,
+      kind: "file",
+      agent: agent.key,
+      path,
+      title: name,
+      ...(absPath ? { absPath } : {}),
+      ...(opts?.line !== undefined ? { line: opts.line } : {}),
+      ...(opts?.endLine !== undefined ? { endLine: opts.endLine } : {}),
+    });
   };
 
   const onTabMenu = (e: ReactMouseEvent, tab: WbTab) => {

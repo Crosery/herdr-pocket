@@ -58,7 +58,11 @@ jobs:
         run: node scripts/verify/pr.mjs --bugs-only --require-root-tests
       - name: Performance & latency budget gate
         run: node scripts/verify/perf.mjs
+      - name: Assistant long-horizon benchmark
+        run: pnpm benchmark:assistant
       - name: Nightly verification suite
+        env:
+          VERIFY_MUTATION_CMD: "node scripts/verify/mutation-gate.mjs"
         run: node scripts/verify/nightly.mjs
       - name: Desktop and Harmony production builds
         working-directory: apps/desktop

@@ -1794,7 +1794,6 @@ html[data-app-focused="false"] *::after {
   padding: 10px 12px 8px;
   border-radius: 18px;
   background: color-mix(in srgb, var(--surface) 92%, var(--surface-2));
-  backdrop-filter: blur(12px);
   border: 1px solid var(--divider);
   box-shadow: 0 4px 20px rgba(36, 18, 30, 0.06);
   gap: 6px;
@@ -10529,7 +10528,7 @@ html[data-client="h5"] .mobile-shell {
 :root[data-theme="dark"] .ink-scene-badge {
   background: color-mix(in srgb, var(--ink) 92%, var(--surface));
   border-color: color-mix(in srgb, var(--ink) 22%, var(--divider));
-  box-shadow: 0 2px 6px color-mix(in srgb, var(--bg) 48%, transparent);
+  box-shadow: 0 2px 6px color-mix(in srgb, var(--page) 48%, transparent);
 }
 
 @media (hover: hover) {

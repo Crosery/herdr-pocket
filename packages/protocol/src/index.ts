@@ -4652,15 +4652,21 @@ export function rowsChange(prev: readonly string[] | null, next: readonly string
   return { lines: [...next] };
 }
 
+/** Upper bound on terminal row array length in `applyRows` so untrusted frames cannot trigger OOM DoS. */
+export const MAX_TERMINAL_ROWS_LENGTH = 50_000;
+
 /** Applies a `RowsChange` (a `terminal_rows` event) to the lines it was made against. */
 export function applyRows(prev: readonly string[], change: RowsChange): string[] {
-  if (Array.isArray(change.lines)) return change.lines.map(String);
+  if (Array.isArray(change.lines)) {
+    const bounded = change.lines.length > MAX_TERMINAL_ROWS_LENGTH ? change.lines.slice(-MAX_TERMINAL_ROWS_LENGTH) : change.lines;
+    return bounded.map(String);
+  }
   const shift = typeof change.shift === "number" && Number.isFinite(change.shift) && change.shift > 0 ? Math.trunc(change.shift) : 0;
   const out = prev.slice(shift);
   const length =
-    typeof change.length === "number" && Number.isInteger(change.length) && change.length >= 0 && change.length <= 0xffff_ffff
-      ? change.length
-      : out.length;
+    typeof change.length === "number" && Number.isInteger(change.length) && change.length >= 0
+      ? Math.min(change.length, MAX_TERMINAL_ROWS_LENGTH)
+      : Math.min(out.length, MAX_TERMINAL_ROWS_LENGTH);
   while (out.length < length) out.push("");
   out.length = length;
   for (const [i, line] of Array.isArray(change.set) ? change.set : []) {
@@ -5447,6 +5453,14 @@ export function isPrereleaseVersion(version: string | null | undefined): boolean
   return Boolean(parsed && parsed.prerelease.length > 0);
 }
 
+function compareDecimalStrings(x: string, y: string): number {
+  const nx = x.replace(/^0+/, "") || "0";
+  const ny = y.replace(/^0+/, "") || "0";
+  if (nx.length !== ny.length) return nx.length < ny.length ? -1 : 1;
+  if (nx === ny) return 0;
+  return nx < ny ? -1 : 1;
+}
+
 function comparePrereleaseIdentifiers(a: readonly string[], b: readonly string[]): number {
   const len = Math.min(a.length, b.length);
   for (let i = 0; i < len; i += 1) {
@@ -5456,7 +5470,7 @@ function comparePrereleaseIdentifiers(a: readonly string[], b: readonly string[]
     const xNum = DIGITS_ONLY_RE.test(x);
     const yNum = DIGITS_ONLY_RE.test(y);
     if (xNum && yNum) {
-      const diff = Number(x) - Number(y);
+      const diff = compareDecimalStrings(x, y);
       if (diff !== 0) return diff;
       continue;
     }
@@ -5481,15 +5495,15 @@ export function compareVersions(a: string, b: string): number {
     const main = dash < 0 ? s : s.slice(0, dash);
     const preRaw = dash < 0 ? "" : s.slice(dash + 1);
     return {
-      nums: main.split(".").map((x) => Number.parseInt(x, 10) || 0),
+      nums: main.split(".").map((x) => /^\d+/.exec(x.trim())?.[0] ?? "0"),
       pre: preRaw ? preRaw.split(".") : undefined,
     };
   };
   const x = split(a);
   const y = split(b);
   for (let i = 0; i < Math.max(x.nums.length, y.nums.length); i++) {
-    const d = (x.nums[i] ?? 0) - (y.nums[i] ?? 0);
-    if (d) return d;
+    const d = compareDecimalStrings(x.nums[i] ?? "0", y.nums[i] ?? "0");
+    if (d !== 0) return d;
   }
   if (!x.pre && !y.pre) return 0;
   if (!x.pre) return 1;

@@ -1,5 +1,4 @@
 import { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
-import QRCode from "qrcode";
 import {
   Activity,
   ArrowLeft,
@@ -860,7 +859,8 @@ export function AssistantSocialAccountsSpace() {
       return;
     }
     let alive = true;
-    void QRCode.toDataURL(url, { width: 220, margin: 2, errorCorrectionLevel: "M" })
+    void import("qrcode")
+      .then(({ default: QRCode }) => QRCode.toDataURL(url, { width: 220, margin: 2, errorCorrectionLevel: "M" }))
       .then((dataUrl) => {
         if (alive) setQrImageUrl(dataUrl);
       })

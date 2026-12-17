@@ -145,7 +145,7 @@ let activeSearches = 0;
 const searchWaiters: Array<() => void> = [];
 
 async function withSearchSlot<T>(fn: () => Promise<T>): Promise<T> {
-  if (activeSearches >= PALETTE_SEARCH_MAX_CONCURRENT) {
+  while (activeSearches >= PALETTE_SEARCH_MAX_CONCURRENT) {
     await new Promise<void>((resolveWait) => {
       searchWaiters.push(resolveWait);
     });

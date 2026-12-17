@@ -70,6 +70,26 @@ function stripOuterUnmatchedParens(s: string): string {
   return cur;
 }
 
+function normalizeAbsolutePath(abs: string): string {
+  const norm = abs.replace(/\\/g, "/");
+  const isWinDrive = /^[A-Za-z]:\//.test(norm);
+  const drivePrefix = isWinDrive ? norm.slice(0, 2) : "";
+  const isTilde = norm === "~" || norm.startsWith("~/");
+  const body = isWinDrive ? norm.slice(2) : isTilde ? norm.slice(1) : norm;
+  const segs: string[] = [];
+  for (const seg of body.split("/")) {
+    if (!seg || seg === ".") continue;
+    if (seg === "..") {
+      if (segs.length > 0) segs.pop();
+      continue;
+    }
+    segs.push(seg);
+  }
+  if (isWinDrive) return `${drivePrefix}/${segs.join("/")}`;
+  if (isTilde) return segs.length > 0 ? `~/${segs.join("/")}` : "~";
+  return `/${segs.join("/")}`;
+}
+
 function normalizePosixRelativeJoin(baseAbs: string, rel: string): string {
   const normBase = baseAbs.replace(/\\/g, "/");
   const isWinDrive = /^[A-Za-z]:\//.test(normBase);
@@ -232,7 +252,7 @@ export function looksLikeClickableFilePath(rawToken: string): boolean {
     .replace(TRAILING_PUNCT_RE, "");
   token = stripOuterUnmatchedParens(token).trim();
   if (!token || /[\r\n\t]/.test(token) || URL_SCHEME_RE.test(token)) return false;
-  if (/^file:\/\//i.test(token)) return true;
+  if (/^file:\/\//i.test(token)) return parseFileTarget(token) !== null;
 
   const isExplicitPathPrefix =
     token.startsWith("/") ||
@@ -280,11 +300,19 @@ export function parseFileTarget(raw: string, cwd?: string): ParsedFileTarget | n
   clean = stripOuterUnmatchedParens(clean).trim();
   if (!clean || URL_SCHEME_RE.test(clean)) return null;
 
-  const uriNormalized = normalizeFileUriAndPercent(clean);
-  clean = uriNormalized.value;
-
+  // Strip line suffixes, `#anchor`, and `?query` BEFORE percent-decoding so encoded
+  // `%23` (`#`) and `%3F` (`?`) inside actual filenames are preserved intact.
+  const isRawFileUri = /^file:\/\//i.test(clean);
   let { target, line, endLine } = stripLineSuffix(clean);
-  target = stripQueryOrAnchorAfterExt(target);
+  if (isRawFileUri) {
+    const schemeEnd = "file://".length;
+    const hashIdx = target.indexOf("#", schemeEnd);
+    if (hashIdx >= schemeEnd) target = target.slice(0, hashIdx);
+    const queryIdx = target.indexOf("?", schemeEnd);
+    if (queryIdx >= schemeEnd) target = target.slice(0, queryIdx);
+  } else {
+    target = stripQueryOrAnchorAfterExt(target);
+  }
   // Handle case where `#anchor` / `?query` was trailing after `:line` or vice-versa
   if (line === undefined) {
     const secondPass = stripLineSuffix(target);
@@ -292,16 +320,27 @@ export function parseFileTarget(raw: string, cwd?: string): ParsedFileTarget | n
     line = secondPass.line;
     endLine = secondPass.endLine;
   }
-  target = stripTrailingSentenceDot(target).trim();
 
-  const normTarget = target.replace(/\\/g, "/");
-  if (!normTarget) return null;
+  const uriNormalized = normalizeFileUriAndPercent(target);
+  target = stripTrailingSentenceDot(uriNormalized.value).trim();
 
-  const normCwd = cwd?.trim().replace(/\\/g, "/").replace(/\/+$/, "") || "";
+  let normTarget = target.replace(/\\/g, "/");
+  if (!normTarget || (uriNormalized.isFileUri && normTarget === "/")) return null;
+
+  const rawNormCwd = cwd?.trim().replace(/\\/g, "/").replace(/\/+$/, "") || "";
+  const normCwd =
+    rawNormCwd && (rawNormCwd.startsWith("/") || rawNormCwd.startsWith("~/") || /^[A-Za-z]:\//.test(rawNormCwd))
+      ? normalizeAbsolutePath(rawNormCwd).replace(/\/+$/, "")
+      : rawNormCwd;
   let path = normTarget;
   let absPath: string | undefined;
 
   if (normTarget.startsWith("/") || normTarget.startsWith("~/") || /^[A-Za-z]:\//.test(normTarget)) {
+    // Normalize `.` and `..` segments BEFORE comparing against `cwd` so percent-encoded
+    // `%2e%2e` can never masquerade as a relative `../` traversal under `cwd`.
+    normTarget = normalizeAbsolutePath(normTarget);
+    if (uriNormalized.isFileUri && normTarget === "/") return null;
+    path = normTarget;
     absPath = normTarget;
     const isWinCwdMatch =
       normCwd.length >= 2 &&

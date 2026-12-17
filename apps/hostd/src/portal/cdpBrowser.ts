@@ -2532,28 +2532,51 @@ export class CdpSession {
     });
   }
 
-  /** Presses and holds one or more keys simultaneously for `holdMs`, guaranteeing reverse-order release. */
+  /** Presses and holds one or more keys simultaneously for `holdMs`, guaranteeing reverse-order release with modifier bitmask propagation. */
   async holdKeys(chords: string[], holdMs: number): Promise<void> {
     const unique = [...new Set(chords.map((c) => c.trim()).filter(Boolean))].slice(0, 6);
     if (!unique.length) return;
     const boundedMs = Math.max(16, Math.min(15_000, Math.round(holdMs)));
     const pressed: string[] = [];
+    const activeModifiers: string[] = [];
+    const isModifierChord = (c: string): boolean => {
+      if (c.includes("+")) return false;
+      const low = c.toLowerCase();
+      return (
+        low === "shift" ||
+        low === "control" ||
+        low === "ctrl" ||
+        low === "alt" ||
+        low === "option" ||
+        low === "meta" ||
+        low === "cmd" ||
+        low === "command" ||
+        low === "super" ||
+        low === "controlormeta"
+      );
+    };
     try {
       for (const chord of unique) {
-        await this.keyHalf("down", chord);
+        if (isModifierChord(chord)) activeModifiers.push(chord);
+        await this.keyHalf("down", chord, activeModifiers);
         pressed.push(chord);
       }
       await new Promise((r) => setTimeout(r, boundedMs));
     } finally {
       for (let i = pressed.length - 1; i >= 0; i -= 1) {
-        await this.keyHalf("up", pressed[i]!).catch(() => {});
+        const chord = pressed[i]!;
+        if (isModifierChord(chord)) {
+          const idx = activeModifiers.lastIndexOf(chord);
+          if (idx >= 0) activeModifiers.splice(idx, 1);
+        }
+        await this.keyHalf("up", chord, activeModifiers).catch(() => {});
       }
     }
   }
 
   /** Sends only the down or up half of a key chord (for `keyboard.down()` / `keyboard.up()`). */
-  async keyHalf(kind: "down" | "up", chord: string): Promise<void> {
-    const { def, modifiers, commands } = parseCdpKeyChord(chord, []);
+  async keyHalf(kind: "down" | "up", chord: string, extraModifiers: string[] = []): Promise<void> {
+    const { def, modifiers, commands } = parseCdpKeyChord(chord, extraModifiers);
     await this.cdp("Input.dispatchKeyEvent", {
       type: kind === "up" ? "keyUp" : def.text ? "keyDown" : "rawKeyDown",
       key: def.key,

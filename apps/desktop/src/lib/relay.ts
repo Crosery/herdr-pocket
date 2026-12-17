@@ -673,6 +673,8 @@ const REMOTE_DIRECT_BACKLOG = 64;
 // watchdog will spend at most one pool width per tick promoting active streams.
 const REMOTE_CLOSE_RETRY_MS = 3_000;
 const REMOTE_STABLE_CLOSE_RESET_MS = 30_000;
+/** Minimum cooldown between OS `network` wake events that reset remote direct-link backoff. */
+const NETWORK_WAKE_FAIL_RESET_COOLDOWN_MS = 60_000;
 
 class SocketClient {
   private dialPool = new DirectDialPool(REMOTE_DIRECT_CONCURRENCY, REMOTE_DIRECT_BACKLOG);
@@ -716,6 +718,7 @@ class SocketClient {
   private lastSeen = 0;
   private lastPing = 0;
   private lastSoftWakeAt = 0;
+  private lastNetworkFailResetAt = 0;
   private connectStartedAt = 0;
   private attempt = 0;
   private lastTick = Date.now();
@@ -1038,8 +1041,19 @@ class SocketClient {
 
     this.pausedHiddenReplace = false;
     if (settingsStore.get().notifications && !this.notifyWs) this.openNotify();
-    // Only bypass direct-link backoff on real network changes or explicit user actions (never on every window focus).
-    this.tryDirectAll(isNetwork || isUser);
+    // Only bypass direct-link backoff on explicit user actions or rate-limited real network changes
+    // so spurious OS network path notifications cannot defeat exponential P2P backoff.
+    let resetBackoff = isUser;
+    if (isNetwork && !isUser) {
+      const hasBackedOff = [...this.directTry.values()].some((entry) => entry.fails > 0);
+      if (!hasBackedOff) {
+        resetBackoff = true;
+      } else if (now - this.lastNetworkFailResetAt >= NETWORK_WAKE_FAIL_RESET_COOLDOWN_MS) {
+        this.lastNetworkFailResetAt = now;
+        resetBackoff = true;
+      }
+    }
+    this.tryDirectAll(resetBackoff);
     const ws = this.ws;
     if (ws?.readyState === WebSocket.OPEN) {
       // One fresh ping is enough (focus and app wake usually arrive together).
@@ -2043,7 +2057,9 @@ class SocketClient {
           link.close();
           return null;
         }
-        t.fails = 0;
+        if (link.transportKind !== "webrtc") {
+          t.fails = 0;
+        }
         t.next = 0;
         t.lastError = null;
         this.direct.set(to, link);
@@ -2177,10 +2193,29 @@ class SocketClient {
         this.tryLocalDirect();
       }, 300);
     } else {
-      logger.info("link", `direct link closed (${link.to}), using relay`);
-      if (t) {
-        if (link.connectedDurationMs > REMOTE_STABLE_CLOSE_RESET_MS) t.stallEvictions = 0;
-        if (t.next !== Infinity) t.next = Date.now() + REMOTE_CLOSE_RETRY_MS;
+      const durationMs = link.connectedDurationMs;
+      const isShortLivedWebRtc =
+        link.transportKind === "webrtc" &&
+        typeof durationMs === "number" &&
+        durationMs < REMOTE_STABLE_CLOSE_RESET_MS;
+      if (t && isShortLivedWebRtc) {
+        t.fails += 1;
+        t.lastFailAt = Date.now();
+        const backoffMs = remoteDirectRetryBackoffMs(t.fails);
+        logger.warn(
+          "link",
+          `direct webrtc link closed after ${durationMs}ms (${link.to}), backing off ${Math.round(backoffMs / 1000)}s (fails=${t.fails})`,
+        );
+        if (t.next !== Infinity) t.next = Date.now() + backoffMs;
+      } else {
+        logger.info("link", `direct link closed (${link.to}), using relay`);
+        if (t) {
+          if (typeof durationMs === "number" && durationMs >= REMOTE_STABLE_CLOSE_RESET_MS) {
+            t.fails = 0;
+            t.stallEvictions = 0;
+          }
+          if (t.next !== Infinity) t.next = Date.now() + REMOTE_CLOSE_RETRY_MS;
+        }
       }
     }
     for (const s of this.subs.values()) {

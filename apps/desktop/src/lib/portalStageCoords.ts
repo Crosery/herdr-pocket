@@ -152,8 +152,10 @@ export function stagePointToGuestPoint(
   m: StageFrameMetrics,
 ): { x: number; y: number; inside: boolean } {
   const frame = computePortalFrameRect(m);
-  const cw = safePositive(m.contentWidth, 1);
-  const ch = safePositive(m.contentHeight, 1);
+  const sw = safePositive(m.stageWidth, 1);
+  const sh = safePositive(m.stageHeight, 1);
+  const cw = safePositive(m.contentWidth, sw);
+  const ch = safePositive(m.contentHeight, sh);
   const rawX = Number.isFinite(stageX) ? (stageX - frame.left) / Math.max(1e-9, frame.scaleX) : Number.NaN;
   const rawY = Number.isFinite(stageY) ? (stageY - frame.top) / Math.max(1e-9, frame.scaleY) : Number.NaN;
   const inside = Number.isFinite(rawX) && Number.isFinite(rawY) && rawX >= 0 && rawX <= cw && rawY >= 0 && rawY <= ch;

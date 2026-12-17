@@ -10,9 +10,9 @@ import { MobileAgentsTab } from "./MobileAgentsTab";
 import { MobileAgentDetail } from "./MobileAgentDetail";
 import { MobileDevicesTab } from "./MobileDevicesTab";
 import { MobileSettingsTab } from "./MobileSettingsTab";
+import { AssistantView } from "../views/AssistantView";
 import "../styles/mobile-v3.css";
 
-const AssistantView = lazy(() => import("../views/AssistantView").then((m) => ({ default: m.AssistantView })));
 const WorkbenchView = lazy(() => import("../views/WorkbenchView").then((m) => ({ default: m.WorkbenchView })));
 
 export type MobileTabId = "assistant" | "agents" | "devices" | "workbench" | "settings";
@@ -138,9 +138,8 @@ export function MobileAppShell({
             </button>
           </div>
         ) : null}
+        {tab === "assistant" ? <AssistantView onOpenAgent={(k) => openAgent(k, "chat")} /> : null}
         <Suspense fallback={<MobileFallback />}>
-          {tab === "assistant" ? <AssistantView onOpenAgent={(k) => openAgent(k, "chat")} /> : null}
-
           {tab === "agents" ? (
             selectedAgentKey ? (
               selectedAgent ? (

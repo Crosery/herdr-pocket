@@ -63,9 +63,16 @@ export interface PortalManagerDeps {
 }
 
 const MAX_PORTAL_ITEMS = 40;
-// The non-LAN desktop path batches ACKs in pairs. One pair keeps it moving without
-// filling the network queue with stale JPEGs. Only ACK-capable browser watchers participate.
+// Legacy non-binary watchers batch ACKs in pairs (`BROWSER_FRAME_WINDOW = 2`).
+// Binary / high-FPS streams use an adaptive sliding window sized to BDP (`ceil(fps * rttMs / 1000) + 2`,
+// bounded to `4..12`, default `6`) so remote streaming sustains 30–60fps without stop-and-wait starvation.
 const BROWSER_FRAME_WINDOW = 2;
+const BROWSER_ADAPTIVE_WINDOW_DEFAULT = 6;
+const BROWSER_ADAPTIVE_WINDOW_MIN = 4;
+const BROWSER_ADAPTIVE_WINDOW_MAX = 12;
+const WINDOW_MAX_INFLIGHT_HIGH_FPS = 6;
+const WINDOW_MAX_INFLIGHT_DEFAULT = 4;
+const WINDOW_CREDIT_WAIT_MS = 4;
 const PORTAL_RTT_HISTORY = 32;
 // Observe eight pairs before resizing. With at least one in three frames superseded,
 // the requested rate already exceeds delivery by 50%, so react after half a sample.
@@ -213,6 +220,7 @@ interface PortalWatcher {
   quality: number;
   showCursor: boolean;
   binaryFrames?: boolean;
+  adaptiveWindow?: boolean;
   lastNativeSeq?: string;
   lastHash?: string;
   lastSentAt?: number;
@@ -228,6 +236,17 @@ interface PortalWatcher {
   fastStreak: number;
   lastAbrChangeAt: number;
   initialCaptureTimer?: NodeJS.Timeout;
+}
+
+function browserFrameWindow(w: PortalWatcher): number {
+  if (!w.binaryFrames && !w.adaptiveWindow) {
+    return BROWSER_FRAME_WINDOW;
+  }
+  if (w.rttEwmaMs <= 0) return BROWSER_ADAPTIVE_WINDOW_DEFAULT;
+  return Math.max(
+    BROWSER_ADAPTIVE_WINDOW_MIN,
+    Math.min(BROWSER_ADAPTIVE_WINDOW_MAX, Math.ceil((w.fps * w.rttEwmaMs) / 1000) + 2),
+  );
 }
 
 function resetMotionSample(w: PortalWatcher): void {
@@ -700,6 +719,19 @@ export class PortalManager {
 
         const existing = this.items.get(portalId);
         if (!existing) {
+          // Do not pop open a blank PiP when an initial desktop session probe (`initialize` / `agent_desktop status`)
+          // runs with no active display, window, targetApp, consent prompt, or handoff yet.
+          const isBlankStatusProbe =
+            snap.platform !== "android" &&
+            !nextWindowId &&
+            !snap.displayId &&
+            !snap.targetApp &&
+            !snap.androidSerial &&
+            !snap.consentPending &&
+            !snap.handoffReason &&
+            snap.ownership === "agentWorking" &&
+            (!snap.statusText || snap.statusText === "检查虚拟桌面" || snap.statusText === "虚拟桌面未启动");
+          if (isBlankStatusProbe) return;
           const controlEpoch = this.getControlEpoch(portalId);
           const geometryEpoch = this.getGeometryEpoch(portalId);
           const item: PortalItem = {
@@ -1603,6 +1635,20 @@ export class PortalManager {
           return { frame: cachedCu, item };
         }
         // Window-scoped desktop OpenCU without a bound windowId must NEVER escalate to full-screen "screen:0".
+        // On macOS `background` sessions where OpenCU omits `_meta["opencu/window"]`, resolve the matching
+        // `targetApp` window from `osCapture.listWindows()` so live streaming starts immediately.
+        if (!item.windowId && item.computerUse.platform === "macos" && item.computerUse.mode === "background" && item.computerUse.targetApp) {
+          const matchedId = await this.resolveOpenCuBackgroundWindowId(item.computerUse.targetApp);
+          if (isStale?.() || this.items.get(portalId) !== item) {
+            return { frame: null, item };
+          }
+          if (matchedId && !item.windowId) {
+            item.windowId = matchedId;
+            item.computerUse = { ...item.computerUse, windowId: matchedId };
+            item.updatedAt = Date.now();
+            this.emitEvent("updated", item);
+          }
+        }
         if (!item.windowId) {
           if (cachedCu && cachedCu.geometryEpoch === curGeomEpoch) {
             this.syncItemStreamError(item, undefined);
@@ -1667,9 +1713,30 @@ export class PortalManager {
     return { frame: null, item };
   }
 
+  private async resolveOpenCuBackgroundWindowId(targetApp: string): Promise<string | undefined> {
+    const clean = targetApp.trim().toLowerCase();
+    if (!clean) return undefined;
+    const aliases = APP_ALIASES[clean] ?? [clean];
+    const wins = await this.capture.listWindows().catch(() => []);
+    let best: { id: string; exact: boolean; area: number } | null = null;
+    for (const w of wins) {
+      if (w.isScreen || !w.id) continue;
+      const appLower = (w.appName ?? "").trim().toLowerCase();
+      if (!appLower) continue;
+      const exact = aliases.some((a) => appLower === a);
+      const fuzzy = exact || aliases.some((a) => appLower.includes(a) || a.includes(appLower));
+      if (!fuzzy) continue;
+      const area = Math.max(1, (w.bounds?.width ?? 1) * (w.bounds?.height ?? 1));
+      if (!best || (exact && !best.exact) || (exact === best.exact && area > best.area)) {
+        best = { id: w.id, exact, area };
+      }
+    }
+    return best?.id;
+  }
+
   private flushBrowserFrame(w: PortalWatcher): void {
     const cast = w.browser;
-    if (!cast?.pending || w.sentAtBySeq.size >= BROWSER_FRAME_WINDOW) return;
+    if (!cast?.pending || w.sentAtBySeq.size >= browserFrameWindow(w)) return;
     const frame = cast.pending;
     cast.pending = undefined;
     if (cast.probe) clearTimeout(cast.probe);
@@ -1685,16 +1752,18 @@ export class PortalManager {
     // Cached replay, explicit capture and a running screencast may race.
     if (w.lastSentSeq > 0 && frame.seq <= w.lastSentSeq) return;
     const cast = w.browser;
-    if (cast && w.hasAck && w.sentAtBySeq.size >= BROWSER_FRAME_WINDOW) {
+    const frameWindow = browserFrameWindow(w);
+    if (cast && w.hasAck && w.sentAtBySeq.size >= frameWindow) {
       if (cast.pending && frame.seq <= cast.pending.seq) return;
       if (cast.pending?.mime === "image/jpeg" && frame.mime === "image/jpeg") cast.replaced++;
       cast.pending = frame;
       if (!cast.probe) {
         cast.probe = setTimeout(() => {
           if (w.browser !== cast) return;
+          const curWindow = browserFrameWindow(w);
           // More than one pair may predate the first proof that this viewer ACKs.
           for (const seq of w.sentAtBySeq.keys()) {
-            if (w.sentAtBySeq.size < BROWSER_FRAME_WINDOW) break;
+            if (w.sentAtBySeq.size < curWindow) break;
             w.sentAtBySeq.delete(seq);
           }
           this.flushBrowserFrame(w);
@@ -1746,11 +1815,11 @@ export class PortalManager {
         return;
       }
       // Per-watcher outstanding credit window (immune to global windowSeq advancement from other portals/viewers).
-      const maxInflight = w.fps >= 30 ? 4 : 3;
+      const maxInflight = w.fps >= 30 ? WINDOW_MAX_INFLIGHT_HIGH_FPS : WINDOW_MAX_INFLIGHT_DEFAULT;
       if (w.hasAck && w.sentAtBySeq.size >= maxInflight) {
         const stalledFor = Date.now() - (w.lastSentAt ?? 0);
         if (stalledFor < 180) {
-          w.timer = setTimeout(pump, 8);
+          w.timer = setTimeout(pump, WINDOW_CREDIT_WAIT_MS);
           w.timer.unref?.();
           return;
         }
@@ -2134,7 +2203,16 @@ export class PortalManager {
 
   subscribe(
     streamId: string,
-    params: { portalId?: string; agent?: string; fps?: number; maxWidth?: number; quality?: number; showCursor?: boolean; binaryFrames?: boolean },
+    params: {
+      portalId?: string;
+      agent?: string;
+      fps?: number;
+      maxWidth?: number;
+      quality?: number;
+      showCursor?: boolean;
+      binaryFrames?: boolean;
+      adaptiveWindow?: boolean;
+    },
     send: (ev: PortalStreamEvent) => void,
     viewerId?: string,
   ): () => void {
@@ -2152,6 +2230,7 @@ export class PortalManager {
       quality,
       showCursor,
       ...(params.binaryFrames ? { binaryFrames: true } : {}),
+      ...(params.adaptiveWindow ? { adaptiveWindow: true } : {}),
       lastSentSeq: 0,
       lastAckedSeq: 0,
       sentAtBySeq: new Map(),

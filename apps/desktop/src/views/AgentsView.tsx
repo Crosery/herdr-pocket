@@ -1,4 +1,5 @@
 import { canInterruptFocused } from "../lib/interactionScope";
+import { isSplitMotionActive } from "../shell/splitMotion";
 import { acknowledgeAgentAttention } from "../lib/attentionCenter";
 import { subscribeSecondTick } from "../lib/energyClock";
 import { resolveChatCtrlCDomContext, shouldForwardChatCtrlC } from "../lib/chatCtrlC";
@@ -842,6 +843,56 @@ function didAcceptOutgoingSend(
   return Boolean(nextLastId && nextOutgoing !== prevOutgoing && nextLastId !== prevLastId);
 }
 
+const AGENT_COMMANDS_CACHE_TTL_MS = 30_000;
+const AGENT_COMMANDS_CACHE_MAX_ENTRIES = 64;
+
+interface AgentCommandsCacheEntry {
+  agyVersion?: string;
+  commands: SlashCommandItem[];
+  fetchedAt: number;
+}
+
+const agentCommandsCache = new Map<string, AgentCommandsCacheEntry>();
+const agentCommandsInFlight = new Map<string, Promise<AgentCommandsCacheEntry>>();
+
+function fetchAgentCommandsCached(
+  deviceId: string,
+  harness: string,
+  cwd: string | undefined,
+  agentKey: string,
+): Promise<AgentCommandsCacheEntry> {
+  const cacheKey = `${deviceId}|${harness}|${cwd ?? ""}`;
+  const now = Date.now();
+  const cached = agentCommandsCache.get(cacheKey);
+  if (cached && now - cached.fetchedAt < AGENT_COMMANDS_CACHE_TTL_MS) {
+    return Promise.resolve(cached);
+  }
+  const existing = agentCommandsInFlight.get(cacheKey);
+  if (existing) return existing;
+
+  const pending = rpcCall(deviceId, "agent.commands", { agent: agentKey })
+    .then((res) => {
+      const entry: AgentCommandsCacheEntry = {
+        agyVersion: res?.agyVersion,
+        commands: Array.isArray(res?.commands) ? res.commands : [],
+        fetchedAt: Date.now(),
+      };
+      agentCommandsCache.set(cacheKey, entry);
+      if (agentCommandsCache.size > AGENT_COMMANDS_CACHE_MAX_ENTRIES) {
+        const oldestKey = agentCommandsCache.keys().next().value;
+        if (oldestKey !== undefined) agentCommandsCache.delete(oldestKey);
+      }
+      return entry;
+    })
+    .finally(() => {
+      if (agentCommandsInFlight.get(cacheKey) === pending) {
+        agentCommandsInFlight.delete(cacheKey);
+      }
+    });
+  agentCommandsInFlight.set(cacheKey, pending);
+  return pending;
+}
+
 export const AgentDetailPanel = memo(function AgentDetailPanel({
   agent,
   initialTab = "chat",
@@ -853,6 +904,7 @@ export const AgentDetailPanel = memo(function AgentDetailPanel({
   mobile = false,
   embedded = false,
   portalHost = true,
+  splitPaneCount = 1,
   focused = true,
   visible = true,
 }: {
@@ -868,6 +920,8 @@ export const AgentDetailPanel = memo(function AgentDetailPanel({
   embedded?: boolean;
   /** Whether this pane instance should mount the floating per-terminal portal window. */
   portalHost?: boolean;
+  /** Number of panes in the hosting split tab (skips hidden terminal prewarm when > 1). */
+  splitPaneCount?: number;
   /** Whether this pane holds focus within a split tab. */
   focused?: boolean;
   /** Whether the hosting tab/slot is currently visible on screen. */
@@ -934,13 +988,21 @@ export const AgentDetailPanel = memo(function AgentDetailPanel({
       return;
     }
     const isLocalDesktopHost = native.available() && Boolean(localHostId && agent.deviceId === localHostId);
-    if (!termVisited && visible && hostOnline && isLocalDesktopHost && (agent.source === "hc" || agent.source === "herdr") && !isLinuxWebKitUserAgent()) {
+    if (
+      !termVisited &&
+      splitPaneCount <= 1 &&
+      visible &&
+      hostOnline &&
+      isLocalDesktopHost &&
+      (agent.source === "hc" || agent.source === "herdr") &&
+      !isLinuxWebKitUserAgent()
+    ) {
       // Fast idle pre-warm for local desktop terminals makes Chat <-> Terminal switches instantaneous without mount flicker,
-      // while avoiding hidden xterm canvas bloat and terminal.read/resize RPC storms on remote or web Chat sessions.
+      // while avoiding hidden xterm canvas bloat and terminal.read/resize RPC storms on remote, web, or multi-pane split Chat sessions.
       const timer = window.setTimeout(() => setTermVisited(true), 32);
       return () => window.clearTimeout(timer);
     }
-  }, [activeMode, agent.deviceId, agent.source, hostOnline, localHostId, termVisited, visible]);
+  }, [activeMode, agent.deviceId, agent.source, hostOnline, localHostId, splitPaneCount, termVisited, visible]);
 
   // Symmetric fast pre-warm for Terminal -> ChatUI: while viewing a non-shell agent in Terminal mode,
   // warm `sessionEventsCache` in the background so switching to ChatUI renders cached history on Frame 0 (<1ms).
@@ -2440,11 +2502,11 @@ export const AgentDetailPanel = memo(function AgentDetailPanel({
       return;
     }
     let alive = true;
-    void rpcCall(agent.deviceId, "agent.commands", { agent: agent.key })
+    void fetchAgentCommandsCached(agent.deviceId, agent.harness, agent.cwd, agent.key)
       .then((res) => {
         if (alive) {
-          setAgyVersion(res?.agyVersion);
-          setDiscoveredSlash(Array.isArray(res?.commands) ? res.commands : []);
+          setAgyVersion(res.agyVersion);
+          setDiscoveredSlash(res.commands);
         }
       })
       .catch(() => {
@@ -2494,23 +2556,46 @@ export const AgentDetailPanel = memo(function AgentDetailPanel({
 
   // Preserve the existing terminal prompt polling cadence while the menu is open.
   const CHOICE_POLL_MS = 900;
+  const refreshChoicesTimersRef = useRef<Set<number>>(new Set());
+  const clearRefreshChoicesTimers = useCallback(() => {
+    for (const id of refreshChoicesTimersRef.current) {
+      window.clearTimeout(id);
+    }
+    refreshChoicesTimersRef.current.clear();
+  }, []);
+
+  useEffect(() => {
+    clearRefreshChoicesTimers();
+    return clearRefreshChoicesTimers;
+  }, [agent.key, clearRefreshChoicesTimers]);
+
   const refreshChoicesSoon = useCallback(() => {
-    window.setTimeout(() => setChoiceRefreshNonce((n) => n + 1), 160);
-    window.setTimeout(() => setChoiceRefreshNonce((n) => n + 1), 420);
-    window.setTimeout(() => setChoiceRefreshNonce((n) => n + 1), 860);
+    const reqKey = activeAgentKeyRef.current;
+    for (const delay of [160, 420, 860]) {
+      const id = window.setTimeout(() => {
+        refreshChoicesTimersRef.current.delete(id);
+        if (!mountedRef.current || activeAgentKeyRef.current !== reqKey) return;
+        setChoiceRefreshNonce((n) => n + 1);
+      }, delay);
+      refreshChoicesTimersRef.current.add(id);
+    }
   }, []);
 
   const refreshChoicesNow = useCallback(
     async (settleMs = 150) => {
+      const reqKey = agent.key;
       if (settleMs > 0) {
         await new Promise((r) => window.setTimeout(r, settleMs));
       }
+      if (!mountedRef.current || activeAgentKeyRef.current !== reqKey) return;
       try {
-        const res = await rpcCall(agent.deviceId, "terminal.read", { agent: agent.key, lines: 50 });
+        const res = await rpcCall(agent.deviceId, "terminal.read", { agent: reqKey, lines: 50 });
+        if (!mountedRef.current || activeAgentKeyRef.current !== reqKey) return;
         setChoiceLines((res.ansi || res.text || "").split("\n"));
       } catch {
         // fallback to scheduled poll
       }
+      if (!mountedRef.current || activeAgentKeyRef.current !== reqKey) return;
       refreshChoicesSoon();
     },
     [agent.deviceId, agent.key, refreshChoicesSoon],
@@ -3642,6 +3727,7 @@ export const AgentDetailPanel = memo(function AgentDetailPanel({
       }
     };
     const ro = new ResizeObserver(() => {
+      if (typeof isSplitMotionActive === "function" && isSplitMotionActive()) return;
       // Pin streams before paint. In history, even reading the anchor here can
       // remeasure lazy rows during observer delivery. Use the shared frame below.
       if (stickRef.current || !initialPositionedRef.current) syncPinnedBottomNow();
@@ -4362,6 +4448,7 @@ export const AgentDetailPanel = memo(function AgentDetailPanel({
     }
     const candidate = detectAutoResumeCandidate(displayedEvents, autoResumeHandledErrorIdRef.current);
     if (!candidate) {
+      cancelPendingAutoResume();
       if (agent.status === "done" || agent.status === "idle") {
         autoResumeStreakRef.current = 0;
       }
@@ -4482,54 +4569,57 @@ export const AgentDetailPanel = memo(function AgentDetailPanel({
     );
   }, [agent.deviceId, agent.key, agent.localId, agent.source, toast]);
 
+  const onAgentActionRef = useRef<(ev: Event) => void>(() => {});
+  onAgentActionRef.current = (ev: Event) => {
+    const detail = (ev as CustomEvent<{
+      agentKey?: string;
+      action?: string;
+      toggle?: boolean;
+      anchorEl?: HTMLElement | null;
+      anchorRect?: UsageAnchorRect;
+    }>).detail;
+    if (!detail || detail.agentKey !== agent.key || !visibleRef.current) return;
+    if (embedded && !focused) return;
+    switch (detail.action) {
+      case "focusComposer":
+        if (activeMode !== "chat") selectMode("chat");
+        requestAnimationFrame(() => composer.textareaRef.current?.focus({ preventScroll: true }));
+        break;
+      case "openModelPicker":
+        if (activeMode !== "chat") selectMode("chat");
+        setModelMenuOmpTab(normalizeSwitchHarness(agent.harness) === "omp" ? "roles" : "session");
+        setModelMenuMode("model");
+        break;
+      case "openThinkingPicker":
+        if (activeMode !== "chat") selectMode("chat");
+        setModelMenuMode(effectiveThinkingLevels.length > 0 ? "thinking" : "model");
+        break;
+      case "openUsageCard":
+        if (detail.toggle && usageOpenRef.current) {
+          closeUsageView();
+        } else {
+          openUsageView({
+            anchorEl: detail.anchorEl ?? null,
+            anchorRect: detail.anchorRect ?? null,
+          });
+        }
+        break;
+      case "interruptAgent":
+        if (hostOnline && !agent.isShell && canInterruptFocused(agent.status, !embedded || focused, !visibleRef.current)) interruptTurn();
+        break;
+      case "openPortalLauncher":
+        setActivePortalId(null);
+        setPortalOrigin("launcher");
+        break;
+    }
+  };
+
   useEffect(() => {
     if (!visible) return;
-    const onAgentAction = (ev: Event) => {
-      const detail = (ev as CustomEvent<{
-        agentKey?: string;
-        action?: string;
-        toggle?: boolean;
-        anchorEl?: HTMLElement | null;
-        anchorRect?: UsageAnchorRect;
-      }>).detail;
-      if (!detail || detail.agentKey !== agent.key || !visibleRef.current) return;
-      if (embedded && !focused) return;
-      switch (detail.action) {
-        case "focusComposer":
-          if (activeMode !== "chat") selectMode("chat");
-          requestAnimationFrame(() => composer.textareaRef.current?.focus({ preventScroll: true }));
-          break;
-        case "openModelPicker":
-          if (activeMode !== "chat") selectMode("chat");
-          setModelMenuOmpTab(normalizeSwitchHarness(agent.harness) === "omp" ? "roles" : "session");
-          setModelMenuMode("model");
-          break;
-        case "openThinkingPicker":
-          if (activeMode !== "chat") selectMode("chat");
-          setModelMenuMode(effectiveThinkingLevels.length > 0 ? "thinking" : "model");
-          break;
-        case "openUsageCard":
-          if (detail.toggle && usageOpenRef.current) {
-            closeUsageView();
-          } else {
-            openUsageView({
-              anchorEl: detail.anchorEl ?? null,
-              anchorRect: detail.anchorRect ?? null,
-            });
-          }
-          break;
-        case "interruptAgent":
-          if (hostOnline && !agent.isShell && canInterruptFocused(agent.status, !embedded || focused, !visibleRef.current)) interruptTurn();
-          break;
-        case "openPortalLauncher":
-          setActivePortalId(null);
-          setPortalOrigin("launcher");
-          break;
-      }
-    };
+    const onAgentAction = (ev: Event) => onAgentActionRef.current(ev);
     window.addEventListener("pocket:agent-action", onAgentAction);
     return () => window.removeEventListener("pocket:agent-action", onAgentAction);
-  });
+  }, [visible]);
 
   const sendKeys = async (keys: string[]) => {
     try {
@@ -4640,7 +4730,10 @@ export const AgentDetailPanel = memo(function AgentDetailPanel({
     };
     measure();
     if (typeof ResizeObserver === "undefined") return;
-    const ro = new ResizeObserver(measure);
+    const ro = new ResizeObserver(() => {
+      if (isSplitMotionActive()) return;
+      measure();
+    });
     ro.observe(wrap);
     ro.observe(slot);
     return () => ro.disconnect();
@@ -4678,7 +4771,10 @@ export const AgentDetailPanel = memo(function AgentDetailPanel({
     };
     sync();
     if (typeof ResizeObserver === "undefined") return;
-    const ro = new ResizeObserver(sync);
+    const ro = new ResizeObserver(() => {
+      if (isSplitMotionActive()) return;
+      sync();
+    });
     ro.observe(ta);
     return () => ro.disconnect();
   }, [activeMode, composer.textareaRef, hasAttMirror, showAttBackdrop, slashChipLayout.indentPx, slashChipLayout.stacked, visible]);

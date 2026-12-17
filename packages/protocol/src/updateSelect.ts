@@ -12,7 +12,7 @@ export function pickLowestLatency(
   recommendedOrder: readonly string[],
   tieSlackMs = 15,
 ): string | undefined {
-  const ok = probes.filter((p) => p.ok && Number.isFinite(p.ms));
+  const ok = probes.filter((p) => p.ok && Number.isFinite(p.ms) && p.ms >= 0);
   if (!ok.length) return undefined;
   const best = Math.min(...ok.map((p) => p.ms));
   const slack = Math.max(0, Number.isFinite(tieSlackMs) ? tieSlackMs : 0);

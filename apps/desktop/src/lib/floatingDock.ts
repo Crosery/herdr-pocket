@@ -259,12 +259,14 @@ export function sharedDockOffset(state: Pick<FloatingDockState, "layersByAgent" 
   if (state.tuckedByAgent[key]) return 0;
   const portalCount = state.layersByAgent[key]?.portalCount;
   if (!portalCount) return 0;
+  let maxOffset = 0;
   for (const [owner, layer] of Object.entries(state.layersByAgent)) {
     if (layer.aiBrowserCount > 0 && !state.tuckedByAgent[owner]) {
-      return computeSecondaryOverlayOffsetPx({ ...layer, portalCount });
+      const offset = computeSecondaryOverlayOffsetPx({ ...layer, portalCount });
+      if (offset > maxOffset) maxOffset = offset;
     }
   }
-  return 0;
+  return maxOffset;
 }
 
 /**

@@ -242,10 +242,10 @@ function prettyBody(body: BrowserNetworkBodyResult): string {
 const SITE_SCHEMES_STORAGE_KEY = "herdr-pocket:browser-site-schemes:v1";
 const AIB_LOCAL_STREAM_MAX_WIDTH = 3840;
 const AIB_LOCAL_STREAM_QUALITY = 88;
-const AIB_DIRECT_STREAM_FPS = 24;
+const AIB_DIRECT_STREAM_FPS = 60;
 const AIB_DIRECT_STREAM_MAX_WIDTH = 2560;
 const AIB_DIRECT_STREAM_QUALITY = 82;
-const AIB_RELAY_STREAM_FPS = 10;
+const AIB_RELAY_STREAM_FPS = 30;
 const AIB_RELAY_STREAM_MAX_WIDTH = 1280;
 const AIB_RELAY_STREAM_QUALITY = 62;
 
@@ -956,7 +956,7 @@ export function AiBrowserTabPane({
   // Subscribe live CDP frames — skipped when local native CEF 158 SHM surface is presenting directly,
   // or when the tab / window is hidden (prevents nonstop background CPU burn when viewing Chat tabs).
   // Local loopback follows the display's full uncapped native refresh rate (60/75/120/144/165/240Hz+ @ 4K);
-  // remote P2P uses 24fps; remote relay caps at 10fps.
+  // remote P2P streams up to 60fps; remote relay caps at 30fps.
   useEffect(() => {
     if (cefTab) return;
     if (active === false || docHidden) return;

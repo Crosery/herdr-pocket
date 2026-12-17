@@ -102,11 +102,16 @@ mod mac {
         Some(hostd_state_dir()?.join("bin").join("hp-mac-portal-v3"))
     }
 
+    /// Minimum idle grace (seconds) before force-reaping an active portal worker while the main
+    /// window is visible, preventing telemetry pressure sweeps from killing in-use workers at 0..1s.
+    const FORCE_REAP_VISIBLE_ACTIVE_GRACE_SECS: u64 = 10;
+
     pub(super) fn is_allowed_subcommand(cmd: &str) -> bool {
         matches!(
             cmd,
             "check"
                 | "list"
+                | "display-bounds"
                 | "capture"
                 | "click"
                 | "scroll"
@@ -209,11 +214,14 @@ mod mac {
                 continue;
             };
             let should_reap = slot.worker.as_ref().is_some_and(|w| {
-                crate::energy::should_reap_portal_worker(
-                    now.saturating_duration_since(w.last_used),
-                    force,
-                    window_visible,
-                )
+                let idle_for = now.saturating_duration_since(w.last_used);
+                if force
+                    && window_visible
+                    && idle_for < Duration::from_secs(FORCE_REAP_VISIBLE_ACTIVE_GRACE_SECS)
+                {
+                    return false;
+                }
+                crate::energy::should_reap_portal_worker(idle_for, force, window_visible)
             });
             if should_reap {
                 if let Some(old) = slot.worker.take() {
@@ -476,6 +484,9 @@ mod mac {
     pub(super) fn is_valid_window_target(target: &str) -> bool {
         if let Some(idx) = target.strip_prefix("screen:") {
             return !idx.is_empty() && idx.bytes().all(|b| b.is_ascii_digit());
+        }
+        if let Some(did) = target.strip_prefix("display:") {
+            return !did.is_empty() && did.bytes().all(|b| b.is_ascii_digit());
         }
         !target.is_empty() && target.bytes().all(|b| b.is_ascii_digit())
     }

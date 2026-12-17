@@ -1295,7 +1295,9 @@ final class PortalEngine: @unchecked Sendable {
 
   @available(macOS 14.0, *)
   private func shareableContent(forceRefresh: Bool = false) throws -> SCShareableContent {
-    if !forceRefresh, let c = cachedShareable, Date().timeIntervalSince(c.at) < 4.0,
+    if forceRefresh {
+      cachedShareable = nil
+    } else if let c = cachedShareable, Date().timeIntervalSince(c.at) < 4.0,
        let sc = c.content as? SCShareableContent {
       return sc
     }
@@ -1363,13 +1365,15 @@ final class PortalEngine: @unchecked Sendable {
 
     var resolved = resolveFilterAndBounds(target: target, content: content)
     if resolved == nil {
+      cachedShareable = nil
       if let refreshed = try? shareableContent(forceRefresh: true) {
         content = refreshed
         resolved = resolveFilterAndBounds(target: target, content: refreshed)
       }
     }
     guard let (filter, bounds, scaleFactor) = resolved else {
-      return (1, Data(), "capture_empty\\n")
+      cachedShareable = nil
+      return (1, Data(), target.hasPrefix("display:") ? "display_not_found\\n" : "capture_empty\\n")
     }
 
     let srcW = max(1.0, Double(bounds.width))
@@ -1397,6 +1401,15 @@ final class PortalEngine: @unchecked Sendable {
         }
         return (0, jpeg, cursorMetaString(w: outImg.width, h: outImg.height, bounds: bounds))
       } catch {
+        if target.hasPrefix("display:") {
+          cachedShareable = nil
+          if let refreshed = try? shareableContent(forceRefresh: true),
+             let (retryFilter, retryBounds, _) = resolveFilterAndBounds(target: target, content: refreshed),
+             let retryImg = try? runSync({ try await SCScreenshotManager.captureImage(contentFilter: retryFilter, configuration: cfg) }),
+             let retryJpeg = encodeJpeg(retryImg, quality: quality) {
+            return (0, retryJpeg, cursorMetaString(w: retryImg.width, h: retryImg.height, bounds: retryBounds))
+          }
+        }
         return (1, Data(), "capture_err:\\(error)\\n")
       }
     }
@@ -1694,7 +1707,10 @@ final class PortalEngine: @unchecked Sendable {
         }
       }
       let b = CGDisplayBounds(did)
-      guard known || (b.width > 0 && b.height > 0) else { return (1, Data(), "display_not_found") }
+      guard known || (b.width > 0 && b.height > 0) else {
+        cachedShareable = nil
+        return (1, Data(), "display_not_found")
+      }
       let obj: [String: Any] = [
         "id": "display:\\(did)",
         "displayId": Int(did),

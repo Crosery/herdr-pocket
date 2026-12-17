@@ -1596,6 +1596,10 @@ export function isLocalBinaryCaptureSupported(): boolean {
   return localBinaryCaptureSupported;
 }
 
+/** Coalesce window for cumulative portal frame ACKs so high-FPS streams get sub-frame flow-control feedback. */
+const PORTAL_ACK_COALESCE_LOCAL_MS = 10;
+const PORTAL_ACK_COALESCE_REMOTE_MS = 10;
+
 export function subscribePortalFrames(
   hostId: string,
   portalId: string,
@@ -1760,7 +1764,10 @@ export function subscribePortalFrames(
           if (consecutiveAckTimeouts || pendingLanAck || pendingAckSeq - lastAckedSeq >= 2) {
             flushAck();
           } else {
-            ackTimer = setTimeout(flushAck, isLocalLoopbackHost ? 20 : 28);
+            ackTimer = setTimeout(
+              flushAck,
+              isLocalLoopbackHost ? PORTAL_ACK_COALESCE_LOCAL_MS : PORTAL_ACK_COALESCE_REMOTE_MS,
+            );
           }
         });
     };
@@ -1815,7 +1822,12 @@ export function subscribePortalFrames(
             } else if (pendingLanAck || pendingAckSeq - lastAckedSeq >= 2) {
               flushAck();
             } else if (ackTimer === null && !ackInFlight) {
-              ackTimer = setTimeout(flushAck, isLocalLoopbackHost || ev.transport === "local" ? 20 : 28);
+              ackTimer = setTimeout(
+                flushAck,
+                isLocalLoopbackHost || ev.transport === "local"
+                  ? PORTAL_ACK_COALESCE_LOCAL_MS
+                  : PORTAL_ACK_COALESCE_REMOTE_MS,
+              );
             }
           }
         }

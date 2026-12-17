@@ -1,4 +1,4 @@
-import { Suspense, lazy, useCallback, useEffect, useMemo, useRef, useState, type ComponentType } from "react";
+import { memo, useCallback, useEffect, useMemo, useRef, useState, type ComponentType } from "react";
 import { AlertCircle, AppWindow, Bot, Fingerprint, Laptop, MessageSquare, Moon, QrCode, Server, Settings, Sun } from "lucide-react";
 import { parsePairLink, type IdentityHintResponse, type PairResponse } from "@herdr-pocket/protocol";
 import { PocketBadge, PocketButton, PocketErrorBoundary, PocketInput, PocketModal, ToastProvider, useToast } from "./components/PocketUI";
@@ -17,8 +17,6 @@ import {
 } from "./components/TutorialSandboxStage";
 import { UpdatePrompt } from "./components/UpdatePrompt";
 import { VoiceHud } from "./components/VoiceInput";
-import { AgentsView } from "./views/AgentsView";
-import { DevicesView } from "./views/DevicesView";
 import { OnboardingView, type OnboardStep } from "./views/OnboardingView";
 import type { SettingsSection } from "./views/SettingsView";
 import { assistantStore } from "./lib/assistant";
@@ -85,11 +83,6 @@ import { dispatchPaneFind, extractSingleLineSelection, isAnyPaneFindOpen } from 
 import { terminalOwnsCtrlK } from "./lib/termKeys";
 import { attachHudToVoiceCall, dismissVoiceMessage, hangupVoiceCall, setVoiceMuted, startVoiceCall, voiceCallStore } from "./lib/voiceCall";
 
-// Heavy views load on first visit, not at startup.
-const AssistantView = lazy(() => import("./views/AssistantView").then((m) => ({ default: m.AssistantView })));
-const SettingsView = lazy(() => import("./views/SettingsView").then((m) => ({ default: m.SettingsView })));
-const WorkbenchView = lazy(() => import("./views/WorkbenchView").then((m) => ({ default: m.WorkbenchView })));
-
 type TabId = "assistant" | "agents" | "devices" | "workbench" | "settings";
 type Boot = "loading" | "auto" | "ready";
 
@@ -102,13 +95,130 @@ interface CmdItem {
   run: () => void;
 }
 
-function ViewFallback() {
+/**
+ * Isolated mobile-only command palette modal so desktop `PocketAppShell` never subscribes to
+ * `liveStore.agents` or `assistantStore` and stays immune to background agent snapshot churn.
+ */
+const MobileCommandPaletteModal = memo(function MobileCommandPaletteModal({
+  onClose,
+  onSelectTab,
+  onOpenAgent,
+  onPairPhone,
+  onConnectRelay,
+}: {
+  onClose: () => void;
+  onSelectTab: (tab: TabId) => void;
+  onOpenAgent: (key: string) => void;
+  onPairPhone: () => void;
+  onConnectRelay: () => void;
+}) {
+  const agentsMap = liveStore.use((s) => s.agents);
+  const unread = assistantStore.use((s) => s.unread);
+  const pendingActions = assistantStore.use((s) => s.items.filter((i) => i.action?.state === "pending").length);
+  const [cmdQuery, setCmdQuery] = useState("");
+  const [cmdIndex, setCmdIndex] = useState(0);
+
+  useEffect(() => {
+    document.getElementById(`cmdk-${cmdIndex}`)?.scrollIntoView({ block: "nearest" });
+  }, [cmdIndex]);
+
+  const agents = useMemo(() => allAgents(agentsMap).filter((a) => !a.isShell), [agentsMap]);
+  const blockedCount = useMemo(() => agents.filter((a) => a.status === "blocked").length, [agents]);
+  const cmdMatches = useMemo(() => {
+    const kq = cmdQuery.trim().toLowerCase();
+    return agents.filter((a) => !kq || spacedTitle(a).toLowerCase().includes(kq) || a.harness.toLowerCase().includes(kq)).slice(0, 8);
+  }, [agents, cmdQuery]);
+
+  const navItems: NavItem<Exclude<TabId, "settings">>[] = [
+    { id: "assistant", label: "助理", icon: MessageSquare, badge: unread + pendingActions || undefined },
+    { id: "agents", label: "Agents", icon: Bot, badge: blockedCount || undefined },
+    { id: "devices", label: "设备", icon: Laptop },
+    { id: "workbench", label: "工作台", icon: AppWindow },
+  ];
+
+  const toggleDark = () => {
+    const isDark = document.documentElement.getAttribute("data-theme") === "dark";
+    updateSettings({ theme: isDark ? "light" : "dark" });
+  };
+
+  const kq = cmdQuery.trim().toLowerCase();
+  const isDarkNow = document.documentElement.getAttribute("data-theme") === "dark";
+  const cmdItems = ([
+    ...[...navItems, { id: "settings" as const, label: "设置", icon: Settings }].map<CmdItem>((n) => ({
+      id: `page-${n.id}`,
+      group: "页面",
+      label: n.label,
+      icon: n.icon,
+      run: () => {
+        onSelectTab(n.id);
+        onClose();
+      },
+    })),
+    { id: "act-pair", group: "操作", label: "扫码连接手机", icon: QrCode, run: () => { onClose(); onPairPhone(); } },
+    { id: "act-relay", group: "操作", label: "连接中转服务器", icon: Server, run: () => { onClose(); onConnectRelay(); } },
+    { id: "act-theme", group: "操作", label: isDarkNow ? "切换到浅色" : "切换到暗色", icon: isDarkNow ? Sun : Moon, run: () => { toggleDark(); onClose(); } },
+  ] as CmdItem[]).filter((it) => !kq || it.label.toLowerCase().includes(kq));
+  for (const a of cmdMatches) {
+    cmdItems.push({ id: `agent-${a.key}`, group: "Agent", label: spacedTitle(a), hint: a.harness, icon: Bot, run: () => { onOpenAgent(a.key); onClose(); } });
+  }
+  const cmdActive = Math.min(cmdIndex, Math.max(0, cmdItems.length - 1));
+
   return (
-    <div className="view-fallback">
-      <XiaoyangOrb mood="working" size={64} />
-    </div>
+    <PocketModal open onOpenChange={(open) => { if (!open) onClose(); }} title="快速跳转" width={480}>
+      <div className="stack cmdk">
+        <PocketInput
+          autoFocus
+          role="combobox"
+          aria-expanded
+          aria-controls="cmdk-list"
+          aria-activedescendant={cmdItems[cmdActive] ? `cmdk-${cmdActive}` : undefined}
+          placeholder="搜索 Agent，或跳到某个页面…"
+          value={cmdQuery}
+          onChange={(e) => {
+            setCmdQuery(e.target.value);
+            setCmdIndex(0);
+          }}
+          onKeyDown={(e) => {
+            if (e.nativeEvent.isComposing) return;
+            if (e.key === "ArrowDown" || e.key === "ArrowUp") {
+              e.preventDefault();
+              if (!cmdItems.length) return;
+              const step = e.key === "ArrowDown" ? 1 : -1;
+              setCmdIndex((cmdActive + step + cmdItems.length) % cmdItems.length);
+            } else if (e.key === "Enter") {
+              e.preventDefault();
+              cmdItems[cmdActive]?.run();
+            }
+          }}
+        />
+        <div id="cmdk-list" role="listbox" aria-label="跳转目标" className="cmdk-list">
+          {cmdItems.length === 0 ? <div className="faint cmdk-empty">没有找到匹配的页面或 Agent</div> : null}
+          {cmdItems.map((item, i) => {
+            const Icon = item.icon;
+            return (
+              <div key={item.id} className="cmdk-block">
+                {i === 0 || cmdItems[i - 1]!.group !== item.group ? <div className="cmdk-group">{item.group}</div> : null}
+                <button
+                  id={`cmdk-${i}`}
+                  role="option"
+                  aria-selected={i === cmdActive}
+                  tabIndex={-1}
+                  className={`cmdk-item${i === cmdActive ? " active" : ""}`}
+                  onMouseMove={() => i !== cmdActive && setCmdIndex(i)}
+                  onClick={item.run}
+                >
+                  {Icon ? <Icon size={15} /> : null}
+                  <span className="grow truncate">{item.label}</span>
+                  {item.hint ? <span className="faint truncate cmdk-hint">{item.hint}</span> : null}
+                </button>
+              </div>
+            );
+          })}
+        </div>
+      </div>
+    </PocketModal>
   );
-}
+});
 
 function PocketAppShell() {
   const toast = useToast();
@@ -122,9 +232,6 @@ function PocketAppShell() {
   const tutorialServerSynced = liveStore.use((s) => s.tutorialServerSynced);
   const tutorialReplayOpen = tutorialReplayStore.use((s) => s.open);
   const link = liveStore.use((s) => s.link);
-  const agentsMap = liveStore.use((s) => s.agents);
-  const unread = assistantStore.use((s) => s.unread);
-  const pendingActions = assistantStore.use((s) => s.items.filter((i) => i.action?.state === "pending").length);
   const callMessage = voiceCallStore.use((s) => s.message);
 
   useEnergyAttributes();
@@ -140,12 +247,10 @@ function PocketAppShell() {
     }
     return "agents";
   });
-  const [settingsSection, setSettingsSection] = useState<SettingsSection>("general");
+  const [settingsSection] = useState<SettingsSection>("general");
   const [selectedAgent, setSelectedAgent] = useState<string | null>(null);
   const [workbenchAgent, setWorkbenchAgent] = useState<string | null>(null);
   const [cmdOpen, setCmdOpen] = useState(false);
-  const [cmdQuery, setCmdQuery] = useState("");
-  const [cmdIndex, setCmdIndex] = useState(0);
   const [pairOpen, setPairOpen] = useState(false);
   const [relayOpen, setRelayOpen] = useState(false);
   const [guide, setGuide] = useState<{ step: OnboardStep; error: string | null } | null>(null);
@@ -700,25 +805,18 @@ function PocketAppShell() {
     };
   }, []);
 
-  useEffect(() => {
-    if (cmdOpen) setCmdIndex(0);
-  }, [cmdOpen]);
-
-  useEffect(() => {
-    if (cmdOpen) document.getElementById(`cmdk-${cmdIndex}`)?.scrollIntoView({ block: "nearest" });
-  }, [cmdOpen, cmdIndex]);
-
-  const agents = useMemo(() => allAgents(agentsMap).filter((a) => !a.isShell), [agentsMap]);
-  const blockedCount = useMemo(() => agents.filter((a) => a.status === "blocked").length, [agents]);
-  const cmdMatches = useMemo(() => {
-    const kq = cmdQuery.trim().toLowerCase();
-    return agents.filter((a) => !kq || spacedTitle(a).toLowerCase().includes(kq) || a.harness.toLowerCase().includes(kq)).slice(0, 8);
-  }, [agents, cmdQuery]);
-
   const openAgent = useCallback((key: string) => {
     setSelectedAgent(key);
     setTab("agents");
   }, []);
+
+  const handleToggleSidebar = useCallback(() => {
+    updateSettings({ sidebarCollapsed: !settingsStore.get().sidebarCollapsed });
+  }, []);
+  const handlePairPhone = useCallback(() => setPairOpen(true), []);
+  const handleConnectRelay = useCallback(() => setRelayOpen(true), []);
+  const handleReopenGuide = useCallback(() => setGuide({ step: "welcome", error: null }), []);
+  const handleCloseCmd = useCallback(() => setCmdOpen(false), []);
 
   const openDemoQuestion = () => {
     const key = demoQuestion(isMockServer(settingsStore.get().server), allAgents(liveStore.get().agents));
@@ -807,82 +905,6 @@ function PocketAppShell() {
       </button>
     ) : null;
 
-  const navItems: NavItem<Exclude<TabId, "settings">>[] = [
-    { id: "assistant", label: "助理", icon: MessageSquare, badge: unread + pendingActions || undefined },
-    { id: "agents", label: "Agents", icon: Bot, badge: blockedCount || undefined },
-    { id: "devices", label: "设备", icon: Laptop },
-    { id: "workbench", label: "工作台", icon: AppWindow },
-  ];
-
-  const activeContent = (
-    <>
-      {banner}
-      <Suspense fallback={<ViewFallback />}>
-        {tab === "assistant" ? <AssistantView onOpenAgent={openAgent} /> : null}
-        {tab === "agents" ? (
-          <AgentsView
-            mobileLayout={mobileLayout}
-            selectedKey={selectedAgent}
-            onSelectAgent={setSelectedAgent}
-            onOpenWorkbench={(key) => {
-              setWorkbenchAgent(key);
-              setTab("workbench");
-            }}
-          />
-        ) : null}
-        {tab === "devices" ? (
-          <DevicesView
-            onPairPhone={() => setPairOpen(true)}
-            onShowHostAgents={(id) => {
-              updateSettings({ hostFilter: id });
-              setTab("agents");
-            }}
-          />
-        ) : null}
-        {tab === "workbench" ? <WorkbenchView agentKey={workbenchAgent} mobileLayout={mobileLayout} /> : null}
-        {tab === "settings" ? (
-          <SettingsView
-            section={settingsSection}
-            onSection={setSettingsSection}
-            mobileLayout={mobileLayout}
-            onPairPhone={() => setPairOpen(true)}
-            onConnectRelay={() => setRelayOpen(true)}
-            onReopenGuide={() => setGuide({ step: "welcome", error: null })}
-          />
-        ) : null}
-      </Suspense>
-    </>
-  );
-
-  const toggleDark = () => {
-    const isDark = document.documentElement.getAttribute("data-theme") === "dark";
-    updateSettings({ theme: isDark ? "light" : "dark" });
-  };
-
-  // The palette is one list (pages, actions, agents) driven by the arrow keys and Enter.
-  const closeCmd = () => setCmdOpen(false);
-  const kq = cmdQuery.trim().toLowerCase();
-  const isDarkNow = document.documentElement.getAttribute("data-theme") === "dark";
-  const cmdItems = ([
-    ...[...navItems, { id: "settings" as const, label: "设置", icon: Settings }].map<CmdItem>((n) => ({
-      id: `page-${n.id}`,
-      group: "页面",
-      label: n.label,
-      icon: n.icon,
-      run: () => {
-        setTab(n.id);
-        closeCmd();
-      },
-    })),
-    { id: "act-pair", group: "操作", label: "扫码连接手机", icon: QrCode, run: () => { closeCmd(); setPairOpen(true); } },
-    { id: "act-relay", group: "操作", label: "连接中转服务器", icon: Server, run: () => { closeCmd(); setRelayOpen(true); } },
-    { id: "act-theme", group: "操作", label: isDarkNow ? "切换到浅色" : "切换到暗色", icon: isDarkNow ? Sun : Moon, run: () => { toggleDark(); closeCmd(); } },
-  ] as CmdItem[]).filter((it) => !kq || it.label.toLowerCase().includes(kq));
-  for (const a of cmdMatches) {
-    cmdItems.push({ id: `agent-${a.key}`, group: "Agent", label: spacedTitle(a), hint: a.harness, icon: Bot, run: () => { openAgent(a.key); closeCmd(); } });
-  }
-  const cmdActive = Math.min(cmdIndex, Math.max(0, cmdItems.length - 1));
-
   const overlays = (
     <>
       <PairPhoneModal
@@ -905,59 +927,15 @@ function PocketAppShell() {
           />
         ) : null}
       </PocketModal>
-      <PocketModal open={cmdOpen} onOpenChange={setCmdOpen} title="快速跳转" width={480}>
-        <div className="stack cmdk">
-          <PocketInput
-            autoFocus
-            role="combobox"
-            aria-expanded
-            aria-controls="cmdk-list"
-            aria-activedescendant={cmdItems[cmdActive] ? `cmdk-${cmdActive}` : undefined}
-            placeholder="搜索 Agent，或跳到某个页面…"
-            value={cmdQuery}
-            onChange={(e) => {
-              setCmdQuery(e.target.value);
-              setCmdIndex(0);
-            }}
-            onKeyDown={(e) => {
-              if (e.nativeEvent.isComposing) return;
-              if (e.key === "ArrowDown" || e.key === "ArrowUp") {
-                e.preventDefault();
-                if (!cmdItems.length) return;
-                const step = e.key === "ArrowDown" ? 1 : -1;
-                setCmdIndex((cmdActive + step + cmdItems.length) % cmdItems.length);
-              } else if (e.key === "Enter") {
-                e.preventDefault();
-                cmdItems[cmdActive]?.run();
-              }
-            }}
-          />
-          <div id="cmdk-list" role="listbox" aria-label="跳转目标" className="cmdk-list">
-            {cmdItems.length === 0 ? <div className="faint cmdk-empty">没有找到匹配的页面或 Agent</div> : null}
-            {cmdItems.map((item, i) => {
-              const Icon = item.icon;
-              return (
-                <div key={item.id} className="cmdk-block">
-                  {i === 0 || cmdItems[i - 1]!.group !== item.group ? <div className="cmdk-group">{item.group}</div> : null}
-                  <button
-                    id={`cmdk-${i}`}
-                    role="option"
-                    aria-selected={i === cmdActive}
-                    tabIndex={-1}
-                    className={`cmdk-item${i === cmdActive ? " active" : ""}`}
-                    onMouseMove={() => i !== cmdActive && setCmdIndex(i)}
-                    onClick={item.run}
-                  >
-                    {Icon ? <Icon size={15} /> : null}
-                    <span className="grow truncate">{item.label}</span>
-                    {item.hint ? <span className="faint truncate cmdk-hint">{item.hint}</span> : null}
-                  </button>
-                </div>
-              );
-            })}
-          </div>
-        </div>
-      </PocketModal>
+      {mobileLayout && cmdOpen ? (
+        <MobileCommandPaletteModal
+          onClose={handleCloseCmd}
+          onSelectTab={setTab}
+          onOpenAgent={openAgent}
+          onPairPhone={handlePairPhone}
+          onConnectRelay={handleConnectRelay}
+        />
+      ) : null}
       {guide ? (
         <OnboardingView
           onDemo={openDemoQuestion}
@@ -1150,6 +1128,7 @@ function PocketAppShell() {
 
   const fontSize = `${Math.round(14 * textScale)}px`;
 
+  // Mobile tab rendering (`tab === "assistant" ? <AssistantView ... /> : null`) is delegated to MobileAppShell.
   if (mobileLayout) {
     return (
       <MobileAppShell
@@ -1162,8 +1141,8 @@ function PocketAppShell() {
           setWorkbenchAgent(key);
           setTab("workbench");
         }}
-        onPairPhone={() => setPairOpen(true)}
-        onConnectRelay={() => setRelayOpen(true)}
+        onPairPhone={handlePairPhone}
+        onConnectRelay={handleConnectRelay}
         banner={banner}
         overlays={overlays}
         fontSize={fontSize}
@@ -1176,10 +1155,10 @@ function PocketAppShell() {
       <DesktopShell
         collapsed={rail}
         canToggleSidebar={tier !== "rail"}
-        onToggleSidebar={() => updateSettings({ sidebarCollapsed: !collapsedPref })}
-        onPairPhone={() => setPairOpen(true)}
-        onConnectRelay={() => setRelayOpen(true)}
-        onReopenGuide={() => setGuide({ step: "welcome", error: null })}
+        onToggleSidebar={handleToggleSidebar}
+        onPairPhone={handlePairPhone}
+        onConnectRelay={handleConnectRelay}
+        onReopenGuide={handleReopenGuide}
       />
       {overlays}
       {!server && !firstGuideClosed && !guide ? (

@@ -1,6 +1,14 @@
-/** Keep the remote bandwidth budget, use one 60 Hz frame per tick for local previews. */
-export function previewFps(hostId?: string, localHostId?: string | null): number {
-  return hostId && hostId === localHostId ? 60 : 15;
+export const LOCAL_PREVIEW_FPS = 60;
+export const REMOTE_PREVIEW_DEFAULT_FPS = 15;
+export const REMOTE_PREVIEW_DIRECT_FPS = 30;
+
+/**
+ * Keeps the default 15 Hz remote bandwidth budget (preserving protected preview cadence invariants),
+ * uses 30 Hz when an explicit direct P2P remote link is requested, and 60 Hz for local previews.
+ */
+export function previewFps(hostId?: string, localHostId?: string | null, isDirect = false): number {
+  if (hostId && hostId === localHostId) return LOCAL_PREVIEW_FPS;
+  return isDirect ? REMOTE_PREVIEW_DIRECT_FPS : REMOTE_PREVIEW_DEFAULT_FPS;
 }
 
 /** Finish the current decode even under sustained load. Only one newer frame waits. */

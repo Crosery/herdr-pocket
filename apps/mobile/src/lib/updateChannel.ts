@@ -159,7 +159,7 @@ export function selectAndroidReleaseFromGithubList(
       : null;
     const version = verMatch?.[1] || tagVersion;
     if (!version) continue;
-    const isPre = Boolean(json.prerelease) || isPrereleaseVersion(version);
+    const isPre = Boolean(json.prerelease) || isPrereleaseVersion(version) || isPrereleaseVersion(tagVersion);
     if (!isReleaseEligibleForChannel(version, channel, isPre)) continue;
     const candidate: MobileReleaseCandidate = {
       version,

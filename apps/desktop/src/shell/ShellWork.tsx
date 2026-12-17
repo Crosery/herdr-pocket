@@ -178,10 +178,11 @@ import {
   type SplitSashLayout,
 } from "./shellStore";
 import { shortcutText, type ShortcutId } from "./shortcuts";
-import { SpatialHint } from "./useModifierHoldHints";
+import { ASSISTANT_CU_AGENT_KEY, isAssistantPortalAgentKey } from "../lib/aiBrowserPip";
+import { modifierChordStore, SpatialHint } from "./useModifierHoldHints";
 import "../styles/btw-slash.css";
+import { AssistantView } from "../views/AssistantView";
 
-const AssistantView = lazy(() => import("../views/AssistantView").then((m) => ({ default: m.AssistantView })));
 const TaskBoardView = lazy(() => import("../views/TaskBoardView").then((m) => ({ default: m.TaskBoardView })));
 import { taskBoardStore } from "../lib/taskBoardStore";
 
@@ -967,8 +968,13 @@ export const ShellTabs = memo(function ShellTabs({ onNewTerminal, onNewAgent, pa
     let urgent = false;
     for (const it of portals) {
       if (!it.aiBrowserSpaceId && !it.computerUse) continue;
-      const key = it.agentKey || FLOATING_DOCK_WORKSPACE_KEY;
-      if (dock.tuckedByAgent[key] || dock.tuckedByAgent[FLOATING_DOCK_WORKSPACE_KEY]) {
+      const isAsst = isAssistantPortalAgentKey(it.agentKey);
+      const key = isAsst ? ASSISTANT_CU_AGENT_KEY : it.agentKey || FLOATING_DOCK_WORKSPACE_KEY;
+      if (
+        dock.tuckedByAgent[key] ||
+        (it.agentKey ? dock.tuckedByAgent[it.agentKey] : false) ||
+        dock.tuckedByAgent[FLOATING_DOCK_WORKSPACE_KEY]
+      ) {
         tuckedCount += 1;
         if ((it.computerUse?.ownership ?? it.aiBrowserOwnership) === "agentHandoff") urgent = true;
       }
@@ -3047,6 +3053,7 @@ const SplitPaneSlot = memo(function SplitPaneSlot({
   paneKey,
   item,
   isSplit,
+  splitPaneCount,
   isFocused,
   isZoomed,
   focusedUnit,
@@ -3061,6 +3068,7 @@ const SplitPaneSlot = memo(function SplitPaneSlot({
   paneKey: string;
   item: SplitLeafLayout;
   isSplit: boolean;
+  splitPaneCount: number;
   isFocused: boolean;
   isZoomed: boolean;
   focusedUnit?: UnitRect | null;
@@ -3515,6 +3523,7 @@ const SplitPaneSlot = memo(function SplitPaneSlot({
                   agent={agent}
                   embedded
                   portalHost={portalHost}
+                  splitPaneCount={splitPaneCount}
                   visible={visible && tabActive}
                   focused={isFocused && visible && tabActive}
                   mode={canUseChatUi(agent) ? mode : "term"}
@@ -3816,10 +3825,15 @@ const TabStage = memo(
     onSplitNewTerminal: (tabId: string, paneId: string, direction: SplitDirection) => void;
   }) {
   const stageRef = useRef<HTMLDivElement | null>(null);
+  const splitRoot = tab.split?.root;
+  const splitZoomed = tab.split?.zoomedPaneId;
+  const standaloneTabDep = splitRoot ? null : tab;
   const splitLayout = useMemo(
-    () => computeSplitLayout(tabRootNode(tab), tab.split?.zoomedPaneId),
-    [tab],
+    () => computeSplitLayout(splitRoot ?? tabRootNode(tab), splitZoomed),
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    [splitRoot, splitZoomed, tab.kind, tab.id, standaloneTabDep],
   );
+  const modHeld = modifierChordStore.use((c) => c !== null);
   const portalShellSig = liveStore.use((s) => {
     if (!tabActive) return "";
     const parts: string[] = [];
@@ -4030,9 +4044,10 @@ const TabStage = memo(
           tabId={tab.id}
           item={item}
           isSplit={isSplit}
+          splitPaneCount={splitLayout.leaves.length}
           isFocused={item.leaf.id === focusedId}
           isZoomed={zoomedId === item.leaf.id}
-          focusedUnit={focusedUnit}
+          focusedUnit={modHeld ? focusedUnit : null}
           tabActive={tabActive}
           portalHost={portalHostPaneIds.has(item.leaf.id)}
           draggingPaneId={tabActive ? draggingPaneId : null}
@@ -4794,13 +4809,15 @@ function FilesPanel({ agent, spaceName, spaceKey, fromSelectedSpace }: ReturnTyp
       <FileTree
         key={`${agent.deviceId}:${normalizedCwd}`}
         agent={agent}
-        onOpen={(path, name, absPath) =>
+        onOpen={(path, name, absPath, opts) =>
           openFileTab(agent.key, path, name, {
             absPath: absPath ?? joinAgentAbsPath(agent.cwd, path),
             spaceKey,
+            ...(opts?.line !== undefined ? { line: opts.line } : {}),
+            ...(opts?.endLine !== undefined ? { endLine: opts.endLine } : {}),
           })
         }
-        onOpenSplit={(path, name, direction, absPath) =>
+        onOpenSplit={(path, name, direction, absPath, opts) =>
           splitActivePaneWithContent(direction, {
             kind: "file",
             agentKey: agent.key,
@@ -4809,6 +4826,8 @@ function FilesPanel({ agent, spaceName, spaceKey, fromSelectedSpace }: ReturnTyp
             ...(absPath ?? joinAgentAbsPath(agent.cwd, path)
               ? { absPath: absPath ?? joinAgentAbsPath(agent.cwd, path) }
               : {}),
+            ...(opts?.line !== undefined ? { line: opts.line } : {}),
+            ...(opts?.endLine !== undefined ? { endLine: opts.endLine } : {}),
             spaceKey: spaceKey ?? shellStore.get().selectedSpace,
           })
         }
@@ -5036,6 +5055,7 @@ function SubagentAsidePanel() {
 
     const timer = window.setInterval(() => {
       if (!alive || live) return;
+      if (typeof document !== "undefined" && document.visibilityState !== "visible") return;
       void rpcCall(parentDeviceId, "session.events", { agent: asideAgentKey, sub: currentSubKey, limit: 120 })
         .then((res) => {
           if (alive) commitSubEvents(mergeConvEvents(getCachedSessionEvents(subCacheAgentKey, currentSubKey)?.events ?? [], res.events));
@@ -5206,11 +5226,7 @@ function ShellPanelOpen({ panel }: { panel: PanelId }) {
           />
         ) : null}
         {panel === "subagent" ? <SubagentAsidePanel /> : null}
-        {panel === "assistant" ? (
-          <Suspense fallback={<div className="v3-empty-line">正在打开小羊…</div>}>
-            <AssistantView onOpenAgent={openAgentTab} />
-          </Suspense>
-        ) : null}
+        {panel === "assistant" ? <AssistantView onOpenAgent={openAgentTab} /> : null}
       </div>
     </aside>
   );

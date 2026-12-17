@@ -951,13 +951,13 @@ function extractDisplayBoundsFromToolContent(
     const fromDisp = meta["opencu/display"];
     if (fromDisp && typeof fromDisp === "object") {
       const d = fromDisp as Record<string, unknown>;
-      const b = parseBoundsLike(d.bounds ?? d.frame ?? d);
+      const b = parseBoundsLike(d.displayFrame ?? d.bounds ?? d.frame ?? d);
       if (b) return b;
     }
     const fromAd = meta["opencu/agentDesktop"];
     if (fromAd && typeof fromAd === "object") {
       const ad = fromAd as Record<string, unknown>;
-      const b = parseBoundsLike(ad.displayBounds ?? ad.bounds ?? ad.frame);
+      const b = parseBoundsLike(ad.displayFrame ?? ad.displayBounds ?? ad.bounds ?? ad.frame);
       if (b) return b;
     }
   }
@@ -966,11 +966,85 @@ function extractDisplayBoundsFromToolContent(
     try {
       const parsed = JSON.parse(item.text.trim()) as Record<string, unknown>;
       if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
-        const b = parseBoundsLike(parsed.displayBounds ?? parsed.bounds ?? parsed.frame);
+        const b = parseBoundsLike(parsed.displayFrame ?? parsed.displayBounds ?? parsed.bounds ?? parsed.frame);
         if (b) return b;
       }
     } catch {
       // ignore non-JSON
+    }
+  }
+  return undefined;
+}
+
+function extractWindowIdFromToolContent(
+  content: Array<{ type: string; text?: string }> | undefined,
+  meta?: Record<string, unknown>,
+): string | undefined {
+  const normalizeWid = (val: unknown): string | undefined => {
+    if (val === undefined || val === null) return undefined;
+    const str = String(val).trim();
+    return str && /^(?:display:\d+|\d+)$/.test(str) ? str : undefined;
+  };
+  if (meta) {
+    const fromAd = meta["opencu/agentDesktop"];
+    if (fromAd && typeof fromAd === "object") {
+      const ad = fromAd as Record<string, unknown>;
+      const w = normalizeWid(ad.windowID ?? ad.windowId ?? ad.window_id);
+      if (w) return w;
+    }
+    const fromWin = meta["opencu/window"];
+    if (fromWin && typeof fromWin === "object") {
+      const w = normalizeWid((fromWin as Record<string, unknown>).id ?? (fromWin as Record<string, unknown>).windowID);
+      if (w) return w;
+    }
+  }
+  for (const item of content ?? []) {
+    if (item.type !== "text" || typeof item.text !== "string") continue;
+    try {
+      const parsed = JSON.parse(item.text.trim()) as Record<string, unknown>;
+      if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+        const w = normalizeWid(parsed.windowID ?? parsed.windowId ?? parsed.window_id);
+        if (w) return w;
+      }
+    } catch {
+      // ignore non-JSON
+    }
+  }
+  return undefined;
+}
+
+function extractAgentDesktopRunningState(
+  content: Array<{ type: string; text?: string }> | undefined,
+  meta?: Record<string, unknown>,
+): boolean | undefined {
+  const readFlag = (obj: Record<string, unknown>): boolean | undefined => {
+    for (const key of ["running", "active", "enabled", "started"] as const) {
+      if (typeof obj[key] === "boolean") return obj[key] as boolean;
+    }
+    if (typeof obj.status === "string") {
+      const low = obj.status.trim().toLowerCase();
+      if (low === "running" || low === "active" || low === "ready") return true;
+      if (low === "stopped" || low === "inactive" || low === "not_running" || low === "idle") return false;
+    }
+    return undefined;
+  };
+  if (meta?.["opencu/agentDesktop"] && typeof meta["opencu/agentDesktop"] === "object") {
+    const flag = readFlag(meta["opencu/agentDesktop"] as Record<string, unknown>);
+    if (flag !== undefined) return flag;
+  }
+  for (const item of content ?? []) {
+    if (item.type !== "text" || typeof item.text !== "string") continue;
+    const trimmed = item.text.trim();
+    if (!trimmed) continue;
+    try {
+      const parsed = JSON.parse(trimmed) as Record<string, unknown>;
+      if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+        const flag = readFlag(parsed);
+        if (flag !== undefined) return flag;
+      }
+    } catch {
+      if (/\b(?:not\s+running|inactive|stopped)\b/i.test(trimmed)) return false;
+      if (/\b(?:running|active)\b/i.test(trimmed)) return true;
     }
   }
   return undefined;
@@ -1150,6 +1224,10 @@ export class ComputerUseEngine {
 
   setHooks(hooks: ComputerUseEngineHooks): void {
     this.hooks = hooks;
+  }
+
+  setResolveDisplayBounds(fn: ComputerUseEngineOptions["resolveDisplayBounds"]): void {
+    this.opts.resolveDisplayBounds = fn;
   }
 
   setLogger(fn: ComputerUseLogFn | null): void {
@@ -1848,7 +1926,9 @@ export class ComputerUseEngine {
     }
     this.sendMcpNotification(s, "notifications/initialized", {});
     s.mcpInitialized = true;
-    this.emitChanged(s);
+    if (s.platform === "android" || s.displayId || s.windowId || s.targetApp || s.androidSerial || s.lastFrame) {
+      this.emitChanged(s);
+    }
   }
 
   private handleMcpNotification(s: CuSession, notif: McpNotificationEvent): void {
@@ -2441,9 +2521,12 @@ export class ComputerUseEngine {
         if (s.platform !== "android" && APP_INPUT_TOOLS.has(tool) && !appArg) {
           throw Object.assign(new Error("未绑定目标应用，请先用 get_app_state 指定 app。"), { code: "OBSERVATION_REQUIRED" });
         }
+        const hadActiveSurfaceBefore = Boolean(
+          s.displayId || s.windowId || s.targetApp || s.androidSerial || s.lastFrame,
+        );
         await this.ensureMcpConnected(s);
 
-        if (s.ownership === "agentWorking") {
+        if (s.ownership === "agentWorking" && !(isStatusOnlyDesktop && !hadActiveSurfaceBefore)) {
           this.synthesizePreActionCursor(s, tool, args);
         }
 
@@ -2546,6 +2629,12 @@ export class ComputerUseEngine {
               if (parsedDid) s.displayId = parsedDid;
               const parsedBounds = extractDisplayBoundsFromToolContent(content, meta);
               if (parsedBounds) s.displayBounds = parsedBounds;
+              const parsedWid = extractWindowIdFromToolContent(content, meta);
+              if (s.displayId) {
+                s.windowId = `display:${s.displayId.replace(/^display:/, "")}`;
+              } else if (parsedWid) {
+                s.windowId = parsedWid;
+              }
               if (s.platform === "macos" && s.displayId && !s.displayBounds && this.opts.resolveDisplayBounds) {
                 try {
                   const resolved = await this.opts.resolveDisplayBounds(s.displayId);
@@ -2556,13 +2645,59 @@ export class ComputerUseEngine {
                   // ignore display bounds lookup errors
                 }
               }
+              if (s.ownership === "agentWorking") {
+                s.statusText = "虚拟桌面已就绪";
+              }
+            }
+          } else if (args.action === "status" && !isError) {
+            const parsedDid = extractDisplayIdFromToolContent(content, meta);
+            const parsedBounds = extractDisplayBoundsFromToolContent(content, meta);
+            const parsedWid = extractWindowIdFromToolContent(content, meta);
+            const runningState = extractAgentDesktopRunningState(content, meta);
+            const isRunning = runningState === true || (runningState !== false && Boolean(parsedDid));
+            if (isRunning) {
+              s.mode = "agent-desktop";
+              if (parsedDid) s.displayId = parsedDid;
+              if (parsedBounds) s.displayBounds = parsedBounds;
+              if (s.displayId) {
+                s.windowId = `display:${s.displayId.replace(/^display:/, "")}`;
+              } else if (parsedWid) {
+                s.windowId = parsedWid;
+              }
+              if (s.platform === "macos" && s.displayId && !s.displayBounds && this.opts.resolveDisplayBounds) {
+                try {
+                  const resolved = await this.opts.resolveDisplayBounds(s.displayId);
+                  if (resolved && resolved.width > 0 && resolved.height > 0) {
+                    s.displayBounds = resolved;
+                  }
+                } catch {
+                  // ignore display bounds lookup errors
+                }
+              }
+              if (s.ownership === "agentWorking") {
+                s.statusText = "虚拟桌面已就绪";
+              }
+            } else {
+              if (s.mode === "agent-desktop") {
+                s.mode = s.platform === "macos" ? "background" : "foreground";
+                s.displayId = undefined;
+                s.displayBounds = undefined;
+                if (s.windowId?.startsWith("display:")) s.windowId = undefined;
+              }
+              if (s.ownership === "agentWorking") {
+                s.statusText = "虚拟桌面未启动";
+              }
             }
           } else if (args.action === "stop" && !isError) {
             forgetAppBinding(s);
             s.mode = s.platform === "macos" ? "background" : "foreground";
             s.displayId = undefined;
             s.displayBounds = undefined;
+            if (s.windowId?.startsWith("display:")) s.windowId = undefined;
             s.consentPending = undefined;
+            if (s.ownership === "agentWorking") {
+              s.statusText = "虚拟桌面已关闭";
+            }
             if (this.activeDesktopOwners.get(s.target) === s.sessionId) {
               this.activeDesktopOwners.delete(s.target);
             }
@@ -2687,12 +2822,17 @@ export class ComputerUseEngine {
           if (tool === "get_app_state" || tool === "get_screen_state" || tool === "observe") {
             s.needsObservation = false;
           }
-          if (s.ownership === "agentWorking") {
+          if (s.ownership === "agentWorking" && tool !== "agent_desktop") {
             s.statusText = s.targetApp ? `观察 ${s.targetApp}` : sanitizeCuActionLabel(tool, args);
           }
         }
 
-        this.emitChanged(s);
+        const hasActiveSurfaceAfter = Boolean(
+          s.displayId || s.windowId || s.targetApp || s.androidSerial || s.lastFrame,
+        );
+        if (!(isStatusOnlyDesktop && !hadActiveSurfaceBefore && !hasActiveSurfaceAfter)) {
+          this.emitChanged(s);
+        }
 
         const diagHint = isError
           ? formatOpenCuDiagnosticHint(detectedErr.code, detectedErr.message, s.platform)

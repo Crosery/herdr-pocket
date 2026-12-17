@@ -29,6 +29,37 @@ export default defineConfig(({ mode }) => {
           ? "../relay/src/web/dist"
           : "dist",
       emptyOutDir: true,
+      rollupOptions: {
+        output: {
+          manualChunks(id) {
+            const norm = id.replace(/\\/g, "/");
+            if (
+              norm.includes("/node_modules/react/") ||
+              norm.includes("/node_modules/react-dom/") ||
+              norm.includes("/node_modules/scheduler/")
+            ) {
+              return "vendor-react";
+            }
+            if (norm.includes("/node_modules/@xterm/")) {
+              return "vendor-xterm";
+            }
+            if (norm.includes("/node_modules/lucide-react/")) {
+              return "vendor-icons";
+            }
+            if (
+              norm.includes("/packages/protocol/src/themePresets.") ||
+              norm.includes("/packages/protocol/src/modelIcons.") ||
+              norm.includes("/packages/protocol/src/modelsMeta.") ||
+              norm.includes("/packages/protocol/src/fileIconThemes.") ||
+              norm.includes("/apps/desktop/src/lib/fileIconThemes.") ||
+              norm.includes("/apps/desktop/src/lib/themePresets.")
+            ) {
+              return "protocol-data";
+            }
+            return undefined;
+          },
+        },
+      },
     },
   };
 });
