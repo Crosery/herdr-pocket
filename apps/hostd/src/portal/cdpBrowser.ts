@@ -2434,29 +2434,65 @@ export class CdpSession {
     return { url: this.url, title: this.title, moved: true };
   }
 
-  async clickPoint(x: number, y: number, opts?: { button?: "left" | "right" | "middle"; clickCount?: number }): Promise<void> {
+  async clickPoint(
+    x: number,
+    y: number,
+    opts?: { button?: "left" | "right" | "middle"; clickCount?: number; holdMs?: number },
+  ): Promise<void> {
     const button = opts?.button ?? "left";
     const clickCount = opts?.clickCount ?? 1;
+    const buttonsMask = button === "right" ? 2 : button === "middle" ? 4 : 1;
+    const holdMs =
+      typeof opts?.holdMs === "number" && Number.isFinite(opts.holdMs) && opts.holdMs > 0
+        ? Math.min(15_000, Math.round(opts.holdMs))
+        : 0;
     const cx = Math.round(x);
     const cy = Math.round(y);
     await this.cdp("Input.dispatchMouseEvent", { type: "mouseMoved", x: cx, y: cy, button: "none", buttons: 0 });
-    await this.cdp("Input.dispatchMouseEvent", { type: "mousePressed", x: cx, y: cy, button, buttons: 1, clickCount });
-    await this.cdp("Input.dispatchMouseEvent", { type: "mouseReleased", x: cx, y: cy, button, buttons: 0, clickCount });
+    await this.cdp("Input.dispatchMouseEvent", { type: "mousePressed", x: cx, y: cy, button, buttons: buttonsMask, clickCount });
+    try {
+      if (holdMs > 0) {
+        await new Promise((r) => setTimeout(r, holdMs));
+      }
+    } finally {
+      await this.cdp("Input.dispatchMouseEvent", { type: "mouseReleased", x: cx, y: cy, button, buttons: 0, clickCount });
+    }
   }
 
   async hoverPoint(x: number, y: number): Promise<void> {
     await this.cdp("Input.dispatchMouseEvent", { type: "mouseMoved", x: Math.round(x), y: Math.round(y), button: "none", buttons: 0 });
   }
 
-  async dragPoints(x1: number, y1: number, x2: number, y2: number, steps = 8): Promise<void> {
+  async dragPoints(
+    x1: number,
+    y1: number,
+    x2: number,
+    y2: number,
+    steps = 8,
+    opts?: { button?: "left" | "right" | "middle"; durationMs?: number },
+  ): Promise<void> {
+    const button = opts?.button ?? "left";
+    const buttonsMask = button === "right" ? 2 : button === "middle" ? 4 : 1;
+    const clampedSteps = Math.max(2, Math.min(60, Math.round(steps || 8)));
+    const durationMs =
+      typeof opts?.durationMs === "number" && Number.isFinite(opts.durationMs) && opts.durationMs > 0
+        ? Math.min(10_000, Math.round(opts.durationMs))
+        : 0;
+    const stepDelayMs = durationMs > 0 ? Math.max(4, Math.round(durationMs / clampedSteps)) : 0;
     await this.cdp("Input.dispatchMouseEvent", { type: "mouseMoved", x: Math.round(x1), y: Math.round(y1), button: "none", buttons: 0 });
-    await this.cdp("Input.dispatchMouseEvent", { type: "mousePressed", x: Math.round(x1), y: Math.round(y1), button: "left", buttons: 1, clickCount: 1 });
-    for (let i = 1; i <= steps; i += 1) {
-      const ix = Math.round(x1 + ((x2 - x1) * i) / steps);
-      const iy = Math.round(y1 + ((y2 - y1) * i) / steps);
-      await this.cdp("Input.dispatchMouseEvent", { type: "mouseMoved", x: ix, y: iy, button: "left", buttons: 1 });
+    await this.cdp("Input.dispatchMouseEvent", { type: "mousePressed", x: Math.round(x1), y: Math.round(y1), button, buttons: buttonsMask, clickCount: 1 });
+    try {
+      for (let i = 1; i <= clampedSteps; i += 1) {
+        const ix = Math.round(x1 + ((x2 - x1) * i) / clampedSteps);
+        const iy = Math.round(y1 + ((y2 - y1) * i) / clampedSteps);
+        await this.cdp("Input.dispatchMouseEvent", { type: "mouseMoved", x: ix, y: iy, button, buttons: buttonsMask });
+        if (stepDelayMs > 0) {
+          await new Promise((r) => setTimeout(r, stepDelayMs));
+        }
+      }
+    } finally {
+      await this.cdp("Input.dispatchMouseEvent", { type: "mouseReleased", x: Math.round(x2), y: Math.round(y2), button, buttons: 0, clickCount: 1 });
     }
-    await this.cdp("Input.dispatchMouseEvent", { type: "mouseReleased", x: Math.round(x2), y: Math.round(y2), button: "left", buttons: 0, clickCount: 1 });
   }
 
   async wheelAt(x: number, y: number, deltaX: number, deltaY: number): Promise<void> {
@@ -2494,6 +2530,25 @@ export class CdpSession {
       windowsVirtualKeyCode: def.windowsVirtualKeyCode,
       nativeVirtualKeyCode: def.windowsVirtualKeyCode,
     });
+  }
+
+  /** Presses and holds one or more keys simultaneously for `holdMs`, guaranteeing reverse-order release. */
+  async holdKeys(chords: string[], holdMs: number): Promise<void> {
+    const unique = [...new Set(chords.map((c) => c.trim()).filter(Boolean))].slice(0, 6);
+    if (!unique.length) return;
+    const boundedMs = Math.max(16, Math.min(15_000, Math.round(holdMs)));
+    const pressed: string[] = [];
+    try {
+      for (const chord of unique) {
+        await this.keyHalf("down", chord);
+        pressed.push(chord);
+      }
+      await new Promise((r) => setTimeout(r, boundedMs));
+    } finally {
+      for (let i = pressed.length - 1; i >= 0; i -= 1) {
+        await this.keyHalf("up", pressed[i]!).catch(() => {});
+      }
+    }
   }
 
   /** Sends only the down or up half of a key chord (for `keyboard.down()` / `keyboard.up()`). */

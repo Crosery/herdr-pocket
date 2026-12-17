@@ -3045,6 +3045,8 @@ export class AiBrowserEngine {
           actor: params.actor,
           ...(reqAgentKey ? { agentKey: reqAgentKey } : {}),
           ...(params.ownerDelegatedResume === true ? { ownerDelegatedResume: true } : {}),
+          ...(params.traceId ? { traceId: params.traceId } : {}),
+          ...(params.goalId ? { goalId: params.goalId } : {}),
           snapshotAfter: step.snapshotAfter === true,
         };
         let stepRes: RpcResult<"browser.act">;
@@ -4873,37 +4875,136 @@ export class AiBrowserEngine {
         };
       }
 
+      const resolveActionPoint = (
+        rawX: number,
+        rawY: number,
+      ): { x: number; y: number; coordSpace: "css" | "norm1000"; outOfBounds: boolean } => {
+        const vw = Math.max(1, Math.round(curSess.viewportW || 1280));
+        const vh = Math.max(1, Math.round(curSess.viewportH || 720));
+        if (params.coordSpace === "norm1000") {
+          const clampedNx = Math.max(0, Math.min(1000, rawX));
+          const clampedNy = Math.max(0, Math.min(1000, rawY));
+          const px = Math.min(vw - 1, Math.max(0, Math.round((clampedNx / 1000) * vw)));
+          const py = Math.min(vh - 1, Math.max(0, Math.round((clampedNy / 1000) * vh)));
+          return {
+            x: px,
+            y: py,
+            coordSpace: "norm1000",
+            outOfBounds: rawX < 0 || rawX > 1000 || rawY < 0 || rawY > 1000,
+          };
+        }
+        const outOfBounds = rawX < 0 || rawY < 0 || rawX > vw || rawY > vh;
+        return {
+          x: Math.round(rawX),
+          y: Math.round(rawY),
+          coordSpace: "css",
+          outOfBounds,
+        };
+      };
+
+      const actionButton: "left" | "right" | "middle" =
+        params.button === "right" || params.button === "middle" ? params.button : "left";
+
+      if (op === "key_down" || op === "key_up") {
+        const key = params.key || "";
+        if (!key) throw new Error(`${op} 需要提供 key`);
+        const actionLabel = params.label || `${op === "key_down" ? "按住键" : "松开键"} ${key}`;
+        sp.statusText = actionLabel;
+        this.emitSpaceChanged(sp);
+        await dispatchInput(() => curSess.keyHalf(op === "key_down" ? "down" : "up", key));
+        void curSess.captureOnce(true).catch(() => {});
+        return {
+          ok: true,
+          spaceId: sp.id,
+          page: curPg.label,
+          portalId: sp.portalId,
+          url: curSess.url,
+          title: curSess.title,
+          ownership: sp.ownership,
+          revision: sp.revision,
+          documentGeneration: curPg.documentGeneration,
+          viewport: { width: curSess.viewportW, height: curSess.viewportH },
+        };
+      }
+
+      if (op === "mouse_down" || op === "mouse_up" || op === "mouse_move") {
+        if (params.x === undefined || params.y === undefined) {
+          throw new Error(`${op} 需要提供 x 和 y 坐标`);
+        }
+        const pt = resolveActionPoint(params.x, params.y);
+        const actionLabel = params.label || `${op} (${pt.x}, ${pt.y})`;
+        recordCursor(pt.x, pt.y, curSess.viewportW, curSess.viewportH, actionLabel, undefined, { op });
+        await dispatchInput(() =>
+          op === "mouse_move"
+            ? curSess.hoverPoint(pt.x, pt.y)
+            : curSess.mouseButton(op === "mouse_down" ? "down" : "up", pt.x, pt.y, actionButton),
+        );
+        void curSess.captureOnce(true).catch(() => {});
+        return {
+          ok: true,
+          spaceId: sp.id,
+          page: curPg.label,
+          portalId: sp.portalId,
+          url: curSess.url,
+          title: curSess.title,
+          ownership: sp.ownership,
+          revision: sp.revision,
+          documentGeneration: curPg.documentGeneration,
+          cursor: sp.cursor,
+          viewport: { width: curSess.viewportW, height: curSess.viewportH },
+          resolvedPoint: { x: pt.x, y: pt.y, coordSpace: pt.coordSpace, ...(pt.outOfBounds ? { outOfBounds: true } : {}) },
+          ...(pt.outOfBounds
+            ? {
+                note: `坐标 (${params.x}, ${params.y}) 超出当前视口 ${curSess.viewportW}×${curSess.viewportH}；若你传入的是 0..1000 归一化坐标，请附带 coordSpace="norm1000"。`,
+              }
+            : {}),
+        };
+      }
+
       if (op === "drag") {
         if (params.x !== undefined && params.y !== undefined && params.toX !== undefined && params.toY !== undefined) {
-          recordCursor(params.toX, params.toY, curSess.viewportW, curSess.viewportH, params.label || "拖拽元素", undefined, {
-            fromX: params.x,
-            fromY: params.y,
+          const fromPt = resolveActionPoint(params.x, params.y);
+          const toPt = resolveActionPoint(params.toX, params.toY);
+          recordCursor(toPt.x, toPt.y, curSess.viewportW, curSess.viewportH, params.label || "拖拽元素", undefined, {
+            fromX: fromPt.x,
+            fromY: fromPt.y,
             op: "drag",
           });
-          await curSess.dragPoints(params.x, params.y, params.toX, params.toY);
+          await curSess.dragPoints(fromPt.x, fromPt.y, toPt.x, toPt.y, params.steps ?? 8, {
+            button: actionButton,
+            durationMs: params.durationMs,
+          });
+          await delay(150);
+          void curSess.captureOnce(true).catch(() => {});
+          const oob = fromPt.outOfBounds || toPt.outOfBounds;
+          return this.attachOptionalSnapshot(
+            {
+              ok: true,
+              spaceId: sp.id,
+              page: curPg.label,
+              portalId: sp.portalId,
+              url: curSess.url,
+              title: curSess.title,
+              ownership: sp.ownership,
+              revision: sp.revision,
+              documentGeneration: curPg.documentGeneration,
+              cursor: sp.cursor,
+              viewport: { width: curSess.viewportW, height: curSess.viewportH },
+              resolvedPoint: { x: toPt.x, y: toPt.y, coordSpace: toPt.coordSpace, ...(oob ? { outOfBounds: true } : {}) },
+              ...(oob
+                ? {
+                    note: `拖拽坐标超出当前视口 ${curSess.viewportW}×${curSess.viewportH}；若使用 0..1000 归一化坐标，请附带 coordSpace="norm1000"。`,
+                  }
+                : {}),
+            },
+            sp,
+            curPg,
+            curSess,
+            params,
+          );
         } else {
           throw new Error("drag 需要提供 x, y, toX, toY 坐标");
         }
-        await delay(150);
-        void curSess.captureOnce(true).catch(() => {});
-        return this.attachOptionalSnapshot(
-          {
-            ok: true,
-            spaceId: sp.id,
-            page: curPg.label,
-            portalId: sp.portalId,
-            url: curSess.url,
-            title: curSess.title,
-            ownership: sp.ownership,
-            revision: sp.revision,
-            documentGeneration: curPg.documentGeneration,
-            cursor: sp.cursor,
-          },
-          sp,
-          curPg,
-          curSess,
-          params,
-        );
       }
 
       if (op === "select") {
@@ -4996,8 +5097,19 @@ export class AiBrowserEngine {
       }
 
       if (op === "press" && !params.target) {
-        const key = params.key || "Enter";
-        const actionLabel = params.label || `按键 ${key}`;
+        const keyList = Array.isArray(params.keys) && params.keys.length > 0
+          ? params.keys.filter((k): k is string => typeof k === "string" && k.trim().length > 0)
+          : [];
+        const key = params.key || keyList[0] || "Enter";
+        const holdMs =
+          typeof params.holdMs === "number" && Number.isFinite(params.holdMs) && params.holdMs > 0
+            ? Math.min(15_000, Math.round(params.holdMs))
+            : 0;
+        const actionLabel =
+          params.label ||
+          (holdMs > 0
+            ? `长按 ${keyList.length ? keyList.join("+") : key} ${holdMs}ms`
+            : `按键 ${keyList.length ? keyList.join("+") : key}`);
         const activeGeo = await this.locateActiveElementGeo(curSess);
         const cx = activeGeo?.x ?? sp.cursor?.x;
         const cy = activeGeo?.y ?? sp.cursor?.y;
@@ -5015,7 +5127,11 @@ export class AiBrowserEngine {
           sp.statusText = actionLabel;
           this.emitSpaceChanged(sp);
         }
-        await dispatchInput(() => curSess.pressKey(key));
+        await dispatchInput(() =>
+          holdMs > 0 || keyList.length > 1
+            ? curSess.holdKeys(keyList.length ? keyList : [key], holdMs || 120)
+            : curSess.pressKey(key),
+        );
         this.observePageUrl(curPg, curSess.url, curSess.title);
         void curSess.captureOnce(true).catch(() => {});
         const popups = this.takeRecentPopups(sp.id);
@@ -5031,6 +5147,7 @@ export class AiBrowserEngine {
             ownership: sp.ownership,
             revision: sp.revision,
             documentGeneration: curPg.documentGeneration,
+            viewport: { width: curSess.viewportW, height: curSess.viewportH },
             ...(sp.cursor ? { cursor: sp.cursor } : {}),
             ...(popups ? { popups } : {}),
             ...(curSess.getDialog() ? { dialog: curSess.getDialog()! } : {}),
@@ -5044,18 +5161,38 @@ export class AiBrowserEngine {
 
       // Coordinate click/hover shortcut when x & y provided without target
       if ((op === "click" || op === "dblclick" || op === "hover") && !params.target && params.x !== undefined && params.y !== undefined) {
-        const actionLabel = params.label || `${op} (${params.x}, ${params.y})`;
-        recordCursor(params.x, params.y, curSess.viewportW, curSess.viewportH, actionLabel);
-        const { x, y } = params;
-        await dispatchInput(() => op === "hover" ? curSess.hoverPoint(x, y) :
-          curSess.clickPoint(x, y, { clickCount: op === "dblclick" ? 2 : 1 }));
+        const pt = resolveActionPoint(params.x, params.y);
+        const holdMs =
+          typeof params.holdMs === "number" && Number.isFinite(params.holdMs) && params.holdMs > 0
+            ? Math.min(15_000, Math.round(params.holdMs))
+            : undefined;
+        const actionLabel = params.label || `${op} (${pt.x}, ${pt.y})`;
+        recordCursor(pt.x, pt.y, curSess.viewportW, curSess.viewportH, actionLabel);
+        await dispatchInput(() =>
+          op === "hover"
+            ? curSess.hoverPoint(pt.x, pt.y)
+            : curSess.clickPoint(pt.x, pt.y, {
+                button: actionButton,
+                clickCount: op === "dblclick" ? 2 : 1,
+                ...(holdMs ? { holdMs } : {}),
+              }),
+        );
         this.observePageUrl(curPg, curSess.url, curSess.title);
         void curSess.captureOnce(true).catch(() => {});
         const popups = this.takeRecentPopups(sp.id);
         const dialog = curSess.getDialog();
+        const oobNote = pt.outOfBounds
+          ? `坐标 (${params.x}, ${params.y}) 超出当前视口 ${curSess.viewportW}×${curSess.viewportH}；若你传入的是 0..1000 归一化坐标，请附带 coordSpace="norm1000"。`
+          : undefined;
         if (params.snapshotAfter === true && !dialog && !popups?.length) {
           try {
-            return { ...(await readSnapshot()), cursor: sp.cursor };
+            return {
+              ...(await readSnapshot()),
+              cursor: sp.cursor,
+              viewport: { width: curSess.viewportW, height: curSess.viewportH },
+              resolvedPoint: { x: pt.x, y: pt.y, coordSpace: pt.coordSpace, ...(pt.outOfBounds ? { outOfBounds: true } : {}) },
+              ...(oobNote ? { note: oobNote } : {}),
+            };
           } catch {
             // The click already ran; never suggest repeating it.
           }
@@ -5071,6 +5208,9 @@ export class AiBrowserEngine {
           revision: sp.revision,
           documentGeneration: curPg.documentGeneration,
           cursor: sp.cursor,
+          viewport: { width: curSess.viewportW, height: curSess.viewportH },
+          resolvedPoint: { x: pt.x, y: pt.y, coordSpace: pt.coordSpace, ...(pt.outOfBounds ? { outOfBounds: true } : {}) },
+          ...(oobNote ? { note: oobNote } : {}),
           ...(popups ? { popups } : {}),
           ...(dialog ? { dialog } : {}),
         };
@@ -5273,10 +5413,63 @@ export class AiBrowserEngine {
 
       try {
         const res = await runPageOp(curPg, curSess);
+        if (!res.viewport && curSess.viewportW > 0 && curSess.viewportH > 0) {
+          res.viewport = { width: curSess.viewportW, height: curSess.viewportH };
+        }
+        const elapsedMs = Math.max(0, Date.now() - actionT0);
         emitTimeline(res.ok, res.code, res.ok ? undefined : res.note);
+        if (shouldTrackTimeline) {
+          this.emitLog(res.ok ? "info" : "warn", "browser.act.exec", `browser.act(${op}) ${res.ok ? "ok" : res.code || "err"} ${elapsedMs}ms`, {
+            ...(params.traceId ? { traceId: params.traceId } : {}),
+            ...(params.goalId ? { goalId: params.goalId } : {}),
+            spaceId: sp.id,
+            page: curPg.label,
+            op,
+            ...(params.button ? { button: params.button } : {}),
+            ...(params.holdMs ? { holdMs: params.holdMs } : {}),
+            ...(params.coordSpace ? { coordSpace: params.coordSpace } : {}),
+            viewportW: curSess.viewportW,
+            viewportH: curSess.viewportH,
+            ...(res.resolvedPoint
+              ? {
+                  resolvedX: res.resolvedPoint.x,
+                  resolvedY: res.resolvedPoint.y,
+                  ...(res.resolvedPoint.outOfBounds ? { outOfBounds: true } : {}),
+                }
+              : {}),
+            ...(res.visualDiff
+              ? {
+                  visualDiffChanged: res.visualDiff.changed,
+                  visualDiffRatio: res.visualDiff.changedRatio,
+                  visualDiffRelevant: res.visualDiff.relevant,
+                }
+              : {}),
+            ...(res.visualTags ? { landmarkCount: res.visualTags.length } : {}),
+            ok: res.ok,
+            ...(res.code ? { code: res.code } : {}),
+            ms: elapsedMs,
+          });
+        }
         return res;
       } catch (err) {
-        emitTimeline(false, (err as { code?: string })?.code, err instanceof Error ? err.message : String(err));
+        const elapsedMs = Math.max(0, Date.now() - actionT0);
+        const errCode = (err as { code?: string })?.code;
+        const errMsg = err instanceof Error ? err.message : String(err);
+        emitTimeline(false, errCode, errMsg);
+        if (shouldTrackTimeline) {
+          this.emitLog("warn", "browser.act.exec", `browser.act(${op}) throw ${elapsedMs}ms: ${errMsg.slice(0, 180)}`, {
+            ...(params.traceId ? { traceId: params.traceId } : {}),
+            ...(params.goalId ? { goalId: params.goalId } : {}),
+            spaceId: sp.id,
+            page: curPg.label,
+            op,
+            viewportW: curSess.viewportW,
+            viewportH: curSess.viewportH,
+            ok: false,
+            ...(errCode ? { code: errCode } : {}),
+            ms: elapsedMs,
+          });
+        }
         if (this.hasAnySessionCursor(sp)) {
           this.clearSpaceCursors(sp);
           if (this.spaces.has(sp.id)) {

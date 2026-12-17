@@ -25,8 +25,20 @@ export const DEFAULT_MAX_RETAINED_IMAGES = 2;
 export const DEFAULT_MAX_OLD_SNAPSHOT_CHARS = 600;
 /** Number of trailing user tool-result turns kept at full snapshot fidelity. */
 const RECENT_UNCOMPACTED_TOOL_TURNS = 2;
+/** Maximum concurrent detached background long-horizon goals allowed on one Relay. */
+export const MAX_CONCURRENT_BACKGROUND_GOALS = 3;
+/** Emit a non-spammy progress checkpoint to the thread every N rounds during background goals. */
+export const GOAL_PROGRESS_HEARTBEAT_ROUNDS = 4;
+/** Maximum completed/stopped background goal records retained in memory for `goal_status`. */
+export const MAX_RECENT_BACKGROUND_GOALS = 12;
 /** Leading slash-command matcher for persistent goal mode (`/goal <objective>`), rejecting file paths. */
 const GOAL_COMMAND_RE = /^\/goal(?:\s+([\s\S]+))?$/i;
+/** Explicit background execution phrasing (runs detached from the foreground chat queue). */
+const BACKGROUND_GOAL_INTENT_RE =
+  /(?:放(?:到|在)?后台|后台(?:帮我|去|持续|长程|跑|执行|肝|刷|运行|操作|挂机|推进|处理)|挂(?:在)?后台|转(?:到|入)?后台|run\s+in\s+(?:the\s+)?background|background\s+(?:goal|task|run))/i;
+/** Explicit command to stop running background goals immediately. */
+const BACKGROUND_GOAL_STOP_RE =
+  /(?:停止|停下|中止|取消|终止)(?:全部|所有|当前)?后台(?:任务|目标|挂机|执行)|stop\s+(?:all\s+)?background\s+(?:goal|task)s?/i;
 /** Natural-language long-horizon / continuous-execution phrasing (Chinese & English). */
 const NATURAL_GOAL_INTENT_RE =
   /(?:长程(?:去)?(?:肝|刷|执行|操作|跑|完成|处理|做|推进|跟进)|持续(?:模式|执行|运行|操作|肝|刷|跟进|推进)|一直(?:做|跑|肝|刷|执行|操作|推进)到|帮我(?:长程)?(?:去)?肝|直到(?:完成|成功|打完|做完|搞定|结束|通关)|做完(?:再|才)停|不要中途停|keep\s+going\s+until|long[- ]horizon)/i;
@@ -128,6 +140,25 @@ export interface OscillationDetection {
   pattern: string[];
 }
 
+export interface BackgroundGoalSnapshot {
+  id: string;
+  traceId: string;
+  objective: string;
+  phase: GoalPhase | "stopped" | "failed";
+  round: number;
+  maxRounds: number;
+  lastStep: string;
+  startedAt: number;
+  updatedAt: number;
+  endedAt?: number;
+  summary?: string;
+}
+
+export interface BackgroundGoalParseResult {
+  background: boolean;
+  goal: GoalModeRequest;
+}
+
 export interface CompactionResult {
   messages: Msg[];
   compactedImages: number;
@@ -192,6 +223,29 @@ export function parseGoalModeRequest(
     objective,
     criteria: criteria.length > 0 ? criteria : [objective],
   };
+}
+
+/** Returns true when the user explicitly asks to stop currently running background goal jobs. */
+export function isBackgroundGoalStopRequest(text: string | null | undefined): boolean {
+  const trimmed = typeof text === "string" ? text.trim() : "";
+  return Boolean(trimmed) && BACKGROUND_GOAL_STOP_RE.test(trimmed);
+}
+
+/**
+ * Detects whether the user wants a long-horizon task to run detached in the background
+ * (without blocking normal foreground chat turns), while rejecting negated/stop messages.
+ */
+export function parseBackgroundGoalRequest(text: string | null | undefined): BackgroundGoalParseResult {
+  const trimmed = typeof text === "string" ? text.trim() : "";
+  if (!trimmed || NATURAL_GOAL_NEGATION_RE.test(trimmed) || BACKGROUND_GOAL_STOP_RE.test(trimmed)) {
+    return { background: false, goal: { active: false, objective: "", criteria: [] } };
+  }
+  const explicitBg = BACKGROUND_GOAL_INTENT_RE.test(trimmed);
+  if (!explicitBg) {
+    return { background: false, goal: parseGoalModeRequest(trimmed) };
+  }
+  const goal = parseGoalModeRequest(trimmed, true);
+  return { background: goal.active, goal };
 }
 
 /** Creates a deterministic persistent GoalLedger for tracking long-horizon completion criteria. */

@@ -1361,6 +1361,11 @@ const BROWSER_STEP_LABELS: Record<string, string> = {
   visual_tags: "视觉地标定位",
   visual_diff: "校验画面变化",
   drag: "拖拽元素",
+  key_down: "按住按键",
+  key_up: "松开按键",
+  mouse_down: "按住鼠标",
+  mouse_up: "松开鼠标",
+  mouse_move: "移动光标",
   verify: "校验页面状态",
 };
 

@@ -6,6 +6,8 @@ export type AssistantTelemetryModule =
   | "model"
   | "acp"
   | "tool"
+  | "goal"
+  | "browser"
   | "calendar"
   | "scheduled_dispatch"
   | "sub_assistant"

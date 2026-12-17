@@ -89,12 +89,19 @@ import {
 } from "./plugins.ts";
 import {
   GOAL_MODE_MAX_ROUNDS,
+  GOAL_PROGRESS_HEARTBEAT_ROUNDS,
+  MAX_CONCURRENT_BACKGROUND_GOALS,
+  MAX_RECENT_BACKGROUND_GOALS,
   compactLongHorizonMessages,
   createGoalLedger,
   detectToolOscillation,
   evaluateStopHookGate,
+  isBackgroundGoalStopRequest,
+  parseBackgroundGoalRequest,
   parseGoalModeRequest,
   recordGoalCheckpoint,
+  type BackgroundGoalSnapshot,
+  type GoalModeRequest,
 } from "./goalLoop.ts";
 import { MAX_KEEP, clip, clockTime, cnNumber, filterTalk, noEmoji, normName, oneLine, parseWakeWithMemories, splitScript, spokenFor, spokenTime, stripMd, type ParsedWakeMemory, type ParsedWakeWithMemories } from "./speech.ts";
 import { timeZone, utcOffset, zoneLabel, zoneName, zonedDateKey, zonedDateTimeToEpochMs } from "./timezone.ts";
@@ -300,6 +307,10 @@ interface Turn {
   sourceContext?: AssistantMemorySource;
   /** Memory IDs created/updated during this run (prevents duplicate fallback capture). */
   capturedMemoryIds: string[];
+  /** Correlated Relay telemetry trace ID for end-to-end Relay → Hostd → Desktop tracing. */
+  traceId?: string;
+  /** Correlated long-horizon goal ID when executing in persistent or background goal mode. */
+  goalId?: string;
 }
 
 const SETTING_CONFIRM = "assistant.confirm";
@@ -575,6 +586,7 @@ const READ_ONLY_TOOLS = new Set([
   "recall_memories",
   "list_calendar_tasks",
   "computer_devices",
+  "goal_status",
   ...PLUGIN_READ_ONLY_TOOLS,
 ]);
 
@@ -681,6 +693,11 @@ export class Assistant {
   private sideHook?: SideAssistantEnqueueFn;
   private recurringAdvanceHook?: (taskId: string, dueAtMs: number) => void;
   private readonly telemetryTree: AssistantTelemetryTree;
+  private readonly activeGoals = new Map<
+    string,
+    { snapshot: BackgroundGoalSnapshot; abort: AbortController; steering: string[] }
+  >();
+  private readonly recentGoals: BackgroundGoalSnapshot[] = [];
   private closed = false;
   name: string;
 
@@ -779,6 +796,65 @@ export class Assistant {
     return this.telemetryTree.stats();
   }
 
+  /** Lists active and recent detached background long-horizon goal jobs. */
+  getBackgroundGoals(): BackgroundGoalSnapshot[] {
+    const active = [...this.activeGoals.values()].map((entry) => ({ ...entry.snapshot }));
+    const activeIds = new Set(active.map((g) => g.id));
+    const recent = this.recentGoals.filter((g) => !activeIds.has(g.id)).map((g) => ({ ...g }));
+    return [...active, ...recent];
+  }
+
+  /** Stops one specific background goal job (or all active background goals when omitted). */
+  stopBackgroundGoal(goalId?: string): BackgroundGoalSnapshot[] {
+    const targets = goalId
+      ? [this.activeGoals.get(goalId)].filter((v): v is NonNullable<typeof v> => Boolean(v))
+      : [...this.activeGoals.values()];
+    const stopped: BackgroundGoalSnapshot[] = [];
+    for (const entry of targets) {
+      entry.snapshot.phase = "stopped";
+      entry.snapshot.endedAt = this.now();
+      entry.snapshot.updatedAt = entry.snapshot.endedAt;
+      entry.snapshot.lastStep = "已被主人手动停止";
+      entry.abort.abort();
+      this.activeGoals.delete(entry.snapshot.id);
+      this.rememberFinishedGoal(entry.snapshot);
+      this.event({
+        kind: "goal.lifecycle",
+        level: "info",
+        msg: `goal stopped (${entry.snapshot.id}): ${clip(oneLine(entry.snapshot.objective), 100)}`,
+        data: { traceId: entry.snapshot.traceId, goalId: entry.snapshot.id, phase: "stopped", round: entry.snapshot.round },
+      });
+      stopped.push({ ...entry.snapshot });
+    }
+    return stopped;
+  }
+
+  /** Queues a live steering instruction into a running background goal without restarting it. */
+  steerBackgroundGoal(instruction: string, goalId?: string): BackgroundGoalSnapshot | null {
+    const clean = instruction.trim();
+    if (!clean) return null;
+    const entry = goalId ? this.activeGoals.get(goalId) : [...this.activeGoals.values()].at(-1);
+    if (!entry) return null;
+    entry.steering.push(clean);
+    entry.snapshot.updatedAt = this.now();
+    this.event({
+      kind: "goal.lifecycle",
+      level: "info",
+      msg: `goal steered (${entry.snapshot.id}): ${clip(oneLine(clean), 100)}`,
+      data: { traceId: entry.snapshot.traceId, goalId: entry.snapshot.id, phase: entry.snapshot.phase, round: entry.snapshot.round },
+    });
+    return { ...entry.snapshot };
+  }
+
+  private rememberFinishedGoal(snapshot: BackgroundGoalSnapshot): void {
+    const idx = this.recentGoals.findIndex((g) => g.id === snapshot.id);
+    if (idx >= 0) this.recentGoals.splice(idx, 1);
+    this.recentGoals.unshift({ ...snapshot });
+    if (this.recentGoals.length > MAX_RECENT_BACKGROUND_GOALS) {
+      this.recentGoals.splice(MAX_RECENT_BACKGROUND_GOALS);
+    }
+  }
+
   /** Proactive wake entry used by background sub-assistant ("从助理") for high-signal unaddressed events. */
   emitSideWakeNotice(opts: { topic: string; reason: string; urgency: string; body: string }): void {
     const now = this.now();
@@ -865,6 +941,10 @@ export class Assistant {
 
   close(): void {
     this.closed = true;
+    for (const entry of this.activeGoals.values()) {
+      entry.abort.abort();
+    }
+    this.activeGoals.clear();
     this.telemetryTree.flushAll("assistant_close");
     clearInterval(this.reminderTimer);
     for (const t of this.timers) clearTimeout(t);
@@ -1809,6 +1889,42 @@ export class Assistant {
     const t0 = Date.now();
     const who = [...new Set(this.askers.splice(0))].join(",") || "app";
     const asked = [...this.items].reverse().find((i) => i.role === "user")?.text ?? "";
+    if (isBackgroundGoalStopRequest(asked) && this.activeGoals.size > 0) {
+      const stopped = this.stopBackgroundGoal();
+      const summary = stopped.map((g) => `${g.id}（${clip(oneLine(g.objective), 40)}，已跑 ${g.round} 轮）`).join("；");
+      this.put({
+        id: draftId,
+        ts: this.now(),
+        role: "assistant",
+        text: `已立即停止 ${stopped.length} 个后台长程任务：${summary}。`,
+        via: "text",
+      });
+      this.setBusy(false);
+      return;
+    }
+    const bgParsed = parseBackgroundGoalRequest(asked);
+    if (bgParsed.background && bgParsed.goal.active) {
+      const launched = this.launchBackgroundGoal(asked, who, bgParsed.goal);
+      if (launched.ok) {
+        this.put({
+          id: draftId,
+          ts: this.now(),
+          role: "assistant",
+          text: `已在后台启动长程任务 \`${launched.snapshot.id}\`（追踪 ID \`${launched.snapshot.traceId}\`）：${clip(oneLine(bgParsed.goal.objective), 80)}。\n你可以继续和我正常聊天或切去其他窗口，我会在后台持续执行并推送关键进展；如遇登录或验证码会自动暂停叫你。随时说「查看后台任务」或「停止后台任务」即可控制。`,
+          via: "text",
+        });
+      } else {
+        this.put({
+          id: draftId,
+          ts: this.now(),
+          role: "assistant",
+          text: launched.reason,
+          via: "text",
+        });
+      }
+      this.setBusy(false);
+      return;
+    }
     try {
       const run = await this.run(this.messagesFromThread(), {
         occasion: "text",
@@ -1844,6 +1960,139 @@ export class Assistant {
     } finally {
       this.setBusy(false);
     }
+  }
+
+  /**
+   * Launches a detached background long-horizon goal outside `this.chain`, keeping foreground chat
+   * responsive in parallel while streaming progress milestones and end-to-end telemetry.
+   */
+  private launchBackgroundGoal(
+    asked: string,
+    who: string,
+    goalReq: GoalModeRequest,
+  ): { ok: true; snapshot: BackgroundGoalSnapshot } | { ok: false; reason: string } {
+    if (this.activeGoals.size >= MAX_CONCURRENT_BACKGROUND_GOALS) {
+      const running = [...this.activeGoals.values()].map((e) => e.snapshot.id).join("、");
+      return {
+        ok: false,
+        reason: `当前已有 ${this.activeGoals.size} 个后台长程任务在运行（${running}），请先说「停止后台任务」再启动新任务。`,
+      };
+    }
+    const goalId = `goal_${newId("g")}`;
+    const traceId = `tr_${newId("t")}`;
+    const startedAt = this.now();
+    const abort = new AbortController();
+    const snapshot: BackgroundGoalSnapshot = {
+      id: goalId,
+      traceId,
+      objective: goalReq.objective,
+      phase: "active",
+      round: 0,
+      maxRounds: GOAL_MODE_MAX_ROUNDS,
+      lastStep: "已启动后台长程执行",
+      startedAt,
+      updatedAt: startedAt,
+    };
+    const entry = { snapshot, abort, steering: [] as string[] };
+    this.activeGoals.set(goalId, entry);
+    const seedMessages = this.messagesFromThread();
+    let lastHeartbeatRound = 0;
+
+    this.event({
+      kind: "goal.lifecycle",
+      level: "info",
+      msg: `background goal launched (${goalId}): ${clip(oneLine(goalReq.objective), 120)}`,
+      data: { traceId, goalId, from: who, phase: "active", maxRounds: GOAL_MODE_MAX_ROUNDS },
+    });
+
+    void (async () => {
+      const t0 = Date.now();
+      try {
+        const result = await this.run(seedMessages, {
+          occasion: "text",
+          reportBusy: false,
+          signal: abort.signal,
+          goalId,
+          explicitTraceId: traceId,
+          forceGoal: goalReq,
+          sourceContext: {
+            kind: "chat",
+            excerpt: clip(oneLine(asked), WAKE_SOURCE_EXCERPT_MAX_CHARS) || undefined,
+            at: this.now(),
+          },
+          drainSteering: () => entry.steering.splice(0),
+          onGoalProgress: (prog) => {
+            snapshot.round = prog.round;
+            snapshot.phase = prog.phase;
+            snapshot.lastStep = prog.lastStep;
+            snapshot.updatedAt = this.now();
+            if (
+              prog.handoffPending ||
+              (prog.round > 0 && prog.round - lastHeartbeatRound >= GOAL_PROGRESS_HEARTBEAT_ROUNDS)
+            ) {
+              lastHeartbeatRound = prog.round;
+              const prefix = prog.handoffPending
+                ? `后台任务 \`${goalId}\` 等待你协助（第 ${prog.round}/${prog.maxRounds} 轮）`
+                : `后台任务 \`${goalId}\` 进展（第 ${prog.round}/${prog.maxRounds} 轮）`;
+              this.put({
+                id: newId("a"),
+                ts: this.now(),
+                role: "assistant",
+                text: `${prefix}：${prog.lastStep}`,
+                via: "text",
+              });
+            }
+          },
+        });
+        if (!this.activeGoals.has(goalId) || abort.signal.aborted) return;
+        const said = filterTalk(result.text) || "后台长程任务已完成。";
+        snapshot.phase = "completed";
+        snapshot.endedAt = this.now();
+        snapshot.updatedAt = snapshot.endedAt;
+        snapshot.summary = clip(oneLine(said), 240);
+        this.activeGoals.delete(goalId);
+        this.rememberFinishedGoal(snapshot);
+        this.put({
+          id: newId("a"),
+          ts: this.now(),
+          role: "assistant",
+          text: `后台任务 \`${goalId}\` 已完成（共 ${result.steps.length} 步，追踪 \`${traceId}\`）：\n${said}`,
+          steps: result.steps,
+          via: "text",
+        });
+        this.event({
+          kind: "goal.lifecycle",
+          level: "info",
+          msg: `background goal completed (${goalId}) in ${Date.now() - t0}ms`,
+          data: { traceId, goalId, phase: "completed", round: snapshot.round, steps: result.steps.length, ms: Date.now() - t0 },
+        });
+      } catch (err) {
+        if (!this.activeGoals.has(goalId) || abort.signal.aborted) return;
+        const errMsg = err instanceof Error ? err.message : String(err);
+        snapshot.phase = "failed";
+        snapshot.endedAt = this.now();
+        snapshot.updatedAt = snapshot.endedAt;
+        snapshot.summary = clip(oneLine(errMsg), 200);
+        this.activeGoals.delete(goalId);
+        this.rememberFinishedGoal(snapshot);
+        this.event({
+          kind: "goal.lifecycle",
+          level: "warn",
+          msg: `background goal failed (${goalId}) after ${Date.now() - t0}ms: ${clip(oneLine(errMsg), 180)}`,
+          data: { traceId, goalId, phase: "failed", round: snapshot.round, ms: Date.now() - t0 },
+        });
+        this.put({
+          id: newId("a"),
+          ts: this.now(),
+          role: "assistant",
+          text: `后台任务 \`${goalId}\` 中断（追踪 \`${traceId}\`）：${clip(oneLine(errMsg), 160)}`,
+          error: true,
+          via: "text",
+        });
+      }
+    })();
+
+    return { ok: true, snapshot: { ...snapshot } };
   }
 
   /**
@@ -1946,6 +2195,22 @@ export class Assistant {
       /** Only these tools exist for this run (a wake-up only reads). */
       allow?: Set<string>;
       maxRounds?: number;
+      /** Optional explicit goal ID when launched by the background Goal Runner. */
+      goalId?: string;
+      /** Optional explicit trace ID for end-to-end correlation across Relay → Hostd → Desktop. */
+      explicitTraceId?: string;
+      /** Optional pre-parsed GoalModeRequest (e.g. from background goal launcher). */
+      forceGoal?: GoalModeRequest;
+      /** Optional callback draining live user steering instructions between rounds. */
+      drainSteering?: () => string[];
+      /** Optional progress callback for detached background goal heartbeats. */
+      onGoalProgress?: (info: {
+        round: number;
+        maxRounds: number;
+        phase: "active" | "resting" | "completed" | "blocked";
+        lastStep: string;
+        handoffPending: boolean;
+      }) => void;
     },
   ): Promise<{ text: string; steps: string[]; tools: string[]; guard: string[]; notes: string[]; capturedMemoryIds: string[] }> {
     const steps: string[] = [];
@@ -1953,19 +2218,21 @@ export class Assistant {
     /** What the tools gave back, one clipped line each: the facts a call keeps when the model wrote none. */
     const notes: string[] = [];
     const reportBusy = opts.reportBusy === true;
+    const plugins = this.pluginMap();
+    const webhooks = this.storedWebhooks();
+    const currentUserQuery = latestUserMessageText(messages);
+    const goalReq = opts.forceGoal ?? (opts.occasion === "text" ? parseGoalModeRequest(currentUserQuery) : { active: false, objective: "", criteria: [] });
+    const goalLedger = goalReq.active ? createGoalLedger(goalReq.objective, goalReq.criteria) : null;
+    const goalId = opts.goalId ?? (goalLedger ? `goal_${newId("g")}` : undefined);
     const turn: Turn = {
       occasion: opts.occasion,
       facts: newFacts(),
       sourceContext: opts.sourceContext,
       capturedMemoryIds: [],
+      ...(goalId ? { goalId } : {}),
     };
-    const plugins = this.pluginMap();
-    const webhooks = this.storedWebhooks();
-    const currentUserQuery = latestUserMessageText(messages);
-    const goalReq = opts.occasion === "text" ? parseGoalModeRequest(currentUserQuery) : { active: false, objective: "", criteria: [] };
-    const goalLedger = goalReq.active ? createGoalLedger(goalReq.objective, goalReq.criteria) : null;
     const goalPromptBlock = goalLedger
-      ? `\n\n## 持久目标模式（/goal）\n目标：${goalLedger.objective}\n验收项：${goalLedger.criteria.map((c, i) => `${i + 1}. ${c.description}`).join("；")}\n要求：优先用 browser_act(op="batch") 合并多步操作，遇 canvas/图形按钮用 visual_tags + visual_diff，结束前必须调用 verify 或 visual_diff 核验验收项；若遇真实登录/验证码/人工授权，立刻调用 handoff 进入零消耗等待，不要盲目重复无效动作。`
+      ? `\n\n## 持久目标模式（/goal）\n目标：${goalLedger.objective}\n验收项：${goalLedger.criteria.map((c, i) => `${i + 1}. ${c.description}`).join("；")}\n要求：优先用 browser_act(op="batch") 合并多步操作；看截图估算画面位置点击/拖拽时务必附带 coordSpace="norm1000"（0..1000 比例坐标）避免点出视口外；游戏移动/蓄力可用 press(keys/holdMs) 与 drag(button/steps/durationMs)；遇 canvas/图形按钮用 visual_tags + visual_diff，结束前必须调用 verify 或 visual_diff 核验验收项；若遇真实登录/验证码/人工授权，立刻调用 handoff 进入零消耗等待，不要盲目重复无效动作。`
       : "";
     const recordRecall = opts.occasion === "text" || opts.occasion === "call";
     const system =
@@ -1982,12 +2249,28 @@ export class Assistant {
       goalMode: Boolean(goalLedger),
     });
     const routeEval = currentUserQuery ? evaluateAssistantSelfVsDelegate(currentUserQuery) : null;
-    const rootSpan: AssistantSpanHandle = this.telemetryTree.startTrace("turn", `assistant.${opts.occasion}`, {
-      occasion: opts.occasion,
-      executionMode: this.executionMode,
-      ...(routeEval ? { routeDecision: routeEval.decision, routeCategory: routeEval.category } : {}),
-      toolBudget: tools.length,
-    });
+    const rootSpan: AssistantSpanHandle = this.telemetryTree.startTrace(
+      goalLedger ? "goal" : "turn",
+      `assistant.${opts.occasion}`,
+      {
+        occasion: opts.occasion,
+        executionMode: this.executionMode,
+        ...(goalId ? { goalId, goalMode: true, objective: clip(oneLine(goalLedger!.objective), 120) } : {}),
+        ...(routeEval ? { routeDecision: routeEval.decision, routeCategory: routeEval.category } : {}),
+        toolBudget: tools.length,
+        maxRounds: rounds,
+      },
+      opts.explicitTraceId,
+    );
+    turn.traceId = rootSpan.traceId;
+    if (goalLedger && goalId) {
+      this.event({
+        kind: "goal.lifecycle",
+        level: "info",
+        msg: `goal started (${goalId}): ${clip(oneLine(goalLedger.objective), 100)}`,
+        data: { traceId: rootSpan.traceId, goalId, phase: goalLedger.phase, maxRounds: rounds, criteriaCount: goalLedger.criteria.length },
+      });
+    }
     if (routeEval) {
       const routeSpan = rootSpan.child("router", "route.self_vs_delegate", {
         decision: routeEval.decision,
@@ -2025,33 +2308,63 @@ export class Assistant {
     }
 
     let currentRound = 0;
-    const answer = (override?: { toolChoice?: "auto" | "none" }) => {
+    const answer = async (override?: { toolChoice?: "auto" | "none" }) => {
       let live = "";
       let lastDraft = 0;
       let notedReasoning = false;
-      const compacted = currentRound > 0 ? compactLongHorizonMessages(messages).messages : messages;
-      return this.llm!({
-        system,
-        messages: compacted,
-        tools,
-        toolChoice: override?.toolChoice,
-        maxTokens: opts.occasion === "text" ? TEXT_MAX_OUTPUT_TOKENS : opts.occasion === "call" ? CALL_MAX_OUTPUT_TOKENS : WOKEN_MAX_OUTPUT_TOKENS,
-        signal: opts.signal,
-        onReasoning: () => {
-          if (!live && !notedReasoning && reportBusy) {
-            notedReasoning = true;
-            this.setBusy(true, currentRound > 0 ? "在汇总" : "在思考");
-          }
-        },
-        onText: (d) => {
-          live += d;
-          const t = this.now();
-          if (opts.onDraft && t - lastDraft > 80) {
-            lastDraft = t;
-            opts.onDraft(live, steps);
-          }
-        },
+      const compactRes = currentRound > 0 ? compactLongHorizonMessages(messages) : null;
+      const compacted = compactRes ? compactRes.messages : messages;
+      if (compactRes && (compactRes.compactedImages > 0 || compactRes.compactedSnapshots > 0)) {
+        const compSpan = rootSpan.child("goal", "goal.compact", {
+          round: currentRound,
+          ...(goalId ? { goalId } : {}),
+          compactedImages: compactRes.compactedImages,
+          compactedSnapshots: compactRes.compactedSnapshots,
+          retainedImages: compactRes.retainedImages,
+        });
+        compSpan.end("ok");
+      }
+      let imageCount = 0;
+      for (const m of compacted) {
+        if (Array.isArray(m.content)) {
+          for (const b of m.content) if (b.type === "image") imageCount += 1;
+        }
+      }
+      const modelSpan = rootSpan.child("model", "llm.round", {
+        round: currentRound,
+        ...(goalId ? { goalId } : {}),
+        imageCount,
+        toolChoice: override?.toolChoice ?? "auto",
       });
+      try {
+        const out = await this.llm!({
+          system,
+          messages: compacted,
+          tools,
+          toolChoice: override?.toolChoice,
+          maxTokens: opts.occasion === "text" ? TEXT_MAX_OUTPUT_TOKENS : opts.occasion === "call" ? CALL_MAX_OUTPUT_TOKENS : WOKEN_MAX_OUTPUT_TOKENS,
+          signal: opts.signal,
+          onReasoning: () => {
+            if (!live && !notedReasoning && reportBusy) {
+              notedReasoning = true;
+              this.setBusy(true, currentRound > 0 ? "在汇总" : "在思考");
+            }
+          },
+          onText: (d) => {
+            live += d;
+            const t = this.now();
+            if (opts.onDraft && t - lastDraft > 80) {
+              lastDraft = t;
+              opts.onDraft(live, steps);
+            }
+          },
+        });
+        modelSpan.end("ok", undefined, { model: out.model, stopReason: out.stopReason });
+        return out;
+      } catch (err) {
+        modelSpan.end(opts.signal?.aborted ? "aborted" : "error", err);
+        throw err;
+      }
     };
     let text = "";
     let nudged = false;
@@ -2107,6 +2420,14 @@ export class Assistant {
         let images: Array<{ mimeType: string; data: string }> | undefined;
         let isError = false;
         const input = (call.input ?? {}) as Record<string, unknown>;
+        const toolMod = call.name.startsWith("browser_") ? "browser" : "tool";
+        const toolSpan = rootSpan.child(toolMod, call.name, {
+          round,
+          ...(goalId ? { goalId } : {}),
+          ...(typeof input.op === "string" ? { op: input.op } : {}),
+          ...(typeof input.device === "string" ? { device: input.device } : {}),
+          ...(typeof input.spaceId === "string" ? { spaceId: input.spaceId } : {}),
+        });
         const t0 = Date.now();
         try {
           if (opts.allow && !opts.allow.has(call.name)) throw new Error("这次只看不动手，没有这个工具");
@@ -2114,9 +2435,11 @@ export class Assistant {
           out = r.out;
           step = r.step;
           images = r.images;
+          toolSpan.end("ok", undefined, { step, hasImages: Boolean(images?.length) });
         } catch (e) {
           out = `出错：${(e as Error).message}`;
           isError = true;
+          toolSpan.end("error", e);
         }
         return { call, input, out, step, images, isError, ms: Date.now() - t0 };
       };
@@ -2136,7 +2459,13 @@ export class Assistant {
           kind: "assistant.tool",
           level: item.isError ? "warn" : "info",
           msg: `${opts.occasion} ${item.call.name} ${item.isError ? "failed" : "ok"} ${item.ms}ms${item.isError ? `: ${clip(oneLine(item.out), 200)}` : ""}`,
-          data: { args: argSummary(item.input), result: item.isError ? undefined : clip(oneLine(item.out), 200) },
+          data: {
+            traceId: rootSpan.traceId,
+            ...(goalId ? { goalId } : {}),
+            round,
+            args: argSummary(item.input),
+            result: item.isError ? undefined : clip(oneLine(item.out), 200),
+          },
         });
         if (!item.isError) notes.push(clip(oneLine(item.out), NOTE_CHARS));
         results.push({ type: "tool_result", tool_use_id: item.call.id, content: clip(item.out, 6000), is_error: item.isError || undefined });
@@ -2187,7 +2516,42 @@ export class Assistant {
             ...(handoffBlocked ? { handoffReason: clip(oneLine(outText), NOTE_CHARS) } : {}),
             verifiedSatisfied,
           });
+          this.event({
+            kind: "goal.checkpoint",
+            level: handoffBlocked ? "warn" : "info",
+            msg: `goal(${goalId}) r=${round + 1}/${rounds} ${item.call.name} visual=${visualEffect}${handoffBlocked ? " [handoff]" : ""}`,
+            data: {
+              traceId: rootSpan.traceId,
+              goalId,
+              round: round + 1,
+              tool: item.call.name,
+              ok: !item.isError && !/\bok=false\b/.test(outText),
+              visualEffect,
+              handoffBlocked,
+              verifiedSatisfied,
+              phase: goalLedger.phase,
+            },
+          });
         }
+        const lastStepLabel =
+          outcomes
+            .map((o) => o.step || o.call.name)
+            .filter(Boolean)
+            .join(" / ") || `第 ${round + 1} 轮`;
+        opts.onGoalProgress?.({
+          round: round + 1,
+          maxRounds: rounds,
+          phase: goalLedger.phase,
+          lastStep: lastStepLabel,
+          handoffPending: goalLedger.handoffPending,
+        });
+      }
+      const steered = opts.drainSteering?.() ?? [];
+      if (steered.length > 0) {
+        results.push({
+          type: "text",
+          text: `（主人实时补充指令，请立刻按此调整方向：${steered.join("；")}）`,
+        });
       }
       const isReadOnlyCall = (c: Extract<ContentBlock, { type: "tool_use" }>) => {
         if (READ_ONLY_TOOLS.has(c.name)) return true;
@@ -3521,6 +3885,32 @@ export class Assistant {
         return { out: body || "ok", step: `OpenCU ${toolName}`, ...(images.length ? { images } : {}) };
 
       }
+      case "goal_status": {
+        const list = this.getBackgroundGoals();
+        if (!list.length) return { out: "当前没有运行中或最近的后台长程任务。", step: "查看后台任务" };
+        const lines = list.map(
+          (g) =>
+            `${g.id} | phase=${g.phase} | round=${g.round}/${g.maxRounds} | trace=${g.traceId} | ${clip(oneLine(g.objective), 60)} | 最新=${clip(oneLine(g.lastStep), 60)}`,
+        );
+        return { out: lines.join("\n"), step: "查看后台任务" };
+      }
+      case "goal_steer": {
+        const instruction = typeof input.instruction === "string" ? input.instruction.trim() : "";
+        const targetId = typeof input.goalId === "string" ? input.goalId.trim() : undefined;
+        if (!instruction) throw new Error("goal_steer 需要提供 instruction");
+        const updated = this.steerBackgroundGoal(instruction, targetId);
+        if (!updated) return { out: "当前没有运行中的后台长程任务可调整。", step: "调整后台任务" };
+        return { out: `已向后台任务 ${updated.id} 注入实时指令：${instruction}`, step: "调整后台任务" };
+      }
+      case "goal_stop": {
+        const targetId = typeof input.goalId === "string" ? input.goalId.trim() : undefined;
+        const stopped = this.stopBackgroundGoal(targetId);
+        if (!stopped.length) return { out: "当前没有运行中的后台长程任务。", step: "停止后台任务" };
+        return {
+          out: `已停止 ${stopped.length} 个后台任务：${stopped.map((g) => `${g.id}（已跑 ${g.round} 轮）`).join("、")}`,
+          step: "停止后台任务",
+        };
+      }
       default: {
         const ownerDelegatedBrowserResume = this.isOwnerDelegatedResumeTurn(turn);
         const pluginResult = await executePluginTool(name, input, {
@@ -3532,6 +3922,8 @@ export class Assistant {
           callHost: <T = unknown>(id: string, method: string, params: Record<string, unknown>, timeoutMs?: number) =>
             this.ask(id, method as RpcMethod, params as never, timeoutMs) as unknown as Promise<T>,
           ownerDelegatedBrowserResume,
+          traceId: turn.traceId,
+          goalId: turn.goalId,
           requireConfirm: (opKey, summary, confirmedArg) => {
             if (this.direct(turn)) return null;
             const proposedAt = this.pendingPluginConfirms.get(opKey);
@@ -5941,6 +6333,36 @@ const TOOLS: ToolDef[] = [
         confirmed: { type: "boolean", description: "开启“动手前先问”时，用户明确同意后传 true" },
       },
       required: ["tool"],
+    },
+  },
+  {
+    name: "goal_status",
+    description: "查看当前运行中及最近的后台长程任务状态、轮次、追踪 ID（traceId）与最新进展。",
+    input_schema: {
+      type: "object",
+      properties: {},
+    },
+  },
+  {
+    name: "goal_steer",
+    description: "向正在后台运行的长程任务注入实时纠偏指令（下一轮立即生效，无需中断重启）。",
+    input_schema: {
+      type: "object",
+      properties: {
+        instruction: { type: "string", description: "要注入的实时指令" },
+        goalId: { type: "string", description: "可选目标任务 ID；省略时作用于最新活跃后台任务" },
+      },
+      required: ["instruction"],
+    },
+  },
+  {
+    name: "goal_stop",
+    description: "立即停止正在后台运行的长程任务。",
+    input_schema: {
+      type: "object",
+      properties: {
+        goalId: { type: "string", description: "可选目标任务 ID；省略时停止全部活跃后台任务" },
+      },
     },
   },
 ];

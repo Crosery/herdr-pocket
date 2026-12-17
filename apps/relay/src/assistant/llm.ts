@@ -428,6 +428,38 @@ export async function listModels(t: LlmTarget): Promise<string[]> {
   return [...collected].sort();
 }
 
+/** Default first-byte timeout for text-only streaming LLM responses. */
+export const DEFAULT_FIRST_BYTE_TIMEOUT_MS = 15_000;
+/** Expanded first-byte timeout when vision image blocks are attached (avoids 15s abort-retry storms). */
+export const MULTIMODAL_FIRST_BYTE_TIMEOUT_MS = 45_000;
+/** Default total wall-clock timeout for text-only LLM responses. */
+export const DEFAULT_TOTAL_TIMEOUT_MS = 120_000;
+/** Expanded total timeout when vision image blocks are attached. */
+export const MULTIMODAL_TOTAL_TIMEOUT_MS = 180_000;
+
+/** Returns true if any message in the request carries multimodal image content. */
+export function hasMultimodalImageContent(messages: readonly Msg[]): boolean {
+  for (const m of messages) {
+    if (!Array.isArray(m.content)) continue;
+    for (const b of m.content) {
+      if (b.type === "image") return true;
+    }
+  }
+  return false;
+}
+
+/** Computes effective first-byte timeout: automatically lifts floor to 45s on multimodal vision turns. */
+export function resolveEffectiveFirstByteMs(cfg: LlmConfig, req: LlmRequest): number {
+  const base = cfg.firstByteMs ?? DEFAULT_FIRST_BYTE_TIMEOUT_MS;
+  return hasMultimodalImageContent(req.messages) ? Math.max(base, MULTIMODAL_FIRST_BYTE_TIMEOUT_MS) : base;
+}
+
+/** Computes effective total timeout: automatically lifts floor to 180s on multimodal vision turns. */
+export function resolveEffectiveTotalMs(cfg: LlmConfig, req: LlmRequest): number {
+  const base = cfg.totalMs ?? DEFAULT_TOTAL_TIMEOUT_MS;
+  return hasMultimodalImageContent(req.messages) ? Math.max(base, MULTIMODAL_TOTAL_TIMEOUT_MS) : base;
+}
+
 /** What a protocol needs to know while a stream is read. */
 interface Stream {
   /** Set once the answer has really started (text, a tool call, or reasoning). */
@@ -439,10 +471,12 @@ async function once(t: LlmTarget, cfg: LlmConfig, req: LlmRequest): Promise<LlmR
   const onAbort = () => ac.abort();
   req.signal?.addEventListener("abort", onAbort, { once: true });
   let gotContent = false;
+  const effectiveFirstByteMs = resolveEffectiveFirstByteMs(cfg, req);
+  const effectiveTotalMs = resolveEffectiveTotalMs(cfg, req);
   const firstTimer = setTimeout(() => {
     if (!gotContent) ac.abort();
-  }, cfg.firstByteMs ?? 15_000);
-  const totalTimer = setTimeout(() => ac.abort(), cfg.totalMs ?? 120_000);
+  }, effectiveFirstByteMs);
+  const totalTimer = setTimeout(() => ac.abort(), effectiveTotalMs);
   const label = `${t.provider}:${t.model}`;
   const stream: Stream = { started: () => (gotContent = true) };
   try {

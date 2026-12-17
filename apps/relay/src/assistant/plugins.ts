@@ -430,8 +430,13 @@ export function pluginToolDefs(plugins: AssistantPluginMap, webhooks: AssistantW
                 "type",
                 "select",
                 "press",
+                "key_down",
+                "key_up",
                 "scroll",
                 "drag",
+                "mouse_down",
+                "mouse_up",
+                "mouse_move",
                 "wait",
                 "verify",
                 "tabs",
@@ -448,11 +453,32 @@ export function pluginToolDefs(plugins: AssistantPluginMap, webhooks: AssistantW
             url: { type: "string" },
             target: { type: "string", description: "snapshot 返回的 @eN 引用、text=... 或 CSS 选择器" },
             value: { type: "string" },
-            key: { type: "string" },
-            x: { type: "number", description: "视口 X 坐标（click/hover/drag 或 visual_diff 0..1000 目标点）" },
-            y: { type: "number", description: "视口 Y 坐标（click/hover/drag 或 visual_diff 0..1000 目标点）" },
-            toX: { type: "number", description: "drag 终点 X 坐标" },
-            toY: { type: "number", description: "drag 终点 Y 坐标" },
+            key: { type: "string", description: "单个按键名（如 'w'、'Space'、'Escape'、'Enter'、'ControlOrMeta+a'）" },
+            keys: {
+              type: "array",
+              items: { type: "string" },
+              description: "op='press' 时同时按住的组合键数组（如 ['Shift','w'] 冲刺），配合 holdMs 使用",
+            },
+            holdMs: {
+              type: "number",
+              description: "op='press' 或 'click' 长按毫秒数（0..15000，结束后自动松开，适合游戏移动/蓄力/长按确认）",
+            },
+            button: {
+              type: "string",
+              enum: ["left", "right", "middle"],
+              description: "鼠标按键（click/dblclick/drag/mouse_down/mouse_up，默认 left，右键视角/菜单传 right）",
+            },
+            coordSpace: {
+              type: "string",
+              enum: ["css", "norm1000"],
+              description: "坐标体系：'css'（默认视口像素）或 'norm1000'（0..1000 归一化比例坐标；看截图或 visual_tags 估算画面位置时务必传 'norm1000'，避免点出视口外）",
+            },
+            x: { type: "number", description: "X 坐标（按 coordSpace 解释：css 像素或 norm1000 的 0..1000 比例）" },
+            y: { type: "number", description: "Y 坐标（按 coordSpace 解释：css 像素或 norm1000 的 0..1000 比例）" },
+            toX: { type: "number", description: "drag 终点 X 坐标（按 coordSpace 解释）" },
+            toY: { type: "number", description: "drag 终点 Y 坐标（按 coordSpace 解释）" },
+            steps: { type: "number", description: "drag 插值步数（2..60，平滑转视角/滑动传 16..30）" },
+            durationMs: { type: "number", description: "drag 持续毫秒数（0..10000，平滑转视角/滑块传 300..1200）" },
             deltaX: { type: "number" },
             deltaY: { type: "number" },
             waitKind: { type: "string", enum: ["load", "selector", "url", "timeout", "response", "function", "human"] },
@@ -609,6 +635,10 @@ export interface PluginExecDeps {
   requireConfirm: (opKey: string, summary: string, confirmedArg: boolean) => string | null;
   /** Server-verified flag from the current authentic owner chat turn authorizing browser resume/delegation. */
   ownerDelegatedBrowserResume?: boolean;
+  /** Correlated Relay telemetry trace ID forwarded to Hostd for end-to-end log tracing. */
+  traceId?: string;
+  /** Correlated long-horizon goal ID forwarded to Hostd for end-to-end log tracing. */
+  goalId?: string;
   fetchImpl?: typeof fetch;
   lookup?: LookupFn;
   webSearchConfig?: WebSearchConfig;
@@ -733,6 +763,8 @@ export async function executePluginTool(
       };
       batchResults?: Array<{ index: number; op: string; ok: boolean; code?: string; note?: string; url?: string }>;
       verified?: { satisfied: boolean; reason: string; actual?: Record<string, unknown> };
+      viewport?: { width: number; height: number };
+      resolvedPoint?: { x: number; y: number; coordSpace: "css" | "norm1000"; outOfBounds?: boolean };
       tabs?: Array<{ label: string; title: string; url: string; active: boolean }>;
       timeline?: unknown[];
       requests?: unknown[];
@@ -752,10 +784,18 @@ export async function executePluginTool(
         ...(typeof input.target === "string" ? { target: input.target } : {}),
         ...(typeof input.value === "string" ? { value: input.value } : {}),
         ...(typeof input.key === "string" ? { key: input.key } : {}),
+        ...(Array.isArray(input.keys) ? { keys: input.keys.filter((k): k is string => typeof k === "string") } : {}),
+        ...(typeof input.holdMs === "number" && Number.isFinite(input.holdMs) ? { holdMs: input.holdMs } : {}),
+        ...(input.button === "left" || input.button === "right" || input.button === "middle" ? { button: input.button } : {}),
+        ...(input.coordSpace === "css" || input.coordSpace === "norm1000" ? { coordSpace: input.coordSpace } : {}),
         ...(typeof input.x === "number" && Number.isFinite(input.x) ? { x: input.x } : {}),
         ...(typeof input.y === "number" && Number.isFinite(input.y) ? { y: input.y } : {}),
         ...(typeof input.toX === "number" && Number.isFinite(input.toX) ? { toX: input.toX } : {}),
         ...(typeof input.toY === "number" && Number.isFinite(input.toY) ? { toY: input.toY } : {}),
+        ...(typeof input.steps === "number" && Number.isFinite(input.steps) ? { steps: input.steps } : {}),
+        ...(typeof input.durationMs === "number" && Number.isFinite(input.durationMs) ? { durationMs: input.durationMs } : {}),
+        ...(typeof deps.traceId === "string" && deps.traceId ? { traceId: deps.traceId } : {}),
+        ...(typeof deps.goalId === "string" && deps.goalId ? { goalId: deps.goalId } : {}),
         ...(typeof input.deltaX === "number" && Number.isFinite(input.deltaX) ? { deltaX: input.deltaX } : {}),
         ...(typeof input.deltaY === "number" && Number.isFinite(input.deltaY) ? { deltaY: input.deltaY } : {}),
         ...(typeof input.waitKind === "string" ? { waitKind: input.waitKind } : {}),
@@ -810,7 +850,11 @@ export async function executePluginTool(
     }
 
     const handoffTag = r.ownership === "agentHandoff" ? " [ownership=agentHandoff]" : "";
-    const statusHeader = `ok=${r.ok}${r.code ? ` code=${r.code}` : ""} spaceId=${r.spaceId} page=${r.page} ownership=${r.ownership}${handoffTag}`;
+    const viewportTag = r.viewport ? ` viewport=${r.viewport.width}x${r.viewport.height}` : "";
+    const pointTag = r.resolvedPoint
+      ? ` resolved=(${r.resolvedPoint.x},${r.resolvedPoint.y},${r.resolvedPoint.coordSpace}${r.resolvedPoint.outOfBounds ? ",OUT_OF_BOUNDS" : ""})`
+      : "";
+    const statusHeader = `ok=${r.ok}${r.code ? ` code=${r.code}` : ""} spaceId=${r.spaceId} page=${r.page} ownership=${r.ownership}${viewportTag}${pointTag}${handoffTag}`;
     const batchLines =
       Array.isArray(r.batchResults) && r.batchResults.length > 0
         ? `batchResults=${r.batchResults

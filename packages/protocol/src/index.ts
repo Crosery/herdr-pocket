@@ -1987,6 +1987,22 @@ export interface RpcMethods {
       y?: number;
       toX?: number;
       toY?: number;
+      /** Coordinate space for `(x, y)` / `(toX, toY)`: `"css"` (default CSS viewport px) or `"norm1000"` (`0..1000` normalized to viewport). */
+      coordSpace?: "css" | "norm1000";
+      /** Mouse button for `click` / `dblclick` / `drag` / `mouse_down` / `mouse_up` (defaults to `"left"`). */
+      button?: "left" | "right" | "middle";
+      /** Sustained key/mouse press duration in milliseconds (bounded safely; auto-releases on finish/abort). */
+      holdMs?: number;
+      /** Simultaneous multi-key chord hold list for `op: "press"` with `holdMs` (e.g. `["Shift", "w"]`). */
+      keys?: string[];
+      /** Smooth interpolation step count for `op: "drag"` (defaults to 8). */
+      steps?: number;
+      /** Smooth drag duration in milliseconds for `op: "drag"` (e.g. camera pan / slider swipe). */
+      durationMs?: number;
+      /** Optional Relay trace ID for end-to-end Relay → Hostd → Desktop telemetry correlation. */
+      traceId?: string;
+      /** Optional long-horizon Goal ID for end-to-end telemetry correlation. */
+      goalId?: string;
       agentKey?: string;
       /** Caller role: `"user"` for direct human UI toolbar actions, `"agent"` (default) for automated callers. */
       actor?: "agent" | "user";
@@ -2090,6 +2106,15 @@ export interface RpcMethods {
         changedRatio: number;
         digest: string;
         baselineDigest?: string;
+      };
+      /** Current CSS viewport dimensions reported so callers never guess coordinate bounds. */
+      viewport?: { width: number; height: number };
+      /** Resolved CSS pixel coordinates after optional `norm1000` mapping, plus out-of-bounds diagnostic. */
+      resolvedPoint?: {
+        x: number;
+        y: number;
+        coordSpace: "css" | "norm1000";
+        outOfBounds?: boolean;
       };
     };
   };
@@ -2494,7 +2519,12 @@ export type BrowserActOp =
   | "doctor"
   | "batch"
   | "visual_tags"
-  | "visual_diff";
+  | "visual_diff"
+  | "key_down"
+  | "key_up"
+  | "mouse_down"
+  | "mouse_up"
+  | "mouse_move";
 
 export interface BrowserCursorOverlay {
   x: number;

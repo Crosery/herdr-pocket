@@ -1144,12 +1144,12 @@ export function FileTree({
   const [ctxMenu, setCtxMenu] = useState<{ x: number; y: number; path: string; name: string; absPath?: string; isDir: boolean } | null>(null);
   const [deleteTarget, setDeleteTarget] = useState<{ path: string; name: string; isDir: boolean } | null>(null);
   const [deleting, setDeleting] = useState(false);
-  const [searchMode, setSearchMode] = useState<WorkspaceSearchMode>("files");
   const [searchQuery, setSearchQuery] = useState("");
   const [searchCaseSensitive, setSearchCaseSensitive] = useState(false);
   const [searchLoading, setSearchLoading] = useState(false);
   const [searchError, setSearchError] = useState<string | null>(null);
-  const [searchResult, setSearchResult] = useState<WorkspaceSearchResultPayload | null>(null);
+  const [fileSearchResult, setFileSearchResult] = useState<WorkspaceSearchResultPayload | null>(null);
+  const [contentSearchResult, setContentSearchResult] = useState<WorkspaceSearchResultPayload | null>(null);
   const searchSeqRef = useRef(0);
   const searchInputRef = useRef<HTMLInputElement | null>(null);
 
@@ -1370,20 +1370,22 @@ export function FileTree({
   }, []);
 
   const runWorkspaceSearchNow = useCallback(
-    async (queryText: string, mode: WorkspaceSearchMode, caseSensitive: boolean) => {
+    async (queryText: string, caseSensitive: boolean) => {
       const trimmed = queryText.trim();
       const seq = ++searchSeqRef.current;
       if (!trimmed) {
         setSearchLoading(false);
         setSearchError(null);
-        setSearchResult(null);
+        setFileSearchResult(null);
+        setContentSearchResult(null);
         return;
       }
       const curAgent = agentRef.current;
       const curRoot = rootPath || curAgent.cwd;
       setSearchLoading(true);
       setSearchError(null);
-      try {
+
+      const runSingleMode = async (mode: WorkspaceSearchMode): Promise<WorkspaceSearchResultPayload> => {
         let res: WorkspaceSearchResultPayload | null = null;
         const canUseLocalRust = Boolean(
           native.available() && curRoot && localHostId && localHostId === curAgent.deviceId,
@@ -1424,15 +1426,43 @@ export function FileTree({
             includeHidden: files.showHidden,
           });
         }
+        return res;
+      };
+
+      try {
+        const [filesSettled, contentSettled] = await Promise.allSettled([
+          runSingleMode("files"),
+          runSingleMode("content"),
+        ]);
         if (seq !== searchSeqRef.current) return;
-        setSearchResult(res);
+        const nextFiles = filesSettled.status === "fulfilled" ? filesSettled.value : null;
+        const nextContent = contentSettled.status === "fulfilled" ? contentSettled.value : null;
+        if (!nextFiles && !nextContent) {
+          const firstErr =
+            filesSettled.status === "rejected"
+              ? filesSettled.reason
+              : contentSettled.status === "rejected"
+                ? contentSettled.reason
+                : new Error("搜索失败");
+          const msg = fileError(firstErr);
+          logger.warn("files", "files.search.failed", { mode: "all", error: msg });
+          setSearchError(msg);
+          setFileSearchResult(null);
+          setContentSearchResult(null);
+          setSearchLoading(false);
+          return;
+        }
+        setFileSearchResult(nextFiles);
+        setContentSearchResult(nextContent);
+        setSearchError(null);
         setSearchLoading(false);
       } catch (err) {
         if (seq !== searchSeqRef.current) return;
         const msg = fileError(err);
-        logger.warn("files", "files.search.failed", { mode, error: msg });
+        logger.warn("files", "files.search.failed", { mode: "all", error: msg });
         setSearchError(msg);
-        setSearchResult(null);
+        setFileSearchResult(null);
+        setContentSearchResult(null);
         setSearchLoading(false);
       }
     },
@@ -1445,20 +1475,22 @@ export function FileTree({
       searchSeqRef.current += 1;
       setSearchLoading(false);
       setSearchError(null);
-      setSearchResult(null);
+      setFileSearchResult(null);
+      setContentSearchResult(null);
       return;
     }
     const timer = window.setTimeout(() => {
-      void runWorkspaceSearchNow(trimmed, searchMode, searchCaseSensitive);
+      void runWorkspaceSearchNow(trimmed, searchCaseSensitive);
     }, FILE_TREE_SEARCH_DEBOUNCE_MS);
     return () => window.clearTimeout(timer);
-  }, [runWorkspaceSearchNow, searchCaseSensitive, searchMode, searchQuery]);
+  }, [runWorkspaceSearchNow, searchCaseSensitive, searchQuery]);
 
   useEffect(() => {
     // Reset stale search results when switching to another workspace root.
     searchSeqRef.current += 1;
     setSearchQuery("");
-    setSearchResult(null);
+    setFileSearchResult(null);
+    setContentSearchResult(null);
     setSearchError(null);
     setSearchLoading(false);
   }, [agent.key]);
@@ -1469,8 +1501,6 @@ export function FileTree({
       const detail = (ev as CustomEvent<{ agentKey?: string; query?: string; mode?: WorkspaceSearchMode }>).detail;
       if (!detail?.query) return;
       if (detail.agentKey && detail.agentKey !== agentRef.current.key) return;
-      const nextMode: WorkspaceSearchMode = detail.mode === "content" ? "content" : "files";
-      setSearchMode(nextMode);
       setSearchQuery(detail.query);
       requestAnimationFrame(() => searchInputRef.current?.focus());
     };
@@ -1535,63 +1565,12 @@ export function FileTree({
           padding: "6px 8px 7px",
           borderBottom: "1px solid var(--divider)",
           display: "flex",
-          flexDirection: "column",
+          alignItems: "center",
           gap: 5,
           background: "var(--surface)",
         }}
       >
-        <div style={{ display: "flex", alignItems: "center", gap: 4, minWidth: 0 }}>
-          <div className="segmented" role="tablist" aria-label="工作区搜索模式" style={{ flex: 1, minWidth: 0 }}>
-            <button
-              type="button"
-              role="tab"
-              aria-selected={searchMode === "files"}
-              className={searchMode === "files" ? "on" : undefined}
-              data-testid="file-tree-search-mode-files"
-              onClick={() => setSearchMode("files")}
-              style={{ flex: 1, fontSize: 11, padding: "3px 6px", display: "inline-flex", alignItems: "center", justifyContent: "center", gap: 4 }}
-            >
-              <FileSearch size={11.5} />
-              <span>搜文件名</span>
-            </button>
-            <button
-              type="button"
-              role="tab"
-              aria-selected={searchMode === "content"}
-              className={searchMode === "content" ? "on" : undefined}
-              data-testid="file-tree-search-mode-content"
-              onClick={() => setSearchMode("content")}
-              style={{ flex: 1, fontSize: 11, padding: "3px 6px", display: "inline-flex", alignItems: "center", justifyContent: "center", gap: 4 }}
-            >
-              <Search size={11.5} />
-              <span>搜文件内容</span>
-            </button>
-          </div>
-          {searchMode === "content" ? (
-            <button
-              type="button"
-              aria-label="区分大小写"
-              aria-pressed={searchCaseSensitive}
-              title="区分大小写"
-              onClick={() => setSearchCaseSensitive((v) => !v)}
-              className="tree-refresh-btn mono"
-              style={{
-                padding: "0 5px",
-                minWidth: 24,
-                height: 24,
-                fontSize: 10.5,
-                fontWeight: 700,
-                borderRadius: 6,
-                border: `1px solid ${searchCaseSensitive ? "var(--primary)" : "var(--divider)"}`,
-                background: searchCaseSensitive ? "var(--accent-soft)" : "transparent",
-                color: searchCaseSensitive ? "var(--accent-text)" : "var(--muted)",
-              }}
-            >
-              Aa
-            </button>
-          ) : null}
-        </div>
-        <div style={{ position: "relative", display: "flex", alignItems: "center", minWidth: 0 }}>
+        <div style={{ position: "relative", display: "flex", alignItems: "center", minWidth: 0, flex: 1 }}>
           <Search
             size={12}
             aria-hidden="true"
@@ -1609,11 +1588,12 @@ export function FileTree({
                 setSearchQuery("");
               } else if (ev.key === "Enter" && searchQuery.trim()) {
                 ev.preventDefault();
-                void runWorkspaceSearchNow(searchQuery, searchMode, searchCaseSensitive);
+                void runWorkspaceSearchNow(searchQuery, searchCaseSensitive);
               }
             }}
-            placeholder={searchMode === "files" ? "搜索工作区文件名…" : "全文搜索文件内容…"}
-            aria-label={searchMode === "files" ? "搜索工作区文件名" : "全文搜索文件内容"}
+            placeholder="搜索文件名或内容…"
+            aria-label="同时搜文件名与搜文件内容"
+            title="一次输入同时搜文件名与搜文件内容"
             data-testid="file-tree-search-input"
             style={{
               height: 28,
@@ -1646,181 +1626,230 @@ export function FileTree({
             </button>
           ) : null}
         </div>
+        <button
+          type="button"
+          aria-label="区分大小写"
+          aria-pressed={searchCaseSensitive}
+          title="区分大小写（作用于文件内容检索）"
+          onClick={() => setSearchCaseSensitive((v) => !v)}
+          className="tree-refresh-btn mono"
+          style={{
+            padding: "0 5px",
+            minWidth: 26,
+            height: 28,
+            fontSize: 10.5,
+            fontWeight: 700,
+            borderRadius: 6,
+            flexShrink: 0,
+            border: `1px solid ${searchCaseSensitive ? "var(--primary)" : "var(--divider)"}`,
+            background: searchCaseSensitive ? "var(--accent-soft)" : "transparent",
+            color: searchCaseSensitive ? "var(--accent-text)" : "var(--muted)",
+          }}
+        >
+          Aa
+        </button>
       </div>
       {searchActive ? (
         <div data-testid="file-tree-search-results" style={{ display: "flex", flexDirection: "column", minWidth: 0 }}>
           {searchLoading ? (
-            <div className="tree-note" style={{ paddingLeft: 10 }}>正在搜索…</div>
+            <div className="tree-note" style={{ paddingLeft: 10 }}>正在全搜文件名与内容…</div>
           ) : searchError ? (
             <div className="tree-note err" style={{ paddingLeft: 10 }}>
               <span>{searchError}</span>
               <button
                 type="button"
                 className="link-btn"
-                onClick={() => void runWorkspaceSearchNow(searchQuery, searchMode, searchCaseSensitive)}
+                onClick={() => void runWorkspaceSearchNow(searchQuery, searchCaseSensitive)}
               >
                 重试
               </button>
             </div>
-          ) : searchResult && searchMode === "files" ? (
+          ) : fileSearchResult || contentSearchResult ? (
             <>
-              <div
-                className="tree-note mono"
-                style={{ padding: "4px 10px", display: "flex", justifyContent: "space-between", fontSize: 10.5 }}
-              >
-                <span>
-                  {searchResult.fileHits?.length ?? 0}
-                  {searchResult.truncated ? "+" : ""} 个文件
-                </span>
-                <span>{searchResult.engine} · {searchResult.tookMs}ms</span>
-              </div>
-              {!(searchResult.fileHits?.length) ? (
-                <div className="tree-note" style={{ paddingLeft: 10 }}>没有匹配的文件</div>
-              ) : (
-                searchResult.fileHits.map((hit) => {
-                  const parentDir = parentDirOfPath(hit.relPath);
+              {(() => {
+                const fileHits = fileSearchResult?.fileHits ?? [];
+                const contentHits = contentSearchResult?.contentHits ?? [];
+                const totalTookMs = Math.max(fileSearchResult?.tookMs ?? 0, contentSearchResult?.tookMs ?? 0);
+                const engineLabel = fileSearchResult?.engine || contentSearchResult?.engine || "search";
+                if (!fileHits.length && !contentHits.length) {
                   return (
-                    <div
-                      key={hit.relPath}
-                      role="button"
-                      tabIndex={0}
-                      className="tree-row"
-                      title={hit.relPath}
-                      style={{ paddingLeft: 10, paddingRight: 8, gap: 6, minWidth: 0 }}
-                      onClick={(ev) => {
-                        if (ev.altKey && onOpenSplit) {
-                          ev.preventDefault();
-                          onOpenSplit(hit.relPath, hit.name, ev.shiftKey ? "down" : "right", hit.absPath);
-                          return;
-                        }
-                        onOpen(hit.relPath, hit.name, hit.absPath);
-                      }}
-                      onKeyDown={(ev) => {
-                        if (ev.key === "Enter" || ev.key === " ") {
-                          ev.preventDefault();
-                          onOpen(hit.relPath, hit.name, hit.absPath);
-                        }
-                      }}
-                    >
-                      <FileTypeIcon name={hit.name} isDir={false} size={14} />
-                      <div style={{ display: "flex", flexDirection: "column", minWidth: 0, flex: 1 }}>
-                        <div style={{ display: "flex", alignItems: "center", gap: 5, minWidth: 0 }}>
-                          <span className="truncate" style={{ fontWeight: hit.exact ? 600 : 500 }}>{hit.name}</span>
-                          {hit.exact ? (
-                            <span
-                              style={{
-                                fontSize: 9.5,
-                                padding: "0 4px",
-                                borderRadius: 4,
-                                background: "var(--accent-soft)",
-                                color: "var(--accent-text)",
-                                flexShrink: 0,
-                              }}
-                            >
-                              精确
-                            </span>
-                          ) : null}
-                        </div>
-                        {parentDir ? (
-                          <span className="mono truncate" style={{ fontSize: 10.5, color: "var(--faint)" }}>
-                            {parentDir}
-                          </span>
-                        ) : null}
-                      </div>
+                    <div className="tree-note" style={{ paddingLeft: 10 }}>
+                      没有匹配的文件名或内容（{engineLabel} · {totalTookMs}ms）
                     </div>
                   );
-                })
-              )}
-            </>
-          ) : searchResult && searchMode === "content" ? (
-            <>
-              <div
-                className="tree-note mono"
-                style={{ padding: "4px 10px", display: "flex", justifyContent: "space-between", fontSize: 10.5 }}
-              >
-                <span>
-                  {searchResult.contentHits?.length ?? 0}
-                  {searchResult.truncated ? "+" : ""} 处匹配
-                </span>
-                <span>{searchResult.engine} · {searchResult.tookMs}ms</span>
-              </div>
-              {!(searchResult.contentHits?.length) ? (
-                <div className="tree-note" style={{ paddingLeft: 10 }}>没有匹配的内容</div>
-              ) : (
-                searchResult.contentHits.map((hit, idx) => {
-                  const parts = splitHighlightedSnippet(hit.text, hit.matchStart, hit.matchEnd);
-                  return (
+                }
+                return (
+                  <>
                     <div
-                      key={`${hit.relPath}:${hit.line}:${hit.column}:${idx}`}
-                      role="button"
-                      tabIndex={0}
-                      className="tree-row"
-                      title={`${hit.relPath}:${hit.line}`}
-                      style={{
-                        padding: "5px 8px 5px 10px",
-                        height: "auto",
-                        alignItems: "flex-start",
-                        flexDirection: "column",
-                        gap: 2,
-                        minWidth: 0,
-                        borderBottom: "1px solid color-mix(in srgb, var(--divider) 55%, transparent)",
-                      }}
-                      onClick={() => {
-                        openFileTab(agent.key, hit.relPath, hit.name, {
-                          absPath: hit.absPath,
-                          line: hit.line,
-                        });
-                      }}
-                      onKeyDown={(ev) => {
-                        if (ev.key === "Enter" || ev.key === " ") {
-                          ev.preventDefault();
-                          openFileTab(agent.key, hit.relPath, hit.name, {
-                            absPath: hit.absPath,
-                            line: hit.line,
-                          });
-                        }
-                      }}
+                      className="tree-note mono"
+                      style={{ padding: "4px 10px", display: "flex", justifyContent: "space-between", fontSize: 10.5 }}
                     >
-                      <div style={{ display: "flex", alignItems: "center", gap: 5, width: "100%", minWidth: 0 }}>
-                        <FileTypeIcon name={hit.name} isDir={false} size={13} />
-                        <span className="truncate" style={{ fontSize: 11.5, fontWeight: 600 }}>{hit.name}</span>
-                        <span
-                          className="mono"
+                      <span>
+                        文件 {fileHits.length}{fileSearchResult?.truncated ? "+" : ""} · 内容 {contentHits.length}{contentSearchResult?.truncated ? "+" : ""}
+                      </span>
+                      <span>{engineLabel} · {totalTookMs}ms</span>
+                    </div>
+                    {fileHits.length > 0 ? (
+                      <>
+                        <div
+                          className="tree-note"
                           style={{
-                            fontSize: 10,
-                            color: "var(--accent-text)",
-                            background: "var(--accent-soft)",
-                            padding: "0 4px",
-                            borderRadius: 4,
-                            flexShrink: 0,
+                            padding: "3px 10px 2px",
+                            fontSize: 10.5,
+                            fontWeight: 600,
+                            color: "var(--muted)",
+                            borderTop: "1px solid color-mix(in srgb, var(--divider) 65%, transparent)",
                           }}
                         >
-                          :{hit.line}
-                        </span>
-                      </div>
-                      <div
-                        className="mono truncate"
-                        style={{ width: "100%", fontSize: 11, color: "var(--muted)", lineHeight: 1.4 }}
-                      >
-                        <span>{parts.before}</span>
-                        {parts.match ? (
-                          <mark
-                            style={{
-                              background: "var(--accent-soft)",
-                              color: "var(--ink)",
-                              borderRadius: 2,
-                              padding: "0 1px",
-                            }}
-                          >
-                            {parts.match}
-                          </mark>
-                        ) : null}
-                        <span>{parts.after}</span>
-                      </div>
-                    </div>
-                  );
-                })
-              )}
+                          文件名命中（{fileHits.length}{fileSearchResult?.truncated ? "+" : ""}）
+                        </div>
+                        {fileHits.map((hit) => {
+                          const parentDir = parentDirOfPath(hit.relPath);
+                          return (
+                            <div
+                              key={hit.relPath}
+                              role="button"
+                              tabIndex={0}
+                              className="tree-row"
+                              title={hit.relPath}
+                              style={{ paddingLeft: 10, paddingRight: 8, gap: 6, minWidth: 0 }}
+                              onClick={(ev) => {
+                                if (ev.altKey && onOpenSplit) {
+                                  ev.preventDefault();
+                                  onOpenSplit(hit.relPath, hit.name, ev.shiftKey ? "down" : "right", hit.absPath);
+                                  return;
+                                }
+                                onOpen(hit.relPath, hit.name, hit.absPath);
+                              }}
+                              onKeyDown={(ev) => {
+                                if (ev.key === "Enter" || ev.key === " ") {
+                                  ev.preventDefault();
+                                  onOpen(hit.relPath, hit.name, hit.absPath);
+                                }
+                              }}
+                            >
+                              <FileTypeIcon name={hit.name} isDir={false} size={14} />
+                              <div style={{ display: "flex", flexDirection: "column", minWidth: 0, flex: 1 }}>
+                                <div style={{ display: "flex", alignItems: "center", gap: 5, minWidth: 0 }}>
+                                  <span className="truncate" style={{ fontWeight: hit.exact ? 600 : 500 }}>{hit.name}</span>
+                                  {hit.exact ? (
+                                    <span
+                                      style={{
+                                        fontSize: 9.5,
+                                        padding: "0 4px",
+                                        borderRadius: 4,
+                                        background: "var(--accent-soft)",
+                                        color: "var(--accent-text)",
+                                        flexShrink: 0,
+                                      }}
+                                    >
+                                      精确
+                                    </span>
+                                  ) : null}
+                                </div>
+                                {parentDir ? (
+                                  <span className="mono truncate" style={{ fontSize: 10.5, color: "var(--faint)" }}>
+                                    {parentDir}
+                                  </span>
+                                ) : null}
+                              </div>
+                            </div>
+                          );
+                        })}
+                      </>
+                    ) : null}
+                    {contentHits.length > 0 ? (
+                      <>
+                        <div
+                          className="tree-note"
+                          style={{
+                            padding: "5px 10px 2px",
+                            fontSize: 10.5,
+                            fontWeight: 600,
+                            color: "var(--muted)",
+                            borderTop: "1px solid color-mix(in srgb, var(--divider) 65%, transparent)",
+                          }}
+                        >
+                          文件内容命中（{contentHits.length}{contentSearchResult?.truncated ? "+" : ""}）
+                        </div>
+                        {contentHits.map((hit, idx) => {
+                          const parts = splitHighlightedSnippet(hit.text, hit.matchStart, hit.matchEnd);
+                          return (
+                            <div
+                              key={`${hit.relPath}:${hit.line}:${hit.column}:${idx}`}
+                              role="button"
+                              tabIndex={0}
+                              className="tree-row"
+                              title={`${hit.relPath}:${hit.line}`}
+                              style={{
+                                padding: "5px 8px 5px 10px",
+                                height: "auto",
+                                alignItems: "flex-start",
+                                flexDirection: "column",
+                                gap: 2,
+                                minWidth: 0,
+                                borderBottom: "1px solid color-mix(in srgb, var(--divider) 55%, transparent)",
+                              }}
+                              onClick={() => {
+                                openFileTab(agent.key, hit.relPath, hit.name, {
+                                  absPath: hit.absPath,
+                                  line: hit.line,
+                                });
+                              }}
+                              onKeyDown={(ev) => {
+                                if (ev.key === "Enter" || ev.key === " ") {
+                                  ev.preventDefault();
+                                  openFileTab(agent.key, hit.relPath, hit.name, {
+                                    absPath: hit.absPath,
+                                    line: hit.line,
+                                  });
+                                }
+                              }}
+                            >
+                              <div style={{ display: "flex", alignItems: "center", gap: 5, width: "100%", minWidth: 0 }}>
+                                <FileTypeIcon name={hit.name} isDir={false} size={13} />
+                                <span className="truncate" style={{ fontSize: 11.5, fontWeight: 600 }}>{hit.name}</span>
+                                <span
+                                  className="mono"
+                                  style={{
+                                    fontSize: 10,
+                                    color: "var(--accent-text)",
+                                    background: "var(--accent-soft)",
+                                    padding: "0 4px",
+                                    borderRadius: 4,
+                                    flexShrink: 0,
+                                  }}
+                                >
+                                  :{hit.line}
+                                </span>
+                              </div>
+                              <div
+                                className="mono truncate"
+                                style={{ width: "100%", fontSize: 11, color: "var(--muted)", lineHeight: 1.4 }}
+                              >
+                                <span>{parts.before}</span>
+                                {parts.match ? (
+                                  <mark
+                                    style={{
+                                      background: "var(--accent-soft)",
+                                      color: "var(--ink)",
+                                      borderRadius: 2,
+                                      padding: "0 1px",
+                                    }}
+                                  >
+                                    {parts.match}
+                                  </mark>
+                                ) : null}
+                                <span>{parts.after}</span>
+                              </div>
+                            </div>
+                          );
+                        })}
+                      </>
+                    ) : null}
+                  </>
+                );
+              })()}
             </>
           ) : null}
         </div>
