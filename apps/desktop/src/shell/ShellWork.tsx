@@ -13,6 +13,7 @@ import { PortalTabPane } from "../components/PortalTabPane";
 import { AiBrowserFloatingPiP } from "../components/AiBrowserFloatingPiP";
 import { AiBrowserTabPane } from "../components/AiBrowserTabPane";
 import { countBrowserTopbarSummary } from "../lib/browserTabBadges";
+import { expandAll, floatingDockStore, FLOATING_DOCK_WORKSPACE_KEY } from "../lib/floatingDock";
 import { logBadgeReconcile } from "../lib/browserDiagTelemetry";
 import {
   browserHubCacheStore,
@@ -960,6 +961,20 @@ export const ShellTabs = memo(function ShellTabs({ onNewTerminal, onNewAgent, pa
       ),
     [deletedSpaceKeys, hubSpacesByHost, onlineHostIds, polledHostIds, portalItems, tabs, visibleNativeBrowserSpaces],
   );
+  const tuckedFloatingMode = floatingDockStore.use((dock): "" | "normal" | "urgent" => {
+    const portals = Object.values(livePortalItemsMap);
+    let tuckedCount = 0;
+    let urgent = false;
+    for (const it of portals) {
+      if (!it.aiBrowserSpaceId && !it.computerUse) continue;
+      const key = it.agentKey || FLOATING_DOCK_WORKSPACE_KEY;
+      if (dock.tuckedByAgent[key] || dock.tuckedByAgent[FLOATING_DOCK_WORKSPACE_KEY]) {
+        tuckedCount += 1;
+        if ((it.computerUse?.ownership ?? it.aiBrowserOwnership) === "agentHandoff") urgent = true;
+      }
+    }
+    return tuckedCount > 0 ? (urgent ? "urgent" : "normal") : "";
+  });
   const browserRunningCount = Math.max(browserAgentSpaces.running, browserTopbarSummary.running);
   const browserHandoffCount = Math.max(browserAgentSpaces.handoff, browserTopbarSummary.handoff);
   const browserTotalCount = Math.max(browserTopbarSummary.totalSpaces, browserRunningCount);
@@ -1516,6 +1531,19 @@ export const ShellTabs = memo(function ShellTabs({ onNewTerminal, onNewAgent, pa
       </div>
       <div className="v3-tabs-drag-gap" aria-hidden="true" />
       <div className="v3-tabs-right" data-tour="tabs-right-panels">
+        {tuckedFloatingMode ? (
+          <button
+            type="button"
+            className={`v3-panel-btn v3-asst-pip-restore${tuckedFloatingMode === "urgent" ? " is-urgent" : ""}`}
+            data-testid="workbench-pip-restore-btn"
+            title="一键展开已收起的悬浮窗"
+            aria-label={tuckedFloatingMode === "urgent" ? "展开等你接管悬浮窗" : "展开悬浮窗"}
+            onClick={() => expandAll()}
+          >
+            <span className="v3-asst-pip-restore-dot" aria-hidden="true" />
+            <span>{tuckedFloatingMode === "urgent" ? "等你接管 · 展开浮窗" : "展开浮窗"}</span>
+          </button>
+        ) : null}
         {returnToAssistantFromAgent ? (
           <button
             type="button"

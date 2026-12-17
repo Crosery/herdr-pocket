@@ -55,7 +55,7 @@ import {
 import { ASSISTANT_CU_AGENT_KEY } from "../lib/aiBrowserPip";
 import { useClientConfig } from "../lib/config";
 import { pluginStore } from "../lib/extensions";
-import { floatingDockStore, setAgentFloatingTucked } from "../lib/floatingDock";
+import { expandAll, floatingDockStore, FLOATING_DOCK_WORKSPACE_KEY, setAgentFloatingTucked } from "../lib/floatingDock";
 import { portalStore } from "../lib/portalClient";
 import { AiBrowserFloatingPiP, AssistantInlineBrowserContext } from "./AiBrowserFloatingPiP";
 import { AiBrowserTabPane } from "./AiBrowserTabPane";
@@ -582,7 +582,7 @@ export const PureAssistantStage = memo(function PureAssistantStage() {
   const assistantPortal = portalStore.use((s) => {
     let best: PortalItem | null = null;
     for (const it of Object.values(s.itemsById)) {
-      if (it.agentKey !== ASSISTANT_CU_AGENT_KEY) continue;
+      if (it.agentKey && it.agentKey !== ASSISTANT_CU_AGENT_KEY) continue;
       if (!it.aiBrowserSpaceId && !it.computerUse) continue;
       if (!best) {
         best = it;
@@ -595,7 +595,13 @@ export const PureAssistantStage = memo(function PureAssistantStage() {
     }
     return best;
   });
-  const pipTucked = floatingDockStore.use((s) => Boolean(s.tuckedByAgent[ASSISTANT_CU_AGENT_KEY]));
+  const pipTucked = floatingDockStore.use((s) =>
+    Boolean(
+      s.tuckedByAgent[ASSISTANT_CU_AGENT_KEY] ||
+        s.tuckedByAgent[FLOATING_DOCK_WORKSPACE_KEY] ||
+        (assistantPortal?.agentKey ? s.tuckedByAgent[assistantPortal.agentKey] : false),
+    ),
+  );
   const portalTargetStillExists = portalStore.use((s) =>
     inlineBrowser?.kind === "portal" ? Boolean(s.itemsById[inlineBrowser.portalId]) : true,
   );
@@ -667,7 +673,9 @@ export const PureAssistantStage = memo(function PureAssistantStage() {
   const restoreTuckedPip = useCallback(() => {
     autoTuckedPipRef.current = false;
     setProfileOpen(false);
+    expandAll();
     setAgentFloatingTucked(ASSISTANT_CU_AGENT_KEY, false);
+    setAgentFloatingTucked(FLOATING_DOCK_WORKSPACE_KEY, false);
   }, []);
   const inlineBrowserCtx = useMemo(
     () => ({
@@ -817,10 +825,8 @@ export const PureAssistantStage = memo(function PureAssistantStage() {
   const tuckedBrowserLabel =
     assistantPortal && pipTucked && !inlineBrowser
       ? assistantPortalOwnership === "agentHandoff"
-        ? "等你接管"
-        : assistantPortal.computerUse
-          ? "桌面浮窗"
-          : "浏览器浮窗"
+        ? "等你接管 · 展开浮窗"
+        : "展开浮窗"
       : null;
   const tuckedBrowserUrgent = Boolean(tuckedBrowserLabel && assistantPortalOwnership === "agentHandoff");
   return (

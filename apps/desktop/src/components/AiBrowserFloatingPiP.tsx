@@ -982,6 +982,12 @@ export function AiBrowserFloatingPiP(props: AiBrowserFloatingPiPProps = {}) {
         <div
           className="aib-pip-head"
           onPointerDown={(ev) => startGesture(ev)}
+          onClick={(ev) => {
+            if (collapsed && !(ev.target as HTMLElement | null)?.closest(".aib-pip-actions")) {
+              emitPipAction("expand", activeItem);
+              setCollapsed(false);
+            }
+          }}
           onDoubleClick={() => {
             setBox(INITIAL_BOX);
             emitPipAction("snap_dock", activeItem);
@@ -1019,7 +1025,7 @@ export function AiBrowserFloatingPiP(props: AiBrowserFloatingPiPProps = {}) {
             <PocketHintButton
               type="button"
               className="aib-pip-btn is-icon"
-              tooltip="收进顶栏"
+              tooltip="收进顶栏（点顶栏「展开浮窗」一键还原）"
               aria-label="收入顶栏（不遮挡）"
               data-testid="aib-pip-tuck-btn"
               onClick={() => {

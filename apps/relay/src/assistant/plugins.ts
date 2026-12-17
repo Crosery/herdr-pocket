@@ -440,7 +440,6 @@ export function pluginToolDefs(plugins: AssistantPluginMap, webhooks: AssistantW
                 "visual_tags",
                 "visual_diff",
                 "handoff",
-                "takeover",
                 "resume",
                 "popout",
                 "finish",
@@ -491,7 +490,8 @@ export function pluginToolDefs(plugins: AssistantPluginMap, webhooks: AssistantW
       },
       {
         name: "browser_run",
-        description: "在电脑内置 AI 浏览器中执行一段多步异步 JS 操作流脚本（支持 taskSpace / page.goto / fill / press / click / waitForEvent('popup') / waitForResponse）。",
+        description:
+          "在电脑内置 AI 浏览器中执行一段多步异步 JS 操作流脚本。用法：taskSpace 是异步函数（不是对象，严禁调用 taskSpace.pages()），先 const sp = await taskSpace(spaceId); 或直接使用已绑定的 page（支持 page.goto / fill / press / click / waitForEvent('popup') / waitForResponse）。",
         input_schema: {
           type: "object",
           properties: {
@@ -615,7 +615,7 @@ export interface PluginExecDeps {
 }
 
 const OWNER_BROWSER_DELEGATION_RE =
-  /(?:你(?:这边|直接|自己|来|去|帮我|先)?(?:去)?(?:操作|点击|点一下|点掉|点进去|点同意|点确认|点按钮|继续|处理|完成|接管|同意|确认)|(?:不用|不需要|别让|不必)我(?:来|去|帮|帮你|亲自|手动)?(?:接管|操作|点|点击|处理)|交给你(?:来|去|继续|操作|点|处理)?|交还给你|还给你(?:来|去)?(?:操作|点|继续)?|你直接点|帮我点(?:一下|掉|同意|确认)?|继续(?:操作|点击|执行|浏览器)|(?:you|assistant)\s+(?:click|operate|handle|continue|resume|take\s+over)|(?:resume|continue)\s+(?:the\s+)?browser|no\s+need\s+for\s+me\s+to\s+take\s+over)/i;
+  /(?:你(?:这边|直接|自己|来|去|帮我|先|接着|继续)?(?:去)?(?:操作|点击|点一下|点掉|点进去|点同意|点确认|点按钮|继续|处理|完成|接管|同意|确认|肝)|帮我(?:长程)?(?:去)?肝|长程(?:去)?(?:肝|刷|执行|操作|跑)|接着(?:肝|操作|点)|把浏览器(?:控制权)?(?:交还|交)?给你|(?:不用|不需要|别让|不必)我(?:来|去|帮|帮你|亲自|手动)?(?:接管|操作|点|点击|处理|肝)|交给你(?:来|去|继续|操作|点|处理|肝)?|交还给你|还给你(?:来|去)?(?:操作|点|继续|肝)?|你直接点|帮我点(?:一下|掉|同意|确认)?|继续(?:操作|点击|执行|浏览器|肝)|(?:you|assistant)\s+(?:click|operate|handle|continue|resume|take\s+over)|(?:resume|continue)\s+(?:the\s+)?browser|no\s+need\s+for\s+me\s+to\s+take\s+over)/i;
 
 const OWNER_BROWSER_HANDS_OFF_RE =
   /(?:^|[，,。！!？?\s])(?:停下|急停|别动|不要动|别点|不要点|我自己来|我来操作|我亲自来|先别操作|stop\s+now|don't\s+(?:click|touch|operate)|hands\s+off)/i;
@@ -671,6 +671,12 @@ export async function executePluginTool(
     if (!deps.plugins.browser) throw new Error("小羊网页协作插件未开启，请先在「设置 › 插件中心」启用");
     const op = typeof input.op === "string" ? input.op.trim() : "";
     if (!op) throw new Error("需要 op");
+    if (op === "takeover") {
+      return {
+        out: "错误：takeover 是用户手动接管操作，会把浏览器控制权锁给人类并冻结 AI。AI 要恢复操作请调用 op='resume'；遇到真实登录/验证码需要人类协助时才调用 op='handoff'。",
+        step: "拦截误用 takeover",
+      };
+    }
     const id = deps.resolveDevice(input.device);
     const isReadOnlyBrowserOp =
       BROWSER_ACT_READ_ONLY_OPS.has(op) &&

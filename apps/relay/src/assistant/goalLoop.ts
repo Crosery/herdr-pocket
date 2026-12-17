@@ -27,6 +27,13 @@ export const DEFAULT_MAX_OLD_SNAPSHOT_CHARS = 600;
 const RECENT_UNCOMPACTED_TOOL_TURNS = 2;
 /** Leading slash-command matcher for persistent goal mode (`/goal <objective>`), rejecting file paths. */
 const GOAL_COMMAND_RE = /^\/goal(?:\s+([\s\S]+))?$/i;
+/** Natural-language long-horizon / continuous-execution phrasing (Chinese & English). */
+const NATURAL_GOAL_INTENT_RE =
+  /(?:长程(?:去)?(?:肝|刷|执行|操作|跑|完成|处理|做|推进|跟进)|持续(?:模式|执行|运行|操作|肝|刷|跟进|推进)|一直(?:做|跑|肝|刷|执行|操作|推进)到|帮我(?:长程)?(?:去)?肝|直到(?:完成|成功|打完|做完|搞定|结束|通关)|做完(?:再|才)停|不要中途停|keep\s+going\s+until|long[- ]horizon)/i;
+const NATURAL_GOAL_NEGATION_RE =
+  /(?:^|[，,。！!？?\s])(?:不要|别|停止|暂停|取消)(?:长程|持续|继续|执行|肝|刷)|(?:停下|先停|算了|stop\s+now|cancel\s+goal)/i;
+const FUTURE_PROMISE_BLUFF_RE =
+  /(?:我就(?:从|去|开始|接着|继续)|接下来我(?:去|来|会|继续)|我马上(?:点|去|开始|继续)|我(?:继续|接着)(?:肝|做|执行|操作))/;
 const GOAL_CRITERIA_SPLIT_RE = /(?:^|\n)\s*(?:[-*•]|\d+[.)])\s+([^\n]+)/g;
 const GOAL_INLINE_CRITERIA_RE = /(?:验收(?:标准|条件)?|criteria|checks?)\s*[:：]\s*([\s\S]+)$/i;
 
@@ -154,6 +161,9 @@ export function parseGoalModeRequest(
   if (m) {
     active = true;
     body = (m[1] ?? "").trim();
+  } else if (!active && NATURAL_GOAL_INTENT_RE.test(trimmed) && !NATURAL_GOAL_NEGATION_RE.test(trimmed)) {
+    active = true;
+    body = trimmed;
   }
   if (!active || !body) {
     return { active: false, objective: "", criteria: [] };
@@ -352,6 +362,9 @@ export function evaluateStopHookGate(
   }
   if (hasUnchecked) {
     issues.push(`仍有未核验通过的验收项：${uncheckedCriteria.map((c, i) => `${i + 1}) ${c}`).join("；")}。`);
+  }
+  if (FUTURE_PROMISE_BLUFF_RE.test(proposedFinalText)) {
+    issues.push("禁止口头承诺“我就接着做/马上点”后直接结束回合！请立刻继续调用工具推进下一步，直到验收通过或遇真实登录/人工门禁调用 handoff。");
   }
 
   const draftHint = proposedFinalText.trim()
