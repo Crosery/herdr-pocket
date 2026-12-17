@@ -1603,10 +1603,10 @@ export class Host {
   private async refreshNames(): Promise<void> {
     let names: AppNames;
     try {
-      names = await this.app.names();
+      names = await this.app.names(this.hc.terminals);
     } catch (e) {
       if (e instanceof NoDesktopApp) return;
-      const fallback = this.app.namesFromDocs();
+      const fallback = this.app.namesFromDocs(this.hc.terminals);
       if (!fallback || (this.names && fallback.spaces.size === 0)) return;
       names = fallback;
     }

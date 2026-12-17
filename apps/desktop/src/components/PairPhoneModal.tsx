@@ -3,8 +3,8 @@ import { Copy, RefreshCw, Smartphone } from "lucide-react";
 import { matchedViewer } from "../lib/onboarding";
 import type { DeviceKind, PairCode } from "@herdr-pocket/protocol";
 import { PocketButton, PocketModal, useToast } from "./PocketUI";
-import { copyToClipboard } from "../lib/bridge";
-import { createPairCode, getActiveToken } from "../lib/relay";
+import { copyToClipboard, getLocalPairCode, isTauri, type LocalPairCode } from "../lib/bridge";
+import { createPairCode, getActiveToken, normalizeServer } from "../lib/relay";
 import { isMockServer } from "../lib/mock";
 import { liveStore, settingsStore } from "../lib/store";
 import { subscribeSecondTick } from "../lib/energyClock";
@@ -92,6 +92,51 @@ function mmss(ms: number): string {
   return `${Math.floor(s / 60)}:${String(s % 60).padStart(2, "0")}`;
 }
 
+export interface PairCodeFallbackOptions {
+  server: string;
+  token: string | null;
+  kind: DeviceKind;
+  allowLocalFallback: boolean;
+  createRemote: (server: string, token: string, kind?: DeviceKind) => Promise<PairCode>;
+  getLocal: () => Promise<LocalPairCode>;
+}
+
+/**
+ * Issues a pairing code via the active viewer session first; if the webview/viewer HTTP call
+ * fails (e.g. WKWebView ATS on plain `http://` relays or transient viewer auth loss) on desktop,
+ * seamlessly falls back to the local hostd native `hostd_local_pair_code` path when targeting
+ * the same relay server.
+ */
+export async function resolvePairCodeWithLocalFallback(opts: PairCodeFallbackOptions): Promise<PairCode> {
+  const { server, token, kind, allowLocalFallback, createRemote, getLocal } = opts;
+  let primaryErr: unknown = null;
+  if (token || isMockServer(server)) {
+    try {
+      return await createRemote(server, token || "", kind);
+    } catch (err) {
+      primaryErr = err;
+    }
+  } else {
+    primaryErr = new Error("请重新连接服务器");
+  }
+
+  if (allowLocalFallback && kind === "viewer" && !isMockServer(server)) {
+    try {
+      const local = await getLocal();
+      if (local?.code && normalizeServer(local.server) === normalizeServer(server)) {
+        return {
+          code: local.code,
+          link: local.link,
+          expiresAt: local.expiresAt,
+        };
+      }
+    } catch {
+      // Keep primary error when local fallback is unavailable or points to a different relay.
+    }
+  }
+  throw primaryErr instanceof Error ? primaryErr : new Error(String(primaryErr ?? "无法生成配对码"));
+}
+
 /** One request per visible invitation. Server, device kind or refresh changes invalidate all earlier replies. */
 export function useInvitation(kind: DeviceKind, open = true) {
   const server = settingsStore.use(s => s.server);
@@ -105,8 +150,14 @@ export function useInvitation(kind: DeviceKind, open = true) {
     let active = true;
     const token = getActiveToken();
     void (async () => {
-      if (!token && !isMockServer(server)) throw Error("请重新连接服务器");
-      const pair = await createPairCode(server, token || "", kind);
+      const pair = await resolvePairCodeWithLocalFallback({
+        server,
+        token,
+        kind,
+        allowLocalFallback: isTauri(),
+        createRemote: createPairCode,
+        getLocal: getLocalPairCode,
+      });
       if (!active) return;
       const QRCode = await import("qrcode");
       const qr = await QRCode.toDataURL(pair.link, { width: 400, margin: 1, color: { dark: "#2B2236", light: "#FFFFFF" } });

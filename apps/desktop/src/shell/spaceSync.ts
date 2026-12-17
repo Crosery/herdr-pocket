@@ -74,6 +74,46 @@ function summarizeSpaceAgents(
   };
 }
 
+const SIDEBAR_GARBLED_RE = /\uFFFD|[\uD800-\uDBFF](?![\uDC00-\uDFFF])|(?<![\uD800-\uDBFF])[\uDC00-\uDFFF]/g;
+
+export function hasGarbledSidebarChars(raw: string): boolean {
+  if (!raw) return false;
+  SIDEBAR_GARBLED_RE.lastIndex = 0;
+  return SIDEBAR_GARBLED_RE.test(raw);
+}
+
+/** Strips UTF-8 replacement tofu (`U+FFFD`) and lone UTF-16 surrogates from sidebar labels. */
+export function sanitizeSidebarDisplayName(raw: string): string {
+  if (!raw) return "";
+  return raw.replace(SIDEBAR_GARBLED_RE, "").trim();
+}
+
+/**
+ * Recovers a corrupted space name (such as `"原生构建\uFFFD\uFFFD"`) using clean candidate names
+ * from live agents/spaces on the same host (recovering `"原生构建者"`), or cleanly strips `U+FFFD`.
+ */
+export function recoverCorruptedSidebarSpaceName(
+  rawName: string,
+  candidateCleanNames: Iterable<string>,
+): string {
+  const trimmed = rawName.trim();
+  if (!trimmed) return "";
+  if (!hasGarbledSidebarChars(trimmed)) return trimmed;
+  const cleanPrefix = sanitizeSidebarDisplayName(trimmed);
+  if (cleanPrefix) {
+    let best = "";
+    for (const candRaw of candidateCleanNames) {
+      const cand = candRaw.trim();
+      if (!cand || hasGarbledSidebarChars(cand)) continue;
+      if (cand.startsWith(cleanPrefix) && cand.length > best.length) {
+        best = cand;
+      }
+    }
+    if (best) return best;
+  }
+  return cleanPrefix;
+}
+
 /**
  * Builds the sidebar spaces list for one computer:
  * 1. Exact order from Herdr App's `spaces.list` (including 0-agent / empty spaces and `color`).
@@ -85,11 +125,25 @@ export function buildHostSpaces(
   hostAgents: readonly Agent[],
   devices: Record<string, Device>,
 ): SidebarSpace[] {
-  const per = new Map<string, Agent[]>();
+  const rawSpaces = hostSpaces ?? [];
+  const cleanCandidates: string[] = [];
+  for (let i = 0; i < rawSpaces.length; i++) {
+    const n = rawSpaces[i]!.name.trim();
+    if (n && !hasGarbledSidebarChars(n)) cleanCandidates.push(n);
+  }
   for (let i = 0; i < hostAgents.length; i++) {
     const a = hostAgents[i]!;
     if (a.deviceId !== hostId) continue;
     const sp = agentSpace(a)?.trim() ?? "";
+    if (sp && !hasGarbledSidebarChars(sp)) cleanCandidates.push(sp);
+  }
+
+  const per = new Map<string, Agent[]>();
+  for (let i = 0; i < hostAgents.length; i++) {
+    const a = hostAgents[i]!;
+    if (a.deviceId !== hostId) continue;
+    const rawSp = agentSpace(a)?.trim() ?? "";
+    const sp = recoverCorruptedSidebarSpaceName(rawSp, cleanCandidates);
     if (!sp) continue;
     const list = per.get(sp);
     if (list) list.push(a);
@@ -98,14 +152,18 @@ export function buildHostSpaces(
 
   const out: SidebarSpace[] = [];
   const consumed = new Set<string>();
-  const rawSpaces = hostSpaces ?? [];
-  const hasNamedSpaces = rawSpaces.some((s) => s.name.trim() !== "" && s.name.trim() !== "~");
+  const emittedNames = new Set<string>();
+  const hasNamedSpaces = rawSpaces.some((s) => {
+    const n = recoverCorruptedSidebarSpaceName(s.name, cleanCandidates);
+    return n !== "" && n !== "~";
+  });
   const hostOnline = devices[hostId]?.online !== false;
 
   for (let i = 0; i < rawSpaces.length; i++) {
     const sp = rawSpaces[i]!;
-    const name = sp.name.trim();
-    if (!name) continue;
+    const name = recoverCorruptedSidebarSpaceName(sp.name, cleanCandidates);
+    if (!name || emittedNames.has(name)) continue;
+    emittedNames.add(name);
     const list = per.get(name) ?? [];
     if (per.has(name)) consumed.add(name);
     // Suppress ghost `~` placeholder spaces (including those reported by older hostd versions)

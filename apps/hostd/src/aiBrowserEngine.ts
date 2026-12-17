@@ -1984,6 +1984,77 @@ export class AiBrowserEngine {
     return null;
   }
 
+  private async tryOwnerDelegatedResume(
+    sp: ManagedSpace,
+    label: string,
+    reqAgentKey: string | undefined,
+    sess?: CdpSession,
+  ): Promise<{ resumed: true } | { resumed: false; err: RpcResult<"browser.act"> }> {
+    const activePg = sp.pages.find((p) => p.label === sp.activePage) ?? sp.pages[0];
+    const activeSess = sess ?? (activePg ? sp.pool.get(activePg.portalKey) : undefined);
+    if (activeSess) {
+      const liveGate = await activeSess
+        .evalJson<string | null>(`(${buildPageHelperBootstrap()}).detectAuthGate()`)
+        .catch(() => null);
+      if (typeof liveGate === "string" && liveGate.trim()) {
+        const reason = liveGate.trim();
+        sp.ownership = "agentHandoff";
+        sp.handoffReason = reason;
+        sp.authState = "needs_human";
+        this.setSpaceAuthBlackout(sp, true);
+        this.emitSpaceChanged(sp);
+        return {
+          resumed: false,
+          err: {
+            ok: false,
+            code: "TAKEN_OVER",
+            spaceId: sp.id,
+            page: activePg?.label ?? label,
+            portalId: sp.portalId,
+            url: activeSess.url,
+            title: activeSess.title,
+            ownership: sp.ownership,
+            authState: sp.authState,
+            revision: sp.revision,
+            ...(activePg ? { documentGeneration: activePg.documentGeneration } : {}),
+            handoffReason: reason,
+            note: `${reason}（检测到真实密码/验证码组件，仍需由用户手动完成）`,
+          },
+        };
+      }
+    }
+    const prevOwnership = sp.ownership;
+    sp.ownership = "agentWorking";
+    sp.handoffReason = undefined;
+    if (sp.authBlackout) {
+      this.setSpaceAuthBlackout(sp, false);
+      sp.authState = sp.browserContextId ? "anonymous" : "ready";
+    }
+    this.bindSpaceOwner(sp, reqAgentKey);
+    sp.statusText = "按主人指令继续操作";
+    sp.revision += 1;
+    sp.updatedAt = Date.now();
+    this.recordTimelineEntry(sp, {
+      op: "resume",
+      page: sp.activePage,
+      pageEpoch: activePg?.documentGeneration ?? 1,
+      startedAt: Date.now(),
+      durationMs: 0,
+      ok: true,
+      ownership: sp.ownership,
+      networkCount: 0,
+      networkFailedCount: 0,
+      networkSample: [],
+      consoleErrors: [],
+    });
+    this.emitOwnershipTransitionLog("resume", sp, prevOwnership, "agentWorking", {
+      actor: "user",
+      trigger: "owner_chat_resume",
+    });
+    this.emitSpaceChanged(sp);
+    return { resumed: true };
+  }
+
   private checkTakeoverFreeze(
     sp: ManagedSpace,
     pageLabel: string,
@@ -2955,6 +3026,10 @@ export class AiBrowserEngine {
         if (revErr) return revErr;
         const leaseErr = this.checkLeaseConflict(sp, targetLabel, params.actor, reqAgentKey);
         if (leaseErr) return leaseErr;
+        if (!isUserActor && sp.ownership !== "agentWorking" && params.ownerDelegatedResume === true) {
+          const delegated = await this.tryOwnerDelegatedResume(sp, targetLabel, reqAgentKey);
+          if (!delegated.resumed) return delegated.err;
+        }
         const freezeErr = this.checkTakeoverFreeze(sp, targetLabel, params.actor);
         if (freezeErr) return freezeErr;
       }
@@ -3211,6 +3286,20 @@ export class AiBrowserEngine {
       const leaseErr = this.checkLeaseConflict(sp, label, params.actor, reqAgentKey);
       if (leaseErr) return leaseErr;
       if ((sp.ownership === "user" || sp.ownership === "agentHandoff") && !isUserActor) {
+        if (params.ownerDelegatedResume === true) {
+          const delegated = await this.tryOwnerDelegatedResume(sp, label, reqAgentKey);
+          if (!delegated.resumed) return delegated.err;
+          return {
+            ok: true,
+            spaceId: sp.id,
+            page: label,
+            portalId: sp.portalId,
+            ownership: "agentWorking",
+            authState: sp.authState,
+            revision: sp.revision,
+            note: "已按主人指令恢复 AI 操作权",
+          };
+        }
         return {
           ok: false,
           code: "TAKEN_OVER",
@@ -3460,6 +3549,10 @@ export class AiBrowserEngine {
     if (!isReadOnly) {
       const leaseErr = this.checkLeaseConflict(sp, pg.label, params.actor, reqAgentKey, pg, sess);
       if (leaseErr) return leaseErr;
+      if (!isUserActor && sp.ownership !== "agentWorking" && params.ownerDelegatedResume === true) {
+        const delegated = await this.tryOwnerDelegatedResume(sp, pg.label, reqAgentKey, sess);
+        if (!delegated.resumed) return delegated.err;
+      }
       const freezeErr = this.checkTakeoverFreeze(sp, pg.label, params.actor, pg, sess);
       if (freezeErr) return freezeErr;
     }

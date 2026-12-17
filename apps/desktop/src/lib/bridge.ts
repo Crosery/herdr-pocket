@@ -269,6 +269,37 @@ export async function getLocalPairCode(): Promise<LocalPairCode> {
   }
 }
 
+export interface NativeRelayHttpRequest {
+  server: string;
+  path: string;
+  method?: string;
+  token?: string;
+  body?: string;
+  timeoutMs?: number;
+}
+
+export interface NativeRelayHttpResponse {
+  status: number;
+  bodyText: string;
+}
+
+/**
+ * Native Tauri HTTP fallback for relay `/v1/*` requests when WKWebView `fetch()` is blocked by
+ * ATS (for example plain `http://` self-hosted relays). Returns `null` outside Tauri.
+ */
+export async function relayHttpRequestNative(
+  req: NativeRelayHttpRequest,
+): Promise<NativeRelayHttpResponse | null> {
+  if (!isTauri()) return null;
+  try {
+    return await tauriInvoke<NativeRelayHttpResponse>("relay_http_request", { req });
+  } catch (err) {
+    const e = err as { code?: string; message?: string } | string;
+    if (typeof e === "string") throw Object.assign(new Error(e), { code: "offline" });
+    throw Object.assign(new Error(e?.message || "中转请求失败"), { code: e?.code || "offline" });
+  }
+}
+
 export interface SystemNotificationOptions {
   subtitle?: string;
   osSound?: "default" | "none";

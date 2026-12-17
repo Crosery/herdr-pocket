@@ -1878,6 +1878,12 @@ export interface RpcMethods {
       fastOpen?: boolean;
       /** Optional exact stage viewport (`width × height × dpr`) applied BEFORE first frame so opening a space never flashes at 1280×820. */
       viewport?: { width: number; height: number; dpr?: number };
+      /**
+       * Server-verified flag set ONLY by Relay when the owner explicitly instructed the assistant in
+       * the current chat turn to take back control and click/operate the browser directly. Still
+       * strictly refused if the live page contains a password, OTP, or CAPTCHA auth gate.
+       */
+      ownerDelegatedResume?: boolean;
       method?: string;
       headers?: Record<string, string>;
       body?: string;

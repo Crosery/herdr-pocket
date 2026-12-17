@@ -10753,6 +10753,104 @@ html[data-app-focused="false"] .ext-detail-stage,
 .is-centered-dot .v3-asst-body.is-centered:not(.is-exclusive)[data-rail="drawer"] .asst-stage-lower {
   padding-right: 516px;
 }
+.is-centered-dot .v3-asst-body.is-centered:not(.is-exclusive)[data-rail="browser"] .asst-stage-lower {
+  padding-right: min(56%, 720px);
+}
+.v3-asst-pip-restore {
+  height: 26px;
+  padding: 0 9px;
+  border-radius: 999px;
+  font-size: calc(11.5px * var(--ts, 1));
+  font-weight: 560;
+  gap: 6px;
+  color: var(--ink);
+  background: color-mix(in srgb, var(--surface-2) 86%, transparent);
+  border: 1px solid color-mix(in srgb, var(--divider) 90%, transparent);
+}
+.v3-asst-pip-restore:hover {
+  background: var(--surface-2);
+}
+.v3-asst-pip-restore-dot {
+  width: 6px;
+  height: 6px;
+  border-radius: 999px;
+  background: var(--accent);
+  flex: none;
+}
+.v3-asst-pip-restore.is-urgent {
+  border-color: color-mix(in srgb, #f59e0b 48%, var(--divider));
+  background: color-mix(in srgb, #f59e0b 10%, var(--surface));
+}
+.v3-asst-pip-restore.is-urgent .v3-asst-pip-restore-dot {
+  background: #f59e0b;
+}
+.is-centered-dot .v3-asst-body > .v3-asst-inline-browser {
+  position: relative;
+  flex: 1 1 54%;
+  box-sizing: border-box;
+  min-width: 0;
+  min-height: 0;
+  width: min(54%, 700px);
+  max-width: calc(100% - 24px);
+  margin-top: 8px;
+  margin-right: 16px;
+  margin-bottom: 16px;
+  border: 1px solid var(--divider);
+  border-radius: 18px;
+  background: var(--surface);
+  box-shadow: 0 6px 24px color-mix(in srgb, var(--ink) 8%, transparent);
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+  z-index: 3;
+}
+.is-centered-dot .v3-asst-body:not(.is-exclusive) > .v3-asst-inline-browser {
+  position: absolute;
+  top: 0;
+  right: 0;
+  bottom: 0;
+}
+.is-centered-dot .v3-asst-body.is-exclusive > .v3-asst-inline-browser {
+  width: calc(100% - 24px);
+  margin-inline: auto;
+}
+.v3-asst-inline-browser-head {
+  flex: none;
+  height: 40px;
+  padding: 0 10px 0 14px;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  border-bottom: 1px solid var(--divider);
+  background: color-mix(in srgb, var(--surface-2) 60%, var(--surface));
+}
+.v3-asst-inline-browser-title {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  min-width: 0;
+  font-size: calc(12.5px * var(--ts, 1));
+  font-weight: 600;
+  color: var(--ink);
+}
+.v3-asst-inline-browser-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  flex: none;
+}
+.v3-asst-inline-browser-body {
+  flex: 1 1 auto;
+  min-height: 0;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  position: relative;
+}
+.aib-pip-stage.is-inline-clickable {
+  cursor: pointer;
+}
 .is-centered-dot .v3-asst-body > :is(.v3-dot-card, .v3-dot-drawer) {
   position: relative;
   flex: none;

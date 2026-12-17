@@ -534,6 +534,104 @@ async fn hostd_local_pair_code() -> Result<LocalPairCode, CmdError> {
     Ok(out)
 }
 
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct RelayHttpRequest {
+    server: String,
+    path: String,
+    method: Option<String>,
+    token: Option<String>,
+    body: Option<String>,
+    timeout_ms: Option<u64>,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct RelayHttpResponse {
+    status: u16,
+    body_text: String,
+}
+
+const RELAY_HTTP_MIN_TIMEOUT_MS: u64 = 1_000;
+const RELAY_HTTP_DEFAULT_TIMEOUT_MS: u64 = 12_000;
+const RELAY_HTTP_MAX_TIMEOUT_MS: u64 = 60_000;
+const RELAY_HTTP_MAX_RESPONSE_BYTES: usize = 4 * 1024 * 1024;
+
+pub(crate) fn validate_relay_http_target(server: &str, path: &str) -> Result<String, CmdError> {
+    let base = net::safe_server(server);
+    let parsed_base = url::Url::parse(&base).map_err(|_| {
+        CmdError::new("bad_request", "无效的服务器地址")
+    })?;
+    match parsed_base.scheme() {
+        "http" | "https" if parsed_base.has_host() => {}
+        _ => return Err(CmdError::new("bad_request", "仅支持 http:// 或 https:// 服务器地址")),
+    }
+    let clean_path = path.trim();
+    if !(clean_path.starts_with("/v1/") || clean_path.starts_with("/p/"))
+        || clean_path.starts_with("//")
+        || clean_path.contains('\r')
+        || clean_path.contains('\n')
+    {
+        return Err(CmdError::new("bad_request", "不支持的中转接口路径"));
+    }
+    let path_without_query = clean_path.split('?').next().unwrap_or(clean_path);
+    if path_without_query.contains('@') || path_without_query.contains("..") {
+        return Err(CmdError::new("bad_request", "中转接口路径包含非法字符"));
+    }
+    Ok(format!("{base}{clean_path}"))
+}
+
+/// Native HTTP relay fallback using OS TLS/HTTP (`reqwest`), bypassing macOS WKWebView ATS
+/// restrictions on plain `http://` self-hosted relays without ever logging bearer tokens.
+#[tauri::command]
+async fn relay_http_request(req: RelayHttpRequest) -> Result<RelayHttpResponse, CmdError> {
+    let url = validate_relay_http_target(&req.server, &req.path)?;
+    let method_str = req.method.as_deref().unwrap_or("GET").trim().to_ascii_uppercase();
+    let method = match method_str.as_str() {
+        "GET" => reqwest::Method::GET,
+        "POST" => reqwest::Method::POST,
+        "PUT" => reqwest::Method::PUT,
+        "PATCH" => reqwest::Method::PATCH,
+        "DELETE" => reqwest::Method::DELETE,
+        _ => return Err(CmdError::new("bad_request", "不支持的 HTTP 方法")),
+    };
+    let timeout_ms = req
+        .timeout_ms
+        .unwrap_or(RELAY_HTTP_DEFAULT_TIMEOUT_MS)
+        .clamp(RELAY_HTTP_MIN_TIMEOUT_MS, RELAY_HTTP_MAX_TIMEOUT_MS);
+    let mut builder = net::client()
+        .request(method, &url)
+        .header(reqwest::header::CONTENT_TYPE, "application/json")
+        .timeout(Duration::from_millis(timeout_ms));
+    if let Some(token) = req.token.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        builder = builder.bearer_auth(token);
+    }
+    if let Some(body) = req.body {
+        builder = builder.body(body);
+    }
+    let res = builder.send().await.map_err(|e| {
+        logging::warn(
+            "relay.http",
+            "native relay HTTP fallback failed",
+            json!({
+                "server": net::origin(&req.server),
+                "method": method_str,
+                "timeout": e.is_timeout(),
+            }),
+        );
+        CmdError::new("offline", offline_message(&req.server))
+    })?;
+    let status = res.status().as_u16();
+    let bytes = res.bytes().await.map_err(|_| {
+        CmdError::new("offline", offline_message(&req.server))
+    })?;
+    if bytes.len() > RELAY_HTTP_MAX_RESPONSE_BYTES {
+        return Err(CmdError::new("internal", "中转服务响应体积超出限制"));
+    }
+    let body_text = String::from_utf8_lossy(&bytes).into_owned();
+    Ok(RelayHttpResponse { status, body_text })
+}
+
 fn on_setup(app: &mut tauri::App) -> Result<(), Box<dyn std::error::Error>> {
     let handle = app.handle().clone();
     let cfg_file = config::load_at_startup();
@@ -790,6 +888,7 @@ pub fn run() {
             clear_auth,
             hostd_status,
             hostd_local_pair_code,
+            relay_http_request,
             local_host_device_id,
             commands::local_direct_bootstrap,
             runtime_arch,
@@ -1461,5 +1560,22 @@ mod tests {
             super::webview_permission_response("browser-1", PermissionKind::Microphone),
             PermissionResponse::Default
         ));
+    }
+
+    #[test]
+    fn validate_relay_http_target_allows_http_v1_and_blocks_ssrf_paths() {
+        assert_eq!(
+            super::validate_relay_http_target("http://198.51.100.19/", "/v1/pair/codes").unwrap(),
+            "http://198.51.100.19/v1/pair/codes"
+        );
+        assert_eq!(
+            super::validate_relay_http_target("https://pocket.example.com/relay/", "/v1/devices?limit=10").unwrap(),
+            "https://pocket.example.com/relay/v1/devices?limit=10"
+        );
+        assert!(super::validate_relay_http_target("demo://local", "/v1/pair/codes").is_err());
+        assert!(super::validate_relay_http_target("http://198.51.100.19", "/admin/secret").is_err());
+        assert!(super::validate_relay_http_target("http://198.51.100.19", "//evil.example/v1/pair").is_err());
+        assert!(super::validate_relay_http_target("http://198.51.100.19", "/v1/../etc/passwd").is_err());
+        assert!(super::validate_relay_http_target("http://198.51.100.19", "/v1/pair\r\nX-Inject: 1").is_err());
     }
 }

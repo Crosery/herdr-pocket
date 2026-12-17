@@ -29,7 +29,7 @@ import {
   Trash2,
   Webhook,
 } from "lucide-react";
-import type { Agent, AssistantPluginId } from "@herdr-pocket/protocol";
+import type { Agent, AssistantPluginId, PortalItem } from "@herdr-pocket/protocol";
 import {
   ASSISTANT_SOURCE_META,
   addAssistantSource,
@@ -55,7 +55,11 @@ import {
 import { ASSISTANT_CU_AGENT_KEY } from "../lib/aiBrowserPip";
 import { useClientConfig } from "../lib/config";
 import { pluginStore } from "../lib/extensions";
-import { AiBrowserFloatingPiP } from "./AiBrowserFloatingPiP";
+import { floatingDockStore, setAgentFloatingTucked } from "../lib/floatingDock";
+import { portalStore } from "../lib/portalClient";
+import { AiBrowserFloatingPiP, AssistantInlineBrowserContext } from "./AiBrowserFloatingPiP";
+import { AiBrowserTabPane } from "./AiBrowserTabPane";
+import { PortalTabPane } from "./PortalTabPane";
 import {
   AssistantAutomationSpace,
   AssistantPresets,
@@ -80,7 +84,9 @@ import { dismissVoiceMessage, hangupVoiceCall, startVoiceCall, voiceCallStore } 
 import { importUpstreamItemToBoard, taskBoardStore } from "../lib/taskBoardStore";
 import {
   jumpFromAssistantToAgent,
+  openAiBrowserTab,
   openBrowserHub,
+  openPortalTab,
   openSettingsFrame,
   openTasksTab,
   setWorkbenchMode,
@@ -168,6 +174,7 @@ const ASSISTANT_SECTIONS = [
 
 export const AssistantHeader = memo(function AssistantHeader({
   working, blocked, drawer, showCard, toggleCard, selectSpace, openSources, openTasks, onCall, onClear,
+  tuckedBrowserLabel, tuckedBrowserUrgent, onRestoreTuckedBrowser,
 }: {
   working: number;
   blocked: number;
@@ -179,6 +186,9 @@ export const AssistantHeader = memo(function AssistantHeader({
   openTasks: () => void;
   onCall: () => void;
   onClear: () => void;
+  tuckedBrowserLabel?: string | null;
+  tuckedBrowserUrgent?: boolean;
+  onRestoreTuckedBrowser?: () => void;
 }) {
   const name = useAssistantDisplayName();
   const inCall = voiceCallStore.use(s => s.status !== "idle");
@@ -231,6 +241,20 @@ export const AssistantHeader = memo(function AssistantHeader({
         ))}
       </nav>
       <div className="v3-asst-topbar-right">
+        {tuckedBrowserLabel && onRestoreTuckedBrowser ? (
+          <PocketButton
+            variant="ghost"
+            size="sm"
+            className={`v3-asst-pip-restore${tuckedBrowserUrgent ? " is-urgent" : ""}`}
+            data-testid="assistant-pip-restore-btn"
+            aria-label={`恢复${tuckedBrowserLabel}浮窗`}
+            title={`恢复${tuckedBrowserLabel}浮窗`}
+            onClick={onRestoreTuckedBrowser}
+          >
+            <span className="v3-asst-pip-restore-dot" aria-hidden="true" />
+            <span>{tuckedBrowserLabel}</span>
+          </PocketButton>
+        ) : null}
         <PocketButton variant="ghost" size="sm" className="v3-dot-identity" data-testid="assistant-profile-toggle"
           onClick={toggleCard} aria-controls="assistant-profile" aria-expanded={showCard}
           aria-label={`${showCard ? "收起" : "展开"}${name}资料卡片`} title={`${showCard ? "收起" : "展开"}${name}资料卡片`}>
@@ -418,14 +442,99 @@ export const PureAssistantStage = memo(function PureAssistantStage() {
   const [profileOpen, setProfileOpen] = useState(false);
   const [navStack, setNavStack] = useState<PanelFrame[]>([]);
   const [pipVisible, setPipVisible] = useState(false);
+  const autoTuckedPipRef = useRef(false);
+  type InlineBrowserTarget = {
+    portalId: string;
+    hostId: string;
+    spaceId?: string;
+    agentKey?: string;
+    title: string;
+    isComputerUse: boolean;
+  };
+  const [inlineBrowser, setInlineBrowser] = useState<InlineBrowserTarget | null>(null);
   const [fit, setFit] = useState(() => assistantStageFit(Infinity));
   const body = useRef<HTMLDivElement>(null);
-  const { drawer, showCard } = assistantWorkspaceLayout(activeSpace, profileOpen, pipVisible);
+  const effectivePipVisible = pipVisible && !inlineBrowser;
+  const { drawer, showCard } = assistantWorkspaceLayout(
+    activeSpace,
+    inlineBrowser ? false : profileOpen,
+    effectivePipVisible,
+  );
+  const assistantPortal = portalStore.use((s) => {
+    let best: PortalItem | null = null;
+    for (const it of Object.values(s.itemsById)) {
+      if (it.agentKey !== ASSISTANT_CU_AGENT_KEY) continue;
+      if (!it.aiBrowserSpaceId && !it.computerUse) continue;
+      if (!best) {
+        best = it;
+        continue;
+      }
+      const rank = (x: PortalItem) => ((x.computerUse?.ownership ?? x.aiBrowserOwnership) === "agentHandoff" ? 2 : 1);
+      if (rank(it) > rank(best) || (rank(it) === rank(best) && (it.updatedAt ?? 0) > (best.updatedAt ?? 0))) {
+        best = it;
+      }
+    }
+    return best;
+  });
+  const pipTucked = floatingDockStore.use((s) => Boolean(s.tuckedByAgent[ASSISTANT_CU_AGENT_KEY]));
+  const assistantPortalExists = portalStore.use((s) =>
+    inlineBrowser ? Boolean(s.itemsById[inlineBrowser.portalId]) : false,
+  );
+  useEffect(() => {
+    if (inlineBrowser && !assistantPortalExists) {
+      setInlineBrowser(null);
+    }
+  }, [assistantPortalExists, inlineBrowser]);
+  const openInlineBrowser = useCallback((item: PortalItem) => {
+    autoTuckedPipRef.current = false;
+    setProfileOpen(false);
+    setActiveSpace("chat");
+    setNavStack([]);
+    setAgentFloatingTucked(ASSISTANT_CU_AGENT_KEY, false);
+    setInlineBrowser({
+      portalId: item.id,
+      hostId: item.hostId,
+      spaceId: item.aiBrowserSpaceId,
+      agentKey: item.agentKey || (item.computerUse ? `cu:${item.computerUse.sessionId}` : ASSISTANT_CU_AGENT_KEY),
+      title: item.computerUse?.targetApp || item.title || "AI 浏览器",
+      isComputerUse: Boolean(item.computerUse),
+    });
+  }, []);
+  const closeInlineBrowserToPip = useCallback(() => {
+    setInlineBrowser(null);
+    setAgentFloatingTucked(ASSISTANT_CU_AGENT_KEY, false);
+  }, []);
+  const popOutInlineBrowserToWork = useCallback(() => {
+    if (!inlineBrowser) return;
+    const target = inlineBrowser;
+    setInlineBrowser(null);
+    if (target.isComputerUse) {
+      openPortalTab(target.hostId, target.agentKey || ASSISTANT_CU_AGENT_KEY, target.title, {
+        activePortalId: target.portalId,
+      });
+    } else if (target.spaceId) {
+      openAiBrowserTab(target.hostId, target.spaceId, target.title, {
+        portalId: target.portalId,
+      });
+    }
+  }, [inlineBrowser]);
+  const restoreTuckedPip = useCallback(() => {
+    autoTuckedPipRef.current = false;
+    setProfileOpen(false);
+    setAgentFloatingTucked(ASSISTANT_CU_AGENT_KEY, false);
+  }, []);
+  const inlineBrowserCtx = useMemo(
+    () => ({
+      openInline: openInlineBrowser,
+      suspended: Boolean(inlineBrowser),
+    }),
+    [inlineBrowser, openInlineBrowser],
+  );
   const lastDrawerRef = useRef<DrawerId>("abilities");
   if (drawer) lastDrawerRef.current = drawer;
   const drawerPresence = useMotionPresence(Boolean(drawer), 210);
   const renderedDrawer = drawer ?? (drawerPresence.mounted ? lastDrawerRef.current : null);
-  const exclusive = renderedDrawer ? fit.drawerExclusive : showCard && fit.profileExclusive;
+  const exclusive = inlineBrowser ? fit.drawerExclusive : renderedDrawer ? fit.drawerExclusive : showCard && fit.profileExclusive;
   const pushCurrentFrame = useCallback(() => {
     if (activeSpace === "chat" && !profileOpen) return;
     setNavStack((prev) => {
@@ -437,6 +546,7 @@ export const PureAssistantStage = memo(function PureAssistantStage() {
     });
   }, [activeSpace, profileOpen, subTab]);
   const selectSpace = useCallback((target: AssistantSpaceId) => {
+    if (inlineBrowser && target !== "chat") setInlineBrowser(null);
     const next = toggleAssistantSpace(activeSpace, target);
     if (next === "chat") {
       setNavStack([]);
@@ -446,7 +556,7 @@ export const PureAssistantStage = memo(function PureAssistantStage() {
     }
     if (target === "config") setSubTab("reply");
     setActiveSpace(next);
-  }, [activeSpace, fit.profileExclusive, pushCurrentFrame]);
+  }, [activeSpace, fit.profileExclusive, inlineBrowser, pushCurrentFrame]);
   const goBack = useCallback(() => {
     setNavStack((prev) => {
       const target = prev[prev.length - 1];
@@ -468,11 +578,30 @@ export const PureAssistantStage = memo(function PureAssistantStage() {
     return null;
   }, [navStack]);
   const toggleCard = useCallback(() => {
-    if (pipVisible) { toast("请先收起操作浮窗，再展开资料卡片"); return; }
+    if (inlineBrowser) {
+      setInlineBrowser(null);
+    }
+    if (effectivePipVisible) {
+      // Smoothly tuck the floating browser PiP into the quiet topbar pill and open the profile card in one click (zero nag toast).
+      autoTuckedPipRef.current = true;
+      setAgentFloatingTucked(ASSISTANT_CU_AGENT_KEY, true);
+      setPipVisible(false);
+      setNavStack([]);
+      setActiveSpace("chat");
+      setProfileOpen(true);
+      return;
+    }
     setNavStack([]);
     setActiveSpace("chat");
-    setProfileOpen(prev => drawer ? true : !prev);
-  }, [drawer, pipVisible, toast]);
+    setProfileOpen((prev) => {
+      const next = drawer ? true : !prev;
+      if (!next && autoTuckedPipRef.current) {
+        autoTuckedPipRef.current = false;
+        setAgentFloatingTucked(ASSISTANT_CU_AGENT_KEY, false);
+      }
+      return next;
+    });
+  }, [drawer, effectivePipVisible, inlineBrowser]);
   const openSources = useCallback(() => {
     pushCurrentFrame();
     setActiveSpace("subscriptions");
@@ -531,11 +660,23 @@ export const PureAssistantStage = memo(function PureAssistantStage() {
     return () => { observer.disconnect(); pip.disconnect(); };
   }, []);
 
-  const railMode = exclusive ? "none" : drawer ? "drawer" : showCard ? "card" : "none";
+  const railMode = exclusive ? "none" : inlineBrowser ? "browser" : drawer ? "drawer" : showCard ? "card" : "none";
+  const assistantPortalOwnership = assistantPortal?.computerUse?.ownership ?? assistantPortal?.aiBrowserOwnership;
+  const tuckedBrowserLabel =
+    assistantPortal && pipTucked && !inlineBrowser
+      ? assistantPortalOwnership === "agentHandoff"
+        ? "等你接管"
+        : assistantPortal.computerUse
+          ? "桌面浮窗"
+          : "浏览器浮窗"
+      : null;
+  const tuckedBrowserUrgent = Boolean(tuckedBrowserLabel && assistantPortalOwnership === "agentHandoff");
   return (
     <div className="v3-assistant-stage is-centered-dot" data-testid="pure-assistant-stage">
       <AssistantHeader working={fleet.working.length} blocked={fleet.blocked.length} drawer={drawer} showCard={showCard}
-        toggleCard={toggleCard} selectSpace={selectSpace} openSources={openSources} openTasks={openTasks} onCall={onCall} onClear={onClear} />
+        toggleCard={toggleCard} selectSpace={selectSpace} openSources={openSources} openTasks={openTasks} onCall={onCall} onClear={onClear}
+        tuckedBrowserLabel={tuckedBrowserLabel} tuckedBrowserUrgent={tuckedBrowserUrgent} onRestoreTuckedBrowser={restoreTuckedPip} />
+      <AssistantInlineBrowserContext.Provider value={inlineBrowserCtx}>
       <div className={`v3-asst-body is-centered${exclusive ? " is-exclusive" : ""}`} data-rail={railMode} ref={body}>
         <AiBrowserFloatingPiP scopeAgentKeys={[ASSISTANT_CU_AGENT_KEY]} strictScopeOnly />
         <main className="v3-asst-center">
@@ -551,6 +692,65 @@ export const PureAssistantStage = memo(function PureAssistantStage() {
             profileOpen={showCard}
           />
         </main>
+        {inlineBrowser ? (
+          <aside
+            className="v3-asst-inline-browser"
+            aria-label="助理页内实时浏览器"
+            data-testid="assistant-inline-browser"
+            data-portal-id={inlineBrowser.portalId}
+          >
+            <div className="v3-asst-inline-browser-head">
+              <div className="v3-asst-inline-browser-title">
+                <Globe size={14} />
+                <span className="truncate">{inlineBrowser.title}</span>
+              </div>
+              <div className="v3-asst-inline-browser-actions">
+                <PocketButton
+                  variant="ghost"
+                  size="sm"
+                  data-testid="assistant-inline-browser-popout-btn"
+                  title="在工作页作为独立标签打开"
+                  onClick={popOutInlineBrowserToWork}
+                >
+                  <ArrowUpRight size={13} />
+                  <span>工作页打开</span>
+                </PocketButton>
+                <PocketButton
+                  variant="ghost"
+                  size="sm"
+                  data-testid="assistant-inline-browser-close-btn"
+                  title="收起回到右上角小窗"
+                  onClick={closeInlineBrowserToPip}
+                >
+                  <X size={14} />
+                  <span>收起回浮窗</span>
+                </PocketButton>
+              </div>
+            </div>
+            <div className="v3-asst-inline-browser-body">
+              {inlineBrowser.isComputerUse ? (
+                <PortalTabPane
+                  hostId={inlineBrowser.hostId}
+                  agentKey={inlineBrowser.agentKey || ASSISTANT_CU_AGENT_KEY}
+                  activePortalId={inlineBrowser.portalId}
+                  onSelectPortalId={(pid) =>
+                    setInlineBrowser((prev) => (prev ? { ...prev, portalId: pid } : prev))
+                  }
+                  onExpandModal={popOutInlineBrowserToWork}
+                />
+              ) : inlineBrowser.spaceId ? (
+                <AiBrowserTabPane
+                  hostId={inlineBrowser.hostId}
+                  spaceId={inlineBrowser.spaceId}
+                  portalId={inlineBrowser.portalId}
+                  title={inlineBrowser.title}
+                  active
+                  onClosedSpace={() => setInlineBrowser(null)}
+                />
+              ) : null}
+            </div>
+          </aside>
+        ) : null}
         <AssistantDotCompanionCard visible={showCard} onSelectSpace={selectSpace} onOpenBrowserHub={openBrowserHub}
           onClose={toggleCard} onCall={onCall} />
         {renderedDrawer && (
@@ -568,6 +768,7 @@ export const PureAssistantStage = memo(function PureAssistantStage() {
         )}
 
       </div>
+      </AssistantInlineBrowserContext.Provider>
       <PocketModal open={confirmClear} onOpenChange={setConfirmClear} title="清空对话" width={380}>
         <p>当前助理的对话将被清空，记忆和日历任务会保留。</p>
         <div className="row" style={{ justifyContent: "flex-end", gap: 8 }}>

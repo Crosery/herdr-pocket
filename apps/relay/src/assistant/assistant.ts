@@ -77,6 +77,7 @@ import {
   disabledBuiltinToolMessage,
   executePluginTool,
   filterBuiltinToolsByPlugins,
+  isOwnerExplicitBrowserDelegation,
   maskWebhooks,
   normalizePlugins,
   normalizeWebhooks,
@@ -3374,6 +3375,19 @@ export class Assistant {
 
       }
       default: {
+        let latestOwnerTurnText = "";
+        const isOwnerLiveTurn = turn.occasion === "text" || turn.occasion === "call";
+        if (isOwnerLiveTurn) {
+          for (let i = this.items.length - 1; i >= 0; i -= 1) {
+            const it = this.items[i]!;
+            if (it.role === "user") {
+              latestOwnerTurnText = it.text ?? "";
+              break;
+            }
+          }
+        }
+        const ownerDelegatedBrowserResume =
+          isOwnerLiveTurn && isOwnerExplicitBrowserDelegation(latestOwnerTurnText);
         const pluginResult = await executePluginTool(name, input, {
           plugins: this.pluginMap(),
           webhooks: this.storedWebhooks(),
@@ -3382,6 +3396,7 @@ export class Assistant {
           deviceName: (id) => this.deviceName(id),
           callHost: <T = unknown>(id: string, method: string, params: Record<string, unknown>, timeoutMs?: number) =>
             this.ask(id, method as RpcMethod, params as never, timeoutMs) as unknown as Promise<T>,
+          ownerDelegatedBrowserResume,
           requireConfirm: (opKey, summary, confirmedArg) => {
             if (this.direct(turn)) return null;
             const proposedAt = this.pendingPluginConfirms.get(opKey);

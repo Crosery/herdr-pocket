@@ -103,7 +103,19 @@ import { canUseChatUi, homeFolder, listGroup, type ListGroup } from "./agentInfo
 import { formatHerdrTabLabel } from "./herdrDoc";
 import { StatusIndicatorGlyph } from "../components/StatusIndicator";
 import { StatusMark } from "./ShellSidebar";
-import { buildHostSpaces } from "./spaceSync";
+import { buildHostSpaces, sanitizeSidebarDisplayName } from "./spaceSync";
+import {
+  TAB_FLIP_MAX_ANIMATED_TABS,
+  detectTailAppendedTabId,
+  isSingleInPlaceTabIdSwap,
+  shouldSkipTabStripFlip,
+} from "./tabStripMotion";
+export {
+  TAB_FLIP_MAX_ANIMATED_TABS,
+  detectTailAppendedTabId,
+  isSingleInPlaceTabIdSwap,
+  shouldSkipTabStripFlip,
+};
 import {
   activeTabIdForSpace,
   closeBrowserSpaceTabs,
@@ -636,13 +648,14 @@ const TabChip = memo(function TabChip({
     : undefined;
   const primaryLiveTitle = leadContent.kind === "agent" && agent ? (agent.name || agent.title) : undefined;
   const isHerdrTab = Boolean(tab.docTabId || leadContent.kind === "agent" || hasSpaceFilter);
-  const shownLabel = isHerdrTab && (tab.docTabId || leadContent.kind === "agent")
+  const rawShownLabel = isHerdrTab && (tab.docTabId || leadContent.kind === "agent")
     ? formatHerdrTabLabel(
         { name: tab.docTabName ?? (tab.docTabId ? "" : undefined) },
         { programName: primaryProgram, liveTitle: primaryLiveTitle, index },
         Boolean(tab.split?.zoomedPaneId),
       )
     : (tab.docTabName || title);
+  const shownLabel = sanitizeSidebarDisplayName(rawShownLabel) || rawShownLabel;
   const [draft, setDraft] = useState(tab.docTabName ?? "");
   useEffect(() => {
     if (isRenaming) setDraft(tab.docTabName ?? "");
@@ -835,45 +848,6 @@ function MenuItem({ label, keys, icon: Icon, onClick, disabled }: { label: strin
   );
 }
 
-/** Maximum visible tabs eligible for synchronous FLIP layout animation on reorder/mid-close. */
-export const TAB_FLIP_MAX_ANIMATED_TABS = 20;
-
-/**
- * Returns true when tab-strip FLIP layout reads/animations can be skipped with zero visual loss:
- * - tail-append (`Cmd+T` / opening a new tab at the end moves zero existing chips),
- * - tail-removal (closing the rightmost tab moves zero remaining chips), or
- * - large tab strips (`> maxAnimatedTabs`) where synchronous `getBoundingClientRect()` causes reflow jank.
- */
-export function shouldSkipTabStripFlip(
-  prevIds: readonly string[],
-  nextIds: readonly string[],
-  maxAnimatedTabs = TAB_FLIP_MAX_ANIMATED_TABS,
-): boolean {
-  if (prevIds.length === 0 || nextIds.length === 0) return true;
-  if (nextIds.length > maxAnimatedTabs) return true;
-  if (nextIds.length === prevIds.length + 1) {
-    let prefixMatch = true;
-    for (let i = 0; i < prevIds.length; i += 1) {
-      if (prevIds[i] !== nextIds[i]) {
-        prefixMatch = false;
-        break;
-      }
-    }
-    if (prefixMatch) return true;
-  }
-  if (prevIds.length === nextIds.length + 1) {
-    let prefixMatch = true;
-    for (let i = 0; i < nextIds.length; i += 1) {
-      if (prevIds[i] !== nextIds[i]) {
-        prefixMatch = false;
-        break;
-      }
-    }
-    if (prefixMatch) return true;
-  }
-  return false;
-}
-
 export const ShellTabs = memo(function ShellTabs({ onNewTerminal, onNewAgent, padForLights }: { onNewTerminal: () => void; onNewAgent: () => void; padForLights: boolean }) {
   const toast = useToast();
   const tabs = shellStore.use((s) => s.tabs);
@@ -1060,11 +1034,22 @@ export const ShellTabs = memo(function ShellTabs({ onNewTerminal, onNewAgent, pa
     };
   }, [activeBySpace, rawActive, selectedSpace, tabs, visibleAndActiveSig]);
 
+  const tabEnterCleanupRef = useRef<(() => void) | null>(null);
+  const lastTailAppendedIdRef = useRef<string | null>(null);
+  useEffect(() => () => {
+    tabEnterCleanupRef.current?.();
+    tabEnterCleanupRef.current = null;
+  }, []);
+
   // Keep the active chip in view via container-local scrollLeft (never scrollIntoView walking ancestors).
   useEffect(() => {
     const scroller = scrollRef.current;
     if (!scroller) return;
     let revealRaf = 0;
+    const reduced =
+      typeof window !== "undefined" &&
+      typeof window.matchMedia === "function" &&
+      window.matchMedia("(prefers-reduced-motion: reduce)").matches;
     const revealActive = () => {
       const activeEl = active ? tabElsRef.current.get(active) : scroller.querySelector<HTMLElement>(".v3-tab.active");
       if (!activeEl) return;
@@ -1072,10 +1057,20 @@ export const ShellTabs = memo(function ShellTabs({ onNewTerminal, onNewAgent, pa
       const chipRight = chipLeft + activeEl.offsetWidth;
       const viewLeft = scroller.scrollLeft;
       const viewRight = viewLeft + scroller.clientWidth;
+      const smoothTail = Boolean(active && lastTailAppendedIdRef.current === active && !reduced);
       if (chipLeft < viewLeft) {
-        scroller.scrollLeft = chipLeft;
+        if (smoothTail && typeof scroller.scrollTo === "function") {
+          scroller.scrollTo({ left: chipLeft, behavior: "smooth" });
+        } else {
+          scroller.scrollLeft = chipLeft;
+        }
       } else if (chipRight > viewRight) {
-        scroller.scrollLeft = Math.max(0, chipRight - scroller.clientWidth);
+        const nextLeft = Math.max(0, chipRight - scroller.clientWidth);
+        if (smoothTail && typeof scroller.scrollTo === "function") {
+          scroller.scrollTo({ left: nextLeft, behavior: "smooth" });
+        } else {
+          scroller.scrollLeft = nextLeft;
+        }
       }
     };
     revealRaf = requestAnimationFrame(() => {
@@ -1122,6 +1117,34 @@ export const ShellTabs = memo(function ShellTabs({ onNewTerminal, onNewAgent, pa
     prevTabIdsKeyRef.current = nextTabIdsKey;
 
     const reduced = typeof window !== "undefined" && window.matchMedia("(prefers-reduced-motion: reduce)").matches;
+    const tailAppendedId = sameSpace && idsChanged ? detectTailAppendedTabId(prevTabIds, nextTabIds) : null;
+    lastTailAppendedIdRef.current = tailAppendedId;
+    if (tailAppendedId && !reduced) {
+      tabEnterCleanupRef.current?.();
+      tabEnterCleanupRef.current = null;
+      const addedEl = tabElsRef.current.get(tailAppendedId);
+      if (addedEl) {
+        addedEl.classList.remove("is-tail-entering");
+        // Single-element rightward grow animation from the right edge of the last tab (zero O(N) DOM reads).
+        addedEl.classList.add("is-tail-entering");
+        let done = false;
+        let fallbackTimer: ReturnType<typeof setTimeout> | null = null;
+        const finish = () => {
+          if (done) return;
+          done = true;
+          addedEl.classList.remove("is-tail-entering");
+          addedEl.removeEventListener("animationend", finish);
+          if (fallbackTimer !== null) {
+            clearTimeout(fallbackTimer);
+            fallbackTimer = null;
+          }
+          if (tabEnterCleanupRef.current === finish) tabEnterCleanupRef.current = null;
+        };
+        fallbackTimer = setTimeout(finish, 260);
+        addedEl.addEventListener("animationend", finish, { once: true });
+        tabEnterCleanupRef.current = finish;
+      }
+    }
     const skipFlip = shouldSkipTabStripFlip(prevTabIds, nextTabIds);
     const shouldAnimate = !reduced && sameSpace && idsChanged && !skipFlip && prevRectsRef.current.size > 0;
     if (!shouldAnimate) {

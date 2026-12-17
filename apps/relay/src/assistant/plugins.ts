@@ -381,7 +381,8 @@ export function pluginToolDefs(plugins: AssistantPluginMap, webhooks: AssistantW
           "默认采用高密度纯文本模式省 token：用 snapshot（自动提取页面可读正文 [Readable Content] 与 @eN 交互元素，支持 scope='viewport'|'full_page'|'subtree'）直接读内容；click 和 scroll 强烈建议直接传 snapshotAfter=true，一次完成点击/翻页并拿回最新页面内容，省一半轮次。" +
           "如果打开动态网页/信息流（如推特、带开场动画的站点）首次快照还在加载或只看到推荐栏，不要看一眼就撤，接着等一下、scroll 或再 snapshot 直到正文出现；用户让你「看遍/详细看整个网站」时，逐个点开所有主要窗口、标签和分区读完再总结。除非确实需要看图片/视觉样式，绝不要用 screenshot 浪费 token。" +
           "可用 op：open/navigate/back/forward/reload、snapshot、click/dblclick/hover、fill/type/select/press/scroll、tabs、screenshot、handoff/takeover/resume/popout/finish。" +
-          "遇到登录框、密码或验证码会自动触发 handoff，严禁绕过。",
+          "遇到真正的登录框、密码输入、短信/扫码认证、支付或验证码时才触发 handoff，严禁绕过；普通的用户协议/隐私条款/Cookie/公告弹窗（如「同意」「接受」「我知道了」「关闭」）不是敏感验证，可直接 click 处理，不要无故 handoff。" +
+          "若空间正处于等待接管（agentHandoff），而主人在本轮对话里明确让你直接操作/点击/不用他接管，请直接调用 resume 或对应 click 继续完成。",
         input_schema: {
           type: "object",
           properties: {
@@ -547,9 +548,29 @@ export interface PluginExecDeps {
   callHost: <T = unknown>(deviceId: string, method: string, params: Record<string, unknown>, timeoutMs?: number) => Promise<T>;
   /** When true, mutating plugin ops must confirm unless the user confirmed after proposal. */
   requireConfirm: (opKey: string, summary: string, confirmedArg: boolean) => string | null;
+  /** Server-verified flag from the current authentic owner chat turn authorizing browser resume/delegation. */
+  ownerDelegatedBrowserResume?: boolean;
   fetchImpl?: typeof fetch;
   lookup?: LookupFn;
   webSearchConfig?: WebSearchConfig;
+}
+
+const OWNER_BROWSER_DELEGATION_RE =
+  /(?:你(?:这边|直接|自己|来|去|帮我|先)?(?:去)?(?:操作|点击|点一下|点掉|点进去|点同意|点确认|点按钮|继续|处理|完成|接管|同意|确认)|(?:不用|不需要|别让|不必)我(?:来|去|帮|帮你|亲自|手动)?(?:接管|操作|点|点击|处理)|交给你(?:来|去|继续|操作|点|处理)?|交还给你|还给你(?:来|去)?(?:操作|点|继续)?|你直接点|帮我点(?:一下|掉|同意|确认)?|继续(?:操作|点击|执行|浏览器)|(?:you|assistant)\s+(?:click|operate|handle|continue|resume|take\s+over)|(?:resume|continue)\s+(?:the\s+)?browser|no\s+need\s+for\s+me\s+to\s+take\s+over)/i;
+
+const OWNER_BROWSER_HANDS_OFF_RE =
+  /(?:^|[，,。！!？?\s])(?:停下|急停|别动|不要动|别点|不要点|我自己来|我来操作|我亲自来|先别操作|stop\s+now|don't\s+(?:click|touch|operate)|hands\s+off)/i;
+
+/**
+ * Deterministically verifies whether the owner's actual chat message explicitly delegates browser
+ * control back to the assistant (e.g., "你这边去操作点击就行了，不需要我来帮你").
+ * Computed strictly on the Relay server from the real user message — never trusted from LLM tool args.
+ */
+export function isOwnerExplicitBrowserDelegation(userText: string | null | undefined): boolean {
+  const clean = typeof userText === "string" ? userText.trim() : "";
+  if (!clean) return false;
+  if (OWNER_BROWSER_HANDS_OFF_RE.test(clean)) return false;
+  return OWNER_BROWSER_DELEGATION_RE.test(clean);
 }
 
 export async function executePluginTool(
@@ -613,12 +634,13 @@ export async function executePluginTool(
             : {}),
         ...(typeof input.label === "string" ? { label: input.label } : {}),
         ...(typeof input.reason === "string" ? { reason: input.reason } : {}),
+        ...(deps.ownerDelegatedBrowserResume === true ? { ownerDelegatedResume: true } : {}),
       },
       20_000,
     );
     if (r.ownership === "agentHandoff") {
       return {
-        out: `浏览器空间 ${r.spaceId} 已切换为“等待用户协助”：${r.handoffReason || r.note || "需要用户手动完成验证或登录"}。请告诉用户在桌面端浏览器完成操作后点击“已完成，交还 AI”。`,
+        out: `浏览器空间 ${r.spaceId} 已切换为“等待用户协助”：${r.handoffReason || r.note || "需要用户手动完成验证或登录"}。如果是普通协议/公告弹窗且主人已授权你直接点，不要停在 handoff；若确实需要人工输入密码或验证码，请告知用户在当前助理页展开浏览器完成操作并交还 AI。`,
         step: "等待用户接管浏览器",
       };
     }

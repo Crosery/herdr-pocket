@@ -28,7 +28,7 @@ import {
 } from "@herdr-pocket/protocol";
 import { CONFIG_DIR } from "./config.ts";
 import { ensureWorkspaceTrustForCommand } from "./codexTrust.ts";
-import { checkFolder, resumeArgv, withProgramPath } from "./create.ts";
+import { checkFolder, hasGarbledDisplayChars, resumeArgv, sanitizeDisplayText, withProgramPath } from "./create.ts";
 import { matchesPty, returnedShell } from "./agentPty.ts";
 import { HcAdapter, type HcTerminal } from "./hc.ts";
 import { IS_WINDOWS, programName } from "./platform.ts";
@@ -1656,10 +1656,17 @@ export class AgentSessionRestorer {
       const sessionKey = rootKey ?? synthesizedKey ?? (keepPreviousSession ? prev?.sessionKey : undefined);
       const sessionId = extractedId ?? (keepPreviousSession ? prev?.sessionId : undefined);
       const cwd = agent.cwd ?? t.foreground?.cwd ?? t.cwd ?? (sameTerminal ? prev?.cwd : undefined);
-      const where = agent.where ?? t.labels?.where ?? (sameTerminal ? prev?.where : undefined);
+      const rawWhere =
+        agent.where && !hasGarbledDisplayChars(agent.where)
+          ? agent.where
+          : t.labels?.where && !hasGarbledDisplayChars(t.labels.where)
+            ? t.labels.where
+            : (agent.where ?? t.labels?.where ?? (sameTerminal ? prev?.where : undefined));
+      const where = rawWhere ? sanitizeDisplayText(rawWhere).trim() || undefined : undefined;
       const spaceId = t.labels?.["herdr.space"]?.trim() || (sameTerminal ? prev?.spaceId : undefined);
       const tabId = t.labels?.["herdr.tab"]?.trim() || (sameTerminal ? prev?.tabId : undefined);
-      const title = agent.title?.trim() || (keepPreviousSession ? prev?.title : undefined);
+      const rawTitle = agent.title?.trim() || (keepPreviousSession ? prev?.title : undefined);
+      const title = rawTitle ? sanitizeDisplayText(rawTitle).trim() || undefined : undefined;
       const model = agent.model?.trim() || (keepPreviousSession ? prev?.model : undefined);
       const nextSafeFlags = safeFlags.length
         ? safeFlags

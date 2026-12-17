@@ -287,7 +287,97 @@ export type SpaceTerminalMeta = {
   foreground?: { argv?: string[]; cwd?: string | null } | null;
   status?: { app?: string | null } | null;
   argv?: string[];
+  labels?: Record<string, string>;
 };
+
+const GARBLED_DISPLAY_RE = /\uFFFD|[\uD800-\uDBFF](?![\uDC00-\uDFFF])|(?<![\uD800-\uDBFF])[\uDC00-\uDFFF]/g;
+
+/** Returns true when a display string contains UTF-8 replacement tofu (`U+FFFD`) or stray UTF-16 surrogates. */
+export function hasGarbledDisplayChars(raw: string): boolean {
+  if (!raw) return false;
+  GARBLED_DISPLAY_RE.lastIndex = 0;
+  return GARBLED_DISPLAY_RE.test(raw);
+}
+
+/** Strips Unicode replacement characters (`U+FFFD`) and lone UTF-16 surrogates without altering valid CJK/Unicode text. */
+export function sanitizeDisplayText(raw: string): string {
+  if (!raw) return "";
+  return raw.replace(GARBLED_DISPLAY_RE, "");
+}
+
+/** Truncates text strictly on Unicode codepoint boundaries so multi-byte CJK or astral chars are never split. */
+export function truncateDisplayCodepoints(raw: string, maxCodepoints: number): string {
+  const clean = sanitizeDisplayText(raw);
+  if (maxCodepoints <= 0) return "";
+  const chars = Array.from(clean);
+  if (chars.length <= maxCodepoints) return clean;
+  if (maxCodepoints === 1) return chars[0] ?? "";
+  return `${chars.slice(0, maxCodepoints - 1).join("")}…`;
+}
+
+/**
+ * Recovers a space name corrupted by upstream byte-level UTF-8 truncation (e.g. `"原生构建\uFFFD\uFFFD"` ->
+ * `"原生构建者"`) by matching its intact prefix against clean candidate names from live terminals;
+ * if no longer candidate matches, cleanly strips the replacement characters so UI never renders ``.
+ */
+export function recoverCorruptedSpaceName(
+  rawName: string,
+  candidateCleanNames?: Iterable<string>,
+): string {
+  const trimmed = rawName.trim();
+  if (!trimmed) return "";
+  if (!hasGarbledDisplayChars(trimmed)) return trimmed;
+  const cleanPrefix = sanitizeDisplayText(trimmed).trim();
+  if (cleanPrefix && candidateCleanNames) {
+    const counts = new Map<string, number>();
+    for (const candRaw of candidateCleanNames) {
+      const cand = candRaw.trim();
+      if (!cand || hasGarbledDisplayChars(cand)) continue;
+      if (cand.startsWith(cleanPrefix) && cand.length > cleanPrefix.length) {
+        counts.set(cand, (counts.get(cand) ?? 0) + 1);
+      }
+    }
+    let best = "";
+    let bestCount = 0;
+    for (const [cand, count] of counts.entries()) {
+      if (count > bestCount || (count === bestCount && cand.length > best.length)) {
+        best = cand;
+        bestCount = count;
+      }
+    }
+    if (best) return best;
+  }
+  return cleanPrefix;
+}
+
+function collectSpaceCandidateNames(
+  spaceId: string | undefined,
+  terminalIds: Iterable<string>,
+  terminals?: ReadonlyMap<string, SpaceTerminalMeta>,
+): string[] {
+  if (!terminals?.size) return [];
+  const out: string[] = [];
+  const seen = new Set<string>();
+  const addFromTerm = (t: SpaceTerminalMeta | undefined) => {
+    const whereSpace = t?.labels?.where?.split(" / ")[0]?.trim();
+    if (whereSpace && !hasGarbledDisplayChars(whereSpace)) out.push(whereSpace);
+  };
+  for (const tid of terminalIds) {
+    if (!tid || seen.has(tid)) continue;
+    seen.add(tid);
+    addFromTerm(terminals.get(tid));
+  }
+  if (spaceId) {
+    for (const [tid, t] of terminals.entries()) {
+      if (seen.has(tid)) continue;
+      if (t.labels?.["herdr.space"] === spaceId) {
+        seen.add(tid);
+        addFromTerm(t);
+      }
+    }
+  }
+  return out;
+}
 
 /**
  * Resolves a space's real working folder from live terminals inside it (`hc`), because `herdr-app ls`
@@ -343,15 +433,16 @@ export function isHerdrWindowClosedError(e: unknown): boolean {
 export function docSpaceDisplayName(
   space: { id?: string; name?: unknown; folder?: unknown },
   fallbackFolder?: string,
+  candidateCleanNames?: Iterable<string>,
 ): string {
-  const direct = typeof space.name === "string" ? space.name.trim() : "";
+  const direct = typeof space.name === "string" ? recoverCorruptedSpaceName(space.name, candidateCleanNames) : "";
   if (direct) return direct;
   const rawFolder =
     (typeof space.folder === "string" && space.folder.trim() ? space.folder.trim() : "") ||
     (fallbackFolder?.trim() || "");
   if (rawFolder) {
     const expanded = rawFolder === "~" ? homedir() : rawFolder;
-    const b = base(expanded).trim();
+    const b = sanitizeDisplayText(base(expanded)).trim();
     if (b) return b;
   }
   return typeof space.id === "string" ? space.id : "";
@@ -588,7 +679,14 @@ export class HerdrApp {
           return { terminals: termIds.map((id) => ({ terminal: id })) };
         });
         const folder = resolveSpaceFolder({ id: s.id, name: s.name, folder: s.folder, tabs: synthTabs }, terminals);
-        const name = docSpaceDisplayName(s, folder);
+        const termIds: string[] = [];
+        for (const t of synthTabs) {
+          for (const x of t.terminals) {
+            if (typeof x.terminal === "string" && x.terminal) termIds.push(x.terminal);
+          }
+        }
+        const candidates = collectSpaceCandidateNames(s.id, termIds, terminals);
+        const name = docSpaceDisplayName(s, folder, candidates);
         const termCount = synthTabs.reduce((n: number, t: { terminals: unknown[] }) => n + t.terminals.length, 0);
         const color = colors[s.id] ?? colors[name] ?? colors[s.name] ?? (typeof s.color === "string" ? s.color : undefined);
         const active = activeSpaceId === s.id || Boolean(s.active);
@@ -654,27 +752,39 @@ export class HerdrApp {
   }
 
   /** Space, tab, and terminal metadata by id as the open window shows them; throws when the window is not open. */
-  async names(): Promise<AppNames> {
+  async names(terminalsMap?: ReadonlyMap<string, SpaceTerminalMeta>): Promise<AppNames> {
     const spaces = new Map<string, string>();
     const tabs = new Map<string, string>();
     const terminals = new Map<string, AppTerminalMeta>();
     for (const s of (await this.ls()).spaces) {
       if (s.machine) continue;
-      if (s.id && s.name) spaces.set(s.id, s.name);
+      const spaceTermIds: string[] = [];
       for (const t of s.tabs ?? []) {
-        if (t.id && t.name) tabs.set(t.id, t.name);
-        if (!s.id || !s.name) continue;
+        for (const term of t.terminals ?? []) {
+          const addr = (term.terminal ?? term.id)?.trim();
+          if (addr) spaceTermIds.push(addr);
+        }
+      }
+      const candidates = collectSpaceCandidateNames(s.id, spaceTermIds, terminalsMap);
+      const cleanSpaceName = s.name ? recoverCorruptedSpaceName(s.name, candidates) : "";
+      if (s.id && cleanSpaceName) spaces.set(s.id, cleanSpaceName);
+      for (const t of s.tabs ?? []) {
+        const cleanTabName = t.name ? sanitizeDisplayText(t.name).trim() : undefined;
+        if (t.id && cleanTabName) tabs.set(t.id, cleanTabName);
+        if (!s.id || !cleanSpaceName) continue;
         for (const term of t.terminals ?? []) {
           const addr = (term.terminal ?? term.id)?.trim();
           if (addr) {
             terminals.set(addr, {
               spaceId: s.id,
-              spaceName: s.name,
+              spaceName: cleanSpaceName,
               ...(t.id ? { tabId: t.id } : {}),
-              ...(t.name ? { tabName: t.name } : {}),
+              ...(cleanTabName ? { tabName: cleanTabName } : {}),
               ...(term.app !== undefined ? { app: term.app } : {}),
               ...(term.status !== undefined ? { status: term.status } : {}),
-              ...(term.name !== undefined ? { name: term.name } : {}),
+              ...(term.name !== undefined
+                ? { name: typeof term.name === "string" ? sanitizeDisplayText(term.name) : term.name }
+                : {}),
             });
           }
           for (const sub of term.sub_agents ?? []) {
@@ -682,12 +792,14 @@ export class HerdrApp {
             if (!subAddr) continue;
             terminals.set(subAddr, {
               spaceId: s.id,
-              spaceName: s.name,
+              spaceName: cleanSpaceName,
               ...(t.id ? { tabId: t.id } : {}),
-              ...(t.name ? { tabName: t.name } : {}),
+              ...(cleanTabName ? { tabName: cleanTabName } : {}),
               ...(sub.app !== undefined ? { app: sub.app } : {}),
               ...(sub.status !== undefined ? { status: sub.status } : {}),
-              ...(sub.name !== undefined ? { name: sub.name } : {}),
+              ...(sub.name !== undefined
+                ? { name: typeof sub.name === "string" ? sanitizeDisplayText(sub.name) : sub.name }
+                : {}),
             });
           }
         }
@@ -697,7 +809,7 @@ export class HerdrApp {
   }
 
   /** Fallback space, tab, and terminal names from persisted docs.json when the window is closed. */
-  namesFromDocs(): AppNames | null {
+  namesFromDocs(terminalsMap?: ReadonlyMap<string, SpaceTerminalMeta>): AppNames | null {
     try {
       const raw = this.readCachedJsonFile(this.docsJsonPath, "docs");
       const docVal = raw?.["herdr-app"]?.value ?? raw?.docs?.["herdr-app"]?.value;
@@ -708,13 +820,27 @@ export class HerdrApp {
       const terminals = new Map<string, AppTerminalMeta>();
       for (const s of list) {
         if (!s || typeof s.id !== "string" || typeof s.name !== "string" || s.machine) continue;
-        const spaceName = docSpaceDisplayName(s);
-        spaces.set(s.id, spaceName);
         const rawTabs = Array.isArray(s.tabs) ? s.tabs : [];
+        const spaceTermIds: string[] = [];
         for (const t of rawTabs) {
-          if (typeof t?.id === "string" && typeof t?.name === "string") tabs.set(t.id, t.name);
+          const directTerms = Array.isArray(t?.terminals) ? t.terminals : [];
+          if (directTerms.length > 0) {
+            for (const x of directTerms) {
+              const addr = (typeof x?.terminal === "string" ? x.terminal : typeof x?.id === "string" ? x.id : "").trim();
+              if (addr) spaceTermIds.push(addr);
+            }
+          } else {
+            for (const addr of collectTerminalIdsFromRoot(t?.root)) spaceTermIds.push(addr);
+          }
+        }
+        const candidates = collectSpaceCandidateNames(s.id, spaceTermIds, terminalsMap);
+        const spaceName = docSpaceDisplayName(s, undefined, candidates);
+        spaces.set(s.id, spaceName);
+        for (const t of rawTabs) {
+          const cleanTabName = typeof t?.name === "string" ? sanitizeDisplayText(t.name).trim() : undefined;
+          if (typeof t?.id === "string" && cleanTabName) tabs.set(t.id, cleanTabName);
           const tabId = typeof t?.id === "string" ? t.id : undefined;
-          const tabName = typeof t?.name === "string" ? t.name : undefined;
+          const tabName = cleanTabName || undefined;
           const directTerms = Array.isArray(t?.terminals) ? t.terminals : [];
           if (directTerms.length > 0) {
             for (const x of directTerms) {
@@ -727,7 +853,7 @@ export class HerdrApp {
                 ...(tabName ? { tabName } : {}),
                 ...(x?.app !== undefined ? { app: x.app } : {}),
                 ...(x?.status !== undefined ? { status: x.status } : {}),
-                ...(x?.name !== undefined ? { name: x.name } : {}),
+                ...(typeof x?.name === "string" ? { name: sanitizeDisplayText(x.name) } : {}),
               });
             }
           } else {
@@ -757,11 +883,20 @@ export class HerdrApp {
       .filter((s) => !s.machine)
       .map((s) => {
         const extra = s as { active?: boolean; isWorktree?: boolean; color?: string };
-        const color = colors[s.id] ?? colors[s.name] ?? extra.color;
+        const termIds: string[] = [];
+        for (const t of s.tabs ?? []) {
+          for (const x of t.terminals ?? []) {
+            const addr = (x.terminal ?? x.id)?.trim();
+            if (addr) termIds.push(addr);
+          }
+        }
+        const candidates = collectSpaceCandidateNames(s.id, termIds, terminals);
+        const cleanName = recoverCorruptedSpaceName(s.name, candidates) || docSpaceDisplayName(s, undefined, candidates);
+        const color = colors[s.id] ?? colors[cleanName] ?? colors[s.name] ?? extra.color;
         const isWorktree = Boolean(extra.isWorktree || worktrees.has(s.id));
         return {
           id: s.id,
-          name: s.name,
+          name: cleanName,
           folder: resolveSpaceFolder(s, terminals),
           tabs: s.tabs?.length ?? 0,
           terminals: (s.tabs ?? []).reduce((n, t) => n + (t.terminals?.length ?? 0), 0),

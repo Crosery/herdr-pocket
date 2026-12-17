@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
+import { createContext, useCallback, useContext, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import {
   AlertTriangle,
   ChevronDown,
@@ -215,6 +215,15 @@ function PipPreviewStage({ item, hidden, streamFps }: { item: PortalItem; hidden
  * strictly WITHOUT `onViewportChange`, and yields cleanly to OS-native browser
  * surfaces without touching `overlayStore`.
  */
+export interface AssistantInlineBrowserContextValue {
+  /** Opens a floating portal inline inside the Assistant page instead of switching to Workbench. */
+  openInline: (item: PortalItem, opts?: { takeover?: boolean }) => void;
+  /** True while an inline browser viewer is currently expanded inside the Assistant page. */
+  suspended: boolean;
+}
+
+export const AssistantInlineBrowserContext = createContext<AssistantInlineBrowserContextValue | null>(null);
+
 export interface AiBrowserFloatingPiPProps {
   /** Optional explicit agent scope keys (e.g. `["__assistant__"]` inside PureAssistantStage). */
   scopeAgentKeys?: readonly string[];
@@ -224,6 +233,8 @@ export interface AiBrowserFloatingPiPProps {
 
 export function AiBrowserFloatingPiP(props: AiBrowserFloatingPiPProps = {}) {
   const { scopeAgentKeys, strictScopeOnly = false } = props;
+  const inlineBrowserCtx = useContext(AssistantInlineBrowserContext);
+  const suspendedByInline = Boolean(inlineBrowserCtx?.suspended);
   const toast = useToast();
   const itemsById = portalStore.use((s) => s.itemsById);
   const openSeqById = portalStore.use((s) => s.openSeqById);
@@ -526,13 +537,13 @@ export function AiBrowserFloatingPiP(props: AiBrowserFloatingPiPProps = {}) {
 
   // Subscribe live frames ONLY when expanded, visible, unoccluded, untucked, and document visible
   useEffect(() => {
-    if (!activeItem || collapsed || isTucked || selection.occludedByNative || docHidden) return;
+    if (!activeItem || collapsed || isTucked || suspendedByInline || selection.occludedByNative || docHidden) return;
     return subscribePortalFrames(activeItem.hostId, activeItem.id, {
       fps: streamFps,
       maxWidth: PIP_STREAM_MAX_WIDTH,
       quality: PIP_STREAM_QUALITY,
     });
-  }, [activeItem?.hostId, activeItem?.id, collapsed, docHidden, isTucked, selection.occludedByNative, streamFps]);
+  }, [activeItem?.hostId, activeItem?.id, collapsed, docHidden, isTucked, selection.occludedByNative, streamFps, suspendedByInline]);
 
   // Telemetry: browser.pip.scope_mismatch (deduped by portalId + activeAgentKeys)
   useEffect(() => {
@@ -703,6 +714,11 @@ export function AiBrowserFloatingPiP(props: AiBrowserFloatingPiPProps = {}) {
 
   const handleExpandTab = useCallback(() => {
     if (!activeItem) return;
+    if (inlineBrowserCtx?.openInline) {
+      emitPipAction("expand_tab", activeItem);
+      inlineBrowserCtx.openInline(activeItem, { takeover: false });
+      return;
+    }
     const displayTitle = formatPortalDisplayTitle(activeItem);
     if (activeItem.computerUse) {
       emitPipAction("expand_tab", activeItem);
@@ -717,7 +733,7 @@ export function AiBrowserFloatingPiP(props: AiBrowserFloatingPiPProps = {}) {
     openAiBrowserTab(activeItem.hostId, activeItem.aiBrowserSpaceId, displayTitle, {
       portalId: activeItem.id,
     });
-  }, [activeItem, emitPipAction]);
+  }, [activeItem, emitPipAction, inlineBrowserCtx]);
 
   const handleToggleOwnership = useCallback(async () => {
     if (!activeItem || busyAction) return;
@@ -735,10 +751,14 @@ export function AiBrowserFloatingPiP(props: AiBrowserFloatingPiPProps = {}) {
             sessionId: cu.sessionId,
             actor: "user",
           });
-          const resolvedAgentKey = activeItem.agentKey || `cu:${cu.sessionId}`;
-          openPortalTab(activeItem.hostId, resolvedAgentKey, formatPortalDisplayTitle(activeItem), {
-            activePortalId: activeItem.id,
-          });
+          if (inlineBrowserCtx?.openInline) {
+            inlineBrowserCtx.openInline(activeItem, { takeover: true });
+          } else {
+            const resolvedAgentKey = activeItem.agentKey || `cu:${cu.sessionId}`;
+            openPortalTab(activeItem.hostId, resolvedAgentKey, formatPortalDisplayTitle(activeItem), {
+              activePortalId: activeItem.id,
+            });
+          }
         } else {
           await rpcCall(activeItem.hostId, "cu.resume", {
             sessionId: cu.sessionId,
@@ -769,12 +789,16 @@ export function AiBrowserFloatingPiP(props: AiBrowserFloatingPiPProps = {}) {
         spaceId: activeItem.aiBrowserSpaceId,
       });
       if (op === "takeover") {
-        openAiBrowserTab(
-          activeItem.hostId,
-          activeItem.aiBrowserSpaceId,
-          formatPortalDisplayTitle(activeItem),
-          { portalId: activeItem.id },
-        );
+        if (inlineBrowserCtx?.openInline) {
+          inlineBrowserCtx.openInline(activeItem, { takeover: true });
+        } else {
+          openAiBrowserTab(
+            activeItem.hostId,
+            activeItem.aiBrowserSpaceId,
+            formatPortalDisplayTitle(activeItem),
+            { portalId: activeItem.id },
+          );
+        }
       }
     } catch (err) {
       toast(
@@ -784,7 +808,7 @@ export function AiBrowserFloatingPiP(props: AiBrowserFloatingPiPProps = {}) {
     } finally {
       setBusyAction(false);
     }
-  }, [activeItem, busyAction, emitPipAction, toast]);
+  }, [activeItem, busyAction, emitPipAction, inlineBrowserCtx, toast]);
 
   const handleStopComputerUse = useCallback(async () => {
     const cu = activeItem?.computerUse;
@@ -917,7 +941,7 @@ export function AiBrowserFloatingPiP(props: AiBrowserFloatingPiPProps = {}) {
     };
   }, [isFloatingTopRightPip]);
 
-  if (!activeItem || isTucked) return null;
+  if (!activeItem || isTucked || suspendedByInline) return null;
 
   const cu = activeItem.computerUse;
   const effectiveOwnership = cu ? cu.ownership : activeItem.aiBrowserOwnership;
@@ -1093,7 +1117,11 @@ export function AiBrowserFloatingPiP(props: AiBrowserFloatingPiPProps = {}) {
               )}
             </div>
 
-            <div className="aib-pip-stage">
+            <div
+              className={`aib-pip-stage${inlineBrowserCtx?.openInline ? " is-inline-clickable" : ""}`}
+              title={inlineBrowserCtx?.openInline ? "点击在当前助理页直接展开查看与操作" : undefined}
+              onClick={inlineBrowserCtx?.openInline ? handleExpandTab : undefined}
+            >
               <PipPreviewStage item={activeItem} hidden={docHidden} streamFps={streamFps} />
             </div>
 
@@ -1104,7 +1132,7 @@ export function AiBrowserFloatingPiP(props: AiBrowserFloatingPiPProps = {}) {
                 onClick={handleExpandTab}
               >
                 <ExternalLink size={12} />
-                <span>{cu ? "展开" : "展开标签"}</span>
+                <span>{inlineBrowserCtx?.openInline ? "页内查看" : cu ? "展开" : "展开标签"}</span>
               </button>
               <div className="aib-pip-actions">
                 {cu && isStopped ? (

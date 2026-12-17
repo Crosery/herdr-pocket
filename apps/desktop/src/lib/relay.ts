@@ -42,7 +42,20 @@ import { createIdentityProof } from "./h5Identity";
 import { localHostIdStore, refreshLocalHostIdFast } from "./fonts";
 import { mergeOptimisticAgents } from "./optimisticAgents";
 import { liveStore, mergeTutorialStatus, normalizeTutorialStatus, settingsStore, updateSettings } from "./store";
-import { appVersion, clearSession, defaultDeviceName, detectPlatform, getLocalPairCode, isAgentAlertRecentlyNotified, markAgentAlertNotified, saveSession, type LocalPairError } from "./bridge";
+import {
+  appVersion,
+  clearSession,
+  defaultDeviceName,
+  detectPlatform,
+  getLocalPairCode,
+  isAgentAlertRecentlyNotified,
+  markAgentAlertNotified,
+  relayHttpRequestNative,
+  saveSession,
+  type LocalPairError,
+  type NativeRelayHttpRequest,
+  type NativeRelayHttpResponse,
+} from "./bridge";
 import { notifyWithSelectedSound, relayNoticeSoundCategory } from "./alertSound";
 import { isMockServer, mockApi } from "./mock";
 import { loadAssistant, onAssistantFrame } from "./assistant";
@@ -299,36 +312,111 @@ export function wsUrlFor(server: string, path: string, token: string): string {
   return `${proto}${host}${path}${sep}token=${encodeURIComponent(token)}`;
 }
 
+export const OPTIONAL_PROBE_RPC_METHODS: ReadonlySet<string> = new Set([
+  "host.quotas",
+  "host.metrics",
+  "restore.list",
+  "restore.settings.get",
+  "herdr.doc.get",
+]);
+
+/** Optional background probe RPCs that older hostd daemons may not implement (`code: "unsupported"`). */
+export function isCacheableUnsupportedProbeMethod(method: string): boolean {
+  return OPTIONAL_PROBE_RPC_METHODS.has(method);
+}
+
+/** Returns true when a `fetch()` error is a transport/ATS failure eligible for native Rust HTTP fallback. */
+export function shouldUseNativeRelayHttpFallback(err: unknown): boolean {
+  if (!err) return false;
+  const name = (err as { name?: unknown })?.name;
+  if (name === "AbortError") return false;
+  return true;
+}
+
+/**
+ * Local loopback direct links (`127.0.0.1` via `hostd-direct.json`) must survive remote relay
+ * auth revocation or outage so local terminals, spaces, and agents are never disrupted.
+ */
+export function shouldPreserveLocalDirectOnRemoteAuthFailure(linkKind?: string | null): boolean {
+  return linkKind === "local";
+}
+
 export async function restRequest<T>(
   server: string,
   path: string,
-  init: RequestInit & { token?: string; timeoutMs?: number } = {},
+  init: RequestInit & {
+    token?: string;
+    timeoutMs?: number;
+    fetchImpl?: typeof fetch;
+    nativeRequestImpl?: (req: NativeRelayHttpRequest) => Promise<NativeRelayHttpResponse | null>;
+  } = {},
 ): Promise<T> {
   const headers: Record<string, string> = { "content-type": "application/json" };
   if (init.token) headers.authorization = `Bearer ${init.token}`;
+  const timeoutMs = init.timeoutMs ?? 12_000;
+  const fetchFn = init.fetchImpl ?? fetch;
+  const nativeFn = init.nativeRequestImpl ?? relayHttpRequestNative;
   const abort = new AbortController();
-  const timer = setTimeout(() => abort.abort(), init.timeoutMs ?? 12_000);
-  let res: Response;
+  const timer = setTimeout(() => abort.abort(), timeoutMs);
+  let status = 0;
+  let body: ({ error?: RpcError } & T) | null = null;
+  let resOk = false;
   try {
-    res = await fetch(`${server}${path}`, {
+    const res = await fetchFn(`${server}${path}`, {
       credentials: "same-origin",
       ...init,
       signal: abort.signal,
       headers: { ...headers, ...(init.headers as Record<string, string> | undefined) },
     });
+    status = res.status;
+    resOk = res.ok;
+    body = (await res.json().catch(() => ({}))) as { error?: RpcError } & T;
   } catch (err) {
-    logger.warn("relay", `${init.method ?? "GET"} ${path} failed: ${(err as Error)?.name === "AbortError" ? "timeout" : String(err)}`);
-    throw new RelayError("offline", `连不上 ${server.replace(/^https?:\/\//i, "")}：检查地址是否写对、服务器是否在运行；公司网络可能需要代理`);
+    if (shouldUseNativeRelayHttpFallback(err)) {
+      let nativeRes: NativeRelayHttpResponse | null = null;
+      try {
+        nativeRes = await nativeFn({
+          server,
+          path,
+          method: init.method ?? "GET",
+          token: init.token,
+          body: typeof init.body === "string" ? init.body : undefined,
+          timeoutMs,
+        });
+      } catch (nativeErr) {
+        logger.warn(
+          "relay",
+          `${init.method ?? "GET"} ${path} failed (webview: ${String(err)}; native: ${String(nativeErr)})`,
+        );
+        throw new RelayError("offline", `连不上 ${server.replace(/^https?:\/\//i, "")}：检查地址是否写对、服务器是否在运行；公司网络可能需要代理`);
+      }
+      if (nativeRes) {
+        status = nativeRes.status;
+        resOk = status >= 200 && status < 300;
+        try {
+          body = (nativeRes.bodyText ? JSON.parse(nativeRes.bodyText) : {}) as { error?: RpcError } & T;
+        } catch {
+          body = {} as { error?: RpcError } & T;
+        }
+        logger.info("relay", `${init.method ?? "GET"} ${path} recovered via native HTTP fallback (HTTP ${status})`);
+      } else {
+        logger.warn("relay", `${init.method ?? "GET"} ${path} failed: ${String(err)}`);
+        throw new RelayError("offline", `连不上 ${server.replace(/^https?:\/\//i, "")}：检查地址是否写对、服务器是否在运行；公司网络可能需要代理`);
+      }
+    } else {
+      logger.warn("relay", `${init.method ?? "GET"} ${path} failed: ${(err as Error)?.name === "AbortError" ? "timeout" : String(err)}`);
+      throw new RelayError("offline", `连不上 ${server.replace(/^https?:\/\//i, "")}：检查地址是否写对、服务器是否在运行；公司网络可能需要代理`);
+    }
   } finally {
     clearTimeout(timer);
   }
-  const body = (await res.json().catch(() => ({}))) as { error?: RpcError } & T;
-  if (!res.ok) {
-    const err = body.error;
-    logger.warn("relay", `${init.method ?? "GET"} ${path} -> HTTP ${res.status} ${err?.code ?? ""} ${err?.message ?? ""}`);
-    throw new RelayError(err?.code ?? (res.status === 401 ? "unauthorized" : "internal"), err?.message ?? `HTTP ${res.status}`);
+  const safeBody = (body ?? {}) as { error?: RpcError } & T;
+  if (!resOk) {
+    const err = safeBody.error;
+    logger.warn("relay", `${init.method ?? "GET"} ${path} -> HTTP ${status} ${err?.code ?? ""} ${err?.message ?? ""}`);
+    throw new RelayError(err?.code ?? (status === 401 ? "unauthorized" : "internal"), err?.message ?? `HTTP ${status}`);
   }
-  return body;
+  return safeBody;
 }
 
 /** How a pair code reached this app; only the relay's log sees it (PairRequest.via). */
@@ -613,10 +701,13 @@ class SocketClient {
   private directAgentsTimer: ReturnType<typeof setInterval> | null = null;
   /** Hosts with an `agents.list` call in flight on their direct link. */
   private directAgentsBusy = new Set<string>();
+  private unsupportedMethodsByHost = new Map<string, Set<string>>();
   private pongTimer: ReturnType<typeof setTimeout> | null = null;
   private initPingTimer: ReturnType<typeof setTimeout> | null = null;
   private pongWaiters: Array<(rttMs: number | null) => void> = [];
   private closed = false;
+  private readonly localOnly: boolean;
+  private remoteAuthPaused = false;
   private welcomed = false;
   private pausedHiddenReplace = false;
   private seenNoticeIds: Set<string> = loadPersistedSeenNotices().ids;
@@ -642,13 +733,16 @@ class SocketClient {
   private server: string;
   readonly token: string;
 
-  constructor(server: string, token: string) {
+  constructor(server: string, token: string, opts?: { localOnly?: boolean }) {
     this.server = server;
     this.token = token;
+    this.localOnly = Boolean(opts?.localOnly);
     // Dial local loopback hostd immediately on boot in parallel with the relay handshake (0 relay dependency).
     this.tryLocalDirect();
-    this.open();
-    this.openNotify();
+    if (!this.localOnly) {
+      this.open();
+      this.openNotify();
+    }
     this.tickTimer = setInterval(() => this.tick(), TICK_MS);
     this.directAgentsTimer = setInterval(() => this.pollAgentsOverDirect(), DIRECT_AGENTS_POLL_MS);
     // Timers can stall while the window is hidden (App Nap, WKWebView throttling): these
@@ -735,6 +829,40 @@ class SocketClient {
     };
   }
 
+  private pauseRemoteRelayKeepLocal(reason: string): void {
+    if (this.closed) return;
+    this.remoteAuthPaused = true;
+    this.clearPong();
+    if (this.initPingTimer) {
+      clearTimeout(this.initPingTimer);
+      this.initPingTimer = null;
+    }
+    if (this.retryTimer) {
+      clearTimeout(this.retryTimer);
+      this.retryTimer = null;
+    }
+    for (const w of this.pongWaiters.splice(0)) w(null);
+    const oldWs = this.ws;
+    this.ws = null;
+    if (oldWs) {
+      oldWs.onopen = oldWs.onmessage = oldWs.onclose = oldWs.onerror = null;
+      try {
+        oldWs.close(1000, "remote auth paused");
+      } catch {
+        // already closing
+      }
+    }
+    this.closeNotifySocket();
+    for (const [hostId, d] of [...this.direct.entries()]) {
+      if (!shouldPreserveLocalDirectOnRemoteAuthFailure(d.linkKind)) {
+        this.direct.delete(hostId);
+        d.close();
+      }
+    }
+    setLink("unauthorized", reason);
+    setTimeout(() => this.tryLocalDirect(), 0);
+  }
+
   /**
    * Forgets the current socket without waiting for its close event (a half-open socket can
    * take minutes to report one), fails what was waiting on it and schedules the next try.
@@ -764,7 +892,7 @@ class SocketClient {
     this.pending.clear();
     // The next try is booked before anyone else's code runs, so nothing can end the chain,
     // except when a hidden background tab is intentionally paused after 4000 replaced.
-    if (!this.closed && code !== 4001) {
+    if (!this.closed && !this.localOnly && !this.remoteAuthPaused && code !== 4001) {
       if (code === 4000 && typeof document !== "undefined" && document.visibilityState === "hidden") {
         if (this.retryTimer) {
           clearTimeout(this.retryTimer);
@@ -783,17 +911,15 @@ class SocketClient {
       if (!this.welcomed && (code === 1008 || this.attempt >= 3)) {
         void tokenStillValid(this.server, this.token).then((ok) => {
           if (!ok && !this.closed) {
-            setLink("unauthorized", "token no longer valid");
-            this.close();
+            this.pauseRemoteRelayKeepLocal("token no longer valid");
           }
         });
       }
     }
     if (!this.closed) {
       if (code === 4001) {
-        setLink("unauthorized", reason);
-        this.close();
-      } else {
+        this.pauseRemoteRelayKeepLocal(reason);
+      } else if (!this.remoteAuthPaused) {
         setLink("offline", reason);
       }
     }
@@ -834,6 +960,7 @@ class SocketClient {
     this.lastTick = now;
     const ws = this.ws;
     if (ws?.readyState !== WebSocket.OPEN) this.tryLocalDirect();
+    if (this.localOnly || this.remoteAuthPaused) return;
     if (!ws) {
       if (this.pausedHiddenReplace) {
         if (typeof document === "undefined" || document.visibilityState === "visible") {
@@ -897,7 +1024,10 @@ class SocketClient {
   private wake(cause: string): void {
     if (this.closed) return;
     const link = liveStore.get().link;
-    if (link === "unauthorized") return;
+    if (this.localOnly || this.remoteAuthPaused || link === "unauthorized") {
+      this.tryLocalDirect();
+      return;
+    }
     const now = Date.now();
     const isNetwork = cause.includes("network");
     const isUser = cause.includes("user");
@@ -1167,6 +1297,9 @@ class SocketClient {
         }));
         if (f.device.kind === "host") {
           if (f.device.online) {
+            if (wasOffline || prevDevice?.version !== f.device.version) {
+              this.unsupportedMethodsByHost.delete(f.device.id);
+            }
             maybeAutoUpgradeLocalHost();
             this.resubscribeHostStreams(f.device.id, wasOffline);
             this.tryDirect(f.device.id, wasOffline);
@@ -1186,6 +1319,7 @@ class SocketClient {
       }
       case "device_removed":
         this.relayOnlineByHost.delete(f.id);
+        this.unsupportedMethodsByHost.delete(f.id);
         this.closeDirectFor(f.id);
         this.clearSpaceTimer(f.id);
         this.spaceSig.delete(f.id);
@@ -2103,6 +2237,22 @@ class SocketClient {
   }
 
   async call(to: string, method: RpcMethod, params: unknown, timeoutMs = 15_000): Promise<unknown> {
+    if (isCacheableUnsupportedProbeMethod(method) && this.unsupportedMethodsByHost.get(to)?.has(method)) {
+      throw new RelayError("unsupported", `主机版本较旧，不支持 ${method}`);
+    }
+    const recordUnsupportedIfNeeded = (err: unknown): void => {
+      if (!isCacheableUnsupportedProbeMethod(method)) return;
+      const code = (err as { code?: unknown })?.code;
+      const msg = String((err as { message?: unknown })?.message ?? "");
+      if (code === "unsupported" || /unknown method/i.test(msg)) {
+        let set = this.unsupportedMethodsByHost.get(to);
+        if (!set) {
+          set = new Set();
+          this.unsupportedMethodsByHost.set(to, set);
+        }
+        set.add(method);
+      }
+    };
     const nowMs = () => (typeof performance !== "undefined" ? performance.now() : Date.now());
     const t0 = nowMs();
     const elapsed = (since = t0) => nowMs() - since;
@@ -2161,6 +2311,7 @@ class SocketClient {
           linkKind: "relay",
           timerThrottled,
         });
+        recordUnsupportedIfNeeded(err);
         throw err;
       }
     }
@@ -2226,6 +2377,7 @@ class SocketClient {
           throw err2;
         }
       }
+      recordUnsupportedIfNeeded(err);
       throw new RelayError(err.code, err.message, err.uncertain, timerThrottled || undefined);
     }
   }
@@ -2364,6 +2516,7 @@ class SocketClient {
     }
     for (const w of this.pongWaiters.splice(0)) w(null);
     this.relayOnlineByHost.clear();
+    this.unsupportedMethodsByHost.clear();
     this.localBootstrapInflight.clear();
     for (const d of [...this.direct.values()]) d.close();
     this.direct.clear();
@@ -2430,6 +2583,16 @@ export function startRelayLink(server: string, token: string): void {
       return false;
     }
   });
+}
+
+/**
+ * Starts a local-loopback-only client when remote relay auth/connection is unavailable on Desktop
+ * startup so local Mac spaces, terminals, and agents remain immediately usable with zero relay dependency.
+ */
+export function startLocalDirectOnly(): void {
+  if (activeClient) return;
+  if (!native.available()) return;
+  activeClient = new SocketClient("", "", { localOnly: true });
 }
 
 export function stopRelayLink(): void {

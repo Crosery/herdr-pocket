@@ -58,6 +58,7 @@ import {
   pingRelay,
   setTutorialStatus,
   signOut,
+  startLocalDirectOnly,
   startRelayLink,
   stopRelayLink,
 } from "./lib/relay";
@@ -531,6 +532,7 @@ function PocketAppShell() {
       const local = await getHostdStatus();
       if (!alive) return;
       if (!local?.configured || !clientConfigStore.get().config.general.useLocalLogin) {
+        startLocalDirectOnly();
         setBoot("ready");
         return;
       }
@@ -545,6 +547,7 @@ function PocketAppShell() {
         if (!alive) return;
         const msg = (err as Error).message;
         logger.warn("startup", `automatic local login failed: ${msg}`);
+        startLocalDirectOnly();
         setAutoError(msg);
       } finally {
         if (alive) setBoot("ready");
