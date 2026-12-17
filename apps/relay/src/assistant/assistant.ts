@@ -90,6 +90,15 @@ import { timeZone, utcOffset, zoneLabel, zoneName, zonedDateKey, zonedDateTimeTo
 import type { WebSearchConfig } from "./websearch.ts";
 import type { WorkspaceStore } from "./workspace.ts";
 import type { MemoryMeshStore } from "./memoryStore.ts";
+import {
+  CORE_MEMORY_BLOCK_LABELS,
+  classifyCoreMemoryBlock,
+  evaluateMemoryAdmission,
+  hasDurableReflectionSignal,
+  parseSleepTimeReflectionOps,
+  rerankHitsWithRRF,
+  type CoreMemoryBlockId,
+} from "./memoryPolicy.ts";
 import { AssistantTelemetryTree, type AssistantSpanHandle, type AssistantTelemetryStats, type AssistantTraceSummary } from "./telemetryTree.ts";
 import { computeNextScheduledOccurrence, evaluateAssistantSelfVsDelegate } from "./scheduledDispatch.ts";
 
@@ -578,6 +587,8 @@ export class Assistant {
   private lastWakeEventId = new Map<string, string>();
   /** Frozen core memory prompt snapshot cached by mesh revision to preserve LLM prompt cache prefixes. */
   private coreMemoryPromptCache?: { revision: number; lines: string[]; ids: Set<string> };
+  /** Last timestamp automatic idle Sleep-Time consolidation ran (ms). */
+  private lastSleepConsolidationAt = 0;
   /** When the assistant last sent text or keys to an agent on the person's behalf. */
   private touched = new Map<string, number>();
   /** Why an agent is stopped, in the assistant's own sentence; gone once it works again. */
@@ -858,6 +869,7 @@ export class Assistant {
       linkedTaskIds?: string[];
       evolutionReason?: string;
       relatedTo?: string[];
+      reconcileSemantic?: boolean;
     } = {},
   ): { entry: AssistantUserMemoryEntry; node: AssistantMemoryNode; autoLinked: number; replaced: boolean } {
     const fact = noEmoji(factRaw).trim().slice(0, MAX_USER_MEMORY_TEXT_CHARS);
@@ -892,7 +904,7 @@ export class Assistant {
         ...(extra.evolutionReason ? { evolutionReason: extra.evolutionReason } : {}),
         ...(linkTo?.length ? { linkTo } : {}),
       },
-      { nowMs: this.now(), defaultAuthority: authority },
+      { nowMs: this.now(), defaultAuthority: authority, reconcileSemantic: extra.reconcileSemantic },
     );
     if (node.linkedTaskIds?.length) {
       for (const tid of node.linkedTaskIds) this.linkTaskToMemory(tid, node.id);
@@ -1025,12 +1037,16 @@ export class Assistant {
     this.lastTurnMemoryContext = null;
     if (!ctx) return;
     const replyLower = replyText.toLowerCase();
-    let matchedInReplyCount = 0;
+    const matchedIds: string[] = [];
     for (const node of ctx.injectedNodes) {
       const tokens = extractUtilizationTerms(`${node.category ?? ""} ${node.fact}`);
       if (tokens.some((tok) => replyLower.includes(tok))) {
-        matchedInReplyCount += 1;
+        matchedIds.push(node.id);
       }
+    }
+    const matchedInReplyCount = matchedIds.length;
+    if (matchedIds.length > 0) {
+      this.memoryMesh.recordUsefulHits(matchedIds, this.now());
     }
     const memoryToolCalls = tools.filter((t) => MEMORY_TOOL_NAMES.has(t)).length;
     const injectedCount = ctx.injectedNodes.length;
@@ -1051,6 +1067,156 @@ export class Assistant {
     });
   }
 
+  /**
+   * Sleep-Time asynchronous conversation reflection (Letta Sleep-Time Compute + Mem0 ADD/UPDATE/DELETE):
+   * Extracts ONLY genuinely durable user preferences, rules, commitments, or project mental models
+   * from real owner chat turns, skipping greetings/status chatter at 0 token cost.
+   */
+  async reflectConversationTurn(
+    userText: string,
+    replyText: string,
+    llmOverride?: Llm,
+  ): Promise<{ applied: number; blocked: number; ops: Array<{ op: string; id?: string; reason?: string }> }> {
+    const cleanUser = userText.trim();
+    if (!hasDurableReflectionSignal(cleanUser)) {
+      return { applied: 0, blocked: 0, ops: [] };
+    }
+    const runner = llmOverride ?? this.subLlm ?? this.llm;
+    if (!runner) {
+      return { applied: 0, blocked: 0, ops: [] };
+    }
+
+    const now = this.now();
+    const listed = this.memoryMesh.list({ nowMs: now });
+    const coreSnapshot = listed.nodes
+      .filter((n) => classifyCoreMemoryBlock(n) !== null)
+      .slice(0, PROMPT_CORE_MEMORY_BUDGET)
+      .map((n) => `- ${n.id} [${n.category ?? "通用"}/${n.temporalKind}] ${n.fact}`)
+      .join("\n");
+
+    const system = [
+      "你是后台睡眠记忆整理器（Sleep-Time Reflector）。",
+      "任务：根据用户本轮亲口说的话，对比已有核心记忆，只提炼真正长期可复用的信息：用户偏好习惯、明确规则/红线、长期约定、或核心项目认知。",
+      "严禁记录一次性任务状态、构建/CI/测试日志、临时报错、客套寒暄。",
+      "严格只输出一个 JSON 对象：{\"ops\":[{\"op\":\"ADD|UPDATE|DELETE|NOOP\",\"targetId\":\"已有id(仅UPDATE/DELETE)\",\"fact\":\"一句精炼事实\",\"category\":\"偏好|规则|项目|约定\",\"temporalKind\":\"stable_preference|commitment|understanding|recent_pattern\",\"topicKey\":\"可选稳定主题键\",\"reason\":\"简短原因\"}]}。",
+      "如果没有值得长期记住的新增或更新，输出 {\"ops\":[]}。",
+    ].join("\n");
+
+    const res = await runner({
+      system,
+      messages: [
+        {
+          role: "user",
+          content: [
+            `已有核心记忆：\n${coreSnapshot || "（空）"}`,
+            `用户原话：${clip(cleanUser, 600)}`,
+            `助理回复：${clip(replyText.trim(), 400)}`,
+          ].join("\n\n"),
+        },
+      ],
+      tools: [],
+      maxTokens: 512,
+    });
+    const rawText = res.content
+      .filter((b): b is { type: "text"; text: string } => b.type === "text")
+      .map((b) => b.text)
+      .join("\n");
+    const parsedOps = parseSleepTimeReflectionOps(rawText);
+    if (parsedOps.length === 0) {
+      return { applied: 0, blocked: 0, ops: [] };
+    }
+
+    let applied = 0;
+    let blocked = 0;
+    const summaryOps: Array<{ op: string; id?: string; reason?: string }> = [];
+    for (const op of parsedOps) {
+      if (op.op === "DELETE" && op.targetId) {
+        const target = this.memoryMesh.get(op.targetId, now);
+        if (!target || target.authority === "owner" || target.pinned) {
+          blocked += 1;
+          this.memoryMesh.recordAdmissionBlocked();
+          continue;
+        }
+        const del = this.memoryMesh.delete(op.targetId, { nowMs: now });
+        this.host.toViewers({ type: "assistant_memories", revision: del.stats.revision, by: "assistant" });
+        applied += 1;
+        summaryOps.push({ op: "DELETE", id: op.targetId, reason: op.reason });
+        continue;
+      }
+
+      if (op.op === "UPDATE" && op.targetId && op.fact) {
+        const target = this.memoryMesh.get(op.targetId, now);
+        if (!target || target.authority === "owner" || target.pinned) {
+          blocked += 1;
+          this.memoryMesh.recordAdmissionBlocked();
+          continue;
+        }
+        const admission = evaluateMemoryAdmission(
+          {
+            fact: op.fact,
+            category: op.category ?? target.category,
+            temporalKind: op.temporalKind ?? target.temporalKind,
+            authority: "assistant",
+            topicKey: op.topicKey ?? target.topicKey,
+          },
+          { origin: "reflection", hasExplicitTopicKey: Boolean(op.topicKey) },
+        );
+        if (!admission.admit) {
+          blocked += 1;
+          this.memoryMesh.recordAdmissionBlocked();
+          continue;
+        }
+        const upd = this.memoryMesh.update(
+          op.targetId,
+          {
+            fact: op.fact,
+            ...(op.category ? { category: op.category } : {}),
+            ...(op.temporalKind ? { temporalKind: op.temporalKind } : {}),
+            ...(op.topicKey ? { topicKey: op.topicKey } : {}),
+            evolutionReason: op.reason ?? "睡眠反思整理更新",
+            sources: [{ kind: "chat", excerpt: clip(oneLine(cleanUser), WAKE_SOURCE_EXCERPT_MAX_CHARS), at: now }],
+          },
+          { nowMs: now },
+        );
+        this.host.toViewers({ type: "assistant_memories", revision: upd.stats.revision, by: "assistant" });
+        applied += 1;
+        summaryOps.push({ op: "UPDATE", id: upd.node.id, reason: op.reason });
+        continue;
+      }
+
+      if (op.op === "ADD" && op.fact) {
+        const admission = evaluateMemoryAdmission(
+          {
+            fact: op.fact,
+            category: op.category,
+            temporalKind: op.temporalKind ?? "stable_preference",
+            authority: "assistant",
+            topicKey: op.topicKey,
+          },
+          { origin: "reflection", hasExplicitTopicKey: Boolean(op.topicKey) },
+        );
+        if (!admission.admit) {
+          blocked += 1;
+          this.memoryMesh.recordAdmissionBlocked();
+          continue;
+        }
+        const created = this.rememberUserFact(op.fact, op.category ?? "偏好", {
+          summary: op.summary,
+          temporalKind: op.temporalKind ?? "stable_preference",
+          authority: "assistant",
+          topicKey: op.topicKey,
+          sourceQuote: clip(oneLine(cleanUser), WAKE_SOURCE_EXCERPT_MAX_CHARS),
+          sources: [{ kind: "chat", excerpt: clip(oneLine(cleanUser), WAKE_SOURCE_EXCERPT_MAX_CHARS), at: now }],
+          evolutionReason: op.reason ?? "睡眠反思提炼",
+          reconcileSemantic: true,
+        });
+        applied += 1;
+        summaryOps.push({ op: created.replaced ? "UPDATE" : "ADD", id: created.node.id, reason: op.reason });
+      }
+    }
+    return { applied, blocked, ops: summaryOps };
+  }
+
   private userMemoryPromptBlock(currentQuery: string, recordRecall: boolean, occasion?: string): string {
     const now = this.now();
     const listed = this.memoryMesh.list({ nowMs: now });
@@ -1067,34 +1233,53 @@ export class Assistant {
       return `- ${factText}${validity}${meta ? ` ${meta}` : ""}（${n.id}）`;
     };
 
-    // 1. Frozen Core Snapshot keyed by mesh revision: keeps system prompt prefix stable across turns for Prompt Cache hit rate.
+    // 1. Letta / MemGPT Structured Core Memory Blocks keyed by mesh revision:
+    //    Keeps system prompt prefix byte-identical across turns for Prompt Cache hit rate,
+    //    while organizing durable facts into high-signal semantic blocks (preferences / rules / projects).
     const rev = listed.stats.revision;
     let frozenCore = this.coreMemoryPromptCache?.revision === rev ? this.coreMemoryPromptCache : undefined;
     if (!frozenCore) {
       const coreCandidates = listed.nodes
-        .filter(
-          (n) =>
-            n.validity !== "disputed" &&
-            n.validity !== "historical" &&
-            (n.pinned || n.authority === "owner" || n.temporalKind === "stable_preference" || n.temporalKind === "commitment"),
-        )
+        .filter((n) => classifyCoreMemoryBlock(n) !== null)
         .sort(
           (a, b) =>
             Number(b.pinned) - Number(a.pinned) ||
             Number(b.authority === "owner") - Number(a.authority === "owner") ||
+            (b.usefulCount ?? 0) - (a.usefulCount ?? 0) ||
             b.updatedAt - a.updatedAt ||
             a.id.localeCompare(b.id),
         )
         .slice(0, PROMPT_CORE_MEMORY_BUDGET);
+
+      const grouped: Record<CoreMemoryBlockId, AssistantMemoryNode[]> = {
+        preferences: [],
+        rules: [],
+        projects: [],
+      };
+      for (const node of coreCandidates) {
+        const block = classifyCoreMemoryBlock(node);
+        if (block) grouped[block].push(node);
+      }
+
+      const lines: string[] = [];
+      for (const blockId of ["preferences", "rules", "projects"] as const) {
+        const items = grouped[blockId];
+        if (items.length === 0) continue;
+        lines.push(`【${CORE_MEMORY_BLOCK_LABELS[blockId]}】`);
+        for (const item of items) {
+          lines.push(formatNodeLine(item));
+        }
+      }
+
       frozenCore = {
         revision: rev,
-        lines: coreCandidates.map((n) => formatNodeLine(n)),
+        lines,
         ids: new Set(coreCandidates.map((n) => n.id)),
       };
       this.coreMemoryPromptCache = frozenCore;
     }
 
-    // 2. Query-driven Rust associative recall with precision relevance gate (no stopword/unigram noise dumps).
+    // 2. Query-driven Rust associative recall with precision relevance gate + Reciprocal Rank Fusion (RRF).
     const query = currentQuery.trim();
     const rawRecalled = query && listed.nodes.length
       ? this.memoryMesh.search(query, {
@@ -1105,7 +1290,7 @@ export class Assistant {
           recordRecall: false,
         }).hits
       : [];
-    const recalled = this.filterRelevantPromptHits(query, rawRecalled);
+    const recalled = rerankHitsWithRRF(this.filterRelevantPromptHits(query, rawRecalled));
 
     const extraRecalled = recalled.filter((h) => !frozenCore.ids.has(h.node.id));
     const coreIds = [...frozenCore.ids];
@@ -2716,6 +2901,7 @@ export class Assistant {
           linkedTaskIds,
           evolutionReason,
           relatedTo,
+          reconcileSemantic: true,
         });
         turn.capturedMemoryIds.push(node.id);
         const linkNote = autoLinked > 0 ? `（已建立 ${autoLinked} 条网状关联）` : "";
@@ -3901,6 +4087,28 @@ export class Assistant {
       const cleanFact = noEmoji(item.fact).trim();
       if (!cleanFact) continue;
       const boundTaskId = item.taskId || defaultTask?.id;
+      const hasExplicitTopic = Boolean(item.topicKey);
+      const effectiveKind = item.temporalKind ?? "current_state";
+      const admission = evaluateMemoryAdmission(
+        {
+          fact: cleanFact,
+          category: item.category || space || "进展",
+          temporalKind: effectiveKind,
+          authority: "inferred",
+          topicKey: item.topicKey,
+          linkedTaskIds: boundTaskId ? [boundTaskId] : undefined,
+        },
+        { origin: "agent_turn", hasExplicitTopicKey: hasExplicitTopic },
+      );
+      if (!admission.admit) {
+        this.memoryMesh.recordAdmissionBlocked();
+        this.event({
+          kind: "wake",
+          level: "info",
+          msg: `memory admission blocked (${admission.reason}, score=${admission.score}) for ${a.key}`,
+        });
+        continue;
+      }
       const taskTitle = boundTaskId ? this.workspace?.getTask(boundTaskId)?.task.title : undefined;
       const itemSource: AssistantMemorySource = {
         ...source,
@@ -3912,13 +4120,14 @@ export class Assistant {
         this.rememberUserFact(cleanFact, item.category || space || "进展", {
           summary: item.summary,
           tags: item.tags?.length ? item.tags : [space, HARNESS_NAMES[a.harness] ?? a.harness].filter((x): x is string => Boolean(x)),
-          temporalKind: item.temporalKind ?? "current_state",
+          temporalKind: effectiveKind,
           authority: "inferred",
           sourceQuote: askedExcerpt || looked.say,
           topicKey,
           sources: [itemSource],
           linkedTaskIds: boundTaskId ? [boundTaskId] : undefined,
           evolutionReason: "Agent 回合完成后自动更新",
+          reconcileSemantic: true,
         });
       } catch (err) {
         this.event({
@@ -3995,6 +4204,25 @@ export class Assistant {
       void this.emit({ kind: "reminder", title: "提醒", body: `到点了：${clip(r.text, 52)}`, details: r.agent ? `关于 ${this.handleByKey(r.agent)}` : undefined, agent: r.agent });
     }
     void this.tickCalendarTasks();
+    // Deterministic idle Sleep-Time Consolidation (zero LLM tokens, at most once per 6 hours).
+    const SLEEP_CONSOLIDATION_INTERVAL_MS = 6 * 3_600_000;
+    if (!this.closed && !this.busy && t - this.lastSleepConsolidationAt >= SLEEP_CONSOLIDATION_INTERVAL_MS) {
+      this.lastSleepConsolidationAt = t;
+      try {
+        const res = this.memoryMesh.consolidate({ nowMs: t });
+        if (res.archived > 0 || res.merged > 0 || res.prunedEdges > 0 || res.promoted > 0) {
+          this.host.toViewers({ type: "assistant_memories", revision: res.stats.revision, by: "assistant" });
+          this.event({
+            kind: "assistant.memory.consolidation",
+            level: "info",
+            msg: `sleep-time consolidation: archived=${res.archived} merged=${res.merged} prunedEdges=${res.prunedEdges} promoted=${res.promoted}`,
+            data: { archived: res.archived, merged: res.merged, prunedEdges: res.prunedEdges, promoted: res.promoted },
+          });
+        }
+      } catch {
+        // Non-fatal background maintenance.
+      }
+    }
   }
 
   /**

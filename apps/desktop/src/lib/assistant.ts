@@ -14,6 +14,7 @@ import {
   type AssistantSubAssistantConfig,
   type SideAssistantAuditEntry,
 
+  type AssistantMemoryConsolidationResult,
   type AssistantMemoryCreateInput,
   type AssistantMemoryEdge,
   type AssistantMemoryEdgeInput,
@@ -21,6 +22,7 @@ import {
   type AssistantMemoryMeshStats,
   type AssistantMemoryNode,
   type AssistantMemoryPatchInput,
+  type AssistantMemoryResetResult,
   type AssistantMemorySearchHit,
   type AssistantMemorySearchResponse,
   type AssistantMemoryTier,
@@ -1909,6 +1911,97 @@ export async function pruneStaleAssistantMemories(
       stats: res.stats ?? prev.stats,
     }));
   }
+  return res;
+}
+
+export async function consolidateAssistantMemories(
+  maxAgeHours = 24,
+): Promise<AssistantMemoryConsolidationResult> {
+  const server = settingsStore.get().server;
+  if (!server) throw new Error("还没连上服务器");
+  if (isMockServer(server)) {
+    const cur = assistantMemoryStore.get();
+    return {
+      archived: 0,
+      merged: 0,
+      prunedEdges: 0,
+      promoted: 0,
+      stats: cur.stats ?? {
+        totalNodes: cur.nodes.length,
+        totalEdges: cur.edges.length,
+        byTier: { hot: 0, warm: 0, cold: 0, dormant: 0 },
+        byValidity: { current: cur.nodes.length, needs_review: 0, disputed: 0, historical: 0 },
+        pinnedCount: 0,
+        revision: cur.activeRevision,
+        engine: "ts-fallback",
+        indexBuildMs: 0,
+        lastQueryMs: 0,
+      },
+    };
+  }
+  const res = await assistantApi<AssistantMemoryConsolidationResult>(
+    "/v1/assistant/memories/consolidate",
+    { body: { maxAgeHours }, timeoutMs: 20_000 },
+  );
+  if (res.archived > 0 || res.merged > 0 || res.prunedEdges > 0 || res.promoted > 0) {
+    await loadAssistantMemories();
+  } else {
+    assistantMemoryStore.set((prev) => ({
+      ...prev,
+      stats: res.stats ?? prev.stats,
+    }));
+  }
+  return res;
+}
+
+export async function resetAssistantMemories(
+  opts: { keepOwnerPinned?: boolean; seed?: AssistantMemoryCreateInput[] } = {},
+): Promise<AssistantMemoryResetResult> {
+  const server = settingsStore.get().server;
+  if (!server) throw new Error("还没连上服务器");
+  if (isMockServer(server)) {
+    const cur = assistantMemoryStore.get();
+    const kept = opts.keepOwnerPinned ? cur.nodes.filter((n) => n.pinned || n.authority === "owner") : [];
+    const keptIds = new Set(kept.map((n) => n.id));
+    const removedNodes = cur.nodes.length - kept.length;
+    const nextEdges = cur.edges.filter((e) => keptIds.has(e.sourceId) && keptIds.has(e.targetId) && e.relation !== "co_recalled");
+    const removedEdges = cur.edges.length - nextEdges.length;
+    const nextStats: AssistantMemoryMeshStats = {
+      ...(cur.stats ?? {
+        byTier: { hot: 0, warm: 0, cold: 0, dormant: 0 },
+        byValidity: { current: 0, needs_review: 0, disputed: 0, historical: 0 },
+        engine: "ts-fallback" as const,
+        indexBuildMs: 0,
+        lastQueryMs: 0,
+      }),
+      totalNodes: kept.length,
+      totalEdges: nextEdges.length,
+      pinnedCount: kept.filter((n) => n.pinned).length,
+      revision: cur.activeRevision + 1,
+    };
+    assistantMemoryStore.set((prev) => ({
+      ...prev,
+      nodes: kept,
+      edges: nextEdges,
+      searchHits: [],
+      searchEdges: [],
+      stats: nextStats,
+      activeRevision: nextStats.revision,
+      error: null,
+    }));
+    return { removedNodes, removedEdges, keptNodes: kept.length, seededNodes: 0, stats: nextStats };
+  }
+  const res = await assistantApi<AssistantMemoryResetResult>(
+    "/v1/assistant/memories/reset",
+    {
+      body: {
+        keepOwnerPinned: opts.keepOwnerPinned === true,
+        ...(opts.seed?.length ? { seed: opts.seed } : {}),
+      },
+      timeoutMs: 20_000,
+    },
+  );
+  await loadAssistantMemories();
   return res;
 }
 

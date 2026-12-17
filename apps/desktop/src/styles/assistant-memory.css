@@ -133,6 +133,13 @@
   color: var(--faint);
 }
 
+.amm-util-actions {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 4px;
+}
+
 /* Quiet subbar (3 minimal filters + subtle count) --------------------------- */
 
 .amm-subbar {

@@ -4132,6 +4132,9 @@ export interface AssistantMemoryNode {
   version: number;
   recallCount: number;
   lastRecalledAt?: number;
+  /** Number of turns where this memory genuinely contributed to a reply or was explicitly used (never inflates confidence). */
+  usefulCount?: number;
+  lastUsedAt?: number;
   createdAt: number;
   updatedAt: number;
   sourceQuote?: string;
@@ -4192,6 +4195,29 @@ export interface AssistantMemoryMeshStats {
   transientNodes?: number;
   totalRecallHits?: number;
   recalledRatePct?: number;
+  /** Memory V2 tiered & honest utilization breakdown. */
+  coreNodes?: number;
+  archivalNodes?: number;
+  usefulNodes?: number;
+  totalUsefulHits?: number;
+  effectiveUtilizationPct?: number;
+  admissionBlockedCount?: number;
+}
+
+export interface AssistantMemoryConsolidationResult {
+  archived: number;
+  merged: number;
+  prunedEdges: number;
+  promoted: number;
+  stats: AssistantMemoryMeshStats;
+}
+
+export interface AssistantMemoryResetResult {
+  removedNodes: number;
+  removedEdges: number;
+  keptNodes: number;
+  seededNodes: number;
+  stats: AssistantMemoryMeshStats;
 }
 
 export interface AssistantMemoryListResponse {

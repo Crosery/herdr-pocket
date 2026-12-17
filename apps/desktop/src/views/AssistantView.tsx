@@ -926,6 +926,7 @@ export function AssistantView({
         </div>
       )}
 
+      <div className="asst-stage-lower" data-testid="assistant-stage-lower">
       {loaded && !ready && driverMode === "model" && !isMockServer(server) ? (
         <div className="assistant-pane-notice">
           <PocketCard soft>
@@ -1258,6 +1259,7 @@ export function AssistantView({
             </div>
           </div>
         </div>
+      </div>
       </div>
 
       {/* Scoped Call View */}

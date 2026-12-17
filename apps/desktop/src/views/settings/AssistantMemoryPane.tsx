@@ -45,12 +45,14 @@ import {
   assistantActionError,
   assistantMemoryStore,
   clearAssistantMemorySearch,
+  consolidateAssistantMemories,
   createAssistantMemory,
   createAssistantMemoryEdge,
   deleteAssistantMemory,
   deleteAssistantMemoryEdge,
   loadAssistantMemories,
   pruneStaleAssistantMemories,
+  resetAssistantMemories,
   searchAssistantMemories,
   updateAssistantMemory,
 } from "../../lib/assistant";
@@ -187,6 +189,10 @@ export function AssistantMemoryPane({
   const [edgeReason, setEdgeReason] = useState<string>("");
   const [savingEdge, setSavingEdge] = useState(false);
   const [pruningStale, setPruningStale] = useState(false);
+  const [consolidating, setConsolidating] = useState(false);
+  const [resetModalOpen, setResetModalOpen] = useState(false);
+  const [resetKeepOwnerPinned, setResetKeepOwnerPinned] = useState(true);
+  const [resetting, setResetting] = useState(false);
 
   const utilizationStats = useMemo(() => {
     const s = state.stats;
@@ -213,8 +219,12 @@ export function AssistantMemoryPane({
           (n.temporalKind === "episodic" || n.temporalKind === "current_state") &&
           Boolean(n.sources?.some((src) => src.kind === "agent_turn")),
       ).length;
+    const coreNodes = s?.coreNodes ?? durable;
+    const archivalNodes = s?.archivalNodes ?? Math.max(0, total - coreNodes);
+    const usefulNodes = s?.usefulNodes ?? state.nodes.filter((n) => n.validity !== "historical" && (n.usefulCount ?? 0) > 0).length;
+    const effectivePct = s?.effectiveUtilizationPct ?? (total > 0 ? Number(((usefulNodes * 100) / total).toFixed(1)) : 0);
     const ratePct = s?.recalledRatePct ?? (total > 0 ? Number(((recalled * 100) / total).toFixed(1)) : 0);
-    return { total, recalled, durable, transient, ratePct };
+    return { total, recalled, durable, transient, coreNodes, archivalNodes, usefulNodes, effectivePct, ratePct };
   }, [state.stats, state.nodes]);
 
   const handlePruneStale = async () => {
@@ -231,6 +241,44 @@ export function AssistantMemoryPane({
       toast(assistantActionError(err, "归档过期临时动态失败"), true);
     } finally {
       setPruningStale(false);
+    }
+  };
+
+  const handleConsolidate = async () => {
+    if (consolidating) return;
+    setConsolidating(true);
+    try {
+      const res = await consolidateAssistantMemories(24);
+      const changed = res.archived + res.merged + res.prunedEdges + res.promoted;
+      toast(
+        changed > 0
+          ? `睡眠整理完成：归档 ${res.archived} 条、融合去重 ${res.merged} 条、清理噪声边 ${res.prunedEdges} 条`
+          : "记忆库当前已很干净，无需整理",
+      );
+    } catch (err) {
+      toast(assistantActionError(err, "睡眠整理失败"), true);
+    } finally {
+      setConsolidating(false);
+    }
+  };
+
+  const handleConfirmReset = async () => {
+    if (resetting) return;
+    setResetting(true);
+    try {
+      const res = await resetAssistantMemories({ keepOwnerPinned: resetKeepOwnerPinned });
+      setResetModalOpen(false);
+      setSelectedId(null);
+      setDrawerDetailOpen(false);
+      toast(
+        res.keptNodes > 0
+          ? `已清理 ${res.removedNodes} 条噪声记忆与 ${res.removedEdges} 条连线，保留 ${res.keptNodes} 条核心偏好`
+          : `已彻底清空 ${res.removedNodes} 条记忆与 ${res.removedEdges} 条连线`,
+      );
+    } catch (err) {
+      toast(assistantActionError(err, "清空重建失败"), true);
+    } finally {
+      setResetting(false);
     }
   };
 
@@ -627,23 +675,45 @@ export function AssistantMemoryPane({
       {utilizationStats.total > 0 ? (
         <div className="amm-util-bar" data-testid="memory-utilization-bar">
           <div className="amm-util-metrics">
-            <span>长期沉淀 <strong>{utilizationStats.durable}</strong></span>
+            <span>长期沉淀 <strong>{utilizationStats.durable}</strong>（核心常驻 {utilizationStats.coreNodes} · 按需 {utilizationStats.archivalNodes}）</span>
             <span className="amm-util-sep" aria-hidden="true">·</span>
             <span>临时动态 <strong>{utilizationStats.transient}</strong></span>
             <span className="amm-util-sep" aria-hidden="true">·</span>
             <span>曾被召回 <strong>{utilizationStats.ratePct}%</strong>（{utilizationStats.recalled}/{utilizationStats.total}）</span>
+            <span className="amm-util-sep" aria-hidden="true">·</span>
+            <span>实际命中 <strong>{utilizationStats.effectivePct}%</strong></span>
           </div>
-          {utilizationStats.transient > 0 ? (
+          <div className="amm-util-actions">
+            {utilizationStats.transient > 0 ? (
+              <PocketButton
+                size="sm"
+                variant="ghost"
+                data-testid="memory-prune-stale-btn"
+                disabled={pruningStale}
+                onClick={() => void handlePruneStale()}
+              >
+                <span>{pruningStale ? "归档中…" : "归档过期动态"}</span>
+              </PocketButton>
+            ) : null}
             <PocketButton
               size="sm"
               variant="ghost"
-              data-testid="memory-prune-stale-btn"
-              disabled={pruningStale}
-              onClick={() => void handlePruneStale()}
+              data-testid="memory-consolidate-btn"
+              disabled={consolidating}
+              onClick={() => void handleConsolidate()}
             >
-              <span>{pruningStale ? "归档中…" : "归档过期动态"}</span>
+              <span>{consolidating ? "整理中…" : "睡眠整理"}</span>
             </PocketButton>
-          ) : null}
+            <PocketButton
+              size="sm"
+              variant="ghost"
+              data-testid="memory-reset-btn"
+              disabled={resetting}
+              onClick={() => setResetModalOpen(true)}
+            >
+              <span>清空重建</span>
+            </PocketButton>
+          </div>
         </div>
       ) : null}
 
@@ -1444,6 +1514,41 @@ export function AssistantMemoryPane({
             onClick={() => void confirmDelete()}
           >
             {deletingBusy ? "删除中…" : "删除"}
+          </PocketButton>
+        </div>
+      </PocketModal>
+
+      {/* Clean-slate reset & rebuild confirmation modal via PocketModal */}
+      <PocketModal
+        open={resetModalOpen}
+        onOpenChange={(nextOpen) => {
+          if (!nextOpen && !resetting) setResetModalOpen(false);
+        }}
+        title="清空并重建记忆库"
+        width={420}
+      >
+        <p style={{ margin: "0 0 10px", fontSize: "calc(13px * var(--ts, 1))", lineHeight: 1.6, color: "var(--muted)" }}>
+          清理当前累积的冗余与噪声记忆及其共现连线，按分层核心记忆架构重新开始积累高价值信息。
+        </p>
+        <div className="amm-switch-row">
+          <span className="amm-field-label">保留我置顶或手动确认的核心偏好</span>
+          <PocketSwitch
+            checked={resetKeepOwnerPinned}
+            onCheckedChange={setResetKeepOwnerPinned}
+            label="保留我置顶或手动确认的核心偏好"
+          />
+        </div>
+        <div className="amm-modal-footer">
+          <PocketButton variant="soft" disabled={resetting} onClick={() => setResetModalOpen(false)}>
+            取消
+          </PocketButton>
+          <PocketButton
+            variant="danger"
+            disabled={resetting}
+            data-testid="memory-reset-confirm"
+            onClick={() => void handleConfirmReset()}
+          >
+            {resetting ? "清理中…" : resetKeepOwnerPinned ? "清理噪声并保留核心" : "全部彻底清空"}
           </PocketButton>
         </div>
       </PocketModal>

@@ -15,6 +15,16 @@
   container-name: assistant-pane;
 }
 
+.asst-stage-lower {
+  display: flex;
+  flex-direction: column;
+  flex: 1 1 0;
+  width: 100%;
+  min-width: 0;
+  min-height: 0;
+  box-sizing: border-box;
+}
+
 /* Override shell.css `.v3-panel-body.assistant > * { overflow: auto; }` so CallOverlay stays pinned to the pane */
 .v3-panel-body.assistant > .assistant-pane-root {
   overflow: hidden;

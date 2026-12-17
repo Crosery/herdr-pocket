@@ -19,6 +19,7 @@ import type { DatabaseSync } from "node:sqlite";
 import {
   ASSISTANT_MEMORY_LIMITS,
   type AssistantMemoryAuthority,
+  type AssistantMemoryConsolidationResult,
   type AssistantMemoryCreateInput,
   type AssistantMemoryEdge,
   type AssistantMemoryEdgeInput,
@@ -29,6 +30,7 @@ import {
   type AssistantMemoryMeshStats,
   type AssistantMemoryNode,
   type AssistantMemoryPatchInput,
+  type AssistantMemoryResetResult,
   type AssistantMemorySearchHit,
   type AssistantMemorySearchResponse,
   type AssistantMemorySource,
@@ -43,6 +45,14 @@ import {
   type MemoryMeshEdgeInput,
   type MemoryMeshNodeInput,
 } from "./memoryMeshEngine.ts";
+import {
+  RECONCILE_NOOP_CONTAINMENT_MIN,
+  RECONCILE_NOOP_JACCARD_MIN,
+  RECONCILE_UPDATE_MIN_SHARED_TOKENS,
+  classifyCoreMemoryBlock,
+  computeSemanticOverlap,
+  decideSemanticReconciliation,
+} from "./memoryPolicy.ts";
 import { noEmoji } from "./speech.ts";
 
 const LEGACY_USER_MEMORY_KEY = "assistant.userMemory";
@@ -103,6 +113,10 @@ const MAX_AUTO_LINK_SHARED_TERMS_IN_REASON = 4;
 const STRUCTURAL_LINK_TASK_WEIGHT = 0.78;
 const STRUCTURAL_LINK_CONTEXT_WEIGHT = 0.56;
 const STALE_TRANSIENT_MEMORY_AGE_MS = 24 * 60 * 60 * 1000;
+const DEAD_CO_RECALL_EDGE_MAX_WEIGHT = 0.4;
+const CORROBORATION_PROMOTE_MIN_SOURCES = 3;
+const CORROBORATION_PROMOTE_MIN_USEFUL = 2;
+const CORROBORATION_PROMOTED_CONFIDENCE = 0.85;
 const MEMORY_ID_RE = /^[a-zA-Z0-9][a-zA-Z0-9_.:-]{0,95}$/;
 const CTRL_CHAR_RE = /[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]/g;
 const PROMPT_INJECTION_PATTERNS: readonly RegExp[] = [
@@ -327,6 +341,7 @@ export class MemoryMeshStore {
   private readonly nodes = new Map<string, StoredMemoryNode>();
   private readonly edges = new Map<string, AssistantMemoryEdge>();
   private revision = 0;
+  private admissionBlockedCount = 0;
 
   constructor(db: DatabaseSync, sealer: Sealer, opts: MemoryMeshStoreOptions = {}) {
     this.db = db;
@@ -566,6 +581,11 @@ export class MemoryMeshStore {
     let durableNodes = 0;
     let transientNodes = 0;
     let totalRecallHits = 0;
+    let coreNodes = 0;
+    let archivalNodes = 0;
+    let usefulNodes = 0;
+    let totalUsefulHits = 0;
+    let activeNodes = 0;
     for (const n of projected.values()) {
       byTier[n.tier] += 1;
       byValidity[n.validity] += 1;
@@ -573,6 +593,14 @@ export class MemoryMeshStore {
       const rc = n.recallCount ?? 0;
       totalRecallHits += rc;
       if (rc > 0) recalledNodes += 1;
+      const uc = n.usefulCount ?? 0;
+      totalUsefulHits += uc;
+      if (n.validity !== "historical") {
+        activeNodes += 1;
+        if (uc > 0) usefulNodes += 1;
+        if (classifyCoreMemoryBlock(n) !== null) coreNodes += 1;
+        else archivalNodes += 1;
+      }
       const isDurable =
         n.pinned ||
         n.authority === "owner" ||
@@ -590,6 +618,7 @@ export class MemoryMeshStore {
     const totalNodes = projected.size;
     const neverRecalledNodes = Math.max(0, totalNodes - recalledNodes);
     const recalledRatePct = totalNodes > 0 ? Number(((recalledNodes * 100) / totalNodes).toFixed(1)) : 0;
+    const effectiveUtilizationPct = activeNodes > 0 ? Number(((usefulNodes * 100) / activeNodes).toFixed(1)) : 0;
     return {
       totalNodes,
       totalEdges: this.edges.size,
@@ -606,6 +635,12 @@ export class MemoryMeshStore {
       transientNodes,
       totalRecallHits,
       recalledRatePct,
+      coreNodes,
+      archivalNodes,
+      usefulNodes,
+      totalUsefulHits,
+      effectiveUtilizationPct,
+      admissionBlockedCount: this.admissionBlockedCount,
     };
   }
 
@@ -913,8 +948,8 @@ export class MemoryMeshStore {
 
   create(
     input: AssistantMemoryCreateInput,
-    opts: { nowMs?: number; defaultAuthority?: AssistantMemoryAuthority; skipAutoLinks?: boolean } = {},
-  ): { node: AssistantMemoryNode; edges: AssistantMemoryEdge[]; stats: AssistantMemoryMeshStats; replaced: boolean } {
+    opts: { nowMs?: number; defaultAuthority?: AssistantMemoryAuthority; skipAutoLinks?: boolean; reconcileSemantic?: boolean } = {},
+  ): { node: AssistantMemoryNode; edges: AssistantMemoryEdge[]; stats: AssistantMemoryMeshStats; replaced: boolean; action?: "ADD" | "UPDATE" | "NOOP" } {
     const now = this.now(opts.nowMs);
     const fact = cleanText(input?.fact, ASSISTANT_MEMORY_LIMITS.maxFactChars);
     if (!fact) {
@@ -960,9 +995,20 @@ export class MemoryMeshStore {
       authority === "inferred" &&
       (topicMatch!.authority === "owner" || topicMatch!.pinned) &&
       topicMatch!.fact.toLowerCase() !== normFact;
-    const existing = protectedTopicOwner
+    let existing = protectedTopicOwner
       ? [...this.nodes.values()].find((n) => n.fact.toLowerCase() === normFact)
       : topicMatch ?? [...this.nodes.values()].find((n) => n.fact.toLowerCase() === normFact);
+    let reconcileAction: "ADD" | "UPDATE" | "NOOP" = existing ? "UPDATE" : "ADD";
+    if (!existing && opts.reconcileSemantic) {
+      const decision = decideSemanticReconciliation(
+        { fact, category, topicKey, authority },
+        [...this.nodes.values()],
+      );
+      reconcileAction = decision.action;
+      if ((decision.action === "NOOP" || decision.action === "UPDATE") && decision.targetId) {
+        existing = this.nodes.get(decision.targetId);
+      }
+    }
     if (!existing && this.nodes.size >= ASSISTANT_MEMORY_LIMITS.maxNodes) {
       throw new ConfigError(400, "bad_request", `云端记忆已达上限（${ASSISTANT_MEMORY_LIMITS.maxNodes} 条）`);
     }
@@ -976,7 +1022,9 @@ export class MemoryMeshStore {
         const mergedTags = normalizeTags([...existing.tags, ...tags]);
         const { merged: mergedSources, addedCount: addedSources } = mergeMemorySources(existing.sources, incomingSources);
         const mergedTaskIds = normalizeLinkedTaskIds([...(existing.linkedTaskIds ?? []), ...incomingTaskIds]);
-        const factChanged = existing.fact !== fact;
+        const keepExistingFact = reconcileAction === "NOOP";
+        const effectiveFact = keepExistingFact ? existing.fact : fact;
+        const factChanged = existing.fact !== effectiveFact;
         const nextEvolution: AssistantMemoryEvolution[] | undefined = factChanged
           ? [
               ...(existing.evolution ?? []),
@@ -988,10 +1036,10 @@ export class MemoryMeshStore {
               },
             ].slice(-ASSISTANT_MEMORY_LIMITS.maxEvolutionEntries)
           : existing.evolution;
-        const sourceIncrement = incomingSources.length > 0 ? addedSources : 1;
+        const sourceIncrement = incomingSources.length > 0 ? addedSources : keepExistingFact ? 0 : 1;
         saved = {
           ...existing,
-          fact,
+          fact: effectiveFact,
           ...(summary ? { summary } : existing.summary ? { summary: existing.summary } : {}),
           ...(category ? { category } : existing.category ? { category: existing.category } : {}),
           tags: mergedTags,
@@ -1099,6 +1147,7 @@ export class MemoryMeshStore {
       edges: this.edgesForNode(saved.id),
       stats: this.buildStats(projected),
       replaced,
+      action: reconcileAction,
     };
   }
 
@@ -1442,6 +1491,274 @@ export class MemoryMeshStore {
     coreExposureIds?: ReadonlySet<string>,
   ): number {
     return this.recordRecallAndHebbianLinks(ids, nowMs, { coreExposureIds });
+  }
+
+  /** Record that write-time admission control rejected a noisy candidate. */
+  recordAdmissionBlocked(count = 1): void {
+    this.admissionBlockedCount += Math.max(0, Math.floor(count));
+  }
+
+  /**
+   * Record real reply/tool utilization (`usefulCount`, `lastUsedAt`) for memories that genuinely
+   * contributed to a turn — strictly NEVER modifying `confidence` or `sourceCount` (RFC A1).
+   */
+  recordUsefulHits(ids: readonly string[], nowMs = this.now()): number {
+    const validIds = [...new Set(ids)].filter((id) => this.nodes.has(id));
+    if (validIds.length === 0) return 0;
+    this.db.exec("BEGIN IMMEDIATE");
+    try {
+      const updateMem = this.db.prepare(
+        "INSERT OR REPLACE INTO assistant_memories (id, created_at, updated_at, payload) VALUES (?, ?, ?, ?)",
+      );
+      for (const id of validIds) {
+        const prev = this.nodes.get(id)!;
+        const next: StoredMemoryNode = {
+          ...prev,
+          usefulCount: (prev.usefulCount ?? 0) + 1,
+          lastUsedAt: nowMs,
+        };
+        updateMem.run(next.id, next.createdAt, next.updatedAt, this.sealJson(next));
+        this.nodes.set(id, next);
+      }
+      this.db.exec("COMMIT");
+    } catch {
+      try {
+        this.db.exec("ROLLBACK");
+      } catch {
+        // ignore rollback error
+      }
+      this.loadFromDb();
+      return 0;
+    }
+    return validIds.length;
+  }
+
+  /**
+   * Sleep-Time Consolidation Engine (Letta Sleep-Time Compute + Mem0 + Zep):
+   * 1. Archives stale inferred agent-turn transient snapshots (> maxAgeMs) to `historical`.
+   * 2. Deduplicates & merges near-identical active non-owner memories (marks loser `historical` + `supersedes` edge).
+   * 3. Prunes dead/low-weight `co_recalled` noise edges whose endpoints are historical or semantically disjoint.
+   * 4. Promotes multi-source corroborated (`sourceCount >= 3` & `usefulCount >= 2`) durable memories cleanly.
+   */
+  consolidate(opts: { nowMs?: number; maxAgeMs?: number } = {}): AssistantMemoryConsolidationResult {
+    const now = this.now(opts.nowMs);
+    const maxAgeMs =
+      typeof opts.maxAgeMs === "number" && Number.isFinite(opts.maxAgeMs) && opts.maxAgeMs >= 0
+        ? opts.maxAgeMs
+        : STALE_TRANSIENT_MEMORY_AGE_MS;
+
+    let archived = 0;
+    let merged = 0;
+    let prunedEdges = 0;
+    let promoted = 0;
+
+    this.db.exec("BEGIN IMMEDIATE");
+    try {
+      const updateMem = this.db.prepare(
+        "INSERT OR REPLACE INTO assistant_memories (id, created_at, updated_at, payload) VALUES (?, ?, ?, ?)",
+      );
+      const delEdge = this.db.prepare("DELETE FROM assistant_memory_edges WHERE id = ?");
+
+      // 1. Archive stale inferred agent-turn transient snapshots.
+      for (const prev of this.nodes.values()) {
+        if (prev.pinned || prev.authority !== "inferred" || prev.validity !== "current") continue;
+        if (prev.temporalKind !== "episodic" && prev.temporalKind !== "current_state") continue;
+        if (!prev.sources?.some((s) => s.kind === "agent_turn")) continue;
+        if (now - prev.updatedAt < maxAgeMs) continue;
+        const next: StoredMemoryNode = { ...prev, validity: "historical" };
+        updateMem.run(next.id, next.createdAt, next.updatedAt, this.sealJson(next));
+        this.nodes.set(next.id, next);
+        archived += 1;
+      }
+
+      // 2. Semantic deduplication among remaining active nodes (stronger survivor absorbs weaker duplicate).
+      const authorityRank = (a: AssistantMemoryAuthority): number => (a === "owner" ? 3 : a === "assistant" ? 2 : 1);
+      const active = [...this.nodes.values()]
+        .filter((n) => n.validity !== "historical")
+        .sort(
+          (a, b) =>
+            Number(b.pinned) - Number(a.pinned) ||
+            authorityRank(b.authority) - authorityRank(a.authority) ||
+            (b.usefulCount ?? 0) - (a.usefulCount ?? 0) ||
+            b.sourceCount - a.sourceCount ||
+            b.updatedAt - a.updatedAt,
+        );
+      const supersededIds = new Set<string>();
+      for (let i = 0; i < active.length; i += 1) {
+        const keep = active[i]!;
+        if (supersededIds.has(keep.id)) continue;
+        for (let j = i + 1; j < active.length; j += 1) {
+          const dup = active[j]!;
+          if (supersededIds.has(dup.id)) continue;
+          // RFC A3: never auto-archive pinned or owner memories during background consolidation.
+          if (dup.pinned || dup.authority === "owner") continue;
+          const overlap = computeSemanticOverlap(keep.fact, dup.fact);
+          if (overlap.conflictingIdentifiers) continue;
+          const isNearDup =
+            overlap.jaccard >= RECONCILE_NOOP_JACCARD_MIN ||
+            (overlap.containment >= RECONCILE_NOOP_CONTAINMENT_MIN && overlap.sharedCount >= RECONCILE_UPDATE_MIN_SHARED_TOKENS);
+          if (!isNearDup) continue;
+
+          const latestKeep = this.nodes.get(keep.id)!;
+          const mergedTags = normalizeTags([...latestKeep.tags, ...dup.tags]);
+          const { merged: mergedSources, addedCount } = mergeMemorySources(latestKeep.sources, dup.sources);
+          const mergedTaskIds = normalizeLinkedTaskIds([...(latestKeep.linkedTaskIds ?? []), ...(dup.linkedTaskIds ?? [])]);
+          const nextKeep: StoredMemoryNode = {
+            ...latestKeep,
+            tags: mergedTags,
+            sourceCount: latestKeep.sourceCount + addedCount,
+            usefulCount: (latestKeep.usefulCount ?? 0) + (dup.usefulCount ?? 0),
+            ...(mergedSources.length ? { sources: mergedSources } : {}),
+            ...(mergedTaskIds.length ? { linkedTaskIds: mergedTaskIds } : {}),
+            updatedAt: Math.max(latestKeep.updatedAt, dup.updatedAt),
+          };
+          const nextDup: StoredMemoryNode = { ...dup, validity: "historical" };
+          updateMem.run(nextKeep.id, nextKeep.createdAt, nextKeep.updatedAt, this.sealJson(nextKeep));
+          updateMem.run(nextDup.id, nextDup.createdAt, nextDup.updatedAt, this.sealJson(nextDup));
+          this.nodes.set(nextKeep.id, nextKeep);
+          this.nodes.set(nextDup.id, nextDup);
+          supersededIds.add(dup.id);
+          if (this.edges.size < ASSISTANT_MEMORY_LIMITS.maxEdges) {
+            this.upsertEdgeInTx(
+              {
+                sourceId: nextKeep.id,
+                targetId: nextDup.id,
+                relation: "supersedes",
+                origin: "assistant",
+                reason: "睡眠整理自动去重融合",
+              },
+              now,
+              "assistant",
+            );
+          }
+          merged += 1;
+        }
+      }
+
+      // 3. Prune dead or semantically disjoint low-weight `co_recalled` noise edges.
+      for (const edge of [...this.edges.values()]) {
+        if (edge.relation !== "co_recalled" || edge.weight > DEAD_CO_RECALL_EDGE_MAX_WEIGHT) continue;
+        const src = this.nodes.get(edge.sourceId);
+        const dst = this.nodes.get(edge.targetId);
+        const shouldPrune =
+          !src ||
+          !dst ||
+          src.validity === "historical" ||
+          dst.validity === "historical" ||
+          computeSemanticOverlap(src.fact, dst.fact).sharedCount === 0;
+        if (!shouldPrune) continue;
+        delEdge.run(edge.id);
+        this.edges.delete(edge.id);
+        prunedEdges += 1;
+      }
+
+      // 4. Promote multi-source + multi-use corroborated durable memories (never passive recall alone).
+      for (const prev of this.nodes.values()) {
+        if (prev.validity !== "current" || prev.authority === "owner") continue;
+        if (prev.sourceCount < CORROBORATION_PROMOTE_MIN_SOURCES) continue;
+        if ((prev.usefulCount ?? 0) < CORROBORATION_PROMOTE_MIN_USEFUL) continue;
+        if (prev.confidence >= CORROBORATION_PROMOTED_CONFIDENCE) continue;
+        const next: StoredMemoryNode = { ...prev, confidence: CORROBORATION_PROMOTED_CONFIDENCE };
+        updateMem.run(next.id, next.createdAt, next.updatedAt, this.sealJson(next));
+        this.nodes.set(next.id, next);
+        promoted += 1;
+      }
+
+      if (archived > 0 || merged > 0 || prunedEdges > 0 || promoted > 0) {
+        this.persistRevisionInTx();
+      }
+      this.db.exec("COMMIT");
+    } catch (err) {
+      try {
+        this.db.exec("ROLLBACK");
+      } catch {
+        // ignore rollback error
+      }
+      this.loadFromDb();
+      throw err;
+    }
+
+    if (archived > 0 || merged > 0 || prunedEdges > 0 || promoted > 0) {
+      this.syncEngine();
+    }
+    return { archived, merged, prunedEdges, promoted, stats: this.stats(now) };
+  }
+
+  /**
+   * Clean-slate memory wipe & optional curated Core Memory rebuild.
+   * Atomically clears noisy nodes & edges (optionally preserving `owner`/`pinned` nodes),
+   * seeds curated durable entries, bumps revision, and rebuilds the Rust WASM index.
+   */
+  reset(
+    opts: { keepOwnerPinned?: boolean; seed?: readonly AssistantMemoryCreateInput[]; nowMs?: number } = {},
+  ): AssistantMemoryResetResult {
+    const now = this.now(opts.nowMs);
+    const keepOwnerPinned = opts.keepOwnerPinned === true;
+    let removedNodes = 0;
+    let removedEdges = 0;
+    let keptNodes = 0;
+
+    this.db.exec("BEGIN IMMEDIATE");
+    try {
+      const keepIds = new Set<string>();
+      if (keepOwnerPinned) {
+        for (const n of this.nodes.values()) {
+          if (n.pinned || n.authority === "owner") keepIds.add(n.id);
+        }
+      }
+      const delMem = this.db.prepare("DELETE FROM assistant_memories WHERE id = ?");
+      const delEdge = this.db.prepare("DELETE FROM assistant_memory_edges WHERE id = ?");
+
+      for (const id of [...this.nodes.keys()]) {
+        if (keepIds.has(id)) {
+          keptNodes += 1;
+          continue;
+        }
+        delMem.run(id);
+        this.nodes.delete(id);
+        removedNodes += 1;
+      }
+
+      for (const [edgeId, edge] of [...this.edges.entries()]) {
+        if (keepIds.has(edge.sourceId) && keepIds.has(edge.targetId) && edge.relation !== "co_recalled") {
+          continue;
+        }
+        delEdge.run(edgeId);
+        this.edges.delete(edgeId);
+        removedEdges += 1;
+      }
+
+      this.admissionBlockedCount = 0;
+      this.persistRevisionInTx();
+      this.db.exec("COMMIT");
+    } catch (err) {
+      try {
+        this.db.exec("ROLLBACK");
+      } catch {
+        // ignore rollback error
+      }
+      this.loadFromDb();
+      throw err;
+    }
+
+    this.syncEngine();
+
+    let seededNodes = 0;
+    if (Array.isArray(opts.seed) && opts.seed.length > 0) {
+      for (const item of opts.seed) {
+        if (!item || typeof item.fact !== "string" || !item.fact.trim()) continue;
+        this.create(item, { nowMs: now, defaultAuthority: "owner", reconcileSemantic: true });
+        seededNodes += 1;
+      }
+    }
+
+    return {
+      removedNodes,
+      removedEdges,
+      keptNodes,
+      seededNodes,
+      stats: this.stats(now),
+    };
   }
 
   /**

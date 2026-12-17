@@ -1709,6 +1709,34 @@ export class Relay {
         return;
       }
 
+      if (path === "/v1/assistant/memories/consolidate" && req.method === "POST") {
+        const body = (await readJson(req, 8 * 1024)) ?? {};
+        recheckViewer();
+        const maxAgeHours =
+          typeof body.maxAgeHours === "number" && Number.isFinite(body.maxAgeHours) && body.maxAgeHours >= 0
+            ? body.maxAgeHours
+            : undefined;
+        const result = this.memoryMesh.consolidate(
+          maxAgeHours !== undefined ? { maxAgeMs: maxAgeHours * 3_600_000 } : {},
+        );
+        if (result.archived > 0 || result.merged > 0 || result.prunedEdges > 0 || result.promoted > 0) {
+          this.toViewers({ type: "assistant_memories", revision: result.stats.revision, by });
+        }
+        sendJson(res, 200, result);
+        return;
+      }
+
+      if (path === "/v1/assistant/memories/reset" && req.method === "POST") {
+        const body = (await readJson(req, 64 * 1024)) ?? {};
+        recheckViewer();
+        const keepOwnerPinned = body.keepOwnerPinned === true;
+        const seed = Array.isArray(body.seed) ? (body.seed as AssistantMemoryCreateInput[]) : undefined;
+        const result = this.memoryMesh.reset({ keepOwnerPinned, seed });
+        this.toViewers({ type: "assistant_memories", revision: result.stats.revision, by });
+        sendJson(res, 200, result);
+        return;
+      }
+
       if (path === "/v1/assistant/memories/search" && req.method === "POST") {
         const body = (await readJson(req)) ?? {};
         recheckViewer();
