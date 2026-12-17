@@ -6,7 +6,7 @@ const raw = `https://raw.githubusercontent.com/${repo}/main`;
 export const SITE = {
   name: "Herdr Pocket",
   repo,
-  latestVersion: "0.3.35",
+  latestVersion: "0.3.36",
   githubUrl: `https://github.com/${repo}`,
   releasesUrl: `https://github.com/${repo}/releases`,
   docsUrl: `https://github.com/${repo}#readme`,
