@@ -127,88 +127,119 @@ export interface Shortcut {
   alt?: string[][];
 }
 
-export const SHORTCUTS: Shortcut[] = [
-  // 全局与导航
-  { id: "palette", category: "general", label: "命令面板", keys: ["Mod", "P"], alt: [["Mod", "K"]] },
-  { id: "shortcutHelp", category: "general", label: "快捷键速查与帮助", keys: ["Mod", "/"] },
-  { id: "jumpAgent", category: "general", label: "快速跳转到 Agent 或标签", keys: ["Mod", "O"] },
-  { id: "jumpUrgent", category: "general", label: "跳转到下一个需要你的 Agent", keys: ["Mod", "Shift", "U"] },
-  { id: "settings", category: "general", label: "打开设置", keys: ["Mod", ","] },
-  { id: "toggleTheme", category: "general", label: "切换浅色 / 暗色主题", keys: ["Mod", "Shift", "L"] },
+export function buildShortcutsForPlatform(isMac: boolean): Shortcut[] {
+  return [
+    // 全局与导航
+    { id: "palette", category: "general", label: "命令面板", keys: ["Mod", "P"], alt: [["Mod", "K"]] },
+    { id: "shortcutHelp", category: "general", label: "快捷键速查与帮助", keys: ["Mod", "/"] },
+    { id: "jumpAgent", category: "general", label: "快速跳转到 Agent 或标签", keys: ["Mod", "O"] },
+    { id: "jumpUrgent", category: "general", label: "跳转到下一个需要你的 Agent", keys: ["Mod", "Shift", "U"] },
+    { id: "settings", category: "general", label: "打开设置", keys: ["Mod", ","] },
+    { id: "toggleTheme", category: "general", label: "切换浅色 / 暗色主题", keys: ["Mod", "Shift", "L"] },
 
-  // 空间
-  { id: "newSpace", category: "space", label: "新建工作空间", keys: ["Mod", "Shift", "N"] },
-  { id: "prevSpace", category: "space", label: "切换到上一个空间", keys: ["Mod", "Alt", "["] },
-  { id: "nextSpace", category: "space", label: "切换到下一个空间", keys: ["Mod", "Alt", "]"] },
-  { id: "allSpaces", category: "space", label: "显示全部空间", keys: ["Mod", "Alt", "0"] },
+    // 空间
+    { id: "newSpace", category: "space", label: "新建工作空间", keys: ["Mod", "Shift", "N"] },
+    { id: "prevSpace", category: "space", label: "切换到上一个空间", keys: ["Mod", "Alt", "["] },
+    { id: "nextSpace", category: "space", label: "切换到下一个空间", keys: ["Mod", "Alt", "]"] },
+    { id: "allSpaces", category: "space", label: "显示全部空间", keys: ["Mod", "Alt", "0"] },
 
-  // 标签页
-  { id: "newAgent", category: "tab", label: "新建终端标签", keys: ["Mod", "T"] },
-  { id: "newAgentDialog", category: "tab", label: "新建 Agent 对话框", keys: ["Mod", "N"] },
-  { id: "closeTab", category: "tab", label: "关闭当前分屏或标签", when: "优先关当前分屏", keys: ["Mod", "W"] },
-  {
-    id: "closeWholeTab",
-    category: "tab",
-    label: "关闭整个标签页",
-    keys: ["Mod", "Shift", "W"],
-    alt: IS_MAC ? undefined : [["Mod", "Shift", "X"]],
-  },
-  { id: "nextTab", category: "tab", label: "下一个标签", keys: ["Mod", "Shift", "]"] },
-  { id: "prevTab", category: "tab", label: "上一个标签", keys: ["Mod", "Shift", "["] },
-  { id: "jumpTabRange", category: "tab", label: "切换到第 1–8 个标签", helpOnly: true, keys: ["Mod", "1..8"] },
-  { id: "jumpLastTab", category: "tab", label: "切换到最后一个标签", helpOnly: true, keys: ["Mod", "9"] },
+    // 标签页
+    {
+      id: "newAgent",
+      category: "tab",
+      label: "新建终端标签",
+      keys: ["Mod", "T"],
+      alt: isMac ? undefined : [["Mod", "Shift", "T"]],
+    },
+    { id: "newAgentDialog", category: "tab", label: "新建 Agent 对话框", keys: ["Mod", "N"] },
+    {
+      id: "closeTab",
+      category: "tab",
+      label: "关闭当前分屏或标签",
+      when: "优先关当前分屏",
+      keys: isMac ? ["Mod", "W"] : ["Mod", "Shift", "W"],
+      alt: isMac ? undefined : [["Mod", "W"]],
+    },
+    {
+      id: "closeWholeTab",
+      category: "tab",
+      label: "关闭整个标签页",
+      keys: isMac ? ["Mod", "Shift", "W"] : ["Mod", "Shift", "X"],
+      alt: isMac ? undefined : [["Mod", "Alt", "W"]],
+    },
+    { id: "nextTab", category: "tab", label: "下一个标签", keys: ["Mod", "Shift", "]"] },
+    { id: "prevTab", category: "tab", label: "上一个标签", keys: ["Mod", "Shift", "["] },
+    { id: "jumpTabRange", category: "tab", label: "切换到第 1–8 个标签", helpOnly: true, keys: ["Mod", "1..8"] },
+    { id: "jumpLastTab", category: "tab", label: "切换到最后一个标签", helpOnly: true, keys: ["Mod", "9"] },
 
-  // 分屏
-  { id: "splitRight", category: "split", label: "向右分屏新建终端", keys: IS_MAC ? ["Mod", "D"] : ["Mod", "Shift", "O"] },
-  {
-    id: "splitDown",
-    category: "split",
-    label: "向下分屏新建终端",
-    keys: ["Mod", "Shift", "D"],
-    alt: IS_MAC ? undefined : [["Mod", "Shift", "E"]],
-  },
-  {
-    id: "zoomPane",
-    category: "split",
-    label: "最大化 / 还原当前分屏",
-    keys: ["Mod", "Shift", "Enter"],
-    alt: IS_MAC ? undefined : [["Mod", "Shift", "Z"]],
-  },
-  { id: "equalizeSplits", category: "split", label: "均分当前标签的分屏尺寸", keys: ["Mod", "Alt", "="] },
-  { id: "unsplitTab", category: "split", label: "把当前分屏全部拆成独立标签", keys: ["Mod", "Alt", "Shift", "W"] },
-  { id: "focusPaneLeft", category: "split", label: "焦点移到左侧分屏", keys: ["Mod", "Alt", "ArrowLeft"] },
-  { id: "focusPaneRight", category: "split", label: "焦点移到右侧分屏", keys: ["Mod", "Alt", "ArrowRight"] },
-  { id: "focusPaneUp", category: "split", label: "焦点移到上方分屏", keys: ["Mod", "Alt", "ArrowUp"] },
-  { id: "focusPaneDown", category: "split", label: "焦点移到下方分屏", keys: ["Mod", "Alt", "ArrowDown"] },
-  { id: "swapPaneLeft", category: "split", label: "与左侧分屏交换位置", keys: ["Mod", "Alt", "Shift", "ArrowLeft"] },
-  { id: "swapPaneRight", category: "split", label: "与右侧分屏交换位置", keys: ["Mod", "Alt", "Shift", "ArrowRight"] },
-  { id: "swapPaneUp", category: "split", label: "与上方分屏交换位置", keys: ["Mod", "Alt", "Shift", "ArrowUp"] },
-  { id: "swapPaneDown", category: "split", label: "与下方分屏交换位置", keys: ["Mod", "Alt", "Shift", "ArrowDown"] },
+    // 分屏
+    { id: "splitRight", category: "split", label: "向右分屏新建终端", keys: isMac ? ["Mod", "D"] : ["Mod", "Shift", "O"] },
+    {
+      id: "splitDown",
+      category: "split",
+      label: "向下分屏新建终端",
+      keys: ["Mod", "Shift", "D"],
+      alt: isMac ? undefined : [["Mod", "Shift", "E"]],
+    },
+    {
+      id: "zoomPane",
+      category: "split",
+      label: "最大化 / 还原当前分屏",
+      keys: ["Mod", "Shift", "Enter"],
+      alt: isMac ? undefined : [["Mod", "Shift", "Z"]],
+    },
+    { id: "equalizeSplits", category: "split", label: "均分当前标签的分屏尺寸", keys: ["Mod", "Alt", "="] },
+    { id: "unsplitTab", category: "split", label: "把当前分屏全部拆成独立标签", keys: ["Mod", "Alt", "Shift", "W"] },
+    { id: "focusPaneLeft", category: "split", label: "焦点移到左侧分屏", keys: ["Mod", "Alt", "ArrowLeft"] },
+    { id: "focusPaneRight", category: "split", label: "焦点移到右侧分屏", keys: ["Mod", "Alt", "ArrowRight"] },
+    { id: "focusPaneUp", category: "split", label: "焦点移到上方分屏", keys: ["Mod", "Alt", "ArrowUp"] },
+    { id: "focusPaneDown", category: "split", label: "焦点移到下方分屏", keys: ["Mod", "Alt", "ArrowDown"] },
+    { id: "swapPaneLeft", category: "split", label: "与左侧分屏交换位置", keys: ["Mod", "Alt", "Shift", "ArrowLeft"] },
+    { id: "swapPaneRight", category: "split", label: "与右侧分屏交换位置", keys: ["Mod", "Alt", "Shift", "ArrowRight"] },
+    { id: "swapPaneUp", category: "split", label: "与上方分屏交换位置", keys: ["Mod", "Alt", "Shift", "ArrowUp"] },
+    { id: "swapPaneDown", category: "split", label: "与下方分屏交换位置", keys: ["Mod", "Alt", "Shift", "ArrowDown"] },
 
-  // 面板
-  { id: "toggleSidebar", category: "panel", label: "显示或隐藏侧栏", keys: ["Mod", "B"] },
-  { id: "togglePanel", category: "panel", label: "显示或隐藏文件面板", keys: ["Mod", "J"] },
-  { id: "toggleGit", category: "panel", label: "显示或隐藏 Git 管理", keys: ["Mod", "Shift", "G"] },
-  { id: "toggleBrowser", category: "panel", label: "打开或关闭浏览器空间总览", keys: ["Mod", "Alt", "B"] },
-  { id: "assistant", category: "panel", label: "打开小羊", keys: ["Mod", "Shift", "A"] },
+    // 面板
+    { id: "toggleSidebar", category: "panel", label: "显示或隐藏侧栏", keys: ["Mod", "B"] },
+    { id: "togglePanel", category: "panel", label: "显示或隐藏文件面板", keys: ["Mod", "J"] },
+    { id: "toggleGit", category: "panel", label: "显示或隐藏 Git 管理", keys: ["Mod", "Shift", "G"] },
+    { id: "toggleBrowser", category: "panel", label: "打开或关闭浏览器空间总览", keys: ["Mod", "Alt", "B"] },
+    { id: "assistant", category: "panel", label: "打开小羊", keys: ["Mod", "Shift", "A"] },
 
-  // Agent 与对话
-  { id: "togglePaneMode", category: "agent", label: "切换对话 / 终端视图", when: "Agent 分屏", keys: ["Mod", "E"] },
-  {
-    id: "terminalSearch",
-    category: "agent",
-    label: "在终端输出中搜索",
-    when: "终端模式",
-    keys: IS_MAC ? ["Mod", "F"] : ["Mod", "Shift", "F"],
-  },
-  { id: "terminalZoom", category: "agent", label: "缩放终端字号", when: "终端模式", helpOnly: true, keys: ["Mod", "+/-/0"] },
-  { id: "saveFile", category: "agent", label: "保存正在编辑的文件", when: "文件编辑", helpOnly: true, keys: ["Mod", "S"] },
-  { id: "focusComposer", category: "agent", label: "聚焦对话输入框", when: "对话模式", keys: ["Mod", "L"] },
-  { id: "openModelPicker", category: "agent", label: "切换模型", when: "对话模式", keys: ["Mod", "Alt", "M"] },
-  { id: "openThinkingPicker", category: "agent", label: "调整思考强度", when: "对话模式", keys: ["Mod", "Alt", "T"] },
-  { id: "openUsageCard", category: "agent", label: "查看会话用量统计", when: "对话 / 终端", keys: ["Mod", "Alt", "U"] },
-  { id: "interruptAgent", category: "agent", label: "中断当前 Agent 回复", when: "运行中", keys: ["Mod", "."] },
-];
+    // Agent 与对话
+    {
+      id: "togglePaneMode",
+      category: "agent",
+      label: "切换对话 / 终端视图",
+      when: "Agent 分屏",
+      keys: ["Mod", "E"],
+      alt: isMac ? undefined : [["Mod", "Alt", "E"]],
+    },
+    {
+      id: "terminalSearch",
+      category: "agent",
+      label: "在终端输出中搜索",
+      when: "终端模式",
+      keys: isMac ? ["Mod", "F"] : ["Mod", "Shift", "F"],
+    },
+    { id: "terminalZoom", category: "agent", label: "缩放终端字号", when: "终端模式", helpOnly: true, keys: ["Mod", "+/-/0"] },
+    { id: "saveFile", category: "agent", label: "保存正在编辑的文件", when: "文件编辑", helpOnly: true, keys: ["Mod", "S"] },
+    { id: "focusComposer", category: "agent", label: "聚焦对话输入框", when: "对话模式", keys: ["Mod", "L"] },
+    { id: "openModelPicker", category: "agent", label: "切换模型", when: "对话模式", keys: ["Mod", "Alt", "M"] },
+    { id: "openThinkingPicker", category: "agent", label: "调整思考强度", when: "对话模式", keys: ["Mod", "Alt", "T"] },
+    { id: "openUsageCard", category: "agent", label: "查看会话用量统计", when: "对话 / 终端", keys: ["Mod", "Alt", "U"] },
+    {
+      id: "interruptAgent",
+      category: "agent",
+      label: "中断当前 Agent 回复",
+      when: "运行中",
+      keys: isMac ? ["Mod", "."] : ["Mod", "Alt", "C"],
+      alt: isMac ? undefined : [["Mod", "."]],
+    },
+  ];
+}
+
+export const SHORTCUTS: Shortcut[] = buildShortcutsForPlatform(IS_MAC);
 
 const MAC_GLYPH: Record<string, string> = {
   Mod: "⌘",
@@ -270,12 +301,12 @@ export function formatEventKeyTokens(e: KeyboardEvent): string[] {
 }
 
 /** Whether a keydown matches one combo of the table. */
-export function matchesCombo(e: KeyboardEvent, keys: string[]): boolean {
+export function matchesCombo(e: KeyboardEvent, keys: string[], isMac = IS_MAC): boolean {
   if (e.isComposing || e.keyCode === 229 || e.key === "Process" || e.key === "Dead") return false;
   const key = keys[keys.length - 1]!;
   const wantShift = keys.includes("Shift");
   const wantAlt = keys.includes("Alt");
-  const mod = IS_MAC ? e.metaKey && !e.ctrlKey : e.ctrlKey && !e.metaKey;
+  const mod = isMac ? e.metaKey && !e.ctrlKey : e.ctrlKey && !e.metaKey;
   if (!mod || e.altKey !== wantAlt || e.shiftKey !== wantShift) return false;
   // Shift+[ arrives as "{" on most layouts; compare physical code for punctuation too.
   if (key === "[" || key === "]") return e.code === (key === "[" ? "BracketLeft" : "BracketRight");
@@ -368,15 +399,17 @@ export function trailingKeyChip(keys: string[], isMac = IS_MAC): string {
 
 export function shortcutsForChord(
   chord: ShortcutModifierChord,
+  shortcuts: readonly Shortcut[] = SHORTCUTS,
+  isMac = IS_MAC,
 ): Array<{ shortcut: Shortcut; keys: string[]; actionChip: string }> {
   const out: Array<{ shortcut: Shortcut; keys: string[]; actionChip: string }> = [];
-  for (const shortcut of SHORTCUTS) {
+  for (const shortcut of shortcuts) {
     const matched =
       chordOfKeys(shortcut.keys) === chord
         ? shortcut.keys
         : shortcut.alt?.find((combo) => chordOfKeys(combo) === chord);
     if (!matched) continue;
-    out.push({ shortcut, keys: matched, actionChip: trailingKeyChip(matched) });
+    out.push({ shortcut, keys: matched, actionChip: trailingKeyChip(matched, isMac) });
   }
   return out;
 }
@@ -384,6 +417,7 @@ export function shortcutsForChord(
 export function shortcutsMatchingChordPrefix(
   heldPrefix: ShortcutModifierChord,
   isMac = IS_MAC,
+  shortcuts: readonly Shortcut[] = SHORTCUTS,
 ): Array<{ shortcut: Shortcut; keys: string[]; chord: ShortcutModifierChord; exact: boolean; actionChip: string }> {
   const out: Array<{
     shortcut: Shortcut;
@@ -392,13 +426,15 @@ export function shortcutsMatchingChordPrefix(
     exact: boolean;
     actionChip: string;
   }> = [];
-  for (const shortcut of SHORTCUTS) {
+  for (const shortcut of shortcuts) {
     const primaryChord = chordOfKeys(shortcut.keys);
     let matchedKeys: string[] | undefined;
     let matchedChord: ShortcutModifierChord | null = null;
-    if (primaryChord && chordIncludesPrefix(primaryChord, heldPrefix)) {
-      matchedKeys = shortcut.keys;
-      matchedChord = primaryChord;
+    if (primaryChord) {
+      if (chordIncludesPrefix(primaryChord, heldPrefix)) {
+        matchedKeys = shortcut.keys;
+        matchedChord = primaryChord;
+      }
     } else if (shortcut.alt) {
       for (const altKeys of shortcut.alt) {
         const altChord = chordOfKeys(altKeys);
@@ -451,10 +487,14 @@ export function nextModifierSteps(
     .filter((step) => step.count > 0);
 }
 
-export function matchShortcut(e: KeyboardEvent): ShortcutId | null {
-  for (const s of SHORTCUTS) {
+export function matchShortcut(
+  e: KeyboardEvent,
+  isMac = IS_MAC,
+  shortcuts: readonly Shortcut[] = SHORTCUTS,
+): ShortcutId | null {
+  for (const s of shortcuts) {
     if (s.helpOnly) continue;
-    if (matchesCombo(e, s.keys) || s.alt?.some((k) => matchesCombo(e, k))) return s.id;
+    if (matchesCombo(e, s.keys, isMac) || s.alt?.some((k) => matchesCombo(e, k, isMac))) return s.id;
   }
   return null;
 }

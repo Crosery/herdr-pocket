@@ -321,12 +321,20 @@ function stripControlAndSpaces(raw: string): string {
   return decodeHtmlEntities(raw).replace(/[\u0000-\u0020\u007f-\u009f]+/g, "");
 }
 
-/** Validates an `<a href>` URL against XSS schemes while permitting safe web, anchor, mailto, file, and relative links. */
+/** Validates an `<a href>` URL against XSS schemes while permitting safe web, anchor, mailto, file, Windows path, `file.ext:line`, and relative links. */
 export function isSafeLinkUrl(raw: string): boolean {
   const cleaned = stripControlAndSpaces(raw);
   if (!cleaned) return false;
   if (cleaned.startsWith("#") || cleaned.startsWith("/") || cleaned.startsWith("./") || cleaned.startsWith("../")) {
     return !/^\/\/[\s/]*$/.test(cleaned);
+  }
+  // Windows drive paths (`C:/...` or `C:\...`)
+  if (/^[A-Za-z]:[\\/]/.test(cleaned)) {
+    return true;
+  }
+  // File-with-line references (`main.rs:42`, `Cargo.toml:14:2`, `docs/guide.md:10-20`)
+  if (/^[^:/?#]+\.[A-Za-z0-9_-]{1,12}:\d+(?:[:\-]\d+)*$/.test(cleaned)) {
+    return true;
   }
   const schemeMatch = /^([A-Za-z][A-Za-z0-9+.-]*):/.exec(cleaned);
   if (!schemeMatch) {
@@ -414,7 +422,9 @@ export function resolveRelativeRepoPath(rawTarget: string, basePath?: string): s
   const pathPart = suffixIdx >= 0 ? cleanTarget.slice(0, suffixIdx) : cleanTarget;
   const suffix = suffixIdx >= 0 ? cleanTarget.slice(suffixIdx) : "";
 
-  const baseNorm = (basePath ?? "").trim().replace(/\\/g, "/").replace(/^\/+/, "");
+  const trimmedBase = (basePath ?? "").trim().replace(/\\/g, "/");
+  const isAbsBase = trimmedBase.startsWith("/");
+  const baseNorm = trimmedBase.replace(/^\/+/, "");
   const lastSlash = baseNorm.lastIndexOf("/");
   const baseDir = lastSlash >= 0 ? baseNorm.slice(0, lastSlash) : "";
   const combined = baseDir ? `${baseDir}/${pathPart}` : pathPart;
@@ -428,7 +438,7 @@ export function resolveRelativeRepoPath(rawTarget: string, basePath?: string): s
     }
     segments.push(seg);
   }
-  return `${segments.join("/")}${suffix}`;
+  return `${isAbsBase ? "/" : ""}${segments.join("/")}${suffix}`;
 }
 
 /** Parses attributes of a raw HTML start tag cleanly without backtracking regexes. */

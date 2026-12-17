@@ -1,3 +1,5 @@
+import { logger } from "./log";
+
 export type HtmlLocation = { url: string; size?: number };
 export type HtmlPreview = { url?: string; size?: number; srcDoc?: string; message?: string };
 
@@ -7,20 +9,50 @@ export async function resolveHtmlPreview(opts: {
   direct?: HtmlLocation;
   bundle?: () => Promise<{ html: string; title?: string }>;
   register?: (title: string, html: string) => Promise<string | null>;
+  /** Optional diagnostic callback invoked whenever local preview lookup fails instead of silently swallowing. */
+  onLocalError?: (error: unknown) => void;
+  /** When true and `local` misses, falls back to `bundle` (e.g. hostd `smartResolveFile` / `portal.bundleHtml`). */
+  fallbackBundleOnLocalMiss?: boolean;
 }): Promise<HtmlPreview> {
   const empty = { message: "HTML 文件为空", size: 0 };
   if (opts.local || opts.direct) {
-    const target = opts.local ? await opts.local().catch(() => null) : opts.direct;
-    if (!target) return { message: "无法预览本地文件，请用系统默认应用打开" };
-    return target.size === 0 ? empty : target;
+    let target: HtmlLocation | null | undefined;
+    if (opts.local) {
+      try {
+        target = await opts.local();
+      } catch (err) {
+        logger.warn("files", "htmlPreview.local.failed", {
+          error: err instanceof Error ? err.message : String(err),
+        });
+        opts.onLocalError?.(err);
+        target = null;
+      }
+    } else {
+      target = opts.direct;
+    }
+    if (target) {
+      return target.size === 0 ? empty : target;
+    }
+    if (!opts.fallbackBundleOnLocalMiss || !opts.bundle) {
+      return { message: "无法预览本地文件，请用系统默认应用打开" };
+    }
+    logger.warn("files", "htmlPreview.local.miss.fallback");
   }
   if (!opts.bundle) return { message: "文件所在的 Agent 已离线" };
   try {
     const { html, title } = await opts.bundle();
     if (!html) return empty;
-    const url = await opts.register?.(title || "preview.html", html).catch(() => null);
+    const url = await opts.register?.(title || "preview.html", html).catch((err) => {
+      logger.warn("files", "htmlPreview.register.failed", {
+        error: err instanceof Error ? err.message : String(err),
+      });
+      return null;
+    });
     return url ? { url } : { srcDoc: html };
   } catch (error) {
+    logger.warn("files", "htmlPreview.bundle.failed", {
+      error: error instanceof Error ? error.message : String(error),
+    });
     return {
       message:
         error instanceof Error && error.message.includes("上限")

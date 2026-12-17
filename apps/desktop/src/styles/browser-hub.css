@@ -58,6 +58,8 @@
   max-height: inherit;
   width: 100%;
   overflow: hidden;
+  container-type: inline-size;
+  container-name: bhub;
 }
 
 @keyframes bhubDialogIn {
@@ -102,6 +104,8 @@
   align-items: center;
   gap: 8px;
   min-width: 0;
+  max-width: 100%;
+  overflow: hidden;
   justify-self: start;
 }
 
@@ -174,10 +178,10 @@
 
 .ego-hub-left .bhub-host-select-trigger {
   width: auto;
-  flex: none;
+  flex: 0 1 auto;
   height: 28px;
-  min-width: 96px;
-  max-width: 160px;
+  min-width: 0;
+  max-width: 156px;
   padding: 0 8px 0 9px;
   border-radius: 8px;
   border: 1px solid var(--divider);
@@ -197,6 +201,63 @@
   width: 28px;
   height: 28px;
   border-radius: 8px;
+}
+
+@container bhub (max-width: 780px) {
+  .ego-hub-head[data-header-dense="1"] {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr) auto;
+    grid-template-areas:
+      "center right"
+      "left left";
+    row-gap: 8px;
+    padding: 10px 16px;
+  }
+  .ego-hub-head[data-header-dense="1"] .ego-hub-center {
+    grid-area: center;
+    justify-self: start;
+  }
+  .ego-hub-head[data-header-dense="1"] .ego-hub-title-btn {
+    padding-left: 4px;
+  }
+  .ego-hub-head[data-header-dense="1"] .ego-hub-right {
+    grid-area: right;
+    justify-self: end;
+  }
+  .ego-hub-head[data-header-dense="1"] .ego-hub-left {
+    grid-area: left;
+    justify-self: stretch;
+    width: 100%;
+    justify-content: space-between;
+    overflow: visible;
+  }
+}
+
+@container bhub (max-width: 560px) {
+  .ego-hub-head {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr) auto;
+    grid-template-areas:
+      "center right"
+      "left left";
+    row-gap: 8px;
+    padding: 10px 14px;
+  }
+  .ego-hub-head .ego-hub-center {
+    grid-area: center;
+    justify-self: start;
+  }
+  .ego-hub-head .ego-hub-right {
+    grid-area: right;
+    justify-self: end;
+  }
+  .ego-hub-head .ego-hub-left {
+    grid-area: left;
+    justify-self: stretch;
+    width: 100%;
+    flex-wrap: wrap;
+    overflow: visible;
+  }
 }
 
 @media (max-width: 740px) {

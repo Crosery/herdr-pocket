@@ -79,6 +79,21 @@ export function canUseChatUi(
   return !PLAIN_SHELL_HARNESSES.has(h);
 }
 
+/**
+ * Returns true ONLY on a strict `false -> true` transition of ChatUI eligibility
+ * when the opt-in `terminal.autoSwitchToChat` setting is enabled and the pane is
+ * currently in `"term"` mode. Never fires on initial mount (`prevEligible === null`)
+ * and never fights a manual `Mod+E` switch back to `"term"`.
+ */
+export function shouldAutoSwitchShellToChat(
+  prevEligible: boolean | null,
+  nextEligible: boolean,
+  enabled: boolean,
+  currentMode: "chat" | "term",
+): boolean {
+  return prevEligible === false && nextEligible === true && enabled && currentMode === "term";
+}
+
 /** First letter of a space name for its tile. */
 export function tileLetter(name: string): string {
   return ([...name][0] ?? "?").toUpperCase();

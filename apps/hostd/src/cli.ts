@@ -8,6 +8,8 @@ import { fileURLToPath } from "node:url";
 import { parseArgs } from "node:util";
 import { WebSocket } from "ws";
 import { createInterface } from "node:readline/promises";
+import { createInterface as createStdioLineReader } from "node:readline";
+import type { Readable, Writable } from "node:stream";
 import QRCode from "qrcode";
 import {
   DIRECT_LOCAL_BOOTSTRAP_FILE,
@@ -4811,6 +4813,14 @@ async function browserCli(argv: string[], bctx: BrowserCliContext): Promise<void
         quality: { type: "string" },
         "has-post-data": { type: "boolean" },
         "private-auth": { type: "boolean" },
+        "snapshot-after": { type: "boolean" },
+        x: { type: "string" },
+        y: { type: "string" },
+        "visual-tags": { type: "boolean" },
+        screenshot: { type: "boolean" },
+        outline: { type: "boolean" },
+        "continue-on-error": { type: "boolean" },
+        "baseline-digest": { type: "string" },
       },
     });
   } catch (err) {
@@ -5272,6 +5282,134 @@ async function browserCli(argv: string[], bctx: BrowserCliContext): Promise<void
       return;
     }
 
+    if (sub === "mcp") {
+      await runBrowserStdioMcpServer({
+        spaceId: values.space,
+        page: values.page,
+        agentKey,
+      });
+      return;
+    }
+
+    if (sub === "observe") {
+      const observeOp = values["visual-tags"] ? "visual_tags" : values.screenshot ? "screenshot" : "snapshot";
+      const observeParams: Parameters<typeof runBrowserAct>[0] = {
+        op: observeOp,
+        spaceId: values.space,
+        page: values.page,
+        ...(timeoutMs && Number.isFinite(timeoutMs) ? { timeoutMs } : {}),
+        ...(agentKey ? { agentKey } : {}),
+      };
+      if (observeOp === "snapshot") {
+        if (values["full-page"]) observeParams.scope = "full_page";
+        if (values.diff) observeParams.diff = true;
+        if (values.subtree) {
+          observeParams.scope = "subtree";
+          observeParams.root = values.subtree;
+        }
+        observeParams.maxChars = values["max-chars"]
+          ? Number(values["max-chars"])
+          : BROWSER_OBSERVE_DEFAULT_MAX_CHARS;
+        if (values.detail === "compact" || values.detail === "locator") observeParams.detail = values.detail;
+      } else if (observeOp === "visual_tags") {
+        observeParams.outline = values.outline !== false;
+        if (values["save-as"]) observeParams.path = values["save-as"];
+      } else if (observeOp === "screenshot") {
+        const fmt = values.format === "jpeg" || values.format === "png" ? values.format : undefined;
+        const ext = fmt === "jpeg" ? "jpg" : "png";
+        observeParams.path =
+          values["save-as"] || join(tmpdir(), `herdr-pocket-observe-${Date.now()}-${process.pid}.${ext}`);
+        if (values["full-page"]) observeParams.fullPage = true;
+        if (fmt) observeParams.format = fmt;
+        if (values.quality) observeParams.quality = num(values.quality, "--quality");
+      }
+      const res = await runBrowserAct(observeParams);
+      if (wantJson) {
+        emitJson(res, { ok: res.ok });
+        if (!res.ok) process.exitCode = 1;
+        return;
+      }
+      if (res.snapshot) {
+        console.log(res.snapshot);
+        return;
+      }
+      if (res.visualTags) {
+        console.log(
+          [
+            `ok visual_tags=${res.visualTags.length} space=${res.spaceId} page=${res.page}${res.screenshotPath ? ` saved=${res.screenshotPath}` : ""}`,
+            ...res.visualTags.map(
+              (t) =>
+                `  #${String(t.id).padStart(2, "0")} center=(${t.cx},${t.cy}) box=[${t.x},${t.y},${t.width},${t.height}]`,
+            ),
+          ].join("\n"),
+        );
+        return;
+      }
+      if (res.screenshotPath) {
+        console.log(`saved screenshot: ${res.screenshotPath}`);
+        return;
+      }
+      console.log(`${res.ok ? "ok" : "paused"} space=${res.spaceId} page=${res.page} ownership=${res.ownership}`);
+      return;
+    }
+
+    if (sub === "batch") {
+      const rawSpec = positionals[1]?.trim() || (!process.stdin.isTTY ? (await readAllStdin()).trim() : "");
+      if (!rawSpec) {
+        fail(`用法：${bctx.prefix} batch '<json-actions-or-@file>' [--snapshot-after] [--continue-on-error]`, EXIT_USAGE);
+      }
+      const payloadText = rawSpec.startsWith("@") ? readFileSync(rawSpec.slice(1), "utf8") : rawSpec;
+      let parsedPayload: unknown;
+      try {
+        parsedPayload = JSON.parse(payloadText);
+      } catch (err) {
+        fail(`browser batch JSON 解析失败：${err instanceof Error ? err.message : String(err)}`, EXIT_USAGE);
+      }
+      const actions = Array.isArray(parsedPayload)
+        ? parsedPayload
+        : parsedPayload && typeof parsedPayload === "object" && Array.isArray((parsedPayload as { actions?: unknown }).actions)
+          ? ((parsedPayload as { actions: unknown[] }).actions)
+          : null;
+      if (!actions || !actions.length) {
+        fail("browser batch 需要非空的 actions JSON 数组（或 {\"actions\": [...]}）", EXIT_USAGE);
+      }
+      const batchParams: Parameters<typeof runBrowserAct>[0] = {
+        op: "batch",
+        spaceId: values.space,
+        page: values.page,
+        actions: actions as Array<Record<string, unknown>>,
+        stopOnError: !values["continue-on-error"],
+        ...(values["snapshot-after"] ? { snapshotAfter: true } : {}),
+        ...(values["max-chars"] ? { maxChars: Number(values["max-chars"]) } : {}),
+        ...(values["full-page"] ? { scope: "full_page" } : {}),
+        ...(values.subtree ? { scope: "subtree", root: values.subtree } : {}),
+        ...(values.diff ? { diff: true } : {}),
+        ...(timeoutMs && Number.isFinite(timeoutMs) ? { timeoutMs } : {}),
+        ...(agentKey ? { agentKey } : {}),
+      };
+      const res = await runBrowserAct(batchParams);
+      if (wantJson) {
+        emitJson(res, { ok: res.ok });
+        if (!res.ok) process.exitCode = 1;
+        return;
+      }
+      console.log(
+        `${res.ok ? "ok" : "failed"} batch space=${res.spaceId} page=${res.page} steps=${res.batchResults?.length ?? 0}${res.note ? ` · ${res.note}` : ""}`,
+      );
+      if (res.batchResults?.length) {
+        for (const item of res.batchResults) {
+          console.log(
+            `  [${item.index + 1}] ${item.op} ${item.ok ? "ok" : `FAIL(${item.code ?? "error"})`}${item.note ? ` · ${item.note}` : ""}`,
+          );
+        }
+      }
+      if (res.snapshot) {
+        console.log(`\n${res.snapshot}`);
+      }
+      if (!res.ok) process.exitCode = 1;
+      return;
+    }
+
     const opMap = new Set([
       "open",
       "navigate",
@@ -5279,6 +5417,8 @@ async function browserCli(argv: string[], bctx: BrowserCliContext): Promise<void
       "forward",
       "reload",
       "snapshot",
+      "visual_tags",
+      "visual_diff",
       "describe",
       "timeline",
       "click",
@@ -5318,6 +5458,14 @@ async function browserCli(argv: string[], bctx: BrowserCliContext): Promise<void
       keep: values.keep ? values.keep.split(",").map((s) => s.trim()).filter(Boolean) : undefined,
       ...(timeoutMs && Number.isFinite(timeoutMs) ? { timeoutMs } : {}),
       ...(values["snapshot-id"] ? { snapshotId: values["snapshot-id"] } : {}),
+      ...(values["snapshot-after"] ? { snapshotAfter: true } : {}),
+      ...(values["snapshot-after"] && values["full-page"] ? { scope: "full_page" } : {}),
+      ...(values["snapshot-after"] && values.diff ? { diff: true } : {}),
+      ...(values["snapshot-after"] && values.subtree ? { scope: "subtree", root: values.subtree } : {}),
+      ...(values["snapshot-after"] && values["max-chars"] ? { maxChars: Number(values["max-chars"]) } : {}),
+      ...(values["snapshot-after"] && (values.detail === "compact" || values.detail === "locator")
+        ? { detail: values.detail }
+        : {}),
       ...(agentKey ? { agentKey } : {}),
       ...(createKey ? { createKey } : {}),
       ...(values["new-space"] ? { explicitCreate: true } : {}),
@@ -5336,6 +5484,16 @@ async function browserCli(argv: string[], bctx: BrowserCliContext): Promise<void
       }
       if (values["max-chars"]) params.maxChars = Number(values["max-chars"]);
       if (values.detail === "compact" || values.detail === "locator") params.detail = values.detail;
+    } else if (op === "visual_tags") {
+      params.outline = values.outline !== false;
+      if (values["save-as"]) params.path = values["save-as"];
+      if (values["baseline-digest"]) params.baselineDigest = values["baseline-digest"];
+    } else if (op === "visual_diff") {
+      if (values["baseline-digest"]) params.baselineDigest = values["baseline-digest"];
+      if (values.x !== undefined && values.y !== undefined) {
+        params.x = num(values.x, "--x");
+        params.y = num(values.y, "--y");
+      }
     } else if (op === "describe") {
       params.target = positionals[1];
     } else if (op === "timeline") {
@@ -5343,7 +5501,11 @@ async function browserCli(argv: string[], bctx: BrowserCliContext): Promise<void
     } else if (op === "handoff") {
       if (values["private-auth"]) params.privateAuth = true;
     } else if (op === "click" || op === "dblclick" || op === "hover") {
-      params.target = positionals[1];
+      if (values.x !== undefined || values.y !== undefined) {
+        params.x = num(values.x, "--x");
+        params.y = num(values.y, "--y");
+      }
+      if (positionals[1]) params.target = positionals[1];
     } else if (op === "fill" || op === "type" || op === "select") {
       params.target = positionals[1];
       params.value = positionals[2] ?? "";
@@ -5469,6 +5631,21 @@ async function browserCli(argv: string[], bctx: BrowserCliContext): Promise<void
       process.stdout.write(`${lines.join("\n")}\n`);
       return;
     }
+    if (res.visualTags && op === "visual_tags") {
+      console.log(
+        [
+          `ok visual_tags=${res.visualTags.length} space=${res.spaceId} page=${res.page}${res.screenshotPath ? ` saved=${res.screenshotPath}` : ""}`,
+          ...res.visualTags.map(
+            (t) => `  #${String(t.id).padStart(2, "0")} center=(${t.cx},${t.cy}) box=[${t.x},${t.y},${t.width},${t.height}]`,
+          ),
+        ].join("\n"),
+      );
+      return;
+    }
+    if (res.visualDiff && op === "visual_diff") {
+      console.log(JSON.stringify(res.visualDiff, null, 2));
+      return;
+    }
     if (res.screenshotPath) {
       console.log(`saved screenshot: ${res.screenshotPath}`);
       return;
@@ -5489,16 +5666,465 @@ async function browserCli(argv: string[], bctx: BrowserCliContext): Promise<void
   }
 }
 
+const BROWSER_MCP_PROTOCOL_VERSION = "2024-11-05";
+const BROWSER_OBSERVE_DEFAULT_MAX_CHARS = 5_200;
+
+const BROWSER_MCP_TOOLS: ReadonlyArray<Record<string, unknown>> = [
+  {
+    name: "browser_observe",
+    description: "Observe the active AI browser page in one call (compact @eN snapshot or Set-of-Mark visual landmarks).",
+    inputSchema: {
+      type: "object",
+      properties: {
+        spaceId: { type: "string" },
+        page: { type: "string" },
+        scope: { type: "string", enum: ["viewport", "full_page", "subtree"] },
+        root: { type: "string" },
+        diff: { type: "boolean" },
+        maxChars: { type: "number" },
+        visualTags: { type: "boolean" },
+        outline: { type: "boolean" },
+      },
+    },
+  },
+  {
+    name: "browser_act",
+    description: "Execute one browser action (open, navigate, click, dblclick, hover, fill, type, select, press, scroll, drag, wait, verify, tabs, screenshot, handoff, resume, finish) with optional snapshotAfter.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        op: { type: "string" },
+        spaceId: { type: "string" },
+        page: { type: "string" },
+        url: { type: "string" },
+        target: { type: "string" },
+        value: { type: "string" },
+        key: { type: "string" },
+        x: { type: "number" },
+        y: { type: "number" },
+        toX: { type: "number" },
+        toY: { type: "number" },
+        deltaX: { type: "number" },
+        deltaY: { type: "number" },
+        snapshotAfter: { type: "boolean" },
+        maxChars: { type: "number" },
+        timeoutMs: { type: "number" },
+        reason: { type: "string" },
+        expect: { type: "object" },
+      },
+      required: ["op"],
+    },
+  },
+  {
+    name: "browser_batch",
+    description: "Execute 1..16 sequential browser actions in a single RPC with automatic settle and optional final snapshot.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        spaceId: { type: "string" },
+        page: { type: "string" },
+        actions: { type: "array", items: { type: "object" } },
+        stopOnError: { type: "boolean" },
+        snapshotAfter: { type: "boolean" },
+        maxChars: { type: "number" },
+      },
+      required: ["actions"],
+    },
+  },
+  {
+    name: "browser_visual_tags",
+    description: "Detect contrast-edge Set-of-Mark landmarks on the current page and return normalized 0..1000 tags plus an annotated PNG image.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        spaceId: { type: "string" },
+        page: { type: "string" },
+        outline: { type: "boolean" },
+      },
+    },
+  },
+  {
+    name: "browser_visual_diff",
+    description: "Compare the current viewport against the previous RGB555 visual baseline using 8% border exclusion and 4x4 spatial bin spread.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        spaceId: { type: "string" },
+        page: { type: "string" },
+        baselineDigest: { type: "string" },
+        x: { type: "number" },
+        y: { type: "number" },
+      },
+    },
+  },
+  {
+    name: "browser_stop",
+    description: "Immediate control-lane abort for in-flight browser MCP operations without waiting behind active work.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        spaceId: { type: "string" },
+        reason: { type: "string" },
+        handoff: { type: "boolean" },
+      },
+    },
+  },
+];
+
+export interface BrowserStdioMcpOptions {
+  spaceId?: string;
+  page?: string;
+  agentKey?: string;
+  input?: Readable;
+  output?: Writable;
+  execAct?: (
+    params: Parameters<typeof runBrowserAct>[0],
+    signal?: AbortSignal,
+  ) => Promise<RpcResult<"browser.act">>;
+}
+
+/**
+ * Persistent zero-dependency stdio JSON-RPC 2.0 MCP server for AI Browser automation.
+ *
+ * 2-lane scheduling model:
+ * - Control lane (`ping`, `notifications/cancelled`, `browser_stop`): executes immediately
+ *   without waiting behind long-running `browser_act` / `browser_batch` calls and aborts
+ *   any in-flight work lane call cleanly.
+ * - Work lane (`initialize`, `tools/list`, `browser_observe`, `browser_act`, `browser_batch`,
+ *   `browser_visual_tags`, `browser_visual_diff`): executes deterministically in FIFO order.
+ */
+export async function runBrowserStdioMcpServer(opts: BrowserStdioMcpOptions = {}): Promise<void> {
+  const input = opts.input ?? process.stdin;
+  const output = opts.output ?? process.stdout;
+  const execAct = opts.execAct ?? ((params: Parameters<typeof runBrowserAct>[0]) => runBrowserAct(params));
+
+  const writeFrame = (obj: Record<string, unknown>) => {
+    output.write(`${JSON.stringify(obj)}\n`);
+  };
+
+  let activeSpaceId = opts.spaceId;
+  let activePage = opts.page;
+  let stopGeneration = 0;
+  let currentWorkAbort: AbortController | null = null;
+  let workChain: Promise<void> = Promise.resolve();
+  const inFlight = new Set<Promise<void>>();
+
+  const trackTask = (p: Promise<void>) => {
+    inFlight.add(p);
+    void p.finally(() => {
+      inFlight.delete(p);
+    });
+  };
+
+  const enqueueWork = (fn: () => Promise<void>): Promise<void> => {
+    const next = workChain.then(fn, fn);
+    workChain = next.then(
+      () => undefined,
+      () => undefined,
+    );
+    trackTask(next);
+    return next;
+  };
+
+  const formatActToolResult = (res: RpcResult<"browser.act">): { content: Array<Record<string, unknown>>; isError?: boolean } => {
+    if (res.spaceId && res.spaceId !== "none") activeSpaceId = res.spaceId;
+    if (res.page) activePage = res.page;
+    const summaryObj: Record<string, unknown> = {
+      ok: res.ok,
+      spaceId: res.spaceId,
+      page: res.page,
+      ownership: res.ownership,
+      ...(res.url ? { url: res.url } : {}),
+      ...(res.title ? { title: res.title } : {}),
+      ...(res.code ? { code: res.code } : {}),
+      ...(res.note ? { note: res.note } : {}),
+      ...(res.handoffReason ? { handoffReason: res.handoffReason } : {}),
+      ...(res.batchResults ? { batchResults: res.batchResults } : {}),
+      ...(res.visualTags ? { visualTags: res.visualTags } : {}),
+      ...(res.visualDiff ? { visualDiff: res.visualDiff } : {}),
+      ...(res.verified ? { verified: res.verified } : {}),
+      ...(res.tabs ? { tabs: res.tabs } : {}),
+      ...(res.snapshotId ? { snapshotId: res.snapshotId } : {}),
+    };
+    const textParts = [JSON.stringify(summaryObj)];
+    if (res.snapshot) textParts.push(res.snapshot);
+    const content: Array<Record<string, unknown>> = [{ type: "text", text: textParts.join("\n\n") }];
+    if (res.screenshotBase64) {
+      content.push({ type: "image", mimeType: "image/png", data: res.screenshotBase64 });
+    }
+    return {
+      content,
+      ...(res.ok ? {} : { isError: true }),
+    };
+  };
+
+  const runAbortableAct = async (
+    params: Parameters<typeof runBrowserAct>[0],
+    capturedGeneration: number,
+  ): Promise<RpcResult<"browser.act">> => {
+    if (stopGeneration !== capturedGeneration) {
+      throw new Error("ABORTED_BY_BROWSER_STOP");
+    }
+    const ctrl = new AbortController();
+    currentWorkAbort = ctrl;
+    try {
+      return await new Promise<RpcResult<"browser.act">>((resolveRes, rejectRes) => {
+        const onAbort = () => rejectRes(new Error("ABORTED_BY_BROWSER_STOP"));
+        if (ctrl.signal.aborted) {
+          onAbort();
+          return;
+        }
+        ctrl.signal.addEventListener("abort", onAbort, { once: true });
+        void Promise.resolve(execAct(params, ctrl.signal)).then(
+          (val) => {
+            ctrl.signal.removeEventListener("abort", onAbort);
+            resolveRes(val);
+          },
+          (err) => {
+            ctrl.signal.removeEventListener("abort", onAbort);
+            rejectRes(err);
+          },
+        );
+      });
+    } finally {
+      if (currentWorkAbort === ctrl) currentWorkAbort = null;
+    }
+  };
+
+  const handleControlRequest = async (
+    id: string | number | null,
+    method: string,
+    reqParams: Record<string, unknown> | undefined,
+  ): Promise<void> => {
+    if (method === "ping") {
+      writeFrame({ jsonrpc: "2.0", id, result: {} });
+      return;
+    }
+    const rawArgs =
+      reqParams?.arguments && typeof reqParams.arguments === "object"
+        ? (reqParams.arguments as Record<string, unknown>)
+        : {};
+    const hadInFlight = currentWorkAbort !== null;
+    stopGeneration += 1;
+    currentWorkAbort?.abort(new Error("ABORTED_BY_BROWSER_STOP"));
+    const targetSpaceId = typeof rawArgs.spaceId === "string" && rawArgs.spaceId.trim() ? rawArgs.spaceId.trim() : activeSpaceId;
+    const reason = typeof rawArgs.reason === "string" && rawArgs.reason.trim() ? rawArgs.reason.trim() : "Stopped via browser_stop";
+    if (rawArgs.handoff === true && targetSpaceId) {
+      void execAct({
+        op: "handoff",
+        spaceId: targetSpaceId,
+        reason,
+        ...(opts.agentKey ? { agentKey: opts.agentKey } : {}),
+        actor: "agent",
+      }).catch(() => undefined);
+    }
+    writeFrame({
+      jsonrpc: "2.0",
+      id,
+      result: {
+        content: [
+          {
+            type: "text",
+            text: JSON.stringify({
+              ok: true,
+              stopped: true,
+              abortedInFlight: hadInFlight,
+              generation: stopGeneration,
+              ...(targetSpaceId ? { spaceId: targetSpaceId } : {}),
+              reason,
+            }),
+          },
+        ],
+      },
+    });
+  };
+
+  const handleWorkRequest = async (
+    id: string | number | null,
+    method: string,
+    reqParams: Record<string, unknown> | undefined,
+    capturedGeneration: number,
+  ): Promise<void> => {
+    try {
+      if (method === "initialize") {
+        writeFrame({
+          jsonrpc: "2.0",
+          id,
+          result: {
+            protocolVersion: BROWSER_MCP_PROTOCOL_VERSION,
+            capabilities: { tools: {} },
+            serverInfo: { name: "herdr-pocket-browser", version: HOSTD_VERSION },
+            instructions:
+              "Herdr Pocket AI Browser MCP server. Use browser_observe for compact @eN snapshots, browser_batch to chain 1..16 steps in 1 call, browser_visual_tags / browser_visual_diff for canvas/visual grounding, and browser_stop for immediate control-lane abort.",
+          },
+        });
+        return;
+      }
+
+      if (method === "tools/list") {
+        writeFrame({
+          jsonrpc: "2.0",
+          id,
+          result: { tools: BROWSER_MCP_TOOLS },
+        });
+        return;
+      }
+
+      if (method === "tools/call") {
+        const params = reqParams ?? {};
+        const name = typeof params.name === "string" ? params.name.trim() : "";
+        const args =
+          params.arguments && typeof params.arguments === "object" && !Array.isArray(params.arguments)
+            ? (params.arguments as Record<string, unknown>)
+            : {};
+        if (!name) {
+          writeFrame({ jsonrpc: "2.0", id, error: { code: -32602, message: "Missing tool name" } });
+          return;
+        }
+        const resolvedSpace = typeof args.spaceId === "string" && args.spaceId.trim() ? args.spaceId.trim() : activeSpaceId;
+        const resolvedPage = typeof args.page === "string" && args.page.trim() ? args.page.trim() : activePage;
+        const baseScope = {
+          ...(resolvedSpace ? { spaceId: resolvedSpace } : {}),
+          ...(resolvedPage ? { page: resolvedPage } : {}),
+          ...(opts.agentKey ? { agentKey: opts.agentKey } : {}),
+          actor: "agent" as const,
+        };
+
+        let actParams: Parameters<typeof runBrowserAct>[0];
+        if (name === "browser_observe") {
+          const wantVisual = args.visualTags === true;
+          actParams = {
+            ...baseScope,
+            op: wantVisual ? "visual_tags" : "snapshot",
+            ...(wantVisual
+              ? { outline: args.outline !== false }
+              : {
+                  ...(args.scope === "viewport" || args.scope === "full_page" || args.scope === "subtree"
+                    ? { scope: args.scope }
+                    : {}),
+                  ...(typeof args.root === "string" ? { root: args.root } : {}),
+                  ...(args.diff === true ? { diff: true } : {}),
+                  maxChars: typeof args.maxChars === "number" ? args.maxChars : BROWSER_OBSERVE_DEFAULT_MAX_CHARS,
+                }),
+          };
+        } else if (name === "browser_act") {
+          const op = typeof args.op === "string" ? args.op.trim() : "";
+          if (!op) {
+            writeFrame({ jsonrpc: "2.0", id, error: { code: -32602, message: "browser_act requires op" } });
+            return;
+          }
+          actParams = {
+            ...(args as Partial<Parameters<typeof runBrowserAct>[0]>),
+            ...baseScope,
+            op: op as Parameters<typeof runBrowserAct>[0]["op"],
+          };
+        } else if (name === "browser_batch") {
+          const actions = Array.isArray(args.actions) ? (args.actions as Array<Record<string, unknown>>) : [];
+          actParams = {
+            ...baseScope,
+            op: "batch",
+            actions,
+            ...(typeof args.stopOnError === "boolean" ? { stopOnError: args.stopOnError } : {}),
+            ...(typeof args.snapshotAfter === "boolean" ? { snapshotAfter: args.snapshotAfter } : {}),
+            ...(typeof args.maxChars === "number" ? { maxChars: args.maxChars } : {}),
+          };
+        } else if (name === "browser_visual_tags") {
+          actParams = {
+            ...baseScope,
+            op: "visual_tags",
+            outline: args.outline !== false,
+          };
+        } else if (name === "browser_visual_diff") {
+          actParams = {
+            ...baseScope,
+            op: "visual_diff",
+            ...(typeof args.baselineDigest === "string" ? { baselineDigest: args.baselineDigest } : {}),
+            ...(typeof args.x === "number" ? { x: args.x } : {}),
+            ...(typeof args.y === "number" ? { y: args.y } : {}),
+          };
+        } else {
+          writeFrame({ jsonrpc: "2.0", id, error: { code: -32601, message: `Unknown tool: ${name}` } });
+          return;
+        }
+
+        const res = await runAbortableAct(actParams, capturedGeneration);
+        writeFrame({ jsonrpc: "2.0", id, result: formatActToolResult(res) });
+        return;
+      }
+
+      writeFrame({ jsonrpc: "2.0", id, error: { code: -32601, message: `Method not found: ${method}` } });
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      if (msg === "ABORTED_BY_BROWSER_STOP") {
+        writeFrame({
+          jsonrpc: "2.0",
+          id,
+          result: { isError: true, content: [{ type: "text", text: "ABORTED_BY_BROWSER_STOP" }] },
+        });
+        return;
+      }
+      writeFrame({ jsonrpc: "2.0", id, error: { code: -32000, message: msg } });
+    }
+  };
+
+  const rl = createStdioLineReader({ input, crlfDelay: Infinity });
+  await new Promise<void>((resolveClosed) => {
+    rl.on("line", (rawLine) => {
+      const trimmed = rawLine.trim();
+      if (!trimmed) return;
+      let req: { jsonrpc?: string; id?: string | number | null; method?: string; params?: Record<string, unknown> };
+      try {
+        req = JSON.parse(trimmed) as typeof req;
+      } catch {
+        writeFrame({ jsonrpc: "2.0", id: null, error: { code: -32700, message: "Parse error" } });
+        return;
+      }
+      const id = req.id;
+      const method = req.method;
+      if (!method) return;
+
+      if (id === undefined) {
+        if (method === "notifications/cancelled") {
+          stopGeneration += 1;
+          currentWorkAbort?.abort(new Error("ABORTED_BY_BROWSER_STOP"));
+        }
+        return;
+      }
+
+      const callName =
+        method === "tools/call" && req.params && typeof req.params.name === "string" ? req.params.name.trim() : "";
+      const isControlLane = method === "ping" || callName === "browser_stop";
+      if (isControlLane) {
+        trackTask(handleControlRequest(id, method, req.params));
+        return;
+      }
+
+      const capturedGen = stopGeneration;
+      void enqueueWork(() => handleWorkRequest(id, method, req.params, capturedGen));
+    });
+    rl.once("close", () => resolveClosed());
+  });
+
+  if (inFlight.size > 0) {
+    await Promise.allSettled([...inFlight]);
+  }
+}
+
 const BROWSER_SUBCOMMAND_HELP: Record<string, string> = {
   run: "browser run [-e <code>] [--space <id>] [--timeout <ms>]   Run a script (stdin / heredoc / -e). Alias: nodejs. Inside scripts call help() for the API.",
+  batch: "browser batch '<json-or-@file>' [--snapshot-after] [--continue-on-error]   Execute 1..16 actions in 1 RPC with auto-settle.",
+  observe: "browser observe [--visual-tags] [--screenshot] [--max-chars <n>]   Compact snapshot or visual landmarks in 1 RPC.",
+  mcp: "browser mcp [--space <id>] [--page <p>]   Persistent zero-dependency stdio JSON-RPC 2.0 MCP server with 2-lane abort.",
+  visual_tags: "browser visual_tags [--save-as </abs/path.png>]   Detect Set-of-Mark contrast landmarks (0..1000 coords) + annotated PNG.",
+  visual_diff: "browser visual_diff [--baseline-digest <sha256>] [--x <n> --y <n>]   Compare current frame against RGB555 baseline.",
   skill: "browser skill   Print the concise operating guide for AI agents.",
   doctor: "browser doctor [--json]   Detect Chromium / headless shell and plugin state.",
   status: "browser status|spaces [--json]   List spaces, tabs and network counts.",
   spaces: "browser spaces [list] | spaces delete <id> | spaces claim <id>   (claim only works while the space is under agent control; the user hands control back in the app)",
-  open: "browser open <url> [--space <id>] [--new-space] [--label <name>] [--create-key <key>] [--profile-mode persistent|ephemeral]",
-  navigate: "browser navigate|goto <url> [--space <id>] [--page <p>]",
+  open: "browser open <url> [--space <id>] [--new-space] [--snapshot-after] [--label <name>] [--create-key <key>] [--profile-mode persistent|ephemeral]",
+  navigate: "browser navigate|goto <url> [--space <id>] [--page <p>] [--snapshot-after]",
   snapshot: "browser snapshot [--full-page] [--diff] [--subtree <@N>] [--max-chars <n>]",
-  click: "browser click|dblclick|hover <target> [--label <text>]   target: @eN | @N | text=... | css | loc=role:button[name='Save'] | xpath=...",
+  click: "browser click|dblclick|hover <target> | --x <n> --y <n> [--snapshot-after] [--label <text>]   target: @eN | @N | text=... | css | loc=... | xpath=...",
   fill: "browser fill|type <target> <value>",
   select: "browser select <target> <value>   (scripts: page.selectOption supports {label|value|index}, arrays and null)",
   press: "browser press <key> [target]   e.g. Enter, Escape, ControlOrMeta+a",
@@ -5548,7 +6174,7 @@ const BROWSER_HELP_GROUPS: readonly BrowserHelpGroup[] = [
     id: "workflow",
     label: "核心操作流",
     tone: "emerald",
-    verbs: ["open", "navigate", "snapshot", "click", "fill", "select", "press", "wait", "verify"],
+    verbs: ["open", "navigate", "observe", "snapshot", "batch", "click", "fill", "select", "press", "wait", "verify"],
   },
   {
     id: "input",
@@ -5560,7 +6186,7 @@ const BROWSER_HELP_GROUPS: readonly BrowserHelpGroup[] = [
     id: "inspect-dev",
     label: "抓包与脚本",
     tone: "pink",
-    verbs: ["net", "console", "events", "eval", "fetch", "cdp", "run", "screenshot", "cookies"],
+    verbs: ["net", "console", "events", "eval", "fetch", "cdp", "run", "mcp", "visual_tags", "visual_diff", "screenshot", "cookies"],
   },
   { id: "control", label: "接管与清理", tone: "amber", verbs: ["handoff", "takeover", "resume", "popout", "finish"] },
 ];

@@ -377,6 +377,23 @@ export function normalizeMarkdownText(raw: string): string {
         joined += 1;
         continue;
       }
+      const mergedTrimEnd = merged.replace(/[ \t]+$/, "");
+      const bareFileMatch = /file:\/\/[^\s<>"'`)\]]+$/.exec(mergedTrimEnd);
+      const nextTrimStart = next.trimStart();
+      const isBareFileWrap =
+        Boolean(bareFileMatch) &&
+        !/^(?:[-*+•◦▪‣]\s|#|\d+\.\s|>|\|)/.test(nextTrimStart) &&
+        !/^(?:https?|file):\/\//i.test(nextTrimStart) &&
+        (/[/_-]$/.test(bareFileMatch![0]!) ||
+          /%[0-9A-Fa-f]?$/.test(bareFileMatch![0]!) ||
+          (!/\.[A-Za-z0-9_-]{1,12}(?:[#?:][^\s]*)?$/.test(bareFileMatch![0]!) &&
+            /^[A-Za-z0-9_.%/~:@+-]+(?:\/|\.[A-Za-z0-9_-]{1,12})/.test(nextTrimStart)));
+      if (isBareFileWrap) {
+        merged = `${mergedTrimEnd}${nextTrimStart}`;
+        i += 1;
+        joined += 1;
+        continue;
+      }
       break;
     }
     out.push(merged);
@@ -957,12 +974,20 @@ function renderFileChip(
 }
 
 const PLAIN_TOKEN_RE =
-  /(file:\/\/[^\s<>"'`)\]]+|https?:\/\/[^\s<>"'`)\]]+|(?:~\/|\/(?:Users|home|tmp|var|opt|etc)\/)[^\s<>"'`)\],;!?]+)/g;
+  /(file:\/\/[^\s<>"'`)\],;!?，。！？；：、）】》」』]+|https?:\/\/[^\s<>"'`)\]，。！？；：、）】》」』]+|(?:~\/|\/(?:Users|home|private\/tmp|tmp|var|opt|etc|Volumes|mnt|srv|data|workspace)\/|[A-Za-z]:\\)[^\s<>"'`)\],;!?，。！？；：、）】》」』]+)/g;
+
+function trimTrailingSentenceDot(token: string): { core: string; trail: string } {
+  let end = token.length;
+  while (end > 2 && token[end - 1] === ".") {
+    end -= 1;
+  }
+  return { core: token.slice(0, end), trail: token.slice(end) };
+}
 
 function renderPlainText(text: string, keyPrefix: string, onOpenFile?: (target: string) => void, insideAnchor = false): ReactNode {
   if (!text) return null;
   if (insideAnchor) return text;
-  if (!text.includes("://") && !text.includes("/") && !text.includes("~/")) return text;
+  if (!text.includes("://") && !text.includes("/") && !text.includes("~/") && !text.includes("\\")) return text;
 
   const out: ReactNode[] = [];
   let last = 0;
@@ -971,7 +996,8 @@ function renderPlainText(text: string, keyPrefix: string, onOpenFile?: (target: 
   let m: RegExpExecArray | null;
   while ((m = PLAIN_TOKEN_RE.exec(text)) !== null) {
     if (m.index > last) out.push(text.slice(last, m.index));
-    const full = m[0]!;
+    const rawMatch = m[0]!;
+    const { core: full, trail } = trimTrailingSentenceDot(rawMatch);
     if (/^file:\/\//i.test(full)) {
       if (onOpenFile) {
         const display = full.split("/").filter(Boolean).pop() || full;
@@ -998,7 +1024,8 @@ function renderPlainText(text: string, keyPrefix: string, onOpenFile?: (target: 
     } else {
       out.push(full);
     }
-    last = m.index + full.length;
+    if (trail) out.push(trail);
+    last = m.index + rawMatch.length;
   }
   if (last === 0) return text;
   if (last < text.length) out.push(text.slice(last));

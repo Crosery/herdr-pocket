@@ -86,7 +86,8 @@ import {
   loadAssistantConfig,
   sendToAssistant,
 } from "../lib/assistant";
-import { openSettingsFrame, openTasksTab } from "../shell/shellStore";
+import { openFileTab, openSettingsFrame, openTasksTab } from "../shell/shellStore";
+import { openAgentFileTarget, parseFileTarget } from "../lib/openFileTarget";
 import {
   appendAgentDriverNotice,
   assistantDriverStore,
@@ -103,7 +104,7 @@ import { RichMarkdown } from "../lib/markdown";
 import { dismissVoiceMessage, hangupVoiceCall, setVoiceMuted, startVoiceCall, voiceCallStore, type VoiceCallState } from "../lib/voiceCall";
 import { useComposerInput } from "../lib/composerKeys";
 import { isMockServer } from "../lib/mock";
-import { liveStore, settingsStore } from "../lib/store";
+import { allAgents, liveStore, settingsStore } from "../lib/store";
 import "../styles/assistant-call.css";
 import "../styles/assistant-memory.css";
 
@@ -1328,10 +1329,16 @@ const BROWSER_STEP_LABELS: Record<string, string> = {
   press: "发送按键",
   tabs: "查看标签页",
   screenshot: "截取画面",
-  wait: "等待页面",
+  wait: "等待页面就绪",
   back: "返回上页",
   forward: "前进下页",
   reload: "刷新页面",
+  resume: "交还控制权",
+  batch: "批量操作浏览器",
+  visual_tags: "视觉地标定位",
+  visual_diff: "校验画面变化",
+  drag: "拖拽元素",
+  verify: "校验页面状态",
 };
 
 function formatCompactExecStep(raw: string): string {
@@ -1454,6 +1461,23 @@ const AssistantBubble = memo(function AssistantBubble({
   onError: (error: unknown) => void;
 }) {
   const [working, setWorking] = useState<"confirm" | "cancel" | null>(null);
+  const handleOpenFile = useCallback(
+    (rawTarget: string) => {
+      const linkedAgentKey = item.notice?.agent ?? item.action?.agent;
+      if (linkedAgentKey) {
+        const linked = allAgents(liveStore.get().agents).find((a) => a.key === linkedAgentKey);
+        if (linked && openAgentFileTarget(linked, rawTarget)) return;
+      }
+      const parsed = parseFileTarget(rawTarget);
+      if (!parsed) return;
+      openFileTab("local", parsed.path, parsed.title, {
+        absPath: parsed.absPath ?? parsed.path,
+        line: parsed.line,
+        endLine: parsed.endLine,
+      });
+    },
+    [item.action?.agent, item.notice?.agent],
+  );
 
   if (item.action) {
     const a = item.action;
@@ -1527,7 +1551,7 @@ const AssistantBubble = memo(function AssistantBubble({
               <span className="faint num" style={{ flexShrink: 0 }}>{fmtClock(n.ts)}</span>
             </div>
             <div>{n.body}</div>
-            {n.details ? <RichMarkdown text={n.details} /> : null}
+            {n.details ? <RichMarkdown text={n.details} onOpenFile={handleOpenFile} /> : null}
             {n.agent ? (
               <button type="button" className="assistant-card-cta" onClick={() => onOpenAgent(n.agent!)}>
                 打开相关 Agent →
@@ -1550,7 +1574,7 @@ const AssistantBubble = memo(function AssistantBubble({
       {!isUser && item.steps?.length ? <AssistantExecChain steps={item.steps} /> : null}
       {hasVisibleBody ? (
         <div className={`bubble ${isUser ? "user" : "assistant"}${item.error ? " error" : ""}`}>
-          {isUser ? <div style={{ whiteSpace: "pre-wrap" }}>{item.text}</div> : <RichMarkdown text={item.text || "…"} />}
+          {isUser ? <div style={{ whiteSpace: "pre-wrap" }}>{item.text}</div> : <RichMarkdown text={item.text || "…"} onOpenFile={handleOpenFile} />}
         </div>
       ) : null}
       <div className="asst-msg-meta">

@@ -158,7 +158,7 @@ import { switchCodexEffort } from "./codexEffort.ts";
 import { getAgentModels, setAgentModelAndThinking, validateModelSelection } from "./models.ts";
 import { getAgentUsageReport, getHostOAuthQuotas, getUsageQuotaRevision, refreshHostOAuthQuotas, warmOmpQuotasInBackground } from "./usage.ts";
 import { scanAgentListeningPorts, stopAgentListeningPort } from "./ports.ts";
-import { runPaletteSearch, type PaletteSearchLiveTranscript, type PaletteSearchRoot } from "./paletteSearch.ts";
+import { runPaletteSearch, searchWorkspaceFiles, type PaletteSearchLiveTranscript, type PaletteSearchRoot } from "./paletteSearch.ts";
 import { mergeHerdrWorkspacesIntoSpaces, syncCoreAgentsToHerdr, syncSpacesBidirectional } from "./spaceBridge.ts";
 import {
   BrowserPluginError,
@@ -6313,6 +6313,47 @@ export class Host {
       this.note("debug", "files", `files.read ${a.localId} "${r.path}" ${r.bytes}/${r.size} bytes${r.binary ? " binary" : ""} ${Date.now() - t0}ms`, { agent: a.key });
       return r;
     },
+    "files.search": async (p) => {
+      const t0 = Date.now();
+      const query = typeof p?.query === "string" ? p.query.trim() : "";
+      const mode = p?.mode === "content" ? "content" : "files";
+      const extraRoots = [this.filesDir, homedir(), tmpdir(), "/tmp"];
+      const privateDirs = [
+        ...this.privateDirs,
+        join(homedir(), ".agents", "credentials"),
+        join(homedir(), "Library", "Keychains"),
+      ];
+      let root = "";
+      const hasAgent = typeof p?.agent === "string" && p.agent.trim().length > 0;
+      if (hasAgent) {
+        const a = this.resolve(p.agent!);
+        if (!a.cwd) {
+          throw new RpcFailure("bad_request", "当前会话没有工作目录");
+        }
+        root = a.cwd;
+      } else {
+        const cwdRaw = typeof p?.cwd === "string" ? p.cwd.trim() : "";
+        if (!cwdRaw) {
+          throw new RpcFailure("bad_request", "需要提供 agent 或 cwd");
+        }
+        const resolved = await this.files(() => resolveInside(homedir(), cwdRaw, { privateDirs, extraRoots }));
+        root = resolved.real;
+      }
+      const r = await this.files(() =>
+        searchWorkspaceFiles({
+          root,
+          query,
+          mode,
+          limit: p?.limit,
+          caseSensitive: p?.caseSensitive,
+          includeHidden: p?.includeHidden,
+          privateDirs,
+        }),
+      );
+      const hits = mode === "content" ? (r.contentHits?.length ?? 0) : (r.fileHits?.length ?? 0);
+      this.note("debug", "files", `files.search (${mode}/${r.engine}) "${root}" ${hits} hits ${Date.now() - t0}ms`);
+      return r;
+    },
     "files.write": async (p) => {
       this.writable();
       const a = this.resolve(p.agent);
@@ -7480,8 +7521,19 @@ export class Host {
         throw new RpcFailure("forbidden", "Cookie 导入仅限本机桌面端受信任回环注入，禁止通过中继传输");
       }
       const caller = this.devices.get(from);
+      const canDelegateResume = from === "relay" || caller?.kind === "viewer";
       // Only an authenticated viewer device may perform user-privileged browser actions (`actor: "user"`).
-      const safeParams = caller?.kind === "viewer" ? p : { ...p, actor: "agent" as const };
+      // Server-verified owner delegation (`ownerDelegatedResume`) is accepted only from the relay or a viewer.
+      const safeParams =
+        caller?.kind === "viewer"
+          ? p
+          : {
+              ...p,
+              actor: "agent" as const,
+              ...(canDelegateResume && p?.ownerDelegatedResume === true
+                ? { ownerDelegatedResume: true }
+                : { ownerDelegatedResume: undefined }),
+            };
       try {
         return await runBrowserAct(safeParams, { inHostd: true });
       } catch (err) {
@@ -7502,10 +7554,18 @@ export class Host {
         throw err;
       }
     },
-    "browser.run": async (p) => {
+    "browser.run": async (p, from) => {
       this.writable();
+      const caller = this.devices.get(from);
+      const canDelegateResume = from === "relay" || caller?.kind === "viewer";
+      const safeParams = {
+        ...p,
+        ...(canDelegateResume && p?.ownerDelegatedResume === true
+          ? { ownerDelegatedResume: true }
+          : { ownerDelegatedResume: undefined }),
+      };
       try {
-        return await runBrowserScript(p, { inHostd: true });
+        return await runBrowserScript(safeParams, { inHostd: true });
       } catch (err) {
         if (err instanceof BrowserPluginError) {
           throw new RpcFailure(err.code, err.message);
@@ -7606,7 +7666,17 @@ export class Host {
       this.writable();
       this.ensureResidentComputerUseBridge();
       const caller = this.devices.get(from);
-      const safeParams = caller?.kind === "viewer" ? p : { ...p, actor: "agent" as const };
+      const canDelegateResume = from === "relay" || caller?.kind === "viewer";
+      const safeParams =
+        caller?.kind === "viewer"
+          ? p
+          : {
+              ...p,
+              actor: "agent" as const,
+              ...(canDelegateResume && p?.ownerDelegatedResume === true
+                ? { ownerDelegatedResume: true }
+                : { ownerDelegatedResume: undefined }),
+            };
       try {
         return await runComputerUseAct(safeParams, { inHostd: true });
       } catch (err) {

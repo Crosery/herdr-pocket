@@ -99,7 +99,7 @@ import { pingRelay, refreshHostSpaces, rpcCall, subscribeStream } from "../lib/r
 import { agentSpace, agentTitle, allAgents, createStore, findAgent, getAgentByKeyIndex, liveStore, lookupAgentByKey, settingsStore, spacedTitle } from "../lib/store";
 import { isLinuxWebKitUserAgent } from "../lib/terminalWebglPool";
 import { dismissVoiceMessage, hangupVoiceCall, startVoiceCall, voiceCallStore } from "../lib/voiceCall";
-import { canUseChatUi, homeFolder, listGroup, type ListGroup } from "./agentInfo";
+import { canUseChatUi, homeFolder, listGroup, shouldAutoSwitchShellToChat, type ListGroup } from "./agentInfo";
 import { formatHerdrTabLabel } from "./herdrDoc";
 import { StatusIndicatorGlyph } from "../components/StatusIndicator";
 import { StatusMark } from "./ShellSidebar";
@@ -218,6 +218,7 @@ function useAgentForPane(key: string | null | undefined, active: boolean): Agent
         prev.sessionClearedAt === next.sessionClearedAt &&
         prev.isShell === next.isShell &&
         prev.exitedToShell === next.exitedToShell &&
+        prev.harness === next.harness &&
         prev.queued === next.queued &&
         prev.cwd === next.cwd)
     ) {
@@ -3107,6 +3108,28 @@ const SplitPaneSlot = memo(function SplitPaneSlot({
   const mode = content.kind === "agent" ? resolveAgentMode(content.mode, agent) : undefined;
   const layoutKey = `${css.left}|${css.top}|${css.width}|${css.height}|${visible ? 1 : 0}`;
   const isAgentPane = content.kind === "agent";
+  const autoSwitchToChat = useClientConfig().terminal.autoSwitchToChat;
+  const prevChatEligibleRef = useRef<{ agentKey: string | undefined; eligible: boolean | null }>({
+    agentKey,
+    eligible: null,
+  });
+
+  useEffect(() => {
+    if (!isAgentPane) {
+      prevChatEligibleRef.current = { agentKey: undefined, eligible: null };
+      return;
+    }
+    if (prevChatEligibleRef.current.agentKey !== agentKey) {
+      prevChatEligibleRef.current = { agentKey, eligible: null };
+    }
+    if (!agent) return;
+    const nextEligible = canUseChatUi(agent);
+    const prevEligible = prevChatEligibleRef.current.eligible;
+    prevChatEligibleRef.current = { agentKey, eligible: nextEligible };
+    if (mode && shouldAutoSwitchShellToChat(prevEligible, nextEligible, autoSwitchToChat, mode)) {
+      setPaneAgentMode(tabId, leaf.id, "chat");
+    }
+  }, [agent, agentKey, autoSwitchToChat, isAgentPane, leaf.id, mode, tabId]);
 
   const agentRef = useRef(agent);
   agentRef.current = agent;

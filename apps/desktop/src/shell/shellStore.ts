@@ -582,6 +582,8 @@ export interface ShellState {
   peek: string | null;
   /** Browser spaces overlay open state (transient, not persisted). */
   browserHubOpen: boolean;
+  /** Live interactive browser/portal docked inside Pure Assistant Stage (transient, not persisted). */
+  assistantInlineBrowser: AssistantInlineBrowserTarget | null;
   /** Session Recovery / `/resume` modal open state (transient, not persisted). */
   recoveryOpen: boolean;
   /** Optional pre-scope seed passed by `/resume [query]` in ChatUI (transient, not persisted). */
@@ -591,6 +593,32 @@ export interface ShellState {
   /** Non-null when user jumped from Pure Assistant Mode straight into an Agent in Work Mode. */
   returnToAssistantFromAgent: string | null;
 }
+
+export type AssistantInlineBrowserTarget =
+  | {
+      kind: "ai-browser";
+      hostId: string;
+      spaceId: string;
+      portalId?: string;
+      title: string;
+      fromPip?: boolean;
+    }
+  | {
+      kind: "native-browser";
+      browserSpaceId: string;
+      webId: string;
+      url: string;
+      title: string;
+      fromPip?: boolean;
+    }
+  | {
+      kind: "portal";
+      hostId: string;
+      portalId: string;
+      agentKey: string;
+      title: string;
+      fromPip?: boolean;
+    };
 
 export interface RecoveryModalSeed {
   hostId?: string;
@@ -859,6 +887,7 @@ export const shellStore = createStore<ShellState>({
   palette: false,
   peek: null,
   browserHubOpen: false,
+  assistantInlineBrowser: null,
   recoveryOpen: false,
   recoverySeed: null,
   workbenchMode: "work",
@@ -2263,6 +2292,18 @@ export function closeBrowserSpaceTabs(
       closeTabPane(h.tabId, h.paneId);
     }
   }
+  const curInline = shellStore.get().assistantInlineBrowser;
+  if (curInline) {
+    const inlineMatched =
+      target.kind === "native"
+        ? curInline.kind === "native-browser" && curInline.browserSpaceId === target.browserSpaceId
+        : curInline.kind === "ai-browser" &&
+          curInline.hostId === target.hostId &&
+          curInline.spaceId === target.spaceId;
+    if (inlineMatched) {
+      set({ assistantInlineBrowser: null });
+    }
+  }
 }
 
 export function closeTab(id: string): void {
@@ -3003,6 +3044,53 @@ if (typeof window !== "undefined") {
     },
     true,
   );
+}
+
+export function openAssistantInlineBrowser(target: AssistantInlineBrowserTarget): void {
+  logAction("ui", "ui.assistantInlineBrowser", { open: true, kind: target.kind });
+  set({ assistantInlineBrowser: target, browserHubOpen: false, palette: false });
+}
+
+export function closeAssistantInlineBrowser(): void {
+  set((s) => (s.assistantInlineBrowser ? { ...s, assistantInlineBrowser: null } : s));
+}
+
+export function updateAssistantInlineBrowser(
+  patch: Partial<{ url: string; title: string; webId: string; portalId: string }>,
+): void {
+  set((s) => {
+    const cur = s.assistantInlineBrowser;
+    if (!cur) return s;
+    if (cur.kind === "native-browser") {
+      return {
+        ...s,
+        assistantInlineBrowser: {
+          ...cur,
+          ...(patch.url !== undefined ? { url: patch.url } : {}),
+          ...(patch.title !== undefined ? { title: patch.title } : {}),
+          ...(patch.webId !== undefined ? { webId: patch.webId } : {}),
+        },
+      };
+    }
+    if (cur.kind === "portal") {
+      return {
+        ...s,
+        assistantInlineBrowser: {
+          ...cur,
+          ...(patch.portalId !== undefined ? { portalId: patch.portalId } : {}),
+          ...(patch.title !== undefined ? { title: patch.title } : {}),
+        },
+      };
+    }
+    return {
+      ...s,
+      assistantInlineBrowser: {
+        ...cur,
+        ...(patch.portalId !== undefined ? { portalId: patch.portalId } : {}),
+        ...(patch.title !== undefined ? { title: patch.title } : {}),
+      },
+    };
+  });
 }
 
 export function openBrowserHub(): void {

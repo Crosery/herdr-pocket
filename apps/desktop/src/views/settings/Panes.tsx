@@ -36,7 +36,10 @@ import { clientConfigStore, setConfig, useClientConfig } from "../../lib/config"
 import {
   checkForUpdate,
   currentRegion,
+  describeInstalledVersionBadge,
   fetchReleaseNotes,
+  formatUpToDateStatus,
+  formatUpToDateToast,
   probeMirrorsNow,
   restartToApplyUpdate,
   startUpdateDownload,
@@ -913,7 +916,8 @@ function DesktopUpdatesPane() {
     ? rawSourceOptions
     : [...rawSourceOptions, { value: preferredValue, label: `${sourceLabel(preferredValue)}（已设置）` }];
   const currentVer = appVersion();
-  const runningBeta = isPrereleaseVersion(currentVer);
+  const versionBadge = describeInstalledVersionBadge(currentVer);
+  const runningBeta = versionBadge.isBeta;
   const optedBeta = updateCfg.channel === "beta";
   const activeChannel = effectiveUpdateChannel(updateCfg.channel, currentVer);
   const foundBeta = Boolean(st.info?.hasUpdate && (st.info.prerelease || isPrereleaseVersion(st.info.latest)));
@@ -943,7 +947,7 @@ function DesktopUpdatesPane() {
       ? foundBeta
         ? `发现测试版 v${st.info.latest}（手动更新）`
         : `发现新版本 v${st.info.latest}`
-      : `已是最新${st.info.channel === "beta" ? "测试" : "正式"}版本 v${st.info.latest}${st.checkedAt ? `（${relTime(st.checkedAt)}检查）` : ""}`;
+      : formatUpToDateStatus(st.info, st.checkedAt ? `（${relTime(st.checkedAt)}检查）` : "");
   } else if (st.checkedAt) {
     statusAbout = `上次检查：${relTime(st.checkedAt)}`;
   }
@@ -955,9 +959,7 @@ function DesktopUpdatesPane() {
         title={
           <span style={{ display: "inline-flex", alignItems: "center", gap: 6, flexWrap: "wrap" }}>
             <span>当前版本 v{currentVer}</span>
-            {runningBeta || optedBeta ? (
-              <PocketBadge tone="lav">Beta 测试版</PocketBadge>
-            ) : null}
+            <PocketBadge tone={versionBadge.tone}>{versionBadge.label}</PocketBadge>
           </span>
         }
         about={statusAbout}
@@ -998,7 +1000,7 @@ function DesktopUpdatesPane() {
             disabled={st.checking || busy}
             onClick={() =>
               void checkForUpdate("manual", undefined, activeChannel).then(
-                (i) => i && !i.hasUpdate && toast(activeChannel === "beta" ? "已是最新测试版" : "已是最新正式版"),
+                (i) => i && !i.hasUpdate && toast(formatUpToDateToast(i)),
               )
             }
           >
@@ -1322,7 +1324,7 @@ export function PerformancePane() {
 export function AboutPane({ onReopenGuide }: { onReopenGuide?: () => void } = {}) {
   const repo = `https://github.com/${RELEASE_REPO}`;
   const currentVer = appVersion();
-  const isBeta = isPrereleaseVersion(currentVer);
+  const versionBadge = describeInstalledVersionBadge(currentVer);
   return (
     <div className="pane">
       <PaneTitle title="关于" />
@@ -1330,7 +1332,7 @@ export function AboutPane({ onReopenGuide }: { onReopenGuide?: () => void } = {}
         title={
           <span style={{ display: "inline-flex", alignItems: "center", gap: 6, flexWrap: "wrap" }}>
             <span>Herdr Pocket v{currentVer}</span>
-            {isBeta ? <PocketBadge tone="lav">Beta 测试版</PocketBadge> : null}
+            <PocketBadge tone={versionBadge.tone}>{versionBadge.label}</PocketBadge>
           </span>
         }
         about={`${PLATFORM_LABEL[detectPlatform()] ?? detectPlatform()} 版 · 开源许可 AGPL-3.0-only`}

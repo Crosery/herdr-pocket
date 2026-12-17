@@ -50,6 +50,7 @@ import {
   closeTab,
   closeTabPane,
   openAiBrowserTab,
+  openAssistantInlineBrowser,
   openNativeBrowserSpaceTab,
   setActiveTab,
   shellStore,
@@ -398,7 +399,7 @@ interface SpacePreviewCardProps {
   closing: boolean;
   docHidden: boolean;
   previewMode: boolean;
-  onOpen: (entry: HubSpaceEntry) => void;
+  onOpen: (entry: HubSpaceEntry, pageLabel?: string) => void;
   onSplitOpen: (entry: HubSpaceEntry) => void;
   onCloseSpace: (entry: HubSpaceEntry) => void;
 }
@@ -663,7 +664,7 @@ const SpacePreviewCard = memo(function SpacePreviewCard(props: SpacePreviewCardP
               compact
               className="bhub-card-page-strip"
               ariaLabel={`${space.name} 标签页`}
-              onSelectPage={() => onOpen(entry)}
+              onSelectPage={(page) => onOpen(entry, page.label)}
             />
           </div>
         ) : null}
@@ -1271,7 +1272,48 @@ export function BrowserSpacesHub({
   };
 
   const handleOpenSpace = useCallback(
-    (entry: HubSpaceEntry, splitBesideActive = false) => {
+    (entry: HubSpaceEntry, splitBesideActive = false, pageLabel?: string) => {
+      const inAssistantMode = shellStore.get().workbenchMode === "assistant";
+      if (inAssistantMode) {
+        if (entry.engineKind === "native") {
+          const sp = entry.nativeSpace;
+          const matchedTab = pageLabel
+            ? sp?.tabs.find((t) => t.id === pageLabel)
+            : undefined;
+          const activeTab =
+            matchedTab ??
+            (sp ? (sp.tabs.find((t) => t.id === sp.activeTabId) ?? sp.tabs[0]) : undefined);
+          openAssistantInlineBrowser({
+            kind: "native-browser",
+            browserSpaceId: entry.space.id,
+            webId: activeTab?.id || `ws-${entry.space.id}`,
+            url: activeTab?.url || entry.space.pages[0]?.url || "about:blank",
+            title: entry.space.name,
+            fromPip: false,
+          });
+          closeBrowserHub("explicit");
+          return;
+        }
+        if (pageLabel) {
+          void rpcCall(entry.hostId, "browser.act", {
+            op: "tabs",
+            tabAction: "switch",
+            actor: "user",
+            spaceId: entry.space.id,
+            page: pageLabel,
+          }).catch(() => {});
+        }
+        openAssistantInlineBrowser({
+          kind: "ai-browser",
+          hostId: entry.hostId,
+          spaceId: entry.space.id,
+          portalId: entry.space.portalId,
+          title: entry.space.name,
+          fromPip: false,
+        });
+        closeBrowserHub("explicit");
+        return;
+      }
       if (entry.engineKind === "native") {
         if (entry.space.id.startsWith("web:") && !entry.nativeSpace && !splitBesideActive) {
           const legacyKey = entry.space.id.slice("web:".length);
@@ -1301,6 +1343,15 @@ export function BrowserSpacesHub({
         closeBrowserHub("explicit");
         return;
       }
+      if (pageLabel) {
+        void rpcCall(entry.hostId, "browser.act", {
+          op: "tabs",
+          tabAction: "switch",
+          actor: "user",
+          spaceId: entry.space.id,
+          page: pageLabel,
+        }).catch(() => {});
+      }
       openAiBrowserTab(entry.hostId, entry.space.id, entry.space.name, {
         portalId: entry.space.portalId,
         spaceKey: selectedSpace,
@@ -1310,7 +1361,10 @@ export function BrowserSpacesHub({
     },
     [selectedSpace],
   );
-  const handleOpenSpaceDefault = useCallback((entry: HubSpaceEntry) => handleOpenSpace(entry, false), [handleOpenSpace]);
+  const handleOpenSpaceDefault = useCallback(
+    (entry: HubSpaceEntry, pageLabel?: string) => handleOpenSpace(entry, false, pageLabel),
+    [handleOpenSpace],
+  );
   const handleOpenSpaceSplit = useCallback((entry: HubSpaceEntry) => handleOpenSpace(entry, true), [handleOpenSpace]);
   const handleRequestCloseSpace = useCallback((entry: HubSpaceEntry) => setCloseConfirmTarget(entry), []);
 
@@ -1440,10 +1494,21 @@ export function BrowserSpacesHub({
       try {
         const created = createUserBrowserSpace(label, url);
         setCreateOpen(false);
-        openNativeBrowserSpaceTab(created.id, url, created.name, {
-          webId: created.activeTabId,
-          spaceKey: selectedSpace,
-        });
+        if (shellStore.get().workbenchMode === "assistant") {
+          openAssistantInlineBrowser({
+            kind: "native-browser",
+            browserSpaceId: created.id,
+            webId: created.activeTabId,
+            url,
+            title: created.name,
+            fromPip: false,
+          });
+        } else {
+          openNativeBrowserSpaceTab(created.id, url, created.name, {
+            webId: created.activeTabId,
+            spaceKey: selectedSpace,
+          });
+        }
         closeBrowserHub("explicit");
         toast(`已创建原生浏览器空间「${created.name}」`);
       } finally {
@@ -1510,10 +1575,21 @@ export function BrowserSpacesHub({
       // Close modal and open the live tab immediately after spaceId allocation so creation feels instant,
       // then run cookie injection strictly before initial navigation in the background.
       setCreateOpen(false);
-      openAiBrowserTab(targetHost, res.spaceId, label, {
-        portalId: res.portalId,
-        spaceKey: selectedSpace,
-      });
+      if (shellStore.get().workbenchMode === "assistant") {
+        openAssistantInlineBrowser({
+          kind: "ai-browser",
+          hostId: targetHost,
+          spaceId: res.spaceId,
+          portalId: res.portalId,
+          title: label,
+          fromPip: false,
+        });
+      } else {
+        openAiBrowserTab(targetHost, res.spaceId, label, {
+          portalId: res.portalId,
+          spaceKey: selectedSpace,
+        });
+      }
       closeBrowserHub("explicit");
       void doRefresh(true);
 
@@ -1646,7 +1722,7 @@ export function BrowserSpacesHub({
 
   const hubContent = (
     <div className="bhub-shell" data-testid="browser-spaces-hub">
-      <header className="ego-hub-head">
+      <header className="ego-hub-head" data-header-dense={showFilterSeg && showHostSelect ? "1" : undefined}>
         <div className="ego-hub-left">
           {showFilterSeg ? (
             <div className="bhub-filter-seg" role="tablist" aria-label="按空间状态筛选">
@@ -2083,10 +2159,21 @@ export function BrowserSpacesHub({
           setHistoryPos(null);
           try {
             const created = createUserBrowserSpace(shortHostFromUrl(url), url);
-            openNativeBrowserSpaceTab(created.id, url, created.name, {
-              webId: created.activeTabId,
-              spaceKey: selectedSpace,
-            });
+            if (shellStore.get().workbenchMode === "assistant") {
+              openAssistantInlineBrowser({
+                kind: "native-browser",
+                browserSpaceId: created.id,
+                webId: created.activeTabId,
+                url,
+                title: created.name,
+                fromPip: false,
+              });
+            } else {
+              openNativeBrowserSpaceTab(created.id, url, created.name, {
+                webId: created.activeTabId,
+                spaceKey: selectedSpace,
+              });
+            }
             closeBrowserHub("explicit");
           } finally {
             historyNavigatingRef.current = false;

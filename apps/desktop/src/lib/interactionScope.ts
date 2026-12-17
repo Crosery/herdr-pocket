@@ -13,6 +13,7 @@ export function lookSettings(desktop: boolean) {
     "terminal.lineHeight",
     "terminal.fontWeight",
     "terminal.cursorBlink",
+    "terminal.autoSwitchToChat",
   ];
   if (desktop) keys.push("general.launchAtLogin", "general.closeToTray", "general.useLocalLogin");
   return keys.map((key) => configKeySpec(key)?.label).join(" ");

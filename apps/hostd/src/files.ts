@@ -7,7 +7,7 @@ import { execFile, spawn } from "node:child_process";
 import { randomBytes } from "node:crypto";
 import { chmod, lstat, open, readdir, readFile, realpath, rename, rm, rmdir, stat, unlink, type FileHandle } from "node:fs/promises";
 import { homedir, tmpdir } from "node:os";
-import { basename, dirname, extname, isAbsolute, join, relative, sep } from "node:path";
+import { basename, dirname, extname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { promisify } from "node:util";
 import { FILES_IGNORED, FILES_LIMITS, type FileEntry, type RpcResult } from "@herdr-pocket/protocol";
 import { boundedMap, FS_READ_WIDTH } from "./boundedMap.ts";
@@ -487,7 +487,41 @@ export async function resolveInside(root: string | undefined, rel: unknown, o: F
   if (!realRoot) throw new FilesError("not_found", "agent 的工作目录已经不在了");
 
   const parts = raw.split("/").filter((p) => p && p !== ".");
-  if (parts.includes("..")) throw new FilesError("forbidden", "不能看工作目录以外的文件");
+  if (parts.includes("..")) {
+    if (resolvedExtras.length > 0) {
+      const parentCandidate = resolve(realRoot, raw);
+      if (isPrivateAgentCredentialsPath(parentCandidate)) {
+        throw new FilesError("forbidden", "这个文件可能存有密钥，不在这里显示");
+      }
+      const parentReal = await realpath(parentCandidate).catch(() => null);
+      if (parentReal) {
+        const allowedRoots = [realRoot, ...resolvedExtras];
+        const matchedParentRoot = allowedRoots.find((base) => inside(base, parentReal));
+        if (matchedParentRoot) {
+          const relFromRoot = relative(matchedParentRoot, parentReal).split(sep).filter(Boolean);
+          if (
+            relFromRoot.some(isPrivateName) ||
+            isPrivateName(basename(parentReal)) ||
+            isPrivateAgentCredentialsPath(parentReal)
+          ) {
+            throw new FilesError("forbidden", "这个文件可能存有密钥，不在这里显示");
+          }
+          for (const dir of o.privateDirs ?? []) {
+            const realDir = await realpath(dir).catch(() => dir);
+            if (inside(realDir, parentReal)) {
+              throw new FilesError("forbidden", "这是 herdr-pocket 自己的设置目录，不在这里显示");
+            }
+          }
+          return {
+            realRoot: matchedParentRoot,
+            real: parentReal,
+            rel: relFromRoot.join("/") || basename(parentReal),
+          };
+        }
+      }
+    }
+    throw new FilesError("forbidden", "不能看工作目录以外的文件");
+  }
   if (parts.some(isPrivateName) || isPrivateAgentCredentialsPath(parts.join("/"))) {
     throw new FilesError("forbidden", "这个文件可能存有密钥，不在这里显示");
   }
@@ -518,25 +552,118 @@ export async function resolveInside(root: string | undefined, rel: unknown, o: F
 }
 
 const IGNORED_WORKSPACE_DIRS = new Set(FILES_IGNORED);
+const SECONDARY_OUTPUT_DIRS = new Set([".works", "dist", "build", "out"]);
+const WORKSPACE_SUFFIX_MAX_DEPTH = 8;
+const WORKSPACE_SUFFIX_MAX_ENTRIES = 12_000;
+const SECONDARY_OUTPUT_PASS_MAX_ENTRIES = 4_000;
+const ARTIFACT_SEARCH_MAX_DEPTH = 6;
+const ARTIFACT_RECENT_SUBDIR_CAP = 64;
+const ARTIFACT_SEARCH_MAX_ENTRIES = 12_000;
+const GIT_WORKTREE_ANCESTOR_MAX_DEPTH = 16;
+const GIT_SIBLING_WORKTREE_CAP = 64;
+
+/**
+ * Zero-subprocess sibling git worktree discovery (<1ms): parses `.git` (file or dir)
+ * and `<git-common-dir>/worktrees/<name>/gitdir` to locate main + sibling worktree roots.
+ */
+export async function discoverSiblingGitWorktrees(realRoot: string): Promise<string[]> {
+  let cur = realRoot;
+  let gitCommonDir: string | null = null;
+  let mainRoot: string | null = null;
+
+  for (let depth = 0; depth < GIT_WORKTREE_ANCESTOR_MAX_DEPTH; depth += 1) {
+    const dotGit = join(cur, ".git");
+    const st = await stat(dotGit).catch(() => null);
+    if (st?.isDirectory()) {
+      gitCommonDir = await realpath(dotGit).catch(() => dotGit);
+      mainRoot = await realpath(cur).catch(() => cur);
+      break;
+    }
+    if (st?.isFile()) {
+      const content = await readFile(dotGit, "utf8").catch(() => "");
+      const gitdirLine = content
+        .split(/\r?\n/)
+        .map((l) => l.trim())
+        .find((l) => l.startsWith("gitdir:"));
+      if (gitdirLine) {
+        const rawGd = gitdirLine.slice("gitdir:".length).trim();
+        if (rawGd) {
+          const wtGitDir = isAbsolute(rawGd) ? rawGd : resolve(cur, rawGd);
+          const wtGitCanon = await realpath(wtGitDir).catch(() => wtGitDir);
+          const commondirRaw = await readFile(join(wtGitCanon, "commondir"), "utf8").catch(() => "");
+          let common: string | null = null;
+          if (commondirRaw.trim()) {
+            const p = commondirRaw.trim();
+            const joined = isAbsolute(p) ? p : resolve(wtGitCanon, p);
+            common = await realpath(joined).catch(() => joined);
+          } else if (basename(dirname(wtGitCanon)) === "worktrees") {
+            common = dirname(dirname(wtGitCanon));
+          }
+          if (common) {
+            gitCommonDir = common;
+            mainRoot = await realpath(dirname(common)).catch(() => null);
+          }
+        }
+      }
+      break;
+    }
+    const parent = dirname(cur);
+    if (parent === cur) break;
+    cur = parent;
+  }
+
+  const out: string[] = [];
+  const seen = new Set<string>([realRoot]);
+  const pushUnique = (cand: string | null) => {
+    if (!cand || seen.has(cand) || out.length >= GIT_SIBLING_WORKTREE_CAP) return;
+    seen.add(cand);
+    out.push(cand);
+  };
+
+  pushUnique(mainRoot);
+
+  if (gitCommonDir) {
+    const worktreesDir = join(gitCommonDir, "worktrees");
+    const dirents = await readdir(worktreesDir, { withFileTypes: true }).catch(() => null);
+    if (dirents) {
+      for (const d of dirents) {
+        if (out.length >= GIT_SIBLING_WORKTREE_CAP) break;
+        if (!d.isDirectory()) continue;
+        const rawGd = await readFile(join(worktreesDir, d.name, "gitdir"), "utf8").catch(() => "");
+        const trimmed = rawGd.trim();
+        if (!trimmed) continue;
+        const dotGitPath = isAbsolute(trimmed) ? trimmed : resolve(join(worktreesDir, d.name), trimmed);
+        const wtRoot = dirname(dotGitPath);
+        const realWt = await realpath(wtRoot).catch(() => null);
+        if (!realWt) continue;
+        const wtSt = await stat(realWt).catch(() => null);
+        if (wtSt?.isDirectory()) pushUnique(realWt);
+      }
+    }
+  }
+
+  return out;
+}
 
 async function findWorkspaceFileBySuffix(
   realRoot: string,
   rawRel: string,
   o: FilesOptions = {},
+  allowOutputDirs = false,
 ): Promise<{ realRoot: string; real: string; rel: string } | null> {
   if (!rawRel || rawRel.length > 4096 || rawRel.includes("\0")) return null;
   const parts = rawRel.replace(/\\/g, "/").split("/").filter((p) => p && p !== ".");
   if (!parts.length || parts.includes("..") || parts.some(isPrivateName)) return null;
   const cleanSuffix = parts.join("/");
   const lowerSuffix = cleanSuffix.toLowerCase();
-  const allowHiddenDirs = parts[0]!.startsWith(".");
+  const allowHiddenDirs = parts[0]!.startsWith(".") || allowOutputDirs;
   const realPrivates = await Promise.all((o.privateDirs ?? []).map((dir) => realpath(dir).catch(() => dir)));
 
   let exactBest: { depth: number; rel: string; real: string } | null = null;
   let ciBest: { depth: number; rel: string; real: string } | null = null;
   const queue: Array<{ dir: string; relPrefix: string; depth: number }> = [{ dir: realRoot, relPrefix: "", depth: 0 }];
-  const maxDepth = 8;
-  const maxEntries = 12_000;
+  const maxDepth = WORKSPACE_SUFFIX_MAX_DEPTH;
+  const maxEntries = allowOutputDirs ? SECONDARY_OUTPUT_PASS_MAX_ENTRIES : WORKSPACE_SUFFIX_MAX_ENTRIES;
   let visited = 0;
 
   while (queue.length > 0 && visited < maxEntries) {
@@ -555,8 +682,11 @@ async function findWorkspaceFileBySuffix(
       const full = join(cur.dir, d.name);
       if (d.isDirectory()) {
         if (cur.depth + 1 >= maxDepth) continue;
-        if (IGNORED_WORKSPACE_DIRS.has(d.name)) continue;
+        if (IGNORED_WORKSPACE_DIRS.has(d.name) && !(allowOutputDirs && SECONDARY_OUTPUT_DIRS.has(d.name))) continue;
         if (!allowHiddenDirs && d.name.startsWith(".")) continue;
+        if (allowOutputDirs && d.name.startsWith(".") && !SECONDARY_OUTPUT_DIRS.has(d.name) && !parts[0]!.startsWith(".")) {
+          continue;
+        }
         queue.push({ dir: full, relPrefix: rel, depth: cur.depth + 1 });
         continue;
       }
@@ -630,16 +760,40 @@ function putSmartResolveMiss(key: string): void {
   smartResolveMissCache.set(key, Date.now());
 }
 
+const TWO_SLASH_FILE_URI_ROOTS = [
+  "Users/",
+  "home/",
+  "var/",
+  "tmp/",
+  "private/",
+  "opt/",
+  "etc/",
+  "Volumes/",
+  "mnt/",
+  "srv/",
+  "data/",
+  "workspace/",
+] as const;
+
+function endsWithFileExtHint(s: string): boolean {
+  const base = s.split(/[\\/]/).pop() ?? "";
+  const dot = base.lastIndexOf(".");
+  if (dot <= 0 || dot === base.length - 1) return false;
+  const ext = base.slice(dot + 1);
+  return /^[A-Za-z0-9_-]{1,12}$/.test(ext);
+}
+
 /**
  * Strips accidental quotes, brackets, zero-width spaces, embedded hard-wrap newlines,
- * `file://` schemes, and `#L12-L20` / `:12` line suffixes from a requested file path.
+ * `file://` schemes (including 2-slash `file://Users/...` and `file:///~/...`),
+ * `#L12-L20` / `:12-20` / `(12,4)` / `#anchor` / `?query` suffixes, and trailing CJK/ASCII punctuation.
  */
 export function sanitizeRequestedFilePath(raw: string): string {
   let clean = raw
-    .replace(/[\u200B-\u200D\uFEFF]/g, "")
+    .replace(/[\u200B\u200C\uFEFF]/g, "")
     .replace(/[\r\n]+/g, "")
     .trim()
-    .replace(/^[<("'`\u201c\u2018]+|[>)"'`\u201d\u2019.,;!?]+$/g, "");
+    .replace(/^[<"'`\u201c\u2018]+|[>"'`\u201d\u2019,;!?，。！？；：、）】》」』]+$/g, "");
   if (/^file:\/\//i.test(clean)) {
     clean = clean.slice("file://".length);
     if (/^localhost\//i.test(clean)) clean = clean.slice("localhost".length);
@@ -648,15 +802,45 @@ export function sanitizeRequestedFilePath(raw: string): string {
     } catch {
       // keep raw path if percent-encoding is malformed
     }
+    if (clean === "/~" || clean.startsWith("/~/")) {
+      clean = clean.slice(1);
+    } else if (!clean.startsWith("/") && !clean.startsWith("~")) {
+      if (TWO_SLASH_FILE_URI_ROOTS.some((p) => clean.startsWith(p))) {
+        clean = `/${clean}`;
+      }
+    }
     if (/^\/[A-Za-z]:(?:\/|\\|$)/.test(clean)) {
       clean = clean.slice(1);
     }
   }
-  clean = clean.replace(/#L\d+(?:-L?\d+)?$/i, "");
-  const colon = /:(\d+)(?::\d+)?$/.exec(clean);
+  // Strip `#L10`, `#L10-L20`, `#L10C5-L20C10`
+  clean = clean.replace(/#L\d+(?:C\d+)?(?:-L?\d+(?:C\d+)?)?$/i, "");
+  // Strip `#anchor` and `?query` when preceded by a file extension (works on both file:// and plain paths)
+  const hashIdx = clean.lastIndexOf("#");
+  if (hashIdx > 0 && endsWithFileExtHint(clean.slice(0, hashIdx))) {
+    clean = clean.slice(0, hashIdx);
+  }
+  const queryIdx = clean.lastIndexOf("?");
+  if (queryIdx > 0 && endsWithFileExtHint(clean.slice(0, queryIdx))) {
+    clean = clean.slice(0, queryIdx);
+  }
+  // Strip `(line)` or `(line,col)` when preceded by a path or file extension
+  const parenLoc = /\((\d+)(?:,\s*\d+)?\)$/.exec(clean);
+  if (parenLoc) {
+    const prefix = clean.slice(0, parenLoc.index);
+    if (prefix && (endsWithFileExtHint(prefix) || prefix.includes("/"))) {
+      clean = prefix;
+    }
+  }
+  // Strip `:line`, `:line:col`, `:line-endLine`, `:line:col-endLine` (never strip Windows `C:`)
+  const colon = /:(\d+)(?::\d+|-\d+)?(?:-\d+)?$/.exec(clean);
   if (colon) {
     const prefix = clean.slice(0, colon.index);
     if (prefix && !/^[A-Za-z]$/.test(prefix)) clean = prefix;
+  }
+  // Strip trailing sentence period only when the remaining text already ends with a file extension (e.g. `foo.ts.`)
+  while (clean.endsWith(".") && clean.length > 2 && endsWithFileExtHint(clean.slice(0, -1))) {
+    clean = clean.slice(0, -1);
   }
   return clean.trim();
 }
@@ -665,6 +849,7 @@ function defaultAgentArtifactRoots(): string[] {
   const home = homedir();
   const candidates = [
     join(home, ".local", "state", "herdr-pocket", "files"),
+    join(home, ".local", "state", "herdr-pocket", "attachments"),
     join(home, ".local", "state", "herdr-core", "default", "files"),
     join(home, ".local", "state", "herdr-core"),
     join(home, ".gemini", "antigravity-cli", "brain"),
@@ -704,7 +889,7 @@ async function searchArtifactRootsBySuffix(
     }
   }
 
-  // Tier 2B: Bounded shallow BFS (depth <= 3) in artifact/brain dirs for bare filenames or truncated paths.
+  // Tier 2B: Bounded depth-6 BFS in artifact/brain dirs, sorting depth-0 subdirs by `mtime DESC` (top 64 first).
   const lowerSuffixes = cleanSuffixes.map((s) => s.toLowerCase());
   let best: { priority: number; mtimeMs: number; realRoot: string; real: string; rel: string } | null = null;
   for (const base of artifactRoots) {
@@ -714,17 +899,24 @@ async function searchArtifactRootsBySuffix(
     if (!allowedParent) continue;
     const queue: Array<{ dir: string; depth: number }> = [{ dir: realBase, depth: 0 }];
     let visited = 0;
-    while (queue.length > 0 && visited < 4000) {
+    while (queue.length > 0 && visited < ARTIFACT_SEARCH_MAX_ENTRIES) {
       const cur = queue.shift()!;
       const dirents = await readdir(cur.dir, { withFileTypes: true }).catch(() => null);
       if (!dirents) continue;
+      const topSubdirs: string[] = [];
       for (const d of dirents) {
         visited += 1;
-        if (visited > 4000) break;
+        if (visited > ARTIFACT_SEARCH_MAX_ENTRIES) break;
         if (isPrivateName(d.name) || d.name === ".system_generated" || IGNORED_WORKSPACE_DIRS.has(d.name)) continue;
         const full = join(cur.dir, d.name);
         if (d.isDirectory()) {
-          if (cur.depth + 1 <= 3) queue.push({ dir: full, depth: cur.depth + 1 });
+          if (cur.depth + 1 <= ARTIFACT_SEARCH_MAX_DEPTH) {
+            if (cur.depth === 0) {
+              topSubdirs.push(full);
+            } else {
+              queue.push({ dir: full, depth: cur.depth + 1 });
+            }
+          }
           continue;
         }
         if (!d.isFile()) continue;
@@ -755,6 +947,16 @@ async function searchArtifactRootsBySuffix(
           };
         }
       }
+      if (cur.depth === 0 && topSubdirs.length > 0) {
+        const ranked = await boundedMap(topSubdirs, FS_READ_WIDTH, async (subDir) => {
+          const st = await stat(subDir).catch(() => null);
+          return { dir: subDir, mtimeMs: st?.mtimeMs ?? 0 };
+        });
+        ranked.sort((a, b) => b.mtimeMs - a.mtimeMs);
+        for (const item of ranked.slice(0, ARTIFACT_RECENT_SUBDIR_CAP)) {
+          queue.push({ dir: item.dir, depth: 1 });
+        }
+      }
     }
   }
   return best ? { realRoot: best.realRoot, real: best.real, rel: best.rel } : null;
@@ -762,11 +964,12 @@ async function searchArtifactRootsBySuffix(
 
 /**
  * Smart, fast, security-preserving file locator:
- * 1) Sanitizes stray quotes/newlines/`file://` schemes.
- * 2) Tries exact `resolveInside` (O(1)).
- * 3) Probes known Agent artifact/brain roots (O(1) direct join, then depth<=3 search).
- * 4) Falls back to workspace suffix & trailing-segment matching inside `root`.
- * Always enforces `PRIVATE_NAME` and `privateDirs` boundaries.
+ * 1) Sanitizes stray quotes/newlines/`file://` schemes (including 2-slash & `/~/`).
+ * 2) Tries exact `resolveInside` (O(1)) + non-`file://` percent-decode fallback.
+ * 3) Probes O(1) direct joins across `root` and sibling git worktrees.
+ * 4) Probes known Agent artifact/brain roots (O(1) direct join, then depth<=6 mtime-DESC top-64 search).
+ * 5) Falls back to workspace & sibling-worktree suffix matching, plus bounded `.works/dist/build/out` pass.
+ * Always enforces `PRIVATE_NAME`, `.agents/.../credentials`, and `privateDirs` boundaries.
  */
 export async function smartResolveFile(
   root: string | undefined,
@@ -776,11 +979,31 @@ export async function smartResolveFile(
   const clean = sanitizeRequestedFilePath(rawPath);
   if (!clean) throw new FilesError("bad_request", "需要 path");
 
+  // Try rawPath literally first when it differs from `clean` (preserves literal `#`/`?`/`%20` filenames on disk).
+  if (rawPath.trim() && rawPath.trim() !== clean) {
+    const literalHit = await resolveInside(root, rawPath.trim(), o).catch(() => null);
+    if (literalHit) return literalHit;
+  }
+
   try {
     return await resolveInside(root, clean, o);
   } catch (err) {
     if (!(err instanceof FilesError) || err.code !== "not_found") {
       throw err;
+    }
+
+    // Fallback for pre-stripped percent-encoded paths without `file://` scheme (while literal `%` was tried above).
+    let decodedClean = clean;
+    if (clean.includes("%")) {
+      try {
+        decodedClean = decodeURIComponent(clean);
+      } catch {
+        // malformed percent sequence -> leave unchanged
+      }
+      if (decodedClean !== clean) {
+        const decHit = await resolveInside(root, decodedClean, o).catch(() => null);
+        if (decHit) return decHit;
+      }
     }
 
     const realRoot = root && isAbsolute(root) ? await realpath(root).catch(() => null) : null;
@@ -792,7 +1015,8 @@ export async function smartResolveFile(
       const r = await realpath(expanded).catch(() => null);
       if (r) resolvedExtras.push(r);
     }
-    const allowedRoots = [...(realRoot ? [realRoot] : []), ...resolvedExtras];
+    const siblingWorktrees = realRoot ? await discoverSiblingGitWorktrees(realRoot) : [];
+    const allowedRoots = [...(realRoot ? [realRoot] : []), ...siblingWorktrees, ...resolvedExtras];
     const realPrivates = await Promise.all((o.privateDirs ?? []).map((dir) => realpath(dir).catch(() => dir)));
 
     // EB-15: include privateDirs in cacheKey and re-verify realpath/inside/PRIVATE_NAME/privateDirs on every cache hit.
@@ -836,21 +1060,27 @@ export async function smartResolveFile(
       return await pending;
     }
 
-    const rawNorm = clean.replace(/\\/g, "/");
+    const rawNorm = decodedClean.replace(/\\/g, "/");
     const rootNorm = root?.replace(/\\/g, "/").replace(/\/+$/, "") ?? "";
     const realRootNorm = realRoot?.replace(/\\/g, "/").replace(/\/+$/, "") ?? "";
 
-    // Build prioritized suffix candidates from most specific to basename.
+    // Build prioritized suffix candidates from most specific to basename (include both decoded and raw if distinct).
     const candidates: string[] = [];
-    if (rootNorm && rawNorm.startsWith(`${rootNorm}/`)) candidates.push(rawNorm.slice(rootNorm.length + 1));
-    if (realRootNorm && rawNorm.startsWith(`${realRootNorm}/`)) candidates.push(rawNorm.slice(realRootNorm.length + 1));
-    if (!/^(\/|~\/|~|[A-Za-z]:)/.test(rawNorm)) {
-      candidates.push(rawNorm.replace(/^\.\//, ""));
-    }
-    const segments = rawNorm.split("/").filter((p) => p && p !== "." && p !== "..");
-    if (segments.length >= 3) candidates.push(segments.slice(-3).join("/"));
-    if (segments.length >= 2) candidates.push(segments.slice(-2).join("/"));
-    if (segments.length >= 1) candidates.push(segments[segments.length - 1]!);
+    const pushCandidatesFor = (normStr: string) => {
+      if (rootNorm && normStr.startsWith(`${rootNorm}/`)) candidates.push(normStr.slice(rootNorm.length + 1));
+      if (realRootNorm && normStr.startsWith(`${realRootNorm}/`)) candidates.push(normStr.slice(realRootNorm.length + 1));
+      if (!/^(\/|~\/|~|[A-Za-z]:)/.test(normStr)) {
+        candidates.push(normStr.replace(/^\.\//, ""));
+      }
+      const segments = normStr.split("/").filter((p) => p && p !== "." && p !== "..");
+      if (segments.length >= 4) candidates.push(segments.slice(-4).join("/"));
+      if (segments.length >= 3) candidates.push(segments.slice(-3).join("/"));
+      if (segments.length >= 2) candidates.push(segments.slice(-2).join("/"));
+      if (segments.length >= 1) candidates.push(segments[segments.length - 1]!);
+    };
+    pushCandidatesFor(rawNorm);
+    const origNorm = clean.replace(/\\/g, "/");
+    if (origNorm !== rawNorm) pushCandidatesFor(origNorm);
 
     const uniqueCandidates = [...new Set(candidates.filter(Boolean))];
     const putCache = (hit: { realRoot: string; real: string; rel: string }) => {
@@ -866,7 +1096,25 @@ export async function smartResolveFile(
     const runSearch = (async () => {
       smartResolveScanCount += 1;
 
-      // Fast path 1: direct/shallow match in known agent artifact & brain directories (when covered by extraRoots).
+      const worktreeRoots = [...(realRoot ? [realRoot] : []), ...siblingWorktrees];
+
+      // Fast path 0: O(1) direct join probe across workspace root and sibling git worktrees.
+      for (const base of worktreeRoots) {
+        for (const sfx of uniqueCandidates) {
+          const parts = sfx.split("/").filter((p) => p && p !== ".");
+          if (!parts.length || parts.includes("..") || parts.some(isPrivateName)) continue;
+          const real = await realpath(join(base, ...parts)).catch(() => null);
+          if (!real || !inside(base, real)) continue;
+          const st = await stat(real).catch(() => null);
+          if (!st?.isFile()) continue;
+          const relParts = relative(base, real).split(sep).filter(Boolean);
+          if (relParts.some(isPrivateName) || isPrivateName(basename(real)) || isPrivateAgentCredentialsPath(real)) continue;
+          if (realPrivates.some((dir) => inside(dir, real))) continue;
+          return putCache({ realRoot: base, real, rel: relParts.join("/") || basename(real) });
+        }
+      }
+
+      // Fast path 1: direct/depth-6 match in known agent artifact & brain directories (when covered by extraRoots).
       if (resolvedExtras.length > 0) {
         const artifactHit = await searchArtifactRootsBySuffix(
           [...defaultAgentArtifactRoots(), ...resolvedExtras.filter((r) => r !== homedir())],
@@ -877,10 +1125,18 @@ export async function smartResolveFile(
         if (artifactHit) return putCache(artifactHit);
       }
 
-      // Fast path 2: workspace suffix search (most specific candidate first).
-      if (realRoot) {
+      // Fast path 2: primary workspace & sibling-worktree suffix search (skipping heavy ignored dirs).
+      for (const base of worktreeRoots) {
         for (const sfx of uniqueCandidates) {
-          const hit = await findWorkspaceFileBySuffix(realRoot, sfx, o);
+          const hit = await findWorkspaceFileBySuffix(base, sfx, o, false);
+          if (hit) return putCache(hit);
+        }
+      }
+
+      // Fast path 3: bounded secondary pass allowing `.works`, `dist`, `build`, `out` inside workspace & sibling worktrees.
+      for (const base of worktreeRoots) {
+        for (const sfx of uniqueCandidates) {
+          const hit = await findWorkspaceFileBySuffix(base, sfx, o, true);
           if (hit) return putCache(hit);
         }
       }
@@ -972,14 +1228,39 @@ function utf8Cut(buf: Uint8Array, end: number): number {
 
 export async function readFileSlice(
   root: string | undefined,
-  p: { path?: string; maxBytes?: number; offset?: number; thumbnail?: boolean; thumbMaxPx?: number },
+  p: { path?: string; maxBytes?: number; offset?: number; thumbnail?: boolean; thumbMaxPx?: number; allowDirectory?: boolean },
   o: FilesOptions = {},
 ): Promise<RpcResult<"files.read">> {
   if (typeof p.path !== "string" || !p.path) throw new FilesError("bad_request", "需要 path");
   const resolved = await smartResolveFile(root, p.path, o);
-  const { real, rel } = resolved;
+  const { realRoot, real, rel } = resolved;
   const st = await stat(real);
-  if (st.isDirectory()) throw new FilesError("bad_request", "这是一个目录，用 files.list 看");
+  if (st.isDirectory()) {
+    if (!p.allowDirectory) {
+      throw new FilesError("bad_request", "这是一个目录，用 files.list 看");
+    }
+    const listed = await listFiles(realRoot, { path: rel, limit: FILES_LIMITS.list }, o);
+    return {
+      path: rel,
+      resolvedPath: real,
+      size: 0,
+      mtime: Math.round(st.mtimeMs),
+      binary: false,
+      kind: "dir",
+      truncated: listed.truncated,
+      offset: 0,
+      bytes: 0,
+      entries: listed.entries
+        .filter((e) => !e.private)
+        .map((e) => ({
+          name: e.name,
+          path: e.path,
+          kind: e.kind,
+          ...(e.size !== undefined ? { size: e.size } : {}),
+          ...(e.mtime !== undefined ? { mtime: e.mtime } : {}),
+        })),
+    };
+  }
   if (!st.isFile()) throw new FilesError("bad_request", "这不是普通文件");
   const size = st.size;
   const mtime = Math.round(st.mtimeMs);
@@ -993,7 +1274,7 @@ export async function readFileSlice(
   const language =
     (Object.hasOwn(LANGUAGE, ext) ? LANGUAGE[ext] : undefined) ??
     (Object.hasOwn(LANGUAGE_BY_NAME, lowerName) ? LANGUAGE_BY_NAME[lowerName] : undefined);
-  const base = { path: rel, size, mtime, ...(language ? { language } : {}) };
+  const base = { path: rel, resolvedPath: real, size, mtime, ...(language ? { language } : {}) };
   let fh;
   try {
     fh = await open(real, "r");

@@ -2292,8 +2292,22 @@ export class ComputerUseEngine {
       };
     }
 
+    const tryOwnerDelegatedResume = (): void => {
+      if (params.ownerDelegatedResume !== true || actor !== "agent") return;
+      // Hard kill-switch latch is immutable: ownerDelegatedResume NEVER clears STOPPED_BY_PERSON / USER_STOPPED.
+      if (s.stoppedPermanent || s.ownership === "stoppedByPerson") return;
+      if (s.ownership !== "agentHandoff" && s.ownership !== "user") return;
+      s.ownership = "agentWorking";
+      s.needsObservation = true;
+      s.handoffReason = undefined;
+      s.statusText = "按主人指令交还 AI（等待重新观察界面）";
+      s.lastActivityAt = Date.now();
+      this.emitChanged(s);
+    };
+
     // 2. Human Takeover / Agent Handoff gate: block AI calls while human owns or awaits handoff
     if (!isStatusOnlyDesktop) {
+      tryOwnerDelegatedResume();
       const blocked = makeOwnershipBlockedReply();
       if (blocked) return blocked;
     }
@@ -2339,6 +2353,7 @@ export class ComputerUseEngine {
         };
       }
       if (!isStatusOnlyDesktop) {
+        tryOwnerDelegatedResume();
         const blocked = makeOwnershipBlockedReply();
         if (blocked) return blocked;
       }

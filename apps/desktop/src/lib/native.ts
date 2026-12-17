@@ -1267,6 +1267,36 @@ export const native = {
           offset: params.offset ?? null,
         })
       : null,
+  localSearchFiles: async (params: {
+    root: string;
+    query: string;
+    limit?: number;
+    includeHidden?: boolean;
+  }): Promise<RpcResult<"files.search"> | null> =>
+    inTauri()
+      ? invoke<RpcResult<"files.search">>("local_search_files", {
+          root: params.root,
+          query: params.query,
+          limit: params.limit ?? null,
+          includeHidden: params.includeHidden ?? null,
+        })
+      : null,
+  localSearchContent: async (params: {
+    root: string;
+    query: string;
+    limit?: number;
+    caseSensitive?: boolean;
+    includeHidden?: boolean;
+  }): Promise<RpcResult<"files.search"> | null> =>
+    inTauri()
+      ? invoke<RpcResult<"files.search">>("local_search_content", {
+          root: params.root,
+          query: params.query,
+          limit: params.limit ?? null,
+          caseSensitive: params.caseSensitive ?? null,
+          includeHidden: params.includeHidden ?? null,
+        })
+      : null,
   localRevealInFolder: (params: { path: string; cwd?: string }): Promise<void> =>
     inTauri()
       ? invoke<void>("local_reveal_in_folder", {

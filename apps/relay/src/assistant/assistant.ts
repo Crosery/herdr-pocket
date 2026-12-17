@@ -78,6 +78,7 @@ import {
   executePluginTool,
   filterBuiltinToolsByPlugins,
   isOwnerExplicitBrowserDelegation,
+  isOwnerPostHandoffCompletion,
   maskWebhooks,
   normalizePlugins,
   normalizeWebhooks,
@@ -86,6 +87,15 @@ import {
   serializePlugins,
   type AssistantPluginMap,
 } from "./plugins.ts";
+import {
+  GOAL_MODE_MAX_ROUNDS,
+  compactLongHorizonMessages,
+  createGoalLedger,
+  detectToolOscillation,
+  evaluateStopHookGate,
+  parseGoalModeRequest,
+  recordGoalCheckpoint,
+} from "./goalLoop.ts";
 import { MAX_KEEP, clip, clockTime, cnNumber, filterTalk, noEmoji, normName, oneLine, parseWakeWithMemories, splitScript, spokenFor, spokenTime, stripMd, type ParsedWakeMemory, type ParsedWakeWithMemories } from "./speech.ts";
 import { timeZone, utcOffset, zoneLabel, zoneName, zonedDateKey, zonedDateTimeToEpochMs } from "./timezone.ts";
 import type { WebSearchConfig } from "./websearch.ts";
@@ -437,8 +447,61 @@ const MAX_TOOL_ROUNDS = 8;
 const TEXT_TOOL_ROUNDS = 12;
 /** Expanded budget for interactive browser, computer-use, web, workspace, or whole-site exploration turns. */
 const DEEP_EXPLORATION_TEXT_TOOL_ROUNDS = 36;
+/** RPC timeout for OpenCU `cu.act` (aligned above hostd's 135_000ms call timeout floor). */
+export const COMPUTER_USE_RPC_TIMEOUT_MS = 145_000;
+/** Number of recent conversation items inspected when checking for a preceding assistant handoff turn. */
+const RECENT_HANDOFF_LOOKBACK_ITEMS = 6;
+/** Compact output prefix length used in state-aware oscillation signatures. */
+const OSCILLATION_OUT_FINGERPRINT_CHARS = 180;
 /** Stop extending rounds if the model repeats the exact same tool+arguments this many times in a row. */
 const MAX_CONSECUTIVE_IDENTICAL_TOOL_CALLS = 3;
+const ASSISTANT_HANDOFF_TEXT_RE =
+  /(?:agentHandoff|等待用户接管|等待用户协助|把浏览器交还给我|交还\s*AI|等你接管|你先(?:登|登录|扫|扫码|验证|操作|接管|填)|请(?:先)?(?:在|到|展开|点开)?[^\n。]{0,16}(?:登录|扫码|验证|接管|完成登录|输入密码|输入验证码)|手动完成(?:登录|验证|操作)|移交人工|等待人工|交给你(?:先)?(?:登录|处理|操作|完成)|hand\s*-?\s*off|take\s+over|log\s*in\s+and\s+(?:let\s+me\s+know|tell\s+me)|complete\s+(?:the\s+)?(?:login|verification|captcha))/i;
+const ASSISTANT_HANDOFF_STEP_RE = /(?:等待用户接管|handoff|agentHandoff|人工接管)/i;
+
+function extractRecentMessageText(msg: { text?: string; content?: unknown }): string {
+  if (typeof msg.text === "string" && msg.text.trim()) return msg.text;
+  if (typeof msg.content === "string") return msg.content;
+  if (Array.isArray(msg.content)) {
+    const parts: string[] = [];
+    for (const blk of msg.content) {
+      if (!blk || typeof blk !== "object") continue;
+      const rec = blk as { type?: unknown; text?: unknown; content?: unknown };
+      if (rec.type === "text" && typeof rec.text === "string") parts.push(rec.text);
+      else if (rec.type === "tool_result" && typeof rec.content === "string") parts.push(rec.content);
+    }
+    return parts.join("\n");
+  }
+  return "";
+}
+
+/**
+ * Checks whether the immediately preceding assistant turn asked the user to log in, verify,
+ * or take over browser/desktop control (`agentHandoff`), enabling context-aware post-handoff
+ * resume when the user replies with a natural completion message like "我帮你登录了".
+ */
+export function hasRecentAssistantBrowserHandoff(
+  recentMessages: ReadonlyArray<{ role?: string; text?: string; content?: unknown; steps?: readonly string[] }>,
+): boolean {
+  let idx = recentMessages.length - 1;
+  while (idx >= 0 && recentMessages[idx]?.role === "user") {
+    idx -= 1;
+  }
+  while (idx >= 0) {
+    const item = recentMessages[idx]!;
+    if (item.role === "user") break;
+    if (item.role === "assistant") {
+      const text = extractRecentMessageText(item);
+      if (ASSISTANT_HANDOFF_TEXT_RE.test(text)) return true;
+      if (Array.isArray(item.steps) && item.steps.some((s) => ASSISTANT_HANDOFF_STEP_RE.test(s))) {
+        return true;
+      }
+      return false;
+    }
+    idx -= 1;
+  }
+  return false;
+}
 /** Output token budgets per occasion (roomy text budget prevents mid-synthesis truncation on deep tasks). */
 const TEXT_MAX_OUTPUT_TOKENS = 3200;
 const CALL_MAX_OUTPUT_TOKENS = 400;
@@ -466,10 +529,12 @@ export function resolveTurnRoundBudget(opts: {
   userQuery?: string;
   usedTools?: readonly string[];
   stagnated?: boolean;
+  goalMode?: boolean;
 }): number {
   if (opts.explicitMaxRounds !== undefined) return opts.explicitMaxRounds;
   if (opts.occasion !== "text") return MAX_TOOL_ROUNDS;
   if (opts.stagnated) return TEXT_TOOL_ROUNDS;
+  if (opts.goalMode) return GOAL_MODE_MAX_ROUNDS;
   if (opts.userQuery && DEEP_EXPLORATION_QUERY_RE.test(opts.userQuery)) {
     return DEEP_EXPLORATION_TEXT_TOOL_ROUNDS;
   }
@@ -1897,17 +1962,24 @@ export class Assistant {
     const plugins = this.pluginMap();
     const webhooks = this.storedWebhooks();
     const currentUserQuery = latestUserMessageText(messages);
+    const goalReq = opts.occasion === "text" ? parseGoalModeRequest(currentUserQuery) : { active: false, objective: "", criteria: [] };
+    const goalLedger = goalReq.active ? createGoalLedger(goalReq.objective, goalReq.criteria) : null;
+    const goalPromptBlock = goalLedger
+      ? `\n\n## 持久目标模式（/goal）\n目标：${goalLedger.objective}\n验收项：${goalLedger.criteria.map((c, i) => `${i + 1}. ${c.description}`).join("；")}\n要求：优先用 browser_act(op="batch") 合并多步操作，遇 canvas/图形按钮用 visual_tags + visual_diff，结束前必须调用 verify 或 visual_diff 核验验收项；若遇真实登录/验证码/人工授权，立刻调用 handoff 进入零消耗等待，不要盲目重复无效动作。`
+      : "";
     const recordRecall = opts.occasion === "text" || opts.occasion === "call";
     const system =
       systemPrompt(this.name, opts.occasion, this.backendBoard(), { confirm: !this.direct(turn) }) +
       this.userMemoryPromptBlock(currentUserQuery, recordRecall, opts.occasion) +
-      pluginPromptHints(plugins);
+      pluginPromptHints(plugins) +
+      goalPromptBlock;
     const allTools = [...filterBuiltinToolsByPlugins(TOOLS, plugins), ...pluginToolDefs(plugins, webhooks)];
     const tools = opts.allow ? allTools.filter((t) => opts.allow!.has(t.name)) : allTools;
     let rounds = resolveTurnRoundBudget({
       occasion: opts.occasion,
       explicitMaxRounds: opts.maxRounds,
       userQuery: currentUserQuery,
+      goalMode: Boolean(goalLedger),
     });
     const routeEval = currentUserQuery ? evaluateAssistantSelfVsDelegate(currentUserQuery) : null;
     const rootSpan: AssistantSpanHandle = this.telemetryTree.startTrace("turn", `assistant.${opts.occasion}`, {
@@ -1957,9 +2029,10 @@ export class Assistant {
       let live = "";
       let lastDraft = 0;
       let notedReasoning = false;
+      const compacted = currentRound > 0 ? compactLongHorizonMessages(messages).messages : messages;
       return this.llm!({
         system,
-        messages,
+        messages: compacted,
         tools,
         toolChoice: override?.toolChoice,
         maxTokens: opts.occasion === "text" ? TEXT_MAX_OUTPUT_TOKENS : opts.occasion === "call" ? CALL_MAX_OUTPUT_TOKENS : WOKEN_MAX_OUTPUT_TOKENS,
@@ -1984,6 +2057,7 @@ export class Assistant {
     let nudged = false;
     let lastCallSignature = "";
     let identicalCallStreak = 0;
+    const oscillationSignatures: string[] = [];
     let stagnated = false;
     for (let round = 0; round < rounds; round++) {
       currentRound = round;
@@ -2007,6 +2081,21 @@ export class Assistant {
             { role: "user", content: nudge },
           );
           continue;
+        }
+        if (goalLedger && round < rounds - 1) {
+          const verdict = evaluateStopHookGate(goalLedger, text, { oscillationDetected: stagnated });
+          if (!verdict.allowStop && verdict.feedback) {
+            this.event({
+              kind: "guard",
+              level: "info",
+              msg: `goal.stop_hook blocked premature finish (${verdict.reason}, attempt=${goalLedger.stopHookBlocks})`,
+            });
+            messages.push(
+              { role: "assistant", content: text, ...(res.reasoning ? { reasoning: res.reasoning } : {}) },
+              { role: "user", content: verdict.feedback },
+            );
+            continue;
+          }
         }
         return finish(noEmoji(text));
       }
@@ -2060,17 +2149,72 @@ export class Assistant {
       const roundSig = calls
         .map((c) => `${c.name}:${JSON.stringify(c.input ?? {})}`)
         .join("|");
+      const outFingerprint = outcomes
+        .map((o) => `${o.isError ? "E" : "O"}:${o.out.slice(0, OSCILLATION_OUT_FINGERPRINT_CHARS)}`)
+        .join("|");
+      oscillationSignatures.push(`${roundSig}#${outFingerprint}`);
+      const osc = detectToolOscillation(oscillationSignatures);
       if (roundSig === lastCallSignature) {
         identicalCallStreak += 1;
       } else {
         lastCallSignature = roundSig;
         identicalCallStreak = 1;
       }
-      if (identicalCallStreak >= MAX_CONSECUTIVE_IDENTICAL_TOOL_CALLS && calls.some((c) => INTERACTIVE_EXPLORATION_TOOLS.has(c.name))) {
+      if (goalLedger) {
+        for (const item of outcomes) {
+          const outText = item.out;
+          const handoffBlocked =
+            /agentHandoff|等待用户协助|等待用户接管|AGENT_HANDOFF_PENDING|STOPPED_BY_PERSON|USER_STOPPED|TAKEN_OVER/.test(
+              outText,
+            );
+          const visualEffect = /visualDiff=changed:false|relevant:false/.test(outText)
+            ? "no_visible_effect"
+            : /visualDiff=changed:true[^\n]*relevant:true/.test(outText)
+              ? "changed"
+              : "unknown";
+          const verifiedSatisfied = /verified=satisfied/.test(outText)
+            ? true
+            : /verified=failed/.test(outText)
+              ? false
+              : null;
+          recordGoalCheckpoint(goalLedger, {
+            round,
+            tool: item.call.name,
+            summary: clip(oneLine(outText), NOTE_CHARS),
+            ok: !item.isError && !/\bok=false\b/.test(outText),
+            visualEffect,
+            handoffBlocked,
+            ...(handoffBlocked ? { handoffReason: clip(oneLine(outText), NOTE_CHARS) } : {}),
+            verifiedSatisfied,
+          });
+        }
+      }
+      const isReadOnlyCall = (c: Extract<ContentBlock, { type: "tool_use" }>) => {
+        if (READ_ONLY_TOOLS.has(c.name)) return true;
+        if (c.name === "browser_act") {
+          const opName = String((c.input as Record<string, unknown> | undefined)?.op ?? "");
+          return opName === "snapshot" || opName === "visual_tags" || opName === "visual_diff" || opName === "screenshot";
+        }
+        return false;
+      };
+      const periodicStagnated =
+        osc.oscillating &&
+        (osc.kind === "identical_streak" ||
+          osc.period >= 3 ||
+          osc.streak >= 4 ||
+          calls.every((c) => !isReadOnlyCall(c)));
+      if (
+        (identicalCallStreak >= MAX_CONSECUTIVE_IDENTICAL_TOOL_CALLS || periodicStagnated) &&
+        calls.some((c) => INTERACTIVE_EXPLORATION_TOOLS.has(c.name))
+      ) {
         stagnated = true;
+        if (goalLedger) goalLedger.oscillationDetected = true;
         results.push({
           type: "text",
-          text: "（同样的操作已连续重复 3 次，不要再原地重复；换一个还没点过的入口/往下滚，或者直接把已经看到的结果自然告诉我。）",
+          text:
+            osc.kind === "periodic_loop"
+              ? `（检测到周期性原地循环（周期=${osc.period}），画面和状态均无进展；请停止重复，改用其他定位/visual_tags，或直接汇报当前阻塞点。）`
+              : "（同样的操作已连续重复 3 次，不要再原地重复；换一个还没点过的入口/往下滚，或者直接把已经看到的结果自然告诉我。）",
         });
       }
       if (opts.maxRounds === undefined && opts.occasion === "text") {
@@ -2079,6 +2223,7 @@ export class Assistant {
           userQuery: currentUserQuery,
           usedTools: used,
           stagnated,
+          goalMode: Boolean(goalLedger),
         });
         if (!stagnated && targetBudget > rounds) {
           rounds = targetBudget;
@@ -3314,6 +3459,7 @@ export class Assistant {
             };
           }
         }
+        const ownerDelegatedResume = this.isOwnerDelegatedResumeTurn(turn);
         const r = await this.ask(
           id,
           "cu.act",
@@ -3324,8 +3470,9 @@ export class Assistant {
             ...(typeof input.session_id === "string" && input.session_id.trim() ? { sessionId: input.session_id.trim() } : {}),
             agentKey: ASSISTANT_CU_AGENT_KEY,
             actor: "agent",
+            ...(ownerDelegatedResume ? { ownerDelegatedResume: true } : {}),
           },
-          45_000,
+          COMPUTER_USE_RPC_TIMEOUT_MS,
         );
         const recovery = computerUseRecovery(r);
         if (recovery) return recovery;
@@ -3375,19 +3522,7 @@ export class Assistant {
 
       }
       default: {
-        let latestOwnerTurnText = "";
-        const isOwnerLiveTurn = turn.occasion === "text" || turn.occasion === "call";
-        if (isOwnerLiveTurn) {
-          for (let i = this.items.length - 1; i >= 0; i -= 1) {
-            const it = this.items[i]!;
-            if (it.role === "user") {
-              latestOwnerTurnText = it.text ?? "";
-              break;
-            }
-          }
-        }
-        const ownerDelegatedBrowserResume =
-          isOwnerLiveTurn && isOwnerExplicitBrowserDelegation(latestOwnerTurnText);
+        const ownerDelegatedBrowserResume = this.isOwnerDelegatedResumeTurn(turn);
         const pluginResult = await executePluginTool(name, input, {
           plugins: this.pluginMap(),
           webhooks: this.storedWebhooks(),
@@ -3411,10 +3546,40 @@ export class Assistant {
             return `尚未执行，需要你先确认：${summary}。先用一句话问用户是否允许；得到用户明确同意后再带 confirmed=true 调用。`;
           },
         });
-        if (pluginResult) return pluginResult;
+        if (pluginResult) {
+          const images = pluginResult.images?.map((img) => ({ mimeType: img.mime, data: img.data }));
+          return { out: pluginResult.out, step: pluginResult.step, ...(images?.length ? { images } : {}) };
+        }
         throw new Error(`没有 ${name} 这个工具`);
       }
     }
+  }
+
+  /**
+   * Server-verified check for whether the current live owner turn authorizes resuming a
+   * handed-off/user-owned browser or OpenCU session (either explicit delegation or a natural
+   * post-handoff completion confirmation like "我帮你登录了" right after an assistant handoff).
+   */
+  private isOwnerDelegatedResumeTurn(turn: Turn): boolean {
+    const isOwnerLiveTurn = turn.occasion === "text" || turn.occasion === "call";
+    if (!isOwnerLiveTurn) return false;
+    let latestOwnerIdx = -1;
+    let latestOwnerTurnText = "";
+    for (let i = this.items.length - 1; i >= 0; i -= 1) {
+      const it = this.items[i]!;
+      if (it.role === "user") {
+        latestOwnerIdx = i;
+        latestOwnerTurnText = it.text ?? "";
+        break;
+      }
+    }
+    if (!latestOwnerTurnText.trim()) return false;
+    if (isOwnerExplicitBrowserDelegation(latestOwnerTurnText)) return true;
+    const priorItems =
+      latestOwnerIdx > 0
+        ? this.items.slice(Math.max(0, latestOwnerIdx - RECENT_HANDOFF_LOOKBACK_ITEMS), latestOwnerIdx)
+        : [];
+    return hasRecentAssistantBrowserHandoff(priorItems) && isOwnerPostHandoffCompletion(latestOwnerTurnText);
   }
 
   private addReminder(r: Reminder): void {

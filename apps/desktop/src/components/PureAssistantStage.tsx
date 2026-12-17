@@ -61,6 +61,15 @@ import { AiBrowserFloatingPiP, AssistantInlineBrowserContext } from "./AiBrowser
 import { AiBrowserTabPane } from "./AiBrowserTabPane";
 import { PortalTabPane } from "./PortalTabPane";
 import {
+  browserSpacesStore,
+  closeBrowserTab,
+  deleteBrowserSpace,
+  openBrowserTab,
+  selectBrowserTab,
+  updateBrowserTab,
+  useBrowserSpaces,
+} from "../lib/browserSpaces";
+import {
   AssistantAutomationSpace,
   AssistantPresets,
   AssistantSocialAccountsSpace,
@@ -83,18 +92,25 @@ import { dismissVoiceMessage, hangupVoiceCall, startVoiceCall, voiceCallStore } 
 
 import { importUpstreamItemToBoard, taskBoardStore } from "../lib/taskBoardStore";
 import {
+  closeAssistantInlineBrowser,
+  closeBrowserSpaceTabs,
   jumpFromAssistantToAgent,
   openAiBrowserTab,
+  openAssistantInlineBrowser,
   openBrowserHub,
+  openNativeBrowserSpaceTab,
   openPortalTab,
   openSettingsFrame,
   openTasksTab,
   setWorkbenchMode,
   shellStore,
+  updateAssistantInlineBrowser,
+  type AssistantInlineBrowserTarget,
 } from "../shell/shellStore";
 
 import { listGroup } from "../shell/agentInfo";
 import { AssistantView as FullStageChat } from "../views/AssistantView";
+import { WebPane } from "../views/WorkbenchView";
 import { VendorIcon } from "./MascotAndVendor";
 import {
   overlayStore,
@@ -425,6 +441,116 @@ const AssistantDrawer = memo(function AssistantDrawer({ drawer, motionPhase, bac
   );
 });
 
+function AssistantInlineNativeBrowserPane({
+  browserSpaceId,
+  webId,
+  url,
+  active,
+  onClosed,
+}: {
+  browserSpaceId: string;
+  webId: string;
+  url: string;
+  active: boolean;
+  onClosed: () => void;
+}) {
+  const bState = useBrowserSpaces();
+  const boundSpace = bState.spaces.find((sp) => sp.id === browserSpaceId);
+  const activeSubTab = boundSpace
+    ? (boundSpace.tabs.find((t) => t.id === boundSpace.activeTabId) ?? boundSpace.tabs[0])
+    : undefined;
+  const effectiveWebId = activeSubTab?.id ?? webId;
+  const effectiveUrl = activeSubTab?.url ?? url;
+
+  return (
+    <WebPane
+      key={effectiveWebId}
+      tab={{ id: effectiveWebId, url: effectiveUrl }}
+      browserSpace={boundSpace}
+      active={active}
+      onOpenHub={openBrowserHub}
+      onSelectSubTab={
+        boundSpace
+          ? (subId, subUrl, subTitle) => {
+              selectBrowserTab(boundSpace.id, subId);
+              updateAssistantInlineBrowser({
+                webId: subId,
+                url: subUrl,
+                title: boundSpace.name || subTitle || "浏览器",
+              });
+            }
+          : undefined
+      }
+      onAddSubTab={
+        boundSpace
+          ? () => {
+              const newId = openBrowserTab(boundSpace.id, "about:blank", "新标签页");
+              updateAssistantInlineBrowser({
+                webId: newId,
+                url: "about:blank",
+                title: boundSpace.name || "浏览器",
+              });
+            }
+          : undefined
+      }
+      onOpenSubTabUrl={
+        boundSpace
+          ? (targetUrl) => {
+              let fallbackTitle = "新标签页";
+              try {
+                fallbackTitle = new URL(targetUrl).hostname.replace(/^www\./, "") || fallbackTitle;
+              } catch {
+                // keep default label
+              }
+              const newId = openBrowserTab(boundSpace.id, targetUrl, fallbackTitle);
+              updateAssistantInlineBrowser({
+                webId: newId,
+                url: targetUrl,
+                title: boundSpace.name || fallbackTitle || "浏览器",
+              });
+            }
+          : undefined
+      }
+      onCloseSubTab={
+        boundSpace
+          ? (subId) => {
+              closeBrowserTab(boundSpace.id, subId);
+              const nextSp = browserSpacesStore.get().spaces.find((sp) => sp.id === boundSpace.id);
+              const nextSub = nextSp?.tabs.find((t) => t.id === nextSp.activeTabId) ?? nextSp?.tabs[0];
+              if (nextSub) {
+                updateAssistantInlineBrowser({
+                  webId: nextSub.id,
+                  url: nextSub.url,
+                  title: nextSp?.name || nextSub.title || "浏览器",
+                });
+              }
+            }
+          : undefined
+      }
+      onCloseSpace={
+        boundSpace
+          ? () => {
+              deleteBrowserSpace(boundSpace.id);
+              closeBrowserSpaceTabs({ kind: "native", browserSpaceId: boundSpace.id });
+              onClosed();
+            }
+          : undefined
+      }
+      onChange={(patch) => {
+        if (boundSpace) {
+          updateBrowserTab(effectiveWebId, patch);
+          updateAssistantInlineBrowser({
+            ...(patch.url ? { url: patch.url } : {}),
+            title: boundSpace.name || patch.title || "浏览器",
+          });
+        } else {
+          updateAssistantInlineBrowser(patch);
+        }
+      }}
+    />
+  );
+}
+
 // The chat remains mounted: opening a panel must not destroy a draft or interrupt a stream.
 const AssistantView = memo(FullStageChat);
 export const PureAssistantStage = memo(function PureAssistantStage() {
@@ -443,16 +569,9 @@ export const PureAssistantStage = memo(function PureAssistantStage() {
   const [navStack, setNavStack] = useState<PanelFrame[]>([]);
   const [pipVisible, setPipVisible] = useState(false);
   const autoTuckedPipRef = useRef(false);
-  type InlineBrowserTarget = {
-    portalId: string;
-    hostId: string;
-    spaceId?: string;
-    agentKey?: string;
-    title: string;
-    isComputerUse: boolean;
-  };
-  const [inlineBrowser, setInlineBrowser] = useState<InlineBrowserTarget | null>(null);
+  const inlineBrowser = shellStore.use((s) => s.assistantInlineBrowser);
   const [fit, setFit] = useState(() => assistantStageFit(Infinity));
+  const [browserExclusive, setBrowserExclusive] = useState(false);
   const body = useRef<HTMLDivElement>(null);
   const effectivePipVisible = pipVisible && !inlineBrowser;
   const { drawer, showCard } = assistantWorkspaceLayout(
@@ -477,46 +596,73 @@ export const PureAssistantStage = memo(function PureAssistantStage() {
     return best;
   });
   const pipTucked = floatingDockStore.use((s) => Boolean(s.tuckedByAgent[ASSISTANT_CU_AGENT_KEY]));
-  const assistantPortalExists = portalStore.use((s) =>
-    inlineBrowser ? Boolean(s.itemsById[inlineBrowser.portalId]) : false,
+  const portalTargetStillExists = portalStore.use((s) =>
+    inlineBrowser?.kind === "portal" ? Boolean(s.itemsById[inlineBrowser.portalId]) : true,
   );
   useEffect(() => {
-    if (inlineBrowser && !assistantPortalExists) {
-      setInlineBrowser(null);
+    if (inlineBrowser?.kind === "portal" && !portalTargetStillExists) {
+      closeAssistantInlineBrowser();
     }
-  }, [assistantPortalExists, inlineBrowser]);
+  }, [inlineBrowser, portalTargetStillExists]);
+  useEffect(() => {
+    if (!inlineBrowser) return;
+    autoTuckedPipRef.current = false;
+    setProfileOpen(false);
+    setActiveSpace("chat");
+    setNavStack([]);
+  }, [inlineBrowser]);
   const openInlineBrowser = useCallback((item: PortalItem) => {
     autoTuckedPipRef.current = false;
     setProfileOpen(false);
     setActiveSpace("chat");
     setNavStack([]);
     setAgentFloatingTucked(ASSISTANT_CU_AGENT_KEY, false);
-    setInlineBrowser({
-      portalId: item.id,
+    if (item.computerUse) {
+      openAssistantInlineBrowser({
+        kind: "portal",
+        hostId: item.hostId,
+        portalId: item.id,
+        agentKey: item.agentKey || `cu:${item.computerUse.sessionId}`,
+        title: item.computerUse.targetApp || item.title || "桌面控制",
+        fromPip: true,
+      });
+      return;
+    }
+    if (!item.aiBrowserSpaceId) return;
+    openAssistantInlineBrowser({
+      kind: "ai-browser",
       hostId: item.hostId,
       spaceId: item.aiBrowserSpaceId,
-      agentKey: item.agentKey || (item.computerUse ? `cu:${item.computerUse.sessionId}` : ASSISTANT_CU_AGENT_KEY),
-      title: item.computerUse?.targetApp || item.title || "AI 浏览器",
-      isComputerUse: Boolean(item.computerUse),
+      portalId: item.id,
+      title: item.title || "AI 浏览器",
+      fromPip: true,
     });
   }, []);
   const closeInlineBrowserToPip = useCallback(() => {
-    setInlineBrowser(null);
-    setAgentFloatingTucked(ASSISTANT_CU_AGENT_KEY, false);
-  }, []);
+    const wasFromPip = Boolean(inlineBrowser?.fromPip);
+    closeAssistantInlineBrowser();
+    if (wasFromPip) {
+      setAgentFloatingTucked(ASSISTANT_CU_AGENT_KEY, false);
+    }
+  }, [inlineBrowser]);
   const popOutInlineBrowserToWork = useCallback(() => {
     if (!inlineBrowser) return;
     const target = inlineBrowser;
-    setInlineBrowser(null);
-    if (target.isComputerUse) {
+    closeAssistantInlineBrowser();
+    if (target.kind === "portal") {
       openPortalTab(target.hostId, target.agentKey || ASSISTANT_CU_AGENT_KEY, target.title, {
         activePortalId: target.portalId,
       });
-    } else if (target.spaceId) {
+    } else if (target.kind === "native-browser") {
+      openNativeBrowserSpaceTab(target.browserSpaceId, target.url, target.title, {
+        webId: target.webId,
+      });
+    } else {
       openAiBrowserTab(target.hostId, target.spaceId, target.title, {
         portalId: target.portalId,
       });
     }
+    setWorkbenchMode("work");
   }, [inlineBrowser]);
   const restoreTuckedPip = useCallback(() => {
     autoTuckedPipRef.current = false;
@@ -530,11 +676,15 @@ export const PureAssistantStage = memo(function PureAssistantStage() {
     }),
     [inlineBrowser, openInlineBrowser],
   );
+  const lastBrowserRef = useRef<AssistantInlineBrowserTarget | null>(null);
+  if (inlineBrowser) lastBrowserRef.current = inlineBrowser;
+  const browserPresence = useMotionPresence(Boolean(inlineBrowser), 220);
+  const renderedBrowser = inlineBrowser ?? (browserPresence.mounted ? lastBrowserRef.current : null);
   const lastDrawerRef = useRef<DrawerId>("abilities");
   if (drawer) lastDrawerRef.current = drawer;
   const drawerPresence = useMotionPresence(Boolean(drawer), 210);
   const renderedDrawer = drawer ?? (drawerPresence.mounted ? lastDrawerRef.current : null);
-  const exclusive = inlineBrowser ? fit.drawerExclusive : renderedDrawer ? fit.drawerExclusive : showCard && fit.profileExclusive;
+  const exclusive = renderedBrowser ? browserExclusive : renderedDrawer ? fit.drawerExclusive : showCard && fit.profileExclusive;
   const pushCurrentFrame = useCallback(() => {
     if (activeSpace === "chat" && !profileOpen) return;
     setNavStack((prev) => {
@@ -546,7 +696,7 @@ export const PureAssistantStage = memo(function PureAssistantStage() {
     });
   }, [activeSpace, profileOpen, subTab]);
   const selectSpace = useCallback((target: AssistantSpaceId) => {
-    if (inlineBrowser && target !== "chat") setInlineBrowser(null);
+    if (inlineBrowser && target !== "chat") closeAssistantInlineBrowser();
     const next = toggleAssistantSpace(activeSpace, target);
     if (next === "chat") {
       setNavStack([]);
@@ -579,7 +729,7 @@ export const PureAssistantStage = memo(function PureAssistantStage() {
   }, [navStack]);
   const toggleCard = useCallback(() => {
     if (inlineBrowser) {
-      setInlineBrowser(null);
+      closeAssistantInlineBrowser();
     }
     if (effectivePipVisible) {
       // Smoothly tuck the floating browser PiP into the quiet topbar pill and open the profile card in one click (zero nag toast).
@@ -646,6 +796,8 @@ export const PureAssistantStage = memo(function PureAssistantStage() {
     const resize = () => {
       const next = assistantStageFit(node.clientWidth);
       setFit(prev => prev.profileExclusive === next.profileExclusive && prev.drawerExclusive === next.drawerExclusive ? prev : next);
+      const nextBrowserExcl = node.clientWidth < 984;
+      setBrowserExclusive((prev) => (prev === nextBrowserExcl ? prev : nextBrowserExcl));
       if (next.profileExclusive) setProfileOpen(false);
     };
     resize();
@@ -692,24 +844,42 @@ export const PureAssistantStage = memo(function PureAssistantStage() {
             profileOpen={showCard}
           />
         </main>
-        {inlineBrowser ? (
+        {renderedBrowser ? (
           <aside
             className="v3-asst-inline-browser"
             aria-label="助理页内实时浏览器"
             data-testid="assistant-inline-browser"
-            data-portal-id={inlineBrowser.portalId}
+            data-motion={browserPresence.phase}
+            data-browser-kind={renderedBrowser.kind}
+            data-portal-id={
+              renderedBrowser.kind === "native-browser"
+                ? renderedBrowser.browserSpaceId
+                : renderedBrowser.kind === "portal"
+                  ? renderedBrowser.portalId
+                  : renderedBrowser.portalId || renderedBrowser.spaceId
+            }
           >
             <div className="v3-asst-inline-browser-head">
               <div className="v3-asst-inline-browser-title">
                 <Globe size={14} />
-                <span className="truncate">{inlineBrowser.title}</span>
+                <span className="truncate">{renderedBrowser.title}</span>
               </div>
               <div className="v3-asst-inline-browser-actions">
                 <PocketButton
                   variant="ghost"
                   size="sm"
+                  data-testid="assistant-inline-browser-hub-btn"
+                  title="切换或新建浏览器空间"
+                  onClick={openBrowserHub}
+                >
+                  <Globe size={13} />
+                  <span>全部空间</span>
+                </PocketButton>
+                <PocketButton
+                  variant="ghost"
+                  size="sm"
                   data-testid="assistant-inline-browser-popout-btn"
-                  title="在工作页作为独立标签打开"
+                  title="切到工作页作为独立标签打开"
                   onClick={popOutInlineBrowserToWork}
                 >
                   <ArrowUpRight size={13} />
@@ -719,35 +889,42 @@ export const PureAssistantStage = memo(function PureAssistantStage() {
                   variant="ghost"
                   size="sm"
                   data-testid="assistant-inline-browser-close-btn"
-                  title="收起回到右上角小窗"
+                  title={renderedBrowser.fromPip && assistantPortal ? "收起回到右上角小窗" : "收起浏览器面板"}
                   onClick={closeInlineBrowserToPip}
                 >
                   <X size={14} />
-                  <span>收起回浮窗</span>
+                  <span>{renderedBrowser.fromPip && assistantPortal ? "收起回浮窗" : "收起"}</span>
                 </PocketButton>
               </div>
             </div>
             <div className="v3-asst-inline-browser-body">
-              {inlineBrowser.isComputerUse ? (
+              {renderedBrowser.kind === "portal" ? (
                 <PortalTabPane
-                  hostId={inlineBrowser.hostId}
-                  agentKey={inlineBrowser.agentKey || ASSISTANT_CU_AGENT_KEY}
-                  activePortalId={inlineBrowser.portalId}
-                  onSelectPortalId={(pid) =>
-                    setInlineBrowser((prev) => (prev ? { ...prev, portalId: pid } : prev))
-                  }
+                  hostId={renderedBrowser.hostId}
+                  agentKey={renderedBrowser.agentKey || ASSISTANT_CU_AGENT_KEY}
+                  activePortalId={renderedBrowser.portalId}
+                  onSelectPortalId={(pid) => updateAssistantInlineBrowser({ portalId: pid })}
                   onExpandModal={popOutInlineBrowserToWork}
                 />
-              ) : inlineBrowser.spaceId ? (
-                <AiBrowserTabPane
-                  hostId={inlineBrowser.hostId}
-                  spaceId={inlineBrowser.spaceId}
-                  portalId={inlineBrowser.portalId}
-                  title={inlineBrowser.title}
-                  active
-                  onClosedSpace={() => setInlineBrowser(null)}
+              ) : renderedBrowser.kind === "native-browser" ? (
+                <AssistantInlineNativeBrowserPane
+                  browserSpaceId={renderedBrowser.browserSpaceId}
+                  webId={renderedBrowser.webId}
+                  url={renderedBrowser.url}
+                  active={Boolean(inlineBrowser)}
+                  onClosed={closeAssistantInlineBrowser}
                 />
-              ) : null}
+              ) : (
+                <AiBrowserTabPane
+                  key={`${renderedBrowser.hostId}:${renderedBrowser.spaceId}`}
+                  hostId={renderedBrowser.hostId}
+                  spaceId={renderedBrowser.spaceId}
+                  portalId={renderedBrowser.portalId}
+                  title={renderedBrowser.title}
+                  active={Boolean(inlineBrowser)}
+                  onClosedSpace={closeAssistantInlineBrowser}
+                />
+              )}
             </div>
           </aside>
         ) : null}

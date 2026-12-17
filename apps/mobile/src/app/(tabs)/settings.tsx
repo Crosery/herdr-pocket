@@ -317,7 +317,7 @@ export default function SettingsScreen() {
             <Row
               icon="update"
               title="当前版本"
-              sub={`v${currentVersion()}${isPrereleaseVersion(currentVersion()) ? "（Beta 测试版）" : ""}；iOS 版不在 App 里更新`}
+              sub={`v${currentVersion()}${isPrereleaseVersion(currentVersion()) ? "（Beta 测试版）" : "（正式版）"}；iOS 版不在 App 里更新`}
             />
           )}
           <Divider />
@@ -783,7 +783,7 @@ function UpdateRow({ demo }: { demo: boolean }) {
                   ? (note ?? `${releaseIsBeta ? "有新测试版（Beta）" : "有新版本"} v${release.version}${mb}，点这里更新`)
                   : (note ??
                       (phase === "latest"
-                        ? `已经是最新${optedBeta || runningBeta ? "测试" : "正式"}版 v${version}`
+                        ? `已经是最新${runningBeta ? "测试" : "正式"}版 v${version}`
                         : `当前 v${version}${runningBeta ? "（Beta 测试版）" : ""}，点一下检查更新`));
   const onPress =
     phase === "checking" || phase === "downloading"
@@ -812,11 +812,15 @@ function UpdateRow({ demo }: { demo: boolean }) {
       <View style={{ backgroundColor: phase === "conflict" ? p.error : p.primary, borderRadius: radius.pill, paddingHorizontal: 12, paddingVertical: 5 }}>
         <Text style={{ color: p.onPrimary, fontFamily: fonts.bodyBold, fontSize: 12.5 }}>{badge}</Text>
       </View>
-    ) : runningBeta || optedBeta ? (
+    ) : runningBeta ? (
       <View style={{ backgroundColor: p.lavenderContainer, borderRadius: radius.pill, paddingHorizontal: 10, paddingVertical: 4 }}>
-        <Text style={{ color: p.accentText, fontFamily: fonts.bodyBold, fontSize: 11.5 }}>Beta</Text>
+        <Text style={{ color: p.accentText, fontFamily: fonts.bodyBold, fontSize: 11.5 }}>Beta 测试版</Text>
       </View>
-    ) : undefined;
+    ) : (
+      <View style={{ backgroundColor: p.surface2, borderRadius: radius.pill, paddingHorizontal: 10, paddingVertical: 4 }}>
+        <Text style={{ color: p.faint, fontFamily: fonts.bodyBold, fontSize: 11.5 }}>正式版</Text>
+      </View>
+    );
   return (
     <Row
       icon={phase === "conflict" ? "alert-circle-outline" : release ? "cellphone-arrow-down" : "update"}

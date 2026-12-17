@@ -301,6 +301,17 @@ import {
   setComposerDraftText,
   subscribeComposerDrafts,
 } from "../lib/composerDrafts";
+import {
+  INITIAL_COMPOSER_HISTORY_STATE,
+  buildMergedPromptHistory,
+  canCycleHistoryAtCaret,
+  computeHistoryCaretPosition,
+  recordComposerHistory,
+  shouldInterruptChatOnEscape,
+  stepComposerHistory,
+  type ComposerHistoryDirection,
+  type ComposerHistoryState,
+} from "../lib/composerHistory";
 import { endWorkspaceDrag, hasPaneDrag, hasPanelDrag, hasTabDrag, hasWorkspaceDrag, readWorkspaceDrag } from "../lib/fileDrag";
 import { collectDroppedFilesSafe, readOsDraggedPaths, snapshotDroppedDataTransfer, stageOsDraggedItems } from "../lib/finderDrop";
 import { tryHandleNativeClipboardPaste } from "../lib/chatPasteBridge";
@@ -1156,6 +1167,10 @@ export const AgentDetailPanel = memo(function AgentDetailPanel({
     });
   }, []);
   const [chipDismissedPrefix, setChipDismissedPrefix] = useState<string | null>(null);
+  const promptHistoryStateRef = useRef<ComposerHistoryState>(INITIAL_COMPOSER_HISTORY_STATE);
+  const resetPromptHistoryBrowse = useCallback(() => {
+    promptHistoryStateRef.current = INITIAL_COMPOSER_HISTORY_STATE;
+  }, []);
   const [composerComposing, setComposerComposing] = useState(false);
   const composerComposingRef = useRef(composerComposing);
   composerComposingRef.current = composerComposing;
@@ -1181,7 +1196,12 @@ export const AgentDetailPanel = memo(function AgentDetailPanel({
     setModelMenuMode(null);
     setModelMenuOmpTab("session");
     setChipDismissedPrefix(null);
-  }, [agent.key]);
+    resetPromptHistoryBrowse();
+  }, [agent.key, resetPromptHistoryBrowse]);
+
+  useEffect(() => {
+    resetPromptHistoryBrowse();
+  }, [agent.key, agent.sessionKey, resetPromptHistoryBrowse]);
 
   useEffect(() => {
     return subscribeComposerDrafts(() => {
@@ -4006,6 +4026,7 @@ export const AgentDetailPanel = memo(function AgentDetailPanel({
       if (!composerComposingRef.current) {
         reconcileComposerAttachments(prevInputVal, nextInputVal);
       }
+      resetPromptHistoryBrowse();
       setSlashDismissedFor(null);
       if (leadingSlash) {
         setText(`${leadingSlash.rawToken} ${nextInputVal}`);
@@ -4037,6 +4058,7 @@ export const AgentDetailPanel = memo(function AgentDetailPanel({
   const clearComposerInputOnly = (isOverride: boolean) => {
     if (isOverride) return;
     prevComposerInputRef.current = "";
+    resetPromptHistoryBrowse();
     setText("");
     composer.clearValue();
     setChipDismissedPrefix(null);
@@ -4047,6 +4069,7 @@ export const AgentDetailPanel = memo(function AgentDetailPanel({
     prevComposerInputRef.current = "";
     pendingAttTokensRef.current = [];
     attachmentsRef.current = [];
+    resetPromptHistoryBrowse();
     clearComposerDraft(agent.key, { revoke });
     setTextState("");
     composer.clearValue();
@@ -4073,6 +4096,7 @@ export const AgentDetailPanel = memo(function AgentDetailPanel({
     if (staged.length === 0) {
       const quickResume = parseQuickResumeCommand(normalized);
       if (quickResume) {
+        if (!isOverride) recordComposerHistory(agent.key, normalized);
         clearComposerInputOnly(isOverride);
         const hostName = liveStore.get().devices[agent.deviceId]?.name;
         openRecoveryModal({
@@ -4098,6 +4122,7 @@ export const AgentDetailPanel = memo(function AgentDetailPanel({
           toast("Agent 正在运行当前轮，请等待完成或先停止后再回退", true);
           return { handled: true, text: normalized };
         }
+        if (!isOverride) recordComposerHistory(agent.key, normalized);
         clearComposerInputOnly(isOverride);
         const matched = resolveRewindTurnTarget(rewindTurns, quickRewind.args);
         handleRewindToMessage(matched.turn?.eventId, matched.filterQuery);
@@ -4124,6 +4149,7 @@ export const AgentDetailPanel = memo(function AgentDetailPanel({
         requestAnimationFrame(() => composer.textareaRef.current?.focus());
         return { handled: true, text: normalized };
       }
+      if (!isOverride) recordComposerHistory(agent.key, normalized);
       clearComposerDraftFull(isOverride, false);
       void runBtwQuestion(question);
       requestAnimationFrame(() => composer.textareaRef.current?.focus());
@@ -4131,6 +4157,7 @@ export const AgentDetailPanel = memo(function AgentDetailPanel({
     }
 
     if (action.actionKind === "local_ui" && staged.length === 0) {
+      if (!isOverride) recordComposerHistory(agent.key, normalized);
       clearComposerInputOnly(isOverride);
       if (action.command === "/usage" || action.command === "/usage-limits") {
         openUsageView();
@@ -4152,6 +4179,7 @@ export const AgentDetailPanel = memo(function AgentDetailPanel({
           Boolean(sw.model && sw.thinking) &&
           argTokens.length === 1 &&
           stripModelEffortSuffix(sw.model!) !== sw.model;
+        if (!isOverride) recordComposerHistory(agent.key, normalized);
         clearComposerDraftFull(isOverride, false);
         void runModelOrThinkingSwitch({
           modelId: sw.model,
@@ -4163,6 +4191,7 @@ export const AgentDetailPanel = memo(function AgentDetailPanel({
     }
 
     if (action.actionKind === "session_reset" && staged.length === 0) {
+      if (!isOverride) recordComposerHistory(agent.key, normalized);
       clearComposerDraftFull(isOverride, false);
       stickRef.current = true;
       setAtBottom(true);
@@ -4208,6 +4237,7 @@ export const AgentDetailPanel = memo(function AgentDetailPanel({
     }
 
     if (mode === "steer" && isTurnBusy && action.blocksSteer) {
+      if (!isOverride) recordComposerHistory(agent.key, normalized);
       enqueuePrompt(agent, normalized, staged);
       clearComposerDraftFull(isOverride, false);
       stickRef.current = true;
@@ -4238,6 +4268,7 @@ export const AgentDetailPanel = memo(function AgentDetailPanel({
     const raw = slashOutcome.text;
 
     if (isTurnBusy) {
+      if (!isOverride && raw) recordComposerHistory(agent.key, raw);
       enqueuePrompt(agent, raw, staged);
       lastSendRef.current = { sig, at: now };
       clearComposerDraftFull(isOverride, false);
@@ -4256,6 +4287,7 @@ export const AgentDetailPanel = memo(function AgentDetailPanel({
     }
 
     if (shouldQueueChatPrompt(isTurnBusy, chatQueueStore.get().pendingSwitchByAgent[agent.key])) {
+      if (!isOverride && raw) recordComposerHistory(agent.key, raw);
       enqueuePrompt(agent, raw, staged);
       lastSendRef.current = { sig, at: now };
       clearComposerDraftFull(isOverride, false);
@@ -4279,6 +4311,7 @@ export const AgentDetailPanel = memo(function AgentDetailPanel({
     if (!didAcceptOutgoingSend(agent.key, prevOutgoing, prevLastId)) {
       return;
     }
+    if (!isOverride && raw) recordComposerHistory(agent.key, raw);
     lastSendRef.current = { sig, at: now };
     clearComposerDraftFull(isOverride, false);
     stickRef.current = true;
@@ -4375,6 +4408,7 @@ export const AgentDetailPanel = memo(function AgentDetailPanel({
       toast("上一条消息正在发送中，请稍候再试", true);
       return;
     }
+    if (raw) recordComposerHistory(agent.key, raw);
     clearComposerDraftFull(false, false);
     stickRef.current = true;
     setAtBottom(true);
@@ -4406,6 +4440,7 @@ export const AgentDetailPanel = memo(function AgentDetailPanel({
       toast("上一条消息正在发送中，请稍候再试", true);
       return;
     }
+    if (raw) recordComposerHistory(agent.key, raw);
     clearComposerDraftFull(false, false);
     stickRef.current = true;
     setAtBottom(true);
@@ -4903,6 +4938,8 @@ export const AgentDetailPanel = memo(function AgentDetailPanel({
         hasThinkingLevels: effectiveThinkingLevels.length > 0,
       });
       if (allowAutoSend && !hasStaged && /^\/resume$/i.test(cmd.name)) {
+        recordComposerHistory(agent.key, cmd.name);
+        resetPromptHistoryBrowse();
         setText("");
         composer.clearValue();
         const hostName = liveStore.get().devices[agent.deviceId]?.name;
@@ -4926,12 +4963,16 @@ export const AgentDetailPanel = memo(function AgentDetailPanel({
           toast("Agent 正在运行当前轮，请等待完成或先停止后再回退", true);
           return;
         }
+        recordComposerHistory(agent.key, cmd.name);
+        resetPromptHistoryBrowse();
         setText("");
         composer.clearValue();
         handleRewindToMessage();
         return;
       }
       if (allowAutoSend && !hasStaged && action?.actionKind === "local_ui") {
+        recordComposerHistory(agent.key, cmd.name);
+        resetPromptHistoryBrowse();
         setText("");
         composer.clearValue();
         if (action.command === "/usage" || action.command === "/usage-limits") {
@@ -4963,7 +5004,7 @@ export const AgentDetailPanel = memo(function AgentDetailPanel({
       composer.applyValue(next, next.length, true);
       setText(next);
     },
-    [agent.cwd, agent.deviceId, agent.harness, agent.key, composer, effectiveThinkingLevels.length, handleRewindToMessage, isTurnBusy, openUsageView, setText, toast],
+    [agent.cwd, agent.deviceId, agent.harness, agent.key, composer, effectiveThinkingLevels.length, handleRewindToMessage, isTurnBusy, openUsageView, resetPromptHistoryBrowse, setText, toast],
   );
 
   useEffect(() => {
@@ -5171,6 +5212,117 @@ export const AgentDetailPanel = memo(function AgentDetailPanel({
     };
     window.addEventListener("keydown", onChatCtrlC);
     return () => window.removeEventListener("keydown", onChatCtrlC);
+  }, [visible, activeMode, composer]);
+
+  const interruptTurnRef = useRef(interruptTurn);
+  interruptTurnRef.current = interruptTurn;
+  const chatEscapeStateRef = useRef({
+    activeMode,
+    focused: !embedded || focused,
+    hostOnline,
+    isShell: Boolean(agent.isShell),
+    exitedToShell,
+    sessionEnded,
+    viewingSubagent: Boolean(activeSub),
+    agentKey: agent.key,
+    agentStatus: agent.status,
+    slashOpen,
+    usageOpen,
+    modelMenuOpen: modelMenuMode !== null,
+    findOpen,
+    portalOpen: portalOrigin !== null,
+    rewindOpen,
+    killConfirmOpen,
+  });
+  chatEscapeStateRef.current = {
+    activeMode,
+    focused: !embedded || focused,
+    hostOnline,
+    isShell: Boolean(agent.isShell),
+    exitedToShell,
+    sessionEnded,
+    viewingSubagent: Boolean(activeSub),
+    agentKey: agent.key,
+    agentStatus: agent.status,
+    slashOpen,
+    usageOpen,
+    modelMenuOpen: modelMenuMode !== null,
+    findOpen,
+    portalOpen: portalOrigin !== null,
+    rewindOpen,
+    killConfirmOpen,
+  };
+
+  useEffect(() => {
+    if (!visible || activeMode !== "chat") return;
+    const onChatEscape = (e: KeyboardEvent) => {
+      if (e.key !== "Escape") return;
+      const st = chatEscapeStateRef.current;
+      const shellState = shellStore.get();
+      const shellOverlayOpen = Boolean(
+        shellState.settings ||
+          shellState.palette ||
+          shellState.browserHubOpen ||
+          shellState.recoveryOpen ||
+          shellState.peek ||
+          shellState.workbenchMode === "assistant",
+      );
+      const overlayOpenCount = overlayStore.get().open;
+      const domCtx = resolveChatCtrlCDomContext({
+        target: e.target,
+        chatPaneEl: chatPaneRef.current,
+        composerEl: composer.textareaRef.current,
+        doc: document,
+        shellOverlayOpen: shellOverlayOpen || overlayOpenCount > 0,
+        localModalOpen: st.portalOpen || st.rewindOpen || st.killConfirmOpen,
+      });
+      const targetEl = e.target instanceof HTMLElement ? e.target : null;
+      const escapeLocal = Boolean(targetEl?.closest?.('[data-escape-local="true"]'));
+      const imeGuarded = composer.isImeGuarded(e);
+      if (
+        !shouldInterruptChatOnEscape({
+          key: e.key,
+          metaKey: e.metaKey,
+          ctrlKey: e.ctrlKey,
+          altKey: e.altKey,
+          shiftKey: e.shiftKey,
+          repeat: e.repeat,
+          defaultPrevented: e.defaultPrevented,
+          isComposing: e.isComposing,
+          keyCode: e.keyCode,
+          imeGuarded,
+          visible: visibleRef.current,
+          activeMode: st.activeMode,
+          focused: st.focused,
+          hostOnline: st.hostOnline,
+          isShell: st.isShell,
+          exitedToShell: st.exitedToShell,
+          sessionEnded: st.sessionEnded,
+          viewingSubagent: st.viewingSubagent,
+          agentStatus: st.agentStatus,
+          slashOpen: st.slashOpen,
+          usageOpen: st.usageOpen,
+          modelMenuOpen: st.modelMenuOpen,
+          findOpen: st.findOpen,
+          portalOpen: st.portalOpen,
+          rewindOpen: st.rewindOpen,
+          killConfirmOpen: st.killConfirmOpen,
+          shellOverlayOpen,
+          overlayOpenCount,
+          hasBlockingDomOverlay: domCtx.hasBlockingOverlay || escapeLocal,
+          targetIsOtherEditable: domCtx.targetIsOtherEditable,
+          targetInPaneOrBody:
+            domCtx.targetIsComposer || domCtx.targetInsideChatPane || domCtx.targetIsDocumentBody,
+        })
+      ) {
+        return;
+      }
+      e.preventDefault();
+      logAction("ui", "ui.chat.escape_interrupt", { agent: st.agentKey });
+      interruptTurnRef.current();
+    };
+    window.addEventListener("keydown", onChatEscape);
+    return () => window.removeEventListener("keydown", onChatEscape);
   }, [visible, activeMode, composer]);
 
   const handleTimelineOpenSub = useCallback(
@@ -6802,6 +6954,55 @@ export const AgentDetailPanel = memo(function AgentDetailPanel({
                   e.preventDefault();
                   closeUsageView();
                   return;
+                }
+                if (
+                  (e.key === "ArrowUp" || e.key === "ArrowDown") &&
+                  !e.shiftKey &&
+                  !e.altKey &&
+                  !e.metaKey &&
+                  !e.ctrlKey &&
+                  !slashOpen &&
+                  !usageOpen &&
+                  !modelMenuMode
+                ) {
+                  const direction: ComposerHistoryDirection = e.key === "ArrowUp" ? "up" : "down";
+                  const el = e.currentTarget;
+                  const isBrowsing = promptHistoryStateRef.current.cursor >= 0;
+                  if (
+                    canCycleHistoryAtCaret(
+                      el.value,
+                      el.selectionStart ?? 0,
+                      el.selectionEnd ?? 0,
+                      direction,
+                      isBrowsing,
+                    )
+                  ) {
+                    const history = buildMergedPromptHistory(agent.key, foldedRows, outgoing, queued);
+                    const currentFullText = readComposerFullText();
+                    const stepped = stepComposerHistory(
+                      promptHistoryStateRef.current,
+                      direction,
+                      history,
+                      currentFullText,
+                    );
+                    if (stepped.handled) {
+                      e.preventDefault();
+                      promptHistoryStateRef.current = stepped.nextState;
+                      const nextFullText = stepped.nextText;
+                      const nextParsedChip =
+                        !agent.isShell && !activeSub
+                          ? parseLeadingSlashToken(nextFullText, allSlashCommands)
+                          : null;
+                      const nextTextareaVal = nextParsedChip ? nextParsedChip.rest : nextFullText;
+                      const caretPos = computeHistoryCaretPosition(nextTextareaVal, direction);
+                      setChipDismissedPrefix(null);
+                      setSlashDismissedFor(nextFullText.startsWith("/") ? nextFullText : null);
+                      prevComposerInputRef.current = nextTextareaVal;
+                      composer.applyValue(nextTextareaVal, caretPos, true);
+                      setText(nextFullText);
+                      return;
+                    }
+                  }
                 }
                 if (
                   leadingSlash &&

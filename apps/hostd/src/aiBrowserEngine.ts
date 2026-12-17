@@ -30,6 +30,15 @@ import {
   type CdpPageEvent,
   type PopupTargetInfo,
 } from "./portal/cdpBrowser.ts";
+import {
+  buildVisualEvidence,
+  compareVisualEvidence,
+  decodePngToRgba,
+  detectContrastLandmarks,
+  NORMALIZED_COORD_MAX,
+  renderLandmarkTagsOnRgba,
+  type VisualEvidence,
+} from "./visualGrounding.ts";
 
 /** Structured error thrown by versioned `scriptApi: "v2"` page actions so scripts fail fast instead of acting on the wrong page. */
 export class BrowserActionError extends Error {
@@ -64,6 +73,15 @@ const WORK_PROFILE_ID_RE = /^[a-z0-9][a-z0-9._-]{0,47}$/;
 const MAX_TIMELINE_ENTRIES = 200;
 const MAX_TIMELINE_NETWORK_SAMPLE = 8;
 const AUTH_HANDOFF_REASON_RE = /(?:login|log[\s-]*in|sign[\s-]*in|mfa|2fa|otp|captcha|auth|sso|登录|认证|验证|扫码|二次验证)/i;
+/** Declarative batch step count bounds (1..16 actions in a single RPC). */
+const BATCH_MIN_ACTIONS = 1;
+const BATCH_MAX_ACTIONS = 16;
+/** Bounded per-page RGB555 evidence ring used by `visual_diff` baseline digest lookup. */
+const MAX_STORED_VISUAL_EVIDENCE_PER_PAGE = 8;
+/** Snapshot budget below which interactive `@eN` refs get a guaranteed 55% floor before readable prose. */
+const TIGHT_SNAPSHOT_BUDGET_CHARS = 6_000;
+const TIGHT_INTERACTIVE_BUDGET_RATIO = 0.55;
+const ROOMY_INTERACTIVE_BUDGET_RATIO = 0.45;
 
 /** Validates and normalizes a dedicated host-managed persistent work profile ID. */
 export function sanitizeWorkProfileId(raw: string | undefined | null): string | null {
@@ -156,6 +174,8 @@ interface ManagedPage {
   lastSnapshotOptions?: string;
   snapshotSeq: number;
   documentGeneration: number;
+  lastVisualEvidence?: VisualEvidence;
+  visualEvidenceByDigest?: Map<string, VisualEvidence>;
   unsubNet?: () => void;
 }
 
@@ -165,6 +185,8 @@ interface ManagedSpace {
   name: string;
   kind: "ai" | "user";
   ownership: BrowserSpaceOwnership;
+  /** True when the space entered `agentHandoff` and remained in a handoff-originated user interaction flow. */
+  handoffOriginated?: boolean;
   statusText?: string;
   handoffReason?: string;
   activePage: string;
@@ -292,6 +314,8 @@ const STRICT_READ_ONLY_OPS = new Set<RpcMethods["browser.act"]["params"]["op"]>(
   "net_body",
   "net_wait",
   "screenshot",
+  "visual_tags",
+  "visual_diff",
   "verify",
   "popout",
 ]);
@@ -343,7 +367,7 @@ function makeEngineError(code: string, message: string): Error & { code: string 
 /** In-page helper source (selectors, snapshot, select). Exported for tests. */
 export function buildPageHelperBootstrap(): string {
   return `(function(){
-    if (window.__hpCdpHelper && window.__hpCdpHelper.__v === 6 && window.__hpCdpHelper.__rev === 9 && window.__hpCdpHelper.readable) return window.__hpCdpHelper;
+    if (window.__hpCdpHelper && window.__hpCdpHelper.__v === 6 && window.__hpCdpHelper.__rev === 10 && window.__hpCdpHelper.readable) return window.__hpCdpHelper;
     var st = { refs: new Map(), next: 1 };
 
     function getTopRect(el) {
@@ -882,33 +906,29 @@ export function buildPageHelperBootstrap(): string {
       var semanticSel = '[role="dialog"],dialog,main,article,p,img[alt]';
       var nodes = collectAllElements(rootEl, interactiveSel);
       var headerLimit = Math.max(1, Math.floor(maxChars / 6));
-      var lines = [('Title: ' + (document.title || '(untitled)')).slice(0, headerLimit), ('URL: ' + location.href).slice(0, headerLimit)];
+      var headerLines = [('Title: ' + (document.title || '(untitled)')).slice(0, headerLimit), ('URL: ' + location.href).slice(0, headerLimit)];
       var gate = detectAuthGate();
-      if (gate) lines.push('Notice: [HANDOFF_RECOMMENDED] ' + gate);
-      var used = lines.join('\\n').length;
-      // Reserve at least a third of the remaining budget for complete actionable references.
+      if (gate) headerLines.push('Notice: [HANDOFF_RECOMMENDED] ' + gate);
+      var headerUsed = headerLines.join('\\n').length;
       var heading = '[Readable Content]';
-      var room = Math.floor((maxChars - used) * 2 / 3) - heading.length - 2;
-      var blocks = opts.extractText !== false && room > 2 ? readableBlocks(rootEl, scope, room) : [];
-      if (blocks.length) {
-        lines.push(heading, ...blocks, '');
-        used = lines.join('\\n').length;
-        semanticSel = '[role="dialog"],dialog,img[alt]';
-      }
       var belowFold = 0;
       var omittedCount = 0;
       var maxItems = scope === 'full_page' ? 400 : 220;
       var seen = new Set();
       var lastContainer = '';
-      var emitNode = function(el, isSemantic) {
+      var interactiveLines = [];
+      var interactiveUsed = 0;
+      var deferredInteractive = [];
+      var emitNode = function(el, isSemantic, budgetCap, deferOverflow) {
         if (!el || seen.has(el)) return;
-        seen.add(el);
-        if (!isVisible(el)) return;
+        if (!isVisible(el)) { seen.add(el); return; }
         if (scope === 'viewport' && !inViewport(el)) {
+          seen.add(el);
           belowFold++;
           return;
         }
         if (st.next > maxItems) {
+          seen.add(el);
           omittedCount++;
           return;
         }
@@ -920,11 +940,12 @@ export function buildPageHelperBootstrap(): string {
               : elemLabel(el, tag === 'p' ? 160 : 120))
           : elemLabel(el);
         if (isSemantic) {
-          if (!lbl && role !== 'dialog' && tag !== 'dialog') return;
+          if (!lbl && role !== 'dialog' && tag !== 'dialog') { seen.add(el); return; }
         } else if (!lbl && tag !== 'input' && tag !== 'textarea' && tag !== 'select' && tag !== 'canvas') {
           if (tag === 'button' || role === 'button' || role === 'menuitem' || role === 'tab') {
             lbl = '未命名按钮';
           } else {
+            seen.add(el);
             return;
           }
         }
@@ -947,24 +968,73 @@ export function buildPageHelperBootstrap(): string {
         }
         var line = key + ' [' + role + '] ' + JSON.stringify(lbl) + extra + ' [' + Math.round(r.left + r.width / 2) + ',' + Math.round(r.top + r.height / 2) + ']';
         var includeHeader = containerHdr && containerHdr !== lastContainer;
-        var cost = line.length + 1 + (includeHeader ? containerHdr.length + 1 : 0);
-        if (used + cost > maxChars) { omittedCount++; return; }
-        used += cost;
-        if (includeHeader) lines.push(containerHdr);
+        var leadingSep = interactiveLines.length > 0 ? 1 : 0;
+        var cost = leadingSep + line.length + (includeHeader ? containerHdr.length + 1 : 0);
+        if (interactiveUsed + cost > budgetCap) {
+          if (deferOverflow) {
+            deferredInteractive.push(el);
+          } else {
+            seen.add(el);
+            omittedCount++;
+          }
+          return;
+        }
+        seen.add(el);
+        interactiveUsed += cost;
+        if (includeHeader) interactiveLines.push(containerHdr);
         lastContainer = containerHdr;
         st.refs.set(key, el);
         st.next++;
-        lines.push(line);
+        interactiveLines.push(line);
       };
-      for (var i = 0; i < nodes.length; i++) {
-        emitNode(nodes[i], false);
+      var blocks = [];
+      var availAfterHeader = Math.max(0, maxChars - headerUsed - 1);
+      if (opts.extractText === false) {
+        for (var i = 0; i < nodes.length; i++) {
+          emitNode(nodes[i], false, availAfterHeader, false);
+        }
+        var legacySemNodes = collectAllElements(rootEl, semanticSel);
+        for (var j = 0; j < legacySemNodes.length; j++) {
+          emitNode(legacySemNodes[j], true, availAfterHeader, false);
+        }
+      } else {
+        // Reserve at least 55% of tight budgets (<= 6000 chars) for interactive @eN elements BEFORE [Readable Content]
+        // so clickable targets are never silently starved or truncated by long article prose.
+        var interactiveFloor = maxChars <= ${TIGHT_SNAPSHOT_BUDGET_CHARS}
+          ? Math.min(availAfterHeader, Math.floor(maxChars * ${TIGHT_INTERACTIVE_BUDGET_RATIO}))
+          : Math.min(availAfterHeader, Math.floor(availAfterHeader * ${ROOMY_INTERACTIVE_BUDGET_RATIO}));
+        for (var i1 = 0; i1 < nodes.length; i1++) {
+          emitNode(nodes[i1], false, interactiveFloor, true);
+        }
+        var afterPass1Used = headerUsed + (interactiveLines.length ? 1 + interactiveUsed : 0);
+        var readableRoom = Math.max(0, maxChars - afterPass1Used - 1 - heading.length - 2);
+        blocks = readableRoom > 2 ? readableBlocks(rootEl, scope, readableRoom) : [];
+        if (blocks.length) {
+          semanticSel = '[role="dialog"],dialog,img[alt]';
+        }
+        var readableUsed = blocks.length ? (1 + heading.length + 1 + blocks.join('\\n').length + 1) : 0;
+        var expandedInteractiveCap = Math.max(interactiveUsed, maxChars - headerUsed - 1 - readableUsed);
+        for (var i2 = 0; i2 < deferredInteractive.length; i2++) {
+          emitNode(deferredInteractive[i2], false, expandedInteractiveCap, false);
+        }
+        var semNodes = collectAllElements(rootEl, semanticSel);
+        for (var j2 = 0; j2 < semNodes.length; j2++) {
+          emitNode(semNodes[j2], true, expandedInteractiveCap, false);
+        }
       }
-      var semNodes = collectAllElements(rootEl, semanticSel);
-      for (var j = 0; j < semNodes.length; j++) {
-        emitNode(semNodes[j], true);
+      var lines = headerLines.concat(interactiveLines);
+      if (blocks.length) {
+        lines.push(heading, ...blocks);
       }
+      var used = lines.join('\\n').length;
+      var noticeSepAdded = false;
       function notice(line) {
-        if (used + line.length + 1 <= maxChars) { lines.push(line); used += line.length + 1; }
+        var extraSep = blocks.length && !noticeSepAdded ? 1 : 0;
+        if (used + extraSep + line.length + 1 <= maxChars) {
+          if (extraSep) { lines.push(''); used += 1; noticeSepAdded = true; }
+          lines.push(line);
+          used += line.length + 1;
+        }
       }
       if (omittedCount > 0) notice('[omitted: ' + omittedCount + ' additional nodes — narrow with scope="subtree" + root or describe("@eN")]');
       if (belowFold > 0) notice('[more content below the viewport: ' + belowFold + ' nodes — scroll or use scope="full_page"]');
@@ -1294,7 +1364,7 @@ export function buildPageHelperBootstrap(): string {
 
     window.__hpCdpHelper = {
       __v: 6,
-      __rev: 9,
+      __rev: 10,
       beginScroll: beginScroll,
       finishScroll: finishScroll,
       readable: true,
@@ -1999,6 +2069,7 @@ export class AiBrowserEngine {
       if (typeof liveGate === "string" && liveGate.trim()) {
         const reason = liveGate.trim();
         sp.ownership = "agentHandoff";
+        sp.handoffOriginated = true;
         sp.handoffReason = reason;
         sp.authState = "needs_human";
         this.setSpaceAuthBlackout(sp, true);
@@ -2025,6 +2096,7 @@ export class AiBrowserEngine {
     }
     const prevOwnership = sp.ownership;
     sp.ownership = "agentWorking";
+    sp.handoffOriginated = false;
     sp.handoffReason = undefined;
     if (sp.authBlackout) {
       this.setSpaceAuthBlackout(sp, false);
@@ -2483,6 +2555,9 @@ export class AiBrowserEngine {
     if (sp && isActiveHumanEdit && sp.ownership !== "user") {
       const prevOwnership = sp.ownership;
       sp.ownership = "user";
+      // Preserve handoffOriginated when the user steps in to resolve an active agentHandoff;
+      // clear it when the user actively takes over from agentWorking.
+      sp.handoffOriginated = prevOwnership === "agentHandoff";
       sp.statusText = "你已接管";
       sp.handoffReason = undefined;
       sp.cursor = undefined;
@@ -2806,8 +2881,256 @@ export class AiBrowserEngine {
     };
   }
 
+  private storePageVisualEvidence(pg: ManagedPage, ev: VisualEvidence): void {
+    pg.lastVisualEvidence = ev;
+    if (!pg.visualEvidenceByDigest) {
+      pg.visualEvidenceByDigest = new Map();
+    }
+    pg.visualEvidenceByDigest.set(ev.digest, ev);
+    while (pg.visualEvidenceByDigest.size > MAX_STORED_VISUAL_EVIDENCE_PER_PAGE) {
+      const oldestKey = pg.visualEvidenceByDigest.keys().next().value;
+      if (oldestKey === undefined) break;
+      pg.visualEvidenceByDigest.delete(oldestKey);
+    }
+  }
+
+  private async captureSnapshotForPage(
+    sp: ManagedSpace,
+    curPg: ManagedPage,
+    curSess: CdpSession,
+    params: Pick<BrowserActParams, "scope" | "root" | "detail" | "diff" | "maxChars" | "extractText">,
+  ): Promise<RpcResult<"browser.act">> {
+    const maxChars = Math.max(1, Math.min(MAX_SNAPSHOT_CHARS, Math.floor(Number(params.maxChars)) || DEFAULT_SNAPSHOT_CHARS));
+    const snapOpts = JSON.stringify({
+      scope: params.scope || "viewport",
+      root: params.root,
+      detail: params.detail || "compact",
+      maxChars,
+      extractText: params.extractText !== false,
+    });
+    const seq = ++curPg.snapshotSeq;
+    const generation = curPg.documentGeneration;
+    curPg.snapshotId = undefined;
+    const res = await curSess.evalJson<SnapshotEvalResult>(`(${buildPageHelperBootstrap()}).snapshot(${snapOpts})`);
+    if (
+      curPg.snapshotSeq !== seq ||
+      curPg.documentGeneration !== generation ||
+      this.spaces.get(sp.id) !== sp ||
+      sp.pool.get(curPg.portalKey) !== curSess
+    ) {
+      throw makeEngineError("STALE_REF", "快照已被新页面或更新的观察取代，请重新读取页面");
+    }
+    const observedUrl = res.url || curSess.url;
+    this.observePageUrl(curPg, observedUrl, res.title || curSess.title);
+    const sid = `s${seq}:g${curPg.documentGeneration}`;
+    const diffText =
+      params.diff && curPg.lastSnapshotOptions === snapOpts
+        ? diffSnapshotLines(curPg.lastSnapshotLines, res.lines)
+        : res.text;
+    curPg.snapshotId = sid;
+    curPg.lastSnapshotLines = res.lines;
+    curPg.lastSnapshotOptions = snapOpts;
+    sp.updatedAt = Date.now();
+    this.emitSpaceChanged(sp);
+    return {
+      ok: true,
+      spaceId: sp.id,
+      page: curPg.label,
+      targetId: curPg.targetId,
+      portalId: sp.portalId,
+      url: curPg.url,
+      title: curPg.title,
+      ownership: sp.ownership,
+      revision: sp.revision,
+      documentGeneration: curPg.documentGeneration,
+      snapshotId: sid,
+      snapshot: diffText.length <= maxChars ? diffText : res.text,
+      ...(typeof res.omittedCount === "number" ? { omittedCount: res.omittedCount } : {}),
+      ...(curSess.getDialog() ? { dialog: curSess.getDialog()! } : {}),
+    };
+  }
+
+  private async attachOptionalSnapshot(
+    base: RpcResult<"browser.act">,
+    sp: ManagedSpace,
+    curPg: ManagedPage | undefined,
+    curSess: CdpSession | undefined,
+    params: BrowserActParams,
+  ): Promise<RpcResult<"browser.act">> {
+    if (params.snapshotAfter !== true || !curPg || !curSess) return base;
+    if (base.dialog || base.popups?.length || base.ownership === "agentHandoff") return base;
+    try {
+      const snap = await this.captureSnapshotForPage(sp, curPg, curSess, params);
+      return {
+        ...base,
+        url: snap.url ?? base.url,
+        title: snap.title ?? base.title,
+        revision: snap.revision ?? base.revision,
+        documentGeneration: snap.documentGeneration ?? base.documentGeneration,
+        snapshotId: snap.snapshotId,
+        snapshot: snap.snapshot,
+        ...(snap.omittedCount !== undefined ? { omittedCount: snap.omittedCount } : {}),
+      };
+    } catch {
+      return base;
+    }
+  }
+
+  private async captureSessionPngBase64(curSess: CdpSession): Promise<string> {
+    return typeof curSess.captureScreenshot === "function"
+      ? await curSess.captureScreenshot({ format: "png" })
+      : await curSess.capturePng();
+  }
+
   async act(params: BrowserActParams): Promise<RpcResult<"browser.act">> {
     const op = params.op;
+
+    if (op === "batch") {
+      const rawActions = Array.isArray(params.actions) ? params.actions : [];
+      if (rawActions.length < BATCH_MIN_ACTIONS || rawActions.length > BATCH_MAX_ACTIONS) {
+        throw makeEngineError(
+          "bad_request",
+          `batch 需要提供 ${BATCH_MIN_ACTIONS}..${BATCH_MAX_ACTIONS} 个子动作（收到 ${rawActions.length} 个）`,
+        );
+      }
+      const stopOnError = params.stopOnError !== false;
+      const reqAgentKey = params.agentKey?.trim() || undefined;
+      const isUserActor = params.actor === "user";
+      let currentSpaceId = params.spaceId?.trim() || undefined;
+      let currentPage = params.page?.trim() || undefined;
+
+      if (currentSpaceId && this.spaces.has(currentSpaceId)) {
+        const preSp = this.spaces.get(currentSpaceId)!;
+        const preLabel = currentPage || preSp.activePage || "p1";
+        const revErr = this.checkExpectedRevision(preSp, preLabel, params.expectedRevision);
+        if (revErr) return revErr;
+        const leaseErr = this.checkLeaseConflict(preSp, preLabel, params.actor, reqAgentKey);
+        if (leaseErr) return leaseErr;
+        if (!isUserActor && preSp.ownership !== "agentWorking" && params.ownerDelegatedResume === true) {
+          const delegated = await this.tryOwnerDelegatedResume(preSp, preLabel, reqAgentKey);
+          if (!delegated.resumed) return delegated.err;
+        }
+        const freezeErr = this.checkTakeoverFreeze(preSp, preLabel, params.actor);
+        if (freezeErr) return freezeErr;
+      }
+
+      const batchResults: NonNullable<RpcResult<"browser.act">["batchResults"]> = [];
+      let lastResult: RpcResult<"browser.act"> | null = null;
+
+      for (let i = 0; i < rawActions.length; i += 1) {
+        const rawStep = rawActions[i];
+        const step = rawStep && typeof rawStep === "object" && !Array.isArray(rawStep) ? rawStep : {};
+        const subOp = typeof step.op === "string" ? step.op.trim() : "";
+        if (!subOp || subOp === "batch" || subOp === "import_cookies") {
+          const badNote = !subOp
+            ? `第 ${i + 1} 步缺少 op`
+            : `batch 不允许嵌套执行 ${subOp}`;
+          batchResults.push({ index: i, op: subOp || "invalid", ok: false, code: "bad_request", note: badNote });
+          if (stopOnError) break;
+          continue;
+        }
+        const subParams: BrowserActParams = {
+          ...(step as Partial<BrowserActParams>),
+          op: subOp as BrowserActParams["op"],
+          ...(typeof step.spaceId === "string" && step.spaceId.trim()
+            ? { spaceId: step.spaceId.trim() }
+            : currentSpaceId
+              ? { spaceId: currentSpaceId }
+              : {}),
+          ...(typeof step.page === "string" && step.page.trim()
+            ? { page: step.page.trim() }
+            : currentPage
+              ? { page: currentPage }
+              : {}),
+          actor: params.actor,
+          ...(reqAgentKey ? { agentKey: reqAgentKey } : {}),
+          ...(params.ownerDelegatedResume === true ? { ownerDelegatedResume: true } : {}),
+          snapshotAfter: step.snapshotAfter === true,
+        };
+        let stepRes: RpcResult<"browser.act">;
+        try {
+          stepRes = await this.act(subParams);
+        } catch (err) {
+          const errCode = typeof (err as { code?: unknown })?.code === "string" ? (err as { code: string }).code : "ACTION_FAILED";
+          const errMsg = err instanceof Error ? err.message : String(err);
+          stepRes = {
+            ok: false,
+            code: errCode,
+            spaceId: currentSpaceId ?? "none",
+            page: currentPage ?? "p1",
+            ownership: lastResult?.ownership ?? "agentWorking",
+            note: errMsg,
+          };
+        }
+        lastResult = stepRes;
+        if (stepRes.spaceId && stepRes.spaceId !== "none") currentSpaceId = stepRes.spaceId;
+        if (stepRes.page) currentPage = stepRes.page;
+        batchResults.push({
+          index: i,
+          op: subOp,
+          ok: stepRes.ok,
+          ...(stepRes.code ? { code: stepRes.code } : {}),
+          ...(stepRes.note ? { note: stepRes.note } : {}),
+          ...(stepRes.url ? { url: stepRes.url } : {}),
+        });
+        if (stepRes.ownership === "agentHandoff") {
+          break;
+        }
+        if (!stepRes.ok && stopOnError) {
+          break;
+        }
+      }
+
+      const firstFailed = batchResults.find((b) => !b.ok);
+      const allOk = batchResults.length > 0 && !firstFailed && lastResult?.ownership !== "agentHandoff";
+      let snapRes: RpcResult<"browser.act"> | null = null;
+      if (params.snapshotAfter === true && currentSpaceId && this.spaces.has(currentSpaceId) && lastResult?.ownership !== "agentHandoff") {
+        try {
+          snapRes = await this.act({
+            op: "snapshot",
+            spaceId: currentSpaceId,
+            page: currentPage,
+            actor: params.actor,
+            ...(reqAgentKey ? { agentKey: reqAgentKey } : {}),
+            scope: params.scope,
+            root: params.root,
+            detail: params.detail,
+            diff: params.diff,
+            maxChars: params.maxChars,
+            extractText: params.extractText,
+          });
+        } catch {
+          // Actions already executed; never fail the batch receipt if the final snapshot errors.
+        }
+      }
+
+      return {
+        ok: allOk,
+        spaceId: snapRes?.spaceId ?? currentSpaceId ?? "none",
+        page: snapRes?.page ?? currentPage ?? "p1",
+        ...(lastResult?.portalId ? { portalId: lastResult.portalId } : {}),
+        ...(snapRes?.url ?? lastResult?.url ? { url: snapRes?.url ?? lastResult?.url } : {}),
+        ...(snapRes?.title ?? lastResult?.title ? { title: snapRes?.title ?? lastResult?.title } : {}),
+        ownership: lastResult?.ownership ?? "agentWorking",
+        ...(snapRes?.revision ?? lastResult?.revision !== undefined ? { revision: snapRes?.revision ?? lastResult?.revision } : {}),
+        ...(snapRes?.documentGeneration ?? lastResult?.documentGeneration !== undefined
+          ? { documentGeneration: snapRes?.documentGeneration ?? lastResult?.documentGeneration }
+          : {}),
+        ...(lastResult?.handoffReason ? { handoffReason: lastResult.handoffReason } : {}),
+        ...(allOk ? {} : { code: firstFailed?.code ?? lastResult?.code ?? "BATCH_STEP_FAILED" }),
+        ...(snapRes?.snapshot
+          ? {
+              snapshot: snapRes.snapshot,
+              snapshotId: snapRes.snapshotId,
+              ...(snapRes.omittedCount !== undefined ? { omittedCount: snapRes.omittedCount } : {}),
+            }
+          : {}),
+        batchResults,
+        note: allOk
+          ? `批量执行完成（${batchResults.length}/${rawActions.length} 步成功）`
+          : `批量执行在第 ${(firstFailed?.index ?? Math.max(0, batchResults.length - 1)) + 1} 步（${firstFailed?.op ?? "unknown"}）中止：${firstFailed?.note ?? lastResult?.note ?? firstFailed?.code ?? "失败"}`,
+      };
+    }
 
     if (op === "doctor") {
       const info = await this.pool.resolveBinaryInfo();
@@ -2829,6 +3152,9 @@ export class AiBrowserEngine {
             "network_capture",
             "response_body",
             "multi_step_script",
+            "batch",
+            "visual_tags",
+            "visual_diff",
             "popup_adoption",
             "shadow_dom",
             "snapshot_diff",
@@ -3109,21 +3435,27 @@ export class AiBrowserEngine {
           this.activeSpaceId = spaceRef.id;
           this.captureThumbnailAsync(spaceRef, sess);
           this.emitSpaceChanged(spaceRef);
-          return {
-            ok: true,
-            spaceId: spaceRef.id,
-            page: pg.label,
-            targetId: pg.targetId,
-            portalId: spaceRef.portalId,
-            url: pg.url,
-            title: pg.title,
-            ownership: spaceRef.ownership,
-            revision: spaceRef.revision,
-            documentGeneration: pg.documentGeneration,
-            profileId: spaceRef.profileId,
-            profileLabel: spaceRef.profileLabel,
-            authState: spaceRef.authState,
-          };
+          return this.attachOptionalSnapshot(
+            {
+              ok: true,
+              spaceId: spaceRef.id,
+              page: pg.label,
+              targetId: pg.targetId,
+              portalId: spaceRef.portalId,
+              url: pg.url,
+              title: pg.title,
+              ownership: spaceRef.ownership,
+              revision: spaceRef.revision,
+              documentGeneration: pg.documentGeneration,
+              profileId: spaceRef.profileId,
+              profileLabel: spaceRef.profileLabel,
+              authState: spaceRef.authState,
+            },
+            spaceRef,
+            pg,
+            sess,
+            params,
+          );
         });
       } catch (err) {
         if (isNewSpace && spaceRef.pages.length === 0) {
@@ -3182,6 +3514,7 @@ export class AiBrowserEngine {
           this.teardownSpace(sp, "agent_finish");
         } else {
           sp.ownership = "user";
+          sp.handoffOriginated = false;
           sp.ownerAgentId = undefined;
           sp.statusText = undefined;
           sp.handoffReason = undefined;
@@ -3216,6 +3549,7 @@ export class AiBrowserEngine {
       const reason = params.reason || "需要用户手动完成当前操作";
       const isPrivateAuthHandoff = Boolean(params.privateAuth || AUTH_HANDOFF_REASON_RE.test(reason));
       sp.ownership = "agentHandoff";
+      sp.handoffOriginated = true;
       sp.handoffReason = reason;
       sp.statusText = isPrivateAuthHandoff ? "等待你完成私密登录/认证" : "等待你的操作";
       if (isPrivateAuthHandoff) {
@@ -3270,6 +3604,7 @@ export class AiBrowserEngine {
       this.bindSpaceOwner(sp, reqAgentKey);
       const prev = sp.ownership;
       sp.ownership = "user";
+      sp.handoffOriginated = prev === "agentHandoff";
       sp.handoffReason = undefined;
       sp.statusText = "已由你接管";
       sp.cursor = undefined;
@@ -3289,16 +3624,27 @@ export class AiBrowserEngine {
         if (params.ownerDelegatedResume === true) {
           const delegated = await this.tryOwnerDelegatedResume(sp, label, reqAgentKey);
           if (!delegated.resumed) return delegated.err;
-          return {
-            ok: true,
-            spaceId: sp.id,
-            page: label,
-            portalId: sp.portalId,
-            ownership: "agentWorking",
-            authState: sp.authState,
-            revision: sp.revision,
-            note: "已按主人指令恢复 AI 操作权",
-          };
+          const curPg = sp.pages.find((p) => p.label === label) ?? sp.pages.find((p) => p.label === sp.activePage) ?? sp.pages[0];
+          const curSess = curPg ? sp.pool.get(curPg.portalKey) : undefined;
+          return this.attachOptionalSnapshot(
+            {
+              ok: true,
+              spaceId: sp.id,
+              page: curPg?.label ?? label,
+              portalId: sp.portalId,
+              ...(curPg?.url ? { url: curPg.url } : {}),
+              ...(curPg?.title ? { title: curPg.title } : {}),
+              ownership: "agentWorking",
+              authState: sp.authState,
+              revision: sp.revision,
+              ...(curPg ? { documentGeneration: curPg.documentGeneration } : {}),
+              note: "已按主人指令恢复 AI 操作权",
+            },
+            sp,
+            curPg,
+            curSess,
+            params,
+          );
         }
         return {
           ok: false,
@@ -3314,6 +3660,7 @@ export class AiBrowserEngine {
       }
       const prevOwnership = sp.ownership;
       sp.ownership = "agentWorking";
+      sp.handoffOriginated = false;
       sp.handoffReason = undefined;
       if (sp.authBlackout) {
         this.setSpaceAuthBlackout(sp, false);
@@ -3338,16 +3685,27 @@ export class AiBrowserEngine {
       });
       this.emitOwnershipTransitionLog("resume", sp, prevOwnership, "agentWorking", { actor: isUserActor ? "user" : "agent" });
       this.emitSpaceChanged(sp);
-      return {
-        ok: true,
-        spaceId: sp.id,
-        page: label,
-        portalId: sp.portalId,
-        ownership: "agentWorking",
-        authState: sp.authState,
-        revision: sp.revision,
-        note: "AI 已恢复操作权",
-      };
+      const resumedPg = sp.pages.find((p) => p.label === label) ?? sp.pages.find((p) => p.label === sp.activePage) ?? sp.pages[0];
+      const resumedSess = resumedPg ? sp.pool.get(resumedPg.portalKey) : undefined;
+      return this.attachOptionalSnapshot(
+        {
+          ok: true,
+          spaceId: sp.id,
+          page: resumedPg?.label ?? label,
+          portalId: sp.portalId,
+          ...(resumedPg?.url ? { url: resumedPg.url } : {}),
+          ...(resumedPg?.title ? { title: resumedPg.title } : {}),
+          ownership: "agentWorking",
+          authState: sp.authState,
+          revision: sp.revision,
+          ...(resumedPg ? { documentGeneration: resumedPg.documentGeneration } : {}),
+          note: "AI 已恢复操作权",
+        },
+        sp,
+        resumedPg,
+        resumedSess,
+        params,
+      );
     }
 
     if (op === "tabs") {
@@ -3504,19 +3862,25 @@ export class AiBrowserEngine {
             if (sess && typeof sess.captureOnce === "function") {
               void sess.captureOnce(true).catch(() => {});
             }
-            return {
-              ok: true,
-              spaceId: sp.id,
-              page: hit.label,
-              targetId: hit.targetId,
-              portalId: sp.portalId,
-              url: sess?.url ?? hit.url,
-              title: sess?.title ?? hit.title,
-              ownership: sp.ownership,
-              revision: sp.revision,
-              documentGeneration: hit.documentGeneration,
-              tabs: this.summarizeSpace(sp).pages,
-            };
+            return this.attachOptionalSnapshot(
+              {
+                ok: true,
+                spaceId: sp.id,
+                page: hit.label,
+                targetId: hit.targetId,
+                portalId: sp.portalId,
+                url: sess?.url ?? hit.url,
+                title: sess?.title ?? hit.title,
+                ownership: sp.ownership,
+                revision: sp.revision,
+                documentGeneration: hit.documentGeneration,
+                tabs: this.summarizeSpace(sp).pages,
+              },
+              sp,
+              hit,
+              sess,
+              params,
+            );
           }
           return {
             ok: true,
@@ -3636,18 +4000,24 @@ export class AiBrowserEngine {
         sp.updatedAt = Date.now();
         if (!fastNav) this.captureThumbnailAsync(sp, curSess);
         this.emitSpaceChanged(sp);
-        return {
-          ok: true,
-          spaceId: sp.id,
-          page: curPg.label,
-          targetId: curPg.targetId,
-          portalId: sp.portalId,
-          url: curPg.url,
-          title: curPg.title,
-          ownership: sp.ownership,
-          revision: sp.revision,
-          documentGeneration: curPg.documentGeneration,
-        };
+        return this.attachOptionalSnapshot(
+          {
+            ok: true,
+            spaceId: sp.id,
+            page: curPg.label,
+            targetId: curPg.targetId,
+            portalId: sp.portalId,
+            url: curPg.url,
+            title: curPg.title,
+            ownership: sp.ownership,
+            revision: sp.revision,
+            documentGeneration: curPg.documentGeneration,
+          },
+          sp,
+          curPg,
+          curSess,
+          params,
+        );
       }
 
       if (op === "reload") {
@@ -3658,17 +4028,23 @@ export class AiBrowserEngine {
         sp.updatedAt = Date.now();
         if (!fastNav) this.captureThumbnailAsync(sp, curSess);
         this.emitSpaceChanged(sp);
-        return {
-          ok: true,
-          spaceId: sp.id,
-          page: curPg.label,
-          portalId: sp.portalId,
-          url: curPg.url,
-          title: curPg.title,
-          ownership: sp.ownership,
-          revision: sp.revision,
-          documentGeneration: curPg.documentGeneration,
-        };
+        return this.attachOptionalSnapshot(
+          {
+            ok: true,
+            spaceId: sp.id,
+            page: curPg.label,
+            portalId: sp.portalId,
+            url: curPg.url,
+            title: curPg.title,
+            ownership: sp.ownership,
+            revision: sp.revision,
+            documentGeneration: curPg.documentGeneration,
+          },
+          sp,
+          curPg,
+          curSess,
+          params,
+        );
       }
 
       if (op === "back" || op === "forward") {
@@ -3679,17 +4055,23 @@ export class AiBrowserEngine {
         sp.updatedAt = Date.now();
         if (!fastNav) this.captureThumbnailAsync(sp, curSess);
         this.emitSpaceChanged(sp);
-        return {
-          ok: true,
-          spaceId: sp.id,
-          page: curPg.label,
-          portalId: sp.portalId,
-          url: curPg.url,
-          title: curPg.title,
-          ownership: sp.ownership,
-          revision: sp.revision,
-          documentGeneration: curPg.documentGeneration,
-        };
+        return this.attachOptionalSnapshot(
+          {
+            ok: true,
+            spaceId: sp.id,
+            page: curPg.label,
+            portalId: sp.portalId,
+            url: curPg.url,
+            title: curPg.title,
+            ownership: sp.ownership,
+            revision: sp.revision,
+            documentGeneration: curPg.documentGeneration,
+          },
+          sp,
+          curPg,
+          curSess,
+          params,
+        );
       }
 
       if (op === "net_list" || op === "net_clear" || op === "net_body") {
@@ -3919,6 +4301,87 @@ export class AiBrowserEngine {
         };
       }
 
+      if (op === "visual_tags") {
+        const rawPngB64 = await this.captureSessionPngBase64(curSess);
+        const { rgba, width, height } = decodePngToRgba(Buffer.from(rawPngB64, "base64"));
+        const evidence = buildVisualEvidence(rgba, width, height);
+        const prevEvidence =
+          (params.baselineDigest ? curPg.visualEvidenceByDigest?.get(params.baselineDigest) : undefined) ??
+          curPg.lastVisualEvidence;
+        const visualDiff = compareVisualEvidence(prevEvidence, evidence);
+        this.storePageVisualEvidence(curPg, evidence);
+        const { tags, boxes } = detectContrastLandmarks(rgba, width, height);
+        const rendered = renderLandmarkTagsOnRgba(rgba, width, height, tags, {
+          outline: params.outline !== false,
+          boxes,
+        });
+        let savedPath: string | undefined;
+        if (params.path) {
+          if (!isAbsolute(params.path)) throw new Error("visual_tags path 必须是绝对路径");
+          mkdirSync(dirname(params.path), { recursive: true });
+          writeFileSync(params.path, rendered.pngBuffer);
+          savedPath = params.path;
+        }
+        return {
+          ok: true,
+          spaceId: sp.id,
+          page: curPg.label,
+          portalId: sp.portalId,
+          url: curSess.url,
+          title: curSess.title,
+          ownership: sp.ownership,
+          revision: sp.revision,
+          documentGeneration: curPg.documentGeneration,
+          visualTags: tags,
+          visualDiff,
+          ...(savedPath ? { screenshotPath: savedPath } : {}),
+          screenshotBase64: rendered.pngBase64,
+          note: `已标注 ${tags.length} 个视觉地标（0..1000 归一化坐标，outline=${params.outline !== false}）`,
+        };
+      }
+
+      if (op === "visual_diff") {
+        const rawPngB64 = await this.captureSessionPngBase64(curSess);
+        const { rgba, width, height } = decodePngToRgba(Buffer.from(rawPngB64, "base64"));
+        const evidence = buildVisualEvidence(rgba, width, height);
+        const requestedDigest = params.baselineDigest?.trim() || undefined;
+        const matchedBaseline = requestedDigest ? curPg.visualEvidenceByDigest?.get(requestedDigest) : undefined;
+        const baseline = matchedBaseline ?? (!requestedDigest ? curPg.lastVisualEvidence : undefined);
+        const point0To1000 =
+          typeof params.x === "number" && Number.isFinite(params.x) && typeof params.y === "number" && Number.isFinite(params.y)
+            ? {
+                x: Math.max(0, Math.min(NORMALIZED_COORD_MAX, Math.round(params.x))),
+                y: Math.max(0, Math.min(NORMALIZED_COORD_MAX, Math.round(params.y))),
+              }
+            : undefined;
+        let visualDiff = compareVisualEvidence(baseline, evidence, point0To1000);
+        if (requestedDigest && !matchedBaseline) {
+          const same = evidence.digest === requestedDigest;
+          visualDiff = {
+            changed: !same,
+            relevant: !same,
+            bodyChanged: !same,
+            targetChanged: false,
+            changedRatio: same ? 0 : 1,
+            digest: evidence.digest,
+            baselineDigest: requestedDigest,
+          };
+        }
+        this.storePageVisualEvidence(curPg, evidence);
+        return {
+          ok: true,
+          spaceId: sp.id,
+          page: curPg.label,
+          portalId: sp.portalId,
+          url: curSess.url,
+          title: curSess.title,
+          ownership: sp.ownership,
+          revision: sp.revision,
+          documentGeneration: curPg.documentGeneration,
+          visualDiff,
+        };
+      }
+
       if (op === "eval") {
         const expr = params.expression?.trim() || params.value?.trim();
         if (!expr) throw new Error("eval 需要提供 expression");
@@ -4121,53 +4584,8 @@ export class AiBrowserEngine {
         };
       }
 
-      const readSnapshot = async (): Promise<RpcResult<"browser.act">> => {
-        const maxChars = Math.max(1, Math.min(MAX_SNAPSHOT_CHARS, Math.floor(Number(params.maxChars)) || DEFAULT_SNAPSHOT_CHARS));
-        const snapOpts = JSON.stringify({
-          scope: params.scope || "viewport",
-          root: params.root,
-          detail: params.detail || "compact",
-          maxChars,
-          extractText: params.extractText !== false,
-        });
-        // The page replaces its ref map even if the observation's response is lost.
-        const seq = ++curPg.snapshotSeq;
-        const generation = curPg.documentGeneration;
-        curPg.snapshotId = undefined;
-        const res = await curSess.evalJson<SnapshotEvalResult>(`(${buildPageHelperBootstrap()}).snapshot(${snapOpts})`);
-        if (curPg.snapshotSeq !== seq || curPg.documentGeneration !== generation ||
-            this.spaces.get(sp.id) !== sp || sp.pool.get(curPg.portalKey) !== curSess) {
-          throw makeEngineError("STALE_REF", "快照已被新页面或更新的观察取代，请重新读取页面");
-        }
-        const observedUrl = res.url || curSess.url;
-        this.observePageUrl(curPg, observedUrl, res.title || curSess.title);
-        const sid = `s${seq}:g${curPg.documentGeneration}`;
-        // A diff across extraction modes or roots could expose text outside the requested scope.
-        const diffText = params.diff && curPg.lastSnapshotOptions === snapOpts
-          ? diffSnapshotLines(curPg.lastSnapshotLines, res.lines) : res.text;
-        curPg.snapshotId = sid;
-        curPg.lastSnapshotLines = res.lines;
-        curPg.lastSnapshotOptions = snapOpts;
-        sp.updatedAt = Date.now();
-        this.emitSpaceChanged(sp);
-        return {
-          ok: true,
-          spaceId: sp.id,
-          page: curPg.label,
-          targetId: curPg.targetId,
-          portalId: sp.portalId,
-          url: curPg.url,
-          title: curPg.title,
-          ownership: sp.ownership,
-          revision: sp.revision,
-          documentGeneration: curPg.documentGeneration,
-          snapshotId: sid,
-          // A large removal diff can exceed the full snapshot. Keep complete current refs instead.
-          snapshot: diffText.length <= maxChars ? diffText : res.text,
-          ...(typeof res.omittedCount === "number" ? { omittedCount: res.omittedCount } : {}),
-          ...(curSess.getDialog() ? { dialog: curSess.getDialog()! } : {}),
-        };
-      };
+      const readSnapshot = (): Promise<RpcResult<"browser.act">> =>
+        this.captureSnapshotForPage(sp, curPg, curSess, params);
       if (op === "snapshot") return readSnapshot();
 
       if (op === "describe") {
@@ -4470,18 +4888,24 @@ export class AiBrowserEngine {
         }
         await delay(150);
         void curSess.captureOnce(true).catch(() => {});
-        return {
-          ok: true,
-          spaceId: sp.id,
-          page: curPg.label,
-          portalId: sp.portalId,
-          url: curSess.url,
-          title: curSess.title,
-          ownership: sp.ownership,
-          revision: sp.revision,
-          documentGeneration: curPg.documentGeneration,
-          cursor: sp.cursor,
-        };
+        return this.attachOptionalSnapshot(
+          {
+            ok: true,
+            spaceId: sp.id,
+            page: curPg.label,
+            portalId: sp.portalId,
+            url: curSess.url,
+            title: curSess.title,
+            ownership: sp.ownership,
+            revision: sp.revision,
+            documentGeneration: curPg.documentGeneration,
+            cursor: sp.cursor,
+          },
+          sp,
+          curPg,
+          curSess,
+          params,
+        );
       }
 
       if (op === "select") {
@@ -4552,19 +4976,25 @@ export class AiBrowserEngine {
           }
         }
         void curSess.captureOnce(true).catch(() => {});
-        return {
-          ok: true,
-          spaceId: sp.id,
-          page: curPg.label,
-          portalId: sp.portalId,
-          url: res.url ?? curSess.url,
-          title: res.title ?? curSess.title,
-          ownership: sp.ownership,
-          revision: sp.revision,
-          documentGeneration: curPg.documentGeneration,
-          ...(sp.cursor ? { cursor: sp.cursor } : {}),
-          value: res.value,
-        };
+        return this.attachOptionalSnapshot(
+          {
+            ok: true,
+            spaceId: sp.id,
+            page: curPg.label,
+            portalId: sp.portalId,
+            url: res.url ?? curSess.url,
+            title: res.title ?? curSess.title,
+            ownership: sp.ownership,
+            revision: sp.revision,
+            documentGeneration: curPg.documentGeneration,
+            ...(sp.cursor ? { cursor: sp.cursor } : {}),
+            value: res.value,
+          },
+          sp,
+          curPg,
+          curSess,
+          params,
+        );
       }
 
       if (op === "press" && !params.target) {
@@ -4592,20 +5022,26 @@ export class AiBrowserEngine {
         void curSess.captureOnce(true).catch(() => {});
         const popups = this.takeRecentPopups(sp.id);
         this.emitSpaceChanged(sp);
-        return {
-          ok: true,
-          spaceId: sp.id,
-          page: popups?.[0]?.label ?? curPg.label,
-          portalId: sp.portalId,
-          url: curPg.url,
-          title: curPg.title,
-          ownership: sp.ownership,
-          revision: sp.revision,
-          documentGeneration: curPg.documentGeneration,
-          ...(sp.cursor ? { cursor: sp.cursor } : {}),
-          ...(popups ? { popups } : {}),
-          ...(curSess.getDialog() ? { dialog: curSess.getDialog()! } : {}),
-        };
+        return this.attachOptionalSnapshot(
+          {
+            ok: true,
+            spaceId: sp.id,
+            page: popups?.[0]?.label ?? curPg.label,
+            portalId: sp.portalId,
+            url: curPg.url,
+            title: curPg.title,
+            ownership: sp.ownership,
+            revision: sp.revision,
+            documentGeneration: curPg.documentGeneration,
+            ...(sp.cursor ? { cursor: sp.cursor } : {}),
+            ...(popups ? { popups } : {}),
+            ...(curSess.getDialog() ? { dialog: curSess.getDialog()! } : {}),
+          },
+          sp,
+          curPg,
+          curSess,
+          params,
+        );
       }
 
       // Coordinate click/hover shortcut when x & y provided without target
@@ -4667,6 +5103,7 @@ export class AiBrowserEngine {
       if (loc?.handoff) {
         const prevOwnership = sp.ownership;
         sp.ownership = "agentHandoff";
+        sp.handoffOriginated = true;
         sp.handoffReason = loc.handoff;
         sp.statusText = "需要你协助完成验证/登录";
         this.clearSpaceCursors(sp);
@@ -4975,6 +5412,10 @@ export class AiBrowserEngine {
       if (!sp) throw makeEngineError("not_found", `浏览器空间 ${spaceId} 不存在`);
       const fastLeaseErr = this.checkLeaseConflict(sp, pageLabel, "agent", params.agentKey);
       if (fastLeaseErr) throw makeEngineError("SPACE_LEASE_CONFLICT", fastLeaseErr.note || "SPACE_LEASE_CONFLICT");
+      if (params.ownerDelegatedResume === true && sp.ownership !== "agentWorking") {
+        const delegated = await this.tryOwnerDelegatedResume(sp, pageLabel, scriptAgentKey);
+        if (!delegated.resumed) throw makeEngineError("TAKEN_OVER", delegated.err.note || "TAKEN_OVER");
+      }
       const fastFreezeErr = this.checkTakeoverFreeze(sp, pageLabel, "agent");
       if (fastFreezeErr) throw makeEngineError("TAKEN_OVER", fastFreezeErr.note || "TAKEN_OVER");
       return this.withPageWriteLock(spaceId, pageLabel, async () => {
@@ -4983,6 +5424,10 @@ export class AiBrowserEngine {
         if (!curSp) throw makeEngineError("not_found", `浏览器空间 ${spaceId} 不存在`);
         const leaseErr = this.checkLeaseConflict(curSp, pageLabel, "agent", params.agentKey);
         if (leaseErr) throw makeEngineError("SPACE_LEASE_CONFLICT", leaseErr.note || "SPACE_LEASE_CONFLICT");
+        if (params.ownerDelegatedResume === true && curSp.ownership !== "agentWorking") {
+          const delegated = await this.tryOwnerDelegatedResume(curSp, pageLabel, scriptAgentKey);
+          if (!delegated.resumed) throw makeEngineError("TAKEN_OVER", delegated.err.note || "TAKEN_OVER");
+        }
         const freezeErr = this.checkTakeoverFreeze(curSp, pageLabel, "agent");
         if (freezeErr) throw makeEngineError("TAKEN_OVER", freezeErr.note || "TAKEN_OVER");
         touchedSpaceIds.add(spaceId);
@@ -5178,7 +5623,15 @@ export class AiBrowserEngine {
       const actOn = (op: RpcMethods["browser.act"]["params"]["op"], extra: Partial<BrowserActParams> = {}) => {
         assertLeaseActive();
         touchedSpaceIds.add(spaceId);
-        return this.act({ ...extra, op, spaceId, page: pageLabel, agentKey: params.agentKey, actor: "agent" });
+        return this.act({
+          ...extra,
+          op,
+          spaceId,
+          page: pageLabel,
+          agentKey: params.agentKey,
+          actor: "agent",
+          ...(params.ownerDelegatedResume === true ? { ownerDelegatedResume: true } : {}),
+        });
       };
       const tryActOn = async (
         op: RpcMethods["browser.act"]["params"]["op"],
@@ -6095,6 +6548,10 @@ export class AiBrowserEngine {
           if (!curSp) throw makeEngineError("not_found", `浏览器空间 ${sp.id} 不存在`);
           const leaseErr = this.checkLeaseConflict(curSp, curSp.activePage || "p1", "agent", params.agentKey);
           if (leaseErr) throw makeEngineError("SPACE_LEASE_CONFLICT", leaseErr.note || "SPACE_LEASE_CONFLICT");
+          if (params.ownerDelegatedResume === true && curSp.ownership !== "agentWorking") {
+            const delegated = await this.tryOwnerDelegatedResume(curSp, curSp.activePage || "p1", scriptAgentKey);
+            if (!delegated.resumed) throw makeEngineError("TAKEN_OVER", delegated.err.note || "TAKEN_OVER");
+          }
           const freezeErr = this.checkTakeoverFreeze(curSp, curSp.activePage || "p1", "agent");
           if (freezeErr) throw makeEngineError("TAKEN_OVER", freezeErr.note || "TAKEN_OVER");
           return curSp.pool.browserCdp(method, cdpParams);
@@ -6191,6 +6648,10 @@ export class AiBrowserEngine {
         );
         if (existing) {
           bindScriptSpace(existing);
+          if (params.ownerDelegatedResume === true && existing.ownership !== "agentWorking") {
+            const delegated = await this.tryOwnerDelegatedResume(existing, existing.activePage || "p1", reqAgentKey);
+            if (!delegated.resumed) throw makeEngineError("TAKEN_OVER", delegated.err.note || "TAKEN_OVER");
+          }
           if (!existing.pages.length) {
             await this.ensurePage(existing, "p1", "about:blank", "agent");
           }
@@ -6202,6 +6663,10 @@ export class AiBrowserEngine {
       if (params.spaceId?.trim()) {
         const sp = this.resolveSpace(params.spaceId);
         bindScriptSpace(sp);
+        if (params.ownerDelegatedResume === true && sp.ownership !== "agentWorking") {
+          const delegated = await this.tryOwnerDelegatedResume(sp, sp.activePage || "p1", reqAgentKey);
+          if (!delegated.resumed) throw makeEngineError("TAKEN_OVER", delegated.err.note || "TAKEN_OVER");
+        }
         if (!sp.pages.length) {
           await this.ensurePage(sp, "p1", "about:blank", "agent");
         }
@@ -6220,10 +6685,15 @@ export class AiBrowserEngine {
       const leaseErr = this.checkLeaseConflict(sp, sp.activePage || "p1", "agent", reqAgentKey);
       if (leaseErr) throw makeEngineError("SPACE_LEASE_CONFLICT", leaseErr.note || "SPACE_LEASE_CONFLICT");
       if (sp.ownership !== "agentWorking") {
-        throw makeEngineError(
-          "TAKEN_OVER",
-          "当前空间由用户接管或等待人工协助，仅可由用户主动交还控制权 [TAKEN_OVER]",
-        );
+        if (params.ownerDelegatedResume === true) {
+          const delegated = await this.tryOwnerDelegatedResume(sp, sp.activePage || "p1", reqAgentKey);
+          if (!delegated.resumed) throw makeEngineError("TAKEN_OVER", delegated.err.note || "TAKEN_OVER");
+        } else {
+          throw makeEngineError(
+            "TAKEN_OVER",
+            "当前空间由用户接管或等待人工协助，仅可由用户主动交还控制权 [TAKEN_OVER]",
+          );
+        }
       }
       this.bindSpaceOwner(sp, reqAgentKey);
       if (!sp.pages.length) {

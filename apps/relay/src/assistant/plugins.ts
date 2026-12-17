@@ -50,6 +50,27 @@ export const PLUGIN_READ_ONLY_TOOLS = new Set(["inspect_workspace", "web_search"
 
 const MAX_WEBHOOKS = 16;
 const MAX_OUTPUT_CHARS = 8000;
+/** Default snapshot character budget kept below assistant tool_result clipping (6000) so @eN refs never get cut off. */
+const DEFAULT_BROWSER_SNAPSHOT_MAX_CHARS = 5200;
+const MIN_BROWSER_SNAPSHOT_MAX_CHARS = 200;
+const MAX_BROWSER_SNAPSHOT_MAX_CHARS = 120_000;
+/** Max base64 length accepted for multimodal tool screenshots (matches assistant vision budget). */
+const MAX_PLUGIN_IMAGE_BASE64_CHARS = 1_500_000;
+const BROWSER_ACT_DEFAULT_TIMEOUT_MS = 20_000;
+const BROWSER_ACT_BATCH_TIMEOUT_MS = 60_000;
+const BROWSER_ACT_WAIT_TIMEOUT_BUFFER_MS = 10_000;
+/** Read-only browser.act operations whose payload must never be swallowed during agentHandoff. */
+const BROWSER_ACT_READ_ONLY_OPS = new Set([
+  "snapshot",
+  "tabs",
+  "screenshot",
+  "visual_tags",
+  "visual_diff",
+  "describe",
+  "timeline",
+  "net_list",
+  "net_body",
+]);
 const PRIVATE_HOST_SUFFIXES = [".local", ".internal", ".localhost", ".arpa", ".home.arpa"];
 
 export function normalizePlugins(raw: unknown): AssistantPluginMap {
@@ -378,11 +399,13 @@ export function pluginToolDefs(plugins: AssistantPluginMap, webhooks: AssistantW
         name: "browser_act",
         description:
           "操作已授权开启 AI 浏览器插件的电脑内置跨平台 Chromium 浏览器（与当前助理会话绑定，不干扰其他终端）。" +
-          "默认采用高密度纯文本模式省 token：用 snapshot（自动提取页面可读正文 [Readable Content] 与 @eN 交互元素，支持 scope='viewport'|'full_page'|'subtree'）直接读内容；click 和 scroll 强烈建议直接传 snapshotAfter=true，一次完成点击/翻页并拿回最新页面内容，省一半轮次。" +
-          "如果打开动态网页/信息流（如推特、带开场动画的站点）首次快照还在加载或只看到推荐栏，不要看一眼就撤，接着等一下、scroll 或再 snapshot 直到正文出现；用户让你「看遍/详细看整个网站」时，逐个点开所有主要窗口、标签和分区读完再总结。除非确实需要看图片/视觉样式，绝不要用 screenshot 浪费 token。" +
-          "可用 op：open/navigate/back/forward/reload、snapshot、click/dblclick/hover、fill/type/select/press/scroll、tabs、screenshot、handoff/takeover/resume/popout/finish。" +
+          "默认采用高密度纯文本模式省 token：用 snapshot（优先返回交互 @eN 元素再附可读正文 [Readable Content]，支持 scope='viewport'|'full_page'|'subtree' 与 maxChars）直接读内容；click/fill/press/navigate/open/scroll/drag/resume 均支持 snapshotAfter=true，一步完成动作并拿回最新页面内容。" +
+          "多步连续操作优先用 op='batch'（传入 actions 数组一次执行 1..16 步并自动等待稳定，可附 snapshotAfter=true），大幅减少往返轮次。" +
+          "面对 <canvas>、WebGL 或纯图形按钮无法用 DOM 文本定位时，调用 op='visual_tags' 获取带 Set-of-Mark 编号与 0..1000 归一化坐标的标注图，再用 click(x, y) 精准点击，并用 op='visual_diff' 核验画面是否产生有效变化。" +
+          "如果打开动态网页/信息流首次快照还在加载或只看到推荐栏，不要看一眼就撤，接着 wait、scroll 或再 snapshot 直到正文出现；用户让你「看遍/详细看整个网站」时，逐个点开所有主要窗口、标签和分区读完再总结。普通文字读取绝不用 screenshot 浪费 token。" +
+          "可用 op：open/navigate/back/forward/reload、snapshot/describe/timeline、click/dblclick/hover、fill/type/select/press/scroll/drag、wait/verify、batch、visual_tags/visual_diff、tabs、screenshot、handoff/takeover/resume/popout/finish。" +
           "遇到真正的登录框、密码输入、短信/扫码认证、支付或验证码时才触发 handoff，严禁绕过；普通的用户协议/隐私条款/Cookie/公告弹窗（如「同意」「接受」「我知道了」「关闭」）不是敏感验证，可直接 click 处理，不要无故 handoff。" +
-          "若空间正处于等待接管（agentHandoff），而主人在本轮对话里明确让你直接操作/点击/不用他接管，请直接调用 resume 或对应 click 继续完成。",
+          "若空间正处于等待接管（agentHandoff），而主人在本轮对话里明确让你继续或告知已完成登录/验证（如“我帮你登录了”“好了”），请直接调用 resume 或对应操作继续完成。",
         input_schema: {
           type: "object",
           properties: {
@@ -398,6 +421,8 @@ export function pluginToolDefs(plugins: AssistantPluginMap, webhooks: AssistantW
                 "forward",
                 "reload",
                 "snapshot",
+                "describe",
+                "timeline",
                 "click",
                 "dblclick",
                 "hover",
@@ -406,8 +431,14 @@ export function pluginToolDefs(plugins: AssistantPluginMap, webhooks: AssistantW
                 "select",
                 "press",
                 "scroll",
+                "drag",
+                "wait",
+                "verify",
                 "tabs",
                 "screenshot",
+                "batch",
+                "visual_tags",
+                "visual_diff",
                 "handoff",
                 "takeover",
                 "resume",
@@ -419,10 +450,38 @@ export function pluginToolDefs(plugins: AssistantPluginMap, webhooks: AssistantW
             target: { type: "string", description: "snapshot 返回的 @eN 引用、text=... 或 CSS 选择器" },
             value: { type: "string" },
             key: { type: "string" },
+            x: { type: "number", description: "视口 X 坐标（click/hover/drag 或 visual_diff 0..1000 目标点）" },
+            y: { type: "number", description: "视口 Y 坐标（click/hover/drag 或 visual_diff 0..1000 目标点）" },
+            toX: { type: "number", description: "drag 终点 X 坐标" },
+            toY: { type: "number", description: "drag 终点 Y 坐标" },
+            deltaX: { type: "number" },
             deltaY: { type: "number" },
+            waitKind: { type: "string", enum: ["load", "selector", "url", "timeout", "response", "function", "human"] },
+            loadState: { type: "string", enum: ["domcontentloaded", "load", "networkidle"] },
+            timeoutMs: { type: "number" },
+            expect: {
+              type: "object",
+              description: "op='verify' 断言条件：{ urlIncludes?, titleIncludes?, selector?, textIncludes?, notTextIncludes?, responseUrl?, status? }",
+            },
+            actions: {
+              type: "array",
+              description: "op='batch' 顺序执行的 1..16 个子动作数组，每项包含 op 及对应参数",
+              items: { type: "object" },
+            },
+            stopOnError: { type: "boolean", description: "op='batch' 遇错即停（默认 true）" },
+            outline: { type: "boolean", description: "op='visual_tags' 是否在目标外围 2px 绘制 1px 轮廓框（默认 true）" },
+            baselineDigest: { type: "string", description: "op='visual_diff' 可选对比基线 SHA-256 摘要" },
             scope: { type: "string", enum: ["viewport", "full_page", "subtree"], description: "snapshot 抓取范围，读长文/信息流可传 full_page" },
+            root: { type: "string", description: "scope='subtree' 时的根选择器或 @eN" },
+            detail: { type: "string", enum: ["compact", "locator"] },
+            diff: { type: "boolean", description: "snapshot 增量 diff 模式" },
+            maxChars: { type: "number", description: "snapshot 最大字符预算（默认 5200，保证 @eN 引用不被截断）" },
             extractText: { type: "boolean", description: "是否在 snapshot 中优先提取可读正文（默认 true）" },
-            snapshotAfter: { type: "boolean", description: "scroll/click 后是否顺带返回一次新 snapshot，减少来回轮次" },
+            snapshotAfter: { type: "boolean", description: "动作后是否顺带返回一次新 snapshot，减少来回轮次" },
+            tabAction: { type: "string", enum: ["list", "open", "switch", "close"] },
+            format: { type: "string", enum: ["png", "jpeg"] },
+            quality: { type: "number" },
+            fullPage: { type: "boolean" },
             label: { type: "string", description: "显示在虚拟光标旁的简短动作提示" },
             reason: { type: "string", description: "handoff 时说明需要协助的原因" },
             confirmed: { type: "boolean", description: "开启“动手前先问”时，用户明确同意后传 true" },
@@ -561,6 +620,12 @@ const OWNER_BROWSER_DELEGATION_RE =
 const OWNER_BROWSER_HANDS_OFF_RE =
   /(?:^|[，,。！!？?\s])(?:停下|急停|别动|不要动|别点|不要点|我自己来|我来操作|我亲自来|先别操作|stop\s+now|don't\s+(?:click|touch|operate)|hands\s+off)/i;
 
+const OWNER_POST_HANDOFF_NEGATION_RE =
+  /(?:还没|没有(?:登录|登好|完成|搞定|验证|进去|扫码|授权)|没(?:登录|登好|登进去|好|搞定|完成|过|进去|登上)|登录失败|验证失败|失败了|进不去|登不上|卡住了|别继续|不要继续|先别|暂停|先等等|等等|取消|not\s+(?:done|logged|signed|ready|finished|verified)|haven't\s+(?:logged|signed|finished|verified)|didn't\s+work|can't\s+log\s*in|\bfailed\b|\bcancel\b|\bhold\s+on\b|\bwait\b)/i;
+
+const OWNER_POST_HANDOFF_COMPLETION_RE =
+  /(?:(?:我)?(?:已经|已|刚|刚刚)?(?:帮你|替你|给你)?(?:登录|登入|登|扫码|验证|授权|填|输入|点同意|点确认)(?:好了|完了|进去了|上了|过了|成功了|完成了|了)|验证码(?:填好了|输好了|过了|好了|完成了)|(?:已经|已)(?:登录|登入|进去|完成|验证|授权|扫码)|(?:^|[，,。！!？?\s])(?:好了|搞定了|弄好了|完成了|进去了|可以了|行了|继续吧|你继续|可以继续了|交给你了|logged\s+in|signed\s+in|i\s+(?:logged|signed)\s+in|all\s+set|captcha\s+done|verified|done|finished|completed|ready|go\s+ahead)(?:$|[，,。！!？?\s~～]))/i;
+
 /**
  * Deterministically verifies whether the owner's actual chat message explicitly delegates browser
  * control back to the assistant (e.g., "你这边去操作点击就行了，不需要我来帮你").
@@ -573,17 +638,44 @@ export function isOwnerExplicitBrowserDelegation(userText: string | null | undef
   return OWNER_BROWSER_DELEGATION_RE.test(clean);
 }
 
+/**
+ * Verifies whether the owner's reply immediately following an assistant handoff naturally signals
+ * completion (e.g., "我帮你登录了", "登录好了", "登进去了", "验证码填好了", "好了", "logged in", "done"),
+ * while strictly rejecting stop, hands-off, and negation phrases.
+ */
+export function isOwnerPostHandoffCompletion(userText: string | null | undefined): boolean {
+  const clean = typeof userText === "string" ? userText.trim() : "";
+  if (!clean) return false;
+  if (OWNER_BROWSER_HANDS_OFF_RE.test(clean)) return false;
+  if (OWNER_POST_HANDOFF_NEGATION_RE.test(clean)) return false;
+  return OWNER_POST_HANDOFF_COMPLETION_RE.test(clean);
+}
+
+export interface PluginToolImage {
+  mime: string;
+  data: string;
+}
+
+export interface PluginToolResult {
+  out: string;
+  step: string;
+  images?: PluginToolImage[];
+}
+
 export async function executePluginTool(
   name: string,
   input: Record<string, unknown>,
   deps: PluginExecDeps,
-): Promise<{ out: string; step: string } | null> {
+): Promise<PluginToolResult | null> {
   if (name === "browser_act") {
     if (!deps.plugins.browser) throw new Error("小羊网页协作插件未开启，请先在「设置 › 插件中心」启用");
     const op = typeof input.op === "string" ? input.op.trim() : "";
     if (!op) throw new Error("需要 op");
     const id = deps.resolveDevice(input.device);
-    if (op !== "snapshot") {
+    const isReadOnlyBrowserOp =
+      BROWSER_ACT_READ_ONLY_OPS.has(op) &&
+      !(op === "tabs" && typeof input.tabAction === "string" && input.tabAction !== "list");
+    if (!isReadOnlyBrowserOp) {
       const targetDesc =
         typeof input.url === "string" && input.url
           ? input.url
@@ -597,6 +689,21 @@ export async function executePluginTool(
       );
       if (hold) return { out: hold, step: "等待确认浏览器操作" };
     }
+
+    const wantsSnapshot = op === "snapshot" || input.snapshotAfter === true || op === "scroll" || op === "batch";
+    const resolvedMaxChars =
+      typeof input.maxChars === "number" && Number.isFinite(input.maxChars)
+        ? Math.max(MIN_BROWSER_SNAPSHOT_MAX_CHARS, Math.min(MAX_BROWSER_SNAPSHOT_MAX_CHARS, Math.floor(input.maxChars)))
+        : wantsSnapshot
+          ? DEFAULT_BROWSER_SNAPSHOT_MAX_CHARS
+          : undefined;
+    const callTimeoutMs =
+      op === "batch"
+        ? BROWSER_ACT_BATCH_TIMEOUT_MS
+        : op === "wait" && typeof input.timeoutMs === "number" && Number.isFinite(input.timeoutMs)
+          ? Math.max(BROWSER_ACT_DEFAULT_TIMEOUT_MS, Math.round(input.timeoutMs) + BROWSER_ACT_WAIT_TIMEOUT_BUFFER_MS)
+          : BROWSER_ACT_DEFAULT_TIMEOUT_MS;
+
     const r = await deps.callHost<{
       ok: boolean;
       spaceId: string;
@@ -604,8 +711,27 @@ export async function executePluginTool(
       url?: string;
       title?: string;
       ownership: string;
+      code?: string;
       handoffReason?: string;
       snapshot?: string;
+      screenshotBase64?: string;
+      visualTags?: Array<{ id: number; x: number; y: number; width: number; height: number; cx: number; cy: number }>;
+      visualDiff?: {
+        changed: boolean;
+        relevant: boolean;
+        bodyChanged: boolean;
+        targetChanged: boolean;
+        changedRatio: number;
+        digest: string;
+        baselineDigest?: string;
+      };
+      batchResults?: Array<{ index: number; op: string; ok: boolean; code?: string; note?: string; url?: string }>;
+      verified?: { satisfied: boolean; reason: string; actual?: Record<string, unknown> };
+      tabs?: Array<{ label: string; title: string; url: string; active: boolean }>;
+      timeline?: unknown[];
+      requests?: unknown[];
+      networkBody?: unknown;
+      value?: unknown;
       note?: string;
     }>(
       id,
@@ -620,8 +746,25 @@ export async function executePluginTool(
         ...(typeof input.target === "string" ? { target: input.target } : {}),
         ...(typeof input.value === "string" ? { value: input.value } : {}),
         ...(typeof input.key === "string" ? { key: input.key } : {}),
-        ...(typeof input.deltaY === "number" ? { deltaY: input.deltaY } : {}),
+        ...(typeof input.x === "number" && Number.isFinite(input.x) ? { x: input.x } : {}),
+        ...(typeof input.y === "number" && Number.isFinite(input.y) ? { y: input.y } : {}),
+        ...(typeof input.toX === "number" && Number.isFinite(input.toX) ? { toX: input.toX } : {}),
+        ...(typeof input.toY === "number" && Number.isFinite(input.toY) ? { toY: input.toY } : {}),
+        ...(typeof input.deltaX === "number" && Number.isFinite(input.deltaX) ? { deltaX: input.deltaX } : {}),
+        ...(typeof input.deltaY === "number" && Number.isFinite(input.deltaY) ? { deltaY: input.deltaY } : {}),
+        ...(typeof input.waitKind === "string" ? { waitKind: input.waitKind } : {}),
+        ...(typeof input.loadState === "string" ? { loadState: input.loadState } : {}),
+        ...(typeof input.timeoutMs === "number" && Number.isFinite(input.timeoutMs) ? { timeoutMs: input.timeoutMs } : {}),
+        ...(input.expect && typeof input.expect === "object" && !Array.isArray(input.expect) ? { expect: input.expect } : {}),
+        ...(Array.isArray(input.actions) ? { actions: input.actions } : {}),
+        ...(typeof input.stopOnError === "boolean" ? { stopOnError: input.stopOnError } : {}),
+        ...(typeof input.outline === "boolean" ? { outline: input.outline } : {}),
+        ...(typeof input.baselineDigest === "string" ? { baselineDigest: input.baselineDigest } : {}),
         ...(input.scope === "viewport" || input.scope === "full_page" || input.scope === "subtree" ? { scope: input.scope } : {}),
+        ...(typeof input.root === "string" ? { root: input.root } : {}),
+        ...(input.detail === "compact" || input.detail === "locator" ? { detail: input.detail } : {}),
+        ...(typeof input.diff === "boolean" ? { diff: input.diff } : {}),
+        ...(resolvedMaxChars !== undefined ? { maxChars: resolvedMaxChars } : {}),
         ...(typeof input.extractText === "boolean"
           ? { extractText: input.extractText }
           : op === "snapshot" || op === "scroll"
@@ -632,28 +775,90 @@ export async function executePluginTool(
           : op === "scroll"
             ? { snapshotAfter: true }
             : {}),
+        ...(typeof input.tabAction === "string" ? { tabAction: input.tabAction } : {}),
+        ...(input.format === "png" || input.format === "jpeg" ? { format: input.format } : {}),
+        ...(typeof input.quality === "number" && Number.isFinite(input.quality) ? { quality: input.quality } : {}),
+        ...(typeof input.fullPage === "boolean" ? { fullPage: input.fullPage } : {}),
         ...(typeof input.label === "string" ? { label: input.label } : {}),
         ...(typeof input.reason === "string" ? { reason: input.reason } : {}),
         ...(deps.ownerDelegatedBrowserResume === true ? { ownerDelegatedResume: true } : {}),
       },
-      20_000,
+      callTimeoutMs,
     );
-    if (r.ownership === "agentHandoff") {
+
+    if (r.ownership === "agentHandoff" && !isReadOnlyBrowserOp) {
       return {
         out: `浏览器空间 ${r.spaceId} 已切换为“等待用户协助”：${r.handoffReason || r.note || "需要用户手动完成验证或登录"}。如果是普通协议/公告弹窗且主人已授权你直接点，不要停在 handoff；若确实需要人工输入密码或验证码，请告知用户在当前助理页展开浏览器完成操作并交还 AI。`,
         step: "等待用户接管浏览器",
       };
     }
+
+    const images: PluginToolImage[] = [];
+    if (
+      typeof r.screenshotBase64 === "string" &&
+      r.screenshotBase64.length > 0 &&
+      r.screenshotBase64.length <= MAX_PLUGIN_IMAGE_BASE64_CHARS
+    ) {
+      const mime = op === "screenshot" && input.format === "jpeg" ? "image/jpeg" : "image/png";
+      images.push({ mime, data: r.screenshotBase64 });
+    }
+
+    const handoffTag = r.ownership === "agentHandoff" ? " [ownership=agentHandoff]" : "";
+    const statusHeader = `ok=${r.ok}${r.code ? ` code=${r.code}` : ""} spaceId=${r.spaceId} page=${r.page} ownership=${r.ownership}${handoffTag}`;
+    const batchLines =
+      Array.isArray(r.batchResults) && r.batchResults.length > 0
+        ? `batchResults=${r.batchResults
+            .map((b) => `#${b.index + 1}:${b.op}=${b.ok ? "ok" : b.code || "fail"}`)
+            .join(", ")}`
+        : "";
+    const tagLines =
+      Array.isArray(r.visualTags) && r.visualTags.length > 0
+        ? `[Visual Tags (${r.visualTags.length}, 0..1000)]\n${r.visualTags
+            .map((t) => `#${String(t.id).padStart(2, "0")} center=(${t.cx},${t.cy}) box=[${t.x},${t.y},${t.width},${t.height}]`)
+            .join("\n")}`
+        : r.visualTags
+          ? "[Visual Tags (0)]"
+          : "";
+    const diffLine = r.visualDiff
+      ? `visualDiff=changed:${r.visualDiff.changed} relevant:${r.visualDiff.relevant} bodyChanged:${r.visualDiff.bodyChanged} targetChanged:${r.visualDiff.targetChanged} changedRatio:${r.visualDiff.changedRatio} digest:${r.visualDiff.digest}${r.visualDiff.baselineDigest ? ` baseline:${r.visualDiff.baselineDigest}` : ""}`
+      : "";
+    const verifyLine = r.verified
+      ? `verified=${r.verified.satisfied ? "satisfied" : "failed"} reason=${r.verified.reason}`
+      : "";
+    const tabsLine =
+      Array.isArray(r.tabs) && op === "tabs"
+        ? `tabs=${r.tabs.map((t) => `${t.active ? "*" : ""}${t.label}:${t.title || t.url}`).join(" | ")}`
+        : "";
+    const payloadLine =
+      op === "describe" && r.value !== undefined
+        ? JSON.stringify(r.value)
+        : op === "timeline" && r.timeline
+          ? JSON.stringify(r.timeline)
+          : op === "net_list" && r.requests
+            ? JSON.stringify(r.requests)
+            : op === "net_body" && r.networkBody
+              ? JSON.stringify(r.networkBody)
+              : "";
+
     const summaryLines = [
-      `spaceId=${r.spaceId} page=${r.page} ownership=${r.ownership}`,
+      statusHeader,
+      r.handoffReason ? `handoffReason=${r.handoffReason}` : "",
       r.url ? `url=${r.url}` : "",
       r.title ? `title=${r.title}` : "",
       r.note ? `note=${r.note}` : "",
+      batchLines,
+      verifyLine,
+      diffLine,
+      tabsLine,
+      images.length ? `[已附带 ${images[0]!.mime} 截图]` : "",
+      tagLines,
+      payloadLine ? payloadLine.slice(0, MAX_OUTPUT_CHARS) : "",
       r.snapshot ? `\n${r.snapshot.slice(0, MAX_OUTPUT_CHARS)}` : "",
     ]
       .filter(Boolean)
-      .join("\n");
-    return { out: summaryLines, step: `浏览器 ${op}` };
+      .join("\n")
+      .slice(0, MAX_OUTPUT_CHARS);
+    return { out: summaryLines, step: `浏览器 ${op}`, ...(images.length ? { images } : {}) };
   }
 
   if (name === "browser_run") {
@@ -675,6 +880,7 @@ export async function executePluginTool(
         script,
         ...(typeof input.spaceId === "string" && input.spaceId ? { spaceId: input.spaceId } : {}),
         ...(typeof input.timeoutMs === "number" ? { timeoutMs: input.timeoutMs } : {}),
+        ...(deps.ownerDelegatedBrowserResume === true ? { ownerDelegatedResume: true } : {}),
       },
       120_000,
     );

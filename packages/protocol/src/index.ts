@@ -1584,7 +1584,11 @@ export interface RpcMethods {
       size: number;
       mtime: number;
       binary: boolean;
-      kind?: "text" | "image" | "pdf" | "audio" | "video" | "document" | "spreadsheet" | "presentation" | "binary";
+      kind?: "text" | "image" | "pdf" | "audio" | "video" | "document" | "spreadsheet" | "presentation" | "binary" | "dir";
+      /** Resolved absolute path on host when smart resolution healed a relative/worktree/artifact link. */
+      resolvedPath?: string;
+      /** Directory listing entries returned when `kind === "dir"` so FileViewer renders a directory view cleanly. */
+      entries?: Array<{ name: string; path: string; kind: "file" | "dir" | "link"; size?: number; mtime?: number }>;
       /** More of the file after what was sent; ask again with `offset` + the bytes received. */
       truncated: boolean;
       offset: number;
@@ -1659,6 +1663,42 @@ export interface RpcMethods {
   /** Detailed live telemetry and redacted stdout/stderr or matched command output for one process owned by an agent. */
   "agent.process.detail": { params: { agent: string; pid: number }; result: AgentProcessDetail };
   /** Fast Cmd+K deep search across live/recent conversation transcripts (`rg` + scoped Uniflo) and active workspace files (`fd` + `fzf`). */
+  /** Workspace filename (exact+fuzzy) and full-text content search (local Rust or remote rg/fd+fzf/JS). */
+  "files.search": {
+    params: {
+      agent?: string;
+      cwd?: string;
+      query: string;
+      mode: "files" | "content";
+      limit?: number;
+      caseSensitive?: boolean;
+      includeHidden?: boolean;
+    };
+    result: {
+      mode: "files" | "content";
+      root: string;
+      engine: "rg" | "fd+fzf" | "fd" | "js" | "rust-ignore";
+      tookMs: number;
+      truncated?: boolean;
+      fileHits?: Array<{
+        relPath: string;
+        absPath: string;
+        name: string;
+        score: number;
+        exact?: boolean;
+      }>;
+      contentHits?: Array<{
+        relPath: string;
+        absPath: string;
+        name: string;
+        line: number;
+        column: number;
+        text: string;
+        matchStart: number;
+        matchEnd: number;
+      }>;
+    };
+  };
   "palette.search": {
     params: { q: string; scope?: "all" | "content" | "files"; limit?: number; agentKeys?: string[] };
     result: {
@@ -1962,6 +2002,14 @@ export interface RpcMethods {
       expectedRevision?: number;
       /** Optional label describing cookie source (e.g. `"Google Chrome"`), reflected on space `profileLabel`. */
       sourceLabel?: string;
+      /** Declarative multi-step actions list for `op: "batch"` (1..16 ops executed in one RPC with auto-settle). */
+      actions?: Array<Record<string, unknown>>;
+      /** Stop batch execution on first failed step (default true). */
+      stopOnError?: boolean;
+      /** Draw 1px outer bounding outline on `op: "visual_tags"` Set-of-Mark landmarks (boosts small-target accuracy). */
+      outline?: boolean;
+      /** Optional prior frame SHA-256 digest for `op: "visual_diff"` change comparison. */
+      baselineDigest?: string;
     };
     result: {
       ok: boolean;
@@ -2014,6 +2062,35 @@ export interface RpcMethods {
       domains?: number;
       code?: string;
       note?: string;
+      /** Per-step execution receipts returned for `op: "batch"`. */
+      batchResults?: Array<{
+        index: number;
+        op: string;
+        ok: boolean;
+        code?: string;
+        note?: string;
+        url?: string;
+      }>;
+      /** Pure-pixel Set-of-Mark visual tags returned by `op: "visual_tags"` (0..1000 normalized coordinates). */
+      visualTags?: Array<{
+        id: number;
+        x: number;
+        y: number;
+        width: number;
+        height: number;
+        cx: number;
+        cy: number;
+      }>;
+      /** RGB555 visual evidence diff summary returned by `op: "visual_diff"` / post-action verification. */
+      visualDiff?: {
+        changed: boolean;
+        relevant: boolean;
+        bodyChanged: boolean;
+        targetChanged: boolean;
+        changedRatio: number;
+        digest: string;
+        baselineDigest?: string;
+      };
     };
   };
   /** Multi-step AI Browser script execution (parity with `ego-browser nodejs`). */
@@ -2030,6 +2107,8 @@ export interface RpcMethods {
       scriptApi?: "v1" | "v2";
       /** Optional host-side auth readiness requirement before first navigation. */
       auth?: "optional" | "required";
+      /** Relay-verified owner delegation permitting controlled resume from handoff/user state (still gated by detectAuthGate). */
+      ownerDelegatedResume?: boolean;
     };
     result: {
       ok: boolean;
@@ -2185,6 +2264,8 @@ export interface RpcMethods {
       agentKey?: string;
       actor?: "agent" | "user";
       timeoutMs?: number;
+      /** Relay-verified owner delegation permitting controlled resume from handoff/user state (never bypasses STOPPED_BY_PERSON). */
+      ownerDelegatedResume?: boolean;
     };
     result: {
       ok: boolean;
@@ -2410,7 +2491,10 @@ export type BrowserActOp =
   | "finish"
   | "popout"
   | "import_cookies"
-  | "doctor";
+  | "doctor"
+  | "batch"
+  | "visual_tags"
+  | "visual_diff";
 
 export interface BrowserCursorOverlay {
   x: number;
@@ -3436,6 +3520,7 @@ export const SAFE_IDEMPOTENT_READ_RPCS: ReadonlySet<RpcMethod> = new Set<RpcMeth
   "files.list",
   "files.read",
   "files.readChunk",
+  "files.search",
   "folders.list",
   "agent.commands",
   "agent.usage",
@@ -5688,6 +5773,7 @@ export interface ClientConfig {
     lineHeight: number;
     fontWeight: number;
     cursorBlink: boolean;
+    autoSwitchToChat: boolean;
   };
   plugins: {
     aiBrowser: boolean;
@@ -5795,6 +5881,14 @@ export const CLIENT_CONFIG_KEYS: readonly ConfigKeySpec[] = [
   { key: "terminal.lineHeight", type: "integer", min: 100, max: 200, default: 115, usedBy: D, label: "终端行高（%）", doc: "Line height of the desktop terminal in percent." },
   { key: "terminal.fontWeight", type: "integer", min: 300, max: 700, default: 500, usedBy: D, label: "终端字重", doc: "Normal text weight of the desktop terminal (bold stays 700)." },
   { key: "terminal.cursorBlink", type: "boolean", default: true, usedBy: D, label: "终端光标闪烁", doc: "Blink the cursor in the desktop terminal." },
+  {
+    key: "terminal.autoSwitchToChat",
+    type: "boolean",
+    default: false,
+    usedBy: D,
+    label: "终端启动 Agent 后自动切换对话视图",
+    doc: "When a plain terminal tab detects a supported AI agent CLI (Claude Code, Codex, omp, Gemini, etc.), automatically switch that pane from terminal view to ChatUI.",
+  },
   {
     key: "plugins.aiBrowser",
     type: "boolean",

@@ -1027,6 +1027,8 @@ pub fn run() {
             commands::pick_files,
             commands::stage_local_attachment,
             commands::local_read_file,
+            commands::local_search_files,
+            commands::local_search_content,
             commands::register_local_preview_token,
             commands::register_mem_html_preview,
             commands::register_local_media_url,
@@ -1070,10 +1072,12 @@ pub fn run() {
 }
 
 pub use commands::{
-    issue_local_preview_url, issue_mem_html_preview_url, mem_html_preview_stats,
-    read_local_file_sync, resolve_safe_local_file, resolve_safe_local_reveal_target,
-    stage_local_attachment_to_dir, trim_mem_html_previews, LocalFileSlice, ResolvedLocalFile,
-    MEM_HTML_PRESSURE_MAX_BYTES, MEM_HTML_TOTAL_MAX_BYTES,
+    issue_local_preview_url, issue_mem_html_preview_url, local_search_content_sync,
+    local_search_files_sync, mem_html_preview_stats, read_local_file_sync,
+    resolve_safe_local_file, resolve_safe_local_reveal_target, stage_local_attachment_to_dir,
+    trim_mem_html_previews, LocalDirEntry, LocalFileSlice, LocalSearchContentHit,
+    LocalSearchFileHit, LocalSearchResult, ResolvedLocalFile, MEM_HTML_PRESSURE_MAX_BYTES,
+    MEM_HTML_TOTAL_MAX_BYTES,
 };
 #[cfg(target_os = "macos")]
 pub use config::MacosConfigWatcher;
@@ -1213,7 +1217,14 @@ pub fn serve_pocket_local_for_method(
         };
         match commands::resolve_cap_preview_file(token, rel) {
             Ok(r) => r,
-            Err(status) => return empty_err(status),
+            Err(status) => {
+                if status == 403 || status == 404 {
+                    log::warn!(
+                        "pocket-local capability miss status={status} rel={rel}"
+                    );
+                }
+                return empty_err(status);
+            }
         }
     } else {
         let mut path_param: Option<String> = None;
@@ -1237,6 +1248,9 @@ pub fn serve_pocket_local_for_method(
                 } else {
                     404
                 };
+                log::warn!(
+                    "pocket-local resolve miss status={status} path={raw_path} reason={msg}"
+                );
                 return empty_err(status);
             }
         }

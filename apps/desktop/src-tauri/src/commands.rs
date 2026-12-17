@@ -1263,6 +1263,27 @@ const MAX_LOCAL_OFFICE_READ_BYTES: u64 = 32 * 1024 * 1024;
 const DEFAULT_LOCAL_READ_BYTES: usize = 512 * 1024;
 const MAX_LOCAL_READ_BYTES: usize = 32 * 1024 * 1024;
 const SNIFF_LOCAL_BYTES: usize = 8192;
+const LOCAL_DIR_MAX_ENTRIES: usize = 500;
+const WORKSPACE_SUFFIX_MAX_DEPTH: usize = 8;
+const WORKSPACE_SUFFIX_MAX_ENTRIES: usize = 12_000;
+const SECONDARY_OUTPUT_PASS_MAX_ENTRIES: usize = 4_000;
+const ARTIFACT_SEARCH_MAX_DEPTH: usize = 6;
+const ARTIFACT_RECENT_SUBDIR_CAP: usize = 64;
+const ARTIFACT_SEARCH_MAX_ENTRIES: usize = 12_000;
+const GIT_WORKTREE_ANCESTOR_MAX_DEPTH: usize = 16;
+const GIT_SIBLING_WORKTREE_CAP: usize = 64;
+const SEARCH_DEFAULT_LIMIT: usize = 50;
+const SEARCH_MAX_LIMIT: usize = 200;
+const SEARCH_MAX_QUERY_CHARS: usize = 256;
+const SEARCH_MAX_FILE_WALK_ENTRIES: usize = 50_000;
+const SEARCH_MAX_CONTENT_FILE_BYTES: u64 = 2 * 1024 * 1024;
+const SEARCH_MAX_MATCHES_PER_FILE: usize = 50;
+const SEARCH_MAX_SNIPPET_CHARS: usize = 240;
+const SEARCH_MAX_WALK_DEPTH: usize = 16;
+const SEARCH_THREADS_CAP: usize = 8;
+const EXACT_FILENAME_SCORE_BASE: u32 = 1_000_000;
+const PREFIX_FILENAME_SCORE_BASE: u32 = 500_000;
+const SUBSTR_FILENAME_SCORE_BASE: u32 = 250_000;
 
 #[derive(Debug, Clone)]
 pub struct ResolvedLocalFile {
@@ -1278,6 +1299,10 @@ fn ends_with_path_suffix(haystack: &str, suffix: &str) -> bool {
     haystack
         .strip_suffix(suffix)
         .is_some_and(|prefix| prefix.is_empty() || prefix.ends_with('/'))
+}
+
+fn is_secondary_output_dir(name: &str) -> bool {
+    matches!(name, ".works" | "dist" | "build" | "out")
 }
 
 fn is_ignored_workspace_dir(name: &str) -> bool {
@@ -1316,10 +1341,167 @@ fn is_ignored_workspace_dir(name: &str) -> bool {
     )
 }
 
+/// True when any path contains a `.agents` segment followed by a `credentials` segment
+/// (e.g. `~/.agents/credentials` or `~/.agents/<profile>/credentials`).
+fn is_private_agent_credentials_path(path: &std::path::Path) -> bool {
+    let mut saw_agents = false;
+    for comp in path.components() {
+        if let std::path::Component::Normal(s) = comp {
+            let low = s.to_string_lossy().to_ascii_lowercase();
+            if low == ".agents" {
+                saw_agents = true;
+            } else if saw_agents && low == "credentials" {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn is_path_blocked_by_security(
+    canon: &std::path::Path,
+    real_cfg: Option<&std::path::Path>,
+) -> Result<(), String> {
+    for comp in canon.components() {
+        if let std::path::Component::Normal(s) = comp {
+            if is_private_local_component(&s.to_string_lossy()) {
+                return Err("这个文件可能存有密钥，不在这里显示".into());
+            }
+        }
+    }
+    if is_private_agent_credentials_path(canon) {
+        return Err("这个文件可能存有密钥，不在这里显示".into());
+    }
+    if let Some(cfg) = real_cfg {
+        if canon.starts_with(cfg) {
+            return Err("这是 herdr-pocket 自己的设置目录，不在这里显示".into());
+        }
+    }
+    Ok(())
+}
+
+/// Zero-subprocess sibling git worktree discovery (<1ms): parses `.git` (file or dir)
+/// and `<git-common-dir>/worktrees/*/gitdir` to locate main + sibling worktree roots.
+fn discover_sibling_git_worktrees(real_cwd: &std::path::Path) -> Vec<std::path::PathBuf> {
+    let mut cur = Some(real_cwd);
+    let mut git_common_dir: Option<std::path::PathBuf> = None;
+    let mut main_root: Option<std::path::PathBuf> = None;
+
+    for _ in 0..GIT_WORKTREE_ANCESTOR_MAX_DEPTH {
+        let Some(dir) = cur else { break };
+        let dot_git = dir.join(".git");
+        if let Ok(meta) = fs::metadata(&dot_git) {
+            if meta.is_dir() {
+                git_common_dir = fs::canonicalize(&dot_git).ok().or(Some(dot_git));
+                main_root = fs::canonicalize(dir).ok().or_else(|| Some(dir.to_path_buf()));
+                break;
+            }
+            if meta.is_file() {
+                if let Ok(content) = fs::read_to_string(&dot_git) {
+                    if let Some(raw_gd) = content
+                        .lines()
+                        .find_map(|line| line.trim().strip_prefix("gitdir:"))
+                        .map(str::trim)
+                    {
+                        let gd_path = std::path::PathBuf::from(raw_gd);
+                        let wt_git_dir = if gd_path.is_absolute() {
+                            gd_path
+                        } else {
+                            dir.join(gd_path)
+                        };
+                        let wt_git_canon =
+                            fs::canonicalize(&wt_git_dir).unwrap_or(wt_git_dir.clone());
+                        let common = fs::read_to_string(wt_git_canon.join("commondir"))
+                            .ok()
+                            .and_then(|c| {
+                                let trimmed = c.trim();
+                                if trimmed.is_empty() {
+                                    None
+                                } else {
+                                    let p = std::path::PathBuf::from(trimmed);
+                                    let joined = if p.is_absolute() {
+                                        p
+                                    } else {
+                                        wt_git_canon.join(p)
+                                    };
+                                    Some(fs::canonicalize(&joined).unwrap_or(joined))
+                                }
+                            })
+                            .or_else(|| {
+                                let parent = wt_git_canon.parent()?;
+                                if parent.file_name().and_then(|s| s.to_str()) == Some("worktrees")
+                                {
+                                    parent.parent().map(std::path::Path::to_path_buf)
+                                } else {
+                                    None
+                                }
+                            });
+                        if let Some(cdir) = common {
+                            if let Some(parent) = cdir.parent() {
+                                main_root = fs::canonicalize(parent).ok();
+                            }
+                            git_common_dir = Some(cdir);
+                        }
+                    }
+                }
+                break;
+            }
+        }
+        cur = dir.parent();
+    }
+
+    let mut roots: Vec<std::path::PathBuf> = Vec::new();
+    let push_unique = |roots: &mut Vec<std::path::PathBuf>, cand: std::path::PathBuf| {
+        if cand != real_cwd && !roots.contains(&cand) && roots.len() < GIT_SIBLING_WORKTREE_CAP {
+            roots.push(cand);
+        }
+    };
+
+    if let Some(main) = main_root {
+        push_unique(&mut roots, main);
+    }
+
+    if let Some(common_dir) = git_common_dir {
+        let worktrees_dir = common_dir.join("worktrees");
+        if let Ok(rd) = fs::read_dir(&worktrees_dir) {
+            for entry in rd.flatten().take(GIT_SIBLING_WORKTREE_CAP * 2) {
+                if roots.len() >= GIT_SIBLING_WORKTREE_CAP {
+                    break;
+                }
+                let gitdir_file = entry.path().join("gitdir");
+                let Ok(raw) = fs::read_to_string(&gitdir_file) else {
+                    continue;
+                };
+                let trimmed = raw.trim();
+                if trimmed.is_empty() {
+                    continue;
+                }
+                let p = std::path::PathBuf::from(trimmed);
+                let dot_git_path = if p.is_absolute() {
+                    p
+                } else {
+                    entry.path().join(p)
+                };
+                let Some(wt_root) = dot_git_path.parent() else {
+                    continue;
+                };
+                if let Ok(canon_wt) = fs::canonicalize(wt_root) {
+                    if canon_wt.is_dir() {
+                        push_unique(&mut roots, canon_wt);
+                    }
+                }
+            }
+        }
+    }
+
+    roots
+}
+
 fn find_workspace_file_by_suffix(
     real_cwd: &std::path::Path,
     raw_suffix: &str,
     cfg_dir: Option<&std::path::Path>,
+    allow_output_dirs: bool,
 ) -> Option<std::path::PathBuf> {
     use std::collections::VecDeque;
 
@@ -1336,7 +1518,7 @@ fn find_workspace_file_by_suffix(
     }
     let clean_suffix = parts.join("/");
     let lower_suffix = clean_suffix.to_ascii_lowercase();
-    let allow_hidden_dirs = parts[0].starts_with('.');
+    let allow_hidden_dirs = parts[0].starts_with('.') || allow_output_dirs;
     let real_cfg = cfg_dir.map(|d| fs::canonicalize(d).unwrap_or_else(|_| d.to_path_buf()));
 
     let mut exact_best: Option<(usize, String, std::path::PathBuf)> = None;
@@ -1344,9 +1526,13 @@ fn find_workspace_file_by_suffix(
     let mut queue: VecDeque<(std::path::PathBuf, usize)> = VecDeque::new();
     queue.push_back((real_cwd.to_path_buf(), 0));
 
-    let max_depth = 8usize;
+    let max_depth = WORKSPACE_SUFFIX_MAX_DEPTH;
     let mut visited = 0usize;
-    let max_entries = 12_000usize;
+    let max_entries = if allow_output_dirs {
+        SECONDARY_OUTPUT_PASS_MAX_ENTRIES
+    } else {
+        WORKSPACE_SUFFIX_MAX_ENTRIES
+    };
 
     while let Some((dir, depth)) = queue.pop_front() {
         if visited >= max_entries {
@@ -1373,10 +1559,15 @@ fn find_workspace_file_by_suffix(
                 if depth + 1 >= max_depth {
                     continue;
                 }
-                if is_ignored_workspace_dir(&name) {
+                if is_ignored_workspace_dir(&name)
+                    && !(allow_output_dirs && is_secondary_output_dir(&name))
+                {
                     continue;
                 }
                 if !allow_hidden_dirs && name.starts_with('.') {
+                    continue;
+                }
+                if allow_output_dirs && name.starts_with('.') && !is_secondary_output_dir(&name) && !parts[0].starts_with('.') {
                     continue;
                 }
                 queue.push_back((full, depth + 1));
@@ -1405,10 +1596,8 @@ fn find_workspace_file_by_suffix(
             if !canon.starts_with(real_cwd) {
                 continue;
             }
-            if let Some(ref cfg) = real_cfg {
-                if canon.starts_with(cfg) {
-                    continue;
-                }
+            if is_path_blocked_by_security(&canon, real_cfg.as_deref()).is_err() {
+                continue;
             }
             let comp_depth = rel_str.matches('/').count();
             if is_exact {
@@ -1434,20 +1623,18 @@ fn find_workspace_file_by_suffix(
     exact_best.or(ci_best).map(|(_, _, p)| p)
 }
 
-/// Bounded depth-3 lookup inside standard local Agent artifact / uploaded-file roots
-/// (`~/.local/state/herdr-pocket/files`, `~/.local/state/herdr-core`, `~/.gemini/antigravity*/brain`,
-/// `~/.claude`, `~/.codex`) so clicking bare filenames or truncated relative references from ChatUI
-/// resolves cleanly while strictly respecting private-file and config-dir boundaries.
-fn find_artifact_file_by_suffix(
+/// Bounded depth-6 lookup inside standard local Agent artifact / uploaded-file roots
+/// (`~/.local/state/herdr-pocket/files`, `~/.local/state/herdr-pocket/attachments`,
+/// `~/.local/state/herdr-core`, `~/.gemini/antigravity*/brain`, `~/.claude`, `~/.codex`),
+/// sorting top-level `brain/` UUID subdirectories by `mtime DESC` (top 64 first).
+fn find_artifact_file_in_roots(
     raw_target: &std::path::Path,
+    roots: &[std::path::PathBuf],
     cfg_dir: Option<&std::path::Path>,
 ) -> Option<std::path::PathBuf> {
     use std::collections::VecDeque;
 
-    let home = crate::home_dir()?;
-    let norm = raw_target
-        .to_string_lossy()
-        .replace('\\', "/");
+    let norm = raw_target.to_string_lossy().replace('\\', "/");
     let segs: Vec<&str> = norm
         .split('/')
         .filter(|s| !s.is_empty() && *s != "." && *s != "..")
@@ -1455,28 +1642,51 @@ fn find_artifact_file_by_suffix(
     if segs.is_empty() || segs.iter().any(|s| is_private_local_component(s)) {
         return None;
     }
-    let mut suffixes: Vec<String> = Vec::new();
+    let mut raw_suffixes: Vec<String> = Vec::new();
+    if segs.len() >= 4 {
+        raw_suffixes.push(segs[segs.len() - 4..].join("/"));
+    }
     if segs.len() >= 3 {
-        suffixes.push(segs[segs.len() - 3..].join("/").to_ascii_lowercase());
+        raw_suffixes.push(segs[segs.len() - 3..].join("/"));
     }
     if segs.len() >= 2 {
-        suffixes.push(segs[segs.len() - 2..].join("/").to_ascii_lowercase());
+        raw_suffixes.push(segs[segs.len() - 2..].join("/"));
     }
-    suffixes.push(segs[segs.len() - 1].to_ascii_lowercase());
+    raw_suffixes.push(segs[segs.len() - 1].to_string());
+
+    let suffixes_lower: Vec<String> = raw_suffixes
+        .iter()
+        .map(|s| s.to_ascii_lowercase())
+        .collect();
 
     let real_cfg = cfg_dir.map(|d| fs::canonicalize(d).unwrap_or_else(|_| d.to_path_buf()));
-    let roots = [
-        home.join(".local/state/herdr-pocket/files"),
-        home.join(".local/state/herdr-core/default/files"),
-        home.join(".local/state/herdr-core"),
-        home.join(".gemini/antigravity-cli/brain"),
-        home.join(".gemini/antigravity/brain"),
-        home.join(".claude"),
-        home.join(".codex"),
-    ];
 
+    // Tier A: O(1) direct join probe across known artifact roots.
+    for base in roots {
+        let Ok(real_base) = fs::canonicalize(base) else {
+            continue;
+        };
+        for sfx in &raw_suffixes {
+            let joined = real_base.join(sfx);
+            let Ok(canon) = fs::canonicalize(&joined) else {
+                continue;
+            };
+            if !canon.starts_with(&real_base) {
+                continue;
+            }
+            if is_path_blocked_by_security(&canon, real_cfg.as_deref()).is_err() {
+                continue;
+            }
+            if fs::metadata(&canon).is_ok_and(|m| m.is_file()) {
+                return Some(canon);
+            }
+        }
+    }
+
+    // Tier B: Bounded depth-6 BFS, sorting top-level subdirectories by `mtime DESC` (top 64 first)
+    // so recent `brain/<uuid>/...` artifacts are found immediately even with hundreds of old sessions.
     let mut best: Option<(usize, u128, std::path::PathBuf)> = None;
-    for base in &roots {
+    for base in roots {
         let Ok(real_base) = fs::canonicalize(base) else {
             continue;
         };
@@ -1484,19 +1694,25 @@ fn find_artifact_file_by_suffix(
         queue.push_back((real_base.clone(), 0));
         let mut visited = 0usize;
         while let Some((dir, depth)) = queue.pop_front() {
-            if visited >= 4_000 {
+            if visited >= ARTIFACT_SEARCH_MAX_ENTRIES {
                 break;
             }
             let Ok(rd) = fs::read_dir(&dir) else {
                 continue;
             };
+            let mut subdirs_to_rank: Vec<(u128, std::path::PathBuf)> = Vec::new();
+            let rank_top_subdirs = depth == 0;
             for entry in rd.flatten() {
                 visited += 1;
-                if visited > 4_000 {
+                if visited > ARTIFACT_SEARCH_MAX_ENTRIES {
                     break;
                 }
                 let name = entry.file_name().to_string_lossy().into_owned();
-                if name == ".system_generated" || name == "node_modules" || name == ".git" || is_private_local_component(&name) {
+                if name == ".system_generated"
+                    || name == "node_modules"
+                    || name == ".git"
+                    || is_private_local_component(&name)
+                {
                     continue;
                 }
                 let full = entry.path();
@@ -1504,17 +1720,30 @@ fn find_artifact_file_by_suffix(
                     continue;
                 };
                 if ft.is_dir() {
-                    if depth < 3 {
-                        queue.push_back((full, depth + 1));
+                    if depth < ARTIFACT_SEARCH_MAX_DEPTH {
+                        if rank_top_subdirs {
+                            let dir_mtime = fs::metadata(&full)
+                                .ok()
+                                .and_then(|m| m.modified().ok())
+                                .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                                .map(|d| d.as_millis())
+                                .unwrap_or(0);
+                            subdirs_to_rank.push((dir_mtime, full));
+                        } else {
+                            queue.push_back((full, depth + 1));
+                        }
                     }
                     continue;
                 }
                 if !ft.is_file() {
                     continue;
                 }
-                let full_lower = full.to_string_lossy().replace('\\', "/").to_ascii_lowercase();
+                let full_lower = full
+                    .to_string_lossy()
+                    .replace('\\', "/")
+                    .to_ascii_lowercase();
                 let mut matched_priority: Option<usize> = None;
-                for (si, sfx) in suffixes.iter().enumerate() {
+                for (si, sfx) in suffixes_lower.iter().enumerate() {
                     if ends_with_path_suffix(&full_lower, sfx) {
                         matched_priority = Some(si);
                         break;
@@ -1529,16 +1758,8 @@ fn find_artifact_file_by_suffix(
                 if !canon.starts_with(&real_base) {
                     continue;
                 }
-                if canon.components().any(|c| match c {
-                    std::path::Component::Normal(s) => is_private_local_component(&s.to_string_lossy()),
-                    _ => false,
-                }) {
+                if is_path_blocked_by_security(&canon, real_cfg.as_deref()).is_err() {
                     continue;
-                }
-                if let Some(ref cfg) = real_cfg {
-                    if canon.starts_with(cfg) {
-                        continue;
-                    }
                 }
                 let mtime_ms = fs::metadata(&canon)
                     .ok()
@@ -1554,10 +1775,94 @@ fn find_artifact_file_by_suffix(
                     best = Some((prio, mtime_ms, canon));
                 }
             }
+            if rank_top_subdirs && !subdirs_to_rank.is_empty() {
+                subdirs_to_rank.sort_by(|a, b| b.0.cmp(&a.0));
+                for (_, sub) in subdirs_to_rank.into_iter().take(ARTIFACT_RECENT_SUBDIR_CAP) {
+                    queue.push_back((sub, 1));
+                }
+            }
         }
     }
 
     best.map(|(_, _, p)| p)
+}
+
+fn find_artifact_file_by_suffix(
+    raw_target: &std::path::Path,
+    cfg_dir: Option<&std::path::Path>,
+) -> Option<std::path::PathBuf> {
+    let home = crate::home_dir()?;
+    let roots = [
+        home.join(".local/state/herdr-pocket/files"),
+        home.join(".local/state/herdr-pocket/attachments"),
+        home.join(".local/state/herdr-core/default/files"),
+        home.join(".local/state/herdr-core"),
+        home.join(".gemini/antigravity-cli/brain"),
+        home.join(".gemini/antigravity/brain"),
+        home.join(".claude"),
+        home.join(".codex"),
+    ];
+    find_artifact_file_in_roots(raw_target, &roots, cfg_dir)
+}
+
+fn build_trailing_suffix_cascade(
+    raw_target: &std::path::Path,
+    cwd_expanded: Option<&std::path::Path>,
+    real_cwd: Option<&std::path::Path>,
+) -> Vec<String> {
+    let mut suffixes: Vec<String> = Vec::new();
+    let mut push_unique = |s: String| {
+        let trimmed = s.trim_matches('/').to_string();
+        if !trimmed.is_empty() && !suffixes.contains(&trimmed) {
+            suffixes.push(trimmed);
+        }
+    };
+
+    if !raw_target.is_absolute() {
+        push_unique(raw_target.to_string_lossy().replace('\\', "/"));
+    } else {
+        if let Some(base) = cwd_expanded {
+            if let Ok(rel) = raw_target.strip_prefix(base) {
+                push_unique(rel.to_string_lossy().replace('\\', "/"));
+            }
+        }
+        if let Some(rcwd) = real_cwd {
+            if let Ok(rel) = raw_target.strip_prefix(rcwd) {
+                push_unique(rel.to_string_lossy().replace('\\', "/"));
+            }
+        }
+    }
+
+    let norm = raw_target.to_string_lossy().replace('\\', "/");
+    let segs: Vec<&str> = norm
+        .split('/')
+        .filter(|s| !s.is_empty() && *s != "." && *s != "..")
+        .collect();
+    if segs.len() >= 3 {
+        push_unique(segs[segs.len() - 3..].join("/"));
+    }
+    if segs.len() >= 2 {
+        push_unique(segs[segs.len() - 2..].join("/"));
+    }
+    if let Some(last) = segs.last() {
+        push_unique((*last).to_string());
+    }
+    suffixes
+}
+
+fn join_candidate_path(
+    target: &std::path::Path,
+    cwd_expanded: Option<&std::path::Path>,
+) -> std::path::PathBuf {
+    if target.is_absolute() {
+        target.to_path_buf()
+    } else if let Some(base) = cwd_expanded {
+        base.join(target)
+    } else if let Some(home) = crate::home_dir() {
+        home.join(target)
+    } else {
+        target.to_path_buf()
+    }
 }
 
 fn resolve_safe_local_target_inner(
@@ -1565,87 +1870,153 @@ fn resolve_safe_local_target_inner(
     path: &str,
     cfg_dir: Option<&std::path::Path>,
 ) -> Result<(std::path::PathBuf, Option<std::path::PathBuf>, fs::Metadata), String> {
-    let raw_target = expand_home_path(path)?;
     let cwd_expanded = cwd
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .map(expand_home_path)
         .transpose()?;
+    let real_cfg = cfg_dir.map(|d| fs::canonicalize(d).unwrap_or_else(|_| d.to_path_buf()));
 
-    let candidate = if raw_target.is_absolute() {
-        raw_target.clone()
-    } else if let Some(ref base) = cwd_expanded {
-        base.join(&raw_target)
-    } else if let Some(home) = crate::home_dir() {
-        home.join(&raw_target)
+    // 1. Try literal file:// + ~ expansion first so disk filenames containing literal `#`, `?`, or `%20` match directly.
+    let literal_hit = expand_home_path_literal(path)
+        .ok()
+        .and_then(|lit_target| fs::canonicalize(join_candidate_path(&lit_target, cwd_expanded.as_deref())).ok());
+
+    let raw_target = expand_home_path(path)?;
+    let candidate = join_candidate_path(&raw_target, cwd_expanded.as_deref());
+
+    let canon = if let Some(c) = literal_hit {
+        c
+    } else if let Ok(c) = fs::canonicalize(&candidate) {
+        c
     } else {
-        raw_target.clone()
-    };
-
-    let canon = match fs::canonicalize(&candidate) {
-        Ok(c) => c,
-        Err(_) => {
-            // Fallback for pre-stripped percent-encoded file paths (e.g. `/Users/.../%E5%BC%B9...mp4`)
-            // while still checking literal `%` filenames first above.
-            let decoded_hit = if path.contains('%') {
-                let decoded_str = decode_file_uri_percent(path);
-                if decoded_str != path {
-                    expand_home_path(&decoded_str).ok().and_then(|alt_target| {
-                        let alt_candidate = if alt_target.is_absolute() {
-                            alt_target
-                        } else if let Some(ref base) = cwd_expanded {
-                            base.join(&alt_target)
-                        } else if let Some(home) = crate::home_dir() {
-                            home.join(&alt_target)
-                        } else {
-                            alt_target
-                        };
-                        fs::canonicalize(&alt_candidate).ok()
-                    })
-                } else {
-                    None
-                }
+        // 2. Fallback for pre-stripped percent-encoded file paths (e.g. `/Users/.../%E5%BC%B9...mp4`)
+        // while still checking literal `%` filenames first above.
+        let decoded_alt_target = if path.contains('%') {
+            let decoded_str = decode_file_uri_percent(path);
+            if decoded_str != path {
+                expand_home_path(&decoded_str).ok()
             } else {
                 None
-            };
-            if let Some(c) = decoded_hit {
-                c
-            } else {
-                let ws_hit = if let Some(ref base_dir) = cwd_expanded {
-                    fs::canonicalize(base_dir).ok().and_then(|real_cwd| {
-                        let suffix = if !raw_target.is_absolute() {
-                            Some(raw_target.to_string_lossy().into_owned())
-                        } else if let Ok(rel) = raw_target.strip_prefix(base_dir) {
-                            Some(rel.to_string_lossy().into_owned())
-                        } else if let Ok(rel) = raw_target.strip_prefix(&real_cwd) {
-                            Some(rel.to_string_lossy().into_owned())
-                        } else {
-                            None
-                        };
-                        suffix.and_then(|sfx| find_workspace_file_by_suffix(&real_cwd, &sfx, cfg_dir))
-                    })
-                } else {
-                    None
-                };
-                ws_hit
-                    .or_else(|| find_artifact_file_by_suffix(&raw_target, cfg_dir))
-                    .ok_or_else(|| "没有这个文件或目录".to_string())?
             }
+        } else {
+            None
+        };
+        let decoded_hit = decoded_alt_target.as_ref().and_then(|alt_target| {
+            fs::canonicalize(join_candidate_path(alt_target, cwd_expanded.as_deref())).ok()
+        });
+
+        if let Some(c) = decoded_hit {
+            c
+        } else {
+            let real_cwd = cwd_expanded
+                .as_deref()
+                .and_then(|base| fs::canonicalize(base).ok());
+            let mut suffixes = build_trailing_suffix_cascade(
+                decoded_alt_target.as_deref().unwrap_or(&raw_target),
+                cwd_expanded.as_deref(),
+                real_cwd.as_deref(),
+            );
+            if decoded_alt_target.is_some() {
+                for sfx in build_trailing_suffix_cascade(
+                    &raw_target,
+                    cwd_expanded.as_deref(),
+                    real_cwd.as_deref(),
+                ) {
+                    if !suffixes.contains(&sfx) {
+                        suffixes.push(sfx);
+                    }
+                }
+            }
+            let sibling_worktrees = real_cwd
+                .as_deref()
+                .map(discover_sibling_git_worktrees)
+                .unwrap_or_default();
+
+            let mut found: Option<std::path::PathBuf> = None;
+
+            // 3A. O(1) direct join of trailing suffixes in cwd and sibling git worktrees.
+            if found.is_none() {
+                let mut search_roots: Vec<&std::path::Path> = Vec::new();
+                if let Some(ref rcwd) = real_cwd {
+                    search_roots.push(rcwd.as_path());
+                }
+                for wt in &sibling_worktrees {
+                    search_roots.push(wt.as_path());
+                }
+                'direct: for root_dir in &search_roots {
+                    for sfx in &suffixes {
+                        if sfx.split('/').any(|seg| seg == ".." || is_private_local_component(seg)) {
+                            continue;
+                        }
+                        let probe = root_dir.join(sfx);
+                        if let Ok(c) = fs::canonicalize(&probe) {
+                            if c.starts_with(root_dir)
+                                && is_path_blocked_by_security(&c, real_cfg.as_deref()).is_ok()
+                                && fs::metadata(&c).is_ok_and(|m| m.is_file())
+                            {
+                                found = Some(c);
+                                break 'direct;
+                            }
+                        }
+                    }
+                }
+            }
+
+            // 3B. Fast primary BFS in cwd across suffix cascade (skipping heavy ignored dirs).
+            if found.is_none() {
+                if let Some(ref rcwd) = real_cwd {
+                    for sfx in &suffixes {
+                        if let Some(hit) = find_workspace_file_by_suffix(rcwd, sfx, cfg_dir, false) {
+                            found = Some(hit);
+                            break;
+                        }
+                    }
+                }
+            }
+
+            // 3C. Fast primary BFS in sibling git worktrees across suffix cascade.
+            if found.is_none() {
+                'wt_primary: for wt in &sibling_worktrees {
+                    for sfx in &suffixes {
+                        if let Some(hit) = find_workspace_file_by_suffix(wt, sfx, cfg_dir, false) {
+                            found = Some(hit);
+                            break 'wt_primary;
+                        }
+                    }
+                }
+            }
+
+            // 3D. Artifact / brain/ search (depth-6, mtime DESC top 64 subdirs first).
+            if found.is_none() {
+                found = find_artifact_file_by_suffix(&raw_target, cfg_dir);
+            }
+
+            // 3E. Bounded secondary pass allowing `.works`, `dist`, `build`, `out` inside cwd and sibling worktrees.
+            if found.is_none() {
+                let mut secondary_roots: Vec<&std::path::Path> = Vec::new();
+                if let Some(ref rcwd) = real_cwd {
+                    secondary_roots.push(rcwd.as_path());
+                }
+                for wt in &sibling_worktrees {
+                    secondary_roots.push(wt.as_path());
+                }
+                'secondary: for root_dir in secondary_roots {
+                    for sfx in &suffixes {
+                        if let Some(hit) = find_workspace_file_by_suffix(root_dir, sfx, cfg_dir, true)
+                        {
+                            found = Some(hit);
+                            break 'secondary;
+                        }
+                    }
+                }
+            }
+
+            found.ok_or_else(|| "没有这个文件或目录".to_string())?
         }
     };
-    for comp in canon.components() {
-        if let std::path::Component::Normal(s) = comp {
-            if is_private_local_component(&s.to_string_lossy()) {
-                return Err("这个文件可能存有密钥，不在这里显示".into());
-            }
-        }
-    }
-    if let Some(cfg_dir) = cfg_dir {
-        let real_cfg = fs::canonicalize(cfg_dir).unwrap_or_else(|_| cfg_dir.to_path_buf());
-        if canon.starts_with(&real_cfg) {
-            return Err("这是 herdr-pocket 自己的设置目录，不在这里显示".into());
-        }
-    }
+
+    is_path_blocked_by_security(&canon, real_cfg.as_deref())?;
 
     let meta = fs::metadata(&canon).map_err(|e| format!("无法读取文件信息：{e}"))?;
     Ok((canon, cwd_expanded, meta))
@@ -2460,13 +2831,29 @@ pub async fn hrp_skill_action(
 
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
+pub struct LocalDirEntry {
+    pub name: String,
+    pub path: String,
+    pub kind: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub size: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub mtime: Option<i64>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
 pub struct LocalFileSlice {
     pub path: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub resolved_path: Option<String>,
     pub size: u64,
     pub mtime: i64,
     pub binary: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub kind: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub entries: Option<Vec<LocalDirEntry>>,
     pub truncated: bool,
     pub offset: u64,
     pub bytes: usize,
@@ -2566,35 +2953,59 @@ fn strip_prefix_ascii_ci<'a>(s: &'a str, prefix: &str) -> Option<&'a str> {
     s.get(pb.len()..)
 }
 
-fn expand_home_path(raw: &str) -> Result<std::path::PathBuf, String> {
-    let raw_trimmed = raw.trim();
-    let owned: String;
-    let trimmed: &str = if let Some(mut rest) = strip_prefix_ascii_ci(raw_trimmed, "file://") {
-        if let Some(after_host) = strip_prefix_ascii_ci(rest, "localhost") {
-            if after_host.starts_with('/') {
-                rest = after_host;
-            }
+fn normalize_file_uri_prefix(raw_trimmed: &str) -> Option<String> {
+    let mut rest = strip_prefix_ascii_ci(raw_trimmed, "file://")?;
+    if let Some(after_host) = strip_prefix_ascii_ci(rest, "localhost") {
+        if after_host.starts_with('/') {
+            rest = after_host;
         }
-        let decoded = decode_file_uri_percent(rest);
-        let win_fixed = if let Some(win_rest) = decoded.strip_prefix('/') {
-            let wb = win_rest.as_bytes();
-            if wb.len() >= 2
-                && wb[0].is_ascii_alphabetic()
-                && wb[1] == b':'
-                && (wb.len() == 2 || matches!(wb[2], b'/' | b'\\'))
-            {
-                win_rest.to_string()
-            } else {
-                decoded
-            }
+    }
+    let decoded = decode_file_uri_percent(rest);
+    // Normalize `file:///~/...` or `file:///~` -> `~/...` or `~`
+    let tilde_fixed = if decoded == "/~" || decoded.starts_with("/~/") {
+        decoded[1..].to_string()
+    } else if !decoded.starts_with('/') && !decoded.starts_with('~') {
+        // Normalize 2-slash Unix absolute URIs such as `file://Users/...` -> `/Users/...`
+        const TWO_SLASH_ROOTS: &[&str] = &[
+            "Users/",
+            "home/",
+            "var/",
+            "tmp/",
+            "private/",
+            "opt/",
+            "etc/",
+            "Volumes/",
+            "mnt/",
+            "srv/",
+            "data/",
+            "workspace/",
+        ];
+        if TWO_SLASH_ROOTS.iter().any(|p| decoded.starts_with(p)) {
+            format!("/{decoded}")
         } else {
             decoded
-        };
-        owned = win_fixed;
-        owned.trim()
+        }
     } else {
-        raw_trimmed
+        decoded
     };
+    let win_fixed = if let Some(win_rest) = tilde_fixed.strip_prefix('/') {
+        let wb = win_rest.as_bytes();
+        if wb.len() >= 2
+            && wb[0].is_ascii_alphabetic()
+            && wb[1] == b':'
+            && (wb.len() == 2 || matches!(wb[2], b'/' | b'\\'))
+        {
+            win_rest.to_string()
+        } else {
+            tilde_fixed
+        }
+    } else {
+        tilde_fixed
+    };
+    Some(win_fixed)
+}
+
+fn expand_tilde_only(trimmed: &str) -> Result<std::path::PathBuf, String> {
     if trimmed.is_empty() || trimmed.contains('\0') {
         return Err("路径不对".into());
     }
@@ -2612,6 +3023,169 @@ fn expand_home_path(raw: &str) -> Result<std::path::PathBuf, String> {
         return Ok(home.join(rest));
     }
     Ok(std::path::PathBuf::from(trimmed))
+}
+
+fn expand_home_path_literal(raw: &str) -> Result<std::path::PathBuf, String> {
+    let raw_trimmed = raw.trim();
+    if let Some(uri_path) = normalize_file_uri_prefix(raw_trimmed) {
+        return expand_tilde_only(uri_path.trim());
+    }
+    expand_tilde_only(raw_trimmed)
+}
+
+fn ends_with_ext_hint(s: &str) -> bool {
+    let Some(base) = s.rsplit(['/', '\\']).next() else {
+        return false;
+    };
+    let Some((stem, ext)) = base.rsplit_once('.') else {
+        return false;
+    };
+    !stem.is_empty()
+        && !ext.is_empty()
+        && ext.len() <= 12
+        && ext
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+}
+
+fn strip_location_and_trailing_punct(input: &str) -> String {
+    let mut s = input
+        .replace(['\u{200B}', '\u{200C}', '\u{FEFF}', '\r', '\n'], "")
+        .trim()
+        .to_string();
+
+    // Strip symmetric or stray wrapper quotes/angle brackets (without eating internal parentheses)
+    while let Some(first) = s.chars().next() {
+        if matches!(first, '<' | '"' | '\'' | '`' | '\u{201c}' | '\u{2018}') {
+            s = s[first.len_utf8()..].to_string();
+        } else {
+            break;
+        }
+    }
+    while let Some(last) = s.chars().next_back() {
+        if matches!(
+            last,
+            '>' | '"'
+                | '\''
+                | '`'
+                | '\u{201d}'
+                | '\u{2019}'
+                | ','
+                | ';'
+                | '!'
+                | '?'
+                | '，'
+                | '。'
+                | '！'
+                | '？'
+                | '；'
+                | '：'
+                | '、'
+                | '）'
+                | '】'
+                | '》'
+                | '」'
+                | '』'
+        ) {
+            s.pop();
+        } else {
+            break;
+        }
+    }
+
+    // Re-handle `file://` if quotes previously hid the prefix
+    if let Some(uri_path) = normalize_file_uri_prefix(&s) {
+        s = uri_path;
+    }
+
+    // Strip `#L10`, `#L10-L20`, `#L10C5-L20C10`
+    if let Some(hash_idx) = s.rfind('#') {
+        let frag = &s[hash_idx + 1..];
+        let is_line_frag = frag
+            .strip_prefix(['L', 'l'])
+            .is_some_and(|rest| {
+                let mut seen_digit = false;
+                for ch in rest.chars() {
+                    if ch.is_ascii_digit() {
+                        seen_digit = true;
+                    } else if matches!(ch, 'C' | 'c' | '-' | 'L' | 'l') {
+                        continue;
+                    } else {
+                        return false;
+                    }
+                }
+                seen_digit
+            });
+        let prefix = &s[..hash_idx];
+        if is_line_frag || (!prefix.is_empty() && ends_with_ext_hint(prefix)) {
+            s.truncate(hash_idx);
+        }
+    }
+
+    // Strip `?query` only when preceded by a file extension (keeps literal `?` inside names intact)
+    if let Some(q_idx) = s.rfind('?') {
+        let prefix = &s[..q_idx];
+        if !prefix.is_empty() && ends_with_ext_hint(prefix) {
+            s.truncate(q_idx);
+        }
+    }
+
+    // Strip `(line)` or `(line,col)` suffix when preceded by a path/filename
+    if s.ends_with(')') {
+        if let Some(open_idx) = s.rfind('(') {
+            let inner = s[open_idx + 1..s.len() - 1].trim();
+            let valid_paren_loc = !inner.is_empty()
+                && inner.split(',').count() <= 2
+                && inner
+                    .split(',')
+                    .all(|part| !part.trim().is_empty() && part.trim().bytes().all(|b| b.is_ascii_digit()));
+            let prefix = &s[..open_idx];
+            if valid_paren_loc && !prefix.is_empty() && (ends_with_ext_hint(prefix) || prefix.contains('/')) {
+                s.truncate(open_idx);
+            }
+        }
+    }
+
+    // Strip `:line`, `:line:col`, `:line-endLine`, `:line:col-endLine` (never strip Windows `C:`)
+    loop {
+        let Some(colon_idx) = s.rfind(':') else {
+            break;
+        };
+        let prefix = &s[..colon_idx];
+        if prefix.is_empty()
+            || (prefix.len() == 1 && prefix.as_bytes()[0].is_ascii_alphabetic())
+        {
+            break;
+        }
+        let tail = &s[colon_idx + 1..];
+        let is_loc_tail = !tail.is_empty()
+            && tail.split('-').count() <= 2
+            && tail
+                .split('-')
+                .all(|seg| !seg.is_empty() && seg.bytes().all(|b| b.is_ascii_digit()));
+        if is_loc_tail {
+            s.truncate(colon_idx);
+            continue;
+        }
+        break;
+    }
+
+    // Strip trailing sentence period only when the remaining text already ends with a file extension (e.g. `foo.ts.`)
+    while s.ends_with('.') && s.len() > 2 {
+        let without_dot = &s[..s.len() - 1];
+        if ends_with_ext_hint(without_dot) {
+            s.pop();
+        } else {
+            break;
+        }
+    }
+
+    s.trim().to_string()
+}
+
+fn expand_home_path(raw: &str) -> Result<std::path::PathBuf, String> {
+    let cleaned = strip_location_and_trailing_punct(raw);
+    expand_tilde_only(&cleaned)
 }
 
 fn local_image_mime(ext: &str) -> Option<&'static str> {
@@ -2797,6 +3371,154 @@ pub fn read_local_file_sync(
     read_local_file_slice_sync(cwd, path, max_bytes, None)
 }
 
+fn format_local_display_path(
+    canon: &std::path::Path,
+    cwd_expanded: Option<&std::path::Path>,
+) -> String {
+    cwd_expanded
+        .and_then(|base| fs::canonicalize(base).ok())
+        .and_then(|real_cwd| {
+            canon.strip_prefix(&real_cwd).ok().map(|rel| {
+                rel.components()
+                    .map(|c| c.as_os_str().to_string_lossy())
+                    .collect::<Vec<_>>()
+                    .join("/")
+            })
+        })
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| canon.to_string_lossy().into_owned())
+}
+
+fn read_local_directory_slice_sync(
+    canon: &std::path::Path,
+    cwd_expanded: Option<&std::path::Path>,
+    meta: &fs::Metadata,
+    cfg_dir: Option<&std::path::Path>,
+) -> Result<LocalFileSlice, String> {
+    let real_cfg = cfg_dir.map(|d| fs::canonicalize(d).unwrap_or_else(|_| d.to_path_buf()));
+    let display_path = format_local_display_path(canon, cwd_expanded);
+    let resolved_path = canon.to_string_lossy().into_owned();
+    let mtime = meta
+        .modified()
+        .ok()
+        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+        .map(|d| d.as_millis() as i64)
+        .unwrap_or(0);
+
+    let rd = fs::read_dir(canon).map_err(|e| format!("读不了这个目录：{e}"))?;
+    let mut rows: Vec<(bool, String, LocalDirEntry)> = Vec::new();
+    for entry in rd.flatten() {
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if name.is_empty() || is_private_local_component(&name) {
+            continue;
+        }
+        let full = entry.path();
+        if is_private_agent_credentials_path(&full) {
+            continue;
+        }
+        if let Some(ref cfg) = real_cfg {
+            if full.starts_with(cfg) {
+                continue;
+            }
+        }
+        let Ok(ft) = entry.file_type() else {
+            continue;
+        };
+        let (kind, is_dir, size, entry_mtime) = if ft.is_symlink() {
+            match fs::canonicalize(&full) {
+                Ok(target)
+                    if is_path_blocked_by_security(&target, real_cfg.as_deref()).is_ok() =>
+                {
+                    match fs::metadata(&target) {
+                        Ok(m) if m.is_dir() => (
+                            "dir".to_string(),
+                            true,
+                            None,
+                            m.modified()
+                                .ok()
+                                .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                                .map(|d| d.as_millis() as i64),
+                        ),
+                        Ok(m) if m.is_file() => (
+                            "file".to_string(),
+                            false,
+                            Some(m.len()),
+                            m.modified()
+                                .ok()
+                                .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                                .map(|d| d.as_millis() as i64),
+                        ),
+                        _ => ("link".to_string(), false, None, None),
+                    }
+                }
+                _ => ("link".to_string(), false, None, None),
+            }
+        } else if ft.is_dir() {
+            let em = entry
+                .metadata()
+                .ok()
+                .and_then(|m| m.modified().ok())
+                .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                .map(|d| d.as_millis() as i64);
+            ("dir".to_string(), true, None, em)
+        } else if ft.is_file() {
+            let em_meta = entry.metadata().ok();
+            let sz = em_meta.as_ref().map(|m| m.len());
+            let em = em_meta
+                .and_then(|m| m.modified().ok())
+                .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                .map(|d| d.as_millis() as i64);
+            ("file".to_string(), false, sz, em)
+        } else {
+            continue;
+        };
+
+        let entry_path = if display_path.is_empty() || display_path == "." {
+            name.clone()
+        } else {
+            format!("{}/{}", display_path.trim_end_matches('/'), name)
+        };
+        let sort_key = name.to_ascii_lowercase();
+        rows.push((
+            !is_dir,
+            sort_key,
+            LocalDirEntry {
+                name,
+                path: entry_path,
+                kind,
+                size,
+                mtime: entry_mtime,
+            },
+        ));
+    }
+
+    rows.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)).then_with(|| a.2.name.cmp(&b.2.name)));
+    let truncated = rows.len() > LOCAL_DIR_MAX_ENTRIES;
+    let entries: Vec<LocalDirEntry> = rows
+        .into_iter()
+        .take(LOCAL_DIR_MAX_ENTRIES)
+        .map(|(_, _, e)| e)
+        .collect();
+
+    Ok(LocalFileSlice {
+        path: display_path,
+        resolved_path: Some(resolved_path),
+        size: 0,
+        mtime,
+        binary: false,
+        kind: Some("dir".into()),
+        entries: Some(entries),
+        truncated,
+        offset: 0,
+        bytes: 0,
+        text: None,
+        base64: None,
+        mime: None,
+        preview_html: None,
+        language: None,
+    })
+}
+
 pub(crate) fn read_local_file_slice_sync(
     cwd: Option<&str>,
     path: &str,
@@ -2805,22 +3527,50 @@ pub(crate) fn read_local_file_slice_sync(
 ) -> Result<LocalFileSlice, String> {
     use std::io::{Read, Seek, SeekFrom};
 
-    let resolved = resolve_safe_local_file(cwd, path)?;
-    let canon = resolved.canon;
-    let display_path = resolved.display_path;
-    let size = resolved.size;
-    let mtime = resolved.mtime;
-    let ext = resolved.ext;
-    let language = resolved.language;
+    let cfg_dir = crate::hostd_config_dir();
+    let (canon, cwd_expanded, meta) =
+        resolve_safe_local_target_inner(cwd, path, cfg_dir.as_deref())?;
+    if meta.is_dir() {
+        return read_local_directory_slice_sync(
+            &canon,
+            cwd_expanded.as_deref(),
+            &meta,
+            cfg_dir.as_deref(),
+        );
+    }
+    if !meta.is_file() {
+        return Err("这不是普通文件".into());
+    }
+
+    let size = meta.len();
+    let mtime = meta
+        .modified()
+        .ok()
+        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+        .map(|d| d.as_millis() as i64)
+        .unwrap_or(0);
+    let name = canon
+        .file_name()
+        .map(|s| s.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    let ext = canon
+        .extension()
+        .map(|s| s.to_string_lossy().to_ascii_lowercase())
+        .unwrap_or_default();
+    let language = local_language(&name, &ext).map(ToString::to_string);
+    let display_path = format_local_display_path(&canon, cwd_expanded.as_deref());
+    let resolved_path = Some(canon.to_string_lossy().into_owned());
 
     if let Some(mime) = local_image_mime(&ext) {
         if size > MAX_LOCAL_IMAGE_READ_BYTES {
             return Ok(LocalFileSlice {
                 path: display_path,
+                resolved_path,
                 size,
                 mtime,
                 binary: true,
                 kind: Some("image".into()),
+                entries: None,
                 truncated: true,
                 offset: 0,
                 bytes: 0,
@@ -2835,10 +3585,12 @@ pub(crate) fn read_local_file_slice_sync(
         let len = bytes.len();
         return Ok(LocalFileSlice {
             path: display_path,
+            resolved_path,
             size,
             mtime,
             binary: true,
             kind: Some("image".into()),
+            entries: None,
             truncated: false,
             offset: 0,
             bytes: len,
@@ -2854,10 +3606,12 @@ pub(crate) fn read_local_file_slice_sync(
         if size > MAX_LOCAL_MEDIA_READ_BYTES {
             return Ok(LocalFileSlice {
                 path: display_path,
+                resolved_path,
                 size,
                 mtime,
                 binary: true,
                 kind: Some(kind.into()),
+                entries: None,
                 truncated: true,
                 offset: 0,
                 bytes: 0,
@@ -2872,10 +3626,12 @@ pub(crate) fn read_local_file_slice_sync(
         let len = bytes.len();
         return Ok(LocalFileSlice {
             path: display_path,
+            resolved_path,
             size,
             mtime,
             binary: true,
             kind: Some(kind.into()),
+            entries: None,
             truncated: false,
             offset: 0,
             bytes: len,
@@ -2891,10 +3647,12 @@ pub(crate) fn read_local_file_slice_sync(
         if size > MAX_LOCAL_OFFICE_READ_BYTES {
             return Ok(LocalFileSlice {
                 path: display_path,
+                resolved_path,
                 size,
                 mtime,
                 binary: true,
                 kind: Some(kind.into()),
+                entries: None,
                 truncated: true,
                 offset: 0,
                 bytes: 0,
@@ -2922,10 +3680,12 @@ pub(crate) fn read_local_file_slice_sync(
         };
         return Ok(LocalFileSlice {
             path: display_path,
+            resolved_path,
             size,
             mtime,
             binary: ext != "rtf" || text.is_none(),
             kind: Some(kind.into()),
+            entries: None,
             truncated: false,
             offset: 0,
             bytes: len,
@@ -2955,10 +3715,12 @@ pub(crate) fn read_local_file_slice_sync(
         if looks_binary_local(&sniff_buf) {
             return Ok(LocalFileSlice {
                 path: display_path,
+                resolved_path,
                 size,
                 mtime,
                 binary: true,
                 kind: Some("binary".into()),
+                entries: None,
                 truncated: false,
                 offset: 0,
                 bytes: 0,
@@ -2978,10 +3740,12 @@ pub(crate) fn read_local_file_slice_sync(
     if start_offset >= size {
         return Ok(LocalFileSlice {
             path: display_path,
+            resolved_path,
             size,
             mtime,
             binary: false,
             kind: Some("text".into()),
+            entries: None,
             truncated: false,
             offset: start_offset,
             bytes: 0,
@@ -3037,10 +3801,12 @@ pub(crate) fn read_local_file_slice_sync(
 
     Ok(LocalFileSlice {
         path: display_path,
+        resolved_path,
         size,
         mtime,
         binary: false,
         kind: Some("text".into()),
+        entries: None,
         truncated,
         offset: start_offset,
         bytes: valid_len,
@@ -3050,6 +3816,593 @@ pub(crate) fn read_local_file_slice_sync(
         preview_html: None,
         language,
     })
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LocalSearchFileHit {
+    pub rel_path: String,
+    pub abs_path: String,
+    pub name: String,
+    pub score: u32,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub exact: Option<bool>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LocalSearchContentHit {
+    pub rel_path: String,
+    pub abs_path: String,
+    pub name: String,
+    pub line: u64,
+    pub column: usize,
+    pub text: String,
+    pub match_start: usize,
+    pub match_end: usize,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LocalSearchResult {
+    pub mode: String,
+    pub root: String,
+    pub engine: String,
+    pub took_ms: u64,
+    pub truncated: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub file_hits: Option<Vec<LocalSearchFileHit>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub content_hits: Option<Vec<LocalSearchContentHit>>,
+}
+
+fn resolve_safe_search_root(
+    root: &str,
+    cfg_dir: Option<&std::path::Path>,
+) -> Result<(std::path::PathBuf, Option<std::path::PathBuf>), String> {
+    let expanded = expand_home_path(root)?;
+    let canon = fs::canonicalize(&expanded).map_err(|_| "搜索目录不存在".to_string())?;
+    let real_cfg = cfg_dir.map(|d| fs::canonicalize(d).unwrap_or_else(|_| d.to_path_buf()));
+    is_path_blocked_by_security(&canon, real_cfg.as_deref())?;
+    let meta = fs::metadata(&canon).map_err(|e| format!("无法读取目录信息：{e}"))?;
+    if !meta.is_dir() {
+        return Err("搜索根目录不是文件夹".into());
+    }
+    Ok((canon, real_cfg))
+}
+
+fn utf16_len_of_str(s: &str) -> usize {
+    s.encode_utf16().count()
+}
+
+fn trim_snippet_around_match(
+    line_text: &str,
+    match_byte_start: usize,
+    match_byte_end: usize,
+) -> (String, usize, usize, usize) {
+    let safe_start = match_byte_start.min(line_text.len());
+    let safe_end = match_byte_end.min(line_text.len()).max(safe_start);
+    let col_1based = utf16_len_of_str(&line_text[..safe_start]) + 1;
+    let total_chars = line_text.chars().count();
+    if total_chars <= SEARCH_MAX_SNIPPET_CHARS {
+        let ms = utf16_len_of_str(&line_text[..safe_start]);
+        let me = utf16_len_of_str(&line_text[..safe_end]);
+        return (line_text.to_string(), col_1based, ms, me);
+    }
+
+    let char_offsets: Vec<usize> = line_text
+        .char_indices()
+        .map(|(b, _)| b)
+        .chain(std::iter::once(line_text.len()))
+        .collect();
+    let match_char_start = char_offsets
+        .binary_search(&safe_start)
+        .unwrap_or_else(|i| i.saturating_sub(1));
+    let lead_budget = SEARCH_MAX_SNIPPET_CHARS / 3;
+    let win_char_start = match_char_start.saturating_sub(lead_budget);
+    let win_char_end = (win_char_start + SEARCH_MAX_SNIPPET_CHARS).min(total_chars);
+    let byte_lo = char_offsets[win_char_start];
+    let byte_hi = char_offsets[win_char_end];
+    let slice = &line_text[byte_lo..byte_hi];
+
+    let has_prefix = win_char_start > 0;
+    let has_suffix = win_char_end < total_chars;
+    let mut out = String::with_capacity(slice.len() + 6);
+    if has_prefix {
+        out.push('…');
+    }
+    out.push_str(slice);
+    if has_suffix {
+        out.push('…');
+    }
+
+    let prefix_utf16 = usize::from(has_prefix);
+    let rel_start = safe_start.saturating_sub(byte_lo).min(slice.len());
+    let rel_end = safe_end.saturating_sub(byte_lo).min(slice.len()).max(rel_start);
+    let ms = prefix_utf16 + utf16_len_of_str(&slice[..rel_start]);
+    let me = prefix_utf16 + utf16_len_of_str(&slice[..rel_end]);
+    (out, col_1based, ms, me)
+}
+
+pub fn local_search_files_sync(
+    root: &str,
+    query: &str,
+    limit: Option<usize>,
+    include_hidden: Option<bool>,
+) -> Result<LocalSearchResult, String> {
+    use ignore::{WalkBuilder, WalkState};
+    use nucleo_matcher::pattern::{CaseMatching, Normalization, Pattern};
+    use nucleo_matcher::{Config, Matcher, Utf32Str};
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use std::sync::{Arc, Mutex};
+
+    let started = std::time::Instant::now();
+    let cfg_dir = crate::hostd_config_dir();
+    let (real_root, real_cfg) = resolve_safe_search_root(root, cfg_dir.as_deref())?;
+    let root_str = real_root.to_string_lossy().into_owned();
+
+    let clean_query: String = query.trim().chars().take(SEARCH_MAX_QUERY_CHARS).collect();
+    if clean_query.is_empty() {
+        return Ok(LocalSearchResult {
+            mode: "files".into(),
+            root: root_str,
+            engine: "rust-ignore".into(),
+            took_ms: 0,
+            truncated: false,
+            file_hits: Some(Vec::new()),
+            content_hits: None,
+        });
+    }
+
+    let capped_limit = limit
+        .unwrap_or(SEARCH_DEFAULT_LIMIT)
+        .clamp(1, SEARCH_MAX_LIMIT);
+    let show_hidden = include_hidden.unwrap_or(false);
+    let query_lower = clean_query.to_lowercase();
+    let threads = std::thread::available_parallelism()
+        .map(|n| n.get().clamp(1, SEARCH_THREADS_CAP))
+        .unwrap_or(4);
+
+    let pattern = Arc::new(Pattern::parse(
+        &clean_query,
+        CaseMatching::Smart,
+        Normalization::Smart,
+    ));
+    let visited = Arc::new(AtomicUsize::new(0));
+    let walk_truncated = Arc::new(AtomicBool::new(false));
+    let all_hits: Arc<Mutex<Vec<LocalSearchFileHit>>> = Arc::new(Mutex::new(Vec::new()));
+
+    let filter_cfg = real_cfg.clone();
+    let mut builder = WalkBuilder::new(&real_root);
+    builder
+        .hidden(!show_hidden)
+        .git_ignore(true)
+        .git_global(true)
+        .git_exclude(true)
+        .max_depth(Some(SEARCH_MAX_WALK_DEPTH))
+        .threads(threads)
+        .filter_entry(move |entry| {
+            if entry.depth() == 0 {
+                return true;
+            }
+            let name = entry.file_name().to_string_lossy();
+            if name == ".git" || name == "node_modules" || is_private_local_component(&name) {
+                return false;
+            }
+            let p = entry.path();
+            if is_private_agent_credentials_path(p) {
+                return false;
+            }
+            if let Some(ref cfg) = filter_cfg {
+                if p.starts_with(cfg) {
+                    return false;
+                }
+            }
+            true
+        });
+
+    struct ThreadHitsFlusher {
+        local: Vec<LocalSearchFileHit>,
+        shared: Arc<Mutex<Vec<LocalSearchFileHit>>>,
+    }
+    impl Drop for ThreadHitsFlusher {
+        fn drop(&mut self) {
+            if !self.local.is_empty() {
+                if let Ok(mut guard) = self.shared.lock() {
+                    guard.append(&mut self.local);
+                }
+            }
+        }
+    }
+
+    let root_arc = Arc::new(real_root);
+    let query_raw_arc = Arc::new(clean_query);
+    let query_low_arc = Arc::new(query_lower);
+
+    builder.build_parallel().run(|| {
+        let pattern = Arc::clone(&pattern);
+        let visited = Arc::clone(&visited);
+        let walk_truncated = Arc::clone(&walk_truncated);
+        let root_arc = Arc::clone(&root_arc);
+        let query_raw_arc = Arc::clone(&query_raw_arc);
+        let query_low_arc = Arc::clone(&query_low_arc);
+        let mut matcher = Matcher::new(Config::DEFAULT.match_paths());
+        let mut utf32_buf: Vec<char> = Vec::with_capacity(256);
+        let mut flusher = ThreadHitsFlusher {
+            local: Vec::new(),
+            shared: Arc::clone(&all_hits),
+        };
+
+        Box::new(move |entry_res| {
+            let Ok(entry) = entry_res else {
+                return WalkState::Continue;
+            };
+            if entry.depth() == 0 {
+                return WalkState::Continue;
+            }
+            let Some(ft) = entry.file_type() else {
+                return WalkState::Continue;
+            };
+            if !ft.is_file() {
+                return WalkState::Continue;
+            }
+            if visited.fetch_add(1, Ordering::Relaxed) >= SEARCH_MAX_FILE_WALK_ENTRIES {
+                walk_truncated.store(true, Ordering::Relaxed);
+                return WalkState::Quit;
+            }
+            let path = entry.path();
+            let Ok(rel) = path.strip_prefix(root_arc.as_path()) else {
+                return WalkState::Continue;
+            };
+            let rel_path = rel
+                .components()
+                .map(|c| c.as_os_str().to_string_lossy())
+                .collect::<Vec<_>>()
+                .join("/");
+            if rel_path.is_empty() {
+                return WalkState::Continue;
+            }
+            let name = entry.file_name().to_string_lossy().into_owned();
+            let name_lower = name.to_lowercase();
+
+            let fuzzy_score = pattern
+                .score(Utf32Str::new(&rel_path, &mut utf32_buf), &mut matcher)
+                .unwrap_or(0);
+
+            let (exact, score) = if name_lower == *query_low_arc {
+                let exact_case_bonus = u32::from(name == *query_raw_arc) * 10_000;
+                let depth_bonus = 5_000u32.saturating_sub((rel_path.len() as u32).min(5_000));
+                (
+                    Some(true),
+                    EXACT_FILENAME_SCORE_BASE
+                        .saturating_add(exact_case_bonus)
+                        .saturating_add(depth_bonus)
+                        .saturating_add(fuzzy_score),
+                )
+            } else if name_lower.starts_with(query_low_arc.as_str()) {
+                let len_bonus = 5_000u32.saturating_sub((name.len() as u32).min(5_000));
+                (
+                    None,
+                    PREFIX_FILENAME_SCORE_BASE
+                        .saturating_add(len_bonus)
+                        .saturating_add(fuzzy_score),
+                )
+            } else if name_lower.contains(query_low_arc.as_str()) {
+                (
+                    None,
+                    SUBSTR_FILENAME_SCORE_BASE.saturating_add(fuzzy_score),
+                )
+            } else if fuzzy_score > 0 {
+                (None, fuzzy_score)
+            } else {
+                return WalkState::Continue;
+            };
+
+            flusher.local.push(LocalSearchFileHit {
+                rel_path,
+                abs_path: path.to_string_lossy().into_owned(),
+                name,
+                score,
+                exact,
+            });
+            if flusher.local.len() >= 128 {
+                if let Ok(mut guard) = flusher.shared.lock() {
+                    guard.append(&mut flusher.local);
+                }
+            }
+            WalkState::Continue
+        })
+    });
+
+    let mut hits = match Arc::try_unwrap(all_hits) {
+        Ok(m) => m.into_inner().unwrap_or_default(),
+        Err(arc) => arc.lock().map(|g| g.clone()).unwrap_or_default(),
+    };
+    hits.sort_by(|a, b| {
+        b.exact
+            .unwrap_or(false)
+            .cmp(&a.exact.unwrap_or(false))
+            .then_with(|| b.score.cmp(&a.score))
+            .then_with(|| a.rel_path.len().cmp(&b.rel_path.len()))
+            .then_with(|| a.rel_path.cmp(&b.rel_path))
+    });
+    let truncated = walk_truncated.load(Ordering::Relaxed) || hits.len() > capped_limit;
+    hits.truncate(capped_limit);
+
+    Ok(LocalSearchResult {
+        mode: "files".into(),
+        root: root_str,
+        engine: "rust-ignore".into(),
+        took_ms: started.elapsed().as_millis() as u64,
+        truncated,
+        file_hits: Some(hits),
+        content_hits: None,
+    })
+}
+
+pub fn local_search_content_sync(
+    root: &str,
+    query: &str,
+    limit: Option<usize>,
+    case_sensitive: Option<bool>,
+    include_hidden: Option<bool>,
+) -> Result<LocalSearchResult, String> {
+    use grep_matcher::Matcher;
+    use grep_regex::RegexMatcherBuilder;
+    use grep_searcher::{BinaryDetection, Searcher, SearcherBuilder, Sink, SinkMatch};
+    use ignore::{WalkBuilder, WalkState};
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use std::sync::{Arc, Mutex};
+
+    let started = std::time::Instant::now();
+    let cfg_dir = crate::hostd_config_dir();
+    let (real_root, real_cfg) = resolve_safe_search_root(root, cfg_dir.as_deref())?;
+    let root_str = real_root.to_string_lossy().into_owned();
+
+    let clean_query: String = query.trim().chars().take(SEARCH_MAX_QUERY_CHARS).collect();
+    if clean_query.is_empty() {
+        return Ok(LocalSearchResult {
+            mode: "content".into(),
+            root: root_str,
+            engine: "rust-ignore".into(),
+            took_ms: 0,
+            truncated: false,
+            file_hits: None,
+            content_hits: Some(Vec::new()),
+        });
+    }
+
+    let capped_limit = limit
+        .unwrap_or(SEARCH_DEFAULT_LIMIT)
+        .clamp(1, SEARCH_MAX_LIMIT);
+    let want_case_sensitive = case_sensitive.unwrap_or(false);
+    let show_hidden = include_hidden.unwrap_or(false);
+    let threads = std::thread::available_parallelism()
+        .map(|n| n.get().clamp(1, SEARCH_THREADS_CAP))
+        .unwrap_or(4);
+
+    let matcher = Arc::new(
+        RegexMatcherBuilder::new()
+            .fixed_strings(true)
+            .case_insensitive(!want_case_sensitive)
+            .build(&clean_query)
+            .map_err(|e| format!("构建搜索模式失败：{e}"))?,
+    );
+
+    let total_hits = Arc::new(AtomicUsize::new(0));
+    let truncated_flag = Arc::new(AtomicBool::new(false));
+    let collected: Arc<Mutex<Vec<LocalSearchContentHit>>> = Arc::new(Mutex::new(Vec::new()));
+
+    struct ContentSink<'a, M: Matcher> {
+        matcher: &'a M,
+        rel_path: String,
+        abs_path: String,
+        name: String,
+        file_hits: usize,
+        capped_limit: usize,
+        total_hits: &'a AtomicUsize,
+        truncated_flag: &'a AtomicBool,
+        out: Vec<LocalSearchContentHit>,
+    }
+
+    impl<M: Matcher> Sink for ContentSink<'_, M> {
+        type Error = std::io::Error;
+
+        fn matched(
+            &mut self,
+            _searcher: &Searcher,
+            mat: &SinkMatch<'_>,
+        ) -> Result<bool, Self::Error> {
+            let prev = self.total_hits.fetch_add(1, Ordering::Relaxed);
+            if prev >= self.capped_limit {
+                self.truncated_flag.store(true, Ordering::Relaxed);
+                return Ok(false);
+            }
+            let raw_bytes = mat.bytes();
+            let mut end_trim = raw_bytes.len();
+            while end_trim > 0 && matches!(raw_bytes[end_trim - 1], b'\n' | b'\r') {
+                end_trim -= 1;
+            }
+            let trimmed_bytes = &raw_bytes[..end_trim];
+            let line_text = String::from_utf8_lossy(trimmed_bytes);
+            let (b_start, b_end) = self
+                .matcher
+                .find(line_text.as_bytes())
+                .ok()
+                .flatten()
+                .map(|m| (m.start(), m.end()))
+                .unwrap_or((0, 0));
+            let (snippet, column, match_start, match_end) =
+                trim_snippet_around_match(&line_text, b_start, b_end);
+            self.out.push(LocalSearchContentHit {
+                rel_path: self.rel_path.clone(),
+                abs_path: self.abs_path.clone(),
+                name: self.name.clone(),
+                line: mat.line_number().unwrap_or(1),
+                column,
+                text: snippet,
+                match_start,
+                match_end,
+            });
+            self.file_hits += 1;
+            if self.file_hits >= SEARCH_MAX_MATCHES_PER_FILE {
+                return Ok(false);
+            }
+            Ok(true)
+        }
+    }
+
+    let filter_cfg = real_cfg.clone();
+    let mut builder = WalkBuilder::new(&real_root);
+    builder
+        .hidden(!show_hidden)
+        .git_ignore(true)
+        .git_global(true)
+        .git_exclude(true)
+        .max_depth(Some(SEARCH_MAX_WALK_DEPTH))
+        .threads(threads)
+        .filter_entry(move |entry| {
+            if entry.depth() == 0 {
+                return true;
+            }
+            let name = entry.file_name().to_string_lossy();
+            if name == ".git" || name == "node_modules" || is_private_local_component(&name) {
+                return false;
+            }
+            let p = entry.path();
+            if is_private_agent_credentials_path(p) {
+                return false;
+            }
+            if let Some(ref cfg) = filter_cfg {
+                if p.starts_with(cfg) {
+                    return false;
+                }
+            }
+            true
+        });
+
+    let root_arc = Arc::new(real_root);
+    builder.build_parallel().run(|| {
+        let matcher = Arc::clone(&matcher);
+        let total_hits = Arc::clone(&total_hits);
+        let truncated_flag = Arc::clone(&truncated_flag);
+        let collected = Arc::clone(&collected);
+        let root_arc = Arc::clone(&root_arc);
+        let mut searcher = SearcherBuilder::new()
+            .binary_detection(BinaryDetection::quit(b'\x00'))
+            .line_number(true)
+            .build();
+
+        Box::new(move |entry_res| {
+            if total_hits.load(Ordering::Relaxed) >= capped_limit {
+                return WalkState::Quit;
+            }
+            let Ok(entry) = entry_res else {
+                return WalkState::Continue;
+            };
+            if entry.depth() == 0 {
+                return WalkState::Continue;
+            }
+            let Some(ft) = entry.file_type() else {
+                return WalkState::Continue;
+            };
+            if !ft.is_file() {
+                return WalkState::Continue;
+            }
+            let path = entry.path();
+            if let Ok(meta) = entry.metadata() {
+                if meta.len() == 0 || meta.len() > SEARCH_MAX_CONTENT_FILE_BYTES {
+                    return WalkState::Continue;
+                }
+            }
+            let Ok(rel) = path.strip_prefix(root_arc.as_path()) else {
+                return WalkState::Continue;
+            };
+            let rel_path = rel
+                .components()
+                .map(|c| c.as_os_str().to_string_lossy())
+                .collect::<Vec<_>>()
+                .join("/");
+            if rel_path.is_empty() {
+                return WalkState::Continue;
+            }
+            let name = entry.file_name().to_string_lossy().into_owned();
+            let mut sink = ContentSink {
+                matcher: matcher.as_ref(),
+                rel_path,
+                abs_path: path.to_string_lossy().into_owned(),
+                name,
+                file_hits: 0,
+                capped_limit,
+                total_hits: total_hits.as_ref(),
+                truncated_flag: truncated_flag.as_ref(),
+                out: Vec::new(),
+            };
+            let _ = searcher.search_path(matcher.as_ref(), path, &mut sink);
+            if !sink.out.is_empty() {
+                if let Ok(mut guard) = collected.lock() {
+                    guard.append(&mut sink.out);
+                }
+            }
+            if total_hits.load(Ordering::Relaxed) >= capped_limit {
+                WalkState::Quit
+            } else {
+                WalkState::Continue
+            }
+        })
+    });
+
+    let mut hits = match Arc::try_unwrap(collected) {
+        Ok(m) => m.into_inner().unwrap_or_default(),
+        Err(arc) => arc.lock().map(|g| g.clone()).unwrap_or_default(),
+    };
+    hits.sort_by(|a, b| {
+        a.rel_path
+            .cmp(&b.rel_path)
+            .then_with(|| a.line.cmp(&b.line))
+            .then_with(|| a.column.cmp(&b.column))
+    });
+    let truncated = truncated_flag.load(Ordering::Relaxed) || hits.len() > capped_limit;
+    hits.truncate(capped_limit);
+
+    Ok(LocalSearchResult {
+        mode: "content".into(),
+        root: root_str,
+        engine: "rust-ignore".into(),
+        took_ms: started.elapsed().as_millis() as u64,
+        truncated,
+        file_hits: None,
+        content_hits: Some(hits),
+    })
+}
+
+#[tauri::command]
+pub async fn local_search_files(
+    root: String,
+    query: String,
+    limit: Option<usize>,
+    include_hidden: Option<bool>,
+) -> Result<LocalSearchResult, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        local_search_files_sync(&root, &query, limit, include_hidden)
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+pub async fn local_search_content(
+    root: String,
+    query: String,
+    limit: Option<usize>,
+    case_sensitive: Option<bool>,
+    include_hidden: Option<bool>,
+) -> Result<LocalSearchResult, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        local_search_content_sync(&root, &query, limit, case_sensitive, include_hidden)
+    })
+    .await
+    .map_err(|e| e.to_string())?
 }
 
 #[tauri::command]
@@ -4452,5 +5805,241 @@ mod tests {
         assert!(issue_mem_html_preview_url("large-preview.html", &nine_mb_html).is_ok());
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn local_search_files_ranks_exact_first_respects_gitignore_and_blocks_secrets() {
+        let dir = std::env::temp_dir().join(format!(
+            "hp-cmd-search-files-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join(".git")).unwrap();
+        std::fs::create_dir_all(dir.join("apps/desktop/src")).unwrap();
+        std::fs::create_dir_all(dir.join("docs/releases")).unwrap();
+        std::fs::create_dir_all(dir.join("ignored_dir")).unwrap();
+        std::fs::create_dir_all(dir.join(".ssh")).unwrap();
+        std::fs::create_dir_all(dir.join(".agents/demo/credentials")).unwrap();
+
+        std::fs::write(dir.join(".gitignore"), "ignored_dir/\n*.log\n").unwrap();
+        std::fs::write(dir.join("apps/desktop/src/WorkbenchView.tsx"), "export {};\n").unwrap();
+        std::fs::write(dir.join("apps/desktop/src/WorkbenchViewHelper.tsx"), "export {};\n").unwrap();
+        std::fs::write(dir.join("docs/releases/README.md"), "# releases\n").unwrap();
+        std::fs::write(dir.join("README.md"), "# root\n").unwrap();
+        std::fs::write(dir.join("ignored_dir/README.md"), "ignored\n").unwrap();
+        std::fs::write(dir.join("debug.log"), "ignored log\n").unwrap();
+        std::fs::write(dir.join(".env"), "SECRET=1\n").unwrap();
+        std::fs::write(dir.join(".ssh/id_ed25519"), "PRIVATE\n").unwrap();
+        std::fs::write(dir.join(".agents/demo/credentials/vault.json"), "{}\n").unwrap();
+
+        let res = super::local_search_files_sync(
+            &dir.to_string_lossy(),
+            "WorkbenchView.tsx",
+            Some(20),
+            Some(true),
+        )
+        .unwrap();
+        assert_eq!(res.mode, "files");
+        assert_eq!(res.engine, "rust-ignore");
+        let hits = res.file_hits.unwrap();
+        assert!(!hits.is_empty());
+        assert_eq!(hits[0].name, "WorkbenchView.tsx");
+        assert_eq!(hits[0].exact, Some(true));
+
+        let readme = super::local_search_files_sync(
+            &dir.to_string_lossy(),
+            "README.md",
+            Some(20),
+            Some(true),
+        )
+        .unwrap();
+        let readme_hits = readme.file_hits.unwrap();
+        assert_eq!(readme_hits[0].rel_path, "README.md");
+        assert!(readme_hits.iter().all(|h| !h.rel_path.contains("ignored_dir")));
+
+        // Security boundaries: .env, .ssh, .agents/**/credentials MUST NEVER appear even with include_hidden=true
+        for secret_q in [".env", "id_ed25519", "vault.json"] {
+            let sec = super::local_search_files_sync(
+                &dir.to_string_lossy(),
+                secret_q,
+                Some(20),
+                Some(true),
+            )
+            .unwrap();
+            assert!(
+                sec.file_hits.unwrap().is_empty(),
+                "secret query {secret_q} must return 0 hits"
+            );
+        }
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn local_search_content_returns_exact_lines_utf16_columns_and_skips_binary_large_and_secrets() {
+        let dir = std::env::temp_dir().join(format!(
+            "hp-cmd-search-content-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join(".git")).unwrap();
+        std::fs::create_dir_all(dir.join("src")).unwrap();
+        std::fs::create_dir_all(dir.join(".agents/profile/credentials")).unwrap();
+
+        std::fs::write(
+            dir.join("src/demo.ts"),
+            "const a = 1;\n// 中文前缀 NeedleToken 后缀\nconst b = 'needletoken';\n",
+        )
+        .unwrap();
+        // Binary file with NUL bytes containing the same token must be skipped
+        std::fs::write(dir.join("src/bin.dat"), b"\x00\x01NeedleToken\x00").unwrap();
+        // >2 MiB file must be skipped
+        let mut huge = vec![b'a'; 2 * 1024 * 1024 + 128];
+        huge.extend_from_slice(b"\nNeedleToken\n");
+        std::fs::write(dir.join("src/huge.txt"), &huge).unwrap();
+        // Secret files must be skipped
+        std::fs::write(dir.join(".env"), "KEY=NeedleToken\n").unwrap();
+        std::fs::write(
+            dir.join(".agents/profile/credentials/tok.json"),
+            "{\"k\":\"NeedleToken\"}\n",
+        )
+        .unwrap();
+
+        let ci = super::local_search_content_sync(
+            &dir.to_string_lossy(),
+            "NeedleToken",
+            Some(20),
+            Some(false),
+            Some(true),
+        )
+        .unwrap();
+        assert_eq!(ci.mode, "content");
+        assert_eq!(ci.engine, "rust-ignore");
+        let hits = ci.content_hits.unwrap();
+        assert_eq!(hits.len(), 2);
+        assert_eq!(hits[0].rel_path, "src/demo.ts");
+        assert_eq!(hits[0].line, 2);
+        // "// 中文前缀 " = 8 UTF-16 code units -> 1-based column 9
+        assert_eq!(hits[0].column, 9);
+        assert_eq!(hits[0].match_start, 8);
+        assert_eq!(hits[0].match_end, 8 + "NeedleToken".len());
+        assert_eq!(hits[1].line, 3);
+
+        let cs = super::local_search_content_sync(
+            &dir.to_string_lossy(),
+            "NeedleToken",
+            Some(20),
+            Some(true),
+            Some(true),
+        )
+        .unwrap();
+        assert_eq!(cs.content_hits.unwrap().len(), 1);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn hardens_file_jump_worktrees_artifacts_secondary_output_dirs_and_directory_view() {
+        use std::time::{Duration, SystemTime};
+
+        let root = std::env::temp_dir().join(format!(
+            "hp-cmd-hardened-jump-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        let main_repo = root.join("main-repo");
+        let sibling_wt = root.join("wt-sibling");
+        let worktree_meta = main_repo.join(".git/worktrees/wt-sibling");
+        std::fs::create_dir_all(main_repo.join("src")).unwrap();
+        std::fs::create_dir_all(main_repo.join(".works/demo")).unwrap();
+        std::fs::create_dir_all(&worktree_meta).unwrap();
+        std::fs::create_dir_all(sibling_wt.join("docs/releases")).unwrap();
+
+        std::fs::write(
+            worktree_meta.join("gitdir"),
+            format!("{}\n", sibling_wt.join(".git").display()),
+        )
+        .unwrap();
+        std::fs::write(
+            sibling_wt.join(".git"),
+            format!("gitdir: {}\n", worktree_meta.display()),
+        )
+        .unwrap();
+        std::fs::write(
+            sibling_wt.join("docs/releases/v0.3.36-beta.5.md"),
+            "# Beta 5\n",
+        )
+        .unwrap();
+        std::fs::write(main_repo.join(".works/demo/preview.html"), "<h1>works</h1>").unwrap();
+        std::fs::write(main_repo.join("src/index.ts"), "export const ok = true;\n").unwrap();
+
+        let main_cwd = main_repo.to_string_lossy().into_owned();
+        let wt_cwd = sibling_wt.to_string_lossy().into_owned();
+
+        // 1. Sibling git worktree lookup (zero subprocess)
+        let wt_hit = read_local_file_sync(Some(&main_cwd), "v0.3.36-beta.5.md", None).unwrap();
+        assert!(wt_hit.text.as_deref().unwrap_or("").contains("Beta 5"));
+        assert!(wt_hit.resolved_path.is_some());
+
+        // 2. Secondary `.works` pass when primary pass misses
+        let works_hit = read_local_file_sync(Some(&main_cwd), "preview.html", None).unwrap();
+        assert!(works_hit.text.as_deref().unwrap_or("").contains("works"));
+
+        // 3. Path normalization: file://Users/..., #anchor, :line-endLine, trailing CJK punct
+        let abs_idx = main_repo.join("src/index.ts").to_string_lossy().into_owned();
+        let two_slash = format!("file://{}#overview", abs_idx.trim_start_matches('/'));
+        let n1 = read_local_file_sync(Some(&main_cwd), &two_slash, None).unwrap();
+        assert!(n1.text.as_deref().unwrap_or("").contains("ok = true"));
+        let n2 = read_local_file_sync(Some(&main_cwd), "src/index.ts:1-2。", None).unwrap();
+        assert!(n2.text.as_deref().unwrap_or("").contains("ok = true"));
+
+        // 4. Directory read returns structured kind="dir" with sorted entries
+        let dir_slice = read_local_file_sync(Some(&main_cwd), "src", None).unwrap();
+        assert_eq!(dir_slice.kind.as_deref(), Some("dir"));
+        assert!(!dir_slice.binary);
+        let entries = dir_slice.entries.unwrap();
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].name, "index.ts");
+        assert_eq!(entries[0].kind, "file");
+        // While resolve_safe_local_file still rejects dirs
+        assert!(resolve_safe_local_file(Some(&main_cwd), "src").is_err());
+
+        // 5. Reverse worktree lookup (from sibling worktree back into main repo)
+        let main_from_wt = read_local_file_sync(Some(&wt_cwd), "src/index.ts", None).unwrap();
+        assert!(main_from_wt.text.as_deref().unwrap_or("").contains("ok = true"));
+
+        // 6. Artifact brain/ lookup: depth-6 + 80 sibling UUID dirs sorted by mtime DESC
+        let brain = root.join("brain");
+        std::fs::create_dir_all(&brain).unwrap();
+        for idx in 0..80usize {
+            let sub = brain.join(format!("uuid-{idx:03}"));
+            std::fs::create_dir_all(&sub).unwrap();
+        }
+        // Make uuid-079 newest and place target at depth 4 inside it
+        let target_dir = brain.join("uuid-079/scratch/accept_media/h5");
+        std::fs::create_dir_all(&target_dir).unwrap();
+        let clip_path = target_dir.join("clip.mp4");
+        std::fs::write(&clip_path, b"ftypmp42").unwrap();
+        let _ = filetime_touch_newer(&brain.join("uuid-079"), SystemTime::now() + Duration::from_secs(60));
+        let art_hit = super::find_artifact_file_in_roots(
+            std::path::Path::new("scratch/accept_media/h5/clip.mp4"),
+            std::slice::from_ref(&brain),
+            None,
+        );
+        assert!(art_hit.is_some());
+        assert_eq!(
+            art_hit.unwrap().file_name().and_then(|s| s.to_str()),
+            Some("clip.mp4")
+        );
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    fn filetime_touch_newer(dir: &std::path::Path, _t: std::time::SystemTime) -> std::io::Result<()> {
+        // Touching a child entry bumps directory mtime on all platforms without external crates.
+        let marker = dir.join(".mtime-bump");
+        std::fs::write(&marker, b"1")?;
+        let _ = std::fs::remove_file(&marker);
+        Ok(())
     }
 }

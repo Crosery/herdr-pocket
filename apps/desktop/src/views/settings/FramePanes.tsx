@@ -534,6 +534,10 @@ export function TerminalSettingsSection() {
         <ConfigIntStepper k="terminal.fontWeight" label="终端字重" step={100} />
       </SetRow>
       <ConfigSwitch k="terminal.cursorBlink" />
+      <ConfigSwitch
+        k="terminal.autoSwitchToChat"
+        about="在普通终端内启动 claude / codex / omp / gemini 等 Agent 时自动切到对话模式（默认关闭）"
+      />
     </>
   );
 }

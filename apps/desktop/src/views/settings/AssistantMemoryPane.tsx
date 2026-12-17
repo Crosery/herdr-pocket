@@ -4,12 +4,17 @@ import {
   ArrowLeft,
   ArrowUpRight,
   Bot,
+  Briefcase,
   Calendar,
   ChevronDown,
+  ChevronRight,
+  Clock,
+  Folder,
   GitBranch,
   History,
   Link2,
   List,
+  MessageCircle,
   MessageSquare,
   Pencil,
   Pin,
@@ -18,6 +23,7 @@ import {
   RefreshCw,
   Search,
   Trash2,
+  User,
   X,
 } from "lucide-react";
 import {
@@ -60,23 +66,30 @@ import {
   AUTHORITY_LABELS,
   EDGE_RELATION_LABELS,
   EDGE_RELATION_OPTIONS,
+  MAX_VISIBLE_DIR_CATEGORIES,
   MEMORY_CATEGORY_PRESETS,
   TEMPORAL_KIND_LABELS,
   TEMPORAL_KIND_OPTIONS,
   TIER_LABELS,
   VALIDITY_LABELS,
   VALIDITY_OPTIONS,
+  buildAssistantPortraitSummary,
+  buildMemoryDirectoryCategories,
   compareMemoryNodesCanonically,
   computeMemoryMeshLayout,
   computeMeshNeighborhood,
   filterMemoryNodes,
   formatEngineLabel,
   formatHopLabel,
+  formatHumanMemorySourceLabel,
   formatMemoryNodeSourceBrief,
   formatMemoryPercent,
   formatMemorySourceLabel,
   formatMemoryTimestamp,
+  stripMemoryMarkdownNoise,
+  type MemoryDirectoryCategory,
   type MemoryFilterKey,
+  type MemoryPortraitLensId,
 } from "../../lib/assistantMemoryGraph";
 import { closeSettingsFrame, openAgentTab, openTasksTab } from "../../shell/shellStore";
 import "../../styles/assistant-memory.css";
@@ -157,12 +170,23 @@ function parseTagsText(raw: string): string[] {
   return out;
 }
 
+function renderDirectoryCategoryIcon(cat: MemoryDirectoryCategory) {
+  const lens: MemoryPortraitLensId | undefined = cat.lensId;
+  if (lens === "persona") return <User size={14} />;
+  if (lens === "work") return <Briefcase size={14} />;
+  if (lens === "comms") return <MessageCircle size={14} />;
+  if (lens === "tasks") return <Clock size={14} />;
+  return <Folder size={14} />;
+}
+
 export function AssistantMemoryPane({
   initialView = "list",
   drawerMode = false,
+  initialCategoryId = null,
 }: {
   initialView?: MemoryViewMode;
   drawerMode?: boolean;
+  initialCategoryId?: string | null;
 } = {}) {
   const toast = useToast();
   const state = assistantMemoryStore.use((s) => s);
@@ -171,6 +195,8 @@ export function AssistantMemoryPane({
   const [queryInput, setQueryInput] = useState<string>(() => state.searchQuery);
   const [selectedId, setSelectedId] = useState<string | null>(null);
   const [drawerDetailOpen, setDrawerDetailOpen] = useState(false);
+  const [activeCategoryId, setActiveCategoryId] = useState<string | null>(initialCategoryId);
+  const [dirExpanded, setDirExpanded] = useState(false);
 
   // Create / Edit modal state
   const [editorMode, setEditorMode] = useState<"closed" | "create" | "edit">("closed");
@@ -270,6 +296,7 @@ export function AssistantMemoryPane({
       setResetModalOpen(false);
       setSelectedId(null);
       setDrawerDetailOpen(false);
+      setActiveCategoryId(null);
       toast(
         res.keptNodes > 0
           ? `已清理 ${res.removedNodes} 条噪声记忆与 ${res.removedEdges} 条连线，保留 ${res.keptNodes} 条核心偏好`
@@ -352,13 +379,54 @@ export function AssistantMemoryPane({
     [state.nodes],
   );
 
+  const portraitSummary = useMemo(
+    () => (drawerMode ? buildAssistantPortraitSummary(state.nodes) : null),
+    [drawerMode, state.nodes],
+  );
+
+  const directoryCategories = useMemo(
+    () => (drawerMode ? buildMemoryDirectoryCategories(state.nodes) : []),
+    [drawerMode, state.nodes],
+  );
+
+  const effectiveCategoryId = useMemo(() => {
+    if (!drawerMode || !activeCategoryId) return null;
+    if (activeCategoryId === "all") return "all";
+    return directoryCategories.some((c) => c.id === activeCategoryId) ? activeCategoryId : null;
+  }, [activeCategoryId, directoryCategories, drawerMode]);
+
+  const activeDirectoryCategory = useMemo(
+    () =>
+      effectiveCategoryId && effectiveCategoryId !== "all"
+        ? (directoryCategories.find((c) => c.id === effectiveCategoryId) ?? null)
+        : null,
+    [directoryCategories, effectiveCategoryId],
+  );
+
+  const drawerCategorySelectOptions = useMemo(() => {
+    if (!drawerMode) return [];
+    return [
+      { value: "all", label: "全部记忆", badge: String(state.nodes.length), group: "总览" },
+      ...directoryCategories.map((cat) => ({
+        value: cat.id,
+        label: cat.label,
+        badge: String(cat.count),
+        group: cat.kind === "lens" ? "核心维度" : "专题与项目",
+      })),
+    ];
+  }, [directoryCategories, drawerMode, state.nodes.length]);
+
   const filteredNodes = useMemo(() => {
     if (isSearchingActive) {
       const hitNodes = state.searchHits.map((h) => h.node);
-      return filter === "all" ? hitNodes : filterMemoryNodes(hitNodes, filter);
+      return filter === "all" || drawerMode ? hitNodes : filterMemoryNodes(hitNodes, filter);
+    }
+    if (drawerMode) {
+      if (activeDirectoryCategory) return activeDirectoryCategory.nodes;
+      return [...state.nodes].sort(compareMemoryNodesCanonically);
     }
     return filterMemoryNodes(state.nodes, filter).sort(compareMemoryNodesCanonically);
-  }, [filter, isSearchingActive, state.nodes, state.searchHits]);
+  }, [activeDirectoryCategory, drawerMode, filter, isSearchingActive, state.nodes, state.searchHits]);
 
   const effectiveSelectedId = useMemo(() => {
     if (selectedId && state.nodes.some((n) => n.id === selectedId)) {
@@ -643,78 +711,82 @@ export function AssistantMemoryPane({
         </PocketButton>
       </div>
 
-      {/* Quiet secondary bar: minimal 3 filters + understated count */}
-      <div className="amm-subbar">
-        <div className="amm-filters" role="group" aria-label="筛选记忆">
-          {filterItems.map((opt) => {
-            const active = filter === opt.id;
-            return (
-              <button
-                key={opt.id}
-                type="button"
-                className={`amm-filter-tab${active ? " is-active" : ""}`}
-                aria-pressed={active}
-                data-testid={`memory-filter-${opt.id}`}
-                onClick={() => setFilter(opt.id)}
-              >
-                <span>{opt.label}</span>
-                <span className="amm-filter-count">{opt.count}</span>
-              </button>
-            );
-          })}
-        </div>
-        <span
-          className="amm-quiet-summary"
-          data-testid="memory-stats-summary"
-          title={`云端记忆同步 · ${engineTooltip}`}
-        >
-          {drawerMode ? `${totalNodes} 条记忆` : `${totalNodes} 条记忆 · ${totalEdges} 关联`}
-        </span>
-      </div>
+      {/* Quiet secondary bar & governance metrics: full-page Settings mode only (drawer uses 2-level portrait directory) */}
+      {!drawerMode ? (
+        <>
+          <div className="amm-subbar">
+            <div className="amm-filters" role="group" aria-label="筛选记忆">
+              {filterItems.map((opt) => {
+                const active = filter === opt.id;
+                return (
+                  <button
+                    key={opt.id}
+                    type="button"
+                    className={`amm-filter-tab${active ? " is-active" : ""}`}
+                    aria-pressed={active}
+                    data-testid={`memory-filter-${opt.id}`}
+                    onClick={() => setFilter(opt.id)}
+                  >
+                    <span>{opt.label}</span>
+                    <span className="amm-filter-count">{opt.count}</span>
+                  </button>
+                );
+              })}
+            </div>
+            <span
+              className="amm-quiet-summary"
+              data-testid="memory-stats-summary"
+              title={`云端记忆同步 · ${engineTooltip}`}
+            >
+              {`${totalNodes} 条记忆 · ${totalEdges} 关联`}
+            </span>
+          </div>
 
-      {utilizationStats.total > 0 ? (
-        <div className="amm-util-bar" data-testid="memory-utilization-bar">
-          <div className="amm-util-metrics">
-            <span>长期沉淀 <strong>{utilizationStats.durable}</strong>（核心常驻 {utilizationStats.coreNodes} · 按需 {utilizationStats.archivalNodes}）</span>
-            <span className="amm-util-sep" aria-hidden="true">·</span>
-            <span>临时动态 <strong>{utilizationStats.transient}</strong></span>
-            <span className="amm-util-sep" aria-hidden="true">·</span>
-            <span>曾被召回 <strong>{utilizationStats.ratePct}%</strong>（{utilizationStats.recalled}/{utilizationStats.total}）</span>
-            <span className="amm-util-sep" aria-hidden="true">·</span>
-            <span>实际命中 <strong>{utilizationStats.effectivePct}%</strong></span>
-          </div>
-          <div className="amm-util-actions">
-            {utilizationStats.transient > 0 ? (
-              <PocketButton
-                size="sm"
-                variant="ghost"
-                data-testid="memory-prune-stale-btn"
-                disabled={pruningStale}
-                onClick={() => void handlePruneStale()}
-              >
-                <span>{pruningStale ? "归档中…" : "归档过期动态"}</span>
-              </PocketButton>
-            ) : null}
-            <PocketButton
-              size="sm"
-              variant="ghost"
-              data-testid="memory-consolidate-btn"
-              disabled={consolidating}
-              onClick={() => void handleConsolidate()}
-            >
-              <span>{consolidating ? "整理中…" : "睡眠整理"}</span>
-            </PocketButton>
-            <PocketButton
-              size="sm"
-              variant="ghost"
-              data-testid="memory-reset-btn"
-              disabled={resetting}
-              onClick={() => setResetModalOpen(true)}
-            >
-              <span>清空重建</span>
-            </PocketButton>
-          </div>
-        </div>
+          {utilizationStats.total > 0 ? (
+            <div className="amm-util-bar" data-testid="memory-utilization-bar">
+              <div className="amm-util-metrics">
+                <span>长期沉淀 <strong>{utilizationStats.durable}</strong>（核心常驻 {utilizationStats.coreNodes} · 按需 {utilizationStats.archivalNodes}）</span>
+                <span className="amm-util-sep" aria-hidden="true">·</span>
+                <span>临时动态 <strong>{utilizationStats.transient}</strong></span>
+                <span className="amm-util-sep" aria-hidden="true">·</span>
+                <span>曾被召回 <strong>{utilizationStats.ratePct}%</strong>（{utilizationStats.recalled}/{utilizationStats.total}）</span>
+                <span className="amm-util-sep" aria-hidden="true">·</span>
+                <span>实际命中 <strong>{utilizationStats.effectivePct}%</strong></span>
+              </div>
+              <div className="amm-util-actions">
+                {utilizationStats.transient > 0 ? (
+                  <PocketButton
+                    size="sm"
+                    variant="ghost"
+                    data-testid="memory-prune-stale-btn"
+                    disabled={pruningStale}
+                    onClick={() => void handlePruneStale()}
+                  >
+                    <span>{pruningStale ? "归档中…" : "归档过期动态"}</span>
+                  </PocketButton>
+                ) : null}
+                <PocketButton
+                  size="sm"
+                  variant="ghost"
+                  data-testid="memory-consolidate-btn"
+                  disabled={consolidating}
+                  onClick={() => void handleConsolidate()}
+                >
+                  <span>{consolidating ? "整理中…" : "睡眠整理"}</span>
+                </PocketButton>
+                <PocketButton
+                  size="sm"
+                  variant="ghost"
+                  data-testid="memory-reset-btn"
+                  disabled={resetting}
+                  onClick={() => setResetModalOpen(true)}
+                >
+                  <span>清空重建</span>
+                </PocketButton>
+              </div>
+            </div>
+          ) : null}
+        </>
       ) : null}
 
       {state.error ? (
@@ -726,14 +798,178 @@ export function AssistantMemoryPane({
         </div>
       ) : null}
 
-      {/* Mode A: Calm Editorial List + Detail (Default) */}
+      {/* Mode A: Drawer Scalable 2-Level Directory / Full-Page Editorial Master-Detail */}
       {viewMode === "list" ? (
-        filteredNodes.length === 0 ? (
+        drawerMode && !drawerDetailOpen && !isSearchingActive && !effectiveCategoryId ? (
+          state.nodes.length === 0 ? (
+            <div className="amm-empty-card" data-testid="assistant-memory-list">
+              <span>还没有记录，点右上角「新建」或聊天时让小羊记下</span>
+            </div>
+          ) : (
+            <div className="amm-drawer-overview">
+              {portraitSummary ? (
+                <section className="amm-portrait-hero" data-testid="memory-portrait-hero" aria-label="它眼中的你">
+                  <div className="amm-portrait-head">
+                    <span className="amm-portrait-eyebrow">它眼中的你</span>
+                    <span className="amm-portrait-count" data-testid="memory-stats-summary">
+                      {totalNodes} 条记忆
+                    </span>
+                  </div>
+                  <p className="amm-portrait-summary">{portraitSummary.headline}</p>
+                  {portraitSummary.chips.length > 0 ? (
+                    <div className="amm-portrait-chips">
+                      {portraitSummary.chips.map((chip) => (
+                        <span key={chip} className="amm-portrait-chip">
+                          {chip}
+                        </span>
+                      ))}
+                    </div>
+                  ) : null}
+                </section>
+              ) : null}
+
+              <section className="amm-dir-section" data-testid="memory-lens-grid" aria-label="记忆分类目录">
+                <div className="amm-dir-section-head">
+                  <span className="amm-dir-section-title">分类目录（{directoryCategories.length}）</span>
+                  <button
+                    type="button"
+                    className="amm-dir-all-btn"
+                    data-testid="memory-dir-view-all"
+                    onClick={() => {
+                      setActiveCategoryId("all");
+                      setDrawerDetailOpen(false);
+                    }}
+                  >
+                    查看全部
+                  </button>
+                </div>
+
+                <div className="amm-dir-list">
+                  {(dirExpanded
+                    ? directoryCategories
+                    : directoryCategories.slice(0, MAX_VISIBLE_DIR_CATEGORIES)
+                  ).map((cat) => (
+                    <button
+                      key={cat.id}
+                      type="button"
+                      className="amm-dir-row"
+                      data-testid={cat.testId}
+                      onClick={() => {
+                        setActiveCategoryId(cat.id);
+                        setDrawerDetailOpen(false);
+                      }}
+                    >
+                      <span className="amm-dir-row-icon" aria-hidden="true">
+                        {renderDirectoryCategoryIcon(cat)}
+                      </span>
+                      <span className="amm-dir-row-main">
+                        <span className="amm-dir-row-label">{cat.label}</span>
+                        <span className="amm-dir-row-preview truncate">
+                          {cat.preview || cat.description}
+                        </span>
+                      </span>
+                      <span className="amm-dir-row-right">
+                        <span className="amm-dir-row-count">{cat.count}</span>
+                        <ChevronRight size={14} className="amm-dir-row-chevron" aria-hidden="true" />
+                      </span>
+                    </button>
+                  ))}
+
+                  {directoryCategories.length > MAX_VISIBLE_DIR_CATEGORIES ? (
+                    <button
+                      type="button"
+                      className="amm-dir-expand-btn"
+                      data-testid="memory-lens-expand-more"
+                      aria-expanded={dirExpanded}
+                      onClick={() => setDirExpanded((prev) => !prev)}
+                    >
+                      <span>
+                        {dirExpanded
+                          ? `收起其余 ${directoryCategories.length - MAX_VISIBLE_DIR_CATEGORIES} 个分类`
+                          : `展开其余 ${directoryCategories.length - MAX_VISIBLE_DIR_CATEGORIES} 个分类`}
+                      </span>
+                      <ChevronDown
+                        size={13}
+                        className={`amm-dir-expand-chevron${dirExpanded ? " is-open" : ""}`}
+                        aria-hidden="true"
+                      />
+                    </button>
+                  ) : null}
+                </div>
+              </section>
+
+              <details className="amm-drawer-maint" data-testid="memory-drawer-maintenance">
+                <summary className="amm-more-summary">
+                  <span>整理与维护</span>
+                  <ChevronDown size={13} className="amm-more-chevron" />
+                </summary>
+                <div className="amm-drawer-maint-body">
+                  <div className="amm-util-actions">
+                    {utilizationStats.transient > 0 ? (
+                      <PocketButton
+                        size="sm"
+                        variant="ghost"
+                        data-testid="memory-prune-stale-btn"
+                        disabled={pruningStale}
+                        onClick={() => void handlePruneStale()}
+                      >
+                        <span>{pruningStale ? "归档中…" : "清理过期动态"}</span>
+                      </PocketButton>
+                    ) : null}
+                    <PocketButton
+                      size="sm"
+                      variant="ghost"
+                      data-testid="memory-consolidate-btn"
+                      disabled={consolidating}
+                      onClick={() => void handleConsolidate()}
+                    >
+                      <span>{consolidating ? "整理中…" : "睡眠整理"}</span>
+                    </PocketButton>
+                    <PocketButton
+                      size="sm"
+                      variant="ghost"
+                      data-testid="memory-reset-btn"
+                      disabled={resetting}
+                      onClick={() => setResetModalOpen(true)}
+                    >
+                      <span>清空重建</span>
+                    </PocketButton>
+                  </div>
+                </div>
+              </details>
+            </div>
+          )
+        ) : filteredNodes.length === 0 ? (
           <div className="amm-empty-card" data-testid="assistant-memory-list">
             <span>{isSearchingActive ? "没有找到相关记忆" : "还没有记录，点右上角「新建」或聊天时让小羊记下"}</span>
           </div>
         ) : (
         <div className={`amm-workspace${drawerMode ? " is-drawer-mode" : ""}`}>
+          {drawerMode && !drawerDetailOpen && !isSearchingActive && effectiveCategoryId ? (
+            <div className="amm-dir-subhead" data-testid="memory-dir-subhead">
+              <button
+                type="button"
+                className="amm-drawer-back"
+                data-testid="memory-dir-back-btn"
+                onClick={() => setActiveCategoryId(null)}
+              >
+                <ArrowLeft size={13} />
+                <span>全部分类</span>
+              </button>
+              <div className="amm-dir-select-wrap" data-testid="memory-category-select">
+                <PocketSelect
+                  size="sm"
+                  ariaLabel="切换记忆分类"
+                  value={effectiveCategoryId}
+                  options={drawerCategorySelectOptions}
+                  onValueChange={(nextId) => {
+                    setActiveCategoryId(nextId);
+                    setDrawerDetailOpen(false);
+                  }}
+                />
+              </div>
+            </div>
+          ) : null}
           {(!drawerMode || !drawerDetailOpen) ? (
           <div className="amm-list-col" data-testid="assistant-memory-list">
             {filteredNodes.map((node) => {
@@ -743,10 +979,17 @@ export function AssistantMemoryPane({
                   (acc, e) => (e.sourceId === node.id || e.targetId === node.id ? acc + 1 : acc),
                   0,
                 );
-                const excerpt =
+                const displayTitle = drawerMode
+                  ? stripMemoryMarkdownNoise(node.summary || node.fact)
+                  : node.summary || node.fact;
+                const rawExcerpt =
                   node.summary && node.fact && node.fact.trim() !== node.summary.trim()
                     ? node.fact.trim()
                     : null;
+                const excerpt = rawExcerpt ? stripMemoryMarkdownNoise(rawExcerpt) : null;
+                const metaSourceLabel = drawerMode
+                  ? formatHumanMemorySourceLabel(node)
+                  : formatMemoryNodeSourceBrief(node);
                 return (
                   <button
                     key={node.id}
@@ -761,7 +1004,7 @@ export function AssistantMemoryPane({
                     }}
                   >
                     <div className="amm-item-top">
-                      <span className="amm-item-title">{node.summary || node.fact}</span>
+                      <span className="amm-item-title">{displayTitle}</span>
                       {hit ? (
                         <span
                           className={`amm-hop-tag hop-${Math.min(2, hit.hop)}`}
@@ -778,15 +1021,12 @@ export function AssistantMemoryPane({
                     ) : null}
                     <div className="amm-item-meta">
                       <span>{node.category || "记忆"}</span>
-                      {(() => {
-                        const srcBrief = formatMemoryNodeSourceBrief(node);
-                        return srcBrief ? (
-                          <>
-                            <span>·</span>
-                            <span className="truncate">{srcBrief}</span>
-                          </>
-                        ) : null;
-                      })()}
+                      {metaSourceLabel ? (
+                        <>
+                          <span>·</span>
+                          <span className="truncate">{metaSourceLabel}</span>
+                        </>
+                      ) : null}
                       {drawerMode ? (
                         <>
                           <span>·</span>
@@ -1329,10 +1569,21 @@ export function AssistantMemoryPane({
           {selectedNode ? (
             <div className="amm-graph-footer">
               <div className="amm-graph-footer-text">
-                <strong>{selectedNode.summary || selectedNode.category || "已选记忆"}</strong>
-                <span>{selectedNode.fact}</span>
+                <strong>
+                  {drawerMode
+                    ? stripMemoryMarkdownNoise(selectedNode.summary || selectedNode.category || "已选记忆")
+                    : selectedNode.summary || selectedNode.category || "已选记忆"}
+                </strong>
+                <span>{drawerMode ? stripMemoryMarkdownNoise(selectedNode.fact) : selectedNode.fact}</span>
               </div>
-              <PocketButton size="sm" variant="soft" onClick={() => setViewMode("list")}>
+              <PocketButton
+                size="sm"
+                variant="soft"
+                onClick={() => {
+                  setViewMode("list");
+                  if (drawerMode) setDrawerDetailOpen(true);
+                }}
+              >
                 查看详情
               </PocketButton>
             </div>

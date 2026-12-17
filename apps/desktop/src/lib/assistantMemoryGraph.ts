@@ -56,6 +56,384 @@ export function formatMemoryNodeSourceBrief(node: AssistantMemoryNode): string |
   return null;
 }
 
+export type MemoryPortraitLensId = "persona" | "work" | "comms" | "tasks";
+
+export interface MemoryPortraitLensMeta {
+  id: MemoryPortraitLensId;
+  label: string;
+  description: string;
+}
+
+export const MEMORY_PORTRAIT_LENSES: readonly MemoryPortraitLensMeta[] = [
+  { id: "persona", label: "性格与兴趣", description: "个人习惯、生活品味与关注方向" },
+  { id: "work", label: "工作方式与规则", description: "项目约定、发版与编码纪律" },
+  { id: "comms", label: "沟通与协作", description: "汇报偏好、回复节奏与沟通边界" },
+  { id: "tasks", label: "在推任务与动态", description: "定时任务、进行中事项与阶段动态" },
+];
+
+export const MAX_VISIBLE_DIR_CATEGORIES = 6;
+const MAX_PORTRAIT_TRAIT_CHIPS = 4;
+const MAX_PORTRAIT_CHIP_CHARS = 14;
+const MAX_DYNAMIC_APPLIES_TO_CHARS = 16;
+const MIN_DYNAMIC_APPLIES_TO_COUNT = 2;
+
+const TASK_CATEGORY_RE = /^(?:任务|日程|待办|动态|进度|排期|定时|提醒|计划|里程碑)$/i;
+const COMMS_CATEGORY_RE = /^(?:沟通|表达|社交|回复|汇报|对外|群聊|人际|联系人|客户)$/i;
+const WORK_CATEGORY_RE = /^(?:工作|规则|规范|发布|发版|项目|工程|代码|测试|架构|开发|安全|红线|部署|约定|协作|技术)$/i;
+const PERSONA_CATEGORY_RE = /^(?:偏好|作息|日常|兴趣|生活|性格|饮食|习惯|爱好|娱乐|健康|旅行)$/i;
+
+const COMMS_KEYWORD_RE =
+  /沟通|回复风格|汇报|周报|飞书|群聊|私聊|互动卡片|禁扰|语气|称呼|对接|客户|同事|邮件|先给结论|摘要|同步进展/i;
+const WORK_KEYWORD_RE =
+  /规则|红线|规范|发布|发版|预发布|beta|测试|回归|门禁|代码|架构|仓库|分支|部署|上线|构建|打包|权限|安全|终端|接口|数据库|commit|git|release|\bci\b|\bpr\b/i;
+const TASK_PROGRESS_KEYWORD_RE = /正在推进|目前在|待跟进|排期|里程碑|阶段进展|进行中|今日|本周/i;
+
+const GENERIC_DIRECTORY_CATEGORIES = new Set([
+  "",
+  "记忆",
+  "偏好",
+  "作息",
+  "日常",
+  "项目",
+  "约定",
+  "协作",
+  "工作",
+  "规则",
+  "沟通",
+  "任务",
+  "动态",
+  "性格与兴趣",
+  "工作方式与规则",
+  "沟通与协作",
+  "在推任务与动态",
+]);
+
+/**
+ * Classifies a memory node into one of 4 human-readable personal portrait lenses,
+ * separating enduring traits/rules/communication habits from transient tasks & progress updates.
+ */
+export function classifyMemoryPortraitLens(node: AssistantMemoryNode): MemoryPortraitLensId {
+  const cat = (node.category ?? "").trim();
+  const tagText = (node.tags ?? []).join(" ");
+  const titleAndScope = `${node.summary ?? ""} ${node.appliesTo ?? ""}`;
+  const combined = `${cat} ${tagText} ${titleAndScope} ${node.fact ?? ""}`;
+
+  const hasTaskSource =
+    Boolean(node.linkedTaskIds && node.linkedTaskIds.length > 0) ||
+    Boolean(node.sources?.some((s) => s.kind === "calendar_task"));
+  if (hasTaskSource || TASK_CATEGORY_RE.test(cat)) {
+    return "tasks";
+  }
+
+  if (COMMS_CATEGORY_RE.test(cat)) {
+    return "comms";
+  }
+  if (cat === "协作" && COMMS_KEYWORD_RE.test(combined)) {
+    return "comms";
+  }
+  if (!PERSONA_CATEGORY_RE.test(cat) && COMMS_KEYWORD_RE.test(`${tagText} ${titleAndScope}`)) {
+    return "comms";
+  }
+
+  if (WORK_CATEGORY_RE.test(cat)) {
+    return "work";
+  }
+  if (node.temporalKind === "commitment" && WORK_KEYWORD_RE.test(combined)) {
+    return "work";
+  }
+  if (!PERSONA_CATEGORY_RE.test(cat) && WORK_KEYWORD_RE.test(`${tagText} ${node.summary ?? ""}`)) {
+    return "work";
+  }
+
+  if (
+    !PERSONA_CATEGORY_RE.test(cat) &&
+    (node.temporalKind === "episodic" ||
+      (node.temporalKind === "current_state" && !node.pinned) ||
+      TASK_PROGRESS_KEYWORD_RE.test(combined))
+  ) {
+    return "tasks";
+  }
+
+  return "persona";
+}
+
+/**
+ * Strips raw Markdown formatting noise (`**bold**`, `__bold__`, `# heading`, inline backticks,
+ * fenced code markers, links, list prefixes) so memory titles and excerpts read as clean human prose.
+ */
+export function stripMemoryMarkdownNoise(text: string): string {
+  if (!text) return "";
+  let out = text.replace(/\r\n?/g, "\n");
+  // Unwrap fenced code blocks while keeping inner content
+  out = out.replace(/```[^\n`]*\n([\s\S]*?)```/g, "$1");
+  out = out.replace(/```/g, "");
+  // Images & links -> readable label
+  out = out.replace(/!\[([^\]]*)\]\([^)]*\)/g, "$1");
+  out = out.replace(/\[([^\]]+)\]\([^)]*\)/g, "$1");
+  // Headings, blockquotes, and list prefixes at line starts
+  out = out.replace(/^[ \t]*#{1,6}[ \t]+/gm, "");
+  out = out.replace(/^[ \t]*>[ \t]?/gm, "");
+  out = out.replace(/^[ \t]*(?:[-*+]|\d+\.)[ \t]+/gm, "");
+  // Inline code, bold, italic, strikethrough (preserving snake_case identifiers)
+  out = out.replace(/`([^`\n]+)`/g, "$1");
+  out = out.replace(/\*\*([^*\n]+)\*\*/g, "$1");
+  out = out.replace(/(?<![A-Za-z0-9_])__([^_\n]+)__(?![A-Za-z0-9_])/g, "$1");
+  out = out.replace(/(?<!\*)\*([^*\n]+)\*(?!\*)/g, "$1");
+  out = out.replace(/(?<![A-Za-z0-9_])_([^_\n]+)_(?![A-Za-z0-9_])/g, "$1");
+  out = out.replace(/~~([^~\n]+)~~/g, "$1");
+  // Normalize whitespace into clean single-spaced prose
+  out = out.replace(/[ \t]*\n+[ \t]*/g, " ").replace(/[ \t]{2,}/g, " ");
+  return out.trim();
+}
+
+/** Plain human-readable source label for drawer memory cards. */
+export function formatHumanMemorySourceLabel(node: AssistantMemoryNode): string {
+  const src = primaryMemorySource(node);
+  if (src?.kind === "agent_turn") {
+    const detail = src.spaceName || src.agentTitle || src.harness;
+    return detail ? `从 Agent 提炼 · ${detail}` : "从 Agent 提炼";
+  }
+  if (src?.kind === "calendar_task" || (node.linkedTaskIds && node.linkedTaskIds.length > 0)) {
+    return "定时任务";
+  }
+  if (src?.kind === "manual" || (!src && node.authority === "owner")) {
+    return "你亲自交代";
+  }
+  if (node.authority === "owner" && (src?.kind === "chat" || src?.kind === "voice")) {
+    return "你亲自交代";
+  }
+  return "对话中记住";
+}
+
+function clipPortraitPhrase(raw: string, maxChars: number): string {
+  const clean = stripMemoryMarkdownNoise(raw).replace(/[。！？；，、,.!?;:]+$/g, "").trim();
+  const chars = Array.from(clean);
+  if (chars.length <= maxChars) return clean;
+  return `${chars.slice(0, maxChars - 1).join("")}…`;
+}
+
+export interface AssistantPortraitSummary {
+  headline: string;
+  chips: string[];
+  durableCount: number;
+  activeLensCount: number;
+}
+
+/**
+ * Synthesizes a concise, jargon-free 1-sentence portrait summary ("它眼中的你")
+ * plus up to 4 trait chips from pinned/durable persona, work, and comms memories.
+ */
+export function buildAssistantPortraitSummary(nodes: readonly AssistantMemoryNode[]): AssistantPortraitSummary {
+  if (nodes.length === 0) {
+    return {
+      headline: "还没有认识你的记录，聊几次或手动添加后，这里会渐渐拼出它眼中的你。",
+      chips: [],
+      durableCount: 0,
+      activeLensCount: 0,
+    };
+  }
+
+  const activeLenses = new Set<MemoryPortraitLensId>();
+  const enduring: AssistantMemoryNode[] = [];
+  for (const node of nodes) {
+    const lens = classifyMemoryPortraitLens(node);
+    activeLenses.add(lens);
+    if (node.validity === "historical" || node.validity === "disputed") continue;
+    if (lens === "persona" || lens === "work" || lens === "comms") {
+      enduring.push(node);
+    }
+  }
+
+  const ranked = [...enduring].sort((a, b) => {
+    if (a.pinned !== b.pinned) return a.pinned ? -1 : 1;
+    const ownerA = a.authority === "owner" ? 1 : 0;
+    const ownerB = b.authority === "owner" ? 1 : 0;
+    if (ownerA !== ownerB) return ownerB - ownerA;
+    return compareMemoryNodesCanonically(a, b);
+  });
+
+  const chips: string[] = [];
+  const seenChip = new Set<string>();
+  for (const node of ranked) {
+    const candidate = clipPortraitPhrase(node.summary || node.fact, MAX_PORTRAIT_CHIP_CHARS);
+    if (!candidate) continue;
+    const key = candidate.toLowerCase();
+    if (seenChip.has(key)) continue;
+    seenChip.add(key);
+    chips.push(candidate);
+    if (chips.length >= MAX_PORTRAIT_TRAIT_CHIPS) break;
+  }
+
+  let headline: string;
+  if (chips.length >= 2) {
+    headline = `记住你看重「${chips[0]}」和「${chips[1]}」等习惯，对话与协作时会顺着你的节奏来。`;
+  } else if (chips.length === 1) {
+    headline = `记住你「${chips[0]}」，会在日常对话和安排里自然配合你的习惯。`;
+  } else {
+    headline = `目前整理了 ${nodes.length} 条近期任务与动态，多聊几次后会逐步记住你的长期习惯。`;
+  }
+
+  return {
+    headline,
+    chips,
+    durableCount: ranked.length,
+    activeLensCount: activeLenses.size,
+  };
+}
+
+export interface MemoryDirectoryCategory {
+  id: string;
+  kind: "lens" | "topic";
+  lensId?: MemoryPortraitLensId;
+  label: string;
+  description: string;
+  nodes: AssistantMemoryNode[];
+  count: number;
+  preview: string;
+  pinnedCount: number;
+  latestUpdatedAt: number;
+  testId: string;
+}
+
+/**
+ * Builds a scalable 2-level directory of memory categories:
+ * 1) Non-empty core personal portrait dimensions (`persona`, `work`, `comms`, `tasks`), plus
+ * 2) Dynamic topic/project/person clusters extracted from custom categories, workspace names,
+ *    and repeated short `appliesTo` scopes when memories accumulate.
+ */
+export function buildMemoryDirectoryCategories(
+  nodes: readonly AssistantMemoryNode[],
+): MemoryDirectoryCategory[] {
+  if (nodes.length === 0) return [];
+
+  const lensBuckets = new Map<MemoryPortraitLensId, AssistantMemoryNode[]>();
+  const topicBuckets = new Map<string, { label: string; nodes: AssistantMemoryNode[]; seenIds: Set<string> }>();
+  const appliesToCounts = new Map<string, { label: string; nodes: AssistantMemoryNode[] }>();
+
+  const addTopicNode = (rawLabel: string, node: AssistantMemoryNode) => {
+    const label = rawLabel.trim();
+    if (!label || GENERIC_DIRECTORY_CATEGORIES.has(label)) return;
+    const key = label.toLowerCase();
+    let bucket = topicBuckets.get(key);
+    if (!bucket) {
+      bucket = { label, nodes: [], seenIds: new Set<string>() };
+      topicBuckets.set(key, bucket);
+    }
+    if (!bucket.seenIds.has(node.id)) {
+      bucket.seenIds.add(node.id);
+      bucket.nodes.push(node);
+    }
+  };
+
+  for (const node of nodes) {
+    const lens = classifyMemoryPortraitLens(node);
+    const list = lensBuckets.get(lens) ?? [];
+    list.push(node);
+    lensBuckets.set(lens, list);
+
+    const customCat = (node.category ?? "").trim();
+    if (customCat && !GENERIC_DIRECTORY_CATEGORIES.has(customCat)) {
+      addTopicNode(customCat, node);
+    }
+
+    for (const src of node.sources ?? []) {
+      if (src.kind === "agent_turn" && src.spaceName?.trim()) {
+        addTopicNode(src.spaceName.trim(), node);
+      }
+    }
+
+    const scope = (node.appliesTo ?? "").trim();
+    if (
+      scope &&
+      !GENERIC_DIRECTORY_CATEGORIES.has(scope) &&
+      Array.from(scope).length <= MAX_DYNAMIC_APPLIES_TO_CHARS &&
+      (!customCat || GENERIC_DIRECTORY_CATEGORIES.has(customCat))
+    ) {
+      const sk = scope.toLowerCase();
+      const entry = appliesToCounts.get(sk) ?? { label: scope, nodes: [] };
+      entry.nodes.push(node);
+      appliesToCounts.set(sk, entry);
+    }
+  }
+
+  for (const entry of appliesToCounts.values()) {
+    if (entry.nodes.length >= MIN_DYNAMIC_APPLIES_TO_COUNT) {
+      for (const node of entry.nodes) {
+        addTopicNode(entry.label, node);
+      }
+    }
+  }
+
+  const out: MemoryDirectoryCategory[] = [];
+
+  for (const meta of MEMORY_PORTRAIT_LENSES) {
+    const bucket = lensBuckets.get(meta.id);
+    if (!bucket || bucket.length === 0) continue;
+    const sorted = [...bucket].sort(compareMemoryNodesCanonically);
+    const top = sorted[0]!;
+    const preview = stripMemoryMarkdownNoise(top.summary || top.fact);
+    let pinnedCount = 0;
+    let latestUpdatedAt = 0;
+    for (const n of sorted) {
+      if (n.pinned) pinnedCount += 1;
+      if (n.updatedAt > latestUpdatedAt) latestUpdatedAt = n.updatedAt;
+    }
+    out.push({
+      id: `lens:${meta.id}`,
+      kind: "lens",
+      lensId: meta.id,
+      label: meta.label,
+      description: meta.description,
+      nodes: sorted,
+      count: sorted.length,
+      preview,
+      pinnedCount,
+      latestUpdatedAt,
+      testId: `memory-lens-${meta.id}`,
+    });
+  }
+
+  const dynamicEntries: MemoryDirectoryCategory[] = [];
+  for (const [key, bucket] of topicBuckets.entries()) {
+    const sorted = [...bucket.nodes].sort(compareMemoryNodesCanonically);
+    const top = sorted[0]!;
+    const preview = stripMemoryMarkdownNoise(top.summary || top.fact);
+    let pinnedCount = 0;
+    let latestUpdatedAt = 0;
+    for (const n of sorted) {
+      if (n.pinned) pinnedCount += 1;
+      if (n.updatedAt > latestUpdatedAt) latestUpdatedAt = n.updatedAt;
+    }
+    dynamicEntries.push({
+      id: `topic:${key}`,
+      kind: "topic",
+      label: bucket.label,
+      description: "专题与项目归类",
+      nodes: sorted,
+      count: sorted.length,
+      preview,
+      pinnedCount,
+      latestUpdatedAt,
+      testId: "",
+    });
+  }
+
+  dynamicEntries.sort(
+    (a, b) =>
+      b.pinnedCount - a.pinnedCount ||
+      b.count - a.count ||
+      b.latestUpdatedAt - a.latestUpdatedAt ||
+      a.label.localeCompare(b.label, "zh-CN"),
+  );
+
+  dynamicEntries.forEach((entry, idx) => {
+    entry.testId = `memory-lens-topic-${idx}`;
+    out.push(entry);
+  });
+
+  return out;
+}
+
 export const MEMORY_FILTER_OPTIONS: ReadonlyArray<{ id: MemoryFilterKey; label: string }> = [
   { id: "all", label: "全部" },
   { id: "hot", label: "活跃" },

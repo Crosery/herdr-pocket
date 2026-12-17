@@ -37,7 +37,7 @@ import { FILES_LIMITS, type Agent, type FileEntry, type RpcResult } from "@herdr
 import "../styles/file-editor.css";
 import { EmptyState, PocketButton, PocketInput, PocketModal, PocketSelect, overlayStore, useToast } from "../components/PocketUI";
 import { PocketAudioPlayer, PocketVideoPlayer } from "../components/PocketMediaPlayer";
-import { shouldFallbackFromLocalMediaError } from "../lib/mediaPlayerController";
+import { probeLocalMediaHttpStatus, shouldFallbackFromLocalMediaError } from "../lib/mediaPlayerController";
 import {
   PocketDataGrid,
   PocketDocViewer,
@@ -142,7 +142,7 @@ import {
   useBrowserSpaces,
   type BrowserSpace,
 } from "../lib/browserSpaces";
-import { openSettingsFrame, openWebTab, shellStore, updateResolvedFilePanePath } from "../shell/shellStore";
+import { openFileTab, openSettingsFrame, openWebTab, shellStore, updateResolvedFilePanePath } from "../shell/shellStore";
 import { useWindowHidden } from "../lib/layout";
 import { endWorkspaceDrag, startWorkspaceDrag } from "../lib/fileDrag";
 import {
@@ -262,6 +262,154 @@ export function parentDirOfPath(relPath: string): string {
   const clean = normalizeRelWorkspacePath(relPath);
   const slash = clean.lastIndexOf("/");
   return slash > 0 ? clean.slice(0, slash) : "";
+}
+
+export const FILE_TREE_SEARCH_DEBOUNCE_MS = 160;
+export const FILE_TREE_SEARCH_LIMIT = 80;
+export const FILE_TREE_SEARCH_EVENT = "pocket:filetree-search";
+export const FILE_TREE_REVEAL_EVENT = "pocket:filetree-reveal";
+
+export type WorkspaceSearchMode = "files" | "content";
+export type WorkspaceSearchResultPayload = RpcResult<"files.search">;
+
+export interface WorkspaceSearchState {
+  mode: WorkspaceSearchMode;
+  query: string;
+  caseSensitive: boolean;
+  loading: boolean;
+  error: string | null;
+  result: WorkspaceSearchResultPayload | null;
+}
+
+export function isDirectoryReadError(err: unknown): boolean {
+  if (!err) return false;
+  const msg = err instanceof Error ? err.message : String(err);
+  return /这是一个目录|无法当文件打开|\bEISDIR\b/i.test(msg);
+}
+
+/**
+ * Determines whether a FileViewer tab belongs to THIS local computer.
+ * Never treats an offline remote agent's `tab.absPath` as a local disk path.
+ */
+export function isLocalFileTabOwner(opts: {
+  nativeAvailable: boolean;
+  hasLiveAgent: boolean;
+  agentDeviceId?: string;
+  inferredDeviceId?: string;
+  localHostId?: string | null;
+  absPath?: string;
+}): boolean {
+  if (!opts.nativeAvailable) return false;
+  if (opts.hasLiveAgent) {
+    return Boolean(opts.localHostId && opts.agentDeviceId && opts.localHostId === opts.agentDeviceId);
+  }
+  if (!opts.absPath?.trim()) return false;
+  if (!opts.inferredDeviceId || opts.inferredDeviceId === "local") return true;
+  return Boolean(opts.localHostId && opts.inferredDeviceId === opts.localHostId);
+}
+
+/** Keeps `.html` preview enabled by default even when a `#L1` line suffix was attached to the link. */
+export function shouldDefaultHtmlPreview(opts: {
+  isHtml: boolean;
+  isMd: boolean;
+  isSvg: boolean;
+  isCsv: boolean;
+  isJsonLines: boolean;
+  isRtfExt: boolean;
+  line?: number;
+}): boolean {
+  return opts.isHtml || (!opts.line && (opts.isMd || opts.isSvg || opts.isCsv || opts.isJsonLines || opts.isRtfExt));
+}
+
+export function splitHighlightedSnippet(
+  text: string,
+  matchStart: number,
+  matchEnd: number,
+): { before: string; match: string; after: string } {
+  const safeStart = Math.max(0, Math.min(Math.floor(matchStart), text.length));
+  const safeEnd = Math.max(safeStart, Math.min(Math.floor(matchEnd), text.length));
+  return {
+    before: text.slice(0, safeStart),
+    match: text.slice(safeStart, safeEnd),
+    after: text.slice(safeEnd),
+  };
+}
+
+export function createWorkspaceSearchController(deps: {
+  runLocal?: (req: {
+    query: string;
+    mode: WorkspaceSearchMode;
+    limit: number;
+    caseSensitive: boolean;
+  }) => Promise<WorkspaceSearchResultPayload | null>;
+  runRpc: (req: {
+    query: string;
+    mode: WorkspaceSearchMode;
+    limit: number;
+    caseSensitive: boolean;
+  }) => Promise<WorkspaceSearchResultPayload>;
+  onState: (state: WorkspaceSearchState) => void;
+}) {
+  let requestSeq = 0;
+  let state: WorkspaceSearchState = {
+    mode: "files",
+    query: "",
+    caseSensitive: false,
+    loading: false,
+    error: null,
+    result: null,
+  };
+
+  const emit = (patch: Partial<WorkspaceSearchState>) => {
+    state = { ...state, ...patch };
+    deps.onState(state);
+  };
+
+  const execute = async (override?: Partial<Pick<WorkspaceSearchState, "query" | "mode" | "caseSensitive">>) => {
+    const query = override?.query ?? state.query;
+    const mode = override?.mode ?? state.mode;
+    const caseSensitive = override?.caseSensitive ?? state.caseSensitive;
+    const trimmed = query.trim();
+    const seq = ++requestSeq;
+    if (!trimmed) {
+      emit({ query, mode, caseSensitive, loading: false, error: null, result: null });
+      return null;
+    }
+    emit({ query, mode, caseSensitive, loading: true, error: null });
+    const req = { query: trimmed, mode, limit: FILE_TREE_SEARCH_LIMIT, caseSensitive };
+    try {
+      let res: WorkspaceSearchResultPayload | null = null;
+      if (deps.runLocal) {
+        try {
+          res = await deps.runLocal(req);
+        } catch {
+          res = null;
+        }
+      }
+      if (!res) {
+        res = await deps.runRpc(req);
+      }
+      if (seq !== requestSeq) return null;
+      emit({ loading: false, error: null, result: res });
+      return res;
+    } catch (err) {
+      if (seq !== requestSeq) return null;
+      emit({ loading: false, error: fileError(err), result: null });
+      return null;
+    }
+  };
+
+  return {
+    getState: () => state,
+    execute,
+    cancel: () => {
+      requestSeq += 1;
+    },
+    reset: () => {
+      requestSeq += 1;
+      emit({ query: "", loading: false, error: null, result: null });
+    },
+  };
 }
 
 export function matchesDeletedFilePath(
@@ -996,6 +1144,14 @@ export function FileTree({
   const [ctxMenu, setCtxMenu] = useState<{ x: number; y: number; path: string; name: string; absPath?: string; isDir: boolean } | null>(null);
   const [deleteTarget, setDeleteTarget] = useState<{ path: string; name: string; isDir: boolean } | null>(null);
   const [deleting, setDeleting] = useState(false);
+  const [searchMode, setSearchMode] = useState<WorkspaceSearchMode>("files");
+  const [searchQuery, setSearchQuery] = useState("");
+  const [searchCaseSensitive, setSearchCaseSensitive] = useState(false);
+  const [searchLoading, setSearchLoading] = useState(false);
+  const [searchError, setSearchError] = useState<string | null>(null);
+  const [searchResult, setSearchResult] = useState<WorkspaceSearchResultPayload | null>(null);
+  const searchSeqRef = useRef(0);
+  const searchInputRef = useRef<HTMLInputElement | null>(null);
 
   const controllerRef = useRef<FileTreeLoadController | null>(null);
   if (!controllerRef.current) {
@@ -1213,6 +1369,147 @@ export function FileTree({
     controllerRef.current!.refreshAll();
   }, []);
 
+  const runWorkspaceSearchNow = useCallback(
+    async (queryText: string, mode: WorkspaceSearchMode, caseSensitive: boolean) => {
+      const trimmed = queryText.trim();
+      const seq = ++searchSeqRef.current;
+      if (!trimmed) {
+        setSearchLoading(false);
+        setSearchError(null);
+        setSearchResult(null);
+        return;
+      }
+      const curAgent = agentRef.current;
+      const curRoot = rootPath || curAgent.cwd;
+      setSearchLoading(true);
+      setSearchError(null);
+      try {
+        let res: WorkspaceSearchResultPayload | null = null;
+        const canUseLocalRust = Boolean(
+          native.available() && curRoot && localHostId && localHostId === curAgent.deviceId,
+        );
+        if (canUseLocalRust && curRoot) {
+          try {
+            res =
+              mode === "files"
+                ? await native.localSearchFiles({
+                    root: curRoot,
+                    query: trimmed,
+                    limit: FILE_TREE_SEARCH_LIMIT,
+                    includeHidden: files.showHidden,
+                  })
+                : await native.localSearchContent({
+                    root: curRoot,
+                    query: trimmed,
+                    limit: FILE_TREE_SEARCH_LIMIT,
+                    caseSensitive,
+                    includeHidden: files.showHidden,
+                  });
+          } catch (localErr) {
+            logger.warn("files", "files.search.local.fallback", {
+              mode,
+              error: localErr instanceof Error ? localErr.message : String(localErr),
+            });
+            res = null;
+          }
+        }
+        if (!res) {
+          res = await rpcCall(curAgent.deviceId, "files.search", {
+            agent: curAgent.key,
+            ...(curRoot ? { cwd: curRoot } : {}),
+            query: trimmed,
+            mode,
+            limit: FILE_TREE_SEARCH_LIMIT,
+            caseSensitive,
+            includeHidden: files.showHidden,
+          });
+        }
+        if (seq !== searchSeqRef.current) return;
+        setSearchResult(res);
+        setSearchLoading(false);
+      } catch (err) {
+        if (seq !== searchSeqRef.current) return;
+        const msg = fileError(err);
+        logger.warn("files", "files.search.failed", { mode, error: msg });
+        setSearchError(msg);
+        setSearchResult(null);
+        setSearchLoading(false);
+      }
+    },
+    [files.showHidden, localHostId, rootPath],
+  );
+
+  useEffect(() => {
+    const trimmed = searchQuery.trim();
+    if (!trimmed) {
+      searchSeqRef.current += 1;
+      setSearchLoading(false);
+      setSearchError(null);
+      setSearchResult(null);
+      return;
+    }
+    const timer = window.setTimeout(() => {
+      void runWorkspaceSearchNow(trimmed, searchMode, searchCaseSensitive);
+    }, FILE_TREE_SEARCH_DEBOUNCE_MS);
+    return () => window.clearTimeout(timer);
+  }, [runWorkspaceSearchNow, searchCaseSensitive, searchMode, searchQuery]);
+
+  useEffect(() => {
+    // Reset stale search results when switching to another workspace root.
+    searchSeqRef.current += 1;
+    setSearchQuery("");
+    setSearchResult(null);
+    setSearchError(null);
+    setSearchLoading(false);
+  }, [agent.key]);
+
+  useEffect(() => {
+    if (typeof window === "undefined") return;
+    const onSeedSearch = (ev: Event) => {
+      const detail = (ev as CustomEvent<{ agentKey?: string; query?: string; mode?: WorkspaceSearchMode }>).detail;
+      if (!detail?.query) return;
+      if (detail.agentKey && detail.agentKey !== agentRef.current.key) return;
+      const nextMode: WorkspaceSearchMode = detail.mode === "content" ? "content" : "files";
+      setSearchMode(nextMode);
+      setSearchQuery(detail.query);
+      requestAnimationFrame(() => searchInputRef.current?.focus());
+    };
+    const onRevealInTree = (ev: Event) => {
+      const detail = (ev as CustomEvent<{ agentKey?: string; path?: string }>).detail;
+      if (!detail?.path) return;
+      if (detail.agentKey && detail.agentKey !== agentRef.current.key) return;
+      setSearchQuery("");
+      const norm = normalizeRelWorkspacePath(detail.path);
+      if (!norm) return;
+      const segs = norm.split("/").filter(Boolean);
+      const ctrl = controllerRef.current;
+      if (!ctrl) return;
+      let acc = "";
+      for (let i = 0; i < segs.length; i += 1) {
+        acc = acc ? `${acc}/${segs[i]}` : segs[i]!;
+        void ctrl.load(acc, { silent: true });
+      }
+      setOpen((prev) => {
+        const next = new Set(prev);
+        next.add("");
+        let p = "";
+        for (const s of segs) {
+          p = p ? `${p}/${s}` : s;
+          next.add(p);
+        }
+        return next;
+      });
+    };
+    window.addEventListener(FILE_TREE_SEARCH_EVENT, onSeedSearch);
+    window.addEventListener(FILE_TREE_REVEAL_EVENT, onRevealInTree);
+    return () => {
+      window.removeEventListener(FILE_TREE_SEARCH_EVENT, onSeedSearch);
+      window.removeEventListener(FILE_TREE_REVEAL_EVENT, onRevealInTree);
+    };
+  }, []);
+
+  const searchActive = searchQuery.trim().length > 0;
+
   return (
     <div className="tree">
       {root && root !== "loading" && !("error" in root) ? (
@@ -1232,7 +1529,304 @@ export function FileTree({
           </button>
         </div>
       ) : null}
-      {render("", 0)}
+      <div
+        data-testid="file-tree-search-bar"
+        style={{
+          padding: "6px 8px 7px",
+          borderBottom: "1px solid var(--divider)",
+          display: "flex",
+          flexDirection: "column",
+          gap: 5,
+          background: "var(--surface)",
+        }}
+      >
+        <div style={{ display: "flex", alignItems: "center", gap: 4, minWidth: 0 }}>
+          <div className="segmented" role="tablist" aria-label="工作区搜索模式" style={{ flex: 1, minWidth: 0 }}>
+            <button
+              type="button"
+              role="tab"
+              aria-selected={searchMode === "files"}
+              className={searchMode === "files" ? "on" : undefined}
+              data-testid="file-tree-search-mode-files"
+              onClick={() => setSearchMode("files")}
+              style={{ flex: 1, fontSize: 11, padding: "3px 6px", display: "inline-flex", alignItems: "center", justifyContent: "center", gap: 4 }}
+            >
+              <FileSearch size={11.5} />
+              <span>搜文件名</span>
+            </button>
+            <button
+              type="button"
+              role="tab"
+              aria-selected={searchMode === "content"}
+              className={searchMode === "content" ? "on" : undefined}
+              data-testid="file-tree-search-mode-content"
+              onClick={() => setSearchMode("content")}
+              style={{ flex: 1, fontSize: 11, padding: "3px 6px", display: "inline-flex", alignItems: "center", justifyContent: "center", gap: 4 }}
+            >
+              <Search size={11.5} />
+              <span>搜文件内容</span>
+            </button>
+          </div>
+          {searchMode === "content" ? (
+            <button
+              type="button"
+              aria-label="区分大小写"
+              aria-pressed={searchCaseSensitive}
+              title="区分大小写"
+              onClick={() => setSearchCaseSensitive((v) => !v)}
+              className="tree-refresh-btn mono"
+              style={{
+                padding: "0 5px",
+                minWidth: 24,
+                height: 24,
+                fontSize: 10.5,
+                fontWeight: 700,
+                borderRadius: 6,
+                border: `1px solid ${searchCaseSensitive ? "var(--primary)" : "var(--divider)"}`,
+                background: searchCaseSensitive ? "var(--accent-soft)" : "transparent",
+                color: searchCaseSensitive ? "var(--accent-text)" : "var(--muted)",
+              }}
+            >
+              Aa
+            </button>
+          ) : null}
+        </div>
+        <div style={{ position: "relative", display: "flex", alignItems: "center", minWidth: 0 }}>
+          <Search
+            size={12}
+            aria-hidden="true"
+            style={{ position: "absolute", left: 8, color: "var(--faint)", pointerEvents: "none" }}
+          />
+          <input
+            ref={searchInputRef}
+            type="text"
+            className="pk-input"
+            value={searchQuery}
+            onChange={(ev) => setSearchQuery(ev.target.value)}
+            onKeyDown={(ev) => {
+              if (ev.key === "Escape" && searchQuery) {
+                ev.preventDefault();
+                setSearchQuery("");
+              } else if (ev.key === "Enter" && searchQuery.trim()) {
+                ev.preventDefault();
+                void runWorkspaceSearchNow(searchQuery, searchMode, searchCaseSensitive);
+              }
+            }}
+            placeholder={searchMode === "files" ? "搜索工作区文件名…" : "全文搜索文件内容…"}
+            aria-label={searchMode === "files" ? "搜索工作区文件名" : "全文搜索文件内容"}
+            data-testid="file-tree-search-input"
+            style={{
+              height: 28,
+              fontSize: 12,
+              paddingLeft: 26,
+              paddingRight: searchQuery ? 24 : 8,
+              width: "100%",
+              appearance: "none",
+            }}
+          />
+          {searchQuery ? (
+            <button
+              type="button"
+              aria-label="清空搜索"
+              title="清空搜索"
+              onClick={() => setSearchQuery("")}
+              style={{
+                position: "absolute",
+                right: 4,
+                border: "none",
+                background: "transparent",
+                color: "var(--muted)",
+                cursor: "pointer",
+                padding: 3,
+                display: "inline-flex",
+                alignItems: "center",
+              }}
+            >
+              <X size={12} />
+            </button>
+          ) : null}
+        </div>
+      </div>
+      {searchActive ? (
+        <div data-testid="file-tree-search-results" style={{ display: "flex", flexDirection: "column", minWidth: 0 }}>
+          {searchLoading ? (
+            <div className="tree-note" style={{ paddingLeft: 10 }}>正在搜索…</div>
+          ) : searchError ? (
+            <div className="tree-note err" style={{ paddingLeft: 10 }}>
+              <span>{searchError}</span>
+              <button
+                type="button"
+                className="link-btn"
+                onClick={() => void runWorkspaceSearchNow(searchQuery, searchMode, searchCaseSensitive)}
+              >
+                重试
+              </button>
+            </div>
+          ) : searchResult && searchMode === "files" ? (
+            <>
+              <div
+                className="tree-note mono"
+                style={{ padding: "4px 10px", display: "flex", justifyContent: "space-between", fontSize: 10.5 }}
+              >
+                <span>
+                  {searchResult.fileHits?.length ?? 0}
+                  {searchResult.truncated ? "+" : ""} 个文件
+                </span>
+                <span>{searchResult.engine} · {searchResult.tookMs}ms</span>
+              </div>
+              {!(searchResult.fileHits?.length) ? (
+                <div className="tree-note" style={{ paddingLeft: 10 }}>没有匹配的文件</div>
+              ) : (
+                searchResult.fileHits.map((hit) => {
+                  const parentDir = parentDirOfPath(hit.relPath);
+                  return (
+                    <div
+                      key={hit.relPath}
+                      role="button"
+                      tabIndex={0}
+                      className="tree-row"
+                      title={hit.relPath}
+                      style={{ paddingLeft: 10, paddingRight: 8, gap: 6, minWidth: 0 }}
+                      onClick={(ev) => {
+                        if (ev.altKey && onOpenSplit) {
+                          ev.preventDefault();
+                          onOpenSplit(hit.relPath, hit.name, ev.shiftKey ? "down" : "right", hit.absPath);
+                          return;
+                        }
+                        onOpen(hit.relPath, hit.name, hit.absPath);
+                      }}
+                      onKeyDown={(ev) => {
+                        if (ev.key === "Enter" || ev.key === " ") {
+                          ev.preventDefault();
+                          onOpen(hit.relPath, hit.name, hit.absPath);
+                        }
+                      }}
+                    >
+                      <FileTypeIcon name={hit.name} isDir={false} size={14} />
+                      <div style={{ display: "flex", flexDirection: "column", minWidth: 0, flex: 1 }}>
+                        <div style={{ display: "flex", alignItems: "center", gap: 5, minWidth: 0 }}>
+                          <span className="truncate" style={{ fontWeight: hit.exact ? 600 : 500 }}>{hit.name}</span>
+                          {hit.exact ? (
+                            <span
+                              style={{
+                                fontSize: 9.5,
+                                padding: "0 4px",
+                                borderRadius: 4,
+                                background: "var(--accent-soft)",
+                                color: "var(--accent-text)",
+                                flexShrink: 0,
+                              }}
+                            >
+                              精确
+                            </span>
+                          ) : null}
+                        </div>
+                        {parentDir ? (
+                          <span className="mono truncate" style={{ fontSize: 10.5, color: "var(--faint)" }}>
+                            {parentDir}
+                          </span>
+                        ) : null}
+                      </div>
+                    </div>
+                  );
+                })
+              )}
+            </>
+          ) : searchResult && searchMode === "content" ? (
+            <>
+              <div
+                className="tree-note mono"
+                style={{ padding: "4px 10px", display: "flex", justifyContent: "space-between", fontSize: 10.5 }}
+              >
+                <span>
+                  {searchResult.contentHits?.length ?? 0}
+                  {searchResult.truncated ? "+" : ""} 处匹配
+                </span>
+                <span>{searchResult.engine} · {searchResult.tookMs}ms</span>
+              </div>
+              {!(searchResult.contentHits?.length) ? (
+                <div className="tree-note" style={{ paddingLeft: 10 }}>没有匹配的内容</div>
+              ) : (
+                searchResult.contentHits.map((hit, idx) => {
+                  const parts = splitHighlightedSnippet(hit.text, hit.matchStart, hit.matchEnd);
+                  return (
+                    <div
+                      key={`${hit.relPath}:${hit.line}:${hit.column}:${idx}`}
+                      role="button"
+                      tabIndex={0}
+                      className="tree-row"
+                      title={`${hit.relPath}:${hit.line}`}
+                      style={{
+                        padding: "5px 8px 5px 10px",
+                        height: "auto",
+                        alignItems: "flex-start",
+                        flexDirection: "column",
+                        gap: 2,
+                        minWidth: 0,
+                        borderBottom: "1px solid color-mix(in srgb, var(--divider) 55%, transparent)",
+                      }}
+                      onClick={() => {
+                        openFileTab(agent.key, hit.relPath, hit.name, {
+                          absPath: hit.absPath,
+                          line: hit.line,
+                        });
+                      }}
+                      onKeyDown={(ev) => {
+                        if (ev.key === "Enter" || ev.key === " ") {
+                          ev.preventDefault();
+                          openFileTab(agent.key, hit.relPath, hit.name, {
+                            absPath: hit.absPath,
+                            line: hit.line,
+                          });
+                        }
+                      }}
+                    >
+                      <div style={{ display: "flex", alignItems: "center", gap: 5, width: "100%", minWidth: 0 }}>
+                        <FileTypeIcon name={hit.name} isDir={false} size={13} />
+                        <span className="truncate" style={{ fontSize: 11.5, fontWeight: 600 }}>{hit.name}</span>
+                        <span
+                          className="mono"
+                          style={{
+                            fontSize: 10,
+                            color: "var(--accent-text)",
+                            background: "var(--accent-soft)",
+                            padding: "0 4px",
+                            borderRadius: 4,
+                            flexShrink: 0,
+                          }}
+                        >
+                          :{hit.line}
+                        </span>
+                      </div>
+                      <div
+                        className="mono truncate"
+                        style={{ width: "100%", fontSize: 11, color: "var(--muted)", lineHeight: 1.4 }}
+                      >
+                        <span>{parts.before}</span>
+                        {parts.match ? (
+                          <mark
+                            style={{
+                              background: "var(--accent-soft)",
+                              color: "var(--ink)",
+                              borderRadius: 2,
+                              padding: "0 1px",
+                            }}
+                          >
+                            {parts.match}
+                          </mark>
+                        ) : null}
+                        <span>{parts.after}</span>
+                      </div>
+                    </div>
+                  );
+                })
+              )}
+            </>
+          ) : null}
+        </div>
+      ) : (
+        render("", 0)
+      )}
       {ctxMenu && typeof document !== "undefined"
         ? (() => {
             const canLocalItem = canActOnLocalFile({
@@ -1623,6 +2217,7 @@ export function FileViewer({
     totalBytes: number;
   } | null>(null);
   const [error, setError] = useState<string | null>(null);
+  const [retryRev, setRetryRev] = useState(0);
   const [streamError, setStreamError] = useState(false);
   const [fetchedBytes, setFetchedBytes] = useState<Uint8Array | null>(null);
   const [fetchedSize, setFetchedSize] = useState<number | null>(null);
@@ -1860,6 +2455,13 @@ export function FileViewer({
       bundle: agentDeviceId && agentKey ? () => rpcCall(agentDeviceId, "portal.bundleHtml", {
         agent: agentKey, path: tab.absPath || tab.path, cwd: agentCwd,
       }) : undefined,
+      fallbackBundleOnLocalMiss: Boolean(agentDeviceId && agentKey),
+      onLocalError: (err) => {
+        logger.warn("files", "htmlPreview.local.failed", {
+          path: localTargetPath,
+          error: err instanceof Error ? err.message : String(err),
+        });
+      },
       register: async (title, html) => {
         if (!alive) return null;
         if (native.available()) return native.registerMemHtmlPreview(title, html);
@@ -1915,14 +2517,32 @@ export function FileViewer({
       (isMd || isSvg || isTextTable || Boolean(rtfDocData) || prettyJson !== null)),
   );
   const previewLabel = isTextTable ? "表格" : prettyJson !== null ? "格式化" : "预览";
-  const defaultPreview = !tab.line && (isMd || isSvg || isCsv || isHtml || isJsonLines || isRtfExt);
+  const defaultPreview = shouldDefaultHtmlPreview({
+    isHtml,
+    isMd,
+    isSvg,
+    isCsv,
+    isJsonLines,
+    isRtfExt,
+    line: tab.line,
+  });
   const [preview, setPreview] = useState(() => defaultPreview);
-  const deferSource = isHtml && preview && !tab.line;
+  const deferSource = isHtml && preview;
   const headStateCbRef = useRef(onHeadState);
   headStateCbRef.current = onHeadState;
 
   useEffect(() => {
-    setPreview(!tab.line && (isMd || isSvg || isCsv || isHtml || isJsonLines || isRtfExt));
+    setPreview(
+      shouldDefaultHtmlPreview({
+        isHtml,
+        isMd,
+        isSvg,
+        isCsv,
+        isJsonLines,
+        isRtfExt,
+        line: tab.line,
+      }),
+    );
   }, [isCsv, isHtml, isJsonLines, isMd, isRtfExt, isSvg, tab.line, tab.path]);
 
   useEffect(() => {
@@ -2063,16 +2683,45 @@ export function FileViewer({
       const isRelWorkspace = !/^(?:\/|~\/|~|[A-Za-z]:[\\/]|file:\/\/)/i.test(tab.path);
       const localPathTarget = curAgent?.cwd && isRelWorkspace ? tab.path : tab.absPath || tab.path;
       const nativeReady = native.available();
-      let isLocalDevice = false;
-      if (nativeReady) {
-        if (!curAgent && tab.absPath) {
-          isLocalDevice = true;
-        } else if (curAgent) {
-          const localHostId = localHostIdStore.get() ?? (await ensureLocalHostDeviceId());
-          if (signal?.aborted) return null;
-          isLocalDevice = Boolean(localHostId && localHostId === curAgent.deviceId);
-        }
-      }
+      const localHostId = nativeReady ? (localHostIdStore.get() ?? (await ensureLocalHostDeviceId())) : null;
+      if (signal?.aborted) return null;
+      const isLocalDevice = isLocalFileTabOwner({
+        nativeAvailable: nativeReady,
+        hasLiveAgent: Boolean(curAgent),
+        agentDeviceId: curAgent?.deviceId,
+        inferredDeviceId: inferredAgentDeviceId,
+        localHostId,
+        absPath: tab.absPath,
+      });
+
+      const listDirAsReadResult = async (dirPath: string): Promise<ReadResult> => {
+        if (!curAgent) throw new Error("这个目录所在的 Agent 已经不在了。");
+        const listed = await rpcCall(curAgent.deviceId, "files.list", {
+          agent: curAgent.key,
+          path: dirPath,
+          ...(curAgent.cwd ? { cwd: curAgent.cwd } : {}),
+        });
+        return {
+          path: listed.path || dirPath,
+          resolvedPath: listed.root ? `${listed.root.replace(/[\\/]+$/, "")}${listed.path ? `/${listed.path}` : ""}` : undefined,
+          size: 0,
+          mtime: Date.now(),
+          binary: false,
+          kind: "dir",
+          truncated: listed.truncated,
+          offset: 0,
+          bytes: 0,
+          entries: listed.entries
+            .filter((e) => !e.private)
+            .map((e) => ({
+              name: e.name,
+              path: e.path,
+              kind: e.kind,
+              ...(e.size !== undefined ? { size: e.size } : {}),
+              ...(e.mtime !== undefined ? { mtime: e.mtime } : {}),
+            })),
+        };
+      };
 
       let usedLocalRead = false;
       const full = await loadFileFull(
@@ -2096,7 +2745,13 @@ export function FileViewer({
                   offset,
                   maxBytes,
                 })
-                .catch(() => null);
+                .catch((localErr) => {
+                  logger.warn("files", "files.read.local.fallback", {
+                    path: localPathTarget,
+                    error: localErr instanceof Error ? localErr.message : String(localErr),
+                  });
+                  return null;
+                });
               if (localRes) {
                 usedLocalRead = true;
                 return localRes;
@@ -2104,12 +2759,39 @@ export function FileViewer({
             }
           }
           if (!curAgent) throw new Error("这个文件所在的 Agent 已经不在了。");
-          return rpcCall(curAgent.deviceId, "files.read", {
-            agent: curAgent.key,
-            path: tab.path,
-            offset,
-            maxBytes,
-          });
+          try {
+            return await rpcCall(curAgent.deviceId, "files.read", {
+              agent: curAgent.key,
+              path: tab.path,
+              offset,
+              maxBytes,
+            });
+          } catch (rpcErr) {
+            if (offset === 0 && isDirectoryReadError(rpcErr)) {
+              return listDirAsReadResult(tab.path);
+            }
+            if (
+              offset === 0 &&
+              (rpcErr as RelayError)?.code === "not_found" &&
+              tab.absPath &&
+              tab.absPath !== tab.path
+            ) {
+              try {
+                return await rpcCall(curAgent.deviceId, "files.read", {
+                  agent: curAgent.key,
+                  path: tab.absPath,
+                  offset,
+                  maxBytes,
+                });
+              } catch (absErr) {
+                if (isDirectoryReadError(absErr)) {
+                  return listDirAsReadResult(tab.absPath);
+                }
+                throw absErr;
+              }
+            }
+            throw rpcErr;
+          }
         },
         {
           chunkBytes: FILE_FULL_LOAD_CHUNK_BYTES,
@@ -2193,12 +2875,13 @@ export function FileViewer({
       );
       return res;
     },
-    [agentCwd, agentDeviceId, agentKey, localStreamUrl, tab.absPath, tab.path],
+    [agentCwd, agentDeviceId, agentKey, inferredAgentDeviceId, localStreamUrl, tab.absPath, tab.path],
   );
 
   useEffect(() => {
     const prev = loadedInfoRef.current;
     const sameLoadedFile =
+      retryRev === 0 &&
       Boolean(prev) &&
       prev!.agentKey === (agentKey ?? "") &&
       prev!.streamUrl === (localStreamUrl ?? null) &&
@@ -2242,24 +2925,34 @@ export function FileViewer({
         .catch((fetchErr) => {
           if (ctrl.signal.aborted || isAbortError(fetchErr)) return;
           read(ctrl.signal).catch((e) => {
-            if (!ctrl.signal.aborted && !isAbortError(e)) setError(fileError(e));
+            if (!ctrl.signal.aborted && !isAbortError(e)) {
+              const msg = fileError(e);
+              logger.warn("files", "files.read.failed", { path: tab.path, absPath: tab.absPath, deviceId: agentDeviceId, error: msg });
+              setError(msg);
+            }
           });
         });
       return () => {
         ctrl.abort();
       };
     }
-    if (!agentKey && !(tab.absPath && native.available())) {
-      setError("这个文件所在的 Agent 已经不在了。");
+    if (!agentKey && !(isLocalOwner && tab.absPath)) {
+      const msg = "这个文件所在的 Agent 已经不在了。";
+      logger.warn("files", "files.read.failed", { path: tab.path, absPath: tab.absPath, deviceId: inferredAgentDeviceId, error: msg });
+      setError(msg);
       return;
     }
     read(ctrl.signal).catch((e) => {
-      if (!ctrl.signal.aborted && !isAbortError(e)) setError(fileError(e));
+      if (!ctrl.signal.aborted && !isAbortError(e)) {
+        const msg = fileError(e);
+        logger.warn("files", "files.read.failed", { path: tab.path, absPath: tab.absPath, deviceId: agentDeviceId, error: msg });
+        setError(msg);
+      }
     });
     return () => {
       ctrl.abort();
     };
-  }, [agentDeviceId, agentKey, deferSource, fetchedBytes, isDirectFetchBinary, isDirectStreamMedia, localStreamUrl, p2pResolvedFor, p2pStreamUrl, read, remoteP2pKey, tab.absPath, tab.path]);
+  }, [agentDeviceId, agentKey, deferSource, fetchedBytes, inferredAgentDeviceId, isDirectFetchBinary, isDirectStreamMedia, isLocalOwner, localStreamUrl, p2pResolvedFor, p2pStreamUrl, read, remoteP2pKey, retryRev, tab.absPath, tab.path]);
 
   const editability = useMemo(
     () =>
@@ -3279,7 +3972,196 @@ export function FileViewer({
       ) : null}
       <div className={`viewer-body${editing ? " is-editing" : isFullFrameBody || isVirtualizedCodeBody ? " is-frame" : ""}`}>
         {error ? (
-          <div className="inline-alert" style={{ margin: 16 }}>{error}</div>
+          <div
+            className="inline-alert"
+            data-testid="file-viewer-error-banner"
+            style={{
+              margin: 16,
+              display: "flex",
+              flexDirection: "column",
+              gap: 10,
+              alignItems: "flex-start",
+            }}
+          >
+            <div>{error}</div>
+            <div style={{ display: "flex", flexWrap: "wrap", gap: 6 }}>
+              <PocketButton
+                size="sm"
+                variant="soft"
+                onClick={() => {
+                  loadedInfoRef.current = null;
+                  setError(null);
+                  setStreamError(false);
+                  setRetryRev((v) => v + 1);
+                }}
+              >
+                <RotateCw size={12} />
+                <span>重试</span>
+              </PocketButton>
+              {agentKey ? (
+                <PocketButton
+                  size="sm"
+                  variant="ghost"
+                  onClick={() => {
+                    const baseName = (tab.title || tab.path).split(/[\\/]/).filter(Boolean).pop() || tab.path;
+                    if (typeof window !== "undefined") {
+                      window.dispatchEvent(
+                        new CustomEvent(FILE_TREE_SEARCH_EVENT, {
+                          detail: { agentKey, query: baseName, mode: "files" },
+                        }),
+                      );
+                    }
+                    toast(`已在工作区搜索「${baseName}」`);
+                  }}
+                >
+                  <FileSearch size={12} />
+                  <span>在工作区搜索同名文件</span>
+                </PocketButton>
+              ) : null}
+              {canRevealLocal ? (
+                <PocketButton
+                  size="sm"
+                  variant="ghost"
+                  onClick={() => {
+                    const rawTarget = tab.absPath || tab.path;
+                    const norm = rawTarget.replace(/\\/g, "/").replace(/\/+$/, "");
+                    const slash = norm.lastIndexOf("/");
+                    const parentPath = slash > 0 ? norm.slice(0, slash) : agentCwd || rawTarget;
+                    void revealLocalFile({
+                      path: parentPath,
+                      absPath: parentPath.startsWith("/") ? parentPath : undefined,
+                      agentCwd: agent?.cwd,
+                    }).catch((e: Error) => toast(e.message || "打开所在目录失败", true));
+                  }}
+                >
+                  <FolderOpen size={12} />
+                  <span>打开所在目录</span>
+                </PocketButton>
+              ) : null}
+            </div>
+          </div>
+        ) : data?.kind === "dir" ? (
+          <div
+            data-testid="file-viewer-dir-view"
+            style={{
+              padding: 16,
+              display: "flex",
+              flexDirection: "column",
+              gap: 12,
+              minWidth: 0,
+            }}
+          >
+            <div
+              style={{
+                display: "flex",
+                alignItems: "center",
+                justifyContent: "space-between",
+                gap: 8,
+                flexWrap: "wrap",
+                paddingBottom: 10,
+                borderBottom: "1px solid var(--divider)",
+              }}
+            >
+              <div style={{ display: "flex", alignItems: "center", gap: 8, minWidth: 0, flex: 1 }}>
+                <FolderOpen size={16} style={{ color: "var(--primary)", flexShrink: 0 }} />
+                <div style={{ display: "flex", flexDirection: "column", minWidth: 0 }}>
+                  <span style={{ fontWeight: 600 }} className="truncate">
+                    {tab.title || data.path || "目录"}
+                  </span>
+                  <span className="mono faint truncate" style={{ fontSize: 11 }}>
+                    {data.resolvedPath || data.path || tab.path} · {data.entries?.length ?? 0}
+                    {data.truncated ? "+" : ""} 项
+                  </span>
+                </div>
+              </div>
+              <div style={{ display: "flex", alignItems: "center", gap: 6, flexShrink: 0 }}>
+                {canRevealLocal ? (
+                  <PocketButton size="sm" variant="soft" onClick={handleOpenDefaultLocal}>
+                    <FolderOpen size={12} />
+                    <span>{revealLabel}</span>
+                  </PocketButton>
+                ) : null}
+                {agentKey ? (
+                  <PocketButton
+                    size="sm"
+                    variant="ghost"
+                    onClick={() => {
+                      if (typeof window !== "undefined") {
+                        window.dispatchEvent(
+                          new CustomEvent(FILE_TREE_REVEAL_EVENT, {
+                            detail: { agentKey, path: data.path || tab.path },
+                          }),
+                        );
+                      }
+                      toast("已在文件树中定位目录");
+                    }}
+                  >
+                    <Search size={12} />
+                    <span>在文件树中定位</span>
+                  </PocketButton>
+                ) : null}
+              </div>
+            </div>
+            {!(data.entries?.length) ? (
+              <div className="faint" style={{ padding: "12px 4px" }}>空目录</div>
+            ) : (
+              <div style={{ display: "flex", flexDirection: "column", gap: 2 }}>
+                {data.entries.map((entry) => {
+                  const isEntryDir = entry.kind === "dir";
+                  const baseDirAbs = (data.resolvedPath || tab.absPath || "").replace(/[\\/]+$/, "");
+                  const nextAbs = baseDirAbs ? `${baseDirAbs}/${entry.name}` : undefined;
+                  return (
+                    <div
+                      key={entry.path}
+                      role="button"
+                      tabIndex={0}
+                      className="tree-row"
+                      style={{
+                        padding: "6px 10px",
+                        borderRadius: 8,
+                        display: "flex",
+                        alignItems: "center",
+                        gap: 8,
+                        minWidth: 0,
+                      }}
+                      onClick={() => {
+                        if (entry.kind === "link") {
+                          toast("这是指向外部的符号链接，无法直接打开", true);
+                          return;
+                        }
+                        openFileTab(agentKey || "local", entry.path, entry.name, {
+                          absPath: nextAbs,
+                          spaceKey: shellStore.get().selectedSpace,
+                        });
+                      }}
+                      onKeyDown={(ev) => {
+                        if (ev.key === "Enter" || ev.key === " ") {
+                          ev.preventDefault();
+                          if (entry.kind === "link") return;
+                          openFileTab(agentKey || "local", entry.path, entry.name, {
+                            absPath: nextAbs,
+                            spaceKey: shellStore.get().selectedSpace,
+                          });
+                        }
+                      }}
+                    >
+                      <FileTypeIcon name={entry.name} isDir={isEntryDir} size={15} />
+                      <span className="truncate" style={{ flex: 1, fontWeight: isEntryDir ? 600 : 400 }}>
+                        {entry.name}
+                      </span>
+                      {!isEntryDir && typeof entry.size === "number" ? (
+                        <span className="mono faint" style={{ fontSize: 11, flexShrink: 0 }}>
+                          {formatFileBytes(entry.size)}
+                        </span>
+                      ) : isEntryDir ? (
+                        <ChevronRight size={13} style={{ color: "var(--faint)", flexShrink: 0 }} />
+                      ) : null}
+                    </div>
+                  );
+                })}
+              </div>
+            )}
+          </div>
         ) : editing ? (
           <div
             className="viewer-editor-shell"
@@ -3469,7 +4351,21 @@ export function FileViewer({
             onError={
               (localStreamUrl || remoteDirectMedia) && isDirectStreamMedia
                 ? (code) => {
-                    if (shouldFallbackFromLocalMediaError(code)) setStreamError(true);
+                    if (shouldFallbackFromLocalMediaError(code)) {
+                      setStreamError(true);
+                      return;
+                    }
+                    if (code === 4 && effectiveMediaSrc) {
+                      void probeLocalMediaHttpStatus(effectiveMediaSrc).then((httpStatus) => {
+                        if (shouldFallbackFromLocalMediaError(code, { httpStatus })) {
+                          logger.warn("files", "media.local.404.fallback", {
+                            path: tab.path,
+                            httpStatus,
+                          });
+                          setStreamError(true);
+                        }
+                      });
+                    }
                   }
                 : undefined
             }
@@ -3483,7 +4379,21 @@ export function FileViewer({
               onError={
                 (localStreamUrl || remoteDirectMedia) && isDirectStreamMedia
                   ? (code) => {
-                      if (shouldFallbackFromLocalMediaError(code)) setStreamError(true);
+                      if (shouldFallbackFromLocalMediaError(code)) {
+                        setStreamError(true);
+                        return;
+                      }
+                      if (code === 4 && effectiveMediaSrc) {
+                        void probeLocalMediaHttpStatus(effectiveMediaSrc).then((httpStatus) => {
+                          if (shouldFallbackFromLocalMediaError(code, { httpStatus })) {
+                            logger.warn("files", "media.local.404.fallback", {
+                              path: tab.path,
+                              httpStatus,
+                            });
+                            setStreamError(true);
+                          }
+                        });
+                      }
                     }
                   : undefined
               }

@@ -1,6 +1,6 @@
 [package]
 name = "herdr-pocket-desktop"
-version = "0.3.36"
+version = "0.3.37-beta.1"
 description = "Herdr Pocket Desktop Client"
 authors = ["Herdr Pocket <noreply@users.noreply.github.com>"]
 homepage = "https://github.com/Crosery/herdr-pocket"
@@ -29,6 +29,12 @@ serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
 regex = "1"
+# Workspace search engine: ignore/grep-* (Unlicense OR MIT), nucleo-matcher (MPL-2.0).
+ignore = "0.4"
+grep-matcher = ">=0.1.8, <=0.1.8"
+grep-searcher = ">=0.1.14, <=0.1.16"
+grep-regex = ">=0.1.13, <=0.1.14"
+nucleo-matcher = "0.3"
 log = "0.4"
 url = "2"
 flate2 = "1"

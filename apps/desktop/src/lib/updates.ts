@@ -437,11 +437,7 @@ export async function checkForUpdate(
       void startUpdateDownload();
     }
     if (reason === "manual" && !info.hasUpdate) {
-      showManualNotice(
-        effectiveCh === "beta"
-          ? `当前已是最新测试版 v${info.current}`
-          : `当前已是最新正式版 v${info.current}`,
-      );
+      showManualNotice(formatUpToDateNotice(info));
     }
     const probes = info.probes?.map((p) => `${sourceLabel(p.source) || p.source} ${p.ok ? `${p.ms} ms` : "failed"}`).join(", ");
     logger.info("update", `${reason} check (${effectiveCh}): current ${info.current}, latest ${info.latest}${info.hasUpdate ? " (update available)" : ""}; region ${info.region} (${info.regionReason}), source ${info.source}${probes ? `; probes ${probes}` : ""}`);
@@ -867,4 +863,73 @@ export function startAutoUpdateChecks(
       window.removeEventListener("online", onFocusOrOnline);
     }
   };
+}
+
+export interface InstalledVersionBadge {
+  isBeta: boolean;
+  label: "Beta 测试版" | "正式版";
+  tone: "lav" | "mint";
+}
+
+/**
+ * Classifies the currently installed binary strictly by its own version string.
+ * Subscribing to the Beta update channel (`update.channel = "beta"`) must never
+ * relabel an installed stable build (e.g. `0.3.36`) as a Beta build.
+ */
+export function describeInstalledVersionBadge(version: string): InstalledVersionBadge {
+  return isPrereleaseVersion(version)
+    ? { isBeta: true, label: "Beta 测试版", tone: "lav" }
+    : { isBeta: false, label: "正式版", tone: "mint" };
+}
+
+/**
+ * Formats the up-to-date status line when `!info.hasUpdate`, strictly based on
+ * the actual installed/latest version type rather than subscribed channel.
+ */
+export function formatUpToDateStatus(
+  info: Pick<ReleaseUpdateInfo, "current" | "latest" | "prerelease">,
+  checkedSuffix = "",
+): string {
+  const current = info.current;
+  const latest = info.latest || current;
+  if (current && latest && compareVersions(current, latest) > 0) {
+    if (isPrereleaseVersion(current) && !isPrereleaseVersion(latest)) {
+      return `当前测试版 v${current} 已高于最新正式版 v${latest}${checkedSuffix}`;
+    }
+    return `当前版本 v${current} 已是最新${checkedSuffix}`;
+  }
+  const versionIsBeta = Boolean(info.prerelease || isPrereleaseVersion(latest));
+  return `已是最新${versionIsBeta ? "测试" : "正式"}版本 v${latest}${checkedSuffix}`;
+}
+
+/** Formats the manual-check floating notice banner when `!info.hasUpdate`. */
+export function formatUpToDateNotice(
+  info: Pick<ReleaseUpdateInfo, "current" | "latest" | "prerelease">,
+): string {
+  const current = info.current;
+  const latest = info.latest || current;
+  if (current && latest && compareVersions(current, latest) > 0) {
+    if (isPrereleaseVersion(current) && !isPrereleaseVersion(latest)) {
+      return `当前测试版 v${current} 已高于最新正式版 v${latest}`;
+    }
+    return `当前版本 v${current} 已是最新`;
+  }
+  const versionIsBeta = Boolean(info.prerelease || isPrereleaseVersion(latest));
+  return `当前已是最新${versionIsBeta ? "测试" : "正式"}版 v${current || latest}`;
+}
+
+/** Formats the short toast shown after clicking "检查更新" when `!info.hasUpdate`. */
+export function formatUpToDateToast(
+  info: Pick<ReleaseUpdateInfo, "current" | "latest" | "prerelease">,
+): string {
+  const current = info.current;
+  const latest = info.latest || current;
+  if (current && latest && compareVersions(current, latest) > 0) {
+    if (isPrereleaseVersion(current) && !isPrereleaseVersion(latest)) {
+      return `当前测试版 v${current} 已高于最新正式版`;
+    }
+    return "当前版本已是最新";
+  }
+  const versionIsBeta = Boolean(info.prerelease || isPrereleaseVersion(latest));
+  return versionIsBeta ? "已是最新测试版" : "已是最新正式版";
 }
