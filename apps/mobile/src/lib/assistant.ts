@@ -14,6 +14,7 @@
 import { create } from "zustand";
 import {
   normalizeStatusIndicatorSkin,
+  normalizeSyncedAgentIconThemeId,
   normalizeSyncedAssistantCustomName,
   normalizeSyncedAvatarId,
   type AssistantConfirm,
@@ -503,6 +504,7 @@ export interface GlobalAppearanceSettingsPatch {
   avatarId?: string;
   customName?: string;
   statusIndicatorSkin?: StatusIndicatorSkin;
+  agentIconTheme?: string;
 }
 
 /**
@@ -529,6 +531,7 @@ export function applySyncedAppearanceSettings(
     companionId: string;
     assistantCustomName: string;
     statusIndicatorSkin: StatusIndicatorSkin;
+    agentIconTheme: string;
   }> = {};
 
   if (settings.avatarId !== undefined) {
@@ -552,6 +555,13 @@ export function applySyncedAppearanceSettings(
     const normalizedSkin = normalizeStatusIndicatorSkin(settings.statusIndicatorSkin);
     if (normalizedSkin !== cur.statusIndicatorSkin) {
       patch.statusIndicatorSkin = normalizedSkin;
+    }
+  }
+
+  if (settings.agentIconTheme !== undefined) {
+    const normalizedTheme = normalizeSyncedAgentIconThemeId(settings.agentIconTheme);
+    if (normalizedTheme && normalizedTheme !== cur.agentIconTheme) {
+      patch.agentIconTheme = normalizedTheme;
     }
   }
 
@@ -579,6 +589,10 @@ export async function pushGlobalAppearanceSettings(
   }
   if (patch.statusIndicatorSkin !== undefined) {
     body.statusIndicatorSkin = normalizeStatusIndicatorSkin(patch.statusIndicatorSkin);
+  }
+  if (patch.agentIconTheme !== undefined) {
+    const normalizedTheme = normalizeSyncedAgentIconThemeId(patch.agentIconTheme);
+    if (normalizedTheme) body.agentIconTheme = normalizedTheme;
   }
   if (Object.keys(body).length === 0) return;
 

@@ -3688,6 +3688,8 @@ export interface AssistantSettings {
   customName?: string;
   /** Globally synced status indicator skin across Desktop, Mobile, and HarmonyOS. */
   statusIndicatorSkin?: StatusIndicatorSkin;
+  /** Globally synced agent icon theme ID across Desktop, Mobile, and HarmonyOS (default: `"default"`). */
+  agentIconTheme?: string;
 }
 
 // ---- Assistant configuration: models, keys, voice and prompts, edited from any phone ----
@@ -8341,6 +8343,8 @@ export * from "./modelErrors.ts";
 export * from "./terminalChat.ts";
 export * from "./slashPresentation.ts";
 export * from "./fileIconThemes.ts";
+export * from "./agentIconGlyphs.ts";
+export * from "./agentIconThemes.ts";
 export * from "./todoProjection.ts";
 export * from "./quotaSummary.ts";
 export * from "./harnesses/index.ts";

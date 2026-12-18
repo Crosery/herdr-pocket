@@ -38,7 +38,12 @@ import {
   PocketSwitch,
   useToast,
 } from "../../components/PocketUI";
-import { ExtensionSourcesSection, FileIconThemeStorePanel, ThemeStorePanel } from "../../components/ThemeStorePanel";
+import {
+  AgentIconThemeStorePanel,
+  ExtensionSourcesSection,
+  FileIconThemeStorePanel,
+  ThemeStorePanel,
+} from "../../components/ThemeStorePanel";
 import { setAutoWakeSleepingOnOpen, setDefaultAutoResumeEnabled } from "../../lib/autoResume";
 import { assetUrl, openExternalUrl } from "../../lib/bridge";
 
@@ -1129,27 +1134,46 @@ export function PluginsPane({ embedded = false, initialTab = "all" }: { embedded
       ) : null}
 
       {showIconThemes ? (
-        <section className="ext-mkt-sec">
-          {showSectionTitles ? (
-            <div className="ext-sec-row">
-              <SetHeading>文件图标主题</SetHeading>
-              {tab === "all" ? (
-                <button type="button" className="ext-sec-more" onClick={() => setTab("icon-themes")}>
-                  <span>全部图标</span>
-                  <ArrowRight size={12} />
-                </button>
-              ) : null}
-            </div>
-          ) : null}
-          <FileIconThemeStorePanel
-            hideActiveRow
-            hideToolbar
-            hideSources
-            externalQuery={query}
-            externalFilter={tab === "installed" ? "installed" : "all"}
-            maxItems={tab === "all" ? 4 : undefined}
-          />
-        </section>
+        <>
+          <section className="ext-mkt-sec">
+            {showSectionTitles || tab === "icon-themes" ? (
+              <div className="ext-sec-row">
+                <SetHeading>智能体图标主题</SetHeading>
+                {tab === "all" ? (
+                  <button type="button" className="ext-sec-more" onClick={() => setTab("icon-themes")}>
+                    <span>全部图标</span>
+                    <ArrowRight size={12} />
+                  </button>
+                ) : null}
+              </div>
+            ) : null}
+            <AgentIconThemeStorePanel
+              externalQuery={query}
+              maxItems={tab === "all" ? 5 : undefined}
+            />
+          </section>
+          <section className="ext-mkt-sec">
+            {showSectionTitles || tab === "icon-themes" ? (
+              <div className="ext-sec-row">
+                <SetHeading>文件图标主题</SetHeading>
+                {tab === "all" ? (
+                  <button type="button" className="ext-sec-more" onClick={() => setTab("icon-themes")}>
+                    <span>全部图标</span>
+                    <ArrowRight size={12} />
+                  </button>
+                ) : null}
+              </div>
+            ) : null}
+            <FileIconThemeStorePanel
+              hideActiveRow
+              hideToolbar
+              hideSources
+              externalQuery={query}
+              externalFilter={tab === "installed" ? "installed" : "all"}
+              maxItems={tab === "all" ? 4 : undefined}
+            />
+          </section>
+        </>
       ) : null}
 
       {showPlugins && tab !== "all" ? (

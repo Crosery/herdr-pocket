@@ -18,6 +18,7 @@ import {
   TASK_SCHEDULED_TIME_RE,
   isValidCalendarDateKey,
   normalizeStatusIndicatorSkin,
+  normalizeSyncedAgentIconThemeId,
   normalizeSyncedAssistantCustomName,
   normalizeSyncedAvatarId,
   noticeIdentity,
@@ -349,6 +350,7 @@ const SETTING_AVATAR_ID = "assistant_avatar_id";
 const SETTING_CUSTOM_NAME = "assistant_custom_name";
 const SETTING_STATUS_INDICATOR_SKIN = "status_indicator_skin";
 const VALID_STATUS_INDICATOR_SKINS = new Set<string>(STATUS_INDICATOR_SKINS);
+const SETTING_AGENT_ICON_THEME = "agent_icon_theme";
 
 export interface AssistantUserMemoryEntry {
   id: string;
@@ -1604,6 +1606,7 @@ export class Assistant {
       typeof rawSkin === "string" && VALID_STATUS_INDICATOR_SKINS.has(rawSkin)
         ? normalizeStatusIndicatorSkin(rawSkin)
         : undefined;
+    const agentIconTheme = normalizeSyncedAgentIconThemeId(this.store.getSetting(SETTING_AGENT_ICON_THEME));
     return {
       confirm: this.confirmMode(),
       ...(Object.keys(plugins).length ? { plugins } : {}),
@@ -1611,6 +1614,7 @@ export class Assistant {
       ...(avatarId !== undefined ? { avatarId } : {}),
       ...(customName !== undefined ? { customName } : {}),
       ...(statusIndicatorSkin !== undefined ? { statusIndicatorSkin } : {}),
+      ...(agentIconTheme !== undefined ? { agentIconTheme } : {}),
     };
   }
 
@@ -1631,6 +1635,7 @@ export class Assistant {
       avatarId?: string;
       customName?: string;
       statusIndicatorSkin?: StatusIndicatorSkin;
+      agentIconTheme?: string;
     },
     by: string,
   ): AssistantSettings {
@@ -1696,6 +1701,17 @@ export class Assistant {
         this.store.putSetting(SETTING_STATUS_INDICATOR_SKIN, nextSkin);
         if (before !== nextSkin) {
           this.event({ kind: "settings", msg: `statusIndicatorSkin changed ${before ?? "(default)"} -> ${nextSkin} (by ${by})` });
+          appearanceChanged = true;
+        }
+      }
+    }
+    if (patch.agentIconTheme !== undefined) {
+      const nextTheme = normalizeSyncedAgentIconThemeId(patch.agentIconTheme);
+      if (nextTheme !== undefined) {
+        const before = normalizeSyncedAgentIconThemeId(this.store.getSetting(SETTING_AGENT_ICON_THEME));
+        this.store.putSetting(SETTING_AGENT_ICON_THEME, nextTheme);
+        if (before !== nextTheme) {
+          this.event({ kind: "settings", msg: `agentIconTheme changed ${before ?? "(default)"} -> ${nextTheme} (by ${by})` });
           appearanceChanged = true;
         }
       }

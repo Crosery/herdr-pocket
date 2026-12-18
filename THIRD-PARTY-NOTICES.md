@@ -35,3 +35,14 @@ LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 ```
+
+---
+
+## `@lobehub/icons` (`lobehub/lobe-icons`)
+
+- **Project**: Lobe Icons (`@lobehub/icons`)
+- **Author / Upstream Repository**: [https://github.com/lobehub/lobe-icons](https://github.com/lobehub/lobe-icons)
+- **Role in Herdr Pocket**: Official AI vendor and coding-agent vector brand paths embedded in `packages/protocol/src/modelIcons.ts` and `packages/protocol/src/agentIconGlyphs.ts` for identifying supported models and coding-agent harnesses. Trademarks belong to their respective owners.
+- **License**: MIT License
+- **Copyright**: Copyright (c) 2023 LobeHub
+

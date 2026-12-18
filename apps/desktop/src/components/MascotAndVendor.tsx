@@ -1,6 +1,14 @@
-import { useRef, useState } from "react";
+import { useEffect, useId, useMemo, useRef, useState, type CSSProperties } from "react";
 import { assetUrl } from "../lib/bridge";
-import type { AgentStatus } from "@herdr-pocket/protocol";
+import type {
+  AgentGlyphPath,
+  AgentStatus,
+  ModelBrandIconSpec,
+  SafeSvgShapeV1,
+} from "@herdr-pocket/protocol";
+import { agentIconThemeStore, resolveActiveAgentIcon } from "../lib/agentIconThemes";
+import { settingsStore } from "../lib/store";
+import { resolveThemeMode, themeStore } from "../lib/themes";
 import { resolveVendor, type VendorLook } from "../lib/vendorLook";
 
 export { resolveVendor, type VendorLook };
@@ -64,6 +72,175 @@ export function resolveCallMascotMood(state: {
   return "listening";
 }
 
+function readSystemDark(): boolean {
+  try {
+    return typeof window !== "undefined" && Boolean(window.matchMedia?.("(prefers-color-scheme: dark)")?.matches);
+  } catch {
+    return false;
+  }
+}
+
+function useEffectiveAgentIconMode(override?: "light" | "dark"): "light" | "dark" {
+  const pref = settingsStore.use((s) => s.theme);
+  const ts = themeStore.use((s) => s);
+  const [systemDark, setSystemDark] = useState<boolean>(readSystemDark);
+
+  useEffect(() => {
+    if (override || typeof window === "undefined" || typeof window.matchMedia !== "function") return;
+    const mq = window.matchMedia("(prefers-color-scheme: dark)");
+    const onChange = () => setSystemDark(Boolean(mq.matches));
+    onChange();
+    if (typeof mq.addEventListener === "function") {
+      mq.addEventListener("change", onChange);
+      return () => mq.removeEventListener("change", onChange);
+    }
+    if (typeof mq.addListener === "function") {
+      mq.addListener(onChange);
+      return () => mq.removeListener(onChange);
+    }
+    return undefined;
+  }, [override]);
+
+  if (override) return override;
+  const requested = pref === "dark" ? "dark" : pref === "light" ? "light" : systemDark ? "dark" : "light";
+  return resolveThemeMode(requested, ts);
+}
+
+function renderSafeShapes(shapes: readonly SafeSvgShapeV1[], fallbackColor: string, size: number) {
+  return (
+    <svg
+      width={size}
+      height={size}
+      viewBox="0 0 24 24"
+      fill="none"
+      style={{ width: size, height: size, display: "block", flexShrink: 0 }}
+      aria-hidden="true"
+    >
+      {shapes.map((sh, i) => {
+        const common = {
+          fill: sh.fill === "currentColor" ? fallbackColor : (sh.fill ?? (sh.stroke ? "none" : fallbackColor)),
+          stroke: sh.stroke === "currentColor" ? fallbackColor : sh.stroke,
+          strokeWidth: sh.strokeWidth,
+          strokeLinecap: sh.strokeLinecap,
+          strokeLinejoin: sh.strokeLinejoin,
+          opacity: sh.opacity,
+          fillRule: sh.fillRule,
+        };
+        switch (sh.tag) {
+          case "path":
+            return <path key={i} d={sh.d} {...common} />;
+          case "rect":
+            return <rect key={i} x={sh.x} y={sh.y} width={sh.width} height={sh.height} rx={sh.rx} ry={sh.ry} {...common} />;
+          case "circle":
+            return <circle key={i} cx={sh.cx} cy={sh.cy} r={sh.r} {...common} />;
+          case "polygon":
+            return <polygon key={i} points={sh.points} {...common} />;
+          case "polyline":
+            return <polyline key={i} points={sh.points} {...common} />;
+          case "line":
+            return <line key={i} x1={sh.x1} y1={sh.y1} x2={sh.x2} y2={sh.y2} {...common} />;
+        }
+      })}
+    </svg>
+  );
+}
+
+function renderOfficialSpec(spec: ModelBrandIconSpec, uid: string, color: string, size: number) {
+  const rootFill = spec.defaultFill === "currentColor" ? color : (spec.defaultFill ?? "none");
+  return (
+    <svg
+      width={size}
+      height={size}
+      viewBox={spec.viewBox}
+      fill={rootFill}
+      fillRule={spec.defaultFillRule as "evenodd" | "nonzero" | undefined}
+      style={{ width: size, height: size, color, display: "block", flexShrink: 0 }}
+      aria-hidden="true"
+    >
+      {spec.gradients?.length ? (
+        <defs>
+          {spec.gradients.map((g) => (
+            <linearGradient
+              key={g.localId}
+              id={`${uid}-${g.localId}`}
+              x1={g.x1}
+              y1={g.y1}
+              x2={g.x2}
+              y2={g.y2}
+              gradientUnits={g.gradientUnits as "userSpaceOnUse" | "objectBoundingBox" | undefined}
+            >
+              {g.stops.map((s, idx) => (
+                <stop key={idx} offset={s.offset} stopColor={s.color} stopOpacity={s.opacity} />
+              ))}
+            </linearGradient>
+          ))}
+        </defs>
+      ) : null}
+      {spec.elements.map((el, idx) => {
+        const rawFill = el.fill === "currentColor" ? color : el.fill;
+        const fill = el.fillGradient ? `url(#${uid}-${el.fillGradient})` : rawFill;
+        if (el.tag === "path") {
+          return (
+            <path
+              key={idx}
+              d={el.d}
+              fill={fill}
+              fillRule={el.fillRule as "evenodd" | "nonzero" | undefined}
+              clipRule={el.clipRule as "evenodd" | "nonzero" | undefined}
+              fillOpacity={el.fillOpacity}
+            />
+          );
+        }
+        if (el.tag === "circle") {
+          return <circle key={idx} cx={el.cx} cy={el.cy} r={el.r} fill={fill} fillOpacity={el.fillOpacity} />;
+        }
+        return (
+          <ellipse
+            key={idx}
+            cx={el.cx}
+            cy={el.cy}
+            rx={el.rx}
+            ry={el.ry}
+            fill={fill}
+            fillOpacity={el.fillOpacity}
+          />
+        );
+      })}
+    </svg>
+  );
+}
+
+function renderGlyphPaths(paths: readonly AgentGlyphPath[], color: string, size: number) {
+  return (
+    <svg
+      width={size}
+      height={size}
+      viewBox="0 0 24 24"
+      fill={color}
+      style={{ width: size, height: size, display: "block", flexShrink: 0 }}
+      aria-hidden="true"
+    >
+      {paths.map((g, idx) => (
+        <path
+          key={idx}
+          d={g.d}
+          fillRule={g.fillRule ?? "evenodd"}
+          clipRule={g.clipRule}
+          opacity={g.opacity}
+          transform={g.transform}
+        />
+      ))}
+    </svg>
+  );
+}
+
+function monogramFontSize(text: string, boxSize: number): number {
+  const len = text.length;
+  if (len >= 3) return Math.max(7, Math.round(boxSize * 0.36));
+  if (len === 2) return Math.max(8, Math.round(boxSize * 0.44));
+  return Math.max(9, Math.round(boxSize * 0.56));
+}
+
 export function XiaoyangOrb({
   mood = "hello",
   size = 76,
@@ -112,47 +289,166 @@ export function VendorAvatar({
   isShell,
   dark,
   size = 44,
+  themeId,
 }: {
   harness: string;
   isShell: boolean;
   dark?: boolean;
   size?: number;
+  themeId?: string;
 }) {
-  const look = resolveVendor(harness, isShell);
-  const bg = dark ? look.darkBg : look.bg;
+  const uid = useId().replace(/:/g, "");
+  const iconState = agentIconThemeStore.use((s) => s);
+  const mode = useEffectiveAgentIconMode(dark === undefined ? undefined : dark ? "dark" : "light");
+  const spec = useMemo(
+    () => resolveActiveAgentIcon({ harness, isShell, mode, themeId }, iconState),
+    [harness, isShell, mode, themeId, iconState],
+  );
+
+  const isSticker = spec.renderMode === "sticker" && Boolean(spec.sticker);
+  const isTinted = spec.renderMode === "tinted-badge";
+  const isMonogram = spec.renderMode === "monogram";
+  const borderRadius = isSticker || spec.container === "circle" ? "50%" : Math.max(8, Math.round(size * 0.28));
+  const glyphSize = Math.max(12, Math.round(size * (spec.renderMode === "official-color" ? 0.62 : 0.56)));
+
+  const boxStyle: CSSProperties = {
+    width: size,
+    height: size,
+    borderRadius,
+    background: isSticker || isTinted ? (spec.bg ?? "var(--surface-2)") : "var(--surface-2)",
+    border: isSticker || isTinted ? "none" : "1px solid var(--divider)",
+    display: "grid",
+    placeItems: "center",
+    flexShrink: 0,
+    overflow: "hidden",
+    color: "var(--ink)",
+  };
+
   return (
     <div
-      style={{
-        width: size,
-        height: size,
-        borderRadius: "50%",
-        background: bg,
-        display: "grid",
-        placeItems: "center",
-        flexShrink: 0,
-        overflow: "hidden",
-      }}
-      title={look.label}
+      className={`vendor-avatar is-mode-${spec.renderMode}`}
+      data-agent-icon-theme={spec.themeId}
+      data-agent-harness={spec.harnessId}
+      style={boxStyle}
+      title={spec.label}
     >
-      {look.sticker ? (
-        <img src={assetUrl(look.sticker)} alt={look.label} style={{ width: size, height: size, objectFit: "cover" }} />
-      ) : (
-        <span style={{ fontWeight: 800, fontSize: Math.round(size * 0.4), color: dark ? "#F3EDF7" : "#4A3B5C" }}>
-          {look.glyph}
+      {isSticker && spec.sticker ? (
+        <img
+          src={assetUrl(spec.sticker)}
+          alt={spec.label}
+          style={{ width: size, height: size, objectFit: "cover", display: "block" }}
+        />
+      ) : isMonogram ? (
+        <span
+          className="mono"
+          style={{
+            fontWeight: 750,
+            fontSize: monogramFontSize(spec.monogram, size),
+            lineHeight: 1,
+            color: "var(--ink)",
+            whiteSpace: "nowrap",
+            letterSpacing: spec.monogram.length >= 2 ? "-0.04em" : undefined,
+          }}
+        >
+          {spec.monogram}
         </span>
+      ) : spec.customShapes ? (
+        renderSafeShapes(spec.customShapes, spec.color, glyphSize)
+      ) : spec.officialColorSpec ? (
+        renderOfficialSpec(spec.officialColorSpec, uid, spec.color, glyphSize)
+      ) : (
+        renderGlyphPaths(spec.glyphPaths, spec.color, glyphSize)
       )}
     </div>
   );
 }
 
-/** The harness sticker at list size (14-18px), without the avatar's circle. */
-export function VendorIcon({ harness, isShell, size = 16 }: { harness: string; isShell: boolean; size?: number }) {
-  const look = resolveVendor(harness, isShell);
-  return look.sticker ? (
-    <img className="vendor-icon" src={assetUrl(look.sticker)} alt="" title={look.label} width={size} height={size} style={{ width: size, height: size, objectFit: "contain", flexShrink: 0 }} />
-  ) : (
-    <span className="vendor-icon glyph" title={look.label} style={{ width: size, height: size, fontSize: Math.round(size * 0.62), background: look.bg }}>
-      {look.glyph}
+/**
+ * Unified list/tab/picker Agent Icon at 11-24px+, driven live by `agentIconThemeStore`.
+ * Keeps a stable outer `<span>` container across theme switches so icons never flicker or shift layout.
+ */
+export function VendorIcon({
+  harness,
+  isShell,
+  size = 16,
+  themeId,
+  modeOverride,
+}: {
+  harness: string;
+  isShell: boolean;
+  size?: number;
+  themeId?: string;
+  modeOverride?: "light" | "dark";
+}) {
+  const uid = useId().replace(/:/g, "");
+  const iconState = agentIconThemeStore.use((s) => s);
+  const mode = useEffectiveAgentIconMode(modeOverride);
+  const spec = useMemo(
+    () => resolveActiveAgentIcon({ harness, isShell, mode, themeId }, iconState),
+    [harness, isShell, mode, themeId, iconState],
+  );
+
+  const isSticker = spec.renderMode === "sticker" && Boolean(spec.sticker);
+  const isTinted = spec.renderMode === "tinted-badge";
+  const isMonogram = spec.renderMode === "monogram";
+  const innerGlyphSize = isTinted ? Math.max(8, Math.round(size * 0.68)) : size;
+
+  const wrapperStyle: CSSProperties = {
+    width: size,
+    height: size,
+    ...(isTinted
+      ? {
+          background: spec.bg,
+          borderRadius: Math.max(4, Math.round(size * 0.28)),
+        }
+      : isMonogram
+        ? {
+            background: "var(--surface-2)",
+            border: "1px solid var(--divider)",
+            borderRadius: Math.max(4, Math.round(size * 0.26)),
+            color: "var(--ink)",
+          }
+        : isSticker
+          ? { borderRadius: "50%" }
+          : {}),
+  };
+
+  return (
+    <span
+      className={`vendor-icon is-mode-${spec.renderMode}${isMonogram ? " glyph" : ""}`}
+      data-agent-icon-theme={spec.themeId}
+      data-agent-harness={spec.harnessId}
+      title={spec.label}
+      style={wrapperStyle}
+    >
+      {isSticker && spec.sticker ? (
+        <img
+          src={assetUrl(spec.sticker)}
+          alt=""
+          width={size}
+          height={size}
+          style={{ width: size, height: size, objectFit: "contain", borderRadius: "50%", display: "block" }}
+        />
+      ) : isMonogram ? (
+        <span
+          className="mono"
+          style={{
+            fontSize: monogramFontSize(spec.monogram, size),
+            fontWeight: 750,
+            lineHeight: 1,
+            whiteSpace: "nowrap",
+            letterSpacing: spec.monogram.length >= 2 ? "-0.04em" : undefined,
+          }}
+        >
+          {spec.monogram}
+        </span>
+      ) : spec.customShapes ? (
+        renderSafeShapes(spec.customShapes, spec.color, innerGlyphSize)
+      ) : spec.officialColorSpec ? (
+        renderOfficialSpec(spec.officialColorSpec, uid, spec.color, innerGlyphSize)
+      ) : (
+        renderGlyphPaths(spec.glyphPaths, spec.color, innerGlyphSize)
+      )}
     </span>
   );
 }

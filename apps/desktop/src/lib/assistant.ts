@@ -1,6 +1,7 @@
 import {
   STATUS_INDICATOR_SKINS,
   normalizeStatusIndicatorSkin,
+  normalizeSyncedAgentIconThemeId,
   normalizeSyncedAssistantCustomName,
   normalizeSyncedAvatarId,
   sanitizeAssistantBusyLabel,
@@ -86,6 +87,7 @@ function normalizeAssistantSettings(s?: AssistantSettings): AssistantSettings {
     (STATUS_INDICATOR_SKINS as readonly string[]).includes(s.statusIndicatorSkin)
       ? normalizeStatusIndicatorSkin(s.statusIndicatorSkin)
       : undefined;
+  const agentIconTheme = normalizeSyncedAgentIconThemeId(s?.agentIconTheme);
   return {
     confirm: s?.confirm ?? "never",
     plugins: resolveAssistantPlugins(s?.plugins),
@@ -93,6 +95,7 @@ function normalizeAssistantSettings(s?: AssistantSettings): AssistantSettings {
     ...(avatarId !== undefined ? { avatarId } : {}),
     ...(customName !== undefined ? { customName } : {}),
     ...(statusIndicatorSkin !== undefined ? { statusIndicatorSkin } : {}),
+    ...(agentIconTheme !== undefined ? { agentIconTheme } : {}),
   };
 }
 
@@ -250,6 +253,11 @@ export function applySyncedAppearanceSettings(
     }
   }
 
+  const syncedAgentIconTheme = normalizeSyncedAgentIconThemeId(settings.agentIconTheme);
+  if (syncedAgentIconTheme !== undefined && settingsStore.get().agentIconTheme !== syncedAgentIconTheme) {
+    updateSettings({ agentIconTheme: syncedAgentIconTheme }, { fromRemote: true });
+  }
+
   return true;
 }
 
@@ -279,6 +287,10 @@ export async function pushGlobalAppearanceSettings(
     (STATUS_INDICATOR_SKINS as readonly string[]).includes(patch.statusIndicatorSkin)
   ) {
     body.statusIndicatorSkin = normalizeStatusIndicatorSkin(patch.statusIndicatorSkin);
+  }
+  if (patch.agentIconTheme !== undefined) {
+    const cleanTheme = normalizeSyncedAgentIconThemeId(patch.agentIconTheme);
+    if (cleanTheme !== undefined) body.agentIconTheme = cleanTheme;
   }
   if (Object.keys(body).length === 0) return;
 
@@ -317,7 +329,10 @@ function scheduleLocalAppearanceSync(
   patch: GlobalAppearanceSyncPatch,
   opts?: GlobalAppearanceSyncEmitOptions,
 ): void {
-  const hasInstantField = patch.avatarId !== undefined || patch.statusIndicatorSkin !== undefined;
+  const hasInstantField =
+    patch.avatarId !== undefined ||
+    patch.statusIndicatorSkin !== undefined ||
+    patch.agentIconTheme !== undefined;
   const hasCustomName = patch.customName !== undefined;
 
   if (!hasCustomName || hasInstantField || opts?.immediate || patch.customName === "") {
@@ -624,6 +639,9 @@ export function applyAssistantState(s: AssistantState, meta?: ApplyAssistantStat
           ...(prev.settings.customName !== undefined ? { customName: prev.settings.customName } : {}),
           ...(prev.settings.statusIndicatorSkin !== undefined
             ? { statusIndicatorSkin: prev.settings.statusIndicatorSkin }
+            : {}),
+          ...(prev.settings.agentIconTheme !== undefined
+            ? { agentIconTheme: prev.settings.agentIconTheme }
             : {}),
         };
     return {
@@ -1581,7 +1599,8 @@ export async function updateAssistantSettings(patch: Partial<AssistantSettings>)
   const hasAppearancePatch =
     patch.avatarId !== undefined ||
     patch.customName !== undefined ||
-    patch.statusIndicatorSkin !== undefined;
+    patch.statusIndicatorSkin !== undefined ||
+    patch.agentIconTheme !== undefined;
   if (hasAppearancePatch) {
     localAppearanceSyncSeq += 1;
   }

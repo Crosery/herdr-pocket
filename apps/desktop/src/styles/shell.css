@@ -1820,7 +1820,21 @@ button.v3-row {
 }
 
 .vendor-icon {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+  vertical-align: middle;
+  line-height: 1;
   border-radius: 4px;
+  overflow: hidden;
+  box-sizing: border-box;
+}
+
+.vendor-icon.is-mode-official-color,
+.vendor-icon.is-mode-monochrome {
+  border-radius: 0;
+  overflow: visible;
 }
 
 .vendor-icon.glyph {

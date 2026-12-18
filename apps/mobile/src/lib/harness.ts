@@ -121,11 +121,11 @@ const LOOKS: Record<string, HarnessLook> = {
   prime: { label: "Prime Agent", ...GREY, glyph: "P", svg: G.prime, image: IMG.prime },
   kodu: { label: "Kodu", ...MINT, glyph: "K", svg: G.kodu, image: IMG.kodu },
   // Launchers the computer offers that Uniflo doesn't track.
-  amp: { label: "Amp", ...PEACH, glyph: "A", image: IMG.amp },
-  crush: { label: "Crush", ...ROSE, glyph: "C", image: IMG.crush },
-  goose: { label: "Goose", ...BUTTER, glyph: "G", image: IMG.goose },
-  aider: { label: "Aider", ...MINT, glyph: "A", image: IMG.aider },
-  iflow: { label: "iFlow", ...SKY, glyph: "i", image: IMG.iflow },
+  amp: { label: "Amp", ...PEACH, glyph: "A", svg: G.amp, image: IMG.amp },
+  crush: { label: "Crush", ...ROSE, glyph: "C", svg: G.crush, image: IMG.crush },
+  goose: { label: "Goose", ...BUTTER, glyph: "G", svg: G.goose, image: IMG.goose },
+  aider: { label: "Aider", ...MINT, glyph: "A", svg: G.aider, image: IMG.aider },
+  iflow: { label: "iFlow", ...SKY, glyph: "i", svg: G.iflow, image: IMG.iflow },
   deveco: { label: "DevEco Code", ...SKY, glyph: "D", svg: G.deveco, image: IMG.deveco },
 };
 
@@ -156,7 +156,7 @@ const ALIASES: Record<string, string> = {
   devecocode: "deveco",
 };
 
-const SHELL: HarnessLook = { label: "终端", ...GREY, glyph: ">_", mono: true, image: IMG.shell };
+const SHELL: HarnessLook = { label: "终端", ...GREY, glyph: ">_", mono: true, svg: G.shell, image: IMG.shell };
 const FALLBACKS = [ROSE, SKY, MINT, PEACH];
 
 /** Uniflo harness id for a herdr/hc program name or a Uniflo id (claude-code -> claude, mcode -> minimax, mimo -> mimocode, droid -> factory). */
