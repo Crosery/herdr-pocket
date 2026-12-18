@@ -1036,6 +1036,7 @@ html[data-app-focused="false"] *::after {
   flex: 1;
   min-height: 0;
   overflow-y: auto;
+  overflow-anchor: none;
   padding: 16px 20px;
   display: flex;
   flex-direction: column;
@@ -1852,7 +1853,7 @@ html[data-app-focused="false"] *::after {
   height: 36px;
   min-height: 36px;
   max-height: 200px;
-  padding: 4px 2px;
+  padding: 7px 2px;
   margin: 0;
   line-height: calc(22px * var(--ts, 1));
   white-space: pre-wrap;

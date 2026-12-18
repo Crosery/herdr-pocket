@@ -3506,6 +3506,18 @@ export class AiBrowserEngine {
       }
     }
 
+    if (op === "tabs" && (params.tabAction ?? "list") === "list" && !params.spaceId?.trim() && this.spaces.size === 0) {
+      return {
+        ok: true,
+        spaceId: "",
+        page: "",
+        ownership: "user",
+        revision: 0,
+        tabs: [],
+        note: "当前尚未打开 AI 浏览器空间",
+      };
+    }
+
     const sp = this.resolveSpace(params.spaceId);
     const label = params.page?.trim() || sp.activePage || "p1";
     const isUserActor = params.actor === "user";

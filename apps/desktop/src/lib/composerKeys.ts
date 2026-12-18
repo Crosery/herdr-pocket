@@ -289,10 +289,8 @@ export function resizeComposerTextarea(
         const emptyHeight = `${cached.minPx}px`;
         if (el.style.height !== emptyHeight) el.style.height = emptyHeight;
         if (el.style.overflowY !== "hidden") el.style.overflowY = "hidden";
-        if (cached.height !== cached.minPx || cached.overflowY !== "hidden") {
-          if (el.scrollTop !== 0) el.scrollTop = 0;
-          if (el.scrollLeft !== 0) el.scrollLeft = 0;
-        }
+        if (el.scrollTop !== 0) el.scrollTop = 0;
+        if (el.scrollLeft !== 0) el.scrollLeft = 0;
         cached.value = "";
         cached.height = cached.minPx;
         cached.overflowY = "hidden";
@@ -305,6 +303,8 @@ export function resizeComposerTextarea(
         inlineOverflowMatches &&
         cached.width >= MIN_MEASURABLE_WIDTH_PX
       ) {
+        if (cached.overflowY === "hidden" && el.scrollTop !== 0) el.scrollTop = 0;
+        if (el.scrollLeft !== 0) el.scrollLeft = 0;
         return;
       }
 
@@ -315,6 +315,8 @@ export function resizeComposerTextarea(
         inlineOverflowMatches &&
         fitsConservativelyOnSingleLine(val, cached.width, cached.fontSizePx, cached.horizontalInsetPx)
       ) {
+        if (el.scrollTop !== 0) el.scrollTop = 0;
+        if (el.scrollLeft !== 0) el.scrollLeft = 0;
         cached.value = val;
         return;
       }
@@ -370,6 +372,7 @@ export function resizeComposerTextarea(
     if (nextH > curH || curH > maxPx) el.style.height = `${nextH}px`;
     const nextOverflow = sh > maxPx ? "auto" : "hidden";
     el.style.overflowY = nextOverflow;
+    if (nextOverflow === "hidden" && el.scrollTop !== 0) el.scrollTop = 0;
     textareaLayoutCache.set(el, {
       value: val,
       width: measuredWidth >= MIN_MEASURABLE_WIDTH_PX ? measuredWidth : 0,

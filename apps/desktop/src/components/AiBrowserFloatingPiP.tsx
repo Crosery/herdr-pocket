@@ -570,17 +570,16 @@ export function AiBrowserFloatingPiP(props: AiBrowserFloatingPiPProps = {}) {
     });
   }, [activeItem?.hostId, activeItem?.id, collapsed, docHidden, isTucked, selection.occludedByNative, streamFps, suspendedByInline]);
 
-  // Telemetry: browser.pip.scope_mismatch (deduped by portalId + activeAgentKeys)
+  // Telemetry: browser.pip.scope_mismatch (edge-triggered per suppressed portal, never re-spammed per agent tab click)
   useEffect(() => {
     if (typeof window === "undefined") return;
     if (suppressedByScope.length === 0) {
       if (lastMismatchKeysRef.current.size > 0) lastMismatchKeysRef.current.clear();
       return;
     }
-    const keysSig = activeAgentKeys.slice().sort().join(",");
     const nextKeys = new Set<string>();
     for (const entry of suppressedByScope) {
-      const sig = `${entry.id}|${keysSig}`;
+      const sig = `${entry.id}|${entry.itemAgentKey ?? ""}`;
       nextKeys.add(sig);
       if (!lastMismatchKeysRef.current.has(sig)) {
         logPipEvent({

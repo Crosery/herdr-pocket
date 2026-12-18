@@ -610,6 +610,7 @@ export class Relay {
         ...(ev.reply ? { reply: ev.reply } : {}),
         dedupKey: ev.dedupKey || `${ev.sourceKind}:${Date.now()}:${ev.userText.slice(0, 64)}`,
         ...(ev.urgent ? { urgent: true, important: true } : {}),
+        ...(ev.alreadySurfaced ? { alreadySurfaced: true } : {}),
         ...(ev.sourceAgentKey ? { sourceAgentKey: ev.sourceAgentKey } : {}),
         ...(ev.sourceTaskId ? { sourceTaskId: ev.sourceTaskId } : {}),
       });

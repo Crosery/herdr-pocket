@@ -703,6 +703,12 @@ export class Host {
   private falseReviewBlockedByAgent = new Map<string, string>();
   /** Keys whose raw `hc` `antigravity` "working" state was verified against live screen as idle/finished (background tasks only). */
   private falseWorkingByAgent = new Map<string, string>();
+  /** Idle-epoch telemetry latch so `hc.false_working` logs once per genuine work epoch instead of repeating on TUI footer drift. */
+  private falseWorkingNotedByAgent = new Map<string, string>();
+  private darwinFdRefreshInFlight: Promise<boolean> | null = null;
+  private darwinFdRefreshPending: { agents: readonly Agent[]; force: boolean } | null = null;
+  private liveUnifloEventsInFlight = new Map<string, Promise<Awaited<ReturnType<UnifloAdapter["events"]>>>>();
+  private runtimeRefreshInFlight = new Map<string, Promise<ReturnType<Host["runtimeView"]>>>();
   /**
    * Monotonic foreground-activity generation per agent incremented on same-session live events
    * (`turn_start` / `user_message` / `reasoning` / `tool_call` / `tool_result` / `turn_end`) and
@@ -769,12 +775,13 @@ export class Host {
   private modelReads = new HotRead<AgentModelsResult>(MODEL_READ_TTL_MS);
   private appSpacesReads = new HotRead<Awaited<ReturnType<HerdrApp["spaces"]>>>(APP_SPACES_READ_TTL_MS);
   private usageReads = new HotRead<Awaited<ReturnType<typeof getAgentUsageReport>>>(AGENT_USAGE_READ_TTL_MS);
-  private agyVersions = new HotRead<string | undefined>(AGENT_COMMANDS_READ_TTL_MS);
+  private agyVersions = new HotRead<string | undefined>(10 * 60_000);
   private agyVersion(a: Agent) {
     if (normalizeSwitchHarness(a.harness) !== "antigravity" || a.source !== "hc" || !a.programPid) return undefined;
     const foreground = this.hc.terminals.get(a.localId)?.foreground;
     if (foreground?.pid !== a.programPid || !/(?:^|[\\/])agy(?:\.exe)?$/i.test(foreground.name ?? "")) return undefined;
-    return this.agyVersions.get(binding(a), async () => {
+    const binKey = (foreground.name ?? "agy").trim().toLowerCase() || "agy";
+    return this.agyVersions.get(binKey, async () => {
       const version = await run("agy", ["--version"], { timeoutMs: 5000 }).catch(() => "");
       return version.trim().match(/^(?:agy\s+)?(\d+\.\d+\.\d+)$/)?.[1];
     });
@@ -1813,6 +1820,9 @@ export class Host {
       for (const k of [...this.falseWorkingByAgent.keys()]) {
         if (!liveKeys.has(k)) this.falseWorkingByAgent.delete(k);
       }
+      for (const k of [...this.falseWorkingNotedByAgent.keys()]) {
+        if (!liveKeys.has(k)) this.falseWorkingNotedByAgent.delete(k);
+      }
       for (const k of [...this.liveForegroundGenByAgent.keys()]) {
         if (!liveKeys.has(k)) this.liveForegroundGenByAgent.delete(k);
       }
@@ -2328,33 +2338,64 @@ export class Host {
     return targets;
   }
 
-  /** Background non-blocking single-flight macOS FD session probe; triggers publish() when a binding changes. */
+  /** Background non-blocking single-flight macOS FD session probe; triggers publish() at most once when a binding changes. */
   private refreshDarwinFdHints(agents: readonly Agent[], force = false): Promise<boolean> {
     if (this.stopped) return Promise.resolve(false);
     const targets = this.collectDarwinFdTargets(agents);
     if (!targets.length) return Promise.resolve(false);
-    return this.sessionHints
-      .refreshDarwinFds(targets, { force })
-      .then((changed) => {
+    if (this.darwinFdRefreshInFlight) {
+      this.darwinFdRefreshPending = {
+        agents,
+        force: (this.darwinFdRefreshPending?.force ?? false) || force,
+      };
+      return this.darwinFdRefreshInFlight;
+    }
+
+    const runFlight = async (
+      initialTargets: ReturnType<Host["collectDarwinFdTargets"]>,
+      initialForce: boolean,
+    ): Promise<boolean> => {
+      let curTargets = initialTargets;
+      let curForce = initialForce;
+      let anyChanged = false;
+      while (!this.stopped && curTargets.length > 0) {
+        this.darwinFdRefreshPending = null;
+        const changed = await this.sessionHints
+          .refreshDarwinFds(curTargets, { force: curForce })
+          .catch(() => false);
         if (changed && !this.stopped) {
+          anyChanged = true;
           let bound = 0;
           const harnesses = new Set<string>();
-          for (const t of targets) {
+          for (const t of curTargets) {
             if (t.harness) harnesses.add(t.harness);
             if (this.sessionHints.fdSession(t.harness, t.pid)) bound += 1;
           }
           this.note("info", "session.bind", "darwin lsof fd probe updated bindings", {
-            targets: targets.length,
+            targets: curTargets.length,
             bound,
             harnesses: [...harnesses].sort().join(","),
-            force,
+            force: curForce,
           });
           this.uniflo.clearNamedWait();
           this.publish();
         }
-        return changed;
-      })
-      .catch(() => false);
+        const pending = this.darwinFdRefreshPending as { agents: readonly Agent[]; force: boolean } | null;
+        if (!pending || this.stopped || !pending.force) break;
+        curTargets = this.collectDarwinFdTargets(pending.agents);
+        curForce = pending.force;
+      }
+      return anyChanged;
+    };
+
+    const flight = runFlight(targets, force).finally(() => {
+      if (this.darwinFdRefreshInFlight === flight) {
+        this.darwinFdRefreshInFlight = null;
+        this.darwinFdRefreshPending = null;
+      }
+    });
+    this.darwinFdRefreshInFlight = flight;
+    return flight;
   }
 
   private publishNow(): void {
@@ -2362,7 +2403,9 @@ export class Host {
     const prevAgents = this.agents;
     this.agents = this.collect();
     if (this.sources.includes("uniflo")) {
-      for (const a of this.agents) void this.refreshCodexScreenHint(a);
+      for (const a of this.agents) {
+        if (harnessId(a.harness) === "codex") void this.refreshCodexScreenHint(a);
+      }
       void this.refreshDarwinFdHints(this.agents);
     }
     this.reconcileStreams(prevAgents, this.agents);
@@ -4819,6 +4862,7 @@ export class Host {
             if (rawStatus === "working" && isFalseWorkingCandidateHarness(rawHarness)) {
               const currentSessionKey = this.selfByKey.get(a.key)?.sessionKey ?? a.sessionKey;
               if (this.hasActiveForegroundTurn(a.key, currentSessionKey)) {
+                this.falseWorkingNotedByAgent.delete(a.key);
                 if (this.falseWorkingByAgent.delete(a.key)) changed = true;
               } else {
                 const isFalseWork = isFalseWorkingState({
@@ -4829,18 +4873,29 @@ export class Host {
                 if (isFalseWork) {
                   if (scanStaleByForeground) {
                     this.scheduleInteractionRescan(300);
-                  } else if (this.falseWorkingByAgent.get(a.key) !== beforeRawSig) {
-                    this.falseWorkingByAgent.set(a.key, beforeRawSig);
-                    changed = true;
-                    this.note(
-                      "info",
-                      "hc.false_working",
-                      `demoted false ${rawHarness} "working" state (footer idle) on ${a.localId} -> ${demotedFinishedStatus(rawTerm)}`,
-                      { agent: a.key },
-                    );
+                  } else {
+                    const demotedTarget = demotedFinishedStatus(rawTerm);
+                    if (this.falseWorkingByAgent.get(a.key) !== beforeRawSig) {
+                      this.falseWorkingByAgent.set(a.key, beforeRawSig);
+                      changed = true;
+                    }
+                    if (this.falseWorkingNotedByAgent.get(a.key) !== demotedTarget) {
+                      this.falseWorkingNotedByAgent.set(a.key, demotedTarget);
+                      this.note(
+                        "info",
+                        "hc.false_working",
+                        `demoted false ${rawHarness} "working" state (footer idle) on ${a.localId} -> ${demotedTarget}`,
+                        { agent: a.key },
+                      );
+                    }
                   }
-                } else if (this.falseWorkingByAgent.delete(a.key)) {
-                  changed = true;
+                } else {
+                  if (!scanStaleByForeground) {
+                    this.falseWorkingNotedByAgent.delete(a.key);
+                  }
+                  if (this.falseWorkingByAgent.delete(a.key)) {
+                    changed = true;
+                  }
                 }
               }
             } else if (this.falseWorkingByAgent.delete(a.key)) {
@@ -5967,7 +6022,23 @@ export class Host {
     "session.events": async (p) => {
       const key = await this.sessionOf(p.agent, p.sub);
       if (!key) return { sessionKey: null, events: [], more: false, nextBefore: null };
-      const r = await this.uniflo.events(key, p.limit ?? 80, p.before);
+      const limit = p.limit ?? 80;
+      let r: Awaited<ReturnType<UnifloAdapter["events"]>>;
+      if (!p.before) {
+        const flightKey = `${p.agent}\0${p.sub ?? ""}\0${key}\0${limit}`;
+        let flight = this.liveUnifloEventsInFlight.get(flightKey);
+        if (!flight) {
+          flight = this.uniflo.events(key, limit, undefined).finally(() => {
+            if (this.liveUnifloEventsInFlight.get(flightKey) === flight) {
+              this.liveUnifloEventsInFlight.delete(flightKey);
+            }
+          });
+          this.liveUnifloEventsInFlight.set(flightKey, flight);
+        }
+        r = await flight;
+      } else {
+        r = await this.uniflo.events(key, limit, p.before);
+      }
       if (!p.sub && !p.before) {
         const target = this.agents.find((x) => x.key === p.agent && x.sessionKey === key);
         if (target) {
@@ -6868,14 +6939,24 @@ export class Host {
     },
     "agent.runtime": async (p) => {
       const a = this.resolve(p.agent), identity = binding(a);
-      const beforeSig = JSON.stringify(this.runtimeView(a));
-      this.runtimeDemand.add(identity);
-      await Promise.all([this.refreshProcessViews(), this.readTodos(a, { interactive: true })]);
-      const after = this.resolve(p.agent);
-      if (binding(after) !== identity) throw new RpcFailure("not_found", "会话已更换");
-      const view = this.runtimeView(after);
-      if (JSON.stringify(view) !== beforeSig) this.publish();
-      return view;
+      const existing = this.runtimeRefreshInFlight.get(identity);
+      if (existing) return existing;
+      const flight = (async () => {
+        const beforeSig = JSON.stringify(this.runtimeView(a));
+        this.runtimeDemand.add(identity);
+        await Promise.all([this.refreshProcessViews(), this.readTodos(a, { interactive: true })]);
+        const after = this.resolve(p.agent);
+        if (binding(after) !== identity) throw new RpcFailure("not_found", "会话已更换");
+        const view = this.runtimeView(after);
+        if (JSON.stringify(view) !== beforeSig) this.publish();
+        return view;
+      })().finally(() => {
+        if (this.runtimeRefreshInFlight.get(identity) === flight) {
+          this.runtimeRefreshInFlight.delete(identity);
+        }
+      });
+      this.runtimeRefreshInFlight.set(identity, flight);
+      return flight;
     },
     "agent.process.detail": async (p) => {
       const pid = typeof p.pid === "number" && Number.isSafeInteger(p.pid) ? p.pid : 0;

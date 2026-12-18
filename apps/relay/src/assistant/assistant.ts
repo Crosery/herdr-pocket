@@ -459,6 +459,7 @@ export type SideAssistantEnqueueFn = (event: {
   reply?: string;
   dedupKey?: string;
   urgent?: boolean;
+  alreadySurfaced?: boolean;
   sourceAgentKey?: string;
   sourceTaskId?: string;
   toolNames?: string[];
@@ -3015,7 +3016,8 @@ export class Assistant {
       // The round after next does not exist: say so, so the answer comes instead of another look.
       if (round === rounds - 2) results.push({ type: "text", text: opts.occasion === "woken" ? "（这是最后一次查看，下一条直接按格式回。）" : "（这是最后一次查看。下一条就回答，别再调工具。）" });
       messages.push({ role: "user", content: results });
-      opts.onDraft?.(text, [...steps]);
+      currentLiveText = text;
+      emitLiveDraft(true);
     }
     // Out of rounds: one more answer, from what was found, with no further look. The tools stay
     // declared (the history holds tool calls); a call the model still makes is not run.
@@ -5157,7 +5159,8 @@ export class Assistant {
         speaker: "system",
         userText: [notice.title, notice.body, notice.details].filter(Boolean).join("\n"),
         dedupKey: `notice:${notice.id}`,
-        urgent: notice.kind === "blocked" || notice.verdict === "decide",
+        urgent: false,
+        alreadySurfaced: true,
         sourceAgentKey: notice.agent,
         sourceTaskId: notice.taskId,
       });

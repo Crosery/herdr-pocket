@@ -71,8 +71,13 @@ import {
 } from "../lib/assistantAvatarStore";
 import {
   computeAssistantThreadSignature,
+  createInitialScrollIntentSnapshot,
+  evaluateAssistantScrollTransition,
+  hasActiveUpwardUserIntent,
   isNearScrollBottom,
   selectLatestConversationContext,
+  shouldRenderStandaloneThinkingOrb,
+  type ScrollIntentSnapshot,
 } from "../lib/assistantScrollFocus";
 import { VendorIcon, XiaoyangOrb, resolveCallMascotMood } from "../components/MascotAndVendor";
 import { ModelBrandIcon } from "../components/ModelBrandIcon";
@@ -768,19 +773,39 @@ export function AssistantView({
     [items, busy, busyLabel],
   );
 
+  const composerWrapRef = useRef<HTMLDivElement>(null);
+  const lastThreadScrollTopRef = useRef(0);
+  const scrollIntentRef = useRef<ScrollIntentSnapshot>(createInitialScrollIntentSnapshot());
+  const lastTouchYRef = useRef<number | null>(null);
+
+  const pinScrollerInstant = useCallback((el: HTMLDivElement) => {
+    scrollIntentRef.current.programmaticScrollDepth += 1;
+    try {
+      el.scrollTop = el.scrollHeight;
+      lastThreadScrollTopRef.current = el.scrollTop;
+    } finally {
+      queueMicrotask(() => {
+        scrollIntentRef.current.programmaticScrollDepth = Math.max(
+          0,
+          scrollIntentRef.current.programmaticScrollDepth - 1,
+        );
+      });
+    }
+  }, []);
+
   const scrollToLatest = useCallback((smooth = false) => {
     const el = listRef.current;
     if (!el) return;
+    scrollIntentRef.current.lastUpwardInputAtMs = Number.NEGATIVE_INFINITY;
+    scrollIntentRef.current.scrollbarDragging = false;
     pinnedToBottomRef.current = true;
     setShowJumpToLatest(false);
     if (smooth && typeof el.scrollTo === "function") {
       el.scrollTo({ top: el.scrollHeight, behavior: "smooth" });
     } else {
-      el.scrollTop = el.scrollHeight;
+      pinScrollerInstant(el);
     }
-  }, []);
-
-  const lastThreadScrollTopRef = useRef(0);
+  }, [pinScrollerInstant]);
 
   const handleThreadScroll = useCallback(() => {
     const el = listRef.current;
@@ -791,50 +816,118 @@ export function AssistantView({
       setShowJumpToLatest(false);
       return;
     }
-    const prevTop = lastThreadScrollTopRef.current;
-    const top = el.scrollTop;
-    lastThreadScrollTopRef.current = top;
-    const maxTop = Math.max(0, el.scrollHeight - el.clientHeight);
-    const effectivePrev = Math.min(prevTop, maxTop);
-    if (top < effectivePrev - 2) {
-      pinnedToBottomRef.current = false;
-      setShowJumpToLatest(maxTop - top > 2);
-      return;
+    const nowPerf = typeof performance !== "undefined" ? performance.now() : Date.now();
+    const transition = evaluateAssistantScrollTransition({
+      wasPinned: pinnedToBottomRef.current,
+      prevScrollTop: lastThreadScrollTopRef.current,
+      scrollTop: el.scrollTop,
+      scrollHeight: el.scrollHeight,
+      clientHeight: el.clientHeight,
+      hasUpwardUserIntent: hasActiveUpwardUserIntent(scrollIntentRef.current, nowPerf),
+      isProgrammatic: scrollIntentRef.current.programmaticScrollDepth > 0,
+    });
+    pinnedToBottomRef.current = transition.pinned;
+    lastThreadScrollTopRef.current = transition.nextRecordedScrollTop;
+    if (transition.shouldRestoreBottom) {
+      pinScrollerInstant(el);
     }
-    const nearBottom = isNearScrollBottom({
-      scrollTop: top,
+    setShowJumpToLatest(transition.showJumpToLatest && !isNearScrollBottom({
+      scrollTop: el.scrollTop,
       clientHeight: el.clientHeight,
       scrollHeight: el.scrollHeight,
-    });
-    if (pinnedToBottomRef.current) {
-      pinnedToBottomRef.current = nearBottom;
-    } else if (nearBottom && top > prevTop + 2) {
-      pinnedToBottomRef.current = true;
-    }
-    setShowJumpToLatest(!pinnedToBottomRef.current);
-  }, [items.length, busy]);
+    }));
+  }, [items.length, busy, pinScrollerInstant]);
 
   const handleThreadWheel = useCallback((e: React.WheelEvent<HTMLDivElement>) => {
-    if (e.deltaY < 0) {
+    const nowPerf = typeof performance !== "undefined" ? performance.now() : Date.now();
+    if (e.deltaY < -0.5) {
+      scrollIntentRef.current.lastUpwardInputAtMs = nowPerf;
       const el = listRef.current;
       if (el && el.scrollHeight > el.clientHeight + 2) {
         pinnedToBottomRef.current = false;
-        setShowJumpToLatest(true);
       }
+    } else if (e.deltaY > 0.5) {
+      scrollIntentRef.current.lastUpwardInputAtMs = Number.NEGATIVE_INFINITY;
     }
   }, []);
 
+  useEffect(() => {
+    const el = listRef.current;
+    if (!el || typeof window === "undefined") return;
+    const onTouchStart = (e: TouchEvent) => {
+      lastTouchYRef.current = e.touches[0]?.clientY ?? null;
+    };
+    const onTouchMove = (e: TouchEvent) => {
+      const y = e.touches[0]?.clientY;
+      if (y == null || lastTouchYRef.current == null) return;
+      const dy = y - lastTouchYRef.current;
+      lastTouchYRef.current = y;
+      if (dy > 2) {
+        scrollIntentRef.current.lastUpwardInputAtMs = performance.now();
+      } else if (dy < -2) {
+        scrollIntentRef.current.lastUpwardInputAtMs = Number.NEGATIVE_INFINITY;
+      }
+    };
+    const onPointerDown = (e: PointerEvent) => {
+      const gutterWidth = el.offsetWidth - el.clientWidth;
+      if (gutterWidth > 0 && e.offsetX >= el.clientWidth) {
+        scrollIntentRef.current.scrollbarDragging = true;
+      }
+    };
+    const stopScrollbarDrag = () => {
+      scrollIntentRef.current.scrollbarDragging = false;
+    };
+    const onKeyDown = (e: globalThis.KeyboardEvent) => {
+      const target = e.target as HTMLElement | null;
+      if (target && (target.tagName === "TEXTAREA" || target.tagName === "INPUT" || target.isContentEditable)) {
+        return;
+      }
+      if (e.key === "ArrowUp" || e.key === "PageUp" || e.key === "Home" || (e.key === " " && e.shiftKey)) {
+        scrollIntentRef.current.lastUpwardInputAtMs = performance.now();
+      } else if (e.key === "End") {
+        scrollIntentRef.current.lastUpwardInputAtMs = Number.NEGATIVE_INFINITY;
+      }
+    };
+    el.addEventListener("touchstart", onTouchStart, { passive: true });
+    el.addEventListener("touchmove", onTouchMove, { passive: true });
+    el.addEventListener("pointerdown", onPointerDown, { passive: true });
+    el.addEventListener("keydown", onKeyDown);
+    window.addEventListener("pointerup", stopScrollbarDrag, { passive: true });
+    window.addEventListener("pointercancel", stopScrollbarDrag, { passive: true });
+    window.addEventListener("blur", stopScrollbarDrag);
+    return () => {
+      el.removeEventListener("touchstart", onTouchStart);
+      el.removeEventListener("touchmove", onTouchMove);
+      el.removeEventListener("pointerdown", onPointerDown);
+      el.removeEventListener("keydown", onKeyDown);
+      window.removeEventListener("pointerup", stopScrollbarDrag);
+      window.removeEventListener("pointercancel", stopScrollbarDrag);
+      window.removeEventListener("blur", stopScrollbarDrag);
+    };
+  }, []);
+
   const hasThread = items.length > 0 || busy;
-  // The observer pins populated conversations after layout without a forced read per token.
+  // Synchronously pin populated conversations before paint so shrink-then-grow commits never leave scrollTop clamped upward.
   useLayoutEffect(() => {
     const el = listRef.current;
-    if (!el || (hasThread && typeof ResizeObserver !== "undefined")) return;
+    if (!el) return;
     if (!hasThread) {
       pinnedToBottomRef.current = true;
       setShowJumpToLatest(false);
     }
     if (pinnedToBottomRef.current) {
-      el.scrollTop = items.length || busy ? el.scrollHeight : 0;
+      scrollIntentRef.current.programmaticScrollDepth += 1;
+      try {
+        el.scrollTop = items.length || busy ? el.scrollHeight : 0;
+        lastThreadScrollTopRef.current = el.scrollTop;
+      } finally {
+        queueMicrotask(() => {
+          scrollIntentRef.current.programmaticScrollDepth = Math.max(
+            0,
+            scrollIntentRef.current.programmaticScrollDepth - 1,
+          );
+        });
+      }
     }
   }, [threadSig, hasThread, items.length, busy]);
 
@@ -842,22 +935,31 @@ export function AssistantView({
   useEffect(() => {
     const el = listRef.current;
     const col = columnRef.current;
+    const composerWrap = composerWrapRef.current;
     if ((!el && !col) || typeof ResizeObserver === "undefined") return;
     const ro = new ResizeObserver(() => {
       const scroller = listRef.current;
       if (!scroller) return;
+      const compEl = composerWrapRef.current;
+      if (compEl) {
+        const compH = compEl.getBoundingClientRect().height;
+        if (Number.isFinite(compH) && compH > 0) {
+          const clearancePx = Math.max(36, Math.min(96, Math.round(compH * 0.42 + 16)));
+          scroller.style.setProperty("--asst-composer-clearance", `${clearancePx}px`);
+        }
+      }
       if (!hasThread) return;
       if (pinnedToBottomRef.current) {
-        scroller.scrollTop = scroller.scrollHeight;
-        lastThreadScrollTopRef.current = scroller.scrollTop;
+        pinScrollerInstant(scroller);
       } else {
         setShowJumpToLatest(scroller.scrollHeight - scroller.scrollTop - scroller.clientHeight > 2);
       }
     });
     if (col) ro.observe(col);
     if (el) ro.observe(el);
+    if (composerWrap) ro.observe(composerWrap);
     return () => ro.disconnect();
-  }, [hasThread]);
+  }, [hasThread, pinScrollerInstant]);
 
   const inCall = callStatus === "connecting" || callStatus === "ready";
   const callDuration = useCallClock(callStatus, callStartedAt, inCall);
@@ -881,6 +983,8 @@ export function AssistantView({
     const mySendSeq = ++sendSeqRef.current;
     sendLockRef.current = true;
     setSending(true);
+    scrollIntentRef.current.lastUpwardInputAtMs = Number.NEGATIVE_INFINITY;
+    scrollIntentRef.current.scrollbarDragging = false;
     pinnedToBottomRef.current = true;
     setShowJumpToLatest(false);
 
@@ -1344,17 +1448,7 @@ export function AssistantView({
               ) : null}
             </>
           )}
-          {busy && !(() => {
-            const last = items.at(-1);
-            return Boolean(
-              last &&
-                last.role === "assistant" &&
-                (last.streaming ||
-                  last.thinkingStreaming ||
-                  Boolean(last.thinking?.trim()) ||
-                  Boolean(last.traceSteps?.some((s) => s.status === "running"))),
-            );
-          })() ? (
+          {shouldRenderStandaloneThinkingOrb(items, busy) ? (
             <div className="bubble-row assistant is-thinking-row">
               <AssistantThinkingOrb
                 label={busyLabel || (driverMode === "agent" ? "正在转交并盯紧进度…" : "正在思考…")}
@@ -1362,6 +1456,7 @@ export function AssistantView({
               />
             </div>
           ) : null}
+          <div className="asst-scroll-bottom-sentinel" aria-hidden="true" />
         </div>
       </div>
 
@@ -1390,7 +1485,7 @@ export function AssistantView({
       ) : null}
 
       {/* Floating composer with full drag-and-drop & attachment chips */}
-      <div className="asst-composer-wrap">
+      <div className="asst-composer-wrap" ref={composerWrapRef}>
         <div className="composer-card is-dot-pill">
           {attachments.length > 0 ? (
             <div className="asst-att-strip" data-testid="assistant-attachments-strip">

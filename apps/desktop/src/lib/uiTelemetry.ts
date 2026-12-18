@@ -308,7 +308,13 @@ export function installWindowFocusTelemetry(): () => void {
   };
 
   const onFocus = () => onFocusChange(true, "focus");
-  const onBlur = () => onFocusChange(false, "blur");
+  const onBlur = (e?: Event) => {
+    if (e && e.target && e.target !== window) return;
+    queueMicrotask(() => {
+      if (document.visibilityState === "visible" && document.hasFocus()) return;
+      onFocusChange(false, "blur");
+    });
+  };
   const onVisibility = () => onFocusChange(!document.hidden && document.hasFocus(), "visibility");
 
   window.addEventListener("focus", onFocus);

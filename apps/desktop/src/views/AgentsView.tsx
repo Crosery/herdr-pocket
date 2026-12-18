@@ -7021,7 +7021,7 @@ export const AgentDetailPanel = memo(function AgentDetailPanel({
                   e.preventDefault();
                   const ta = composer.textareaRef.current;
                   if (ta) {
-                    ta.focus();
+                    ta.focus({ preventScroll: true });
                     ta.setSelectionRange(0, 0);
                   }
                 }}
@@ -7687,7 +7687,7 @@ export const AgentDetailPanel = memo(function AgentDetailPanel({
             requestAnimationFrame(() => {
               const ta = composer.textareaRef.current;
               if (ta) {
-                ta.focus();
+                ta.focus({ preventScroll: true });
                 ta.setSelectionRange(merged.length, merged.length);
               }
             });

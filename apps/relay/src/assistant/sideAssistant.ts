@@ -54,6 +54,8 @@ export interface SideEvent {
   requiresDecision?: boolean;
   subscriptionMatch?: boolean;
   fromWake?: boolean;
+  /** True when the primary notice/message was already surfaced directly to the user timeline/sinks. */
+  alreadySurfaced?: boolean;
   /** Stable incident/notification key. Acknowledge it when the issue is resolved. */
   wakeKey?: string;
 }
@@ -657,6 +659,7 @@ export class SideAssistant {
     const index = raw.eventIndex ?? (events.length === 1 ? 0 : undefined);
     const e = typeof index === "number" ? events[index] : undefined;
     check(e && !e.fromWake && e.speaker !== "visitor" && safe(e.text), "wake-denied");
+    check(!e.alreadySurfaced, "already-surfaced");
     const topic = stringField(raw.topic, MAX_TITLE_CHARS);
     const reason = stringField(raw.reason, MAX_WAKE_CHARS);
     const prompt = stringField(raw.prompt, MAX_WAKE_CHARS);
