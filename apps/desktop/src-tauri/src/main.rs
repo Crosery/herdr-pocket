@@ -6,6 +6,7 @@ fn main() {
     // return directly to the OS via munmap (Issue #40). Respect any explicit user override.
     #[cfg(target_os = "linux")]
     {
+        sanitize_appimage_gtk_environment();
         if std::env::var_os("MALLOC_MMAP_THRESHOLD_").is_none()
             && std::env::var_os("HERDR_POCKET_DISABLE_LINUX_MALLOC_TUNE").is_none()
         {
@@ -22,4 +23,72 @@ fn main() {
         }
     }
     herdr_pocket_desktop_lib::run()
+}
+
+/// linuxdeploy-plugin-gtk writes paths inside the AppImage into GTK's module
+/// environment. Those paths contain only the bundled GTK modules, so an
+/// inherited `GTK_IM_MODULE=fcitx` or `ibus` silently falls back to the basic
+/// GTK input context. Remove only values owned by this AppImage and preserve
+/// explicit host configuration.
+#[cfg(target_os = "linux")]
+fn sanitize_appimage_gtk_environment() {
+    let Some(appdir) = std::env::var_os("APPDIR") else {
+        return;
+    };
+    for key in ["GTK_EXE_PREFIX", "GTK_PATH", "GTK_IM_MODULE_FILE"] {
+        let Some(value) = std::env::var_os(key) else {
+            continue;
+        };
+        if appimage_owned_path(&appdir, &value) {
+            std::env::remove_var(key);
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn appimage_owned_path(appdir: &std::ffi::OsStr, value: &std::ffi::OsStr) -> bool {
+    let appdir = appdir.to_string_lossy();
+    let value = value.to_string_lossy();
+    value == appdir
+        || value
+            .strip_prefix(appdir.as_ref())
+            .is_some_and(|suffix| suffix.starts_with('/'))
+}
+
+#[cfg(all(test, target_os = "linux"))]
+mod tests {
+    use super::appimage_owned_path;
+    use std::ffi::OsStr;
+
+    #[test]
+    fn identifies_only_paths_inside_current_appimage() {
+        assert!(appimage_owned_path(
+            OsStr::new("/tmp/AppDir"),
+            OsStr::new("/tmp/AppDir")
+        ));
+        assert!(appimage_owned_path(
+            OsStr::new("/tmp/AppDir"),
+            OsStr::new("/tmp/AppDir//usr/lib/gtk-3.0")
+        ));
+        assert!(appimage_owned_path(
+            OsStr::new("/tmp/AppDir"),
+            OsStr::new("/tmp/AppDir/usr/lib/gtk-3.0/3.0.0/immodules.cache")
+        ));
+    }
+
+    #[test]
+    fn preserves_host_paths_and_similar_directory_names() {
+        assert!(!appimage_owned_path(
+            OsStr::new("/tmp/AppDir"),
+            OsStr::new("/usr/lib/gtk-3.0")
+        ));
+        assert!(!appimage_owned_path(
+            OsStr::new("/tmp/AppDir"),
+            OsStr::new("/tmp/AppDirectory/usr/lib/gtk-3.0")
+        ));
+        assert!(!appimage_owned_path(
+            OsStr::new("/tmp/AppDir"),
+            OsStr::new("/tmp/AppDirExtra")
+        ));
+    }
 }
