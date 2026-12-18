@@ -2221,7 +2221,11 @@ export class Host {
       }
       if (ev.kind === "assistant_message" && !ev.partial && !ev.truncated && typeof ev.model === "string") {
         const pos = parseConvPos(ev.pos);
-        if (pos !== null && pos > (this.turnModelEventPos.get(sessionKey) ?? -1)) {
+        const watermark = Math.max(
+          this.turnModelEventPos.get(sessionKey) ?? -1,
+          this.modelEventPos.get(sessionKey) ?? -1,
+        );
+        if (pos !== null && pos > watermark) {
           this.turnModelEventPos.set(sessionKey, pos);
           if (this.observedModels.reconcileTurnModel(agent, ev.model)) {
             this.modelReads.drop(this.modelReadKey(agent));

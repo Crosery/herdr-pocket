@@ -177,6 +177,23 @@ test("BUG-11: narrow/reordered TUI status-bar column shifts recover real models 
 
   // DSH parser must reject source file names like `deepseek-v4.ts`
   assert.equal(parseDshTuiStatusLine("edited deepseek-v4.ts in src/").model, undefined);
+
+  // CJK-named workspace paths in sibling status-bar columns must NOT block model detection
+  assert.deepEqual(
+    parseTerminalModelAndThinking("antigravity", "~/项目/演示 · main   Gemini 4 Neon · xhigh · 32% ctx"),
+    { currentModel: "gemini-4-neon-xhigh", currentThinking: "xhigh" },
+  );
+  assert.deepEqual(
+    parseTerminalModelAndThinking("omp", "π ~/项目/演示 · main   openai · gpt-5.4 · high · 42%"),
+    { currentModel: "openai/gpt-5.4", currentThinking: "high" },
+  );
+  assert.deepEqual(
+    parseTerminalModelAndThinking("gemini", "~/文档/项目 (main)   gemini-2.5-pro (high)   80% context left"),
+    { currentModel: "gemini-2.5-pro", currentThinking: "high" },
+  );
+  // Single-column CJK prose mentioning a model name must STILL be rejected
+  assert.deepEqual(parseTerminalModelAndThinking("gemini", "正在用 gemini-2.5-pro 修复登录问题"), {});
+  assert.deepEqual(parseTerminalModelAndThinking("antigravity", "已完成 · 用 Gemini 4 Neon 跑完验证"), {});
 });
 
 test("BUG-11: isPlausibleModelId, sanitizePlausibleModelId, resolveEffectiveModelId, and applyTerminalModelFallback guard against polluted strings", () => {
@@ -215,7 +232,7 @@ test("BUG-11: isPlausibleModelId, sanitizePlausibleModelId, resolveEffectiveMode
     "claude-opus-4-7[1m]",
     "gpt-6.3-astra",
     "demo/gpt-6.3-astra-fast",
-    "magpie/crosery/gpt-6.2-sol-ultrafast:xhigh",
+    "acme-gw/team/gpt-6.2-sol-ultrafast:xhigh",
     "zz-local/gemini-4-argon",
     "deepseek-reasoner",
     "deepseek-r1-0528",
@@ -227,7 +244,7 @@ test("BUG-11: isPlausibleModelId, sanitizePlausibleModelId, resolveEffectiveMode
     "opus",
     "provider/b",
     "beta-1",
-    "magpie/model-99",
+    "gateway/model-99",
     "custom-private-model",
     "gateway/custom-reasoning-alpha",
   ];

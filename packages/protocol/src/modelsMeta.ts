@@ -85,8 +85,6 @@ const KNOWN_MODEL_PROVIDER_PREFIXES = new Set([
   "siliconcloud",
   "dashscope",
   "bailian",
-  "crosery",
-  "magpie",
   "gateway",
   "auto",
   "antigravity",
@@ -112,7 +110,9 @@ const ALWAYS_NON_MODEL_PATH_PREFIXES = new Set([
   "tools",
   "deploy",
   "worktrees",
-  "work_file",
+  "workspaces",
+  "projects",
+  "repos",
   "users",
   "home",
   "tmp",
@@ -997,6 +997,7 @@ function toModelSlug(raw: string): string {
 function isNonModelStatusSegment(seg: string): boolean {
   const s = seg.trim();
   if (!s) return true;
+  if (CJK_OR_FULLWIDTH_RE.test(s)) return true;
   if (NON_MODEL_STATUS_WORDS.has(s.toLowerCase())) return true;
   if (/^(?:~\/|\/|\.\/|\.\.\/|[a-z]:\\)/i.test(s)) return true;
   if (/^\([^()]+\)$/.test(s)) return true;
@@ -1300,22 +1301,27 @@ function matchCatalogOption(
 }
 
 function splitStatusColumnsAndSegments(line: string): string[][] {
-  const noIcons = stripTerminalIcons(line)
-    .replace(TERMINAL_GAUGE_DELIM_RE, " | ")
-    .replace(/\s+(?<!-)>\s+/g, " | ")
-    .replace(/\s*([·•|])\s*/g, " $1 ")
-    .trim();
-  if (!noIcons) return [];
-  const cols = noIcons
-    .split(/ {4,}|\t+/)
-    .map((c) => c.replace(/\s+/g, " ").trim())
+  const rawTrimmed = line.trim();
+  if (!rawTrimmed) return [];
+  const rawCols = rawTrimmed
+    .split(/ {3,}|\t+/)
+    .map((c) => c.trim())
     .filter(Boolean);
-  return cols.map((col) =>
-    col
-      .split(/\s*[·•|]\s*/)
-      .map((s) => s.trim())
-      .filter(Boolean),
-  );
+  return rawCols
+    .map((col) => {
+      const noIcons = stripTerminalIcons(col)
+        .replace(TERMINAL_GAUGE_DELIM_RE, " | ")
+        .replace(/\s+(?<!-)>\s+/g, " | ")
+        .replace(/\s*([·•|])\s*/g, " $1 ")
+        .replace(/\s+/g, " ")
+        .trim();
+      if (!noIcons) return [];
+      return noIcons
+        .split(/\s*[·•|]\s*/)
+        .map((s) => s.trim())
+        .filter(Boolean);
+    })
+    .filter((segs) => segs.length > 0);
 }
 
 function parseAntigravityStatusLine(
@@ -1326,8 +1332,7 @@ function parseAntigravityStatusLine(
   if (
     !rawTrimmed ||
     TERMINAL_PROSE_OR_BULLET_LINE_RE.test(rawTrimmed) ||
-    TERMINAL_SWARM_OR_TASK_CHROME_RE.test(rawTrimmed) ||
-    CJK_OR_FULLWIDTH_RE.test(rawTrimmed)
+    TERMINAL_SWARM_OR_TASK_CHROME_RE.test(rawTrimmed)
   ) {
     return null;
   }
@@ -1408,8 +1413,7 @@ function parseOmpStatusLine(
   if (
     !rawTrimmed ||
     TERMINAL_PROSE_OR_BULLET_LINE_RE.test(rawTrimmed) ||
-    TERMINAL_SWARM_OR_TASK_CHROME_RE.test(rawTrimmed) ||
-    CJK_OR_FULLWIDTH_RE.test(rawTrimmed)
+    TERMINAL_SWARM_OR_TASK_CHROME_RE.test(rawTrimmed)
   ) {
     return null;
   }
@@ -1802,32 +1806,71 @@ function parseCodexOrGeminiStatusLine(
   if (hNorm === "gemini") {
     const rawTrim = line.trim();
     if (
-      !CJK_OR_FULLWIDTH_RE.test(rawTrim) &&
+      rawTrim &&
       !TERMINAL_PROSE_OR_BULLET_LINE_RE.test(rawTrim) &&
       !TERMINAL_SWARM_OR_TASK_CHROME_RE.test(rawTrim)
     ) {
-      const m = /(?<![a-z0-9._/-])(gemini-[a-z0-9._-]+)(?![a-z0-9._/-])/i.exec(cleanLine);
-      if (m?.[1] && isPlausibleModelId(m[1])) {
-        const rawId = m[1];
-        let eff = extractModelExplicitEffort(rawId);
-        if (!eff) {
-          for (const segs of splitStatusColumnsAndSegments(line)) {
-            if (segs.length < 2) continue;
-            for (const seg of segs) {
-              const e = parseTerminalEffortToken(seg, { allowAuto: false });
-              if (e) {
-                eff = e;
-                break;
+      // Pass 1: structured multi-column / delimited segments (supports CJK workspace paths in sibling columns).
+      for (const segs of splitStatusColumnsAndSegments(line)) {
+        for (const seg of segs) {
+          if (isNonModelStatusSegment(seg)) continue;
+          let clean = seg;
+          let eff: string | undefined;
+          const parenEff = /^(.+?)\s*\((minimal|min|low|lo|medium|med|high|hi|xhigh|xhi|max)\)$/i.exec(seg);
+          if (parenEff?.[1] && parenEff[2]) {
+            const parsedEff = parseTerminalEffortToken(parenEff[2], { allowAuto: false });
+            if (parsedEff) {
+              clean = parenEff[1].trim();
+              eff = parsedEff;
+            }
+          }
+          if (/^(?:[a-z0-9._-]+\/)?gemini-[a-z0-9._-]+$/i.test(clean) && isPlausibleModelId(clean)) {
+            if (!eff) {
+              eff = extractModelExplicitEffort(clean);
+            }
+            if (!eff && segs.length >= 2) {
+              for (const sibling of segs) {
+                if (sibling === seg) continue;
+                const e = parseTerminalEffortToken(sibling, { allowAuto: false });
+                if (e) {
+                  eff = e;
+                  break;
+                }
               }
             }
-            if (eff) break;
+            const hit = matchCatalogOption(catalog, clean, { effort: eff });
+            return {
+              currentModel: hit?.id ?? clean.toLowerCase(),
+              ...(eff ? { currentThinking: eff } : {}),
+            };
           }
         }
-        const hit = matchCatalogOption(catalog, rawId, { effort: eff });
-        return {
-          currentModel: hit?.id ?? rawId.toLowerCase(),
-          ...(eff ? { currentThinking: eff } : {}),
-        };
+      }
+      // Pass 2: bare-line regex fallback for non-CJK status lines.
+      if (!CJK_OR_FULLWIDTH_RE.test(rawTrim)) {
+        const m = /(?<![a-z0-9._/-])(gemini-[a-z0-9._-]+)(?![a-z0-9._/-])/i.exec(cleanLine);
+        if (m?.[1] && isPlausibleModelId(m[1])) {
+          const rawId = m[1];
+          let eff = extractModelExplicitEffort(rawId);
+          if (!eff) {
+            for (const segs of splitStatusColumnsAndSegments(line)) {
+              if (segs.length < 2) continue;
+              for (const seg of segs) {
+                const e = parseTerminalEffortToken(seg, { allowAuto: false });
+                if (e) {
+                  eff = e;
+                  break;
+                }
+              }
+              if (eff) break;
+            }
+          }
+          const hit = matchCatalogOption(catalog, rawId, { effort: eff });
+          return {
+            currentModel: hit?.id ?? rawId.toLowerCase(),
+            ...(eff ? { currentThinking: eff } : {}),
+          };
+        }
       }
     }
   }

@@ -3,9 +3,11 @@ import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
-import type { Agent } from "@herdr-pocket/protocol";
+import type { Agent, ConvEvent } from "@herdr-pocket/protocol";
+import { Host } from "../src/host.ts";
 import { getAgentModels, parseAgyModelsText } from "../src/models.ts";
 import { ObservedModels } from "../src/observedModels.ts";
+import { UnifloAdapter } from "../src/uniflo.ts";
 
 function makeAgyAgent(overrides: Partial<Agent> = {}): Agent {
   return {
@@ -140,4 +142,70 @@ test("BUG-11: getAgentModels ignores corrupted currentModelOverride and polluted
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
+});
+
+test("BUG-11: Host.observeLiveSessionEvent ignores out-of-order assistant_message older than a newer system/model_switch", async (t) => {
+  const host = new Host({
+    config: { deviceId: "dev1", name: "test", server: "http://127.0.0.1:9", token: "t" },
+    autoStartUniflo: false,
+    autoUpgrade: false,
+    directBootstrapPath: null,
+    log() {},
+  });
+  t.after(() => host.stop());
+  host.uniflo = new UnifloAdapter("http://127.0.0.1:9");
+
+  const sessionKey = "antigravity:f175797d-657c-46fa-ae49-98e3da28a279";
+  const agent = makeAgyAgent({
+    sessionKey,
+    model: "gemini-4-carbon-high",
+    thinkingLevel: "high",
+  });
+  host.agents = [agent];
+
+  const h = host as unknown as {
+    observedModels: ObservedModels;
+    observeLiveSessionEvent(k: string, ev: ConvEvent): void;
+    publish(): void;
+  };
+  h.publish = () => {};
+
+  // Seed ObservedModels record for this agent
+  assert.equal(h.observedModels.project(agent).model, "gemini-4-carbon-high");
+
+  // Explicit model_switch arrives at pos 21 -> switches to gemini-4-neon-xhigh
+  h.observeLiveSessionEvent(sessionKey, {
+    id: "sys-21",
+    session: sessionKey,
+    kind: "system",
+    subtype: "model_switch",
+    pos: "21",
+    ts: 2100,
+    text: "Set model to gemini-4-neon-xhigh",
+  });
+  assert.equal(h.observedModels.project(agent).model, "gemini-4-neon-xhigh");
+
+  // Out-of-order finalized assistant_message at pos 20 (older than model_switch at pos 21) must NOT regress model
+  h.observeLiveSessionEvent(sessionKey, {
+    id: "asst-20",
+    session: sessionKey,
+    kind: "assistant_message",
+    pos: "20",
+    ts: 2000,
+    text: "older turn finished",
+    model: "gemini-4-carbon-high",
+  });
+  assert.equal(h.observedModels.project(agent).model, "gemini-4-neon-xhigh");
+
+  // A newer finalized assistant_message at pos 25 DOES reconcile cleanly
+  h.observeLiveSessionEvent(sessionKey, {
+    id: "asst-25",
+    session: sessionKey,
+    kind: "assistant_message",
+    pos: "25",
+    ts: 2500,
+    text: "newer turn finished",
+    model: "gemini-4-argon-high",
+  });
+  assert.equal(h.observedModels.project(agent).model, "gemini-4-argon-high");
 });
