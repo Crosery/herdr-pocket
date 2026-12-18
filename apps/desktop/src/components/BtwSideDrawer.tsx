@@ -508,7 +508,7 @@ export async function executeAgentBtw(
   const canonical = canonicalHarnessId(agent.harness);
   const isIdle = agent.status === "idle" || agent.status === "done";
   if (isIdle && (canonical === "omp" || canonical === "claude")) {
-    await deps.rpcCall(agent.deviceId, "terminal.send", { agent: agent.key, text: `/btw ${cleanQuestion}` });
+    await deps.rpcCall(agent.deviceId, "terminal.send", { agent: agent.key, text: `/btw ${cleanQuestion}`, requireAgent: true });
     return {
       answer: "当前主机版本暂不支持 `agent.btw` 离线旁路，已为你发送原生 `/btw` 指令到当前空闲会话中，回复将在主会话输出。",
       model: `${canonical} /btw`,

@@ -2716,6 +2716,9 @@ export const mockApi = {
     if (method === "webrtc.offer") {
       throw new Error("演示模式不支持 WebRTC 直连");
     }
+    if (method === "workspace.preTrust") {
+      return { ok: true };
+    }
     if (method === "agent.operatorMessage") {
       const a = DEMO_AGENTS.find(x => x.key === params.target.agent);
       if (!a || !livePeer(params.target, {[a.deviceId]:[a]})) throw Error("目标会话已变化");
@@ -4015,15 +4018,44 @@ export const mockApi = {
     memorySummary: getDemoMemorySummary(),
   }),
   say(text: string): AssistantItem {
-    const userItem: AssistantItem = { id: `u-${Date.now()}`, ts: Date.now(), role: "user", text };
-    const reply: AssistantItem = {
-      id: `a-${Date.now() + 1}`,
-      ts: Date.now() + 1,
-      role: "assistant",
-      text: `（演示模式）目前 **workstation** 上「重构登录回调与权限校验」正在等你选择迁移方案，**buildbox** 的打包任务已完成。`,
-      steps: ["查看 2 台电脑状态", "检查最新会话"],
+    const nowTs = Date.now();
+    const userItem: AssistantItem = { id: `u-${nowTs}`, ts: nowTs, role: "user", text };
+    const keepInFlight = text.includes("实时巡检家里的电脑与当前浏览器页面");
+    const reply: AssistantItem = keepInFlight
+      ? {
+          id: `a-${nowTs + 1}`,
+          ts: nowTs + 1,
+          role: "assistant",
+          text: "",
+          thinking: "先查看在线电脑列表确认家里的 Mac 在线状态，接着读取当前活跃的浏览器标签页与终端会话进展…",
+          thinkingStreaming: true,
+          streaming: true,
+          steps: ["查看在线电脑"],
+          traceSteps: [
+            { id: "demo_st_1", title: "查看在线电脑", kind: "read", status: "done", durationMs: 38 },
+            { id: "demo_st_2", title: "操作浏览器（家里的 Mac）", kind: "browser", status: "running" },
+          ],
+        }
+      : {
+          id: `a-${nowTs + 1}`,
+          ts: nowTs + 1,
+          role: "assistant",
+          text: "刚帮你看了一圈，**workstation** 上「重构登录回调与权限校验」正停在迁移方案确认这一步，等你拍板就能继续往下跑；**buildbox** 那边的构建包已经顺顺当当打完收工了。要不要我现在把迁移对比摘要拉出来给你看一眼？",
+          thinking: "1. 先核对两台在线电脑上的活跃会话与最近一次工具输出；\n2. workstation 会话处于待确认阻塞态，buildbox 已完成构建产物校验；\n3. 用自然口语把结论和下一步可做的动作告诉用户。",
+          thinkingStreaming: false,
+          streaming: false,
+          steps: ["查看 2 台在线电脑", "读取 workstation 会话进展", "核对 buildbox 构建状态"],
+          traceSteps: [
+            { id: "demo_done_1", title: "查看 2 台在线电脑", kind: "read", status: "done", durationMs: 31 },
+            { id: "demo_done_2", title: "读取 workstation 会话进展", kind: "read", status: "done", durationMs: 64 },
+            { id: "demo_done_3", title: "核对 buildbox 构建状态", kind: "terminal", status: "done", durationMs: 49 },
+          ],
+        };
+    demoAssistantState = {
+      ...demoAssistantState,
+      busy: keepInFlight,
+      items: [...demoAssistantState.items, userItem, reply],
     };
-    demoAssistantState = { ...demoAssistantState, items: [...demoAssistantState.items, userItem, reply] };
     return userItem;
   },
   clearAssistant(): void {

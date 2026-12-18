@@ -2807,6 +2807,12 @@ export class Relay {
         this.events.ingest(conn.device, frame.entries);
         return;
       }
+      case "acp_stream": {
+        if (typeof frame.streamId === "string" && frame.event && typeof frame.event === "object") {
+          this.assistant.handleAcpStream(conn.device.id, frame.streamId, frame.event);
+        }
+        return;
+      }
       default:
         return; // unknown frames are ignored (forward compatible)
     }

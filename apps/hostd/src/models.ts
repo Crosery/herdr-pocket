@@ -2329,6 +2329,8 @@ export interface SwitchTransport {
   };
   homeDir?: string;
   agyCatalog?: AgentModelOption[];
+  /** Optional live foreground guard invoked before injecting `/model` or keys so exited CLIs never leak commands into shell. */
+  assertForeground?: () => void;
 }
 
 export function validateModelSelection(opts: { modelId?: string; thinkingLevel?: string; roleSlot?: OmpModelRole }) {
@@ -2411,6 +2413,7 @@ export async function setAgentModelAndThinking(
   const plan = buildHarnessSwitchCommands(agent.harness, { modelId, thinkingLevel });
 
   const clearPromptLine = async () => {
+    transport.assertForeground?.();
     // Move to end-of-line (Ctrl+E) and kill back to column 0 (Ctrl+U) so stray TUI residue
     // such as leaked SGR mouse sequences (`[<35;...`) can never prefix `/model` or `/effort`.
     if (agent.source === "hc") {
@@ -2421,13 +2424,16 @@ export async function setAgentModelAndThinking(
     await wait(45);
   };
   const sendLine = async (line: string) => {
+    transport.assertForeground?.();
     if (line.startsWith("/")) {
       await clearPromptLine();
     }
+    transport.assertForeground?.();
     if (agent.source === "hc") await transport.hc.send(agent.localId, line, true);
     else if (transport.herdr) await transport.herdr.send(agent.localId, line, true);
   };
   const sendKeys = async (keys: string[]) => {
+    transport.assertForeground?.();
     if (agent.source === "hc") await transport.hc.keys(agent.localId, keys);
     else if (transport.herdr) await transport.herdr.keys(agent.localId, keys);
   };

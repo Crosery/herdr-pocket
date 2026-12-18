@@ -3950,7 +3950,12 @@ export const AgentDetailPanel = memo(function AgentDetailPanel({
         if (!codex && rpcUnsupported && plan.commands.length > 0) {
           try {
             for (const cmd of plan.commands) {
-              await rpcCall(agent.deviceId, "terminal.send", { agent: agent.key, text: cmd, enter: true });
+              await rpcCall(agent.deviceId, "terminal.send", {
+                agent: agent.key,
+                text: cmd,
+                enter: true,
+                ...(!isPlainShellChat ? { requireAgent: true } : {}),
+              });
             }
             clearModelMetaOverride();
             modelMeta.refresh();
@@ -4314,6 +4319,7 @@ export const AgentDetailPanel = memo(function AgentDetailPanel({
             agent: agent.key,
             text: normalized,
             enter: true,
+            ...(!isPlainShellChat ? { requireAgent: true } : {}),
           });
           performCleanSessionReset({
             agentKey: agent.key,
@@ -8481,6 +8487,12 @@ export function CreateAgentModal({
         try {
           const localTabId = `tb${Date.now().toString(36)}${Math.random().toString(36).slice(2, 6)}`;
           const targetDir = cleanFolder || matchedSpaceObj?.folder || undefined;
+          if (directArgv.length > 0 && targetDir) {
+            await Promise.race([
+              rpcCall(hostId, "workspace.preTrust", { folder: targetDir, launcher }).catch(() => undefined),
+              new Promise<void>((r) => window.setTimeout(r, 320)),
+            ]);
+          }
           const created = await native.localTermCreateShell({
             cwd: targetDir,
             cols: 120,

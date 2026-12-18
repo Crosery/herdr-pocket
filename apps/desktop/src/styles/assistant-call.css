@@ -4309,3 +4309,177 @@ html[data-app-focused="false"] .asst-think-pill,
   padding-top: 6px;
   border-top: 1px solid var(--divider);
 }
+
+/* -------------------------------------------------------------------------
+   v0.3.39 — ChatUI Thinking Morphing Combo + Live Thinking & Step Trace
+   ------------------------------------------------------------------------- */
+.asst-driver-picker-wrap .composer-model-combo .asst-driver-trigger {
+  height: 26px;
+  border: 0;
+  background: transparent;
+  box-shadow: none;
+}
+
+.asst-effort-popover.model-pop.is-effort-slider {
+  position: absolute;
+  left: 0;
+  bottom: calc(100% + 8px);
+  width: 268px;
+  max-width: min(296px, 86vw);
+  z-index: 65;
+}
+
+.v3-ump-foot.has-effort-slider {
+  align-items: stretch;
+  padding: 7px 10px;
+  gap: 10px;
+}
+
+.v3-ump-effort-slider-wrap {
+  flex: 1 1 auto;
+  min-width: 0;
+}
+
+.v3-ump-effort-slider-wrap .effort-slider-card.is-compact {
+  padding: 0;
+  background: transparent;
+  border: 0;
+  box-shadow: none;
+}
+
+.v3-ump-foot.has-effort-slider .v3-ump-settings-btn {
+  align-self: center;
+  flex: none;
+}
+
+.asst-turn-progress-stack {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  max-width: min(100%, 680px);
+  margin: 2px 0 6px;
+}
+
+.asst-turn-progress-stack .asst-exec-chain.is-chatui {
+  margin: 0;
+}
+
+.asst-thinking-trace {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  max-width: 100%;
+}
+
+.asst-thinking-head {
+  appearance: none;
+  border: 0;
+  border-radius: 7px;
+  background: transparent;
+  color: var(--muted);
+  padding: 3px 6px 3px 2px;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  width: auto;
+  max-width: 100%;
+  font: inherit;
+  font-size: calc(12.5px * var(--ts, 1));
+  line-height: 1.45;
+  cursor: pointer;
+  text-align: left;
+  transition: color 0.14s ease, background-color 0.14s ease;
+}
+
+.asst-thinking-head:hover {
+  background: color-mix(in srgb, var(--surface-2) 72%, transparent);
+  color: var(--ink);
+}
+
+.asst-thinking-lead-ic {
+  width: 15px;
+  height: 15px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  color: var(--faint);
+  flex: none;
+}
+
+.asst-thinking-lead-ic.is-streaming {
+  color: var(--accent-text);
+  animation: asst-think-pulse 1.5s ease-in-out infinite;
+}
+
+@keyframes asst-think-pulse {
+  0%, 100% { opacity: 0.55; transform: scale(0.95); }
+  50% { opacity: 1; transform: scale(1.06); }
+}
+
+.asst-thinking-title {
+  font-weight: 550;
+  color: var(--muted);
+  white-space: nowrap;
+  flex: none;
+}
+
+.asst-thinking-trace.is-streaming .asst-thinking-title {
+  color: var(--accent-text);
+}
+
+.asst-thinking-preview {
+  color: var(--faint);
+  min-width: 0;
+}
+
+.asst-thinking-body {
+  margin: 0 0 4px 8px;
+  padding: 6px 10px;
+  border-left: 2px solid color-mix(in srgb, var(--accent-text) 32%, var(--divider));
+  color: var(--muted);
+  font-size: calc(12px * var(--ts, 1));
+  line-height: 1.55;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
+.asst-step-spinner {
+  width: 11.5px;
+  height: 11.5px;
+  border-radius: 50%;
+  border: 1.7px solid color-mix(in srgb, var(--accent-text) 28%, transparent);
+  border-top-color: var(--accent-text);
+  display: inline-block;
+  animation: asst-step-spin 0.78s linear infinite;
+}
+
+@keyframes asst-step-spin {
+  to { transform: rotate(360deg); }
+}
+
+.asst-exec-step.is-running {
+  color: var(--ink);
+  font-weight: 560;
+}
+
+.asst-exec-step.is-done .asst-exec-ic {
+  color: var(--mint-ink, #15803d);
+}
+
+.asst-exec-step.is-error {
+  color: var(--danger, #dc2626);
+}
+
+.asst-exec-live-badge {
+  margin-left: auto;
+  padding: 0 6px;
+  height: 17px;
+  border-radius: 999px;
+  background: color-mix(in srgb, var(--accent-soft) 72%, var(--surface));
+  color: var(--accent-text);
+  font-size: calc(10.5px * var(--ts, 1));
+  font-weight: 650;
+  display: inline-flex;
+  align-items: center;
+  flex: none;
+}

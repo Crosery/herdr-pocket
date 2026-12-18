@@ -3,6 +3,7 @@ import {
   normalizeStatusIndicatorSkin,
   normalizeSyncedAssistantCustomName,
   normalizeSyncedAvatarId,
+  sanitizeAssistantBusyLabel,
   type AcpHarnessInfoView,
   type AcpModelOptionView,
   type AssistantAcpConfig,
@@ -718,7 +719,7 @@ export function onAssistantFrame(f: ServerFrame): boolean {
     case "assistant_busy": {
       const activeServer = settingsStore.get().server;
       serverBusy = f.busy;
-      serverBusyLabel = f.busy ? (f.label ?? null) : null;
+      serverBusyLabel = f.busy ? (f.label ? sanitizeAssistantBusyLabel(f.label) : null) : null;
       serverBusyMutationSeq = ++liveMutationSeq;
       if (f.busy) {
         // Real server busy takes over seamlessly from any optimistic pre-busy latch.

@@ -1375,7 +1375,7 @@ export interface RpcMethods {
   };
   /** Paste text and press Enter (like `hc send`). */
   "terminal.send": {
-    params: { agent: string; text: string; enter?: boolean; delivery?: "auto" | "steer" };
+    params: { agent: string; text: string; enter?: boolean; delivery?: "auto" | "steer"; requireAgent?: boolean };
     /**
      * Accepted into the ordered input queue; `position=0` means sent.
      * `agentStatus`: the agent's status when the text arrived. `waiting`: it was
@@ -1387,6 +1387,8 @@ export interface RpcMethods {
      */
     result: TerminalSendResult;
   };
+  /** Best-effort workspace folder trust pre-seeding before local fast-create launches a CLI directly in `hc`. */
+  "workspace.preTrust": { params: { folder: string; launcher: string }; result: { ok: true } };
   /** Press keys: enter, esc, up, down, tab, ctrl+c, y, n ... */
   "terminal.keys": { params: { agent: string; keys: string[] }; result: { ok: true } };
   /**
@@ -2011,6 +2013,8 @@ export interface RpcMethods {
       createKey?: string;
       /** Explicitly create a fresh dedicated space instead of reusing an existing active space. */
       explicitCreate?: boolean;
+      /** Background task flag: allocates an isolated space on open and preserves any active foreground space's default focus. */
+      background?: boolean;
       /** Profile isolation mode when opening a space (`"persistent"` default or `"ephemeral"` isolated context). */
       profileMode?: "persistent" | "ephemeral";
       /** Optional named profile identifier attached to the space. */
@@ -2355,6 +2359,8 @@ export interface RpcMethods {
       permissionMode?: "auto" | "ask";
       cwd?: string;
       timeoutMs?: number;
+      /** Optional stream token; when present, hostd pushes incremental `acp_stream` frames during execution. */
+      streamId?: string;
     };
     result: {
       ok: boolean;
@@ -4117,6 +4123,22 @@ export interface Notice {
 
 export type NoticeVerdict = "ok" | "running" | "progress" | "decide" | "paused" | "stopped" | "failed";
 
+export interface AssistantTraceStep {
+  id: string;
+  title: string;
+  kind?: string;
+  status: "running" | "done" | "error";
+  detail?: string;
+  startedAt?: number;
+  durationMs?: number;
+}
+
+export type AcpPromptStreamEvent =
+  | { kind: "reasoning"; delta: string }
+  | { kind: "delta"; delta: string }
+  | { kind: "tool"; toolCallId: string; title?: string; toolKind?: string; status?: string }
+  | { kind: "status"; phase: string; detail?: string };
+
 export interface AssistantItem {
   id: string;
   ts: number;
@@ -4126,6 +4148,14 @@ export interface AssistantItem {
   via?: "text" | "voice";
   /** What the assistant looked at or did for this answer, one short label each. */
   steps?: string[];
+  /** Live or settled model thinking / reasoning trace for expandable inspection. */
+  thinking?: string;
+  /** True while thinking chunks are actively arriving before final answer tokens complete. */
+  thinkingStreaming?: boolean;
+  /** Structured per-step execution trace with live running/done/error status. */
+  traceSteps?: AssistantTraceStep[];
+  /** True while this assistant turn is still actively streaming or executing tools. */
+  streaming?: boolean;
   action?: AssistantAction;
   notice?: Notice;
   error?: boolean;
@@ -4731,6 +4761,8 @@ export type ClientFrame =
   /** Host -> relay stream lifecycle and data frames. */
   | { type: "stream_open"; id: string; result?: unknown; error?: RpcError }
   | { type: "stream_event"; id: string; event: unknown }
+  /** Host -> relay incremental ACP assistant turn stream (thinking, tool steps, text deltas). */
+  | { type: "acp_stream"; streamId: string; event: AcpPromptStreamEvent }
   | { type: "ping"; t: number }
   /** A batch of the client's own log lines (at most 200); stored per device. Older relays ignore it. */
   | { type: "log"; entries: ClientLogEntry[] };

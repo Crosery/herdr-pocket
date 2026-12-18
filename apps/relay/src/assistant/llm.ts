@@ -38,7 +38,7 @@ export interface LlmRequest {
   /** Streamed text of the current answer, as it arrives. */
   onText?: (delta: string) => void;
   /** Called as reasoning/thinking deltas stream before text output. */
-  onReasoning?: () => void;
+  onReasoning?: (delta?: string) => void;
 }
 
 export interface LlmResult {
@@ -698,7 +698,7 @@ async function readAnthropic(events: AsyncGenerator<any>, t: LlmTarget, req: Llm
           b.text += d.delta.text;
           req.onText?.(d.delta.text);
         } else if (d.delta?.type === "thinking_delta" && typeof d.delta.thinking === "string") {
-          req.onReasoning?.();
+          req.onReasoning?.(d.delta.thinking);
         } else if (d.delta?.type === "input_json_delta" && typeof d.delta.partial_json === "string") {
           b.json += d.delta.partial_json;
         }
@@ -804,11 +804,11 @@ async function readOpenai(events: AsyncGenerator<any>, t: LlmTarget, req: LlmReq
     if (typeof delta.reasoning_content === "string" && delta.reasoning_content) {
       stream.started();
       reasoning += delta.reasoning_content;
-      req.onReasoning?.();
+      req.onReasoning?.(delta.reasoning_content);
     } else if (typeof delta.reasoning === "string" && delta.reasoning) {
       stream.started();
       reasoning += delta.reasoning;
-      req.onReasoning?.();
+      req.onReasoning?.(delta.reasoning);
     }
     if (Array.isArray(delta.tool_calls)) {
       for (const tc of delta.tool_calls) {
@@ -916,7 +916,7 @@ async function readResponses(events: AsyncGenerator<any>, t: LlmTarget, req: Llm
       req.onText?.(d.delta);
     } else if (d.type === "response.reasoning_summary_text.delta" || d.type === "response.reasoning_text.delta") {
       stream.started();
-      req.onReasoning?.();
+      req.onReasoning?.(typeof d.delta === "string" ? d.delta : undefined);
     } else if (d.type === "response.output_item.added" && d.item?.type === "function_call") {
       stream.started();
       const key = String(d.item.id ?? d.output_index ?? callOrder.length);
@@ -1018,7 +1018,7 @@ async function readGemini(events: AsyncGenerator<any>, t: LlmTarget, req: LlmReq
     for (const part of parts) {
       if (part.thought) {
         stream.started();
-        req.onReasoning?.();
+        req.onReasoning?.(typeof part.text === "string" ? part.text : undefined);
         continue;
       }
       if (typeof part.text === "string" && part.text) {
@@ -1100,7 +1100,7 @@ async function readOllama(events: AsyncGenerator<any>, t: LlmTarget, req: LlmReq
     if (msg) {
       if (typeof msg.thinking === "string" && msg.thinking) {
         stream.started();
-        req.onReasoning?.();
+        req.onReasoning?.(msg.thinking);
       }
       if (typeof msg.content === "string" && msg.content) {
         stream.started();

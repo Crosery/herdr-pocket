@@ -21,6 +21,8 @@ import {
   normalizeSyncedAssistantCustomName,
   normalizeSyncedAvatarId,
   noticeIdentity,
+  sanitizeAssistantBusyLabel,
+  type AcpPromptStreamEvent,
   type Agent,
   type AgentQuotaBar,
   type AgentStatus,
@@ -30,6 +32,7 @@ import {
   type AssistantConnectorConfig,
   type AssistantExecutionMode,
   type AssistantItem,
+  type AssistantTraceStep,
   type AssistantSubAssistantConfig,
   type SideAssistantAuditEntry,
   type AssistantMemoryAuthority,
@@ -317,6 +320,12 @@ interface Turn {
   userQuery?: string;
   /** Immutable snapshot of recent conversation items prior to this turn for handoff-resume attribution. */
   priorHandoffItems?: ReadonlyArray<{ role?: string; text?: string; content?: unknown; steps?: readonly string[] }>;
+  /** True when executing a detached background goal, due calendar task, or background wake check. */
+  isBackgroundTask?: boolean;
+  /** True for autonomous scheduled/woken turns that must explicitly call op='open' before acting on any browser space. */
+  requiresIsolatedBrowserOpen?: boolean;
+  /** Per-turn pinned browser space per host device so concurrent tasks never cross-contaminate spaces. */
+  browserSpaces?: Map<string, { spaceId: string; createdByBackground: boolean; lastOwnership?: string }>;
 }
 
 /** Per-turn memory prompt injection snapshot kept local to `run()` to avoid concurrent foreground/background races. */
@@ -699,6 +708,8 @@ export class Assistant {
   private wakesRunning = 0;
   private wakeQueue: Array<() => void> = [];
   private activeWakeAborts = new Set<AbortController>();
+  private foregroundExclusiveBusy = false;
+  private foregroundIdleWaiters: Array<() => void> = [];
   private boardSig = "";
   private timers = new Set<NodeJS.Timeout>();
   private reminderTimer: NodeJS.Timeout;
@@ -707,6 +718,11 @@ export class Assistant {
   private pendingPluginConfirms = new Map<string, number>();
   private executionMode: AssistantExecutionMode;
   private acpConfig?: AssistantAcpConfig;
+  private readonly acpStreams = new Map<
+    string,
+    { deviceId: string; onEvent: (ev: AcpPromptStreamEvent) => void }
+  >();
+  private readonly statefulAcpSessions = new Set<string>();
   private subAssistantConfig?: AssistantSubAssistantConfig;
   private subLlm?: Llm;
   private connectors: AssistantConnectorConfig[] = [];
@@ -767,10 +783,26 @@ export class Assistant {
     this.subLlm = m.subLlm;
     this.name = m.name;
     if (m.executionMode) this.executionMode = m.executionMode;
-    if (m.acp !== undefined) this.acpConfig = m.acp;
+    if (m.acp !== undefined) {
+      const changed =
+        (this.acpConfig?.harness ?? "") !== (m.acp?.harness ?? "") ||
+        (this.acpConfig?.deviceId ?? "") !== (m.acp?.deviceId ?? "") ||
+        (this.acpConfig?.model ?? "") !== (m.acp?.model ?? "");
+      this.acpConfig = m.acp;
+      if (changed) this.statefulAcpSessions.clear();
+    }
     if (m.subAssistant !== undefined) this.subAssistantConfig = m.subAssistant;
     if (m.connectors !== undefined) this.connectors = m.connectors;
     this.opts = { ...this.opts, model: m.model, voice: m.voice, name: m.name };
+  }
+
+  /** Dispatches live streaming chunks emitted by hostd during an in-flight `acp.prompt` RPC. */
+  handleAcpStream(deviceId: string, streamId: string, event: AcpPromptStreamEvent): void {
+    if (!streamId) return;
+    const entry = this.acpStreams.get(streamId);
+    if (!entry) return;
+    if (entry.deviceId && entry.deviceId !== deviceId) return;
+    entry.onEvent(event);
   }
 
   /** Registers the background sub-assistant ("从助理") hook. */
@@ -962,6 +994,9 @@ export class Assistant {
 
   close(): void {
     this.closed = true;
+    for (const fn of this.foregroundIdleWaiters.splice(0)) {
+      fn();
+    }
     for (const entry of this.activeGoals.values()) {
       entry.abort.abort();
     }
@@ -1701,6 +1736,7 @@ export class Assistant {
 
   clear(): void {
     this.items = [];
+    this.statefulAcpSessions.clear();
     this.store.clearAssistantItems();
     this.host.toViewers({ type: "assistant_reset" });
   }
@@ -1741,7 +1777,34 @@ export class Assistant {
 
   private setBusy(busy: boolean, label?: string): void {
     this.busy = busy;
-    this.host.toViewers({ type: "assistant_busy", busy, label });
+    if (busy && this.executionMode === "acp") {
+      this.foregroundExclusiveBusy = true;
+    } else if (!busy) {
+      this.foregroundExclusiveBusy = false;
+    }
+    const cleanLabel = label ? sanitizeAssistantBusyLabel(label) : undefined;
+    this.host.toViewers({ type: "assistant_busy", busy, ...(cleanLabel ? { label: cleanLabel } : {}) });
+    if (!busy && this.foregroundIdleWaiters.length > 0) {
+      const waiters = this.foregroundIdleWaiters.splice(0);
+      for (const fn of waiters) fn();
+    }
+  }
+
+  /** Waits until no foreground device/ACP turn is actively holding browser/computer/ACP state so background jobs never preempt it. */
+  private async waitForForegroundIdle(maxWaitMs = 45_000): Promise<void> {
+    if (!this.busy || !this.foregroundExclusiveBusy || this.closed) return;
+    await new Promise<void>((resolve) => {
+      let settled = false;
+      const done = () => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        resolve();
+      };
+      const timer = setTimeout(done, maxWaitMs);
+      timer.unref?.();
+      this.foregroundIdleWaiters.push(done);
+    });
   }
 
   // -------------------------------------------------------------------------
@@ -1813,12 +1876,34 @@ export class Assistant {
             excerpt: clip(oneLine(clean), WAKE_SOURCE_EXCERPT_MAX_CHARS) || undefined,
             at: this.now(),
           },
-          onDraft: (draftText, steps) =>
-            this.put({ id: draftId, ts: this.now(), role: "assistant", text: draftText, steps, via: "text" }),
+          onDraft: (draftText, steps, meta) =>
+            this.put({
+              id: draftId,
+              ts: this.now(),
+              role: "assistant",
+              text: draftText,
+              steps,
+              ...(meta?.thinking ? { thinking: meta.thinking } : {}),
+              ...(meta?.thinkingStreaming !== undefined ? { thinkingStreaming: meta.thinkingStreaming } : {}),
+              ...(meta?.traceSteps?.length ? { traceSteps: meta.traceSteps } : {}),
+              ...(meta?.streaming !== undefined ? { streaming: meta.streaming } : {}),
+              via: "text",
+            }),
         });
         const said = filterTalk(run.text);
         if (!said) throw new Error("model returned no displayable answer");
-        this.put({ id: draftId, ts: this.now(), role: "assistant", text: said, steps: run.steps, via: "text" });
+        this.put({
+          id: draftId,
+          ts: this.now(),
+          role: "assistant",
+          text: said,
+          steps: run.steps,
+          ...(run.thinking ? { thinking: run.thinking } : {}),
+          thinkingStreaming: false,
+          ...(run.traceSteps.length ? { traceSteps: run.traceSteps } : {}),
+          streaming: false,
+          via: "text",
+        });
         this.recordTurnMemoryUtilization(said, run.tools, run.memoryContext);
         this.event({
           kind: "assistant.turn",
@@ -1980,11 +2065,34 @@ export class Assistant {
           excerpt: clip(oneLine(asked), WAKE_SOURCE_EXCERPT_MAX_CHARS) || undefined,
           at: this.now(),
         },
-        onDraft: (text, steps) => this.put({ id: draftId, ts: this.now(), role: "assistant", text, steps, via: "text" }),
+        onDraft: (text, steps, meta) =>
+          this.put({
+            id: draftId,
+            ts: this.now(),
+            role: "assistant",
+            text,
+            steps,
+            ...(meta?.thinking ? { thinking: meta.thinking } : {}),
+            ...(meta?.thinkingStreaming !== undefined ? { thinkingStreaming: meta.thinkingStreaming } : {}),
+            ...(meta?.traceSteps?.length ? { traceSteps: meta.traceSteps } : {}),
+            ...(meta?.streaming !== undefined ? { streaming: meta.streaming } : {}),
+            via: "text",
+          }),
       });
       const said = filterTalk(run.text);
       if (!said) throw new Error("model returned no displayable answer");
-      this.put({ id: draftId, ts: this.now(), role: "assistant", text: said, steps: run.steps, via: "text" });
+      this.put({
+        id: draftId,
+        ts: this.now(),
+        role: "assistant",
+        text: said,
+        steps: run.steps,
+        ...(run.thinking ? { thinking: run.thinking } : {}),
+        thinkingStreaming: false,
+        ...(run.traceSteps.length ? { traceSteps: run.traceSteps } : {}),
+        streaming: false,
+        via: "text",
+      });
       this.recordTurnMemoryUtilization(said, run.tools, run.memoryContext);
       this.event({
         kind: "assistant.turn",
@@ -2210,7 +2318,7 @@ export class Assistant {
    */
   async delegate(objective: string, context: Array<{ role: string; content: string }>, signal: AbortSignal): Promise<Script> {
     if (!this.llm && !(this.executionMode === "acp" && this.acpConfig?.harness)) {
-      return { say: "我现在只能陪你聊，查不了 agent，后台模型和 ACP 引擎都还没配好。", keep: "" };
+      return { say: "我现在只能陪你聊，查不了会话，后台模型和电脑智能体都还没配好。", keep: "" };
     }
     this.preemptBackgroundWakes();
     const task = async (): Promise<Script> => {
@@ -2300,7 +2408,16 @@ export class Assistant {
       /** Structured provenance automatically stamped onto memories saved in this run. */
       sourceContext?: AssistantMemorySource;
       signal?: AbortSignal;
-      onDraft?: (text: string, steps: string[]) => void;
+      onDraft?: (
+        text: string,
+        steps: string[],
+        meta?: {
+          thinking?: string;
+          thinkingStreaming?: boolean;
+          traceSteps?: AssistantTraceStep[];
+          streaming?: boolean;
+        },
+      ) => void;
       /** Only these tools exist for this run (a wake-up only reads). */
       allow?: Set<string>;
       maxRounds?: number;
@@ -2320,10 +2437,14 @@ export class Assistant {
         lastStep: string;
         handoffPending: boolean;
       }) => void;
+      /** Optional caller-supplied per-turn browser space ledger (used by background calendar tasks for auto-cleanup). */
+      browserSpaces?: Map<string, { spaceId: string; createdByBackground: boolean; lastOwnership?: string }>;
     },
   ): Promise<{
     text: string;
     steps: string[];
+    thinking?: string;
+    traceSteps: AssistantTraceStep[];
     tools: string[];
     guard: string[];
     notes: string[];
@@ -2333,6 +2454,31 @@ export class Assistant {
     handoffPending: boolean;
   }> {
     const steps: string[] = [];
+    const traceSteps: AssistantTraceStep[] = [];
+    let fullThinking = "";
+    let thinkingStreaming = false;
+    let currentLiveText = "";
+    let lastLiveDraftPush = -Infinity;
+    const upsertTraceStep = (step: AssistantTraceStep) => {
+      const idx = traceSteps.findIndex((s) => s.id === step.id);
+      if (idx >= 0) {
+        traceSteps[idx] = { ...traceSteps[idx]!, ...step };
+      } else {
+        traceSteps.push({ ...step });
+      }
+    };
+    const emitLiveDraft = (force = false) => {
+      if (!opts.onDraft) return;
+      const nowTs = this.now();
+      if (!force && nowTs - lastLiveDraftPush < 45) return;
+      lastLiveDraftPush = nowTs;
+      opts.onDraft(currentLiveText, [...steps], {
+        ...(fullThinking ? { thinking: fullThinking } : {}),
+        thinkingStreaming,
+        ...(traceSteps.length ? { traceSteps: traceSteps.map((s) => ({ ...s })) } : {}),
+        streaming: true,
+      });
+    };
     const used: string[] = [];
     /** What the tools gave back, one clipped line each: the facts a call keeps when the model wrote none. */
     const notes: string[] = [];
@@ -2359,6 +2505,10 @@ export class Assistant {
       priorEndIdx > 0
         ? this.items.slice(Math.max(0, priorEndIdx - RECENT_HANDOFF_LOOKBACK_ITEMS * 3), priorEndIdx)
         : [];
+    const requiresIsolatedBrowserOpen = Boolean(
+      opts.sourceContext?.kind === "calendar_task" || opts.occasion === "woken",
+    );
+    const isBackgroundTask = Boolean(opts.goalId || requiresIsolatedBrowserOpen);
     const turn: Turn = {
       occasion: opts.occasion,
       facts: newFacts(),
@@ -2366,6 +2516,9 @@ export class Assistant {
       capturedMemoryIds: [],
       userQuery: currentUserQuery,
       priorHandoffItems,
+      isBackgroundTask,
+      requiresIsolatedBrowserOpen,
+      browserSpaces: opts.browserSpaces ?? new Map(),
       ...(goalId ? { goalId } : {}),
     };
     const goalPromptBlock = goalLedger
@@ -2418,6 +2571,10 @@ export class Assistant {
     }
     /** What is said must match what was done in this run (the guard), and the log says when it did not. */
     const finish = (raw: string) => {
+      thinkingStreaming = false;
+      for (const ts of traceSteps) {
+        if (ts.status === "running") ts.status = "done";
+      }
       const g = guardClaims(raw, turn.facts);
       if (g.fixed.length) {
         this.event({ kind: "guard", level: "warn", msg: `${opts.occasion}: replaced a claim (${g.fixed.join(",")}) that the tools did not back: "${clip(oneLine(raw), 160)}" -> "${clip(oneLine(g.text), 80)}"` });
@@ -2426,6 +2583,8 @@ export class Assistant {
       return {
         text: g.text,
         steps,
+        ...(fullThinking.trim() ? { thinking: fullThinking.trim() } : {}),
+        traceSteps,
         tools: used,
         guard: g.fixed,
         notes,
@@ -2460,6 +2619,17 @@ export class Assistant {
           getAcpConfig: () => (explicitAcpEngine ? this.acpConfig : effectiveAcpConfig),
           resolveHostDevice: () => this.resolveAcpHostDevice(),
           callAcpPrompt: (deviceId, params, rpcTimeoutMs) => this.ask(deviceId, "acp.prompt", params, rpcTimeoutMs),
+          registerStream: (streamId, deviceId, onEvent) => {
+            this.acpStreams.set(streamId, { deviceId, onEvent });
+            return () => {
+              this.acpStreams.delete(streamId);
+            };
+          },
+          hasStatefulSession: (deviceId, sessionKey, harness) =>
+            this.statefulAcpSessions.has(`${deviceId}:${sessionKey}:${harness}`),
+          markStatefulSession: (deviceId, sessionKey, harness) => {
+            this.statefulAcpSessions.add(`${deviceId}:${sessionKey}:${harness}`);
+          },
           fallbackLlm: this.llm,
           onBusy: (busyLabel) => {
             if (reportBusy) this.setBusy(true, busyLabel);
@@ -2468,6 +2638,13 @@ export class Assistant {
             for (const s of acpSteps) {
               if (s && !steps.includes(s)) steps.push(s);
             }
+          },
+          onAcpToolStep: (step) => {
+            upsertTraceStep(step);
+            if (step.status === "done" && step.title && !steps.includes(step.title)) {
+              steps.push(step.title);
+            }
+            emitLiveDraft(true);
           },
           onEvent: (level, msg) => {
             this.event({ kind: "assistant.acp", level, msg });
@@ -2481,6 +2658,7 @@ export class Assistant {
     let currentRound = 0;
     const answer = async (override?: { toolChoice?: "auto" | "none" }) => {
       let live = "";
+      currentLiveText = "";
       let lastDraft = -Infinity;
       let notedReasoning = false;
       const compactRes = currentRound > 0 ? compactLongHorizonMessages(messages) : null;
@@ -2515,21 +2693,37 @@ export class Assistant {
           toolChoice: override?.toolChoice,
           maxTokens: opts.occasion === "text" ? TEXT_MAX_OUTPUT_TOKENS : opts.occasion === "call" ? CALL_MAX_OUTPUT_TOKENS : WOKEN_MAX_OUTPUT_TOKENS,
           signal: opts.signal,
-          onReasoning: () => {
+          onReasoning: (delta) => {
             if (!live && !notedReasoning && reportBusy) {
               notedReasoning = true;
-              this.setBusy(true, currentRound > 0 ? "在汇总" : "在思考");
+              this.setBusy(true, currentRound > 0 ? "正在汇总结果…" : "正在思考…");
+            }
+            if (typeof delta === "string" && delta) {
+              const wasEmpty = fullThinking.length === 0;
+              if (fullThinking && !thinkingStreaming) {
+                fullThinking += `\n${delta}`;
+              } else {
+                fullThinking += delta;
+              }
+              thinkingStreaming = true;
+              emitLiveDraft(wasEmpty);
             }
           },
           onText: (d) => {
+            thinkingStreaming = false;
             live += d;
+            currentLiveText = live;
             const t = this.now();
-            if (opts.onDraft && t - lastDraft > 80) {
+            if (opts.onDraft && (t - lastDraft > 60 || live.length === d.length)) {
               lastDraft = t;
-              opts.onDraft(live, steps);
+              emitLiveDraft(true);
             }
           },
         });
+        thinkingStreaming = false;
+        if (!fullThinking && out.reasoning) {
+          fullThinking = out.reasoning;
+        }
         modelSpan.end("ok", undefined, { model: out.model, stopReason: out.stopReason });
         return out;
       } catch (err) {
@@ -2601,7 +2795,7 @@ export class Assistant {
         return finish(noEmoji(text));
       }
       messages.push({ role: "assistant", content: res.content, ...(res.reasoning ? { reasoning: res.reasoning } : {}) });
-      if (reportBusy) this.setBusy(true, calls.length > 1 ? `在查 ${calls.length} 项` : "在查");
+      if (reportBusy) this.setBusy(true, calls.length > 1 ? `正在执行 ${calls.length} 项操作…` : "正在检查…");
       const execCall = async (call: Extract<ContentBlock, { type: "tool_use" }>) => {
         let out: string;
         let step: string | undefined;
@@ -2609,6 +2803,18 @@ export class Assistant {
         let isError = false;
         const input = (call.input ?? {}) as Record<string, unknown>;
         const toolMod = call.name.startsWith("browser_") ? "browser" : "tool";
+        const stepTraceId = `relay_${round}_${call.id}`;
+        const runningTitle = this.describeRelayToolRunningTitle(call.name, input);
+        upsertTraceStep({
+          id: stepTraceId,
+          title: runningTitle,
+          kind: toolMod,
+          status: "running",
+        });
+        if (reportBusy && calls.length === 1) {
+          this.setBusy(true, `正在${runningTitle}…`);
+        }
+        emitLiveDraft(true);
         const toolSpan = rootSpan.child(toolMod, call.name, {
           round,
           ...(goalId ? { goalId } : {}),
@@ -2629,6 +2835,14 @@ export class Assistant {
           isError = true;
           toolSpan.end("error", e);
         }
+        upsertTraceStep({
+          id: stepTraceId,
+          title: step || runningTitle,
+          kind: toolMod,
+          status: isError ? "error" : "done",
+          ...(isError ? { detail: clip(oneLine(out), 120) } : {}),
+        });
+        emitLiveDraft(true);
         return { call, input, out, step, images, isError, ms: Date.now() - t0 };
       };
       const isParallelReadOnlyCall = (c: Extract<ContentBlock, { type: "tool_use" }>) => {
@@ -3037,6 +3251,41 @@ export class Assistant {
     return head;
   }
 
+  private describeRelayToolRunningTitle(name: string, input: Record<string, unknown>): string {
+    const dev = typeof input.device === "string" && input.device.trim() ? `（${clip(oneLine(input.device), 20)}）` : "";
+    const map: Record<string, string> = {
+      list_devices: "查看在线电脑",
+      computer_devices: "查看可操控电脑",
+      list_agents: "查看活跃会话",
+      read_agent: "读取会话内容",
+      list_sessions: "翻查历史会话",
+      read_session: "读取历史会话",
+      send_to_agent: "向会话发送消息",
+      start_agent: "启动新会话",
+      resume_agent: "恢复会话",
+      stop_agent: "停止会话",
+      browser_act: `操作浏览器${dev}`,
+      browser_net: `检查浏览器网络${dev}`,
+      computer_act: `查看桌面画面${dev}`,
+      read_file: `读取文件${dev}`,
+      list_files: `查看目录${dev}`,
+      recall_memories: "检索相关记忆",
+      list_user_memory: "查看已记下的偏好",
+      remember_about_user: "记下偏好信息",
+      update_memory: "更新记忆",
+      list_calendar_tasks: "查看日程与待办",
+      create_calendar_task: "安排日程待办",
+      batch_create_calendar_tasks: "批量安排日程",
+      update_calendar_task: "更新日程状态",
+      web_search: "联网检索资料",
+      web_fetch: "读取网页正文",
+      quotas: "查看账号额度",
+      alerts: "排查异常状态",
+      usage: "查看用量统计",
+    };
+    return map[name] ?? `执行 ${name}`;
+  }
+
   private resolveAcpHostDevice(): Device | undefined {
     const hosts = this.host.devices().filter((d) => d.kind === "host" && d.online);
     if (!hosts.length) return undefined;
@@ -3052,6 +3301,13 @@ export class Assistant {
     input: Record<string, unknown>,
     turn: Turn,
   ): Promise<{ out: string; step?: string; images?: Array<{ mimeType: string; data: string }> }> {
+    if (
+      !turn.isBackgroundTask &&
+      this.busy &&
+      (name.startsWith("browser_") || name.startsWith("computer_") || name.startsWith("opencu_"))
+    ) {
+      this.foregroundExclusiveBusy = true;
+    }
     const blocked = disabledBuiltinToolMessage(name, this.pluginMap());
     if (blocked) return { out: blocked };
     switch (name) {
@@ -4062,6 +4318,18 @@ export class Assistant {
           ownerDelegatedBrowserResume,
           traceId: turn.traceId,
           goalId: turn.goalId,
+          isBackgroundTask: turn.isBackgroundTask,
+          requiresIsolatedBrowserOpen: turn.requiresIsolatedBrowserOpen,
+          getPinnedBrowserSpace: (devId) => turn.browserSpaces?.get(devId)?.spaceId,
+          setPinnedBrowserSpace: (devId, spaceId, meta) => {
+            if (!turn.browserSpaces) return;
+            const prev = turn.browserSpaces.get(devId);
+            turn.browserSpaces.set(devId, {
+              spaceId,
+              createdByBackground: Boolean(prev?.createdByBackground || meta?.createdByBackground),
+              lastOwnership: meta?.ownership ?? prev?.lastOwnership,
+            });
+          },
           requireConfirm: (opKey, summary, confirmedArg) => {
             if (this.direct(turn)) return null;
             const proposedAt = this.pendingPluginConfirms.get(opKey);
@@ -4532,6 +4800,10 @@ export class Assistant {
     if (!this.mayWake()) {
       this.event({ kind: "wake", level: "warn", msg: "wake-up limit reached, using the fixed sentence" });
       return null;
+    }
+    if (this.busy && this.foregroundExclusiveBusy) {
+      await this.waitForForegroundIdle();
+      if (this.closed) return null;
     }
     if (this.wakesRunning >= WAKE_CONCURRENCY) await new Promise<void>((r) => this.wakeQueue.push(r));
     this.wakesRunning++;
@@ -5089,7 +5361,7 @@ export class Assistant {
     }
 
     if (!this.llm && !(this.executionMode === "acp" && this.acpConfig?.harness)) {
-      const fallback = `日历定时任务到点了（${schedLabel}）：${task.title}${task.goal ? `。目标：${task.goal}` : ""}。当前文字模型与 ACP 引擎均未配置，尚未核查。`;
+      const fallback = `日历定时任务到点了（${schedLabel}）：${task.title}${task.goal ? `。目标：${task.goal}` : ""}。当前文字模型与电脑智能体均未配置，尚未核查。`;
       if (!this.isCalendarOccurrenceCurrent(fence)) return;
       const splitFallback = splitCalendarNoticeBodyAndDetails(fallback);
       await this.emit({
@@ -5112,11 +5384,20 @@ export class Assistant {
       ...(task.sourceUrl ? [`- 参考链接：${task.sourceUrl}`] : []),
       `请先调用合适的工具（如 list_agents / read_agent / recall_memories / web_search / fetch_webpage / inspect_workspace / computer_devices / list_calendar_tasks）核查真实情况，再给出一份清晰、贴心、可直接看的分析与回复（不要复述提示词，不要用 emoji）。不要把临时或一次性巡检快照、额度数字或每日状态日志写入长期记忆。只记录持久的用户偏好、长期项目规则或明确承诺，并关联本任务。已有相关记忆时优先用 update_memory 更新，不要用 remember_about_user 创建重复条目。`,
     ];
+    const calBrowserSpaces = new Map<
+      string,
+      { spaceId: string; createdByBackground: boolean; lastOwnership?: string }
+    >();
     try {
+      if (this.busy && this.foregroundExclusiveBusy) {
+        await this.waitForForegroundIdle();
+        if (this.closed || !this.isCalendarOccurrenceCurrent(fence)) return;
+      }
       // Background scheduled execution MUST stay silent on foreground chat busy indicator (`reportBusy: false`).
       const r = await this.run([{ role: "user", content: promptLines.join("\n") }], {
         occasion: "text",
         reportBusy: false,
+        browserSpaces: calBrowserSpaces,
         sourceContext: {
           kind: "calendar_task",
           taskId: task.id,
@@ -5227,6 +5508,18 @@ export class Assistant {
         body: clip(msg, CALENDAR_NOTICE_BODY_MAX_CHARS),
       });
       this.appendCalendarTaskResult(fence, msg, { persistExecutionResult: false });
+    } finally {
+      for (const [devId, info] of calBrowserSpaces.entries()) {
+        if (info.createdByBackground && info.lastOwnership !== "agentHandoff") {
+          await this.ask(devId, "browser.act", {
+            op: "finish",
+            spaceId: info.spaceId,
+            agentKey: "__assistant__",
+            actor: "agent",
+            background: true,
+          }).catch(() => undefined);
+        }
+      }
     }
   }
 

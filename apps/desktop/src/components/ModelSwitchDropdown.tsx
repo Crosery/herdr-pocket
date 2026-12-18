@@ -8,6 +8,7 @@ import {
   clampThinkingLevel,
   findModelOptionForModel,
   formatEffortLabel,
+  formatUserModelDisplayName,
   inferAgentModelAndThinking,
   normalizeSwitchHarness,
   resolveThinkingLevelsForModel,
@@ -67,25 +68,16 @@ const COSMIC_STARS: ReadonlyArray<{ x: number; y: number; size: number; delay: n
 function formatSliderModelSubtitle(modelId?: string): string {
   const raw = (modelId || "").trim();
   if (!raw) return "切换模型";
-  const parts = raw.split("/");
-  const leaf = parts[parts.length - 1] || raw;
-  const vendor = parts.length > 1 ? parts[0]! : "";
-  const cleanLeaf = leaf
-    .replace(/^gpt-/i, "")
-    .replace(/^gemini-/i, "")
-    .replace(/^claude-/i, "")
-    .replace(/-xhigh$|-high$|-low$|-medium$|-minimal$|-persistent$/i, "")
-    .replace(/-/g, " ")
-    .replace(/\b([a-z])/g, (_, ch: string) => ch.toUpperCase());
-  return vendor ? `${cleanLeaf} · ${vendor}` : cleanLeaf;
+  return formatUserModelDisplayName(raw, { fallback: "切换模型" });
 }
 
-function EffortSliderControl({
+export function EffortSliderControl({
   levels,
   currentLevel,
   disabled,
   compact = false,
   modelLabel,
+  stopTestIdPrefix,
   onSelect,
   onOpenModels,
 }: {
@@ -94,6 +86,7 @@ function EffortSliderControl({
   disabled?: boolean;
   compact?: boolean;
   modelLabel?: string;
+  stopTestIdPrefix?: string;
   onSelect: (lvl: string) => void;
   onOpenModels?: () => void;
 }) {
@@ -305,6 +298,7 @@ function EffortSliderControl({
                 key={lvl}
                 type="button"
                 disabled={disabled}
+                data-testid={stopTestIdPrefix ? `${stopTestIdPrefix}-${lvl || "default"}` : undefined}
                 className={`effort-slider-stop${on ? " is-active" : ""}`}
                 onMouseDown={(e) => e.preventDefault()}
                 onClick={() => commitLevelIfChanged(lvl)}

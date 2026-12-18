@@ -283,9 +283,11 @@ export class Store {
     return Number(this.db.prepare("DELETE FROM assistant_reminders WHERE id = ?").run(id).changes) > 0;
   }
 
-  putNotice(id: string, ts: number, value: unknown): void {
+  putNotice(id: string, ts: number, value: unknown, nowMs?: number): void {
+    const NOTICE_RETENTION_MS = 3 * 86_400_000;
     this.db.prepare("INSERT OR REPLACE INTO assistant_notices (id, ts, json) VALUES (?, ?, ?)").run(id, ts, JSON.stringify(value));
-    this.db.prepare("DELETE FROM assistant_notices WHERE ts < ?").run(Date.now() - 3 * 86_400_000);
+    const refTs = typeof nowMs === "number" && Number.isFinite(nowMs) ? nowMs : Number.isFinite(ts) ? ts : Date.now();
+    this.db.prepare("DELETE FROM assistant_notices WHERE ts < ?").run(refTs - NOTICE_RETENTION_MS);
   }
 
   /** Notices newer than `since`, oldest first, at most `limit`. */

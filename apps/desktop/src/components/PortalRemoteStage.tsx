@@ -327,22 +327,6 @@ export function PortalRemoteStage({
         hasLiveFrameRef.current = true;
         setHasLiveFrame(true);
       }
-      const scaleFactor =
-        typeof incoming.displayScale === "number" && Number.isFinite(incoming.displayScale) && incoming.displayScale > 0
-          ? incoming.displayScale
-          : 1;
-      const layoutW =
-        typeof incoming.logicalWidth === "number" && incoming.logicalWidth > 0
-          ? Math.round(incoming.logicalWidth * scaleFactor)
-          : incoming.width;
-      const layoutH =
-        typeof incoming.logicalHeight === "number" && incoming.logicalHeight > 0
-          ? Math.round(incoming.logicalHeight * scaleFactor)
-          : incoming.height;
-      if (layoutW > 0 && layoutH > 0 && (liveDimsRef.current.w !== layoutW || liveDimsRef.current.h !== layoutH)) {
-        liveDimsRef.current = { w: layoutW, h: layoutH };
-        setLiveDims(liveDimsRef.current);
-      }
 
       if (onMetricsChangeRef.current) {
         const frameBytes =
@@ -380,6 +364,20 @@ export function PortalRemoteStage({
       const startDecode = (targetFrame: PortalFramePayload) => {
         const targetHasBinary = Boolean(targetFrame.rawBytes && targetFrame.rawBytes.byteLength > 0);
         const targetMime = targetFrame.mime || "image/jpeg";
+        const targetScale =
+          typeof targetFrame.displayScale === "number" &&
+          Number.isFinite(targetFrame.displayScale) &&
+          targetFrame.displayScale > 0
+            ? targetFrame.displayScale
+            : 1;
+        const targetLayoutW =
+          typeof targetFrame.logicalWidth === "number" && targetFrame.logicalWidth > 0
+            ? Math.round(targetFrame.logicalWidth * targetScale)
+            : targetFrame.width;
+        const targetLayoutH =
+          typeof targetFrame.logicalHeight === "number" && targetFrame.logicalHeight > 0
+            ? Math.round(targetFrame.logicalHeight * targetScale)
+            : targetFrame.height;
         const seqToken = ++decodeSeqRef.current;
         decodingInFlightRef.current = true;
 
@@ -400,6 +398,14 @@ export function PortalRemoteStage({
           if (seqToken !== decodeSeqRef.current) {
             if ("close" in next && typeof next.close === "function") next.close();
             return;
+          }
+          if (
+            targetLayoutW > 0 &&
+            targetLayoutH > 0 &&
+            (liveDimsRef.current.w !== targetLayoutW || liveDimsRef.current.h !== targetLayoutH)
+          ) {
+            liveDimsRef.current = { w: targetLayoutW, h: targetLayoutH };
+            setLiveDims(liveDimsRef.current);
           }
           const prev = latestSourceRef.current;
           latestSourceRef.current = next;

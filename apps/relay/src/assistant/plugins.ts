@@ -640,6 +640,18 @@ export interface PluginExecDeps {
   traceId?: string;
   /** Correlated long-horizon goal ID forwarded to Hostd for end-to-end log tracing. */
   goalId?: string;
+  /** True when executing inside a detached background task (calendar trigger, background goal, or wake). */
+  isBackgroundTask?: boolean;
+  /** True for autonomous scheduled/woken turns that must explicitly call op='open' before acting on any browser space. */
+  requiresIsolatedBrowserOpen?: boolean;
+  /** Returns the browser spaceId already bound to this specific execution turn on `deviceId`. */
+  getPinnedBrowserSpace?: (deviceId: string) => string | undefined;
+  /** Pins `spaceId` to this specific execution turn on `deviceId` so concurrent tasks never hijack each other's space. */
+  setPinnedBrowserSpace?: (
+    deviceId: string,
+    spaceId: string,
+    meta?: { createdByBackground?: boolean; ownership?: string },
+  ) => void;
   fetchImpl?: typeof fetch;
   lookup?: LookupFn;
   webSearchConfig?: WebSearchConfig;
@@ -727,6 +739,18 @@ export async function executePluginTool(
       if (hold) return { out: hold, step: "等待确认浏览器操作" };
     }
 
+    const explicitSpaceId =
+      typeof input.spaceId === "string" && input.spaceId.trim() ? input.spaceId.trim() : undefined;
+    const pinnedSpaceId = explicitSpaceId ? undefined : deps.getPinnedBrowserSpace?.(id);
+    const effectiveSpaceId = explicitSpaceId ?? pinnedSpaceId;
+    const allocateIsolatedBgSpace = Boolean(deps.isBackgroundTask && !effectiveSpaceId && op === "open");
+    if (deps.requiresIsolatedBrowserOpen && !effectiveSpaceId && op !== "open") {
+      return {
+        out: "当前是后台独立任务，尚未打开专属浏览器空间；请先调用 browser_act(op='open', url='...') 打开目标网页，不要直接操作前台正在使用的浏览器空间。",
+        step: "隔离后台浏览器空间",
+      };
+    }
+
     const wantsSnapshot = op === "snapshot" || input.snapshotAfter === true || op === "scroll" || op === "batch";
     const resolvedMaxChars =
       typeof input.maxChars === "number" && Number.isFinite(input.maxChars)
@@ -778,7 +802,12 @@ export async function executePluginTool(
       {
         agentKey: "__assistant__",
         actor: "agent",
-        ...(typeof input.spaceId === "string" ? { spaceId: input.spaceId } : {}),
+        ...(effectiveSpaceId ? { spaceId: effectiveSpaceId } : {}),
+        ...(allocateIsolatedBgSpace
+          ? { explicitCreate: true, background: true }
+          : deps.isBackgroundTask && effectiveSpaceId
+            ? { background: true }
+            : {}),
         ...(typeof input.page === "string" ? { page: input.page } : {}),
         op,
         ...(typeof input.url === "string" ? { url: input.url } : {}),
@@ -832,6 +861,13 @@ export async function executePluginTool(
       },
       callTimeoutMs,
     );
+
+    if (typeof r.spaceId === "string" && r.spaceId.trim()) {
+      deps.setPinnedBrowserSpace?.(id, r.spaceId.trim(), {
+        createdByBackground: allocateIsolatedBgSpace,
+        ownership: r.ownership,
+      });
+    }
 
     if (r.ownership === "agentHandoff" && !isReadOnlyBrowserOp) {
       return {
@@ -930,7 +966,12 @@ export async function executePluginTool(
       {
         agentKey: "__assistant__",
         script,
-        ...(typeof input.spaceId === "string" && input.spaceId ? { spaceId: input.spaceId } : {}),
+        ...(() => {
+          const sid =
+            (typeof input.spaceId === "string" && input.spaceId.trim()) ||
+            deps.getPinnedBrowserSpace?.(id);
+          return sid ? { spaceId: sid } : {};
+        })(),
         ...(typeof input.timeoutMs === "number" ? { timeoutMs: input.timeoutMs } : {}),
         ...(deps.ownerDelegatedBrowserResume === true ? { ownerDelegatedResume: true } : {}),
       },
@@ -961,7 +1002,12 @@ export async function executePluginTool(
       "browser.net",
       {
         action,
-        ...(typeof input.spaceId === "string" && input.spaceId ? { spaceId: input.spaceId } : {}),
+        ...(() => {
+          const sid =
+            (typeof input.spaceId === "string" && input.spaceId.trim()) ||
+            deps.getPinnedBrowserSpace?.(id);
+          return sid ? { spaceId: sid } : {};
+        })(),
         ...(typeof input.page === "string" && input.page ? { page: input.page } : {}),
         ...(typeof input.filter === "string" && input.filter ? { filter: input.filter } : {}),
         ...(typeof input.requestId === "string" && input.requestId ? { requestId: input.requestId } : {}),

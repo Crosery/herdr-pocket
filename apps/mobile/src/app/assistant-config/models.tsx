@@ -14,6 +14,7 @@ import { MaterialCommunityIcons } from "@expo/vector-icons";
 import {
   COMMON_ACP_HARNESS_CATALOG,
   formatAcpHarnessLabel,
+  formatUserModelDisplayName,
   type ModelRef,
   type ModelTestResult,
   type ProviderView,
@@ -169,7 +170,7 @@ export default function ModelsScreen() {
                         fallbackToModel: config.acp?.fallbackToModel !== false,
                       },
                     });
-                    setToast({ text: "已切换为 ACP Agent Harness 模式" });
+                    setToast({ text: "已切换为电脑助手模式" });
                   } catch (e) {
                     setToast({ text: (e as Error).message });
                   } finally {
@@ -178,15 +179,18 @@ export default function ModelsScreen() {
                 })()
               }
             >
-              ACP Harness
+              电脑助手
             </PocketButton>
           </View>
           {config.executionMode === "acp" ? (
             <View style={{ gap: space.xs }}>
               <Text style={{ color: p.muted, fontSize: 12.5, lineHeight: 18 }}>
-                当前电脑助手：{formatAcpHarnessLabel(config.acp?.harness || "omp")}
-                {config.acp?.model ? ` / ${config.acp.model}` : "（默认模型）"}
-                {config.acp?.fallbackToModel !== false ? " · 电脑离线时自动改用模型" : ""}
+                当前模型：
+                {formatUserModelDisplayName(config.acp?.model, {
+                  harnessId: config.acp?.harness || "omp",
+                  fallback: formatAcpHarnessLabel(config.acp?.harness || "omp"),
+                })}
+                {config.acp?.fallbackToModel !== false ? " · 电脑离线时自动改用备用模型" : ""}
               </Text>
               <View style={{ flexDirection: "row", flexWrap: "wrap", gap: space.xs }}>
                 {COMMON_ACP_HARNESS_CATALOG.filter((h) => h.featured || h.id === config.acp?.harness).map((item) => {

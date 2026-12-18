@@ -40,16 +40,25 @@ import {
   X,
 } from "lucide-react";
 import {
-  ACP_EFFORT_STOPS,
   COMMON_ACP_HARNESS_CATALOG,
+  clampThinkingLevel,
   formatAcpHarnessLabel,
+  formatEffortLabel,
+  formatUserModelDisplayName,
+  getCommonAcpHarnessEntry,
+  inferAgentModelAndThinking,
+  mergeAcpHarnessModelChoices,
+  resolveThinkingLevelsForModel,
+  sanitizeAssistantBusyLabel,
   type AcpHarnessInfoView,
   type Agent,
   type AssistantItem,
+  type AssistantTraceStep,
   type ModelRef,
   type Notice,
 } from "@herdr-pocket/protocol";
 import { AssistantUnifiedModelPopover } from "../components/AssistantUnifiedModelPopover";
+import { EffortSliderControl } from "../components/ModelSwitchDropdown";
 import { PocketBadge, PocketButton, PocketCard, PocketIconButton, PocketModal, fs, useToast } from "../components/PocketUI";
 import { AssistantThinkingOrb } from "../components/AssistantThinkingOrb";
 import { AssistantAvatarChooser } from "../components/AssistantAvatarChooser";
@@ -250,7 +259,11 @@ export function AssistantView({
   const toast = useToast();
   const relayItems = assistantStore.use((s) => s.items);
   const relayBusy = assistantStore.use((s) => s.busy);
-  const busyLabel = assistantStore.use((s) => s.busyLabel);
+  const rawBusyLabel = assistantStore.use((s) => s.busyLabel);
+  const busyLabel = useMemo(
+    () => (rawBusyLabel ? sanitizeAssistantBusyLabel(rawBusyLabel) : null),
+    [rawBusyLabel],
+  );
   const resetSeq = assistantStore.use((s) => s.resetSeq);
   const ready = assistantStore.use((s) => s.ready);
   const voice = assistantStore.use((s) => s.voice);
@@ -273,7 +286,9 @@ export function AssistantView({
   const driverMessages = assistantDriverStore.use((s) => s.messages);
   const driverBusy = assistantDriverStore.use((s) => s.busy);
   const assistantCfg = assistantConfigStore.use((s) => s.config);
-  const [driverMenuOpen, setDriverMenuOpen] = useState(false);
+  const [driverMenuMode, setDriverMenuMode] = useState<"model" | "thinking" | null>(null);
+  const driverMenuOpen = driverMenuMode === "model";
+  const effortMenuOpen = driverMenuMode === "thinking";
   const [acpHarnesses, setAcpHarnesses] = useState<AcpHarnessInfoView[]>([]);
   const [scanningHarnesses, setScanningHarnesses] = useState(false);
   const [switchingEngine, setSwitchingEngine] = useState(false);
@@ -325,14 +340,14 @@ export function AssistantView({
   }, [assistantCfg?.acp?.deviceId, link, server, shouldProbeHarnesses]);
 
   useEffect(() => {
-    if (!driverMenuOpen) return;
+    if (!driverMenuMode) return;
     const onDocDown = (e: MouseEvent) => {
       if (driverMenuRef.current && !driverMenuRef.current.contains(e.target as Node)) {
-        setDriverMenuOpen(false);
+        setDriverMenuMode(null);
       }
     };
     const onKey = (e: KeyboardEvent) => {
-      if (e.key === "Escape") setDriverMenuOpen(false);
+      if (e.key === "Escape") setDriverMenuMode(null);
     };
     document.addEventListener("mousedown", onDocDown);
     document.addEventListener("keydown", onKey);
@@ -340,30 +355,22 @@ export function AssistantView({
       document.removeEventListener("mousedown", onDocDown);
       document.removeEventListener("keydown", onKey);
     };
-  }, [driverMenuOpen]);
+  }, [driverMenuMode]);
 
   const primaryModelShort = useMemo(() => {
     const raw = primaryModel?.model || "";
     if (!raw) return "选择模型";
-    const leaf = raw.split("/").pop() || raw;
-    return leaf.length > 26 ? `${leaf.slice(0, 25)}…` : leaf;
+    return formatUserModelDisplayName(raw, { fallback: "选择模型" });
   }, [primaryModel]);
 
   const isAcpExecution = assistantCfg?.executionMode === "acp";
   const activeAcpHarness = assistantCfg?.acp?.harness || "claude";
-  const activeAcpEffortLabel = useMemo(() => {
-    const raw = assistantCfg?.acp?.effort || "";
-    if (!raw) return "";
-    return ACP_EFFORT_STOPS.find((s) => s.value === raw)?.label ?? "";
-  }, [assistantCfg?.acp?.effort]);
 
   const activeAcpDisplayLabel = useMemo(() => {
     const base = formatAcpHarnessLabel(activeAcpHarness);
     const rawModel = assistantCfg?.acp?.model?.trim();
     if (!rawModel) return base;
-    const leaf = rawModel.split("/").pop() || rawModel;
-    const shortLeaf = leaf.length > 18 ? `${leaf.slice(0, 17)}…` : leaf;
-    return `${base} · ${shortLeaf}`;
+    return formatUserModelDisplayName(rawModel, { harnessId: activeAcpHarness, fallback: base });
   }, [activeAcpHarness, assistantCfg?.acp?.model]);
 
   const readyZeroStateHarnesses = useMemo(() => {
@@ -373,12 +380,90 @@ export function AssistantView({
 
   const firstReadyZeroStateHarness = readyZeroStateHarnesses[0] ?? null;
 
+  const effectiveThinkingTarget = useMemo(() => {
+    if (driverMode === "agent") {
+      return { modelId: "", harnessId: "", supportsEffort: false };
+    }
+    if (isAcpExecution) {
+      const seeded = mergeAcpHarnessModelChoices(activeAcpHarness)[0]?.id || "";
+      return {
+        modelId: assistantCfg?.acp?.model?.trim() || seeded,
+        harnessId: activeAcpHarness,
+        supportsEffort: getCommonAcpHarnessEntry(activeAcpHarness)?.supportsEffort !== false,
+      };
+    }
+    if (!primaryModel && firstReadyZeroStateHarness) {
+      const seeded = mergeAcpHarnessModelChoices(firstReadyZeroStateHarness.id)[0]?.id || "";
+      return {
+        modelId: seeded,
+        harnessId: firstReadyZeroStateHarness.id,
+        supportsEffort: getCommonAcpHarnessEntry(firstReadyZeroStateHarness.id)?.supportsEffort !== false,
+      };
+    }
+    if (primaryModel) {
+      return {
+        modelId: primaryModel.model,
+        harnessId: primaryModel.provider,
+        supportsEffort: false,
+      };
+    }
+    return { modelId: "", harnessId: "", supportsEffort: false };
+  }, [activeAcpHarness, assistantCfg?.acp?.model, driverMode, firstReadyZeroStateHarness, isAcpExecution, primaryModel]);
+
+  const effectiveThinkingLevels = useMemo(() => {
+    if (driverMode === "agent") return [];
+    const harnessId = effectiveThinkingTarget.harnessId || undefined;
+    const seedCatalog = harnessId
+      ? mergeAcpHarnessModelChoices(harnessId).map((m) => ({
+          id: m.id,
+          label: m.label,
+          source: "catalog" as const,
+          ...(m.thinkingLevels ? { thinkingLevels: [...m.thinkingLevels] } : {}),
+        }))
+      : undefined;
+    const resolved = resolveThinkingLevelsForModel(
+      {
+        harness: harnessId,
+        modelId: effectiveThinkingTarget.modelId || undefined,
+        models: seedCatalog,
+      },
+      effectiveThinkingTarget.modelId || undefined,
+    );
+    if (resolved.length > 0) return resolved;
+    if (effectiveThinkingTarget.supportsEffort) return ["low", "medium", "high", "xhigh"];
+    return [];
+  }, [driverMode, effectiveThinkingTarget]);
+
+  const effectiveCurrentThinking = useMemo(() => {
+    if (effectiveThinkingLevels.length === 0) return "";
+    const rawEffort = assistantCfg?.acp?.effort?.trim();
+    const inferred = !rawEffort && effectiveThinkingTarget.modelId
+      ? inferAgentModelAndThinking(effectiveThinkingTarget.harnessId, effectiveThinkingTarget.modelId).currentThinking
+      : undefined;
+    const candidate = rawEffort || inferred || "medium";
+    return clampThinkingLevel(effectiveThinkingLevels, candidate) || candidate;
+  }, [assistantCfg?.acp?.effort, effectiveThinkingLevels, effectiveThinkingTarget]);
+
   const switchToAcpHarness = useCallback(
     async (harnessId: string, modelId?: string) => {
       setAssistantDriverMode("model");
-      setDriverMenuOpen(false);
+      setDriverMenuMode(null);
       if (!assistantCfg || switchingEngine) return;
       const cleanModel = modelId?.trim() || undefined;
+      const nextCatalog = mergeAcpHarnessModelChoices(harnessId).map((m) => ({
+        id: m.id,
+        label: m.label,
+        source: "catalog" as const,
+        ...(m.thinkingLevels ? { thinkingLevels: [...m.thinkingLevels] } : {}),
+      }));
+      const nextLevels = resolveThinkingLevelsForModel(
+        { harness: harnessId, modelId: cleanModel, models: nextCatalog },
+        cleanModel,
+      );
+      const clampedEffort =
+        nextLevels.length > 0 && assistantCfg.acp?.effort
+          ? clampThinkingLevel(nextLevels, assistantCfg.acp.effort)
+          : assistantCfg.acp?.effort;
       setSwitchingEngine(true);
       try {
         await saveAssistantConfig({
@@ -388,7 +473,7 @@ export function AssistantView({
             harness: harnessId,
             model: cleanModel,
             deviceId: assistantCfg.acp?.deviceId,
-            effort: assistantCfg.acp?.effort,
+            effort: clampedEffort,
             fallbacks: assistantCfg.acp?.fallbacks ?? [],
             fallbackToModel: assistantCfg.acp?.fallbackToModel !== false,
             permissionMode: assistantCfg.acp?.permissionMode === "ask" ? "ask" : "auto",
@@ -396,11 +481,11 @@ export function AssistantView({
         });
         toast(
           cleanModel
-            ? `已切换至 ${formatAcpHarnessLabel(harnessId)} · ${cleanModel}`
+            ? `已切换至 ${formatUserModelDisplayName(cleanModel, { harnessId })}`
             : `已切换至 ${formatAcpHarnessLabel(harnessId)}`,
         );
       } catch (e) {
-        toast(assistantActionError(e, "切换智能体失败"), true);
+        toast(assistantActionError(e, "切换模型失败"), true);
       } finally {
         setSwitchingEngine(false);
       }
@@ -409,15 +494,17 @@ export function AssistantView({
   );
 
   const switchAcpEffort = useCallback(
-    async (effort: string | undefined) => {
+    async (effort: string | undefined, opts?: { preserveExecutionMode?: boolean }) => {
       if (!assistantCfg || switchingEngine) return;
       const targetHarness =
         assistantCfg.acp?.harness || firstReadyZeroStateHarness?.id || "claude";
+      const keepHttpMode =
+        opts?.preserveExecutionMode && assistantCfg.executionMode === "model" && Boolean(primaryModel);
       setSwitchingEngine(true);
       try {
         await saveAssistantConfig({
           rev: assistantCfg.rev,
-          executionMode: "acp",
+          executionMode: keepHttpMode ? "model" : "acp",
           acp: {
             harness: targetHarness,
             model: assistantCfg.acp?.model,
@@ -429,18 +516,18 @@ export function AssistantView({
           },
         });
       } catch (e) {
-        toast(assistantActionError(e, "更新思考深度失败"), true);
+        toast(assistantActionError(e, "更新思考等级失败"), true);
       } finally {
         setSwitchingEngine(false);
       }
     },
-    [assistantCfg, firstReadyZeroStateHarness?.id, switchingEngine, toast],
+    [assistantCfg, firstReadyZeroStateHarness?.id, primaryModel, switchingEngine, toast],
   );
 
   const switchToHttpModel = useCallback(
     async (chosenRef?: ModelRef) => {
       setAssistantDriverMode("model");
-      setDriverMenuOpen(false);
+      setDriverMenuMode(null);
       if (!assistantCfg || switchingEngine) return;
       const currentModels = assistantCfg.models ?? [];
       if (!chosenRef && currentModels.length === 0) {
@@ -1186,7 +1273,7 @@ export function AssistantView({
                     type="button"
                     className="v3-zero-ready-action"
                     data-testid="zero-state-switch-engine-btn"
-                    onClick={() => setDriverMenuOpen(true)}
+                    onClick={() => setDriverMenuMode("model")}
                   >
                     <span>切换</span>
                     <ChevronDown size={11} />
@@ -1257,10 +1344,20 @@ export function AssistantView({
               ) : null}
             </>
           )}
-          {busy ? (
+          {busy && !(() => {
+            const last = items.at(-1);
+            return Boolean(
+              last &&
+                last.role === "assistant" &&
+                (last.streaming ||
+                  last.thinkingStreaming ||
+                  Boolean(last.thinking?.trim()) ||
+                  Boolean(last.traceSteps?.some((s) => s.status === "running"))),
+            );
+          })() ? (
             <div className="bubble-row assistant is-thinking-row">
               <AssistantThinkingOrb
-                label={busyLabel || (driverMode === "agent" ? "正在转交并盯紧进度…" : "正在想…")}
+                label={busyLabel || (driverMode === "agent" ? "正在转交并盯紧进度…" : "正在思考…")}
                 mood={liveMood}
               />
             </div>
@@ -1370,62 +1467,121 @@ export function AssistantView({
                 <Plus size={14} />
               </button>
               <div className="asst-driver-picker-wrap" ref={driverMenuRef}>
-                <button
-                  type="button"
-                  className={`composer-model-btn asst-driver-trigger${driverMenuOpen ? " open" : ""}`}
-                  data-testid="assistant-driver-switcher"
-                  data-binding-offline={driverMode === "agent" && explicitBindingOffline ? "1" : "0"}
-                  aria-haspopup="menu"
-                  aria-expanded={driverMenuOpen}
-                  title={
-                    driverMode === "agent" && explicitBindingOffline
-                      ? "这个会话已离线，请另选会话或切回云端模型"
-                      : "切换回复方式"
-                  }
-                  onClick={() => setDriverMenuOpen((v) => !v)}
-                >
-                  {driverMode === "agent" ? (
-                    <>
-                      <VendorIcon harness={effectiveDriverAgent?.harness || "agent"} isShell={false} size={13} />
-                      <span className="composer-model-label truncate">
-                        {effectiveDriverAgent
-                          ? (effectiveDriverAgent.title || effectiveDriverAgent.localId)
-                          : explicitBindingOffline
-                            ? "绑定会话已离线"
-                            : "选择会话"}
-                      </span>
-                      <span className="asst-driver-kind-tag">{explicitBindingOffline ? "离线" : "会话"}</span>
-                    </>
-                  ) : assistantCfg?.executionMode === "acp" ? (
-                    <>
-                      <VendorIcon harness={activeAcpHarness} isShell={false} size={13} />
-                      <span className="composer-model-label truncate">{activeAcpDisplayLabel}</span>
-                      {activeAcpEffortLabel ? (
-                        <span className="asst-driver-kind-tag is-effort">{activeAcpEffortLabel}</span>
-                      ) : (
-                        <span className="asst-driver-kind-tag">智能体</span>
-                      )}
-                    </>
-                  ) : !primaryModel && firstReadyZeroStateHarness ? (
-                    <>
-                      <VendorIcon harness={firstReadyZeroStateHarness.id} isShell={false} size={13} />
-                      <span className="composer-model-label truncate">{firstReadyZeroStateHarness.label}</span>
-                      <span className="asst-driver-kind-tag is-ready">免密钥</span>
-                    </>
-                  ) : (
-                    <>
-                      {primaryModel ? <ModelBrandIcon model={primaryModel.model} provider={primaryModel.provider} size={13} /> : <Cpu size={13} />}
-                      <span className="composer-model-label truncate mono">{primaryModelShort}</span>
-                    </>
-                  )}
-                  <ChevronDown size={11} />
-                </button>
+                <div className="composer-model-combo" data-testid="assistant-composer-model-combo">
+                  <button
+                    type="button"
+                    className={`composer-model-btn asst-driver-trigger${driverMenuOpen ? " open" : ""}`}
+                    data-testid="assistant-driver-switcher"
+                    data-binding-offline={driverMode === "agent" && explicitBindingOffline ? "1" : "0"}
+                    aria-haspopup="listbox"
+                    aria-expanded={driverMenuOpen}
+                    title={
+                      driverMode === "agent" && explicitBindingOffline
+                        ? "这个会话已离线，请另选会话或切回模型"
+                        : "切换模型"
+                    }
+                    onClick={() => setDriverMenuMode((v) => (v === "model" ? null : "model"))}
+                  >
+                    {driverMode === "agent" ? (
+                      <>
+                        <VendorIcon harness={effectiveDriverAgent?.harness || "agent"} isShell={false} size={13} />
+                        <span className="composer-model-label truncate">
+                          {effectiveDriverAgent
+                            ? (effectiveDriverAgent.title || effectiveDriverAgent.localId)
+                            : explicitBindingOffline
+                              ? "绑定会话已离线"
+                              : "选择会话"}
+                        </span>
+                        {explicitBindingOffline ? (
+                          <span className="asst-driver-kind-tag">离线</span>
+                        ) : null}
+                      </>
+                    ) : assistantCfg?.executionMode === "acp" ? (
+                      <>
+                        {assistantCfg?.acp?.model ? (
+                          <ModelBrandIcon model={assistantCfg.acp.model} provider={activeAcpHarness} size={13} />
+                        ) : (
+                          <VendorIcon harness={activeAcpHarness} isShell={false} size={13} />
+                        )}
+                        <span className="composer-model-label truncate">{activeAcpDisplayLabel}</span>
+                      </>
+                    ) : !primaryModel && firstReadyZeroStateHarness ? (
+                      <>
+                        <VendorIcon harness={firstReadyZeroStateHarness.id} isShell={false} size={13} />
+                        <span className="composer-model-label truncate">{firstReadyZeroStateHarness.label}</span>
+                      </>
+                    ) : (
+                      <>
+                        {primaryModel ? (
+                          <ModelBrandIcon model={primaryModel.model} provider={primaryModel.provider} size={13} />
+                        ) : (
+                          <Cpu size={13} />
+                        )}
+                        <span className="composer-model-label truncate">{primaryModelShort}</span>
+                      </>
+                    )}
+                    {effectiveThinkingLevels.length === 0 ? <ChevronDown size={11} /> : null}
+                  </button>
+
+                  {effectiveThinkingLevels.length > 0 ? (() => {
+                    const normThinking = (effectiveCurrentThinking || "").toLowerCase();
+                    const isPersistent = normThinking === "persistent";
+                    const isElevated =
+                      normThinking === "high" ||
+                      normThinking === "xhigh" ||
+                      normThinking === "max" ||
+                      normThinking === "ultra";
+                    return (
+                      <button
+                        type="button"
+                        data-testid="assistant-effort-switcher"
+                        aria-haspopup="dialog"
+                        aria-expanded={effortMenuOpen}
+                        className={`composer-model-btn composer-effort-btn${effortMenuOpen ? " open" : ""}${isPersistent ? " is-persistent" : isElevated ? " is-elevated" : ""}`}
+                        title={
+                          effectiveCurrentThinking
+                            ? `思考等级：${formatEffortLabel(effectiveCurrentThinking)}（点击切换）`
+                            : "切换思考等级"
+                        }
+                        onClick={() => setDriverMenuMode((v) => (v === "thinking" ? null : "thinking"))}
+                      >
+                        <span className="composer-effort-label truncate">
+                          {effectiveCurrentThinking ? formatEffortLabel(effectiveCurrentThinking, true) : "思考"}
+                        </span>
+                        <ChevronDown size={10.5} />
+                      </button>
+                    );
+                  })() : null}
+                </div>
+
+                {effortMenuOpen && effectiveThinkingLevels.length > 0 ? (
+                  <div
+                    className="model-pop is-effort-slider asst-effort-popover"
+                    role="dialog"
+                    aria-label="切换思考等级"
+                    data-testid="assistant-effort-popover"
+                  >
+                    <EffortSliderControl
+                      levels={effectiveThinkingLevels}
+                      currentLevel={effectiveCurrentThinking || "medium"}
+                      disabled={switchingEngine}
+                      modelLabel={
+                        effectiveThinkingTarget.modelId ||
+                        (isAcpExecution ? activeAcpDisplayLabel : primaryModelShort)
+                      }
+                      onSelect={(lvl) => {
+                        void switchAcpEffort(lvl, { preserveExecutionMode: true });
+                      }}
+                      onOpenModels={() => setDriverMenuMode("model")}
+                    />
+                  </div>
+                ) : null}
 
                 {driverMenuOpen ? (
                   <div
                     className="asst-driver-popover is-unified"
                     role="dialog"
-                    aria-label="选择回复智能体与模型"
+                    aria-label="选择回复模型"
                     data-testid="assistant-driver-acp-section"
                   >
                     <AssistantUnifiedModelPopover
@@ -1442,15 +1598,15 @@ export function AssistantView({
                       onSelectHttpModel={(ref) => void switchToHttpModel(ref)}
                       onSelectLiveAgent={(a) => {
                         setAssistantDriverMode("agent", a.key);
-                        setDriverMenuOpen(false);
+                        setDriverMenuMode(null);
                       }}
                       onOpenSettings={() => {
-                        setDriverMenuOpen(false);
+                        setDriverMenuMode(null);
                         if (onOpenConfig) onOpenConfig();
                         else openSettingsFrame("assistant", "reply");
                       }}
                       onOpenProviderSettings={() => {
-                        setDriverMenuOpen(false);
+                        setDriverMenuMode(null);
                         if (onOpenConfig) onOpenConfig();
                         else openSettingsFrame("assistant", "models");
                       }}
@@ -1641,24 +1797,104 @@ function stepSemanticIcon(step: string): ReactElement {
   return <Wrench size={13} aria-hidden="true" />;
 }
 
-/** Borderless collapsible execution trace (zero boxed card chrome, deduplicated summary + quiet rail). */
-function AssistantExecChain({ steps }: { steps: readonly string[] }) {
+function extractLatestThinkingPreview(thinking: string): string {
+  const lines = thinking
+    .split(/\r?\n/)
+    .map((l) => l.trim())
+    .filter(Boolean);
+  const latest = lines.at(-1) || thinking.trim();
+  return latest.length > 72 ? `${latest.slice(0, 71)}…` : latest;
+}
+
+/** Collapsible borderless live thinking preview (ChatUI parity). */
+function AssistantThinkingTrace({
+  thinking,
+  streaming = false,
+}: {
+  thinking: string;
+  streaming?: boolean;
+}) {
   const [open, setOpen] = useState(false);
-  const grouped = useMemo(() => collapseConsecutiveExecSteps(steps), [steps]);
-  const preview = useMemo(() => summarizeExecStepsCompact(steps), [steps]);
-  if (!steps.length) return null;
+  const clean = thinking.trim();
+  const preview = useMemo(() => extractLatestThinkingPreview(clean), [clean]);
+  if (!clean) return null;
   return (
-    <div className={`asst-exec-chain is-chatui${open ? " is-open" : ""}`} data-testid="assistant-exec-chain">
+    <div
+      className={`asst-thinking-trace${streaming ? " is-streaming" : ""}${open ? " is-open" : ""}`}
+      data-testid="assistant-thinking-trace"
+    >
+      <button
+        type="button"
+        className="asst-thinking-head"
+        aria-expanded={open}
+        onClick={() => setOpen((v) => !v)}
+      >
+        <span className={`asst-thinking-lead-ic${streaming ? " is-streaming" : ""}`} aria-hidden="true">
+          <Brain size={13} />
+        </span>
+        <span className="asst-thinking-title">{streaming ? "正在思考" : "思考过程"}</span>
+        {preview ? <span className="asst-exec-dot-sep" aria-hidden="true">·</span> : null}
+        {preview ? <span className="asst-thinking-preview truncate">{preview}</span> : null}
+        <span className={`asst-exec-chev${open ? " is-open" : ""}`} aria-hidden="true">
+          <ChevronRight size={13} />
+        </span>
+      </button>
+      {open ? (
+        <div className="asst-thinking-body">{clean}</div>
+      ) : null}
+    </div>
+  );
+}
+
+/** Borderless collapsible execution trace supporting live running/done/error traceSteps + legacy steps. */
+function AssistantExecChain({
+  steps,
+  traceSteps,
+}: {
+  steps: readonly string[];
+  traceSteps?: readonly AssistantTraceStep[];
+}) {
+  const hasStructured = Boolean(traceSteps && traceSteps.length > 0);
+  const runningStep = useMemo(
+    () => traceSteps?.find((s) => s.status === "running") ?? null,
+    [traceSteps],
+  );
+  const [userToggled, setUserToggled] = useState<boolean | null>(null);
+  const open = userToggled !== null ? userToggled : Boolean(runningStep);
+
+  const normalizedLabels = useMemo(
+    () =>
+      hasStructured
+        ? traceSteps!.map((s) => formatCompactExecStep(s.title))
+        : steps,
+    [hasStructured, steps, traceSteps],
+  );
+  const grouped = useMemo(() => collapseConsecutiveExecSteps(normalizedLabels), [normalizedLabels]);
+  const preview = useMemo(() => {
+    if (runningStep) return formatCompactExecStep(runningStep.title);
+    return summarizeExecStepsCompact(normalizedLabels);
+  }, [normalizedLabels, runningStep]);
+
+  const totalCount = hasStructured ? traceSteps!.length : steps.length;
+  if (!totalCount) return null;
+
+  return (
+    <div
+      className={`asst-exec-chain is-chatui${runningStep ? " is-running" : ""}${open ? " is-open" : ""}`}
+      data-testid="assistant-exec-chain"
+    >
       <button
         type="button"
         className="asst-exec-head"
         aria-expanded={open}
-        onClick={() => setOpen((v) => !v)}
+        onClick={() => setUserToggled((prev) => !(prev !== null ? prev : Boolean(runningStep)))}
       >
-        <span className="asst-exec-lead-ic" aria-hidden="true">
-          <Wrench size={13} />
+        <span className={`asst-exec-lead-ic${runningStep ? " is-running" : ""}`} aria-hidden="true">
+          {runningStep ? <span className="asst-step-spinner" /> : <Wrench size={13} />}
         </span>
-        <span className="asst-exec-title">已调用 {steps.length} 个步骤</span>
+        <span className="asst-exec-title">
+          {runningStep ? `正在执行 (${totalCount})` : `已执行 ${totalCount} 个步骤`}
+        </span>
         {preview ? <span className="asst-exec-dot-sep" aria-hidden="true">·</span> : null}
         {preview ? <span className="asst-exec-preview truncate">{preview}</span> : null}
         <span className={`asst-exec-chev${open ? " is-open" : ""}`} aria-hidden="true">
@@ -1667,14 +1903,64 @@ function AssistantExecChain({ steps }: { steps: readonly string[] }) {
       </button>
       {open ? (
         <div className="asst-exec-steps">
-          {grouped.map((g, i) => (
-            <div key={`${i}:${g.label}`} className="asst-exec-step">
-              <span className="asst-exec-ic" aria-hidden="true">{stepSemanticIcon(g.label)}</span>
-              <span className="asst-exec-text">{g.label}</span>
-              {g.count > 1 ? <span className="asst-exec-count">×{g.count}</span> : null}
-            </div>
-          ))}
+          {hasStructured
+            ? traceSteps!.map((st) => {
+                const label = formatCompactExecStep(st.title);
+                return (
+                  <div
+                    key={st.id}
+                    className={`asst-exec-step is-${st.status}`}
+                    data-step-status={st.status}
+                  >
+                    <span className="asst-exec-ic" aria-hidden="true">
+                      {st.status === "running" ? (
+                        <span className="asst-step-spinner" />
+                      ) : st.status === "error" ? (
+                        <AlertTriangle size={12.5} />
+                      ) : (
+                        <CheckCircle2 size={12.5} />
+                      )}
+                    </span>
+                    <span className="asst-exec-text">{label}</span>
+                    {st.status === "running" ? (
+                      <span className="asst-exec-live-badge">进行中</span>
+                    ) : st.durationMs ? (
+                      <span className="asst-exec-count num">{st.durationMs}ms</span>
+                    ) : null}
+                  </div>
+                );
+              })
+            : grouped.map((g, i) => (
+                <div key={`${i}:${g.label}`} className="asst-exec-step is-done">
+                  <span className="asst-exec-ic" aria-hidden="true">{stepSemanticIcon(g.label)}</span>
+                  <span className="asst-exec-text">{g.label}</span>
+                  {g.count > 1 ? <span className="asst-exec-count">×{g.count}</span> : null}
+                </div>
+              ))}
         </div>
+      ) : null}
+    </div>
+  );
+}
+
+/** Live turn progress stack (thinking preview + running/completed execution steps) rendered inside AssistantBubble. */
+export function AssistantTurnProgressPreview({ item }: { item: AssistantItem }) {
+  const hasThinking = Boolean(item.thinking?.trim());
+  const hasSteps = Boolean((item.traceSteps?.length ?? 0) > 0 || (item.steps?.length ?? 0) > 0);
+  if (!hasThinking && !hasSteps) return null;
+  return (
+    <div className="asst-turn-progress-stack">
+      {hasThinking ? (
+        <AssistantThinkingTrace
+          thinking={item.thinking!}
+          streaming={Boolean(item.thinkingStreaming)}
+        />
+      ) : null}
+      {hasSteps ? (
+        <AssistantExecChain
+          steps={item.steps ?? []}
+          traceSteps={item.traceSteps}
+        />
       ) : null}
     </div>
   );
@@ -1814,10 +2100,14 @@ const AssistantBubble = memo(function AssistantBubble({
   }
 
   const isUser = item.role === "user";
-  const hasVisibleBody = Boolean(item.text?.trim()) || isUser || !item.steps?.length;
+  const hasProgress = Boolean(
+    !isUser &&
+      (item.thinking?.trim() || (item.traceSteps?.length ?? 0) > 0 || (item.steps?.length ?? 0) > 0),
+  );
+  const hasVisibleBody = Boolean(item.text?.trim()) || isUser || Boolean(item.error) || !hasProgress;
   return (
     <div className={`bubble-row ${isUser ? "user" : "assistant"}`}>
-      {!isUser && item.steps?.length ? <AssistantExecChain steps={item.steps} /> : null}
+      {!isUser ? <AssistantTurnProgressPreview item={item} /> : null}
       {hasVisibleBody ? (
         <div className={`bubble ${isUser ? "user" : "assistant"}${item.error ? " error" : ""}`}>
           {isUser ? <div style={{ whiteSpace: "pre-wrap" }}>{item.text}</div> : <RichMarkdown text={item.text || "…"} onOpenFile={handleOpenFile} />}

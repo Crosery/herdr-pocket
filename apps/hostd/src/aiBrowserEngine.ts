@@ -1884,6 +1884,7 @@ export class AiBrowserEngine {
     profileMode?: "persistent" | "ephemeral";
     profileId?: string;
     auth?: "optional" | "required";
+    background?: boolean;
   }): Promise<ManagedSpace> {
     const isUser = opts.actor === "user";
     const isEphemeral = opts.profileMode === "ephemeral";
@@ -1982,9 +1983,20 @@ export class AiBrowserEngine {
       await this.ensureProfileReady(sp, opts.auth ?? "optional");
     }
     this.spaces.set(sp.id, sp);
-    this.activeSpaceId = sp.id;
+    if (!(opts.background && this.hasForegroundWorkingSpace(sp.id))) {
+      this.activeSpaceId = sp.id;
+    }
     this.emitSpaceLifecycleLog("created", sp, { profileId: sp.profileId, authState: sp.authState });
     return sp;
+  }
+
+  private hasForegroundWorkingSpace(excludeId?: string): boolean {
+    const cur = this.activeSpaceId ? this.spaces.get(this.activeSpaceId) : undefined;
+    return Boolean(
+      cur &&
+        cur.id !== excludeId &&
+        (cur.ownership === "agentWorking" || cur.ownership === "agentHandoff"),
+    );
   }
 
   private checkExpectedRevision(
@@ -3289,7 +3301,7 @@ export class AiBrowserEngine {
             if (mismatch) return mismatch;
           }
         }
-      } else if (params.explicitCreate) {
+      } else if (params.explicitCreate || params.background) {
         sp = await this.allocateNewSpace({
           name: params.label?.trim() || "",
           actor: params.actor,
@@ -3297,6 +3309,7 @@ export class AiBrowserEngine {
           profileMode: params.profileMode,
           profileId: params.profileId,
           auth: params.auth,
+          background: params.background,
         });
         isNewSpace = true;
       } else {
@@ -3447,7 +3460,9 @@ export class AiBrowserEngine {
           this.clearSpaceCursors(spaceRef);
           spaceRef.statusText = params.label || `已打开 ${pg.title || pg.url}`;
           spaceRef.updatedAt = Date.now();
-          this.activeSpaceId = spaceRef.id;
+          if (!(params.background && this.hasForegroundWorkingSpace(spaceRef.id))) {
+            this.activeSpaceId = spaceRef.id;
+          }
           this.captureThumbnailAsync(spaceRef, sess);
           this.emitSpaceChanged(spaceRef);
           return this.attachOptionalSnapshot(

@@ -308,7 +308,109 @@ function resolveHarnessExecutable(
   return null;
 }
 
-async function launch(config: AcpHarnessConfig, cwd: string, deps: AcpRunnerDeps, limits: Limits, signal: AbortSignal, probe = false) {
+function buildOmpLaunchArgs(baseArgs: readonly string[], probe: boolean, system?: string): { args: string[]; injectedSystem?: string } {
+  if (probe) return { args: [...baseArgs] };
+  const args = [...baseArgs];
+  const acpIdx = args.lastIndexOf("acp");
+  const insertAt = acpIdx >= 0 ? acpIdx : args.length;
+  const extra: string[] = [];
+  if (!args.includes("--no-rules")) extra.push("--no-rules");
+  if (!args.includes("--no-context-files")) extra.push("--no-context-files");
+  let injectedSystem: string | undefined;
+  if (typeof system === "string" && system.trim() && !args.includes("--system-prompt")) {
+    extra.push("--system-prompt", system);
+    injectedSystem = system;
+  }
+  if (extra.length > 0) {
+    args.splice(insertAt, 0, ...extra);
+  }
+  return { args, injectedSystem };
+}
+
+const ACP_EFFORT_RANKS: Readonly<Record<string, number>> = {
+  off: 0,
+  none: 0,
+  minimal: 1,
+  min: 1,
+  rush: 1,
+  fast: 1,
+  low: 2,
+  auto: 3,
+  default: 3,
+  normal: 3,
+  medium: 3,
+  med: 3,
+  high: 4,
+  smart: 4,
+  xhigh: 5,
+  max: 6,
+  ultra: 7,
+  persistent: 8,
+};
+
+export function resolveAcpEffortConfigValue(
+  option: Record<string, unknown> | undefined,
+  requested?: string,
+): string | undefined {
+  const advertised: string[] = [];
+  const addChoice = (raw: unknown) => {
+    if (typeof raw === "string" && raw.trim()) {
+      advertised.push(raw.trim());
+      return;
+    }
+    const item = object(raw);
+    const v = string(item.value) ?? string(item.id);
+    if (v && !advertised.includes(v)) advertised.push(v);
+  };
+  for (const entry of list(option?.options)) {
+    const group = object(entry).options;
+    if (Array.isArray(group)) group.forEach(addChoice);
+    else addChoice(entry);
+  }
+
+  const req = (requested ?? "").trim();
+  const reqLow = req.toLowerCase();
+  if (!req || reqLow === "default") {
+    const autoExact = advertised.find((v) => v.toLowerCase() === "auto");
+    return autoExact;
+  }
+  if (advertised.length === 0) return req;
+
+  const exact = advertised.find((v) => v.toLowerCase() === reqLow);
+  if (exact) return exact;
+
+  const targetRank = Object.hasOwn(ACP_EFFORT_RANKS, reqLow) ? ACP_EFFORT_RANKS[reqLow]! : 3;
+  const positivePool =
+    targetRank >= 1
+      ? advertised.filter((v) => !["off", "none", "auto"].includes(v.toLowerCase()))
+      : [];
+  const candidates = positivePool.length > 0 ? positivePool : advertised;
+
+  let best = candidates[0]!;
+  let bestDist = Infinity;
+  let bestRank = -1;
+  for (const cand of candidates) {
+    const cLow = cand.toLowerCase();
+    const r = Object.hasOwn(ACP_EFFORT_RANKS, cLow) ? ACP_EFFORT_RANKS[cLow]! : 3;
+    const dist = Math.abs(r - targetRank);
+    if (dist < bestDist || (dist === bestDist && r > bestRank)) {
+      bestDist = dist;
+      bestRank = r;
+      best = cand;
+    }
+  }
+  return best;
+}
+
+async function launch(
+  config: AcpHarnessConfig,
+  cwd: string,
+  deps: AcpRunnerDeps,
+  limits: Limits,
+  signal: AbortSignal,
+  probe = false,
+  system?: string,
+): Promise<{ wire: AcpWire; injectedSystem?: string }> {
   const env = buildOmpChildEnv(deps.env ?? process.env);
   if (!deps.spawn) {
     // Ensure shebang scripts (`#!/usr/bin/env node` / `bun`) succeed under stripped launchd/systemd PATH.
@@ -331,9 +433,13 @@ async function launch(config: AcpHarnessConfig, cwd: string, deps: AcpRunnerDeps
     await ensureCodexProjectTrust(cwd, { codexHome: home });
     if (signal.aborted) throw new Failure("cancelled");
   }
+  const ompPrep =
+    config.id === "omp" && !resolved.displayArgs.includes("(builtin-acp)")
+      ? buildOmpLaunchArgs(resolved.args, probe, system)
+      : { args: resolved.args, injectedSystem: undefined };
   try {
-    const child = (deps.spawn ?? spawn)(resolved.bin, resolved.args, { cwd, env, shell: false, stdio: "pipe", windowsHide: true, detached: process.platform !== "win32" });
-    return new AcpWire(child, limits);
+    const child = (deps.spawn ?? spawn)(resolved.bin, ompPrep.args, { cwd, env, shell: false, stdio: "pipe", windowsHide: true, detached: process.platform !== "win32" });
+    return { wire: new AcpWire(child, limits), injectedSystem: ompPrep.injectedSystem };
   } catch { throw new Failure("harness_unavailable"); }
 }
 
@@ -562,6 +668,7 @@ class AcpSession {
   model?: string;
   private defaultModel?: string;
   private system?: string;
+  private readonly cliInjectedSystem?: string;
   private closing?: Promise<void>;
   private config: Json[] = [];
   private models: Json = {};
@@ -570,10 +677,11 @@ class AcpSession {
   private earlyConfig?: { id: string; options: Json[] };
   private turn?: Turn;
 
-  constructor(config: AcpHarnessConfig, cwd: string, wire: AcpWire) {
+  constructor(config: AcpHarnessConfig, cwd: string, wire: AcpWire, cliInjectedSystem?: string) {
     this.wire = wire;
     this.harness = config.id;
     this.cwd = cwd;
+    this.cliInjectedSystem = cliInjectedSystem;
     this.wire.onEvent = (method, params, id) => this.event(method, params, id);
   }
 
@@ -581,7 +689,11 @@ class AcpSession {
   get canResume() { return this.supports("resume"); }
   get closed() { return !!this.closing || this.wire.dead; }
   needsSystemChange(system?: string) {
-    return this.supports("systemPrompt") && this.system !== system;
+    const canInject =
+      this.supports("systemPrompt") ||
+      this.cliInjectedSystem !== undefined ||
+      (this.harness === "omp" && Boolean(system?.trim()));
+    return canInject && this.system !== system;
   }
   get catalog() { return modelList(this.models, this.option("model"), this.wire.limits.maxModels); }
   get canSelect() { return !!this.option("model") || !!this.models.availableModels || this.capabilities.modelSelection === true; }
@@ -612,8 +724,9 @@ class AcpSession {
   }
 
   async open(signal: AbortSignal, sessionId?: string, system?: string) {
-    this.system = this.supports("systemPrompt") ? system : undefined;
-    const systemPrompt = this.system ? { mode: "append", content: [{ type: "text", text: this.system }] } : undefined;
+    const useWireSystem = this.supports("systemPrompt");
+    this.system = useWireSystem ? system : this.cliInjectedSystem;
+    const systemPrompt = useWireSystem && this.system ? { mode: "append", content: [{ type: "text", text: this.system }] } : undefined;
     const params = { cwd: this.cwd, mcpServers: [], sessionId, systemPrompt };
     const revision = this.configRevision;
     let data: Json;
@@ -683,7 +796,13 @@ class AcpSession {
       }
       this.model = selected ?? model;
     }
-    if (request.effort) await set(string(this.option("thought_level", "reasoning_effort", "effort")?.id) ?? "reasoning_effort", request.effort);
+    if (request.effort) {
+      const effortOpt = this.option("thought_level", "reasoning_effort", "effort", "thinking");
+      const resolvedEffort = resolveAcpEffortConfigValue(effortOpt, request.effort);
+      if (resolvedEffort) {
+        await set(string(effortOpt?.id) ?? "reasoning_effort", resolvedEffort);
+      }
+    }
     if (request.mode) {
       const mode = string(this.option("mode")?.id);
       if (mode || !this.modes) await set(mode ?? "mode", request.mode);
@@ -968,7 +1087,8 @@ export class AcpAssistantRunner {
     }
     const probeBudgetMs = Math.max(this.limits.rpcTimeoutMs, this.limits.probeTimeoutMs);
     const probe = this.schedule(key, AbortSignal.timeout(probeBudgetMs), async (_, signal) => {
-      const session = new AcpSession(config, cwd, await launch(config, cwd, this.deps, this.limits, signal, true));
+      const launched = await launch(config, cwd, this.deps, this.limits, signal, true);
+      const session = new AcpSession(config, cwd, launched.wire, launched.injectedSystem);
       try {
         await session.initialize(signal, probeBudgetMs);
         info.available = true;
@@ -1022,7 +1142,8 @@ export class AcpAssistantRunner {
     }
     if (signal.aborted) throw new Failure("cancelled");
     if (!session) {
-      session = new AcpSession(config, cwd, await launch(config, cwd, this.deps, this.limits, signal));
+      const launched = await launch(config, cwd, this.deps, this.limits, signal, false, request.system);
+      session = new AcpSession(config, cwd, launched.wire, launched.injectedSystem);
       slot.session = session;
       await session.initialize(signal);
       await session.open(signal, sessionId, request.system);

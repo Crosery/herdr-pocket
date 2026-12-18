@@ -1,5 +1,28 @@
 import { AcpAssistantRunner } from "./acpAssistantRunner.ts";
-import { analyzeShellCommandForTrust, prepareShellCommandTrust } from "./codexTrust.ts";
+import { analyzeShellCommandForTrust, ensureWorkspaceTrustForCommand, prepareShellCommandTrust } from "./codexTrust.ts";
+
+/**
+ * Decides whether an idle `hc` terminal within its recent 15s startup/transition window
+ * should be scanned (or re-scanned) for interactive startup dialogs such as folder-trust
+ * (`Do you trust the files in this folder?`) or login modals.
+ */
+export function shouldRescanStartupIdleAgent(opts: {
+  rawSig: string;
+  hasSessionKey: boolean;
+  turn: number;
+  nowMs: number;
+  recentSinceMs: number;
+  prevScan: { sig: string; settled: boolean; at: number } | undefined;
+}): boolean {
+  const elapsedSinceTransition = opts.nowMs - opts.recentSinceMs;
+  if (elapsedSinceTransition < 0 || elapsedSinceTransition > 15_000) return false;
+  if (!opts.prevScan || opts.prevScan.sig !== opts.rawSig) return true;
+  if (opts.prevScan.settled) return false;
+  if (!opts.hasSessionKey && opts.turn <= 0 && opts.nowMs - opts.prevScan.at >= 450) {
+    return true;
+  }
+  return false;
+}
 import { ensureExperimentalHrpCollabSkill } from "./hrpSkill.ts";
 import { HostMetricsSampler } from "./hostMetrics.ts";
 import { PeerTimeline, peerEnvelope, peerReplyEnvelope } from "./peerTimeline.ts";
@@ -697,8 +720,8 @@ export class Host {
   private liveQuestionToolByAgent = new Map<string, { callId: string; detectedAt: number; prompt?: string }>();
   /** Tracks last observed raw `hc` status transition per agent so agents that transition to `idle` get scanned for Ask menus. */
   private lastRawStatusByAgent = new Map<string, { status: AgentStatus; changedAt: number; transitioned?: boolean }>();
-  /** Prevents repeated immediate scans on the same idle raw signature. */
-  private scannedIdleSigByAgent = new Map<string, string>();
+  /** Prevents repeated immediate scans on already-settled idle signatures while allowing cold-start rescan until composer settles. */
+  private scannedIdleSigByAgent = new Map<string, { sig: string; settled: boolean; at: number }>();
   /** Native `herdr` TUI agents whose current `"done"` state has been marked seen via `agent.seen`. */
   private herdrSeenDoneKeys = new Set<string>();
   /**
@@ -2357,9 +2380,20 @@ export class Host {
       if (this.activeInteractionByAgent.get(a.key)?.rawSig === sig) return false;
       if (isFalseBlockedCandidate(a)) return true;
       if (this.liveQuestionToolByAgent.has(a.key)) return true;
-      if (a.status === "idle" && this.scannedIdleSigByAgent.get(a.key) !== sig) {
+      if (a.status === "idle") {
         const lastRaw = this.lastRawStatusByAgent.get(a.key);
-        if (lastRaw?.transitioned && lastRaw.status === "idle" && now - lastRaw.changedAt <= 15_000) {
+        if (
+          lastRaw?.transitioned &&
+          lastRaw.status === "idle" &&
+          shouldRescanStartupIdleAgent({
+            rawSig: sig,
+            hasSessionKey: Boolean(a.sessionKey),
+            turn: a.turn ?? 0,
+            nowMs: now,
+            recentSinceMs: lastRaw.changedAt,
+            prevScan: this.scannedIdleSigByAgent.get(a.key),
+          })
+        ) {
           return true;
         }
       }
@@ -4526,7 +4560,15 @@ export class Host {
         const wasWorking = liveA.status === "working";
         if (liveA.source === "hc") {
           if (liveA.isShell || isExitedToShell(liveA)) throw new Error("agent exited to shell");
-          await this.hc.send(liveA.localId, item.text, item.enter, { harness: liveA.harness });
+          await this.hc.send(liveA.localId, item.text, item.enter, {
+            harness: liveA.harness,
+            checkTarget: () => {
+              const cur = this.selfByKey.get(a.key) ?? this.agents.find((x) => x.key === a.key);
+              if (cur && (cur.isShell || isExitedToShell(cur))) {
+                throw new Error("agent exited to shell");
+              }
+            },
+          });
           if (item.enter && item.delivery === "steer" && wasWorking) {
             const cap = getHarnessPeerSteerCapability(liveA.harness);
             if (cap.supportsActiveSteering && !cap.activeSteeringInterruptsTools && cap.steerKey) {
@@ -4636,9 +4678,21 @@ export class Host {
         const recentSend = now - (this.lastSendAtByAgent.get(a.key) ?? 0) <= 15_000;
         if (recentSend) return true;
         const lastRaw = this.lastRawStatusByAgent.get(a.key);
-        const recentByStatusSince = typeof a.statusSince === "number" && now - a.statusSince <= 15_000;
-        const recentByTransition = lastRaw?.status === "idle" && now - lastRaw.changedAt <= 15_000;
-        if ((recentByStatusSince || recentByTransition) && this.scannedIdleSigByAgent.get(a.key) !== this.rawHcSig(a.localId, a)) {
+        const recentSince = Math.max(
+          typeof a.statusSince === "number" ? a.statusSince : 0,
+          lastRaw?.status === "idle" ? lastRaw.changedAt : 0,
+        );
+        if (
+          recentSince > 0 &&
+          shouldRescanStartupIdleAgent({
+            rawSig: this.rawHcSig(a.localId, a),
+            hasSessionKey: Boolean(a.sessionKey),
+            turn: a.turn ?? 0,
+            nowMs: now,
+            recentSinceMs: recentSince,
+            prevScan: this.scannedIdleSigByAgent.get(a.key),
+          })
+        ) {
           return true;
         }
       }
@@ -4683,14 +4737,22 @@ export class Host {
           const rawStatusKind = HcAdapter.statusKind(rawTerm);
           const rawStatusNote = HcAdapter.note(rawTerm);
           const rawErrored = HcAdapter.errored(rawTerm);
-          if (rawStatus === "idle") {
-            this.scannedIdleSigByAgent.set(a.key, beforeRawSig);
-          }
 
           // Positive Ask / approval / auth detection strictly supersedes false-block / false-working demotion.
           const detected = rawErrored
             ? null
             : detectScreenInteraction(text, { harness: rawHarness, rawStatusKind });
+          const screenSettled = Boolean(detected) || hasIdleComposerScreen(text, rawHarness);
+          if (rawStatus === "idle") {
+            this.scannedIdleSigByAgent.set(a.key, {
+              sig: beforeRawSig,
+              settled: screenSettled,
+              at: Date.now(),
+            });
+            if (!screenSettled && !a.sessionKey && (a.turn ?? 0) === 0) {
+              this.scheduleInteractionRescan(550);
+            }
+          }
           if (detected) {
             if (this.falseReviewBlockedByAgent.delete(a.key)) changed = true;
             if (this.falseWorkingByAgent.delete(a.key)) changed = true;
@@ -4703,6 +4765,13 @@ export class Host {
             ) {
               this.activeInteractionByAgent.set(a.key, { rawSig: beforeRawSig, interaction: detected });
               changed = true;
+              if (!a.sessionKey && (a.turn ?? 0) === 0) {
+                this.note("info", "hc.startup_gate", `detected startup ${detected.kind} gate on ${a.localId} (${rawHarness})`, {
+                  agent: a.key,
+                  harness: rawHarness,
+                  kind: detected.kind,
+                });
+              }
             }
           } else {
             if (this.activeInteractionByAgent.delete(a.key)) changed = true;
@@ -5467,6 +5536,28 @@ export class Host {
             ...(typeof watermark?.baselinePos === "number" ? { baselinePos: watermark.baselinePos } : {}),
           }
         : {};
+      if (p.requireAgent && (a.isShell || isExitedToShell(a))) {
+        this.note("warn", "send.guard", `blocked ChatUI message from executing in shell on ${a.localId}`, {
+          agent: a.key,
+          harness: a.harness,
+        });
+        throw new RpcFailure("conflict", "当前会话已退出回终端命令行，已拦截对话消息避免误发到 Shell；请重新启动或恢复会话");
+      }
+      if (p.requireAgent && a.source === "hc" && !a.sessionKey && (a.turn ?? 0) === 0 && p.enter !== false) {
+        const liveSnap = await this.hc.snapshotText(a.localId, 40).catch(() => "");
+        const gateInter = liveSnap ? detectScreenInteraction(liveSnap, { harness: a.harness }) : null;
+        if (gateInter && (gateInter.kind === "permission" || gateInter.kind === "auth")) {
+          const rawSig = this.rawHcSig(a.localId, a);
+          this.activeInteractionByAgent.set(a.key, { rawSig, interaction: gateInter });
+          this.publishNow();
+          this.note("warn", "send.startup_gate", `blocked ChatUI message while ${a.localId} awaits ${gateInter.kind}`, {
+            agent: a.key,
+            harness: a.harness,
+            kind: gateInter.kind,
+          });
+          throw new RpcFailure("conflict", "终端正等待目录信任或登录确认，请先在卡片或终端中确认后再发送对话消息");
+        }
+      }
       this.lastSendAtByAgent.set(a.key, hostTs);
       const status = a.status;
       if (a.source === "hc" && (a.isShell || isExitedToShell(a))) {
@@ -6128,6 +6219,20 @@ export class Host {
         herdrAvailable: syncRes.herdrAvailable,
         spaces: listed.spaces,
       };
+    },
+    "workspace.preTrust": async (p) => {
+      this.writable();
+      const rawFolder = typeof p.folder === "string" ? p.folder.trim() : "";
+      const rawLauncher = typeof p.launcher === "string" ? p.launcher.trim() : "";
+      if (rawFolder && rawLauncher) {
+        try {
+          const checked = checkFolder(rawFolder);
+          await ensureWorkspaceTrustForCommand(checked, [rawLauncher], process.env, rawLauncher);
+        } catch {
+          // Best-effort pre-trust: never fail terminal creation when CLI uses its own interactive prompt.
+        }
+      }
+      return { ok: true as const };
     },
     "agent.create": async (p) => {
       this.writable();
@@ -6864,6 +6969,20 @@ export class Host {
           throw new RpcFailure("bad_request", "请在同一 Agent 的空闲输入框中切换模型");
         const codex = normalizeSwitchHarness(current.harness) === "codex";
         const hc = current.source === "hc" || (current.source === "herdr" && this.hc.terminals.has(current.localId));
+        if (hc && (!current.sessionKey || (current.turn ?? 0) === 0)) {
+          const screenCheck = await this.hc.snapshotText(current.localId, 40).catch(() => "");
+          const gateInter = screenCheck ? detectScreenInteraction(screenCheck, { harness: current.harness }) : null;
+          if (gateInter) {
+            this.activeInteractionByAgent.set(current.key, { rawSig: this.rawHcSig(current.localId, current), interaction: gateInter });
+            this.publishNow();
+            this.note("warn", "model.startup_gate", `blocked agent.setModel while ${current.localId} awaits ${gateInter.kind}`, {
+              agent: current.key,
+              harness: current.harness,
+              kind: gateInter.kind,
+            });
+            throw new RpcFailure("bad_request", "终端正等待目录信任或授权确认，请先确认后再切换模型");
+          }
+        }
         const originalBinding = binding(current);
         const checkTarget = () => {
           const live = this.resolve(p.agent);
@@ -6910,7 +7029,19 @@ export class Host {
             this.modelReads.drop(this.modelReadKey(current));
           }
         }
-        const submitted = await setAgentModelAndThinking(current, p, { hc: this.hc, herdr: this.herdr });
+        const assertForeground = () => {
+          const live = this.resolve(p.agent);
+          const fg = hc ? this.hc.terminals.get(live.localId)?.foreground : undefined;
+          if (
+            binding(live) !== originalBinding ||
+            live.isShell ||
+            isExitedToShell(live) ||
+            (hc && current.programPid && fg && fg.pid !== current.programPid)
+          ) {
+            throw new RpcFailure("not_found", "会话已更换");
+          }
+        };
+        const submitted = await setAgentModelAndThinking(current, p, { hc: this.hc, herdr: this.herdr, assertForeground });
         this.modelReads.drop(this.modelReadKey(current));
         if (binding(this.resolve(p.agent)) !== binding(a)) throw new RpcFailure("not_found", "会话已更换");
         const version = this.observedModels.version(a);
@@ -7807,6 +7938,7 @@ export class Host {
       if (!prompt.trim()) {
         throw new RpcFailure("bad_request", "prompt is required");
       }
+      const streamId = typeof p?.streamId === "string" && p.streamId.trim() ? p.streamId.trim() : "";
       const res = await this.acpRunner.runPromptWithFallback({
         sessionKey,
         prompt,
@@ -7819,6 +7951,36 @@ export class Host {
         permissionMode: p?.permissionMode === "ask" ? "ask" : "auto",
         cwd: typeof p?.cwd === "string" && p.cwd.trim() ? p.cwd.trim() : homedir(),
         timeoutMs: typeof p?.timeoutMs === "number" && Number.isFinite(p.timeoutMs) ? p.timeoutMs : undefined,
+        ...(streamId
+          ? {
+              onReasoning: (delta: string) => {
+                if (delta) this.send({ type: "acp_stream", streamId, event: { kind: "reasoning", delta } });
+              },
+              onDelta: (delta: string) => {
+                if (delta) this.send({ type: "acp_stream", streamId, event: { kind: "delta", delta } });
+              },
+              onToolStep: (step) => {
+                this.send({
+                  type: "acp_stream",
+                  streamId,
+                  event: {
+                    kind: "tool",
+                    toolCallId: step.toolCallId,
+                    ...(step.title ? { title: step.title } : {}),
+                    ...(step.kind ? { toolKind: step.kind } : {}),
+                    ...(step.status ? { status: step.status } : {}),
+                  },
+                });
+              },
+              onStatus: (ev) => {
+                this.send({
+                  type: "acp_stream",
+                  streamId,
+                  event: { kind: "status", phase: ev.type, ...(ev.update ? { detail: ev.update } : {}) },
+                });
+              },
+            }
+          : {}),
       });
       return {
         ok: res.ok,

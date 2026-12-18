@@ -10,11 +10,13 @@ import {
   X,
 } from "lucide-react";
 import {
-  ACP_EFFORT_STOPS,
   COMMON_ACP_HARNESS_CATALOG,
+  clampThinkingLevel,
   formatAcpHarnessLabel,
+  formatUserModelDisplayName,
   getCommonAcpHarnessEntry,
   mergeAcpHarnessModelChoices,
+  resolveThinkingLevelsForModel,
   type AcpHarnessInfoView,
   type AcpModelOptionView,
   type Agent,
@@ -25,6 +27,7 @@ import {
 import { fetchAcpModels } from "../lib/assistant";
 import { VendorIcon } from "./MascotAndVendor";
 import { ModelBrandIcon } from "./ModelBrandIcon";
+import { EffortSliderControl } from "./ModelSwitchDropdown";
 import { mergeAcpHarnessCatalog, type MergedAcpHarnessOption } from "./AcpHarnessGridPicker";
 
 type PaneKey = `acp:${string}` | "api-models" | "live-sessions";
@@ -170,7 +173,7 @@ export function AssistantUnifiedModelPopover({
           harness: h,
           modelId: "",
           modelLabel: `${h.label} · 默认模型`,
-          detail: h.available ? "已就绪 · 免密钥" : h.probed ? "未安装" : h.tagline,
+          detail: h.available ? "本机已就绪" : h.probed ? "未安装" : h.tagline,
         });
       }
       for (const m of models) {
@@ -206,6 +209,31 @@ export function AssistantUnifiedModelPopover({
     const id = activePaneHarnessId || currentAcpHarness;
     return getCommonAcpHarnessEntry(id)?.supportsEffort !== false;
   }, [activePaneHarnessId, currentAcpHarness, pane]);
+
+  const effortLevels = useMemo(() => {
+    if (!supportsEffort) return [];
+    const harnessId = activePaneHarnessId || currentAcpHarness;
+    const candidateModel =
+      (harnessId === currentAcpHarness && currentAcpModel) ||
+      activeModelChoices[0]?.id ||
+      undefined;
+    const catalogModels = activeModelChoices.map((m) => ({
+      id: m.id,
+      label: m.label,
+      source: "catalog" as const,
+      ...(m.thinkingLevels ? { thinkingLevels: [...m.thinkingLevels] } : {}),
+    }));
+    const resolved = resolveThinkingLevelsForModel(
+      { harness: harnessId, modelId: candidateModel, models: catalogModels },
+      candidateModel,
+    );
+    return resolved.length > 0 ? resolved : ["low", "medium", "high", "xhigh"];
+  }, [activeModelChoices, activePaneHarnessId, currentAcpHarness, currentAcpModel, supportsEffort]);
+
+  const effectiveEffortValue = useMemo(
+    () => clampThinkingLevel(effortLevels, currentEffort || "medium") || currentEffort || "medium",
+    [currentEffort, effortLevels],
+  );
 
   return (
     <div
@@ -270,7 +298,7 @@ export function AssistantUnifiedModelPopover({
                   data-testid={`assistant-driver-acp-${h.id}`}
                   data-ready={h.available ? "1" : "0"}
                   aria-pressed={selectedPane}
-                  title={`${h.label}${h.available ? "（已就绪 · 免填密钥）" : h.probed ? "（未安装）" : ""}`}
+                  title={`${h.label}${h.available ? "（本机已就绪）" : h.probed ? "（未安装）" : ""}`}
                   className={`v3-ump-rail-btn${selectedPane ? " is-selected" : ""}${activeInUse ? " is-in-use" : ""}${dimmed ? " is-dimmed" : ""}`}
                   onClick={() => setPane(`acp:${h.id}`)}
                 >
@@ -326,7 +354,7 @@ export function AssistantUnifiedModelPopover({
               {searchResults.acpHits.length > 0 ? (
                 <>
                   <div className="v3-ump-pane-hd" data-testid="assistant-driver-acp-section">
-                    <span>电脑智能体 · 免填密钥</span>
+                    <span>本机已登录模型</span>
                   </div>
                   {searchResults.acpHits.map((hit) => {
                     const checked =
@@ -379,7 +407,7 @@ export function AssistantUnifiedModelPopover({
                       >
                         <ModelBrandIcon model={m.model} provider={m.provider} size={14} />
                         <span className="v3-ump-row-main">
-                          <span className="v3-ump-row-title truncate mono">{m.model}</span>
+                          <span className="v3-ump-row-title truncate">{formatUserModelDisplayName(m.model)}</span>
                           <span className="v3-ump-row-detail truncate">{m.provider}</span>
                         </span>
                         <span className="v3-ump-row-check">
@@ -439,12 +467,12 @@ export function AssistantUnifiedModelPopover({
                   {activePaneHarness.available
                     ? activePaneHarness.version
                       ? `已就绪 · ${activePaneHarness.version}`
-                      : "已就绪 · 免填密钥"
+                      : "本机已就绪"
                     : activePaneHarness.probed
                       ? "这台电脑未安装"
                       : scanningHarnesses
                         ? "正在检测…"
-                        : "免填密钥"}
+                        : "本机模型"}
                 </span>
               </div>
 
@@ -514,8 +542,9 @@ export function AssistantUnifiedModelPopover({
                         className={`v3-ump-row${checked ? " is-current" : ""}`}
                         onClick={() => onSelectAcp(activePaneHarness.id, m.id)}
                       >
+                        <ModelBrandIcon model={m.id} provider={activePaneHarness.id} size={14} />
                         <span className="v3-ump-row-main">
-                          <span className="v3-ump-row-title truncate">{m.label}</span>
+                          <span className="v3-ump-row-title truncate">{formatUserModelDisplayName(m.label || m.id)}</span>
                           {m.detail ? <span className="v3-ump-row-detail truncate">{m.detail}</span> : null}
                         </span>
                         <span className="v3-ump-row-check">
@@ -548,7 +577,7 @@ export function AssistantUnifiedModelPopover({
                     >
                       <ModelBrandIcon model={m.model} provider={m.provider} size={14} />
                       <span className="v3-ump-row-main">
-                        <span className="v3-ump-row-title truncate mono">{m.model}</span>
+                        <span className="v3-ump-row-title truncate">{formatUserModelDisplayName(m.model)}</span>
                         <span className="v3-ump-row-detail truncate">
                           {prov?.label || m.provider}
                           {idx === 0 ? " · 首选" : ` · 备用 #${idx + 1}`}
@@ -610,29 +639,16 @@ export function AssistantUnifiedModelPopover({
       </div>
 
       {/* Bottom 40px Stepped Effort Slider / Pill Bar + Settings Action */}
-      <div className="v3-ump-foot">
-        {supportsEffort && onSelectEffort ? (
-          <div className="v3-ump-effort-wrap" role="radiogroup" aria-label="思考深度">
-            <span className="v3-ump-effort-lbl">思考深度</span>
-            <div className="v3-ump-effort-track">
-              {ACP_EFFORT_STOPS.map((stop) => {
-                const active = currentEffort === stop.value;
-                return (
-                  <button
-                    key={stop.value || "default"}
-                    type="button"
-                    role="radio"
-                    aria-checked={active}
-                    title={stop.description}
-                    data-testid={`ump-effort-${stop.value || "default"}`}
-                    className={`v3-ump-effort-stop${active ? " is-active" : ""}`}
-                    onClick={() => onSelectEffort(stop.value || undefined)}
-                  >
-                    {stop.label}
-                  </button>
-                );
-              })}
-            </div>
+      <div className={`v3-ump-foot${supportsEffort && onSelectEffort ? " has-effort-slider" : ""}`}>
+        {supportsEffort && onSelectEffort && effortLevels.length > 0 ? (
+          <div className="v3-ump-effort-slider-wrap">
+            <EffortSliderControl
+              compact
+              levels={effortLevels}
+              currentLevel={effectiveEffortValue}
+              stopTestIdPrefix="ump-effort"
+              onSelect={(lvl) => onSelectEffort(lvl || undefined)}
+            />
           </div>
         ) : (
           <span className="v3-ump-foot-hint">

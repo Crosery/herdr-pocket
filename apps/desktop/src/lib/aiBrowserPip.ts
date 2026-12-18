@@ -614,3 +614,70 @@ export function subscribeNativeBrowserSurface(listener: () => void): () => void 
     nativeSurfaceListeners.delete(listener);
   };
 }
+
+/**
+ * Sticky active-session latch for the top-right floating PiP when multiple AI Browser
+ * or OpenCU sessions update concurrently (`updatedAt` churn).
+ *
+ * Precedence:
+ * 1. Explicit user click (`userSelectedId`) if still present in `items`.
+ * 2. Urgent `agentHandoff` promotion: if the previous active session is NOT in `agentHandoff`
+ *    and another session enters `agentHandoff`, immediately surface the handoff session.
+ * 3. Previous active session (`prevActiveId`) if still present in `items` (prevents `#1`/`#2`
+ *    flip-flopping when two concurrent `agentWorking` spaces emit frames interleaved).
+ * 4. Fallback to `items[0]`.
+ */
+export function resolveStickyFloatingPipItem<T extends { id: string }>(
+  items: readonly T[],
+  prevActiveId: string | null,
+  userSelectedId: string | null,
+  getOwnership: (item: T) => unknown,
+): T | null {
+  if (items.length === 0) return null;
+  if (userSelectedId) {
+    const picked = items.find((it) => it.id === userSelectedId);
+    if (picked) return picked;
+  }
+  const prev = prevActiveId ? items.find((it) => it.id === prevActiveId) : undefined;
+  if (prev) {
+    const prevOwn = getOwnership(prev);
+    if (prevOwn !== "agentHandoff") {
+      const urgent = items.find((it) => getOwnership(it) === "agentHandoff");
+      if (urgent) return urgent;
+    }
+    return prev;
+  }
+  return items[0] ?? null;
+}
+
+/**
+ * Preserves deterministic arrival-order `#1 / #2 / #3` pill slots across `updatedAt` ticks
+ * so multi-session pills never jump left and right while concurrent sessions stream frames.
+ */
+export function orderFloatingPipSpacePills<T extends { id: string; createdAt?: number }>(
+  items: readonly T[],
+  firstSeenById: Map<string, number>,
+  seqRef: { next: number },
+): T[] {
+  const presentIds = new Set<string>();
+  for (const it of items) {
+    presentIds.add(it.id);
+    if (!firstSeenById.has(it.id)) {
+      seqRef.next += 1;
+      firstSeenById.set(it.id, seqRef.next);
+    }
+  }
+  for (const id of [...firstSeenById.keys()]) {
+    if (!presentIds.has(id)) {
+      firstSeenById.delete(id);
+    }
+  }
+  return [...items].sort((a, b) => {
+    const ca = typeof a.createdAt === "number" && Number.isFinite(a.createdAt) ? a.createdAt : null;
+    const cb = typeof b.createdAt === "number" && Number.isFinite(b.createdAt) ? b.createdAt : null;
+    if (ca !== null && cb !== null && ca !== cb) {
+      return ca - cb;
+    }
+    return (firstSeenById.get(a.id) ?? 0) - (firstSeenById.get(b.id) ?? 0);
+  });
+}

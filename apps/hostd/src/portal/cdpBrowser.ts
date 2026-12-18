@@ -636,6 +636,44 @@ export function computeEffectiveScreencastTarget(input: {
   return { width, height };
 }
 
+/**
+ * Drops transient Chromium `Page.screencastFrame` backing-surface echo frames emitted during or
+ * immediately after ANY `Page.captureScreenshot` (`browser_act(screenshot)`, `visual_tags`,
+ * `captureThumbnail`, or `scheduleIdleSharpFrame`), preventing PiP aspect-ratio/scale flicker.
+ */
+export function shouldFilterTransientScreenshotScreencastFrame(input: {
+  meta?: { deviceWidth?: number; deviceHeight?: number };
+  viewportW: number;
+  viewportH: number;
+  viewportDpr?: number;
+  backingScale?: number;
+  hasSharpenedJpeg: boolean;
+  screenshotActiveCount: number;
+  msSinceLastScreenshot: number;
+  lastCastMatchedViewport: boolean;
+  managedExternally: boolean;
+  isLoading: boolean;
+}): boolean {
+  if (input.managedExternally || input.isLoading || !input.lastCastMatchedViewport) return false;
+  const recentOrActive =
+    input.hasSharpenedJpeg || input.screenshotActiveCount > 0 || input.msSinceLastScreenshot <= 1500;
+  if (!recentOrActive) return false;
+  const dw = input.meta?.deviceWidth;
+  const dh = input.meta?.deviceHeight;
+  if (typeof dw !== "number" || typeof dh !== "number" || dw <= 0 || dh <= 0) return false;
+  const dpr = input.viewportDpr ?? 1;
+  const backing = input.backingScale ?? 2;
+  const scale = backing > 0 ? dpr / backing : 1;
+  return (
+    scale > 0 &&
+    scale < 1 &&
+    dw === Math.round(input.viewportW * scale) &&
+    dh === Math.round(input.viewportH * scale) &&
+    dw < input.viewportW &&
+    dh < input.viewportH
+  );
+}
+
 interface CachedBinaryDiscovery {
   key: string;
   expiresAt: number;
@@ -1147,6 +1185,8 @@ export class CdpSession {
   private screencastConfigGen = 0;
   private listenerSessionGen = 0;
   private screenshotInflight = new Map<string, Promise<string>>();
+  private screenshotActiveCount = 0;
+  private lastScreenshotAt = 0;
   private captureQueue: Promise<void> = Promise.resolve();
   private activeCapture: Promise<void> | null = null;
   private mainFrameId: string | null = null;
@@ -1228,6 +1268,7 @@ export class CdpSession {
   private applyViewport(width: number, height: number, dpr: number): void {
     // CDP input and portal metadata use CSS pixels. Only the stream is sized in physical pixels.
     this.sharpenedJpeg = undefined;
+    this.lastScreenshotAt = 0;
     this.lastCastMatchedViewport = false;
     this.viewportW = width;
     this.viewportH = height;
@@ -1238,6 +1279,7 @@ export class CdpSession {
   /** Marks the start of a navigation or popup transition so pure-white initial frames do not blank the stage. */
   markTransitionStart(hadPriorFrame = false): void {
     this.sharpenedJpeg = undefined;
+    this.lastScreenshotAt = 0;
     this.isLoading = true;
     this.transitionStartedAt = Date.now();
     if (hadPriorFrame || this.latestFrame) {
@@ -1387,15 +1429,21 @@ export class CdpSession {
   // different JPEG, sometimes delivered after the screenshot. Only filter this
   // exact geometry when the live stream proved the emulated viewport beforehand.
   private isScreenshotSurface(meta?: ScreencastMetadata): boolean {
-    if (!this.sharpenedJpeg || !this.lastCastMatchedViewport || this.managedExternally || this.isLoading) return false;
-    const scale = this.viewportDpr / this.backingScale;
-    return (
-      scale < 1 &&
-      meta?.deviceWidth === Math.round(this.viewportW * scale) &&
-      meta.deviceHeight === Math.round(this.viewportH * scale) &&
-      meta.deviceWidth < this.viewportW &&
-      meta.deviceHeight < this.viewportH
-    );
+    const msSinceLastScreenshot =
+      this.lastScreenshotAt > 0 ? Math.max(0, Date.now() - this.lastScreenshotAt) : Number.POSITIVE_INFINITY;
+    return shouldFilterTransientScreenshotScreencastFrame({
+      meta,
+      viewportW: this.viewportW,
+      viewportH: this.viewportH,
+      viewportDpr: this.viewportDpr,
+      backingScale: this.backingScale,
+      hasSharpenedJpeg: Boolean(this.sharpenedJpeg),
+      screenshotActiveCount: this.screenshotActiveCount,
+      msSinceLastScreenshot,
+      lastCastMatchedViewport: this.lastCastMatchedViewport,
+      managedExternally: this.managedExternally,
+      isLoading: this.isLoading,
+    });
   }
 
   // Only a JPEG we actually publish can establish the geometry for a later
@@ -2665,19 +2713,25 @@ export class CdpSession {
     if (inflight) return inflight;
 
     const run = this.enqueueCapture(async () => {
-      const r = await this.cdp(
-        "Page.captureScreenshot",
-        {
-          format,
-          ...(quality !== undefined ? { quality } : {}),
-          fromSurface: true,
-          ...(opts?.fullPage ? { captureBeyondViewport: true } : {}),
-          ...(clipNorm ? { clip: clipNorm } : {}),
-        },
-        20_000,
-      );
-      if (typeof r?.data !== "string" || !r.data) throw new Error("截图失败：未返回图像数据");
-      return r.data;
+      this.screenshotActiveCount += 1;
+      try {
+        const r = await this.cdp(
+          "Page.captureScreenshot",
+          {
+            format,
+            ...(quality !== undefined ? { quality } : {}),
+            fromSurface: true,
+            ...(opts?.fullPage ? { captureBeyondViewport: true } : {}),
+            ...(clipNorm ? { clip: clipNorm } : {}),
+          },
+          20_000,
+        );
+        if (typeof r?.data !== "string" || !r.data) throw new Error("截图失败：未返回图像数据");
+        return r.data;
+      } finally {
+        this.screenshotActiveCount = Math.max(0, this.screenshotActiveCount - 1);
+        this.lastScreenshotAt = Date.now();
+      }
     }).finally(() => {
       if (this.screenshotInflight.get(coalesceKey) === run) {
         this.screenshotInflight.delete(coalesceKey);
@@ -2712,6 +2766,7 @@ export class CdpSession {
       if (this.closed || !this.ws || this.ws.readyState !== WebSocket.OPEN) return null;
       const remaining = deadline - Date.now();
       if (remaining < 150) return null;
+      this.screenshotActiveCount += 1;
       try {
         const r = await this.cdp(
           "Page.captureScreenshot",
@@ -2740,6 +2795,9 @@ export class CdpSession {
         }
       } catch {
         // ignore transient thumbnail errors
+      } finally {
+        this.screenshotActiveCount = Math.max(0, this.screenshotActiveCount - 1);
+        this.lastScreenshotAt = Date.now();
       }
       return null;
     });
@@ -3110,28 +3168,34 @@ export class CdpSession {
       if (this.closed || !this.ws || this.ws.readyState !== WebSocket.OPEN || isScreenshotStale()) {
         return this.latestFrame;
       }
+      this.screenshotActiveCount += 1;
       try {
         let mime: "image/jpeg" | "image/png" = wantPng ? "image/png" : "image/jpeg";
         let r: { data?: string } | undefined;
-        if (wantPng) {
-          const clip =
-            safeScale > 1 && this.viewportW > 0 && this.viewportH > 0
-              ? { x: 0, y: 0, width: this.viewportW, height: this.viewportH, scale: safeScale }
-              : undefined;
-          r = await this.cdp("Page.captureScreenshot", {
-            format: "png",
-            fromSurface: true,
-            ...(clip ? { clip } : {}),
-          })
-            .catch(() => this.cdp("Page.captureScreenshot", { format: "png", fromSurface: true }))
-            .catch(() => {
-              mime = "image/jpeg";
-              return this.cdp("Page.captureScreenshot", { format: "jpeg", quality: q });
-            });
-        } else {
-          r = await this.cdp("Page.captureScreenshot", { format: "jpeg", quality: q, fromSurface: true }).catch(() =>
-            this.cdp("Page.captureScreenshot", { format: "jpeg", quality: q }),
-          );
+        try {
+          if (wantPng) {
+            const clip =
+              safeScale > 1 && this.viewportW > 0 && this.viewportH > 0
+                ? { x: 0, y: 0, width: this.viewportW, height: this.viewportH, scale: safeScale }
+                : undefined;
+            r = await this.cdp("Page.captureScreenshot", {
+              format: "png",
+              fromSurface: true,
+              ...(clip ? { clip } : {}),
+            })
+              .catch(() => this.cdp("Page.captureScreenshot", { format: "png", fromSurface: true }))
+              .catch(() => {
+                mime = "image/jpeg";
+                return this.cdp("Page.captureScreenshot", { format: "jpeg", quality: q });
+              });
+          } else {
+            r = await this.cdp("Page.captureScreenshot", { format: "jpeg", quality: q, fromSurface: true }).catch(() =>
+              this.cdp("Page.captureScreenshot", { format: "jpeg", quality: q }),
+            );
+          }
+        } finally {
+          this.screenshotActiveCount = Math.max(0, this.screenshotActiveCount - 1);
+          this.lastScreenshotAt = Date.now();
         }
         // A newer live frame, config/quality change, or viewer unsubscribe/replacement supersedes this slow encode.
         if (isScreenshotStale()) return this.latestFrame;

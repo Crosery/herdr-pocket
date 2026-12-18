@@ -26,6 +26,8 @@ const EFFORT_LABEL_SYNONYMS: Readonly<Record<string, readonly string[]>> = {
 };
 
 const MORE_REASONING_ROW_RE = /^(?:more\s+reasoning|advanced\s+reasoning|更多推理|更多思考)/i;
+const EXIT_ON_ESC_STARTUP_GATE_RE =
+  /\b(?:do\s+you\s+trust|trust\s+(?:this|the|parent|folder)\s*(?:folder|directory|workspace|files)?|no,\s*exit\s*\(\s*esc(?:ape)?\s*\)|esc(?:ape)?\s+to\s+exit)\b|信任(?:此|该|当前)?(?:目录|文件夹|工作区)/i;
 
 function stripAnsiAndBoxes(line: string): string {
   return line
@@ -141,11 +143,19 @@ export async function chooseVisible(
   let scrollSteps = 0;
   let lastRowsSig = "";
   let unchangedScrollCount = 0;
+  let sawPickerRows = false;
+  let sawExitOnEscGate = false;
 
   try {
     do {
       const screen = await read();
+      if (EXIT_ON_ESC_STARTUP_GATE_RE.test(screen)) {
+        sawExitOnEscGate = true;
+      }
       const rows = pickerRows(screen, kind);
+      if (rows.length > 0) {
+        sawPickerRows = true;
+      }
       const selected = rows.findIndex((r) => r.selected);
       if (selected >= 0) {
         const matches =
@@ -199,8 +209,11 @@ export async function chooseVisible(
     } while (performance.now() < until);
     throw new Error("未能在终端选择器中核实目标选项；未确认选择，请在终端查看");
   } catch (err) {
-    // Never leave the terminal trapped inside an open `/model` modal when switching fails.
-    await keys(["esc", "esc"]).catch(() => undefined);
+    // Only dismiss with Escape when a real model/effort picker actually opened — NEVER press Escape
+    // on a startup folder-trust dialog (`Esc to exit` / `4. No, exit (escape)`), which kills the CLI!
+    if (sawPickerRows && !sawExitOnEscGate) {
+      await keys(["esc", "esc"]).catch(() => undefined);
+    }
     throw err;
   }
 }

@@ -25,6 +25,8 @@ import {
   formatComputerUseModeLabel,
   getNativeBrowserSurfaceCount,
   isPortraitComputerUseFrame,
+  orderFloatingPipSpacePills,
+  resolveStickyFloatingPipItem,
   selectFloatingAiBrowserItems,
   subscribeNativeBrowserSurface,
 } from "../lib/aiBrowserPip";
@@ -414,14 +416,29 @@ export function AiBrowserFloatingPiP(props: AiBrowserFloatingPiPProps = {}) {
     [dismissedHandoffAtById, selection.items],
   );
 
-  const activeItem: PortalItem | null = useMemo(() => {
-    if (items.length === 0) return null;
-    if (selectedId) {
-      const match = items.find((it) => it.id === selectedId);
-      if (match) return match;
-    }
-    return items[0] ?? null;
-  }, [items, selectedId]);
+  const lastStickyActiveIdRef = useRef<string | null>(null);
+  const pillOrderMapRef = useRef<Map<string, number>>(new Map());
+  const pillOrderSeqRef = useRef({ next: 0 });
+
+  const orderedSpaceItems = useMemo(
+    () => orderFloatingPipSpacePills(items, pillOrderMapRef.current, pillOrderSeqRef.current),
+    [items],
+  );
+
+  const activeItem: PortalItem | null = useMemo(
+    () =>
+      resolveStickyFloatingPipItem(
+        items,
+        lastStickyActiveIdRef.current,
+        selectedId,
+        (it) => it.computerUse?.ownership ?? it.aiBrowserOwnership,
+      ),
+    [items, selectedId],
+  );
+
+  useLayoutEffect(() => {
+    lastStickyActiveIdRef.current = activeItem?.id ?? null;
+  }, [activeItem?.id]);
 
   // Ensure every newly opened AI Browser / OpenCU floating session starts expanded (never stuck collapsed).
   const lastOpenedPipSigRef = useRef<string>("");
@@ -1072,9 +1089,9 @@ export function AiBrowserFloatingPiP(props: AiBrowserFloatingPiPProps = {}) {
         {!collapsed ? (
           <>
             <div className="aib-pip-subrow">
-              {items.length > 1 ? (
+              {orderedSpaceItems.length > 1 ? (
                 <div className="aib-pip-spaces" aria-label="活跃浮窗会话">
-                  {items.map((sp, idx) => (
+                  {orderedSpaceItems.map((sp, idx) => (
                     <PocketHintButton
                       key={sp.id}
                       type="button"
@@ -1136,7 +1153,7 @@ export function AiBrowserFloatingPiP(props: AiBrowserFloatingPiPProps = {}) {
               title={inlineBrowserCtx?.openInline ? "点击在当前助理页直接展开查看与操作" : undefined}
               onClick={inlineBrowserCtx?.openInline ? handleExpandTab : undefined}
             >
-              <PipPreviewStage item={activeItem} hidden={docHidden} streamFps={streamFps} />
+              <PipPreviewStage key={activeItem.id} item={activeItem} hidden={docHidden} streamFps={streamFps} />
             </div>
 
             <div className="aib-pip-foot">

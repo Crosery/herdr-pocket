@@ -1,5 +1,5 @@
 import { useSyncExternalStore } from "react";
-import type { Agent } from "@herdr-pocket/protocol";
+import type { Agent, AssistantTraceStep } from "@herdr-pocket/protocol";
 import { isMockServer } from "./mock";
 import { rpcCall } from "./relay";
 import { settingsStore } from "./store";
@@ -13,6 +13,10 @@ export interface AgentDriverMessage {
   ts: number;
   agentKey?: string;
   steps?: string[];
+  thinking?: string;
+  thinkingStreaming?: boolean;
+  traceSteps?: AssistantTraceStep[];
+  streaming?: boolean;
   error?: boolean;
 }
 
@@ -178,6 +182,21 @@ export async function sendViaAgentDriver(
     return;
   }
 
+  const draftId = `drv-a-${Date.now().toString(36)}`;
+  const liveDraft: AgentDriverMessage = {
+    id: draftId,
+    role: "assistant",
+    text: "",
+    ts: Date.now(),
+    agentKey: agent.key,
+    streaming: true,
+    traceSteps: [
+      { id: "drv_bind", title: `连接会话 · ${label}`, kind: "terminal", status: "done" },
+      { id: "drv_send", title: `投递消息到「${label}」`, kind: "send", status: "running" },
+    ],
+  };
+  emit({ ...state, messages: [...state.messages, liveDraft], busy: true });
+
   try {
     await rpcCall(
       agent.deviceId,
@@ -194,26 +213,45 @@ export async function sendViaAgentDriver(
       AGENT_DRIVER_RPC_TIMEOUT_MS,
     );
     const ack: AgentDriverMessage = {
-      id: `drv-a-${Date.now().toString(36)}`,
+      id: draftId,
       role: "assistant",
       text: `已经直接交给「${label}」开始跑了，你可以随时点下方卡片跳过去看它的实时终端或对话。`,
       ts: Date.now(),
       agentKey: agent.key,
+      streaming: false,
       steps: [
-        `绑定驱动会话 · ${label}`,
-        `已投递至 ${agent.harness || "agent"} 实时运行通道`,
+        `连接会话 · ${label}`,
+        `已投递至「${label}」实时运行通道`,
+      ],
+      traceSteps: [
+        { id: "drv_bind", title: `连接会话 · ${label}`, kind: "terminal", status: "done" },
+        { id: "drv_send", title: `已投递至「${label}」实时运行通道`, kind: "send", status: "done" },
       ],
     };
-    emit({ ...state, messages: [...state.messages, ack], busy: false });
+    emit({
+      ...state,
+      messages: state.messages.map((m) => (m.id === draftId ? ack : m)),
+      busy: false,
+    });
   } catch (err) {
+    const errMsg = (err as Error)?.message || "连接异常";
     const fail: AgentDriverMessage = {
-      id: `drv-e-${Date.now().toString(36)}`,
+      id: draftId,
       role: "assistant",
-      text: `投递给「${label}」失败：${(err as Error)?.message || "连接异常"}`,
+      text: `投递给「${label}」失败：${errMsg}`,
       ts: Date.now(),
       agentKey: agent.key,
+      streaming: false,
       error: true,
+      traceSteps: [
+        { id: "drv_bind", title: `连接会话 · ${label}`, kind: "terminal", status: "done" },
+        { id: "drv_send", title: `投递到「${label}」失败`, kind: "send", status: "error", detail: errMsg },
+      ],
     };
-    emit({ ...state, messages: [...state.messages, fail], busy: false });
+    emit({
+      ...state,
+      messages: state.messages.map((m) => (m.id === draftId ? fail : m)),
+      busy: false,
+    });
   }
 }

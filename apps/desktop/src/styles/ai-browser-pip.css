@@ -364,6 +364,7 @@
   align-items: center;
   justify-content: flex-end;
   gap: clamp(0px, 100% - 38px, 6px);
+  min-height: 33px;
   padding: 6px var(--pip-head-inset);
   background: var(--surface-2);
   border-bottom: 1px solid var(--divider);
@@ -551,10 +552,12 @@
   align-items: center;
   justify-content: space-between;
   gap: 6px;
+  height: 28px;
+  flex: 0 0 28px;
   padding: 4px 8px;
   background: var(--surface);
   border-bottom: 1px solid var(--divider);
-  flex: none;
+  overflow: hidden;
   min-width: 0;
 }
 
@@ -644,6 +647,7 @@
   min-height: 0;
   background: var(--page);
   overflow: hidden;
+  contain: strict;
 }
 
 .aib-pip-stage > .portal-stage {
@@ -672,10 +676,12 @@
   align-items: center;
   justify-content: space-between;
   gap: 6px;
+  height: 34px;
+  flex: 0 0 34px;
   padding: 5px 8px;
   background: var(--surface-2);
   border-top: 1px solid var(--divider);
-  flex: none;
+  overflow: hidden;
   min-width: 0;
 }
 

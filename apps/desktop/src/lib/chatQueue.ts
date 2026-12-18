@@ -71,6 +71,8 @@ export interface OutgoingSend extends OutgoingSendLike {
   attachedNames: string[];
   progressText?: string;
   error?: string;
+  /** True when composed inside an Agent ChatUI (prevents accidental shell execution if the CLI just exited). */
+  requireAgent?: boolean;
 }
 
 export interface QueuedPrompt {
@@ -722,6 +724,7 @@ async function deliverOutgoing(send: OutgoingSend, delivery: DeliveryMode = "aut
       text: body,
       enter: true,
       ...(delivery === "steer" ? { delivery: "steer" } : {}),
+      ...(send.requireAgent ? { requireAgent: true } : {}),
     });
     const effect = sendRes?.commandEffect;
     if (effect) {
@@ -951,7 +954,7 @@ function isAgentInFlight(agentKey: string): boolean {
 }
 
 function createOutgoingEntry(
-  agent: Pick<Agent, "key" | "deviceId"> & Partial<Pick<Agent, "harness" | "sessionKey">>,
+  agent: Pick<Agent, "key" | "deviceId"> & Partial<Pick<Agent, "harness" | "sessionKey" | "isShell">> & { exitedToShell?: boolean },
   cleanText: string,
   attachments: StagedAttachment[],
   state: OutgoingSend["state"] = "sending",
@@ -963,6 +966,9 @@ function createOutgoingEntry(
     ? attachments.map((a) => a.placeholder)
     : undefined;
   const harness = resolvedOpts?.harness ?? agent.harness;
+  const requireAgent = Boolean(
+    harness && !isShellHarnessName(harness) && !agent.isShell && !agent.exitedToShell,
+  );
   return {
     id: nextId("out"),
     agentKey: agent.key,
@@ -971,6 +977,7 @@ function createOutgoingEntry(
     attachments,
     ...(placeholders ? { attachmentPlaceholders: placeholders } : {}),
     ...(harness ? { harness } : {}),
+    ...(requireAgent ? { requireAgent: true } : {}),
     ...(resolvedOpts?.seenUserRowIds?.length ? { seenUserRowIds: resolvedOpts.seenUserRowIds } : {}),
     ...(resolvedOpts?.baselineRowIds !== undefined ? { baselineRowIds: resolvedOpts.baselineRowIds } : {}),
     ...(resolvedOpts?.baselineEventId ? { baselineEventId: resolvedOpts.baselineEventId } : {}),
@@ -1436,7 +1443,7 @@ async function deliverPendingModelSwitch(
     checkRecipient();
     failure = await runQueuedHarnessSwitch(sw,
       params => rpcCall(sw.deviceId, "agent.setModel", params),
-      async text => { checkRecipient(); await rpcCall(sw.deviceId, "terminal.send", { agent: key, text, enter: true }); },
+      async text => { checkRecipient(); await rpcCall(sw.deviceId, "terminal.send", { agent: key, text, enter: true, requireAgent: true }); },
       async () => { checkRecipient(); return rpcCall(sw.deviceId, "agent.models", { agent: key }); });
     checkRecipient();
   } catch (error) { failure = (error as Error)?.message || "切换失败"; }

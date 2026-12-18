@@ -207,7 +207,7 @@ const PERMISSION_MENU_PROMPT_RE =
   /\b(?:do you want to (?:proceed|continue|run|edit|create|delete|execute|allow|make(?:\s+this\s+edit)?|apply|overwrite|write)|would you like to (?:proceed|continue|run|edit|create|delete|execute|allow|make|apply|overwrite|write)|run the following command|allow (?:once|always|execution|this tool|this command|[^?\n]{0,40}\bto run)|allow tool execution|permission required|approve\s+(?:plan|this|changes|execution|command)\??|trust (?:this|the) (?:folder|directory|workspace|files)|do you trust)\b|是否允许|允许执行|确认执行|授权确认|信任(?:此|该)?(?:目录|文件夹|工作区)/i;
 const OPEN_WH_QUESTION_RE = /^\s*[?？☐◆●•▸▶\s]*(?:which|what|where|when|who|how)\b/i;
 const PERMISSION_CHOICE_LABEL_RE =
-  /\b(?:yes,?\s*(?:and\s+)?(?:allow|don't ask|proceed)|allow\s+(?:once|always|this|execution)|approve\s+(?:once|always|plan|this))\b|允许(?:一次|本次|始终)|始终允许|授权/i;
+  /\b(?:yes,?\s*(?:and\s+)?(?:allow|don't ask|proceed)|allow\s+(?:once|always|this|execution)|approve\s+(?:once|always|plan|this)|trust\s+(?:this\s+|the\s+|parent\s+|current\s+)?(?:folder|directory|workspace|files)(?:\s+only)?)\b|允许(?:一次|本次|始终)|始终允许|授权|信任(?:此|该|当前|父)?(?:目录|文件夹|工作区)/i;
 const MENU_CHROME_LINE_RE =
   /^(?:[─━═┄┈\-_=│┃┌┐└┘├┤┬┴┼╭╮╰╯\s]+|question\s+\d+\s*(?:of|\/)\s*\d+)$/i;
 const MENU_HINT_LINE_RE =
@@ -261,7 +261,7 @@ function extractMenuPrompt(lines: readonly string[], firstChoiceIdx: number): st
   let questionFallback: string | undefined;
   let plainFallback: string | undefined;
   let commandFallback: string | undefined;
-  const start = Math.max(0, firstChoiceIdx - 8);
+  const start = Math.max(0, firstChoiceIdx - 14);
   for (let i = firstChoiceIdx - 1; i >= start; i -= 1) {
     const line = lines[i]!.trim();
     if (!line) continue;
@@ -332,7 +332,7 @@ export function detectScreenInteraction(
     const afterChoices = lastChoiceIdx >= 0 ? tail.slice(lastChoiceIdx + 1) : [];
     if (!hasComposerBelow(afterChoices)) {
       const prompt = firstChoiceIdx > 0 ? extractMenuPrompt(tail, firstChoiceIdx) : undefined;
-      const aboveLines = firstChoiceIdx > 0 ? tail.slice(Math.max(0, firstChoiceIdx - 8), firstChoiceIdx) : [];
+      const aboveLines = firstChoiceIdx > 0 ? tail.slice(Math.max(0, firstChoiceIdx - 14), firstChoiceIdx) : [];
       const aboveText = aboveLines.join("\n");
       const aboveMatchesPermission = aboveLines.some(
         (line) => !OPEN_WH_QUESTION_RE.test(line) && PERMISSION_MENU_PROMPT_RE.test(line),
