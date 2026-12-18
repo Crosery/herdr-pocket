@@ -389,7 +389,8 @@ export function AssistantView({
       return { modelId: "", harnessId: "", supportsEffort: false };
     }
     if (isAcpExecution) {
-      const seeded = mergeAcpHarnessModelChoices(activeAcpHarness)[0]?.id || "";
+      const liveModels = acpHarnesses.find((h) => h.id === activeAcpHarness)?.models ?? [];
+      const seeded = mergeAcpHarnessModelChoices(activeAcpHarness, liveModels)[0]?.id || "";
       return {
         modelId: assistantCfg?.acp?.model?.trim() || seeded,
         harnessId: activeAcpHarness,
@@ -397,7 +398,8 @@ export function AssistantView({
       };
     }
     if (!primaryModel && firstReadyZeroStateHarness) {
-      const seeded = mergeAcpHarnessModelChoices(firstReadyZeroStateHarness.id)[0]?.id || "";
+      const liveModels = acpHarnesses.find((h) => h.id === firstReadyZeroStateHarness.id)?.models ?? [];
+      const seeded = mergeAcpHarnessModelChoices(firstReadyZeroStateHarness.id, liveModels)[0]?.id || "";
       return {
         modelId: seeded,
         harnessId: firstReadyZeroStateHarness.id,
@@ -412,13 +414,14 @@ export function AssistantView({
       };
     }
     return { modelId: "", harnessId: "", supportsEffort: false };
-  }, [activeAcpHarness, assistantCfg?.acp?.model, driverMode, firstReadyZeroStateHarness, isAcpExecution, primaryModel]);
+  }, [acpHarnesses, activeAcpHarness, assistantCfg?.acp?.model, driverMode, firstReadyZeroStateHarness, isAcpExecution, primaryModel]);
 
   const effectiveThinkingLevels = useMemo(() => {
     if (driverMode === "agent") return [];
     const harnessId = effectiveThinkingTarget.harnessId || undefined;
+    const liveModels = harnessId ? (acpHarnesses.find((h) => h.id === harnessId)?.models ?? []) : [];
     const seedCatalog = harnessId
-      ? mergeAcpHarnessModelChoices(harnessId).map((m) => ({
+      ? mergeAcpHarnessModelChoices(harnessId, liveModels).map((m) => ({
           id: m.id,
           label: m.label,
           source: "catalog" as const,
@@ -436,7 +439,7 @@ export function AssistantView({
     if (resolved.length > 0) return resolved;
     if (effectiveThinkingTarget.supportsEffort) return ["low", "medium", "high", "xhigh"];
     return [];
-  }, [driverMode, effectiveThinkingTarget]);
+  }, [acpHarnesses, driverMode, effectiveThinkingTarget]);
 
   const effectiveCurrentThinking = useMemo(() => {
     if (effectiveThinkingLevels.length === 0) return "";
@@ -454,7 +457,8 @@ export function AssistantView({
       setDriverMenuMode(null);
       if (!assistantCfg || switchingEngine) return;
       const cleanModel = modelId?.trim() || undefined;
-      const nextCatalog = mergeAcpHarnessModelChoices(harnessId).map((m) => ({
+      const liveModels = acpHarnesses.find((h) => h.id === harnessId)?.models ?? [];
+      const nextCatalog = mergeAcpHarnessModelChoices(harnessId, liveModels).map((m) => ({
         id: m.id,
         label: m.label,
         source: "catalog" as const,

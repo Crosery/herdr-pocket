@@ -3822,7 +3822,9 @@ export type AssistantExecutionMode = "model" | "acp";
 export interface AcpModelOptionView {
   id: string;
   label?: string;
+  description?: string;
   isDefault?: boolean;
+  thinkingLevels?: readonly string[];
 }
 
 export interface AcpHarnessInfoView {

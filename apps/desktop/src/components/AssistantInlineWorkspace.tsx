@@ -33,7 +33,11 @@ import {
 import { SocialBrandIcon, type SocialBrandId } from "./SocialBrandIcons";
 import {
   ACP_EFFORT_STOPS,
+  ACP_INLINE_INITIAL_VISIBLE_MODELS,
+  ACP_INLINE_SEARCH_THRESHOLD,
+  ACP_PICKER_PAGE_INCREMENT,
   COMMON_ACP_HARNESS_CATALOG,
+  filterAndWindowAcpModels,
   formatAcpHarnessLabel,
   getCommonAcpHarnessEntry,
   mergeAcpHarnessModelChoices,
@@ -445,6 +449,8 @@ export function AssistantInlineOnboarding({
   const [autoApproveSafe, setAutoApproveSafe] = useState(cfg?.acp?.permissionMode !== "ask");
   const [harnesses, setHarnesses] = useState<AcpHarnessInfoView[]>([]);
   const [liveAcpModels, setLiveAcpModels] = useState<AcpModelOptionView[]>([]);
+  const [modelSearch, setModelSearch] = useState("");
+  const [modelVisibleLimit, setModelVisibleLimit] = useState<number>(ACP_INLINE_INITIAL_VISIBLE_MODELS);
   const [scanningHarnesses, setScanningHarnesses] = useState(false);
   const userTouchedHarnessRef = useRef(Boolean(cfg?.acp?.harness));
 
@@ -485,8 +491,18 @@ export function AssistantInlineOnboarding({
   }, [mode, scanHarnesses]);
 
   useEffect(() => {
+    setModelSearch("");
+    setModelVisibleLimit(ACP_INLINE_INITIAL_VISIBLE_MODELS);
+  }, [acpHarness]);
+
+  useEffect(() => {
     if (mode !== "acp" || !acpHarness) return;
     let cancelled = false;
+    const fromScan = harnesses.find((h) => h.id === acpHarness)?.models;
+    if (fromScan && fromScan.length > 0) {
+      setLiveAcpModels(fromScan);
+      return;
+    }
     void fetchAcpModels(acpHarness, acpDeviceId || undefined, false)
       .then((res) => {
         if (!cancelled) setLiveAcpModels(res.models ?? []);
@@ -497,11 +513,21 @@ export function AssistantInlineOnboarding({
     return () => {
       cancelled = true;
     };
-  }, [mode, acpHarness, acpDeviceId]);
+  }, [mode, acpHarness, acpDeviceId, harnesses]);
 
   const modelChoices = useMemo(
     () => mergeAcpHarnessModelChoices(acpHarness, liveAcpModels, acpModel),
     [acpHarness, liveAcpModels, acpModel],
+  );
+
+  const windowedModelChoices = useMemo(
+    () =>
+      filterAndWindowAcpModels(modelChoices, {
+        query: modelSearch,
+        limit: modelVisibleLimit,
+        selectedId: acpModel,
+      }),
+    [acpModel, modelChoices, modelSearch, modelVisibleLimit],
   );
 
   const supportsEffort = useMemo(
@@ -688,8 +714,22 @@ export function AssistantInlineOnboarding({
                 <div className="v3-inset-section-head">
                   <span className="v3-inset-section-label">
                     首选模型 · {formatAcpHarnessLabel(acpHarness)}
+                    {modelChoices.length > 0 ? `（${modelChoices.length}）` : ""}
                   </span>
                 </div>
+                {modelChoices.length > ACP_INLINE_SEARCH_THRESHOLD ? (
+                  <div style={{ marginBottom: 6 }}>
+                    <input
+                      type="text"
+                      value={modelSearch}
+                      onChange={(e) => setModelSearch(e.target.value)}
+                      placeholder={`筛选 ${modelChoices.length} 个可用模型…`}
+                      aria-label="筛选可用模型"
+                      className="v3-ump-search-input"
+                      style={{ width: "100%" }}
+                    />
+                  </div>
+                ) : null}
                 <div className="v3-onboarding-model-pills" data-testid="onboarding-model-pills">
                   <button
                     type="button"
@@ -700,13 +740,14 @@ export function AssistantInlineOnboarding({
                     <span>默认模型</span>
                     {!acpModel ? <Check size={12} /> : null}
                   </button>
-                  {modelChoices.slice(0, 6).map((m) => {
+                  {windowedModelChoices.items.map((m) => {
                     const active = acpModel === m.id;
                     return (
                       <button
                         key={m.id}
                         type="button"
                         aria-pressed={active}
+                        title={m.detail ? `${m.label || m.id} · ${m.detail}` : (m.label || m.id)}
                         className={`v3-onboarding-model-pill${active ? " is-active" : ""}`}
                         onClick={() => setAcpModel(m.id)}
                       >
@@ -715,6 +756,16 @@ export function AssistantInlineOnboarding({
                       </button>
                     );
                   })}
+                  {windowedModelChoices.truncated ? (
+                    <button
+                      type="button"
+                      className="v3-onboarding-model-pill"
+                      data-testid="onboarding-models-load-more-btn"
+                      onClick={() => setModelVisibleLimit((prev) => prev + ACP_PICKER_PAGE_INCREMENT)}
+                    >
+                      <span>展开更多（剩余 {windowedModelChoices.remainingCount}）</span>
+                    </button>
+                  ) : null}
                 </div>
               </div>
 

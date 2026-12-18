@@ -1,7 +1,8 @@
-import { spawn, type ChildProcessWithoutNullStreams, type SpawnOptionsWithoutStdio } from "node:child_process";
+import { execFile, spawn, type ChildProcessWithoutNullStreams, type SpawnOptionsWithoutStdio } from "node:child_process";
 import { randomUUID } from "node:crypto";
+import { chmodSync, copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { homedir, tmpdir } from "node:os";
 import { delimiter, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
-import { existsSync, mkdirSync, readFileSync, realpathSync, renameSync, statSync, writeFileSync } from "node:fs";
 import { ACP_PROBE_TIMEOUT_MS, type AcpProbeStatus, type AcpPromptImageBlock } from "@herdr-pocket/protocol";
 import { stateDir } from "@herdr-pocket/update";
 import { BUILTIN_CLI_ACP_BRIDGE_JS, type BuiltinAcpBridgeKind } from "./acpBuiltinBridges.ts";
@@ -42,7 +43,13 @@ export interface AcpHarnessConfig {
     cliCandidates: readonly string[];
   };
 }
-export interface AcpModelOption { id: string; label?: string; isDefault?: boolean }
+export interface AcpModelOption {
+  id: string;
+  label?: string;
+  description?: string;
+  isDefault?: boolean;
+  thinkingLevels?: string[];
+}
 export interface AcpHarnessInfo {
   id: AcpHarnessId;
   label: string;
@@ -113,6 +120,13 @@ const PROTOCOL_VERSION = 1;
 const METHOD_NOT_FOUND = -32601;
 const TURN_META = "herdr-pocket/turn";
 const MAX_TIMER_MS = 2 ** 31 - 1;
+/** Bounded timeout for native CLI model-list fallbacks when ACP session/new returns empty or times out. */
+export const ACP_CLI_MODEL_FALLBACK_TIMEOUT_MS = 10_000;
+/** Max stdout bytes buffered for native CLI model-list fallbacks (supports 500+ verbose JSON entries). */
+export const ACP_CLI_MODEL_FALLBACK_MAX_BYTES = 8 * 1024 * 1024;
+/** Canonical ordering for effort levels extracted from ACP model variants or metadata. */
+const ACP_EFFORT_ORDER = ["none", "minimal", "low", "medium", "high", "xhigh", "max", "ultra", "persistent"] as const;
+const ACP_EFFORT_SUFFIX_RE = /^(.+?)([:-])(none|minimal|low|medium|high|xhigh|max)$/i;
 // Match the relay's turn/first-token deadlines and quota cooldown. Separate limits keep a
 // silent adapter, an unbounded NDJSON frame or a burst of chats from exhausting the host.
 export const ACP_DEFAULT_LIMITS = {
@@ -462,6 +476,90 @@ export function resolveAcpEffortConfigValue(
   return best;
 }
 
+function prepareIsolatedProbeArgs(
+  config: AcpHarnessConfig,
+  baseArgs: readonly string[],
+  env: NodeJS.ProcessEnv,
+): { args: string[]; cwdOverride?: string; cleanup?: () => void } {
+  if (config.id === "antigravity") {
+    const tmp = mkdtempSync(join(tmpdir(), "hp-agy-probe-"));
+    const cleanup = () => {
+      try {
+        rmSync(tmp, { recursive: true, force: true });
+      } catch {
+        // best-effort cleanup
+      }
+    };
+    try {
+      const agyHome = join(tmp, "agy-home");
+      const appDataName = "antigravity-cli";
+      const dstAppData = join(agyHome, appDataName);
+      const dstConfigDir = join(agyHome, "config");
+      mkdirSync(dstAppData, { recursive: true, mode: 0o700 });
+      mkdirSync(dstConfigDir, { recursive: true, mode: 0o700 });
+      const userHome = env.GEMINI_HOME?.trim() || env.HOME?.trim() || homedir();
+      const srcGeminiDir = join(userHome, ".gemini");
+      const srcAppData = join(srcGeminiDir, appDataName);
+      for (const fileName of [
+        "settings.json",
+        "installation_id",
+        "antigravity-oauth-token",
+        "antigravity-oauth-token-unified",
+      ]) {
+        const src = join(srcAppData, fileName);
+        if (!existsSync(src)) continue;
+        const dst = join(dstAppData, fileName);
+        copyFileSync(src, dst);
+        if (process.platform !== "win32") {
+          try {
+            chmodSync(dst, 0o600);
+          } catch {
+            // ignore chmod failure on special filesystems
+          }
+        }
+      }
+      const srcCfg = join(srcGeminiDir, "config", "config.json");
+      if (existsSync(srcCfg)) {
+        const dstCfg = join(dstConfigDir, "config.json");
+        copyFileSync(srcCfg, dstCfg);
+        if (process.platform !== "win32") {
+          try {
+            chmodSync(dstCfg, 0o600);
+          } catch {
+            // ignore
+          }
+        }
+      }
+      return {
+        args: [...baseArgs, "--gemini-dir", agyHome, "--app-data-dir", appDataName],
+        cwdOverride: tmp,
+        cleanup,
+      };
+    } catch {
+      cleanup();
+      return { args: [...baseArgs] };
+    }
+  }
+
+  if (config.id === "omp") {
+    const tmp = mkdtempSync(join(tmpdir(), "hp-omp-probe-"));
+    const cleanup = () => {
+      try {
+        rmSync(tmp, { recursive: true, force: true });
+      } catch {
+        // best-effort cleanup
+      }
+    };
+    return {
+      args: [...baseArgs, "--session-dir", tmp],
+      cwdOverride: tmp,
+      cleanup,
+    };
+  }
+
+  return { args: [...baseArgs] };
+}
+
 async function launch(
   config: AcpHarnessConfig,
   cwd: string,
@@ -470,7 +568,7 @@ async function launch(
   signal: AbortSignal,
   probe = false,
   system?: string,
-): Promise<{ wire: AcpWire; injectedSystem?: string }> {
+): Promise<{ wire: AcpWire; injectedSystem?: string; cleanup?: () => void }> {
   const env = buildOmpChildEnv(deps.env ?? process.env);
   if (!deps.spawn) {
     // Ensure shebang scripts (`#!/usr/bin/env node` / `bun`) succeed under stripped launchd/systemd PATH.
@@ -484,8 +582,18 @@ async function launch(
   if (config.id === "gemini" && env.GEMINI_API_KEY && !env.GOOGLE_CLOUD_PROJECT) {
     env.GOOGLE_CLOUD_PROJECT = "";
   }
+  if (config.id === "antigravity" && !env.AGY_CLI_DISABLE_AUTO_UPDATE) {
+    env.AGY_CLI_DISABLE_AUTO_UPDATE = "true";
+  }
+  if (config.id === "omp" && !env.PI_NO_PTY) {
+    env.PI_NO_PTY = "1";
+  }
   const resolved = resolveHarnessExecutable(config, deps, env);
   if (!resolved) throw new Failure("harness_unavailable");
+  if (resolved.displayArgs.includes("(builtin-acp)")) {
+    if (probe) env.HERDR_POCKET_BRIDGE_PROBE_MODELS = "1";
+    else delete env.HERDR_POCKET_BRIDGE_PROBE_MODELS;
+  }
   // Catalog probes do not authorize a project. Only prepare a real, selected session.
   if (signal.aborted) throw new Failure("cancelled");
   if (!probe && config.id === "codex") {
@@ -497,10 +605,24 @@ async function launch(
     config.id === "omp" && !resolved.displayArgs.includes("(builtin-acp)")
       ? buildOmpLaunchArgs(resolved.args, probe, system)
       : { args: resolved.args, injectedSystem: undefined };
+  const isolated =
+    probe && !deps.spawn && !resolved.displayArgs.includes("(builtin-acp)")
+      ? prepareIsolatedProbeArgs(config, ompPrep.args, env)
+      : { args: ompPrep.args };
   try {
-    const child = (deps.spawn ?? spawn)(resolved.bin, ompPrep.args, { cwd, env, shell: false, stdio: "pipe", windowsHide: true, detached: process.platform !== "win32" });
-    return { wire: new AcpWire(child, limits), injectedSystem: ompPrep.injectedSystem };
-  } catch { throw new Failure("harness_unavailable"); }
+    const child = (deps.spawn ?? spawn)(resolved.bin, isolated.args, {
+      cwd: isolated.cwdOverride ?? cwd,
+      env,
+      shell: false,
+      stdio: "pipe",
+      windowsHide: true,
+      detached: process.platform !== "win32",
+    });
+    return { wire: new AcpWire(child, limits), injectedSystem: ompPrep.injectedSystem, cleanup: isolated.cleanup };
+  } catch {
+    isolated.cleanup?.();
+    throw new Failure("harness_unavailable");
+  }
 }
 
 interface Pending {
@@ -656,26 +778,400 @@ class AcpWire {
   }
 }
 
-function modelList(models: Json, config: Json | undefined, limit: number): AcpModelOption[] {
+function extractEffortValues(raw: unknown): string[] | undefined {
+  if (!Array.isArray(raw)) return undefined;
+  const out: string[] = [];
+  for (const item of raw) {
+    let val: string | undefined;
+    if (typeof item === "string") val = item.trim().toLowerCase();
+    else {
+      const rec = object(item);
+      val = (string(rec.reasoningEffort) ?? string(rec.effort) ?? string(rec.value) ?? string(rec.id))?.trim().toLowerCase();
+    }
+    if (val && !out.includes(val)) out.push(val);
+  }
+  return out.length > 0 ? out : undefined;
+}
+
+function extractItemThinkingLevels(item: Json): string[] | undefined {
+  const meta = object(item._meta);
+  return (
+    extractEffortValues(item.thinkingLevels) ??
+    extractEffortValues(item.supportedEffortLevels) ??
+    extractEffortValues(item.supportedReasoningEfforts) ??
+    extractEffortValues(item.efforts) ??
+    extractEffortValues(meta.thinkingLevels) ??
+    extractEffortValues(meta.supportedEffortLevels) ??
+    extractEffortValues(meta.supportedReasoningEfforts) ??
+    extractEffortValues(meta.reasoningEfforts) ??
+    extractEffortValues(meta.efforts)
+  );
+}
+
+function flattenConfigOptionEntries(
+  rawList: readonly unknown[],
+  inheritedGroup?: string,
+  depth = 0,
+): Array<{ raw: unknown; groupName?: string }> {
+  const MAX_GROUP_DEPTH = 8;
+  if (depth > MAX_GROUP_DEPTH) return [];
+  const out: Array<{ raw: unknown; groupName?: string }> = [];
+  for (const entry of rawList) {
+    const rec = object(entry);
+    const nested = Array.isArray(rec.options) ? rec.options : Array.isArray(rec.items) ? rec.items : null;
+    if (nested) {
+      const groupName = string(rec.name) ?? string(rec.group) ?? string(rec.label) ?? inheritedGroup;
+      out.push(...flattenConfigOptionEntries(nested, groupName, depth + 1));
+    } else {
+      out.push({ raw: entry, groupName: inheritedGroup });
+    }
+  }
+  return out;
+}
+
+/**
+ * Parses an ACP session's model choices across `configOptions[category="model"]`,
+ * `models.availableModels` / `models.models`, and optional `thought_level` config options.
+ * Preserves nested option groups (disambiguating colliding labels), descriptions,
+ * explicit/derived per-model thinking levels, and exact provider-prefixed IDs.
+ */
+export function parseAcpModelCatalog(
+  models: Json,
+  config: Json | undefined,
+  limit: number,
+  thoughtOption?: Json,
+): AcpModelOption[] {
   const current = string(config?.currentValue) ?? string(models.currentModelId);
   const result = new Map<string, AcpModelOption>();
-  function add(raw: unknown) {
+
+  const flatConfig = flattenConfigOptionEntries(list(config?.options));
+  const configNameCounts = new Map<string, number>();
+  for (const { raw } of flatConfig) {
+    const item = object(raw);
+    const label = string(item.name) ?? string(item.label);
+    if (label) configNameCounts.set(label, (configNameCounts.get(label) ?? 0) + 1);
+  }
+
+  function add(raw: unknown, groupName?: string) {
     const item = object(raw);
     const id = string(item.modelId) ?? string(item.value) ?? string(item.id) ?? string(raw);
-    if (!id || result.has(id) || result.size >= limit) return;
-    result.set(id, { id, label: string(item.name) ?? string(item.label) ?? id, isDefault: current === id });
+    if (!id) return;
+    const rawLabel = string(item.name) ?? string(item.label) ?? id;
+    const label = groupName && (configNameCounts.get(rawLabel) ?? 0) > 1 ? `${rawLabel} (${groupName})` : rawLabel;
+    const description = string(item.description);
+    const thinkingLevels = extractItemThinkingLevels(item);
+    const existing = result.get(id);
+    if (existing) {
+      if (!existing.description && description) existing.description = description;
+      if (!existing.thinkingLevels?.length && thinkingLevels?.length) existing.thinkingLevels = thinkingLevels;
+      if (!existing.isDefault && current === id) existing.isDefault = true;
+      return;
+    }
+    if (result.size >= limit) return;
+    result.set(id, {
+      id,
+      label,
+      ...(description ? { description } : {}),
+      isDefault: current === id,
+      ...(thinkingLevels?.length ? { thinkingLevels } : {}),
+    });
   }
-  for (const entry of list(config?.options)) {
-    const group = object(entry).options;
-    if (Array.isArray(group)) group.forEach(add);
-    else add(entry);
-  }
+
+  for (const { raw, groupName } of flatConfig) add(raw, groupName);
   for (const entry of list(models.availableModels)) add(entry);
+  for (const entry of list(models.models)) add(entry);
+
   if (current && !result.has(current)) {
     if (result.size === limit) result.delete(result.keys().next().value!);
     add(current);
   }
+
+  // Infer per-family thinking levels from effort-suffixed siblings (e.g. `gemini-4-neon-{low,medium,high,xhigh}`).
+  const familyEfforts = new Map<string, Set<string>>();
+  for (const id of result.keys()) {
+    const m = ACP_EFFORT_SUFFIX_RE.exec(id);
+    if (!m?.[1] || !m[3]) continue;
+    const stem = m[1];
+    const level = m[3].toLowerCase();
+    let set = familyEfforts.get(stem);
+    if (!set) {
+      set = new Set();
+      familyEfforts.set(stem, set);
+    }
+    set.add(level);
+  }
+  for (const [stem, levels] of familyEfforts) {
+    const base = result.get(stem);
+    if (base && !base.thinkingLevels?.length && levels.size > 0) {
+      base.thinkingLevels = ACP_EFFORT_ORDER.filter((lvl) => levels.has(lvl));
+    }
+  }
+
+  // Attach advertised session-level thought_level options to the active default model if none was declared.
+  if (current && thoughtOption) {
+    const curOpt = result.get(current);
+    if (curOpt && !curOpt.thinkingLevels?.length) {
+      const thoughtValues = flattenConfigOptionEntries(list(thoughtOption.options))
+        .map(({ raw }) => {
+          const r = object(raw);
+          return (string(r.value) ?? string(r.id) ?? string(raw))?.trim().toLowerCase();
+        })
+        .filter((v): v is string => Boolean(v));
+      if (thoughtValues.length > 0) {
+        curOpt.thinkingLevels = [...new Set(thoughtValues)];
+      }
+    }
+  }
+
   return [...result.values()];
+}
+
+function modelList(models: Json, config: Json | undefined, limit: number, thoughtOption?: Json): AcpModelOption[] {
+  return parseAcpModelCatalog(models, config, limit, thoughtOption);
+}
+
+/** Parses `agy models` (`<modelId>\t<Display Name>`) CLI output into ACP model options. */
+export function parseAgyModelsOutput(raw: string, limit = ACP_DEFAULT_LIMITS.maxModels): AcpModelOption[] {
+  const rawModels: Array<{ modelId: string; name: string }> = [];
+  for (const line of raw.split(/\r?\n/)) {
+    const clean = line.trim();
+    if (!clean || (/^model\b/i.test(clean) && !clean.includes("\t"))) continue;
+    const [idPart, ...rest] = clean.split("\t");
+    const id = idPart?.trim();
+    if (!id || /\s/.test(id)) continue;
+    const name = rest.join("\t").trim() || id;
+    rawModels.push({ modelId: id, name });
+  }
+  return parseAcpModelCatalog({ availableModels: rawModels }, undefined, limit);
+}
+
+/** Parses `opencode models --verbose` / `mimo models --verbose` output (`<provider>/<id>` + optional JSON block). */
+export function parseOpencodeVerboseModelsOutput(raw: string, limit = ACP_DEFAULT_LIMITS.maxModels): AcpModelOption[] {
+  const lines = raw.split(/\r?\n/);
+  const out: AcpModelOption[] = [];
+  const seen = new Set<string>();
+  const isValidSlug = (s: string) => {
+    const slash = s.indexOf("/");
+    return slash > 0 && slash < s.length - 1 && !/\s/.test(s) && !s.startsWith("{");
+  };
+  for (let i = 0; i < lines.length && out.length < limit; i++) {
+    const head = (lines[i] ?? "").split(" — ")[0]?.trim() ?? "";
+    if (!isValidSlug(head)) continue;
+    let meta: Json | undefined;
+    if (lines[i + 1]?.trimStart().startsWith("{")) {
+      const start = i + 1;
+      let end = start;
+      while (end < lines.length) {
+        const cur = (lines[end] ?? "").trimEnd();
+        if (cur === "}" || (end === start && cur === "{}")) break;
+        end++;
+      }
+      const block = lines.slice(start, end + 1).join("\n");
+      i = end;
+      try {
+        meta = object(JSON.parse(block));
+      } catch {
+        meta = undefined;
+      }
+    }
+    if (seen.has(head)) continue;
+    seen.add(head);
+    const name = string(meta?.name) ?? head;
+    const variantsObj = object(meta?.variants);
+    const variantKeys = Object.keys(variantsObj)
+      .map((k) => k.trim().toLowerCase())
+      .filter(Boolean);
+    out.push({
+      id: head,
+      label: name,
+      ...(variantKeys.length > 0 ? { thinkingLevels: variantKeys } : {}),
+    });
+  }
+  return out;
+}
+
+/** Parses `gemini models list -o json` CLI output into ACP model options. */
+export function parseGeminiModelsJsonOutput(raw: string, limit = ACP_DEFAULT_LIMITS.maxModels): AcpModelOption[] {
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(raw.trim());
+  } catch {
+    return [];
+  }
+  const rows = Array.isArray(parsed) ? parsed : list(object(parsed).models);
+  const out: AcpModelOption[] = [];
+  const seen = new Set<string>();
+  for (const row of rows) {
+    if (out.length >= limit) break;
+    const item = object(row);
+    const id = string(item.modelId) ?? string(item.id);
+    if (!id || seen.has(id)) continue;
+    seen.add(id);
+    const label = string(item.displayName) ?? string(item.name) ?? id;
+    const description = string(item.description);
+    out.push({ id, label, ...(description ? { description } : {}) });
+  }
+  return out;
+}
+
+/** Parses `omp models --json` CLI output into ACP model options (chat models only). */
+export function parseOmpModelsJsonOutput(raw: string, limit = ACP_DEFAULT_LIMITS.maxModels): AcpModelOption[] {
+  const trimmed = raw.trim();
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(trimmed);
+  } catch {
+    const start = trimmed.indexOf("{");
+    const end = trimmed.lastIndexOf("}");
+    if (start < 0 || end <= start) return [];
+    try {
+      parsed = JSON.parse(trimmed.slice(start, end + 1));
+    } catch {
+      return [];
+    }
+  }
+  const rows = list(object(parsed).models);
+  const out: AcpModelOption[] = [];
+  const seen = new Set<string>();
+  for (const row of rows) {
+    if (out.length >= limit) break;
+    const item = object(row);
+    if (typeof item.kind === "string" && item.kind !== "chat") continue;
+    const provider = string(item.provider);
+    const rawId = string(item.id);
+    const id = string(item.selector) ?? (provider && rawId ? `${provider}/${rawId}` : rawId);
+    if (!id || seen.has(id)) continue;
+    seen.add(id);
+    const label = string(item.name) ?? id;
+    const thinkingLevels = item.reasoning === false ? undefined : extractEffortValues(item.thinking);
+    out.push({
+      id,
+      label,
+      ...(provider ? { description: provider } : {}),
+      ...(thinkingLevels?.length ? { thinkingLevels } : {}),
+    });
+  }
+  return out;
+}
+
+/** Parses Cursor ACP `cursor/list_available_models` extension RPC response. */
+export function parseCursorListAvailableModelsResult(raw: unknown, limit = ACP_DEFAULT_LIMITS.maxModels): AcpModelOption[] {
+  const rows = list(object(raw).models);
+  const out: AcpModelOption[] = [];
+  const seen = new Set<string>();
+  for (const row of rows) {
+    if (out.length >= limit) break;
+    const item = object(row);
+    const id = string(item.value) ?? string(item.id) ?? string(item.modelId);
+    if (!id || seen.has(id)) continue;
+    seen.add(id);
+    const label = string(item.name) ?? string(item.label) ?? id;
+    const description = string(item.description);
+    const cfgOpts = list(item.configOptions).map(object);
+    const thoughtOpt = cfgOpts.find((o) => o.category === "thought_level" || o.id === "thought_level" || o.id === "effort");
+    const thinkingLevels = thoughtOpt
+      ? flattenConfigOptionEntries(list(thoughtOpt.options))
+          .map(({ raw: entry }) => {
+            const r = object(entry);
+            return (string(r.value) ?? string(r.id) ?? string(entry))?.trim().toLowerCase();
+          })
+          .filter((v): v is string => Boolean(v))
+      : undefined;
+    out.push({
+      id,
+      label,
+      ...(description ? { description } : {}),
+      ...(thinkingLevels?.length ? { thinkingLevels: [...new Set(thinkingLevels)] } : {}),
+    });
+  }
+  return out;
+}
+
+/** Parses `cursor-agent models` / `cursor-agent --list-models` CLI output. */
+export function parseCursorModelsTextOutput(raw: string, limit = ACP_DEFAULT_LIMITS.maxModels): AcpModelOption[] {
+  const out: AcpModelOption[] = [];
+  const seen = new Set<string>();
+  for (const line of raw.split(/\r?\n/)) {
+    if (out.length >= limit) break;
+    const clean = line.replace(/\x1b\[[0-9;?]*[ -/]*[@-~]/g, "").trim();
+    if (!clean || /^no models available/i.test(clean) || /^available models/i.test(clean)) continue;
+    const match = /^(?:[*-]\s+)?([a-z0-9][a-z0-9._:/-]+)\s*(?:[-–—]\s*(.+))?$/i.exec(clean);
+    const id = match?.[1]?.trim();
+    if (!id || seen.has(id)) continue;
+    seen.add(id);
+    const tail = match?.[2]?.trim() ?? "";
+    const isDefault = /\(default\)|\(current\)/i.test(tail);
+    const label = tail.replace(/\s*\((?:default|current)\)\s*/gi, "").trim() || id;
+    out.push({ id, label, ...(isDefault ? { isDefault: true } : {}) });
+  }
+  return out;
+}
+
+function runCliCommandText(
+  bin: string,
+  args: readonly string[],
+  env: NodeJS.ProcessEnv,
+  signal: AbortSignal,
+  timeoutMs = ACP_CLI_MODEL_FALLBACK_TIMEOUT_MS,
+): Promise<string> {
+  return new Promise((resolveText) => {
+    if (signal.aborted) return resolveText("");
+    const child = execFile(
+      bin,
+      [...args],
+      {
+        env,
+        timeout: timeoutMs,
+        maxBuffer: ACP_CLI_MODEL_FALLBACK_MAX_BYTES,
+        windowsHide: true,
+      },
+      (_err, stdout) => {
+        signal.removeEventListener("abort", onAbort);
+        resolveText(typeof stdout === "string" ? stdout : "");
+      },
+    );
+    const onAbort = () => {
+      try {
+        child.kill("SIGKILL");
+      } catch {
+        // ignore
+      }
+    };
+    signal.addEventListener("abort", onAbort, { once: true });
+  });
+}
+
+async function probeCliModelsFallback(
+  config: AcpHarnessConfig,
+  bin: string,
+  env: NodeJS.ProcessEnv,
+  signal: AbortSignal,
+  limit: number,
+): Promise<AcpModelOption[]> {
+  if (config.id === "antigravity") {
+    const out = await runCliCommandText(bin, ["models"], env, signal);
+    return parseAgyModelsOutput(out, limit);
+  }
+  if (config.id === "opencode" || config.id === "mimocode") {
+    const out = await runCliCommandText(bin, ["models", "--verbose"], env, signal);
+    const parsed = parseOpencodeVerboseModelsOutput(out, limit);
+    if (parsed.length > 0) return parsed;
+    const plain = await runCliCommandText(bin, ["models"], env, signal);
+    return parseOpencodeVerboseModelsOutput(plain, limit);
+  }
+  if (config.id === "gemini") {
+    const out = await runCliCommandText(bin, ["models", "list", "-o", "json"], env, signal);
+    return parseGeminiModelsJsonOutput(out, limit);
+  }
+  if (config.id === "omp") {
+    const out = await runCliCommandText(bin, ["models", "--json"], env, signal);
+    return parseOmpModelsJsonOutput(out, limit);
+  }
+  if (config.id === "cursor") {
+    const out = await runCliCommandText(bin, ["models"], env, signal);
+    return parseCursorModelsTextOutput(out, limit);
+  }
+  return [];
 }
 
 function toolStep(tool: Json): AcpToolStep {
@@ -756,7 +1252,14 @@ class AcpSession {
       (this.harness === "omp" && Boolean(system?.trim()));
     return canInject && this.system !== system;
   }
-  get catalog() { return modelList(this.models, this.option("model"), this.wire.limits.maxModels); }
+  get catalog() {
+    return modelList(
+      this.models,
+      this.option("model"),
+      this.wire.limits.maxModels,
+      this.option("thought_level", "reasoning_effort", "effort", "thinking"),
+    );
+  }
   get canSelect() { return !!this.option("model") || !!this.models.availableModels || this.capabilities.modelSelection === true; }
   get supportsImages() { return object(this.capabilities.promptCapabilities).image === true; }
   supports(name: string) {
@@ -785,7 +1288,18 @@ class AcpSession {
     this.apply(init, this.configRevision);
   }
 
-  async open(signal: AbortSignal, sessionId?: string, system?: string) {
+  async probeCursorModels(signal: AbortSignal, timeoutMs?: number): Promise<AcpModelOption[] | null> {
+    try {
+      const res = await this.wire.call("cursor/list_available_models", {}, signal, timeoutMs);
+      const parsed = parseCursorListAvailableModelsResult(res, this.wire.limits.maxModels);
+      return parsed.length > 0 ? parsed : null;
+    } catch (err) {
+      if (err instanceof Failure && err.reason === "auth_required") throw err;
+      return null;
+    }
+  }
+
+  async open(signal: AbortSignal, sessionId?: string, system?: string, timeoutMs?: number) {
     const useWireSystem = this.supports("systemPrompt");
     this.system = useWireSystem ? system : this.cliInjectedSystem;
     const systemPrompt = useWireSystem && this.system ? { mode: "append", content: [{ type: "text", text: this.system }] } : undefined;
@@ -796,11 +1310,11 @@ class AcpSession {
       if (!string(sessionId) || (!this.canLoad && !this.canResume)) throw new Failure("resume_failed");
       try {
         if (this.canLoad) {
-          data = await this.wire.call("session/load", params, signal).catch((error: unknown) => {
-            if (error instanceof Failure && error.code === METHOD_NOT_FOUND && this.canResume) return this.wire.call("session/resume", params, signal);
+          data = await this.wire.call("session/load", params, signal, timeoutMs).catch((error: unknown) => {
+            if (error instanceof Failure && error.code === METHOD_NOT_FOUND && this.canResume) return this.wire.call("session/resume", params, signal, timeoutMs);
             throw error;
           });
-        } else data = await this.wire.call("session/resume", params, signal);
+        } else data = await this.wire.call("session/resume", params, signal, timeoutMs);
       } catch (error) {
         if (reasonOf(error) === "rpc_error") throw new Failure("resume_failed");
         throw error;
@@ -808,7 +1322,7 @@ class AcpSession {
       if (data.sessionId !== undefined && data.sessionId !== sessionId) throw new Failure("resume_failed");
       this.sessionId = sessionId;
     } else {
-      data = await this.wire.call("session/new", params, signal);
+      data = await this.wire.call("session/new", params, signal, timeoutMs);
       this.sessionId = string(data.sessionId);
       if (!this.sessionId) throw new Failure("protocol_error");
     }
@@ -1295,6 +1809,7 @@ export class AcpAssistantRunner {
       id: config.id, label: config.label ?? config.id, command: config.command, args: [...(config.args ?? [])],
       available: false, supportsModelSelect: false, supportsSessionResume: false,
     };
+    let resolvedForFallback: { bin: string; displayArgs: string[] } | null = null;
     if (!this.deps.spawn) {
       const preEnv = buildOmpChildEnv(this.deps.env ?? process.env);
       const resolved = resolveHarnessExecutable(config, this.deps, preEnv);
@@ -1306,8 +1821,10 @@ export class AcpAssistantRunner {
       }
       info.command = resolved.displayCommand;
       info.args = resolved.displayArgs;
+      resolvedForFallback = { bin: resolved.bin, displayArgs: resolved.displayArgs };
     }
     const probeBudgetMs = Math.max(this.limits.rpcTimeoutMs, this.limits.probeTimeoutMs);
+    let sessionOpenTransientFailure = false;
     const probe = this.scheduleProbe(probeBudgetMs, async (signal) => {
       const launched = await launch(config, cwd, this.deps, this.limits, signal, true);
       const session = new AcpSession(config, cwd, launched.wire, launched.injectedSystem);
@@ -1317,29 +1834,79 @@ export class AcpAssistantRunner {
         info.probeStatus = "installed";
         info.version = session.version;
         info.supportsSessionResume = session.canLoad || session.canResume;
-        if (!session.catalog.length) {
-          // Some adapters only reveal choices in session/new, others require login first.
-          await session.open(signal).catch((err) => {
-            const reason = reasonOf(err);
-            if (reason === "auth_required") {
+        let models = session.catalog;
+        let cursorListed = false;
+        if (!models.length && config.id === "cursor") {
+          try {
+            const cursorModels = await session.probeCursorModels(signal, probeBudgetMs);
+            if (cursorModels && cursorModels.length > 0) {
+              models = cursorModels;
+              cursorListed = true;
+            }
+          } catch (err) {
+            if (reasonOf(err) === "auth_required") {
+              info.available = false;
               info.authRequired = true;
               info.probeStatus = "auth_required";
               info.probeError = "auth_required";
+              return info;
+            }
+          }
+        }
+        if (!models.length && !cursorListed) {
+          // Some adapters only reveal choices in session/new, others require login first.
+          await session.open(signal, undefined, undefined, probeBudgetMs).catch((err) => {
+            const reason = reasonOf(err);
+            if (reason === "auth_required") {
+              info.available = false;
+              info.authRequired = true;
+              info.probeStatus = "auth_required";
+              info.probeError = "auth_required";
+            } else {
+              sessionOpenTransientFailure = true;
             }
           });
           if (session.sessionId && session.supports("delete")) {
-            await session.wire.call("session/delete", { sessionId: session.sessionId }, signal)
+            await session.wire.call("session/delete", { sessionId: session.sessionId }, signal, probeBudgetMs)
               .then(() => { session.sessionId = undefined; }, () => {});
           }
+          models = session.catalog;
         }
-        info.models = session.catalog;
-        info.supportsModelSelect = session.canSelect;
+        if (
+          !info.authRequired &&
+          models.length === 0 &&
+          !this.deps.spawn &&
+          resolvedForFallback &&
+          !resolvedForFallback.displayArgs.includes("(builtin-acp)")
+        ) {
+          const fallbackEnv = buildOmpChildEnv(this.deps.env ?? process.env);
+          if (config.id === "antigravity" && !fallbackEnv.AGY_CLI_DISABLE_AUTO_UPDATE) {
+            fallbackEnv.AGY_CLI_DISABLE_AUTO_UPDATE = "true";
+          }
+          const cliFallback = await probeCliModelsFallback(
+            config,
+            resolvedForFallback.bin,
+            fallbackEnv,
+            signal,
+            this.limits.maxModels,
+          ).catch(() => []);
+          if (cliFallback.length > 0) {
+            models = cliFallback;
+            sessionOpenTransientFailure = false;
+          }
+        }
+        info.models = models;
+        info.supportsModelSelect = session.canSelect || models.length > 0;
         return info;
-      } finally { await session.close(); }
+      } finally {
+        await session.close();
+        launched.cleanup?.();
+      }
     }).catch((err) => {
       const reason = reasonOf(err);
       info.probeError = reason;
       if (reason === "auth_required") {
+        info.available = false;
         info.authRequired = true;
         info.probeStatus = "auth_required";
       } else if (reason === "timeout" || reason === "first_token_timeout") {
@@ -1353,8 +1920,11 @@ export class AcpAssistantRunner {
       }
       return info;
     }).then((result) => {
+      // Never poison the 5-minute catalog cache with an empty model list after a transient session/new failure.
       const ttl = result.available
-        ? this.limits.catalogTtlMs
+        ? (sessionOpenTransientFailure && !(result.models && result.models.length > 0)
+            ? this.limits.transientProbeTtlMs
+            : this.limits.catalogTtlMs)
         : result.probeStatus === "missing_binary" || result.probeStatus === "auth_required"
           ? this.limits.failedProbeTtlMs
           : this.limits.transientProbeTtlMs;

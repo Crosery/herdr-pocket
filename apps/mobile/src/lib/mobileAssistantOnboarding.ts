@@ -5,6 +5,7 @@ import {
   formatUserModelDisplayName,
   shouldEnterAssistantOnboarding,
   type AcpHarnessInfoView,
+  type AcpModelOptionView,
   type AcpProbeStatus,
   type Agent,
   type AssistantExecutionMode,
@@ -117,6 +118,7 @@ export interface MobileMergedAcpHarness {
   probed: boolean;
   available: boolean;
   version?: string;
+  models?: readonly AcpModelOptionView[];
   authRequired?: boolean;
   probeStatus?: AcpProbeStatus;
   probeError?: string;
@@ -139,6 +141,7 @@ export function mergeMobileAcpHarnesses(
       probed: hasLive && Boolean(live),
       available: Boolean(live?.available),
       version: live?.version,
+      ...(live?.models?.length ? { models: live.models } : {}),
       ...(live?.authRequired ? { authRequired: true } : {}),
       ...(live?.probeStatus ? { probeStatus: live.probeStatus } : {}),
       ...(live?.probeError ? { probeError: live.probeError } : {}),
@@ -156,6 +159,7 @@ export function mergeMobileAcpHarnesses(
         probed: true,
         available: live.available,
         version: live.version,
+        ...(live.models?.length ? { models: live.models } : {}),
         ...(live.authRequired ? { authRequired: true } : {}),
         ...(live.probeStatus ? { probeStatus: live.probeStatus } : {}),
         ...(live.probeError ? { probeError: live.probeError } : {}),

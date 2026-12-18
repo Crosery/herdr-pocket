@@ -23,6 +23,7 @@ import {
   formatAcpProbeStatus,
   type AcpFallbackCandidate,
   type AcpHarnessInfoView,
+  type AcpModelOptionView,
   type AcpProbeStatus,
   type AssistantAcpConfig,
   type AssistantConfigView,
@@ -64,6 +65,7 @@ export interface MergedAcpHarnessOption {
   probed: boolean;
   available: boolean;
   version?: string;
+  models?: readonly AcpModelOptionView[];
   authRequired?: boolean;
   probeStatus?: AcpProbeStatus;
   probeError?: string;
@@ -84,6 +86,7 @@ export function mergeAcpHarnessCatalog(harnesses: readonly AcpHarnessInfoView[])
       probed: hasLive && Boolean(live),
       available: Boolean(live?.available),
       version: live?.version,
+      ...(live?.models?.length ? { models: live.models } : {}),
       ...(live?.authRequired ? { authRequired: true } : {}),
       ...(live?.probeStatus ? { probeStatus: live.probeStatus } : {}),
       ...(live?.probeError ? { probeError: live.probeError } : {}),
@@ -101,6 +104,7 @@ export function mergeAcpHarnessCatalog(harnesses: readonly AcpHarnessInfoView[])
         probed: true,
         available: live.available,
         version: live.version,
+        ...(live.models?.length ? { models: live.models } : {}),
         ...(live.authRequired ? { authRequired: true } : {}),
         ...(live.probeStatus ? { probeStatus: live.probeStatus } : {}),
         ...(live.probeError ? { probeError: live.probeError } : {}),

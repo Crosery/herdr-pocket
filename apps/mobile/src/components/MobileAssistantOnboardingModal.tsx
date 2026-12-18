@@ -16,7 +16,11 @@ import * as Haptics from "expo-haptics";
 import { router } from "expo-router";
 import {
   ACP_EFFORT_STOPS,
+  ACP_INLINE_INITIAL_VISIBLE_MODELS,
+  ACP_INLINE_SEARCH_THRESHOLD,
+  ACP_PICKER_PAGE_INCREMENT,
   PROVIDER_PRESETS,
+  filterAndWindowAcpModels,
   formatAcpHarnessLabel,
   formatAcpProbeStatus,
   formatUserModelDisplayName,
@@ -235,9 +239,23 @@ export function MobileAssistantOnboardingModal() {
     void scanHarnesses(false);
   }, [scanHarnesses, step, visible]);
 
+  const [modelSearch, setModelSearch] = useState("");
+  const [modelVisibleLimit, setModelVisibleLimit] = useState<number>(ACP_INLINE_INITIAL_VISIBLE_MODELS);
+
+  useEffect(() => {
+    setModelSearch("");
+    setModelVisibleLimit(ACP_INLINE_INITIAL_VISIBLE_MODELS);
+  }, [acpHarness]);
+
   useEffect(() => {
     if (!visible || step !== "engine" || execMode !== "acp" || !acpHarness || onlineHosts.length === 0) return;
     let cancelled = false;
+    const fromScan = harnesses.find((h) => h.id === acpHarness)?.models;
+    if (fromScan && fromScan.length > 0) {
+      setLiveModels(fromScan);
+      setLoadingModels(false);
+      return;
+    }
     setLoadingModels(true);
     void fetchAcpModels(acpHarness, acpDeviceId || undefined, false)
       .then((res) => {
@@ -252,7 +270,7 @@ export function MobileAssistantOnboardingModal() {
     return () => {
       cancelled = true;
     };
-  }, [acpDeviceId, acpHarness, execMode, onlineHosts.length, step, visible]);
+  }, [acpDeviceId, acpHarness, execMode, harnesses, onlineHosts.length, step, visible]);
 
   useEffect(() => {
     if (!visible || step !== "ready") return;
@@ -296,6 +314,15 @@ export function MobileAssistantOnboardingModal() {
   const modelChoices = useMemo(
     () => mergeAcpHarnessModelChoices(acpHarness, liveModels, acpModel),
     [acpHarness, acpModel, liveModels],
+  );
+  const windowedModels = useMemo(
+    () =>
+      filterAndWindowAcpModels(modelChoices, {
+        query: modelSearch,
+        limit: modelVisibleLimit,
+        selectedId: acpModel,
+      }),
+    [acpModel, modelChoices, modelSearch, modelVisibleLimit],
   );
   const supportsEffort = useMemo(
     () => getCommonAcpHarnessEntry(acpHarness)?.supportsEffort !== false,
@@ -1006,9 +1033,31 @@ export function MobileAssistantOnboardingModal() {
                           >
                             <Text style={{ fontFamily: fonts.bodyBold, fontSize: 13, color: p.ink }}>
                               {formatAcpHarnessLabel(acpHarness)} · 选择模型
+                              {modelChoices.length > 0 ? `（${modelChoices.length}）` : ""}
                             </Text>
                             {loadingModels ? <PocketSpinner size={14} /> : null}
                           </View>
+                          {modelChoices.length > ACP_INLINE_SEARCH_THRESHOLD ? (
+                            <View style={{ paddingHorizontal: space.md, paddingBottom: 8 }}>
+                              <TextInput
+                                value={modelSearch}
+                                onChangeText={setModelSearch}
+                                placeholder={`搜索 ${modelChoices.length} 个模型…`}
+                                placeholderTextColor={p.faint}
+                                style={{
+                                  fontFamily: fonts.body,
+                                  fontSize: 13,
+                                  color: p.ink,
+                                  backgroundColor: p.surface2,
+                                  borderRadius: radius.sm,
+                                  borderWidth: 1,
+                                  borderColor: p.divider,
+                                  paddingHorizontal: 10,
+                                  paddingVertical: 7,
+                                }}
+                              />
+                            </View>
+                          ) : null}
                           <RowDivider />
                           <Pressable
                             accessibilityRole="radio"
@@ -1035,8 +1084,9 @@ export function MobileAssistantOnboardingModal() {
                               <MaterialCommunityIcons name="check" size={18} color={p.accentText} />
                             ) : null}
                           </Pressable>
-                          {modelChoices.slice(0, 8).map((m) => {
+                          {windowedModels.items.map((m) => {
                             const active = acpModel === m.id;
+                            const displayLabel = m.label || formatUserModelDisplayName(m.id, { harnessId: acpHarness });
                             return (
                               <View key={m.id}>
                                 <RowDivider />
@@ -1058,7 +1108,7 @@ export function MobileAssistantOnboardingModal() {
                                       numberOfLines={1}
                                       style={{ fontFamily: fonts.bodySemi, fontSize: 13.5, color: p.ink }}
                                     >
-                                      {formatUserModelDisplayName(m.label || m.id, { harnessId: acpHarness })}
+                                      {displayLabel}
                                     </Text>
                                     {m.detail ? (
                                       <Text numberOfLines={1} style={{ fontSize: 12, color: p.muted }}>
@@ -1073,6 +1123,23 @@ export function MobileAssistantOnboardingModal() {
                               </View>
                             );
                           })}
+                          {windowedModels.truncated ? (
+                            <View>
+                              <RowDivider />
+                              <Pressable
+                                onPress={() => setModelVisibleLimit((prev) => prev + ACP_PICKER_PAGE_INCREMENT)}
+                                style={{
+                                  paddingHorizontal: space.md,
+                                  paddingVertical: 11,
+                                  alignItems: "center",
+                                }}
+                              >
+                                <Text style={{ fontFamily: fonts.bodySemi, fontSize: 13, color: p.accentText }}>
+                                  展开更多（剩余 {windowedModels.remainingCount} 个模型）
+                                </Text>
+                              </Pressable>
+                            </View>
+                          ) : null}
                         </Card>
 
                         {/* 5-stop effort selector */}
