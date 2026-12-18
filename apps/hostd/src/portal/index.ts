@@ -385,6 +385,7 @@ export class PortalManager {
     pixelWidth: number,
     pixelHeight: number,
     source: "opencu" | "os_capture",
+    authoritativeBounds?: { width: number; height: number } | null,
   ): {
     width: number;
     height: number;
@@ -402,7 +403,26 @@ export class PortalManager {
     let logicalHeight = prevLogicalH && prevLogicalH > 0 ? prevLogicalH : pixelHeight;
     let displayScale = prevScale && prevScale > 0 ? prevScale : 1;
 
-    if (prevLogicalW && prevLogicalH) {
+    const hasAuthoritativeBounds =
+      Boolean(authoritativeBounds) &&
+      Number.isFinite(authoritativeBounds!.width) &&
+      Number.isFinite(authoritativeBounds!.height) &&
+      authoritativeBounds!.width > 0 &&
+      authoritativeBounds!.height > 0;
+
+    if (hasAuthoritativeBounds) {
+      // Authoritative logical OS window bounds remain invariant across PiP/Tab/Modal/ABR maxWidth changes.
+      logicalWidth = Math.max(1, Math.round(authoritativeBounds!.width));
+      logicalHeight = Math.max(1, Math.round(authoritativeBounds!.height));
+      const scaleEstimate = pixelWidth / Math.max(1, logicalWidth);
+      if (scaleEstimate >= 1.75) {
+        displayScale = 2;
+      } else if (prevScale && prevScale >= 1 && Math.abs(logicalWidth - (prevLogicalW ?? 0)) <= 2 && Math.abs(logicalHeight - (prevLogicalH ?? 0)) <= 2) {
+        displayScale = prevScale;
+      } else {
+        displayScale = 1;
+      }
+    } else if (prevLogicalW && prevLogicalH) {
       const prevCanonicalW = Math.round(prevLogicalW * displayScale);
       const prevCanonicalH = Math.round(prevLogicalH * displayScale);
       // 1x downsampled capture of an existing 2x Retina window (exact half size within 2px rounding)
@@ -1507,6 +1527,9 @@ export class PortalManager {
           this.syncItemStreamError(item, undefined);
           item.width = frame.width;
           item.height = frame.height;
+          item.logicalWidth = frame.width;
+          item.logicalHeight = frame.height;
+          item.displayScale = 1;
           if (frame.cursor?.at !== item.aiBrowserCursor?.at) {
             item.aiBrowserCursor = frame.cursor;
             item.aiBrowserOwnership = "agentWorking";
@@ -1520,6 +1543,9 @@ export class PortalManager {
             data: frame.data,
             width: frame.width,
             height: frame.height,
+            logicalWidth: frame.width,
+            logicalHeight: frame.height,
+            displayScale: 1,
             at: Date.now(),
           };
         })
@@ -1688,7 +1714,7 @@ export class PortalManager {
         return { frame: null, item, unchanged: true, nativeSeq: cap.nativeSeq };
       }
       const dataStr = opts?.skipBase64 ? "" : cap.data || (cap.rawBytes ? cap.rawBytes.toString("base64") : "");
-      const geom = this.applyCanonicalFrameGeometry(item, cap.width, cap.height, "os_capture");
+      const geom = this.applyCanonicalFrameGeometry(item, cap.width, cap.height, "os_capture", cap.bounds);
       const frame: PortalFramePayload = {
         portalId,
         seq: ++this.windowSeq,
@@ -2785,7 +2811,18 @@ export class PortalManager {
 
   private pushWindowPortalUpdate(
     existing: PortalItem,
-    opts: { title?: string; url?: string; cap: { mime: "image/jpeg" | "image/png"; data: string; rawBytes?: Buffer; width: number; height: number } },
+    opts: {
+      title?: string;
+      url?: string;
+      cap: {
+        mime: "image/jpeg" | "image/png";
+        data: string;
+        rawBytes?: Buffer;
+        width: number;
+        height: number;
+        bounds?: { x: number; y: number; width: number; height: number };
+      };
+    },
     action: "opened" | "updated" = "opened",
   ): void {
     const now = Date.now();
@@ -2794,8 +2831,7 @@ export class PortalManager {
       existing.url = opts.url;
       existing.subtitle = opts.url;
     }
-    existing.width = opts.cap.width;
-    existing.height = opts.cap.height;
+    const geom = this.applyCanonicalFrameGeometry(existing, opts.cap.width, opts.cap.height, "os_capture", opts.cap.bounds);
     if (action === "opened") {
       existing.updatedAt = now;
     }
@@ -2806,8 +2842,12 @@ export class PortalManager {
       mime: opts.cap.mime,
       data: opts.cap.data,
       ...(opts.cap.rawBytes ? { rawBytes: opts.cap.rawBytes, byteLength: opts.cap.rawBytes.byteLength } : {}),
-      width: opts.cap.width,
-      height: opts.cap.height,
+      width: geom.width,
+      height: geom.height,
+      logicalWidth: geom.logicalWidth,
+      logicalHeight: geom.logicalHeight,
+      displayScale: geom.displayScale,
+      geometryEpoch: geom.geometryEpoch,
       url: existing.url,
       title: existing.title,
       at: now,
@@ -3281,6 +3321,12 @@ export class PortalManager {
 
     const allSpaces = await this.queryEgoSpaces(binding.serverName);
     if (binding !== this.egoBindings.get(agent.key)) return null;
+    const existingConfirmed = binding.portalId ? this.items.get(binding.portalId) : undefined;
+    if (allSpaces.length === 0 && binding.confirmedInEgoLite && existingConfirmed) {
+      // Transient empty ego-browser CLI response (e.g. brief timeout): preserve existing pagePreview & windowId
+      // rather than flapping between page-only CDP capture, OS window capture, and blank placeholder.
+      return existingConfirmed;
+    }
     const claimedByOthers = new Set<number>();
     for (const [k, other] of this.egoBindings) {
       if (k !== agent.key && other.serverName === binding.serverName && other.spaceId !== undefined && other.confirmedInEgoLite) claimedByOthers.add(other.spaceId);

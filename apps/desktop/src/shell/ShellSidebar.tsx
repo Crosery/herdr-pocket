@@ -47,7 +47,7 @@ import {
   subscribeSpaceDrag,
 } from "../lib/fileDrag";
 import { assistantStore } from "../lib/assistant";
-import { assistantAvatarStore, resolveAssistantAvatarAsset } from "../lib/assistantAvatarStore";
+import { assistantAvatarStore, resolveCustomAvatarDataUrl, resolveSidebarAssistantAvatarSrc } from "../lib/assistantAvatarStore";
 import { hasWorkingSubagents, isOnlySubagentsWorking, lastChange, listGroup, shortAgo, type ListGroup } from "./agentInfo";
 import { pullHostDocNow } from "./herdrDocSync";
 import { formatSidebarAgentRow } from "./sidebarAgentRow";
@@ -1006,6 +1006,13 @@ export const ShellSidebar = memo(function ShellSidebar({
   const workbenchMode = shellStore.use((s) => s.workbenchMode);
   const assistantUnread = assistantStore.use((s) => s.unread);
   const assistantAvatarId = assistantAvatarStore.use((s) => s.avatarId);
+  const assistantCustomAvatars = assistantAvatarStore.use((s) => s.customAvatars);
+  const sidebarAssistantAvatarSrc = useMemo(() => {
+    const customUrl = assistantAvatarId.startsWith("custom:")
+      ? (assistantCustomAvatars.find((c) => c.id === assistantAvatarId)?.dataUrl ?? resolveCustomAvatarDataUrl(assistantAvatarId))
+      : null;
+    return resolveSidebarAssistantAvatarSrc(assistantAvatarId, assetUrl, customUrl);
+  }, [assistantAvatarId, assistantCustomAvatars]);
   const activeSpaceDrag = useSyncExternalStore(subscribeSpaceDrag, getActiveSpaceDrag, () => null);
   const [folderDropOverId, setFolderDropOverId] = useState<string | null>(null);
   const [dragOutOverMachineId, setDragOutOverMachineId] = useState<string | null>(null);
@@ -1661,7 +1668,7 @@ export const ShellSidebar = memo(function ShellSidebar({
           onClick={() => setWorkbenchMode("assistant")}
         >
           <span className="v3-primary-mascot" aria-hidden="true">
-            <img src={assetUrl(resolveAssistantAvatarAsset(assistantAvatarId))} alt="" width={18} height={18} />
+            <img src={sidebarAssistantAvatarSrc} alt="" width={18} height={18} draggable={false} decoding="sync" />
           </span>
           {collapsed ? null : <span className="grow truncate">助理</span>}
           {!collapsed && assistantUnread > 0 ? (

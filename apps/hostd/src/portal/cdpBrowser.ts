@@ -674,6 +674,53 @@ export function shouldFilterTransientScreenshotScreencastFrame(input: {
   );
 }
 
+/**
+ * Structural backing-surface screencast echo filter used by `CdpSession.isScreenshotSurface()`.
+ *
+ * Uses structural causality (`screenshotActiveCount > 0`, `awaitingPostScreenshotViewportFrame`,
+ * or `hasSharpenedJpeg`) instead of magic time windows, handles immediate post-`setViewport()`
+ * `captureOnce(true)` echoes (`hasExplicitViewport` before `lastCastMatchedViewport` flips true),
+ * protects during `isLoading`, and tolerates ±1px floor/round/ceil backing-pixel rounding.
+ */
+export function shouldFilterBackingSurfaceEchoFrame(input: {
+  meta?: { deviceWidth?: number; deviceHeight?: number };
+  viewportW: number;
+  viewportH: number;
+  viewportDpr?: number;
+  backingScale?: number;
+  hasSharpenedJpeg: boolean;
+  screenshotActiveCount: number;
+  awaitingPostScreenshotViewportFrame: boolean;
+  lastCastMatchedViewport: boolean;
+  castSeenForCurrentViewport?: boolean;
+  hasExplicitViewport: boolean;
+  managedExternally: boolean;
+  isLoading: boolean;
+}): boolean {
+  if (input.managedExternally) return false;
+  const viewportProven =
+    input.lastCastMatchedViewport ||
+    (input.hasExplicitViewport && !input.castSeenForCurrentViewport);
+  if (!viewportProven) return false;
+  const inScreenshotEchoCycle =
+    input.hasSharpenedJpeg ||
+    input.screenshotActiveCount > 0 ||
+    input.awaitingPostScreenshotViewportFrame;
+  if (!inScreenshotEchoCycle) return false;
+  const dw = input.meta?.deviceWidth;
+  const dh = input.meta?.deviceHeight;
+  if (typeof dw !== "number" || typeof dh !== "number" || dw <= 0 || dh <= 0) return false;
+  const dpr = input.viewportDpr ?? 1;
+  const backing = input.backingScale ?? 2;
+  const scale = backing > 0 ? dpr / backing : 1;
+  if (!(scale > 0 && scale < 1)) return false;
+  const expectedW = input.viewportW * scale;
+  const expectedH = input.viewportH * scale;
+  const matchesWidth = dw === Math.floor(expectedW) || dw === Math.ceil(expectedW);
+  const matchesHeight = dh === Math.floor(expectedH) || dh === Math.ceil(expectedH);
+  return dw < input.viewportW && dh < input.viewportH && matchesWidth && matchesHeight;
+}
+
 interface CachedBinaryDiscovery {
   key: string;
   expiresAt: number;
@@ -1186,6 +1233,7 @@ export class CdpSession {
   private listenerSessionGen = 0;
   private screenshotInflight = new Map<string, Promise<string>>();
   private screenshotActiveCount = 0;
+  private awaitingPostScreenshotViewportFrame = false;
   private lastScreenshotAt = 0;
   private captureQueue: Promise<void> = Promise.resolve();
   private activeCapture: Promise<void> | null = null;
@@ -1208,6 +1256,7 @@ export class CdpSession {
   private settleSharpTimer: NodeJS.Timeout | null = null;
   private sharpenedJpeg?: string;
   private lastCastMatchedViewport = false;
+  private castSeenForCurrentViewport = false;
   private lastCastTime?: { source: number; received: number };
   private readonly backingScale: 1 | 2;
   private hasExplicitViewport = false;
@@ -1268,8 +1317,10 @@ export class CdpSession {
   private applyViewport(width: number, height: number, dpr: number): void {
     // CDP input and portal metadata use CSS pixels. Only the stream is sized in physical pixels.
     this.sharpenedJpeg = undefined;
+    this.awaitingPostScreenshotViewportFrame = false;
     this.lastScreenshotAt = 0;
     this.lastCastMatchedViewport = false;
+    this.castSeenForCurrentViewport = false;
     this.viewportW = width;
     this.viewportH = height;
     this.viewportDpr = dpr;
@@ -1279,6 +1330,7 @@ export class CdpSession {
   /** Marks the start of a navigation or popup transition so pure-white initial frames do not blank the stage. */
   markTransitionStart(hadPriorFrame = false): void {
     this.sharpenedJpeg = undefined;
+    this.awaitingPostScreenshotViewportFrame = false;
     this.lastScreenshotAt = 0;
     this.isLoading = true;
     this.transitionStartedAt = Date.now();
@@ -1429,6 +1481,25 @@ export class CdpSession {
   // different JPEG, sometimes delivered after the screenshot. Only filter this
   // exact geometry when the live stream proved the emulated viewport beforehand.
   private isScreenshotSurface(meta?: ScreencastMetadata): boolean {
+    if (
+      shouldFilterBackingSurfaceEchoFrame({
+        meta,
+        viewportW: this.viewportW,
+        viewportH: this.viewportH,
+        viewportDpr: this.viewportDpr,
+        backingScale: this.backingScale,
+        hasSharpenedJpeg: Boolean(this.sharpenedJpeg),
+        screenshotActiveCount: this.screenshotActiveCount,
+        awaitingPostScreenshotViewportFrame: this.awaitingPostScreenshotViewportFrame,
+        lastCastMatchedViewport: this.lastCastMatchedViewport,
+        castSeenForCurrentViewport: this.castSeenForCurrentViewport,
+        hasExplicitViewport: this.hasExplicitViewport,
+        managedExternally: this.managedExternally,
+        isLoading: this.isLoading,
+      })
+    ) {
+      return true;
+    }
     const msSinceLastScreenshot =
       this.lastScreenshotAt > 0 ? Math.max(0, Date.now() - this.lastScreenshotAt) : Number.POSITIVE_INFINITY;
     return shouldFilterTransientScreenshotScreencastFrame({
@@ -1459,7 +1530,16 @@ export class CdpSession {
       frame.canGoForward === this.canGoForward
     ) return false;
     this.sharpenedJpeg = undefined;
-    this.lastCastMatchedViewport = meta?.deviceWidth === this.viewportW && meta.deviceHeight === this.viewportH;
+    this.castSeenForCurrentViewport = true;
+    const matchedViewport =
+      typeof meta?.deviceWidth === "number" &&
+      typeof meta?.deviceHeight === "number" &&
+      meta.deviceWidth === this.viewportW &&
+      meta.deviceHeight === this.viewportH;
+    this.lastCastMatchedViewport = matchedViewport;
+    if (matchedViewport && this.screenshotActiveCount === 0) {
+      this.awaitingPostScreenshotViewportFrame = false;
+    }
     return true;
   }
 
@@ -2714,6 +2794,7 @@ export class CdpSession {
 
     const run = this.enqueueCapture(async () => {
       this.screenshotActiveCount += 1;
+      this.awaitingPostScreenshotViewportFrame = true;
       try {
         const r = await this.cdp(
           "Page.captureScreenshot",
@@ -2767,6 +2848,7 @@ export class CdpSession {
       const remaining = deadline - Date.now();
       if (remaining < 150) return null;
       this.screenshotActiveCount += 1;
+      this.awaitingPostScreenshotViewportFrame = true;
       try {
         const r = await this.cdp(
           "Page.captureScreenshot",
@@ -3169,6 +3251,7 @@ export class CdpSession {
         return this.latestFrame;
       }
       this.screenshotActiveCount += 1;
+      this.awaitingPostScreenshotViewportFrame = true;
       try {
         let mime: "image/jpeg" | "image/png" = wantPng ? "image/png" : "image/jpeg";
         let r: { data?: string } | undefined;

@@ -52,7 +52,7 @@ import {
 import { allAgents, liveStore, lookupAgentByKey, settingsStore } from "../lib/store";
 import { openPortalTab, openWebTab, shellStore, tabLeaves } from "../shell/shellStore";
 import { createLatestFrameQueue } from "../lib/previewFrames";
-import { computePortalFrameRect, type ContainedFrameRect } from "../lib/portalStageCoords";
+import { computePortalFrameRect, resolvePortalFrameLayoutDims, type ContainedFrameRect } from "../lib/portalStageCoords";
 import { AiBrowserCursorOverlay } from "./AiBrowserCursorOverlay";
 import { PocketButton, PocketIconButton, PocketHintButton, PocketTooltip } from "./PocketUI";
 
@@ -474,14 +474,19 @@ function PortalMiniCard({
     let width = 0, height = 0, imageWidth = 0, imageHeight = 0;
     let rect: ContainedFrameRect;
     let lastSeq = -1;
+    let latestFrameMeta: PortalFramePayload | undefined = frame;
     const samples: number[] = [];
     latestSourceRef.current = bitmapCacheRef.current.get(item.id) ?? null;
     const draw = () => {
       const src = latestSourceRef.current;
       if (!src || !width || !height) return;
-      if (imageWidth !== src.width || imageHeight !== src.height) {
-        imageWidth = src.width;
-        imageHeight = src.height;
+      const layoutDims = resolvePortalFrameLayoutDims(latestFrameMeta, {
+        width: src.width,
+        height: src.height,
+      });
+      if (imageWidth !== layoutDims.width || imageHeight !== layoutDims.height) {
+        imageWidth = layoutDims.width;
+        imageHeight = layoutDims.height;
         rect = computePortalFrameRect({ stageWidth: width, stageHeight: height, contentWidth: imageWidth, contentHeight: imageHeight });
         setStageRect(rect);
       }
@@ -504,7 +509,8 @@ function PortalMiniCard({
     resize();
     const observer = typeof ResizeObserver !== "undefined" ? new ResizeObserver(resize) : null;
     observer?.observe(el);
-    const queue = createLatestFrameQueue(decodePreview, (_, bitmap) => {
+    const queue = createLatestFrameQueue(decodePreview, (decodedFrame, bitmap) => {
+      latestFrameMeta = decodedFrame;
       latestSourceRef.current = bitmap;
       putBitmapCache(bitmapCacheRef.current, item.id, bitmap);
       draw();
