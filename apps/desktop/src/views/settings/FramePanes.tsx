@@ -8,7 +8,7 @@ import { PortalViewerModal } from "../../components/PortalViewerModal";
 import { PocketBadge, PocketButton, PocketInput, PocketSelect, PocketSwitch, useToast } from "../../components/PocketUI";
 import { LocalHostDeps } from "../../components/LocalHostDeps";
 import { HrpCliSection } from "../../components/HrpCliSection";
-import { ActiveFileIconThemeRow, ActiveThemeRow } from "../../components/ThemeStorePanel";
+import { ActiveAgentIconThemeRow, ActiveFileIconThemeRow, ActiveThemeRow } from "../../components/ThemeStorePanel";
 import { StatusIndicatorGlyph, StatusIndicatorSkinPicker } from "../../components/StatusIndicator";
 import { CompactTraceStyleControl } from "../../components/CompactTraceViewport";
 import { COMPACT_TRACE_STYLE_OPTIONS, useCompactTraceStyle } from "../../lib/compactTraceMode";
@@ -946,6 +946,7 @@ export function LookPane() {
       <ThemeRow />
       <ActiveThemeRow onOpenMarketplace={() => openSettingsFrame("plugins", "themes")} />
       <ActiveFileIconThemeRow onOpenMarketplace={() => openSettingsFrame("plugins", "icon-themes")} />
+      <ActiveAgentIconThemeRow onOpenMarketplace={() => openSettingsFrame("plugins", "icon-themes")} />
       <StatusIndicatorSkinPicker />
       <H5LayoutModeRow />
       <SetHeading>大小与字体</SetHeading>

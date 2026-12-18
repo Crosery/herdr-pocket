@@ -4,8 +4,16 @@ import { Text } from "react-native-paper";
 import { router, useIsFocused, type Href } from "expo-router";
 import { useSafeAreaInsets } from "react-native-safe-area-context";
 import { MaterialCommunityIcons } from "@expo/vector-icons";
-import { PROTOCOL_VERSION, isPrereleaseVersion, normalizeStatusIndicatorSkin, type PortalDisplayMode } from "@herdr-pocket/protocol";
-import { Card, PageBackground, PageTitle, SectionHeader } from "../../components/ui";
+import {
+  BUILTIN_AGENT_ICON_THEMES,
+  DEFAULT_AGENT_ICON_PREVIEW_HARNESSES,
+  PROTOCOL_VERSION,
+  isPrereleaseVersion,
+  normalizeAgentIconThemeId,
+  normalizeStatusIndicatorSkin,
+  type PortalDisplayMode,
+} from "@herdr-pocket/protocol";
+import { Card, HarnessAvatar, PageBackground, PageTitle, SectionHeader } from "../../components/ui";
 import { Row, RowDivider as Divider, Toggle, type RowIcon as IconName } from "../../components/rows";
 import { ConfigSnackbar } from "../../components/configParts";
 import { PocketDialog, PocketProgress, PocketSheet, PocketSpinner } from "../../components/pocket";
@@ -214,6 +222,8 @@ export default function SettingsScreen() {
           </Row>
           <Divider />
           <ColorThemePickerRow />
+          <Divider />
+          <AgentIconThemePickerRow />
           <Divider />
           <StatusIndicatorSkinPickerRow />
           <Divider />
@@ -570,6 +580,80 @@ function ColorThemePickerRow() {
                   </Text>
                 </View>
                 {selected ? <MaterialCommunityIcons name="check" size={18} color={p.primary} /> : null}
+              </Pressable>
+            );
+          })}
+        </View>
+      </PocketSheet>
+    </>
+  );
+}
+
+function AgentIconThemePickerRow() {
+  const p = usePalette();
+  const [open, setOpen] = useState(false);
+  const activeId = normalizeAgentIconThemeId(useSettings((s) => s.agentIconTheme));
+  const set = useSettings((s) => s.set);
+  const activePack = BUILTIN_AGENT_ICON_THEMES.find((t) => t.id === activeId) ?? BUILTIN_AGENT_ICON_THEMES[0]!;
+
+  return (
+    <>
+      <Row
+        icon="robot-outline"
+        title="智能体图标主题"
+        sub={activePack.nameZh}
+        right={
+          <View style={{ flexDirection: "row", alignItems: "center", gap: 4 }}>
+            {DEFAULT_AGENT_ICON_PREVIEW_HARNESSES.slice(0, 4).map((h) => (
+              <HarnessAvatar key={h} harness={h} isShell={h === "shell"} size={18} themeId={activeId} />
+            ))}
+          </View>
+        }
+        onPress={() => setOpen(true)}
+      />
+      <PocketSheet visible={open} onDismiss={() => setOpen(false)} title="智能体图标主题">
+        <View style={{ gap: space.sm }}>
+          {BUILTIN_AGENT_ICON_THEMES.map((pack) => {
+            const selected = activeId === pack.id;
+            const previewIds = pack.previewHarnesses.length
+              ? pack.previewHarnesses.slice(0, 6)
+              : DEFAULT_AGENT_ICON_PREVIEW_HARNESSES;
+            return (
+              <Pressable
+                key={pack.id}
+                accessibilityRole="radio"
+                accessibilityState={{ checked: selected }}
+                onPress={() => {
+                  set({ agentIconTheme: pack.id });
+                  void pushGlobalAppearanceSettings({ agentIconTheme: pack.id });
+                  setOpen(false);
+                }}
+                style={{
+                  borderRadius: radius.md,
+                  borderWidth: selected ? 1.5 : 1,
+                  borderColor: selected ? p.primary : p.divider,
+                  backgroundColor: selected ? p.accentContainer : p.surface2,
+                  paddingHorizontal: space.md,
+                  paddingVertical: space.sm,
+                  gap: 6,
+                }}
+              >
+                <View style={{ flexDirection: "row", alignItems: "center", justifyContent: "space-between", gap: space.sm }}>
+                  <View style={{ flex: 1, minWidth: 0 }}>
+                    <Text numberOfLines={1} style={{ fontFamily: fonts.bodyBold, fontSize: 14, color: p.ink }}>
+                      {pack.nameZh}
+                    </Text>
+                    <Text numberOfLines={1} style={{ fontSize: 11.5, color: p.muted }}>
+                      {pack.name} · {pack.descriptionZh}
+                    </Text>
+                  </View>
+                  {selected ? <MaterialCommunityIcons name="check" size={18} color={p.primary} /> : null}
+                </View>
+                <View style={{ flexDirection: "row", alignItems: "center", gap: 6 }}>
+                  {previewIds.map((h) => (
+                    <HarnessAvatar key={h} harness={h} isShell={h === "shell"} size={22} themeId={pack.id} />
+                  ))}
+                </View>
               </Pressable>
             );
           })}

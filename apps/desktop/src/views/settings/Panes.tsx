@@ -16,7 +16,7 @@ import {
 import { PocketBadge, PocketButton, PocketIconButton, PocketInput, PocketSelect, PocketSwitch, PocketTextarea, useToast, type SelectOption } from "../../components/PocketUI";
 import { openInteractiveTutorialReplay } from "../../components/TutorialSandboxStage";
 import { H5InstallAppCard } from "../../components/H5InstallAppCard";
-import { ActiveFileIconThemeRow, ActiveThemeRow } from "../../components/ThemeStorePanel";
+import { ActiveAgentIconThemeRow, ActiveFileIconThemeRow, ActiveThemeRow } from "../../components/ThemeStorePanel";
 import { StatusIndicatorSkinPicker } from "../../components/StatusIndicator";
 import { LocalHostDeps } from "../../components/LocalHostDeps";
 import { CookieImportButton } from "../../components/CookieImport";
@@ -286,6 +286,7 @@ export function GeneralPane({ onReopenGuide }: { onReopenGuide: () => void }) {
       <ThemeRow />
       <ActiveThemeRow />
       <ActiveFileIconThemeRow />
+      <ActiveAgentIconThemeRow />
       <StatusIndicatorSkinPicker />
       <H5LayoutModeRow />
       <H5InstallAppCard />

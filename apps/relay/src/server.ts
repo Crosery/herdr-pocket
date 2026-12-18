@@ -12,6 +12,7 @@ import {
   isJoinId,
   isPairCode,
   joinLink,
+  normalizeSyncedAgentIconThemeId,
   normalizeSyncedAssistantCustomName,
   normalizeSyncedAvatarId,
   pairLink,
@@ -1856,6 +1857,7 @@ export class Relay {
         const hasAvatarId = Object.hasOwn(body, "avatarId");
         const hasCustomName = Object.hasOwn(body, "customName");
         const hasStatusIndicatorSkin = Object.hasOwn(body, "statusIndicatorSkin");
+        const hasAgentIconTheme = Object.hasOwn(body, "agentIconTheme");
         if (hasConfirm && body.confirm !== "never" && body.confirm !== "always") {
           sendError(res, 400, "bad_request", "confirm 需要是 never 或 always");
           return;
@@ -1886,8 +1888,23 @@ export class Relay {
           sendError(res, 400, "bad_request", `statusIndicatorSkin 需要是 ${STATUS_INDICATOR_SKINS.join(" / ")} 之一`);
           return;
         }
-        if (!hasConfirm && !hasPlugins && !hasWebhooks && !hasAvatarId && !hasCustomName && !hasStatusIndicatorSkin) {
-          sendError(res, 400, "bad_request", "至少需要传入 confirm、plugins、webhooks、avatarId、customName 或 statusIndicatorSkin");
+        const normalizedAgentIconTheme = hasAgentIconTheme
+          ? normalizeSyncedAgentIconThemeId(body.agentIconTheme)
+          : undefined;
+        if (hasAgentIconTheme && normalizedAgentIconTheme === undefined) {
+          sendError(res, 400, "bad_request", "agentIconTheme 格式无效");
+          return;
+        }
+        if (
+          !hasConfirm &&
+          !hasPlugins &&
+          !hasWebhooks &&
+          !hasAvatarId &&
+          !hasCustomName &&
+          !hasStatusIndicatorSkin &&
+          !hasAgentIconTheme
+        ) {
+          sendError(res, 400, "bad_request", "至少需要传入 confirm、plugins、webhooks、avatarId、customName、statusIndicatorSkin 或 agentIconTheme");
           return;
         }
         sendJson(
@@ -1901,6 +1918,7 @@ export class Relay {
               ...(hasAvatarId ? { avatarId: normalizedAvatarId } : {}),
               ...(hasCustomName ? { customName: normalizedCustomName } : {}),
               ...(hasStatusIndicatorSkin ? { statusIndicatorSkin: body.statusIndicatorSkin as StatusIndicatorSkin } : {}),
+              ...(hasAgentIconTheme ? { agentIconTheme: normalizedAgentIconTheme } : {}),
             },
             auth === "admin" ? "admin" : auth.name,
           ),

@@ -4,6 +4,7 @@ export interface GlobalAppearanceSyncPatch {
   avatarId?: string;
   customName?: string;
   statusIndicatorSkin?: StatusIndicatorSkin;
+  agentIconTheme?: string;
 }
 
 export interface GlobalAppearanceSyncEmitOptions {

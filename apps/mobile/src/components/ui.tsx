@@ -1,17 +1,22 @@
-import { useEffect, useRef, type ReactNode } from "react";
+import { useEffect, useId, useMemo, useRef, type ReactNode } from "react";
 import { Image, Pressable, StyleSheet, useWindowDimensions, View, type StyleProp, type ViewStyle } from "react-native";
 import { LinearGradient } from "expo-linear-gradient";
 import type { NativeStackHeaderProps } from "expo-router/native-stack";
 import { MaterialCommunityIcons } from "@expo/vector-icons";
 import { Text } from "react-native-paper";
 import { useSafeAreaInsets } from "react-native-safe-area-context";
-import Svg, { G, Path, SvgXml } from "react-native-svg";
+import Svg, { Circle, Defs, Ellipse, G, LinearGradient as SvgLinearGradient, Path, Stop, SvgXml } from "react-native-svg";
 import Animated, { cancelAnimation, Easing, FadeInDown, FadeOut, useAnimatedStyle, useSharedValue, withRepeat, withSequence, withTiming, type SharedValue } from "react-native-reanimated";
-import type { AgentStatus } from "@herdr-pocket/protocol";
+import {
+  resolveBuiltinAgentIconSpec,
+  type AgentStatus,
+  type ModelBrandIconSpec,
+} from "@herdr-pocket/protocol";
 import { usePalette } from "../theme/theme";
 import { fonts, motion, radius, space, statusColors, statusLabel } from "../theme/tokens";
 import { harnessLook } from "../lib/harness";
 import { useRemoteIcon } from "../lib/harnessRemote";
+import { useSettings } from "../lib/store";
 import { Mascot, type MascotMood } from "./Mascot";
 import { CuteIcon, type CuteIconName } from "./icons";
 import { StatusIndicatorGlyph } from "./StatusIndicatorGlyph";
@@ -399,42 +404,177 @@ export function StatusPill({
   );
 }
 
+function renderMobileOfficialSpec(spec: ModelBrandIconSpec, uid: string, color: string, size: number) {
+  const rootFill = spec.defaultFill === "currentColor" ? color : (spec.defaultFill ?? "none");
+  return (
+    <Svg
+      width={size}
+      height={size}
+      viewBox={spec.viewBox}
+      fill={rootFill}
+      fillRule={spec.defaultFillRule as "evenodd" | "nonzero" | undefined}
+    >
+      {spec.gradients?.length ? (
+        <Defs>
+          {spec.gradients.map((g) => (
+            <SvgLinearGradient
+              key={g.localId}
+              id={`${uid}-${g.localId}`}
+              x1={g.x1}
+              y1={g.y1}
+              x2={g.x2}
+              y2={g.y2}
+              gradientUnits={g.gradientUnits as "userSpaceOnUse" | "objectBoundingBox" | undefined}
+            >
+              {g.stops.map((s, idx) => (
+                <Stop key={idx} offset={s.offset} stopColor={s.color} stopOpacity={s.opacity} />
+              ))}
+            </SvgLinearGradient>
+          ))}
+        </Defs>
+      ) : null}
+      {spec.elements.map((el, idx) => {
+        const rawFill = el.fill === "currentColor" ? color : el.fill;
+        const fill = el.fillGradient ? `url(#${uid}-${el.fillGradient})` : rawFill;
+        if (el.tag === "path") {
+          return (
+            <Path
+              key={idx}
+              d={el.d}
+              fill={fill}
+              fillRule={el.fillRule as "evenodd" | "nonzero" | undefined}
+              clipRule={el.clipRule as "evenodd" | "nonzero" | undefined}
+              fillOpacity={el.fillOpacity}
+            />
+          );
+        }
+        if (el.tag === "circle") {
+          return <Circle key={idx} cx={el.cx} cy={el.cy} r={el.r} fill={fill} fillOpacity={el.fillOpacity} />;
+        }
+        return (
+          <Ellipse
+            key={idx}
+            cx={el.cx}
+            cy={el.cy}
+            rx={el.rx}
+            ry={el.ry}
+            fill={fill}
+            fillOpacity={el.fillOpacity}
+          />
+        );
+      })}
+    </Svg>
+  );
+}
+
 /**
- * Pastel circle badge per harness: its sticker, else its brand glyph (bundled,
- * or sent by the computer's Uniflo), else a letter. Glyphs are plum (light) or near-white (dark).
+ * Unified theme-aware agent icon / avatar across all Mobile lists, sheets & headers.
+ * Respects `useSettings.agentIconTheme` (`default`, `uniflo-mono`, `pocket-cute`, `soft-badge`, `terminal-mono`).
  */
-export function HarnessAvatar({ harness, isShell, size = 42, dim }: { harness: string; isShell: boolean; size?: number; dim?: boolean }) {
+export function HarnessAvatar({
+  harness,
+  isShell,
+  size = 42,
+  dim,
+  themeId,
+}: {
+  harness: string;
+  isShell: boolean;
+  size?: number;
+  dim?: boolean;
+  themeId?: string;
+}) {
+  const uid = useId().replace(/:/g, "");
   const p = usePalette();
+  const storedThemeId = useSettings((s) => s.agentIconTheme);
+  const activeThemeId = themeId ?? storedThemeId;
   const look = harnessLook(harness, isShell);
   const remote = useRemoteIcon(look.remoteId);
-  const bg = p.dark ? look.darkBg : look.bg;
-  const fg = p.ink;
-  const mark = size * 0.52;
-  const letter = look.icon ? (
-    <MaterialCommunityIcons name={look.icon} size={size * 0.46} color={fg} />
-  ) : (
-    <Text style={{ color: fg, fontFamily: look.mono ? fonts.monoBold : fonts.cute, fontSize: size * (look.mono ? 0.32 : 0.46), lineHeight: size * 0.6 }}>{look.glyph}</Text>
+  const spec = useMemo(
+    () =>
+      resolveBuiltinAgentIconSpec(activeThemeId, {
+        harness,
+        isShell,
+        mode: p.dark ? "dark" : "light",
+      }),
+    [activeThemeId, harness, isShell, p.dark],
   );
+
+  const isSticker = spec.renderMode === "sticker";
+  const isTinted = spec.renderMode === "tinted-badge";
+  const isMonogram = spec.renderMode === "monogram";
+  const isMono = spec.renderMode === "monochrome";
+  const isCompactBorderless = size <= 20 && (spec.renderMode === "official-color" || isMono);
+  const fg = isMono ? p.ink : spec.color === "currentColor" ? p.ink : spec.color;
+  const mark = isCompactBorderless
+    ? size
+    : Math.max(10, Math.round(size * (spec.renderMode === "official-color" ? 0.62 : 0.56)));
+  const tileRadius = isSticker ? size / 2 : Math.max(6, Math.round(size * 0.28));
+  const containerBg = isCompactBorderless
+    ? "transparent"
+    : isSticker
+      ? (p.dark ? look.darkBg : look.bg)
+      : isTinted
+        ? (spec.bg ?? (p.dark ? look.darkBg : look.bg))
+        : p.surface2;
+  const showHairlineBorder = !isCompactBorderless && !isSticker && !isTinted;
+  const monogramSize =
+    spec.monogram.length >= 3
+      ? Math.max(8, Math.round(size * 0.32))
+      : spec.monogram.length === 2
+        ? Math.max(9, Math.round(size * 0.4))
+        : Math.max(10, Math.round(size * 0.48));
+
   const sticker = look.image ? <Image source={look.image} style={{ width: size, height: size, borderRadius: size / 2 }} /> : null;
+  const vectorGlyph = (
+    <Svg width={mark} height={mark} viewBox="0 0 24 24">
+      <G fill={fg}>
+        {spec.glyphPaths.map((g, i) => (
+          <Path key={i} d={g.d} fillRule={g.fillRule ?? "evenodd"} clipRule={g.clipRule} opacity={g.opacity} transform={g.transform} />
+        ))}
+      </G>
+    </Svg>
+  );
+
   return (
     <View
-      accessibilityLabel={look.label}
-      style={{ width: size, height: size, borderRadius: size / 2, backgroundColor: bg, alignItems: "center", justifyContent: "center", opacity: dim ? 0.55 : 1 }}
+      accessibilityLabel={spec.label}
+      style={{
+        width: size,
+        height: size,
+        borderRadius: tileRadius,
+        backgroundColor: containerBg,
+        borderWidth: showHairlineBorder ? 1 : 0,
+        borderColor: p.divider,
+        alignItems: "center",
+        justifyContent: "center",
+        opacity: dim ? 0.55 : 1,
+        overflow: "hidden",
+      }}
     >
-      {sticker && !look.generic ? (
-        sticker
-      ) : look.svg ? (
-        <Svg width={mark} height={mark} viewBox="0 0 24 24">
-          <G fill={fg}>
-            {look.svg.map((g, i) => (
-              <Path key={i} d={g.d} fillRule={g.fillRule ?? "evenodd"} clipRule={g.clipRule} opacity={g.opacity} transform={g.transform} />
-            ))}
-          </G>
-        </Svg>
-      ) : remote ? (
-        <SvgXml xml={remote} width={mark} height={mark} color={fg} fallback={sticker ?? letter} />
+      {isSticker ? (
+        sticker && !look.generic ? (
+          sticker
+        ) : remote ? (
+          <SvgXml xml={remote} width={mark} height={mark} color={p.ink} fallback={sticker ?? vectorGlyph} />
+        ) : (
+          sticker ?? vectorGlyph
+        )
+      ) : isMonogram ? (
+        <Text
+          style={{
+            color: p.ink,
+            fontFamily: fonts.monoBold,
+            fontSize: monogramSize,
+            lineHeight: Math.round(monogramSize * 1.2),
+          }}
+        >
+          {spec.monogram}
+        </Text>
+      ) : spec.officialColorSpec ? (
+        renderMobileOfficialSpec(spec.officialColorSpec, uid, fg, mark)
       ) : (
-        sticker ?? letter
+        vectorGlyph
       )}
     </View>
   );

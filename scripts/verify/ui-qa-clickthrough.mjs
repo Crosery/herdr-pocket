@@ -292,7 +292,13 @@ export function observeDormant(rowSelector) {
       /恢复|历史会话归档/.test([el.textContent, el.title, el.ariaLabel, el.dataset.tooltip].join(" ")));
     const rows = [...document.querySelectorAll(rowSelector)].filter(visible);
     const row = rows[0];
-    const icon = row?.querySelector("img.vendor-icon");
+    const iconImg = row?.querySelector("img.vendor-icon, .vendor-icon img");
+    const iconHost = row?.querySelector(".vendor-icon[data-agent-harness]");
+    const vendor = visible(iconImg) && iconImg.naturalWidth > 0
+      ? new URL(iconImg.currentSrc).pathname.split("/").pop()
+      : visible(iconHost) && (visible(iconHost.querySelector("svg")) || Boolean(iconHost.textContent?.trim()))
+        ? (iconHost.dataset.agentHarness ?? "")
+        : "";
     const title = row?.querySelector(".v3-agent-title");
     const column = find(".agent-chat .t3-chat-column");
     const user = column?.querySelector(".bubble-row.user .user-msg-body");
@@ -306,7 +312,7 @@ export function observeDormant(rowSelector) {
         /休眠会话\s*[·•]|点进即恢复/.test(document.querySelector(".v3-sidebar")?.innerText ?? ""),
       rows: rows.length, dormant: row?.dataset.dormant, selected: Boolean(row?.classList.contains("selected")),
       title: visible(title) ? title.innerText.trim() : row?.title,
-      vendor: visible(icon) && icon.naturalWidth > 0 ? new URL(icon.currentSrc).pathname.split("/").pop() : "",
+      vendor,
       blocked: Boolean(row?.querySelector('.v3-need,.si-need,.blocked,[aria-label*="需要你"]') || row?.innerText.includes("需要你")),
       waking: Boolean(find('[data-testid="agent-dormant-waking"]')),
       history: Boolean(visible(user) && visible(assistant) && user.innerText.includes("角色模型") && assistant.innerText.includes("角色映射")),
@@ -340,7 +346,7 @@ export function auditDormant({ states, calls, modalCount, modalAdded }) {
   const first = states[0], last = states.at(-1);
   if (!first || states.some(s => !s.header || s.recovery !== 0 || s.strip)) throw new Error("manual recovery control or missing workbench header");
   if (modalCount !== 0 || modalAdded !== 0) throw new Error("dialog appeared during dormant wake");
-  if (states.some(s => s.rows !== 1 || !s.title?.includes("模型角色与思考适配") || s.vendor !== "omp.webp" || s.blocked))
+  if (states.some(s => s.rows !== 1 || !s.title?.includes("模型角色与思考适配") || (s.vendor !== "omp.webp" && s.vendor !== "omp") || s.blocked))
     throw new Error("native dormant row lost its title, harness icon or idle status");
   if (first.dormant !== "true" || first.selected || first.history || last.dormant !== "false" || !last.selected || last.waking)
     throw new Error("expected a dormant → active transition on the selected row");

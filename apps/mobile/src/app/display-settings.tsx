@@ -2,11 +2,18 @@ import { Pressable, ScrollView, useWindowDimensions, View } from "react-native";
 import { Text } from "react-native-paper";
 import { Stack } from "expo-router";
 import { useSafeAreaInsets } from "react-native-safe-area-context";
-import type { PortalDisplayMode } from "@herdr-pocket/protocol";
-import { Card, PageBackground, SectionHeader } from "../components/ui";
+import { MaterialCommunityIcons } from "@expo/vector-icons";
+import {
+  BUILTIN_AGENT_ICON_THEMES,
+  DEFAULT_AGENT_ICON_PREVIEW_HARNESSES,
+  normalizeAgentIconThemeId,
+  type PortalDisplayMode,
+} from "@herdr-pocket/protocol";
+import { Card, HarnessAvatar, PageBackground, SectionHeader } from "../components/ui";
 import { Row, RowDivider as Divider, Toggle } from "../components/rows";
 import { PocketSegmented } from "../components/pocket";
 import { Mascot } from "../components/Mascot";
+import { pushGlobalAppearanceSettings } from "../lib/assistant";
 import { useSettings } from "../lib/store";
 import { horizontalPad } from "../lib/layoutMetrics";
 import { usePalette } from "../theme/theme";
@@ -53,6 +60,7 @@ export default function DisplaySettingsScreen() {
   const chatDisplayMode = useSettings((x) => x.chatDisplayMode);
   const portalDisplayMode = useSettings((x) => x.portalDisplayMode);
   const showShells = useSettings((x) => x.showShells);
+  const agentIconTheme = normalizeAgentIconThemeId(useSettings((x) => x.agentIconTheme));
   const set = useSettings((x) => x.set);
   const padLeft = horizontalPad(space.lg, insets.left);
   const padRight = horizontalPad(space.lg, insets.right);
@@ -126,6 +134,58 @@ export default function DisplaySettingsScreen() {
               />
             </View>
           </Row>
+        </Card>
+
+        <SectionHeader title="智能体图标主题" />
+        <Card style={{ paddingVertical: space.xs }}>
+          <View accessibilityRole="radiogroup" style={{ paddingHorizontal: space.md, paddingVertical: space.sm, gap: space.sm }}>
+            {BUILTIN_AGENT_ICON_THEMES.map((pack) => {
+              const selected = agentIconTheme === pack.id;
+              const previewIds = pack.previewHarnesses.length
+                ? pack.previewHarnesses.slice(0, 6)
+                : DEFAULT_AGENT_ICON_PREVIEW_HARNESSES;
+              return (
+                <Pressable
+                  key={pack.id}
+                  accessibilityRole="radio"
+                  accessibilityState={{ checked: selected }}
+                  accessibilityLabel={`智能体图标主题 ${pack.nameZh}`}
+                  onPress={() => {
+                    if (selected) return;
+                    set({ agentIconTheme: pack.id });
+                    void pushGlobalAppearanceSettings({ agentIconTheme: pack.id });
+                  }}
+                  style={{
+                    borderRadius: radius.md,
+                    borderWidth: selected ? 1.5 : 1,
+                    borderColor: selected ? p.primary : p.divider,
+                    backgroundColor: selected ? p.accentContainer : p.surface2,
+                    paddingHorizontal: space.md,
+                    paddingVertical: space.sm,
+                    gap: space.xs,
+                  }}
+                >
+                  <View style={{ flexDirection: "row", alignItems: "center", justifyContent: "space-between", gap: space.sm }}>
+                    <View style={{ flex: 1, minWidth: 0 }}>
+                      <Text numberOfLines={1} style={{ fontFamily: fonts.bodyBold, fontSize: 14.5, color: p.ink }}>
+                        {pack.nameZh}
+                        <Text style={{ fontFamily: fonts.body, fontSize: 12, color: p.muted }}> · {pack.name}</Text>
+                      </Text>
+                      <Text numberOfLines={2} style={{ fontSize: 12, color: p.muted, lineHeight: 17, marginTop: 2 }}>
+                        {pack.descriptionZh}
+                      </Text>
+                    </View>
+                    {selected ? <MaterialCommunityIcons name="check-circle" size={18} color={p.primary} /> : null}
+                  </View>
+                  <View style={{ flexDirection: "row", alignItems: "center", gap: space.sm, paddingTop: 4 }}>
+                    {previewIds.map((h) => (
+                      <HarnessAvatar key={h} harness={h} isShell={h === "shell"} size={24} themeId={pack.id} />
+                    ))}
+                  </View>
+                </Pressable>
+              );
+            })}
+          </View>
         </Card>
 
         <SectionHeader title="列表显示" />

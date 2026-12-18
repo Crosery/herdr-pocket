@@ -5,7 +5,7 @@ import { PROTOCOL_VERSION } from "@herdr-pocket/protocol";
 import { H5InstallAppCard } from "../components/H5InstallAppCard";
 import { XiaoyangOrb } from "../components/MascotAndVendor";
 import { PocketButton, PocketIconButton, PocketModal, PocketSwitch, fs } from "../components/PocketUI";
-import { ActiveThemeRow } from "../components/ThemeStorePanel";
+import { ActiveAgentIconThemeRow, ActiveThemeRow } from "../components/ThemeStorePanel";
 import { openInteractiveTutorialReplay } from "../components/TutorialSandboxStage";
 import { VoiceInputSetup } from "../components/VoiceInput";
 import { serverLabel } from "../components/Sidebar";
@@ -304,6 +304,9 @@ export function MobileSettingsTab({
         </div>
         <div style={{ padding: "0 14px", borderTop: "1px solid var(--mp-divider)" }}>
           <ActiveThemeRow compact onOpenMarketplace={() => openSubPane("extensions", "themes")} />
+        </div>
+        <div style={{ padding: "0 14px", borderTop: "1px solid var(--mp-divider)" }}>
+          <ActiveAgentIconThemeRow compact onOpenMarketplace={() => openSubPane("extensions", "icon-themes")} />
         </div>
         <button
           type="button"

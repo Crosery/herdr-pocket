@@ -14,6 +14,7 @@ import {
   inferModelThinkingLevels,
   normalizeStatusIndicatorSkin,
   normalizeSwitchHarness,
+  normalizeSyncedAgentIconThemeId,
   normalizeSyncedAssistantCustomName,
   normalizeSyncedAvatarId,
   parseConvPos,
@@ -4070,6 +4071,7 @@ export const mockApi = {
       ...(cur.avatarId !== undefined ? { avatarId: cur.avatarId } : {}),
       ...(cur.customName !== undefined ? { customName: cur.customName } : {}),
       ...(cur.statusIndicatorSkin !== undefined ? { statusIndicatorSkin: cur.statusIndicatorSkin } : {}),
+      ...(cur.agentIconTheme !== undefined ? { agentIconTheme: cur.agentIconTheme } : {}),
     };
   },
   saveAssistantSettings(patch: Partial<AssistantSettings>): AssistantSettings {
@@ -4099,6 +4101,10 @@ export const mockApi = {
       (STATUS_INDICATOR_SKINS as readonly string[]).includes(patch.statusIndicatorSkin)
         ? normalizeStatusIndicatorSkin(patch.statusIndicatorSkin)
         : cur.statusIndicatorSkin;
+    const nextAgentIconTheme =
+      patch.agentIconTheme !== undefined
+        ? (normalizeSyncedAgentIconThemeId(patch.agentIconTheme) ?? cur.agentIconTheme)
+        : cur.agentIconTheme;
     demoAssistantState = {
       ...demoAssistantState,
       settings: {
@@ -4108,6 +4114,7 @@ export const mockApi = {
         ...(nextAvatarId !== undefined ? { avatarId: nextAvatarId } : {}),
         ...(nextCustomName !== undefined ? { customName: nextCustomName } : {}),
         ...(nextStatusSkin !== undefined ? { statusIndicatorSkin: nextStatusSkin } : {}),
+        ...(nextAgentIconTheme !== undefined ? { agentIconTheme: nextAgentIconTheme } : {}),
       },
     };
     return mockApi.assistantSettings();

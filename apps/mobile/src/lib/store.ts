@@ -2,7 +2,9 @@ import AsyncStorage from "@react-native-async-storage/async-storage";
 import { create } from "zustand";
 import { createJSONStorage, persist, type StateStorage } from "zustand/middleware";
 import {
+  DEFAULT_AGENT_ICON_THEME_ID,
   DEFAULT_STATUS_INDICATOR_SKIN,
+  normalizeAgentIconThemeId,
   normalizeStatusIndicatorSkin,
   type Agent,
   type ChatDisplayMode,
@@ -128,6 +130,8 @@ interface SettingsState {
   assistantCustomName: string;
   /** Selected visual skin for live agent status indicators (default `"equalizer"`). */
   statusIndicatorSkin: StatusIndicatorSkin;
+  /** Selected agent icon theme ID (default `"default"`, Official brand vectors). */
+  agentIconTheme: string;
   hydrated: boolean;
   set: (patch: Partial<Omit<SettingsState, "set" | "hydrated">>) => void;
   signOut: () => void;
@@ -172,13 +176,18 @@ export const useSettings = create<SettingsState>()(
       companionId: "xiaoyang",
       assistantCustomName: "",
       statusIndicatorSkin: DEFAULT_STATUS_INDICATOR_SKIN,
+      agentIconTheme: DEFAULT_AGENT_ICON_THEME_ID,
       hydrated: false,
       set: (patch) =>
-        set(
-          "statusIndicatorSkin" in patch
-            ? { ...patch, statusIndicatorSkin: normalizeStatusIndicatorSkin(patch.statusIndicatorSkin) }
-            : patch,
-        ),
+        set({
+          ...patch,
+          ...("statusIndicatorSkin" in patch
+            ? { statusIndicatorSkin: normalizeStatusIndicatorSkin(patch.statusIndicatorSkin) }
+            : {}),
+          ...("agentIconTheme" in patch
+            ? { agentIconTheme: normalizeAgentIconThemeId(patch.agentIconTheme) }
+            : {}),
+        }),
       signOut: () =>
         set((s) => ({
           server: null,
@@ -196,6 +205,7 @@ export const useSettings = create<SettingsState>()(
         useSettings.setState({
           hydrated: true,
           statusIndicatorSkin: normalizeStatusIndicatorSkin(rehydrated?.statusIndicatorSkin),
+          agentIconTheme: normalizeAgentIconThemeId(rehydrated?.agentIconTheme),
         });
       },
     },

@@ -947,3 +947,112 @@
   font-size: calc(11px * var(--ts, 1));
   font-weight: 650;
 }
+
+/* Agent Icon Themes: live 6-icon preview strip & gallery matrix */
+.ait-active-row {
+  align-items: flex-start;
+}
+
+.ait-active-row .ts-active-control {
+  padding-top: 2px;
+}
+
+.ait-preview-strip {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  flex-wrap: wrap;
+  margin-top: 6px;
+  padding: 4px 7px;
+  width: max-content;
+  max-width: 100%;
+  box-sizing: border-box;
+  border-radius: 8px;
+  border: 1px solid var(--divider);
+  background: var(--surface-2);
+  color: var(--ink);
+}
+
+.ait-preview-slot {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 18px;
+  height: 18px;
+  flex: none;
+}
+
+@media (max-width: 1199px) {
+  .ait-preview-strip {
+    gap: 3px;
+    padding: 3px 5px;
+  }
+
+  .ait-preview-slot {
+    width: 16px;
+    height: 16px;
+  }
+}
+
+.ait-card-matrix {
+  appearance: none;
+  width: 64px;
+  height: 44px;
+  padding: 4px 5px;
+  border-radius: 9px;
+  border: 1px solid var(--divider);
+  background: var(--surface-2);
+  color: var(--ink);
+  display: grid;
+  grid-template-columns: repeat(3, 1fr);
+  grid-template-rows: repeat(2, 1fr);
+  place-items: center;
+  gap: 3px;
+  flex: none;
+  cursor: pointer;
+  transition: border-color 140ms ease, background 140ms ease;
+}
+
+.ait-card-matrix:hover {
+  border-color: var(--line-pink);
+  background: color-mix(in srgb, var(--surface-2) 76%, var(--accent-soft) 24%);
+}
+
+.ait-card-matrix:focus-visible {
+  outline: none;
+  box-shadow: var(--ring-focus);
+}
+
+.ait-matrix-cell {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 15px;
+  height: 15px;
+}
+
+.ait-custom-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+  padding: 10px 12px;
+  border-radius: 10px;
+  border: 1px solid var(--divider);
+  background: var(--surface-2);
+  min-width: 0;
+}
+
+.ait-custom-hint {
+  font-size: calc(12px * var(--ts, 1));
+  line-height: 1.4;
+  min-width: 0;
+}
+
+.ait-custom-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  flex: none;
+}

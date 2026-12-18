@@ -1,6 +1,13 @@
 import { useSyncExternalStore } from "react";
 import type { Agent, AgentStatus, ChatDisplayMode, Device, PortalDisplayMode, SpaceInfo, StatusIndicatorSkin, TutorialStatus } from "@herdr-pocket/protocol";
-import { DEFAULT_STATUS_INDICATOR_SKIN, normalizeStatusIndicatorSkin, STATUS_ORDER, unwrapEnvelopeTitle } from "@herdr-pocket/protocol";
+import {
+  DEFAULT_AGENT_ICON_THEME_ID,
+  DEFAULT_STATUS_INDICATOR_SKIN,
+  normalizeAgentIconThemeId,
+  normalizeStatusIndicatorSkin,
+  STATUS_ORDER,
+  unwrapEnvelopeTitle,
+} from "@herdr-pocket/protocol";
 import { applyActiveTheme, getThemePack, registerThemeReapply, resolveThemeMode, themeStore } from "./themes";
 import { emitLocalAppearanceChange } from "./appearanceSyncBus";
 
@@ -82,6 +89,8 @@ export interface AppSettings {
   sidebarStyleScheme: SidebarStyleScheme;
   /** Visual skin for live agent status indicators (default: "equalizer"). */
   statusIndicatorSkin: StatusIndicatorSkin;
+  /** Selected agent icon theme ID (default: "default", Official brand vectors). */
+  agentIconTheme: string;
   /** Show page-count badges, location tags, split-pane clusters, and hover links in the sidebar. */
   showSidebarTopology: boolean;
   /** "done" once the first-run guide was finished or skipped; "later" when closed half way. */
@@ -192,6 +201,7 @@ function writePrefsNow(s: AppSettings): void {
     sidebarStyleScheme: s.sidebarStyleScheme,
     sidebarSchemeDefaultV2: true,
     statusIndicatorSkin: s.statusIndicatorSkin,
+    agentIconTheme: s.agentIconTheme,
     showSidebarTopology: s.showSidebarTopology,
     onboarding: s.onboarding,
     tutorialStatus: s.tutorialStatus,
@@ -407,6 +417,7 @@ export const settingsStore = createStore<AppSettings>({
         ? "b"
         : "c",
   statusIndicatorSkin: normalizeStatusIndicatorSkin(saved.statusIndicatorSkin ?? DEFAULT_STATUS_INDICATOR_SKIN),
+  agentIconTheme: normalizeAgentIconThemeId(saved.agentIconTheme ?? DEFAULT_AGENT_ICON_THEME_ID),
   showSidebarTopology: typeof saved.showSidebarTopology === "boolean" ? saved.showSidebarTopology : true,
   // Installs from before the guide existed already have a server: don't greet them as new.
   onboarding:
@@ -426,7 +437,15 @@ export function applyStatusIndicatorSkinAttribute(skin: StatusIndicatorSkin): vo
   }
 }
 
+export function applyAgentIconThemeAttribute(themeId: string): void {
+  const normalized = normalizeAgentIconThemeId(themeId);
+  if (typeof document !== "undefined" && typeof document.documentElement?.setAttribute === "function") {
+    document.documentElement.setAttribute("data-agent-icon-theme", normalized);
+  }
+}
+
 applyStatusIndicatorSkinAttribute(settingsStore.get().statusIndicatorSkin);
+applyAgentIconThemeAttribute(settingsStore.get().agentIconTheme);
 
 export interface UpdateSettingsOptions {
   /** Set true when applying a remotely synced setting so we never re-POST an echo loop. */
@@ -437,17 +456,29 @@ export function updateSettings(patch: Partial<AppSettings>, opts?: UpdateSetting
   if (patch.showModifierHoldHints !== undefined) {
     modifierHintsExplicit = true;
   }
-  const normalizedPatch: Partial<AppSettings> =
-    patch.statusIndicatorSkin !== undefined
-      ? { ...patch, statusIndicatorSkin: normalizeStatusIndicatorSkin(patch.statusIndicatorSkin) }
-      : patch;
+  const normalizedPatch: Partial<AppSettings> = {
+    ...patch,
+    ...(patch.statusIndicatorSkin !== undefined
+      ? { statusIndicatorSkin: normalizeStatusIndicatorSkin(patch.statusIndicatorSkin) }
+      : {}),
+    ...(patch.agentIconTheme !== undefined
+      ? { agentIconTheme: normalizeAgentIconThemeId(patch.agentIconTheme) }
+      : {}),
+  };
   let skinChanged = false;
+  let iconThemeChanged = false;
   settingsStore.set((prev) => {
     if (
       normalizedPatch.statusIndicatorSkin !== undefined &&
       prev.statusIndicatorSkin !== normalizedPatch.statusIndicatorSkin
     ) {
       skinChanged = true;
+    }
+    if (
+      normalizedPatch.agentIconTheme !== undefined &&
+      prev.agentIconTheme !== normalizedPatch.agentIconTheme
+    ) {
+      iconThemeChanged = true;
     }
     const next = { ...prev, ...normalizedPatch };
     persistPrefs(next);
@@ -457,17 +488,22 @@ export function updateSettings(patch: Partial<AppSettings>, opts?: UpdateSetting
     if (normalizedPatch.statusIndicatorSkin !== undefined) {
       applyStatusIndicatorSkinAttribute(normalizedPatch.statusIndicatorSkin);
     }
+    if (normalizedPatch.agentIconTheme !== undefined) {
+      applyAgentIconThemeAttribute(normalizedPatch.agentIconTheme);
+    }
     return next;
   });
-  if (
-    normalizedPatch.statusIndicatorSkin !== undefined &&
-    !opts?.fromRemote &&
-    skinChanged
-  ) {
-    emitLocalAppearanceChange(
-      { statusIndicatorSkin: normalizedPatch.statusIndicatorSkin },
-      { immediate: true },
-    );
+  if (!opts?.fromRemote) {
+    const appearancePatch: { statusIndicatorSkin?: StatusIndicatorSkin; agentIconTheme?: string } = {};
+    if (normalizedPatch.statusIndicatorSkin !== undefined && skinChanged) {
+      appearancePatch.statusIndicatorSkin = normalizedPatch.statusIndicatorSkin;
+    }
+    if (normalizedPatch.agentIconTheme !== undefined && iconThemeChanged) {
+      appearancePatch.agentIconTheme = normalizedPatch.agentIconTheme;
+    }
+    if (Object.keys(appearancePatch).length > 0) {
+      emitLocalAppearanceChange(appearancePatch, { immediate: true });
+    }
   }
 }
 

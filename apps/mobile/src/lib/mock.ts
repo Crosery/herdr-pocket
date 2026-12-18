@@ -2164,6 +2164,7 @@ let assistantWebhooks: AssistantSettings["webhooks"] = [];
 let assistantAvatarId: string | undefined;
 let assistantCustomName: string | undefined;
 let assistantStatusIndicatorSkin: StatusIndicatorSkin | undefined;
+let assistantAgentIconTheme: string | undefined;
 let assistantSink: AssistantSink | null = null;
 
 function aid(prefix: string) {
@@ -2194,6 +2195,7 @@ function demoState(): AssistantState {
       ...(assistantAvatarId !== undefined ? { avatarId: assistantAvatarId } : {}),
       ...(assistantCustomName !== undefined ? { customName: assistantCustomName } : {}),
       ...(assistantStatusIndicatorSkin !== undefined ? { statusIndicatorSkin: assistantStatusIndicatorSkin } : {}),
+      ...(assistantAgentIconTheme !== undefined ? { agentIconTheme: assistantAgentIconTheme } : {}),
     },
   };
 }
@@ -2315,16 +2317,19 @@ export const mockAssistant = {
       ...(assistantAvatarId !== undefined ? { avatarId: assistantAvatarId } : {}),
       ...(assistantCustomName !== undefined ? { customName: assistantCustomName } : {}),
       ...(assistantStatusIndicatorSkin !== undefined ? { statusIndicatorSkin: assistantStatusIndicatorSkin } : {}),
+      ...(assistantAgentIconTheme !== undefined ? { agentIconTheme: assistantAgentIconTheme } : {}),
     };
   },
   setAppearanceSettings(patch: {
     avatarId?: string;
     customName?: string;
     statusIndicatorSkin?: StatusIndicatorSkin;
+    agentIconTheme?: string;
   }): AssistantSettings {
     if (patch.avatarId !== undefined) assistantAvatarId = patch.avatarId;
     if (patch.customName !== undefined) assistantCustomName = patch.customName;
     if (patch.statusIndicatorSkin !== undefined) assistantStatusIndicatorSkin = patch.statusIndicatorSkin;
+    if (patch.agentIconTheme !== undefined) assistantAgentIconTheme = patch.agentIconTheme;
     const hasPlugins = Object.keys(assistantPlugins ?? {}).length > 0;
     return {
       confirm: assistantConfirm,
@@ -2333,6 +2338,7 @@ export const mockAssistant = {
       ...(assistantAvatarId !== undefined ? { avatarId: assistantAvatarId } : {}),
       ...(assistantCustomName !== undefined ? { customName: assistantCustomName } : {}),
       ...(assistantStatusIndicatorSkin !== undefined ? { statusIndicatorSkin: assistantStatusIndicatorSkin } : {}),
+      ...(assistantAgentIconTheme !== undefined ? { agentIconTheme: assistantAgentIconTheme } : {}),
     };
   },
 };

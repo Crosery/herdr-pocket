@@ -1,11 +1,23 @@
 import { useEffect, useMemo, useRef, useState, type CSSProperties } from "react";
 import { Check, Copy, Download, FileJson, Globe, Plus, RefreshCw, Search, Store, Trash2, Upload } from "lucide-react";
-import { isNewerSemver } from "@herdr-pocket/protocol";
+import { DEFAULT_AGENT_ICON_PREVIEW_HARNESSES, isNewerSemver, type AgentIconRenderMode } from "@herdr-pocket/protocol";
 import { PocketBadge, PocketButton, PocketIconButton, PocketInput, PocketSelect, PocketSwitch, useToast } from "./PocketUI";
 import { copyToClipboard } from "../lib/bridge";
 import { settingsStore } from "../lib/store";
 import { importPluginJson } from "../lib/extensions";
 import { FileIconThemePreviewGrid } from "./FileTypeIcon";
+import { VendorIcon } from "./MascotAndVendor";
+import {
+  DEFAULT_AGENT_ICON_THEME_ID,
+  agentIconThemeStore,
+  availableAgentIconThemes,
+  buildAgentIconThemeGallery,
+  buildInstalledAgentIconThemeOptions,
+  exportAgentIconThemeTemplate,
+  importAgentIconThemeJson,
+  setActiveAgentIconTheme,
+  uninstallAgentIconTheme,
+} from "../lib/agentIconThemes";
 import {
   DEFAULT_FILE_ICON_THEME_ID,
   availableFileIconThemes,
@@ -44,7 +56,7 @@ import {
 } from "../lib/themes";
 import "../styles/theme-store.css";
 
-export { buildInstalledThemeOptions, buildInstalledFileIconThemeOptions };
+export { buildInstalledThemeOptions, buildInstalledFileIconThemeOptions, buildInstalledAgentIconThemeOptions };
 
 export type ThemeFilter = "all" | "installed" | "store";
 
@@ -298,6 +310,243 @@ export function ActiveFileIconThemeRow({
   );
 }
 
+const AGENT_ICON_MODE_LABELS: Record<AgentIconRenderMode, string> = {
+  "official-color": "官方矢量",
+  monochrome: "极简单色",
+  sticker: "萌趣贴纸",
+  "tinted-badge": "柔和色卡",
+  monogram: "极客字符",
+};
+
+/** Compact agent icon theme switcher row for 设置 › 外观, paired with a live 6-icon preview strip. */
+export function ActiveAgentIconThemeRow({
+  onOpenMarketplace,
+  compact = false,
+}: {
+  onOpenMarketplace?: () => void;
+  compact?: boolean;
+}) {
+  const toast = useToast();
+  const iconState = agentIconThemeStore.use((s) => s);
+  const localThemes = useMemo(() => availableAgentIconThemes(iconState), [iconState]);
+  const installedOptions = useMemo(() => buildInstalledAgentIconThemeOptions(iconState), [iconState]);
+  const activePack = useMemo(
+    () => localThemes.find((t) => t.pack.id === iconState.activeId)?.pack,
+    [localThemes, iconState.activeId],
+  );
+  const previewIds = activePack?.previewHarnesses?.length
+    ? activePack.previewHarnesses.slice(0, 6)
+    : DEFAULT_AGENT_ICON_PREVIEW_HARNESSES;
+
+  return (
+    <div
+      className={`ts-active-row ait-active-row${compact ? " is-compact" : ""}`}
+      data-testid="active-agent-icon-theme-row"
+    >
+      <div className="ts-active-text">
+        <div className="ts-active-title">智能体图标主题</div>
+        <div className="ts-active-about">切换侧栏、标签页与助理选择器中各编程智能体的图标风格</div>
+        <div
+          className="ait-preview-strip"
+          aria-label="当前智能体图标主题预览"
+          data-testid="agent-icon-theme-preview-strip"
+          data-active-theme={iconState.activeId}
+        >
+          {previewIds.map((h) => (
+            <span key={h} className="ait-preview-slot">
+              <VendorIcon harness={h} isShell={h === "shell"} size={16} themeId={iconState.activeId} />
+            </span>
+          ))}
+        </div>
+      </div>
+      <div className="ts-active-control">
+        <PocketSelect
+          ariaLabel="选择当前智能体图标主题"
+          className="ts-active-select"
+          value={iconState.activeId}
+          options={installedOptions}
+          onValueChange={(id) => {
+            if (!id || id === iconState.activeId) return;
+            setActiveAgentIconTheme(id);
+            const hit = localThemes.find((t) => t.pack.id === id);
+            if (hit) toast(`已切换智能体图标主题为「${hit.pack.nameZh}」`);
+          }}
+        />
+        {onOpenMarketplace ? (
+          <PocketButton size="sm" variant="soft" className="ts-active-more-btn" onClick={onOpenMarketplace}>
+            <Store size={13} />
+            更多图标
+          </PocketButton>
+        ) : null}
+      </div>
+    </div>
+  );
+}
+
+/** Curated & locally extensible Agent Icon Theme card gallery for 扩展市场 › 图标主题. */
+export function AgentIconThemeStorePanel({
+  externalQuery = "",
+  maxItems,
+}: {
+  externalQuery?: string;
+  maxItems?: number;
+} = {}) {
+  const toast = useToast();
+  const iconState = agentIconThemeStore.use((s) => s);
+  const fileRef = useRef<HTMLInputElement | null>(null);
+  const cards = useMemo(() => buildAgentIconThemeGallery(externalQuery, iconState), [externalQuery, iconState]);
+  const visibleCards =
+    typeof maxItems === "number" && !externalQuery.trim() ? cards.slice(0, maxItems) : cards;
+
+  const handleImport = async (file: File | undefined) => {
+    if (!file) return;
+    if (file.size > 256 * 1024) {
+      toast("主题包文件过大（上限 256 KB）", true);
+      return;
+    }
+    try {
+      const text = await file.text();
+      const res = importAgentIconThemeJson(text);
+      if (res.ok) {
+        toast(`${res.replaced ? "已更新" : "已导入"}并启用智能体图标主题「${res.pack.nameZh}」`);
+      } else {
+        toast(`导入失败：${res.errors.slice(0, 3).join("；")}`, true);
+      }
+    } catch (e) {
+      toast(`读取文件失败：${e instanceof Error ? e.message : "无法读取文件"}`, true);
+    }
+  };
+
+  const handleExport = async () => {
+    const id = agentIconThemeStore.get().activeId;
+    const text = exportAgentIconThemeTemplate(id);
+    if (downloadText(`${id}.agent-icon-theme.json`, text)) {
+      toast(`已导出 ${id}.agent-icon-theme.json`);
+    } else if (await copyToClipboard(text)) {
+      toast("无法直接下载，已复制智能体图标主题模板到剪贴板");
+    } else {
+      toast("导出失败", true);
+    }
+  };
+
+  return (
+    <div className="ts-panel ait-store-panel" data-testid="agent-icon-theme-gallery">
+      <div className="ext-unified-grid" role="list">
+        {visibleCards.length === 0 ? (
+          <div className="ts-empty faint">无匹配智能体图标主题</div>
+        ) : null}
+        {visibleCards.map((card) => {
+          const active = iconState.activeId === card.id;
+          const removable = card.source === "local" && card.id !== DEFAULT_AGENT_ICON_THEME_ID;
+          const previewIds = card.previewHarnesses.length
+            ? card.previewHarnesses.slice(0, 6)
+            : DEFAULT_AGENT_ICON_PREVIEW_HARNESSES;
+          return (
+            <article
+              key={card.id}
+              role="listitem"
+              data-testid={`agent-icon-theme-card-${card.id}`}
+              className={`ts-card is-unified${active ? " is-active" : ""}`}
+            >
+              <div className="ts-uni-top">
+                <button
+                  type="button"
+                  className="ait-card-matrix"
+                  title={`预览并启用「${card.nameZh}」`}
+                  aria-label={`启用智能体图标主题「${card.nameZh}」`}
+                  onClick={() => {
+                    if (active) return;
+                    setActiveAgentIconTheme(card.id);
+                    toast(`已切换智能体图标主题为「${card.nameZh}」`);
+                  }}
+                >
+                  {previewIds.map((h) => (
+                    <span key={h} className="ait-matrix-cell">
+                      <VendorIcon harness={h} isShell={h === "shell"} size={14} themeId={card.id} />
+                    </span>
+                  ))}
+                </button>
+                <div className="ts-uni-meta">
+                  <div className="ts-card-title">
+                    <span className="truncate">{card.nameZh}</span>
+                    <span className="ts-ver mono faint">v{card.version}</span>
+                  </div>
+                  <div className="ts-uni-sub truncate">{card.name}</div>
+                </div>
+              </div>
+              <div className="ts-card-desc faint" title={card.descriptionZh}>
+                {card.descriptionZh}
+              </div>
+              <div className="ts-uni-foot">
+                <div className="ts-card-badges">
+                  <PocketBadge tone={card.source === "local" ? "lav" : "neutral"}>
+                    {card.source === "local" ? "本地" : card.id === DEFAULT_AGENT_ICON_THEME_ID ? "默认" : "内置"}
+                  </PocketBadge>
+                  <PocketBadge tone="neutral">{AGENT_ICON_MODE_LABELS[card.renderMode]}</PocketBadge>
+                </div>
+                <div className="ts-card-actions">
+                  {active ? (
+                    <span className="ts-active-pill">
+                      <Check size={12} />
+                      使用中
+                    </span>
+                  ) : (
+                    <PocketButton
+                      size="sm"
+                      variant="soft"
+                      onClick={() => {
+                        setActiveAgentIconTheme(card.id);
+                        toast(`已切换智能体图标主题为「${card.nameZh}」`);
+                      }}
+                    >
+                      启用
+                    </PocketButton>
+                  )}
+                  {removable ? (
+                    <PocketIconButton
+                      size="sm"
+                      tooltip={`卸载「${card.nameZh}」`}
+                      onClick={() => {
+                        uninstallAgentIconTheme(card.id);
+                        toast(`已卸载「${card.nameZh}」`);
+                      }}
+                    >
+                      <Trash2 size={13} />
+                    </PocketIconButton>
+                  ) : null}
+                </div>
+              </div>
+            </article>
+          );
+        })}
+      </div>
+      <div className="ait-custom-bar">
+        <span className="faint ait-custom-hint">支持导入自定义安全矢量 JSON 包，覆盖单个或多个智能体图标</span>
+        <div className="ait-custom-actions">
+          <PocketButton size="sm" variant="soft" onClick={() => void handleExport()}>
+            <Download size={13} />
+            导出模板
+          </PocketButton>
+          <PocketButton size="sm" variant="soft" onClick={() => fileRef.current?.click()}>
+            <Upload size={13} />
+            导入 JSON
+          </PocketButton>
+          <input
+            ref={fileRef}
+            type="file"
+            accept=".json,application/json"
+            style={{ display: "none" }}
+            onChange={(e) => {
+              void handleImport(e.target.files?.[0]);
+              e.target.value = "";
+            }}
+          />
+        </div>
+      </div>
+    </div>
+  );
+}
+
 /** Downloadable & locally importable File Icon Theme gallery panel. */
 export function FileIconThemeStorePanel({
   hideActiveRow = false,
@@ -528,6 +777,12 @@ export function ExtensionSourcesSection() {
       else toast(`导入失败：${r.errors.slice(0, 3).join("；")}${r.errors.length > 3 ? ` 等 ${r.errors.length} 项` : ""}`, true);
       return;
     }
+    if (parsedKind === "agent-icon-theme") {
+      const r = importAgentIconThemeJson(text);
+      if (r.ok) toast(`${r.replaced ? "已更新" : "已导入"}并启用智能体图标主题「${r.pack.nameZh}」`);
+      else toast(`导入失败：${r.errors.slice(0, 3).join("；")}${r.errors.length > 3 ? ` 等 ${r.errors.length} 项` : ""}`, true);
+      return;
+    }
     if (parsedKind !== undefined && parsedKind !== "theme") {
       toast(`导入失败：不支持的扩展类型「${String(parsedKind)}」`, true);
       return;
@@ -554,6 +809,14 @@ export function ExtensionSourcesSection() {
     const text = exportFileIconThemeTemplate(id);
     if (downloadText(`${id}.icon-theme.json`, text)) toast(`已导出 ${id}.icon-theme.json`);
     else if (await copyToClipboard(text)) toast("无法直接下载，已复制图标主题 JSON 到剪贴板");
+    else toast("导出失败", true);
+  };
+
+  const exportActiveAgentIconTheme = async () => {
+    const id = agentIconThemeStore.get().activeId;
+    const text = exportAgentIconThemeTemplate(id);
+    if (downloadText(`${id}.agent-icon-theme.json`, text)) toast(`已导出 ${id}.agent-icon-theme.json`);
+    else if (await copyToClipboard(text)) toast("无法直接下载，已复制智能体图标主题 JSON 到剪贴板");
     else toast("导出失败", true);
   };
 
@@ -656,6 +919,10 @@ export function ExtensionSourcesSection() {
           <PocketButton size="sm" variant="soft" onClick={() => void exportActiveIconTheme()}>
             <Download size={13} />
             导出当前图标主题
+          </PocketButton>
+          <PocketButton size="sm" variant="soft" onClick={() => void exportActiveAgentIconTheme()}>
+            <Download size={13} />
+            导出当前智能体图标主题
           </PocketButton>
           <input
             ref={fileRef}
