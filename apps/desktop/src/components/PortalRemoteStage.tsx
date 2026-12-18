@@ -19,6 +19,7 @@ import {
 } from "../lib/portalClient";
 import {
   computePortalFrameRect,
+  resolvePortalFrameLayoutDims,
   shouldShowPortalOverlayCursor,
   stagePointToGuestPoint,
   type ContainedFrameRect,
@@ -87,13 +88,17 @@ export function PortalRemoteStage({
   const liveFrameRef = useRef<PortalFramePayload | undefined>(frame);
   const [hasLiveFrame, setHasLiveFrame] = useState(Boolean(frame));
   const [frameCursorVisible, setFrameCursorVisible] = useState(Boolean(frame?.cursorVisible));
+  const initialDims = resolvePortalFrameLayoutDims(frame, {
+    width: item.logicalWidth ?? item.width,
+    height: item.logicalHeight ?? item.height,
+  });
   const [liveDims, setLiveDims] = useState<{ w: number; h: number }>({
-    w: frame?.width ?? item.width ?? 1280,
-    h: frame?.height ?? item.height ?? 820,
+    w: initialDims.width,
+    h: initialDims.height,
   });
   const liveDimsRef = useRef<{ w: number; h: number }>({
-    w: frame?.width ?? item.width ?? 1280,
-    h: frame?.height ?? item.height ?? 820,
+    w: initialDims.width,
+    h: initialDims.height,
   });
   const lastGeomDiagKeyRef = useRef("");
   const lastCursorDiagKeyRef = useRef("");
@@ -364,20 +369,15 @@ export function PortalRemoteStage({
       const startDecode = (targetFrame: PortalFramePayload) => {
         const targetHasBinary = Boolean(targetFrame.rawBytes && targetFrame.rawBytes.byteLength > 0);
         const targetMime = targetFrame.mime || "image/jpeg";
-        const targetScale =
-          typeof targetFrame.displayScale === "number" &&
-          Number.isFinite(targetFrame.displayScale) &&
-          targetFrame.displayScale > 0
-            ? targetFrame.displayScale
-            : 1;
-        const targetLayoutW =
-          typeof targetFrame.logicalWidth === "number" && targetFrame.logicalWidth > 0
-            ? Math.round(targetFrame.logicalWidth * targetScale)
-            : targetFrame.width;
-        const targetLayoutH =
-          typeof targetFrame.logicalHeight === "number" && targetFrame.logicalHeight > 0
-            ? Math.round(targetFrame.logicalHeight * targetScale)
-            : targetFrame.height;
+        const hasLogical =
+          typeof targetFrame.logicalWidth === "number" &&
+          Number.isFinite(targetFrame.logicalWidth) &&
+          targetFrame.logicalWidth > 0 &&
+          typeof targetFrame.logicalHeight === "number" &&
+          Number.isFinite(targetFrame.logicalHeight) &&
+          targetFrame.logicalHeight > 0;
+        const targetLayoutW = hasLogical ? Math.round(targetFrame.logicalWidth!) : targetFrame.width;
+        const targetLayoutH = hasLogical ? Math.round(targetFrame.logicalHeight!) : targetFrame.height;
         const seqToken = ++decodeSeqRef.current;
         decodingInFlightRef.current = true;
 

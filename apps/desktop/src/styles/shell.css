@@ -7587,6 +7587,11 @@ html[data-app-focused="false"] .v3-toolbox-item,
   outline: none;
 }
 
+.v3-primary-row:focus-visible {
+  outline: none;
+  box-shadow: 0 0 0 2px color-mix(in srgb, var(--ink) 24%, transparent);
+}
+
 .v3-primary-nav {
   flex: none;
   display: flex;
@@ -7637,8 +7642,8 @@ html[data-app-focused="false"] .v3-toolbox-item,
 }
 
 .v3-primary-row.is-assistant.is-active {
-  background: color-mix(in srgb, var(--accent-soft) 72%, var(--surface));
-  border-color: color-mix(in srgb, var(--line-pink) 65%, transparent);
+  background: color-mix(in srgb, var(--ink) 8%, var(--surface));
+  border-color: color-mix(in srgb, var(--ink) 12%, transparent);
   color: var(--ink);
 }
 
@@ -7649,8 +7654,8 @@ html[data-app-focused="false"] .v3-toolbox-item,
   overflow: hidden;
   display: inline-grid;
   place-items: center;
-  background: var(--accent-soft);
-  border: 1px solid color-mix(in srgb, var(--line-pink) 55%, transparent);
+  background: var(--surface);
+  border: 1px solid color-mix(in srgb, var(--divider) 85%, transparent);
   flex: none;
 }
 
@@ -7658,6 +7663,7 @@ html[data-app-focused="false"] .v3-toolbox-item,
   width: 18px;
   height: 18px;
   object-fit: cover;
+  object-position: center 18%;
   display: block;
   -webkit-user-drag: none;
   pointer-events: none;

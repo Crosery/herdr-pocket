@@ -196,6 +196,39 @@ export function guestRectToStageRect(
  *   cursor only while `hovering === true`.
  * - In `"trackpad"` mode with a live frame (and no external ghost pointer): always visible.
  */
+/**
+ * Resolves canonical layout dimensions for a portal frame so `computePortalFrameRect`
+ * remains strictly invariant across `maxWidth`/ABR/`displayScale` transitions (e.g.
+ * small-window PiP `960` vs expanded Tab `1440` vs enlarged Modal `1600`/`2240`).
+ */
+export function resolvePortalFrameLayoutDims(
+  frame?: {
+    width?: number;
+    height?: number;
+    logicalWidth?: number;
+    logicalHeight?: number;
+    displayScale?: number;
+  } | null,
+  fallback?: { width?: number; height?: number } | null,
+): { width: number; height: number } {
+  const lw = frame?.logicalWidth;
+  const lh = frame?.logicalHeight;
+  if (typeof lw === "number" && Number.isFinite(lw) && lw > 0 && typeof lh === "number" && Number.isFinite(lh) && lh > 0) {
+    return { width: Math.round(lw), height: Math.round(lh) };
+  }
+  const fw = frame?.width;
+  const fh = frame?.height;
+  if (typeof fw === "number" && Number.isFinite(fw) && fw > 0 && typeof fh === "number" && Number.isFinite(fh) && fh > 0) {
+    return { width: Math.round(fw), height: Math.round(fh) };
+  }
+  const bw = fallback?.width;
+  const bh = fallback?.height;
+  return {
+    width: typeof bw === "number" && Number.isFinite(bw) && bw > 0 ? Math.round(bw) : 1280,
+    height: typeof bh === "number" && Number.isFinite(bh) && bh > 0 ? Math.round(bh) : 820,
+  };
+}
+
 export function shouldShowPortalOverlayCursor(input: PortalOverlayCursorInput): boolean {
   if (!input.hasLiveFrame) return false;
   if (input.controlMode === "view") return false;

@@ -542,10 +542,44 @@ export function getAssistantAvatarOption(id?: string | null): AssistantAvatarOpt
   return OPTION_BY_ID.get(assistantAvatarStore.get().avatarId) ?? ASSISTANT_AVATAR_OPTIONS[0]!;
 }
 
+export type CompanionAvatarPlate = "light" | "night" | "neutral";
+
+/**
+ * Resolves the neutral circular frame backdrop behind a companion avatar so
+ * transparent posters never flash dark-canvas -> white-plate when an opaque
+ * H.264 motion clip finishes decoding, and never fall back to blue accent colors.
+ */
+export function resolveCompanionAvatarPlate(
+  avatarId?: string | null,
+  hasMotionVideo = false,
+): CompanionAvatarPlate {
+  const id = (avatarId ?? assistantAvatarStore.get().avatarId ?? DEFAULT_ASSISTANT_AVATAR_ID).trim();
+  if (id.startsWith("custom:")) return "neutral";
+  if (id === "xiaoyang-ink") return "night";
+  if (id === "xiaoyang-color") return hasMotionVideo ? "light" : "neutral";
+  return "light";
+}
+
 export function resolveAssistantAvatarAsset(id?: string | null, busy = false): string {
   const opt = getAssistantAvatarOption(id);
   if (busy && opt.thinkingAsset) return opt.thinkingAsset;
   return opt.asset;
+}
+
+/** Resolves the sidebar assistant avatar image URL (honoring custom uploaded data URLs). */
+export function resolveSidebarAssistantAvatarSrc(
+  avatarId: string | null | undefined,
+  resolveAssetUrl: (rel: string) => string,
+  customDataUrlOverride?: string | null,
+): string {
+  const customUrl =
+    customDataUrlOverride !== undefined
+      ? customDataUrlOverride
+      : resolveCustomAvatarDataUrl(avatarId);
+  if (avatarId?.startsWith("custom:") && customUrl) {
+    return customUrl;
+  }
+  return resolveAssetUrl(resolveAssistantAvatarAsset(avatarId));
 }
 
 export function resolveAssistantMotionAsset(

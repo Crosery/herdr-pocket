@@ -1345,7 +1345,30 @@ final class PortalEngine: @unchecked Sendable {
       return nil
     }
     let f = SCContentFilter(desktopIndependentWindow: win)
-    return (f, win.frame, 2.0)
+    var liveBounds = win.frame
+    if let infoList = CGWindowListCopyWindowInfo([.optionIncludingWindow], wid) as? [[String: Any]],
+       let info = infoList.first,
+       let boundsDict = info[kCGWindowBounds as String] as? NSDictionary {
+      var parsedRect = CGRect.zero
+      if CGRectMakeWithDictionaryRepresentation(boundsDict, &parsedRect),
+         parsedRect.width > 1,
+         parsedRect.height > 1 {
+        liveBounds = parsedRect
+      }
+    }
+    var winScale = 2.0
+    var bestOverlap = 0.0
+    for d in activeDisplays() {
+      let inter = d.bounds.intersection(liveBounds)
+      if !inter.isNull {
+        let area = Double(inter.width * inter.height)
+        if area > bestOverlap {
+          bestOverlap = area
+          winScale = d.scale
+        }
+      }
+    }
+    return (f, liveBounds, winScale)
   }
 
   @available(macOS 14.0, *)
@@ -1386,6 +1409,7 @@ final class PortalEngine: @unchecked Sendable {
     let cfg = SCStreamConfiguration()
     cfg.width = outW
     cfg.height = outH
+    cfg.scalesToFit = true
     cfg.showsCursor = showCursor
     cfg.minimumFrameInterval = CMTime(value: 1, timescale: CMTimeScale(clampedFps))
     cfg.queueDepth = 3
@@ -1475,6 +1499,7 @@ final class PortalEngine: @unchecked Sendable {
         slot = nil
       }
     } else if needUpdate, let curSlot = slot {
+      curSlot.receiver.clear()
       try? runSync {
         try await curSlot.stream.updateConfiguration(cfg)
       }
@@ -1494,34 +1519,36 @@ final class PortalEngine: @unchecked Sendable {
       recv.cond.unlock()
 
       if let pxBuf = buf {
-        let cacheKey = "\\(cfgKey):q\\(Int((quality * 100).rounded()))"
-        capLock.lock()
-        active.lastAccessAt = Date()
-        if let c = active.cachedFrameJpeg, c.seq == seq, c.key == cacheKey {
-          if sinceSeq > 0 && seq == sinceSeq {
-            let meta = "unchanged\\n" + cursorMetaString(w: c.w, h: c.h, bounds: bounds, seq: seq)
-            capLock.unlock()
-            return (0, Data(), meta)
-          }
-          let meta = cursorMetaString(w: c.w, h: c.h, bounds: bounds, seq: seq)
-          capLock.unlock()
-          return (0, c.data, meta)
-        }
-        capLock.unlock()
-
         let w = CVPixelBufferGetWidth(pxBuf)
         let h = CVPixelBufferGetHeight(pxBuf)
-        let ci = CIImage(cvImageBuffer: pxBuf)
-        let clampedQ = max(0.35, min(0.95, quality))
-        let opts: [CIImageRepresentationOption: Any] = [
-          CIImageRepresentationOption(rawValue: kCGImageDestinationLossyCompressionQuality as String): clampedQ
-        ]
-        if let jpeg = ciContext.jpegRepresentation(of: ci, colorSpace: srgbSpace, options: opts)
-            ?? ciContext.createCGImage(ci, from: CGRect(x: 0, y: 0, width: w, height: h)).flatMap({ encodeJpeg($0, quality: clampedQ) }) {
+        if abs(w - outW) <= 2 && abs(h - outH) <= 2 {
+          let cacheKey = "\\(cfgKey):q\\(Int((quality * 100).rounded()))"
           capLock.lock()
-          active.cachedFrameJpeg = (seq, cacheKey, jpeg, w, h)
+          active.lastAccessAt = Date()
+          if let c = active.cachedFrameJpeg, c.seq == seq, c.key == cacheKey {
+            if sinceSeq > 0 && seq == sinceSeq {
+              let meta = "unchanged\\n" + cursorMetaString(w: c.w, h: c.h, bounds: bounds, seq: seq)
+              capLock.unlock()
+              return (0, Data(), meta)
+            }
+            let meta = cursorMetaString(w: c.w, h: c.h, bounds: bounds, seq: seq)
+            capLock.unlock()
+            return (0, c.data, meta)
+          }
           capLock.unlock()
-          return (0, jpeg, cursorMetaString(w: w, h: h, bounds: bounds, seq: seq))
+
+          let ci = CIImage(cvImageBuffer: pxBuf)
+          let clampedQ = max(0.35, min(0.95, quality))
+          let opts: [CIImageRepresentationOption: Any] = [
+            CIImageRepresentationOption(rawValue: kCGImageDestinationLossyCompressionQuality as String): clampedQ
+          ]
+          if let jpeg = ciContext.jpegRepresentation(of: ci, colorSpace: srgbSpace, options: opts)
+              ?? ciContext.createCGImage(ci, from: CGRect(x: 0, y: 0, width: w, height: h)).flatMap({ encodeJpeg($0, quality: clampedQ) }) {
+            capLock.lock()
+            active.cachedFrameJpeg = (seq, cacheKey, jpeg, w, h)
+            capLock.unlock()
+            return (0, jpeg, cursorMetaString(w: w, h: h, bounds: bounds, seq: seq))
+          }
         }
       }
     }

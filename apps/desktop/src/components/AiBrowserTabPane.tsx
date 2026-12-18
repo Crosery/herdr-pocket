@@ -980,10 +980,12 @@ export function AiBrowserTabPane({
     return subscribePortalFrames(hostId, resolvedPortalId, opts);
   }, [active, cefTab, displayHz, docHidden, hasSpacePages, hostId, isDirectLink, isLocalHost, portalItem?.id, resolvedPortalId]);
 
-  const syncViewportToHost = useCallback(
+  const activeRef = useRef(active);
+  activeRef.current = active;
+  const activeViewportPresetRef = useRef<ReturnType<typeof resolveViewportPreset>>(null);
+
+  const pushViewportToHost = useCallback(
     (vp: { width: number; height: number; dpr: number }) => {
-      // Retain the measurement, not a relay-capped value, while loopback is still connecting.
-      lastViewportRef.current = vp;
       const clamped = aiBrowserViewport(vp, isLocalHost, isDirectLink);
       if (!hasLiveSessionRef.current) return;
       void rpcCall(
@@ -1001,9 +1003,20 @@ export function AiBrowserTabPane({
     [hostId, isDirectLink, isLocalHost, resolvedPortalId],
   );
 
+  const syncViewportToHost = useCallback(
+    (vp: { width: number; height: number; dpr: number }) => {
+      // Retain the measurement, not a relay-capped value, while loopback is still connecting.
+      lastViewportRef.current = vp;
+      if (!activeRef.current || activeViewportPresetRef.current) return;
+      pushViewportToHost(vp);
+    },
+    [pushViewportToHost],
+  );
+
   // Sync stage viewport when a space becomes live, active page switches, or ownership transitions.
   useEffect(() => {
-    if (!hasLiveSession || !lastViewportRef.current) return;
+    const activePreset = resolveViewportPreset(viewportPresetId);
+    if (!active || !hasLiveSession || !lastViewportRef.current || activePreset) return;
     const clamped = aiBrowserViewport(lastViewportRef.current, isLocalHost, isDirectLink);
     void rpcCall(
       hostId,
@@ -1014,7 +1027,7 @@ export function AiBrowserTabPane({
       },
       4_000,
     ).catch(() => {});
-  }, [livePageLabel, hasLiveSession, hostId, isDirectLink, isLocalHost, portalItem?.aiBrowserOwnership, portalItem?.id, resolvedPortalId, space?.ownership]);
+  }, [active, livePageLabel, hasLiveSession, hostId, isDirectLink, isLocalHost, portalItem?.aiBrowserOwnership, portalItem?.id, resolvedPortalId, space?.ownership, viewportPresetId]);
 
   const cachedHubSpace = browserHubCacheStore.use(
     (s) => (s.spacesByHost[hostId] ?? []).find((sp) => sp.id === spaceId) ?? null,
@@ -1228,6 +1241,7 @@ export function AiBrowserTabPane({
   const pageAnnotations = getPageAnnotations(annotationStore, activeBrowserPageId);
   const annotationLimitReached = isPageAnnotationLimitReached(annotationStore, activeBrowserPageId);
   const activeViewportPreset = useMemo(() => resolveViewportPreset(viewportPresetId), [viewportPresetId]);
+  activeViewportPresetRef.current = activeViewportPreset;
   const collapsedStages = useMemo(() => getCollapsedToolbarStages(toolbarOverflow), [toolbarOverflow]);
   const currentOrigin = useMemo(() => originOfUrl(currentUrl), [currentUrl]);
   const activeSiteColorScheme = useMemo(
@@ -1572,7 +1586,7 @@ export function AiBrowserTabPane({
   useEffect(() => {
     if (activeViewportPreset) {
       hadViewportPresetRef.current = true;
-      syncViewportToHost({
+      pushViewportToHost({
         width: activeViewportPreset.width,
         height: activeViewportPreset.height,
         dpr: activeViewportPreset.mobile ? 2 : 1,
@@ -1588,7 +1602,7 @@ export function AiBrowserTabPane({
     if (hadViewportPresetRef.current) {
       hadViewportPresetRef.current = false;
       const dpr = typeof window !== "undefined" ? Math.min(2, window.devicePixelRatio || 1) : 1;
-      syncViewportToHost({
+      pushViewportToHost({
         width: Math.max(320, Math.round(stageBox.width)),
         height: Math.max(240, Math.round(stageBox.height)),
         dpr,
@@ -1600,7 +1614,7 @@ export function AiBrowserTabPane({
         detail: "default",
       });
     }
-  }, [activeViewportPreset, cefTab, stageBox.height, stageBox.width, syncViewportToHost]);
+  }, [activeViewportPreset, cefTab, pushViewportToHost, stageBox.height, stageBox.width]);
 
   const evalActiveGuest = useCallback(
     async <T = unknown,>(

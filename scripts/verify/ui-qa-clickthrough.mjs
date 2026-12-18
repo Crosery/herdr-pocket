@@ -621,28 +621,71 @@ async function exercise(send, url, { server, probes }, dir, report) {
       const st = document.querySelector('[data-testid="pure-assistant-stage"]');
       if (!st) throw new Error("Missing pure-assistant-stage");
       const stageUserSelect = getComputedStyle(st).userSelect || getComputedStyle(st).webkitUserSelect || "auto";
-      let dropVeilFlashed = false;
-      let nonCollapsedSelectionCount = 0;
-      let blueFlashFrames = 0;
-      let minStageOpacity = 1;
+      const isBlueDominant = (colorStr) => {
+        if (!colorStr || colorStr === "transparent") return false;
+        const rgb = colorStr.match(/rgba?\\((\\d+(?:\\.\\d+)?),\\s*(\\d+(?:\\.\\d+)?),\\s*(\\d+(?:\\.\\d+)?)(?:,\\s*([\\d.]+))?\\)/);
+        if (rgb) {
+          const a = rgb[4] === undefined ? 1 : Number(rgb[4]);
+          if (a <= 0.02) return false;
+          return Number(rgb[3]) - Math.max(Number(rgb[1]), Number(rgb[2])) >= 12;
+        }
+        const srgb = colorStr.match(/color\\(srgb\\s+([\\d.]+)\\s+([\\d.]+)\\s+([\\d.]+)(?:\\s*\\/\\s*([\\d.]+))?\\)/);
+        if (srgb) {
+          const a = srgb[4] === undefined ? 1 : Number(srgb[4]);
+          if (a <= 0.02) return false;
+          return (Number(srgb[3]) - Math.max(Number(srgb[1]), Number(srgb[2]))) * 255 >= 12;
+        }
+        return false;
+      };
+      const state = {
+        dropVeilFlashed: false,
+        nonCollapsedSelectionCount: 0,
+        blueFlashFrames: 0,
+        minStageOpacity: 1,
+        avatarFramingMismatch: false,
+      };
       const sample = () => {
-        if (document.querySelector(".asst-drop-veil")) dropVeilFlashed = true;
+        if (document.querySelector(".asst-drop-veil")) state.dropVeilFlashed = true;
         const sel = window.getSelection();
         if (sel && sel.rangeCount > 0 && !sel.isCollapsed && sel.toString().trim().length > 0) {
-          nonCollapsedSelectionCount += 1;
+          state.nonCollapsedSelectionCount += 1;
         }
         const cs = getComputedStyle(st);
-        minStageOpacity = Math.min(minStageOpacity, Number(cs.opacity || "1"));
-        const m = cs.backgroundColor.match(/rgba?\\((\\d+),\\s*(\\d+),\\s*(\\d+)/);
-        if (m && Number(m[3]) - Math.max(Number(m[1]), Number(m[2])) >= 18) {
-          blueFlashFrames += 1;
+        state.minStageOpacity = Math.min(state.minStageOpacity, Number(cs.opacity || "1"));
+        const targets = [
+          st,
+          document.querySelector('[data-testid="mode-switch-assistant"]'),
+          document.querySelector(".v3-primary-mascot"),
+          document.querySelector(".asst-bighead-frame"),
+          document.querySelector('[data-testid="assistant-stage-profile"]'),
+        ].filter(Boolean);
+        for (const el of targets) {
+          const ecs = getComputedStyle(el);
+          if (isBlueDominant(ecs.backgroundColor)) state.blueFlashFrames += 1;
+          if (ecs.outlineStyle !== "none" && isBlueDominant(ecs.outlineColor)) state.blueFlashFrames += 1;
+        }
+        const img = document.querySelector(".asst-bighead-img");
+        const vid = document.querySelector(".asst-bighead-video");
+        if (img && vid && getComputedStyle(img).objectPosition !== getComputedStyle(vid).objectPosition) {
+          state.avatarFramingMismatch = true;
         }
       };
+      sample();
       const obs = new MutationObserver(sample);
       obs.observe(st, { attributes: true, childList: true, subtree: true });
       document.addEventListener("selectionchange", sample);
+      window.__qaFlashProbe = {
+        sample,
+        finish() {
+          sample();
+          obs.disconnect();
+          document.removeEventListener("selectionchange", sample);
+          delete window.__qaFlashProbe;
+          return state;
+        },
+      };
       const r = st.getBoundingClientRect();
-      return { stageUserSelect, gx: Math.round(r.left + 44), gy: Math.round(r.top + 140), init: { dropVeilFlashed, nonCollapsedSelectionCount, blueFlashFrames, minStageOpacity } };
+      return { stageUserSelect, gx: Math.round(r.left + 44), gy: Math.round(r.top + 140) };
     })()`);
     // 1) Single click, micro-jitter drag click, and double-click on stage gutter
     for (const [x1, y1, x2, y2, cnt] of [
@@ -660,13 +703,12 @@ async function exercise(send, url, { server, probes }, dir, report) {
       const st = document.querySelector('[data-testid="pure-assistant-stage"]');
       const pane = document.querySelector(".assistant-pane-root");
       const welcome = document.querySelector(".asst-dot-welcome");
-      let dropVeilFlashed = Boolean(document.querySelector(".asst-drop-veil"));
       if (pane) {
         window.dispatchEvent(new DragEvent("dragstart", { bubbles: true }));
         const dt = new DataTransfer();
         dt.setData("text/uri-list", location.origin + "/favicon.ico");
         pane.dispatchEvent(new DragEvent("dragenter", { bubbles: true, cancelable: true, dataTransfer: dt }));
-        if (document.querySelector(".asst-drop-veil")) dropVeilFlashed = true;
+        window.__qaFlashProbe?.sample();
         pane.dispatchEvent(new DragEvent("dragleave", { bubbles: true, cancelable: true, dataTransfer: dt }));
         window.dispatchEvent(new DragEvent("dragend", { bubbles: true }));
       }
@@ -674,20 +716,27 @@ async function exercise(send, url, { server, probes }, dir, report) {
       document.documentElement.dataset.appFocused = "false";
       document.documentElement.removeAttribute("data-user-idle");
       document.documentElement.dataset.appFocused = "true";
+      const probeState = window.__qaFlashProbe?.finish() ?? {
+        dropVeilFlashed: Boolean(document.querySelector(".asst-drop-veil")),
+        nonCollapsedSelectionCount: 0,
+        blueFlashFrames: 0,
+        minStageOpacity: 1,
+        avatarFramingMismatch: false,
+      };
       const minStageOpacity = Math.min(
+        probeState.minStageOpacity,
         Number(getComputedStyle(st).opacity || "1"),
         welcome ? Number(getComputedStyle(welcome).opacity || "1") : 1,
       );
-      const sel = window.getSelection();
-      const nonCollapsedSelectionCount = sel && sel.rangeCount > 0 && !sel.isCollapsed ? 1 : 0;
       const cs = getComputedStyle(st);
-      const m = cs.backgroundColor.match(/rgba?\\((\\d+),\\s*(\\d+),\\s*(\\d+)/);
-      const blueFlashFrames = m && Number(m[3]) - Math.max(Number(m[1]), Number(m[2])) >= 18 ? 1 : 0;
+      if (probeState.avatarFramingMismatch) {
+        throw new Error("Assistant avatar img and video object-position mismatch causes crossfade jump");
+      }
       return {
         stageUserSelect: cs.userSelect || cs.webkitUserSelect || "auto",
-        dropVeilFlashed,
-        nonCollapsedSelectionCount,
-        blueFlashFrames,
+        dropVeilFlashed: probeState.dropVeilFlashed,
+        nonCollapsedSelectionCount: probeState.nonCollapsedSelectionCount,
+        blueFlashFrames: probeState.blueFlashFrames,
         minStageOpacity,
       };
     })()`);

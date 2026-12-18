@@ -14,6 +14,7 @@ import {
   removeCustomAvatarImage,
   resolveAssistantDisplayName,
   resolveAssistantMotionAsset,
+  resolveCompanionAvatarPlate,
   resolveCompanionCharacter,
   resolveCompanionMoodAsset,
   resolveCompanionMoodMotionVideo,
@@ -200,6 +201,7 @@ export const AssistantAvatarChooser = memo(function AssistantAvatarChooser({
     : null;
 
   const playCustomMotion = Boolean(motionSrc && !motionPaused && !reducedMotion);
+  const avatarPlate = resolveCompanionAvatarPlate(avatarId, playCustomMotion);
 
   // Ready-gated 2-slot video crossfade: keeps the previous video (same companion) or matched static
   // poster (character switch / initial mount) visible until the incoming clip fires loadeddata/canplay,
@@ -453,7 +455,10 @@ export const AssistantAvatarChooser = memo(function AssistantAvatarChooser({
           <span key={wakeRippleSeq} className="asst-dot-wake-ripple" aria-hidden="true" />
         ) : null}
         {busy ? <span className="asst-bighead-orbit-ring" aria-hidden="true" /> : null}
-        <span className={`asst-bighead-frame is-living-anim is-anim-${effectiveMood}`}>
+        <span
+          className={`asst-bighead-frame is-living-anim is-anim-${effectiveMood}${videoState.activeSlot !== null ? " is-video-ready" : ""}`}
+          data-plate={avatarPlate}
+        >
           {!customImageSrc && !extraOption && character.kind === "living-svg" && !playCustomMotion ? (
             <XiaoyangLivingSvg
               mood={effectiveMood}
@@ -468,6 +473,7 @@ export const AssistantAvatarChooser = memo(function AssistantAvatarChooser({
               alt={`${displayName}（${moodMeta.label}）`}
               className="asst-bighead-img is-living-img"
               draggable={false}
+              decoding="sync"
               width={portraitPx}
               height={portraitPx}
             />
@@ -483,6 +489,7 @@ export const AssistantAvatarChooser = memo(function AssistantAvatarChooser({
                     key={slotIdx}
                     ref={videoRefs[slotIdx]}
                     src={slotSrc}
+                    poster={portraitSrc}
                     className={`asst-bighead-video${isReady ? " is-ready" : ""}${isPrev ? " is-prev" : ""}`}
                     autoPlay
                     loop

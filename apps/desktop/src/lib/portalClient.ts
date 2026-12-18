@@ -1600,6 +1600,288 @@ export function isLocalBinaryCaptureSupported(): boolean {
 const PORTAL_ACK_COALESCE_LOCAL_MS = 10;
 const PORTAL_ACK_COALESCE_REMOTE_MS = 10;
 
+export interface LocalPortalCaptureMeta {
+  width: number;
+  height: number;
+  logicalWidth?: number;
+  logicalHeight?: number;
+  displayScale?: number;
+  seq?: string;
+  cursor?: { x: number; y: number; visible: boolean };
+}
+
+/**
+ * Parses metadata lines emitted by `hp-mac-portal-v3` (`dims:`, `bounds:`, `cursor:`, `seq:`)
+ * into canonical logical + pixel dimensions so PiP/Tab/Modal maxWidth changes never cause
+ * stage aspect-ratio or size oscillation.
+ */
+export function parseLocalPortalCaptureMeta(
+  meta: string,
+  fallback?: { width?: number; height?: number; logicalWidth?: number; logicalHeight?: number } | null,
+): LocalPortalCaptureMeta {
+  const dims = /dims:(\d+)x(\d+)/.exec(meta);
+  const bounds = /bounds:[-0-9.]+,[-0-9.]+,([0-9.]+),([0-9.]+)/.exec(meta);
+  const cur = /cursor:([0-9.]+),([0-9.]+),([01])/.exec(meta);
+  const seqMatch = /seq:(\d+)/.exec(meta);
+  const w = dims ? Number(dims[1]) : (fallback?.width ?? 1280);
+  const h = dims ? Number(dims[2]) : (fallback?.height ?? 800);
+  const rawLw = bounds ? Math.round(Number(bounds[1])) : fallback?.logicalWidth;
+  const rawLh = bounds ? Math.round(Number(bounds[2])) : fallback?.logicalHeight;
+  const hasLogical =
+    typeof rawLw === "number" && Number.isFinite(rawLw) && rawLw > 0 &&
+    typeof rawLh === "number" && Number.isFinite(rawLh) && rawLh > 0;
+  const displayScale = hasLogical
+    ? (w / Math.max(1, rawLw!) >= 1.75 ? 2 : 1)
+    : undefined;
+  return {
+    width: w,
+    height: h,
+    ...(hasLogical ? { logicalWidth: rawLw, logicalHeight: rawLh, displayScale } : {}),
+    ...(seqMatch?.[1] ? { seq: seqMatch[1] } : {}),
+    ...(cur
+      ? {
+          cursor: {
+            x: Math.min(1, Math.max(0, Number(cur[1]))),
+            y: Math.min(1, Math.max(0, Number(cur[2]))),
+            visible: cur[3] === "1",
+          },
+        }
+      : {}),
+  };
+}
+
+export interface LocalPortalCaptureOptions {
+  fps: number;
+  maxWidth: number;
+  quality: number;
+  showCursor: boolean;
+}
+
+/** Coalesces concurrent local portal viewers (PiP + Tab + Modal) to max quality/resolution/fps. */
+export function mergeLocalPortalCaptureOptions(
+  subs: readonly LocalPortalCaptureOptions[],
+): LocalPortalCaptureOptions {
+  if (subs.length === 0) {
+    return { fps: 30, maxWidth: 1600, quality: 68, showCursor: true };
+  }
+  let fps = subs[0]!.fps;
+  let maxWidth = subs[0]!.maxWidth;
+  let quality = subs[0]!.quality;
+  let showCursor = subs[0]!.showCursor;
+  for (let i = 1; i < subs.length; i += 1) {
+    const s = subs[i]!;
+    if (s.fps > fps) fps = s.fps;
+    if (s.maxWidth > maxWidth) maxWidth = s.maxWidth;
+    if (s.quality > quality) quality = s.quality;
+    if (s.showCursor) showCursor = true;
+  }
+  return { fps, maxWidth, quality, showCursor };
+}
+
+interface LocalPortalCaptureSubscriber extends LocalPortalCaptureOptions {
+  fallbackToRemote: () => void;
+}
+
+interface LocalPortalCaptureGroup {
+  hostId: string;
+  portalId: string;
+  windowId: string;
+  subs: Map<symbol, LocalPortalCaptureSubscriber>;
+  sinceSeq?: string;
+  lastIdleBeatAt: number;
+  consecutiveLocalMisses: number;
+  loopTimer: ReturnType<typeof setTimeout> | null;
+  running: boolean;
+}
+
+const localPortalCaptureGroups = new Map<string, LocalPortalCaptureGroup>();
+const localPortalMonotonicSeq = new Map<string, number>();
+
+function nextLocalPortalSeq(groupKey: string): number {
+  const next = (localPortalMonotonicSeq.get(groupKey) ?? 0) + 1;
+  localPortalMonotonicSeq.set(groupKey, next);
+  return next;
+}
+
+function stopLocalPortalCaptureGroup(groupKey: string): void {
+  const group = localPortalCaptureGroups.get(groupKey);
+  if (!group) return;
+  group.running = false;
+  if (group.loopTimer !== null) {
+    clearTimeout(group.loopTimer);
+    group.loopTimer = null;
+  }
+  localPortalCaptureGroups.delete(groupKey);
+}
+
+function startLocalPortalCaptureGroupLoop(groupKey: string, group: LocalPortalCaptureGroup): void {
+  const pumpLocal = () => {
+    if (!group.running || group.subs.size === 0 || localPortalCaptureGroups.get(groupKey) !== group) return;
+    const merged = mergeLocalPortalCaptureOptions([...group.subs.values()]);
+    const intervalMs = Math.max(2, Math.floor(1000 / Math.max(1, merged.fps)));
+    const latestWindowId = state.itemsById[group.portalId]?.windowId || group.windowId;
+    group.windowId = latestWindowId;
+    const startedAt = Date.now();
+    void native
+      .localPortalCaptureFrame({
+        windowId: latestWindowId,
+        maxWidth: merged.maxWidth,
+        quality: merged.quality,
+        showCursor: merged.showCursor,
+        fps: merged.fps,
+        sinceSeq: group.sinceSeq,
+      })
+      .then((buf) => {
+        if (!group.running || group.subs.size === 0 || localPortalCaptureGroups.get(groupKey) !== group) return;
+        const fallbackAllToRemote = () => {
+          const subscribers = [...group.subs.values()];
+          stopLocalPortalCaptureGroup(groupKey);
+          for (const sub of subscribers) sub.fallbackToRemote();
+        };
+        if (!buf || buf.byteLength < 5) {
+          group.consecutiveLocalMisses += 1;
+          if (group.consecutiveLocalMisses >= 4) {
+            fallbackAllToRemote();
+            return;
+          }
+          group.loopTimer = setTimeout(pumpLocal, 250);
+          return;
+        }
+        const bytes = new Uint8Array(buf);
+        const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+        const status = bytes[0];
+        const metaLen = view.getUint32(1, false);
+        const metaEnd = Math.min(bytes.byteLength, 5 + metaLen);
+        const meta = utf8Decode(bytes.subarray(5, metaEnd));
+        const curItem = state.itemsById[group.portalId];
+        const parsed = parseLocalPortalCaptureMeta(meta, curItem);
+
+        if (status === LOCAL_CAPTURE_STATUS_PERM_DENIED) {
+          group.consecutiveLocalMisses = 0;
+          void native
+            .getPermissions()
+            .catch(() => null)
+            .then((perms) => {
+              if (!group.running || localPortalCaptureGroups.get(groupKey) !== group) return;
+              const latestItem = state.itemsById[group.portalId];
+              const nextMsg =
+                perms?.screenRecording === "granted"
+                  ? LOCAL_CAPTURE_TEMP_UNAVAILABLE_MSG
+                  : LOCAL_CAPTURE_PERM_DENIED_MSG;
+              if (latestItem && latestItem.streamError !== nextMsg) {
+                ingestPortalStreamEvent(
+                  {
+                    kind: "portal_event",
+                    action: "updated",
+                    item: { ...latestItem, streamError: nextMsg },
+                    at: Date.now(),
+                  },
+                  group.hostId,
+                );
+              }
+              if (group.running && localPortalCaptureGroups.get(groupKey) === group) {
+                group.loopTimer = setTimeout(pumpLocal, LOCAL_CAPTURE_DENIED_RETRY_MS);
+              }
+            });
+          return;
+        }
+
+        if (status === LOCAL_CAPTURE_STATUS_UNCHANGED) {
+          group.consecutiveLocalMisses = 0;
+          if (parsed.seq) group.sinceSeq = parsed.seq;
+          const now = Date.now();
+          if ((localPortalMonotonicSeq.get(groupKey) ?? 0) > 0 && now - group.lastIdleBeatAt >= 400) {
+            group.lastIdleBeatAt = now;
+            ingestPortalStreamEvent(
+              {
+                kind: "portal_heartbeat",
+                portalId: group.portalId,
+                fps: merged.fps,
+                idle: true,
+                width: parsed.logicalWidth ?? parsed.width,
+                height: parsed.logicalHeight ?? parsed.height,
+                at: now,
+              },
+              group.hostId,
+            );
+          }
+          const wait = Math.max(2, intervalMs - (now - startedAt));
+          group.loopTimer = setTimeout(pumpLocal, wait);
+          return;
+        }
+
+        if (status === LOCAL_CAPTURE_STATUS_FRAME && bytes.byteLength > metaEnd) {
+          group.consecutiveLocalMisses = 0;
+          if (parsed.seq) group.sinceSeq = parsed.seq;
+          if (curItem?.streamError) {
+            const { streamError: _clearedError, ...clearedItem } = curItem;
+            ingestPortalStreamEvent(
+              {
+                kind: "portal_event",
+                action: "updated",
+                item: clearedItem,
+                at: Date.now(),
+              },
+              group.hostId,
+            );
+          }
+          const payload = bytes.subarray(metaEnd);
+          ingestPortalStreamEvent(
+            {
+              kind: "portal_frame",
+              portalId: group.portalId,
+              seq: nextLocalPortalSeq(groupKey),
+              mime: "image/jpeg",
+              data: "",
+              rawBytes: payload,
+              byteLength: payload.byteLength,
+              transport: "local",
+              width: parsed.width,
+              height: parsed.height,
+              ...(parsed.logicalWidth !== undefined && parsed.logicalHeight !== undefined
+                ? {
+                    logicalWidth: parsed.logicalWidth,
+                    logicalHeight: parsed.logicalHeight,
+                    ...(parsed.displayScale !== undefined ? { displayScale: parsed.displayScale } : {}),
+                  }
+                : {}),
+              ...(parsed.cursor
+                ? {
+                    cursorX: parsed.cursor.x,
+                    cursorY: parsed.cursor.y,
+                    cursorVisible: parsed.cursor.visible,
+                  }
+                : {}),
+              captureMs: Math.max(1, Date.now() - startedAt),
+              at: Date.now(),
+            },
+            group.hostId,
+          );
+          const wait = Math.max(1, intervalMs - (Date.now() - startedAt));
+          group.loopTimer = setTimeout(pumpLocal, wait);
+          return;
+        }
+
+        group.consecutiveLocalMisses += 1;
+        if (group.consecutiveLocalMisses >= 4) {
+          fallbackAllToRemote();
+          return;
+        }
+        group.loopTimer = setTimeout(pumpLocal, 180);
+      })
+      .catch((err) => {
+        if (!group.running || localPortalCaptureGroups.get(groupKey) !== group) return;
+        if (isLocalBinaryCaptureCommandMissingError(err)) {
+          localBinaryCaptureSupported = false;
+        }
+        const subscribers = [...group.subs.values()];
+        stopLocalPortalCaptureGroup(groupKey);
+        for (const sub of subscribers) sub.fallbackToRemote();
+      });
+  };
+  pumpLocal();
+}
+
 export function subscribePortalFrames(
   hostId: string,
   portalId: string,
@@ -1897,170 +2179,44 @@ export function subscribePortalFrames(
   });
 
   if (isLocalMacWindow && item?.windowId) {
-    const windowId = item.windowId;
-    const intervalMs = Math.max(2, Math.floor(1000 / fps));
-    let sinceSeq: string | undefined;
-    let localSeq = 0;
-    let lastIdleBeatAt = 0;
-    let consecutiveLocalMisses = 0;
-    let loopTimer: ReturnType<typeof setTimeout> | null = null;
-
-    const pumpLocal = () => {
-      if (!alive) return;
-      const startedAt = Date.now();
-      void native
-        .localPortalCaptureFrame({
-          windowId,
-          maxWidth: opts.maxWidth ?? 1600,
-          quality: opts.quality ?? 68,
-          showCursor: opts.showCursor ?? true,
-          fps,
-          sinceSeq,
-        })
-        .then((buf) => {
-          if (!alive) return;
-          if (!buf || buf.byteLength < 5) {
-            consecutiveLocalMisses += 1;
-            if (consecutiveLocalMisses >= 4) {
-              startRemoteSubscription();
-              return;
-            }
-            loopTimer = setTimeout(pumpLocal, 250);
-            return;
-          }
-          const bytes = new Uint8Array(buf);
-          const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
-          const status = bytes[0];
-          const metaLen = view.getUint32(1, false);
-          const metaEnd = Math.min(bytes.byteLength, 5 + metaLen);
-          const meta = utf8Decode(bytes.subarray(5, metaEnd));
-          const dims = /dims:(\d+)x(\d+)/.exec(meta);
-          const cur = /cursor:([0-9.]+),([0-9.]+),([01])/.exec(meta);
-          const seqMatch = /seq:(\d+)/.exec(meta);
-          const curItem = state.itemsById[portalId];
-          const w = dims ? Number(dims[1]) : (curItem?.width ?? 1280);
-          const h = dims ? Number(dims[2]) : (curItem?.height ?? 800);
-
-          if (status === LOCAL_CAPTURE_STATUS_PERM_DENIED) {
-            consecutiveLocalMisses = 0;
-            void native
-              .getPermissions()
-              .catch(() => null)
-              .then((perms) => {
-                if (!alive) return;
-                const latestItem = state.itemsById[portalId];
-                const nextMsg =
-                  perms?.screenRecording === "granted"
-                    ? LOCAL_CAPTURE_TEMP_UNAVAILABLE_MSG
-                    : LOCAL_CAPTURE_PERM_DENIED_MSG;
-                if (latestItem && latestItem.streamError !== nextMsg) {
-                  ingestPortalStreamEvent(
-                    {
-                      kind: "portal_event",
-                      action: "updated",
-                      item: { ...latestItem, streamError: nextMsg },
-                      at: Date.now(),
-                    },
-                    hostId,
-                  );
-                }
-                if (alive) {
-                  loopTimer = setTimeout(pumpLocal, LOCAL_CAPTURE_DENIED_RETRY_MS);
-                }
-              });
-            return;
-          }
-
-          if (status === LOCAL_CAPTURE_STATUS_UNCHANGED) {
-            consecutiveLocalMisses = 0;
-            if (seqMatch?.[1]) sinceSeq = seqMatch[1];
-            const now = Date.now();
-            if (localSeq > 0 && now - lastIdleBeatAt >= 400) {
-              lastIdleBeatAt = now;
-              ingestPortalStreamEvent(
-                {
-                  kind: "portal_heartbeat",
-                  portalId,
-                  fps,
-                  idle: true,
-                  width: w,
-                  height: h,
-                  at: now,
-                },
-                hostId,
-              );
-            }
-            const wait = Math.max(2, intervalMs - (now - startedAt));
-            loopTimer = setTimeout(pumpLocal, wait);
-            return;
-          }
-
-          if (status === LOCAL_CAPTURE_STATUS_FRAME && bytes.byteLength > metaEnd) {
-            consecutiveLocalMisses = 0;
-            if (seqMatch?.[1]) sinceSeq = seqMatch[1];
-            if (curItem?.streamError) {
-              const { streamError: _clearedError, ...clearedItem } = curItem;
-              ingestPortalStreamEvent(
-                {
-                  kind: "portal_event",
-                  action: "updated",
-                  item: clearedItem,
-                  at: Date.now(),
-                },
-                hostId,
-              );
-            }
-            const payload = bytes.subarray(metaEnd);
-            ingestPortalStreamEvent(
-              {
-                kind: "portal_frame",
-                portalId,
-                seq: ++localSeq,
-                mime: "image/jpeg",
-                data: "",
-                rawBytes: payload,
-                byteLength: payload.byteLength,
-                transport: "local",
-                width: w,
-                height: h,
-                ...(cur
-                  ? {
-                      cursorX: Math.min(1, Math.max(0, Number(cur[1]))),
-                      cursorY: Math.min(1, Math.max(0, Number(cur[2]))),
-                      cursorVisible: cur[3] === "1",
-                    }
-                  : {}),
-                captureMs: Math.max(1, Date.now() - startedAt),
-                at: Date.now(),
-              },
-              hostId,
-            );
-            const wait = Math.max(1, intervalMs - (Date.now() - startedAt));
-            loopTimer = setTimeout(pumpLocal, wait);
-            return;
-          }
-
-          consecutiveLocalMisses += 1;
-          if (consecutiveLocalMisses >= 4) {
-            // Local helper couldn't capture this window (e.g. minimized/unavailable): fall back to hostd stream.
-            startRemoteSubscription();
-            return;
-          }
-          loopTimer = setTimeout(pumpLocal, 180);
-        })
-        .catch((err) => {
-          if (!alive) return;
-          if (isLocalBinaryCaptureCommandMissingError(err)) {
-            localBinaryCaptureSupported = false;
-          }
-          startRemoteSubscription();
-        });
+    const groupKey = `${hostId}\u0000${portalId}`;
+    const subToken = Symbol("local-portal-sub");
+    const subEntry: LocalPortalCaptureSubscriber = {
+      fps,
+      maxWidth: opts.maxWidth ?? 1600,
+      quality: opts.quality ?? 68,
+      showCursor: opts.showCursor ?? true,
+      fallbackToRemote: () => {
+        if (alive) startRemoteSubscription();
+      },
     };
-
-    pumpLocal();
+    let group = localPortalCaptureGroups.get(groupKey);
+    if (!group) {
+      group = {
+        hostId,
+        portalId,
+        windowId: item.windowId,
+        subs: new Map([[subToken, subEntry]]),
+        lastIdleBeatAt: 0,
+        consecutiveLocalMisses: 0,
+        loopTimer: null,
+        running: true,
+      };
+      localPortalCaptureGroups.set(groupKey, group);
+      startLocalPortalCaptureGroupLoop(groupKey, group);
+    } else {
+      group.windowId = item.windowId;
+      group.subs.set(subToken, subEntry);
+    }
     return () => {
       alive = false;
-      if (loopTimer !== null) clearTimeout(loopTimer);
+      const curGroup = localPortalCaptureGroups.get(groupKey);
+      if (curGroup) {
+        curGroup.subs.delete(subToken);
+        if (curGroup.subs.size === 0) {
+          stopLocalPortalCaptureGroup(groupKey);
+        }
+      }
       stopImpl?.();
     };
   }
