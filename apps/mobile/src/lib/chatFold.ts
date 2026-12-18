@@ -23,6 +23,7 @@ import {
   parseStructuredUserBlock,
   resolveHcSenderAgentKey,
   sameMessage,
+  sanitizeAntigravityUserMessageText,
   splitFiles,
   summarizeAskQuestionInput,
   textWithFiles,
@@ -754,6 +755,7 @@ function foldEventsInternal(
           clearPriorStreaming();
           finalizeOpenTools();
           pendingCommandLabel = null;
+          const sanitizedUserText = sanitizeAntigravityUserMessageText(e.text).text;
           // Scan past non-substantive rows (`system`/`model_switch`/`compact_notice`) so dual-ID
           // duplicate `user_message` echoes separated by a stray system note still coalesce within 15s,
           // while stopping immediately at any assistant/tool/thinking/turn_end boundary.
@@ -773,9 +775,9 @@ function foldEventsInternal(
             (Math.abs((e.ts || 0) - (prevUserRow.ts || 0)) <= 15_000 || (Boolean(e.pos) && prevUserRow.pos === e.pos))
           ) {
             const prevSplit = splitFiles(unwrapPastedContent(prevUserRow.text).text);
-            const nextSplit = splitFiles(unwrapPastedContent(e.text).text);
+            const nextSplit = splitFiles(unwrapPastedContent(sanitizedUserText).text);
             const prevCore = (prevSplit.text || (prevSplit.count ? "" : unwrapPastedContent(prevUserRow.text).text.trim())).replace(/[\s\u200B-\u200D\uFEFF]+/g, "");
-            const nextCore = (nextSplit.text || (nextSplit.count ? "" : unwrapPastedContent(e.text).text.trim())).replace(/[\s\u200B-\u200D\uFEFF]+/g, "");
+            const nextCore = (nextSplit.text || (nextSplit.count ? "" : unwrapPastedContent(sanitizedUserText).text.trim())).replace(/[\s\u200B-\u200D\uFEFF]+/g, "");
             const sameAtts =
               prevSplit.count === nextSplit.count &&
               (prevSplit.lines.length === 0 ||
@@ -785,7 +787,7 @@ function foldEventsInternal(
             if (prevCore === nextCore && sameAtts) {
               // Coalesce duplicate user_message echoes emitted with different ids (PC parity).
               if (nextSplit.lines.length > prevSplit.lines.length) {
-                prevUserRow.text = e.text;
+                prevUserRow.text = sanitizedUserText;
               }
               if (e.pos && !prevUserRow.pos) prevUserRow.pos = e.pos;
               break;
@@ -794,7 +796,7 @@ function foldEventsInternal(
           rows.push({
             type: "user",
             id: e.id,
-            text: e.text,
+            text: sanitizedUserText,
             ts: e.ts,
             ...(e.pos ? { pos: e.pos } : {}),
             injected: e.injected?.trim() || undefined,

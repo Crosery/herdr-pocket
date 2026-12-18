@@ -3,8 +3,10 @@ import {
   isStaleWorkingAfterTurnEnd,
   matchesOptimisticCommand,
   matchesOptimisticCommandInNotes,
+  matchesTruncatedOrExpandedUserEcho,
   parseConvPos,
   sameMessage,
+  sanitizeAntigravityUserMessageText,
   textWithFiles,
   type AgentStatus,
   type ConvEvent,
@@ -438,10 +440,18 @@ function outgoingMatchesUserRow(row: Extract<ChatRow, { kind: "user" }>, send: O
   if (outgoingMatchesUserText(said, send)) return true;
   const pathHit = rowHasUploadedPath(row, send.uploadedPaths);
   const sendStripped = stripMediaAndFilePaths(send.text, send.uploadedPaths);
-  const rowStripped = stripMediaAndFilePaths(said, send.uploadedPaths);
+  const sanitizedSaid = sanitizeAntigravityUserMessageText(said).text;
+  const rowStripped = stripMediaAndFilePaths(sanitizedSaid, send.uploadedPaths);
   if (pathHit) {
     // Unique per-upload temp paths (e.g. `.../files/t19g/image-147.png`) identify the exact send even if PTY shifted text.
-    if (!sendStripped || !rowStripped || sameMessage(rowStripped, sendStripped) || approxSameLongText(rowStripped, sendStripped)) {
+    if (
+      !sendStripped ||
+      !rowStripped ||
+      sameMessage(rowStripped, sendStripped) ||
+      approxSameLongText(rowStripped, sendStripped) ||
+      matchesTruncatedOrExpandedUserEcho(rowStripped, sendStripped) ||
+      matchesTruncatedOrExpandedUserEcho(said, sendStripped)
+    ) {
       return true;
     }
     // Even for short captions, sharing the exact uploaded temp path within the echo window proves it's the same turn.
@@ -449,7 +459,12 @@ function outgoingMatchesUserRow(row: Extract<ChatRow, { kind: "user" }>, send: O
   }
   const hasAttachments = send.attachedCount > 0 || Boolean(send.uploadedPaths?.length);
   if (sendStripped && rowStripped) {
-    if (sameMessage(rowStripped, sendStripped) || approxSameLongText(rowStripped, sendStripped)) {
+    if (
+      sameMessage(rowStripped, sendStripped) ||
+      approxSameLongText(rowStripped, sendStripped) ||
+      matchesTruncatedOrExpandedUserEcho(rowStripped, sendStripped) ||
+      matchesTruncatedOrExpandedUserEcho(said, sendStripped)
+    ) {
       return true;
     }
   } else if (!sendStripped && hasAttachments && !rowStripped) {
@@ -475,13 +490,28 @@ function hayContainsUniqueUpload(said: string, path: string): boolean {
 
 function outgoingMatchesUserText(said: string, send: OutgoingSendLike): boolean {
   const hasFiles = send.attachedCount > 0 || Boolean(send.uploadedPaths?.length);
+  const unescapedSaid = unescapeShellPath(said);
   if (sameMessage(said, send.text, hasFiles)) return true;
+  if (matchesTruncatedOrExpandedUserEcho(said, send.text) || matchesTruncatedOrExpandedUserEcho(unescapedSaid, send.text)) {
+    return true;
+  }
   if (send.deliveredText) {
     if (sameMessage(said, send.deliveredText, hasFiles)) return true;
-    if (sameMessage(unescapeShellPath(said), send.deliveredText, hasFiles)) return true;
+    if (sameMessage(unescapedSaid, send.deliveredText, hasFiles)) return true;
+    if (
+      matchesTruncatedOrExpandedUserEcho(said, send.deliveredText) ||
+      matchesTruncatedOrExpandedUserEcho(unescapedSaid, send.deliveredText)
+    ) {
+      return true;
+    }
   }
   const stripped = stripAttachmentPlaceholders(send.text);
-  if (stripped !== send.text && sameMessage(said, stripped, hasFiles)) return true;
+  if (stripped !== send.text) {
+    if (sameMessage(said, stripped, hasFiles)) return true;
+    if (matchesTruncatedOrExpandedUserEcho(said, stripped) || matchesTruncatedOrExpandedUserEcho(unescapedSaid, stripped)) {
+      return true;
+    }
+  }
   if (send.uploadedPaths?.length) {
     const composed = send.attachmentPlaceholders?.some(Boolean)
       ? composeTextWithAttachments(
@@ -493,7 +523,10 @@ function outgoingMatchesUserText(said: string, send: OutgoingSendLike): boolean 
         )
       : textWithFiles(send.text, send.uploadedPaths);
     if (sameMessage(said, composed, true)) return true;
-    if (sameMessage(unescapeShellPath(said), composed, true)) return true;
+    if (sameMessage(unescapedSaid, composed, true)) return true;
+    if (matchesTruncatedOrExpandedUserEcho(said, composed) || matchesTruncatedOrExpandedUserEcho(unescapedSaid, composed)) {
+      return true;
+    }
   }
   return false;
 }

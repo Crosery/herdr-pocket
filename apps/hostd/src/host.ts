@@ -302,6 +302,8 @@ export const OSC_ONLY_TITLE_MIN_INTERVAL_MS = 1_000;
 
 /** Maximum payload size accepted by `terminal.input` RPC (256 KiB). */
 const MAX_TERMINAL_INPUT_BYTES = 262_144;
+/** Maximum character count accepted by `terminal.send` / `subagent.send` RPC (aligned with 256 KiB input ceiling). */
+export const MAX_TERMINAL_SEND_CHARS = 262_144;
 /** Maximum number of completed `terminal.input` `inputId` entries retained per agent for retry dedup. */
 const MAX_RECENT_TERMINAL_INPUT_IDS = 256;
 /** Threshold above which a slow `terminal.input` PTY write emits a perf warning log. */
@@ -5573,7 +5575,10 @@ export class Host {
     "terminal.send": async (p, from) => {
       this.writable();
       const initial = this.resolve(p.agent);
-      if (typeof p.text !== "string" || p.text.length > 20_000) throw new RpcFailure("bad_request", "text is required");
+      if (typeof p.text !== "string") throw new RpcFailure("bad_request", "text is required");
+      if (p.text.length > MAX_TERMINAL_SEND_CHARS) {
+        throw new RpcFailure("bad_request", `消息过长（最多 ${MAX_TERMINAL_SEND_CHARS} 字符）`);
+      }
       this.sessionRestorer.preferExplicitInput(initial);
       const wake = initial.dormant || this.waking.has(initial.key) ? await this.wakeDormantAgent(initial) : undefined;
       const a = wake?.agent ?? initial;
@@ -8168,8 +8173,11 @@ export class Host {
       this.writable();
       const a = this.resolve(p.agent);
       const cleanText = typeof p?.text === "string" ? p.text.trim() : "";
-      if (!cleanText || cleanText.length > 20_000) {
+      if (!cleanText) {
         throw new RpcFailure("bad_request", "text is required");
+      }
+      if (cleanText.length > MAX_TERMINAL_SEND_CHARS) {
+        throw new RpcFailure("bad_request", `消息过长（最多 ${MAX_TERMINAL_SEND_CHARS} 字符）`);
       }
       const subKey = typeof p?.sub === "string" ? p.sub.trim() : "";
       if (!subKey || subKey.length > 240) {

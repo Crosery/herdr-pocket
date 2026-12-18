@@ -4,17 +4,20 @@ import http from "node:http";
 import { homedir } from "node:os";
 import { basename, dirname, isAbsolute, join, sep } from "node:path";
 import {
+  ANTIGRAVITY_TRUNCATED_RE,
   canonicalUnifloHarnessId,
   subagentState,
   extractModelExplicitEffort,
   formatModelSwitchSummary,
   isCommandErrorOutput,
   isDismissedCommandOutput,
+  matchAntigravityHydration,
   parseConvPos,
   parseLocalCommandOutputTag,
   parseModelSwitchText,
   parseSlashCommandTag,
   sameMessage,
+  sanitizeAntigravityUserMessageText,
   stripModelEffortSuffix,
   type Agent,
   type AgentUsageModelRow,
@@ -529,25 +532,33 @@ export function cleanEvent(e: ConvEvent & Record<string, unknown>): ConvEvent | 
   }
   if (e.kind === "user_message" && typeof e.text === "string") {
     if (e.synthetic) return finalizeSystemNote(e, e.text.trim(), "自动插入");
-    const blocks = e.text.match(INJECTED_TAG);
+    const sanitizedMeta = sanitizeAntigravityUserMessageText(e.text);
+    const sourceEvent = sanitizedMeta.stripped
+      ? {
+          ...e,
+          text: sanitizedMeta.text,
+          ...(sanitizedMeta.strippedTruncatedMetaTail ? { truncated: true } : {}),
+        }
+      : e;
+    const blocks = sourceEvent.text.match(INJECTED_TAG);
     if (!blocks) {
-      const sw = parseModelSwitchText(e.text);
+      const sw = parseModelSwitchText(sourceEvent.text);
       if (sw && (sw.model || sw.thinking)) {
         return {
-          ...e,
+          ...sourceEvent,
           kind: "system",
-          text: e.text.trim(),
+          text: sourceEvent.text.trim(),
           subtype: "model_switch",
           summary: formatModelSwitchSummary(sw),
         } as ConvEvent;
       }
       if (sw?.ackOnly) return null;
-      return e;
+      return sourceEvent;
     }
-    const text = e.text.replace(INJECTED_TAG, "").replace(/\n{3,}/g, "\n\n").trim();
+    const text = sourceEvent.text.replace(INJECTED_TAG, "").replace(/\n{3,}/g, "\n\n").trim();
     const injected = blocks.join("\n\n");
-    if (!text) return finalizeSystemNote(e, injected);
-    return { ...e, text, injected };
+    if (!text) return finalizeSystemNote(sourceEvent, injected);
+    return { ...sourceEvent, text, injected };
   }
   return e;
 }
@@ -573,11 +584,9 @@ export function isTodoToolName(name: unknown): boolean {
   const norm = name.trim().toLowerCase().split(/[.:/]|__/).pop()?.trim().replace(/_/g, "") ?? "";
   return TODO_TOOL_NAMES.has(norm);
 }
-/** Maximum characters for a single conversation message sent to the client (surrogate-safe). */
-const MESSAGE_TEXT_MAX = 64_000;
+/** Maximum characters for a single conversation message sent to the client (aligned with MAX_TERMINAL_SEND_CHARS = 262_144, surrogate-safe). */
+const MESSAGE_TEXT_MAX = 262_144;
 
-/** Matches Antigravity compact-transcript middle truncation markers (`\n<truncated N bytes>\n`). */
-const ANTIGRAVITY_TRUNCATED_RE = /\r?\n<truncated (\d+) bytes>\r?\n/;
 /** Matches both bare Uniflo Antigravity event IDs (`s3103` for user inputs) and suffixed IDs (`s3103:a`, `s3103:r`, `s3103:u`). */
 const ANTIGRAVITY_EVENT_ID_RE = /^s(\d+)(?::([aur]))?$/;
 
@@ -586,28 +595,6 @@ function resolveAntigravityEventSlot(explicitSlot: string | undefined, kind: unk
   if (kind === "reasoning") return "r";
   if (kind === "assistant_message") return "a";
   return "u";
-}
-
-/**
- * Extracts the inner prompt body from Antigravity's outer `<USER_REQUEST>\n...\n</USER_REQUEST>`
- * wrapper in `transcript_full.jsonl` (stripping trailing `<ADDITIONAL_METADATA>...</ADDITIONAL_METADATA>`
- * while tolerating literal `</USER_REQUEST>` mentions inside the prompt body via `lastIndexOf`).
- */
-function unwrapAntigravityUserRequest(raw: string): string | null {
-  const openTag = "<USER_REQUEST>";
-  const closeTag = "</USER_REQUEST>";
-  const trimmedStart = raw.trimStart();
-  if (!trimmedStart.startsWith(openTag)) return null;
-  let end = trimmedStart.lastIndexOf(closeTag);
-  if (end < openTag.length) return null;
-  const trailing = trimmedStart.slice(end + closeTag.length).trim();
-  if (trailing && !trailing.startsWith("<ADDITIONAL_METADATA>")) return null;
-  let inner = trimmedStart.slice(openTag.length, end);
-  if (inner.startsWith("\r\n")) inner = inner.slice(2);
-  else if (inner.startsWith("\n")) inner = inner.slice(1);
-  if (inner.endsWith("\r\n")) inner = inner.slice(0, -2);
-  else if (inner.endsWith("\n")) inner = inner.slice(0, -1);
-  return inner;
 }
 const MAX_FULL_TRANSCRIPT_LINE_BYTES = 4 * 1024 * 1024;
 const MAX_FULL_TRANSCRIPT_INDEX_CACHE = 8;
@@ -1040,22 +1027,8 @@ function applyFullTextMatch(
   fullText: string | null,
 ): ConvEvent & Record<string, unknown> {
   if (!fullText || typeof e.text !== "string") return e;
-  const head = e.text.slice(0, truncMatch.index);
-  const tail = e.text.slice(truncMatch.index + truncMatch[0].length);
-  const trimmedHead = head.trim();
-  const trimmedTail = tail.trim();
-  const unwrapped = unwrapAntigravityUserRequest(fullText);
-  const candidates = unwrapped !== null ? [unwrapped, fullText] : [fullText];
-  for (const candidate of candidates) {
-    const exactMatch = (!head || candidate.startsWith(head)) && (!tail || candidate.endsWith(tail));
-    if (exactMatch) return { ...e, text: candidate };
-    const trimmedCand = candidate.trim();
-    const trimmedMatch =
-      (!trimmedHead || trimmedCand.startsWith(trimmedHead)) &&
-      (!trimmedTail || trimmedCand.endsWith(trimmedTail));
-    if (trimmedMatch) return { ...e, text: trimmedCand };
-  }
-  return e;
+  const matched = matchAntigravityHydration(e.text, truncMatch, fullText);
+  return matched !== null ? { ...e, text: matched } : e;
 }
 
 /**

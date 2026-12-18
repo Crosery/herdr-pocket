@@ -16,6 +16,7 @@ import {
   parseSlashCommandTag,
   parseStructuredUserBlock,
   resolveHcSenderAgentKey,
+  sanitizeAntigravityUserMessageText,
   splitFiles,
   summarizeAskQuestionInput,
   unwrapPastedContent,
@@ -1927,7 +1928,9 @@ function foldConvEventsInternal(
         clearPriorStreaming();
         finalizeOpenSteps();
         flushPending();
-        const unwrapped = unwrapPastedContent(e.text);
+        const sanitizedUser = sanitizeAntigravityUserMessageText(e.text);
+        const displaySourceText = sanitizedUser.text;
+        const unwrapped = unwrapPastedContent(displaySourceText);
         const split = splitFiles(unwrapped.text);
         const nextText = split.text || (split.count ? "" : unwrapped.text.trim());
         let prevRow: Extract<ChatRow, { kind: "user" }> | undefined;
