@@ -136,7 +136,7 @@ export const MOBILE_COMPANION_CHARACTERS: readonly MobileCompanionCharacter[] = 
   { id: "panda-ops", name: "滚滚", tagline: "稳重熊猫", previewAsset: "posters/panda-ops.webp", inkPlate: false, hasMotionClips: true },
 ] as const;
 
-export const DEFAULT_MOBILE_COMPANION_ID: MobileCompanionCharacterId = "xiaoyang";
+export const DEFAULT_MOBILE_COMPANION_ID: MobileCompanionCharacterId = "xiaoyang-color";
 
 const CHARACTER_BY_ID = new Map<string, MobileCompanionCharacter>(
   MOBILE_COMPANION_CHARACTERS.map((c) => [c.id, c]),

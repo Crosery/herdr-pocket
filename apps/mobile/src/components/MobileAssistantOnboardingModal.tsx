@@ -44,6 +44,7 @@ import { loadToken } from "../lib/auth";
 import {
   ASSISTANT_CUSTOM_NAME_MAX_LEN,
   DEFAULT_ASSISTANT_NAME,
+  DEFAULT_MOBILE_COMPANION_ID,
   MOBILE_COMPANION_CHARACTERS,
   resolveAssistantDisplayName,
   resolveMobileCompanionCharacter,
@@ -113,7 +114,7 @@ export function MobileAssistantOnboardingModal() {
   const [skipping, setSkipping] = useState(false);
 
   // Step 1
-  const [avatarId, setAvatarId] = useState<MobileCompanionCharacterId>("xiaoyang");
+  const [avatarId, setAvatarId] = useState<MobileCompanionCharacterId>(DEFAULT_MOBILE_COMPANION_ID);
   const [nameInput, setNameInput] = useState<string>(DEFAULT_ASSISTANT_NAME);
 
   // Step 2
@@ -169,7 +170,7 @@ export function MobileAssistantOnboardingModal() {
     setStep3Error(null);
     setShowMoreHarnesses(false);
 
-    const char = resolveMobileCompanionCharacter(savedCompanionId);
+    const char = resolveMobileCompanionCharacter(savedCompanionId || DEFAULT_MOBILE_COMPANION_ID);
     setAvatarId(char.id);
     setNameInput(savedCustomName || config?.name || DEFAULT_ASSISTANT_NAME);
 
@@ -635,9 +636,9 @@ export function MobileAssistantOnboardingModal() {
                     width: 96,
                     height: 96,
                     borderRadius: 28,
-                    backgroundColor: selectedChar.inkPlate ? "#FFFFFF" : p.surface2,
+                    backgroundColor: selectedChar.inkPlate ? "#FFF7FA" : p.dark ? "#2E2436" : "#FFF5F8",
                     borderWidth: 1,
-                    borderColor: p.divider,
+                    borderColor: p.accentBorder,
                     alignItems: "center",
                     justifyContent: "center",
                     overflow: "hidden",
@@ -708,7 +709,7 @@ export function MobileAssistantOnboardingModal() {
                             width: 48,
                             height: 48,
                             borderRadius: 14,
-                            backgroundColor: char.inkPlate ? "#FFFFFF" : p.surface2,
+                            backgroundColor: char.inkPlate ? "#FFF7FA" : p.dark ? "#2E2436" : "#FFF5F8",
                             overflow: "hidden",
                             alignItems: "center",
                             justifyContent: "center",

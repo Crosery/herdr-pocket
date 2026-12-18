@@ -174,7 +174,7 @@ export const useSettings = create<SettingsState>()(
       voiceprint: null,
       tutorialStatus: 0,
       mobileUiV3: false,
-      companionId: "xiaoyang",
+      companionId: "xiaoyang-color",
       assistantCustomName: "",
       statusIndicatorSkin: DEFAULT_STATUS_INDICATOR_SKIN,
       agentIconTheme: DEFAULT_AGENT_ICON_THEME_ID,

@@ -145,8 +145,19 @@ function renderSafeShapes(shapes: readonly SafeSvgShapeV1[], fallbackColor: stri
   );
 }
 
-function renderOfficialSpec(spec: ModelBrandIconSpec, uid: string, color: string, size: number) {
-  const rootFill = spec.defaultFill === "currentColor" ? color : (spec.defaultFill ?? "none");
+function renderOfficialSpec(
+  spec: ModelBrandIconSpec,
+  uid: string,
+  color: string,
+  size: number,
+  darkLumaSheen = false,
+) {
+  const usesCurrentColor =
+    spec.defaultFill === "currentColor" || spec.elements.some((el) => el.fill === "currentColor");
+  const lumaGradId = `${uid}-dk-luma`;
+  const resolvedCurrentColor = darkLumaSheen && usesCurrentColor ? `url(#${lumaGradId})` : color;
+  const rootFill = spec.defaultFill === "currentColor" ? resolvedCurrentColor : (spec.defaultFill ?? "none");
+  const hasDefs = Boolean(spec.gradients?.length) || (darkLumaSheen && usesCurrentColor);
   return (
     <svg
       width={size}
@@ -157,9 +168,16 @@ function renderOfficialSpec(spec: ModelBrandIconSpec, uid: string, color: string
       style={{ width: size, height: size, color, display: "block", flexShrink: 0 }}
       aria-hidden="true"
     >
-      {spec.gradients?.length ? (
+      {hasDefs ? (
         <defs>
-          {spec.gradients.map((g) => (
+          {darkLumaSheen && usesCurrentColor ? (
+            <linearGradient id={lumaGradId} x1="0" y1="0" x2="0" y2="1">
+              <stop offset="0%" stopColor="#F4F4F5" />
+              <stop offset="34%" stopColor={color} />
+              <stop offset="100%" stopColor={color} />
+            </linearGradient>
+          ) : null}
+          {spec.gradients?.map((g) => (
             <linearGradient
               key={g.localId}
               id={`${uid}-${g.localId}`}
@@ -177,7 +195,7 @@ function renderOfficialSpec(spec: ModelBrandIconSpec, uid: string, color: string
         </defs>
       ) : null}
       {spec.elements.map((el, idx) => {
-        const rawFill = el.fill === "currentColor" ? color : el.fill;
+        const rawFill = el.fill === "currentColor" ? resolvedCurrentColor : el.fill;
         const fill = el.fillGradient ? `url(#${uid}-${el.fillGradient})` : rawFill;
         if (el.tag === "path") {
           return (
@@ -210,16 +228,33 @@ function renderOfficialSpec(spec: ModelBrandIconSpec, uid: string, color: string
   );
 }
 
-function renderGlyphPaths(paths: readonly AgentGlyphPath[], color: string, size: number) {
+function renderGlyphPaths(
+  paths: readonly AgentGlyphPath[],
+  color: string,
+  size: number,
+  uid?: string,
+  darkLumaSheen = false,
+) {
+  const useSheen = Boolean(darkLumaSheen && uid && color !== "currentColor");
+  const lumaGradId = useSheen ? `${uid}-dk-luma` : "";
   return (
     <svg
       width={size}
       height={size}
       viewBox="0 0 24 24"
-      fill={color}
+      fill={useSheen ? `url(#${lumaGradId})` : color}
       style={{ width: size, height: size, display: "block", flexShrink: 0 }}
       aria-hidden="true"
     >
+      {useSheen ? (
+        <defs>
+          <linearGradient id={lumaGradId} x1="0" y1="0" x2="0" y2="1">
+            <stop offset="0%" stopColor="#F4F4F5" />
+            <stop offset="34%" stopColor={color} />
+            <stop offset="100%" stopColor={color} />
+          </linearGradient>
+        </defs>
+      ) : null}
       {paths.map((g, idx) => (
         <path
           key={idx}
@@ -307,7 +342,10 @@ export function VendorAvatar({
 
   const isSticker = spec.renderMode === "sticker" && Boolean(spec.sticker);
   const isTinted = spec.renderMode === "tinted-badge";
+  const isOfficialSquircle =
+    spec.renderMode === "official-color" && spec.container === "squircle" && Boolean(spec.bg);
   const isMonogram = spec.renderMode === "monogram";
+  const darkLumaSheen = mode === "dark" && spec.renderMode === "official-color";
   const borderRadius = isSticker || spec.container === "circle" ? "50%" : Math.max(8, Math.round(size * 0.28));
   const glyphSize = Math.max(12, Math.round(size * (spec.renderMode === "official-color" ? 0.62 : 0.56)));
 
@@ -315,8 +353,12 @@ export function VendorAvatar({
     width: size,
     height: size,
     borderRadius,
-    background: isSticker || isTinted ? (spec.bg ?? "var(--surface-2)") : "var(--surface-2)",
-    border: isSticker || isTinted ? "none" : "1px solid var(--divider)",
+    background: isSticker || isTinted || isOfficialSquircle ? (spec.bg ?? "var(--surface-2)") : "var(--surface-2)",
+    border: isSticker || isTinted
+      ? "none"
+      : isOfficialSquircle
+        ? `1px solid color-mix(in srgb, ${spec.color} ${mode === "dark" ? "26%" : "18%"}, transparent)`
+        : "1px solid var(--divider)",
     display: "grid",
     placeItems: "center",
     flexShrink: 0,
@@ -326,7 +368,7 @@ export function VendorAvatar({
 
   return (
     <div
-      className={`vendor-avatar is-mode-${spec.renderMode}`}
+      className={`vendor-avatar is-mode-${spec.renderMode}${isOfficialSquircle ? " is-squircle-badge" : ""}`}
       data-agent-icon-theme={spec.themeId}
       data-agent-harness={spec.harnessId}
       style={boxStyle}
@@ -355,9 +397,9 @@ export function VendorAvatar({
       ) : spec.customShapes ? (
         renderSafeShapes(spec.customShapes, spec.color, glyphSize)
       ) : spec.officialColorSpec ? (
-        renderOfficialSpec(spec.officialColorSpec, uid, spec.color, glyphSize)
+        renderOfficialSpec(spec.officialColorSpec, uid, spec.color, glyphSize, darkLumaSheen)
       ) : (
-        renderGlyphPaths(spec.glyphPaths, spec.color, glyphSize)
+        renderGlyphPaths(spec.glyphPaths, spec.color, glyphSize, uid, darkLumaSheen)
       )}
     </div>
   );
@@ -390,8 +432,15 @@ export function VendorIcon({
 
   const isSticker = spec.renderMode === "sticker" && Boolean(spec.sticker);
   const isTinted = spec.renderMode === "tinted-badge";
+  const isOfficialSquircle =
+    spec.renderMode === "official-color" && spec.container === "squircle" && Boolean(spec.bg);
   const isMonogram = spec.renderMode === "monogram";
-  const innerGlyphSize = isTinted ? Math.max(8, Math.round(size * 0.68)) : size;
+  const darkLumaSheen = mode === "dark" && spec.renderMode === "official-color";
+  const innerGlyphSize = isTinted
+    ? Math.max(8, Math.round(size * 0.68))
+    : isOfficialSquircle
+      ? Math.max(10, Math.round(size * 0.72))
+      : size;
 
   const wrapperStyle: CSSProperties = {
     width: size,
@@ -401,6 +450,13 @@ export function VendorIcon({
           background: spec.bg,
           borderRadius: Math.max(4, Math.round(size * 0.28)),
         }
+      : isOfficialSquircle
+        ? {
+            background: spec.bg,
+            borderRadius: Math.max(4, Math.round(size * 0.26)),
+            border: `1px solid color-mix(in srgb, ${spec.color} ${mode === "dark" ? "26%" : "18%"}, transparent)`,
+            boxSizing: "border-box",
+          }
       : isMonogram
         ? {
             background: "var(--surface-2)",
@@ -415,7 +471,7 @@ export function VendorIcon({
 
   return (
     <span
-      className={`vendor-icon is-mode-${spec.renderMode}${isMonogram ? " glyph" : ""}`}
+      className={`vendor-icon is-mode-${spec.renderMode}${isOfficialSquircle ? " is-squircle-badge" : ""}${isMonogram ? " glyph" : ""}`}
       data-agent-icon-theme={spec.themeId}
       data-agent-harness={spec.harnessId}
       title={spec.label}
@@ -445,9 +501,9 @@ export function VendorIcon({
       ) : spec.customShapes ? (
         renderSafeShapes(spec.customShapes, spec.color, innerGlyphSize)
       ) : spec.officialColorSpec ? (
-        renderOfficialSpec(spec.officialColorSpec, uid, spec.color, innerGlyphSize)
+        renderOfficialSpec(spec.officialColorSpec, uid, spec.color, innerGlyphSize, darkLumaSheen)
       ) : (
-        renderGlyphPaths(spec.glyphPaths, spec.color, innerGlyphSize)
+        renderGlyphPaths(spec.glyphPaths, spec.color, innerGlyphSize, uid, darkLumaSheen)
       )}
     </span>
   );
