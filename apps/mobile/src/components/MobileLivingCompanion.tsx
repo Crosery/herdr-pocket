@@ -326,8 +326,8 @@ export const MobileLivingCompanion = memo(function MobileLivingCompanion({
   );
   const useIosNativeAnimated = Platform.OS === "ios" && PocketAnimatedImageView !== null && nativeAnimatedUri !== null;
   const imgSource = playMotion && motionClip ? motionClip : staticPoster;
-  const frameBg = character.inkPlate ? "#FFFFFF" : p.surface2;
-  const borderColor = busy ? p.primary : p.divider;
+  const frameBg = character.inkPlate ? "#FFF7FA" : p.dark ? "#2E2436" : "#FFF5F8";
+  const borderColor = busy ? p.primary : p.accentBorder;
   const innerSize = size - 2;
   const NativeAnimatedView = PocketAnimatedImageView;
 
@@ -569,9 +569,9 @@ export function CompanionPickerSheet({
                     width: 56,
                     height: 56,
                     borderRadius: 28,
-                    backgroundColor: char.inkPlate ? "#FFFFFF" : p.surface2,
+                    backgroundColor: char.inkPlate ? "#FFF7FA" : p.dark ? "#2E2436" : "#FFF5F8",
                     borderWidth: StyleSheet.hairlineWidth,
-                    borderColor: p.divider,
+                    borderColor: p.accentBorder,
                     overflow: "hidden",
                     alignItems: "center",
                     justifyContent: "center",

@@ -1,6 +1,6 @@
 import { memo, useCallback, useEffect, useRef, useState } from "react";
 import { createPortal } from "react-dom";
-import { ChevronRight, Pencil, Plus, X } from "lucide-react";
+import { ChevronDown, ChevronRight, Pencil, Plus, X } from "lucide-react";
 import { assetUrl } from "../lib/bridge";
 import {
   ASSISTANT_AVATAR_OPTIONS,
@@ -26,8 +26,8 @@ import {
   type CompanionMood,
 } from "../lib/assistantAvatarStore";
 
-const PRIMARY_AVATAR_TILES = COMPANION_CHARACTERS.slice(0, 7);
-const OVERFLOW_PRIMARY_TILES = COMPANION_CHARACTERS.slice(7);
+const PRIMARY_AVATAR_TILES = COMPANION_CHARACTERS.slice(0, 6);
+const LEGACY_INK_TILES = COMPANION_CHARACTERS.slice(6);
 const EXTRA_AVATAR_GALLERY = ASSISTANT_AVATAR_OPTIONS.filter(
   (o) => !COMPANION_CHARACTERS.some((c) => c.id === o.id),
 );
@@ -148,6 +148,7 @@ export const AssistantAvatarChooser = memo(function AssistantAvatarChooser({
   const extraOption = EXTRA_AVATAR_GALLERY.find((o) => o.id === avatarId) ?? null;
 
   const [open, setOpen] = useState(false);
+  const [inkDrawerOpen, setInkDrawerOpen] = useState(false);
   const [pickerMounted, setPickerMounted] = useState(false);
   const [pickerPhase, setPickerPhase] = useState<"entering" | "open" | "closing">("entering");
   const pickerMountedRef = useRef(false);
@@ -659,38 +660,6 @@ export const AssistantAvatarChooser = memo(function AssistantAvatarChooser({
                       </button>
                     );
                   })}
-                </div>
-
-                <div className="asst-avatar-picker-section-label">自定义</div>
-                <div className="asst-companion-grid is-square-tiles is-custom-gallery" role="listbox" aria-label="更多与自定义头像">
-                  {OVERFLOW_PRIMARY_TILES.map((ch) => {
-                    const active = avatarId === ch.id;
-                    return (
-                      <button
-                        key={ch.id}
-                        type="button"
-                        role="option"
-                        aria-selected={active}
-                        aria-label={`选择 ${ch.name}`}
-                        data-style-id={ch.id}
-                        className={`asst-companion-tile${active ? " is-active" : ""}`}
-                        onClick={() => handleCharacterPick(ch.id)}
-                      >
-                        <img
-                          src={assetUrl(ch.previewAsset)}
-                          alt={ch.name}
-                          width={64}
-                          height={64}
-                          className="asst-companion-tile-img"
-                        />
-                        {active ? (
-                          <span className="asst-companion-tile-badge" aria-hidden="true">
-                            <Pencil size={11} />
-                          </span>
-                        ) : null}
-                      </button>
-                    );
-                  })}
                   {customAvatars.map((item) => {
                     const active = avatarId === item.id;
                     return (
@@ -726,35 +695,82 @@ export const AssistantAvatarChooser = memo(function AssistantAvatarChooser({
                       </div>
                     );
                   })}
-                  {EXTRA_AVATAR_GALLERY.map((opt) => {
-                    const active = avatarId === opt.id;
-                    return (
-                      <button
-                        key={opt.id}
-                        type="button"
-                        role="option"
-                        aria-selected={active}
-                        aria-label={`选择 ${opt.label}`}
-                        data-style-id={opt.id}
-                        className={`asst-companion-tile${active ? " is-active" : ""}`}
-                        onClick={() => handleCharacterPick(opt.id)}
-                      >
-                        <img
-                          src={assetUrl(opt.asset)}
-                          alt={opt.label}
-                          width={64}
-                          height={64}
-                          className="asst-companion-tile-img"
-                        />
-                        {active ? (
-                          <span className="asst-companion-tile-badge" aria-hidden="true">
-                            <Pencil size={11} />
-                          </span>
-                        ) : null}
-                      </button>
-                    );
-                  })}
                 </div>
+
+                <button
+                  type="button"
+                  className="asst-avatar-ink-drawer-toggle"
+                  data-testid="assistant-ink-drawer-toggle"
+                  aria-expanded={inkDrawerOpen || LEGACY_INK_TILES.some((c) => c.id === avatarId) || Boolean(extraOption)}
+                  onClick={() => setInkDrawerOpen((v) => !v)}
+                >
+                  <span>复古墨线造型</span>
+                  {inkDrawerOpen || LEGACY_INK_TILES.some((c) => c.id === avatarId) || Boolean(extraOption) ? (
+                    <ChevronDown size={13} aria-hidden="true" />
+                  ) : (
+                    <ChevronRight size={13} aria-hidden="true" />
+                  )}
+                </button>
+                {inkDrawerOpen || LEGACY_INK_TILES.some((c) => c.id === avatarId) || Boolean(extraOption) ? (
+                  <div className="asst-companion-grid is-square-tiles is-custom-gallery" role="listbox" aria-label="复古墨线造型">
+                    {LEGACY_INK_TILES.map((ch) => {
+                      const active = avatarId === ch.id;
+                      return (
+                        <button
+                          key={ch.id}
+                          type="button"
+                          role="option"
+                          aria-selected={active}
+                          aria-label={`选择 ${ch.name}`}
+                          data-style-id={ch.id}
+                          className={`asst-companion-tile${active ? " is-active" : ""}`}
+                          onClick={() => handleCharacterPick(ch.id)}
+                        >
+                          <img
+                            src={assetUrl(ch.previewAsset)}
+                            alt={ch.name}
+                            width={64}
+                            height={64}
+                            className="asst-companion-tile-img"
+                          />
+                          {active ? (
+                            <span className="asst-companion-tile-badge" aria-hidden="true">
+                              <Pencil size={11} />
+                            </span>
+                          ) : null}
+                        </button>
+                      );
+                    })}
+                    {EXTRA_AVATAR_GALLERY.map((opt) => {
+                      const active = avatarId === opt.id;
+                      return (
+                        <button
+                          key={opt.id}
+                          type="button"
+                          role="option"
+                          aria-selected={active}
+                          aria-label={`选择 ${opt.label}`}
+                          data-style-id={opt.id}
+                          className={`asst-companion-tile${active ? " is-active" : ""}`}
+                          onClick={() => handleCharacterPick(opt.id)}
+                        >
+                          <img
+                            src={assetUrl(opt.asset)}
+                            alt={opt.label}
+                            width={64}
+                            height={64}
+                            className="asst-companion-tile-img"
+                          />
+                          {active ? (
+                            <span className="asst-companion-tile-badge" aria-hidden="true">
+                              <Pencil size={11} />
+                            </span>
+                          ) : null}
+                        </button>
+                      );
+                    })}
+                  </div>
+                ) : null}
               </div>
             </div>,
             document.body,

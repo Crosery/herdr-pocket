@@ -502,22 +502,25 @@ export function HarnessAvatar({
 
   const isSticker = spec.renderMode === "sticker";
   const isTinted = spec.renderMode === "tinted-badge";
+  const isOfficialSquircle =
+    spec.renderMode === "official-color" && spec.container === "squircle" && Boolean(spec.bg);
   const isMonogram = spec.renderMode === "monogram";
   const isMono = spec.renderMode === "monochrome";
-  const isCompactBorderless = size <= 20 && (spec.renderMode === "official-color" || isMono);
+  const isCompactBorderless = size <= 14 && (spec.renderMode === "official-color" || isMono);
   const fg = isMono ? p.ink : spec.color === "currentColor" ? p.ink : spec.color;
   const mark = isCompactBorderless
     ? size
-    : Math.max(10, Math.round(size * (spec.renderMode === "official-color" ? 0.62 : 0.56)));
-  const tileRadius = isSticker ? size / 2 : Math.max(6, Math.round(size * 0.28));
+    : Math.max(10, Math.round(size * (isOfficialSquircle ? 0.68 : spec.renderMode === "official-color" ? 0.62 : 0.56)));
+  const tileRadius = isSticker ? size / 2 : Math.max(5, Math.round(size * 0.28));
   const containerBg = isCompactBorderless
     ? "transparent"
     : isSticker
       ? (p.dark ? look.darkBg : look.bg)
-      : isTinted
+      : isTinted || isOfficialSquircle
         ? (spec.bg ?? (p.dark ? look.darkBg : look.bg))
         : p.surface2;
   const showHairlineBorder = !isCompactBorderless && !isSticker && !isTinted;
+  const tileBorderColor = isOfficialSquircle ? `${fg}33` : p.divider;
   const monogramSize =
     spec.monogram.length >= 3
       ? Math.max(8, Math.round(size * 0.32))
@@ -545,7 +548,7 @@ export function HarnessAvatar({
         borderRadius: tileRadius,
         backgroundColor: containerBg,
         borderWidth: showHairlineBorder ? 1 : 0,
-        borderColor: p.divider,
+        borderColor: tileBorderColor,
         alignItems: "center",
         justifyContent: "center",
         opacity: dim ? 0.55 : 1,

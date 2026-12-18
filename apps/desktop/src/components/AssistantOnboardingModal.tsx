@@ -38,6 +38,7 @@ import {
 } from "../lib/assistant";
 import {
   COMPANION_CHARACTERS,
+  DEFAULT_ASSISTANT_AVATAR_ID,
   assistantAvatarStore,
   resolveCompanionCharacter,
   resolveCompanionMoodAsset,
@@ -73,7 +74,7 @@ import {
   useToast,
 } from "./PocketUI";
 
-const AVATAR_PRESETS = COMPANION_CHARACTERS.slice(0, 7);
+const AVATAR_PRESETS = COMPANION_CHARACTERS.slice(0, 6);
 
 export interface AssistantOnboardingModalProps {
   open: boolean;
@@ -112,7 +113,7 @@ export function AssistantOnboardingModal({
   const [skipping, setSkipping] = useState(false);
 
   // Step 1: identity
-  const [avatarId, setAvatarId] = useState<string>(currentAvatarId || "xiaoyang");
+  const [avatarId, setAvatarId] = useState<string>(currentAvatarId || DEFAULT_ASSISTANT_AVATAR_ID);
   const [nameInput, setNameInput] = useState<string>(
     currentCustomName || cfg?.name || DEFAULT_ONBOARDING_ASSISTANT_NAME,
   );
@@ -172,7 +173,7 @@ export function AssistantOnboardingModal({
     setStep3SyncState("idle");
     setStep3Error(null);
 
-    setAvatarId(assistantAvatarStore.get().avatarId || "xiaoyang");
+    setAvatarId(assistantAvatarStore.get().avatarId || DEFAULT_ASSISTANT_AVATAR_ID);
     setNameInput(
       assistantAvatarStore.get().customName ||
         assistantConfigStore.get().config?.name ||

@@ -273,7 +273,8 @@ export const POCKET_INK_ART: Readonly<Record<PocketInkKey, { key: PocketInkKey; 
 } as const;
 
 const OPTION_BY_ID = new Map(ASSISTANT_AVATAR_OPTIONS.map((o) => [o.id, o]));
-export const DEFAULT_ASSISTANT_AVATAR_ID = ASSISTANT_AVATAR_OPTIONS[0]!.id;
+export const DEFAULT_ASSISTANT_AVATAR_ID = "xiaoyang-color";
+const DEFAULT_OPTION = OPTION_BY_ID.get(DEFAULT_ASSISTANT_AVATAR_ID) ?? ASSISTANT_AVATAR_OPTIONS[0]!;
 
 function isSafeImageDataUrl(raw: unknown): raw is string {
   if (typeof raw !== "string") return false;
@@ -364,14 +365,17 @@ function loadSavedCustomName(): string {
 }
 
 const initialCustomAvatars = loadCustomAvatars();
+const initialAvatarId = loadSavedAvatarId(initialCustomAvatars);
 
 export const assistantAvatarStore = createStore<{
   avatarId: string;
+  lastBuiltInAvatarId: string;
   customName: string;
   customMotionPacks: CustomMotionPacks;
   customAvatars: CustomAvatarItem[];
 }>({
-  avatarId: loadSavedAvatarId(initialCustomAvatars),
+  avatarId: initialAvatarId,
+  lastBuiltInAvatarId: initialAvatarId.startsWith("custom:") ? DEFAULT_ASSISTANT_AVATAR_ID : initialAvatarId,
   customName: loadSavedCustomName(),
   customMotionPacks: loadCustomMotionPacks(),
   customAvatars: initialCustomAvatars,
@@ -412,7 +416,10 @@ export function addCustomAvatarImage(dataUrl: string): CustomAvatarItem | null {
 export function removeCustomAvatarImage(id: string): void {
   assistantAvatarStore.set((prev) => {
     const nextList = prev.customAvatars.filter((c) => c.id !== id);
-    const nextAvatarId = prev.avatarId === id ? DEFAULT_ASSISTANT_AVATAR_ID : prev.avatarId;
+    const fallbackId = OPTION_BY_ID.has(prev.lastBuiltInAvatarId)
+      ? prev.lastBuiltInAvatarId
+      : DEFAULT_ASSISTANT_AVATAR_ID;
+    const nextAvatarId = prev.avatarId === id ? fallbackId : prev.avatarId;
     try {
       if (typeof localStorage !== "undefined") {
         localStorage.setItem(CUSTOM_AVATARS_STORAGE_KEY, JSON.stringify(nextList));
@@ -483,9 +490,13 @@ export function setAssistantAvatarId(
     }
     return { id: customHit.id, label: "自定义头像", tagline: "自定义上传", asset: customHit.dataUrl };
   }
-  const chosen = OPTION_BY_ID.get(nextId) ?? ASSISTANT_AVATAR_OPTIONS[0]!;
+  const chosen = OPTION_BY_ID.get(nextId) ?? DEFAULT_OPTION;
   const changed = assistantAvatarStore.get().avatarId !== chosen.id;
-  assistantAvatarStore.set((prev) => (prev.avatarId === chosen.id ? prev : { ...prev, avatarId: chosen.id }));
+  assistantAvatarStore.set((prev) =>
+    prev.avatarId === chosen.id && prev.lastBuiltInAvatarId === chosen.id
+      ? prev
+      : { ...prev, avatarId: chosen.id, lastBuiltInAvatarId: chosen.id },
+  );
   try {
     if (typeof localStorage !== "undefined") localStorage.setItem(STORAGE_KEY, chosen.id);
   } catch {
@@ -539,7 +550,7 @@ export function clearCustomCompanionMotionPack(avatarId: string): void {
 
 export function getAssistantAvatarOption(id?: string | null): AssistantAvatarOption {
   if (id && OPTION_BY_ID.has(id)) return OPTION_BY_ID.get(id)!;
-  return OPTION_BY_ID.get(assistantAvatarStore.get().avatarId) ?? ASSISTANT_AVATAR_OPTIONS[0]!;
+  return OPTION_BY_ID.get(assistantAvatarStore.get().avatarId) ?? DEFAULT_OPTION;
 }
 
 export type CompanionAvatarPlate = "light" | "night" | "neutral";
@@ -760,16 +771,16 @@ export interface CompanionCharacterEntry {
   kind: "ink-poses" | "color-animated" | "living-svg" | "pocket-poses" | "kinetic-portrait";
 }
 
-/** Curated 8-avatar dynamic companion roster (every avatar has a unique preview & isolated motion pack; display name defaults to 小羊). */
+/** Curated 8-avatar dynamic companion roster: full-color companions promoted to Slots 1–6, legacy ink poses folded into Slots 7–8. */
 export const COMPANION_CHARACTERS: readonly CompanionCharacterEntry[] = [
-  { id: "xiaoyang", name: "小羊", tagline: "漫绘小羊", previewAsset: "avatars/xiaoyang-ink.webp", kind: "ink-poses" },
   { id: "xiaoyang-color", name: "绵绵", tagline: "彩色小羊", previewAsset: "companions/color-xiaoyang/default.webp", kind: "color-animated" },
   { id: "xiaoyang-ink", name: "团子", tagline: "星夜小羊", previewAsset: "avatars/xiaoyang-night.webp", kind: "kinetic-portrait" },
-  { id: "xiaoyang-ink-pocket-wave", name: "云朵", tagline: "口袋小羊", previewAsset: "avatars/xiaoyang-ink-pocket-wave.webp", kind: "pocket-poses" },
   { id: "kuro-cat", name: "小黑", tagline: "值守黑猫", previewAsset: "avatars/kuro-cat.webp", kind: "kinetic-portrait" },
   { id: "shiba-dev", name: "柴宝", tagline: "元气柴犬", previewAsset: "avatars/shiba-dev.webp", kind: "kinetic-portrait" },
   { id: "fox-architect", name: "小狐", tagline: "冷静智囊", previewAsset: "avatars/fox-architect.webp", kind: "kinetic-portrait" },
   { id: "panda-ops", name: "滚滚", tagline: "稳重熊猫", previewAsset: "avatars/panda-ops.webp", kind: "kinetic-portrait" },
+  { id: "xiaoyang", name: "小羊", tagline: "漫绘小羊", previewAsset: "avatars/xiaoyang-ink.webp", kind: "ink-poses" },
+  { id: "xiaoyang-ink-pocket-wave", name: "云朵", tagline: "口袋小羊", previewAsset: "avatars/xiaoyang-ink-pocket-wave.webp", kind: "pocket-poses" },
 ] as const;
 
 const COMPANION_BY_ID = new Map<string, CompanionCharacterEntry>(COMPANION_CHARACTERS.map((c) => [c.id, c]));
