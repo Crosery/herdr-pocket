@@ -17,14 +17,14 @@ describe("Relay ACP model discovery forwarding & stale-cache resilience", () => 
       ...Array.from({ length: 27 }, (_, i) => ({ id: `agy-variant-${i}`, label: `AGY Variant ${i}` })),
     ];
     const piModels: AcpModelOptionView[] = Array.from({ length: 510 }, (_, i) => ({
-      id: i === 0 ? "openrouter/auto" : i === 1 ? "openrouter/openrouter/auto" : `crosery/model-${i}`,
+      id: i === 0 ? "openrouter/auto" : i === 1 ? "openrouter/openrouter/auto" : `acme-gw/model-${i}`,
       label: `Pi Model ${i}`,
-      description: i < 2 ? "openrouter" : "crosery",
+      description: i < 2 ? "openrouter" : "acme-gw",
       ...(i % 2 === 0 ? { thinkingLevels: ["low", "medium", "high"] } : {}),
     }));
     const primeModels: AcpModelOptionView[] = [
       { id: '["google","gemini-2.5-flash"]', label: "Gemini 2.5 Flash (google)" },
-      { id: '["magpie","crosery/gpt-6.2-sol-ultrafast"]', label: "GPT-6.2 Sol (magpie)", isDefault: true },
+      { id: '["gateway-a","acme-gw/gpt-6.2-sol-ultrafast"]', label: "GPT-6.2 Sol (gateway-a)", isDefault: true },
     ];
 
     const harnessesPayload: AcpHarnessInfoView[] = [

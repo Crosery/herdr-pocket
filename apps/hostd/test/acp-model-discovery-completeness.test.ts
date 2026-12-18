@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { chmodSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { spawn, type ChildProcessWithoutNullStreams } from "node:child_process";
@@ -125,7 +125,7 @@ describe("ACP model discovery completeness across all harnesses, built-in bridge
     const claudeDir = join(dir, ".claude");
     mkdirSync(codexHome, { recursive: true });
     mkdirSync(claudeDir, { recursive: true });
-    writeFileSync(join(codexHome, "config.toml"), 'model = "mox/gpt-6.3-astra"\n', "utf8");
+    writeFileSync(join(codexHome, "config.toml"), 'model = "custom-gw/gpt-6.3-astra"\n', "utf8");
     writeFileSync(
       join(claudeDir, "settings.json"),
       JSON.stringify({ modelPicker: { options: [{ id: "custom/claude-picker-1", label: "Custom Picker" }] } }),
@@ -187,9 +187,9 @@ describe("ACP model discovery completeness across all harnesses, built-in bridge
         }));
         page1.push({ id: "hidden-internal", model: "hidden-internal", displayName: "Hidden", hidden: true });
         const page2 = Array.from({ length: 15 }, (_, i) => ({
-          id: i === 14 ? "mox/gpt-6.3-astra" : "mox/model-" + i,
-          model: i === 14 ? "mox/gpt-6.3-astra" : "mox/model-" + i,
-          displayName: i === 14 ? "GPT-6.3 Astra · mox" : "Model " + i + " · mox",
+          id: i === 14 ? "custom-gw/gpt-6.3-astra" : "custom-gw/model-" + i,
+          model: i === 14 ? "custom-gw/gpt-6.3-astra" : "custom-gw/model-" + i,
+          displayName: i === 14 ? "GPT-6.3 Astra · custom-gw" : "Model " + i + " · custom-gw",
           isDefault: false,
           hidden: false,
           supportedReasoningEfforts: [{ reasoningEffort: "low" }, { reasoningEffort: "high" }, { reasoningEffort: "ultra" }]
@@ -226,10 +226,10 @@ describe("ACP model discovery completeness across all harnesses, built-in bridge
           { provider: "openrouter", id: "auto", name: "Auto", reasoning: true, thinkingLevelMap: { low: "low", medium: "medium", high: "high", xhigh: null } },
           { provider: "openrouter", id: "openrouter/auto", name: "Auto Router", reasoning: true },
           { provider: "openrouter", id: "anthropic/claude-opus-5-5", name: "Claude Opus 5.5", reasoning: true },
-          { provider: "crosery", id: "anthropic/claude-opus-5-5", name: "Claude Opus 5.5", reasoning: true },
+          { provider: "acme-gw", id: "anthropic/claude-opus-5-5", name: "Claude Opus 5.5", reasoning: true },
         ];
         for (let i = 4; i < 510; i++) {
-          models.push({ provider: i % 2 === 0 ? "crosery" : "google", id: "model-" + i, name: "Model " + i, reasoning: i % 3 === 0 });
+          models.push({ provider: i % 2 === 0 ? "acme-gw" : "google", id: "model-" + i, name: "Model " + i, reasoning: i % 3 === 0 });
         }
         const rl = createInterface({ input: process.stdin });
         rl.on("line", (line) => {
@@ -265,7 +265,7 @@ describe("ACP model discovery completeness across all harnesses, built-in bridge
       // Codex: 30 visible models across 2 pages, hidden skipped, config.toml default pinned first
       const codexModels = byId.get("codex")?.models ?? [];
       assert.equal(codexModels.length, 30, `expected 30 codex models across 2 pages, got ${codexModels.length}`);
-      assert.equal(codexModels[0]?.id, "mox/gpt-6.3-astra");
+      assert.equal(codexModels[0]?.id, "custom-gw/gpt-6.3-astra");
       assert.equal(codexModels[0]?.isDefault, true);
       assert.equal(codexModels.some((m) => m.id === "hidden-internal"), false);
       assert.deepEqual(
@@ -280,11 +280,61 @@ describe("ACP model discovery completeness across all harnesses, built-in bridge
       assert.ok(piIds.has("openrouter/auto"));
       assert.ok(piIds.has("openrouter/openrouter/auto"));
       assert.ok(piIds.has("openrouter/anthropic/claude-opus-5-5"));
-      assert.ok(piIds.has("crosery/anthropic/claude-opus-5-5"));
+      assert.ok(piIds.has("acme-gw/anthropic/claude-opus-5-5"));
       assert.deepEqual(
         piModels.find((m) => m.id === "openrouter/auto")?.thinkingLevels,
         ["off", "minimal", "low", "medium", "high"],
       );
+    } finally {
+      await runner.close();
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  test("codex built-in bridge stops immediately on cyclic or repeating nextCursor without spinning all 20 pages", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "hp-acp-codex-cycle-"));
+    const logPath = join(dir, "model-list-calls.log");
+    writeFakeExecutable(
+      dir,
+      "codex",
+      `
+      import { appendFileSync } from "node:fs";
+      import { createInterface } from "node:readline";
+      const args = process.argv.slice(2);
+      if (args.includes("--version")) { console.log("codex-cli 0.178.0"); process.exit(0); }
+      if (args[0] === "app-server") {
+        const rl = createInterface({ input: process.stdin });
+        rl.on("line", (line) => {
+          if (!line.trim()) return;
+          const msg = JSON.parse(line);
+          if (msg.method === "initialize") {
+            process.stdout.write(JSON.stringify({ jsonrpc: "2.0", id: msg.id, result: { serverInfo: { name: "codex" } } }) + "\\n");
+          } else if (msg.method === "model/list") {
+            const cur = msg.params?.cursor ?? "FIRST";
+            appendFileSync(${JSON.stringify(logPath)}, cur + "\\n");
+            // Return page-a -> page-b -> page-a (cycle!)
+            const nextCursor = cur === "FIRST" ? "page-a" : cur === "page-a" ? "page-b" : "page-a";
+            process.stdout.write(JSON.stringify({
+              jsonrpc: "2.0",
+              id: msg.id,
+              result: { data: [{ id: "m-" + cur, model: "m-" + cur, displayName: "Model " + cur, hidden: false }], nextCursor }
+            }) + "\\n");
+          }
+        });
+      }
+      `,
+    );
+
+    const runner = new AcpAssistantRunner({
+      env: { PATH: dir, HOME: dir, CODEX_HOME: join(dir, ".codex") },
+      harnesses: ACP_HARNESSES.filter((h) => h.id === "codex"),
+    });
+    try {
+      const discovered = await runner.discoverAcpHarnesses({ cwd: dir, refresh: true });
+      const codex = discovered.find((h) => h.id === "codex");
+      assert.deepEqual(codex?.models?.map((m) => m.id), ["m-FIRST", "m-page-a", "m-page-b"]);
+      const calls = readFileSync(logPath, "utf8").trim().split("\n");
+      assert.deepEqual(calls, ["FIRST", "page-a", "page-b"], "cyclic nextCursor must stop immediately without re-fetching seen cursor");
     } finally {
       await runner.close();
       rmSync(dir, { recursive: true, force: true });
@@ -426,13 +476,13 @@ describe("ACP model discovery completeness across all harnesses, built-in bridge
       "provider   model                      context  max-out  thinking  images",
       "openrouter auto                       1M       64K      yes       yes",
       "openrouter openrouter/auto            1M       64K      yes       yes",
-      "crosery    anthropic/claude-opus-5-5  1M       128K     yes       yes",
+      "acme-gw    anthropic/claude-opus-5-5  1M       128K     yes       yes",
     ].join("\n");
     const piRows = parsePiListModelsTable(piTable);
     assert.deepEqual(piRows.map((m) => m.value), [
       "openrouter/auto",
       "openrouter/openrouter/auto",
-      "crosery/anthropic/claude-opus-5-5",
+      "acme-gw/anthropic/claude-opus-5-5",
     ]);
 
     const cursorRpc = parseCursorListAvailableModelsResult({
@@ -450,8 +500,8 @@ describe("ACP model discovery completeness across all harnesses, built-in bridge
     });
     assert.equal(parseClaudeControlListModelsOutput(claudeNdjson)[0]?.value, "claude-opus-5-5");
 
-    const codexParsed = parseCodexAppServerModelPages([{ data: [{ model: "gpt-6.3-astra", displayName: "GPT-6.3", isDefault: true }] }], "mox/custom");
-    assert.equal(codexParsed[0]?.value, "mox/custom");
+    const codexParsed = parseCodexAppServerModelPages([{ data: [{ model: "gpt-6.3-astra", displayName: "GPT-6.3", isDefault: true }] }], "custom-gw/custom");
+    assert.equal(codexParsed[0]?.value, "custom-gw/custom");
     assert.equal(codexParsed[1]?.value, "gpt-6.3-astra");
 
     const piRpcParsed = parsePiRpcAvailableModels({
@@ -471,7 +521,7 @@ describe("ACP model discovery completeness across all harnesses, built-in bridge
         const items: unknown[] = [];
         const n = rng.int(1, 8);
         for (let i = 0; i < n; i++) {
-          const prefix = rng.pick(["google", "openrouter/anthropic", "crosery", ""]);
+          const prefix = rng.pick(["google", "openrouter/anthropic", "acme-gw", ""]);
           const rawSlug = rng.pick([`model-${g}-${i}`, `shared-model-${i}`, `gemini-4-neon`]);
           const id = prefix ? `${prefix}/${rawSlug}` : rawSlug;
           expectedIds.add(id);

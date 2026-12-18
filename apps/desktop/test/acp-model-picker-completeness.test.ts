@@ -44,9 +44,9 @@ describe("Desktop & Mobile ACP model picker completeness, provider disambiguatio
     ];
 
     const bigPiModels: AcpModelOptionView[] = Array.from({ length: 540 }, (_, i) => ({
-      id: i === 539 ? "openrouter/anthropic/claude-opus-5-5" : `crosery/model-${i}`,
+      id: i === 539 ? "openrouter/anthropic/claude-opus-5-5" : `acme-gw/model-${i}`,
       label: i === 539 ? "Claude Opus 5.5" : `Model ${i}`,
-      description: i === 539 ? "openrouter/anthropic" : "crosery",
+      description: i === 539 ? "openrouter/anthropic" : "acme-gw",
     }));
 
     const harnesses: AcpHarnessInfoView[] = [
@@ -122,23 +122,23 @@ describe("Desktop & Mobile ACP model picker completeness, provider disambiguatio
 
   test("mergeAcpHarnessModelChoices preserves provider prefixes & tuple IDs without collisions, and pickers contain zero hard .slice(0, 6|8) truncations", () => {
     const mergedOpencode = mergeAcpHarnessModelChoices("opencode", [
-      { id: "crosery/claude-opus-5-5", label: "Crosery/Claude Opus 5.5" },
+      { id: "acme-gw/claude-opus-5-5", label: "AcmeGW/Claude Opus 5.5" },
       { id: "openrouter/anthropic/claude-opus-5-5", label: "OpenRouter/Anthropic: Claude Opus 5.5" },
       { id: "google/gemini-4-neon", label: "Google/Gemini 4 Neon" },
     ]);
     assert.equal(mergedOpencode.length, 3);
     assert.equal(mergedOpencode[0]?.label, "Claude Opus 5.5");
-    assert.equal(mergedOpencode[0]?.detail, "Crosery");
+    assert.equal(mergedOpencode[0]?.detail, "AcmeGW");
     assert.equal(mergedOpencode[1]?.detail, "OpenRouter");
     assert.equal(mergedOpencode[2]?.label, "Gemini 4 Neon");
     assert.equal(mergedOpencode[2]?.detail, "Google");
 
     const mergedPrime = mergeAcpHarnessModelChoices("prime", [
       { id: '["google","gemini-2.5-flash"]', label: "Gemini 2.5 Flash (google)" },
-      { id: '["magpie","crosery/gpt-6.2-sol"]', label: '["magpie","crosery/gpt-6.2-sol"]' },
+      { id: '["gateway-a","acme-gw/gpt-6.2-sol"]', label: '["gateway-a","acme-gw/gpt-6.2-sol"]' },
     ]);
     assert.equal(mergedPrime[0]?.label, "Gemini 2.5 Flash (google)");
-    assert.equal(mergedPrime[1]?.detail, "magpie");
+    assert.equal(mergedPrime[1]?.detail, "gateway-a");
 
     // Guardrail: neither desktop inline onboarding nor mobile pickers may hard-slice ACP models to 6 or 8 items
     for (const rel of [
@@ -156,7 +156,7 @@ describe("Desktop & Mobile ACP model picker completeness, provider disambiguatio
       const n = rng.int(1, 600);
       const live: AcpModelOptionView[] = [];
       for (let i = 0; i < n; i++) {
-        const prov = rng.pick(["google", "crosery", "openrouter/anthropic", "mox", ""]);
+        const prov = rng.pick(["google", "acme-gw", "openrouter/anthropic", "custom-gw", ""]);
         const slug = `model-${i % Math.max(1, Math.floor(n * 0.9))}`;
         const id = prov ? `${prov}/${slug}` : slug;
         live.push({
@@ -166,7 +166,7 @@ describe("Desktop & Mobile ACP model picker completeness, provider disambiguatio
         });
       }
       const pick = live[rng.int(0, live.length - 1)]!.id;
-      const query = rng.pick(["", "crosery", "openrouter", `model-${rng.int(0, Math.min(n - 1, 20))}`]);
+      const query = rng.pick(["", "acme-gw", "openrouter", `model-${rng.int(0, Math.min(n - 1, 20))}`]);
       return { value: { live, pick, query }, children: () => [] };
     });
 

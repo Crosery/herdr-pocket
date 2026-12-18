@@ -729,6 +729,7 @@ function probeCodexAppServerModels() {
         await callRpc("initialize", { clientInfo: { name: "herdr-pocket", version: "1.0.0" } });
         child.stdin.write(JSON.stringify({ jsonrpc: "2.0", method: "initialized", params: {} }) + "\n");
         const pages = [];
+        const seenCursors = new Set();
         let cursor = null;
         for (let page = 0; page < CODEX_MODEL_LIST_MAX_PAGES; page++) {
           const res = await callRpc("model/list", {
@@ -738,7 +739,8 @@ function probeCodexAppServerModels() {
           });
           pages.push(res);
           const next = res && typeof res.nextCursor === "string" && res.nextCursor.trim() ? res.nextCursor.trim() : null;
-          if (!next) break;
+          if (!next || seenCursors.has(next)) break;
+          seenCursors.add(next);
           cursor = next;
         }
         finish(pages);
