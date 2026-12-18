@@ -1579,6 +1579,8 @@ function matchProviderOrVendor(raw?: string | null): ModelBrandId | null {
   const family = matchModelFamily(s);
   if (family) return family;
   if (/(^|[\s/_-])gemini([\s/_-]|$)/.test(s)) return "gemini";
+  if (/(^|[\s/_-])(?:antigravity|agy)([\s/_-]|$)/.test(s)) return "gemini";
+  if (/(^|[\s/_-])dsh(?:[-_]tui)?([\s/_-]|$)/.test(s)) return "deepseek";
   if (/(^|[\s/_-])google([\s/_-]|$)/.test(s)) return "google";
   if (/(^|[\s/_-])anthropic([\s/_-]|$)/.test(s)) return "anthropic";
   if (/(^|[\s/_-])openai([\s/_-]|$)/.test(s)) return "openai";

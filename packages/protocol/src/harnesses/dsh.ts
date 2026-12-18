@@ -4,7 +4,9 @@ import type { DshTuiTelemetrySnapshot, HarnessModeBadge, HarnessModuleAdapter } 
 const DSH_TUI_MARKER_RE =
   /(?:dsh-tui|@deepseek-harness-tui\/dsh-tui|\bdst\b|deepseek\s+harness|像素鲸鱼|缓存命中|tok\/s)/i;
 const DSH_MODEL_RE =
-  /\b(deepseek-(?:chat|reasoner|r1|v[34](?:\.\d+)?(?:-[a-z0-9._-]+)?|flash|coder|pro))\b/i;
+  /\b(deepseek-(?:chat|reasoner|r1|v[34](?:\.\d+)?(?:-[a-z0-9._-]+)?|flash|coder|pro))\b(?!\.(?:ts|tsx|js|jsx|mjs|cjs|py|rs|go|md|json|yml|yaml|toml|txt|log|sh)\b)/i;
+const DSH_FILE_EXT_RE =
+  /\.(?:ts|tsx|js|jsx|mjs|cjs|py|rs|go|md|json|yml|yaml|toml|txt|log|sh)$/i;
 const DSH_EFFORT_RE =
   /(?:\b(?:effort|推理|思考)[:：\s]+(low|medium|high|xhigh|max|off|auto)\b|\((low|medium|high|xhigh|max|off|auto)\))/i;
 const DSH_CTX_PCT_RE = /(?:ctx|上下文|context)[\s:：]*(\d{1,3}(?:\.\d+)?)\s*%/i;
@@ -43,10 +45,13 @@ export function parseDshTuiStatusLine(screenText: string, commandHint?: string):
   const cacheHitPct = cacheMatch ? Math.max(0, Math.min(100, Number(cacheMatch[1]))) : undefined;
   const teamActive = DSH_TEAM_MARKER_RE.test(text);
 
+  const rawMatchedModel = modelMatch?.[1]?.toLowerCase();
+  const safeModel = rawMatchedModel && !DSH_FILE_EXT_RE.test(rawMatchedModel) ? rawMatchedModel : undefined;
+
   return {
     isDshTui,
     ...(profile ? { profile } : {}),
-    ...(modelMatch ? { model: modelMatch[1]!.toLowerCase() } : {}),
+    ...(safeModel ? { model: safeModel } : {}),
     ...(effortMatch ? { thinkingLevel: (effortMatch[1] ?? effortMatch[2] ?? "").toLowerCase() } : {}),
     ...(contextPct !== undefined && Number.isFinite(contextPct) ? { contextPct } : {}),
     ...(tps !== undefined ? { tps } : {}),

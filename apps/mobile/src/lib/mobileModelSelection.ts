@@ -1,7 +1,9 @@
 import {
+  isPlausibleModelId,
   normalizeSwitchHarness,
   resolveThinkingLevelsForModel,
   sameModelId,
+  sanitizePlausibleModelId,
   stripModelEffortSuffix,
   type Agent,
   type AgentModelsResult,
@@ -146,7 +148,7 @@ export function reconcileMobileGuardOnAgentUpdate(
   let modelExternallyChanged = false;
 
   const exact = normalizeSwitchHarness(agent.harness) === "codex";
-  const incomingModel = agent.model?.trim() || undefined;
+  const incomingModel = sanitizePlausibleModelId(agent.model);
   if (incomingModel && prev.currentModel) {
     const reqProv = mobileModelProviderPrefix(prev.requestedModel ?? prev.currentModel);
     const baseProv = mobileModelProviderPrefix(prev.baseModel);
@@ -236,34 +238,54 @@ export function mergeFetchedModelDataWithGuard(
   harness: string,
   hasReasoningEvents: boolean,
 ): AgentModelsResult {
+  const rawModels = Array.isArray(res.models) ? res.models : [];
+  const safeModels = rawModels.filter((m) => m && typeof m.id === "string" && isPlausibleModelId(m.id));
+  const safeIncomingModel = sanitizePlausibleModelId(res.currentModel);
+  const safeCurModel = sanitizePlausibleModelId(cur?.currentModel);
+  const sanitizedRes: AgentModelsResult =
+    safeModels.length !== rawModels.length || safeIncomingModel !== res.currentModel
+      ? {
+          ...res,
+          models: safeModels,
+          ...(safeIncomingModel ? { currentModel: safeIncomingModel } : { currentModel: undefined }),
+        }
+      : res;
+
   // Codex catalogs may include both a bare model and its qualified sibling.
   // Keep an observed switch only while the old snapshot is being replayed.
   if (normalizeSwitchHarness(harness) === "codex") {
-    if (!guard) return res;
+    if (!sanitizedRes.currentModel && safeCurModel) {
+      return {
+        ...sanitizedRes,
+        currentModel: safeCurModel,
+        ...(sanitizedRes.currentThinking ? {} : cur?.currentThinking ? { currentThinking: cur.currentThinking } : {}),
+      };
+    }
+    if (!guard) return sanitizedRes;
     const staleModel =
       guard.currentModel &&
-      !sameModelId(res.currentModel, guard.currentModel) &&
-      (!res.currentModel || sameModelId(res.currentModel, guard.baseModel));
+      !sameModelId(sanitizedRes.currentModel, guard.currentModel) &&
+      (!sanitizedRes.currentModel || sameModelId(sanitizedRes.currentModel, guard.baseModel));
     if (staleModel && cur && sameModelId(cur.currentModel, guard.currentModel)) return cur;
     if (
       guard.currentThinking &&
-      sameModelId(res.currentModel, guard.currentModel ?? guard.baseModel) &&
-      (!res.currentThinking || res.currentThinking === guard.baseThinking)
+      sameModelId(sanitizedRes.currentModel, guard.currentModel ?? guard.baseModel) &&
+      (!sanitizedRes.currentThinking || sanitizedRes.currentThinking === guard.baseThinking)
     ) {
-      return { ...res, currentThinking: guard.currentThinking };
+      return { ...sanitizedRes, currentThinking: guard.currentThinking };
     }
-    return res;
+    return sanitizedRes;
   }
-  const prevModel = cur?.currentModel;
+  const prevModel = safeCurModel;
   let nextModel: string | undefined;
-  let nextThinking: string | undefined = res.currentThinking;
+  let nextThinking: string | undefined = sanitizedRes.currentThinking;
 
   if (guard) {
     const targetModel = guard.requestedModel ?? guard.currentModel;
     const targetThinking = guard.requestedThinking ?? guard.currentThinking;
     const reconciled = reconcileMobilePostSwitchModel({
-      observedModel: res.currentModel,
-      observedThinking: res.currentThinking,
+      observedModel: sanitizedRes.currentModel,
+      observedThinking: sanitizedRes.currentThinking,
       requestedModel: targetModel,
       requestedThinking: targetThinking,
       previousModel: guard.baseModel,
@@ -280,34 +302,34 @@ export function mergeFetchedModelDataWithGuard(
       nextThinking = reconciled.currentThinking;
     }
   } else {
-    nextModel = preserveMobileProviderQualifiedModel(res.currentModel, prevModel);
+    nextModel = preserveMobileProviderQualifiedModel(sanitizedRes.currentModel, prevModel);
   }
 
-  if (nextModel === res.currentModel && nextThinking === res.currentThinking) {
-    return res;
+  if (nextModel === sanitizedRes.currentModel && nextThinking === sanitizedRes.currentThinking) {
+    return sanitizedRes;
   }
 
   const nextLevels =
-    nextModel && nextModel !== res.currentModel
+    nextModel && nextModel !== sanitizedRes.currentModel
       ? resolveThinkingLevelsForModel(
           {
-            ...res,
-            harness: res.harness || harness,
-            models: Array.isArray(res.models) ? res.models : [],
+            ...sanitizedRes,
+            harness: sanitizedRes.harness || harness,
+            models: safeModels,
             hasReasoningEvents,
           },
           nextModel,
         )
-      : res.thinkingLevels;
+      : sanitizedRes.thinkingLevels;
 
   return {
-    ...res,
+    ...sanitizedRes,
     ...(nextModel ? { currentModel: nextModel } : {}),
     ...(nextThinking !== undefined ? { currentThinking: nextThinking } : { currentThinking: undefined }),
-    ...(nextLevels !== res.thinkingLevels
+    ...(nextLevels !== sanitizedRes.thinkingLevels
       ? {
           thinkingLevels: nextLevels && nextLevels.length > 0 ? nextLevels : undefined,
-          canSwitchThinking: Boolean(nextLevels && nextLevels.length > 0) ? res.canSwitch : false,
+          canSwitchThinking: Boolean(nextLevels && nextLevels.length > 0) ? sanitizedRes.canSwitch : false,
         }
       : {}),
   };

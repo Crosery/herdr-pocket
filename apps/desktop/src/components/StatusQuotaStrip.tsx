@@ -14,6 +14,7 @@ import { isWindowEffectivelyHidden, subscribeWindowVisibility } from "../lib/ene
 import {
   QUOTA_ALERT_THRESHOLD_OPTIONS,
   filterMultiHostQuotasByHost,
+  sanitizePlausibleModelId,
   selectContextualStatusQuota,
   selectStatusChipWindows,
   type AggregatedMultiHostQuotas,
@@ -1616,9 +1617,10 @@ export const StatusQuotaStrip = memo(function StatusQuotaStrip({
         ? usage24h.total.costUsd
         : 0;
   const showNonOAuthSpendChip = nonOAuthSpendUsd > 0;
+  const safeFocusedModel = sanitizePlausibleModelId(focusedAgent?.model);
   const spendChipLabel =
     focusedAgent && !focusedAgent.isShell && !selection.matchedWindow
-      ? resolveSpendChipLabel(focusedAgent.harness, focusedAgent.model)
+      ? resolveSpendChipLabel(focusedAgent.harness, safeFocusedModel)
       : "今日花费";
 
   useEffect(() => {
@@ -1667,8 +1669,8 @@ export const StatusQuotaStrip = memo(function StatusQuotaStrip({
             togglePopover(e.currentTarget, "__spend__", "spend");
           }}
         >
-          {focusedAgent?.harness || focusedAgent?.model ? (
-            <ModelBrandIcon provider={focusedAgent.harness} model={focusedAgent.model} label={spendChipLabel} size={13} />
+          {focusedAgent?.harness || safeFocusedModel ? (
+            <ModelBrandIcon provider={focusedAgent?.harness} model={safeFocusedModel} label={spendChipLabel} size={13} />
           ) : (
             <Gauge size={12} aria-hidden="true" />
           )}
@@ -1861,8 +1863,8 @@ export const StatusQuotaStrip = memo(function StatusQuotaStrip({
               {showNonOAuthSpendChip ? (
                 <>
                   <div className="v3-rt-card-head">
-                    {focusedAgent?.harness || focusedAgent?.model ? (
-                      <ModelBrandIcon provider={focusedAgent.harness} model={focusedAgent.model} label={spendChipLabel} size={13} />
+                    {focusedAgent?.harness || safeFocusedModel ? (
+                      <ModelBrandIcon provider={focusedAgent?.harness} model={safeFocusedModel} label={spendChipLabel} size={13} />
                     ) : (
                       <Gauge size={13} />
                     )}

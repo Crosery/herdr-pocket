@@ -26,6 +26,259 @@ export type AgentThinkingLevel =
 
 const EFFORT_SUFFIX_RE = /:(off|none|minimal|min|low|medium|med|high|xhigh|max|ultra|persistent|auto|default)$/i;
 const TRAILING_HYPHEN_EFFORT_RE = /-(minimal|low|medium|high|xhigh)$/i;
+const CONTEXT_TAG_SUFFIX_RE = /\[(?:\d+(?:\.\d+)?[kmg])\]$/i;
+const MAX_MODEL_ID_CHARS = 120;
+const MAX_MODEL_DISPLAY_CHARS = 80;
+const MAX_MODEL_DISPLAY_WORDS = 6;
+const MAX_UNKNOWN_FAMILY_HYPHEN_SEGMENTS = 6;
+const MAX_PROVIDER_TOKEN_CHARS = 24;
+const CJK_OR_FULLWIDTH_RE = /[\u3000-\u9FFF\uF900-\uFAFF\uAC00-\uD7AF\uFF00-\uFFEF]/;
+const PROSE_OR_CONTROL_PUNCT_RE = /[,;?!`"'=<>#]/;
+const MODEL_FILE_EXT_RE =
+  /\.(?:ts|tsx|js|jsx|mjs|cjs|mts|cts|rs|py|go|java|kt|swift|rb|php|c|cc|cpp|h|hpp|cs|md|mdx|txt|log|json|jsonc|jsonl|yml|yaml|toml|ini|cfg|conf|lock|sh|bash|zsh|fish|ps1|bat|css|scss|less|html|htm|xml|svg|png|jpg|jpeg|webp|gif|mp4|mp3|wav|pdf|zip|tar|gz|apk|dmg|exe|deb|rpm|sql|sqlite|db|wasm|ktx2)(?:$|[-_])/i;
+const KNOWN_MODEL_FAMILY_CORE =
+  "(?:gpt(?:[\\s._-]|$)|claude(?:[\\s._-]|$)|opus(?:[\\s._-]|$)|sonnet(?:[\\s._-]|$)|haiku(?:[\\s._-]|$)|fable(?:[\\s._-]|$)|gemini(?:[\\s._-]|$)|gemma(?:[\\s._-]|$)|deepseek(?:[\\s._-]|$)|minimax(?:[\\s._-]|$)|mimo(?:[\\s._-]|$)|kimi(?:[\\s._-]|$)|qwen\\d*(?:[\\s._-]|$)|qwq(?:[\\s._-]|$)|qvq(?:[\\s._-]|$)|grok(?:[\\s._-]|$)|glm(?:[\\s._-]|$)|chatglm(?:[\\s._-]|$)|llama(?:[\\s._-]|$)|mistral(?:[\\s._-]|$)|mixtral(?:[\\s._-]|$)|codestral(?:[\\s._-]|$)|codex(?:[\\s._-]|$)|doubao(?:[\\s._-]|$)|hunyuan(?:[\\s._-]|$)|ernie(?:[\\s._-]|$)|stepfun(?:[\\s._-]|$)|baichuan(?:[\\s._-]|$)|internlm(?:[\\s._-]|$)|sonar(?:[\\s._-]|$)|nemotron(?:[\\s._-]|$)|orchestrator(?:\\s*\\([^)]+\\)|[\\s_-]|$)|o[134](?:$|[\\s._-](?:mini|pro|preview|high|medium|low|fast|deep|\\d))|k3(?:$|[\\s._-]))";
+const KNOWN_MODEL_FAMILY_RE = new RegExp(`(?:^|[\\s/._-])${KNOWN_MODEL_FAMILY_CORE}`, "i");
+const KNOWN_MODEL_FAMILY_START_RE = new RegExp(`^${KNOWN_MODEL_FAMILY_CORE}`, "i");
+const KNOWN_MODEL_PROVIDER_PREFIXES = new Set([
+  "openai",
+  "anthropic",
+  "google",
+  "deepseek",
+  "minimax",
+  "moonshot",
+  "kimi",
+  "qwen",
+  "zhipu",
+  "zai",
+  "xai",
+  "grok",
+  "meta",
+  "mistral",
+  "xiaomi",
+  "mimo",
+  "doubao",
+  "bytedance",
+  "volcengine",
+  "ark",
+  "hunyuan",
+  "baidu",
+  "stepfun",
+  "cohere",
+  "perplexity",
+  "nvidia",
+  "openrouter",
+  "ollama",
+  "groq",
+  "together",
+  "together_ai",
+  "fireworks",
+  "fireworks_ai",
+  "deepinfra",
+  "bedrock",
+  "vertex",
+  "vertexai",
+  "vertex_ai",
+  "google-vertex",
+  "azure",
+  "siliconflow",
+  "siliconcloud",
+  "dashscope",
+  "bailian",
+  "crosery",
+  "magpie",
+  "gateway",
+  "auto",
+  "antigravity",
+  "claude",
+  "codex",
+  "gemini",
+  "opencode",
+  "omp",
+  "pi",
+]);
+const ALWAYS_NON_MODEL_PATH_PREFIXES = new Set([
+  "refs",
+  "remotes",
+  "heads",
+  "tags",
+  "apps",
+  "packages",
+  "src",
+  "test",
+  "tests",
+  "docs",
+  "scripts",
+  "tools",
+  "deploy",
+  "worktrees",
+  "work_file",
+  "users",
+  "home",
+  "tmp",
+  "var",
+  "etc",
+  "usr",
+  "opt",
+  "bin",
+  "lib",
+]);
+const GIT_BRANCH_PREFIXES = new Set([
+  "dev",
+  "feat",
+  "feature",
+  "fix",
+  "bugfix",
+  "hotfix",
+  "chore",
+  "refactor",
+  "release",
+  "origin",
+  "upstream",
+]);
+const NON_MODEL_STATUS_WORDS = new Set([
+  "idle",
+  "working",
+  "running",
+  "thinking",
+  "blocked",
+  "done",
+  "reviewing",
+  "waiting",
+  "ready",
+  "streaming",
+  "paused",
+  "error",
+  "failed",
+  "ok",
+  "main",
+  "master",
+  "head",
+  "detached",
+  "dirty",
+  "clean",
+  "unknown",
+  "none",
+  "null",
+  "undefined",
+  "<synthetic>",
+  "synthetic",
+  "status",
+  "board",
+  "swarm",
+  "worker",
+  "dismiss",
+  "cancel",
+  "confirm",
+  "branch",
+  "worktree",
+  "git",
+  "ctx",
+  "context",
+  "tokens",
+  "tok",
+  "cost",
+  "usd",
+  "mcp",
+  "mcps",
+  "hooks",
+  "tools",
+  "files",
+  "tasks",
+  "left",
+]);
+const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+const PEER_KEY_RE = /\/(?:hc|herdr|uniflo):[a-z0-9_-]+$/i;
+const HC_TERM_WORKTREE_RE = /^t[0-9a-z]{2,4}-[0-9a-f]{6,}/i;
+const SWARM_WORKER_SLUG_RE = /^(?:agent-worker|swarm-worker|swarm)-/i;
+const ISSUE_PR_REF_RE = /^(?:pr|mr|issue|task|bug|ticket|worktree|branch|batch)[-_#]?\d+$/i;
+const TERMINAL_PROSE_OR_BULLET_LINE_RE =
+  /^(?:[●○⏺•✓✔✗✘>›❯$#]\s+|[-*+]\s+\S|\[\d{2}:\d{2}(?::\d{2})?\]\s+)/;
+const TERMINAL_SWARM_OR_TASK_CHROME_RE =
+  /(?:^|\s)(?:Swarm|Agent)\s*\(|\b(?:alt\+s\s+board|alt\+x\s+dismiss|ctrl\+o\s+to\s+(?:expand|collapse|hide))\b|^\s*\[\d{2}:\d{2}(?::\d{2})?\]/i;
+
+function hasMixedHexCommitShaSegment(raw: string): boolean {
+  for (const part of raw.split(/[-_/]/)) {
+    if (part.length < 7 || part.length > 12) continue;
+    if (/^[0-9a-f]+$/i.test(part) && /[0-9]/.test(part) && /[a-f]/i.test(part)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+/**
+ * Returns `true` iff `raw` is structurally plausible as an AI model selector/ID rather than
+ * a git branch/worktree slug, commit hash, filesystem path, source file, Swarm row, or prose.
+ */
+export function isPlausibleModelId(raw?: string | null): boolean {
+  if (typeof raw !== "string") return false;
+  const trimmed = raw.trim();
+  if (!trimmed || trimmed.length > MAX_MODEL_ID_CHARS) return false;
+  if (/[\s\x00-\x1f\x7f]/.test(trimmed)) return false;
+  if (/[^\x21-\x7e]/.test(trimmed)) return false;
+  if (/^(?:https?:\/\/|wss?:\/\/|file:\/\/|git@|~\/|\/|\.\.?\/|[a-z]:\\)/i.test(trimmed)) return false;
+  if (trimmed.includes("\\") || PROSE_OR_CONTROL_PUNCT_RE.test(trimmed)) return false;
+  if (PEER_KEY_RE.test(trimmed) || UUID_RE.test(trimmed)) return false;
+
+  const base = stripModelEffortSuffix(trimmed).replace(CONTEXT_TAG_SUFFIX_RE, "");
+  if (!base) return false;
+  if (base.startsWith("@")) {
+    return /^@[a-z0-9][a-z0-9._/-]{0,60}$/i.test(base);
+  }
+
+  const low = base.toLowerCase();
+  if (NON_MODEL_STATUS_WORDS.has(low)) return false;
+  if (HC_TERM_WORKTREE_RE.test(low) || SWARM_WORKER_SLUG_RE.test(low) || ISSUE_PR_REF_RE.test(low)) return false;
+  if (/^[0-9a-f]{7,40}$/i.test(low)) return false;
+  if (MODEL_FILE_EXT_RE.test(low)) return false;
+
+  const parts = low.split("/").filter(Boolean);
+  if (parts.length === 0 || base.startsWith("/") || base.endsWith("/") || base.includes("//")) return false;
+  const leaf = parts[parts.length - 1]!;
+  if (NON_MODEL_STATUS_WORDS.has(leaf) || MODEL_FILE_EXT_RE.test(leaf) || ISSUE_PR_REF_RE.test(leaf)) return false;
+
+  const leafMatchesFamily = KNOWN_MODEL_FAMILY_RE.test(leaf);
+  if (parts.length > 1) {
+    const first = parts[0]!;
+    if (ALWAYS_NON_MODEL_PATH_PREFIXES.has(first)) return false;
+    if (GIT_BRANCH_PREFIXES.has(first) && !leafMatchesFamily) return false;
+    if (parts.some((seg) => ALWAYS_NON_MODEL_PATH_PREFIXES.has(seg)) && !leafMatchesFamily) return false;
+  }
+
+  if (!leafMatchesFamily) {
+    if (hasMixedHexCommitShaSegment(leaf)) return false;
+    const hyphenSegments = leaf.split("-").filter(Boolean);
+    if (hyphenSegments.length >= MAX_UNKNOWN_FAMILY_HYPHEN_SEGMENTS) return false;
+  }
+
+  return true;
+}
+
+/** Returns the trimmed model ID when `isPlausibleModelId(raw)` passes, else `undefined`. */
+export function sanitizePlausibleModelId(raw?: string | null): string | undefined {
+  if (typeof raw !== "string") return undefined;
+  const trimmed = raw.trim();
+  return isPlausibleModelId(trimmed) ? trimmed : undefined;
+}
+
+/**
+ * Resolves the active model ID across override, RPC catalog, live agent snapshot, and
+ * authoritative transcript assistant-turn metadata, skipping any polluted non-model strings.
+ */
+export function resolveEffectiveModelId(opts: {
+  overrideModel?: string | null;
+  fetchedModel?: string | null;
+  agentModel?: string | null;
+  transcriptTurnModel?: string | null;
+}): string | undefined {
+  return (
+    sanitizePlausibleModelId(opts.overrideModel) ??
+    sanitizePlausibleModelId(opts.fetchedModel) ??
+    sanitizePlausibleModelId(opts.agentModel) ??
+    sanitizePlausibleModelId(opts.transcriptTurnModel)
+  );
+}
 const NON_REASONING_MODEL_RE =
   /(?:^|\/)(?:gemini-(?:1\.[05]|2\.0-(?!flash-thinking)|pro$)|gemma-[23](?:-|$)|gpt-(?:3\.5|4o|4\.1|4\.5|4(?:-|$))|claude-3(?:[.-]5-|-(?:opus|sonnet|haiku)(?:-|$))|(?:mimo-v2\.5-asr|codex-auto-review|gpt-reserve|kimi-for-coding-highspeed)(?:$|[-:@]))/i;
 
@@ -569,7 +822,8 @@ export function synthesizeFallbackAgentModels(
 
   const hNorm = normalizeSwitchHarness(agent.harness);
   const optThinking = opts?.thinkingLevel?.trim() || agent.thinkingLevel?.trim() || undefined;
-  const inferred = inferAgentModelAndThinking(agent.harness, agent.model, {
+  const safeAgentModel = sanitizePlausibleModelId(agent.model);
+  const inferred = inferAgentModelAndThinking(agent.harness, safeAgentModel, {
     hasReasoningEvents: opts?.hasReasoningEvents,
     thinkingLevel: optThinking,
   });
@@ -598,7 +852,9 @@ export function synthesizeFallbackAgentModels(
   }
 
   for (const rawPeer of peerModels) {
-    const peerInf = inferAgentModelAndThinking(agent.harness, rawPeer);
+    const safePeer = sanitizePlausibleModelId(rawPeer);
+    if (!safePeer) continue;
+    const peerInf = inferAgentModelAndThinking(agent.harness, safePeer);
     if (!peerInf.currentModel) continue;
     push({
       id: peerInf.currentModel,
@@ -741,27 +997,52 @@ function toModelSlug(raw: string): string {
 function isNonModelStatusSegment(seg: string): boolean {
   const s = seg.trim();
   if (!s) return true;
+  if (NON_MODEL_STATUS_WORDS.has(s.toLowerCase())) return true;
   if (/^(?:~\/|\/|\.\/|\.\.\/|[a-z]:\\)/i.test(s)) return true;
   if (/^\([^()]+\)$/.test(s)) return true;
   if (/^\$[\d.,]+$/.test(s)) return true;
-  if (/^\d+(?:\.\d+)?%$/.test(s)) return true;
+  if (/^\d+(?:\.\d+)?%(?:\s+(?:ctx|context(?:\s+left)?|left))?$/i.test(s)) return true;
+  if (/^(?:ctx|context)\s+\d+(?:\.\d+)?%$/i.test(s)) return true;
   if (/^\d+(?:\.\d+)?[kmgt]?\s*\/\s*\d+(?:\.\d+)?[kmgt]?(?:\s*\([^)]*\))?$/i.test(s)) return true;
-  if (/^\d+(?:\.\d+)?\s*(?:ms|s|m|h|d|tok|tokens|ctx|left)\b/i.test(s)) return true;
+  if (/^\d+(?:\.\d+)?\s*(?:ms|s|m|h|d|tok|tokens|ctx|left|posts?|files?|tools?)\b/i.test(s)) return true;
   if (/^(?:\d+(?:\.\d+)?\s*[dhms])+$/i.test(s)) return true;
   if (/^\d+(?:\.\d+)?\s*[kmgt](?:\s*[×x]\s*\d+(?:\.\d+)?)?$/i.test(s)) return true;
   if (/^[×x]\s*\d+(?:\.\d+)?$/i.test(s)) return true;
   if (/^(?:π|omp|pi)$/i.test(s)) return true;
-  if (/^(?:esc|tab|ctrl|shift|enter)\b/i.test(s)) return true;
+  if (/^(?:esc|tab|ctrl|shift|alt|enter)\b/i.test(s)) return true;
   return false;
 }
 
 function looksLikeModelDisplayOrId(seg: string): boolean {
   const s = seg.trim();
-  if (!s || isNonModelStatusSegment(s)) return false;
-  if (s.includes("/")) return /^[a-z0-9._-]+(?:\/[a-z0-9._:-]+)+$/i.test(s);
-  return /(?:gpt|claude|opus|sonnet|haiku|gemini|gemma|deepseek|minimax|mimo|kimi|qwen|grok|glm|llama|mistral|codex|orchestrator|worker|o[134](?:\b|-)|k3\b)/i.test(
-    s,
-  );
+  if (!s || s.length > MAX_MODEL_DISPLAY_CHARS || isNonModelStatusSegment(s)) return false;
+  if (CJK_OR_FULLWIDTH_RE.test(s) || PROSE_OR_CONTROL_PUNCT_RE.test(s)) return false;
+  if (s.includes("@") || TERMINAL_SWARM_OR_TASK_CHROME_RE.test(s)) return false;
+  if (MODEL_FILE_EXT_RE.test(s.replace(CONTEXT_TAG_SUFFIX_RE, ""))) return false;
+
+  if (s.includes("/")) {
+    if (!/^[a-z0-9._-]+(?:\/[a-z0-9._:-]+)+$/i.test(s)) return false;
+    if (!isPlausibleModelId(s)) return false;
+    const base = stripModelEffortSuffix(s).replace(CONTEXT_TAG_SUFFIX_RE, "");
+    const parts = base.toLowerCase().split("/").filter(Boolean);
+    const leaf = parts[parts.length - 1] ?? "";
+    const first = parts[0] ?? "";
+    return KNOWN_MODEL_FAMILY_RE.test(leaf) || KNOWN_MODEL_PROVIDER_PREFIXES.has(first);
+  }
+
+  const words = s.split(/\s+/).filter(Boolean);
+  if (words.length > MAX_MODEL_DISPLAY_WORDS) return false;
+  if (words.some((w) => MODEL_FILE_EXT_RE.test(w.replace(CONTEXT_TAG_SUFFIX_RE, "")))) return false;
+  if (hasMixedHexCommitShaSegment(s)) return false;
+  if (words.length === 1) {
+    if (HC_TERM_WORKTREE_RE.test(s) || SWARM_WORKER_SLUG_RE.test(s) || ISSUE_PR_REF_RE.test(s)) return false;
+    return KNOWN_MODEL_FAMILY_RE.test(s);
+  }
+  if (KNOWN_MODEL_FAMILY_START_RE.test(s)) return true;
+  if (KNOWN_MODEL_PROVIDER_PREFIXES.has(words[0]!.toLowerCase())) {
+    return KNOWN_MODEL_FAMILY_START_RE.test(words.slice(1).join(" "));
+  }
+  return false;
 }
 
 interface CatalogIndexedOption {
@@ -1041,6 +1322,16 @@ function parseAntigravityStatusLine(
   line: string,
   catalog?: readonly AgentModelOption[],
 ): { currentModel?: string; currentThinking?: string } | null {
+  const rawTrimmed = line.trim();
+  if (
+    !rawTrimmed ||
+    TERMINAL_PROSE_OR_BULLET_LINE_RE.test(rawTrimmed) ||
+    TERMINAL_SWARM_OR_TASK_CHROME_RE.test(rawTrimmed) ||
+    CJK_OR_FULLWIDTH_RE.test(rawTrimmed)
+  ) {
+    return null;
+  }
+
   for (const segs of splitStatusColumnsAndSegments(line)) {
     if (segs.length === 0) continue;
     let start = 0;
@@ -1062,42 +1353,49 @@ function parseAntigravityStatusLine(
       }
     }
 
-    const candidate = nonEffort[0];
-    if (!candidate) continue;
+    if (nonEffort.length === 0) continue;
 
-    let display = candidate;
-    if (!effort) {
-      const parenEff = /^(.+?)\s*\((minimal|min|low|medium|med|high|xhigh|xhi|max)\)$/i.exec(candidate);
-      if (parenEff?.[1] && parenEff[2]) {
-        const parsedEff = parseTerminalEffortToken(parenEff[2], { allowAuto: false });
-        if (parsedEff) {
-          display = parenEff[1].trim();
-          effort = parsedEff;
+    const parsedCandidates = nonEffort.map((candidate) => {
+      let display = candidate;
+      let candEffort = effort;
+      if (!candEffort) {
+        const parenEff = /^(.+?)\s*\((minimal|min|low|medium|med|high|xhigh|xhi|max)\)$/i.exec(candidate);
+        if (parenEff?.[1] && parenEff[2]) {
+          const parsedEff = parseTerminalEffortToken(parenEff[2], { allowAuto: false });
+          if (parsedEff) {
+            display = parenEff[1].trim();
+            candEffort = parsedEff;
+          }
         }
+      }
+      return { display, effort: candEffort };
+    });
+
+    // Pass 1: exact catalog match across all non-effort segments (resilient to narrow/reordered branch/cwd columns).
+    for (const { display, effort: candEffort } of parsedCandidates) {
+      const catalogHit = matchCatalogOption(catalog, display, { effort: candEffort });
+      if (catalogHit && isPlausibleModelId(catalogHit.id)) {
+        const resolvedThinking = candEffort ?? extractModelExplicitEffort(catalogHit.id);
+        return {
+          currentModel: catalogHit.id,
+          ...(resolvedThinking ? { currentThinking: resolvedThinking } : {}),
+        };
       }
     }
 
-    const catalogHit = matchCatalogOption(catalog, display, { effort });
-    if (!catalogHit && start === 0 && !effort && !looksLikeModelDisplayOrId(display)) {
-      continue;
-    }
-
-    if (catalogHit) {
-      const resolvedThinking = effort ?? extractModelExplicitEffort(catalogHit.id);
+    // Pass 2: strict model display/ID recognition across non-effort segments (never bypass when start > 0 or effort exists).
+    for (const { display, effort: candEffort } of parsedCandidates) {
+      if (!looksLikeModelDisplayOrId(display)) continue;
+      const slug = toModelSlug(display);
+      if (!slug) continue;
+      const currentModel = candEffort && !slug.endsWith(`-${candEffort}`) ? `${slug}-${candEffort}` : slug;
+      if (!isPlausibleModelId(currentModel)) continue;
+      const resolvedThinking = candEffort ?? extractModelExplicitEffort(currentModel);
       return {
-        currentModel: catalogHit.id,
+        currentModel,
         ...(resolvedThinking ? { currentThinking: resolvedThinking } : {}),
       };
     }
-
-    const slug = toModelSlug(display);
-    if (!slug) continue;
-    const currentModel = effort && !slug.endsWith(`-${effort}`) ? `${slug}-${effort}` : slug;
-    const resolvedThinking = effort ?? extractModelExplicitEffort(currentModel);
-    return {
-      currentModel,
-      ...(resolvedThinking ? { currentThinking: resolvedThinking } : {}),
-    };
   }
   return null;
 }
@@ -1106,12 +1404,21 @@ function parseOmpStatusLine(
   line: string,
   catalog?: readonly AgentModelOption[],
 ): { currentModel?: string; currentThinking?: string } | null {
+  const rawTrimmed = line.trim();
+  if (
+    !rawTrimmed ||
+    TERMINAL_PROSE_OR_BULLET_LINE_RE.test(rawTrimmed) ||
+    TERMINAL_SWARM_OR_TASK_CHROME_RE.test(rawTrimmed) ||
+    CJK_OR_FULLWIDTH_RE.test(rawTrimmed)
+  ) {
+    return null;
+  }
+
   for (const segs of splitStatusColumnsAndSegments(line)) {
     if (segs.length === 0) continue;
 
     let effort: string | undefined;
     const candidateIndices: number[] = [];
-    let hasStatusMetric = false;
 
     for (let i = 0; i < segs.length; i++) {
       const seg = segs[i]!;
@@ -1121,7 +1428,6 @@ function parseOmpStatusLine(
         continue;
       }
       if (isNonModelStatusSegment(seg)) {
-        hasStatusMetric = true;
         continue;
       }
       candidateIndices.push(i);
@@ -1137,11 +1443,33 @@ function parseOmpStatusLine(
       return { clean: raw };
     };
 
-    const isProvToken = (s: string) =>
-      /^[a-z0-9][a-z0-9._-]{1,30}$/i.test(s) &&
-      !looksLikeModelDisplayOrId(s) &&
-      !parseTerminalEffortToken(s, { allowAuto: true }) &&
-      !isNonModelStatusSegment(s);
+    const isProvToken = (s: string) => {
+      const clean = s.trim();
+      const low = clean.toLowerCase();
+      if (!/^[a-z0-9][a-z0-9._-]{1,23}$/i.test(clean) || clean.length > MAX_PROVIDER_TOKEN_CHARS) return false;
+      if (
+        NON_MODEL_STATUS_WORDS.has(low) ||
+        AGY_MODE_WORDS.has(low) ||
+        GIT_BRANCH_PREFIXES.has(low) ||
+        ALWAYS_NON_MODEL_PATH_PREFIXES.has(low)
+      ) {
+        return false;
+      }
+      if (
+        MODEL_FILE_EXT_RE.test(low) ||
+        HC_TERM_WORKTREE_RE.test(low) ||
+        ISSUE_PR_REF_RE.test(low) ||
+        hasMixedHexCommitShaSegment(low) ||
+        low.split("-").length > 3
+      ) {
+        return false;
+      }
+      return (
+        !looksLikeModelDisplayOrId(clean) &&
+        !parseTerminalEffortToken(clean, { allowAuto: true }) &&
+        !isNonModelStatusSegment(clean)
+      );
+    };
 
     let bestCatalogHit: { opt: AgentModelOption; eff?: string } | undefined;
     for (const idx of candidateIndices) {
@@ -1159,7 +1487,7 @@ function parseOmpStatusLine(
         effort: effort ?? inlineEff,
         providerHint: provHint,
       });
-      if (hit) {
+      if (hit && isPlausibleModelId(hit.id)) {
         bestCatalogHit = { opt: hit, eff: effort ?? inlineEff };
         break;
       }
@@ -1177,11 +1505,11 @@ function parseOmpStatusLine(
       const rawSeg = segs[idx]!;
       const { clean, effort: inlineEff } = extractInlineEffort(rawSeg);
       const finalEff = effort ?? inlineEff;
-      if (!looksLikeModelDisplayOrId(clean) && !(finalEff && candidateIndices.length <= 2 && idx === 0 && (segs.length >= 2 || hasStatusMetric))) {
+      if (!looksLikeModelDisplayOrId(clean)) {
         continue;
       }
       const slug = toModelSlug(clean);
-      if (!slug) continue;
+      if (!slug || !isPlausibleModelId(slug)) continue;
       const adjNext = idx + 1 < segs.length ? segs[idx + 1]! : undefined;
       const adjPrev = idx > 0 ? segs[idx - 1]! : undefined;
       const provHint =
@@ -1191,6 +1519,7 @@ function parseOmpStatusLine(
             ? adjPrev.toLowerCase()
             : undefined;
       const currentModel = provHint && !slug.includes("/") ? `${provHint}/${slug}` : slug;
+      if (!isPlausibleModelId(currentModel)) continue;
       return {
         currentModel,
         ...(finalEff ? { currentThinking: finalEff } : {}),
@@ -1201,7 +1530,7 @@ function parseOmpStatusLine(
 }
 
 const KNOWN_NON_CLAUDE_MODEL_RE =
-  /^(?:[a-z0-9._-]+\/){0,3}(?:deepseek|gpt|o[134](?=-|$)|codex|gemini|gemma|qwen\d*|kimi|glm|minimax|mimo|grok|doubao|hunyuan|mistral|llama)(?:[-._/][a-z0-9._-]+)+$/i;
+  /^(?:[a-z0-9._-]+\/){0,3}(?:deepseek|gpt|o[134](?:-(?:mini|pro|preview|high|medium|low|deep-research|\d{4}-\d{2}-\d{2})|$)|codex|gemini|gemma|qwen\d*|kimi|glm|minimax|mimo|grok|doubao|hunyuan|mistral|llama|stepfun|ernie|baichuan|sonar|nemotron|k3)(?:[-._/][a-z0-9._-]+)*$/i;
 const DEEPSEEK_DISPLAY_LABEL_RE =
   /^deepseek[\s_-]+(chat|reasoner|r1|flash|coder|pro|v\d+(?:\.\d+)?(?:[\s_-]+[a-z0-9._-]+)*)$/i;
 
@@ -1248,13 +1577,15 @@ function normalizeClaudeBracketModel(
     return { model: clean.toLowerCase(), ...(effort ? { effort } : {}) };
   }
   if (opts?.allowVendorModel) {
-    if (KNOWN_NON_CLAUDE_MODEL_RE.test(clean)) {
+    if (KNOWN_NON_CLAUDE_MODEL_RE.test(clean) && isPlausibleModelId(clean)) {
       return { model: clean.toLowerCase(), ...(effort ? { effort } : {}) };
     }
     const dsLabel = DEEPSEEK_DISPLAY_LABEL_RE.exec(clean);
     if (dsLabel?.[1]) {
       const normalized = `deepseek-${dsLabel[1].trim().toLowerCase().replace(/[\s_]+/g, "-")}`;
-      return { model: normalized, ...(effort ? { effort } : {}) };
+      if (isPlausibleModelId(normalized)) {
+        return { model: normalized, ...(effort ? { effort } : {}) };
+      }
     }
   }
   return {};
@@ -1336,18 +1667,18 @@ function parseClaudeStatusLine(
         }
         // Custom gateway / proxy model on Claude Code's status bar (e.g. `gemini-4-argon[1m] · ctx 24%`,
         // `deepseek-chat · ctx 18%`, `deepseek-reasoner · ctx 42%`).
-        // Require a catalog match, a `[1m]`/`[200k]` context tag, a known vendor model prefix, or a
-        // digit-bearing version token so repo/directory names like `herdr-pocket · main · ctx 24%` are never misread.
+        // Require a catalog match, a `[1m]`/`[200k]` context tag, or a known vendor model prefix,
+        // and reject git branches/worktrees/file paths (`t55x-ad5ea70b-tri-h5`, `dev/...`, `pr-123`).
         if (
           hasCtxStatusBar &&
           idx === 0 &&
           /^(?:[a-z0-9._-]+\/){0,3}[a-z][a-z0-9._:-]{2,80}$/i.test(segNoCtx) &&
-          !/^(?:ctx|tokens?|mcp|bypass|shift|esc|tab|ctrl|alt)$/i.test(segNoCtx)
+          !/^(?:ctx|tokens?|mcp|bypass|shift|esc|tab|ctrl|alt)$/i.test(segNoCtx) &&
+          isPlausibleModelId(segNoCtx)
         ) {
           const hit = matchCatalogOption(catalog, segNoCtx);
-          const looksLikeVersionedModel =
-            hasContextTag || /[-._/]\d/.test(segNoCtx) || KNOWN_NON_CLAUDE_MODEL_RE.test(segNoCtx);
-          if (hit || looksLikeVersionedModel) {
+          const looksLikeVendorModel = hasContextTag || KNOWN_NON_CLAUDE_MODEL_RE.test(segNoCtx);
+          if (hit || looksLikeVendorModel) {
             const eff = extractLineEffort() ?? extractModelExplicitEffort(hit?.id ?? segNoCtx);
             return {
               currentModel: hit?.id ?? segNoCtx,
@@ -1394,7 +1725,7 @@ function parseCodexOrGeminiStatusLine(
     const changed = /\bModel\s+changed\s+to\s+([a-z0-9._/-]+)(?:\s+(extra[\s-]+high|minimal|min|light|low|lo|medium|med|high|hi|xhigh|xhi|max|ultra|none|persistent))?/i.exec(
       cleanLine,
     );
-    if (changed?.[1]) {
+    if (changed?.[1] && isPlausibleModelId(changed[1])) {
       const eff = changed[2] ? parseTerminalEffortToken(changed[2], { allowAuto: false }) : undefined;
       const hit = matchCodex(changed[1], eff);
       return {
@@ -1430,59 +1761,74 @@ function parseCodexOrGeminiStatusLine(
       if (tailEffMatch?.[1]) {
         const display = tailEffMatch[1].trim();
         const eff = parseTerminalEffortToken(tailEffMatch[2] ?? tailEffMatch[3] ?? "", { allowAuto: false });
-        if (eff && (hasFooterPeer || looksLikeModelDisplayOrId(display))) {
+        if (eff && looksLikeModelDisplayOrId(display)) {
           const hit = matchCodex(display, eff);
-          if (hit) {
+          if (hit && isPlausibleModelId(hit.id)) {
             return { currentModel: hit.id, currentThinking: eff };
           }
-          if (looksLikeModelDisplayOrId(display)) {
-            return { currentModel: toModelSlug(display), currentThinking: eff };
+          const slug = toModelSlug(display);
+          if (isPlausibleModelId(slug)) {
+            return { currentModel: slug, currentThinking: eff };
           }
         }
       }
       if (hasFooterPeer && looksLikeModelDisplayOrId(cleanLead)) {
         const hit = matchCodex(cleanLead);
-        if (hit) return { currentModel: hit.id };
+        if (hit && isPlausibleModelId(hit.id)) return { currentModel: hit.id };
         if (/^gpt-\d[\w.-]*(?: [a-z0-9._-]+)*$/i.test(cleanLead)) return { currentModel: toModelSlug(cleanLead) };
       }
     }
-    const m = /\b((?:gpt-[a-z0-9._-]+|o[134](?:-[a-z0-9._-]+)?|codex-[a-z0-9._-]+))\b(?:\s*(?:\(([^)]+)\)|[·•|]?\s*(extra[\s-]+high|minimal|min|light|low|lo|medium|med|high|hi|xhigh|xhi|max|ultra|none|persistent)\b))?/i.exec(
-      cleanLine,
-    );
-    if (m?.[1]) {
-      const rawId = m[1];
-      const eff = parseTerminalEffortToken(m[2] ?? m[3] ?? "", { allowAuto: false }) ?? extractModelExplicitEffort(rawId);
-      const hit = matchCodex(rawId, eff);
-      return {
-        currentModel: hit?.id ?? rawId.toLowerCase(),
-        ...(eff ? { currentThinking: eff } : {}),
-      };
+    if (
+      !CJK_OR_FULLWIDTH_RE.test(rawTrim) &&
+      !TERMINAL_PROSE_OR_BULLET_LINE_RE.test(rawTrim) &&
+      !TERMINAL_SWARM_OR_TASK_CHROME_RE.test(rawTrim)
+    ) {
+      const m =
+        /(?<![a-z0-9._/-])((?:gpt-[a-z0-9._-]+|o[134](?:-(?:mini|pro|preview|high|medium|low|deep-research|\d{4}-\d{2}-\d{2})(?:-[a-z0-9._-]+)?)?|codex-[a-z0-9._-]+))(?![a-z0-9._/-])(?:\s*(?:\(([^)]+)\)|[·•|]?\s*(extra[\s-]+high|minimal|min|light|low|lo|medium|med|high|hi|xhigh|xhi|max|ultra|none|persistent)\b))?/i.exec(
+          cleanLine,
+        );
+      if (m?.[1] && isPlausibleModelId(m[1])) {
+        const rawId = m[1];
+        const eff = parseTerminalEffortToken(m[2] ?? m[3] ?? "", { allowAuto: false }) ?? extractModelExplicitEffort(rawId);
+        const hit = matchCodex(rawId, eff);
+        return {
+          currentModel: hit?.id ?? rawId.toLowerCase(),
+          ...(eff ? { currentThinking: eff } : {}),
+        };
+      }
     }
   }
 
   if (hNorm === "gemini") {
-    const m = /\b(gemini-[a-z0-9._-]+)\b/i.exec(cleanLine);
-    if (m?.[1]) {
-      const rawId = m[1];
-      let eff = extractModelExplicitEffort(rawId);
-      if (!eff) {
-        for (const segs of splitStatusColumnsAndSegments(line)) {
-          if (segs.length < 2) continue;
-          for (const seg of segs) {
-            const e = parseTerminalEffortToken(seg, { allowAuto: false });
-            if (e) {
-              eff = e;
-              break;
+    const rawTrim = line.trim();
+    if (
+      !CJK_OR_FULLWIDTH_RE.test(rawTrim) &&
+      !TERMINAL_PROSE_OR_BULLET_LINE_RE.test(rawTrim) &&
+      !TERMINAL_SWARM_OR_TASK_CHROME_RE.test(rawTrim)
+    ) {
+      const m = /(?<![a-z0-9._/-])(gemini-[a-z0-9._-]+)(?![a-z0-9._/-])/i.exec(cleanLine);
+      if (m?.[1] && isPlausibleModelId(m[1])) {
+        const rawId = m[1];
+        let eff = extractModelExplicitEffort(rawId);
+        if (!eff) {
+          for (const segs of splitStatusColumnsAndSegments(line)) {
+            if (segs.length < 2) continue;
+            for (const seg of segs) {
+              const e = parseTerminalEffortToken(seg, { allowAuto: false });
+              if (e) {
+                eff = e;
+                break;
+              }
             }
+            if (eff) break;
           }
-          if (eff) break;
         }
+        const hit = matchCatalogOption(catalog, rawId, { effort: eff });
+        return {
+          currentModel: hit?.id ?? rawId.toLowerCase(),
+          ...(eff ? { currentThinking: eff } : {}),
+        };
       }
-      const hit = matchCatalogOption(catalog, rawId, { effort: eff });
-      return {
-        currentModel: hit?.id ?? rawId.toLowerCase(),
-        ...(eff ? { currentThinking: eff } : {}),
-      };
     }
   }
 
@@ -1576,7 +1922,7 @@ export function parseTerminalModelAndThinking(
         parseAntigravityStatusLine(line, catalog) ??
         parseOmpStatusLine(line, catalog);
     }
-    if (parsed?.currentModel) {
+    if (parsed?.currentModel && isPlausibleModelId(parsed.currentModel)) {
       return parsed;
     }
   }
@@ -1609,10 +1955,11 @@ export function applyTerminalModelFallback(
   const parsed = parseTerminalModelAndThinking(effectiveHarness, screenText, models);
   if (!parsed.currentModel && !parsed.currentThinking) return base;
 
-  const curModel = base.currentModel?.trim() || "";
+  const curModel = sanitizePlausibleModelId(base.currentModel) ?? "";
+  const parsedModel = sanitizePlausibleModelId(parsed.currentModel);
   const codex = normalizeSwitchHarness(effectiveHarness) === "codex";
-  const refine = codex && !base.currentThinking && refinesCodexFamily(curModel, parsed.currentModel);
-  const rawResolvedModel = refine ? parsed.currentModel : curModel || parsed.currentModel;
+  const refine = codex && !base.currentThinking && refinesCodexFamily(curModel, parsedModel);
+  const rawResolvedModel = refine ? parsedModel : curModel || parsedModel;
   const matchedOpt = rawResolvedModel
     ? findModelOptionForModel(models, rawResolvedModel, {
         harness: effectiveHarness,
@@ -1621,12 +1968,12 @@ export function applyTerminalModelFallback(
     : undefined;
   const nextModel = matchedOpt?.id ?? rawResolvedModel;
 
-  const nextModels = [...models];
+  const nextModels = models.filter((m) => isPlausibleModelId(m.id));
   if (nextModel && !nextModels.some((m) => m.id.toLowerCase() === nextModel.toLowerCase())) {
     nextModels.unshift({ id: nextModel, label: nextModel, source: "current" });
   }
 
-  const terminalThinking = !codex || sameModelId(parsed.currentModel, nextModel) ? parsed.currentThinking : undefined;
+  const terminalThinking = !codex || sameModelId(parsedModel, nextModel) ? parsed.currentThinking : undefined;
   const nextLevels = resolveThinkingLevelsForModel(
     {
       ...base,

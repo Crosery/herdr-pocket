@@ -5,9 +5,12 @@ import {
   findModelOptionForModel,
   inferAgentModelAndThinking,
   isNonReasoningModelName,
+  isPlausibleModelId,
   normalizeSwitchHarness,
+  resolveEffectiveModelId,
   resolveThinkingLevelsForModel,
   sameModelId,
+  sanitizePlausibleModelId,
   stripModelEffortSuffix,
   synthesizeFallbackAgentModels,
   type Agent,
@@ -91,6 +94,7 @@ export function collectPeerModels(
     for (const a of list) {
       if (a.isShell || !a.model?.trim()) continue;
       const clean = stripModelEffortSuffix(a.model);
+      if (!isPlausibleModelId(clean)) continue;
       const low = clean.toLowerCase();
       if (!low || low === targetClean || seen.has(low)) continue;
       seen.add(low);
@@ -187,9 +191,22 @@ function normalizeAgentModelsResult(
   raw: AgentModelsResult,
   agent: Pick<Agent, "harness">,
 ): AgentModelsResult {
-  const models = Array.isArray(raw.models) ? raw.models : [];
+  const rawModels = Array.isArray(raw.models) ? raw.models : [];
+  const models = rawModels.filter((m) => m && typeof m.id === "string" && isPlausibleModelId(m.id));
   const harness = typeof raw.harness === "string" && raw.harness.trim() ? raw.harness : agent.harness;
-  return raw.harness === harness && raw.models === models ? raw : { ...raw, harness, models };
+  const safeCurrentModel = sanitizePlausibleModelId(raw.currentModel);
+  const changed =
+    raw.harness !== harness ||
+    models.length !== rawModels.length ||
+    raw.models !== rawModels ||
+    raw.currentModel !== safeCurrentModel;
+  if (!changed) return raw;
+  return {
+    ...raw,
+    harness,
+    models,
+    ...(safeCurrentModel ? { currentModel: safeCurrentModel } : { currentModel: undefined }),
+  };
 }
 
 function applyReasoningEventsFallback(
@@ -290,11 +307,15 @@ function normalizeLocalResultForAgent(
       ? "历史只读会话无法直接切换模型"
       : raw.reason;
   const { modelRoles, models: rawModels, ...rest } = raw;
-  const models = Array.isArray(rawModels) ? rawModels : [];
+  const models = (Array.isArray(rawModels) ? rawModels : []).filter(
+    (m) => m && typeof m.id === "string" && isPlausibleModelId(m.id),
+  );
+  const safeAgentModel = sanitizePlausibleModelId(agent.model);
+  const safeRawCurrentModel = sanitizePlausibleModelId(raw.currentModel);
   const isRemote = Boolean(opts?.isRemoteHost);
   if (isRemote) {
     // Discard another computer's live state; only reuse its static model catalog.
-    const targetClean = agent.model ? stripModelEffortSuffix(agent.model).toLowerCase() : "";
+    const targetClean = safeAgentModel ? stripModelEffortSuffix(safeAgentModel).toLowerCase() : "";
     const catalogOnlyModels = models.map((m) => {
       const item = m.source === "current" && (!targetClean || m.id.toLowerCase() !== targetClean)
         ? { ...m, source: "catalog" as const } : m;
@@ -303,8 +324,8 @@ function normalizeLocalResultForAgent(
         ? { ...item, thinkingLevels: item.thinkingLevels.filter(level => level !== "persistent") } : item;
     });
     const inferred =
-      agent.model || agent.thinkingLevel
-        ? inferAgentModelAndThinking(agent.harness, agent.model, { thinkingLevel: agent.thinkingLevel })
+      safeAgentModel || agent.thinkingLevel
+        ? inferAgentModelAndThinking(agent.harness, safeAgentModel, { thinkingLevel: agent.thinkingLevel })
         : undefined;
     const nextModel = inferred?.currentModel;
     const nextLevels = nextModel
@@ -321,7 +342,7 @@ function normalizeLocalResultForAgent(
     const nextThinking = clampThinkingLevel(
       nextLevels,
       inferred?.currentThinking ?? agent.thinkingLevel,
-      agent.model,
+      safeAgentModel,
     );
     return {
       harness: agent.harness,
@@ -338,13 +359,13 @@ function normalizeLocalResultForAgent(
   }
 
   const nextLevels = raw.thinkingLevels ?? [];
-  const useAgentEffort = normalizeSwitchHarness(agent.harness) !== "codex" || sameModelId(agent.model, raw.currentModel);
-  const nextThinking = raw.currentThinking ?? (nextLevels.length && useAgentEffort ? clampThinkingLevel(nextLevels, agent.thinkingLevel, agent.model) : undefined);
+  const useAgentEffort = normalizeSwitchHarness(agent.harness) !== "codex" || sameModelId(safeAgentModel, safeRawCurrentModel);
+  const nextThinking = raw.currentThinking ?? (nextLevels.length && useAgentEffort ? clampThinkingLevel(nextLevels, agent.thinkingLevel, safeAgentModel) : undefined);
   return {
     ...rest,
     models,
     ...(modelRoles ? { modelRoles } : {}),
-    ...(raw.currentModel ? { currentModel: raw.currentModel } : {}),
+    ...(safeRawCurrentModel ? { currentModel: safeRawCurrentModel } : { currentModel: undefined }),
     ...(nextThinking ? { currentThinking: nextThinking } : { currentThinking: undefined }),
     ...(nextLevels.length ? { thinkingLevels: nextLevels } : { thinkingLevels: undefined }),
     harness: agent.harness,
@@ -744,6 +765,7 @@ export function computeAutoAgentModelMeta(
     } | null;
     hasReasoningEvents?: boolean;
     thinkingLevel?: string;
+    transcriptTurnModel?: string;
     refresh?: () => void;
     applyOverride?: AutoAgentModelMeta["applyOverride"];
     clearOverride?: AutoAgentModelMeta["clearOverride"];
@@ -769,15 +791,29 @@ export function computeAutoAgentModelMeta(
   const activeOverride = opts.override ?? null;
   const hasReasoningEvents = opts.hasReasoningEvents;
   const explicitThinkingLevel = opts.thinkingLevel?.trim() || agent.thinkingLevel?.trim() || undefined;
+  const safeAgentModel = sanitizePlausibleModelId(agent.model);
+  const safeOverrideModel = sanitizePlausibleModelId(activeOverride?.currentModel);
+  const safeTranscriptModel = sanitizePlausibleModelId(opts.transcriptTurnModel);
+  const inferSeedModel =
+    (!activeFetched && safeOverrideModel ? safeOverrideModel : safeAgentModel) ?? safeTranscriptModel;
   const inferred = inferAgentModelAndThinking(
     agent.harness,
-    !activeFetched && activeOverride?.currentModel ? activeOverride.currentModel : agent.model,
-    { hasReasoningEvents, thinkingLevel: activeOverride?.currentModel && !sameModelId(agent.model, activeOverride.currentModel)
-        ? activeOverride.currentThinking : explicitThinkingLevel },
+    inferSeedModel,
+    {
+      hasReasoningEvents,
+      thinkingLevel:
+        safeOverrideModel && safeAgentModel && !sameModelId(safeAgentModel, safeOverrideModel)
+          ? activeOverride?.currentThinking
+          : explicitThinkingLevel,
+    },
   );
 
-  const currentModel =
-    activeOverride?.currentModel || activeFetched?.currentModel || inferred.currentModel || agent.model;
+  const currentModel = resolveEffectiveModelId({
+    overrideModel: safeOverrideModel,
+    fetchedModel: activeFetched?.currentModel,
+    agentModel: inferred.currentModel || safeAgentModel,
+    transcriptTurnModel: safeTranscriptModel,
+  });
 
   const modelRoles =
     activeFetched?.modelRoles || activeOverride?.modelRoles
@@ -789,7 +825,9 @@ export function computeAutoAgentModelMeta(
     modelRoles,
   });
 
-  const sameModel = sameModelId(agent.model, currentModel);
+  const sameModel = safeAgentModel
+    ? sameModelId(safeAgentModel, currentModel)
+    : Boolean(currentModel && safeTranscriptModel && sameModelId(safeTranscriptModel, currentModel));
   const activeThinking = activeOverride?.currentThinking ||
     (currentModel === activeFetched?.currentModel ? activeFetched?.currentThinking : undefined) ||
     (sameModel ? explicitThinkingLevel : undefined);
@@ -845,10 +883,11 @@ export function computeAutoAgentModelMeta(
  */
 export function useAutoAgentModelMeta(
   agent: Agent,
-  opts?: { hasReasoningEvents?: boolean; thinkingLevel?: string; enabled?: boolean },
+  opts?: { hasReasoningEvents?: boolean; thinkingLevel?: string; transcriptTurnModel?: string; enabled?: boolean },
 ): AutoAgentModelMeta {
   const hasReasoningEvents = opts?.hasReasoningEvents;
   const thinkingLevel = opts?.thinkingLevel ?? agent.thinkingLevel;
+  const transcriptTurnModel = opts?.transcriptTurnModel;
   const enabled = opts?.enabled !== false;
   const binding = modelCatalogBinding(agent);
 
@@ -982,6 +1021,7 @@ export function useAutoAgentModelMeta(
     override: activeOverride,
     hasReasoningEvents,
     thinkingLevel,
+    transcriptTurnModel,
     refresh,
     applyOverride,
     clearOverride,

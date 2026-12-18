@@ -52,7 +52,9 @@ import {
   normalizeSwitchHarness,
   parseModelSwitchText,
   pickInlineQuotaSummary,
+  resolveEffectiveModelId,
   sameMessage,
+  sanitizePlausibleModelId,
   stripModelEffortSuffix,
   textWithFiles,
   type Agent,
@@ -1195,9 +1197,19 @@ export const AgentDetailPanel = memo(function AgentDetailPanel({
   const [modelMenuMode, setModelMenuMode] = useState<"model" | "thinking" | null>(null);
   const [modelMenuOmpTab, setModelMenuOmpTab] = useState<"session" | "roles">("session");
   const hasReasoningEvents = useMemo(() => events.some((e) => e.kind === "reasoning"), [events]);
+  const latestTranscriptModel = useMemo(() => {
+    for (let i = events.length - 1; i >= 0; i -= 1) {
+      const ev = events[i];
+      if (!ev || ev.kind !== "assistant_message" || ev.partial || ev.truncated) continue;
+      const safe = sanitizePlausibleModelId(ev.model);
+      if (safe) return safe;
+    }
+    return undefined;
+  }, [events]);
   const modelMeta = useAutoAgentModelMeta(agent, {
     hasReasoningEvents,
     thinkingLevel: agent.thinkingLevel,
+    transcriptTurnModel: latestTranscriptModel,
     enabled: chatVisited && visible,
   });
   const effectiveThinkingLevels = useMemo(() => {
@@ -2775,7 +2787,11 @@ export const AgentDetailPanel = memo(function AgentDetailPanel({
     () => computeTurnTelemetry(displayedEvents, usageReport, agent),
     [agent, displayedEvents, usageReport],
   );
-  const effectiveModel = modelMeta.currentModel || agent.model;
+  const effectiveModel = resolveEffectiveModelId({
+    fetchedModel: modelMeta.currentModel,
+    agentModel: agent.model,
+    transcriptTurnModel: latestTranscriptModel,
+  });
   const inlineQuota = useMemo(
     () =>
       agent.isShell
@@ -3882,7 +3898,7 @@ export const AgentDetailPanel = memo(function AgentDetailPanel({
   const runModelOrThinkingSwitch = useCallback(
     async (opts: { modelId?: string; thinkingLevel?: string }) => {
       if (!pendingSwitch && isModelSelectionCurrent(opts, {
-        currentModel: modelMeta.currentModel || agent.model,
+        currentModel: effectiveModel,
         currentThinking: modelMeta.currentThinking || agent.thinkingLevel,
       })) return;
       if (pendingSwitch && !pendingSwitch.failure && isModelSelectionCurrent(opts, {
@@ -3973,7 +3989,7 @@ export const AgentDetailPanel = memo(function AgentDetailPanel({
         if (seq === modelSwitchSeq.current) setSending(false);
       }
     },
-    [agent, applyModelMetaOverride, clearModelMetaOverride, isTurnBusy, modelMeta, pendingSwitch, toast],
+    [agent, applyModelMetaOverride, clearModelMetaOverride, effectiveModel, isTurnBusy, modelMeta, pendingSwitch, toast],
   );
 
   const applyModelSwitch = useCallback(
@@ -7325,24 +7341,24 @@ export const AgentDetailPanel = memo(function AgentDetailPanel({
               {!agent.isShell && (agent.source === "hc" || agent.source === "herdr") ? (
                 <>
                   <div className="composer-model-combo" data-testid="composer-model-combo">
-                    <PocketTooltip label={modelMeta.currentModel || agent.model || `切换模型 · ${shortcutText("openModelPicker")}`}>
+                    <PocketTooltip label={effectiveModel || `切换模型 · ${shortcutText("openModelPicker")}`}>
                       <button
                         ref={modelBtnRef}
                         type="button"
                         aria-haspopup="listbox"
                         aria-expanded={modelMenuMode === "model"}
                         className={`composer-model-btn has-hint${modelMenuMode === "model" ? " open" : ""}`}
-                        aria-label={modelMeta.currentModel || agent.model || "切换模型"}
+                        aria-label={effectiveModel || "切换模型"}
                         onClick={() => {
                           setSlashDismissedFor(text);
                           setModelMenuOmpTab("session");
                           setModelMenuMode((v) => (v === "model" ? null : "model"));
                         }}
                       >
-                        <ModelBrandIcon model={modelMeta.currentModel || agent.model} size={13} />
+                        <ModelBrandIcon model={effectiveModel} provider={agent.harness} size={13} />
                         <span className="composer-model-label truncate mono">
                           {(() => {
-                            const raw = (modelMeta.currentModel || agent.model || "").trim();
+                            const raw = (effectiveModel || "").trim();
                             if (!raw) return "切换模型";
                             const leaf = raw.split("/").pop() || raw;
                             return leaf
@@ -7587,7 +7603,7 @@ export const AgentDetailPanel = memo(function AgentDetailPanel({
         agent={agent}
         anchorRef={modelMenuMode === "thinking" ? effortBtnRef : modelBtnRef}
         fallbackAnchorRef={composerCardRef}
-        currentModelHint={modelMeta.currentModel || agent.model}
+        currentModelHint={effectiveModel}
         currentThinkingHint={modelMeta.currentThinking}
         hasReasoningEvents={hasReasoningEvents}
         initialOmpTab={modelMenuOmpTab}

@@ -22,10 +22,12 @@ import {
   inferModelThinkingLevels,
   isCommandErrorOutput,
   isNonReasoningModelName,
+  isPlausibleModelId,
   normalizeSwitchHarness,
   parseTerminalModelAndThinking,
   resolveThinkingLevelsForModel,
   sameModelId,
+  sanitizePlausibleModelId,
   refinesCodexFamily,
   stripModelEffortSuffix,
   type Agent,
@@ -1968,7 +1970,9 @@ export async function getAgentModels(
   const uniflo = opts.unifloReady === false ? undefined : opts.uniflo;
   const localCfg = readLocalConfiguredDetails(opts.homeDir);
 
-  const hasCompleteOverride = Boolean(opts.currentModelOverride?.trim() && opts.currentThinkingOverride?.trim());
+  const safeModelOverride = sanitizePlausibleModelId(opts.currentModelOverride);
+  const safeAgentModel = sanitizePlausibleModelId(agent.model);
+  const hasCompleteOverride = Boolean(safeModelOverride && opts.currentThinkingOverride?.trim());
 
   const sessionSourcePromise =
     hasCompleteOverride
@@ -2087,10 +2091,10 @@ export async function getAgentModels(
     }
   }
 
-  let rawModel = opts.currentModelOverride?.trim() || "";
+  let rawModel = safeModelOverride || "";
   if (!rawModel || (hNorm === "codex" && !opts.currentThinkingOverride && refinesCodexFamily(rawModel, liveSession.currentModel))) {
-    const agentM = agent.model?.trim() || "";
-    const liveM = liveSession.currentModel?.trim() || "";
+    const agentM = safeAgentModel || "";
+    const liveM = sanitizePlausibleModelId(liveSession.currentModel) || "";
     if (liveM) {
       rawModel =
         agentM && !liveM.includes("/") && agentM.toLowerCase().endsWith(`/${liveM.toLowerCase()}`)
@@ -2128,11 +2132,11 @@ export async function getAgentModels(
     (liveModel ? isNonReasoningModelName(liveModel) : false);
 
   const hasObservedOverride = Boolean(
-    opts.currentModelOverride?.trim() && (opts.currentThinkingOverride?.trim() || liveIsNonReasoning),
+    safeModelOverride && (opts.currentThinkingOverride?.trim() || liveIsNonReasoning),
   );
   // Only prefer a live terminal statusbar read for Claude when no live override has been observed yet,
   // avoiding expensive `HcScreens.snapshot()` stalls on already-observed OMP/Antigravity/Codex/other harnesses.
-  const preferClaudeLiveScreen = hNorm === "claude" && !opts.currentModelOverride?.trim();
+  const preferClaudeLiveScreen = hNorm === "claude" && !safeModelOverride;
   if (
     !agent.isShell &&
     opts.readTerminalTail &&
@@ -2152,8 +2156,9 @@ export async function getAgentModels(
     }
   }
 
-  opts.onObserved?.({ currentModel: liveModel, currentThinking: liveThinking });
-  const currentModel = liveModel || (hNorm === "omp" ? ompLocal.defaultModel : undefined) || undefined;
+  const safeLiveModel = sanitizePlausibleModelId(liveModel);
+  opts.onObserved?.({ currentModel: safeLiveModel, currentThinking: liveThinking });
+  const currentModel = safeLiveModel || (hNorm === "omp" ? sanitizePlausibleModelId(ompLocal.defaultModel) : undefined) || undefined;
   const inferred = inferAgentModelAndThinking(agent.harness, currentModel, {
     hasReasoningEvents: opts.hasReasoningEvents,
   });
@@ -2172,7 +2177,7 @@ export async function getAgentModels(
   const push = (opt: AgentModelOption, preferCatalogUpgrade = false) => {
     const cleanId = opt.id.trim();
     const k = cleanId.toLowerCase();
-    if (!k || merged.length >= MAX_MODELS) return;
+    if (!k || !isPlausibleModelId(cleanId) || merged.length >= MAX_MODELS) return;
     if (seen.has(k) || bareAliasesSeen.has(k)) return;
 
     if (preferCatalogUpgrade) {

@@ -57,8 +57,11 @@ import {
   rewindSelection,
   inferAgentModelAndThinking,
   isNonReasoningModelName,
+  isPlausibleModelId,
   normalizeSwitchHarness,
+  resolveEffectiveModelId,
   sameModelId,
+  sanitizePlausibleModelId,
   parseModelSwitchText,
   parseQuickResumeCommand,
   parseQuickRewindCommand,
@@ -1994,6 +1997,24 @@ export function Composer({
     });
     return queries.some(([, data]) => Array.isArray(data?.events) && data.events.some((e) => e.kind === "reasoning"));
   }, [hasReasoningEvents, qc, agent.key, modelOpen]);
+  const latestTranscriptModel = useMemo(() => {
+    const queries = qc.getQueriesData<{
+      events?: Array<{ kind?: string; partial?: boolean; truncated?: boolean; model?: string }>;
+    }>({
+      queryKey: ["session.events", agent.key],
+    });
+    for (const [, data] of queries) {
+      const evs = data?.events;
+      if (!Array.isArray(evs)) continue;
+      for (let i = evs.length - 1; i >= 0; i -= 1) {
+        const ev = evs[i];
+        if (!ev || ev.kind !== "assistant_message" || ev.partial || ev.truncated) continue;
+        const safe = sanitizePlausibleModelId(ev.model);
+        if (safe) return safe;
+      }
+    }
+    return undefined;
+  }, [qc, agent.key, agent.model, modelOpen]);
   // Read peer models lazily when the model sheet opens (never subscribe Composer to the entire useLive.agents map).
   const peerModels = useMemo(() => {
     if (!modelOpen) return [];
@@ -2003,11 +2024,13 @@ export function Composer({
     const same: string[] = [];
     const other: string[] = [];
     const seen = new Set<string>();
-    const curClean = agent.model ? stripModelEffortSuffix(agent.model).toLowerCase() : "";
+    const safeSelf = sanitizePlausibleModelId(agent.model);
+    const curClean = safeSelf ? stripModelEffortSuffix(safeSelf).toLowerCase() : "";
     for (const list of Object.values(allAgentsByHost)) {
       for (const a of list) {
         if (a.isShell || !a.model?.trim()) continue;
         const clean = stripModelEffortSuffix(a.model);
+        if (!isPlausibleModelId(clean)) continue;
         const low = clean.toLowerCase();
         if (!low || low === curClean || seen.has(low)) continue;
         seen.add(low);
@@ -2017,15 +2040,20 @@ export function Composer({
     }
     return [...same, ...other];
   }, [modelOpen, agent.harness, agent.model]);
+  const safeAgentModel = sanitizePlausibleModelId(agent.model);
   const inferredMeta = useMemo(
     () =>
       agent.isShell
         ? {}
-        : inferAgentModelAndThinking(agent.harness, modelOverride || agent.model, {
-            hasReasoningEvents: effectiveHasReasoning,
-            thinkingLevel: modelOverride ? undefined : agent.thinkingLevel,
-          }),
-    [agent.isShell, agent.harness, modelOverride, agent.model, agent.thinkingLevel, effectiveHasReasoning],
+        : inferAgentModelAndThinking(
+            agent.harness,
+            sanitizePlausibleModelId(modelOverride) ?? safeAgentModel ?? latestTranscriptModel,
+            {
+              hasReasoningEvents: effectiveHasReasoning,
+              thinkingLevel: modelOverride ? undefined : agent.thinkingLevel,
+            },
+          ),
+    [agent.isShell, agent.harness, modelOverride, safeAgentModel, latestTranscriptModel, agent.thinkingLevel, effectiveHasReasoning],
   );
   const fallbackModelData = useMemo(
     () =>
@@ -2035,7 +2063,12 @@ export function Composer({
       }),
     [agent.harness, agent.model, agent.thinkingLevel, agent.isShell, agent.source, peerModels, effectiveHasReasoning],
   );
-  const effectiveCurrentModel = modelOverride || modelData?.currentModel || inferredMeta.currentModel || agent.model;
+  const effectiveCurrentModel = resolveEffectiveModelId({
+    overrideModel: modelOverride,
+    fetchedModel: modelData?.currentModel,
+    agentModel: inferredMeta.currentModel || safeAgentModel,
+    transcriptTurnModel: latestTranscriptModel,
+  });
   const resolvedLookupModel =
     isOmp && effectiveCurrentModel?.startsWith("@")
       ? stripModelEffortSuffix(modelData?.modelRoles?.[effectiveCurrentModel.slice(1).toLowerCase()] ?? effectiveCurrentModel)
@@ -2050,7 +2083,11 @@ export function Composer({
   );
   const liveThinking = thinkingOverride ||
     (modelData?.currentModel === effectiveCurrentModel ? modelData?.currentThinking : undefined) ||
-    (stripModelEffortSuffix(agent.model) === effectiveCurrentModel ? agent.thinkingLevel || inferredMeta.currentThinking : undefined);
+    ((safeAgentModel
+      ? sameModelId(safeAgentModel, effectiveCurrentModel)
+      : Boolean(effectiveCurrentModel && latestTranscriptModel && sameModelId(latestTranscriptModel, effectiveCurrentModel)))
+      ? agent.thinkingLevel || inferredMeta.currentThinking
+      : undefined);
   const effectiveThinkingLevels = useMemo(() => {
     if (agent.isShell) return [];
     if (modelData) {
@@ -2103,8 +2140,16 @@ export function Composer({
     }
 
     const harness = base.harness || agent.harness;
-    const baseModels = Array.isArray(base.models) ? base.models : [];
-    const curModel = base.currentModel?.trim() || "";
+    const rawBaseModels = Array.isArray(base.models) ? base.models : [];
+    const baseModels = rawBaseModels.filter((m) => m && typeof m.id === "string" && isPlausibleModelId(m.id));
+    const curModel = sanitizePlausibleModelId(base.currentModel) || "";
+    if (baseModels.length !== rawBaseModels.length || curModel !== (base.currentModel?.trim() || "")) {
+      base = {
+        ...base,
+        models: baseModels,
+        ...(curModel ? { currentModel: curModel } : { currentModel: undefined }),
+      };
+    }
     const matchedCur = curModel
       ? findModelOptionForModel(baseModels, curModel, { harness, modelRoles: base.modelRoles })
       : undefined;
@@ -5613,7 +5658,7 @@ export function Composer({
                     })}
                   >
                     {rowFit.showModelIcon ? (
-                      <ModelBrandIcon model={effectiveCurrentModel} size={14} color={p.ink} />
+                      <ModelBrandIcon model={effectiveCurrentModel} provider={agent.harness} size={14} color={p.ink} />
                     ) : null}
                     <Text
                       numberOfLines={1}

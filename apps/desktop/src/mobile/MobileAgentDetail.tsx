@@ -3,6 +3,7 @@ import { Activity, AlertTriangle, Bot, CheckCircle2, ChevronLeft, ChevronRight, 
 import {
   evaluateQuotaAlerts,
   normalizeQuotaProviderKey,
+  sanitizePlausibleModelId,
   sortQuotasForAgent,
   type Agent,
   type AgentListeningPort,
@@ -628,10 +629,10 @@ export function MobileAgentDetail({
                   <span className="faint">助手类型</span>
                   <span className="mono">{agent.harness}</span>
                 </div>
-                {agent.model ? (
+                {sanitizePlausibleModelId(agent.model) ? (
                   <div className="between" style={{ fontSize: fs(13) }}>
                     <span className="faint">当前模型</span>
-                    <span className="mono truncate" style={{ maxWidth: "64%" }}>{agent.model}</span>
+                    <span className="mono truncate" style={{ maxWidth: "64%" }}>{sanitizePlausibleModelId(agent.model)}</span>
                   </div>
                 ) : null}
                 {agent.turn ? (

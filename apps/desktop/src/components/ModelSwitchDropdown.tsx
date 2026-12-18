@@ -11,7 +11,9 @@ import {
   formatUserModelDisplayName,
   inferAgentModelAndThinking,
   normalizeSwitchHarness,
+  resolveEffectiveModelId,
   resolveThinkingLevelsForModel,
+  sanitizePlausibleModelId,
   stripModelEffortSuffix,
   type Agent,
   type AgentModelOption,
@@ -503,10 +505,18 @@ export function ModelSwitchDropdown({
     () =>
       agent.isShell
         ? {}
-        : inferAgentModelAndThinking(agent.harness, currentModelHint || agent.model, { hasReasoningEvents }),
+        : inferAgentModelAndThinking(
+            agent.harness,
+            sanitizePlausibleModelId(currentModelHint) ?? sanitizePlausibleModelId(agent.model),
+            { hasReasoningEvents },
+          ),
     [agent.isShell, agent.harness, currentModelHint, agent.model, hasReasoningEvents],
   );
-  const currentModel = currentModelHint || data?.currentModel || inferred.currentModel || agent.model;
+  const currentModel = resolveEffectiveModelId({
+    overrideModel: currentModelHint,
+    fetchedModel: data?.currentModel,
+    agentModel: inferred.currentModel || agent.model,
+  });
   const resolvedLookupModel =
     isOmp && currentModel?.startsWith("@")
       ? stripModelEffortSuffix(data?.modelRoles?.[currentModel.slice(1).toLowerCase()] ?? currentModel)
@@ -689,7 +699,7 @@ export function ModelSwitchDropdown({
             levels={thinkingLevels}
             currentLevel={currentThinking}
             disabled={data?.canSwitch === false}
-            modelLabel={currentModel || agent.model}
+            modelLabel={currentModel}
             onSelect={(lvl) => commitThinking(lvl)}
             onOpenModels={() => {
               setViewMode("model");
@@ -756,7 +766,7 @@ export function ModelSwitchDropdown({
                 requestAnimationFrame(() => inputRef.current?.focus());
               }}
             >
-              <ModelBrandIcon model={resolvedLookupModel || agent.model} size={13} />
+              <ModelBrandIcon model={resolvedLookupModel} provider={agent.harness} size={13} />
               <span className="truncate">会话模型 (/switch)</span>
             </button>
             <button

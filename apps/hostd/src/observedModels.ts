@@ -1,5 +1,14 @@
 import { setTimeout as wait } from "node:timers/promises";
-import { isModelSelectionCurrent, normalizeSwitchHarness, sameModelId, stripModelEffortSuffix, type Agent } from "@herdr-pocket/protocol";
+import {
+  extractModelExplicitEffort,
+  isModelSelectionCurrent,
+  isPlausibleModelId,
+  normalizeSwitchHarness,
+  sameModelId,
+  sanitizePlausibleModelId,
+  stripModelEffortSuffix,
+  type Agent,
+} from "@herdr-pocket/protocol";
 
 export const binding = (a: Agent) =>
   JSON.stringify([a.key, a.harness, a.programPid, a.sessionKey, a.sessionClearedAt, a.isShell, a.exitedToShell]);
@@ -176,12 +185,16 @@ export class ObservedModels {
   observe(a: Agent, value: Selection, expected = this.version(a)): boolean {
     const r = this.record(a);
     if (!r || r.generation !== expected) return false;
-    const prevModel = r.screen.currentModel;
+    if (value.currentModel !== undefined && !isPlausibleModelId(value.currentModel)) {
+      return false;
+    }
+    const prevModel = sanitizePlausibleModelId(r.screen.currentModel);
     const prevThinking = r.screen.currentThinking;
+    const safeBaseline = sanitizePlausibleModelId(r.rawModel) ?? sanitizePlausibleModelId(r.lastRawModel);
     const incomingModel = value.currentModel
       ? preserveProviderQualifiedModel(
-          preserveProviderQualifiedModel(value.currentModel, prevModel),
-          r.rawModel ?? r.lastRawModel,
+          preserveProviderQualifiedModel(value.currentModel.trim(), prevModel),
+          safeBaseline,
         )
       : undefined;
     const model = incomingModel ?? prevModel;
@@ -195,6 +208,49 @@ export class ObservedModels {
     return true;
   }
 
+  /**
+   * Reconciles a latched screen observation against an authoritative finalized assistant turn
+   * model (e.g., transcript `PLANNER_RESPONSE` / `assistant_message.model`), clearing stale or
+   * misaligned terminal scrapes while preserving provider-qualified prefixes when the leaf matches.
+   */
+  reconcileTurnModel(a: Agent, turnModel: string | undefined): boolean {
+    const safeTurn = sanitizePlausibleModelId(turnModel);
+    if (!safeTurn) return false;
+    const r = this.record(a);
+    if (!r) return false;
+    const screenModel = r.screen.currentModel;
+    const rawSafe = sanitizePlausibleModelId(a.model);
+    if (screenModel) {
+      if (isSameRawModel(safeTurn, screenModel)) return false;
+      r.screen = {};
+      r.rawModelAtObserve = undefined;
+      r.rawThinkingAtObserve = undefined;
+      if (!rawSafe || !isSameRawModel(safeTurn, rawSafe)) {
+        const explicitEff = extractModelExplicitEffort(safeTurn);
+        r.screen = {
+          currentModel: safeTurn,
+          ...(explicitEff ? { currentThinking: explicitEff } : {}),
+        };
+        r.rawModelAtObserve = r.lastRawModel;
+        if (explicitEff) r.rawThinkingAtObserve = r.lastRawThinking;
+      }
+      r.generation = Symbol();
+      return true;
+    }
+    if (a.model && !rawSafe) {
+      const explicitEff = extractModelExplicitEffort(safeTurn);
+      r.screen = {
+        currentModel: safeTurn,
+        ...(explicitEff ? { currentThinking: explicitEff } : {}),
+      };
+      r.rawModelAtObserve = r.lastRawModel;
+      if (explicitEff) r.rawThinkingAtObserve = r.lastRawThinking;
+      r.generation = Symbol();
+      return true;
+    }
+    return false;
+  }
+
   project(a: Agent): Agent {
     const identity = binding(a);
     let r = this.record(a);
@@ -202,32 +258,38 @@ export class ObservedModels {
       r = { identity, screen: {}, generation: Symbol() };
       this.records.set(a.key, r);
     }
-    const rawModelChanged = r.rawModel !== a.model;
+    if (r.screen.currentModel && !isPlausibleModelId(r.screen.currentModel)) {
+      r.screen = {};
+      r.rawModelAtObserve = undefined;
+      r.rawThinkingAtObserve = undefined;
+    }
+    const rawModel = sanitizePlausibleModelId(a.model);
+    const rawModelChanged = r.rawModel !== rawModel;
     const rawThinkingChanged = r.rawThinking !== a.thinkingLevel;
     if (rawModelChanged || rawThinkingChanged) r.generation = Symbol();
-    if (a.model) {
+    if (rawModel) {
       const screenModel = r.screen.currentModel;
       if (screenModel) {
-        if (a.model === screenModel) {
+        if (rawModel === screenModel) {
           r.rawModelAtObserve = undefined;
         } else {
           const sameBareToQualified =
-            !a.model.includes("/") && screenModel.includes("/") && sameModelLeaf(a.model, screenModel);
+            !rawModel.includes("/") && screenModel.includes("/") && sameModelLeaf(rawModel, screenModel);
           const sameQualifiedToBare =
-            a.model.includes("/") && !screenModel.includes("/") && sameModelLeaf(a.model, screenModel);
+            rawModel.includes("/") && !screenModel.includes("/") && sameModelLeaf(rawModel, screenModel);
           const sameNormalizedModel =
-            stripModelEffortSuffix(a.model).toLowerCase() === stripModelEffortSuffix(screenModel).toLowerCase();
+            stripModelEffortSuffix(rawModel).toLowerCase() === stripModelEffortSuffix(screenModel).toLowerCase();
           if (sameBareToQualified || sameNormalizedModel) {
             // Keep provider-qualified screen model when raw metadata reports bare leaf or :effort variant.
             r.rawModelAtObserve = undefined;
           } else if (sameQualifiedToBare) {
-            r.screen = { ...r.screen, currentModel: a.model };
+            r.screen = { ...r.screen, currentModel: rawModel };
             r.rawModelAtObserve = undefined;
           } else if (
             rawModelChanged &&
             r.lastRawModel !== undefined &&
-            !isSameRawModel(a.model, r.lastRawModel) &&
-            !isSameRawModel(a.model, r.rawModelAtObserve)
+            !isSameRawModel(rawModel, r.lastRawModel) &&
+            !isSameRawModel(rawModel, r.rawModelAtObserve)
           ) {
             // Genuine new raw model replaces prior screen observation; initial undefined -> rawModel catch-up
             // and late echoes of prior rawModel do not wipe an already-observed screen model.
@@ -247,15 +309,16 @@ export class ObservedModels {
       delete r.screen.currentThinking;
       r.rawThinkingAtObserve = undefined;
     }
-    r.rawModel = a.model;
+    r.rawModel = rawModel;
     r.rawThinking = a.thinkingLevel;
-    if (a.model) r.lastRawModel = a.model;
+    if (rawModel) r.lastRawModel = rawModel;
     if (a.thinkingLevel) r.lastRawThinking = a.thinkingLevel;
     const changedCodexModel = r.screen.currentModel && normalizeSwitchHarness(a.harness) === "codex" &&
-      !sameModelId(r.screen.currentModel, a.model);
+      !sameModelId(r.screen.currentModel, rawModel);
+    const effectiveModel = r.screen.currentModel ?? rawModel;
     return {
       ...a,
-      ...(r.screen.currentModel ? { model: r.screen.currentModel } : {}),
+      model: effectiveModel,
       ...(r.screen.currentThinking || changedCodexModel ? { thinkingLevel: r.screen.currentThinking } : {}),
     };
   }
