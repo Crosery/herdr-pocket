@@ -3778,7 +3778,7 @@ export function selectHotMountedTabIds(opts: {
     if (set.has(id)) continue;
     if (agentCount >= agentCap) break;
     const panes = paneCountOf(id);
-    if (enforcePaneCap && totalPanes + panes > paneCap) break;
+    if (enforcePaneCap && totalPanes + panes > paneCap) continue;
     set.add(id);
     agentCount += 1;
     totalPanes += panes;
@@ -3787,7 +3787,7 @@ export function selectHotMountedTabIds(opts: {
     if (set.has(id)) continue;
     if (nonAgentCount >= nonAgentCap) break;
     const panes = paneCountOf(id);
-    if (enforcePaneCap && totalPanes + panes > paneCap) break;
+    if (enforcePaneCap && totalPanes + panes > paneCap) continue;
     set.add(id);
     nonAgentCount += 1;
     totalPanes += panes;

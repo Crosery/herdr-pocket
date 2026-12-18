@@ -85,6 +85,8 @@ import {
 } from "../lib/paneFind";
 import { useImeKeyGuard } from "../lib/composerKeys";
 import { extractPromptCommandFromXterm, feedLocalCommandLineBuffer } from "../lib/terminalCommandExtract";
+import { canAutoFocusDomTarget } from "../lib/focusGuard";
+import { overlayStore } from "./PocketUI";
 
 /** Debounce interval for recomputing terminal search matches while live PTY output streams. */
 const TERM_SEARCH_LIVE_RECOMPUTE_DEBOUNCE_MS = 150;
@@ -5052,8 +5054,11 @@ export function TerminalSurface({
         if (termRef.current !== term || !activeRef.current) return;
         const curConnId = localConnRef.current;
         if (focusedRef.current) {
-          if (term.textarea) term.textarea.focus({ preventScroll: true });
-          else term.focus();
+          const focusEl = (term.textarea ?? hostRef.current) as HTMLElement | null;
+          if (canAutoFocusDomTarget(focusEl, overlayStore.get().open)) {
+            if (term.textarea) term.textarea.focus({ preventScroll: true });
+            else term.focus();
+          }
         }
         if (curConnId) {
           void localTermFocus(curConnId, focusedRef.current);
@@ -5144,8 +5149,11 @@ export function TerminalSurface({
       }
       const curConnId = localConnRef.current;
       if (focusedRef.current) {
-        if (term.textarea) term.textarea.focus({ preventScroll: true });
-        else term.focus();
+        const focusEl = (term.textarea ?? hostRef.current) as HTMLElement | null;
+        if (canAutoFocusDomTarget(focusEl, overlayStore.get().open)) {
+          if (term.textarea) term.textarea.focus({ preventScroll: true });
+          else term.focus();
+        }
       }
       if (curConnId) {
         void localTermFocus(curConnId, focusedRef.current);

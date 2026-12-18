@@ -29,6 +29,8 @@ const MAX_STAGE_BYTES: u64 = 512 * 1024 * 1024;
 const MAX_HEADER_BYTES: usize = 16 * 1024;
 const MAX_CONCURRENT_CONNS: usize = 48;
 const STREAM_CHUNK_BYTES: usize = 64 * 1024;
+const MAX_KEEPALIVE_REQUESTS: usize = 128;
+const KEEPALIVE_IDLE_TIMEOUT: Duration = Duration::from_secs(5);
 
 #[derive(Clone)]
 struct MediaEntry {
@@ -306,21 +308,28 @@ fn cors_headers() -> &'static str {
      Access-Control-Expose-Headers: Content-Length, Content-Range, Accept-Ranges, Content-Type\r\n"
 }
 
-fn write_simple<W: Write>(
+fn write_simple_conn<W: Write>(
     w: &mut W,
     status: u16,
     reason: &str,
     content_type: &str,
     body: &[u8],
+    keep_alive: bool,
 ) -> std::io::Result<()> {
+    let conn_hdr = if keep_alive {
+        "Connection: keep-alive\r\nKeep-Alive: timeout=5, max=128\r\n"
+    } else {
+        "Connection: close\r\n"
+    };
     let head = format!(
         "HTTP/1.1 {status} {reason}\r\n\
          Content-Type: {content_type}\r\n\
          Content-Length: {}\r\n\
          Cache-Control: no-store\r\n\
-         Connection: close\r\n\
+         {}\
          {}\r\n",
         body.len(),
+        conn_hdr,
         cors_headers()
     );
     w.write_all(head.as_bytes())?;
@@ -328,6 +337,16 @@ fn write_simple<W: Write>(
         w.write_all(body)?;
     }
     w.flush()
+}
+
+fn write_simple<W: Write>(
+    w: &mut W,
+    status: u16,
+    reason: &str,
+    content_type: &str,
+    body: &[u8],
+) -> std::io::Result<()> {
+    write_simple_conn(w, status, reason, content_type, body, false)
 }
 
 fn handle_connection(mut stream: TcpStream) -> std::io::Result<()> {
@@ -338,218 +357,292 @@ fn handle_connection(mut stream: TcpStream) -> std::io::Result<()> {
     };
 
     let mut reader = BufReader::new(stream.try_clone()?);
-    let mut req_line = String::new();
-    if reader.read_line(&mut req_line)? == 0 {
-        return Ok(());
-    }
-    if req_line.len() > 4096 {
-        return write_simple(&mut stream, 414, "URI Too Long", "text/plain", b"");
-    }
-    let mut parts = req_line.trim_end_matches(['\r', '\n']).split_whitespace();
-    let method = parts.next().unwrap_or("");
-    let raw_target = parts.next().unwrap_or("");
+    let mut handled_reqs: usize = 0;
 
-    let mut total_header_bytes = req_line.len();
-    let mut range_hdr: Option<String> = None;
-    let mut host = None;
-    let mut content_length: Option<u64> = None;
-    let mut content_type: Option<String> = None;
     loop {
-        let mut line = String::new();
-        let n = reader.read_line(&mut line)?;
-        if n == 0 || line == "\r\n" || line == "\n" {
-            break;
+        if handled_reqs > 0 {
+            let _ = stream.set_read_timeout(Some(KEEPALIVE_IDLE_TIMEOUT));
         }
-        total_header_bytes += n;
-        if total_header_bytes > MAX_HEADER_BYTES {
-            return write_simple(&mut stream, 431, "Headers Too Large", "text/plain", b"");
-        }
-        if let Some((k, v)) = line.split_once(':') {
-            let key = k.trim();
-            let val = v.trim();
-            if key.eq_ignore_ascii_case("host") {
-                host = Some(val.to_owned());
-            } else if key.eq_ignore_ascii_case("range") {
-                range_hdr = Some(val.to_string());
-            } else if key.eq_ignore_ascii_case("content-length") {
-                content_length = val.parse::<u64>().ok();
-            } else if key.eq_ignore_ascii_case("content-type") {
-                content_type = Some(val.to_string());
+        let mut req_line = String::new();
+        match reader.read_line(&mut req_line) {
+            Ok(0) => return Ok(()),
+            Ok(_) => {}
+            Err(err)
+                if matches!(
+                    err.kind(),
+                    std::io::ErrorKind::WouldBlock
+                        | std::io::ErrorKind::TimedOut
+                        | std::io::ErrorKind::ConnectionReset
+                        | std::io::ErrorKind::ConnectionAborted
+                ) =>
+            {
+                return Ok(());
             }
+            Err(err) => return Err(err),
         }
-    }
-
-    if method == "OPTIONS" {
-        let head = format!(
-            "HTTP/1.1 204 No Content\r\nContent-Length: 0\r\nConnection: close\r\n{}\r\n",
-            cors_headers()
-        );
-        stream.write_all(head.as_bytes())?;
-        return stream.flush();
-    }
-
-    let (path_only, query) = raw_target.split_once('?').unwrap_or((raw_target, ""));
-
-    if method == "POST" {
-        let Some(tok) = path_only.strip_prefix("/stage/") else {
-            return write_simple(&mut stream, 404, "Not Found", "text/plain", b"");
-        };
-        if !constant_time_eq(tok, &server.token) {
-            return write_simple(&mut stream, 403, "Forbidden", "text/plain", b"");
+        if req_line.len() > 4096 {
+            return write_simple(&mut stream, 414, "URI Too Long", "text/plain", b"");
         }
-        let Some(len) = content_length else {
-            return write_simple(&mut stream, 411, "Length Required", "text/plain", b"");
-        };
-        if len == 0 || len > MAX_STAGE_BYTES {
-            return write_simple(&mut stream, 413, "Payload Too Large", "text/plain", b"");
-        }
-        let mut name = "video.mp4".to_string();
-        for pair in query.split('&') {
-            if let Some((k, v)) = pair.split_once('=') {
-                if k == "name" && !v.is_empty() {
-                    name = sanitize_filename(&decode_uri_component(v));
+        let mut parts = req_line.trim_end_matches(['\r', '\n']).split_whitespace();
+        let method = parts.next().unwrap_or("");
+        let raw_target = parts.next().unwrap_or("");
+        let http_version = parts.next().unwrap_or("HTTP/1.1");
+
+        let mut total_header_bytes = req_line.len();
+        let mut range_hdr: Option<String> = None;
+        let mut host = None;
+        let mut content_length: Option<u64> = None;
+        let mut content_type: Option<String> = None;
+        let mut conn_hdr_val: Option<String> = None;
+        loop {
+            let mut line = String::new();
+            let n = reader.read_line(&mut line)?;
+            if n == 0 || line == "\r\n" || line == "\n" {
+                break;
+            }
+            total_header_bytes += n;
+            if total_header_bytes > MAX_HEADER_BYTES {
+                return write_simple(&mut stream, 431, "Headers Too Large", "text/plain", b"");
+            }
+            if let Some((k, v)) = line.split_once(':') {
+                let key = k.trim();
+                let val = v.trim();
+                if key.eq_ignore_ascii_case("host") {
+                    host = Some(val.to_owned());
+                } else if key.eq_ignore_ascii_case("range") {
+                    range_hdr = Some(val.to_string());
+                } else if key.eq_ignore_ascii_case("content-length") {
+                    content_length = val.parse::<u64>().ok();
+                } else if key.eq_ignore_ascii_case("content-type") {
+                    content_type = Some(val.to_string());
+                } else if key.eq_ignore_ascii_case("connection") {
+                    conn_hdr_val = Some(val.to_ascii_lowercase());
                 }
             }
         }
-        let ext = Path::new(&name)
-            .extension()
-            .map(|s| s.to_string_lossy().to_ascii_lowercase())
-            .unwrap_or_default();
-        let mime = content_type
-            .as_deref()
-            .and_then(|ct| ct.split(';').next())
-            .map(str::trim)
-            .filter(|s| s.starts_with("video/") || s.starts_with("audio/") || s.starts_with("image/"))
-            .map(ToString::to_string)
-            .unwrap_or_else(|| commands::local_stream_mime(&ext).to_string());
 
-        let dir = stage_dir();
-        if fs::create_dir_all(&dir).is_err() {
-            return write_simple(&mut stream, 500, "Internal Server Error", "text/plain", b"");
+        let client_close = conn_hdr_val
+            .as_deref()
+            .is_some_and(|v| v.split(',').any(|tok| tok.trim() == "close"));
+        let client_keep_alive = conn_hdr_val
+            .as_deref()
+            .is_some_and(|v| v.split(',').any(|tok| tok.trim() == "keep-alive"));
+        let keep_alive = (method == "GET" || method == "HEAD")
+            && handled_reqs + 1 < MAX_KEEPALIVE_REQUESTS
+            && ((http_version.eq_ignore_ascii_case("HTTP/1.1") && !client_close)
+                || (http_version.eq_ignore_ascii_case("HTTP/1.0") && client_keep_alive));
+        handled_reqs += 1;
+
+        if method == "OPTIONS" {
+            let head = format!(
+                "HTTP/1.1 204 No Content\r\nContent-Length: 0\r\nConnection: close\r\n{}\r\n",
+                cors_headers()
+            );
+            stream.write_all(head.as_bytes())?;
+            return stream.flush();
         }
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            let _ = fs::set_permissions(&dir, fs::Permissions::from_mode(0o700));
-        }
-        let tmp_path = dir.join(format!("{}-{}", NEXT_ID.fetch_add(1, Ordering::Relaxed), name));
-        let mut out = match File::create(&tmp_path) {
-            Ok(f) => f,
-            Err(_) => {
+
+        let (path_only, query) = raw_target.split_once('?').unwrap_or((raw_target, ""));
+
+        if method == "POST" {
+            let Some(tok) = path_only.strip_prefix("/stage/") else {
+                return write_simple(&mut stream, 404, "Not Found", "text/plain", b"");
+            };
+            if !constant_time_eq(tok, &server.token) {
+                return write_simple(&mut stream, 403, "Forbidden", "text/plain", b"");
+            }
+            let Some(len) = content_length else {
+                return write_simple(&mut stream, 411, "Length Required", "text/plain", b"");
+            };
+            if len == 0 || len > MAX_STAGE_BYTES {
+                return write_simple(&mut stream, 413, "Payload Too Large", "text/plain", b"");
+            }
+            let mut name = "video.mp4".to_string();
+            for pair in query.split('&') {
+                if let Some((k, v)) = pair.split_once('=') {
+                    if k == "name" && !v.is_empty() {
+                        name = sanitize_filename(&decode_uri_component(v));
+                    }
+                }
+            }
+            let ext = Path::new(&name)
+                .extension()
+                .map(|s| s.to_string_lossy().to_ascii_lowercase())
+                .unwrap_or_default();
+            let mime = content_type
+                .as_deref()
+                .and_then(|ct| ct.split(';').next())
+                .map(str::trim)
+                .filter(|s| s.starts_with("video/") || s.starts_with("audio/") || s.starts_with("image/"))
+                .map(ToString::to_string)
+                .unwrap_or_else(|| commands::local_stream_mime(&ext).to_string());
+
+            let dir = stage_dir();
+            if fs::create_dir_all(&dir).is_err() {
                 return write_simple(&mut stream, 500, "Internal Server Error", "text/plain", b"");
             }
-        };
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            let _ = fs::set_permissions(&tmp_path, fs::Permissions::from_mode(0o600));
-        }
-        let mut remaining = len;
-        let mut buf = vec![0u8; STREAM_CHUNK_BYTES];
-        while remaining > 0 {
-            let want = (remaining as usize).min(buf.len());
-            let n = match reader.read(&mut buf[..want]) {
-                Ok(0) => {
-                    drop(out);
-                    let _ = fs::remove_file(&tmp_path);
-                    return write_simple(&mut stream, 400, "Bad Request", "text/plain", b"truncated");
-                }
-                Ok(n) => n,
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let _ = fs::set_permissions(&dir, fs::Permissions::from_mode(0o700));
+            }
+            let tmp_path = dir.join(format!("{}-{}", NEXT_ID.fetch_add(1, Ordering::Relaxed), name));
+            let mut out = match File::create(&tmp_path) {
+                Ok(f) => f,
                 Err(_) => {
-                    drop(out);
-                    let _ = fs::remove_file(&tmp_path);
-                    return Ok(());
+                    return write_simple(&mut stream, 500, "Internal Server Error", "text/plain", b"");
                 }
             };
-            if out.write_all(&buf[..n]).is_err() {
-                drop(out);
-                let _ = fs::remove_file(&tmp_path);
-                return write_simple(&mut stream, 500, "Internal Server Error", "text/plain", b"");
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let _ = fs::set_permissions(&tmp_path, fs::Permissions::from_mode(0o600));
             }
-            remaining -= n as u64;
-        }
-        let _ = out.flush();
-        drop(out);
-
-        let url = match insert_entry(
-            server,
-            MediaEntry {
-                path: tmp_path.clone(),
-                mime,
-                is_temp: true,
-            },
-            &name,
-        ) {
-            Ok(u) => u,
-            Err(_) => {
-                let _ = fs::remove_file(&tmp_path);
-                return write_simple(&mut stream, 500, "Internal Server Error", "text/plain", b"");
+            let mut remaining = len;
+            let mut buf = vec![0u8; STREAM_CHUNK_BYTES];
+            while remaining > 0 {
+                let want = (remaining as usize).min(buf.len());
+                let n = match reader.read(&mut buf[..want]) {
+                    Ok(0) => {
+                        drop(out);
+                        let _ = fs::remove_file(&tmp_path);
+                        return write_simple(&mut stream, 400, "Bad Request", "text/plain", b"truncated");
+                    }
+                    Ok(n) => n,
+                    Err(_) => {
+                        drop(out);
+                        let _ = fs::remove_file(&tmp_path);
+                        return Ok(());
+                    }
+                };
+                if out.write_all(&buf[..n]).is_err() {
+                    drop(out);
+                    let _ = fs::remove_file(&tmp_path);
+                    return write_simple(&mut stream, 500, "Internal Server Error", "text/plain", b"");
+                }
+                remaining -= n as u64;
             }
-        };
-        let payload = json!({ "url": url, "size": len }).to_string();
-        return write_simple(&mut stream, 200, "OK", "application/json", payload.as_bytes());
-    }
+            let _ = out.flush();
+            drop(out);
 
-    if method != "GET" && method != "HEAD" {
-        return write_simple(&mut stream, 405, "Method Not Allowed", "text/plain", b"");
-    }
-
-    if let Some(key) = path_only.strip_prefix("/preview/") {
-        if host.as_deref() != Some(format!("127.0.0.1:{}", server.port).as_str()) {
-            return write_simple(&mut stream, 403, "Forbidden", "text/plain", b"");
+            let url = match insert_entry(
+                server,
+                MediaEntry {
+                    path: tmp_path.clone(),
+                    mime,
+                    is_temp: true,
+                },
+                &name,
+            ) {
+                Ok(u) => u,
+                Err(_) => {
+                    let _ = fs::remove_file(&tmp_path);
+                    return write_simple(&mut stream, 500, "Internal Server Error", "text/plain", b"");
+                }
+            };
+            let payload = json!({ "url": url, "size": len }).to_string();
+            return write_simple(&mut stream, 200, "OK", "application/json", payload.as_bytes());
         }
-        let path = server.documents.lock().ok().and_then(|docs| {
-            docs.iter().find(|(id, _)| constant_time_eq(id, key)).map(|(_, p)| p.clone())
-        });
-        let Some(path) = path else {
-            return write_simple(&mut stream, 404, "Not Found", "text/plain", b"");
-        };
-        // Reject replacement symlinks and re-apply the existing private file policy.
-        let Ok(resolved) = commands::resolve_safe_local_file(None, &path.to_string_lossy()) else {
-            return write_simple(&mut stream, 404, "Not Found", "text/plain", b"");
-        };
-        if resolved.canon != path {
-            return write_simple(&mut stream, 403, "Forbidden", "text/plain", b"");
-        }
-        return serve_file(stream, &path, commands::local_stream_mime(&resolved.ext),
-            method == "HEAD", range_hdr.as_deref(),
-            "Cache-Control: no-store\r\nReferrer-Policy: no-referrer\r\n\
-             Content-Security-Policy: sandbox allow-scripts; worker-src 'none'\r\n\
-             X-Content-Type-Options: nosniff\r\n");
-    }
 
-    let Some(rest) = path_only.strip_prefix("/m/") else {
-        return write_simple(&mut stream, 404, "Not Found", "text/plain", b"");
-    };
-    let mut segs = rest.splitn(3, '/');
-    let tok = segs.next().unwrap_or("");
-    let id = segs.next().unwrap_or("");
-    if !constant_time_eq(tok, &server.token) {
-        return write_simple(&mut stream, 403, "Forbidden", "text/plain", b"");
-    }
-    let entry = {
-        let Ok(reg) = server.registry.lock() else {
-            return write_simple(&mut stream, 500, "Internal Server Error", "text/plain", b"");
+        if method != "GET" && method != "HEAD" {
+            return write_simple(&mut stream, 405, "Method Not Allowed", "text/plain", b"");
+        }
+
+        let keep_conn = if let Some(key) = path_only.strip_prefix("/preview/") {
+            if host.as_deref() != Some(format!("127.0.0.1:{}", server.port).as_str()) {
+                return write_simple(&mut stream, 403, "Forbidden", "text/plain", b"");
+            }
+            let path = server.documents.lock().ok().and_then(|docs| {
+                docs.iter().find(|(id, _)| constant_time_eq(id, key)).map(|(_, p)| p.clone())
+            });
+            let Some(path) = path else {
+                write_simple_conn(&mut stream, 404, "Not Found", "text/plain", b"", keep_alive)?;
+                if keep_alive { continue; } else { return Ok(()); }
+            };
+            // Reject replacement symlinks and re-apply the existing private file policy.
+            let Ok(resolved) = commands::resolve_safe_local_file(None, &path.to_string_lossy()) else {
+                write_simple_conn(&mut stream, 404, "Not Found", "text/plain", b"", keep_alive)?;
+                if keep_alive { continue; } else { return Ok(()); }
+            };
+            if resolved.canon != path {
+                return write_simple(&mut stream, 403, "Forbidden", "text/plain", b"");
+            }
+            serve_file(
+                &mut stream,
+                &path,
+                commands::local_stream_mime(&resolved.ext),
+                method == "HEAD",
+                range_hdr.as_deref(),
+                "Cache-Control: no-store\r\nReferrer-Policy: no-referrer\r\n\
+                 Content-Security-Policy: sandbox allow-scripts; worker-src 'none'\r\n\
+                 X-Content-Type-Options: nosniff\r\n",
+                keep_alive,
+            )?
+        } else {
+            let Some(rest) = path_only.strip_prefix("/m/") else {
+                write_simple_conn(&mut stream, 404, "Not Found", "text/plain", b"", keep_alive)?;
+                if keep_alive { continue; } else { return Ok(()); }
+            };
+            let mut segs = rest.splitn(3, '/');
+            let tok = segs.next().unwrap_or("");
+            let id = segs.next().unwrap_or("");
+            if !constant_time_eq(tok, &server.token) {
+                return write_simple(&mut stream, 403, "Forbidden", "text/plain", b"");
+            }
+            let entry = {
+                let Ok(reg) = server.registry.lock() else {
+                    return write_simple(&mut stream, 500, "Internal Server Error", "text/plain", b"");
+                };
+                reg.entries.get(id).cloned()
+            };
+            let Some(entry) = entry else {
+                write_simple_conn(&mut stream, 404, "Not Found", "text/plain", b"", keep_alive)?;
+                if keep_alive { continue; } else { return Ok(()); }
+            };
+            let headers = format!("Cache-Control: private, max-age=300\r\n{}", cors_headers());
+            serve_file(
+                &mut stream,
+                &entry.path,
+                &entry.mime,
+                method == "HEAD",
+                range_hdr.as_deref(),
+                &headers,
+                keep_alive,
+            )?
         };
-        reg.entries.get(id).cloned()
-    };
-    let Some(entry) = entry else {
-        return write_simple(&mut stream, 404, "Not Found", "text/plain", b"");
-    };
-    let headers = format!("Cache-Control: private, max-age=300\r\n{}", cors_headers());
-    serve_file(stream, &entry.path, &entry.mime, method == "HEAD", range_hdr.as_deref(), &headers)
+
+        if !keep_conn {
+            return Ok(());
+        }
+    }
 }
 
-fn serve_file(mut stream: TcpStream, path: &Path, mime: &str, is_head: bool,
-              range_hdr: Option<&str>, headers: &str) -> std::io::Result<()> {
+fn serve_file(
+    stream: &mut TcpStream,
+    path: &Path,
+    mime: &str,
+    is_head: bool,
+    range_hdr: Option<&str>,
+    headers: &str,
+    keep_alive: bool,
+) -> std::io::Result<bool> {
     let mut file = match File::open(path) {
         Ok(f) => f,
-        Err(_) => return write_simple(&mut stream, 404, "Not Found", "text/plain", b""),
+        Err(_) => {
+            write_simple_conn(stream, 404, "Not Found", "text/plain", b"", keep_alive)?;
+            return Ok(keep_alive);
+        }
     };
     let Ok(meta) = file.metadata() else {
-        return write_simple(&mut stream, 404, "Not Found", "text/plain", b"");
+        write_simple_conn(stream, 404, "Not Found", "text/plain", b"", keep_alive)?;
+        return Ok(keep_alive);
     };
     let total = meta.len();
+    let conn_hdr = if keep_alive {
+        "Connection: keep-alive\r\nKeep-Alive: timeout=5, max=128\r\n"
+    } else {
+        "Connection: close\r\n"
+    };
 
     if let Some(rh) = range_hdr {
         if let Some(range_res) = crate::parse_byte_range(rh, total) {
@@ -562,30 +655,34 @@ fn serve_file(mut stream: TcpStream, path: &Path, mime: &str, is_head: bool,
                          Accept-Ranges: bytes\r\n\
                          Content-Range: bytes {start}-{end}/{total}\r\n\
                          Content-Length: {want}\r\n\
-                         Connection: close\r\n\
+                         {}\
                          {}\r\n",
                         mime,
+                        conn_hdr,
                         headers
                     );
                     stream.write_all(head.as_bytes())?;
                     if is_head {
-                        return stream.flush();
+                        stream.flush()?;
+                        return Ok(keep_alive);
                     }
                     file.seek(SeekFrom::Start(start))?;
-                    stream_range(&mut file, &mut stream, want)?;
-                    return Ok(());
+                    let finished = stream_range(&mut file, stream, want)?;
+                    return Ok(keep_alive && finished);
                 }
                 Err(()) => {
                     let head = format!(
                         "HTTP/1.1 416 Range Not Satisfiable\r\n\
                          Content-Range: bytes */{total}\r\n\
                          Content-Length: 0\r\n\
-                         Connection: close\r\n\
+                         {}\
                          {}\r\n",
+                        conn_hdr,
                         headers
                     );
                     stream.write_all(head.as_bytes())?;
-                    return stream.flush();
+                    stream.flush()?;
+                    return Ok(keep_alive);
                 }
             }
         }
@@ -596,25 +693,30 @@ fn serve_file(mut stream: TcpStream, path: &Path, mime: &str, is_head: bool,
          Content-Type: {}\r\n\
          Accept-Ranges: bytes\r\n\
          Content-Length: {total}\r\n\
-         Connection: close\r\n\
+         {}\
          {}\r\n",
         mime,
+        conn_hdr,
         headers
     );
     stream.write_all(head.as_bytes())?;
+    let mut finished = true;
     if !is_head && total > 0 {
-        stream_range(&mut file, &mut stream, total)?;
+        finished = stream_range(&mut file, stream, total)?;
     }
-    Ok(())
+    if is_head || total == 0 {
+        let _ = stream.flush();
+    }
+    Ok(keep_alive && finished)
 }
 
-fn stream_range(file: &mut File, stream: &mut TcpStream, mut remaining: u64) -> std::io::Result<()> {
+fn stream_range(file: &mut File, stream: &mut TcpStream, mut remaining: u64) -> std::io::Result<bool> {
     let mut buf = vec![0u8; STREAM_CHUNK_BYTES];
     while remaining > 0 {
         let want = (remaining as usize).min(buf.len());
         let n = file.read(&mut buf[..want])?;
         if n == 0 {
-            break;
+            return Ok(false);
         }
         if let Err(err) = stream.write_all(&buf[..n]) {
             // AVPlayer routinely closes prefetch range sockets when seeking; treat as benign EOF.
@@ -624,14 +726,14 @@ fn stream_range(file: &mut File, stream: &mut TcpStream, mut remaining: u64) -> 
                     | std::io::ErrorKind::ConnectionReset
                     | std::io::ErrorKind::ConnectionAborted
             ) {
-                return Ok(());
+                return Ok(false);
             }
             return Err(err);
         }
         remaining -= n as u64;
     }
     let _ = stream.flush();
-    Ok(())
+    Ok(true)
 }
 
 #[cfg(test)]

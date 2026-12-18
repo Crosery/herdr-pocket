@@ -127,7 +127,17 @@ import {
 } from "../lib/displayRefreshRate";
 import { useClientConfig } from "../lib/config";
 import { openAgentFileTarget } from "../lib/openFileTarget";
-import { withPriorityFolderRead } from "../lib/mediaReadQueue";
+import {
+  DESKTOP_THUMB_DEFAULT_MAX_PX,
+  DESKTOP_THUMB_RPC_TIMEOUT_MS,
+  getCachedChatThumbnailUrl,
+  loadCachedChatThumbnail,
+  withPriorityFolderRead,
+} from "../lib/mediaReadQueue";
+import {
+  fetchFileChunksConcurrent,
+  resolveMediaBlobUrlFromBytes,
+} from "../lib/chunkedMediaFetch";
 import { buildPortalP2pUrl, fetchPortalFileP2p } from "../lib/portalClient";
 import { getDirectEndpoint, getDirectLink, rpcCall, RelayError } from "../lib/relay";
 import {
@@ -2210,7 +2220,12 @@ export function FileTree({
 
 // File viewer -------------------------------------------------------------------
 
-const mdRelativeAssetCache = new Map<string, Promise<string | null>>();
+/** Max character length (2 MiB) for synchronous JSON pretty-formatting in FileViewer. */
+const JSON_PRETTY_MAX_CHARS = 2 * 1024 * 1024;
+/** Max character length (4 MiB) for automatic synchronous CSV/JSON/JSONL table parsing in FileViewer. */
+const TEXT_TABLE_AUTO_PARSE_MAX_CHARS = 4 * 1024 * 1024;
+/** Max longest-edge pixel budget for Markdown embedded image assets & progressive remote previews. */
+const MARKDOWN_AND_PROGRESSIVE_THUMB_MAX_PX = 1024;
 
 function fetchCachedMarkdownAsset(
   deviceId: string,
@@ -2218,27 +2233,40 @@ function fetchCachedMarkdownAsset(
   relPath: string,
   cwd?: string,
 ): Promise<string | null> {
-  const cacheKey = `${deviceId}\u0000${cwd ?? ""}\u0000${relPath}`;
-  const existing = mdRelativeAssetCache.get(cacheKey);
-  if (existing) return existing;
-  const req = rpcCall(deviceId, "files.read", {
-    agent: agentKey,
+  // Route through the concurrency-capped, single-flight bounded LRU blob-URL thumbnail queue so
+  // Markdown docs with many remote images never flood Relay or permanently cache transient misses.
+  const req = loadCachedChatThumbnail({
+    deviceId,
     path: relPath,
-    ...(cwd ? { cwd } : {}),
-  })
-    .then((res) => {
-      if (res?.base64 && res.mime?.startsWith("image/") && !res.mime.toLowerCase().includes("svg")) {
-        return `data:${res.mime};base64,${res.base64}`;
-      }
-      return null;
-    })
-    .catch(() => null);
-  if (mdRelativeAssetCache.size >= 64) {
-    const oldest = mdRelativeAssetCache.keys().next().value;
-    if (oldest !== undefined) mdRelativeAssetCache.delete(oldest);
+    maxPx: MARKDOWN_AND_PROGRESSIVE_THUMB_MAX_PX,
+    fetcher: () =>
+      rpcCall(
+        deviceId,
+        "files.read",
+        {
+          agent: agentKey,
+          path: relPath,
+          thumbnail: true,
+          thumbMaxPx: MARKDOWN_AND_PROGRESSIVE_THUMB_MAX_PX,
+          ...(cwd ? { cwd } : {}),
+        },
+        DESKTOP_THUMB_RPC_TIMEOUT_MS,
+      ),
+  });
+  return req.promise.catch(() => null);
+}
+
+function parseJsonPreviewSafely(text: string): { pretty: string | null; parsed: unknown; ok: boolean } {
+  if (!text || text.length > JSON_PRETTY_MAX_CHARS) {
+    return { pretty: null, parsed: undefined, ok: false };
   }
-  mdRelativeAssetCache.set(cacheKey, req);
-  return req;
+  try {
+    const parsed: unknown = JSON.parse(text);
+    const formatted = JSON.stringify(parsed, null, 2);
+    return { pretty: formatted !== text ? formatted : null, parsed, ok: true };
+  } catch {
+    return { pretty: null, parsed: undefined, ok: false };
+  }
 }
 
 type ReadResult = RpcResult<"files.read">;
@@ -2372,7 +2400,10 @@ export function FileViewer({
   const [retryRev, setRetryRev] = useState(0);
   const [streamError, setStreamError] = useState(false);
   const [fetchedBytes, setFetchedBytes] = useState<Uint8Array | null>(null);
+  const fetchedBytesRef = useRef<Uint8Array | null>(null);
+  fetchedBytesRef.current = fetchedBytes;
   const [fetchedSize, setFetchedSize] = useState<number | null>(null);
+  const [progressiveImageSrc, setProgressiveImageSrc] = useState<string | null>(null);
   const [htmlResult, setHtmlResult] = useState<(HtmlPreview & { capHtmlResolvedFor: string }) | null>(null);
   const [forceInlineHtmlKey, setForceInlineHtmlKey] = useState<string | null>(null);
   const [editRequestedFor, setEditRequestedFor] = useState<string | null>(null);
@@ -2650,26 +2681,25 @@ export function FileViewer({
   const effectiveHtmlByteSize =
     fileSize ?? (resolvedHtmlSrcDoc ? utf8ByteLength(resolvedHtmlSrcDoc) : null);
 
-  const prettyJson = useMemo(() => {
-    if (!isJson || !text) return null;
-    try {
-      const formatted = JSON.stringify(JSON.parse(text), null, 2);
-      return formatted !== text ? formatted : null;
-    } catch {
-      return null;
-    }
+  const jsonPreview = useMemo(() => {
+    if (!isJson || !text) return { pretty: null as string | null, parsed: undefined as unknown, ok: false };
+    return parseJsonPreviewSafely(text);
   }, [isJson, text]);
+  const prettyJson = jsonPreview.pretty;
 
   const textTableData = useMemo<TablePreviewData | null>(() => {
-    if (!text) return null;
+    if (!text || text.length > TEXT_TABLE_AUTO_PARSE_MAX_CHARS) return null;
     if (isCsv) {
       const delimiter = isTsv ? "\t" : isPsv ? "|" : undefined;
       return parseDelimitedTable(text, delimiter, 100_000);
     }
     if (isJsonLines) return parseJsonTable(text, true, 50_000);
-    if (isJson) return parseJsonTable(text, false, 50_000);
+    if (isJson) {
+      if (!jsonPreview.ok) return null;
+      return parseJsonTable(text, false, 50_000);
+    }
     return null;
-  }, [isCsv, isJson, isJsonLines, isPsv, isTsv, text]);
+  }, [isCsv, isJson, isJsonLines, isPsv, isTsv, jsonPreview.ok, text]);
 
   const rtfDocData = useMemo<DocPreviewData | null>(() => {
     if (!isRtfExt || !text) return null;
@@ -2806,31 +2836,73 @@ export function FileViewer({
     };
   }, [parsedSlides]);
 
-  const blobUrl = useMemo(() => {
-    if (rawBinaryBytes && isPdfExt) {
-      const copy = rawBinaryBytes.buffer.slice(
-        rawBinaryBytes.byteOffset,
-        rawBinaryBytes.byteOffset + rawBinaryBytes.byteLength,
-      ) as ArrayBuffer;
-      return URL.createObjectURL(new Blob([copy], { type: "application/pdf" }));
+  // Progressive instant remote image preview: show cached chat thumb or fast 1024px thumb immediately
+  // while full-resolution bytes download concurrently over P2P or chunked Relay RPC.
+  useEffect(() => {
+    if (isLocalOwner || !isImageExt || !agentDeviceId || !agentKey) {
+      setProgressiveImageSrc(null);
+      return;
     }
-    if ((localStreamUrl && isDirectStreamMedia) || !data?.base64 || !data.mime) return null;
-    if (
-      data.mime.startsWith("image/") ||
-      data.mime === "application/pdf" ||
-      data.mime.startsWith("audio/") ||
-      data.mime.startsWith("video/")
-    ) {
-      try {
-        const bytes = decodeBase64Fast(data.base64);
-        const copy = bytes.buffer.slice(bytes.byteOffset, bytes.byteOffset + bytes.byteLength) as ArrayBuffer;
-        return URL.createObjectURL(new Blob([copy], { type: data.mime }));
-      } catch {
-        return null;
-      }
+    const targetPath = tab.absPath || tab.path;
+    const cachedHi =
+      getCachedChatThumbnailUrl(agentDeviceId, targetPath, MARKDOWN_AND_PROGRESSIVE_THUMB_MAX_PX) ||
+      getCachedChatThumbnailUrl(agentDeviceId, tab.path, MARKDOWN_AND_PROGRESSIVE_THUMB_MAX_PX);
+    const cachedChat =
+      getCachedChatThumbnailUrl(agentDeviceId, targetPath, DESKTOP_THUMB_DEFAULT_MAX_PX) ||
+      getCachedChatThumbnailUrl(agentDeviceId, tab.path, DESKTOP_THUMB_DEFAULT_MAX_PX);
+    if (cachedHi) {
+      setProgressiveImageSrc(cachedHi);
+      return;
     }
-    return null;
-  }, [data?.base64, data?.mime, isDirectStreamMedia, isPdfExt, localStreamUrl, rawBinaryBytes]);
+    if (cachedChat) {
+      setProgressiveImageSrc(cachedChat);
+    } else {
+      setProgressiveImageSrc(null);
+    }
+    let alive = true;
+    const req = loadCachedChatThumbnail({
+      deviceId: agentDeviceId,
+      path: tab.path,
+      maxPx: MARKDOWN_AND_PROGRESSIVE_THUMB_MAX_PX,
+      fetcher: () =>
+        rpcCall(
+          agentDeviceId,
+          "files.read",
+          {
+            agent: agentKey,
+            path: tab.path,
+            thumbnail: true,
+            thumbMaxPx: MARKDOWN_AND_PROGRESSIVE_THUMB_MAX_PX,
+          },
+          DESKTOP_THUMB_RPC_TIMEOUT_MS,
+        ),
+    });
+    void req.promise
+      .then((url) => {
+        if (alive && url) setProgressiveImageSrc(url);
+      })
+      .catch(() => {});
+    return () => {
+      alive = false;
+      req.cancel();
+    };
+  }, [agentDeviceId, agentKey, isImageExt, isLocalOwner, tab.absPath, tab.path]);
+
+  const blobUrl = useMemo(
+    () =>
+      resolveMediaBlobUrlFromBytes({
+        rawBinaryBytes,
+        path: tab.path,
+        mime: data?.mime,
+        isPdfExt,
+        isImageExt,
+        isAudioExt,
+        isVideoExt,
+        skipDirectStream: Boolean(localStreamUrl && isDirectStreamMedia),
+        fallbackBase64: data?.base64,
+      }),
+    [data?.base64, data?.mime, isAudioExt, isDirectStreamMedia, isImageExt, isPdfExt, isVideoExt, localStreamUrl, rawBinaryBytes, tab.path],
+  );
 
   useEffect(() => {
     if (!blobUrl) return;
@@ -2979,37 +3051,27 @@ export function FileViewer({
         (res.size ?? 0) > 0 &&
         res.size <= FILE_FULL_LOAD_MAX_BYTES
       ) {
-        // Stream large remote PDF/Office files via chunked RPC when P2P HTTP is unavailable.
-        const chunks: Uint8Array[] = [];
-        let chunkOff = 0;
-        let totalGot = 0;
-        let eof = false;
-        while (!eof && chunkOff < res.size) {
-          if (signal?.aborted) return null;
-          const c = await rpcCall(curAgent.deviceId, "files.readChunk", {
-            agent: curAgent.key,
-            path: tab.path,
-            offset: chunkOff,
-            length: 1024 * 1024,
-          });
-          if (signal?.aborted) return null;
-          if (!c.bytes) break;
-          const part = decodeBase64Fast(c.base64);
-          chunks.push(part);
-          totalGot += part.byteLength;
-          chunkOff = c.offset + c.bytes;
-          eof = c.eof;
-        }
+        // Download large remote PDF/Office/image/video/audio files concurrently with adaptive
+        // chunk-size downgrade, exponential retry backoff, and zero-hole integrity verification.
+        const chunked = await fetchFileChunksConcurrent({
+          totalSize: res.size,
+          maxTotalBytes: FILE_FULL_LOAD_MAX_BYTES,
+          signal,
+          onProgress: (loadedBytes, totalBytes) => {
+            if (!signal?.aborted) setLoadProgress({ loadedBytes, totalBytes });
+          },
+          readChunk: (offset, length) =>
+            rpcCall(curAgent.deviceId, "files.readChunk", {
+              agent: curAgent.key,
+              path: tab.path,
+              offset,
+              length,
+            }),
+        });
         if (signal?.aborted) return null;
-        if (chunks.length > 0) {
-          const merged = new Uint8Array(totalGot);
-          let pos = 0;
-          for (const ch of chunks) {
-            merged.set(ch, pos);
-            pos += ch.byteLength;
-          }
-          setFetchedSize(res.size);
-          setFetchedBytes(merged);
+        if (chunked.bytes.byteLength > 0) {
+          setFetchedSize(chunked.size);
+          setFetchedBytes(chunked.bytes);
         }
       }
       if (signal?.aborted) return null;
@@ -3074,7 +3136,7 @@ export function FileViewer({
     if (remoteP2pKey && (isDirectStreamMedia || isDirectFetchBinary) && p2pResolvedFor !== remoteP2pKey) {
       return;
     }
-    if (isDirectFetchBinary && fetchedBytes) return;
+    if (isDirectFetchBinary && fetchedBytesRef.current) return;
 
     const ctrl = new AbortController();
     if (activeDirectUrl && isDirectFetchBinary && !activeDirectUrl.startsWith("blob:")) {
@@ -3117,7 +3179,7 @@ export function FileViewer({
     return () => {
       ctrl.abort();
     };
-  }, [agentDeviceId, agentKey, deferSource, fetchedBytes, inferredAgentDeviceId, isDirectFetchBinary, isDirectStreamMedia, isLocalOwner, localStreamUrl, p2pResolvedFor, p2pStreamUrl, read, remoteP2pKey, retryRev, tab.absPath, tab.path]);
+  }, [agentDeviceId, agentKey, deferSource, inferredAgentDeviceId, isDirectFetchBinary, isDirectStreamMedia, isLocalOwner, localStreamUrl, p2pResolvedFor, p2pStreamUrl, read, remoteP2pKey, retryRev, tab.absPath, tab.path]);
 
   const editability = useMemo(
     () =>
@@ -3704,8 +3766,9 @@ export function FileViewer({
 
   const remoteDirectMedia = !isLocalOwner && isDirectStreamMedia ? p2pStreamUrl : null;
   const preferredLocalMedia = (isVideoExt || isAudioExt) ? (localHttpMediaUrl || localStreamUrl) : localStreamUrl;
-  const effectiveMediaSrc =
+  const fullMediaSrc =
     (preferredLocalMedia || remoteDirectMedia) && isDirectStreamMedia ? (preferredLocalMedia || remoteDirectMedia) : blobUrl;
+  const effectiveMediaSrc = fullMediaSrc ?? (isImageExt ? progressiveImageSrc : null);
   const isFullFrameBody =
     !editing &&
     !error &&
@@ -4623,7 +4686,26 @@ export function FileViewer({
             {binaryActions}
           </div>
         ) : preview && isMd ? (
-          <div ref={mdContainerRef} className="viewer-md" style={{ position: "relative" }}>
+          <div
+            ref={mdContainerRef}
+            className="viewer-md"
+            tabIndex={-1}
+            style={{ position: "relative" }}
+            onKeyDown={(ev) => {
+              const targetEl = ev.target as HTMLElement | null;
+              if (targetEl && (targetEl.tagName === "INPUT" || targetEl.tagName === "TEXTAREA" || targetEl.isContentEditable)) {
+                return;
+              }
+              const mod = ev.metaKey || ev.ctrlKey;
+              if (mod && !ev.altKey && !ev.shiftKey && ev.key.toLowerCase() === "a" && shouldUseLogicalEditorSelectAll(text)) {
+                ev.preventDefault();
+                ev.stopPropagation();
+                void copyToClipboard(text).then((ok) =>
+                  toast(ok ? "大型文档已直接复制完整 Markdown 原文（避免页面选区卡顿）" : "复制失败", !ok),
+                );
+              }
+            }}
+          >
             <RichMarkdown
               text={text}
               variant="document"

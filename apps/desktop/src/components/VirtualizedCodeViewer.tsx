@@ -8,6 +8,7 @@ import {
   useMemo,
   useRef,
   useState,
+  type ClipboardEvent as ReactClipboardEvent,
   type KeyboardEvent as ReactKeyboardEvent,
   type MouseEvent as ReactMouseEvent,
   type ReactNode,
@@ -37,15 +38,18 @@ import {
   computeGutterWidthPx,
   computeMinimapMarkers,
   computeScrollTopForLine,
+  computeSoftWrapVirtualWindow,
   computeVirtualCodeWindow,
   DEFAULT_CODE_LINE_HEIGHT_PX,
   DEFAULT_VIRTUAL_OVERSCAN_LINES,
   extractLineRangeText,
   formatLineRangeRef,
+  MAX_SOFT_WRAP_WINDOW_LINES,
   normalizeLineSelection,
   parseGoToLineInput,
   readFileScrollTop,
   rememberFileScrollTop,
+  resolveCodeViewerCopyPlan,
   MAX_RENDERED_CODE_LINE_CHARS,
   searchCodeLines,
   shouldHighlightLineLength,
@@ -321,11 +325,13 @@ export const VirtualizedCodeViewer = memo(function VirtualizedCodeViewer({
   const [jumpPulseLine, setJumpPulseLine] = useState<number | null>(null);
 
   const [selection, setSelection] = useState<LineRangeSelection | null>(null);
+  const [logicalAllSelected, setLogicalAllSelected] = useState<boolean>(false);
   const selectionAnchorRef = useRef<number | null>(null);
 
   // Reset per-file transient state when switching files
   useEffect(() => {
     setSelection(null);
+    setLogicalAllSelected(false);
     selectionAnchorRef.current = null;
     setJumpPulseLine(null);
     setActiveMatchIdx(0);
@@ -601,6 +607,53 @@ export const VirtualizedCodeViewer = memo(function VirtualizedCodeViewer({
 
   const handleShellKeyDown = useCallback(
     (ev: ReactKeyboardEvent<HTMLDivElement>) => {
+      const targetEl = ev.target as HTMLElement | null;
+      const inOverlayInput =
+        targetEl !== null &&
+        (targetEl.tagName === "INPUT" || targetEl.tagName === "TEXTAREA" || targetEl.isContentEditable);
+      const mod = ev.metaKey || ev.ctrlKey;
+      const lower = ev.key.toLowerCase();
+
+      if (!inOverlayInput && mod && !ev.altKey && !ev.shiftKey && lower === "a" && totalLines > 0) {
+        ev.preventDefault();
+        ev.stopPropagation();
+        try {
+          window.getSelection()?.removeAllRanges();
+        } catch {
+          // ignore
+        }
+        setLogicalAllSelected(true);
+        setSelection({ startLine: 1, endLine: totalLines });
+        toast(`已逻辑全选全部 ${totalLines} 行（按 ${IS_MAC ? "⌘C" : "Ctrl+C"} 极速复制）`);
+        return;
+      }
+
+      if (!inOverlayInput && mod && !ev.altKey && !ev.shiftKey && lower === "c") {
+        const domSel = typeof window !== "undefined" ? window.getSelection() : null;
+        const hasNativeDomSelection = Boolean(domSel && !domSel.isCollapsed && domSel.rangeCount > 0);
+        const plan = resolveCodeViewerCopyPlan({
+          lines: normalizedLines,
+          allSelected: logicalAllSelected,
+          selection,
+          hasNativeDomSelection,
+        });
+        if (plan.kind === "logical-lines") {
+          ev.preventDefault();
+          ev.stopPropagation();
+          void copyToClipboard(plan.text).then((ok) =>
+            toast(
+              ok
+                ? logicalAllSelected
+                  ? `已复制全部 ${plan.lineCount} 行`
+                  : `已复制第 ${plan.startLine}–${plan.endLine} 行`
+                : "复制失败",
+              !ok,
+            ),
+          );
+          return;
+        }
+      }
+
       if (ev.key === "Escape") {
         if (findOpen) {
           ev.stopPropagation();
@@ -609,17 +662,49 @@ export const VirtualizedCodeViewer = memo(function VirtualizedCodeViewer({
           ev.stopPropagation();
           setGotoOpen(false);
           shellRef.current?.focus();
-        } else if (selection) {
+        } else if (selection || logicalAllSelected) {
           ev.stopPropagation();
+          setLogicalAllSelected(false);
           setSelection(null);
           selectionAnchorRef.current = null;
         }
       }
     },
-    [closeFindBar, findOpen, gotoOpen, selection],
+    [closeFindBar, findOpen, gotoOpen, logicalAllSelected, normalizedLines, selection, toast, totalLines],
   );
 
-  // Coalesced rAF scroll handler -> zero wasted React renders per subpixel (and zero setScrollTop in softWrap)
+  const handleShellCopy = useCallback(
+    (ev: ReactClipboardEvent<HTMLDivElement>) => {
+      const targetEl = ev.target as HTMLElement | null;
+      if (targetEl && (targetEl.tagName === "INPUT" || targetEl.tagName === "TEXTAREA" || targetEl.isContentEditable)) {
+        return;
+      }
+      const domSel = typeof window !== "undefined" ? window.getSelection() : null;
+      const hasNativeDomSelection = Boolean(domSel && !domSel.isCollapsed && domSel.rangeCount > 0);
+      const plan = resolveCodeViewerCopyPlan({
+        lines: normalizedLines,
+        allSelected: logicalAllSelected,
+        selection,
+        hasNativeDomSelection,
+      });
+      if (plan.kind !== "logical-lines") return;
+      ev.preventDefault();
+      ev.stopPropagation();
+      void copyToClipboard(plan.text).then((ok) =>
+        toast(
+          ok
+            ? logicalAllSelected
+              ? `已复制全部 ${plan.lineCount} 行`
+              : `已复制第 ${plan.startLine}–${plan.endLine} 行`
+            : "复制失败",
+          !ok,
+        ),
+      );
+    },
+    [logicalAllSelected, normalizedLines, selection, toast],
+  );
+
+  // Coalesced rAF scroll handler -> zero wasted React renders per subpixel
   const handleScroll = useCallback(() => {
     const el = scrollerRef.current;
     if (!el) return;
@@ -633,11 +718,14 @@ export const VirtualizedCodeViewer = memo(function VirtualizedCodeViewer({
       if (softWrapRef.current) {
         const pastTop = nextTop > viewportHeightRef.current * 0.75;
         setWrapScrolledPastTop((prev) => (prev === pastTop ? prev : pastTop));
+        if (totalLines > MAX_SOFT_WRAP_WINDOW_LINES) {
+          setScrollTop((prev) => (Math.abs(prev - nextTop) >= 1 ? nextTop : prev));
+        }
         return;
       }
       setScrollTop((prev) => (Math.abs(prev - nextTop) >= 1 ? nextTop : prev));
     });
-  }, [fileKey]);
+  }, [fileKey, totalLines]);
 
   const handleLineNumberClick = useCallback(
     (line1Based: number, ev: ReactMouseEvent<HTMLButtonElement>) => {
@@ -814,15 +902,29 @@ export const VirtualizedCodeViewer = memo(function VirtualizedCodeViewer({
     return arr;
   }, [vWin.endIdx, vWin.startIdx]);
 
-  // Chunked soft-wrap blocks for smooth scrolling even on multi-thousand-line wrapped files
+  // Bounded virtualized soft-wrap window so 50k+ line files never mount all rows simultaneously.
+  const softWrapWin = useMemo(
+    () =>
+      softWrap
+        ? computeSoftWrapVirtualWindow({
+            totalLines,
+            scrollTop,
+            viewportHeight,
+            estimatedLineHeight: lineHeight,
+            anchorLine: jumpPulseLine,
+          })
+        : null,
+    [jumpPulseLine, lineHeight, scrollTop, softWrap, totalLines, viewportHeight],
+  );
+
   const wrapChunks = useMemo(() => {
-    if (!softWrap) return [];
+    if (!softWrap || !softWrapWin) return [];
     const chunks: { start: number; end: number }[] = [];
-    for (let s = 0; s < totalLines; s += WRAP_CHUNK_SIZE) {
-      chunks.push({ start: s, end: Math.min(totalLines, s + WRAP_CHUNK_SIZE) });
+    for (let s = softWrapWin.startIdx; s < softWrapWin.endIdx; s += WRAP_CHUNK_SIZE) {
+      chunks.push({ start: s, end: Math.min(softWrapWin.endIdx, s + WRAP_CHUNK_SIZE) });
     }
     return chunks;
-  }, [softWrap, totalLines]);
+  }, [softWrap, softWrapWin]);
 
   const modLabel = IS_MAC || platform === "macos" || platform === "h5-macos" ? "⌘" : "Ctrl+";
   const canvasHeight = vWin.totalHeight + TOP_PAD_PX + BOTTOM_PAD_PX;
@@ -837,6 +939,10 @@ export const VirtualizedCodeViewer = memo(function VirtualizedCodeViewer({
       data-total-lines={totalLines}
       tabIndex={-1}
       onKeyDown={handleShellKeyDown}
+      onCopy={handleShellCopy}
+      onMouseDown={() => {
+        if (logicalAllSelected) setLogicalAllSelected(false);
+      }}
     >
       {/* Hidden 1-line height probe for exact --ts row alignment */}
       <div ref={probeRef} className="cv-line-probe" aria-hidden="true">
@@ -989,6 +1095,9 @@ export const VirtualizedCodeViewer = memo(function VirtualizedCodeViewer({
         >
           {softWrap ? (
             <div className="cv-wrap-list">
+              {softWrapWin && softWrapWin.topSpacerPx > 0 ? (
+                <div aria-hidden="true" style={{ height: softWrapWin.topSpacerPx }} />
+              ) : null}
               {wrapChunks.map((chunk) => (
                 <div
                   key={chunk.start}
@@ -1028,6 +1137,9 @@ export const VirtualizedCodeViewer = memo(function VirtualizedCodeViewer({
                   })}
                 </div>
               ))}
+              {softWrapWin && softWrapWin.bottomSpacerPx > 0 ? (
+                <div aria-hidden="true" style={{ height: softWrapWin.bottomSpacerPx }} />
+              ) : null}
             </div>
           ) : (
             <div className="cv-canvas" style={{ height: canvasHeight }}>

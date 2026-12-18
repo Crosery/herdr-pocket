@@ -507,3 +507,147 @@ export function readFileScrollTop(fileKey: string): number | null {
 export function clearFileScrollMemoryForTest(): void {
   fileScrollMemory.clear();
 }
+
+// ---------------------------------------------------------------------------
+// Soft-wrap virtualization window + O(1) logical copy planner
+// ---------------------------------------------------------------------------
+
+/** Overscan line count above & below the visible viewport in soft-wrap mode. */
+export const DEFAULT_SOFT_WRAP_OVERSCAN_LINES = 50;
+/** Hard cap on simultaneously mounted soft-wrap DOM rows so 100k-line files never freeze WebKit. */
+export const MAX_SOFT_WRAP_WINDOW_LINES = 240;
+
+export interface SoftWrapVirtualWindowInput {
+  totalLines: number;
+  scrollTop: number;
+  viewportHeight: number;
+  estimatedLineHeight?: number;
+  overscan?: number;
+  maxWindowLines?: number;
+  /** Optional 1-based anchor line (e.g. Go-to-Line or active search hit) guaranteed inside the window. */
+  anchorLine?: number | null;
+}
+
+export interface SoftWrapVirtualWindow {
+  startIdx: number;
+  endIdx: number;
+  topSpacerPx: number;
+  bottomSpacerPx: number;
+  estimatedTotalHeight: number;
+}
+
+/**
+ * Computes a strictly bounded O(1) rendered line slice for soft-wrap mode so even 100,000-line
+ * files never mount more than `maxWindowLines` (default 240) DOM rows at once.
+ */
+export function computeSoftWrapVirtualWindow(
+  input: SoftWrapVirtualWindowInput,
+): SoftWrapVirtualWindow {
+  const totalLines = safeNonNegativeInt(input.totalLines);
+  const estHeight = Math.max(
+    12,
+    safePositiveNumber(input.estimatedLineHeight, DEFAULT_CODE_LINE_HEIGHT_PX),
+  );
+  const viewportHeight = Math.max(estHeight, safePositiveNumber(input.viewportHeight, 480));
+  const overscan = Math.max(
+    8,
+    Math.min(120, Math.floor(safePositiveNumber(input.overscan, DEFAULT_SOFT_WRAP_OVERSCAN_LINES))),
+  );
+  const maxWindow = Math.max(
+    40,
+    Math.floor(safePositiveNumber(input.maxWindowLines, MAX_SOFT_WRAP_WINDOW_LINES)),
+  );
+
+  if (totalLines === 0) {
+    return {
+      startIdx: 0,
+      endIdx: 0,
+      topSpacerPx: 0,
+      bottomSpacerPx: 0,
+      estimatedTotalHeight: 0,
+    };
+  }
+
+  if (totalLines <= maxWindow) {
+    return {
+      startIdx: 0,
+      endIdx: totalLines,
+      topSpacerPx: 0,
+      bottomSpacerPx: 0,
+      estimatedTotalHeight: totalLines * estHeight,
+    };
+  }
+
+  const estimatedTotalHeight = totalLines * estHeight;
+  const rawScrollTop = Number.isFinite(input.scrollTop) ? input.scrollTop : 0;
+  const maxScrollTop = Math.max(0, estimatedTotalHeight - viewportHeight);
+  const clampedTop = Math.max(0, Math.min(maxScrollTop, rawScrollTop));
+
+  const visibleCount = Math.max(1, Math.ceil(viewportHeight / estHeight));
+  let firstVisible = Math.max(0, Math.min(totalLines - 1, Math.floor(clampedTop / estHeight)));
+  if (typeof input.anchorLine === "number" && Number.isFinite(input.anchorLine) && input.anchorLine >= 1) {
+    const anchorIdx = Math.max(0, Math.min(totalLines - 1, Math.floor(input.anchorLine) - 1));
+    if (anchorIdx < firstVisible - overscan || anchorIdx > firstVisible + visibleCount + overscan) {
+      firstVisible = Math.max(0, anchorIdx - Math.floor(visibleCount / 2));
+    }
+  }
+
+  let startIdx = Math.max(0, firstVisible - overscan);
+  let endIdx = Math.min(totalLines, firstVisible + visibleCount + overscan);
+  if (endIdx - startIdx > maxWindow) {
+    const center = Math.min(totalLines - 1, firstVisible + Math.floor(visibleCount / 2));
+    startIdx = Math.max(0, center - Math.floor(maxWindow / 2));
+    endIdx = Math.min(totalLines, startIdx + maxWindow);
+    if (endIdx - startIdx < maxWindow) {
+      startIdx = Math.max(0, endIdx - maxWindow);
+    }
+  }
+
+  return {
+    startIdx,
+    endIdx,
+    topSpacerPx: startIdx * estHeight,
+    bottomSpacerPx: Math.max(0, totalLines - endIdx) * estHeight,
+    estimatedTotalHeight,
+  };
+}
+
+export type CodeViewerCopyPlan =
+  | { kind: "native-dom" }
+  | { kind: "logical-lines"; startLine: number; endLine: number; lineCount: number; text: string };
+
+/**
+ * Decides whether a copy command inside read-only `VirtualizedCodeViewer` should bypass DOM
+ * selection serialization (`window.getSelection().toString()`) and copy directly from the raw
+ * `lines` array in O(N) string join (zero WebKit TextIterator layout stall).
+ */
+export function resolveCodeViewerCopyPlan(input: {
+  lines: readonly string[];
+  allSelected: boolean;
+  selection: LineRangeSelection | null;
+  hasNativeDomSelection: boolean;
+}): CodeViewerCopyPlan {
+  const { lines, allSelected, selection, hasNativeDomSelection } = input;
+  if (lines.length === 0) return { kind: "native-dom" };
+  if (allSelected) {
+    return {
+      kind: "logical-lines",
+      startLine: 1,
+      endLine: lines.length,
+      lineCount: lines.length,
+      text: lines.join("\n"),
+    };
+  }
+  if (!hasNativeDomSelection && selection) {
+    const startLine = Math.max(1, Math.min(lines.length, Math.floor(selection.startLine)));
+    const endLine = Math.max(startLine, Math.min(lines.length, Math.floor(selection.endLine)));
+    return {
+      kind: "logical-lines",
+      startLine,
+      endLine,
+      lineCount: endLine - startLine + 1,
+      text: extractLineRangeText(lines, startLine, endLine),
+    };
+  }
+  return { kind: "native-dom" };
+}

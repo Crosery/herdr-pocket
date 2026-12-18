@@ -538,13 +538,24 @@ export async function openExternalUrl(url: string): Promise<void> {
   window.open(url, "_blank", "noopener,noreferrer");
 }
 
+let cachedTauriInvokePromise: Promise<((cmd: string, args?: unknown) => Promise<unknown>) | null> | null = null;
+
+function getTauriCoreInvoke(): Promise<((cmd: string, args?: unknown) => Promise<unknown>) | null> {
+  if (!cachedTauriInvokePromise) {
+    cachedTauriInvokePromise = import("@tauri-apps/api/core")
+      .then((m) => m.invoke as (cmd: string, args?: unknown) => Promise<unknown>)
+      .catch(() => null);
+  }
+  return cachedTauriInvokePromise;
+}
+
 export async function copyToClipboard(text: string): Promise<boolean> {
   // Tauri accepts a raw Uint8Array body. Avoid serializing an entire file as a
   // JSON string, selecting it in a second textarea or building a rich HTML copy.
   if (isTauri() && detectPlatform() === "macos") {
     try {
-      const { invoke } = await import("@tauri-apps/api/core");
-      if (await invoke<boolean>("write_plain_clipboard", new TextEncoder().encode(text))) return true;
+      const invoke = await getTauriCoreInvoke();
+      if (invoke && (await invoke("write_plain_clipboard", new TextEncoder().encode(text)))) return true;
     } catch {
       // An older desktop shell may not expose this command yet.
     }

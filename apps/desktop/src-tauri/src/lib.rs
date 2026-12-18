@@ -1136,6 +1136,266 @@ fn serve_pocket_local(uri_str: &str, range_hdr: Option<&str>) -> tauri::http::Re
     serve_pocket_local_for_method(uri_str, range_hdr, false)
 }
 
+const LOCAL_THUMB_MIN_PX: u32 = 64;
+const LOCAL_THUMB_MAX_PX: u32 = 1024;
+const LOCAL_THUMB_PASSTHROUGH_BYTES: u64 = 48 * 1024;
+const LOCAL_THUMB_SOURCE_MAX_BYTES: u64 = 256 * 1024 * 1024;
+const LOCAL_THUMB_CACHE_MAX_ENTRIES: usize = 256;
+const LOCAL_THUMB_CACHE_MAX_BYTES: usize = 16 * 1024 * 1024;
+const LOCAL_THUMB_CONCURRENCY: usize = 4;
+
+struct LocalThumbCache {
+    order: std::collections::VecDeque<String>,
+    entries: std::collections::HashMap<String, std::sync::Arc<Vec<u8>>>,
+    total_bytes: usize,
+}
+
+impl LocalThumbCache {
+    fn new() -> Self {
+        Self {
+            order: std::collections::VecDeque::new(),
+            entries: std::collections::HashMap::new(),
+            total_bytes: 0,
+        }
+    }
+
+    fn get(&mut self, key: &str) -> Option<std::sync::Arc<Vec<u8>>> {
+        let hit = self.entries.get(key).cloned()?;
+        self.order.retain(|k| k != key);
+        self.order.push_back(key.to_string());
+        Some(hit)
+    }
+
+    fn insert(&mut self, key: String, bytes: std::sync::Arc<Vec<u8>>) {
+        let len = bytes.len();
+        if len == 0 || len > LOCAL_THUMB_CACHE_MAX_BYTES {
+            return;
+        }
+        if let Some(prev) = self.entries.remove(&key) {
+            self.total_bytes = self.total_bytes.saturating_sub(prev.len());
+            self.order.retain(|k| k != &key);
+        }
+        while self.entries.len() >= LOCAL_THUMB_CACHE_MAX_ENTRIES
+            || (!self.entries.is_empty() && self.total_bytes + len > LOCAL_THUMB_CACHE_MAX_BYTES)
+        {
+            let Some(oldest) = self.order.pop_front() else {
+                break;
+            };
+            if let Some(evicted) = self.entries.remove(&oldest) {
+                self.total_bytes = self.total_bytes.saturating_sub(evicted.len());
+            }
+        }
+        self.order.push_back(key.clone());
+        self.entries.insert(key, bytes);
+        self.total_bytes += len;
+    }
+}
+
+type LocalThumbInflightCell =
+    std::sync::Arc<(Mutex<Option<Option<std::sync::Arc<Vec<u8>>>>>, std::sync::Condvar)>;
+
+static LOCAL_THUMB_CACHE: std::sync::OnceLock<Mutex<LocalThumbCache>> = std::sync::OnceLock::new();
+static LOCAL_THUMB_INFLIGHT: std::sync::OnceLock<
+    Mutex<std::collections::HashMap<String, LocalThumbInflightCell>>,
+> = std::sync::OnceLock::new();
+static LOCAL_THUMB_SLOTS: std::sync::OnceLock<(Mutex<usize>, std::sync::Condvar)> =
+    std::sync::OnceLock::new();
+static LOCAL_THUMB_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+
+fn is_raster_thumb_ext(ext: &str) -> bool {
+    matches!(
+        ext,
+        "png" | "jpg" | "jpeg" | "webp" | "bmp" | "gif" | "avif" | "heic" | "heif" | "tif" | "tiff"
+    )
+}
+
+fn acquire_local_thumb_slot() {
+    let pair = LOCAL_THUMB_SLOTS.get_or_init(|| (Mutex::new(0usize), std::sync::Condvar::new()));
+    let mut active = pair.0.lock().unwrap_or_else(|e| e.into_inner());
+    while *active >= LOCAL_THUMB_CONCURRENCY {
+        active = pair.1.wait(active).unwrap_or_else(|e| e.into_inner());
+    }
+    *active += 1;
+}
+
+fn release_local_thumb_slot() {
+    if let Some(pair) = LOCAL_THUMB_SLOTS.get() {
+        let mut active = pair.0.lock().unwrap_or_else(|e| e.into_inner());
+        *active = active.saturating_sub(1);
+        pair.1.notify_one();
+    }
+}
+
+struct LocalThumbSlotGuard;
+impl Drop for LocalThumbSlotGuard {
+    fn drop(&mut self) {
+        release_local_thumb_slot();
+    }
+}
+
+struct LocalThumbFlightGuard {
+    key: String,
+    cell: LocalThumbInflightCell,
+    done: bool,
+}
+
+impl LocalThumbFlightGuard {
+    fn finish(mut self, value: Option<std::sync::Arc<Vec<u8>>>) {
+        self.done = true;
+        if let Some(map) = LOCAL_THUMB_INFLIGHT.get() {
+            if let Ok(mut g) = map.lock() {
+                g.remove(&self.key);
+            }
+        }
+        if let Ok(mut slot) = self.cell.0.lock() {
+            *slot = Some(value);
+            self.cell.1.notify_all();
+        }
+    }
+}
+
+impl Drop for LocalThumbFlightGuard {
+    fn drop(&mut self) {
+        if self.done {
+            return;
+        }
+        if let Some(map) = LOCAL_THUMB_INFLIGHT.get() {
+            if let Ok(mut g) = map.lock() {
+                g.remove(&self.key);
+            }
+        }
+        if let Ok(mut slot) = self.cell.0.lock() {
+            if slot.is_none() {
+                *slot = Some(None);
+                self.cell.1.notify_all();
+            }
+        }
+    }
+}
+
+fn encode_local_jpeg_thumb(canon: &Path, orig_size: u64, max_px: u32) -> Option<Vec<u8>> {
+    let seq = LOCAL_THUMB_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let tmp_out = std::env::temp_dir().join(format!(
+        "hp-local-thumb-{}-{}.jpg",
+        std::process::id(),
+        seq
+    ));
+
+    let try_read_and_cleanup = |out_path: &Path| -> Option<Vec<u8>> {
+        let bytes = fs::read(out_path).ok();
+        let _ = fs::remove_file(out_path);
+        bytes.filter(|b| !b.is_empty() && (b.len() as u64) < orig_size)
+    };
+
+    #[cfg(target_os = "macos")]
+    {
+        let status = std::process::Command::new("/usr/bin/sips")
+            .args([
+                "-Z",
+                &max_px.to_string(),
+                "-s",
+                "format",
+                "jpeg",
+                "-s",
+                "formatOptions",
+                "78",
+            ])
+            .arg(canon)
+            .arg("--out")
+            .arg(&tmp_out)
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status();
+        if status.is_ok_and(|s| s.success()) {
+            if let Some(bytes) = try_read_and_cleanup(&tmp_out) {
+                return Some(bytes);
+            }
+        } else {
+            let _ = fs::remove_file(&tmp_out);
+        }
+    }
+
+    let scale_filter = format!(
+        "scale='min(iw,{max_px})':'min(ih,{max_px})':force_original_aspect_ratio=decrease"
+    );
+    let ff_status = std::process::Command::new("ffmpeg")
+        .args(["-y", "-v", "error", "-i"])
+        .arg(canon)
+        .args(["-vf", &scale_filter, "-frames:v", "1", "-q:v", "5"])
+        .arg(&tmp_out)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .status();
+    if ff_status.is_ok_and(|s| s.success()) {
+        return try_read_and_cleanup(&tmp_out);
+    }
+    let _ = fs::remove_file(&tmp_out);
+    None
+}
+
+fn get_or_generate_local_thumb(
+    canon: &Path,
+    size: u64,
+    mtime: i64,
+    max_px: u32,
+) -> Option<std::sync::Arc<Vec<u8>>> {
+    let key = format!("{}:{}:{}:{}", canon.to_string_lossy(), size, mtime, max_px);
+    {
+        let cache = LOCAL_THUMB_CACHE.get_or_init(|| Mutex::new(LocalThumbCache::new()));
+        if let Ok(mut g) = cache.lock() {
+            if let Some(hit) = g.get(&key) {
+                return Some(hit);
+            }
+        }
+    }
+
+    enum Role {
+        Leader(LocalThumbFlightGuard),
+        Follower(LocalThumbInflightCell),
+    }
+    let role = {
+        let map = LOCAL_THUMB_INFLIGHT
+            .get_or_init(|| Mutex::new(std::collections::HashMap::new()));
+        let mut g = map.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(existing) = g.get(&key) {
+            Role::Follower(std::sync::Arc::clone(existing))
+        } else {
+            let cell = std::sync::Arc::new((Mutex::new(None), std::sync::Condvar::new()));
+            g.insert(key.clone(), std::sync::Arc::clone(&cell));
+            Role::Leader(LocalThumbFlightGuard {
+                key: key.clone(),
+                cell,
+                done: false,
+            })
+        }
+    };
+
+    match role {
+        Role::Follower(cell) => {
+            let mut guard = cell.0.lock().unwrap_or_else(|e| e.into_inner());
+            while guard.is_none() {
+                guard = cell.1.wait(guard).unwrap_or_else(|e| e.into_inner());
+            }
+            guard.clone().flatten()
+        }
+        Role::Leader(flight_guard) => {
+            acquire_local_thumb_slot();
+            let _slot_guard = LocalThumbSlotGuard;
+            let encoded = encode_local_jpeg_thumb(canon, size, max_px).map(std::sync::Arc::new);
+            if let Some(ref arc) = encoded {
+                let cache = LOCAL_THUMB_CACHE.get_or_init(|| Mutex::new(LocalThumbCache::new()));
+                if let Ok(mut g) = cache.lock() {
+                    g.insert(key.clone(), std::sync::Arc::clone(arc));
+                }
+            }
+            flight_guard.finish(encoded.clone());
+            encoded
+        }
+    }
+}
+
 pub fn serve_pocket_local_for_method(
     uri_str: &str,
     range_hdr: Option<&str>,
@@ -1210,6 +1470,7 @@ pub fn serve_pocket_local_for_method(
         }
     }
 
+    let mut thumb_max_px: Option<u32> = None;
     let resolved = if let Some(rest) = url.path().strip_prefix("/cap/") {
         let (token, rel) = match rest.split_once('/') {
             Some((t, r)) => (t, r),
@@ -1234,6 +1495,10 @@ pub fn serve_pocket_local_for_method(
                 path_param = Some(v.into_owned());
             } else if k == "cwd" {
                 cwd_param = Some(v.into_owned());
+            } else if k == "thumb" {
+                if let Ok(px) = v.parse::<u32>() {
+                    thumb_max_px = Some(px.clamp(LOCAL_THUMB_MIN_PX, LOCAL_THUMB_MAX_PX));
+                }
             }
         }
         let Some(ref raw_path) = path_param else {
@@ -1258,6 +1523,33 @@ pub fn serve_pocket_local_for_method(
 
     let mime = commands::local_stream_mime(&resolved.ext);
     let total = resolved.size;
+
+    if let Some(max_px) = thumb_max_px {
+        if !is_head
+            && range_hdr.is_none()
+            && is_raster_thumb_ext(&resolved.ext)
+            && total > LOCAL_THUMB_PASSTHROUGH_BYTES
+            && total <= LOCAL_THUMB_SOURCE_MAX_BYTES
+        {
+            if let Some(thumb) =
+                get_or_generate_local_thumb(&resolved.canon, total, resolved.mtime, max_px)
+            {
+                return tauri::http::Response::builder()
+                    .status(200)
+                    .header("content-type", "image/jpeg")
+                    .header("x-pocket-thumb", "1")
+                    .header("content-length", thumb.len().to_string())
+                    .header("cache-control", "private, max-age=300")
+                    .header("access-control-allow-origin", "*")
+                    .header(
+                        "access-control-expose-headers",
+                        "content-length, content-type, x-pocket-thumb",
+                    )
+                    .body((*thumb).clone())
+                    .unwrap();
+            }
+        }
+    }
     if is_head {
         if let Some(rh) = range_hdr {
             if let Some(range_res) = parse_byte_range(rh, total) {
