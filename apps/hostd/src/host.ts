@@ -48,6 +48,7 @@ import {
   parseAgentKey,
   resolveHcSenderAgentKey,
   rowsChange,
+  sanitizePlausibleModelId,
   sanitizeSwarmRosterName,
   summarizeAskQuestionInput,
   type Agent,
@@ -798,6 +799,7 @@ export class Host {
       .join("|");
   }
   private modelEventPos = new Map<string, number>();
+  private turnModelEventPos = new Map<string, number>();
   private processReads = new HotRead<Awaited<ReturnType<typeof defaultListProcessParents>>>(5_000); // coalesce inspector refreshes
   private processViews = new Map<string, { identity: string; processes: AgentProcessInfo[] }>();
   private todos = new Map<string, TodoProjection>();
@@ -2038,6 +2040,7 @@ export class Host {
     this.observedModels.prune(liveKeys);
     const sessions = new Set(enriched.map(a => a.sessionKey));
     for (const k of this.modelEventPos.keys()) if (!sessions.has(k)) this.modelEventPos.delete(k);
+    for (const k of this.turnModelEventPos.keys()) if (!sessions.has(k)) this.turnModelEventPos.delete(k);
     for (const k of this.todos.keys()) if (!sessions.has(k)) this.todos.delete(k);
     for (const k of this.processViews.keys()) if (!liveKeys.has(k)) this.processViews.delete(k);
     for (const k of this.recentTerminalInputIds.keys()) if (!liveKeys.has(k)) this.recentTerminalInputIds.delete(k);
@@ -2209,9 +2212,24 @@ export class Host {
         const pos = parseConvPos(ev.pos);
         if (pos !== null && pos > (this.modelEventPos.get(sessionKey) ?? -1) && !/^[\s]*[</]/.test(ev.text)) {
           const ack = parseModelSwitchText(ev.text, ev.subtype);
-          if (ack && (ack.model || ack.thinking)) {
+          const safeModel = sanitizePlausibleModelId(ack?.model);
+          if (ack && (safeModel || ack.thinking)) {
             this.modelEventPos.set(sessionKey, pos);
-            if (this.observedModels.observe(agent, { currentModel: ack.model, currentThinking: ack.thinking })) this.publish();
+            if (this.observedModels.observe(agent, { currentModel: safeModel, currentThinking: ack.thinking })) this.publish();
+          }
+        }
+      }
+      if (ev.kind === "assistant_message" && !ev.partial && !ev.truncated && typeof ev.model === "string") {
+        const pos = parseConvPos(ev.pos);
+        const watermark = Math.max(
+          this.turnModelEventPos.get(sessionKey) ?? -1,
+          this.modelEventPos.get(sessionKey) ?? -1,
+        );
+        if (pos !== null && pos > watermark) {
+          this.turnModelEventPos.set(sessionKey, pos);
+          if (this.observedModels.reconcileTurnModel(agent, ev.model)) {
+            this.modelReads.drop(this.modelReadKey(agent));
+            this.publish();
           }
         }
       }

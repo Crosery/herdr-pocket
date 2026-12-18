@@ -1,6 +1,6 @@
 import { createContext, useContext, useEffect, useLayoutEffect, useRef, useState, type ReactNode } from "react";
 import { ArrowLeft, ChevronDown, ChevronUp, Bot, X } from "lucide-react";
-import { livePeer, peerLabel, resolvePeerAgent, type PeerRow, type PeerAgentRef } from "@herdr-pocket/protocol";
+import { livePeer, peerLabel, resolvePeerAgent, sanitizePlausibleModelId, type PeerRow, type PeerAgentRef } from "@herdr-pocket/protocol";
 import { createStore, findAgent, liveStore } from "../lib/store";
 import { rpcCall } from "../lib/relay";
 import { peerPane } from "../lib/peerPane";
@@ -346,7 +346,7 @@ export function PeerMessageRow({
           onClick={(e) => jump(e.currentTarget)}
         >
           {senderHarness || senderModel ? (
-            <ModelBrandIcon provider={senderHarness} model={senderModel} label={label} size={13} />
+            <ModelBrandIcon provider={senderHarness} model={sanitizePlausibleModelId(senderModel)} size={13} />
           ) : (
             <Bot size={13} aria-hidden="true" />
           )}

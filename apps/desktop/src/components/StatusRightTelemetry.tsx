@@ -1,7 +1,7 @@
 import { memo, useCallback, useEffect, useMemo, useState, type ReactNode } from "react";
 import { createPortal } from "react-dom";
 import { Activity, Coins, Cpu, Monitor } from "lucide-react";
-import type { Agent, Device } from "@herdr-pocket/protocol";
+import { sanitizePlausibleModelId, type Agent, type Device } from "@herdr-pocket/protocol";
 import type { HostQuotaTarget } from "../lib/hostQuotasStore";
 import { isWindowEffectivelyHidden } from "../lib/energyClock";
 import { HOST_USAGE_POLL_MS, fetchMultiHostUsage, useMultiHostUsage } from "../lib/hostUsageStore";
@@ -154,7 +154,7 @@ export const StatusRightTelemetry = memo(function StatusRightTelemetry({
             data-testid="status-active-agent-pill"
             onClick={() => openSettingsFrame("quotas")}
           >
-            <ModelBrandIcon provider={focused.harness} model={focused.model} size={12} />
+            <ModelBrandIcon provider={focused.harness} model={sanitizePlausibleModelId(focused.model)} size={12} />
             {focusedCtxPct !== null ? (
               <span className={`v3-rt-ctx${focusedCtxPct >= 85 ? " is-bad" : focusedCtxPct >= 65 ? " is-warn" : ""}`}>
                 CTX {focusedCtxPct}%
@@ -167,15 +167,15 @@ export const StatusRightTelemetry = memo(function StatusRightTelemetry({
             ? renderHoverPortal(
                 <>
                   <div className="v3-rt-card-head">
-                    <ModelBrandIcon provider={focused.harness} model={focused.model} size={13} />
+                    <ModelBrandIcon provider={focused.harness} model={sanitizePlausibleModelId(focused.model)} size={13} />
                     <span className="truncate">{focused.title || focused.localId}</span>
                   </div>
                   <div className="v3-rt-card-rows mono num">
-                    {focused.model ? (
+                    {sanitizePlausibleModelId(focused.model) ? (
                       <div className="v3-rt-card-row">
                         <span>模型</span>
                         <b className="truncate">
-                          {shortModelName(focused.model)}
+                          {shortModelName(sanitizePlausibleModelId(focused.model))}
                           {focused.thinkingLevel ? ` · ${focused.thinkingLevel}` : ""}
                         </b>
                       </div>

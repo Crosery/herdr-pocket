@@ -7,6 +7,7 @@ import {
   fmtLatencyClean,
   fmtPctClean,
   formatOutputRate,
+  sanitizePlausibleModelId,
   sessionTotals,
   type Agent,
   type AgentUsageReport,
@@ -536,7 +537,7 @@ export function AgentUsageCard({
   anchorRect?: UsageAnchorRect | null;
 }) {
   const uid = useId();
-  const model = report?.model || agent.model || "";
+  const model = sanitizePlausibleModelId(report?.model) || sanitizePlausibleModelId(agent.model) || "";
   const effort = formatEffortTag(agent.thinkingLevel);
   const warnRemainingPct = quotaAlertPrefsStore.use((st) => st.warnRemainingPct);
   const summary = useMemo(
@@ -736,7 +737,7 @@ export function AgentUsageCard({
             {model && <div className="usage-current-model-row">
               <span className="usage-current-label">当前模型</span>
               <span className="usage-current-value">
-                <ModelBrandIcon model={model} size={14} />
+                <ModelBrandIcon model={model} provider={agent.harness} size={14} />
                 <span className="mono" title={model}>{model.split("/").pop()}{effort ? ` (${effort})` : ""}</span>
               </span>
             </div>}
