@@ -514,19 +514,27 @@ export interface DirectLocalLongRpcDeferInput {
   wsOpen: boolean;
   missedPongs: number;
   bufferedBytes: number;
+  /**
+   * True when the link has proven bidirectional liveness at least once via a real `pong` or
+   * `rpc_result` reply (not merely a server-pushed `welcome` or one-way `stream_event`).
+   * A wedged client->host link that has never replied must still evict on consecutive timeouts.
+   */
+  hasProvenBidirectional?: boolean;
 }
 
 /**
- * On an open `127.0.0.1` loopback WS link with a low send buffer, slow backend read/scan RPC
- * timeouts (`session.events`, `session.children`, etc.) must NOT evict the loopback socket before
- * the dedicated ping/pong watchdog hits `MISSED_PONG_LIMIT`. Prevents local history scrolls from
- * falsely tearing down `127.0.0.1` and looping through reconnect + full stream resync storms.
+ * On an open, bidirectionally proven `127.0.0.1` loopback WS link with a low send buffer, slow
+ * backend read/scan RPC timeouts (`session.events`, `session.children`, etc.) must NOT evict the
+ * loopback socket before the dedicated ping/pong watchdog hits `MISSED_PONG_LIMIT`. Prevents local
+ * history scrolls from falsely tearing down `127.0.0.1` and looping through reconnect + full stream
+ * resync storms while still evicting newly-opened zombie sockets that never reply.
  */
 export function shouldDeferLocalLongRpcEvictionToPing(input: DirectLocalLongRpcDeferInput): boolean {
   if (input.transportKind !== "ws") return false;
   if (input.linkKind !== "local") return false;
   if (!WEBRTC_LONG_SERVER_METHODS.has(input.method)) return false;
   if (!input.wsOpen) return false;
+  if (input.hasProvenBidirectional === false) return false;
   if (input.missedPongs >= MISSED_PONG_LIMIT) return false;
   if (input.bufferedBytes > WS_LONG_RPC_HEALTHY_BUFFER_BYTES) return false;
   return true;
@@ -2771,6 +2779,7 @@ export class DirectLink {
             wsOpen: this.open,
             missedPongs: this.missedPongs,
             bufferedBytes: buffered,
+            hasProvenBidirectional: this.lastPongAt > 0 || this.lastRealBidirectionalRxAt > 0,
           })
         ) {
           logger.info(

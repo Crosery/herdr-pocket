@@ -3398,8 +3398,8 @@ export const AgentDetailPanel = memo(function AgentDetailPanel({
   // Only callbacks from the current page may start a read. An auto-fill burst
   // owns all its intermediate cursors, including after a partial paint.
   const loadOlderEvents = useCallback(async (opts?: { autoFill?: boolean }) => {
-    const startCursor = olderCursorRef.current;
-    if (!startCursor || inFlightCursorRef.current !== null) return;
+    const startCursor = olderCursor;
+    if (!startCursor || startCursor !== olderCursorRef.current || inFlightCursorRef.current !== null) return;
     inFlightCursorRef.current = startCursor;
     const isAutoFill = Boolean(opts?.autoFill);
     // A later return-to-bottom must win over a slow page response.
@@ -3482,7 +3482,7 @@ export const AgentDetailPanel = memo(function AgentDetailPanel({
         setLoadingOlder(false);
       }
     }
-  }, [agent.deviceId, agent.key, agent.sessionKey, chatDisplayMode, syncReadingPosition, toast]);
+  }, [agent.deviceId, agent.key, agent.sessionKey, chatDisplayMode, olderCursor, syncReadingPosition, toast]);
   const loadOlderEventsRef = useRef(loadOlderEvents);
   loadOlderEventsRef.current = loadOlderEvents;
 
