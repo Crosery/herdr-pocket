@@ -651,8 +651,33 @@ export function AssistantView({
     [addAttachments],
   );
 
+  const intraWindowDragRef = useRef(false);
+  useEffect(() => {
+    if (typeof window === "undefined") return;
+    const markStart = () => {
+      intraWindowDragRef.current = true;
+    };
+    const markEnd = () => {
+      intraWindowDragRef.current = false;
+    };
+    window.addEventListener("dragstart", markStart, true);
+    window.addEventListener("dragend", markEnd, true);
+    window.addEventListener("drop", markEnd, true);
+    window.addEventListener("blur", markEnd);
+    return () => {
+      window.removeEventListener("dragstart", markStart, true);
+      window.removeEventListener("dragend", markEnd, true);
+      window.removeEventListener("drop", markEnd, true);
+      window.removeEventListener("blur", markEnd);
+    };
+  }, []);
+
   const isIgnoredInternalDrag = (e: DragEvent<HTMLDivElement>): boolean =>
-    hasTabDrag(e) || hasPanelDrag(e) || hasPaneDrag(e) || hasSpaceDrag(e);
+    hasTabDrag(e) ||
+    hasPanelDrag(e) ||
+    hasPaneDrag(e) ||
+    hasSpaceDrag(e) ||
+    (!hasWorkspaceDrag(e) && intraWindowDragRef.current);
 
   const hasAcceptedDropType = (e: DragEvent<HTMLDivElement>): boolean => {
     if (hasWorkspaceDrag(e)) return true;

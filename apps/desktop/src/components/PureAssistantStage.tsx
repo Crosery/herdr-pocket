@@ -250,7 +250,19 @@ export const AssistantHeader = memo(function AssistantHeader({
           <span>{working}<span className="v3-running-label"> 个在跑</span></span>
         </PocketButton>
       </div>
-      <nav className="v3-asst-switcher" aria-label="助理栏目">
+      <nav
+        className="v3-asst-switcher"
+        data-liquid-glass="1"
+        aria-label="助理栏目"
+        data-active-section={active}
+        style={{ "--switcher-idx": String(Math.max(0, ASSISTANT_SECTIONS.findIndex((s) => s.id === active))) } as import("react").CSSProperties}
+      >
+        <span className="v3-asst-switcher-sheen" aria-hidden="true" />
+        <span
+          className="v3-asst-switcher-droplet"
+          data-visible={ASSISTANT_SECTIONS.some((s) => s.id === active) ? "1" : "0"}
+          aria-hidden="true"
+        />
         {ASSISTANT_SECTIONS.map(({ id, label, testId }) => (
           <PocketButton key={id} variant="ghost" data-testid={testId} aria-pressed={active === id}
             onClick={() => selectSpace(active === id ? "chat" : id)}>{label}</PocketButton>
@@ -799,6 +811,23 @@ export const PureAssistantStage = memo(function PureAssistantStage() {
     } catch (e) { toast(assistantActionError(e, "暂时无法开始通话"), true); }
   }, [fit.profileExclusive, openConfig, toast]);
 
+  const clearResidualStageSelection = useCallback((target?: EventTarget | null) => {
+    if (typeof window === "undefined" || typeof window.getSelection !== "function") return;
+    if (target instanceof Element) {
+      if (target.closest('.bubble, .md-block, .pk-card, .asst-thinking-body, .asst-exec-chain, pre, code, input, textarea, [contenteditable="true"]')) {
+        return;
+      }
+    }
+    const sel = window.getSelection();
+    if (sel && sel.rangeCount > 0) {
+      sel.removeAllRanges();
+    }
+  }, []);
+
+  useLayoutEffect(() => {
+    clearResidualStageSelection();
+  }, [clearResidualStageSelection]);
+
   useEffect(() => { syncLegacyUpstreamFeedsToAssistantSources(); }, []);
   useLayoutEffect(() => {
     const node = body.current;
@@ -832,7 +861,7 @@ export const PureAssistantStage = memo(function PureAssistantStage() {
       : null;
   const tuckedBrowserUrgent = Boolean(tuckedBrowserLabel && assistantPortalOwnership === "agentHandoff");
   return (
-    <div className="v3-assistant-stage is-centered-dot" data-testid="pure-assistant-stage">
+    <div className="v3-assistant-stage is-centered-dot" data-testid="pure-assistant-stage" onMouseDownCapture={(e) => clearResidualStageSelection(e.target)}>
       <AssistantHeader working={fleet.working.length} blocked={fleet.blocked.length} drawer={drawer} showCard={showCard}
         toggleCard={toggleCard} selectSpace={selectSpace} openSources={openSources} openTasks={openTasks} onCall={onCall} onClear={onClear}
         tuckedBrowserLabel={tuckedBrowserLabel} tuckedBrowserUrgent={tuckedBrowserUrgent} onRestoreTuckedBrowser={restoreTuckedPip} />

@@ -10,6 +10,7 @@ import type { MemoryMeshStore } from "./memoryStore.ts";
 import {
   DEFAULT_SCHEDULE_OFFSET_MINUTES, SCHEDULE_MINUTE_MS, parseScheduleTime, scheduleWallTime, type ParsedScheduleTime,
 } from "./scheduleNlp.ts";
+import { matchConversationalTaskCompletions } from "./taskCompletion.ts";
 import type { WorkspaceStore } from "./workspace.ts";
 
 // Debounce is a latency budget for normal chatter only. Neither event identity nor wake
@@ -126,6 +127,11 @@ type TimedEvent = SideEvent & { receivedAt: number };
 type TaskRow = ReturnType<WorkspaceStore["listTasks"]>[number];
 interface Context { events: TimedEvent[]; memories: AssistantMemoryNode[]; tasks: TaskRow[] }
 const owner = (e: SideEvent) => e.speaker === "owner" && (e.sourceKind === "user_chat" || e.sourceKind === "voice_call");
+const verifiedOkAgentNotice = (e: SideEvent) =>
+  e.sourceKind === "agent_notice" &&
+  e.speaker !== "visitor" &&
+  Boolean(e.sourceAgentKey) &&
+  /^[^\n]{1,96}·\s*成了(?:\s|$)/m.test(e.text);
 const isObject = (v: unknown): v is Json => !!v && typeof v === "object" && !Array.isArray(v);
 const normal = (text: string) => text.normalize("NFKC").trim().toLowerCase().replace(/\s+/g, " ");
 const topic = (text: string) => normal(text).replace(/\s+/g, "-");
@@ -283,13 +289,67 @@ function scheduleId(options: SideAssistantOptions, task: WorkspaceTask, due: Par
   return `${SCHEDULE_MARKER}${payload}:${scheduleProof(options, task, payload)}`;
 }
 
+function applyDeterministicTaskStrikes(
+  options: SideAssistantOptions,
+  ctx: Context,
+  nowMs: number,
+  audit: SideAuditRecord,
+  optsFilter?: { onlyAgentNotices?: boolean },
+): number {
+  const workspace = options.workspace;
+  if (!workspace) return 0;
+  let applied = 0;
+  const alreadyStruck = new Set(audit.calendarOps.map((op) => op.taskId));
+  const snapshotVersions = new Map(ctx.tasks.map((r) => [r.task.id, r.version]));
+  for (const event of ctx.events) {
+    const isOwner = owner(event);
+    const isOkNotice = verifiedOkAgentNotice(event);
+    if (optsFilter?.onlyAgentNotices ? !isOkNotice : (!isOwner && !isOkNotice)) continue;
+    if (!safe(event.text)) continue;
+    const hits = matchConversationalTaskCompletions(
+      ctx.tasks.map((r) => r.task),
+      event.text,
+      { isVerifiedOkAgentNotice: isOkNotice, sourceTaskId: event.sourceTaskId },
+    );
+    for (const hit of hits) {
+      if (alreadyStruck.has(hit.id)) continue;
+      const expectedVersion = snapshotVersions.get(hit.id);
+      const fresh = workspace.getTask(hit.id);
+      if (!fresh || fresh.task.status === "done" || expectedVersion === undefined || fresh.version !== expectedVersion) continue;
+      const messages = fresh.task.trace?.messages ?? [];
+      if (messages.length >= WORKSPACE_LIMITS.messages) continue;
+      const evidence = stripEmojiText(event.text.replace(/\s+/g, " ").trim()).slice(0, MEMORY.maxQuoteChars);
+      const updated: WorkspaceTask = {
+        ...fresh.task,
+        status: "done",
+        triggerAssistant: false,
+        updatedAt: nowMs,
+        trace: {
+          ...fresh.task.trace,
+          ...(fresh.task.trace?.executionResult ? {} : { executionResult: evidence }),
+          messages: [
+            ...messages,
+            { id: `side-${randomUUID()}`, role: "assistant", text: `已划掉日历事项。依据「${evidence}」`, ts: nowMs },
+          ],
+        },
+      };
+      commitTask(options, updated, fresh.version);
+      alreadyStruck.add(updated.id);
+      audit.calendarOps.push({ action: "done", taskId: updated.id, title: updated.title, evidence });
+      applied += 1;
+    }
+  }
+  return applied;
+}
+
 function writeCalendar(options: SideAssistantOptions, ctx: Context, raw: unknown, nowMs: number, audit: SideAuditRecord) {
   fields(raw, ["action", "taskId", "title", "timeExpr", "evidence", "eventIndex"]);
   const { action } = raw;
   check(action === "create" || action === "reschedule" || action === "done" || action === "strike", "unknown-calendar-action");
   const { event, evidence } = evidenceFor(raw, ctx.events);
   const workspace = options.workspace;
-  check(workspace && owner(event), "untrusted-calendar-source");
+  const isCompletionOp = action === "done" || action === "strike";
+  check(workspace && (owner(event) || (isCompletionOp && verifiedOkAgentNotice(event))), "untrusted-calendar-source");
   const title = raw.title === undefined ? undefined : stringField(raw.title, MAX_TITLE_CHARS);
   const taskId = raw.taskId === undefined ? undefined : stringField(raw.taskId, MAX_TITLE_CHARS);
   let task: WorkspaceTask;
@@ -616,9 +676,10 @@ export class SideAssistant {
     const models = new Set([opts.subModel, opts.llm].filter((model): model is Llm => !!model));
     check(models.size, "no-model");
     const personal = owner(events[0]!);
+    const canTouchTasks = personal || events.some(verifiedOkAgentNotice);
     const ctx: Context = { events,
       memories: personal ? opts.memoryMesh.list({ nowMs: audit.ts }).nodes : [],
-      tasks: personal ? opts.workspace?.listTasks() ?? [] : [] };
+      tasks: canTouchTasks ? opts.workspace?.listTasks() ?? [] : [] };
     const content = requestBody(ctx, opts.tzOffsetMinutes ?? DEFAULT_SCHEDULE_OFFSET_MINUTES);
     let output: Json | undefined;
     for (const model of models) {
@@ -631,6 +692,11 @@ export class SideAssistant {
       } catch (error) {
         this.stop.signal.throwIfAborted();
         if (models.size === 1 || model === opts.llm) {
+          const appliedFallback = applyDeterministicTaskStrikes(opts, ctx, this.now(), audit);
+          if (appliedFallback > 0) {
+            audit.modelUsed ||= "deterministic-fallback";
+            return;
+          }
           throw error instanceof Rejected ? error : new Rejected(error instanceof SyntaxError ? "invalid-output" : "model-error");
         }
       }
@@ -648,6 +714,7 @@ export class SideAssistant {
         catch (error) { audit.rejectedOps.push(error instanceof Rejected ? error.message : "write-error"); }
       }
     }
+    applyDeterministicTaskStrikes(opts, ctx, this.now(), audit, { onlyAgentNotices: true });
     if (wake != null) {
       try { await this.wake(wake, events); audit.wokeMain = true; }
       catch (error) { audit.rejectedOps.push(error instanceof Rejected ? error.message : "wake-error"); }

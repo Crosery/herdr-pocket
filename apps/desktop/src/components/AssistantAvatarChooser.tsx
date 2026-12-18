@@ -467,6 +467,7 @@ export const AssistantAvatarChooser = memo(function AssistantAvatarChooser({
               src={portraitSrc}
               alt={`${displayName}（${moodMeta.label}）`}
               className="asst-bighead-img is-living-img"
+              draggable={false}
               width={portraitPx}
               height={portraitPx}
             />

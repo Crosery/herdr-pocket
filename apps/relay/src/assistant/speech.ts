@@ -36,6 +36,25 @@ function isWakeTemporalKind(raw: string): raw is AssistantMemoryTemporalKind {
 }
 
 const WAKE_MEMORY_MARKER_RE = /(?:^|\n)\s*---\s*(?:memory|记忆)\s*(?:\n|$)/i;
+const WAKE_TASK_DONE_MARKER_RE = /(?:^|\n)\s*---\s*(?:task[-_ ]?done|完成任务)\s*(?:\n|$)/i;
+
+function parseWakeTaskDoneBlock(rawBlock: string): string[] {
+  const ids: string[] = [];
+  const seen = new Set<string>();
+  for (const line of rawBlock.replace(/\r/g, "").split("\n")) {
+    const cleaned = line
+      .trim()
+      .replace(/^[-*•·]\s+/, "")
+      .split("|")[0]!
+      .trim();
+    if (!cleaned || /^(?:none|无|没有|略|skip)$/i.test(cleaned)) continue;
+    if (!seen.has(cleaned) && ids.length < 8) {
+      seen.add(cleaned);
+      ids.push(cleaned);
+    }
+  }
+  return ids;
+}
 
 function parseWakeMemoryBlock(rawBlock: string): ParsedWakeMemory[] {
   const out: ParsedWakeMemory[] = [];
@@ -280,14 +299,30 @@ export interface ParsedWakeResult {
 
 export interface ParsedWakeWithMemories extends ParsedWakeResult {
   memories: ParsedWakeMemory[];
+  taskDoneIds?: string[];
 }
 
 export function parseWakeWithMemories(raw: string): ParsedWakeWithMemories {
   const normalizedRaw = noEmoji(raw).replace(/\r/g, "");
-  const memSplit = WAKE_MEMORY_MARKER_RE.exec(normalizedRaw);
-  const mainBody = memSplit ? normalizedRaw.slice(0, memSplit.index) : normalizedRaw;
-  const memBlock = memSplit ? normalizedRaw.slice(memSplit.index + memSplit[0].length) : "";
+  const markers: Array<{ kind: "memory" | "task"; index: number; len: number }> = [];
+  const memMatch = WAKE_MEMORY_MARKER_RE.exec(normalizedRaw);
+  if (memMatch) markers.push({ kind: "memory", index: memMatch.index, len: memMatch[0].length });
+  const taskMatch = WAKE_TASK_DONE_MARKER_RE.exec(normalizedRaw);
+  if (taskMatch) markers.push({ kind: "task", index: taskMatch.index, len: taskMatch[0].length });
+  markers.sort((a, b) => a.index - b.index);
+
+  const mainBody = markers.length > 0 ? normalizedRaw.slice(0, markers[0]!.index) : normalizedRaw;
+  let memBlock = "";
+  let taskBlock = "";
+  for (let i = 0; i < markers.length; i += 1) {
+    const cur = markers[i]!;
+    const end = i + 1 < markers.length ? markers[i + 1]!.index : normalizedRaw.length;
+    const slice = normalizedRaw.slice(cur.index + cur.len, end);
+    if (cur.kind === "memory") memBlock = slice;
+    else taskBlock = slice;
+  }
   const memories = memBlock ? parseWakeMemoryBlock(memBlock) : [];
+  const taskDoneIds = taskBlock ? parseWakeTaskDoneBlock(taskBlock) : [];
 
   const cleaned = mainBody
     .replace(/(?:^|\n)\s*【?\s*结论\s*】?\s*[：:]?\s*/g, "\n")
@@ -312,7 +347,7 @@ export function parseWakeWithMemories(raw: string): ParsedWakeWithMemories {
       sentenceLines = [m[2]?.trim() ?? "", ...lines.slice(1)].filter(Boolean);
     }
   }
-  if (known === "skip") return { verdict: "skip", say: "", details: "", memories: [] };
+  if (known === "skip") return { verdict: "skip", say: "", details: "", memories: [], taskDoneIds: [] };
   const [say, over] = cutAtSentence(filterTalk(speakable(sentenceLines.join(" "))), MAX_WAKE_SAY);
   const detailLines = [over, ...below.split("\n")]
     .map((l) => l.trim())
@@ -323,6 +358,7 @@ export function parseWakeWithMemories(raw: string): ParsedWakeWithMemories {
     say,
     details: clip(detailLines.join("\n"), MAX_WAKE_DETAILS),
     memories,
+    taskDoneIds,
   };
 }
 

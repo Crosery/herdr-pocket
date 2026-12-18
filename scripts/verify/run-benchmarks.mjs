@@ -35,6 +35,11 @@ const SUITES = [
     title: "私人助理长链路深度执行 + 自办/派活 + 说人话去 AI 味基准",
     file: "tests/e2e/assistant-deep-execution-and-human-likeness.bench.test.ts",
   },
+  {
+    id: "task-completion-lifecycle",
+    title: "任务完成自动划掉全链路 + 404 容错 + 零误判防线基准（36 场景）",
+    file: "tests/e2e/task-completion-lifecycle.bench.test.ts",
+  },
 ];
 
 const { values } = parseArgs({

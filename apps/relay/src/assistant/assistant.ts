@@ -76,6 +76,11 @@ import { MATCH_MIN, agentNames, foldName, pickOne, rank } from "./lookup.ts";
 import type { ContentBlock, Llm, Msg, ToolDef } from "./llm.ts";
 import { PROMPT_EPOCH, delegateAsk, herdrCommandList, systemPrompt, wakeBatch, wakeBlocked, wakeFinished, type Occasion } from "./prompts.ts";
 import {
+  evaluateOneOffCalendarTriggerCompletion,
+  findCandidateOpenTasksForAgent,
+  matchOpenTasksForAgentCompletion,
+} from "./taskCompletion.ts";
+import {
   PLUGIN_READ_ONLY_TOOLS,
   disabledBuiltinToolMessage,
   executePluginTool,
@@ -626,6 +631,7 @@ const CALENDAR_TRIGGER_TOOLS = new Set([
   "create_calendar_task",
   "batch_create_calendar_tasks",
   "update_calendar_task",
+  "batch_update_calendar_tasks",
   "remember_about_user",
   "update_memory",
   "link_memories",
@@ -4108,6 +4114,9 @@ export class Assistant {
         }
         if (input.status === "todo" || input.status === "doing" || input.status === "review" || input.status === "done") {
           next.status = input.status;
+          if (input.status === "done" && input.trigger_assistant !== true && !next.recurrence) {
+            next.triggerAssistant = false;
+          }
         }
         if (input.priority === "p0" || input.priority === "p1" || input.priority === "p2") {
           next.priority = input.priority;
@@ -4152,6 +4161,72 @@ export class Assistant {
         return {
           out: `已更新日历任务 ${next.id}（${next.title} · ${next.dateKey}${next.scheduledTime ? ` ${next.scheduledTime}` : ""} · ${next.status}）`,
           step: `更新了日历任务「${clip(next.title, 20)}」`,
+        };
+      }
+      case "batch_update_calendar_tasks": {
+        if (!this.workspace) throw new Error("日历任务空间未启用");
+        const updates = Array.isArray(input.updates) ? input.updates : [];
+        if (updates.length === 0) throw new Error("updates 不能为空数组");
+        if (updates.length > MAX_BATCH_CALENDAR_TASKS) {
+          throw new Error(`单次批量最多更新 ${MAX_BATCH_CALENDAR_TASKS} 条任务（当前传入 ${updates.length} 条）`);
+        }
+        const now = this.now();
+        const doneLines: string[] = [];
+        const errors: string[] = [];
+        let lastVersion: number | null = null;
+        for (let i = 0; i < updates.length; i += 1) {
+          const item = updates[i];
+          if (!item || typeof item !== "object" || Array.isArray(item)) {
+            errors.push(`第 ${i + 1} 条不是对象`);
+            continue;
+          }
+          const rec = item as Record<string, unknown>;
+          const id = typeof rec.id === "string" ? rec.id.trim() : "";
+          const existing = id ? this.workspace.getTask(id) : null;
+          if (!existing) {
+            errors.push(`第 ${i + 1} 条：未找到任务 ${id || "(空id)"}`);
+            continue;
+          }
+          const cur = existing.task;
+          const next: WorkspaceTask = { ...cur, updatedAt: now + i };
+          if (rec.status === "todo" || rec.status === "doing" || rec.status === "review" || rec.status === "done") {
+            next.status = rec.status;
+            if (rec.status === "done" && rec.trigger_assistant !== true && !next.recurrence) {
+              next.triggerAssistant = false;
+            }
+          }
+          if (typeof rec.priority === "string" && (rec.priority === "p0" || rec.priority === "p1" || rec.priority === "p2")) {
+            next.priority = rec.priority;
+          }
+          if (typeof rec.trigger_assistant === "boolean") {
+            next.triggerAssistant = rec.trigger_assistant;
+          }
+          if (typeof rec.execution_result === "string" && rec.execution_result.trim()) {
+            const cleanRes = clip(noEmoji(rec.execution_result).trim(), 1200);
+            const prevTrace = next.trace ?? { messages: [] };
+            next.trace = {
+              ...prevTrace,
+              executionResult: cleanRes,
+              messages: [
+                ...prevTrace.messages,
+                { id: newId("tm"), role: "assistant" as const, text: cleanRes, ts: now + i },
+              ].slice(-200),
+            };
+          }
+          const row = this.workspace.upsertTask(next);
+          lastVersion = row.version;
+          doneLines.push(`${next.id} | ${next.title} -> ${next.status}`);
+        }
+        if (lastVersion !== null) {
+          this.host.toViewers({ type: "assistant_workspace", version: lastVersion });
+        }
+        if (doneLines.length === 0) {
+          throw new Error(`批量更新失败：${errors.join("；")}`);
+        }
+        const errTail = errors.length ? `\n未更新的 ${errors.length} 条：\n${errors.join("\n")}` : "";
+        return {
+          out: `已批量更新 ${doneLines.length} 条日历任务：\n${doneLines.join("\n")}${errTail}`,
+          step: `批量更新了 ${doneLines.length} 条日历任务`,
         };
       }
       case "delete_calendar_task": {
@@ -4609,6 +4684,7 @@ export class Assistant {
   /** The thresholds of 4.6 that are known the moment a turn ends. */
   private worthLooking(a: Agent, t: number, ranMs: number): boolean {
     if (this.watchers(a.key, "finished").length) return true;
+    if (this.openCalendarTasksForAgent(a).length > 0) return true;
     // It ended already seen on the desktop: the person may still have walked away from a long turn.
     if (a.status === "idle" && ranMs < (this.opts.deskTurnMs ?? 180_000)) return false;
     const touched = this.touched.get(a.key);
@@ -4747,6 +4823,7 @@ export class Assistant {
       agent: stop.key,
     });
     if (told) {
+      this.strikeCompletedTasksFromAgentTurn(a, handle, told, finished);
       this.captureAgentTurnMemories(a, emitted, told, finished?.askedExcerpt);
     }
   }
@@ -4880,7 +4957,7 @@ export class Assistant {
     handle: string,
     ranMs: number,
     watching: Reminder[],
-  ): Promise<{ material: string; lastEventId?: string; askedExcerpt?: string } | null> {
+  ): Promise<{ material: string; lastEventId?: string; askedExcerpt?: string; askedText?: string; spokenText?: string; saidText?: string } | null> {
     const events = await this.recentEvents(a, 120);
     const lastEventId = events.length > 0 ? events[events.length - 1]!.id : undefined;
 
@@ -4953,9 +5030,22 @@ export class Assistant {
     const spoken = asked?.kind === "user_message" ? this.relayedFrom(a.key, asked.text) : undefined;
     const first = a.preview && oneLine(a.preview).slice(0, 40) !== oneLine(askedText ?? "").slice(0, 40) ? clip(oneLine(a.preview), 200) : undefined;
     const space = spaceOf(a);
-    const relatedTasks = this.openCalendarTasksForAgent(a);
+    const relatedTasks = this.workspace
+      ? findCandidateOpenTasksForAgent(
+          this.workspace.listTasks().map((r) => r.task),
+          {
+            agentKey: a.key,
+            spaceName: space,
+            agentTitle: titleOf(a),
+            agentCwd: a.cwd,
+            askedText,
+            spokenText: spoken,
+          },
+          6,
+        )
+      : [];
     const linkedTasksText = relatedTasks.length
-      ? relatedTasks.slice(0, 4).map((t) => `${t.id} | ${t.title} (${t.status})`).join("\n")
+      ? relatedTasks.slice(0, 6).map((t) => `${t.id} | ${t.title} (${t.status})`).join("\n")
       : undefined;
     const material = wakeFinished({
       handle,
@@ -4979,6 +5069,9 @@ export class Assistant {
       material,
       lastEventId,
       askedExcerpt: askedText ? clip(oneLine(askedText), WAKE_SOURCE_EXCERPT_MAX_CHARS) : undefined,
+      askedText,
+      spokenText: spoken,
+      saidText: said?.kind === "assistant_message" ? headTail(said.text.trim(), 900, 500) : undefined,
     };
   }
 
@@ -5012,6 +5105,94 @@ export class Assistant {
       ...(opts.excerpt ? { excerpt: clip(oneLine(opts.excerpt), WAKE_SOURCE_EXCERPT_MAX_CHARS) } : {}),
       at: opts.at ?? this.now(),
     };
+  }
+
+  private strikeCompletedTasksFromAgentTurn(
+    a: Agent,
+    handle: string,
+    looked: { verdict: string; say: string; details: string; taskDoneIds?: string[] },
+    finished:
+      | {
+          askedText?: string;
+          spokenText?: string;
+          saidText?: string;
+        }
+      | null
+      | undefined,
+  ): void {
+    if (!this.workspace || looked.verdict !== "ok") return;
+    const allTasks = this.workspace.listTasks().map((r) => r.task);
+    const hits = matchOpenTasksForAgentCompletion(allTasks, {
+      verdict: "ok",
+      agentKey: a.key,
+      spaceName: spaceOf(a),
+      agentTitle: titleOf(a),
+      agentCwd: a.cwd,
+      askedText: finished?.askedText,
+      spokenText: finished?.spokenText,
+      saidText: finished?.saidText,
+      wakeSummary: looked.say,
+      wakeDetails: looked.details,
+      explicitDoneTaskIds: looked.taskDoneIds,
+    });
+    if (hits.length === 0) return;
+
+    const now = this.now();
+    let lastVersion: number | null = null;
+    for (const hit of hits) {
+      const fresh = this.workspace.getTask(hit.task.id);
+      if (!fresh || fresh.task.status === "done") continue;
+      const summaryLine = clip(
+        oneLine(`[${handle} 已完成] ${looked.say}${looked.details ? ` — ${looked.details}` : ""}`),
+        1200,
+      );
+      const prevTrace = fresh.task.trace ?? { messages: [] };
+      const updated: WorkspaceTask = {
+        ...fresh.task,
+        status: "done",
+        triggerAssistant: false,
+        assigneeAgentKey: fresh.task.assigneeAgentKey ?? a.key,
+        updatedAt: now,
+        trace: {
+          ...prevTrace,
+          executionResult: summaryLine,
+          messages: [
+            ...prevTrace.messages,
+            {
+              id: newId("tm"),
+              role: "assistant" as const,
+              text: summaryLine,
+              ts: now,
+            },
+          ].slice(-200),
+        },
+      };
+      try {
+        const row = this.workspace.upsertTask(updated);
+        lastVersion = row.version;
+        this.event({
+          kind: "task.auto_complete",
+          level: "info",
+          msg: `auto-completed task ${updated.id} (${clip(updated.title, 36)}) via ${hit.reason} from ${a.key}`,
+          data: {
+            taskId: updated.id,
+            reason: hit.reason,
+            confidence: hit.confidence,
+            agent: a.key,
+          },
+        });
+      } catch (err) {
+        this.event({
+          kind: "task.auto_complete",
+          level: "warn",
+          msg: `failed to auto-complete task ${updated.id}: ${(err as Error).message.slice(0, 120)}`,
+          data: { taskId: updated.id, agent: a.key },
+        });
+      }
+    }
+    if (lastVersion !== null) {
+      this.host.toViewers({ type: "assistant_workspace", version: lastVersion });
+    }
   }
 
   private openCalendarTasksForAgent(a: Agent): WorkspaceTask[] {
@@ -5213,16 +5394,24 @@ export class Assistant {
     let nextDueAt = Infinity;
     const launched: Promise<void>[] = [];
     for (const { task } of this.workspace.listTasks()) {
-      if (!task.triggerAssistant || task.status === "done") continue;
+      if (!task.triggerAssistant) continue;
       const dueAt = resolveScheduledTaskDueAt(task, zone);
       if (dueAt === null || (task.lastTriggeredAt ?? 0) >= dueAt) continue;
+      // A manually completed task (never triggered) stays disarmed; an auto-completed task that was
+      // explicitly rescheduled forward (dueAt > lastTriggeredAt) re-arms cleanly for the new slot.
+      if (task.status === "done" && task.lastTriggeredAt === undefined) continue;
       // Leave due work eligible for the next tick if in flight or the watermark write fails.
       nextDueAt = Math.min(nextDueAt, dueAt);
       if (dueAt > now || this.activeCalendarTriggers.has(task.id)) continue;
 
       this.activeCalendarTriggers.add(task.id);
       // Persist watermark before launching async analysis so concurrent ticks or crashes never double-fire.
-      const marked: WorkspaceTask = { ...task, lastTriggeredAt: now, updatedAt: now };
+      const marked: WorkspaceTask = {
+        ...task,
+        ...(task.status === "done" ? { status: "todo" as const } : {}),
+        lastTriggeredAt: now,
+        updatedAt: now,
+      };
       try {
         const markRow = this.workspace.upsertTask(marked);
         this.host.toViewers({ type: "assistant_workspace", version: markRow.version });
@@ -5446,7 +5635,19 @@ export class Assistant {
         body: splitNotice.body,
         details: splitNotice.details,
       });
-      this.appendCalendarTaskResult(fence, rawReply, { persistExecutionResult: true });
+      const oneOffEval = evaluateOneOffCalendarTriggerCompletion(currentCheck.latest, rawReply);
+      this.appendCalendarTaskResult(fence, rawReply, {
+        persistExecutionResult: true,
+        markOneOffDone: oneOffEval.shouldMarkDone,
+      });
+      if (oneOffEval.shouldMarkDone) {
+        this.event({
+          kind: "task.auto_complete",
+          level: "info",
+          msg: `auto-completed one-off scheduled task ${currentCheck.latest.id} (${latestTitleShort})`,
+          data: { taskId: currentCheck.latest.id, reason: oneOffEval.reason },
+        });
+      }
       this.advanceStructuredRecurrence(currentCheck.latest, fence.dueAt);
       try {
         this.recurringAdvanceHook?.(currentCheck.latest.id, fence.dueAt);
@@ -5535,7 +5736,7 @@ export class Assistant {
       baselineResult?: string;
     },
     reply: string,
-    opts: { persistExecutionResult: boolean },
+    opts: { persistExecutionResult: boolean; markOneOffDone?: boolean },
   ): void {
     const check = this.isCalendarOccurrenceCurrent(fence);
     if (!check || !this.workspace) return;
@@ -5547,8 +5748,10 @@ export class Assistant {
       opts.persistExecutionResult && !resultChanged
         ? clip(reply, 1200)
         : prevTrace.executionResult;
+    const shouldComplete = Boolean(opts.markOneOffDone && !latest.recurrence);
     const updated: WorkspaceTask = {
       ...latest,
+      ...(shouldComplete ? { status: "done" as const } : {}),
       updatedAt: now,
       trace: {
         ...prevTrace,
@@ -6136,20 +6339,36 @@ export class Assistant {
   private calendarBoardLines(now: number): string[] {
     if (!this.workspace) return [];
     const today = zonedDateKey(now);
-    const active = this.workspace
-      .listTasks()
-      .map((e) => e.task)
-      .filter((t) => t.status !== "done" && (t.dateKey === today || t.triggerAssistant || (t.dateKey !== "backlog" && t.dateKey > today)))
-      .sort((a, b) => a.dateKey.localeCompare(b.dateKey) || (a.scheduledTime ?? "").localeCompare(b.scheduledTime ?? ""))
-      .slice(0, 6);
-    if (!active.length) return [];
+    const all = this.workspace.listTasks().map((e) => e.task);
+    const open = all.filter((t) => t.status !== "done");
+    const doneCount = all.length - open.length;
+    if (!open.length) {
+      return doneCount > 0 ? [`日历任务：当前无未完成任务（已完成 ${doneCount} 条）。`] : [];
+    }
+    const statusRank = (s: WorkspaceTask["status"]) => (s === "doing" ? 0 : s === "review" ? 1 : 2);
+    const prioRank = (p: WorkspaceTask["priority"]) => (p === "p0" ? 0 : p === "p1" ? 1 : 2);
+    const dateRank = (d: string) => (d === today ? 0 : d !== "backlog" && d < today ? 1 : d !== "backlog" ? 2 : 3);
+    const sorted = [...open].sort(
+      (a, b) =>
+        statusRank(a.status) - statusRank(b.status) ||
+        dateRank(a.dateKey) - dateRank(b.dateKey) ||
+        prioRank(a.priority) - prioRank(b.priority) ||
+        b.updatedAt - a.updatedAt,
+    );
+    const shown = sorted.slice(0, 10);
+    const recentOkNotices = this.items
+      .filter((x) => x.role === "notice" && x.notice?.verdict === "ok" && now - x.ts <= 12 * 3600_000)
+      .slice(-3)
+      .map((x) => `- [近期完成记录] ${x.notice!.title}：${clip(oneLine(x.notice!.body), 72)}`);
     return [
-      "日历近期任务：",
-      ...active.map((t) => {
+      `日历近期任务（未完成 ${open.length} 条，已完成 ${doneCount} 条；若某条对应工作已完成，请用 update_calendar_task / batch_update_calendar_tasks 划为 done）：`,
+      ...shown.map((t) => {
         const sched = t.scheduledTime ? ` ${t.scheduledTime}` : "";
         const auto = t.triggerAssistant ? " [到点唤醒小羊]" : "";
-        return `- ${t.dateKey}${sched} | ${t.title}${auto} (id=${t.id})`;
+        return `- [${t.status}/${t.priority.toUpperCase()}] ${t.dateKey}${sched} | ${t.title}${auto} (id=${t.id})`;
       }),
+      ...(open.length > shown.length ? [`（另有 ${open.length - shown.length} 条未完成任务，可用 list_calendar_tasks 查看）`] : []),
+      ...recentOkNotices,
     ];
   }
 
@@ -6715,6 +6934,32 @@ const TOOLS: ToolDef[] = [
         linked_memory_ids: { type: "array", items: { type: "string" }, description: "可选，追加双向绑定的记忆 id 列表" },
       },
       required: ["id"],
+    },
+  },
+  {
+    name: "batch_update_calendar_tasks",
+    description:
+      "一次性批量更新多条日历任务的状态、优先级或完成结论（单次最多 60 条）。当核实多项工作已完成需要统一划掉（status='done'）时优先调用此工具。",
+    input_schema: {
+      type: "object",
+      properties: {
+        updates: {
+          type: "array",
+          description: "待更新的任务项列表（1~60 条）",
+          items: {
+            type: "object",
+            properties: {
+              id: { type: "string", description: "任务 id" },
+              status: { type: "string", enum: ["todo", "doing", "review", "done"] },
+              priority: { type: "string", enum: ["p0", "p1", "p2"] },
+              trigger_assistant: { type: "boolean" },
+              execution_result: { type: "string", description: "完成证据或执行结论摘要" },
+            },
+            required: ["id"],
+          },
+        },
+      },
+      required: ["updates"],
     },
   },
   {

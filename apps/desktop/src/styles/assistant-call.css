@@ -1224,6 +1224,30 @@
   position: relative;
   max-width: none;
   width: 100%;
+  -webkit-user-select: none;
+  user-select: none;
+  -webkit-tap-highlight-color: transparent;
+}
+
+.assistant-pane-root :is(.bubble, .md-block, .pk-card, .asst-thinking-body, .asst-exec-chain, pre, code, input, textarea, [contenteditable="true"]) {
+  -webkit-user-select: text;
+  user-select: text;
+}
+
+.asst-avatar-stage img, .asst-dot-welcome-mascot img {
+  -webkit-user-drag: none;
+  -webkit-user-select: none;
+  user-select: none;
+}
+
+.asst-dot-mascot-anchor:focus:not(:focus-visible),
+.asst-dot-welcome-mascot:focus:not(:focus-visible),
+.asst-dot-suggestion-pill:focus:not(:focus-visible) {
+  outline: none;
+}
+
+.is-centered-dot .asst-dot-welcome {
+  animation: none;
 }
 
 .asst-drop-veil {

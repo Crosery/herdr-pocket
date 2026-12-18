@@ -83,7 +83,9 @@ export interface LlmConfig {
 
 const SLOW_MS = 8_000;
 const QUOTA_COOLDOWN_MS = 5 * 60_000;
+const NOT_FOUND_COOLDOWN_MS = 10 * 60_000;
 const QUOTA_ERROR_RE = /\b429\b|quota exhausted|insufficient_quota|weekly limit|FreeUsageLimitError|rate[ _-]?limit/i;
+const MODEL_NOT_FOUND_RE = /\bHTTP\s+404\b|knows no model|model_not_found|model[^\n]{0,40}does not exist|unknown model/i;
 const VISION_UNSUPPORTED_RE = /\b400\b|\b422\b/i;
 const VISION_UNSUPPORTED_DETAIL_RE = /image_url|input_image|inlineData|vision|multimodal|image.*not\s+support|unsupported.*image|does not support image/i;
 
@@ -148,9 +150,11 @@ export function makeLlm(cfg: LlmConfig): Llm {
         if (req.signal?.aborted) throw e;
         const msg = (e as Error).message;
         if (QUOTA_ERROR_RE.test(msg)) {
-
           cooldownUntil.set(key, Date.now() + QUOTA_COOLDOWN_MS);
           cfg.log?.(`${label} failed (cooldown 5m) after ${Date.now() - t0}ms: ${msg.slice(0, 200)}`);
+        } else if (MODEL_NOT_FOUND_RE.test(msg)) {
+          cooldownUntil.set(key, Date.now() + NOT_FOUND_COOLDOWN_MS);
+          cfg.log?.(`${label} failed (404 model cooldown 10m) after ${Date.now() - t0}ms: ${msg.slice(0, 200)}`);
         } else {
           cfg.log?.(`${label} failed after ${Date.now() - t0}ms: ${msg.slice(0, 200)}`);
         }

@@ -41,6 +41,13 @@ const cases = [
   { id: "motion/freeze-on-battery", file: "apps/desktop/src/lib/layout.ts", test: "apps/desktop/test/desktop-motion-anti-freeze.test.ts",
     target: /computeLowPowerActive/, from: "return mode === \"on\" || (mode === \"auto\" && Boolean(power.systemLowPower));",
     to: "return mode === \"on\" || (mode === \"auto\" && (power.onBattery || power.systemLowPower));" },
+  { id: "ui/allow-stage-click-flash", file: BROWSER, test: "apps/desktop/test/v0341-assistant-flash-and-liquid-glass.test.ts",
+    target: /auditAssistantStageClickFlash/, from: "if (dropVeilFlashed) throw new Error",
+    to: "if (false && dropVeilFlashed) throw new Error" },
+  { id: "taskCompletion/allow-non-ok-verdict", file: "apps/relay/src/assistant/taskCompletion.ts",
+    test: "apps/relay/test/v0341-task-auto-completion-and-pbt.test.ts",
+    target: /matchOpenTasksForAgentCompletion/, from: 'if (ctx.verdict !== "ok") return [];',
+    to: "if (false) return [];" },
 ];
 
 const deliveryCases = [
@@ -156,7 +163,7 @@ function snapshot(temp, plans) {
     "apps/mobile/src/components/chat.tsx", "apps/mobile/src/components/detail.tsx",
     ...plans.flatMap(plan => plan.test), ...plans.filter(plan => plan.file?.endsWith(".mjs")).map(plan => plan.file),
   ]);
-  for (const pkg of ["apps/hostd", "apps/desktop", "packages/protocol", "packages/update"]) {
+  for (const pkg of ["apps/hostd", "apps/desktop", "apps/relay", "packages/protocol", "packages/update"]) {
     entries.add(`${pkg}/package.json`);
     entries.add(`${pkg}/src`);
   }
@@ -164,7 +171,7 @@ function snapshot(temp, plans) {
     recursive: true, mode: constants.COPYFILE_FICLONE, errorOnExist: true, force: false,
   });
   // Run the local loaders and tests against private source files, sharing only installed dependencies.
-  for (const pkg of ["apps/hostd", "apps/desktop"]) {
+  for (const pkg of ["apps/hostd", "apps/desktop", "apps/relay"]) {
     const modules = join(REPO_ROOT, pkg, "node_modules");
     if (existsSync(modules)) symlinkSync(modules, join(temp, pkg, "node_modules"), "junction");
   }

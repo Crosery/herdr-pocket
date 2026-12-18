@@ -30,6 +30,8 @@ jobs:
       - run: pnpm typecheck
       - run: pnpm --filter @herdr-pocket/protocol test
       - run: pnpm --filter @herdr-pocket/relay test
+      - name: Task completion lifecycle benchmark
+        run: node scripts/verify/task-completion-benchmark.mjs
       - run: pnpm --filter @herdr-pocket/hostd test
       - run: pnpm --filter @herdr-pocket/update test
       - name: Cross-package contract tests

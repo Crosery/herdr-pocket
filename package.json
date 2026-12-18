@@ -1,6 +1,6 @@
 {
   "name": "herdr-pocket",
-  "version": "0.3.40",
+  "version": "0.3.41",
   "license": "AGPL-3.0-only",
   "private": true,
   "packageManager": "pnpm@12.15.0",
@@ -16,7 +16,8 @@
     "verify:nightly": "node scripts/verify/nightly.mjs",
     "verify:perf": "node scripts/verify/perf.mjs",
     "verify:benchmark": "node scripts/verify/run-benchmarks.mjs",
-    "benchmark:assistant": "node scripts/verify/assistant-long-horizon-benchmark.mjs"
+    "benchmark:assistant": "node scripts/verify/assistant-long-horizon-benchmark.mjs",
+    "benchmark:tasks": "node scripts/verify/task-completion-benchmark.mjs"
   },
   "engines": { "node": ">=22.18" }
 }

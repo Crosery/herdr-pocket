@@ -386,6 +386,21 @@ export function auditDrawer({ modalCount, modalAdded, rightAligned, inside, chan
 }
 
 // Generic bars keep their historical tolerance. The three assistant tabs have a stricter, exclusive bound.
+export function auditAssistantStageClickFlash({
+  stageUserSelect,
+  dropVeilFlashed,
+  nonCollapsedSelectionCount,
+  blueFlashFrames,
+  minStageOpacity,
+}) {
+  if (stageUserSelect !== "none") throw new Error(`expected stage user-select: none, got ${stageUserSelect}`);
+  if (dropVeilFlashed) throw new Error("unexpected blue drop veil flashed during intra-window click/drag");
+  if (nonCollapsedSelectionCount > 0) throw new Error(`unexpected DOM selection highlight on stage chrome (${nonCollapsedSelectionCount})`);
+  if (blueFlashFrames > 0) throw new Error(`unexpected blue background flash frames detected (${blueFlashFrames})`);
+  if (!(minStageOpacity >= 0.99)) throw new Error(`stage opacity dipped to ${minStageOpacity} on click`);
+  return { clickFlashClean: true };
+}
+
 export function auditAssistantNavigation({ bar, center, tabs }) {
   if (tabs.length !== 3) throw new Error(`Expected three assistant tabs, got ${tabs.length}`);
   const midpoint = r => (r.left + r.right) / 2;
@@ -602,6 +617,82 @@ async function exercise(send, url, { server, probes }, dir, report) {
     await settle();
     if (await shown(stage)) throw new Error("Expected a fresh demo work page before entering the assistant");
     await click("chat", entry, visible(`${stage} .asst-composer-wrap`));
+    const flashProbe = await evaluate(`(() => {
+      const st = document.querySelector('[data-testid="pure-assistant-stage"]');
+      if (!st) throw new Error("Missing pure-assistant-stage");
+      const stageUserSelect = getComputedStyle(st).userSelect || getComputedStyle(st).webkitUserSelect || "auto";
+      let dropVeilFlashed = false;
+      let nonCollapsedSelectionCount = 0;
+      let blueFlashFrames = 0;
+      let minStageOpacity = 1;
+      const sample = () => {
+        if (document.querySelector(".asst-drop-veil")) dropVeilFlashed = true;
+        const sel = window.getSelection();
+        if (sel && sel.rangeCount > 0 && !sel.isCollapsed && sel.toString().trim().length > 0) {
+          nonCollapsedSelectionCount += 1;
+        }
+        const cs = getComputedStyle(st);
+        minStageOpacity = Math.min(minStageOpacity, Number(cs.opacity || "1"));
+        const m = cs.backgroundColor.match(/rgba?\\((\\d+),\\s*(\\d+),\\s*(\\d+)/);
+        if (m && Number(m[3]) - Math.max(Number(m[1]), Number(m[2])) >= 18) {
+          blueFlashFrames += 1;
+        }
+      };
+      const obs = new MutationObserver(sample);
+      obs.observe(st, { attributes: true, childList: true, subtree: true });
+      document.addEventListener("selectionchange", sample);
+      const r = st.getBoundingClientRect();
+      return { stageUserSelect, gx: Math.round(r.left + 44), gy: Math.round(r.top + 140), init: { dropVeilFlashed, nonCollapsedSelectionCount, blueFlashFrames, minStageOpacity } };
+    })()`);
+    // 1) Single click, micro-jitter drag click, and double-click on stage gutter
+    for (const [x1, y1, x2, y2, cnt] of [
+      [flashProbe.gx, flashProbe.gy, flashProbe.gx, flashProbe.gy, 1],
+      [flashProbe.gx, flashProbe.gy, flashProbe.gx + 14, flashProbe.gy + 12, 1],
+      [flashProbe.gx + 10, flashProbe.gy + 10, flashProbe.gx + 10, flashProbe.gy + 10, 2],
+    ]) {
+      await send("Input.dispatchMouseEvent", { type: "mouseMoved", x: x1, y: y1 });
+      await send("Input.dispatchMouseEvent", { type: "mousePressed", x: x1, y: y1, button: "left", clickCount: cnt });
+      if (x2 !== x1 || y2 !== y1) await send("Input.dispatchMouseEvent", { type: "mouseMoved", x: x2, y: y2, buttons: 1 });
+      await send("Input.dispatchMouseEvent", { type: "mouseReleased", x: x2, y: y2, button: "left", clickCount: cnt });
+    }
+    // 2) Simulate intra-window image/URI drag + focus recovery from data-user-idle/data-app-focused=false
+    const flashSummary = await evaluate(`(() => {
+      const st = document.querySelector('[data-testid="pure-assistant-stage"]');
+      const pane = document.querySelector(".assistant-pane-root");
+      const welcome = document.querySelector(".asst-dot-welcome");
+      let dropVeilFlashed = Boolean(document.querySelector(".asst-drop-veil"));
+      if (pane) {
+        window.dispatchEvent(new DragEvent("dragstart", { bubbles: true }));
+        const dt = new DataTransfer();
+        dt.setData("text/uri-list", location.origin + "/favicon.ico");
+        pane.dispatchEvent(new DragEvent("dragenter", { bubbles: true, cancelable: true, dataTransfer: dt }));
+        if (document.querySelector(".asst-drop-veil")) dropVeilFlashed = true;
+        pane.dispatchEvent(new DragEvent("dragleave", { bubbles: true, cancelable: true, dataTransfer: dt }));
+        window.dispatchEvent(new DragEvent("dragend", { bubbles: true }));
+      }
+      document.documentElement.setAttribute("data-user-idle", "");
+      document.documentElement.dataset.appFocused = "false";
+      document.documentElement.removeAttribute("data-user-idle");
+      document.documentElement.dataset.appFocused = "true";
+      const minStageOpacity = Math.min(
+        Number(getComputedStyle(st).opacity || "1"),
+        welcome ? Number(getComputedStyle(welcome).opacity || "1") : 1,
+      );
+      const sel = window.getSelection();
+      const nonCollapsedSelectionCount = sel && sel.rangeCount > 0 && !sel.isCollapsed ? 1 : 0;
+      const cs = getComputedStyle(st);
+      const m = cs.backgroundColor.match(/rgba?\\((\\d+),\\s*(\\d+),\\s*(\\d+)/);
+      const blueFlashFrames = m && Number(m[3]) - Math.max(Number(m[1]), Number(m[2])) >= 18 ? 1 : 0;
+      return {
+        stageUserSelect: cs.userSelect || cs.webkitUserSelect || "auto",
+        dropVeilFlashed,
+        nonCollapsedSelectionCount,
+        blueFlashFrames,
+        minStageOpacity,
+      };
+    })()`);
+    report.clickFlash = flashSummary;
+    verify("stage-click-flash", () => auditAssistantStageClickFlash(flashSummary));
     await shot("chat", "assistant");
     // Verify simplified 3-tab center switcher labels (对话 / 记忆 / 能力) and zero retired copy or ugly sidebar sleeping block
     const navCheck = await evaluate(`(() => {

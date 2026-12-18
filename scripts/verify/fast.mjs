@@ -175,6 +175,13 @@ export function buildFastSteps(options = {}) {
       ...(rootFail ? { failReason: rootFail } : {}),
     },
     {
+      id: "bench:tasks",
+      name: "Task completion lifecycle benchmark (36 scenarios)",
+      command: process.execPath,
+      args: ["scripts/verify/task-completion-benchmark.mjs"],
+      cwd: REPO_ROOT,
+    },
+    {
       id: "pkg:hostd",
       name: "Workspace tests (@herdr-pocket/hostd)",
       command: "pnpm",

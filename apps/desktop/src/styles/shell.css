@@ -6805,6 +6805,9 @@ html[data-app-focused="false"] .v3-toolbox-item,
   min-height: 0;
   min-width: 0;
   background: var(--v3-canvas);
+  -webkit-user-select: none;
+  user-select: none;
+  -webkit-tap-highlight-color: transparent;
 }
 
 .v3-asst-topbar {
@@ -7574,6 +7577,16 @@ html[data-app-focused="false"] .v3-toolbox-item,
 }
 
 /* ── Unified top navigation + Silky Stage Transitions ── */
+.v3-primary-nav, .v3-primary-row {
+  -webkit-user-select: none;
+  user-select: none;
+  -webkit-tap-highlight-color: transparent;
+}
+
+.v3-primary-row:focus:not(:focus-visible) {
+  outline: none;
+}
+
 .v3-primary-nav {
   flex: none;
   display: flex;
@@ -7646,6 +7659,8 @@ html[data-app-focused="false"] .v3-toolbox-item,
   height: 18px;
   object-fit: cover;
   display: block;
+  -webkit-user-drag: none;
+  pointer-events: none;
 }
 
 .v3-primary-ic {
