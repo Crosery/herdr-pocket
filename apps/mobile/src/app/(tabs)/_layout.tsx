@@ -9,6 +9,7 @@ import { computeV3TabBarMetrics } from "../../lib/layoutMetrics";
 import { useKeyboardState } from "../../lib/useKeyboardState";
 import { UpdatePrompt } from "../../components/UpdatePrompt";
 import { MobileWalkthroughOverlay } from "../../components/MobileWalkthroughOverlay";
+import { MobileAssistantOnboardingModal } from "../../components/MobileAssistantOnboardingModal";
 import { usePalette } from "../../theme/theme";
 import { fonts } from "../../theme/tokens";
 
@@ -249,6 +250,7 @@ export default function TabsLayout() {
         />
       </Tabs>
       <UpdatePrompt />
+      <MobileAssistantOnboardingModal />
       <MobileWalkthroughOverlay />
     </>
   );

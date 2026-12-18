@@ -62,6 +62,8 @@ export interface MergedAcpHarnessOption {
   probed: boolean;
   available: boolean;
   version?: string;
+  authRequired?: boolean;
+  probeError?: string;
 }
 
 export function mergeAcpHarnessCatalog(harnesses: readonly AcpHarnessInfoView[]): MergedAcpHarnessOption[] {
@@ -79,6 +81,8 @@ export function mergeAcpHarnessCatalog(harnesses: readonly AcpHarnessInfoView[])
       probed: hasLive && Boolean(live),
       available: Boolean(live?.available),
       version: live?.version,
+      ...(live?.authRequired ? { authRequired: true } : {}),
+      ...(live?.probeError ? { probeError: live.probeError } : {}),
     };
   });
   for (const live of harnesses) {
@@ -93,6 +97,8 @@ export function mergeAcpHarnessCatalog(harnesses: readonly AcpHarnessInfoView[])
         probed: true,
         available: live.available,
         version: live.version,
+        ...(live.authRequired ? { authRequired: true } : {}),
+        ...(live.probeError ? { probeError: live.probeError } : {}),
       });
     }
   }

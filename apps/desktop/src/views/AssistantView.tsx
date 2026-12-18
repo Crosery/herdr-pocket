@@ -136,10 +136,9 @@ import "../styles/assistant-call.css";
 import "../styles/assistant-memory.css";
 
 const SUGGESTIONS = [
-  "嗨，先认识一下我的工作习惯？",
-  "帮我看看现在谁在等我",
-  "今天哪些活最要紧？",
-  "10 分钟后提醒我看一下进度",
+  "看看现在有哪些任务在跑",
+  "帮我熟悉一下我的电脑环境",
+  "今天有哪些待办需要跟进",
 ];
 
 export type CallStateView = VoiceCallState & { startedAt?: number | null };

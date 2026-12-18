@@ -6,9 +6,16 @@
  */
 import {
   ASSISTANT_MEMORY_LIMITS,
+  ASSISTANT_ONBOARDING_FLOW_VERSION,
+  applyAssistantOnboardingPatch,
+  createDefaultUserLifecycleState,
   voiceCatalogFor,
+  type AcpHarnessInfoView,
+  type AcpModelOptionView,
+  type AssistantAcpConfig,
   type AssistantConfigChange,
   type AssistantConfigView,
+  type AssistantExecutionMode,
   type AssistantMemoryCreateInput,
   type AssistantMemoryEdge,
   type AssistantMemoryEdgeInput,
@@ -22,6 +29,9 @@ import {
   type AssistantMemoryTemporalKind,
   type AssistantMemoryTier,
   type AssistantMemoryValidity,
+  type AssistantOnboardingApplyRequest,
+  type AssistantOnboardingPatch,
+  type AssistantSubAssistantConfig,
   type KeyView,
   type ModelProtocol,
   type ModelAuth,
@@ -31,6 +41,7 @@ import {
   type PromptView,
   type ProviderPatch,
   type ProviderView,
+  type UserLifecycleState,
   type VoiceCatalogResponse,
   type VoicePatch,
   type VoiceProviderId,
@@ -68,9 +79,14 @@ interface DemoVoice {
 
 interface DemoSaved {
   rev: number;
+  name?: string;
   providers: Record<string, DemoProvider>;
   models?: ModelRef[];
   voice?: DemoVoice;
+  executionMode?: AssistantExecutionMode;
+  acp?: AssistantAcpConfig;
+  subAssistant?: AssistantSubAssistantConfig;
+  onboardingCompleted?: boolean;
   updatedAt?: number;
   updatedBy?: string;
 }
@@ -121,6 +137,15 @@ function initial(): DemoSaved {
 }
 
 let saved: DemoSaved = initial();
+let demoLifecycle: UserLifecycleState = {
+  ...createDefaultUserLifecycleState(),
+  onboarding: {
+    flowVersion: ASSISTANT_ONBOARDING_FLOW_VERSION,
+    completedVersion: ASSISTANT_ONBOARDING_FLOW_VERSION,
+    status: "completed",
+    lastStep: "ready",
+  },
+};
 
 function keyView(phone: Kept | undefined, server: Kept | undefined): KeyView {
   if (phone) return { set: true, hint: phone.hint, from: "phone" };
@@ -183,11 +208,21 @@ function view(): AssistantConfigView {
   const voice = voiceView(s, warnings);
   return {
     rev: s.rev,
-    name: "小羊",
+    name: s.name || "小羊",
     providers: [...providers.values()].map((p) => p.view),
     models: models.map((m) => ({ ...m })),
     voice,
-    edited: !!(s.models || (s.voice && Object.keys(s.voice).length) || Object.keys(s.providers).length),
+    executionMode: s.executionMode ?? "acp",
+    acp: s.acp ?? { harness: "claude", fallbackToModel: true, permissionMode: "auto", fallbacks: [] },
+    subAssistant: s.subAssistant ?? {
+      enabled: true,
+      model: null,
+      autoMemory: true,
+      autoCalendar: true,
+      autoWake: true,
+    },
+    onboardingCompleted: Boolean(s.onboardingCompleted) || demoLifecycle.onboarding.status === "completed",
+    edited: !!(s.name || s.models || (s.voice && Object.keys(s.voice).length) || Object.keys(s.providers).length || s.executionMode || s.acp),
     ...(s.updatedAt ? { updatedAt: s.updatedAt, updatedBy: s.updatedBy } : {}),
     warnings,
   };
@@ -340,6 +375,22 @@ export const mockConfig = {
       }
     }
     if (change.voice) applyVoice(next, change.voice);
+    if (change.name !== undefined) next.name = text(change.name, 20);
+    if (change.executionMode === "acp" || change.executionMode === "model") next.executionMode = change.executionMode;
+    if (change.acp !== undefined) {
+      next.acp = change.acp === null ? undefined : { ...(next.acp ?? { harness: "claude" }), ...change.acp };
+    }
+    if (change.subAssistant !== undefined) {
+      next.subAssistant = {
+        enabled: true,
+        autoMemory: true,
+        autoCalendar: true,
+        autoWake: true,
+        ...(next.subAssistant ?? {}),
+        ...change.subAssistant,
+      };
+    }
+    if (typeof change.onboardingCompleted === "boolean") next.onboardingCompleted = change.onboardingCompleted;
     const known = new Set([...Object.keys(SERVER.providers), ...Object.keys(next.providers)]);
     for (const [id, provider] of Object.entries(next.providers)) if (provider.deleted) known.delete(id);
     if (change.models === undefined && next.models) next.models = next.models.filter(m => !removed.has(m.provider));
@@ -411,6 +462,55 @@ export const mockConfig = {
     const v = promptViews().find((x) => x.id === id);
     if (!v) fail(404, "not_found", "没有这段提示词。");
     return v;
+  },
+  lifecycle(): UserLifecycleState {
+    return JSON.parse(JSON.stringify(demoLifecycle)) as UserLifecycleState;
+  },
+  patchOnboardingLifecycle(patch: AssistantOnboardingPatch): UserLifecycleState {
+    demoLifecycle = applyAssistantOnboardingPatch(demoLifecycle, patch, {
+      by: DEMO_PHONE,
+      now: Date.now(),
+    });
+    return mockConfig.lifecycle();
+  },
+  async acpHarnesses(deviceId?: string): Promise<{ deviceId: string | null; deviceName?: string; harnesses: AcpHarnessInfoView[] }> {
+    await wait(120);
+    return {
+      deviceId: deviceId ?? "demo-mac",
+      deviceName: "MacBook Pro",
+      harnesses: [
+        { id: "claude", label: "Claude Code", command: "claude", args: [], available: true, version: "builtin-cli-acp-1", supportsModelSelect: true, supportsSessionResume: true },
+        { id: "codex", label: "Codex", command: "codex", args: ["exec"], available: true, version: "builtin-cli-acp-1", supportsModelSelect: true, supportsSessionResume: true },
+        { id: "omp", label: "OMP", command: "omp", args: ["acp"], available: true, version: "19.7.0", supportsModelSelect: true, supportsSessionResume: true },
+        { id: "opencode", label: "OpenCode", command: "opencode", args: ["acp"], available: true, version: "1.3.2", supportsModelSelect: true, supportsSessionResume: true },
+        { id: "gemini", label: "Gemini CLI", command: "gemini", args: ["--acp"], available: true, version: "0.28.0", supportsModelSelect: true, supportsSessionResume: true },
+      ],
+    };
+  },
+  async acpModels(harness: string, deviceId?: string): Promise<{ deviceId: string | null; harness: string; models: AcpModelOptionView[] }> {
+    await wait(100);
+    return { deviceId: deviceId ?? "demo-mac", harness, models: [] };
+  },
+  async applyOnboarding(payload: AssistantOnboardingApplyRequest): Promise<{
+    config: AssistantConfigView;
+    lifecycle: UserLifecycleState;
+    seededTasks: number;
+    existingPresets: string[];
+  }> {
+    const config = await mockConfig.change({
+      rev: saved.rev,
+      ...(payload.name ? { name: payload.name } : {}),
+      ...(payload.executionMode ? { executionMode: payload.executionMode } : {}),
+      ...(payload.acp ? { acp: payload.acp } : {}),
+      ...(payload.subAssistant ? { subAssistant: payload.subAssistant } : {}),
+      onboardingCompleted: true,
+    });
+    const lifecycle = mockConfig.patchOnboardingLifecycle({
+      status: "completed",
+      lastStep: "ready",
+      ...(payload.executionMode ? { chosenMode: payload.executionMode } : {}),
+    });
+    return { config, lifecycle, seededTasks: payload.presets?.length ?? 0, existingPresets: [] };
   },
   async memories(opts?: {
     q?: string;

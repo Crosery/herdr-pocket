@@ -51,6 +51,8 @@ export interface AcpHarnessInfo {
   supportsSessionResume: boolean;
   version?: string;
   models?: AcpModelOption[];
+  authRequired?: boolean;
+  probeError?: AcpFailureReason;
 }
 
 export const ACP_HARNESSES: readonly AcpHarnessConfig[] = [
@@ -1096,7 +1098,13 @@ export class AcpAssistantRunner {
         info.supportsSessionResume = session.canLoad || session.canResume;
         if (!session.catalog.length) {
           // Some adapters only reveal choices in session/new, others require login first.
-          await session.open(signal).catch(() => {});
+          await session.open(signal).catch((err) => {
+            const reason = reasonOf(err);
+            if (reason === "auth_required") {
+              info.authRequired = true;
+              info.probeError = "auth_required";
+            }
+          });
           if (session.sessionId && session.supports("delete")) {
             await session.wire.call("session/delete", { sessionId: session.sessionId }, signal)
               .then(() => { session.sessionId = undefined; }, () => {});
@@ -1106,7 +1114,16 @@ export class AcpAssistantRunner {
         info.supportsModelSelect = session.canSelect;
         return info;
       } finally { await session.close(); }
-    }).catch(() => info).then((result) => {
+    }).catch((err) => {
+      const reason = reasonOf(err);
+      if (reason === "auth_required") {
+        info.authRequired = true;
+        info.probeError = "auth_required";
+      } else if (reason === "timeout") {
+        info.probeError = "timeout";
+      }
+      return info;
+    }).then((result) => {
       const ttl = result.available ? this.limits.catalogTtlMs : this.limits.failedProbeTtlMs;
       if (!this.closing) remember(this.catalog, key, { info: result, expires: this.now() + ttl }, this.limits.maxCacheEntries);
       this.probes.delete(key);
@@ -1120,10 +1137,15 @@ export class AcpAssistantRunner {
     return Promise.all([...this.adapters.values()].map((config) => this.probe(config, options)));
   }
 
-  async listModels(harness: AcpHarnessId, options: ProbeOptions = {}): Promise<AcpModelOption[]> {
+  async probeHarness(harness: AcpHarnessId, options: ProbeOptions = {}): Promise<AcpHarnessInfo | null> {
     const config = this.adapters.get(harness);
-    if (!config) return [];
-    return (await this.probe(config, options)).models ?? [];
+    if (!config) return null;
+    return this.probe(config, options);
+  }
+
+  async listModels(harness: AcpHarnessId, options: ProbeOptions = {}): Promise<AcpModelOption[]> {
+    const probed = await this.probeHarness(harness, options);
+    return probed?.models ?? [];
   }
 
   private async attach(slot: Slot, request: AcpSessionRequest, signal: AbortSignal) {

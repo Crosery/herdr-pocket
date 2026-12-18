@@ -2,6 +2,7 @@ import { DirectDialPool, transportTraffic } from "./transportTraffic";
 import {
   PROTOCOL_VERSION,
   portalFrameAckBudgetMs,
+  sanitizeUserLifecycleState,
   type Agent,
   type ClientFrame,
   type Device,
@@ -20,6 +21,7 @@ import {
   type ServerFrame,
   type StreamKind,
   type TutorialStatus,
+  type UserLifecycleState,
   type WebRtcAnswerResult,
   type WebRtcOfferParams,
 } from "@herdr-pocket/protocol";
@@ -1199,6 +1201,11 @@ class SocketClient {
         this.attempt = 0;
         notifyReleaseAvailable(f.latestRelease || f.serverVersion);
         applyServerTutorialStatus(f.tutorialStatus);
+        if (f.lifecycle) {
+          applyServerLifecycleState(f.lifecycle);
+        } else {
+          void hydrateServerLifecycleFallback();
+        }
         void import("./taskBoardStore").then(m => m.syncTaskBoard()).catch(() => {});
         void loadAssistant();
         for (const s of this.subs.values()) {
@@ -1219,6 +1226,9 @@ class SocketClient {
         break;
       case "tutorial_state":
         applyServerTutorialStatus(f.status);
+        break;
+      case "lifecycle_state":
+        applyServerLifecycleState(f.lifecycle);
         break;
       case "release_update":
         notifyReleaseAvailable(f.version);
@@ -2650,6 +2660,9 @@ export function stopRelayLink(): void {
     relayConnectMs: null,
     lastPongAt: null,
     tutorialServerSynced: false,
+    lifecycle: null,
+    lifecycleServerSynced: false,
+    lifecycleLegacyFallback: false,
     rev: liveStore.get().rev + 1,
   });
 }
@@ -2784,6 +2797,42 @@ export function subscribeStream(
   return activeClient.subscribe(to, stream, params, onEvent, onState);
 }
 
+export function applyServerLifecycleState(raw?: UserLifecycleState | null): void {
+  if (!raw) return;
+  const clean = sanitizeUserLifecycleState(raw);
+  liveStore.set({
+    lifecycle: clean,
+    lifecycleServerSynced: true,
+    lifecycleLegacyFallback: false,
+  });
+}
+
+async function hydrateServerLifecycleFallback(): Promise<void> {
+  const server = settingsStore.get().server;
+  const token = currentToken;
+  if (!server || isMockServer(server) || !token) return;
+  try {
+    const res = await restRequest<{ lifecycle?: UserLifecycleState }>(server, "/v1/lifecycle", {
+      method: "GET",
+      token,
+      timeoutMs: 8_000,
+    });
+    if (settingsStore.get().server !== server) return;
+    if (res?.lifecycle) {
+      applyServerLifecycleState(res.lifecycle);
+      return;
+    }
+    liveStore.set({ lifecycleLegacyFallback: true, lifecycleServerSynced: true });
+  } catch (err) {
+    if (settingsStore.get().server !== server) return;
+    const code = (err as { code?: string })?.code;
+    const msg = err instanceof Error ? err.message : "";
+    if (code === "not_found" || /\b404\b|not found/i.test(msg)) {
+      liveStore.set({ lifecycleLegacyFallback: true, lifecycleServerSynced: true });
+    }
+  }
+}
+
 export function applyServerTutorialStatus(serverStatus?: TutorialStatus): void {
   const local = settingsStore.get().tutorialStatus;
   if (serverStatus === 0 || serverStatus === 1 || serverStatus === 2) {
@@ -2848,6 +2897,15 @@ export async function applyAuthenticatedPairResponse(serverInput: string, res: P
   });
   if (res.tutorialStatus !== undefined || isMockServer(server)) {
     liveStore.set({ tutorialServerSynced: true });
+  }
+  if (res.lifecycle) {
+    applyServerLifecycleState(res.lifecycle);
+  } else if (isMockServer(server)) {
+    liveStore.set({
+      lifecycle: mockApi.getLifecycle(),
+      lifecycleServerSynced: true,
+      lifecycleLegacyFallback: false,
+    });
   }
   startRelayLink(server, res.token);
 }

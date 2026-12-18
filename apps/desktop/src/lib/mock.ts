@@ -1,6 +1,10 @@
 import { createDemoRestoreSettings } from "@herdr-pocket/protocol";
 import {
+  ASSISTANT_ONBOARDING_FLOW_VERSION,
+  applyAssistantOnboardingPatch,
+  createDefaultUserLifecycleState,
   createDemoToolUpdates,
+  sanitizeUserLifecycleState,
   livePeer,
   matchesSwitchTarget,
   FILES_LIMITS,
@@ -26,8 +30,10 @@ import {
   type AssistantConfigChange,
   type AssistantConfigView,
   type AssistantItem,
+  type AssistantOnboardingPatch,
   type AssistantSettings,
   type AssistantState,
+  type UserLifecycleState,
   type ConvEvent,
   type Device,
   type DeviceKind,
@@ -59,7 +65,7 @@ import {
 import { demoChoice, demoEvents } from "./onboarding";
 import { clientConfigStore } from "./config";
 import { browserSpacesStore } from "./browserSpaces";
-import { liveStore } from "./store";
+import { liveStore, settingsStore } from "./store";
 import { getDemoMemorySummary, mockAssistantMemoriesApi } from "./mockAssistantMemories";
 
 export const DEMO_URL = "demo://local";
@@ -1631,6 +1637,9 @@ export const mockApi = {
       relayConnectMs: 112,
       lastPongAt: Date.now(),
       tutorialServerSynced: true,
+      lifecycle: mockApi.getLifecycle(),
+      lifecycleServerSynced: true,
+      lifecycleLegacyFallback: false,
       rev: liveStore.get().rev + 1,
     });
   },
@@ -4255,4 +4264,42 @@ export const mockApi = {
   createAssistantMemoryEdge: mockAssistantMemoriesApi.createEdge,
   deleteAssistantMemoryEdge: mockAssistantMemoriesApi.removeEdge,
   resetAssistantMemories: mockAssistantMemoriesApi.reset,
+  getLifecycle(): UserLifecycleState {
+    if (typeof window !== "undefined") {
+      try {
+        const raw = window.localStorage.getItem("herdr-pocket.demo-lifecycle-v1");
+        if (raw) return sanitizeUserLifecycleState(JSON.parse(raw));
+      } catch {
+        /* ignore */
+      }
+    }
+    const base = createDefaultUserLifecycleState();
+    if (settingsStore.get().tutorialStatus === 2) {
+      return {
+        ...base,
+        onboarding: {
+          flowVersion: ASSISTANT_ONBOARDING_FLOW_VERSION,
+          completedVersion: ASSISTANT_ONBOARDING_FLOW_VERSION,
+          status: "completed",
+          lastStep: "ready",
+        },
+      };
+    }
+    return base;
+  },
+  patchOnboardingLifecycle(patch: AssistantOnboardingPatch): UserLifecycleState {
+    const next = applyAssistantOnboardingPatch(mockApi.getLifecycle(), patch, {
+      by: settingsStore.get().deviceName || "Demo Mac",
+      now: Date.now(),
+    });
+    if (typeof window !== "undefined") {
+      try {
+        window.localStorage.setItem("herdr-pocket.demo-lifecycle-v1", JSON.stringify(next));
+      } catch {
+        /* ignore */
+      }
+    }
+    liveStore.set({ lifecycle: next, lifecycleServerSynced: true, lifecycleLegacyFallback: false });
+    return next;
+  },
 };

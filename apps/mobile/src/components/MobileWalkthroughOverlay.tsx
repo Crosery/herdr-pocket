@@ -18,6 +18,8 @@ import {
   type MobileTourRoute,
   type MobileWalkthroughState,
 } from "../lib/mobileWalkthrough";
+import { shouldAutoOpenMobileAssistantOnboarding } from "../lib/mobileAssistantOnboarding";
+import { useAssistantConfig } from "../lib/assistantConfig";
 import { usePalette } from "../theme/theme";
 import { fonts, radius, space } from "../theme/tokens";
 
@@ -84,8 +86,25 @@ export function MobileWalkthroughOverlay() {
   const tutorialStatus = useSettings((s) => s.tutorialStatus);
   const synced = useLive((s) => s.tutorialServerSynced);
   const replayOpen = useLive((s) => s.tutorialReplayOpen);
+  const lifecycle = useLive((s) => s.lifecycle);
+  const lifecycleSynced = useLive((s) => s.lifecycleServerSynced);
+  const lifecycleLegacyFallback = useLive((s) => s.lifecycleLegacyFallback);
+  const assistantOnboardingOpen = useLive((s) => s.assistantOnboardingOpen);
+  const assistantConfig = useAssistantConfig((s) => s.config);
   const [graceElapsed, setGraceElapsed] = useState(false);
   const [tourState, setTourState] = useState<MobileWalkthroughState>(() => createInitialWalkthroughState());
+
+  const assistantOnboardingActive =
+    assistantOnboardingOpen ||
+    shouldAutoOpenMobileAssistantOnboarding({
+      hydrated,
+      hasServer: Boolean(server),
+      lifecycleServerSynced: lifecycleSynced,
+      lifecycle,
+      lifecycleLegacyFallback,
+      configLoaded: assistantConfig !== null,
+      legacyOnboardingCompleted: assistantConfig?.onboardingCompleted,
+    });
 
   useEffect(() => {
     if (!hydrated || !server || tutorialStatus !== 0 || synced) {
@@ -96,7 +115,14 @@ export function MobileWalkthroughOverlay() {
     return () => clearTimeout(t);
   }, [hydrated, server, synced, tutorialStatus]);
 
-  const autoOpen = Boolean(hydrated && server && !replayOpen && tutorialStatus === 0 && (synced || graceElapsed));
+  const autoOpen = Boolean(
+    hydrated &&
+      server &&
+      !replayOpen &&
+      !assistantOnboardingActive &&
+      tutorialStatus === 0 &&
+      (synced || graceElapsed),
+  );
   const active = replayOpen || autoOpen;
   const mode: "replay" | "auto" = replayOpen ? "replay" : "auto";
 
